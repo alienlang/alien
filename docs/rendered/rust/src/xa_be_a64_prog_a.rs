@@ -329,6 +329,8 @@ fn xa_be_a64_rt_data_globals_base_core() -> Val {
         vec![sym("u64"), 7],
         vec![sym("lbl"), "rt_cli_call_args"],
         vec![sym("u64"), 7],
+        vec![sym("lbl"), "rt_ffi_state_root"],
+        vec![sym("u64"), 7],
         vec![sym("lbl"), "rt_static_roots_end"],
         vec![sym("lbl"), "rt_cli_argc"],
         vec![sym("u64"), 0],

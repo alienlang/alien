@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 188 fns, 0 structs | 15 effectful]
+// [Alien pure view (go) | 189 fns, 0 structs | 15 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1825,8 +1825,8 @@ func xaAirPoolRawData(xs any) any {
 	}
 }
 
-// Assemble user data, optionally pooling native AOT runtime constants before relocation layout.
-func xaBuildUserDataOpts(mod any, poolP any) any {
+// Assemble user data, optionally pooling native constants and appending the native backtrace extension.
+func xaBuildUserDataOpts(mod any, poolP any, btblP any) any {
 	rbigs := reverse(xaCmodXcmbigord(mod))
 	rsyms := reverse(xaCmodXcmsymord(mod))
 	d0 := xaAsm(nil, label("xa_user_globals_start"))
@@ -1848,25 +1848,30 @@ func xaBuildUserDataOpts(mod any, poolP any) any {
 	)
 	d9 := xaEmitDataFnclos(xaCmodXcmfunord(mod), mod, d8b)
 	d10 := xaAsm(d9, label("xa_exports_table"))
-	expnames := xaExportNamesFor(mod)
-	__th_1 := d10
-	__th_2 := xaEmitDataExportsBody(expnames, mod, __th_1)
-	__th_3 := xaEmitExportsBtblTermOnto(__th_2)
-	__th_4 := xaEmitDataExportsBody(xaCmodXcmfunord(mod), mod, __th_3)
-	__th_5 := xaEmitDataLamBtblLoop(xaCmodXcmdata(mod), mod, __th_4)
-	__th_6 := xaEmitExportsTermOnto(__th_5)
-	__th_7 := xaEmitDataProfTable(mod, __th_6)
-	return reverse(__th_7)
+	d11 := xaEmitDataExportsBody(xaExportNamesFor(mod), mod, d10)
+	d12 := func() any { if alTruthy(btblP) { return xaEmitDataBtbl(mod, d11) }; return d11 }()
+	__th_1 := d12
+	__th_2 := xaEmitExportsTermOnto(__th_1)
+	__th_3 := xaEmitDataProfTable(mod, __th_2)
+	return reverse(__th_3)
+}
+
+// Append the metadata used to symbolize native return addresses, after the public export entries.
+func xaEmitDataBtbl(mod any, acc any) any {
+	__th_1 := acc
+	__th_2 := xaEmitExportsBtblTermOnto(__th_1)
+	__th_3 := xaEmitDataExportsBody(xaCmodXcmfunord(mod), mod, __th_2)
+	return xaEmitDataLamBtblLoop(xaCmodXcmdata(mod), mod, __th_3)
 }
 
 // Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool.
 func xaBuildUserData(mod any) any {
-	return xaBuildUserDataOpts(mod, nil)
+	return xaBuildUserDataOpts(mod, nil, true)
 }
 
 // Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 func xaBuildUserDataPooled(mod any) any {
-	return xaBuildUserDataOpts(mod, true)
+	return xaBuildUserDataOpts(mod, true, true)
 }
 
 // Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.

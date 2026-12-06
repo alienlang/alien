@@ -936,7 +936,8 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		tcR15P,
 		alAnd((!(tgtDesc == nil)), func() any { return xaTgtAndroidP(tgtDesc) }),
 	)
-	trampIr := xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), alTail(pswap))
+	trampIr0 := xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), alTail(pswap))
+	trampIr := func() any { if ((!alTruthy(win64P)) && alTruthy(xaRtFfiBmi2NeededPFns(xaAirModFuncs(rtMod)))) { return xaAppendFast(trampIr0, xaRtFfiBmi2X64Ir()) }; return trampIr0 }()
 	expIr := xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs)
 	cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), tgtDesc, fnLblMap)
 	saP := xaObjSaAnchorP(libP, exps, cbs)

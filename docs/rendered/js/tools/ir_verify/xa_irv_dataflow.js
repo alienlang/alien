@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 90 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -67,10 +67,10 @@ function xavFpBaseEa(base, rsp, framed, fpm) {
     } else {
       return sym("raw");
     }
-  } else if (fpm.has(base)) {
-    return fpm.get(base);
-  } else {
+  } else if ((al_len(fpm) === 0n)) {
     return null;
+  } else {
+    return al_map_get_or(fpm, base, null);
   }
 }
 
@@ -93,24 +93,39 @@ function xavFpMaskLoop(fpm, r, acc) {
   if ((r >= 16n)) {
     return acc;
   } else {
-    return xavFpMaskLoop(fpm, al_wrap((r + 1n)), (fpm.has(r) ? (acc | xavBit(r)) : acc));
+    return xavFpMaskLoop(fpm, al_wrap((r + 1n)), (fpm.has(r) ? (acc | xavBitm(r)) : acc));
+  }
+}
+
+/** Delete a single register `r`'s frame (`r`) and TC (`r+16`) provenance from `fpm` in O(1) without looping. */
+/** @param {XaiFpMap} fpm @param {bigint} r @returns {XaiFpMap} */
+function xavFpmDelReg(fpm, r) {
+  if ((al_len(fpm) === 0n)) {
+    return fpm;
+  } else {
+    const f1 = (fpm.has(r) ? mapDel(fpm, r) : fpm);
+    if (f1.has(al_wrap((r + 16n)))) {
+      return mapDel(f1, al_wrap((r + 16n)));
+    } else {
+      return f1;
+    }
   }
 }
 
 /**
  * Delete every register whose bit is set in `mask` from `fpm`, both its frame provenance (key r) and its
- * catch-record provenance (key r + 16), skipping the scan when `fpm` is empty.
+ * catch-record provenance (key r + 16), terminating as soon as `mask` or `fpm` becomes empty.
  */
 /** @param {XaiFpMap} fpm @param {bigint} mask @param {bigint} r @returns {XaiFpMap} */
 function xavFpmDelMaskLoop(fpm, mask, r) {
-  if (((r >= 16n) || (al_len(fpm) === 0n))) {
+  if (((mask === 0n) || (r >= 16n) || (al_len(fpm) === 0n))) {
     return fpm;
-  } else if (((mask & xavBit(r)) === 0n)) {
-    return xavFpmDelMaskLoop(fpm, mask, al_wrap((r + 1n)));
+  } else if (((mask & 1n) === 0n)) {
+    return xavFpmDelMaskLoop(fpm, (mask >> 1n), al_wrap((r + 1n)));
   } else {
     const f1 = (fpm.has(r) ? mapDel(fpm, r) : fpm);
     const f2 = (f1.has(al_wrap((r + 16n))) ? mapDel(f1, al_wrap((r + 16n))) : f1);
-    return xavFpmDelMaskLoop(f2, mask, al_wrap((r + 1n)));
+    return xavFpmDelMaskLoop(f2, (mask >> 1n), al_wrap((r + 1n)));
   }
 }
 
@@ -132,7 +147,7 @@ function xavFpmDelMask(fpm, mask) {
 function xavFpmTaintMask(fpm, mask, r) {
   if ((r >= 16n)) {
     return fpm;
-  } else if ((((mask & xavBit(r)) === 0n) || (r === 4n) || (r === 5n))) {
+  } else if ((((mask & xavBitm(r)) === 0n) || (r === 4n) || (r === 5n))) {
     return xavFpmTaintMask(fpm, mask, al_wrap((r + 1n)));
   } else {
     return xavFpmTaintMask(mapPut((fpm.has(al_wrap((r + 16n))) ? mapDel(fpm, al_wrap((r + 16n))) : fpm), r, sym("raw")), mask, al_wrap((r + 1n)));
@@ -147,7 +162,11 @@ function xavFpmTaintMask(fpm, mask, r) {
  */
 /** @param {XaiFpMap} fpm @param {bigint} r */
 function xavFpmTcProv(fpm, r) {
-  return al_map_get_or(fpm, al_wrap((r + 16n)), null);
+  if ((al_len(fpm) === 0n)) {
+    return null;
+  } else {
+    return al_map_get_or(fpm, al_wrap((r + 16n)), null);
+  }
 }
 
 /**
@@ -157,11 +176,15 @@ function xavFpmTcProv(fpm, r) {
  */
 /** @param {XaiFpMap} fpm @param {bigint} r */
 function xavFpmTcKind(fpm, r) {
-  const p = al_map_get_or(fpm, al_wrap((r + 16n)), null);
-  if ((pairp(p) && al_equal(tail(p), 0n))) {
-    return head(p);
-  } else {
+  if ((al_len(fpm) === 0n)) {
     return null;
+  } else {
+    const p = al_map_get_or(fpm, al_wrap((r + 16n)), null);
+    if ((pairp(p) && al_equal(tail(p), 0n))) {
+      return head(p);
+    } else {
+      return null;
+    }
   }
 }
 
@@ -474,14 +497,14 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     }
     case 1n:
     {
-      const d = nth(1n, ins);
-      const s = nth(2n, ins);
+      const d = xavI1(ins);
+      const s = xavI2(ins);
       if (((d === 4n) || (d === 5n))) {
         return xavFpmDelMask(fpm, wmask);
       } else {
         const src = xavFpBaseEa(s, rsp, framed, fpm);
         const tp = xavFpmTcProv(fpm, s);
-        const f0 = xavFpmDelMask(fpm, xavBit(d));
+        const f0 = xavFpmDelReg(fpm, d);
         const f1 = ((src === null) ? f0 : mapPut(f0, d, src));
         if ((tp === null)) {
           return f1;
@@ -492,15 +515,15 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     }
     case 14n:
     {
-      const d = nth(1n, ins);
-      const base = nth(2n, ins);
-      const disp = nth(3n, ins);
+      const d = xavI1(ins);
+      const base = xavI2(ins);
+      const disp = xavI3(ins);
       if (((d === 4n) || (d === 5n))) {
         return xavFpmDelMask(fpm, wmask);
       } else {
         const be = xavFpBaseEa(base, rsp, framed, fpm);
         const tp = xavTcCanonFpm(fpm, xavTcProvAdd(xavFpmTcProv(fpm, base), disp));
-        const f0 = xavFpmDelMask(fpm, xavBit(d));
+        const f0 = xavFpmDelReg(fpm, d);
         const f1 = ((be === null) ? f0 : mapPut(f0, d, xavFpmAddOff(be, disp)));
         if ((tp === null)) {
           return f1;
@@ -512,14 +535,14 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     case 11n:
     case 12n:
     {
-      const d = nth(1n, ins);
-      const imm = nth(2n, ins);
+      const d = xavI1(ins);
+      const imm = xavI2(ins);
       const delta = ((op === 11n) ? imm : ((numberp(imm) && (imm >= -1000000000n) && (imm <= 1000000000n)) ? al_wrap((0n - imm)) : sym("raw")));
       if (((d === 4n) || (d === 5n))) {
         return xavFpmDelMask(fpm, wmask);
       } else {
         const tp = xavTcCanonFpm(fpm, xavTcProvAdd(xavFpmTcProv(fpm, d), delta));
-        const f0 = xavFpmDelMask(fpm, xavBit(d));
+        const f0 = xavFpmDelReg(fpm, d);
         const f1 = (fpm.has(d) ? mapPut(f0, d, xavFpmAddOff(fpm.get(d), delta)) : f0);
         if ((tp === null)) {
           return f1;
@@ -530,15 +553,15 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     }
     case 76n:
     {
-      const d = nth(2n, ins);
-      const s = nth(3n, ins);
+      const d = xavI2(ins);
+      const s = xavI3(ins);
       if (((d === 4n) || (d === 5n))) {
         return xavFpmDelMask(fpm, wmask);
       } else {
         const da = (fpm.has(d) ? fpm.get(d) : null);
         const sa = xavFpBaseEa(s, rsp, framed, fpm);
         const tp = xavTcJoin(xavFpmTcProv(fpm, d), xavFpmTcProv(fpm, s));
-        const f0 = xavFpmDelMask(fpm, xavBit(d));
+        const f0 = xavFpmDelReg(fpm, d);
         const f1 = (((da === null) && (sa === null)) ? f0 : (al_equal(da, sa) ? mapPut(f0, d, da) : mapPut(f0, d, sym("raw"))));
         if ((tp === null)) {
           return f1;
@@ -549,18 +572,18 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     }
     case 148n:
     {
-      const d = nth(1n, ins);
+      const d = xavI1(ins);
       if (((d === 4n) || (d === 5n))) {
         return xavFpmDelMask(fpm, wmask);
       } else {
-        const f0 = xavFpmDelMask(fpm, xavBit(d));
+        const f0 = xavFpmDelReg(fpm, d);
         const f1 = (
-          ((!(xavFpBaseEa(nth(2n, ins), rsp, framed, fpm) === null)) ||
-            (!(xavFpBaseEa(nth(3n, ins), rsp, framed, fpm) === null)))
+          ((!(xavFpBaseEa(xavI2(ins), rsp, framed, fpm) === null)) ||
+            (!(xavFpBaseEa(xavI3(ins), rsp, framed, fpm) === null)))
             ? mapPut(f0, d, sym("raw"))
             : f0
         );
-        if (((!(xavFpmTcProv(fpm, nth(2n, ins)) === null)) || (!(xavFpmTcProv(fpm, nth(3n, ins)) === null)))) {
+        if (((!(xavFpmTcProv(fpm, xavI2(ins)) === null)) || (!(xavFpmTcProv(fpm, xavI3(ins)) === null)))) {
           return mapPut(f1, al_wrap((d + 16n)), sym("raw"));
         } else {
           return f1;
@@ -569,9 +592,9 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     }
     case 70n:
     {
-      const d = nth(1n, ins);
-      const off = nth(2n, ins);
-      const f0 = xavFpmDelMask(fpm, wmask);
+      const d = xavI1(ins);
+      const off = xavI2(ins);
+      const f0 = xavFpmDelReg(fpm, xavI1(ins));
       if (((d === 4n) || (d === 5n))) {
         return f0;
       } else {
@@ -586,10 +609,10 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     }
     case 2n:
     {
-      const d = nth(1n, ins);
-      const base = nth(2n, ins);
-      const disp = nth(3n, ins);
-      const f0 = xavFpmDelMask(fpm, wmask);
+      const d = xavI1(ins);
+      const base = xavI2(ins);
+      const disp = xavI3(ins);
+      const f0 = xavFpmDelReg(fpm, xavI1(ins));
       if (((d === 4n) || (d === 5n))) {
         return f0;
       } else if ((al_eq(xavFpmTcKind(fpm, base), sym("ctop")) && al_equal(disp, 0n))) {
@@ -602,7 +625,7 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     case 135n:
     case 143n:
     {
-      const d = nth(1n, ins);
+      const d = xavI1(ins);
       const w = (() => {
         switch (op) {
           case 38n:
@@ -619,11 +642,11 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
           }
         }
       })();
-      const f0 = xavFpmDelMask(fpm, wmask);
+      const f0 = xavFpmDelReg(fpm, xavI1(ins));
       if (((d === 4n) || (d === 5n))) {
         return f0;
       } else {
-        return xavFpmLoadDst(f0, fpm, d, nth(2n, ins), nth(3n, ins), w);
+        return xavFpmLoadDst(f0, fpm, d, xavI2(ins), xavI3(ins), w);
       }
     }
     case 40n:
@@ -631,11 +654,11 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     case 44n:
     case 120n:
     {
-      const d = nth(1n, ins);
-      const f0 = xavFpmDelMask(fpm, wmask);
+      const d = xavI1(ins);
+      const f0 = xavFpmDelReg(fpm, xavI1(ins));
       if (((d === 4n) ||
         (d === 5n) ||
-        ((xavFpmTcProv(fpm, nth(2n, ins)) === null) && (xavFpmTcProv(fpm, nth(3n, ins)) === null)))) {
+        ((xavFpmTcProv(fpm, xavI2(ins)) === null) && (xavFpmTcProv(fpm, xavI3(ins)) === null)))) {
         return f0;
       } else {
         return mapPut(mapPut(f0, d, sym("raw")), al_wrap((d + 16n)), sym("raw"));
@@ -644,18 +667,18 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     case 72n:
     case 73n:
     {
-      const d = nth(3n, ins);
-      const f0 = xavFpmDelMask(fpm, wmask);
+      const d = xavI3(ins);
+      const f0 = xavFpmDelReg(fpm, xavI3(ins));
       if (((d === 4n) || (d === 5n))) {
         return f0;
       } else {
-        return xavFpmLoadDst(f0, fpm, d, nth(1n, ins), nth(2n, ins), 8n);
+        return xavFpmLoadDst(f0, fpm, d, xavI1(ins), xavI2(ins), 8n);
       }
     }
     case 74n:
     {
-      const f0 = xavFpmDelMask(fpm, wmask);
-      const tm = xavTcLoadTaint(xavFpmTcProv(fpm, nth(1n, ins)), nth(2n, ins), 8n);
+      const f0 = xavFpmDelReg(fpm, 0n);
+      const tm = xavTcLoadTaint(xavFpmTcProv(fpm, xavI1(ins)), xavI2(ins), 8n);
       const f1 = ((fpm.has(0n) || (!((tm & 2n) === 0n))) ? mapPut(f0, 0n, sym("raw")) : f0);
       if ((fpm.has(16n) || (!((tm & 1n) === 0n)))) {
         return mapPut(f1, 16n, sym("raw"));
@@ -669,7 +692,7 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     case 80n:
     case 93n:
     {
-      return xavFpmDelMask(fpm, wmask);
+      return xavFpmDelReg(fpm, xavI1(ins));
     }
     default:
     {
@@ -678,7 +701,7 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
       } else {
         const zeroP = (
           (al_bool((op === 24n)) || (al_bool((op === 27n)) || al_bool((op === 163n)))) &&
-          al_equal(nth(1n, ins), nth(2n, ins))
+          al_equal(xavI1(ins), xavI2(ins))
         );
         const f0 = (
           ((!al_truthy(zeroP)) && (!((rmask & xavFpMask(fpm)) === 0n)))
@@ -745,45 +768,104 @@ function xavFpmCatchChangedLoop(fpm, r) {
   }
 }
 
-/**
- * Join two rbp/rsp- and TC-derived pointer maps at a CFG merge: identical values survive, and any disagreement, a key
- * present on one side only included, widens to `'raw` (a frame address or TC pointer of unknown offset, fail closed);
- * the catch-chain facts (keys 32..34, xav-fpm-drop-catch-facts) survive only when both sides carry the same one, and
- * the local-code-label and exact-label-address masks (keys 36, 37) are unioned, a register marked on either side.
- */
-/** @param {XaiIntList} ks @param {XaiFpMap} a @param {XaiFpMap} b @param {XaiFpMap} acc @returns {XaiFpMap} */
-function xavFpmMergeKeys(ks, a, b, acc) {
+/** Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged. */
+// local
+/** @param {XaiIntList} ks @param {XaiFpMap} a @param {XaiFpMap} b @returns {XaiFpMap} */
+function xavFpmMergeLeft(ks, a, b) {
+  if ((ks === null)) {
+    return a;
+  } else {
+    const k = head(ks);
+    const va = a.get(k);
+    const a1 = (((k === 36n) || (k === 37n) || (k === 39n)) ? (() => {
+      const m = (va | al_map_get_or(b, k, 0n));
+      if ((m === va)) {
+        return a;
+      } else if ((m === 0n)) {
+        return mapDel(a, k);
+      } else {
+        return mapPut(a, k, m);
+      }
+    })() : ((b.has(k) && al_equal(va, b.get(k))) ? a : ((k >= 32n) ? mapDel(a, k) : (al_eq(va, sym("raw")) ? a : mapPut(a, k, sym("raw"))))));
+    return xavFpmMergeLeft(tail(ks), a1, b);
+  }
+}
+
+/** Add right-only keys of `b` (absent from original `orig-a`) into `acc` for CFG `fpm` join. */
+// local
+/** @param {XaiIntList} ks @param {XaiFpMap} origA @param {XaiFpMap} b @param {XaiFpMap} acc @returns {XaiFpMap} */
+function xavFpmMergeRight(ks, origA, b, acc) {
   if ((ks === null)) {
     return acc;
   } else {
     const k = head(ks);
-    const same = (al_bool(a.has(k)) && (al_bool(b.has(k)) && al_equal(a.get(k), b.get(k))));
-    return xavFpmMergeKeys(tail(ks), a, b, (((k === 36n) || (k === 37n) || (k === 39n)) ? (() => {
-      const m = (al_map_get_or(a, k, 0n) | al_map_get_or(b, k, 0n));
-      if ((m === 0n)) {
-        return acc;
-      } else {
-        return mapPut(acc, k, m);
-      }
-    })() : (((k >= 40n) && (k <= 55n)) ? (
-      (a.has(k) && b.has(k))
-        ? (() => {
-          const va = a.get(k);
-          const vb = b.get(k);
-          return mapPut(acc, k, ((va > vb) ? va : vb));
-        })()
-        : acc
-    ) : (al_truthy(same) ? mapPut(acc, k, a.get(k)) : ((k >= 32n) ? acc : mapPut(acc, k, sym("raw")))))));
+    if (origA.has(k)) {
+      return xavFpmMergeRight(tail(ks), origA, b, acc);
+    } else {
+      const acc1 = (((k === 36n) || (k === 37n) || (k === 39n)) ? (() => {
+        const vb = b.get(k);
+        if ((vb === 0n)) {
+          return acc;
+        } else {
+          return mapPut(acc, k, vb);
+        }
+      })() : ((k >= 32n) ? acc : mapPut(acc, k, sym("raw"))));
+      return xavFpmMergeRight(tail(ks), origA, b, acc1);
+    }
   }
 }
 
-/** Merge two `fp-map` instances monotonically across a CFG join (lattice height 2 per register: absent < offset < `'raw`). */
+/** Merge two `fp-map` instances monotonically across a CFG join, returning `a` pointer-identical when `a` subsumes `b`. */
 /** @param {XaiFpMap} a @param {XaiFpMap} b @returns {XaiFpMap} */
 function xavFpmMerge(a, b) {
-  if (((al_len(a) === 0n) && (al_len(b) === 0n))) {
+  if (al_eq(a, b)) {
     return a;
+  } else if (((al_len(a) === 0n) && (al_len(b) === 0n))) {
+    return a;
+  } else if ((al_len(a) === 0n)) {
+    return xavFpmMergeRight(mapKeys(b), a, b, a);
+  } else if ((al_len(b) === 0n)) {
+    return xavFpmMergeLeft(mapKeys(a), a, b);
   } else {
-    return xavFpmMergeKeys(mapKeys(b), a, b, xavFpmMergeKeys(mapKeys(a), a, b, new Map()));
+    return xavFpmMergeRight(mapKeys(b), a, b, xavFpmMergeLeft(mapKeys(a), a, b));
+  }
+}
+
+/** Compare two `fp-map` instances entry-by-entry without generic HAMT NaN scans. */
+// local
+/** @param {XaiIntList} ks @param {XaiFpMap} a @param {XaiFpMap} b @returns {boolean} */
+function xavFpmEqLoop(ks, a, b) {
+  if ((ks === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const k = head(ks);
+    return (
+      b.has(k)
+        ? (() => {
+          const va = a.get(k);
+          const vb = b.get(k);
+          return (al_eq(va, vb) || al_equal(va, vb));
+        })()
+        : null
+    );
+  })())) {
+    return xavFpmEqLoop(tail(ks), a, b);
+  } else {
+    return null;
+  }
+}
+
+/** Fast pointer-first equality for `fp-map` instances. */
+/** @param {XaiFpMap} a @param {XaiFpMap} b @returns {boolean} */
+function xavFpmEqP(a, b) {
+  if (al_eq(a, b)) {
+    return true;
+  } else if ((!(al_len(a) === al_len(b)))) {
+    return null;
+  } else if ((al_len(a) === 0n)) {
+    return true;
+  } else {
+    return xavFpmEqLoop(mapKeys(a), a, b);
   }
 }
 
@@ -893,31 +975,31 @@ function xavInstRwMasks(ins) {
     }
     case 1n:
     {
-      return [xavBit(nth(2n, ins)), xavBit(nth(1n, ins)), 0n, 0n];
+      return [xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 2n:
     case 14n:
     case 38n:
     case 135n:
     {
-      return [xavBit(nth(2n, ins)), xavBit(nth(1n, ins)), 0n, 0n];
+      return [xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 3n:
     case 39n:
     case 136n:
     {
-      return [(xavBit(nth(1n, ins)) | xavBit(nth(3n, ins))), 0n, 0n, 0n];
+      return [(xavBitm(xavI1(ins)) | xavBitm(xavI3(ins))), 0n, 0n, 0n];
     }
     case 142n:
     {
-      return [xavBit(nth(1n, ins)), 0n, 0n, 0n];
+      return [xavBitm(xavI1(ins)), 0n, 0n, 0n];
     }
     case 4n:
     case 15n:
     case 16n:
     case 70n:
     {
-      return [0n, xavBit(nth(1n, ins)), 0n, 0n];
+      return [0n, xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 9n:
     {
@@ -926,7 +1008,7 @@ function xavInstRwMasks(ins) {
     case 10n:
     case 13n:
     {
-      return [xavBit(nth(1n, ins)), 0n, 0n, 0n];
+      return [xavBitm(xavI1(ins)), 0n, 0n, 0n];
     }
     case 11n:
     case 12n:
@@ -942,37 +1024,37 @@ function xavInstRwMasks(ins) {
     case 138n:
     case 183n:
     {
-      const b = xavBit(nth(1n, ins));
+      const b = xavBitm(xavI1(ins));
       return [b, b, 0n, 0n];
     }
     case 17n:
     case 71n:
     {
-      return [xavBit(nth(2n, ins)), 0n, 0n, 0n];
+      return [xavBitm(xavI2(ins)), 0n, 0n, 0n];
     }
     case 18n:
     {
-      return [xavBit(nth(1n, ins)), 0n, 0n, 0n];
+      return [xavBitm(xavI1(ins)), 0n, 0n, 0n];
     }
     case 19n:
     {
-      return [0n, xavBit(nth(1n, ins)), 0n, 0n];
+      return [0n, xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 22n:
     case 28n:
     {
-      return [(xavBit(nth(1n, ins)) | xavBit(nth(2n, ins))), 0n, 0n, 0n];
+      return [(xavBitm(xavI1(ins)) | xavBitm(xavI2(ins))), 0n, 0n, 0n];
     }
     case 24n:
     case 27n:
     case 163n:
     {
-      const d = nth(1n, ins);
-      const s = nth(2n, ins);
+      const d = xavI1(ins);
+      const s = xavI2(ins);
       if ((d === s)) {
-        return [0n, xavBit(d), 0n, 0n];
+        return [0n, xavBitm(d), 0n, 0n];
       } else {
-        return [(xavBit(d) | xavBit(s)), xavBit(d), 0n, 0n];
+        return [(xavBitm(d) | xavBitm(s)), xavBitm(d), 0n, 0n];
       }
     }
     case 23n:
@@ -982,22 +1064,22 @@ function xavInstRwMasks(ins) {
     case 30n:
     case 37n:
     {
-      const d = nth(1n, ins);
-      const s = nth(2n, ins);
-      return [(xavBit(d) | xavBit(s)), xavBit(d), 0n, 0n];
+      const d = xavI1(ins);
+      const s = xavI2(ins);
+      return [(xavBitm(d) | xavBitm(s)), xavBitm(d), 0n, 0n];
     }
     case 40n:
     case 42n:
     case 44n:
     case 120n:
     {
-      return [(xavBit(nth(2n, ins)) | xavBit(nth(3n, ins))), xavBit(nth(1n, ins)), 0n, 0n];
+      return [(xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 41n:
     case 43n:
     case 45n:
     {
-      return [(xavBit(nth(1n, ins)) | (xavBit(nth(2n, ins)) | xavBit(nth(3n, ins)))), 0n, 0n, 0n];
+      return [(xavBitm(xavI1(ins)) | (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))), 0n, 0n, 0n];
     }
     case 52n:
     {
@@ -1015,33 +1097,33 @@ function xavInstRwMasks(ins) {
     case 56n:
     case 69n:
     {
-      return [xavBit(nth(2n, ins)), xavBit(nth(1n, ins)), 0n, 0n];
+      return [xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 78n:
     case 139n:
     {
-      return [(xavBit(nth(1n, ins)) | xavBit(nth(2n, ins))), xavBit(nth(1n, ins)), 0n, 0n];
+      return [(xavBitm(xavI1(ins)) | xavBitm(xavI2(ins))), xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 57n:
     case 58n:
     case 67n:
     {
-      return [(xavBit(nth(1n, ins)) | 2n), xavBit(nth(1n, ins)), 0n, 0n];
+      return [(xavBitm(xavI1(ins)) | 2n), xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 59n:
     case 60n:
     {
-      return [xavBit(nth(1n, ins)), 0n, 0n, 0n];
+      return [xavBitm(xavI1(ins)), 0n, 0n, 0n];
     }
     case 63n:
     case 64n:
     {
-      return [(1n | xavBit(nth(1n, ins))), 5n, 0n, 0n];
+      return [(1n | xavBitm(xavI1(ins))), 5n, 0n, 0n];
     }
     case 65n:
     case 66n:
     {
-      return [(5n | xavBit(nth(1n, ins))), 5n, 0n, 0n];
+      return [(5n | xavBitm(xavI1(ins))), 5n, 0n, 0n];
     }
     case 68n:
     {
@@ -1050,33 +1132,33 @@ function xavInstRwMasks(ins) {
     case 72n:
     case 73n:
     {
-      return [(xavBit(nth(1n, ins)) | xavBit(nth(3n, ins))), xavBit(nth(3n, ins)), 0n, 0n];
+      return [(xavBitm(xavI1(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI3(ins)), 0n, 0n];
     }
     case 74n:
     {
-      return [(1n | (xavBit(nth(1n, ins)) | xavBit(nth(3n, ins)))), 1n, 0n, 0n];
+      return [(1n | (xavBitm(xavI1(ins)) | xavBitm(xavI3(ins)))), 1n, 0n, 0n];
     }
     case 76n:
     {
-      const d = nth(2n, ins);
-      const s = nth(3n, ins);
-      return [(xavBit(d) | xavBit(s)), xavBit(d), 0n, 0n];
+      const d = xavI2(ins);
+      const s = xavI3(ins);
+      return [(xavBitm(d) | xavBitm(s)), xavBitm(d), 0n, 0n];
     }
     case 77n:
     {
-      return [xavBit(nth(2n, ins)), xavBit(nth(1n, ins)), 0n, 0n];
+      return [xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 79n:
     case 92n:
     {
-      return [xavBit(nth(2n, ins)), 0n, 0n, xavBit(nth(1n, ins))];
+      return [xavBitm(xavI2(ins)), 0n, 0n, xavBitm(xavI1(ins))];
     }
     case 80n:
     case 84n:
     case 93n:
     case 132n:
     {
-      return [0n, xavBit(nth(1n, ins)), xavBit(nth(2n, ins)), 0n];
+      return [0n, xavBitm(xavI1(ins)), xavBitm(xavI2(ins)), 0n];
     }
     case 81n:
     case 95n:
@@ -1089,11 +1171,11 @@ function xavInstRwMasks(ins) {
     case 127n:
     case 134n:
     {
-      return [xavBit(nth(2n, ins)), 0n, 0n, xavBit(nth(1n, ins))];
+      return [xavBitm(xavI2(ins)), 0n, 0n, xavBitm(xavI1(ins))];
     }
     case 180n:
     {
-      return [0n, 0n, 0n, xavBit(nth(1n, ins))];
+      return [0n, 0n, 0n, xavBitm(xavI1(ins))];
     }
     case 82n:
     case 83n:
@@ -1117,9 +1199,9 @@ function xavInstRwMasks(ins) {
     case 179n:
     case 181n:
     {
-      const d = nth(1n, ins);
-      const s = nth(2n, ins);
-      return [0n, 0n, (xavBit(d) | xavBit(s)), xavBit(d)];
+      const d = xavI1(ins);
+      const s = xavI2(ins);
+      return [0n, 0n, (xavBitm(d) | xavBitm(s)), xavBitm(d)];
     }
     case 90n:
     case 94n:
@@ -1129,17 +1211,17 @@ function xavInstRwMasks(ins) {
     case 152n:
     case 155n:
     {
-      return [0n, 0n, xavBit(nth(2n, ins)), xavBit(nth(1n, ins))];
+      return [0n, 0n, xavBitm(xavI2(ins)), xavBitm(xavI1(ins))];
     }
     case 158n:
     {
-      const d = nth(1n, ins);
-      const s = nth(2n, ins);
-      return [0n, 0n, (1n | (xavBit(d) | xavBit(s))), xavBit(d)];
+      const d = xavI1(ins);
+      const s = xavI2(ins);
+      return [0n, 0n, (1n | (xavBitm(d) | xavBitm(s))), xavBitm(d)];
     }
     case 91n:
     {
-      return [0n, 0n, (xavBit(nth(1n, ins)) | xavBit(nth(2n, ins))), 0n];
+      return [0n, 0n, (xavBitm(xavI1(ins)) | xavBitm(xavI2(ins))), 0n];
     }
     case 96n:
     case 98n:
@@ -1149,7 +1231,7 @@ function xavInstRwMasks(ins) {
     case 128n:
     case 151n:
     {
-      return [xavBit(nth(1n, ins)), 0n, xavBit(nth(3n, ins)), 0n];
+      return [xavBitm(xavI1(ins)), 0n, xavBitm(xavI3(ins)), 0n];
     }
     case 103n:
     {
@@ -1167,28 +1249,28 @@ function xavInstRwMasks(ins) {
     case 130n:
     case 131n:
     {
-      return [0n, 0n, (xavBit(nth(2n, ins)) | xavBit(nth(3n, ins))), xavBit(nth(1n, ins))];
+      return [0n, 0n, (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins))];
     }
     case 110n:
     case 125n:
     case 161n:
     case 162n:
     {
-      return [0n, 0n, (xavBit(nth(1n, ins)) | (xavBit(nth(2n, ins)) | xavBit(nth(3n, ins)))), xavBit(nth(1n, ins))];
+      return [0n, 0n, (xavBitm(xavI1(ins)) | (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))), xavBitm(xavI1(ins))];
     }
     case 112n:
     {
-      return [0n, 0n, xavBit(nth(2n, ins)), xavBit(nth(1n, ins))];
+      return [0n, 0n, xavBitm(xavI2(ins)), xavBitm(xavI1(ins))];
     }
     case 113n:
     {
-      const d = nth(1n, ins);
-      const s1 = nth(2n, ins);
-      const s2 = nth(3n, ins);
+      const d = xavI1(ins);
+      const s1 = xavI2(ins);
+      const s2 = xavI3(ins);
       if ((s1 === s2)) {
-        return [0n, 0n, 0n, xavBit(d)];
+        return [0n, 0n, 0n, xavBitm(d)];
       } else {
-        return [0n, 0n, (xavBit(s1) | xavBit(s2)), xavBit(d)];
+        return [0n, 0n, (xavBitm(s1) | xavBitm(s2)), xavBitm(d)];
       }
     }
     case 164n:
@@ -1197,46 +1279,46 @@ function xavInstRwMasks(ins) {
     case 167n:
     case 173n:
     {
-      return [0n, 0n, xavBit(nth(2n, ins)), xavBit(nth(1n, ins))];
+      return [0n, 0n, xavBitm(xavI2(ins)), xavBitm(xavI1(ins))];
     }
     case 168n:
     {
-      const d = nth(1n, ins);
-      const s = nth(2n, ins);
+      const d = xavI1(ins);
+      const s = xavI2(ins);
       if ((d === s)) {
-        return [0n, 0n, 0n, xavBit(d)];
+        return [0n, 0n, 0n, xavBitm(d)];
       } else {
-        return [0n, 0n, (xavBit(d) | xavBit(s)), xavBit(d)];
+        return [0n, 0n, (xavBitm(d) | xavBitm(s)), xavBitm(d)];
       }
     }
     case 169n:
     case 170n:
     {
-      const d = nth(1n, ins);
-      const s = nth(2n, ins);
-      return [0n, 0n, (xavBit(d) | xavBit(s)), xavBit(d)];
+      const d = xavI1(ins);
+      const s = xavI2(ins);
+      return [0n, 0n, (xavBitm(d) | xavBitm(s)), xavBitm(d)];
     }
     case 171n:
     {
-      return [xavBit(nth(2n, ins)), 0n, 0n, xavBit(nth(1n, ins))];
+      return [xavBitm(xavI2(ins)), 0n, 0n, xavBitm(xavI1(ins))];
     }
     case 172n:
     case 174n:
     {
-      return [0n, 0n, (xavBit(nth(2n, ins)) | xavBit(nth(3n, ins))), xavBit(nth(1n, ins))];
+      return [0n, 0n, (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins))];
     }
     case 175n:
     case 176n:
     {
-      return [0n, 0n, (xavBit(nth(1n, ins)) | (xavBit(nth(2n, ins)) | xavBit(nth(3n, ins)))), xavBit(nth(1n, ins))];
+      return [0n, 0n, (xavBitm(xavI1(ins)) | (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))), xavBitm(xavI1(ins))];
     }
     case 177n:
     {
-      return [0n, xavBit(nth(1n, ins)), 0n, 0n];
+      return [0n, xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 178n:
     {
-      return [xavBit(nth(1n, ins)), 0n, 0n, 0n];
+      return [xavBitm(xavI1(ins)), 0n, 0n, 0n];
     }
     default:
     {
@@ -1282,7 +1364,7 @@ function xavTaintGcLoop(slot, endSlot, rslots) {
   if ((slot > endSlot)) {
     return rslots;
   } else {
-    return xavTaintGcLoop(al_wrap((slot + 8n)), endSlot, mapPut(rslots, slot, true));
+    return xavTaintGcLoop(al_wrap((slot + 8n)), endSlot, xavRsPut(rslots, slot, true));
   }
 }
 
@@ -1296,9 +1378,9 @@ function xavTaintStoreLoop(slot, endSlot, lo, hi, rslots) {
     return rslots;
   } else {
     return xavTaintStoreLoop(al_wrap((slot + 8n)), endSlot, lo, hi, (
-      (((slot < lo) || (al_wrap((slot + 8n)) > hi)) && al_eq(rslots.get(slot), sym("uninit")))
+      (((slot < lo) || (al_wrap((slot + 8n)) > hi)) && al_eq(xavRsGet(rslots, slot), sym("uninit")))
         ? rslots
-        : mapPut(rslots, slot, true)
+        : xavRsPut(rslots, slot, true)
     ));
   }
 }
@@ -1326,9 +1408,9 @@ function xavUninitRangeLoop(off, end, rslots, keepRaw) {
     return rslots;
   } else {
     return xavUninitRangeLoop(al_wrap((off - 8n)), end, (
-      (al_truthy(keepRaw) && al_eq(rslots.get(off), true))
+      (al_truthy(keepRaw) && al_eq(xavRsGet(rslots, off), true))
         ? rslots
-        : mapPut(rslots, off, sym("uninit"))
+        : xavRsPut(rslots, off, sym("uninit"))
     ), keepRaw);
   }
 }
@@ -1353,7 +1435,7 @@ function xavFrameLoadKind(roff, top, rslots, gcP) {
       return 3n;
     }
   } else {
-    const rtag = rslots.get(roff);
+    const rtag = xavRsGet(rslots, roff);
     if ((al_eq(rtag, sym("nfx")) || al_eq(rtag, sym("fx")))) {
       return 1n;
     } else if (al_eq(rtag, sym("uninit"))) {
@@ -1395,137 +1477,137 @@ function xavMemAccessInfo(ins) {
   switch (op) {
     case 2n:
     {
-      return [1n, nth(2n, ins), nth(3n, ins), 8n];
+      return [1n, xavI2(ins), xavI3(ins), 8n];
     }
     case 135n:
     {
-      return [1n, nth(2n, ins), nth(3n, ins), 4n];
+      return [1n, xavI2(ins), xavI3(ins), 4n];
     }
     case 136n:
     {
-      return [4n, nth(1n, ins), nth(2n, ins), 4n];
+      return [4n, xavI1(ins), xavI2(ins), 4n];
     }
     case 38n:
     {
-      return [1n, nth(2n, ins), nth(3n, ins), 1n];
+      return [1n, xavI2(ins), xavI3(ins), 1n];
     }
     case 81n:
     {
-      return [2n, nth(2n, ins), nth(3n, ins), 16n];
+      return [2n, xavI2(ins), xavI3(ins), 16n];
     }
     case 95n:
     {
-      return [2n, nth(2n, ins), nth(3n, ins), 8n];
+      return [2n, xavI2(ins), xavI3(ins), 8n];
     }
     case 97n:
     {
-      return [2n, nth(2n, ins), nth(3n, ins), 16n];
+      return [2n, xavI2(ins), xavI3(ins), 16n];
     }
     case 106n:
     {
-      return [2n, nth(2n, ins), nth(3n, ins), 32n];
+      return [2n, xavI2(ins), xavI3(ins), 32n];
     }
     case 111n:
     {
-      return [2n, nth(2n, ins), nth(3n, ins), 8n];
+      return [2n, xavI2(ins), xavI3(ins), 8n];
     }
     case 114n:
     {
-      return [2n, nth(2n, ins), nth(3n, ins), 4n];
+      return [2n, xavI2(ins), xavI3(ins), 4n];
     }
     case 121n:
     {
-      return [2n, nth(2n, ins), nth(3n, ins), 32n];
+      return [2n, xavI2(ins), xavI3(ins), 32n];
     }
     case 134n:
     {
-      return [2n, nth(2n, ins), nth(3n, ins), 16n];
+      return [2n, xavI2(ins), xavI3(ins), 16n];
     }
     case 171n:
     {
-      return [2n, nth(2n, ins), nth(3n, ins), 16n];
+      return [2n, xavI2(ins), xavI3(ins), 16n];
     }
     case 126n:
     {
-      return [2n, nth(2n, ins), nth(3n, ins), 4n];
+      return [2n, xavI2(ins), xavI3(ins), 4n];
     }
     case 127n:
     {
-      return [2n, nth(2n, ins), nth(3n, ins), 32n];
+      return [2n, xavI2(ins), xavI3(ins), 32n];
     }
     case 3n:
     {
-      return [3n, nth(1n, ins), nth(2n, ins), 8n];
+      return [3n, xavI1(ins), xavI2(ins), 8n];
     }
     case 142n:
     {
-      return [3n, nth(1n, ins), nth(2n, ins), 8n];
+      return [3n, xavI1(ins), xavI2(ins), 8n];
     }
     case 39n:
     {
-      return [4n, nth(1n, ins), nth(2n, ins), 1n];
+      return [4n, xavI1(ins), xavI2(ins), 1n];
     }
     case 72n:
     case 73n:
     case 74n:
     {
-      return [4n, nth(1n, ins), nth(2n, ins), 8n];
+      return [4n, xavI1(ins), xavI2(ins), 8n];
     }
     case 96n:
     {
-      return [5n, nth(1n, ins), nth(2n, ins), 8n];
+      return [5n, xavI1(ins), xavI2(ins), 8n];
     }
     case 98n:
     {
-      return [5n, nth(1n, ins), nth(2n, ins), 16n];
+      return [5n, xavI1(ins), xavI2(ins), 16n];
     }
     case 151n:
     {
-      return [5n, nth(1n, ins), nth(2n, ins), 16n];
+      return [5n, xavI1(ins), xavI2(ins), 16n];
     }
     case 107n:
     {
-      return [5n, nth(1n, ins), nth(2n, ins), 32n];
+      return [5n, xavI1(ins), xavI2(ins), 32n];
     }
     case 115n:
     {
-      return [5n, nth(1n, ins), nth(2n, ins), 4n];
+      return [5n, xavI1(ins), xavI2(ins), 4n];
     }
     case 122n:
     {
-      return [5n, nth(1n, ins), nth(2n, ins), 32n];
+      return [5n, xavI1(ins), xavI2(ins), 32n];
     }
     case 128n:
     {
-      return [5n, nth(1n, ins), nth(2n, ins), 32n];
+      return [5n, xavI1(ins), xavI2(ins), 32n];
     }
     case 40n:
     {
-      return [6n, nth(2n, ins), 0n, 1n];
+      return [6n, xavI2(ins), 0n, 1n];
     }
     case 42n:
     {
-      return [6n, nth(2n, ins), 0n, 4n];
+      return [6n, xavI2(ins), 0n, 4n];
     }
     case 44n:
     {
-      return [6n, nth(2n, ins), 0n, 8n];
+      return [6n, xavI2(ins), 0n, 8n];
     }
     case 120n:
     {
-      return [6n, nth(2n, ins), 0n, 4n];
+      return [6n, xavI2(ins), 0n, 4n];
     }
     case 41n:
     {
-      return [7n, nth(1n, ins), 0n, 1n];
+      return [7n, xavI1(ins), 0n, 1n];
     }
     case 43n:
     {
-      return [7n, nth(1n, ins), 0n, 4n];
+      return [7n, xavI1(ins), 0n, 4n];
     }
     case 45n:
     {
-      return [7n, nth(1n, ins), 0n, 8n];
+      return [7n, xavI1(ins), 0n, 8n];
     }
     default:
     {
@@ -1650,7 +1732,7 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
     case 139n:
     case 183n:
     {
-      const d = nth(1n, ins);
+      const d = xavI1(ins);
       return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
     }
     case 53n:
@@ -1660,8 +1742,8 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
     case 35n:
     case 36n:
     {
-      const dst = nth(1n, ins);
-      const cnt = nth(2n, ins);
+      const dst = xavI1(ins);
+      const cnt = xavI2(ins);
       const isPow2Mod = (
         al_bool((op === 35n)) &&
         (
@@ -1669,9 +1751,9 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
           (
             al_bool((head(prevIns) === 34n)) &&
             (
-              al_bool((nth(1n, prevIns) === dst)) &&
+              al_bool((xavI1(prevIns) === dst)) &&
               (
-                al_bool((nth(2n, prevIns) === cnt)) &&
+                al_bool((xavI2(prevIns) === cnt)) &&
                 (al_bool((xavVkGet(prevVk, dst) === 1n)) && al_bool((!(al_truthy(xavNfxP(prevNfx, dst))))))
               )
             )
@@ -1689,13 +1771,13 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
     case 58n:
     case 67n:
     {
-      const d = nth(1n, ins);
+      const d = xavI1(ins);
       return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
     }
     case 34n:
     {
-      const dst = nth(1n, ins);
-      const cnt = (nth(2n, ins) & 63n);
+      const dst = xavI1(ins);
+      const cnt = (xavI2(ins) & 63n);
       const cur = xavVkGet(vk, dst);
       const k = ((cnt === 0n) ? cur : ((cnt >= 3n) ? 1n : (((cur === 2n) || al_truthy(xavNfxP(nfx, dst))) ? 2n : ((cur === 1n) ? 1n : 3n))));
       const nnfx = ((cnt === 0n) ? nfx : xavNfxClr(nfx, dst));
@@ -1713,37 +1795,37 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
     }
     case 77n:
     {
-      const dst = nth(1n, ins);
-      const src = nth(2n, ins);
-      const imm = nth(3n, ins);
+      const dst = xavI1(ins);
+      const src = xavI2(ins);
+      const imm = xavI3(ins);
       const sk = xavVkGet(vk, src);
       const k = (((imm & 7n) === 0n) ? 1n : (((sk === 2n) || al_truthy(xavNfxP(nfx, src))) ? 2n : ((sk === 1n) ? 1n : 3n)));
       return [xavVkSet(vk, dst, k), rslots, xavNfxClr(nfx, dst)];
     }
     case 4n:
     {
-      const dst = nth(1n, ins);
-      const imm = nth(2n, ins);
+      const dst = xavI1(ins);
+      const imm = xavI2(ins);
       const isNil = al_equal(imm, 7n);
       const k = ((al_truthy(isNil) || al_equal(al_mod(imm, 8n), 0n)) ? 1n : 2n);
       return [xavVkSet(vk, dst, k), rslots, xavNfxPut(nfx, dst, isNil)];
     }
     case 16n:
     {
-      const dst = nth(1n, ins);
-      const lbl = nth(2n, ins);
+      const dst = xavI1(ins);
+      const lbl = xavI2(ins);
       return [xavVkSet(vk, dst, 1n), rslots, xavNfxPut(nfx, dst, xavRripNonfxLblP(lbl))];
     }
     case 15n:
     {
-      const dst = nth(1n, ins);
+      const dst = xavI1(ins);
       return [xavVkSet(vk, dst, 2n), rslots, xavNfxClr(nfx, dst)];
     }
     case 14n:
     {
-      const dst = nth(1n, ins);
-      const base = nth(2n, ins);
-      const disp = nth(3n, ins);
+      const dst = xavI1(ins);
+      const base = xavI2(ins);
+      const disp = xavI3(ins);
       const lo = (disp & 7n);
       const bk = xavVkGet(vk, base);
       const bnfx = xavNfxP(nfx, base);
@@ -1751,7 +1833,7 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
         (!(prevIns === null))
           ? (
             (head(prevIns) === 15n)
-              ? ((nth(1n, prevIns) === base) ? xavStaticDataTagP(nth(2n, prevIns), disp, codeLbls) : null)
+              ? ((xavI1(prevIns) === base) ? xavStaticDataTagP(xavI2(prevIns), disp, codeLbls) : null)
               : null
           )
           : null
@@ -1775,21 +1857,21 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
     }
     case 1n:
     {
-      const d = nth(1n, ins);
-      const s = nth(2n, ins);
+      const d = xavI1(ins);
+      const s = xavI2(ins);
       return [xavVkSet(vk, d, xavVkGet(vk, s)), rslots, xavNfxPut(nfx, d, xavNfxP(nfx, s))];
     }
     case 2n:
     {
-      const dst = nth(1n, ins);
-      const base = nth(2n, ins);
-      const off = nth(3n, ins);
+      const dst = xavI1(ins);
+      const base = xavI2(ins);
+      const off = xavI3(ins);
       const be = xavFpBaseEa(base, rsp, framed, fpm);
       if (al_eq(be, sym("raw"))) {
         return [xavVkSet(vk, dst, 2n), rslots, xavNfxClr(nfx, dst)];
       } else if ((al_truthy(framed) && numberp(be))) {
         const roff = al_wrap((al_wrap((be + off)) + 8n));
-        return [xavVkSet(vk, dst, xavFrameLoadKind(roff, -40n, rslots, xavIsGcSlotP(framed, nslots, roff))), rslots, xavNfxPut(nfx, dst, (al_bool(((roff & 7n) === 0n)) && al_eq(rslots.get(roff), sym("nfx"))))];
+        return [xavVkSet(vk, dst, xavFrameLoadKind(roff, -40n, rslots, xavIsGcSlotP(framed, nslots, roff))), rslots, xavNfxPut(nfx, dst, (al_bool(((roff & 7n) === 0n)) && al_eq(xavRsGet(rslots, roff), sym("nfx"))))];
       } else if (numberp(be)) {
         return [xavVkSet(vk, dst, 2n), rslots, xavNfxClr(nfx, dst)];
       } else {
@@ -1820,11 +1902,11 @@ function xavUpdateVkindMem(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, v
         if ((((roff & 7n) === 0n) && (roff <= -40n))) {
           const sk = xavVkGet(vk, src);
           if (((sk === 2n) || (sk === 0n))) {
-            return [vk, mapPut(rslots, roff, true), nfx];
+            return [vk, xavRsPut(rslots, roff, true), nfx];
           } else if (al_truthy(xavNfxP(nfx, src))) {
-            return [vk, mapPut(rslots, roff, sym("nfx")), nfx];
+            return [vk, xavRsPut(rslots, roff, sym("nfx")), nfx];
           } else {
-            return [vk, (rslots.has(roff) ? mapDel(rslots, roff) : rslots), nfx];
+            return [vk, xavRsDel(rslots, roff), nfx];
           }
         } else {
           return [vk, xavTaintStoreRange(roff, al_wrap((roff + 8n)), rslots), nfx];
@@ -1842,7 +1924,7 @@ function xavUpdateVkindMem(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, v
       if ((al_truthy(framed) && numberp(be))) {
         const roff = al_wrap((al_wrap((be + off)) + 8n));
         if ((((roff & 7n) === 0n) && (roff <= -40n))) {
-          return [vk, (al_equal(imm, 7n) ? mapPut(rslots, roff, sym("nfx")) : (((imm & 7n) === 0n) ? (rslots.has(roff) ? mapDel(rslots, roff) : rslots) : mapPut(rslots, roff, true))), nfx];
+          return [vk, (al_equal(imm, 7n) ? xavRsPut(rslots, roff, sym("nfx")) : (((imm & 7n) === 0n) ? xavRsDel(rslots, roff) : xavRsPut(rslots, roff, true))), nfx];
         } else {
           return [vk, xavTaintStoreRange(roff, al_wrap((roff + 8n)), rslots), nfx];
         }
@@ -1876,7 +1958,11 @@ function xavUpdateVkindMem(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, v
       const roff = (al_truthy(fp) ? al_wrap((al_wrap((be + off)) + 8n)) : 0n);
       const lk = (al_eq(be, sym("raw")) ? 2n : (al_truthy(fp) ? xavFrameLoadKind(roff, -40n, rslots, xavIsGcSlotP(framed, nslots, roff)) : (numberp(be) ? 2n : 3n)));
       const dk = ((op === 74n) ? xavVkJoin1(lk, xavVkGet(vk, 0n)) : lk);
-      const ln = (al_truthy(fp) ? (al_bool(((roff & 7n) === 0n)) && al_eq(rslots.get(roff), sym("nfx"))) : null);
+      const ln = (
+        al_truthy(fp)
+          ? (al_bool(((roff & 7n) === 0n)) && al_eq(xavRsGet(rslots, roff), sym("nfx")))
+          : null
+      );
       const dnfx = ((op === 74n) ? (al_truthy(ln) ? ln : xavNfxP(nfx, 0n)) : ln);
       const nrslots = (al_truthy(fp) ? xavTaintStoreRange(roff, al_wrap((roff + 8n)), rslots) : rslots);
       return [xavVkSet(vk, d, dk), nrslots, xavNfxPut(nfx, d, dnfx)];
@@ -2171,7 +2257,7 @@ function xavGprWriteSuperset(ins) {
     }
     case 19n:
     {
-      return (xavBit(nth(1n, ins)) | 16n);
+      return (xavBitm(xavI1(ins)) | 16n);
     }
     case 0n:
     case 3n:
@@ -2298,12 +2384,12 @@ function xavGprWriteSuperset(ins) {
 /** Assign fresh distinct value IDs to every GPR bit set in `wmask`, returning `(values new-vids new-nid)`. */
 /** @param {XaiIntIntMap} vids @param {bigint} wmask @param {bigint} r @param {bigint} nid */
 function xavVidKillMask(vids, wmask, r, nid) {
-  if ((r >= 16n)) {
+  if (((wmask === 0n) || (r >= 16n))) {
     return [vids, nid];
-  } else if ((!((wmask & xavBit(r)) === 0n))) {
-    return xavVidKillMask(mapPut(vids, r, nid), wmask, al_wrap((r + 1n)), al_wrap((nid + 1n)));
+  } else if (((wmask & 1n) === 0n)) {
+    return xavVidKillMask(vids, (wmask >> 1n), al_wrap((r + 1n)), nid);
   } else {
-    return xavVidKillMask(vids, wmask, al_wrap((r + 1n)), nid);
+    return xavVidKillMask(mapPut(vids, r, nid), (wmask >> 1n), al_wrap((r + 1n)), al_wrap((nid + 1n)));
   }
 }
 
@@ -2316,9 +2402,11 @@ function xavVidSimLoop(imap, idx, limit, vids, nid) {
     const ins = al_at(imap, idx);
     const op = head(ins);
     if ((op === 1n)) {
-      const d = nth(1n, ins);
-      const s = nth(2n, ins);
-      return xavVidSimLoop(imap, al_wrap((idx + 1n)), limit, mapPut(vids, d, al_map_get_or(vids, s, s)), nid);
+      const d = xavI1(ins);
+      const s = xavI2(ins);
+      return xavVidSimLoop(imap, al_wrap((idx + 1n)), limit, ((d === s) ? vids : mapPut(vids, d, al_map_get_or(vids, s, s))), nid);
+    } else if ((al_len(vids) === 0n)) {
+      return xavVidSimLoop(imap, al_wrap((idx + 1n)), limit, vids, nid);
     } else {
       const wm = xavGprWriteSuperset(ins);
       if ((wm === 0n)) {
@@ -2508,9 +2596,11 @@ function xavEqiSimLoop(imap, lo, idx, limit, vids, nid, impl) {
     const ins = al_at(imap, idx);
     const op = head(ins);
     if ((op === 1n)) {
-      const d = nth(1n, ins);
-      const s = nth(2n, ins);
-      return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, mapPut(vids, d, al_map_get_or(vids, s, s)), nid, ((impl === null) ? impl : xavImplKill(impl, xavBit(d), null)));
+      const d = xavI1(ins);
+      const s = xavI2(ins);
+      return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, ((d === s) ? vids : mapPut(vids, d, al_map_get_or(vids, s, s))), nid, ((impl === null) ? impl : xavImplKill(impl, xavBitm(d), null)));
+    } else if (((al_len(vids) === 0n) && (impl === null) && (!(op === 141n)))) {
+      return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, vids, nid, null);
     } else {
       const wm = xavGprWriteSuperset(ins);
       if ((wm === 0n)) {
@@ -2518,10 +2608,10 @@ function xavEqiSimLoop(imap, lo, idx, limit, vids, nid, impl) {
       } else if ((wm === 65535n)) {
         return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, new Map(), 16n, null);
       } else {
-        const [v2, nid2] = xavVidKillMask(vids, wm, 0n, nid);
+        const [v2, nid2] = ((al_len(vids) === 0n) ? [vids, nid] : xavVidKillMask(vids, wm, 0n, nid));
         const k = ((impl === null) ? impl : xavImplKill(impl, wm, null));
-        const w = (((op === 141n) && numberp(nth(1n, ins))) ? xavImplIdiomW(imap, lo, idx, nth(1n, ins)) : -1n);
-        return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, v2, nid2, ((w < 0n) ? k : xavImplAdd(k, nth(1n, ins), w, null)));
+        const w = (((op === 141n) && numberp(xavI1(ins))) ? xavImplIdiomW(imap, lo, idx, xavI1(ins)) : -1n);
+        return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, v2, nid2, ((w < 0n) ? k : xavImplAdd(k, xavI1(ins), w, null)));
       }
     }
   }
@@ -2647,7 +2737,7 @@ function xavEqProp(succs, out, addr, inM, wl) {
 }
 
 /** Worklist for the must pre-pass; on a step-budget overrun it returns an empty map (every block identity). */
-/** @param {XaiIntList} wl @param {bigint} nb @param {XaiIntListMap} bmap @param {XaiInstVec} imap @param {readonly unknown[]} llist @param {XaiStrIntMap} l2b @param {string} fnName @param {boolean} hasJtblMeta @param {XaiJtblMap} jtblMap @param {XaiIntSet} addr @param {ReadonlyMap<unknown, unknown>} inM @param {bigint} steps */
+/** @param {XaiIntList} wl @param {bigint} nb @param {XaiBlkVec} bmap @param {XaiInstVec} imap @param {readonly unknown[]} llist @param {XaiStrIntMap} l2b @param {string} fnName @param {boolean} hasJtblMeta @param {XaiJtblMap} jtblMap @param {XaiIntSet} addr @param {ReadonlyMap<unknown, unknown>} inM @param {bigint} steps */
 function xavEqWl(wl, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap, addr, inM, steps) {
   if ((wl === null)) {
     return inM;
@@ -2655,8 +2745,8 @@ function xavEqWl(wl, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap, a
     return new Map();
   } else {
     const b = head(wl);
-    const br = bmap.get(b);
-    const out = xavEqiTransfer(imap, nth(0n, br), nth(1n, br), inM.get(b));
+    const br = al_at(bmap, b);
+    const out = xavEqiTransfer(imap, head(br), tail(br), inM.get(b));
     const [succs, _isJtbl, err, _disp] = xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap);
     if ((!(err === null))) {
       return xavEqWl(tail(wl), nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap, addr, inM, al_wrap((steps - 1n)));
@@ -2683,7 +2773,7 @@ function xavEqSeedRoots(bs, inM) {
  * (catch handlers, entered by unwinding rather than by a CFG edge) are roots with identity facts, so a handler's
  * successors meet the handler path too. Only fixnum-guard edges consume the result.
  */
-/** @param {bigint} n @param {bigint} nb @param {XaiIntListMap} bmap @param {XaiInstVec} imap @param {readonly unknown[]} llist @param {XaiStrIntMap} l2b @param {string} fnName @param {boolean} hasJtblMeta @param {XaiJtblMap} jtblMap @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {bigint} n @param {bigint} nb @param {XaiBlkVec} bmap @param {XaiInstVec} imap @param {readonly unknown[]} llist @param {XaiStrIntMap} l2b @param {string} fnName @param {boolean} hasJtblMeta @param {XaiJtblMap} jtblMap @returns {ReadonlyMap<unknown, unknown>} */
 function xavAmirCopyEq(n, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap) {
   if ((!(al_truthy(xavEqHasFxTestP(imap, 0n, n))))) {
     return new Map();

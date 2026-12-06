@@ -195,7 +195,7 @@ public final class AlienJniBridge {
         return adoptResponse(handle, meta, payload, receipts);
     }
 
-    /** Dev-only hot reload; throws UnsatisfiedLinkError in -DALIEN_MOBILE_RELEASE builds. */
+    /** Dev-only hot reload; throws UnsatisfiedLinkError in -DALIEN_MOBILE_RELEASE or -DALIEN_MOBILE_AOT_ONLY builds. */
     public static StepResponse hotReload(long handle, byte[] ambc, byte[] optViewportAmev) {
         long[] meta = new long[META_LEN];
         int[] receipts = new int[RECEIPTS_BUF_LEN];

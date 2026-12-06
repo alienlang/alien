@@ -1341,7 +1341,7 @@ export namespace acr_h2 {
       const __xar_m = __xar_msg[1];
       if (false) {
         srvWorkerRun(handler, writer, coord, sid, makeReqMap(method, path, scheme, authority, headers, trailers, body));
-        if (al_truthy(srvWorkerVerdict(coord, al_wrap((sysTimeNs() + 10000000000n))))) {
+        if (al_truthy(srvWorkerVerdict(coord, al_wrap((sysTimeNs() + 10000000000n)), 10000n))) {
           return h2SrvWorkerLoop(handler, writer, coord, null);
         } else {
           return sym("stopped");

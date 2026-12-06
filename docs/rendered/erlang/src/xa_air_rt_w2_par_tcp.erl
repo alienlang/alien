@@ -1950,19 +1950,7 @@ xa_air_rt_w2p_xfer_unpack_routines() ->
                     [extra, i64, ['if', ['and', capped, ['>', nref, 0]], [call, "rt_w2p_xf_leaf_sum", refs, nref], 0]],
                     [i, i64, 0]
                 ],
-                [
-                    'if',
-                    ['and', ['>', nref, 0], ['not', capped]],
-                    [
-                        'let',
-                        [[stats, ptr, ['i64->ptr', ['+', ['tc-load', base], 69704]]]],
-                        [
-                            'if',
-                            ['or', ['u>=', [load, i64, stats, 0], 134217728], ['u>=', [load, i64, stats, 8], 256]],
-                            [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"]]
-                        ]
-                    ]
-                ],
+                ['if', ['and', ['>', nref, 0], ['not', capped]], ['call-void', "rt_w2p_hold_gc_pressure"]],
                 [
                     'let*',
                     [[total, i64, ['+', n, extra]], [dst, i64, ['if', ['==', total, 0], 0, [call, "rt_alloc", total]]]],

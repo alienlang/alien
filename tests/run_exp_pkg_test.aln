@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas] ...
 ;;;   (default: all)
+;;;   cp  Pure finite-domain constraint oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
 ;;;   eccqr  Pure Reed-Solomon and QR Model 2 transcript oracles, all native modes plus AArch64; 50k malformed cases on -O2 and GC64K.
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -40,8 +41,10 @@
 ;;;         LZ4 frame placed past a 128 MiB skippable frame (32-bit input cursor).
 ;;;   bzip2xz Bzip2, LZMA and XZ strict pure suites in all modes, 60k malformed trials per -O2/GC64K mode,
 ;;;         and live bidirectional references against bzip2, xz and Python, also under AArch64 QEMU.
-;;;   crypto exp.crypto pure cryptography suite (--strict-types --caps none), module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it),
-;;;         and the codec memory bound (tests/exp_crypto_mem_test.aln: 3 MiB through all hex/Base64 codecs, peak RSS growth < 256 MiB).
+;;;   crypto exp.crypto & PQC pure cryptography suites (--strict-types --caps none), standalone compile checks of all 12
+;;;         zero-capability crypto modules (core, field/scalar25519, hash, bitsliced AES, SHA-3, ML-KEM, ML-DSA, SLH-DSA, HPKE),
+;;;         codec memory/scale bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, Wycheproof/ACVP, SHA-256 HW parity and linked
+;;;         dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64, [SKIP] without it).
 ;;;   cryptoproto exp.bech32, exp.argon2, exp.noise, and exp.age pure zero-caps compiles (--strict-types --caps none), standards-vector suite
 ;;;         (tests/exp_crypto_proto_test.aln: BIP-173/BIP-350, RFC 7693 BLAKE2b, RFC 9106 Argon2d/2i/2id + PHC, Noise XX/IK/NK, C2SP age v1,
 ;;;         exact SHA-256 parity across -O1/-O2/GC64K/AArch64), and hostile bomb + mutation fuzz suite (tests/exp_crypto_proto_hostile_test.aln).
@@ -232,12 +235,10 @@
 ;;;         (tests/exp_h2_ws_regress_test.aln) (-O1/-O2/GC64K, AArch64 under qemu), the Huffman limit allocation bound
 ;;;         (ALLOC_BYTES <= 32 MiB), and the hostile + 100,000-mutant fuzz suite with live Go x/net/http2/hpack and Node
 ;;;         oracles (-O1/-O2/GC64K; 5,000 mutants on AArch64 under qemu).
-
 ;;;   peg      exp.peg, exp.peg_syntax and exp.peg_vm pure Packrat PEG parser generator and left-recursive bytecode VM:
 ;;;         zero-caps strict compile checks of all 3 modules, pure unit/self-hosting/JSON-oracle/LR/5k-parens suite
 ;;;         (tests/exp_peg_test.aln, deterministic digest parity across -O1/-O2/GC64K/AArch64), and crafted hostile +
 ;;;         80,000-mutant grammar/input fuzz suite (tests/exp_peg_hostile_test.aln, 0 raises, bounded RSS, all modes + AArch64).
-
 ;;;   physics2d   strict pure convex collision and rigid-body world suites, exact state parity across modes and AArch64,
 ;;;               four review regressions, and 40,000 rejection and degeneracy trials at -O2 and -O2 GC64K.
 ;;;   scicomp  exp.sparse, exp.ode and exp.interp (and their submodules) zero-caps strict compiles, the pure suite
@@ -247,6 +248,31 @@
 ;;;         output digest across -O1, -O2, -O1/-O2 GC64K and AArch64 -O2, and the live SciPy differential oracle
 ;;;         (tests/exp_scicomp_oracle_test.aln: scipy.sparse, solve_ivp, scipy.interpolate and quad; [SKIP] without
 ;;;         Python + NumPy + SciPy, selected through ALIEN_PYTHON_BIN or PATH).
+;;;   raytrace exp.mesh (OBJ/STL/PLY), exp.bvh (binned SAH BVH) and exp.raytrace (multi-core path tracer):
+;;;         zero-caps strict compile checks of all 10 modules, tests/exp_raytrace_test.aln (--strict-types --caps
+;;;         none: round trips, exact volumes, 12,000-ray BVH == brute-force parity, golden Cornell box PNG SHA-256
+;;;         with serial == pmap-vec bytes) in every mode and AArch64 -O2 under qemu-aarch64, and
+;;;         tests/exp_raytrace_hostile_test.aln (--caps io,fs-ro,try: crafted extreme inputs plus mutated OBJ/STL/PLY,
+;;;         no raise, per-input time bound, bounded peak RSS) in every mode and AArch64 with 60,000 mutants at -O2
+;;;         and -O2 GC64K, and the adversarial-review regressions (tests/exp_raytrace_regress_test.aln) in every mode
+;;;         and AArch64 plus its large-allocation PLY check at -O2.
+;;;   vision   exp.vision, exp.vision_conv and exp.vision_geom pure computer vision & image processing engine:
+;;;         zero-caps strict compile checks of every lib/exp/vision*.aln module, deterministic conformance & seq==par
+;;;         parity suite (--strict-types --caps none, pinned SHA-256 across -O1/-O2/GC64K/AArch64), review regressions
+;;;         (tests/exp_vision_regress_test.aln), live NumPy/SciPy differential oracle ([SKIP] when python3/numpy or
+;;;         scipy is absent), and crafted hostile + 50,000-trial mutation fuzz suite at -O2 and -O2 GC64K (0 raises, 0 hangs).
+;;;   pathfind  strict pure 2D grid (A*, JPS, Theta*, Flow Field) and road-network (Bidir Dijkstra/A*, CH)
+;;;         exact optimality oracles with pinned SHA-256 parity across all modes and AArch64, plus 60,000
+;;;         crafted and randomized hostile fuzz trials at -O2, GC64K, and AArch64 (0 raises).
+;;;   cas      exp.decimal, exp.rational and exp.cas: zero-caps strict compile checks of every module, the
+;;;         deterministic suite (--strict-types --caps none: Python-computed decimal answers, Hilbert H_10/H_12
+;;;         solves, 130 finite-difference derivative checks, polynomial identities, a golden digest pinning every
+;;;         mode) in every mode and AArch64 -O2 under qemu-aarch64, the hostile suite (--caps io,fs-ro,try:
+;;;         crafted inputs plus 66,000 mutants, no raise, 3 s per-input bound, peak RSS bounded) in every mode with
+;;;         20,000 mutants on AArch64 -O2, the review regression suite (--caps io,try: one group per finding of
+;;;         the adversarial review, each under a 5 s bound) in every mode, and the live oracle against Python
+;;;         decimal and fractions (2,300 decimal and 1,725 rational cases per mode; ALIEN_PYTHON_BIN, else python3;
+;;;         [SKIP] without Python).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -1045,12 +1071,61 @@
         (run-linked-crypto-opt repo-dir alien tmp-dir suite marker qemu "-O2")))))
 
 ;; Compile the zero-capability module and run functional crypto checks in native, GC and AArch64 modes.
+(def- crypto-modules ()
+  (list "crypto" "crypto_field25519" "crypto_scalar25519" "crypto_hash" "crypto_aes_ct"
+        "crypto_sha3" "crypto_mlkem_ntt" "crypto_mlkem" "crypto_mldsa_ntt" "crypto_mldsa"
+        "crypto_slhdsa" "crypto_hpke" "webauth_jwks"))
+
+;; Compiles each named pure lib/exp/ crypto module standalone at -O2 with --caps none --strict-types.
+(def- run-crypto-compiles (repo-dir alien tmp-dir mods tally) (!io !exec)
+  (if (null mods)
+    tally
+    (run-crypto-compiles repo-dir alien tmp-dir (cdr mods)
+      (run-marker-check repo-dir (cat "exp." (car mods) " compiles with --caps none --strict-types -O2")
+        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (cat "lib/exp/" (car mods) ".aln")
+              "--bin" (sh/path-join tmp-dir (cat (car mods) "_core")))
+        nil nil tally))))
+
+;; Pure tests/crypto/ suites (name file marker): scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, and webauth JWKS.
+(def- crypto-suites ()
+  (list (list "crypto_scalar25519" "tests/crypto/scalar25519_test.aln" "ALL_TESTS_PASSED")
+        (list "crypto_pqc_mlkem" "tests/crypto/pqc_mlkem_test.aln" "ALL_TESTS_PASSED")
+        (list "crypto_pqc_mldsa" "tests/crypto/pqc_mldsa_test.aln" "PASS: ML-DSA functional regressions")
+        (list "crypto_pqc_slhdsa_hpke" "tests/crypto/pqc_slhdsa_hpke_test.aln" "ALL_TESTS_PASSED")
+        (list "crypto_webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")))
+
+;; Runs one pure crypto suite on AArch64 -O2 under qemu-aarch64 with its expected success marker.
+(def- run-crypto-suite-a64 (repo-dir alien tmp-dir name file marker tally) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) tally)
+      (let* ((bin (sh/path-join tmp-dir (cat name "_a64")))
+             (t1 (run-marker-check repo-dir (cat name " build aarch64 -O2")
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                         "--file" file "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil
+            marker t1)
+          t1)))))
+
+;; Runs each pure tests/crypto/ suite with --strict-types --caps none across -O1/-O2/GC64K and AArch64 -O2.
+(def- run-crypto-suites (repo-dir alien tmp-dir suites tally) (!io !fs-ro !exec)
+  (if (null suites)
+    tally
+    (let* ((entry (car suites))
+           (name (car entry))
+           (file (car (cdr entry)))
+           (marker (car (cdr (cdr entry)))))
+      (run-crypto-suites repo-dir alien tmp-dir (cdr suites)
+        (->> tally
+          (run-modes repo-dir alien (cat name " --strict-types --caps none") file
+            (list "--strict-types" "--caps" "none") marker (all-modes))
+          (run-crypto-suite-a64 repo-dir alien tmp-dir name file marker))))))
+
 (def run-crypto (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-marker-check repo-dir "exp.crypto compiles with --caps none --strict-types -O2"
-      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/crypto.aln"
-            "--bin" (sh/path-join tmp-dir "crypto_core"))
-      nil nil)
+    (run-crypto-compiles repo-dir alien tmp-dir (crypto-modules))
     (run-modes repo-dir alien "exp_crypto --strict-types --caps none" "tests/exp_crypto_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_crypto hex/Base64 codecs on 3 MiB grow peak RSS < 256 MiB" "tests/exp_crypto_mem_test.aln"
@@ -1058,20 +1133,29 @@
     (run-modes repo-dir alien "exp_crypto Base64 small-to-medium latency (64 B..32 KiB)" "tests/exp_crypto_scale_test.aln"
       (list "--strict-types" "--caps" "io") "CRYPTO_SCALE_OK" (list 'o2))
     (run-pure-a64 repo-dir alien tmp-dir "exp_crypto" "tests/exp_crypto_test.aln")
+    (run-crypto-suites repo-dir alien tmp-dir (crypto-suites))
     (run-linked-crypto repo-dir alien tmp-dir "wycheproof_acvp_test" "PASS Wycheproof-style / FIPS 203 adversarial vectors")
     (run-linked-crypto repo-dir alien tmp-dir "sha256_hw_parity_test" "PASS SHA-256: 518 one-shot/streaming lengths, 3 known answers, 2 HMAC checks")
     (run-linked-crypto repo-dir alien tmp-dir "ct_dudect_linked" "PASS linked smoke (no timing claim)")))
 
-;; Compile the webauth module with no capabilities, then run the RFC and rejection vectors.
+;; Compile webauth & webauth_jwks with no capabilities, then run the RFC, JWKS, and rejection vectors.
 (def run-webauth (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
+    (run-marker-check repo-dir "exp.webauth_jwks compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/webauth_jwks.aln"
+            "--bin" (sh/path-join tmp-dir "webauth_jwks_core"))
+      nil nil)
     (run-marker-check repo-dir "exp.webauth compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/webauth.aln"
             "--bin" (sh/path-join tmp-dir "webauth_core"))
       nil nil)
     (run-modes repo-dir alien "exp_webauth --strict-types --caps none" "tests/exp_webauth_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
-    (run-pure-a64 repo-dir alien tmp-dir "exp_webauth" "tests/exp_webauth_test.aln")))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_webauth" "tests/exp_webauth_test.aln")
+    (run-modes repo-dir alien "exp_webauth_jwks --strict-types --caps none" "tests/crypto/webauth_jwks_test.aln"
+      (list "--strict-types" "--caps" "none") "WEBAUTH_JWKS_ALL_PASSED" (all-modes))
+    (run-crypto-suite-a64 repo-dir alien tmp-dir "exp_webauth_jwks" "tests/crypto/webauth_jwks_test.aln"
+      "WEBAUTH_JWKS_ALL_PASSED")))
 
 ;; Builds the exp.wasm suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
 (def run-wasm-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
@@ -2108,7 +2192,7 @@
 ;; round-56 and Wave-5B R62 strict pure regressions in every mode, plus the regressions on AArch64 -O2 under qemu-aarch64.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-modes repo-dir alien "dw M1a-W6C suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W6C TEST SUITE: 20 / 20 PASS"
+    (run-modes repo-dir alien "dw M1a-W6D suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W6D TEST SUITE: 21 / 21 PASS"
       (all-modes))
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_R54_OK ALL_TESTS_PASSED" (all-modes))
@@ -2856,6 +2940,41 @@
     (run-gif-oracle-mode repo-dir alien 'o2gc "main-fast")
     (run-gif-oracle-a64 repo-dir alien tmp-dir)))
 
+;; The 60,000-mutant OBJ/STL/PLY campaign of tests/exp_raytrace_hostile_test.aln in one mode (-O2 or -O2 GC64K).
+(def- run-raytrace-fuzz60k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-marker-check repo-dir (cat "exp_raytrace_hostile 60,000 OBJ/STL/PLY mutants: 0 raises " (mode-label mode))
+    (append (cons alien (mode-flags mode))
+            (list "--strict-types" "--caps" "io,fs-ro,try" "--lib-dir" "lib"
+                  "--file" "tests/exp_raytrace_hostile_test.aln" "--run" "fuzz60k"))
+    nil "FUZZ60K_PASSED" tally))
+
+;; The large-allocation check of tests/exp_raytrace_regress_test.aln (a 4,194,305-vertex binary PLY) at -O2.
+(def- run-raytrace-regress-heavy ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-marker-check repo-dir "exp_raytrace_regress heavy (4,194,305-vertex PLY) -O2"
+    (list alien "-O2" "--strict-types" "--caps" "io,fs-ro,try" "--lib-dir" "lib"
+          "--file" "tests/exp_raytrace_regress_test.aln" "--run" "heavy")
+    nil "HEAVY_REGRESSIONS_PASSED" tally))
+
+;; Section raytrace: zero-caps strict compiles of the 10 exp.mesh/exp.bvh/exp.raytrace modules, the correctness
+;; suite (every mode + AArch64), the hostile suite (every mode + AArch64), the 60,000-mutant fuzz gates and the
+;; adversarial-review regressions (every mode + AArch64, large-allocation check at -O2).
+(def run-raytrace ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-pdf-compiles repo-dir alien tmp-dir
+      (list "mesh_core" "mesh_obj" "mesh_stl" "mesh_ply" "mesh_gen" "mesh" "bvh_build" "bvh" "raytrace_scene" "raytrace"))
+    (run-modes repo-dir alien "exp_raytrace --strict-types --caps none" "tests/exp_raytrace_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_raytrace" "tests/exp_raytrace_test.aln")
+    (run-modes repo-dir alien "exp_raytrace_hostile crafted + mutants --strict-types --caps io,fs-ro,try"
+      "tests/exp_raytrace_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_raytrace_hostile" "tests/exp_raytrace_hostile_test.aln" "io,fs-ro,try")
+    (run-raytrace-fuzz60k repo-dir alien 'o2)
+    (run-raytrace-fuzz60k repo-dir alien 'o2gc)
+    (run-modes repo-dir alien "exp_raytrace_regress review regressions --strict-types --caps io,fs-ro,try"
+      "tests/exp_raytrace_regress_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_raytrace_regress" "tests/exp_raytrace_regress_test.aln" "io,fs-ro,try")
+    (run-raytrace-regress-heavy repo-dir alien)))
+
 ;; Builds and runs one pure --strict-types --caps none test file on aarch64-linux -O2 with a custom pass marker.
 (def- run-pure-a64-marker ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
                            (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -3043,6 +3162,49 @@
         "tests/exp_timeseries_edge_test.aln" flags (list "main") "TIMESERIES_EDGE_OK TRIALS=50000"
         (vec 524288 67108864 0 30) (list 'o2 'o2gc)))))
 
+;; Verifies full exact-oracle stdout rather than a success substring.
+(def- cp-oracle-sha ((repo-dir str) (cmd (list str)) (label str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((r (sh/exec-in-dir repo-dir nil (append (list "timeout" "60") cmd (list "--call" "main" "--raw")) ""))
+         (h (sh/exec-cmd (list "sha256sum") (at r 1)))
+         (expected "9a9909f3ca8450f11a920a8e7368ebb1644cae97d836a79eed2711eea59820e5"))
+    (if (and (fx= (at r 0) 0) (fx= (at h 0) 0) (s/starts-with (at h 1) (cat expected "  -")))
+      (progn (print (cat "[PASS] exp.cp " label " SHA-256 " expected)) (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn (print (cat "[FAIL] exp.cp " label " SHA-256: " (at h 1) (at r 1) (at r 2)))
+        (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Compiles one target and hashes its raw native output, also testing the small nursery on x86-64.
+(def- cp-oracle-build (repo-dir alien tmp-dir label flags prefix tally) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir (cat "cp-" label)))
+         (t1 (run-marker-check repo-dir (cat "exp.cp build " label)
+               (append (cons alien flags) (list "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                 "--file" "tests/exp_cp_test.aln" "--bin" bin)) nil "Built" tally)))
+    (if (not (sh/file-p bin)) t1
+      (let* ((cmd (append prefix (list bin))) (t2 (cp-oracle-sha repo-dir cmd label t1)))
+        (if (null prefix)
+          (cp-oracle-sha repo-dir (append cmd (list "--gc-size" "65536")) (cat label " GC64K") t2) t2)))))
+
+;; Exercises exact oracles on both architectures, reporting missing optional tools.
+(def- cp-oracle-parity (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (if (null (sh/which "sha256sum"))
+    (progn (print "[SKIP] exp.cp exact parity: sha256sum not found") tally)
+    (let* ((t1 (cp-oracle-build repo-dir alien tmp-dir "O1" (list "-O1") nil tally))
+           (t2 (cp-oracle-build repo-dir alien tmp-dir "O2" (list "-O2") nil t1))
+           (qemu (sh/find-qemu-aarch64)))
+      (if (null qemu) (progn (print "[SKIP] exp.cp AArch64 parity: qemu-aarch64 not found") t2)
+        (cp-oracle-build repo-dir alien tmp-dir "AArch64-O2" (list "-O2" "--target" "aarch64-linux") (list qemu) t2)))))
+
+;; Checks strict capability isolation, exactness and the heap/time bounds of malformed models.
+(def- run-cp (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "cp_core" "cp_prop" "cp_match" "cp_table" "cp_global" "cp_verify" "cp"))
+    (cp-oracle-parity repo-dir alien tmp-dir)
+    (run-modes-call repo-dir alien "exp.cp order-four magic square count" "tests/exp_cp_test.aln"
+      (list "--strict-types" "--caps" "none") "magic-four" nil "CP_MAGIC4_OK solutions=7040" (list 'o2))
+    (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.cp 50000 malformed/edge models"
+      "tests/exp_cp_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main") "CP_EDGE_OK trials=50000"
+      (vec 524288 100663296 0 30) (list 'o2 'o2gc))))
+
 ;; Compiles each named lib/exp module with --caps none --strict-types -O2.
 (def- scicomp-compiles ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64)
     (!io !exec)
@@ -3134,10 +3296,68 @@
       (run-modes repo-dir alien "exp_ecc_qr 50k malformed" edge flags "MALFORMED=50000" (list 'o2 'o2gc))
       (run-pure-a64 repo-dir alien tmp-dir "exp_ecc_qr" core))))
 
+;; Runs the 50,000-trial exp.vision hostile mutation fuzz suite in one mode (-O2 or -O2 GC64K).
+(def- run-vision-fuzz50k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-marker-check repo-dir (cat "exp_vision_hostile 50,000 mutated trials: 0 raises " (mode-label mode))
+    (append (cons alien (mode-flags mode))
+            (list "--strict-types" "--caps" "io,try" "--lib-dir" "lib"
+                  "--file" "tests/exp_vision_hostile_test.aln" "--run" "fuzz50k"))
+    nil "FUZZ50K_PASSED" tally))
+
+;; Runs the live NumPy/SciPy differential oracle for exp.vision at -O2 ([SKIP] uncounted if python3/numpy absent).
+(def- run-vision-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/exp_vision_oracle_test.aln" "--run" "main"))
+         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (out (cat (at res 1) (at res 2)))
+         (_sk (print-skips (skip-lines out))))
+    (cond
+      ((and (fx= (at res 0) 0) (s/contains out "VISION_ORACLE_SKIP")) tally)
+      ((and (fx= (at res 0) 0) (s/contains out "VISION_ORACLE_PASSED"))
+       (print "[PASS] exp_vision_oracle live NumPy/SciPy differential -O2")
+       (cons (fx+ (car tally) 1) (cdr tally)))
+      (t
+       (print (cat "[FAIL] exp_vision_oracle live NumPy/SciPy differential -O2: " out))
+       (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Section vision: zero-caps strict compiles of all 5 modules, deterministic conformance & seq==par parity across
+;; all modes + AArch64 (pinned SHA-256), live NumPy/SciPy differential oracle, and 50,000-trial hostile fuzz gates.
+(def run-vision ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((marker "VISION_SHA256=c5c05aa9369b5c45548b72a7f3ade8d3233062bbf00f642afcf6a6a8a31e9571 ALL_TESTS_PASSED"))
+    (->> tally
+      (run-pdf-compiles repo-dir alien tmp-dir (list "vision_core" "vision_conv" "vision_geom" "vision_feat" "vision"))
+      (run-modes repo-dir alien "exp_vision --strict-types --caps none" "tests/exp_vision_test.aln"
+        (list "--strict-types" "--caps" "none") marker (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "exp_vision" "tests/exp_vision_test.aln" (list "main") marker)
+      (run-modes repo-dir alien "exp_vision_regress review regressions (H1, M1-M3, LOWs)" "tests/exp_vision_regress_test.aln"
+        (list "--strict-types" "--caps" "none") "VISION_REGRESS_OK ALL_TESTS_PASSED" (all-modes))
+      (run-pure-a64 repo-dir alien tmp-dir "exp_vision_regress" "tests/exp_vision_regress_test.aln")
+      (run-vision-oracle repo-dir alien)
+      (run-modes repo-dir alien "exp_vision_hostile crafted + 4k mutants --strict-types --caps io,try"
+        "tests/exp_vision_hostile_test.aln" (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
+      (run-caps-a64 repo-dir alien tmp-dir "exp_vision_hostile" "tests/exp_vision_hostile_test.aln" "io,try")
+      (run-vision-fuzz50k repo-dir alien 'o2)
+      (run-vision-fuzz50k repo-dir alien 'o2gc))))
+
+;; Verifies exact grid/road optimality oracles (pinned SHA-256) and 60,000 hostile fuzz trials for exp.pathfind.
+(def run-pathfind ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-pdf-compiles repo-dir alien tmp-dir
+      (list "pathfind_limits" "pathfind_grid" "pathfind_road" "pathfind"))
+    (run-modes repo-dir alien "exp_pathfind exact optimality oracles --strict-types --caps none" "tests/exp_pathfind_test.aln"
+      (list "--strict-types" "--caps" "none")
+      "JPS=240 FOURWAY=40 THETA=80 FLOW_CELLS=1440 ROAD_CH=600 DIGEST=96a1a671fe025a0a3d889df73b304781d1b0a17eeebd52f1ae70f8cd4be49228 ALL_TESTS_PASSED"
+      (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_pathfind" "tests/exp_pathfind_test.aln")
+    (run-modes repo-dir alien "exp_pathfind_hostile crafted + 60,000 fuzz trials --strict-types --caps io,try"
+      "tests/exp_pathfind_hostile_test.aln" (list "--strict-types" "--caps" "io,try")
+      "TRIALS=60000 RAISES=0 PATHFIND_HOSTILE_OK ALL_TESTS_PASSED" (list 'o2 'o2gc))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_pathfind_hostile" "tests/exp_pathfind_hostile_test.aln" "io,try")))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
-         (ecc (if (or all-p (equal section "eccqr")) (run-eccqr repo-dir alien tmp-dir t0) t0))
+         (cp-t (if (or all-p (equal section "cp")) (run-cp repo-dir alien tmp-dir t0) t0))
+         (ecc (if (or all-p (equal section "eccqr")) (run-eccqr repo-dir alien tmp-dir cp-t) cp-t))
          (t1 (if (or all-p (equal section "pkg")) (run-pkg repo-dir alien tmp-dir ecc) ecc))
          (t2 (if (or all-p (equal section "fs")) (run-fs repo-dir alien t1) t1))
          (t3 (if (or all-p (equal section "pure")) (run-pure repo-dir alien tmp-dir t2) t2))
@@ -3216,8 +3436,12 @@
          (t74 (if (or all-p (equal section "http2")) (run-http2 repo-dir alien tmp-dir t73) t73))
          (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74) t74))
          (t76 (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75))
-         (t77 (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76) t76)))
-    (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t77) t77)))
+         (t77 (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76) t76))
+         (t78 (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t77) t77))
+         (t79 (if (or all-p (equal section "raytrace")) (run-raytrace repo-dir alien tmp-dir t78) t78))
+         (t80 (if (or all-p (equal section "vision")) (run-vision repo-dir alien tmp-dir t79) t79))
+         (t81 (if (or all-p (equal section "pathfind")) (run-pathfind repo-dir alien tmp-dir t80) t80)))
+    (if (or all-p (equal section "cas")) (run-cas repo-dir alien tmp-dir t81) t81)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -3361,6 +3585,37 @@
     (run-tsdb-hostile-a64 repo-dir alien tmp-dir)
     (run-tsdb-c-sanitizer repo-dir alien tmp-dir)))
 
+;; Section cas: zero-caps compile checks of every exp.decimal, exp.rational and exp.cas module, the deterministic
+;; suite in every mode and on AArch64, the hostile suite in every mode (20,000 mutants on AArch64), the review
+;; regression suite and the live Python decimal/fractions oracle in every mode.
+(def run-cas ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-pdf-compiles repo-dir alien tmp-dir
+      (list "decimal_core" "decimal_math" "decimal" "rational" "rational_mat" "cas_expr" "cas_print" "cas_parse" "cas_calc" "cas_poly" "cas"))
+    (run-modes repo-dir alien "exp_cas decimal + rational + CAS suite --strict-types --caps none" "tests/exp_cas_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_cas" "tests/exp_cas_test.aln")
+    (run-modes repo-dir alien "exp_cas_hostile crafted cases + 66,000 mutants (no raise, < 3 s each)" "tests/exp_cas_hostile_test.aln"
+      (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-cas-hostile-a64 repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp_cas_regress review regressions (C1-C3, H1-H7, M1-M4)" "tests/exp_cas_regress_test.aln"
+      (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_cas_oracle live Python decimal + fractions oracle" "tests/exp_cas_oracle_test.aln" nil
+      "CAS_ORACLE_OK" (all-modes))))
+
+;; The cas hostile suite on aarch64-linux -O2 under qemu-aarch64 with 20,000 mutants (the emulated budget).
+(def run-cas-hostile-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir "exp_cas_hostile_a64")))
+    (if (null qemu) (progn (print "[SKIP] exp_cas_hostile aarch64 -O2: qemu-aarch64 not found") tally)
+      (let ((t1 (run-marker-check repo-dir "exp_cas_hostile build aarch64 -O2"
+                  (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,fs-ro,try" "--lib-dir" "lib" "--file"
+                        "tests/exp_cas_hostile_test.aln" "--bin" bin)
+                  nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_cas_hostile 20,000 mutants aarch64 -O2 (qemu-aarch64)"
+            (list qemu bin "--call" "main" "--" "20000" "20261206" "15000") nil "ALL_TESTS_PASSED" t1)
+          t1)))))
+
 ;; The first compiler of cands (absolute paths) that builds and runs a sanitizer probe in dir, or nil.
 (def- sanitizer-cc ((cands (list (? str))) (dir str)) -> (? str) (!fs !exec)
   (cond
@@ -3493,7 +3748,7 @@
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp"))
+        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -3565,7 +3820,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

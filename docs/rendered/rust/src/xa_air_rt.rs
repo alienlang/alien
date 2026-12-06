@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -214,6 +214,27 @@ pub fn xa_air_rt_st_rets(st: Val) -> Val {
 /// Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters.
 pub fn xa_air_rt_st_asids(st: Val) -> Val {
     st[3][8]
+}
+
+/// Returns the open block's typed Alien-S address cache (alist of `"ptr idx"` keys to `l.ptr.add` results), or nil.
+/// Each entry was computed in this block or in a block that dominates it (see xa-air-rt-s-guarded).
+pub fn xa_air_rt_st_pcache(st: Val) -> Val {
+    let b = st[6];
+    if (b.is_none() || (b.len() < 4)) {
+        None
+    } else {
+        b[3]
+    }
+}
+
+/// Replaces the open block's address cache; a closed block keeps no cache.
+pub fn xa_air_rt_st_set_pcache(st: Val, c: Val) -> Val {
+    let b = st[6];
+    if b.is_none() {
+        st
+    } else {
+        vec![st[0], st[1], st[2], st[3], st[4], st[5], vec![b[0], b[1], b[2], c]]
+    }
 }
 
 /// Functionally replaces the 9-slot cold state vector while keeping all hot slots.
@@ -547,7 +568,16 @@ pub fn xa_air_rt_nogc_ext_p(fnm: Val) -> Val {
                 (fnm == "rt_aead_hw_probe") ||
                 (
                     (fnm == "rt_aead_aes128_ecb_hw") ||
-                    ((fnm == "rt_aead_aes128_gcm_hw") || (fnm == "rt_aead_chacha20_avx2"))
+                    (
+                        (fnm == "rt_aead_aes128_gcm_hw") ||
+                        (
+                            (fnm == "rt_aead_chacha20_avx2") ||
+                            (
+                                (fnm == "rt_ffi_bmi2_probe") ||
+                                ((fnm == "rt_ffi_leb128_dec_bmi2") || (fnm == "rt_ffi_leb128_enc_bmi2"))
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -571,12 +601,15 @@ pub fn xa_air_rt_default_sigs() -> Val {
     let m_13 = xa_sb_put("rt_aead_aes128_ecb_hw", vec!["i64"], m_12);
     let m_14 = xa_sb_put("rt_aead_aes128_gcm_hw", vec!["i64"], m_13);
     let m_15 = xa_sb_put("rt_aead_chacha20_avx2", vec!["i64"], m_14);
-    let m_16 = xa_sb_put("rt_b_xa_try", vec!["val"], m_15);
-    let m_17 = xa_sb_put("rt_unwind_return", None, m_16);
-    let m_18 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_17);
-    let m_19 = xa_sb_put("rt_restore_heap_regs", None, m_18);
-    let m_20 = xa_sb_put("xa_init_program", None, m_19);
-    m_20
+    let m_16 = xa_sb_put("rt_ffi_bmi2_probe", vec!["i64"], m_15);
+    let m_17 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["val"], m_16);
+    let m_18 = xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["val"], m_17);
+    let m_19 = xa_sb_put("rt_b_xa_try", vec!["val"], m_18);
+    let m_20 = xa_sb_put("rt_unwind_return", None, m_19);
+    let m_21 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_20);
+    let m_22 = xa_sb_put("rt_restore_heap_regs", None, m_21);
+    let m_23 = xa_sb_put("xa_init_program", None, m_22);
+    m_23
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
@@ -1367,7 +1400,8 @@ pub fn xa_air_rt_s_guard(opc: Val, a: Val, b: Val, err_ref: Val, st: Val) -> Val
     cons(head(nx), xa_air_rt_close_blk(br, tail(nx)))
 }
 
-/// Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k.
+/// Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k and
+/// `("addk" x k)` sets tmp = x + k.
 /// Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
 pub fn xa_air_rt_s_guards_loop(specs: Val, tmp: Val, err_ref: Val, nxt: Val, st: Val) -> Val {
     if specs.is_none() {
@@ -1375,8 +1409,8 @@ pub fn xa_air_rt_s_guards_loop(specs: Val, tmp: Val, err_ref: Val, nxt: Val, st:
     } else {
         let st1 = (if nxt.is_none() { st } else { xa_air_rt_open_blk(nxt, None, None, st) });
         let sp = head(specs);
-        if (head(sp) == "subk") {
-            let r = xa_air_rt_emit1("lm_", "i64", "l.sub", vec![nth(1, sp), vec![sym("imm-i"), nth(2, sp)]], st1);
+        if ((head(sp) == "subk") || (head(sp) == "addk")) {
+            let r = xa_air_rt_emit1("lm_", "i64", (if (head(sp) == "subk") { "l.sub" } else { "l.add" }), vec![nth(1, sp), vec![sym("imm-i"), nth(2, sp)]], st1);
             xa_air_rt_s_guards_loop(tail(specs), head(head(r)), err_ref, None, tail(r))
         } else {
             let g = xa_air_rt_s_guard(head(sp), nth(1, sp), (if al_eq(nth(2, sp), sym("tmp")) { tmp } else { nth(2, sp) }), err_ref, st1);
@@ -1390,19 +1424,31 @@ pub fn xa_air_rt_s_guards_loop(specs: Val, tmp: Val, err_ref: Val, nxt: Val, st:
 pub fn xa_air_rt_s_guarded(specs: Val, st: Val) -> Val {
     let chk = (if specs.is_none() { panic!("{}", "xa-air-rt: checked access without guards") } else { true });
     let err = xa_air_rt_fresh_blk("soob_", st);
+    let pc = xa_air_rt_st_pcache(st);
     let r = xa_air_rt_s_guards_loop(specs, None, vec![sym("blk-ref"), head(err), None], None, tail(err));
     let __th_1 = xa_air_rt_open_blk(head(err), None, vec!["cold"], tail(r));
     let __th_2 = xa_air_rt_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "bounds"]], None, None), __th_1);
-    xa_air_rt_open_blk(head(r), None, None, __th_2)
+    let __th_3 = xa_air_rt_open_blk(head(r), None, None, __th_2);
+    xa_air_rt_st_set_pcache_to(pc, __th_3)
+}
+
+/// Argument-order adapter of xa-air-rt-st-set-pcache for `->>` pipelines.
+pub fn xa_air_rt_st_set_pcache_to(c: Val, st: Val) -> Val {
+    xa_air_rt_st_set_pcache(st, c)
 }
 
 /// Guard specs for a checked access. For span > 1, guard len before computing len - span, unless "range" proves
 /// len >= span. The unsigned comparison rejects both negative and too-large indices. "none" keeps no index checks.
+/// "bounded" (index proven in a small nonnegative range) needs only `len < idx + span`, which cannot wrap.
 pub fn xa_air_rt_s_idx_specs(mode: Val, len_2: Val, idx: Val, span: Val) -> Val {
     let neg = vec!["l.lt", idx, vec![sym("imm-i"), 0]];
     let has_end = ((mode == "both") || (mode == "end"));
     if ((span > 1) && (mode == "range")) {
         vec![vec!["subk", len_2, span], vec!["l.ugt", idx, sym("tmp")]]
+    } else if ((span > 1) && (mode == "bounded") && al_eq(xa_air_v_op_tag(idx), sym("imm-i"))) {
+        vec![vec!["l.lt", len_2, vec![sym("imm-i"), (xa_air_v_op_arg1(idx) + span)]]]
+    } else if ((span > 1) && (mode == "bounded")) {
+        vec![vec!["addk", idx, span], vec!["l.lt", len_2, sym("tmp")]]
     } else if (!(al_truthy(&(has_end)) || (mode == "neg") || (mode == "none"))) {
         panic!("{}", concat("xa-air-rt: unknown typed Alien-S check mode ", mode.to_string()));
     } else if ((span > 1) && al_truthy(&(has_end))) {
@@ -1464,15 +1510,31 @@ pub fn xa_air_rt_s_width_ty(w: Val) -> Val {
     }
 }
 
-/// Adds the field offset after checking the base. A literal base index stays a single displacement.
-pub fn xa_air_rt_s_add_off(idx: Val, off: Val, st: Val) -> Val {
+/// Forms the `(base . offset)` address of a checked access once the base index is validated. A literal base index
+/// stays a single displacement; a variable one with a field offset becomes `ptr + idx` plus an immediate offset, so
+/// the backend folds the field offset into the memory operand instead of materializing `idx + off` and `ptr + that`.
+pub fn xa_air_rt_s_addr(ptr: Val, idx: Val, off: Val, st: Val) -> Val {
     if (off == 0) {
-        cons(idx, st)
+        cons(cons(ptr, idx), st)
     } else if al_eq(xa_air_v_op_tag(idx), sym("imm-i")) {
-        cons(vec![sym("imm-i"), xa_air_opt_i64_wrap((xa_air_v_op_arg1(idx) + off))], st)
+        cons(cons(ptr, vec![sym("imm-i"), xa_air_opt_i64_wrap((xa_air_v_op_arg1(idx) + off))]), st)
     } else {
-        let r = xa_air_rt_emit1("fo_", "i64", "l.add", vec![idx, vec![sym("imm-i"), off]], st);
-        cons(head(head(r)), tail(r))
+        let key = concat(ptr.to_string(), concat(" ", idx.to_string()));
+        let pc = xa_air_rt_st_pcache(st);
+        let hit = if (al_eq(xa_air_v_op_tag(ptr), sym("var")) && al_eq(xa_air_v_op_tag(idx), sym("var"))) {
+            assoc(key, pc)
+        } else {
+            None
+        };
+        if (!hit.is_none()) {
+            cons(cons(tail(hit), vec![sym("imm-i"), off]), st)
+        } else {
+            let r = xa_air_rt_emit1("pa_", "ptr", "l.ptr.add", vec![ptr, idx], st);
+            cons(
+                cons(head(head(r)), vec![sym("imm-i"), off]),
+                xa_air_rt_st_set_pcache(tail(r), cons(cons(key, head(head(r))), pc))
+            )
+        }
     }
 }
 
@@ -1487,9 +1549,9 @@ pub fn xa_air_rt_s_load_w(w: Val, off: Val, mode: Val, ptr: Val, len_2: Val, idx
     };
     let specs = xa_air_rt_s_idx_specs(mode, len_2, idx, (off + w));
     let st1 = (if specs.is_none() { st } else { xa_air_rt_s_guarded(specs, st) });
-    let aoff = xa_air_rt_s_add_off(idx, off, st1);
+    let ad = xa_air_rt_s_addr(ptr, idx, off, st1);
     let mty = xa_air_rt_s_width_ty(w);
-    let ld = xa_air_rt_emit1("ld_", mty, "l.load", vec![vec![sym("imm-type"), mty], ptr, head(aoff)], tail(aoff));
+    let ld = xa_air_rt_emit1("ld_", mty, "l.load", vec![vec![sym("imm-type"), mty], head(head(ad)), tail(head(ad))], tail(ad));
     if (w == 8) {
         ld
     } else {
@@ -1497,8 +1559,17 @@ pub fn xa_air_rt_s_load_w(w: Val, off: Val, mode: Val, ptr: Val, len_2: Val, idx
     }
 }
 
+/// True when a stored operand is an integer literal already inside the unsigned width range `0..vmax`.
+pub fn xa_air_rt_s_imm_fits_p(val: Val, vmax: Val) -> Val {
+    (
+        al_eq(xa_air_v_op_tag(val), sym("imm-i")) &&
+        ((xa_air_v_op_arg1(val) >= 0) && (xa_air_v_op_arg1(val) <= vmax))
+    )
+}
+
 /// Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
-/// Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before storing.
+/// Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before
+/// storing; an in-range literal needs no value guard.
 pub fn xa_air_rt_s_put_w(w: Val, off: Val, mode: Val, ptr: Val, len_2: Val, idx: Val, val: Val, st: Val) -> Val {
     let ok_off = if (numberp(off) && (off >= 0) && ((off + w) <= 65544)) {
         true
@@ -1507,19 +1578,20 @@ pub fn xa_air_rt_s_put_w(w: Val, off: Val, mode: Val, ptr: Val, len_2: Val, idx:
     };
     let ispecs = xa_air_rt_s_idx_specs(mode, len_2, idx, (off + w));
     let vmax = (if (w == 1) { 255 } else { (if (w == 2) { 65535 } else { (if (w == 4) { 4294967295 } else { -1 }) }) });
-    let specs = if (vmax >= 0) {
+    let lit_p = (if (vmax >= 0) { xa_air_rt_s_imm_fits_p(val, vmax) } else { None });
+    let specs = if ((vmax >= 0) && (!al_truthy(&(lit_p)))) {
         xa_append_fast(ispecs, vec![vec!["l.ugt", val, vec![sym("imm-i"), vmax]]])
     } else {
         ispecs
     };
     let st1 = (if specs.is_none() { st } else { xa_air_rt_s_guarded(specs, st) });
-    let aoff = xa_air_rt_s_add_off(idx, off, st1);
+    let ad = xa_air_rt_s_addr(ptr, idx, off, st1);
     let mty = xa_air_rt_s_width_ty(w);
     if (w == 8) {
-        xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), "i64"], ptr, head(aoff), val], tail(aoff))
+        xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), mty], head(head(ad)), tail(head(ad)), val], tail(ad))
     } else {
-        let tval = xa_air_rt_emit1("cv_", mty, "l.trunc", vec![vec![sym("imm-type"), mty], val], tail(aoff));
-        xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), mty], ptr, head(aoff), head(head(tval))], tail(tval))
+        let tval = xa_air_rt_emit1("cv_", mty, "l.trunc", vec![vec![sym("imm-type"), mty], val], tail(ad));
+        xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), mty], head(head(ad)), tail(head(ad)), head(head(tval))], tail(tval))
     }
 }
 

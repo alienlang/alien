@@ -1391,6 +1391,13 @@ function xaAcrLibStopRoutines() {
                   ],
                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520n]], 0n, 0n],
                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520n]], 8n, 0n],
+                  [
+                    sym("call-void"),
+                    "rt_acr_lib_drain_cap_list",
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600n]], 0n]
+                  ],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600n]], 0n, 0n],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600n]], 8n, 0n],
                   [sym("call-void"), "rt_acr_lib_drain_old_mags", sym("tc")],
                   [sym("call-void"), "rt_lib_tc_free", sym("tc")],
                   [
@@ -1578,6 +1585,9 @@ function xaAcrLibFreeRoutines() {
             [sym("call-void"), "rt_pal_munmap_raw", sym("tbl"), 262144n]
           ]
         ],
+        [sym("call-void"), "rt_acr_upb_stg_drain"],
+        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_cap"]], 0n, 0n],
+        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_miss"]], 0n, 0n],
         [
           sym("store-rel"),
           sym("i64"),
@@ -2463,7 +2473,10 @@ function xaAcrCompileX64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
       const t0 = xaAirM4bTrampCloIrOpts(null, true);
       const t1 = xaAirM4bTrampTryUnwindIrTd(t0, true, (al_truthy(libP) ? libP : hasFfi));
       const t2 = xaAirM4bTrampParSbIrTd(t1, true, true);
-      const trampIr = xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), null, null), tail(pswap));
+      const trampIr = xaRtFfiBmi2MaybeAppend(
+        xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), null, null), tail(pswap)),
+        rtMod
+      );
       const expIr = xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs);
       const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), td1, fnLblMap);
       const saP = xaObjSaAnchorP(libP, exps, cbs);

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -174,7 +174,10 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
     let __th_14 = xa_sb_put("rt_aead_hw_probe", vec!["rt_aead_hw_probe", None, 1], __th_13);
     let __th_15 = xa_sb_put("rt_aead_aes128_ecb_hw", vec!["rt_aead_aes128_ecb_hw", None, 1], __th_14);
     let __th_16 = xa_sb_put("rt_aead_aes128_gcm_hw", vec!["rt_aead_aes128_gcm_hw", None, 1], __th_15);
-    xa_sb_put("rt_aead_chacha20_avx2", vec!["rt_aead_chacha20_avx2", None, 1], __th_16)
+    let __th_17 = xa_sb_put("rt_aead_chacha20_avx2", vec!["rt_aead_chacha20_avx2", None, 1], __th_16);
+    let __th_18 = xa_sb_put("rt_ffi_bmi2_probe", vec!["rt_ffi_bmi2_probe", None, 1], __th_17);
+    let __th_19 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["rt_ffi_leb128_dec_bmi2", None, 5], __th_18);
+    xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["rt_ffi_leb128_enc_bmi2", None, 5], __th_19)
 }
 
 /// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -190,7 +193,16 @@ pub fn xa_air_rt_target_x64_sysv_p(target: Val) -> Val {
     }
 }
 
-/// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 AEAD stubs.
+/// True when `target` (string or target descriptor) uses x86-64 SysV ABI for BMI2 LEB128 HW leaves.
+pub fn xa_air_rt_target_x64_sysv_bmi2_p(target: Val) -> Val {
+    let ch = xa_air_rt_target_chain(target);
+    (
+        (!(xa_air_rt_in_list_p("x86-64", ch)).is_none()) &&
+        (xa_air_rt_in_list_p("windows", ch)).is_none()
+    )
+}
+
+/// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
 pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
     if al_truthy(&(xa_air_rt_target_windows_p(target))) {
         let data_list = vec![
@@ -216,15 +228,24 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
             xa_air_rt_w2s_routines(),
             xa_air_rt_w2p_routines(),
             xa_air_rt_pal_routines(),
+            xa_air_rt_pal_ffi_bmi2_nonx64_stubs(),
             xa_air_rt_pal_win_routines()
         ];
         let dlist = xa_air_rt_flatten_data(data_list, None);
         let routines = xa_air_rt_merge_routine_groups(routine_lists, None);
         xa_append_fast(dlist, routines)
-    } else if (!al_truthy(&(xa_air_rt_target_x64_sysv_p(target)))) {
-        xa_append_fast(xa_air_rt_full_merged_forms(), xa_air_rt_w1d_aead_nonx64_stubs())
     } else {
-        xa_air_rt_full_merged_forms()
+        let f0 = xa_air_rt_full_merged_forms();
+        let f1 = if al_truthy(&(xa_air_rt_target_x64_sysv_p(target))) {
+            f0
+        } else {
+            xa_append_fast(f0, xa_air_rt_w1d_aead_nonx64_stubs())
+        };
+        if al_truthy(&(xa_air_rt_target_x64_sysv_bmi2_p(target))) {
+            f1
+        } else {
+            xa_append_fast(f1, xa_air_rt_pal_ffi_bmi2_nonx64_stubs())
+        }
     }
 }
 
@@ -575,6 +596,8 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["ffi_f64_dot_norm_ptr", 3, "rt_ffi_f64_dot_norm_ptr"],
         vec!["ffi_alloc_buf", 1, "rt_ffi_alloc_buf"],
         vec!["ffi_free_buf", 2, "rt_ffi_free_buf"],
+        vec!["ffi_state_get", 0, "rt_ffi_state_get"],
+        vec!["ffi_state_set", 1, "rt_ffi_state_set"],
         vec!["ffi_secret_alloc", 1, "rt_ffi_secret_alloc"],
         vec!["ffi_zeroize", 2, "rt_ffi_zeroize"],
         vec!["sys_fd_read_ptr", 3],
@@ -2041,6 +2064,9 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_aead_aes128_ecb_hw",
         "rt_aead_aes128_gcm_hw",
         "rt_aead_chacha20_avx2",
+        "rt_ffi_bmi2_probe",
+        "rt_ffi_leb128_dec_bmi2",
+        "rt_ffi_leb128_enc_bmi2",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
@@ -2068,6 +2094,7 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_val_empty_str",
         "rt_user_cli_list",
         "rt_cli_call_args",
+        "rt_ffi_state_root",
         "rt_static_roots_end",
         "rt_str_empty",
         "rt_jit_symtab",

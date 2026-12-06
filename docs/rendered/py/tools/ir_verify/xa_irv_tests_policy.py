@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 8 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 9 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -8,6 +8,16 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
+    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Build a 6-element MIR dump fixture with explicit jump-table metadata `jtbls`.
@@ -605,8 +615,92 @@ def xav_pol_neg_call_cases() -> list[Any]:
             True,
             xav_pol_dump("xfn_v1n24", 0, [[0, "xfn_v1n24"], [18, 5], [1, 5, 4], [20, 0], [1, 4, 5], [19, 5], [21], [47, "xfn_other_unit"]]),
             "quad-label data word names a non-entry code label or forbidden runtime label: xfn_other_unit"
+        ],
+        [
+            "v1-neg-ubnd-post-call",
+            None,
+            xav_pol_jtbl_dump("xfn_v1n25", 0, [
+                [0, "xfn_v1n25"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 0, 0],
+                [4, 7, 7],
+                [9, "rt_b_car"],
+                [15, 11, "xjtbl_v1n25"],
+                [44, 11, 11, 0],
+                [60, 11],
+                [0, "xjta_v1n25"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [0, "xjtd_v1n25"],
+                [4, 0, 15],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ], [["xjtbl_v1n25", "xjta_v1n25", "xjtd_v1n25"]]),
+            "not proven in [0, 2)"
+        ],
+        [
+            "v1-neg-escape-xchg-rbp",
+            None,
+            xav_pol_dump("xfn_v1n26", 0, [[0, "xfn_v1n26"], [18, 5], [1, 5, 4], [20, 0], [73, 7, 0, 5], [1, 4, 5], [19, 5], [21]]),
+            "frame-derived address escapes through a memory store"
         ]
     ]
+
+# Unit checks for 19-lane bit-packed rslots (slots 18, 19, 37, 38, 39, unknown tag overflow, ov-merge)
+# and standalone `xav-amir-step-inst` call ubnd clearing.
+# local
+def xav_run_rslots_ubnd_unit_tests(rt_a: list[Any]):
+    a18 = xav_rs_put(0, -160, sym("alloc"))
+    a19 = xav_rs_put(0, -168, sym("alloc"))
+    f19 = xav_rs_put(0, -168, sym("fx"))
+    a37 = xav_rs_put(0, -312, sym("alloc"))
+    a38 = xav_rs_put(0, -320, sym("alloc"))
+    a39 = xav_rs_put(0, -328, sym("alloc"))
+    f39 = xav_rs_put(0, -328, sym("fx"))
+    c0 = xav_rs_put(0, -16, sym("custom"))
+    c39 = xav_rs_put(0, -328, sym("custom"))
+    st_pre = xav_amir_mk_st(-16, 0, 3, 4096, 0, 1515543125, 0, None, 0, 0, {}, map_put({}, 0, 2), 1)
+    okc, st_post, _errc = xav_amir_step_inst(
+    [9, "rt_b_car"],
+    None,
+    1515543125,
+    0,
+    0,
+    st_pre,
+    "u_call",
+    0,
+    0,
+    None,
+    {},
+    rt_a,
+    {}
+)
+    if (not (al_eq(xav_rs_get(xav_rslots_merge(a18, 0), -160), True) and
+        al_eq(xav_rs_get(xav_rslots_merge(a19, 0), -168), True) and
+        al_eq(xav_rs_get(xav_rslots_merge(a19, f19), -168), True) and
+        al_eq(xav_rs_get(xav_rslots_merge(a19, a19), -168), sym("alloc")) and
+        al_eq(xav_rs_get(xav_rslots_merge(a37, 0), -312), True) and
+        al_eq(xav_rs_get(xav_rslots_merge(a38, 0), -320), True) and
+        al_eq(xav_rs_get(xav_rslots_merge(a39, 0), -328), True) and
+        al_eq(xav_rs_get(xav_rslots_merge(a39, f39), -328), True) and
+        al_eq(xav_rs_get(xav_rslots_merge(a39, a39), -328), sym("alloc")))):
+        return (None, "rslots unit failed: slot 18/19/39 'alloc merge mismatch")
+    elif (not (al_eq(xav_rs_get(c0, -16), sym("custom")) and
+        al_truthy(xav_amir_rslots_has_gc_p(c0, True, True, 1)) and
+        (xav_rs_get(xav_rslots_merge(f39, c39), -328) is None) and
+        (xav_rs_get(xav_rslots_drop_fx(f19), -168) is None))):
+        return (None, "rslots unit failed: unknown tag overflow or drop-fx mismatch")
+    elif (not (al_truthy(okc) and
+        al_num_eq(al_at(st_post, 12), 0) and
+        al_num_eq(al_len(al_at(st_post, 11)), 0))):
+        return (None, "ubnd unit failed: standalone xav-amir-step-inst did not clear rax ubnd on call")
+    else:
+        return (True, None)
 
 # Run all positive Phase V1 policy checks against Tier A and (where marked) Tier B tables.
 # local
@@ -650,17 +744,21 @@ def xav_run_pol_neg_loop(cases: list[Any], rt_a: list[Any], rt_b: list[Any], cnt
         else:
             return xav_run_pol_neg_loop(tail(cases), rt_a, rt_b, al_wrap((cnt + 1)))
 
-# Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives).
+# Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives + rslots/ubnd units).
 def xav_run_v1_policy_tests(rt_a: list[Any]):
     rt_b = xav_make_rt_tables_opts(True)
     negs = append(xav_pol_neg_jtbl_cases(), xav_pol_neg_call_cases())
-    okp, np, errp = xav_run_pol_pos_loop(xav_pol_pos_cases(), rt_a, rt_b, 0)
-    if (okp is None):
-        return (None, 0, 0, errp)
+    oku, erru = xav_run_rslots_ubnd_unit_tests(rt_a)
+    if (oku is None):
+        return (None, 0, 0, erru)
     else:
-        okn, nn, errn = xav_run_pol_neg_loop(negs, rt_a, rt_b, 0)
-        if (okn is None):
-            return (None, np, nn, errn)
+        okp, np, errp = xav_run_pol_pos_loop(xav_pol_pos_cases(), rt_a, rt_b, 0)
+        if (okp is None):
+            return (None, 0, 0, errp)
         else:
-            return (True, np, nn, None)
+            okn, nn, errn = xav_run_pol_neg_loop(negs, rt_a, rt_b, 0)
+            if (okn is None):
+                return (None, np, nn, errn)
+            else:
+                return (True, np, nn, None)
 

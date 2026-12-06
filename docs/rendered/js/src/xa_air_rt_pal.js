@@ -150,6 +150,8 @@ function xaAirRtPalData() {
     [sym("data"), "rt_d_ffi_oob", "string", "FFI: length or capacity out of bounds\n"],
     [sym("data"), "rt_d_ffi_not_u8v_or_str", "string", "FFI: expected u8-vec or str\n"],
     [sym("data"), "rt_d_ffi_ptr_ovf", "string", "FFI: pointer arithmetic overflow\n"],
+    [sym("data"), "rt_d_ffi_state_thread", "string", "FFI: ffi-state-get/set requires main thread\n"],
+    [sym("data"), "rt_d_ffi_bmi2_flags", "raw", [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n]],
     [
       sym("data"),
       "rt_d_pow10_16",

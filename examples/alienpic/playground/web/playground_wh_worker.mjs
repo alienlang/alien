@@ -1,6 +1,7 @@
 // examples/alienpic/playground/web/playground_wh_worker.mjs
 // Dedicated ES-module Web Worker hosting alienpic_warehouse.wasm (AlienDW ALNDW1 + SQL-99).
-// Echoes (workerGen, resetEpoch, catalogRev) on every response for host 3-tuple admission checks.
+// Echoes (workerGen, resetEpoch, catalogRev) on every response for host 3-tuple admission checks,
+// and supports AlienOS 2-phase staged linear ArrayBuffer transfers (STAGE_TRANSFER -> IPC_RELEASE/IPC_DISCARD).
 
 const TE = new TextEncoder();
 const TD = new TextDecoder();
@@ -9,6 +10,7 @@ let exp = null;
 let workerGen = 0;
 let resetEpoch = 0;
 let catalogRev = 0;
+const stagedTransfers = new Map();
 let catalog = {
   users_dim_b64: "",
   account_events_b64: "",
@@ -16,6 +18,16 @@ let catalog = {
   account_delta_b64: "",
   engagement_delta_b64: "",
 };
+
+function bytesToB64(bytes) {
+  if (!bytes || bytes.length === 0) return "";
+  let bin = "";
+  const chunk = 8192;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
 
 function callWasm(fnName, inBytes, initCap = 524288) {
   if (!exp) throw new Error("Warehouse Wasm not initialized");
@@ -55,13 +67,28 @@ function callWasm(fnName, inBytes, initCap = 524288) {
   }
 }
 
+function applyCatalogPayload(candCatalog, nextResetEpoch, nextCatalogRev, id, type, t0) {
+  const summary = callWasm("wh_summary_fast", TE.encode(JSON.stringify(candCatalog)));
+  if (!summary.ok) {
+    return {
+      id, type, workerGen, resetEpoch, catalogRev,
+      ok: false, data: summary, error: summary.error || "LOAD_CATALOG rejected", ms: performance.now() - t0,
+    };
+  }
+  resetEpoch = Number(nextResetEpoch || 0);
+  catalogRev = Number(nextCatalogRev || 0);
+  catalog = candCatalog;
+  return { id, type, workerGen, resetEpoch, catalogRev, ok: true, data: summary, error: "", ms: performance.now() - t0 };
+}
+
 async function handleMsg(msg) {
   const t0 = performance.now();
   const { id, type } = msg;
   if (type === "INIT") {
-    workerGen = msg.workerGen | 0;
-    resetEpoch = msg.resetEpoch | 0;
-    catalogRev = msg.catalogRev | 0;
+    workerGen = Number(msg.workerGen || 0);
+    resetEpoch = Number(msg.resetEpoch || 0);
+    catalogRev = Number(msg.catalogRev || 0);
+    stagedTransfers.clear();
     let inst;
     if (msg.wasmModule instanceof WebAssembly.Module) {
       inst = await WebAssembly.instantiate(msg.wasmModule, {});
@@ -76,7 +103,48 @@ async function handleMsg(msg) {
     return { id, type, workerGen, resetEpoch, catalogRev, ok: true, ms: performance.now() - t0 };
   }
 
-  if (type === "LOAD_CATALOG") {
+  // AlienOS 2-phase linear IPC staging: store transferred ArrayBuffer without applying until IPC_RELEASE!
+  if (type === "STAGE_TRANSFER") {
+    const xid = String(msg.xid || "");
+    if (!xid) return { id, type, workerGen, resetEpoch, catalogRev, ok: false, error: "Missing transfer xid", ms: 0 };
+    const buf = msg.transferBuf instanceof ArrayBuffer
+      ? new Uint8Array(msg.transferBuf)
+      : (msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(0));
+    stagedTransfers.set(xid, { bytes: buf, op: String(msg.op || ""), meta: msg.meta || {} });
+    return { id, type, workerGen, resetEpoch, catalogRev, ok: true, xid, byteLength: buf.length, ms: performance.now() - t0 };
+  }
+
+  if (type === "IPC_DISCARD") {
+    const xid = String(msg.xid || "");
+    stagedTransfers.delete(xid);
+    return { id, type, workerGen, resetEpoch, catalogRev, ok: true, xid, ms: performance.now() - t0 };
+  }
+
+  if (type === "IPC_RELEASE") {
+    const xid = String(msg.xid || "");
+    const staged = stagedTransfers.get(xid);
+    if (!staged) {
+      return { id, type, workerGen, resetEpoch, catalogRev, ok: false, xid, error: `Unknown staged transfer ${xid}`, ms: 0 };
+    }
+    stagedTransfers.delete(xid);
+    if (staged.op === "VALIDATE_IMPORT") {
+      const res = callWasm("wh_validate_import", staged.bytes, 65536);
+      return { id, type, workerGen, resetEpoch, catalogRev, ok: !!res.ok, xid, data: res, error: res.error || "", ms: performance.now() - t0 };
+    }
+    if (staged.op === "STAGE_TABLE" || staged.op === "BOOTSTRAP_STARTER_TABLE") {
+      const field = String(staged.meta?.field || "");
+      const allowed = new Set(["users_dim_b64", "account_events_b64", "engagement_events_b64", "account_delta_b64", "engagement_delta_b64"]);
+      if (!allowed.has(field)) {
+        return { id, type, workerGen, resetEpoch, catalogRev, ok: false, xid, error: `Invalid catalog field ${field}`, ms: 0 };
+      }
+      const cand = { ...catalog, [field]: bytesToB64(staged.bytes) };
+      const r = applyCatalogPayload(cand, staged.meta?.resetEpoch ?? resetEpoch, staged.meta?.catalogRev ?? catalogRev, id, type, t0);
+      return { ...r, xid };
+    }
+    return { id, type, workerGen, resetEpoch, catalogRev, ok: false, xid, error: `Unsupported staged op ${staged.op}`, ms: 0 };
+  }
+
+  if (type === "LOAD_CATALOG" || type === "BOOTSTRAP_STARTER") {
     const candCatalog = {
       users_dim_b64: msg.catalog?.users_dim_b64 || "",
       account_events_b64: msg.catalog?.account_events_b64 || "",
@@ -84,18 +152,13 @@ async function handleMsg(msg) {
       account_delta_b64: msg.catalog?.account_delta_b64 || "",
       engagement_delta_b64: msg.catalog?.engagement_delta_b64 || "",
     };
-    const summary = callWasm("wh_summary_fast", TE.encode(JSON.stringify(candCatalog)));
-    if (!summary.ok) {
-      return { id, type, workerGen, resetEpoch, catalogRev, ok: false, data: summary, error: summary.error || "LOAD_CATALOG rejected", ms: performance.now() - t0 };
-    }
-    resetEpoch = msg.resetEpoch | 0;
-    catalogRev = msg.catalogRev | 0;
-    catalog = candCatalog;
-    return { id, type, workerGen, resetEpoch, catalogRev, ok: true, data: summary, error: "", ms: performance.now() - t0 };
+    return applyCatalogPayload(candCatalog, msg.resetEpoch, msg.catalogRev, id, type, t0);
   }
 
   if (type === "VALIDATE_IMPORT") {
-    const rawBytes = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes || 0);
+    const rawBytes = msg.transferBuf instanceof ArrayBuffer
+      ? new Uint8Array(msg.transferBuf)
+      : (msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes || 0));
     const res = callWasm("wh_validate_import", rawBytes, 65536);
     return { id, type, workerGen, resetEpoch, catalogRev, ok: !!res.ok, data: res, error: res.error || "", ms: performance.now() - t0 };
   }

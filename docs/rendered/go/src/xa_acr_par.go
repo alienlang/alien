@@ -1100,7 +1100,7 @@ func xaAcrParFutureAbi() any {
 				},
 			},
 			[]any{alSym("call-void"), "rt_acr_ensure_sched"},
-			[]any{alSym("call-void"), "rt_w2p_fut_drain_dead", []any{alSym("tc-load"), alSym("base")}},
+			[]any{alSym("call-void"), "rt_w2p_fut_gc_pressure"},
 			[]any{
 				alSym("let*"),
 				[]any{

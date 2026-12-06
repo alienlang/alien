@@ -5127,22 +5127,55 @@ func xaAirOptLFnCore(fn0 any) any {
 	tr := func() any { if (nb <= 1) { return alCons(srBlks, nil) }; return xaAirOptLJumpThreadCoreOpt(srBlks, hasHcase) }()
 	rr0 := func() any { if (alTruthy(alTail(tr)) || alTruthy(hasHcase)) { return nil }; return srRr }()
 	sp := func() any { if (nb <= 1) { return alCons(alHead(tr), nil) }; return xaAirOptLSbPosCore(alHead(tr), blkidx0, rr0, hasHnd, hasHcase) }()
-	tr0 := func() any { if alTruthy(alTail(sp)) { return xaAirOptLJumpThreadCoreOpt(alHead(sp), hasHcase) }; return alCons(alHead(sp), nil) }()
-	rr1 := func() any { if alTruthy(alTail(sp)) { return nil }; return rr0 }()
+	spBlks := alHead(sp)
+	spNb := alLen(spBlks)
+	spGrown := (!(spNb == nb))
+	blkidx1 := func() any { if alTruthy(spGrown) { return xaAirOptLBuildBlkidx(spBlks, 0, spNb, map[any]any{}) }; return blkidx0 }()
+	valtbl1 := func() any {
+		if alTruthy(spGrown) {
+			vr1 := xaAirOptRebuildVtLoop(spBlks, 0, spNb, map[any]any{}, nil, 0)
+			if (vr1 == nil) {
+				return valtbl0
+			} else {
+				return nth(0, vr1)
+			}
+		} else {
+			return valtbl0
+		}
+	}()
+	sp2 := func() any { if alTruthy(alTail(sp)) { return xaAirOptLSbPosCore(spBlks, blkidx1, nil, hasHnd, hasHcase) }; return alCons(spBlks, nil) }()
+	spBlks2 := alHead(sp2)
+	sp2Nb := alLen(spBlks2)
+	sp2Grown := (!(sp2Nb == spNb))
+	blkidx2 := func() any { if alTruthy(sp2Grown) { return xaAirOptLBuildBlkidx(spBlks2, 0, sp2Nb, map[any]any{}) }; return blkidx1 }()
+	valtbl2 := func() any {
+		if alTruthy(sp2Grown) {
+			vr2 := xaAirOptRebuildVtLoop(spBlks2, 0, sp2Nb, map[any]any{}, nil, 0)
+			if (vr2 == nil) {
+				return valtbl1
+			} else {
+				return nth(0, vr2)
+			}
+		} else {
+			return valtbl1
+		}
+	}()
+	tr0 := func() any { if (alTruthy(alTail(sp)) || alTruthy(alTail(sp2))) { return xaAirOptLJumpThreadCoreOpt(spBlks2, hasHcase) }; return alCons(spBlks2, nil) }()
+	rr1 := func() any { if (alTruthy(alTail(sp)) || alTruthy(alTail(sp2))) { return nil }; return rr0 }()
 	sc := func() any {
-		if (nb <= 1) {
+		if (sp2Nb <= 1) {
 			return []any{
 				alHead(tr0),
-				blkidx0,
+				blkidx2,
 				nil,
-				func() any { if (nb == 1) { return alCons([]any{0}, alPut(map[any]any{}, 0, 0)) }; return nil }(),
+				func() any { if (sp2Nb == 1) { return alCons([]any{0}, alPut(map[any]any{}, 0, 0)) }; return nil }(),
 			}
 		} else {
 			return xaAirOptLSimpCfgCore(
 				alHead(tr0),
 				blocks0,
-				blkidx0,
-				valtbl0,
+				blkidx2,
+				valtbl2,
 				rr1,
 				alOr(hasHnd, func() any { return hasHcase }),
 				hasHcase,
@@ -5153,7 +5186,7 @@ func xaAirOptLFnCore(fn0 any) any {
 	scBlkidx := nth(1, sc)
 	scChg := nth(2, sc)
 	scRr := nth(3, sc)
-	gv := xaAirOptGvnJt(scBlks, scBlkidx, scRr, nil, valtbl0, hasHnd, hasHcase)
+	gv := xaAirOptGvnJt(scBlks, scBlkidx, scRr, nil, valtbl2, hasHnd, hasHcase)
 	tr1 := func() any { if alTruthy(nth(2, gv)) { return xaAirOptLJumpThreadCoreOpt(alHead(gv), hasHcase) }; return alCons(alHead(gv), nil) }()
 	fd := xaAirOptLFuseDiamondsCore(alHead(tr1), scBlkidx, hasHnd, hasHcase)
 	pr := xaAirOptPruneUnreachableWithRpo(

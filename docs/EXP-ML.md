@@ -1,6 +1,6 @@
 # Alien-ML: Full-Stack Machine Learning Extension (`exp.ml`)
 
-Status: **Design v3.1 (Converged: Unanimous APPROVE from Opus, Codex, Neon)** (2026-12-03)
+Status: **Design v3.1 (Converged: Unanimous APPROVE from Opus, Codex, Neon; Milestones M0-M14 Landed on `main`)** (2026-12-03, updated 2026-12-06)
 Scope: **Opt-in Extension** (`lib/exp/ml/`, `ext/ml/`, `tests/ml/`, `examples/ml/`)
 Core Alien Impact: **Zero bytes added to core compiler (`src/xa_*.aln`), embedded stdlib, or default static ELF64 binaries**
 
@@ -406,77 +406,77 @@ These functions return `(ok . payload)` or `(err . message)`. Thread the returne
 
 **Hard Rule**: Never begin Milestone `k+1` until Milestone `k` passes **100% of its functional, numerical, tool (`ptxas`/ASan), Alien hygiene (`alien-fmt --check`, docblocks, zero core regression), and independent read-only adversarial-review gates**.
 
-### Milestone M0: Numeric Substrate & ML Test Runner
+### Milestone M0: Numeric Substrate & ML Test Runner (**Landed**)
 - **Deliverables**: `lib/exp/ml/{num,math_pure,bin_codec,philox}.aln`, `tests/ml/run_ml_tests.aln`, `tests/ml/m0_num_test.aln`, `tests/ml/fixtures/m0_golden.json`
 - **Hard Gate M0**:
-  - [ ] Live compiler probes pass for `f64` div-by-zero/NaN/`-0.0`, `f32-vec` RNE/subnormal/inf rounding, and `fx*` overflow.
-  - [ ] Wrapping `u32`/`i32` (16-bit-limb 32x32->64 mul), `u64`/`i64`, `f32-round`, and Boldo-Melquiond round-to-odd `f32-fma` match C `fmaf` bit-for-bit across midpoints (`4097.0f * 4097.0f + 2^-60`), subnormals, overflow, and signed zeros.
-  - [ ] `math_pure.aln` matches 50-digit high-precision `decimal`/`mpmath` golden fixtures within Section 3's published ULP bounds & domains (`<= 2 ULP` `f64` for `exp2`/`exp`/`log2`/`log`/`sin`/`cos`/`tanh`/`rsqrt`, `<= 4 ULP` `f64` for `pow`, and `<= 1 ULP` `f32` after `f32-round`, including `±0.0`, `±inf`, `NaN`).
-  - [ ] `bin_codec.aln` passes exhaustive all-65,536 bit-pattern tests for `f16`/`bf16` (with canonical quiet NaN rule) + corner/random `f32`/`f64`; `philox.aln` matches reference Philox-4x32-10 bit-exact.
-  - [ ] Pure `--caps none` compilation + `alien-fmt --check` + docblocks + independent adversarial review passed.
+  - [x] Live compiler probes pass for `f64` div-by-zero/NaN/`-0.0`, `f32-vec` RNE/subnormal/inf rounding, and `fx*` overflow.
+  - [x] Wrapping `u32`/`i32` (16-bit-limb 32x32->64 mul), `u64`/`i64`, `f32-round`, and Boldo-Melquiond round-to-odd `f32-fma` match C `fmaf` bit-for-bit across midpoints (`4097.0f * 4097.0f + 2^-60`), subnormals, overflow, and signed zeros.
+  - [x] `math_pure.aln` matches 50-digit high-precision `decimal`/`mpmath` golden fixtures within Section 3's published ULP bounds & domains (`<= 2 ULP` `f64` for `exp2`/`exp`/`log2`/`log`/`sin`/`cos`/`tanh`/`rsqrt`, `<= 4 ULP` `f64` for `pow`, and `<= 1 ULP` `f32` after `f32-round`, including `±0.0`, `±inf`, `NaN`).
+  - [x] `bin_codec.aln` passes exhaustive all-65,536 bit-pattern tests for `f16`/`bf16` (with canonical quiet NaN rule) + corner/random `f32`/`f64`; `philox.aln` matches reference Philox-4x32-10 bit-exact.
+  - [x] Pure `--caps none` compilation + `alien-fmt --check` + docblocks + independent adversarial review passed.
 
-### Milestone M1a: Alien-S-GPU Frontend, GPU-IR, Uniformity Verifier & SIMT Race Simulator
+### Milestone M1a: Alien-S-GPU Frontend, GPU-IR, Uniformity Verifier & SIMT Race Simulator (**Landed**)
 - **Deliverables**: `lib/exp/ml/{gpu_ir,gpu_fe,gpu_verify,simt_sim,kernels}.aln`, `tests/ml/m1a_gpu_sim_test.aln`
 - **7 Reference Kernels**: `vec_add_f32`, `axpy_f32`, `relu_f32`, `silu_f32`, `reduce_sum_f32` (warp-shfl + SMEM), `softmax_row_f32` (3-pass stable), `tiled_matmul_f32` (16x16 SMEM tiled, `i64` global indexing, non-multiple `M, N, K`).
 - **Hard Gate M1a**:
-  - [ ] All 7 kernels execute in `simt_sim.aln` across edge & non-multiple shapes (`1`, `17x23x19`, `33`, `64x48x35`) and match deterministic `f64` PyTorch golden fixtures within Section 3.1 `allclose` tolerances.
-  - [ ] Portable arithmetic & fault tests pass against independent expected values (`INT_MIN / -1`, `abs(INT_MIN)`, `div-ceil`, NaN `max`, OOB load returning `0` + setting `_err_flag` while still reaching barriers, step-limit termination).
-  - [ ] Negative suite (`>= 20` cases) confirms static rejection of type mismatch, `i32` global indexing, RO write, aliased RO used as uniform source, divergent `sync-threads` (divergent `if`, divergent loop exit, merged uniform constants), divergent/non-32-multiple `warp-shfl`, SMEM/block-dim overflow, AND simulator detection of OOB + intra/cross-block RAW, WAR, WAW, and mixed atomic/non-atomic races (including dropping either `sync-threads` in `tiled_matmul_f32`).
-  - [ ] Independent adversarial review passed.
+  - [x] All 7 kernels execute in `simt_sim.aln` across edge & non-multiple shapes (`1`, `17x23x19`, `33`, `64x48x35`) and match deterministic `f64` PyTorch golden fixtures within Section 3.1 `allclose` tolerances.
+  - [x] Portable arithmetic & fault tests pass against independent expected values (`INT_MIN / -1`, `abs(INT_MIN)`, `div-ceil`, NaN `max`, OOB load returning `0` + setting `_err_flag` while still reaching barriers, step-limit termination).
+  - [x] Negative suite (`>= 20` cases) confirms static rejection of type mismatch, `i32` global indexing, RO write, aliased RO used as uniform source, divergent `sync-threads` (divergent `if`, divergent loop exit, merged uniform constants), divergent/non-32-multiple `warp-shfl`, SMEM/block-dim overflow, AND simulator detection of OOB + intra/cross-block RAW, WAR, WAW, and mixed atomic/non-atomic races (including dropping either `sync-threads` in `tiled_matmul_f32`).
+  - [x] Independent adversarial review passed.
 
-### Milestone M1b: PTX Emitter, PTX Semantic Interpreter & Real `ptxas`/`nvdisasm` Gate
+### Milestone M1b: PTX Emitter, PTX Semantic Interpreter & Real `ptxas`/`nvdisasm` Gate (**Landed**)
 - **Deliverables**: `lib/exp/ml/{ptx_emit,ptx_interp}.aln`, `tests/ml/m1b_ptx_test.aln`
 - **Hard Gate M1b**:
-  - [ ] **`ptx_interp(ptx_emit(ir)) == simt_sim(ir)`** bit-for-bit on all 7 deterministic reference kernels + portable arithmetic/fault/clamp edge cases (and deterministic-order atomic parity).
-  - [ ] Real NVIDIA `ptxas` passes on BOTH CUDA 12.0 and CUDA 13.3 for BOTH `--gpu-name=sm_80` (`.version 7.0`) and `--gpu-name=sm_90` (`.version 7.8`), with `0` errors and `0 bytes spill stores/loads`; `nvdisasm` confirms valid SASS (`FFMA`/`LDG`/`LDS`/`BAR`/`SHFL`).
-  - [ ] Independent adversarial review passed.
+  - [x] **`ptx_interp(ptx_emit(ir)) == simt_sim(ir)`** bit-for-bit on all 7 deterministic reference kernels + portable arithmetic/fault/clamp edge cases (and deterministic-order atomic parity).
+  - [x] Real NVIDIA `ptxas` passes on BOTH CUDA 12.0 and CUDA 13.3 for BOTH `--gpu-name=sm_80` (`.version 7.0`) and `--gpu-name=sm_90` (`.version 7.8`), with `0` errors and `0 bytes spill stores/loads`; `nvdisasm` confirms valid SASS (`FFMA`/`LDG`/`LDS`/`BAR`/`SHFL`).
+  - [x] Independent adversarial review passed.
 
-### Milestone M2a: Host-Device Runtime Daemon (`alien_ml_rt.c`), C11 Lowering & Mock `libcuda`
+### Milestone M2a: Host-Device Runtime Daemon (`alien_ml_rt.c`), C11 Lowering & Mock `libcuda` (**Landed**)
 - **Deliverables**: `ext/ml/{alien_ml_rt.c,mock_libcuda.c}`, `lib/exp/ml/{cpu_emit,runtime}.aln`, `tests/ml/m2a_rt_test.aln`
 - **Hard Gate M2a**:
-  - [ ] `alien-ml-rt` builds with `cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -ldl -lm` AND passes full suite under `-fsanitize=address,undefined` with zero leaks/UB.
-  - [ ] Security, lifecycle & protocol tests: `0700` flock-guarded session dir + `0600` blobs + `0700` SHA-256-verified `.so` cache; `PR_SET_PDEATHSIG` + `getppid()` race guard cleans up on parent `SIGKILL`; protocol fuzzer passes malformed lines, oversized lengths, stale/donated gen tags, cross-epoch donation ownership transfer, aliased `KERNEL_LAUNCH` rejection, pre-overwrite rollback, and post-overwrite session poisoning.
-  - [ ] `cpu_emit.aln` compiles & executes all 7 M1 Alien-S-GPU kernels natively via `alien-ml-rt` (`-ffp-contract=off`), matching `simt_sim` and golden fixtures (plus atomic CAS test).
-  - [ ] `mock_libcuda.so` (`ALIEN_ML_ALLOW_MOCK=1`) verifies exact `cuInit` -> `cuDevicePrimaryCtxRetain` -> `cuCtxSetCurrent` -> `cuMemAlloc` -> `cuModuleLoadDataEx` -> `cuLaunchKernel` -> `cuStreamSynchronize` -> `cuMemFree` ABI sequence + pool reuse.
-  - [ ] 1,000-iteration `with-ml-epoch` stress test proves bounded RSS and zero leaked handles/blobs + independent adversarial review passed.
+  - [x] `alien-ml-rt` builds with `cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -ldl -lm` AND passes full suite under `-fsanitize=address,undefined` with zero leaks/UB.
+  - [x] Security, lifecycle & protocol tests: `0700` flock-guarded session dir + `0600` blobs + `0700` SHA-256-verified `.so` cache; `PR_SET_PDEATHSIG` + `getppid()` race guard cleans up on parent `SIGKILL`; protocol fuzzer passes malformed lines, oversized lengths, stale/donated gen tags, cross-epoch donation ownership transfer, aliased `KERNEL_LAUNCH` rejection, pre-overwrite rollback, and post-overwrite session poisoning.
+  - [x] `cpu_emit.aln` compiles & executes all 7 M1 Alien-S-GPU kernels natively via `alien-ml-rt` (`-ffp-contract=off`), matching `simt_sim` and golden fixtures (plus atomic CAS test).
+  - [x] `mock_libcuda.so` (`ALIEN_ML_ALLOW_MOCK=1`) verifies exact `cuInit` -> `cuDevicePrimaryCtxRetain` -> `cuCtxSetCurrent` -> `cuMemAlloc` -> `cuModuleLoadDataEx` -> `cuLaunchKernel` -> `cuStreamSynchronize` -> `cuMemFree` ABI sequence + pool reuse.
+  - [x] 1,000-iteration `with-ml-epoch` stress test proves bounded RSS and zero leaked handles/blobs + independent adversarial review passed.
 
-### Milestone M2b: Pure Graph-Building Strided Tensors & Ops (`cpu-pure` + `cpu-rt`)
+### Milestone M2b: Pure Graph-Building Strided Tensors & Ops (`cpu-pure` + `cpu-rt`) (**Landed**)
 - **Deliverables**: `lib/exp/ml/{shape,tensor,ops}.aln`, `tests/ml/m2b_tensor_ops_test.aln`
 - **Hard Gate M2b**:
-  - [ ] `shape.aln` integer shape/stride/broadcast contracts verify cleanly via `alien --verify-native` (and `--lean` when available).
-  - [ ] All core ops (`matmul`, `bmm`, broadcast unary/binary/`where`, `sum`/`mean`/`max`, `softmax`, `log-softmax`, `rmsnorm`, `layernorm`, `relu`/`silu`/`gelu`, `embedding`, `cross-entropy`, `rope`, `causal-sdpa`, zero-copy read-only views) match deterministic `f64` PyTorch golden fixtures on BOTH `cpu-pure` (`--caps none`) and `cpu-rt` (`ml-run!`) within Section 3.1 `allclose` tolerances.
-  - [ ] Independent adversarial review passed.
+  - [x] `shape.aln` integer shape/stride/broadcast contracts verify cleanly via `alien --verify-native` (and `--lean` when available).
+  - [x] All core ops (`matmul`, `bmm`, broadcast unary/binary/`where`, `sum`/`mean`/`max`, `softmax`, `log-softmax`, `rmsnorm`, `layernorm`, `relu`/`silu`/`gelu`, `embedding`, `cross-entropy`, `rope`, `causal-sdpa`, zero-copy read-only views) match deterministic `f64` PyTorch golden fixtures on BOTH `cpu-pure` (`--caps none`) and `cpu-rt` (`ml-run!`) within Section 3.1 `allclose` tolerances.
+  - [x] Independent adversarial review passed.
 
-### Milestone M3a: Pure Reverse-Mode Autodiff (`autograd.aln`)
+### Milestone M3a: Pure Reverse-Mode Autodiff (`autograd.aln`) (**Landed**)
 - **Deliverables**: `lib/exp/ml/autograd.aln`, `tests/ml/m3a_autograd_test.aln`
 - **Hard Gate M3a**:
-  - [ ] `value-and-grad` passes finite-difference gradcheck AND differential parity against `torch.autograd` across every M2b op on both `cpu-pure` and `cpu-rt`.
-  - [ ] Dedicated soundness tests pass for: equal-valued independent leaves, explicitly tied leaves, repeated edges (`mul(x, x)`), diamond DAGs, broadcast un-reduction, repeated gather indices, non-differentiable integer inputs, **Siskind-Pearlmutter `d/dx [x * d/dy(x*y)]` (both distinct `:tag` success and shared-tag foreign-leaf fail-closed check)**, **sibling traces (`z=2` & `z=3` combined in one graph)**, **unrolled 2-step training capture**, mixed partials, and second-order `grad(grad(f))`!
-  - [ ] Independent adversarial review passed.
+  - [x] `value-and-grad` passes finite-difference gradcheck AND differential parity against `torch.autograd` across every M2b op on both `cpu-pure` and `cpu-rt`.
+  - [x] Dedicated soundness tests pass for: equal-valued independent leaves, explicitly tied leaves, repeated edges (`mul(x, x)`), diamond DAGs, broadcast un-reduction, repeated gather indices, non-differentiable integer inputs, **Siskind-Pearlmutter `d/dx [x * d/dy(x*y)]` (both distinct `:tag` success and shared-tag foreign-leaf fail-closed check)**, **sibling traces (`z=2` & `z=3` combined in one graph)**, **unrolled 2-step training capture**, mixed partials, and second-order `grad(grad(f))`!
+  - [x] Independent adversarial review passed.
 
-### Milestone M3b: Static Graph Capture & Automatic Alien-S-GPU Kernel Fusion (`graph.aln`, `fuse.aln`)
+### Milestone M3b: Static Graph Capture & Automatic Alien-S-GPU Kernel Fusion (`graph.aln`, `fuse.aln`) (**Landed**)
 - **Deliverables**: `lib/exp/ml/{graph,fuse}.aln`, `tests/ml/m3b_fuse_test.aln`
 - **Hard Gate M3b**:
-  - [ ] `ml-compile` captures forward+backward graphs cleanly, rejects scalar extraction on `SymbolTensor` and unregistered realized handle captures, and passes IEEE/trap-sound CSE & rewrite tests (`-0.0`, `NaN`, non-inverse transpose, reachable trap preservation).
-  - [ ] Auto-fused Alien-S-GPU kernels (fused `bias + gelu + residual`, fused `RMSNorm`, 2-pass fused `Softmax` across `D < 32` and `D > block_size`, in-place `:alias` fused `AdamW` step) pass `ptxas` (`sm_80`/`sm_90`), `ptx_interp == simt_sim`, and `cpu_emit`, match unfused outputs & gradients within tolerance, AND demonstrate measured reduction in BOTH kernel launch count (`>= 3x`) AND wall-clock execution time (`>= 1.3x`) on `cpu-rt`.
-  - [ ] Independent adversarial review passed.
+  - [x] `ml-compile` captures forward+backward graphs cleanly, rejects scalar extraction on `SymbolTensor` and unregistered realized handle captures, and passes IEEE/trap-sound CSE & rewrite tests (`-0.0`, `NaN`, non-inverse transpose, reachable trap preservation).
+  - [x] Auto-fused Alien-S-GPU kernels (fused `bias + gelu + residual`, fused `RMSNorm`, 2-pass fused `Softmax` across `D < 32` and `D > block_size`, in-place `:alias` fused `AdamW` step) pass `ptxas` (`sm_80`/`sm_90`), `ptx_interp == simt_sim`, and `cpu_emit`, match unfused outputs & gradients within tolerance, AND demonstrate measured reduction in BOTH kernel launch count (`>= 3x`) AND wall-clock execution time (`>= 1.3x`) on `cpu-rt`.
+  - [x] Independent adversarial review passed.
 
-### Milestone M4: Model Layer (`nn`, `optim`, `ckpt`) & End-to-End `MiniGPT` Training
+### Milestone M4: Model Layer (`nn`, `optim`, `ckpt`) & End-to-End `MiniGPT` Training (**Landed**)
 - **Deliverables**: `lib/exp/ml/{nn,optim,ckpt}.aln`, `examples/ml/train_minigpt.aln`, `tests/ml/m4_model_train_test.aln`
 - **Hard Gate M4**:
-  - [ ] 2-layer `MiniGPT` loaded from shared initial `.safetensors` weights matches single-threaded deterministic PyTorch **`f32`** step-for-step across 5 `AdamW` steps (loss, logits, grads, weight deltas within Section 3.1 tolerances).
-  - [ ] `examples/ml/train_minigpt.aln` converges cleanly using whole-graph `:donate` (flat memory across 50+ steps), saves & reloads strict `.safetensors` (incl. `"__metadata__"` and negative tests for duplicate keys, bad offsets, truncation, overlap) + resumable checkpoint verified by Python, renders cleanly via `alien --render py`, and validates fused kernels via `ptxas`.
-  - [ ] Independent adversarial review passed.
+  - [x] 2-layer `MiniGPT` loaded from shared initial `.safetensors` weights matches single-threaded deterministic PyTorch **`f32`** step-for-step across 5 `AdamW` steps (loss, logits, grads, weight deltas within Section 3.1 tolerances).
+  - [x] `examples/ml/train_minigpt.aln` converges cleanly using whole-graph `:donate` (flat memory across 50+ steps), saves & reloads strict `.safetensors` (incl. `"__metadata__"` and negative tests for duplicate keys, bad offsets, truncation, overlap) + resumable checkpoint verified by Python, renders cleanly via `alien --render py`, and validates fused kernels via `ptxas`.
+  - [x] Independent adversarial review passed.
 
-### Milestone M5: Distributed Training (`dist.aln`: M5a DDP, M5b ZeRO-1 / FSDP / 1D TP) & Whole-Stack Showcase
+### Milestone M5: Distributed Training (`dist.aln`: M5a DDP, M5b ZeRO-1 / FSDP / 1D TP) & Whole-Stack Showcase (**Landed**)
 - **Deliverables**: `lib/exp/ml/dist.aln`, `ext/ml/mock_libnccl.c`, `examples/ml/train_ddp_minigpt.aln`, `tests/ml/m5_dist_test.aln`
 - **Hard Gate M5a (DDP)**:
-  - [ ] Real multi-process 2-rank and 4-rank DDP `MiniGPT` training over auth-token daemon TCP ring achieves **bit-identical weights across ranks** after every step and matches single-rank gradient-accumulated training within tolerance (including unequal valid tokens per rank, zero valid tokens edge case, unused parameters, and deliberately distinct per-rank data proving rank-invariant bucket order).
-  - [ ] Non-divisible ring sizes (`N < W`, `N % W != 0`), repeated identical collectives, unused barriers, preflight schedule mismatch, rank-drop timeout (clean `ERR_DIST_GROUP_ABORTED` with zero hangs), and `mock_libnccl.so` ABI test pass.
+  - [x] Real multi-process 2-rank and 4-rank DDP `MiniGPT` training over auth-token daemon TCP ring achieves **bit-identical weights across ranks** after every step and matches single-rank gradient-accumulated training within tolerance (including unequal valid tokens per rank, zero valid tokens edge case, unused parameters, and deliberately distinct per-rank data proving rank-invariant bucket order).
+  - [x] Non-divisible ring sizes (`N < W`, `N % W != 0`), repeated identical collectives, unused barriers, preflight schedule mismatch, rank-drop timeout (clean `ERR_DIST_GROUP_ABORTED` with zero hangs), and `mock_libnccl.so` ABI test pass.
 - **Hard Gate M5b (ZeRO-1, FSDP & 1D TP)**:
-  - [ ] Real multi-process 2-rank ZeRO-1 and FSDP (`fsdp-apply` with `:phase 'fwd`/`'bwd` re-all-gather VJP) match single-rank reference trajectories within tolerance, AND FSDP measurably reduces peak resident parameter memory vs replicated DDP!
-  - [ ] Real multi-process 2-rank 1D Tensor Parallel (`ColParallelLinear -> Activation -> RowParallelLinear` with post-allreduce bias + replicated cotangent gradients + sharded `clip-grad-norm`) matches single-rank reference; 2×2 DP×TP orthogonal process-group test passes.
-  - [ ] Whole-stack showcase runs distributed `MiniGPT` training -> pure AD -> fused Alien-S-GPU kernels -> `ptxas`-verified PTX SASS + final cross-milestone adversarial review + full Alien repo gate (`make test` + `alien-fmt --check` + zero core regressions) passed.
+  - [x] Real multi-process 2-rank ZeRO-1 and FSDP (`fsdp-apply` with `:phase 'fwd`/`'bwd` re-all-gather VJP) match single-rank reference trajectories within tolerance, AND FSDP measurably reduces peak resident parameter memory vs replicated DDP!
+  - [x] Real multi-process 2-rank 1D Tensor Parallel (`ColParallelLinear -> Activation -> RowParallelLinear` with post-allreduce bias + replicated cotangent gradients + sharded `clip-grad-norm`) matches single-rank reference; 2×2 DP×TP orthogonal process-group test passes.
+  - [x] Whole-stack showcase runs distributed `MiniGPT` training -> pure AD -> fused Alien-S-GPU kernels -> `ptxas`-verified PTX SASS + final cross-milestone adversarial review + full Alien repo gate (`make test` + `alien-fmt --check` + zero core regressions) passed.
 
 ### Milestone M8: Full-Stack Verification
 
