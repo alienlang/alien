@@ -366,7 +366,7 @@
         (let* ((qlow (cat tmod "/" (string-downcase mem)))
                (hit (if (null stbl) nil (get stbl (cat "__pascal_" qlow))))
                (mbase (xar-cpp-fix-head (if (null hit) (xar-pascal-loop mem 0 (len mem) t nil) hit) kw)))
-          (if (and (not (null cm)) (equal cm tmod))
+          (if (and (equal cm tmod) (not (get stbl "__cpp_erasure")))
             mbase
             (cat (xar-cpp-fmt-mod-path tmod kw) "::" mbase)))
         (let* ((n (len raw))
@@ -485,9 +485,50 @@
 
 ;; ---- C++20 Gradual Type Translation ----
 
+;; Resolve explicitly qualified projection owners through module import aliases.
+(def- xar-cpp-projection-owner (ty env stbl)
+  (if (and stbl (pairp ty) (symbolp (car ty)))
+    (let* ((raw (string-downcase (str (car ty)))) (home (xar-key-mod raw)))
+      (if home
+        (let ((aliases (if env (xar-env-aliases env) nil)))
+          (get stbl (cat "__t15_assoc_" (if aliases (get-or aliases home home) home) "/" (xar-key-base raw))))
+        (xar-t15-projection-trait ty stbl)))
+    nil))
+
+;; Spell a projection as a member of its owning trait specialization.
+(def- xar-cpp-render-projection (ty owner kw env stbl tpset) -> str
+  (let* ((tname (xar-cpp-trait-name-in (str owner) env stbl kw))
+         (aname (xar-cpp-pascal-ident (xar-key-base (str (car ty))) kw))
+         (targs (xar-strip-blk-cmts-list (xar-cpp-render-type-list (cdr ty) kw env stbl tpset nil) nil)))
+    (cat "typename " tname "<" (string-join targs ", ") ">::" aname)))
+
+;; Compare specialization arguments after resolving source aliases in the impl's scope.
+(def xar-cpp-erased-t15-impl-key (rec (owner str) st) -> str
+  (let* ((f (xar-impl-rec-form rec)) (kw (xar-cpp-kw-map)) (env (xar-impl-rec-env rec (vec (map) (map) kw)))
+         (inner (put (put (put st "scope" (or (xar-impl-rec-mod rec) ""))
+                      "imports" (xar-env-to-mod-ctx env)) "match-impl" t))
+         (stbl (put (put (get st "renderer-stbl") "__cpp_erasure" t) "__t11_int_name" "int64_t"))
+         (vars (xar-t15-binding-set (xar-impl-cons f)))
+         (types (xar-map-list (xar-t15-impl-types f) (lambda (ty)
+                  (xar-t15-resolve-type ty inner 0)))))
+    (cat owner "/" (string-join (xar-strip-blk-cmts-list (xar-cpp-render-type-list types kw env stbl vars nil) nil) ","))))
+
+;; Compare unjoined constructor names to distinguish a label clash from shared generic heads.
+(def- xar-cpp-t15-label-heads (types)
+  (xar-map-list types (lambda (ty) (string-downcase (str (if (pairp ty) (car ty) ty))))))
+
+;; Reject different impl labels that collapse to the same shared witness name.
+(def xar-cpp-check-t15-labels (f (owner str) st seen)
+  (let* ((types (xar-t15-impl-types f)) (key (cat "witness/" owner "/" (xar-t15-witness-raw owner types)))
+         (old (get seen key)))
+    (if (and old (not (equal (xar-cpp-t15-label-heads types) (xar-cpp-t15-label-heads (xar-t15-impl-types old)))))
+      (xar-t15-erasure-error f old owner st)
+      (put seen key f))))
+
 ;; Translate an Alien gradual type into idiomatic C++20 type syntax (`int64_t`, `double`, `std::vector`, `std::optional`, `AlBox`, etc.).
 (def xar-cpp-render-type-tp (ty0 kw env stbl tpset)
-  (let ((ty (xar-canon-or-nil-ty ty0))
+  (let* ((ty (xar-canon-or-nil-ty ty0))
+        (owner (xar-cpp-projection-owner ty env stbl))
         (eff-tp (xar-eff-tpset tpset stbl))
         (box-set (if (null stbl) nil (get stbl "__cpp_box_types"))))
     (cond
@@ -496,7 +537,7 @@
        (xar-t12-refine-decorate (xar-cpp-render-type-tp (xar-t12-refine-base ty) kw env stbl tpset)
          (xar-t12-refine-note ty) "cpp"))
       ((xar-t15-record-p ty) (xar-t15-render-record ty "cpp" kw env stbl eff-tp))
-      ((xar-t15-projection-trait ty stbl) (xar-t15-cpp-render-projection ty kw env stbl eff-tp))
+      (owner (xar-cpp-render-projection ty owner kw env stbl eff-tp))
       ((symbolp ty)
        (bind (isb nm) (xar-strip-bang (string-downcase (str ty)))
          (let ((raw-sym (if isb (sub (str ty) 1 (len (str ty))) (str ty))))
