@@ -932,9 +932,22 @@
        " (\"k\" data 0 16 obj) (\"xa_bss_base\" bss 0 0 obj)) ((\"f\" text 0 41 func)) nil"
        " ((\"f\" 16 41 7 ((alloc 7 8192)))))"))
 
+;; Reject a Win64 rsp-only prologue whose op-182 stack probes push sub rsp past the 255-byte PrologSize limit
+;; instead of silently dropping the stack allocation from the SEH unwind record.
+(def check-win64-probe-cutoff (comp) (!io !exec)
+  (let* ((r (sh/exec-cmd (list comp "--call" "xa-emit-x64-obj-bundle-opts" "--args"
+                               "(((0 \"f\") (18 3) (12 4 131072) (21)) () 0 (\"f\") () ((win64 . t) (tc-r15 . t)))")
+                         ""))
+         (out (s/rstrip-nl (cat (at r 1) (at r 2)))))
+    (if (and (not (fx= (at r 0) 0)) (s/contains out "prologue longer than 255 bytes"))
+      t
+      (progn
+        (print (cat "FAIL: win64 probe >255B cutoff (rc=" (str (at r 0)) "): got " out))
+        nil))))
+
 ;; Run every tc-r15 / Win64 encoder case through `comp --call`, printing a FAIL line and returning nil on a mismatch.
 (def check-tc-r15-probe-enc (comp) (!io !exec)
-  (check-probe-enc-loop (tc-r15-probe-enc-cases comp)))
+  (and (check-probe-enc-loop (tc-r15-probe-enc-cases comp)) (check-win64-probe-cutoff comp)))
 
 ;; Worker of check-tc-r15-probe-enc over the remaining cases.
 (def check-probe-enc-loop (cases) (!io !exec)
