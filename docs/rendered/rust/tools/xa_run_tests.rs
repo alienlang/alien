@@ -1591,6 +1591,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_air_rt_w1_sys_gc_b.aln",
         "src/xa_air_rt_w1_sys_io.aln",
         "src/xa_air_rt_w1_fd.aln",
+        "src/xa_air_rt_w1_uring.aln",
         "src/xa_air_rt_w2_sb.aln",
         "src/xa_air_rt_w2_sb_iso.aln",
         "src/xa_air_rt_w2_par.aln",
@@ -1608,6 +1609,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_air_opt.aln",
         "src/xa_air_opt_airh.aln",
         "src/xa_air_opt_airl_a.aln",
+        "src/xa_air_opt_licm.aln",
         "src/xa_air_opt_airl_b.aln",
         "src/xa_air_opt_selftest.aln",
         "src/xa_air_ra.aln",
@@ -2596,6 +2598,7 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/run_air_m5b_selftest.aln",
         "tests/air_m6_features_test.aln",
         "tests/air_m6_selfhost.aln",
+        "tests/compiler/mt6_licm_remat_test.aln",
         "tests/run_exp_pkg_test.aln",
         "tests/run_exp_fs_safe_test.aln",
         "tests/exp_script_pure_test.aln",
@@ -2742,7 +2745,14 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             env_m5b
         ]),
         xrt_mk_job(sym("temp-cmd"), "air-m6-features", "", vec![repo, need_cd, "air-m6f", xrt_aln_script(repo, "tests/air_m6_features_test.aln", None), env_s]),
-        xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", vec![repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s])
+        xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", vec![repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "mt6-licm-remat", "", vec![
+            repo,
+            need_cd,
+            "mt6-licm",
+            xrt_aln_script(repo, "tests/compiler/mt6_licm_remat_test.aln", None),
+            env_s
+        ])
     ]
 }
 

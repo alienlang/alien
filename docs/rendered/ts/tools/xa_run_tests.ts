@@ -1657,6 +1657,7 @@ export function xrtCompilerModules(): unknown {
     "src/xa_air_rt_w1_sys_gc_b.aln",
     "src/xa_air_rt_w1_sys_io.aln",
     "src/xa_air_rt_w1_fd.aln",
+    "src/xa_air_rt_w1_uring.aln",
     "src/xa_air_rt_w2_sb.aln",
     "src/xa_air_rt_w2_sb_iso.aln",
     "src/xa_air_rt_w2_par.aln",
@@ -1674,6 +1675,7 @@ export function xrtCompilerModules(): unknown {
     "src/xa_air_opt.aln",
     "src/xa_air_opt_airh.aln",
     "src/xa_air_opt_airl_a.aln",
+    "src/xa_air_opt_licm.aln",
     "src/xa_air_opt_airl_b.aln",
     "src/xa_air_opt_selftest.aln",
     "src/xa_air_ra.aln",
@@ -2637,6 +2639,7 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/run_air_m5b_selftest.aln",
     "tests/air_m6_features_test.aln",
     "tests/air_m6_selfhost.aln",
+    "tests/compiler/mt6_licm_remat_test.aln",
     "tests/run_exp_pkg_test.aln",
     "tests/run_exp_fs_safe_test.aln",
     "tests/exp_script_pure_test.aln",
@@ -2768,7 +2771,8 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
     xrtMkJob(sym("temp-cmd"), "air-m5a-selftest", "", [repo, needCd, "air-m5a", xrtAlnScript(repo, "tests/run_air_m5a_selftest.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "air-m5b-selftest", "", [repo, needCd, "air-m5b", xrtAlnScript(repo, "tests/run_air_m5b_selftest.aln", null), envM5b]),
     xrtMkJob(sym("temp-cmd"), "air-m6-features", "", [repo, needCd, "air-m6f", xrtAlnScript(repo, "tests/air_m6_features_test.aln", null), envS]),
-    xrtMkJob(sym("temp-cmd"), "air-m6-selfhost", "", [repo, needCd, "air-m6s", xrtAlnScript(repo, "tests/air_m6_selfhost.aln", null), envS])
+    xrtMkJob(sym("temp-cmd"), "air-m6-selfhost", "", [repo, needCd, "air-m6s", xrtAlnScript(repo, "tests/air_m6_selfhost.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "mt6-licm-remat", "", [repo, needCd, "mt6-licm", xrtAlnScript(repo, "tests/compiler/mt6_licm_remat_test.aln", null), envS])
   ];
 }
 

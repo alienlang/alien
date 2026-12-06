@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 115 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 118 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2336,21 +2336,84 @@ fn xa_be_a64_peep_final_reloads_loop(xs: Val, safe_slot_min: Val, acc: Val) -> V
     }
 }
 
+/// MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
+/// their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
+/// spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
+/// allocator does neither.
+pub fn xa_be_a64_ra_remat(air_fn0: Val, fast_ra_p: Val, check_p: Val, target: Val, fn_lbl_map: Val) -> Val {
+    let air_fn = (if al_truthy(&(fast_ra_p)) { air_fn0 } else { xa_air_ra_remat_presplit(air_fn0, target) });
+    let mir0 = xa_be_a64_build_mir_with_scan(air_fn, target, fn_lbl_map);
+    let ra0 = if al_truthy(&(fast_ra_p)) {
+        xa_air_ra_allocate_fast_opts(nth(0, mir0), target, check_p)
+    } else {
+        xa_air_ra_allocate_opts(nth(0, mir0), target, check_p)
+    };
+    let fn1 = if al_truthy(&(fast_ra_p)) {
+        None
+    } else {
+        xa_air_ra_remat_fn(air_fn, nth(0, mir0), ra0, target)
+    };
+    if fn1.is_none() {
+        vec![air_fn, mir0, ra0]
+    } else {
+        let mir1 = xa_be_a64_build_mir_with_scan(fn1, target, fn_lbl_map);
+        let ra1 = xa_air_ra_allocate_opts(nth(0, mir1), target, check_p);
+        if al_truthy(&(xa_air_ra_remat_better_p(ra0, ra1))) {
+            vec![fn1, mir1, ra1]
+        } else {
+            vec![air_fn, mir0, ra0]
+        }
+    }
+}
+
+/// True when every RA remat fixture source rematerializes through both real backend MIR builders with a smaller frame.
+pub fn xa_be_a64_remat_st_loop(srcs: Val, tx: Val, ta: Val) -> Val {
+    if srcs.is_none() {
+        true
+    } else {
+        let f = tail(xa_air_parse_func(head(xa_std_parse_lisp(head(srcs)))));
+        if (al_truthy(&(xa_air_ra_bs_remat_ok_p(
+                f,
+                xa_be_x64_build_mir(f, tx),
+                xa_be_x64_ra_remat(f, None, true, tx, None),
+                tx
+            ))) &&
+            al_truthy(&(xa_air_ra_bs_remat_ok_p(
+                f,
+                xa_be_a64_build_mir_with_scan(f, ta, None),
+                xa_be_a64_ra_remat(f, None, true, ta, None),
+                ta
+            )))) {
+            xa_be_a64_remat_st_loop(tail(srcs), tx, ta)
+        } else {
+            None
+        }
+    }
+}
+
+/// Backend-level remat gate (`--call xa-be-a64-remat-selftest`): `(t "remat" 2)` when both fixtures pass on both targets.
+pub fn xa_be_a64_remat_selftest() -> Val {
+    let srcs = vec![xa_air_ra_bs_remat_src(), xa_air_ra_bs_remat_src2()];
+    vec![
+        xa_be_a64_remat_st_loop(srcs, xa_air_ra_target_x64(), xa_air_ra_target_a64()),
+        "remat",
+        xa_list_len(srcs)
+    ]
+}
+
 /// Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
 /// RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
-pub fn xa_be_a64_compile_fn_with_tgt_sv(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val) -> Val {
-    let mir_res = xa_be_a64_build_mir_with_scan(air_l_fn, target, fn_lbl_map);
+pub fn xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val) -> Val {
+    let rm = xa_be_a64_ra_remat(air_l_fn0, fast_ra_p, check_p, target, fn_lbl_map);
+    let air_l_fn = nth(0, rm);
+    let mir_res = nth(1, rm);
     let mfn = nth(0, mir_res);
     let vmap = nth(1, mir_res);
     let bmap = nth(3, mir_res);
     let clo_self_vids = nth(4, mir_res);
     let fscan = nth(5, mir_res);
     let call_use_m = nth(6, mir_res);
-    let ra_res = if al_truthy(&(fast_ra_p)) {
-        xa_air_ra_allocate_fast_opts(mfn, target, check_p)
-    } else {
-        xa_air_ra_allocate_opts(mfn, target, check_p)
-    };
+    let ra_res = nth(2, rm);
     let ra_chk = if al_truthy(&(check_p)) {
         xa_air_ra_check_result(mfn, target, ra_res)
     } else {

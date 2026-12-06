@@ -1619,6 +1619,7 @@ xrt_compiler_modules() ->
         "src/xa_air_rt_w1_sys_gc_b.aln",
         "src/xa_air_rt_w1_sys_io.aln",
         "src/xa_air_rt_w1_fd.aln",
+        "src/xa_air_rt_w1_uring.aln",
         "src/xa_air_rt_w2_sb.aln",
         "src/xa_air_rt_w2_sb_iso.aln",
         "src/xa_air_rt_w2_par.aln",
@@ -1636,6 +1637,7 @@ xrt_compiler_modules() ->
         "src/xa_air_opt.aln",
         "src/xa_air_opt_airh.aln",
         "src/xa_air_opt_airl_a.aln",
+        "src/xa_air_opt_licm.aln",
         "src/xa_air_opt_airl_b.aln",
         "src/xa_air_opt_selftest.aln",
         "src/xa_air_ra.aln",
@@ -2702,6 +2704,7 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/run_air_m5b_selftest.aln",
         "tests/air_m6_features_test.aln",
         "tests/air_m6_selfhost.aln",
+        "tests/compiler/mt6_licm_remat_test.aln",
         "tests/run_exp_pkg_test.aln",
         "tests/run_exp_fs_safe_test.aln",
         "tests/exp_script_pure_test.aln",
@@ -2955,6 +2958,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
             "air-m6-selfhost",
             "",
             al_vec([Repo, NeedCd, "air-m6s", xrt_aln_script(Repo, "tests/air_m6_selfhost.aln", nil), EnvS])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "mt6-licm-remat",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "mt6-licm",
+                xrt_aln_script(Repo, "tests/compiler/mt6_licm_remat_test.aln", nil),
+                EnvS
+            ])
         )
     ].
 

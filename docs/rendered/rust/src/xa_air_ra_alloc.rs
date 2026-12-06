@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 241 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3380,5 +3380,454 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
 /// Full linear-scan register allocator entry point with move-list generation enabled.
 pub fn xa_air_ra_allocate(mfn: Val, target: Val) -> Val {
     xa_air_ra_allocate_opts(mfn, target, true)
+}
+
+/// True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
+/// fixnum whose tagged word fits a sign-extended imm32 (x86-64) or one movz/movn (AArch64).
+pub fn xa_air_ra_remat_imm_p(a: Val, tname: Val) -> Val {
+    if (!pairp(a)) {
+        None
+    } else if al_eq(head(a), sym("imm-nil")) {
+        true
+    } else if (al_eq(head(a), sym("imm-i")) && pairp(tail(a)) && numberp(nth(1, a))) {
+        let n = nth(1, a);
+        if (tname == "x86-64") {
+            ((n >= -268435456) && (n < 268435456))
+        } else {
+            ((n >= -8192) && (n < 8192))
+        }
+    } else {
+        None
+    }
+}
+
+/// Scans one block for rematerializable constant definitions (`name -> inst`) and for names that must stay
+/// unsplit (referenced by a fact or by the pinned `h.refine`, which must open its block, or defined more than once).
+pub fn xa_air_ra_remat_scan_insts(insts: Val, i: i64, n: i64, tname: Val, defs: Val, bad: Val) -> Val {
+    if (i >= n) {
+        vec![defs, bad]
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let dsts = xa_air_inst_dsts(ins);
+        let args = xa_air_inst_args(ins);
+        let pinned = (op == "h.refine");
+        let bad1 = xa_air_ra_remat_mark_bad(xa_air_ra_remat_fact_vars(xa_air_inst_facts(ins), None), (if al_truthy(&(pinned)) { xa_air_ra_remat_arg_vars(args, None) } else { None }), bad);
+        let cand = if (op == "h.const") {
+            if pairp(dsts) {
+                if tail(dsts).is_none() {
+                    if ((nth(1, head(dsts))).to_string() == "val") {
+                        if pairp(args) {
+                            (if tail(args).is_none() { xa_air_ra_remat_imm_p(head(args), tname) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let dn = (if al_truthy(&(cand)) { nth(0, head(dsts)) } else { None });
+        xa_air_ra_remat_scan_insts(insts, al_wrap((i + 1)), n, tname, (if (al_truthy(&(cand)) && (!defs.contains_key(dn))) { map_put(defs, dn, ins) } else { defs }), (if (al_truthy(&(cand)) && defs.contains_key(dn)) { map_put(bad1, dn, true) } else { bad1 }))
+    }
+}
+
+/// Variable names mentioned by `len-of` facts.
+pub fn xa_air_ra_remat_fact_vars(facts: Val, acc: Val) -> Val {
+    if facts.is_none() {
+        acc
+    } else if (pairp(head(facts)) && pairp(tail(head(facts))) && stringp(nth(1, head(facts)))) {
+        xa_air_ra_remat_fact_vars(tail(facts), cons(nth(1, head(facts)), acc))
+    } else {
+        xa_air_ra_remat_fact_vars(tail(facts), acc)
+    }
+}
+
+/// Variable names referenced directly by an operand list.
+pub fn xa_air_ra_remat_arg_vars(args: Val, acc: Val) -> Val {
+    if args.is_none() {
+        acc
+    } else if (pairp(head(args)) && al_eq(head(head(args)), sym("var"))) {
+        xa_air_ra_remat_arg_vars(tail(args), cons(nth(1, head(args)), acc))
+    } else {
+        xa_air_ra_remat_arg_vars(tail(args), acc)
+    }
+}
+
+/// Adds two name lists to the must-not-split set.
+pub fn xa_air_ra_remat_mark_bad(xs: Val, ys: Val, bad: Val) -> Val {
+    if (!xs.is_none()) {
+        xa_air_ra_remat_mark_bad(tail(xs), ys, map_put(bad, head(xs), true))
+    } else if (!ys.is_none()) {
+        xa_air_ra_remat_mark_bad(None, tail(ys), map_put(bad, head(ys), true))
+    } else {
+        bad
+    }
+}
+
+/// Scans every block, returning `(defs bad)` as in xa-air-ra-remat-scan-insts.
+pub fn xa_air_ra_remat_scan_blks(blocks: Val, b: i64, nb: i64, tname: Val, defs: Val, bad: Val) -> Val {
+    if (b >= nb) {
+        vec![defs, bad]
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        let r = xa_air_ra_remat_scan_insts(insts, 0, insts.len(), tname, defs, bad);
+        xa_air_ra_remat_scan_blks(blocks, al_wrap((b + 1)), nb, tname, nth(0, r), nth(1, r))
+    }
+}
+
+/// Names of spilled vregs (stack-slot locations in `loc-map`) that are rematerializable constants.
+pub fn xa_air_ra_remat_spilled(vregs: Val, i: i64, n: i64, loc_map: Val, defs: Val, bad: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let vr = al_vec_ref(vregs, i);
+        let nm = vr[1];
+        let loc = loc_map.get(vr[0]);
+        xa_air_ra_remat_spilled(vregs, al_wrap((i + 1)), n, loc_map, defs, bad, if (al_truthy(&(xa_air_ra_any_slot_p(loc))) && defs.contains_key(nm) && (!bad.contains_key(nm))) {
+            map_put(acc, nm, true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Rewrites the variables of an edge-argument list through the clone map `cm` (name -> clone name).
+pub fn xa_air_ra_remat_subst_vars(args: Val, cm: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else {
+        let a = head(args);
+        xa_air_ra_remat_subst_vars(tail(args), cm, cons(
+            if (pairp(a) && al_eq(head(a), sym("var")) && cm.contains_key(nth(1, a))) {
+                vec![sym("var"), cm.get(nth(1, a))]
+            } else {
+                a
+            },
+            acc
+        ))
+    }
+}
+
+/// Rewrites a `blk-ref` operand's edge arguments through the clone map.
+pub fn xa_air_ra_remat_subst_blkref(r: Val, cm: Val) -> Val {
+    if (pairp(r) && al_eq(head(r), sym("blk-ref"))) {
+        vec![sym("blk-ref"), nth(1, r), xa_air_ra_remat_subst_vars(nth(2, r), cm, None)]
+    } else {
+        r
+    }
+}
+
+/// Rewrites one operand list, replacing references to split names by the clone names in `cm` (name -> clone).
+pub fn xa_air_ra_remat_subst_args(args: Val, cm: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else {
+        let a = head(args);
+        let na = (if (!pairp(a)) { a } else { (if (al_eq(head(a), sym("var")) && cm.contains_key(nth(1, a))) { vec![sym("var"), cm.get(nth(1, a))] } else { (if al_eq(head(a), sym("blk-ref")) { xa_air_ra_remat_subst_blkref(a, cm) } else { (if al_eq(head(a), sym("sw-arm")) { vec![sym("sw-arm"), nth(1, a), xa_air_ra_remat_subst_blkref(nth(2, a), cm)] } else { a }) }) }) });
+        xa_air_ra_remat_subst_args(tail(args), cm, cons(na, acc))
+    }
+}
+
+/// For the split names referenced by `args`, emits one fresh clone of each constant onto `acc` (reversed instruction
+/// list) and returns `(acc clone-map taken)`.
+pub fn xa_air_ra_remat_clones(vns: Val, split: Val, defs: Val, valtbl: Val, taken: Val, acc: Val, cm: Val) -> Val {
+    if vns.is_none() {
+        vec![acc, cm, taken]
+    } else if ((!split.contains_key(head(vns))) || cm.contains_key(head(vns))) {
+        xa_air_ra_remat_clones(tail(vns), split, defs, valtbl, taken, acc, cm)
+    } else {
+        let vn = head(vns);
+        let ci = defs.get(vn);
+        let nn = xa_air_ra_remat_fresh(vn, 0, valtbl, taken);
+        let clone = xa_air_mk_inst(
+            vec![vec![nn, "val"]],
+            "h.const",
+            xa_air_inst_args(ci),
+            xa_air_inst_facts(ci),
+            xa_air_inst_src(ci),
+            xa_air_inst_attrs(ci)
+        );
+        xa_air_ra_remat_clones(tail(vns), split, defs, valtbl, map_put(taken, nn, true), cons(clone, acc), map_put(cm, vn, nn))
+    }
+}
+
+/// Fresh clone name `vn_rmK` absent from the value table and from names already taken.
+pub fn xa_air_ra_remat_fresh(vn: Val, k: i64, valtbl: Val, taken: Val) -> Val {
+    let cand = concat(vn, concat("_rm", number_to_string(k)));
+    if (valtbl.contains_key(cand) || taken.contains_key(cand)) {
+        xa_air_ra_remat_fresh(vn, al_wrap((k + 1)), valtbl, taken)
+    } else {
+        cand
+    }
+}
+
+/// All variable names referenced by an operand list, including edge arguments and switch arms (worklist walk).
+pub fn xa_air_ra_remat_all_vars(args: Val, acc: Val) -> Val {
+    if args.is_none() {
+        acc
+    } else {
+        let a = head(args);
+        if (!pairp(a)) {
+            xa_air_ra_remat_all_vars(tail(args), acc)
+        } else if al_eq(head(a), sym("var")) {
+            xa_air_ra_remat_all_vars(tail(args), cons(nth(1, a), acc))
+        } else if al_eq(head(a), sym("blk-ref")) {
+            xa_air_ra_remat_all_vars(xa_append_fast(nth(2, a), tail(args)), acc)
+        } else if al_eq(head(a), sym("sw-arm")) {
+            xa_air_ra_remat_all_vars(cons(nth(2, a), tail(args)), acc)
+        } else {
+            xa_air_ra_remat_all_vars(tail(args), acc)
+        }
+    }
+}
+
+/// Splits one block: drops the split constants' original definitions and clones them before every use.
+/// Returns `(new-insts-vec new-term taken)`.
+pub fn xa_air_ra_remat_blk_insts(insts: Val, i: i64, n: i64, term: Val, split: Val, defs: Val, valtbl: Val, taken: Val, acc: Val) -> Val {
+    if (i >= n) {
+        let r = xa_air_ra_remat_clones(xa_air_ra_remat_all_vars(xa_air_term_args(term), None), split, defs, valtbl, taken, acc, HashMap::new());
+        vec![
+            xa_air_list_to_vec(reverse(nth(0, r))),
+            if ((nth(1, r)).len() == 0) {
+                term
+            } else {
+                xa_air_mk_term(
+                    xa_air_term_op(term),
+                    xa_air_ra_remat_subst_args(xa_air_term_args(term), nth(1, r), None),
+                    xa_air_term_src(term),
+                    xa_air_term_attrs(term)
+                )
+            },
+            nth(2, r)
+        ]
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let dsts = xa_air_inst_dsts(ins);
+        let self_ = (pairp(dsts) && (tail(dsts).is_none() && split.contains_key(nth(0, head(dsts)))));
+        if al_truthy(&(self_)) {
+            xa_air_ra_remat_blk_insts(insts, al_wrap((i + 1)), n, term, split, defs, valtbl, taken, acc)
+        } else {
+            let args = xa_air_inst_args(ins);
+            let r = xa_air_ra_remat_clones(xa_air_ra_remat_all_vars(args, None), split, defs, valtbl, taken, acc, HashMap::new());
+            let nins = if ((nth(1, r)).len() == 0) {
+                ins
+            } else {
+                xa_air_mk_inst(
+                    dsts,
+                    xa_air_inst_op(ins),
+                    xa_air_ra_remat_subst_args(args, nth(1, r), None),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                )
+            };
+            xa_air_ra_remat_blk_insts(insts, al_wrap((i + 1)), n, term, split, defs, valtbl, nth(2, r), cons(nins, nth(0, r)))
+        }
+    }
+}
+
+/// Splits every block of a function.
+pub fn xa_air_ra_remat_blks(blocks: Val, b: i64, nb: i64, split: Val, defs: Val, valtbl: Val, taken: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        let r = xa_air_ra_remat_blk_insts(insts, 0, insts.len(), xa_air_blk_term(blk), split, defs, valtbl, taken, None);
+        xa_air_ra_remat_blks(blocks, al_wrap((b + 1)), nb, split, defs, valtbl, nth(2, r), cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                nth(0, r),
+                nth(1, r),
+                xa_air_blk_attrs(blk)
+            ),
+            acc
+        ))
+    }
+}
+
+/// Rematerialization rewrite of AIR-L function `air-fn` after allocation `ra-res` of its MIR `mfn` on `target`:
+/// returns the split function when some spilled vreg is a rematerializable constant (within the retry cost bound
+/// xa-air-ra-remat-vregs-per-slot), else nil.
+pub fn xa_air_ra_remat_fn(air_fn: Val, mfn: Val, ra_res: Val, target: Val) -> Val {
+    let vregs = mfn[2];
+    let loc_map = xa_air_ra_res_loc_map(ra_res);
+    if (!(al_truthy(&(xa_air_ra_remat_any_val_slot_p(vregs, 0, vregs.len(), loc_map))))) {
+        None
+    } else {
+        let blocks = xa_air_fn_blocks(air_fn);
+        let nb = blocks.len();
+        let sc = xa_air_ra_remat_scan_blks(blocks, 0, nb, xa_air_ra_tgt_name(target), HashMap::new(), HashMap::new());
+        let split = if ((nth(0, sc)).len() == 0) {
+            HashMap::new()
+        } else {
+            xa_air_ra_remat_spilled(vregs, 0, vregs.len(), loc_map, nth(0, sc), nth(1, sc), HashMap::new())
+        };
+        if ((split.len() == 0) ||
+            (vregs.len() > al_wrap((xa_air_ra_remat_vregs_per_slot() * split.len())))) {
+            None
+        } else {
+            xa_air_opt_rebuild_fn(
+                air_fn,
+                xa_air_ra_remat_blks(blocks, 0, nb, split, nth(0, sc), xa_air_fn_valtbl(air_fn), HashMap::new(), None)
+            )
+        }
+    }
+}
+
+/// Cost bound of the spill-driven retry, which re-runs MIR construction and allocation: it runs only while the
+/// function has at most this many vregs per rematerializable spilled constant (large functions with one stray
+/// constant spill keep their slot instead of doubling their allocation time).
+pub fn xa_air_ra_remat_vregs_per_slot() -> i64 {
+    48
+}
+
+/// True when some `val` vreg was given a stack slot (the only kind a rematerializable constant can be).
+pub fn xa_air_ra_remat_any_val_slot_p(vregs: Val, i: i64, n: i64, loc_map: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if (((al_vec_ref(vregs, i))[2] == "val") &&
+        al_truthy(&(xa_air_ra_any_slot_p(loc_map.get((al_vec_ref(vregs, i))[0]))))) {
+        true
+    } else {
+        xa_air_ra_remat_any_val_slot_p(vregs, al_wrap((i + 1)), n, loc_map)
+    }
+}
+
+/// True when the rematerialized allocation `ra1` is no worse than `ra0`: a frame no larger (fewer slots).
+pub fn xa_air_ra_remat_better_p(ra0: Val, ra1: Val) -> Val {
+    (xa_air_ra_res_total_frame_bytes(ra1) <= xa_air_ra_res_total_frame_bytes(ra0))
+}
+
+/// True for AIR-L calls and the region/safepoint ops that stay `h.*` after lowering, across which a live `val` needs a
+/// root register or a GC slot. A heuristic only: cloning a constant is correct wherever its uses are. The inline
+/// `l.alloc` fast path keeps registers (its slow path saves them through the RA save plan).
+pub fn xa_air_ra_remat_sp_op_p(op: Val) -> Val {
+    if (op.len() < 4) {
+        None
+    } else if (al_at(op, 0) == 99) {
+        ((al_at(op, 1) == 97) && (al_at(op, 2) == 108))
+    } else if (al_at(op, 0) == 104) {
+        ((op == "h.arena.exit") || ((op == "h.catch.exit") || (op == "h.mv.call")))
+    } else {
+        None
+    }
+}
+
+/// Pass 1 over one block: records the running safepoint count at each candidate definition (`name -> (b k)`) and
+/// returns `(defpos total)`.
+pub fn xa_air_ra_remat_sp_defs(insts: Val, i: i64, n: i64, b: i64, k: i64, defs: Val, defpos: Val) -> Val {
+    if (i >= n) {
+        vec![defpos, k]
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let dsts = xa_air_inst_dsts(ins);
+        let dn = (if (pairp(dsts) && tail(dsts).is_none()) { nth(0, head(dsts)) } else { None });
+        let dp = if ((!dn.is_none()) && defs.contains_key(dn)) {
+            map_put(defpos, dn, vec![b, k])
+        } else {
+            defpos
+        };
+        xa_air_ra_remat_sp_defs(insts, al_wrap((i + 1)), n, b, (if al_truthy(&(xa_air_ra_remat_sp_op_p(op))) { al_wrap((k + 1)) } else { k }), defs, dp)
+    }
+}
+
+/// Pass 1 over all blocks: `(defpos totals)` with `totals` mapping block -> safepoint count.
+pub fn xa_air_ra_remat_sp_scan(blocks: Val, b: i64, nb: i64, defs: Val, defpos: Val, totals: Val) -> Val {
+    if (b >= nb) {
+        vec![defpos, totals]
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        let r = xa_air_ra_remat_sp_defs(insts, 0, insts.len(), b, 0, defs, defpos);
+        xa_air_ra_remat_sp_scan(blocks, al_wrap((b + 1)), nb, defs, nth(0, r), map_put(totals, b, nth(1, r)))
+    }
+}
+
+/// Adds to `split` the candidates among `vns` whose value is live across a safepoint at a use in block `b` after `k`
+/// safepoints: a later safepoint in the defining block, or any safepoint before the use (in either block).
+pub fn xa_air_ra_remat_sp_uses(vns: Val, b: i64, k: i64, defpos: Val, totals: Val, bad: Val, split: Val) -> Val {
+    if vns.is_none() {
+        split
+    } else {
+        let vn = head(vns);
+        let dp = defpos.get(vn);
+        let cross = if (!dp.is_none()) {
+            if (!bad.contains_key(vn)) {
+                if (nth(0, dp) == b) {
+                    (k > nth(1, dp))
+                } else {
+                    ((k > 0) || (totals.get(nth(0, dp)) > nth(1, dp)))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xa_air_ra_remat_sp_uses(tail(vns), b, k, defpos, totals, bad, (if al_truthy(&(cross)) { map_put(split, vn, true) } else { split }))
+    }
+}
+
+/// Pass 2 over one block's instructions and terminator, collecting safepoint-crossing constants.
+pub fn xa_air_ra_remat_sp_blk(insts: Val, i: i64, n: i64, term: Val, b: i64, k: i64, defpos: Val, totals: Val, bad: Val, split: Val) -> Val {
+    if (i >= n) {
+        if term.is_none() {
+            split
+        } else {
+            xa_air_ra_remat_sp_uses(xa_air_ra_remat_all_vars(xa_air_term_args(term), None), b, k, defpos, totals, bad, split)
+        }
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let s1 = xa_air_ra_remat_sp_uses(xa_air_ra_remat_all_vars(xa_air_inst_args(ins), None), b, k, defpos, totals, bad, split);
+        xa_air_ra_remat_sp_blk(insts, al_wrap((i + 1)), n, term, b, if al_truthy(&(xa_air_ra_remat_sp_op_p(xa_air_inst_op(ins).to_string()))) {
+            al_wrap((k + 1))
+        } else {
+            k
+        }, defpos, totals, bad, s1)
+    }
+}
+
+/// Pass 2 over all blocks.
+pub fn xa_air_ra_remat_sp_split(blocks: Val, b: i64, nb: i64, defpos: Val, totals: Val, bad: Val, split: Val) -> Val {
+    if (b >= nb) {
+        split
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        xa_air_ra_remat_sp_split(blocks, al_wrap((b + 1)), nb, defpos, totals, bad, xa_air_ra_remat_sp_blk(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), xa_air_blk_term(blk), b, 0, defpos, totals, bad, split))
+    }
+}
+
+/// Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
+/// its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
+/// allocation. Returns the function unchanged when no constant crosses a safepoint.
+pub fn xa_air_ra_remat_presplit(air_fn: Val, target: Val) -> Val {
+    let blocks = xa_air_fn_blocks(air_fn);
+    let nb = blocks.len();
+    let sc = xa_air_ra_remat_scan_blks(blocks, 0, nb, xa_air_ra_tgt_name(target), HashMap::new(), HashMap::new());
+    if ((nth(0, sc)).len() == 0) {
+        air_fn
+    } else {
+        let p1 = xa_air_ra_remat_sp_scan(blocks, 0, nb, nth(0, sc), HashMap::new(), HashMap::new());
+        let split = xa_air_ra_remat_sp_split(blocks, 0, nb, nth(0, p1), nth(1, p1), nth(1, sc), HashMap::new());
+        if (split.len() == 0) {
+            air_fn
+        } else {
+            xa_air_opt_rebuild_fn(
+                air_fn,
+                xa_air_ra_remat_blks(blocks, 0, nb, split, nth(0, sc), xa_air_fn_valtbl(air_fn), HashMap::new(), None)
+            )
+        }
+    }
 }
 

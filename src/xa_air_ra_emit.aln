@@ -2595,6 +2595,70 @@
                           (nth 1 (nth 1 (xa-air-ra-res-scrub-plan ce-ar-a64)))))))
     ce-ar-ok))
 
+;; AIR-L fixture for the remat group: six fixnum, a nil and a negative constant all live across two calls.
+(def xa-air-ra-bs-remat-src ()
+  (cat "(func rm_hp ((x val)) -> (val) (attrs (effects read write alloc move hp trap div)) (block entry ((x val)) "
+       "(= (c1 val) (h.const (i 101)) (facts fix)) (= (c2 val) (h.const (i 102)) (facts fix)) "
+       "(= (c3 val) (h.const (i 103)) (facts fix)) (= (c4 val) (h.const (i 104)) (facts fix)) "
+       "(= (c5 val) (h.const (i 105)) (facts fix)) (= (c6 val) (h.const (i 106)) (facts fix)) "
+       "(= (c7 val) (h.const nil)) (= (c8 val) (h.const (i -7))) "
+       "(= (r1 val) (call g x)) (= (r2 val) (call g r1)) "
+       "(= (s1 val) (call g6 c1 c2 c3 c4 c5 c6)) (= (s2 val) (call g6 c7 c8 c1 c2 c3 r2)) "
+       "(= (s3 val) (call g6 c4 c5 c6 c7 c8 s1)) (= (s4 val) (call g6 s2 s3 c1 c2 c3 c4)) (ret s4)))"))
+
+;; One target's remat check: the chosen allocation is the split function, its frame is strictly smaller than the
+;; spilling allocation's, the post-RA checker accepts it, and no surviving `h.const` vreg lives in a stack slot.
+(def xa-air-ra-bs-remat-ok-p (air-fn mir0 rm target)
+  (let* ((ra0 (xa-air-ra-allocate (nth 0 mir0) target))
+         (fn1 (nth 0 rm))
+         (mfn1 (nth 0 (nth 1 rm)))
+         (ra1 (nth 2 rm))
+         (sc (xa-air-ra-remat-scan-blks (xa-air-fn-blocks fn1) 0 (vec-len (xa-air-fn-blocks fn1))
+               (xa-air-ra-tgt-name target) (map) (map)))
+         (left (xa-air-ra-remat-spilled (vec-ref mfn1 2) 0 (vec-len (vec-ref mfn1 2)) (xa-air-ra-res-loc-map ra1)
+                 (nth 0 sc) (map) (map))))
+    (and (not (eq fn1 air-fn))
+         (fx< (xa-air-ra-res-total-frame-bytes ra1) (xa-air-ra-res-total-frame-bytes ra0))
+         (fx< (xa-air-ra-res-n-gc-slots ra1) (xa-air-ra-res-n-gc-slots ra0))
+         (not (null (car (xa-air-ra-check-result mfn1 target ra1))))
+         (fx= (map-len left) 0))))
+
+;; AIR-L fixture whose six constants cross calls only in an intermediate block, so the pre-allocation split leaves
+;; them and the allocator's spills drive the rematerializing retry.
+(def xa-air-ra-bs-remat-src2 ()
+  (cat "(func rm_mid ((x val)) -> (val) (attrs (effects read write alloc move hp trap div)) (block entry ((x val)) "
+       "(= (c1 val) (h.const (i 11)) (facts fix)) (= (c2 val) (h.const (i 12)) (facts fix)) "
+       "(= (c3 val) (h.const (i 13)) (facts fix)) (= (c4 val) (h.const (i 14)) (facts fix)) "
+       "(= (c5 val) (h.const nil)) (= (c6 val) (h.const (i -3))) (jump (mid))) "
+       "(block mid () (= (r1 val) (call g x)) (= (r2 val) (call g r1)) (jump (use r2))) "
+       "(block use ((p val)) (= (s1 val) (call g6 c1 c2 c3 c4 c5 c6)) (= (s2 val) (call g2 p s1)) (ret s2)))"))
+
+;; The backends' rematerializing allocation (xa-be-x64-ra-remat / xa-be-a64-ra-remat) over the generic AIR -> MIR
+;; bridge: pre-allocation split, allocation, then one spill-driven retry kept when the frame is no larger.
+(def xa-air-ra-bs-remat-run (air-fn0 target)
+  (let* ((air-fn (xa-air-ra-remat-presplit air-fn0 target))
+         (mfn0 (xa-air-ra-from-air-fn air-fn target))
+         (ra0 (xa-air-ra-allocate mfn0 target))
+         (fn1 (xa-air-ra-remat-fn air-fn mfn0 ra0 target)))
+    (if (null fn1)
+      (list air-fn (list mfn0) ra0)
+      (let* ((mfn1 (xa-air-ra-from-air-fn fn1 target))
+             (ra1 (xa-air-ra-allocate mfn1 target)))
+        (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 (list mfn1) ra1) (list air-fn (list mfn0) ra0))))))
+
+;; Bench-suite group: constants live across calls on x86-64 and AArch64 are rematerialized at their uses, by the
+;; pre-allocation split (fixture 1) and by the spill-driven retry (fixture 2), removing GC slots with a clean post-RA
+;; check.
+(def xa-air-ra-bs-remat (tx64 ta64)
+  (let* ((f1 (cdr (xa-air-parse-func (car (xa-std-parse-lisp (xa-air-ra-bs-remat-src))))))
+         (f2 (cdr (xa-air-parse-func (car (xa-std-parse-lisp (xa-air-ra-bs-remat-src2)))))))
+    (and (xa-air-ra-bs-remat-ok-p f1 (list (xa-air-ra-from-air-fn f1 tx64)) (xa-air-ra-bs-remat-run f1 tx64) tx64)
+         (xa-air-ra-bs-remat-ok-p f1 (list (xa-air-ra-from-air-fn f1 ta64)) (xa-air-ra-bs-remat-run f1 ta64) ta64)
+         (eq (xa-air-ra-remat-presplit f2 tx64) f2)
+         (eq (xa-air-ra-remat-presplit f2 ta64) f2)
+         (xa-air-ra-bs-remat-ok-p f2 (list (xa-air-ra-from-air-fn f2 tx64)) (xa-air-ra-bs-remat-run f2 tx64) tx64)
+         (xa-air-ra-bs-remat-ok-p f2 (list (xa-air-ra-from-air-fn f2 ta64)) (xa-air-ra-bs-remat-run f2 ta64) ta64))))
+
 ;; Self-test and benchmark suite covering parallel copies, AIR bridging, nested arenas, catch handlers, raw safepoints, RPO, allocas, tailcalls, copy chains, and 100-block stress.
 (def xa-air-ra-bench-suite ()
   (let* ((tx64 (xa-air-ra-target-x64))
@@ -2634,13 +2698,14 @@
          (fast-ae-ok (nth 0 fae))
          (fast-ae-chk-x64 (nth 1 fae))
          (fast-ae-chk-a64 (nth 2 fae))
-         (ce-ar-ok (xa-air-ra-bs-catch-arena-snap tx64 ta64)))
+         (ce-ar-ok (xa-air-ra-bs-catch-arena-snap tx64 ta64))
+         (remat-ok (xa-air-ra-bs-remat tx64 ta64)))
     (list
       (and pc1 pc2 pc3 pc-a64-simd-fp-ok pc-err-tmp pc-err-dup
            (nth 0 b-air-x64) (nth 1 b-air-x64)
            (nth 0 b-air-a64) (nth 1 b-air-a64)
            arena-nested-ok arena-handler-ok arena-edge-ok catch-ok raw-sp-ok rpo-ok
-           alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok cc-chain-ok fast-ae-ok ce-ar-ok
+           alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok cc-chain-ok fast-ae-ok ce-ar-ok remat-ok
            (xa-air-ra-spill-homes-test)
            (xa-air-ra-compact-crossing-test tx64) (xa-air-ra-compact-crossing-test ta64)
            (null (nth 0 neg-chk))
@@ -2662,6 +2727,7 @@
       (list 'cc-chain cc-chain-ok)
       (list 'fast-ae fast-ae-ok fast-ae-chk-x64 fast-ae-chk-a64)
       (list 'catch-arena-snap ce-ar-ok)
+      (list 'remat remat-ok)
       (list 'neg-caught (null (nth 0 neg-chk)))
       (list 'stress-x64 b-stress-x64)
       (list 'stress-a64 b-stress-a64))))
