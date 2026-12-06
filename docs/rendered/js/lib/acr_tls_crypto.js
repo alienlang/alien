@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 114 fns, 2 structs | 3 effectful]
+// [Alien pure view (js) | 89 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -73,9 +73,9 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls_crypto
 
-// export: bytes-ct-eq, ascii-lower-byte, random32, random32-pair, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, field, fp-small, fp-load, fp-to-bytes, fp-eq, fp-select-limb, scalar-bit, x25519-clamp-scalar, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-d2, ed-d, ed-by, ed-sqrt-minus-one, ed-bx, ed-identity, ed-table-store, ed-table-entry, ed-comb-digits, ed-comb-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-comb-digits, ed-comb-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
-// import acr_net
+// import exp.crypto_field25519
 
 /** Accumulate differences in four lanes where possible; the trip count depends only on length. */
 // local
@@ -110,37 +110,6 @@ function acr_tls_crypto__asciiLowerByte(c) {
   } else {
     return c;
   }
-}
-
-/** Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure. */
-// local
-/** @caps !fs-ro @returns {string} */
-function acr_tls_crypto__randomUuid() {
-  const u = readFile("/proc/sys/kernel/random/uuid");
-  if ((al_len(u) === 37n)) {
-    return u;
-  } else {
-    throw new Error("Could not read kernel random UUID");
-  }
-}
-
-/** Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits. */
-/** @caps !fs-ro @returns {string} */
-function acr_tls_crypto__random32() {
-  return sha256((acr_tls_crypto__randomUuid() + acr_tls_crypto__randomUuid() + acr_tls_crypto__randomUuid()));
-}
-
-/**
- * Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
- * random32 seed, so a handshake reads the kernel UUID source three times instead of six.
- */
-/** @caps !fs-ro @returns {[string, string]} */
-function acr_tls_crypto__random32Pair() {
-  const seed = acr_tls_crypto__random32();
-  return cons(
-    acr_tls_crypto__hkdfExpandLabelImpl(seed, "alien key share", "", 32n),
-    acr_tls_crypto__hkdfExpandLabelImpl(seed, "alien hello random", "", 32n)
-  );
 }
 
 /** XOR equal-length byte strings from end to front to produce a forward byte list. */
@@ -196,7 +165,7 @@ function acr_tls_crypto__word64Be(v) {
 /** Read 16-bit big-endian from string. */
 /** @param {string} s @param {bigint} i @returns {bigint} */
 function acr_tls_crypto__u16BeAt(s, i) {
-  return (al_wrap((al_at(s, i) << 8n)) | al_at(s, al_wrap((i + 1n))));
+  return bytesU16beAt(s, i);
 }
 
 /** Read 24-bit big-endian from string. */
@@ -246,152 +215,6 @@ function acr_tls_crypto__zeroBytesRun(n) {
 /** @param {bigint} n @returns {string} */
 function acr_tls_crypto__zeroBytes(n) {
   return acr_tls_crypto__zeroBytesRun(n);
-}
-
-/**
- * Ten limbs in radix 2^25.5 (26 bits for even limbs, 25 for odd) span exactly 255 bits; 2^255 folds to 19
- * modulo p. Limbs are kept nonnegative.
- */
-/** @typedef {bigint[]} AcrTlsCrypto__Field */
-
-/** Build the public field constants smaller than one limb. */
-/** @param {bigint} x @returns {AcrTlsCrypto__Field} */
-function acr_tls_crypto__fpSmall(x) {
-  return mapPut(new Array(al_idx(10n)).fill(0n), 0n, x);
-}
-
-/** Bit width of limb i. */
-// local
-/** @param {bigint} i @returns {bigint} */
-function acr_tls_crypto__fpWidth(i) {
-  if (((i & 1n) === 0n)) {
-    return 26n;
-  } else {
-    return 25n;
-  }
-}
-
-/** Load little-endian bytes into limbs i.. through a bit accumulator (always under 34 bits), ignoring bit 255. */
-// local
-/** @param {string} s @param {bigint} b @param {bigint} acc @param {bigint} nbits @param {bigint} i @param {bigint[]} v @returns {AcrTlsCrypto__Field} */
-function acr_tls_crypto__fpLoadBits(s, b, acc, nbits, i, v) {
-  if ((i === 10n)) {
-    return v;
-  } else if ((nbits >= acr_tls_crypto__fpWidth(i))) {
-    const v_2 = mapPut(v, i, (acc & al_wrap((al_wrap((1n << (acr_tls_crypto__fpWidth(i) & 63n))) - 1n))));
-    return acr_tls_crypto__fpLoadBits(s, b, (acc >> (acr_tls_crypto__fpWidth(i) & 63n)), al_wrap((nbits - acr_tls_crypto__fpWidth(i))), al_wrap((i + 1n)), v_2);
-  } else {
-    return acr_tls_crypto__fpLoadBits(s, al_wrap((b + 1n)), (acc | al_wrap((al_at(s, b) << (nbits & 63n)))), al_wrap((nbits + 8n)), i, v);
-  }
-}
-
-/** Load a 32-byte little-endian field element, ignoring bit 255. */
-/** @param {string} s @returns {AcrTlsCrypto__Field} */
-function acr_tls_crypto__fpLoad(s) {
-  return acr_tls_crypto__fpLoadBits(s, 0n, 0n, 0n, 0n, new Array(al_idx(10n)).fill(0n));
-}
-
-/** Copy limbs i.. of a into the unique vector v. */
-// local
-/** @param {AcrTlsCrypto__Field} a @param {bigint[]} v @param {bigint} i @returns {bigint[]} */
-function acr_tls_crypto__fpCopy(a, v, i) {
-  if ((i === 10n)) {
-    return v;
-  } else {
-    const v_2 = mapPut(v, i, al_vec_ref(a, i));
-    return acr_tls_crypto__fpCopy(a, v_2, al_wrap((i + 1n)));
-  }
-}
-
-/**
- * One carry pass from limb i with incoming carry c, masking each limb to its width; the carry out of limb 9 is
- * added back to limb 0 times fold (19, or 0 to drop bit 255).
- */
-// local
-/** @param {bigint[]} v @param {bigint} i @param {bigint} c @param {bigint} fold @returns {bigint[]} */
-function acr_tls_crypto__fpNormPass(v, i, c, fold) {
-  if ((i === 10n)) {
-    const x = al_wrap((al_vec_ref(v, 0n) + al_wrap((c * fold))));
-    const v_2 = mapPut(v, 0n, x);
-    return v_2;
-  } else {
-    const x = al_wrap((al_vec_ref(v, i) + c));
-    const v_2 = mapPut(v, i, (x & al_wrap((al_wrap((1n << (acr_tls_crypto__fpWidth(i) & 63n))) - 1n))));
-    return acr_tls_crypto__fpNormPass(v_2, al_wrap((i + 1n)), (x >> (acr_tls_crypto__fpWidth(i) & 63n)), fold);
-  }
-}
-
-/**
- * Two carry passes bring a reduced element (every limb within its width except limb 1, below 2^25 + 2^13) into
- * [0, 2^255) with every limb within its width.
- */
-// local
-/** @param {AcrTlsCrypto__Field} a @returns {AcrTlsCrypto__Field} */
-function acr_tls_crypto__fpNormalize(a) {
-  const v = acr_tls_crypto__fpNormPass(acr_tls_crypto__fpCopy(a, new Array(al_idx(10n)).fill(0n), 0n), 0n, 0n, 19n);
-  return acr_tls_crypto__fpNormPass(v, 0n, 0n, 19n);
-}
-
-/** Carry out of limb 9 when 19 is added to normalized limbs: 1 exactly when the value is at least p. */
-// local
-/** @param {AcrTlsCrypto__Field} v @param {bigint} i @param {bigint} c @returns {bigint} */
-function acr_tls_crypto__fpGeP(v, i, c) {
-  if ((i === 10n)) {
-    return c;
-  } else {
-    return acr_tls_crypto__fpGeP(v, al_wrap((i + 1n)), (al_wrap((al_vec_ref(v, i) + c)) >> (acr_tls_crypto__fpWidth(i) & 63n)));
-  }
-}
-
-/** Pack normalized limbs i.. into little-endian bytes through a bit accumulator (always under 34 bits). */
-// local
-/** @param {AcrTlsCrypto__Field} v @param {bigint} i @param {bigint} acc @param {bigint} nbits @param {readonly string[]} out @returns {string} */
-function acr_tls_crypto__fpPack(v, i, acc, nbits, out) {
-  if ((nbits >= 8n)) {
-    return acr_tls_crypto__fpPack(v, i, (acc >> 8n), al_wrap((nbits - 8n)), cons(bytesByte((acc & 255n)), out));
-  } else if ((i === 10n)) {
-    return bytesConcat(reverse(cons(bytesByte(acc), out)));
-  } else {
-    return acr_tls_crypto__fpPack(v, al_wrap((i + 1n)), (acc | al_wrap((al_vec_ref(v, i) << (nbits & 63n)))), al_wrap((nbits + acr_tls_crypto__fpWidth(i))), out);
-  }
-}
-
-/**
- * Canonical 32-byte encoding without data-dependent branches: after normalizing into [0, 2^255), p is subtracted
- * (add 19, drop bit 255) exactly when the value is at least p.
- */
-/** @param {AcrTlsCrypto__Field} a @returns {string} */
-function acr_tls_crypto__fpToBytes(a) {
-  const n = acr_tls_crypto__fpNormalize(a);
-  const x0 = al_wrap((al_vec_ref(n, 0n) + al_wrap((19n * acr_tls_crypto__fpGeP(n, 0n, 19n)))));
-  const v = acr_tls_crypto__fpCopy(n, new Array(al_idx(10n)).fill(0n), 0n);
-  const v_2 = mapPut(v, 0n, x0);
-  return acr_tls_crypto__fpPack(acr_tls_crypto__fpNormPass(v_2, 0n, 0n, 0n), 0n, 0n, 0n, null);
-}
-
-/** Public curve-point validation compares canonical field encodings. */
-/** @param {AcrTlsCrypto__Field} a @param {AcrTlsCrypto__Field} b @returns {boolean} */
-function acr_tls_crypto__fpEq(a, b) {
-  return al_equal(acr_tls_crypto__fpToBytes(a), acr_tls_crypto__fpToBytes(b));
-}
-
-/** One limb of a masked coordinate selection. */
-/** @param {AcrTlsCrypto__Field} a @param {AcrTlsCrypto__Field} b @param {bigint} mask @param {bigint} i @returns {bigint} */
-function acr_tls_crypto__fpSelectLimb(a, b, mask, i) {
-  const x = al_vec_ref(a, i);
-  return (x ^ (mask & (x ^ al_vec_ref(b, i))));
-}
-
-/** Read a scalar bit directly from a byte rather than repeatedly dividing a BigInt. */
-/** @param {string} s @param {bigint} i @returns {bigint} */
-function acr_tls_crypto__scalarBit(s, i) {
-  return ((al_at(s, (i >> 3n)) >> ((i & 7n) & 63n)) & 1n);
-}
-
-/** Clear the low three bits and top bit, then set bit 254 (RFC 7748). */
-/** @param {string} k @returns {string} */
-function acr_tls_crypto__x25519ClampScalar(k) {
-  return (bytesByte((al_at(k, 0n) & 248n)) + al_sub(k, 1n, 31n) + bytesByte(((al_at(k, 31n) & 127n) | 64n)));
 }
 
 /** AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32. */
@@ -721,174 +544,37 @@ function acr_tls_crypto__sha512Impl(msg) {
   return acr_tls_crypto__sha512Loop(acr_tls_crypto__sha512Pad(msg), 0n, acr_tls_crypto__sha512K(), acr_tls_crypto__sha512Init(acr_tls_crypto__sha512H0(), 0n, new Array(al_idx(16n)).fill(0n)));
 }
 
-/** Twice the Edwards constant, used in the extended-coordinate addition formula. */
-/** @returns {AcrTlsCrypto__Field} */
-function acr_tls_crypto__edD2() {
-  return [...[
-    45281625n,
-    27714825n,
-    36363642n,
-    13898781n,
-    229458n,
-    15978800n,
-    54557047n,
-    27058993n,
-    29715967n,
-    9444199n
-  ]];
-}
-
-/** Ed25519 curve constant d = -121665 / 121666 mod p. */
-/** @returns {AcrTlsCrypto__Field} */
-function acr_tls_crypto__edD() {
-  return [...[
-    56195235n,
-    13857412n,
-    51736253n,
-    6949390n,
-    114729n,
-    24766616n,
-    60832955n,
-    30306712n,
-    48412415n,
-    21499315n
-  ]];
-}
-
-/** Ed25519 base point y coordinate (4/5 mod p). */
-/** @returns {AcrTlsCrypto__Field} */
-function acr_tls_crypto__edBy() {
-  return [...[
-    40265304n,
-    26843545n,
-    13421772n,
-    20132659n,
-    26843545n,
-    6710886n,
-    53687091n,
-    13421772n,
-    40265318n,
-    26843545n
-  ]];
-}
-
-/** RFC 8032 square root of -1, used when the first root candidate has the opposite square. */
-/** @returns {AcrTlsCrypto__Field} */
-function acr_tls_crypto__edSqrtMinusOne() {
-  return [...[
-    34513072n,
-    25610706n,
-    9377949n,
-    3500415n,
-    12389472n,
-    33281959n,
-    41962654n,
-    31548777n,
-    326685n,
-    11406482n
-  ]];
-}
-
-/** Ed25519 base point x coordinate. */
-/** @returns {AcrTlsCrypto__Field} */
-function acr_tls_crypto__edBx() {
-  return [...[
-    52811034n,
-    25909283n,
-    16144682n,
-    17082669n,
-    27570973n,
-    30858332n,
-    40966398n,
-    8378388n,
-    20764389n,
-    8758491n
-  ]];
-}
-
 /** Ed25519 identity point. */
-/** @returns {readonly AcrTlsCrypto__Field[]} */
+/** @returns {readonly Field[]} */
 function acr_tls_crypto__edIdentity() {
-  return [
-    acr_tls_crypto__fpSmall(0n),
-    acr_tls_crypto__fpSmall(1n),
-    acr_tls_crypto__fpSmall(1n),
-    acr_tls_crypto__fpSmall(0n)
-  ];
+  return [fpSmall(0n), fpSmall(1n), fpSmall(1n), fpSmall(0n)];
 }
 
-/** Copy the four 10-limb coordinates of one point into its 40-limb slot of a flat table. */
-/** @param {bigint[]} tbl @param {readonly AcrTlsCrypto__Field[]} pt @param {bigint} base @param {bigint} i @returns {bigint[]} */
-function acr_tls_crypto__edTableStore(tbl, pt, base, i) {
-  if ((i === 40n)) {
-    return tbl;
-  } else {
-    const tbl_2 = mapPut(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap(al_div(i, 10n)), pt), al_mod(i, 10n)));
-    return acr_tls_crypto__edTableStore(tbl_2, pt, base, al_wrap((i + 1n)));
-  }
+/** Copy the four 5-limb coordinates of one point into its 20-limb slot of a flat table. */
+/** @param {bigint[]} tbl @param {readonly Field[]} pt @param {bigint} base @returns {bigint[]} */
+function acr_tls_crypto__edTableStore(tbl, pt, base) {
+  const tbl_2 = edTableStoreField(tbl, nth(0n, pt), base);
+  const tbl_3 = edTableStoreField(tbl_2, nth(1n, pt), al_wrap((base + 5n)));
+  const tbl_4 = edTableStoreField(tbl_3, nth(2n, pt), al_wrap((base + 10n)));
+  return edTableStoreField(tbl_4, nth(3n, pt), al_wrap((base + 15n)));
 }
 
-/** Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches. */
-// local
-/** @param {bigint} digit @param {bigint[]} m @param {bigint} j @returns {bigint[]} */
-function acr_tls_crypto__edDigitMasks(digit, m, j) {
-  if ((j === 16n)) {
-    return m;
-  } else {
-    const m_2 = mapPut(m, j, al_wrap((0n - ((al_wrap(((j ^ digit) - 1n)) >> 8n) & 1n))));
-    return acr_tls_crypto__edDigitMasks(digit, m_2, al_wrap((j + 1n)));
-  }
-}
-
-/** OR one limb of every table entry under its mask; all sixteen entries are read for every digit. */
-// local
-/** @param {bigint[]} tbl @param {bigint[]} masks @param {bigint} off @param {bigint} j @param {bigint} acc @returns {bigint} */
-function acr_tls_crypto__edTableLimb(tbl, masks, off, j, acc) {
-  if ((j === 16n)) {
-    return acc;
-  } else {
-    return acr_tls_crypto__edTableLimb(tbl, masks, al_wrap((off + 40n)), al_wrap((j + 1n)), (acc | (al_vec_ref(masks, j) & al_vec_ref(tbl, off))));
-  }
-}
-
-/** Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index. */
-// local
-/** @param {bigint[]} tbl @param {(bigint[] | null)} masks @param {bigint} digit @param {bigint} c @param {bigint[]} v @param {bigint} i @returns {AcrTlsCrypto__Field} */
-function acr_tls_crypto__edTableCoord(tbl, masks, digit, c, v, i) {
-  if ((i === 10n)) {
-    return v;
-  } else {
-    const off = al_wrap((al_wrap((c * 10n)) + i));
-    const x = (
-      (masks === null)
-        ? al_vec_ref(tbl, al_wrap((al_wrap((digit * 40n)) + off)))
-        : acr_tls_crypto__edTableLimb(tbl, masks, off, 0n, 0n)
-    );
-    const v_2 = mapPut(v, i, x);
-    return acr_tls_crypto__edTableCoord(tbl, masks, digit, c, v_2, al_wrap((i + 1n)));
-  }
-}
-
-/** Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index. */
-/** @param {bigint[]} tbl @param {bigint} digit @param {boolean} secret @returns {readonly AcrTlsCrypto__Field[]} */
+/** Read [digit]P; secret digits use the full masked scan, public ones a direct index. */
+/** @param {bigint[]} tbl @param {bigint} digit @param {boolean} secret @returns {readonly Field[]} */
 function acr_tls_crypto__edTableEntry(tbl, digit, secret) {
-  const masks = (
-    al_truthy(secret)
-      ? acr_tls_crypto__edDigitMasks(digit, new Array(al_idx(16n)).fill(0n), 0n)
-      : null
-  );
+  const m = edTableMasks(digit, secret);
   return [
-    acr_tls_crypto__edTableCoord(tbl, masks, digit, 0n, new Array(al_idx(10n)).fill(0n), 0n),
-    acr_tls_crypto__edTableCoord(tbl, masks, digit, 1n, new Array(al_idx(10n)).fill(0n), 0n),
-    acr_tls_crypto__edTableCoord(tbl, masks, digit, 2n, new Array(al_idx(10n)).fill(0n), 0n),
-    acr_tls_crypto__edTableCoord(tbl, masks, digit, 3n, new Array(al_idx(10n)).fill(0n), 0n)
+    edTableCoord(tbl, m, digit, 0n),
+    edTableCoord(tbl, m, digit, 5n),
+    edTableCoord(tbl, m, digit, 10n),
+    edTableCoord(tbl, m, digit, 15n)
   ];
 }
 
 /**
  * Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
  * string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
- * ten radix-2^25.5 limbs of four little-endian bytes (120 bytes per entry, 30,720 bytes in all).
+ * five radix-2^51 limbs of seven little-endian bytes (105 bytes per entry, 26,880 bytes in all).
  */
 // macro
 function acr_tls_crypto__edCombTableLit() {
@@ -917,18 +603,11 @@ function acr_tls_crypto__edCombTableLit() {
     );
   });
   const limbs = ((self, v, i, acc) => {
-    if ((i === 10n)) {
+    if ((i === 5n)) {
       return acc;
     } else {
-      const w = ((al_mod(i, 2n) === 0n) ? 67108864n : 33554432n);
-      const l = al_mod(v, w);
-      return self(self, al_div(v, w), (i + 1n), cons(
-        bytesByte(al_div(l, 16777216n)),
-        cons(
-          bytesByte(al_mod(al_div(l, 65536n), 256n)),
-          cons(bytesByte(al_mod(al_div(l, 256n), 256n)), cons(bytesByte(al_mod(l, 256n)), acc))
-        )
-      ));
+      const r = 2251799813685248n;
+      return self(self, al_div(v, r), (i + 1n), cons(al_sub((bytesU64(al_mod(v, r))), 0n, 7n), acc));
     }
   });
   const niels = ((pt, acc) => {
@@ -1014,19 +693,20 @@ function acr_tls_crypto__ctEqMask(a, b) {
 // local
 /** @param {string} tbl @param {bigint} off @param {bigint[]} m @returns {bigint} */
 function acr_tls_crypto__edCombLimb(tbl, off, m) {
-  return ((((al_vec_ref(m, 1n) & bytesU32At(tbl, off)) | (al_vec_ref(m, 2n) & bytesU32At(tbl, al_wrap((off + 120n))))) | ((al_vec_ref(m, 3n) & bytesU32At(tbl, al_wrap((off + 240n)))) | (al_vec_ref(m, 4n) & bytesU32At(tbl, al_wrap((off + 360n)))))) | (((al_vec_ref(m, 5n) & bytesU32At(tbl, al_wrap((off + 480n)))) | (al_vec_ref(m, 6n) & bytesU32At(tbl, al_wrap((off + 600n))))) | ((al_vec_ref(m, 7n) & bytesU32At(tbl, al_wrap((off + 720n)))) | (al_vec_ref(m, 8n) & bytesU32At(tbl, al_wrap((off + 840n)))))));
+  return ((((al_vec_ref(m, 1n) & bytesU56At(tbl, off)) | (al_vec_ref(m, 2n) & bytesU56At(tbl, al_wrap((off + 105n))))) | ((al_vec_ref(m, 3n) & bytesU56At(tbl, al_wrap((off + 210n)))) | (al_vec_ref(m, 4n) & bytesU56At(tbl, al_wrap((off + 315n)))))) | (((al_vec_ref(m, 5n) & bytesU56At(tbl, al_wrap((off + 420n)))) | (al_vec_ref(m, 6n) & bytesU56At(tbl, al_wrap((off + 525n))))) | ((al_vec_ref(m, 7n) & bytesU56At(tbl, al_wrap((off + 630n)))) | (al_vec_ref(m, 8n) & bytesU56At(tbl, al_wrap((off + 735n)))))));
 }
 
-/** Coordinate limbs i.. read from byte offset off; the identity's (1, 1, 0) is or-ed in under mask m[0]. */
+/** Read the five limbs of a coordinate and include the identity limb under mask m[0]. */
 // local
-/** @param {string} tbl @param {bigint} off @param {bigint[]} m @param {bigint} one @param {bigint[]} v @param {bigint} i @returns {AcrTlsCrypto__Field} */
-function acr_tls_crypto__edCombCoord(tbl, off, m, one, v, i) {
-  if ((i === 10n)) {
-    return v;
-  } else {
-    const v_2 = mapPut(v, i, (acr_tls_crypto__edCombLimb(tbl, al_wrap((off + al_wrap((i * 4n)))), m) | ((i === 0n) ? (one & al_vec_ref(m, 0n)) : 0n)));
-    return acr_tls_crypto__edCombCoord(tbl, off, m, one, v_2, al_wrap((i + 1n)));
-  }
+/** @param {string} tbl @param {bigint} off @param {bigint[]} m @param {bigint} one @returns {Field} */
+function acr_tls_crypto__edCombCoord(tbl, off, m, one) {
+  return makeField(
+    (acr_tls_crypto__edCombLimb(tbl, off, m) | (one & al_vec_ref(m, 0n))),
+    acr_tls_crypto__edCombLimb(tbl, al_wrap((off + 7n)), m),
+    acr_tls_crypto__edCombLimb(tbl, al_wrap((off + 14n)), m),
+    acr_tls_crypto__edCombLimb(tbl, al_wrap((off + 21n)), m),
+    acr_tls_crypto__edCombLimb(tbl, al_wrap((off + 28n)), m)
+  );
 }
 
 /** Masks selecting entry |digit| (0 meaning the identity) of a comb row. */
@@ -1045,18 +725,18 @@ function acr_tls_crypto__edCombMasks(a, m, j) {
  * Niels coordinates (y+x, y-x, 2dxy) of [|digit| * 256^row]B and the digit's sign bit (1 when negative), read
  * with a full masked scan of the row; the caller applies the sign with masked selection.
  */
-/** @param {bigint} row @param {bigint} digit @returns {[readonly AcrTlsCrypto__Field[], bigint]} */
+/** @param {bigint} row @param {bigint} digit @returns {[readonly Field[], bigint]} */
 function acr_tls_crypto__edCombEntry(row, digit) {
   const neg = ((al_wrap((digit + 16n)) >> 4n) ^ 1n);
   const a = al_wrap((digit - al_wrap((al_wrap((2n * neg)) * digit))));
   const m = acr_tls_crypto__edCombMasks(a, new Array(al_idx(9n)).fill(0n), 0n);
   const tbl = acr_tls_crypto__edCombTable();
-  const base = al_wrap((row * 960n));
+  const base = al_wrap((row * 840n));
   return cons(
     [
-      acr_tls_crypto__edCombCoord(tbl, base, m, 1n, new Array(al_idx(10n)).fill(0n), 0n),
-      acr_tls_crypto__edCombCoord(tbl, al_wrap((base + 40n)), m, 1n, new Array(al_idx(10n)).fill(0n), 0n),
-      acr_tls_crypto__edCombCoord(tbl, al_wrap((base + 80n)), m, 0n, new Array(al_idx(10n)).fill(0n), 0n)
+      acr_tls_crypto__edCombCoord(tbl, base, m, 1n),
+      acr_tls_crypto__edCombCoord(tbl, al_wrap((base + 35n)), m, 1n),
+      acr_tls_crypto__edCombCoord(tbl, al_wrap((base + 70n)), m, 0n)
     ],
     neg
   );

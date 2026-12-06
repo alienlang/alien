@@ -8,6 +8,7 @@
 ;;; and all 5 RFC 8032 Ed25519 vectors + malleability, canonical decoding, and torsion rejections.
 
 (import exp.crypto :as c)
+(import exp.crypto_field25519 :as f)
 (import result :as res)
 
 ;; ---------------------------------------------------------------------------
@@ -419,6 +420,65 @@
 ;; 5. RFC 7748 X25519 (vectors, 1000-iteration test, non-canonical u, low-order)
 ;; ---------------------------------------------------------------------------
 
+;; Reconstruct the unreduced mathematical value using exact, independently carried arithmetic.
+(def- field-integer ((x f/Field)) -> int
+  (let ((r 2251799813685248))
+    (+ (f/field-v0 x) (* r (+ (f/field-v1 x) (* r (+ (f/field-v2 x)
+      (* r (+ (f/field-v3 x) (* r (f/field-v4 x)))))))))))
+
+;; Interpret a 32-byte field encoding without relying on the field loader or carries.
+(def- field-wire-integer ((s str)) -> int
+  (let ((w 18446744073709551616))
+    (+ (bytes-u64-at s 0) (* w (+ (bytes-u64-at s 8) (* w (+ (bytes-u64-at s 16) (* w (bytes-u64-at s 24)))))))))
+
+;; A kernel must produce both a bounded representative and the correct canonical bytes.
+(def- field-matches ((x f/Field) (want int)) -> bool
+  (let ((p 57896044618658097711785492504343953926634992332820282019728792003956564819949)
+        (r 2251799813685248))
+    (and (fx>= (f/field-v0 x) 0) (fx< (f/field-v0 x) r)
+         (fx>= (f/field-v1 x) 0) (fx< (f/field-v1 x) (fx+ r 128))
+         (fx>= (f/field-v2 x) 0) (fx< (f/field-v2 x) r)
+         (fx>= (f/field-v3 x) 0) (fx< (f/field-v3 x) r)
+         (fx>= (f/field-v4 x) 0) (fx< (f/field-v4 x) r)
+         (= (mod want p) (field-wire-integer (f/fp-to-bytes x))))))
+
+;; Check both inputs, add/sub, schoolbook multiplication and the specialized square against the exact oracle.
+(def- field-arithmetic-ok ((a f/Field) (b f/Field)) -> bool
+  (let ((x (field-integer a)) (y (field-integer b)))
+    (and (field-matches a x) (field-matches b y)
+         (field-matches (f/fp-add a b) (+ x y))
+         (field-matches (f/fp-sub a b) (- x y))
+         (field-matches (f/fp-mul a b) (* x y))
+         (field-matches (f/fp-square a) (* x x)))))
+
+;; Vary all limb bits with deterministic, reproducible inputs.
+(def- field-sweep ((i i64)) -> bool
+  (if (fx= i 128) t
+    (and (field-arithmetic-ok (f/fp-load (sha256 (cat "field-a" (str i))))
+                              (f/fp-load (sha256 (cat "field-b" (str i)))))
+         (field-sweep (fx+ i 1)))))
+
+;; Exercise the maximum possible loose limbs, wide products, subtraction borrows and carry folds.
+(def- t-field ((tl Tally)) -> Tally
+  (let* ((m 2251799813685247) (max (f/make-field m (fx+ m 128) m m m))
+         (p (f/make-field (fx- m 18) m m m m)) (zero (f/fp-small 0)))
+    (->> tl
+      (ckb "field maximum loose limbs" (field-arithmetic-ok max max))
+      (ckb "field max minus zero" (field-arithmetic-ok max zero))
+      (ckb "field zero minus max" (field-arithmetic-ok zero max))
+      (ckb "field p canonicalizes to zero" (field-arithmetic-ok p max))
+      (ckb "field exact arithmetic sweep" (field-sweep 0)))))
+
+;; Check every non-canonical u in [p, p+18], with and without bit 255, against its reduced encoding.
+(def- x25519-alias-loop ((k str) (i i64)) -> bool
+  (if (fx= i 19) t
+    (let* ((low (cat (bytes-byte i) (rep (bytes-byte 0) 31)))
+           (high (cat (bytes-byte (fx+ 237 i)) (rep (bytes-byte 255) 30) (bytes-byte 127)))
+           (want (f/x25519-raw k low)))
+      (and (equal want (f/x25519-raw k high))
+           (equal want (f/x25519-raw k (flip-byte high 31 128)))
+           (x25519-alias-loop k (fx+ i 1))))))
+
 ;; Run n iterations of the RFC 7748 Section 5.2 iterated X25519 test.
 (def- x25519-iter-loop ((k str) (u str) (n i64)) -> (res/Result str str)
   (if (fx<= n 0)
@@ -471,6 +531,9 @@
       ;; Non-canonical u (p + 9) and bit 255 masking
       (ck "x25519 non-canonical u=p+9" (c/hex-encode alice-pub) (ok-hex (c/x25519 alice-priv u-p-plus-9)))
       (ck "x25519 bit-255 masked u=9|2^255" (c/hex-encode alice-pub) (ok-hex (c/x25519 alice-priv u-9-hi255)))
+      (ckb "x25519 accepts all 19 non-canonical u encodings" (x25519-alias-loop alice-priv 0))
+      (ck "x25519 clamps the five overwritten scalar bits" (c/hex-encode alice-pub)
+          (ok-hex (c/x25519-base (flip-byte (flip-byte alice-priv 0 7) 31 192))))
       ;; All low-order points must return exact (res/Err "crypto: low-order point")
       (ckerr-eq "x25519 rejects u=0" "crypto: low-order point" (c/x25519 alice-priv lo-0))
       (ckerr-eq "x25519 rejects u=1" "crypto: low-order point" (c/x25519 alice-priv lo-1))
@@ -627,6 +690,7 @@
               (t-hkdf)
               (t-pbkdf2)
               (t-aead)
+              (t-field)
               (t-x25519)
               (t-ed25519))))
     (if (null (tally-fails tl))
