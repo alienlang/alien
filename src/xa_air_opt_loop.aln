@@ -305,13 +305,26 @@
        (cons (get am vn) ms))
       (t nil))))
 
-;; Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word).
+;; True unless `(l.val.bits A)` reads a `val` not proven a non-pointer in a loop with a safepoint (or an unknown or
+;; region op): the raw bits of a heap pointer taken at the loop entry go stale once the loop moves the object, the
+;; same rule as LICM (xa-air-opt-licm-stable-p hoists raw `val` bits out of safepoint loops only for non-pointers).
+(def xa-air-opt-loop-bits-ok-p (op args lp fx)
+  (or (not (equal op "l.val.bits"))
+      (and (pairp args) (xa-air-opt-licm-var-p (car args))
+           (xa-air-opt-licm-nonptr-facts-p (xa-air-opt-licm-facts-of (nth 1 (car args)) (vec-ref fx 2))))
+      (let* ((blocks (vec-ref fx 0))
+             (sum (xa-air-opt-licm-summary (vec-ref lp 2) (xa-air-opt-licm-bm-init blocks 0 (vec-len blocks) (map))
+                    blocks (list nil nil nil))))
+        (not (or (nth 0 sum) (nth 2 sum))))))
+
+;; Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word; raw
+;; bits only of a proven non-pointer).
 (def xa-air-opt-loop-mat-ins (ins lp fx am ms d)
   (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
          (dsts (xa-air-inst-dsts ins))
          (dty (if (and (pairp dsts) (null (cdr dsts))) (nth 1 (car dsts)) nil))
          (args (xa-air-inst-args ins)))
-    (if (not (and (stringp dty) (not (equal dty "b1")) (not (equal dty "ptr"))
+    (if (not (and (stringp dty) (not (equal dty "b1")) (not (equal dty "ptr")) (xa-air-opt-loop-bits-ok-p op args lp fx)
                   (or (eq (xa-air-opt-licm-op-class op) 'pure) (xa-air-opt-loop-len-load-p op args fx))))
       nil
       (let ((r (xa-air-opt-loop-mat-args args lp fx am ms (fx+ d 1) nil)))
@@ -607,7 +620,7 @@
   (let* ((hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
          (dn (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_lvd" 0 (vec-ref fx 1) taken))
          (r (xa-air-opt-loop-name-vals hps fx (map) (put taken dn t)))
-         (dps (xa-air-opt-loop-ren-ds hps (car r) nil)))
+         (dps (xa-air-opt-loop-ren-params hps (car r) nil)))
     (vec dn dps (xa-air-opt-loop-am-from hps (xa-air-opt-loop-param-vars dps nil) (map)) (cdr r))))
 
 ;; New function from the original blocks with replacements `rm` (id -> block) and appended blocks `extra`; the
@@ -781,8 +794,16 @@
            (acc1 (if (has body b)
                    acc
                    (xa-air-opt-loop-uses-ops (if (null term) nil (xa-air-term-args term)) defs
-                     (xa-air-opt-loop-uses-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) defs acc)))))
+                     (xa-air-opt-loop-uses-insts (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) defs
+                       (xa-air-opt-loop-uses-params (xa-air-blk-params blk) defs acc))))))
       (xa-air-opt-loop-out-uses blocks (fx+ b 1) nb body defs acc1))))
+
+;; Adds the uses of `defs` by the `len-of` facts of block parameters to a set.
+(def xa-air-opt-loop-uses-params (ps defs acc)
+  (if (null ps)
+    acc
+    (xa-air-opt-loop-uses-params (cdr ps) defs
+      (if (pairp (cdr (cdr (car ps)))) (xa-air-opt-loop-uses-ops (nth 2 (car ps)) defs acc) acc))))
 
 ;; Exit parameters for the loop values `us` used after the loop: returns (params subst taken) with fresh names, the
 ;; values' types and their facts minus `len-of`.
@@ -1161,15 +1182,18 @@
     (t (xa-air-opt-loop-no-lh (cdr attrs) (cons (car attrs) acc)))))
 
 ;; Moves the `loop-header` mark of copy 0 from its header `hn` to its guard's true block `tn`: the sandbox fuel tick then runs
-;; once per iteration, and a failing guard reaches the original header (which ticks) without a second tick.
+;; once per iteration, and a failing guard reaches the original header (which ticks) without a second tick. A header
+;; without the mark leaves `blks` unchanged.
 (def xa-air-opt-loop-move-tick (blks hn tn)
-  (let* ((hb (xa-air-opt-loop-find-named blks hn))
-         (tb (xa-air-opt-loop-find-named blks tn))
-         (h2 (xa-air-mk-blk -1 (xa-air-blk-name hb) (xa-air-blk-params hb) (xa-air-blk-insts hb) (xa-air-blk-term hb)
-               (xa-air-opt-loop-no-lh (xa-air-blk-attrs hb) nil)))
-         (t2 (xa-air-mk-blk -1 tn (xa-air-blk-params tb) (xa-air-blk-insts tb) (xa-air-blk-term tb)
-               (cons "loop-header" (xa-air-opt-loop-no-lh (xa-air-blk-attrs tb) nil)))))
-    (xa-air-opt-loop-replace-named (xa-air-opt-loop-replace-named blks hn h2 nil) tn t2 nil)))
+  (let ((hb (xa-air-opt-loop-find-named blks hn))
+        (tb (xa-air-opt-loop-find-named blks tn)))
+    (if (not (xa-air-opt-licm-tag-p (xa-air-blk-attrs hb) "loop-header"))
+      blks
+      (let ((h2 (xa-air-mk-blk -1 (xa-air-blk-name hb) (xa-air-blk-params hb) (xa-air-blk-insts hb) (xa-air-blk-term hb)
+                  (xa-air-opt-loop-no-lh (xa-air-blk-attrs hb) nil)))
+            (t2 (xa-air-mk-blk -1 tn (xa-air-blk-params tb) (xa-air-blk-insts tb) (xa-air-blk-term tb)
+                  (cons "loop-header" (xa-air-opt-loop-no-lh (xa-air-blk-attrs tb) nil)))))
+        (xa-air-opt-loop-replace-named (xa-air-opt-loop-replace-named blks hn h2 nil) tn t2 nil)))))
 
 ;; Header of copy 0: appends `(= (cu b1) (l.lt X_0 Lm))` and branches to T_0 or to the original header.
 (def xa-air-opt-loop-unroll-head (hb tref lp iv vmap lm cu)

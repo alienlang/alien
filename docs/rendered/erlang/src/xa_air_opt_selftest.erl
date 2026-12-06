@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 93 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 103 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_is_callee_ins_p/2, xa_air_opt_st_is_callee_term_p/2, xa_air_opt_st_count_callee_insts/5, xa_air_opt_st_count_callee_blks/5, xa_air_opt_st_count_callee/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2]).
+-export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_is_callee_ins_p/2, xa_air_opt_st_is_callee_term_p/2, xa_air_opt_st_count_callee_insts/5, xa_air_opt_st_count_callee_blks/5, xa_air_opt_st_count_callee/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2, xa_air_opt_st_lp_gcb_src/2, xa_air_opt_st_lp_lenof_src/0, xa_air_opt_st_blk_named_like/2, xa_air_opt_st_blk_like_loop/4, xa_air_opt_st_lp_lenof_disp_p/1, xa_air_opt_st_param_lenof_ok_p/1, xa_air_opt_st_param_lenof_blks/4, xa_air_opt_st_param_lenof_ps/2, xa_air_opt_st_dangling_lenof_p/2, xa_air_opt_st_loop_rp8c3_checks/0]).
 
 %% Self-test helper looking up an optimized function record by name in an AIR module.
 xa_air_opt_st_find_fn(Mod, Fname) ->
@@ -2477,7 +2477,7 @@ xa_air_opt_selftest() ->
     CfgChecks = xa_air_opt_st_cfg_checks(FnZb, FnInvp, FnMch, FnMcs, LenofLd),
     E2eChecks = xa_air_opt_st_e2e_checks(E2eHv, E2eLv, EffResults),
     Checks = (HChecks ++ (LChecks ++ (InlineChecks ++ (NumericChecks ++ (EdgeChecks ++ (CfgChecks ++ (E2eChecks ++ xa_air_opt_st_ffi_mv_checks()))))))),
-    Fails = (xa_air_opt_st_collect_fails(Checks, nil) ++ (xa_air_opt_licm_selftest() ++ (xa_air_opt_kb_selftest() ++ xa_air_opt_loop_selftest()))),
+    Fails = (xa_air_opt_st_collect_fails((Checks ++ xa_air_opt_st_loop_rp8c3_checks()), nil) ++ (xa_air_opt_licm_selftest() ++ (xa_air_opt_kb_selftest() ++ xa_air_opt_loop_selftest()))),
     case (Fails =:= nil orelse Fails =:= []) of
         true -> [true, "xa-air-opt-selftest", al_wrap((xa_list_len(Checks) + 2))];
         false -> [nil, "xa-air-opt-selftest", Fails]
@@ -2626,6 +2626,165 @@ xa_air_opt_st_collect_fails(Xs, Acc) ->
                 end
             )
     end.
+
+%% rp8c3 loop-pass fixture: a tagged-IV vector loop with a safepoint (`rt_b_cons`) whose limit `n` is `(fix)` when
+%% `nfix` holds and an unproven `val` (possibly a heap pointer) otherwise.
+xa_air_opt_st_lp_gcb_src(Fname, Nfix) ->
+    ("  (func " ++ Fname ++ " ((v val ((kind i64-vec))) (i val (fix)) (n val" ++ case al_truthy(Nfix) of
+    true -> " (fix)";
+    false -> ""
+end ++ ") (acc val (fix))) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n" ++ "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val" ++ case al_truthy(Nfix) of
+    true -> " (fix)";
+    false -> ""
+end ++ ") (acc val (fix)))\n" ++ "      (jump (hdr i acc)))\n" ++ "    (block hdr ((bi val (fix)) (ba val (fix))) (attrs loop-header)\n" ++ "      (= (x i64) (l.val.bits bi))\n" ++ "      (= (lim i64) (l.val.bits n))\n" ++ "      (= (c b1) (l.lt x lim))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (x8 i64) (l.add x (i 8)))\n" ++ "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n" ++ "      (= (ix i64) (l.sar x (i 3)))\n" ++ "      (= (ln i64) (l.load (type i64) v (i 3)))\n" ++ "      (= (ok b1) (l.ult ix ln))\n" ++ "      (br ok rd oob))\n" ++ "    (block rd ()\n" ++ "      (= (w i64) (l.loadx (type i64) v ix (i 8) (i 11)))\n" ++ "      (= (cc val) (call.rt (sym rt_b_cons) ba ba))\n" ++ "      (= (ws i64) (l.shl w (i 3)))\n" ++ "      (= (ab i64) (l.val.bits ba))\n" ++ "      (= (s i64) (l.add ab ws))\n" ++ "      (= (na val) (l.fix.word s) (attr tag0 t))\n" ++ "      (jump (hdr nx na)))\n" ++ "    (block oob () (attrs cold)\n" ++ "      (trap (sym bounds)))\n" ++ "    (block done ()\n" ++ "      (ret ba)))\n").
+
+%% rp8c3 loop-pass fixture: the header carries the vector `hv` and its length `hl` with a `(len-of hv)` fact, both
+%% loop invariant, so the versioning dispatch block copies a `len-of` parameter fact.
+xa_air_opt_st_lp_lenof_src() ->
+    ("  (func lp_lenof ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix))) -> (val)\n" ++ "    (attrs (effects read trap div noreturn) loop-opt)\n" ++ "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix)))\n" ++ "      (= (l0 i64) (l.load (type i64) v (i 3)) (facts (len-of v)))\n" ++ "      (jump (hdr i acc v l0)))\n" ++ "    (block hdr ((bi val (fix)) (ba val (fix)) (hv val ((kind i64-vec))) (hl i64 ((len-of hv))))\n" ++ "      (attrs loop-header)\n" ++ "      (= (x i64) (l.val.bits bi))\n" ++ "      (= (lim i64) (l.val.bits n))\n" ++ "      (= (c b1) (l.lt x lim))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (x8 i64) (l.add x (i 8)))\n" ++ "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n" ++ "      (= (ix i64) (l.sar x (i 3)))\n" ++ "      (= (ln i64) (l.load (type i64) hv (i 3)))\n" ++ "      (= (ok b1) (l.ult ix ln))\n" ++ "      (br ok rd oob))\n" ++ "    (block rd ()\n" ++ "      (= (w i64) (l.loadx (type i64) hv ix (i 8) (i 11)))\n" ++ "      (= (ws i64) (l.shl w (i 3)))\n" ++ "      (= (ab i64) (l.val.bits ba))\n" ++ "      (= (s i64) (l.add ab ws))\n" ++ "      (= (na val) (l.fix.word s) (attr tag0 t))\n" ++ "      (jump (hdr nx na hv hl)))\n" ++ "    (block oob () (attrs cold)\n" ++ "      (trap (sym bounds)))\n" ++ "    (block done ()\n" ++ "      (ret ba)))\n").
+
+%% First block of `fn` whose name contains `part`, or nil.
+xa_air_opt_st_blk_named_like(Fn, Part) ->
+    xa_air_opt_st_blk_like_loop(xa_air_fn_blocks(Fn), 0, al_len(xa_air_fn_blocks(Fn)), Part).
+
+%% Tail-recursive block loop backing xa-air-opt-st-blk-named-like.
+xa_air_opt_st_blk_like_loop(Blocks, I, N, Part) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case (string_find(al_str(xa_air_blk_name(al_at(Blocks, I))), Part, 0) >= 0) of
+            true -> al_at(Blocks, I);
+            false -> xa_air_opt_st_blk_like_loop(Blocks, al_wrap((I + 1)), N, Part)
+        end
+    end.
+
+%% True when the BCE phase versions `lp_lenof` (before any cleanup) with a dispatch block whose length parameter's
+%% `len-of` fact names the dispatch block's own vector parameter, not the header's `hv`.
+xa_air_opt_st_lp_lenof_disp_p(Fn0) ->
+    F1 = case (Fn0 =:= nil orelse Fn0 =:= []) of
+        true -> nil;
+        false -> al_nth(0, xa_air_opt_loop_phase(bce, Fn0, #{}, 0, 6))
+    end,
+    D = case (F1 =:= nil orelse F1 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_blk_named_like(F1, "_lvd")
+    end,
+    Ps = case (D =:= nil orelse D =:= []) of
+        true -> nil;
+        false -> xa_air_blk_params(D)
+    end,
+    ((xa_list_len(Ps) =:= 4) andalso
+        (not (al_nth(0, al_nth(2, Ps)) =:= "hv")) andalso
+        (al_nth(2, al_nth(3, Ps)) =:= [["len-of", al_nth(0, al_nth(2, Ps))]])).
+
+%% True when every block-parameter `len-of` fact of `fn` names a value of its value table (no dangling referent).
+xa_air_opt_st_param_lenof_ok_p(Fn) ->
+    xa_air_opt_st_param_lenof_blks(
+        xa_air_fn_blocks(Fn),
+        0,
+        al_len(xa_air_fn_blocks(Fn)),
+        xa_air_fn_valtbl(Fn)
+    ).
+
+%% Tail-recursive block loop backing xa-air-opt-st-param-lenof-ok-p.
+xa_air_opt_st_param_lenof_blks(Blocks, I, N, Vt) ->
+    case (I >= N) of
+        true -> true;
+        false -> case (not al_truthy(xa_air_opt_st_param_lenof_ps(xa_air_blk_params(al_at(Blocks, I)), Vt))) of
+            true -> nil;
+            false -> xa_air_opt_st_param_lenof_blks(Blocks, al_wrap((I + 1)), N, Vt)
+        end
+    end.
+
+%% True when no parameter of the list has a `len-of` fact naming a value missing from `vt`.
+xa_air_opt_st_param_lenof_ps(Ps, Vt) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_air_opt_st_dangling_lenof_p(al_nth(2, al_car(Ps)), Vt)) of
+            true -> nil;
+            false -> xa_air_opt_st_param_lenof_ps(al_cdr(Ps), Vt)
+        end
+    end.
+
+%% True when a fact list holds a `len-of` fact naming a value missing from `vt`.
+xa_air_opt_st_dangling_lenof_p(Facts, Vt) ->
+    case (not (is_list(Facts) andalso Facts =/= [])) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Facts)) andalso
+            (al_car(al_car(Facts)) =:= "len-of") andalso
+            (not al_pairp(maps:get(al_nth(1, al_car(Facts)), Vt, nil)))) of
+            true -> true;
+            false -> xa_air_opt_st_dangling_lenof_p(al_cdr(Facts), Vt)
+        end
+    end.
+
+%% rp8c3 regressions for the loop pass: no stale pre-GC pointer bits materialized at the loop entry across a loop
+%% safepoint (with a `(fix)` positive control), and dispatch parameter `len-of` facts renamed to dispatch names and
+%% never left dangling after the cleanup, with the transformed module verifier clean.
+xa_air_opt_st_loop_rp8c3_checks() ->
+    Src = ("(air-module loop_rp8c3 (attrs privileged)\n" ++ xa_air_opt_st_lp_gcb_src("lp_gcb_ptr", nil) ++ xa_air_opt_st_lp_gcb_src("lp_gcb_fix", true) ++ xa_air_opt_st_lp_lenof_src() ++ ")\n"),
+    Pr = xa_air_parse_str(Src),
+    M0 = case al_truthy(xa_air_err_p(Pr)) of
+        true -> nil;
+        false -> al_cdr(Pr)
+    end,
+    M = case (M0 =:= nil orelse M0 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_loop_mod(M0)
+    end,
+    Fp = case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(M, "lp_gcb_ptr")
+    end,
+    Ff = case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(M, "lp_gcb_fix")
+    end,
+    Fl = case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(M, "lp_lenof")
+    end,
+    [
+        xa_air_opt_st_check(
+            case al_truthy(M0) of true -> al_car(xa_air_verify_mod_opts(M0, true)); false -> nil end,
+            "loop-rp8c3-fixture-verify"
+        ),
+        xa_air_opt_st_check(
+            case al_truthy(M) of true -> al_car(xa_air_verify_mod_opts(M, true)); false -> nil end,
+            "loop-rp8c3-out-verify"
+        ),
+        xa_air_opt_st_check(
+            case al_truthy(Fp) of true -> (Fp =:= xa_air_opt_st_find_fn(M0, "lp_gcb_ptr")); false -> nil end,
+            "loop-valbits-ptr-not-materialized"
+        ),
+        xa_air_opt_st_check(
+            case al_truthy(Ff) of
+                true ->
+                    (not al_null(xa_air_opt_st_blk_named_like(Ff, "_lf")));
+                false -> nil
+            end,
+            "loop-valbits-fix-versioned"
+        ),
+        xa_air_opt_st_check(
+            case al_truthy(M0) of
+                true ->
+                    xa_air_opt_st_lp_lenof_disp_p(xa_air_opt_st_find_fn(M0, "lp_lenof"));
+                false -> nil
+            end,
+            "loop-disp-lenof-renamed"
+        ),
+        xa_air_opt_st_check(
+            case al_truthy(Fl) of
+                true ->
+                    case (not al_null(xa_air_opt_st_blk_named_like(Fl, "_lf"))) of
+                        true ->
+                            xa_air_opt_st_param_lenof_ok_p(Fl);
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            "loop-lenof-versioned-no-dangling"
+        )
+    ].
 
 %% Alien semantics helpers
 
