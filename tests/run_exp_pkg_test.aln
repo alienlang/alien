@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio] ...
 ;;;   (default: all)
+;;;   bio  Pure sequence codecs, affine alignment, Myers and minimizer oracles; 50k malformed cases under -O2 and GC64K.
 ;;;   cp  Pure finite-domain constraint oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
 ;;;   eccqr  Pure Reed-Solomon and QR Model 2 transcript oracles, all native modes plus AArch64; 50k malformed cases on -O2 and GC64K.
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
@@ -3450,10 +3451,46 @@
          (native (run-peak-live-case (list bin) "exp_prob 60k invalid trials -O2" "main" "PROB_EDGE_OK" limits built)))
     (run-peak-live-case (list bin "--gc-size" "65536") "exp_prob 60k invalid trials -O2 GC64K" "main" "PROB_EDGE_OK" limits native)))
 
+;; Bound both the native RSS and the Alien GC heap, without adding capabilities to the edge suite.
+(def- run-bio-edges ((repo-dir str) (alien str) (tmp-dir str) (flags (list str)) (tally (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "bio_edge_o2"))
+         (argv (append (list alien "-O2") (append flags (list "--lib-dir" "lib"
+                        "--file" "tests/exp_bio_edge_test.aln" "--bin" bin))))
+         (built (run-marker-check repo-dir "exp.bio 50000 malformed cases build" argv nil nil tally)))
+    (if (not (sh/file-p bin)) built
+      (let* ((time (sh/which "time"))
+             (gnu (and (not (null time)) (s/contains (at (sh/exec-cmd (list time "--version") "") 1) "GNU")))
+             (cmd (if gnu (list time "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+             (bounds (mem-limits 16777216 134217728 (if gnu 65536 0)))
+             (marker "BIO_EDGE_OK MALFORMED=50000 ZERO_RAISES"))
+        (if gnu nil (print "[SKIP] exp.bio edge RSS: GNU time not found"))
+        (->> built
+          (run-peak-live-case cmd "exp.bio 50000 malformed cases -O2" "main" marker bounds)
+          (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp.bio 50000 malformed cases GC64K" "main" marker bounds))))))
+
+;; Pins the strict, pure suite transcript across native modes and AArch64 and bounds hostile-input memory.
+(def- run-bio ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((core "tests/exp_bio_test.aln") (edge "tests/exp_bio_edge_test.aln")
+         (flags (list "--strict-types" "--caps" "none"))
+         (marker "SHA256=8cb8e7ace9457768eced373053a70366991d0501dc65ca3c88c0d2e514858702 ALL_TESTS_PASSED"))
+    (->> tally
+      (run-pdf-compiles repo-dir alien tmp-dir (list "bio_seq" "bio_align" "bio_index"))
+      (run-modes repo-dir alien "exp.bio independent alignment and codec oracles" core flags marker (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_bio" core marker)
+      (run-bio-edges repo-dir alien tmp-dir flags)
+      (run-modes-call repo-dir alien "exp.bio wide-int and base-code regressions" edge flags "review-main" nil
+        "BIO_REVIEW_OK WIDE=136 ALIASES=5" (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "exp_bio_review" edge (list "review-main")
+        "BIO_REVIEW_OK WIDE=136 ALIASES=5")
+      (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.bio pre-allocation rejection" edge flags (list "dp-budget")
+        "BIO_DP_BUDGET_OK" (mem-limits 1048576 1048576 0) (list 'o2 'o2gc)))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
-         (cp-t (if (or all-p (equal section "cp")) (run-cp repo-dir alien tmp-dir t0) t0))
+         (bio (if (or all-p (equal section "bio")) (run-bio repo-dir alien tmp-dir t0) t0))
+         (cp-t (if (or all-p (equal section "cp")) (run-cp repo-dir alien tmp-dir bio) bio))
          (ecc (if (or all-p (equal section "eccqr")) (run-eccqr repo-dir alien tmp-dir cp-t) cp-t))
          (t1 (if (or all-p (equal section "pkg")) (run-pkg repo-dir alien tmp-dir ecc) ecc))
          (t2 (if (or all-p (equal section "fs")) (run-fs repo-dir alien t1) t1))
@@ -3847,7 +3884,7 @@
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob"))
+        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -3919,7 +3956,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
