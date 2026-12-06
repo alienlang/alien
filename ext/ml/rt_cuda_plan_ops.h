@@ -3,6 +3,8 @@
 
 #include "rt_common.h"
 #include "rt_fp8.h"
+/* CR5-W3: fast TBE PTX body (appended to RT_CUDA_PLAN_RECSYS_PTX) and its per-session binding. */
+#include "rt_cuda_tbe_fast.h"
 
 /* -------------------------------------------------------------------------
  * Built-in PTX 7.0 GPU Plan Op Kernels (sm_80 / sm_86 / sm_90 / sm_100, 0 register spills)
@@ -4101,7 +4103,7 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "\n"
     /* CR3-W1: TOPK_F32 and the replay batch copy ride in this module so rt_cuda_shutdown owns
      * their lifetime. */
-    RT_CUDA_TOPK_F32_PTX_SRC RT_CUDA_BCOPY_PTX_SRC;
+    RT_CUDA_TOPK_F32_PTX_SRC RT_CUDA_BCOPY_PTX_SRC RT_CUDA_TBE_FAST_PTX_SRC;
 /* CR3-W1 begin */
 /* alien_topk_f32_radix handle of the most recently loaded plan_recsys module. RtState (rt_common.h)
  * has no slot for it; every module load goes through rt_cuda_ensure_plan_recsys_mod, which
@@ -4168,6 +4170,7 @@ static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, char *errcode, char *err
     g_rt_bcopy.mod = mod;
     g_rt_bcopy.fn = bcopy_fn;
     g_rt_bcopy.ok = -1;
+    (void)rt_tbe_fast_bind(st, mod, NULL); /* CR5-W3 */
     return true;
 }
 /* CR2-W3 end */
@@ -4707,6 +4710,10 @@ static bool rt_pr_tbe_csr_check(const char *op, const RtSlot *ro, const RtSlot *
 
 static inline int32_t rt_pr_wdt(RtDtype dt) { return dt == DT_F32 ? 0 : (dt == DT_BF16 ? 1 : 2); }
 
+/* CR5-W3: fast TBE dispatch (warp-per-bag forward, sort-based deterministic backward). */
+#define RT_TBE_FAST_HOST 1
+#include "rt_cuda_tbe_fast.h"
+
 /* TBE_FWD on CUDA: out [B, T, D] f32 from f32 / bf16 / f16 weights (sum or mean, optional psw). */
 static bool rt_cuda_op_tbe_fwd(RtState *st, const RtSlot *w, const RtSlot *ro, const RtSlot *idx,
                                const RtSlot *bo, const RtSlot *psw, int64_t B, int64_t T, int64_t D, int mode,
@@ -4725,6 +4732,12 @@ static bool rt_cuda_op_tbe_fwd(RtState *st, const RtSlot *w, const RtSlot *ro, c
     int slot = rt_alloc_slot_ex(st, DT_F32, out_n, false, out_h, errbuf, errsz);
     if (slot < 0) return rt_cuda_plan_err(errcode, NULL, 0, "ERR_OOM", "");
     if (out_n == 0) return true;
+    int fr = rt_tbe_fast_fwd(st, w, ro, idx, bo, psw, B, T, D, mode, st->slots[slot].dev_ptr, errcode, errbuf, errsz);
+    if (fr != 0) { /* CR5-W3 */
+        if (fr > 0) return true;
+        rt_free_slot_idx(st, slot); *out_h = 0;
+        return false;
+    }
     int64_t L = idx->numel, R = D > 0 ? w->numel / D : 0;
     int32_t mi = mode, wdt = rt_pr_wdt(w->dtype), i64 = idx->dtype == DT_I64, ro64 = ro->dtype == DT_I64,
             bo64 = bo->dtype == DT_I64;
@@ -4860,6 +4873,9 @@ static bool rt_cuda_op_tbe_bwd_adagrad(RtState *st, RtSlot *w, RtSlot *acc, cons
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_BWD_ADAGRAD psw must not alias updated state");
     int64_t L = idx->numel, R = w->numel / D;
     if (acc->numel < R) R = acc->numel;
+    RtTbeFastBwdArgs fa = { w, acc, dout, ro, idx, bo, psw, B, T, D, R, lrf, epsf, wdf, inv_d, mode };
+    int fr = rt_tbe_fast_bwd(st, &fa, ps, cnt_h, errcode, errbuf, errsz); /* CR5-W3 */
+    if (fr != 0) return fr > 0;
     int64_t rows_cap = L < R ? L : R;
     unsigned int bx = 0, by = 0, gx = 0, gy = 0;
     if (!rt_pr_bag_grid(tb, D, &bx, &by, &gx, &gy) || rows_cap > (int64_t)INT32_MAX)

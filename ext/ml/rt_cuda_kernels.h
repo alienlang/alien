@@ -267,6 +267,7 @@ static void rt_cuda_paged_attn_teardown(RtState *st); /* rt_cuda_paged_attn.h */
 
 static void rt_cgraph_shutdown_all(RtState *st); /* rt_cuda_graph.h */
 static void rt_cgraph_shutdown_all_prepare(RtState *st); /* rt_cuda_graph.h */
+static void rt_tbe_fast_unbind(const RtState *st); /* rt_cuda_tbe_fast.h */
 
 static void rt_cuda_shutdown(RtState *st) {
     if (!st->cu.loaded && !st->cu.dl_handle) return;
@@ -305,6 +306,7 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.fp8_mod = NULL;
             st->cu.fn_fp8_qgemm = st->cu.fn_fp8_lt_pack = NULL;
         }
+        rt_tbe_fast_unbind(st); /* CR5-W3: drop the session's fast TBE functions before their module */
         if (st->cu.plan_recsys_mod) {
             st->cu.cuModuleUnload(st->cu.plan_recsys_mod);
             st->cu.plan_recsys_mod = NULL;
