@@ -1,18 +1,19 @@
 package com.alien.mobile.sdk;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.DialogInterface;
-import android.view.KeyEvent;
-import android.widget.ScrollView;
-import com.alien.mobile.AlienNativeRegistries;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.Layout;
@@ -23,9 +24,12 @@ import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.CompoundButton;
@@ -37,8 +41,17 @@ import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 
+import com.alien.mobile.AlienAccessibility;
+import com.alien.mobile.AlienGestureClassifier;
+import com.alien.mobile.AlienImageLruCache;
+import com.alien.mobile.AlienImageUriValidator;
+import com.alien.mobile.AlienNativeRegistries;
+import com.alien.mobile.AlienNavTransition;
 import com.alien.mobile.AlienViewBackend;
 import com.alien.mobile.AmProtocol;
+
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Full Android android.view backend for Alien-Mobile supporting exact q4
@@ -291,6 +304,34 @@ public final class AndroidViewBackend implements AlienViewBackend {
         long mountGen;
         long bindGen;
 
+        /* Wave 3 IMAGE, gesture, refresh, nav transition, and TalkBack state */
+        String assetId = "";
+        String imageUri = "";
+        String imagePlaceholder = "";
+        int imageFit = AmProtocol.IMAGE_FIT_CONTAIN;
+        int imageAspectQ4 = 0;
+        int frameWQ4 = 0;
+        int frameHQ4 = 0;
+        long imageRequestGen = 0L;
+        AlienImageLruCache.Key committedImageKey;
+        AlienImageLruCache.Key pendingImageKey;
+        boolean imageDirty;
+        long longPressHandlerId;
+        long longPressViewEpoch = 1L;
+        long swipeHandlerId;
+        long swipeViewEpoch = 1L;
+        long refreshHandlerId;
+        long refreshViewEpoch = 1L;
+        boolean refreshing;
+        ProgressBar refreshSpinner;
+        int navTransition = AmProtocol.NAV_TRANSITION_NONE;
+        String a11yLabel = "";
+        String a11yRole = "";
+        int a11yTraits = 0;
+        boolean enabled = true;
+        boolean hasBoundTap;
+        boolean hasBoundToggle;
+
         NodeRecord(View view, int kind) {
             this.view = view;
             this.kind = kind;
@@ -324,11 +365,23 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     private static final PresentationEntry[] EMPTY_PRESENTATIONS = new PresentationEntry[0];
     private static final int MAX_VIEW_POOL = 64;
+    private static final AtomicLong NEXT_BACKEND_INSTANCE_GEN = new AtomicLong(1L);
 
+    private final long instanceGen;
     private final Context context;
     private final FrameLayout rootContainer;
     private final FrameLayout mainLayer;
     private final FrameLayout modalLayer;
+    private final FrameLayout transitionOverlayLayer;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final AndroidWave3ImageLoader imageLoader;
+    private int profile = AmProtocol.PROFILE_LEGACY_V1;
+    private long liveCodeEpoch = 1L;
+    private long liveViewEpoch = 0L;
+    private AlienNavTransition.TransitionPlan pendingTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
+    private Bitmap pendingTransitionBitmap;
+    private ValueAnimator activeTransitionAnimator;
+    private long pendingFocusRootId = 0L;
     private final TextPaint measurePaint = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
     private final Paint.FontMetricsInt cachedFm = new Paint.FontMetricsInt();
     private int cachedFmFontSizeQ4 = -1;
@@ -352,6 +405,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private TextSubmitListener textSubmitListener;
     private ToggleListener toggleListener;
     private DismissModalListener dismissModalListener;
+    private LongPressListener longPressListener;
+    private SwipeListener swipeListener;
+    private RefreshListener refreshListener;
 
     private final AmProtocol.LongObjMap<NodeRecord> nodes = new AmProtocol.LongObjMap<NodeRecord>(32);
     private PresentationEntry[] activePresentations = EMPTY_PRESENTATIONS;
@@ -367,8 +423,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     public AndroidViewBackend(Context context, FrameLayout rootContainer) {
         checkUiThread();
+        this.instanceGen = NEXT_BACKEND_INSTANCE_GEN.getAndIncrement();
         this.context = context;
         this.rootContainer = rootContainer;
+        this.imageLoader = new AndroidWave3ImageLoader(context, this.instanceGen);
         DisplayMetrics dm = context.getResources().getDisplayMetrics();
         Configuration cfg = context.getResources().getConfiguration();
         this.density = (dm.density > 0f) ? dm.density : 1.0f;
@@ -378,11 +436,19 @@ public final class AndroidViewBackend implements AlienViewBackend {
         this.mainLayer = new FrameLayout(context);
         this.modalLayer = new FrameLayout(context);
         this.modalLayer.setVisibility(View.GONE);
+        this.transitionOverlayLayer = new FrameLayout(context);
+        this.transitionOverlayLayer.setVisibility(View.GONE);
+        this.transitionOverlayLayer.setClickable(false);
+        this.transitionOverlayLayer.setFocusable(false);
+        this.transitionOverlayLayer.setImportantForAccessibility(
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
 
         rootContainer.removeAllViews();
         rootContainer.addView(mainLayer, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         rootContainer.addView(modalLayer, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        rootContainer.addView(transitionOverlayLayer, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
@@ -455,6 +521,62 @@ public final class AndroidViewBackend implements AlienViewBackend {
     public void setDismissModalListener(DismissModalListener listener) {
         checkUiThread();
         this.dismissModalListener = listener;
+    }
+
+    @Override
+    public void setLongPressListener(LongPressListener listener) {
+        checkUiThread();
+        this.longPressListener = listener;
+    }
+
+    @Override
+    public void setSwipeListener(SwipeListener listener) {
+        checkUiThread();
+        this.swipeListener = listener;
+    }
+
+    @Override
+    public void setRefreshListener(RefreshListener listener) {
+        checkUiThread();
+        this.refreshListener = listener;
+    }
+
+    @Override
+    public void setProfile(int profile) {
+        checkUiThread();
+        this.profile = profile;
+    }
+
+    /** Configure immutable HTTPS host/exact-path allowlist for Wave 3 IMAGE views. */
+    public void setImageHttpsAllowlist(Set<String> hosts, Set<String> exactPaths) {
+        checkUiThread();
+        imageLoader.setHttpsAllowlist(hosts, exactPaths);
+    }
+
+    /** Cancel and free any active post-commit navigation transition overlay (resize/background/teardown). */
+    public void cancelNavTransitionOverlay() {
+        checkUiThread();
+        if (activeTransitionAnimator != null) {
+            ValueAnimator a = activeTransitionAnimator;
+            activeTransitionAnimator = null;
+            a.cancel();
+        }
+        if (pendingTransitionBitmap != null) {
+            if (!pendingTransitionBitmap.isRecycled()) {
+                pendingTransitionBitmap.recycle();
+            }
+            pendingTransitionBitmap = null;
+        }
+        pendingTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
+        transitionOverlayLayer.removeAllViews();
+        transitionOverlayLayer.setVisibility(View.GONE);
+    }
+
+    /** Shut down background image workers and release all resources on Activity destroy. */
+    public void destroy() {
+        checkUiThread();
+        cancelNavTransitionOverlay();
+        imageLoader.tearDown();
     }
 
     public int q4ToPx(int q4) {
@@ -601,6 +723,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
         tv.setPivotY(0f);
         tv.setEnabled(true);
         tv.setContentDescription(null);
+        tv.setAccessibilityDelegate(null);
+        tv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        tv.setOnTouchListener(null);
         tv.setTag(null);
         textViewPool[textViewPoolCount++] = tv;
     }
@@ -633,6 +758,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
         vg.setPivotY(0f);
         vg.setEnabled(true);
         vg.setContentDescription(null);
+        vg.setAccessibilityDelegate(null);
+        vg.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        vg.setOnTouchListener(null);
         vg.setTag(null);
         boxPool[boxPoolCount++] = vg;
     }
@@ -788,6 +916,20 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (rec.kind == AmProtocol.VIEW_NATIVE) {
             destroyNativeHostedView(rec);
         }
+        if (rec.kind == AmProtocol.VIEW_IMAGE) {
+            cancelAndUnpinNodeImage(rec);
+            if (rec.view instanceof ImageView) {
+                ((ImageView) rec.view).setImageDrawable(null);
+            }
+        }
+        if (rec.refreshSpinner != null) {
+            if (rec.refreshSpinner.getParent() instanceof ViewGroup) {
+                ((ViewGroup) rec.refreshSpinner.getParent()).removeView(rec.refreshSpinner);
+            }
+            rec.refreshSpinner = null;
+        }
+        rec.view.setOnTouchListener(null);
+        rec.view.setAccessibilityDelegate(null);
         if (rec.scrollView != null) {
             rec.scrollView.cancelFlingForDestroy();
         }
@@ -842,6 +984,409 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         activeSheetDialogs.clear();
         modalLayer.removeAllViews();
+    }
+
+    @Override
+    public void presentStackWithTransition(PresentationEntry[] entries,
+                                           AlienNavTransition.TransitionPlan transition) {
+        checkUiThread();
+        cancelNavTransitionOverlay();
+        boolean animated = (transition != null && transition.isAnimated()
+            && ValueAnimator.areAnimatorsEnabled());
+        if (animated) {
+            View outgoing = resolveOutgoingTransitionView(transition.outgoingRootId);
+            if (outgoing != null) {
+                int w = outgoing.getWidth();
+                int h = outgoing.getHeight();
+                if (AlienNavTransition.canAllocateOverlay(w, h)) {
+                    try {
+                        Bitmap snap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                        Canvas c = new Canvas(snap);
+                        outgoing.draw(c);
+                        pendingTransitionBitmap = snap;
+                        pendingTransitionPlan = transition;
+                    } catch (RuntimeException | OutOfMemoryError ignored) {
+                        pendingTransitionBitmap = null;
+                        pendingTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
+                    }
+                }
+            }
+        }
+        presentStackEntries(entries);
+        updateCoveredLayerAccessibility(entries);
+        if (entries != null && entries.length > 0) {
+            pendingFocusRootId = entries[entries.length - 1].rootNodeId;
+        } else {
+            pendingFocusRootId = activeRootId;
+        }
+    }
+
+    private View resolveOutgoingTransitionView(long outgoingRootId) {
+        if (outgoingRootId == 0L) return null;
+        NodeRecord rec = nodes.get(outgoingRootId);
+        return (rec != null) ? rec.view : null;
+    }
+
+    private void updateCoveredLayerAccessibility(PresentationEntry[] entries) {
+        if (profile != AmProtocol.PROFILE_WAVE3_V1) return;
+        boolean covered = (entries != null && entries.length > 0);
+        mainLayer.setImportantForAccessibility(covered
+            ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        int modalChildren = modalLayer.getChildCount();
+        for (int i = 0; i < modalChildren; i++) {
+            View child = modalLayer.getChildAt(i);
+            boolean top = (i == modalChildren - 1);
+            child.setImportantForAccessibility(top
+                ? View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                : View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        }
+    }
+
+    @Override
+    public void onCandidateAborted() {
+        checkUiThread();
+        cancelNavTransitionOverlay();
+        pendingFocusRootId = 0L;
+        int cap = nodes.capacity();
+        for (int i = 0; i < cap; i++) {
+            if (!nodes.isSlotOccupied(i)) continue;
+            NodeRecord rec = nodes.valueAt(i);
+            rec.pendingImageKey = null;
+            rec.imageDirty = false;
+        }
+    }
+
+    @Override
+    public void onCommitPublished(final long codeEpoch, final long viewEpoch, final long frameSeq) {
+        checkUiThread();
+        this.liveCodeEpoch = codeEpoch;
+        this.liveViewEpoch = viewEpoch;
+        launchPendingNavTransitionOverlay();
+        if (pendingFocusRootId != 0L) {
+            NodeRecord target = nodes.get(pendingFocusRootId);
+            pendingFocusRootId = 0L;
+            if (target != null) {
+                target.view.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED);
+            }
+        }
+        if (profile != AmProtocol.PROFILE_WAVE3_V1) return;
+        int cap = nodes.capacity();
+        for (int i = 0; i < cap; i++) {
+            if (!nodes.isSlotOccupied(i)) continue;
+            final long nodeId = nodes.keyAt(i);
+            final NodeRecord rec = nodes.valueAt(i);
+            if (rec.kind != AmProtocol.VIEW_IMAGE || !rec.imageDirty) continue;
+            rec.imageDirty = false;
+            AlienImageLruCache.Key oldKey = rec.committedImageKey;
+            AlienImageLruCache.Key newKey = rec.pendingImageKey;
+            rec.pendingImageKey = null;
+            if (oldKey != null) {
+                imageLoader.cancelAndUnpin(oldKey);
+            }
+            rec.committedImageKey = newKey;
+            if (newKey == null) {
+                applyImagePlaceholderIfReady(rec);
+                continue;
+            }
+            rec.imageRequestGen = imageLoader.nextRequestGen();
+            Bitmap cached = imageLoader.lookupPinned(newKey);
+            if (cached != null && rec.view instanceof ImageView) {
+                ((ImageView) rec.view).setImageBitmap(cached);
+                continue;
+            }
+            applyImagePlaceholderIfReady(rec);
+            final long reqGen = rec.imageRequestGen;
+            imageLoader.enqueuePostCommit(codeEpoch, viewEpoch, nodeId, reqGen, newKey,
+                new AndroidWave3ImageLoader.PublishCallback() {
+                    @Override
+                    public void onBitmapReady(long ig, long ce, long ve, long nid, long rg,
+                                              AlienImageLruCache.Key k, Bitmap bitmap) {
+                        if (ig != instanceGen || ce != liveCodeEpoch || ve != liveViewEpoch) {
+                            return;
+                        }
+                        NodeRecord cur = nodes.get(nid);
+                        if (cur == null || cur.kind != AmProtocol.VIEW_IMAGE
+                                || cur.imageRequestGen != rg
+                                || cur.committedImageKey == null
+                                || !cur.committedImageKey.equals(k)) {
+                            return;
+                        }
+                        if (bitmap != null && !bitmap.isRecycled() && cur.view instanceof ImageView) {
+                            imageLoader.pinIfResident(k);
+                            ((ImageView) cur.view).setImageBitmap(bitmap);
+                        }
+                    }
+                });
+        }
+    }
+
+    private void launchPendingNavTransitionOverlay() {
+        final Bitmap snap = pendingTransitionBitmap;
+        final AlienNavTransition.TransitionPlan plan = pendingTransitionPlan;
+        pendingTransitionBitmap = null;
+        pendingTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
+        if (snap == null || snap.isRecycled() || plan == null || !plan.isAnimated()
+                || !ValueAnimator.areAnimatorsEnabled()) {
+            if (snap != null && !snap.isRecycled()) snap.recycle();
+            return;
+        }
+        final ImageView overlay = new ImageView(context);
+        overlay.setImageBitmap(snap);
+        overlay.setScaleType(ImageView.ScaleType.FIT_XY);
+        overlay.setClickable(false);
+        overlay.setFocusable(false);
+        overlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        transitionOverlayLayer.removeAllViews();
+        transitionOverlayLayer.addView(overlay, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        transitionOverlayLayer.setVisibility(View.VISIBLE);
+
+        final float shiftPx = (plan.style == AlienNavTransition.STYLE_SLIDE)
+            ? ((plan.kind == AlienNavTransition.Kind.PUSH ? -0.25f : 0.25f) * rootContainer.getWidth())
+            : 0f;
+        ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
+        va.setDuration(AlienNavTransition.TRANSITION_DURATION_MS);
+        va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator anim) {
+                float u = ((Float) anim.getAnimatedValue()).floatValue();
+                overlay.setAlpha(1.0f - u);
+                if (shiftPx != 0f) {
+                    overlay.setTranslationX(shiftPx * u);
+                }
+            }
+        });
+        va.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (activeTransitionAnimator == animation) {
+                    activeTransitionAnimator = null;
+                }
+                transitionOverlayLayer.removeAllViews();
+                transitionOverlayLayer.setVisibility(View.GONE);
+                overlay.setImageDrawable(null);
+                if (!snap.isRecycled()) {
+                    snap.recycle();
+                }
+            }
+        });
+        activeTransitionAnimator = va;
+        va.start();
+    }
+
+    private void cancelAndUnpinNodeImage(NodeRecord rec) {
+        if (rec == null) return;
+        if (rec.committedImageKey != null) {
+            imageLoader.cancelAndUnpin(rec.committedImageKey);
+            rec.committedImageKey = null;
+        }
+        rec.pendingImageKey = null;
+        rec.imageDirty = false;
+    }
+
+    private void applyImagePlaceholderIfReady(NodeRecord rec) {
+        if (!(rec.view instanceof ImageView)) return;
+        ImageView iv = (ImageView) rec.view;
+        if (rec.imagePlaceholder != null && !rec.imagePlaceholder.isEmpty()
+                && AlienImageUriValidator.isValidAssetId(rec.imagePlaceholder)) {
+            int resId = context.getResources().getIdentifier(
+                rec.imagePlaceholder, "drawable", context.getPackageName());
+            if (resId != 0) {
+                iv.setImageResource(resId);
+                return;
+            }
+        }
+        iv.setImageDrawable(null);
+    }
+
+    private void stageNodeImageCandidate(NodeRecord rec) {
+        if (profile != AmProtocol.PROFILE_WAVE3_V1 || rec == null || rec.kind != AmProtocol.VIEW_IMAGE) {
+            return;
+        }
+        String canonical = null;
+        if (!rec.imageUri.isEmpty()) {
+            canonical = AlienImageUriValidator.canonicalImageCacheKey(rec.imageUri);
+        } else if (!rec.assetId.isEmpty()) {
+            canonical = AlienImageUriValidator.canonicalBundleAssetKey(rec.assetId);
+        }
+        int targetLong = AlienImageLruCache.targetLongSide(rec.frameWQ4, rec.frameHQ4, scaleQ4());
+        AlienImageLruCache.Key nextKey = (canonical != null && targetLong > 0)
+            ? new AlienImageLruCache.Key(canonical, targetLong, imageLoader.getPolicyGeneration())
+            : null;
+        boolean changed = (nextKey == null)
+            ? (rec.committedImageKey != null)
+            : !nextKey.equals(rec.committedImageKey);
+        if (changed) {
+            /* Pass 2 prepares candidate and clears old image without launching any background job. */
+            applyImagePlaceholderIfReady(rec);
+            rec.pendingImageKey = nextKey;
+            rec.imageDirty = true;
+        }
+    }
+
+    private void applyWave3Accessibility(NodeRecord rec) {
+        if (profile != AmProtocol.PROFILE_WAVE3_V1 || rec == null) return;
+        final AlienAccessibility.Semantics sem = AlienAccessibility.resolve(
+            rec.kind, rec.a11yLabel, rec.a11yRole, rec.a11yTraits, rec.enabled);
+        View v = rec.view;
+        if (sem.hidden) {
+            v.setContentDescription(null);
+            v.setAccessibilityDelegate(null);
+            v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            return;
+        }
+        boolean stop = AlienAccessibility.isAccessibilityStop(
+            rec.kind, sem, rec.hasBoundTap, rec.hasBoundToggle);
+        v.setImportantForAccessibility(stop
+            ? View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            : View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        v.setContentDescription(sem.name);
+        final String className = AlienAccessibility.androidClassNameFor(sem.role);
+        v.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                if (sem.name != null) {
+                    info.setContentDescription(sem.name);
+                }
+                if (className != null) {
+                    info.setClassName(className);
+                }
+                info.setHeading(sem.heading);
+                info.setSelected(sem.selected);
+                info.setEnabled(sem.enabled);
+            }
+        });
+    }
+
+    private void updateWave3GestureTouchListener(final long id, final NodeRecord rec) {
+        if (rec == null) return;
+        boolean needTouch = (rec.longPressHandlerId != 0L
+            || rec.swipeHandlerId != 0L
+            || rec.refreshHandlerId != 0L);
+        if (!needTouch) {
+            rec.view.setOnTouchListener(null);
+            return;
+        }
+        final int[] activePointer = new int[]{-1};
+        final long[] downTime = new long[]{0L};
+        final long[] downXQ4 = new long[]{0L};
+        final long[] downYQ4 = new long[]{0L};
+        final boolean[] movedBeyondLp = new boolean[]{false};
+        final boolean[] lpFired = new boolean[]{false};
+        final boolean[] multiPointer = new boolean[]{false};
+        final Runnable[] lpRunnable = new Runnable[1];
+
+        rec.view.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent ev) {
+                int action = ev.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    activePointer[0] = ev.getPointerId(0);
+                    downTime[0] = ev.getEventTime();
+                    downXQ4[0] = pxToQ4(Math.round(ev.getRawX()));
+                    downYQ4[0] = pxToQ4(Math.round(ev.getRawY()));
+                    movedBeyondLp[0] = false;
+                    lpFired[0] = false;
+                    multiPointer[0] = false;
+                    if (lpRunnable[0] != null) uiHandler.removeCallbacks(lpRunnable[0]);
+                    if (rec.longPressHandlerId != 0L && rec.enabled) {
+                        lpRunnable[0] = new Runnable() {
+                            @Override
+                            public void run() {
+                                if (!movedBeyondLp[0] && !multiPointer[0] && !lpFired[0]
+                                        && activePointer[0] != -1
+                                        && nodes.get(id) == rec
+                                        && rec.longPressHandlerId != 0L
+                                        && longPressListener != null) {
+                                    lpFired[0] = true;
+                                    longPressListener.onLongPress(id, rec.longPressHandlerId,
+                                        rec.longPressViewEpoch);
+                                }
+                            }
+                        };
+                        uiHandler.postDelayed(lpRunnable[0], AlienGestureClassifier.LONG_PRESS_MIN_MS);
+                    }
+                    return false;
+                }
+                if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
+                    multiPointer[0] = true;
+                    activePointer[0] = -1;
+                    if (lpRunnable[0] != null) uiHandler.removeCallbacks(lpRunnable[0]);
+                    return false;
+                }
+                int pidx = ev.findPointerIndex(activePointer[0]);
+                if (pidx < 0) return false;
+                long curXQ4 = pxToQ4(Math.round(ev.getRawX()));
+                long curYQ4 = pxToQ4(Math.round(ev.getRawY()));
+                if (Math.max(Math.abs(curXQ4 - downXQ4[0]), Math.abs(curYQ4 - downYQ4[0]))
+                        > AlienGestureClassifier.LONG_PRESS_MAX_MOVE_Q4) {
+                    movedBeyondLp[0] = true;
+                    if (lpRunnable[0] != null) uiHandler.removeCallbacks(lpRunnable[0]);
+                }
+                if (action == MotionEvent.ACTION_UP) {
+                    if (lpRunnable[0] != null) uiHandler.removeCallbacks(lpRunnable[0]);
+                    activePointer[0] = -1;
+                    if (lpFired[0] || multiPointer[0]) {
+                        return lpFired[0];
+                    }
+                    AlienGestureClassifier.Sample s0 = new AlienGestureClassifier.Sample(
+                        0, downXQ4[0], downYQ4[0], downTime[0], false, false);
+                    AlienGestureClassifier.Sample s1 = new AlienGestureClassifier.Sample(
+                        0, curXQ4, curYQ4, ev.getEventTime(), true, false);
+                    AlienGestureClassifier.Binding lpB = (rec.longPressHandlerId != 0L && !movedBeyondLp[0])
+                        ? new AlienGestureClassifier.Binding(id, rec.longPressHandlerId,
+                            rec.longPressViewEpoch, 0L, rec.enabled, true) : null;
+                    AlienGestureClassifier.Binding swB = (rec.swipeHandlerId != 0L)
+                        ? new AlienGestureClassifier.Binding(id, rec.swipeHandlerId,
+                            rec.swipeViewEpoch, 0L, rec.enabled, true) : null;
+                    AlienGestureClassifier.Binding rfB = (rec.refreshHandlerId != 0L)
+                        ? new AlienGestureClassifier.Binding(id, rec.refreshHandlerId,
+                            rec.refreshViewEpoch, 0L, rec.enabled, true) : null;
+                    long logicalY = (rec.scrollView != null) ? rec.scrollView.committedLogicalScrollYQ4 : 0L;
+                    AlienGestureClassifier.NativeScrollAxis axis = (rec.scrollView != null && rfB == null)
+                        ? AlienGestureClassifier.NativeScrollAxis.VERTICAL
+                        : AlienGestureClassifier.NativeScrollAxis.NONE;
+                    AlienGestureClassifier.Result res = AlienGestureClassifier.classify(
+                        new AlienGestureClassifier.Sample[]{s0, s1}, lpB, swB, rfB,
+                        axis, logicalY, rec.refreshing);
+                    if (res.kind == AlienGestureClassifier.Kind.LONG_PRESS && longPressListener != null) {
+                        longPressListener.onLongPress(id, rec.longPressHandlerId, rec.longPressViewEpoch);
+                        return true;
+                    }
+                    if (res.kind == AlienGestureClassifier.Kind.REFRESH && refreshListener != null) {
+                        refreshListener.onRefresh(id, rec.refreshHandlerId, (int) res.arg0,
+                            rec.refreshViewEpoch);
+                        return true;
+                    }
+                    if (res.kind == AlienGestureClassifier.Kind.SWIPE && swipeListener != null) {
+                        swipeListener.onSwipe(id, rec.swipeHandlerId, res.direction,
+                            (int) res.arg0, (int) res.arg2, (int) res.elapsedMs, rec.swipeViewEpoch);
+                        return true;
+                    }
+                }
+                return false;
+            }
+        });
+    }
+
+    private void updateRefreshSpinner(NodeRecord rec) {
+        if (rec == null || rec.scrollView == null) return;
+        if (rec.refreshing) {
+            if (rec.refreshSpinner == null) {
+                ProgressBar pb = new ProgressBar(context);
+                pb.setIndeterminate(true);
+                int sz = q4ToPx(24 * 16);
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(sz, sz,
+                    Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                rec.scrollView.addView(pb, lp);
+                rec.refreshSpinner = pb;
+            }
+            rec.refreshSpinner.setVisibility(View.VISIBLE);
+        } else if (rec.refreshSpinner != null) {
+            rec.refreshSpinner.setVisibility(View.GONE);
+        }
     }
 
     @Override
@@ -1004,6 +1549,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
         v.setPivotX(wPx * 0.5f);
         v.setPivotY(hPx * 0.5f);
         rec.hasInitialFrame = true;
+        rec.frameWQ4 = wQ4;
+        rec.frameHQ4 = hQ4;
+        if (rec.kind == AmProtocol.VIEW_IMAGE) {
+            stageNodeImageCandidate(rec);
+        }
 
         AlienScrollView sv = rec.scrollView;
         if (sv != null) {
@@ -1413,12 +1963,14 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             case AmProtocol.PROP_ENABLED:
+                rec.enabled = (value != 0);
                 if (rec.textField != null) {
                     rec.textField.propEnabled = (value != 0);
                     v.setEnabled(rec.textField.propEnabled && rec.textField.changeHandlerId != 0L);
                 } else {
                     v.setEnabled(value != 0);
                 }
+                applyWave3Accessibility(rec);
                 break;
             case AmProtocol.PROP_CLIP:
                 if (rec.scrollView != null) {
@@ -1463,6 +2015,33 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             }
+            case AmProtocol.PROP_IMAGE_FIT:
+                rec.imageFit = value;
+                if (v instanceof ImageView) {
+                    ImageView iv = (ImageView) v;
+                    if (value == AmProtocol.IMAGE_FIT_COVER) {
+                        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    } else if (value == AmProtocol.IMAGE_FIT_STRETCH) {
+                        iv.setScaleType(ImageView.ScaleType.FIT_XY);
+                    } else {
+                        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    }
+                }
+                break;
+            case AmProtocol.PROP_IMAGE_ASPECT_Q4:
+                rec.imageAspectQ4 = value;
+                break;
+            case AmProtocol.PROP_REFRESHING:
+                rec.refreshing = (value != 0);
+                updateRefreshSpinner(rec);
+                break;
+            case AmProtocol.PROP_NAV_TRANSITION:
+                rec.navTransition = value;
+                break;
+            case AmProtocol.PROP_A11Y_TRAITS:
+                rec.a11yTraits = value;
+                applyWave3Accessibility(rec);
+                break;
             case AmProtocol.PROP_SCALE_Q8:
                 rec.scaleQ8 = value;
                 applyCompositorTransform(rec);
@@ -1524,7 +2103,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             case AmProtocol.PROP_ASSET_ID:
-                if (v instanceof ImageView) {
+                rec.assetId = text;
+                if (profile == AmProtocol.PROFILE_WAVE3_V1 && rec.kind == AmProtocol.VIEW_IMAGE) {
+                    stageNodeImageCandidate(rec);
+                } else if (v instanceof ImageView) {
                     if (text.isEmpty()) {
                         ((ImageView) v).setImageDrawable(null);
                     } else {
@@ -1536,11 +2118,29 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     }
                 }
                 break;
+            case AmProtocol.PROP_IMAGE_URI:
+                rec.imageUri = text;
+                stageNodeImageCandidate(rec);
+                break;
+            case AmProtocol.PROP_IMAGE_PLACEHOLDER:
+                rec.imagePlaceholder = text;
+                if (rec.committedImageKey == null) {
+                    applyImagePlaceholderIfReady(rec);
+                }
+                break;
             case AmProtocol.PROP_A11Y_LABEL:
-                v.setContentDescription(text);
+                rec.a11yLabel = text;
+                if (profile == AmProtocol.PROFILE_WAVE3_V1) {
+                    applyWave3Accessibility(rec);
+                } else {
+                    v.setContentDescription(text);
+                }
                 break;
             case AmProtocol.PROP_A11Y_ROLE:
-                if (("progress".equalsIgnoreCase(text) || "progressbar".equalsIgnoreCase(text))
+                rec.a11yRole = text;
+                if (profile == AmProtocol.PROFILE_WAVE3_V1) {
+                    applyWave3Accessibility(rec);
+                } else if (("progress".equalsIgnoreCase(text) || "progressbar".equalsIgnoreCase(text))
                         && v instanceof AlienLayoutViewGroup) {
                     AlienLayoutViewGroup box = (AlienLayoutViewGroup) v;
                     if (box.getChildCount() == 0) {
@@ -1599,10 +2199,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
         } else if (propId == AmProtocol.PROP_RADIUS_Q4) {
             rec.hasRadius = false;
             applyBackground(rec);
-        } else if (AmProtocol.isI32Prop(propId)) {
+        } else if (AmProtocol.isProfileI32Prop(profile, propId)) {
             setPropInt(id, propId, AmProtocol.i32PropDefault(propId));
         } else if (propId == AmProtocol.PROP_TEXT || propId == AmProtocol.PROP_PLACEHOLDER
-                || propId == AmProtocol.PROP_A11Y_LABEL || propId == AmProtocol.PROP_ASSET_ID) {
+                || propId == AmProtocol.PROP_A11Y_LABEL || propId == AmProtocol.PROP_A11Y_ROLE
+                || propId == AmProtocol.PROP_ASSET_ID || propId == AmProtocol.PROP_IMAGE_URI
+                || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER) {
             setPropString(id, propId, "");
         } else if (propId == AmProtocol.PROP_TEST_ID) {
             rec.view.setTag(null);
@@ -1619,6 +2221,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         View v = rec.view;
         switch (eventKind) {
             case AmProtocol.EV_TAP:
+                rec.hasBoundTap = (handlerId != 0L);
                 if (handlerId != 0L) {
                     v.setOnClickListener(new View.OnClickListener() {
                         @Override
@@ -1636,6 +2239,22 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     rec.textField.submitHandlerId = handlerId;
                     rec.textField.submitViewEpoch = viewEpoch;
                 }
+                applyWave3Accessibility(rec);
+                break;
+            case AmProtocol.EV_LONG_PRESS:
+                rec.longPressHandlerId = handlerId;
+                rec.longPressViewEpoch = viewEpoch;
+                updateWave3GestureTouchListener(id, rec);
+                break;
+            case AmProtocol.EV_SWIPE:
+                rec.swipeHandlerId = handlerId;
+                rec.swipeViewEpoch = viewEpoch;
+                updateWave3GestureTouchListener(id, rec);
+                break;
+            case AmProtocol.EV_REFRESH:
+                rec.refreshHandlerId = handlerId;
+                rec.refreshViewEpoch = viewEpoch;
+                updateWave3GestureTouchListener(id, rec);
                 break;
             case AmProtocol.EV_SCROLL: {
                 AlienScrollView sv = rec.scrollView;
@@ -1658,11 +2277,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
             case AmProtocol.EV_TOGGLE: {
+                rec.hasBoundToggle = (handlerId != 0L);
                 ToggleState ts = rec.toggle;
                 if (ts != null) {
                     ts.handlerId = handlerId;
                     ts.viewEpoch = viewEpoch;
                 }
+                applyWave3Accessibility(rec);
                 break;
             }
             case AmProtocol.EV_DISMISS_MODAL:
@@ -1748,10 +2369,15 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void clearAll() {
         checkUiThread();
+        cancelNavTransitionOverlay();
+        pendingFocusRootId = 0L;
         int cap = nodes.capacity();
         for (int i = 0; i < cap; i++) {
             if (!nodes.isSlotOccupied(i)) continue;
             NodeRecord rec = nodes.valueAt(i);
+            if (rec.kind == AmProtocol.VIEW_IMAGE) {
+                cancelAndUnpinNodeImage(rec);
+            }
             if (rec.scrollView != null) {
                 rec.scrollView.cancelFlingForDestroy();
             }
@@ -1767,7 +2393,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
             if (rec.view.hasFocus()) {
                 rec.view.clearFocus();
             }
+            rec.view.setOnTouchListener(null);
+            rec.view.setAccessibilityDelegate(null);
         }
+        mainLayer.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         mainLayer.removeAllViews();
         detachModalLayer();
         modalLayer.setVisibility(View.GONE);

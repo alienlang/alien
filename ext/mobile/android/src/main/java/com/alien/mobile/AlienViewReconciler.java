@@ -87,6 +87,19 @@ public final class AlienViewReconciler {
         public long scrollGen;
         public long jumpSeq;
 
+        /* Wave 3 IMAGE, REFRESH, NAV transition, and Accessibility props */
+        public int imageFit;
+        public int imageAspectQ4;
+        public String assetId = "";
+        public String imageUri = "";
+        public String imagePlaceholder = "";
+        public boolean refreshing;
+        public int navTransition;
+        public String a11yLabel = "";
+        public String a11yRole = "";
+        public int a11yTraits;
+        public boolean enabled = true;
+
         /* Bound event handlers: evKind -> handlerId */
         public final Map<Integer, Long> bindings;
 
@@ -129,6 +142,17 @@ public final class AlienViewReconciler {
             c.logicalBaseYQ4 = logicalBaseYQ4;
             c.scrollGen = scrollGen;
             c.jumpSeq = jumpSeq;
+            c.imageFit = imageFit;
+            c.imageAspectQ4 = imageAspectQ4;
+            c.assetId = assetId;
+            c.imageUri = imageUri;
+            c.imagePlaceholder = imagePlaceholder;
+            c.refreshing = refreshing;
+            c.navTransition = navTransition;
+            c.a11yLabel = a11yLabel;
+            c.a11yRole = a11yRole;
+            c.a11yTraits = a11yTraits;
+            c.enabled = enabled;
             if (!bindings.isEmpty()) {
                 c.bindings.putAll(bindings);
             }
@@ -466,6 +490,8 @@ public final class AlienViewReconciler {
         AmProtocol.LongSet rebasedLists = null;
         AmProtocol.LongSet destroyedIds = null;
         AmProtocol.LongObjMap<long[]> scrollToTargets = null;
+        AmProtocol.LongSet wave3CheckIds = null;
+        final boolean isWave3 = (profile == AmProtocol.PROFILE_WAVE3_V1);
 
         int incCounter = isFullReset ? 1 : this.nextIncarnation;
         ParsedOp[] ops = new ParsedOp[opCount];
@@ -560,12 +586,16 @@ public final class AlienViewReconciler {
                     }
                     if (baseNodes != null && shadowPresentRoots != null && !shadowPresentRoots.isEmpty()) {
                         if (roleCheckIds == null) roleCheckIds = new AmProtocol.LongSet(8);
+                        if (isWave3 && wave3CheckIds == null) wave3CheckIds = new AmProtocol.LongSet(8);
                         int pCap = shadowPresentRoots.capacity();
                         for (int pi = 0; pi < pCap; pi++) {
                             if (shadowPresentRoots.isSlotOccupied(pi)) {
                                 long oldRoot = shadowPresentRoots.keyAt(pi);
                                 if (baseNodes.containsKey(oldRoot)) {
                                     roleCheckIds.add(oldRoot);
+                                }
+                                if (isWave3) {
+                                    wave3CheckIds.add(oldRoot);
                                 }
                             }
                         }
@@ -869,6 +899,36 @@ public final class AlienViewReconciler {
                             mut.checked = ck;
                         }
                     }
+                    if (isWave3 && (propId == AmProtocol.PROP_IMAGE_FIT
+                            || propId == AmProtocol.PROP_IMAGE_ASPECT_Q4
+                            || propId == AmProtocol.PROP_REFRESHING
+                            || propId == AmProtocol.PROP_NAV_TRANSITION
+                            || propId == AmProtocol.PROP_A11Y_TRAITS
+                            || propId == AmProtocol.PROP_ENABLED)) {
+                        if ((propId == AmProtocol.PROP_IMAGE_FIT || propId == AmProtocol.PROP_IMAGE_ASPECT_Q4)
+                                && node.kind != AmProtocol.VIEW_IMAGE) {
+                            throw new PatchValidationException(
+                                "OP_SET_PROP_I32: Wave 3 IMAGE prop " + propId + " on non-IMAGE node " + nodeId);
+                        }
+                        if (propId == AmProtocol.PROP_REFRESHING
+                                && node.kind != AmProtocol.VIEW_SCROLL_VIEW
+                                && node.kind != AmProtocol.VIEW_LAZY_LIST) {
+                            throw new PatchValidationException(
+                                "OP_SET_PROP_I32: Wave 3 PROP_REFRESHING on non-scroll node " + nodeId);
+                        }
+                        if (stagedNodes == null) {
+                            stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(Math.min(opCount + 4, 64));
+                        }
+                        ShadowNode mut = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_SET_PROP_I32");
+                        if (propId == AmProtocol.PROP_IMAGE_FIT) mut.imageFit = val;
+                        else if (propId == AmProtocol.PROP_IMAGE_ASPECT_Q4) mut.imageAspectQ4 = val;
+                        else if (propId == AmProtocol.PROP_REFRESHING) mut.refreshing = (val != 0);
+                        else if (propId == AmProtocol.PROP_NAV_TRANSITION) mut.navTransition = val;
+                        else if (propId == AmProtocol.PROP_A11Y_TRAITS) mut.a11yTraits = val;
+                        else if (propId == AmProtocol.PROP_ENABLED) mut.enabled = (val != 0);
+                        if (wave3CheckIds == null) wave3CheckIds = new AmProtocol.LongSet(8);
+                        wave3CheckIds.add(nodeId);
+                    }
                     ParsedOp op = new ParsedOp(opcode);
                     op.a = nodeId;
                     op.i0 = propId;
@@ -911,6 +971,30 @@ public final class AlienViewReconciler {
                         }
                         ShadowNode mut = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_SET_PROP_STR");
                         mut.text = decoded;
+                    }
+                    if (isWave3 && (propId == AmProtocol.PROP_ASSET_ID
+                            || propId == AmProtocol.PROP_IMAGE_URI
+                            || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER
+                            || propId == AmProtocol.PROP_A11Y_LABEL
+                            || propId == AmProtocol.PROP_A11Y_ROLE)) {
+                        if ((propId == AmProtocol.PROP_ASSET_ID
+                                || propId == AmProtocol.PROP_IMAGE_URI
+                                || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER)
+                                && node.kind != AmProtocol.VIEW_IMAGE) {
+                            throw new PatchValidationException(
+                                "OP_SET_PROP_STR: Wave 3 IMAGE prop " + propId + " on non-IMAGE node " + nodeId);
+                        }
+                        if (stagedNodes == null) {
+                            stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(Math.min(opCount + 4, 64));
+                        }
+                        ShadowNode mut = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_SET_PROP_STR");
+                        if (propId == AmProtocol.PROP_ASSET_ID) mut.assetId = decoded;
+                        else if (propId == AmProtocol.PROP_IMAGE_URI) mut.imageUri = decoded;
+                        else if (propId == AmProtocol.PROP_IMAGE_PLACEHOLDER) mut.imagePlaceholder = decoded;
+                        else if (propId == AmProtocol.PROP_A11Y_LABEL) mut.a11yLabel = decoded;
+                        else if (propId == AmProtocol.PROP_A11Y_ROLE) mut.a11yRole = decoded;
+                        if (wave3CheckIds == null) wave3CheckIds = new AmProtocol.LongSet(8);
+                        wave3CheckIds.add(nodeId);
                     }
                     ops[i] = op;
                     break;
@@ -956,6 +1040,35 @@ public final class AlienViewReconciler {
                             mut.checked = false;
                         }
                     }
+                    if (isWave3 && (propId == AmProtocol.PROP_IMAGE_FIT
+                            || propId == AmProtocol.PROP_IMAGE_ASPECT_Q4
+                            || propId == AmProtocol.PROP_REFRESHING
+                            || propId == AmProtocol.PROP_NAV_TRANSITION
+                            || propId == AmProtocol.PROP_A11Y_TRAITS
+                            || propId == AmProtocol.PROP_ENABLED
+                            || propId == AmProtocol.PROP_ASSET_ID
+                            || propId == AmProtocol.PROP_IMAGE_URI
+                            || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER
+                            || propId == AmProtocol.PROP_A11Y_LABEL
+                            || propId == AmProtocol.PROP_A11Y_ROLE)) {
+                        if (stagedNodes == null) {
+                            stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(Math.min(opCount + 4, 64));
+                        }
+                        ShadowNode mut = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_UNSET_PROP");
+                        if (propId == AmProtocol.PROP_IMAGE_FIT) mut.imageFit = 0;
+                        else if (propId == AmProtocol.PROP_IMAGE_ASPECT_Q4) mut.imageAspectQ4 = 0;
+                        else if (propId == AmProtocol.PROP_REFRESHING) mut.refreshing = false;
+                        else if (propId == AmProtocol.PROP_NAV_TRANSITION) mut.navTransition = 0;
+                        else if (propId == AmProtocol.PROP_A11Y_TRAITS) mut.a11yTraits = 0;
+                        else if (propId == AmProtocol.PROP_ENABLED) mut.enabled = true;
+                        else if (propId == AmProtocol.PROP_ASSET_ID) mut.assetId = "";
+                        else if (propId == AmProtocol.PROP_IMAGE_URI) mut.imageUri = "";
+                        else if (propId == AmProtocol.PROP_IMAGE_PLACEHOLDER) mut.imagePlaceholder = "";
+                        else if (propId == AmProtocol.PROP_A11Y_LABEL) mut.a11yLabel = "";
+                        else if (propId == AmProtocol.PROP_A11Y_ROLE) mut.a11yRole = "";
+                        if (wave3CheckIds == null) wave3CheckIds = new AmProtocol.LongSet(8);
+                        wave3CheckIds.add(nodeId);
+                    }
                     ParsedOp op = new ParsedOp(opcode);
                     op.a = nodeId;
                     op.i0 = propId;
@@ -973,13 +1086,20 @@ public final class AlienViewReconciler {
                         stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(Math.min(opCount + 4, 64));
                     }
                     ShadowNode node = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_BIND_EVENT");
-                    if (!AmProtocol.isProfileEventBindable(profile, node.kind, evKind)) {
+                    boolean bindOk = isWave3
+                        ? AmProtocol.isWave3EventBindable(node.kind, evKind)
+                        : AmProtocol.isProfileEventBindable(profile, node.kind, evKind);
+                    if (!bindOk) {
                         throw new PatchValidationException("OP_BIND_EVENT: invalid ev_kind " + evKind);
                     }
                     if (handlerId == 0L) {
                         node.bindings.remove(evKind);
                     } else {
                         node.bindings.put(evKind, handlerId);
+                    }
+                    if (isWave3 && evKind == AmProtocol.EV_REFRESH) {
+                        if (wave3CheckIds == null) wave3CheckIds = new AmProtocol.LongSet(8);
+                        wave3CheckIds.add(nodeId);
                     }
                     ParsedOp op = new ParsedOp(opcode);
                     op.a = nodeId;
@@ -1252,9 +1372,90 @@ public final class AlienViewReconciler {
                 displayScaleQ4, sPhys, listFrameHChanged, listWindowUpdated, scrollToTargets, rebasedLists);
         }
 
+        if (isWave3 && wave3CheckIds != null && !wave3CheckIds.isEmpty()) {
+            validateWave3CandidateNodes(wave3CheckIds, baseNodes, stagedNodes, shadowPresent);
+        }
+
         return new ValidatedPatch(this, hdr, ops, baseNodes, stagedNodes, shadowRoot,
             shadowPresent, shadowPresentRoots, presentChanged, rebasedLists, listWindowUpdated,
             destroyedIds, incCounter);
+    }
+
+    private void validateWave3CandidateNodes(AmProtocol.LongSet ids,
+                                             AmProtocol.LongObjMap<ShadowNode> baseNodes,
+                                             AmProtocol.LongObjMap<ShadowNode> stagedNodes,
+                                             List<AlienViewBackend.PresentationEntry> finalPresent) {
+        int cap = ids.capacity();
+        for (int i = 0; i < cap; i++) {
+            if (!ids.isSlotOccupied(i)) continue;
+            long id = ids.keyAt(i);
+            ShadowNode n = overlayGet(baseNodes, stagedNodes, id);
+            if (n == null) continue;
+            boolean hasImageProp = n.imageFit != 0 || n.imageAspectQ4 != 0
+                || !n.assetId.isEmpty() || !n.imageUri.isEmpty() || !n.imagePlaceholder.isEmpty();
+            if (hasImageProp && n.kind != AmProtocol.VIEW_IMAGE) {
+                throw new PatchValidationException(
+                    "Wave 3 IMAGE prop applied to non-IMAGE node " + id);
+            }
+            if (n.kind == AmProtocol.VIEW_IMAGE) {
+                if (!n.assetId.isEmpty() && !n.imageUri.isEmpty()) {
+                    throw new PatchValidationException(
+                        "Wave 3 IMAGE node " + id + " sets both asset_id and image_uri");
+                }
+                if (!n.assetId.isEmpty() && !AlienImageUriValidator.isValidAssetId(n.assetId)) {
+                    throw new PatchValidationException(
+                        "Wave 3 IMAGE node " + id + " invalid asset_id");
+                }
+                if (!n.imagePlaceholder.isEmpty()
+                        && !AlienImageUriValidator.isValidAssetId(n.imagePlaceholder)) {
+                    throw new PatchValidationException(
+                        "Wave 3 IMAGE node " + id + " invalid image_placeholder");
+                }
+                if (!n.imageUri.isEmpty()
+                        && AlienImageUriValidator.canonicalImageCacheKey(n.imageUri) == null) {
+                    throw new PatchValidationException(
+                        "Wave 3 IMAGE node " + id + " invalid image_uri");
+                }
+            }
+            if (n.refreshing) {
+                if (n.kind != AmProtocol.VIEW_SCROLL_VIEW && n.kind != AmProtocol.VIEW_LAZY_LIST) {
+                    throw new PatchValidationException(
+                        "Wave 3 PROP_REFRESHING on non-scroll node " + id);
+                }
+                Long rh = n.bindings.get(AmProtocol.EV_REFRESH);
+                if (rh == null || rh.longValue() == 0L) {
+                    throw new PatchValidationException(
+                        "Wave 3 PROP_REFRESHING=1 requires nonzero EV_REFRESH binding on node " + id);
+                }
+            }
+            if (n.navTransition != 0) {
+                boolean isNavRoot = false;
+                if (finalPresent != null) {
+                    for (int pi = 0; pi < finalPresent.size(); pi++) {
+                        AlienViewBackend.PresentationEntry pe = finalPresent.get(pi);
+                        if (pe.rootNodeId == id && pe.presKind == AmProtocol.PRES_NAV) {
+                            isNavRoot = true;
+                            break;
+                        }
+                    }
+                }
+                if (!isNavRoot) {
+                    throw new PatchValidationException(
+                        "Wave 3 PROP_NAV_TRANSITION valid only on PRES_NAV presentation root " + id);
+                }
+            }
+            if (!AlienAccessibility.isValidTraitMask(n.a11yTraits)) {
+                throw new PatchValidationException(
+                    "Wave 3 invalid PROP_A11Y_TRAITS mask on node " + id);
+            }
+            if (!n.a11yRole.isEmpty()) {
+                AlienAccessibility.Role parsed = AlienAccessibility.parseRole(n.a11yRole);
+                if (parsed == null || !AlienAccessibility.isRoleAllowedForKind(n.kind, parsed)) {
+                    throw new PatchValidationException(
+                        "Wave 3 invalid PROP_A11Y_ROLE '" + n.a11yRole + "' for node " + id);
+                }
+            }
+        }
     }
 
     private void validateScrollViewsInSet(AmProtocol.LongSet ids,
@@ -1592,7 +1793,28 @@ public final class AlienViewReconciler {
 
             /* Step 6: Apply deferred OP_PRESENT_STACK after screen children are mounted. */
             if (deferredPresent != null) {
-                backend.presentStackEntries((AlienViewBackend.PresentationEntry[]) deferredPresent.aux);
+                AlienViewBackend.PresentationEntry[] entries =
+                    (AlienViewBackend.PresentationEntry[]) deferredPresent.aux;
+                if (profile == AmProtocol.PROFILE_WAVE3_V1) {
+                    int enteringTrans = 0;
+                    int departingTrans = 0;
+                    int oldLen = committedPresentStack.size();
+                    int newLen = patch.nextPresentStack.size();
+                    if (newLen == oldLen + 1) {
+                        ShadowNode en = patch.getFinalNode(patch.nextPresentStack.get(oldLen).rootNodeId);
+                        if (en != null) enteringTrans = en.navTransition;
+                    } else if (oldLen == newLen + 1) {
+                        ShadowNode dep = committedNodes.get(committedPresentStack.get(newLen).rootNodeId);
+                        if (dep != null) departingTrans = dep.navTransition;
+                    }
+                    AlienNavTransition.TransitionPlan plan = AlienNavTransition.classify(
+                        committedPresentStack, patch.nextPresentStack,
+                        patch.header.isFullReset(), false,
+                        patch.nextRootId, enteringTrans, departingTrans);
+                    backend.presentStackWithTransition(entries, plan);
+                } else {
+                    backend.presentStackEntries(entries);
+                }
             }
         } finally {
             pass2FrameOps.clear();

@@ -18,9 +18,16 @@
 ;; Return the Java host sources in deterministic compiler order.
 (def- java-srcs () -> (list str)
   (list
+    "ext/mobile/android/src/main/java/com/alien/mobile/AlienAccessibility.java"
+    "ext/mobile/android/src/main/java/com/alien/mobile/AlienDeepLinkQueue.java"
+    "ext/mobile/android/src/main/java/com/alien/mobile/AlienGestureClassifier.java"
+    "ext/mobile/android/src/main/java/com/alien/mobile/AlienImageLruCache.java"
+    "ext/mobile/android/src/main/java/com/alien/mobile/AlienImageUriValidator.java"
+    "ext/mobile/android/src/main/java/com/alien/mobile/AlienInsetsTracker.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/AlienJniBridge.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/AlienMobileHost.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/AlienNativeRegistries.java"
+    "ext/mobile/android/src/main/java/com/alien/mobile/AlienNavTransition.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/AlienViewBackend.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/AlienViewReconciler.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/AmProtocol.java"
@@ -373,7 +380,8 @@
                    (list "tests/mobile/AndroidCounterSmoke.java"
                          "tests/mobile/AndroidPulseFeedSmoke.java"
                          "tests/mobile/AndroidBridgeHardening.java"
-                         "tests/mobile/AndroidUiV1Test.java")))))
+                         "tests/mobile/AndroidUiV1Test.java"
+                         "tests/mobile/AndroidWave3Test.java")))))
          (counter (cat assets "/counter.ambc"))
          (pulse (cat assets "/pulse_feed.ambc"))
          (uiv1 (cat assets "/ui_v1_native_fixture.ambc"))
@@ -424,8 +432,48 @@
                 (run "AndroidUiV1Test RELEASE -Xcheck:jni"
                   (list java "-Xcheck:jni" (cat "-Djava.library.path=" rel-dir)
                         "-cp" classes "com.alien.mobile.AndroidUiV1Test" uiv1))
-                1)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 f14)))))))))))))))
+                1))
+         (f15 (android-wave3-gates dir jni-common java classes dev-dir rel-dir f1 f2 f4)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))
+
+;; Run Wave 3 Android -Xcheck:jni DEV/RELEASE tests and audit compile-time exclusion of the mutable AOT registry.
+(def- android-wave3-gates ((dir str) (jni-common (list str)) (java str) (classes str)
+                           (dev-dir str) (rel-dir str) (f1 i64) (f2 i64) (f4 i64)) -> i64 (!io !exec !fs-ro)
+  (let* ((w3-so (cat dir "/libalien_mobile_jni_w3shell.so"))
+         (g1 (if (and (= f1 0) (= f4 0))
+               (run "AndroidWave3Test DEV -Xcheck:jni"
+                 (list java "-Xcheck:jni" (cat "-Djava.library.path=" dev-dir)
+                       "-cp" classes "com.alien.mobile.AndroidWave3Test"))
+               1))
+         (g2 (if (and (= f2 0) (= f4 0))
+               (run "AndroidWave3Test RELEASE -Xcheck:jni"
+                 (list java "-Xcheck:jni" (cat "-Djava.library.path=" rel-dir)
+                       "-cp" classes "com.alien.mobile.AndroidWave3Test"))
+               1))
+         (g3 (run "Android Wave 3 shell JNI compile (-fvisibility=hidden)"
+               (append jni-common
+                 (append (list "-fvisibility=hidden" "-DALIEN_MOBILE_WAVE3_SHELL" "-DALIEN_MOBILE_RELEASE")
+                   (append (core-srcs) (list "-pthread" "-o" w3-so))))))
+         (g4 (if (= g3 0)
+               (audit-no-wave3-mutable-registry "Android Wave 3 shell unstripped symbol audit" w3-so)
+               1)))
+    (+ g1 (+ g2 (+ g3 g4)))))
+
+;; Verify unstripped .symtab of a Wave 3 shell JNI DSO excludes mutable AOT registry and hot-reload symbols.
+(def- audit-no-wave3-mutable-registry ((label str) (path str)) -> i64 (!io !exec !fs-ro)
+  (if (null (sh/sys-which "nm"))
+    (progn (print (cat "[SKIP] " label ": nm not found")) 0)
+    (let* ((r (sh/exec-cmd (list "nm" "--defined-only" path) ""))
+           (out (at r 1))
+           (bad (or (s/contains out "am_jni_register_aot_vtable")
+                    (s/contains out "nativeRegisterAot")
+                    (s/contains out "g_aot_entries")
+                    (s/contains out "lookup_aot_vtable")
+                    (s/contains out "nativeHotReload")
+                    (s/contains out "am_app_hot_reload"))))
+      (if (and (= (at r 0) 0) (not bad))
+        (progn (print (cat "[PASS] " label)) 0)
+        (progn (print-err (cat "[FAIL] " label ": forbidden symbol present in " path)) 1)))))
 
 ;; Exercise malformed frames and callback rollback with JNI checking enabled for each build.
 (def- android-hardening ((java str) (classes str) (dir str) (counter str)) -> i64 (!io !exec)

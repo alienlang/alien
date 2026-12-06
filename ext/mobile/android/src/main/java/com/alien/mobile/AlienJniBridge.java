@@ -224,6 +224,7 @@ public final class AlienJniBridge {
     public static native long    nativeCreateWithTierProfile(int hostPolicyMask, int tier, int profile);
     public static native int     nativeLoadBytecode(long handle, byte[] ambc);
     public static native int     nativeRegisterAot(long handle, String moduleName);
+    public static native int     nativeBindEmbeddedAot(long handle);
     public static native byte[]  nativeHotReload(long handle, byte[] ambc, byte[] optViewportAmev,
                                                  long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeStep(long handle, byte[] amev, long[] outMeta, int[] outReceipts);
@@ -249,6 +250,7 @@ public final class AlienJniBridge {
     public static native long    nativeCommittedViewEpoch(long handle);
     public static native long    nativeCommittedFrameSeq(long handle);
     public static native long    nativeCommittedCodeEpoch(long handle);
+    public static native int     nativeCommittedProfile(long handle);
     public static native boolean nativeIsReleaseBuild();
     public static native boolean nativeHasEmbeddedAot();
 }
