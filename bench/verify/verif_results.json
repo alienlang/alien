@@ -11,7 +11,7 @@
           "propext"
         ],
         "file": "alien_actor_sandbox_proofs.lean",
-        "lean_check_ms": 7574,
+        "lean_check_ms": 7718,
         "loc": 2425,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -24,7 +24,7 @@
           "propext"
         ],
         "file": "alien_compiler_proofs.lean",
-        "lean_check_ms": 3023,
+        "lean_check_ms": 3071,
         "loc": 2111,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -37,7 +37,7 @@
           "propext"
         ],
         "file": "alien_gc_hamt_proofs.lean",
-        "lean_check_ms": 5849,
+        "lean_check_ms": 5963,
         "loc": 3925,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -50,7 +50,7 @@
           "propext"
         ],
         "file": "alien_macro_proofs.lean",
-        "lean_check_ms": 17577,
+        "lean_check_ms": 18195,
         "loc": 8237,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -63,7 +63,7 @@
           "propext"
         ],
         "file": "alien_opt_rules.lean",
-        "lean_check_ms": 2630,
+        "lean_check_ms": 2623,
         "loc": 2452,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -76,7 +76,7 @@
           "propext"
         ],
         "file": "alien_security_invariants.lean",
-        "lean_check_ms": 12339,
+        "lean_check_ms": 13089,
         "loc": 5303,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -95,12 +95,12 @@
       "bonus_corollaries_proved": 1,
       "core_theorems_proved": 7,
       "core_theorems_total": 7,
-      "extracted_lean_code_loc": 1297,
-      "extracted_lean_loc": 1381,
-      "extraction_ms": 3.42,
-      "lean_extract_check_ms": 7861,
-      "lean_proofs_check_ms": 970,
-      "lean_total_check_ms": 8831,
+      "extracted_lean_code_loc": 1908,
+      "extracted_lean_loc": 1992,
+      "extraction_ms": 3.59,
+      "lean_extract_check_ms": 8822,
+      "lean_proofs_check_ms": 999,
+      "lean_total_check_ms": 9821,
       "mechanical_extraction": true,
       "proofs_lean_code_loc": 77,
       "proofs_lean_loc": 103,
@@ -116,8 +116,8 @@
         "pure_audit_rejects_setq": 0
       },
       "total_hypotheses_7_theorems": 1,
-      "total_lean_code_loc": 1374,
-      "total_lean_loc": 1484
+      "total_lean_code_loc": 1985,
+      "total_lean_loc": 2095
     },
     "c11_model": {
       "axioms_observed": [
@@ -126,7 +126,7 @@
       ],
       "core_theorems_proved": 7,
       "core_theorems_total": 7,
-      "lean_total_check_ms": 985,
+      "lean_total_check_ms": 1045,
       "mechanical_extraction": false,
       "model_and_proofs_code_loc": 423,
       "model_and_proofs_lean_loc": 514,
@@ -148,7 +148,7 @@
       "c_vs_alien_handwritten_code_loc": 5.49,
       "c_vs_alien_handwritten_loc": 4.99,
       "c_vs_alien_hypotheses": 53.0,
-      "c_vs_alien_total_lean_loc": 0.35
+      "c_vs_alien_total_lean_loc": 0.25
     },
     "verif_targets_aln_loc": 149
   },
@@ -156,14 +156,16 @@
     "passed": true,
     "summary": [
       "[PASS] prelude-zero-opaque -- no opaque declarations (AValModel interpretation) in source order or staged modules; retired aUnmodelled marker, extra opaque, #-commands, glued comment/quote/raw seams, focusing-dot tactics, non-prelude set_option, lc*/unsafeCast, decide+native/config, syntax/simproc/meta extensions, trace/trace_state/show_term/suggestion/grind-state printers and forbidden keywords rejected",
+      "[PASS] Wave-T18 & borrow erasure: borrow program extracts byte-identically to its base-type twin; a borrow field fails closed",
+      "[PASS] fixnum product boxing: tail call, bind, scalar-use rejection and shadowing",
       "[PASS] purity-refuses-defvar-setq -- rejected 78 impure or unmodeled cases + float and 7 non-UTF-8 literals (fail closed); accepted quoted symbols and UTF-8 text",
       "[PASS] live-lean4-kernel -- exit=0 sorry=0 defuns=8 lean_lines=95 bin=lean (4.36.0)",
       "[PASS] typed-lean4-kernel -- exit=0 sorry=0 typed_defuns=13 lean_lines=175",
-      "[PASS] contracts-lean4-auto-proof -- exit=0 sorry=0 theorems=11 defuns=13 lean_lines=284",
+      "[PASS] contracts-lean4-auto-proof -- exit=0 sorry=0 theorems=11 defuns=13 lean_lines=295",
       "[PASS] adt-inductive-lean4 -- exit=0 sorry=0 inductive=Expr defuns=5 lean_lines=75",
       "[PASS] recursive-decreases-lean4 -- exit=0 sorry=0 theorems=3 buggy_rejected=t defuns=3 lean_lines=83",
       "[PASS] hardening-f1-f7-lean4 -- exit=0 sorry=0 rejected=96 defuns=24",
-      "[PASS] sprint234-parity-lean4 -- exit=0 sorry=0 warns=0 rejected=31 defuns=24 lean_lines=507",
+      "[PASS] sprint234-parity-lean4 -- exit=0 sorry=0 warns=0 rejected=31 defuns=24 lean_lines=525",
       "[PASS] model-fidelity-lean4 -- exit=0 sorry=0 old_wrong_values_each_refused (true counterparts proved) refused=15",
       "[PASS] reader-parity-parse-lisp -- corpus=10 agrees with builtin parse-lisp; |\"| and |a\\|b| symbols; float literals rejected",
       "[PASS] bare-nullary-ctor-fail-closed -- bare nullary constructor in expression position rejected (function value at runtime); (None) and the pattern None accepted",
@@ -177,18 +179,21 @@
       "[PASS] w8-soundness-and-codegen-lean4 -- exit=0 sorry=0 warnings=0 defuns=15 extract_rejected=16 kernel_refuted=33",
       "[PASS] t9a-types-parity-lean4 -- exit=0 sorry=0 warnings=0 defuns=34 rejected=99 kernel_refuted=34",
       "[PASS] t9b-types-parity-lean4 -- exit=0 sorry=0 warnings=0 defuns=38 rejected=108 kernel_refuted=28",
-      "[PASS] t9c-traits-parity-lean4 -- exit=0 sorry=0 warnings=0 theorems=63 defuns=66 rejected=149 kernel_refuted=18",
+      "[PASS] t9c-traits-parity-lean4 -- exit=0 sorry=0 warnings=0 theorems=63 defuns=66 rejected=240 kernel_refuted=18",
       "[PASS] kernel-trust-axioms-rejected -- sorryAx, _native.decide, native_decide, ofReduceBool and trustCompiler rejected; only propext/Classical.choice/Quot.sound allowed",
-      "[PASS] w5-dep-if-req-lean4 -- exit=0 sorry=0 theorems=4 defuns=5 lean_lines=124",
+      "[PASS] w5-dep-if-req-lean4 -- exit=0 sorry=0 theorems=4 defuns=5 lean_lines=128",
       "[PASS] prelude-scanner-live-bypasses -- 60/60 live Lean 4.36.0 bypasses compile cleanly (rc=0, 0 warnings) and are rejected by scanner",
       "[PASS] t11-int-num-modtraits-lean4 -- exit=0 sorry=0 warnings=0 theorems=38 defuns=42 rejected=99 kernel_refuted=22",
       "[PASS] t12-symunion-vlen-refine-lean4 -- exit=0 sorry=0 warnings=0 theorems=41 defuns=44 rejected=70 kernel_refuted=21",
       "[PASS] native-primitive-fail-closed -- 15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted",
       "[PASS] bytes-fxmulhi-exact-lean4 -- exit=0 sorry=0 warnings=0 theorems=13 defuns=13 lean_lines=69",
       "[PASS] t14-match-binders-lean4 -- exit=0 sorry=0 warnings=0 theorems=12 defuns=18 rejected=25 kernel_refuted=15",
-      "[PASS] t15-traits-records-lean4 -- exit=0 sorry=0 warnings=0 defuns=21 rejected=36 kernel_refuted=6 positive_theorems=10 module_rejected=8 module_kernel_refuted=3",
+      "[PASS] t15-traits-records-lean4 -- exit=0 sorry=0 warnings=0 defuns=28 rejected=46 kernel_refuted=6 positive_theorems=10 module_rejected=8 module_kernel_refuted=3",
+      "[PASS] t18-refcontainers-records-lean4 -- exit=0 sorry=0 warnings=0 theorems=52 defuns=53 rejected=49 kernel_refuted=23",
+      "[PASS] t18a-patterns-lean4 -- exit=0 sorry=0 sorryAx=0 warnings=0 defuns=14 positive_theorems=30 kernel_refuted=8 extract_rejected=23",
+      "[PASS] t18b-eff-traits-dyn-lean4 -- exit=0 sorry=0 warnings=0 defuns=12 rejected=25 roots_ok=t mod_ok=t kernel_refuted=1/1",
       "[PASS] callgraph-cycles -- diamond, mutual and self recursion in both declaration orders; fuel closure stays in its partition",
-      "SELF-TEST ALL PASSED in 12403.2 ms"
+      "SELF-TEST ALL PASSED in 69683.1 ms"
     ]
   },
   "static_verification_surface": {

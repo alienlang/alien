@@ -1834,6 +1834,13 @@ These modules compile with `--strict-types --caps none`, have no C dependencies,
 
 Run `PATH="$PWD/build:$PATH" ./tests/run_exp_pkg_test.aln stats trees` for strict native and AArch64 checks. Set `ALIEN_PYTHON_BIN` to an interpreter with NumPy and SciPy for the optional live oracle. See [classical ML benchmarks](../../bench/stats_ml/README.md) for the pinned cross-language runner and workload definitions.
 
+## Progressive Verified Privacy (`exp.privacy.*`, [`docs/ALIEN-PRIVACY-GUIDE.md`](../../docs/ALIEN-PRIVACY-GUIDE.md))
+
+Opt-in pure privacy policy and cryptographic erasure modules under [`lib/exp/privacy/`](privacy/) (`--strict-types --caps none`):
+
+- **`exp.privacy.policy`** ([`policy.aln`](privacy/policy.aln)): Typed `AccessCtx`, owner-only/role/purpose access policies, fail-closed field-level redaction, and `alien-lean` mechanical extraction (`bench/verify/privacy/PrivacyPolicyExtracted.lean`).
+- **`exp.privacy.erasure`** ([`erasure.aln`](privacy/erasure.aln)): Durable erasure receipts, tombstone propagation across AlienDB/AlienDW/Alien-ML artifacts, and tamper-evident audit logs.
+
 ## Experimental ML Extension (`exp.ml.*`, [`docs/ML-GUIDE.md`](../../docs/ML-GUIDE.md), [`docs/EXP-ML.md`](../../docs/EXP-ML.md))
 
 Opt-in full-stack machine learning extension under `lib/exp/ml/` (with optional native host-device runtime daemon under `ext/ml/`, standalone test runner `tests/ml/run_ml_tests.aln`, and step-by-step walkthrough examples under `examples/ml/guide/`):
