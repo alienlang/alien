@@ -362,7 +362,7 @@ func xaAcrA64ManifestFor(a64AsmIr any, td any) any {
 					return xaAppendFast(
 						xaAcrRtAsmRoots(),
 						xaAppendFast(
-							xaAcrReactorAsmRoots(),
+							xaAcrReactorAsmRoots(nil),
 							[]any{[]any{"rt_acr_sys_epoll_wait", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}}},
 						),
 					)

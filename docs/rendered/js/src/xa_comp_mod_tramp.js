@@ -2289,7 +2289,8 @@ function xaAirM4bTrampParSbIrC(acc) {
 
 /**
  * Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
- * Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10.
+ * Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10, which are zeroed
+ * before return so no hash state or message words survive.
  */
 function xaAirM4bTrampShaniIr(acc) {
   return xaAsm(
@@ -2321,6 +2322,17 @@ function xaAirM4bTrampShaniIr(acc) {
     pshufdXxi(5n, 5n, 27n),
     movdquMx(7n, 0n, 4n),
     movdquMx(7n, 16n, 5n),
+    pxorXx(0n, 0n),
+    pxorXx(1n, 1n),
+    pxorXx(2n, 2n),
+    pxorXx(3n, 3n),
+    pxorXx(4n, 4n),
+    pxorXx(5n, 5n),
+    pxorXx(6n, 6n),
+    pxorXx(7n, 7n),
+    pxorXx(8n, 8n),
+    pxorXx(9n, 9n),
+    pxorXx(10n, 10n),
     label(".Lm4b_shani_ret"),
     ret()
   );

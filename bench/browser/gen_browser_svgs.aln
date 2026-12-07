@@ -155,8 +155,9 @@
                   (vec "Node.js (vm ctx)" (jnum tr "node_v8") "#4f46e5" "#818cf8" nil nil "")
                   (vec "Rust (process)" (jnum tr "rust_o3") "#b45309" "#f59e0b" nil nil "")))
          (v-al-p (jnum pf "alien"))
+         (v-c-p (jnum pf "c_o3"))
+         (v-rs-p (jnum pf "rust_o3"))
          (v-v8-p (jnum pf "node_v8"))
-         (v-bn-p (jnum pf "bun_jsc"))
          (v-amlb-pa (jnum pa "amlb"))
          (v-leg-pa (jnum pa "legacy_html5_css4"))
          (v-amlb-cf (jnum cf "amlb"))
@@ -167,9 +168,10 @@
          (v-amlv1 (jnum rx "alien_amlv1"))
          (v-jbc (jnum rx "alien_js_jbc"))
          (v-ast (jnum rx "alien_js_ast"))
-         (b1 (cat "Beats Rust | " (fmt-f1 (f64/ v-v8-p v-al-p)) "x V8 | "
-                  (fmt-f1 (f64/ v-bn-p v-al-p)) "x JSC | 1/15 tile: " (fmt-us (jnum dt "alien"))))
-         (b2 (cat ".amlb: " (fmt-f1 (f64/ v-leg-pa v-amlb-pa)) "x parse | "
+         (b1 (cat "#1: " (fmt-f1 (f64/ v-c-p v-al-p)) "x C11 | "
+                  (fmt-f1 (f64/ v-rs-p v-al-p)) "x Rust | "
+                  (fmt-f1 (f64/ v-v8-p v-al-p)) "x V8 | Tile " (fmt-us (jnum dt "alien"))))
+         (b2 (cat ".amlb v2: " (fmt-f1 (f64/ v-leg-pa v-amlb-pa)) "x parse | "
                   (fmt-f1 (f64/ v-leg-cf v-amlb-cf)) "x cold 720p"))
          (b3 (cat "#1: " (fmt-f1 (f64/ v-bn-tr v-al-tr)) "x Bun | "
                   (fmt-f1 (f64/ v-rs-tr v-al-tr)) "x Rust"))

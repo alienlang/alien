@@ -6,7 +6,8 @@
 
 (module acr_net
   (export
-    acr-tcp-listen acr-tcp-accept acr-tcp-connect acr-tcp-read acr-tcp-write acr-tcp-close
+    acr-tcp-listen acr-tcp-accept acr-tcp-connect acr-tcp-read acr-tcp-write acr-tcp-close acr-tcp-peer-addr
+    acr-signal-arm acr-signal-wait
     acr-tcp6-listen acr-tcp6-connect acr-net-sendfile acr-net-sendfile-with-head acr-net-sendfile-status
     acr-udp-bind acr-udp-send-to acr-udp-recv-from acr-udp-close acr-net-splice acr-net-uring-probe acr-net-uring-shards
     acr-tcp-listen-opt acr-tcp-accept-opt acr-tcp-connect-opt acr-tcp-read-opt acr-tcp-write-opt
@@ -94,6 +95,18 @@
   (def- __acr_rt_tcp_close ((fd i64)) -> bool !io
     (acr-net-hook-if nil (fx>= fd 0)))
 
+  ;; Late-bound address lookup. Keep the effectful call site available to ACR; stock fails closed.
+  (def- __acr_rt_tcp_peer_addr ((_fd i64)) -> (? str) !io
+    (let ((_clock (sys-time-ns))) nil))
+
+  ;; Late-bound opt-in signal handling. Stock never changes process signal dispositions.
+  (def- __acr_rt_signal_arm () -> bool !io
+    (let ((_clock (sys-time-ns))) nil))
+
+  ;; Late-bound cooperative wait. Stock has no ACR timer and returns nil without waiting.
+  (def- __acr_rt_signal_wait ((_timeout-ms i64)) -> (? i64) !io
+    (let ((_clock (sys-time-ns))) nil))
+
   ;; Non-inlinable runtime hook. Without ACR it fails closed rather than claiming an unchecked owner epoch.
   (def- __acr_rt_tcp_owner_cas ((fd i64) (lane i64) (expect i64) (new i64)) -> bool !io
     (acr-net-hook-cond (and (fx< fd -1) (fx= lane 9) (fx= expect new)) t nil))
@@ -105,6 +118,19 @@
   ;; Returns monotonic nanoseconds for idle expiry and deadlines, never wall-clock time.
   (def acr-monotonic-ns () -> i64 !io
     (__acr_rt_monotonic_ns 0))
+
+  ;; Return the remote IP and port of a live ACR TCP handle, or nil if no IP peer is available.
+  (def acr-tcp-peer-addr ((fd i64)) -> (? str) !io
+    (__acr_rt_tcp_peer_addr fd))
+
+  ;; Opt in process-wide to collecting SIGINT and SIGTERM until process exit. Call before advertising readiness.
+  (def acr-signal-arm () -> bool !io
+    (__acr_rt_signal_arm))
+
+  ;; Consume a pending SIGINT (2) or SIGTERM (15), waiting cooperatively if needed.
+  ;; Negative waits indefinitely, zero polls, and expiration or error returns nil.
+  (def acr-signal-wait ((timeout-ms i64)) -> (? i64) !io
+    (__acr_rt_signal_wait timeout-ms))
 
   ;; Non-inlinable hook stub for SO_REUSEPORT IPv4 TCP listen.
   (def- __acr_rt_tcp_listen_reuseport ((port i64)) -> (? FdPort) !io

@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|ecc|pcloud|sdp] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|ecc|pcloud|sdp] ...
+;;;   specfn Pure real special functions, independent numerical oracles, AIR-L and SHA-256 parity, 57,600 edge trials per heap mode.
 ;;;   orbital Pure Kepler, Lambert and zonal dynamics oracles; SHA-256 parity and 51,200 edge trials per heap mode.
 ;;;   pgm     Exact HMM/CRF/tree and elimination oracles, SHA-256 parity, and 52,224 edge trials per heap mode.
 ;;;   (default: all)
@@ -1373,6 +1374,29 @@
             "ALL_TESTS_PASSED" t1)
           t1)))))
 
+;; Requires the full hostile campaign within both a wall deadline and a bounded live heap/RSS.
+(def- sat-bounded-edges ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "exp_sat_edge")) (tm (sh/find-gnu-time))
+         (built (run-marker-check repo-dir "exp_sat combinatorial edge build"
+                  (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file"
+                        "tests/exp_sat_cdcl_dlx_edge_test.aln" "--bin" bin) nil nil tally))
+         (cmd (if tm (list tm "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (bounds (vec 67108864 536870912 (if tm 98304 0) 30)) (marker "51200 ALL_TESTS_PASSED"))
+    (if tm nil (print "[SKIP] exp_sat edge RSS: GNU time not found"))
+    (if (sh/file-p bin)
+      (->> built
+        (run-peak-live-case cmd "exp_sat 51,200 invalid requests -O2" "main" marker bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp_sat 51,200 invalid requests GC64K" "main" marker bounds))
+      built)))
+
+;; Checks strict package builds, exact native/AArch64 transcripts and wide-input fuzzing.
+(def- run-sat-combinatorial ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "sat_cdcl" "sat_maxsat" "sat_dlx"))
+    (transcript-parity repo-dir alien tmp-dir "exp_sat_combinatorial" "tests/exp_sat_cdcl_dlx_test.aln")
+    (sat-bounded-edges repo-dir alien tmp-dir)))
+
 ;; Checks exp.sat and its certificate suite in every strict zero-capability mode.
 (def run-sat (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
@@ -1382,7 +1406,8 @@
       nil nil)
     (run-modes repo-dir alien "exp_sat --strict-types --caps none" "tests/exp_sat_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
-    (run-sat-a64 repo-dir alien tmp-dir)))
+    (run-sat-a64 repo-dir alien tmp-dir)
+    (run-sat-combinatorial repo-dir alien tmp-dir)))
 
 ;; Builds tests/exp_sql_test.aln for aarch64-linux at -O2 and runs it under qemu-aarch64, or prints [SKIP] when
 ;; qemu-aarch64 is missing (a skip is never counted as a pass).
@@ -2353,7 +2378,7 @@
 ;; qemu-aarch64, and the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-modes repo-dir alien "dw M1a-W8 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W8 TEST SUITE: 23 / 23 PASS"
+    (run-modes repo-dir alien "dw M1a-W9 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W9 TEST SUITE: 24 / 24 PASS"
       (all-modes))
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_R54_OK ALL_TESTS_PASSED" (all-modes))
@@ -2382,7 +2407,9 @@
     (run-modes repo-dir alien "dw_w6d_r58 spill regressions" "tests/dw/dw_w6d_r58_spill_test.aln" nil
       "DW_W6D_R58_SPILL_OK ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "dw_w8d wasm32 edge OLAP (Node+Bun)" "tests/dw/dw_w8d_wasm32_test.aln" nil
-      "DW_W8D_WASM32_OK ALL_TESTS_PASSED" (list 'o2))))
+      "DW_W8D_WASM32_OK ALL_TESTS_PASSED" (list 'o2))
+    (run-modes repo-dir alien "dw_w9d lite <200KiB wasm32 + AArch64 --lib (Node+Bun)" "tests/dw/dw_w9d_lite_wasm_test.aln" nil
+      "DW_W9D_LITE_WASM32_OK ALL_TESTS_PASSED" (list 'o2))))
 
 ;; Section png: zero-caps strict compile of exp.png, pure suite across all modes and AArch64, plus fixture/bomb/H2/M-A scale gate.
 (def run-png ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -2943,6 +2970,9 @@
     (run-pdf-compiles repo-dir alien tmp-dir (list "delaunay_pred" "delaunay_tri" "delaunay_2d" "delaunay_voronoi"))
     (transcript-parity repo-dir alien tmp-dir "exp_delaunay" "tests/exp_delaunay_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_delaunay_review" "tests/exp_delaunay_review_test.aln")
+    (run-modes repo-dir alien "exp_delaunay Ruppert concentric shells at acute input corners" "tests/exp_delaunay_r121_test.aln"
+      (list "--strict-types" "--caps" "none") "DELAUNAY_R121_OK" (all-modes))
+    (transcript-parity repo-dir alien tmp-dir "exp_delaunay_r121" "tests/exp_delaunay_r121_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_delaunay_voronoi" "tests/exp_delaunay_voronoi_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_delaunay_voronoi_edge" "tests/exp_delaunay_voronoi_edge_test.aln")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_delaunay 51,200 malformed inputs"
@@ -4593,6 +4623,9 @@
         "(import exp.fvm_riemann :as f)\n(def main () (f/make-fvmlimits 32 8))\n" "not exported")
       (run-modes repo-dir alien "exp.fvm exact gas, positivity, wet balance and strip oracles" suite args "ALL_TESTS_PASSED" (all-modes))
       (transcript-parity repo-dir alien tmp-dir "exp_fvm_euler" suite)
+      (run-modes repo-dir alien "exp.fvm WENO5 positivity fallback (near vacuum, vacuum, Mach 1000, gamma 100, 1e-100 scale)"
+        "tests/exp_fvm_euler_r121_test.aln" args "FVM_R121_OK" (all-modes))
+      (transcript-parity repo-dir alien tmp-dir "exp_fvm_euler_r121" "tests/exp_fvm_euler_r121_test.aln")
       (run-modes-call repo-dir alien "exp.fvm full-period WENO and vortex convergence" suite args "accuracy" nil "FVM_ACCURACY_OK" (list 'o2))
       (run-fvm-cores repo-dir alien tmp-dir)
       (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.fvm 56,000 edge and wide-int trials" "tests/exp_fvm_euler_edge_test.aln" args
@@ -5232,6 +5265,41 @@
         (run-peak-live-case (append cmd (list "--gc-size" "65536")) "geodesy edge GC64K" "main" marker limits))
       next)))
 
+;; Emits each strict pure module's lowered AIR before checking outputs and edge validation.
+(def- run-specfn ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (scicomp-compiles repo-dir alien tmp-dir (list "specfn_bessel" "specfn_elliptic" "specfn_other"))
+    (run-specfn-air repo-dir alien (list "bessel" "elliptic" "other"))
+    (run-reject-check repo-dir alien tmp-dir "specfn-private-limits.aln" "SpecfnLimits raw constructor is private"
+      "(import exp.specfn_bessel :as b) (def main () (b/make-SpecfnLimits 1))" "not exported")
+    (transcript-parity repo-dir alien tmp-dir "specfn" "tests/exp_specfn_test.aln")
+    (run-specfn-edge repo-dir alien tmp-dir)))
+
+;; Checks standalone AIR-L lowering, independently of ELF construction.
+(def- run-specfn-air ((repo-dir str) (alien str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (if (null mods) tally
+    (let* ((s0 (car mods))
+           (r0 (sh/exec-in-dir repo-dir nil (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                                             "--file" (cat "lib/exp/specfn_" s0 ".aln") "--emit-air-l") "")))
+      (if (and (fx= (at r0 0) 0) (fx> (len (at r0 1)) 0))
+        (progn (print (cat "[PASS] specfn_" s0 " --emit-air-l")) (run-specfn-air repo-dir alien (cdr mods) (cons (fx+ (car tally) 1) (cdr tally))))
+        (progn (print (cat "[FAIL] specfn_" s0 " --emit-air-l: " (at r0 2)))
+          (run-specfn-air repo-dir alien (cdr mods) (cons (car tally) (fx+ (cdr tally) 1))))))))
+
+;; Bounds hostile-input time and peak memory in both native heap modes.
+(def- run-specfn-edge ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "specfn-edge")) (timer (sh/find-gnu-time))
+         (cmd (if timer (list timer "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (limits (vec 8388608 134217728 (if timer 32768 0) 30))
+         (marker "SPECFN_EDGE_OK trials=57600 ok=7200 err=50400 raises=0"))
+    (if timer nil (print "[SKIP] specfn edge RSS: GNU time not found"))
+    (if (transcript-build repo-dir alien (list "-O2") "tests/exp_specfn_edge_test.aln" bin)
+      (->> tally
+        (run-peak-live-case cmd "specfn edge -O2" "main" marker limits)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "specfn edge GC64K" "main" marker limits))
+      (progn (print "[FAIL] specfn edge build") (cons (car tally) (fx+ (cdr tally) 1))))))
+
 ;; Checks the strict modules, a cross-target oracle transcript, and the two bounded validation runs.
 (def- run-sig-stats ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir "sig-stats-edge")) (timer (sh/find-gnu-time))
@@ -5412,7 +5480,8 @@
          (ssm (if (or all-p (equal section "ssm")) (run-ssm repo-dir alien tmp-dir geo2) geo2))
          (tsa (if (or all-p (equal section "tsa")) (run-tsa repo-dir alien tmp-dir ssm) ssm))
          (t58sig (if (or all-p (equal section "sig_stats")) (run-sig-stats repo-dir alien tmp-dir tsa) tsa))
-         (t58surv (if (or all-p (equal section "survival")) (run-survival repo-dir alien tmp-dir t58sig) t58sig))
+         (t58spec (if (or all-p (equal section "specfn")) (run-specfn repo-dir alien tmp-dir t58sig) t58sig))
+         (t58surv (if (or all-p (equal section "survival")) (run-survival repo-dir alien tmp-dir t58spec) t58spec))
          (ti (if (or all-p (equal section "interp_rbf")) (run-interp-rbf repo-dir alien tmp-dir t58surv) t58surv))
          (t58a (if (or all-p (equal section "cheb")) (run-cheb repo-dir alien tmp-dir ti) ti))
          (t58pde (if (or all-p (equal section "spectral_pde")) (run-spectral-pde repo-dir alien tmp-dir t58a) t58a))
@@ -5773,7 +5842,7 @@
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "fdtd" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "fdtd" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
