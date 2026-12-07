@@ -54,16 +54,24 @@
     ((r/Ok p) (match (n/flight-pose x y h)
                   ((r/Err _) nil) ((r/Ok q) (route-check? p q length length-tol tip-tol family))))))
 
-;; Opposite tiny headings at one position must not become a zero-length path.
+;; Opposite tiny headings at one position must not become a zero-length path, including 1-ulp off +-pi.
 (def- distinct-tiny? () -> bool
-  (match (n/flight-pose 0.0 0.0 0.0)
-    ((r/Err _) nil)
-    ((r/Ok p) (match (n/flight-pose 0.0 0.0 -5.0e-16)
-                ((r/Err _) nil)
-                ((r/Ok q)
-                 (match (n/flight-dubins-shortest p q 1.0)
-                   ((r/Err _) nil)
-                   ((r/Ok d) (match (n/flight-dubins-length d) ((r/Err _) nil) ((r/Ok l) (f64> l 1.0))))))))))
+  (and (match (n/flight-pose 0.0 0.0 0.0)
+         ((r/Err _) nil)
+         ((r/Ok p) (match (n/flight-pose 0.0 0.0 -5.0e-16)
+                     ((r/Err _) nil)
+                     ((r/Ok q)
+                      (match (n/flight-dubins-shortest p q 1.0)
+                        ((r/Err _) nil)
+                        ((r/Ok d) (match (n/flight-dubins-length d) ((r/Err _) nil) ((r/Ok l) (f64> l 1.0)))))))))
+       (match (n/flight-pose 0.0 0.0 (neighbor 3.141592653589793 -1))
+         ((r/Err _) nil)
+         ((r/Ok p) (match (n/flight-pose 0.0 0.0 -3.141592653589793)
+                     ((r/Err _) nil)
+                     ((r/Ok q)
+                      (match (n/flight-dubins-shortest p q 1.0)
+                        ((r/Err _) nil)
+                        ((r/Ok d) (match (n/flight-dubins-length d) ((r/Err _) nil) ((r/Ok l) (f64> l 1.0)))))))))))
 
 ;; Resolves subnormal squared ranges, tiny tangent angles and far-field internal tangents.
 (def- path-scale? () -> bool
@@ -72,10 +80,16 @@
        (straight? 1.0e-170 0.0 0.0 1.0e-170 1.0e-184 1.0e-184 'LSL)
        (distinct-tiny?)))
 
-;; Independent sin/cos values for one million rad: no large-angle reduction shared with the planner.
+;; Independent sin/cos values for one million rad and exact +-pi seam equivalence.
 (def- unwrapped? () -> bool
   (and (straight? 11.241025530397737 -4.199922026055515 1000000.0 12.0 5.0e-14 5.0e-14 'any)
        (straight? 11.241025530397737 4.199922026055515 -1000000.0 12.0 5.0e-14 5.0e-14 'any)
+       (match (n/flight-pose 0.0 0.0 3.141592653589793)
+         ((r/Err _) nil)
+         ((r/Ok p)
+          (match (n/flight-pose 0.0 0.0 -3.141592653589793)
+            ((r/Err _) nil)
+            ((r/Ok q) (and (route-check? p q 0.0 0.0 0.0 'LSL) (route-check? q p 0.0 0.0 0.0 'LSL))))))
        (r/err-p (n/flight-pose 0.0 0.0 10000001.0))))
 
 ;; The input Mach is itself an exact API value, including at both supported extremes.
