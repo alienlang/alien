@@ -290,7 +290,7 @@ fn da(x: DemoAtom) -> DemoAtom {
     x
 }
 
-/// Exercises all 16 standard macros from lib/macros.aln alongside Wave-T7/T9A/T18A typed forms.
+/// Exercises all 15 standard macros from lib/macros.aln alongside compiler-native newtype and typed forms.
 pub fn demo() -> Vec<DemoRow> {
     let scores: ScoreMap = HashMap::from([("alpha", 10), ("beta", 0)]);
     let a = when((3 > 2), 10, 11);
