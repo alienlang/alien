@@ -423,13 +423,16 @@
              (x (f64* (f64- 0.0 (f64-vec-ref (qp-di q) j)) (f64+ a (transpose-dot q active dy j 0 0.0)))))
         (primal-dir q active dy k (fx+ j 1) (f64-vec-set out j x)))))
 
+  ;; Accumulates lanes [j, n) of one packed constraint row against a lent dispatch, in increasing lane order.
+  (def- row-dot ((a f64-vec) (row i64) (x &f64-vec) (j i64) (n i64) (acc f64)) -> f64
+    (if (fx= j n) acc (row-dot a row x (fx+ j 1) n (f64+ acc (f64* (f64-vec-ref a (fx+ row j)) (f64-vec-ref x j))))))
+
   ;; Returns the dot product of one constraint normal with the generator vector.
-  (def- normal-dot ((q QP) (row i64) (x f64-vec) (j i64) (acc f64)) -> f64
-    (if (fx= j (qp-ng q)) acc
-      (normal-dot q row x (fx+ j 1) (f64+ acc (f64* (f64-vec-ref (qp-a q) (fx+ row j)) (f64-vec-ref x j))))))
+  (def- normal-dot ((q QP) (row i64) (x &f64-vec) (j i64) (acc f64)) -> f64
+    (row-dot (qp-a q) row x j (qp-ng q) acc))
 
   ;; Positive residual denotes a violated upper bound in the canonical Gx <= b form.
-  (def- violation ((q QP) (j i64) (x f64-vec)) -> f64
+  (def- violation ((q QP) (j i64) (x &f64-vec)) -> f64
     (let* ((n (qp-ng q)) (row (fx* (fx+ n 1) j)) (x0 (f64- (normal-dot q row x 0 0.0) (f64-vec-ref (qp-a q) (fx+ row n))))) x0))
 
   ;; Deterministic membership in the typically small active set.
@@ -485,8 +488,8 @@
   (def- remove-id ((w (list i64)) (j i64)) -> (list i64)
     (cond ((null w) nil) ((fx= (car w) j) (cdr w)) (t (cons (car w) (remove-id (cdr w) j)))))
 
-  ;; Rebuilds the active affine RHS at the objective's unconstrained minimizer.
-  (def- polish-rhs ((q QP) (w (list i64)) (base f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+  ;; Active residuals at a lent dispatch: the affine RHS at the unconstrained minimizer, or the refinement RHS.
+  (def- polish-rhs ((q QP) (w (list i64)) (base &f64-vec) (i i64) (out !f64-vec)) -> f64-vec
     (if (null w) out
       (polish-rhs q (cdr w) base (fx+ i 1) (f64-vec-set out i (violation q (car w) base)))))
 
@@ -511,25 +514,36 @@
         (if (and (fx> j 0) (f64< v cut)) (r/Err "power: OPF re-solve lost dual feasibility")
           (polish-duals (cdr w) y (fx+ i 1) cut (f64-vec-set out j (if (fx= j 0) v (num/max-f 0.0 v))))))))
 
-  ;; Each full step re-solves the active KKT system to reset primal and dual roundoff drift.
-  ;; The far unconstrained minimizer cancels to an O(1) dispatch, so one refinement step re-measures
-  ;; the active residuals at that dispatch (nearly linear costs were otherwise ~1e-10 off balance).
+  ;; Roundoff bar for active residuals: 64 eps of the largest working-set right side, at least 1 per unit.
+  (def- noise ((q QP) (w (list i64)) (s f64)) -> f64
+    (if (null w) (f64* 1.4210854715202004e-14 s)
+      (let* ((g (qp-ng q)) (b (f64-vec-ref (qp-a q) (fx+ (fx* (fx+ g 1) (car w)) g))))
+        (noise q (cdr w) (num/max-f s (num/abs b))))))
+
+  ;; Expands the polished multipliers and resumes the dual method from the polished dispatch.
+  (def- resume ((q QP) (w (list i64)) (x f64-vec) (y f64-vec) (left i64) (skip (list i64)))
+    -> (r/Result (pair f64-vec f64-vec) str)
+    (match (polish-duals w y 0 (f64* -1e-12 (num/max-f 1.0 (num/max-abs y))) (f64-vec-make (qp-nr q) 0.0))
+      ((r/Err why) (r/Err why))
+      ((r/Ok yy) (if (num/finite-vector? x) (active-loop q w x yy -1 left skip)
+                   (r/Err "power: nonfinite polished OPF dispatch")))))
+
+  ;; Each full step re-solves the active KKT system to reset primal and dual roundoff drift. A far unconstrained
+  ;; minimizer (nearly linear costs) cancels to an O(1) dispatch about 1e-10 off balance, so active residuals above
+  ;; roundoff at that dispatch take one refinement solve; otherwise the first solution stands with no second solve.
   (def- polish ((q QP) (w (list i64)) (left i64) (skip (list i64))) -> (r/Result (pair f64-vec f64-vec) str)
     (let* ((d (len w)) (g (qp-ng q)) (base (initial q 0 0.0 (f64-vec-make g 0.0)))
            (s (schur q w w w 0 d (f64-vec-make (fx* d d) 0.0))))
       (match (c/dense-solve s (polish-rhs q w base 0 (f64-vec-make d 0.0)) (qp-cap q))
         ((r/Err why) (r/Err why))
         ((r/Ok y0)
-         (let ((x0 (polish-primal q w y0 base 0 (f64-vec-make g 0.0))))
-           (match (c/dense-solve s (polish-rhs q w x0 0 (f64-vec-make d 0.0)) (qp-cap q))
-             ((r/Err why) (r/Err why))
-             ((r/Ok dy)
-              (let* ((y (f64-vec-add y0 dy)) (cut (f64* -1e-12 (num/max-f 1.0 (num/max-abs y))))
-                     (x (snap-bounds q w (polish-primal q w dy x0 0 (f64-vec-make g 0.0)))))
-                (match (polish-duals w y 0 cut (f64-vec-make (qp-nr q) 0.0))
-                  ((r/Err why) (r/Err why))
-                  ((r/Ok yy) (if (num/finite-vector? x) (active-loop q w x yy -1 left skip)
-                               (r/Err "power: nonfinite polished OPF dispatch"))))))))))))
+         (let* (((x0 !f64-vec) (polish-primal q w y0 base 0 (f64-vec-make g 0.0)))
+                (r (polish-rhs q w x0 0 (f64-vec-make d 0.0))))
+           (if (not (f64> (num/max-abs r) (noise q w 1.0))) (resume q w (snap-bounds q w x0) y0 left skip)
+             (match (c/dense-solve s r (qp-cap q))
+               ((r/Err why) (r/Err why))
+               ((r/Ok dy) (resume q w (snap-bounds q w (polish-primal q w dy x0 0 (f64-vec-make g 0.0)))
+                            (f64-vec-add y0 dy) left skip)))))))))
 
   ;; Takes a dual step; a full-rank or dependent working set has no primal direction.
   ;; Dropping a row can release a settled dependent row, so a partial step clears the skip list.
@@ -574,10 +588,16 @@
       (let ((v (f64* (f64- 0.0 (f64-vec-ref (qp-di q) i)) (f64+ lambda (linear-lane q i)))))
         (initial q (fx+ i 1) lambda (f64-vec-set out i v)))))
 
-  ;; Starts the active-set method with all inequality multipliers zero, from the refined balance-only minimizer.
+  ;; Starts the active-set method with all inequality multipliers zero from the balance-only minimizer, refined
+  ;; once in closed form (dy = r / sum H^-1) when its balance residual exceeds the polish roundoff bar.
   (def- optimize ((q QP) (demand f64)) -> (r/Result (pair f64-vec f64-vec) str)
-    (let ((lambda (f64/ (f64- 0.0 (f64+ demand (linear-cost q 0 0.0))) (sum-from (qp-di q) 0 0.0))))
-      (if (num/finite? lambda) (polish q (list 0) (qp-steps q) nil)
+    (let* ((sd (sum-from (qp-di q) 0 0.0)) (lambda (f64/ (f64- 0.0 (f64+ demand (linear-cost q 0 0.0))) sd))
+           (x0 (initial q 0 lambda (f64-vec-make (qp-ng q) 0.0))) (r (violation q 0 x0))
+           (fix (f64> (num/abs r) (noise q (list 0) 1.0))) (dy (if fix (f64/ r sd) 0.0))
+           (x (if fix (polish-primal q (list 0) (f64-vec-make 1 dy) x0 0 (f64-vec-make (qp-ng q) 0.0)) x0)))
+      (if (and (num/finite? lambda) (num/finite-vector? x))
+        (active-loop q (list 0) x (f64-vec-set (f64-vec-make (qp-nr q) 0.0) 0 (if fix (f64+ lambda dy) lambda)) -1
+          (qp-steps q) nil)
         (r/Err "power: nonfinite unconstrained dispatch"))))
 
   ;; One branch's flow with the affine base case and all generator shift factors.
