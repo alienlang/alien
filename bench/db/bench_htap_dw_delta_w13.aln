@@ -12,6 +12,7 @@
 (import db.types :as dt)
 (import db.store :as st)
 (import db.dw_htap_delta :as hd)
+(import db.dw_dist_htap :as dht)
 (import dw.schema :as s)
 (import dw.column :as c)
 (import dw.db_bridge :as dwb)
@@ -216,8 +217,126 @@
          ",\"compact_median_ns\":" (str med)
          ",\"verified_checksum\":" (str (agg-checksum ref-rows 0)) "}")))
 
-;; Execute the full 100k-row HTAP DwDeltaTable benchmark, write JSON results, and print summary.
-(def main () -> i64 (!fs !io)
+;; Build S initial shard DbSnaps with rows-per-shard rows each inside [sid*stride, (sid+1)*stride - 1].
+(def- build-dist-snaps ((sid i64) (num-shards i64) (stride i64) (rows-per-shard i64)
+                        (sc dt/TableSchema) (acc (map i64 st/DbSnap))) -> (map i64 st/DbSnap)
+  (if (fx>= sid num-shards)
+    acc
+    (let* ((empty (db-ok (st/db-create-table (st/db-empty-snap (cat "w14-bsh-000000" (str sid) "!")) sc)))
+           (pk-base (fx* sid stride))
+           (rows (fill-shard-facts 0 rows-per-shard pk-base (vec-make rows-per-shard (make-fact 0 0))))
+           (snap (db-ok (st/db-snap-bulk-put-rows empty 1 rows))))
+      (build-dist-snaps (fx+ sid 1) num-shards stride rows-per-shard sc (put acc sid snap)))))
+
+;; Populate n deterministic fact rows starting at pk-base into an affine vector.
+(def- fill-shard-facts ((i i64) (n i64) (pk-base i64) (out (!vec dt/DbRow))) -> (vec dt/DbRow)
+  (if (fx>= i n) out (fill-shard-facts (fx+ i 1) n pk-base (put out i (make-fact (fx+ pk-base i) 0)))))
+
+;; Generate ops-per-shard mixed mutations (1/3 delete, 1/3 upsert, 1/3 insert) inside shard sid's range.
+(def- gen-shard-ops ((sid i64) (stride i64) (i i64) (n i64) (delta i64) (acc (list st/TxnOp)))
+    -> (list st/TxnOp)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((base (fx* sid stride))
+           (pk (fx+ base (fx+ 500 i)))
+           (ins-pk (fx+ base (fx+ 60000 i)))
+           (mode (fxmod i 3)))
+      (cond
+        ((fx= mode 0) (gen-shard-ops sid stride (fx+ i 1) n delta (cons (st/TxnDel 1 pk) acc)))
+        ((fx= mode 1)
+         (gen-shard-ops sid stride (fx+ i 1) n delta (cons (st/TxnPut 1 pk (make-fact pk delta)) acc)))
+        (t
+         (gen-shard-ops sid stride (fx+ i 1) n delta
+                        (cons (st/TxnPut 1 ins-pk (make-fact ins-pk delta)) acc)))))))
+
+;; Pre-generate scrambled out-of-order (shard-id . ops) batches for all S shards outside timed loops.
+(def- build-scrambled-batches ((step i64) (num-shards i64) (stride i64) (ops-per-shard i64)
+                               (acc (list (pair i64 (list st/TxnOp)))))
+    -> (list (pair i64 (list st/TxnOp)))
+  (if (fx>= step num-shards)
+    (reverse acc)
+    (let* ((sid (fxmod (fx+ (fx- num-shards 1) (fx* step 3)) num-shards))
+           (ops (gen-shard-ops sid stride 0 ops-per-shard (fx+ 900 sid) nil)))
+      (build-scrambled-batches (fx+ step 1) num-shards stride ops-per-shard (cons (cons sid ops) acc)))))
+
+;; Apply pre-generated out-of-order shard batches into a DistHtapCollector.
+(def- apply-dist-batches ((col dht/DistHtapCollector) (batches (list (pair i64 (list st/TxnOp)))) (lsn i64))
+    -> dht/DistHtapCollector
+  (if (null batches)
+    col
+    (let* ((b (car batches))
+           (col2 (dw-ok (dht/dist-htap-apply-shard-batch col (car b) lsn (cdr b)))))
+      (apply-dist-batches col2 (cdr batches) lsn))))
+
+;; Accumulator for 5-run multi-shard timing samples.
+(struct DistSamples
+  (ingest-ns (list i64))
+  (query-ns (list i64))
+  (e2e-ns (list i64))
+  (checksum i64))
+
+;; Collect `left` timing samples for multi-shard CDC ingest + live GROUP BY query.
+(def- run-dist-samples ((head dht/DistHtapCollector) (batches (list (pair i64 (list st/TxnOp))))
+                        (left i64) (acc DistSamples)) -> DistSamples !io
+  (if (fx<= left 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (c1 (apply-dist-batches head batches 10))
+           (t1 (sys-time-ns))
+           (rows (query-table (dht/dist-htap-query-snapshot c1)))
+           (t2 (sys-time-ns))
+           (ing-d (fx- t1 t0))
+           (qry-d (fx- t2 t1))
+           (e2e-d (fx- t2 t0)))
+      (run-dist-samples head batches (fx- left 1)
+                        (make-distsamples (insert-sorted ing-d (distsamples-ingest-ns acc) nil)
+                                          (insert-sorted qry-d (distsamples-query-ns acc) nil)
+                                          (insert-sorted e2e-d (distsamples-e2e-ns acc) nil)
+                                          (agg-checksum rows 0))))))
+
+;; Benchmark S-shard out-of-order CDC -> unified DwDeltaTable ingest + live GROUP BY latency.
+(def- bench-multi-shard ((num-shards i64) (total-base-rows i64) (ops-per-shard i64) (sc dt/TableSchema))
+    -> str !io
+  (let* ((stride 100000)
+         (rows-per-shard (fx/ total-base-rows num-shards))
+         (ranges (dw-ok (dht/dist-htap-uniform-ranges num-shards 0 stride)))
+         (snaps (build-dist-snaps 0 num-shards stride rows-per-shard sc (map)))
+         (t0 (sys-time-ns))
+         (head (dw-ok (dht/dist-htap-open ranges snaps sc 32)))
+         (open-ns (fx- (sys-time-ns) t0))
+         (batches (build-scrambled-batches 0 num-shards stride ops-per-shard nil))
+         ;; Warmup + full union-rebuild analytical parity check outside timed loop.
+         (warm-c (apply-dist-batches head batches 10))
+         (sql "(query :from facts :group (region) :select (region (count *) (sum amount)) :order ((asc region)))")
+         (_par (if (dw-ok (dht/dist-htap-verify-parity warm-c sql)) t
+                 (error "MULTI-SHARD PARITY FAILURE")))
+         (st (run-dist-samples head batches 5 (make-distsamples nil nil nil 0)))
+         (ing-m (nth 2 (distsamples-ingest-ns st)))
+         (qry-m (nth 2 (distsamples-query-ns st)))
+         (e2e-m (nth 2 (distsamples-e2e-ns st))))
+    (cat "{\"shards\":" (str num-shards)
+         ",\"base_rows\":" (str total-base-rows)
+         ",\"ops_per_shard\":" (str ops-per-shard)
+         ",\"total_mutations\":" (str (fx* num-shards ops-per-shard))
+         ",\"open_ns\":" (str open-ns)
+         ",\"ingest_median_ns\":" (str ing-m)
+         ",\"ingest_per_shard_ns\":" (str (fx/ ing-m num-shards))
+         ",\"query_median_ns\":" (str qry-m)
+         ",\"e2e_median_ns\":" (str e2e-m)
+         ",\"verified_checksum\":" (str (distsamples-checksum st)) "}")))
+
+;; Strip any existing trailing "wave_14_4" key or closing brace from the preserved W13 JSON prefix.
+(def- strip-w14-tail ((s str)) -> str
+  (let ((idx (string-find s ",\"wave_14_4\":" 0)))
+    (if (fx>= idx 0)
+      (sub s 0 idx)
+      (let ((rbrace (string-find s "}\n" 0)))
+        (if (fx>= rbrace 0)
+          (sub s 0 rbrace)
+          (sub s 0 (fx- (len s) 1)))))))
+
+;; Execute the post-c89d367 single-shard + 4-shard/8-shard HTAP benchmark, preserving the W13 JSON section.
+(def main () -> i64 (!fs !fs-ro !io)
   (let* ((n 100000)
          (sc (facts-schema))
          (empty (db-ok (st/db-create-table (st/db-empty-snap "w13-bench-00001!") sc)))
@@ -230,11 +349,17 @@
          (b1000 (bench-one-batch base head sc 1000))
          (b5000 (bench-one-batch base head sc 5000))
          (cmp (bench-compact base sc))
-         (json (cat "{\"benchmark\":\"w13_htap_dw_delta\",\"base_rows\":" (str n)
-                    ",\"columns\":[\"id:i64\",\"region:DwStrDict\",\"category:DwStrDict\",\"amount:i64\"]"
-                    ",\"samples_per_case\":5,\"open_100k_ns\":" (str open-ns)
-                    ",\"batches\":[" b100 "," b1000 "," b5000 "]"
-                    ",\"compaction_10_stripes\":" cmp "}\n")))
+         (ms4 (bench-multi-shard 4 50000 25 sc))
+         (ms8 (bench-multi-shard 8 50000 12 sc))
+         (ms4-100k (bench-multi-shard 4 100000 25 sc))
+         (ms8-100k (bench-multi-shard 8 100000 12 sc))
+         (w14 (cat "{\"post_c89d367_single_shard\":{\"base_rows\":" (str n)
+                   ",\"open_100k_ns\":" (str open-ns)
+                   ",\"batches\":[" b100 "," b1000 "," b5000 "]"
+                   ",\"compaction_10_stripes\":" cmp "}"
+                   ",\"multi_shard_cdc\":[" ms4 "," ms8 "," ms4-100k "," ms8-100k "]}"))
+         (orig (read-file "bench/db/results_htap_dw_delta_w13.json"))
+         (json (cat (strip-w14-tail orig) ",\"wave_14_4\":" w14 "}\n")))
     (write-file "bench/db/results_htap_dw_delta_w13.json" json)
-    (print json)
+    (print (cat w14 "\n"))
     0))
