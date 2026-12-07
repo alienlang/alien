@@ -3,7 +3,7 @@
 ;;; lowering of every AIR v.* op and Auto-Vectorizer v4 (min/max tree maps: f32/f64/i32 clamps, i32 scalar-broadcast
 ;;; and elementwise min/max; the exact 4-wide i32 dot product), checked -O1 == -O2 bit-exact on x86-64, AArch64
 ;;; (qemu-aarch64), wasm32-wasi and wasm32-unknown-unknown (Node and Bun), with SIMD128 opcode inspection of the
-;;; emitted Wasm and -O1 vs -O2 wall-time speedups on every target.
+;;; emitted Wasm, conditional-store map parity (stays scalar) and -O1 vs -O2 wall-time speedups on every target.
 ;;; Usage: [ALIEN=...] [COMPILER=...] [EVAL=...] [IRV=...] ./tests/compiler/p11_autovec_v4_wasm_simd_test.aln [work-dir]
 
 (import exp.sh :as sh)
@@ -151,6 +151,83 @@
     "  (print (sweep-f sa fa ks 0 \"\")) (print (sweep-f sa fa ks 1 \"\")) (print (sweep-f sa fa ks 3 \"\"))\n"
     "  (print (sweep-i ia ib ks 0 \"\")) (print (sweep-i ia ib ks 1 \"\")) (print (sweep-i ia ib ks 3 \"\"))\n"
     "  (print (edge-f)) (print (edge-i)))\n"))
+
+;; Conditional-store corpus (review rp11c1): a map whose store runs only under an in-loop condition must stay scalar,
+;; so lanes the condition skips keep their old `dst` values (`-O1 == -O2` on every target, swept over trip counts).
+(def- corpus-cond () -> str
+  (cat
+    "(def cond-clamp-f64-join ((dst !f64-vec) (a f64-vec) (lo f64) (hi f64) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) dst\n"
+    "    (let* ((x (f64-vec-ref a i)) (m (if (f64> x lo) x lo)) (c (if (f64< m hi) m hi)))\n"
+    "      (cond-clamp-f64-join (if (f64> x 0.0) (f64-vec-set dst i c) dst) a lo hi (fx+ i 1) n))))\n"
+    "(def cond-clamp-f32-join ((dst !f32-vec) (a f32-vec) (lo f64) (hi f64) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) dst\n"
+    "    (let* ((x (f32-vec-ref a i)) (m (if (f64> x lo) x lo)) (c (if (f64< m hi) m hi)))\n"
+    "      (cond-clamp-f32-join (if (f64> x 0.0) (f32-vec-set dst i c) dst) a lo hi (fx+ i 1) n))))\n"
+    "(def cond-add-f64 ((dst !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) dst\n"
+    "    (let ((x (f64-vec-ref a i)))\n"
+    "      (cond-add-f64 (if (f64> x 0.0) (f64-vec-set dst i (f64+ x (f64-vec-ref b i))) dst) a b (fx+ i 1) n))))\n"
+    "(def- cf64-l ((v f64-vec) (i i64) (acc (list any))) -> (list any)\n"
+    "  (if (fx< i (f64-vec-len v)) (cf64-l v (fx+ i 1) (cons (f64->bits (f64-vec-ref v i)) acc)) (reverse acc)))\n"
+    "(def- cf32-l ((v f32-vec) (i i64) (acc (list any))) -> (list any)\n"
+    "  (if (fx< i (f32-vec-len v)) (cf32-l v (fx+ i 1) (cons (f64->bits (f32-vec-ref v i)) acc)) (reverse acc)))\n"
+    "(def- cfill ((v !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n) (cfill (f64-vec-set v i (f64* (f64 (fx- (fxand (fx* i 7) 15) 7)) 0.75)) (fx+ i 1) n) v))\n"
+    "(def- cfill32 ((v !f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx< i n) (cfill32 (f32-vec-set v i (f64* (f64 (fx- (fxand (fx* i 5) 15) 8)) 0.5)) (fx+ i 1) n) v))\n"
+    "(def- csweep ((a f64-vec) (s f32-vec) (b f64-vec) (ks (list i64)) (i0 i64)) -> i64 !io\n"
+    "  (if (null ks) 0\n"
+    "    (let ((n (car ks)))\n"
+    "      (print (list n i0 (cf64-l (cond-clamp-f64-join (f64-vec-make 70 99.0) a 0.0 3.0 i0 n) 0 nil)))\n"
+    "      (print (list n i0 (cf32-l (cond-clamp-f32-join (f32-vec-make 70 99.0) s 0.0 3.0 i0 n) 0 nil)))\n"
+    "      (print (list n i0 (cf64-l (cond-add-f64 (f64-vec-make 70 99.0) a b i0 n) 0 nil)))\n"
+    "      (csweep a s b (cdr ks) i0))))\n"
+    "(let* ((t0 (f64-vec-set (f64-vec-set (f64-vec-make 70 99.0) 0 -5.0) 1 5.0))\n"
+    "       (r0 (cond-clamp-f64-join (f64-vec-make 70 99.0) t0 0.0 3.0 0 2))\n"
+    "       (a (cfill (f64-vec-make 70 0.0) 0 70)) (s (cfill32 (f32-vec-make 70 0.0) 0 70))\n"
+    "       (b (cfill (f64-vec-make 70 0.0) 3 70)) (ks (list 0 1 2 3 4 5 7 8 9 16 17 63 64 65 70)))\n"
+    "  (print (list 'trigger (f64-vec-ref r0 0) (f64-vec-ref r0 1)))\n"
+    "  (csweep a s b ks 0) (csweep a s b ks 1))\n"))
+
+;; Conditional-store parity: x86-64 -O1 baseline (with the exact review trigger value), then x86-64 -O2, AArch64
+;; -O1/-O2 (qemu-aarch64) and wasm32-wasi -O1/-O2 (node), each against that baseline.
+(def- check-cond ((alien str) (work str) (js str)) -> i64 (!io !exec !fs)
+  (let* ((src (join-path work "cond.aln"))
+         (_w (write-file src (corpus-cond)))
+         (r1 (build-and-run alien src (join-path work "cond_o1") (list "-O1" "--out-elf") nil))
+         (base (cdr r1))
+         (f0 (report (and (car r1) (fx>= (string-find base "(trigger 99.0 3.0)" 0) 0))
+               "cond-store x86-64 -O1 baseline keeps dst[0] = 99.0"))
+         (air-f (join-path work "cond_o2.air"))
+         (ea (sh/exec-cmd (list alien "--file" src "-O2" "--emit-air-l" "--out" air-f) ""))
+         (fs (if (fx= (vec-ref ea 0) 0) (check-scalar (read-file air-f) (list "cond-clamp-f64-join" "cond-clamp-f32-join" "cond-add-f64") 0)
+               (report nil (cat "cond-store --emit-air-l: " (vec-ref ea 2)))))
+         (f1 (cmp-run "cond-store x86-64 -O2 == -O1"
+               (build-and-run alien src (join-path work "cond_o2") (list "-O2" "--out-elf") nil) base))
+         (qemu (sh/find-qemu-aarch64))
+         (node (sh/which "node"))
+         (fa (if (null qemu)
+               (progn (print "[SKIP] cond-store aarch64 parity: qemu-aarch64 not found") 0)
+               (fx+ (cmp-run "cond-store aarch64 -O1 == x86-64 -O1"
+                      (build-and-run alien src (join-path work "cond_a64_o1") (out-flags "aarch64-linux" "-O1") (list qemu)) base)
+                    (cmp-run "cond-store aarch64 -O2 == x86-64 -O1"
+                      (build-and-run alien src (join-path work "cond_a64_o2") (out-flags "aarch64-linux" "-O2") (list qemu)) base))))
+         (fw (if (null node)
+               (progn (print "[SKIP] cond-store wasm32 parity: node not found") 0)
+               (fx+ (cmp-run "cond-store wasm32-wasi -O1 == x86-64 -O1"
+                      (build-and-run alien src (join-path work "cond_o1.wasm") (out-flags "wasm32-wasi" "-O1") (list node js "wasi")) base)
+                    (cmp-run "cond-store wasm32-wasi -O2 == x86-64 -O1"
+                      (build-and-run alien src (join-path work "cond_o2.wasm") (out-flags "wasm32-wasi" "-O2") (list node js "wasi")) base)))))
+    (fx+ f0 (fx+ fs (fx+ f1 (fx+ fa fw))))))
+
+;; Checks that each named function exists in the -O2 AIR-L dump with no `v.*` op (its conditional store stays scalar).
+(def- check-scalar ((air str) (names (list str)) (fails i64)) -> i64 !io
+  (if (null names)
+    fails
+    (let* ((body (extract-fn air (car names)))
+           (ok (and (fx> (len body) 0) (fx< (string-find body "(v." 0) 0))))
+      (check-scalar air (cdr names) (fx+ fails (report ok (cat "ir: " (cat (car names) " stays scalar (no v.* op)"))))))))
 
 ;; Extracts the AIR-L text of function `name` from `--emit-air-l` output.
 (def- extract-fn ((air str) (name str)) -> str
@@ -629,8 +706,9 @@
          (f-fx (check-simd-fixture comp work js))
          (f-tr (check-traps alien work (trap-sources) 0 0))
          (f-tw (check-traps-wasm alien work js 0 (len (trap-sources)) 0))
+         (f-cs (check-cond alien work js))
          (f-bn (run-bench alien work js))
-         (tot (fx+ f-ir (fx+ f-o1 (fx+ f-x64 (fx+ f-xt (fx+ f-op (fx+ f-fx (fx+ f-tr (fx+ f-tw f-bn))))))))))
+         (tot (fx+ f-ir (fx+ f-o1 (fx+ f-x64 (fx+ f-xt (fx+ f-op (fx+ f-fx (fx+ f-tr (fx+ f-tw (fx+ f-cs f-bn)))))))))))
     (print (if (fx= tot 0) "p11_autovec_v4_wasm_simd_test: PASS"
              (cat "p11_autovec_v4_wasm_simd_test: FAIL (" (cat (str tot) " check(s))"))))
     (if (fx= tot 0) 0 1)))

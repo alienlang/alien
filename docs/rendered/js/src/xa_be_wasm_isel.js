@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 206 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 210 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3266,7 +3266,7 @@ function xaBeWasmUnsupInsts(insts, i, n, mc) {
     const ins = xaAirVInstAt(insts, i);
     const op = al_str(xaAirInstOp(ins));
     const args = xaAirInstArgs(ins);
-    const m = ((!al_truthy(xaBeWasmOpSupportedP(op))) ? ("AIR-L op " + op) : (((al_equal(op, "v.load") || al_equal(op, "v.store")) && al_truthy(xaBeWasmVWideP(args))) ? (op + " of a vector that is not 128 bits wide") : ((al_equal(op, "l.fence") && al_truthy(xaAirVIoFenceOrd(args, xaAirInstAttrs(ins)))) ? "native hardware I/O fence" : (al_equal(op, "call.ext.raw") ? ("native-only call.ext.raw " + al_str(xaAirVOpArg1(head(args)))) : (al_equal(op, "call.ext") ? (() => {
+    const m = ((!al_truthy(xaBeWasmOpSupportedP(op))) ? ("AIR-L op " + op) : ((al_truthy(xaBeWasmVopP(op)) && al_truthy(xaBeWasmVWideP(op, args, xaAirInstDsts(ins)))) ? (op + " of a vector that is not 128 bits wide") : ((al_equal(op, "l.fence") && al_truthy(xaAirVIoFenceOrd(args, xaAirInstAttrs(ins)))) ? "native hardware I/O fence" : (al_equal(op, "call.ext.raw") ? ("native-only call.ext.raw " + al_str(xaAirVOpArg1(head(args)))) : (al_equal(op, "call.ext") ? (() => {
       const s = al_str(xaAirVOpArg1(head(args)));
       const imp = ((mc.get("imports") ?? null).get(s) ?? null);
       if (((imp === null) ||
@@ -4344,22 +4344,46 @@ function xaBeWasmSimdOpP(op) {
   );
 }
 
+/** Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them). */
+function xaBeWasmVopP(op) {
+  return (stringp(op) && (al_bool((al_len(op) > 2n)) && al_equal(al_sub(op, 0n, 2n), "v.")));
+}
+
+/** Whether vector type ty is a 16-byte (vec T N), the only width SIMD128 holds in one v128. */
+function xaBeWasmV128TyP(ty) {
+  return (pairp(ty) && (al_eq(head(ty), sym("vec")) && al_bool((nth(3n, xaBeA64VecInfo(ty)) === 16n))));
+}
+
+/** Whether any vector type among the dsts types is not 16 bytes wide. */
+function xaBeWasmVWideDstsP(dsts) {
+  if ((dsts === null)) {
+    return null;
+  } else if (al_truthy(xaBeWasmVWideTyP(xaAirVDstType(head(dsts))))) {
+    return true;
+  } else {
+    return xaBeWasmVWideDstsP(tail(dsts));
+  }
+}
+
+/** Whether ty is a (vec T N) type that is not 16 bytes wide (scalar types are never wide). */
+function xaBeWasmVWideTyP(ty) {
+  return (pairp(ty) && (al_eq(head(ty), sym("vec")) && al_bool((!al_truthy(xaBeWasmV128TyP(ty))))));
+}
+
 /**
- * Whether a v.load / v.store names a vector type (its leading imm-type) other than 16 bytes, which SIMD128 cannot
- * access in one v128 load or store.
+ * Whether v.* op names a vector type SIMD128 cannot hold: a v.load / v.store whose leading imm-type is not a 16-byte
+ * vector, any other v.* op whose leading imm-type or result is a vector of another width (every vector operand is
+ * some v.* op's result, so checking all of them covers every operand too).
  */
-function xaBeWasmVWideP(args) {
-  return (
-    pairp(args)
-      ? (
-        al_eq(xaAirVOpTag(head(args)), sym("imm-type"))
-          ? (() => {
-            const ty = xaAirVOpArg1(head(args));
-            return al_bool((!(pairp(ty) && al_eq(head(ty), sym("vec")) && (nth(3n, xaBeA64VecInfo(ty)) === 16n))));
-          })()
-          : null
-      )
-      : null
-  );
+function xaBeWasmVWideP(op, args, dsts) {
+  const a0 = (pairp(args) ? head(args) : null);
+  const ty = (al_eq(xaAirVOpTag(a0), sym("imm-type")) ? xaAirVOpArg1(a0) : null);
+  if ((al_equal(op, "v.load") || al_equal(op, "v.store"))) {
+    return al_bool((!al_truthy(xaBeWasmV128TyP(ty))));
+  } else if (al_truthy(xaBeWasmVWideTyP(ty))) {
+    return true;
+  } else {
+    return xaBeWasmVWideDstsP(dsts);
+  }
 }
 
