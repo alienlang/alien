@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 60" width="320" height="60" role="img" aria-label="AlienDW: Columnar Lakehouse and GPU OLAP">
+  <defs>
+    <linearGradient id="alien-dw-mini-dark-g0" x1="64" y1="24" x2="64" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5eead4"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <linearGradient id="alien-dw-mini-dark-g1" x1="64" y1="50" x2="64" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#99f6e4"/>
+      <stop offset="100%" stop-color="#14b8a6"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="318" height="58" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="8" y="8" width="44" height="44" rx="10" fill="#0d2626" stroke="#115e59" stroke-width="1"/>
+  <g transform="translate(11.5, 11.5) scale(0.289)">
+    <path d="M 22 108 L 22 56 Q 22 52 25 50 L 57 25" fill="none" stroke="url(#alien-dw-mini-dark-g0)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 106 108 L 106 56 Q 106 52 103 50 L 71 25" fill="none" stroke="url(#alien-dw-mini-dark-g0)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 40 100 L 40 72" fill="none" stroke="url(#alien-dw-mini-dark-g1)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 56 100 L 56 58" fill="none" stroke="#14b8a6" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 72 100 L 72 66" fill="none" stroke="#5eead4" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 88 100 L 88 52" fill="none" stroke="url(#alien-dw-mini-dark-g1)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 34 109 L 94 109" fill="none" stroke="#14b8a6" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="61" y="27.5" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="16.5" font-weight="800" letter-spacing="0.9" fill="#f0f6fc">ALIENDW</text>
+  <text x="61" y="45.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#94a3b8">Columnar Lakehouse &amp; GPU OLAP</text>
+  <path d="M 295 30 L 306 30 M 301.5 25.5 L 306 30 L 301.5 34.5" fill="none" stroke="#2dd4bf" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
