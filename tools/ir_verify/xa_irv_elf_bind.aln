@@ -93,6 +93,64 @@
   (or (null tables)
       (and (xav-elf-operands-p (car tables)) (xav-elf-table-names-p (cdr tables)))))
 
+;; Push a block's successors onto the reachability worklist, newest first.
+(def- xav-elf-push-blks ((xs list) (wl list)) -> list
+  (if (null xs) wl (xav-elf-push-blks (cdr xs) (cons (car xs) wl))))
+
+;; Mark the blocks the entry reaches through the MIR verifier's own CFG (`cx` is
+;; `(vec imap bmap nb l2b llist fn-name has-jtbl jtbl-map)`), so verified jump-table arms count as reached.
+(def- xav-elf-reach ((wl list) (cx (vec any)) (seen xai-int-set)) -> xai-int-set
+  (if (null wl)
+    seen
+    (let ((b (car wl)))
+      (if (or (fx< b 0) (fx>= b (at cx 2)) (has seen b))
+        (xav-elf-reach (cdr wl) cx seen)
+        (bind (succs _j _e _d)
+          (xav-amir-block-succs b (at cx 2) (at cx 1) (at cx 0) (at cx 4) (at cx 3) (at cx 5) (at cx 6) (at cx 7))
+          (xav-elf-reach (xav-elf-push-blks succs (cdr wl)) cx (put seen b t)))))))
+
+;; Index of the first instruction of block `[s, e)` that emits bytes; a bare label emits none.
+(def- xav-elf-blk-code ((imap xai-inst-vec) (s i64) (e i64)) -> i64
+  (cond
+    ((fx>= s e) -1)
+    ((fx= (car (at imap s)) 0) (xav-elf-blk-code imap (fx+ s 1) e))
+    (t s)))
+
+;; Report the first unreached block that emits bytes. The dataflow pass visits reachable blocks only, so such
+;; bytes (an unguarded indirect jump, an absolute store, a thread-context write) would enter the bound image
+;; with no check beyond opcode and label bounds.
+(def- xav-elf-dead-err ((b i64) (nb i64) (bmap xai-blk-vec) (imap xai-inst-vec) (seen xai-int-set) (fname str)) -> str
+  (cond
+    ((fx>= b nb) "")
+    ((has seen b) (xav-elf-dead-err (fx+ b 1) nb bmap imap seen fname))
+    (t
+     (let ((i (xav-elf-blk-code imap (car (at bmap b)) (cdr (at bmap b)))))
+       (if (fx< i 0)
+         (xav-elf-dead-err (fx+ b 1) nb bmap imap seen fname)
+         (cat fname "@" (str i) ": unreachable instruction in the closed packed profile"
+              " (no dataflow check verifies its bytes)"))))))
+
+;; Resolve a function's jump-table manifest to target blocks exactly as the dispatch verifier does.
+(def- xav-elf-jmap (jtbls (l2b xai-str-int-map) (fname str)) -> xai-jtbl-map
+  (bind (ok _err jm _cl) (xav-amir-build-jtbl-map jtbls l2b fname (map) (map)) (if ok jm (map))))
+
+;; Build one function's CFG and report its first unreachable instruction, or "" when every block is reached.
+(def- xav-elf-fn-dead-err (fe) -> str
+  (let* ((fname (str (nth 0 fe)))
+         (idx (xav-index-fn (nth 4 fe)))
+         (l2b (nth 4 idx))
+         (has-j (fx= (xav-list-len fe) 6))
+         (jmap (if has-j (xav-elf-jmap (nth 5 fe) l2b fname) (map)))
+         (cx (vec (nth 1 idx) (nth 2 idx) (nth 3 idx) l2b (nth 5 idx) fname has-j jmap)))
+    (xav-elf-dead-err 0 (nth 3 idx) (nth 2 idx) (nth 1 idx) (xav-elf-reach (list 0) cx (map)) fname)))
+
+;; Every emitted byte must belong to verified code, so one unreachable instruction rejects the whole image.
+(def- xav-elf-dead-code-err ((fns list)) -> str
+  (if (not (pairp fns))
+    ""
+    (let ((e (xav-elf-fn-dead-err (car fns))))
+      (if (equal e "") (xav-elf-dead-code-err (cdr fns)) e))))
+
 ;; Commit to the complete function list and every table; legacy entries lack a binding manifest.
 (def- xav-elf-plan ((fns list) (code-rev list) (data-rev list)) -> (values bool list list)
   (if (null fns)
@@ -121,14 +179,17 @@
      "ELF binding requires a nonempty x86-64 MIR dump")
     (t
      (bind (ok msg _af _mf _mi) (xav-verify-air-form-rt form (xav-make-rt-tables-opts t))
-       (if (not ok)
-         msg
-         (bind (planned code data) (xav-elf-plan (nth 4 form) (list '(0 "_start")) nil)
-           (if (not planned)
-             "MIR is not in the closed packed ELF profile"
-             (let ((out (xav-path-join td "elf-bind-expected")))
-               (bind (encoded why) (xav-elf-encode comp td code data out)
-                 (if encoded (xav-elf-bind-bytes elf (read-file out)) why))))))))))
+       (let ((dead (if ok (xav-elf-dead-code-err (nth 4 form)) "")))
+         (cond
+           ((not ok) msg)
+           ((not (equal dead "")) dead)
+           (t
+            (bind (planned code data) (xav-elf-plan (nth 4 form) (list '(0 "_start")) nil)
+              (if (not planned)
+                "MIR is not in the closed packed ELF profile"
+                (let ((out (xav-path-join td "elf-bind-expected")))
+                  (bind (encoded why) (xav-elf-encode comp td code data out)
+                    (if encoded (xav-elf-bind-bytes elf (read-file out)) why))))))))))))
 
 ;; Parse a single dump snapshot and bind it to a single candidate snapshot; I/O or reader errors reject.
 (def xav-elf-bind-files ((elf-path str) (mir-path str) (comp str) (td str)) -> str (!fs !exec !try)
