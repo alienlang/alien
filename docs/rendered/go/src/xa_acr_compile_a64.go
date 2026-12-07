@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 68 fns, 0 structs | 12 effectful]
+// [Alien pure view (go) | 69 fns, 0 structs | 13 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -961,6 +961,8 @@ func xaAcrA64CfgResolve(rawVec any, i any, nb any, lblMap any, jtblMap any, fnNa
 					} else {
 						return alCons(ts, nil)
 					}
+				} else if (!(jtblMap == nil)) {
+					panic(xaCat4("acr-cfg-a64: jump table ", alStr(targ), " missing from .data metadata in ", fnName))
 				} else {
 					t1 := xaAcrA64ScanLocalJtbl(rawVec, alWrap((i + 1)), nb, nil)
 					ts := func() any { if (t1 == nil) { return xaAcrA64AllJtblTargets(rawVec, 0, nb, nil) }; return t1 }()
@@ -1571,6 +1573,25 @@ func xaAcrA64StExpectCfgErr(label any, fnName any, ir any) any {
 	}
 }
 
+// Like xa-acr-a64-st-expect-cfg-err, verifying with the exact jump-table map jm and requiring an acr-cfg-a64 reject
+// whose message contains needle.
+// local
+// !caps: !try
+func xaAcrA64StExpectCfgErrJt(label any, fnName any, ir any, jm any, needle any) any {
+	r := xaTry(
+		func() any {
+			return xaAcrVerifyPostRaCfgA64Opts(fnName, ir, jm)
+		},
+	)
+	if (alEq(alAt(r, 0), alSym("err")) &&
+		alTruthy(xaAcrA64StartsWithP(alAt(r, 1), "acr-cfg-a64:")) &&
+		(stringFind(alAt(r, 1), needle, 0) >= 0)) {
+		return true
+	} else {
+		panic(alCat("acr-a64-selftest: expected CFG reject containing \"", needle, "\" for ", label, ": ", formatSexp(r)))
+	}
+}
+
 // Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
 // local
 func xaAcrA64LowerAndVerifyOpt(man any, optData any, optRforms any, mergedSigs any, td any) any {
@@ -2025,6 +2046,32 @@ func xaAcrA64StCfgCases() any {
 			[]any{alSym("lbl"), 90000002},
 			[]any{alSym("b"), "other_fn"},
 		},
+	)
+	m5Ir := []any{
+		[]any{alSym("lbl"), "f_jt_missing"},
+		[]any{alSym("bl"), "rt_acr_poll"},
+		[]any{alSym("lbl"), ".Ldisp"},
+		[]any{alSym("adr-lbl"), 16, "xjtbl_9"},
+		[]any{alSym("ldr-rx"), 16, 16, 0, 1},
+		[]any{alSym("br"), 16},
+		[]any{alSym("lbl"), "xjta_1"},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), "xjtb_2"},
+		[]any{alSym("b"), ".Ldisp"},
+	}
+	_m5 := xaAcrA64StExpectCfgErrJt(
+		"jtbl-missing-table",
+		"f_jt_missing",
+		m5Ir,
+		xaSbPut("xjtbl_1", []any{"xjtb_2"}, map[any]any{}),
+		"missing from .data metadata",
+	)
+	_m5e := xaAcrA64StExpectCfgErrJt(
+		"jtbl-missing-table-empty-map",
+		"f_jt_missing",
+		m5Ir,
+		map[any]any{},
+		"missing from .data metadata",
 	)
 	dtOk := xaAcrVerifyPostRaCfgA64(
 		"f_dead_tramp",
