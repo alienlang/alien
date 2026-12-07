@@ -326,22 +326,30 @@
   (def- byte-syms ((tok TtsTok) (p str) (i i64) (acc (list str))) -> (list str)
     (if (fx>= i (len p)) (reverse acc) (byte-syms tok p (fx+ i 1) (cons (get (ttstok-b2u tok) (byte p i)) acc))))
 
-  ;; Lowest-rank adjacent pair: (rank . index), rank -1 when none merges.
+  ;; Lowest-rank adjacent pair: (rank . index), rank -1 when none merges (leftmost tie-break, HF/tiktoken order).
   (def- best-pair ((tok TtsTok) (xs (list str)) (i i64) (br i64) (bi i64)) -> (pair i64 i64)
-    (if (or (null xs) (null (cdr xs))) (cons br bi)
+    (if (or (null xs) (null (cdr xs)))
+      (cons br bi)
       (let ((r (get-or (ttstok-ranks tok) (cat (car xs) " " (car (cdr xs))) -1)))
         (if (and (fx>= r 0) (or (fx< br 0) (fx< r br)))
           (best-pair tok (cdr xs) (fx+ i 1) r i)
           (best-pair tok (cdr xs) (fx+ i 1) br bi)))))
 
-  ;; Merges the pair at index i.
-  (def- merge-at ((xs (list str)) (i i64)) -> (list str)
-    (if (fx= i 0) (cons (cat (car xs) (car (cdr xs))) (cdr (cdr xs))) (cons (car xs) (merge-at (cdr xs) (fx- i 1)))))
+  ;; Prepends elements of rev-xs onto tail in O(1) stack.
+  (def- rev-append ((rev-xs (list str)) (tail (list str))) -> (list str)
+    (if (null rev-xs) tail (rev-append (cdr rev-xs) (cons (car rev-xs) tail))))
 
-  ;; Applies BPE merges until no ranked pair remains.
+  ;; Merges the adjacent pair at index i in O(1) stack (matching HF tokenizers / tiktoken priority order).
+  (def- merge-at ((xs (list str)) (i i64) (acc (list str))) -> (list str)
+    (cond
+      ((or (null xs) (null (cdr xs))) (rev-append acc xs))
+      ((fx= i 0) (rev-append acc (cons (cat (car xs) (car (cdr xs))) (cdr (cdr xs)))))
+      (t (merge-at (cdr xs) (fx- i 1) (cons (car xs) acc)))))
+
+  ;; Applies BPE merges in HF tokenizers / tiktoken priority order until no ranked pair remains.
   (def- bpe ((tok TtsTok) (xs (list str))) -> (list str)
     (let ((bp (best-pair tok xs 0 -1 -1)))
-      (if (fx< (car bp) 0) xs (bpe tok (merge-at xs (cdr bp))))))
+      (if (fx< (car bp) 0) xs (bpe tok (merge-at xs (cdr bp) nil)))))
 
   ;; Vocabulary ids of symbols (raising on an unknown symbol).
   (def- sym-ids ((tok TtsTok) (xs (list str)) (acc (list i64))) -> (list i64)
