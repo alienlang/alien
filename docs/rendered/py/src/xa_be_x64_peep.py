@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1055,6 +1055,55 @@ def xa_be_x64_peep_fold_leasib_load(ins, ins1):
     else:
         return None
 
+# Return true when `(1 d s)` immediately precedes `(7 tgt)`, `(8 tgt)`, or `(0 tgt)` (past markers) whose
+# precomputed `pred-m` entry relies on that copy edge (including post-`subst-ins` `copy-root` sources), so
+# rewriting `(1 d s)` to `(4 d sc)` would break R1 copy tracking.
+# local
+def xa_be_x64_peep_pred_copy_p(d: int, s: int, xs, copy_m, back_m):
+    if ((xs is None) or (not vecp(back_m)) or (al_len(back_m) <= 1)):
+        return None
+    elif al_truthy((lambda op: (al_bool(al_num_eq(op, 51)) or al_bool(al_num_eq(op, 191))))(head(head(xs)))):
+        return xa_be_x64_peep_pred_copy_p(d, s, tail(xs), copy_m, back_m)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        pm = back_m[1]
+        return (
+            (
+                (
+                    lambda fact:
+                        (
+                            (
+                                (
+                                    lambda fd, fs:
+                                        (
+                                            (
+                                                al_bool(al_num_eq(fd, d)) and
+                                                (al_bool(al_num_eq(fs, s)) or al_bool(al_num_eq(xa_be_x64_peep_copy_root(fs, copy_m, 4), s)))
+                                            ) or
+                                            (
+                                                al_bool(al_num_eq(op, 0)) and
+                                                (
+                                                    al_bool(al_num_eq(fs, d)) and
+                                                    (al_bool(al_num_eq(fd, s)) or al_bool(al_num_eq(xa_be_x64_peep_copy_root(fd, copy_m, 4), s)))
+                                                )
+                                            )
+                                        )
+                                )(head(tail(fact)), tail(tail(fact)))
+                                if al_eq(head(fact), sym("copy"))
+                                else None
+                            )
+                            if pairp(fact)
+                            else None
+                        )
+                )(pm.get(head(tail(ins))))
+                if (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 0))
+                else None
+            )
+            if (not (pm is None))
+            else None
+        )
+
 # Return true when register `d` feeds a nearby fixnum tag guard (`or`/`test`/`and` with 7) before being
 # overwritten or crossing control flow, so `(1 d s)` keeps its copy link for R1 verification.
 # local
@@ -2107,7 +2156,8 @@ def xa_be_x64_peep_arm_1(ins, r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_
         (not al_num_eq(d, 5)) and
         numberp(sc) and
         al_truthy(xa_be_x64_i32_fits(sc)) and
-        (not al_truthy(xa_be_x64_peep_feeds_fx_guard_p(d, r1, 4)))):
+        (not al_truthy(xa_be_x64_peep_feeds_fx_guard_p(d, r1, 4))) and
+        (not al_truthy(xa_be_x64_peep_pred_copy_p(d, s, r1, copy_m, back_m)))):
         return xa_be_x64_peep_run_ex(cons([4, d, sc], r1), ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
     elif ((not al_num_eq(d, 4)) and
         (not al_num_eq(s, 4)) and

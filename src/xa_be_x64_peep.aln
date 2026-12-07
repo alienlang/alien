@@ -736,6 +736,29 @@
           nil))
       nil)))
 
+;; Return true when `(1 d s)` immediately precedes `(7 tgt)`, `(8 tgt)`, or `(0 tgt)` (past markers) whose
+;; precomputed `pred-m` entry relies on that copy edge (including post-`subst-ins` `copy-root` sources), so
+;; rewriting `(1 d s)` to `(4 d sc)` would break R1 copy tracking.
+(def- xa-be-x64-peep-pred-copy-p ((d i64) (s i64) xs copy-m back-m)
+  (cond
+    ((or (null xs) (not (vecp back-m)) (fx<= (vec-len back-m) 1)) nil)
+    ((let ((op (car (car xs)))) (or (fx= op 51) (fx= op 191)))
+     (xa-be-x64-peep-pred-copy-p d s (cdr xs) copy-m back-m))
+    (t
+     (let* ((ins (car xs))
+            (op (car ins))
+            (pm (vec-ref back-m 1)))
+       (and (not (null pm))
+            (or (fx= op 7) (fx= op 8) (fx= op 0))
+            (let ((fact (get pm (cadr ins))))
+              (and (pairp fact) (eq (car fact) 'copy)
+                   (let ((fd (car (cdr fact)))
+                         (fs (cdr (cdr fact))))
+                     (or (and (fx= fd d)
+                              (or (fx= fs s) (fx= (xa-be-x64-peep-copy-root fs copy-m 4) s)))
+                         (and (fx= op 0) (fx= fs d)
+                              (or (fx= fd s) (fx= (xa-be-x64-peep-copy-root fd copy-m 4) s))))))))))))
+
 ;; Return true when register `d` feeds a nearby fixnum tag guard (`or`/`test`/`and` with 7) before being
 ;; overwritten or crossing control flow, so `(1 d s)` keeps its copy link for R1 verification.
 (def- xa-be-x64-peep-feeds-fx-guard-p ((d i64) xs (fuel i64))
@@ -1398,7 +1421,8 @@
                   (and (not (null c2)) (fx= c2 d)))))
        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
       ((and (not (fx= d 4)) (not (fx= d 5)) (numberp sc) (xa-be-x64-i32-fits sc)
-            (not (xa-be-x64-peep-feeds-fx-guard-p d r1 4)))
+            (not (xa-be-x64-peep-feeds-fx-guard-p d r1 4))
+            (not (xa-be-x64-peep-pred-copy-p d s r1 copy-m back-m)))
        (xa-be-x64-peep-run-ex (cons (list 4 d sc) r1) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
       ((and (not (fx= d 4)) (not (fx= s 4)) (not (fx= d 5)) (not (fx= s 5))
             (pairp r1)

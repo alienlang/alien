@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 149 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1535,6 +1535,64 @@ function xaBeX64PeepFoldLeasibLoad(ins, ins1) {
 }
 
 /**
+ * Return true when `(1 d s)` immediately precedes `(7 tgt)`, `(8 tgt)`, or `(0 tgt)` (past markers) whose
+ * precomputed `pred-m` entry relies on that copy edge (including post-`subst-ins` `copy-root` sources), so
+ * rewriting `(1 d s)` to `(4 d sc)` would break R1 copy tracking.
+ */
+// local
+/** @param {bigint} d @param {bigint} s */
+function xaBeX64PeepPredCopyP(d, s, xs, copyM, backM) {
+  if (((xs === null) || (!vecp(backM)) || (al_len(backM) <= 1n))) {
+    return null;
+  } else if (al_truthy((() => {
+    const op = head(head(xs));
+    return (al_bool((op === 51n)) || al_bool((op === 191n)));
+  })())) {
+    return xaBeX64PeepPredCopyP(d, s, tail(xs), copyM, backM);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const pm = al_vec_ref(backM, 1n);
+    return (
+      (!(pm === null))
+        ? (
+          ((op === 7n) || (op === 8n) || (op === 0n))
+            ? (() => {
+              const fact = (pm.get(head(tail(ins))) ?? null);
+              return (
+                pairp(fact)
+                  ? (
+                    al_eq(head(fact), sym("copy"))
+                      ? (() => {
+                        const fd = head(tail(fact));
+                        const fs = tail(tail(fact));
+                        return (
+                          (
+                            al_bool((fd === d)) &&
+                            (al_bool((fs === s)) || al_bool((xaBeX64PeepCopyRoot(fs, copyM, 4n) === s)))
+                          ) ||
+                          (
+                            al_bool((op === 0n)) &&
+                            (
+                              al_bool((fs === d)) &&
+                              (al_bool((fd === s)) || al_bool((xaBeX64PeepCopyRoot(fd, copyM, 4n) === s)))
+                            )
+                          )
+                        );
+                      })()
+                      : null
+                  )
+                  : null
+              );
+            })()
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
  * Return true when register `d` feeds a nearby fixnum tag guard (`or`/`test`/`and` with 7) before being
  * overwritten or crossing control flow, so `(1 d s)` keeps its copy link for R1 verification.
  */
@@ -2740,7 +2798,8 @@ function xaBeX64PeepArm1(ins, r1, refM, safeSlotMin, hasJtblP, copyM, andM, slot
     (!(d === 5n)) &&
     numberp(sc) &&
     al_truthy(xaBeX64I32Fits(sc)) &&
-    (!(al_truthy(xaBeX64PeepFeedsFxGuardP(d, r1, 4n)))))) {
+    (!(al_truthy(xaBeX64PeepFeedsFxGuardP(d, r1, 4n)))) &&
+    (!(al_truthy(xaBeX64PeepPredCopyP(d, s, r1, copyM, backM)))))) {
     return xaBeX64PeepRunEx(cons([4n, d, sc], r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
   } else if (((!(d === 4n)) &&
     (!(s === 4n)) &&
