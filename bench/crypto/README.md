@@ -62,8 +62,8 @@ AMD EPYC Genoa x86-64 (AES-NI, PCLMULQDQ, SHA-NI, AVX2, AVX-512), Linux, one pin
 | x25519 | 1000 | ops/s | 7,325 (+-1.2%) | 15,211 (+-0.9%) | 11,634 (+-0.3%) | **0.48x** | **0.63x** |
 | ed25519_sign | 1000 | ops/s | 8,803 (+-1.2%) | 32,022 (+-0.2%) | 46,301 (+-0.5%) | **0.27x** | **0.19x** |
 | ed25519_verify | 1000 | ops/s | 4,876 (+-0.2%) | 10,878 (+-0.2%) | 19,852 (+-0.2%) | **0.45x** | **0.25x** |
-| p256_sign | 1000 | ops/s | 1,606 (+-0.1%) | 43,964 (+-0.3%) | 38,997 (+-0.4%) | **0.04x** | **0.04x** |
-| p256_verify | 1000 | ops/s | 2,913 (+-0.3%) | 17,000 (+-0.1%) | 14,876 (+-0.1%) | **0.17x** | **0.20x** |
+| p256_sign | 1000 | ops/s | 1,606 (+-0.1%) (pre-comb, see below) | 43,964 (+-0.3%) | 38,997 (+-0.4%) | **0.04x** | **0.04x** |
+| p256_verify | 1000 | ops/s | 2,913 (+-0.3%) (pre-comb, see below) | 17,000 (+-0.1%) | 14,876 (+-0.1%) | **0.17x** | **0.20x** |
 | mlkem768_keygen | 1000 | ops/s | 6,479 (+-1.0%) | 21,045 (+-1.5%) | 14,992 (+-0.8%) | **0.31x** | **0.43x** |
 | mlkem768_encaps | 1000 | ops/s | 6,070 (+-0.3%) | 33,964 (+-0.2%) | 14,558 (+-1.0%) | **0.18x** | **0.42x** |
 | mlkem768_decaps | 1000 | ops/s | 4,744 (+-2.2%) | 21,898 (+-0.5%) | 14,882 (+-0.2%) | **0.22x** | **0.32x** |
@@ -89,8 +89,8 @@ Measured with `./bench/crypto/run.aln <dir> 7 5` (one pinned core, `taskset -c 7
 
 | Workload | Unit | Before | After | Speedup | After / OpenSSL | After / Go |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| p256_sign | ops/s | 1,606 | 16,707 | 10.4x | 0.38x | 0.43x |
-| p256_verify | ops/s | 2,913 | 5,732 | 1.97x | 0.34x | 0.39x |
+| p256_sign | ops/s | 1,606 | 14,706 (+-0.4%) | 9.2x | 0.34x | 0.38x |
+| p256_verify | ops/s | 2,913 | 5,641 (+-1.4%) | 1.94x | 0.33x | 0.38x |
 
 Verification remains bound by its 256 variable-base doublings (8 field products each); the pure-Alien field product costs about 40 ns versus about 10 ns for OpenSSL's assembly.
 
@@ -106,8 +106,8 @@ Ordered by how far Alien trails the fastest baseline (PQC and SHA-3 rows from th
 | `ed25519_verify` | Go | 4.1x | variable-time `[k]A` and base multiply |
 | `mldsa65_sign` | Go | 3.0x | re-expands the key (matrix `A`, `s1`, `s2`, `t0`) from `xi` on every call; fixed-work oblivious `ExpandS` / `SampleInBall` compaction and scalar `i64-vec-ntt` |
 | `p256_verify` | OpenSSL | 3.0x | 256 variable-base Jacobian doublings on the pure-Alien 5x52-bit field product (no assembly multiplier) |
+| `p256_sign` | OpenSSL | 3.0x | 60 comb mixed additions, 12 Jacobian doublings and two safegcd inversions on the pure-Alien field product, plus RFC 6979 HMAC-DRBG nonce derivation |
 | `mldsa65_verify` | Go | 2.8x | SHAKE128 matrix expansion plus scalar NTT and pointwise products |
-| `p256_sign` | OpenSSL | 2.6x | 60 comb mixed additions plus two safegcd inversions on the pure-Alien field product |
 | `mlkem768_encaps` | OpenSSL | 2.1x | scalar runtime Keccak and NTT versus OpenSSL assembly Keccak |
 | `x25519` | OpenSSL | 2.1x | 5x51-bit ladder; baselines use tuned 64-bit or assembly field multiplies |
 | `mlkem768_decaps` | OpenSSL | 1.8x | re-encrypt + FO comparison, Keccak + NTT bound |
