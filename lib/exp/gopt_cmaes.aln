@@ -1,0 +1,344 @@
+;;; Full-covariance CMA-ES with cumulative step-size adaptation and bounded restarts.
+(module exp.gopt_cmaes
+  (export gopt-cmaes-solve gopt-cmaes-popsize gopt-cmaes-chi)
+  (import result :as r)
+  (import exp.gopt_core :as g)
+  (import exp.ml.math_pure :as m)
+  (import exp.prop :as p)
+  (import exp.sdp_core :as s)
+
+  ;; Constants for one population size, including active normalized rank weights.
+  (struct Rates (weights f64-vec) (mu i64) (me f64) (cs f64) (ds f64) (cc f64) (c1 f64) (cm f64) (chi f64))
+
+  ;; A sample retains its latent step and squared Mahalanobis norm for the active update.
+  (struct Sample (x f64-vec) (y f64-vec) (z2 f64) (score f64) (rank f64))
+
+  ;; All per-run options have already been checked before this record is constructed.
+  (struct Problem (obj g/GoptObjective) (lo f64-vec) (hi f64-vec) (n i64) (tol f64) (penalty bool)
+                  (eig s/SdpLimits))
+
+  ;; The state carries both cumulative paths and the covariance in physical coordinates.
+  (struct State (mean f64-vec) (sigma f64) (cov f64-vec) (pc f64-vec) (ps f64-vec) (time i64) (age i64))
+
+  ;; Result of a run, including the precise state of the shared random stream and budget.
+  (type Run (tuple (pair f64-vec f64) int p/PropRng sym))
+
+  ;; The exact mean of the chi law via the gamma ratio recurrence, rounded in binary64.
+  (def- chi-loop ((n i64) (k i64) (v f64)) -> f64
+    (if (fx= n k) v
+      (chi-loop n (fx+ k 2) (f64* v (f64/ (f64 (fx+ k 1)) (f64 k))))))
+
+  ;; Exposes the exact (non-asymptotic) CSA reference norm on supported dimensions.
+  (def gopt-cmaes-chi ((n int)) -> (r/Result f64 str)
+    (if (and (fixnump n) (g/gopt-bounded? n 1 256))
+      (r/Ok (if (fx= (fxmod n 2) 0) (chi-loop n 2 1.2533141373155003) (chi-loop n 1 0.7978845608028654)))
+      (r/Err "gopt: invalid CMA dimension")))
+
+  ;; Default lambda is 4 + floor(3*ln(n)); the argument is already checked.
+  (def- lambda0 ((n i64)) -> i64
+    (let ((k (int (f64* 3.0 (m/log (f64 n)))))) (if (fixnump k) (fx+ 4 k) 4)))
+
+  ;; Exposes the Hansen population default without allocating a covariance.
+  (def gopt-cmaes-popsize ((n int)) -> (r/Result int str)
+    (if (and (fixnump n) (g/gopt-bounded? n 1 256)) (r/Ok (lambda0 n))
+      (r/Err "gopt: invalid CMA dimension")))
+
+  ;; Get the unnormalized rank weights and the moments of their two signed parts.
+  (def- weight-moments ((base f64) (mu i64) (i i64) (lam i64) (sp f64) (spp f64) (sn f64) (snn f64))
+    -> (tuple f64 f64 f64 f64)
+    (if (fx= i lam) (vec sp spp sn snn)
+      (let ((w (f64- base (m/log (f64 (fx+ i 1))))))
+        (if (fx< i mu)
+          (weight-moments base mu (fx+ i 1) lam (f64+ sp w) (f64+ spp (f64* w w)) sn snn)
+          (weight-moments base mu (fx+ i 1) lam sp spp (f64- sn w) (f64+ snn (f64* w w)))))))
+
+  ;; Normalize positive weights and scale the negative mass to preserve positive definiteness.
+  (def- weights-loop ((base f64) (mu i64) (pos f64) (neg f64) (i i64) (w !f64-vec)) -> f64-vec
+    (if (fx= i (len w)) w
+      (weights-loop base mu pos neg (fx+ i 1)
+        (put w i (f64* (if (fx< i mu) pos neg) (f64- base (m/log (f64 (fx+ i 1)))))))))
+
+  ;; Default rates from Hansen (2016), including the three active covariance safeguards.
+  (def- rates ((n i64) (lam i64) (active bool)) -> Rates
+    (let* ((d (f64 n)) (mu (fx/ lam 2)) (base (m/log (f64* 0.5 (f64 (fx+ lam 1)))))
+           (stats (weight-moments base mu 0 lam 0.0 0.0 0.0 0.0))
+           (sp (at stats 0)) (sn (at stats 2))
+           (me (f64/ (f64* sp sp) (at stats 1))) (men (f64/ (f64* sn sn) (at stats 3)))
+           (q (f64+ d 1.3)) (dq (f64/ me d))
+           (cs (f64/ (f64+ me 2.0) (f64+ (f64+ d me) 5.0)))
+           (ds (f64+ (f64+ 1.0 cs) (f64* 2.0 (g/gopt-max 0.0 (f64- (f64sqrt (f64/ (f64- me 1.0) (f64+ d 1.0))) 1.0)))))
+           (cc (f64/ (f64+ 4.0 dq) (f64+ (f64+ d 4.0) (f64* 2.0 dq))))
+           (c1 (f64/ 2.0 (f64+ (f64* q q) me)))
+           (cm (g/gopt-min (f64- 1.0 c1)
+                 (f64/ (f64* 2.0 (f64+ (f64- me 2.0) (f64/ 1.0 me)))
+                       (f64+ (f64* (f64+ d 2.0) (f64+ d 2.0)) me))))
+           (alpha (if (and active (f64> cm 0.0))
+                    (g/gopt-min (f64+ 1.0 (f64/ c1 cm))
+                      (g/gopt-min (f64+ 1.0 (f64/ (f64* 2.0 men) (f64+ me 2.0)))
+                        (f64/ (f64- (f64- 1.0 c1) cm) (f64* d cm)))) 0.0))
+           (chi (if (fx= (fxmod n 2) 0) (chi-loop n 2 1.2533141373155003) (chi-loop n 1 0.7978845608028654))))
+      (make-rates (weights-loop base mu (f64/ 1.0 sp) (f64/ alpha sn) 0 (f64-vec-make lam 0.0))
+        mu me cs ds cc c1 cm chi)))
+
+  ;; Deterministic Box-Muller samples use a nonzero first uniform and both phase components.
+  (def- normals ((rng p/PropRng) (i i64) (n i64) (z !f64-vec) (ss f64)) -> (tuple f64-vec f64 p/PropRng)
+    (if (fx>= i n) (vec z ss rng)
+      (let* ((r1 (p/rng-next rng)) (r2 (p/rng-next r1))
+             (rad (f64sqrt (f64* -2.0 (m/log (f64- 1.0 (p/rng-unit-f64 rng))))))
+             (phase (f64* 6.283185307179586 (p/rng-unit-f64 r1)))
+             (a (f64* rad (m/cos phase))) (b (f64* rad (m/sin phase)))
+             ((z1 !f64-vec) (put z i a)) (s1 (f64+ ss (f64* a a))))
+        (if (fx= (fx+ i 1) n) (vec z1 s1 r2)
+          (normals r2 (fx+ i 2) n (put z1 (fx+ i 1) b) (f64+ s1 (f64* b b)))))))
+
+  ;; Form B*D*z or B*D^(-1)*B^T*y without a non-deterministic SIMD reduction.
+  (def- row-dot ((b f64-vec) (z f64-vec) (d f64-vec) (off i64) (stride i64) (j i64) (n i64) (op sym) (sum f64)) -> f64
+    (if (fx= j n) sum
+      (let ((v (at z j)) (sig (at d j)))
+        (row-dot b z d (fx+ off stride) stride (fx+ j 1) n op
+          (f64+ sum (f64* (at b off) (if (eq op 'scale) (f64* v sig) v)))))))
+
+  ;; Multiplying by the transpose and dividing by D whitens a physical step.
+  (def- transform ((b f64-vec) (d f64-vec) (z f64-vec) (i i64) (n i64) (op sym) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let ((v (row-dot b z d (if (eq op 'white) i (fx* i n)) (if (eq op 'white) n 1) 0 n op 0.0)))
+        (transform b d z (fx+ i 1) n op (put out i (if (eq op 'white) (f64/ v (at d i)) v))))))
+
+  ;; Repair the trial for evaluation, optionally adding squared normalized violations to ranking.
+  (def- trial ((pr Problem) (mean f64-vec) (sigma f64) (y f64-vec) (i i64) (out !f64-vec) (pen f64)) -> (pair f64-vec f64)
+    (if (fx= i (problem-n pr)) (cons out pen)
+      (let* ((lo (at (problem-lo pr) i)) (hi (at (problem-hi pr) i))
+             (v (f64+ (at mean i) (f64* sigma (at y i))))
+             (x (g/gopt-clip v lo hi))
+             (q (if (problem-penalty pr) (f64/ (f64- v x) (f64- hi lo)) 0.0)))
+        (trial pr mean sigma y (fx+ i 1) (put out i x) (f64+ pen (f64* q q))))))
+
+  ;; Stable rank insertion; ties keep the order of objective calls.
+  (def- ranked ((a Sample) (xs (list Sample)) (rev (list Sample))) -> (list Sample)
+    (if (or (null xs) (f64< (sample-rank a) (sample-rank (car xs))))
+      (rank-restore rev (cons a xs)) (ranked a (cdr xs) (cons (car xs) rev))))
+
+  ;; Rebuild the sorted prefix without non-tail recursion.
+  (def- rank-restore ((rev (list Sample)) (xs (list Sample))) -> (list Sample)
+    (if (null rev) xs (rank-restore (cdr rev) (cons (car rev) xs))))
+
+  ;; Evaluate one complete population, ranking invalid callbacks below all valid ones.
+  (def- population ((pr Problem) (st State) (b f64-vec) (d f64-vec) (left i64) (rng p/PropRng)
+                    (xs (list Sample)) (best (pair f64-vec f64)) (valid i64))
+    -> (tuple (list Sample) (pair f64-vec f64) p/PropRng i64)
+    (if (fx= left 0) (vec xs best rng valid)
+      (let* ((n (problem-n pr)) (z (normals rng 0 n (f64-vec-make n 0.0) 0.0))
+             (y (transform b d (at z 0) 0 n 'scale (f64-vec-make n 0.0)))
+             (tx (trial pr (state-mean st) (state-sigma st) y 0 (f64-vec-make n 0.0) 0.0))
+             (x (car tx)) (v (g/gopt-score (problem-obj pr) x)) (ok (g/gopt-finite? v))
+             (vr (if (and ok (f64> (cdr tx) 0.0))
+                   (g/gopt-min (f64+ v (f64* (g/gopt-max 1.0 (g/gopt-abs v)) (cdr tx))) 1.7976931348623157e308) v))
+             (samp (make-sample x y (at z 1) v vr)))
+        (population pr st b d (fx- left 1) (at z 2) (ranked samp xs nil)
+          (if (f64< v (cdr best)) (cons x v) best) (if ok (fx+ valid 1) valid)))))
+
+  ;; Read one coordinate of the weighted positive-population step.
+  (def- weighted ((xs (list Sample)) (w f64-vec) (j i64) (mu i64) (i i64) (a f64)) -> f64
+    (if (fx= j mu) a
+      (weighted (cdr xs) w (fx+ j 1) mu i (f64+ a (f64* (at w j) (at (sample-y (car xs)) i))))))
+
+  ;; Recombination uses latent Gaussian steps; only the new center is repaired.
+  (def- recombine ((xs (list Sample)) (rt Rates) (i i64) (y !f64-vec)) -> f64-vec
+    (if (fx= i (len y)) y
+      (recombine xs rt (fx+ i 1) (put y i (weighted xs (rates-weights rt) 0 (rates-mu rt) i 0.0)))))
+
+  ;; Advance an evolution path with the effective-parent-size normalization.
+  (def- advance ((a f64-vec) (y f64-vec) (decay f64) (gain f64) (i i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i (len v)) v
+      (advance a y decay gain (fx+ i 1) (put v i (f64+ (f64* decay (at a i)) (f64* gain (at y i)))))))
+
+  ;; Fixed-order norm used by CSA for target-independent trajectories.
+  (def- norm2 ((a f64-vec) (i i64) (v f64)) -> f64
+    (if (fx= i (len a)) v (let ((q (at a i))) (norm2 a (fx+ i 1) (f64+ v (f64* q q))))))
+
+  ;; Negative ranks use n/||C^(-1/2)y||^2; invalid callback returns contribute nothing.
+  (def- active-weights ((xs (list Sample)) (rt Rates) (n f64) (j i64) (mass f64) (a !f64-vec)) -> (pair f64-vec f64)
+    (if (null xs)
+      (cons a mass)
+      (let* ((samp (car xs))
+             (w0 (at (rates-weights rt) j))
+             (z2 (sample-z2 samp))
+             (neg (and (f64< w0 0.0) (f64> z2 0.0) (g/gopt-finite? (sample-score samp))))
+             (w
+               (cond
+                 ((fx< j (rates-mu rt)) w0)
+                 (neg (f64* w0 (f64/ n z2)))
+                 (t 0.0))))
+        (active-weights (cdr xs) rt n (fx+ j 1) (if neg (f64+ mass w0) mass) (put a j w)))))
+
+  ;; Rank-mu outer products in selection order, including the protected active update.
+  (def- outer-sum ((xs (list Sample)) (w f64-vec) (k i64) (i i64) (j i64) (sum f64)) -> f64
+    (if (null xs) sum
+      (let ((y (sample-y (car xs))))
+        (outer-sum (cdr xs) w (fx+ k 1) i j (f64+ sum (f64* (at w k) (f64* (at y i) (at y j))))))))
+
+  ;; Update only one triangle and mirror it exactly for the symmetric eigensolver.
+  (def- covariance ((xs (list Sample)) (w f64-vec) (rt Rates) (path f64-vec) (decay f64)
+                    (old f64-vec) (n i64) (i i64) (j i64) (a !f64-vec)) -> f64-vec
+    (cond ((fx= i n) a)
+          ((fx> j i) (covariance xs w rt path decay old n (fx+ i 1) 0 a))
+          (t (let* ((ij (fx+ (fx* i n) j)) (ji (fx+ (fx* j n) i))
+                    (pc (f64* (rates-c1 rt) (f64* (at path i) (at path j))))
+                    (pm (f64* (rates-cm rt) (outer-sum xs w 0 i j 0.0)))
+                    (v (f64+ (f64+ (f64* decay (at old ij)) pc) pm)))
+               (covariance xs w rt path decay old n i (fx+ j 1) (put (put a ij v) ji v))))))
+
+  ;; Advance both paths, using the finite-time path normalization for h_sigma.
+  (def- update ((pr Problem) (st State) (rt Rates) (b f64-vec) (d f64-vec) (xs (list Sample)) (age i64)) -> State
+    (let* ((n (problem-n pr)) (y (recombine xs rt 0 (f64-vec-make n 0.0)))
+           (z (transform b d y 0 n 'white (f64-vec-make n 0.0)))
+           (white (transform b d z 0 n 'plain (f64-vec-make n 0.0)))
+           (cs (rates-cs rt)) (cc (rates-cc rt)) (pcd (f64- 1.0 cc)) (psd (f64- 1.0 cs))
+           (ps (advance (state-ps st) white psd (f64sqrt (f64* (f64* cs (f64- 2.0 cs)) (rates-me rt)))
+                 0 (f64-vec-make n 0.0)))
+           (ratio (f64/ (f64sqrt (norm2 ps 0 0.0)) (rates-chi rt)))
+           (time (fx+ (state-time st) 1))
+           (h (f64< ratio (f64* (f64+ 1.4 (f64/ 2.0 (f64+ (f64 n) 1.0)))
+                            (f64sqrt (f64- 1.0 (m/exp (f64* (f64 (fx* 2 time)) (m/log psd))))))))
+           (pc (advance (state-pc st) y pcd (if h (f64sqrt (f64* (f64* cc (f64- 2.0 cc)) (rates-me rt))) 0.0)
+                 0 (f64-vec-make n 0.0)))
+           (aw (active-weights xs rt (f64 n) 0 0.0 (f64-vec-make (len (rates-weights rt)) 0.0)))
+           (c1 (rates-c1 rt)) (cm (rates-cm rt))
+           (decay (f64- (f64- 1.0 (f64* c1 (if h 1.0 (f64- 1.0 (f64* cc (f64- 2.0 cc))))))
+                     (f64* cm (f64+ 1.0 (cdr aw)))))
+           (cv (covariance xs (car aw) rt pc decay (state-cov st) n 0 0 (f64-vec-make (fx* n n) 0.0)))
+           (mean (car (trial pr (state-mean st) (state-sigma st) y 0 (f64-vec-make n 0.0) 0.0)))
+           (sig (f64* (state-sigma st) (m/exp (f64* (f64/ cs (rates-ds rt)) (f64- ratio 1.0))))))
+      (make-state mean sig cv pc ps time age)))
+
+  ;; Convert checked positive eigenvalues into standard deviations.
+  (def- sqrt-eigs ((v f64-vec) (i i64) (d !f64-vec)) -> f64-vec
+    (if (fx= i (len v)) d (sqrt-eigs v (fx+ i 1) (put d i (f64sqrt (at v i))))))
+
+  ;; Pick the earliest largest-magnitude element; eigenvector sign is otherwise arbitrary.
+  (def- sign-pivot ((b f64-vec) (n i64) (j i64) (i i64) (v f64)) -> f64
+    (if (fx= i n) v
+      (let ((x (at b (fx+ (fx* i n) j))))
+        (sign-pivot b n j (fx+ i 1) (if (f64> (g/gopt-abs x) (g/gopt-abs v)) x v)))))
+
+  ;; Orient sampling columns canonically without altering the unwhitening transform.
+  (def- signed-eigs ((b f64-vec) (d f64-vec) (n i64) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j n) out
+      (let* ((x (at d j)) (v (sign-pivot b n j 0 0.0)))
+        (signed-eigs b d n (fx+ j 1) (put out j (if (f64< v 0.0) (f64- 0.0 x) x))))))
+
+  ;; Sample or stop without allowing a failed decomposition or invalid scale to reach the callback.
+  (def- iterate ((pr Problem) (st State) (rt Rates) (lam i64) (left i64) (used i64) (restart bool)
+                 (rng p/PropRng) (best (pair f64-vec f64))) -> Run
+    (cond ((fx< left lam) (vec best used rng 'budget))
+          ((or (not (g/gopt-finite? (state-sigma st))) (not (f64> (state-sigma st) 0.0))) (vec best used rng 'scale))
+          ((and restart (fx>= (state-age st) (fx+ 80 (fx* 15 (problem-n pr))))) (vec best used rng 'stalled))
+          (t (match (s/sdp-sym-eig (state-cov st) (problem-n pr) (problem-eig pr))
+               ((r/Err _) (vec best used rng 'covariance))
+               ((r/Ok eigen) (generation pr st rt lam left used restart rng best eigen))))))
+
+  ;; A full batch is selected atomically; fewer than mu valid points never update the mean.
+  (def- generation ((pr Problem) (st State) (rt Rates) (lam i64) (left i64) (used i64) (restart bool)
+                    (rng p/PropRng) (best (pair f64-vec f64)) (eigen s/SdpEig)) -> Run
+    (let* ((n (problem-n pr)) (vals (s/sdpeig-values eigen)) (b (s/sdpeig-vectors eigen))
+           (small (at vals 0)) (large (at vals (fx- n 1))))
+      (cond ((or (not (f64> small 0.0)) (f64> (f64/ large small) 1.0e14)) (vec best used rng 'covariance))
+            ((and (fx> (state-time st) 0) (g/gopt-le? (f64* (f64sqrt large) (state-sigma st)) (problem-tol pr)))
+             (vec best used rng 'tolerance))
+            (t (let* ((d (sqrt-eigs vals 0 (f64-vec-make n 0.0)))
+                      (signed (signed-eigs b d n 0 (f64-vec-make n 0.0)))
+                       (pop (population pr st b signed lam rng nil best 0)) (win (at pop 1))
+                      (age (if (f64< (cdr win) (cdr best)) 0 (fx+ (state-age st) 1))))
+                 (if (fx< (at pop 3) (rates-mu rt))
+                   (if (and (fx> (at pop 3) 0) (fx< age 12))
+                     (iterate pr (make-state (state-mean st) (f64* 0.5 (state-sigma st)) (state-cov st)
+                                    (state-pc st) (state-ps st) (state-time st) age)
+                       rt lam (fx- left lam) (fx+ used lam) restart (at pop 2) win)
+                     (vec win (fx+ used lam) (at pop 2) 'invalid-population))
+                   (iterate pr (update pr st rt b d (at pop 0) age)
+                     rt lam (fx- left lam) (fx+ used lam) restart (at pop 2) win)))))))
+
+  ;; Seed a fresh covariance with the identity.
+  (def- eye ((n i64) (i i64) (c !f64-vec)) -> f64-vec
+    (if (fx= i n) c (eye n (fx+ i 1) (put c (fx* i (fx+ n 1)) 1.0))))
+
+  ;; Initialize or restart in physical coordinates, preserving the global incumbent externally.
+  (def- start ((pr Problem) (x f64-vec) (sigma f64)) -> State
+    (let* ((n (problem-n pr)) (zero (f64-vec-make n 0.0)))
+      (make-state x sigma (eye n 0 (f64-vec-make (fx* n n) 0.0)) zero zero 0 0)))
+
+  ;; Translation of a uniform restart center consumes a fixed number of random words.
+  (def- center ((rng p/PropRng) (i i64) (x !f64-vec)) -> (pair f64-vec p/PropRng)
+    (if (fx= i (len x)) (cons x rng)
+      (center (p/rng-next rng) (fx+ i 1) (put x i (p/rng-unit-f64 rng)))))
+
+  ;; Allocate budget between BIPOP regimes; IPOP always doubles the last large size.
+  (def- restart-plan ((mode sym) (base i64) (large i64) (small-used i64) (large-used i64)
+                      (sigma f64) (rng p/PropRng)) -> (tuple i64 f64 bool p/PropRng)
+    (if (and (eq mode 'bipop) (fx< small-used large-used))
+      (let* ((u (p/rng-unit-f64 rng)) (r1 (p/rng-next rng)) (s (p/rng-unit-f64 r1))
+             (q (m/exp (f64* (f64* u u) (m/log (f64/ (f64 large) (f64 base))))))
+             (k (int (f64* (f64 base) q))))
+        (vec (if (and (fixnump k) (fx>= k base)) k base)
+          (f64* sigma (m/exp (f64* -4.605170185988092 s))) t (p/rng-next r1)))
+      (vec (fx* 2 large) sigma nil rng)))
+
+  ;; Bound every restart by the vector ceiling, total budget, and restart count.
+  (def- restarts ((pr Problem) (base i64) (lg i64) (active bool) (sig f64) (mode sym) (remaining i64) (cap i64)
+                  (limit i64) (total i64) (smused i64) (lgused i64) (prev Run)) -> (r/Result g/GoptAnswer str)
+    (let ((best (at prev 0)) (reason (at prev 3)) (rng (at prev 2)))
+      (if (or (fx= remaining 0) (eq mode 'none) (fx< (fx- limit total) base) (eq reason 'invalid-population))
+        (finish best total reason)
+        (let* ((plan (restart-plan mode base lg smused lgused sig rng)) (lam (at plan 0)) (small (at plan 2))
+               (avail (fx- limit total)))
+          (if (or (fx> lam (fx/ cap (problem-n pr))) (fx> lam 4096) (fx> lam avail)) (finish best total 'budget)
+            (let* ((c (center (at plan 3) 0 (f64-vec-make (problem-n pr) 0.0)))
+                   (x (g/gopt-unbox (problem-lo pr) (problem-hi pr) (car c)))
+                   (balance (fx- lgused smused))
+                   (share (if (fx< avail balance) avail balance))
+                   (local (if small (if (fx> lam share) lam share) avail))
+                   (run (iterate pr (start pr x (at plan 1)) (rates (problem-n pr) lam active) lam local 0 t (cdr c) best))
+                   (used (at run 1)))
+              (if (fixnump used)
+                (restarts pr base (if small lg lam) active sig mode (fx- remaining 1) cap limit (fx+ total used)
+                  (if small (fx+ smused used) smused) (if small lgused (fx+ lgused used)) run)
+                (finish best total 'budget))))))))
+
+  ;; Only finite evaluated scores can become successful results.
+  (def- finish ((best (pair f64-vec f64)) (k i64) (why sym)) -> (r/Result g/GoptAnswer str)
+    (if (g/gopt-finite? (cdr best)) (r/Ok (vec (car best) (cdr best) k why))
+      (r/Err "gopt: CMA-ES found no finite objective")))
+
+  ;; The initial mean must be finite and inside the supplied closed box.
+  (def- inside? ((x f64-vec) (lo f64-vec) (hi f64-vec) (i i64)) -> bool
+    (or (fx= i (len x))
+        (and (g/gopt-ge? (at x i) (at lo i)) (g/gopt-le? (at x i) (at hi i)) (inside? x lo hi (fx+ i 1)))))
+
+  ;; Minimize with full covariance, optional active adaptation, and none/IPOP/BIPOP restarts.
+  ;; The initial mean is evaluated once. A partial final population is left unused.
+  (def (gopt-cmaes-solve policy) ((obj g/GoptObjective) (mean f64-vec) (lo f64-vec) (hi f64-vec)
+                                 (sigma f64) (seed int) (max-evals int) (tol f64) (active bool)
+                                 (repair sym) (restart sym) (max-restarts int) (lim policy)) -> (r/Result g/GoptAnswer str)
+    (match (g/gopt-check-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok caps)
+       (let ((n (len mean)) (cap (car caps)))
+         (if (not (and (fx> n 0) (fx<= n 256) (fx<= n (fx/ cap n)) (fx= n (len lo)) (g/gopt-box? lo hi cap)
+                       (inside? mean lo hi 0) (g/gopt-finite? sigma) (f64> sigma 0.0)
+                       (g/gopt-finite? tol) (g/gopt-ge? tol 0.0) (fixnump seed) (fixnump max-evals)
+                       (g/gopt-bounded? max-evals 1 (cdr caps)) (fixnump max-restarts) (g/gopt-bounded? max-restarts 0 32)
+                       (or (eq repair 'clip) (eq repair 'penalty))
+                       (or (eq restart 'none) (eq restart 'ipop) (eq restart 'bipop))))
+           (r/Err "gopt: invalid CMA-ES input")
+           (let ((lam (lambda0 n)))
+             (if (fx> lam (fx/ cap n)) (r/Err "gopt: CMA population exceeds lane cap")
+               (match (s/sdp-limits n 1 cap 80)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok lim1)
+                  (let* ((pr (make-problem obj lo hi n tol (eq repair 'penalty) lim1))
+                         (best (cons mean (g/gopt-score obj mean)))
+                         (run (iterate pr (start pr mean sigma) (rates n lam active) lam (fx- max-evals 1) 1
+                                (not (eq restart 'none)) (p/rng-from-seed seed) best)) (used (at run 1)))
+                    (if (fixnump used)
+                      (restarts pr lam lam active sigma restart max-restarts cap max-evals used 0 used run)
+                      (r/Err "gopt: invalid CMA eval count")))))))))))))

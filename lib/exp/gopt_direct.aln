@@ -1,0 +1,225 @@
+;;; Deterministic DIRECT and DIRECT-L with a lower convex hull of rectangle sizes.
+(module exp.gopt_direct
+  (export gopt-direct-solve)
+  (import result :as r)
+  (import exp.gopt_core :as g)
+
+  ;; Depths differ by at most one; only normalized coordinates enter the geometry.
+  (struct Rect (center f64-vec) (divisions i32-vec) (depth i64) (score f64) (serial i64))
+
+  ;; A leftist heap orders same-size rectangles by score, then creation order.
+  (data Heap (Empty) (Node (rank i64) (rect Rect) (left Heap) (right Heap)))
+
+  ;; Each size bracket retains all ties for classic DIRECT.
+  (struct Bucket (key i64) (heap Heap))
+
+  ;; A hull point carries the exact size bracket and the corresponding minimum score.
+  (struct Candidate (key i64) (size f64) (y f64))
+
+  ;; Evaluations are stored before ordering their axes; trisection reuses all samples.
+  (struct Probe (axis i64) (minus f64-vec) (plus f64-vec) (fm f64) (fp f64) (id i64))
+
+  ;; One validated search maintains a single joint rectangle/evaluation budget.
+  (struct Search (obj g/GoptObjective) (lo f64-vec) (hi f64-vec) (n i64) (budget i64) (eps f64) (local bool))
+
+  ;; Best point and number of calls evolve alongside the persistent rectangle index.
+  (struct Progress (buckets (list Bucket)) (best (pair f64-vec f64)) (used i64))
+
+  ;; Integer key for ordering small to large rectangles (large depth first).
+  (def- key ((s Search) (depth i64)) -> i64
+    (if (search-local s) (fx/ depth (search-n s)) depth))
+
+  ;; Heap null-path length controls the O(log n) meld bound.
+  (def- rank ((h Heap)) -> i64
+    (match h ((Empty) 0) ((Node k _ _ _) k)))
+
+  ;; Compare equal objective values by serial, including positive-infinity sentinels.
+  (def- before? ((a Rect) (b Rect)) -> bool
+    (or (f64< (rect-score a) (rect-score b))
+        (and (f64= (rect-score a) (rect-score b)) (fx< (rect-serial a) (rect-serial b)))))
+
+  ;; Keep the shorter right spine when assembling a melded node.
+  (def- heap-node ((a Rect) (l Heap) (r0 Heap)) -> Heap
+    (if (fx>= (rank l) (rank r0)) (Node (fx+ (rank r0) 1) a l r0)
+      (Node (fx+ (rank l) 1) a r0 l)))
+
+  ;; Merge heap roots without ever scanning all rectangles in a bracket.
+  (def- meld ((a Heap) (b Heap)) -> Heap
+    (match a
+      ((Empty) b)
+      ((Node _ ar al ah)
+       (match b
+         ((Empty) a)
+         ((Node _ br bl bh) (if (before? ar br) (heap-node ar al (meld ah b)) (heap-node br bl (meld a bh))))))))
+
+  ;; Restore a shared bucket suffix after modifying one bracket.
+  (def- restore ((rev (list Bucket)) (tail0 (list Bucket))) -> (list Bucket)
+    (if (null rev) tail0 (restore (cdr rev) (cons (car rev) tail0))))
+
+  ;; Insert a child into the size index, allocated only for occupied brackets.
+  (def- enqueue ((bs (list Bucket)) (rev (list Bucket)) (k i64) (a Rect)) -> (list Bucket)
+    (if (or (null bs) (fx> k (bucket-key (car bs))))
+      (restore rev (cons (make-bucket k (Node 1 a (Empty) (Empty))) bs))
+      (let* ((b (car bs)) (bk (bucket-key b)))
+        (if (fx= k bk) (restore rev (cons (make-bucket k (meld (bucket-heap b) (Node 1 a (Empty) (Empty)))) (cdr bs)))
+          (enqueue (cdr bs) (cons b rev) k a)))))
+
+  ;; Remove just the head of a chosen bracket, not the other same-size points.
+  (def- take-rect ((bs (list Bucket)) (rev (list Bucket)) (k i64)) -> (pair (? Rect) (list Bucket))
+    (cond ((null bs) (cons nil (restore rev nil)))
+          ((fx= k (bucket-key (car bs)))
+           (match (bucket-heap (car bs))
+             ((Empty) (cons nil (restore rev (cdr bs))))
+             ((Node _ a l r0)
+              (let ((h (meld l r0)))
+                (cons a (restore rev (match h ((Empty) (cdr bs)) ((Node _ _ _ _) (cons (make-bucket k h) (cdr bs))))))))))
+          (t (take-rect (cdr bs) (cons (car bs) rev) k))))
+
+  ;; Peeks at the minimum including a deterministic tie break.
+  (def- head-at ((bs (list Bucket)) (k i64)) -> (? Rect)
+    (cond ((null bs) nil)
+          ((fx= k (bucket-key (car bs))) (match (bucket-heap (car bs)) ((Empty) nil) ((Node _ a _ _) a)))
+          (t (head-at (cdr bs) k))))
+
+  ;; Binary64 normalized side lengths stop before adjacent centers coalesce.
+  (def- third-power ((i i64) (v f64)) -> f64
+    (if (fx= i 0) v (third-power (fx- i 1) (f64/ v 3.0))))
+
+  ;; DIRECT uses a Euclidean half-diagonal; DIRECT-L uses the longest half-side.
+  (def- extent ((s Search) (k i64)) -> f64
+    (if (search-local s) (third-power k 0.5)
+      (let* ((n (search-n s)) (q (fx/ k n)) (j (fxmod k n)))
+        (f64* (third-power q 0.5) (f64sqrt (f64+ (f64 (fx- n j)) (f64/ (f64 j) 9.0)))))))
+
+  ;; The cap on normalized depth keeps the final offsets representable.
+  (def- splittable? ((s Search) (k i64)) -> bool
+    (if (search-local s) (fx< k 32) (fx< k (fx* 32 (search-n s)))))
+
+  ;; The objective scale keeps hull differences finite for values near DBL_MAX.
+  (def- max-score ((s Search) (bs (list Bucket)) (v f64)) -> f64
+    (if (null bs) v
+      (let* ((b (car bs)) (a (match (bucket-heap b) ((Empty) v) ((Node _ p _ _) (rect-score p)))))
+        (max-score s (cdr bs) (if (g/gopt-finite? a) (g/gopt-max v (g/gopt-abs a)) v)))))
+
+  ;; A strictly decreasing slope is above the lower hull; retain collinear points.
+  (def- hull-push ((a Candidate) (h (list Candidate))) -> (list Candidate)
+    (if (or (null h) (null (cdr h))) (cons a h)
+      (let* ((b (car h)) (c0 (car (cdr h)))
+             (lhs (f64* (f64- (candidate-y b) (candidate-y c0)) (f64- (candidate-size a) (candidate-size b))))
+             (rhs (f64* (f64- (candidate-y a) (candidate-y b)) (f64- (candidate-size b) (candidate-size c0)))))
+        (if (f64> lhs rhs) (hull-push a (cdr h)) (cons a h)))))
+
+  ;; Andrew's lower chain advances over bracket minima in increasing size order.
+  (def- hull ((s Search) (bs (list Bucket)) (scale f64) (h (list Candidate))) -> (list Candidate)
+    (if (null bs) (reverse h)
+      (let* ((b (car bs)) (k (bucket-key b))
+             (a (match (bucket-heap b) ((Empty) (f64/ 1.0 0.0)) ((Node _ p _ _) (rect-score p)))))
+        (hull s (cdr bs) scale
+          (if (and (splittable? s k) (g/gopt-finite? a)) (hull-push (make-candidate k (extent s k) (f64/ a scale)) h) h)))))
+
+  ;; Keep points admitting K > 0 with f-K*d at most the epsilon-reduced incumbent.
+  (def- potential ((h (list Candidate)) (floor0 f64) (out (list i64))) -> (list i64)
+    (if (null h) (reverse out)
+      (let* ((a (car h)) (rest0 (cdr h)) (target (f64/ (f64- (candidate-y a) floor0) (candidate-size a)))
+             (yes (if (null rest0) t
+                    (let* ((b (car rest0)) (k (f64/ (f64- (candidate-y b) (candidate-y a))
+                                                   (f64- (candidate-size b) (candidate-size a)))))
+                      (and (f64> k 0.0) (g/gopt-ge? k target))))))
+        (potential rest0 floor0 (if yes (cons (candidate-key a) out) out)))))
+
+  ;; If no finite hull exists yet, explore the largest splittable bracket.
+  (def- largest ((s Search) (bs (list Bucket)) (k i64)) -> i64
+    (if (null bs) k
+      (let ((j (bucket-key (car bs)))) (largest s (cdr bs) (if (splittable? s j) j k)))))
+
+  ;; Evaluate feasible physical coordinates while leaving geometry in the unit box.
+  (def- score ((s Search) (x f64-vec)) -> f64
+    (let ((v (g/gopt-score (search-obj s) (g/gopt-unbox (search-lo s) (search-hi s) x)))) v))
+
+  ;; Keep only actual evaluated objective improvements.
+  (def- improve ((best (pair f64-vec f64)) (x f64-vec) (v f64)) -> (pair f64-vec f64)
+    (if (f64< v (cdr best)) (cons x v) best))
+
+  ;; Insertion preserves axis order at equal two-sided minima.
+  (def- sort-probe ((p Probe) (xs (list Probe)) (rev (list Probe))) -> (list Probe)
+    (if (or (null xs) (f64< (g/gopt-min (probe-fm p) (probe-fp p))
+                           (g/gopt-min (probe-fm (car xs)) (probe-fp (car xs)))))
+      (probe-restore rev (cons p xs)) (sort-probe p (cdr xs) (cons (car xs) rev))))
+
+  ;; Restore axis prefixes with bounded stack usage.
+  (def- probe-restore ((rev (list Probe)) (xs (list Probe))) -> (list Probe)
+    (if (null rev) xs (probe-restore (cdr rev) (cons (car rev) xs))))
+
+  ;; Probe longest sides in axis order, reserving both evaluations before a split.
+  (def- sample ((s Search) (a Rect) (level i64) (step f64) (i i64) (used i64)
+                (out (list Probe)) (best (pair f64-vec f64))) -> (tuple (list Probe) i64 (pair f64-vec f64))
+    (cond ((or (fx= i (search-n s)) (fx> (fx+ used 2) (search-budget s))) (vec out used best))
+          ((not (fx= level (at (rect-divisions a) i))) (sample s a level step (fx+ i 1) used out best))
+          (t (let* ((c0 (rect-center a)) (mid (at c0 i))
+                    (lo (put c0 i (f64- mid step))) (hi (put c0 i (f64+ mid step)))
+                    (fl (score s lo)) (fh (score s hi)))
+               (sample s a level step (fx+ i 1) (fx+ used 2)
+                 (sort-probe (make-probe i lo hi fl fh used) out nil) (improve (improve best lo fl) hi fh))))))
+
+  ;; Each earlier (better) probed axis is inherited by the later sibling rectangles.
+  (def- trisect ((s Search) (a Rect) (ps (list Probe)) (ds i32-vec) (depth i64) (bs (list Bucket))) -> (list Bucket)
+    (if (null ps) (enqueue bs nil (key s depth) (make-rect (rect-center a) ds depth (rect-score a) (rect-serial a)))
+      (let* ((p (car ps)) (i (probe-axis p)) (dd (put ds i (fx+ (at ds i) 1)))
+             (d (fx+ depth 1)) (k (key s d)) (id (probe-id p)))
+        (trisect s a (cdr ps) dd d
+          (enqueue (enqueue bs nil k (make-rect (probe-minus p) dd d (probe-fm p) id)) nil k
+            (make-rect (probe-plus p) dd d (probe-fp p) (fx+ id 1)))))))
+
+  ;; Process a size bracket from the round snapshot. DIRECT-L picks one representative.
+  (def- divide ((s Search) (st Progress) (k i64) (f0 f64)) -> Progress
+    (let* ((bs (progress-buckets st)) (p (head-at bs k)) (used (progress-used st)))
+      (if (and (rect-p p) (f64= (rect-score p) f0) (fx<= (fx+ used 2) (search-budget s)))
+        (let* ((level (fx/ (rect-depth p) (search-n s)))
+               (probes (sample s p level (third-power (fx+ level 1) 1.0) 0 used nil (progress-best st)))
+               (next (make-progress (trisect s p (at probes 0) (rect-divisions p) (rect-depth p) (cdr (take-rect bs nil k)))
+                       (at probes 2) (at probes 1))))
+          (if (or (search-local s) (not (g/gopt-finite? f0))) next (divide s next k f0)))
+        st)))
+
+  ;; Children of classic DIRECT go in earlier, smaller brackets, already processed this round.
+  (def- sweep ((s Search) (st Progress) (ks (list i64))) -> Progress
+    (if (or (null ks) (fx> (fx+ (progress-used st) 2) (search-budget s))) st
+      (let* ((k (car ks)) (p (head-at (progress-buckets st) k)))
+        (sweep s (if (rect-p p) (divide s st k (rect-score p)) st) (cdr ks)))))
+
+  ;; Return only an actually evaluated finite point.
+  (def- finish ((s Search) (st Progress) (why sym)) -> (r/Result g/GoptAnswer str)
+    (let ((p (progress-best st)))
+      (if (g/gopt-finite? (cdr p))
+        (r/Ok (vec (g/gopt-unbox (search-lo s) (search-hi s) (car p)) (cdr p) (progress-used st) why))
+        (r/Err "gopt: DIRECT found no finite objective"))))
+
+  ;; A round stops cleanly on precision or either hard budget.
+  (def- iterate ((s Search) (st Progress)) -> (r/Result g/GoptAnswer str)
+    (if (fx> (fx+ (progress-used st) 2) (search-budget s)) (finish s st 'budget)
+      (let* ((bs (progress-buckets st)) (best (cdr (progress-best st)))
+             (scale (max-score s bs (if (and (g/gopt-finite? best) (f64> (g/gopt-abs best) 0.0)) (g/gopt-abs best) 1.0)))
+             (f0 (f64/ best scale)) (tgt (f64- f0 (f64* (search-eps s) (g/gopt-abs f0))))
+             (ks (potential (hull s bs scale nil) tgt nil))
+             (k (if (null ks) (largest s bs -1) -1))
+             (next (sweep s st (if (fx>= k 0) (list k) ks))))
+        (if (fx= (progress-used next) (progress-used st)) (finish s st 'precision) (iterate s next)))))
+
+  ;; Minimize in a finite box without random input or local polish.
+  ;; Epsilon is the original DIRECT relative-improvement guard; DIRECT-L changes the size measure.
+  (def (gopt-direct-solve policy) ((obj g/GoptObjective) (lo f64-vec) (hi f64-vec) (mode sym) (eps f64)
+                                 (max-evals int) (max-rects int) (lim policy)) -> (r/Result g/GoptAnswer str)
+    (match (g/gopt-check-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok caps)
+       (let ((n (len lo)) (cap (car caps)))
+         (if (not (and (g/gopt-box? lo hi cap) (fx<= n 256)
+                       (fixnump max-evals) (g/gopt-bounded? max-evals 1 (cdr caps))
+                       (fixnump max-rects) (g/gopt-bounded? max-rects 1 33554432)
+                       (fx<= max-rects (fx/ cap (fx* 2 n)))
+                       (g/gopt-ge? eps 0.0) (g/gopt-le? eps 1.0) (or (eq mode 'direct) (eq mode 'direct-l))))
+           (r/Err "gopt: invalid DIRECT input")
+           (let* ((s (make-search obj lo hi n (if (fx< max-evals max-rects) max-evals max-rects) eps (eq mode 'direct-l)))
+                  (x (f64-vec-make n 0.5)) (v (score s x))
+                  (a (make-rect x (i32-vec-make n 0) 0 v 0)))
+             (iterate s (make-progress (list (make-bucket 0 (Node 1 a (Empty) (Empty)))) (cons x v) 1)))))))))
