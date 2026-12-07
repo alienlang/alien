@@ -3150,6 +3150,7 @@
       (run-reject-check repo-dir alien tmp-dir "mvg-private-options.aln" "mvg raw BA policy constructor is private"
         "(import exp.mvg_ba :as b)\n(def main () (b/make-mvgbaoptions 5 0.01 'l2 1.0 t -1))\n" "not exported")
       (transcript-parity repo-dir alien tmp-dir "exp_mvg_sfm" "tests/exp_mvg_sfm_test.aln")
+      (transcript-parity repo-dir alien tmp-dir "exp_mvg_scale" "tests/exp_mvg_scale_test.aln")
       (run-mvg-edge repo-dir alien tmp-dir))))
 
 ;; Enforces both collector and process memory bounds for the pure malformed-input corpus.
