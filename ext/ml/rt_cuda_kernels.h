@@ -447,6 +447,12 @@ static void rt_cuda_shutdown(RtState *st) {
                 st->kernels[i].in_use = false;
             }
         }
+        (void)rt_dlpack_pool_sync(st);
+        if (st->dlpack_pool_ev && st->cu.cuEventDestroy_v2) {
+            (void)st->cu.cuEventDestroy_v2(st->dlpack_pool_ev);
+            st->dlpack_pool_ev = NULL;
+        }
+        st->dlpack_pool_ev_pending = false;
         for (int i = 0; i < st->cu_pool_len; ++i) {
             if (st->cu_pool[i].dev_ptr) {
                 st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
@@ -488,6 +494,9 @@ static bool rt_streams_has_parked(const RtState *st); /* rt_cuda_streams.h */
 static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, size_t *out_alloc) {
     size_t alloc = rt_cuda_align_alloc(nbytes);
     if (!rt_cgraph_reserve_owned(st)) return false;
+    if (!st->cu.is_capturing && st->dlpack_pool_ev_pending && st->dlpack_pool_stream != st->cu.stream) {
+        if (!rt_dlpack_pool_sync(st)) return false;
+    }
     for (int i = 0; i < st->cu_pool_len; ++i) {
         if (st->cu_pool[i].alloc_bytes == alloc) {
             CUdeviceptr p = st->cu_pool[i].dev_ptr;

@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import gc
+import os
 import sys
+import weakref
 from pathlib import Path
 
 import torch
@@ -20,7 +23,15 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import alien_torch_backend as atb
-from alien_torch_backend.runtime import RT_DLPACK_STREAM_RESTORE, RtDlPlanStats, RtDlPtrArg, get_session
+from alien_torch_backend.runtime import (
+    RT_DLPACK_RUN_ASYNC,
+    RT_DLPACK_RUN_NO_CGRAPH,
+    RT_DLPACK_STREAM_RESTORE,
+    TORCH_TO_RT_DTYPE,
+    RtDlPlanStats,
+    RtDlPtrArg,
+    get_session,
+)
 
 
 def test_dlpack_c_api() -> None:
@@ -272,6 +283,223 @@ def test_adversarial_regressions() -> None:
     print("[PASS] test_adversarial_regressions")
 
 
+def test_zero_copy_eager_pool_and_slice_scatter() -> None:
+    """Verify zero-copy direct eager outputs, pool trimming, multi-stream switches, and aten.slice_scatter."""
+    torch.manual_seed(17)
+    dev = torch.device("cuda:0")
+    sess = get_session(dev)
+
+    # 1. C API direct eager outputs + overlapping input/output alias fallback + pool cap=0 + multi-stream switch
+    plan_txt = "INPUTS 2;OUTPUTS 2 0 1;NOPS 2;GEMM p:0 p:1 32 64 16 0 0;FILL f32 64 2.5"
+    pid = sess.create_plan(plan_txt)
+    a = torch.randn(32, 16, device=dev, dtype=torch.float32)
+    b = torch.randn(16, 64, device=dev, dtype=torch.float32)
+    out0 = torch.empty(32, 64, device=dev, dtype=torch.float32)
+    out1 = torch.empty(64, device=dev, dtype=torch.float32)
+    in_arr = (RtDlPtrArg * 2)(
+        RtDlPtrArg(a.data_ptr(), a.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0),
+        RtDlPtrArg(b.data_ptr(), b.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0),
+    )
+    out_arr = (RtDlPtrArg * 2)(
+        RtDlPtrArg(out0.data_ptr(), out0.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0),
+        RtDlPtrArg(out1.data_ptr(), out1.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0),
+    )
+    old_cap = os.environ.get("ALIEN_ML_CUDA_POOL_MAX_MB")
+    try:
+        os.environ["ALIEN_ML_CUDA_POOL_MAX_MB"] = "0"
+        s1 = torch.cuda.Stream(device=dev)
+        s2 = torch.cuda.Stream(device=dev)
+        for strm in (s1, s2, torch.cuda.current_stream(dev)):
+            with torch.cuda.stream(strm):
+                sess.run_plan_ptrs(
+                    pid,
+                    torch._C._cuda_getCurrentRawStream(0),
+                    in_arr,
+                    2,
+                    out_arr,
+                    2,
+                    RT_DLPACK_RUN_ASYNC | RT_DLPACK_RUN_NO_CGRAPH,
+                )
+            strm.synchronize()
+            ref = a @ b
+            assert (out0 - ref).abs().max().item() < 1e-4
+            assert torch.equal(out1, torch.full((64,), 2.5, device=dev, dtype=torch.float32))
+        # In-place input/output overlap must safely bypass direct target and still produce exact result.
+        sq_plan = sess.create_plan("INPUTS 2;OUTPUTS 1 0;NOPS 1;GEMM p:0 p:1 32 32 32 0 0")
+        m_a = torch.randn(32, 32, device=dev, dtype=torch.float32)
+        m_b = torch.randn(32, 32, device=dev, dtype=torch.float32)
+        ref_sq = m_a @ m_b
+        m_in = (RtDlPtrArg * 2)(
+            RtDlPtrArg(m_a.data_ptr(), m_a.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0),
+            RtDlPtrArg(m_b.data_ptr(), m_b.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0),
+        )
+        m_out = (RtDlPtrArg * 1)(
+            RtDlPtrArg(m_a.data_ptr(), m_a.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0),
+        )
+        sess.run_plan_ptrs(
+            sq_plan,
+            torch._C._cuda_getCurrentRawStream(0),
+            m_in,
+            2,
+            m_out,
+            1,
+            RT_DLPACK_RUN_NO_CGRAPH,
+        )
+        torch.cuda.synchronize()
+        assert (m_a - ref_sq).abs().max().item() < 1e-4
+        sess.free_plan(sq_plan)
+    finally:
+        sess.free_plan(pid)
+        if old_cap is None:
+            os.environ.pop("ALIEN_ML_CUDA_POOL_MAX_MB", None)
+        else:
+            os.environ["ALIEN_ML_CUDA_POOL_MAX_MB"] = old_cap
+
+    # 2. aten.slice_scatter (QKV chunk backward + non-unit step + negative dim + BF16 & FP32)
+    for dt, min_cos in ((torch.float32, 0.999999), (torch.bfloat16, 0.9995)):
+        def fn_qkv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            qkv = x @ w
+            q, k, v = qkv.chunk(3, dim=-1)
+            scores = torch.bmm(q, k.transpose(1, 2)) * (24.0 ** -0.5)
+            return torch.bmm(torch.softmax(scores, dim=-1), v)
+
+        x_ref = torch.randn(8, 16, 24, device=dev, dtype=dt, requires_grad=True)
+        w_ref = torch.randn(24, 72, device=dev, dtype=dt, requires_grad=True)
+        x_aln = x_ref.detach().clone().requires_grad_(True)
+        w_aln = w_ref.detach().clone().requires_grad_(True)
+        c_qkv = torch.compile(fn_qkv, backend="alien", options={"enable_cgraph": False, "debug_fallback_raise": True})
+        y_ref = fn_qkv(x_ref, w_ref)
+        y_ref.mean().backward()
+        y_aln = c_qkv(x_aln, w_aln)
+        y_aln.mean().backward()
+        torch.cuda.synchronize()
+        assert F.cosine_similarity(y_ref.float().flatten(), y_aln.float().flatten(), dim=0).item() > min_cos
+        assert F.cosine_similarity(x_ref.grad.float().flatten(), x_aln.grad.float().flatten(), dim=0).item() > min_cos
+        assert F.cosine_similarity(w_ref.grad.float().flatten(), w_aln.grad.float().flatten(), dim=0).item() > min_cos
+
+    # Non-unit step & negative start/end direct aten.slice_scatter test
+    def fn_sscat(base: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+        return torch.slice_scatter(base, src, dim=1, start=1, end=9, step=2)
+
+    c_sscat = torch.compile(fn_sscat, backend="alien", options={"enable_cgraph": False, "debug_fallback_raise": True})
+    base_t = torch.arange(4 * 12 * 5, device=dev, dtype=torch.float32).reshape(4, 12, 5)
+    src_t = torch.randn(4, 4, 5, device=dev, dtype=torch.float32)
+    assert torch.equal(fn_sscat(base_t, src_t), c_sscat(base_t, src_t))
+
+    # 3. Capped slab fallback (ALIEN_TORCH_MAX_SLAB_MB=0) + min-cut remat training parity
+    old_slab = os.environ.get("ALIEN_TORCH_MAX_SLAB_MB")
+    try:
+        os.environ["ALIEN_TORCH_MAX_SLAB_MB"] = "0"
+        m_ref = nn.Sequential(nn.Linear(32, 64), nn.SiLU(), nn.Linear(64, 32)).to(dev)
+        m_aln = copy.deepcopy(m_ref)
+        m_cmp = torch.compile(m_aln, backend="alien", options={"enable_cgraph": False, "debug_fallback_raise": True})
+        x_in = torch.randn(16, 32, device=dev)
+        m_ref(x_in).sum().backward()
+        m_cmp(x_in).sum().backward()
+        torch.cuda.synchronize()
+        for p1, p2 in zip(m_ref.parameters(), m_aln.parameters()):
+            assert (p1.grad - p2.grad).abs().max().item() < 1e-4
+    finally:
+        if old_slab is None:
+            os.environ.pop("ALIEN_TORCH_MAX_SLAB_MB", None)
+        else:
+            os.environ["ALIEN_TORCH_MAX_SLAB_MB"] = old_slab
+
+    # 4. Step-0 dynamic input must NOT be strongly pinned in _CompiledBucket (weakref zero-pinning check)
+    c_pin = torch.compile(lambda t: t * 2.0 + 1.0, backend="alien", options={"enable_cgraph": False})
+    tmp_x = torch.randn(64, 64, device=dev)
+    wref = weakref.ref(tmp_x)
+    _ = c_pin(tmp_x)
+    torch.cuda.synchronize()
+    del tmp_x
+    gc.collect()
+    assert wref() is None, "Compiled bucket must not pin dynamic activation tensors after Step 0"
+
+    # 5. Misaligned caller output pointer (4B aligned slice view) must safely fall back without MISALIGNED_ADDRESS
+    mis_buf = torch.empty(32 * 64 + 1, device=dev, dtype=torch.float32)
+    mis_out = mis_buf[1:].view(32, 64)
+    assert (mis_out.data_ptr() & 15) != 0
+    mis_plan = sess.create_plan("INPUTS 2;OUTPUTS 1 0;NOPS 1;GEMM p:0 p:1 32 64 16 0 0")
+    try:
+        m_in = (RtDlPtrArg * 2)(
+            RtDlPtrArg(a.data_ptr(), a.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0),
+            RtDlPtrArg(b.data_ptr(), b.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0),
+        )
+        m_out = (RtDlPtrArg * 1)(
+            RtDlPtrArg(mis_out.data_ptr(), mis_out.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0),
+        )
+        sess.run_plan_ptrs(
+            mis_plan,
+            torch._C._cuda_getCurrentRawStream(0),
+            m_in,
+            2,
+            m_out,
+            1,
+            RT_DLPACK_RUN_NO_CGRAPH,
+        )
+        torch.cuda.synchronize()
+        assert (mis_out - (a @ b)).abs().max().item() < 1e-4
+
+        # 6. Destroyed temporary CUstream after async eager run must remain valid via CUevent sync
+        s_tmp = torch.cuda.Stream(device=dev)
+        with torch.cuda.stream(s_tmp):
+            sess.run_plan_ptrs(
+                mis_plan,
+                torch._C._cuda_getCurrentRawStream(0),
+                m_in,
+                2,
+                m_out,
+                1,
+                RT_DLPACK_RUN_ASYNC | RT_DLPACK_RUN_NO_CGRAPH,
+            )
+        s_tmp.synchronize()
+        del s_tmp
+        gc.collect()
+        old_cap2 = os.environ.get("ALIEN_ML_CUDA_POOL_MAX_MB")
+        try:
+            os.environ["ALIEN_ML_CUDA_POOL_MAX_MB"] = "0"
+            sess.run_plan_ptrs(
+                mis_plan,
+                torch._C._cuda_getCurrentRawStream(0),
+                m_in,
+                2,
+                m_out,
+                1,
+                RT_DLPACK_RUN_NO_CGRAPH,
+            )
+            torch.cuda.synchronize()
+            assert (mis_out - (a @ b)).abs().max().item() < 1e-4
+        finally:
+            if old_cap2 is None:
+                os.environ.pop("ALIEN_ML_CUDA_POOL_MAX_MB", None)
+            else:
+                os.environ["ALIEN_ML_CUDA_POOL_MAX_MB"] = old_cap2
+    finally:
+        sess.free_plan(mis_plan)
+
+    # 7. slice_scatter huge step (> 2^32) + non-aliasing full/empty fast-paths
+    def fn_big_step(base: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+        return torch.slice_scatter(base, src, dim=0, start=0, end=10, step=(1 << 32) + 1)
+
+    c_big_step = torch.compile(fn_big_step, backend="alien", options={"enable_cgraph": False, "debug_fallback_raise": True})
+    bs_base = torch.arange(10, device=dev, dtype=torch.float32)
+    bs_src = torch.tensor([99.0], device=dev, dtype=torch.float32)
+    assert torch.equal(fn_big_step(bs_base, bs_src), c_big_step(bs_base, bs_src))
+
+    def fn_full_sscat(base: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+        return torch.slice_scatter(base, src, dim=0, start=0, end=8, step=1)
+
+    c_full_sscat = torch.compile(fn_full_sscat, backend="alien", options={"enable_cgraph": False, "debug_fallback_raise": True})
+    f_base = torch.zeros(8, device=dev, dtype=torch.float32)
+    f_src = torch.ones(8, device=dev, dtype=torch.float32)
+    f_out = c_full_sscat(f_base, f_src)
+    assert f_out.data_ptr() != f_src.data_ptr() and f_out.data_ptr() != f_base.data_ptr()
+    f_out.add_(5.0)
+    assert torch.equal(f_src, torch.ones(8, device=dev, dtype=torch.float32))
+
+    print("[PASS] test_zero_copy_eager_pool_and_slice_scatter")
+
+
 if __name__ == "__main__":
     if not torch.cuda.is_available():
         print("[SKIP] CUDA not available")
@@ -280,4 +508,5 @@ if __name__ == "__main__":
     test_recsys_mlp_dcn_bmm_parity()
     test_attention_and_dynamic_buckets_and_fallback()
     test_adversarial_regressions()
+    test_zero_copy_eager_pool_and_slice_scatter()
     print("ALL ALIEN_TORCH_BACKEND OSS TESTS PASSED!")

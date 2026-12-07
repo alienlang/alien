@@ -1682,6 +1682,158 @@ L_DONE:
     return name, ptx
 
 
+def emit_slice_scatter_ptx(
+    dt: str,
+    d_dim: int,
+    inner: int,
+    start: int,
+    end: int,
+    step: int,
+    src_dim: int,
+    total_numel: int,
+) -> Tuple[str, str]:
+    """Fused aten.slice_scatter along flattened [outer, d_dim, inner] in 1 launch."""
+    eb = DTYPE_BYTES[dt]
+    shift = {1: 0, 2: 1, 4: 2, 8: 3}[eb]
+    if start < end and step > (end - start):
+        step = end - start
+    total_w = d_dim * inner
+    src_w = src_dim * inner
+    use_u32 = (
+        total_numel <= 0x7FFFFFFF
+        and total_w <= 0x7FFFFFFF
+        and src_w <= 0x7FFFFFFF
+        and step <= 0x7FFFFFFF
+    )
+    tag = f"{dt}_d{d_dim}_i{inner}_s{start}_e{end}_st{step}_sd{src_dim}_u{int(use_u32)}"
+    name = f"alien_sscat_{dt}_{hashlib.sha256(tag.encode('utf-8')).hexdigest()[:12]}"
+
+    if eb == 1:
+        cp_self = "  ld.global.u8 %r_v, [%rd_t];\n  st.global.u8 [%rd_u], %r_v;\n"
+        cp_src = "  ld.global.u8 %r_v, [%rd_t];\n  st.global.u8 [%rd_u], %r_v;\n"
+    elif eb == 2:
+        cp_self = "  ld.global.u16 %bh0, [%rd_t];\n  st.global.u16 [%rd_u], %bh0;\n"
+        cp_src = "  ld.global.u16 %bh0, [%rd_t];\n  st.global.u16 [%rd_u], %bh0;\n"
+    elif eb == 4:
+        cp_self = "  ld.global.u32 %r_v, [%rd_t];\n  st.global.u32 [%rd_u], %r_v;\n"
+        cp_src = "  ld.global.u32 %r_v, [%rd_t];\n  st.global.u32 [%rd_u], %r_v;\n"
+    else:
+        cp_self = "  ld.global.u64 %rd_v, [%rd_t];\n  st.global.u64 [%rd_u], %rd_v;\n"
+        cp_src = "  ld.global.u64 %rd_v, [%rd_t];\n  st.global.u64 [%rd_u], %rd_v;\n"
+
+    sh_dst = f"  shl.b64 %rd_u, %rd_idx, {shift};\n" if shift else "  mov.u64 %rd_u, %rd_idx;\n"
+    sh_src = f"  shl.b64 %rd_t, %rd_src, {shift};\n" if shift else "  mov.u64 %rd_t, %rd_src;\n"
+    sh_self = f"  shl.b64 %rd_t, %rd_idx, {shift};\n" if shift else "  mov.u64 %rd_t, %rd_idx;\n"
+
+    def _u32_divrem(num: str, dval: int, q: str, r: str) -> str:
+        if dval == 1:
+            return f"  mov.u32 {q}, {num};\n  mov.u32 {r}, 0;\n"
+        if (dval & (dval - 1)) == 0:
+            sh = dval.bit_length() - 1
+            return f"  shr.u32 {q}, {num}, {sh};\n  and.b32 {r}, {num}, {dval - 1};\n"
+        return f"  div.u32 {q}, {num}, {dval};\n  rem.u32 {r}, {num}, {dval};\n"
+
+    def _u64_divrem(num: str, dval: int, q: str, r: str) -> str:
+        if dval == 1:
+            return f"  mov.u64 {q}, {num};\n  mov.u64 {r}, 0;\n"
+        if (dval & (dval - 1)) == 0:
+            sh = dval.bit_length() - 1
+            return f"  shr.u64 {q}, {num}, {sh};\n  and.b64 {r}, {num}, {dval - 1};\n"
+        return f"  div.u64 {q}, {num}, {dval};\n  rem.u64 {r}, {num}, {dval};\n"
+
+    if use_u32:
+        decomp = (
+            "  cvt.u32.u64 %r_i, %rd_idx;\n"
+            + _u32_divrem("%r_i", total_w, "%r_row", "%r_col")
+            + _u32_divrem("%r_col", inner, "%r_d", "%r_inn")
+            + f"  setp.lt.u32 %p1, %r_d, {start};\n"
+            + f"  setp.ge.u32 %p2, %r_d, {end};\n"
+            + "  or.pred %p1, %p1, %p2;\n"
+            + "  @%p1 bra L_SELF;\n"
+            + f"  sub.u32 %r_rel, %r_d, {start};\n"
+        )
+        if step > 1:
+            decomp += (
+                _u32_divrem("%r_rel", step, "%r_sd", "%r_rm")
+                + "  setp.ne.u32 %p1, %r_rm, 0;\n"
+                + "  @%p1 bra L_SELF;\n"
+            )
+        else:
+            decomp += "  mov.u32 %r_sd, %r_rel;\n"
+        decomp += (
+            f"  mad.lo.u32 %r_s0, %r_row, {src_dim}, %r_sd;\n"
+            + (f"  mad.lo.u32 %r_s1, %r_s0, {inner}, %r_inn;\n" if inner != 1 else "  mov.u32 %r_s1, %r_s0;\n")
+            + "  cvt.u64.u32 %rd_src, %r_s1;\n"
+        )
+    else:
+        decomp = (
+            _u64_divrem("%rd_idx", total_w, "%rd_row", "%rd_col")
+            + _u64_divrem("%rd_col", inner, "%rd_d", "%rd_inn")
+            + f"  setp.lt.u64 %p1, %rd_d, {start};\n"
+            + f"  setp.ge.u64 %p2, %rd_d, {end};\n"
+            + "  or.pred %p1, %p1, %p2;\n"
+            + "  @%p1 bra L_SELF;\n"
+            + f"  sub.u64 %rd_rel, %rd_d, {start};\n"
+        )
+        if step > 1:
+            decomp += (
+                _u64_divrem("%rd_rel", step, "%rd_sd", "%rd_rm")
+                + "  setp.ne.u64 %p1, %rd_rm, 0;\n"
+                + "  @%p1 bra L_SELF;\n"
+            )
+        else:
+            decomp += "  mov.u64 %rd_sd, %rd_rel;\n"
+        decomp += (
+            f"  mad.lo.u64 %rd_s0, %rd_row, {src_dim}, %rd_sd;\n"
+            + (f"  mad.lo.u64 %rd_src, %rd_s0, {inner}, %rd_inn;\n" if inner != 1 else "  mov.u64 %rd_src, %rd_s0;\n")
+        )
+
+    ptx = f"""{PTX_HEADER}
+.visible .entry {name}(
+  .param .u64 p_self, .param .s64 n_self,
+  .param .u64 p_src, .param .s64 n_src,
+  .param .u64 py, .param .s64 ny,
+  .param .s64 p_total
+)
+{{
+  .reg .pred %p<3>;
+  .reg .b16 %bh<2>;
+  .reg .u32 %r0, %r1, %r2, %r3, %r4, %r5, %r_v, %r_i, %r_row, %r_col, %r_d, %r_inn, %r_rel, %r_sd, %r_rm, %r_s0, %r_s1;
+  .reg .u64 %rd_self, %rd_psrc, %rdy, %rd_tot, %rd_idx, %rd_stride, %rd_row, %rd_col, %rd_d, %rd_inn, %rd_rel, %rd_sd, %rd_rm, %rd_s0, %rd_src, %rd_t, %rd_u, %rd_v;
+
+  ld.param.u64 %rd_self, [p_self];
+  ld.param.u64 %rd_psrc, [p_src];
+  ld.param.u64 %rdy, [py];
+  ld.param.u64 %rd_tot, [p_total];
+
+  mov.u32 %r0, %ctaid.x;
+  mov.u32 %r1, %ntid.x;
+  mov.u32 %r2, %tid.x;
+  mad.lo.u32 %r3, %r0, %r1, %r2;
+  cvt.u64.u32 %rd_idx, %r3;
+  mov.u32 %r4, %nctaid.x;
+  mul.lo.u32 %r5, %r4, %r1;
+  cvt.u64.u32 %rd_stride, %r5;
+
+L_LOOP:
+  setp.ge.u64 %p0, %rd_idx, %rd_tot;
+  @%p0 bra L_DONE;
+{decomp}{sh_src}  add.u64 %rd_t, %rd_psrc, %rd_t;
+{sh_dst}  add.u64 %rd_u, %rdy, %rd_u;
+{cp_src}  add.u64 %rd_idx, %rd_idx, %rd_stride;
+  bra L_LOOP;
+L_SELF:
+{sh_self}  add.u64 %rd_t, %rd_self, %rd_t;
+{sh_dst}  add.u64 %rd_u, %rdy, %rd_u;
+{cp_self}  add.u64 %rd_idx, %rd_idx, %rd_stride;
+  bra L_LOOP;
+L_DONE:
+  ret;
+}}
+"""
+    return name, ptx
+
+
 def emit_embedding_fwd_ptx(dt: str, idx_dt: str) -> Tuple[str, str]:
     """Coalesced embedding table lookup out[i, d] = weight[indices[i], d] (bx=256)."""
     name = f"alien_emb_fwd_{dt}_{idx_dt}"
