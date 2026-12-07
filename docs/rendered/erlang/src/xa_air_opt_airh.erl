@@ -2926,37 +2926,43 @@ xa_air_opt_h_inline_leaf_rt_p(RtName) ->
 %% 2-pass cap in `xa-air-opt-h-inline-local-fns`). Rejects `ret-guard`/`handler`/`noinline`/`unique`/`caps`/
 %% `safepoint` attrs (accepting only absent or `(cap ffi)` matching `xa-air-opt-h-inline-call-rt-ok-p`), `unique`
 %% facts, `unique` dsts, and enforces immutable-data args. Enables fast-path / cold-slow-path helper inlining.
+%% Under the `keep-frames` data-kinds flag (`xa-air-opt-h-inline-mod`) it accepts none: the callee's frame is live
+%% across such a non-tail call, so cloning it would drop that frame from runtime backtraces.
 xa_air_opt_h_inline_dir_call_ok_p(Opstr, CalleeName, Valtbl, DataKinds, Args, Attrs, Facts, Dsts) ->
-    case ((Opstr =:= "call") orelse (Opstr =:= "call.u")) of
+    case al_null(maps:get('keep-frames', DataKinds, nil)) of
         true ->
-            case (is_list(Args) andalso Args =/= []) of
+            case ((Opstr =:= "call") orelse (Opstr =:= "call.u")) of
                 true ->
-                    case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
+                    case (is_list(Args) andalso Args =/= []) of
                         true ->
-                            case (not (al_str(xa_air_v_op_arg1(al_car(Args))) =:= CalleeName)) of
+                            case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
                                 true ->
-                                    case (not al_truthy(xa_air_v_has_attr_p(Attrs, "ret-guard"))) of
+                                    case (not (al_str(xa_air_v_op_arg1(al_car(Args))) =:= CalleeName)) of
                                         true ->
-                                            case (not al_truthy(xa_air_v_has_attr_p(Attrs, "handler"))) of
+                                            case (not al_truthy(xa_air_v_has_attr_p(Attrs, "ret-guard"))) of
                                                 true ->
-                                                    case (not al_truthy(xa_air_v_has_attr_p(Attrs, "noinline"))) of
+                                                    case (not al_truthy(xa_air_v_has_attr_p(Attrs, "handler"))) of
                                                         true ->
-                                                            case al_truthy(begin
-                                                                Ca = xa_air_v_get_attr(Attrs, "cap"),
-                                                                ((Ca =:= nil orelse Ca =:= []) orelse (al_str(al_cdr(Ca)) =:= "ffi"))
-                                                            end) of
+                                                            case (not al_truthy(xa_air_v_has_attr_p(Attrs, "noinline"))) of
                                                                 true ->
-                                                                    case (not al_truthy(xa_air_v_has_attr_p(Attrs, "caps"))) of
+                                                                    case al_truthy(begin
+                                                                        Ca = xa_air_v_get_attr(Attrs, "cap"),
+                                                                        ((Ca =:= nil orelse Ca =:= []) orelse (al_str(al_cdr(Ca)) =:= "ffi"))
+                                                                    end) of
                                                                         true ->
-                                                                            case (not al_truthy(xa_air_v_has_attr_p(Attrs, "safepoint"))) of
+                                                                            case (not al_truthy(xa_air_v_has_attr_p(Attrs, "caps"))) of
                                                                                 true ->
-                                                                                    case (not al_truthy(xa_air_v_has_attr_p(Attrs, "unique"))) of
+                                                                                    case (not al_truthy(xa_air_v_has_attr_p(Attrs, "safepoint"))) of
                                                                                         true ->
-                                                                                            case (not al_truthy(xa_air_v_has_fact_p(Facts, "unique"))) of
+                                                                                            case (not al_truthy(xa_air_v_has_attr_p(Attrs, "unique"))) of
                                                                                                 true ->
-                                                                                                    case (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(Dsts, Valtbl))) of
+                                                                                                    case (not al_truthy(xa_air_v_has_fact_p(Facts, "unique"))) of
                                                                                                         true ->
-                                                                                                            xa_air_opt_h_inline_data_ok_p(Args, DataKinds);
+                                                                                                            case (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(Dsts, Valtbl))) of
+                                                                                                                true ->
+                                                                                                                    xa_air_opt_h_inline_data_ok_p(Args, DataKinds);
+                                                                                                                false -> nil
+                                                                                                            end;
                                                                                                         false -> nil
                                                                                                     end;
                                                                                                 false -> nil
@@ -5398,7 +5404,8 @@ xa_air_opt_h_known_clo_local(Funcs) ->
         false -> xa_air_opt_h_known_clo_fns(Funcs, Targets, nil)
     end.
 
-%% Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA.
+%% Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
+%% M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
 xa_air_opt_h_inline_m4b_fns(Funcs, DataKinds) ->
     xa_air_ipa_ret_sroa(
         xa_air_opt_h_inline_local_fns(
@@ -5409,12 +5416,14 @@ xa_air_opt_h_inline_m4b_fns(Funcs, DataKinds) ->
     ).
 
 %% Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
+%% Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
+%% non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
 xa_air_opt_h_inline_mod(Hmod) ->
     case (not ((is_list(Hmod) andalso Hmod =/= []) andalso (al_car(Hmod) =:= 'air-mod'))) of
         true -> Hmod;
         false ->
             Funcs = xa_air_mod_funcs(Hmod),
-            DataKinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(Hmod), #{}),
+            DataKinds = al_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(Hmod), #{}), 'keep-frames', true),
             Nfuns = xa_air_ipa_ret_sroa(
                 xa_air_opt_h_inline_local_fns(
                     xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds),

@@ -2121,6 +2121,8 @@ def xa_air_opt_h_inline_leaf_rt_p(rt_name):
 # 2-pass cap in `xa-air-opt-h-inline-local-fns`). Rejects `ret-guard`/`handler`/`noinline`/`unique`/`caps`/
 # `safepoint` attrs (accepting only absent or `(cap ffi)` matching `xa-air-opt-h-inline-call-rt-ok-p`), `unique`
 # facts, `unique` dsts, and enforces immutable-data args. Enables fast-path / cold-slow-path helper inlining.
+# Under the `keep-frames` data-kinds flag (`xa-air-opt-h-inline-mod`) it accepts none: the callee's frame is live
+# across such a non-tail call, so cloning it would drop that frame from runtime backtraces.
 def xa_air_opt_h_inline_dir_call_ok_p(opstr, callee_name, valtbl, data_kinds, args, attrs, facts, dsts):
     return (
         (
@@ -2135,47 +2137,51 @@ def xa_air_opt_h_inline_dir_call_ok_p(opstr, callee_name, valtbl, data_kinds, ar
                                             (
                                                 (
                                                     (
-                                                        xa_air_opt_h_inline_data_ok_p(args, data_kinds)
-                                                        if (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(dsts, valtbl)))
+                                                        (
+                                                            xa_air_opt_h_inline_data_ok_p(args, data_kinds)
+                                                            if (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(dsts, valtbl)))
+                                                            else None
+                                                        )
+                                                        if (not al_truthy(xa_air_v_has_fact_p(facts, "unique")))
                                                         else None
                                                     )
-                                                    if (not al_truthy(xa_air_v_has_fact_p(facts, "unique")))
+                                                    if (not al_truthy(xa_air_v_has_attr_p(attrs, "unique")))
                                                     else None
                                                 )
-                                                if (not al_truthy(xa_air_v_has_attr_p(attrs, "unique")))
+                                                if (not al_truthy(xa_air_v_has_attr_p(attrs, "safepoint")))
                                                 else None
                                             )
-                                            if (not al_truthy(xa_air_v_has_attr_p(attrs, "safepoint")))
+                                            if (not al_truthy(xa_air_v_has_attr_p(attrs, "caps")))
                                             else None
                                         )
-                                        if (not al_truthy(xa_air_v_has_attr_p(attrs, "caps")))
+                                        if al_truthy((
+                                            lambda ca:
+                                                (al_bool((ca is None)) or al_equal(str(tail(ca)), "ffi"))
+                                        )(xa_air_v_get_attr(attrs, "cap")))
                                         else None
                                     )
-                                    if al_truthy((
-                                        lambda ca:
-                                            (al_bool((ca is None)) or al_equal(str(tail(ca)), "ffi"))
-                                    )(xa_air_v_get_attr(attrs, "cap")))
+                                    if (not al_truthy(xa_air_v_has_attr_p(attrs, "noinline")))
                                     else None
                                 )
-                                if (not al_truthy(xa_air_v_has_attr_p(attrs, "noinline")))
+                                if (not al_truthy(xa_air_v_has_attr_p(attrs, "handler")))
                                 else None
                             )
-                            if (not al_truthy(xa_air_v_has_attr_p(attrs, "handler")))
+                            if (not al_truthy(xa_air_v_has_attr_p(attrs, "ret-guard")))
                             else None
                         )
-                        if (not al_truthy(xa_air_v_has_attr_p(attrs, "ret-guard")))
+                        if (not al_equal(str(xa_air_v_op_arg1(head(args))), callee_name))
                         else None
                     )
-                    if (not al_equal(str(xa_air_v_op_arg1(head(args))), callee_name))
+                    if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
                     else None
                 )
-                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+                if pairp(args)
                 else None
             )
-            if pairp(args)
+            if (al_equal(opstr, "call") or al_equal(opstr, "call.u"))
             else None
         )
-        if (al_equal(opstr, "call") or al_equal(opstr, "call.u"))
+        if (data_kinds.get(sym("keep-frames")) is None)
         else None
     )
 
@@ -3832,7 +3838,8 @@ def xa_air_opt_h_known_clo_local(funcs):
     else:
         return xa_air_opt_h_known_clo_fns(funcs, targets, None)
 
-# Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA.
+# Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
+# M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
 def xa_air_opt_h_inline_m4b_fns(funcs, data_kinds):
     return xa_air_ipa_ret_sroa(
         xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
@@ -3843,12 +3850,14 @@ def xa_air_opt_h_inline_m4b_fns(funcs, data_kinds):
     )
 
 # Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
+# Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
+# non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
 def xa_air_opt_h_inline_mod(hmod):
     if (not (pairp(hmod) and al_eq(head(hmod), sym("air-mod")))):
         return hmod
     else:
         funcs = xa_air_mod_funcs(hmod)
-        data_kinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), {})
+        data_kinds = map_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), {}), sym("keep-frames"), True)
         nfuns = xa_air_ipa_ret_sroa(
             xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
             data_kinds
