@@ -1947,6 +1947,13 @@
 (def xav-air-tcclo-path () -> str
   "tests/regress/r16_air_tailcall_unboxed_clo.aln")
 
+;; Regression source shared with the runtime corpus: fixnum products of a by-construction fixnum (word loads, byte
+;; reads, packed-vector reads, shifts) and a fact-trusted fixnum, live across every slow-path safepoint (the cold
+;; BigInt calls of inline `bytes-u64-at`/`bytes-i64-at`, allocation, BigInt overflow, f64 boxes, user calls), must
+;; stay R1-clean at -O1, M4b and -O2: the lowering keeps the factor with a visible tag witness tagged.
+(def xav-air-slowfx-path () -> str
+  "tests/regress/r16_air_gcroot_r1_slowpath.aln")
+
 ;; Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 (def xav-air-self-test-targets () -> xai-str-pair-list
   (list
@@ -2339,7 +2346,7 @@
 ;; only, are collected afterwards).
 (def xav-air-reg3-tags () -> xai-str-list
   (list "reg_n22" "reg_r3" "reg_mulfx" "reg_wordfx" "reg_tri" "reg_bits" "reg_cr_loop" "reg_arena_hnd"
-    "reg_tcclo"))
+    "reg_tcclo" "reg_slowfx"))
 
 ;; Collect all positive AIR regression sources (xav-air-reg3-tags, then reg_gql and reg_tailfall) into the totals.
 (def xav-collect-air-regs (rmap (af i64) (mf i64) (mi i64) verbose) !io
@@ -2568,6 +2575,9 @@
                      (vec 'air "air:reg_tcclo:air" (xav-air-tcclo-path) "reg_tcclo_air" nil)
                      (vec 'air "air:reg_tcclo:m4b" (xav-air-tcclo-path) "reg_tcclo_m4b" t)
                      (vec 'air-o2 "air:reg_tcclo:o2" (xav-air-tcclo-path) "reg_tcclo_air_o2")
+                     (vec 'air "air:reg_slowfx:air" (xav-air-slowfx-path) "reg_slowfx_air" nil)
+                     (vec 'air "air:reg_slowfx:m4b" (xav-air-slowfx-path) "reg_slowfx_m4b" t)
+                     (vec 'air-o2 "air:reg_slowfx:o2" (xav-air-slowfx-path) "reg_slowfx_air_o2")
                      (vec 'air "air:funcall_mv:air" (xav-air-funcall-mv-path) "funcall_mv_air" nil)
                      (vec 'air "air:funcall_mv:m4b" (xav-air-funcall-mv-path) "funcall_mv_m4b" t)
                      (vec 'air-o2 "air:funcall_mv:o2" (xav-air-funcall-mv-path) "funcall_mv_air_o2")

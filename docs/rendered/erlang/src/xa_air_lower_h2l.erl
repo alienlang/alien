@@ -1,17 +1,18 @@
-% [Alien pure view (erlang) | 95 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 126 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9]).
+-export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_st_fxw/1, xa_air_h2l_tag0_def_p/2, xa_air_h2l_note_fxw/4, xa_air_h2l_mul_witness_p/3, xa_air_h2l_mul_untag_b_p/5, xa_air_l_r1w_def/2, xa_air_l_r1w_call_ins_p/1, xa_air_l_r1w_calls_p/3, xa_air_l_r1w_targets/2, xa_air_l_r1w_preds_add/3, xa_air_l_r1w_catch_targets/4, xa_air_l_r1w_preds/4, xa_air_l_r1w_local_p/6, xa_air_l_r1w_built_p/5, xa_air_l_r1w_mulh_next_p/2, xa_air_l_r1w_eq2/3, xa_air_l_r1w_mul_ok_p/5, xa_air_l_r1w_tainted_op_p/2, xa_air_l_r1w_any_tainted_p/2, xa_air_l_r1w_clears_p/1, xa_air_l_r1w_taints_p/6, xa_air_l_r1w_taint_insts/7, xa_air_l_r1w_taint_params/3, xa_air_l_r1w_taint_edges/3, xa_air_l_r1w_taint_blks/6, xa_air_l_r1w_taint_fix/5, xa_air_l_r1w_drop_tag0/2, xa_air_l_r1w_strip_p/2, xa_air_l_r1w_insts/6, xa_air_l_r1w_blks/6, xa_air_l_r1w_fn/1, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9]).
 
-%% State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 11-slot cold
+%% State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
 %% Hot slots:
 %%  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-%%  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (11 slots)
+%%  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
 %% Cold slots:
 %%  0: used-vals      1: used-blks       2: subst           3: cur-src
 %%  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
 %%  8: trap-type (nil or (cons bid src))
 %%  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
 %% 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
+%% 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 xa_air_h2l_mk_st(UsedVals, UsedBlks, Subst) ->
     al_vec([
         0,
@@ -19,7 +20,7 @@ xa_air_h2l_mk_st(UsedVals, UsedBlks, Subst) ->
         nil,
         0,
         nil,
-        al_vec([UsedVals, UsedBlks, Subst, nil, #{}, #{}, #{}, #{}, nil, nil, nil])
+        al_vec([UsedVals, UsedBlks, Subst, nil, #{}, #{}, #{}, #{}, nil, nil, nil, #{}])
     ]).
 
 %% Read the next SSA value counter for fresh `l_*` AIR-L virtual registers.
@@ -133,7 +134,8 @@ xa_air_h2l_st_set_kinds(St, KindMap, DataMap) ->
             al_at(C, 7),
             al_at(C, 8),
             al_at(C, 9),
-            al_at(C, 10)
+            al_at(C, 10),
+            al_at(C, 11)
         ])
     ).
 
@@ -180,6 +182,649 @@ xa_air_h2l_st_vs(St) ->
 xa_air_h2l_st_set_vs(St, Vs) ->
     C = al_at(St, 5),
     xa_air_h2l_st_with_cold(St, vec_set(C, 9, Vs)).
+
+%% Read the set of values whose lowering made them fixnums by construction (xa-air-h2l-note-fxw).
+xa_air_h2l_st_fxw(St) ->
+    al_at(al_at(St, 5), 11).
+
+%% True when instruction `ins` defines `w` with its low 3 bits zero by construction: a left shift by 3 or more, or an
+%% `l.and` or `l.mul` with an immediate multiple of 8. alien-ir-verify proves the same results fixnums (GC-root rule
+%% R1) from the machine code alone, without the compiler's facts.
+xa_air_h2l_tag0_def_p(Ins, W) ->
+    Ds = xa_air_inst_dsts(Ins),
+    Op = al_str(xa_air_inst_op(Ins)),
+    Args = xa_air_inst_args(Ins),
+    case (is_list(Ds) andalso Ds =/= []) of
+        true ->
+            case al_null(al_cdr(Ds)) of
+                true ->
+                    case (xa_air_v_dst_name(al_car(Ds)) =:= W) of
+                        true ->
+                            case (al_str(xa_air_v_dst_type(al_car(Ds))) =:= "i64") of
+                                true ->
+                                    case (is_list(Args) andalso Args =/= []) of
+                                        true ->
+                                            case al_pairp(al_cdr(Args)) of
+                                                true ->
+                                                    begin
+                                                        A0 = al_car(Args),
+                                                        A1 = al_nth(1, Args),
+                                                        case (Op =:= "l.shl") of
+                                                            true -> case (xa_air_v_op_tag(A1) =:= 'imm-i') of
+                                                                true ->
+                                                                    case al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(A1))) of
+                                                                        true ->
+                                                                            ((xa_air_v_op_arg1(A1) band 63) >= 3);
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                            false -> case ((Op =:= "l.and") orelse (Op =:= "l.mul")) of
+                                                                true -> (((xa_air_v_op_tag(A1) =:= 'imm-i') andalso (al_mod(xa_air_v_op_arg1(A1), 8) == 0)) orelse
+                                                                    ((xa_air_v_op_tag(A0) =:= 'imm-i') andalso (al_mod(xa_air_v_op_arg1(A0), 8) == 0)));
+                                                                false -> nil
+                                                            end
+                                                        end
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Before `dname` is defined by `(l.fix.word w)`, record it as a fixnum by construction when the instruction emitted
+%% just before defines `w` that way (xa-air-h2l-tag0-def-p), as the inline word, byte and shift lowerings do; returns
+%% the state. A product keeps such a value as its tagged factor (xa-air-h2l-mul-untag-b-p).
+xa_air_h2l_note_fxw(Dname, Op, Args, St) ->
+    case ((Op =:= "l.fix.word") andalso
+        (is_list(Args) andalso Args =/= []) andalso
+        (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
+        al_pairp(xa_air_h2l_st_insts(St)) andalso
+        al_truthy(xa_air_h2l_tag0_def_p(al_car(xa_air_h2l_st_insts(St)), xa_air_v_op_arg1(al_car(Args))))) of
+        true ->
+            C = al_at(St, 5),
+            xa_air_h2l_st_with_cold(St, vec_set(C, 11, al_put(al_at(C, 11), Dname, true)));
+        false -> St
+    end.
+
+%% True when operand `opnd` of a fixnum product carries a tag witness alien-ir-verify sees in the machine code: this
+%% lowering tag-checks it (`fix` nil: not statically proven) or it is a fixnum by construction (xa-air-h2l-note-fxw).
+xa_air_h2l_mul_witness_p(Opnd, Fix, St) ->
+    ((not al_truthy(Fix)) orelse
+        ((xa_air_v_op_tag(Opnd) =:= var) andalso
+            maps:is_key(xa_air_v_op_arg1(Opnd), xa_air_h2l_st_fxw(St)))).
+
+%% True when a product of two variable fixnums untags its second operand instead of its first. `(w >> 3) * v` is
+%% tag-correct only when `v` is a fixnum, so the tagged factor must be the operand with a visible witness whenever
+%% only one has one. Untagging a fixnum by construction (`x << 3`) lets strength reduction fold `(x << 3) >> 3` to
+%% the raw `x`, leaving a raw times a fact-trusted factor that alien-ir-verify cannot prove a fixnum (R1) when the
+%% product is live across a GC call, such as the cold call of an inline `bytes-u64-at`.
+xa_air_h2l_mul_untag_b_p(AOp, BOp, AFix, BFix, St) ->
+    case (not al_truthy(xa_air_h2l_mul_witness_p(BOp, BFix, St))) of
+        true ->
+            xa_air_h2l_mul_witness_p(AOp, AFix, St);
+        false -> nil
+    end.
+
+%% Defining instruction of SSA var `vn` in `fn` (its first destination is `vn`), or nil for a block parameter.
+xa_air_l_r1w_def(Vn, Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Ve = xa_air_v_val_entry(Vn, xa_air_fn_valtbl(Fn)),
+    B = case (Ve =:= nil orelse Ve =:= []) of
+        true -> -1;
+        false -> al_nth(3, Ve)
+    end,
+    I = case (Ve =:= nil orelse Ve =:= []) of
+        true -> -1;
+        false -> al_nth(4, Ve)
+    end,
+    case ((not is_number(B)) orelse
+        (not is_number(I)) orelse
+        (B < 0) orelse
+        (I < 0) orelse
+        (B >= xa_air_v_nblks(Blocks))) of
+        true -> nil;
+        false ->
+            Insts = xa_air_blk_insts(xa_air_v_blk_at(Blocks, B)),
+            D = case (I < xa_air_v_ninsts(Insts)) of
+                true -> xa_air_v_inst_at(Insts, I);
+                false -> nil
+            end,
+            Ds = case (D =:= nil orelse D =:= []) of
+                true -> nil;
+                false -> xa_air_inst_dsts(D)
+            end,
+            case ((is_list(Ds) andalso Ds =/= []) andalso (xa_air_v_dst_name(al_car(Ds)) =:= Vn)) of
+                true -> D;
+                false -> nil
+            end
+    end.
+
+%% True when `ins` may reach a safepoint or a call: a call, an allocation, a barrier store (`l.store.wb`, whose
+%% remembered-set slow path is a call) or any AIR-H op.
+xa_air_l_r1w_call_ins_p(Ins) ->
+    O = al_str(xa_air_inst_op(Ins)),
+    case xa_air_v_any_call_op_p(O) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case string_eq_at(O, 0, "l.alloc") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (O =:= "l.store.wb") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            string_eq_at(O, 0, "h.")
+                    end
+            end
+    end.
+
+%% True when an instruction of `insts[i..n)` satisfies xa-air-l-r1w-call-ins-p.
+xa_air_l_r1w_calls_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(xa_air_l_r1w_call_ins_p(al_at(Insts, I))) of
+            true -> true;
+            false -> xa_air_l_r1w_calls_p(Insts, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% Block names a terminator's operands `args` target (`blk-ref` operands and the targets of `sw-arm` operands).
+xa_air_l_r1w_targets(Args, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> Acc;
+        false -> case (xa_air_v_op_tag(al_car(Args)) =:= 'blk-ref') of
+            true -> xa_air_l_r1w_targets(al_cdr(Args), al_cons(xa_air_v_op_arg1(al_car(Args)), Acc));
+            false -> case (xa_air_v_op_tag(al_car(Args)) =:= 'sw-arm') of
+                true -> xa_air_l_r1w_targets(al_cdr(Args), al_cons(xa_air_v_op_arg1(al_nth(2, al_car(Args))), Acc));
+                false -> xa_air_l_r1w_targets(al_cdr(Args), Acc)
+            end
+        end
+    end.
+
+%% xa-air-l-r1w-preds entries for edges from block `b` to the names `ts`.
+xa_air_l_r1w_preds_add(Ts, B, M) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> M;
+        false ->
+            E = maps:get(al_car(Ts), M, nil),
+            xa_air_l_r1w_preds_add(
+                al_cdr(Ts),
+                B,
+                al_put(M, al_car(Ts), case (E =:= nil orelse E =:= []) of
+                    true -> al_cons(1, B);
+                    false -> al_cons(al_wrap((al_car(E) + 1)), B)
+                end)
+            )
+    end.
+
+%% Names of the handler blocks `h.catch.enter` instructions of `insts[i..n)` name (implicit unwind edges).
+xa_air_l_r1w_catch_targets(Insts, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Insts, I),
+            xa_air_l_r1w_catch_targets(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                case (al_str(xa_air_inst_op(Ins)) =:= "h.catch.enter") of
+                    true -> xa_air_l_r1w_targets(xa_air_inst_args(Ins), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Map from block name to `(edge-count . last-predecessor-index)` over `blocks[b..nb)`: terminator edges, the implicit
+%% edges of `h.catch.enter` handlers, and (seeded by xa-air-l-r1w-fn) the function entry into block 0.
+xa_air_l_r1w_preds(Blocks, B, Nb, M) ->
+    case (B >= Nb) of
+        true -> M;
+        false ->
+            Blk = al_at(Blocks, B),
+            Tm = xa_air_blk_term(Blk),
+            Insts = xa_air_blk_insts(Blk),
+            Ts = case (is_list(Tm) andalso Tm =/= []) of
+                true -> xa_air_l_r1w_targets(xa_air_term_args(Tm), nil);
+                false -> nil
+            end,
+            xa_air_l_r1w_preds(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                xa_air_l_r1w_preds_add(xa_air_l_r1w_catch_targets(Insts, 0, al_len(Insts), Ts), B, M)
+            )
+    end.
+
+%% True when SSA var `vn` is defined before position `j` of block `b` with no instruction that may call in between
+%% (xa-air-l-r1w-call-ins-p): in `b` itself, or in one of up to `k` unique predecessors reached through call-free blocks.
+xa_air_l_r1w_local_p(Vn, B, J, Fn, Preds, K) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Ve = xa_air_v_val_entry(Vn, xa_air_fn_valtbl(Fn)),
+    Db = case (Ve =:= nil orelse Ve =:= []) of
+        true -> -1;
+        false -> al_nth(3, Ve)
+    end,
+    Di = case (Ve =:= nil orelse Ve =:= []) of
+        true -> -1;
+        false -> al_nth(4, Ve)
+    end,
+    Insts = xa_air_blk_insts(al_at(Blocks, B)),
+    Here = (is_number(Db) andalso (Db =:= B)),
+    case (not is_number(Di)) of
+        true -> nil;
+        false -> case al_truthy(xa_air_l_r1w_calls_p(
+            Insts,
+            case al_truthy(Here) of
+                true -> al_wrap((Di + 1));
+                false -> 0
+            end,
+            J
+        )) of
+            true -> nil;
+            false -> case al_truthy(Here) of
+                true -> (Di < J);
+                false -> case (K =< 0) of
+                    true -> nil;
+                    false -> E = maps:get(xa_air_blk_name(al_at(Blocks, B)), Preds, nil),
+                    case (not (E =:= nil orelse E =:= [])) of
+                        true ->
+                            case (al_car(E) =:= 1) of
+                                true ->
+                                    case (al_cdr(E) >= 0) of
+                                        true ->
+                                            xa_air_l_r1w_local_p(
+                                                Vn,
+                                                al_cdr(E),
+                                                al_len(xa_air_blk_insts(al_at(Blocks, al_cdr(E)))),
+                                                Fn,
+                                                Preds,
+                                                al_wrap((K - 1))
+                                            );
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when product factor `op` of the multiply at `insts[j]` of block `b` is a fixnum word alien-ir-verify proves
+%% whatever the register allocation: a constant multiple of 8, or an i64 left shift by 3 or more or `l.and` / `l.mul`
+%% by a multiple of 8 defined with no call before the multiply (xa-air-l-r1w-local-p; the proof then survives every
+%% move, spill and reload).
+xa_air_l_r1w_built_p(Op, B, J, Fn, Preds) ->
+    case (xa_air_v_op_tag(Op) =:= 'imm-i') of
+        true -> N = xa_air_v_op_arg1(Op),
+        (is_number(N) andalso (not is_float(N)) andalso (al_mod(N, 8) == 0));
+        false -> case (xa_air_v_op_tag(Op) =:= var) of
+            true -> D = xa_air_l_r1w_def(xa_air_v_op_arg1(Op), Fn),
+            case (not (D =:= nil orelse D =:= [])) of
+                true ->
+                    case al_truthy(xa_air_h2l_tag0_def_p(D, xa_air_v_op_arg1(Op))) of
+                        true ->
+                            xa_air_l_r1w_local_p(xa_air_v_op_arg1(Op), B, J, Fn, Preds, 4);
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
+%% backend fuses into a one-operand multiply that carries no fixnum proof.
+xa_air_l_r1w_mulh_next_p(Insts, J) ->
+    case (al_wrap((J + 1)) < al_len(Insts)) of
+        true ->
+            begin
+                Nx = al_at(Insts, al_wrap((J + 1))),
+                case al_truthy(xa_air_l_r1w_eq2(al_str(xa_air_inst_op(Nx)), "l.mulh", "l.umulh")) of
+                    true ->
+                        (xa_air_inst_args(Nx) =:= xa_air_inst_args(al_at(Insts, J)));
+                    false -> nil
+                end
+            end;
+        false -> nil
+    end.
+
+%% True when string `s` equals `a` or `b`.
+xa_air_l_r1w_eq2(S, A, B) ->
+    ((S =:= A) orelse (S =:= B)).
+
+%% True when the `l.mul` / `l.mul.ovf` at `insts[j]` of block `b` has a register-allocation-proof fixnum factor
+%% (xa-air-l-r1w-built-p) and no fused high multiply (xa-air-l-r1w-mulh-next-p): its product is a proven fixnum.
+xa_air_l_r1w_mul_ok_p(Insts, J, B, Fn, Preds) ->
+    A = xa_air_inst_args(al_at(Insts, J)),
+    case (is_list(A) andalso A =/= []) of
+        true ->
+            case al_pairp(al_cdr(A)) of
+                true ->
+                    case (not al_truthy(xa_air_l_r1w_mulh_next_p(Insts, J))) of
+                        true ->
+                            case xa_air_l_r1w_built_p(al_nth(0, A), B, J, Fn, Preds) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    xa_air_l_r1w_built_p(al_nth(1, A), B, J, Fn, Preds)
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when operand `op` is a var in the tainted set `tm`.
+xa_air_l_r1w_tainted_op_p(Op, Tm) ->
+    ((xa_air_v_op_tag(Op) =:= var) andalso maps:is_key(xa_air_v_op_arg1(Op), Tm)).
+
+%% True when some operand of `args` is tainted (xa-air-l-r1w-tainted-op-p).
+xa_air_l_r1w_any_tainted_p(Args, Tm) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_l_r1w_tainted_op_p(al_car(Args), Tm)) of
+            true -> true;
+            false -> xa_air_l_r1w_any_tainted_p(al_cdr(Args), Tm)
+        end
+    end.
+
+%% True when `ins` re-establishes a fixnum proof whatever its inputs: an `l.and` with an immediate multiple of 8 or a
+%% left shift by an immediate 3 or more.
+xa_air_l_r1w_clears_p(Ins) ->
+    Op = al_str(xa_air_inst_op(Ins)),
+    A = xa_air_inst_args(Ins),
+    case (is_list(A) andalso A =/= []) of
+        true ->
+            case al_pairp(al_cdr(A)) of
+                true ->
+                    begin
+                        C = al_nth(1, A),
+                        case (xa_air_v_op_tag(C) =:= 'imm-i') of
+                            true ->
+                                case is_number(xa_air_v_op_arg1(C)) of
+                                    true ->
+                                        case (not is_float(xa_air_v_op_arg1(C))) of
+                                            true ->
+                                                case ((Op =:= "l.and") andalso (al_mod(xa_air_v_op_arg1(C), 8) == 0)) of
+                                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                    _ ->
+                                                        case (Op =:= "l.shl") of
+                                                            true ->
+                                                                case al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(C))) of
+                                                                    true ->
+                                                                        ((xa_air_v_op_arg1(C) band 63) >= 3);
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when the first destination of `ins` is tainted by it, given the tainted set `tm`: an unproven product
+%% (xa-air-l-r1w-mul-ok-p) or an `i64` op other than a proof-restoring one (xa-air-l-r1w-clears-p) with a tainted
+%% operand. A tainted value may be a raw word to alien-ir-verify.
+xa_air_l_r1w_taints_p(Insts, J, B, Fn, Preds, Tm) ->
+    Ins = al_at(Insts, J),
+    Ds = xa_air_inst_dsts(Ins),
+    Op = al_str(xa_air_inst_op(Ins)),
+    case (is_list(Ds) andalso Ds =/= []) of
+        true ->
+            case (al_str(xa_air_v_dst_type(al_car(Ds))) =:= "i64") of
+                true ->
+                    case al_truthy(xa_air_l_r1w_eq2(Op, "l.mul", "l.mul.ovf")) of
+                        true -> (not al_truthy(xa_air_l_r1w_mul_ok_p(Insts, J, B, Fn, Preds)));
+                        false -> case al_truthy(xa_air_l_r1w_clears_p(Ins)) of
+                            true -> nil;
+                            false -> case al_truthy(string_eq_at(Op, 0, "l.")) of
+                                true -> xa_air_l_r1w_any_tainted_p(xa_air_inst_args(Ins), Tm);
+                                false -> nil
+                            end
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Tainted set `tm` after the instructions `insts[j..n)` of block `b`.
+xa_air_l_r1w_taint_insts(Insts, J, N, B, Fn, Preds, Tm) ->
+    case (J >= N) of
+        true -> Tm;
+        false ->
+            xa_air_l_r1w_taint_insts(
+                Insts,
+                al_wrap((J + 1)),
+                N,
+                B,
+                Fn,
+                Preds,
+                case al_truthy(xa_air_l_r1w_taints_p(Insts, J, B, Fn, Preds, Tm)) of
+                    true -> al_put(Tm, xa_air_v_dst_name(al_car(xa_air_inst_dsts(al_at(Insts, J)))), true);
+                    false -> Tm
+                end
+            )
+    end.
+
+%% Tainted set `tm` after marking each `i64` block parameter of `params` whose incoming argument in `vals` is tainted.
+xa_air_l_r1w_taint_params(Params, Vals, Tm) ->
+    case ((Params =:= nil orelse Params =:= []) orelse (Vals =:= nil orelse Vals =:= [])) of
+        true -> Tm;
+        false ->
+            xa_air_l_r1w_taint_params(
+                al_cdr(Params),
+                al_cdr(Vals),
+                case ((al_str(xa_air_v_param_type(al_car(Params))) =:= "i64") andalso
+                    al_truthy(xa_air_l_r1w_tainted_op_p(al_car(Vals), Tm))) of
+                    true -> al_put(Tm, xa_air_v_param_name(al_car(Params)), true);
+                    false -> Tm
+                end
+            )
+    end.
+
+%% Tainted set `tm` after the edge arguments of terminator operands `args` (`blk-ref` and `sw-arm` targets).
+xa_air_l_r1w_taint_edges(Args, Fn, Tm) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> Tm;
+        false ->
+            A = al_car(Args),
+            Br = case (xa_air_v_op_tag(A) =:= 'blk-ref') of
+                true -> A;
+                false -> case (xa_air_v_op_tag(A) =:= 'sw-arm') of
+                    true -> al_nth(2, A);
+                    false -> nil
+                end
+            end,
+            Bi = case (Br =:= nil orelse Br =:= []) of
+                true -> nil;
+                false -> maps:get(xa_air_v_op_arg1(Br), xa_air_fn_blkidx(Fn), nil)
+            end,
+            xa_air_l_r1w_taint_edges(
+                al_cdr(Args),
+                Fn,
+                case is_number(Bi) of
+                    true -> xa_air_l_r1w_taint_params(xa_air_blk_params(al_at(xa_air_fn_blocks(Fn), Bi)), al_nth(2, Br), Tm);
+                    false -> Tm
+                end
+            )
+    end.
+
+%% One pass of the taint analysis over `blocks[b..nb)`.
+xa_air_l_r1w_taint_blks(Blocks, B, Nb, Fn, Preds, Tm) ->
+    case (B >= Nb) of
+        true -> Tm;
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Tm1 = xa_air_l_r1w_taint_insts(Insts, 0, al_len(Insts), B, Fn, Preds, Tm),
+            Term = xa_air_blk_term(Blk),
+            xa_air_l_r1w_taint_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Fn,
+                Preds,
+                case (is_list(Term) andalso Term =/= []) of
+                    true -> xa_air_l_r1w_taint_edges(xa_air_term_args(Term), Fn, Tm1);
+                    false -> Tm1
+                end
+            )
+    end.
+
+%% Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
+xa_air_l_r1w_taint_fix(Blocks, Nb, Fn, Preds, Tm) ->
+    Tm1 = xa_air_l_r1w_taint_blks(Blocks, 0, Nb, Fn, Preds, Tm),
+    case (al_len(Tm1) =:= al_len(Tm)) of
+        true -> Tm1;
+        false -> xa_air_l_r1w_taint_fix(Blocks, Nb, Fn, Preds, Tm1)
+    end.
+
+%% `attrs` without its `tag0` entries.
+xa_air_l_r1w_drop_tag0(Attrs, Acc) ->
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_pairp(al_car(Attrs)) andalso (al_str(al_car(al_car(Attrs))) =:= "tag0")) of
+            true -> xa_air_l_r1w_drop_tag0(al_cdr(Attrs), Acc);
+            false -> xa_air_l_r1w_drop_tag0(al_cdr(Attrs), al_cons(al_car(Attrs), Acc))
+        end
+    end.
+
+%% True when `ins` is an `l.fix.word` carrying `tag0` whose operand is tainted in `tm`.
+xa_air_l_r1w_strip_p(Ins, Tm) ->
+    case (al_str(xa_air_inst_op(Ins)) =:= "l.fix.word") of
+        true ->
+            case al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(Ins), "tag0")) of
+                true ->
+                    case al_pairp(xa_air_inst_args(Ins)) of
+                        true ->
+                            xa_air_l_r1w_tainted_op_p(al_car(xa_air_inst_args(Ins)), Tm);
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Instructions of one block with the `tag0` of every tainted `l.fix.word` dropped, or nil when none is.
+xa_air_l_r1w_insts(Insts, I, N, Tm, Acc, Chg) ->
+    case (I >= N) of
+        true ->
+            case al_truthy(Chg) of
+                true -> xa_air_list_to_vec(lists:reverse(Acc));
+                false -> nil
+            end;
+        false ->
+            Ins = al_at(Insts, I),
+            case al_truthy(xa_air_l_r1w_strip_p(Ins, Tm)) of
+                true ->
+                    xa_air_l_r1w_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Tm,
+                        al_cons(xa_air_mk_inst(
+                            xa_air_inst_dsts(Ins),
+                            xa_air_inst_op(Ins),
+                            xa_air_inst_args(Ins),
+                            xa_air_inst_facts(Ins),
+                            xa_air_inst_src(Ins),
+                            xa_air_l_r1w_drop_tag0(xa_air_inst_attrs(Ins), nil)
+                        ), Acc),
+                        true
+                    );
+                false -> xa_air_l_r1w_insts(Insts, al_wrap((I + 1)), N, Tm, al_cons(Ins, Acc), Chg)
+            end
+    end.
+
+%% Blocks `blocks[b..)` rewritten by xa-air-l-r1w-insts onto `acc`, with `chg` true once any block changed.
+xa_air_l_r1w_blks(Blocks, B, Nb, Tm, Acc, Chg) ->
+    case (B >= Nb) of
+        true ->
+            case al_truthy(Chg) of
+                true -> xa_air_list_to_vec(lists:reverse(Acc));
+                false -> nil
+            end;
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Ni = xa_air_l_r1w_insts(Insts, 0, al_len(Insts), Tm, nil, nil),
+            xa_air_l_r1w_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Tm,
+                al_cons(case (Ni =:= nil orelse Ni =:= []) of
+                    true -> Blk;
+                    false ->
+                        xa_air_mk_blk(
+                            xa_air_blk_id(Blk),
+                            xa_air_blk_name(Blk),
+                            xa_air_blk_params(Blk),
+                            Ni,
+                            xa_air_blk_term(Blk),
+                            xa_air_blk_attrs(Blk)
+                        )
+                end, Acc),
+                case Chg of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        (not (Ni =:= nil orelse Ni =:= []))
+                end
+            )
+    end.
+
+%% GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
+%% Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
+%% built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
+%% shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
+xa_air_l_r1w_fn(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = xa_air_v_nblks(Blocks),
+    case (Nb =:= 0) of
+        true -> Fn;
+        false ->
+            Preds0 = al_put(#{}, xa_air_blk_name(al_at(Blocks, 0)), al_cons(1, -1)),
+            Preds = xa_air_l_r1w_preds(Blocks, 0, Nb, Preds0),
+            Tm = xa_air_l_r1w_taint_fix(Blocks, Nb, Fn, Preds, #{}),
+            Nbs = case (al_len(Tm) =:= 0) of
+                true -> nil;
+                false -> xa_air_l_r1w_blks(Blocks, 0, Nb, Tm, nil, nil)
+            end,
+            case (Nbs =:= nil orelse Nbs =:= []) of
+                true -> Fn;
+                false ->
+                    xa_air_mk_fn(
+                        xa_air_fn_name(Fn),
+                        xa_air_fn_params(Fn),
+                        xa_air_fn_rets(Fn),
+                        xa_air_fn_effects(Fn),
+                        xa_air_fn_caps(Fn),
+                        Nbs,
+                        xa_air_fn_valtbl(Fn),
+                        xa_air_fn_valord(Fn),
+                        xa_air_fn_blkidx(Fn),
+                        xa_air_fn_attrs(Fn)
+                    )
+            end
+    end.
 
 %% Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.
 xa_air_h2l_fresh_val(St) ->
@@ -258,9 +903,10 @@ xa_air_h2l_emit(Dsts, Op, Args, Attrs, St) ->
 xa_air_h2l_emit_facts(Dsts, Op, Args, Facts, Attrs, St) ->
     xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, Op, Args, Facts, xa_air_h2l_st_src(St), Attrs), St).
 
-%% Emit a single-destination AIR-L instruction writing into an already-named SSA variable.
+%% Emit a single-destination AIR-L instruction writing into an already-named SSA variable (noting a fixnum built by
+%% construction, xa-air-h2l-note-fxw).
 xa_air_h2l_emit_dst(Dname, Ty, Op, Args, Attrs, St) ->
-    xa_air_h2l_emit([[Dname, Ty]], Op, Args, Attrs, St).
+    xa_air_h2l_emit([[Dname, Ty]], Op, Args, Attrs, xa_air_h2l_note_fxw(Dname, Op, Args, St)).
 
 %% Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with no attributes.
 xa_air_h2l_emit_fresh(Ty, Op, Args, St) ->
@@ -1368,7 +2014,8 @@ xa_air_h2l_emit_fx_divisible(X, D, Dst, St) ->
     ).
 
 %% Lower any `h.fx.*` arithmetic, bitwise, shift, comparison, or divmod instruction into guarded AIR-L
-%% integer operations.
+%% integer operations. A product of two variables untags the operand without a visible tag witness
+%% (xa-air-h2l-mul-untag-b-p), so its tagged factor is the checked or by-construction one.
 xa_air_h2l_emit_fx(Op, AOp, BOp, Dst, Attrs, AFix, BFix, AConst, BConst, St) ->
     Gr = xa_air_h2l_guard_fx2(AOp, BOp, AFix, BFix, AConst, BConst, St),
     WaOp = al_nth(0, Gr),
@@ -1408,8 +2055,31 @@ xa_air_h2l_emit_fx(Op, AOp, BOp, Dst, Attrs, AFix, BFix, AConst, BConst, St) ->
                             );
                             false -> case (not (BConst =:= nil orelse BConst =:= [])) of
                                 true -> xa_air_h2l_emit_fresh("i64", "l.mul", [WaOp, ['imm-i', al_cdr(BConst)]], St1);
-                                false -> Aur = xa_air_h2l_emit_fresh("i64", "l.sar", [WaOp, ['imm-i', 3]], St1),
-                                xa_air_h2l_emit_fresh("i64", "l.mul", [[var, al_car(Aur)], WbOp], al_cdr(Aur))
+                                false -> Sw = xa_air_h2l_mul_untag_b_p(AOp, BOp, AFix, BFix, St1),
+                                Ur = xa_air_h2l_emit_fresh(
+                                    "i64",
+                                    "l.sar",
+                                    [
+                                        case al_truthy(Sw) of
+                                            true -> WbOp;
+                                            false -> WaOp
+                                        end,
+                                        ['imm-i', 3]
+                                    ],
+                                    St1
+                                ),
+                                xa_air_h2l_emit_fresh(
+                                    "i64",
+                                    "l.mul",
+                                    [
+                                        [var, al_car(Ur)],
+                                        case al_truthy(Sw) of
+                                            true -> WaOp;
+                                            false -> WbOp
+                                        end
+                                    ],
+                                    al_cdr(Ur)
+                                )
                             end
                         end
                     end
@@ -1425,19 +2095,19 @@ xa_air_h2l_emit_fx(Op, AOp, BOp, Dst, Attrs, AFix, BFix, AConst, BConst, St) ->
                     Rr_2 = xa_air_h2l_emit_fresh("i64", "l.shl", [WaOp, al_car(Sr_2)], al_cdr(Sr_2)),
                     xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(Rr_2)]], T0Attrs, al_cdr(Rr_2));
                     false -> case (Op =:= "h.fx.shr") of
-                        true -> Aur_1 = case (not (AConst =:= nil orelse AConst =:= [])) of
+                        true -> Aur = case (not (AConst =:= nil orelse AConst =:= [])) of
                             true -> al_cons(['imm-i', al_cdr(AConst)], St1);
                             false ->
                                 R_1 = xa_air_h2l_emit_fresh("i64", "l.sar", [WaOp, ['imm-i', 3]], St1),
                                 al_cons([var, al_car(R_1)], al_cdr(R_1))
                         end,
                         Sr_3 = case (not (BConst =:= nil orelse BConst =:= [])) of
-                            true -> al_cons(['imm-i', al_cdr(BConst)], al_cdr(Aur_1));
+                            true -> al_cons(['imm-i', al_cdr(BConst)], al_cdr(Aur));
                             false ->
-                                R_2 = xa_air_h2l_emit_fresh("i64", "l.sar", [WbOp, ['imm-i', 3]], al_cdr(Aur_1)),
+                                R_2 = xa_air_h2l_emit_fresh("i64", "l.sar", [WbOp, ['imm-i', 3]], al_cdr(Aur)),
                                 al_cons([var, al_car(R_2)], al_cdr(R_2))
                         end,
-                        Rur = xa_air_h2l_emit_fresh("i64", "l.sar", [al_car(Aur_1), al_car(Sr_3)], al_cdr(Sr_3)),
+                        Rur = xa_air_h2l_emit_fresh("i64", "l.sar", [al_car(Aur), al_car(Sr_3)], al_cdr(Sr_3)),
                         Rr_3 = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Rur)], ['imm-i', 3]], al_cdr(Rur)),
                         xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(Rr_3)]], T0Attrs, al_cdr(Rr_3));
                         false -> xa_air_h2l_emit_fx_divmod((Op =:= "h.fx.div"), WaOp, WbOp, AConst, BConst, Dst, Attrs, St1)
@@ -1546,7 +2216,8 @@ xa_air_h2l_emit_gen_arith_body(OvfOp, IsMul, WaOp, WbOp, AConst, BConst, Trusted
     al_cons(Rw, _Th2).
 
 %% Lower generic `h.add`/`h.sub`/`h.mul` into an inline fixnum fast path with overflow check and cold
-%% runtime fallback (`rt_add2`/`sub2`/`mul2`).
+%% runtime fallback (`rt_add2`/`sub2`/`mul2`). A product of two variables passes its operands swapped when only the
+%% first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
 xa_air_h2l_emit_gen_arith(Info, AOp, BOp, Dst, AFix, BFix, AConst, BConst, St) ->
     OvfOp = al_nth(0, Info),
     RtLbl = al_nth(1, Info),
@@ -1573,11 +2244,30 @@ xa_air_h2l_emit_gen_arith(Info, AOp, BOp, Dst, AFix, BFix, AConst, BConst, St) -
             S0 = xa_air_h2l_close_blk(xa_air_h2l_br_term(OkV, Fblk, nil, Sblk, nil, Src), al_cdr(Brf)),
             xa_air_h2l_open_blk(Fblk, nil, nil, S0)
     end,
+    Sw = case al_truthy(IsMul) of
+        true ->
+            case (AConst =:= nil orelse AConst =:= []) of
+                true ->
+                    case (BConst =:= nil orelse BConst =:= []) of
+                        true ->
+                            xa_air_h2l_mul_untag_b_p(AOp, BOp, AFix, BFix, St2);
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
     Bdr = xa_air_h2l_emit_gen_arith_body(
         OvfOp,
         IsMul,
-        WaOp,
-        WbOp,
+        case al_truthy(Sw) of
+            true -> WbOp;
+            false -> WaOp
+        end,
+        case al_truthy(Sw) of
+            true -> WaOp;
+            false -> WbOp
+        end,
         AConst,
         BConst,
         (OkV =:= nil orelse OkV =:= []),
@@ -1805,6 +2495,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);
