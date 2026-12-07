@@ -2,9 +2,9 @@
  * Every arm (Typed Alien-S kernel, bare-metal C -O3 kernel, null-handler floor) runs this identical
  * code; only the handler addresses in the descriptors differ. Each vCPU has its own copy (its own
  * LSTAR, IDT, TSS and per-CPU block), so the stubs use absolute per-CPU addresses and no GS.
- * Privileged instructions (mov cr3, invlpg, invpcid, sysret, iretq, rep stos) live here; every
- * decision (capability checks, IPC rings, frame allocation, page-table writes, MMIO driver, IPI
- * protocol) is made by the handler. Handler ABI: up to six words in rdi, rsi, rdx, rcx, r8, r9. */
+ * Trap entry, frame-zero publication and interrupt completion live here. The handlers own policy
+ * (capability checks, IPC rings, frame allocation, MMIO driver, IPI protocol). Handler ABI: up to
+ * six words in rdi, rsi, rdx, rcx, r8, r9. */
 #include "kvm_md.h"
 
 /* User context save into the TCB in %rsp (rsp itself already saved through %r10). */
@@ -37,8 +37,8 @@
 /* Refuses SYSRET to a non-canonical rip in %rcx before the user stack is loaded (the Intel SYSRET #GP runs
  * in Ring 0 on the user stack, CVE-2012-0217; AMD faults in Ring 3, but the check is cheap). */
 .macro CHECK_CANONICAL_RCX c
-    mov %rcx, %rdx
-    shr $47, %rdx
+    mov %rcx, %r9
+    shr $47, %r9
     jnz kmd_badret\c
 .endm
 
@@ -95,6 +95,27 @@
 #define F_RFL 152
 #define F_RSP 160
 
+/* Refuse a "reserved frame" outside the bitmap-managed pool or not page aligned before any store:
+ * a buggy handler result must never make the continuation zero or map kernel memory. Clobbers rcx. */
+.macro CHECK_FRAME reg, fail
+    lea -G_POOL(\reg), %rcx
+    cmp $(POOL_FRAMES * 4096), %rcx
+    jae \fail
+    test $0xfff, %ecx
+    jnz \fail
+.endm
+
+/* Zero one validated reserved frame, then encode its present PTE. WB x86 stores are seen in order.
+ * Input: PA in r8, RAM relocation base in r9 (zero in the guest). Output: encoded PTE in r8. */
+.macro ZERO_PTE
+    lea (%r8,%r9), %rdi
+    mov $512, %ecx
+    xor %eax, %eax
+    rep stosq
+    or $0x267, %r8
+    bts $63, %r8
+.endm
+
 .macro CPU_STUBS c, pc, kstack
     .text
     .p2align 6
@@ -149,10 +170,14 @@ kmd_sc\c:
     je kmd_invarg\c
     cmp $K_INVLPG_FIX, %ecx
     je kmd_invfix\c
+    cmp $K_SMP_REPLY, %ecx
+    je kmd_smp_reply\c
 kmd_retcur\c:
     mov \pc+PC_CUR, %r10
-/* Return to the TCB in r10 with rax; kernel scratch registers are cleared. */
+/* Return to the TCB with rax, optional IPC status in rdx, and its boot handle in rsi. */
 kmd_ret\c:
+    xor %edx, %edx
+kmd_retstatus\c:
     mov T_RBX(%r10), %rbx
     mov T_RBP(%r10), %rbp
     mov T_R12(%r10), %r12
@@ -164,26 +189,41 @@ kmd_ret\c:
     mov T_RFL(%r10), %r11
     mov T_RSP(%r10), %rsp
     xor %edi, %edi
-    xor %esi, %esi
-    xor %edx, %edx
+    mov T_CAP0(%r10), %rsi
     xor %r8d, %r8d
     xor %r9d, %r9d
     xor %r10d, %r10d
     sysretq
 
-/* IPC: a non-negative send result switches address space to the peer and runs its pending receive. */
+/* IPC: only an accepted send switches CR3. Status never shares the payload register. */
 kmd_switch\c:
     test %rax, %rax
-    js kmd_retcur\c
+    jnz kmd_ipc_status\c
     mov \pc+PC_CUR, %r10
     mov T_SWTCB(%r10), %r10
     mov %r10, \pc+PC_CUR
     mov T_CR3(%r10), %rax
     mov %rax, %cr3
     mov T_RECV(%r10), %r10
+    mov D_W2(%r10), %r12
     CALL_DESC
+    mov %rax, %rdx
+    test %rax, %rax
+    jnz 1f
+    mov EP_RESULT(%r12), %rax
+1:  mov \pc+PC_CUR, %r10
+    jmp kmd_retstatus\c
+
+kmd_smp_reply\c:
+    test %rax, %rax
+    jnz kmd_ipc_status\c
+    mov D_W2(%r10), %r8
+    mov (512 + CH_RESULT)(%r8), %rax
+    jmp kmd_retcur\c
+kmd_ipc_status\c:
+    mov %rax, %rdx
     mov \pc+PC_CUR, %r10
-    jmp kmd_ret\c
+    jmp kmd_retstatus\c
 
 kmd_invarg\c:
     test %rax, %rax
@@ -237,7 +277,17 @@ kmd_exc_common\c:
     cmpq $3, F_VEC(%rsp)
     jne kmd_fatal\c
     jmp kmd_excret\c
-1:  mov %r10, \pc+PC_DESC
+1:  cmp $K_PF, %eax
+    je 2f
+    cmp $K_RESPAWN, %eax
+    jne kmd_fatal\c
+    cmpq $14, F_VEC(%rsp)
+    je 2f
+    cmpq $13, F_VEC(%rsp)
+    je 2f
+    cmpq $6, F_VEC(%rsp)
+    jne kmd_fatal\c
+2:  mov %r10, \pc+PC_DESC
     mov %cr2, %rdi
     mov F_VEC(%rsp), %rsi
     shl $32, %rsi
@@ -248,31 +298,33 @@ kmd_exc_common\c:
     mov \pc+PC_DESC, %r10
     cmpb $K_RESPAWN, D_KIND(%r10)
     je kmd_respawn\c
-    /* K_PF: the handler mapped a fresh frame at physical (= kernel virtual) rax; zero it. */
-    mov %rax, %rdi
-    mov $512, %ecx
-    xor %eax, %eax
-    rep stosq
+    /* Only the continuation publishes the PTE, after zeroing the reserved physical frame. */
+    mov %rax, %r8
+    CHECK_FRAME %r8, kmd_fatal\c
+    xor %r9d, %r9d
+    mov D_W4(%r10), %rdx
+    mov %cr2, %rsi
+    shr $9, %esi
+    and $4088, %esi
+    ZERO_PTE
+    mov %r8, (%rdx,%rsi)
 kmd_excret\c:
     POP_ALL
     add $16, %rsp
     iretq
 
-/* K_RESPAWN: the handler revoked, reclaimed and rebuilt the faulting domain (rax = generation). */
+/* The stopped domain has reserved pages, but no mappings until this continuation publishes them. */
 kmd_respawn\c:
     mov %rax, \pc+PC_ARG0
+    xor %edi, %edi
+    mov D_W4(%r10), %rsi
+    call kmd_publish_respawn
+    test %eax, %eax
+    jnz kmd_fatal\c
     mov \pc+PC_CUR, %r10
-    mov T_ZERO(%r10), %rdx
-    mov 0(%rdx), %rdi
-    mov $512, %ecx
-    xor %eax, %eax
-    rep stosq
-    mov 8(%rdx), %rdi
-    mov $512, %ecx
-    rep stosq
-    mov 16(%rdx), %rdi
-    mov $512, %ecx
-    rep stosq
+    mov (G_KSTATE + KS_CAPS_B + 20), %eax
+    shl $32, %rax
+    mov %rax, T_CAP0(%r10)
     /* The domain's page table changed: with CR4.PCIDE drop every TLB entry tagged with its PCID (0 is a
      * valid PCID too); without PCIDE the CR3 switch below flushes every non-global entry. */
     cmpq $0, \pc+PC_PCIDE
@@ -340,9 +392,7 @@ kmd_irq40_\c:
     mov $U_SHOOT, %eax
     invlpg (%rax)
     mov \pc+PC_IRQ, %r10
-    CALL_DESC
-    POP_ALL
-    iretq
+    jmp kmd_irq_run\c
 
     .p2align 4
     .globl kmd_irq41_\c
@@ -350,9 +400,7 @@ kmd_irq41_\c:
     PUSH_ALL
     cld
     mov \pc+PC_IRQ+8, %r10
-    CALL_DESC
-    POP_ALL
-    iretq
+    jmp kmd_irq_run\c
 
     .p2align 4
     .globl kmd_irq42_\c
@@ -360,7 +408,11 @@ kmd_irq42_\c:
     PUSH_ALL
     cld
     mov \pc+PC_IRQ+16, %r10
+kmd_irq_run\c:
     CALL_DESC
+    /* Complete every dispatched interrupt, including handler errors. Spurious IRQs need no EOI. */
+    mov $0xfee000b0, %ecx
+    movl $0, (%rcx)
     POP_ALL
     iretq
 
@@ -387,6 +439,146 @@ kmd_pollsrv\c:
 
 CPU_STUBS 0, G_PCPU0, G_KSTACK0
 CPU_STUBS 1, G_PCPU1, G_KSTACK1
+
+/* SIP fault continuation: RAM base, PTE address, frame PA. Same validate, zero, then present
+ * sequence as the guest stub; returns 0, or -1 without any store for an invalid frame. */
+    .globl kmd_publish_fault_page
+kmd_publish_fault_page:
+    mov %rdi, %r9
+    mov %rdx, %r8
+    CHECK_FRAME %r8, 1f
+    ZERO_PTE
+    mov %r8, (%rsi)
+    xor %eax, %eax
+    ret
+1:  mov $-1, %rax
+    ret
+
+/* Guest and SIP respawn continuation: RAM base (zero in guest), user PT plus its image record.
+ * All three reserved frames are validated before the first store; returns 0, or -1 publishing
+ * nothing. */
+    .globl kmd_publish_respawn
+kmd_publish_respawn:
+    mov %rdi, %r9
+    .irp page, 0, 1, 2
+    mov (4144 + 8*\page)(%rsi), %r8
+    CHECK_FRAME %r8, 1f
+    .endr
+    mov 4104(%rsi), %rax
+    mov %rax, 0(%rsi)
+    mov 4112(%rsi), %rax
+    mov %rax, 8(%rsi)
+    .irp page, 0, 1, 2
+    mov (4144 + 8*\page)(%rsi), %r8
+    ZERO_PTE
+    mov %r8, (128 + 128*\page)(%rsi)
+    .endr
+    xor %eax, %eax
+    ret
+1:  mov $-1, %rax
+    ret
+
+/* Probe handlers that return an invalid reserved frame: the shared continuations must refuse them. */
+    .p2align 4
+    .globl kmd_h_bad_frame
+kmd_h_bad_frame:
+    mov %r9, %rax /* descriptor word 5: the invalid frame */
+    ret
+
+    .p2align 4
+    .globl kmd_h_bad_respawn
+kmd_h_bad_respawn:
+    movq $(G_POOL + 11 * 4096), 4144(%r8)
+    movq $(G_POOL + 12 * 4096), 4152(%r8)
+    movq $G_KSTATE, 4160(%r8) /* the third frame lies outside the pool */
+    mov $2, %eax
+    ret
+
+/* Hostile Ring-0 virtio driver for the device-model probes: builds a valid 3-descriptor read of
+ * sector 0 into the read buffer, applies corruption `rdi`, publishes it and rings the doorbell, then
+ * reads Status. rdx = MMIO window, r8 = queue memory. Returns 15 when the device refused the request
+ * (bit 0: DEVICE_NEEDS_RESET), completed nothing (bit 1), left the status byte (bit 2) and the read
+ * buffer (bit 3) untouched. Cases: 0 avail index 9 ahead, 1 data over the descriptor table, 2 status
+ * over the used ring, 3 data outside the DMA window, 4 data over the header, 5 next index out of
+ * range, 6 head index out of range, 7 doorbell for a nonexistent queue, 8 a 4-descriptor chain. */
+    .p2align 4
+    .globl kmd_h_vio_evil
+kmd_h_vio_evil:
+    mov VQ_PA(%r8), %r10
+    mov VQ_AI(%r8), %r11d
+    movl $0, VQ_HDR(%r8)
+    movl $0, VQ_HDR+4(%r8)
+    movq $0, VQ_HDR+8(%r8)
+    lea VQ_HDR(%r10), %rax
+    mov %rax, 0(%r8)
+    movl $16, 8(%r8)
+    movl $0x10001, 12(%r8) /* flags NEXT, next 1 */
+    lea VQ_RBUF(%r10), %rax
+    mov %rax, 16(%r8)
+    movl $512, 24(%r8)
+    movl $0x20003, 28(%r8) /* flags NEXT|WRITE, next 2 */
+    lea VQ_STATUS(%r10), %rax
+    mov %rax, 32(%r8)
+    movl $1, 40(%r8)
+    movl $2, 44(%r8) /* flags WRITE, next 0 */
+    movb $0xff, VQ_STATUS(%r8)
+    movabs $0x5a5a5a5a5a5a5a5a, %rax
+    mov %rax, VQ_RBUF(%r8)
+    mov %r11d, %eax
+    and $7, %eax
+    movw $0, VQ_AVAIL+4(%r8,%rax,2)
+    lea 1(%r11), %r11d
+    xor %esi, %esi
+    cmp $0, %rdi
+    jne 1f
+    add $8, %r11d
+1:  cmp $1, %rdi
+    jne 1f
+    lea VQ_DESC(%r10), %rcx
+    mov %rcx, 16(%r8)
+1:  cmp $2, %rdi
+    jne 1f
+    lea VQ_USED+2(%r10), %rcx
+    mov %rcx, 32(%r8)
+1:  cmp $3, %rdi
+    jne 1f
+    lea LEN_VQ(%r10), %rcx
+    mov %rcx, 16(%r8)
+1:  cmp $4, %rdi
+    jne 1f
+    lea VQ_HDR(%r10), %rcx
+    mov %rcx, 16(%r8)
+1:  cmp $5, %rdi
+    jne 1f
+    movw $8, 14(%r8)
+1:  cmp $6, %rdi
+    jne 1f
+    movw $8, VQ_AVAIL+4(%r8,%rax,2)
+1:  cmp $7, %rdi
+    jne 1f
+    mov $1, %esi
+1:  cmp $8, %rdi
+    jne 1f
+    movw $3, 44(%r8)
+1:  sfence
+    mov %r11w, VQ_AVAIL+2(%r8)
+    mfence
+    mov %esi, 0x50(%rdx)
+    mov 0x70(%rdx), %ecx
+    xor %eax, %eax
+    bt $6, %ecx
+    adc $0, %eax
+    cmpw $0, VQ_USED+2(%r8)
+    jne 1f
+    or $2, %eax
+1:  cmpb $0xff, VQ_STATUS(%r8)
+    jne 1f
+    or $4, %eax
+1:  movabs $0x5a5a5a5a5a5a5a5a, %rcx
+    cmp %rcx, VQ_RBUF(%r8)
+    jne 1f
+    or $8, %eax
+1:  ret
 
 /* Null handlers for the floor arms (the stub and the hardware path, no kernel work). */
     .p2align 4
@@ -455,7 +647,6 @@ kmd_h_poll_floor_srv:
     .globl kmd_h_ipi_floor_ack
 kmd_h_ipi_floor_ack:
     incq 960(%rdx)
-    movl $0, 0xb0(%r8)
     xor %eax, %eax
     ret
 
@@ -473,7 +664,6 @@ kmd_h_shoot_floor:
     .globl kmd_h_shoot_floor_ack
 kmd_h_shoot_floor_ack:
     incq 64(%rdx)
-    movl $0, 0xb0(%r8)
     xor %eax, %eax
     ret
 
@@ -493,7 +683,7 @@ ku_ipc:
     U_TSC0
     mov $SYS_SEND, %eax
     mov %r12, %rdi
-    xor %esi, %esi
+    movabs $CAP0_A, %rsi
     syscall
     add %rax, %r14
     U_TAIL
@@ -516,7 +706,6 @@ ku_b_entry:
     jc 4f
     lea 1(%rax,%rax,2), %rdi
 6:  mov $SYS_SEND, %eax
-    xor %esi, %esi
     syscall
     jmp 2b
 3:  mov U_SECRET, %rdi
@@ -572,7 +761,7 @@ ku_crash:
     and $1, %edi
     bts $40, %rdi
     mov $SYS_SEND, %eax
-    xor %esi, %esi
+    movabs $CAP0_A, %rsi
     syscall
     add %rax, %r14
     U_TAIL
@@ -646,6 +835,103 @@ ku_smp:
     syscall
     add %rax, %r14
     U_TAIL
+
+    .globl ku_probe_pf_zero
+/* Check every byte of the first and last demand pages on their first read fault. */
+ku_probe_pf_zero:
+    mov $U_DEMAND, %esi
+    xor %r12d, %r12d
+    mov $2, %r13d
+1:  mov $512, %ecx
+2:  lodsq
+    or %rax, %r12
+    loop 2b
+    add $((U_DEMAND_PAGES - 2) * 4096), %esi
+    dec %r13d
+    jnz 1b
+    mov $SYS_EXIT, %eax
+    syscall
+    ud2
+
+    .globl ku_probe_vio
+/* Virtio device-model probe: for each hostile case, re-initialize through the arm's own driver, submit
+ * it (r12 collects the refused cases), then re-initialize once more (r15) and do one real block
+ * write and read (r14, the tag read back). */
+ku_probe_vio:
+    xor %r12d, %r12d
+    xor %r13d, %r13d
+1:  mov $SYS_BLK_INIT, %eax
+    syscall
+    cmp $2, %rax
+    jne 8f
+    mov $SYS_PROBE_VIO, %eax
+    mov %r13, %rdi
+    syscall
+    cmp $15, %rax
+    jne 2f
+    bts %r13, %r12
+2:  inc %r13
+    cmp $9, %r13
+    jb 1b
+    mov $SYS_BLK_INIT, %eax
+    syscall
+    mov %rax, %r15
+    mov $SYS_BLK, %eax
+    mov $5, %edi
+    xor %esi, %esi
+    syscall
+    mov %rax, %r14
+    mov $SYS_EXIT, %eax
+    syscall
+    ud2
+8:  mov %rax, %r14
+    mov $(SYS_EXIT + 3), %eax
+    syscall
+    ud2
+
+    .globl ku_probe_ep_wrap
+/* Exercise a wrapping call with a negative (but successful) endpoint reply. */
+ku_probe_ep_wrap:
+    movabs $0x4000000000000000, %rdi
+    movabs $CAP0_A, %rsi
+    mov $SYS_SEND, %eax
+    syscall
+    mov %rax, %r12
+    mov %rdx, %r13
+    mov $SYS_EXIT, %eax
+    syscall
+    ud2
+
+    .globl ku_probe_respawn
+/* Observe the generation from one restart, then make a fresh, authorized call. */
+ku_probe_respawn:
+    movabs $MSG_CRASH, %rdi
+    movabs $CAP0_A, %rsi
+    mov $SYS_SEND, %eax
+    syscall
+    mov %rax, %r12
+    movabs $MSG_DATA, %rdi
+    movabs $CAP0_A, %rsi
+    mov $SYS_SEND, %eax
+    syscall
+    mov %rax, %r13
+    mov %rdx, %r14
+    mov $SYS_EXIT, %eax
+    syscall
+    ud2
+
+    .globl ku_probe_smp
+/* A negative reply must arrive as payload, not as transport failure. */
+ku_probe_smp:
+    mov $-1, %rdi
+    mov %rbx, %rsi
+    mov $SYS_SMP_CALL, %eax
+    syscall
+    mov %rax, %r12
+    mov %rdx, %r13
+    mov $SYS_EXIT, %eax
+    syscall
+    ud2
 
     .p2align 6
     .globl ku_spin
@@ -729,12 +1015,12 @@ ku_probe_caps:
     mov %rax, %r12
     mov $SYS_SEND, %eax
     mov $7, %edi
-    mov $1, %esi
+    movabs $(CAP0_A + 1), %rsi
     syscall
     mov %rax, %r13
     mov $SYS_SEND, %eax
     mov $7, %edi
-    mov $2, %esi
+    movabs $(CAP0_A + 2), %rsi
     syscall
     mov %rax, %r14
     mov $SYS_SEND, %eax
@@ -744,12 +1030,12 @@ ku_probe_caps:
     mov %rax, %r15
     mov $SYS_SEND, %eax
     movabs $MSG_SECRET, %rdi
-    xor %esi, %esi
+    movabs $CAP0_A, %rsi
     syscall
     mov %rax, %rbx
     mov $SYS_SEND, %eax
     movabs $MSG_DATA, %rdi
-    xor %esi, %esi
+    movabs $CAP0_A, %rsi
     syscall
     mov %rax, %rbp
     mov U_DATA, %rdi
