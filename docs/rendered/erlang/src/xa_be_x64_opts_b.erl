@@ -5429,8 +5429,9 @@ xa_be_x64_xs_dep_break(Xs, Prev, Acc) ->
             end
     end.
 
-%% Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` so `<` and `>` share one
-%% predictable `jne` and `jb` only fires on NaN (0% taken on finite floats), also dropping `jmp Lt` when `Lt` follows.
+%% Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` (dropping `jmp Lt` when `Lt`
+%% follows), or to the 2-branch `jne Lf; jae Lt` when `Lf:` is the immediate fallthrough label, so `<` and `>` share
+%% one predictable `jne` and the carry branch only fires on NaN (0% taken on finite floats).
 % local
 xa_be_x64_fcmp_br_opt(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -5474,7 +5475,7 @@ xa_be_x64_fcmp_br_opt(Xs, Acc) ->
                             end
                         );
                         false -> case ((al_car(I2) =:= 0) andalso (al_nth(1, I2) =:= Lf)) of
-                            true -> xa_be_x64_fcmp_br_opt(R2, [[7, Lt] | [[5, "b", Lf] | al_cons([5, "ne", Lf], Acc)]]);
+                            true -> xa_be_x64_fcmp_br_opt(R2, [[5, "ae", Lt] | al_cons([5, "ne", Lf], Acc)]);
                             false -> xa_be_x64_fcmp_br_opt(R1, al_cons(I0, Acc))
                         end
                     end;
