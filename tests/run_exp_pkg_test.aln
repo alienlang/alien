@@ -2800,6 +2800,10 @@
       (run-pdf-compiles repo-dir alien tmp-dir mods)
       (hull3d-air repo-dir alien tmp-dir mods)
       (transcript-parity repo-dir alien tmp-dir "exp_hull3d_tet" "tests/exp_hull3d_tet_test.aln")
+      (run-modes repo-dir alien "exp_hull3d R82 verify-hull refutes a branched double cover" "tests/exp_hull3d_r82_regress_test.aln"
+        (list "--strict-types" "--caps" "none") "HULL3D_R82_OK checks=3 ALL_TESTS_PASSED" (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_hull3d_r82" "tests/exp_hull3d_r82_regress_test.aln"
+        "HULL3D_R82_OK checks=3 ALL_TESTS_PASSED")
       (hull3d-edge-rss repo-dir alien tmp-dir))))
 
 ;; Check every geometry module, each target transcript, and both malformed-input heap modes.
