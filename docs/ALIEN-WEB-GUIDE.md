@@ -425,6 +425,20 @@ Save as `batteries.aln` to try the three modules together:
 
 The third call is denied because the bucket of capacity 2 is empty at the same timestamp, and the traversal filename is reduced to `passwd`.
 
+## Standalone signed webhooks
+
+Use [`exp.web.webhook_core`](../lib/exp/web/webhook_core.aln) to verify the **raw** request body before decoding it. `webhook-verify-request` rejects duplicate signature or ID headers and returns the authenticated `X-Alien-Webhook-Id`. A sender signs `id.timestamp.payload` with HMAC-SHA256 using a distinct secret of at least 32 bytes per subscription. To authorize on metadata outside the payload, both peers must supply the same canonical metadata bytes; that variant signs a separate, length-framed input (`.<byte-count>:<metadata>.id.timestamp.payload`). The verifier accepts the previous key only through its configured Unix expiry. The default freshness window is 300 seconds, with 30 seconds of future skew.
+
+Freshness does not stop replay within the window. Before producing side effects, atomically deduplicate on **(subscription scope, authenticated delivery ID)** in durable storage. Retain the ID for the whole supported retry and manual replay horizon. `webhook-dedup-check` is an immutable check-and-insert transition for a single owner; it rejects new IDs if full and does not replace durable storage or coordinate replicas.
+
+[`exp.web.webhook`](../lib/exp/web/webhook.aln) is an opt-in `--acr` client with no AlienMVC dependency. Use `webhook-breaker-start` with the desired global and per-tenant concurrency limits. Stop the pool with `webhook-breaker-stop` after its active leases have drained. Call `webhook-deliver` once per attempt with an unchanged logical ID; it obtains a fresh timestamp and signs with the supplied active key. The caller owns queuing and retry scheduling. Schedule `WebhookRetryable` with `webhook-backoff-ms`, optionally honoring a `Retry-After` delay in seconds. Do not schedule `WebhookPermanentFail` or `WebhookDelivered` for retry. A valid final `2xx` head is accepted even if the bounded response snippet is incomplete or empty.
+
+The default policy permits HTTPS on port 443 only, with no redirects. If enabled, at most three same-origin `307`/`308` hops can follow a single `Location`. Every hop validates the entire DNS answer set and connects to a checked IP, retaining the original TLS identity and HTTP authority. Configure extras such as VPC CIDRs in the denylist and enforce network egress rules independently: a public IP can still route to a private service, and the resolver cannot report every upstream truncation. An empty CA argument selects the system trust store and fails closed if it is unavailable. IPv6-only TLS endpoints fail closed until the TLS client can dial IPv6. Never enable the HTTP and loopback test options or `ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST=1` in production.
+
+Each pool tracks up to 1,024 canonical origins, with at most 64 slots charged to any one tenant. At its quota, a tenant adding a new origin can only recycle one of its own eligible slots. Below quota, it takes a free slot if one exists. If the table is full, it first looks for an eligible slot from another tenant, preferring the tenant with the most slots among those that can yield one. If no other tenant has an eligible slot, it can recycle one of its own. A slot is eligible only with no active connections and an available circuit (healthy or past its cooldown). If no eligible slot is found under these rules, the new origin is busy. Use a tenant ID from trusted subscription configuration.
+
+The default circuit opens after three failures for 30 seconds, with a 3-second connect budget, 10-second attempt deadline and 16 KiB response snippet cap. The deadline bounds the response read loop, not outer return time: the existing TLS handshake, write and close APIs have fixed per-write/flush timeouts that cannot be shortened by the webhook client.
+
 ## Pure-Alien Typed RPC
 
 [`exp.web.aln_rpc`](../lib/exp/web/aln_rpc.aln) provides `ALNR` v1 binary framing, stream-state and credit primitives, and bounded `ABV1` codecs. The 16-byte little-endian frame header carries magic, version, kind, flags, stream ID and payload length.
@@ -789,6 +803,12 @@ Or run individual suites from the repository root. Pure suites build under `--ca
 - **[`fuzz_wave5_adversarial_test`](../tests/web/fuzz_wave5_adversarial_test.aln)**
   - **Covers:** Wave 5 adversarial fuzzing of proxy IP/CIDR/authority/Forwarded/hop-by-hop, H1 smuggling, Alt-Svc, OpenAPI explorer XSS, OIDC alg confusion and clock skew, multipart framing, `SafeHtml` URL/escape/16 MiB cap/fragments, and live ACR `DrainCoord`/`ProxyPool` leak reclamation
   - **Command:** `./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/fuzz_wave5_adversarial_test.aln --run main`
+- **[`webhook_pure_test`](../tests/web/webhook_pure_test.aln)**
+  - **Covers:** `X-Alien-Webhook-Id` + `X-Alien-Signature` HMAC dual-key rotation, replay window, eager `ct-eq`, 5-stage SSRF URL/IP classifier (mapped-IPv4, `extra-blocked-cidrs`, >16 DNS fail-closed), overflow-safe backoff
+  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/webhook_pure_test.aln --run main`
+- **[`webhook_acr_test`](../tests/web/webhook_acr_test.aln)**
+  - **Covers:** Live IP-pinned TLS delivery, fail-closed `load-ca-or-system`, `307`/`308` redirect SSRF re-check, PID-monitored two-tier `WebhookBreakerPool` (64/tenant quota + cross-tenant idle eviction), `2xx` accepted-on-headers snippet rule, dedup cache
+  - **Command:** `./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/webhook_acr_test.aln --run main`
 
 The HTTP/1.1 differential fuzzer [`fuzz_http_diff_test.mjs`](../tests/web/fuzz_http_diff_test.mjs) sends the same 551 adversarial wire requests to an AlienWeb echo server and a Go `net/http` echo server.
 

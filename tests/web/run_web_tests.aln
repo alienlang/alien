@@ -47,6 +47,7 @@
   (list (pure-job root "pure_web_test" "42")
         (pure-job root "auth_test" "0")
         (pure-job root "otel_test" "0")
+        (pure-job root "webhook_pure_test" "0")
         (pure-job root "upload_test" "0")
         (aln-job root "upload_mem_test" (list "--caps" "fs-ro") "main" "UPLOAD_MEM_OK grew_kib=" nil 120)
         (pure-job root "html_perf_test" "42")
@@ -62,6 +63,10 @@
 (def- acr-jobs ((root str)) -> (list web-job)
   (list (acr-job root "acr_web_test" "main" "42")
         (acr-job root "ws_devhost_test" "main" "0")
+        (aln-job root "webhook_acr_test" (list "--acr") "main" "PASS webhook_acr_test"
+          (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) 120)
+        (aln-job root "webhook_acr_test" (list "--acr") "main-no-env" "0"
+          (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "0")) 120)
         (acr-job root "h3_server_test" "xa-cli-main" "PASS h3_server_test:")
         (acr-job root "tls_perf_test" "xa-cli-main" "")
         (acr-job root "data_perf_test" "main" "42")
