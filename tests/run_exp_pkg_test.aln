@@ -1913,15 +1913,29 @@
     (run-modes repo-dir alien "exp_cidr 100k LPM lookups in <30 ms" "tests/exp_cidr_scale_test.aln"
       (list "--strict-types" "--caps" "io") "CIDR_LPM_SCALE_OK" (list 'o2))))
 
-;; Section jsonpath: zero-caps compile check of exp.jsonpath, its pure suite in every mode and on AArch64, the bomb
-;; timing guard (tests/exp_jsonpath_dos_time.aln: descendant bombs < 10 ms, copy bomb < 2 ms, step-bounded bombs < 1 s),
-;; the diff work guard (tests/exp_jsonpath_diff_dos_time.aln: same-valued members, deep arrays and 65,537-child containers
-;; < 1 ms to 2 s) and the escape-heavy builder heap bound (tests/exp_jsonpath_mem_test.aln: PEAK_LIVE <= 96 MiB per case).
+;; Section jsonpath: zero-caps compile check of exp.jsonpath, standalone strict (stock and --acr) compiles of
+;; exp.jsonpath_diff (every def there is dropped by the shake, so this pins the dropped-definition type pass), its pure
+;; suite in every mode and on AArch64, the bomb timing guard (tests/exp_jsonpath_dos_time.aln: descendant bombs < 10 ms,
+;; copy bomb < 2 ms, step-bounded bombs < 1 s), the diff work guard (tests/exp_jsonpath_diff_dos_time.aln: same-valued
+;; members, deep arrays and 65,537-child containers < 1 ms to 2 s) and the escape-heavy builder heap bound
+;; (tests/exp_jsonpath_mem_test.aln: PEAK_LIVE <= 96 MiB per case).
 (def run-jsonpath (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.jsonpath compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/jsonpath.aln"
             "--bin" (sh/path-join tmp-dir "jsonpath_core"))
+      nil nil)
+    (run-marker-check repo-dir "exp.jsonpath_diff compiles standalone with --caps none --strict-types -O1"
+      (list alien "--caps" "none" "--strict-types" "-O1" "--lib-dir" "lib" "--file" "lib/exp/jsonpath_diff.aln"
+            "--bin" (sh/path-join tmp-dir "jsonpath_diff_o1"))
+      nil nil)
+    (run-marker-check repo-dir "exp.jsonpath_diff compiles standalone with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/jsonpath_diff.aln"
+            "--bin" (sh/path-join tmp-dir "jsonpath_diff_o2"))
+      nil nil)
+    (run-marker-check repo-dir "exp.jsonpath_diff compiles standalone with --acr --strict-types -O2"
+      (list alien "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/jsonpath_diff.aln"
+            "--out-elf" (sh/path-join tmp-dir "jsonpath_diff_acr"))
       nil nil)
     (run-modes repo-dir alien "exp_jsonpath --strict-types --caps none" "tests/exp_jsonpath_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
