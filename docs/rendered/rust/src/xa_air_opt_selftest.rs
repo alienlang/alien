@@ -1990,7 +1990,10 @@ pub fn xa_air_opt_selftest() -> Val {
         xa_air_opt_st_collect_fails(append(checks, append(xa_air_opt_st_loop_rp8c3_checks(), xa_air_opt_st_w6c_checks())), None),
         append(
             xa_air_opt_licm_selftest(),
-            append(xa_air_opt_kb_selftest(), append(xa_air_opt_loop_selftest(), xa_air_sroa_selftest()))
+            append(
+                xa_air_opt_kb_selftest(),
+                append(xa_air_opt_loop_selftest(), append(xa_air_opt_lv_selftest(), xa_air_sroa_selftest()))
+            )
         )
     );
     if fails.is_none() {

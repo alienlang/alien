@@ -1,0 +1,224 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; -O2 two-latch trace/SLP and single-latch iteration-lane SLP vectorization (xa_air_opt_loop_vec.aln section 4) must
+;; match -O1 bit for bit: 4x-unrolled offset copies, fills, in-place scales and multi-input `+ - *` maps become 128-bit
+;; vector loops, a 4x-unrolled reversed copy a check-free trace, simple loops with offsets or deeper expression trees
+;; two-iteration vector loops, and floating-point accumulator loops (reversed FIR taps, forward dot products) stay
+;; scalar; a store-ahead shift (`v[i+1] = v[i]`) stays scalar, a read-ahead shift vectorizes. Every trip count 0..17
+;; and 1023, signed zeros, NaN payloads and infinities, negative (wrap-from-end) offsets and out-of-bounds traps at the
+;; first, a middle and the last iteration are covered.
+
+;; 4x-unrolled offset copy dst[doff + i] = src[soff + i] (two-latch SLP).
+(def- copy4 ((src f64-vec) (soff i64) (dst !f64-vec) (doff i64) (i i64) (n i64)) -> !f64-vec
+  (cond
+    ((fx<= (fx+ i 4) n)
+     (let ((s0 (fx+ soff i)) (d0 (fx+ doff i)))
+       (copy4 src soff
+         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d0 (f64-vec-ref src s0))
+           (fx+ d0 1) (f64-vec-ref src (fx+ s0 1))) (fx+ d0 2) (f64-vec-ref src (fx+ s0 2)))
+           (fx+ d0 3) (f64-vec-ref src (fx+ s0 3)))
+         doff (fx+ i 4) n)))
+    ((fx< i n) (copy4 src soff (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) doff (fx+ i 1) n))
+    (t dst)))
+
+;; 4x-unrolled in-place scale v[k] = v[k] * sc (two-latch SLP over the stored vector itself).
+(def- scale4 ((v !f64-vec) (sc f64) (k i64) (n i64)) -> !f64-vec
+  (cond
+    ((fx<= (fx+ k 4) n)
+     (let* ((v0 (f64* (f64-vec-ref v k) sc)) (v1 (f64* (f64-vec-ref v (fx+ k 1)) sc))
+            (v2 (f64* (f64-vec-ref v (fx+ k 2)) sc)) (v3 (f64* (f64-vec-ref v (fx+ k 3)) sc)))
+       (scale4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+         sc (fx+ k 4) n)))
+    ((fx< k n) (scale4 (f64-vec-set v k (f64* (f64-vec-ref v k) sc)) sc (fx+ k 1) n))
+    (t v)))
+
+;; 4x-unrolled fill with a loop-invariant value (two-latch SLP broadcast).
+(def- fill4 ((v !f64-vec) (x f64) (k i64) (n i64)) -> !f64-vec
+  (cond
+    ((fx<= (fx+ k 4) n)
+     (fill4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v k x) (fx+ k 1) x) (fx+ k 2) x) (fx+ k 3) x) x (fx+ k 4) n))
+    ((fx< k n) (fill4 (f64-vec-set v k x) x (fx+ k 1) n))
+    (t v)))
+
+;; 4x-unrolled multi-input map out[o + i] = a * x[i] - y[i] * z[i + 1] (two-latch SLP).
+(def- dag4 ((out !f64-vec) (x f64-vec) (y f64-vec) (z f64-vec) (a f64) (o i64) (i i64) (n i64)) -> !f64-vec
+  (cond
+    ((fx<= (fx+ i 4) n)
+     (let* ((p (fx+ o i))
+            (r0 (f64- (f64* a (f64-vec-ref x i)) (f64* (f64-vec-ref y i) (f64-vec-ref z (fx+ i 1)))))
+            (r1 (f64- (f64* a (f64-vec-ref x (fx+ i 1))) (f64* (f64-vec-ref y (fx+ i 1)) (f64-vec-ref z (fx+ i 2)))))
+            (r2 (f64- (f64* a (f64-vec-ref x (fx+ i 2))) (f64* (f64-vec-ref y (fx+ i 2)) (f64-vec-ref z (fx+ i 3)))))
+            (r3 (f64- (f64* a (f64-vec-ref x (fx+ i 3))) (f64* (f64-vec-ref y (fx+ i 3)) (f64-vec-ref z (fx+ i 4))))))
+       (dag4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out p r0) (fx+ p 1) r1) (fx+ p 2) r2) (fx+ p 3) r3)
+         x y z a o (fx+ i 4) n)))
+    ((fx< i n)
+     (dag4 (f64-vec-set out (fx+ o i) (f64- (f64* a (f64-vec-ref x i)) (f64* (f64-vec-ref y i) (f64-vec-ref z (fx+ i 1)))))
+       x y z a o (fx+ i 1) n))
+    (t out)))
+
+;; 4x-unrolled reversed copy dst[d + i] = src[s - i] (two-latch check-free trace: the loads run backwards).
+(def- rev4 ((src f64-vec) (s i64) (dst !f64-vec) (d i64) (i i64) (n i64)) -> !f64-vec
+  (cond
+    ((fx<= (fx+ i 4) n)
+     (let ((s0 (fx- s i)) (d0 (fx+ d i)))
+       (rev4 src s
+         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d0 (f64-vec-ref src s0))
+           (fx+ d0 1) (f64-vec-ref src (fx- s0 1))) (fx+ d0 2) (f64-vec-ref src (fx- s0 2)))
+           (fx+ d0 3) (f64-vec-ref src (fx- s0 3)))
+         d (fx+ i 4) n)))
+    ((fx< i n) (rev4 src s (f64-vec-set dst (fx+ d i) (f64-vec-ref src (fx- s i))) d (fx+ i 1) n))
+    (t dst)))
+
+;; Reversed four-accumulator FIR dot product (stays scalar: its floating-point accumulator chains bound it).
+(def- fir4 ((x f64-vec) (h f64-vec) (j i64) (k i64) (nt4 i64) (nt i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+  (cond
+    ((fx< k nt4)
+     (let ((jk (fx- j k)))
+       (fir4 x h j (fx+ k 4) nt4 nt (f64+ s0 (f64* (f64-vec-ref h k) (f64-vec-ref x jk)))
+             (f64+ s1 (f64* (f64-vec-ref h (fx+ k 1)) (f64-vec-ref x (fx- jk 1))))
+             (f64+ s2 (f64* (f64-vec-ref h (fx+ k 2)) (f64-vec-ref x (fx- jk 2))))
+             (f64+ s3 (f64* (f64-vec-ref h (fx+ k 3)) (f64-vec-ref x (fx- jk 3)))))))
+    ((fx< k nt) (fir4 x h j (fx+ k 1) nt4 nt (f64+ s0 (f64* (f64-vec-ref h k) (f64-vec-ref x (fx- j k)))) s1 s2 s3))
+    (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
+
+;; Forward four-accumulator dot product of a[ao + i] and b[bo + i] (stays scalar, like fir4).
+(def- dot4 ((a f64-vec) (ao i64) (b f64-vec) (bo i64) (i i64) (n4 i64) (n i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+  (cond
+    ((fx< i n4)
+     (let ((ai (fx+ ao i)) (bi (fx+ bo i)))
+       (dot4 a ao b bo (fx+ i 4) n4 n (f64+ s0 (f64* (f64-vec-ref a ai) (f64-vec-ref b bi)))
+             (f64+ s1 (f64* (f64-vec-ref a (fx+ ai 1)) (f64-vec-ref b (fx+ bi 1))))
+             (f64+ s2 (f64* (f64-vec-ref a (fx+ ai 2)) (f64-vec-ref b (fx+ bi 2))))
+             (f64+ s3 (f64* (f64-vec-ref a (fx+ ai 3)) (f64-vec-ref b (fx+ bi 3)))))))
+    ((fx< i n) (dot4 a ao b bo (fx+ i 1) n4 n (f64+ s0 (f64* (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i)))) s1 s2 s3))
+    (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
+
+;; Single-latch offset copy dst[doff + i] = src[soff + i] (iteration-lane SLP).
+(def- copy1 ((dst !f64-vec) (src f64-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst (copy1 (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) src doff soff (fx+ i 1) n)))
+
+;; Single-latch three-input map out[o + i] = a * x[i] + b * y[i + 1] - z[i].
+(def- axpbz ((out !f64-vec) (x f64-vec) (y f64-vec) (z f64-vec) (a f64) (b f64) (o i64) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n)
+    out
+    (axpbz (f64-vec-set out (fx+ o i) (f64- (f64+ (f64* a (f64-vec-ref x i)) (f64* b (f64-vec-ref y (fx+ i 1)))) (f64-vec-ref z i)))
+           x y z a b o (fx+ i 1) n)))
+
+;; Single-latch in-place map v[i] = v[i] * 2 - 1.
+(def- inpl ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) v (inpl (f64-vec-set v i (f64- (f64* (f64-vec-ref v i) 2.0) 1.0)) (fx+ i 1) n)))
+
+;; Single-latch read-ahead shift v[i] = v[i + 1] (vectorizes: each read precedes the write of its lane).
+(def- shl1 ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) v (shl1 (f64-vec-set v i (f64-vec-ref v (fx+ i 1))) (fx+ i 1) n)))
+
+;; Single-latch store-ahead shift v[i + 1] = v[i] (a loop-carried dependence: must stay scalar).
+(def- shr1 ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) v (shr1 (f64-vec-set v (fx+ i 1) (f64-vec-ref v i)) (fx+ i 1) n)))
+
+;; Single-latch `a * x[i] + y[i]` and `x[i] - a` (the invariant as first and as second operand of a vector op).
+(def- axpy1 ((out !f64-vec) (x f64-vec) (y f64-vec) (a f64) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) out (axpy1 (f64-vec-set out i (f64+ (f64* a (f64-vec-ref x i)) (f64-vec-ref y i))) x y a (fx+ i 1) n)))
+(def- subk1 ((out !f64-vec) (x f64-vec) (a f64) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) out (subk1 (f64-vec-set out i (f64- (f64-vec-ref x i) a)) x a (fx+ i 1) n)))
+
+;; Lane i: a quiet NaN with payload seed + i (positive on even, negative on odd lanes) on two of every three lanes, i
+;; itself on the third, so vector ops see NaN pairs with distinct payloads (the result keeps the first operand's).
+(def- nans ((v !f64-vec) (i i64) (n i64) (seed i64)) -> !f64-vec
+  (if (fx>= i n)
+    v
+    (nans (f64-vec-set v i (if (fx= (fxmod i 3) 2) (f64 i)
+                             (bits->f64 (+ (if (fx= (fxand i 1) 0) 9221120237041090560 18444492273895866368) (fx+ seed i)))))
+          (fx+ i 1) n seed)))
+
+;; Raw bit hash of a vector (NaN payloads included).
+(def- hraw ((v f64-vec) (i i64) (acc int)) -> int
+  (if (fx>= i (f64-vec-len v)) acc (hraw v (fx+ i 1) (mod (+ (* acc 31) (f64->bits (f64-vec-ref v i))) 2305843009213693951))))
+
+;; NaN-payload operand order through single-latch and two-latch SLP bodies (n = 37 lanes, one NaN invariant).
+(def- t-nan () -> (list int)
+  (let* ((x (nans (f64-vec-make 41 0.0) 0 41 1000))
+         (y (nans (f64-vec-make 41 0.0) 0 41 5000))
+         (a (bits->f64 9221120237041099999)))
+    (list (hraw (axpy1 (f64-vec-make 41 0.0) x y a 0 37) 0 0)
+          (hraw (subk1 (f64-vec-make 41 0.0) x a 0 37) 0 0)
+          (hraw (dag4 (f64-vec-make 41 0.0) x y y a 0 0 37) 0 0)
+          (hraw (copy4 x 1 (f64-vec-make 41 0.0) 2 0 37) 0 0))))
+
+;; Deterministic values in [-10, 10) with -0.0, NaN, +inf and +0.0 lanes sprinkled in.
+(def- gen ((dst !f64-vec) (i i64) (n i64) (seed i64)) -> !f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (m (fxmod s1 31))
+           (v (cond ((fx= m 0) -0.0) ((fx= m 1) (f64/ 0.0 0.0)) ((fx= m 2) (f64/ 1.0 0.0)) ((fx= m 3) 0.0)
+                    (t (f64- (f64/ (f64 (fxmod s1 20000)) 1000.0) 10.0)))))
+      (gen (f64-vec-set dst i v) (fx+ i 1) n s1))))
+
+;; Fresh generated vector of n lanes.
+(def- mk ((n i64) (seed i64)) -> !f64-vec
+  (gen (f64-vec-make n 0.0) 0 n seed))
+
+;; Bit hash of one value with every NaN mapped to one class (NaN payload bits differ by target, signed zeros do not).
+(def- hb ((x f64)) -> int
+  (if (f64= x x) (f64->bits x) 7))
+
+;; Bit hash of a vector.
+(def- hv ((v f64-vec) (i i64) (acc int)) -> int
+  (if (fx>= i (f64-vec-len v)) acc (hv v (fx+ i 1) (mod (+ (* acc 31) (hb (f64-vec-ref v i))) 2305843009213693951))))
+
+;; Folds a list of hashes into one.
+(def- hfold ((hs (list int)) (acc int)) -> int
+  (if (null hs) acc (hfold (cdr hs) (mod (+ (* acc 1000003) (car hs)) 2305843009213693951))))
+
+;; Hash of every pattern at trip count n.
+(def- run1 ((n i64)) -> int
+  (let* ((m (fx+ n 24))
+         (x (mk m (fx+ n 1)))
+         (y (mk m (fx+ n 2)))
+         (z (mk m (fx+ n 3)))
+         (n4 (fx- n (fxand n 3)))
+         (hs (list (hv (copy4 x 5 (mk m 4) 3 0 n) 0 0)
+                   (hv (scale4 (mk m 5) -1.5 1 n) 0 0)
+                   (hv (fill4 (mk m 6) -0.0 2 n) 0 0)
+                   (hv (dag4 (mk m 7) x y z 0.75 2 0 n) 0 0)
+                   (hb (fir4 x y (fx+ n 9) 0 n4 n 0.0 -0.0 0.0 -0.0))
+                   (hb (dot4 x 3 y 1 0 n4 n -0.0 0.0 -0.0 0.0))
+                   (hv (copy1 (mk m 8) x 3 5 0 n) 0 0)
+                   (hv (axpbz (mk m 9) x y z 1.5 -0.75 2 0 n) 0 0)
+                   (hv (inpl (mk m 10) 1 n) 0 0)
+                   (hv (shl1 (mk m 11) 0 n) 0 0)
+                   (hv (shr1 (mk m 12) 0 n) 0 0)
+                   (hv (rev4 x (fx+ n 20) (mk m 13) 1 0 n) 0 0))))
+    (hfold hs 0)))
+
+;; Hashes for trip counts n..hi.
+(def- sweep ((n i64) (hi i64) (acc (list int))) -> (list int)
+  (if (fx> n hi) (reverse acc) (sweep (fx+ n 1) hi (cons (run1 n) acc))))
+
+;; Lane i = i * 0.5 + 1 over [i, n).
+(def- ramp ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) v (ramp (f64-vec-set v i (f64+ (f64* (f64 i) 0.5) 1.0)) (fx+ i 1) n)))
+
+;; Unrolled copy of `n` lanes from a `ms`-lane ramp into a `md`-lane destination at offsets so/do; returns the lane sum.
+(def- copy-sum ((ms i64) (md i64) (so i64) (do i64) (n i64)) -> f64
+  (f64-vec-sum (copy4 (ramp (f64-vec-make ms 0.0) 0 ms) so (f64-vec-make md 0.0) do 0 n)))
+
+;; One guarded run as `#(ok v)` / `#(err msg)`.
+(defmacro tried (e)
+  `(xa-try (lambda () ,e)))
+
+;; Entry point: per-trip-count hashes, the 1023-lane hash, NaN payload order, out-of-bounds trap parity (source or destination too short
+;; at the first, a middle or the last iteration) and negative offsets reading from the end.
+(def main () !try
+  (list (sweep 0 17 nil)
+        (run1 1023)
+        (t-nan)
+        (tried (copy-sum 16 40 0 0 40))
+        (tried (copy-sum 40 16 0 0 40))
+        (tried (copy-sum 40 40 0 1 40))
+        (tried (copy-sum 40 40 1 0 40))
+        (tried (copy-sum 40 40 0 0 40))
+        (tried (copy-sum 40 40 -8 0 8))
+        (tried (copy-sum 40 40 0 -8 8))
+        (tried (copy-sum 40 40 -40 0 40))
+        (tried (copy-sum 40 40 -41 0 40))))

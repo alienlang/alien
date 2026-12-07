@@ -3216,8 +3216,10 @@ function xaAirOptLvTryLoop(fn, fx, lp, iv) {
                 const s7 = ((al_truthy(closed) && (!al_truthy(noMap))) ? xaAirOptLvMatchMap(lp, iv, fx) : null);
                 if ((!(s7 === null))) {
                   return xaAirOptLvEmitMap(fn, fx, lp, iv, s7);
-                } else {
+                } else if (al_truthy(noMap)) {
                   return null;
+                } else {
+                  return xaAirOptLvSTry(fn, fx, lp, iv);
                 }
               }
             }
@@ -3240,13 +3242,15 @@ function xaAirOptLvTryHdrs(hdrs, fn, fx, done) {
     const iv = ((lp === null) ? null : xaAirOptLoopIv(lp, fx));
     if (done.has(key)) {
       return xaAirOptLvTryHdrs(tail(hdrs), fn, fx, done);
-    } else if ((iv === null)) {
+    } else if (((iv === null) && (!(lp === null)))) {
       return xaAirOptLvTryHdrs(tail(hdrs), fn, fx, mapPut(done, key, true));
-    } else if (al_eq(al_vec_ref(lp, 4n), sym("entry"))) {
+    } else if (((!(lp === null)) && al_eq(al_vec_ref(lp, 4n), sym("entry")))) {
       return [xaAirOptLoopCanonEntry(fn, fx), done, null];
     } else {
-      const r = xaAirOptLvTryLoop(fn, fx, lp, iv);
-      if (((r === null) || (!al_truthy(xaAirOptLoopFnOkP(head(r)))))) {
+      const r = ((lp === null) ? xaAirOptLvUTry(fn, fx, h) : xaAirOptLvTryLoop(fn, fx, lp, iv));
+      if (al_eq(r, sym("entry"))) {
+        return [xaAirOptLoopCanonEntry(fn, fx), done, null];
+      } else if (((r === null) || (!al_truthy(xaAirOptLoopFnOkP(head(r)))))) {
         return xaAirOptLvTryHdrs(tail(hdrs), fn, fx, mapPut(done, key, true));
       } else {
         const vh = tail(r);

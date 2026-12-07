@@ -106,7 +106,7 @@ The compiler source is organized into **177 modular `.aln` files** (157 core mod
 | | `src/xa_acr_compile.aln` | x86-64 ACR compile pipeline |
 | | `src/xa_acr_compile_a64.aln` | AArch64 ACR compile pipeline |
 
-The table above groups the main compiler modules by subsystem rather than listing all 177 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
+The table above groups the main compiler modules by subsystem rather than listing all 178 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
 
 *(Incremental dev builds of the modular compiler are also supported via `make compiler-fast`, which invokes `build/alien-link` with per-module `.xao` caching.)*
 

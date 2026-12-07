@@ -11,6 +11,8 @@
 ;;;   3. Elementwise contiguous maps (`f64-vec` add/sub/mul/axpy 2-wide `v2f64`, `u8-vec` xor/and/or 16-wide `v16i8`,
 ;;;      `i64-vec` add/sub/xor/and/or 2-wide `v2i64`), guarded in the preheader by runtime writability (`sandbox != 2`
 ;;;      and `rt_w1d_vec_writable`), bounds checks on `dst` and all sources, and pointer-disjointness (`dst != src`).
+;;; Loops no family here covers (source-unrolled two-latch loops, offset-indexed or deeper single-latch maps) go to
+;;; the hot-path trace / SLP family of xa_air_opt_loop_slp.aln (xa-air-opt-lv-u-try, xa-air-opt-lv-s-try).
 ;;; Every vectorized main loop jumps to the untouched original scalar loop as its remainder epilogue so every trip
 ;;; count produces bit-identical results, and every rewrite is gated by `xa-air-opt-loop-fn-ok-p`.
 
@@ -1766,9 +1768,10 @@
                             (if (not (null s6))
                               (xa-air-opt-lv-emit-flt-mm fn fx lp iv s6)
                               (let ((s7 (if (and closed (not no-map)) (xa-air-opt-lv-match-map lp iv fx) nil)))
-                                (if (not (null s7))
-                                  (xa-air-opt-lv-emit-map fn fx lp iv s7)
-                                  nil)))))))))))))))))
+                                (cond
+                                  ((not (null s7)) (xa-air-opt-lv-emit-map fn fx lp iv s7))
+                                  (no-map nil)
+                                  (t (xa-air-opt-lv-s-try fn fx lp iv)))))))))))))))))))
 
 ;; Tries vectorization on the headers `hdrs` (inner loops first): returns `(fn done real-p)` or nil.
 (def xa-air-opt-lv-try-hdrs (hdrs fn fx done)
@@ -1781,15 +1784,18 @@
            (iv (if (null lp) nil (xa-air-opt-loop-iv lp fx))))
       (cond
         ((has done key) (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx done))
-        ((null iv) (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx (put done key t)))
-        ((eq (vec-ref lp 4) 'entry) (list (xa-air-opt-loop-canon-entry fn fx) done nil))
+        ((and (null iv) (not (null lp))) (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx (put done key t)))
+        ((and (not (null lp)) (eq (vec-ref lp 4) 'entry)) (list (xa-air-opt-loop-canon-entry fn fx) done nil))
         (t
-         (let ((r (xa-air-opt-lv-try-loop fn fx lp iv)))
-           (if (or (null r) (not (xa-air-opt-loop-fn-ok-p (car r))))
-             (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx (put done key t))
-             (let* ((vh (cdr r))
-                    (d1 (put (put (put (put done key t) (cat "vec:" vh) t) (cat "lsr:" vh) t) (cat "unroll:" vh) t)))
-               (list (car r) d1 t)))))))))
+         (let ((r (if (null lp) (xa-air-opt-lv-u-try fn fx h) (xa-air-opt-lv-try-loop fn fx lp iv))))
+           (cond
+             ((eq r 'entry) (list (xa-air-opt-loop-canon-entry fn fx) done nil))
+             ((or (null r) (not (xa-air-opt-loop-fn-ok-p (car r))))
+              (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx (put done key t)))
+             (t
+              (let* ((vh (cdr r))
+                     (d1 (put (put (put (put done key t) (cat "vec:" vh) t) (cat "lsr:" vh) t) (cat "unroll:" vh) t)))
+                (list (car r) d1 t))))))))))
 
 ;; Runs the 128-bit SIMD auto-vectorization phase until no candidate loop remains or budget `left` is spent:
 ;; returns `(fn done count)`.
