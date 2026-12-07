@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 163 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3735,63 +3735,6 @@ pub fn xa_be_x64_pp_lbl_tails(xs: Val, m: Val) -> Val {
     }
 }
 
-/// True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
-/// (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
-// local
-fn xa_be_x64_pp_dead_at_lbl_p(r: Val, lbl: Val, lt_m: Val) -> Val {
-    let tail_2 = lt_m.get(lbl);
-    if (tail_2.is_none() ||
-        (r == 3) ||
-        (r == 4) ||
-        (r == 5) ||
-        (r == 12) ||
-        (r == 13) ||
-        (r == 14) ||
-        (r == 15)) {
-        None
-    } else {
-        xa_be_x64_pp_const_ret_p(r, tail_2, 12)
-    }
-}
-
-/// True when GPR `r` is a caller-saved scratch register never used as a SysV argument (only rax=0, r10=10, r11=11).
-// local
-fn xa_be_x64_pp_non_arg_p(r: Val) -> Val {
-    ((r == 0) || ((r == 10) || (r == 11)))
-}
-
-/// Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
-// local
-fn xa_be_x64_pp_const_ret_p(r: Val, xs: Val, fuel: i64) -> Val {
-    if (xs.is_none() || (fuel <= 0)) {
-        None
-    } else {
-        let ins = head(xs);
-        let op = head(ins);
-        if (op == 21) {
-            (!(r == 0))
-        } else if (((op == 7) || (op == 9)) && al_truthy(&(xa_be_x64_noreturn_rt_p(nth(1, ins))))) {
-            xa_be_x64_pp_non_arg_p(r)
-        } else if ((op == 4) && (head(tail(ins)) == r)) {
-            true
-        } else if (((op == 27) || (op == 163)) && (head(tail(ins)) == r) && (nth(2, ins) == r)) {
-            true
-        } else if ((op == 4) || (((op == 27) || (op == 163)) && (head(tail(ins)) == nth(2, ins)))) {
-            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
-        } else if ((op == 2) && (nth(2, ins) == 5) && (!(head(tail(ins)) == r))) {
-            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
-        } else if ((op == 33) && (!(head(tail(ins)) == r))) {
-            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
-        } else if ((op == 190) && (!(nth(1, ins) == r)) && (!(nth(2, ins) == r)) && (!(nth(3, ins) == r))) {
-            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
-        } else if ((ins == vec![1, 4, 5]) || (op == 19) || ((op == 11) && (head(tail(ins)) == 4))) {
-            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
-        } else {
-            None
-        }
-    }
-}
-
 /// Post-liveness `tzcnt` coalescing: `(189 d s) (1 r d) ...` -> `(189 r s) ...` once `p2` drops dead shift copies.
 // local
 fn xa_be_x64_pp_tzcnt_coal(d: Val, s: Val, r: Val, rest: Val, fuel: i64, acc: Val) -> Val {
@@ -3853,109 +3796,6 @@ fn xa_be_x64_pp_tzcnt_coal(d: Val, s: Val, r: Val, rest: Val, fuel: i64, acc: Va
     }
 }
 
-/// True when the first non-label instruction at label `lbl` in `lt-m` immediately overwrites GPR `a` without reading it.
-// local
-fn xa_be_x64_pp_lbl_overwrites_p(a: Val, lbl: Val, lt_m: Val) -> Val {
-    xa_be_x64_pp_first_ow_p(a, lt_m.get(lbl), 4)
-}
-
-/// Walk up to `fuel` leading labels/NOPs checking if the first real instruction overwrites `a` without reading `a`.
-/// Single-base `[base+disp]` ops (`2, 14, 135`) check `base=(nth 2)`; indexed ops (`40, 42, 44, 120, 148, 187`) check both `base` and `idx`.
-// local
-fn xa_be_x64_pp_first_ow_p(a: Val, xs: Val, fuel: i64) -> Val {
-    if (xs.is_none() || (fuel <= 0)) {
-        None
-    } else {
-        let ins = head(xs);
-        let op = head(ins);
-        if ((op == 0) || (op == 51) || (op == 191)) {
-            xa_be_x64_pp_first_ow_p(a, tail(xs), al_wrap((fuel - 1)))
-        } else if ((op == 4) && (head(tail(ins)) == a)) {
-            true
-        } else if (((op == 27) || (op == 163)) && (head(tail(ins)) == a) && (nth(2, ins) == a)) {
-            true
-        } else if (((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
-            (head(tail(ins)) == a) &&
-            (!(nth(2, ins) == a))) {
-            true
-        } else if (((op == 40) || (op == 42) || (op == 44) || (op == 120) || (op == 148) || (op == 187)) &&
-            (head(tail(ins)) == a) &&
-            (!(nth(2, ins) == a)) &&
-            (!(nth(3, ins) == a))) {
-            true
-        } else {
-            None
-        }
-    }
-}
-
-/// True when `xs` overwrites GPR `a` without reading it (within `fuel` ops, checking branch targets via `lt-m`).
-/// At `ret` (op `21`) only scratch regs `r10`/`r11` count as dead (never SysV arg or multi-return regs).
-// local
-fn xa_be_x64_pp_overwrites_soon_p(a: Val, xs: Val, lt_m: Val, fuel: i64) -> Val {
-    if (xs.is_none() || (fuel <= 0)) {
-        None
-    } else {
-        let ins = head(xs);
-        let op = head(ins);
-        if (op == 0) {
-            xa_be_x64_pp_overwrites_soon_p(a, tail(xs), lt_m, al_wrap((fuel - 1)))
-        } else if (op == 21) {
-            ((a == 10) || (a == 11))
-        } else if (((op == 7) || (op == 9)) && al_truthy(&(xa_be_x64_noreturn_rt_p(nth(1, ins))))) {
-            xa_be_x64_pp_non_arg_p(a)
-        } else if (((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
-            (head(tail(ins)) == a) &&
-            (!(nth(2, ins) == a))) {
-            true
-        } else if (((op == 40) || (op == 42) || (op == 44) || (op == 120) || (op == 148) || (op == 187)) &&
-            (head(tail(ins)) == a) &&
-            (!(nth(2, ins) == a)) &&
-            (!(nth(3, ins) == a))) {
-            true
-        } else if ((op == 4) && (head(tail(ins)) == a)) {
-            true
-        } else if (((op == 27) || (op == 163)) && (head(tail(ins)) == a) && (nth(2, ins) == a)) {
-            true
-        } else if (((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
-            (!(head(tail(ins)) == a)) &&
-            (!(nth(2, ins) == a))) {
-            xa_be_x64_pp_overwrites_soon_p(a, tail(xs), lt_m, al_wrap((fuel - 1)))
-        } else if (((op == 40) || (op == 42) || (op == 44) || (op == 120) || (op == 148) || (op == 187)) &&
-            (!(head(tail(ins)) == a)) &&
-            (!(nth(2, ins) == a)) &&
-            (!(nth(3, ins) == a))) {
-            xa_be_x64_pp_overwrites_soon_p(a, tail(xs), lt_m, al_wrap((fuel - 1)))
-        } else if (((op == 4) || (op == 10) || (op == 11) || (op == 12)) && (!(head(tail(ins)) == a))) {
-            xa_be_x64_pp_overwrites_soon_p(a, tail(xs), lt_m, al_wrap((fuel - 1)))
-        } else if (((op == 22) ||
-                (op == 25) ||
-                (op == 26) ||
-                (op == 27) ||
-                (op == 23) ||
-                (op == 24) ||
-                (op == 163)) &&
-            (!(head(tail(ins)) == a)) &&
-            (!(nth(2, ins) == a))) {
-            xa_be_x64_pp_overwrites_soon_p(a, tail(xs), lt_m, al_wrap((fuel - 1)))
-        } else if (((op == 3) || (op == 39) || (op == 136) || (op == 144)) &&
-            (!(head(tail(ins)) == a)) &&
-            (!(nth(3, ins) == a))) {
-            xa_be_x64_pp_overwrites_soon_p(a, tail(xs), lt_m, al_wrap((fuel - 1)))
-        } else if ((op == 188) && (!(nth(1, ins) == a)) && (!(nth(2, ins) == a)) && (!(nth(3, ins) == a))) {
-            xa_be_x64_pp_overwrites_soon_p(a, tail(xs), lt_m, al_wrap((fuel - 1)))
-        } else if ((op == 77) && (!(head(tail(ins)) == a)) && (!(nth(2, ins) == a))) {
-            xa_be_x64_pp_overwrites_soon_p(a, tail(xs), lt_m, al_wrap((fuel - 1)))
-        } else if (((op == 5) || (op == 6)) &&
-            (al_truthy(&(xa_be_x64_pp_dead_at_lbl_p(a, nth(2, ins), lt_m))) ||
-                al_truthy(&(xa_be_x64_pp_lbl_overwrites_p(a, nth(2, ins), lt_m))))) {
-            xa_be_x64_pp_overwrites_soon_p(a, tail(xs), lt_m, al_wrap((fuel - 1)))
-        } else {
-            None
-        }
-    }
-}
-
 /// True when `xs` only uses `rcx` (1) as shift count in `(57/58/67 r)` before `rcx` dies (no other reads of `rcx` or flags).
 // local
 fn xa_be_x64_pp_rcx_shift_only_p(xs: Val, lt_m: Val, fuel: i64) -> Val {
@@ -3992,18 +3832,6 @@ fn xa_be_x64_pp_rcx_shift_only_p(xs: Val, lt_m: Val, fuel: i64) -> Val {
             None
         }
     }
-}
-
-/// True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read).
-// local
-fn xa_be_x64_pp_dead_at_tgt_p(r: Val, lbl: Val, lt_m: Val) -> Val {
-    al_or(
-        xa_be_x64_pp_dead_at_lbl_p(r, lbl, lt_m),
-        || al_or(
-            xa_be_x64_pp_lbl_overwrites_p(r, lbl, lt_m),
-            || xa_be_x64_pp_overwrites_soon_p(r, lt_m.get(lbl), lt_m, 16)
-        )
-    )
 }
 
 /// Skip a short prefix of instructions that do not touch GPR `r` (stopping at `(0 L)` labels, indirect transfers, or returns)
@@ -4066,12 +3894,12 @@ fn xa_be_x64_pp_try_u16_mask(ins: Val, r1: Val, lt_m: Val) -> Val {
             al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(r2), 16))) &&
             al_truthy(&(xa_be_x64_pp_flags_dead_p(lt_m.get(nth(2, i2)), 16))) &&
             al_truthy(&(xa_be_x64_pp_dead_at_tgt_p(r, nth(2, i2), lt_m))) &&
-            al_truthy(&(xa_be_x64_pp_overwrites_soon_p(r, tail(r2), lt_m, 8)))) {
+            al_truthy(&(xa_be_x64_pp_overwrites_soon_p(r, tail(r2), lt_m, 24)))) {
             cons(vec![i2, vec![28, r, r], ins], tail(r2))
         } else if (((op2 == 144) || (op2 == 39)) &&
             (nth(3, i2) == r) &&
             (!(nth(1, i2) == r)) &&
-            al_truthy(&(xa_be_x64_pp_overwrites_soon_p(r, tail(r2), lt_m, 12))) &&
+            al_truthy(&(xa_be_x64_pp_overwrites_soon_p(r, tail(r2), lt_m, 40))) &&
             al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(r2), 16)))) {
             cons(vec![i2, ins], tail(r2))
         } else {
@@ -4137,7 +3965,7 @@ fn xa_be_x64_pp_try_u16_mask(ins: Val, r1: Val, lt_m: Val) -> Val {
 /// (2) `(189 d s) (1 r d)` coalesced to `(189 r s)` after `p2` removes dead shift-result copies;
 /// (3) `(1 11 a) (1 a b) (24 a 11) (22 a c) (5 cc L)` -> `(1 11 b) (24 11 a) (22 11 c) (5 cc L)` when `a` dies.
 // local
-fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
+fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, single_ret_p: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -4160,7 +3988,7 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
                     None
                 }
             }))) {
-            xa_be_x64_pp_raw_loop(tail(tail(r1)), lt_m, align32_p, cons(head(r1), cons(head(tail(r1)), acc)))
+            xa_be_x64_pp_raw_loop(tail(tail(r1)), lt_m, align32_p, single_ret_p, cons(head(r1), cons(head(tail(r1)), acc)))
         } else if ((op == 189) &&
             pairp(r1) &&
             (head(head(r1)) == 1) &&
@@ -4175,7 +4003,7 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
             let r = head(tail(head(r1)));
             let coal = xa_be_x64_pp_tzcnt_coal(d, s, r, tail(r1), 12, None);
             if coal.is_none() {
-                xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, cons(ins, acc))
+                xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, single_ret_p, cons(ins, acc))
             } else {
                 let acc0 = if (pairp(acc) &&
                         (head(head(acc)) == 163) &&
@@ -4186,7 +4014,7 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
                     acc
                 };
                 let acc1 = (if (r == s) { acc0 } else { cons(vec![163, r, r], acc0) });
-                xa_be_x64_pp_raw_loop(coal, lt_m, align32_p, cons(vec![189, r, s], acc1))
+                xa_be_x64_pp_raw_loop(coal, lt_m, align32_p, single_ret_p, cons(vec![189, r, s], acc1))
             }
         } else if ((op == 1) &&
             (head(tail(ins)) == 11) &&
@@ -4215,8 +4043,8 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
                                                 if (!(nth(2, cmpi) == a)) {
                                                     if al_truthy(&(xa_be_x64_pp_dead_at_lbl_p(a, nth(2, j), lt_m))) {
                                                         if al_truthy(&(xa_be_x64_pp_dead_at_lbl_p(11, nth(2, j), lt_m))) {
-                                                            if al_truthy(&(xa_be_x64_pp_overwrites_soon_p(a, tail(tail(tail(tail(r1)))), lt_m, 10))) {
-                                                                xa_be_x64_pp_overwrites_soon_p(11, tail(tail(tail(tail(r1)))), lt_m, 10)
+                                                            if al_truthy(&(xa_be_x64_pp_overwrites_soon_sr_p(a, tail(tail(tail(tail(r1)))), lt_m, 10, single_ret_p))) {
+                                                                xa_be_x64_pp_overwrites_soon_sr_p(11, tail(tail(tail(tail(r1)))), lt_m, 10, single_ret_p)
                                                             } else {
                                                                 None
                                                             }
@@ -4259,14 +4087,14 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
             let cmpi = head(tail(tail(r1)));
             let j = head(tail(tail(tail(r1))));
             let rest = tail(tail(tail(tail(r1))));
-            xa_be_x64_pp_raw_loop(rest, lt_m, align32_p, cons(j, cons(vec![22, 11, nth(2, cmpi)], cons(vec![24, 11, a], cons(vec![1, 11, b], acc)))))
+            xa_be_x64_pp_raw_loop(rest, lt_m, align32_p, single_ret_p, cons(j, cons(vec![22, 11, nth(2, cmpi)], cons(vec![24, 11, a], cons(vec![1, 11, b], acc)))))
         } else if ((op == 31) &&
             (head(tail(ins)) == 1) &&
             (nth(2, ins) == 63) &&
             pairp(r1) &&
             ((head(head(r1)) == 10) || (head(head(r1)) == 12) || (head(head(r1)) == 22)) &&
             al_truthy(&(xa_be_x64_pp_rcx_shift_only_p(r1, lt_m, 8)))) {
-            xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, acc)
+            xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, single_ret_p, acc)
         } else if ((op == 34) &&
             al_truthy(&({
                 let k = nth(2, ins);
@@ -4282,7 +4110,7 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
             (!(nth(2, head(r1)) == 5)) &&
             pairp(tail(r1)) &&
             (head(head(tail(r1))) == 21)) {
-            xa_be_x64_pp_raw_loop(tail(r1), lt_m, align32_p, cons(vec![148, head(tail(ins)), nth(2, head(r1)), head(tail(ins)), nth(2, ins), 0], acc))
+            xa_be_x64_pp_raw_loop(tail(r1), lt_m, align32_p, single_ret_p, cons(vec![148, head(tail(ins)), nth(2, head(r1)), head(tail(ins)), nth(2, ins), 0], acc))
         } else if ((op == 1) &&
             (nth(2, ins) == 11) &&
             (!(head(tail(ins)) == 11)) &&
@@ -4299,22 +4127,33 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
             (!(nth(2, head(tail(r1))) == head(tail(ins)))) &&
             (!(nth(1, head(tail(r1))) == 11)) &&
             (!(nth(2, head(tail(r1))) == 11)) &&
-            al_truthy(&(xa_be_x64_pp_overwrites_soon_p(head(tail(ins)), tail(tail(r1)), lt_m, 8))) &&
-            al_truthy(&(xa_be_x64_pp_overwrites_soon_p(11, tail(tail(r1)), lt_m, 8)))) {
+            al_truthy(&(xa_be_x64_pp_overwrites_soon_sr_p(head(tail(ins)), tail(tail(r1)), lt_m, 8, single_ret_p))) &&
+            al_truthy(&(xa_be_x64_pp_overwrites_soon_sr_p(11, tail(tail(r1)), lt_m, 8, single_ret_p)))) {
             let rmw = head(tail(r1));
-            xa_be_x64_pp_raw_loop(tail(tail(r1)), lt_m, align32_p, cons(vec![190, nth(1, rmw), nth(2, rmw), 11, nth(4, rmw), nth(5, rmw)], cons(vec![33, 11, -1], acc)))
+            let aop = nth(5, rmw);
+            let inv = if ((aop == 23) || (aop == 24) || (aop == 25) || (aop == 26) || (aop == 27)) {
+                vec![62, 11]
+            } else {
+                vec![33, 11, -1]
+            };
+            xa_be_x64_pp_raw_loop(tail(tail(r1)), lt_m, align32_p, single_ret_p, cons(vec![190, nth(1, rmw), nth(2, rmw), 11, nth(4, rmw), aop], cons(inv, acc)))
         } else if ((op == 143) && (!(xa_be_x64_pp_try_u16_mask(ins, r1, lt_m)).is_none())) {
             let m = xa_be_x64_pp_try_u16_mask(ins, r1, lt_m);
-            xa_be_x64_pp_raw_loop(tail(m), lt_m, align32_p, append(head(m), acc))
+            xa_be_x64_pp_raw_loop(tail(m), lt_m, align32_p, single_ret_p, append(head(m), acc))
         } else if ((op == 34) && (!(xa_be_x64_pp_try_shl_lea(ins, r1, acc, lt_m)).is_none())) {
             let m = xa_be_x64_pp_try_shl_lea(ins, r1, acc, lt_m);
-            xa_be_x64_pp_raw_loop(nth(2, m), lt_m, align32_p, append(nth(0, m), nth(1, m)))
+            xa_be_x64_pp_raw_loop(nth(2, m), lt_m, align32_p, single_ret_p, append(nth(0, m), nth(1, m)))
         } else if (al_truthy(&(align32_p)) &&
             (op == 51) &&
+            pairp(acc) &&
+            al_truthy(&({
+                let pop = head(head(acc));
+                ((pop == 7) || ((pop == 8) || ((pop == 21) || (pop == 75))))
+            })) &&
             pairp(r1) &&
             (head(head(r1)) == 0) &&
-            al_truthy(&(xa_be_x64_pp_tight_loop_p(nth(1, head(r1)), tail(r1), 12)))) {
-            xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, cons(vec![191], acc))
+            al_truthy(&(xa_be_x64_pp_tight_loop_p(nth(1, head(r1)), tail(r1), 18)))) {
+            xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, single_ret_p, cons(vec![191], acc))
         } else if ((op == 3) &&
             (nth(1, ins) == 5) &&
             (nth(2, ins) < -8) &&
@@ -4328,7 +4167,7 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
             (!(head(tail(head(r1))) == 5))) {
             let d = head(tail(head(r1)));
             let s = nth(3, ins);
-            xa_be_x64_pp_raw_loop(tail(r1), lt_m, align32_p, (if (d == s) { cons(ins, acc) } else { cons(vec![1, d, s], cons(ins, acc)) }))
+            xa_be_x64_pp_raw_loop(tail(r1), lt_m, align32_p, single_ret_p, (if (d == s) { cons(ins, acc) } else { cons(vec![1, d, s], cons(ins, acc)) }))
         } else if ((op == 142) &&
             (nth(1, ins) == 5) &&
             (nth(2, ins) < -8) &&
@@ -4345,7 +4184,7 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
             } else {
                 vec![4, d, k]
             };
-            xa_be_x64_pp_raw_loop(tail(r1), lt_m, align32_p, cons(rep, cons(ins, acc)))
+            xa_be_x64_pp_raw_loop(tail(r1), lt_m, align32_p, single_ret_p, cons(rep, cons(ins, acc)))
         } else if ((op == 4) &&
             numberp(nth(2, ins)) &&
             (nth(2, ins) > 0) &&
@@ -4360,7 +4199,7 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
                 ((cc == "le") || ((cc == "l") || ((cc == "e") || (cc == "s"))))
             })) &&
             al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(tail(r1)), 16)))) {
-            xa_be_x64_pp_raw_loop(tail(tail(r1)), lt_m, align32_p, cons(ins, acc))
+            xa_be_x64_pp_raw_loop(tail(tail(r1)), lt_m, align32_p, single_ret_p, cons(ins, acc))
         } else if ((op == 2) &&
             (!(head(tail(ins)) == 4)) &&
             (!(head(tail(ins)) == 5)) &&
@@ -4422,7 +4261,7 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
                 al_truthy(&(xa_be_x64_i32_fits(dk12))) &&
                 al_truthy(&(xa_be_x64_i32_fits(dk23))) &&
                 al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(tail(tail(rest2))), 16)))) {
-                xa_be_x64_pp_raw_loop(tail(tail(tail(rest2))), lt_m, align32_p, cons(
+                xa_be_x64_pp_raw_loop(tail(tail(tail(rest2))), lt_m, align32_p, single_ret_p, cons(
                     head(tail(tail(rest2))),
                     cons(
                         vec![12, r, dk23],
@@ -4430,12 +4269,12 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, acc: Val) -> Val {
                     )
                 ))
             } else if (al_truthy(&(xa_be_x64_i32_fits(dk12))) && al_truthy(&(xa_be_x64_pp_flags_dead_p(rest2, 16)))) {
-                xa_be_x64_pp_raw_loop(rest2, lt_m, align32_p, cons(st2, cons(vec![12, r, dk12], cons(st1, cons(head(r1), cons(ins, acc))))))
+                xa_be_x64_pp_raw_loop(rest2, lt_m, align32_p, single_ret_p, cons(st2, cons(vec![12, r, dk12], cons(st1, cons(head(r1), cons(ins, acc))))))
             } else {
-                xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, cons(ins, acc))
+                xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, single_ret_p, cons(ins, acc))
             }
         } else {
-            xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, cons(ins, acc))
+            xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, single_ret_p, cons(ins, acc))
         }
     }
 }
@@ -4525,18 +4364,19 @@ fn xa_be_x64_pp_try_shl_lea(ins: Val, r1: Val, acc: Val, lt_m: Val) -> Val {
     }
 }
 
-/// Run post-liveness micro-peepholes with optional `align32-p` for non-runtime `no-tc` tight inner loops.
-pub fn xa_be_x64_post_peep_raw_opts(ir: Val, align32_p: Val) -> Val {
+/// Run post-liveness micro-peepholes with optional `align32-p` and explicit `single-ret-p` ABI guarantee.
+pub fn xa_be_x64_post_peep_raw_opts(ir: Val, align32_p: Val, single_ret_p: Val) -> Val {
     if ir.is_none() {
         ir
     } else {
-        xa_be_x64_pp_raw_loop(ir, xa_be_x64_pp_lbl_tails(ir, HashMap::new()), align32_p, None)
+        let ir1 = xa_be_x64_pp_raw_loop(ir, xa_be_x64_pp_lbl_tails(ir, HashMap::new()), align32_p, single_ret_p, None);
+        xa_be_x64_pp_ext_pass(ir1)
     }
 }
 
-/// Run post-liveness micro-peepholes (cmp+jcc+sub fusion, tzcnt coalescing, sub+cmp scratch fold).
+/// Run post-liveness micro-peepholes conservatively without assuming single-register return ABI.
 pub fn xa_be_x64_post_peep_raw(ir: Val) -> Val {
-    xa_be_x64_post_peep_raw_opts(ir, None)
+    xa_be_x64_post_peep_raw_opts(ir, None, None)
 }
 
 /// True when no block in `blks` forwards multi-value returns via tailcall or `h.catch-ret`.
@@ -4585,7 +4425,7 @@ pub fn xa_be_x64_compact_raw_frame(ir: Val, air_fn: Val, fr: Val, noguard_p: Val
     };
     let single_ret_p = (if al_truthy(&(noguard_p)) { xa_be_x64_single_ret_fn_p(air_fn) } else { None });
     let ir1 = if al_truthy(&(single_ret_p)) {
-        xa_be_x64_post_peep_raw_opts(ir, (if al_truthy(&(no_tc_p)) { (!al_truthy(&(is_rt_fn))) } else { None }))
+        xa_be_x64_post_peep_raw_opts(ir, (if al_truthy(&(no_tc_p)) { (!al_truthy(&(is_rt_fn))) } else { None }), true)
     } else {
         ir
     };
@@ -4599,7 +4439,7 @@ pub fn xa_be_x64_compact_raw_frame(ir: Val, air_fn: Val, fr: Val, noguard_p: Val
     } else {
         let sc = xa_be_x64_crf_scan(ir1, xa_be_x64_crf_lbls(ir1, HashMap::new()), None, None, None, None, 0);
         if sc.is_none() {
-            xa_be_x64_trim_framed_cs(ir1)
+            xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(ir1), (!al_truthy(&(is_rt_fn))))
         } else {
             let saves = nth(0, sc);
             let has_ret_call = nth(1, sc);

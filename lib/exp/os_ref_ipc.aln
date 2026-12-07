@@ -138,7 +138,7 @@
 
   ;; Count queue entries plus reservations on channel `oid`.
   (def- chan-load ((st (map str any)) (oid str)) -> i64
-    (let ((idx (ci/current st)))
+    (let ((idx (ci/live st)))
       (fx+ (len (get-or (get st "queues") oid (vec)))
            (if (null idx) (xfer-count (map-keys (get st "xfers")) (get st "xfers") oid 0) (ci/chan-count idx oid)))))
 
@@ -150,7 +150,7 @@
   (def- dst-recv-p ((st (map str any)) (dst str) (oid str)) -> bool
     (let ((d (r/ref-dom st dst)))
       (and (mapp d) (equal (get d "state") "RUNNING")
-           (let ((idx (ci/current st)))
+           (let ((idx (ci/live st)))
              (if (null idx) (recv-loop (map-keys (get st "caps")) st dst oid)
                (fx> (ci/recv-count idx dst oid) 0))))))
 
@@ -329,7 +329,11 @@
 
   ;; Section 6.4 crash handling for frames, reservations and queues (IRQ registrations die by generation check).
   (def ipc-crash-cleanup ((st (map str any)) (dom str)) -> (map str any)
-    (let* ((fr (crash-frames (map-keys (get st "frames")) (get st "frames") (get st "xfers") dom nil))
-           (next (crash-xfers (map-keys (get st "xfers")) st dom))
-           (queues (crash-queues (map-keys (get st "queues")) (get st "queues") dom)))
+    (let* ((frames (get st "frames"))
+           (fr (if (fx= (map-len frames) 0) (vec frames nil)
+                 (crash-frames (map-keys frames) frames (get st "xfers") dom nil)))
+           (xfers (get st "xfers"))
+           (next (if (fx= (map-len xfers) 0) st (crash-xfers (map-keys xfers) st dom)))
+           (qs (get next "queues"))
+           (queues (if (fx= (map-len qs) 0) qs (crash-queues (map-keys qs) qs dom))))
       (evq-add-all (put (put next "frames" (at fr 0)) "queues" queues) (at fr 1)))))

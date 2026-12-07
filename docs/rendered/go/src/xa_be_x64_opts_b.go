@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4424,63 +4424,6 @@ func xaBeX64PpLblTails(xs any, m any) any {
 	}
 }
 
-// True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
-// (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
-// local
-func xaBeX64PpDeadAtLblP(r any, lbl any, ltM any) any {
-	tail := alGet(ltM, lbl)
-	if ((tail == nil) ||
-		(r == 3) ||
-		(r == 4) ||
-		(r == 5) ||
-		(r == 12) ||
-		(r == 13) ||
-		(r == 14) ||
-		(r == 15)) {
-		return nil
-	} else {
-		return xaBeX64PpConstRetP(r, tail, 12)
-	}
-}
-
-// True when GPR `r` is a caller-saved scratch register never used as a SysV argument (only rax=0, r10=10, r11=11).
-// local
-func xaBeX64PpNonArgP(r any) any {
-	return ((r == 0) || (r == 10) || (r == 11))
-}
-
-// Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
-// local
-func xaBeX64PpConstRetP(r any, xs any, fuel int64) any {
-	if ((xs == nil) || (fuel <= 0)) {
-		return nil
-	} else {
-		ins := alHead(xs)
-		op := alHead(ins)
-		if (op == 21) {
-			return (!(r == 0))
-		} else if (((op == 7) || (op == 9)) && alTruthy(xaBeX64NoreturnRtP(nth(1, ins)))) {
-			return xaBeX64PpNonArgP(r)
-		} else if ((op == 4) && (alHead(alTail(ins)) == r)) {
-			return true
-		} else if (((op == 27) || (op == 163)) && (alHead(alTail(ins)) == r) && (nth(2, ins) == r)) {
-			return true
-		} else if ((op == 4) || (((op == 27) || (op == 163)) && (alHead(alTail(ins)) == nth(2, ins)))) {
-			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
-		} else if ((op == 2) && (nth(2, ins) == 5) && (!(alHead(alTail(ins)) == r))) {
-			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
-		} else if ((op == 33) && (!(alHead(alTail(ins)) == r))) {
-			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
-		} else if ((op == 190) && (!(nth(1, ins) == r)) && (!(nth(2, ins) == r)) && (!(nth(3, ins) == r))) {
-			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
-		} else if (alEqual(ins, []any{1, 4, 5}) || (op == 19) || ((op == 11) && (alHead(alTail(ins)) == 4))) {
-			return xaBeX64PpConstRetP(r, alTail(xs), alWrap((fuel - 1)))
-		} else {
-			return nil
-		}
-	}
-}
-
 // Post-liveness `tzcnt` coalescing: `(189 d s) (1 r d) ...` -> `(189 r s) ...` once `p2` drops dead shift copies.
 // local
 func xaBeX64PpTzcntCoal(d any, s any, r any, rest any, fuel int64, acc any) any {
@@ -4552,109 +4495,6 @@ func xaBeX64PpTzcntCoal(d any, s any, r any, rest any, fuel int64, acc any) any 
 	}
 }
 
-// True when the first non-label instruction at label `lbl` in `lt-m` immediately overwrites GPR `a` without reading it.
-// local
-func xaBeX64PpLblOverwritesP(a any, lbl any, ltM any) any {
-	return xaBeX64PpFirstOwP(a, alGet(ltM, lbl), 4)
-}
-
-// Walk up to `fuel` leading labels/NOPs checking if the first real instruction overwrites `a` without reading `a`.
-// Single-base `[base+disp]` ops (`2, 14, 135`) check `base=(nth 2)`; indexed ops (`40, 42, 44, 120, 148, 187`) check both `base` and `idx`.
-// local
-func xaBeX64PpFirstOwP(a any, xs any, fuel int64) any {
-	if ((xs == nil) || (fuel <= 0)) {
-		return nil
-	} else {
-		ins := alHead(xs)
-		op := alHead(ins)
-		if ((op == 0) || (op == 51) || (op == 191)) {
-			return xaBeX64PpFirstOwP(a, alTail(xs), alWrap((fuel - 1)))
-		} else if ((op == 4) && (alHead(alTail(ins)) == a)) {
-			return true
-		} else if (((op == 27) || (op == 163)) && (alHead(alTail(ins)) == a) && (nth(2, ins) == a)) {
-			return true
-		} else if (((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
-			(alHead(alTail(ins)) == a) &&
-			(!(nth(2, ins) == a))) {
-			return true
-		} else if (((op == 40) || (op == 42) || (op == 44) || (op == 120) || (op == 148) || (op == 187)) &&
-			(alHead(alTail(ins)) == a) &&
-			(!(nth(2, ins) == a)) &&
-			(!(nth(3, ins) == a))) {
-			return true
-		} else {
-			return nil
-		}
-	}
-}
-
-// True when `xs` overwrites GPR `a` without reading it (within `fuel` ops, checking branch targets via `lt-m`).
-// At `ret` (op `21`) only scratch regs `r10`/`r11` count as dead (never SysV arg or multi-return regs).
-// local
-func xaBeX64PpOverwritesSoonP(a any, xs any, ltM any, fuel int64) any {
-	if ((xs == nil) || (fuel <= 0)) {
-		return nil
-	} else {
-		ins := alHead(xs)
-		op := alHead(ins)
-		if (op == 0) {
-			return xaBeX64PpOverwritesSoonP(a, alTail(xs), ltM, alWrap((fuel - 1)))
-		} else if (op == 21) {
-			return ((a == 10) || (a == 11))
-		} else if (((op == 7) || (op == 9)) && alTruthy(xaBeX64NoreturnRtP(nth(1, ins)))) {
-			return xaBeX64PpNonArgP(a)
-		} else if (((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
-			(alHead(alTail(ins)) == a) &&
-			(!(nth(2, ins) == a))) {
-			return true
-		} else if (((op == 40) || (op == 42) || (op == 44) || (op == 120) || (op == 148) || (op == 187)) &&
-			(alHead(alTail(ins)) == a) &&
-			(!(nth(2, ins) == a)) &&
-			(!(nth(3, ins) == a))) {
-			return true
-		} else if ((op == 4) && (alHead(alTail(ins)) == a)) {
-			return true
-		} else if (((op == 27) || (op == 163)) && (alHead(alTail(ins)) == a) && (nth(2, ins) == a)) {
-			return true
-		} else if (((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
-			(!(alHead(alTail(ins)) == a)) &&
-			(!(nth(2, ins) == a))) {
-			return xaBeX64PpOverwritesSoonP(a, alTail(xs), ltM, alWrap((fuel - 1)))
-		} else if (((op == 40) || (op == 42) || (op == 44) || (op == 120) || (op == 148) || (op == 187)) &&
-			(!(alHead(alTail(ins)) == a)) &&
-			(!(nth(2, ins) == a)) &&
-			(!(nth(3, ins) == a))) {
-			return xaBeX64PpOverwritesSoonP(a, alTail(xs), ltM, alWrap((fuel - 1)))
-		} else if (((op == 4) || (op == 10) || (op == 11) || (op == 12)) && (!(alHead(alTail(ins)) == a))) {
-			return xaBeX64PpOverwritesSoonP(a, alTail(xs), ltM, alWrap((fuel - 1)))
-		} else if (((op == 22) ||
-				(op == 25) ||
-				(op == 26) ||
-				(op == 27) ||
-				(op == 23) ||
-				(op == 24) ||
-				(op == 163)) &&
-			(!(alHead(alTail(ins)) == a)) &&
-			(!(nth(2, ins) == a))) {
-			return xaBeX64PpOverwritesSoonP(a, alTail(xs), ltM, alWrap((fuel - 1)))
-		} else if (((op == 3) || (op == 39) || (op == 136) || (op == 144)) &&
-			(!(alHead(alTail(ins)) == a)) &&
-			(!(nth(3, ins) == a))) {
-			return xaBeX64PpOverwritesSoonP(a, alTail(xs), ltM, alWrap((fuel - 1)))
-		} else if ((op == 188) && (!(nth(1, ins) == a)) && (!(nth(2, ins) == a)) && (!(nth(3, ins) == a))) {
-			return xaBeX64PpOverwritesSoonP(a, alTail(xs), ltM, alWrap((fuel - 1)))
-		} else if ((op == 77) && (!(alHead(alTail(ins)) == a)) && (!(nth(2, ins) == a))) {
-			return xaBeX64PpOverwritesSoonP(a, alTail(xs), ltM, alWrap((fuel - 1)))
-		} else if (((op == 5) || (op == 6)) &&
-			(alTruthy(xaBeX64PpDeadAtLblP(a, nth(2, ins), ltM)) ||
-				alTruthy(xaBeX64PpLblOverwritesP(a, nth(2, ins), ltM)))) {
-			return xaBeX64PpOverwritesSoonP(a, alTail(xs), ltM, alWrap((fuel - 1)))
-		} else {
-			return nil
-		}
-	}
-}
-
 // True when `xs` only uses `rcx` (1) as shift count in `(57/58/67 r)` before `rcx` dies (no other reads of `rcx` or flags).
 // local
 func xaBeX64PpRcxShiftOnlyP(xs any, ltM any, fuel int64) any {
@@ -4695,22 +4535,6 @@ func xaBeX64PpRcxShiftOnlyP(xs any, ltM any, fuel int64) any {
 			return nil
 		}
 	}
-}
-
-// True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read).
-// local
-func xaBeX64PpDeadAtTgtP(r any, lbl any, ltM any) any {
-	return alOr(
-		xaBeX64PpDeadAtLblP(r, lbl, ltM),
-		func() any {
-			return alOr(
-				xaBeX64PpLblOverwritesP(r, lbl, ltM),
-				func() any {
-					return xaBeX64PpOverwritesSoonP(r, alGet(ltM, lbl), ltM, 16)
-				},
-			)
-		},
-	)
 }
 
 // Skip a short prefix of instructions that do not touch GPR `r` (stopping at `(0 L)` labels, indirect transfers, or returns)
@@ -4773,12 +4597,12 @@ func xaBeX64PpTryU16Mask(ins any, r1 any, ltM any) any {
 			alTruthy(xaBeX64PpFlagsDeadP(alTail(r2), 16)) &&
 			alTruthy(xaBeX64PpFlagsDeadP(alGet(ltM, nth(2, i2)), 16)) &&
 			alTruthy(xaBeX64PpDeadAtTgtP(r, nth(2, i2), ltM)) &&
-			alTruthy(xaBeX64PpOverwritesSoonP(r, alTail(r2), ltM, 8))) {
+			alTruthy(xaBeX64PpOverwritesSoonP(r, alTail(r2), ltM, 24))) {
 			return alCons([]any{i2, []any{28, r, r}, ins}, alTail(r2))
 		} else if (((op2 == 144) || (op2 == 39)) &&
 			(nth(3, i2) == r) &&
 			(!(nth(1, i2) == r)) &&
-			alTruthy(xaBeX64PpOverwritesSoonP(r, alTail(r2), ltM, 12)) &&
+			alTruthy(xaBeX64PpOverwritesSoonP(r, alTail(r2), ltM, 40)) &&
 			alTruthy(xaBeX64PpFlagsDeadP(alTail(r2), 16))) {
 			return alCons([]any{i2, ins}, alTail(r2))
 		} else {
@@ -4841,7 +4665,7 @@ func xaBeX64PpTryU16Mask(ins any, r1 any, ltM any) any {
 // (2) `(189 d s) (1 r d)` coalesced to `(189 r s)` after `p2` removes dead shift-result copies;
 // (3) `(1 11 a) (1 a b) (24 a 11) (22 a c) (5 cc L)` -> `(1 11 b) (24 11 a) (22 11 c) (5 cc L)` when `a` dies.
 // local
-func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
+func xaBeX64PpRawLoop(xs any, ltM any, align32P any, singleRetP any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
@@ -4869,6 +4693,7 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 				alTail(alTail(r1)),
 				ltM,
 				align32P,
+				singleRetP,
 				alCons(alHead(r1), alCons(alHead(alTail(r1)), acc)),
 			)
 		} else if ((op == 189) &&
@@ -4885,7 +4710,7 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 			r := alHead(alTail(alHead(r1)))
 			coal := xaBeX64PpTzcntCoal(d, s, r, alTail(r1), 12, nil)
 			if (coal == nil) {
-				return xaBeX64PpRawLoop(r1, ltM, align32P, alCons(ins, acc))
+				return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, alCons(ins, acc))
 			} else {
 				acc0 := func() any {
 					if (pairp(acc) &&
@@ -4898,7 +4723,7 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 					}
 				}()
 				acc1 := func() any { if (r == s) { return acc0 }; return alCons([]any{163, r, r}, acc0) }()
-				return xaBeX64PpRawLoop(coal, ltM, align32P, alCons([]any{189, r, s}, acc1))
+				return xaBeX64PpRawLoop(coal, ltM, align32P, singleRetP, alCons([]any{189, r, s}, acc1))
 			}
 		} else if ((op == 1) &&
 			(alHead(alTail(ins)) == 11) &&
@@ -4951,9 +4776,9 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 																									xaBeX64PpDeadAtLblP(11, nth(2, j), ltM),
 																									func() any {
 																										return alAnd(
-																											xaBeX64PpOverwritesSoonP(a, alTail(alTail(alTail(alTail(r1)))), ltM, 10),
+																											xaBeX64PpOverwritesSoonSrP(a, alTail(alTail(alTail(alTail(r1)))), ltM, 10, singleRetP),
 																											func() any {
-																												return xaBeX64PpOverwritesSoonP(11, alTail(alTail(alTail(alTail(r1)))), ltM, 10)
+																												return xaBeX64PpOverwritesSoonSrP(11, alTail(alTail(alTail(alTail(r1)))), ltM, 10, singleRetP)
 																											},
 																										)
 																									},
@@ -4988,6 +4813,7 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 				rest,
 				ltM,
 				align32P,
+				singleRetP,
 				alCons(j, alCons([]any{22, 11, nth(2, cmpi)}, alCons([]any{24, 11, a}, alCons([]any{1, 11, b}, acc)))),
 			)
 		} else if ((op == 31) &&
@@ -4996,7 +4822,7 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 			pairp(r1) &&
 			((alHead(alHead(r1)) == 10) || (alHead(alHead(r1)) == 12) || (alHead(alHead(r1)) == 22)) &&
 			alTruthy(xaBeX64PpRcxShiftOnlyP(r1, ltM, 8))) {
-			return xaBeX64PpRawLoop(r1, ltM, align32P, acc)
+			return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, acc)
 		} else if ((op == 34) &&
 			alTruthy(func() any {
 				k := nth(2, ins)
@@ -5016,6 +4842,7 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 				alTail(r1),
 				ltM,
 				align32P,
+				singleRetP,
 				alCons([]any{148, alHead(alTail(ins)), nth(2, alHead(r1)), alHead(alTail(ins)), nth(2, ins), 0}, acc),
 			)
 		} else if ((op == 1) &&
@@ -5034,27 +4861,35 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 			(!(nth(2, alHead(alTail(r1))) == alHead(alTail(ins)))) &&
 			(!(nth(1, alHead(alTail(r1))) == 11)) &&
 			(!(nth(2, alHead(alTail(r1))) == 11)) &&
-			alTruthy(xaBeX64PpOverwritesSoonP(alHead(alTail(ins)), alTail(alTail(r1)), ltM, 8)) &&
-			alTruthy(xaBeX64PpOverwritesSoonP(11, alTail(alTail(r1)), ltM, 8))) {
+			alTruthy(xaBeX64PpOverwritesSoonSrP(alHead(alTail(ins)), alTail(alTail(r1)), ltM, 8, singleRetP)) &&
+			alTruthy(xaBeX64PpOverwritesSoonSrP(11, alTail(alTail(r1)), ltM, 8, singleRetP))) {
 			rmw := alHead(alTail(r1))
+			aop := nth(5, rmw)
+			inv := func() any { if ((aop == 23) || (aop == 24) || (aop == 25) || (aop == 26) || (aop == 27)) { return []any{62, 11} }; return []any{33, 11, -1} }()
 			return xaBeX64PpRawLoop(
 				alTail(alTail(r1)),
 				ltM,
 				align32P,
-				alCons([]any{190, nth(1, rmw), nth(2, rmw), 11, nth(4, rmw), nth(5, rmw)}, alCons([]any{33, 11, -1}, acc)),
+				singleRetP,
+				alCons([]any{190, nth(1, rmw), nth(2, rmw), 11, nth(4, rmw), aop}, alCons(inv, acc)),
 			)
 		} else if ((op == 143) && (!(xaBeX64PpTryU16Mask(ins, r1, ltM) == nil))) {
 			m := xaBeX64PpTryU16Mask(ins, r1, ltM)
-			return xaBeX64PpRawLoop(alTail(m), ltM, align32P, append(alHead(m), acc))
+			return xaBeX64PpRawLoop(alTail(m), ltM, align32P, singleRetP, append(alHead(m), acc))
 		} else if ((op == 34) && (!(xaBeX64PpTryShlLea(ins, r1, acc, ltM) == nil))) {
 			m := xaBeX64PpTryShlLea(ins, r1, acc, ltM)
-			return xaBeX64PpRawLoop(nth(2, m), ltM, align32P, append(nth(0, m), nth(1, m)))
+			return xaBeX64PpRawLoop(nth(2, m), ltM, align32P, singleRetP, append(nth(0, m), nth(1, m)))
 		} else if (alTruthy(align32P) &&
 			(op == 51) &&
+			pairp(acc) &&
+			alTruthy(func() any {
+				pop := alHead(alHead(acc))
+				return ((pop == 7) || (pop == 8) || (pop == 21) || (pop == 75))
+			}()) &&
 			pairp(r1) &&
 			(alHead(alHead(r1)) == 0) &&
-			alTruthy(xaBeX64PpTightLoopP(nth(1, alHead(r1)), alTail(r1), 12))) {
-			return xaBeX64PpRawLoop(r1, ltM, align32P, alCons([]any{191}, acc))
+			alTruthy(xaBeX64PpTightLoopP(nth(1, alHead(r1)), alTail(r1), 18))) {
+			return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, alCons([]any{191}, acc))
 		} else if ((op == 3) &&
 			(nth(1, ins) == 5) &&
 			(nth(2, ins) < -8) &&
@@ -5072,6 +4907,7 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 				alTail(r1),
 				ltM,
 				align32P,
+				singleRetP,
 				func() any { if (d == s) { return alCons(ins, acc) }; return alCons([]any{1, d, s}, alCons(ins, acc)) }(),
 			)
 		} else if ((op == 142) &&
@@ -5086,7 +4922,7 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 			d := alHead(alTail(alHead(r1)))
 			k := nth(3, ins)
 			rep := func() any { if (alEqual(k, 0) && alTruthy(xaBeX64PpFlagsDeadP(alTail(r1), 16))) { return []any{163, d, d} }; return []any{4, d, k} }()
-			return xaBeX64PpRawLoop(alTail(r1), ltM, align32P, alCons(rep, alCons(ins, acc)))
+			return xaBeX64PpRawLoop(alTail(r1), ltM, align32P, singleRetP, alCons(rep, alCons(ins, acc)))
 		} else if ((op == 4) &&
 			numberp(nth(2, ins)) &&
 			(nth(2, ins) > 0) &&
@@ -5101,7 +4937,7 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 				return (alEqual(cc, "le") || alEqual(cc, "l") || alEqual(cc, "e") || alEqual(cc, "s"))
 			}()) &&
 			alTruthy(xaBeX64PpFlagsDeadP(alTail(alTail(r1)), 16))) {
-			return xaBeX64PpRawLoop(alTail(alTail(r1)), ltM, align32P, alCons(ins, acc))
+			return xaBeX64PpRawLoop(alTail(alTail(r1)), ltM, align32P, singleRetP, alCons(ins, acc))
 		} else if ((op == 2) &&
 			(!(alHead(alTail(ins)) == 4)) &&
 			(!(alHead(alTail(ins)) == 5)) &&
@@ -5152,6 +4988,7 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 					alTail(alTail(alTail(rest2))),
 					ltM,
 					align32P,
+					singleRetP,
 					alCons(alHead(alTail(alTail(rest2))), alCons([]any{12, r, dk23}, alCons(st2, alCons([]any{12, r, dk12}, alCons(st1, alCons(alHead(r1), alCons(ins, acc))))))),
 				)
 			} else if (alTruthy(xaBeX64I32Fits(dk12)) && alTruthy(xaBeX64PpFlagsDeadP(rest2, 16))) {
@@ -5159,13 +4996,14 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, acc any) any {
 					rest2,
 					ltM,
 					align32P,
+					singleRetP,
 					alCons(st2, alCons([]any{12, r, dk12}, alCons(st1, alCons(alHead(r1), alCons(ins, acc))))),
 				)
 			} else {
-				return xaBeX64PpRawLoop(r1, ltM, align32P, alCons(ins, acc))
+				return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, alCons(ins, acc))
 			}
 		} else {
-			return xaBeX64PpRawLoop(r1, ltM, align32P, alCons(ins, acc))
+			return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, alCons(ins, acc))
 		}
 	}
 }
@@ -5259,18 +5097,19 @@ func xaBeX64PpTryShlLea(ins any, r1 any, acc any, ltM any) any {
 	}
 }
 
-// Run post-liveness micro-peepholes with optional `align32-p` for non-runtime `no-tc` tight inner loops.
-func xaBeX64PostPeepRawOpts(ir any, align32P any) any {
+// Run post-liveness micro-peepholes with optional `align32-p` and explicit `single-ret-p` ABI guarantee.
+func xaBeX64PostPeepRawOpts(ir any, align32P any, singleRetP any) any {
 	if (ir == nil) {
 		return ir
 	} else {
-		return xaBeX64PpRawLoop(ir, xaBeX64PpLblTails(ir, map[any]any{}), align32P, nil)
+		ir1 := xaBeX64PpRawLoop(ir, xaBeX64PpLblTails(ir, map[any]any{}), align32P, singleRetP, nil)
+		return xaBeX64PpExtPass(ir1)
 	}
 }
 
-// Run post-liveness micro-peepholes (cmp+jcc+sub fusion, tzcnt coalescing, sub+cmp scratch fold).
+// Run post-liveness micro-peepholes conservatively without assuming single-register return ABI.
 func xaBeX64PostPeepRaw(ir any) any {
-	return xaBeX64PostPeepRawOpts(ir, nil)
+	return xaBeX64PostPeepRawOpts(ir, nil, nil)
 }
 
 // True when no block in `blks` forwards multi-value returns via tailcall or `h.catch-ret`.
@@ -5320,7 +5159,7 @@ func xaBeX64CompactRawFrame(ir any, airFn any, fr any, noguardP any, hasFpGetP a
 		},
 	)
 	singleRetP := alAnd(noguardP, func() any { return xaBeX64SingleRetFnP(airFn) })
-	ir1 := func() any { if alTruthy(singleRetP) { return xaBeX64PostPeepRawOpts(ir, alAnd(noTcP, func() any { return (!alTruthy(isRtFn)) })) }; return ir }()
+	ir1 := func() any { if alTruthy(singleRetP) { return xaBeX64PostPeepRawOpts(ir, alAnd(noTcP, func() any { return (!alTruthy(isRtFn)) }), true) }; return ir }()
 	if ((ir1 == nil) ||
 		(!alTruthy(noguardP)) ||
 		alTruthy(hasFpGetP) ||
@@ -5331,7 +5170,7 @@ func xaBeX64CompactRawFrame(ir any, airFn any, fr any, noguardP any, hasFpGetP a
 	} else {
 		sc := xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, map[any]any{}), nil, nil, nil, nil, 0)
 		if (sc == nil) {
-			return xaBeX64TrimFramedCs(ir1)
+			return xaBeX64FramedRawOpt(xaBeX64TrimFramedCs(ir1), (!alTruthy(isRtFn)))
 		} else {
 			saves := nth(0, sc)
 			hasRetCall := nth(1, sc)
