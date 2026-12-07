@@ -1006,11 +1006,12 @@
   (def- le? ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
 
   ;; Largest multiplier-weighted Jacobian column max_j (sum_i |J_ij| y+_i + |zl_j| + |zu_j|), where y+ is |y| on equality
-  ;; rows and the nonnegative part on inequality rows, as the residuals use them.
+  ;; rows and the nonnegative part on inequality rows, as the residuals use them. A NaN column (NaN data or 0 * inf) is
+  ;; returned at once, so it cannot drop out of the maximum.
   (def- weighted-max ((jac &f64-vec) (y &f64-vec) (zl &f64-vec) (zu &f64-vec) (meq i64) (j i64) (n i64) (acc f64)) -> f64
     (if (fx>= j n) acc
       (let ((v (f64+ (weighted-col jac y meq 0 j (f64-vec-len y) n 0.0) (f64+ (absf (f64-vec-ref zl j)) (absf (f64-vec-ref zu j))))))
-        (weighted-max jac y zl zu meq (fx+ j 1) n (maxf acc v)))))
+        (if (f64= v v) (weighted-max jac y zl zu meq (fx+ j 1) n (maxf acc v)) v))))
 
   ;; Accumulates sum_i |J_ij| y+_i down Jacobian column j.
   (def- weighted-col ((jac &f64-vec) (y &f64-vec) (meq i64) (i i64) (j i64) (m i64) (n i64) (acc f64)) -> f64

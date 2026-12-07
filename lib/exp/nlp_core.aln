@@ -158,15 +158,19 @@
     (cond ((f64> g0 100.0) (scale-down 1.0 g0 0)) ((and (f64> g0 0.0) (f64< g0 1.0)) (scale-up 1.0 g0 0)) (t 1.0)))
 
   ;; Highest certificate grade a multiplier set admits (1 multiplier-scaled, 0 unscaled only, -1 none), all in user units:
-  ;; w = max_j (sum_i |J_ij| |y_i| + |zl_j| + |zu_j|), g = |grad f|_inf. Difference derivatives keep the cancellation tiers
-  ;; 1e6 and 1e8 of w / max(min(1, 1 / sf), g). With exact ones a multiplier-scaled pass needs w <= 1e10 gf and dual and
-  ;; comp <= 1e-4 gf, gf = max(g, tol / max(1, sf)): multipliers drifting along dependent rows inflate the IPOPT scale
-  ;; without bound, so beyond those limits its tolerance certifies nothing about stationarity (NaN admits nothing).
+  ;; w = max_j (sum_i |J_ij| |y_i| + |zl_j| + |zu_j|), g = |grad f|_inf and gf = max(g, tol / max(1, sf)). Exact
+  ;; derivatives always admit the unscaled test; difference derivatives keep the cancellation tiers 1e6 and 1e8 of
+  ;; w / max(min(1, 1 / sf), g). A multiplier-scaled pass also needs dual and comp <= 1e-4 gf with either kind, and
+  ;; w <= 1e10 gf with exact ones: multipliers drifting along dependent rows inflate the IPOPT scale without bound (rows
+  ;; with a small Jacobian keep w small while they drift), so beyond those limits its tolerance certifies nothing about
+  ;; stationarity. A NaN or infinite w, g, dual, comp, sf or gf admits only what exact derivatives always admit.
   (def cert-cap ((exact bool) (w f64) (g f64) (dual f64) (comp f64) (tol f64) (sf f64)) -> i64
-    (if exact
-      (let ((gf (maxf g (f64/ tol (maxf 1.0 sf)))))
-        (if (and (f64= (f64- w w) 0.0) (le? w (f64* 1.0e10 gf)) (le? dual (f64* 1.0e-4 gf)) (le? comp (f64* 1.0e-4 gf))) 1 0))
-      (let ((k (f64/ w (maxf (minf 1.0 (f64/ 1.0 sf)) g)))) (cond ((not (le? k 1.0e8)) -1) ((f64> k 1.0e6) 0) (t 1)))))
+    (let* ((gf (maxf g (f64/ tol (maxf 1.0 sf)))) (small (and (le? dual (f64* 1.0e-4 gf)) (le? comp (f64* 1.0e-4 gf)))))
+      (cond
+        ((not (and (finite? w) (finite? g) (finite? dual) (finite? comp) (finite? sf) (finite? gf))) (if exact 0 -1))
+        (exact (if (and small (le? w (f64* 1.0e10 gf))) 1 0))
+        (t (let ((k (f64/ w (maxf (minf 1.0 (f64/ 1.0 sf)) g))))
+             (cond ((not (le? k 1.0e8)) -1) ((or (f64> k 1.0e6) (not small)) 0) (t 1)))))))
 
   ;; a <= b; false when either is NaN.
   (def- le? ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
