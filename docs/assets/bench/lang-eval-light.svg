@@ -6,37 +6,37 @@
   <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#1f2328">Runtime: eval-symbolic (ms)</text>
   <text x="16.0" y="39.0" font-size="10" fill="#57606a">Median of 5 runs (ms) · Linear scale · Lower is better</text>
   <text x="16.0" y="58.0" font-size="10.6" font-weight="700" fill="#1f2328">Alien -O2</text>
-  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">9.2 ms</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">9.3 ms</text>
   <rect x="16.0" y="63.5" width="354.0" height="9.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="63.5" width="8.7" height="9.0" rx="3" fill="#14b8a6"/>
+  <rect x="16.0" y="63.5" width="8.6" height="9.0" rx="3" fill="#14b8a6"/>
   <text x="16.0" y="85.5" font-size="10.6" font-weight="700" fill="#1f2328">Alien -O1</text>
-  <text x="370.0" y="85.5" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">10.1 ms</text>
+  <text x="370.0" y="85.5" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">10.2 ms</text>
   <rect x="16.0" y="91.0" width="354.0" height="9.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="91.0" width="9.6" height="9.0" rx="3" fill="#0f766e"/>
+  <rect x="16.0" y="91.0" width="9.4" height="9.0" rx="3" fill="#0f766e"/>
   <text x="16.0" y="113.0" font-size="10.6" font-weight="600" fill="#57606a">C -O2</text>
-  <text x="370.0" y="113.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">12.9 ms</text>
+  <text x="370.0" y="113.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">12.6 ms</text>
   <rect x="16.0" y="118.5" width="354.0" height="9.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="118.5" width="12.2" height="9.0" rx="3" fill="#475569"/>
+  <rect x="16.0" y="118.5" width="11.7" height="9.0" rx="3" fill="#475569"/>
   <text x="16.0" y="140.5" font-size="10.6" font-weight="600" fill="#57606a">Go</text>
-  <text x="370.0" y="140.5" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">23.0 ms</text>
+  <text x="370.0" y="140.5" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">21.7 ms</text>
   <rect x="16.0" y="146.0" width="354.0" height="9.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="146.0" width="21.8" height="9.0" rx="3" fill="#0284c7"/>
+  <rect x="16.0" y="146.0" width="20.1" height="9.0" rx="3" fill="#0284c7"/>
   <text x="16.0" y="168.0" font-size="10.6" font-weight="600" fill="#57606a">Rust -O</text>
-  <text x="370.0" y="168.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">18.8 ms</text>
+  <text x="370.0" y="168.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">18.6 ms</text>
   <rect x="16.0" y="173.5" width="354.0" height="9.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="173.5" width="17.8" height="9.0" rx="3" fill="#b45309"/>
+  <rect x="16.0" y="173.5" width="17.2" height="9.0" rx="3" fill="#b45309"/>
   <text x="16.0" y="195.5" font-size="10.6" font-weight="600" fill="#57606a">Node.js</text>
-  <text x="370.0" y="195.5" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">86.1 ms</text>
+  <text x="370.0" y="195.5" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">92.5 ms</text>
   <rect x="16.0" y="201.0" width="354.0" height="9.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="201.0" width="81.5" height="9.0" rx="3" fill="#16a34a"/>
+  <rect x="16.0" y="201.0" width="85.6" height="9.0" rx="3" fill="#16a34a"/>
   <text x="16.0" y="223.0" font-size="10.6" font-weight="600" fill="#57606a">Erlang</text>
-  <text x="370.0" y="223.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">165.7 ms</text>
+  <text x="370.0" y="223.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">164.5 ms</text>
   <rect x="16.0" y="228.5" width="354.0" height="9.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="228.5" width="156.8" height="9.0" rx="3" fill="#be185d"/>
+  <rect x="16.0" y="228.5" width="152.2" height="9.0" rx="3" fill="#be185d"/>
   <text x="16.0" y="250.5" font-size="10.6" font-weight="600" fill="#57606a">Python</text>
-  <text x="370.0" y="250.5" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">374.0 ms</text>
+  <text x="370.0" y="250.5" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">382.5 ms</text>
   <rect x="16.0" y="256.0" width="354.0" height="9.0" rx="3" fill="#eaeef2"/>
   <rect x="16.0" y="256.0" width="354.0" height="9.0" rx="3" fill="#4f46e5"/>
   <rect x="16.0" y="280.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="193.0" y="294.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">2.50x faster vs Go · 60% less time</text>
+  <text x="193.0" y="294.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">2.33x faster vs Go · 57% less time</text>
 </svg>

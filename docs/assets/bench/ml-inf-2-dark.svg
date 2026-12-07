@@ -24,17 +24,17 @@
   <line x1="16.0" y1="157.5" x2="370.0" y2="157.5" stroke="#30363d" stroke-width="1" stroke-dasharray="3,2"/>
   <text x="16.0" y="168.0" font-size="8.5" font-style="italic" fill="#8b949e">Latency (% of uncached / independent runs)</text>
   <text x="16.0" y="182.0" font-size="10.0" font-weight="700" fill="#f0f6fc">Radix Cache TTFT</text>
-  <text x="370.0" y="182.0" text-anchor="end" font-size="9.8" font-weight="700" fill="#2dd4bf">1.59 -&gt; 0.12 ms (14x)</text>
+  <text x="370.0" y="182.0" text-anchor="end" font-size="9.8" font-weight="700" fill="#2dd4bf">0.64 -&gt; 0.08 ms (7.58x)</text>
   <rect x="16.0" y="186.0" width="354.0" height="5.5" rx="2.2" fill="#21262d"/>
   <rect x="16.0" y="193.0" width="354.0" height="5.5" rx="2.2" fill="#21262d"/>
   <rect x="16.0" y="186.0" width="354.0" height="5.5" rx="2.2" fill="#94a3b8"/>
-  <rect x="16.0" y="193.0" width="26.0" height="5.5" rx="2.2" fill="#2dd4bf"/>
+  <rect x="16.0" y="193.0" width="46.7" height="5.5" rx="2.2" fill="#2dd4bf"/>
   <text x="16.0" y="212.5" font-size="10.0" font-weight="700" fill="#f0f6fc">CoW Fork Rollouts</text>
-  <text x="370.0" y="212.5" text-anchor="end" font-size="9.8" font-weight="700" fill="#2dd4bf">3.59 -&gt; 2.34 ms (1.53x)</text>
+  <text x="370.0" y="212.5" text-anchor="end" font-size="9.8" font-weight="700" fill="#2dd4bf">1.98 -&gt; 1.18 ms (1.68x)</text>
   <rect x="16.0" y="216.5" width="354.0" height="5.5" rx="2.2" fill="#21262d"/>
   <rect x="16.0" y="223.5" width="354.0" height="5.5" rx="2.2" fill="#21262d"/>
   <rect x="16.0" y="216.5" width="354.0" height="5.5" rx="2.2" fill="#94a3b8"/>
-  <rect x="16.0" y="223.5" width="230.8" height="5.5" rx="2.2" fill="#2dd4bf"/>
+  <rect x="16.0" y="223.5" width="211.0" height="5.5" rx="2.2" fill="#2dd4bf"/>
   <rect x="16.0" y="242.0" width="354.0" height="21" rx="4" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.8"/>
-  <text x="193.0" y="256.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">84% smaller Q4 weights (6.4x) · 93% faster warm TTFT (14x)</text>
+  <text x="193.0" y="256.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">84% smaller Q4 weights (6.4x) · 87% faster warm TTFT (7.6x)</text>
 </svg>
