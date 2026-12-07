@@ -7,8 +7,10 @@
 ;;; wire suite (ARP, UDP echo with checksum faults, HTTP/1.0 and HTTP/1.1, framed RPC, capability revocation
 ;;; and re-grant) in both device modes with identical reply digests, direct leaf net_poll budget<=0 (also on a
 ;;; misaligned net region), broadcast-MAC Ethernet demux, strict CRLF HTTP/1.0/1.1 and malformed RPC op==1 parity,
-;;; scripted COM1 >511-char line flushing, an Alien-S bounds trap in Ring 0, and alien-ir-verify --strict-unpriv
-;;; over all 45 AArch64 and 45 x86-64 leaf MIRs.
+;;; negative security parity of both twins (leaf_security_test.c: retired-object resurrection, INT64_MAX epoch
+;;; wraparound, forged -1/0/negative epochs, missing rights, short and negative slices, corrupted rings and cursors,
+;;; trap parity and a seeded differential fuzz), scripted COM1 >511-char line flushing, an Alien-S bounds trap in
+;;; Ring 0, and alien-ir-verify --strict-unpriv over all 45 AArch64 and 45 x86-64 leaf MIRs.
 
 (import exp.sh :as sh)
 (import exp.str :as s)
@@ -192,6 +194,32 @@
              (report (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "VNET-UNIT PASS" 0) 0))
                      "vmm_vnet.h VirtIO 1.2 unit tests"
                      (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "rc=" (str (at r 0)) " " (at r 2)))))))))))
+
+;; Report name of the negative security parity probe.
+(def- leaf-security-name () -> str
+  "leaf security parity: S1 epochs/caps, short slices, corrupt rings, traps, fuzz (Alien-S + hardened C)")
+
+;; Compiles leaf_security_test.c against the C twin and runs it on both twins (no KVM needed): every hostile
+;; input must give the expected result and byte-identical memory in both, or trap in both.
+(def- check-leaf-security ((work str)) -> sym (!fs-ro !exec !io)
+  (let ((cc (sh/which "cc"))
+        (src "examples/alien_os/smp_net_x64/leaf_security_test.c"))
+    (cond
+      ((null cc) (skip (leaf-security-name) "cc not found"))
+      ((not (sh/exists-p src)) (report nil (leaf-security-name) (cat src " not found")))
+      (t
+       (let* ((bin (cat work "/leaf_security_test"))
+              (b (sh/exec-timeout 60 nil
+                   (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-no-pie" "-I" "examples/alien_os/smp_net_x64"
+                         src (cat work "/net_c.o") "-o" bin)
+                   nil)))
+         (if (not (fx= (at b 0) 0))
+           (report nil (leaf-security-name) (cat "build failed: " (at b 2)))
+           (let* ((r (sh/exec-timeout 120 nil
+                       (list bin (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")) nil))
+                  (line (line-with (at r 1) "LEAF-SECURITY PASS")))
+             (report (and (fx= (at r 0) 0) (fx> (len line) 0)) (leaf-security-name)
+                     (if (fx= (at r 0) 0) line (cat "rc=" (str (at r 0)) " " (s/trim (at r 2))))))))))))
 
 ;; Verifies kvm_smp_net rejects one malformed kernel ELF image with its expected diagnostic before booting.
 (def- reject-bad-elf ((work str) (idx i64) (img str) (want str)) -> bool (!fs-ro !fs !exec)
@@ -551,6 +579,7 @@
          (vu (check-vnet-unit work))
          (ve (check-vmm-elf work))
          (lr (check-leaf-regress work))
+         (ls (check-leaf-security work))
          (cl (check-com1-long-line work))
          (ga (guest-checks work "aos"))
          (gc (guest-checks work "c"))
@@ -567,7 +596,7 @@
          (repn (report (car rn) "wire stdout-interleaving & stability stress (notify 3x)" (cdr rn)))
          (tr (check-trap work))
          (nmi (check-nmi work)))
-    (append v (list vu ve lr cl) ga gc (list (car an) (car ap) (car cn) (car cp) same repp repn tr nmi))))
+    (append v (list vu ve lr ls cl) ga gc (list (car an) (car ap) (car cn) (car cp) same repp repn tr nmi))))
 
 ;; Preflight, build into WORKDIR (or a fresh temporary directory), run, summarize; exit 0 only without failures.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
@@ -589,7 +618,8 @@
                     ((eq built 'fail) (list built))
                     ((not (sh/exists-p "/dev/kvm"))
                      (cons built (append (check-verify work)
-                                         (list (check-vnet-unit work) (skip "KVM guest runs" "/dev/kvm not found")))))
+                                         (list (check-vnet-unit work) (check-leaf-security work)
+                                               (skip "KVM guest runs" "/dev/kvm not found")))))
                     (t (cons built (run-all work))))))
          (print (cat "smp-net: " (str (tally st 'pass)) " passed, " (str (tally st 'fail)) " failed, "
                      (str (tally st 'skip)) " skipped"))
