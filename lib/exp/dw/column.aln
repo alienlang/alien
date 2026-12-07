@@ -22,7 +22,7 @@
     DwDictMode DictLocal DictGlobal
     DwZoneMap IntZone FltZone StrZone
     dw-zone-build-i64 dw-zone-build-i32 dw-zone-build-f64 dw-zone-build-str
-    dw-zone-build-col dw-zone-merge
+    dw-zone-build-col dw-zone-merge dw-zone-span-below-p dw-zone-flt-inf-p
     DwZoneOp ZmEq ZmNe ZmLt ZmLe ZmGt ZmGe ZmBetween ZmIsNull ZmIsNotNull
     dw-zone-may-match
     DwSbbf make-dwsbbf dwsbbf-p dwsbbf-n-blocks dwsbbf-words
@@ -475,6 +475,17 @@
   ;; Build a StrZone over a string or bytes column chunk.
   (def dw-zone-build-str ((col DwColChunk)) -> DwZoneMap
     (zm-str-loop col (dw-col-valid col) 0 (dw-col-len col) "" "" 0 0 "" t t))
+
+  ;; True iff an integer zone [mn, mx] (mn <= mx) spans fewer than lim values, without fixnum wraparound: a zone wider
+  ;; than 2^60 (an unknown [DW-I61-MIN, DW-I61-MAX] Parquet footer zone, or extreme keys) must not look tiny.
+  (def dw-zone-span-below-p ((mn i64) (mx i64) (lim i64)) -> bool
+    (if (or (fx>= mn 0) (fx< mx 0))
+      (fx< (fx- mx mn) lim)
+      (and (fx< mx lim) (fx> mn (fx- 0 lim)) (fx< (fx- mx mn) lim))))
+
+  ;; True iff float zone flags fl record a possible +Inf or -Inf (finite-only min/max/counts then miss values).
+  (def dw-zone-flt-inf-p ((fl i64)) -> bool
+    (not (fx= (fxand fl (fxor (ZM-FLAG-HAS-POS-INF) (ZM-FLAG-HAS-NEG-INF))) 0)))
 
   ;; Build an appropriate DwZoneMap for any column chunk.
   (def dw-zone-build-col ((col DwColChunk)) -> DwZoneMap

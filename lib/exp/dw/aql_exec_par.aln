@@ -196,13 +196,9 @@
                                (stitch-cv-bands bands na nslots (i64-vec-make (fx* nslots na) 0))))
         (av/dw-vec-grp-merge pl gs))))
 
+  ;; True iff column ci has no NULL row in stripes [si..ns) (zone maps AND chunk validity bitmaps).
   (def- col-nonnull-st-p ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64)) -> bool
-    (if (fx>= si ns) t
-      (let ((zm (pvec-ref (c/dwstripe-zones (pvec-ref sts si)) ci)))
-        (if (match zm ((c/IntZone _ _ _ nl _) (fx= nl 0)) ((c/FltZone _ _ _ nl _ _) (fx= nl 0))
-                      ((c/StrZone _ _ _ _ _ _ nl _) (fx= nl 0)))
-          (col-nonnull-st-p sts ci (fx+ si 1) ns)
-          nil))))
+    (sf/dw-fast-col-nonnull-p sts ci si ns))
 
   (def- match-cs-f64-aggs ((sc s/DwSchema) (aggs (pvec p/DwAggSpec))) -> i64
     (if (not (fx= (pvec-len aggs) 2)) -1
