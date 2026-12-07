@@ -20,8 +20,8 @@
     (or (fx= i (len v))
         (let ((x (u8-vec-ref v i))) (and (fixnump x) (fx<= x 1) (bits-ok? v (fx+ i 1))))))
 
-  ;; Ordered comparison rejects NaNs instead of mistaking them for equality.
-  (def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  ;; Ordered comparison rejects NaNs instead of mistaking them for equality (a macro, so validation loops make no calls).
+  (defmacro f64<= (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
 
   ;; Bound finite soft inputs high enough for normal use but low enough for overflow-free unscaled path metrics.
   (def- llr-ok? ((v f64-vec) (i i64)) -> bool
@@ -81,31 +81,29 @@
           (r/Err "ecc-conv: invalid generator, payload or limits")))))
 
   ;; Negative infinity would also work, but a finite sentinel simplifies inspecting score vectors in debuggers.
-  (def- unreachable () -> f64 -1.0e300)
+  ;; A macro keeps the sentinel a literal in every trellis loop instead of a call per branch.
+  (defmacro unreachable () -1.0e300)
 
   ;; Subtract the hard-symbol score from every branch before the trellis sees it.
   ;; This is the same BPSK likelihood up to a path-independent constant, without large rewards for matches.
-  (def- branch-penalty ((llr f64-vec) (p i64) (i i64) (end i64) (score f64)) -> f64
-    (if (fx= i end) score
-      (let* ((x (f64-vec-ref llr i)) (negative (f64< x 0.0)) (one (fx= (fxand p 1) 1))
-             (penalty (cond ((eq negative one) 0.0) (negative (f64* 2.0 x)) (t (f64* -2.0 x)))))
-        (branch-penalty llr (fxshr p 1) (fx+ i 1) end (f64+ score penalty)))))
+  ;; Branch metrics are laid out as [time][packed label]: label p of the time slot starting at sample `start` sums,
+  ;; in sample order from 0.0, the penalty of sample i against bit i of p. One flat loop walks time, label and sample.
+  (def- cache-metrics ((llr f64-vec) (rate i64) (span i64) (start i64) (base i64) (p i64) (i i64) (score f64)
+                       (v !f64-vec)) -> f64-vec
+    (cond
+      ((fx< i rate)
+       (let* ((x (f64-vec-ref llr (fx+ start i))) (negative (f64< x 0.0)) (one (fx= (fxand (fxshr p i) 1) 1))
+              (penalty (cond ((eq negative one) 0.0) (negative (f64* 2.0 x)) (t (f64* -2.0 x)))))
+         (cache-metrics llr rate span start base p (fx+ i 1) (f64+ score penalty) v)))
+      ((fx< (fx+ p 1) span) (cache-metrics llr rate span start base (fx+ p 1) 0 0.0 (f64-vec-set v (fx+ base p) score)))
+      ((fx< (fx+ start rate) (len llr))
+       (cache-metrics llr rate span (fx+ start rate) (fx+ base span) 0 0 0.0 (f64-vec-set v (fx+ base p) score)))
+      (t (f64-vec-set v (fx+ base p) score))))
 
-  ;; Compute each distinct branch label once per observed time slot, not once per state.
-  (def- cache-row ((llr f64-vec) (start i64) (end i64) (base i64) (p i64) (span i64) (v !f64-vec)) -> !f64-vec
-    (if (fx= p span) v
-      (cache-row llr start end base (fx+ p 1) span
-                 (f64-vec-set v (fx+ base p) (branch-penalty llr p start end 0.0)))))
-
-  ;; Lay out branch metrics as [time][packed label] for both forward and reverse traversals.
-  (def- cache-metrics ((llr f64-vec) (rate i64) (span i64) (start i64) (base i64) (v !f64-vec)) -> f64-vec
-    (if (fx= start (len llr)) v
-      (let ((end (fx+ start rate)))
-        (cache-metrics llr rate span end (fx+ base span) (cache-row llr start end base 0 span v)))))
-
-  ;; Score one branch unless its predecessor was unreachable.
-  (def- branch ((metrics &f64-vec) (labels &u8-vec) (j i64) (slot i64) (base f64)) -> f64
-    (if (f64= base (unreachable)) base (f64+ base (f64-vec-ref metrics (fx+ slot (bit-at labels j))))))
+  ;; Score one branch unless its predecessor was unreachable; expanded inline so the trellis loops make no calls.
+  (defmacro branch (metrics labels j slot base)
+    `(let ((b# ,base))
+       (if (f64= b# (unreachable)) b# (f64+ b# (f64-vec-ref ,metrics (fx+ ,slot (u8-vec-ref ,labels ,j)))))))
 
   ;; Accumulate tail-biting row shifts without losing small increments to a much larger running sum.
   (def- shift-add ((hi f64) (lo f64) (x f64)) -> (pair f64 f64)
@@ -128,33 +126,32 @@
           (normalize-row next end best (f64-vec-set v i (f64- x best)))))))
 
   ;; Skip a zero shift; otherwise keep relative scores near zero and retain the rolling run's offset.
-  (def- finish-row ((dst i64) (states i64) (best f64) (rolling bool) (v !f64-vec)) -> !f64-vec
+  (def- finish-row ((dst i64) (states i64) (best f64) (v !f64-vec)) -> !f64-vec
     (if (f64= best 0.0) v
-      (normalize-row dst (fx+ dst states) best (if rolling (record-shift (fx* states 2) best v) v))))
+      (normalize-row dst (fx+ dst states) best (record-shift (fx* states 2) best v))))
 
   ;; Score both predecessors of each state and retain the layer maximum for normalization.
   (def- trellis-row ((metrics f64-vec) (labels u8-vec) (states i64) (state i64) (slot i64)
-                    (src i64) (dst i64) (row-best f64) (rolling bool) (v !f64-vec)) -> !f64-vec
-    (if (fx= state states) (finish-row dst states row-best rolling v)
+                    (src i64) (dst i64) (row-best f64) (v !f64-vec)) -> !f64-vec
+    (if (fx= state states) (finish-row dst states row-best v)
       (let* ((hi (fx+ state states)) (a (branch metrics labels state slot (f64-vec-ref v (fx+ src (fxshr state 1)))))
              (b (branch metrics labels hi slot (f64-vec-ref v (fx+ src (fxshr hi 1)))))
              (best (if (f64< a b) b a)) (next-best (if (f64< row-best best) best row-best)))
-        (trellis-row metrics labels states (fx+ state 1) slot src dst next-best rolling
+        (trellis-row metrics labels states (fx+ state 1) slot src dst next-best
                      (f64-vec-set v (fx+ dst state) best)))))
 
-  ;; Drive the trellis on two rolling rows for tail-biting search or on a full slab for traceback.
-  (def- trellis ((metrics f64-vec) (labels u8-vec) (states i64) (span i64) (slot i64) (src i64) (full bool)
-                (v !f64-vec)) -> f64-vec
+  ;; Drive the tail-biting search on two rolling rows, accumulating every normalization shift.
+  (def- trellis ((metrics f64-vec) (labels u8-vec) (states i64) (span i64) (slot i64) (src i64) (v !f64-vec)) -> f64-vec
     (if (fx= slot (len metrics)) v
-      (let ((dst (if full (fx+ src states) (fxxor src states))))
-        (trellis metrics labels states span (fx+ slot span) dst full
-                 (trellis-row metrics labels states 0 slot src dst (unreachable) (not full) v)))))
+      (let ((dst (fxxor src states)))
+        (trellis metrics labels states span (fx+ slot span) dst
+                 (trellis-row metrics labels states 0 slot src dst (unreachable) v)))))
 
   ;; Roll from one circular start state; only an endpoint at that same state is a valid candidate.
   (def- circular-score ((metrics f64-vec) (labels u8-vec) (states i64) (span i64) (last i64) (s i64)) -> (pair f64 f64)
     (let* ((end (fx* states 2))
            ((init !f64-vec) (initial-row s 0 states (f64-vec-make (fx+ end 2) 0.0)))
-           (v (trellis metrics labels states span 0 0 nil init)) (trial (f64-vec-ref v (fx+ last s))))
+           (v (trellis metrics labels states span 0 0 init)) (trial (f64-vec-ref v (fx+ last s))))
       (if (f64= trial (unreachable)) (cons trial 0.0)
         (shift-add (f64-vec-ref v end) (f64-vec-ref v (fx+ end 1)) trial))))
 
@@ -173,15 +170,62 @@
           (circular-start metrics labels states span last (fx+ s 1) s a b)
           (circular-start metrics labels states span last (fx+ s 1) best hi lo)))))
 
-  ;; Recover hard inputs from saved metric rows, recomputing the same tie break used in the forward pass.
-  (def- traceback ((metrics f64-vec) (labels u8-vec) (score f64-vec) (states i64) (span i64)
-                   (i i64) (state i64) (out !u8-vec)) -> u8-vec
+  ;; Normalize a stored raw predecessor score by its row maximum, keeping the unreachable sentinel.
+  (defmacro norm-score (x prev)
+    `(let ((x# ,x)) (if (f64= x# (unreachable)) x# (f64- x# ,prev))))
+
+  ;; Add one branch metric to a normalized predecessor score; an unreachable predecessor stays unreachable.
+  (defmacro add-metric (n m)
+    `(let ((n# ,n)) (if (f64= n# (unreachable)) n# (f64+ n# ,m))))
+
+  ;; Add-compare-select on the butterfly of destination states 2p and 2p+1, which share predecessors p and p+half.
+  ;; A slab row holds raw winners and, in its last lane, the row maximum: normalizing a predecessor on the fly yields
+  ;; exactly the stored normalized row of a two-pass decoder. Labels are linear in the register, so the four branch
+  ;; labels are the label of 2p XOR the input-bit mask `low` and the oldest-bit mask `top`. With `bounded` set (no
+  ;; score can overflow) the running row maximum is a negated minimum of negated values, which compiles branch-free
+  ;; and can differ from the sequential maximum only in the sign of a zero, which no comparison observes; otherwise
+  ;; the sequential order is kept, since an infinite or NaN score makes the two orders disagree.
+  (def- acs ((metrics &f64-vec) (labels &u8-vec) (low i64) (top i64) (states i64) (slot i64) (src i64) (prev f64)
+             (bounded bool) (j i64) (best f64) (v !f64-vec)) -> !f64-vec
+    (if (fx= j states) (f64-vec-set v (fx+ src (fx+ states (fx+ states 1))) best)
+      (let* ((p (fxshr j 1)) (dst (fx+ src (fx+ states 1)))
+             (na (norm-score (f64-vec-ref v (fx+ src p)) prev))
+             (nb (norm-score (f64-vec-ref v (fx+ src (fx+ p (fxshr states 1)))) prev))
+             (lab (fx+ slot (u8-vec-ref labels j))) (lab1 (fxxor lab low))
+             (ma (f64-vec-ref metrics lab)) (mb (f64-vec-ref metrics lab1))
+             (mc (f64-vec-ref metrics (fxxor lab top))) (md (f64-vec-ref metrics (fxxor lab1 top)))
+             (a0 (add-metric na ma)) (b0 (add-metric nb mc)) (a1 (add-metric na mb)) (b1 (add-metric nb md))
+             (s0 (if (f64< a0 b0) b0 a0)) (s1 (if (f64< a1 b1) b1 a1))
+             (m1 (if bounded
+                   (let* ((top2 (if (f64< s0 s1) s1 s0)) (nbest (f64- 0.0 best)) (nt (f64- 0.0 top2)))
+                     (f64- 0.0 (if (f64< nt nbest) nt nbest)))
+                   (let ((m0 (if (f64< best s0) s0 best))) (if (f64< m0 s1) s1 m0)))))
+        (acs metrics labels low top states slot src prev bounded (fx+ j 2) m1
+             (f64-vec-set (f64-vec-set v (fx+ dst j) s0) (fx+ dst (fx+ j 1)) s1)))))
+
+  ;; True when every LLR magnitude is below 1e280, so no branch metric or score can reach infinity or NaN: a path
+  ;; score sums at most 2^25 steps of at most 8 penalties 2|x|, staying below 1e289 (and so do their differences).
+  (def- bounded? ((llr &f64-vec) (i i64)) -> bool
+    (or (fx= i (len llr))
+      (let ((x (f64-vec-ref llr i))) (and (f64< x 1.0e280) (f64< -1.0e280 x) (bounded? llr (fx+ i 1))))))
+
+  ;; Fill slab rows 1..steps (stride states+1) from the initial row, one butterfly pass per trellis step.
+  (def- forward ((metrics &f64-vec) (labels &u8-vec) (low i64) (top i64) (states i64) (span i64) (bounded bool)
+                 (step i64) (steps i64) (v !f64-vec)) -> !f64-vec
+    (if (fx= step steps) v
+      (let* ((src (fx* step (fx+ states 1))) (prev (f64-vec-ref v (fx+ src states))))
+        (forward metrics labels low top states span bounded (fx+ step 1) steps
+          (acs metrics labels low top states (fx* step span) src prev bounded 0 (unreachable) v)))))
+
+  ;; Recover hard inputs from the slab, recomputing the forward pass's normalized scores and tie break exactly.
+  (def- traceback ((metrics &f64-vec) (labels &u8-vec) (v &f64-vec) (states i64) (span i64) (i i64) (state i64)
+                   (out !u8-vec)) -> u8-vec
     (if (fx< i 0) out
-      (let* ((hi (fx+ state states)) (a (fxshr state 1)) (b (fxshr hi 1)) (slot (fx* i span))
-             (src (fx* i states)) (sa (branch metrics labels state slot (f64-vec-ref score (fx+ src a))))
-             (sb (branch metrics labels hi slot (f64-vec-ref score (fx+ src b))))
-             (prev (if (f64< sa sb) b a)))
-        (traceback metrics labels score states span (fx- i 1) prev
+      (let* ((src (fx* i (fx+ states 1))) (prev (f64-vec-ref v (fx+ src states))) (hi (fx+ state states))
+             (a (fxshr state 1)) (b (fxshr hi 1)) (slot (fx* i span))
+             (sa (branch metrics labels state slot (norm-score (f64-vec-ref v (fx+ src a)) prev)))
+             (sb (branch metrics labels hi slot (norm-score (f64-vec-ref v (fx+ src b)) prev))))
+        (traceback metrics labels v states span (fx- i 1) (if (f64< sa sb) b a)
                    (if (fx< i (len out)) (u8-vec-set out i (fxand state 1)) out)))))
 
   ;; Validate trellis and cache dimensions before allocating soft inputs or traceback rows.
@@ -198,12 +242,14 @@
   ;; Decode a validated frame, removing the known zero termination bits where applicable.
   (def- viterbi ((k i64) (g i64-vec) (mode sym) (llr f64-vec)) -> u8-vec
     (let* ((mem (fx- k 1)) (states (fxshl 1 mem)) (rate (len g)) (steps (fx/ (len llr) rate)) (span (fxshl 1 rate))
-           (metrics (cache-metrics llr rate span 0 0 (f64-vec-make (fx* steps span) 0.0)))
+           (metrics (cache-metrics llr rate span 0 0 0 0 0.0 (f64-vec-make (fx* steps span) 0.0)))
            (labels (patterns g 0 (u8-vec-make (fx* states 2) 0))) (term (eq mode 'terminated))
            (s (if term 0 (circular-start metrics labels states span (fx* states (fxand steps 1)) 0 0 (unreachable) 0.0)))
-           ((init !f64-vec) (f64-vec-set (f64-vec-make (fx* (fx+ steps 1) states) (unreachable)) s 0.0))
-           (score (trellis metrics labels states span 0 0 t init)))
-      (traceback metrics labels score states span (fx- steps 1) s (u8-vec-make (if term (fx- steps mem) steps) 0))))
+           (low (fxxor (u8-vec-ref labels 1) (u8-vec-ref labels 0)))
+           (top (fxxor (u8-vec-ref labels states) (u8-vec-ref labels 0)))
+           (v (forward metrics labels low top states span (bounded? llr 0) 0 steps
+                (initial-row s 0 states (f64-vec-make (fx* (fx+ steps 1) (fx+ states 1)) 0.0)))))
+      (traceback metrics labels v states span (fx- steps 1) s (u8-vec-make (if term (fx- steps mem) steps) 0))))
 
   ;; Maximum-likelihood soft decision under independent LLR observations.
   (def (ecc-viterbi-decode a) ((k int) (g i64-vec) (mode sym) (llr f64-vec) (lim a)) -> (r/Result u8-vec str)
