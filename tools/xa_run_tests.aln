@@ -1732,7 +1732,7 @@
 (def- xrt-fmt-check-bench-files ()
   (list "bench/rf_network/alien_arm.aln" "bench/rf_network/run.aln" "bench/sph_xpbd/alien_arm.aln" "bench/sph_xpbd/run.aln" "bench/color_cie/alien_arm.aln" "bench/color_cie/run.aln" "bench/mvg/alien_arm.aln" "bench/mvg/run.aln" "bench/sharm_optics/alien_arm.aln" "bench/sharm_optics/run.aln" "bench/mplan/alien_arm.aln" "bench/mplan/run.aln" "bench/poly2d/alien_arm.aln" "bench/poly2d/run.aln" "bench/gopt/alien_arm.aln" "bench/gopt/run.aln"
         "bench/manifold/alien_arm.aln" "bench/manifold/run.aln"
-        "bench/bvp_colloc/alien_arm.aln" "bench/bvp_colloc/run.aln" "bench/tomo_radon/alien_arm.aln" "bench/tomo_radon/run.aln"
+        "bench/bvp_colloc/alien_arm.aln" "bench/bvp_colloc/run.aln" "bench/tomo_radon/alien_arm.aln" "bench/tomo_radon/run.aln" "bench/struct_frame/alien_arm.aln" "bench/struct_frame/run.aln"
         "bench/sat/run.aln" "bench/sat/sat_alien.aln" "bench/sat/dlx_alien.aln" "bench/sat/maxsat_alien.aln"
         "bench/specfn/alien_arm.aln" "bench/specfn/run.aln"
         "bench/quad_nd/alien_arm.aln" "bench/quad_nd/run.aln" "bench/pcloud/alien_arm.aln" "bench/pcloud/run.aln"
@@ -1832,7 +1832,7 @@
 (def- xrt-fmt-check-test-files ()
   (list "tests/exp_rf_network_test.aln" "tests/exp_rf_network_edge_test.aln" "tests/exp_rf_network_review_test.aln" "tests/exp_sph_xpbd_test.aln" "tests/exp_sph_xpbd_edge_test.aln" "tests/exp_color_cie_test.aln" "tests/exp_color_cie_edge_test.aln" "tests/exp_mvg_sfm_test.aln" "tests/exp_mvg_sfm_edge_test.aln" "tests/exp_sharm_optics_test.aln" "tests/exp_sharm_optics_edge_test.aln" "tests/exp_mplan_ompl_test.aln" "tests/exp_mplan_ompl_edge_test.aln" "tests/exp_poly2d_bool_test.aln" "tests/exp_poly2d_bool_edge_test.aln" "tests/exp_poly2d_offset_regress_test.aln" "tests/exp_gopt_cmaes_test.aln" "tests/exp_gopt_cmaes_edge_test.aln"
         "tests/exp_manifold_tsne_test.aln" "tests/exp_manifold_tsne_edge_test.aln" "tests/exp_manifold_review_test.aln"
-        "tests/exp_quad_cubature_test.aln" "tests/exp_quad_cubature_edge_test.aln" "tests/exp_bvp_colloc_test.aln" "tests/exp_bvp_colloc_edge_test.aln" "tests/exp_tomo_radon_test.aln" "tests/exp_tomo_radon_edge_test.aln" "tests/exp_tomo_radon_review_test.aln"
+        "tests/exp_quad_cubature_test.aln" "tests/exp_quad_cubature_edge_test.aln" "tests/exp_bvp_colloc_test.aln" "tests/exp_bvp_colloc_edge_test.aln" "tests/exp_tomo_radon_test.aln" "tests/exp_struct_frame_test.aln" "tests/exp_struct_frame_edge_test.aln" "tests/exp_tomo_radon_edge_test.aln" "tests/exp_tomo_radon_review_test.aln"
         "tests/exp_specfn_test.aln" "tests/exp_specfn_edge_test.aln"
         "tests/exp_pcloud_icp_test.aln" "tests/exp_pcloud_icp_edge_test.aln" "tests/exp_pcloud_scaling_test.aln"
         "tests/exp_pgm_hmm_crf_test.aln" "tests/exp_pgm_hmm_crf_edge_test.aln"
@@ -2255,7 +2255,7 @@
     (xrt-cmd-job "exp-geom3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geom3d")) env-s wd nil)
     (xrt-cmd-job "exp-delaunay-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "delaunay")) env-s wd nil)
     (xrt-cmd-job "exp-hull3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "hull3d")) env-s wd nil)
-    (xrt-cmd-job "exp-poly2d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "poly2d")) env-s wd nil)
+    (xrt-cmd-job "exp-poly2d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "poly2d")) env-s wd nil) (xrt-cmd-job "exp-struct-frame-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "struct_frame")) env-s wd nil)
     (xrt-cmd-job "exp-pcloud-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pcloud")) env-s wd nil)
     (xrt-cmd-job "exp-orbital-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "orbital")) env-s wd nil)
     (xrt-cmd-job "exp-pgm-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pgm")) env-s wd nil)
