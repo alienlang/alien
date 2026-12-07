@@ -82,9 +82,9 @@ Steady-state runtime across all 7 languages on the Mini-Alien workloads. The tab
 </p>
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-- **Compiled rivals (`2.44M`-node corpus):** Alien `-O2` beats `rustc -O` by **1.9x–5.8x** (`25.9` vs `151.6 ms` on `parallel-batch`), `gcc -O2` by **1.3x–2.7x**, and Go by **1.2x–3.2x**.
+- **Compiled rivals (2.44M-node corpus):** Alien `-O2` beats `rustc -O` by **1.9x–5.8x** (**25.9 ms** vs 151.6 ms on `parallel-batch`), `gcc -O2` by **1.3x–2.7x**, and Go by **1.2x–3.2x**.
 - **Managed & dynamic rivals:** Beats Node.js by **2.2x–9.7x**, Erlang/BEAM by **6.7x–16.4x**, and Python by **19.6x–47.3x** across steady-state workloads.
-- **Cold compile speed:** Compiles **9.9x–56.9x faster** than C `-O2` / Rust `-O`, **1.8x** faster than Go (`-O1`), and **10.1x–20.0x** faster than Erlang `erlc`.
+- **Cold compile speed:** Compiles **9.9x–56.9x faster** than C `-O2` / Rust `-O`, **1.8x faster** than Go (`-O1`), and **10.1x–20.0x faster** than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <details>
@@ -178,10 +178,10 @@ See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.m
 </p>
 
 <!-- BENCH:CONCURRENCY_SUMMARY:START -->
-- **Ping-pong (`W=4` workers, median of 5 runs, verified checksums):** Leads at **73.7 ns/hop** (**2.28x** Go, **2.11x** Node.js, **5.22x** Erlang, **85x–88x** C/Rust; `1.54 MB` VmHWM).
+- **Ping-pong (W=4 workers, median of 5 runs, verified checksums):** Leads at **73.7 ns/hop** (**2.28x** Go, **2.11x** Node.js, **5.22x** Erlang, **85x–88x** C/Rust; **1.54 MB** VmHWM).
 - **Ring & actor churn:** `ring` at **125.5 ns/hop** (**1.70x** Go, **2.44x** Node.js, **4.65x** Erlang); `churn` at **0.44 us/actor** (**7.73x** Erlang, **50.6x–59.5x** C/Rust).
 - **HTTP/1.1 keep-alive:** Delivers **671.2k req/s** (**3.36x** Go `net/http`, **2.87x** Erlang, **5.35x** Node.js) with actor-per-connection isolation.
-- **Fanout scale-up:** Scales to `50,000` live actors on 4 workers at `1.60 KB/actor` (vs Go `2.80`, Node.js `3.61`, Erlang `4.03 KB/actor`; C/Rust hit OS-thread limits at `1,000`).
+- **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **1.60 KB/actor** (vs Go 2.80, Node.js 3.61, Erlang 4.03 KB/actor; C/Rust hit OS-thread limits at 1,000).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
 <details>
@@ -219,9 +219,9 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-- **Graph compile (`AMD EPYC-Genoa Processor`, `8` threads, `0` leaked handles):** Compiles graph plans **651x–17,485x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.093 ms` vs `56.0`–`1,620 ms`).
-- **GEMM & fused blocks:** Runs `256x256` GEMM **2.53x faster** (`1041` vs `411 GF/s`) and fused RMSNorm+GELU **2.36x faster** (`0.014` vs `0.033 ms`).
-- **Training & KV decode:** Runs MiniGPT training step **2.89x faster** (`1.52` vs `4.39 ms`) and GPT-2 KV decode **2.68x faster** (`0.104` vs `0.278 ms/tok`).
+- **Graph compile (AMD EPYC-Genoa Processor, 8 threads, 0 leaked handles):** Compiles graph plans **651x–17,485x faster** than PyTorch `2.15.0+cpu` (**0.027–0.093 ms** vs 56.0–1,620 ms).
+- **GEMM & fused blocks:** Runs `256x256` GEMM **2.53x faster** (**1,041 GF/s** vs 411 GF/s) and fused RMSNorm+GELU **2.36x faster** (**0.014 ms** vs 0.033 ms).
+- **Training & KV decode:** Runs MiniGPT training step **2.89x faster** (**1.52 ms** vs 4.39 ms) and GPT-2 KV decode **2.68x faster** (**0.104 ms/tok** vs 0.278 ms/tok).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 <details>
