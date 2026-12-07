@@ -3,7 +3,7 @@
 (module bench_docs_resp_svg
   (export build-responsive-svgs svg-to-dark wrap-panel-svg emit-pair stack-panel-pair
           resp-est-w resp-wrap-lines resp-wrap-card resp-emit-header resp-emit-badge
-          resp-emit-bar-row resp-emit-verbal-row)
+          resp-emit-bar-row resp-emit-verbal-row resp-equalize-group equalize-svg-panels)
   (import str :as s)
   (import sjson :as j)
   (import sh :as sh)
@@ -430,21 +430,21 @@
              "gap too large for a linear chart")))
         (t "gap too large for a linear chart"))))
 
-  ;; Emits one mobile-first paired ML row (14px label + 13.5px tspans + dual 7.5px bars or 13px verbal note).
+  ;; Emits one mobile-first paired ML row (14.5px label + 14.0px tspans + dual 7.5px bars or 13px verbal note).
   (def- resp-emit-ml-row (y lbl av pv vmax force-verbal acc)
     (let* ((vp (resp-ml-val-parts av pv))
            (plain (car vp))
            (xml (cdr vp))
-           (stacked (f64> (f64+ (f64+ (resp-est-w lbl 14.0 t) 10.0) (resp-est-w plain 13.5 t)) 354.0))
+           (stacked (f64> (f64+ (f64+ (resp-est-w lbl 14.5 t) 10.0) (resp-est-w plain 14.0 t)) 354.0))
            (vy (if stacked (f64+ y 18.0) y))
            (v-el (if stacked
-                   (cat "  <text x=\"16.0\" y=\"" (fmt1 vy) "\" font-size=\"13.5\" font-weight=\"500\" fill=\""
+                   (cat "  <text x=\"16.0\" y=\"" (fmt1 vy) "\" font-size=\"14.0\" font-weight=\"500\" fill=\""
                         (text-secondary) "\">" xml "</text>")
-                   (cat "  <text x=\"370.0\" y=\"" (fmt1 y) "\" text-anchor=\"end\" font-size=\"13.5\" font-weight=\"500\" fill=\""
+                   (cat "  <text x=\"370.0\" y=\"" (fmt1 y) "\" text-anchor=\"end\" font-size=\"14.0\" font-weight=\"500\" fill=\""
                         (text-secondary) "\">" xml "</text>")))
            (head (push-lines
                    (list
-                     (cat "  <text x=\"16.0\" y=\"" (fmt1 y) "\" font-size=\"14.0\" font-weight=\"700\" fill=\""
+                     (cat "  <text x=\"16.0\" y=\"" (fmt1 y) "\" font-size=\"14.5\" font-weight=\"700\" fill=\""
                           (text-primary) "\">" (xesc lbl) "</text>")
                      v-el)
                    acc))
@@ -471,21 +471,21 @@
                (ty2 (f64+ vy 16.0))
                (acc1 (push-lines
                        (list
-                         (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty1) "\" width=\"354.0\" height=\"7.5\" rx=\"3\" fill=\""
+                         (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty1) "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\""
                               (grid-color) "\"/>")
-                         (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty2) "\" width=\"354.0\" height=\"7.5\" rx=\"3\" fill=\""
+                         (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty2) "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\""
                               (grid-color) "\"/>"))
                        head))
                (acc2 (if (and (pos-f64-p av) (pos-f64-p vmax))
                        (let ((aw (bsvg/exact-bar-width (f64* (f64/ av vmax) 354.0) 354.0)))
                          (cons (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty1) "\" width=\"" (fmt1 aw)
-                                    "\" height=\"7.5\" rx=\"3\" fill=\"" (arm-color "alien_pure") "\"/>")
+                                    "\" height=\"7.5\" rx=\"3.5\" fill=\"" (arm-color "alien_pure") "\"/>")
                                acc1))
                        acc1))
                (acc3 (if (and (pos-f64-p pv) (pos-f64-p vmax))
                        (let ((pw (bsvg/exact-bar-width (f64* (f64/ pv vmax) 354.0) 354.0)))
                          (cons (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty2) "\" width=\"" (fmt1 pw)
-                                    "\" height=\"7.5\" rx=\"3\" fill=\"" (arm-color "rust_o0") "\"/>")
+                                    "\" height=\"7.5\" rx=\"3.5\" fill=\"" (arm-color "rust_o0") "\"/>")
                                acc2))
                        acc2)))
           (cons (f64+ ty2 27.5) acc3)))))
@@ -773,7 +773,59 @@
         "Alien-ML vs PyTorch CPU core ops and MiniGPT training latency."
         p1-groups (bsvg/build-ml-p1-badge p1-pairs))))
 
-  ;; Builds both responsive NVIDIA A100-80GB Llama-3 inference panels (Decode B=1, Prefill S=512).
+  ;; Tests whether positive a exceeds b by at least 1.0051x with a finite ratio.
+  (def- resp-beats-p (a b)
+    (and (pos-f64-p a) (pos-f64-p b)
+         (let ((r (f64/ a b)))
+           (and (f64-finite-p r) (f64-ge r 1.0051)))))
+
+  ;; Tallies paired A100 B=8 latency rows (aln . pt) into #(total wins losses ties win-pairs).
+  (def- a100-b8-tally-loop (pairs total wins losses ties win-rev)
+    (if (null pairs)
+      (vec total wins losses ties (reverse win-rev))
+      (let* ((pr (car pairs))
+             (al (car pr))
+             (pt (cdr pr)))
+        (if (and (pos-f64-p al) (pos-f64-p pt))
+          (cond
+            ((resp-beats-p pt al)
+             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties (cons pr win-rev)))
+            ((resp-beats-p al pt)
+             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+            ((not (f64-finite-p (f64/ pt al)))
+             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties win-rev))
+            ((not (f64-finite-p (f64/ al pt)))
+             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+            (t
+             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) wins losses (fx+ ties 1) win-rev)))
+          (a100-b8-tally-loop (cdr pairs) total wins losses ties win-rev)))))
+
+  ;; Builds an honest dynamic badge (positive . text) for A100 B=8 batched decode from measured ratios.
+  (def- a100-b8-badge (pairs)
+    (let* ((res (a100-b8-tally-loop pairs 0 0 0 0 nil))
+           (total (at res 0))
+           (wins (at res 1))
+           (losses (at res 2))
+           (ties (at res 3))
+           (win-pairs (at res 4))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (rstr (if (null win-pairs) "" (ml-fmt-ratio-range-2 (ml-pairs-ratios win-pairs))))
+           (rtag (if (fx> (len rstr) 0) (cat " (" rstr ")") ""))
+           (tie-tag (if (fx> ties 0) (cat " (" (str ties) (if (fx= ties 1) " tie)" " ties)")) "")))
+      (cond
+        ((fx= total 0) nil)
+        ((and (fx> wins 0) (fx= losses 0))
+         (let ((win-seg (cat (str wins) "/" (str total) " B=8 wins" tie-tag)))
+           (cons t (if (fx> (len rstr) 0) (cat rstr " faster" mdot-sep win-seg) win-seg))))
+        ((fx> wins 0)
+         (cons nil (cat "Alien faster " (str wins) "/" (str total) rtag
+                        mdot-sep "PyTorch " (str losses) "/" (str total))))
+        ((and (fx= losses 0) (fx> ties 0))
+         (cons nil (cat "Parity on " (str ties) " of " (str total) " B=8 cells")))
+        (t
+         (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag))))))
+
+  ;; Builds all 3 responsive NVIDIA A100-80GB Llama-3 inference panels (Decode B=1, Prefill S=512, Decode B=8).
   (def- build-ml-a100-panels (bench-dir a100)
     (let* ((mdot-sep (cat " " (u-mdot) " "))
            (dec-specs (list
@@ -792,21 +844,222 @@
                           (vec "Llama-3 3B W4A16" "llama3_3b" "w4a16")
                           (vec "Llama-3 8B W4A16" "llama3_8b" "w4a16")))
            (dec-rows (bstack/a100-collect-rows a100 dec-specs "decode" "b1" "aln_step_ms" "pt_best_step_ms" nil))
+           (dec-b8-rows (bstack/a100-collect-rows a100 dec-specs "decode" "b8" "aln_step_ms" "pt_best_step_ms" nil))
            (pf-bf16 (bstack/a100-collect-rows a100 pf-bf16-specs "prefill" "s512" "aln_gpu_mean_ms" "pt_best_gpu_mean_ms" nil))
            (pf-w4 (bstack/a100-collect-rows a100 pf-w4-specs "prefill" "s512" "aln_gpu_mean_ms" "pt_best_gpu_mean_ms" nil))
            (dec-badge (bstack/a100-panel-badge (bstack/a100-row-pairs dec-rows) a100 "decode" "decode_aln" "decode_pt" "decode_tie" t))
-           (pf-badge (bstack/a100-panel-badge (bstack/a100-row-pairs (append pf-bf16 pf-w4)) a100 "prefill" "prefill_aln" "prefill_pt" "prefill_tie" nil)))
+           (pf-badge (bstack/a100-panel-badge (bstack/a100-row-pairs (append pf-bf16 pf-w4)) a100 "prefill" "prefill_aln" "prefill_pt" "prefill_tie" nil))
+           (b8-badge (a100-b8-badge (bstack/a100-row-pairs dec-b8-rows))))
       (append
         (ml-panel-pair bench-dir "ml-a100-1"
           "A100-80GB: Decode B=1 (ms/tok)"
           (cat "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
           "Alien-ML vs PyTorch A100-80GB Llama-3 B=1 decode latency."
           (list (vec nil dec-rows)) dec-badge)
-        (ml-panel-pair bench-dir "ml-a100-2"
-          "A100-80GB: Prefill S=512 (ms)"
-          (cat "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
-          "Alien-ML vs PyTorch A100-80GB Llama-3 S=512 prefill latency."
-          (list (vec nil pf-bf16) (vec "Own scale (W4A16 quantized)" pf-w4)) pf-badge))))
+        (append
+          (ml-panel-pair bench-dir "ml-a100-2"
+            "A100-80GB: Prefill S=512 (ms)"
+            (cat "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
+            "Alien-ML vs PyTorch A100-80GB Llama-3 S=512 prefill latency."
+            (list (vec nil pf-bf16) (vec "Own scale (W4A16 quantized)" pf-w4)) pf-badge)
+          (ml-panel-pair bench-dir "ml-a100-3"
+            "A100-80GB: Decode B=8 (ms/step)"
+            (cat "Batched decode" mdot-sep "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
+            "Alien-ML vs PyTorch A100-80GB Llama-3 B=8 batched decode latency."
+            (list (vec nil dec-b8-rows)) b8-badge)))))
+
+  ;; ===========================================================================
+  ;; Responsive Grid Card-Height Equalizer (0px Variance per Visual Grid)
+  ;; ===========================================================================
+
+  ;; Extracts the responsive panel stem from a *-light.svg or *-dark.svg output path, or nil if unrelated.
+  (def- resp-path-stem (path)
+    (let ((bn (sh/basename path)))
+      (cond
+        ((s/ends-with bn "-light.svg") (sub bn 0 (fx- (len bn) 10)))
+        ((s/ends-with bn "-dark.svg") (sub bn 0 (fx- (len bn) 9)))
+        (t nil))))
+
+  ;; Maps a responsive SVG path to its visual grid equalization group key, or nil if ungrouped.
+  (def- resp-grid-group-key (path)
+    (let ((stem (resp-path-stem path)))
+      (cond
+        ((null stem) nil)
+        ((or (s/starts-with stem "lang-") (s/starts-with stem "conc-") (s/starts-with stem "crypto-")) "g1-core")
+        ((s/starts-with stem "db-") "g2-db")
+        ((s/starts-with stem "web-") "g3-web")
+        ((s/starts-with stem "mvc-") "g4-mvc")
+        ((s/starts-with stem "te-") "g5-te")
+        ((or (equal stem "ml-1") (s/starts-with stem "ml-a100-")) "g6-ml")
+        ((s/starts-with stem "ml-inf-") "g7-ml-inf")
+        ((s/starts-with stem "dw-") "g8-dw")
+        ((or (s/starts-with stem "os-kvm-") (s/starts-with stem "os-den-")) "g9-os-kvm-den")
+        ((s/starts-with stem "os-") "g10-os")
+        ((s/starts-with stem "code-") "g11-code")
+        ((s/starts-with stem "verif-") "g12-verif")
+        ((s/starts-with stem "tokens-") "g13-tokens")
+        (t nil))))
+
+  ;; Parses the positive integer viewBox height from a 386px responsive SVG, or returns nil.
+  (def- resp-svg-height (svg)
+    (let* ((pfx "viewBox=\"0 0 386 ")
+           (p0 (string-find svg pfx 0)))
+      (if (fx< p0 0)
+        nil
+        (let* ((s0 (fx+ p0 (len pfx)))
+               (n (len svg))
+               (s1 (scan-digits svg s0 n)))
+          (if (and (fx> s1 s0) (fx< s1 n) (fx= (byte svg s1) 34))
+            (let ((h (string-to-number (sub svg s0 s1))))
+              (if (pos-int-p h) h nil))
+            nil)))))
+
+  ;; Tests whether txt is a valid non-negative decimal number matching [0-9]+(\.[0-9]+)?.
+  (def- resp-decimal-str-p (txt)
+    (let ((n (len txt)))
+      (if (fx= n 0)
+        nil
+        (let ((d1 (scan-digits txt 0 n)))
+          (cond
+            ((fx= d1 0) nil)
+            ((fx= d1 n) t)
+            ((and (fx= (byte txt d1) 46) (fx< (fx+ d1 1) n))
+             (fx= (scan-digits txt (fx+ d1 1) n) n))
+            (t nil))))))
+
+  ;; Shifts the numeric attribute value immediately following attr-pfx on line by delta, preserving fmt1 precision.
+  (def- resp-shift-attr-val (line attr-pfx delta)
+    (if (not (s/starts-with line attr-pfx))
+      line
+      (let* ((v0 (len attr-pfx))
+             (q (bytes-find-byte line v0 34)))
+        (if (fx<= q v0)
+          line
+          (let ((raw (sub line v0 q)))
+            (if (not (resp-decimal-str-p raw))
+              line
+              (let ((fv (f64 raw)))
+                (if (not (f64-finite-p fv))
+                  line
+                  (cat attr-pfx (fmt1 (f64+ fv delta)) (sub line q (len line)))))))))))
+
+  ;; Tests whether line is a bottom badge pill rect emitted by resp-emit-badge.
+  (def- resp-badge-rect-p (line)
+    (and (s/starts-with line "  <rect x=\"16.0\" y=\"")
+         (or (s/contains line "\" width=\"354.0\" height=\"30.0\" rx=\"6\"")
+             (s/contains line "\" width=\"354.0\" height=\"48.0\" rx=\"6\""))))
+
+  ;; Tests whether line is a centered bottom badge text line emitted by resp-emit-badge.
+  (def- resp-badge-text-p (line)
+    (and (s/starts-with line "  <text x=\"193.0\" y=\"")
+         (s/contains line "\" text-anchor=\"middle\"")))
+
+  ;; Updates the first outer card rect line's height attribute by delta while preserving all other lines.
+  (def- resp-shift-card-rect-loop (lines delta done acc)
+    (if (null lines)
+      (reverse acc)
+      (let* ((ln (car lines))
+             (pfx "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\""))
+        (if (and (not done) (s/starts-with ln pfx))
+          (resp-shift-card-rect-loop (cdr lines) delta t
+            (cons (resp-shift-attr-val ln pfx delta) acc))
+          (resp-shift-card-rect-loop (cdr lines) delta done (cons ln acc))))))
+
+  ;; Shifts the trailing 1- or 2-line bottom badge pill right before </svg> down by delta, leaving badge-free cards intact.
+  (def- resp-shift-badge-tail (lines delta)
+    (let* ((rev (reverse lines))
+           (n (length rev))
+           (tpfx "  <text x=\"193.0\" y=\"")
+           (rpfx "  <rect x=\"16.0\" y=\""))
+      (cond
+        ((or (fx< n 4) (not (equal (nth 0 rev) "</svg>"))) lines)
+        ((and (resp-badge-text-p (nth 1 rev)) (resp-badge-rect-p (nth 2 rev)))
+         (reverse
+           (cons (nth 0 rev)
+             (cons (resp-shift-attr-val (nth 1 rev) tpfx delta)
+               (cons (resp-shift-attr-val (nth 2 rev) rpfx delta)
+                     (cdr (cddr rev)))))))
+        ((and (fx>= n 5)
+              (resp-badge-text-p (nth 1 rev))
+              (resp-badge-text-p (nth 2 rev))
+              (resp-badge-rect-p (nth 3 rev)))
+         (reverse
+           (cons (nth 0 rev)
+             (cons (resp-shift-attr-val (nth 1 rev) tpfx delta)
+               (cons (resp-shift-attr-val (nth 2 rev) tpfx delta)
+                 (cons (resp-shift-attr-val (nth 3 rev) rpfx delta)
+                       (cddr (cddr rev))))))))
+        (t lines))))
+
+  ;; Pads one responsive 386px SVG from cur-h to target-h, growing the outer card and anchoring any bottom badge flush.
+  (def- resp-pad-svg-height (svg cur-h target-h)
+    (if (or (null cur-h) (null target-h) (fx<= target-h cur-h))
+      svg
+      (let* ((lines (s/split-lines svg))
+             (old-hdr (cat "viewBox=\"0 0 386 " (str cur-h) "\" width=\"390\" height=\"" (str cur-h) "\""))
+             (new-hdr (cat "viewBox=\"0 0 386 " (str target-h) "\" width=\"390\" height=\"" (str target-h) "\"")))
+        (if (or (null lines) (not (s/contains (car lines) old-hdr)))
+          svg
+          (let* ((delta (f64 (fx- target-h cur-h)))
+                 (head0 (s/replace-all (car lines) old-hdr new-hdr))
+                 (step1 (cons head0 (resp-shift-card-rect-loop (cdr lines) delta nil nil)))
+                 (step2 (resp-shift-badge-tail step1 delta)))
+            (cat (string-join step2 "\n") "\n"))))))
+
+  ;; Computes the maximum integer SVG height across one list of (path . svg) entries.
+  (def- resp-list-max-h (entries best)
+    (if (null entries)
+      best
+      (let* ((h (resp-svg-height (cdr (car entries))))
+             (nxt (if (and (pos-int-p h) (fx> h best)) h best)))
+        (resp-list-max-h (cdr entries) nxt))))
+
+  ;; Pads every (path . svg) entry in one group to target-h, preserving order.
+  (def- resp-pad-group-loop (entries target-h acc)
+    (if (null entries)
+      (reverse acc)
+      (let* ((e (car entries))
+             (svg (cdr e))
+             (cur-h (resp-svg-height svg)))
+        (resp-pad-group-loop (cdr entries) target-h
+          (cons (cons (car e) (resp-pad-svg-height svg cur-h target-h)) acc)))))
+
+  ;; Equalizes all (path . svg) entries in a single visual group to their exact maximum integer height.
+  (def resp-equalize-group (entries)
+    (let ((target-h (resp-list-max-h entries 0)))
+      (if (fx<= target-h 0)
+        entries
+        (resp-pad-group-loop entries target-h nil))))
+
+  ;; Builds a map from grid group key to maximum integer SVG height across all grouped responsive entries.
+  (def- resp-group-max-loop (entries gmap)
+    (if (null entries)
+      gmap
+      (let* ((e (car entries))
+             (grp (resp-grid-group-key (car e)))
+             (h (if (null grp) nil (resp-svg-height (cdr e)))))
+        (if (and (not (null grp)) (pos-int-p h))
+          (let ((prev (get-or gmap grp 0)))
+            (resp-group-max-loop (cdr entries) (if (fx> h prev) (put gmap grp h) gmap)))
+          (resp-group-max-loop (cdr entries) gmap)))))
+
+  ;; Applies per-group target heights to every grouped (path . svg) entry while preserving input order.
+  (def- resp-apply-equalize-loop (entries gmap acc)
+    (if (null entries)
+      (reverse acc)
+      (let* ((e (car entries))
+             (p (car e))
+             (svg (cdr e))
+             (grp (resp-grid-group-key p))
+             (target-h (if (null grp) nil (get-or gmap grp nil)))
+             (cur-h (if (pos-int-p target-h) (resp-svg-height svg) nil)))
+        (resp-apply-equalize-loop (cdr entries) gmap
+          (cons (cons p (resp-pad-svg-height svg cur-h target-h)) acc)))))
+
+  ;; Equalizes card heights across every 2-up and 2x2 responsive SVG grid so sibling panels share exact heights.
+  (def equalize-svg-panels (entries)
+    (let ((gmap (resp-group-max-loop entries (map))))
+      (resp-apply-equalize-loop entries gmap nil)))
 
   ;; Builds all 40 responsive Light/Dark benchmark panel SVGs under <assets-dir>/bench/.
   (def build-responsive-svgs (assets-dir results opt-maps)

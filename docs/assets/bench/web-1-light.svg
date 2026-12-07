@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 264" width="390" height="264" role="img" aria-label="W1: Dynamic JSON API (req/s)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 281" width="390" height="281" role="img" aria-label="W1: Dynamic JSON API (req/s)">
   <title>W1: Dynamic JSON API (req/s)</title>
   <desc>AlienWeb vs C, Go, and Node.js on dynamic JSON API throughput.</desc>
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
-  <rect x="2.0" y="2.0" width="382.0" height="260.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <rect x="2.0" y="2.0" width="382.0" height="277.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">W1: Dynamic JSON API (req/s)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">64 clients x 500 reqs · Higher is better</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#1f2328">AlienWeb</text>
@@ -21,6 +21,6 @@
   <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">129.5k req/s</text>
   <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="193.0" width="81.5" height="11.0" rx="4" fill="#16a34a"/>
-  <rect x="16.0" y="218.0" width="354.0" height="30.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="237.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">2.21x Go · 3.66x Node.js · 84% of C</text>
+  <rect x="16.0" y="235.0" width="354.0" height="30.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="193.0" y="254.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">2.21x Go · 3.66x Node.js · 84% of C</text>
 </svg>
