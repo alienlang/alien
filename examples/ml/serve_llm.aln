@@ -164,10 +164,9 @@
     (coord-count (coord-admit (coord-with c active (coord-waiting c) (coord-monitored c)
                                           (coord-next-rid c) (coord-paused c)))
                  done 0 0)
-    (let ((nj (step-job c (get active (car ks)))))
-      (if (null nj)
-        (coord-step-loop c (cdr ks) (del active (car ks)) (fx+ done 1))
-        (coord-step-loop c (cdr ks) (put active (car ks) nj) done)))))
+    (if-some (nj (step-job c (get active (car ks))))
+      (coord-step-loop c (cdr ks) (put active (car ks) nj) done)
+      (coord-step-loop c (cdr ks) (del active (car ks)) (fx+ done 1)))))
 
 ;; Replies to the control message msg, returning the next state or nil after a graceful shutdown.
 (def- coord-handle ((c Coord) msg) -> (? Coord) (!actors)
@@ -209,13 +208,10 @@
 ;; decode step; when idle or paused, block on the mailbox.
 (def- coord-loop ((c Coord)) -> sym (!actors)
   (if (and (not (coord-paused c)) (fx> (len (coord-active c)) 0))
-    (let ((m (recv-timeout 0)))
-      (if (null m)
-        (coord-loop (coord-step-loop c (map-keys (coord-active c)) (coord-active c) 0))
-        (let ((c2 (coord-handle c (cdr m))))
-          (if (null c2) 'stopped (coord-loop c2)))))
-    (let ((c2 (coord-handle c (recv))))
-      (if (null c2) 'stopped (coord-loop c2)))))
+    (if-some (m (recv-timeout 0))
+      (if-some (c2 (coord-handle c (cdr m))) (coord-loop c2) 'stopped)
+      (coord-loop (coord-step-loop c (map-keys (coord-active c)) (coord-active c) 0)))
+    (if-some (c2 (coord-handle c (recv))) (coord-loop c2) 'stopped)))
 
 ;; Spawns a coordinator with max-active decode slots and a max-waiting bounded queue.
 (def- start-coordinator ((max-active i64) (max-waiting i64) (vocab i64) (eos-ids (list i64))) -> pid (!actors)
@@ -403,34 +399,33 @@
 
 ;; Handles GET /health with live coordinator counters (simulated KV blocks are decode slots).
 (def- handle-health ((coord pid)) -> HttpResp (!actors)
-  (let ((s (coord-stats coord)))
-    (if (null s)
-      (error-resp 503 "coordinator unavailable" "server_error" "unavailable")
-      (json-resp 200 (oai/format-health-json "ok" 1 (nth 0 s) (nth 1 s)
-                                             (fx- (nth 5 s) (nth 0 s)) (nth 5 s))))))
+  (if-some (s (coord-stats coord))
+    (json-resp 200 (oai/format-health-json "ok" 1 (nth 0 s) (nth 1 s)
+                                           (fx- (nth 5 s) (nth 0 s)) (nth 5 s)))
+    (error-resp 503 "coordinator unavailable" "server_error" "unavailable")))
 
 ;; Handles GET /v1/models returning the model list.
 (def- handle-models ((model-name str)) -> HttpResp
   (json-resp 200 (oai/format-models-json (list model-name) 0)))
 
 ;; Handles POST /v1/chat/completions (non-streaming and streaming).
-(def- handle-chat ((req HttpReq) (coord pid) (model-name str) (eos-ids (list i64))) -> HttpHandlerResp (!io !actors)
-  (let ((rp (oai/parse-chat-request (get req ':body) model-name eos-ids)))
+(def- handle-chat ((req HttpReq) (body str) (coord pid) (model-name str) (eos-ids (list i64))) -> HttpHandlerResp (!io !actors)
+  (let ((rp (oai/parse-chat-request body model-name eos-ids)))
     (if (not (and (pairp rp) (eq (car rp) 'ok)))
       (error-resp 400 (str (cdr rp)) "invalid_request_error" "")
-      (let ((bad (check-model-adapter (cdr rp) model-name)))
-        (if (not (null bad)) bad
-          (serve-completion req coord model-name 'chat (cdr rp)
-                            (oai/format-chat-template 'chatml (oai/openaireq-messages (cdr rp)))))))))
+      (if-some (bad (check-model-adapter (cdr rp) model-name))
+        bad
+        (serve-completion req coord model-name 'chat (cdr rp)
+                          (oai/format-chat-template 'chatml (oai/openaireq-messages (cdr rp))))))))
 
 ;; Handles POST /v1/completions (non-streaming and streaming).
-(def- handle-completions ((req HttpReq) (coord pid) (model-name str) (eos-ids (list i64))) -> HttpHandlerResp (!io !actors)
-  (let ((rp (oai/parse-completions-request (get req ':body) model-name eos-ids)))
+(def- handle-completions ((req HttpReq) (body str) (coord pid) (model-name str) (eos-ids (list i64))) -> HttpHandlerResp (!io !actors)
+  (let ((rp (oai/parse-completions-request body model-name eos-ids)))
     (if (not (and (pairp rp) (eq (car rp) 'ok)))
       (error-resp 400 (str (cdr rp)) "invalid_request_error" "")
-      (let ((bad (check-model-adapter (cdr rp) model-name)))
-        (if (not (null bad)) bad
-          (serve-completion req coord model-name 'completions (cdr rp) (oai/openaireq-prompt (cdr rp))))))))
+      (if-some (bad (check-model-adapter (cdr rp) model-name))
+        bad
+        (serve-completion req coord model-name 'completions (cdr rp) (oai/openaireq-prompt (cdr rp)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Server setup
@@ -438,23 +433,16 @@
 
 ;; Dispatches one validated HTTP request record to the matching OpenAI-subset endpoint.
 (def- route-req ((req HttpReq) (coord pid) (model-name str) (eos-ids (list i64))) -> HttpHandlerResp (!io !actors)
-  (let* ((method (get req ':method))
-         (path (get req ':path)))
-    (cond
-      ((and (equal method "GET") (equal path "/health"))
-       (handle-health coord))
-      ((and (equal method "GET") (equal path "/v1/models"))
-       (handle-models model-name))
-      ((and (equal method "POST") (equal path "/v1/chat/completions"))
-       (handle-chat req coord model-name eos-ids))
-      ((and (equal method "POST") (equal path "/v1/completions"))
-       (handle-completions req coord model-name eos-ids))
-      (t (text-resp 404 "Not Found")))))
-
-;; Builds the HTTP router dispatching all endpoints to the shared coordinator.
-(def- make-handler ((coord pid) (model-name str) (eos-ids (list i64))) (!io !actors !dyn)
-  (lambda ((req map)) -> HttpHandlerResp
-    (route-req req coord model-name eos-ids)))
+  (match req
+    ((record (:method "GET") (:path "/health") &open)
+     (handle-health coord))
+    ((record (:method "GET") (:path "/v1/models") &open)
+     (handle-models model-name))
+    ((record (:method "POST") (:path "/v1/chat/completions") (:body body) &open)
+     (handle-chat req body coord model-name eos-ids))
+    ((record (:method "POST") (:path "/v1/completions") (:body body) &open)
+     (handle-completions req body coord model-name eos-ids))
+    (_ (text-resp 404 "Not Found"))))
 
 ;; ---------------------------------------------------------------------------
 ;; Self-test mode
@@ -474,11 +462,15 @@
 
 ;; Returns the HTTP status of a client response record, or -1 when the request failed.
 (def- status-of ((r (? HttpClientResp))) -> i64
-  (if (null r) -1 (get r ':status)))
+  (match r
+    ((record (:status s) &open) s)
+    (nil -1)))
 
 ;; Returns the body of a client response record, or "" when the request failed.
 (def- body-of ((r (? HttpClientResp))) -> str
-  (if (null r) "" (get r ':body)))
+  (match r
+    ((record (:body b) &open) b)
+    (nil "")))
 
 ;; Reads a nested JSON field path from a raw JSON body (nil on any mismatch).
 (def- json-path ((body str) (path (list any))) -> any
@@ -534,7 +526,7 @@
 ;; Computes the reference (sanitized) completion text for seed/max-new, cut before the first stop.
 (def- reference-text ((seed i64) (max-new i64) (vocab i64) (eos-ids (list i64)) (stop (? str))) -> str
   (let* ((raw (byte-detokenize (car (generate-tokens seed vocab eos-ids max-new 0 nil))))
-         (idx (if (null stop) -1 (string-find raw stop 0))))
+         (idx (if-some (s stop) (string-find raw s 0) -1)))
     (oai/utf8-sanitize (if (fx>= idx 0) (sub raw 0 idx) raw))))
 
 ;; Returns the first lowercase ASCII letter (JSON-safe one-byte stop string) of raw at index >= from, or nil.
@@ -562,16 +554,15 @@
 
 ;; Raw-socket client: sends a streaming request, reads the first bytes, then drops the connection.
 (def- disconnecting-client ((port i64) (body str)) -> bool !io
-  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
-    (if (null fd) nil
-      (let* ((wire (cat "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                        "Content-Type: application/json\r\nContent-Length: " (str (len body)) "\r\n\r\n" body))
-             (_w (net/acr-tcp-write-opt fd wire 5000))
-             (_r (net/acr-tcp-read-opt fd 512 5000)))
-        (net/acr-tcp-close fd)))))
+  (when-some (fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000))
+    (let* ((wire (cat "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Type: application/json\r\nContent-Length: " (str (len body)) "\r\n\r\n" body))
+           (_w (net/acr-tcp-write-opt fd wire 5000))
+           (_r (net/acr-tcp-read-opt fd 512 5000)))
+      (net/acr-tcp-close fd))))
 
 ;; Runs the self-test suite on an ephemeral port against a real coordinator.
-(def- run-self-test! () -> i64 (!io !fs !net !actors !exec !try !dyn)
+(def- run-self-test! () -> i64 (!io !fs !net !actors !exec !try)
   (print "serve_llm self-test: starting coordinator + HTTP/SSE server on ephemeral port...")
   (let* ((model-name "test-model")
          (vocab 256)
@@ -579,9 +570,11 @@
          (max-active 2)
          (max-waiting 2)
          (coord (start-coordinator max-active max-waiting vocab eos-ids))
-         (handler (make-handler coord model-name eos-ids))
          ((opts ServerOpts) (map ':read-timeout-ms 5000))
-         (srv (http/acr-http-start 0 handler opts))
+         (srv (http/acr-http-start 0
+                (lambda ((req HttpReq)) -> HttpHandlerResp
+                  (route-req req coord model-name eos-ids))
+                opts))
          (port (http/acr-http-port srv)))
     (print (cat "  listening on port " (str port)))
     ;; /health (200 JSON with live counters)
@@ -706,5 +699,5 @@
 ;; ---------------------------------------------------------------------------
 
 ;; ACR entrypoint: always runs self-test (no extra CLI flags needed).
-(def xa-cli-main () -> i64 (!io !fs !net !actors !exec !try !dyn)
+(def xa-cli-main () -> i64 (!io !fs !net !actors !exec !try)
   (run-self-test!))
