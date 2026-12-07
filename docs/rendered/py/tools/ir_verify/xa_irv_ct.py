@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 113 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 121 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -278,6 +278,8 @@ def xcb_decide_vals(cc: str, x: int, y: int) -> int:
 # Flags source for a compare of a and b (same-p = same dynamic value).
 def xcb_cmp_src(a, b, same_p: bool):
     if al_truthy(same_p):
+        return ["eq"]
+    elif ((not (xct_so(a) is None)) and (not (xct_so(b) is None)) and al_num_eq(xct_so(a), xct_so(b))):
         return ["eq"]
     elif (al_truthy(xct_known_p(a)) and al_truthy(xct_known_p(b))):
         return ["vals", xct_ko(a), xct_ko(b)]
@@ -866,25 +868,85 @@ def xcb_step_stack(c: XaiCfgMap, st, ins, idx: int):
     else:
         return (xct_viol(c, (xcb_where(c, idx) + ": unmodeled MIR opcode " + str(op) + " (fail closed)")), st, 3, None)
 
+# Pseudo-register key under which a path tracks the last value it stored into thread-context word off: the
+# multi-value count and marker (216, 224) and the GC-scanned value slots (multi-value roots, extra arguments), or nil.
+# The key travels with the register map into callees (which read their extra arguments through it) and back with
+# their exit state (multi-value results), is rebased like any frame address, joins to top when paths disagree on
+# whether they wrote it, and is dropped at every runtime helper call.
+def xcb_tc_key(off: int):
+    if (al_num_eq(off, 216) or al_num_eq(off, 224) or al_truthy(xct_tc_val_slot_p(off))):
+        return ("tc" + str(off))
+    else:
+        return None
+
+# Record a w=8 store of v to thread-context word off in the path-tracked pseudo registers.
+def xcb_tc_path_store(st, off: int, v):
+    k = xcb_tc_key(off)
+    if (k is None):
+        return st
+    else:
+        return [map_put(al_at(st, 0), k, v), al_at(st, 1), al_at(st, 2), al_at(st, 3)]
+
+# Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
+# the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere.
+def xcb_tc_path_load(c: XaiCfgMap, st, off: int, where: str):
+    k = xcb_tc_key(off)
+    v = (None if (k is None) else (al_at(st, 0)).get(k))
+    if ((v is None) or al_truthy(xct_top_like_p(v))):
+        return xct_tc_load(c, off, where)
+    else:
+        return (c, v)
+
+# True when v carries no more information than fail-closed top (what a join with a path lacking the key yields).
+def xct_top_like_p(v) -> bool:
+    return (
+        (
+            al_bool(al_num_eq(xct_kz(v), 0)) and
+            (
+                al_bool(al_num_eq(xct_ko(v), 0)) and
+                (al_bool((not (xct_rs(v) is None))) and al_bool(("unk" in xct_rs(v))))
+            )
+        )
+        if al_truthy(xct_s(v))
+        else None
+    )
+
+# Forget every path-tracked thread-context word (a runtime helper may rewrite any of them).
+def xcb_drop_tc(st):
+    return [
+        xav_list_fold(
+            (lambda acc, k: (map_del(acc, k) if (stringp(k) and al_truthy(xav_str_starts_with_p(k, "tc"))) else acc)),
+            al_at(st, 0),
+            map_keys(al_at(st, 0))
+        ),
+        al_at(st, 1),
+        al_at(st, 2),
+        al_at(st, 3)
+    ]
+
 # GS (thread control block) and RIP-relative global accesses.
 def xcb_step_global(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
     if al_num_eq(op, 70):
-        return (c, xcb_set_vn(st, nth(1, ins), al_map_get_or(c.get("gs"), nth(2, ins), xct_pub()), xcb_fresh(idx)), 0, None)
+        c1, v = xcb_tc_path_load(c, st, nth(2, ins), xcb_where(c, idx))
+        return (c1, xcb_set_vn(st, nth(1, ins), v, xcb_fresh(idx)), 0, None)
     elif al_num_eq(op, 71):
+        v = xcb_reg(st, nth(2, ins))
         c1 = (
             xct_viol(c, (xcb_where(c, idx) + ": secret store into the thread control block"))
-            if al_truthy(xct_s(xcb_reg(st, nth(2, ins))))
+            if (al_truthy(xct_s(v)) and (not al_truthy(xct_tc_fix_slot_p(nth(1, ins), v))))
             else c
         )
-        return (map_put(c1, "gs", map_put(c1.get("gs"), nth(1, ins), xct_join(c1.get("gs").get(nth(1, ins)), xcb_reg(st, nth(2, ins))))), st, 0, None)
+        return (map_put(c1, "gs", map_put(c1.get("gs"), nth(1, ins), xct_join(c1.get("gs").get(nth(1, ins)), v))), xcb_tc_path_store(st, nth(1, ins), v), 0, None)
     elif al_num_eq(op, 150):
-        return (map_put(c, "gs", map_put(c.get("gs"), nth(1, ins), xct_join(c.get("gs").get(nth(1, ins)), xct_const(nth(2, ins))))), st, 0, None)
+        return (map_put(c, "gs", map_put(c.get("gs"), nth(1, ins), xct_join(c.get("gs").get(nth(1, ins)), xct_const(nth(2, ins))))), xcb_tc_path_store(st, nth(1, ins), xct_const(nth(2, ins))), 0, None)
     elif al_num_eq(op, 15):
         return (c, xcb_set(st, nth(1, ins), xct_ptr_av(("g:" + str(nth(2, ins))), "obj")), 0, None)
-    elif (al_num_eq(op, 16) or al_num_eq(op, 180)):
+    elif al_num_eq(op, 16):
+        return (c, xcb_set_vn(st, nth(1, ins), xct_cell_load_av(c, nth(2, ins)), xcb_fresh(idx)), 0, None)
+    elif al_num_eq(op, 180):
         s, fx = xct_rg_read_loop(c, [("g:" + str(nth(2, ins)))], None, None, True)
-        return (c, xcb_set_vn(st, al_wrap((nth(1, ins) + (16 if al_num_eq(op, 180) else 0))), xct_mk(s, 0, 0, None, fx, xct_unk_rs(), None), xcb_fresh(idx)), 0, None)
+        return (c, xcb_set_vn(st, al_wrap((nth(1, ins) + 16)), xct_mk(s, 0, 0, None, fx, xct_unk_rs(), None), xcb_fresh(idx)), 0, None)
     else:
         return (xct_rg_write_loop(
             c,
@@ -1059,7 +1121,7 @@ def xcb_rt_call(c: XaiCfgMap, st, name: str, idx: int):
         return (c2, None)
     else:
         gset, gclr, xset, xclr = xav_call_clobber_masks(name, c.get("rt"), {})
-        st2 = xcb_clobber(xcb_clobber(st, gset, 0, 0), xset, 16, 0)
+        st2 = xcb_clobber(xcb_clobber(xcb_drop_tc(st), gset, 0, 0), xset, 16, 0)
         return (c2, xcb_set_flags(xcb_set(st2, 0, r), True, None))
 
 # Rebase stack-offset pointers in a register map by -delta (into a callee frame) or +delta (back to the caller,
@@ -1533,8 +1595,9 @@ def xcb_rounds(c: XaiCfgMap, lbl: str, st, n: int) -> XaiCfgMap:
     else:
         return xcb_rounds(c2, lbl, st, al_wrap((n + 1)))
 
-# Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (more than six arguments are not modeled),
-# every other register public, rsp at offset 0.
+# Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (later arguments are seeded into the
+# extra-argument words by xcb-seed-extra-args), the pinned heap pointer r12 a public pointer into the "hp" region
+# of inline-allocated objects, every other register public, rsp at offset 0.
 def xcb_entry_state(avs: list[Any]):
     regs = xav_list_fold(
         (lambda acc, r: map_put(acc, r, xct_pub())),
@@ -1575,7 +1638,12 @@ def xcb_entry_state(avs: list[Any]):
     )
     argr = [7, 6, 2, 1, 8, 9]
     regs2 = xcb_bind_arg_regs(regs, argr, avs)
-    return [map_put(regs2, 4, xct_mk(None, 0, 0, None, None, None, 0)), [None, None, None], {}, {}]
+    return [
+        map_put(map_put(regs2, 12, xct_hp_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)),
+        [None, None, None],
+        {},
+        {}
+    ]
 
 # Place argument values into argument registers.
 def xcb_bind_arg_regs(regs: XctAmap, rs: list[Any], avs: list[Any]) -> XctAmap:
@@ -1618,15 +1686,45 @@ def xcb_check_mir(lmod, mir: list[Any], want: str, idxs: list[Any], ovr: XctAmap
         return (None, (("MIR function not found: " + want) if (rerr is None) else rerr), None)
     elif ((not (by_air is None)) and (not al_num_eq(xav_list_len(labels), xav_list_len(lnames)))):
         return (None, ("AIR-L/MIR function count mismatch (" + str(xav_list_len(lnames)) + " vs " + str(xav_list_len(labels)) + "): cannot map " + want + " to its MIR label"), None)
-    elif al_truthy(xav_list_any_p((lambda i: al_bool((i >= (8 if al_equal(arch, "a64") else 6)))), idxs)):
-        return (None, (want + ": secret parameter index >= " + ("8" if al_equal(arch, "a64") else "6") + " (stack-passed arguments are not modeled at Level B)"), None)
+    elif (al_truthy(xav_list_any_p((lambda i: al_bool((i >= xcb_nreg(arch)))), idxs)) and
+        ((f is None) or (not al_truthy(xcb_gpr_params_p(nth(2, f)))))):
+        return (None, (want + ": secret parameter index >= " + str(xcb_nreg(arch)) + " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)"), None)
     elif al_truthy(xav_list_any_p((lambda i: al_bool((i >= xav_list_len(kinds)))), idxs)):
         return (None, (want + ": secret parameter index out of range"), None)
     else:
-        c0 = xcb_arch_ctx(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", {}), arch)
-        c1, avs = xct_entry_args_loop(c0, kinds, 0, idxs, ovr, None)
+        c0 = xct_hp_init(xcb_arch_ctx(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", {}), arch))
+        c1a, avs = xct_entry_args_loop(c0, kinds, 0, idxs, ovr, None)
+        c1 = xcb_seed_extra_args(c1a, avs, 0, xcb_nreg(arch))
         viols = reverse((xcb_rounds(c1, lbl, (xca_entry_state(avs) if al_equal(arch, "a64") else xcb_entry_state(avs)), 0)).get("viol"))
         return (al_bool((viols is None)), ("OK" if (viols is None) else head(viols)), viols)
+
+# Number of register-passed integer arguments: six on x86-64 (rdi..r9), eight on AArch64 (x0..x7).
+def xcb_nreg(arch: str) -> int:
+    if al_equal(arch, "a64"):
+        return 8
+    else:
+        return 6
+
+# True when every AIR-L parameter travels in a general-purpose register or extra-argument word (val, i64 or ptr),
+# so argument i >= nreg sits at extra-argument index i - nreg (FP/SIMD parameters use their own registers).
+def xcb_gpr_params_p(ps) -> bool:
+    return xav_list_all_p(
+        (lambda p: (
+            lambda ty:
+                (al_equal(ty, "val") or (al_equal(ty, "i64") or al_equal(ty, "ptr")))
+        )((xav_air_type_str(nth(1, p)) if (pairp(p) and pairp(tail(p))) else "unknown"))),
+        ps
+    )
+
+# Seed the entry function's arguments past the register limit into the thread-context extra-argument words
+# gs:[512 + 8 (i - nreg)], where the caller stores them (boxed) and the callee prologue reloads them.
+def xcb_seed_extra_args(c: XaiCfgMap, avs: list[Any], i: int, nreg: int) -> XaiCfgMap:
+    if (avs is None):
+        return c
+    elif (i < nreg):
+        return xcb_seed_extra_args(c, tail(avs), al_wrap((i + 1)), nreg)
+    else:
+        return xcb_seed_extra_args(map_put(c, "gs", map_put(c.get("gs"), al_wrap((512 + al_wrap((8 * al_wrap((i - nreg)))))), head(avs))), tail(avs), al_wrap((i + 1)), nreg)
 
 # Record the target architecture in a Level B context: AArch64 keys sp as register 31 and V0..V31 as 32..63.
 def xcb_arch_ctx(c: XaiCfgMap, arch: str) -> XaiCfgMap:

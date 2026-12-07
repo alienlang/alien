@@ -8,8 +8,11 @@
 ;;; division, secret variable shifts, secret allocation lengths, store/reload aliasing and early-exit compares;
 ;;; synthetic post-RA x86-64 and AArch64 MIR and AIR-L dumps cover spill-reload-then-branch, indirect transfers,
 ;;; flag consumers, divisions, variable shifts, TCB stores, jump tables, unaudited runtime calls and unmodeled
-;;; opcodes. Live audits bundle lib/exp/crypto_mlkem_ntt, crypto_mldsa_ntt, crypto_aes_ct and x509_crypto with
-;;; their imports and check their hot CT functions on both targets, pinning the constructs that still fail closed.
+;;; opcodes, GC-scanned thread-context value slots, path-tracked multi-value returns, inline heap allocation and
+;;; AArch64 NEON forms. Live audits bundle lib/exp/crypto_mlkem_ntt, crypto_mldsa_ntt, crypto_aes_ct, x509_crypto
+;;; and the classical / post-quantum stacks (crypto, crypto_hpke, crypto_mldsa, with test-only probes injected into
+;;; private scope) and require PASS for their full secret paths on both targets; mutated copies of audited library
+;;; functions (one secret branch, secret index or secret allocation each) must still FAIL.
 ;;; Prints "CT_TAINT_TESTS_PASSED <n> checks" or "FAIL: <labels>" (then main raises, so the exit status is nonzero);
 ;;; a missing tool prints [SKIP] and exits 0. Uses builtins only (no lib/exp imports) so it passes --strict-types.
 
@@ -118,10 +121,14 @@
        "  (let* ((v (i64-vec-make 4 0)) (v2 (put v 1 (fxand k 3)))) (byte tbl (at v2 1))))\n"
        "(def- leak-early-eq ((a str) (b str) (i i64) (n i64)) -> bool\n"
        "  (cond ((fx>= i n) t) ((not (fx= (byte a i) (byte b i))) nil) (t (leak-early-eq a b (fx+ i 1) n))))\n"
+       "(def- leak-arg7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (k i64)) -> i64 (if (fx> k 5) a b))\n"
+       "(def- leak-arg9 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (k i64)) -> i64\n"
+       "  (if (fx> k 5) (fx+ a j) (fx+ b h)))\n"
        "(def xa-cli-main () !io\n"
        "  (progn (print (leak-branch 3 4)) (print (leak-table \"abcdefgh\" 3)) (print (leak-div 3))\n"
        "         (print (leak-shift 3)) (print (leak-len 3)) (print (leak-alias 3 \"abcdefgh\"))\n"
-       "         (print (leak-early-eq \"ab\" \"ab\" 0 2)) 0))\n"))
+       "         (print (leak-early-eq \"ab\" \"ab\" 0 2)) (print (leak-arg7 1 2 3 4 5 6 7 8))\n"
+       "         (print (leak-arg9 1 2 3 4 5 6 7 8 9 10)) 0))\n"))
 
 ;; Synthetic post-RA MIR dump of one function xfn_t with the given instruction text (after its entry label).
 (def- mir-dump ((insts str)) -> str
@@ -175,7 +182,19 @@
     (list "setcc-movzx-public" "(1 1 7) (37 1 7) (10 6 5) (140 \"e\" 1) (141 1) (28 1 1) (5 \"e\" 1) (0 1) (21)" "")
     (list "setcc-movzx-secret" "(10 7 5) (140 \"e\" 1) (141 1) (28 1 1) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
     (list "setcc-stale-movzx" "(1 1 7) (37 1 7) (10 6 5) (140 \"e\" 1) (1 1 7) (141 1) (28 1 1) (5 \"e\" 1) (0 1) (21)"
-          "jcc e on secret RFLAGS")))
+          "jcc e on secret RFLAGS")
+    (list "tc-mvroot-fixnum" "(34 7 3) (71 232 7) (21)" "")
+    (list "tc-extra-arg-fixnum" "(34 7 3) (71 520 7) (21)" "")
+    (list "tc-mvroot-raw-secret" "(71 240 7) (21)" "secret store into the thread control block")
+    (list "tc-mvcount-fixnum-secret" "(34 7 3) (71 216 7) (21)" "secret store into the thread control block")
+    (list "tc-unaligned-slot-secret" "(34 7 3) (71 236 7) (21)" "secret store into the thread control block")
+    (list "tc-extra-arg-roundtrip" "(34 7 3) (71 512 7) (70 1 512) (10 1 0) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
+    (list "tc-unwritten-value-slot" "(70 1 528) (21)" "that no analyzed code writes")
+    (list "rt-alloc-public-size" "(4 7 32) (9 \"rt_alloc\") (21)" "")
+    (list "rt-alloc-secret-size" "(9 \"rt_alloc\") (21)" "secret allocation length passed to rt_alloc")
+    (list "hp-store-reload-branch" "(3 12 8 7) (2 1 12 8) (10 1 0) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
+    (list "xq-const-cell-public" "(16 1 \"xq_1\") (2 2 1 8) (10 2 0) (5 \"e\" 1) (0 1) (21)" "")
+    (list "global-cell-unattributed" "(16 1 \"xglb_1\") (2 2 1 8) (10 2 0) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")))
 
 ;; Raw multi-function MIR dumps checked with spec xfn_t:0: (name dump-text expected-substring-or-empty-for-PASS).
 (def- raw-mir-cases () -> (list (list str))
@@ -223,7 +242,15 @@
     (list "public-rotr32-count" "(air-module m (func f ((k i64) (x i64)) -> (i64) (block entry ((k i64) (x i64)) (= (r i64) (l.rotr32 k x)) (ret r))))"
           "")
     (list "air-select" "(air-module m (func f ((k i64) (a i64) (b i64)) -> (i64) (block entry ((k i64) (a i64) (b i64)) (= (c b1) (l.ne k (i 0))) (= (r i64) (l.select c a b)) (ret r))))"
-          "")))
+          "")
+    (list "and-mask-still-secret" "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (r i64) (l.and k (i 255))) (= (c b1) (l.ne r (i 0))) (br c (a) (b))) (block a () (ret (i 1))) (block b () (ret (i 2)))))"
+          "secret branch condition")
+    (list "tag-test-still-secret" "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (tg i64) (l.and k (i 7))) (= (c b1) (l.eq tg (i 0))) (br c (a) (b))) (block a () (ret (i 1))) (block b () (ret (i 2)))))"
+          "secret branch condition")
+    (list "hconst-is-tagged-word" "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (v val) (h.const (i 1))) (= (w i64) (l.val.bits v)) (= (tg i64) (l.and w (i 7))) (= (c b1) (l.eq tg (i 0))) (br c (a) (b))) (block a () (= (d b1) (l.ne k (i 0))) (br d (b) (b))) (block b () (ret (i 2)))))"
+          "secret branch condition")
+    (list "rt-alloc-secret-len" "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (r i64) (call.rt (sym rt_alloc) k)) (ret r))))"
+          "secret allocation length passed to rt_alloc")))
 
 ;; Synthetic AIR-L string-secret (:0s) cases verifying pointer-region preservation through arithmetic/bitwise ops.
 (def- air-str-cases () -> (list (list str))
@@ -297,7 +324,26 @@
           "cbz on secret register x0")
     (list "a64-secret-fp" "(fmov-dx 1 0) (fadd-d 2 1 1) (ret)" "secret operand to floating-point MIR opcode fadd-d")
     (list "a64-unmodeled-atomic" "(movz 1 0 0) (casal-x 2 0 1) (ret)" "unmodeled AArch64 MIR opcode casal-x")
-    (list "a64-unmodeled-system" "(mrs-cntvct 1) (ret)" "unmodeled AArch64 MIR opcode mrs-cntvct")))
+    (list "a64-unmodeled-system" "(mrs-cntvct 1) (ret)" "unmodeled AArch64 MIR opcode mrs-cntvct")
+    (list "a64-tc-extra-arg-fixnum" "(ubfm 1 0 61 60) (str-x 1 28 512) (ret)" "")
+    (list "a64-tc-extra-arg-raw" "(str-x 0 28 512) (ret)" "secret store into the thread control block")
+    (list "a64-tc-extra-arg-roundtrip" "(ubfm 1 0 61 60) (str-x 1 28 520) (ldr-x 2 28 520) (cbz 2 1) (lbl 1) (ret)"
+          "cbz on secret register x2")
+    (list "a64-tc-indexed-value-slot" "(ubfm 1 0 61 60) (movz 2 512 0) (str-rx 1 28 2 0) (ret)" "secret store into the thread control block")
+    (list "a64-mv-count-decided" "(movz 16 8 0) (str-x 16 28 216) (ldr-x 17 28 216) (cmp-i 17 1) (bcond \"gt\" 2) (cbz 0 2) (lbl 2) (ret)" "")
+    (list "a64-mv-count-unknown" "(str-x 1 28 216) (ldr-x 17 28 216) (cmp-i 17 1) (bcond \"gt\" 2) (cbz 0 2) (lbl 2) (ret)"
+          "cbz on secret register x0")
+    (list "a64-ccmp-cond-true" "(movz 1 8 0) (cmp-i 1 8) (ccmp-i 1 1 4 \"eq\") (bcond \"gt\" 2) (cbz 0 2) (lbl 2) (ret)" "")
+    (list "a64-ccmp-cond-false" "(movz 1 7 0) (cmp-i 1 8) (ccmp-i 1 1 4 \"eq\") (bcond \"gt\" 2) (cbz 0 2) (lbl 2) (ret)"
+          "cbz on secret register x0")
+    (list "a64-ccmp-secret-undecided" "(cmp-i 0 8) (ccmp-i 1 1 4 \"eq\") (bcond \"gt\" 2) (lbl 2) (ret)" "b.gt on secret NZCV flags")
+    (list "a64-v-eor5-taint" "(v-dup-gpr d2 1 0) (v-eor b16 2 1 3) (v-umov-d 4 2 0) (cbz 4 1) (lbl 1) (ret)" "cbz on secret register x4")
+    (list "a64-v-eor4-taint" "(v-dup-gpr d2 1 0) (v-eor 2 3 1) (v-umov-d 4 2 0) (cbz 4 1) (lbl 1) (ret)" "cbz on secret register x4")
+    (list "a64-v-eor-public" "(v-dup-gpr d2 1 9) (v-eor 2 1 3) (v-eor b16 5 2 1) (v-umov-d 4 5 0) (cbz 4 1) (lbl 1) (ret)" "")
+    (list "a64-v-sub-taint" "(v-dup-gpr d2 1 0) (v-sub d2 2 3 1) (v-umov-d 4 2 0) (cbz 4 1) (lbl 1) (ret)" "cbz on secret register x4")
+    (list "a64-v-and-taint" "(v-dup-gpr d2 1 0) (v-and b16 2 1 3) (v-umov-d 4 2 0) (cbz 4 1) (lbl 1) (ret)" "cbz on secret register x4")
+    (list "a64-v-fsub-secret" "(v-dup-gpr d2 1 0) (v-fsub d2 2 1 3) (ret)" "secret operand to floating-point MIR opcode v-fsub")
+    (list "a64-xq-const-cell-public" "(adr-ldr-x 1 \"xq_1\") (ldur-x 2 1 3) (cbz 2 1) (lbl 1) (ret)" "")))
 
 ;; Raw AArch64 MIR dumps checked with spec xfn_t:1 (x1 is the secret): (name dump-text expected-or-empty-for-PASS).
 (def- a64-raw-cases () -> (list (list str))
@@ -332,6 +378,7 @@
        "(def- ntt-dyn-at ((x any)) -> i64 (at x 0))\n"
        "(def- ntt-launder-probe ((v i64-vec)) -> i64 (ntt-dyn-at (i64-vec-ntt v 2 0 0)))\n"
        "(def- aes-block-probe ((k str) (blk str)) -> str (aes/aes-ct-encrypt-block (ks-from k 0 (i64-vec-make 88 0)) blk))\n"
+       "(def- dsa-decompose-ct-probe ((r i64)) -> i64 (bind ((h i64) (l i64)) (dn/decompose-ct r 261888) (fxxor h l)))\n"
        "(def- x4-probe ((s str)) -> i64 (byte (bytes-keccak-xof4x s 168 31 64) 0))\n"
        "(def- f4-probe ((s str)) -> i64 (byte (bytes-keccak-f1600-4x (bytes-keccak-xof4x s 136 31 0)) 0))\n"
        "(def- x4-len-probe ((s str)) -> i64 (byte (bytes-keccak-xof4x \"abcd\" 168 31 (fx+ 1 (fxand (byte s 0) 1))) 0))\n"
@@ -347,6 +394,7 @@
        "           (print (dn/caddq -5)) (print (dn/freeze 77)) (print (dn/high-bits 12345 95232)) (print (dn/low-bits 12345 95232))\n"
        "           (print (dn/parts-hi (dn/decompose 12345 95232))) (print (dn/make-hint 1 2 95232)) (print (dn/use-hint 1 12345 95232))\n"
        "           (print (dsa-ntt-probe key)) (print (ntt-secret-off-probe key)) (print (ntt-launder-probe (i64-vec-make 4 0))) (print (aes/aes-ct-sub-word 12345)) (print (aes-block-probe key key))\n"
+       "           (print (aes/aes256-ct-block (cat key key) key)) (print (dsa-decompose-ct-probe 12345))\n"
        "           (print (byte (s3/sha3-256 key) 0)) (print (byte (s3/sha3-512 key) 0)) (print (byte (s3/shake128 key 64) 0))\n"
        "           (print (aes/aes128-ct-block key key)) (print (x4-probe key)) (print (f4-probe key))\n"
        "           (print (x4-len-probe key)) (print (pqmul-probe key)) (print (pqmul-spec-probe key)) 0)))\n"))
@@ -367,57 +415,161 @@
         "freeze:0x" "high-bits:0x" "low-bits:0x" "make-hint:0x,1x" "use-hint:0x,1x" "dsa-ntt-probe:0s"
         "exp.crypto_sha3/sha3-256:0s" "exp.crypto_sha3/sha3-512:0s" "exp.crypto_sha3/shake128:0s"
         "aes-ct-sub-word:0x" "shift-rows:0" "rot-r1:0" "rot-r2:0" "mix-out:0x,1x,2x,3x" "gather:1,2,3,4" "spread:0"
-        "word-of:1,2,3,4,5" "x4-probe:0s" "f4-probe:0s" "pqmul-probe:0s"))
+        "word-of:1,2,3,4,5" "x4-probe:0s" "f4-probe:0s" "pqmul-probe:0s" "aes-block-probe:0s,1s" "aes-ct-key-schedule:0s"
+        "aes128-ct-block:0s,1s" "aes256-ct-block:0s,1s" "decompose-ct:0x"
+        "dsa-decompose-ct-probe:0x"))
 
-;; Audit findings that still fail closed on both targets: (spec needle). ML-DSA decompose builds its Parts result
-;; through an unaudited rt_alloc (and, unoptimized, a tag dispatch rt_val_to_raw_i64 on the secret fields); the
-;; bitsliced AES rounds pass their 8 secret planes (11 arguments, 8 return values) through thread-control-block
-;; scratch slots; the AES key schedule boxes i64-vec words whose fixnum range Level A cannot prove; an
-;; `i64-vec-ntt` call whose polynomial offset is secret violates the builtin's public-argument summary; a zero-count
-;; `i64-vec-ntt` copy must not launder the unproven fixnum range of its untransformed lanes; and a 4-way
-;; `bytes-keccak-xof4x` with a secret output length or an `i64-vec-pqmul` with a secret spec violates its public-argument
-;; summary.
+;; Negative audits that must fail closed on both targets: (spec needle). An `i64-vec-ntt` call whose polynomial offset
+;; is secret violates the builtin's public-argument summary; a zero-count `i64-vec-ntt` copy must not launder the
+;; unproven fixnum range of its untransformed lanes; and a 4-way `bytes-keccak-xof4x` with a secret output length or
+;; an `i64-vec-pqmul` with a secret spec violates its public-argument summary. (ML-DSA decompose, the bitsliced AES
+;; rounds and the AES key schedule now pass: see pq-pass-specs.)
 (def- pq-findings () -> (list (list str))
-  (list (list "decompose:0x" "unaudited runtime helper rt_alloc")
-        (list "ntt-secret-off-probe:0s" "secret offset passed to")
+  (list (list "ntt-secret-off-probe:0s" "secret offset passed to")
         (list "ntt-launder-probe:0v" "unproven fixnum range")
-        (list "aes-block-probe:0s,1s" "secret store into the thread control block")
-        (list "aes-ct-key-schedule:0s" "unproven fixnum range")
         (list "x4-len-probe:0s" "secret output length passed to")
         (list "pqmul-spec-probe:0s" "secret spec passed to")))
 
-;; P-256 CT primitives that must PASS both levels: the limb helpers, the masked comb-table limb scan over the
-;; packed i64-vec tables and the comb digit recoding on limbs. On AArch64 the allocation-free 5-limb functions,
-;; which return their limbs in registers and take at most 8 register arguments, PASS as well (the masked 5-limb comb
-;; lookup, the 26-divstep safegcd kernel, SEC1 byte-to-limb decoding and scalar negation included).
-(def- x509-pass-specs ((a64-p bool)) -> (list str)
-  (append (list "exp.crypto_p256/ct-sel:0x,1x,2x" "exp.crypto_p256/borrow52:0x" "exp.crypto_p256/ct-eq-mask:0x,1x"
-                "exp.crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "exp.crypto_p256/comb-sel1:2x,4x"
-                "exp.crypto_p256/limb-at:1x,2x,3x,4x,5x" "exp.crypto_p256/odd-digit:0x,1x,2x,3x,4x"
-                "exp.crypto_p256/even-mask:0s")
-          (if a64-p
-            (list "exp.crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "exp.crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x"
-                  "exp.crypto_p256/fe-wide:0x,1x,2x,3x,4x" "exp.crypto_p256/comb-sel5:2x"
-                  "exp.crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x" "exp.crypto_p256/be32-limbs:0s"
-                  "exp.crypto_p256/sn-neg:0x,1x,2x,3x,4x")
-            nil)))
+;; P-256 CT code that must PASS both levels on both targets: the limb helpers, the masked comb-table limb scan over
+;; the packed i64-vec tables, the comb digit recoding, the 5-limb reductions and lookups (multi-value returns and
+;; extra arguments through the GC-scanned thread-context value slots), the 26-divstep safegcd kernel, the field and
+;; scalar Montgomery arithmetic, the constant-time inversions mod P and N (whose batch updates read limbs back from
+;; their i64-vec state) and the whole fixed-base comb scalar multiplication.
+(def- x509-pass-specs () -> (list str)
+  (list "exp.crypto_p256/ct-sel:0x,1x,2x" "exp.crypto_p256/borrow52:0x" "exp.crypto_p256/ct-eq-mask:0x,1x"
+        "exp.crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "exp.crypto_p256/comb-sel1:2x" "exp.crypto_p256/limb-at:1x,2x,3x,4x,5x"
+        "exp.crypto_p256/odd-digit:0x,1x,2x,3x,4x" "exp.crypto_p256/even-mask:0s"
+        "exp.crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "exp.crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x"
+        "exp.crypto_p256/fe-wide:0x,1x,2x,3x,4x" "exp.crypto_p256/comb-sel5:2x" "exp.crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x"
+        "exp.crypto_p256/be32-limbs:0s" "exp.crypto_p256/sn-neg:0x,1x,2x,3x,4x" "exp.crypto_p256/comb-odd:0s"
+        "exp.crypto_p256/fe-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "exp.crypto_p256/fe-sqr:0x,1x,2x,3x,4x"
+        "exp.crypto_p256/fe-add:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "exp.crypto_p256/fe-sub:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
+        "exp.crypto_p256/fe-inv:0x,1x,2x,3x,4x" "exp.crypto_p256/sn-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
+        "exp.crypto_p256/sn-inv-std:0x,1x,2x,3x,4x" "exp.crypto_p256/comb-mul:0s"))
 
-;; P-256 findings that fail closed (verifier-model gaps; the code is branch-free with public indices). Both targets:
-;; the safegcd f, g and d, e batch updates read limbs back from their i64-vec state, whose fixnum range Level A cannot
-;; prove (the limbs are always below 2^31, so the boxing check of `at` never changes direction). AArch64: comb-odd
-;; tests the tags of limbs returned by its 5-value callees. x86-64: 5-limb results return some limbs through
-;; thread-control-block scratch slots, and the 8-argument divsteps kernel passes secret arguments on the stack.
-(def- x509-findings ((a64-p bool)) -> (list (list str))
-  (append (list (list "exp.crypto_p256/upd-fg:0v,1x,2x,3x,4x" "unproven fixnum range")
-                (list "exp.crypto_p256/upd-de:0v,2x,3x,4x,5x" "unproven fixnum range"))
-          (if a64-p
-            (list (list "exp.crypto_p256/comb-odd:0s" "secret NZCV"))
-            (list (list "exp.crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "secret store into the thread control block")
-                  (list "exp.crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x" "secret store into the thread control block")
-                  (list "exp.crypto_p256/comb-sel5:2x" "secret store into the thread control block")
-                  (list "exp.crypto_p256/comb-odd:0s" "secret store into the thread control block")
-                  (list "exp.crypto_p256/be32-limbs:0s" "secret store into the thread control block")
-                  (list "exp.crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x" "stack-passed arguments are not modeled")))))
+;; Classical and post-quantum audit fixture: the exp.crypto / crypto_hpke / crypto_mldsa stacks with test-only probes
+;; injected into module scope (so private kernels stay compiled and reachable on every target) and a driver.
+(def- cov-fixture ((repo str)) -> str (!fs-ro)
+  (cat (bundle repo (list "lib/result.aln" "lib/exp/crypto_hash.aln" "lib/exp/crypto_field25519.aln"
+                          "lib/exp/crypto_scalar25519.aln"))
+       (inject (read-file (cat repo "/lib/exp/crypto.aln")) "chacha-qr-probe" (cov-crypto-probe)) "\n"
+       (bundle repo (list "lib/exp/crypto_sha3.aln" "lib/exp/crypto_mlkem_ntt.aln" "lib/exp/crypto_mlkem.aln"
+                          "lib/exp/crypto_aes_ct.aln"))
+       (inject (read-file (cat repo "/lib/exp/crypto_hpke.aln")) "ghash-mul-probe" (cov-hpke-probe)) "\n"
+       (bundle repo (list "lib/exp/crypto_mldsa_ntt.aln"))
+       (inject (read-file (cat repo "/lib/exp/crypto_mldsa.aln"))
+               "dsa-reject-probe dsa-hints-probe dsa-parts-probe dsa-compact-probe dsa-ball-probe" (cov-dsa-probe)) "\n"
+       "(import exp.crypto :as c)\n(import exp.crypto_field25519 :as f)\n(import exp.crypto_mlkem :as kem)\n"
+       "(import exp.crypto_mldsa :as dsa)\n(import exp.crypto_mldsa_ntt :as dn)\n(import exp.crypto_hpke :as hp)\n"
+       "(def- kem-fo-probe ((ct str) (ct2 str) (kbar str) (kprime str)) -> str\n"
+       "  (kem/ct-select-bytes (kem/ct-diff-mask ct ct2) kbar kprime))\n"
+       "(def xa-cli-main () !io\n"
+       "  (let ((k \"0123456789abcdef0123456789abcdef\") (n \"0123456789ab\"))\n"
+       "    (progn (print (f/ed-comb-entry 3 5)) (print (c/x25519 k k)) (print (c/chacha20-poly1305-seal k n k k))\n"
+       "           (print (c/poly1305-mac k k)) (print (c/chacha-qr-probe 1 2 3 4)) (print (hp/ghash-mul-probe 1 2 3 4 5 6 7 8))\n"
+       "           (print (kem-fo-probe k k k k)) (print (dn/make-hint 1 2 95232)) (print (dsa/dsa-reject-probe k))\n"
+       "           (print (dsa/dsa-hints-probe k)) (print (dsa/dsa-parts-probe k))\n"
+       "           (print (dsa/dsa-compact-probe (cat k k k k k k k k k k k k k k k k)))\n"
+       "           (print (dsa/dsa-ball-probe (cat k k k k k k k k k k k k k k k k k))) 0)))\n"))
+
+;; Insert the names in exports at the head of src's export list and the probe definitions before the closing
+;; parenthesis of its module form (test-only access to private kernels).
+(def- inject ((src str) (exports str) (probes str)) -> str
+  (let* ((k (string-find src "(export " 0))
+         (s1 (if (fx< k 0) src (cat (sub src 0 (fx+ k 8)) exports " " (sub src (fx+ k 8) (len src)))))
+         (e (last-close s1 (fx- (len s1) 1))))
+    (cat (sub s1 0 e) "\n" probes "\n" (sub s1 e (len s1)))))
+
+;; Index of the last ')' at or before i in s (0 when there is none).
+(def- last-close ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) 0) ((fx= (at s i) 41) i) (t (last-close s (fx- i 1)))))
+
+;; Probe keeping the extracted ChaCha20 quarter-round root compiled on every target.
+(def- cov-crypto-probe () -> str
+  (cat "  (def chacha-qr-probe ((a i64) (b i64) (c i64) (d i64)) -> i64\n"
+       "    (fxxor (chacha20-qr-word 0 a b c d) (chacha20-qr-word 3 a b c d)))\n"))
+
+;; Probe keeping the extracted GHASH multiply root compiled on every target.
+(def- cov-hpke-probe () -> str
+  (cat "  (def ghash-mul-probe ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)) -> i64\n"
+       "    (fxxor (ghash-mul-word 0 a0 a1 a2 a3 h0 h1 h2 h3) (ghash-mul-word 3 a0 a1 a2 a3 h0 h1 h2 h3)))\n"))
+
+;; ML-DSA signing probes over secret vectors built from secret bytes: the combined 4-bound reject mask, hint
+;; generation, decompose-ct high/low extraction, oblivious ExpandS compaction and SampleInBall position replay.
+(def- cov-dsa-probe () -> str
+  (cat "  (def- probe-vec ((v !i64-vec) (s str) (i i64) (n i64) (b i64)) -> !i64-vec\n"
+       "    (if (fx= i n) v (probe-vec (put v i (fx- (fxand (byte s (fxand i 31)) 127) b)) s (fx+ i 1) n b)))\n"
+       "  (def dsa-reject-probe ((s str)) -> i64\n"
+       "    (n/reject-mask (probe-vec (i64-vec-make 1280 0) s 0 1280 64) (probe-vec (i64-vec-make 1536 0) s 0 1536 64)\n"
+       "                   (probe-vec (i64-vec-make 1536 0) s 0 1536 64) (probe-vec (i64-vec-make 1536 0) s 0 1536 0)\n"
+       "                   524288 261888 196 55))\n"
+       "  (def dsa-hints-probe ((s str)) -> i64\n"
+       "    (at (hints (i64-vec-make 1536 0) (probe-vec (i64-vec-make 1536 0) s 0 1536 0)\n"
+       "               (probe-vec (i64-vec-make 1536 0) s 0 1536 64) 0 1536 261888) 7))\n"
+       "  (def dsa-parts-probe ((s str)) -> i64\n"
+       "    (fxxor (at (parts (i64-vec-make 256 0) (probe-vec (i64-vec-make 256 0) s 0 256 0) 0 256 261888 t) 3)\n"
+       "           (at (parts (i64-vec-make 256 0) (probe-vec (i64-vec-make 256 0) s 0 256 0) 0 256 261888 nil) 3)))\n"
+       "  (def dsa-compact-probe ((buf str)) -> i64 (at (small-loop (i64-vec-make 257 0) 0 buf 4) 9))\n"
+       "  (def dsa-ball-probe ((buf str)) -> i64 (at (ball-ct buf 49) 11))\n"))
+
+;; Classical / post-quantum code that must PASS both levels on both targets: the Ed25519 masked comb-table scan,
+;; the full X25519 Montgomery ladder & clamping, the ChaCha20 quarter round and full block, the Poly1305 clamp,
+;; limb update, full-block loop, freeze and finish, the GHASH GF(2^128) multiply, ML-KEM FO implicit rejection,
+;; and the ML-DSA signing kernels.
+(def- cov-pass-specs () -> (list str)
+  (list "exp.crypto_field25519/ed-comb-entry:1x" "exp.crypto_field25519/scalar-bit:0s"
+        "exp.crypto_field25519/x25519-clamp-scalar:0s" "exp.crypto_field25519/x25519-raw:0s"
+        "exp.crypto_field25519/x25519-raw:0s,1s" "exp.crypto_field25519/fp5-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
+        "exp.crypto_field25519/fp5-sqr:0x,1x,2x,3x,4x" "exp.crypto_field25519/fp5-inv:0x,1x,2x,3x,4x"
+        "exp.crypto/chacha20-qr-word:1x,2x,3x,4x" "chacha-qr-probe:0x,1x,2x,3x" "exp.crypto/chacha20-block-raw:0s"
+        "exp.crypto/poly1305-clamp-limb:0x" "exp.crypto/poly1305-mulred-limb:1x,2x,3x,4x,5x,6x,7x,8x,9x,10x,11x,12x,13x,14x"
+        "exp.crypto/poly1305-freeze-limb:1x,2x,3x,4x,5x" "exp.crypto/poly1305-finish:0s,1x,2x,3x,4x,5x"
+        "exp.crypto/poly1305-fast:0s,3x,4x,5x,6x,7x,8x,9x,10x,11x,12x,13x,14x,15x,16x"
+        "exp.crypto_hpke/ghash-mul-word:1x,2x,3x,4x,5x,6x,7x,8x" "ghash-mul-probe:0x,1x,2x,3x,4x,5x,6x,7x"
+        "kem-fo-probe:0s,1s,2s,3s" "exp.crypto_mldsa_ntt/make-hint:0x,1x" "dsa-reject-probe:0s" "dsa-hints-probe:0s"
+        "dsa-parts-probe:0s" "dsa-compact-probe:0s" "dsa-ball-probe:0s"))
+
+;; Mutation fixture: renamed copies of audited library modules, each with one deliberate leak introduced into an
+;; audited function, plus a driver reaching them.
+(def- mut-fixture ((repo str)) -> str (!fs-ro)
+  (let ((p256 (read-file (cat repo "/lib/exp/crypto_p256.aln")))
+        (aes (read-file (cat repo "/lib/exp/crypto_aes_ct.aln")))
+        (dsa (read-file (cat repo "/lib/exp/crypto_mldsa_ntt.aln"))))
+    (cat (bundle repo (list "lib/result.aln" "lib/exp/crypto_hash.aln" "lib/exp/crypto_field25519.aln"
+                            "lib/exp/crypto_scalar25519.aln" "lib/exp/crypto.aln"))
+         (mutate (mutate p256 "(module exp.crypto_p256" "(module exp.mut1_p256")
+                 "(ct-sel (ct-eq-mask m a) l (at tbl (fx+ base (fx* m 10))))" "(if (fx= m a) (at tbl (fx+ base (fx* m 10))) l)")
+         "\n"
+         (mutate (mutate p256 "(module exp.crypto_p256" "(module exp.mut2_p256")
+                 "(at tbl (fx+ base (fx* m 10)))" "(at tbl (fx+ base (fx* a 10)))")
+         "\n"
+         (mutate (mutate aes "(module exp.crypto_aes_ct" "(module exp.mut_aes_ct")
+                 "(fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk))" "(if (fx= rk 0) xt (fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk)))")
+         "\n"
+         (mutate (mutate dsa "(module exp.crypto_mldsa_ntt" "(module exp.mut_mldsa_ntt")
+                 "(w (eq-mask h (high-modulus gamma2))))"
+                 "(w (fx+ (eq-mask h (high-modulus gamma2)) (at (i64-vec-make (fx+ 1 (fxand r 7)) 0) 0))))")
+         "\n(import exp.mut1_p256 :as m1)\n(import exp.mut2_p256 :as m2)\n(import exp.mut_aes_ct :as ma)\n"
+         "(import exp.mut_mldsa_ntt :as mn)\n"
+         "(def- mut-dec ((r i64)) -> i64 (bind ((h i64) (l i64)) (mn/decompose-ct r 261888) (fxxor h l)))\n"
+         "(def xa-cli-main () !io\n"
+         "  (let ((k \"01234567890123456789012345678901\"))\n"
+         "    (progn (print (m1/p256-public-key k)) (print (m2/p256-public-key k)) (print (ma/aes128-ct-block (sub k 0 16) k))\n"
+         "           (print (mut-dec 12345)) 0)))\n")))
+
+;; Replace the first occurrence of anchor in src with new (the mutation fixture fails loudly when an anchor moved).
+(def- mutate ((src str) (anchor str) (new str)) -> str
+  (let ((k (string-find src anchor 0)))
+    (if (fx< k 0)
+      (cat src "\n(mutation-anchor-not-found \"" anchor "\")\n")
+      (cat (sub src 0 k) new (sub src (fx+ k (len anchor)) (len src))))))
+
+;; Mutants that must FAIL: a secret branch and a secret index in the P-256 comb scan, a secret branch in the AES
+;; MixColumns output plane and a secret-length allocation in ML-DSA decompose-ct.
+(def- mut-findings () -> (list (list str))
+  (list (list "exp.mut1_p256/comb-sel1:2x" "secret branch") (list "exp.mut2_p256/comb-sel1:2x" "secret index")
+        (list "exp.mut_aes_ct/mix-out:0x,1x,2x,3x" "secret branch")
+        (list "exp.mut_mldsa_ntt/decompose-ct:0x" "secret allocation length")))
 
 ;; Live audit of one bundled fixture on one target: every pass spec PASSes and every finding FAILs with its needle,
 ;; at -O1 and -O2: (pair fails count).
@@ -427,17 +579,26 @@
          (r (run-verify ivf (ct-args (append pass (map-firsts finds)) (arch-args a64-p (list "--compiler" comp "--file" path)))))
          (out (car r))
          (tg (arch-tags a64-p))
-         (f0 (if (fx= (cdr r) (if (null finds) 0 1)) nil (list (cat path " (" (car tg) "): unexpected verifier exit " (str (cdr r))))))
+         (f0 (if (fx= (cdr r) (if (null finds) 0 1)) nil (list (cat path " (" (car tg) "): unexpected verifier exit " (str (cdr r)) ": " (head-of (no-ct-lines out) 400)))))
          (f1 (fold-specs out pass (car tg) (fold-specs out pass (nth 1 tg) f0)))
          (f2 (fold-neg out finds (car tg) (fold-neg out finds (nth 1 tg) f1))))
     (cons f2 (fx+ 1 (fx* 2 (fx+ (len pass) (len finds)))))))
 
+;; The first n bytes of s.
+(def- head-of ((s str) (n i64)) -> str (if (fx> (len s) n) (sub s 0 n) s))
+
+;; Verifier output without its CT-CHECK report blocks (what remains are tool or compiler errors).
+(def- no-ct-lines ((out str)) -> str
+  (let ((k (string-find out "CT-CHECK " 0))) (if (fx< k 0) out (sub out 0 k))))
+
 ;; All live crypto audits on one target: (pair fails count).
 (def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)
-  (let ((a (check-audit ivf comp (cat dir "/ct_pq.aln") (pq-fixture repo) (pq-pass-specs) (pq-findings) a64-p))
-        (b (check-audit ivf comp (cat dir "/ct_x509.aln") (x509-fixture repo) (x509-pass-specs a64-p) (x509-findings a64-p)
-                        a64-p)))
-    (cons (append (car a) (car b)) (fx+ (cdr a) (cdr b)))))
+  (sum-groups
+    (list (check-audit ivf comp (cat dir "/ct_pq.aln") (pq-fixture repo) (pq-pass-specs) (pq-findings) a64-p)
+          (check-audit ivf comp (cat dir "/ct_x509.aln") (x509-fixture repo) (x509-pass-specs) nil a64-p)
+          (check-audit ivf comp (cat dir "/ct_cov.aln") (cov-fixture repo) (cov-pass-specs) nil a64-p)
+          (check-audit ivf comp (cat dir "/ct_mut.aln") (mut-fixture repo) nil (mut-findings) a64-p))
+    nil 0))
 
 ;; Report block of spec at optimization tag ("O1", "O2" or "dump") in the verifier output: the header line and
 ;; its indented detail lines, or "" when absent.
@@ -514,7 +675,8 @@
          (cases (list (list "leak-branch:0" "secret branch") (list "leak-table:1" "secret table lookup")
                       (list "leak-div:0" "variable-latency") (list "leak-shift:0" "secret variable shift count")
                       (list "leak-len:0" "secret capacity") (list "leak-alias:0" "secret table lookup")
-                      (list "leak-early-eq:0s,1s" "secret branch")))
+                      (list "leak-early-eq:0s,1s" "secret branch") (list "leak-arg7:7" "secret branch")
+                      (list "leak-arg9:9" "secret branch")))
          (r (run-verify ivf (ct-args (map-firsts cases) (arch-args a64-p (list "--compiler" comp "--file" path "--ct-declassify" "leak-early-eq")))))
          (out (car r))
          (tg (arch-tags a64-p))
