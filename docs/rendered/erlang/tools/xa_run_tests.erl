@@ -2736,6 +2736,8 @@ xrt_fmt_check_bench_files() ->
     [
         "bench/orbital/alien_arm.aln",
         "bench/orbital/run.aln",
+        "bench/cas_poly/alien_arm.aln",
+        "bench/cas_poly/run.aln",
         "bench/geodesy/alien_arm.aln",
         "bench/geodesy/run.aln",
         "bench/dist_copula/run.aln",
@@ -3185,6 +3187,8 @@ xrt_fmt_check_test_files() ->
         "tests/exp_cas_hostile_test.aln",
         "tests/exp_cas_oracle_test.aln",
         "tests/exp_cas_regress_test.aln",
+        "tests/exp_cas_groebner_test.aln",
+        "tests/exp_cas_groebner_edge_test.aln",
         "tests/exp_dsp_test.aln",
         "tests/exp_dsp_hostile_test.aln",
         "tests/exp_dsp_oracle_test.aln",
@@ -4379,6 +4383,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-cas-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cas"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-cas-groebner-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cas_groebner"]),
             EnvS,
             Wd,
             nil

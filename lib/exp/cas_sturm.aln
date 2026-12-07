@@ -1,0 +1,216 @@
+;;; Exact Sturm counting and rational isolation over the square-free part in Q[x].
+(module exp.cas_sturm
+  (import exp.cas_poly :as p)
+  (import exp.rational :as q)
+  (import result :as r)
+  (export Interval cas-sturm-count cas-sturm-count-all cas-sturm-isolate cas-sturm-refine)
+
+  (type Interval (pair p/Rat p/Rat))
+  (type Sample (pair i64 bool))
+
+  ;; Caches variations and exact zero flags at the two open-cell boundaries.
+  (struct Cell (lo p/Rat) (hi p/Rat) (lstat Sample) (rstat Sample) (trim-lo bool) (trim-hi bool))
+
+  ;; Propagates the first exact-algebra error, including exhausted resource limits.
+  (defmacro ok-let (bnds body)
+    (let ((go (lambda (self bs)
+                (if (null bs) body
+                  (list 'match (car (cdr (car bs)))
+                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
+                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
+      (go go bnds)))
+
+  ;; Narrows after raw limit and endpoint validation.
+  (def- (checked a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+  ;; Reads the first unchecked component only after the pair shape check.
+  (def- (raw-first a b) ((x a)) -> b (let (((v (pair b b)) (checked x))) (car v)))
+
+  ;; Reads the second unchecked component only after the pair shape check.
+  (def- (raw-rest a b) ((x a)) -> b (let (((v (pair b b)) (checked x))) (cdr v)))
+
+  ;; Appends a sign to the variation count, ignoring zero chain entries.
+  (def- change ((previous i64) (current i64)) -> i64
+    (if (and (not (fx= previous 0)) (not (fx= current 0)) (not (fx= previous current))) 1 0))
+
+  ;; Evaluates each signed primitive member exactly, without rational coefficient arithmetic.
+  (def- sample-tail ((l p/CasLimits) (seq (list p/Poly)) (x p/Rat) (prev i64) (n i64) (root bool)) -> (r/Result Sample str)
+    (if (null seq) (r/Ok (cons n root))
+      (ok-let ((s (p/cas-poly-sign-at l (car seq) x)))
+        (sample-tail l (cdr seq) x (if (fx= s 0) prev s) (fx+ n (change prev s)) root))))
+
+  ;; Includes the first polynomial's zero test in the variation sample.
+  (def- sample-checked ((l p/CasLimits) (seq (list p/Poly)) (x p/Rat)) -> (r/Result Sample str)
+    (ok-let ((s (p/cas-poly-sign-at l (car seq) x)))
+      (sample-tail l (cdr seq) x s 0 (fx= s 0))))
+
+  ;; Keeps the validated integer chain and its worst-case Horner height across all bisection points.
+  (struct Prepared (source (list p/Poly)) (rows (list (list int))) (degree i64) (height i64) (bits i64))
+
+  ;; Bit length of an already-bounded magnitude, promoting only when the proven fixnum test fails.
+  (def- length-bits ((x int) (n i64)) -> i64
+    (cond ((= x 0) n) ((fixnump x) (length-bits (fxshr x 1) (fx+ n 1)))
+          (t (length-bits (/ x 1152921504606846976) (fx+ n 60)))))
+
+  ;; Converts low-first canonical coefficients to high-first numerators. Nonconstant chain rows are integral.
+  (def- integer-row ((v (vec p/Rat)) (i i64) (acc (list int)) (m int)) -> (pair (list int) int)
+    (if (fx= i (len v)) (cons acc m)
+      (let* ((c (q/rat-num (at v i))) (a (q/iabs-int c)))
+        (integer-row v (fx+ i 1) (cons c acc) (if (> a m) a m)))))
+
+  ;; Caches each integer row, keeping the maximum coefficient magnitude without storing excess copies.
+  (def- integer-chain ((seq (list p/Poly)) (acc (list (list int))) (m int)) -> (pair (list (list int)) int)
+    (if (null seq) (cons (reverse acc) m)
+      (let ((x (integer-row (p/poly-coeffs (car seq)) 0 nil m)))
+        (integer-chain (cdr seq) (cons (car x) acc) (cdr x)))))
+
+  ;; Builds trusted workspace from the private Sturm chain, never from a caller-supplied row or bound.
+  (def- prepare ((seq (list p/Poly)) (bits i64)) -> Prepared
+    (let* ((r (integer-chain seq nil 0)) (d (p/poly-deg (car seq)))
+           (height (fx+ (length-bits (cdr r) 0) (length-bits (fx+ d 1) 0))))
+      (make-prepared seq (car r) d height bits)))
+
+  ;; Homogeneous Horner, after the point-wide height proof bounds every partial sum and product.
+  (def- horner ((xs (list int)) (n int) (d int) (qd int) (acc int)) -> int
+    (if (null xs) acc
+      (horner (cdr xs) n d (if (null (cdr xs)) qd (* qd d)) (+ (* acc n) (* (car xs) qd)))))
+
+  ;; A single exact signed evaluation, without constructing or reducing a rational value.
+  (def- row-sign ((xs (list int)) (n int) (d int)) -> i64
+    (let ((x (horner (cdr xs) n d d (car xs)))) (cond ((< x 0) -1) ((> x 0) 1) (t 0))))
+
+  ;; Uses trusted rows once the shared preflight proves enough room for all their evaluations.
+  (def- integer-sample-tail ((seq (list (list int))) (n int) (d int) (prev i64) (v i64) (root bool)) -> Sample
+    (if (null seq) (cons v root)
+      (let ((s (row-sign (car seq) n d)))
+        (integer-sample-tail (cdr seq) n d (if (fx= s 0) prev s) (fx+ v (change prev s)) root))))
+
+  ;; Validated points can use a single coefficient-height preflight for the entire chain.
+  ;; Near the ceiling, fall back to individually checked operations rather than rejecting early.
+  (def- sample ((l p/CasLimits) (c Prepared) (x p/Rat)) -> (r/Result Sample str)
+    (let* ((n (q/rat-num x)) (d (q/rat-den x)) (m (q/iabs-int n))
+           (w (length-bits (if (> m d) m d) 0))
+           (bound (fx+ (prepared-height c) (fx* w (prepared-degree c)))))
+      (if (fx<= bound (prepared-bits c))
+        (let* ((rows (prepared-rows c)) (s (row-sign (car rows) n d)))
+          (r/Ok (integer-sample-tail (cdr rows) n d s 0 (fx= s 0))))
+        (sample-checked l (prepared-source c) x))))
+
+  ;; Evaluates the signs at a formal infinity using degree parity and leading signs.
+  (def- infinite ((seq (list p/Poly)) (negative bool) (prev i64) (n i64)) -> i64
+    (if (null seq) n
+      (let* ((p0 (car seq)) (s (q/rat-sign (p/poly-lead p0)))
+             (s1 (if (and negative (fx= (fxand (p/poly-deg p0) 1) 1)) (fx- 0 s) s)))
+        (infinite (cdr seq) negative s1 (fx+ n (change prev s1))))))
+
+  ;; Counts distinct roots in (a,b]. A reversed interval is an error, a point gives zero.
+  (def (cas-sturm-count a b c d) ((l a) (pol b) (lo c) (hi d)) -> (r/Result i64 str)
+    (ok-let ((order (p/rat-cmp l lo hi)) (seq (p/cas-poly-sturm-chain l pol)) (policy (p/cas-limits-view l)))
+      (cond ((fx> order 0) (r/Err "cas: reversed Sturm interval"))
+            ((fx= order 0) (r/Ok 0))
+            (t (let ((c (prepare seq (at policy 4))))
+                 (ok-let ((a (sample (checked l) c (checked lo))) (b (sample (checked l) c (checked hi))))
+                   (r/Ok (fx- (car a) (car b)))))))))
+
+  ;; Counts all distinct real roots, with an error for the identically zero polynomial.
+  (def (cas-sturm-count-all a b) ((l a) (pol b)) -> (r/Result i64 str)
+    (ok-let ((seq (p/cas-poly-sturm-chain l pol))) (r/Ok (fx- (infinite seq t 0 0) (infinite seq nil 0 0)))))
+
+  ;; Finds the largest integer coefficient-to-leading-coefficient ratio, before adding the strict margin.
+  (def- cauchy ((cs (vec p/Rat)) (i i64) (lead int) (highest int)) -> int
+    (if (fx< i 0) highest
+      (let ((ratio (/ (q/iabs-int (q/rat-num (at cs i))) lead)))
+        (cauchy cs (fx- i 1) lead (if (> ratio highest) ratio highest)))))
+
+  ;; Exact power for a nonnegative exponent whose result was checked against the policy bit ceiling.
+  (def- fence-power ((k i64)) -> int
+    (if (fx= k 0) 1
+      (let ((h (fence-power (fxshr k 1))))
+        (if (fx= (fxand k 1) 0) (* h h) (* 2 (* h h))))))
+
+  ;; Each term divided by the leading term is < 2^-(degree-i) at the resulting power of two.
+  (def- fence-exponent ((cs (vec p/Rat)) (degree i64) (i i64) (lead-bits i64) (k i64)) -> i64
+    (if (fx< i 0) k
+      (let* ((n (q/iabs-int (q/rat-num (vec-ref cs i)))) (gap (fx- degree i))
+             (height (fx+ 1 (fx- (length-bits n 0) lead-bits)))
+             (bound (if (or (= n 0) (fx<= height 0)) 1 (fx+ 1 (fx/ (fx+ height (fx- gap 1)) gap)))))
+        (fence-exponent cs degree (fx- i 1) lead-bits (if (fx> bound k) bound k)))))
+
+  ;; If a coarse Cauchy fence risks oversized Horner values, use the sharper dyadic enclosure.
+  (def- fence-bound ((l p/CasLimits) (cs (vec p/Rat)) (cache Prepared) (lead int)) -> (r/Result p/Rat str)
+    (let* ((degree (prepared-degree cache)) (hi (cauchy cs (fx- degree 1) lead 0))
+           (estimate (fx+ (prepared-height cache) (fx* degree (fx+ 2 (length-bits hi 0))))))
+      (if (fx<= estimate (prepared-bits cache))
+        (ok-let ((ceil (p/rat-make l hi 1))) (p/rat-add l ceil (q/rat-from-int 2)))
+        (let ((k (fence-exponent cs degree (fx- degree 1) (length-bits lead 0) 1)))
+          (if (fx< k (prepared-bits cache)) (p/rat-make l (fence-power k) 1)
+            (r/Err "cas: root fence bit limit"))))))
+
+  ;; Computes a reduced rational midpoint under the same coefficient budget as the endpoints.
+  (def- midpoint ((l p/CasLimits) (a p/Rat) (b p/Rat)) -> (r/Result p/Rat str)
+    (ok-let ((s (p/rat-add l a b))) (p/rat-div l s (q/rat-from-int 2))))
+
+  ;; Counts roots strictly inside a cell; the endpoint zero is removed from (l,r].
+  (def- open-count ((a Sample) (b Sample)) -> i64
+    (fx- (fx- (car a) (car b)) (if (cdr b) 1 0)))
+
+  ;; Splits one open cell, emitting a singleton if the split point is exactly a root.
+  (def- split-cell ((c Cell) (center p/Rat) (stat Sample) (one bool) (rest (list Cell))) -> (list Cell)
+    (let* ((ls (cell-lstat c)) (rs (cell-rstat c))
+           (right (if (fx> (open-count stat rs) 0)
+                    (cons (make-cell center (cell-hi c) stat rs one (cell-trim-hi c)) rest) rest))
+           (mid (if (cdr stat) (cons (make-cell center center stat stat t t) right) right)))
+      (if (fx> (open-count ls stat) 0)
+        (cons (make-cell (cell-lo c) center ls stat (cell-trim-lo c) one) mid) mid)))
+
+  ;; Emits a one-root cell only when both fences are safe, or a singleton (-1 open-count).
+  ;; Outer fences are safe by construction; internal fences shared by two roots must move.
+  (def- isolate-cells ((l p/CasLimits) (seq Prepared) (todo (list Cell)) (left i64) (acc (list Interval))) -> (r/Result (list Interval) str)
+    (if (null todo) (r/Ok (reverse acc))
+      (let* ((c (car todo)) (cnt (open-count (cell-lstat c) (cell-rstat c)))
+             (a (cell-lo c)) (b (cell-hi c)) (rest (cdr todo)))
+        (cond ((and (cell-trim-lo c) (cell-trim-hi c) (or (fx= cnt 1) (fx= cnt -1))) (isolate-cells l seq rest left (cons (cons a b) acc)))
+              ((fx<= cnt 0) (isolate-cells l seq rest left acc))
+              ((fx= left 0) (r/Err "cas: Sturm bisection step limit"))
+              (t (ok-let ((m (midpoint l a b)) (s (sample l seq m)))
+                   (isolate-cells l seq (split-cell c m s (fx= cnt 1) rest) (fx- left 1) acc)))))))
+
+  ;; Finds disjoint closed rational isolators in ascending order. Nonzero constants have none.
+  (def (cas-sturm-isolate a b) ((l a) (pol b)) -> (r/Result (list Interval) str)
+    (ok-let ((policy (p/cas-limits-view l)) (seq (p/cas-poly-sturm-chain l pol)))
+      (if (null (cdr seq)) (r/Ok nil)
+        (ok-let ((cs (p/cas-poly-coefficients l (car seq))))
+          (let ((cache (prepare seq (at policy 4))))
+            (ok-let ((hi (fence-bound (checked l) cs cache (q/iabs-int (q/rat-num (vec-ref cs -1))))))
+              (let ((a (cons (infinite seq t 0 0) nil)) (b (cons (infinite seq nil 0 0) nil)))
+                (isolate-cells (checked l) cache (list (make-cell (q/rat-neg hi) hi a b t t)) (at policy 3) nil))))))))
+
+  ;; Refines an already verified single-root cell and detects an exact midpoint root.
+  (def- narrow ((l p/CasLimits) (seq Prepared) (lo p/Rat) (hi p/Rat) (a Sample) (b Sample) (target p/Rat) (left i64)) -> (r/Result Interval str)
+    (ok-let ((width (p/rat-sub l hi lo)))
+      (cond ((not (q/rat-lt target width)) (r/Ok (cons lo hi)))
+            ((fx= left 0) (r/Err "cas: Sturm bisection step limit"))
+            (t (ok-let ((m (midpoint l lo hi)) (s (sample l seq m)))
+                 (cond ((cdr s) (r/Ok (cons m m)))
+                       ((fx= (open-count a s) 1) (narrow l seq lo m a s target (fx- left 1)))
+                       (t (narrow l seq m hi s b target (fx- left 1)))))))))
+
+  ;; Refines a closed interval to width <= 2^-bits, but only if it contains exactly one distinct root.
+  (def (cas-sturm-refine a b c) ((l a) (pol b) (iv c) (bits int)) -> (r/Result Interval str)
+    (ok-let ((policy (p/cas-limits-view l)))
+      (cond ((not (and (fixnump bits) (fx>= bits 0) (fx< bits (at policy 4)) (fx<= bits (at policy 3))))
+             (r/Err "cas: invalid refinement precision"))
+            ((not (pairp iv)) (r/Err "cas: invalid isolating interval"))
+            (t (let ((lo (raw-first iv)) (hi (raw-rest iv)))
+                 (ok-let ((order (p/rat-cmp l lo hi)) (seq (p/cas-poly-sturm-chain l pol)))
+                   (if (fx> order 0) (r/Err "cas: reversed Sturm interval")
+                     (refine-closed (checked l) (prepare seq (at policy 4)) (checked lo) (checked hi) order bits (at policy 3)))))))))
+
+  ;; Counts with both endpoints included before returning a point or starting bisection.
+  (def- refine-closed ((l p/CasLimits) (seq Prepared) (lo p/Rat) (hi p/Rat) (order i64) (bits int) (steps i64)) -> (r/Result Interval str)
+    (ok-let ((a (sample l seq lo)) (b (if (fx= order 0) (r/Ok a) (sample l seq hi))))
+      (cond ((not (fx= (fx+ (fx- (car a) (car b)) (if (cdr a) 1 0)) 1)) (r/Err "cas: interval must contain exactly one root"))
+            ((cdr a) (r/Ok (cons lo lo))) ((cdr b) (r/Ok (cons hi hi)))
+            (t (ok-let ((half (p/rat-make l 1 2)) (target (p/rat-pow l half bits)))
+                 (narrow l seq lo hi a b target steps))))))
+)
