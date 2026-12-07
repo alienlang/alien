@@ -273,65 +273,202 @@
       "examples/alienpic/mvc/test_privacy_wh_ml.aln"
       "ALL PRIVACY+WH+ML TESTS PASSED!")))
 
-(def- run-tests ((env runner) (find str)) -> i64 (!io !fs !fs-ro !exec !try)
+;; Type alias for parallel AlienMVC sh/run-parallel jobs: #(case-meta argv env-vars cwd timeout-s).
+;; case-meta = #(label kind expect) where kind is 'ret42 | 'marker | 'neg | 'wasm.
+(type mvc-job (tuple (tuple str sym str) (list str) (? (list (pair str str))) str i64))
+;; Captured result of one parallel AlienMVC job: #(case-meta rc stdout stderr elapsed-ms).
+(type mvc-res (tuple (tuple str sym str) i64 str str i64))
+
+;; Build a timed sh/run-parallel job for one build/alien invocation.
+(def- mk-alien-job ((env runner) (label str) (kind sym) (expect str)
+                    (vars (? (list (pair str str)))) (flags (list str))) -> mvc-job
+  (vec (vec label kind expect)
+       (append (list (at env 1) "-k" "2" "180" (sh/path-join (at env 0) "build/alien") "--lib-dir" "lib") flags)
+       vars (at env 0) 185))
+
+;; Build a parallel job for a pure strict-typed native MVC suite.
+(def- mk-suite-job ((env runner) (name str) (opt str)) -> mvc-job
+  (mk-alien-job env (cat name " " opt) 'ret42 "42" nil
+    (list "--caps" "none" "--strict-types" opt "--file" (cat "tests/mvc/" name) "--run" "main")))
+
+;; Build a parallel job for an ACR MVC suite with its own isolated ALIEN_MVC_TEST_DIR.
+(def- mk-acr-job ((env runner) (dir str) (name str) (opt str) (extra-env (list (pair str str)))) -> mvc-job !fs
+  (let* ((root (sh/path-join dir (cat "acr-" opt "-" name)))
+         (_ (if (sys-mkdir root) t (error (cat "Could not create temp dir: " root))))
+         (vars (append (list (cons "ALIEN_MVC_TEST_DIR" root)
+                             (cons "ALIEN_MVC_TEST_SECRET" "fullstack-env-fixture-not-for-production"))
+                       extra-env)))
+    (mk-alien-job env (cat name " --acr " opt) 'ret42 "42" vars
+      (list "--acr" "--strict-types" opt "--file" (cat "tests/mvc/" name ".aln") "--run" "main"))))
+
+;; Build parallel negative compile-error jobs (each staged in its own file path for zero race).
+(def- mk-neg-jobs ((env runner) (dir str) (cases (list negative)) (idx i64) (acc (list mvc-job))) -> (list mvc-job) (!fs !try)
+  (if (null cases)
+    (reverse acc)
+    (let* ((x (car cases))
+           (path (stage-source (sh/path-join dir (cat "neg_" (str idx) ".aln")) (at x 1)))
+           (out (sh/path-join dir (cat "neg_" (str idx))))
+           (j (mk-alien-job env (at x 0) 'neg (at x 2) nil
+                (list "--caps" "none" "--strict-types" "--file" path "--out-elf" out))))
+      (mk-neg-jobs env dir (cdr cases) (fx+ idx 1) (cons j acc)))))
+
+;; Build parallel wasm32-web portability compile jobs.
+(def- mk-wasm-jobs ((env runner) (dir str) (libs (list str)) (acc (list mvc-job))) -> (list mvc-job)
+  (if (null libs)
+    (reverse acc)
+    (let* ((name (car libs))
+           (obj (sh/path-join dir (cat name ".wasm")))
+           (j (mk-alien-job env (cat "wasm32-web " name ".aln") 'wasm obj nil
+                (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
+                      "--file" (cat "lib/mvc/" name ".aln") "--out-obj" obj))))
+      (mk-wasm-jobs env dir (cdr libs) (cons j acc)))))
+
+;; Evaluate and report parallel AlienMVC job results in deterministic order, returning failure count.
+(def- report-par-mvc ((results (list mvc-res)) (failed i64)) -> i64 (!io !fs-ro)
+  (if (null results)
+    failed
+    (let* ((r (car results))
+           (meta (at r 0))
+           (label (at meta 0))
+           (kind (at meta 1))
+           (expect (at meta 2))
+           (rc (at r 1))
+           (out (at r 2))
+           (err (at r 3))
+           (ok (cond
+                 ((eq kind 'ret42) (and (fx= rc 0) (tk/has-output-line out "42")))
+                 ((eq kind 'marker) (and (fx= rc 0) (s/contains out expect)))
+                 ((eq kind 'neg) (and (fx> rc 0) (fx< rc 124) (s/contains (cat out err) expect)))
+                 ((eq kind 'wasm) (and (fx= rc 0) (sh/file-p expect) (fx> (sh/file-size expect) 0)))
+                 (t nil))))
+      (report-par-mvc (cdr results) (report label ok (vec rc out err) failed)))))
+
+
+;; Build an AlienPic MVC platform job with its own isolated ALIEN_MVC_TEST_DIR subdirectory.
+(def- mk-ap-job ((env runner) (dir str) (sub str) (label str) (kind sym) (expect str) (flags (list str))) -> mvc-job !fs
+  (let* ((root (sh/path-join dir sub))
+         (_ (if (sys-mkdir root) t (error (cat "Could not create temp dir: " root)))))
+    (mk-alien-job env label kind expect (list (cons "ALIEN_MVC_TEST_DIR" root)) flags)))
+
+
+;; Build a typed parallel job for tests/mvc/mvc_cli_test.aln.
+(def- mk-cli-job ((env runner)) -> mvc-job
+  (vec (vec "mvc_cli_test" 'marker "AlienMVC CLI: all checks passed")
+       (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
+             "--lib-dir" "lib" "tests/mvc/mvc_cli_test.aln")
+       nil (at env 0) 905))
+
+;; Build all parallelizable pure, negative, wasm32, universal, and ACR MVC jobs (full vs --fast).
+(def- build-mvc-par-jobs ((env runner) (dir str) (fast bool)) -> (list mvc-job) (!fs !try)
+  (let* ((pure-o2 (list
+                    (mk-suite-job env "mvc_p1a_test.aln" "-O2")
+                    (mk-suite-job env "mvc_core_test.aln" "-O2")
+                    (mk-suite-job env "mvc_w6_telemetry_pure_test.aln" "-O2")
+                    (mk-suite-job env "mvc_w6_transport_pure_test.aln" "-O2")
+                    (mk-suite-job env "mvc_w7_openapi_pure_test.aln" "-O2")
+                    (mk-suite-job env "mvc_w6_storage_pure_test.aln" "-O2")
+                    (mk-alien-job env "mvc_warehouse_os_test.aln -O2" 'ret42 "42" nil
+                      (list "-O2" "--file" "tests/mvc/mvc_warehouse_os_test.aln" "--run" "main"))
+                    (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O2")
+                    (mk-alien-job env "privacy_r63_regress_test.aln -O2" 'ret42 "42" nil
+                      (list "-O2" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
+                    (mk-alien-job env "privacy_r63_regress_test.aln -O2 GC64K" 'ret42 "42" nil
+                      (list "-O2" "--gc-size" "65536" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))))
+         (pure-o1 (if fast nil
+                    (list
+                      (mk-suite-job env "mvc_p1a_test.aln" "-O1")
+                      (mk-suite-job env "mvc_core_test.aln" "-O1")
+                      (mk-suite-job env "mvc_w6_telemetry_pure_test.aln" "-O1")
+                      (mk-suite-job env "mvc_w6_transport_pure_test.aln" "-O1")
+                      (mk-suite-job env "mvc_w7_openapi_pure_test.aln" "-O1")
+                      (mk-suite-job env "mvc_w6_storage_pure_test.aln" "-O1")
+                      (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O1")
+                      (mk-alien-job env "privacy_r63_regress_test.aln -O1" 'ret42 "42" nil
+                        (list "-O1" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
+                      (mk-alien-job env "privacy_r63_regress_test.aln -O1 GC64K" 'ret42 "42" nil
+                        (list "-O1" "--gc-size" "65536" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main")))))
+         (negs (mk-neg-jobs env dir (negative-cases) 0 nil))
+         (wasms (append (mk-wasm-jobs env dir (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi" "ext_core") nil)
+                        (list (mk-alien-job env "wasm32-web privacy/policy.aln" 'wasm (sh/path-join dir "privacy_policy.wasm") nil
+                                (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
+                                      "--file" "lib/privacy/policy.aln" "--out-obj" (sh/path-join dir "privacy_policy.wasm"))))))
+         (acr-o2 (list
+                   (mk-acr-job env dir "mvc_p2a_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_stream_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w6_telemetry_acr_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_fullstack_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_universal_test" "-O2" nil)
+                   (mk-acr-job env dir "fuzz_mvc_adversarial_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w6_transport_acr_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w6_storage_mail_acr_test" "-O2" nil)
+                   (mk-acr-job env dir "fuzz_wave6_adversarial_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_p6_perf_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w65_saas_test" "-O2" (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")))
+                   (mk-acr-job env dir "mvc_w7_openapi_acr_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w7_ext_acr_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_cache_repo_acr_test" "-O2" nil)
+                   (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w75_range_head_test" "-O2" nil)))
+         (acr-o1 (if fast nil
+                   (list
+                     (mk-acr-job env dir "mvc_fullstack_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_p6_perf_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w7_openapi_acr_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w7_ext_acr_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_cache_repo_acr_test" "-O1" nil)
+                     (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w75_range_head_test" "-O1" nil))))
+         (ap-jobs (list
+                    (mk-ap-job env dir "ap-web" "alienpic/mvc/web_app" 'marker "[PASS] alienpic/mvc/web_app"
+                      (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/web_app.aln" "--run" "main"))
+                    (mk-ap-job env dir "ap-touch" "alienpic/mvc/touch_app" 'marker "[PASS] alienpic/mvc/touch_app"
+                      (list "--strict-types" "-O2" "--file" "examples/alienpic/mvc/touch_app.aln" "--run" "main"))
+                    (mk-ap-job env dir "ap-desk" "alienpic/mvc/desktop_app" 'marker "[PASS] alienpic/mvc/desktop_app"
+                      (list "--strict-types" "-O2" "--file" "examples/alienpic/mvc/desktop_app.aln" "--run" "main"))
+                    (mk-ap-job env dir "ap-os" "alienpic/mvc/alienos_app" 'marker "[PASS] alienpic/mvc/alienos_app"
+                      (list "-O2" "--file" "examples/alienpic/mvc/alienos_app.aln" "--run" "main"))
+                    (mk-ap-job env dir "ap-univ" "alienpic/mvc/test_universal_alienpic" 'ret42 "42"
+                      (list "-O2" "--file" "examples/alienpic/mvc/test_universal_alienpic.aln" "--run" "main"))
+                    (mk-ap-job env dir "ap-priv" "alienpic/mvc/test_privacy_wh_ml" 'marker "ALL PRIVACY+WH+ML TESTS PASSED!"
+                      (list "--acr" "-O2" "--file" "examples/alienpic/mvc/test_privacy_wh_ml.aln" "--run" "main"))))
+         (cli-job (if fast nil (list (mk-cli-job env)))))
+    ;; Schedule longest suites first (cli-job + acr-o2 + acr-o1 + ap-jobs + pure + neg + wasm) to minimize tail latency.
+    (append cli-job (append acr-o2 (append acr-o1 (append ap-jobs (append pure-o2 (append pure-o1 (append negs wasms)))))))))
+
+;; Parse optional --fast, --full, --jobs N / -j N flags for run_mvc_tests.aln.
+(def- parse-mvc-flags ((args (list str)) (jobs i64) (fast bool)) -> (tuple i64 bool str)
+  (cond
+    ((null args) (vec jobs fast ""))
+    ((equal (car args) "--fast") (parse-mvc-flags (cdr args) jobs t))
+    ((equal (car args) "--full") (parse-mvc-flags (cdr args) jobs nil))
+    ((or (equal (car args) "--jobs") (equal (car args) "-j"))
+     (if (null (cdr args))
+       (vec jobs fast "missing integer for --jobs")
+       (let ((n (s/parse-uint (cadr args))))
+         (if (or (null n) (fx< n 1) (fx> n 32))
+           (vec jobs fast "invalid --jobs (expected 1..32)")
+           (parse-mvc-flags (cddr args) n fast)))))
+    (t (vec jobs fast (cat "unknown argument: " (car args))))))
+
+;; Run all AlienMVC suites with parallel sh/run-parallel dispatch and deterministic summary reporting.
+(def- run-tests ((env runner) (find str) (jobs i64) (fast bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "alien-mvc"
     (lambda ((dir str)) -> i64
-      (let* ((a (run-suite env "mvc_p1a_test.aln" "-O2" 0))
-             (b (run-suite env "mvc_p1a_test.aln" "-O1" a))
-             (c (run-suite env "mvc_core_test.aln" "-O2" b))
-             (d (run-suite env "mvc_core_test.aln" "-O1" c))
-             (d1 (run-suite env "mvc_w6_telemetry_pure_test.aln" "-O2" d))
-             (d2 (run-suite env "mvc_w6_telemetry_pure_test.aln" "-O1" d1))
-             (d3 (run-suite env "mvc_w6_transport_pure_test.aln" "-O2" d2))
-             (d4 (run-suite env "mvc_w6_transport_pure_test.aln" "-O1" d3))
-             (d5 (run-suite env "mvc_w7_openapi_pure_test.aln" "-O2" d4))
-             (d6 (run-suite env "mvc_w7_openapi_pure_test.aln" "-O1" d5))
-             (neg (negative-cases)) (wasm (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi" "ext_core"))
-             (e (run-negatives env dir neg d6))
-             (f0 (run-wasm env dir wasm e))
-             (f (let* ((obj (sh/path-join dir "privacy_policy.wasm"))
-                       (r (alien env nil (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
-                                           "--file" "lib/privacy/policy.aln" "--out-obj" obj)))
-                       (ok (and (fx= (at r 0) 0) (sh/file-p obj) (fx> (sh/file-size obj) 0))))
-                  (report "wasm32-web privacy/policy.aln" ok r f0)))
-             (g (run-smoke env dir find f))
-             (h (run-acr env dir "mvc_p2a_test" "-O2" g))
-             (i (run-acr env dir "mvc_stream_test" "-O2" h))
-             (i1 (run-acr env dir "mvc_w6_telemetry_acr_test" "-O2" i))
-             (j (run-acr env dir "mvc_fullstack_test" "-O2" i1))
-             (k (run-acr env dir "mvc_fullstack_test" "-O1" j))
-             (l (run-board env dir k))
-             (m (run-acr env dir "mvc_universal_test" "-O2" l))
-             (n (run-acr env dir "fuzz_mvc_adversarial_test" "-O2" m))
-             (n1 (run-acr env dir "mvc_w6_transport_acr_test" "-O2" n))
-             (o (run-alienpic-universal env dir n1))
-             (p (run-suite env "mvc_w6_storage_pure_test.aln" "-O2" o))
-             (q (run-suite env "mvc_w6_storage_pure_test.aln" "-O1" p))
-             (q1 (run-suite-flags env "mvc_warehouse_os_test.aln" "-O2" (list "-O2") q))
-             (r (run-suite env "mvc_w6_mail_pure_test.aln" "-O2" q1))
-             (s (run-suite env "mvc_w6_mail_pure_test.aln" "-O1" r))
-             (u (run-acr env dir "mvc_w6_storage_mail_acr_test" "-O2" s))
-             (u1 (run-acr env dir "fuzz_wave6_adversarial_test" "-O2" u))
-             (u2 (run-acr env dir "mvc_p6_perf_test" "-O2" u1))
-             (u3 (run-acr env dir "mvc_p6_perf_test" "-O1" u2))
-             (u4 (run-w65-saas env dir "-O2" u3))
-             (u5 (run-saas env dir u4))
-             (qemu (sh/find-qemu-aarch64))
-             (v (run-privacy-r63 env dir qemu u5))
-             (w2 (run-acr env dir "mvc_w7_openapi_acr_test" "-O2" v))
-             (w1 (run-acr env dir "mvc_w7_openapi_acr_test" "-O1" w2))
-             (w3 (run-acr env dir "mvc_w7_ext_acr_test" "-O2" w1))
-             (w4 (run-acr env dir "mvc_w7_ext_acr_test" "-O1" w3))
-             (w5 (run-acr env dir "mvc_cache_repo_acr_test" "-O2" w4))
-             (w6 (run-acr env dir "mvc_cache_repo_acr_test" "-O1" w5))
-             (w7 (run-w7-gc-decode env dir w6))
-             (w8 (run-acr env dir "fuzz_w7_mvc_adversarial_test" "-O2" w7))
-             (w9 (run-acr env dir "fuzz_w7_mvc_adversarial_test" "-O1" w8))
-             (w10 (run-acr env dir "mvc_w75_range_head_test" "-O2" w9))
-             (w11 (run-acr env dir "mvc_w75_range_head_test" "-O1" w10))
-             (failed (run-cli env w11))
-             (total (fx+ (fx+ 55 (if (null qemu) 0 1)) (fx+ (len neg) (len wasm)))))
-        (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
+      (let* ((start (sys-time-ns))
+             (par-jobs (build-mvc-par-jobs env dir fast))
+             (_ (print (cat "AlienMVC: running " (str (len par-jobs)) " parallel jobs + 5 serial integration suites (jobs="
+                            (str jobs) (if fast ", --fast" ", --full") ")")))
+             (f0 (report-par-mvc (sh/run-parallel jobs par-jobs) 0))
+             (f1 (run-smoke env dir find f0))
+             (f2 (run-board env dir f1))
+             (f3 (run-saas env dir f2))
+             (f4 (run-w7-gc-decode env dir f3))
+             (qemu (if fast nil (sh/find-qemu-aarch64)))
+             (failed (if fast f4 (run-suite-a64 env dir qemu "privacy_r63_regress_test.aln" f4)))
+             (serial-n (fx+ 5 (if (null qemu) 0 1)))
+             (total (fx+ (len par-jobs) serial-n))
+             (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
+        (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed (" (str ms) " ms)"))
         (if (fx= failed 0) 0 1)))))
 
 ;; Report missing tools before any test executes. All checks are required for this gate.
@@ -344,17 +481,22 @@
     (t (missing-tools (cdr tools) count))))
 
 ;; Require all compiler tools, the POSIX toolchain and a checkout-root working directory.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((root (sh/cwd))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((parsed (parse-mvc-flags (cdr (sys-argv)) 16 nil))
+         (jobs (at parsed 0))
+         (fast (at parsed 1))
+         (perr (at parsed 2))
+         (root (sh/cwd))
          (tools (list "sh" "timeout" "find" "mktemp" "rm" "stat" "mkdir" "touch" "sha256sum" "realpath" "id" "getent"
                   "cat" "grep" "sed" "awk" "sort" "chmod" "mv" "cp" "tr" "cmp" "head" "od" "env" "ln"))
          (missing (missing-tools tools 0))
          (timeout (sh/sys-which "timeout")) (find (sh/sys-which "find")))
     (cond
+      ((not (equal perr "")) (print-err (cat "Usage: run_mvc_tests.aln [--fast|--full] [--jobs N(1..32)] (" perr ")")) 2)
       ((or (null root) (not (sh/file-p (sh/path-join root "tests/mvc/run_mvc_tests.aln"))))
        (print-err "[FAIL] AlienMVC: run from the checkout root") 1)
       ((not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-compiler") (sh/exec-p "build/alien-link")
                  (sh/exec-p "build/alien-run") (sh/exec-p "build/alien-mvc")))
        (print-err "[FAIL] AlienMVC: build/alien, build/alien-compiler, build/alien-link, build/alien-run and build/alien-mvc are required") 1)
       ((or (fx> missing 0) (null timeout) (null find)) 1)
-      (t (run-tests (vec root timeout) find)))))
+      (t (run-tests (vec root timeout) find jobs fast)))))

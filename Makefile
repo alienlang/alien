@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-web test-mvc test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache test-db test-dw test-touch test-browser test-ml-cpu verify-web-core verify-db verify-dw
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache test-db test-dw test-touch test-browser test-ml-cpu verify-web-core verify-db verify-dw
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -867,16 +867,26 @@ $(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/al
 
 # Run only the lib suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
 # str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of path
+PKG_TEST_JOBS ?= 16
 test-lib: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln all
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln --jobs $(PKG_TEST_JOBS) $(PKG_TEST_ARGS) all
+
+# Fast library tier (-O2 + -O2 GC64K across PKG_TEST_JOBS workers; omits -O1 duplicates & QEMU aarch64).
+test-lib-fast: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln --fast --jobs $(PKG_TEST_JOBS) $(PKG_TEST_ARGS) all
 
 # Run AlienWeb regressions. Use WEB_TEST_ARGS='--full -j 4' to include the long fuzz and DST suites.
 test-web: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/web/run_web_tests.aln $(WEB_TEST_ARGS)
 
 # Run pure AlienMVC runtime, macro, wasm32 and incremental-compilation regressions.
+MVC_TEST_JOBS ?= 16
 test-mvc: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-mvc
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/mvc/run_mvc_tests.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/mvc/run_mvc_tests.aln --jobs $(MVC_TEST_JOBS) $(MVC_TEST_ARGS)
+
+# Fast AlienMVC tier (-O2 suites + negative/wasm/integration in parallel; omits -O1 duplicates & QEMU aarch64).
+test-mvc-fast: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-mvc
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/mvc/run_mvc_tests.aln --fast --jobs $(MVC_TEST_JOBS) $(MVC_TEST_ARGS)
 
 # Run all AlienDB test suites in parallel (override DB_TEST_JOBS=N).
 DB_TEST_JOBS ?= 16
@@ -895,9 +905,10 @@ test-touch: build/alien-compiler build/alien build/alien-run
 test-browser: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln
 
-# Run Alien-ML CPU unit & compiler regression suites (m0..m4 + m8).
+# Run Alien-ML CPU fast regression suites in parallel (m0,m1a,m1b,m2b,m3a,m3b,m4; pass ML_TEST_ARGS=--full for m2a+m8).
+ML_TEST_JOBS ?= 8
 test-ml-cpu: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln cpu
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) cpu
 
 # Run the opt-in ACR (Alien Concurrent Runtime) x86-64 test, fairness ablation, parity & scale suite.
 # Override ACR_STRICT_FLAG=--strict to also fail on optional host-tool sub-check skips (e.g. gdb, OpenSSL 3.5+).

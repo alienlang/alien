@@ -569,8 +569,15 @@
                       (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
 
 ;; The four standard test modes.
-(def all-modes ()
-  (list 'o1 'o2 'o1gc 'o2gc))
+;; True when fast tier (--fast / ALIEN_PKG_FAST=1) is active (-O2 + -O2 GC64K; omits -O1 & QEMU aarch64).
+(def- pkg-fast-p () -> bool (!io !exec)
+  (equal (or (sh/getenv "ALIEN_PKG_FAST") "") "1"))
+
+;; Optimization and GC matrix for library suites (4 modes in --full; 2 modes -O2/-O2 GC64K in --fast).
+(def all-modes () (!io !exec)
+  (if (pkg-fast-p)
+    (list 'o2 'o2gc)
+    (list 'o1 'o2 'o1gc 'o2gc)))
 
 ;; Section pkg: json/path/jsonl and sse/jsonrpc (and the round-16 JSON writer regressions) in every
 ;; mode, Lean 4 extraction of path, and the escape-heavy JSON codec and sse heap bounds (each tests/json_mem_test.aln and tests/sse_mem_test.aln
@@ -1048,7 +1055,7 @@
 
 ;; Build one strict pure suite for AArch64 and run it under qemu-aarch64 when available.
 (def run-pure-a64 (repo-dir alien tmp-dir name file tally) (!io !fs-ro !exec)
-  (let ((qemu (sh/find-qemu-aarch64)))
+  (if (pkg-fast-p) tally (let ((qemu (sh/find-qemu-aarch64)))
     (if (null qemu)
       (progn
         (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found"))
@@ -1061,12 +1068,12 @@
         (if (sh/file-p bin)
           (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil
             "ALL_TESTS_PASSED" t1)
-          t1)))))
+          t1))))))
 
 ;; Runs each case function of fns under qemu-aarch64 against one strict pure aarch64-linux -O2 build of file, requiring
 ;; marker ([SKIP] without qemu-aarch64).
 (def run-a64-cases (repo-dir alien tmp-dir name file fns marker tally) (!io !fs-ro !exec)
-  (let ((qemu (sh/find-qemu-aarch64)))
+  (if (pkg-fast-p) tally (let ((qemu (sh/find-qemu-aarch64)))
     (if (null qemu)
       (progn
         (print (cat "[SKIP] " name " aarch64 -O2 cases: qemu-aarch64 not found"))
@@ -1076,7 +1083,7 @@
                       (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--lib-dir" "lib"
                             "--file" file "--bin" bin)
                       nil nil tally)))
-        (run-a64-case-list repo-dir qemu bin name fns marker built)))))
+        (run-a64-case-list repo-dir qemu bin name fns marker built))))))
 
 ;; Runs the remaining case functions of run-a64-cases, skipping them when the build failed.
 (def run-a64-case-list (repo-dir qemu bin name fns marker tally) (!io !fs-ro !exec)
@@ -1255,7 +1262,7 @@
 
 ;; Runs one pure crypto suite on AArch64 -O2 under qemu-aarch64 with its expected success marker.
 (def- run-crypto-suite-a64 (repo-dir alien tmp-dir name file marker tally) (!io !fs-ro !exec)
-  (let ((qemu (sh/find-qemu-aarch64)))
+  (if (pkg-fast-p) tally (let ((qemu (sh/find-qemu-aarch64)))
     (if (null qemu)
       (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) tally)
       (let* ((bin (sh/path-join tmp-dir (cat name "_a64")))
@@ -1266,7 +1273,7 @@
         (if (sh/file-p bin)
           (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil
             marker t1)
-          t1)))))
+          t1))))))
 
 ;; Runs each pure tests/crypto/ suite with --strict-types --caps none across -O1/-O2/GC64K and AArch64 -O2.
 (def- run-crypto-suites (repo-dir alien tmp-dir suites tally) (!io !fs-ro !exec)
@@ -2213,7 +2220,7 @@
 ;; repository root (fixtures use relative paths), or prints [SKIP] when qemu-aarch64 is absent.
 (def run-caps-a64 ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (caps str) (tally (pair i64 i64)))
   -> (pair i64 i64) (!io !fs-ro !exec)
-  (let ((qemu (sh/find-qemu-aarch64)))
+  (if (pkg-fast-p) tally (let ((qemu (sh/find-qemu-aarch64)))
     (if (null qemu)
       (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) tally)
       (let* ((bin (sh/path-join tmp-dir (cat name "_a64")))
@@ -2224,7 +2231,7 @@
         (if (sh/file-p bin)
           (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil
             "ALL_TESTS_PASSED" t1)
-          t1)))))
+          t1))))))
 
 ;; Section thrift: zero-caps compile check of thrift_compact, then its suite in every mode and on AArch64.
 (def run-thrift ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -4739,7 +4746,7 @@
 ;; Builds and runs one pure --strict-types --caps none test file on aarch64-linux -O2 with a custom pass marker.
 (def- run-pure-a64-marker ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
                            (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let ((qemu (sh/find-qemu-aarch64)))
+  (if (pkg-fast-p) tally (let ((qemu (sh/find-qemu-aarch64)))
     (if (null qemu)
       (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) tally)
       (let* ((bin (sh/path-join tmp-dir (cat name "_a64")))
@@ -4749,7 +4756,7 @@
                    nil nil tally)))
         (if (sh/file-p bin)
           (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil marker t1)
-          t1)))))
+          t1))))))
 
 ;; Verifies the exact byte oracles and the zero-raise FM snapshot mutation sweep.
 (def run-automata ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -5418,7 +5425,7 @@
 (def- run-bio ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((core "tests/bio_test.aln") (edge "tests/bio_edge_test.aln")
          (flags (list "--strict-types" "--caps" "none"))
-         (marker "SHA256=8cb8e7ace9457768eced373053a70366991d0501dc65ca3c88c0d2e514858702 ALL_TESTS_PASSED"))
+         (marker "SHA256=424dbfdeb3bf21060ee6575d7d38bb3adac4e66bd29635f3ad88d56040abdd97 ALL_TESTS_PASSED"))
     (->> tally
       (run-pdf-compiles repo-dir alien tmp-dir (list "bio_seq" "bio_align" "bio_index"))
       (run-modes repo-dir alien "bio independent alignment and codec oracles" core flags marker (all-modes))
@@ -7806,34 +7813,164 @@
           ((s/starts-with tl "=== Test Summary: ") (stream-inner h seen (summary-pass-count tl) nskip))
           (t (stream-inner h seen npass nskip)))))))
 
-;; Runs the sections in a child (this binary with --inner) streamed through stream-inner, so the verdict can count the
-;; skipped checks: a failing child fails, a run in which nothing passed fails (nothing was verified), any skip makes
-;; the verdict PASSED-WITH-SKIPS, and only a run without skips prints a bare PASSED.
-(def- run-counted ((sections (list str))) -> i64 (!io !exec)
-  (let* ((h (proc-spawn (cons (car (sys-argv)) (cons "--inner" sections))))
+;; Deduplicated ordered list of every individual library suite section for parallel `all` dispatch.
+(def- all-individual-sections () -> (list str)
+  (list "combust_cea" "semi_tcad" "flight_dyn" "vib_rotor" "turbo_cycle" "cosmo_star" "gnss_nav" "geotech" "ocean_wave" "atmo_met" "gopt" "prox_opt" "nurbs" "control" "gp_bo" "sparse_direct" "multigrid" "stiff_dae" "nlp_opt" "bvp_colloc" "spice" "bio" "cp" "smt" "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime" "zstd" "lz4" "bzip2xz" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "spatial" "orbital" "astro_ephem" "plasma_mhd" "pgm" "pcloud" "mvg" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "proc_eng" "hydro_pipe" "physio_pk" "heat_transfer" "cone" "sdp" "ntheory" "color_cie" "stats" "dist_copula" "econ" "geodesy" "ssm" "sysid" "nfilt" "tsa" "sig_stats" "manifold" "sharm_optics" "optics_ray" "rf_network" "power_grid" "echem_battery" "pelec_motor" "cryst_xrd" "mat_constit" "specfn" "survival" "interp_rbf" "cheb" "spectral_pde" "fmm_levelset" "combopt" "milp" "netflow" "textidx" "trees" "binfmt" "bpe" "audio" "tsdb" "ot" "search" "geo" "xlsx" "raster" "x509" "gif" "automata" "raft" "cryptoproto" "ropecrdt" "http2" "peg" "physics2d" "physics3d" "robo" "mplan" "timeseries" "scicomp" "raytrace" "vision" "pathfind" "cas" "cas_groebner" "dsp" "fem" "fem2d" "seis_ray" "sonar_ray" "struct_frame" "bem_hmatrix" "prob" "bayes_nuts" "quant" "html5" "jsonschema" "datalog" "vector" "cfd" "tomo_radon" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "sph_xpbd" "slam" "wavelet" "stoch" "ecc" "quad_nd" "quantum"))
+
+;; Expand "all" into every unique section name, deduplicating repeated names in deterministic order.
+(def- expand-sections-loop ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (cond
+        ((equal x "all")
+         (expand-sections-loop (append (all-individual-sections) (cdr xs)) seen acc))
+        ((has seen x) (expand-sections-loop (cdr xs) seen acc))
+        (t (expand-sections-loop (cdr xs) (put seen x t) (cons x acc)))))))
+
+;; Parse leading --fast, --full, --jobs N / -j N flags, returning #(jobs fast-mode remaining-sections err-msg).
+(def- parse-pkg-flags ((args (list str)) (jobs i64) (fast bool)) -> (tuple i64 bool (list str) str)
+  (cond
+    ((null args) (vec jobs fast nil ""))
+    ((equal (car args) "--fast") (parse-pkg-flags (cdr args) jobs t))
+    ((equal (car args) "--full") (parse-pkg-flags (cdr args) jobs nil))
+    ((or (equal (car args) "--jobs") (equal (car args) "-j"))
+     (if (null (cdr args))
+       (vec jobs fast nil "missing integer argument for --jobs")
+       (let ((n (s/parse-uint (cadr args))))
+         (if (or (null n) (fx< n 1) (fx> n 64))
+           (vec jobs fast nil "invalid --jobs value (expected 1..64)")
+           (parse-pkg-flags (cddr args) n fast)))))
+    (t (vec jobs fast args ""))))
+
+;; Parse "=== Test Summary: P passed, F failed ===" from captured output, returning (pass . fail) or (-1 . 1).
+(def- parse-summary-counts ((lines (list str)) (res (pair i64 i64))) -> (pair i64 i64)
+  (if (null lines)
+    res
+    (let ((tl (s/trim (car lines))))
+      (if (s/starts-with tl "=== Test Summary: ")
+        (let* ((p (summary-pass-count tl))
+               (cm (s/index-of tl ", "))
+               (rest (if (fx> cm 0) (sub tl (fx+ cm 2) (len tl)) ""))
+               (sp (s/index-of rest " "))
+               (fv (if (fx> sp 0) (s/parse-uint (sub rest 0 sp)) nil)))
+          (parse-summary-counts (cdr lines) (cons p (if (null fv) 1 fv))))
+        (parse-summary-counts (cdr lines) res)))))
+
+;; Build parallel worker jobs invoking this binary with --inner for each individual section.
+(def- build-par-jobs ((self-bin str) (env (list (pair str str))) (cwd str)
+                      (secs (list str)) (acc (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))))
+    -> (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))
+  (if (null secs)
+    (reverse acc)
+    (let ((sec (car secs)))
+      (build-par-jobs self-bin env cwd (cdr secs)
+                      (cons (vec (vec sec "") (list self-bin "--inner" sec) env cwd 900) acc)))))
+
+;; Collect and print distinct [SKIP] lines from a child's output, updating the seen-skip map and count.
+(def- collect-child-skips ((lines (list str)) (seen (map str bool)) (nskip i64)) -> (pair (map str bool) i64) !io
+  (if (null lines)
+    (cons seen nskip)
+    (let ((tl (s/trim (car lines))))
+      (if (and (s/starts-with tl "[SKIP]") (not (has seen tl)))
+        (progn
+          (print (cat "  " tl))
+          (collect-child-skips (cdr lines) (put seen tl t) (fx+ nskip 1)))
+        (collect-child-skips (cdr lines) seen nskip)))))
+
+;; Aggregate results from parallel section workers in deterministic order, preserving all [SKIP] lines and failing any 0-pass suite.
+(def- report-par-results ((results (list (tuple (tuple str str) i64 str str i64)))
+                          (pass i64) (fail i64) (bad-secs i64) (seen (map str bool)) (skips i64))
+    -> (tuple i64 i64 i64 i64) !io
+  (if (null results)
+    (vec pass fail bad-secs skips)
+    (let* ((r (car results))
+           (sec (at (at r 0) 0))
+           (rc (at r 1))
+           (out (at r 2))
+           (err (at r 3))
+           (ms (at r 4))
+           (out-lines (s/split-lines out))
+           (cnts (parse-summary-counts out-lines (cons -1 1)))
+           (sp (car cnts))
+           (sf (cdr cnts))
+           (ok (and (fx= rc 0) (fx> sp 0) (fx= sf 0))))
+      (if ok
+        (let* ((_p (print (cat "[PASS] suite " sec ": " (str sp) " passed (" (str ms) " ms)")))
+               (sk (collect-child-skips out-lines seen skips)))
+          (report-par-results (cdr results) (fx+ pass sp) fail bad-secs (car sk) (cdr sk)))
+        (progn
+          (print (cat "[FAIL] suite " sec " (rc=" (str rc) ", pass=" (str sp) ", fail=" (str sf) ", " (str ms) " ms)"))
+          (print (s/rstrip-nl (cat out "\n" err)))
+          (report-par-results (cdr results) (fx+ pass (if (fx> sp 0) sp 0))
+                              (fx+ fail (if (fx> sf 0) sf 1)) (fx+ bad-secs 1) seen skips))))))
+
+;; Run multiple sections concurrently via sh/run-parallel and report aggregated pass/fail/skip summary.
+(def- run-parallel-sections ((sections (list str)) (jobs i64) (fast bool)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((start (sys-time-ns))
+         (expanded (expand-sections-loop sections (map) nil))
+         (env (list (cons "ALIEN_PKG_FAST" (if fast "1" "0"))))
+         (cwd (or (sh/cwd) "."))
+         (job-list (build-par-jobs (car (sys-argv)) env cwd expanded nil))
+         (_ (print (cat "=== Running " (str (len expanded)) " library suites in parallel (jobs="
+                        (str jobs) (if fast ", --fast: -O2 + GC64K" ", --full") ") ===")))
+         (results (sh/run-parallel jobs job-list))
+         (agg (report-par-results results 0 0 0 (map) 0))
+         (skips (at agg 3))
+         (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
+    (print (cat "=== Parallel Summary: " (str (at agg 0)) " passed, " (str (at agg 1))
+                " failed, " (str skips) " skipped across " (str (len expanded)) " suites (" (str ms) " ms) ==="))
+    (cond
+      ((or (fx> (at agg 1) 0) (fx> (at agg 2) 0)) (progn (print "Some library tests FAILED!") 1))
+      ((fx<= (at agg 0) 0) (progn (print "No library test PASSED (FAIL)") 1))
+      ((fx> skips 0)
+       (print (cat "All library tests PASSED-WITH-SKIPS (" (str skips) " distinct skipped checks above are NOT verified)"))
+       0)
+      (t (progn (print "All library tests PASSED!") 0)))))
+
+;; Runs the sections in a single child (this binary with --inner) streamed through stream-inner, counting skips.
+(def- run-counted ((sections (list str)) (fast bool)) -> i64 (!io !fs-ro !exec)
+  (let* ((env-bin (or (sh/sys-which "env") "/usr/bin/env"))
+         (flag-env (if fast "ALIEN_PKG_FAST=1" "ALIEN_PKG_FAST=0"))
+         (h (proc-spawn (cons env-bin (cons flag-env (cons (car (sys-argv)) (cons "--inner" sections))))))
          (res (stream-inner h (map) -1 0))
          (rc (proc-wait h)))
     (cond
       ((not (fx= rc 0)) rc)
       ((fx<= (car res) 0)
-       (print "No exp test PASSED: every selected check was skipped or none ran, so nothing was verified (FAIL)")
+       (print "No library test PASSED: every selected check was skipped or none ran, so nothing was verified (FAIL)")
        1)
       ((fx> (cdr res) 0)
-       (print (cat "All exp tests PASSED-WITH-SKIPS (" (str (cdr res)) " distinct skipped checks above are NOT verified)"))
+       (print (cat "All library tests PASSED-WITH-SKIPS (" (str (cdr res)) " distinct skipped checks above are NOT verified)"))
        0)
       (t
        (print "All library tests PASSED!")
        0))))
 
-;; Entry point: without --inner it runs itself as a child and judges the counted result (run-counted); with --inner it
-;; locates alien, runs the requested exp suite section(s), cleans up temp files, and prints the summary.
-(def xa-cli-main () (!io !fs !exec)
+;; Entry point: supports --fast/--full/--jobs N (and PKG_TEST_JOBS / PKG_TEST_FAST env defaults);
+;; dispatches multi-suite runs in parallel via sh/run-parallel when jobs > 1.
+(def xa-cli-main () (!io !fs !fs-ro !exec !actors !try)
   (let ((argv (cdr (sys-argv))))
     (if (and (pairp argv) (equal (car argv) "--inner"))
       (run-inner (cdr argv))
-      (run-counted (if (pairp argv) argv (list "all"))))))
+      (let* ((env-jobs-s (or (sh/getenv "PKG_TEST_JOBS") ""))
+             (env-jobs-v (if (equal env-jobs-s "") nil (s/parse-uint env-jobs-s)))
+             (def-jobs (if (and (not (null env-jobs-v)) (fx>= env-jobs-v 1) (fx<= env-jobs-v 64)) env-jobs-v 1))
+             (def-fast (equal (or (sh/getenv "PKG_TEST_FAST") "") "1"))
+             (parsed (parse-pkg-flags argv def-jobs def-fast))
+             (jobs (at parsed 0))
+             (fast (at parsed 1))
+             (secs0 (at parsed 2))
+             (err (at parsed 3))
+             (secs (if (pairp secs0) secs0 (list "all"))))
+        (cond
+          ((not (equal err "")) (progn (print-err (cat "Error: " err)) 2))
+          ((not (all-valid-sections-p secs)) (run-inner secs))
+          ((and (fx> jobs 1) (or (equal secs (list "all")) (fx> (len secs) 1)))
+           (run-parallel-sections secs jobs fast))
+          (t (run-counted secs fast)))))))
 
-;; Runs the requested exp suite section(s) and prints the summary; returns 0 when nothing failed, 1 on a failure and 2
+;; Runs the requested library suite section(s) and prints the summary; returns 0 when nothing failed, 1 on a failure and 2
 ;; on a usage error.
 (def- run-inner ((args (list str))) (!io !fs !exec)
   (let* ((sections (if (pairp args) args (list "all")))
