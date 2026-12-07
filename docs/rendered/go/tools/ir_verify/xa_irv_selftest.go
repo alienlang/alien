@@ -5176,13 +5176,16 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 								if pairp(alAt(ra64, 3)) {
 									xavPrintLines(alAt(ra64, 3))
 								}
+								cl := xclSelftest()
 								if (alAt(ra64, 0) == nil) {
 									return nil, alCat("AArch64 MIR verification failed: ", alStr(alAt(ra64, 4)))
+								} else if (alHead(cl) == nil) {
+									return nil, alCat("CT leaf auditor unit failed: ", alTail(cl))
 								} else {
 									return xavStGcdSummary(
 										alGet(rmap, "gcd"),
 										alGet(rmap, "sh"),
-										alCat("targets=5x2+6xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " a64_neg=", alStr(alAt(ra64, 1)), " ", alStr(alAt(ra64, 4))),
+										alCat("targets=5x2+6xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " a64_neg=", alStr(alAt(ra64, 1)), " ", alStr(alAt(ra64, 4)), " ct_leaf_units=", alTail(cl)),
 										alAt(renc, 1),
 									)
 								}

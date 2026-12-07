@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 57 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -266,28 +266,30 @@ function xaA64aeHash4(acc) {
 }
 
 /**
- * Copy `cnt` (1..15) bytes from `[src]` into the zeroed `[sp + 240]` block and load it into v0 (advances `src`,
- * consumes `cnt`, uses x16 and x17).
+ * Copy `cnt` (1..15) bytes from `[src]` into the zeroed `[sp + 240]` block and load it into v0. The up-counting
+ * frame index x16 = 240 + i < 240 + cnt bounds every stack store to the block (clobbers `src`, `cnt`, x16, x17).
  */
 // local
 function xaA64aePartial(acc, lbl, src, cnt) {
   const __th_1 = acc;
   const __th_2 = cons([sym("str-x"), 31n, 31n, 240n], __th_1);
   const __th_3 = cons([sym("str-x"), 31n, 31n, 248n], __th_2);
-  const __th_4 = cons([sym("add-i"), 16n, 31n, 240n], __th_3);
-  const __th_5 = cons([sym("lbl"), lbl], __th_4);
-  const __th_6 = cons([sym("ldr-b"), 17n, src, 0n], __th_5);
-  const __th_7 = cons([sym("str-b"), 17n, 16n, 0n], __th_6);
-  const __th_8 = cons([sym("add-i"), src, src, 1n], __th_7);
-  const __th_9 = cons([sym("add-i"), 16n, 16n, 1n], __th_8);
-  const __th_10 = cons([sym("sub-i"), cnt, cnt, 1n], __th_9);
-  const __th_11 = cons([sym("cbnz"), cnt, lbl], __th_10);
-  return cons([sym("ldr-q"), 0n, 31n, 240n], __th_11);
+  const __th_4 = cons([sym("movz"), 16n, 240n, 0n], __th_3);
+  const __th_5 = cons([sym("sub-i"), src, src, 240n], __th_4);
+  const __th_6 = cons([sym("add-i"), cnt, cnt, 240n], __th_5);
+  const __th_7 = cons([sym("lbl"), lbl], __th_6);
+  const __th_8 = cons([sym("ldr-rb"), 17n, src, 16n, 0n], __th_7);
+  const __th_9 = cons([sym("str-rb"), 17n, 31n, 16n, 0n], __th_8);
+  const __th_10 = cons([sym("add-i"), 16n, 16n, 1n], __th_9);
+  const __th_11 = cons([sym("cmp-r"), 16n, cnt], __th_10);
+  const __th_12 = cons([sym("bcond"), "lo", lbl], __th_11);
+  return cons([sym("ldr-q"), 0n, 31n, 240n], __th_12);
 }
 
 /**
  * GHASH `len` bytes at `[ptr]` (4-block aggregated, then 1-block, then zero-padded partial) into X; label prefix
- * `p` must be unique per call site (advances `ptr`, consumes `len`).
+ * `p` must be unique per call site. Clobbers `ptr` and `len` (the partial-block copy leaves them biased, not at
+ * the buffer end), so callers reload them before reuse.
  */
 // local
 function xaA64aeHashBuf(acc, p, ptr, len_2) {
@@ -442,7 +444,10 @@ function xaA64aeGcmCtrBulk(acc, nr, p) {
   return cons([sym("b"), (p + "_b1")], xaA64aeHash1(a4));
 }
 
-/** Emit the 1..15 byte CTR tail: keystream at `[sp + 240]`, ciphertext copy zero-padded at `[sp + 272]` for seal. */
+/**
+ * Emit the 1..15 byte CTR tail: keystream at `[sp + 240]`, ciphertext copy zero-padded at `[sp + 272]` for seal. The
+ * up-counting frame index x16 = 240 + i < 240 + x11 (x17 = x16 + 32) bounds every stack access to those blocks.
+ */
 // local
 function xaA64aeGcmCtrTail(acc, nr, p) {
   const a0 = (() => {
@@ -454,20 +459,20 @@ function xaA64aeGcmCtrTail(acc, nr, p) {
     const __th_2 = cons([sym("str-q"), 0n, 31n, 240n], __th_1);
     const __th_3 = cons([sym("str-x"), 31n, 31n, 272n], __th_2);
     const __th_4 = cons([sym("str-x"), 31n, 31n, 280n], __th_3);
-    const __th_5 = cons([sym("add-i"), 16n, 31n, 240n], __th_4);
-    const __th_6 = cons([sym("add-i"), 17n, 31n, 272n], __th_5);
-    const __th_7 = cons([sym("lbl"), (p + "_rlp")], __th_6);
-    const __th_8 = cons([sym("ldr-b"), 13n, 10n, 0n], __th_7);
-    const __th_9 = cons([sym("ldr-b"), 14n, 16n, 0n], __th_8);
-    const __th_10 = cons([sym("eor-r"), 13n, 13n, 14n], __th_9);
-    const __th_11 = cons([sym("str-b"), 13n, 12n, 0n], __th_10);
-    const __th_12 = cons([sym("str-b"), 13n, 17n, 0n], __th_11);
-    const __th_13 = cons([sym("add-i"), 10n, 10n, 1n], __th_12);
-    const __th_14 = cons([sym("add-i"), 12n, 12n, 1n], __th_13);
-    const __th_15 = cons([sym("add-i"), 16n, 16n, 1n], __th_14);
-    const __th_16 = cons([sym("add-i"), 17n, 17n, 1n], __th_15);
-    const __th_17 = cons([sym("sub-i"), 11n, 11n, 1n], __th_16);
-    const __th_18 = cons([sym("cbnz"), 11n, (p + "_rlp")], __th_17);
+    const __th_5 = cons([sym("movz"), 16n, 240n, 0n], __th_4);
+    const __th_6 = cons([sym("sub-i"), 10n, 10n, 240n], __th_5);
+    const __th_7 = cons([sym("sub-i"), 12n, 12n, 240n], __th_6);
+    const __th_8 = cons([sym("add-i"), 11n, 11n, 240n], __th_7);
+    const __th_9 = cons([sym("lbl"), (p + "_rlp")], __th_8);
+    const __th_10 = cons([sym("ldr-rb"), 13n, 10n, 16n, 0n], __th_9);
+    const __th_11 = cons([sym("ldr-rb"), 14n, 31n, 16n, 0n], __th_10);
+    const __th_12 = cons([sym("eor-r"), 13n, 13n, 14n], __th_11);
+    const __th_13 = cons([sym("str-rb"), 13n, 12n, 16n, 0n], __th_12);
+    const __th_14 = cons([sym("add-i"), 17n, 16n, 32n], __th_13);
+    const __th_15 = cons([sym("str-rb"), 13n, 31n, 17n, 0n], __th_14);
+    const __th_16 = cons([sym("add-i"), 16n, 16n, 1n], __th_15);
+    const __th_17 = cons([sym("cmp-r"), 16n, 11n], __th_16);
+    const __th_18 = cons([sym("bcond"), "lo", (p + "_rlp")], __th_17);
     const __th_19 = cons([sym("cbnz"), 9n, (p + "_ok")], __th_18);
     return cons([sym("ldr-q"), 0n, 31n, 272n], __th_19);
   })();
@@ -476,7 +481,10 @@ function xaA64aeGcmCtrTail(acc, nr, p) {
   return cons([sym("cbnz"), 9n, (p + "_ok")], __th_2);
 }
 
-/** Emit the length block, tag computation, seal store / open constant-time compare, and the common epilogue. */
+/**
+ * Emit the length block, tag computation, seal store / open constant-time compare, and the common epilogue, which
+ * restores d8..d15 and then zeroes v0..v7, v16..v31 and the key schedule / scratch frame [sp + 0, 288).
+ */
 // local
 function xaA64aeGcmFinal(acc, p) {
   const a0 = (() => {
@@ -514,9 +522,10 @@ function xaA64aeGcmFinal(acc, p) {
   const __th_20 = cons([sym("ldp-d-off"), 10n, 11n, 31n, 38n], __th_19);
   const __th_21 = cons([sym("ldp-d-off"), 12n, 13n, 31n, 40n], __th_20);
   const __th_22 = cons([sym("ldp-d-off"), 14n, 15n, 31n, 42n], __th_21);
-  const __th_23 = cons([sym("add-i"), 31n, 31n, 352n], __th_22);
-  const __th_24 = cons([sym("str-x"), 31n, 28n, 224n], __th_23);
-  return cons([sym("ret")], __th_24);
+  const __th_23 = xaA64aeWipeTail(288n, __th_22);
+  const __th_24 = cons([sym("add-i"), 31n, 31n, 352n], __th_23);
+  const __th_25 = cons([sym("str-x"), 31n, 28n, 224n], __th_24);
+  return cons([sym("ret")], __th_25);
 }
 
 /**
@@ -537,7 +546,54 @@ function xaA64aeGcmIr(lbl, nr, p) {
   return reverse(xaA64aeGcmFinal(a4, p));
 }
 
-/** Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0` at label `lbl` (uses v0, v6, v7, v16..v26 only). */
+/**
+ * Zero v0..v7 and v16..v31, then store v0 over the frame `[sp + 0, n)` (round keys and scratch blocks), so no key
+ * schedule, keystream or GHASH state survives a leaf's return.
+ */
+// local
+function xaA64aeWipeTail(n, acc) {
+  return xaA64aeWipeFrame(xaA64aeZeroVregs(acc, [
+    0n,
+    1n,
+    2n,
+    3n,
+    4n,
+    5n,
+    6n,
+    7n,
+    16n,
+    17n,
+    18n,
+    19n,
+    20n,
+    21n,
+    22n,
+    23n,
+    24n,
+    25n,
+    26n,
+    27n,
+    28n,
+    29n,
+    30n,
+    31n
+  ]), 0n, n);
+}
+
+/** Emit zero stores of v0 over `[sp + off, n)` in 16-byte steps. */
+// local
+function xaA64aeWipeFrame(acc, off, n) {
+  if ((off >= n)) {
+    return acc;
+  } else {
+    return xaA64aeWipeFrame(cons([sym("str-q"), 0n, 31n, off], acc), (off + 16n), n);
+  }
+}
+
+/**
+ * Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0` at label `lbl` (uses v0, v6, v7, v16..v26 only; the
+ * registers and the 176-byte key schedule frame are zeroed before return).
+ */
 // local
 function xaA64aeEcbIr(lbl) {
   const a0 = xaA64aeExpand((() => {
@@ -554,10 +610,11 @@ function xaA64aeEcbIr(lbl) {
       })(), 0n, 10n);
       const __th_2 = cons([sym("ldr-x"), 13n, 0n, 16n], __th_1);
       const __th_3 = cons([sym("str-q"), 0n, 13n, 0n], __th_2);
-      const __th_4 = cons([sym("add-i"), 31n, 31n, 176n], __th_3);
-      const __th_5 = cons([sym("movz"), 0n, 0n, 0n], __th_4);
-      const __th_6 = cons([sym("str-x"), 31n, 28n, 224n], __th_5);
-      return cons([sym("ret")], __th_6);
+      const __th_4 = xaA64aeWipeTail(176n, __th_3);
+      const __th_5 = cons([sym("add-i"), 31n, 31n, 176n], __th_4);
+      const __th_6 = cons([sym("movz"), 0n, 0n, 0n], __th_5);
+      const __th_7 = cons([sym("str-x"), 31n, 28n, 224n], __th_6);
+      return cons([sym("ret")], __th_7);
     })()
   );
 }

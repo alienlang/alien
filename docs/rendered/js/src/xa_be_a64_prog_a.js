@@ -3116,7 +3116,10 @@ function xaBeA64Sha256RoundsIr(g, acc) {
   }
 }
 
-/** Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`. */
+/**
+ * Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`;
+ * the state, message and scratch vector registers are zeroed before return.
+ */
 // local
 function xaBeA64TrampSha256HwIr() {
   return xaAppendFast(
@@ -3149,6 +3152,17 @@ function xaBeA64TrampSha256HwIr() {
         [sym("bcond"), "ne", ".La_sha256_blk"],
         [sym("str-q"), 0n, 0n, 0n],
         [sym("str-q"), 1n, 0n, 16n],
+        [sym("v-movi0"), 0n],
+        [sym("v-movi0"), 1n],
+        [sym("v-movi0"), 2n],
+        [sym("v-movi0"), 3n],
+        [sym("v-movi0"), 4n],
+        [sym("v-movi0"), 5n],
+        [sym("v-movi0"), 6n],
+        [sym("v-movi0"), 7n],
+        [sym("v-movi0"), 16n],
+        [sym("v-movi0"), 17n],
+        [sym("v-movi0"), 18n],
         [sym("lbl"), ".La_sha256_done"],
         [sym("ret")]
       ]
