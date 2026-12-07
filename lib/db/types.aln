@@ -4,7 +4,7 @@
 
 (module db.types
   (export
-    DbErr DbErrNotFound DbErrConflict DbErrConstraint DbErrRange DbErrCorruptWal
+    DbErr DbErrNotFound DbErrConflict DbErrPrecondFailed DbErrConstraint DbErrRange DbErrCorruptWal
     DbErrCorruptCkpt DbErrIo DbErrUncertainWrite DbErrLeaseExpired DbErrHistoryPruned
     DbErrDedupEvicted DbErrClientEvicted DbErrSeqGap DbErrMemLimit DbErrSql DbErrUnsupported
     db-err-msg
@@ -36,6 +36,7 @@
   (data DbErr
     (DbErrNotFound (msg str))
     (DbErrConflict (msg str))
+    (DbErrPrecondFailed (msg str))
     (DbErrConstraint (msg str))
     (DbErrRange (msg str))
     (DbErrCorruptWal (off i64) (msg str))
@@ -56,6 +57,7 @@
     (match e
       ((DbErrNotFound m) (cat "not-found: " m))
       ((DbErrConflict m) (cat "conflict: " m))
+      ((DbErrPrecondFailed m) (cat "precond-failed: " m))
       ((DbErrConstraint m) (cat "constraint: " m))
       ((DbErrRange m) (cat "range: " m))
       ((DbErrCorruptWal off m) (cat "corrupt-wal@" (str off) ": " m))
