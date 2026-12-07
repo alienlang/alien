@@ -1601,6 +1601,8 @@ function xavAirOpRows() {
     ["v.add", 2n, 2n, null],
     ["v.sub", 2n, 2n, null],
     ["v.mul", 2n, 2n, null],
+    ["v.min", 2n, 2n, null],
+    ["v.max", 2n, 2n, null],
     ["v.or", 2n, 2n, null],
     ["v.and", 2n, 2n, null],
     ["v.xor", 2n, 2n, null],
@@ -3284,6 +3286,8 @@ function xavAirVTypingErr(dsts, op, args, valTy) {
   if ((al_equal(op, "v.add") ||
     al_equal(op, "v.sub") ||
     al_equal(op, "v.mul") ||
+    al_equal(op, "v.min") ||
+    al_equal(op, "v.max") ||
     al_equal(op, "v.fma") ||
     al_equal(op, "v.cmpeq") ||
     al_equal(op, "v.cmpgt") ||

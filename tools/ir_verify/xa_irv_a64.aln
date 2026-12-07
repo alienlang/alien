@@ -104,10 +104,10 @@
 (def- xav-a64-v-arr-p (op arr) -> bool
   (case op
     ((v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt) (or (eq arr 's2) (eq arr 's4) (eq arr 'd2)))
-    ((v-mul v-mla)
+    ((v-mul v-mla v-smin v-smax)
      (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's2) (eq arr 's4)))
     ((v-addv v-sminv v-smaxv) (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's4)))
-    ((v-orr v-and v-eor) (or (eq arr 'b8) (eq arr 'b16)))
+    ((v-orr v-and v-eor v-bsl) (or (eq arr 'b8) (eq arr 'b16)))
     (else
      (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's2) (eq arr 's4) (eq arr 'd2)))))
 
@@ -306,7 +306,7 @@
     (brk
      (if (and (fx= n 2) (xav-a64-fx-p (nth 1 ins)) (fx= (nth 1 ins) 0))
        "" (cat fn-name "@" (str idx) ": invalid brk immediate")))
-    ((v-add v-sub v-mul v-mla v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and)
+    ((v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-bsl)
      (if (and (fx= n 5) (xav-a64-v-arr-p op (nth 1 ins))
               (xav-a64-reg31-p (nth 2 ins)) (xav-a64-reg31-p (nth 3 ins)) (xav-a64-reg31-p (nth 4 ins)))
        "" (cat fn-name "@" (str idx) ": invalid NEON 3-reg operand")))
@@ -479,8 +479,8 @@
             ldr-d ldr-s ldr-q ldur-d ldur-s ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
             fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd fmov-dx scvtf-dx
             fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fcvt-ds fcvt-sd
-            cnt-8b addv-8b v-add v-sub v-mul v-mla v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt
-            v-orr v-and v-eor v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-addv v-sminv v-smaxv
+            cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt
+            v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-addv v-sminv v-smaxv
             v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 fmov-di
             v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
        0)
@@ -524,8 +524,8 @@
             ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
             fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd fmov-xd fcvtzs-xd
             fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-xs fcvt-ds fcvt-sd
-            cnt-8b addv-8b v-add v-sub v-mul v-mla v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt
-            v-orr v-and v-eor v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-addv v-sminv v-smaxv
+            cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt
+            v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-addv v-sminv v-smaxv
             v-addp-d v-faddp-d v-dup-elt v-dup-s v-dup-d v-movi0 fmov-di
             v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s
             v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
@@ -1148,7 +1148,7 @@
               v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-rev32 v-sha256su0 v-dup-s v-dup-d v-movi0 fmov-di)
      (xav-a64-vbit (nth 1 ins)))
     ((ldp-d-off ldp-q-off) (fxor (xav-a64-vbit (nth 1 ins)) (xav-a64-vbit (nth 2 ins))))
-    ((v-add v-sub v-mul v-mla v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and
+    ((v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-bsl
             v-addv v-sminv v-smaxv v-dup-gpr v-ushr v-usra v-dup-elt)
      (xav-a64-vbit (nth 2 ins)))
     (v-eor (xav-a64-vbit (if (fx= (xav-list-len ins) 4) (nth 1 ins) (nth 2 ins))))
@@ -1173,13 +1173,13 @@
     (v-sha256su0 (fxor (xav-a64-vbit (nth 1 ins)) (xav-a64-vbit (nth 2 ins))))
     ((fmadd-d fmadd-s fmsub-d fmsub-s)
      (fxor (xav-a64-vbit (nth 2 ins)) (fxor (xav-a64-vbit (nth 3 ins)) (xav-a64-vbit (nth 4 ins)))))
-    ((v-add v-sub v-mul v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fcmeq v-fcmgt v-orr v-and)
+    ((v-add v-sub v-mul v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fcmeq v-fcmgt v-orr v-and)
      (fxor (xav-a64-vbit (nth 3 ins)) (xav-a64-vbit (nth 4 ins))))
     (v-eor
      (if (fx= (xav-list-len ins) 4)
        (fxor (xav-a64-vbit (nth 2 ins)) (xav-a64-vbit (nth 3 ins)))
        (fxor (xav-a64-vbit (nth 3 ins)) (xav-a64-vbit (nth 4 ins)))))
-    ((v-mla v-fmla)
+    ((v-mla v-fmla v-bsl)
      (fxor (xav-a64-vbit (nth 2 ins)) (fxor (xav-a64-vbit (nth 3 ins)) (xav-a64-vbit (nth 4 ins)))))
     ((v-addv v-sminv v-smaxv v-ushr v-dup-elt) (xav-a64-vbit (nth 3 ins)))
     (v-usra (fxor (xav-a64-vbit (nth 2 ins)) (xav-a64-vbit (nth 3 ins))))

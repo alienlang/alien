@@ -23,7 +23,7 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
   - `nn` / `ops` (`F`) / `AdamW`, pure functional `value-and-grad` & `grad(grad(f))` on arbitrary PyTrees, HuggingFace GPT-2 & Llama-3/Qwen + BPE + KV-cache + LoRA, strict `.safetensors` interchange, and Python views via `alien-render --lang py`.
 - **GPU Kernel Hackers**:
   - *Jump to*: [Track 2: GPU Kernel Hackers](#track-2-for-gpu-kernel-hackers), [Mixed Precision & FlashAttention-2](#mixed-precision-bf16f16-cublasgemmex-and-flashattention-2-m7a--m7b).
-  - *More GPU sections*: [Certifying Tile GPU DSL](#certifying-triton-like-tile-gpu-dsl-expmltriton--deftile), [Phase 2 GPU Stack](#phase-2-nvidia-a100-gpu-stack-372-0-spill-ptx-kernels).
+  - *More GPU sections*: [Certifying Tile GPU DSL](#certifying-triton-like-tile-gpu-dsl-expmltriton--deftile), [Phase 2 GPU Stack](#phase-2-nvidia-a100-gpu-stack-445-0-spill-ptx-kernels).
   - *Focus*: Custom SIMT kernels (`Alien-S-GPU` / `defkernel`), FlashAttention-2 & `mma.sync`/`cp.async`, certifying `deftile` DSL + `ptxas`/`nvdisasm` auto-tuner, 80 PTX modules (372 0-spill kernels via `audit_all_ptx_sass.py`), cuBLASLt, CUDA Graphs, multi-stream overlap, C++20 views (`alien-render --lang cpp`).
 - **Distributed Systems Engineers** -> [Track 3: Distributed Systems Engineers](#track-3-for-distributed-systems-engineers)
   - Effect-typed collectives (`!ml-dist`), preflight schedule agreement (`ERR_DIST_SCHEDULE_MISMATCH`), bounded fail-closed timeouts, authenticated TCP ring & `libnccl.so.2` (P2P, 1F1B, AllToAll, uneven collectives).
@@ -964,9 +964,10 @@ On CUDA, [`exp.ml.fuse_rt`](../lib/exp/ml/fuse_rt.aln) exposes `ml-compile-fast-
 
 `make ml-runtime` builds `ext/ml/build/alien-ml-rt` and `ext/ml/build/libalien_ml_rt.so` with no SDK or link-time Vulkan library (only a runtime Vulkan 1.1 loader and compute-capable device, including software ICDs like Lavapipe for explicit requests):
 
-- **Selection & fallback**: start with `--device vulkan` (`vulkan:0`), `rt-start` with `"vulkan"` in `exp.ml.runtime`, or `rtf-start` with `"vulkan"` in `exp.ml.runtime_ffi`; an unavailable backend returns `ERR_NO_VULKAN UNAVAILABLE` (`READY`/`INFO` report the selected backend).
-  - `auto` prefers CUDA, then (outside macOS, without an explicit CUDA ordinal or deterministic mode) tries integrated/discrete Vulkan GPUs before CPU; macOS `auto` skips Vulkan, and Metal remains explicit. Auto Vulkan sessions can fall back to CPU for generic GEMM on staging/dispatch failure.
-- **Accelerated ops & telemetry**: the [Vulkan adapter](../ext/ml/rt_vulkan_dispatch.h) stages active slices per synchronous dispatch, accelerating generic FP32 `GEMM` plus eight `MTL_*` verbs via `exp.ml.metal_rt` (FP32 `ADD`, `SWIGLU`, `RMSNORM`, `SOFTMAX`, `ROPE`, `GEMM`, `GEMV`, `Q8_0_GEMV`; FP16/Q4 run on host).
+- **Selection & fallback**: start with `--device vulkan` (`vulkan:0`), `rt-start` with `"vulkan"` in `exp.ml.runtime`, or `rtf-start` with `"vulkan"` in `exp.ml.runtime_ffi` (missing backend returns `ERR_NO_VULKAN UNAVAILABLE`; `READY`/`INFO` report backend).
+  - `auto` prefers CUDA, then (outside macOS, without an explicit CUDA ordinal or deterministic mode) tries integrated/discrete Vulkan GPUs before CPU; macOS `auto` skips Vulkan (`vulkan` or Metal must be explicit); automatic Vulkan can fall back to CPU on generic GEMM staging failure.
+- **Accelerated ops & SPIR-V**: the [Vulkan adapter](../ext/ml/rt_vulkan_dispatch.h) stages active slices per synchronous dispatch, accelerating generic FP32 `GEMM` and eleven `MTL_*` verbs (`ADD`, `SWIGLU`, `RMSNORM`, `SOFTMAX`, `ROPE`, `GEMM`, `GEMV`, `Q8_0_GEMV`, `Q4_G32_GEMV`, `SDPA` causal GQA, and bounds-checked `EMBED` via `exp.ml.metal_rt` wrappers; FP16/`CAST`/`COPY` run on host).
+  - All eleven SPIR-V kernels are emitted in C by [`rt_vulkan_spirv.h`](../ext/ml/rt_vulkan_spirv.h) and verified on a SPIR-V interpreter plus live ICDs by [`tests/multi_target/p10_mt_apple_android_ml_test.aln`](../tests/multi_target/p10_mt_apple_android_ml_test.aln).
   - DLPack exports reference CPU memory (not Vulkan handles) and can outlive the session; inspect `vulkan_dispatches`, `vulkan_active_handles`, and `vulkan_live_bytes` in `INFO`.
 - **Verification**: run `make test-ml-vulkan` on Linux (strict builds, no-ICD behavior, FP64 reference parity); set `ALIEN_ML_AARCH64_SYSROOT` to also cross-compile Linux AArch64 runtime objects.
 
@@ -1676,9 +1677,9 @@ Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runn
 
 ---
 
-## Phase 2 NVIDIA A100 GPU Stack (372 0-Spill PTX Kernels)
+## Phase 2 NVIDIA A100 GPU Stack (445 0-Spill PTX Kernels)
 
-The Phase 2 and Wave 3.1/4 GPU stack integrates **80 self-contained built-in CUDA PTX 7.0/7.1 modules** (372 kernel entries, audited by [`tools/scripts/audit_all_ptx_sass.py`](../tools/scripts/audit_all_ptx_sass.py) at `0` bytes spill on both `sm_80` and `sm_90`).
+The Phase 2 and Wave 3.1/4 GPU stack integrates **83 self-contained built-in and generated CUDA PTX modules/variants** (445 kernel entries, audited by [`tools/scripts/audit_all_ptx_sass.py`](../tools/scripts/audit_all_ptx_sass.py) and [`tests/ml/m10_ptx_hygiene_test.aln`](../tests/ml/m10_ptx_hygiene_test.aln) at `0` B spill and `0` B stack on `sm_80`/`sm_89`/`sm_90`).
 
 These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/exp/ml/` and GPU certification, fuzz, and stress suites under `tests/ml/`:
 
@@ -1690,19 +1691,21 @@ These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/exp/ml/` and 
 - **cuBLASLt Tensor Core Epilogues**:
   - *C11 header (`ext/ml/`)*: `rt_cublaslt.h` · *Alien (`lib/exp/ml/`)*: [`cuda_cublaslt.aln`](../lib/exp/ml/cuda_cublaslt.aln)
   - *Capabilities*: Heuristic-cached BF16/F16/F32 GEMM + bias/GELU/ReLU epilogue fusion.
-- **FlashAttention-2 Fwd/Bwd/Decode**:
-  - *C11 header*: `rt_cuda_flash_attn.h` (26 kernels) · *Alien*: [`cuda_flash_attn.aln`](../lib/exp/ml/cuda_flash_attn.aln)
-  - *Capabilities*: Built-in `sm_80`/`sm_90` causal/non-causal FlashAttention-2 with CUDA Graph slot validation.
-- **Fused Transformer Ops Pack**:
-  - *C11 header*: `rt_cuda_xform_ops.h` (23 kernels) · *Alien*: [`cuda_xform_ops.aln`](../lib/exp/ml/cuda_xform_ops.aln)
-  - *Capabilities*: Fused RMSNorm/LayerNorm, Softmax/XEnt, SwiGLU, RoPE, KV-append, DecodeAttn, Embed, AdamW.
+- **FlashAttention-2 Fwd/Bwd/Train/Decode**:
+  - *C11 header*: `rt_cuda_flash_attn.h` (37 kernels) · *Alien*: [`cuda_flash_attn.aln`](../lib/exp/ml/cuda_flash_attn.aln)
+  - *Capabilities*: Built-in `sm_80`/`sm_90` causal/non-causal FlashAttention-2 (`FLASH_ATTN_FWD`, `FLASH_ATTN_IEEE_FWD/BWD`, and BF16 `FLASH_ATTN_TRAIN_FWD/BWD` with optional token-major `bshd` layout) with CUDA Graph slot validation.
+- **Fused Transformer & Skinny-GEMM Ops**:
+  - *C11 headers*: `rt_cuda_xform_ops.h` (30 kernels), `rt_cuda_skinny_gemm.h` (5 kernels) · *Alien*: [`cuda_xform_ops.aln`](../lib/exp/ml/cuda_xform_ops.aln)
+  - *Capabilities*: Fused RMSNorm/LayerNorm, Softmax/XEnt, SwiGLU, RoPE, KV-append, DecodeAttn, Embed, AdamW, two-pass argmax, skinny-M GEMM, and `ALIEN_ML_STATIC_WEIGHTS=1` FP32 K-major prefill tuning.
 - **GPU PagedAttention & W4/W8 Quant**:
-  - *C11 headers*: `rt_cuda_paged_attn.h`, `rt_cuda_quant.h`, `rt_cuda_quant_w4_turbo.h`
-  - *Alien*: [`cuda_paged_attn.aln`](../lib/exp/ml/cuda_paged_attn.aln), [`cuda_quant.aln`](../lib/exp/ml/cuda_quant.aln), [`cuda_quant_w4_turbo.aln`](../lib/exp/ml/cuda_quant_w4_turbo.aln)
+  - *C11 headers*: `rt_cuda_paged_attn.h`, `rt_cuda_quant.h`, `rt_cuda_quant_w4_turbo.h` · *Alien*: [`cuda_paged_attn.aln`](../lib/exp/ml/cuda_paged_attn.aln), [`cuda_quant.aln`](../lib/exp/ml/cuda_quant.aln), [`cuda_quant_w4_turbo.aln`](../lib/exp/ml/cuda_quant_w4_turbo.aln)
   - *Capabilities*: Paged KV decode + W8A16/W4A16 Turbo GEMV kernels.
-- **On-GPU Sampling & Multi-Tensor Optim**:
-  - *C11 headers*: `rt_cuda_sampling.h` (15 kernels), `rt_cuda_optim.h` (6 kernels) · *Alien*: [`cuda_sampling.aln`](../lib/exp/ml/cuda_sampling.aln), [`cuda_optim.aln`](../lib/exp/ml/cuda_optim.aln)
-  - *Capabilities*: Device-resident Philox Top-K/Top-P sampling + multi-tensor AdamW/grad-clip.
+- **On-GPU Sampling & Training Span Optim**:
+  - *C11 headers*: `rt_cuda_sampling.h` (23 kernels), `rt_cuda_optim.h` (12 kernels) · *Alien*: [`cuda_sampling.aln`](../lib/exp/ml/cuda_sampling.aln), [`cuda_optim.aln`](../lib/exp/ml/cuda_optim.aln)
+  - *Capabilities*: Device-resident Philox Top-K/Top-P sampling, multi-tensor AdamW/grad-clip, and flat-layout training spans (`OPTIM_TRAIN_SPANS_*`, `OPTIM_TRAIN_SPAN_SUMSQ/ADAMW`, `OPTIM_TRAIN_EMBED_BWD/SUMSQ`, `OPTIM_TRAIN_SPLITK_REDUCE`).
+- **Fused Vision Transformer (`ViT-B/16`)**:
+  - *C11 header*: `rt_cuda_vit_fused.h` (30 kernels) · *Test*: [`tests/ml/m14_vit_parity_test.aln`](../tests/ml/m14_vit_parity_test.aln)
+  - *Capabilities*: Graph-capturable `VIT_PREPARE`, `VIT_PATCHIFY`, `VIT_LN`/`VIT_LN_BWD`, `VIT_ATTN_FWD`/`VIT_ATTN_BWD`, `VIT_COLSUM`, `VIT_EMBED_BWD`, `VIT_TRANSPOSE`, `VIT_ADAMW`, and shape-tuned `VIT_GEMM` ([wire spec](EXP-ML.md#52-complete-frozen-v1-wire-protocol-ascii-line-control--private-blob-data-plane)).
 - **CUDA Fusion, Memory Planning & Checkpointing**:
   - *C11 headers*: `rt_cuda_graph.h`, `rt_cuda_streams.h`, `rt_cuda_kernels.h` (S15 HBM2e)
   - *Alien*: [`cuda_fuse_lower.aln`](../lib/exp/ml/cuda_fuse_lower.aln), [`cuda_mem_plan.aln`](../lib/exp/ml/cuda_mem_plan.aln), [`cuda_checkpoint.aln`](../lib/exp/ml/cuda_checkpoint.aln), [`cuda_streams.aln`](../lib/exp/ml/cuda_streams.aln)
@@ -1825,6 +1828,7 @@ Calling `(rt/rt-info sess)` queries the daemon's `INFO` RPC. It returns `(ok . f
 Useful runtime environment knobs:
 - `ALIEN_ML_DEVICE_ID=<n>`: pin the daemon to CUDA device `<n>` (automatically set per rank by `train_ddp_minigpt.aln`).
 - `ALIEN_ML_NO_CUBLAS=1`: force fallback from `cuBLAS` to Alien-S-GPU PTX GEMM kernels for A/B numerical comparison.
+- `ALIEN_ML_STATIC_WEIGHTS=1`: opt-in inference mode declaring that FP32 `[N, K]` `B` weights passed to packed `XFORM_GEMM` (`M > 8`) are never mutated in place after first use, enabling per-slot-generation K-major transposed copies (`wt[K, N]`) for NN cuBLASLt prefill tuning.
 - `ALIEN_ML_ALLOW_MOCK=1`: test-only gate permitting `ALIEN_ML_CUDA_LIB` / `ALIEN_ML_CUBLAS_LIB` / `ALIEN_ML_NCCL_LIB` overrides (logged loudly to `stderr`).
 
 ---
@@ -1856,17 +1860,23 @@ Verification runner behavior ([`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_t
   - Set `ALIEN_ML_PTXAS` or put `ptxas` on `PATH` to check `sm_80`/`sm_90` assembly and spills (the Triton auto-tuner requires an absolute path with every parent directory owned by root or the current user and not group/world-writable).
   - Without `ptxas`, assembly is skipped while SIMT, PTX interpreter, and C11 checks still run. Assembly is not GPU execution; use the [live GPU runbook](#turnkey-nvidia-gpu-runbook-sm_80) for silicon testing.
 
-### M14 Regression Suite (`GAP-1..6`)
+### M14 Regression Suite (`GAP-1..6`, ViT, OSS Parity, Safety & Quantized Decode)
 
-Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests.aln all`) to execute all 7 regression suites covering the `GAP-1..6` campaign (GPU-only suites report `[SKIP]` cleanly on CPU-only hosts):
+Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests.aln all`) to execute the M14 regression suites (GPU-only suites report `[SKIP]` cleanly on CPU-only hosts; `./tests/ml/run_ml_tests.aln cuda` and `./tests/ml/run_ml_tests.aln multigpu` enforce physical single-GPU and multi-GPU execution):
 
 - `m14_gap1_quant_mma_test`: W8A16/W4A16 tensor-core MMA GEMM and batched W4T GEMV.
 - `m14_gap2_prefill_bshd_cublaslt_test`: Native-BSHD `FLASH_ATTN_FWD` and bounded cached cuBLASLt dispatch (`GAP-2` / `GAP-2b`).
 - `m14_gap3_decode_gemv_fused_test`: Fused `ROPE_PAGED_KV_WRITE`, 128-bit BF16 GEMV, and fused residual RMSNorm + SwiGLU.
 - `m14_gap4_cpu_bf16_prefill_test`: CPU BF16/quantized weight-pack prefill and decode paths (`GAP-4` / `GAP-4b`).
-- `m14_gap5_a100_train_parity_test`: A100 training numerical parity probes.
+- `m14_gap5_a100_train_parity_test`: A100 training numerical parity probes (`FLASH_ATTN_TRAIN_FWD/BWD` BHSD/BSHD, `OPTIM_TRAIN_*` spans & row-sparse embeddings).
 - `m14_gap6_multigpu_dlpack_test`: Multi-GPU P2P/SHM collectives and zero-copy DLPack CPU offload.
 - `m14_r62_wpack_release_test`: `CPU_WPACK` registry release on session teardown and fork.
+- `m14_vit_parity_test`: ViT-B/16 `VIT_*` fused kernel pack parity and scorecard integrity gate.
+- `m14_oss_frameworks_parity_test`: Open-source GPU framework scorecard integrity and `rt_cuda_skinny_gemm.h` / `ALIEN_ML_STATIC_WEIGHTS=1` live CUDA parity.
+- `m14_oss_cpu_frameworks_parity_test`: Cross-framework CPU ML parity (`GEMM_EPI` packed BF16 + optional ONNX Runtime / JAX / `llama.cpp`).
+- `m14_w34_safety_safetensors_test`: PathGuard jail, safetensors loader hardening, and Wave 3 libFuzzer smoke suite.
+- `m14_w5_tbe_vec4_test`: CUDA RecSys `TBE_FWD` / `TBE_BWD_ADAGRAD` `D=64` vec4 parity and graph replay suite.
+- `m14_qdecode_ggml_test`, `m14_qdecode_hardening_test`, `m14_qdecode_isa_subset_test`: GGUF `Q8_0` / `Q4_0` block-quantized decode kernels, hostile-input hardening, and ISA-subset builds.
 
 ## Module Map & Further Reading
 

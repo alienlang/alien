@@ -565,7 +565,7 @@ fun view(s: State): Any? {
   - **4xA100-40GB multi-GPU:** Sweeps TP2/TP4 Llama-3 8B (**1.05x-3.70x**, 10/10 wins), matches 16-layer DP4 FSDP (1.005x), accelerates small BF16 AllReduce (1.15x-8.59x; 11/18 cells) and DLPack CPU offload (1.07x-4.02x).
   - **Pre-training status ([`results_a100_train.json`](bench/ml/results_a100_train.json)):** `gpt-f32` is a parity-verified win (`1.007x` PyTorch 2.17, `1.057x` JAX 0.12.1); 7 BF16 cells still show `parity_failed` on strict 5-step checks (timing-only `1.07x-1.28x`).
 - **CPU & quantized serving:** Wins **140/144 (97.2%)** Genoa Llama-3 cells vs PyTorch (100% sweeps in `BF16`, `Q8_VNNI`, `Q4_G32`, `B=4`), beats PyTorch on 9/9 core ops (`1.57x-2.64x`), `llama.cpp` on GGUF decode, and FAISS on [CPU ANN](docs/ML-ANN.md).
-- **Pure models to PTX, Metal & Vulkan:** `nn`, higher-order `autograd`, GPT-2/Llama-3/Qwen, LoRA/QLoRA, `.safetensors`, DDP/FSDP/TP4, Metal/Vulkan backends, and `deftile` GPU kernels (80 PTX modules / 372 zero-spill kernels on `sm_80`/`sm_90`).
+- **Pure models to PTX, Metal & Vulkan:** `nn`, higher-order `autograd`, GPT-2/Llama-3/Qwen, LoRA/QLoRA, `.safetensors`, DDP/FSDP/TP4, Metal/Vulkan backends, and `deftile` GPU kernels (83 PTX modules / 445 zero-spill kernels on `sm_80`/`sm_90`).
 - **Machine-checked GPU safety:** **352 proofs** (209 extracted + 143 hand-modeled, zero `sorry`), static SIMT barrier/bank-conflict checks, and `:donate` ownership ([Verification](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates)).
 
 **Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)**

@@ -47,15 +47,15 @@
     (if (fx<= n 0) acc (iota (fx- n 1) (cons (fx- n 1) acc))))
 
   ;; Concatenates the generated forms for every strip, in strip order.
-  (def- each-strip ((n i64) (f (fn (i64) (list any)))) -> (list any)
+  (def- (each-strip !e) ((n i64) (f (fn (i64) (list any) !e))) -> (list any) !e
     (strips-from (iota n nil) f))
 
   ;; Appends f's forms for each listed strip index, preserving order.
-  (def- strips-from ((ks (list i64)) (f (fn (i64) (list any)))) -> (list any)
+  (def- (strips-from !e) ((ks (list i64)) (f (fn (i64) (list any) !e))) -> (list any) !e
     (if (null ks) nil (append (funcall f (car ks)) (strips-from (cdr ks) f))))
 
   ;; Maps a form generator over a list (one generated form per element).
-  (def- forms ((xs (list any)) (f (fn (any) any))) -> (list any)
+  (def- (forms !e) ((xs (list any)) (f (fn (any) any !e))) -> (list any) !e
     (if (null xs) nil (cons (funcall f (car xs)) (forms (cdr xs) f))))
 
   ;; Builds a balanced, fixed-order sum of n consecutive shared values red[at + lo ..] (at may be an
@@ -103,13 +103,13 @@
                           `(,(nm "j" k) i64 (+ base ,(nm "c" k)))))))
 
   ;; One block of m in-range strips at column c (raw loads first, then their statements); advances c.
-  (def- strip-block ((l i64) (m i64) (load-fn (fn (i64) (list any))) (stmts-fn (fn (i64) (list any)))) -> (list any)
+  (def- (strip-block !e) ((l i64) (m i64) (load-fn (fn (i64) (list any) !e)) (stmts-fn (fn (i64) (list any) !e))) -> (list any) !e
     (list `(let* ,(append (strip-binds l m) (each-strip m load-fn))
              ,@(each-strip m stmts-fn))
           `(set! c (+ c ,(fx* l m)))))
 
   ;; Remainder blocks of m, m/2, ..., 1 strips (each taken at most once, in column order).
-  (def- strip-tail ((l i64) (m i64) (load-fn (fn (i64) (list any))) (stmts-fn (fn (i64) (list any)))) -> (list any)
+  (def- (strip-tail !e) ((l i64) (m i64) (load-fn (fn (i64) (list any) !e)) (stmts-fn (fn (i64) (list any) !e))) -> (list any) !e
     (if (fx< m 1) nil
       (cons `(if (< (+ c ,(fx* l (fx- m 1))) wv) (progn ,@(strip-block l m load-fn stmts-fn)))
             (strip-tail l (fx/ m 2) load-fn stmts-fn))))
@@ -118,7 +118,7 @@
   ;; increasing order, n strips per iteration (then n/2, ..., 1-strip tails) so up to n independent
   ;; loads are in flight. wv is 0 for a group past the block's last row. load-fn binds the raw loads
   ;; of strip k (column c_k, element j_k).
-  (def- strided ((l i64) (n i64) (load-fn (fn (i64) (list any))) (stmts-fn (fn (i64) (list any)))) -> any
+  (def- (strided !e) ((l i64) (n i64) (load-fn (fn (i64) (list any) !e)) (stmts-fn (fn (i64) (list any) !e))) -> any !e
     `(let ((c i64 li))
        (while (< (+ c ,(fx* l (fx- n 1))) wv)
          ,@(strip-block l n load-fn stmts-fn))
@@ -280,17 +280,15 @@
     `((red f64 ,(fx* 40 (ln-warp-red-slots))) (tile f64 65)))
 
   ;; Raw loads of x, w (and b) for strip k.
-  (def- fwd-loads ((biased bool)) -> (fn (i64) (list any))
-    (lambda (k)
-      (append (x-load k)
-              (list `(,(nm "w" k) f32 (at w ,(nm "c" k))))
-              (if biased (list `(,(nm "b" k) f32 (at b ,(nm "c" k)))) nil))))
+  (def- fwd-loads ((biased bool) (k i64)) -> (list any)
+    (append (x-load k)
+            (list `(,(nm "w" k) f32 (at w ,(nm "c" k))))
+            (if biased (list `(,(nm "b" k) f32 (at b ,(nm "c" k)))) nil)))
 
   ;; Writes y = ((x - mu) * inv-sigma) * w (+ b), the pure reference's operation order, rounded once.
-  (def- fwd-store ((biased bool)) -> (fn (i64) (list any))
-    (lambda (k)
-      (let ((weighted `(* (* (- ,(xw k) mu) inv-sigma) (cast f64 ,(nm "w" k)))))
-        (list `(put! y ,(nm "j" k) (cast f32 ,(if biased `(+ ,weighted (cast f64 ,(nm "b" k))) weighted)))))))
+  (def- fwd-store ((biased bool) (k i64)) -> (list any)
+    (let ((weighted `(* (* (- ,(xw k) mu) inv-sigma) (cast f64 ,(nm "w" k)))))
+      (list `(put! y ,(nm "j" k) (cast f32 ,(if biased `(+ ,weighted (cast f64 ,(nm "b" k))) weighted))))))
 
   ;; Synthesizes the warp-parallel forward kernel; the fused launch passes (cols eps rows rpb lanes)
   ;; and a grid of ceil(rows / rpb) one-warp blocks. lanes (8 or 32) selects a body specialized for it.
@@ -303,8 +301,8 @@
          (let* ((lane i64 (cast i64 (tid-x))) (lane32 i32 (tid-x))
                 (width i64 (cast i64 cols)) (d f64 (cast f64 cols)))
            (if (= lanes 8)
-             ,(fwd-frame 8 (list (strided 8 (ln-warp-unroll) (fwd-loads biased) (fwd-store biased))))
-             ,(fwd-frame 32 (list (strided 32 (ln-warp-unroll) (fwd-loads biased) (fwd-store biased)))))))))
+             ,(fwd-frame 8 (list (strided 8 (ln-warp-unroll) (lambda (k) (fwd-loads biased k)) (lambda (k) (fwd-store biased k)))))
+             ,(fwd-frame 32 (list (strided 32 (ln-warp-unroll) (lambda (k) (fwd-loads biased k)) (lambda (k) (fwd-store biased k))))))))))
 
   ;; Loads one dX tile element into the prefetch registers when its column exists.
   (def- dx-prefetch () -> any
@@ -408,20 +406,23 @@
   ;; then the guarded statements consume them (a column past D, possible only if the caller's grid
   ;; over-provisions, is never touched). load-fn lists (var type expr) loads of strip k, whose item
   ;; index is r_k; count and base are block-uniform.
-  (def- phase-strided ((u i64) (base any) (count any) (load-fn (fn (i64) (list any)))
-                       (stmts-fn (fn (i64) (list any)))) -> any
-    (let ((ok (lambda (k) `(and (and (< ph np) (< c d)) (< (+ r (+ ph (* ,k np))) ,count)))))
-      `(let ((r i64 0))
-         (while (< r ,count)
-           (let* ,(append (each-strip u (lambda (k) (list `(,(nm "r" k) i64 (+ ,base (+ r (+ ph (* ,k np))))))))
-                          (each-strip u (lambda (k) (load-decls (funcall load-fn k)))))
-             ,@(each-strip u (lambda (k) (list `(if ,(funcall ok k) (progn ,@(load-sets (funcall load-fn k)))))))
-             (sync-threads)
-             ,@(each-strip u (lambda (k) (list `(if ,(funcall ok k) (progn ,@(funcall stmts-fn k)))))))
-           (set! r (+ r (* ,u np)))))))
+  (def- (phase-strided !e) ((u i64) (base any) (count any) (load-fn (fn (i64) (list any) !e))
+                       (stmts-fn (fn (i64) (list any) !e))) -> any !e
+    `(let ((r i64 0))
+       (while (< r ,count)
+         (let* ,(append (each-strip u (lambda (k) (list `(,(nm "r" k) i64 (+ ,base (+ r (+ ph (* ,k np))))))))
+                        (each-strip u (lambda (k) (load-decls (funcall load-fn k)))))
+           ,@(each-strip u (lambda (k) (list `(if ,(phase-ok count k) (progn ,@(load-sets (funcall load-fn k)))))))
+           (sync-threads)
+           ,@(each-strip u (lambda (k) (list `(if ,(phase-ok count k) (progn ,@(funcall stmts-fn k)))))))
+         (set! r (+ r (* ,u np))))))
+
+  ;; Guard of strip k in phase-strided: the thread has a phase and column, and item r + ph + k*np < count.
+  (def- phase-ok ((count any) (k i64)) -> any
+    `(and (and (< ph np) (< c d)) (< (+ r (+ ph (* ,k np))) ,count)))
 
   ;; Publishes each thread's folded strips, then threads of phase 0 fold the phases in order and write.
-  (def- phase-fold ((biased bool) (write-fn (fn (any) (list any)))) -> (list any)
+  (def- (phase-fold !e) ((biased bool) (write-fn (fn (any) (list any) !e))) -> (list any) !e
     (append
       (list '(shared-put! pg tid32 ga))
       (if biased (list '(shared-put! pb tid32 ba)) nil)
@@ -448,12 +449,11 @@
             `(,(nm "is" k) f64 (at stats (+ (* ,r 2) 1))))))
 
   ;; Accumulates dy * xhat (and dy) of row r_k, rows in increasing order within a phase.
-  (def- affine-stmts ((biased bool)) -> (fn (i64) (list any))
-    (lambda (k)
-      (list `(let ((v f64 (cast f64 ,(nm "dy" k)))
-                   (h f64 (* (- (cast f64 ,(nm "xv" k)) ,(nm "mu" k)) ,(nm "is" k))))
-               (set! ga (+ ga (* v h)))
-               ,@(if biased '((set! ba (+ ba v))) nil)))))
+  (def- affine-stmts ((biased bool) (k i64)) -> (list any)
+    (list `(let ((v f64 (cast f64 ,(nm "dy" k)))
+                 (h f64 (* (- (cast f64 ,(nm "xv" k)) ,(nm "mu" k)) ,(nm "is" k))))
+             (set! ga (+ ga (* v h)))
+             ,@(if biased '((set! ba (+ ba v))) nil))))
 
   ;; Per-tile partial sums: phase ph of a block covers rows start + ph, start + ph + np, ... of its tile.
   (def ln-warp-affine-partial-ast ((biased bool)) -> any
@@ -467,7 +467,7 @@
                           (start i64 (* tile (cast i64 tile-rows)))
                           (end i64 (max start (min (+ start (cast i64 tile-rows)) (cast i64 rows))))
                           (ga f64 0.0) (ba f64 0.0)))
-           ,(phase-strided u 'start '(- end start) affine-loads (affine-stmts biased))
+           ,(phase-strided u 'start '(- end start) affine-loads (lambda (k) (affine-stmts biased k)))
            ,@(phase-fold biased
                (lambda (_)
                  (list `(let ((i i64 (+ (* tile ,(if biased '(* d 2) 'd)) c)))
@@ -475,17 +475,15 @@
                           ,@(if biased '((put! partials (+ i d) b)) nil)))))))))
 
   ;; Raw loads of tile r_k's partial dW (and dB) for this thread's column.
-  (def- fold-loads ((biased bool)) -> (fn (i64) (list any))
-    (lambda (k)
-      (let ((i `(+ (* ,(nm "r" k) stride) c)))
-        (cons `(,(nm "v" k) f64 (at partials ,i))
-              (if biased (list `(,(nm "h" k) f64 (at partials (+ ,i d)))) nil)))))
+  (def- fold-loads ((biased bool) (k i64)) -> (list any)
+    (let ((i `(+ (* ,(nm "r" k) stride) c)))
+      (cons `(,(nm "v" k) f64 (at partials ,i))
+            (if biased (list `(,(nm "h" k) f64 (at partials (+ ,i d)))) nil))))
 
   ;; Adds tile r_k's partials, tiles in increasing order within a phase.
-  (def- fold-stmts ((biased bool)) -> (fn (i64) (list any))
-    (lambda (k)
-      (cons `(set! ga (+ ga ,(nm "v" k)))
-            (if biased (list `(set! ba (+ ba ,(nm "h" k)))) nil))))
+  (def- fold-stmts ((biased bool) (k i64)) -> (list any)
+    (cons `(set! ga (+ ga ,(nm "v" k)))
+          (if biased (list `(set! ba (+ ba ,(nm "h" k)))) nil)))
 
   ;; Folds the tile partials (phase ph sums tiles ph, ph + np, ...) and rounds once into [dX|dW|dB].
   (def ln-warp-affine-final-ast ((biased bool)) -> any
@@ -497,7 +495,7 @@
                         `((md i64 (* (cast i64 rows) d))
                           (stride i64 ,(if biased '(* d 2) 'd))
                           (ga f64 0.0) (ba f64 0.0)))
-           ,(phase-strided u 0 '(cast i64 tiles) (fold-loads biased) (fold-stmts biased))
+           ,(phase-strided u 0 '(cast i64 tiles) (lambda (k) (fold-loads biased k)) (lambda (k) (fold-stmts biased k)))
            ,@(phase-fold biased
                (lambda (_)
                  (cons '(put! out (+ md c) (cast f32 g))
