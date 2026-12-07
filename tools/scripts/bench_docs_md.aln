@@ -177,16 +177,16 @@
       (cond
         ((and (not (null all-wins)) (null some-wins))
          (cat "- **Fast Compilation & Native Speed**: " comp-part
-              "; beats " (join-comma-and all-wins) " on [Mini-Alien runtime](#1-language)."))
+              "; beats " (join-comma-and all-wins) " on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)."))
         ((not (null all-wins))
          (cat "- **Fast Compilation & Native Speed**: " comp-part
-              "; beats " (join-comma-and all-wins) " across [Mini-Alien runtime](#1-language)."))
+              "; beats " (join-comma-and all-wins) " across [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)."))
         ((not (null some-wins))
          (cat "- **Fast Compilation & Native Speed**: " comp-part
-              "; beats " (join-comma-and some-wins) " on [Mini-Alien runtime](#1-language)."))
+              "; beats " (join-comma-and some-wins) " on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)."))
         (t
          (cat "- **Fast Compilation & Native Speed**: " comp-part
-              ", with an `-O2` tier for [Mini-Alien runtime](#1-language).")))))
+              ", with an `-O2` tier for [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison).")))))
 
   ;; Collects positive integer metric values for all non-Alien languages in a list.
   (def- collect-other-code-ints (results langs primary fallback acc)

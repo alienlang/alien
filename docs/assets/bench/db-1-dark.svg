@@ -2,7 +2,7 @@
   <title>AlienDB: 500k PK Lookup (ms)</title>
   <desc>AlienDB vs 6 databases on 500k primary-key lookups.</desc>
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
-  <rect x="2.0" y="2.0" width="382.0" height="428.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="2.0" y="2.0" width="382.0" height="429.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">AlienDB: 500k PK Lookup (ms)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Linear · Lower is better</text>
   <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">DuckDB as text (gap too large)</text>
