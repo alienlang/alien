@@ -159,11 +159,26 @@
     (if (null q) out
       (let* ((v (car q)) (w (corner-w v)) (x (ratio (corner-x v) w e)) (y (ratio (corner-y v) w e)))
         (vertices (f64-vec-set (f64-vec-set out i x) (fx+ i 1) y) (cdr q) e (fx+ i 2)))))
+  ;; Exact orientation of three packed polygon vertices, for a sign the binary64 filter left uncertain.
+  (def- turn-exact ((c f64-vec) (i i64) (a i64) (b i64)) -> int
+    (p/orient-sign (vx c i) (vy c i) (vx c a) (vy c a) (vx c b) (vy c b)))
+  ;; Exact orientation of an edge of a packed polygon against a query point.
+  (def- side-exact ((c f64-vec) (i i64) (j i64) (x f64) (y f64)) -> int
+    (p/orient-sign (vx c i) (vy c i) (vx c j) (vy c j) x y))
+  ;; Magnitude for the inline filter as max(x, -x), which the optimizer emits without a branch. It differs
+  ;; from a sign test only in the sign of a zero, which the filter bound's 1e-300 slack absorbs.
+  (defmacro magf (x) `(let* ((v# ,x) (n# (f64- 0.0 v#))) (if (f64> v# n#) v# n#)))
+  ;; Sign of p/orient-sign for (ax ay) (bx by) (cx cy): its binary64 filter runs inline with the same bound and
+  ;; the exact form (an expression over ids) is evaluated only when the filter is uncertain.
+  (defmacro orient (ax ay bx by cx cy exact)
+    `(let* ((cx# ,cx) (cy# ,cy) (l# (f64* (f64- ,ax cx#) (f64- ,by cy#))) (r# (f64* (f64- ,ay cy#) (f64- ,bx cx#)))
+            (d# (f64- l# r#)) (e# (f64+ (f64* 3.330669073875472e-16 (f64+ (magf l#) (magf r#))) 1.0e-300)))
+       (cond ((f64> d# e#) 1) ((f64< d# (f64- 0.0 e#)) -1) (t ,exact))))
   ;; Check the ordinary emission path without sorting; only a collapsed rounded corner needs the hull fallback.
   (def- strict-ring? ((c f64-vec) (i i64) (n i64)) -> bool
     (if (fx= i n) t
       (let ((a (fxmod (fx+ i 1) n)) (b (fxmod (fx+ i 2) n)))
-        (if (> (p/orient-sign (vx c i) (vy c i) (vx c a) (vy c a) (vx c b) (vy c b)) 0)
+        (if (> (orient (vx c i) (vy c i) (vx c a) (vy c a) (vx c b) (vy c b) (turn-exact c i a b)) 0)
           (strict-ring? c (fx+ i 1) n) nil))))
   ;; An exactly clipped polygon can acquire a redundant vertex when projected to binary64.
   (def- output-polygon ((q (list Corner)) (e i64)) -> f64-vec
@@ -173,7 +188,7 @@
   (def- contains-site? ((pg f64-vec) (x f64) (y f64) (i i64) (n i64)) -> bool
     (if (fx= i n) t
       (let ((j (fxmod (fx+ i 1) n)))
-        (if (>= (p/orient-sign (vx pg i) (vy pg i) (vx pg j) (vy pg j) x y) 0)
+        (if (>= (orient (vx pg i) (vy pg i) (vx pg j) (vy pg j) x y (side-exact pg i j x y)) 0)
           (contains-site? pg x y (fx+ i 1) n) nil))))
 
   ;; Name a normalized site-centered coordinate pair and its running polygon moments.

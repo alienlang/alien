@@ -77,12 +77,45 @@
   ;; Base lane of a triangle containing this half-edge.
   (defmacro base (e) `(fx- ,e (fxmod ,e 3)))
 
-  ;; Exact CCW test at validated local vertex identifiers.
-  (def- turn ((c f64-vec) (a i64) (b i64) (q i64)) -> int
+  ;; Exact CCW sign at validated local vertex identifiers.
+  (def- turn-exact ((c f64-vec) (a i64) (b i64) (q i64)) -> int
     (p/orient-sign (px c a) (py c a) (px c b) (py c b) (px c q) (py c q)))
-  ;; Exact local empty-circumcircle test at validated vertex identifiers.
-  (def- circle ((c f64-vec) (a i64) (b i64) (v i64) (q i64)) -> int
+  ;; Exact local empty-circumcircle sign at validated vertex identifiers.
+  (def- circle-exact ((c f64-vec) (a i64) (b i64) (v i64) (q i64)) -> int
     (p/incircle-sign (px c a) (py c a) (px c b) (py c b) (px c v) (py c v) (px c q) (py c q)))
+  ;; Magnitude for the inline filters as max(x, -x), which the optimizer emits without a branch. It differs
+  ;; from a sign test only in the sign of a zero, which no filter comparison can observe.
+  (defmacro magf (x) `(let* ((v# ,x) (n# (f64- 0.0 v#))) (if (f64> v# n#) v# n#)))
+  ;; Exact CCW test at validated local vertex identifiers: p/orient-sign's binary64 filter runs inline with
+  ;; the same bound, and only an uncertain sign takes the exact predicate.
+  (defmacro turn (c a b q)
+    `(let* ((c# ,c) (a# ,a) (b# ,b) (q# ,q) (cx# (px c# q#)) (cy# (py c# q#))
+            (l# (f64* (f64- (px c# a#) cx#) (f64- (py c# b#) cy#)))
+            (r# (f64* (f64- (py c# a#) cy#) (f64- (px c# b#) cx#))) (d# (f64- l# r#))
+            (e# (f64+ (f64* 3.330669073875472e-16 (f64+ (magf l#) (magf r#))) 1.0e-300)))
+       (cond ((f64> d# e#) 1) ((f64< d# (f64- 0.0 e#)) -1) (t (turn-exact c# a# b# q#)))))
+  ;; One coordinate difference p/incircle-sign keeps on its binary64 filter: zero or far from both limits.
+  (defmacro safe-lane? (x) `(let ((a# (magf ,x))) (or (f64= a# 0.0) (and (f64> a# 1.0e-70) (f64< a# 1.0e70)))))
+  ;; Shewchuk's incircle filter of p/incircle-sign on the translated lanes: 1 or -1, or 2 when uncertain.
+  (defmacro circle-filter (ax ay bx by cx cy)
+    `(let* ((al# (f64+ (f64* ,ax ,ax) (f64* ,ay ,ay))) (bl# (f64+ (f64* ,bx ,bx) (f64* ,by ,by)))
+            (cl# (f64+ (f64* ,cx ,cx) (f64* ,cy ,cy)))
+            (bc# (f64* ,bx ,cy)) (cb# (f64* ,cx ,by)) (ca# (f64* ,cx ,ay)) (ac# (f64* ,ax ,cy))
+            (ab# (f64* ,ax ,by)) (ba# (f64* ,bx ,ay))
+            (det# (f64+ (f64+ (f64* al# (f64- bc# cb#)) (f64* bl# (f64- ca# ac#))) (f64* cl# (f64- ab# ba#))))
+            (perm# (f64+ (f64+ (f64* al# (f64+ (magf bc#) (magf cb#))) (f64* bl# (f64+ (magf ca#) (magf ac#))))
+                         (f64* cl# (f64+ (magf ab#) (magf ba#)))))
+            (e# (f64* 1.110223024625158e-15 perm#)))
+       (cond ((f64> det# e#) 1) ((f64< det# (f64- 0.0 e#)) -1) (t 2))))
+  ;; Exact local empty-circumcircle test at validated vertex identifiers: the filter of p/incircle-sign
+  ;; runs inline, and only an uncertain or extreme case takes the exact predicate.
+  (defmacro circle (c a b v q)
+    `(let* ((c# ,c) (a# ,a) (b# ,b) (v# ,v) (q# ,q) (dx# (px c# q#)) (dy# (py c# q#))
+            (u0# (f64- (px c# a#) dx#)) (u1# (f64- (py c# a#) dy#)) (w0# (f64- (px c# b#) dx#))
+            (w1# (f64- (py c# b#) dy#)) (z0# (f64- (px c# v#) dx#)) (z1# (f64- (py c# v#) dy#))
+            (s# (if (and (safe-lane? u0#) (safe-lane? u1#) (safe-lane? w0#) (safe-lane? w1#) (safe-lane? z0#) (safe-lane? z1#))
+                  (circle-filter u0# u1# w0# w1# z0# z1#) 2)))
+       (if (fx= s# 2) (circle-exact c# a# b# v# q#) s#)))
   ;; Duplicate coordinates include the two signed zeros.
   (def- same? ((c f64-vec) (a i64) (b i64)) -> bool
     (and (f64= (px c a) (px c b)) (f64= (py c a) (py c b))))
@@ -158,16 +191,17 @@
     (if (fx= i (len h)) out
       (hull-next (put out (at h i) (at h (fxmod (fx+ i 1) (len h)))) h (fx+ i 1))))
   ;; Prove a vertex id is in the buffer before doing geometry or following a twin.
-  (def- local-id? ((u int) (n i64)) -> bool (and (fixnump u) (fx>= u 0) (fx< u n)))
+  (defmacro local-id? (u n) `(let ((u# ,u)) (and (fixnump u#) (fx>= u# 0) (fx< u# ,n))))
   ;; Reader-sourced packed lanes must pass a fixnum check before a comparison.
-  (def- lane= ((xs i32-vec) (i i64) (expected i64)) -> bool
-    (let ((v (at xs i))) (and (fixnump v) (fx= v expected))))
+  (defmacro lane= (xs i expected)
+    `(let ((v# (at ,xs ,i))) (and (fixnump v#) (fx= v# ,expected))))
   ;; Validate one twin or a boundary against the independent weak convex hull.
-  (def- twin? ((f i32-vec) (h i32-vec) (b i32-vec) (e i64) (u i64) (v i64) (twin int)) -> bool
-    (and (fixnump twin)
-         (if (fx= twin -1) (or (fx= (len b) 0) (lane= b u v))
-           (and (local-id? twin (len h)) (lane= h twin e)
-                (lane= f twin v) (lane= f (next twin) u) (not (fx= (base e) (base twin)))))))
+  (defmacro twin? (f h b e u v twin)
+    `(let ((t# ,twin) (e# ,e))
+       (and (fixnump t#)
+            (if (fx= t# -1) (or (fx= (len ,b) 0) (lane= ,b ,u ,v))
+              (and (local-id? t# (len ,h)) (lane= ,h t# e#)
+                   (lane= ,f t# ,v) (lane= ,f (next t#) ,u) (not (fx= (base e#) (base t#))))))))
   ;; Require nonzero CCW faces, reversed twins, matching locks and locally empty circles.
   (def- edge-ok? ((c f64-vec) (f i32-vec) (h i32-vec) (b i32-vec) (l u8-vec) (e i64)) -> bool
     (let* ((u (at f e)) (v (at f (next e))) (w (at f (prev e))) (j (at h e)) (n (np c)) (lock (at l e)))
@@ -179,17 +213,17 @@
                     (or (fx> e j) (fx= lock 1)
                         (let ((q (at f (prev j)))) (and (local-id? q n) (<= (circle c u v w q) 0)))))))))
   ;; Check all incidences, marking each used vertex and counting exposed edges.
-  (def- certify-edges ((d Delaunay) (b i32-vec) (e i64) (seen !u8-vec) (nseen i64) (nb i64)) -> bool
-    (let ((f (delaunay-triangles d)))
-      (cond
-        ((fx= e (len f))
-         (and (fx= nseen (len seen)) (fx= nb (len (delaunay-hull d)))))
-        ((not (edge-ok? (delaunay-points d) f (delaunay-halfedges d) b (delaunay-constrained d) e))
-         nil)
-        (t
-         (let* ((v (at f e)) (k (if (fx= (at seen v) 0) (fx+ nseen 1) nseen))
-                (m (if (fx= (at (delaunay-halfedges d) e) -1) (fx+ nb 1) nb)))
-           (certify-edges d b (fx+ e 1) (put seen v 1) k m))))))
+  ;; The mesh fields are unpacked once by the caller and stay in registers across the scan.
+  (def- certify-edges ((c f64-vec) (f i32-vec) (h i32-vec) (l u8-vec) (hull i64) (b i32-vec) (e i64)
+                       (seen !u8-vec) (nseen i64) (nb i64)) -> bool
+    (cond
+      ((fx= e (len f))
+       (and (fx= nseen (len seen)) (fx= nb hull)))
+      ((not (edge-ok? c f h b l e)) nil)
+      (t
+       (let* ((v (at f e)) (k (if (fx= (at seen v) 0) (fx+ nseen 1) nseen))
+              (m (if (fx= (at h e) -1) (fx+ nb 1) nb)))
+         (certify-edges c f h l hull b (fx+ e 1) (put seen v 1) k m)))))
   ;; Directed boundary edges must each occur once; the winding number then proves coverage.
   (def- boundary-once? ((f i32-vec) (h i32-vec) (e i64) (seen !u8-vec)) -> bool
     (cond ((fx= e (len h)) t)
@@ -203,7 +237,8 @@
            (nf (face-count (delaunay-points d) wanted)))
       (and (fx> nf 0) (fx<= nf (narrow (delaunaylimits-max-triangles l))) (fx= e (fx* 3 nf))
            (fx= (len h) e) (fx= (len (delaunay-constrained d)) e) (equal (delaunay-hull d) wanted)
-           (certify-edges d (hull-next (i32-vec-make n -1) wanted 0) 0 (u8-vec-make n 0) 0 0)
+           (certify-edges (delaunay-points d) f h (delaunay-constrained d) (len (delaunay-hull d))
+                          (hull-next (i32-vec-make n -1) wanted 0) 0 (u8-vec-make n 0) 0 0)
            (boundary-once? f h 0 (u8-vec-make n 0)))))
   ;; A full certificate requires every coordinate to be a distinct vertex of the mesh.
   (def- distinct? ((c f64-vec) (ids i32-vec) (i i64)) -> bool

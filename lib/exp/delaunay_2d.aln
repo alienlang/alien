@@ -44,14 +44,30 @@
       ((r/Ok _) (if (strict-locks? (verified-mesh mesh) 0) (r/Ok t)
                   (r/Err "delaunay: locked edge violates empty circle")))))
 
-  ;; A negative sign identifies a separating side; there is no tolerance for inclusion.
-  (def- right? ((c f64-vec) (u i64) (v i64) (x f64) (y f64)) -> bool
+  ;; Magnitude for the inline orientation filter as max(x, -x), which the optimizer emits without a branch.
+  ;; It differs from a sign test only in the sign of a zero, which the filter bound's 1e-300 slack absorbs.
+  (defmacro absf (x) `(let* ((v# ,x) (n# (f64- 0.0 v#))) (if (f64> v# n#) v# n#)))
+
+  ;; Exact sign for a query the binary64 filter could not separate from edge uv.
+  (def- right-exact? ((c f64-vec) (u i64) (v i64) (x f64) (y f64)) -> bool
     (< (p/orient-sign (px c u) (py c u) (px c v) (py c v) x y) 0))
+
+  ;; A negative sign identifies a separating side; there is no tolerance for inclusion. The binary64 filter
+  ;; of p/orient-sign runs inline with the same bound, and only an uncertain sign takes the exact predicate.
+  (defmacro right? (c u v x y)
+    `(let* ((u# ,u) (v# ,v) (ax# (px ,c u#)) (ay# (py ,c u#)) (bx# (px ,c v#)) (by# (py ,c v#))
+            (l# (f64* (f64- ax# ,x) (f64- by# ,y))) (r# (f64* (f64- ay# ,y) (f64- bx# ,x))) (d# (f64- l# r#))
+            (b# (f64+ (f64* 3.330669073875472e-16 (f64+ (absf l#) (absf r#))) 1.0e-300)))
+       (cond ((f64> d# b#) nil) ((f64< d# (f64- 0.0 b#)) t) (t (right-exact? ,c u# v# ,x ,y)))))
+
+  ;; The first separating edge of face e, or -1 if the query lies in the closed triangle.
+  (defmacro side-of (c f e x y)
+    `(let* ((e# ,e) (j# (fx+ e# 1)) (k# (fx+ e# 2)) (a# (at ,f e#)) (b# (at ,f j#)) (q# (at ,f k#)))
+       (cond ((right? ,c a# b# ,x ,y) e#) ((right? ,c b# q# ,x ,y) j#) ((right? ,c q# a# ,x ,y) k#) (t -1))))
 
   ;; Return the first separating edge, or -1 if the query lies in the closed triangle.
   (def- side ((c f64-vec) (f i32-vec) (e i64) (x f64) (y f64)) -> i64
-    (let* ((j (fx+ e 1)) (k (fx+ e 2)) (a (at f e)) (b (at f j)) (q (at f k)))
-      (cond ((right? c a b x y) e) ((right? c b q x y) j) ((right? c q a x y) k) (t -1))))
+    (side-of c f e x y))
 
   ;; Pack a face id and remaining query allowance without allocating a pair per visit.
   (def- done ((id i64) (fuel i64)) -> i64 (fx+ (fxshl fuel 24) (fx+ id 2)))
@@ -68,7 +84,7 @@
   (def- walk ((c f64-vec) (f i32-vec) (h i32-vec) (full bool) (id i64) (x f64) (y f64) (fuel i64) (steps i64)) -> i64
     (cond ((fx= fuel 0) 0)
           ((fx= steps 0) (scan c f 0 x y fuel))
-          (t (let ((edge (side c f (fx* 3 id) x y)) (left (fx- fuel 1)))
+          (t (let ((edge (side-of c f (fx* 3 id) x y)) (left (fx- fuel 1)))
                (if (fx< edge 0) (done id left)
                  (let ((j (at h edge)))
                    (cond ((fx>= j 0) (walk c f h full (fx/ j 3) x y left (fx- steps 1)))

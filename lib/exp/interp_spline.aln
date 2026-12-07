@@ -55,9 +55,8 @@
   ;; Largest knot count: 4 * (n - 1) coefficient lanes must fit the runtime vector cap.
   (def interp-max-knots () -> i64 8388609)
 
-  ;; Returns t iff x is neither NaN nor an infinity.
-  (def- finite-p ((x f64)) -> bool
-    (f64= (f64- x x) 0.0))
+  ;; Returns t iff x is neither NaN nor an infinity; inlined at every call site.
+  (defmacro finite-p (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
 
   ;; Fast finite certificate for a packed array, with a fallback if the reduction overflows.
   (def- vec-finite? ((v f64-vec)) -> bool
@@ -187,12 +186,18 @@
            (t (bsearch x hint (fx- n 2) v))))
         (t (bsearch x 0 (fx- n 2) v)))))
 
+  ;; Horner value of interval i's cubic at offset s.
+  (defmacro cubic-at (c i s)
+    `(let* ((k# (fx* 4 ,i)) (s# ,s))
+       (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64-vec-ref ,c k#) s#) (f64-vec-ref ,c (fx+ k# 1))) s#)
+                         (f64-vec-ref ,c (fx+ k# 2))) s#) (f64-vec-ref ,c (fx+ k# 3)))))
+
   ;; Evaluates derivative `order` (0..3; 0 for higher) of interval i's cubic at offset s.
   (def- poly-at ((c f64-vec) (i i64) (s f64) (order i64)) -> f64
     (let* ((k (fx* 4 i))
-           (c0 (f64-vec-ref c k)) (c1 (f64-vec-ref c (fx+ k 1))) (c2 (f64-vec-ref c (fx+ k 2))) (c3 (f64-vec-ref c (fx+ k 3))))
+           (c0 (f64-vec-ref c k)) (c1 (f64-vec-ref c (fx+ k 1))) (c2 (f64-vec-ref c (fx+ k 2))))
       (cond
-        ((fx= order 0) (f64+ (f64* (f64+ (f64* (f64+ (f64* c0 s) c1) s) c2) s) c3))
+        ((fx= order 0) (cubic-at c i s))
         ((fx= order 1) (f64+ (f64* (f64+ (f64* (f64* 3.0 c0) s) (f64* 2.0 c1)) s) c2))
         ((fx= order 2) (f64+ (f64* (f64* 6.0 c0) s) (f64* 2.0 c1)))
         ((fx= order 3) (f64* 6.0 c0))
@@ -217,12 +222,16 @@
     (if (eq mode 'periodic) (car (period-split x v)) v))
 
   ;; Rounds an in-domain PCHIP value into its exact sample interval, never past either endpoint.
+  (defmacro pchip-clip (x c y i q base)
+    `(let* ((i# ,i) (q# ,q) (base# ,base) (j# (fx+ i# 1)) (last# (f64-vec-ref ,x j#)) (v# (cubic-at ,c i# (f64- q# base#))))
+       (if (or (f64< q# base#) (f64> q# last#) (not (finite-p v#))) v#
+         (let* ((a# (f64-vec-ref ,y i#)) (b# (f64-vec-ref ,y j#)) (up# (f64< a# b#))
+                (lo# (if up# a# b#)) (hi# (if up# b# a#)))
+           (cond ((f64= q# base#) a#) ((f64= q# last#) b#) ((f64< v# lo#) lo#) ((f64> v# hi#) hi#) (t v#))))))
+
+  ;; Rounds an in-domain PCHIP value into its exact sample interval, never past either endpoint.
   (def- pchip-value ((x f64-vec) (c f64-vec) (y f64-vec) (i i64) (q f64) (base f64)) -> f64
-    (let* ((j (fx+ i 1)) (last (f64-vec-ref x j)) (v (poly-at c i (f64- q base) 0)))
-      (if (or (f64< q base) (f64> q last) (not (finite-p v))) v
-        (let* ((a (f64-vec-ref y i)) (b (f64-vec-ref y j)) (up (f64< a b))
-               (lo (if up a b)) (hi (if up b a)))
-          (cond ((f64= q base) a) ((f64= q last) b) ((f64< v lo) lo) ((f64> v hi) hi) (t v))))))
+    (pchip-clip x c y i q base))
 
   ;; Keeps derivatives analytic while clipping only final in-domain PCHIP value roundoff.
   (def- interval-value ((x f64-vec) (c f64-vec) (y f64-vec) (mode sym) (q f64) (i i64) (order i64)) -> f64
@@ -253,11 +262,31 @@
           (eval-loop x c y mode xs (f64-vec-set out i (interval-value x c y mode q j order))
                      (fx+ i 1) order j)))))
 
+  ;; Value-only batch for an aperiodic spline: a query inside the hinted interval [x[h], x[h+1]) takes that
+  ;; interval directly (exactly the first answer spline-find would give), any other query asks spline-find.
+  (def- eval-values ((x f64-vec) (c f64-vec) (y f64-vec) (pchip bool) (ext bool) (xs f64-vec) (out !f64-vec)
+                     (i i64) (hint i64)) -> f64-vec
+    (if (fx= i (f64-vec-len xs)) out
+      (let* ((v (f64-vec-ref xs i))
+             (j (if (and (not (f64< v (f64-vec-ref x hint))) (f64< v (f64-vec-ref x (fx+ hint 1)))) hint
+                  (spline-find x v hint ext))))
+        (if (fx< j 0)
+          (eval-values x c y pchip ext xs (f64-vec-set out i (f64/ 0.0 0.0)) (fx+ i 1) hint)
+          (let* ((base (f64-vec-ref x j))
+                 (r (if pchip (pchip-clip x c y j v base) (cubic-at c j (f64- v base)))))
+            (eval-values x c y pchip ext xs (f64-vec-set out i r) (fx+ i 1) j))))))
+
+  ;; Chooses the value-only loop for aperiodic splines; derivatives and periodic wrapping use eval-loop.
+  (def- eval-batch ((x f64-vec) (c f64-vec) (y f64-vec) (mode sym) (xs f64-vec) (out !f64-vec) (order i64)) -> f64-vec
+    (if (and (fx= order 0) (not (eq mode 'periodic)))
+      (eval-values x c y (eq mode 'pchip) (extrapolates? mode) xs out 0 0)
+      (eval-loop x c y mode xs out 0 order 0)))
+
   ;; Validates the spline once for a contiguous batch and rejects a nonfinite result atomically.
   (def (interp-spline-batch a) ((sp a) (xs f64-vec) (order int)) -> (res/Result f64-vec str)
     (if (and (fixnump order) (fx>= order 0) (spline-valid? sp)
              (fx<= (f64-vec-len xs) (interp-lane-cap (slot sp 4))))
-      (let* ((n (f64-vec-len xs)) (out (eval-loop (slot sp 1) (slot sp 2) (slot sp 5) (slot sp 3) xs (f64-vec-make n 0.0) 0 (fx+ order 0) 0)))
+      (let* ((n (f64-vec-len xs)) (out (eval-batch (slot sp 1) (slot sp 2) (slot sp 5) (slot sp 3) xs (f64-vec-make n 0.0) (fx+ order 0))))
         (if (vec-finite? out) (res/Ok out) (res/Err "interp: query outside domain or overflow")))
       (res/Err "interp: invalid spline, batch size or derivative order")))
 
