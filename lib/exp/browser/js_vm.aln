@@ -840,16 +840,18 @@
              (other other)))))
       (other other)))
 
-  ;; Skip balanced `{ ... }` block (for untaken if/while/catch branches).
+  ;; Skip balanced `{ ... }` block (for untaken if/while/for/catch branches). Only punctuation tokens nest: a string
+  ;; literal such as "{" or "}" must not end the skip early (running untaken code) or swallow the rest of the script.
   (def- skip-block ((toks (vec JTok)) (pos i64) (depth i64)) -> i64
-    (let ((v (jtok-val (tok-at toks pos))))
+    (let* ((tk (tok-at toks pos))
+           (v (if (equal (jtok-kind tk) "punc") (jtok-val tk) "")))
       (cond
-        ((equal (jtok-kind (tok-at toks pos)) "eof") pos)
+        ((equal (jtok-kind tk) "eof") pos)
         ((equal v "{") (skip-block toks (+ pos 1) (+ depth 1)))
         ((equal v "}") (if (= depth 1) (+ pos 1) (skip-block toks (+ pos 1) (- depth 1))))
         (t (skip-block toks (+ pos 1) depth)))))
 
-  ;; Execute a single statement (let/const/var, assign, if, while, throw, try/catch/finally, expr).
+  ;; Execute a single statement (let/const/var, assign, if, while, for, throw, try/catch/finally, expr).
   ;; Note: StepFatal (fuel/heap/depth/SecurityError) ALWAYS propagates directly out of try/catch/finally!
   (def- exec-stmt ((toks (vec JTok)) (pos i64) (r0 JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (if (> depth 128)
@@ -887,6 +889,10 @@
                (if (not (equal (jtok-val (tok-at toks (+ pos 1))) "("))
                  (StepFatal "SyntaxError: while expects '('")
                  (exec-while toks (+ pos 2) r lims (+ depth 1))))
+              ((and (equal vl "for") (equal (jtok-kind tk) "id"))
+               (if (not (equal (jtok-val (tok-at toks (+ pos 1))) "("))
+                 (StepFatal "SyntaxError: for expects '('")
+                 (exec-for toks (+ pos 2) r lims (+ depth 1))))
               ((equal vl "if")
                (if (not (equal (jtok-val (tok-at toks (+ pos 1))) "("))
                  (StepFatal "SyntaxError: if expects '('")
@@ -968,6 +974,73 @@
                (other other))
              (StepOk v after-all r1)))))))
 
+  ;; Positions `(semi1 semi2 rparen)` of a for-loop header scanned from just after `(`: its two `;` and closing `)` at
+  ;; bracket depth 0 (punctuation tokens only), or `(-1 -1 -1)` when the header is malformed or unterminated.
+  (def- for-header-scan ((toks (vec JTok)) (i i64) (d i64) (s1 i64) (s2 i64)) -> (vec i64)
+    (let* ((tk (tok-at toks i))
+           (v (if (equal (jtok-kind tk) "punc") (jtok-val tk) "")))
+      (cond
+        ((equal (jtok-kind tk) "eof") (vec -1 -1 -1))
+        ((or (equal v "(") (equal v "[") (equal v "{")) (for-header-scan toks (+ i 1) (+ d 1) s1 s2))
+        ((and (equal v ")") (= d 0)) (if (and (>= s1 0) (>= s2 0)) (vec s1 s2 i) (vec -1 -1 -1)))
+        ((or (equal v ")") (equal v "]") (equal v "}"))
+         (if (= d 0) (vec -1 -1 -1) (for-header-scan toks (+ i 1) (- d 1) s1 s2)))
+        ((and (equal v ";") (= d 0))
+         (cond ((< s1 0) (for-header-scan toks (+ i 1) d i s2))
+               ((< s2 0) (for-header-scan toks (+ i 1) d s1 i))
+               (t (vec -1 -1 -1))))
+        (t (for-header-scan toks (+ i 1) d s1 s2)))))
+
+  ;; True when tokens [pos, end) are empty or one plain `ID = expr` assignment head (for-loop init and step forms);
+  ;; `var?` also admits a `var ID = expr` init. `let`/`const` heads are refused: their per-iteration block scoping
+  ;; is not modelled by js_vm's flat variables (the JBC fast path refuses them too).
+  (def- for-clause-ok? ((toks (vec JTok)) (pos i64) (end i64) (var? bool)) -> bool
+    (let ((tk (tok-at toks pos)))
+      (or (= pos end)
+          (and (equal (jtok-kind tk) "id") (not (equal (jtok-val tk) "let")) (not (equal (jtok-val tk) "const"))
+               (not (equal (jtok-val tk) "var")) (equal (jtok-val (tok-at toks (+ pos 1))) "="))
+          (and var? (equal (jtok-kind tk) "id") (equal (jtok-val tk) "var")))))
+
+  ;; Execute `for (init; cond; step) { body }` exactly as the JBC fast path in js_compile.aln compiles it (and falls
+  ;; back here on BAIL): `init` is empty, `var ID = expr` or `ID = expr` (function-scoped, so flat variables are
+  ;; exact), `cond` an optional expression, and `step` an optional `ID = expr`.
+  (def- exec-for ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (let* ((hs (for-header-scan toks pos 0 -1 -1))
+           (s1 (at hs 0)) (s2 (at hs 1)) (rp (at hs 2)))
+      (if (or (< rp 0) (not (for-clause-ok? toks pos s1 t)) (not (for-clause-ok? toks (+ s2 1) rp nil))
+              (not (equal (jtok-val (tok-at toks (+ rp 1))) "{")))
+        (StepFatal "SyntaxError: unsupported for-loop header")
+        (match (if (= pos s1) (StepOk (JUndef) (+ s1 1) r) (exec-stmt toks pos r lims (+ depth 1)))
+          ((StepOk _ p1 r1)
+           (if (not (= p1 (+ s1 1)))
+             (StepFatal "SyntaxError: malformed for-loop initializer")
+             (exec-for-loop toks (+ s1 1) s2 (+ s2 1) rp (+ rp 1) (skip-block toks (+ rp 2) 1) r1 lims depth)))
+          (other other)))))
+
+  ;; One iteration of a for-loop (charged one fuel unit, so `for (;;) {}` always exhausts fuel): evaluate cond in
+  ;; [c0, c1), run the body block at b0, run the step in [s0, s1), then loop; `after` is the position past the body.
+  (def- exec-for-loop ((toks (vec JTok)) (c0 i64) (c1 i64) (s0 i64) (s1 i64) (b0 i64) (after i64)
+                       (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (match (charge-fuel r 1 0 lims)
+      ((res/Err e) (StepFatal e))
+      ((res/Ok r0)
+       (match (if (= c0 c1) (StepOk (JBool t) c1 r0) (eval-expr toks c0 r0 lims (+ depth 1)))
+         ((StepOk cv p1 r1)
+          (cond
+            ((not (= p1 c1)) (StepFatal "SyntaxError: malformed for-loop condition"))
+            ((not (js-truthy? cv)) (StepOk (JUndef) after r1))
+            (t
+             (match (exec-block toks (+ b0 1) r1 lims (+ depth 1))
+               ((StepOk _ _ r2)
+                (match (if (= s0 s1) (StepOk (JUndef) s1 r2) (exec-stmt toks s0 r2 lims (+ depth 1)))
+                  ((StepOk _ p3 r3)
+                   (if (not (= p3 s1))
+                     (StepFatal "SyntaxError: malformed for-loop step")
+                     (exec-for-loop toks c0 c1 s0 s1 b0 after r3 lims depth)))
+                  (other other)))
+               (other other)))))
+         (other other)))))
+
   ;; Execute while (cond) { body } loop under strict per-step fuel/heap metering.
   (def- exec-while ((toks (vec JTok)) (cond-pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (match (eval-expr toks cond-pos r lims (+ depth 1))
@@ -982,12 +1055,12 @@
                (other other))))))
       (other other)))
 
-  ;; Execute statements inside `{ ... }` until `}`.
+  ;; Execute statements inside `{ ... }` until the closing `}` punctuation (a "}" string statement is not the end).
   (def- exec-block ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
-    (let ((v (jtok-val (tok-at toks pos))))
+    (let ((tk (tok-at toks pos)))
       (cond
-        ((equal (jtok-kind (tok-at toks pos)) "eof") (StepFatal "SyntaxError: unterminated '{'"))
-        ((equal v "}") (StepOk (JUndef) (+ pos 1) r))
+        ((equal (jtok-kind tk) "eof") (StepFatal "SyntaxError: unterminated '{'"))
+        ((and (equal (jtok-kind tk) "punc") (equal (jtok-val tk) "}")) (StepOk (JUndef) (+ pos 1) r))
         (t
          (match (exec-stmt toks pos r lims depth)
            ((StepOk _ p1 r1) (exec-block toks p1 r1 lims depth))
