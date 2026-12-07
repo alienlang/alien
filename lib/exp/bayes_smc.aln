@@ -9,6 +9,19 @@
   ;; Narrows an erased reader value only after validating its representation.
   (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
 
+  ;; Inline finite test; calling the exported b/finite? would box its f64 argument for every particle (inline).
+  (defmacro fin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+
+  ;; Inline non-strict comparison that is false on NaN, mirroring b/ge? without a boxed call (inline).
+  (defmacro ge? (x y) `(let ((x# ,x) (y# ,y)) (or (f64> x# y#) (f64= x# y#))))
+
+  ;; True when every lane of v[i..n) is finite; an unboxed local copy of b/finite-vector?.
+  (def- fin-vec? ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx= i n) t) ((fin? (f64-vec-ref v i)) (fin-vec? v (fx+ i 1) n)) (t nil)))
+
+  ;; Same reflected uniform as b/uniform, rebuilt from the fixnum b/bits60 so that no f64 crosses a module call.
+  (def- unif ((s rng/PropRng)) -> f64 (f64- 1.0 (f64/ (f64 (fxshr (b/bits60 s) 7)) 9007199254740992.0)))
+
   ;; Caps adaptive stages and the number of invariant kernel steps per particle.
   (struct SmcOptions (max-stages int) (moves int) (ess-fraction f64) (scale f64))
   ;; Reports row-major particles, log evidence, temperature path (including zero), and stage ESS.
@@ -62,7 +75,7 @@
       (from-row! v at0 (fx+ j 1) n (f64-vec-set out j (f64-vec-ref v (fx+ at0 j))))))
 
   ;; Distinguishes a legitimate zero likelihood from NaN or positive infinity.
-  (def- log-mass? ((x f64)) -> bool (or (b/finite? x) (f64= x (f64/ -1.0 0.0))))
+  (def- log-mass? ((x f64)) -> bool (or (fin? x) (f64= x (f64/ -1.0 0.0))))
 
   ;; Evaluates the initial bank drawn by the caller from the normalized prior.
   (def- prior-bank! ((model Model) (flat f64-vec) (i i64) (k i64) (out (!vec Particle))) -> (r/Result (vec Particle) str)
@@ -76,7 +89,7 @@
   (def- rw-initialize ((prior Density) (like Density)) -> Initialize
     (lambda ((q f64-vec)) -> (r/Result Particle str)
       (let ((p (funcall prior q)) (ll (funcall like q)))
-        (if (and (b/finite? p) (log-mass? ll)) (r/Ok (make-Particle q p ll))
+        (if (and (fin? p) (log-mass? ll)) (r/Ok (make-Particle q p ll))
           (r/Err "smc: invalid prior draw or log likelihood")))))
 
   ;; Finds the centering constant for the next importance update.
@@ -87,7 +100,7 @@
   ;; Computes exp(delta*(ell-peak)), scaling first if subtracting finite extremes overflowed.
   (def- weight ((x Particle) (peak f64) (delta f64)) -> f64
     (let* ((ll (particle-ll x)) (diff (f64- ll peak)))
-      (m/exp (if (b/finite? diff) (f64* delta diff) (f64- (f64* delta ll) (f64* delta peak))))))
+      (m/exp (if (fin? diff) (f64* delta diff) (f64- (f64* delta ll) (f64* delta peak))))))
 
   ;; Accumulates the two centered weight moments used by ESS and the log-evidence increment.
   (def- moments ((xs (vec Particle)) (i i64) (k i64) (peak f64) (delta f64) (beta f64) (s f64) (ss f64)) -> Weights
@@ -105,13 +118,13 @@
     (let* ((lb (weights-beta lo)) (mid (f64* 0.5 (f64+ lb hi))))
       (if (or (fx= left 0) (f64= mid lb) (f64= mid hi)) lo
         (let ((w (moments xs 0 k peak (f64- mid beta) mid 0.0 0.0)))
-          (if (b/ge? (ess w) floor) (bisect xs k peak beta floor w hi (fx- left 1))
+          (if (ge? (ess w) floor) (bisect xs k peak beta floor w hi (fx- left 1))
             (bisect xs k peak beta floor lo mid (fx- left 1)))))))
 
   ;; Closes at exactly beta=1 whenever the weight ESS permits it.
   (def- choose ((xs (vec Particle)) (k i64) (peak f64) (beta f64) (floor f64)) -> Weights
     (let ((full (moments xs 0 k peak (f64- 1.0 beta) 1.0 0.0 0.0)))
-      (if (b/ge? (ess full) floor) full
+      (if (ge? (ess full) floor) full
         (bisect xs k peak beta floor (make-Weights beta (f64 k) (f64 k)) 1.0 40))))
 
   ;; Traverses the systematic resampling CDF once, sharing immutable rows until mutation.
@@ -119,38 +132,35 @@
                     (i i64) (j i64) (cdf f64) (out (!vec Particle))) -> (vec Particle)
     (cond
       ((fx= i k) out)
-      ((and (fx< (fx+ j 1) k) (f64< cdf sum) (b/ge? (f64* (f64+ (f64 i) u) spacing) cdf))
+      ((and (fx< (fx+ j 1) k) (f64< cdf sum) (ge? (f64* (f64+ (f64 i) u) spacing) cdf))
        (resample! xs k peak delta spacing sum u i (fx+ j 1) (f64+ cdf (weight (at xs (fx+ j 1)) peak delta)) out))
       (t
        (resample! xs k peak delta spacing sum u (fx+ i 1) j cdf (put out i (at xs j))))))
 
-  ;; Uses symmetric Gaussian random-walk proposals with fixed scale at each beta.
-  (def- propose! ((x f64-vec) (scale f64) (s rng/PropRng) (i i64) (n i64) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
-    (if (fx= i n) (cons out s)
-      (propose! x scale (rng/rng-next (rng/rng-next s)) (fx+ i 1) n
-        (f64-vec-set out i (f64+ (f64-vec-ref x i) (f64* scale (b/normal s)))))))
+  ;; Uses symmetric Gaussian random-walk proposals with fixed scale at each beta (two RNG words per lane).
+  (def- propose ((x f64-vec) (scale f64) (s rng/PropRng)) -> (pair f64-vec rng/PropRng) (b/normal-axpy x scale s))
 
   ;; Computes the finite-model log density change with an overflow-safe likelihood scaling fallback.
   (def- density-ratio ((x Particle) (p f64) (ll f64) (beta f64)) -> f64
     (let* ((d (f64- ll (particle-ll x)))
-           (dl (if (b/finite? d) (f64* beta d) (f64- (f64* beta ll) (f64* beta (particle-ll x))))))
+           (dl (if (fin? d) (f64* beta d) (f64- (f64* beta ll) (f64* beta (particle-ll x))))))
       (f64+ (f64- p (particle-prior x)) dl)))
 
   ;; Applies a log-space Hastings decision with an optional kinetic energy correction.
   (def- metropolis ((prior Density) (like Density) (x Particle) (q f64-vec) (beta f64)
                      (ke f64) (s rng/PropRng)) -> (r/Result Particle str)
-    (if (not (b/finite-vector? q)) (r/Ok x)
+    (if (not (fin-vec? q 0 (len q))) (r/Ok x)
       (let ((p (funcall prior q)))
         (cond
           ((not (log-mass? p)) (r/Err "smc: nonfinite proposal log prior"))
-          ((not (b/finite? p)) (r/Ok x))
+          ((not (fin? p)) (r/Ok x))
           (t (let ((ll (funcall like q)))
                (cond
                  ((not (log-mass? ll)) (r/Err "smc: nonfinite proposal log likelihood"))
-                 ((not (b/finite? ll)) (r/Ok x))
+                 ((not (fin? ll)) (r/Ok x))
                  (t (let ((ratio (f64+ (density-ratio x p ll beta) ke)))
                       (cond
-                        ((f64> ratio (m/log (b/uniform s))) (r/Ok (make-Particle q p ll)))
+                        ((f64> ratio (m/log (unif s))) (r/Ok (make-Particle q p ll)))
                         ((f64= ratio ratio) (r/Ok x))
                         (t (r/Err "smc: indeterminate Metropolis ratio"))))))))))))
 
@@ -158,7 +168,7 @@
   (def- rw-kernel ((prior Density) (like Density)) -> Kernel
     (lambda ((n i64) (scale f64)) -> Advance
       (lambda ((x Particle) (beta f64) (s rng/PropRng)) -> (r/Result (pair Particle rng/PropRng) str)
-        (let ((q (propose! (particle-x x) scale s 0 n (f64-vec-make n 0.0))))
+        (let ((q (propose (particle-x x) scale s)))
           (match (metropolis prior like x (car q) beta 0.0 (cdr q))
             ((r/Err msg) (r/Err msg))
             ((r/Ok y) (r/Ok (cons y (rng/rng-next (cdr q))))))))))
@@ -195,13 +205,13 @@
            (r/Ok out)))
         ((fx= i (schedule-cap sch)) (r/Err "smc: beta=1 not reached within max-stages"))
         (t (let ((peak (max-ll xs 0 k (f64/ -1.0 0.0))))
-             (if (not (b/finite? peak)) (r/Err "smc: all particles have zero likelihood")
+             (if (not (fin? peak)) (r/Err "smc: all particles have zero likelihood")
                (let* ((w (choose xs k peak beta (schedule-floor sch))) (next (weights-beta w))
                       (delta (f64- next beta)) (space (f64/ (weights-sum w) (f64 k)))
                       (z (f64+ logz (f64+ (f64* delta peak) (m/log space)))))
                  (cond
                    ((not (f64> delta 0.0)) (r/Err "smc: no positive temperature increment meets minimum ESS"))
-                   ((not (b/finite? z)) (r/Err "smc: log evidence overflow"))
+                   ((not (fin? z)) (r/Err "smc: log evidence overflow"))
                    (t (let ((ps (resample! xs k peak delta space (weights-sum w) (rng/rng-unit-f64 s) 0 0
                                   (weight (at xs 0) peak delta) (vec-make k (at xs 0)))))
                         (match (mutate! model ps next (rng/rng-next s) 0 k (vec-make k (at ps 0)))
@@ -212,14 +222,14 @@
 
   ;; Validates each callback independently, before its gradient can be scaled or masked by the other one.
   (def- checked-gradient? ((y (pair f64 f64-vec)) (n i64)) -> bool
-    (and (log-mass? (car y)) (fx= n (len (cdr y))) (b/finite-vector? (cdr y))))
+    (and (log-mass? (car y)) (fx= n (len (cdr y))) (fin-vec? (cdr y) 0 n)))
 
   ;; Separates a malformed callback (Err) from a valid zero-prior endpoint (None).
   (def- inspect ((prior b/GaussianTarget) (like b/GaussianTarget) (q f64-vec)) -> (r/Result (r/Option HmcEval) str)
     (let* ((n (len q)) (p (funcall prior q)))
       (cond
         ((not (checked-gradient? p n)) (r/Err "smc: invalid HMC prior density or gradient"))
-        ((not (b/finite? (car p))) (r/Ok (r/None)))
+        ((not (fin? (car p))) (r/Ok (r/None)))
         (t (let ((ll (funcall like q)))
              (if (checked-gradient? ll n)
                (r/Ok (r/Some (cons (make-Particle q (car p) (car ll)) (cons (cdr p) (cdr ll)))))
@@ -238,7 +248,7 @@
   ;; Computes the tempered phase; zero target mass or arithmetic overflow rejects the trajectory.
   (def- phase-at ((prior b/GaussianTarget) (like b/GaussianTarget) (q f64-vec) (p f64-vec) (beta f64))
     -> (r/Result (r/Option Phase) str)
-    (if (not (and (b/finite-vector? q) (b/finite-vector? p))) (r/Ok (r/None))
+    (if (not (and (fin-vec? q 0 (len q)) (fin-vec? p 0 (len p)))) (r/Ok (r/None))
       (match (inspect prior like q)
         ((r/Err msg) (r/Err msg))
         ((r/Ok ans)
@@ -246,9 +256,9 @@
            ((r/None) (r/Ok (r/None)))
            ((r/Some x)
             (let* ((y (car x)) (v (f64+ (particle-prior y) (f64* beta (particle-ll y)))))
-              (if (not (b/finite? v)) (r/Ok (r/None))
+              (if (not (fin? v)) (r/Ok (r/None))
                 (let* ((grads (cdr x)) (g (b/axpy (car grads) (cdr grads) beta)))
-                  (if (b/finite-vector? g) (r/Ok (r/Some (make-Phase y p g))) (r/Ok (r/None))))))))))))
+                  (if (fin-vec? g 0 (len g)) (r/Ok (r/Some (make-Phase y p g))) (r/Ok (r/None))))))))))))
 
   ;; Integrates signed half-kick, drift and half-kick with unit mass, caching each endpoint gradient.
   (def- orbit ((prior b/GaussianTarget) (like b/GaussianTarget) (x Phase) (beta f64) (eps f64) (left i64))
@@ -263,7 +273,7 @@
              ((r/None) (r/Ok (r/None)))
              ((r/Some y)
               (let ((end (b/axpy p (phase-grad y) h)))
-                (if (b/finite-vector? end)
+                (if (fin-vec? end 0 (len end))
                   (orbit prior like (make-Phase (phase-particle y) end (phase-grad y)) beta eps (fx- left 1))
                   (r/Ok (r/None)))))))))))
 
@@ -275,17 +285,17 @@
   ;; Applies the unit-mass Metropolis correction to a numerically valid Hamiltonian endpoint.
   (def- hmc-accept ((x Particle) (y Phase) (p f64-vec) (n i64) (beta f64) (s rng/PropRng)) -> (r/Result Particle str)
     (let ((ke (f64- (kinetic p 0 n 0.0) (kinetic (phase-p y) 0 n 0.0))))
-      (if (not (b/finite? ke)) (r/Ok x)
+      (if (not (fin? ke)) (r/Ok x)
         (let* ((proposal (phase-particle y))
                (ratio (f64+ (density-ratio x (particle-prior proposal) (particle-ll proposal) beta) ke)))
-          (cond ((f64> ratio (m/log (b/uniform s))) (r/Ok proposal))
+          (cond ((f64> ratio (m/log (unif s))) (r/Ok proposal))
                 ((f64= ratio ratio) (r/Ok x))
                 (t (r/Err "smc: indeterminate Hamiltonian Metropolis ratio")))))))
 
   ;; Consumes one momentum refresh and one accept word, even for an ordinary trajectory rejection.
   (def- hmc-move ((prior b/GaussianTarget) (like b/GaussianTarget) (x Particle) (beta f64)
                     (s rng/PropRng) (zero f64-vec) (eps f64) (steps i64)) -> (r/Result (pair Particle rng/PropRng) str)
-    (let* ((n (len zero)) (start (propose! zero 1.0 s 0 n (f64-vec-make n 0.0)))
+    (let* ((n (len zero)) (start (propose zero 1.0 s))
            (p (car start)) (rnd (cdr start)) (next (rng/rng-next rnd)))
       (match (phase-at prior like (particle-x x) p beta)
         ((r/Err msg) (r/Err msg))
@@ -316,7 +326,7 @@
       (r/Err "smc: invalid options, limits, seed or dimension")
       (let* (((o SmcOptions) (narrow opts)) (n (b/as-fix dim)) (size (len bank))
              (cap (b/as-fix (smcoptions-max-stages o))) (moves (b/as-fix (smcoptions-moves o))))
-        (if (not (and (bounds? size n cap moves cost (narrow limits)) (b/finite-vector? bank)))
+        (if (not (and (bounds? size n cap moves cost (narrow limits)) (fin-vec? bank 0 size)))
           (r/Err "smc: invalid prior-bank shape or work exceeds limit")
           (let* ((k (fx/ size n)) (model (make-Model initialize n moves (funcall kernel n (smcoptions-scale o))))
                  (sch (make-Schedule cap k (f64* (f64 k) (smcoptions-ess-fraction o))))
