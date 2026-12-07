@@ -1,0 +1,144 @@
+;;; tests/dw/dw_r78_gpu_plan_cpu_test.aln -- BugSwarm Sol-1 R78: exp.dw.gpu_plan kernel drivers on the CPU backend.
+;;; The "cpu" daemon backend lowers the same verified GirKernels to C11, so the Wave 8C/9C drivers run without a GPU.
+;;; Regressions (origin/main 12a31addc, after its compile break is repaired):
+;;;   1. The Wave 8C drivers (win-prefix, HLL, top-k, dict histogram) never compared `n` with the column row counts
+;;;      and ignored the checked-access fault flag, so `n` past a column's end returned a silently truncated result
+;;;      (win-prefix over 300 rows with n = 500 returned the 300-row sum as Ok).
+;;;   2. dw-gpu-w9-bitunpack-i32 accepted any bit width, but the kernel reads each value from ONE 32-bit word, so a
+;;;      width such as 3, 5, 12 or 17 decoded every word-straddling value wrongly and returned Ok; width 32 failed with
+;;;      a daemon parse error because (1 << 32) - 1 does not fit the i32 mask parameter.
+;;;   3. dw-gpu-ext-win-prefix-f64 with n = 0 launched a zero-block grid and failed with a daemon parse error instead of
+;;;      returning the empty result (0.0 . 0).
+;;; Uses $ALIEN_ML_RT_BIN when set, else builds (or reuses) ext/ml/build/alien-ml-rt with rt-build-daemon.
+;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/dw/dw_r78_gpu_plan_cpu_test.aln --run main
+
+(import result :as res)
+(import exp.sh :as sh)
+(import exp.ml.runtime :as rt)
+(import exp.dw.schema :as s)
+(import exp.dw.gpu_exec :as ge)
+(import exp.dw.gpu_plan :as gp)
+
+;; Daemon binary: $ALIEN_ML_RT_BIN, else the cached repo build.
+(def- daemon-bin () -> str (!fs !fs-ro !exec)
+  (let ((env (sh/getenv "ALIEN_ML_RT_BIN")))
+    (if (and (stringp env) (> (len env) 0))
+      env
+      (let ((r (rt/rt-build-daemon "." nil)))
+        (if (eq (car r) 'ok) (str (cdr r)) (error (cat "rt-build-daemon failed: " (str (cdr r)))))))))
+
+;; Returns 0 when ok, else prints the failing case and returns 1.
+(def- check ((name str) (ok bool) (got any)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL " name ": got " (str got))) 1)))
+
+;; True for an InvalidArg error result.
+(def- invalid-arg-p (r) -> bool
+  (match r ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)))
+
+;; Ok payload, the error text, or any other value as is (so a failure message shows it).
+(def- show (r) -> any
+  (match r ((res/Ok v) v) ((res/Err e) (s/dw-err-msg e)) (_ r)))
+
+(def- ok-val-p (r want) -> bool
+  (match r ((res/Ok v) (equal v want)) (_ nil)))
+
+;; 1.0, 2.0, ... n as a list.
+(def- iota-f ((n i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (>= i n) (reverse acc) (iota-f n (+ i 1) (cons (f64 (+ i 1)) acc))))
+
+;; 0, 1, ... n-1 as a list.
+(def- iota-i ((n i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (>= i n) (reverse acc) (iota-i n (+ i 1) (cons i acc))))
+
+;; Uploaded GPU columns (a failed upload aborts the test).
+(def- col-f64 (gctx (xs (list f64))) (!io !fs !net !try)
+  (match (ge/dw-gpu-upload-f64 gctx (f64-vec-from-list xs)) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
+(def- col-i64 (gctx (xs (list i64))) (!io !fs !net !try)
+  (match (ge/dw-gpu-upload-i64 gctx (i64-vec-from-list xs)) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
+(def- col-i32 (gctx (xs (list i64))) (!io !fs !net !try)
+  (match (ge/dw-gpu-upload-i32 gctx (i32-vec-from-list xs)) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
+
+;; Elements of an i32-vec as a list.
+(def- i32-list ((v i32-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (>= i (i32-vec-len v)) (reverse acc) (i32-list v (+ i 1) (cons (i32-vec-ref v i) acc))))
+
+;; Packs `bw`-bit values LSB-first into 32-bit words (Parquet bit packing), each word as a signed i32.
+(def- pack-bits ((vals (list i64)) (bw i64)) -> (list i64)
+  (let ((nw (/ (+ (* (len vals) bw) 31) 32)))
+    (words-signed (pack-lp vals bw 0 (make-list nw 0)) nil)))
+(def- make-list ((n i64) (v i64)) -> (list i64)
+  (if (<= n 0) nil (cons v (make-list (- n 1) v))))
+(def- pack-lp ((vals (list i64)) (bw i64) (pos i64) (words (list i64))) -> (list i64)
+  (if (null vals) words (pack-lp (cdr vals) bw (+ pos bw) (put-bits words pos bw (car vals)))))
+(def- put-bits ((words (list i64)) (pos i64) (k i64) (v i64)) -> (list i64)
+  (if (= k 0)
+    words
+    (put-bits (if (= (mod v 2) 1) (add-at words (/ pos 32) (fxshl 1 (mod pos 32)) 0 nil) words) (+ pos 1) (- k 1) (/ v 2))))
+(def- add-at ((xs (list i64)) (i i64) (d i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (add-at (cdr xs) i d (+ k 1) (cons (if (= k i) (+ (car xs) d) (car xs)) acc))))
+(def- words-signed ((ws (list i64)) (acc (list i64))) -> (list i64)
+  (if (null ws) (reverse acc) (words-signed (cdr ws) (cons (if (>= (car ws) 2147483648) (- (car ws) 4294967296) (car ws)) acc))))
+
+;; The values packed for width `bw`: i * 7 mod 2^bw (the top bit set often, so straddles and sign bits both matter).
+(def- bit-vals ((n i64) (bw i64)) -> (list i64)
+  (map-vals (iota-i n 0 nil) (if (= bw 32) 2147483647 (fxshl 1 bw)) nil))
+(def- map-vals ((xs (list i64)) (m i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (map-vals (cdr xs) m (cons (mod (* (car xs) 7) m) acc))))
+(def- plus-all ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (plus-all (cdr xs) k (cons (+ (car xs) k) acc))))
+
+;; Unpacks `n` `bw`-bit values through the driver: the decoded list, or the error result.
+(def- bitunpack (gctx wctx (n i64) (bw i64)) (!io !fs !fs-ro !net !try)
+  (let* ((vals (bit-vals n bw))
+         (packed (col-i32 gctx (pack-bits vals (if (and (>= bw 1) (<= bw 32)) bw 4))))
+         (r (gp/dw-gpu-w9-bitunpack-i32 wctx (ge/dwgpucol-handle packed) n bw 100)))
+    (match r
+      ((res/Ok h) (let ((d (rt/rt-download-i32 (ge/dwgpuctx-sess gctx) h)))
+                    (cons (if (eq (car d) 'ok) (i32-list (cdr d) 0 nil) (cdr d)) (plus-all vals 100 nil))))
+      ((res/Err e) r))))
+
+;; Supported widths decode exactly; any other width is refused.
+(def- check-widths (gctx wctx (ws (list i64)) (acc i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (if (null ws)
+    acc
+    (let* ((bw (car ws))
+           (good (or (= bw 1) (= bw 2) (= bw 4) (= bw 8) (= bw 16) (= bw 32)))
+           (r (bitunpack gctx wctx 100 bw)))
+      (check-widths gctx wctx (cdr ws)
+        (+ acc (if good
+                 (check (cat "bitunpack width " (str bw) " decodes exactly") (and (pairp r) (equal (car r) (cdr r))) r)
+                 (check (cat "bitunpack width " (str bw) " is refused") (invalid-arg-p r) (show r))))))))
+
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((gctx (match (ge/dw-gpu-open (daemon-bin) "cpu" 0 4) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
+         (ectx (match (gp/dw-gpu-ext-open gctx) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
+         (wctx (match (gp/dw-gpu-w9-open gctx) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
+         (vals (col-f64 gctx (iota-f 300 0 nil)))
+         (keys (col-i64 gctx (iota-i 300 0 nil)))
+         (codes (col-i32 gctx (iota-i 300 0 nil)))
+         (lut (i32-vec-from-list (list 1 0 1)))
+         (win (gp/dw-gpu-ext-win-prefix-f64 ectx vals 300))
+         (win0 (gp/dw-gpu-ext-win-prefix-f64 ectx vals 0))
+         (win-long (gp/dw-gpu-ext-win-prefix-f64 ectx vals 301))
+         (hll (gp/dw-gpu-ext-hll-distinct ectx keys 300))
+         (hll-long (gp/dw-gpu-ext-hll-distinct ectx keys 301))
+         (topk (gp/dw-gpu-ext-topk-f64 ectx keys vals 300 250.0 1000))
+         (topk-long (gp/dw-gpu-ext-topk-f64 ectx keys vals 301 250.0 1000))
+         (dict (gp/dw-gpu-ext-dict-filter-hist ectx codes lut 300))
+         (dict-long (gp/dw-gpu-ext-dict-filter-hist ectx codes lut 301))
+         (fails (+ (check "win-prefix over 300 rows" (ok-val-p win (cons 45150.0 2)) (show win))
+                   (check "win-prefix with n = 0 is the empty result" (ok-val-p win0 (cons 0.0 0)) (show win0))
+                   (check "win-prefix past the column end is refused" (invalid-arg-p win-long) (show win-long))
+                   (check "HLL over 300 distinct keys"
+                     (match hll ((res/Ok e) (and (f64> e 285.0) (f64< e 315.0))) (_ nil)) (show hll))
+                   (check "HLL past the column end is refused" (invalid-arg-p hll-long) (show hll-long))
+                   (check "top-k >= 250.0 keeps 51 rows, max 300.0" (ok-val-p topk (cons 51 300.0)) (show topk))
+                   (check "top-k past the column end is refused" (invalid-arg-p topk-long) (show topk-long))
+                   (check "dict histogram"
+                     (match dict ((res/Ok h) (equal (i32-list h 0 nil) (list 1 0 1))) (_ nil)) (show dict))
+                   (check "dict histogram past the column end is refused" (invalid-arg-p dict-long) (show dict-long))
+                   (check-widths gctx wctx (list 1 2 3 4 5 8 12 16 17 32 0 33) 0)))
+         (_c (ge/dw-gpu-close gctx)))
+    (if (= fails 0)
+      (progn (print "DW_R78_CPU_OK ALL_TESTS_PASSED") 0)
+      (progn (print (cat "DW_R78_CPU_FAILED " (str fails))) 1))))
