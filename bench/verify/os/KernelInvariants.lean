@@ -3478,14 +3478,17 @@ inductive IpcAuditEv where
   deriving DecidableEq
 
 /-- Projection of the reference-kernel IPC state onto sequence numbering and staged transfers.
-    `sendOk` is `commit-err`'s local sender-slot view (slot present, chain-valid, holds `S`);
-    `dstOk` abstracts its channel-epoch, destination-generation and receive-authority checks. -/
+    `sendOk` projects durable SEND slots (one-shot consumption is outside this model).
+    Destination keys stand for fixed channel/epoch and domain/generation bindings; `dstOk`
+    is their current receive availability. The caller's authorization and per-call slot
+    selection are checked outside the projection. -/
 structure StagedState where
   nextIpc   : Nat
   nextXid   : Nat
   xfers     : List XferRes
   queue     : List IpcQEntry
   sendOk    : Nat → Bool
+  sendRetired : Nat → Bool
   dstOk     : Nat → Bool
   reclaimed : List Nat
   audit     : List IpcAuditEv
@@ -3510,8 +3513,10 @@ def auditSeqs : List IpcAuditEv → List Nat
   | _ :: t => auditSeqs t
 
 /-- Projected IPC operations. `revokeSend` covers every event that makes `commit-err` reject the
-    sender slot (slot or ancestor revocation, retirement, eviction, rights loss); the reference
-    kernel never re-validates such a slot. -/
+    sender slot (slot or ancestor revocation, retirement, eviction, rights loss). `grantSend`
+    projects an authorized fresh mint, not an activation of an old slot. `revokeDst` loses
+    receive authority for this binding, and `restoreDst` models an authorized restore on a
+    still-live binding. A new domain generation or channel epoch would be a different key. -/
 inductive StagedOp where
   | sendMove (fid dst slot : Nat)
   | reserve (fid dst slot : Nat) (effectRoom : Bool)
@@ -3519,6 +3524,14 @@ inductive StagedOp where
   | abort (xid : Nat)
   | recv (dst : Nat)
   | revokeSend (slot : Nat)
+  | grantSend (slot : Nat)
+  | revokeDst (dst : Nat)
+  | restoreDst (dst : Nat)
+
+/-- Project the SDK's fresh `next_cap` allocation onto the sender-slot view. Check freshness
+    explicitly so even an arbitrary projected state with pending transfers cannot revive a slot. -/
+def stagedGrantFresh (s : StagedState) (slot : Nat) : Bool :=
+  !s.sendOk slot && !s.sendRetired slot && !(s.xfers.any (fun x => x.slot == slot))
 
 /-- Exact model of `ipc-commit-detach` + `commit-transfer` for a found reservation: fail without
     mutation when the effect queue is full; when `commit-err` passes, deliver with
@@ -3540,15 +3553,15 @@ def stagedAbortFor (s : StagedState) (x : XferRes) : Bool × StagedState :=
   (true, { s with xfers := stagedDropXfer s.xfers x.xid, audit := s.audit ++ [.abort x.xid] })
 
 /-- One projected IPC transition (`ipc-send-move`, `ipc-reserve-move`, `ipc-commit-detach`,
-    `ipc-abort-move`, `ipc-recv`, sender-slot revocation); every rejection returns `s` unchanged. -/
+    `ipc-abort-move`, `ipc-recv`, and authority changes); every rejection returns `s` unchanged. -/
 def stagedStep (s : StagedState) : StagedOp → Bool × StagedState
   | .sendMove fid dst slot =>
-    if s.sendOk slot && stagedSeqRoom s then
+    if s.sendOk slot && s.dstOk dst && stagedSeqRoom s then
       (true, { s with queue := s.queue ++ [{ seq := s.nextIpc, fid := fid, dst := dst, origin := none }],
                       nextIpc := s.nextIpc + 1, audit := s.audit ++ [.move fid s.nextIpc] })
     else (false, s)
   | .reserve fid dst slot effectRoom =>
-    if s.sendOk slot && effectRoom && stagedSeqRoom s then
+    if s.sendOk slot && s.dstOk dst && effectRoom && stagedSeqRoom s then
       (true, { s with xfers := s.xfers ++ [{ xid := s.nextXid, fid := fid, dst := dst, slot := slot }],
                       nextXid := s.nextXid + 1, audit := s.audit ++ [.reserve s.nextXid] })
     else (false, s)
@@ -3560,8 +3573,16 @@ def stagedStep (s : StagedState) : StagedOp → Bool × StagedState
     match stagedFindXfer s xid with
     | none => (false, s)
     | some x => stagedAbortFor s x
-  | .recv dst => (true, { s with queue := s.queue.eraseP (fun e => e.dst == dst) })
-  | .revokeSend slot => (true, { s with sendOk := fun k => if k = slot then false else s.sendOk k })
+  | .recv dst =>
+    if s.dstOk dst then (true, { s with queue := s.queue.eraseP (fun e => e.dst == dst) }) else (false, s)
+  | .revokeSend slot =>
+    (true, { s with sendOk := fun k => if k = slot then false else s.sendOk k,
+                    sendRetired := fun k => if k = slot then true else s.sendRetired k })
+  | .grantSend slot =>
+    if stagedGrantFresh s slot then (true, { s with sendOk := fun k => if k = slot then true else s.sendOk k })
+    else (false, s)
+  | .revokeDst dst => (true, { s with dstOk := fun d => if d = dst then false else s.dstOk d })
+  | .restoreDst dst => (true, { s with dstOk := fun d => if d = dst then true else s.dstOk d })
 
 /-- Apply a finite sequence of projected IPC transitions in order. -/
 def stagedRun (s : StagedState) (ops : List StagedOp) : StagedState :=
@@ -3569,8 +3590,8 @@ def stagedRun (s : StagedState) (ops : List StagedOp) : StagedState :=
 
 /-- Empty IPC state at boot. -/
 def stagedInit (sendOk dstOk : Nat → Bool) : StagedState :=
-  { nextIpc := 0, nextXid := 0, xfers := [], queue := [], sendOk := sendOk, dstOk := dstOk,
-    reclaimed := [], audit := [] }
+  { nextIpc := 0, nextXid := 0, xfers := [], queue := [], sendOk := sendOk, sendRetired := fun _ => false,
+    dstOk := dstOk, reclaimed := [], audit := [] }
 
 /-- Staged-transfer invariant: sequence headroom covers every reservation, issued sequence numbers
     (queue and audit) are strictly increasing and below `next_ipc`, reservation ids are strictly
@@ -3588,8 +3609,9 @@ structure StagedInv (s : StagedState) : Prop where
   pendClean : ∀ y ∈ s.xfers, (∀ q, IpcAuditEv.commit y.xid q ∉ s.audit) ∧
                 (∀ e ∈ s.queue, e.origin ≠ some y.xid)
 
-/-- Trace predicate for T22(b): reservation `x` is either still pending with a revoked `SEND` right
-    or already resolved (its id is never reissued), and it has never been delivered. -/
+/-- Trace predicate for T22(b) and T26: reservation `x` is still pending without its original
+    SEND slot or already resolved (its id is never reissued), and has never been delivered.
+    Temporary destination denial alone does not imply this predicate. -/
 def NeverDelivered (x : XferRes) (s : StagedState) : Prop :=
   StagedInv s ∧ x.xid < s.nextXid ∧ (∀ q, IpcAuditEv.commit x.xid q ∉ s.audit) ∧
     (∀ e ∈ s.queue, e.origin ≠ some x.xid) ∧
@@ -3664,8 +3686,8 @@ private theorem find_of_mem {s : StagedState} (hs : s.xfers.Pairwise (fun a b =>
 
 private theorem inv_sendMove {s : StagedState} (h : StagedInv s) (fid dst slot : Nat) :
     StagedInv (stagedStep s (.sendMove fid dst slot)).2 := by
-  show StagedInv (if s.sendOk slot && stagedSeqRoom s then _ else (false, s)).2
-  by_cases hc : (s.sendOk slot && stagedSeqRoom s) = true
+  show StagedInv (if s.sendOk slot && s.dstOk dst && stagedSeqRoom s then _ else (false, s)).2
+  by_cases hc : (s.sendOk slot && s.dstOk dst && stagedSeqRoom s) = true
   · rw [ite_eq_left hc]
     have hroom : s.nextIpc + s.xfers.length < IPC_SEQ_MAX := by
       simp only [stagedSeqRoom, Bool.and_eq_true, decide_eq_true_eq] at hc; exact hc.2
@@ -3708,8 +3730,8 @@ private theorem inv_sendMove {s : StagedState} (h : StagedInv s) (fid dst slot :
 
 private theorem inv_reserve {s : StagedState} (h : StagedInv s) (fid dst slot : Nat) (er : Bool) :
     StagedInv (stagedStep s (.reserve fid dst slot er)).2 := by
-  show StagedInv (if s.sendOk slot && er && stagedSeqRoom s then _ else (false, s)).2
-  by_cases hc : (s.sendOk slot && er && stagedSeqRoom s) = true
+  show StagedInv (if s.sendOk slot && s.dstOk dst && er && stagedSeqRoom s then _ else (false, s)).2
+  by_cases hc : (s.sendOk slot && s.dstOk dst && er && stagedSeqRoom s) = true
   · rw [ite_eq_left hc]
     have hroom : s.nextIpc + s.xfers.length < IPC_SEQ_MAX := by
       simp only [stagedSeqRoom, Bool.and_eq_true, decide_eq_true_eq] at hc; exact hc.2
@@ -3862,15 +3884,30 @@ private theorem stagedStep_inv {s : StagedState} (h : StagedInv s) (op : StagedO
       have ⟨hx, _⟩ := find_mem hf
       exact inv_drop_resolve h hx (.abort x.xid) rfl (fun _ _ hc => by cases hc) s.reclaimed
   | recv dst =>
-    have hsub : (s.queue.eraseP (fun e => e.dst == dst)).Sublist s.queue := List.eraseP_sublist
-    refine ⟨h.room, h.qSorted.sublist hsub, fun e he => h.qBelow e (hsub.subset he), h.aSorted, h.aBelow,
-      h.xSorted, h.xBelow, h.cBelow, fun e he => h.oBelow e (hsub.subset he), ?_⟩
-    intro y hy
-    have ⟨h1, h2⟩ := h.pendClean y hy
-    exact ⟨h1, fun e he => h2 e (hsub.subset he)⟩
-  | revokeSend slot =>
+    simp only [stagedStep]
+    split
+    next =>
+      have hsub : (s.queue.eraseP (fun e => e.dst == dst)).Sublist s.queue := List.eraseP_sublist
+      refine ⟨h.room, h.qSorted.sublist hsub, fun e he => h.qBelow e (hsub.subset he), h.aSorted, h.aBelow,
+        h.xSorted, h.xBelow, h.cBelow, fun e he => h.oBelow e (hsub.subset he), ?_⟩
+      intro y hy
+      have ⟨h1, h2⟩ := h.pendClean y hy
+      exact ⟨h1, fun e he => h2 e (hsub.subset he)⟩
+    next => exact h
+  | grantSend slot =>
+    simp only [stagedStep]
+    split
+    next => exact ⟨h.room, h.qSorted, h.qBelow, h.aSorted, h.aBelow, h.xSorted, h.xBelow,
+      h.cBelow, h.oBelow, h.pendClean⟩
+    next => exact h
+  | revokeDst _ | restoreDst _ | revokeSend _ =>
     exact ⟨h.room, h.qSorted, h.qBelow, h.aSorted, h.aBelow, h.xSorted, h.xBelow, h.cBelow, h.oBelow,
       h.pendClean⟩
+
+private theorem staged_grant_not_pending {s : StagedState} {slot : Nat} {x : XferRes}
+    (hg : stagedGrantFresh s slot = true) (hx : x ∈ s.xfers) : x.slot ≠ slot := by
+  simp only [stagedGrantFresh, Bool.and_eq_true, Bool.not_eq_true', List.any_eq_false] at hg
+  exact fun he => by simpa [he] using hg.2 x hx
 
 private theorem nd_resolved_of_drop {x y : XferRes} {xs : List XferRes} (hy : y.xid = x.xid) :
     ∀ z ∈ stagedDropXfer xs y.xid, z.xid ≠ x.xid := by
@@ -3927,9 +3964,9 @@ private theorem nd_step {x : XferRes} {s : StagedState} (h : NeverDelivered x s)
   have hinv' := stagedStep_inv hinv op
   cases op with
   | sendMove fid dst slot =>
-    change StagedInv (if s.sendOk slot && stagedSeqRoom s then _ else (false, s)).2 at hinv'
-    show NeverDelivered x (if s.sendOk slot && stagedSeqRoom s then _ else (false, s)).2
-    by_cases hc : (s.sendOk slot && stagedSeqRoom s) = true
+    change StagedInv (if s.sendOk slot && s.dstOk dst && stagedSeqRoom s then _ else (false, s)).2 at hinv'
+    show NeverDelivered x (if s.sendOk slot && s.dstOk dst && stagedSeqRoom s then _ else (false, s)).2
+    by_cases hc : (s.sendOk slot && s.dstOk dst && stagedSeqRoom s) = true
     · rw [ite_eq_left hc] at hinv' ⊢
       refine ⟨hinv', hlt, ?_, ?_, hpend⟩
       · intro q hq
@@ -3942,9 +3979,9 @@ private theorem nd_step {x : XferRes} {s : StagedState} (h : NeverDelivered x s)
         · rw [List.mem_singleton] at he; subst he; simp
     · rw [ite_eq_right hc]; exact h
   | reserve fid dst slot er =>
-    change StagedInv (if s.sendOk slot && er && stagedSeqRoom s then _ else (false, s)).2 at hinv'
-    show NeverDelivered x (if s.sendOk slot && er && stagedSeqRoom s then _ else (false, s)).2
-    by_cases hc : (s.sendOk slot && er && stagedSeqRoom s) = true
+    change StagedInv (if s.sendOk slot && s.dstOk dst && er && stagedSeqRoom s then _ else (false, s)).2 at hinv'
+    show NeverDelivered x (if s.sendOk slot && s.dstOk dst && er && stagedSeqRoom s then _ else (false, s)).2
+    by_cases hc : (s.sendOk slot && s.dstOk dst && er && stagedSeqRoom s) = true
     · rw [ite_eq_left hc] at hinv' ⊢
       refine ⟨hinv', ?_, ?_, hno, ?_⟩
       · show x.xid < s.nextXid + 1; omega
@@ -3985,18 +4022,29 @@ private theorem nd_step {x : XferRes} {s : StagedState} (h : NeverDelivered x s)
           · left; exact ⟨drop_mem.mpr ⟨hx, fun h => he h.symm⟩, hso⟩
           · right; intro z hz; exact hall z (drop_mem.mp hz).1
   | recv dst =>
-    have hsub : (s.queue.eraseP (fun e => e.dst == dst)).Sublist s.queue := List.eraseP_sublist
-    exact ⟨hinv', hlt, hnc, fun e he => hno e (hsub.subset he), hpend⟩
+    simp only [stagedStep] at hinv' ⊢
+    by_cases hd : s.dstOk dst = true
+    · rw [ite_eq_left hd] at hinv' ⊢
+      have hsub : (s.queue.eraseP (fun e => e.dst == dst)).Sublist s.queue := List.eraseP_sublist
+      exact ⟨hinv', hlt, hnc, fun e he => hno e (hsub.subset he), hpend⟩
+    · rw [ite_eq_right hd]; exact h
   | revokeSend slot =>
-    refine ⟨hinv', hlt, hnc, hno, ?_⟩
-    rcases hpend with ⟨hx, hso⟩ | hall
-    · left
+    refine ⟨hinv', hlt, hnc, hno, hpend.imp ?_ id⟩
+    intro ⟨hx, hso⟩
+    refine ⟨hx, ?_⟩
+    change (if x.slot = slot then false else s.sendOk x.slot) = false
+    by_cases hs : x.slot = slot <;> simp [hs, hso]
+  | grantSend slot =>
+    simp only [stagedStep] at hinv' ⊢
+    by_cases hg : stagedGrantFresh s slot = true
+    · rw [ite_eq_left hg] at hinv' ⊢
+      refine ⟨hinv', hlt, hnc, hno, hpend.imp ?_ id⟩
+      intro ⟨hx, hso⟩
       refine ⟨hx, ?_⟩
-      show (if x.slot = slot then false else s.sendOk x.slot) = false
-      by_cases hs : x.slot = slot
-      · rw [ite_eq_left hs]
-      · rw [ite_eq_right hs]; exact hso
-    · right; exact hall
+      change (if x.slot = slot then true else s.sendOk x.slot) = false
+      rw [ite_eq_right (staged_grant_not_pending hg hx), hso]
+    · rw [ite_eq_right hg]; exact h
+  | revokeDst _ | restoreDst _ => exact ⟨hinv', hlt, hnc, hno, hpend⟩
 
 private theorem nd_run {x : XferRes} (ops : List StagedOp) :
     ∀ s, NeverDelivered x s → NeverDelivered x (stagedRun s ops) := by
@@ -4022,11 +4070,11 @@ private theorem stagedStep_mono (s : StagedState) (op : StagedOp) :
     ⟨List.prefix_refl _, Nat.le_refl _, Nat.le_refl _⟩
   cases op with
   | sendMove fid dst slot =>
-    by_cases hc : (s.sendOk slot && stagedSeqRoom s) = true
+    by_cases hc : (s.sendOk slot && s.dstOk dst && stagedSeqRoom s) = true
     · simp only [stagedStep, hc, ↓reduceIte]; exact ⟨hpre _, Nat.le_succ _, Nat.le_refl _⟩
     · simp only [stagedStep, hc, Bool.false_eq_true, ↓reduceIte]; exact hid
   | reserve fid dst slot er =>
-    by_cases hc : (s.sendOk slot && er && stagedSeqRoom s) = true
+    by_cases hc : (s.sendOk slot && s.dstOk dst && er && stagedSeqRoom s) = true
     · simp only [stagedStep, hc, ↓reduceIte]; exact ⟨hpre _, Nat.le_refl _, Nat.le_succ _⟩
     · simp only [stagedStep, hc, Bool.false_eq_true, ↓reduceIte]; exact hid
   | commit xid er =>
@@ -4048,8 +4096,9 @@ private theorem stagedStep_mono (s : StagedState) (op : StagedOp) :
     cases hf : stagedFindXfer s xid with
     | none => simp only [stagedStep, hf]; exact hid
     | some y => simp only [stagedStep, hf, stagedAbortFor]; exact ⟨hpre _, Nat.le_refl _, Nat.le_refl _⟩
-  | recv dst => exact hid
-  | revokeSend slot => exact hid
+  | recv dst => simp only [stagedStep]; split <;> exact hid
+  | grantSend slot => simp only [stagedStep]; split <;> exact hid
+  | revokeSend _ | revokeDst _ | restoreDst _ => exact hid
 
 private theorem stagedRun_mono (ops : List StagedOp) : ∀ s,
     s.audit <+: (stagedRun s ops).audit ∧ s.nextIpc ≤ (stagedRun s ops).nextIpc := by
@@ -4079,7 +4128,7 @@ private theorem staged_commit_never_exhausted {s : StagedState} (h : StagedInv s
 /-- One-step T22(b): a commit whose sender lost its `SEND` right never touches the receiver queue or
     the sequence counter, and its only audit trace is the quarantine record. -/
 private theorem staged_commit_revoked_step {s : StagedState} (h : StagedInv s) {x : XferRes}
-    (hx : x ∈ s.xfers) (hso : s.sendOk x.slot = false) (er : Bool) :
+    (hx : x ∈ s.xfers) (hok : (s.sendOk x.slot && s.dstOk x.dst) = false) (er : Bool) :
     (stagedStep s (.commit x.xid er)).2.queue = s.queue ∧
     (stagedStep s (.commit x.xid er)).2.nextIpc = s.nextIpc ∧
     ((stagedStep s (.commit x.xid er)).1 = true →
@@ -4094,7 +4143,6 @@ private theorem staged_commit_revoked_step {s : StagedState} (h : StagedInv s) {
     rw [hf]
   rw [hstep]
   unfold stagedCommitFor
-  have hok : (s.sendOk x.slot && s.dstOk x.dst) = false := by rw [hso, Bool.false_and]
   cases er with
   | false =>
     rw [ite_eq_left (by decide : (!false) = true)]
@@ -4143,7 +4191,7 @@ theorem staged_xfer_seq_reservation_send_recheck :
       (∀ q, IpcAuditEv.commit x.xid q ∉ (stagedRun s ops).audit) ∧
       (∀ e ∈ (stagedRun s ops).queue, e.origin ≠ some x.xid)) := by
   refine ⟨stagedInit_inv, ?_, fun s x h hx => staged_commit_never_exhausted h hx,
-    fun s x er h hx hso => staged_commit_revoked_step h hx hso er, ?_⟩
+    fun s x er h hx hso => staged_commit_revoked_step h hx (by rw [hso, Bool.false_and]) er, ?_⟩
   · intro s ops h
     have hinv := stagedRun_inv ops s h
     have ⟨hpre, hmono⟩ := stagedRun_mono ops s
@@ -4231,5 +4279,685 @@ private theorem wave11_nonvacuity_witness :
     rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
   refine ⟨by decide, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
     intros <;> simp_all [stagedCeilWitness, stagedInit, auditSeqs]
+
+/-! ### T23: ELF64 physical load spans and 4 KiB W^X -/
+
+/-- Nonempty `PT_LOAD` projection after the loader selects its physical load address. -/
+structure ElfLoad where
+  addr : Nat
+  memsz : Nat
+  offset : Nat
+  filesz : Nat
+  flags : BitVec 32
+
+/-- PFNs intersecting the half-open byte span `[addr, addr + memsz)`. The validator never
+    inserts empty loads, so rounding an empty unaligned extent is not treated as a mapping. -/
+def elfLoadPages (s : ElfLoad) : Nat × Nat :=
+  (s.addr / 4096, (s.addr + s.memsz + 4095) / 4096)
+
+/-- A firmware/kernel reservation is expressed as a half-open interval of physical page numbers. -/
+def elfByteClear (s : ElfLoad) (r : Nat × Nat) : Bool :=
+  decide (s.addr + s.memsz ≤ 4096 * r.1 ∨ 4096 * r.2 ≤ s.addr)
+
+/-- The source checks use one of three policies on a shared page: K1 accumulates flags,
+    boot/SMP require equal W/X permissions, and K3 rejects all page sharing. On K4's two
+    admitted headers (one RX, one RW), all three give the same cross-header check. -/
+inductive ElfSharePolicy where
+  | accumulate | sameWX | exclusive
+
+def elfShareOK (policy : ElfSharePolicy) (a b : ElfLoad) : Bool :=
+  match policy with
+  | .accumulate => !(((a.flags ||| b.flags) &&& 3#32) == 3#32)
+  | .sameWX => (a.flags &&& 3#32) == (b.flags &&& 3#32)
+  | .exclusive => false
+
+/-- Check each new span against the previously checked spans. K1's per-page OR implements
+    the `accumulate` policy; K3's `seen` bitmap implements `exclusive`. -/
+def elfPairCheck (policy : ElfSharePolicy) (a b : ElfLoad) : Bool :=
+  decide (a.addr + a.memsz ≤ b.addr ∨ b.addr + b.memsz ≤ a.addr) &&
+    (elfShareOK policy a b ||
+      decide ((elfLoadPages a).2 ≤ (elfLoadPages b).1 ∨ (elfLoadPages b).2 ≤ (elfLoadPages a).1))
+
+/-- File/RAM extents are checked by subtraction before addition. `hi` is the loader's image
+    limit (for SMP this is the start of the domain pool, which is below guest RAM). The
+    `hi` bound also makes the unsigned `end + 4095` page-ceiling computation safe. -/
+def elfLoadCheck (lo hi fileSize : Nat) (reserved : List (Nat × Nat)) (s : ElfLoad) : Bool :=
+  decide (4096 ≤ lo ∧ hi + 4095 < 2^64 ∧ lo ≤ s.addr ∧ s.addr < hi ∧
+    0 < s.memsz ∧ s.memsz ≤ hi - s.addr ∧ s.filesz ≤ s.memsz ∧
+    fileSize < 2^64 ∧ s.offset < 2^64 ∧
+    (s.filesz = 0 ∨ (s.offset ≤ fileSize ∧ s.filesz ≤ fileSize - s.offset))) &&
+    ((s.flags &&& 0xfffffff8#32) == 0#32) && s.flags.getLsbD 2 &&
+    !(s.flags.getLsbD 1 && s.flags.getLsbD 0) &&
+    reserved.all (elfByteClear s)
+
+/-- Security-relevant post-header validation. ELF parsing, alignment, entry checks and
+    profile-specific header shape are outside this projection. -/
+def elfLoadsCheck (policy : ElfSharePolicy) (lo hi fileSize : Nat)
+    (reserved : List (Nat × Nat)) : List ElfLoad → Bool
+  | [] => true
+  | s :: ss => elfLoadCheck lo hi fileSize reserved s &&
+      ss.all (elfPairCheck policy s) && elfLoadsCheck policy lo hi fileSize reserved ss
+
+/-- SMP+Net's PVH page, domain pool, and virtio-net reserved window, in PFNs. -/
+def elfSmpReserved : List (Nat × Nat) := [(6, 7), (4096, 6144), (6144, 6211)]
+
+/-- Identify the image-load path, not a common acceptance policy for whole ELF files. -/
+inductive ElfLoadPath where
+  | boot (warm : Bool) | smpNet | k1Host | k3Host | k4Linked
+
+/-- Image windows and page-aligned reservations for the checked projections. K4's upper
+    bound is the combined linker/host layout contract, not a PHDR-checker condition. -/
+def elfLoadProfile : ElfLoadPath → ElfSharePolicy × Nat × Nat × List (Nat × Nat)
+  | .boot warm => (.sameWX, 4096, 0x800000, [(6, 7)] ++ (if warm then [(7, 8), (2046, 2048)] else []))
+  | .smpNet => (.sameWX, 4096, 0x1000000, elfSmpReserved)
+  | .k1Host => (.accumulate, 0x400000, 0x800000, [(0, 1024)])
+  | .k3Host => (.exclusive, 0x400000, 0x800000, [(0, 1024), (8192, 16384)])
+  | .k4Linked => (.exclusive, 0x10000, 0x200000, [(0, 16), (512, 8192)])
+
+/-- K1's already-loaded host image guards unsigned offset addition (`2^64 - 1`); file-backed
+    loaders (`boot`, `smpNet`, `k3Host`, `k4Linked`) enforce `offset + filesz ≤ fileSize`. -/
+def elfProfileFileLimit (path : ElfLoadPath) (fileSize : Nat) : Nat :=
+  match path with
+  | .k1Host => 2^64 - 1
+  | _ => fileSize
+
+/-- K4 additionally requires exactly one RX and one RW header, in either order, with RX
+    starting at the fixed entry. Empty headers are omitted before the other paths' checks. -/
+def elfProfileShape (path : ElfLoadPath) (loads : List ElfLoad) : Bool :=
+  match path, loads with
+  | .k4Linked, [a, b] =>
+    ((a.flags == 5#32) && (a.addr == 0x10000) && (b.flags == 6#32)) ||
+    ((b.flags == 5#32) && (b.addr == 0x10000) && (a.flags == 6#32))
+  | .k4Linked, _ => false
+  | _, _ => true
+
+/-- Security-relevant projection after parsing and layout selection for each source path. -/
+def elfProfileCheck (path : ElfLoadPath) (fileSize : Nat) (ss : List ElfLoad) : Bool :=
+  let (policy, lo, hi, reserved) := elfLoadProfile path
+  elfLoadsCheck policy lo hi (elfProfileFileLimit path fileSize) reserved ss && elfProfileShape path ss
+
+private theorem elf_load_checks {policy : ElfSharePolicy} {lo hi fileSize : Nat}
+    {reserved : List (Nat × Nat)} {ss : List ElfLoad}
+    (h : elfLoadsCheck policy lo hi fileSize reserved ss = true) :
+    (∀ s ∈ ss, elfLoadCheck lo hi fileSize reserved s = true) ∧
+      ss.Pairwise (fun a b => elfPairCheck policy a b = true) := by
+  induction ss with
+  | nil => simp
+  | cons s ss ih =>
+    simp only [elfLoadsCheck, Bool.and_eq_true, List.all_eq_true] at h
+    have ⟨hall, hpairs⟩ := ih h.2
+    exact ⟨fun t ht => (List.mem_cons.mp ht).elim (fun he => he ▸ h.1.1) (hall t),
+      List.pairwise_cons.mpr ⟨h.1.2, hpairs⟩⟩
+
+private theorem elf_incompatible {policy : ElfSharePolicy} {a b : ElfLoad}
+    (ha : a.flags.getLsbD 1 = true) (hax : a.flags.getLsbD 0 = false)
+    (hb : b.flags.getLsbD 0 = true) :
+    elfShareOK policy a b = false ∧ elfShareOK policy b a = false := by
+  have hor : ((a.flags ||| b.flags) &&& 3#32) = 3#32 := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    by_cases h0 : i = 0
+    · subst i; simp [hb]
+    by_cases h1 : i = 1
+    · subst i; simp [ha]
+    have hbit : (3#32).getLsbD i = false := by
+      apply BitVec.getLsbD_of_ge (w := 2) (x := 3#2) <;> omega
+    simp [hbit]
+  have hne : a.flags &&& 3#32 ≠ b.flags &&& 3#32 := by
+    intro he
+    have := congrArg (fun x : BitVec 32 => x.getLsbD 0) he
+    simp only [BitVec.getLsbD_and] at this
+    change (a.flags.getLsbD 0 && true) = (b.flags.getLsbD 0 && true) at this
+    rw [hax, hb] at this
+    cases this
+  cases policy <;> simp [elfShareOK, hor, BitVec.or_comm b.flags a.flags, hne, Ne.symm hne]
+
+private theorem elf_pair_from_mem {policy : ElfSharePolicy} {ss : List ElfLoad} {a b : ElfLoad}
+    (hp : ss.Pairwise (fun x y => elfPairCheck policy x y = true)) (ha : a ∈ ss) (hb : b ∈ ss) :
+    a = b ∨ elfPairCheck policy a b = true ∨ elfPairCheck policy b a = true := by
+  induction ss with
+  | nil => cases ha
+  | cons s ss ih =>
+    have ⟨hs, ht⟩ := List.pairwise_cons.mp hp
+    rcases List.mem_cons.mp ha with he | ha
+    · subst a
+      rcases List.mem_cons.mp hb with he | hb
+      · exact Or.inl he.symm
+      · exact Or.inr (Or.inl (hs b hb))
+    · rcases List.mem_cons.mp hb with he | hb
+      · subst b; exact Or.inr (Or.inr (hs a ha))
+      · exact ih ht ha hb
+
+/-- Per-page bitwise-OR accumulated permission flags across all segments covering page `p`. -/
+def elfPageAccumFlags (p : Nat) (ss : List ElfLoad) : BitVec 32 :=
+  ss.foldl (fun acc s =>
+    if (elfLoadPages s).1 ≤ p && p < (elfLoadPages s).2 then acc ||| s.flags else acc) 0#32
+
+/-- Readable and overflow-safe loads with no W+X (pairwise or per-page accumulated) or reserved physical page. -/
+def ElfLoadSafety (fileLimit : Nat) (reserved : List (Nat × Nat)) (ss : List ElfLoad) : Prop :=
+  (∀ s ∈ ss, s.flags.getLsbD 2 = true ∧ s.addr + s.memsz + 4095 < 2^64 ∧
+    (0 < s.filesz → s.offset + s.filesz ≤ fileLimit)) ∧
+  (∀ p : Nat, ¬ ((∃ a ∈ ss, a.flags.getLsbD 1 = true ∧
+        (elfLoadPages a).1 ≤ p ∧ p < (elfLoadPages a).2) ∧
+      (∃ b ∈ ss, b.flags.getLsbD 0 = true ∧
+        (elfLoadPages b).1 ≤ p ∧ p < (elfLoadPages b).2))) ∧
+  (∀ p : Nat, (elfPageAccumFlags p ss &&& 3#32) ≠ 3#32) ∧
+  (∀ s ∈ ss, ∀ p, (elfLoadPages s).1 ≤ p → p < (elfLoadPages s).2 →
+    p ≠ 0 ∧ ∀ r ∈ reserved, ¬ (r.1 ≤ p ∧ p < r.2))
+
+private theorem elf_load_page_safety (policy : ElfSharePolicy) (lo hi fileLimit : Nat)
+    (reserved : List (Nat × Nat)) (ss : List ElfLoad)
+    (h : elfLoadsCheck policy lo hi fileLimit reserved ss = true) : ElfLoadSafety fileLimit reserved ss := by
+  unfold ElfLoadSafety
+  have ⟨hload, hpairs⟩ := elf_load_checks h
+  simp only [elfLoadCheck, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq,
+    List.all_eq_true] at hload
+  have hnowx : ∀ p : Nat, ¬ ((∃ a ∈ ss, a.flags.getLsbD 1 = true ∧
+        (elfLoadPages a).1 ≤ p ∧ p < (elfLoadPages a).2) ∧
+      (∃ b ∈ ss, b.flags.getLsbD 0 = true ∧
+        (elfLoadPages b).1 ≤ p ∧ p < (elfLoadPages b).2)) := by
+    intro p ⟨⟨a, ha, hw, hap, hpa⟩, ⟨b, hb, hx, hbp, hpb⟩⟩
+    have hax := (hload a ha).1.2
+    rw [hw, Bool.true_and] at hax
+    have ⟨hab, hba⟩ := elf_incompatible (policy := policy) hw hax hx
+    rcases elf_pair_from_mem hpairs ha hb with he | hab' | hba'
+    · subst b; rw [hax] at hx; cases hx
+    · simp [elfPairCheck, hab] at hab'; omega
+    · simp [elfPairCheck, hba] at hba'; omega
+  refine ⟨?_, hnowx, ?_, ?_⟩
+  · intro s hs
+    have ⟨⟨⟨⟨hb, _⟩, hr⟩, _⟩, _⟩ := hload s hs
+    exact ⟨hr, by omega, fun _ => by omega⟩
+  · intro p hwx
+    have haccum : ∀ (k : Nat) (xs : List ElfLoad) (acc : BitVec 32),
+        (xs.foldl (fun a s =>
+          if (elfLoadPages s).1 ≤ p && p < (elfLoadPages s).2 then a ||| s.flags else a) acc).getLsbD k = true →
+        acc.getLsbD k = true ∨
+          ∃ s ∈ xs, s.flags.getLsbD k = true ∧ (elfLoadPages s).1 ≤ p ∧ p < (elfLoadPages s).2 := by
+      intro k xs
+      induction xs with
+      | nil => intro acc hbit; exact Or.inl hbit
+      | cons s xs ih =>
+        intro acc hbit
+        simp only [List.foldl_cons] at hbit
+        rcases ih _ hbit with hacc | ⟨t, ht, htk, htlo, hthi⟩
+        · by_cases hcov : (elfLoadPages s).1 ≤ p && p < (elfLoadPages s).2
+          · simp only [hcov, ↓reduceIte, BitVec.getLsbD_or, Bool.or_eq_true] at hacc
+            rcases hacc with hacc | hsk
+            · exact Or.inl hacc
+            · simp only [Bool.and_eq_true, decide_eq_true_eq] at hcov
+              exact Or.inr ⟨s, List.mem_cons_self, hsk, hcov.1, hcov.2⟩
+          · simp only [hcov, Bool.false_eq_true, ↓reduceIte] at hacc
+            exact Or.inl hacc
+        · exact Or.inr ⟨t, List.mem_cons_of_mem s ht, htk, htlo, hthi⟩
+    have h1 : (elfPageAccumFlags p ss).getLsbD 1 = true := by
+      have hg := congrArg (fun v => v.getLsbD 1) hwx
+      simp only [BitVec.getLsbD_and] at hg
+      have h31 : (3#32).getLsbD 1 = true := by decide
+      rw [h31, Bool.and_true] at hg
+      exact hg
+    have h0 : (elfPageAccumFlags p ss).getLsbD 0 = true := by
+      have hg := congrArg (fun v => v.getLsbD 0) hwx
+      simp only [BitVec.getLsbD_and] at hg
+      have h30 : (3#32).getLsbD 0 = true := by decide
+      rw [h30, Bool.and_true] at hg
+      exact hg
+    rcases haccum 1 ss 0#32 h1 with hzero | hW
+    · cases (by decide : (0#32).getLsbD 1 = false) ▸ hzero
+    rcases haccum 0 ss 0#32 h0 with hzero | hX
+    · cases (by decide : (0#32).getLsbD 0 = false) ▸ hzero
+    exact hnowx p ⟨hW, hX⟩
+  · intro s hs p hlow hhigh
+    have ⟨⟨⟨⟨hb, _⟩, _⟩, _⟩, hr⟩ := hload s hs
+    simp only [elfLoadPages] at hlow hhigh
+    refine ⟨by omega, ?_⟩
+    intro r hm ⟨hlo, hhi⟩
+    have hc := hr r hm
+    simp only [elfByteClear, decide_eq_true_eq] at hc
+    omega
+
+/-- T23: every list accepted by the boot/warm, SMP+Net, K1-host, K3-host, or linked K4
+    security projection is free of W+X and of overlap with its reserved pages, including
+    PA 0. The result covers the modeled `PT_LOAD`s, not unrelated later PTE writes. -/
+theorem elf64_load_page_wx_reserved_sound (path : ElfLoadPath) (fileSize : Nat) (ss : List ElfLoad)
+    (h : elfProfileCheck path fileSize ss = true) :
+    ElfLoadSafety (elfProfileFileLimit path fileSize) (elfLoadProfile path).2.2.2 ss := by
+  rcases he : elfLoadProfile path with ⟨policy, lo, hi, reserved⟩
+  simp only [elfProfileCheck, he, Bool.and_eq_true] at h
+  exact elf_load_page_safety policy lo hi _ reserved ss h.1
+
+/-! ### T24: x86-64 return window and supervisor entry flags -/
+
+def k3SysretOK (rip rsp ersp flags : BitVec 64) : Bool :=
+  decide ((rip - 0x40000000#64).toNat < 8192 ∧ (ersp - rsp).toNat ≤ 4096) &&
+    ((flags &&& ~~~0xed7#64) == 0#64) && flags.getLsbD 1
+
+def k4SysretOK (rip rsp : BitVec 64) : Bool :=
+  ((rip >>> 12) == 0x8000000#64) && ((rsp >>> 12) == 0x8000002#64)
+
+/-- Boot's range check and PTE permission checks, with the latter supplied as inputs. -/
+def bootSysretOK (rip rsp : BitVec 64) (rxPte rwStackPte : Bool) : Bool :=
+  decide (0x40000000 ≤ rip.toNat ∧ rip.toNat < 0x40020000 ∧
+    0x4001f000 < rsp.toNat ∧ rsp.toNat ≤ 0x40020000) && rxPte && rwStackPte
+
+/-- Boot rewrites the saved user flags before returning; unlike K3, it masks off DF too. -/
+def bootSysretFlags (flags : BitVec 64) : BitVec 64 := (flags &&& 0x8d5#64) ||| 2#64
+
+/-- K4 unconditionally loads `R11 = 2` before `SYSRETQ`, discarding any untrusted flags. -/
+def k4SysretFlags (_flags : BitVec 64) : BitVec 64 := 2#64
+
+/-- The architectural SYSCALL flag update, independent of the return R11. -/
+def syscallFlags (fmask flags : BitVec 64) : BitVec 64 := flags &&& ~~~fmask
+
+/-- Live flags after the IDT wrapper runs both flag clears (or their mask equivalent). -/
+def idtClacCldFlags (flags : BitVec 64) : BitVec 64 :=
+  (flags &&& ~~~0x40000#64) &&& ~~~0x400#64
+
+private theorem sysret_subset_flags {flags allowed : BitVec 64}
+    (h : flags &&& ~~~allowed = 0#64) (hm : ~~~allowed &&& 0x47100#64 = 0x47100#64) :
+    flags &&& 0x47100#64 = 0#64 := by
+  rw [← hm, ← BitVec.and_assoc, h, BitVec.zero_and]
+
+/-- T24: K3's unsigned subtract/compare and K4's exact PFN test keep every accepted
+    target in the lower canonical half. The return forbids TF, IOPL, NT and AC. DF is
+    allowed at K3 user return, but SYSCALL and the two-clear IDT path remove it and AC
+    before supervisor code. K1 and boot have distinct FMASK constants with the same two clears. -/
+theorem x64_sysret_window_entry_flags_sound :
+    (∀ rip rsp ersp flags, k3SysretOK rip rsp ersp flags = true →
+      0x40000000 ≤ rip.toNat ∧ rip.toNat < 0x40002000 ∧ rip.toNat < 2^47 ∧
+      (4096 ≤ ersp.toNat → ersp.toNat - 4096 ≤ rsp.toNat ∧ rsp.toNat ≤ ersp.toNat) ∧
+      flags &&& 0x47100#64 = 0#64 ∧ flags.getLsbD 1 = true) ∧
+    (∀ rip rsp flags, k4SysretOK rip rsp = true →
+      0x8000000000 ≤ rip.toNat ∧ rip.toNat < 0x8000001000 ∧ rip.toNat < 2^47 ∧
+      0x8000002000 ≤ rsp.toNat ∧ rsp.toNat < 0x8000003000 ∧
+      (k4SysretFlags flags &&& 0x47100#64) = 0#64) ∧
+    (∀ rip rsp rxPte rwStackPte flags, bootSysretOK rip rsp rxPte rwStackPte = true →
+      rip.toNat < 2^47 ∧ (bootSysretFlags flags &&& 0x47100#64) = 0#64) ∧
+    (∀ flags, (syscallFlags 0x57700#64 flags &&& 0x40400#64) = 0#64 ∧
+      (syscallFlags 0x47700#64 flags &&& 0x40400#64) = 0#64 ∧
+      (syscallFlags 0x3f7fd5#64 flags &&& 0x40400#64) = 0#64 ∧
+      (idtClacCldFlags flags &&& 0x40400#64) = 0#64) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro rip rsp ersp flags h
+    simp only [k3SysretOK, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    have ⟨⟨⟨hr, hs⟩, hf⟩, hb⟩ := h
+    rw [BitVec.toNat_sub] at hr hs
+    change (2^64 - 0x40000000 + rip.toNat) % 2^64 < 8192 at hr
+    have hlim := rip.isLt
+    have hlo : 0x40000000 ≤ rip.toNat := by omega
+    have hhi : rip.toNat < 0x40002000 := by omega
+    refine ⟨hlo, hhi, by omega, ?_, sysret_subset_flags hf (by decide), hb⟩
+    intro hslo
+    have hsp := rsp.isLt
+    have htop := ersp.isLt
+    omega
+  · intro rip rsp flags h
+    simp only [k4SysretOK, Bool.and_eq_true, beq_iff_eq] at h
+    have hr := congrArg BitVec.toNat h.1
+    have hs := congrArg BitVec.toNat h.2
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at hr hs
+    change rip.toNat / 4096 = 0x8000000 at hr
+    change rsp.toNat / 4096 = 0x8000002 at hs
+    exact ⟨by omega, by omega, by omega, by omega, by omega, by simp [k4SysretFlags]⟩
+  · intro rip rsp rx rw flags h
+    simp only [bootSysretOK, Bool.and_eq_true, decide_eq_true_eq] at h
+    refine ⟨by omega, ?_⟩
+    rw [bootSysretFlags, BitVec.and_or_distrib_right, BitVec.and_assoc]
+    change (flags &&& 0#64) ||| 0#64 = 0#64
+    simp
+  · intro flags
+    simp only [syscallFlags, idtClacCldFlags, BitVec.and_assoc]
+    change flags &&& 0#64 = 0#64 ∧ flags &&& 0#64 = 0#64 ∧
+      flags &&& 0#64 = 0#64 ∧ flags &&& 0#64 = 0#64
+    simp
+
+/-! ### T25: K3 four-PTE empty-group teardown -/
+
+/-- Only a present, pool-owned PTE (K3 bit 9, not the generic MOVED bit) can free a frame. -/
+def k3OwnedPte (pte : BitVec 64) : Bool := (pte &&& 513#64) == 513#64
+
+/-- Typed Alien-S's logical shifts isolate the 40-bit physical page number. -/
+def k3PtePfn (pte : BitVec 64) : BitVec 64 := (pte <<< 12) >>> 24
+
+/-- C's pool-relative index: mask PA bits first, then subtract the pool base with wrapping. -/
+def k3CPoolIndex (pte : BitVec 64) : BitVec 64 :=
+  ((pte &&& 4503599627366400#64) - 33554432#64) >>> 12
+
+/-- `none` is an ignored entry; `some none` is a corrupt owned mapping; `some (some p)`
+    is a reclaim of absolute PFN `p`. Corruption is sticky but never stops the walk. -/
+def k3PteAction (pte : BitVec 64) : Option (Option Nat) :=
+  if k3OwnedPte pte then
+    let p := k3PtePfn pte
+    if (p - 8200#64).toNat < 8184 then some (some p.toNat) else some none
+  else none
+
+/-- The C per-entry action, expressed in absolute PFNs for comparison. -/
+def k3CPteAction (pte : BitVec 64) : Option (Option Nat) :=
+  if k3OwnedPte pte then
+    let f := k3CPoolIndex pte
+    if (f - 8#64).toNat < 8184 then some (some (8192 + f.toNat)) else some none
+  else none
+
+private theorem k3_c_phys_mask (pte : BitVec 64) :
+    pte &&& 4503599627366400#64 = k3PtePfn pte <<< 12 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft]
+  have hm : (4503599627366400#64).getLsbD i = (decide (i < 52) && decide (12 ≤ i)) := by
+    have he : (4503599627366400#64) = (0xffffffffff#64 <<< 12) := by decide
+    rw [he, BitVec.getLsbD_shiftLeft]
+    rw [BitVec.getLsbD_ofNat]
+    rw [show (1099511627775 : Nat) = 2^40 - 1 by decide]
+    have hi' : i - 12 < 64 := by omega
+    simp only [hi', decide_true, Bool.true_and]
+    rw [Nat.testBit_two_pow_sub_one]
+    by_cases h : i < 12
+    · simp [h, show ¬12 ≤ i by omega]
+    · simp [hi, h, show 12 ≤ i by omega, show i - 12 < 40 ↔ i < 52 by omega]
+  rw [hm]
+  unfold k3PtePfn
+  rw [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_shiftLeft]
+  by_cases hlow : i < 12
+  · simp [hlow, show ¬12 ≤ i by omega]
+  · simp [hi, hlow, show 12 ≤ i by omega, show ¬(24 + (i - 12) < 12) by omega,
+      show 24 + (i - 12) < 64 ↔ i < 52 by omega, show 24 + (i - 12) - 12 = i by omega, Bool.and_comm]
+
+private theorem k3_entry_actions_eq (pte : BitVec 64) : k3PteAction pte = k3CPteAction pte := by
+  unfold k3PteAction k3CPteAction
+  by_cases hp : k3OwnedPte pte = true
+  · simp only [hp, ↓reduceIte]
+    let p := (k3PtePfn pte).toNat
+    have hb : p < 2^40 := by
+      have h := BitVec.toNat_ushiftRight_lt (pte <<< 12) 24 (by decide)
+      exact h
+    have hc : (k3CPoolIndex pte).toNat = (2^52 - 8192 + p) % 2^52 := by
+      unfold k3CPoolIndex
+      rw [k3_c_phys_mask, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow,
+        BitVec.toNat_sub, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+      change ((2^64 - 33554432 + (p * 4096) % 2^64) % 2^64) / 4096 = _
+      omega
+    simp only [BitVec.toNat_sub]
+    change (if (2^64 - 8200 + p) % 2^64 < 8184 then _ else _) =
+      (if (2^64 - 8 + (k3CPoolIndex pte).toNat) % 2^64 < 8184 then _ else _)
+    rw [hc]
+    by_cases hwin : 8200 ≤ p ∧ p < 16384
+    · rw [ite_eq_left (by omega), ite_eq_left (by omega)]
+      congr 2
+      omega
+    · rw [ite_eq_right (by omega), ite_eq_right (by omega)]
+  · simp [hp]
+
+/-- A running teardown result. The ordered log is stronger than the requested reclaimed
+    set and implies the same bitmap effect (clearing the same bits, even with aliases). -/
+structure K3Teardown where
+  freed : List Nat := []
+  status : Int := 0
+  deriving DecidableEq
+
+def k3ApplyPte (action : BitVec 64 → Option (Option Nat)) (s : K3Teardown) (pte : BitVec 64) : K3Teardown :=
+  match action pte with
+  | none => s
+  | some none => { s with status := -2 }
+  | some (some p) => { s with freed := p :: s.freed }
+
+/-- Visit every raw entry in table order. The log records reclaims in reverse order. -/
+def k3LinearTeardown (pt : List (BitVec 64)) : K3Teardown :=
+  pt.foldl (k3ApplyPte k3PteAction) {}
+
+/-- Fast path: an all-zero OR skips four entries, otherwise all four are visited. The
+    remainder case is unused for the actual 4096-byte, 512-entry page table. -/
+def k3GroupTeardown (action : BitVec 64 → Option (Option Nat))
+    (s : K3Teardown) : List (BitVec 64) → K3Teardown
+  | a :: b :: c :: d :: rest =>
+    let next := if ((a ||| b) ||| (c ||| d)) = 0#64 then s
+      else (k3ApplyPte action (k3ApplyPte action (k3ApplyPte action (k3ApplyPte action s a) b) c) d)
+    k3GroupTeardown action next rest
+  | rest => rest.foldl (k3ApplyPte action) s
+
+private theorem k3_group_eq (action : BitVec 64 → Option (Option Nat)) (hzero : action 0#64 = none)
+    (pt : List (BitVec 64)) (s : K3Teardown) :
+    k3GroupTeardown action s pt = pt.foldl (k3ApplyPte action) s := by
+  match pt with
+  | [] | [_] | [_, _] | [_, _, _] => rfl
+  | a :: b :: c :: d :: rest =>
+    rw [k3GroupTeardown, k3_group_eq action hzero rest]
+    by_cases h : ((a ||| b) ||| (c ||| d)) = 0#64
+    · rw [ite_eq_left h]
+      rcases (by simpa only [BitVec.or_eq_zero_iff] using h :
+          (a = 0#64 ∧ b = 0#64) ∧ c = 0#64 ∧ d = 0#64) with ⟨⟨rfl, rfl⟩, rfl, rfl⟩
+      simp only [List.foldl_cons, k3ApplyPte, hzero]
+    · rw [ite_eq_right h]
+      rfl
+
+private theorem k3_bitmap_location (p : Nat) (hlo : 8200 ≤ p) (hhi : p < 16384) :
+    ((p / 8) &&& 1016, p % 64) = (8 * ((p - 8192) / 64), (p - 8192) &&& 63) := by
+  let off := (p / 8) &&& 1016
+  have hlow : off % 8 = 0 := by
+    change ((p / 8) &&& 1016) % 2^3 = 0
+    rw [Nat.and_mod_two_pow]
+    change ((p / 8) % 8 &&& 0) = 0
+    exact Nat.and_zero _
+  have hshift : off >>> 3 = (p / 64) % 128 := by
+    change ((p / 8) &&& 1016) >>> 3 = _
+    rw [Nat.shiftRight_and_distrib, Nat.shiftRight_eq_div_pow]
+    change ((p / 8 / 8) &&& 127) = _
+    rw [show (127 : Nat) = 2^7 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]
+    omega
+  have hdiv : off / 8 = (p / 64) % 128 := by
+    rw [Nat.shiftRight_eq_div_pow] at hshift
+    exact hshift
+  have hoff : off = 8 * ((p - 8192) / 64) := by omega
+  have hbit : (p - 8192) &&& 63 = p % 64 := by
+    rw [show (63 : Nat) = 2^6 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]
+    omega
+  rw [hbit]
+  exact congrArg (fun byte => (byte, p % 64)) hoff
+
+/-- Bitmap state after clearing every reclaimed PFN in `freed`. -/
+def k3BitmapClear (bm : Nat → Bool) (freed : List Nat) : Nat → Bool :=
+  freed.foldl (fun b p i => if i == p then false else b i) bm
+
+/-- T25: both K3 fast walks produce exactly the linear walk's reclaim log, status, and
+    resulting frame-bitmap state on all 512-word tables, including malformed PTEs. A `Vector`
+    fixes the table size; no PTE well-formedness precondition is needed. The bitmap and table
+    slices are assumed valid and non-aliasing, as in the quiescent teardown call. The final
+    conjunct identifies each valid PFN's common bitmap word offset and x86-64 shift count. -/
+theorem k3_teardown_four_pte_exact (pt : Vector (BitVec 64) 512) :
+    k3GroupTeardown k3PteAction {} pt.toList = k3LinearTeardown pt.toList ∧
+    k3GroupTeardown k3CPteAction {} pt.toList = k3LinearTeardown pt.toList ∧
+    (∀ bm : Nat → Bool,
+      k3BitmapClear bm (k3GroupTeardown k3PteAction {} pt.toList).freed =
+        k3BitmapClear bm (k3LinearTeardown pt.toList).freed ∧
+      k3BitmapClear bm (k3GroupTeardown k3CPteAction {} pt.toList).freed =
+        k3BitmapClear bm (k3LinearTeardown pt.toList).freed) ∧
+    (∀ p : Nat, 8200 ≤ p → p < 16384 →
+      ((p / 8) &&& 1016, p % 64) = (8 * ((p - 8192) / 64), (p - 8192) &&& 63)) := by
+  have hact : k3CPteAction = k3PteAction := funext (fun pte => (k3_entry_actions_eq pte).symm)
+  rw [hact]
+  have hlin : k3GroupTeardown k3PteAction {} pt.toList = k3LinearTeardown pt.toList :=
+    k3_group_eq _ rfl _ _
+  refine ⟨hlin, hlin, ?_, k3_bitmap_location⟩
+  intro bm
+  rw [hlin]
+  exact ⟨rfl, rfl⟩
+
+/-! ### T26: SEND grant and destination revocation in staged IPC -/
+
+private theorem staged_quarantine_final {s : StagedState} {x : XferRes}
+    (h : StagedInv s) (hx : x ∈ s.xfers) (hd : (s.sendOk x.slot && s.dstOk x.dst) = false) :
+    NeverDelivered x (stagedStep s (.commit x.xid true)).2 := by
+  have hi := stagedStep_inv h (.commit x.xid true)
+  simp only [stagedStep, find_of_mem h.xSorted hx, stagedCommitFor, Bool.not_true,
+    Bool.false_eq_true, ↓reduceIte, hd] at hi ⊢
+  refine ⟨hi, h.xBelow x hx, ?_, (h.pendClean x hx).2, Or.inr (nd_resolved_of_drop rfl)⟩
+  intro q hq
+  rcases List.mem_append.mp hq with hq | hq
+  · exact (h.pendClean x hx).1 q hq
+  · simp at hq
+
+private theorem staged_grant_preserves_payload (s : StagedState) (slot : Nat) :
+    let next := (stagedStep s (.grantSend slot)).2
+    next.nextIpc = s.nextIpc ∧ next.nextXid = s.nextXid ∧ next.queue = s.queue ∧
+      next.xfers = s.xfers ∧ next.reclaimed = s.reclaimed ∧ next.audit = s.audit ∧
+      next.dstOk = s.dstOk ∧ next.sendRetired = s.sendRetired := by
+  simp only [stagedStep]
+  split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem staged_revoke_dst_deny (s : StagedState) (dst : Nat) :
+    let denied := (stagedStep s (.revokeDst dst)).2
+    denied.dstOk dst = false ∧ denied.sendOk = s.sendOk ∧ denied.queue = s.queue ∧
+      (∀ fid slot, stagedStep denied (.sendMove fid dst slot) = (false, denied)) ∧
+      (∀ fid slot er, stagedStep denied (.reserve fid dst slot er) = (false, denied)) ∧
+      stagedStep denied (.recv dst) = (false, denied) := by
+  let denied := (stagedStep s (.revokeDst dst)).2
+  have hd : denied.dstOk dst = false := by simp [denied, stagedStep]
+  refine ⟨hd, rfl, rfl, ?_, ?_, ?_⟩
+  · intro fid slot; simp [stagedStep]
+  · intro fid slot er; simp [stagedStep]
+  · simp [stagedStep]
+
+private theorem staged_commit_requires_both {s : StagedState} {x : XferRes}
+    (h : StagedInv s) (hx : x ∈ s.xfers) (er : Bool) :
+    (∃ e ∈ (stagedStep s (.commit x.xid er)).2.queue, e.origin = some x.xid) →
+      s.sendOk x.slot = true ∧ s.dstOk x.dst = true := by
+  intro ⟨e, he, ho⟩
+  cases hb : s.sendOk x.slot && s.dstOk x.dst with
+  | true => simpa only [Bool.and_eq_true] using hb
+  | false =>
+    rw [(staged_commit_revoked_step h hx hb er).1] at he
+    exact False.elim ((h.pendClean x hx).2 e he ho)
+
+/-- T26: granting fresh SEND authority neither issues a sequence nor changes reservations,
+    queues, or kernel custody. It cannot reauthorize a pending reservation. Revoking the
+    destination denies new send/reserve/receive operations, and an admitted commit of a
+    pending transfer to that destination is a quarantine, not a delivery. T22's commit-time
+    requirement for the reservation's own SEND slot holds in every reachable state. -/
+theorem staged_grant_send_revoke_dst_sound :
+    (∀ s slot, StagedInv s →
+      let next := (stagedStep s (.grantSend slot)).2
+      StagedInv next ∧ next.nextIpc = s.nextIpc ∧ next.nextXid = s.nextXid ∧ next.queue = s.queue ∧
+      next.xfers = s.xfers ∧ next.reclaimed = s.reclaimed ∧ next.audit = s.audit ∧
+      (∀ x ∈ s.xfers, next.sendOk x.slot = s.sendOk x.slot) ∧
+      (stagedGrantFresh s slot = true → next.sendOk slot = true) ∧
+      (s.sendRetired slot = true → stagedStep s (.grantSend slot) = (false, s))) ∧
+    (∀ s dst,
+      let denied := (stagedStep s (.revokeDst dst)).2
+      denied.dstOk dst = false ∧ denied.sendOk = s.sendOk ∧ denied.queue = s.queue ∧
+      (∀ fid slot, stagedStep denied (.sendMove fid dst slot) = (false, denied)) ∧
+      (∀ fid slot er, stagedStep denied (.reserve fid dst slot er) = (false, denied)) ∧
+      stagedStep denied (.recv dst) = (false, denied)) ∧
+    (∀ s x, StagedInv s → x ∈ s.xfers →
+      let denied := (stagedStep s (.revokeDst x.dst)).2
+      let c := stagedStep denied (.commit x.xid true)
+      stagedStep denied (.commit x.xid false) = (false, denied) ∧
+      c.1 = true ∧ c.2.audit = s.audit ++ [.quarantine x.xid] ∧
+      c.2.queue = s.queue ∧ c.2.nextIpc = s.nextIpc ∧ x.fid ∈ c.2.reclaimed ∧ x ∉ c.2.xfers ∧
+      ∀ ops, NeverDelivered x (stagedRun c.2 ops)) ∧
+    (∀ s ops x er, StagedInv s →
+      let before := stagedRun s ops
+      x ∈ before.xfers →
+      (∃ e ∈ (stagedStep before (.commit x.xid er)).2.queue, e.origin = some x.xid) →
+      before.sendOk x.slot = true ∧ before.dstOk x.dst = true) := by
+  refine ⟨?_, staged_revoke_dst_deny, ?_, ?_⟩
+  · intro s slot h
+    have ⟨hi, hxid, hq, hx, hr, ha, _, _⟩ := staged_grant_preserves_payload s slot
+    refine ⟨stagedStep_inv h _, hi, hxid, hq, hx, hr, ha, ?_, ?_, ?_⟩
+    · intro x hmem
+      by_cases hg : stagedGrantFresh s slot = true
+      · simp [stagedStep, hg, staged_grant_not_pending hg hmem]
+      · simp [stagedStep, hg]
+    · intro hg; simp [stagedStep, hg]
+    · intro hret; simp [stagedStep, stagedGrantFresh, hret]
+  · intro s x h hx
+    let denied := (stagedStep s (.revokeDst x.dst)).2
+    have hi : StagedInv denied := stagedStep_inv h _
+    have hd : (denied.sendOk x.slot && denied.dstOk x.dst) = false := by
+      rw [(staged_revoke_dst_deny s x.dst).1, Bool.and_false]
+    have hc := staged_commit_never_exhausted hi hx
+    have ⟨hq, hseq, ha, _⟩ := staged_commit_revoked_step hi hx hd true
+    have ⟨hlog, hrec, hgone⟩ := ha hc
+    have hfail : stagedStep denied (.commit x.xid false) = (false, denied) := by
+      simp only [stagedStep, find_of_mem hi.xSorted hx, stagedCommitFor, Bool.not_false, ↓reduceIte]
+    exact ⟨hfail, hc, hlog, hq, hseq, hrec, hgone, fun ops =>
+      nd_run ops _ (staged_quarantine_final hi hx hd)⟩
+  · intro s ops x er h before hx hdeliver
+    exact staged_commit_requires_both (stagedRun_inv ops s h) hx er hdeliver
+
+/-! ### T23 through T26 non-vacuity -/
+
+private def wave14Rx : ElfLoad := ⟨0x10000, 0x800, 0x1000, 0x800, 5#32⟩
+private def wave14Rw : ElfLoad := ⟨0x11000, 0x1000, 0x2000, 0x800, 6#32⟩
+
+private def wave14Ptes : List (BitVec 64) :=
+  [0x2000201#64, 0x2008201#64, 0x2009200#64, 0x200a001#64] ++ List.replicate 507 0#64 ++ [0x8000000003fff201#64]
+
+private theorem k3_fold_zeros (n : Nat) (s : K3Teardown) :
+    (List.replicate n 0#64).foldl (k3ApplyPte k3PteAction) s = s := by
+  induction n with
+  | zero => rfl
+  | succ n ih => rw [List.replicate_succ, List.foldl_cons]; exact ih
+
+private theorem wave14_linear_reclaims :
+    k3LinearTeardown wave14Ptes = { freed := [16383, 8200], status := -2 } := by
+  simp only [k3LinearTeardown, wave14Ptes, List.foldl_append, k3_fold_zeros]
+  rfl
+
+private def wave14StageStart : StagedState := stagedInit (fun slot => slot == 1) (fun _ => true)
+
+private def wave14StageTrace : List StagedOp :=
+  [.reserve 7 2 1 true, .reserve 8 3 1 true, .sendMove 9 2 1, .revokeDst 2, .recv 2,
+   .commit 0 false, .commit 0 true, .grantSend 3, .sendMove 10 3 3, .commit 1 true]
+
+/-- Concrete accepted ELF/return contexts, a 512-word teardown with a static error followed
+    by valid frees, and a trace with an authorized grant, quarantine, and successful commit. -/
+theorem wave14_nonvacuity_witness :
+    elfProfileCheck .smpNet 0x3000 [wave14Rx, wave14Rw] = true ∧
+    elfProfileCheck (.boot true) 0x3000 [wave14Rx, wave14Rw] = true ∧
+    elfProfileCheck .k1Host 0 [{ wave14Rx with addr := 0x400000 }, { wave14Rw with addr := 0x401000 }] = true ∧
+    elfProfileCheck .k1Host 0 [{ wave14Rx with addr := 0x400000, flags := 7#32 }] = false ∧
+    elfProfileCheck .k1Host 0 [{ wave14Rx with addr := 0x400000 }, { wave14Rw with addr := 0x400800 }] = false ∧
+    elfProfileCheck .k3Host 0x3000 [{ wave14Rx with addr := 0x400000 }, { wave14Rw with addr := 0x401000 }] = true ∧
+    elfProfileCheck .k3Host 0x1000 [{ wave14Rx with addr := 0x400000 }] = false ∧
+    elfProfileCheck .k4Linked 0x4000 [ { wave14Rw with addr := 0x12000 }, { wave14Rx with memsz := 0x2000 } ] = true ∧
+    elfProfileCheck .smpNet 0x3000
+      [{ wave14Rw with addr := 0x10800, offset := 0x2800 }, wave14Rx] = false ∧
+    elfProfileCheck .smpNet 0x3000 [{ wave14Rx with addr := 0x6000 }] = false ∧
+    elfProfileCheck .smpNet 0x3000 [{ wave14Rx with addr := 0x1000000 }] = false ∧
+    elfProfileCheck .smpNet 0x3000 [{ wave14Rx with addr := 0x1800000 }] = false ∧
+    elfProfileCheck .smpNet 0x3000 [{ wave14Rx with addr := 0 }] = false ∧
+    k3SysretOK 0x40001fff#64 0x40010000#64 0x40011000#64 0x602#64 = true ∧
+    k3SysretOK 0x800000000000#64 0x40010000#64 0x40011000#64 2#64 = false ∧
+    k3SysretOK 0x40000000#64 0x40010000#64 0x40011000#64 0x102#64 = false ∧
+    k3SysretOK 0x40000000#64 0x40010000#64 0x40011000#64 0x3002#64 = false ∧
+    k3SysretOK 0x40000000#64 0x40010000#64 0x40011000#64 0x4002#64 = false ∧
+    k3SysretOK 0x40000000#64 0x40010000#64 0x40011000#64 0x40002#64 = false ∧
+    k3SysretOK 0x40000000#64 0x4000ffff#64 0x40011000#64 2#64 = false ∧
+    k4SysretOK 0x8000000040#64 0x8000002ff0#64 = true ∧
+    bootSysretOK 0x40000040#64 0x40020000#64 true true = true ∧
+    (syscallFlags 0x57700#64 0x40402#64) = 2#64 ∧ idtClacCldFlags 0x40402#64 = 2#64 ∧
+    wave14Ptes.length = 512 ∧
+    k3LinearTeardown wave14Ptes = { freed := [16383, 8200], status := -2 } ∧
+    k3GroupTeardown k3CPteAction {} wave14Ptes = { freed := [16383, 8200], status := -2 } ∧
+    StagedInv wave14StageStart ∧
+    (stagedStep wave14StageStart (.grantSend 3)).1 = true ∧
+    (stagedStep (stagedStep wave14StageStart (.revokeSend 1)).2 (.grantSend 1)).1 = false ∧
+    (stagedRun wave14StageStart wave14StageTrace).audit =
+      [.reserve 0, .reserve 1, .move 9 0, .quarantine 0, .move 10 1, .commit 1 2] ∧
+    (stagedRun wave14StageStart wave14StageTrace).reclaimed = [7] ∧
+    ((stagedRun wave14StageStart wave14StageTrace).queue.map (fun e => e.fid)) = [9, 10, 8] ∧
+    (stagedRun wave14StageStart wave14StageTrace).nextIpc = 3 ∧
+    (stagedRun wave14StageStart [.reserve 7 2 1 true, .revokeDst 2, .restoreDst 2, .commit 0 true]).audit =
+      [.reserve 0, .commit 0 0] ∧
+    (stagedRun wave14StageStart [.reserve 7 2 1 true, .revokeDst 2, .commit 0 true, .restoreDst 2, .commit 0 true]).audit =
+      [.reserve 0, .quarantine 0] := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by simp only [wave14Ptes, List.length_append, List.length_replicate, List.length_cons, List.length_nil],
+    wave14_linear_reclaims,
+    ?_, stagedInit_inv _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  rw [show k3CPteAction = k3PteAction from funext (fun pte => (k3_entry_actions_eq pte).symm),
+    k3_group_eq _ rfl]
+  exact wave14_linear_reclaims
 
 end AlienOS
