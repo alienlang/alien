@@ -593,7 +593,10 @@
              (et i64 (load-u16 net (+ rb 12))))
         (if (= et (le-word 8 0))
           (if (and (= d0 (load-u32 net K-H-MAC)) (= d1 (load-u16 net (+ K-H-MAC 4))))
-            (tail-leaf ip_rx net rb n tb)
+            ;; Broadcast IPv4 is never ours, even when the device reported ff:ff:ff:ff:ff:ff as our MAC.
+            (if (or (!= d1 65535) (!= d0 4294967295))
+              (tail-leaf ip_rx net rb n tb)
+              (progn (cnt! net K-C-DOTHER) (return 0)))
             (if (and (= d0 4294967295) (= d1 65535))
               (progn (cnt! net K-C-DOTHER) (return 0))
               (progn (cnt! net K-C-DETH) (return 0)))))
@@ -632,9 +635,12 @@
     ;; device's notification suppression flags. Returns the frame count.
     (def net_poll ((mmio (slice u8 mut)) (net (slice u8 mut)) (budget i64)) -> i64
       (if (< (len net) K-NETLEN) (return (at net -1)))
+      ;; A non-positive budget returns before the first ring access (whose MMIO alignment check could trap),
+      ;; exactly like the C twin.
+      (if (<= budget 0) (return 0))
       (let* ((last i64 (load-u64 net K-H-RXLAST))
              (n i64 (bit-and (- (shr (mmio-load-u32 net K-RXU) 16) last) 65535)))
-        (if (or (<= budget 0) (= n 0)) (return 0))
+        (if (= n 0) (return 0))
         (let ((tused i64 (shr (mmio-load-u32 net K-TXU) 16)))
           (fence-acq)
           (if (> n K-Q) (return -2))
