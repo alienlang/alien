@@ -945,15 +945,13 @@
               (xa-air-opt-loop-prop-hdrs (cdr rpo) fx (put rm h h2) (nth 1 res) t))
             (xa-air-opt-loop-prop-hdrs (cdr rpo) fx rm (if (null res) fm (nth 1 res)) changed)))))))
 
-;; Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across nested loop headers.
-(def xa-air-opt-loop-prop-facts (fn)
-  (let ((fx (xa-air-opt-loop-fcx fn)))
-    (if (null fx)
+;; Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across the nested loop headers of
+;; `fn`, given its already built (non-nil) function context `fx`.
+(def xa-air-opt-loop-prop-facts-fx (fn fx)
+  (let ((r (xa-air-opt-loop-prop-hdrs (vec-ref fx 4) fx (map) (map) nil)))
+    (if (not (cdr r))
       fn
-      (let ((r (xa-air-opt-loop-prop-hdrs (vec-ref fx 4) fx (map) (map) nil)))
-        (if (not (cdr r))
-          fn
-          (xa-air-opt-opt-rebuild-or-noop fn fx (car r)))))))
+      (xa-air-opt-opt-rebuild-or-noop fn fx (car r)))))
 
 ;; Rebuilds `fn` from `fx` with replaced blocks `rm`.
 (def xa-air-opt-opt-rebuild-or-noop (fn fx rm)
@@ -2414,29 +2412,43 @@
 
 ;; Runs `kind` until no loop is left, the budget is spent or the function has grown past 600 blocks: (fn done count).
 (def xa-air-opt-loop-phase (kind fn done (cnt i64) (left i64))
-  (let ((fx (if (or (fx<= left 0) (fx> (vec-len (xa-air-fn-blocks fn)) 600)) nil (xa-air-opt-loop-fcx fn))))
+  (let ((r (xa-air-opt-loop-phase-c kind fn done cnt left nil)))
+    (list (nth 0 r) (nth 1 r) (nth 2 r))))
+
+;; Function context of `fn` (xa-air-opt-loop-fcx), reusing `cache` `(fn0 . fx0)` when `fn` is still the very function
+;; `fx0` was built for: a phase that rewrites nothing hands its context on, so a loop-carrying function whose loops no
+;; phase transforms builds its CFG, RPO and dominator tables once instead of once per phase.
+(def xa-air-opt-loop-fcx-c (fn cache)
+  (if (and (pairp cache) (eq (car cache) fn)) (cdr cache) (xa-air-opt-loop-fcx fn)))
+
+;; xa-air-opt-loop-phase threading the context cache `cache` (or nil): (fn done count cache), the returned cache
+;; holding the context of the returned function when one was built for it.
+(def xa-air-opt-loop-phase-c (kind fn done (cnt i64) (left i64) cache)
+  (let ((fx (if (or (fx<= left 0) (fx> (vec-len (xa-air-fn-blocks fn)) 600)) nil (xa-air-opt-loop-fcx-c fn cache))))
     (if (null fx)
-      (list fn done cnt)
+      (list fn done cnt (if (and (pairp cache) (eq (car cache) fn)) cache nil))
       (let ((r (xa-air-opt-loop-try kind (xa-air-opt-licm-headers (vec-ref fx 4) (vec-ref fx 6) nil) fn fx done)))
         (if (null r)
-          (list fn done cnt)
-          (xa-air-opt-loop-phase kind (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt 1) cnt) (fx- left 1)))))))
+          (list fn done cnt (cons fn fx))
+          (xa-air-opt-loop-phase-c kind (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt 1) cnt) (fx- left 1) nil))))))
 
 ;; Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped for functions marked `no-loop-vec`; every
 ;; target, wasm32 SIMD128 included, lowers the vector ops), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
-;; serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count).
+;; serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count). Phases share
+;; one function context while none of them rewrites the function (xa-air-opt-loop-fcx-c).
 (def xa-air-opt-loop-phases (fn)
-  (let* ((f0 (xa-air-opt-loop-prop-facts fn))
-         (p1 (xa-air-opt-loop-phase 'bce f0 (map) 0 6))
+  (let* ((fx0 (xa-air-opt-loop-fcx fn))
+         (f0 (if (null fx0) fn (xa-air-opt-loop-prop-facts-fx fn fx0)))
+         (p1 (xa-air-opt-loop-phase-c 'bce f0 (map) 0 6 (if (eq f0 fn) (cons fn fx0) nil)))
          (f1 (if (fx> (nth 2 p1) 0) (xa-air-opt-l-fn-core (nth 0 p1)) (nth 0 p1)))
          (no-vec (xa-air-opt-licm-tag-p (xa-air-fn-attrs f1) "no-loop-vec"))
          (pv (if no-vec (list f1 (nth 1 p1) (nth 2 p1)) (xa-air-opt-loop-vec-phase f1 (nth 1 p1) (nth 2 p1) 4)))
          (vd (fx> (nth 2 pv) (nth 2 p1)))
          (f2 (if vd (xa-air-opt-l-fn-core (nth 0 pv)) (nth 0 pv)))
-         (pm (if vd (list f2 (nth 1 pv) (nth 2 pv)) (xa-air-opt-loop-phase 'mbce f2 (nth 1 pv) (nth 2 pv) 6)))
+         (pm (if vd (list f2 (nth 1 pv) (nth 2 pv) nil) (xa-air-opt-loop-phase-c 'mbce f2 (nth 1 pv) (nth 2 pv) 6 (nth 3 p1))))
          (f3 (if (fx> (nth 2 pm) (nth 2 pv)) (xa-air-opt-l-fn-core (nth 0 pm)) (nth 0 pm)))
-         (p2 (xa-air-opt-loop-phase 'lsr f3 (nth 1 pm) (nth 2 pm) 6))
-         (p3 (xa-air-opt-loop-phase 'unroll (nth 0 p2) (nth 1 p2) (nth 2 p2) 6)))
+         (p2 (xa-air-opt-loop-phase-c 'lsr f3 (nth 1 pm) (nth 2 pm) 6 (nth 3 pm)))
+         (p3 (xa-air-opt-loop-phase-c 'unroll (nth 0 p2) (nth 1 p2) (nth 2 p2) 6 (nth 3 p2))))
     (list (nth 0 p3) (nth 2 p3))))
 
 ;; Public AIR-L loop pass: loop BCE versioning, IV strength reduction and selective unrolling on `loop-opt`

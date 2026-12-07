@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 84 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_origin_name/1, xa_air_ipa_strip_clone_attrs/2, xa_air_ipa_clone_attrs/3, xa_air_ipa_drop_bmask/2, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_repeat/3, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/7, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/5, xa_air_ipa_get_hof_spec/8, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_top_init_p/1, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_ipa_find_def_idx/4, xa_air_ipa_const_sym_of/2, xa_air_ipa_scan_raw_stores/10, xa_air_ipa_slots_list/4, xa_air_ipa_match_raw_ret/5, xa_air_ipa_match_ret_blk/3, xa_air_ipa_ret_scan_blks/8, xa_air_ipa_ret_analyze/1, xa_air_ipa_drop_inst_idxs/5, xa_air_ipa_ret_clone_blks/5, xa_air_ipa_ret_clone/5, xa_air_ipa_var_escapes_insts_p/4, xa_air_ipa_var_escapes_p/4, xa_air_ipa_fresh_dsts/5, xa_air_ipa_emit_raw_stores/5, xa_air_ipa_emit_recon/7, xa_air_ipa_get_ret_spec/5, xa_air_ipa_ret_caller_insts/12, xa_air_ipa_ret_caller_blks/10, xa_air_ipa_ret_caller/2, xa_air_ipa_build_ret_info/2, xa_air_ipa_ret_sroa_loop/5, xa_air_ipa_ret_sroa/2, xa_air_ipa_st_src_a/0, xa_air_ipa_st_src_b/0, xa_air_ipa_selftest/0]).
+-export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_origin_name/1, xa_air_ipa_strip_clone_attrs/2, xa_air_ipa_clone_attrs/3, xa_air_ipa_drop_bmask/2, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_repeat/3, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/7, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/5, xa_air_ipa_get_hof_spec/8, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_top_init_p/1, xa_air_ipa_blks_clo_new_p/3, xa_air_ipa_insts_clo_new_p/3, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_ipa_find_def_idx/4, xa_air_ipa_const_sym_of/2, xa_air_ipa_scan_raw_stores/10, xa_air_ipa_slots_list/4, xa_air_ipa_match_raw_ret/5, xa_air_ipa_match_ret_blk/3, xa_air_ipa_ret_scan_blks/8, xa_air_ipa_ret_shape_p/3, xa_air_ipa_ret_analyze/1, xa_air_ipa_drop_inst_idxs/5, xa_air_ipa_ret_clone_blks/5, xa_air_ipa_ret_clone/5, xa_air_ipa_var_escapes_insts_p/4, xa_air_ipa_var_escapes_p/4, xa_air_ipa_fresh_dsts/5, xa_air_ipa_emit_raw_stores/5, xa_air_ipa_emit_recon/7, xa_air_ipa_get_ret_spec/5, xa_air_ipa_ret_caller_insts/12, xa_air_ipa_ret_caller_blks/10, xa_air_ipa_ret_caller/2, xa_air_ipa_build_ret_info/2, xa_air_ipa_ret_sroa_loop/5, xa_air_ipa_ret_sroa/2, xa_air_opt_h_inline_update_cands/5, xa_air_opt_h_inline_has_site_p/5, xa_air_opt_h_inline_insts_site_p/5, xa_air_ipa_st_src_a/0, xa_air_ipa_st_src_b/0, xa_air_ipa_selftest/0]).
 
 %% True when `fn` carries the `-O2` `loop-opt` attribute.
 xa_air_ipa_loop_opt_p(Fn) ->
@@ -1315,9 +1315,37 @@ xa_air_ipa_top_init_p(Fn) ->
             case (N > 15) of true -> string_eq_at(Nm, 0, "__air_top_init_"); false -> nil end
     end.
 
+%% True when a block of `blocks` from `b` makes a closure (`h.clo.new`): every HOF specialization needs a known local
+%% closure argument (xa-air-ipa-clo-origin), so a caller without one is skipped before any call site is screened.
+% -spec xa_air_ipa_blks_clo_new_p(any(), integer(), integer()) -> any().
+xa_air_ipa_blks_clo_new_p(Blocks, B, Nb) ->
+    case (B >= Nb) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Insts = xa_air_blk_insts(al_at(Blocks, B)),
+            xa_air_ipa_insts_clo_new_p(Insts, 0, al_len(Insts))
+        end) of
+            true -> true;
+            false -> xa_air_ipa_blks_clo_new_p(Blocks, al_wrap((B + 1)), Nb)
+        end
+    end.
+
+%% True when an instruction of `insts` from `i` is an `h.clo.new`.
+% -spec xa_air_ipa_insts_clo_new_p(any(), integer(), integer()) -> any().
+xa_air_ipa_insts_clo_new_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case (al_str(xa_air_inst_op(al_at(Insts, I))) =:= "h.clo.new") of
+            true -> true;
+            false -> xa_air_ipa_insts_clo_new_p(Insts, al_wrap((I + 1)), N)
+        end
+    end.
+
 %% Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
 xa_air_ipa_hof_caller(Fn, St) ->
-    case ((not al_truthy(xa_air_ipa_loop_opt_p(Fn))) orelse al_truthy(xa_air_ipa_top_init_p(Fn))) of
+    case ((not al_truthy(xa_air_ipa_loop_opt_p(Fn))) orelse
+        al_truthy(xa_air_ipa_top_init_p(Fn)) orelse
+        (not al_truthy(xa_air_ipa_blks_clo_new_p(xa_air_fn_blocks(Fn), 0, al_len(xa_air_fn_blocks(Fn)))))) of
         true -> al_cons(Fn, St);
         false ->
             Blocks = xa_air_fn_blocks(Fn),
@@ -1644,9 +1672,49 @@ xa_air_ipa_ret_scan_blks(Blocks, B, Nb, Fn, UseCnt, Shape, Ftys, Rmap) ->
             end
     end.
 
+%% True when every terminator of `blocks` from `b` is a `jump` / `br` / `switch` / `trap`, or a `ret` of one variable
+%% its own block defines by `h.cons`, `h.vec.new` or `l.tag`: the use-count-free shape test xa-air-ipa-ret-scan-blks
+%% needs to pass, so the whole-function use count is only taken for a function that can still match.
+% -spec xa_air_ipa_ret_shape_p(any(), integer(), integer()) -> any().
+xa_air_ipa_ret_shape_p(Blocks, B, Nb) ->
+    case (B >= Nb) of
+        true -> true;
+        false ->
+            Blk = al_at(Blocks, B),
+            Term = xa_air_blk_term(Blk),
+            Op = case (Term =:= nil orelse Term =:= []) of
+                true -> "";
+                false -> al_str(xa_air_term_op(Term))
+            end,
+            case ((Op =:= "jump") orelse (Op =:= "br") orelse (Op =:= "switch") orelse (Op =:= "trap")) of
+                true -> xa_air_ipa_ret_shape_p(Blocks, al_wrap((B + 1)), Nb);
+                false -> case (not (Op =:= "ret")) of
+                    true -> nil;
+                    false -> Targs = xa_air_term_args(Term),
+                    Insts = xa_air_blk_insts(Blk),
+                    Di = case ((is_list(Targs) andalso Targs =/= []) andalso
+                        al_null(al_cdr(Targs)) andalso
+                        (xa_air_v_op_tag(al_car(Targs)) =:= var)) of
+                        true -> xa_air_ipa_find_def_idx(Insts, 0, al_len(Insts), xa_air_v_op_arg1(al_car(Targs)));
+                        false -> -1
+                    end,
+                    Dop = case (Di < 0) of
+                        true -> "";
+                        false -> al_str(xa_air_inst_op(al_at(Insts, Di)))
+                    end,
+                    case ((Dop =:= "h.cons") orelse (Dop =:= "h.vec.new") orelse (Dop =:= "l.tag")) of
+                        true -> xa_air_ipa_ret_shape_p(Blocks, al_wrap((B + 1)), Nb);
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
 %% Analyzes `fn` as a single-shape fresh-aggregate returner; returns `(shape ftys rmap)` or nil.
 xa_air_ipa_ret_analyze(Fn) ->
-    case ((not al_truthy(xa_air_ipa_callee_ok_p(Fn, 600))) orelse (not (xa_air_fn_rets(Fn) =:= ["val"]))) of
+    case ((not (xa_air_fn_rets(Fn) =:= ["val"])) orelse
+        (not al_truthy(xa_air_ipa_ret_shape_p(xa_air_fn_blocks(Fn), 0, al_len(xa_air_fn_blocks(Fn))))) orelse
+        (not al_truthy(xa_air_ipa_callee_ok_p(Fn, 600)))) of
         true -> nil;
         false ->
             Blocks = xa_air_fn_blocks(Fn),
@@ -2143,6 +2211,64 @@ xa_air_ipa_ret_sroa(Funcs, DataKinds) ->
             Fm = xa_air_sroa_fn_map(Funcs, #{}),
             St = [Fm, Rinfo, #{}, 0, 0, nil],
             xa_air_ipa_ret_sroa_loop(Funcs, Funcs, St, nil, nil)
+    end.
+
+%% The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
+%% same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
+%% `data-kinds`, and no pass changes a signature, so the return map is the same), so only rewritten functions are
+%% screened again. Returns `cands` itself when no function changed.
+xa_air_opt_h_inline_update_cands(Old, New, DataKinds, RetsMap, Cands) ->
+    case ((Old =:= nil orelse Old =:= []) orelse (New =:= nil orelse New =:= [])) of
+        true -> Cands;
+        false -> case (al_car(Old) =:= al_car(New)) of
+            true -> xa_air_opt_h_inline_update_cands(al_cdr(Old), al_cdr(New), DataKinds, RetsMap, Cands);
+            false -> Fn = al_car(New),
+            Nm = xa_air_fn_name(Fn),
+            R = xa_air_opt_h_inline_build_cands_loop([Fn], DataKinds, RetsMap, #{}),
+            Nc = case maps:is_key(Nm, R) of
+                true -> al_put(Cands, Nm, maps:get(Nm, R, nil));
+                false -> case maps:is_key(Nm, Cands) of
+                    true -> maps:remove(Nm, Cands);
+                    false -> Cands
+                end
+            end,
+            xa_air_opt_h_inline_update_cands(al_cdr(Old), al_cdr(New), DataKinds, RetsMap, Nc)
+        end
+    end.
+
+%% True when a block of `blocks` from `b` holds a direct `call` to a `cand-map` name other than `self`: the only sites
+%% xa-air-opt-h-inline-insts can splice, so a caller without one skips the RPO walk and name seeding.
+% -spec xa_air_opt_h_inline_has_site_p(any(), integer(), integer(), any(), any()) -> any().
+xa_air_opt_h_inline_has_site_p(Blocks, B, Nb, CandMap, Self) ->
+    case (B >= Nb) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Insts = xa_air_blk_insts(al_at(Blocks, B)),
+            xa_air_opt_h_inline_insts_site_p(Insts, 0, al_len(Insts), CandMap, Self)
+        end) of
+            true -> true;
+            false -> xa_air_opt_h_inline_has_site_p(Blocks, al_wrap((B + 1)), Nb, CandMap, Self)
+        end
+    end.
+
+%% True when an instruction of `insts` from `i` is a direct `call` to a `cand-map` name other than `self`.
+% -spec xa_air_opt_h_inline_insts_site_p(any(), integer(), integer(), any(), any()) -> any().
+xa_air_opt_h_inline_insts_site_p(Insts, I, N, CandMap, Self) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Insts, I),
+            Args = xa_air_inst_args(Ins),
+            case ((al_str(xa_air_inst_op(Ins)) =:= "call") andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') andalso
+                al_truthy(begin
+                    Cn = al_str(xa_air_v_op_arg1(al_car(Args))),
+                    (maps:is_key(Cn, CandMap) andalso (not (Cn =:= Self)))
+                end)) of
+                true -> true;
+                false -> xa_air_opt_h_inline_insts_site_p(Insts, al_wrap((I + 1)), N, CandMap, Self)
+            end
     end.
 
 %% Self-test IR fixture part 1: looping HOF called with a capturing lambda (specialized), a zero-capture

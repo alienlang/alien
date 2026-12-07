@@ -2863,8 +2863,7 @@ function xaAirOptHInlineTcRetsMatchP(blocks: unknown, b: unknown, nb: unknown, f
 }
 
 /** Accumulates inline-eligible module callees whose tailcalls match their own return signature. */
-// local
-function xaAirOptHInlineBuildCandsLoop(fns: unknown, dataKinds: unknown, retsMap: unknown, acc: unknown): unknown {
+export function xaAirOptHInlineBuildCandsLoop(fns: unknown, dataKinds: unknown, retsMap: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return acc;
   } else {
@@ -3741,7 +3740,8 @@ export function xaAirOptHInlineAppendExtra(b: unknown, endB: unknown, extraBlksM
 export function xaAirOptHInlineFn(fn: unknown, candMap: unknown, fnFixM: unknown): unknown {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
-  if ((nb <= 0n)) {
+  if (((nb <= 0n) ||
+    (!(al_truthy(xaAirOptHInlineHasSiteP(blocks, 0n, nb, candMap, xaAirFnName(fn))))))) {
     return fn;
   } else {
     const valtbl = (() => {
@@ -3993,20 +3993,29 @@ export function xaAirOptHTcDevirtFnsLoop(fns: unknown, orig: unknown, candMap: u
  * actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
  */
 export function xaAirOptHInlineLocalFns(funcs: unknown, dataKinds: unknown): unknown {
-  const candMap = xaAirOptHInlineBuildCands(funcs, dataKinds, new Map());
+  const retsMap = xaAirOptHInlineBuildRetsMap(funcs, new Map());
+  const candMap = xaAirOptHInlineBuildCandsLoop(funcs, dataKinds, retsMap, new Map());
   if ((al_len(candMap) === 0n)) {
     return funcs;
   } else {
     const devirtFns = xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, null, null);
-    const candMap2 = (al_eq(devirtFns, funcs) ? candMap : xaAirOptHInlineBuildCands(devirtFns, dataKinds, new Map()));
+    const candMap2 = (
+      al_eq(devirtFns, funcs)
+        ? candMap
+        : xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap)
+    );
     const fixM1 = xaAirOptHFnSlotFixBuild(devirtFns);
     const pass1 = xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, null, null);
     if (al_eq(pass1, devirtFns)) {
       return pass1;
     } else {
-      const candP1 = xaAirOptHInlineBuildCands(pass1, dataKinds, new Map());
+      const candP1 = xaAirOptHInlineUpdateCands(devirtFns, pass1, dataKinds, retsMap, candMap2);
       const devirt2 = ((al_len(candP1) === 0n) ? pass1 : xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, null, null));
-      const candMap3 = (al_eq(devirt2, pass1) ? candP1 : xaAirOptHInlineBuildCands(devirt2, dataKinds, new Map()));
+      const candMap3 = (
+        al_eq(devirt2, pass1)
+          ? candP1
+          : xaAirOptHInlineUpdateCands(pass1, devirt2, dataKinds, retsMap, candP1)
+      );
       const fixM2 = xaAirOptHFnSlotFixBuild(devirt2);
       if ((al_len(candMap3) === 0n)) {
         return devirt2;

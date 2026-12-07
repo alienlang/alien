@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -216,6 +217,9 @@ def xa_o2_inline_ast_loop(stk, fname, funs, nodes, selfcnt, ucnt):
                         return xa_o2_inline_ast_loop(rem, fname, funs, nn, selfcnt, ucnt)
                 elif al_truthy(xa_o2_inline_banned_head_p(hname)):
                     return None
+                elif ((al_equal(hname, "let") or al_equal(hname, "let*")) and
+                    (xa_o2_inline_shadow_idx(head(args), fname, 0) >= 0)):
+                    return xa_o2_inline_ast_shadow(al_equal(hname, "let*"), args, rem, fname, funs, nn, selfcnt, ucnt)
                 elif (al_equal(hname, "let") or al_equal(hname, "let*")):
                     s1 = xa_push_mc_rhss(head(args), rem)
                     return xa_o2_inline_ast_loop(xa_rev_prepend(tail(args), s1), fname, funs, nn, selfcnt, ucnt)
@@ -228,6 +232,35 @@ def xa_o2_inline_ast_loop(stk, fname, funs, nodes, selfcnt, ucnt):
                 else:
                     nuc = (ucnt if (xa_sb_get(hname, funs) is None) else (ucnt + 1))
                     return xa_o2_inline_ast_loop(xa_rev_prepend(args, rem), fname, funs, nn, selfcnt, nuc)
+
+# Index of the first `let`/`let*` binding of `bnds` from `i` whose variable is `fname`, or -1: a local that lexically
+# shadows the inlinee's own name, so references to it in its scope are neither self-calls nor self-references.
+def xa_o2_inline_shadow_idx(bnds, fname, i: int):
+    if (not pairp(bnds)):
+        return -1
+    elif (pairp(head(bnds)) and
+        symbolp(xa_mac_bnd_var(head(bnds))) and
+        al_equal(str(xa_mac_bnd_var(head(bnds))), fname)):
+        return i
+    else:
+        return xa_o2_inline_shadow_idx(tail(bnds), fname, al_wrap((i + 1)))
+
+# xa-o2-inline-ast-loop step for a `let` (`seq` nil) or `let*` binding `fname` at xa-o2-inline-shadow-idx `k`: the
+# initializers outside the shadow's scope (all of a `let`'s, a `let*`'s up to its shadowing binding) are scanned
+# against `fname` with the rest of the stack, while the body and the later `let*` initializers are scanned first
+# with a name no symbol matches, keeping the node, self-call and user-call budgets exact.
+def xa_o2_inline_ast_shadow(seq, args, rem, fname, funs, nn, selfcnt, ucnt):
+    bnds = head(args)
+    sp = (
+        xa_take_drop(bnds, al_wrap((xa_o2_inline_shadow_idx(bnds, fname, 0) + 1)), None)
+        if al_truthy(seq)
+        else cons(bnds, None)
+    )
+    r = xa_o2_inline_ast_loop(xa_push_mc_rhss(tail(sp), tail(args)), "", funs, nn, selfcnt, ucnt)
+    if (r is None):
+        return None
+    else:
+        return xa_o2_inline_ast_loop(xa_push_mc_rhss(head(sp), rem), fname, funs, nth(0, r), nth(1, r), nth(2, r))
 
 # Increments a function's external (non-self) call-site count in the `-O2` inline cost table.
 def xa_o2_cc_inc(nm, cnts):

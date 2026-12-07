@@ -2630,7 +2630,6 @@ def xa_air_opt_h_inline_tc_rets_match_p(blocks, b, nb, fn_rets, rets_map):
                 return xa_air_opt_h_inline_tc_rets_match_p(blocks, al_wrap((b + 1)), nb, fn_rets, rets_map)
 
 # Accumulates inline-eligible module callees whose tailcalls match their own return signature.
-# local
 def xa_air_opt_h_inline_build_cands_loop(fns, data_kinds, rets_map, acc):
     if (fns is None):
         return acc
@@ -3382,7 +3381,8 @@ def xa_air_opt_h_inline_append_extra(b, end_b, extra_blks_m, acc):
 def xa_air_opt_h_inline_fn(fn, cand_map, fn_fix_m):
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
-    if (nb <= 0):
+    if ((nb <= 0) or
+        (not al_truthy(xa_air_opt_h_inline_has_site_p(blocks, 0, nb, cand_map, xa_air_fn_name(fn))))):
         return fn
     else:
         valtbl = (lambda v: (v if mapp(v) else {}))(xa_air_fn_valtbl(fn))
@@ -3594,7 +3594,8 @@ def xa_air_opt_h_tc_devirt_fns_loop(fns, orig, cand_map, acc, chg):
 # become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
 # actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
 def xa_air_opt_h_inline_local_fns(funcs, data_kinds):
-    cand_map = xa_air_opt_h_inline_build_cands(funcs, data_kinds, {})
+    rets_map = xa_air_opt_h_inline_build_rets_map(funcs, {})
+    cand_map = xa_air_opt_h_inline_build_cands_loop(funcs, data_kinds, rets_map, {})
     if al_num_eq(al_len(cand_map), 0):
         return funcs
     else:
@@ -3602,20 +3603,24 @@ def xa_air_opt_h_inline_local_fns(funcs, data_kinds):
         cand_map2 = (
             cand_map
             if al_eq(devirt_fns, funcs)
-            else xa_air_opt_h_inline_build_cands(devirt_fns, data_kinds, {})
+            else xa_air_opt_h_inline_update_cands(funcs, devirt_fns, data_kinds, rets_map, cand_map)
         )
         fix_m1 = xa_air_opt_h_fn_slot_fix_build(devirt_fns)
         pass1 = xa_air_opt_h_inline_fns_loop(devirt_fns, devirt_fns, cand_map2, fix_m1, None, None)
         if al_eq(pass1, devirt_fns):
             return pass1
         else:
-            cand_p1 = xa_air_opt_h_inline_build_cands(pass1, data_kinds, {})
+            cand_p1 = xa_air_opt_h_inline_update_cands(devirt_fns, pass1, data_kinds, rets_map, cand_map2)
             devirt2 = (
                 pass1
                 if al_num_eq(al_len(cand_p1), 0)
                 else xa_air_opt_h_tc_devirt_fns_loop(pass1, pass1, cand_p1, None, None)
             )
-            cand_map3 = (cand_p1 if al_eq(devirt2, pass1) else xa_air_opt_h_inline_build_cands(devirt2, data_kinds, {}))
+            cand_map3 = (
+                cand_p1
+                if al_eq(devirt2, pass1)
+                else xa_air_opt_h_inline_update_cands(pass1, devirt2, data_kinds, rets_map, cand_p1)
+            )
             fix_m2 = xa_air_opt_h_fn_slot_fix_build(devirt2)
             if al_num_eq(al_len(cand_map3), 0):
                 return devirt2

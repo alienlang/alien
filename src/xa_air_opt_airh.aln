@@ -1802,7 +1802,7 @@
             (xa-air-opt-h-inline-tc-rets-match-p blocks (fx+ b 1) nb fn-rets rets-map)))))))
 
 ;; Accumulates inline-eligible module callees whose tailcalls match their own return signature.
-(def- xa-air-opt-h-inline-build-cands-loop (fns data-kinds rets-map acc)
+(def xa-air-opt-h-inline-build-cands-loop (fns data-kinds rets-map acc)
   (if (null fns) acc
     (let* ((fn (car fns))
            (blks (xa-air-fn-blocks fn))
@@ -2487,7 +2487,7 @@
 (def xa-air-opt-h-inline-fn (fn cand-map fn-fix-m)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks)))
-    (if (fx<= nb 0)
+    (if (or (fx<= nb 0) (not (xa-air-opt-h-inline-has-site-p blocks 0 nb cand-map (xa-air-fn-name fn))))
       fn
       (let* ((valtbl (let ((v (xa-air-fn-valtbl fn))) (if (mapp v) v (map))))
              ;; Used-SSA-name set: only ever probed with `has` and extended with `put`, so the value
@@ -2646,21 +2646,22 @@
 ;; become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
 ;; actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
 (def xa-air-opt-h-inline-local-fns (funcs data-kinds)
-  (let ((cand-map (xa-air-opt-h-inline-build-cands funcs data-kinds (map))))
+  (let* ((rets-map (xa-air-opt-h-inline-build-rets-map funcs (map)))
+         (cand-map (xa-air-opt-h-inline-build-cands-loop funcs data-kinds rets-map (map))))
     (if (fx= (map-len cand-map) 0)
       funcs
       (let* ((devirt-fns (xa-air-opt-h-tc-devirt-fns-loop funcs funcs cand-map nil nil))
              (cand-map2 (if (eq devirt-fns funcs) cand-map
-                          (xa-air-opt-h-inline-build-cands devirt-fns data-kinds (map))))
+                          (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
              (fix-m1 (xa-air-opt-h-fn-slot-fix-build devirt-fns))
              (pass1 (xa-air-opt-h-inline-fns-loop devirt-fns devirt-fns cand-map2 fix-m1 nil nil)))
         (if (eq pass1 devirt-fns)
           pass1
-          (let* ((cand-p1 (xa-air-opt-h-inline-build-cands pass1 data-kinds (map)))
+          (let* ((cand-p1 (xa-air-opt-h-inline-update-cands devirt-fns pass1 data-kinds rets-map cand-map2))
                  (devirt2 (if (fx= (map-len cand-p1) 0) pass1
                             (xa-air-opt-h-tc-devirt-fns-loop pass1 pass1 cand-p1 nil nil)))
                  (cand-map3 (if (eq devirt2 pass1) cand-p1
-                              (xa-air-opt-h-inline-build-cands devirt2 data-kinds (map))))
+                              (xa-air-opt-h-inline-update-cands pass1 devirt2 data-kinds rets-map cand-p1)))
                  (fix-m2 (xa-air-opt-h-fn-slot-fix-build devirt2)))
             (if (fx= (map-len cand-map3) 0)
               devirt2
