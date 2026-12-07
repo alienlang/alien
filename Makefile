@@ -1065,7 +1065,7 @@ verify-os-extract: build/alien-compiler build/alien build/alien-run
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_extract_lean_test.aln --require-lean
 
-# Regenerate the checked-in extracted crypto bridge modules (bench/verify/crypto/*Extracted.lean) from their lib
+# Regenerate the checked-in extracted crypto bridge modules (bench/verify/crypto/*Extracted.lean) from shipped
 # sources with alien --expand-macros + alien-lean --roots (the module/source/roots table lives in run_verify.aln).
 crypto-extract: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); export PATH="$(TOOL_PATH)"; \
@@ -1081,9 +1081,8 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 
 # Canonical full cryptography CI gate (pure Alien driver tests/crypto/run_verify_crypto.aln):
 #   1. All bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
-#      (incl. P256Extracted/Proof, MlDsaNttExtracted/Proof, ChaChaGhashExtracted/Proof, QuicTlsStateProofs)
-#      + hand-edited Field25519, ML-DSA, P-256 and ChaCha20/GHASH provenance negatives and the five live
-#      extraction drift checks (check-{mldsa,p256,crypto,aes-poly,chacha-ghash}-extraction.aln --check)
+#      + hand-edited Field25519, ML-DSA, P-256, ChaCha20/GHASH and TLS/QUIC provenance negatives and live
+#      extraction drift checks (check-{mldsa,p256,crypto,aes-poly,chacha-ghash,tls-quic}-extraction.aln --check)
 #      (FAILS without lean).
 #   2. `tests/run_pkg_test.aln crypto` (16 zero-cap compiles + crypto, scalar25519, ML-KEM, ML-DSA,
 #      SLH-DSA/HPKE, JWKS, P-256 fast path, crypto_safe, Wycheproof/ACVP, Wycheproof corpus, ACVP PQC KATs, SHA-256 and

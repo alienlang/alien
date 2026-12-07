@@ -3531,6 +3531,7 @@
     (vec "Poly1305Proofs" 'proof "bench/verify/crypto/Poly1305Proofs.lean" nil nil)
     (vec "ChaChaGhashExtracted" 'extracted "bench/verify/crypto/ChaChaGhashExtracted.lean"
          "lib/crypto.aln,lib/crypto_hpke.aln" (rv-chacha-ghash-roots) (rv-chacha-ghash-heads))
+    (rv-tls-quic-extraction)
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -3576,6 +3577,27 @@
         "  (defmacro clmul-32x32-let " "  (def- clmul-32x32-word " "  (defmacro clmul-64x64-let "
         "  (def- clmul-64x64-word " "  (def- shr128-word " "  (def- ghash-shr-mix " "  (defmacro ghash-reduce-body "
         "  (def- ghash-reduce-word " "  (defmacro ghash-mul-body " "  (def- ghash-mul-word "))
+
+;; Extract the supported TLS/QUIC suite parameters, sequence and nonce guards, and pure state updates.
+(def rv-tls-quic-extraction ()
+  (vec "TlsQuicKeyScheduleExtracted" 'extracted "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
+       (cat "lib/acr_tls_crypto.aln,lib/acr_tls_msg.aln,lib/acr_tls_pqc.aln,lib/acr_tls.aln,"
+            "lib/acr_quic_crypto.aln,lib/acr_quic_wire.aln,lib/acr_quic_tx.aln")
+       (cat "tls-cipher-key-len,tls-cipher-hash-len,tls-key-cipher,tls-seq-ok,tls-seq-next,tls-seq-zero,"
+            "tls-seq-count,tls-record-limit,tls-hs-type-ok,bytes-u16-be,record-inputs-ok,tls-rx-budget-ok,"
+            "quic-key-len,quic-secret-len-ok,quic-suite-for-key,quic-aead-conf-limit,quic-aead-integ-limit,"
+            "reserved-ok,pn-nonce,pn-window-dup,reserved-set,ku-empty,ku-inc-tx-pkts,ku-fail,close-space-idx")
+       (list "  (struct Word64" "  (def bytes-u16-be " "  (def u32 " "  (def word64-add "
+             "  (def tls-cipher-key-len " "  (def tls-cipher-hash-len " "  (def tls-key-cipher "
+             "  (def tls-seq-ok " "  (def tls-seq-next " "  (def tls-seq-zero " "  (def tls-seq-count "
+             "  (def tls-record-limit " "  (def tls-hs-type-ok " "  (def- record-inputs-ok "
+             "  (def- tls-rx-budget-ok " "  (def cipher-aes-128-gcm "
+             "  (def cipher-aes-256-gcm " "  (def cipher-chacha20-poly1305 " "  (def quic-key-len "
+             "  (def quic-secret-len-ok " "  (def quic-suite-for-key " "  (def quic-aead-conf-limit "
+             "  (def quic-aead-integ-limit " "  (def- reserved-ok " "  (def- swap32 " "  (def pn-nonce "
+             "  (def ranges-has " "  (def pn-window-dup " "  (def reserved-set " "  (struct QKeyUp"
+             "  (struct KuOpenRes" "  (def ku-empty " "  (def ku-inc-tx-pkts " "  (def- ku-fail "
+             "  (def close-space-idx ")))
 
 ;; True when line starts with one of the declaration heads.
 (def rv-crypto-head-p (line heads)
@@ -8330,6 +8352,25 @@
                        (at entry 3) " (run make crypto-extract)")))
       (t (cons 'ok nil)))))
 
+;; Check one registered extraction without invoking Lean or maintaining a second copy of its source manifest.
+(def rv-run-crypto-extraction-check (root mod) (!io !fs !exec !try)
+  (let ((entry (rv-crypto-module-entry mod)))
+    (cond
+      ((null root) (progn (print-err "ERROR: could not locate the Alien repository root") 1))
+      ((or (null entry) (not (eq (at entry 1) 'extracted)))
+       (progn (print-err (cat "ERROR: unknown extracted crypto module: " mod)) 2))
+      (else
+       (let* ((rd (rv-read-nonlink-file (sh/path-join root (at entry 2))))
+              (work (if (car rd) (sh/mktemp-dir "alien_crypto_extract") nil))
+              (r (cond
+                   ((not (car rd)) (cons 'err (cdr rd)))
+                   ((null work) (cons 'err "failed to create a temporary directory"))
+                   (t (rv-crypto-regen-check root entry (cdr rd) work)))))
+         (if (not (null work)) (sh/rm-rf work) nil)
+         (if (eq (car r) 'ok)
+           (progn (print (cat "[PASS] " mod " matches a fresh alien-lean extraction")) 0)
+           (progn (print-err (cat "[FAIL] " mod ": " (cdr r))) 1)))))))
+
 ;; `--crypto-extract`: rewrites every checked-in 'extracted crypto module from its source (make crypto-extract).
 (def rv-run-crypto-extract (root entries) (!io !fs !exec !try)
   (cond
@@ -8542,6 +8583,7 @@
                   (list "crypto-extract" 'flag nil nil "Regenerate the checked-in extracted crypto bridge modules under bench/verify/crypto from their .aln sources")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "check" 'flag nil nil "Verify generated output without modifying files (used with --gen-w7-vectors)")
+                  (list "check-crypto-extraction" 'str nil nil "Check one registered crypto bridge module against a fresh extraction, without Lean")
                   (list "lean" 'str nil nil "Lean 4 binary for --verify-acr-file and the full run (default: the first lean sh/find-lean locates)")
                   (list "lean-selftest-log" 'str nil nil "Reuse a verified alien-lean --self-test log file")
                   (list "ir-verify-log" 'str nil nil "Reuse a verified alien-ir-verify --self-test log file")))
@@ -8594,6 +8636,10 @@
               (if (null root)
                 (progn (print-err "ERROR: could not locate the Alien repository root") 1)
                 (rv-run-gen-w7-vectors root (get opts "check")))))
+           ((not (null (get opts "check-crypto-extraction")))
+            (rv-run-crypto-extraction-check
+              (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))
+              (get opts "check-crypto-extraction")))
            ((get opts "crypto-extract")
             (let ((root (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
               (if (null root)

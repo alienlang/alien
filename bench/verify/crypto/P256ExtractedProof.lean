@@ -3,7 +3,7 @@ Arithmetic properties of the live P-256 extraction. The `_typed` definitions use
 Alien's signed 61-bit fixnum operators, not unbounded arithmetic. The exactness
 lemmas discharge the no-wrap obligations before reasoning about radix weights.
 The selection and swap statements describe values, not machine-code timing.
-The extracted multiplication and squaring are not verified by these lemmas.
+The field multiplication and squaring proofs cover lazy inputs and the loose output range.
 -/
 import P256Extracted
 namespace P256ExtractedProof
@@ -560,11 +560,494 @@ theorem scalar_add_canonical (a b : Xalmv1) (ha : normal a) (hb : normal b)
 /-- Montgomery radix 2^260, factored to stay below Lean's literal exponent threshold. -/
 def R : Int := (2 ^ 130) ^ 2
 
+/-- Inverse of the Montgomery radix modulo the P-256 field prime. -/
+def RInv : Int := 0xfffffffe00000003fffffffd0000000200000001fffffffe000000030000000
+
 theorem montgomery_one : value fe_one_typed = R % P := by decide
 
 theorem field_montgomery_r2 : value fe_r2_typed = R ^ 2 % P := by decide
 
 theorem scalar_montgomery_r2 : value sn_r2_typed = R ^ 2 % N := by decide
+
+private abbrev B : Int := 67108864
+
+private def eval26 : List Int → Int
+  | [] => 0
+  | x :: xs => x + B * eval26 xs
+
+private def bounded (m : Int) : List Int → Prop
+  | [] => True
+  | x :: xs => (-m < x ∧ x < m) ∧ bounded m xs
+
+private theorem bounded_mono {m n : Int} {xs : List Int} (h : bounded m xs) (hm : m ≤ n) :
+    bounded n xs := by
+  induction xs with
+  | nil => trivial
+  | cons x xs ih => exact ⟨⟨by have := h.1.1; omega, by have := h.1.2; omega⟩, ih h.2⟩
+
+/-- Eliminate the low column using the signed radix-2^26 coefficients of P.
+The operation order matches the extracted column updates. -/
+private def fieldRound : List Int → Int × List Int
+  | t :: c1 :: c2 :: c3 :: c4 :: c5 :: c6 :: c7 :: c8 :: c9 :: cs =>
+    let q := aFxAndInt t 67108863
+    (q, aFxAddInt c1 (aFxShrInt (aFxSubInt t q) 26) ::
+      c2 :: aFxAddInt c3 (aFxShlInt q 18) :: c4 :: c5 :: c6 ::
+      aFxAddInt c7 (aFxShlInt q 10) :: aFxSubInt c8 (aFxShlInt q 16) ::
+      aFxAddInt c9 (aFxShlInt q 22) :: cs)
+  | _ => (0, [])
+
+private def fieldReduce : Nat → List Int → List Int
+  | 0, cs => cs
+  | n + 1, cs => fieldReduce n (fieldRound cs).2
+
+private theorem shr26 (a : Int) (hl : -(2 ^ 60 : Int) ≤ a) (hh : a < 2 ^ 60) :
+    aFxShrInt a 26 = a / B :=
+  shr_pow a 26 (by decide) hl hh
+
+private theorem shl10 (a : Int) (hl : -(2 ^ 60 : Int) ≤ a * 2 ^ 10)
+    (hh : a * 2 ^ 10 < 2 ^ 60) : aFxShlInt a 10 = a * 2 ^ 10 :=
+  shl_pow a 10 (by decide) hl hh
+
+private theorem shl18 (a : Int) (hl : -(2 ^ 60 : Int) ≤ a * 2 ^ 18)
+    (hh : a * 2 ^ 18 < 2 ^ 60) : aFxShlInt a 18 = a * 2 ^ 18 :=
+  shl_pow a 18 (by decide) hl hh
+
+private theorem shl22 (a : Int) (hl : -(2 ^ 60 : Int) ≤ a * 2 ^ 22)
+    (hh : a * 2 ^ 22 < 2 ^ 60) : aFxShlInt a 22 = a * 2 ^ 22 :=
+  shl_pow a 22 (by decide) hl hh
+
+private theorem shl26 (a : Int) (hl : -(2 ^ 60 : Int) ≤ a * 2 ^ 26)
+    (hh : a * 2 ^ 26 < 2 ^ 60) : aFxShlInt a 26 = a * 2 ^ 26 :=
+  shl_pow a 26 (by decide) hl hh
+
+private theorem fieldRound_spec (cs : List Int) (m : Int) (hl : 10 ≤ cs.length)
+    (hm : 2 ^ 58 ≤ m ∧ m ≤ 2 ^ 58 + 10 * 2 ^ 49) (hc : bounded m cs) :
+    let (q, ds) := fieldRound cs
+    0 ≤ q ∧ q < B ∧ ds.length + 1 = cs.length ∧ bounded (m + 2 ^ 49) ds ∧
+      B * eval26 ds = eval26 cs + q * P := by
+  rcases cs with _ | ⟨t, cs⟩
+  · simp at hl
+  rcases cs with _ | ⟨c1, cs⟩
+  · simp at hl
+  rcases cs with _ | ⟨c2, cs⟩
+  · simp at hl
+  rcases cs with _ | ⟨c3, cs⟩
+  · simp at hl
+  rcases cs with _ | ⟨c4, cs⟩
+  · simp at hl
+  rcases cs with _ | ⟨c5, cs⟩
+  · simp at hl
+  rcases cs with _ | ⟨c6, cs⟩
+  · simp at hl
+  rcases cs with _ | ⟨c7, cs⟩
+  · simp at hl
+  rcases cs with _ | ⟨c8, cs⟩
+  · simp at hl
+  rcases cs with _ | ⟨c9, cs⟩
+  · simp at hl
+  simp only [bounded] at hc
+  obtain ⟨ht, h1, h2, h3, h4, h5, h6, h7, h8, h9, htail⟩ := hc
+  dsimp only [fieldRound]
+  rw [and26]
+  generalize hq : t % 2 ^ 26 = q
+  have hq' : 0 ≤ q ∧ q < 2 ^ 26 := by omega
+  simp (disch := omega) only [shl18, shl10, shl16, shl22, add_eq, sub_eq, shr26, B]
+  have ht' : (t - q) / 67108864 = t / 67108864 := by rw [← hq]; omega
+  rw [ht']
+  refine ⟨by omega, by omega, rfl, ?_, ?_⟩
+  · simp only [bounded]
+    have htail' := bounded_mono htail (show m ≤ m + 2 ^ 49 by omega)
+    exact ⟨⟨by omega, by omega⟩, ⟨by omega, by omega⟩, ⟨by omega, by omega⟩,
+      ⟨by omega, by omega⟩, ⟨by omega, by omega⟩, ⟨by omega, by omega⟩,
+      ⟨by omega, by omega⟩, ⟨by omega, by omega⟩, ⟨by omega, by omega⟩, htail'⟩
+  · simp only [eval26, P, B]
+    omega
+
+private theorem fieldReduce_spec (n : Nat) (cs : List Int) (m : Int)
+    (hl : cs.length = n + 10) (hm : 2 ^ 58 ≤ m)
+    (hm' : m + (n : Int) * 2 ^ 49 ≤ 2 ^ 58 + 10 * 2 ^ 49) (hc : bounded m cs) :
+    let ds := fieldReduce n cs
+    ds.length = 10 ∧ bounded (2 ^ 58 + 10 * 2 ^ 49) ds ∧
+      ∃ q, 0 ≤ q ∧ q < B ^ n ∧ B ^ n * eval26 ds = eval26 cs + q * P := by
+  induction n generalizing cs m with
+  | zero =>
+    exact ⟨hl, bounded_mono hc (by omega), 0, by decide, by decide, by simp [fieldReduce]⟩
+  | succ n ih =>
+    generalize h : fieldRound cs = round
+    obtain ⟨q, ds⟩ := round
+    have hs := fieldRound_spec cs m (by omega) ⟨hm, by omega⟩ hc
+    rw [h] at hs
+    obtain ⟨hq0, hqB, hlen, hbound, hval⟩ := hs
+    have hr := ih ds (m + 2 ^ 49) (by omega) (by omega) (by omega) hbound
+    obtain ⟨hln, hb, q', hq'0, hq'B, hrec⟩ := hr
+    simp only [fieldReduce, h, Int.pow_succ]
+    refine ⟨hln, hb, q + B * q', by simp only [B]; omega, by simp only [B] at *; omega, ?_⟩
+    calc
+      B ^ n * B * eval26 (fieldReduce n ds) = B * (B ^ n * eval26 (fieldReduce n ds)) := by
+        rw [Int.mul_left_comm B, Int.mul_assoc]
+      _ = B * (eval26 ds + q' * P) := by rw [hrec]
+      _ = eval26 cs + (q + B * q') * P := by
+        rw [Int.mul_add, hval, Int.add_mul, Int.mul_assoc]
+        exact Int.add_assoc _ _ _
+
+/-- Propagate signed carries and keep the last column as an unmasked digit. -/
+private def carry26 (x : Int) : List Int → List Int
+  | [] => [x]
+  | y :: ys => aFxAndInt x 67108863 :: carry26 (aFxAddInt y (aFxShrInt x 26)) ys
+
+private def carried : List Int → Prop
+  | [] | [_] => True
+  | x :: y :: ys => (0 ≤ x ∧ x < B) ∧ carried (y :: ys)
+
+private theorem carry26_spec (x : Int) (xs : List Int)
+    (hx : -(2 ^ 59 : Int) < x ∧ x < 2 ^ 59)
+    (hs : bounded (2 ^ 58 + 10 * 2 ^ 49) xs) :
+    let ys := carry26 x xs
+    ys.length = xs.length + 1 ∧ carried ys ∧ eval26 ys = eval26 (x :: xs) := by
+  induction xs generalizing x with
+  | nil => exact ⟨rfl, trivial, rfl⟩
+  | cons y ys ih =>
+    have hy := hs.1
+    have hquot : -(2 ^ 33 : Int) ≤ x / B ∧ x / B < 2 ^ 33 := by simp only [B]; omega
+    dsimp only [carry26]
+    rw [and26, shr26 _ (by omega) (by omega), add_eq _ _ (by omega) (by omega)
+      (by omega) (by omega) (by omega) (by omega)]
+    obtain ⟨hl, hcarry, hv⟩ := ih (y + x / B) ⟨by omega, by omega⟩ hs.2
+    refine ⟨by simp only [List.length_cons, hl], ?_, ?_⟩
+    · cases ys <;> exact ⟨⟨by omega, by change _ % 67108864 < 67108864; omega⟩, hcarry⟩
+    · simp only [eval26] at hv ⊢
+      rw [hv]
+      unfold B
+      omega
+private def pair26 (lo hi : Int) : Int := aFxOrInt lo (aFxShlInt hi 26)
+
+private theorem pair26_spec (lo hi : Int) (hl : 0 ≤ lo ∧ lo < B) (hh : 0 ≤ hi ∧ hi < B) :
+    pair26 lo hi = lo + B * hi := by
+  unfold B at hl hh ⊢
+  unfold pair26
+  rw [shl26 _ (by omega) (by omega)]
+  change aFxWrap (Int.ofNat ((lo % 2305843009213693952).toNat |||
+    ((hi * 2 ^ 26) % 2305843009213693952).toNat)) = _
+  rw [Int.emod_eq_of_lt hl.1 (by omega), Int.emod_eq_of_lt (by omega : 0 ≤ hi * 2 ^ 26) (by omega)]
+  have hlo : lo.toNat < 2 ^ 26 := by omega
+  have hhi : (hi * 2 ^ 26).toNat = hi.toNat <<< 26 := by
+    rw [Nat.shiftLeft_eq, Int.toNat_mul hh.1 (by decide)]
+    rfl
+  rw [hhi, Nat.or_comm lo.toNat, ← Nat.shiftLeft_add_eq_or_of_lt hlo, Nat.shiftLeft_eq, Int.ofNat_eq_natCast,
+    Int.natCast_add, Int.natCast_mul, Int.toNat_of_nonneg hh.1, Int.toNat_of_nonneg hl.1]
+  exact (wrap_id _ (by omega) (by omega)).trans (by omega)
+
+private def pack26 : List Int → Xalmv1
+  | [d0, d1, d2, d3, d4, d5, d6, d7, d8, top] =>
+    ⟨pair26 d0 d1, pair26 d2 d3, pair26 d4 d5, pair26 d6 d7, aFxAddInt d8 (aFxShlInt top 26)⟩
+  | _ => ⟨0, 0, 0, 0, 0⟩
+
+private theorem pack26_spec (ds : List Int) (hl : ds.length = 10) (hd : carried ds)
+    (hv : 0 ≤ eval26 ds ∧ eval26 ds < 2 * P) :
+    normal (pack26 ds) ∧ value (pack26 ds) = eval26 ds := by
+  rcases ds with _ | ⟨d0, ds⟩
+  · simp at hl
+  rcases ds with _ | ⟨d1, ds⟩
+  · simp at hl
+  rcases ds with _ | ⟨d2, ds⟩
+  · simp at hl
+  rcases ds with _ | ⟨d3, ds⟩
+  · simp at hl
+  rcases ds with _ | ⟨d4, ds⟩
+  · simp at hl
+  rcases ds with _ | ⟨d5, ds⟩
+  · simp at hl
+  rcases ds with _ | ⟨d6, ds⟩
+  · simp at hl
+  rcases ds with _ | ⟨d7, ds⟩
+  · simp at hl
+  rcases ds with _ | ⟨d8, ds⟩
+  · simp at hl
+  rcases ds with _ | ⟨top, ds⟩
+  · simp at hl
+  have hnil : ds = [] := by simpa using hl
+  subst ds
+  simp only [carried, eval26, B, P] at hd hv
+  obtain ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8, _⟩ := hd
+  have ht : 0 ≤ top ∧ top < 2 ^ 23 := ⟨by omega, by omega⟩
+  simp only [pack26]
+  rw [shl26 _ (by omega) (by omega), add_eq _ _ (by omega) (by omega) (by omega) (by omega)
+    (by omega) (by omega)]
+  simp (disch := (unfold B; omega)) only [pair26_spec]
+  simp only [normal, digit, value, val5, eval26, B]
+  omega
+
+private def fieldFinish (cs : List Int) : Xalmv1 :=
+  match fieldReduce 10 cs with
+  | x :: xs => pack26 (carry26 x xs)
+  | [] => ⟨0, 0, 0, 0, 0⟩
+
+private theorem fieldFinish_spec (cs : List Int) (hl : cs.length = 20) (hc : bounded (2 ^ 58) cs)
+    (hv : 0 ≤ eval26 cs ∧ eval26 cs < R * P) :
+    let r := fieldFinish cs
+    normal r ∧ 0 ≤ value r ∧ value r < 2 * P ∧
+      ∃ q, 0 ≤ q ∧ q < R ∧ R * value r = eval26 cs + q * P := by
+  have h := fieldReduce_spec 10 cs (2 ^ 58) hl (by decide) (by decide) hc
+  generalize he : fieldReduce 10 cs = ds
+  rw [he] at h
+  obtain ⟨hdlen, hb, q, hq0, hqR, hred⟩ := h
+  change q < R at hqR
+  change R * eval26 ds = _ at hred
+  have hval : 0 ≤ eval26 ds ∧ eval26 ds < 2 * P := by
+    unfold R P at *
+    omega
+  cases ds with
+  | nil => simp at hdlen
+  | cons x xs =>
+    obtain ⟨hlen, hcarried, hcarry⟩ := carry26_spec x xs ⟨by have := hb.1.1; omega,
+      by have := hb.1.2; omega⟩ hb.2
+    obtain ⟨hn, hp⟩ := pack26_spec (carry26 x xs) (hlen.trans hdlen) hcarried (by rwa [hcarry])
+    simp only [fieldFinish, he]
+    rw [hp, hcarry]
+    exact ⟨hn, hval.1, hval.2, q, hq0, hqR, hred⟩
+/-- The lazy field operands have nonnegative limbs below 2^53. Their total value is
+bounded separately, so a carry from one limb into the next is permitted. -/
+def lazyLimbs (a : Xalmv1) : Prop :=
+  (0 ≤ a.v0 ∧ a.v0 < 2 ^ 53) ∧ (0 ≤ a.v1 ∧ a.v1 < 2 ^ 53) ∧
+  (0 ≤ a.v2 ∧ a.v2 < 2 ^ 53) ∧ (0 ≤ a.v3 ∧ a.v3 < 2 ^ 53) ∧ (0 ≤ a.v4 ∧ a.v4 < 2 ^ 53)
+
+private def split26 (a : Xalmv1) : List Int :=
+  [aFxAndInt a.v0 67108863, aFxShrInt a.v0 26, aFxAndInt a.v1 67108863, aFxShrInt a.v1 26,
+    aFxAndInt a.v2 67108863, aFxShrInt a.v2 26, aFxAndInt a.v3 67108863, aFxShrInt a.v3 26,
+    aFxAndInt a.v4 67108863, aFxShrInt a.v4 26]
+
+private theorem getD_range {ds : List Int} (h : ∀ d ∈ ds, 0 ≤ d ∧ d < 2 ^ 27) (i : Nat) :
+    0 ≤ ds.getD i 0 ∧ ds.getD i 0 < 2 ^ 27 := by
+  rw [List.getD_eq_getElem?_getD]
+  cases he : ds[i]? with
+  | none => decide
+  | some d => exact h d (List.mem_of_getElem? he)
+
+private theorem split26_spec (a : Xalmv1) (ha : lazyLimbs a) :
+    (∀ i, 0 ≤ (split26 a).getD i 0 ∧ (split26 a).getD i 0 < 2 ^ 27) ∧
+      eval26 (split26 a) = value a := by
+  unfold lazyLimbs at ha
+  simp (disch := omega) only [split26, and26, shr26, B]
+  constructor
+  · intro i
+    apply getD_range
+    simp
+    omega
+  · simp only [eval26, value, val5, B]
+    omega
+
+/-- Descending first indices give the extraction's right-associated column sums.
+A square uses one term for each unordered pair. -/
+private def columnPairs (square : Bool) (k : Nat) : List (Nat × Nat) :=
+  let hi := if square then k / 2 else min k 9
+  ((List.range' (k - 9) (hi + 1 - (k - 9))).reverse).map (fun i => (i, k - i))
+
+private def sumColumn (add : Int → Int → Int) (term : Nat → Nat → Int) : List (Nat × Nat) → Int
+  | [] => 0
+  | [(i, j)] => term i j
+  | (i, j) :: p :: ps => add (term i j) (sumColumn add term (p :: ps))
+
+private def columns (add : Int → Int → Int) (term : Nat → Nat → Int) (square : Bool) : List Int :=
+  ((List.range 19).map fun k => sumColumn add term (columnPairs square k)) ++ [0]
+
+private def termFx (xs ys : List Int) (square : Bool) (i j : Nat) : Int :=
+  let x := xs.getD i 0
+  aFxMulInt (if square && decide (i < j) then aFxShlInt x 1 else x) (ys.getD j 0)
+
+private def termZ (xs ys : List Int) (square : Bool) (i j : Nat) : Int :=
+  let x := xs.getD i 0
+  (if square && decide (i < j) then x * 2 else x) * ys.getD j 0
+
+private def termLimit (square : Bool) : Int := if square then 2 ^ 55 else 2 ^ 54
+
+private theorem mul_eq (x y : Int) (hx : fix x) (hy : fix y) (hxy : fix (x * y)) :
+    aFxMulInt x y = x * y := by
+  unfold aFxMulInt
+  rw [wrap_id x hx.1 hx.2, wrap_id y hy.1 hy.2, wrap_id _ hxy.1 hxy.2]
+
+private theorem term_spec (xs ys : List Int) (square : Bool)
+    (hx : ∀ i, 0 ≤ xs.getD i 0 ∧ xs.getD i 0 < 2 ^ 27)
+    (hy : ∀ j, 0 ≤ ys.getD j 0 ∧ ys.getD j 0 < 2 ^ 27) (i j : Nat) :
+    termFx xs ys square i j = termZ xs ys square i j ∧
+      0 ≤ termZ xs ys square i j ∧ termZ xs ys square i j < termLimit square := by
+  let x := xs.getD i 0
+  let y := ys.getD j 0
+  have hX : 0 ≤ x ∧ x < 2 ^ 27 := hx i
+  have hY : 0 ≤ y ∧ y < 2 ^ 27 := hy j
+  have productBound (u m : Int) (hU : 0 ≤ u ∧ u < m) (hM : m = 2 ^ 27 ∨ m = 2 ^ 28) :
+      0 ≤ u * y ∧ u * y < m * 2 ^ 27 := by
+    refine ⟨Int.mul_nonneg hU.1 hY.1, ?_⟩
+    have h := Int.mul_le_mul_of_nonneg_right (show u ≤ m by omega) hY.1
+    have h' := Int.mul_lt_mul_of_pos_left hY.2 (show 0 < m by omega)
+    exact Int.lt_of_le_of_lt h h'
+  have hsingle := productBound x (2 ^ 27) hX (Or.inl rfl)
+  have hdouble := productBound (x * 2) (2 ^ 28) (by omega) (Or.inr rfl)
+  have hshl : aFxShlInt x 1 = x * 2 := shl_pow x 1 (by decide) (by omega) (by omega)
+  change aFxMulInt (if square && decide (i < j) then aFxShlInt x 1 else x) y = _ ∧ _
+  unfold termZ termLimit
+  change _ ∧
+    0 ≤ (if square && decide (i < j) then x * 2 else x) * y ∧
+    (if square && decide (i < j) then x * 2 else x) * y < _
+  rw [hshl]
+  cases square <;> by_cases hij : i < j <;>
+    simp only [Bool.false_and, Bool.true_and, Bool.false_eq_true, ite_false, ite_true, hij, decide_true,
+      decide_false] <;>
+    exact ⟨mul_eq _ _ ⟨by omega, by omega⟩ ⟨by omega, by omega⟩ ⟨by omega, by omega⟩,
+      by omega, by omega⟩
+
+private theorem sumColumn_spec (f z : Nat → Nat → Int) (m : Int)
+    (ht : ∀ i j, f i j = z i j ∧ 0 ≤ z i j ∧ z i j < m) (ps : List (Nat × Nat))
+    (hl : m * (ps.length : Int) < 2 ^ 58) :
+    sumColumn aFxAddInt f ps = sumColumn (· + ·) z ps ∧
+      0 ≤ sumColumn (· + ·) z ps ∧ sumColumn (· + ·) z ps ≤ m * (ps.length : Int) := by
+  induction ps with
+  | nil => simp [sumColumn]
+  | cons p ps ih =>
+    obtain ⟨i, j⟩ := p
+    have ht' := ht i j
+    have hlen : m * (((i, j) :: ps).length : Int) = m * (ps.length : Int) + m := by
+      simp only [List.length_cons, Int.natCast_succ, Int.mul_add, Int.mul_one]
+    rw [hlen] at hl ⊢
+    cases ps with
+    | nil => simpa [sumColumn] using ⟨ht'.1, ht'.2.1, Int.le_of_lt ht'.2.2⟩
+    | cons p ps =>
+      have h := ih (by omega)
+      simp only [sumColumn, ht'.1, h.1]
+      refine ⟨add_eq _ _ (by omega) (by omega) (by have := h.2.1; omega)
+        (by have := h.2.2; omega) (by have := h.2.1; omega) (by have := h.2.2; omega),
+        by have := h.2.1; omega, by have := h.2.2; omega⟩
+
+private theorem columns_spec (xs ys : List Int) (square : Bool)
+    (hx : ∀ i, 0 ≤ xs.getD i 0 ∧ xs.getD i 0 < 2 ^ 27)
+    (hy : ∀ j, 0 ≤ ys.getD j 0 ∧ ys.getD j 0 < 2 ^ 27) :
+    columns aFxAddInt (termFx xs ys square) square = columns (· + ·) (termZ xs ys square) square ∧
+      bounded (2 ^ 58) (columns aFxAddInt (termFx xs ys square) square) := by
+  have budget : ∀ k : Fin 19, termLimit square * ((columnPairs square k.val).length : Int) < 2 ^ 58 := by
+    cases square <;> decide
+  have h (k : Nat) (hk : k ∈ List.range 19) :=
+    sumColumn_spec _ _ _ (term_spec xs ys square hx hy)
+      (columnPairs square k) (budget ⟨k, List.mem_range.mp hk⟩)
+  have he : columns aFxAddInt (termFx xs ys square) square = columns (· + ·) (termZ xs ys square) square := by
+    unfold columns
+    rw [List.map_congr_left (fun k hk => (h k hk).1)]
+  refine ⟨he, ?_⟩
+  rw [he]
+  unfold columns
+  have hb (ks : List Nat) (hks : ∀ k ∈ ks, k ∈ List.range 19) :
+      bounded (2 ^ 58) ((ks.map fun k => sumColumn (· + ·) (termZ xs ys square) (columnPairs square k)) ++ [0]) := by
+    induction ks with
+    | nil => exact ⟨⟨by decide, by decide⟩, trivial⟩
+    | cons k ks ih =>
+      have hk := hks k (List.mem_cons_self ..)
+      obtain ⟨_, hl, hu⟩ := h k hk
+      have hb' : termLimit square * ((columnPairs square k).length : Int) < 2 ^ 58 :=
+        budget ⟨k, List.mem_range.mp hk⟩
+      refine ⟨?_, ih (fun i hi => hks i (List.mem_cons_of_mem k hi))⟩
+      change -2 ^ 58 < sumColumn (· + ·) (termZ xs ys square) (columnPairs square k) ∧
+        sumColumn (· + ·) (termZ xs ys square) (columnPairs square k) < 2 ^ 58
+      exact ⟨by omega, by omega⟩
+  exact hb _ (fun _ hmem => hmem)
+set_option maxRecDepth 4096 in
+set_option maxHeartbeats 2500000 in
+private theorem columns_value (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 y0 y1 y2 y3 y4 y5 y6 y7 y8 y9 : Int) :
+    let xs := [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9]
+    let ys := [y0, y1, y2, y3, y4, y5, y6, y7, y8, y9]
+    eval26 (columns (· + ·) (termZ xs ys false) false) = eval26 xs * eval26 ys ∧
+      eval26 (columns (· + ·) (termZ xs xs true) true) = eval26 xs * eval26 xs := by
+  dsimp only
+  constructor <;>
+    simp [columns, List.range, List.range.loop, List.range', columnPairs, sumColumn, termZ,
+      eval26, B] <;> grobner
+
+private def mulColumns (a b : Xalmv1) : List Int :=
+  columns aFxAddInt (termFx (split26 a) (split26 b) false) false
+
+private def sqrColumns (a : Xalmv1) : List Int :=
+  columns aFxAddInt (termFx (split26 a) (split26 a) true) true
+
+set_option maxRecDepth 4096 in
+set_option maxHeartbeats 2500000 in
+private theorem fe_mul_body (a b : Xalmv1) :
+    fe_mul_typed a.v0 a.v1 a.v2 a.v3 a.v4 b.v0 b.v1 b.v2 b.v3 b.v4 =
+      fieldFinish (mulColumns a b) := by
+  rfl
+
+set_option maxRecDepth 4096 in
+set_option maxHeartbeats 2500000 in
+private theorem fe_sqr_body (a : Xalmv1) :
+    fe_sqr_typed a.v0 a.v1 a.v2 a.v3 a.v4 = fieldFinish (sqrColumns a) := by
+  rfl
+
+private theorem product_bound (a b : Xalmv1) (ha : lazyLimbs a) (hb : lazyLimbs b)
+    (hav : value a < 4 * P) (hbv : value b < 4 * P) :
+    0 ≤ value a * value b ∧ value a * value b < R * P := by
+  have nonneg (x : Xalmv1) (hx : lazyLimbs x) : 0 ≤ value x := by
+    unfold value val5
+    unfold lazyLimbs at hx
+    omega
+  refine ⟨Int.mul_nonneg (nonneg a ha) (nonneg b hb), ?_⟩
+  calc
+    value a * value b ≤ (4 * P) * value b :=
+      Int.mul_le_mul_of_nonneg_right (Int.le_of_lt hav) (nonneg b hb)
+    _ < (4 * P) * (4 * P) := Int.mul_lt_mul_of_pos_left hbv (by decide)
+    _ ≤ R * P := by decide
+
+private theorem mulColumns_spec (a b : Xalmv1) (ha : lazyLimbs a) (hb : lazyLimbs b) :
+    bounded (2 ^ 58) (mulColumns a b) ∧ eval26 (mulColumns a b) = value a * value b := by
+  obtain ⟨hax, hav⟩ := split26_spec a ha
+  obtain ⟨hbx, hbv⟩ := split26_spec b hb
+  obtain ⟨he, hbound⟩ := columns_spec (split26 a) (split26 b) false hax hbx
+  refine ⟨hbound, ?_⟩
+  unfold mulColumns
+  rw [he, ← hav, ← hbv]
+  exact (columns_value _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _).1
+
+private theorem sqrColumns_spec (a : Xalmv1) (ha : lazyLimbs a) :
+    bounded (2 ^ 58) (sqrColumns a) ∧ eval26 (sqrColumns a) = value a * value a := by
+  obtain ⟨hax, hav⟩ := split26_spec a ha
+  obtain ⟨he, hbound⟩ := columns_spec (split26 a) (split26 a) true hax hax
+  refine ⟨hbound, ?_⟩
+  unfold sqrColumns
+  rw [he, ← hav]
+  exact (columns_value _ _ _ _ _ _ _ _ _ _ 0 0 0 0 0 0 0 0 0 0).2
+
+private theorem apply_radix_inverse (x y : Int) (h : (R * x) % P = y % P) :
+    x % P = (y * RInv) % P := by
+  have hInv : (R * RInv) % P = 1 := by decide
+  calc
+    x % P = ((R * RInv) * x) % P := by
+      rw [Int.mul_emod (R * RInv) x, hInv, Int.one_mul, Int.emod_emod]
+    _ = ((R * x) * RInv) % P := by congr 1; ac_rfl
+    _ = (y * RInv) % P := by rw [Int.mul_emod (R * x) RInv, h, ← Int.mul_emod]
+
+/-- The extracted field product stays within the loose field range and gives the
+product of the input values times the Montgomery radix inverse modulo P. -/
+theorem fe_mul_montgomery (a b : Xalmv1) (ha : lazyLimbs a) (hb : lazyLimbs b)
+    (hav : value a < 4 * P) (hbv : value b < 4 * P) :
+    let r := fe_mul_typed a.v0 a.v1 a.v2 a.v3 a.v4 b.v0 b.v1 b.v2 b.v3 b.v4
+    normal r ∧ 0 ≤ value r ∧ value r < 2 * P ∧
+      value r % P = (value a * value b * RInv) % P := by
+  dsimp only
+  rw [fe_mul_body]
+  obtain ⟨hbound, hv⟩ := mulColumns_spec a b ha hb
+  obtain ⟨hn, h0, hr, q, _, _, hq⟩ :=
+    fieldFinish_spec (mulColumns a b) (by simp [mulColumns, columns]) hbound
+      (by rw [hv]; exact product_bound a b ha hb hav hbv)
+  exact ⟨hn, h0, hr, apply_radix_inverse _ _ (by rw [hq, hv, Int.add_mul_emod_self_right])⟩
+
+/-- The extracted square uses the symmetric columns and satisfies the same
+loose-range and Montgomery congruence guarantees as the field product. -/
+theorem fe_sqr_montgomery (a : Xalmv1) (ha : lazyLimbs a) (hav : value a < 4 * P) :
+    let r := fe_sqr_typed a.v0 a.v1 a.v2 a.v3 a.v4
+    normal r ∧ 0 ≤ value r ∧ value r < 2 * P ∧
+      value r % P = (value a * value a * RInv) % P := by
+  dsimp only
+  rw [fe_sqr_body]
+  obtain ⟨hbound, hv⟩ := sqrColumns_spec a ha
+  obtain ⟨hn, h0, hr, q, _, _, hq⟩ :=
+    fieldFinish_spec (sqrColumns a) (by simp [sqrColumns, columns]) hbound
+      (by rw [hv]; exact product_bound a a ha ha hav hav)
+  exact ⟨hn, h0, hr, apply_radix_inverse _ _ (by rw [hq, hv, Int.add_mul_emod_self_right])⟩
 
 end P256ExtractedProof
 
@@ -606,3 +1089,5 @@ end P256ExtractedProof
 #print axioms P256ExtractedProof.montgomery_one
 #print axioms P256ExtractedProof.field_montgomery_r2
 #print axioms P256ExtractedProof.scalar_montgomery_r2
+#print axioms P256ExtractedProof.fe_mul_montgomery
+#print axioms P256ExtractedProof.fe_sqr_montgomery
