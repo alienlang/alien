@@ -72,10 +72,10 @@
          (run-elf-expect elf runner (cat arch " versioned loop slow copy keeps its guard (trap)") 99))))
 
 ;; Share the exact MIR file inventory between stale-file cleanup and strict verification.
-;; AArch64 verifies all 31/31 functions; x86-64 verifies the 23/31 call-closed standalone leaves (12+10+1).
+;; Both AArch64 and x86-64 verify all 31/31 functions unfiltered (19+11+1).
 (def- mir-cases () -> (list (pair str i64))
   (list (cons "selftest_kernel_a64" 19) (cons "selftest_p1c_a64" 11) (cons "selftest_bounded_a64" 1)
-        (cons "selftest_kernel_x64" 12) (cons "selftest_p1c_x64" 10) (cons "selftest_bounded_x64" 1)))
+        (cons "selftest_kernel_x64" 19) (cons "selftest_p1c_x64" 11) (cons "selftest_bounded_x64" 1)))
 
 ;; Unlink even dangling symlinks; do not run the emitter if any output cannot be cleared.
 (def- clear-mirs ((work str) (xs (list (pair str i64)))) -> bool (!fs-ro !fs !io)
@@ -158,7 +158,7 @@
             (if own-work (sh/rm-rf work))
             (if (and ok-static ok-mir ok-x64 ok-a64)
               (progn
-                (print "[PASS] S1 strict MIR: x86-64 23/31 (8 tracked x64 compact-frame/local-call/SIB follow-ups), AArch64 31/31")
+                (print "[PASS] S1 strict MIR: x86-64 31/31, AArch64 31/31")
                 (print "[PASS] alien-s S1 & Layer-0 OS primitives selftest ok (x86-64 + aarch64)")
                 0)
               1))))))))
