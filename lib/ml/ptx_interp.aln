@@ -86,6 +86,7 @@
   (def- ty-byte-width ((ty sym)) -> i64
     (cond
       ((or (eq ty 'u8) (eq ty 'b8) (eq ty 'bool)) 1)
+      ((eq ty 'u16) 2)
       ((or (eq ty 'f64) (eq ty 'i64) (eq ty 's64) (eq ty 'u64) (eq ty 'b64)) 8)
       (t 4)))
 
@@ -99,6 +100,14 @@
       ((or (eq ty 'u32) (eq ty 'b32) (eq ty 's32) (eq ty 'f32)) 32)
       ((or (eq ty 'u64) (eq ty 'b64) (eq ty 's64) (eq ty 'f64)) 64)
       (t 0)))
+
+  ;; Appends one packed u16 cell to the byte vector without widening its stride.
+  (def- push-u16-le ((pv any) (u i64)) -> any
+    (pvec-push (pvec-push pv (fxand u 255)) (fxand (fxshr u 8) 255)))
+
+  ;; Reads a packed u16 cell from its two little-endian bytes.
+  (def- read-u16-le ((pv any) (off i64)) -> i64
+    (fxor (pvec-ref pv off) (fxshl (pvec-ref pv (fx+ off 1)) 8)))
 
   ;; Appends 4 little-endian bytes of a u32 value to byte vector pv.
   (def- push-u32-le ((pv any) (u i64)) -> any
@@ -156,6 +165,7 @@
                (cond
                  ((eq ety 'bool)
                   (pvec-push pv (if (or (null v) (and (numberp v) (= v 0))) 0 1)))
+                 ((eq ety 'u16) (push-u16-le pv v))
                  ((eq ety 'f32) (push-u32-le pv (bc/f32-to-bits v)))
                  ((eq ety 'f64) (push-u64-le pv (bc/f64-to-bits v)))
                  ((or (eq ety 'i32) (eq ety 'u32))
@@ -180,6 +190,7 @@
              (v
                (cond
                  ((eq ety 'bool) (if (fx= (pvec-ref bytes off) 0) 0 1))
+                 ((eq ety 'u16) (read-u16-le bytes off))
                  ((eq ety 'f32) (bc/bits-to-f32 (read-u32-le bytes off)))
                  ((eq ety 'f64) (bc/bits-to-f64 (read-u64-le bytes off)))
                  ((eq ety 'i32) (num/u32-to-i32 (read-u32-le bytes off)))
@@ -452,6 +463,7 @@
   (def- mem-read-ty ((bytes any) (off i64) (ty sym)) -> any
     (cond
       ((or (eq ty 'u8) (eq ty 'b8)) (pvec-ref bytes off))
+      ((eq ty 'u16) (read-u16-le bytes off))
       ((eq ty 'f32) (bc/bits-to-f32 (read-u32-le bytes off)))
       ((eq ty 'f64) (bc/bits-to-f64 (read-u64-le bytes off)))
       ((eq ty 's32) (num/u32-to-i32 (read-u32-le bytes off)))
@@ -463,6 +475,7 @@
     (cond
       ((or (eq ty 'u8) (eq ty 'b8))
        (pvec-set bytes off (fxand (num/u32-mask val) 255)))
+      ((eq ty 'u16) (pvec-set (pvec-set bytes off (fxand val 255)) (fx+ off 1) (fxand (fxshr val 8) 255)))
       ((eq ty 'f32) (write-u32-le bytes off (bc/f32-to-bits val)))
       ((eq ty 'f64) (write-u64-le bytes off (bc/f64-to-bits val)))
       ((or (eq ty 's32) (eq ty 'u32) (eq ty 'b32))
@@ -470,9 +483,9 @@
       (t (write-u64-le bytes off val))))
 
   ;; Returns t iff ty is a scalar width that mem-read-ty / mem-write-ty encode exactly; other
-  ;; suffixes (u16, s8, pred, ...) are rejected so they cannot over-read past the bounds check.
+  ;; suffixes are rejected so they cannot over-read past the bounds check.
   (def- mem-ty-p ((ty sym)) -> bool
-    (or (eq ty 'u8) (eq ty 'b8) (eq ty 'f32) (eq ty 'f64) (eq ty 's32) (eq ty 'u32)
+    (or (eq ty 'u8) (eq ty 'b8) (eq ty 'u16) (eq ty 'f32) (eq ty 'f64) (eq ty 's32) (eq ty 'u32)
         (eq ty 'b32) (eq ty 's64) (eq ty 'u64) (eq ty 'b64)))
 
   ;; Loads a typed value from global memory at synthetic 64-bit address addr.
