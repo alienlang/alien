@@ -24,10 +24,11 @@
   (import exp.ml.cpu_lower :as cl)
   (import exp.ml.exec_rt_lower :as erl)
   (import exp.ml.exec_rt_cuda :as erc)
+  (import exp.ml.plan_lt_fuse :as plf)
   (export ml-upload-tensor! ml-to-host-list! ml-run! ml-run-fused! ml-grad-scaler-adamw-step!
           ml-run-with-cpu-fusion! cpu-fused-line cpu-fused-verbs-enabled
           RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs rtplan-n-casts
-          ml-plan-compile! ml-plan-compile-fused! ml-plan-run! ml-plan-free! cuda-hstu-fwd-decompose
+          ml-plan-compile! ml-plan-compile-fused! ml-plan-compile-opts! ml-plan-run! ml-plan-free! cuda-hstu-fwd-decompose
           ml-upload-via! ml-to-host-list-via! ml-run-cpu-via!
           ml-plan-compile-cpu-via! ml-plan-run-via! ml-plan-free-via!)
 
@@ -1041,8 +1042,71 @@
 
   ;; ml-plan-compile! with an explicit CUDA fusion mode: t, nil (op-by-op, the unfused A/B baseline) or 'env.
   ;; Fused groups stop at op-topk (TOPK_F32 reads one materialized score buffer) and every other native verb.
+  ;; CUDA GEMM + bias + activation chains become POP_LT_GEMM ops unless ALIEN_ML_PLAN_LT_FUSE=0.
   (def ml-plan-compile-fused! ((sess rt/RtSession) (inputs (list ten/Tensor))
                                (outputs (list ten/Tensor)) (fuse any)) -> (pair sym any) (!io !fs !net !try)
+    (ml-plan-compile-opts! sess inputs outputs fuse 'env))
+
+  ;; CR10-W1: plan_lt_fuse chains whose GEMM dtype has a cuBLAS route in this session, inner chains first.
+  (def- lt-matches ((outputs (list ten/Tensor)) (ctx any) (st erl/LowerState)) -> (list plf/LtMatch)
+    (lt-filter (plf/lt-collect outputs (if (null ctx) (fz/fz-use-counts outputs) ctx) (erl/lowerstate-memo st)) st nil))
+
+  ;; Keeps the matches whose operand dtype cuBLAS (f32) or cublasGemmEx (bf16 / f16) serves. An f32 GEMM fuses only below
+  ;; 2^27 multiply-adds (launch-bound): on A100 larger strict-f32 cuBLASLt epilogue GEMMs lose to the GEMM verb + fused kernel.
+  (def- lt-filter ((ms (list plf/LtMatch)) (st erl/LowerState) (acc (list plf/LtMatch))) -> (list plf/LtMatch)
+    (if (null ms)
+      (reverse acc)
+      (let* ((dt (ten/tensor-dtype (plf/ltmatch-a (car ms))))
+             (mt (car ms))
+             (fma (fx* (plf/ltmatch-m mt) (fx* (plf/ltmatch-n mt) (plf/ltmatch-k mt))))
+             (ok (if (eq dt 'f32)
+                   (and (erl/lowerstate-has-cublas st) (fx< fma 134217728))
+                   (erl/lowerstate-has-cublas-gemm-ex st))))
+        (lt-filter (cdr ms) st (if ok (cons (car ms) acc) acc)))))
+
+  ;; CR10-W1: lowers each chain as one LT_GEMM line (last-2-dim transposes fold into ta / tb) and memoizes its
+  ;; root, so the regular lowering reuses the result instead of emitting GEMM + bias + activation ops.
+  (def- lower-lt-matches! ((sess rt/RtSession) (ms (list plf/LtMatch)) (st erl/LowerState)) -> (pair sym any)
+    (!io !fs !net !try)
+    (if (null ms)
+      (cons 'ok (cons nil st))
+      (let* ((mt (car ms))
+             (memo (erl/lowerstate-memo st))
+             (root-id (ten/tensor-id (plf/ltmatch-root mt))))
+        (if (has memo root-id)
+          (lower-lt-matches! sess (cdr ms) st)
+          (let* ((ua (if (plf/ltmatch-flat mt) (cons (plf/ltmatch-a mt) nil) (unwrap-last2-transpose (plf/ltmatch-a mt) memo)))
+                 (ub (unwrap-last2-transpose (plf/ltmatch-b mt) memo))
+                 (bias (plf/ltmatch-bias mt))
+                 (ri (lower-tensor-list! sess (if (null bias) (list (car ua) (car ub)) (list (car ua) (car ub) bias)) st nil)))
+            (if (eq (car ri) 'err)
+              ri
+              (let* ((refs (car (cdr ri)))
+                     (line (plf/lt-line (plf/ltmatch-ep mt) (car refs) (cadr refs) (if (null bias) "" (at refs 2))
+                                        (plf/ltmatch-m mt) (plf/ltmatch-n mt) (plf/ltmatch-k mt) (cdr ua) (cdr ub)
+                                        (str (plf/ltmatch-odt mt)))))
+                (lower-lt-matches! sess (cdr ms) (cdr (erl/emit-op-memo (cdr (cdr ri)) line root-id))))))))))
+
+  ;; Creates the daemon plan from lowered CUDA state (after the plan-line LT_GEMM pass when lt-p).
+  (def- cuda-plan-create! ((sess rt/RtSession) (inputs (list ten/Tensor)) (outputs (list ten/Tensor))
+                           (out-regs (list i64)) (st2 erl/LowerState) (lt-p bool)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((n-in (length inputs))
+           (lines (reverse (erl/lowerstate-ops st2)))
+           (fl (if lt-p (plf/fuse-plan-lines lines out-regs nil) (plf/make-ltfused lines out-regs 0)))
+           (rp (rt/rt-plan-create sess n-in (plf/ltfused-out-regs fl) (plf/ltfused-lines fl))))
+      (if (eq (car rp) 'err)
+        (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs st2))))
+          rp)
+        (cons 'ok (make-rtplan (cdr rp) n-in
+                               (ew/collect-out-dtypes outputs nil)
+                               (ew/collect-out-shapes outputs nil)
+                               (erl/lowerstate-temp-hs st2) (daemon-owner sess)
+                               (count-cast-ops (plf/ltfused-lines fl) 0))))))
+
+  ;; ml-plan-compile-fused! with an explicit CR10-W1 LT_GEMM epilogue fusion mode lt: t, nil or 'env
+  ;; (ALIEN_ML_PLAN_LT_FUSE, default on). Only CUDA plans fuse; CPU plans keep their CPU fusion.
+  (def ml-plan-compile-opts! ((sess rt/RtSession) (inputs (list ten/Tensor))
+                              (outputs (list ten/Tensor)) (fuse any) (lt any)) -> (pair sym any) (!io !fs !net !try)
     (if (not (equal (rt/rtsession-backend sess) "cuda"))
       (ml-plan-compile-cpu-via! (daemon-owner sess) inputs outputs nil
                                 (lambda ((tn ten/Tensor)) -> (pair sym any)
@@ -1054,35 +1118,23 @@
       (let ((sm (seed-plan-inputs inputs 0 (map) t)))
         (if (eq (car sm) 'err)
           sm
-          (let* ((has-cublas (rt/rt-session-has-cublas sess))
-                 (has-cublas-gemm-ex (rt/rt-session-has-cublas-gemm-ex sess))
-                 (cuda-arch (rt/rt-session-arch sess))
-                 (fuse-p (if (eq fuse 'env) (fz/fz-env-flag-on-p (fz/fz-env-read) "ALIEN_ML_FUSE") (not (null fuse))))
+          (let* ((env (if (or (eq fuse 'env) (eq lt 'env)) (fz/fz-env-read) ""))
+                 (fuse-p (if (eq fuse 'env) (fz/fz-env-flag-on-p env "ALIEN_ML_FUSE") (not (null fuse))))
+                 (lt-p (if (eq lt 'env) (fz/fz-env-flag-on-p env "ALIEN_ML_PLAN_LT_FUSE") (not (null lt))))
                  (fz-ctx (if fuse-p (fz/fz-use-counts outputs) nil))
-                 (st0 (erl/make-lowerstate nil 0 (cdr sm) nil t has-cublas has-cublas-gemm-ex cuda-arch (map) (map) nil fz-ctx nil))
-                 (rl (lower-tensor-list! sess outputs st0 nil)))
+                 (st0 (erl/make-lowerstate nil 0 (cdr sm) nil t (rt/rt-session-has-cublas sess)
+                                           (rt/rt-session-has-cublas-gemm-ex sess) (rt/rt-session-arch sess)
+                                           (map) (map) nil fz-ctx nil))
+                 (rm (if lt-p (lower-lt-matches! sess (lt-matches outputs fz-ctx st0) st0) (cons 'ok (cons nil st0))))
+                 (rl (if (eq (car rm) 'err) rm (lower-tensor-list! sess outputs (cdr (cdr rm)) nil))))
             (if (eq (car rl) 'err)
               (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs (cdr (cdr rl))))))
                 (cons 'err (car (cdr rl))))
-              (let* ((out-refs (car (cdr rl)))
-                     (st1 (cdr (cdr rl)))
-                     (er (ensure-output-regs! sess outputs out-refs (map) st1 nil)))
+              (let ((er (ensure-output-regs! sess outputs (car (cdr rl)) (map) (cdr (cdr rl)) nil)))
                 (if (eq (car er) 'err)
                   (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs (cdr (cdr er))))))
                     (cons 'err (car (cdr er))))
-                  (let* ((out-regs (car (cdr er)))
-                         (st2 (cdr (cdr er)))
-                         (n-in (length inputs))
-                         (ops (reverse (erl/lowerstate-ops st2)))
-                         (rp (rt/rt-plan-create sess n-in out-regs ops)))
-                    (if (eq (car rp) 'err)
-                      (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs st2))))
-                        rp)
-                      (cons 'ok (make-rtplan (cdr rp) n-in
-                                             (ew/collect-out-dtypes outputs nil)
-                                             (ew/collect-out-shapes outputs nil)
-                                             (erl/lowerstate-temp-hs st2) (daemon-owner sess)
-                                             (count-cast-ops ops 0)))))))))))))
+                  (cuda-plan-create! sess inputs outputs (car (cdr er)) (cdr (cdr er)) lt-p)))))))))
 
   ;; Runs a compiled daemon RtPlan on realized input Tensors and optional donated Tensors.
   (def ml-plan-run! ((sess rt/RtSession) (plan RtPlan) (inputs (list ten/Tensor))
