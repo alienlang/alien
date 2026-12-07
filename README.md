@@ -35,7 +35,7 @@ For updates follow [@yarivs](http://x.com/yarivs).
   - **Highlights:** AlienQL-only lakehouse sweeping Core (**2.0x-56x**), ClickBench (up to **60x** ClickHouse) & **22/22** TPC-H SF1; **1B-row** 8xA100 Q6 in **1.86 ms** (**537B rows/s**), **10B-row (480 GB)** OOV in **1.98 s** (**5.06B rows/s**), **11.7x** GPU OLAP->ML, **86** public Lean proofs.
 - **[7. Operating System (AlienOS)](#7-operating-system-alienos)** ([API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Formal](docs/ALIEN-OS-FORMAL.md) · [Design](docs/ALIEN-OS-DESIGN.md))
   - **Replaces:** C microkernels, Go/Node IPC glue, POSIX ambient authority
-  - **Highlights:** **4/5** `/dev/kvm` Ring-0 workloads beat C `-O3`; CR3+PCID IPC **10.1x** Linux; **1,000** KVM domains ready in **24 ms** (**6.1x** Linux `146 ms`); **203.5 us** warm KVM reset (**1.96x** `posix_spawn`, **7.40x** `unshare`); **185** public Lean 4 proofs.
+  - **Highlights:** **5/5** `/dev/kvm` Ring-0 workloads beat GCC `-O3` (**0.916x-0.998x**); CR3+PCID IPC **10.1x** Linux; **1,000** KVM domains ready in **24 ms** (**6.18x** Linux `146 ms`); **203.5 us** warm KVM reset (**1.96x** `posix_spawn`, **7.40x** `unshare`); **185** public Lean 4 proofs.
 - **[8. Browser (AlienBrowser)](#8-browser-alienbrowser)** ([Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Benchmarks](bench/browser/README.md) · [Demos](examples/alien_browser/README.md))
   - **Replaces:** Chromium/Blink, WebKit, ambient-authority JS runtimes
   - **Highlights:** Capability-isolated AML + Legacy Web engine; **268 us** 720p paint (**3,731 FPS**, beats Rust `-O3`, **4.5x** V8, **3.4x** JSC), **34 us** tab recycle (**3.4x-15.4x** faster), **536 us** cold first frame (**2.25x** faster than HTML5+CSS4), **102** public Lean 4 proofs.
@@ -696,10 +696,10 @@ It integrates natively with direct-on-disk `io_uring` Parquet pushdown, Arrow/Ic
 
 - **Ring-0/Ring-3, hardware-MMU & 1,000-domain density speed:**
   - **Layer-0 & ACR vs C/Go:** Beats Go on IPC (**142 ns**, **2.63x** faster) and 4-CPU fan-out (**1.48x**); Layer-0 `Alien-S` beats GCC `-O3` on two-ring IPC (**9.1%**) and frame alloc/free (**4.6%**; [results](bench/alien_os/results.json)).
-  - **Hardware `/dev/kvm` Ring-0:** **4/5** functional Ring-0 workloads beat the fastest C `-O3` control in the recorded run (`cap_check` leads at `51.72` vs `51.99 cyc`; `cap_mint_check_revoke` is the 1/5 C edge at `145.54` vs `142.44 cyc`; [method and results](bench/alien_os/kvm/README.md)).
+  - **Hardware `/dev/kvm` Ring-0:** **5/5** functional Ring-0 workloads beat bare-metal GCC `-O3` (**0.916x-0.998x** across 5 VMM procs: `cap_check` **0.916x**, `pte_map` **0.933x**, `ipc_send_recv` **0.954x**, `cap_mint_check_revoke` **0.979x**, `frame_alloc_free` **0.998x**; `null` sits at the identical-`31 c0 c3` ceiling **0.999x**; [method and results](bench/alien_os/kvm/README.md)).
   - **Hardware `/dev/kvm` MMU:** CR3+PCID IPC hits **353.6 cyc** (**10.1x** Linux, **0.99x** C), fault+respawn **106x** Linux, and VirtIO-MMIO **1.70x-5.04x** `O_DIRECT` ([MMU](bench/alien_os/kvm_md_results.json)).
-  - **1,000-domain density ([method and results](bench/alien_os/density/README.md)):** Hardware-isolated KVM domains are ready in **24 ms** (**6.1x** faster than Linux processes at **146 ms**). ACR beats Go on matched mailbox **sweep time only** at one and four workers.
-    - Go launches faster, uses lower PSS, and wins the separate full-batch sweep. Matched ACR runs set `ALIEN_ACR_BUDGET=200` and `ALIEN_ACR_TC_CACHE=1024`, plus `ALIEN_ACR_WORK_STEAL=0` at four workers; Go uses default `GOGC` and scheduler settings apart from matched `GOMAXPROCS`.
+  - **1,000-domain density ([method and results](bench/alien_os/density/README.md)):** Hardware-isolated KVM domains reach READY in **24 ms** (**6.18x** faster than Linux processes at **146 ms**).
+    - In the equal-width ACR vs Go matrix ([`acr_go_results.json`](bench/alien_os/density/acr_go_results.json)), **Compact ACR** beats Go on READY and PSS (**-56%/-50%** PSS at 1w/4w) and **Hot ACR** beats Go on 1w/4w matched sweeps (**0.380/0.221 ms** vs `0.424/0.380 ms`) and 1w full batch (**0.327** vs `0.414 ms`); Go still leads 4w full batch (`0.543` vs `0.768 ms`).
 - **Zero ambient authority by construction:** Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, `TxCap`/`RxCap`, `FrameCap`, `ClockCap`, `ConsoleCap`), rights attenuation, and linear IPC frames (`ERR_MOVED`).
   - Identical app code runs across the pure reference kernel (`exp.os_ref`), zero-import Wasm32 kernel, and scoped POSIX adapter (`exp.os_host`).
 - **Bootable x86-64 SMP + `virtio-net` & Wasm32 kernels:** Ring-3 ELF64 + CRC32 `AlienFS` guest restores in **203.5 us** dirty-page warm KVM (**1.96x** `posix_spawn`, **3.66x** `clone`, **7.40x** `unshare`; **761.5 us** full warm / **1.67 ms** cold; [Boot](docs/ALIEN-OS-BOOT.md), [SMP + Net](docs/ALIEN-OS-SMP-NET.md)).
@@ -790,7 +790,7 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-den-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-den-4-light.svg"><img src="docs/assets/bench/os-den-4-light.svg" alt="AlienOS: 100-Domain Fault Storm Recovery" width="390"></picture>
 </p>
 
-See the [Ring-0 benchmark method](bench/alien_os/kvm/README.md) and [per-arm samples](bench/alien_os/kvm_results.json) for cycles, nanoseconds, and both C controls.
+See the [Ring-0 benchmark method](bench/alien_os/kvm/README.md) and [per-arm samples](bench/alien_os/kvm/results.json) for cycles, nanoseconds, and both C controls.
 The Alien-S and C handlers do the same work behind a shared `SYSCALL`/`SYSRET` entry stub; host Linux syscalls provide context, not an equivalent isolation or workload comparison.
 
 **Deep links:** [AlienOS App API & SDK](docs/ALIEN-OS-API.md) · [Bare-Metal x86-64 Boot](docs/ALIEN-OS-BOOT.md) · [Three-Layer Architecture](docs/ALIEN-OS-DESIGN.md#2-three-layer-alienos-architecture) ·
