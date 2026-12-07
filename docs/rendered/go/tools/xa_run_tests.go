@@ -2867,6 +2867,8 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/mplan/alien_arm.aln",
+		"bench/mplan/run.aln",
 		"bench/poly2d/alien_arm.aln",
 		"bench/poly2d/run.aln",
 		"bench/gopt/alien_arm.aln",
@@ -3065,6 +3067,8 @@ func xrtFmtCheckBenchFiles() any {
 // local
 func xrtFmtCheckTestFiles() any {
 	return []any{
+		"tests/exp_mplan_ompl_test.aln",
+		"tests/exp_mplan_ompl_edge_test.aln",
 		"tests/exp_poly2d_bool_test.aln",
 		"tests/exp_poly2d_bool_edge_test.aln",
 		"tests/exp_poly2d_offset_regress_test.aln",
@@ -4182,6 +4186,14 @@ func xrtWave1ExpJobsA(repo any, envS any, wd any) any {
 // local
 func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 	return []any{
+		xrtCmdJob(
+			"exp-mplan-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"mplan"}),
+			envS,
+			wd,
+			nil,
+		),
 		xrtCmdJob(
 			"exp-manifold-test",
 			"",
