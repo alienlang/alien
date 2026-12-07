@@ -1017,8 +1017,9 @@
       (check "metrics count requests" (fx>= (get mt "requests") 130))
       (check "metrics bucket hits cover every request" (fx>= (vec-sum (get mt "bucket_hits") 0 0) 2))
       (if (equal backend "cuda")
-        (check (cat "metrics cgraph captures == 1 per bucket: " (sjson/encode (get mt "cgraph_captures")))
-               (all-eq-p (get mt "cgraph_captures") 0 1))
+        (check (cat "metrics cgraph captures == 1 per bucket (plus at most the warmup input-binding recapture): "
+                    (sjson/encode (get mt "cgraph_captures")) " bind " (sjson/encode (get mt "cgraph_bind_captures")))
+               (one-capture-p (get mt "cgraph_captures") (get mt "cgraph_bind_captures") 0))
         t)
       (print (cat "  [PASS] /metrics: requests " (str (get mt "requests")) ", batches " (str (get mt "batches"))
                   ", bucket_hits " (sjson/encode (get mt "bucket_hits")) ", captures " (sjson/encode (get mt "cgraph_captures"))
@@ -1124,6 +1125,12 @@
 ;; True when every element of v equals x.
 (def- all-eq-p ((v (vec any)) (i i64) (x i64)) -> bool
   (cond ((fx>= i (len v)) t) ((not (equal (at v i) x)) nil) (t (all-eq-p v (fx+ i 1) x))))
+
+;; True when every bucket recorded exactly one signature capture and at most one input-binding recapture.
+(def- one-capture-p ((cs (vec any)) (bs (vec any)) (i i64)) -> bool
+  (cond ((fx>= i (len cs)) (fx= (len cs) (len bs)))
+        ((or (fx> (at bs i) 1) (not (fx= (fx- (at cs i) (at bs i)) 1))) nil)
+        (t (one-capture-p cs bs (fx+ i 1)))))
 
 ;; Reads the remaining stdout lines of a child.
 (def- drain-lines ((ph i64) (acc (list str))) -> (list str) (!exec !try)
