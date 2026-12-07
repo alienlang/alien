@@ -4,12 +4,14 @@
 ;;; The CUDA half runs on the deferred multi-stream mock driver (tests/ml/fixtures/m13_cr8_r89_defer_cuda.c):
 ;;; every stream runs as late as CUDA allows, so a missing fence is a deterministic wrong read-back rather
 ;;; than a race that needs a busy GPU. The same sequences run on a CPU daemon (backend parity). S5 checks that
-;;; the overlap verb refuses a staged "<upto>" part instead of publishing bytes the client declared unwritten.
+;;; the overlap verb refuses a staged "<upto>" part instead of publishing bytes the client declared unwritten;
+;;; S6 that the first user stream still sees a small upload queued while only the bulk copy streams existed.
 ;;; ALIEN_ML_RT_BIN picks a prebuilt daemon. Run from repo root:
 ;;; build/alien -O1 --lib-dir lib --file tests/ml/m13_cr8_r89_overlap_order_test.aln --run main
 
 (import exp.ml.runtime :as rt)
 (import exp.ml.runtime_bulk :as bulk)
+(import exp.ml.cuda_streams :as cs)
 (import exp.sh :as sh)
 (import exp.str :as s)
 (import result :as r)
@@ -94,6 +96,20 @@
     (legacy (rt/rt-free sess hx))
     t))
 
+;; S6 (CUDA, last: it ends the session's internal-streams-only phase): the bulk copy streams already created the
+;; daemon's stream pool, so creating the first user stream must still join a small upload queued on the default
+;; stream before work on the new stream can read the tensor.
+(def- check-first-user-stream ((sess rt/RtSession) (dl bulk/DlBuf) (ul bulk/UlBuf) (sx (list bulk/UlSpec)) (hx i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (stage-x ul sx "J")
+  (value (bulk/rt-upload-multi-into-from! sess ul (list hx) sx))
+  (let ((sid (legacy (cs/stream-create! sess 0))))
+    (legacy (cs/stream-set! sess sid))
+    (expect "cuda S6 X read on the first user stream" (car (value (bulk/rt-download-multi-into! sess dl (list hx)))) "JJ")
+    (legacy (cs/stream-set! sess 0))
+    (legacy (cs/stream-free! sess sid))
+    t))
+
 ;; Run every ordering sequence on one session; raises on the first wrong read-back.
 (def- run-sequences ((sess rt/RtSession) (backend str)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((ul (value (bulk/rt-ul-buf-alloc sess 4194304)))
@@ -160,6 +176,7 @@
       (let ((p (value (bulk/rt-download-multi-into-async! sess dl (list hx)))))
         (expect (cat backend " S4 small then async X") (car (value (bulk/rt-download-multi-into-wait! sess dl p))) "II"))
       (check-overlap-upto sess dl backend)
+      (if (equal backend "cuda") (check-first-user-stream sess dl ul sx hx) t)
       (free-all sess (list ha hb (nth 0 hs) (nth 1 hs)))
       (value (bulk/rt-ul-buf-free ul))
       (value (bulk/rt-dl-buf-free dl))
