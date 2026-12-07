@@ -329,6 +329,34 @@
   (def- tok-at ((toks (vec JTok)) (i i64)) -> JTok
     (if (or (< i 0) (>= i (len toks))) (make-jtok "eof" "") (at toks i)))
 
+  ;; Kind-aware token tests (as js_compile.aln's tok-sym? / tok-id?): only the lexer's kind says what a token is, so
+  ;; a string literal such as "{", ";", "=", "if", "var" or "for" never acts as punctuation, an operator or a keyword.
+  ;; They are macros so every value and kind compare stays a fast compare against a literal, and the value is compared
+  ;; first, so a mismatch (the common case in dispatch chains) costs no kind compare.
+  (defmacro kind-is? (tk k)
+    `(equal (jtok-kind ,tk) ,k))
+
+  (defmacro punc-tok? (tk s)
+    `(let ((ptok ,tk)) (and (equal (jtok-val ptok) ,s) (kind-is? ptok "punc"))))
+
+  (defmacro tok-punc? (toks i s)
+    `(punc-tok? (tok-at ,toks ,i) ,s))
+
+  (defmacro tok-id? (toks i s)
+    `(let ((itok (tok-at ,toks ,i))) (and (equal (jtok-val itok) ,s) (kind-is? itok "id"))))
+
+  ;; True when tk is a punctuation or operator token (not a string literal spelling one).
+  (defmacro sym-tok? (tk)
+    `(let ((stok ,tk)) (or (kind-is? stok "punc") (kind-is? stok "op"))))
+
+  ;; Text of the token at i when it is punctuation or an operator ("" otherwise), for separator dispatch.
+  (def- tok-sym ((toks (vec JTok)) (i i64)) -> str
+    (let ((tk (tok-at toks i))) (if (sym-tok? tk) (jtok-val tk) "")))
+
+  ;; Text of the token at i when it is an identifier ("" otherwise), for names and member/method names.
+  (def- tok-name ((toks (vec JTok)) (i i64)) -> str
+    (let ((tk (tok-at toks i))) (if (kind-is? tk "id") (jtok-val tk) "")))
+
   ;; Evaluate primary expression (literals, vars, parenthesized expr, console.log, fetch, document.*).
   (def- eval-primary ((toks (vec JTok)) (pos i64) (r0 JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (if (> depth 128)
@@ -352,16 +380,16 @@
               ((and (equal kd "punc") (equal vl "("))
                (match (eval-expr toks (+ pos 1) r lims (+ depth 1))
                  ((StepOk v p1 r1)
-                  (if (equal (jtok-val (tok-at toks p1)) ")")
+                  (if (tok-punc? toks p1 ")")
                     (StepOk v (+ p1 1) r1)
                     (StepFatal "SyntaxError: expected ')'")))
                  (other other)))
               ;; Builtin: fetch(url) -> stages async JsEffect (zero synchronous I/O; capped at 64 effects)
-              ((and (equal kd "id") (equal vl "fetch") (equal (jtok-val (tok-at toks (+ pos 1))) "("))
+              ((and (equal kd "id") (equal vl "fetch") (tok-punc? toks (+ pos 1) "("))
                (match (eval-expr toks (+ pos 2) r lims (+ depth 1))
                  ((StepOk v p1 r1)
                    (cond
-                     ((not (equal (jtok-val (tok-at toks p1)) ")"))
+                     ((not (tok-punc? toks p1 ")"))
                       (StepFatal "SyntaxError: fetch() expects 1 argument"))
                      ((>= (len (jsrealm-effects r1)) 64)
                       (StepFatal "ERR_LIMIT: JS effect queue exceeds 64"))
@@ -378,12 +406,12 @@
                              (StepOk (JObj (map "pending" (JBool t))) (+ p1 1) r2))))))))
                  (other other)))
               ;; Builtin: console.log(x) (capped at 256 log entries and metered against heap bytes)
-              ((and (equal kd "id") (equal vl "console") (equal (jtok-val (tok-at toks (+ pos 1))) ".")
-                    (equal (jtok-val (tok-at toks (+ pos 2))) "log") (equal (jtok-val (tok-at toks (+ pos 3))) "("))
+              ((and (equal kd "id") (equal vl "console") (tok-punc? toks (+ pos 1) ".")
+                    (tok-id? toks (+ pos 2) "log") (tok-punc? toks (+ pos 3) "("))
                (match (eval-expr toks (+ pos 4) r lims (+ depth 1))
                  ((StepOk v p1 r1)
                    (cond
-                     ((not (equal (jtok-val (tok-at toks p1)) ")"))
+                     ((not (tok-punc? toks p1 ")"))
                       (StepFatal "SyntaxError: console.log() expects ')'"))
                      ((>= (len (jsrealm-logs r1)) 256)
                       (StepFatal "ERR_LIMIT: console log cap (256) exceeded"))
@@ -405,14 +433,14 @@
               ((and (equal kd "punc") (equal vl "{"))
                (eval-obj-lit toks (+ pos 1) r lims (+ depth 1) (map)))
               ;; Mediated DOM: document.getElementById(id) / querySelector(sel) / querySelectorAll(sel)
-              ((and (equal kd "id") (equal vl "document") (equal (jtok-val (tok-at toks (+ pos 1))) ".")
-                    (equal (jtok-val (tok-at toks (+ pos 2))) "getElementById") (equal (jtok-val (tok-at toks (+ pos 3))) "("))
+              ((and (equal kd "id") (equal vl "document") (tok-punc? toks (+ pos 1) ".")
+                    (tok-id? toks (+ pos 2) "getElementById") (tok-punc? toks (+ pos 3) "("))
                (eval-dom-by-id toks (+ pos 4) r lims (+ depth 1)))
-              ((and (equal kd "id") (equal vl "document") (equal (jtok-val (tok-at toks (+ pos 1))) ".")
-                    (equal (jtok-val (tok-at toks (+ pos 2))) "querySelector") (equal (jtok-val (tok-at toks (+ pos 3))) "("))
+              ((and (equal kd "id") (equal vl "document") (tok-punc? toks (+ pos 1) ".")
+                    (tok-id? toks (+ pos 2) "querySelector") (tok-punc? toks (+ pos 3) "("))
                (eval-dom-query toks (+ pos 4) r lims (+ depth 1) nil))
-              ((and (equal kd "id") (equal vl "document") (equal (jtok-val (tok-at toks (+ pos 1))) ".")
-                    (equal (jtok-val (tok-at toks (+ pos 2))) "querySelectorAll") (equal (jtok-val (tok-at toks (+ pos 3))) "("))
+              ((and (equal kd "id") (equal vl "document") (tok-punc? toks (+ pos 1) ".")
+                    (tok-id? toks (+ pos 2) "querySelectorAll") (tok-punc? toks (+ pos 3) "("))
                (eval-dom-query toks (+ pos 4) r lims (+ depth 1) t))
               ;; Variable lookup with optional postfix `.prop` / `[idx]`
               ((equal kd "id")
@@ -421,14 +449,14 @@
 
   ;; Evaluate array literal `[e1, e2, ...]` with bounded length and heap metering.
   (def- eval-array-lit ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64) (acc (list JsVal))) -> JsStep
-    (if (equal (jtok-val (tok-at toks pos)) "]")
+    (if (tok-punc? toks pos "]")
       (StepOk (JArr (apply vec (reverse acc))) (+ pos 1) r)
       (match (eval-expr toks pos r lims (+ depth 1))
         ((StepOk v p1 r1)
          (match (charge-fuel r1 1 16 lims)
            ((res/Err e) (StepFatal e))
            ((res/Ok r2)
-            (let ((sep (jtok-val (tok-at toks p1))))
+            (let ((sep (tok-sym toks p1)))
               (cond
                 ((equal sep ",") (eval-array-lit toks (+ p1 1) r2 lims depth (cons v acc)))
                 ((equal sep "]") (StepOk (JArr (apply vec (reverse (cons v acc)))) (+ p1 1) r2))
@@ -437,7 +465,7 @@
 
   ;; Evaluate object literal `{k: v, ...}` blocking prototype-pollution keys.
   (def- eval-obj-lit ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64) (acc (map str JsVal))) -> JsStep
-    (if (equal (jtok-val (tok-at toks pos)) "}")
+    (if (tok-punc? toks pos "}")
       (StepOk (JObj acc) (+ pos 1) r)
       (let* ((ktk (tok-at toks pos)) (k (jtok-val ktk)))
         (cond
@@ -445,7 +473,7 @@
            (StepFatal "SyntaxError: expected property key in object literal"))
           ((js-prop-forbidden? k)
            (StepFatal (cat "SecurityError: forbidden object key " k)))
-          ((not (equal (jtok-val (tok-at toks (+ pos 1))) ":"))
+          ((not (tok-punc? toks (+ pos 1) ":"))
            (StepFatal "SyntaxError: expected ':' after object key"))
           (t
            (match (eval-expr toks (+ pos 2) r lims (+ depth 1))
@@ -453,7 +481,7 @@
               (match (charge-fuel r1 1 (+ 16 (len k)) lims)
                 ((res/Err e) (StepFatal e))
                 ((res/Ok r2)
-                 (let ((m2 (put acc k v)) (sep (jtok-val (tok-at toks p1))))
+                 (let ((m2 (put acc k v)) (sep (tok-sym toks p1)))
                    (cond
                      ((equal sep ",") (eval-obj-lit toks (+ p1 1) r2 lims depth m2))
                      ((equal sep "}") (StepOk (JObj m2) (+ p1 1) r2))
@@ -462,22 +490,26 @@
 
   ;; Evaluate postfix `.prop` and `[idx]` on JArr, JObj, and JStr with prototype-pollution guards.
   (def- eval-postfix ((toks (vec JTok)) (val JsVal) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
-    (let ((punc (jtok-val (tok-at toks pos))))
+    (let* ((ptk (tok-at toks pos))
+           (punc (jtok-val ptk)))
       (cond
-        ((equal punc ".")
-         (let ((prop (jtok-val (tok-at toks (+ pos 1)))))
-           (if (js-prop-forbidden? prop)
-             (StepFatal (cat "SecurityError: forbidden property access " prop))
-             (let ((nv (match val
-                         ((JArr xs) (if (equal prop "length") (JNum (f64 (len xs))) (JUndef)))
-                         ((JStr s) (if (equal prop "length") (JNum (f64 (len s))) (JUndef)))
-                         ((JObj m) (get-or m prop (JUndef)))
-                         (_ (JUndef)))))
-               (eval-postfix toks nv (+ pos 2) r lims depth)))))
-        ((equal punc "[")
+        ((and (equal punc ".") (sym-tok? ptk))
+         (let* ((ntk (tok-at toks (+ pos 1)))
+                (prop (jtok-val ntk)))
+           (cond
+             ((js-prop-forbidden? prop) (StepFatal (cat "SecurityError: forbidden property access " prop)))
+             ((not (kind-is? ntk "id")) (StepFatal "SyntaxError: expected a property name after '.'"))
+             (t
+              (let ((nv (match val
+                          ((JArr xs) (if (equal prop "length") (JNum (f64 (len xs))) (JUndef)))
+                          ((JStr s) (if (equal prop "length") (JNum (f64 (len s))) (JUndef)))
+                          ((JObj m) (get-or m prop (JUndef)))
+                          (_ (JUndef)))))
+                (eval-postfix toks nv (+ pos 2) r lims depth))))))
+        ((and (equal punc "[") (sym-tok? ptk))
          (match (eval-expr toks (+ pos 1) r lims (+ depth 1))
            ((StepOk idx-v p1 r1)
-            (if (not (equal (jtok-val (tok-at toks p1)) "]"))
+            (if (not (tok-punc? toks p1 "]"))
               (StepFatal "SyntaxError: expected ']' after index")
               (match val
                 ((JArr xs)
@@ -580,7 +612,7 @@
   (def- eval-dom-query ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64) (all? bool)) -> JsStep
     (match (eval-expr toks pos r lims (+ depth 1))
       ((StepOk vsel p1 r1)
-        (if (not (equal (jtok-val (tok-at toks p1)) ")"))
+        (if (not (tok-punc? toks p1 ")"))
           (StepFatal "SyntaxError: expected ')' after querySelector")
           (let* ((sel (js-val-to-str vsel))
                  (p2 (+ p1 1))
@@ -599,7 +631,7 @@
                   (let ((hit (js-query-selector r1b sel)))
                     (cond
                       ((= (len hit) 0) (StepOk (JNull) p2 r1b))
-                      ((equal (jtok-val (tok-at toks p2)) ".")
+                      ((tok-punc? toks p2 ".")
                        (eval-dom-member toks hit p2 r1b lims depth))
                       (t (StepOk (JStr hit) p2 r1b))))))))))
       (other other)))
@@ -608,11 +640,11 @@
   (def- eval-dom-by-id ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (match (eval-expr toks pos r lims (+ depth 1))
       ((StepOk vid p1 r1)
-       (if (not (equal (jtok-val (tok-at toks p1)) ")"))
+       (if (not (tok-punc? toks p1 ")"))
          (StepFatal "SyntaxError: expected ')' after getElementById")
          (let* ((id-s (js-val-to-str vid))
                 (p2 (+ p1 1)))
-           (if (not (equal (jtok-val (tok-at toks p2)) "."))
+           (if (not (tok-punc? toks p2 "."))
              (if (has (jsrealm-dom r1) id-s)
                (StepOk (JStr (jsdomnode-text (get (jsrealm-dom r1) id-s))) p2 r1)
                (StepOk (JNull) p2 r1))
@@ -646,9 +678,9 @@
   (def- eval-dom-member ((toks (vec JTok)) (id-s str) (p2 i64) (r1 JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (if (not (has (jsrealm-dom r1) id-s))
       (StepFatal (cat "TypeError: cannot access DOM property on nonexistent node " id-s))
-      (let ((prop (jtok-val (tok-at toks (+ p2 1)))))
+      (let ((prop (tok-name toks (+ p2 1))))
         (cond
-          ((and (equal prop "textContent") (equal (jtok-val (tok-at toks (+ p2 2))) "="))
+          ((and (equal prop "textContent") (tok-punc? toks (+ p2 2) "="))
            (match (eval-expr toks (+ p2 3) r1 lims (+ depth 1))
              ((StepOk nv p3 r2)
               (let ((m1 (+ (jsrealm-dom-mutations r2) 1)) (txt (js-val-to-str nv)))
@@ -666,14 +698,14 @@
              (other other)))
           ((equal prop "textContent")
            (StepOk (JStr (jsdomnode-text (get (jsrealm-dom r1) id-s))) (+ p2 2) r1))
-          ((and (equal prop "classList") (equal (jtok-val (tok-at toks (+ p2 2))) ".")
-                (equal (jtok-val (tok-at toks (+ p2 4))) "("))
-           (let ((op (jtok-val (tok-at toks (+ p2 3)))))
+          ((and (equal prop "classList") (tok-punc? toks (+ p2 2) ".")
+                (tok-punc? toks (+ p2 4) "("))
+           (let ((op (tok-name toks (+ p2 3))))
              (if (not (or (equal op "add") (equal op "remove") (equal op "toggle")))
                (StepFatal (cat "SecurityError: disallowed classList op " op))
                (match (eval-expr toks (+ p2 5) r1 lims (+ depth 1))
                  ((StepOk vc p3 r2)
-                  (if (not (equal (jtok-val (tok-at toks p3)) ")"))
+                  (if (not (tok-punc? toks p3 ")"))
                     (StepFatal "SyntaxError: expected ')' after classList op")
                     (let ((tok (js-val-to-str vc)) (m1 (+ (jsrealm-dom-mutations r2) 1)))
                       (cond
@@ -695,14 +727,14 @@
                                          (jsrealm-heap-bytes r2b) m1 (jsrealm-listeners r2b))))
                               (StepOk (JStr nxt) (+ p3 1) r3)))))))))
                  (other other)))))
-          ((and (equal prop "addEventListener") (equal (jtok-val (tok-at toks (+ p2 2))) "("))
+          ((and (equal prop "addEventListener") (tok-punc? toks (+ p2 2) "("))
            (match (eval-expr toks (+ p2 3) r1 lims (+ depth 1))
              ((StepOk ve p3 r2)
-              (if (not (equal (jtok-val (tok-at toks p3)) ","))
+              (if (not (tok-punc? toks p3 ","))
                 (StepFatal "SyntaxError: addEventListener expects 2 args")
                 (match (eval-expr toks (+ p3 1) r2 lims (+ depth 1))
                   ((StepOk vh p4 r3)
-                   (if (not (equal (jtok-val (tok-at toks p4)) ")"))
+                   (if (not (tok-punc? toks p4 ")"))
                      (StepFatal "SyntaxError: expected ')' after addEventListener")
                      (let* ((ev (js-val-to-str ve)) (hsrc (js-val-to-str vh))
                             (lk (listener-key id-s ev))
@@ -723,14 +755,14 @@
                                (StepOk (JUndef) (+ p4 1) r4)))))))))
                   (other other))))
              (other other)))
-          ((and (equal prop "setAttribute") (equal (jtok-val (tok-at toks (+ p2 2))) "("))
+          ((and (equal prop "setAttribute") (tok-punc? toks (+ p2 2) "("))
            (match (eval-expr toks (+ p2 3) r1 lims (+ depth 1))
              ((StepOk vk p3 r2)
-              (if (not (equal (jtok-val (tok-at toks p3)) ","))
+              (if (not (tok-punc? toks p3 ","))
                 (StepFatal "SyntaxError: setAttribute expects 2 args")
                 (match (eval-expr toks (+ p3 1) r2 lims (+ depth 1))
                   ((StepOk vv p4 r3)
-                   (if (not (equal (jtok-val (tok-at toks p4)) ")"))
+                   (if (not (tok-punc? toks p4 ")"))
                      (StepFatal "SyntaxError: expected ')' after setAttribute")
                      (let ((ak (js-val-to-str vk)) (av (js-val-to-str vv))
                            (m1 (+ (jsrealm-dom-mutations r3) 1)))
@@ -751,7 +783,7 @@
                                (StepOk (JUndef) (+ p4 1) r4)))))))))
                   (other other))))
              (other other)))
-          (t (StepFatal (cat "SecurityError: disallowed DOM property " prop)))))))
+          (t (StepFatal (cat "SecurityError: disallowed DOM property " (jtok-val (tok-at toks (+ p2 1))))))))))
 
   ;; Binary additive/multiplicative/comparison expression evaluator.
   (def- eval-mul ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
@@ -760,8 +792,9 @@
       (other other)))
 
   (def- eval-mul-tail ((toks (vec JTok)) (lhs JsVal) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
-    (let ((op (jtok-val (tok-at toks pos))))
-      (if (not (or (equal op "*") (equal op "/") (equal op "%")))
+    (let* ((tk (tok-at toks pos))
+           (op (jtok-val tk)))
+      (if (not (and (or (equal op "*") (equal op "/") (equal op "%")) (sym-tok? tk)))
         (StepOk lhs pos r)
         (match (eval-primary toks (+ pos 1) r lims (+ depth 1))
           ((StepOk rhs p1 r1)
@@ -779,8 +812,9 @@
       (other other)))
 
   (def- eval-add-tail ((toks (vec JTok)) (lhs JsVal) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
-    (let ((op (jtok-val (tok-at toks pos))))
-      (if (not (or (equal op "+") (equal op "-")))
+    (let* ((tk (tok-at toks pos))
+           (op (jtok-val tk)))
+      (if (not (and (or (equal op "+") (equal op "-")) (sym-tok? tk)))
         (StepOk lhs pos r)
         (match (eval-mul toks (+ pos 1) r lims (+ depth 1))
           ((StepOk rhs p1 r1)
@@ -819,9 +853,11 @@
   (def- eval-expr ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (match (eval-add toks pos r lims (+ depth 1))
       ((StepOk lhs p1 r1)
-       (let ((op (jtok-val (tok-at toks p1))))
-         (if (not (or (equal op "<") (equal op "<=") (equal op ">") (equal op ">=")
-                      (equal op "===") (equal op "!==") (equal op "==") (equal op "!=")))
+       (let* ((tk (tok-at toks p1))
+              (op (jtok-val tk)))
+         (if (not (and (or (equal op "<") (equal op "<=") (equal op ">") (equal op ">=")
+                           (equal op "===") (equal op "!==") (equal op "==") (equal op "!="))
+                       (sym-tok? tk)))
            (StepOk lhs p1 r1)
            (match (eval-add toks (+ p1 1) r1 lims (+ depth 1))
              ((StepOk rhs p2 r2)
@@ -840,16 +876,18 @@
              (other other)))))
       (other other)))
 
-  ;; Skip balanced `{ ... }` block (for untaken if/while/catch branches).
+  ;; Skip balanced `{ ... }` block (for untaken if/while/for/catch branches). Only punctuation tokens nest: a string
+  ;; literal such as "{" or "}" must not end the skip early (running untaken code) or swallow the rest of the script.
   (def- skip-block ((toks (vec JTok)) (pos i64) (depth i64)) -> i64
-    (let ((v (jtok-val (tok-at toks pos))))
+    (let* ((tk (tok-at toks pos))
+           (v (if (equal (jtok-kind tk) "punc") (jtok-val tk) "")))
       (cond
-        ((equal (jtok-kind (tok-at toks pos)) "eof") pos)
+        ((equal (jtok-kind tk) "eof") pos)
         ((equal v "{") (skip-block toks (+ pos 1) (+ depth 1)))
         ((equal v "}") (if (= depth 1) (+ pos 1) (skip-block toks (+ pos 1) (- depth 1))))
         (t (skip-block toks (+ pos 1) depth)))))
 
-  ;; Execute a single statement (let/const/var, assign, if, while, throw, try/catch/finally, expr).
+  ;; Execute a single statement (let/const/var, assign, if, while, for, throw, try/catch/finally, expr).
   ;; Note: StepFatal (fuel/heap/depth/SecurityError) ALWAYS propagates directly out of try/catch/finally!
   (def- exec-stmt ((toks (vec JTok)) (pos i64) (r0 JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (if (> depth 128)
@@ -858,121 +896,210 @@
         ((res/Err e) (StepFatal e))
         ((res/Ok r)
           (let* ((tk (tok-at toks pos))
-                 (vl (jtok-val tk)))
+                 (vl (jtok-val tk))
+                 (id? (kind-is? tk "id")))
             (cond
-              ((equal vl ";") (StepOk (JUndef) (+ pos 1) r))
-              ((equal vl "{") (exec-block toks (+ pos 1) r lims (+ depth 1)))
-              ((or (equal vl "let") (equal vl "const") (equal vl "var"))
-               (let ((nm (jtok-val (tok-at toks (+ pos 1)))))
-                 (if (not (equal (jtok-val (tok-at toks (+ pos 2))) "="))
-                   (StepFatal "SyntaxError: expected '=' in variable declaration")
-                   (match (eval-expr toks (+ pos 3) r lims (+ depth 1))
-                     ((StepOk v p1 r1)
-                      (let* ((p2 (if (equal (jtok-val (tok-at toks p1)) ";") (+ p1 1) p1))
-                             (r2 (make-jsrealm (put (jsrealm-vars r1) nm v) (jsrealm-dom r1) (jsrealm-logs r1)
-                                   (jsrealm-effects r1) (jsrealm-fuel-used r1) (jsrealm-heap-bytes r1)
-                                   (jsrealm-dom-mutations r1) (jsrealm-listeners r1))))
-                        (StepOk v p2 r2)))
-                     (other other)))))
-              ((and (equal (jtok-kind tk) "id") (equal (jtok-val (tok-at toks (+ pos 1))) "="))
+              ((punc-tok? tk ";") (StepOk (JUndef) (+ pos 1) r))
+              ((punc-tok? tk "{") (exec-block toks (+ pos 1) r lims (+ depth 1)))
+              ((and (or (equal vl "let") (equal vl "const") (equal vl "var")) id?)
+               (let ((nm (tok-name toks (+ pos 1))))
+                 (cond
+                   ((equal nm "") (StepFatal "SyntaxError: expected a name in variable declaration"))
+                   ((not (tok-punc? toks (+ pos 2) "=")) (StepFatal "SyntaxError: expected '=' in variable declaration"))
+                   (t
+                    (match (eval-expr toks (+ pos 3) r lims (+ depth 1))
+                      ((StepOk v p1 r1)
+                       (let* ((p2 (if (tok-punc? toks p1 ";") (+ p1 1) p1))
+                              (r2 (make-jsrealm (put (jsrealm-vars r1) nm v) (jsrealm-dom r1) (jsrealm-logs r1)
+                                    (jsrealm-effects r1) (jsrealm-fuel-used r1) (jsrealm-heap-bytes r1)
+                                    (jsrealm-dom-mutations r1) (jsrealm-listeners r1))))
+                         (StepOk v p2 r2)))
+                      (other other))))))
+              ((and id? (tok-punc? toks (+ pos 1) "="))
                (match (eval-expr toks (+ pos 2) r lims (+ depth 1))
                  ((StepOk v p1 r1)
-                  (let* ((p2 (if (equal (jtok-val (tok-at toks p1)) ";") (+ p1 1) p1))
+                  (let* ((p2 (if (tok-punc? toks p1 ";") (+ p1 1) p1))
                          (r2 (make-jsrealm (put (jsrealm-vars r1) vl v) (jsrealm-dom r1) (jsrealm-logs r1)
                                (jsrealm-effects r1) (jsrealm-fuel-used r1) (jsrealm-heap-bytes r1)
                                (jsrealm-dom-mutations r1) (jsrealm-listeners r1))))
                     (StepOk v p2 r2)))
                  (other other)))
-              ((equal vl "while")
-               (if (not (equal (jtok-val (tok-at toks (+ pos 1))) "("))
+              ((and (equal vl "while") id?)
+               (if (not (tok-punc? toks (+ pos 1) "("))
                  (StepFatal "SyntaxError: while expects '('")
                  (exec-while toks (+ pos 2) r lims (+ depth 1))))
-              ((equal vl "if")
-               (if (not (equal (jtok-val (tok-at toks (+ pos 1))) "("))
+              ((and (equal vl "for") id?)
+               (if (not (tok-punc? toks (+ pos 1) "("))
+                 (StepFatal "SyntaxError: for expects '('")
+                 (exec-for toks (+ pos 2) r lims (+ depth 1))))
+              ((and (equal vl "if") id?)
+               (if (not (tok-punc? toks (+ pos 1) "("))
                  (StepFatal "SyntaxError: if expects '('")
                  (match (eval-expr toks (+ pos 2) r lims (+ depth 1))
                    ((StepOk cv p1 r1)
-                     (if (not (and (equal (jtok-val (tok-at toks p1)) ")") (equal (jtok-val (tok-at toks (+ p1 1))) "{")))
+                     (if (not (and (tok-punc? toks p1 ")") (tok-punc? toks (+ p1 1) "{")))
                        (StepFatal "SyntaxError: if expects ') {'")
-                       (let ((after-then (skip-block toks (+ p1 2) 1)))
+                       (let* ((after-then (skip-block toks (+ p1 2) 1))
+                              (has-else (tok-id? toks after-then "else")))
                          (cond
+                           ;; Bodies are braced blocks (as in the JBC fast path): `else if` and `else "{"` fail closed.
+                           ((and has-else (not (tok-punc? toks (+ after-then 1) "{")))
+                            (StepFatal "SyntaxError: else expects '{'"))
                            ((js-truthy? cv)
                             (match (exec-block toks (+ p1 2) r1 lims (+ depth 1))
                               ((StepOk v _ r2)
-                               (if (equal (jtok-val (tok-at toks after-then)) "else")
-                                 (StepOk v (skip-block toks (+ after-then 2) 1) r2)
-                                 (StepOk v after-then r2)))
+                               (StepOk v (if has-else (skip-block toks (+ after-then 2) 1) after-then) r2))
                               (other other)))
-                           ((equal (jtok-val (tok-at toks after-then)) "else")
-                            (exec-block toks (+ after-then 2) r1 lims (+ depth 1)))
+                           (has-else (exec-block toks (+ after-then 2) r1 lims (+ depth 1)))
                            (t (StepOk (JUndef) after-then r1))))))
                    (other other))))
-              ((equal vl "throw")
+              ((and (equal vl "throw") id?)
                (match (eval-expr toks (+ pos 1) r lims (+ depth 1))
                  ((StepOk v _ r1) (StepThrow (js-val-to-str v) r1))
                  (other other)))
-              ((equal vl "try")
+              ((and (equal vl "try") id?)
                (exec-try toks (+ pos 1) r lims (+ depth 1)))
               (t
                (match (eval-expr toks pos r lims (+ depth 1))
                  ((StepOk v p1 r1)
-                  (StepOk v (if (equal (jtok-val (tok-at toks p1)) ";") (+ p1 1) p1) r1))
+                  (StepOk v (if (tok-punc? toks p1 ";") (+ p1 1) p1) r1))
                  (other other)))))))))
 
   ;; Execute try { ... } [catch (e) { ... }] [finally { ... }] -- StepFatal BYPASSES BOTH catch AND finally!
   (def- exec-try ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
-    (if (not (equal (jtok-val (tok-at toks pos)) "{"))
+    (if (not (tok-punc? toks pos "{"))
       (StepFatal "SyntaxError: try expects '{'")
       (let* ((after-try (skip-block toks (+ pos 1) 1))
-             (has-catch (equal (jtok-val (tok-at toks after-try)) "catch"))
+             (has-catch (tok-id? toks after-try "catch"))
              (catch-body (if has-catch (+ after-try 5) after-try))
              (after-catch (if has-catch (skip-block toks catch-body 1) after-try))
-             (has-fin (equal (jtok-val (tok-at toks after-catch)) "finally"))
+             (has-fin (tok-id? toks after-catch "finally"))
              (fin-body (if has-fin (+ after-catch 2) after-catch))
-             (after-all (if has-fin (skip-block toks fin-body 1) after-catch)))
-        (match (exec-block toks (+ pos 1) r lims (+ depth 1))
-          ;; CRITICAL SECURITY INVARIANT: StepFatal (fuel/heap/SecurityError) bypasses catch AND finally!
-          ((StepFatal err) (StepFatal err))
-          ((StepThrow msg r1)
-            (cond
-              (has-catch
-               (let* ((enm (jtok-val (tok-at toks (+ after-try 2))))
-                      (r2 (make-jsrealm (put (jsrealm-vars r1) enm (JStr msg)) (jsrealm-dom r1) (jsrealm-logs r1)
-                            (jsrealm-effects r1) (jsrealm-fuel-used r1) (jsrealm-heap-bytes r1)
-                            (jsrealm-dom-mutations r1) (jsrealm-listeners r1))))
-                 (match (exec-block toks catch-body r2 lims (+ depth 1))
+             (after-all (if has-fin (skip-block toks fin-body 1) after-catch))
+             (shape-err (try-shape-err toks after-try has-catch after-catch has-fin)))
+        (if (not (equal shape-err ""))
+          (StepFatal shape-err)
+          (match (exec-block toks (+ pos 1) r lims (+ depth 1))
+            ;; CRITICAL SECURITY INVARIANT: StepFatal (fuel/heap/SecurityError) bypasses catch AND finally!
+            ((StepFatal err) (StepFatal err))
+            ((StepThrow msg r1)
+              (cond
+                (has-catch
+                 (let* ((enm (jtok-val (tok-at toks (+ after-try 2))))
+                        (r2 (make-jsrealm (put (jsrealm-vars r1) enm (JStr msg)) (jsrealm-dom r1) (jsrealm-logs r1)
+                              (jsrealm-effects r1) (jsrealm-fuel-used r1) (jsrealm-heap-bytes r1)
+                              (jsrealm-dom-mutations r1) (jsrealm-listeners r1))))
+                   (match (exec-block toks catch-body r2 lims (+ depth 1))
+                     ((StepFatal err) (StepFatal err))
+                     ;; A throw out of catch still runs finally (whose own throw, if any, wins), as in ES.
+                     ((StepThrow m2 r3)
+                      (if has-fin
+                        (match (exec-block toks fin-body r3 lims (+ depth 1))
+                          ((StepOk _ _ r4) (StepThrow m2 r4))
+                          (other other))
+                        (StepThrow m2 r3)))
+                     ((StepOk v _ r3)
+                      (if has-fin
+                        (match (exec-block toks fin-body r3 lims (+ depth 1))
+                          ((StepOk _ _ r4) (StepOk v after-all r4))
+                          (other other))
+                        (StepOk v after-all r3))))))
+                (has-fin
+                 (match (exec-block toks fin-body r1 lims (+ depth 1))
                    ((StepFatal err) (StepFatal err))
-                   ;; A throw out of catch still runs finally (whose own throw, if any, wins), as in ES.
-                   ((StepThrow m2 r3)
-                    (if has-fin
-                      (match (exec-block toks fin-body r3 lims (+ depth 1))
-                        ((StepOk _ _ r4) (StepThrow m2 r4))
-                        (other other))
-                      (StepThrow m2 r3)))
-                   ((StepOk v _ r3)
-                    (if has-fin
-                      (match (exec-block toks fin-body r3 lims (+ depth 1))
-                        ((StepOk _ _ r4) (StepOk v after-all r4))
-                        (other other))
-                      (StepOk v after-all r3))))))
-              (has-fin
+                   ((StepOk _ _ r2) (StepThrow msg r2))
+                   (other other)))
+                (t (StepThrow msg r1))))
+            ((StepOk v _ r1)
+             (if has-fin
                (match (exec-block toks fin-body r1 lims (+ depth 1))
-                 ((StepFatal err) (StepFatal err))
-                 ((StepOk _ _ r2) (StepThrow msg r2))
-                 (other other)))
-              (t (StepThrow msg r1))))
-          ((StepOk v _ r1)
-           (if has-fin
-             (match (exec-block toks fin-body r1 lims (+ depth 1))
-               ((StepOk _ _ r2) (StepOk v after-all r2))
-               (other other))
-             (StepOk v after-all r1)))))))
+                 ((StepOk _ _ r2) (StepOk v after-all r2))
+                 (other other))
+               (StepOk v after-all r1))))))))
+
+  ;; "" when a try statement's clauses are well formed: `catch` is followed by `( name ) {` and `finally` by `{`
+  ;; (punctuation and identifier tokens only, so string literals cannot stand in), and at least one of them follows.
+  (def- try-shape-err ((toks (vec JTok)) (after-try i64) (has-catch bool) (after-catch i64) (has-fin bool)) -> str
+    (cond
+      ((and has-catch (not (and (tok-punc? toks (+ after-try 1) "(") (not (equal (tok-name toks (+ after-try 2)) ""))
+                                (tok-punc? toks (+ after-try 3) ")") (tok-punc? toks (+ after-try 4) "{"))))
+       "SyntaxError: catch expects '(name) {'")
+      ((and has-fin (not (tok-punc? toks (+ after-catch 1) "{"))) "SyntaxError: finally expects '{'")
+      ((not (or has-catch has-fin)) "SyntaxError: missing catch or finally after try")
+      (t "")))
+
+  ;; Positions `(semi1 semi2 rparen)` of a for-loop header scanned from just after `(`: its two `;` and closing `)` at
+  ;; bracket depth 0 (punctuation tokens only), or `(-1 -1 -1)` when the header is malformed or unterminated.
+  (def- for-header-scan ((toks (vec JTok)) (i i64) (d i64) (s1 i64) (s2 i64)) -> (vec i64)
+    (let* ((tk (tok-at toks i))
+           (v (if (equal (jtok-kind tk) "punc") (jtok-val tk) "")))
+      (cond
+        ((equal (jtok-kind tk) "eof") (vec -1 -1 -1))
+        ((or (equal v "(") (equal v "[") (equal v "{")) (for-header-scan toks (+ i 1) (+ d 1) s1 s2))
+        ((and (equal v ")") (= d 0)) (if (and (>= s1 0) (>= s2 0)) (vec s1 s2 i) (vec -1 -1 -1)))
+        ((or (equal v ")") (equal v "]") (equal v "}"))
+         (if (= d 0) (vec -1 -1 -1) (for-header-scan toks (+ i 1) (- d 1) s1 s2)))
+        ((and (equal v ";") (= d 0))
+         (cond ((< s1 0) (for-header-scan toks (+ i 1) d i s2))
+               ((< s2 0) (for-header-scan toks (+ i 1) d s1 i))
+               (t (vec -1 -1 -1))))
+        (t (for-header-scan toks (+ i 1) d s1 s2)))))
+
+  ;; True when tokens [pos, end) are empty or one plain `ID = expr` assignment head (for-loop init and step forms);
+  ;; `var?` also admits a `var ID = expr` init. `let`/`const` heads are refused: their per-iteration block scoping
+  ;; is not modelled by js_vm's flat variables (the JBC fast path refuses them too).
+  (def- for-clause-ok? ((toks (vec JTok)) (pos i64) (end i64) (var? bool)) -> bool
+    (let ((tk (tok-at toks pos)))
+      (or (= pos end)
+          (and (equal (jtok-kind tk) "id") (not (equal (jtok-val tk) "let")) (not (equal (jtok-val tk) "const"))
+               (not (equal (jtok-val tk) "var")) (tok-punc? toks (+ pos 1) "="))
+          (and var? (tok-id? toks pos "var")))))
+
+  ;; Execute `for (init; cond; step) { body }` exactly as the JBC fast path in js_compile.aln compiles it (and falls
+  ;; back here on BAIL): `init` is empty, `var ID = expr` or `ID = expr` (function-scoped, so flat variables are
+  ;; exact), `cond` an optional expression, and `step` an optional `ID = expr`.
+  (def- exec-for ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (let* ((hs (for-header-scan toks pos 0 -1 -1))
+           (s1 (at hs 0)) (s2 (at hs 1)) (rp (at hs 2)))
+      (if (or (< rp 0) (not (for-clause-ok? toks pos s1 t)) (not (for-clause-ok? toks (+ s2 1) rp nil))
+              (not (tok-punc? toks (+ rp 1) "{")))
+        (StepFatal "SyntaxError: unsupported for-loop header")
+        (match (if (= pos s1) (StepOk (JUndef) (+ s1 1) r) (exec-stmt toks pos r lims (+ depth 1)))
+          ((StepOk _ p1 r1)
+           (if (not (= p1 (+ s1 1)))
+             (StepFatal "SyntaxError: malformed for-loop initializer")
+             (exec-for-loop toks (+ s1 1) s2 (+ s2 1) rp (+ rp 1) (skip-block toks (+ rp 2) 1) r1 lims depth)))
+          (other other)))))
+
+  ;; One iteration of a for-loop (charged one fuel unit, so `for (;;) {}` always exhausts fuel): evaluate cond in
+  ;; [c0, c1), run the body block at b0, run the step in [s0, s1), then loop; `after` is the position past the body.
+  (def- exec-for-loop ((toks (vec JTok)) (c0 i64) (c1 i64) (s0 i64) (s1 i64) (b0 i64) (after i64)
+                       (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (match (charge-fuel r 1 0 lims)
+      ((res/Err e) (StepFatal e))
+      ((res/Ok r0)
+       (match (if (= c0 c1) (StepOk (JBool t) c1 r0) (eval-expr toks c0 r0 lims (+ depth 1)))
+         ((StepOk cv p1 r1)
+          (cond
+            ((not (= p1 c1)) (StepFatal "SyntaxError: malformed for-loop condition"))
+            ((not (js-truthy? cv)) (StepOk (JUndef) after r1))
+            (t
+             (match (exec-block toks (+ b0 1) r1 lims (+ depth 1))
+               ((StepOk _ _ r2)
+                (match (if (= s0 s1) (StepOk (JUndef) s1 r2) (exec-stmt toks s0 r2 lims (+ depth 1)))
+                  ((StepOk _ p3 r3)
+                   (if (not (= p3 s1))
+                     (StepFatal "SyntaxError: malformed for-loop step")
+                     (exec-for-loop toks c0 c1 s0 s1 b0 after r3 lims depth)))
+                  (other other)))
+               (other other)))))
+         (other other)))))
 
   ;; Execute while (cond) { body } loop under strict per-step fuel/heap metering.
   (def- exec-while ((toks (vec JTok)) (cond-pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (match (eval-expr toks cond-pos r lims (+ depth 1))
       ((StepOk cv p1 r1)
-       (if (not (and (equal (jtok-val (tok-at toks p1)) ")") (equal (jtok-val (tok-at toks (+ p1 1))) "{")))
+       (if (not (and (tok-punc? toks p1 ")") (tok-punc? toks (+ p1 1) "{")))
          (StepFatal "SyntaxError: while expects ') {'")
          (let ((after-body (skip-block toks (+ p1 2) 1)))
            (if (not (js-truthy? cv))
@@ -982,12 +1109,12 @@
                (other other))))))
       (other other)))
 
-  ;; Execute statements inside `{ ... }` until `}`.
+  ;; Execute statements inside `{ ... }` until the closing `}` punctuation (a "}" string statement is not the end).
   (def- exec-block ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
-    (let ((v (jtok-val (tok-at toks pos))))
+    (let ((tk (tok-at toks pos)))
       (cond
-        ((equal (jtok-kind (tok-at toks pos)) "eof") (StepFatal "SyntaxError: unterminated '{'"))
-        ((equal v "}") (StepOk (JUndef) (+ pos 1) r))
+        ((equal (jtok-kind tk) "eof") (StepFatal "SyntaxError: unterminated '{'"))
+        ((punc-tok? tk "}") (StepOk (JUndef) (+ pos 1) r))
         (t
          (match (exec-stmt toks pos r lims depth)
            ((StepOk _ p1 r1) (exec-block toks p1 r1 lims depth))
