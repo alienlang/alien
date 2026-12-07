@@ -73,21 +73,12 @@
          ((and (fx= vf-i (fx+ ,start 1)) (cached? ,h 2)) (tapehdr-c1 ,h))
          (t (node-v-slow ,tape ,h ,start ,nl vf-i)))))
 
-  ;; Copies vector entries [0, n) into a fresh mutable vector and appends val at index n.
-  (def- vec-append-loop ((src (vec CNode)) (i i64) (n i64) (val CNode) (out (!vec CNode))) -> (vec CNode)
-    (if (fx= i n) (put out n val) (vec-append-loop src (fx+ i 1) n val (put out i (at src i)))))
+  ;; Returns a fresh vector with val appended at the end (one bulk copy plus the new slot).
+  (def- kids-push ((src (vec CNode)) (val CNode)) -> (vec CNode) (vec-push src val))
 
-  ;; Returns a fresh vector with val appended at the end.
-  (def- vec-append ((src (vec CNode)) (val CNode)) -> (vec CNode)
-    (let ((n (len src))) (vec-append-loop src 0 n val (vec-make (fx+ n 1) val))))
-
-  ;; Copies vector entries [0, n) replacing slot idx with val.
-  (def- vec-replace-loop ((src (vec CNode)) (i i64) (n i64) (idx i64) (val CNode) (out (!vec CNode))) -> (vec CNode)
-    (if (fx= i n) out (vec-replace-loop src (fx+ i 1) n idx val (put out i (if (fx= i idx) val (at src i))))))
-
-  ;; Returns a fresh vector with slot idx replaced by val.
+  ;; Returns a fresh vector with slot idx replaced by val: one bulk copy, then one in-place store into the copy.
   (def- vec-replace ((src (vec CNode)) (idx i64) (val CNode)) -> (vec CNode)
-    (let ((n (len src))) (vec-replace-loop src 0 n idx val (vec-make n val))))
+    (let (((out (!vec CNode)) (vec-take src (len src)))) (put out idx val)))
 
   ;; Builds a singleton branch path of the given height ending in a leaf chunk.
   (def- cnode-chain ((depth i64) (leaf CNode)) -> CNode
@@ -101,7 +92,7 @@
           ((CBranch kids)
            (if (fx< slot (len kids))
              (CBranch (vec-replace kids slot (cnode-push (at kids slot) (fx- depth 1) idx leaf)))
-             (CBranch (vec-append kids (cnode-chain (fx- depth 1) leaf)))))
+             (CBranch (kids-push kids (cnode-chain (fx- depth 1) leaf)))))
           (_ (cnode-chain depth leaf))))))
 
   ;; Appends one flushed chunk to the persistent radix-32 tree.

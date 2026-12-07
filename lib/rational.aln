@@ -17,8 +17,9 @@
   ;; A canonical rational number num/den (den > 0, lowest terms).
   (struct Rat (num int) (den int))
 
-  ;; Bounds checked before allocation: decimal digits of a parsed or computed numerator or denominator.
-  (struct RatLimits (max-digits i64))
+  ;; Bounds checked before allocation: decimal digits of a parsed or computed numerator or denominator. A refined
+  ;; zero-cost newtype: only rat-limits and rat-limits-default can build one, so the 64 .. 4,000,000 range holds.
+  (newtype RatLimits (i64 d (and (>= d 64) (<= d 4000000))) max-digits)
 
   ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
   (defmacro ok-let (bnds body)

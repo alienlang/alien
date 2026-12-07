@@ -30,8 +30,9 @@
   ;; A rope: a leaf chunk with its char and newline counts, or a node with its height, bytes, chars and newlines.
   (data Rope (RLeaf (s str) (c i64) (l i64)) (RNode (a Rope) (b Rope) (h i64) (n i64) (c i64) (l i64)))
 
-  ;; Resource limit: the largest byte length a rope may reach (clamped to the 64 MiB string cap).
-  (struct RopeLimits (max-bytes i64))
+  ;; Resource limit: the largest byte length a rope may reach (clamped to the 64 MiB string cap); a zero-cost
+  ;; nominal newtype, so a limit is a plain fixnum at run time and never allocates.
+  (newtype RopeLimits i64 max-bytes)
 
   ;; Largest leaf chunk in bytes.
   (def- leaf-max () -> i64
