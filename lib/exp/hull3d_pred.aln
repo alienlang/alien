@@ -435,11 +435,71 @@
       (match (ratio-to-f64 (car ns) d 0)
         ((r/Err e) (r/Err e)) ((r/Ok t0) (round-weights (cdr ns) d (cons t0 xs))))))
 
+  ;; Largest power of two dividing a nonzero x with magnitude in (2^-127, 2^128): scaled by 2^-895 its bits form a
+  ;; fixnum, whose low set mantissa bit gives the unit. Zero gives +inf (no constraint); other magnitudes give 0.0.
+  (def- low-bit ((x f64)) -> f64
+    (let ((a (fabs x)))
+      (cond ((f64= a 0.0) (f64/ 1.0 0.0))
+            ((not (and (f64> a 5.877471754111438e-39) (f64< a 3.402823669209385e38))) 0.0)
+            (t (let ((u (f64->bits (f64* a 3.785766995733679e-270))))
+                 (if (not (fixnump u)) 0.0
+                   (let ((m (fx+ (fxand u 4503599627370495) 4503599627370496)))
+                     (f64/ a (f64/ (f64 m) (f64 (fxand m (fx- 0 m))))))))))))
+
+  ;; Smaller of two binary64 values.
+  (defmacro fmin2 (x y) `(let ((x# ,x) (y# ,y)) (if (f64< x# y#) x# y#)))
+
+  ;; Larger magnitude of two binary64 values.
+  (defmacro amax2 (x y) `(let ((x# (fabs ,x)) (y# (fabs ,y))) (if (f64> x# y#) x# y#)))
+
+  ;; Common power-of-two unit of the twelve cell lanes and the query, or 0.0 when some lane is outside the window.
+  (def- grid-unit ((p f64-vec) (a i64) (b i64) (c i64) (d i64) (q f64-vec)) -> f64
+    (fmin2 (fmin2 (fmin2 (fmin2 (low-bit (px p a)) (low-bit (py p a))) (fmin2 (low-bit (pz p a)) (low-bit (px p b))))
+                  (fmin2 (fmin2 (low-bit (py p b)) (low-bit (pz p b))) (fmin2 (low-bit (px p c)) (low-bit (py p c)))))
+           (fmin2 (fmin2 (fmin2 (low-bit (pz p c)) (low-bit (px p d))) (fmin2 (low-bit (py p d)) (low-bit (pz p d))))
+                  (fmin2 (fmin2 (low-bit (px q 0)) (low-bit (py q 0))) (low-bit (pz q 0))))))
+
+  ;; Largest lane magnitude of the cell and the query.
+  (def- grid-span ((p f64-vec) (a i64) (b i64) (c i64) (d i64) (q f64-vec)) -> f64
+    (let ((x (amax2 (amax2 (amax2 (px p a) (py p a)) (amax2 (pz p a) (px p b))) (amax2 (amax2 (py p b) (pz p b)) (amax2 (px p c) (py p c)))))
+          (y (amax2 (amax2 (amax2 (pz p c) (px p d)) (amax2 (py p d) (pz p d))) (amax2 (amax2 (px q 0) (py q 0)) (pz q 0)))))
+      (if (f64> x y) x y)))
+
+  ;; Signed weight numerator a . (b x c) over q-relative lanes.
+  (defmacro det3f (ax ay az bx by bz cx cy cz)
+    `(f64+ (f64+ (f64* ,ax (f64- (f64* ,by ,cz) (f64* ,bz ,cy))) (f64* ,ay (f64- (f64* ,bz ,cx) (f64* ,bx ,cz))))
+           (f64* ,az (f64- (f64* ,bx ,cy) (f64* ,by ,cx)))))
+
+  ;; Weights by exact binary64 arithmetic when all fifteen lanes are multiples of one power of two G below 2^15 G:
+  ;; every difference, product and sum is then exact, and one IEEE division per lane rounds as ratio-to-f64.
+  ;; Returns the four weights, a one-lane marker for a query outside the cell, or no lanes for the exact path.
+  (def- fast-weights ((p f64-vec) (a i64) (b i64) (c i64) (d i64) (q f64-vec)) -> f64-vec
+    (let ((n (len p)))
+      (if (not (and (index? a n) (index? b n) (index? c n) (index? d n) (fx= (len q) 3)
+                    (finite-at? p a) (finite-at? p b) (finite-at? p c) (finite-at? p d) (finite-at? q 0)))
+        (f64-vec-make 0 0.0)
+        (let ((g (grid-unit p a b c d q)))
+          (if (not (and (f64> g 0.0) (f64< g 1.0e300) (f64< (grid-span p a b c d q) (f64* g 32768.0)))) (f64-vec-make 0 0.0)
+            (let* ((qx (px q 0)) (qy (py q 0)) (qz (pz q 0))
+                   (ux (f64- (px p a) qx)) (uy (f64- (py p a) qy)) (uz (f64- (pz p a) qz))
+                   (vx (f64- (px p b) qx)) (vy (f64- (py p b) qy)) (vz (f64- (pz p b) qz))
+                   (wx (f64- (px p c) qx)) (wy (f64- (py p c) qy)) (wz (f64- (pz p c) qz))
+                   (xx (f64- (px p d) qx)) (xy (f64- (py p d) qy)) (xz (f64- (pz p d) qz))
+                   (i (f64+ (det3f vx vy vz wx wy wz xx xy xz) 0.0)) (j (f64- 0.0 (det3f ux uy uz wx wy wz xx xy xz)))
+                   (k (f64+ (det3f ux uy uz vx vy vz xx xy xz) 0.0)) (l (f64- 0.0 (det3f ux uy uz vx vy vz wx wy wz)))
+                   (den (f64+ (f64+ i j) (f64+ k l))))
+              (if (or (not (f64> den 0.0)) (f64< i 0.0) (f64< j 0.0) (f64< k 0.0) (f64< l 0.0)) (f64-vec-make 1 0.0)
+                (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 (f64/ i den)) 1 (f64/ (f64+ j 0.0) den))
+                  2 (f64/ k den)) 3 (f64/ (f64+ l 0.0) den)))))))))
+
   ;; Exact barycentric weights, each rounded independently to binary64.
   (def barycentric-at ((p f64-vec) (a int) (b int) (c int) (d int) (q f64-vec)) -> (r/Result f64-vec str)
-    (match (weights p (narrow a) (narrow b) (narrow c) (narrow d) q)
-      ((r/Err e) (r/Err e))
-      ((r/Ok w) (round-weights (list (bary-a w) (bary-b w) (bary-c w) (bary-d w)) (bary-den w) nil))))
+    (let ((fast (fast-weights p (narrow a) (narrow b) (narrow c) (narrow d) q)))
+      (cond ((fx= (len fast) 4) (r/Ok fast))
+            ((fx= (len fast) 1) (r/Err "hull3d: query outside positive cell"))
+            (t (match (weights p (narrow a) (narrow b) (narrow c) (narrow d) q)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok w) (round-weights (list (bary-a w) (bary-b w) (bary-c w) (bary-d w)) (bary-den w) nil)))))))
 
   ;; Combine exact weights with exact dyadic field values and round only the final result.
   (def- field-value ((w Bary) (a f64) (b f64) (c f64) (d f64)) -> (r/Result f64 str)

@@ -197,12 +197,275 @@
         (pack-faces (cdr fs) (fx+ i 3)
           (i32-vec-set (i32-vec-set (i32-vec-set out i (face-a f)) (fx+ i 1) (face-b f)) (fx+ i 2) (face-c f))))))
 
+  ;; ---------------------------------------------------------------------------
+  ;; Array replay of build-faces for binary64 clouds: the same pivots, face order, conflict-list order and fuel
+  ;; accounting, with plane filters in place of closure calls. Work buffer w (i32): site links in [0, n), two
+  ;; site stacks at n and 2n, rim pairs from 3n, and three header lanes from 15n.
+
+  ;; Packed XYZ lanes of a checked site index.
+  (defmacro lane-x (p i) `(f64-vec-ref ,p (fx* 3 ,i)))
+  ;; Second Cartesian lane.
+  (defmacro lane-y (p i) `(f64-vec-ref ,p (fx+ (fx* 3 ,i) 1)))
+  ;; Third Cartesian lane.
+  (defmacro lane-z (p i) `(f64-vec-ref ,p (fx+ (fx* 3 ,i) 2)))
+
+  ;; Branch-free magnitude max(x, -x); a NaN stays NaN and leaves the filter undecided.
+  (defmacro qab (x) `(let* ((v# ,x) (n# (f64- 0.0 v#))) (if (f64> n# v#) n# v#)))
+
+  ;; Larger of two values.
+  (defmacro qmax (x y) `(let ((x# ,x) (y# ,y)) (if (f64> x# y#) x# y#)))
+
+  ;; Writes the values xs into consecutive lanes o+k, o+k+1, ... of a unique f64-vec.
+  (defmacro qput (v o k &rest xs)
+    (if (null xs) v `(qput (f64-vec-set ,v (fx+ ,o ,k) ,(car xs)) ,o ,(+ k 1) ,@(cdr xs))))
+
+  ;; Packs three site ids (or -1) as 20-bit lanes holding id + 1.
+  (def- pack3 ((a i64) (b i64) (c i64)) -> i64 (fx+ (fx+ (fxshl (fx+ a 1) 40) (fxshl (fx+ b 1) 20)) (fx+ c 1)))
+
+  ;; True when every nonzero lane lies in [2^-120, 2^180], so every coordinate difference is zero or in
+  ;; [2^-172, 2^181] and the degree-three plane filters stay normal and finite.
+  (def- filter-range? ((p f64-vec) (i i64)) -> bool
+    (or (fx= i (len p))
+        (let* ((v (f64-vec-ref p i)) (a (qab v)))
+          (and (or (f64= v 0.0) (and (not (f64< a 7.52316384526264e-37)) (not (f64> a 1.532495540865889e54))))
+               (filter-range? p (fx+ i 1))))))
+
+  ;; Immutable inputs of the array hull: cloud, site count, triangle cap and the filter-range flag.
+  (struct QRun (pts f64-vec) (n i64) (cap i64) (inside bool))
+
+  ;; Plane record of face (a,b,c) in slot f, lanes 8f..8f+6: anchor a, normal (b-a)x(c-a), and 2^-48 times the
+  ;; sum of its permanents, so 2^-48 pb |Q|max bounds the error of n.Q for Q = x - a; NaN outside the range.
+  (def- plane-rec ((p0 f64-vec) (fv !f64-vec) (f i64) (a i64) (b i64) (c i64) (inside bool)) -> !f64-vec
+    (let ((o (fx* f 8)))
+      (if (fx>= o (f64-vec-len fv)) fv
+        (let* ((ax (lane-x p0 a)) (ay (lane-y p0 a)) (az (lane-z p0 a))
+               (bx (f64- (lane-x p0 b) ax)) (by (f64- (lane-y p0 b) ay)) (bz (f64- (lane-z p0 b) az))
+               (cx (f64- (lane-x p0 c) ax)) (cy (f64- (lane-y p0 c) ay)) (cz (f64- (lane-z p0 c) az))
+               (t1 (f64* by cz)) (t2 (f64* bz cy)) (t3 (f64* bz cx)) (t4 (f64* bx cz)) (t5 (f64* bx cy)) (t6 (f64* by cx))
+               (pb (f64+ (f64+ (f64+ (qab t1) (qab t2)) (f64+ (qab t3) (qab t4))) (f64+ (qab t5) (qab t6)))))
+          (qput fv o 0 ax ay az (f64- t1 t2) (f64- t3 t4) (f64- t5 t6)
+                (if inside (f64* 3.552713678800501e-15 pb) (f64/ 0.0 0.0)))))))
+
+  ;; Writes face (a,b,c) with an empty conflict list into slot f.
+  (def- put-face ((fi !i32-vec) (f i64) (a i64) (b i64) (c i64)) -> !i32-vec
+    (let ((g (fx* 4 f))) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set fi g a) (fx+ g 1) b) (fx+ g 2) c) (fx+ g 3) -1)))
+
+  ;; Writes the three assign results (list head, rest-stack top, fuel) into the header lanes at hd.
+  (def- put-head ((w !i32-vec) (hd i64) (head i64) (rt i64) (fuel i64)) -> !i32-vec
+    (i32-vec-set (i32-vec-set (i32-vec-set w hd head) (fx+ hd 1) rt) (fx+ hd 2) fuel))
+
+  ;; Replays assign for one face: walks the site stack at xb from slot k down, pushes the sites the face sees onto
+  ;; its list, the others onto the stack at rb, drops the pivot and spends one fuel per test; results go to the
+  ;; header (fuel -1 when it ran out with sites left). The face plane arrives in registers.
+  (def- qassign ((p0 f64-vec) (w !i32-vec) (xb i64) (k i64) (rb i64) (rt i64) (hd i64) (head i64) (piv i64) (fuel i64)
+                (ax f64) (ay f64) (az f64) (nx f64) (ny f64) (nz f64) (cb f64) (abc i64)) -> !i32-vec
+    (cond
+      ((fx< k 0) (put-head w hd head rt fuel))
+      ((fx<= fuel 0) (put-head w hd head rt -1))
+      (t (let ((x (i32-vec-ref w (fx+ xb k))))
+           (if (fx= x piv) (qassign p0 w xb (fx- k 1) rb rt hd head piv fuel ax ay az nx ny nz cb abc)
+             (let* ((ux (f64- (lane-x p0 x) ax)) (uy (f64- (lane-y p0 x) ay)) (uz (f64- (lane-z p0 x) az))
+                    (s (f64+ (f64+ (f64* nx ux) (f64* ny uy)) (f64* nz uz)))
+                    (bd (f64+ (f64* cb (qmax (qmax (qab ux) (qab uy)) (qab uz))) 1.0e-290)))
+               (cond ((f64> s bd) (qassign p0 (i32-vec-set w x head) xb (fx- k 1) rb rt hd x piv (fx- fuel 1) ax ay az nx ny nz cb abc))
+                     ((f64< s (f64- 0.0 bd))
+                      (qassign p0 (i32-vec-set w (fx+ rb rt) x) xb (fx- k 1) rb (fx+ rt 1) hd head piv (fx- fuel 1) ax ay az nx ny nz cb abc))
+                     (t (qassign-exact p0 w xb k rb rt hd head piv fuel ax ay az nx ny nz cb abc x)))))))))
+
+  ;; Decides one undecided visibility with the exact orientation, then resumes assign.
+  (def- qassign-exact ((p0 f64-vec) (w !i32-vec) (xb i64) (k i64) (rb i64) (rt i64) (hd i64) (head i64) (piv i64)
+                      (fuel i64) (ax f64) (ay f64) (az f64) (nx f64) (ny f64) (nz f64) (cb f64) (abc i64) (x i64)) -> !i32-vec
+    (if (fx> (turn p0 (fx- (fxshr abc 40) 1) (fx- (fxand (fxshr abc 20) 1048575) 1) (fx- (fxand abc 1048575) 1) x) 0)
+      (qassign p0 (i32-vec-set w x head) xb (fx- k 1) rb rt hd x piv (fx- fuel 1) ax ay az nx ny nz cb abc)
+      (qassign p0 (i32-vec-set w (fx+ rb rt) x) xb (fx- k 1) rb (fx+ rt 1) hd head piv (fx- fuel 1) ax ay az nx ny nz cb abc)))
+
+  ;; Replays distribute over ord[j], ord[j-1], ..., ord[0]: each face draws from the current stack and its leftovers
+  ;; become the next face's stack; then the next round starts with the faces in ord[0, m).
+  (def- spread ((run QRun) (fi !i32-vec) (fv !f64-vec) (w !i32-vec) (ord !i32-vec) (nxt !i32-vec) (fr !i32-vec)
+                (j i64) (m i64) (xb i64) (xt i64) (piv i64) (fuel i64) (nfree i64) (hi i64)) -> (r/Result Hull3d str)
+    (cond
+      ((fx< fuel 0) (r/Err "hull3d: conflict budget"))
+      ((or (fx< j 0) (fx= xt 0)) (advance-a run fi fv w ord nxt fr m nfree hi fuel))
+      (t (let* ((f (i32-vec-ref ord j)) (g (fx* 4 f)) (o (fx* 8 f)) (n (qrun-n run)) (hd (fx* 15 n))
+                (rb (if (fx= xb n) (fx* 2 n) n)) (p0 (qrun-pts run)) (h0 (i32-vec-ref fi (fx+ g 3)))
+                (abc (pack3 (i32-vec-ref fi g) (i32-vec-ref fi (fx+ g 1)) (i32-vec-ref fi (fx+ g 2))))
+                (o1 (if (fx< o (f64-vec-len fv)) o -1)) (cb (if (fx< o1 0) (f64/ 0.0 0.0) (f64-vec-ref fv (fx+ o1 6))))
+                ((w1 !i32-vec) (qassign p0 w xb (fx- xt 1) rb 0 hd h0 piv fuel (rec-lane fv o1 0) (rec-lane fv o1 1) (rec-lane fv o1 2)
+                                 (rec-lane fv o1 3) (rec-lane fv o1 4) (rec-lane fv o1 5) cb abc))
+                (h (i32-vec-ref w1 hd)) (rt (i32-vec-ref w1 (fx+ hd 1))) (left (i32-vec-ref w1 (fx+ hd 2))))
+           (spread run (i32-vec-set fi (fx+ g 3) h) fv w1 ord nxt fr (fx- j 1) m rb rt piv left nfree hi)))))
+
+  ;; Lane k of a plane record at o, or 0.0 for a slot without one (its NaN bound defers every test).
+  (defmacro rec-lane (fv o k) `(if (fx< ,o 0) 0.0 (f64-vec-ref ,fv (fx+ ,o ,k))))
+
+  ;; First pending site in face order, or -1 when every conflict list is empty.
+  (def- first-site ((fi &i32-vec) (ord &i32-vec) (j i64) (m i64)) -> i64
+    (if (fx>= j m) -1
+      (let ((h (i32-vec-ref fi (fx+ (fx* 4 (i32-vec-ref ord j)) 3)))) (if (fx>= h 0) h (first-site fi ord (fx+ j 1) m)))))
+
+  ;; Packs the faces in order into three lanes each.
+  (def- pack-order ((fi &i32-vec) (ord &i32-vec) (j i64) (m i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= j m) out
+      (let ((g (fx* 4 (i32-vec-ref ord j))) (k (fx* 3 j)))
+        (pack-order fi ord (fx+ j 1) m
+          (i32-vec-set (i32-vec-set (i32-vec-set out k (i32-vec-ref fi g)) (fx+ k 1) (i32-vec-ref fi (fx+ g 1))) (fx+ k 2) (i32-vec-ref fi (fx+ g 2)))))))
+
+  ;; Copies lanes [i, n) of a borrowed i32-vec into the same lanes of another.
+  (def- copy-i32 ((src &i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i n) dst (copy-i32 src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
+
+  ;; Copies lanes [i, n) of a borrowed f64-vec into the same lanes of another.
+  (def- copy-f64 ((src &f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst (copy-f64 src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
+
+  ;; Plane records stop at the largest multiple of 8 lanes within the f64-vec lane cap.
+  (def- plane-lanes ((slots i64)) -> i64 (if (fx> slots 4194304) 33554432 (fx* slots 8)))
+
+  ;; Replays advance: picks the first pending site in face order, enforces both budgets, then cuts.
+  (def- advance-a ((run QRun) (fi !i32-vec) (fv !f64-vec) (w !i32-vec) (ord !i32-vec) (nxt !i32-vec) (fr !i32-vec)
+                   (m i64) (nfree i64) (hi i64) (fuel i64)) -> (r/Result Hull3d str)
+    (let ((piv (first-site fi ord 0 m)) (p0 (qrun-pts run)) (n (qrun-n run)) (e (i32-vec-len ord)))
+      (cond ((fx< fuel 0) (r/Err "hull3d: conflict budget"))
+            ((fx< piv 0) (r/Ok (make-hull3d p0 (pack-order fi ord 0 m (i32-vec-make (fx* 3 m) 0)))))
+            ((fx< fuel m) (r/Err "hull3d: visibility budget"))
+            ((fx> (fx* 6 m) (fx* 12 n)) (r/Err "hull3d: triangle limit"))
+            ((fx< (i32-vec-len nxt) e) (advance-a run fi fv w ord (i32-vec-make e 0) fr m nfree hi fuel))
+            (t (cut-a run fi fv w ord nxt fr 0 m 0 0 0 nfree hi (fx- fuel m) piv (lane-x p0 piv) (lane-y p0 piv) (lane-z p0 piv))))))
+
+  ;; Pushes a conflict list (from head h, in list order) onto the orphan stack at n; the new top goes to hd + 1.
+  (def- orphan ((w !i32-vec) (n i64) (ot i64) (h i64) (hd i64)) -> !i32-vec
+    (if (fx< h 0) (i32-vec-set w (fx+ hd 1) ot)
+      (let ((next (i32-vec-ref w h))) (orphan (i32-vec-set w (fx+ n ot) h) n (fx+ ot 1) next hd))))
+
+  ;; Replays cut over ord[j..m): visible faces give up their sites to the orphan stack, their slots to the free
+  ;; stack and three directed rim edges; the others stay in scan order at the front of nxt.
+  (def- cut-a ((run QRun) (fi !i32-vec) (fv !f64-vec) (w !i32-vec) (ord !i32-vec) (nxt !i32-vec) (fr !i32-vec)
+               (j i64) (m i64) (nk i64) (ne i64) (ot i64) (nfree i64) (hi i64) (fuel i64) (piv i64) (sx f64) (sy f64) (sz f64))
+      -> (r/Result Hull3d str)
+    (if (fx>= j m) (rim-a run fi fv w ord nxt fr nk ne ot nfree hi fuel piv m)
+      (let* ((f (i32-vec-ref ord j)) (o (fx* 8 f)))
+        (if (fx>= o (f64-vec-len fv)) (cut-exact run fi fv w ord nxt fr j m nk ne ot nfree hi fuel piv sx sy sz)
+          (let* ((ux (f64- sx (f64-vec-ref fv o))) (uy (f64- sy (f64-vec-ref fv (fx+ o 1)))) (uz (f64- sz (f64-vec-ref fv (fx+ o 2))))
+                 (s (f64+ (f64+ (f64* (f64-vec-ref fv (fx+ o 3)) ux) (f64* (f64-vec-ref fv (fx+ o 4)) uy)) (f64* (f64-vec-ref fv (fx+ o 5)) uz)))
+                 (bd (f64+ (f64* (f64-vec-ref fv (fx+ o 6)) (qmax (qmax (qab ux) (qab uy)) (qab uz))) 1.0e-290)))
+            (cond ((f64> s bd) (cut-seen run fi fv w ord nxt fr j m nk ne ot nfree hi fuel piv sx sy sz))
+                  ((f64< s (f64- 0.0 bd)) (cut-a run fi fv w ord (i32-vec-set nxt nk f) fr (fx+ j 1) m (fx+ nk 1) ne ot nfree hi fuel piv sx sy sz))
+                  (t (cut-exact run fi fv w ord nxt fr j m nk ne ot nfree hi fuel piv sx sy sz))))))))
+
+  ;; Decides one undecided face with the exact orientation, then resumes the cut.
+  (def- cut-exact ((run QRun) (fi !i32-vec) (fv !f64-vec) (w !i32-vec) (ord !i32-vec) (nxt !i32-vec) (fr !i32-vec)
+                   (j i64) (m i64) (nk i64) (ne i64) (ot i64) (nfree i64) (hi i64) (fuel i64) (piv i64) (sx f64) (sy f64) (sz f64))
+      -> (r/Result Hull3d str)
+    (let* ((f (i32-vec-ref ord j)) (g (fx* 4 f)))
+      (if (fx> (turn (qrun-pts run) (i32-vec-ref fi g) (i32-vec-ref fi (fx+ g 1)) (i32-vec-ref fi (fx+ g 2)) piv) 0)
+        (cut-seen run fi fv w ord nxt fr j m nk ne ot nfree hi fuel piv sx sy sz)
+        (cut-a run fi fv w ord (i32-vec-set nxt nk f) fr (fx+ j 1) m (fx+ nk 1) ne ot nfree hi fuel piv sx sy sz))))
+
+  ;; Removes a visible face: its directed edges ab, bc, ca join the rim and its sites the orphan stack.
+  (def- cut-seen ((run QRun) (fi !i32-vec) (fv !f64-vec) (w !i32-vec) (ord !i32-vec) (nxt !i32-vec) (fr !i32-vec)
+                  (j i64) (m i64) (nk i64) (ne i64) (ot i64) (nfree i64) (hi i64) (fuel i64) (piv i64) (sx f64) (sy f64) (sz f64))
+      -> (r/Result Hull3d str)
+    (let* ((f (i32-vec-ref ord j)) (g (fx* 4 f)) (a (i32-vec-ref fi g)) (b (i32-vec-ref fi (fx+ g 1))) (c (i32-vec-ref fi (fx+ g 2)))
+           (n (qrun-n run)) (r0 (fx+ (fx* 3 n) (fx* 2 ne))) (hd (fx* 15 n))
+           ((w1 !i32-vec) (orphan (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set w r0 a) (fx+ r0 1) b)
+                                    (fx+ r0 2) b) (fx+ r0 3) c) (fx+ r0 4) c) (fx+ r0 5) a) n ot (i32-vec-ref fi (fx+ g 3)) hd))
+           (ot1 (i32-vec-ref w1 (fx+ hd 1))))
+      (cut-a run fi fv w1 ord nxt (i32-vec-set fr nfree f) (fx+ j 1) m nk (fx+ ne 3) ot1 (fx+ nfree 1) hi fuel piv sx sy sz)))
+
+  ;; Unordered key of rim pair e, shared by an edge and its reverse.
+  (def- ukey ((w &i32-vec) (r i64) (e i64)) -> i64
+    (let ((x (i32-vec-ref w (fx+ r (fx* 2 e)))) (y (i32-vec-ref w (fx+ r (fx+ (fx* 2 e) 1)))))
+      (if (fx< x y) (edge-key x y) (edge-key y x))))
+
+  ;; Directed key of rim pair e, as toggle stores it.
+  (def- dkey ((w &i32-vec) (r i64) (e i64)) -> i64
+    (edge-key (i32-vec-ref w (fx+ r (fx* 2 e))) (i32-vec-ref w (fx+ r (fx+ (fx* 2 e) 1)))))
+
+  ;; Stable insertion sort of the rim pairs [x, m) by an unordered (dir nil) or directed (dir t) edge key.
+  (def- rim-sort ((w !i32-vec) (r i64) (x i64) (m i64) (dir bool)) -> !i32-vec
+    (if (fx>= x m) w
+      (let ((a (i32-vec-ref w (fx+ r (fx* 2 x)))) (b (i32-vec-ref w (fx+ r (fx+ (fx* 2 x) 1)))))
+        (rim-sort (rim-place w r (fx- x 1) a b (if dir (edge-key a b) (if (fx< a b) (edge-key a b) (edge-key b a))) dir) r (fx+ x 1) m dir))))
+
+  ;; Shifts pairs with a larger key up one place and drops pair (a, b) into the gap.
+  (def- rim-place ((w !i32-vec) (r i64) (j i64) (a i64) (b i64) (key i64) (dir bool)) -> !i32-vec
+    (let ((p (fx+ r (fx* 2 j))))
+      (if (and (fx>= j 0) (fx> (if dir (dkey w r j) (ukey w r j)) key))
+        (let ((x (i32-vec-ref w p)) (y (i32-vec-ref w (fx+ p 1))))
+          (rim-place (i32-vec-set (i32-vec-set w (fx+ p 2) x) (fx+ p 3) y) r (fx- j 1) a b key dir))
+        (i32-vec-set (i32-vec-set w (fx+ p 2) a) (fx+ p 3) b))))
+
+  ;; Twin cancellation as toggle does on a manifold: an edge and its reverse cancel, and an edge seen once (the
+  ;; last of an odd group) survives, compacted to the front; the survivor count goes to header lane hd + 1.
+  (def- rim-cancel ((w !i32-vec) (r i64) (x i64) (m i64) (k i64) (hd i64)) -> !i32-vec
+    (if (fx>= x m) (i32-vec-set w (fx+ hd 1) k)
+      (let* ((key (ukey w r x)) (y (rim-run w r key (fx+ x 1) m)))
+        (if (fx= (fxand (fx- y x) 1) 0) (rim-cancel w r y m k hd)
+          (let* ((p (fx+ r (fx* 2 (fx- y 1)))) (a (i32-vec-ref w p)) (b (i32-vec-ref w (fx+ p 1))) (q (fx+ r (fx* 2 k))))
+            (rim-cancel (i32-vec-set (i32-vec-set w q a) (fx+ q 1) b) r y m (fx+ k 1) hd))))))
+
+  ;; End of the run of rim pairs sharing an unordered key.
+  (def- rim-run ((w &i32-vec) (r i64) (key i64) (y i64) (m i64)) -> i64
+    (if (and (fx< y m) (fx= (ukey w r y) key)) (rim-run w r key (fx+ y 1) m) y))
+
+  ;; Builds the horizon, checks the cavity as advance does, makes room in the order buffers, then caps it.
+  (def- rim-a ((run QRun) (fi !i32-vec) (fv !f64-vec) (w !i32-vec) (ord !i32-vec) (nxt !i32-vec) (fr !i32-vec)
+               (nk i64) (ne i64) (ot i64) (nfree i64) (hi i64) (fuel i64) (piv i64) (m i64)) -> (r/Result Hull3d str)
+    (let* ((n (qrun-n run)) (r (fx* 3 n)) (hd (fx* 15 n))
+           ((w1 !i32-vec) (rim-cancel (rim-sort w r 1 ne nil) r 0 ne 0 hd)) (nh (i32-vec-ref w1 (fx+ hd 1)))
+           ((w2 !i32-vec) (rim-sort w1 r 1 nh t)) (next (fx+ nk nh)) (e (i32-vec-len nxt)))
+      (cond ((or (fx= nh 0) (fx> next (qrun-cap run))) (r/Err "hull3d: triangle limit"))
+            ((fx> next e)
+             (let ((size (if (fx> (fx* 2 e) next) (fx* 2 e) next)))
+               (cap-a run fi fv w2 (i32-vec-make size 0) (copy-i32 nxt 0 nk (i32-vec-make size 0)) fr 0 nh nk nfree hi fuel piv ot)))
+            (t (cap-a run fi fv w2 ord nxt fr 0 nh nk nfree hi fuel piv ot)))))
+
+  ;; Caps horizon edge u (ascending directed key) with the pivot in a recycled or fresh slot, appending it after
+  ;; the kept faces; then distributes the orphans over the new face order.
+  (def- cap-a ((run QRun) (fi !i32-vec) (fv !f64-vec) (w !i32-vec) (ord !i32-vec) (nxt !i32-vec) (fr !i32-vec)
+               (u i64) (nh i64) (nk i64) (nfree i64) (hi i64) (fuel i64) (piv i64) (ot i64)) -> (r/Result Hull3d str)
+    (let ((n (qrun-n run)))
+      (if (fx= u nh) (spread run fi fv w nxt ord fr (fx- (fx+ nk nh) 1) (fx+ nk nh) n ot piv fuel nfree hi)
+        (let* ((p (fx+ (fx* 3 n) (fx* 2 u))) (a (i32-vec-ref w p)) (b (i32-vec-ref w (fx+ p 1))))
+          (cond
+            ((fx> nfree 0)
+             (let ((f (i32-vec-ref fr (fx- nfree 1))))
+               (cap-a run (put-face fi f a b piv) (plane-rec (qrun-pts run) fv f a b piv (qrun-inside run)) w ord
+                 (i32-vec-set nxt (fx+ nk u) f) fr (fx+ u 1) nh nk (fx- nfree 1) hi fuel piv ot)))
+            ((fx< (fx* 4 hi) (i32-vec-len fi))
+             (cap-a run (put-face fi hi a b piv) (plane-rec (qrun-pts run) fv hi a b piv (qrun-inside run)) w ord
+               (i32-vec-set nxt (fx+ nk u) hi) fr (fx+ u 1) nh nk nfree (fx+ hi 1) fuel piv ot))
+            ((fx>= hi (qrun-cap run)) (r/Err "hull3d: triangle limit"))
+            (t (let* ((tl (i32-vec-len fi)) (fl (f64-vec-len fv)) (slots (fx/ tl 4))
+                      (grown (if (fx> (fx* 2 slots) (qrun-cap run)) (qrun-cap run) (fx* 2 slots))))
+                 (cap-a run (copy-i32 fi 0 tl (i32-vec-make (fx* 4 grown) 0)) (copy-f64 fv 0 fl (f64-vec-make (plane-lanes grown) 0.0))
+                   w ord nxt (copy-i32 fr 0 nfree (i32-vec-make grown 0)) u nh nk nfree hi fuel piv ot))))))))
+
+  ;; Pushes the non-seed sites in ascending order, so the stack top is the largest id as in initial-sites.
+  (def- push-sites ((w !i32-vec) (n i64) (i i64) (t0 i64) (s Seed)) -> !i32-vec
+    (cond ((fx= i n) (i32-vec-set w (fx+ (fx* 15 n) 1) t0))
+          ((or (fx= i (seed-a s)) (fx= i (seed-b s)) (fx= i (seed-c s)) (fx= i (seed-d s))) (push-sites w n (fx+ i 1) t0 s))
+          (t (push-sites (i32-vec-set w (fx+ n t0) i) n (fx+ i 1) (fx+ t0 1) s))))
+
+  ;; Exact incremental conflict-graph hull on finite binary64 inputs, replaying build-faces on flat arenas.
+  (def- array-hull ((pts f64-vec) (cap i64) (fuel i64)) -> (r/Result Hull3d str)
+    (let ((s (seed (float-space pts))) (n (fx/ (len pts) 3)))
+      (cond
+        ((null s) (r/Err "hull3d: affine rank below three"))
+        ((fx< cap 4) (r/Err "hull3d: triangle limit"))
+        (t (let* ((run (make-qrun pts n cap (filter-range? pts 0))) (inside (qrun-inside run)) (slots (if (fx> cap 64) 64 cap))
+                  (a (seed-a s)) (b (seed-b s)) (c (seed-c s)) (d (seed-d s))
+                  ((fi !i32-vec) (put-face (put-face (put-face (put-face (i32-vec-make (fx* 4 slots) 0) 0 a c b) 1 a b d) 2 a d c) 3 b c d))
+                  ((fv !f64-vec) (plane-rec pts (plane-rec pts (plane-rec pts (plane-rec pts (f64-vec-make (plane-lanes slots) 0.0)
+                                   0 a c b inside) 1 a b d inside) 2 a d c inside) 3 b c d inside))
+                  ((w !i32-vec) (push-sites (i32-vec-make (fx+ (fx* 15 n) 3) 0) n 0 0 s)) (xt (i32-vec-ref w (fx+ (fx* 15 n) 1)))
+                  ((ord !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 64 0) 0 3) 1 2) 2 1) 3 0)))
+             (spread run fi fv w ord (i32-vec-make 64 0) (i32-vec-make slots 0) 3 4 n xt -1 (fx- fuel (fx* 3 n)) 0 4))))))
+
   ;; Exact incremental conflict-graph hull on finite binary64 inputs.
   (def (hull3d-convex-hull a) ((pts f64-vec) (l a)) -> (r/Result Hull3d str)
     (if (not (cloud-valid? pts l)) (r/Err "hull3d: invalid cloud")
-      (match (build-faces (float-space pts) (cell-limit l) (work-limit l))
-        ((r/Err e) (r/Err e))
-        ((r/Ok fs) (r/Ok (make-hull3d pts (pack-faces fs 0 (i32-vec-make (fx* 3 (len fs)) 0))))))))
+      (array-hull pts (cell-limit l) (work-limit l))))
 
   ;; Validate the complete raw shape, including every packed integer, ahead of use.
   (def- (shape? a b) ((h a) (l b)) -> bool

@@ -572,6 +572,70 @@
           (scalar-points g w k c f mode spd q (fx+ i 1)
             (scalar-point w (m/fem-shape g (if (fx= w 3) 1 2) u v) kv cv fv (f64* (m/femgeom-det g) (at p 2)) 0 0 out))))))
 
+  ;; One symmetric update of lanes pq and qp from basis values vp vq and gradients (xp, yp), (xq, yq) at a
+  ;; quadrature point; both lanes hold equal sums by induction, so one sum serves both as in scalar-point.
+  (defmacro sym-upd (out pq qp vp vq xp xq yp yq)
+    `(let* (((o# !f64-vec) ,out) (kr# (if (f64= kv 0.0) 0.0 (f64* kv (f64+ (f64* ,xp ,xq) (f64* ,yp ,yq)))))
+            (nv# (f64+ (f64-vec-ref o# ,pq) (f64* wt (f64+ kr# (f64* cv (f64* ,vp ,vq)))))))
+       (f64-vec-set (f64-vec-set o# ,pq nv#) ,qp nv#)))
+
+  ;; Nests sym-upd over every pair p <= q of the six local functions named in vs, xs and ys.
+  (defmacro sym-chain (out vs xs ys p q)
+    (cond ((= p 6) out)
+          ((= q 6) `(sym-chain ,out ,vs ,xs ,ys ,(+ p 1) ,(+ p 1)))
+          (t `(sym-chain (sym-upd ,out ,(+ (* 6 p) q) ,(+ (* 6 q) p) ,(nth p vs) ,(nth q vs) ,(nth p xs) ,(nth q xs)
+                                  ,(nth p ys) ,(nth q ys))
+                         ,vs ,xs ,ys ,p ,(+ q 1)))))
+
+  ;; Load update of lane 36 + i, weight * (f * phi_i), as scalar-point adds it.
+  (defmacro load-upd (out i vi)
+    `(let (((o# !f64-vec) ,out)) (f64-vec-set o# (+ 36 ,i) (f64+ (f64-vec-ref o# (+ 36 ,i)) (f64* wt (f64* fv ,vi))))))
+
+  ;; P2 vertex basis value, x- and y-gradient terms: la (2 la - 1) and (4 la - 1) grad la.
+  (defmacro p2-vertex (la) `(f64* ,la (f64- (f64* 2.0 ,la) 1.0)))
+  ;; Gradient scale of a P2 vertex function.
+  (defmacro p2-scale (la) `(f64- (f64* 4.0 ,la) 1.0))
+  ;; P2 edge-midpoint gradient lane 4 (lb ga + la gb).
+  (defmacro p2-edge-grad (la lb ga gb) `(f64* 4.0 (f64+ (f64* ,lb ,ga) (f64* ,la ,gb))))
+
+  ;; Accumulates one quadrature point of the P2 stiffness, reaction and load block with the basis inline,
+  ;; matching m/fem-shape and scalar-point operation for operation.
+  (def- p2-point ((gx f64-vec) (gy f64-vec) (u f64) (v f64) (kv f64) (cv f64) (fv f64) (wt f64) (out !f64-vec)) -> !f64-vec
+    (let* ((l0 (f64- 1.0 (f64+ u v))) (l1 u) (l2 v)
+           (a0 (f64-vec-ref gx 0)) (a1 (f64-vec-ref gx 1)) (a2 (f64-vec-ref gx 2))
+           (b0 (f64-vec-ref gy 0)) (b1 (f64-vec-ref gy 1)) (b2 (f64-vec-ref gy 2))
+           (v0 (p2-vertex l0)) (v1 (p2-vertex l1)) (v2 (p2-vertex l2))
+           (x0 (f64* (p2-scale l0) a0)) (x1 (f64* (p2-scale l1) a1)) (x2 (f64* (p2-scale l2) a2))
+           (y0 (f64* (p2-scale l0) b0)) (y1 (f64* (p2-scale l1) b1)) (y2 (f64* (p2-scale l2) b2))
+           (v3 (f64* 4.0 (f64* l0 l1))) (v4 (f64* 4.0 (f64* l1 l2))) (v5 (f64* 4.0 (f64* l2 l0)))
+           (x3 (p2-edge-grad l0 l1 a0 a1)) (x4 (p2-edge-grad l1 l2 a1 a2)) (x5 (p2-edge-grad l2 l0 a2 a0))
+           (y3 (p2-edge-grad l0 l1 b0 b1)) (y4 (p2-edge-grad l1 l2 b1 b2)) (y5 (p2-edge-grad l2 l0 b2 b0))
+           ((m !f64-vec) (sym-chain out (v0 v1 v2 v3 v4 v5) (x0 x1 x2 x3 x4 x5) (y0 y1 y2 y3 y4 y5) 0 0))
+           ((o !f64-vec) (load-upd (load-upd (load-upd (load-upd (load-upd (load-upd m 0 v0) 1 v1) 2 v2) 3 v3) 4 v4) 5 v5)))
+      (if (f64= cv 0.0) o (f64-vec-set o 42 1.0))))
+
+  ;; The geometry checks of m/fem-shape: finite affine lanes, positive determinant and finite gradient lanes.
+  (def- p2-geom-ok? ((g m/FemGeom)) -> bool
+    (and (m/fem-finite-p (m/femgeom-x g)) (m/fem-finite-p (m/femgeom-y g)) (m/fem-finite-p (m/femgeom-xx g))
+         (m/fem-finite-p (m/femgeom-xy g)) (m/fem-finite-p (m/femgeom-yx g)) (m/fem-finite-p (m/femgeom-yy g))
+         (m/fem-finite-p (m/femgeom-det g)) (f64> (m/femgeom-det g) 0.0)
+         (fx= (len (m/femgeom-dx g)) 3) (fx= (len (m/femgeom-dy g)) 3)
+         (m/fem-finite-vector-p (m/femgeom-dx g)) (m/fem-finite-vector-p (m/femgeom-dy g))))
+
+  ;; P2 stiffness-mode scalar-points without per-point basis allocation; the same samples, checks and sums.
+  (def- p2-points ((g m/FemGeom) (k m/FemField) (c m/FemField) (f m/FemField) (spd bool)
+                   (q (vec (tuple f64 f64 f64))) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len q)) (r/Ok out)
+      (let* ((p (at q i)) (u (at p 0)) (v (at p 1))
+             (x (f64+ (m/femgeom-x g) (f64+ (f64* u (m/femgeom-xx g)) (f64* v (m/femgeom-yx g)))))
+             (y (f64+ (m/femgeom-y g) (f64+ (f64* u (m/femgeom-xy g)) (f64* v (m/femgeom-yy g)))))
+             (kv (funcall k x y)) (cv (funcall c x y)) (fv (funcall f x y)))
+        (if (not (and (m/fem-finite-p kv) (f64> kv 0.0) (m/fem-finite-p cv) (or (not spd) (not (f64< cv 0.0)))
+                      (m/fem-finite-p fv)))
+          (r/Err "fem: invalid diffusion, reaction or source sample")
+          (p2-points g k c f spd q (fx+ i 1)
+            (p2-point (m/femgeom-dx g) (m/femgeom-dy g) u v kv cv fv (f64* (m/femgeom-det g) (at p 2)) out))))))
+
   ;; Updates only P1 load entries when the stiffness or reaction term needs no pointwise update.
   (def- p1-load ((basis f64-vec) (f f64) (weight f64) (i i64) (out !f64-vec)) -> !f64-vec
     (if (fx= i 3) out
@@ -696,19 +760,126 @@
                      (f64+ b1 (f64* wt (f64* fv u)))
                      (f64+ b2 (f64* wt (f64* fv v))))))))))))
 
-  ;; Direct zero-alloc P1 boundary edge scatter matching scalar-assembly exactly.
-  (def- p1-scalar-edges ((mesh m/FemMesh) (table (map i64 FemBC)) (spd bool) (qe (vec (pair f64 f64)))
-                         (scan i64) (nb i64) (k i64)
-                         (rows !i64-vec) (cols !i64-vec) (data !f64-vec) (rhs !f64-vec) (marks !i32-vec))
+  ;; ---------------------------------------------------------------------------
+  ;; P1 scalar forms deposit straight into the CSR that csr-from-coo builds from their COO stream: the pattern
+  ;; holds every vertex pair of a cell (and (0, 0) when a skipped edge leaves zero entries), and each coefficient
+  ;; starts at -0.0, the additive identity, so it ends as its first contribution plus each later one in stream
+  ;; order (cells, then boundary edges), exactly as duplicate COO entries are summed.
+
+  ;; True when some boundary edge adds no block, leaving its four (0, 0, 0.0) lanes in the COO stream.
+  (def- p1-skips? ((mesh m/FemMesh) (table (map i64 FemBC)) (scan i64) (nb i64)) -> bool
+    (and (fx< scan nb)
+         (let ((tag (i32-vec-ref (m/femmesh-tags mesh) scan)))
+           (or (not (has table tag))
+               (match (get-or table tag (Neumann 0 fem-zero)) ((Dirichlet _t _v) t) (_ nil))
+               (p1-skips? mesh table (fx+ scan 1) nb)))))
+
+  ;; Prefix sums of lanes 1..n in place.
+  (def- p1-prefix ((ws !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx> i n) ws (p1-prefix (i32-vec-set ws i (fx+ (i32-vec-ref ws i) (i32-vec-ref ws (fx- i 1)))) (fx+ i 1) n)))
+
+  ;; Counts the cells at each vertex into lanes 1..n of ws, then turns lanes 0..n into exclusive starts.
+  (def- p1-count ((tris i32-vec) (k i64) (n i64) (ws !i32-vec)) -> !i32-vec
+    (if (fx>= k (i32-vec-len tris)) (p1-prefix ws 1 n)
+      (let ((j (fx+ (i32-vec-ref tris k) 1))) (p1-count tris (fx+ k 1) n (i32-vec-set ws j (fx+ (i32-vec-ref ws j) 1))))))
+
+  ;; Lists the cells at each vertex in cell order from lane n + 1 on; lane v then ends vertex v's list.
+  (def- p1-incidence ((tris i32-vec) (k i64) (n i64) (ws !i32-vec)) -> !i32-vec
+    (if (fx>= k (i32-vec-len tris)) ws
+      (let* ((v (i32-vec-ref tris k)) (pos (i32-vec-ref ws v)))
+        (p1-incidence tris (fx+ k 1) n (i32-vec-set (i32-vec-set ws v (fx+ pos 1)) (fx+ (fx+ n 1) pos) (fx/ k 3))))))
+
+  ;; Appends vertex u to the row of vertex v unless already there: mark lane n + 1 + u holds v + 1 once taken,
+  ;; lane n is the running end, and columns start at lane 2n + 1.
+  (defmacro p1-take (out n v u)
+    `(let* (((o# !i32-vec) ,out) (u# ,u) (mk# (fx+ (fx+ ,n 1) u#)))
+       (if (fx= (i32-vec-ref o# mk#) (fx+ ,v 1)) o#
+         (let ((w# (i32-vec-ref o# ,n)))
+           (i32-vec-set (i32-vec-set (i32-vec-set o# mk# (fx+ ,v 1)) (fx+ (fx+ (fx* 2 ,n) 1) w#) u#) ,n (fx+ w# 1))))))
+
+  ;; Takes the three vertices of each cell listed in incidence lanes k..e of vertex v.
+  (def- p1-gather ((tris i32-vec) (ws i32-vec) (n i64) (v i64) (k i64) (e i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= k e) out
+      (let ((c (fx* 3 (i32-vec-ref ws (fx+ (fx+ n 1) k)))))
+        (p1-gather tris ws n v (fx+ k 1) e
+          (p1-take (p1-take (p1-take out n v (i32-vec-ref tris c)) n v (i32-vec-ref tris (fx+ c 1))) n v
+            (i32-vec-ref tris (fx+ c 2)))))))
+
+  ;; Shifts larger columns up one lane and drops key into the gap.
+  (def- p1-place ((out !i32-vec) (base i64) (j i64) (key i64)) -> !i32-vec
+    (if (and (fx>= j 0) (fx> (i32-vec-ref out (fx+ base j)) key))
+      (let ((y (i32-vec-ref out (fx+ base j)))) (p1-place (i32-vec-set out (fx+ (fx+ base j) 1) y) base (fx- j 1) key))
+      (i32-vec-set out (fx+ (fx+ base j) 1) key)))
+
+  ;; Insertion-sorts the columns at lanes base .. base + m - 1.
+  (def- p1-sort ((out !i32-vec) (base i64) (x i64) (m i64)) -> !i32-vec
+    (if (fx>= x m) out
+      (let ((key (i32-vec-ref out (fx+ base x)))) (p1-sort (p1-place out base (fx- x 1) key) base (fx+ x 1) m))))
+
+  ;; Builds the sorted rows of vertices v..n-1; lane v receives row v's start.
+  (def- p1-rows ((tris i32-vec) (ws i32-vec) (n i64) (v i64) (dummy bool) (out !i32-vec)) -> !i32-vec
+    (if (fx>= v n) out
+      (let* ((rs (i32-vec-ref out n)) ((o1 !i32-vec) (i32-vec-set out v rs))
+             ((o2 !i32-vec) (if (and dummy (fx= v 0)) (p1-take o1 n v 0) o1))
+             ((o3 !i32-vec) (p1-gather tris ws n v (if (fx= v 0) 0 (i32-vec-ref ws (fx- v 1))) (i32-vec-ref ws v) o2))
+             (re (i32-vec-ref o3 n)))
+        (p1-rows tris ws n (fx+ v 1) dummy (p1-sort o3 (fx+ (fx+ (fx* 2 n) 1) rs) 1 (fx- re rs))))))
+
+  ;; Copies lanes from .. from + len(dst) - 1 of src into dst.
+  (def- p1-copy ((src i32-vec) (from i64) (k i64) (dst !i32-vec)) -> i32-vec
+    (if (fx>= k (i32-vec-len dst)) dst (p1-copy src from (fx+ k 1) (i32-vec-set dst k (i32-vec-ref src (fx+ from k))))))
+
+  ;; Lane of column j in the row starting at lane k; the pattern holds every deposited pair by construction.
+  (def- p1-find ((ind i32-vec) (k i64) (j i64)) -> i64
+    (if (fx= (i32-vec-ref ind k) j) k (p1-find ind (fx+ k 1) j)))
+
+  ;; Adds v to the coefficient (i, j).
+  (defmacro p1-dep (data ptr ind i j v)
+    `(let* (((d# !f64-vec) ,data) (s# (p1-find ,ind (i32-vec-ref ,ptr ,i) ,j)))
+       (f64-vec-set d# s# (f64+ (f64-vec-ref d# s#) ,v))))
+
+  ;; Deposits a cell's symmetric 3x3 block in row-major COO order.
+  (def- p1-dep-sym ((ptr i32-vec) (ind i32-vec) (v0 i64) (v1 i64) (v2 i64) (k00 f64) (k01 f64) (k02 f64) (k11 f64)
+                    (k12 f64) (k22 f64) (data !f64-vec)) -> !f64-vec
+    (p1-dep (p1-dep (p1-dep (p1-dep (p1-dep (p1-dep (p1-dep (p1-dep (p1-dep data ptr ind v0 v0 k00) ptr ind v0 v1 k01)
+      ptr ind v0 v2 k02) ptr ind v1 v0 k01) ptr ind v1 v1 k11) ptr ind v1 v2 k12) ptr ind v2 v0 k02) ptr ind v2 v1 k12)
+      ptr ind v2 v2 k22))
+
+  ;; Deposits a 3x3 block from local lanes 0..8 in row-major COO order.
+  (def- p1-dep-loc ((ptr i32-vec) (ind i32-vec) (v0 i64) (v1 i64) (v2 i64) (loc f64-vec) (data !f64-vec)) -> !f64-vec
+    (p1-dep (p1-dep (p1-dep (p1-dep (p1-dep (p1-dep (p1-dep (p1-dep (p1-dep data ptr ind v0 v0 (f64-vec-ref loc 0))
+      ptr ind v0 v1 (f64-vec-ref loc 1)) ptr ind v0 v2 (f64-vec-ref loc 2)) ptr ind v1 v0 (f64-vec-ref loc 3))
+      ptr ind v1 v1 (f64-vec-ref loc 4)) ptr ind v1 v2 (f64-vec-ref loc 5)) ptr ind v2 v0 (f64-vec-ref loc 6))
+      ptr ind v2 v1 (f64-vec-ref loc 7)) ptr ind v2 v2 (f64-vec-ref loc 8)))
+
+  ;; Deposits the four (0, 0, 0.0) lanes a skipped edge leaves in the COO stream.
+  (def- p1-dep-zero ((ptr i32-vec) (ind i32-vec) (data !f64-vec)) -> !f64-vec
+    (p1-dep (p1-dep (p1-dep (p1-dep data ptr ind 0 0 0.0) ptr ind 0 0 0.0) ptr ind 0 0 0.0) ptr ind 0 0 0.0))
+
+  ;; Mirrors finish-coo and the csr-from-coo checks the P1 stream can reach: load overflow, the stream size cap,
+  ;; then overflow of a summed coefficient.
+  (def- p1-csr-finish ((mesh m/FemMesh) (ptr i32-vec) (ind i32-vec) (data f64-vec) (rhs f64-vec) (marks i32-vec))
       -> (r/Result FemAssembly str)
-    (if (fx= scan nb) (finish-coo rows cols data rhs marks)
+    (let ((n (f64-vec-len rhs)))
+      (cond ((not (m/fem-finite-vector-p rhs)) (r/Err "fem: assembled load overflow"))
+            ((fx> n (sp/sparse-max-dim)) (r/Err "sparse: dimension exceeds limit"))
+            ((fx> (entry-count mesh 1) (sp/sparse-max-nnz)) (r/Err "sparse: nnz exceeds limit"))
+            ((not (m/fem-finite-vector-p data)) (r/Err "sparse: COO duplicate sum overflows"))
+            (t (r/Ok (make-femassembly (sp/make-csrmatrix n n ptr ind data) rhs marks))))))
+
+  ;; P1 boundary edges in order: Neumann and Robin blocks deposit their 2x2 matrix and loads, other edges their
+  ;; zero lanes at (0, 0).
+  (def- p1-scalar-edges ((mesh m/FemMesh) (table (map i64 FemBC)) (spd bool) (qe (vec (pair f64 f64))) (scan i64) (nb i64)
+                         (ptr i32-vec) (ind i32-vec) (data !f64-vec) (rhs !f64-vec) (marks !i32-vec))
+      -> (r/Result FemAssembly str)
+    (if (fx= scan nb) (p1-csr-finish mesh ptr ind data rhs marks)
       (let ((tag (i32-vec-ref (m/femmesh-tags mesh) scan)))
         (if (not (has table tag))
-          (p1-scalar-edges mesh table spd qe (fx+ scan 1) nb (fx+ k 4) rows cols data rhs marks)
+          (p1-scalar-edges mesh table spd qe (fx+ scan 1) nb ptr ind (p1-dep-zero ptr ind data) rhs marks)
           (let ((bc (get-or table tag (Neumann 0 fem-zero))))
             (match bc
               ((Dirichlet _t _v)
-               (p1-scalar-edges mesh table spd qe (fx+ scan 1) nb (fx+ k 4) rows cols data rhs marks))
+               (p1-scalar-edges mesh table spd qe (fx+ scan 1) nb ptr ind (p1-dep-zero ptr ind data) rhs marks))
               (_
                (let* ((h (i32-vec-ref (m/femmesh-boundary mesh) scan)) (e (fx/ h 3)) (s (fxmod h 3))
                       (xy (edge-xy mesh e s)))
@@ -719,22 +890,20 @@
                       (let* ((v0 (global-dof mesh e s 1 0)) (v1 (global-dof mesh e s 1 1))
                              (comp (i32-vec-ref (m/femmesh-component mesh) v0))
                              ((m1 !i32-vec) (if (f64= (f64-vec-ref local 6) 0.0) marks (i32-vec-set marks comp 1)))
-                             ((r1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set rows k v0) (fx+ k 1) v0) (fx+ k 2) v1) (fx+ k 3) v1))
-                             ((c1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set cols k v0) (fx+ k 1) v1) (fx+ k 2) v0) (fx+ k 3) v1))
-                             ((d1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set data k (f64-vec-ref local 0))
-                                              (fx+ k 1) (f64-vec-ref local 1)) (fx+ k 2) (f64-vec-ref local 2)) (fx+ k 3) (f64-vec-ref local 3)))
+                             ((d1 !f64-vec) (p1-dep (p1-dep (p1-dep (p1-dep data ptr ind v0 v0 (f64-vec-ref local 0))
+                                              ptr ind v0 v1 (f64-vec-ref local 1)) ptr ind v1 v0 (f64-vec-ref local 2))
+                                              ptr ind v1 v1 (f64-vec-ref local 3)))
                              ((b0 !f64-vec) (f64-vec-set rhs v0 (f64+ (f64-vec-ref rhs v0) (f64-vec-ref local 4))))
                              ((b1 !f64-vec) (f64-vec-set b0 v1 (f64+ (f64-vec-ref b0 v1) (f64-vec-ref local 5)))))
-                        (p1-scalar-edges mesh table spd qe (fx+ scan 1) nb (fx+ k 4) r1 c1 d1 b1 m1)))))))))))))
+                        (p1-scalar-edges mesh table spd qe (fx+ scan 1) nb ptr ind d1 b1 m1)))))))))))))
 
-  ;; Direct zero-alloc P1 volume assembly preserving exact bit-for-bit IEEE-754 summation order.
+  ;; P1 volume assembly in cell order with exact bit-for-bit IEEE-754 sums, deposited into the pattern.
   (def- p1-scalar-cells ((mesh m/FemMesh) (k m/FemField) (c m/FemField) (f m/FemField)
                          (table (map i64 FemBC)) (spd bool) (q (vec (tuple f64 f64 f64))) (qe (vec (pair f64 f64)))
-                         (e i64) (nt i64) (kpos i64)
-                         (rows !i64-vec) (cols !i64-vec) (data !f64-vec) (rhs !f64-vec) (marks !i32-vec))
+                         (e i64) (nt i64) (ptr i32-vec) (ind i32-vec) (data !f64-vec) (rhs !f64-vec) (marks !i32-vec))
       -> (r/Result FemAssembly str)
     (if (fx= e nt)
-      (p1-scalar-edges mesh table spd qe 0 (m/fem-boundary-count mesh) kpos rows cols data rhs marks)
+      (p1-scalar-edges mesh table spd qe 0 (m/fem-boundary-count mesh) ptr ind data rhs marks)
       (let* ((tris (m/femmesh-tris mesh)) (xs (m/femmesh-x mesh)) (ys (m/femmesh-y mesh))
              (s (fx* e 3))
              (v0 (i32-vec-ref tris s)) (v1 (i32-vec-ref tris (fx+ s 1))) (v2 (i32-vec-ref tris (fx+ s 2)))
@@ -759,22 +928,11 @@
                              (m/fem-finite-p k11) (m/fem-finite-p k12) (m/fem-finite-p k22)
                              (m/fem-finite-p b0) (m/fem-finite-p b1) (m/fem-finite-p b2)))
                  (r/Err "fem: invalid element form")
-                 (let* (((r1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-                                         (i64-vec-set (i64-vec-set (i64-vec-set rows kpos v0) (fx+ kpos 1) v0) (fx+ kpos 2) v0)
-                                         (fx+ kpos 3) v1) (fx+ kpos 4) v1) (fx+ kpos 5) v1)
-                                         (fx+ kpos 6) v2) (fx+ kpos 7) v2) (fx+ kpos 8) v2))
-                        ((c1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-                                         (i64-vec-set (i64-vec-set (i64-vec-set cols kpos v0) (fx+ kpos 1) v1) (fx+ kpos 2) v2)
-                                         (fx+ kpos 3) v0) (fx+ kpos 4) v1) (fx+ kpos 5) v2)
-                                         (fx+ kpos 6) v0) (fx+ kpos 7) v1) (fx+ kpos 8) v2))
-                        ((d1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-                                         (f64-vec-set (f64-vec-set (f64-vec-set data kpos k00) (fx+ kpos 1) k01) (fx+ kpos 2) k02)
-                                         (fx+ kpos 3) k01) (fx+ kpos 4) k11) (fx+ kpos 5) k12)
-                                         (fx+ kpos 6) k02) (fx+ kpos 7) k12) (fx+ kpos 8) k22))
-                        ((rh1 !f64-vec) (f64-vec-set rhs v0 (f64+ (f64-vec-ref rhs v0) b0)))
+                 (let* (((rh1 !f64-vec) (f64-vec-set rhs v0 (f64+ (f64-vec-ref rhs v0) b0)))
                         ((rh2 !f64-vec) (f64-vec-set rh1 v1 (f64+ (f64-vec-ref rh1 v1) b1)))
                         ((rh3 !f64-vec) (f64-vec-set rh2 v2 (f64+ (f64-vec-ref rh2 v2) b2))))
-                   (p1-scalar-cells mesh k c f table spd q qe (fx+ e 1) nt (fx+ kpos 9) r1 c1 d1 rh3 marks)))))
+                   (p1-scalar-cells mesh k c f table spd q qe (fx+ e 1) nt ptr ind
+                     (p1-dep-sym ptr ind v0 v1 v2 k00 k01 k02 k11 k12 k22 data) rh3 marks)))))
             (t
              (match (m/fem-geometry mesh e)
                ((r/None) (r/Err "fem: invalid element"))
@@ -785,37 +943,34 @@
                    (if (not (local-valid-p loc 3)) (r/Err "fem: invalid element form")
                      (let* ((comp (i32-vec-ref (m/femmesh-component mesh) v0))
                             ((m1 !i32-vec) (if (f64= (f64-vec-ref loc 12) 0.0) marks (i32-vec-set marks comp 1)))
-                            ((r1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-                                             (i64-vec-set (i64-vec-set (i64-vec-set rows kpos v0) (fx+ kpos 1) v0) (fx+ kpos 2) v0)
-                                             (fx+ kpos 3) v1) (fx+ kpos 4) v1) (fx+ kpos 5) v1)
-                                             (fx+ kpos 6) v2) (fx+ kpos 7) v2) (fx+ kpos 8) v2))
-                            ((c1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-                                             (i64-vec-set (i64-vec-set (i64-vec-set cols kpos v0) (fx+ kpos 1) v1) (fx+ kpos 2) v2)
-                                             (fx+ kpos 3) v0) (fx+ kpos 4) v1) (fx+ kpos 5) v2)
-                                             (fx+ kpos 6) v0) (fx+ kpos 7) v1) (fx+ kpos 8) v2))
-                            ((d1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-                                             (f64-vec-set (f64-vec-set (f64-vec-set data kpos (f64-vec-ref loc 0))
-                                             (fx+ kpos 1) (f64-vec-ref loc 1)) (fx+ kpos 2) (f64-vec-ref loc 2))
-                                             (fx+ kpos 3) (f64-vec-ref loc 3)) (fx+ kpos 4) (f64-vec-ref loc 4))
-                                             (fx+ kpos 5) (f64-vec-ref loc 5)) (fx+ kpos 6) (f64-vec-ref loc 6))
-                                             (fx+ kpos 7) (f64-vec-ref loc 7)) (fx+ kpos 8) (f64-vec-ref loc 8)))
                             ((rh1 !f64-vec) (f64-vec-set rhs v0 (f64+ (f64-vec-ref rhs v0) (f64-vec-ref loc 9))))
                             ((rh2 !f64-vec) (f64-vec-set rh1 v1 (f64+ (f64-vec-ref rh1 v1) (f64-vec-ref loc 10))))
                             ((rh3 !f64-vec) (f64-vec-set rh2 v2 (f64+ (f64-vec-ref rh2 v2) (f64-vec-ref loc 11)))))
-                       (p1-scalar-cells mesh k c f table spd q qe (fx+ e 1) nt (fx+ kpos 9) r1 c1 d1 rh3 m1)))))))))))))
+                       (p1-scalar-cells mesh k c f table spd q qe (fx+ e 1) nt ptr ind (p1-dep-loc ptr ind v0 v1 v2 loc data)
+                         rh3 m1)))))))))))))
+
+  ;; Builds the P1 pattern (cell incidence, then sorted distinct neighbours per vertex) and assembles into it.
+  (def- p1-assembly ((mesh m/FemMesh) (k m/FemField) (c m/FemField) (f m/FemField) (table (map i64 FemBC)) (spd bool)
+                     (q (vec (tuple f64 f64 f64))) (qe (vec (pair f64 f64)))) -> (r/Result FemAssembly str)
+    (let* ((nt (m/fem-triangle-count mesh)) (nn (m/fem-node-count mesh)) (tris (m/femmesh-tris mesh))
+           ((ws i32-vec) (p1-incidence tris 0 nn (p1-count tris 0 nn (i32-vec-make (fx+ (fx+ nn 1) (i32-vec-len tris)) 0))))
+           ((out i32-vec) (p1-rows tris ws nn 0 (p1-skips? mesh table 0 (m/fem-boundary-count mesh))
+                            (i32-vec-make (fx+ (fx+ (fx* 2 nn) 1) (fx+ (i32-vec-len tris) (fx+ (fx* 2 (i32-vec-len tris)) 1))) 0)))
+           (nnz (i32-vec-ref out nn)))
+      (p1-scalar-cells mesh k c f table spd q qe 0 nt (p1-copy out 0 0 (i32-vec-make (fx+ nn 1) 0))
+        (p1-copy out (fx+ (fx* 2 nn) 1) 0 (i32-vec-make nnz 0)) (f64-vec-make nnz -0.0) (f64-vec-make nn 0.0)
+        (i32-vec-make nt 0))))
 
   ;; Assembles a preflighted scalar form with the same COO ordering at every optimization level.
   (def- scalar-assembly ((mesh m/FemMesh) (k m/FemField) (c m/FemField) (f m/FemField)
                          (table (map i64 FemBC)) (spd bool)) -> (r/Result FemAssembly str)
     (let ((w (m/fem-width mesh)) (ew (fx+ 1 (m/fem-order mesh))) (q (m/fem-quadrature)) (qe (m/fem-edge-quadrature)))
       (if (fx= w 3)
-        (let ((n (entry-count mesh 1)) (nt (m/fem-triangle-count mesh)))
-          (p1-scalar-cells mesh k c f table spd q qe 0 nt 0
-            (i64-vec-make n 0) (i64-vec-make n 0) (f64-vec-make n 0.0)
-            (f64-vec-make (m/fem-node-count mesh) 0.0) (i32-vec-make nt 0)))
+        (p1-assembly mesh k c f table spd q qe)
         (assemble-checked mesh 1
           (lambda ((g m/FemGeom)) -> (r/Result f64-vec str)
-            (scalar-points g w k c f 'stiffness spd q 0 (f64-vec-make (fx+ (fx* w w) (fx+ w 1)) 0.0)))
+            (if (and (fx= w 6) (p2-geom-ok? g)) (p2-points g k c f spd q 0 (f64-vec-make 43 0.0))
+              (scalar-points g w k c f 'stiffness spd q 0 (f64-vec-make (fx+ (fx* w w) (fx+ w 1)) 0.0))))
           (lambda ((tag i64) (ax f64) (ay f64) (bx f64) (by f64)) -> (r/Result f64-vec str)
             (if (has table tag) (scalar-edge (get-or table tag (Neumann 0 fem-zero)) ew (vec ax ay bx by) spd qe)
               (r/Ok (f64-vec-make 0 0.0))))))))
