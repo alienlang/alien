@@ -457,7 +457,7 @@ $$;
   - **582 public proofs** (**153** in [`AlienWebSafety.lean`](bench/verify/web/AlienWebSafety.lean) + **194** in [transport/webhook/mailer proofs](bench/verify/web/AlienWebWave6Safety.lean) + **235** in [compression/cache/rate-limit/OpenAPI proofs](bench/verify/web/AlienWebWave7Safety.lean)).
 - **Full-stack with AlienDB & [AlienMVC](docs/ALIEN-MVC-GUIDE.md):**
   - Direct in-process MVCC reader leases, native TLS 1.3 + HTTP/2/3, SSE/WebSocket live views, and `wasm32` browser RPC.
-  - **41** compile-time AlienMVC modules (`mvc`) with **143** public Lean proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean)).
+  - **45** compile-time AlienMVC modules (`mvc`) with **143** public Lean proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean)).
   - Cuts the matched full-stack board app to **211 LOC** (**2.4x-2.5x** smaller than Go/Raw; verified via `make test-web` and `make test-mvc`).
 
 **Start here:** **[Alien App Builder Guide](docs/ALIEN-APP-BUILDER-GUIDE.md)** · **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md)** · **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md)** · **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[4-Platform AlienPic MVC Sample](examples/alienpic/mvc/README.md)**
@@ -1039,7 +1039,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 **Stack Pillars**
 - **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md):** Embedded & distributed AlienQL database (`lib/db/`), MVCC/SI, WAL, Raft, mobile `--lib`, and benchmarks.
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
-- **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 41 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
+- **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 45 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 40 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, and 167 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.

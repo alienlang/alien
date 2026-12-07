@@ -8,7 +8,7 @@
 
 # AlienMVC User Guide (`mvc`)
 
-**AlienMVC (`lib/mvc/`, 41 modules)** is a compile-time universal MVC framework across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS. It builds directly on [AlienWeb](ALIEN-WEB-GUIDE.md), [AlienDB](ALIEN-DB-GUIDE.md), [AlienTouch](TOUCH.md), [AlienOS](ALIEN-OS-API.md), and [ACR](ACR.md):
+**AlienMVC (`lib/mvc/`, 45 modules)** is a compile-time universal MVC framework across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS. It builds directly on [AlienWeb](ALIEN-WEB-GUIDE.md), [AlienDB](ALIEN-DB-GUIDE.md), [AlienTouch](TOUCH.md), [AlienOS](ALIEN-OS-API.md), and [ACR](ACR.md):
 
 - **Compile-time macros**: hygienic macros (`defschema`, `defmodel`, `defmigration`, `defview`, `deflayout`, `defcontroller`, `defroutes`, `defapp`) expand into monomorphic `--strict-types` Alien code with zero runtime reflection, zero raw-HTML escape hatches, and zero external dependencies.
 - **Compact application code**: on the matched feature-parity Multi-User Board benchmark (`bench/web/mvc/`), AlienMVC expresses the complete application in **211 LOC**, **2.5x smaller** than manual Raw AlienWeb (`530 LOC`), **2.4x smaller** than Go (`509 LOC`), and **1.9x smaller** than Bun/Node.js (`396 LOC`) and Python (`393 LOC`).
@@ -95,7 +95,7 @@ AlienMVC enforces a strict compile-time split between a **100% pure core** (`--c
   - **Effects / Caps**: `!io !actors !fs !fs-ro !try`
   - **Responsibility**: `DiskDb` + `defmigration`, `defmodel` + data-only delta-replicated `MvcRepo`, typed `StreamBroker` + SSE + `/mvc/stream.js`, expiry-fenced durable jobs & cron, `mvc-serve` + HTTP/1.1 keep-alive + graceful drain, loopback test fixtures
 
-Key engineering invariants across all 41 modules:
+Key engineering invariants across all 45 modules:
 
 - **Zero generated imports & hygienic macros**: every emitted reference is fully qualified (`mvc.core/Changeset`, `web.html/html-sb-open`, etc.); caller files predeclare imports.
 - **Zero closures across actor boundaries**: `MvcRepo`, `StreamBroker`, and `mvc.job` communicate exclusively via pure data ADTs (`RepoWriteOp`, `ReadSubOp`, `StreamOp` with materialized `SafeHtmlFragment`, `JobInsert`).
@@ -653,6 +653,29 @@ Wave 6.5 connects kernel-verified TCP peer addresses (`acr_net/acr-tcp-peer-addr
 /tmp/alienmvc-saas -- --self-test
 # alienmvc_saas self-test: PASS
 ```
+
+---
+
+## 12.5 Wave 7 Extension Seam, Transactional Preconditions & Durable Cache Persistence
+
+Wave 7 integrates production compression, caching, conditional writes, and bounded rate limiting into AlienMVC as strictly opt-in extensions while leaving existing `defapp` apps without `:ext` unchanged (see [the Wave 7 design](ALIEN-WEB-WAVE7-DESIGN.md)):
+
+- **MVC Extension Seam (`mvc.ext_core`, `mvc.app`, `mvc.app_unified`):**
+  - `MvcExtOpts` (`rate-gate`, `body-decode`, `resp-filter`, `resp-encode`) attaches via `defapp (:ext <expr>)`, `mvc-serve-routes-ex`, `mvc-runtime-boot-no-listeners-ex`, or `mvc-serve-unified-ex`.
+  - Boot checks reject mutually exclusive configurations (`MvcAppCfg.rate` + `rate-gate`, `MvcAppCfg.gzip` + `resp-encode`, `head-certified` + `resp-filter`, and `head-certified` on any `'session` route).
+  - `ext-resp-guard` enforces cookie multiset preservation across headers and trailers, `Cache-Control` directive preservation, header-only `'filter` isolation (including ETag and floor-signal protection), `no-transform` preservation, and `SafeHtml` provenance.
+  - When `body-decode` is enabled, the H1 connection loop runs at arena depth 0 so string-builder decoding remains writable; direct `mvc-dispatch` callers must likewise avoid wrapping calls in `with-arena`.
+  - `mvc-services-bind-info` exposes post-bind `MvcBindInfo` (`effective-origin`, `bind-host`, `trusted-proxies-empty`, `dev`, `jwt-on`) across legacy, unified fixed-port, and unified deferred-port boots.
+- **Bounded MVC Rate Gate (`mvc.ratelimit`):**
+  - `mvc-rate-gate-start` spawns a fixed-K two-actor slot gate (`shards + 2K + 2` actors, zero per-call spawns/monitors, dual-half slot probes, shared `web.ratelimit/rl-shard-decide`) speaking `app/MvcRateMsg` under a single 500 ms caller backstop.
+- **Transactional Write Preconditions & `:etag-col` (`mvc.model`, `mvc.model_pin`):**
+  - `defmodel` accepts `(:etag-col <col> :etag-of <fn>)` (on caller-PK models; `<col>` must be an unpermitted, unexposed `str` column) and `(:pinned-update t)` (for sequence-PK models), generating `<Model>-etag-col-idx`, `<Model>-upsert-pinned!`, and `<Model>-update-pinned!`.
+  - Pinned writes execute via `repo-write-batch-pinned` outside group commit, mapping failed HTTP pins to typed `RepoErrPrecondFailed` (`412`) while preserving `RepoErrConflict` (`409`) for unique-column collisions with zero re-read ABA window, and advancing `row-ver` monotonically inside the Writer transaction.
+  - All MVC sequence allocators fail closed with `DbErrRange` (`RepoErrValidation`) at `DB-I61-MAX` instead of wrapping.
+- **Durable Shard-Scoped Cache Persistence (`mvc.cache_repo`):**
+  - `cache-repo-table-meta` defines the binary-safe `DbBytes` table (`_cache_ckey` unique hash index, `_cache_stns` ordered shard-scoped namespace index, `table-id >= 10`).
+  - `cache-repo-start` acquires an exclusive Writer table lease (`repo-table-lease`), verifies effective `DurableTier2Sync` and exact schema/indexes via `repo-table-info`, scans the full `[DB-I61-MIN, DB-I61-MAX]` domain in 3-row pages (deleting malformed, oversized, and expired rows on disk in bounded solo batches while streaming live pages directly into shards), repairs mismatched canonical `stns`, raises `_mvc_seq` via `repo-table-seq-floor`, runs sequential per-shard writer startup handshakes, flushes in `<= 16 MiB` staged WAL `repo-write-batch-solo` transactions, and drops buffered puts unconditionally on purge.
+  - Warm-start reclaims expired rows on disk, and operators should use `cache-purge!` or bounded key spaces for long-running persistent caches. Always call `cache-repo-stop` after `cache-stop` to confirm writer exits and release the Writer table lease.
 
 ---
 

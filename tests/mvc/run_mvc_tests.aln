@@ -115,6 +115,41 @@
       (run-suite-flags env name "-O1 GC64K" (list "-O1" "--gc-size" "65536"))
       (run-suite-a64 env dir qemu name))))
 
+;; Parse decimal integer immediately following prefix in text, or -1 if absent.
+(def- extract-gc-int ((text str) (pfx str)) -> i64
+  (let ((p (string-find text pfx 0)))
+    (if (fx< p 0)
+      -1
+      (let* ((start (fx+ p (len pfx)))
+             (n (len text)))
+        (extract-gc-digits text start n 0 nil)))))
+
+;; Accumulate decimal digits from text[i..n), returning -1 if zero digits matched.
+(def- extract-gc-digits ((text str) (i i64) (n i64) (acc i64) (any bool)) -> i64
+  (if (fx>= i n)
+    (if any acc -1)
+    (let ((d (fx- (byte text i) 48)))
+      (cond
+        ((and (fx>= d 0) (fx<= d 9))
+         (extract-gc-digits text (fx+ i 1) n (fx+ (fx* acc 10) d) t))
+        (any acc)
+        (t -1)))))
+
+;; Build and run main-actor forced-GC !strbuf & 1,024-block decode test under --gc-size 65536.
+(def- run-w7-gc-decode ((env runner) (dir str) (failed i64)) -> i64 (!io !exec)
+  (let* ((bin (sh/path-join dir "w7_gc_decode"))
+         (built (alien env nil (list "--caps" "none" "--strict-types" "-O2" "--file" "tests/mvc/mvc_w7_gc_decode_test.aln" "--bin" bin)))
+         (vars (list (cons "ALIEN_GC_STATS" "1"))))
+    (if (not (fx= (at built 0) 0))
+      (report "mvc_w7_gc_decode_test build" nil built failed)
+      (let* ((rc (timed env vars (list bin "--gc-size" "65536" "--call" "run-control")))
+             (rb (timed env vars (list bin "--gc-size" "65536" "--call" "run-burst")))
+             (r1k (timed env vars (list bin "--gc-size" "65536" "--call" "run-1024")))
+             (gc-c (extract-gc-int (cat (at rc 1) (at rc 2)) "GC_COLLECTIONS="))
+             (gc-b (extract-gc-int (cat (at rb 1) (at rb 2)) "GC_COLLECTIONS="))
+             (ok (and (success-42 rc) (success-42 rb) (success-42 r1k) (fx>= gc-c 0) (fx> gc-b gc-c))))
+        (report "mvc_w7_gc_decode_test --gc-size 65536 (GC_COLLECTIONS delta > 0 + 1024-block)" ok rb failed)))))
+
 ;; Run one live ACR suite sequentially. Disk fullstack fixtures get a private root through ALIEN_MVC_TEST_DIR.
 (def- run-acr ((env runner) (dir str) (name str) (opt str) (failed i64)) -> i64 (!io !fs !exec !try)
   (let* ((root (sh/path-join dir (cat "acr-" opt "-" name))) (made (sys-mkdir root))
@@ -251,7 +286,7 @@
              (d4 (run-suite env "mvc_w6_transport_pure_test.aln" "-O1" d3))
              (d5 (run-suite env "mvc_w7_openapi_pure_test.aln" "-O2" d4))
              (d6 (run-suite env "mvc_w7_openapi_pure_test.aln" "-O1" d5))
-             (neg (negative-cases)) (wasm (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi"))
+             (neg (negative-cases)) (wasm (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi" "ext_core"))
              (e (run-negatives env dir neg d6))
              (f0 (run-wasm env dir wasm e))
              (f (let* ((obj (sh/path-join dir "privacy_policy.wasm"))
@@ -284,8 +319,13 @@
              (v (run-privacy-r63 env dir qemu u5))
              (w2 (run-acr env dir "mvc_w7_openapi_acr_test" "-O2" v))
              (w1 (run-acr env dir "mvc_w7_openapi_acr_test" "-O1" w2))
-             (failed (run-cli env w1))
-             (total (fx+ (fx+ 45 (if (null qemu) 0 1)) (fx+ (len neg) (len wasm)))))
+             (w3 (run-acr env dir "mvc_w7_ext_acr_test" "-O2" w1))
+             (w4 (run-acr env dir "mvc_w7_ext_acr_test" "-O1" w3))
+             (w5 (run-acr env dir "mvc_cache_repo_acr_test" "-O2" w4))
+             (w6 (run-acr env dir "mvc_cache_repo_acr_test" "-O1" w5))
+             (w7 (run-w7-gc-decode env dir w6))
+             (failed (run-cli env w7))
+             (total (fx+ (fx+ 50 (if (null qemu) 0 1)) (fx+ (len neg) (len wasm)))))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
         (if (fx= failed 0) 0 1)))))
 

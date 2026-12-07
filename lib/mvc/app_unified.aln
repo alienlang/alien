@@ -11,7 +11,7 @@
     mvctransportcfg-unified mvctransportcfg-opts mvctransportcfg-drain-grace-ms mvctransportcfg-trigger
     mvc-transport-unified
     MvcUnifiedHandle
-    mvc-serve-unified mvc-serve-unified-signals mvc-serve-unified-wrapped
+    mvc-serve-unified mvc-serve-unified-ex mvc-serve-unified-signals mvc-serve-unified-wrapped mvc-serve-unified-wrapped-ex
     mvc-unified-port mvc-unified-origin mvc-unified-h3-pub
     mvc-unified-repo mvc-unified-broker mvc-unified-runtime mvc-unified-stopped-p
     mvc-unified-drain-stop mvc-unified-await-stop)
@@ -425,11 +425,9 @@
     (funcall on-stop init-ctx (fx+ (net/acr-monotonic-ns) 5000000000))
     (res/Err e))
 
-  ;; Boot an opt-in unified server with optional OS signal wiring, pre-listen context boot hook,
-  ;; downward-passed request dispatcher, pre-admission post-bind hook, and single-owner shutdown teardown hook.
-  ;; Returns (handle . final-ctx); on any failure runs on-stop strictly once with the active context (or init-ctx).
-  (def (mvc-serve-unified-wrapped ctx)
-      ((app-cfg app/MvcAppCfg) (tcfg MvcTransportCfg) (enable-os-signals bool)
+  ;; Boot an opt-in unified server with Wave 7 MvcExtOpts, optional OS signal wiring, and lifecycle hooks.
+  (def (mvc-serve-unified-wrapped-ex ctx)
+      ((app-cfg app/MvcAppCfg) (ex app/MvcExtOpts) (tcfg MvcTransportCfg) (enable-os-signals bool)
        (routes router/MvcRoutes) (init-ctx ctx)
        (pre-listen (fn (app/MvcRuntimeHandle) (res/Result ctx str) (!io !actors !try !fs-ro !fs)))
        (dispatch (fn (ctx app/MvcRuntimeHandle wt/WebReq wt/ReqEnv) wt/WebResp (!io !actors !try !fs-ro !fs)))
@@ -463,7 +461,7 @@
                     (match (prepare-flag-file trig)
                       ((res/Err e) (early-fail-boot init-ctx on-stop e))
                       ((res/Ok _)
-                       (match (app/mvc-runtime-boot-no-listeners app-cfg
+                       (match (app/mvc-runtime-boot-no-listeners-ex app-cfg ex (unified/unifiedservercfg-host ucfg)
                                 (fx= (unified/unifiedservercfg-port ucfg) 0) routes jobs)
                          ((res/Err e) (early-fail-boot init-ctx on-stop e))
                          ((res/Ok rt0)
@@ -480,6 +478,39 @@
                                  ((res/Ok uh)
                                   (finalize-unified-boot rt0 uh ucfg tcfg enable-os-signals ctx0 on-bound on-stop)))))))))))))))))))))
 
+  ;; Boot an opt-in unified server with optional OS signal wiring, pre-listen context boot hook,
+  ;; downward-passed request dispatcher, pre-admission post-bind hook, and single-owner shutdown teardown hook.
+  ;; Returns (handle . final-ctx); on any failure runs on-stop strictly once with the active context (or init-ctx).
+  (def (mvc-serve-unified-wrapped ctx)
+      ((app-cfg app/MvcAppCfg) (tcfg MvcTransportCfg) (enable-os-signals bool)
+       (routes router/MvcRoutes) (init-ctx ctx)
+       (pre-listen (fn (app/MvcRuntimeHandle) (res/Result ctx str) (!io !actors !try !fs-ro !fs)))
+       (dispatch (fn (ctx app/MvcRuntimeHandle wt/WebReq wt/ReqEnv) wt/WebResp (!io !actors !try !fs-ro !fs)))
+       (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs)))
+       (on-bound (fn (ctx app/MvcRuntimeHandle i64 str) (res/Result ctx str) (!io !actors !try !fs-ro !fs)))
+       (on-stop (fn (ctx i64) bool (!io !actors !try))))
+      -> (res/Result (pair MvcUnifiedHandle ctx) str) (!io !actors !try !fs-ro !fs)
+    (mvc-serve-unified-wrapped-ex app-cfg (app/mvc-ext-none) tcfg enable-os-signals routes init-ctx
+      pre-listen dispatch jobs on-bound on-stop))
+
+  ;; Boot an opt-in unified TLS 1.3 + H3 MVC server with Wave 7 MvcExtOpts and optional OS signal wiring.
+  (def- serve-unified-signals-ex ((app-cfg app/MvcAppCfg) (ex app/MvcExtOpts) (tcfg MvcTransportCfg)
+                                  (enable-os-signals bool) (routes router/MvcRoutes)
+                                  (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+                                  (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl))
+                                            (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcUnifiedHandle str) (!io !actors !try !fs-ro !fs)
+    (match (mvc-serve-unified-wrapped-ex app-cfg ex tcfg enable-os-signals routes nil
+             (lambda ((_rt0 app/MvcRuntimeHandle)) -> (res/Result bool str) (res/Ok t))
+             (lambda ((_ctx bool) (rt app/MvcRuntimeHandle) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+               (app/mvc-runtime-dispatch-unified-ex rt ex action req env))
+             jobs
+             (lambda ((ctx0 bool) (_rt app/MvcRuntimeHandle) (_port i64) (_origin str)) -> (res/Result bool str)
+               (res/Ok ctx0))
+             (lambda ((_ctx bool) (_dl i64)) -> bool t))
+      ((res/Err e) (res/Err e))
+      ((res/Ok p) (res/Ok (car p)))))
+
   ;; Boot an opt-in unified TLS 1.3 (ALPN h2 + http/1.1) + optional pinned H3 MVC server with opt-in
   ;; cooperative SIGTERM/SIGINT graceful shutdown coexisting cleanly with ShutdownFlagFile.
   (def mvc-serve-unified-signals ((app-cfg app/MvcAppCfg) (tcfg MvcTransportCfg) (enable-os-signals bool)
@@ -488,16 +519,15 @@
                                   (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl))
                                             (!io !actors !try !fs-ro !fs))))
       -> (res/Result MvcUnifiedHandle str) (!io !actors !try !fs-ro !fs)
-    (match (mvc-serve-unified-wrapped app-cfg tcfg enable-os-signals routes nil
-             (lambda ((_rt0 app/MvcRuntimeHandle)) -> (res/Result bool str) (res/Ok t))
-             (lambda ((_ctx bool) (rt app/MvcRuntimeHandle) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-               (app/mvc-runtime-dispatch-unified rt action req env))
-             jobs
-             (lambda ((ctx0 bool) (_rt app/MvcRuntimeHandle) (_port i64) (_origin str)) -> (res/Result bool str)
-               (res/Ok ctx0))
-             (lambda ((_ctx bool) (_dl i64)) -> bool t))
-      ((res/Err e) (res/Err e))
-      ((res/Ok p) (res/Ok (car p)))))
+    (serve-unified-signals-ex app-cfg (app/mvc-ext-none) tcfg enable-os-signals routes action jobs))
+
+  ;; Boot an opt-in unified TLS 1.3 + H3 MVC server with Wave 7 MvcExtOpts and MvcBindInfo host wiring.
+  (def mvc-serve-unified-ex ((app-cfg app/MvcAppCfg) (ex app/MvcExtOpts) (tcfg MvcTransportCfg)
+                             (routes router/MvcRoutes)
+                             (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+                             (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcUnifiedHandle str) (!io !actors !try !fs-ro !fs)
+    (serve-unified-signals-ex app-cfg ex tcfg nil routes action jobs))
 
   ;; Boot an opt-in unified TLS 1.3 (ALPN h2 + http/1.1) + optional pinned H3 MVC server with single
   ;; authoritative DrainCoord, post-bind RuntimeCell/StartBarrier, and hardened ShutdownFlagFile support.
@@ -506,7 +536,7 @@
                           (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
                           (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
       -> (res/Result MvcUnifiedHandle str) (!io !actors !try !fs-ro !fs)
-    (mvc-serve-unified-signals app-cfg tcfg nil routes action jobs))
+    (mvc-serve-unified-ex app-cfg (app/mvc-ext-none) tcfg routes action jobs))
 
   ;; Read the exact permanent terminal outcome after lifecycle owner has exited (zero messages, zero monitors).
   ;; On ShutdownGraceful, owner stopped expired-marker before exiting; on ShutdownDeadlineExpired, expired-marker
