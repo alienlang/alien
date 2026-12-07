@@ -17312,7 +17312,7 @@ static int rt_ann_gen_clustered(RtState *st, char **a, char *errcode, char *errb
     return rt_ann_launch(st, RT_ANN_FN_GEN_CLUSTERED, uM, 1u, 256u, 0u, params, errcode, errbuf, errsz);
 }
 
-/* Returns 1 handled OK, -1 handled error, 0 not an ANN_ verb. */
+/* Returns 1 handled OK, -1 handled error, 0 not a GPU ANN_ verb. */
 static int rt_cuda_ann_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                     char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
     if (strncmp(verb, "ANN_", 4) != 0) return 0;
@@ -17340,10 +17340,9 @@ static int rt_cuda_ann_try_dispatch(RtState *st, const char *verb, char **toks, 
     for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i) {
         if (strcmp(verb, verbs[i].name) == 0) vi = i;
     }
-    if (vi < 0) {
-        RT_ANN_ERR("ERR_PARSE", "unknown ANN verb");
-        return -1;
-    }
+    /* Not a GPU ANN verb: decline so the daemon reports its generic "unknown verb" (a CPU ANN_*
+     * verb with too few tokens for rt_ann_try_dispatch reaches here on a CPU session too). */
+    if (vi < 0) return 0;
     if (ntoks != 3 + verbs[vi].nargs) {
         RT_ANN_ERR("ERR_PARSE", "%s expects %d arguments", verb, verbs[vi].nargs);
         return -1;

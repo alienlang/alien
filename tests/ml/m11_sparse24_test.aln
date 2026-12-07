@@ -40,7 +40,7 @@
   (s/parse-int-strict (get (must "info" (rt/rt-info sess)) "active_handles")))
 
 ;; Resolves alien-ml-rt binary from --rt <path>, ALIEN_ML_RT, or build/alien-ml-rt.
-(def rt-bin-path () -> str (!io !exec)
+(def rt-bin-path () -> str (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (tail (member "--rt" args))
          (env-v (sh/getenv "ALIEN_ML_RT")))
