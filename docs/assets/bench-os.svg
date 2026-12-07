@@ -17,96 +17,96 @@
   <text class="heading" x="20" y="88">Scheduled IPC ping-pong</text>
   <text class="muted" x="20" y="108">ns/round-trip | lower is better | sqrt bars</text>
   <text class="name bold" x="20" y="131">Alien ACR</text>
-  <text class="name bold" x="366" y="131" text-anchor="end">142.00</text>
+  <text class="name bold" x="366" y="131" text-anchor="end">145.41</text>
   <rect class="track" x="20" y="136" width="346" height="8" rx="3"/>
   <rect class="alien" x="20" y="136" width="39" height="8" rx="3"/>
   <text class="name" x="20" y="161">Go channel</text>
-  <text class="name" x="366" y="161" text-anchor="end">373.32</text>
+  <text class="name" x="366" y="161" text-anchor="end">376.49</text>
   <rect class="track" x="20" y="166" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="166" width="64" height="8" rx="3"/>
+  <rect class="other" x="20" y="166" width="63" height="8" rx="3"/>
   <text class="name" x="20" y="191">Node MessageChannel</text>
-  <text class="name" x="366" y="191" text-anchor="end">10649.96</text>
+  <text class="name" x="366" y="191" text-anchor="end">11022.25</text>
   <rect class="track" x="20" y="196" width="346" height="8" rx="3"/>
   <rect class="other" x="20" y="196" width="346" height="8" rx="3"/>
   <text class="name" x="20" y="221">Linux pipe2</text>
-  <text class="name" x="366" y="221" text-anchor="end">2085.47</text>
+  <text class="name" x="366" y="221" text-anchor="end">2172.06</text>
   <rect class="track" x="20" y="226" width="346" height="8" rx="3"/>
   <rect class="other" x="20" y="226" width="153" height="8" rx="3"/>
   <text class="name" x="20" y="251">Linux AF_UNIX</text>
-  <text class="name" x="366" y="251" text-anchor="end">3603.50</text>
+  <text class="name" x="366" y="251" text-anchor="end">3752.99</text>
   <rect class="track" x="20" y="256" width="346" height="8" rx="3"/>
   <rect class="other" x="20" y="256" width="201" height="8" rx="3"/>
   <text class="name" x="20" y="281">Linux eventfd</text>
-  <text class="name" x="366" y="281" text-anchor="end">1974.60</text>
+  <text class="name" x="366" y="281" text-anchor="end">2054.63</text>
   <rect class="track" x="20" y="286" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="286" width="148" height="8" rx="3"/>
+  <rect class="other" x="20" y="286" width="149" height="8" rx="3"/>
   <text class="name" x="20" y="311">C pthread + futex</text>
-  <text class="name" x="366" y="311" text-anchor="end">1885.07</text>
+  <text class="name" x="366" y="311" text-anchor="end">1985.24</text>
   <rect class="track" x="20" y="316" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="316" width="145" height="8" rx="3"/>
+  <rect class="other" x="20" y="316" width="146" height="8" rx="3"/>
   <rect class="card" x="6" y="343" width="374" height="176" rx="8"/>
   <text class="heading" x="20" y="366">Four-worker fan-out / fan-in</text>
   <text class="muted" x="20" y="386">M completed requests/s | higher is better</text>
   <text class="name bold" x="20" y="409">Alien ACR</text>
-  <text class="name bold" x="366" y="409" text-anchor="end">10.10</text>
+  <text class="name bold" x="366" y="409" text-anchor="end">10.32</text>
   <rect class="track" x="20" y="414" width="346" height="8" rx="3"/>
   <rect class="alien" x="20" y="414" width="346" height="8" rx="3"/>
   <text class="name" x="20" y="439">Go channels</text>
-  <text class="name" x="366" y="439" text-anchor="end">6.81</text>
+  <text class="name" x="366" y="439" text-anchor="end">7.18</text>
   <rect class="track" x="20" y="444" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="444" width="233" height="8" rx="3"/>
+  <rect class="other" x="20" y="444" width="240" height="8" rx="3"/>
   <text class="name" x="20" y="469">C pthreads</text>
-  <text class="name" x="366" y="469" text-anchor="end">1.04</text>
+  <text class="name" x="366" y="469" text-anchor="end">1.32</text>
   <rect class="track" x="20" y="474" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="474" width="35" height="8" rx="3"/>
+  <rect class="other" x="20" y="474" width="44" height="8" rx="3"/>
   <text class="name" x="20" y="499">Node Workers</text>
-  <text class="name" x="366" y="499" text-anchor="end">0.29</text>
+  <text class="name" x="366" y="499" text-anchor="end">0.36</text>
   <rect class="track" x="20" y="504" width="346" height="8" rx="3"/>
-  <rect class="other" x="20" y="504" width="9" height="8" rx="3"/>
+  <rect class="other" x="20" y="504" width="12" height="8" rx="3"/>
   <rect class="card" x="6" y="531" width="374" height="146" rx="8"/>
   <text class="heading" x="20" y="554">Crash and replacement readiness</text>
   <text class="muted" x="20" y="574">us/restart | lower is better | sqrt bars</text>
   <text class="name bold" x="20" y="597">Alien ACR supervisor</text>
-  <text class="name bold" x="366" y="597" text-anchor="end">3.65</text>
+  <text class="name bold" x="366" y="597" text-anchor="end">3.66</text>
   <rect class="track" x="20" y="602" width="346" height="8" rx="3"/>
   <rect class="alien" x="20" y="602" width="3" height="8" rx="3"/>
   <text class="name" x="20" y="627">Linux fork + waitpid</text>
-  <text class="name" x="366" y="627" text-anchor="end">86.93</text>
+  <text class="name" x="366" y="627" text-anchor="end">90.00</text>
   <rect class="track" x="20" y="632" width="346" height="8" rx="3"/>
   <rect class="other" x="20" y="632" width="17" height="8" rx="3"/>
   <text class="name" x="20" y="657">Node Worker</text>
-  <text class="name" x="366" y="657" text-anchor="end">35852.39</text>
+  <text class="name" x="366" y="657" text-anchor="end">36779.92</text>
   <rect class="track" x="20" y="662" width="346" height="8" rx="3"/>
   <rect class="other" x="20" y="662" width="346" height="8" rx="3"/>
   <rect class="card" x="6" y="689" width="374" height="116" rx="8"/>
   <text class="heading" x="20" y="712">SDK reference simulator</text>
   <text class="muted" x="20" y="732">us/cycle | in-process simulation only</text>
   <text class="name bold" x="20" y="755">Alien SDK native</text>
-  <text class="name bold" x="366" y="755" text-anchor="end">15.22</text>
+  <text class="name bold" x="366" y="755" text-anchor="end">8.16</text>
   <text class="name bold" x="20" y="785">Alien SDK Wasm32</text>
-  <text class="name bold" x="366" y="785" text-anchor="end">305.31</text>
+  <text class="name bold" x="366" y="785" text-anchor="end">120.07</text>
   <rect class="card" x="6" y="817" width="374" height="236" rx="8"/>
   <text class="heading" x="20" y="840">Layer-0 vs same-work C -O3</text>
   <text class="muted" x="20" y="860">ns/op | local ring, CapSlot, and Frame</text>
   <text class="name bold" x="20" y="883">Two-ring IPC / Alien-S</text>
-  <text class="name bold" x="366" y="883" text-anchor="end">6.82</text>
+  <text class="name bold" x="366" y="883" text-anchor="end">6.81</text>
   <text class="name" x="20" y="913">Two-ring IPC / C -O3 reference</text>
-  <text class="name" x="366" y="913" text-anchor="end">7.50</text>
+  <text class="name" x="366" y="913" text-anchor="end">7.08</text>
   <text class="name bold" x="20" y="943">CapSlot / Alien-S</text>
-  <text class="name bold" x="366" y="943" text-anchor="end">7.17</text>
+  <text class="name bold" x="366" y="943" text-anchor="end">6.82</text>
   <text class="name" x="20" y="973">CapSlot / C -O3 reference</text>
-  <text class="name" x="366" y="973" text-anchor="end">7.13</text>
+  <text class="name" x="366" y="973" text-anchor="end">6.90</text>
   <text class="name bold" x="20" y="1003">Frame / Alien-S</text>
-  <text class="name bold" x="366" y="1003" text-anchor="end">3.10</text>
+  <text class="name bold" x="366" y="1003" text-anchor="end">3.11</text>
   <text class="name" x="20" y="1033">Frame / C -O3 reference</text>
-  <text class="name" x="366" y="1033" text-anchor="end">3.25</text>
+  <text class="name" x="366" y="1033" text-anchor="end">3.13</text>
   <rect class="card" x="6" y="1065" width="374" height="116" rx="8"/>
   <text class="heading" x="20" y="1088">Linux syscall context</text>
   <text class="muted" x="20" y="1108">ns/op | not equivalent to Layer-0</text>
   <text class="name" x="20" y="1131">Linux mmap + touch + munmap</text>
-  <text class="name" x="366" y="1131" text-anchor="end">2104.10</text>
+  <text class="name" x="366" y="1131" text-anchor="end">2288.94</text>
   <text class="name" x="20" y="1161">Linux getpid syscall</text>
-  <text class="name" x="366" y="1161" text-anchor="end">63.28</text>
+  <text class="name" x="366" y="1161" text-anchor="end">65.47</text>
   <text class="muted" x="20" y="1199">Isolation differs across runtimes.</text>
   <text class="muted" x="20" y="1218">Method and QEMU data: bench/alien_os/.</text>
 </svg>

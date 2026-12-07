@@ -89,3 +89,21 @@ On CPU 28, we rotated four arms (old and new Alien-S, old and hardened GCC `-O3`
 - **Reference SDK.** Crash cleanup now folds over the frame table directly instead of sorting frame IDs and looking each one up again. Reclamation still updates only the crashed domain's held, queued, and staged frames, and eviction still uses numeric frame order (`evq-add-all` inserts into a sorted ascending list; `tests/os_ref_index_diff.aln` verified zero diffs across 106,237 lockstep transitions). On CPU 28, 31 interleaved native pairs measured **0.981 ms vs 1.537 ms** (36.2% less time), and 21 interleaved Wasm32 pairs measured **15.811 ms vs 26.712 ms** (40.8% less time). In the seven-round mixed suite, native took **1.011 ms** and Wasm32 **15.176 ms**, versus the charted 1.522 ms and 30.531 ms. The audit log and benchmark checks were unchanged.
 - **Layer-0 CapSlot.** In seven alternating 5-million-operation profiles on CPU 28, Alien-S retired **120 vs 145 instructions/op** but used **21.41 vs 20.43 user cycles/op**. Moving only the Alien-S caller five bytes in a scratch binary reduced its median from **21.07 to 20.04 cycles/op**, without changing the leaves, data layout, operation count, or retired instruction count. Packing mint stores and simplifying the live-flag test at fixed caller addresses did not close the gap. This demonstrated sensitivity to caller code placement without changing leaf work. No padding workaround was shipped.
 - **Chart gate.** Seven of the eight Alien-S/SDK arms were faster than their charted medians. Native two-ring IPC was **6.826 vs 6.824 ns/round-trip** (+0.035% on unrounded medians, within observed run-to-run variation but above the strict cutoff). The JSON and SVGs were not regenerated. Native CapSlot remained just behind GCC in the mixed suite, and AArch64 Frame remained just behind Clang under QEMU (QEMU user-mode timings are not measurements on AArch64 hardware).
+
+### W12-4 Layer-0 leaf tightening and refreshed snapshot
+
+Tightened `cap_check` (selecting zero epoch on missing rights so missing rights and non-positive epochs are both rejected before `obj_get_epoch`), `cap_mint` (checking the masked slot bound before the epoch lookup), and `phys_alloc_frame` / `phys_free_frame` (signed whole-word `sar(len, 3)` bounds with zero residual bounds traps). Because [`results.json`](results.json) and the OS charts had been held since Wave 9 until all Layer-0 arms reached parity, this refreshed 35/41 pinned snapshot (CPU 28 single-CPU, CPUs 28-31 four-worker fan-out, GCC 14.4.1, freestanding AArch64 Clang 21.1.0, QEMU 11.0.3, 7 rounds) captures both the W12-4 Layer-0 changes and the cumulative W9-2/W9-4/W11-2 SDK and AArch64 Layer-0 optimizations (`README.md` and `docs/benchmarks.md` carry no contradicting prose):
+
+| Workload (7-round median, pinned CPU 28) | Alien-S / SDK | C `-O3` comparator | Delta / note |
+|---|---:|---:|---|
+| x86-64 Two-ring IPC | **6.81 ns/op** | 7.08 ns/op (GCC) | **-3.73%** |
+| x86-64 CapSlot | **6.82 ns/op** | 6.90 ns/op (GCC) | **-1.20%** (parity band; 5M PMU `20.03 vs 20.04` cyc/op) |
+| x86-64 Frame | **3.11 ns/op** | 3.13 ns/op (GCC) | **-0.67%** (parity band; 5M PMU `9.02 vs 9.03` cyc/op) |
+| AArch64 QEMU Two-ring IPC | **80.83 ns/op** | 84.37 ns/op (Clang) | **-4.20%** (QEMU user-mode, not AArch64 hardware) |
+| AArch64 QEMU CapSlot | **82.40 ns/op** | 85.65 ns/op (Clang) | **-3.80%** (QEMU user-mode) |
+| AArch64 QEMU Frame | **32.90 ns/op** | 34.24 ns/op (Clang) | **-3.91%** (QEMU user-mode) |
+| Reference SDK native / Wasm32 | **0.816 ms / 12.007 ms** | n/a (sim) | Cumulative vs Wave 9 `1.522 / 30.531 ms` |
+
+- **K1 Ring-0 KVM confirmation (CPU 28, 7 VMM procs x 3 rounds x 50k iters):** Alien-S wins **5/5** functional workloads vs fastest C `-O3` (`cap_check` **0.870x**, `frame_alloc_free` **0.959x**, `pte_map` **0.876x**, `ipc_send_recv` **0.979x**, `cap_mint_check_revoke` **0.992x**), with 12/12 traps, 200k differential fuzz, and strict MIR 27/28 x64 & 28/28 A64 passing.
+- **Spread caveat:** In the four-worker `fanout` row, Node Workers (`651-961 ms`) and C pthreads (`186-259 ms`) exhibit wide run-to-run spread; ranking conclusions should not be drawn from small differences between those two arms.
+
