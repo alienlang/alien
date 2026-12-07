@@ -198,7 +198,7 @@ pub fn xa_o2_inline_ast_loop(stk: Val, fname: Val, funs: Val, nodes: Val, selfcn
         if (nn > 95) {
             None
         } else if symbolp(expr) {
-            if (expr.to_string() == fname) {
+            if (al_truthy(&(fname)) && (expr.to_string() == fname)) {
                 None
             } else {
                 xa_o2_inline_ast_loop(rem, fname, funs, nn, selfcnt, ucnt)
@@ -212,7 +212,7 @@ pub fn xa_o2_inline_ast_loop(stk: Val, fname: Val, funs: Val, nodes: Val, selfcn
                 xa_o2_inline_ast_loop(xa_rev_prepend(expr, rem), fname, funs, nn, selfcnt, ucnt)
             } else {
                 let hname = hd.to_string();
-                if (hname == fname) {
+                if (al_truthy(&(fname)) && (hname == fname)) {
                     xa_o2_inline_ast_loop(xa_rev_prepend(args, rem), fname, funs, nn, (selfcnt + 1), ucnt)
                 } else if (hname == "__xa_vec_lit") {
                     None
@@ -250,7 +250,8 @@ pub fn xa_o2_inline_ast_loop(stk: Val, fname: Val, funs: Val, nodes: Val, selfcn
 pub fn xa_o2_inline_shadow_idx(bnds: Val, fname: Val, i: i64) -> Val {
     if (!pairp(bnds)) {
         -1
-    } else if (pairp(head(bnds)) &&
+    } else if (al_truthy(&(fname)) &&
+        pairp(head(bnds)) &&
         symbolp(xa_mac_bnd_var(head(bnds))) &&
         (xa_mac_bnd_var(head(bnds)).to_string() == fname)) {
         i
@@ -262,7 +263,7 @@ pub fn xa_o2_inline_shadow_idx(bnds: Val, fname: Val, i: i64) -> Val {
 /// xa-o2-inline-ast-loop step for a `let` (`seq` nil) or `let*` binding `fname` at xa-o2-inline-shadow-idx `k`: the
 /// initializers outside the shadow's scope (all of a `let`'s, a `let*`'s up to its shadowing binding) are scanned
 /// against `fname` with the rest of the stack, while the body and the later `let*` initializers are scanned first
-/// with a name no symbol matches, keeping the node, self-call and user-call budgets exact.
+/// with a nil name (matching no symbol, not even `||`), keeping the node, self-call and user-call budgets exact.
 pub fn xa_o2_inline_ast_shadow(seq: Val, args: Val, rem: Val, fname: Val, funs: Val, nn: Val, selfcnt: Val, ucnt: Val) -> Val {
     let bnds = head(args);
     let sp = if al_truthy(&(seq)) {
@@ -270,7 +271,7 @@ pub fn xa_o2_inline_ast_shadow(seq: Val, args: Val, rem: Val, fname: Val, funs: 
     } else {
         cons(bnds, None)
     };
-    let r = xa_o2_inline_ast_loop(xa_push_mc_rhss(tail(sp), tail(args)), "", funs, nn, selfcnt, ucnt);
+    let r = xa_o2_inline_ast_loop(xa_push_mc_rhss(tail(sp), tail(args)), None, funs, nn, selfcnt, ucnt);
     if r.is_none() {
         None
     } else {
