@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 107 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -16,6 +16,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Chase the `h.refine`/`h.check` substitution map up to 64 hops to find the underlying SSA value name.
@@ -4485,6 +4486,81 @@ fn xa_air_h2l_vs_action(dsts: Val, vs: Val) -> Val {
         }
     } else {
         None
+    }
+}
+
+/// True when operand list `args` references SSA variable `vn`.
+// local
+fn xa_air_h2l_args_has_var_p(args: Val, vn: Val) -> Val {
+    if args.is_none() {
+        None
+    } else if (al_eq(xa_air_v_op_tag(head(args)), sym("var")) && (xa_air_v_op_arg1(head(args)) == vn)) {
+        true
+    } else {
+        xa_air_h2l_args_has_var_p(tail(args), vn)
+    }
+}
+
+/// True when `insts[j..lim)` reaches an `h.fx.*` instruction consuming `dst` after only pure non-trapping `h.const`/`copy` ops.
+// local
+fn xa_air_h2l_fx_next_p(insts: Val, j: Val, lim: Val, dst: Val) -> Val {
+    if (j >= lim) {
+        None
+    } else {
+        let ni = al_vec_ref(insts, j);
+        let nop = xa_air_inst_op(ni).to_string();
+        if ((nop == "h.const") || (nop == "h.copy") || (nop == "l.copy")) {
+            xa_air_h2l_fx_next_p(insts, al_wrap((j + 1)), lim, dst)
+        } else if (al_truthy(&(string_eq_at(nop, 0, "h.fx."))) &&
+            ((!xa_air_h2l_fx_bin_l_op(nop).is_none()) ||
+                (!xa_air_h2l_fx_cmp_l_op(nop).is_none()) ||
+                (nop == "h.fx.mul") ||
+                (nop == "h.fx.shl") ||
+                (nop == "h.fx.shr") ||
+                (nop == "h.fx.div") ||
+                (nop == "h.fx.mod")) &&
+            al_truthy(&(xa_air_h2l_args_has_var_p(xa_air_inst_args(ni), dst)))) {
+            true
+        } else {
+            None
+        }
+    }
+}
+
+/// Tag an `rt_b_i64_vec_ref` call with transient `fxuse` when its result is immediately consumed by `h.fx.*`
+/// (after only pure constants/copies) and the receiver may be an `i64-vec`, so out-of-range lanes trap `int` directly.
+pub fn xa_air_h2l_maybe_fxuse_inst(ins: Val, insts: Val, i: Val, n: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
+    let op = xa_air_inst_op(ins).to_string();
+    let dsts = xa_air_inst_dsts(ins);
+    let args = xa_air_inst_args(ins);
+    if ((op == "call.rt") &&
+        pairp(dsts) &&
+        tail(dsts).is_none() &&
+        (!(nth(0, head(dsts))).is_none()) &&
+        (xa_list_len(args) == 3) &&
+        al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) &&
+        ((xa_air_v_op_arg1(nth(0, args))).to_string() == "rt_b_i64_vec_ref") &&
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+        (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
+        (xa_air_v_op_type(nth(2, args), valtbl) == "val") &&
+        al_truthy(&(xa_air_h2l_op_may_be_kind_p(
+            xa_air_h2l_subst_op(nth(1, args), xa_air_h2l_st_subst(st)),
+            xa_air_h2l_st_kmap(st),
+            valtbl,
+            blocks,
+            "i64-vec"
+        ))) &&
+        al_truthy(&(xa_air_h2l_fx_next_p(insts, al_wrap((i + 1)), (if (al_wrap((i + 6)) < n) { al_wrap((i + 6)) } else { n }), nth(0, head(dsts)))))) {
+        xa_air_mk_inst(
+            dsts,
+            xa_air_inst_op(ins),
+            args,
+            xa_air_inst_facts(ins),
+            xa_air_inst_src(ins),
+            cons(vec!["fxuse", true], xa_air_inst_attrs(ins))
+        )
+    } else {
+        ins
     }
 }
 

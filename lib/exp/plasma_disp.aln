@@ -16,13 +16,19 @@
     (if (and (fin x) (fin y)) (r/Ok (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 x) 1 y))
       (r/Err "plasma: complex result outside binary64 range")))
 
-  ;; Divide using a normalized denominator, avoiding overflow or underflow in its squared norm.
+  ;; Divide using a normalized denominator, avoiding overflow or underflow in its squared norm: binds the
+  ;; quotient (x + iy) / (a + ib) as re, im around body. Each lane selects between the two branches' own
+  ;; expressions, so body is expanded once and no result is boxed.
+  (defmacro with-cdiv (re im x y a b body)
+    `(let* ((sw# (f64< (ab ,a) (ab ,b))) (r0# (if sw# (f64/ ,a ,b) (f64/ ,b ,a)))
+            (u# (if sw# (f64/ ,x ,b) (f64/ ,x ,a))) (v# (if sw# (f64/ ,y ,b) (f64/ ,y ,a))) (s# (f64+ 1.0 (f64* r0# r0#)))
+            (,re (if sw# (f64/ (f64+ (f64* u# r0#) v#) s#) (f64/ (f64+ u# (f64* v# r0#)) s#)))
+            (,im (if sw# (f64/ (f64- (f64* v# r0#) u#) s#) (f64/ (f64- v# (f64* u# r0#)) s#))))
+       ,body))
+
+  ;; Complex division of `with-cdiv` with both parts returned.
   (def- cdiv ((x f64) (y f64) (a f64) (b f64)) -> (values f64 f64)
-    (if (f64< (ab a) (ab b))
-      (let* ((r0 (f64/ a b)) (u (f64/ x b)) (v (f64/ y b)) (s (f64+ 1.0 (f64* r0 r0))))
-        (values (f64/ (f64+ (f64* u r0) v) s) (f64/ (f64- (f64* v r0) u) s)))
-      (let* ((r0 (f64/ b a)) (u (f64/ x a)) (v (f64/ y a)) (s (f64+ 1.0 (f64* r0 r0))))
-        (values (f64/ (f64+ u (f64* v r0)) s) (f64/ (f64- v (f64* u r0)) s)))))
+    (with-cdiv re im x y a b (values re im)))
 
   ;; Expand a short complex Horner block to keep accumulator lanes in float registers.
   (defmacro horner-block (u v ar ai &rest cs)
@@ -38,42 +44,46 @@
   ;; Weideman (SIAM J. Numer. Anal. 31, 1994, Algorithm 1), N=48, divided into four register-local blocks.
   ;; t=L*tan(k*pi/(4*N)), k=-2*N+1..2*N-1; coefficients are FFT[1:N+1] of
   ;; fftshift([0, exp(-t*t)*(L*L+t*t)])/(4*N), reversed for descending Horner order.
-  (def- horner ((u f64) (v f64)) -> (values f64 f64)
-    (let ((p 0.0) (q 0.0))
-      (bind (p q) (horner-block u v p q
-        -3.700743415417188e-17 3.908097080905041e-17 8.913045359641251e-17
-        4.336469876763116e-17 2.10357809007448e-17 7.068313479639792e-20
-        3.859105048166247e-16 7.253797548522926e-16 -1.8792328220691556e-15
-        -5.239158595095343e-15 9.527536360754516e-15 4.2342555584235587e-14
-      )
-        (bind (p q) (horner-block u v p q
-          -3.1933415962846563e-14 -3.227757310972546e-13 -9.65501738984251e-14
-          2.2154187772000165e-12 3.4253340904418414e-12 -1.1935451266839411e-11
-          -4.386586767527037e-11 2.162200234796574e-11 3.8794220773032034e-10
-          5.775289855479109e-10 -2.015659927316155e-09 -9.596254713078844e-09
-        )
-          (bind (p q) (horner-block u v p q
-            -6.3868099289015055e-09 6.927000636026076e-08 2.654949200687094e-07
-            1.949433746724146e-07 -1.9445657790098968e-06 -9.475638240450828e-06
-            -1.905446161911202e-05 1.7506316371117585e-05 0.0003078691364088904
-            0.0014864991251956183 0.005125813548225686 0.014546837792237402
-          )
-            (horner-block u v p q
-              0.03586136998337668 0.07895589553470005 0.1578633044338047
-              0.2897998907960481 0.49225702391399057 0.7780624191484228
-              1.149220464539778 1.5913084691178003 2.0707599716742915
-              2.5370484874446904 2.9304498956237564 3.194064589395071
-            ))))))
+  ;; Binds the series value p + iq at u + iv around body.
+  (defmacro with-horner (p q u v body)
+    `(let ((p 0.0) (q 0.0))
+       (bind (p q) (horner-block ,u ,v p q
+         -3.700743415417188e-17 3.908097080905041e-17 8.913045359641251e-17
+         4.336469876763116e-17 2.10357809007448e-17 7.068313479639792e-20
+         3.859105048166247e-16 7.253797548522926e-16 -1.8792328220691556e-15
+         -5.239158595095343e-15 9.527536360754516e-15 4.2342555584235587e-14)
+         (bind (p q) (horner-block ,u ,v p q
+           -3.1933415962846563e-14 -3.227757310972546e-13 -9.65501738984251e-14
+           2.2154187772000165e-12 3.4253340904418414e-12 -1.1935451266839411e-11
+           -4.386586767527037e-11 2.162200234796574e-11 3.8794220773032034e-10
+           5.775289855479109e-10 -2.015659927316155e-09 -9.596254713078844e-09)
+           (bind (p q) (horner-block ,u ,v p q
+             -6.3868099289015055e-09 6.927000636026076e-08 2.654949200687094e-07
+             1.949433746724146e-07 -1.9445657790098968e-06 -9.475638240450828e-06
+             -1.905446161911202e-05 1.7506316371117585e-05 0.0003078691364088904
+             0.0014864991251956183 0.005125813548225686 0.014546837792237402)
+             (bind (,p ,q) (horner-block ,u ,v p q
+               0.03586136998337668 0.07895589553470005 0.1578633044338047
+               0.2897998907960481 0.49225702391399057 0.7780624191484228
+               1.149220464539778 1.5913084691178003 2.0707599716742915
+               2.5370484874446904 2.9304498956237564 3.194064589395071)
+               ,body))))))
 
-  ;; Run the rational kernel only in the upper half-plane, where its disk coordinate is bounded.
+  ;; Run the rational kernel only in the upper half-plane, where its disk coordinate is bounded: binds
+  ;; Z(x + iy) for y >= 0 as re, im around body.
+  (defmacro with-z-upper (re im x y body)
+    `(let ((dr# (f64+ 5.825901260487881 ,y)) (di# (f64- 0.0 ,x)))
+       (with-cdiv a# b# 1.0 0.0 dr# di#
+         (let* ((u# (f64- (f64* 11.651802520975762 a#) 1.0)) (v# (f64* 11.651802520975762 b#)))
+           (with-horner p# q# u# v#
+             (let* ((s# (f64- (f64* a# a#) (f64* b# b#))) (t0# (f64* 2.0 (f64* a# b#)))
+                    (wr# (f64- (f64* p# s#) (f64* q# t0#))) (wi# (f64+ (f64* p# t0#) (f64* q# s#)))
+                    (,re (f64- (f64- 0.0 b#) (f64* 3.544907701811032 wi#))) (,im (f64+ a# (f64* 3.544907701811032 wr#))))
+               ,body))))))
+
+  ;; Upper half-plane value of `with-z-upper` with both parts returned.
   (def- z-upper ((x f64) (y f64)) -> (values f64 f64)
-    (bind (a b) (cdiv 1.0 0.0 (f64+ 5.825901260487881 y) (f64- 0.0 x))
-      (let* ((u (f64- (f64* 11.651802520975762 a) 1.0)) (v (f64* 11.651802520975762 b)))
-        (bind (p q) (horner u v)
-          (let* ((s (f64- (f64* a a) (f64* b b))) (t0 (f64* 2.0 (f64* a b)))
-                 (wr (f64- (f64* p s) (f64* q t0))) (wi (f64+ (f64* p t0) (f64* q s))))
-            (values (f64- (f64- 0.0 b) (f64* 3.544907701811032 wi))
-              (f64+ a (f64* 3.544907701811032 wr))))))))
+    (with-z-upper re im x y (values re im)))
 
   ;; Factor y^2 - x^2 without forming either square or subtracting two overflowing numbers.
   (def- resonance-exponent ((x f64) (y f64)) -> f64
@@ -123,10 +133,48 @@
           ((f64< y 0.0) (bind (u v) (resonance x y 3.544907701811032) (values (f64+ a u) (f64- v b))))
           (t (values a b))))))
 
+  ;; Bind the reflection term of `resonance` (factor * i * exp(y^2 - x^2 - 2ixy)) as re, im around body; each
+  ;; branch of `resonance-k` expands body with its own values, so none is boxed.
+  (defmacro with-resonance (re im x y factor body)
+    `(let ((ex# (resonance-exponent ,x ,y)))
+       (cond
+         ((f64< ex# -746.0) (let ((,re 0.0) (,im 0.0)) ,body))
+         ((f64> ex# 710.0) (let* ((bad# (f64/ 0.0 0.0)) (,re bad#) (,im bad#)) ,body))
+         (t (let* ((angle# (f64* -2.0 (f64* ,x ,y)))
+                   (amp# (cond
+                           ((f64< ex# -700.0) (f64* (f64* ,factor 9.92959039626498e-153) (math/exp (f64+ ex# 350.0))))
+                           ((f64< ex# 700.0) (f64* ,factor (math/exp ex#)))
+                           (t (f64* (f64* ,factor (math/exp 350.0)) (math/exp (f64- ex# 350.0))))))
+                   (,re (f64* amp# (f64- 0.0 (math/sin angle#)))) (,im (f64* amp# (math/cos angle#))))
+              ,body)))))
+
+  ;; The Taylor recurrence of `vertical`, finishing with `complex-result` instead of returning both parts.
+  (def- vertical-k ((n i64) (x f64) (y f64) (pr f64) (pi f64) (tr f64) (ti f64) (sr f64) (si f64)) -> (r/Result f64-vec str)
+    (if (fx= n 11) (complex-result sr si)
+      (let* ((scale (f64/ (f64* 2.0 y) (f64 (fx+ n 1))))
+             (ar (f64* scale (f64+ (f64* x ti) (f64* y pr))))
+             (ai (f64* scale (f64- (f64* y pi) (f64* x tr)))))
+        (vertical-k (fx+ n 1) x y tr ti ar ai (f64+ sr ar) (f64+ si ai)))))
+
+  ;; `z-vertical` for `plasma-z-func`, finishing with `complex-result`.
+  (def- z-vertical-k ((x f64) (y f64)) -> (r/Result f64-vec str)
+    (with-z-upper a b0 x 0.0
+      (let* ((b (f64* 1.772453850905516 (math/exp (f64* (f64- 0.0 x) x))))
+             (tr (f64* (f64* 2.0 y) (f64* x b))) (ti (f64* (f64* -2.0 y) (f64+ 1.0 (f64* x a)))))
+        (vertical-k 1 x y a b tr ti (f64+ a tr) (f64+ b ti)))))
+
+  ;; `z-k` for `plasma-z-func`: every branch hands its value straight to `complex-result`.
+  (def- z-func-k ((x f64) (y f64)) -> (r/Result f64-vec str)
+    (if (and (f64< (ab x) 8.0) (f64< (ab y) 0.00390625)) (z-vertical-k x y)
+      (let ((ay (ab y)))
+        (with-z-upper a b x ay
+          (cond ((f64= y 0.0) (complex-result a (f64* 1.772453850905516 (math/exp (f64* (f64- 0.0 x) x)))))
+                ((f64< y 0.0) (with-resonance u v x y 3.544907701811032 (complex-result (f64+ a u) (f64- v b))))
+                (t (complex-result a b)))))))
+
   ;; Evaluate the analytic continuation of the Maxwellian dispersion function.
   (def plasma-z-func ((x f64) (y f64)) -> (r/Result f64-vec str)
-    (if (and (fin x) (fin y)) (bind (a b) (z-k x y) (complex-result a b))
-      (r/Err "plasma: nonfinite zeta")))
+    (if (and (fin x) (fin y)) (z-func-k x y) (r/Err "plasma: nonfinite zeta")))
 
   ;; Accumulate 1+z Z and its derivative via the differential identity where cancellation is mild.
   (def- susceptibility-ode ((x f64) (y f64)) -> (values f64 f64 f64 f64)
