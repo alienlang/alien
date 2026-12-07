@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1514,6 +1514,28 @@ func xaBeWasmShift(ins any, kind any, fx any, mc any, acc any) any {
 	return alCons(xaBeWasmSet(xaAirVDstName(d), 126, fx, xaBeWasmWrap(dt, alCons(opc, alHead(r1)))), alTail(r1))
 }
 
+// Detect signed overflow by shifting the wrapped product back, avoiding division for positive powers of two.
+func xaBeWasmMulPow2Ovf(ins any, k any, fx any, mc any, acc any) any {
+	r := xaBeWasmOp(alHead(xaAirInstArgs(ins)), 126, nil, fx, mc, acc)
+	ds := xaAirInstDsts(ins)
+	x := alGet(fx, "ta")
+	p := alGet(fx, "tc")
+	a := xaBeWasmAsm(alHead(r), ltee(x), i64(k), op(134), ltee(p), i64(k), op(135), lget(x), op(82))
+	a1 := func() any { if (alTail(ds) == nil) { return xaObjWasmDrop(a) }; return xaBeWasmSet(xaAirVDstName(nth(1, ds)), 127, fx, a) }()
+	return alCons(xaBeWasmSet(xaAirVDstName(alHead(ds)), 126, fx, xaObjWasmLocalGet(p, a1)), alTail(r))
+}
+
+// Avoid the generic multiply/divide overflow check for hot fixnum boxing and other constant shifts.
+func xaBeWasmMulOvf(ins any, fx any, mc any, acc any) any {
+	b := nth(1, xaAirInstArgs(ins))
+	k := func() any { if alEq(xaAirVOpTag(b), alSym("imm-i")) { return xaAirOptU64Pow2Exp(xaAirVOpArg1(b)) }; return -1 }()
+	if ((k > 0) && (k < 63)) {
+		return xaBeWasmMulPow2Ovf(ins, k, fx, mc, acc)
+	} else {
+		return xaBeWasmOvf(ins, "mul", fx, mc, acc)
+	}
+}
+
 // Lower overflow-checked and carry ops producing (result, flag).
 func xaBeWasmOvf(ins any, kind any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
@@ -2669,7 +2691,7 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		"l.sar"(xaBeWasmShift(ins, "sar", fx, mc, acc)),
 		"l.add.ovf"(xaBeWasmOvf(ins, "add", fx, mc, acc)),
 		"l.sub.ovf"(xaBeWasmOvf(ins, "sub", fx, mc, acc)),
-		"l.mul.ovf"(xaBeWasmOvf(ins, "mul", fx, mc, acc)),
+		"l.mul.ovf"(xaBeWasmMulOvf(ins, fx, mc, acc)),
 		"l.add.c"(xaBeWasmOvf(ins, "addc", fx, mc, acc)),
 		"l.sub.c"(xaBeWasmOvf(ins, "subc", fx, mc, acc)),
 		"l.sdiv"(xaBeWasmDivrem(ins, "sdiv", fx, mc, acc)),

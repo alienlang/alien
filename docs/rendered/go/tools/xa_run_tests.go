@@ -3575,7 +3575,7 @@ func xrtCompressionJobs(cfg any) any {
 	}
 }
 
-// Adds the P10-MT1 and P11-MT1 multi-target ML suites (Android ELF, Apple Mach-O, WebAssembly, 15-kernel Vulkan).
+// Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks.
 func xrtMtMlJobs(cfg any) any {
 	repo := alGet(cfg, "repo")
 	wd := func() any { if alTruthy(alGet(cfg, "need-cd")) { return repo }; return nil }()

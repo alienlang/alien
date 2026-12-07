@@ -2008,22 +2008,20 @@
          (wd (if (get cfg "need-cd") repo nil))
          (env (list (cons "PATH" (get cfg "script-path")))))
     (list
-      (xrt-cmd-job "exp-zstd-test" ""
-        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "zstd")) env wd nil)
+      (xrt-cmd-job "exp-zstd-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "zstd")) env wd nil)
       (xrt-cmd-job "exp-lz4-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "lz4")) env wd nil))))
 
-;; Adds the P10-MT1 and P11-MT1 multi-target ML suites (Android ELF, Apple Mach-O, WebAssembly, 15-kernel Vulkan).
+;; Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks.
 (def xrt-mt-ml-jobs (cfg)
   (let* ((repo (get cfg "repo"))
          (wd (if (get cfg "need-cd") repo nil))
          (env (list (cons "PATH" (get cfg "script-path")))))
     (list
-      (xrt-cmd-job "p10-mt-apple-android-ml" ""
-        (xrt-aln-script repo "tests/multi_target/p10_mt_apple_android_ml_test.aln" nil) env wd 300)
-      (xrt-cmd-job "p11-mt-gpu-fp16-wasm" ""
-        (xrt-aln-script repo "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln" nil) env wd 300)
+      (xrt-cmd-job "p10-mt-apple-android-ml" "" (xrt-aln-script repo "tests/multi_target/p10_mt_apple_android_ml_test.aln" nil) env wd 300)
+      (xrt-cmd-job "p11-mt-gpu-fp16-wasm" "" (xrt-aln-script repo "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln" nil) env wd 300)
       (xrt-cmd-job "p12-wasm32-opt-w2" "" (xrt-aln-script repo "tests/multi_target/p12_wasm32_opt_w2_test.aln" nil) env wd 120))))
+
 ;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 (def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)
   (list
