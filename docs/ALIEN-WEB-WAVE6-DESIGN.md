@@ -123,7 +123,7 @@ Opt-In Unified Mode (exp.mvc.app_unified / mvc-serve-unified):
 
 **Exact constants & pure validation rules:**
 - `MVC-DEFAULT-DRAIN-GRACE-MS = 15000`, `MVC-MAX-DRAIN-GRACE-MS = 300000` (`0 <= drain-grace-ms <= 300000`), `MVC-TEARDOWN-BUDGET-MS = 28000` (`T_teardown <= 28.0 s` across every enumerated Phase B component under one shared monotonic `shutdown-dl`).
-- **Nonce slot, block-ownership & counter invariants** (formalized in planned Lean W6-M7):
+- **Nonce slot, block-ownership & counter invariants** (formalized in Lean W6-M7):
   - `MVC-H1-MAX-NONCE-SLOT = 15999` (`acceptor + 16 * k` with `0 <= acceptor <= 15`, `0 <= k <= 999`; `15 + 16 * 999 = 15999`).
   - `MVC-UNIFIED-NONCE-SLOT = 65534` (dedicated to `app_unified.aln` H1/H2/H3 requests).
   - `MVC-DIRECT-NONCE-SLOT = 65535` (dedicated to direct `mvc-dispatch`).
@@ -325,7 +325,7 @@ Eliminating the double `drain-begin-and-wait` call establishes ONE lifecycle own
 | 13 | `mvc_job_dlq_total` | `counter` | `queue` (`<= 33`) | **33** | Hooked / caller-emitted from `exp.mvc.job` worker |
 | 14 | `mvc_stream_active_subscribers` | `gauge` | *(none; unwrapped `stream/stream-broker-info` -> `streaminfo-total-subs`)* | **1** | Refreshed asynchronously by single background stats poller (when enabled) |
 | 15 | `mvc_stream_events_total` | `counter` | `kind` ∈ `{publish, resync, revoke}` | **3** | Hooked / caller-emitted from stream publisher/revoke bridge |
-| | **Global upper bound (15 families)** | | | **`<= 2,311` series** | **Planned Lean W6-M3 obligation** |
+| | **Global upper bound (15 families)** | | | **`<= 2,311` series** | **Proven in Lean W6-M3** |
 
 ### 3.3 Data Structures, Bounded Ingestion, Non-Blocking Scrape & W3C Trace Contract
 
@@ -689,11 +689,11 @@ Removing the user-supplied `upgrade-fn` closure preserves the cryptographic trus
 | **Webhook Forgery, Replay & SSRF** | Tampered body, cross-endpoint replay, retry-horizon replay, IPv6 bracket bypass, obfuscated IP, >16 DNS answers, mapped-IPv4 CIDR bypass, cross-origin redirect leak | One stable signed `X-Alien-Webhook-Id` across retries/DLQ replays (`id.t.payload` + authz metadata) + retry-horizon dedup/idempotency contract + `previous-expires-unix` + eager `fxor` `ct-eq` + duplicate-header reject; 5-stage SSRF with bracket strip, obfuscated-host reject, >16 DNS reject, dual raw+unwrapped `extra-blocked-cidrs`, IP-pinned connect, `load-ca-or-system`, default `max-redirects = 0` (optional same-origin `307`/`308` only); `2xx` accepted even on snippet failure | Any non-global IP, weak secret, expired key/timestamp, or bad redirect fails closed; zero second DNS lookup; zero retry of accepted `2xx` |
 | **Crypto Boundary Violation** | Hand-rolled hash/MAC/TLS or `insecure-skip-verify` bypass | Only public `exp.crypto`/`exp.webauth`/`acr_tls` exports (including `acr-tls-load-system-ca`); static ban on `acr-tls-connect-insecure` / `'insecure-skip-verify`; crypto-owner sign-off on SigV4 & webhook MAC | Verified by Phase 0 static import & grep gate |
 
-### 6.2 Planned Lean 4 Formal Verification Obligations (`bench/verify/web/AlienWebWave6Safety.lean`)
+### 6.2 Lean 4 Formal Verification Obligations (`bench/verify/web/AlienWebWave6Safety.lean`)
 
-> **Pre-Implementation Status Note**: All obligations below are **Planned Proof Obligations** (NOT yet proven!). During Phase W6.4, `bench/verify/web/AlienWebWave6Safety.lean` will be implemented in dependency-free Lean 4.36.0 (`Init` core only, `0 sorry`, `0 admit`, `0 custom axioms`), **wired into `bench/verify/run_verify.aln` and `make verify`** with a fail-closed kernel & axiom audit, and paired with implementation-linked conformance vector tests validating that the Alien runtime matches the Lean models.
+> **Status**: All seven models below are mechanized in [`bench/verify/web/AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean) (Lean 4.36.0, `Init` core only, `0 sorry`, `0 admit`, `0 custom axioms`, an in-file `#print axioms` audit of every public theorem) and verified by `make verify-wave6` (part of `make verify`) through `./bench/verify/run_verify.aln --verify-acr-file`, which also fails closed when any headline obligation listed in its Wave 6 manifest is missing. They are abstract executable models of the pure decision cores, not extracted Alien code; the implementation-linked conformance vector tests that tie the Alien runtime to these models land with the Wave 6 runtime modules.
 
-| # | Planned Lean 4 Model | Planned Theorem Obligations & Explicit Model Assumptions | Corresponding Runtime Module(s) |
+| # | Lean 4 Model | Theorem Obligations & Explicit Model Assumptions | Corresponding Runtime Module(s) |
 |---|---|---|---|
 | **W6-M1** | `SsrfIpClassifierSoundness` | 1. Blocks `127.0.0.0/8`, `::1`, RFC1918, ULA, link-local, `169.254.169.254`, `100.64.0.0/10`, `0.0.0.0/8` (`this-network`), `::`, multicast, broadcast, `64:ff9b::/96` (`nat64`), `2002::/16` (`6to4`), `2001:0::/32` (`teredo`), `fec0::/10` (`site-local`).<br>2. `ssrf_ipv4_mapped_equiv` AND `extra_blocked_cidrs_mapped_equiv`: mapped IPv4 inherits both base IPv4 class AND `extraBlockedCidrs` blocks.<br>3. `ssrf_all_or_fail_sound` (over non-empty `<= 16` answer list; `> 16` rejected).<br>4. State-machine refinement linking validated DNS set to pinned dial IP (paired with runtime DNS-rebinding integration test; assumes OS TCP stack connects to the passed IP literal). | `lib/exp/web/webhook_core.aln`, `lib/exp/web/webhook.aln`, `lib/exp/cidr.aln` |
 | **W6-M2** | `WebhookDualKeyReplaySoundness` | 1. `verify_implies_fresh_id_and_mac` over `id.t.payload` (with stable `X-Alien-Webhook-Id` across retries/replays) with `now > 0`, `tsInWindow`, and active or unexpired `previous` (`now <= previous_expires_unix`).<br>2. `expired_always_rejected`, `future_skew_always_rejected`, `rotation_continuity`, and `retirement_after_expiry_soundness`.<br>*Boundary assumption*: proves freshness and MAC authenticity; replay prevention across both the freshness window and the retry/DLQ replay horizon relies on receiver-side durable atomic deduplication/idempotency on `(subscription-scope, X-Alien-Webhook-Id)`. | `lib/exp/web/webhook_core.aln` |

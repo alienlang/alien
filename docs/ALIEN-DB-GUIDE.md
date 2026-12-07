@@ -17,7 +17,9 @@
 - **Browser, edge and mobile embedding** (`exp.db.embed_wasm`: a pure `--caps none` `wasm32` / ARM64 AQL library with `DbSnap`, B+Tree, `ColSegment`, HNSW, BM25 and reactive views).
 - **SQL rendering for external databases and exports** (`exp.db.sql_render` emits parameterized PostgreSQL / SQLite DDL and queries from AlienDB schemas and AQL plans; it never executes SQL).
 
-AlienDB executes **AlienQL (AQL)** only: the native typed path (`deftable` / `defquery-*` / `deftxn`, `exp.db.store`, the composable `exp.db.aql` engine with `exp.db.cidx` composite indexes, the distributed `exp.db.acr_dist_aql` cluster, the `ALNR` v1 RPC server, and the pager, `pager_schema`, vector, FTS, JSONB and graph APIs). There is no SQL execution engine and no PostgreSQL wire protocol; SQL text exists only as rendered output (see [section 8](#8-alienql-aql-query-engine-distributed-aql--sql-rendering)).
+AlienDB executes **AlienQL (AQL)** only: the native typed path (`deftable` / `defquery-*` / `deftxn`, `exp.db.store`, the composable `exp.db.aql` engine with `exp.db.cidx` composite indexes, the distributed `exp.db.acr_dist_aql` cluster, the `ALNR` v1 RPC server, and the pager, `pager_schema`, vector, FTS, JSONB and graph APIs).
+
+There is no SQL execution engine and no PostgreSQL wire protocol; SQL text exists only as rendered output (see [section 8](#8-alienql-aql-query-engine-distributed-aql--sql-rendering)).
 
 For full architectural rationale, binary format layouts, and formal proof tables, see the [AlienDB Design Specification](ALIEN-DB-DESIGN.md).
 
@@ -88,51 +90,102 @@ build/alien-run --lib-dir lib tests/db/w10_wasm32_test.aln   # needs node and/or
 
 ## 2. Module Map
 
-All AlienDB library code lives under `lib/exp/db/` as **40 opt-in modules (32,232 LOC, every file `<= 1,999` LOC against the 2,000 LOC cap)**, split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells. All 40 build under `--strict-types -O2` (**40/40 PASS**); the 3 C-ABI / wasm `--lib` modules (`embed_c`, `embed_reactive`, `embed_wasm`) build as stock `--strict-types -O2 --lib` objects and as `--acr -O2 --lib` objects (the CLI refuses `--acr` together with `--strict-types` for ACR objects):
+All AlienDB library code lives under `lib/exp/db/` as **40 opt-in modules (32,232 LOC, every file `<= 1,999` LOC against the 2,000 LOC cap)**, split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
-| Module | Purity / Effects | Responsibility |
-|---|---|---|
-| `lib/exp/db/types.aln` | Pure (`--caps none`) | `DbErr`, `DbVal`, `ColDef`, `TableSchema`, 61-bit checked math (`db-i64-*`), RFC 3629 UTF-8/NUL validation, fail-closed LE binary codecs, L1 Slicing-by-4 Castagnoli CRC32C (`crc32c-*`). |
-| `lib/exp/db/btree.aln` | Pure (`--caps none`) | Persistent packed cache-line B+Tree (`IntOrdTree`, fanout 16..32, O(1) `iord-size`, zero-`reverse` `iord-top-desc`, `iord-range-desc`) and generic AVL `OrdTree`. |
-| `lib/exp/db/store.aln` | Pure (`--caps none`) | Authoritative `DbSnap` root, hash & ordered secondary indexes with HOT skip-unchanged updates, snapshot-keyed SIMD `ColSegment` (`i64-vec`), strictly serializable `db-exec-txn`, and 4-precondition First-Committer-Wins SI (`db-begin-si`, `db-commit-si`, `db-prune-expired`). |
-| `lib/exp/db/wal.aln` | Pure (`--caps none`) | 64B `ADBM v1` manifest, `ADBC v1` checkpoint, 36B `ADBW v1` WAL header, 32B header-CRC32C `ADBF` frames (both `WAL-F-SINGLE-OP` compact atomic frames and multi-op `BEGIN`/`OP`/`COMMIT` frames), strict replay FSM (`wal-replay`), offline prefix recovery (`wal-salvage`). |
-| `lib/exp/db/chaos_disk.aln` | Pure (`--caps none`) | Deterministic crash/power-loss/torn-append/bit-flip/EIO disk simulator (`ChaosDisk`) for reproducible recovery testing. |
-| `lib/exp/db/dsl.aln` | Pure (`--caps none`) | Hygienic compile-time schema & query macros: `deftable`, `deftxn`, `defquery-pk`, `defquery-sum-ge`. |
-| `lib/exp/db/sql_render.aln` | Pure (`--caps none`) | SQL rendering only: relational query optimizer (`opt-query-plan`), SQLi-immune identifier quoting (`sql-quote-ident`), parameterized PostgreSQL (`$1`) and SQLite (`?1`) DDL/query/EXPLAIN renderers for external databases and exports (AlienDB never executes SQL). |
-| `lib/exp/db/cidx.aln` | Pure (`--caps none`) | Multi-column composite B+Tree index (`Cidx`): order-preserving, NUL-free `(v1, ..., vn, pk)` key encoding (exact IEEE-754 `f64` order, `-0.0 == +0.0`, `NaN` last), `cidx-seek` / `cidx-prefix-scan` / `cidx-range-scan`, `UNIQUE`, and `TxnOp` maintenance. |
-| `lib/exp/db/aql.aln` | Pure (`--caps none`) | AlienQL (AQL) engine over `DbSnap`: PK / secondary / composite access, typed three-valued predicates, project / order / limit / distinct / top-k, overflow-checked aggregates and `GROUP BY`, window functions, hash and sort-merge joins (`INNER` / `LEFT`), data-defined plans and materialized views, and vector / FTS / RRF / JSONB / graph helpers. |
-| `lib/exp/db/acr_dist_aql.aln` | `!actors !io` | Distributed AQL cluster: range-partitioned shard actors, one-hop point reads / writes, range scatter-gather, aggregate pushdown, exact vector and global BM25 top-k, co-located and broadcast joins, Cahill cross-shard SSI over pinned snapshots, online split / merge and telemetry-driven rebalance. |
-| `lib/exp/db/graph.aln` | Pure (`--caps none`) | Unified AlienGraph entity-link store: `GraphObj`, `GraphEdge`, dual `by-id2` HAMT + packed B+Tree `by-time` indexes, O(1) `edge_count`, bidirectional inverses, versioned tombstones, refill-fence predicate, 2-hop neighbor traversal, and AlienGraph SQL rendering. |
-| `lib/exp/db/storage.aln` | `!fs !fs-ro !try` | Tier 0 (`DurableMemory`), Tier 1 (`DurableWalBuffered`, persistent open WAL fd), and Tier 2 (`DurableTier2Sync`, persistent `<dir>/LOCK` `flock`, `fdatasync`, `fd-fsync-dir`, `disk-db-exec-batch-checked` group commit, writer fencing via `DiskTxnOut`). |
-| `lib/exp/db/acr_shard.aln` | `!actors !fs !fs-ro !try` | Shared-nothing `DbShard` and N-shard `DbCluster`, bounded CDC with `DbChangeGap`, `DedupState` idempotency FSM, in-process 3-node `RaftDbShard`, and LWW CRDT merge helpers. |
-| `lib/exp/db/acr_raft_tcp.aln` | `!actors !net !fs !fs-ro !try` | Real multi-process loopback TCP Raft database cluster over `acr_net` + Tier 2 `DiskDb`, content-CRC32C snapshots, ReadIndex linearizable reads, and `raft-tcp-node-main` CLI runner. |
-| `lib/exp/db/pitr.aln` | `!fs !fs-ro !io !try` | Online MVCC hot backup (`APIT` v1 atomic `.tmp`+`fdatasync`+`rename`), continuous live `DiskDb` `ADBW` WAL archiving (`APWS`/`APIA` v1, CRC32C-authenticated headers & segments), exact Point-in-Time Recovery (`pitr-restore-to-lsn` / `pitr-restore-to-ts`), and unified tombstone vacuum across HNSW, FTS, and `DiskDb` WAL epochs. |
-| `lib/exp/db/graph_acr.aln` | `!actors` | Distributed 2-tier ACR `GraphLeader` / `GraphFollower` cluster with read-through caching, update-before-ack RYW, version-fenced refills, `GraphFFlushAll`, canonical cross-shard inverse routing, and anti-entropy repair. |
-| `lib/exp/db/embed_c.aln` | Pure (`--caps none`, `--lib`) | Stateless C-ABI `(export-c ...)` library surface cross-compilable to Linux x86-64, macOS/iOS/iOS-Sim arm64, and Android aarch64. |
-| `lib/exp/db/embed_wasm.aln` | Pure (`--caps none`, `--lib`) | AlienQL (AQL) `wasm32` / ARM64 edge library (`alndb-wasm-*` exports): deterministic datasets over `exp.db.store` (`DbSnap`), ordered B+Tree secondary index and `ColSegment` scans, HNSW / flat recall, BM25 and incremental reactive views, with zero SQL parser (`230 KB` gzip `wasm32` vs `360 KB` `sql.js`). |
-| `lib/exp/db/acr_alnr_srv.aln` | `!actors !fs !fs-ro !io !try` | Native typed binary `ALNR` v1 RPC server: persistent loopback TCP sessions, 13-byte `ALDB` frame header with a 1 MiB body cap, one `DiskDb` owner actor that drains its mailbox into WAL group commits (`fdatasync` per group, or OS append before ack plus periodic `fdatasync` in async mode), 11 opcodes (`PING`, `GET`, `PUT`, `DEL`, `RANGE`, AQL `SUM >=`, `TRANSFER`, `BATCH`, `CHECKPOINT`, sync mode, `STATS`), and an `alnr-srv-dispatch` adapter for `acr_mtls` TLS listeners. |
-| `lib/exp/db/pager_schema.aln` | `!fs !fs-ro !try` | Variable-schema larger-than-RAM tables (`i64` / `f64` / `str` / `bool` / `jsonb`, nullable) over `exp.db.pager`: append-only 4 KiB CRC32C record heap, one pager B+Tree for the primary index plus up to 7 disk secondary indexes committed atomically through one WAL, crash-safe step order, and atomic `schema.aps` (10M rows in a 16 MiB pool). |
-| `lib/exp/db/tier25.aln` | `!fs !fs-ro !try !actors` | Tier 2.5 Larger-than-RAM engine: `ACOL` mmap cold columnar segments + zone maps, `ACZ4` LZ4 checkpoints (>5x ratio), `ADLT` incremental deltas, and async ACR background compactor. |
-| `lib/exp/db/tier25_auto.aln` | `!fs !fs-ro !try` | Automatic Tier 2.5 engine (`Tier25Db`): hot->cold `ACOL` spill past threshold, `ACZ4`+`ADLT`+WAL atomic crash recovery, and hot+cold zone-map-pruned `SUM`/`COUNT` range pushdown (`tier25-db-aql-range`). |
-| `lib/exp/db/dw_bridge.aln` | Pure + `!actors` | Zero-ETL AlienDB <-> AlienDW `ColSegment` fast path (72x-83x vs row ingest) and isolated-RPC live concurrent ACR HTAP view (178k tx/s OLTP + 1.1k rollups/s OLAP). |
-| `lib/exp/db/acr_2pc.aln` | `!io !fs !fs-ro !try !actors` | Cross-shard 2PC coordinator/participant over TCP with `fdatasync` CRC32C decision/prepare logs, CAS `expected-ver`, participant log replay, and strict `LogComplete` gating. |
-| `lib/exp/db/acr_raft_2pc.aln` | `!io !fs !fs-ro !try !actors` | HA Raft-group-per-shard Cross-Shard 2PC (3 persistent Raft replicas per shard; shard leader crash mid-2PC commits atomically via leader failover). |
-| `lib/exp/db/vector.aln` | Pure (`--caps none`) | Native SIMD Vector Search (`HnswIndex`, `FlatVecIndex`, `IvfSq8Index`, fused `f32-beam-search`, L2/Cosine/IP, tombstones, hybrid `DbSnap` filter, `AVEC` v1) beating C++ `hnswlib` on both uniform & clustered. |
-| `lib/exp/db/vector_quant.aln` | Pure (`--caps none`) | Compressed ANN quantization (`Bq1Index` 32x smaller 1-bit codes + rerank, `Pq8Index` 8x-16x product quantization, `AVQ1` CRC32C codec). |
-| `lib/exp/db/vector_acr.aln` | `!actors` | Multi-core ACR parallel HNSW search pools, `pmap` shared-index search (beating 8-thread `hnswlib` at 100k x 128-d), and parallel sharded builds. |
-| `lib/exp/db/ssi.aln` | Pure (`--caps none`) | True Serializable Snapshot Isolation (Cahill et al. `SIREAD` key/range/table locks, rw-antidependency pivot abort `40001`, sticky GC conflict flags, 18 Lean 4 SSI proofs). |
-| `lib/exp/db/pager.aln` | `!fs !fs-ro !try` | Larger-than-RAM 4 KiB slotted-page (`APG1`) CLOCK buffer-pool B+Tree with persistent `io_uring`, physiological CRC32C WAL, dual-meta fuzzy checkpoint & `flock`, key-sorted `pager-update-batch` and cascading leaf redistribution (beats RocksDB, LMDB and SQLite3 4/4 on 1M rows in a 16 MiB pool). |
-| `lib/exp/db/fts.aln` | Pure (`--caps none`) | Pure BM25 full-text search (delta-varint `AFTS` v1 codec, AND/OR/phrase/prefix, stemming, stopwords, tombstones) + Hybrid Vector+BM25 RRF beating SQLite FTS5 1.5x-55x. |
-| `lib/exp/db/jsonb.aln` | Pure (`--caps none`) | Compact binary `JSONB` (`AJNB` v1, sorted binary-searchable keys, `->`/`->>`/`#>`/`#>>`/`@>`/`?`/`?\|`/`?&`/`jsonb-set`) + `JsonbGinIndex` (162x vs unindexed SQLite) + `JsonbExprIdx` path-expression index (`317 ns` equality, 2.22x SQLite 3.54.1). |
-| `lib/exp/db/acr_elastic.aln` | `!actors !io !fs !fs-ro !try` | Zero-downtime online Raft shard splitting (`SnapshotCopy -> DualWriteCatchup -> AtomicCutover`), epoch-fenced router, and Raft `ReadIndex` + bounded-staleness follower reads. |
-| `lib/exp/db/acr_cdc_durable.aln` | `!actors !io !fs !fs-ro !try` | Synced WAL-backed resumable CDC streams (`acked-lsn + 1` after consumer crash) and transactional PostgreSQL-style `LISTEN`/`NOTIFY` pub/sub broker. |
-| `lib/exp/db/acr_mtls.aln` | `!actors !io !fs-ro !try` | Authenticated loopback/inter-node TLS 1.3 framed RPC adapter over `lib/acr_tls.aln` with pinned server keys, 32-byte PSK transcript MAC, and exact 4 MiB frame cap. |
-| `lib/exp/db/embed_reactive.aln` | `--lib` C-ABI | Ultra-compact (`214 KiB` arm64 `.o`) zero-dependency reactive query/subscription C-ABI layer (`alndb_react_*`) with dirty-table tracking, exact 128-bit sums, and slot-reusing unsubscribe. |
-| `lib/exp/db/vector_1m.aln` | Pure (`--caps none`) | Wave 9 1M-scale compact quantized vector index (`CompactVecIndex`: `CompactSq8` 128 B/vec, residual `CompactSq2` 32 B/vec, residual `CompactBq1` 16 B/vec) over IVF coarse lists (up to 4,096), L2/Cosine/IP, tombstones, and CRC32C-sealed `AV1M` v1 fail-closed codec. |
-| `lib/exp/db/vector_1m_io.aln` | `!fs !fs-ro !try` | 2-pass streaming `CompactVecIndex` build from raw `.f32` files (512-vector chunks), exact `f32` rerank via `fd-pread-u8` / `fd-mmap-ro`, and atomic `AV1M` save (`.tmp` + `fdatasync` + `rename`) and load. |
-| `lib/exp/db/fts_codec.aln` | Pure (`--caps none`) | `AFTS` v1 wire codec and bytewise token normalization split out of `exp.db.fts` (exports unchanged; non-Boolean tombstones rejected even under a valid CRC). |
-| `lib/exp/db/pager_wb.aln` | Pure + fd helpers | `pager-put-batch` ordering (stable LSD radix sort, last put of a repeated key wins) plus the CRC32C page seal, layout checks, meta page codec and positional I/O helpers of `exp.db.pager`. |
-| `lib/exp/db/dense.aln` | Pure (`--caps none`) | Single-owner in-place dense-key table of fixed-width `i64` rows in one affine `!i64-vec`: borrowing `dense-ref`/`dense-has` read macros, all-or-nothing ordered `dense-set-batch` (last write of a repeated key wins), `dense-from-snap` loading from a committed `exp.db.store` table and `dense-export-rows` back into MVCC. No snapshot history: the owning actor serializes reads and writes. |
+All 40 build under `--strict-types -O2` (**40/40 PASS**). The 3 C-ABI / wasm `--lib` modules (`embed_c`, `embed_reactive`, `embed_wasm`) build as stock `--strict-types -O2 --lib` objects and as `--acr -O2 --lib` objects (the CLI refuses `--acr` together with `--strict-types` for ACR objects):
+
+- **`lib/exp/db/types.aln`** (`Pure (--caps none)`)
+  - `DbErr`, `DbVal`, `ColDef`, `TableSchema`, 61-bit checked math (`db-i64-*`), RFC 3629 UTF-8/NUL validation, fail-closed LE binary codecs, L1 Slicing-by-4 Castagnoli CRC32C (`crc32c-*`).
+- **`lib/exp/db/btree.aln`** (`Pure (--caps none)`)
+  - Persistent packed cache-line B+Tree (`IntOrdTree`, fanout 16..32, O(1) `iord-size`, zero-`reverse` `iord-top-desc`, `iord-range-desc`) and generic AVL `OrdTree`.
+- **`lib/exp/db/store.aln`** (`Pure (--caps none)`)
+  - Authoritative `DbSnap` root, hash & ordered secondary indexes with HOT skip-unchanged updates, snapshot-keyed SIMD `ColSegment` (`i64-vec`).
+  - Strictly serializable `db-exec-txn` and 4-precondition First-Committer-Wins SI (`db-begin-si`, `db-commit-si`, `db-prune-expired`).
+- **`lib/exp/db/wal.aln`** (`Pure (--caps none)`)
+  - 64B `ADBM v1` manifest, `ADBC v1` checkpoint, 36B `ADBW v1` WAL header, 32B header-CRC32C `ADBF` frames (both `WAL-F-SINGLE-OP` compact atomic frames and multi-op `BEGIN`/`OP`/`COMMIT` frames).
+  - Strict replay FSM (`wal-replay`) and offline prefix recovery (`wal-salvage`).
+- **`lib/exp/db/chaos_disk.aln`** (`Pure (--caps none)`)
+  - Deterministic crash/power-loss/torn-append/bit-flip/EIO disk simulator (`ChaosDisk`) for reproducible recovery testing.
+- **`lib/exp/db/dsl.aln`** (`Pure (--caps none)`)
+  - Hygienic compile-time schema & query macros: `deftable`, `deftxn`, `defquery-pk`, `defquery-sum-ge`.
+- **`lib/exp/db/sql_render.aln`** (`Pure (--caps none)`)
+  - SQL rendering only: relational query optimizer (`opt-query-plan`), SQLi-immune identifier quoting (`sql-quote-ident`), parameterized PostgreSQL (`$1`) and SQLite (`?1`) DDL/query/EXPLAIN renderers for external databases and exports (AlienDB never executes SQL).
+- **`lib/exp/db/cidx.aln`** (`Pure (--caps none)`)
+  - Multi-column composite B+Tree index (`Cidx`): order-preserving, NUL-free `(v1, ..., vn, pk)` key encoding (exact IEEE-754 `f64` order, `-0.0 == +0.0`, `NaN` last), `cidx-seek` / `cidx-prefix-scan` / `cidx-range-scan`, `UNIQUE`, and `TxnOp` maintenance.
+- **`lib/exp/db/aql.aln`** (`Pure (--caps none)`)
+  - AlienQL (AQL) engine over `DbSnap`: PK / secondary / composite access, typed three-valued predicates, project / order / limit / distinct / top-k, overflow-checked aggregates and `GROUP BY`, window functions.
+  - Hash and sort-merge joins (`INNER` / `LEFT`), data-defined plans and materialized views, and vector / FTS / RRF / JSONB / graph helpers.
+- **`lib/exp/db/acr_dist_aql.aln`** (`!actors !io`)
+  - Distributed AQL cluster: range-partitioned shard actors, one-hop point reads / writes, range scatter-gather, aggregate pushdown, exact vector and global BM25 top-k, co-located and broadcast joins.
+  - Cahill cross-shard SSI over pinned snapshots, plus online split / merge and telemetry-driven rebalance.
+- **`lib/exp/db/graph.aln`** (`Pure (--caps none)`)
+  - Unified AlienGraph entity-link store: `GraphObj`, `GraphEdge`, dual `by-id2` HAMT + packed B+Tree `by-time` indexes, O(1) `edge_count`, bidirectional inverses, versioned tombstones, refill-fence predicate, 2-hop neighbor traversal, and AlienGraph SQL rendering.
+- **`lib/exp/db/storage.aln`** (`!fs !fs-ro !try`)
+  - Tier 0 (`DurableMemory`), Tier 1 (`DurableWalBuffered`, persistent open WAL fd), and Tier 2 (`DurableTier2Sync`, persistent `<dir>/LOCK` `flock`, `fdatasync`, `fd-fsync-dir`, `disk-db-exec-batch-checked` group commit, writer fencing via `DiskTxnOut`).
+- **`lib/exp/db/acr_shard.aln`** (`!actors !fs !fs-ro !try`)
+  - Shared-nothing `DbShard` and N-shard `DbCluster`, bounded CDC with `DbChangeGap`, `DedupState` idempotency FSM, in-process 3-node `RaftDbShard`, and LWW CRDT merge helpers.
+- **`lib/exp/db/acr_raft_tcp.aln`** (`!actors !net !fs !fs-ro !try`)
+  - Real multi-process loopback TCP Raft database cluster over `acr_net` + Tier 2 `DiskDb`, content-CRC32C snapshots, ReadIndex linearizable reads, and `raft-tcp-node-main` CLI runner.
+- **`lib/exp/db/pitr.aln`** (`!fs !fs-ro !io !try`)
+  - Online MVCC hot backup (`APIT` v1 atomic `.tmp`+`fdatasync`+`rename`), continuous live `DiskDb` `ADBW` WAL archiving (`APWS`/`APIA` v1, CRC32C-authenticated headers & segments).
+  - Exact Point-in-Time Recovery (`pitr-restore-to-lsn` / `pitr-restore-to-ts`) and unified tombstone vacuum across HNSW, FTS, and `DiskDb` WAL epochs.
+- **`lib/exp/db/graph_acr.aln`** (`!actors`)
+  - Distributed 2-tier ACR `GraphLeader` / `GraphFollower` cluster with read-through caching, update-before-ack RYW, version-fenced refills, `GraphFFlushAll`, canonical cross-shard inverse routing, and anti-entropy repair.
+- **`lib/exp/db/embed_c.aln`** (`Pure (--caps none, --lib)`)
+  - Stateless C-ABI `(export-c ...)` library surface cross-compilable to Linux x86-64, macOS/iOS/iOS-Sim arm64, and Android aarch64.
+- **`lib/exp/db/embed_wasm.aln`** (`Pure (--caps none, --lib)`)
+  - AlienQL (AQL) `wasm32` / ARM64 edge library (`alndb-wasm-*` exports): deterministic datasets over `exp.db.store` (`DbSnap`), ordered B+Tree secondary index and `ColSegment` scans.
+  - Includes HNSW / flat recall, BM25 and incremental reactive views, with zero SQL parser (`230 KB` gzip `wasm32` vs `360 KB` `sql.js`).
+- **`lib/exp/db/acr_alnr_srv.aln`** (`!actors !fs !fs-ro !io !try`)
+  - Native typed binary `ALNR` v1 RPC server: persistent loopback TCP sessions, 13-byte `ALDB` frame header with a 1 MiB body cap, and an `alnr-srv-dispatch` adapter for `acr_mtls` TLS listeners.
+  - One `DiskDb` owner actor drains its mailbox into WAL group commits (`fdatasync` per group, or OS append before ack plus periodic `fdatasync` in async mode) across 11 opcodes (`PING`, `GET`, `PUT`, `DEL`, `RANGE`, AQL `SUM >=`, `TRANSFER`, `BATCH`, `CHECKPOINT`, sync mode, `STATS`).
+- **`lib/exp/db/pager_schema.aln`** (`!fs !fs-ro !try`)
+  - Variable-schema larger-than-RAM tables (`i64` / `f64` / `str` / `bool` / `jsonb`, nullable) over `exp.db.pager` with an append-only 4 KiB CRC32C record heap.
+  - One pager B+Tree for the primary index plus up to 7 disk secondary indexes committed atomically through one WAL, crash-safe step order, and atomic `schema.aps` (10M rows in a 16 MiB pool).
+- **`lib/exp/db/tier25.aln`** (`!fs !fs-ro !try !actors`)
+  - Tier 2.5 Larger-than-RAM engine: `ACOL` mmap cold columnar segments + zone maps, `ACZ4` LZ4 checkpoints (>5x ratio), `ADLT` incremental deltas, and async ACR background compactor.
+- **`lib/exp/db/tier25_auto.aln`** (`!fs !fs-ro !try`)
+  - Automatic Tier 2.5 engine (`Tier25Db`): hot->cold `ACOL` spill past threshold, `ACZ4`+`ADLT`+WAL atomic crash recovery, and hot+cold zone-map-pruned `SUM`/`COUNT` range pushdown (`tier25-db-aql-range`).
+- **`lib/exp/db/dw_bridge.aln`** (`Pure + !actors`)
+  - Zero-ETL AlienDB <-> AlienDW `ColSegment` fast path (72x-83x vs row ingest) and isolated-RPC live concurrent ACR HTAP view (178k tx/s OLTP + 1.1k rollups/s OLAP).
+- **`lib/exp/db/acr_2pc.aln`** (`!io !fs !fs-ro !try !actors`)
+  - Cross-shard 2PC coordinator/participant over TCP with `fdatasync` CRC32C decision/prepare logs, CAS `expected-ver`, participant log replay, and strict `LogComplete` gating.
+- **`lib/exp/db/acr_raft_2pc.aln`** (`!io !fs !fs-ro !try !actors`)
+  - HA Raft-group-per-shard Cross-Shard 2PC (3 persistent Raft replicas per shard; shard leader crash mid-2PC commits atomically via leader failover).
+- **`lib/exp/db/vector.aln`** (`Pure (--caps none)`)
+  - Native SIMD Vector Search (`HnswIndex`, `FlatVecIndex`, `IvfSq8Index`, fused `f32-beam-search`, L2/Cosine/IP, tombstones, hybrid `DbSnap` filter, `AVEC` v1) beating C++ `hnswlib` on both uniform & clustered.
+- **`lib/exp/db/vector_quant.aln`** (`Pure (--caps none)`)
+  - Compressed ANN quantization (`Bq1Index` 32x smaller 1-bit codes + rerank, `Pq8Index` 8x-16x product quantization, `AVQ1` CRC32C codec).
+- **`lib/exp/db/vector_acr.aln`** (`!actors`)
+  - Multi-core ACR parallel HNSW search pools, `pmap` shared-index search (beating 8-thread `hnswlib` at 100k x 128-d), and parallel sharded builds.
+- **`lib/exp/db/ssi.aln`** (`Pure (--caps none)`)
+  - True Serializable Snapshot Isolation (Cahill et al. `SIREAD` key/range/table locks, rw-antidependency pivot abort `40001`, sticky GC conflict flags, 18 Lean 4 SSI proofs).
+- **`lib/exp/db/pager.aln`** (`!fs !fs-ro !try`)
+  - Larger-than-RAM 4 KiB slotted-page (`APG1`) CLOCK buffer-pool B+Tree with persistent `io_uring`, physiological CRC32C WAL, dual-meta fuzzy checkpoint & `flock`.
+  - Key-sorted `pager-update-batch` and cascading leaf redistribution (beats RocksDB, LMDB and SQLite3 4/4 on 1M rows in a 16 MiB pool).
+- **`lib/exp/db/fts.aln`** (`Pure (--caps none)`)
+  - Pure BM25 full-text search (delta-varint `AFTS` v1 codec, AND/OR/phrase/prefix, stemming, stopwords, tombstones) + Hybrid Vector+BM25 RRF beating SQLite FTS5 1.5x-55x.
+- **`lib/exp/db/jsonb.aln`** (`Pure (--caps none)`)
+  - Compact binary `JSONB` (`AJNB` v1, sorted binary-searchable keys, `->`/`->>`/`#>`/`#>>`/`@>`/`?`/`?|`/`?&`/`jsonb-set`) + `JsonbGinIndex` (162x vs unindexed SQLite) + `JsonbExprIdx` path-expression index (`317 ns` equality, 2.22x SQLite 3.54.1).
+- **`lib/exp/db/acr_elastic.aln`** (`!actors !io !fs !fs-ro !try`)
+  - Zero-downtime online Raft shard splitting (`SnapshotCopy -> DualWriteCatchup -> AtomicCutover`), epoch-fenced router, and Raft `ReadIndex` + bounded-staleness follower reads.
+- **`lib/exp/db/acr_cdc_durable.aln`** (`!actors !io !fs !fs-ro !try`)
+  - Synced WAL-backed resumable CDC streams (`acked-lsn + 1` after consumer crash) and transactional PostgreSQL-style `LISTEN`/`NOTIFY` pub/sub broker.
+- **`lib/exp/db/acr_mtls.aln`** (`!actors !io !fs-ro !try`)
+  - Authenticated loopback/inter-node TLS 1.3 framed RPC adapter over `lib/acr_tls.aln` with pinned server keys, 32-byte PSK transcript MAC, and exact 4 MiB frame cap.
+- **`lib/exp/db/embed_reactive.aln`** (`--lib C-ABI`)
+  - Ultra-compact (`214 KiB` arm64 `.o`) zero-dependency reactive query/subscription C-ABI layer (`alndb_react_*`) with dirty-table tracking, exact 128-bit sums, and slot-reusing unsubscribe.
+- **`lib/exp/db/vector_1m.aln`** (`Pure (--caps none)`)
+  - Wave 9 1M-scale compact quantized vector index (`CompactVecIndex`: `CompactSq8` 128 B/vec, residual `CompactSq2` 32 B/vec, residual `CompactBq1` 16 B/vec) over IVF coarse lists (up to 4,096), L2/Cosine/IP, tombstones, and CRC32C-sealed `AV1M` v1 fail-closed codec.
+- **`lib/exp/db/vector_1m_io.aln`** (`!fs !fs-ro !try`)
+  - 2-pass streaming `CompactVecIndex` build from raw `.f32` files (512-vector chunks), exact `f32` rerank via `fd-pread-u8` / `fd-mmap-ro`, and atomic `AV1M` save (`.tmp` + `fdatasync` + `rename`) and load.
+- **`lib/exp/db/fts_codec.aln`** (`Pure (--caps none)`)
+  - `AFTS` v1 wire codec and bytewise token normalization split out of `exp.db.fts` (exports unchanged; non-Boolean tombstones rejected even under a valid CRC).
+- **`lib/exp/db/pager_wb.aln`** (`Pure + fd helpers`)
+  - `pager-put-batch` ordering (stable LSD radix sort, last put of a repeated key wins) plus the CRC32C page seal, layout checks, meta page codec and positional I/O helpers of `exp.db.pager`.
+- **`lib/exp/db/dense.aln`** (`Pure (--caps none)`)
+  - Single-owner in-place dense-key table of fixed-width `i64` rows in one affine `!i64-vec`: borrowing `dense-ref`/`dense-has` read macros, all-or-nothing ordered `dense-set-batch` (last write of a repeated key wins).
+  - `dense-from-snap` loads from a committed `exp.db.store` table and `dense-export-rows` writes back into MVCC. No snapshot history: the owning actor serializes reads and writes.
 
 ---
 
@@ -213,7 +266,9 @@ Call `(st/db-prune-expired eng now-ms)` periodically to reclaim abandoned leases
 
 ### Snapshot-Keyed SIMD Analytics (`ColSegment`)
 
-`(st/db-ensure-col-segment snap tid col-idx)` materializes a contiguous `i64-vec` column projection cached by `(tid, col-idx)` inside `snap` and automatically invalidated on table writes. Pair it with `dsl/defquery-sum-ge` or `st/db-col-sum-where-ge` for **~1.0 ms** 1,000,000-row filtered scans (7.7x faster than DuckDB, 31x faster than SQLite3).
+`(st/db-ensure-col-segment snap tid col-idx)` materializes a contiguous `i64-vec` column projection cached by `(tid, col-idx)` inside `snap` and automatically invalidated on table writes.
+
+Pair it with `dsl/defquery-sum-ge` or `st/db-col-sum-where-ge` for **~1.0 ms** 1,000,000-row filtered scans (7.7x faster than DuckDB, 31x faster than SQLite3).
 
 ---
 
@@ -221,11 +276,18 @@ Call `(st/db-prune-expired eng now-ms)` periodically to reclaim abandoned leases
 
 AlienDB distinguishes three explicit durability tiers so applications never mistake buffered writes for power-loss durability:
 
-| Mode | Mechanism | Writer Lock | Recovery |
-|---|---|---|---|
-| `DurableMemory` (Tier 0) | In-memory `DbEngine` only | None | Volatile |
-| `DurableWalBuffered` (Tier 1) | Persistent open `O_APPEND` WAL fd (`fd-write-append`; one `pwrite` per commit, falling back to `append-file` when it is `ENOSYS`, as on the Apple PAL) | `<dir>/LOCK` (`LOCK_EX \| LOCK_NB`; kept unlocked where `flock` is `ENOSYS`, as on the Apple and Windows PAL) | Survives process crash; no per-txn `fdatasync` |
-| `DurableTier2Sync` (Tier 2) | Persistent open WAL fd + one real `fd-fdatasync` per commit + `fd-fsync-dir` on epoch roll; the WAL extent grows in 256 KiB `fd-fallocate-keep-size` chunks so EOF always equals the logical WAL end | `<dir>/LOCK` (`LOCK_EX \| LOCK_NB`) | Crash & power-loss durable |
+- **`DurableMemory` (Tier 0)**
+  - **Mechanism**: in-memory `DbEngine` only.
+  - **Writer Lock**: none.
+  - **Recovery**: volatile.
+- **`DurableWalBuffered` (Tier 1)**
+  - **Mechanism**: persistent open `O_APPEND` WAL fd (`fd-write-append`; one `pwrite` per commit, falling back to `append-file` when it is `ENOSYS`, as on the Apple PAL).
+  - **Writer Lock**: `<dir>/LOCK` (`LOCK_EX | LOCK_NB`; kept unlocked where `flock` is `ENOSYS`, as on the Apple and Windows PAL).
+  - **Recovery**: survives process crash; no per-txn `fdatasync`.
+- **`DurableTier2Sync` (Tier 2)**
+  - **Mechanism**: persistent open WAL fd + one real `fd-fdatasync` per commit + `fd-fsync-dir` on epoch roll; the WAL extent grows in 256 KiB `fd-fallocate-keep-size` chunks so EOF always equals the logical WAL end.
+  - **Writer Lock**: `<dir>/LOCK` (`LOCK_EX | LOCK_NB`).
+  - **Recovery**: crash & power-loss durable.
 
 ### Opening, Transacting, Group Commit & Fencing
 
@@ -254,29 +316,54 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
 
 - **Epoch pairing**: `MANIFEST` (`64B` `ADBM v1`, atomically renamed after `fdatasync` + `fd-fsync-dir`) points to immutable `ckpt.<E>.adbc` + `wal.<E>.adbw`.
 - **Compact & multi-op WAL frames**: Single-op transactions write one self-contained `WAL-F-SINGLE-OP` frame (`107 B` for a 4-int row, header CRC32C + payload CRC32C); multi-op transactions write non-interleaved `BEGIN`/`OP`/`COMMIT` frames.
-- **Torn tail vs mid-log corruption**: `disk-db-open-mode` automatically discards an incomplete EOF tail and rolls epoch `E -> E+1` cleanly; any mid-log CRC or FSM violation fails closed (`DbErrCorruptWal`). For offline disaster recovery, `(wal/wal-salvage base-snap epoch raw-wal)` recovers the longest valid committed prefix before corruption.
+- **Torn tail vs mid-log corruption**:
+  - `disk-db-open-mode` automatically discards an incomplete EOF tail and rolls epoch `E -> E+1` cleanly; any mid-log CRC or FSM violation fails closed (`DbErrCorruptWal`).
+  - For offline disaster recovery, `(wal/wal-salvage base-snap epoch raw-wal)` recovers the longest valid committed prefix before corruption.
 
 ### Shared Low-Level `fd-*`, Read-Only `mmap`, and Persistent `io_uring` Builtins (Linux x86-64 & AArch64)
 
 Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienDW, plus two pure CRC32C builtins:
-- **15 fd syscalls (`src/xa_air_rt_w1_fd.aln`)**: `fd-open` (`0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW`, always forcing `O_CLOEXEC`), `fd-close`, `fd-size`, `fd-pread`, `fd-pwrite`, `fd-write-append`, `fd-pread-u8`, `fd-pwrite-u8` (alias `fd-pwrite-u8-slice`), `fd-fdatasync`, `fd-ftruncate`, `fd-fallocate` (`fallocate(fd, 0, off, len)`: reserves and zero-extends EOF), `fd-fallocate-keep-size` (`FALLOC_FL_KEEP_SIZE`: reserves blocks, EOF unchanged), `fd-fsync-dir`, and `fd-flock` (a descriptor outside `0..2^31-1` fails with `-9` (`-EBADF`) before reaching the kernel, or raises in `fd-pread`/`fd-pread-u8`, preventing 32-bit truncation aliasing; `fd-fallocate*` return `-22` for `off < 0` or `len <= 0` and `-38` (`-ENOSYS`) on the Apple and Windows PAL).
-- **2 pure CRC32C builtins (`src/xa_air_rt_w1_fd.aln`, allowed under `--caps none`)**: `(crc32c-u8-vec seed buf off len)` and `(crc32c-str seed s off len)` chain a finished Castagnoli CRC exactly like `dbt/crc32c-update`. x86-64 uses the SSE4.2 `crc32` instruction (`rt_crc32c_hw`, about 18 ns per 128 bytes) when the startup CPUID probe (or, in C-hosted objects and libraries, the first call) finds SSE4.2 and `ALIEN_NO_SSE42=1` is unset; AArch64, Wasm and older x86-64 CPUs use a bit-identical slicing-by-4 loop (about 0.9 ns per byte).
-- **7 read-only `mmap` handle builtins (`src/xa_air_rt_w1_uring.aln`)**: `fd-mmap-ro` (`S_IFREG` + `fstat` EOF guard `offset + len <= st_size` against `SIGBUS`, returning an opaque spinlock-protected generation-checked handle `(gen << 8) | slot_idx`), `fd-munmap`, `fd-mmap-len`, `fd-mmap-read-u8`, `fd-mmap-read-i64`, and zero-decode bulk typed readers `fd-mmap-read-i64-vec` & `fd-mmap-read-f64-vec` (allocating genuine `i64-vec`/`f64-vec` slices for checkpoints and columnar stripes).
-- **7 `io_uring` batch & persistent-ring builtins (`src/xa_air_rt_w1_uring.aln`)**: ephemeral `uring-probe`, `uring-batch-pwrite-sync`, `uring-batch-pread-u8`, plus 64-slot persistent mapped ring handles `uring-open` (maps SQ/CQ/SQEs once with `IORING_FEAT_SINGLE_MMAP` & transparent fallback), `uring-close` (drains active users before unmap/close while preserving monotonic generation), `uring-ring-pwrite-sync`, and `uring-ring-pread-u8` (zero-GC direct `io_uring_enter` submission with `-EBUSY` concurrency guard and `>sq_entries` chunking). In `exp.db.storage`, `disk-db-read-ckpt-mmap`, `disk-db-put-row-fast`, and `disk-db-exec-batch-uring` build directly on these primitives.
-- **8 pure SIMD gather-dot & best-first beam builtins (`src/xa_air_rt_w1_data.aln`, `src/xa_air_rt_w1_data_bytes.aln`, allowed under `--caps none`)**: `f32-vec-dot-batch`, `f32-vec-dot-rows`, `f32-vec-dot-at` (4-row interleaved AVX2+FMA / NEON / scalar), `f64-beam-{reset,merge,pop,sort}`, `f32-beam-step`, and `f32-vec-rng-select`, powering `exp.db.vector` with zero-allocation old-space FBIP updates when unshared and live `qemu-aarch64` parity.
+
+- **15 fd syscalls (`src/xa_air_rt_w1_fd.aln`)**:
+  - `fd-open` (`0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW`, always forcing `O_CLOEXEC`), `fd-close`, `fd-size`, `fd-pread`, `fd-pwrite`, `fd-write-append`, `fd-pread-u8`, `fd-pwrite-u8` (alias `fd-pwrite-u8-slice`), `fd-fdatasync`, `fd-ftruncate`, `fd-fsync-dir`, and `fd-flock`.
+  - Allocation calls: `fd-fallocate` (`fallocate(fd, 0, off, len)`: reserves and zero-extends EOF) and `fd-fallocate-keep-size` (`FALLOC_FL_KEEP_SIZE`: reserves blocks, EOF unchanged).
+  - Error guards: a descriptor outside `0..2^31-1` fails with `-9` (`-EBADF`) before reaching the kernel, or raises in `fd-pread`/`fd-pread-u8`, preventing 32-bit truncation aliasing; `fd-fallocate*` return `-22` for `off < 0` or `len <= 0` and `-38` (`-ENOSYS`) on the Apple and Windows PAL.
+- **2 pure CRC32C builtins (`src/xa_air_rt_w1_fd.aln`, allowed under `--caps none`)**:
+  - `(crc32c-u8-vec seed buf off len)` and `(crc32c-str seed s off len)` chain a finished Castagnoli CRC exactly like `dbt/crc32c-update`.
+  - x86-64 uses the SSE4.2 `crc32` instruction (`rt_crc32c_hw`, about 18 ns per 128 bytes) when the startup CPUID probe (or, in C-hosted objects and libraries, the first call) finds SSE4.2 and `ALIEN_NO_SSE42=1` is unset; AArch64, Wasm and older x86-64 CPUs use a bit-identical slicing-by-4 loop (about 0.9 ns per byte).
+- **7 read-only `mmap` handle builtins (`src/xa_air_rt_w1_uring.aln`)**:
+  - `fd-mmap-ro` (`S_IFREG` + `fstat` EOF guard `offset + len <= st_size` against `SIGBUS`, returning an opaque spinlock-protected generation-checked handle `(gen << 8) | slot_idx`), `fd-munmap`, `fd-mmap-len`, `fd-mmap-read-u8`, and `fd-mmap-read-i64`.
+  - Zero-decode bulk typed readers `fd-mmap-read-i64-vec` & `fd-mmap-read-f64-vec` allocate genuine `i64-vec`/`f64-vec` slices for checkpoints and columnar stripes.
+- **7 `io_uring` batch & persistent-ring builtins (`src/xa_air_rt_w1_uring.aln`)**:
+  - Ephemeral `uring-probe`, `uring-batch-pwrite-sync`, and `uring-batch-pread-u8`.
+  - 64-slot persistent mapped ring handles: `uring-open` (maps SQ/CQ/SQEs once with `IORING_FEAT_SINGLE_MMAP` & transparent fallback) and `uring-close` (drains active users before unmap/close while preserving monotonic generation).
+  - Direct submission: `uring-ring-pwrite-sync` and `uring-ring-pread-u8` (zero-GC direct `io_uring_enter` submission with `-EBUSY` concurrency guard and `>sq_entries` chunking).
+  - In `exp.db.storage`, `disk-db-read-ckpt-mmap`, `disk-db-put-row-fast`, and `disk-db-exec-batch-uring` build directly on these primitives.
+- **8 pure SIMD gather-dot & best-first beam builtins (`src/xa_air_rt_w1_data.aln`, `src/xa_air_rt_w1_data_bytes.aln`, allowed under `--caps none`)**:
+  - `f32-vec-dot-batch`, `f32-vec-dot-rows`, `f32-vec-dot-at` (4-row interleaved AVX2+FMA / NEON / scalar), `f64-beam-{reset,merge,pop,sort}`, `f32-beam-step`, and `f32-vec-rng-select`.
+  - Powers `exp.db.vector` with zero-allocation old-space FBIP updates when unshared and live `qemu-aarch64` parity.
 
 ### Automatic Tier 2.5 Cold Segments, LZ4/Delta Checkpoints & Background Compactor (`exp.db.tier25`, `exp.db.tier25_auto`)
 
-- **Mmap cold columnar segments (`ACOL` v1)**: `tier25-write-cold-segment` writes 8-byte-aligned columnar payloads with per-column `(min, max)` zone maps and trailing Castagnoli CRC32C atomically (`fdatasync` + `sys-rename` + `fd-fsync-dir`). `tier25-open-cold-segment` maps via `fd-mmap-ro` without hydrating columns onto the GC heap; `tier25-cold-read-i64-slice`, `tier25-cold-read-f64-slice`, `tier25-cold-sum-i64`, `tier25-cold-range-sum-i64`, and `tier25-cold-batch-read-pages` stream cold chunks on demand.
-- **Automatic hot->cold storage engine (`Tier25Db` in `exp.db.tier25_auto`)**: automatically spills hot rows into immutable `ACOL` segments past `spill-threshold`, compacts `ACZ4` LZ4 (>5x ratio: `132,668 B -> 26,066 B`) + `ADLT` delta chains + WAL tail atomically on reopen, and pushes `SUM`/`COUNT` range predicates (`tier25-db-aql-range`) into cold `(min, max)` zone maps (**1.03-1.10 ms** selective scan across **2,010,000 rows** using only **3.19 MB** peak live GC heap vs **32.16 MB** cold payload).
+- **Mmap cold columnar segments (`ACOL` v1)**:
+  - `tier25-write-cold-segment` writes 8-byte-aligned columnar payloads with per-column `(min, max)` zone maps and trailing Castagnoli CRC32C atomically (`fdatasync` + `sys-rename` + `fd-fsync-dir`).
+  - `tier25-open-cold-segment` maps via `fd-mmap-ro` without hydrating columns onto the GC heap; `tier25-cold-read-i64-slice`, `tier25-cold-read-f64-slice`, `tier25-cold-sum-i64`, `tier25-cold-range-sum-i64`, and `tier25-cold-batch-read-pages` stream cold chunks on demand.
+- **Automatic hot->cold storage engine (`Tier25Db` in `exp.db.tier25_auto`)**:
+  - Automatically spills hot rows into immutable `ACOL` segments past `spill-threshold` and compacts `ACZ4` LZ4 (>5x ratio: `132,668 B -> 26,066 B`) + `ADLT` delta chains + WAL tail atomically on reopen.
+  - Pushes `SUM`/`COUNT` range predicates (`tier25-db-aql-range`) into cold `(min, max)` zone maps (**1.03-1.10 ms** selective scan across **2,010,000 rows** using only **3.19 MB** peak live GC heap vs **32.16 MB** cold payload).
 - **LZ4-compressed checkpoints (`ACZ4` v1), incremental deltas (`ADLT` v1) & async ACR compactor**: 64 MiB decompression bomb cap, pre-decompression CRC32C + post-decompression `xxh32` validation, bit-exact deltas (`tier25-diff-snap`/`tier25-apply-delta`), and off-writer background compaction (`tier25-compactor-*`).
 
 ### Variable-Schema Larger-than-RAM Paged Tables (`exp.db.pager_schema`, Wave 10)
 
-- **Layout**: one directory per table holds `pager.db` / `pager.wal` (a single `exp.db.pager` B+Tree, so the primary index and every secondary index commit atomically through one WAL), `heap.dat` (append-only 4 KiB pages of `[u32 len][u32 CRC32C][i64 pk][row bytes]` records) and `schema.aps` (columns and indexes, written atomically).
+- **Layout**: one directory per table holds `pager.db` / `pager.wal` (a single `exp.db.pager` B+Tree, so the primary index and every secondary index commit atomically through one WAL).
+  - Row payloads live in `heap.dat` (append-only 4 KiB pages of `[u32 len][u32 CRC32C][i64 pk][row bytes]` records) and `schema.aps` (columns and indexes, written atomically).
 - **Columns**: `i64`, `f64`, `str`, `bool` and `jsonb`, all nullable, encoded as compact tagged values.
-- **Up to 7 disk secondary indexes** (`pschema-idx-create`, `pschema-idx-lookup`, `pschema-idx-range`): each entry is keyed by slot, a 26-bit order-preserving prefix of the value and the pk, and maps to the row location. Every candidate is re-checked against the pk's current location (and, for inexact prefix buckets, against the stored value), so entries left by an overwrite or delete never match.
-- **Durability**: changes are staged in the WAL and become durable at `pschema-commit` (in sync mode the heap is `fdatasync`ed before the WAL); every update orders its steps (new index entries, the pk entry, then old entries) so any crash prefix only leaves entries the location check filters. Covered by `tests/db/w10_storage_floors_test.aln`; scales to **10M rows in a 16 MiB pool** (`168 MiB` VmHWM, [section 11](#w10-10m-row-variable-schema-tables-expdbpager_schema-16-mib-pool)).
+- **Up to 7 disk secondary indexes** (`pschema-idx-create`, `pschema-idx-lookup`, `pschema-idx-range`):
+  - Each entry is keyed by slot, a 26-bit order-preserving prefix of the value and the pk, and maps to the row location.
+  - Every candidate is re-checked against the pk's current location (and, for inexact prefix buckets, against the stored value), so entries left by an overwrite or delete never match.
+- **Durability**:
+  - Changes are staged in the WAL and become durable at `pschema-commit` (in sync mode the heap is `fdatasync`ed before the WAL); every update orders its steps (new index entries, the pk entry, then old entries) so any crash prefix only leaves entries the location check filters.
+  - Covered by `tests/db/w10_storage_floors_test.aln`; scales to **10M rows in a 16 MiB pool** (`168 MiB` VmHWM, [section 11](#w10-10m-row-variable-schema-tables-expdbpager_schema-16-mib-pool)).
 
 ---
 
@@ -349,9 +436,13 @@ Subscribe to real-time change streams via `sh/db-shard-subscribe` (emits `DbChan
 ### Native Binary `ALNR` v1 RPC Server & WAL Group Commit (`exp.db.acr_alnr_srv`, Wave 10)
 
 `acr_alnr_srv.aln` serves AlienDB to network clients without SQL text or the PostgreSQL wire protocol:
-- **Framing**: every request and reply starts with a 13-byte header (`"ALDB"`, `u32` body length, `u8` opcode, `u32` request id, all little-endian) with a 1 MiB body cap enforced before accumulation; replies echo opcode and id and lead with a status byte (`0` OK, `1` not found, `2` invalid, `3` rejected, `4` unavailable / uncertain, `5` response too large). Keys, deltas and sums are canonical signed 61-bit integers; trailing bytes and unknown nested opcodes are rejected before anything reaches storage.
+- **Framing**:
+  - Every request and reply starts with a 13-byte header (`"ALDB"`, `u32` body length, `u8` opcode, `u32` request id, all little-endian) with a 1 MiB body cap enforced before accumulation; replies echo opcode and id and lead with a status byte (`0` OK, `1` not found, `2` invalid, `3` rejected, `4` unavailable / uncertain, `5` response too large).
+  - Keys, deltas and sums are canonical signed 61-bit integers; trailing bytes and unknown nested opcodes are rejected before anything reaches storage.
 - **Opcodes**: `PING`, `GET`, `PUT`, `DEL`, `RANGE` (up to 4,096 rows), AQL `SUM >=` (`aq/aql-sum-ge`), the 4-write `TRANSFER` (account, branch, teller, history), `BATCH`, `CHECKPOINT`, sync mode and `STATS` (commits, batches, active clients, mode, max batch).
-- **Group commit**: one `DiskDb` owner actor processes requests in mailbox order and commits each drained group in one WAL write; with `fsync` every group ends in one `fdatasync` before any reply, while `async` acknowledges after the OS append and runs a periodic `fdatasync`. Application errors in one request never discard the other valid requests of its group, and an uncertain I/O error fences the handle. Request ids are correlation only: never blindly retry an uncertain non-idempotent write.
+- **Group commit**:
+  - One `DiskDb` owner actor processes requests in mailbox order and commits each drained group in one WAL write; with `fsync` every group ends in one `fdatasync` before any reply, while `async` acknowledges after the OS append and runs a periodic `fdatasync`.
+  - Application errors in one request never discard the other valid requests of its group, and an uncertain I/O error fences the handle. Request ids are correlation only: never blindly retry an uncertain non-idempotent write.
 - **TLS**: `rpc/alnr-srv-dispatch` adapts a complete authenticated payload to an `acr_mtls` listener; the caller authenticates and authorizes every operation.
 - Verified live by `tests/db/acr_alnr_srv_w10_test.aln` (`--acr`); benchmarked against PostgreSQL 17.2 in [section 11](#w10-native-alnr-v1-rpc-vs-postgresql-172-tcp-4-write-transactions).
 
@@ -363,7 +454,9 @@ AlienDB executes AlienQL only. Queries are typed Alien values (`aq/AqlPred`, `aq
 
 ### AQL Engine (`exp.db.aql`) & Composite Indexes (`exp.db.cidx`)
 - **Access paths**: `aq/aql-pk`, `aq/aql-pk-range`, `aq/aql-idx-eq` / `aq/aql-idx-range` (hash and ordered secondary indexes) and `aq/aql-cidx-seek` / `aq/aql-cidx-prefix` / `aq/aql-cidx-range` over a `cx/Cidx` composite index. Rows are the snapshot's own `(vec DbVal)` value vectors (zero copy).
-- **Composite indexes**: `cx/cidx-of-snap` builds a persistent `(a, b, ...)` index whose keys use an order-preserving, NUL-free encoding (exact IEEE-754 `f64` order with `-0.0 == +0.0` and `NaN` last, sign-correct 61-bit integers, escaped text and bytes); `cx/cidx-put` enforces `UNIQUE` (NULL tuples exempt) and `cx/cidx-maintain` replays staged `TxnOp`s.
+- **Composite indexes**:
+  - `cx/cidx-of-snap` builds a persistent `(a, b, ...)` index whose keys use an order-preserving, NUL-free encoding (exact IEEE-754 `f64` order with `-0.0 == +0.0` and `NaN` last, sign-correct 61-bit integers, escaped text and bytes).
+  - `cx/cidx-put` enforces `UNIQUE` (NULL tuples exempt) and `cx/cidx-maintain` replays staged `TxnOp`s.
 - **Pipeline**: `aq/aql-filter` / `aq/aql-where` with SQL three-valued logic (`AqlEq` ... `AqlBetween`, `AqlIn`, `AqlIsNull`, `AqlAnd` / `AqlOr` / `AqlNot`), `aq/aql-project`, stable `aq/aql-order-by`, `aq/aql-limit`, `aq/aql-distinct`, `aq/aql-top-k`.
 - **Aggregates**: `aq/aql-agg` (`COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`; integer sums are exact and fail with `DbErrRange` past 61 bits, real sums are Neumaier-compensated), `aq/aql-agg-merge` for distributed partials, `aq/aql-agg-group`, and the columnar SIMD `aq/aql-sum-ge`.
 - **Windows**: `aq/aql-win-row-number`, `aq/aql-win-rank`, `aq/aql-win-dense-rank`, `aq/aql-win-running-sum` (overflow-checked), `aq/aql-win-moving-avg` and `aq/aql-win-lag-lead` over sorted partitions.
@@ -376,7 +469,9 @@ AlienDB executes AlienQL only. Queries are typed Alien values (`aq/AqlPred`, `aq
 - `da/dist-aql-start` spawns N range-partitioned shard actors plus one certifier; `da/dist-aql-get` / `-put` / `-del` / `-update` route in one hop, `da/dist-aql-range` and `da/dist-aql-agg` scatter only to overlapping shards and merge in key order or with `aq/aql-agg-merge`.
 - `da/dist-aql-vec-search` (L2 / cosine / inner product) merges exact per-shard top-k; `da/dist-aql-fts-search` gathers global corpus statistics first so every shard scores with the global idf and average length and returns only its bounded top k; `da/dist-aql-hybrid` fuses both with RRF.
 - `da/dist-aql-join-colocated` joins pk-partitioned tables shard-locally; `da/dist-aql-join-broadcast` ships the small side to every shard.
-- **Cross-shard SERIALIZABLE**: `da/dist-aql-ssi-begin` returns a data version; reads pin each shard's snapshot at that version once (then read locally with zero RPCs) and writes are buffered; `da/dist-aql-ssi-commit` certifies the footprint with Cahill rules (write-write first committer wins, a transaction with both rw edges aborts, and so does one that would complete a committed pivot) and installs all shard batches atomically with respect to new snapshots. READ COMMITTED operations never contact the certifier.
+- **Cross-shard SERIALIZABLE**:
+  - `da/dist-aql-ssi-begin` returns a data version; reads pin each shard's snapshot at that version once (then read locally with zero RPCs) and writes are buffered.
+  - `da/dist-aql-ssi-commit` certifies the footprint with Cahill rules (write-write first committer wins, a transaction with both rw edges aborts, and so does one that would complete a committed pivot) and installs all shard batches atomically with respect to new snapshots. READ COMMITTED operations never contact the certifier.
 - **Elastic topology**: `da/dist-aql-split` / `da/dist-aql-merge` move rows, vectors and documents between shard actors and advance the routing epoch (transactions spanning an epoch change abort); `da/dist-aql-rebalance` samples `da/dist-aql-loads` and applies the pure `da/dist-aql-plan-rebalance` policy.
 - Verified by `tests/db/acr_dist_aql_w10_test.aln` (`--acr`).
 
@@ -387,16 +482,30 @@ AlienDB executes AlienQL only. Queries are typed Alien values (`aq/AqlPred`, `aq
 - The rendered text is for external databases and exports; AlienDB itself never parses or executes it.
 
 ### 1M Vectors & Zero-Clang AArch64 AOT (`exp.db.vector_1m`)
-- **1M vectors (`vector_1m`, `vector_1m_io`) and adaptive filtered HNSW (`vector`)**: `CompactSq8` / `CompactSq2` / `CompactBq1` IVF indexes hold 1,000,000 x 128-d vectors in **133.5 / 42.0 / 26.7 MiB** of index RAM (peak RSS `209-263 MiB` with exact `f32` disk rerank), and `hnsw-search-filtered-adaptive` picks an exact SIMD pre-filter scan (selectivity `<= 2%`), an ACORN-style 2-hop expansion (`2%-30%`) or an inline-bitmap beam (`> 30%`); `aq/aql-vec-knn-where` uses it for predicate-filtered k-NN.
+- **1M vectors (`vector_1m`, `vector_1m_io`) and adaptive filtered HNSW (`vector`)**:
+  - `CompactSq8` / `CompactSq2` / `CompactBq1` IVF indexes hold 1,000,000 x 128-d vectors in **133.5 / 42.0 / 26.7 MiB** of index RAM (peak RSS `209-263 MiB` with exact `f32` disk rerank).
+  - `hnsw-search-filtered-adaptive` picks an exact SIMD pre-filter scan (selectivity `<= 2%`), an ACORN-style 2-hop expansion (`2%-30%`) or an inline-bitmap beam (`> 30%`); `aq/aql-vec-knn-where` uses it for predicate-filtered k-NN.
 - **Pager write batches**: `pg/pager-put-batch` applies a batch in ascending key order (stable LSD radix sort in `pager_wb`, the last put of a repeated key wins) and merges each run of keys that falls into one cached leaf in one pass, while every key is still WAL-logged as its own record.
-- **Zero-clang AArch64 AOT**: `tests/db/w9_strict_aot_test.aln` (store, `sql_render` `CHECK`, `aql` + `cidx`, `fts`, `jsonb`, `vector` and a 5,000-key file-backed pager with reopen) passes 7/7 sections under `--strict-types -O2` on x86-64 and as an `--target aarch64-linux --bin` ELF under `qemu-aarch64` without any external assembler, linker or C compiler.
+- **Zero-clang AArch64 AOT**:
+  - `tests/db/w9_strict_aot_test.aln` (store, `sql_render` `CHECK`, `aql` + `cidx`, `fts`, `jsonb`, `vector` and a 5,000-key file-backed pager with reopen) passes 7/7 sections under `--strict-types -O2` on x86-64.
+  - Also passes as an `--target aarch64-linux --bin` ELF under `qemu-aarch64` without any external assembler, linker or C compiler.
 
 ### HA Raft-Per-Shard Cross-Shard 2PC, Native SIMD Vector Search & Zero-ETL AlienDW HTAP (`exp.db.acr_2pc`, `exp.db.acr_raft_2pc`, `exp.db.vector`, `exp.db.dw_bridge`)
 
-- **Cross-shard 2PC & HA Raft-per-shard 2PC (`exp.db.acr_2pc`, `exp.db.acr_raft_2pc`)**: `coord-open`, `coord-run-2pc`, `coord-recover-from-log`, and `part-start` execute atomic multi-shard transactions over loopback TCP with durable CRC32C + `fdatasync` coordinator decision logs (`2pc_coord.log`), participant prepare logs (`2pc_part.log`, replayed on restart), CAS `expected-ver` checks, 4 MiB frame caps, and strict `LogComplete` gating (`tests/db/jepsen_2pc_test.aln`). `exp.db.acr_raft_2pc` layers 2PC over 3-replica persistent Raft shard groups so killing a shard leader between `PREPARE` and `COMMIT` still commits atomically via leader failover (`tests/db/fullstack_tier25_raft2pc_test.aln`).
-- **2PC log durability (`tests/db/twopc_log_tail_test.aln`)**: `coord-open` and `part-start` truncate an interrupted final append (zero fill, or a strict prefix of a frame the writer can produce) before appending again, and fail closed on a complete but unreadable frame or an impossible header: `coord-open` then has `log-fd` -1 and no entries, `part-start` returns `nil`, and the bytes are kept. `coord-recover-from-log` acts only on an open log that ends exactly at its entries and makes `LogAbortDecision` durable before aborting an undecided transaction. A failed append (short write such as `EFBIG`/`ENOSPC`, or an `fdatasync` error) is truncated back to the last frame, and every append first checks that the log still ends there. `coord-open-strict` never modifies the log; the copy-on-write `exp.db.acr_raft_2pc` journal uses it.
-- **Native SIMD Vector Search (`exp.db.vector`)**: pure `--caps none --strict-types` `HnswIndex`, `FlatVecIndex`, and `IvfSq8Index` over contiguous `f32-vec` slabs with L2 (`<->`), Cosine (`<=>`), and Inner-Product (`<#>`) metrics, tombstone deletion, filtered hybrid `DbSnap` metadata+vector search, and `AVEC` v1 binary codec. Beats C++ `-O3 -march=native` `hnswlib` v0.8.0 on 10k x 128-d HNSW (**23,528 QPS / 956 ms build** vs `16,866 QPS / 1,274 ms build` at higher Recall@10) and runs **38x-46x** faster than DuckDB 1.1.3 on exact flat SIMD (`10,614 QPS`).
-- **Zero-ETL AlienDB <-> AlienDW HTAP (`exp.db.dw_bridge`)**: `db-colseg->dw-stripe` and `db-snap->dw-table-fast` hand AlienDB's packed `ColSegment` vectors directly into AlienDW `DwStripe`/`DwTable` (**71.8x-82.7x faster** than row-by-row ingest: `1.48-1.63 ms` vs `117-123 ms` for 50k rows), while `htap-actor-*` (with ephemeral-proxy RPC mailbox isolation) streams committed CDC deltas to lock-free analytical snapshots (**178,312 tx/s** OLTP + **1,099 rollups/s** OLAP concurrently with bit-exact checksum parity).
+- **Cross-shard 2PC & HA Raft-per-shard 2PC (`exp.db.acr_2pc`, `exp.db.acr_raft_2pc`)**:
+  - `coord-open`, `coord-run-2pc`, `coord-recover-from-log`, and `part-start` execute atomic multi-shard transactions over loopback TCP with durable CRC32C + `fdatasync` coordinator decision logs (`2pc_coord.log`) and participant prepare logs (`2pc_part.log`, replayed on restart).
+  - Enforces CAS `expected-ver` checks, 4 MiB frame caps, and strict `LogComplete` gating (`tests/db/jepsen_2pc_test.aln`).
+  - `exp.db.acr_raft_2pc` layers 2PC over 3-replica persistent Raft shard groups so killing a shard leader between `PREPARE` and `COMMIT` still commits atomically via leader failover (`tests/db/fullstack_tier25_raft2pc_test.aln`).
+- **2PC log durability (`tests/db/twopc_log_tail_test.aln`)**:
+  - `coord-open` and `part-start` truncate an interrupted final append (zero fill, or a strict prefix of a frame the writer can produce) before appending again, and fail closed on a complete but unreadable frame or an impossible header (`coord-open` then has `log-fd` -1 and no entries, `part-start` returns `nil`, and the bytes are kept).
+  - `coord-recover-from-log` acts only on an open log that ends exactly at its entries and makes `LogAbortDecision` durable before aborting an undecided transaction.
+  - A failed append (short write such as `EFBIG`/`ENOSPC`, or an `fdatasync` error) is truncated back to the last frame, and every append first checks that the log still ends there. `coord-open-strict` never modifies the log; the copy-on-write `exp.db.acr_raft_2pc` journal uses it.
+- **Native SIMD Vector Search (`exp.db.vector`)**:
+  - Pure `--caps none --strict-types` `HnswIndex`, `FlatVecIndex`, and `IvfSq8Index` over contiguous `f32-vec` slabs with L2 (`<->`), Cosine (`<=>`), and Inner-Product (`<#>`) metrics, tombstone deletion, filtered hybrid `DbSnap` metadata+vector search, and `AVEC` v1 binary codec.
+  - Beats C++ `-O3 -march=native` `hnswlib` v0.8.0 on 10k x 128-d HNSW (**23,528 QPS / 956 ms build** vs `16,866 QPS / 1,274 ms build` at higher Recall@10) and runs **38x-46x** faster than DuckDB 1.1.3 on exact flat SIMD (`10,614 QPS`).
+- **Zero-ETL AlienDB <-> AlienDW HTAP (`exp.db.dw_bridge`)**:
+  - `db-colseg->dw-stripe` and `db-snap->dw-table-fast` hand AlienDB's packed `ColSegment` vectors directly into AlienDW `DwStripe`/`DwTable` (**71.8x-82.7x faster** than row-by-row ingest: `1.48-1.63 ms` vs `117-123 ms` for 50k rows).
+  - `htap-actor-*` (with ephemeral-proxy RPC mailbox isolation) streams committed CDC deltas to lock-free analytical snapshots (**178,312 tx/s** OLTP + **1,099 rollups/s** OLAP concurrently with bit-exact checksum parity).
 
 ---
 
@@ -421,38 +530,74 @@ build/alien --target aarch64-linux-android --lib -O2 --lib-dir lib \
   --file lib/exp/db/embed_c.aln --out-obj build/alndb_android.o --emit-header build/alndb.h
 ```
 
-From C / Swift / JNI, call `alien_lib_init()` once, invoke exported `alndb_*` functions directly (checking `alien_last_error()`), and tear down cleanly with `alien_lib_thread_detach()` + `alien_lib_shutdown()`. See `bench/db/bench_embed_c.c` for a complete same-process C harness compiling cleanly under `-O3 -Wall -Wextra -Werror`.
+From C / Swift / JNI, call `alien_lib_init()` once, invoke exported `alndb_*` functions directly (checking `alien_last_error()`), and tear down cleanly with `alien_lib_thread_detach()` + `alien_lib_shutdown()`.
+
+See `bench/db/bench_embed_c.c` for a complete same-process C harness compiling cleanly under `-O3 -Wall -Wextra -Werror`.
 
 ### Pure AQL `wasm32` & ARM64 Edge Library (`exp.db.embed_wasm`, Wave 10)
 
-`embed_wasm.aln` is a pure `--caps none --strict-types` AlienQL library with zero SQL parser and zero JS glue: `DbSnap` tables over `exp.db.store`, ordered B+Tree secondary indexes, `ColSegment` SIMD sums, HNSW and flat vector recall, BM25 full-text search and incremental reactive views, exported as `alndb-wasm-*` functions.
+`embed_wasm.aln` is a pure `--caps none --strict-types` AlienQL library with zero SQL parser and zero JS glue.
+
+It bundles `DbSnap` tables over `exp.db.store`, ordered B+Tree secondary indexes, `ColSegment` SIMD sums, HNSW and flat vector recall, BM25 full-text search and incremental reactive views, exported as `alndb-wasm-*` functions:
 
 ```bash
 build/alien --target wasm32 --caps none --strict-types -O2 --lib-dir lib \
   --file lib/exp/db/embed_wasm.aln --out-obj /tmp/alndb.wasm
 ```
 
-`tests/db/w10_wasm32_test.aln` compiles it and checks every export against independent JS ground-truth checksums on Node.js and Bun (each reported as `[SKIP]` when absent). The same module builds as AOT `--lib` objects for 6 targets (gzip): `wasm32-unknown-unknown` `224.5 KiB`, `aarch64-apple-darwin` `195.4 KiB`, `aarch64-apple-ios` `198.4 KiB`, `aarch64-linux-android` `195.9 KiB`, `aarch64-linux` `195.9 KiB`, `x86-64-linux` `219 KiB` (recorded run in `bench/db/results_edge_w10.json`; later rebuilds of the evolving module differ by a few percent).
+`tests/db/w10_wasm32_test.aln` compiles it and checks every export against independent JS ground-truth checksums on Node.js and Bun (each reported as `[SKIP]` when absent).
+
+The same module builds as AOT `--lib` objects for 6 targets (gzip; recorded run in `bench/db/results_edge_w10.json`, later rebuilds of the evolving module differ by a few percent):
+- `wasm32-unknown-unknown`: `224.5 KiB`
+- `aarch64-apple-darwin`: `195.4 KiB`
+- `aarch64-apple-ios`: `198.4 KiB`
+- `aarch64-linux-android`: `195.9 KiB`
+- `aarch64-linux`: `195.9 KiB`
+- `x86-64-linux`: `219 KiB`
 
 ---
 
 ## 10. Formal Verification, Deterministic Chaos & Differential Fuzzing
 
-| Verification Layer | Artifact | Scope & Guarantee |
-|---|---|---|
-| **Native Certifying Verifier** (`--verify-native`) | `tests/db/verify_txns.aln` | **10 contracts, 215 VCs, 150 kernel certs** (~35 ms, pure `--caps none`): 61-bit balance transfer conservation, FCW SI commit guard, WAL non-interleaved FSM, AlienGraph refill-version fencing, O(1) `edge_count` non-negativity, overflow-safe shard modulo. |
-| **Extracted Lean 4 Proofs** (`--verify`) | `tests/db/verify_txns.aln` | **10 mechanically extracted Lean 4 theorems (`0 sorry`)** compiled directly from the Alien AST. |
-| **Hand-Modeled Lean 4 Safety Proofs** (`--verify-acr-file`) | `bench/verify/db/AlienDbSafety.lean` | **172 sealed public theorems (each with a `#print axioms` audit; `67` private helper lemmas; `0 sorry`, `0` custom axioms, only `propext` / `Quot.sound` / `Classical.choice`; kernel-checked with Lean 4.36.0), `182` public proofs with the `10` extracted via `--verify`** covering secondary index coherence, multi-txn WAL crash-recovery atomicity + fail-closed FSM, MVCC immutability + FCW SI lease/schema guards + Cahill et al. True SSI write-skew/read-only/phantom-range/sticky-GC proofs, relational optimizer rewrites, AlienGraph count exactness & post-`GraphFFlushAll` refill safety, stateful cross-shard 2PC `CoordLog` recovery & conservation, stateful `MmapTable` lifecycle ABA immunity & reader/close mutual exclusion, multi-key delta+WAL replay equivalence & LZ4 fail-closed decoding, and (Wave 9) broadcast / left join equivalence with exact `NULL` padding, distributed SSI cross-shard pivot aborts and write-skew impossibility, zero false aborts on disjoint shards, and key conservation across live range merges, and (Wave 10) distributed top-k merge equivalence, co-located and broadcast join equivalence, elastic shard merge and auto-rebalance linearizability, `cidx` order-preserving NUL-free key encoding, `aql` hash / sort-merge / nested-loop join equivalence with aggregate shard homomorphism and materialized-view refresh, `ADBW` group-commit framing with torn-tail prefix recovery and transfer conservation, and `APG1` leaf packing, cascading redistribution and `pager_schema` heap + index coherence. |
-| **Deterministic Crash Simulation & Jepsen 2PC** | `tests/db/run_db_tests.aln`, `tests/db/jepsen_2pc_test.aln` | **100 deterministic `ChaosDisk` crash seeds** (power loss, torn WAL tails, bit flips, EIO fencing) + **7 Jepsen 2PC chaos tests** (real `SIGKILL` coordinator crashes before/after `COMMIT_DECISION`, asymmetric partition + heal, delayed/dropping relay, CAS concurrent linearizability, participant log replay). |
-| **Wave 9 Chaos & Wave 10 AlienQL Suites** | `tests/db/w9_chaos_suite_test.aln`, `tests/db/aql_engine_w10_test.aln`, `tests/db/acr_dist_aql_w10_test.aln` | **600/600** corruption and torn-frame cases and **500/500** SSI chaos schedules; AQL engine, composite-index, join, window, aggregate and materialized-view checks; 8-shard distributed AQL parity against a single-snapshot reference, Cahill cross-shard SSI anomalies (write skew, committed pivot, write-write), pinned MVCC snapshots, and live split / merge / rebalance. |
-| **Wave 10 Cycle 6 AQL Property & Chaos Swarm** | `tests/db/w10_aql_chaos_c6_test.aln` | **1,600/1,600 trials, 0 failures**: 500 `cidx` composite-key ordering, NUL-freedom, `-0.0 == +0.0` and prefix / range-scan trials; 500 `aql` differential trials (hash == sort-merge == nested-loop `INNER` / `LEFT` joins, `aql-sum-ge`, `aql-agg-group`, windows, materialized-view refresh parity); 300 `acr_dist_aql` 4-8 shard schedules (Cahill cross-shard SSI write skew and cycles, online split / merge row conservation); 300 adversarial pager / WAL / JSONB / FTS / HNSW inputs (torn WAL frames, corrupt page CRCs, edge-case Unicode / empty / huge documents, malformed vector queries). |
-| **Differential & Storage/Wire Chaos Fuzzers** | `tests/db/fuzz_db_test.aln`, `tests/db/fuzz_storage_wire_test.aln` | **3,150+ seeded fuzz cases** testing packed B+Tree bulk delete/reinsert, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL binary codecs (`xa-try` 0 traps), multi-table SI schedules, SQL rendering quoting/escaping, AQL SIMD / index / scalar aggregate parity, 256-slot `fd-mmap-*` ABA exhaustion, and 1..128-entry `io_uring` batch boundaries under `--gc-size 65536`. |
+- **Native Certifying Verifier (`--verify-native`)**
+  - **Artifact**: `tests/db/verify_txns.aln`
+  - **Scope & Guarantee**: **10 contracts, 215 VCs, 150 kernel certs** (~35 ms, pure `--caps none`): 61-bit balance transfer conservation, FCW SI commit guard, WAL non-interleaved FSM, AlienGraph refill-version fencing, O(1) `edge_count` non-negativity, overflow-safe shard modulo.
+- **Extracted Lean 4 Proofs (`--verify`)**
+  - **Artifact**: `tests/db/verify_txns.aln`
+  - **Scope & Guarantee**: **10 mechanically extracted Lean 4 theorems (`0 sorry`)** compiled directly from the Alien AST.
+- **Hand-Modeled Lean 4 Safety Proofs (`--verify-acr-file`)**
+  - **Artifact**: `bench/verify/db/AlienDbSafety.lean`
+  - **Proof count & audit**: **172 sealed public theorems** (each with a `#print axioms` audit; `67` private helper lemmas; `0 sorry`, `0` custom axioms, only `propext` / `Quot.sound` / `Classical.choice`; kernel-checked with Lean 4.36.0), **`182` public proofs** with the `10` extracted via `--verify`.
+  - **Core storage, MVCC & graph**: secondary index coherence, multi-txn WAL crash-recovery atomicity + fail-closed FSM, MVCC immutability + FCW SI lease/schema guards + Cahill et al. True SSI write-skew/read-only/phantom-range/sticky-GC proofs, relational optimizer rewrites, AlienGraph count exactness & post-`GraphFFlushAll` refill safety.
+  - **2PC, mmap & Tier 2.5**: stateful cross-shard 2PC `CoordLog` recovery & conservation, stateful `MmapTable` lifecycle ABA immunity & reader/close mutual exclusion, multi-key delta+WAL replay equivalence & LZ4 fail-closed decoding.
+  - **Wave 9 distributed SSI & joins**: broadcast / left join equivalence with exact `NULL` padding, distributed SSI cross-shard pivot aborts and write-skew impossibility, zero false aborts on disjoint shards, and key conservation across live range merges.
+  - **Wave 10 distributed AQL & `cidx`**: distributed top-k merge equivalence, co-located and broadcast join equivalence, elastic shard merge and auto-rebalance linearizability, `cidx` order-preserving NUL-free key encoding, and `aql` hash / sort-merge / nested-loop join equivalence with aggregate shard homomorphism and materialized-view refresh.
+  - **Wave 10 `ADBW` & `APG1`**: `ADBW` group-commit framing with torn-tail prefix recovery and transfer conservation, plus `APG1` leaf packing, cascading redistribution and `pager_schema` heap + index coherence.
+- **Deterministic Crash Simulation & Jepsen 2PC**
+  - **Artifacts**: `tests/db/run_db_tests.aln`, `tests/db/jepsen_2pc_test.aln`
+  - **Scope & Guarantee**: **100 deterministic `ChaosDisk` crash seeds** (power loss, torn WAL tails, bit flips, EIO fencing) + **7 Jepsen 2PC chaos tests** (real `SIGKILL` coordinator crashes before/after `COMMIT_DECISION`, asymmetric partition + heal, delayed/dropping relay, CAS concurrent linearizability, participant log replay).
+- **Wave 9 Chaos & Wave 10 AlienQL Suites**
+  - **Artifacts**: `tests/db/w9_chaos_suite_test.aln`, `tests/db/aql_engine_w10_test.aln`, `tests/db/acr_dist_aql_w10_test.aln`
+  - **Scope & Guarantee**: **600/600** corruption and torn-frame cases and **500/500** SSI chaos schedules; AQL engine, composite-index, join, window, aggregate and materialized-view checks.
+  - 8-shard distributed AQL parity against a single-snapshot reference, Cahill cross-shard SSI anomalies (write skew, committed pivot, write-write), pinned MVCC snapshots, and live split / merge / rebalance.
+- **Wave 10 Cycle 6 AQL Property & Chaos Swarm**
+  - **Artifact**: `tests/db/w10_aql_chaos_c6_test.aln`
+  - **Scope & Guarantee (1,600/1,600 trials, 0 failures):**
+    - 500 `cidx` composite-key ordering, NUL-freedom, `-0.0 == +0.0` and prefix / range-scan trials.
+    - 500 `aql` differential trials (hash == sort-merge == nested-loop `INNER` / `LEFT` joins, `aql-sum-ge`, `aql-agg-group`, windows, materialized-view refresh parity).
+    - 300 `acr_dist_aql` 4-8 shard schedules (Cahill cross-shard SSI write skew and cycles, online split / merge row conservation) and 300 adversarial pager / WAL / JSONB / FTS / HNSW inputs (torn WAL frames, corrupt page CRCs, edge-case Unicode / empty / huge documents, malformed vector queries).
+- **Differential & Storage/Wire Chaos Fuzzers**
+  - **Artifacts**: `tests/db/fuzz_db_test.aln`, `tests/db/fuzz_storage_wire_test.aln`
+  - **Scope & Guarantee**: **3,150+ seeded fuzz cases** testing packed B+Tree bulk delete/reinsert, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL binary codecs (`xa-try` 0 traps), multi-table SI schedules, SQL rendering quoting/escaping.
+  - Also verifies AQL SIMD / index / scalar aggregate parity, 256-slot `fd-mmap-*` ABA exhaustion, and 1..128-entry `io_uring` batch boundaries under `--gc-size 65536`.
 
 ---
 
 ## 11. Head-to-Head Benchmarks (7 Databases + Mobile Hardware)
 
-All comparisons use identical datasets, schemas, and strictly asserted bit-exact checksums (`bench/db/bench_aliendb.aln`, `bench/db/bench_graph_alndb.aln`, `bench/db/bench_oss_dbs.cpp`, `bench/db/bench_embed_c.c`). **AlienDB (AlienQL)** is the native typed path (`exp.db.dsl` queries, `exp.db.store`, `exp.db.aql`, `exp.db.pager`, `exp.db.vector`, `exp.db.fts` and `exp.db.jsonb` called directly); AlienDB has no SQL execution path to benchmark. OSS rows come from the recorded runs named in each table; where a row was not measured it shows `--`.
+All comparisons use identical datasets, schemas, and strictly asserted bit-exact checksums (`bench/db/bench_aliendb.aln`, `bench/db/bench_graph_alndb.aln`, `bench/db/bench_oss_dbs.cpp`, `bench/db/bench_embed_c.c`).
+
+**AlienDB (AlienQL)** is the native typed path (`exp.db.dsl` queries, `exp.db.store`, `exp.db.aql`, `exp.db.pager`, `exp.db.vector`, `exp.db.fts` and `exp.db.jsonb` called directly); AlienDB has no SQL execution path to benchmark. OSS rows come from the recorded runs named in each table; where a row was not measured it shows `--`.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-1-light.svg"><img src="assets/bench/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
@@ -462,6 +607,13 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 </p>
 
 ### Linux x86-64: AlienDB (AlienQL) `-O2` vs 6 Popular Open-Source Databases (3-run median, ms)
+
+**Headline results:**
+- **Leads W1-W4a:** 500k PK **17.48 ms** (**8.3x** LMDB, **12.9x** SQLite `:memory:`, **17.2x** RocksDB), 50k SecIdx **5.55 ms** (**5.7x** LMDB), 1M columnar agg **1.03 ms** (**5.4x** LMDB, **7.7x** DuckDB, **31.1x** SQLite), 50k bulk **10.98 ms**.
+- **2k Tx (W4b):** **0.55 ms** `:mem` (**3.7x** SQLite `:mem`), **4.12 ms** buffered WAL (**2.30 ms** `gc100`), **483 ms** Tier 2 `fdatasync` (**14.7 ms** `gc50`, faster than RocksDB `514.35 ms`, LevelDB `641.89 ms`, and LMDB `2,079.15 ms`).
+
+<details>
+<summary>Full Linux x86-64 7-database benchmark table (3-run median, ms)</summary>
 
 | Engine | W1: 500k PK | W2: 50k SecIdx | W3: 20x Agg (1M) | W4a: 50k Bulk | W4b: 2k Tx (`:mem` / buffered WAL / `fdatasync`) |
 |---|---:|---:|---:|---:|---:|
@@ -474,9 +626,20 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 | **Valkey / Redis 8.0.1 (pipe)** | 283.45 | -- | -- | 38.78 | 1.60 (pipelined) / 43.77 (1-RTT) |
 | **DuckDB 1.1.3 (`:memory:`)** | 65,937.55 | 6,606.99 | 7.96 | 26.15 | 523.15 |
 
-AlienDB (AlienQL) is from `bench/db/bench_aliendb.aln`. Where OSS wins: LevelDB's buffered WAL commit (3.47 ms for 2,000 commits here; 2.78 ms vs AlienDB 3.98 ms in the Wave 10 `W4b_2k_wal` run, where AlienDB pays for its immutable `DiskDb` commit and a single-`pwrite` syscall budget per commit) and Valkey's pipelined writes (1.60 ms) beat AlienDB's 4.12 ms buffered WAL path.
+</details>
+
+AlienDB (AlienQL) is from `bench/db/bench_aliendb.aln`.
+
+Where OSS wins: LevelDB's buffered WAL commit (3.47 ms for 2,000 commits here; 2.78 ms vs AlienDB 3.98 ms in the Wave 10 `W4b_2k_wal` run, where AlienDB pays for its immutable `DiskDb` commit and a single-`pwrite` syscall budget per commit) and Valkey's pipelined writes (1.60 ms) beat AlienDB's 4.12 ms buffered WAL path.
 
 ### W7 AlienGraph Entity-Link Graph (10k Nodes, 200k Edges; 3-run median, ms)
+
+**Headline results:**
+- **Sweeps 5/5 graph operations:** Load 200k **21.83 ms** (**2.2x** DuckDB, **2.6x** LMDB), `obj_get` 200k **3.24 ms** (**13.6x** LMDB), `edge_range` 50k **6.03 ms** (**4.7x** LMDB).
+- **O(1) counts & 2-hop:** `edge_count` 200k **4.96 ms** (**8.5x** LMDB, **48.4x** SQLite3) and 2-hop 5k **2.42 ms** (**5.7x** LMDB, **12.2x** SQLite3).
+
+<details>
+<summary>Full W7 AlienGraph 6-database benchmark table (3-run median, ms)</summary>
 
 | Engine | G0: Load 200k | G1: `obj_get` 200k | G2: `edge_range` 50k | G3: `edge_count` 200k | G4: 2-Hop 5k |
 |---|---:|---:|---:|---:|---:|
@@ -487,11 +650,18 @@ AlienDB (AlienQL) is from `bench/db/bench_aliendb.aln`. Where OSS wins: LevelDB'
 | **Valkey 8.0.1 Graph (pipe)** | 145.23 | 109.51 | 67.76 | 87.05 | 30.12 |
 | **DuckDB 1.1.3 Graph** | 48.84 | 26,361.56 | 21,762.17 | 59,557.48 | 13,138.50 |
 
+</details>
+
 AlienGraph rows use the native `exp.db.graph` API (`exp.db.graph` also renders AlienGraph SQL for export only).
 
 ### W8 Native SIMD Vector Search (`exp.db.vector`, `vector_quant`, `vector_acr`)
 
 **10k x 128-d (`M=16, ef_con=100, ef_search=64, K=10`, single pinned core, median of 3 interleaved runs):**
+- **Beats C++ `hnswlib` v0.8.0 (`-O3 -march=native`) on both datasets:** Uniform **23,528 QPS** / **956 ms** build (vs `16,866` / `1,274 ms`, higher Recall@10 `0.7098` vs `0.7094`); Clustered **69,799 QPS** / **307 ms** build (vs `48,470` / `380 ms`, Recall@10 `0.9999`).
+- **Exact Flat SIMD & IVF-SQ8:** Flat Exact SIMD hits **10,614 QPS** (Uniform, `0.28 ms` build, **38x-46x** DuckDB 1.1.3); IVF-SQ8 (`nprobe=8`) hits **29,143 QPS** Uniform / **20,532 QPS** Clustered.
+
+<details>
+<summary>Full W8 10k x 128-d SIMD vector search table</summary>
 
 | Engine | Uniform Build (ms) | Uniform QPS (Recall@10) | Clustered Build (ms) | Clustered QPS (Recall@10) |
 |---|---:|---:|---:|---:|
@@ -501,15 +671,32 @@ AlienGraph rows use the native `exp.db.graph` API (`exp.db.graph` also renders A
 | **AlienDB IVF-SQ8 (`-O2`, nprobe=8)** | 284 | **29,143** (0.502) | 284 | 20,532 |
 | **DuckDB 1.1.3 (exact scan)** | 5,531 | 230-278 (1.000) | -- | -- |
 
+</details>
+
 **100k x 128-d Multi-Core Scaling & Compressed Quantization (`10,000` HNSW / `1,000` quant queries, 8 pinned cores):**
 - **1 core**: AlienDB beats `hnswlib` on all 4 metrics - Clustered build **7.76-8.10 s** vs `9.24 s`, Clustered QPS **14,585-14,884** vs `11,695`, Uniform build **18.7-20.8 s** vs `23.9 s`, Uniform QPS **9,725-10,347** vs `7,878`.
 - **4 cores**: AlienDB beats 4-thread `hnswlib` on both Clustered (`vec-shared-pool` **55,186**, `--acr` replicated **54,794** vs `42,485` QPS) and Uniform (`vec-shared-pool` **37,189**, `--acr` replicated **34,104** vs `30,282` QPS).
-- **8 cores**: Zero-copy `vec-shared-pool` (`67.6 MB` total RAM, `0.7 ms` start, bounded width `min(nq, w)`) beats 8-thread `hnswlib` on both Clustered (**111,499** vs `83,520` QPS, **+33.5%**) and Uniform (**76,128** vs `62,035` QPS, **+22.8%**); `--acr` replicated dynamic micro-batch pool (`vec-acr-pool-*`) hits **66,715** Clustered / **48,888** Uniform with chunked `<= 32 MiB` flat+graph transfer supporting `> 64 MiB` indexes.
-- **Wave 9 1M x 128-d (`bench/db/bench_vector_1m.aln` vs `bench/db/bench_vector_1m_oss.cpp`, 64-cluster SIFT-class data, exact streaming ground truth untimed, `taskset -c 0-7`)**: AlienDB (AlienQL) `CompactSq8` (`nlist=64`, `nprobe=3`, rerank 64) builds in **1,860 ms** on 1 thread with **133.5 MiB** index RAM (`216-263 MiB` peak RSS) and answers **202 QPS** with disk rerank on 1 thread / **951 QPS** on 8 threads at Recall@10 **0.9665**; `CompactBq1` reaches **3,134 / 5,594 QPS** (1T / 8T) in **26.7 MiB**. C++ `hnswlib` builds in **36,016 ms** on 8 threads with **1,228.6 MiB** peak RSS and answers **6,464 / 22,859 QPS** (1T / 8T) at Recall@10 **0.6375**: `hnswlib` wins raw QPS, AlienDB wins build time, memory and recall.
-- **Wave 9 100k x 128-d filtered HNSW**: at 1% selectivity the adaptive planner (exact SIMD pre-filter) answers **29,789 QPS** (Recall@10 **1.0000**) vs `hnswlib` filter functor **451 QPS** (0.9995); at 5% the ACORN-style 2-hop path answers **1,900 QPS** (0.9405) while `hnswlib` answers **3,125 QPS** (0.9995), so `hnswlib` wins at 5%. Build: AlienDB 7,914 ms vs `hnswlib` 10,419 ms (1 thread).
-- **100k x 128-d Compressed Quantization (`bench/db/bench_vector_quant.aln`, raw `f32` = `51.2 MB`)**: `Bq1Index` (`1.6 MB` codes = **32x smaller**) hits **25,082 QPS** raw / **8,965 QPS** (`nl=64, np=8, os=20`) + rerank (**+52.1%**); `Pq8Index` hits **0.9705** Recall@10 at `3.2 MB` (**16x smaller**) and **1.0000** Recall@10 at `6.4 MB` (**8x smaller**).
+- **8 cores**:
+  - Zero-copy `vec-shared-pool` (`67.6 MB` total RAM, `0.7 ms` start, bounded width `min(nq, w)`) beats 8-thread `hnswlib` on both Clustered (**111,499** vs `83,520` QPS, **+33.5%**) and Uniform (**76,128** vs `62,035` QPS, **+22.8%**).
+  - `--acr` replicated dynamic micro-batch pool (`vec-acr-pool-*`) hits **66,715** Clustered / **48,888** Uniform with chunked `<= 32 MiB` flat+graph transfer supporting `> 64 MiB` indexes.
+- **Wave 9 1M x 128-d (`bench/db/bench_vector_1m.aln` vs `bench/db/bench_vector_1m_oss.cpp`, 64-cluster SIFT-class data, exact streaming ground truth untimed, `taskset -c 0-7`)**:
+  - AlienDB (AlienQL) `CompactSq8` (`nlist=64`, `nprobe=3`, rerank 64) builds in **1,860 ms** on 1 thread with **133.5 MiB** index RAM (`216-263 MiB` peak RSS) and answers **202 QPS** with disk rerank on 1 thread / **951 QPS** on 8 threads at Recall@10 **0.9665**; `CompactBq1` reaches **3,134 / 5,594 QPS** (1T / 8T) in **26.7 MiB**.
+  - C++ `hnswlib` builds in **36,016 ms** on 8 threads with **1,228.6 MiB** peak RSS and answers **6,464 / 22,859 QPS** (1T / 8T) at Recall@10 **0.6375**: `hnswlib` wins raw QPS, AlienDB wins build time, memory and recall.
+- **Wave 9 100k x 128-d filtered HNSW**:
+  - At 1% selectivity the adaptive planner (exact SIMD pre-filter) answers **29,789 QPS** (Recall@10 **1.0000**) vs `hnswlib` filter functor **451 QPS** (0.9995).
+  - At 5% the ACORN-style 2-hop path answers **1,900 QPS** (0.9405) while `hnswlib` answers **3,125 QPS** (0.9995), so `hnswlib` wins at 5%. Build: AlienDB 7,914 ms vs `hnswlib` 10,419 ms (1 thread).
+- **100k x 128-d Compressed Quantization (`bench/db/bench_vector_quant.aln`, raw `f32` = `51.2 MB`)**:
+  - `Bq1Index` (`1.6 MB` codes = **32x smaller**) hits **25,082 QPS** raw / **8,965 QPS** (`nl=64, np=8, os=20`) + rerank (**+52.1%**).
+  - `Pq8Index` hits **0.9705** Recall@10 at `3.2 MB` (**16x smaller**) and **1.0000** Recall@10 at `6.4 MB` (**8x smaller**).
 
 ### W9 Pure BM25 Full-Text Search, Hybrid RRF & Binary JSONB (`exp.db.fts`, `exp.db.jsonb`, 5-run median, pinned core)
+
+**Headline results:**
+- **BM25 FTS vs SQLite 3.46.1 FTS5:** **1.51x** build (`86.13` vs `129.68 ms`), **55.0x** 1-term (`312,379 QPS`), **12.9x** 2-term AND (`239,774 QPS`), **21.2x** 3-term OR (`36,121 QPS`).
+- **JSONB GIN & Hybrid RRF:** GIN `@>` hits **39,534 QPS** (**162x** unindexed SQLite; SQLite 3-col expr idx wins `3.3x`, superseded by `JsonbExprIdx` below); Hybrid HNSW + BM25 RRF runs at **12,321 QPS** (`0.081 ms/q`).
+
+<details>
+<summary>Full W9 BM25 FTS, Hybrid RRF & JSONB table (5-run median)</summary>
 
 | Workload (20k docs Zipf corpus / 10k JSONB docs) | AlienDB (AlienQL) (`-O2`, `--caps none`) | SQLite 3.46.1 FTS5 / JSON (`-O3`) | AlienQL speedup vs SQLite |
 |---|---:|---:|---:|
@@ -521,10 +708,17 @@ AlienGraph rows use the native `exp.db.graph` API (`exp.db.graph` also renders A
 | **JSONB GIN `@>` (1,000q)** | **25.29 ms (39,534 QPS)** | 4,105.48 ms unidx (244 QPS) / 7.57 ms 3-col expr idx | **162x** vs unidx (expr idx wins **3.3x**) |
 | **Hybrid HNSW + BM25 RRF (10k x 128-d, 500q)** | **40.58 ms (12,321 QPS, 0.081 ms/q)** | -- | -- |
 
+</details>
 
 ### W10 Larger-than-RAM 4 KiB Buffer-Pool B+Tree (`exp.db.pager`, 1M rows in fixed 16 MiB pool)
 
 **1,000,000 rows, fixed 16 MiB buffer pool (`bench/db/bench_pager_alndb.aln` vs `bench/db/bench_pager_oss.cpp`, Wave 10 run, median of 5 runs, identical checksums): AlienDB sweeps RocksDB, LMDB and SQLite3 4/4.**
+
+- **Load & Gets:** **786.6 ms** Load 1M (RocksDB `892.4`, LMDB `1,675.9`, SQLite3 `1,999.0`); **411.9 ms** Point Get 1M (**1.96x** LMDB, **3.67x** SQLite3, **7.3x** RocksDB).
+- **Scans & Updates:** **9.9 ms** Range Scan 10k x 100 (**2.8x** LMDB, **9.1x** SQLite3, **16.8x** RocksDB); **118.5 ms** Random Update 200k (**1.49x** RocksDB, **5.0x** LMDB, **9.1x** SQLite3).
+
+<details>
+<summary>Full W10 1M-row 16 MiB buffer-pool B+Tree benchmark table (ms)</summary>
 
 | Engine | Load 1M (ms) | Point Get 1M (ms) | Range Scan 10k x 100 (ms) | Random Update 200k (ms) |
 |---|---:|---:|---:|---:|
@@ -533,13 +727,27 @@ AlienGraph rows use the native `exp.db.graph` API (`exp.db.graph` also renders A
 | LMDB 0.9.33 (`NOSYNC`, whole-file mmap) | 1,675.9 | 807.3 (1.96x) | 27.6 (2.8x) | 589.5 (5.0x) |
 | SQLite3 (WAL, `synchronous=OFF`, 16 MiB cache) | 1,999.0 | 1,513.4 (3.67x) | 89.8 (9.1x) | 1,073.2 (9.1x) |
 
-Ratios are the OSS time over AlienDB's. Updates use `pager-update-batch`: a stable key-sorted walk (last write wins) that locates each leaf once from a cached parent and overwrites the run in place, while full leaves cascade a redistribution through one or two neighbours before splitting (random-insert fill rises from about 89% to 93%, so the 16 MiB pool misses far less). Honest gap: single-row `pg/pager-put` loads 1M rows in `994 ms`, which still trails RocksDB's `892.4 ms`; only the batched load wins.
+</details>
 
-- **Larger-than-pool scaling (`--run scale`, fixed 16 MiB pool)**: **2M rows** (`2.2x` pool: load `5.63 s` = `355k puts/s`, get `1.87 s` = `535k gets/s`, scan `32.1 ms`, update `947 ms`, `fd 3->3, err=0`) and **5M rows** (`5.5x` pool: `22,606` pages, `2.58 s` 1M gets, `44.8 ms` scan, `fd 3->3, err=0`). Hardened by 45-check mutation-tested `tests/db/pager_chaos_test.aln` + 48-check `tests/db/w8_wal_pager_test.aln`; the WAL-logged sorted bulk load of the Wave 8 run took `37.5-38.9 ms` for 1M rows.
+Ratios are the OSS time over AlienDB's. Updates use `pager-update-batch`: a stable key-sorted walk (last write wins) that locates each leaf once from a cached parent and overwrites the run in place.
+
+Full leaves cascade a redistribution through one or two neighbours before splitting (random-insert fill rises from about 89% to 93%, so the 16 MiB pool misses far less).
+
+Honest gap: single-row `pg/pager-put` loads 1M rows in `994 ms`, which still trails RocksDB's `892.4 ms`; only the batched load wins.
+
+- **Larger-than-pool scaling (`--run scale`, fixed 16 MiB pool)**:
+  - **2M rows** (`2.2x` pool): load `5.63 s` = `355k puts/s`, get `1.87 s` = `535k gets/s`, scan `32.1 ms`, update `947 ms`, `fd 3->3, err=0`.
+  - **5M rows** (`5.5x` pool): `22,606` pages, `2.58 s` 1M gets, `44.8 ms` scan, `fd 3->3, err=0`. Hardened by 45-check mutation-tested `tests/db/pager_chaos_test.aln` + 48-check `tests/db/w8_wal_pager_test.aln`; the WAL-logged sorted bulk load of the Wave 8 run took `37.5-38.9 ms` for 1M rows.
 
 ### W10 10M-Row Variable-Schema Tables (`exp.db.pager_schema`, 16 MiB Pool)
 
 **10,000,000 rows, fixed 16 MiB pool, `168 MiB` VmHWM (`bench/db/bench_10m_pager.aln` vs `bench/db/bench_10m_oss.cpp`, ms):**
+
+- **Beats RocksDB on Load, Gets & Scans:** Load **6,220 ms** (**1.73x**), Get 1M **3,560 ms** (**1.81x**), Scan **40.6 ms** (**3.6x**).
+- **Where OSS wins:** RocksDB wins Secondary Eq (`538` vs `667 ms`) and Secondary Range (`132` vs `231 ms`); LMDB (unbounded `646 MiB` mmap) leads Load (`2,657 ms`), Gets (`1,194 ms`), and Scans (`29.8 ms`).
+
+<details>
+<summary>Full W10 10M-row variable-schema table benchmark (16 MiB pool, ms)</summary>
 
 | Engine | Load 10M | Get 1M | Scan 10k x 100 | Secondary Eq | Secondary Range |
 |---|---:|---:|---:|---:|---:|
@@ -547,20 +755,42 @@ Ratios are the OSS time over AlienDB's. Updates use `pager-update-batch`: a stab
 | RocksDB 9.7.3 | 10,738 (1.73x) | 6,451 (1.81x) | 146.1 (3.6x) | **538** | **132** |
 | LMDB 0.9.33 (unbounded `646 MiB` mmap) | **2,657** | **1,194** | **29.8** | -- | -- |
 
-AlienDB beats RocksDB on load, gets and scans with a 16 MiB pool. Honest gaps: **RocksDB wins 10M secondary-index equality and range lookups** because every `pager_schema` index candidate is re-checked against the pk's current row location, and **LMDB wins load, gets and scans at 10M** by mapping the whole `646 MiB` file instead of staying inside a fixed pool.
+</details>
+
+AlienDB beats RocksDB on load, gets and scans with a 16 MiB pool.
+
+Honest gaps: **RocksDB wins 10M secondary-index equality and range lookups** because every `pager_schema` index candidate is re-checked against the pk's current row location, and **LMDB wins load, gets and scans at 10M** by mapping the whole `646 MiB` file instead of staying inside a fixed pool.
 
 ### W10 JSONB Path-Expression Index (`JsonbExprIdx`, 10k Docs, Median of 5)
 
 **`bench/db/bench_jsonb_expr.aln` vs `bench/db/bench_jsonb_expr_sqlite.c` (SQLite 3.54.1 expression index), every result checked against an independent full scan:**
+
+- **Equality:** **317 ns** (down from `249,616 ns`, **787x**) vs SQLite 3.54.1 `705 ns` (**2.22x** speedup).
+- **10-key Range:** **1,074 ns** vs SQLite 3.54.1 `1,799 ns` (**1.68x** speedup).
+
+<details>
+<summary>Full W10 JSONB path-expression index benchmark table</summary>
 
 | Lookup | AlienDB (AlienQL) | SQLite 3.54.1 | AlienQL speedup |
 |---|---:|---:|---:|
 | **Equality** | **317 ns** (down from `249,616 ns`, **787x**) | 705 ns | **2.22x** |
 | **10-key Range** | **1,074 ns** | 1,799 ns | **1.68x** |
 
+</details>
+
 ### W10 Native `ALNR` v1 RPC vs PostgreSQL 17.2 (TCP 4-Write Transactions)
 
-**`bench/db/bench_alnr_srv.aln` + `bench/db/bench_alnr_vs_pg17.py` (`bench/db/results_alnr_vs_pg17.json`)**: every arm runs the same pgbench-style transaction (update account, teller and branch balances, insert one history row) over loopback TCP on `100,000` accounts, `1,000` transactions per client, `8` pinned CPUs, `btrfs`, from a fresh durable checkpoint; row counts and both balance sums are verified after every trial. Three arms: AlienDB `ALNR` v1 (1-RTT binary RPC), PostgreSQL 17.2 1-RTT PL/pgSQL function, and PostgreSQL 17.2 6-RTT `pgbench` SQL (extended query mode). `fsync` means `ALNR` `fdatasync` per group vs PostgreSQL `synchronous_commit=on`; `async` means `ALNR` OS append before ack plus periodic `fdatasync` vs `synchronous_commit=off`. Median TPS of 3 trials (72 verified trials in total), mean latency in ms:
+**`bench/db/bench_alnr_srv.aln` + `bench/db/bench_alnr_vs_pg17.py` (`bench/db/results_alnr_vs_pg17.json`)**:
+- **Workload & verification:** pgbench-style transaction (update account, teller and branch balances, insert one history row) over loopback TCP on `100,000` accounts, `1,000` transactions per client, `8` pinned CPUs, `btrfs`, from a fresh durable checkpoint; row counts and both balance sums are verified after every trial.
+- **Three arms:** AlienDB `ALNR` v1 (1-RTT binary RPC), PostgreSQL 17.2 1-RTT PL/pgSQL function, and PostgreSQL 17.2 6-RTT `pgbench` SQL (extended query mode).
+- **Durability modes & metric:** `fsync` means `ALNR` `fdatasync` per group vs PostgreSQL `synchronous_commit=on`; `async` means `ALNR` OS append before ack plus periodic `fdatasync` vs `synchronous_commit=off`. Median TPS of 3 trials (72 verified trials in total), mean latency in ms.
+
+**Headline results:**
+- **Beats 6-RTT SQL 8/8 & 1-RTT PL/pgSQL 6/8:** `fsync` hits **2,603 TPS** at 1c (**1.49x** PL/pgSQL, **1.96x** SQL) and **12,995 TPS** at 16c (**1.44x** / **1.49x**); `async` hits **30,544 TPS** at 1c (**2.13x** / **6.16x**) and **48,618 TPS** at 16c (**1.08x** / **2.21x**).
+- **Honest gap at 8 clients:** PostgreSQL 17.2 PL/pgSQL leads at 8 clients in both `fsync` (`7,898.9` vs `7,598.0 TPS`) and `async` (`51,698.3` vs `38,383.0 TPS`).
+
+<details>
+<summary>Full W10 ALNR v1 vs PostgreSQL 17.2 benchmark table (72 verified trials)</summary>
 
 | Mode | Clients | `ALNR` v1 TPS (ms) | PG 17.2 PL/pgSQL TPS (ms) | PG 17.2 SQL TPS (ms) | `ALNR` vs PL/pgSQL | `ALNR` vs SQL |
 |---|---:|---:|---:|---:|---:|---:|
@@ -573,11 +803,24 @@ AlienDB beats RocksDB on load, gets and scans with a 16 MiB pool. Honest gaps: *
 | `async` | 8 | 38,383.0 (0.195) | **51,698.3** (0.155) | 19,821.7 (0.404) | 0.74x | **1.94x** |
 | `async` | 16 | **48,617.5** (0.318) | 45,209.9 (0.354) | 22,010.6 (0.727) | **1.08x** | **2.21x** |
 
-`ALNR` beats the 6-RTT SQL arm in **8/8** configurations and the 1-RTT PL/pgSQL arm in **6/8**. Honest gap: **PostgreSQL 17.2 PL/pgSQL leads at 8 clients** in both modes (`7,898.9` vs `7,598.0` TPS with `fsync`, `51,698.3` vs `38,383.0` TPS `async`). `ALNR` latency is the mean client RPC duration from in-memory timings; `pgbench` latency is its summary average (no per-transaction log), so the latency columns are indicative rather than percentiles.
+</details>
+
+`ALNR` beats the 6-RTT SQL arm in **8/8** configurations and the 1-RTT PL/pgSQL arm in **6/8**. Honest gap: **PostgreSQL 17.2 PL/pgSQL leads at 8 clients** in both modes (`7,898.9` vs `7,598.0` TPS with `fsync`, `51,698.3` vs `38,383.0` TPS `async`).
+
+`ALNR` latency is the mean client RPC duration from in-memory timings; `pgbench` latency is its summary average (no per-transaction log), so the latency columns are indicative rather than percentiles.
 
 ### W10 Pure AQL `wasm32` (`exp.db.embed_wasm`) vs `sql.js` & ARM64
 
-**`bench/db/bench_wasm_vs_sqljs.mjs` + `bench/db/bench_mobile_w10.aln` (`bench/db/results_edge_w10.json`)**: 10k rows, 50k PK lookups, 10k secondary-index lookups, 50x filtered `SUM`, median of 5, identical checksums. Cold start uses a fresh child process per sample for both engines so Wasm compilation caches start cold. "In-wasm" times a batch loop inside the module; "+boundary" is the projected per-call time (in-wasm plus the measured JS-to-Wasm boundary cost):
+**`bench/db/bench_wasm_vs_sqljs.mjs` + `bench/db/bench_mobile_w10.aln` (`bench/db/results_edge_w10.json`)**: 10k rows, 50k PK lookups, 10k secondary-index lookups, 50x filtered `SUM`, median of 5, identical checksums.
+
+Cold start uses a fresh child process per sample for both engines so Wasm compilation caches start cold. "In-wasm" times a batch loop inside the module; "+boundary" is the projected per-call time (in-wasm plus the measured JS-to-Wasm boundary cost).
+
+**Headline results:**
+- **Smaller & faster queries:** **230 KB** gzip (vs `360 KB` `sql.js`, `1.57x` smaller, zero JS glue), **3.237 ms** Node cold start (`3.51x` faster), **5.876 / 9.914 ms** 50k PK lookups (**80.7x / 47.8x** faster on Node; **4.607 / 7.639 ms** vs `729.148 ms` on Bun), and **2.215 ms** 50x `SUM >=`.
+- **Included multimodal + honest gap:** HNSW (`99.40%` Recall@10), BM25, and reactive views run in-wasm; `sql.js` builds the mutable 10k-row table faster (`9.202` vs `51.951 ms` Node, `12.850` vs `35.548 ms` Bun).
+
+<details>
+<summary>Full W10 Pure AQL wasm32 vs sql.js benchmark table (Node 24.19 & Bun 1.3.11)</summary>
 
 | Workload (ms unless noted) | AlienDB Node 24.19 | `sql.js` Node 24.19 | AlienDB Bun 1.3.11 | `sql.js` Bun 1.3.11 |
 |---|---:|---:|---:|---:|
@@ -591,9 +834,18 @@ AlienDB beats RocksDB on load, gets and scans with a 16 MiB pool. Honest gaps: *
 | BM25 2k docs build / 200 queries | 1.771 / 4.480 | -- | 2.391 / 2.552 | -- |
 | Reactive view, 10k ticks | 4.492 | -- | 3.637 | -- |
 
-AlienDB is `1.57x` smaller (gzip), starts `3.51x` (Node) / `1.16x` (Bun) faster, and answers 50k PK lookups **80.7x** / **47.8x** (Node, in-wasm / +boundary) faster; HNSW Recall@10 is **99.40%** against exact brute force and BM25 matches its exact ground truth on both runtimes. Honest gap: **`sql.js` builds the mutable 10k-row table faster** (`9.202` vs `51.951 ms` on Node, `12.850` vs `35.548 ms` on Bun).
+</details>
+
+AlienDB is `1.57x` smaller (gzip), starts `3.51x` (Node) / `1.16x` (Bun) faster, and answers 50k PK lookups **80.7x** / **47.8x** (Node, in-wasm / +boundary) faster.
+
+HNSW Recall@10 is **99.40%** against exact brute force and BM25 matches its exact ground truth on both runtimes. Honest gap: **`sql.js` builds the mutable 10k-row table faster** (`9.202` vs `51.951 ms` on Node, `12.850` vs `35.548 ms` on Bun).
 
 **Native x86-64 and AArch64 (`bench/db/bench_mobile_w10.aln`, same AQL module as a static ELF):**
+- **x86-64 native highlights:** 50k PK **5.635 ms** (vs `67.330 ms` SQLite3/CPython), 10k sec idx **10.553 ms**, 50x `SUM >=` **0.910 ms**, durable pager load 10k / get 50k **3.014 / 3.822 ms** (`1.59 MB` static ELF).
+- **AArch64 portability:** same module passes under `qemu-aarch64` 11.0.3 (`1.17 MB` static ELF) with identical checksums and `99.40%` HNSW Recall@10.
+
+<details>
+<summary>Full W10 native x86-64 & AArch64 static ELF benchmark table (ms)</summary>
 
 | Workload (ms) | x86-64 Linux (median of 5) | AArch64 Linux under `qemu-aarch64` 11.0.3 user-mode emulation (median of 3) | SQLite3 3.34.1 via CPython driver, x86-64 (reference) |
 |---|---:|---:|---:|
@@ -607,13 +859,17 @@ AlienDB is `1.57x` smaller (gzip), starts `3.51x` (Node) / `1.16x` (Bun) faster,
 | Durable pager load 10k / get 50k | 3.014 / 3.822 | 29.056 / 86.136 | 7.533 / 103.690 (WAL) |
 | Static ELF size | 1,588,960 B | 1,174,816 B | -- |
 
+</details>
+
 The AArch64 column is emulated on an x86-64 host, so it shows portability and correctness rather than device speed. The SQLite3 reference includes per-lookup CPython driver overhead on point queries; SQLite3 still builds the 10k-row table faster.
 
 ### Distributed ACR, Tier 2.5 Cold Storage & Real Mobile Hardware
 
 - **Tier 2.5 Cold Mmap Segments (`bench/db/bench_tier25_cold.aln`, 2,010,000 rows: 20 cold `ACOL` segments + 10k hot)**: **1.10 ms** at 1% selectivity (`19/20` segments pruned), **1.03 ms** at 10% (`18/20` pruned), **6.06 ms** full 2M cold scan - peak live GC heap **3.19 MB** vs **32.16 MB** cold dataset payload.
 - **Multi-Shard ACR Scaling (`bench/db/bench_aliendb_acr.aln`, 1 -> 32 shards)**: **55.2M reads/s** (1 shard) -> **214.1M reads/s** (4 shards) and **3.43M writes/s** (1 shard) -> **11.43M writes/s** (4 shards), **10.03M writes/s** at 32 shards.
-- **Zero-ETL AlienDB <-> AlienDW HTAP (`bench/db/bench_htap_dw.aln`)**: 50,000-row zero-copy `ColSegment` handoff in **1.48-1.63 ms** (**71.8x-82.7x** vs row ingest); live concurrent ACR HTAP sustains **178,312 tx/s** OLTP + **1,099 rollups/s** OLAP on the same snapshot with bit-exact checksum parity (`dw=243513136 == db=243513136`).
+- **Zero-ETL AlienDB <-> AlienDW HTAP (`bench/db/bench_htap_dw.aln`)**:
+  - 50,000-row zero-copy `ColSegment` handoff in **1.48-1.63 ms** (**71.8x-82.7x** vs row ingest).
+  - Live concurrent ACR HTAP sustains **178,312 tx/s** OLTP + **1,099 rollups/s** OLAP on the same snapshot with bit-exact checksum parity (`dw=243513136 == db=243513136`).
 - **8-Shard ACR Cluster (`W5`, 160k parallel reads)**: AlienDB ACR (`8` workers) **0.36 ms** vs 8-file SQLite3 pthreads **65 ms** (**~180x**).
 - **Apple Silicon M4 Pro (`arm64` macOS, Apple `clang -O3`, `214 KiB` reactive / `263 KiB` full `--lib` Mach-O `.o`, same-process vs system `-lsqlite3`, 3-run median)**:
   - `W1` 500k PK (AlienDB includes table build): **12.28 ms** vs SQLite3 **161.63 ms** (**13.2x**).
@@ -622,7 +878,8 @@ The AArch64 column is emulated on an x86-64 host, so it shows portability and co
   - `W7` AlienGraph 200k edges (full load + G1 + G2 + G3): **16.46 ms**; `embed_reactive.aln` (`214 KiB` `.o`) verified live with Apple `clang -O3`.
 - **Android 15 AArch64 (`arm64-v8a`, static zero-libc ELF64, `425 KiB` AlienGraph / `679 KiB` Vector / `902 KiB` FTS binaries)**:
   - `W3` 1M SIMD col agg **0.96 ms**, `W4b` 2k single-txn WAL **2.91 ms** (Tier 2 `fdatasync` **4.09 ms**, group-commit `gc50` **2.26 ms**), `W7` AlienGraph load **22.03 ms**, 2-hop **3.77 ms**.
-  - **Live Android 15 Wave 6-8 Pager + PITR + FTS + JSONB + Vector (`460 KiB` pager ELF)**: 1M-row 16 MiB pool random Load **1,178 ms**, Point Get **695.9 ms (1.44M/s)**, Range Scan **16.19 ms** (beats desktop LMDB!), Update 200k **256.2 ms**, 1M WAL-logged sorted bulk load **47.02 ms (21.3M rows/s)** + `25.0 ms` ckpt; 36/36 `pitr_test` PASS; 20k-doc FTS build **109.28 ms**, 1-term BM25 **1.92 ms (260,630 QPS)**, 2-term AND **3.14 ms (159,275 QPS)**, 3-term OR **15.62 ms (32,010 QPS)**, JSONB GIN `@>` **27.41 ms (36,489 QPS)**, Hybrid HNSW+BM25 RRF **58.03 ms (8,616 QPS)**, IVF-SQ8 (Recall 1.0) **19,735 QPS**, filtered HNSW **10,500 QPS**.
+  - **Live Android 15 Wave 6-8 Pager + PITR (`460 KiB` pager ELF)**: 1M-row 16 MiB pool random Load **1,178 ms**, Point Get **695.9 ms (1.44M/s)**, Range Scan **16.19 ms** (beats desktop LMDB!), Update 200k **256.2 ms**, 1M WAL-logged sorted bulk load **47.02 ms (21.3M rows/s)** + `25.0 ms` ckpt; 36/36 `pitr_test` PASS.
+  - **Live Android 15 FTS + JSONB + Vector**: 20k-doc FTS build **109.28 ms**, 1-term BM25 **1.92 ms (260,630 QPS)**, 2-term AND **3.14 ms (159,275 QPS)**, 3-term OR **15.62 ms (32,010 QPS)**, JSONB GIN `@>` **27.41 ms (36,489 QPS)**, Hybrid HNSW+BM25 RRF **58.03 ms (8,616 QPS)**, IVF-SQ8 (Recall 1.0) **19,735 QPS**, filtered HNSW **10,500 QPS**.
 
 ---
 
@@ -635,4 +892,6 @@ The AArch64 column is emulated on an x86-64 host, so it shows portability and co
 - **Native Desktop (`exp.mvc.desktop`)**: one authoritative local `DiskDb` opened explicitly via `disk-db-open-mode` / empty-dir-only `disk-db-create`, executing app writes and local sync metadata (reserved table `65500`) in one atomic `disk-db-exec-txn-checked` transaction.
 - **AlienOS (`exp.mvc.os`)**: pure `exp.db.store` MVCC tables persisted as compact versioned JSON snapshots (`<= 65,536 B`) through an injected `/app` `FileCap`.
 
-See the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, and the 4-platform **[Universal AlienPic](../examples/alienpic/mvc/README.md)** sample sharing [`alienpic_store.aln`](../examples/alienpic/mvc/alienpic_store.aln) across every platform. For Level 2-4 apps, AlienDB also hosts the restart-durable privacy deny fence and cleanup journal (`lib/exp/privacy/erasure.aln`, tables `65510..65511`) feeding privacy-filtered AlienDW CDC (`lib/exp/mvc/warehouse.aln`) and Alien-ML (`lib/exp/mvc/ml.aln`); see the **[Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)**.
+See the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, and the 4-platform **[Universal AlienPic](../examples/alienpic/mvc/README.md)** sample sharing [`alienpic_store.aln`](../examples/alienpic/mvc/alienpic_store.aln) across every platform.
+
+For Level 2-4 apps, AlienDB also hosts the restart-durable privacy deny fence and cleanup journal (`lib/exp/privacy/erasure.aln`, tables `65510..65511`) feeding privacy-filtered AlienDW CDC (`lib/exp/mvc/warehouse.aln`) and Alien-ML (`lib/exp/mvc/ml.aln`); see the **[Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)**.
