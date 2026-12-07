@@ -11,7 +11,9 @@
   ;; Formatter manifest for benchmark sources, in the runner's original order.
   (def xrt-fmt-check-bench-files () -> (list str)
     (list
-      "bench/vib_rotor/alien_arm.aln" "bench/vib_rotor/run.aln" "bench/plasma_mhd/alien_arm.aln"
+      "bench/vib_rotor/alien_arm.aln" "bench/vib_rotor/run.aln"
+    "bench/optics_ray/alien_arm.aln"
+    "bench/optics_ray/run.aln" "bench/plasma_mhd/alien_arm.aln"
       "bench/plasma_mhd/run.aln" "bench/echem_battery/alien_arm.aln" "bench/echem_battery/run.aln"
       "bench/power_grid/alien_arm.aln" "bench/power_grid/run.aln" "bench/astro_ephem/alien_arm.aln"
       "bench/astro_ephem/run.aln" "bench/rf_network/alien_arm.aln" "bench/rf_network/run.aln"
@@ -130,7 +132,9 @@
   (def- xrt-fmt-check-test-files-a () -> (list any)
     (list
       "tests/exp_vib_rotor_test.aln" "tests/exp_vib_rotor_edge_test.aln"
-      "tests/exp_vib_rotor_review_test.aln" "tests/exp_plasma_mhd_test.aln"
+      "tests/exp_vib_rotor_review_test.aln"
+    "tests/exp_optics_ray_test.aln"
+    "tests/exp_optics_ray_edge_test.aln" "tests/exp_plasma_mhd_test.aln"
       "tests/exp_plasma_mhd_edge_test.aln" "tests/exp_plasma_mhd_review_test.aln"
       "tests/exp_echem_battery_test.aln" "tests/exp_echem_battery_edge_test.aln"
       "tests/exp_echem_battery_review_test.aln" "tests/exp_power_grid_test.aln"
