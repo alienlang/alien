@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|ecc|pcloud|sdp] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|ecc|pcloud|sdp|quad_nd] ...
 ;;;   specfn Pure real special functions, independent numerical oracles, AIR-L and SHA-256 parity, 57,600 edge trials per heap mode.
 ;;;   orbital Pure Kepler, Lambert and zonal dynamics oracles; SHA-256 parity and 51,200 edge trials per heap mode.
 ;;;   pgm     Exact HMM/CRF/tree and elimination oracles, SHA-256 parity, and 52,224 edge trials per heap mode.
@@ -3024,6 +3024,62 @@
     (transcript-parity repo-dir alien tmp-dir "exp_pcloud_scaling" "tests/exp_pcloud_scaling_test.aln")
     (run-pcloud-edge repo-dir alien tmp-dir)))
 
+;; Pinned raw IEEE-754 SHA-256 digest marker for tests/exp_quad_cubature_test.aln across all modes, cores, and ISAs.
+(def- quad-nd-digest-marker () -> str
+  "ALL_TESTS_PASSED checks=99 QUAD_SHA256=c9f9c6cacca6def35ef4141ffa284da4c157919c9216cc713119a897af470b68")
+
+;; Verifies 1-core vs 8-core deterministic SHA-256 parity for parallel HCubature ([SKIP] without taskset/8 CPUs).
+(def- run-quad-nd-cores ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((ts (sh/which "taskset"))
+         (bin (sh/path-join tmp-dir "quad_nd_cores"))
+         (eight (and (not (null ts)) (fx= (at (sh/exec-in-dir repo-dir nil (list ts "-c" "0-7" "true") "") 0) 0))))
+    (if (not eight)
+      (progn (print "[SKIP] exp_quad_cubature 1-core vs 8-core parity: taskset or 8 CPUs not available") tally)
+      (->> tally
+        (run-marker-check repo-dir "exp_quad_cubature core-parity build -O2"
+          (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                "--file" "tests/exp_quad_cubature_test.aln" "--bin" bin) nil nil)
+        (run-marker-check repo-dir "exp_quad_cubature 1-core digest (taskset -c 0)"
+          (list ts "-c" "0" bin "--call" "main") nil (quad-nd-digest-marker))
+        (run-marker-check repo-dir "exp_quad_cubature 8-core digest (taskset -c 0-7)"
+          (list ts "-c" "0-7" bin "--call" "main") nil (quad-nd-digest-marker))))))
+
+;; Builds tests/exp_quad_cubature_edge_test.aln for aarch64-linux -O2 and runs 3,000-trial smoke under qemu-aarch64.
+(def- run-quad-nd-edge-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print "[SKIP] exp_quad_cubature_edge aarch64 -O2: qemu-aarch64 not found") tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_quad_cubature_edge_a64"))
+             (t1 (run-marker-check repo-dir "exp_quad_cubature_edge build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none"
+                         "--lib-dir" "lib" "--file" "tests/exp_quad_cubature_edge_test.aln" "--bin" bin) nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_quad_cubature_edge smoke aarch64 -O2 (qemu-aarch64)"
+            (list qemu bin "--call" "smoke") nil "QUAD_EDGE_OK TRIALS=3000" t1)
+          t1)))))
+
+;; Compile the three pure quadrature/cubature modules and verify oracles, 6-way SHA-256 parity, and 56,000 edge trials.
+(def- run-quad-nd ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "quad_gk" "quad_osc" "quad_cubature"))
+    (run-reject-check repo-dir alien tmp-dir "quad-private-limits.aln" "quad raw limits constructor is private"
+      "(import exp.quad_gk :as q)\n(def main () (q/make-quadlimits 10 100 1000))\n" "not exported")
+    (run-reject-check repo-dir alien tmp-dir "quad-private-result.aln" "quad raw result constructor is private"
+      "(import exp.quad_gk :as q)\n(def main () (q/make-quadresult 1.0 0.0 1 1 t (quote ok)))\n" "not exported")
+    (run-reject-check repo-dir alien tmp-dir "quad-private-rule.aln" "quad raw rule constructor is private"
+      "(import exp.quad_osc :as q)\n(def main () (q/make-quadrule (f64-vec-make 1 0.0) (f64-vec-make 1 2.0) 1))\n" "not exported")
+    (run-reject-check repo-dir alien tmp-dir "quad-private-vecres.aln" "quad raw vec-result constructor is private"
+      "(import exp.quad_cubature :as q)\n(def main () (q/make-quadvecresult (f64-vec-make 1 0.0) (f64-vec-make 1 0.0) 1 1 t (quote ok)))\n" "not exported")
+    (run-modes repo-dir alien "exp_quad_cubature 99 analytical/SciPy/review oracles" "tests/exp_quad_cubature_test.aln"
+      (list "--strict-types" "--caps" "none") (quad-nd-digest-marker) (all-modes))
+    (transcript-parity repo-dir alien tmp-dir "exp_quad_cubature" "tests/exp_quad_cubature_test.aln")
+    (run-quad-nd-cores repo-dir alien tmp-dir)
+    (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_quad_cubature 56,000 malformed/wide-int/forged inputs"
+      "tests/exp_quad_cubature_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
+      "QUAD_EDGE_OK TRIALS=56000" (mem-limits 16777216 536870912 0) (list 'o2 'o2gc))
+    (run-quad-nd-edge-a64 repo-dir alien tmp-dir)))
+
 ;; Compile the three pure orbit modules and verify exact numerical parity and bounded malformed inputs.
 (def- run-orbital ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
@@ -5531,8 +5587,9 @@
          (st (if (or all-p (equal section "slam")) (run-slam repo-dir alien tmp-dir fd) fd))
          (wt (if (or all-p (equal section "wavelet")) (run-wavelet repo-dir alien tmp-dir st) st))
          (sch (if (or all-p (equal section "stoch")) (run-stoch repo-dir alien tmp-dir wt) wt))
-         (coding (if (or all-p (equal section "ecc")) (run-ecc repo-dir alien tmp-dir sch) sch)))
-    (if (or all-p (equal section "quantum")) (run-quantum repo-dir alien tmp-dir coding) coding)))
+         (coding (if (or all-p (equal section "ecc")) (run-ecc repo-dir alien tmp-dir sch) sch))
+         (qnd (if (or all-p (equal section "quad_nd")) (run-quad-nd repo-dir alien tmp-dir coding) coding)))
+    (if (or all-p (equal section "quantum")) (run-quantum repo-dir alien tmp-dir qnd) qnd)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -5853,7 +5910,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp"))
+        "scicomp" "stiff_dae" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -5925,7 +5982,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sdp] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|nlp_opt|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sdp|quad_nd] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
