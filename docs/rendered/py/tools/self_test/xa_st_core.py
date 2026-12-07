@@ -389,7 +389,7 @@ def xat_td_of(path):
 # !caps: (!io !fs)
 def xat_skip(tool, label, ref_path):
     td = xat_td_of(ref_path)
-    print(("  [SKIP] " + label + ": " + tool + " not found"))
+    print(("  [SKIP] " + label + ("" if al_equal(tool, "=") else (": " + tool + " not found"))))
     if al_equal(td, ""):
         None
     else:

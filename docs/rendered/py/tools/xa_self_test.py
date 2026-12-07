@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 51 fns, 0 structs | 23 effectful]
+# [Alien pure view (python) | 53 fns, 0 structs | 24 effectful]
 # effects: sys-exec=7, spawn=1
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -71,16 +71,16 @@ def xat_parse_only(cfg, v):
     else:
         return map_put(cfg, "bad-arg", ("--only expects a phase number 0..23, got '" + xat_trunc(v, 40) + "'"))
 
-# Validate and store `--jobs N` (strictly 1..16).
+# Validate and store `--jobs N` (strictly 1..64).
 def xat_parse_jobs(cfg, v):
     if ((al_len(v) > 0) and (al_len(v) <= 2) and al_truthy(xat_all_digits(v, 0, al_len(v)))):
         n = al_int(v)
-        if ((n >= 1) and (n <= 16)):
+        if ((n >= 1) and (n <= 64)):
             return map_put(cfg, "jobs", n)
         else:
-            return map_put(cfg, "bad-arg", ("--jobs expects an integer 1..16, got '" + xat_trunc(v, 40) + "'"))
+            return map_put(cfg, "bad-arg", ("--jobs expects an integer 1..64, got '" + xat_trunc(v, 40) + "'"))
     else:
-        return map_put(cfg, "bad-arg", ("--jobs expects an integer 1..16, got '" + xat_trunc(v, 40) + "'"))
+        return map_put(cfg, "bad-arg", ("--jobs expects an integer 1..64, got '" + xat_trunc(v, 40) + "'"))
 
 # Check integer membership in a phase-number list (for duplicate detection and Phase 6 cookie checks).
 def xat_int_in_list(x, xs):
@@ -164,6 +164,8 @@ def xat_parse_args_loop(args, cfg):
             return xat_parse_args_loop(tail(rem), xat_parse_phases(cfg, head(rem)))
         elif al_equal(a, "--worker"):
             return xat_parse_args_loop(rem, map_put(cfg, "worker", True))
+        elif al_equal(a, "--skip-bootstrap"):
+            return xat_parse_args_loop(rem, map_put(cfg, "skip-bootstrap", True))
         elif (al_equal(a, "--skip-out") and pairp(rem)):
             return xat_parse_args_loop(tail(rem), map_put(cfg, "skip-out", head(rem)))
         elif (al_equal(a, "--summary-out") and pairp(rem)):
@@ -184,8 +186,12 @@ def xat_parse_args_loop(args, cfg):
 # Parse CLI arguments into a config map and reject mutually exclusive `--only` + `--phases`.
 def xat_parse_args(args):
     cfg = xat_parse_args_loop(args, xat_default_cfg())
-    if ((cfg.get("bad-arg") is None) and (cfg.get("only") >= 0) and (not (cfg.get("phases") is None))):
+    if (not (cfg.get("bad-arg") is None)):
+        return cfg
+    elif ((cfg.get("only") >= 0) and (not (cfg.get("phases") is None))):
         return map_put(cfg, "bad-arg", "--only and --phases cannot be combined")
+    elif ((not (cfg.get("skip-bootstrap") is None)) and al_num_eq(cfg.get("only"), 2)):
+        return map_put(cfg, "bad-arg", "--skip-bootstrap cannot be combined with --only 2")
     else:
         return cfg
 
@@ -374,7 +380,11 @@ def xat_run_phase_list(phases, cfg, td, pexp, npass, fails, nws, nps):
     else:
         n = head(phases)
         sk0 = xat_skip_count(td)
-        e, pe2 = xat_run_phase_n(n, cfg, td, pexp)
+        e, pe2 = (
+    (xat_skip("=", "Phase 2: omitted via --skip-bootstrap", td), (sym("xat-skipped"), pexp))[-1]
+    if (al_num_eq(n, 2) and (not (cfg.get("skip-bootstrap") is None)))
+    else xat_run_phase_n(n, cfg, td, pexp)
+)
         pexp2 = (pe2 if al_num_eq(n, 1) else pexp)
         if (e is None):
             return xat_run_phase_list(tail(phases), cfg, td, pexp2, al_wrap((npass + 1)), fails, (al_wrap((nws + 1)) if (xat_skip_count(td) > sk0) else nws), nps)
@@ -520,29 +530,38 @@ def xat_build_worker_base_args(cfg):
 # Dispatch queue is ordered LPT (longest-processing-time-first) to minimize tail latency.
 def xat_lpt_phase_buckets():
     return [
-        [sym("phase"), 2, "2"],
+        [sym("phase"), 5, "6"],
         [sym("phase"), 16, "17"],
         [sym("phase"), 17, "18"],
-        [sym("phase"), 4, "5"],
         [sym("phase"), 20, "21"],
+        [sym("phase"), 2, "2"],
         [sym("phase"), 21, "22"],
-        [sym("phase"), 13, "14"],
         [sym("phase"), 14, "15"],
-        [sym("phase"), 5, "6"],
-        [sym("phase"), 9, "10"],
-        [sym("phase"), 8, "9"],
-        [sym("phase"), 11, "12"],
-        [sym("phase"), 18, "19"],
-        [sym("phase"), 15, "16"],
-        [sym("phase"), 10, "11"],
-        [sym("phase"), 0, "0"],
         [sym("phase"), 12, "13"],
+        [sym("phase"), 4, "5"],
+        [sym("phase"), 10, "11"],
+        [sym("phase"), 11, "12"],
+        [sym("phase"), 8, "9"],
+        [sym("phase"), 18, "19"],
+        [sym("phase"), 9, "10"],
+        [sym("phase"), 13, "14"],
+        [sym("phase"), 0, "0"],
+        [sym("phase"), 15, "16"],
+        [sym("phase"), 19, "20"],
         [sym("phase"), 3, "4"],
         [sym("phase"), 1, "1,3"],
-        [sym("phase"), 19, "20"],
-        [sym("phase"), 7, "8"],
-        [sym("phase"), 6, "7"]
+        [sym("phase"), 6, "7"],
+        [sym("phase"), 7, "8"]
     ]
+
+# Filter Phase 2 bucket out of LPT list when --skip-bootstrap is set.
+def xat_filter_lpt_buckets(buckets, skip_boot):
+    if (buckets is None):
+        return None
+    elif (al_truthy(skip_boot) and al_equal(al_at(head(buckets), 2), "2")):
+        return xat_filter_lpt_buckets(tail(buckets), skip_boot)
+    else:
+        return cons(head(buckets), xat_filter_lpt_buckets(tail(buckets), skip_boot))
 
 # Return the canonical ordered list of all 22 self-test phase specs (`"0"` through `"22"`, with `"1,3"` paired) for ordered output aggregation.
 def xat_canonical_specs_22():
@@ -789,6 +808,19 @@ def xat_parse_summary_file(sum_p):
             else:
                 return None
 
+# Replay worker logs in canonical 0..23 order (honoring skip-boot for bucket 2), merge skip logs, and sum pass/skip/fail counts.
+# !caps: (!io !fs)
+def xat_aggregate_buckets_sb(idx, specs, td, res_map, skip_boot, npass, fails_rev, nws, nps):
+    if (pairp(specs) and al_truthy(skip_boot) and al_equal(head(specs), "2")):
+        print("  [SKIP] Phase 2 omitted via --skip-bootstrap")
+        xat_skip("=", "Phase 2: omitted via --skip-bootstrap", td)
+        return xat_aggregate_buckets_sb(al_wrap((idx + 1)), tail(specs), td, res_map, skip_boot, npass, fails_rev, nws, al_wrap((nps + 1)))
+    elif (specs is None):
+        return [npass, reverse(fails_rev), nws, nps]
+    else:
+        one = xat_aggregate_buckets(idx, [head(specs)], td, res_map, npass, fails_rev, nws, nps)
+        return xat_aggregate_buckets_sb(al_wrap((idx + 1)), tail(specs), td, res_map, skip_boot, head(one), reverse(head(tail(one))), nth(2, one), nth(3, one))
+
 # Replay worker logs in canonical 0..23 order, merge skip logs, and sum pass/skip/fail counts across all buckets.
 # !caps: (!io !fs)
 def xat_aggregate_buckets(idx, specs, td, res_map, npass, fails_rev, nws, nps):
@@ -856,13 +888,14 @@ def xat_run_parallel_phases(cfg, td):
     rg_ok = al_eq(al_at(prep, 0), sym("ok"))
     rg_units = (al_at(prep, 2) if al_truthy(rg_ok) else None)
     rg_qemu = (al_at(prep, 3) if al_truthy(rg_ok) else "")
-    all_jobs = xat_append_list(xat_lpt_phase_buckets(), rg_units)
+    skip_boot = al_bool((not (cfg.get("skip-bootstrap") is None)))
+    all_jobs = xat_append_list(xat_filter_lpt_buckets(xat_lpt_phase_buckets(), skip_boot), rg_units)
     nj = xat_list_len(all_jobs)
     nw = (jobs if (jobs < nj) else nj)
     pids = xat_unified_spawn_workers(self(), self_exe, base_args, comp, eval_bin, rg_qemu, td, nw, None)
     rem, pend, active = xat_rg_dispatch_init(pids, all_jobs, 0, {})
     ph_map, rg_map = xat_unified_pool_loop(rem, pend, nw, {}, {}, active)
-    base_res = xat_aggregate_buckets(0, xat_canonical_specs_22(), td, ph_map, 0, None, 0, 0)
+    base_res = xat_aggregate_buckets_sb(0, xat_canonical_specs_22(), td, ph_map, skip_boot, 0, None, 0, 0)
     npass0 = head(base_res)
     fails0 = head(tail(base_res))
     nws0 = nth(2, base_res)
@@ -877,7 +910,7 @@ def xat_run_parallel_phases(cfg, td):
 
 # Return the CLI usage and environment help text for `alien-test`.
 def xat_usage_line():
-    return "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test"
+    return "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..64)] [--skip-bootstrap] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test"
 
 # Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish.
 # !caps: (!io !fs !net !exec !actors !try)

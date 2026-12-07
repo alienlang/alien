@@ -4823,7 +4823,7 @@ export function xatRunRegress(cfg: unknown, td: unknown): unknown {
   }
 }
 
-/** Construct the default test-runner configuration map (paths, jobs=6, all 24 phases). */
+/** Construct the default test-runner configuration map (paths, jobs=16, all 24 phases). */
 export function xatDefaultCfg(): unknown {
   const m = new Map();
   const m_2 = mapPut(m, "dir", "src");
@@ -4833,12 +4833,13 @@ export function xatDefaultCfg(): unknown {
   const m_6 = mapPut(m_5, "cli", "build/alien");
   const m_7 = mapPut(m_6, "regress-dir", "tests/regress");
   const m_8 = mapPut(m_7, "only", -1n);
-  const m_9 = mapPut(m_8, "jobs", 6n);
-  const m_10 = mapPut(m_9, "phases", null);
-  const m_11 = mapPut(m_10, "worker", null);
-  const m_12 = mapPut(m_11, "skip-out", "");
-  const m_13 = mapPut(m_12, "summary-out", "");
-  const m_14 = mapPut(m_13, "work-dir", "");
-  return m_14;
+  const m_9 = mapPut(m_8, "jobs", 16n);
+  const m_10 = mapPut(m_9, "skip-bootstrap", null);
+  const m_11 = mapPut(m_10, "phases", null);
+  const m_12 = mapPut(m_11, "worker", null);
+  const m_13 = mapPut(m_12, "skip-out", "");
+  const m_14 = mapPut(m_13, "summary-out", "");
+  const m_15 = mapPut(m_14, "work-dir", "");
+  return m_15;
 }
 
