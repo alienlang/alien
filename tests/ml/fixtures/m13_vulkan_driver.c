@@ -338,10 +338,78 @@ static float it_fdiv(float a, float b) {
     return a / b;
 }
 
+/* IEEE-754 binary32 -> binary16 (round-to-nearest-even) for PackHalf2x16 reference. */
+static uint16_t it_f32_to_f16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    uint32_t s = (u >> 16) & 0x8000u;
+    uint32_t e = (u >> 23) & 0xFFu;
+    uint32_t m = u & 0x7FFFFFu;
+    if (e == 255u) return (uint16_t)(s | 0x7C00u | (m ? (0x0200u | (m >> 13)) : 0u));
+    int32_t ue = (int32_t)e - 127 + 15;
+    if (ue >= 31) return (uint16_t)(s | 0x7C00u);
+    if (ue <= 0) {
+        if (ue < -10) return (uint16_t)s;
+        uint32_t sig = m | 0x800000u;
+        uint32_t sh = (uint32_t)(14 - ue);
+        uint32_t half = 1u << (sh - 1u);
+        uint32_t q = sig >> sh;
+        uint32_t rem = sig & ((1u << sh) - 1u);
+        if (rem > half || (rem == half && (q & 1u))) q++;
+        return (uint16_t)(s | q);
+    }
+    uint32_t q = m >> 13, rem = m & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) {
+        q++;
+        if (q == 0x400u) { q = 0; ue++; }
+    }
+    if (ue >= 31) return (uint16_t)(s | 0x7C00u);
+    return (uint16_t)(s | ((uint32_t)ue << 10) | q);
+}
+
+/* IEEE-754 binary16 -> binary32 for UnpackHalf2x16 reference. */
+static float it_f16_to_f32(uint16_t h) {
+    uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu, m = h & 0x3FFu, out;
+    if (e == 0u) {
+        if (m == 0u) out = s;
+        else {
+            int32_t exp = -14;
+            while ((m & 0x400u) == 0u) { m <<= 1; exp--; }
+            out = s | ((uint32_t)(exp + 127) << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else if (e == 31u) {
+        out = s | 0x7F800000u | (m ? (0x400000u | (m << 13)) : 0u);
+    } else {
+        out = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f;
+    memcpy(&f, &out, 4);
+    return f;
+}
+
 /* GLSL.std.450 extended instructions used by the emitter. */
 static bool it_ext(IDisp *d, IInv *inv, const uint32_t *ins, uint32_t wc, uint32_t at) {
     if (ins[3] != d->m->glsl) { it_fault(d, "unknown extended instruction set", at); return false; }
     uint32_t r = ins[2];
+    if (ins[4] == SpvGlslPackHalf2x16) {
+        if (wc < 6) { it_fault(d, "truncated PackHalf2x16", at); return false; }
+        float f0, f1;
+        memcpy(&f0, &inv->val[ins[5]].w[0], 4);
+        memcpy(&f1, &inv->val[ins[5]].w[1], 4);
+        uint16_t h0 = it_f32_to_f16(it_flush(f0)), h1 = it_f32_to_f16(it_flush(f1));
+        inv->val[r].w[0] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+        return true;
+    }
+    if (ins[4] == SpvGlslUnpackHalf2x16) {
+        if (wc < 6) { it_fault(d, "truncated UnpackHalf2x16", at); return false; }
+        uint32_t u = inv->val[ins[5]].w[0];
+        float f0 = it_flush(it_f16_to_f32((uint16_t)(u & 0xFFFFu)));
+        float f1 = it_flush(it_f16_to_f32((uint16_t)(u >> 16)));
+        memcpy(&inv->val[r].w[0], &f0, 4);
+        memcpy(&inv->val[r].w[1], &f1, 4);
+        return true;
+    }
     float x = it_f(inv, ins[5]);
     switch (ins[4]) {
     case SpvGlslFAbs: it_setf(inv, r, fabsf(x)); return true;
@@ -373,6 +441,7 @@ static bool it_alu(IDisp *d, IInv *inv, uint32_t op, const uint32_t *ins, uint32
     case SpvOpShiftRightLogical: if (b >= 32) break; *o = a >> b; return true;
     case SpvOpShiftLeftLogical: if (b >= 32) break; *o = a << b; return true;
     case SpvOpShiftRightArithmetic: if (b >= 32) break; *o = (uint32_t)((int32_t)a < 0 ? ~(~a >> b) : (a >> b)); return true;
+    case SpvOpBitwiseOr: *o = a | b; return true;
     case SpvOpBitwiseAnd: *o = a & b; return true;
     case SpvOpFAdd: it_setf(inv, r, fa + fb); return true;
     case SpvOpFSub: it_setf(inv, r, fa - fb); return true;
@@ -417,6 +486,10 @@ static bool it_step(IDisp *d, IInv *inv) {
     case SpvOpLoad: return it_mem(d, inv, inv->val[ins[3]], false, &inv->val[ins[2]], at);
     case SpvOpStore: return it_mem(d, inv, inv->val[ins[1]], true, &inv->val[ins[2]], at);
     case SpvOpAccessChain: return it_access_chain(d, inv, ins, wc, at);
+    case SpvOpCompositeConstruct:
+        if (wc < 4 || wc - 3u > 3u) { it_fault(d, "unsupported composite construct", at); return false; }
+        for (uint32_t i = 3; i < wc; ++i) inv->val[ins[2]].w[i - 3u] = inv->val[ins[i]].w[0];
+        return true;
     case SpvOpCompositeExtract:
         if (wc != 5 || ins[4] > 2) { it_fault(d, "unsupported composite extract", at); return false; }
         inv->val[ins[2]].w[0] = inv->val[ins[3]].w[ins[4]];
@@ -616,6 +689,10 @@ static int run_op(Backend bk, int k, void *const *ptrs, const size_t *bytes, int
         case RT_SPV_K_ROPE: st = rt_vulkan_rope_f32(g_ctx, lb.h[0], lb.h[1], lb.h[2], lb.h[3], a0, a1, a2, a3 != 0); break;
         case RT_SPV_K_GEMM: st = rt_vulkan_gemm_f32(g_ctx, lb.h[0], lb.h[1], lb.h[2], a0, a1, a2, a3 != 0, a4 != 0); break;
         case RT_SPV_K_GEMV: st = rt_vulkan_gemv_f32(g_ctx, lb.h[0], lb.h[1], lb.h[2], a0, a1, a2 != 0); break;
+        case RT_SPV_K_CAST_F32_F16: st = rt_vulkan_cast_f32_to_f16(g_ctx, lb.h[0], lb.h[1], a0); break;
+        case RT_SPV_K_CAST_F16_F32: st = rt_vulkan_cast_f16_to_f32(g_ctx, lb.h[0], lb.h[1], a0); break;
+        case RT_SPV_K_Q4_G32_GEMV: st = rt_vulkan_q4_g32_gemv(g_ctx, lb.h[0], lb.h[1], lb.h[2], lb.h[3], a0, a1, a2); break;
+        case RT_SPV_K_Q4_G32_GEMM: st = rt_vulkan_q4_g32_gemm(g_ctx, lb.h[0], lb.h[1], lb.h[2], lb.h[3], a0, a1, a2, a3); break;
         default: st = rt_vulkan_q8_0_gemv(g_ctx, lb.h[0], lb.h[1], lb.h[2], lb.h[3], a0, a1); break;
         }
         if (st == RT_VULKAN_OK) st = rt_vulkan_download(g_ctx, lb.h[out_i], ptrs[out_i], bytes[out_i]);
@@ -971,6 +1048,138 @@ static void t_gemv(Backend bk, uint32_t N, uint32_t K, bool tb, bool q8) {
     free(a); free(B); free(s); free(y); free(W); free(ref); free(mag);
 }
 
+static void t_cast(Backend bk, uint32_t n) {
+    static const float edges[] = {
+        0.0f, -0.0f, 1.0f, -1.0f, 65504.0f, 65520.0f, -1e20f, INFINITY, -INFINITY, NAN,
+        6.103515625e-5f, 5.9604644775e-8f, 1.1920928955e-7f, 3.0517578125e-5f,
+        1.00048828125f, 1.00146484375f, -3.5f, 0.33333334f, 42.25f
+    };
+    size_t ne = sizeof(edges) / sizeof(edges[0]);
+    float *x = falloc(n), *z = falloc(n);
+    uint16_t *y = (uint16_t *)calloc((size_t)n + 4u, sizeof(uint16_t));
+    if (!y) { printf("[FAIL] host OOM\n"); exit(2); }
+    for (uint32_t i = 0; i < n; ++i) x[i] = i < ne ? edges[i] : frand(-100.0f, 100.0f);
+    y[n] = 0xBEEFu;
+    uint32_t npairs = (n + 1u) >> 1;
+    uint32_t pc[1] = { n };
+    void *p1[2] = { x, y };
+    size_t b1[2] = { (size_t)n * 4u, (size_t)(n + 1u) * 2u };
+    int rc = run_op(bk, RT_SPV_K_CAST_F32_F16, p1, b1, 2, 1, pc, groups_for((npairs + 63u) / 64u), 1, n, 0, 0, 0, 0, 0.0f);
+    CHECK(rc == 0, "%s cast_f32_to_f16 n=%u dispatch", bk_name(bk), n);
+    CHECK(y[n] == 0xBEEFu, "%s cast_f32_to_f16 n=%u preserves odd-n upper half sentinel", bk_name(bk), n);
+    int bad = 0;
+    for (uint32_t i = 0; rc == 0 && i < n; ++i) {
+        uint16_t ref = it_f32_to_f16(x[i]);
+        bool ok = ((ref & 0x7FFFu) > 0x7C00u) ? ((y[i] & 0x7FFFu) > 0x7C00u) : (y[i] == ref);
+        if (!ok && bk == BK_LIVE && (ref & 0x7C00u) == 0u && (y[i] & 0x7FFFu) == 0u) ok = true; /* mobile FTZ */
+        if (!ok && bad++ < 4) printf("  cast_f32_f16[%u]: got 0x%04x ref 0x%04x\n", i, y[i], ref);
+    }
+    CHECK(bad == 0, "%s cast_f32_to_f16 n=%u (%d mismatches)", bk_name(bk), n, bad);
+    void *p2[2] = { y, z };
+    size_t b2[2] = { (size_t)(n + 1u) * 2u, (size_t)n * 4u };
+    rc = run_op(bk, RT_SPV_K_CAST_F16_F32, p2, b2, 2, 1, pc, groups_for((npairs + 63u) / 64u), 1, n, 0, 0, 0, 0, 0.0f);
+    CHECK(rc == 0, "%s cast_f16_to_f32 n=%u dispatch", bk_name(bk), n);
+    bad = 0;
+    for (uint32_t i = 0; rc == 0 && i < n; ++i) {
+        float rf = it_f16_to_f32(y[i]);
+        bool ok = isnan(rf) ? isnan(z[i]) : (memcmp(&rf, &z[i], 4) == 0);
+        if (!ok && bad++ < 4) printf("  cast_f16_f32[%u]: got %.9g ref %.9g\n", i, z[i], rf);
+    }
+    CHECK(bad == 0, "%s cast_f16_to_f32 n=%u (%d mismatches)", bk_name(bk), n, bad);
+    free(x); free(y); free(z);
+}
+
+static void t_copy_strided(Backend bk) {
+    float src[48], dst[768], ref[768];
+    for (int i = 0; i < 48; ++i) src[i] = (float)(i + 1) * 0.25f;
+    for (int i = 0; i < 768; ++i) dst[i] = ref[i] = -7.0f;
+    RtVulkanCopy3D c = { 2u, 3u, 8u, 0u, 24u, 8u, 40u, 384u, 128u };
+    for (uint32_t i0 = 0; i0 < c.n0; ++i0) {
+        for (uint32_t i1 = 0; i1 < c.n1; ++i1) {
+            memcpy(ref + c.dst_off + i0 * c.dst_s0 + i1 * c.dst_s1,
+                   src + c.src_off + i0 * c.src_s0 + i1 * c.src_s1, c.n2 * sizeof(float));
+        }
+    }
+    int rc = 0;
+    if (bk == BK_INTERP) {
+        IBind bd[2] = { { src, sizeof(src) }, { dst, sizeof(dst) } };
+        uint32_t pc[9] = {
+            c.n0, c.n1, c.n2, (uint32_t)c.src_off, (uint32_t)c.src_s0, (uint32_t)c.src_s1,
+            (uint32_t)c.dst_off, (uint32_t)c.dst_s0, (uint32_t)c.dst_s1
+        };
+        uint64_t total = (uint64_t)c.n0 * c.n1 * c.n2;
+        rc = interp_kernel(RT_SPV_K_COPY_STRIDED, bd, pc, groups_for((total + 63u) / 64u), 1);
+    } else {
+        void *ptrs[2] = { src, dst };
+        size_t bytes[2] = { sizeof(src), sizeof(dst) };
+        LiveBufs lb;
+        RtVulkanStatus st = RT_VULKAN_ERR_OOM;
+        if (live_bufs(&lb, ptrs, bytes, 2)) {
+            st = rt_vulkan_copy_strided_f32(g_ctx, lb.h[0], lb.h[1], &c);
+            if (st == RT_VULKAN_OK) st = rt_vulkan_download(g_ctx, lb.h[1], dst, sizeof(dst));
+        }
+        live_release(&lb, ptrs, 2);
+        rc = st == RT_VULKAN_OK ? 0 : -1;
+    }
+    CHECK(rc == 0, "%s copy_strided_f32 dispatch", bk_name(bk));
+    CHECK(rc == 0 && memcmp(dst, ref, sizeof(dst)) == 0, "%s copy_strided_f32 exact parity", bk_name(bk));
+}
+
+static void t_q4_gemm(Backend bk, uint32_t M, uint32_t N, uint32_t K, uint32_t G) {
+    size_t na = (size_t)M * K, nw = (size_t)N * (K / 2u), ns = (size_t)N * (K / G), nc = (size_t)M * N;
+    float *A = falloc(na), *S = falloc(ns), *C = falloc(nc);
+    uint8_t *W = (uint8_t *)calloc(nw + 4u, 1);
+    double *ref = (double *)calloc(nc ? nc : 1u, sizeof(double));
+    double *mag = (double *)calloc(nc ? nc : 1u, sizeof(double));
+    if (!W || !ref || !mag) { printf("[FAIL] host OOM\n"); exit(2); }
+    for (size_t i = 0; i < na; ++i) A[i] = (float)(sin((double)i * 0.137 + 0.25) * 0.35);
+    for (size_t i = 0; i < nw; ++i) W[i] = (uint8_t)((i * 53u + 19u) & 0xFFu);
+    for (size_t i = 0; i < ns; ++i) S[i] = (float)(cos((double)i * 0.271 + 0.1) * 0.11 + 0.023);
+    for (size_t i = 0; i < nc; ++i) C[i] = NAN;
+    uint32_t ng = K / G;
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t n = 0; n < N; ++n) {
+            double total = 0.0, gmag = 0.0;
+            for (uint32_t g = 0; g < ng; ++g) {
+                double gd = 0.0, gm = 0.0;
+                for (uint32_t k = 0; k < G; k += 2u) {
+                    uint8_t by = W[(size_t)n * (K / 2u) + (g * G + k) / 2u];
+                    double a0 = (double)A[(size_t)m * K + g * G + k];
+                    double a1 = (double)A[(size_t)m * K + g * G + k + 1u];
+                    double q0 = (double)((int)(by & 0xFu) - 8);
+                    double q1 = (double)((int)(by >> 4) - 8);
+                    gd += a0 * q0 + a1 * q1;
+                    gm += fabs(a0 * q0) + fabs(a1 * q1);
+                }
+                double sv = (double)S[(size_t)n * ng + g];
+                total += gd * sv;
+                gmag += gm * fabs(sv);
+            }
+            ref[(size_t)m * N + n] = total;
+            mag[(size_t)m * N + n] = gmag;
+        }
+    }
+    void *ptrs[4] = { A, W, S, C };
+    size_t bytes[4] = { na * 4u, nw, ns * 4u, nc * 4u };
+    uint32_t pc[4] = { M, N, K, G };
+    int rc = run_op(bk, RT_SPV_K_Q4_G32_GEMM, ptrs, bytes, 4, 3, pc, groups_for((uint64_t)M * N), 1, M, N, K, G, 0, 0.0f);
+    CHECK(rc == 0, "%s q4_g32_gemm %ux%ux%u G=%u dispatch", bk_name(bk), M, N, K, G);
+    if (rc == 0) {
+        char what[96];
+        snprintf(what, sizeof(what), "%s q4_g32_gemm %ux%ux%u G=%u", bk_name(bk), M, N, K, G);
+        cmp_dot(what, C, ref, mag, nc, 2e-6 * (K + 4u));
+    }
+    if (rc == 0 && M == 1u) {
+        float *Y = falloc(N);
+        void *p2[4] = { A, W, S, Y };
+        uint32_t pc2[3] = { N, K, G };
+        int rc2 = run_op(bk, RT_SPV_K_Q4_G32_GEMV, p2, bytes, 4, 3, pc2, groups_for(N), 1, N, K, G, 0, 0, 0.0f);
+        CHECK(rc2 == 0 && memcmp(C, Y, (size_t)N * 4u) == 0, "%s q4_g32_gemm M=1 bit-for-bit == gemv", bk_name(bk));
+        free(Y);
+    }
+    free(A); free(S); free(C); free(W); free(ref); free(mag);
+}
+
 /* Runs the full kernel case matrix (odd shapes, NaN / Inf, aliasing) on one backend. */
 static void run_kernel_suite(Backend bk) {
     int before = g_failures;
@@ -1023,7 +1232,14 @@ static void run_kernel_suite(Backend bk) {
     t_gemv(bk, 5, 37, false, true);
     t_gemv(bk, 66, 131, false, true);
     t_gemv(bk, 3, 0, false, true);
-    printf("[%s] %s kernel suite (add, swiglu, rmsnorm, softmax, rope, gemm NN/NT/TN/TT, gemv, q8_0_gemv) cap=%u\n",
+    t_cast(bk, 1);
+    t_cast(bk, 3);
+    t_cast(bk, 19);
+    t_cast(bk, 137);
+    t_copy_strided(bk);
+    t_q4_gemm(bk, 1, 17, 64, 32);
+    t_q4_gemm(bk, 7, 13, 64, 32);
+    printf("[%s] %s kernel suite (add, swiglu, rmsnorm, softmax, rope, gemm NN/NT/TN/TT, gemv, q8_0_gemv, cast, copy_strided, q4_g32_gemm) cap=%u\n",
            g_failures == before ? "PASS" : "FAIL", bk_name(bk), bk == BK_LIVE ? 65535u : g_group_cap);
 }
 

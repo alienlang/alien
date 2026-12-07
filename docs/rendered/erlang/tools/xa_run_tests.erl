@@ -3281,7 +3281,7 @@ xrt_compression_jobs(Cfg) ->
         )
     ].
 
-%% Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite.
+%% Adds the P10-MT1 and P11-MT1 multi-target ML suites (Android ELF, Apple Mach-O, WebAssembly, 15-kernel Vulkan).
 xrt_mt_ml_jobs(Cfg) ->
     Repo = maps:get("repo", Cfg, nil),
     Wd = case al_truthy(maps:get("need-cd", Cfg, nil)) of
