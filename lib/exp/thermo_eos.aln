@@ -1,0 +1,510 @@
+;;; Peng-Robinson (1976) and Soave-Redlich-Kwong cubic thermodynamics, in SI units.
+;;; Pure component parameters are (Tc in K, Pc in Pa, acentric factor); kij is row-major.
+(module exp.thermo_eos
+  (export ThermoEos thermo-eos ThermoPhase thermophase-z thermophase-roots thermophase-a thermophase-b
+          thermophase-log-phi thermophase-h-departure thermophase-s-departure
+          ThermoFlash thermoflash-kind thermoflash-beta thermoflash-x thermoflash-y thermoflash-liquid thermoflash-vapor
+          thermo-eos-solve thermo-vapor-pressure thermo-flash-pt)
+  (import result :as r)
+  (import exp.ml.math_pure :as m)
+  (import exp.raster_math :as rm)
+  (import exp.quant_math :as qm)
+
+  ;; Boxed data can be checked even when passed through a dynamic reader.
+  (struct ThermoEos (kind sym) (components f64-vec) (kij f64-vec))
+
+  ;; All compressibility roots greater than B are retained in ascending order.
+  (struct ThermoPhase (z f64) (roots f64-vec) (a f64) (b f64) (log-phi f64-vec) (h-departure f64) (s-departure f64))
+
+  ;; 'two-phase uses both roots; 'single reports the feed in both slots and beta=0 by convention.
+  (struct ThermoFlash (kind sym) (beta f64) (x f64-vec) (y f64-vec) (liquid ThermoPhase) (vapor ThermoPhase))
+
+  ;; Inline packed reads in composition and mixing loops.
+  (defmacro lane (v i) `(f64-vec-ref ,v ,i))
+
+  ;; Scalar squaring with no intermediate boxing.
+  (defmacro sq (x) `(f64* ,x ,x))
+
+  ;; Ordered domain predicate for positive quantities.
+  (defmacro positive (x) `(let ((x# ,x)) (and (f64> x# 0.0) (f64= (f64- x# x#) 0.0))))
+
+  ;; Convert a generic field to a type already certified by a predicate.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+  ;; Select the published cubic without accepting implicit aliases.
+  (def- model-kind? ((k sym)) -> bool (or (eq k 'pr) (eq k 'srk)))
+
+  ;; Positive temperatures and pressures in a range with representable reduced parameters.
+  (def- conditions? ((t0 f64) (p0 f64)) -> bool
+    (and (f64> t0 1.0e-80) (f64< t0 1.0e80) (f64> p0 1.0e-80) (f64< p0 1.0e80)))
+
+  ;; Validate constant triples before taking temperature and pressure ratios.
+  (def- components? ((c f64-vec) (i i64) (end i64)) -> bool
+    (or (fx= i end)
+        (let ((tc (lane c i)) (pc (lane c (fx+ i 1))) (w (lane c (fx+ i 2))))
+          (and (conditions? tc pc) (f64> w -1.0) (f64< w 3.0) (components? c (fx+ i 3) end)))))
+
+  ;; One-fluid mixing requires a symmetric interaction matrix and self-interaction zero.
+  (def- symmetric? ((k f64-vec) (i i64) (j i64) (n i64)) -> bool
+    (cond ((fx= i n) t)
+          ((fx= j n) (symmetric? k (fx+ i 1) (fx+ i 1) n))
+          (t (let ((v (lane k (fx+ (fx* i n) j))))
+               (and (if (fx= i j) (f64= v 0.0)
+                      (and (f64> v -5.0) (not (f64> v 1.0)) (f64= v (lane k (fx+ (fx* j n) i)))))
+                    (symmetric? k i (fx+ j 1) n))))))
+
+  ;; The 64-component hard limit bounds the quadratic interaction workspace.
+  (def- model-data? ((kind sym) (c f64-vec) (k f64-vec)) -> bool
+    (let* ((w (len c)) (n (fx/ w 3)))
+      (and (model-kind? kind) (fx> n 0) (fx<= n 64) (fx= w (fx* 3 n)) (fx= (len k) (fx* n n))
+           (components? c 0 w) (symmetric? k 0 0 n))))
+
+  ;; Build a checked one-fluid EOS parameter set.
+  (def thermo-eos ((kind sym) (components f64-vec) (kij f64-vec)) -> (r/Result ThermoEos str)
+    (if (model-data? kind components kij) (r/Ok (make-thermoeos kind components kij))
+      (r/Err "thermo: invalid EOS component or interaction data")))
+
+  ;; Certify fields and rebuild without ever using typed accessors on a forged record.
+  (def- (checked-model a) ((s a)) -> (r/Result ThermoEos str)
+    (if (and (vecp s) (fx= (len s) 4) (eq (at s 0) '__struct_exp.thermo_eos/thermoeos))
+      (let ((k (at s 1)) (c (at s 2)) (ij (at s 3)))
+        (if (and (symbolp k) (f64-vecp c) (f64-vecp ij)) (thermo-eos (narrow k) (narrow c) (narrow ij))
+          (r/Err "thermo: invalid EOS fields")))
+      (r/Err "thermo: invalid EOS record")))
+
+  ;; Fractions must be finite and nonnegative, including zero-fraction inactive components.
+  (def- valid-z? ((z f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n)
+        (let ((x (lane z i)))
+          (and (f64= (f64- x x) 0.0) (not (f64< x 0.0)) (valid-z? z (fx+ i 1) n)))))
+
+  ;; Divide by the sum directly so subnormal feeds can still be normalized.
+  (def- divide ((v f64-vec) (s f64) (i i64) (n i64) (w !f64-vec)) -> f64-vec
+    (if (fx= i n) w (divide v s (fx+ i 1) n (f64-vec-set w i (f64/ (lane v i) s)))))
+
+  ;; Use the largest fraction when the original sum would overflow.
+  (def- z-max ((z f64-vec) (i i64) (n i64) (s f64)) -> f64
+    (if (fx= i n) s (z-max z (fx+ i 1) n (rm/f64-max s (lane z i)))))
+
+  ;; Preserve mole fractions for either an already-normalized vector or positive amounts.
+  (def- normalize-z ((z f64-vec) (n i64)) -> (r/Result f64-vec str)
+    (if (not (and (fx= (len z) n) (valid-z? z 0 n))) (r/Err "thermo: invalid composition")
+      (let ((s (f64-vec-sum z)))
+        (cond ((f64= s 0.0) (r/Err "thermo: empty composition"))
+              ((positive s) (r/Ok (divide z s 0 n (f64-vec-make n 0.0))))
+              (t (let ((w (divide z (z-max z 0 n 0.0) 0 n (f64-vec-make n 0.0))))
+                   (r/Ok (divide w (f64-vec-sum w) 0 n (f64-vec-make n 0.0)))))))))
+
+  ;; Cubic denominator factors satisfy u=d1+d2 and w=d1*d2.
+  (struct Prep (n i64) (u f64) (w f64) (d1 f64) (d2 f64) (rt f64)
+               (pure f64-vec) (matrix f64-vec) (slope f64-vec))
+
+  ;; Published alpha correlation, with the PR76 rather than PR78 acentric correction.
+  (def- kappa ((omega f64) (pr bool)) -> f64
+    (if pr (f64+ 0.37464 (f64* omega (f64+ 1.54226 (f64* -0.26992 omega))))
+      (f64+ 0.480 (f64* omega (f64+ 1.574 (f64* -0.176 omega))))))
+
+  ;; Pack sqrt(Ai), T*d(sqrt(Ai))/dT at constant reduced pressure factor, and Bi.
+  (def- pure-data ((c f64-vec) (temp f64) (pressure f64) (pr bool) (i i64) (end i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i end) out
+      (let* ((j (fx+ i 1)) (k (fx+ i 2)) (tr (f64/ temp (lane c i))) (sr (f64sqrt tr))
+             (p (f64/ pressure (lane c j))) (kap (kappa (lane c k) pr))
+             (s (f64+ 1.0 (f64* kap (f64- 1.0 sr))))
+             (base (f64/ (f64sqrt (f64* (if pr 0.4572355289213822 0.4274802335403414) p)) tr))
+             (ai (f64* base (rm/f64-abs s)))
+             (dai (f64* (if (f64< s 0.0) 0.5 -0.5) (f64* base (f64* kap sr))))
+             (bi (f64* (if pr 0.07779607390388846 0.08664034996495772) (f64/ p tr))))
+        (pure-data c temp pressure pr (fx+ i 3) end
+          (f64-vec-set (f64-vec-set (f64-vec-set out i ai) j dai) k bi)))))
+
+  ;; Precompute interactions and temperature slopes once for all phase evaluations at this PT.
+  (def- matrix-data ((p f64-vec) (k f64-vec) (n i64) (id i64) (end i64) (deriv bool) (w !f64-vec)) -> f64-vec
+    (if (fx= id end) w
+      (let* ((i (fx* 3 (fx/ id n))) (j (fx* 3 (fxmod id n)))
+             (a (lane p i)) (b (lane p j)) (f (f64- 1.0 (lane k id)))
+             (v (if deriv (f64+ (f64* a (lane p (fx+ j 1))) (f64* b (lane p (fx+ i 1)))) (f64* a b))))
+        (matrix-data p k n (fx+ id 1) end deriv (f64-vec-set w id (f64* f v))))))
+
+  ;; Setup is shared by saturation, single-phase EOS and two-phase iterations.
+  (def- prepare ((model ThermoEos) (temp f64) (pressure f64)) -> Prep
+    (let* ((c (thermoeos-components model)) (k (thermoeos-kij model)) (width (len c)) (n (fx/ width 3)) (nn (fx* n n))
+           (pr (eq (thermoeos-kind model) 'pr)) (p (pure-data c temp pressure pr 0 width (f64-vec-make width 0.0))))
+      (make-prep n (if pr 2.0 1.0) (if pr -1.0 0.0) (if pr 2.414213562373095 1.0) (if pr -0.41421356237309505 0.0)
+        (f64* 8.31446261815324 temp) p (matrix-data p k n 0 nn nil (f64-vec-make nn 0.0))
+        (matrix-data p k n 0 nn t (f64-vec-make nn 0.0)))))
+
+  ;; Compute the row contractions used both in a_mix and the fugacity derivative.
+  (def- row-dot ((mat f64-vec) (z f64-vec) (o i64) (j i64) (n i64) (s f64)) -> f64
+    (if (fx= j n) s (row-dot mat z o (fx+ j 1) n (f64+ s (f64* (lane z j) (lane mat (fx+ o j)))))))
+
+  ;; Append mixed A, B and the physical temperature derivative T da/dT in reduced units.
+  (def- mix-data ((p Prep) (z f64-vec) (i i64) (n i64) (a f64) (b f64) (d f64) (w !f64-vec)) -> f64-vec
+    (if (fx= i n) (f64-vec-set (f64-vec-set (f64-vec-set w n a) (fx+ n 1) b) (fx+ n 2) d)
+      (let* ((o (fx* i n)) (zi (lane z i)) (bi (lane (prep-pure p) (fx+ (fx* 3 i) 2)))
+             (s (row-dot (prep-matrix p) z o 0 n 0.0)) (sd (row-dot (prep-slope p) z o 0 n 0.0)))
+        (mix-data p z (fx+ i 1) n (f64+ a (f64* zi s)) (f64+ b (f64* zi bi)) (f64+ d (f64* zi sd))
+          (f64-vec-set w i s)))))
+
+  ;; Return the real cube root with a final Newton polish.
+  (def- cbrt ((x f64)) -> f64
+    (if (f64= x 0.0) 0.0
+      (let* ((a (rm/f64-abs x)) (y (m/exp (f64/ (m/log a) 3.0)))
+             (u (f64/ (f64+ (f64* 2.0 y) (f64/ a (sq y))) 3.0)))
+        (if (f64< x 0.0) (f64* -1.0 u) u))))
+
+  ;; Improve cancellation in small liquid roots while keeping the analytic branch.
+  (def- polish ((z f64) (b f64) (c f64) (d f64) (left i64)) -> f64
+    (if (fx= left 0) z
+      (let* ((p (f64+ (f64* z (f64+ (f64* z (f64+ z b)) c)) d))
+             (dp (f64+ (f64* z (f64+ (f64* 3.0 z) (f64* 2.0 b))) c))
+             (step (f64/ p dp)))
+        (if (and (f64= (f64- step step) 0.0) (f64< (rm/f64-abs step) (f64+ 1.0e-8 (f64* 0.25 (rm/f64-abs z)))))
+          (polish (f64- z step) b c d (fx- left 1)) z))))
+
+  ;; Keep only physical roots, dropping duplicate critical roots at binary64 resolution.
+  (def- roots-filter ((xs (list f64)) (b f64) (c f64) (d f64) (bound f64) (prev f64) (out (list f64))) -> f64-vec
+    (if (null xs) (f64-vec-from-list (reverse out))
+      (let ((z (polish (car xs) b c d 3)))
+        (if (and (f64> z bound) (f64> z (f64+ prev (f64* 1.0e-14 (rm/f64-abs prev)))))
+          (roots-filter (cdr xs) b c d bound z (cons z out))
+          (roots-filter (cdr xs) b c d bound prev out)))))
+
+  ;; Cardano's trigonometric form avoids complex cancellation when three real roots exist.
+  (def- cubic ((b f64) (c f64) (d f64) (bound f64)) -> f64-vec
+    (let* ((third (f64/ b 3.0)) (pp (f64- c (f64* b third)))
+           (qq (f64+ d (f64* third (f64- (f64* 2.0 (sq third)) c))))
+           (q (f64* -0.5 qq)) (p (f64/ pp 3.0)) (disc (f64+ (sq q) (f64* p (sq p)))))
+      (if (and (f64< p 0.0) (not (f64> disc 0.0)))
+        (let* ((rad (f64* 2.0 (f64sqrt (f64* -1.0 p))))
+               (theta (f64/ (rm/f64-atan2 (f64sqrt (rm/f64-max 0.0 (f64* -1.0 disc))) q) 3.0))
+               (z0 (f64- (f64* rad (m/cos (f64+ theta 2.0943951023931957))) third))
+               (z1 (f64- (f64* rad (m/cos (f64- theta 2.0943951023931957))) third))
+               (z2 (f64- (f64* rad (m/cos theta)) third)))
+          (roots-filter (list z0 z1 z2) b c d bound bound nil))
+        (let* ((s (f64sqrt (rm/f64-max 0.0 disc))) (u (cbrt (if (f64< q 0.0) (f64- q s) (f64+ q s))))
+               (v (if (f64= u 0.0) 0.0 (f64/ (f64* -1.0 p) u))))
+          (roots-filter (list (f64- (f64+ u v) third)) b c d bound bound nil)))))
+
+  ;; At low pressure the depressed-cubic discriminant loses the two small roots to cancellation.
+  ;; Obtain the isolated vapor root first and deflate via the product and quadratic coefficients.
+  (def- dilute-roots ((b f64) (c f64) (d f64) (bound f64)) -> f64-vec
+    (let* ((z (polish 1.0 b c d 4)) (t0 (f64/ (f64* -1.0 d) z)) (s (f64/ (f64- t0 c) z))
+           (disc (f64- (sq s) (f64* 4.0 t0))))
+      (if (f64< disc 0.0) (roots-filter (list z) b c d bound bound nil)
+        (let* ((h (f64sqrt disc)) (q (f64* -0.5 (if (f64< s 0.0) (f64- s h) (f64+ s h))))
+               (v (if (f64= q 0.0) 0.0 (f64/ t0 q))))
+          (roots-filter (if (f64< q v) (list q v z) (list v q z)) b c d bound bound nil)))))
+
+  ;; Convert the unified EOS into a monic compressibility cubic.
+  (def- eos-roots ((p Prep) (a f64) (b f64)) -> f64-vec
+    (let* ((ub (f64* (prep-u p) b)) (wb2 (f64* (prep-w p) (sq b))) (s (f64+ 1.0 b))
+           (c2 (f64- ub s)) (c1 (f64+ a (f64- wb2 (f64* ub s)))) (c0 (f64* -1.0 (f64+ (f64* wb2 s) (f64* a b)))))
+      (if (and (f64< a 1.0e-5) (f64< b 1.0e-6)) (dilute-roots c2 c1 c0 b) (cubic c2 c1 c0 b))))
+
+  ;; Evaluate L = A log((Z+d1 B)/(Z+d2 B))/((d1-d2) B) even as B tends to zero.
+  (def- attractive ((p Prep) (a f64) (b f64) (z f64)) -> f64
+    (let* ((den (f64+ z (f64* (prep-d2 p) b))) (x (f64/ (f64* (f64- (prep-d1 p) (prep-d2 p)) b) den))
+           (s (if (f64< x 1.0e-8) (f64- 1.0 (f64* 0.5 x)) (f64/ (qm/log1p x) x))))
+      (f64* (f64/ a den) s)))
+
+  ;; Molar residual Gibbs energy divided by RT, for phase ranking at fixed composition.
+  (def- gibbs ((p Prep) (a f64) (b f64) (z f64)) -> f64
+    (f64- (f64- (f64- z 1.0) (m/log (f64- z b))) (attractive p a b z)))
+
+  ;; The middle root is mechanically unstable and is not selected.
+  (def- select-root ((p Prep) (a f64) (b f64) (roots f64-vec) (phase sym)) -> f64
+    (let ((lo (lane roots 0)) (hi (lane roots (fx- (len roots) 1))))
+      (cond ((eq phase 'liquid) lo) ((eq phase 'vapor) hi) ((f64= lo hi) lo)
+            ((f64< (gibbs p a b lo) (gibbs p a b hi)) lo) (t hi))))
+
+  ;; The residual chemical potential uses the derivative of the one-fluid attraction.
+  (def- fugacity ((p Prep) (w f64-vec) (i i64) (n i64) (a f64) (b f64) (z f64) (l f64) (lg f64)
+                   (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((bi (f64/ (lane (prep-pure p) (fx+ (fx* i 3) 2)) b))
+             (shape (if (f64= a 0.0) 0.0 (f64- (f64* 2.0 (f64/ (lane w i) a)) bi)))
+             (val (f64- (f64- (f64* bi (f64- z 1.0)) lg) (f64* l shape))))
+        (fugacity p w (fx+ i 1) n a b z l lg (f64-vec-set out i val)))))
+
+  ;; Finish a physical root with fugacity coefficients and molar departure properties.
+  (def- state ((p Prep) (w f64-vec) (n i64) (a f64) (b f64) (roots f64-vec) (phase sym)) -> (r/Result ThermoPhase str)
+    (let* ((z (select-root p a b roots phase)) (lg (m/log (f64- z b))) (l (attractive p a b z))
+           (dl (if (f64= a 0.0) 0.0 (f64* (f64/ (lane w (fx+ n 2)) a) l)))
+           (h (f64* (prep-rt p) (f64+ (f64- (f64- z 1.0) l) dl)))
+           (s (f64* 8.31446261815324 (f64+ lg dl)))
+           (phi (fugacity p w 0 n a b z l lg (f64-vec-make n 0.0))) (sum (f64-vec-sum phi)))
+      (if (and (f64= (f64- sum sum) 0.0) (f64= (f64- h h) 0.0) (f64= (f64- s s) 0.0))
+        (r/Ok (make-thermophase z roots a b phi h s)) (r/Err "thermo: nonfinite departure or fugacity"))))
+
+  ;; The PT workspace is reused for the feed and both flash daughter compositions.
+  (def- solve-at ((p Prep) (z f64-vec) (phase sym)) -> (r/Result ThermoPhase str)
+    (let* ((n (prep-n p)) (w (mix-data p z 0 n 0.0 0.0 0.0 (f64-vec-make (fx+ n 3) 0.0)))
+           (a (lane w n)) (b (lane w (fx+ n 1))))
+      (if (and (f64> b 0.0) (f64< b 1.0e10) (not (f64< a 0.0)) (f64< a 1.0e20))
+        (let ((roots (eos-roots p a b)))
+          (if (fx> (len roots) 0) (state p w n a b roots phase) (r/Err "thermo: no physical cubic roots")))
+        (r/Err "thermo: reduced EOS parameters out of range"))))
+
+  ;; Select 'stable by minimum residual Gibbs energy, or request either metastable endpoint.
+  (def (thermo-eos-solve a) ((eos a) (temp f64) (pressure f64) (z f64-vec) (phase sym)) -> (r/Result ThermoPhase str)
+    (if (not (and (conditions? temp pressure) (or (eq phase 'stable) (eq phase 'liquid) (eq phase 'vapor))))
+      (r/Err "thermo: invalid temperature, pressure or phase")
+      (match (checked-model eos)
+        ((r/Err e) (r/Err e))
+        ((r/Ok s)
+         (let ((p (prepare s temp pressure)))
+           (match (normalize-z z (prep-n p))
+             ((r/Err e) (r/Err e)) ((r/Ok x) (solve-at p x phase))))))))
+
+  ;; Derivative of dimensionless P*b/(RT) with respect to v/b.
+  (def- spin-derivative ((v f64) (c f64) (u f64) (w f64)) -> f64
+    (let ((d (f64+ (f64* v (f64+ v u)) w)))
+      (f64- (f64/ (f64* c (f64+ (f64* 2.0 v) u)) (sq d)) (f64/ 1.0 (sq (f64- v 1.0))))))
+
+  ;; Locate the outer stationary volume, bounding the search even for extreme pressures.
+  (def- spin-right ((v f64) (c f64) (u f64) (w f64) (left i64)) -> f64
+    (cond ((f64< (spin-derivative v c u w) 0.0) v) ((fx= left 0) -1.0)
+          (t (spin-right (f64* 2.0 v) c u w (fx- left 1)))))
+
+  ;; The two sign-changing derivative brackets separate the metastable volume branches.
+  (def- spin-bisect ((lo f64) (hi f64) (c f64) (u f64) (w f64) (increasing bool) (left i64)) -> f64
+    (let ((mid (f64+ lo (f64* 0.5 (f64- hi lo)))))
+      (cond ((or (fx= left 0) (f64= mid lo) (f64= mid hi)) mid)
+            ((if increasing (f64< (spin-derivative mid c u w) 0.0) (f64> (spin-derivative mid c u w) 0.0))
+             (spin-bisect mid hi c u w increasing (fx- left 1)))
+            (t (spin-bisect lo mid c u w increasing (fx- left 1))))))
+
+  ;; Transform a spinodal volume to its pressure scaled by b/(RT).
+  (def- spin-pressure ((v f64) (c f64) (u f64) (w f64)) -> f64
+    (f64- (f64/ 1.0 (f64- v 1.0)) (f64/ c (f64+ (f64* v (f64+ v u)) w))))
+
+  ;; At fixed T the pure-component fugacity gap is a difference of residual Gibbs energies.
+  (def- sat-gap ((p Prep) (c f64) (b f64)) -> f64
+    (let* ((a (f64* c b)) (zs (eos-roots p a b)))
+      (if (fx= (len zs) 3)
+        (f64- (gibbs p a b (lane zs 0)) (gibbs p a b (lane zs 2))) (f64/ 0.0 0.0))))
+
+  ;; Geometric bisection resolves low saturation pressures without an arbitrary pressure grid.
+  (def- sat-bisect ((p Prep) (c f64) (lo f64) (hi f64) (scale f64) (left i64)) -> (r/Result f64 str)
+    (let* ((mid (f64sqrt (f64* lo hi))) (d (sat-gap p c mid)))
+      (cond ((not (f64= (f64- d d) 0.0)) (r/Err "thermo: unresolved saturation roots"))
+            ((f64< (rm/f64-abs d) 2.0e-14) (r/Ok (f64* scale mid)))
+            ((or (fx= left 0) (f64= mid lo) (f64= mid hi)) (r/Err "thermo: saturation did not converge"))
+            ((f64> d 0.0) (sat-bisect p c mid hi scale (fx- left 1)))
+            (t (sat-bisect p c lo mid scale (fx- left 1))))))
+
+  ;; Use the spinodals to bracket coexistence without sampling through single-root regions.
+  (def- saturation ((e ThermoEos) (temp f64) (left i64)) -> (r/Result f64 str)
+    (let* ((comp (thermoeos-components e)) (tc (lane comp 0)) (pc (lane comp 1)))
+      (if (not (and (fx= (len comp) 3) (f64< temp tc))) (r/Err "thermo: saturation needs a subcritical pure component")
+        (let* ((p (prepare e temp pc)) (p0 (prep-pure p)) (b (lane p0 2)) (c (f64/ (sq (lane p0 0)) b))
+               (u (prep-u p)) (w (prep-w p)) (vc (if (eq (thermoeos-kind e) 'pr) 3.951373035591441 3.847322101863073)))
+          (if (not (f64> (spin-derivative vc c u w) 0.0)) (r/Err "thermo: no separated spinodals")
+            (let ((vr (spin-right (f64* 2.0 vc) c u w 80)))
+              (if (not (f64> vr vc)) (r/Err "thermo: spinodal outside numerical range")
+                (let* ((vl (spin-bisect 1.000000000000001 vc c u w t 80)) (vv (spin-bisect vc vr c u w nil 80))
+                       (hi0 (spin-pressure vv c u w)) (lo0 (rm/f64-max (f64* hi0 1.0e-14) (spin-pressure vl c u w)))
+                       (pad (f64* 1.0e-6 (f64- hi0 lo0)))
+                       (lo (if (f64> lo0 (f64* hi0 1.0e-13)) (f64+ lo0 pad) lo0)) (hi (f64- hi0 pad)))
+                  (if (and (f64> lo 0.0) (f64> hi lo) (f64> (sat-gap p c lo) 0.0) (f64< (sat-gap p c hi) 0.0))
+                    (sat-bisect p c lo hi (f64/ pc b) left) (r/Err "thermo: saturation outside representable bracket"))))))))))
+
+  ;; Pure vapor pressure in Pa; no liquid-vapor split is claimed at or above Tc.
+  (def (thermo-vapor-pressure a) ((eos a) (temp f64) (budget int)) -> (r/Result f64 str)
+    (if (not (and (fixnump budget) (fx>= budget 1) (fx<= budget 1024) (conditions? temp 1.0)))
+      (r/Err "thermo: invalid saturation temperature or budget")
+      (match (checked-model eos) ((r/Err e) (r/Err e)) ((r/Ok s) (saturation s temp budget)))))
+
+  ;; Wilson estimates provide a reproducible seed, never a phase-classification oracle.
+  (def- wilson ((c f64-vec) (temp f64) (pressure f64) (i i64) (n i64) (w !f64-vec)) -> f64-vec
+    (if (fx= i n) w
+      (let* ((a (fx* 3 i)) (tc (lane c a)) (pc (lane c (fx+ a 1))) (om (lane c (fx+ a 2)))
+             (lnk (f64+ (f64- (m/log pc) (m/log pressure))
+                    (f64* (f64* 5.373 (f64+ 1.0 om)) (f64- 1.0 (f64/ tc temp))))))
+        (wilson c temp pressure (fx+ i 1) n (f64-vec-set w i (rm/f64-clamp lnk -40.0 40.0))))))
+
+  ;; TPD iterations work with unnormalized trial abundances and then normalize for the EOS.
+  (def- exp-weight ((z f64-vec) (a f64-vec) (b f64-vec) (sign f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((zi (lane z i)) (g (f64* sign (f64- (lane a i) (lane b i))))
+             (y (if (f64= zi 0.0) 0.0 (f64* zi (m/exp (rm/f64-clamp g -500.0 500.0))))))
+        (exp-weight z a b sign (fx+ i 1) n (f64-vec-set out i y)))))
+
+  ;; The current trial TPD is meaningful even before stationary iteration has converged.
+  (def- tpd ((z f64-vec) (trial f64-vec) (l0 f64-vec) (l1 f64-vec) (i i64) (n i64) (s f64)) -> f64
+    (if (fx= i n) s
+      (let ((x (lane z i)) (y (lane trial i)))
+        (if (or (f64= x 0.0) (f64= y 0.0)) (tpd z trial l0 l1 (fx+ i 1) n s)
+          (tpd z trial l0 l1 (fx+ i 1) n
+            (f64+ s (f64* y (f64+ (f64- (m/log y) (m/log x)) (f64- (lane l1 i) (lane l0 i))))))))))
+
+  ;; Infinity norm for convergence of composition and equilibrium residuals.
+  (def- distance ((a f64-vec) (b f64-vec) (i i64) (n i64) (d f64)) -> f64
+    (if (fx= i n) d
+      (distance a b (fx+ i 1) n (rm/f64-max d (rm/f64-abs (f64- (lane a i) (lane b i)))))))
+
+  ;; An unstable trial supplies a flash seed; a converged nonnegative TPD supplies a stability vote.
+  (struct Probe (trial f64-vec) (unstable bool))
+
+  ;; The two Wilson initializations use the same minimum-Gibbs surface as the feed.
+  (def- probe ((p Prep) (z f64-vec) (l0 f64-vec) (trial f64-vec) (left i64)) -> (r/Result Probe str)
+    (match (solve-at p trial 'stable)
+      ((r/Err e) (r/Err e))
+      ((r/Ok f)
+       (let* ((n (prep-n p)) (l1 (thermophase-log-phi f)) (dist (tpd z trial l0 l1 0 n 0.0)))
+         (if (f64< dist -1.0e-10) (r/Ok (make-probe trial t))
+           (let* ((w (exp-weight z l0 l1 1.0 0 n (f64-vec-make n 0.0))) (s (f64-vec-sum w)))
+             (if (not (positive s)) (r/Err "thermo: nonfinite stability trial")
+               (let ((y (divide w s 0 n (f64-vec-make n 0.0))))
+                 (cond ((and (f64= (f64- dist dist) 0.0)
+                             (or (f64< (distance y z 0 n 0.0) 1.0e-9)
+                                 (f64< (distance y trial 0 n 0.0) 1.0e-9)))
+                        (r/Ok (make-probe y nil)))
+                       ((fx= left 0) (r/Err "thermo: stability test did not converge"))
+                       (t (probe p z l0 y (fx- left 1))))))))))))
+
+  ;; Generate positive equilibrium ratios in a domain that keeps RR denominators representable.
+  (def- ratios ((logk f64-vec) (i i64) (n i64) (w !f64-vec)) -> f64-vec
+    (if (fx= i n) w
+      (ratios logk (fx+ i 1) n (f64-vec-set w i (m/exp (rm/f64-clamp (lane logk i) -60.0 60.0))))))
+
+  ;; This convex form stays positive even for K << machine epsilon at beta=1.
+  (defmacro rr-den (k beta) `(f64+ (f64- 1.0 ,beta) (f64* ,beta ,k)))
+
+  ;; Rachford-Rice function and negative slope, with each term evaluated in one pass.
+  (def- rr ((z f64-vec) (k f64-vec) (beta f64) (i i64) (n i64) (f f64) (df f64)) -> (pair f64 f64)
+    (if (fx= i n) (cons f df)
+      (let* ((ki (lane k i)) (zi (lane z i)) (r (f64/ (f64- ki 1.0) (rr-den ki beta))) (v (f64* zi r)))
+        (rr z k beta (fx+ i 1) n (f64+ f v) (f64- df (f64* v r))))))
+
+  ;; Newton steps stay inside a bisection bracket; RR is monotone for nontrivial K.
+  (def- rr-root ((z f64-vec) (k f64-vec) (n i64) (b f64) (lo f64) (hi f64) (left i64)) -> f64
+    (let* ((q (rr z k b 0 n 0.0 0.0)) (f (car q)) (d (cdr q)))
+      (if (or (f64< (rm/f64-abs f) 1.0e-16) (fx= left 0)) b
+        (let* ((l (if (f64> f 0.0) b lo)) (h (if (f64< f 0.0) b hi)) (mid (f64* 0.5 (f64+ l h)))
+               (v (f64- b (f64/ f d))))
+          (if (or (f64= mid l) (f64= mid h)) mid
+            (rr-root z k n (if (and (f64> v l) (f64< v h)) v mid) l h (fx- left 1)))))))
+
+  ;; A scalar shift of logK restores an interior RR bracket without changing selectivity.
+  (def- rr-center ((z f64-vec) (k f64-vec) (n i64)) -> f64
+    (let* ((a (f64+ 1.0 (car (rr z k 0.0 0 n 0.0 0.0))))
+           (b (f64- 1.0 (car (rr z k 1.0 0 n 0.0 0.0)))))
+      (if (and (positive a) (positive b)) (f64* 0.5 (f64- (m/log b) (m/log a))) 0.0)))
+
+  ;; Shift all active and inactive ratios consistently.
+  (def- add-constant ((x f64-vec) (a f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out (add-constant x a (fx+ i 1) n (f64-vec-set out i (f64+ (lane x i) a)))))
+
+  ;; Compute both daughter fractions from the same denominator to conserve each species.
+  (def- daughters ((z f64-vec) (k f64-vec) (b f64) (i i64) (n i64) (x !f64-vec) (y !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx= i n) (cons x y)
+      (let* ((ki (lane k i)) (xi (f64/ (lane z i) (rr-den ki b))) (yi (f64* ki xi)))
+        (daughters z k b (fx+ i 1) n (f64-vec-set x i xi) (f64-vec-set y i yi)))))
+
+  ;; Update logK with the fugacity difference; absent components do not affect convergence.
+  (def- update-k ((z f64-vec) (lk f64-vec) (l f64-vec) (v f64-vec) (i i64) (n i64) (d f64)
+                   (w !f64-vec)) -> (pair f64-vec f64)
+    (if (fx= i n) (cons w d)
+      (let* ((x (f64- (lane l i) (lane v i)))
+             (delta (if (f64= (lane z i) 0.0) d (rm/f64-max d (rm/f64-abs (f64- x (lane lk i)))))))
+        (update-k z lk l v (fx+ i 1) n delta (f64-vec-set w i x)))))
+
+  ;; Return the original composition on its minimum-Gibbs root, not a trivial daughter.
+  (def- single ((z f64-vec) (feed ThermoPhase)) -> ThermoFlash
+    (make-thermoflash 'single 0.0 z z feed feed))
+
+  ;; Execute one simultaneous substitution after an interior Rachford-Rice solution.
+  (def- flash-iterate ((p Prep) (z f64-vec) (feed ThermoPhase) (lk f64-vec) (left i64) (recentering bool)) -> (r/Result ThermoFlash str)
+    (let* ((n (prep-n p)) (k (ratios lk 0 n (f64-vec-make n 0.0)))
+           (f0 (car (rr z k 0.0 0 n 0.0 0.0))) (f1 (car (rr z k 1.0 0 n 0.0 0.0))))
+      (cond ((fx= left 0) (r/Err "thermo: flash did not converge"))
+            ((and (f64> f0 0.0) (f64< f1 0.0))
+             (let* ((b (rr-root z k n 0.5 0.0 1.0 80))
+                    (xy (daughters z k b 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
+               (flash-phases p z feed lk xy b (fx- left 1))))
+            (recentering (r/Err "thermo: no nontrivial Rachford-Rice bracket"))
+            (t (flash-iterate p z feed (add-constant lk (rr-center z k n) 0 n (f64-vec-make n 0.0)) (fx- left 1) t)))))
+
+  ;; Relative Gibbs energy is the phase-fraction-weighted TPD, avoiding subtraction of large totals.
+  (def- finish-flash ((z f64-vec) (feed ThermoPhase) (x f64-vec) (y f64-vec) (beta f64)
+                       (l ThermoPhase) (v ThermoPhase) (n i64)) -> ThermoFlash
+    (let* ((l0 (thermophase-log-phi feed))
+           (dx (tpd z x l0 (thermophase-log-phi l) 0 n 0.0))
+           (dy (tpd z y l0 (thermophase-log-phi v) 0 n 0.0))
+           (dg (f64+ (f64* (f64- 1.0 beta) dx) (f64* beta dy))))
+      (cond ((not (f64< dg 0.0)) (single z feed))
+            ((f64> (thermophase-z l) (thermophase-z v))
+             (make-thermoflash 'two-phase (f64- 1.0 beta) y x v l))
+            (t (make-thermoflash 'two-phase beta x y l v)))))
+
+  ;; Evaluate the stable root of each daughter before checking equilibrium or accepting a split.
+  (def- flash-phases ((p Prep) (z f64-vec) (feed ThermoPhase) (lk f64-vec) (xy (pair f64-vec f64-vec))
+                      (beta f64) (left i64)) -> (r/Result ThermoFlash str)
+    (let ((x (car xy)) (y (cdr xy)) (n (prep-n p)))
+      (match (solve-at p x 'stable)
+        ((r/Err e) (r/Err e))
+        ((r/Ok l)
+         (match (solve-at p y 'stable)
+           ((r/Err e) (r/Err e))
+           ((r/Ok v)
+            (let* ((next (update-k z lk (thermophase-log-phi l) (thermophase-log-phi v) 0 n 0.0 (f64-vec-make n 0.0)))
+                   (gap (distance x y 0 n 0.0)))
+              (cond ((f64< gap 1.0e-8) (r/Ok (single z feed)))
+                    ((f64< (cdr next) 2.0e-12) (r/Ok (finish-flash z feed x y beta l v n)))
+                    (t (flash-iterate p z feed (car next) left nil))))))))))
+
+  ;; Convert an unstable trial composition into a targeted seed if Wilson has no RR bracket.
+  (def- trial-k ((z f64-vec) (x f64-vec) (sgn f64) (i i64) (n i64) (w !f64-vec)) -> f64-vec
+    (if (fx= i n) w
+      (let ((zi (lane z i)) (xi (lane x i)))
+        (trial-k z x sgn (fx+ i 1) n
+          (f64-vec-set w i (if (and (f64> zi 0.0) (f64> xi 0.0)) (f64* sgn (f64- (m/log xi) (m/log zi))) 0.0))))))
+
+  ;; Recognize a physically checked split while allowing another initialization after a failed attempt.
+  (def- split? ((candidate (r/Result ThermoFlash str))) -> bool
+    (match candidate ((r/Ok f) (eq (thermoflash-kind f) 'two-phase)) ((r/Err _) nil)))
+
+  ;; Wilson is normally an efficient seed; if it fails, use the actual unstable trial.
+  (def- flash-seed ((p Prep) (z f64-vec) (feed ThermoPhase) (w f64-vec) (q Probe) (sgn f64) (left i64))
+                   -> (r/Result ThermoFlash str)
+    (let* ((n (prep-n p)) (k (ratios w 0 n (f64-vec-make n 0.0)))
+           (rr? (and (f64> (car (rr z k 0.0 0 n 0.0 0.0)) 0.0) (f64< (car (rr z k 1.0 0 n 0.0 0.0)) 0.0)))
+           (first (if rr? (flash-iterate p z feed w left nil) (r/Err "thermo: Wilson has no interior bracket"))))
+      (if (split? first) first
+        (let* ((seed (trial-k z (probe-trial q) sgn 0 n (f64-vec-make n 0.0)))
+               (second (flash-iterate p z feed seed left nil)))
+          (if (or (split? second) (r/err-p first)) second first)))))
+
+  ;; Distinguish an inconclusive probe from a converged nonnegative TPD.
+  (def- flash-trial ((p Prep) (z f64-vec) (feed ThermoPhase) (w f64-vec) (sgn f64) (budget i64))
+                    -> (r/Result ThermoFlash str)
+    (let* ((n (prep-n p)) (zero (f64-vec-make n 0.0)) (a (exp-weight z w zero sgn 0 n (f64-vec-make n 0.0)))
+           (x (divide a (f64-vec-sum a) 0 n (f64-vec-make n 0.0))))
+      (match (probe p z (thermophase-log-phi feed) x budget)
+        ((r/Err e) (r/Err e))
+        ((r/Ok q) (if (probe-unstable q) (flash-seed p z feed w q sgn budget) (r/Ok (single z feed)))))))
+
+  ;; A failed first probe does not suppress the other Wilson initialization.
+  (def- flash-start ((e ThermoEos) (p Prep) (temp f64) (pressure f64) (z f64-vec) (budget i64)) -> (r/Result ThermoFlash str)
+    (match (solve-at p z 'stable)
+      ((r/Err e) (r/Err e))
+      ((r/Ok f)
+       (let ((n (prep-n p)))
+         (if (fx= n 1) (r/Ok (single z f))
+           (let* ((w (wilson (thermoeos-components e) temp pressure 0 n (f64-vec-make n 0.0)))
+                  (v (flash-trial p z f w 1.0 budget)))
+             (if (split? v) v
+               (let ((l (flash-trial p z f w -1.0 budget)))
+                 (cond ((split? l) l) ((r/err-p v) v) (t l))))))))))
+
+  ;; PT flash with Michelsen trial phases, safeguarded RR Newton and fugacity substitution.
+  (def (thermo-flash-pt a) ((eos a) (temp f64) (pressure f64) (feed f64-vec) (budget int)) -> (r/Result ThermoFlash str)
+    (if (not (and (fixnump budget) (fx>= budget 1) (fx<= budget 1024) (conditions? temp pressure)))
+      (r/Err "thermo: invalid flash conditions or iteration budget")
+      (match (checked-model eos)
+        ((r/Err e) (r/Err e))
+        ((r/Ok s)
+         (let ((p (prepare s temp pressure)))
+           (match (normalize-z feed (prep-n p))
+             ((r/Err e) (r/Err e)) ((r/Ok z) (flash-start s p temp pressure z budget)))))))))

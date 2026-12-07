@@ -1813,7 +1813,7 @@
                          "bench/delaunay/alien_arm.aln" "bench/delaunay/run.aln"
                          "bench/hull3d/alien_arm.aln" "bench/hull3d/run.aln"
                          "bench/spatial/alien_arm.aln" "bench/spatial/run.aln"
-                         "bench/nbody/alien_arm.aln" "bench/nbody/run.aln"
+                         "bench/nbody/alien_arm.aln" "bench/nbody/run.aln" "bench/md_thermo/alien_arm.aln" "bench/md_thermo/run.aln"
                          "bench/cheb/alien_arm.aln" "bench/cheb/run.aln"
                          "bench/ann/alien_arm.aln" "bench/ann/run.aln"
                          "bench/cone/alien_arm.aln" "bench/cone/run.aln"
@@ -1929,7 +1929,7 @@
         "tests/exp_delaunay_voronoi_test.aln" "tests/exp_delaunay_voronoi_edge_test.aln"
         "tests/exp_hull3d_tet_test.aln" "tests/exp_hull3d_tet_edge_test.aln"
         "tests/exp_spatial_test.aln" "tests/exp_spatial_edge_test.aln" "tests/exp_spatial_review_test.aln"
-                         "tests/exp_nbody_test.aln" "tests/exp_nbody_edge_test.aln"
+                         "tests/exp_nbody_test.aln" "tests/exp_nbody_edge_test.aln" "tests/exp_md_thermo_test.aln" "tests/exp_md_thermo_edge_test.aln" "tests/exp_md_thermo_review_test.aln"
                         "tests/exp_ann_test.aln" "tests/exp_ann_edge_test.aln"
                         "tests/exp_binfmt_test.aln" "tests/exp_binfmt_hostile_test.aln" "tests/exp_binfmt_oracle_test.aln"
                         "tests/exp_audio_test.aln" "tests/exp_audio_hostile_test.aln" "tests/exp_audio_oracle_test.aln"
@@ -2201,8 +2201,7 @@
     (xrt-cmd-job "exp-git-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "git")) env-s wd nil)
     (xrt-cmd-job "exp-flatbuffers-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "flatbuffers")) env-s wd nil)
-    (xrt-cmd-job "exp-cheb-test" ""
-      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cheb")) env-s wd nil)))
+    (xrt-cmd-job "exp-cheb-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cheb")) env-s wd nil)))
 ;; Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
 (def- xrt-wave1-exp-jobs-b (repo env-s wd)
   (list (xrt-cmd-job "exp-sph-xpbd-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sph_xpbd")) env-s wd nil)
@@ -2261,6 +2260,7 @@
     (xrt-cmd-job "exp-pgm-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pgm")) env-s wd nil)
     (xrt-cmd-job "exp-spatial-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "spatial")) env-s wd nil)
     (xrt-cmd-job "exp-nbody-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "nbody")) env-s wd nil)
+    (xrt-cmd-job "exp-md-thermo-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "md_thermo")) env-s wd nil)
     (xrt-cmd-job "exp-cone-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cone")) env-s wd nil)
     (xrt-cmd-job "exp-sdp-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sdp")) env-s wd nil)
     (xrt-cmd-job "exp-ann-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ann")) env-s wd nil)
