@@ -1100,7 +1100,7 @@
                                           (qstream-tx-fin-sent st) (qstream-tx-max st) (qstream-tx-reset st)
                                           ch end (if (fx> dlen 0) (cons d (qstream-rx-ready st)) (qstream-rx-ready st))
                                           (fx+ (qstream-rx-ready-len st) dlen) (if fin end rxfin)
-                                          (imax high end) (qstream-rx-max st) (qstream-rx-read st) -1
+                                          (imax high end) (qstream-rx-max st) (qstream-rx-read st) (qstream-rx-reset st)
                                           (qstream-fin-delivered st))))
                    (make-streamrxres -1 "" st2 (if (fx= delta 0) fl (qflow-with-rx-data fl (fx+ (qflow-rx-data fl) delta)))))
                  (let ((ins (reasm-insert ch rxo off d (stream-chunk-cap))))
@@ -1110,7 +1110,7 @@
                                                (qstream-tx-fin-sent st) (qstream-tx-max st) (qstream-tx-reset st)
                                                (rxins-chunks ins) (rxins-off ins) (rev-onto new (qstream-rx-ready st))
                                                (fx+ (qstream-rx-ready-len st) (chunks-len new 0)) (if fin end rxfin)
-                                               (imax high end) (qstream-rx-max st) (qstream-rx-read st) -1
+                                               (imax high end) (qstream-rx-max st) (qstream-rx-read st) (qstream-rx-reset st)
                                                (qstream-fin-delivered st))))
                        (make-streamrxres -1 "" st2 (qflow-with-rx-data fl (fx+ (qflow-rx-data fl) delta))))))))))))))
 

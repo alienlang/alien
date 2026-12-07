@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 205 fns, 16 structs | 69 effectful]
+// [Alien pure view (go) | 212 fns, 16 structs | 72 effectful]
 // effects: spawn=6
 package acr_quic
 
@@ -153,6 +153,16 @@ func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alList(xs ...any) []any { return xs }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -177,7 +187,7 @@ func alUnquote(x any) any { return x }
 
 // module acr_quic
 
-// export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fnewconnid, fretireconnid, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, qrpair, qrrpc, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicconfig-max-dgram, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quicstats-dcid, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-derive-aes128-keys, quic-derive-keys-for, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-config-with-max-datagram, quic-listen, quic-listen-cipher, quic-listen-no-mig, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-debug-acks, quic-debug-mig, quic-debug-ku, quic-connect, quic-connect-cipher, quic-migrate, quic-open-stream, quic-stream-send, quic-stream-send-async, quic-open-send, quic-stream-rpc, quic-set-goaway, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-accept-stream-data-async, quic-close, quic-stats, quic-key-update, quic-key-phase, quic-gso-stats
+// export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fnewconnid, fretireconnid, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, qrpair, qrrpc, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicconfig-max-dgram, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quicstats-dcid, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-parse-header, quic-unprotect, quic-protect-long, quic-protect-short, quic-initial-secrets, quic-derive-keys, quic-derive-aes128-keys, quic-derive-keys-for, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-config-with-max-datagram, quic-listen, quic-listen-cipher, quic-listen-no-mig, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-debug-acks, quic-debug-mig, quic-debug-ku, quic-debug-abort, quic-connect, quic-connect-cipher, quic-migrate, quic-open-stream, quic-stream-send, quic-stream-send-async, quic-open-send, quic-stream-rpc, quic-set-goaway, quic-stream-recv, quic-stream-reset, quic-stream-abort, quic-accept-stream, quic-accept-stream-async, quic-accept-stream-data-async, quic-close, quic-stats, quic-key-update, quic-key-phase, quic-gso-stats
 
 // import acr_net
 
@@ -359,6 +369,12 @@ type FHandshakeDone struct{}
 
 func (FHandshakeDone) isQFrame() {}
 
+// STREAM frame header (type with OFF/LEN/FIN bits, stream id, optional offset, explicit length).
+// local
+func streamHdr(sid int64, off int64, n int64, fin bool) string {
+	return alCat(b1((10 | (func() any { if (off > 0) { return 4 }; return 0 }() | func() any { if alTruthy(fin) { return 1 }; return 0 }()))), vlq(sid), func() any { if (off > 0) { return vlq(off) }; return "" }(), vlq(n))
+}
+
 // Wire encoding of one frame; STREAM frames always carry an explicit length.
 func quicEncodeFrame(f QFrame) string {
 	__xar_m := f
@@ -414,7 +430,7 @@ func quicEncodeFrame(f QFrame) string {
 		_ = d
 		fin := __xar_v.Fin
 		_ = fin
-		return alCat(b1((10 | (func() any { if (off > 0) { return 4 }; return 0 }() | func() any { if alTruthy(fin) { return 1 }; return 0 }()))), vlq(sid), func() any { if (off > 0) { return vlq(off) }; return "" }(), vlq(alLen(d)), d)
+		return alCat(streamHdr(sid, off, alLen(d), fin), d)
 	}
 	if __xar_v, ok := __xar_m.(FMaxData); ok {
 		n := __xar_v.Limit
@@ -483,11 +499,7 @@ func quicEncodeFrame(f QFrame) string {
 		_ = ft
 		reason := __xar_v.Reason
 		_ = reason
-		if alTruthy(app) {
-			return alCat(b1(29), vlq(code), vlq(alLen(reason)), reason)
-		} else {
-			return alCat(b1(28), vlq(code), vlq(ft), vlq(alLen(reason)), reason)
-		}
+		return alCat(b1(func() any { if alTruthy(app) { return 29 }; return 28 }()), vlq(code), func() any { if alTruthy(app) { return "" }; return vlq(ft) }(), vlq(alLen(reason)), reason)
 	}
 	if _, ok := __xar_m.(FHandshakeDone); ok {
 		return b1(30)
@@ -495,13 +507,32 @@ func quicEncodeFrame(f QFrame) string {
 	panic("non-exhaustive")
 }
 
-// Encode frames into chunks, preserving order.
+// Encode frames into chunks, preserving order; STREAM payloads join the final concat uncopied.
 // local
 func encFramesLoop(fs []QFrame, acc []string) string {
 	if (fs == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
-		return encFramesLoop(alTail(fs), alCons(quicEncodeFrame(alHead(fs)), acc))
+		return encFramesLoop(
+			alTail(fs),
+			func() any {
+				__xar_m := alHead(fs)
+				if __xar_v, ok := __xar_m.(FStream); ok {
+					sid := __xar_v.Sid
+					_ = sid
+					off := __xar_v.Off
+					_ = off
+					d := __xar_v.Data
+					_ = d
+					fin := __xar_v.Fin
+					_ = fin
+					return alCons(d, alCons(streamHdr(sid, off, alLen(d), fin), acc))
+				}
+				f := __xar_m
+				_ = f
+				return alCons(quicEncodeFrame(f), acc)
+			}(),
+		)
 	}
 }
 
@@ -1091,6 +1122,13 @@ type QReset struct {
 }
 
 func (QReset) isQMsg() {}
+
+type QAbort struct {
+	Sid int64
+	Code int64
+}
+
+func (QAbort) isQMsg() {}
 
 type QAcceptStream struct {
 	Reply AlPid[QReply]
@@ -1830,21 +1868,27 @@ func retxFrames(fs []QFrame, acc []QFrame) []QFrame {
 	if (fs == nil) {
 		return reverse(acc)
 	} else {
-		f := alHead(fs)
-		__xar_m := f
-		if _, ok := __xar_m.(FAck); ok {
-			return retxFrames(alTail(fs), acc)
-		}
-		if _, ok := __xar_m.(FPadding); ok {
-			return retxFrames(alTail(fs), acc)
-		}
-		if _, ok := __xar_m.(FConnClose); ok {
-			return retxFrames(alTail(fs), acc)
-		}
-		if _, ok := __xar_m.(FPathResponse); ok {
-			return retxFrames(alTail(fs), acc)
-		}
-		return retxFrames(alTail(fs), alCons(f, acc))
+		return retxFrames(
+			alTail(fs),
+			func() any {
+				__xar_m := alHead(fs)
+				if _, ok := __xar_m.(FAck); ok {
+					return acc
+				}
+				if _, ok := __xar_m.(FPadding); ok {
+					return acc
+				}
+				if _, ok := __xar_m.(FConnClose); ok {
+					return acc
+				}
+				if _, ok := __xar_m.(FPathResponse); ok {
+					return acc
+				}
+				f := __xar_m
+				_ = f
+				return alCons(f, acc)
+			}(),
+		)
 	}
 }
 
@@ -1855,17 +1899,25 @@ func liveFrames(c QConn, fs []QFrame, acc []QFrame) []QFrame {
 		return reverse(acc)
 	} else {
 		f := alHead(fs)
-		__xar_m := f
-		if __xar_v, ok := __xar_m.(FStream); ok {
-			sid := __xar_v.Sid
-			_ = sid
-			if (alHas(qconnStreams(c), sid) && alTruthy(qstreamTxReset(alGet(qconnStreams(c), sid)))) {
-				return liveFrames(c, alTail(fs), acc)
-			} else {
-				return liveFrames(c, alTail(fs), alCons(f, acc))
+		dead := func() any {
+			__xar_m := f
+			if __xar_v, ok := __xar_m.(FStream); ok {
+				sid := __xar_v.Sid
+				_ = sid
+				return alAnd(
+					alHas(qconnStreams(c), sid),
+					func() any {
+						return qstreamTxReset(alGet(qconnStreams(c), sid))
+					},
+				)
 			}
-		}
-		return liveFrames(c, alTail(fs), alCons(f, acc))
+			return nil
+		}()
+		return liveFrames(
+			c,
+			alTail(fs),
+			func() any { if alTruthy(dead) { return acc }; return alCons(f, acc) }(),
+		)
 	}
 }
 
@@ -2043,6 +2095,9 @@ func checkPartFrame(c QConn, sendSide bool, sid int64, what string) QConn {
 	)
 	if (qtx.streampartresErr(r) >= 0) {
 		return fail(c, qtx.streampartresErr(r), qtx.streampartresMsg(r))
+	} else if (alEq(qtx.streampartresStreams(r), qconnStreams(c)) &&
+		alEq(qtx.streampartresFlow(r), qconnFlow(c))) {
+		return c
 	} else {
 		return qconnWithFlow(
 			qconnWithNewStreams(qconnWithStreams(c, qtx.streampartresStreams(r)), qtx.streampartresNew(r)),
@@ -2141,6 +2196,30 @@ func resetLocal(c QConn, sid int64, code int64) QConn {
 	}
 }
 
+// Abandon sid (RFC 9000 Section 3.5): STOP_SENDING once (rx-reset -2 marks it), RESET_STREAM only while bytes or FIN are unsent.
+// local
+func abortStream(c QConn, sid int64, code int64) QConn {
+	if ((!(qconnState(c) == 1)) || (!(alHas(qconnStreams(c), sid)))) {
+		return c
+	} else {
+		st := alGet(qconnStreams(c), sid)
+		c1 := func() any {
+			if ((qstreamRxFin(st) >= 0) ||
+				(!(qstreamRxReset(st) == -1)) ||
+				(alTruthy(uniSid(sid)) && alTruthy(localSid(c, sid)))) {
+				return c
+			} else {
+				return queueFrame(putStream(c, qstreamWithRxReset(st, -2)), 2, FStopSending{Sid: sid, Code: code})
+			}
+		}()
+		if (alTruthy(qstreamTxFinSent(st)) && (qstreamTxPos(st) >= alLen(qstreamTxBuf(st)))) {
+			return c1
+		} else {
+			return resetLocal(c1, sid, code)
+		}
+	}
+}
+
 // Apply a MAX_STREAM_DATA credit and wake the stream's sender.
 // local
 func onMaxStreamData(c QConn, sid int64, n int64) QConn {
@@ -2161,7 +2240,6 @@ func onMaxStreamData(c QConn, sid int64, n int64) QConn {
 	}
 }
 
-// Validate a STOP_SENDING or MAX_STREAM_DATA frame, both about our sending part of sid.
 // Answer a PATH_CHALLENGE by prepending its PATH_RESPONSE (O(1), sent first) while fewer than
 // max-path-resps responses are queued.
 // local
@@ -2338,8 +2416,8 @@ func onAppFrame(c QConn, f QFrame) QConn {
 	if __xar_v, ok := __xar_m.(FPathResponse); ok {
 		d := __xar_v.Data
 		_ = d
-		if ((alLen(qcc.qpathChallenge(qconnPath(c))) > 0) &&
-			alTruthy(ctEq(d, qcc.qpathChallenge(qconnPath(c))))) {
+		ch := qcc.qpathChallenge(qconnPath(c))
+		if ((alLen(ch) > 0) && alTruthy(ctEq(d, ch))) {
 			return qconnWithPath(c, qcc.pathClear(qconnPath(c)))
 		} else {
 			return c
@@ -2483,6 +2561,17 @@ func commit1rttKu(c QConn, sp QSpace, rx QKeys, res qtx.Kuopenres, st int64, ku2
 	}
 }
 
+// Count a 1-RTT authentication failure; reaching the integrity limit is AEAD_LIMIT_REACHED (RFC 9001 Section 6.6).
+// local
+func openFailed(c QConn, ku2 qtx.Qkeyup) QConn {
+	c1 := qconnWithKu(c, ku2)
+	if (qtx.qkeyupRxFails(ku2) >= qtx.qkeyupIntegLimit(ku2)) {
+		return fail(c1, 15, "AEAD_LIMIT_REACHED")
+	} else {
+		return c1
+	}
+}
+
 // Unprotect a 1-RTT packet with RFC 9001 Section 6 Key Update, Section 6.4 delayed prev-phase keys,
 // and Section 6.6 AEAD integrity limit enforcement (AEAD_LIMIT_REACHED = 0x0f).
 // local
@@ -2503,12 +2592,7 @@ func on1rttPacket(c QConn, pkt string, h QHdr, now int64) QConn {
 	st := qtx.kuopenresStatus(res)
 	ku2 := qtx.kuopenresKu(res)
 	if (st == 0) {
-		c1 := qconnWithKu(c, ku2)
-		if (qtx.qkeyupRxFails(ku2) >= qtx.qkeyupIntegLimit(ku2)) {
-			return fail(c1, 15, "AEAD_LIMIT_REACHED")
-		} else {
-			return c1
-		}
+		return openFailed(c, ku2)
 	} else if ((st == 2) && (!(qconnState(c) == 1))) {
 		return fail(c, 14, "KEY_UPDATE_ERROR")
 	} else if ((st == 2) && alTruthy(reservedSet(nil, qtx.kuopenresB0(res)))) {
@@ -2615,21 +2699,17 @@ func pktLoop(c QConn, d string, now int64) QConn {
 // Find a PATH_RESPONSE matching want in fs.
 // local
 func hasPathResp(fs []QFrame, want string) bool {
-	if (fs == nil) {
-		return nil
-	} else {
-		__xar_m := alHead(fs)
-		if __xar_v, ok := __xar_m.(FPathResponse); ok {
-			d := __xar_v.Data
-			_ = d
-			if alTruthy(ctEq(d, want)) {
-				return true
-			} else {
-				return hasPathResp(alTail(fs), want)
-			}
-		}
-		return hasPathResp(alTail(fs), want)
-	}
+	return ((!(fs == nil)) &&
+		(alTruthy(func() any {
+				__xar_m := alHead(fs)
+				if __xar_v, ok := __xar_m.(FPathResponse); ok {
+					d := __xar_v.Data
+					_ = d
+					return ctEq(d, want)
+				}
+				return nil
+			}()) ||
+			alTruthy(hasPathResp(alTail(fs), want))))
 }
 
 // Extract the first PATH_CHALLENGE token in fs, or "".
@@ -2680,12 +2760,7 @@ func onMigDgram(c QConn, d string, ip string, port int64, now int64) QConn {
 			st := qtx.kuopenresStatus(res)
 			ku2 := qtx.kuopenresKu(res)
 			if (st == 0) {
-				c1 := qconnWithKu(c, ku2)
-				if (qtx.qkeyupRxFails(ku2) >= qtx.qkeyupIntegLimit(ku2)) {
-					return fail(c1, 15, "AEAD_LIMIT_REACHED")
-				} else {
-					return c1
-				}
+				return openFailed(c, ku2)
 			} else if alTruthy(reservedSet(nil, qtx.kuopenresB0(res))) {
 				if (st == 2) {
 					return fail(c, 10, "reserved header bits set")
@@ -2824,6 +2899,28 @@ func quicDebugFrames(cfg QuicConfig, client bool, i int64, fs []QFrame) []int64 
 		alLen(qspacePending(qconnSp2(c))),
 		qflowRxMaxData(qconnFlow(c)),
 	}
+}
+
+// Test hook: abort (twice when abort, taking in-order then out-of-order STREAM data in between) bidi stream 0 of a fresh
+// client, its "GET" request buffered or sent with FIN (sent), then consume n bytes; return the frames queued for 1-RTT.
+func quicDebugAbort(cfg QuicConfig, sent bool, abort bool, n int64) []QFrame {
+	st := qstreamWithTxFin(newStream(0, 65536, 65536), true)
+	c0 := putStream(
+		qconnWithState(debugConn(true, "", 0, cfg, sha256("acr_quic debug")), 1),
+		func() any { if alTruthy(sent) { return qstreamWithTxFinSent(qstreamWithTxOff(st, 3), true) }; return qstreamWithTxBuf(st, "GET") }(),
+	)
+	c1 := func() any {
+		if alTruthy(abort) {
+			return abortStream(
+				streamRx(streamRx(abortStream(c0, 0, 268), 0, 0, "ab", nil), 0, 10, "xy", nil),
+				0,
+				268,
+			)
+		} else {
+			return c0
+		}
+	}()
+	return qspacePending(qconnSp2(func() any { if alHas(qconnStreams(c1), 0) { return consumeCredit(c1, alGet(qconnStreams(c1), 0), n) }; return c1 }()))
 }
 
 // Feed datagrams into conn (from its peer address) one at a time, recording (err-code ack-pending recv)
@@ -3081,31 +3178,24 @@ func nextPacket(c QConn, i int64) struct{ Head QConn; Tail []QFrame } {
 	baseRoom := func() any { if (i == 2) { return qtx.appFrameRoom(quicconfigMaxDgram(qconnCfg(c)), qflowPeerMaxUdp(qconnFlow(c))) }; return 1080 }()
 	room := alWrap((baseRoom - func() any { if (ack == nil) { return 0 }; return alLen(quicEncodeFrame(alHead(ack))) }()))
 	can := ((qcongProbes(cc) > 0) || (alWrap((qcongBif(cc) + 1200)) <= qcongCwnd(cc)))
-	sp1 := qspaceWithAckPending(sp, nil)
-	if (!alTruthy(can)) {
-		return struct{ Head QConn; Tail []QFrame }{Head: func() any { if alTruthy(qspaceAckPending(sp)) { return cset(c, i, sp1) }; return c }(), Tail: ack}
-	} else if (qspacePending(sp1) == nil) {
-		c0 := func() any { if alTruthy(qspaceAckPending(sp)) { return cset(c, i, sp1) }; return c }()
-		if ((i == 2) && (qconnState(c0) == 1) && (!(qconnSendq(c0) == nil))) {
-			fr := fillStreams(c0, room, nil, 0)
-			return struct{ Head QConn; Tail []QFrame }{Head: alHead(fr), Tail: func() any { if (ack == nil) { return reverse(alTail(fr)) }; return append(ack, reverse(alTail(fr))) }()}
+	tp := func() any { if ((!alTruthy(can)) || (qspacePending(sp) == nil)) { return alCons(nil, qspacePending(sp)) }; return takePending(qspacePending(sp), room, nil) }()
+	taken := alHead(tp)
+	c0 := func() any { if ((ack == nil) && (taken == nil)) { return c }; return cset(c, i, qspaceWithPending(qspaceWithAckPending(sp, nil), alTail(tp))) }()
+	dpr := countPathResps(taken, 0)
+	c1 := func() any { if (dpr > 0) { return qconnWithPathResps(c0, imax(0, alWrap((qconnPathResps(c0) - dpr)))) }; return c0 }()
+	fr := func() any {
+		if (alTruthy(can) && (i == 2) && (qconnState(c) == 1) && (!(qconnSendq(c1) == nil))) {
+			return fillStreams(
+				c1,
+				alWrap((room - func() any { if (taken == nil) { return 0 }; return alLen(quicEncodeFrames(taken)) }())),
+				nil,
+				0,
+			)
 		} else {
-			return struct{ Head QConn; Tail []QFrame }{Head: c0, Tail: ack}
+			return alCons(c1, nil)
 		}
-	} else {
-		tp := takePending(qspacePending(sp1), room, nil)
-		taken := alHead(tp)
-		used := alLen(quicEncodeFrames(taken))
-		c0 := cset(c, i, qspaceWithPending(sp1, alTail(tp)))
-		dpr := countPathResps(taken, 0)
-		c1 := func() any { if (dpr > 0) { return qconnWithPathResps(c0, imax(0, alWrap((qconnPathResps(c0) - dpr)))) }; return c0 }()
-		if ((i == 2) && (qconnState(c) == 1)) {
-			fr := fillStreams(c1, alWrap((room - used)), nil, 0)
-			return struct{ Head QConn; Tail []QFrame }{Head: alHead(fr), Tail: append(ack, reverse(taken), reverse(alTail(fr)))}
-		} else {
-			return struct{ Head QConn; Tail []QFrame }{Head: c1, Tail: append(ack, reverse(taken))}
-		}
-	}
+	}()
+	return struct{ Head QConn; Tail []QFrame }{Head: alHead(fr), Tail: append(ack, reverse(taken), reverse(alTail(fr)))}
 }
 
 // True when fs contains PATH_CHALLENGE or PATH_RESPONSE (must be padded to 1200 B per RFC 9000 Section 8.2.1).
@@ -3264,13 +3354,17 @@ func flushMigProbe(c QConn) QConn {
 	}
 }
 
-// Discard the spaces flagged by the handshake once their final ACKs went out.
+// Discard the spaces flagged by the handshake once their final ACKs went out (no copy when none is flagged).
 // local
 func applyDiscards(c QConn) QConn {
 	d := qconnDiscard(c)
 	c1 := func() any { if ((d & 1) == 1) { return discardSpace(c, 0) }; return c }()
 	c2 := func() any { if ((d & 2) == 2) { return discardSpace(c1, 1) }; return c1 }()
-	return qconnWithDiscard(c2, 0)
+	if (d == 0) {
+		return c
+	} else {
+		return qconnWithDiscard(c2, 0)
+	}
 }
 
 // Transmit everything that is ready in all spaces; closing connections only repeat their close.
@@ -3350,11 +3444,12 @@ func makeRdres(c QConn, status int64, data string, fin bool) RdRes {
 	return RdRes{C: c, Status: status, Data: data, Fin: fin}
 }
 
-// Raise the stream and connection receive windows after the application consumed n bytes.
+// Raise the receive windows after the application consumed n bytes; a stopped or reset stream gets only MAX_DATA.
 // local
 func consumeCredit(c QConn, st Qstream, n int64) QConn {
 	cfg := qconnCfg(c)
-	r := flowConsumeCredit(st, qconnFlow(c), quicconfigMaxStreamData(cfg), quicconfigMaxData(cfg), n)
+	w := func() any { if (qstreamRxReset(st) == -1) { return quicconfigMaxStreamData(cfg) }; return 0 }()
+	r := flowConsumeCredit(st, qconnFlow(c), w, quicconfigMaxData(cfg), n)
 	c1 := qconnWithFlow(putStream(c, creditresSt(r)), creditresFl(r))
 	c2 := func() any { if (creditresSmax(r) > 0) { return queueFrame(c1, 2, FMaxStreamData{Sid: qstreamId(st), Limit: creditresSmax(r)}) }; return c1 }()
 	if (creditresCmax(r) > 0) {
@@ -3405,19 +3500,22 @@ func readReady(c QConn, sid int64) RdRes {
 // local
 // !caps: !actors
 func replyRead(p QPend, data string, fin bool, ok bool) bool {
-	if alTruthy(qpendRpc(p)) {
-		return send(qpendReply(p), QRRpc{Tag: qpendTag(p), Sid: qpendSid(p), Data: data, Fin: fin, Ok: ok})
-	} else {
-		return send(qpendReply(p), QRData{Tag: qpendTag(p), Data: data, Fin: fin, Ok: ok})
-	}
+	return send(
+		qpendReply(p),
+		func() any { if alTruthy(qpendRpc(p)) { return QRRpc{Tag: qpendTag(p), Sid: qpendSid(p), Data: data, Fin: fin, Ok: ok} }; return QRData{Tag: qpendTag(p), Data: data, Fin: fin, Ok: ok} }(),
+	)
 }
 
-// Answer or keep pending stream reads.
+// Answer or keep pending stream reads (c is returned as is when every waiter keeps waiting).
 // local
 // !caps: !actors
 func serviceReads(c QConn, ps []QPend, keep []QPend, now int64) QConn {
 	if (ps == nil) {
-		return qconnWithReads(c, reverse(keep))
+		if (alLen(keep) == alLen(qconnReads(c))) {
+			return c
+		} else {
+			return qconnWithReads(c, reverse(keep))
+		}
 	} else {
 		p := alHead(ps)
 		r := readReady(c, qpendSid(p))
@@ -3444,11 +3542,8 @@ func deliverAccept(c QConn, p QPend, sid int64) QConn {
 	if (!alTruthy(qpendRpc(p))) {
 		send(qpendReply(p), QRInt{Tag: qpendTag(p), V: sid})
 		return c
-	} else if alTruthy(uniSid(sid)) {
-		send(qpendReply(p), QRRpc{Tag: qpendTag(p), Sid: sid, Data: "", Fin: nil, Ok: true})
-		return c
 	} else {
-		r := readReady(c, sid)
+		r := func() any { if alTruthy(uniSid(sid)) { return makeRdres(c, 0, "", nil) }; return readReady(c, sid) }()
 		if (rdresStatus(r) == 1) {
 			send(
 				qpendReply(p),
@@ -3467,7 +3562,11 @@ func deliverAccept(c QConn, p QPend, sid int64) QConn {
 // !caps: !actors
 func serviceAccepts(c QConn, ps []QPend, keep []QPend, now int64) QConn {
 	if (ps == nil) {
-		return qconnWithAccepts(c, reverse(keep))
+		if (alLen(keep) == alLen(qconnAccepts(c))) {
+			return c
+		} else {
+			return qconnWithAccepts(c, reverse(keep))
+		}
 	} else {
 		p := alHead(ps)
 		ns := qconnNewStreams(c)
@@ -3479,11 +3578,10 @@ func serviceAccepts(c QConn, ps []QPend, keep []QPend, now int64) QConn {
 				now,
 			)
 		} else if ((qconnState(c) >= 2) || (qpendDeadline(p) <= now)) {
-			if alTruthy(qpendRpc(p)) {
-				send(qpendReply(p), QRRpc{Tag: qpendTag(p), Sid: -1, Data: "", Fin: nil, Ok: nil})
-			} else {
-				send(qpendReply(p), QRInt{Tag: qpendTag(p), V: -1})
-			}
+			send(
+				qpendReply(p),
+				func() any { if alTruthy(qpendRpc(p)) { return QRRpc{Tag: qpendTag(p), Sid: -1, Data: "", Fin: nil, Ok: nil} }; return QRInt{Tag: qpendTag(p), V: -1} }(),
+			)
 			return serviceAccepts(c, alTail(ps), keep, now)
 		} else {
 			return serviceAccepts(c, alTail(ps), alCons(p, keep), now)
@@ -3496,14 +3594,15 @@ func serviceAccepts(c QConn, ps []QPend, keep []QPend, now int64) QConn {
 // !caps: !actors
 func serviceReadys(c QConn, ps []QPend, keep []QPend, now int64) QConn {
 	if (ps == nil) {
-		return qconnWithReadys(c, reverse(keep))
+		if (alLen(keep) == alLen(qconnReadys(c))) {
+			return c
+		} else {
+			return qconnWithReadys(c, reverse(keep))
+		}
 	} else {
 		p := alHead(ps)
-		if (qconnState(c) == 1) {
-			send(qpendReply(p), QRBool{Tag: qpendTag(p), Ok: true})
-			return serviceReadys(c, alTail(ps), keep, now)
-		} else if ((qconnState(c) >= 2) || (qpendDeadline(p) <= now)) {
-			send(qpendReply(p), QRBool{Tag: qpendTag(p), Ok: nil})
+		if ((qconnState(c) >= 1) || (qpendDeadline(p) <= now)) {
+			send(qpendReply(p), QRBool{Tag: qpendTag(p), Ok: (qconnState(c) == 1)})
 			return serviceReadys(c, alTail(ps), keep, now)
 		} else {
 			return serviceReadys(c, alTail(ps), alCons(p, keep), now)
@@ -3542,7 +3641,7 @@ func statsOf(c QConn) QuicStats {
 		alWrap(alDiv(qcongSrtt(cc), 1000)),
 		qconnPeerCode(c),
 		qconnLocalCode(c),
-		alLen(mapKeys(qconnStreams(c))),
+		alLen(qconnStreams(c)),
 		qconnDcid(c),
 	)
 }
@@ -3735,44 +3834,40 @@ func drainDgrams(c QConn, n int64) QConn {
 // local
 // !caps: (!io !actors)
 func apiMigrate(c QConn) struct{ Head QConn; Tail bool } {
-	if ((!alTruthy(qconnClient(c))) ||
-		(!(qconnState(c) == 1)) ||
-		alTruthy(qflowPeerNoMig(qconnFlow(c)))) {
+	ok := alAnd(
+		qconnClient(c),
+		func() any {
+			return ((qconnState(c) == 1) && (!alTruthy(qflowPeerNoMig(qconnFlow(c)))))
+		},
+	)
+	popped := func() any { if alTruthy(ok) { return qcc.cidsPopPeer(qconnCids(c)) }; return nil }()
+	b := func() any { if (popped == nil) { return nil }; return qtx.bindAnyUdp(qconnIp(c)) }()
+	if ((popped == nil) || (b == nil)) {
 		return struct{ Head QConn; Tail bool }{Head: c, Tail: nil}
 	} else {
-		popped := qcc.cidsPopPeer(qconnCids(c))
-		if (popped == nil) {
-			return struct{ Head QConn; Tail bool }{Head: c, Tail: nil}
-		} else {
-			b := qtx.bindAnyUdp(qconnIp(c))
-			if (b == nil) {
-				return struct{ Head QConn; Tail bool }{Head: c, Tail: nil}
-			} else {
-				nfd := alHead(b)
-				me := self()
-				nrd := spawn(
-					func() any {
-						return readerStart(nfd, me)
-					},
-					nil,
-				)
-				_m := monitor(nrd)
-				oldRd := qconnRd(c)
-				_cl := func() any { if (oldRd == nil) { return true }; return qtx.closeAfterReaderGeneric(oldRd, qconnFd(c)) }()
-				nt := qcc.pathNextToken(qconnPath(c), qconnIp(c), qconnPort(c))
-				p1 := qcc.pathRecordClientChal(alHead(nt), alTail(nt), sysTimeNs())
-				c1 := qconnWithDcid(
-					qconnWithCids(qconnWithPath(qconnWithRd(qconnWithFd(c, nfd), nrd), p1), alHead(popped)),
-					alTail(alTail(popped)),
-				)
-				c2 := queueFrame(
-					queueFrame(c1, 2, FPathChallenge{Data: alTail(nt)}),
-					2,
-					FRetireConnId{Seq: alHead(alTail(popped))},
-				)
-				return struct{ Head QConn; Tail bool }{Head: c2, Tail: true}
-			}
-		}
+		nfd := alHead(b)
+		me := self()
+		nrd := spawn(
+			func() any {
+				return readerStart(nfd, me)
+			},
+			nil,
+		)
+		_m := monitor(nrd)
+		oldRd := qconnRd(c)
+		_cl := func() any { if (oldRd == nil) { return true }; return qtx.closeAfterReaderGeneric(oldRd, qconnFd(c)) }()
+		nt := qcc.pathNextToken(qconnPath(c), qconnIp(c), qconnPort(c))
+		p1 := qcc.pathRecordClientChal(alHead(nt), alTail(nt), sysTimeNs())
+		c1 := qconnWithDcid(
+			qconnWithCids(qconnWithPath(qconnWithRd(qconnWithFd(c, nfd), nrd), p1), alHead(popped)),
+			alTail(alTail(popped)),
+		)
+		c2 := queueFrame(
+			queueFrame(c1, 2, FPathChallenge{Data: alTail(nt)}),
+			2,
+			FRetireConnId{Seq: alHead(alTail(popped))},
+		)
+		return struct{ Head QConn; Tail bool }{Head: c2, Tail: true}
 	}
 }
 
@@ -3840,12 +3935,19 @@ func connStep(c QConn) AlSym {
 // Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok).
 // local
 func apiKeyUpdate(c QConn) struct{ Head QConn; Tail bool } {
-	if ((!(qconnState(c) == 1)) ||
-		(!(alTruthy(qtx.kuCanInitiate(qconnKu(c), qspaceLargestAcked(qconnSp2(c))))))) {
-		return struct{ Head QConn; Tail bool }{Head: c, Tail: nil}
-	} else {
+	if ((qconnState(c) == 1) &&
+		alTruthy(qtx.kuCanInitiate(qconnKu(c), qspaceLargestAcked(qconnSp2(c))))) {
 		return struct{ Head QConn; Tail bool }{Head: queueFrame(rotateTxKeys(c), 2, FPing{}), Tail: true}
+	} else {
+		return struct{ Head QConn; Tail bool }{Head: c, Tail: nil}
 	}
+}
+
+// Append a waiter for reply/tag on sid that expires tmo ms from now (rpc t answers with QRRpc).
+// local
+// !caps: !io
+func park(ps []QPend, reply AlPid[QReply], tag int64, sid int64, tmo int64, rpc bool) []QPend {
+	return append(ps, []any{makeQpend(reply, tag, sid, deadlineAfter(sysTimeNs(), tmo), rpc)})
 }
 
 // Handle QRecv on the fast path: reply immediately if data/EOF/error is already buffered, else park.
@@ -3869,12 +3971,7 @@ func handleRecv(c QConn, reply AlPid[QReply], tag int64, sid int64, tmo int64) A
 		send(reply, QRData{Tag: tag, Data: "", Fin: nil, Ok: true})
 		return connLoop(c)
 	} else {
-		return connLoop(
-			qconnWithReads(
-				c,
-				append(qconnReads(c), []any{makeQpend(reply, tag, sid, deadlineAfter(sysTimeNs(), tmo), nil)}),
-			),
-		)
+		return connLoop(qconnWithReads(c, park(qconnReads(c), reply, tag, sid, tmo, nil)))
 	}
 }
 
@@ -3885,28 +3982,88 @@ func queueRpc(c QConn, reply AlPid[QReply], tag int64, sid int64, data string, t
 	r := func() any { if (sid < 0) { return alCons(c, nil) }; return apiSend(c, sid, data, true) }()
 	c1 := alHead(r)
 	if alTruthy(alTail(r)) {
-		return qconnWithReads(
-			c1,
-			append(qconnReads(c1), []any{makeQpend(reply, tag, sid, deadlineAfter(sysTimeNs(), tmo), true)}),
-		)
+		return qconnWithReads(c1, park(qconnReads(c1), reply, tag, sid, tmo, true))
 	} else {
 		send(reply, QRRpc{Tag: tag, Sid: sid, Data: "", Fin: nil, Ok: nil})
 		return c1
 	}
 }
 
-// Finish the burst immediately after a larger direct command rather than accumulating large copies.
+// Open a stream unless gated and GOAWAY has frozen opens; returns (conn . sid or -1).
 // local
-func sendBurstLeft(data string, left int64) int64 {
-	if (alLen(data) > 3600) {
-		return 0
+func gatedOpen(c QConn, bidi bool, gated bool) struct{ Head QConn; Tail int64 } {
+	if (alTruthy(gated) && (qconnAppGoaway(c) >= 0)) {
+		return struct{ Head QConn; Tail int64 }{Head: c, Tail: -1}
 	} else {
-		return alWrap((left - 1))
+		return apiOpen(c, bidi)
 	}
 }
 
-// Gather at most 16 slab-sized writes without waiting. Process received datagrams before servicing
-// readers, so DATA already dequeued can satisfy a read whose deadline fell during the burst.
+// Open a stream and buffer data (and FIN) on it, replying with its id or -1.
+// local
+// !caps: !actors
+func openSend(c QConn, reply AlPid[QReply], tag int64, bidi bool, data string, fin bool, gated bool) QConn {
+	ro := gatedOpen(c, bidi, gated)
+	rs := func() any { if (alTail(ro) < 0) { return alCons(alHead(ro), nil) }; return apiSend(alHead(ro), alTail(ro), data, fin) }()
+	send(
+		reply,
+		QRInt{Tag: tag, V: func() any { if alTruthy(alTail(rs)) { return alTail(ro) }; return -1 }()},
+	)
+	return alHead(rs)
+}
+
+// Apply a stream write command as (conn . bytes written), or nil for any other message; a multiplexed RPC
+// allocates its bidirectional stream unless GOAWAY has frozen opens.
+// local
+// !caps: (!io !actors)
+func writeMsg(c QConn, msg QMsg) *struct{ Head QConn; Tail int64 } {
+	__xar_m := msg
+	if __xar_v, ok := __xar_m.(QSendAsync); ok {
+		sid := __xar_v.Sid
+		_ = sid
+		data := __xar_v.Data
+		_ = data
+		fin := __xar_v.Fin
+		_ = fin
+		return alCons(alHead(apiSend(c, sid, data, fin)), alLen(data))
+	}
+	if __xar_v, ok := __xar_m.(QSendPart); ok {
+		sid := __xar_v.Sid
+		_ = sid
+		data := __xar_v.Data
+		_ = data
+		return alCons(alHead(apiSend(c, sid, data, nil)), alLen(data))
+	}
+	if __xar_v, ok := __xar_m.(QOpenSendRecv); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		data := __xar_v.Data
+		_ = data
+		tmo := __xar_v.Tmo
+		_ = tmo
+		r := gatedOpen(c, true, true)
+		return alCons(queueRpc(alHead(r), reply, tag, alTail(r), data, tmo), alLen(data))
+	}
+	if __xar_v, ok := __xar_m.(QSendRecv); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		tag := __xar_v.Tag
+		_ = tag
+		sid := __xar_v.Sid
+		_ = sid
+		data := __xar_v.Data
+		_ = data
+		tmo := __xar_v.Tmo
+		_ = tmo
+		return alCons(queueRpc(c, reply, tag, sid, data, tmo), alLen(data))
+	}
+	return nil
+}
+
+// Gather at most 16 slab-sized writes without waiting (a larger write ends the burst). Process received
+// datagrams before servicing readers, so DATA already dequeued can satisfy a read whose deadline fell during the burst.
 // local
 // !caps: (!io !actors)
 func connSendBurst(c QConn, left int64) AlSym {
@@ -3918,46 +4075,6 @@ func connSendBurst(c QConn, left int64) AlSym {
 			return connStep(c)
 		} else {
 			__xar_m := alAt(__xar_msg, 1)
-			if __xar_v, ok := __xar_m.(QSendAsync); ok {
-				sid := __xar_v.Sid
-				_ = sid
-				data := __xar_v.Data
-				_ = data
-				fin := __xar_v.Fin
-				_ = fin
-				return connSendBurst(alHead(apiSend(c, sid, data, fin)), sendBurstLeft(data, left))
-			}
-			if __xar_v, ok := __xar_m.(QSendPart); ok {
-				sid := __xar_v.Sid
-				_ = sid
-				data := __xar_v.Data
-				_ = data
-				return connSendBurst(alHead(apiSend(c, sid, data, nil)), sendBurstLeft(data, left))
-			}
-			if __xar_v, ok := __xar_m.(QOpenSendRecv); ok {
-				reply := __xar_v.Reply
-				_ = reply
-				tag := __xar_v.Tag
-				_ = tag
-				data := __xar_v.Data
-				_ = data
-				tmo := __xar_v.Tmo
-				_ = tmo
-				return connSendBurst(openRpc(c, reply, tag, data, tmo), sendBurstLeft(data, left))
-			}
-			if __xar_v, ok := __xar_m.(QSendRecv); ok {
-				reply := __xar_v.Reply
-				_ = reply
-				tag := __xar_v.Tag
-				_ = tag
-				sid := __xar_v.Sid
-				_ = sid
-				data := __xar_v.Data
-				_ = data
-				tmo := __xar_v.Tmo
-				_ = tmo
-				return connSendBurst(queueRpc(c, reply, tag, sid, data, tmo), sendBurstLeft(data, left))
-			}
 			if __xar_v, ok := __xar_m.(QDgram); ok {
 				d := __xar_v.Data
 				_ = d
@@ -3980,17 +4097,17 @@ func connSendBurst(c QConn, left int64) AlSym {
 			}
 			next := __xar_m
 			_ = next
-			return connStepNext(c, next)
+			w := writeMsg(c, next)
+			if (w == nil) {
+				return connStepNext(c, next)
+			} else {
+				return connSendBurst(
+					alHead(w),
+					func() any { if (alTail(w) > 3600) { return 0 }; return alWrap((left - 1)) }(),
+				)
+			}
 		}
 	}
-}
-
-// Allocate a new bidirectional stream for a multiplexed RPC unless GOAWAY has frozen opens.
-// local
-// !caps: (!io !actors)
-func openRpc(c QConn, reply AlPid[QReply], tag int64, data string, tmo int64) QConn {
-	r := func() any { if (qconnAppGoaway(c) >= 0) { return alCons(c, -1) }; return apiOpen(c, true) }()
-	return queueRpc(alHead(r), reply, tag, alTail(r), data, tmo)
 }
 
 // Wait for the first message or timer before starting another connection turn.
@@ -4061,15 +4178,6 @@ func connOnMsg(c QConn, msg QMsg) AlSym {
 		send(reply, QRBool{Tag: tag, Ok: alTail(r)})
 		return connStep(alHead(r))
 	}
-	if __xar_v, ok := __xar_m.(QSendAsync); ok {
-		sid := __xar_v.Sid
-		_ = sid
-		data := __xar_v.Data
-		_ = data
-		fin := __xar_v.Fin
-		_ = fin
-		return connSendBurst(alHead(apiSend(c, sid, data, fin)), sendBurstLeft(data, 16))
-	}
 	if __xar_v, ok := __xar_m.(QSendPart); ok {
 		sid := __xar_v.Sid
 		_ = sid
@@ -4088,18 +4196,7 @@ func connOnMsg(c QConn, msg QMsg) AlSym {
 		_ = data
 		fin := __xar_v.Fin
 		_ = fin
-		ro := apiOpen(c, bidi)
-		if (alTail(ro) < 0) {
-			send(reply, QRInt{Tag: tag, V: -1})
-			return connLoop(alHead(ro))
-		} else {
-			rs := apiSend(alHead(ro), alTail(ro), data, fin)
-			send(
-				reply,
-				QRInt{Tag: tag, V: func() any { if alTruthy(alTail(rs)) { return alTail(ro) }; return -1 }()},
-			)
-			return connStep(alHead(rs))
-		}
+		return connStep(openSend(c, reply, tag, bidi, data, fin, nil))
 	}
 	if __xar_v, ok := __xar_m.(QOpenBuf); ok {
 		reply := __xar_v.Reply
@@ -4108,47 +4205,7 @@ func connOnMsg(c QConn, msg QMsg) AlSym {
 		_ = tag
 		data := __xar_v.Data
 		_ = data
-		if (qconnAppGoaway(c) >= 0) {
-			send(reply, QRInt{Tag: tag, V: -1})
-			return connLoop(c)
-		} else {
-			ro := apiOpen(c, true)
-			if (alTail(ro) < 0) {
-				send(reply, QRInt{Tag: tag, V: -1})
-				return connLoop(alHead(ro))
-			} else {
-				rs := apiSend(alHead(ro), alTail(ro), data, nil)
-				send(
-					reply,
-					QRInt{Tag: tag, V: func() any { if alTruthy(alTail(rs)) { return alTail(ro) }; return -1 }()},
-				)
-				return connLoop(alHead(rs))
-			}
-		}
-	}
-	if __xar_v, ok := __xar_m.(QSendRecv); ok {
-		reply := __xar_v.Reply
-		_ = reply
-		tag := __xar_v.Tag
-		_ = tag
-		sid := __xar_v.Sid
-		_ = sid
-		data := __xar_v.Data
-		_ = data
-		tmo := __xar_v.Tmo
-		_ = tmo
-		return connSendBurst(queueRpc(c, reply, tag, sid, data, tmo), sendBurstLeft(data, 16))
-	}
-	if __xar_v, ok := __xar_m.(QOpenSendRecv); ok {
-		reply := __xar_v.Reply
-		_ = reply
-		tag := __xar_v.Tag
-		_ = tag
-		data := __xar_v.Data
-		_ = data
-		tmo := __xar_v.Tmo
-		_ = tmo
-		return connSendBurst(openRpc(c, reply, tag, data, tmo), sendBurstLeft(data, 16))
+		return connLoop(openSend(c, reply, tag, true, data, nil, true))
 	}
 	if __xar_v, ok := __xar_m.(QSetGoaway); ok {
 		reply := __xar_v.Reply
@@ -4186,6 +4243,13 @@ func connOnMsg(c QConn, msg QMsg) AlSym {
 		send(reply, QRBool{Tag: tag, Ok: ok})
 		return connStep(func() any { if alTruthy(ok) { return resetLocal(c, sid, code) }; return c }())
 	}
+	if __xar_v, ok := __xar_m.(QAbort); ok {
+		sid := __xar_v.Sid
+		_ = sid
+		code := __xar_v.Code
+		_ = code
+		return connStep(abortStream(c, sid, code))
+	}
 	if __xar_v, ok := __xar_m.(QAcceptStream); ok {
 		reply := __xar_v.Reply
 		_ = reply
@@ -4198,12 +4262,7 @@ func connOnMsg(c QConn, msg QMsg) AlSym {
 			send(reply, QRInt{Tag: tag, V: alHead(ns)})
 			return connLoop(qconnWithNewStreams(c, alTail(ns)))
 		} else {
-			return connStep(
-				qconnWithAccepts(
-					c,
-					append(qconnAccepts(c), []any{makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), tmo), nil)}),
-				),
-			)
+			return connStep(qconnWithAccepts(c, park(qconnAccepts(c), reply, tag, -1, tmo, nil)))
 		}
 	}
 	if __xar_v, ok := __xar_m.(QAcceptStreamData); ok {
@@ -4226,12 +4285,7 @@ func connOnMsg(c QConn, msg QMsg) AlSym {
 				return connStep(c1)
 			}
 		} else {
-			return connLoop(
-				qconnWithAccepts(
-					c,
-					append(qconnAccepts(c), []any{makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), tmo), true)}),
-				),
-			)
+			return connLoop(qconnWithAccepts(c, park(qconnAccepts(c), reply, tag, -1, tmo, true)))
 		}
 	}
 	if __xar_v, ok := __xar_m.(QWaitReady); ok {
@@ -4241,12 +4295,7 @@ func connOnMsg(c QConn, msg QMsg) AlSym {
 		_ = tag
 		tmo := __xar_v.Tmo
 		_ = tmo
-		return connStep(
-			qconnWithReadys(
-				c,
-				append(qconnReadys(c), []any{makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), tmo), nil)}),
-			),
-		)
+		return connStep(qconnWithReadys(c, park(qconnReadys(c), reply, tag, -1, tmo, nil)))
 	}
 	if __xar_v, ok := __xar_m.(QClose); ok {
 		reply := __xar_v.Reply
@@ -4316,7 +4365,12 @@ func connOnMsg(c QConn, msg QMsg) AlSym {
 		send(reply, QRInfo{Tag: tag, Info: statsOf(c)})
 		return connLoop(c)
 	}
-	return connLoop(c)
+	w := writeMsg(c, msg)
+	if (w == nil) {
+		return connLoop(c)
+	} else {
+		return connSendBurst(alHead(w), func() any { if (alTail(w) > 3600) { return 0 }; return 15 }())
+	}
 }
 
 // Send pre-chunked datagram sublists to target as QDgram / QDgrams messages.
@@ -4502,40 +4556,36 @@ func epRoute(ep QEp, d string, ip string, port int64) QEp {
 	}
 }
 
+// Send the datagrams gathered for connection cur (if any) as 4 KiB-slab-friendly QDgrams messages.
+// local
+// !caps: !actors
+func routeFlush(cur *AlPid[QMsg], acc []struct{ Head string; Tail struct{ Head string; Tail []int64 } }) bool {
+	if (cur == nil) {
+		return nil
+	} else {
+		return sendChunkList(cur, qtx.chunkDgrams(reverse(acc)))
+	}
+}
+
 // Route a batch of datagrams returned by udp-recv-batch/acr-udp-recv-gro, coalescing consecutive
-// datagrams targeting the same connection pid into 4 KiB-slab-friendly QDgrams messages.
+// datagrams targeting the same connection pid.
 // local
 // !caps: (!io !actors !fs-ro)
 func epRouteRun(ep QEp, ds []struct{ Head string; Tail struct{ Head string; Tail []int64 } }, cur *AlPid[QMsg], acc []struct{ Head string; Tail struct{ Head string; Tail []int64 } }) QEp {
 	if (ds == nil) {
-		if (cur == nil) {
-			_ = nil
-		} else {
-			sendChunkList(cur, qtx.chunkDgrams(reverse(acc)))
-		}
+		routeFlush(cur, acc)
 		return ep
 	} else {
 		it := alHead(ds)
-		dcid := dgramDcid(alHead(it))
 		conns := qepConns(ep)
-		if alHas(conns, dcid) {
-			p := alGet(conns, dcid)
-			if ((!(cur == nil)) && alEqual(p, cur)) {
-				return epRouteRun(ep, alTail(ds), cur, alCons(it, acc))
-			} else {
-				if (cur == nil) {
-					_ = nil
-				} else {
-					sendChunkList(cur, qtx.chunkDgrams(reverse(acc)))
-				}
-				return epRouteRun(ep, alTail(ds), p, []any{it})
-			}
+		p := alMapGetOr(conns, dgramDcid(alHead(it)), nil)
+		if ((!(p == nil)) && alEqual(p, cur)) {
+			return epRouteRun(ep, alTail(ds), cur, alCons(it, acc))
+		} else if (!(p == nil)) {
+			routeFlush(cur, acc)
+			return epRouteRun(ep, alTail(ds), p, []any{it})
 		} else {
-			if (cur == nil) {
-				_ = nil
-			} else {
-				sendChunkList(cur, qtx.chunkDgrams(reverse(acc)))
-			}
+			routeFlush(cur, acc)
 			return epRouteRun(
 				epRoute(ep, alHead(it), alHead(alTail(it)), alHead(alTail(alTail(it)))),
 				alTail(ds),
@@ -4569,12 +4619,17 @@ func epService(ep QEp, ws []QPend, keep []QPend, now int64) QEp {
 	} else {
 		w := alHead(ws)
 		rd := qepReady(ep)
-		if (!(rd == nil)) {
-			send(qpendReply(w), QRConn{Tag: qpendTag(w), Conn: alHead(rd)})
-			return epService(qepWithReady(ep, alTail(rd)), alTail(ws), keep, now)
-		} else if (qpendDeadline(w) <= now) {
-			send(qpendReply(w), QRConn{Tag: qpendTag(w), Conn: nil})
-			return epService(ep, alTail(ws), keep, now)
+		if ((!(rd == nil)) || (qpendDeadline(w) <= now)) {
+			send(
+				qpendReply(w),
+				QRConn{Tag: qpendTag(w), Conn: func() any { if (rd == nil) { return nil }; return alHead(rd) }()},
+			)
+			return epService(
+				func() any { if (rd == nil) { return ep }; return qepWithReady(ep, alTail(rd)) }(),
+				alTail(ws),
+				keep,
+				now,
+			)
 		} else {
 			return epService(ep, alTail(ws), alCons(w, keep), now)
 		}
@@ -4678,16 +4733,7 @@ func epLoop(ep QEp, rd AlPid[QMsg]) AlSym {
 				_ = tag
 				tmo := __xar_v.Tmo
 				_ = tmo
-				t1 := sysTimeNs()
-				return epLoop(
-					epService(
-						ep,
-						append(qepWaiters(ep), []any{makeQpend(reply, tag, -1, deadlineAfter(t1, tmo), nil)}),
-						nil,
-						t1,
-					),
-					rd,
-				)
+				return epLoop(epService(ep, park(qepWaiters(ep), reply, tag, -1, tmo, nil), nil, sysTimeNs()), rd)
 			}
 			if __xar_v, ok := __xar_m.(QStop); ok {
 				reply := __xar_v.Reply
@@ -4896,36 +4942,26 @@ func quicStreamSend(c QuicConn, sid int64, data string, fin bool) bool {
 	return callBool(c, QSend{Reply: self(), Tag: tag, Sid: sid, Data: data, Fin: fin}, tag, 10000)
 }
 
-// Send chunks asynchronously via QSendPart (leading <= 3600 B chunks) + QSendAsync (final chunk + FIN).
+// Send every chunk of a non-empty list but the last as QSendPart and return the last one.
 // local
 // !caps: !actors
-func sendAsyncChunks(p AlPid[QMsg], sid int64, cs []string, fin bool) bool {
-	if (cs == nil) {
-		return true
-	} else if (alTail(cs) == nil) {
-		return send(p, QSendAsync{Sid: sid, Data: alHead(cs), Fin: fin})
+func sendParts(p AlPid[QMsg], sid int64, cs []string) string {
+	if (alTail(cs) == nil) {
+		return alHead(cs)
 	} else {
 		send(p, QSendPart{Sid: sid, Data: alHead(cs)})
-		return sendAsyncChunks(p, sid, alTail(cs), fin)
+		return sendParts(p, sid, alTail(cs))
 	}
 }
 
 // Queue data (and optionally FIN) on a stream asynchronously in <= 3600 B slab-friendly chunks.
 // !caps: !actors
 func quicStreamSendAsync(c QuicConn, sid int64, data string, fin bool) bool {
-	return sendAsyncChunks(quicconnPid(c), sid, qtx.splitSendChunks(data, 3600), fin)
-}
-
-// Send middle chunks via QSendPart and the final chunk + FIN via QSendRecv.
-// local
-// !caps: !actors
-func rpcSendRest(p AlPid[QMsg], sid int64, cs []string, tag int64, tmo int64) bool {
-	if (alTail(cs) == nil) {
-		return send(p, QSendRecv{Reply: self(), Tag: tag, Sid: sid, Data: alHead(cs), Tmo: tmo})
-	} else {
-		send(p, QSendPart{Sid: sid, Data: alHead(cs)})
-		return rpcSendRest(p, sid, alTail(cs), tag, tmo)
-	}
+	p := quicconnPid(c)
+	return send(
+		p,
+		QSendAsync{Sid: sid, Data: sendParts(p, sid, qtx.splitSendChunks(data, 3600)), Fin: fin},
+	)
 }
 
 // Open a stream and queue data (and optionally FIN) in one actor message; returns stream id or -1.
@@ -4941,31 +4977,24 @@ func quicOpenSend(c QuicConn, bidi bool, data string, fin bool) int64 {
 func quicStreamRpc(c QuicConn, data string, tmo int64) *struct{ Head int64; Tail struct{ Head string; Tail bool } } {
 	tag := callTag()
 	p := quicconnPid(c)
-	if (alLen(data) <= 3600) {
-		send(p, QOpenSendRecv{Reply: self(), Tag: tag, Data: data, Tmo: tmo})
+	big := (alLen(data) > 3600)
+	cs := func() any { if alTruthy(big) { return qtx.splitSendChunks(data, 3600) }; return nil }()
+	sid := func() any { if alTruthy(big) { return callInt(c, QOpenBuf{Reply: self(), Tag: tag, Data: alHead(cs)}, tag, 10000) }; return 0 }()
+	rtag := func() any { if alTruthy(big) { return callTag() }; return tag }()
+	if (sid < 0) {
+		return nil
+	} else {
+		send(
+			p,
+			func() any { if alTruthy(big) { return QSendRecv{Reply: self(), Tag: rtag, Sid: sid, Data: sendParts(p, sid, alTail(cs)), Tmo: tmo} }; return QOpenSendRecv{Reply: self(), Tag: tag, Data: data, Tmo: tmo} }(),
+		)
 		return quicAwait(
-			tag,
+			rtag,
 			alWrap((tmo + 5000)),
-			QRRpc{Tag: tg, Sid: sid, Data: d, Fin: fin, Ok: ok},
-			func() any { if alTruthy(ok) { return alCons(sid, alCons(d, fin)) }; return nil }(),
+			QRRpc{Tag: tg, Sid: s2, Data: d, Fin: fin, Ok: ok},
+			func() any { if alTruthy(ok) { return alCons(s2, alCons(d, fin)) }; return nil }(),
 			nil,
 		)
-	} else {
-		cs := qtx.splitSendChunks(data, 3600)
-		sid := callInt(c, QOpenBuf{Reply: self(), Tag: tag, Data: alHead(cs)}, tag, 10000)
-		if (sid < 0) {
-			return nil
-		} else {
-			rtag := callTag()
-			rpcSendRest(p, sid, alTail(cs), rtag, tmo)
-			return quicAwait(
-				rtag,
-				alWrap((tmo + 5000)),
-				QRRpc{Tag: tg, Sid: s2, Data: d, Fin: fin, Ok: ok},
-				func() any { if alTruthy(ok) { return alCons(s2, alCons(d, fin)) }; return nil }(),
-				nil,
-			)
-		}
 	}
 }
 
@@ -5024,6 +5053,13 @@ func quicStreamRecv(c QuicConn, sid int64, tmo int64) *struct{ Head string; Tail
 func quicStreamReset(c QuicConn, sid int64, code int64) bool {
 	tag := callTag()
 	return callBool(c, QReset{Reply: self(), Tag: tag, Sid: sid, Code: code}, tag, 10000)
+}
+
+// Fire-and-forget cancel of both directions of a stream with one application error code: STOP_SENDING unless
+// the peer finished or the stream is our unidirectional one, RESET_STREAM unless it is the peer's; other streams go on.
+// !caps: !actors
+func quicStreamAbort(c QuicConn, sid int64, code int64) bool {
+	return send(quicconnPid(c), QAbort{Sid: sid, Code: code})
 }
 
 // Ask for the next peer-initiated stream; the reply is (QRInt tag sid-or--1).

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 205 fns, 16 structs | 69 effectful]
+# [Alien pure view (python) | 212 fns, 16 structs | 72 effectful]
 # effects: spawn=6
 from __future__ import annotations
 from dataclasses import dataclass
@@ -39,11 +39,14 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # module acr_quic
 
-# export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fnewconnid, fretireconnid, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, qrpair, qrrpc, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicconfig-max-dgram, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quicstats-dcid, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-derive-aes128-keys, quic-derive-keys-for, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-config-with-max-datagram, quic-listen, quic-listen-cipher, quic-listen-no-mig, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-debug-acks, quic-debug-mig, quic-debug-ku, quic-connect, quic-connect-cipher, quic-migrate, quic-open-stream, quic-stream-send, quic-stream-send-async, quic-open-send, quic-stream-rpc, quic-set-goaway, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-accept-stream-data-async, quic-close, quic-stats, quic-key-update, quic-key-phase, quic-gso-stats
+# export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fnewconnid, fretireconnid, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, qrpair, qrrpc, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicconfig-max-dgram, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quicstats-dcid, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-parse-header, quic-unprotect, quic-protect-long, quic-protect-short, quic-initial-secrets, quic-derive-keys, quic-derive-aes128-keys, quic-derive-keys-for, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-config-with-max-datagram, quic-listen, quic-listen-cipher, quic-listen-no-mig, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-debug-acks, quic-debug-mig, quic-debug-ku, quic-debug-abort, quic-connect, quic-connect-cipher, quic-migrate, quic-open-stream, quic-stream-send, quic-stream-send-async, quic-open-send, quic-stream-rpc, quic-set-goaway, quic-stream-recv, quic-stream-reset, quic-stream-abort, quic-accept-stream, quic-accept-stream-async, quic-accept-stream-data-async, quic-close, quic-stats, quic-key-update, quic-key-phase, quic-gso-stats
 
 import acr_net
 
@@ -183,6 +186,11 @@ class AcrQuic__FHandshakeDone:
 
 AcrQuic__QFrame = AcrQuic__FPadding | AcrQuic__FPing | AcrQuic__FAck | AcrQuic__FResetStream | AcrQuic__FStopSending | AcrQuic__FCrypto | AcrQuic__FNewToken | AcrQuic__FStream | AcrQuic__FMaxData | AcrQuic__FMaxStreamData | AcrQuic__FMaxStreams | AcrQuic__FBlocked | AcrQuic__FNewConnId | AcrQuic__FRetireConnId | AcrQuic__FPathChallenge | AcrQuic__FPathResponse | AcrQuic__FConnClose | AcrQuic__FHandshakeDone
 
+# STREAM frame header (type with OFF/LEN/FIN bits, stream id, optional offset, explicit length).
+# local
+def acr_quic__stream_hdr(sid: int, off: int, n: int, fin: bool) -> str:
+    return (b1((10 | ((4 if (off > 0) else 0) | (1 if al_truthy(fin) else 0)))) + vlq(sid) + (vlq(off) if (off > 0) else "") + vlq(n))
+
 # Wire encoding of one frame; STREAM frames always carry an explicit length.
 def acr_quic__quic_encode_frame(f: AcrQuic__QFrame) -> str:
     match f:
@@ -201,7 +209,7 @@ def acr_quic__quic_encode_frame(f: AcrQuic__QFrame) -> str:
         case AcrQuic__FNewToken(tk):
             return (b1(7) + vlq(al_len(tk)) + tk)
         case AcrQuic__FStream(sid, off, d, fin):
-            return (b1((10 | ((4 if (off > 0) else 0) | (1 if al_truthy(fin) else 0)))) + vlq(sid) + (vlq(off) if (off > 0) else "") + vlq(al_len(d)) + d)
+            return (acr_quic__stream_hdr(sid, off, al_len(d), fin) + d)
         case AcrQuic__FMaxData(n):
             return (b1(16) + vlq(n))
         case AcrQuic__FMaxStreamData(sid, n):
@@ -222,20 +230,21 @@ def acr_quic__quic_encode_frame(f: AcrQuic__QFrame) -> str:
         case AcrQuic__FPathResponse(d):
             return (b1(27) + d)
         case AcrQuic__FConnClose(app, code, ft, reason):
-            if al_truthy(app):
-                return (b1(29) + vlq(code) + vlq(al_len(reason)) + reason)
-            else:
-                return (b1(28) + vlq(code) + vlq(ft) + vlq(al_len(reason)) + reason)
+            return (b1((29 if al_truthy(app) else 28)) + vlq(code) + ("" if al_truthy(app) else vlq(ft)) + vlq(al_len(reason)) + reason)
         case AcrQuic__FHandshakeDone():
             return b1(30)
 
-# Encode frames into chunks, preserving order.
+# Encode frames into chunks, preserving order; STREAM payloads join the final concat uncopied.
 # local
 def acr_quic__enc_frames_loop(fs: list[AcrQuic__QFrame], acc: list[str]) -> str:
     if (fs is None):
         return bytes_concat(reverse(acc))
     else:
-        return acr_quic__enc_frames_loop(tail(fs), cons(acr_quic__quic_encode_frame(head(fs)), acc))
+        return acr_quic__enc_frames_loop(tail(fs), (lambda __xar_m: (
+            (lambda sid, off, d, fin: cons(d, cons(acr_quic__stream_hdr(sid, off, al_len(d), fin), acc)))(__xar_m.sid, __xar_m.off, __xar_m.data, __xar_m.fin)
+            if isinstance(__xar_m, AcrQuic__FStream)
+            else (lambda f: cons(acr_quic__quic_encode_frame(f), acc))(__xar_m)
+        ))(head(fs)))
 
 # Concatenated wire encoding of a frame list (fast path for single-frame packets).
 def acr_quic__quic_encode_frames(fs: list[AcrQuic__QFrame]) -> str:
@@ -698,6 +707,11 @@ class AcrQuic__QReset:
     code: int
 
 @dataclass(frozen=True)
+class AcrQuic__QAbort:
+    sid: int
+    code: int
+
+@dataclass(frozen=True)
 class AcrQuic__QAcceptStream:
     reply: Pid[AcrQuic__QReply]
     tag: int
@@ -771,7 +785,7 @@ class AcrQuic__QStop:
     reply: Pid[AcrQuic__QReply]
     tag: int
 
-AcrQuic__QMsg = AcrQuic__QDgram | AcrQuic__QDgrams | AcrQuic__QOpen | AcrQuic__QSend | AcrQuic__QSendAsync | AcrQuic__QSendPart | AcrQuic__QOpenSend | AcrQuic__QOpenBuf | AcrQuic__QSendRecv | AcrQuic__QOpenSendRecv | AcrQuic__QSetGoaway | AcrQuic__QRecv | AcrQuic__QReset | AcrQuic__QAcceptStream | AcrQuic__QAcceptStreamData | AcrQuic__QWaitReady | AcrQuic__QClose | AcrQuic__QMigrate | AcrQuic__QKeyUpdate | AcrQuic__QKuInfo | AcrQuic__QGsoInfo | AcrQuic__QInfo | AcrQuic__QConnUp | AcrQuic__QConnDown | AcrQuic__QRegCids | AcrQuic__QAccept | AcrQuic__QStop
+AcrQuic__QMsg = AcrQuic__QDgram | AcrQuic__QDgrams | AcrQuic__QOpen | AcrQuic__QSend | AcrQuic__QSendAsync | AcrQuic__QSendPart | AcrQuic__QOpenSend | AcrQuic__QOpenBuf | AcrQuic__QSendRecv | AcrQuic__QOpenSendRecv | AcrQuic__QSetGoaway | AcrQuic__QRecv | AcrQuic__QReset | AcrQuic__QAbort | AcrQuic__QAcceptStream | AcrQuic__QAcceptStreamData | AcrQuic__QWaitReady | AcrQuic__QClose | AcrQuic__QMigrate | AcrQuic__QKeyUpdate | AcrQuic__QKuInfo | AcrQuic__QGsoInfo | AcrQuic__QInfo | AcrQuic__QConnUp | AcrQuic__QConnDown | AcrQuic__QRegCids | AcrQuic__QAccept | AcrQuic__QStop
 
 # Replies to API callers, correlated by the caller's tag. QRData: ok nil means error/reset/closed,
 # ok t with empty data and fin nil means the receive timed out.
@@ -1329,18 +1343,19 @@ def acr_quic__retx_frames(fs: list[AcrQuic__QFrame], acc: list[AcrQuic__QFrame])
     if (fs is None):
         return reverse(acc)
     else:
-        f = head(fs)
-        match f:
-            case AcrQuic__FAck(_, _):
-                return acr_quic__retx_frames(tail(fs), acc)
-            case AcrQuic__FPadding(_):
-                return acr_quic__retx_frames(tail(fs), acc)
-            case AcrQuic__FConnClose(_, _, _, _):
-                return acr_quic__retx_frames(tail(fs), acc)
-            case AcrQuic__FPathResponse(_):
-                return acr_quic__retx_frames(tail(fs), acc)
-            case _:
-                return acr_quic__retx_frames(tail(fs), cons(f, acc))
+        return acr_quic__retx_frames(tail(fs), (lambda __xar_m: (
+            acc
+            if isinstance(__xar_m, AcrQuic__FAck)
+            else (
+                acc
+                if isinstance(__xar_m, AcrQuic__FPadding)
+                else (
+                    acc
+                    if isinstance(__xar_m, AcrQuic__FConnClose)
+                    else (acc if isinstance(__xar_m, AcrQuic__FPathResponse) else (lambda f: cons(f, acc))(__xar_m))
+                )
+            )
+        ))(head(fs)))
 
 # Drop retransmissions of STREAM data for streams that were reset or garbage collected after FIN.
 # local
@@ -1349,15 +1364,16 @@ def acr_quic__live_frames(c: AcrQuic__QConn, fs: list[AcrQuic__QFrame], acc: lis
         return reverse(acc)
     else:
         f = head(fs)
-        match f:
-            case AcrQuic__FStream(sid, _, _, _):
-                if ((sid in acr_quic__qconn_streams(c)) and
-                    al_truthy(qstream_tx_reset(acr_quic__qconn_streams(c).get(sid)))):
-                    return acr_quic__live_frames(c, tail(fs), acc)
-                else:
-                    return acr_quic__live_frames(c, tail(fs), cons(f, acc))
-            case _:
-                return acr_quic__live_frames(c, tail(fs), cons(f, acc))
+        dead = (lambda __xar_m: (
+            (lambda sid: (
+                qstream_tx_reset(acr_quic__qconn_streams(c).get(sid))
+                if (sid in acr_quic__qconn_streams(c))
+                else None
+            ))(__xar_m.sid)
+            if isinstance(__xar_m, AcrQuic__FStream)
+            else None
+        ))(f)
+        return acr_quic__live_frames(c, tail(fs), (acc if al_truthy(dead) else cons(f, acc)))
 
 # Requeue the retransmittable frames of a lost packet ahead of other queued frames in space i.
 # local
@@ -1539,6 +1555,9 @@ def acr_quic__check_part_frame(c: AcrQuic__QConn, send_side: bool, sid: int, wha
     )
     if (qtx.streampartres_err(r) >= 0):
         return acr_quic__fail(c, qtx.streampartres_err(r), qtx.streampartres_msg(r))
+    elif (al_eq(qtx.streampartres_streams(r), acr_quic__qconn_streams(c)) and
+        al_eq(qtx.streampartres_flow(r), acr_quic__qconn_flow(c))):
+        return c
     else:
         return acr_quic__qconn_with_flow(
             acr_quic__qconn_with_new_streams(
@@ -1618,6 +1637,25 @@ def acr_quic__reset_local(c: AcrQuic__QConn, sid: int, code: int) -> AcrQuic__QC
         else:
             return acr_quic__maybe_gc(acr_quic__queue_frame(acr_quic__put_stream(c, qstream_with_tx_pos(qstream_with_tx_buf(qstream_with_tx_reset(st, True), ""), 0)), 2, AcrQuic__FResetStream(sid, code, qstream_tx_off(st))), sid)
 
+# Abandon sid (RFC 9000 Section 3.5): STOP_SENDING once (rx-reset -2 marks it), RESET_STREAM only while bytes or FIN are unsent.
+# local
+def acr_quic__abort_stream(c: AcrQuic__QConn, sid: int, code: int) -> AcrQuic__QConn:
+    if ((not al_num_eq(acr_quic__qconn_state(c), 1)) or (not (sid in acr_quic__qconn_streams(c)))):
+        return c
+    else:
+        st = acr_quic__qconn_streams(c).get(sid)
+        c1 = (
+            c
+            if ((qstream_rx_fin(st) >= 0) or
+                (not al_num_eq(qstream_rx_reset(st), -1)) or
+                (al_truthy(uni_sid(sid)) and al_truthy(acr_quic__local_sid(c, sid))))
+            else acr_quic__queue_frame(acr_quic__put_stream(c, qstream_with_rx_reset(st, -2)), 2, AcrQuic__FStopSending(sid, code))
+        )
+        if (al_truthy(qstream_tx_fin_sent(st)) and (qstream_tx_pos(st) >= al_len(qstream_tx_buf(st)))):
+            return c1
+        else:
+            return acr_quic__reset_local(c1, sid, code)
+
 # Apply a MAX_STREAM_DATA credit and wake the stream's sender.
 # local
 def acr_quic__on_max_stream_data(c: AcrQuic__QConn, sid: int, n: int) -> AcrQuic__QConn:
@@ -1634,7 +1672,6 @@ def acr_quic__on_max_stream_data(c: AcrQuic__QConn, sid: int, n: int) -> AcrQuic
             else:
                 return c1
 
-# Validate a STOP_SENDING or MAX_STREAM_DATA frame, both about our sending part of sid.
 # Answer a PATH_CHALLENGE by prepending its PATH_RESPONSE (O(1), sent first) while fewer than
 # max-path-resps responses are queued.
 # local
@@ -1736,8 +1773,8 @@ def acr_quic__on_app_frame(c: AcrQuic__QConn, f: AcrQuic__QFrame) -> AcrQuic__QC
         case AcrQuic__FPathChallenge(d):
             return acr_quic__on_path_challenge(c, d)
         case AcrQuic__FPathResponse(d):
-            if ((al_len(qcc.qpath_challenge(acr_quic__qconn_path(c))) > 0) and
-                al_truthy(ct_eq(d, qcc.qpath_challenge(acr_quic__qconn_path(c))))):
+            ch = qcc.qpath_challenge(acr_quic__qconn_path(c))
+            if ((al_len(ch) > 0) and al_truthy(ct_eq(d, ch))):
                 return acr_quic__qconn_with_path(c, qcc.path_clear(acr_quic__qconn_path(c)))
             else:
                 return c
@@ -1864,6 +1901,15 @@ def acr_quic__commit_1rtt_ku(c: AcrQuic__QConn, sp: AcrQuic__QSpace, rx: AcrQuic
         else:
             return c1
 
+# Count a 1-RTT authentication failure; reaching the integrity limit is AEAD_LIMIT_REACHED (RFC 9001 Section 6.6).
+# local
+def acr_quic__open_failed(c: AcrQuic__QConn, ku2: qtx.Qkeyup) -> AcrQuic__QConn:
+    c1 = acr_quic__qconn_with_ku(c, ku2)
+    if (qtx.qkeyup_rx_fails(ku2) >= qtx.qkeyup_integ_limit(ku2)):
+        return acr_quic__fail(c1, 15, "AEAD_LIMIT_REACHED")
+    else:
+        return c1
+
 # Unprotect a 1-RTT packet with RFC 9001 Section 6 Key Update, Section 6.4 delayed prev-phase keys,
 # and Section 6.6 AEAD integrity limit enforcement (AEAD_LIMIT_REACHED = 0x0f).
 # local
@@ -1884,11 +1930,7 @@ def acr_quic__on_1rtt_packet(c: AcrQuic__QConn, pkt: str, h: AcrQuic__QHdr, now:
     st = qtx.kuopenres_status(res)
     ku2 = qtx.kuopenres_ku(res)
     if al_num_eq(st, 0):
-        c1 = acr_quic__qconn_with_ku(c, ku2)
-        if (qtx.qkeyup_rx_fails(ku2) >= qtx.qkeyup_integ_limit(ku2)):
-            return acr_quic__fail(c1, 15, "AEAD_LIMIT_REACHED")
-        else:
-            return c1
+        return acr_quic__open_failed(c, ku2)
     elif (al_num_eq(st, 2) and (not al_num_eq(acr_quic__qconn_state(c), 1))):
         return acr_quic__fail(c, 14, "KEY_UPDATE_ERROR")
     elif (al_num_eq(st, 2) and al_truthy(reserved_set(None, qtx.kuopenres_b0(res)))):
@@ -1967,17 +2009,18 @@ def acr_quic__pkt_loop(c: AcrQuic__QConn, d: str, now: int) -> AcrQuic__QConn:
 # Find a PATH_RESPONSE matching want in fs.
 # local
 def acr_quic__has_path_resp(fs: list[AcrQuic__QFrame], want: str) -> bool:
-    if (fs is None):
-        return None
-    else:
-        match head(fs):
-            case AcrQuic__FPathResponse(d):
-                if al_truthy(ct_eq(d, want)):
-                    return True
-                else:
-                    return acr_quic__has_path_resp(tail(fs), want)
-            case _:
-                return acr_quic__has_path_resp(tail(fs), want)
+    return (
+        al_or(
+            (lambda __xar_m: (
+                (lambda d: ct_eq(d, want))(__xar_m.data)
+                if isinstance(__xar_m, AcrQuic__FPathResponse)
+                else None
+            ))(head(fs)),
+            lambda: acr_quic__has_path_resp(tail(fs), want)
+        )
+        if (not (fs is None))
+        else None
+    )
 
 # Extract the first PATH_CHALLENGE token in fs, or "".
 # local
@@ -2023,11 +2066,7 @@ def acr_quic__on_mig_dgram(c: AcrQuic__QConn, d: str, ip: str, port: int, now: i
             st = qtx.kuopenres_status(res)
             ku2 = qtx.kuopenres_ku(res)
             if al_num_eq(st, 0):
-                c1 = acr_quic__qconn_with_ku(c, ku2)
-                if (qtx.qkeyup_rx_fails(ku2) >= qtx.qkeyup_integ_limit(ku2)):
-                    return acr_quic__fail(c1, 15, "AEAD_LIMIT_REACHED")
-                else:
-                    return c1
+                return acr_quic__open_failed(c, ku2)
             elif al_truthy(reserved_set(None, qtx.kuopenres_b0(res))):
                 if al_num_eq(st, 2):
                     return acr_quic__fail(c, 10, "reserved header bits set")
@@ -2147,6 +2186,30 @@ def acr_quic__quic_debug_frames(cfg: AcrQuic__QuicConfig, client: bool, i: int, 
         al_len(acr_quic__qspace_pending(acr_quic__qconn_sp2(c))),
         qflow_rx_max_data(acr_quic__qconn_flow(c))
     ]
+
+# Test hook: abort (twice when abort, taking in-order then out-of-order STREAM data in between) bidi stream 0 of a fresh
+# client, its "GET" request buffered or sent with FIN (sent), then consume n bytes; return the frames queued for 1-RTT.
+def acr_quic__quic_debug_abort(cfg: AcrQuic__QuicConfig, sent: bool, abort: bool, n: int) -> list[AcrQuic__QFrame]:
+    st = qstream_with_tx_fin(new_stream(0, 65536, 65536), True)
+    c0 = acr_quic__put_stream(acr_quic__qconn_with_state(acr_quic__debug_conn(True, "", 0, cfg, sha256("acr_quic debug")), 1), (
+        qstream_with_tx_fin_sent(qstream_with_tx_off(st, 3), True)
+        if al_truthy(sent)
+        else qstream_with_tx_buf(st, "GET")
+    ))
+    c1 = (
+        acr_quic__abort_stream(acr_quic__stream_rx(acr_quic__stream_rx(acr_quic__abort_stream(c0, 0, 268), 0, 0, "ab", None), 0, 10, "xy", None), 0, 268)
+        if al_truthy(abort)
+        else c0
+    )
+    return acr_quic__qspace_pending(
+        acr_quic__qconn_sp2(
+            (
+                acr_quic__consume_credit(c1, acr_quic__qconn_streams(c1).get(0), n)
+                if (0 in acr_quic__qconn_streams(c1))
+                else c1
+            )
+        )
+    )
 
 # Feed datagrams into conn (from its peer address) one at a time, recording (err-code ack-pending recv)
 # after each and clearing ack-pending as a flush would.
@@ -2363,34 +2426,32 @@ def acr_quic__next_packet(c: AcrQuic__QConn, i: int) -> tuple[AcrQuic__QConn, li
         al_bool((qcong_probes(cc) > 0)) or
         al_bool((al_wrap((qcong_bif(cc) + 1200)) <= qcong_cwnd(cc)))
     )
-    sp1 = acr_quic__qspace_with_ack_pending(sp, None)
-    if (not al_truthy(can)):
-        return cons((acr_quic__cset(c, i, sp1) if al_truthy(acr_quic__qspace_ack_pending(sp)) else c), ack)
-    elif (acr_quic__qspace_pending(sp1) is None):
-        c0 = (acr_quic__cset(c, i, sp1) if al_truthy(acr_quic__qspace_ack_pending(sp)) else c)
-        if (al_num_eq(i, 2) and
-            al_num_eq(acr_quic__qconn_state(c0), 1) and
-            (not (acr_quic__qconn_sendq(c0) is None))):
-            fr = acr_quic__fill_streams(c0, room, None, 0)
-            return cons(head(fr), (reverse(tail(fr)) if (ack is None) else append(ack, reverse(tail(fr)))))
-        else:
-            return cons(c0, ack)
-    else:
-        tp = acr_quic__take_pending(acr_quic__qspace_pending(sp1), room, None)
-        taken = head(tp)
-        used = al_len(acr_quic__quic_encode_frames(taken))
-        c0 = acr_quic__cset(c, i, acr_quic__qspace_with_pending(sp1, tail(tp)))
-        dpr = acr_quic__count_path_resps(taken, 0)
-        c1 = (
-            acr_quic__qconn_with_path_resps(c0, imax(0, al_wrap((acr_quic__qconn_path_resps(c0) - dpr))))
-            if (dpr > 0)
-            else c0
-        )
-        if (al_num_eq(i, 2) and al_num_eq(acr_quic__qconn_state(c), 1)):
-            fr = acr_quic__fill_streams(c1, al_wrap((room - used)), None, 0)
-            return cons(head(fr), append(ack, reverse(taken), reverse(tail(fr))))
-        else:
-            return cons(c1, append(ack, reverse(taken)))
+    tp = (
+        cons(None, acr_quic__qspace_pending(sp))
+        if ((not al_truthy(can)) or (acr_quic__qspace_pending(sp) is None))
+        else acr_quic__take_pending(acr_quic__qspace_pending(sp), room, None)
+    )
+    taken = head(tp)
+    c0 = (
+        c
+        if ((ack is None) and (taken is None))
+        else acr_quic__cset(c, i, acr_quic__qspace_with_pending(acr_quic__qspace_with_ack_pending(sp, None), tail(tp)))
+    )
+    dpr = acr_quic__count_path_resps(taken, 0)
+    c1 = (
+        acr_quic__qconn_with_path_resps(c0, imax(0, al_wrap((acr_quic__qconn_path_resps(c0) - dpr))))
+        if (dpr > 0)
+        else c0
+    )
+    fr = (
+        acr_quic__fill_streams(c1, al_wrap((room - (0 if (taken is None) else al_len(acr_quic__quic_encode_frames(taken))))), None, 0)
+        if (al_truthy(can) and
+            al_num_eq(i, 2) and
+            al_num_eq(acr_quic__qconn_state(c), 1) and
+            (not (acr_quic__qconn_sendq(c1) is None)))
+        else cons(c1, None)
+    )
+    return cons(head(fr), append(ack, reverse(taken), reverse(tail(fr))))
 
 # True when fs contains PATH_CHALLENGE or PATH_RESPONSE (must be padded to 1200 B per RFC 9000 Section 8.2.1).
 # local
@@ -2542,13 +2603,16 @@ def acr_quic__flush_mig_probe(c: AcrQuic__QConn) -> AcrQuic__QConn:
         acr_net.acr_udp_send_to_opt(acr_quic__qconn_fd(c), qcc.qpath_ip(p), qcc.qpath_port(p), pkt, 0)
         return acr_quic__qconn_with_path(c, qcc.qpath_with_probe(p, ""))
 
-# Discard the spaces flagged by the handshake once their final ACKs went out.
+# Discard the spaces flagged by the handshake once their final ACKs went out (no copy when none is flagged).
 # local
 def acr_quic__apply_discards(c: AcrQuic__QConn) -> AcrQuic__QConn:
     d = acr_quic__qconn_discard(c)
     c1 = (acr_quic__discard_space(c, 0) if al_num_eq((d & 1), 1) else c)
     c2 = (acr_quic__discard_space(c1, 1) if al_num_eq((d & 2), 2) else c1)
-    return acr_quic__qconn_with_discard(c2, 0)
+    if al_num_eq(d, 0):
+        return c
+    else:
+        return acr_quic__qconn_with_discard(c2, 0)
 
 # Transmit everything that is ready in all spaces; closing connections only repeat their close.
 # local
@@ -2638,17 +2702,12 @@ class AcrQuic__RdRes:
     data: str
     fin: bool
 
-# Raise the stream and connection receive windows after the application consumed n bytes.
+# Raise the receive windows after the application consumed n bytes; a stopped or reset stream gets only MAX_DATA.
 # local
 def acr_quic__consume_credit(c: AcrQuic__QConn, st: Qstream, n: int) -> AcrQuic__QConn:
     cfg = acr_quic__qconn_cfg(c)
-    r = flow_consume_credit(
-        st,
-        acr_quic__qconn_flow(c),
-        acr_quic__quicconfig_max_stream_data(cfg),
-        acr_quic__quicconfig_max_data(cfg),
-        n
-    )
+    w = (acr_quic__quicconfig_max_stream_data(cfg) if al_num_eq(qstream_rx_reset(st), -1) else 0)
+    r = flow_consume_credit(st, acr_quic__qconn_flow(c), w, acr_quic__quicconfig_max_data(cfg), n)
     c1 = acr_quic__qconn_with_flow(acr_quic__put_stream(c, creditres_st(r)), creditres_fl(r))
     c2 = (
         acr_quic__queue_frame(c1, 2, AcrQuic__FMaxStreamData(qstream_id(st), creditres_smax(r)))
@@ -2701,20 +2760,24 @@ def acr_quic__read_ready(c: AcrQuic__QConn, sid: int) -> AcrQuic__RdRes:
 # local
 # !caps: !actors
 def acr_quic__reply_read(p: AcrQuic__QPend, data: str, fin: bool, ok: bool) -> bool:
-    if al_truthy(acr_quic__qpend_rpc(p)):
-        return send(
-            acr_quic__qpend_reply(p),
+    return send(
+        acr_quic__qpend_reply(p),
+        (
             AcrQuic__QRRpc(acr_quic__qpend_tag(p), acr_quic__qpend_sid(p), data, fin, ok)
+            if al_truthy(acr_quic__qpend_rpc(p))
+            else AcrQuic__QRData(acr_quic__qpend_tag(p), data, fin, ok)
         )
-    else:
-        return send(acr_quic__qpend_reply(p), AcrQuic__QRData(acr_quic__qpend_tag(p), data, fin, ok))
+    )
 
-# Answer or keep pending stream reads.
+# Answer or keep pending stream reads (c is returned as is when every waiter keeps waiting).
 # local
 # !caps: !actors
 def acr_quic__service_reads(c: AcrQuic__QConn, ps: list[AcrQuic__QPend], keep: list[AcrQuic__QPend], now: int) -> AcrQuic__QConn:
     if (ps is None):
-        return acr_quic__qconn_with_reads(c, reverse(keep))
+        if al_num_eq(al_len(keep), al_len(acr_quic__qconn_reads(c))):
+            return c
+        else:
+            return acr_quic__qconn_with_reads(c, reverse(keep))
     else:
         p = head(ps)
         r = acr_quic__read_ready(c, acr_quic__qpend_sid(p))
@@ -2738,11 +2801,12 @@ def acr_quic__deliver_accept(c: AcrQuic__QConn, p: AcrQuic__QPend, sid: int) -> 
     if (not al_truthy(acr_quic__qpend_rpc(p))):
         send(acr_quic__qpend_reply(p), AcrQuic__QRInt(acr_quic__qpend_tag(p), sid))
         return c
-    elif al_truthy(uni_sid(sid)):
-        send(acr_quic__qpend_reply(p), AcrQuic__QRRpc(acr_quic__qpend_tag(p), sid, "", None, True))
-        return c
     else:
-        r = acr_quic__read_ready(c, sid)
+        r = (
+            acr_quic__make_rdres(c, 0, "", None)
+            if al_truthy(uni_sid(sid))
+            else acr_quic__read_ready(c, sid)
+        )
         if al_num_eq(acr_quic__rdres_status(r), 1):
             send(
                 acr_quic__qpend_reply(p),
@@ -2758,17 +2822,24 @@ def acr_quic__deliver_accept(c: AcrQuic__QConn, p: AcrQuic__QPend, sid: int) -> 
 # !caps: !actors
 def acr_quic__service_accepts(c: AcrQuic__QConn, ps: list[AcrQuic__QPend], keep: list[AcrQuic__QPend], now: int) -> AcrQuic__QConn:
     if (ps is None):
-        return acr_quic__qconn_with_accepts(c, reverse(keep))
+        if al_num_eq(al_len(keep), al_len(acr_quic__qconn_accepts(c))):
+            return c
+        else:
+            return acr_quic__qconn_with_accepts(c, reverse(keep))
     else:
         p = head(ps)
         ns = acr_quic__qconn_new_streams(c)
         if (not (ns is None)):
             return acr_quic__service_accepts(acr_quic__deliver_accept(acr_quic__qconn_with_new_streams(c, tail(ns)), p, head(ns)), tail(ps), keep, now)
         elif ((acr_quic__qconn_state(c) >= 2) or (acr_quic__qpend_deadline(p) <= now)):
-            if al_truthy(acr_quic__qpend_rpc(p)):
-                send(acr_quic__qpend_reply(p), AcrQuic__QRRpc(acr_quic__qpend_tag(p), -1, "", None, None))
-            else:
-                send(acr_quic__qpend_reply(p), AcrQuic__QRInt(acr_quic__qpend_tag(p), -1))
+            send(
+                acr_quic__qpend_reply(p),
+                (
+                    AcrQuic__QRRpc(acr_quic__qpend_tag(p), -1, "", None, None)
+                    if al_truthy(acr_quic__qpend_rpc(p))
+                    else AcrQuic__QRInt(acr_quic__qpend_tag(p), -1)
+                )
+            )
             return acr_quic__service_accepts(c, tail(ps), keep, now)
         else:
             return acr_quic__service_accepts(c, tail(ps), cons(p, keep), now)
@@ -2778,14 +2849,17 @@ def acr_quic__service_accepts(c: AcrQuic__QConn, ps: list[AcrQuic__QPend], keep:
 # !caps: !actors
 def acr_quic__service_readys(c: AcrQuic__QConn, ps: list[AcrQuic__QPend], keep: list[AcrQuic__QPend], now: int) -> AcrQuic__QConn:
     if (ps is None):
-        return acr_quic__qconn_with_readys(c, reverse(keep))
+        if al_num_eq(al_len(keep), al_len(acr_quic__qconn_readys(c))):
+            return c
+        else:
+            return acr_quic__qconn_with_readys(c, reverse(keep))
     else:
         p = head(ps)
-        if al_num_eq(acr_quic__qconn_state(c), 1):
-            send(acr_quic__qpend_reply(p), AcrQuic__QRBool(acr_quic__qpend_tag(p), True))
-            return acr_quic__service_readys(c, tail(ps), keep, now)
-        elif ((acr_quic__qconn_state(c) >= 2) or (acr_quic__qpend_deadline(p) <= now)):
-            send(acr_quic__qpend_reply(p), AcrQuic__QRBool(acr_quic__qpend_tag(p), None))
+        if ((acr_quic__qconn_state(c) >= 1) or (acr_quic__qpend_deadline(p) <= now)):
+            send(
+                acr_quic__qpend_reply(p),
+                AcrQuic__QRBool(acr_quic__qpend_tag(p), al_bool(al_num_eq(acr_quic__qconn_state(c), 1)))
+            )
             return acr_quic__service_readys(c, tail(ps), keep, now)
         else:
             return acr_quic__service_readys(c, tail(ps), cons(p, keep), now)
@@ -2827,7 +2901,7 @@ def acr_quic__stats_of(c: AcrQuic__QConn) -> AcrQuic__QuicStats:
         al_wrap((qcong_srtt(cc) // 1000)),
         acr_quic__qconn_peer_code(c),
         acr_quic__qconn_local_code(c),
-        al_len(map_keys(acr_quic__qconn_streams(c))),
+        al_len(acr_quic__qconn_streams(c)),
         acr_quic__qconn_dcid(c)
     )
 
@@ -3000,36 +3074,36 @@ def acr_quic__drain_dgrams(c: AcrQuic__QConn, n: int) -> AcrQuic__QConn:
 # local
 # !caps: (!io !actors)
 def acr_quic__api_migrate(c: AcrQuic__QConn) -> tuple[AcrQuic__QConn, bool]:
-    if ((not al_truthy(acr_quic__qconn_client(c))) or
-        (not al_num_eq(acr_quic__qconn_state(c), 1)) or
-        al_truthy(qflow_peer_no_mig(acr_quic__qconn_flow(c)))):
+    ok = (
+        (
+            al_bool(al_num_eq(acr_quic__qconn_state(c), 1)) and
+            al_bool((not al_truthy(qflow_peer_no_mig(acr_quic__qconn_flow(c)))))
+        )
+        if al_truthy(acr_quic__qconn_client(c))
+        else None
+    )
+    popped = (qcc.cids_pop_peer(acr_quic__qconn_cids(c)) if al_truthy(ok) else None)
+    b = (None if (popped is None) else qtx.bind_any_udp(acr_quic__qconn_ip(c)))
+    if ((popped is None) or (b is None)):
         return cons(c, None)
     else:
-        popped = qcc.cids_pop_peer(acr_quic__qconn_cids(c))
-        if (popped is None):
-            return cons(c, None)
-        else:
-            b = qtx.bind_any_udp(acr_quic__qconn_ip(c))
-            if (b is None):
-                return cons(c, None)
-            else:
-                nfd = head(b)
-                me = self()
-                nrd = spawn((lambda : acr_quic__reader_start(nfd, me)), None)
-                _m = monitor(nrd)
-                old_rd = acr_quic__qconn_rd(c)
-                _cl = (True if (old_rd is None) else qtx.close_after_reader_generic(old_rd, acr_quic__qconn_fd(c)))
-                nt = qcc.path_next_token(acr_quic__qconn_path(c), acr_quic__qconn_ip(c), acr_quic__qconn_port(c))
-                p1 = qcc.path_record_client_chal(head(nt), tail(nt), sys_time_ns())
-                c1 = acr_quic__qconn_with_dcid(
-                    acr_quic__qconn_with_cids(
-                        acr_quic__qconn_with_path(acr_quic__qconn_with_rd(acr_quic__qconn_with_fd(c, nfd), nrd), p1),
-                        head(popped)
-                    ),
-                    tail(tail(popped))
-                )
-                c2 = acr_quic__queue_frame(acr_quic__queue_frame(c1, 2, AcrQuic__FPathChallenge(tail(nt))), 2, AcrQuic__FRetireConnId(head(tail(popped))))
-                return cons(c2, True)
+        nfd = head(b)
+        me = self()
+        nrd = spawn((lambda : acr_quic__reader_start(nfd, me)), None)
+        _m = monitor(nrd)
+        old_rd = acr_quic__qconn_rd(c)
+        _cl = (True if (old_rd is None) else qtx.close_after_reader_generic(old_rd, acr_quic__qconn_fd(c)))
+        nt = qcc.path_next_token(acr_quic__qconn_path(c), acr_quic__qconn_ip(c), acr_quic__qconn_port(c))
+        p1 = qcc.path_record_client_chal(head(nt), tail(nt), sys_time_ns())
+        c1 = acr_quic__qconn_with_dcid(
+            acr_quic__qconn_with_cids(
+                acr_quic__qconn_with_path(acr_quic__qconn_with_rd(acr_quic__qconn_with_fd(c, nfd), nrd), p1),
+                head(popped)
+            ),
+            tail(tail(popped))
+        )
+        c2 = acr_quic__queue_frame(acr_quic__queue_frame(c1, 2, AcrQuic__FPathChallenge(tail(nt))), 2, AcrQuic__FRetireConnId(head(tail(popped))))
+        return cons(c2, True)
 
 # Synchronize newly issued or retired local CIDs with the endpoint's routing table before flushing.
 # local
@@ -3086,11 +3160,17 @@ def acr_quic__conn_step(c: AcrQuic__QConn) -> str:
 # Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok).
 # local
 def acr_quic__api_key_update(c: AcrQuic__QConn) -> tuple[AcrQuic__QConn, bool]:
-    if ((not al_num_eq(acr_quic__qconn_state(c), 1)) or
-        (not al_truthy(qtx.ku_can_initiate(acr_quic__qconn_ku(c), acr_quic__qspace_largest_acked(acr_quic__qconn_sp2(c)))))):
-        return cons(c, None)
-    else:
+    if (al_num_eq(acr_quic__qconn_state(c), 1) and
+        al_truthy(qtx.ku_can_initiate(acr_quic__qconn_ku(c), acr_quic__qspace_largest_acked(acr_quic__qconn_sp2(c))))):
         return cons(acr_quic__queue_frame(acr_quic__rotate_tx_keys(c), 2, AcrQuic__FPing()), True)
+    else:
+        return cons(c, None)
+
+# Append a waiter for reply/tag on sid that expires tmo ms from now (rpc t answers with QRRpc).
+# local
+# !caps: !io
+def acr_quic__park(ps: list[AcrQuic__QPend], reply: Pid[AcrQuic__QReply], tag: int, sid: int, tmo: int, rpc: bool) -> list[AcrQuic__QPend]:
+    return append(ps, [acr_quic__make_qpend(reply, tag, sid, deadline_after(sys_time_ns(), tmo), rpc)])
 
 # Handle QRecv on the fast path: reply immediately if data/EOF/error is already buffered, else park.
 # local
@@ -3112,13 +3192,7 @@ def acr_quic__handle_recv(c: AcrQuic__QConn, reply: Pid[AcrQuic__QReply], tag: i
         send(reply, AcrQuic__QRData(tag, "", None, True))
         return acr_quic__conn_loop(c)
     else:
-        return acr_quic__conn_loop(acr_quic__qconn_with_reads(
-            c,
-            append(
-                acr_quic__qconn_reads(c),
-                [acr_quic__make_qpend(reply, tag, sid, deadline_after(sys_time_ns(), tmo), None)]
-            )
-        ))
+        return acr_quic__conn_loop(acr_quic__qconn_with_reads(c, acr_quic__park(acr_quic__qconn_reads(c), reply, tag, sid, tmo, None)))
 
 # Queue an RPC's final write and park its reader, or report that the stream cannot send.
 # local
@@ -3129,25 +3203,49 @@ def acr_quic__queue_rpc(c: AcrQuic__QConn, reply: Pid[AcrQuic__QReply], tag: int
     if al_truthy(tail(r)):
         return acr_quic__qconn_with_reads(
             c1,
-            append(
-                acr_quic__qconn_reads(c1),
-                [acr_quic__make_qpend(reply, tag, sid, deadline_after(sys_time_ns(), tmo), True)]
-            )
+            acr_quic__park(acr_quic__qconn_reads(c1), reply, tag, sid, tmo, True)
         )
     else:
         send(reply, AcrQuic__QRRpc(tag, sid, "", None, None))
         return c1
 
-# Finish the burst immediately after a larger direct command rather than accumulating large copies.
+# Open a stream unless gated and GOAWAY has frozen opens; returns (conn . sid or -1).
 # local
-def acr_quic__send_burst_left(data: str, left: int) -> int:
-    if (al_len(data) > 3600):
-        return 0
+def acr_quic__gated_open(c: AcrQuic__QConn, bidi: bool, gated: bool) -> tuple[AcrQuic__QConn, int]:
+    if (al_truthy(gated) and (acr_quic__qconn_app_goaway(c) >= 0)):
+        return cons(c, -1)
     else:
-        return al_wrap((left - 1))
+        return acr_quic__api_open(c, bidi)
 
-# Gather at most 16 slab-sized writes without waiting. Process received datagrams before servicing
-# readers, so DATA already dequeued can satisfy a read whose deadline fell during the burst.
+# Open a stream and buffer data (and FIN) on it, replying with its id or -1.
+# local
+# !caps: !actors
+def acr_quic__open_send(c: AcrQuic__QConn, reply: Pid[AcrQuic__QReply], tag: int, bidi: bool, data: str, fin: bool, gated: bool) -> AcrQuic__QConn:
+    ro = acr_quic__gated_open(c, bidi, gated)
+    rs = (cons(head(ro), None) if (tail(ro) < 0) else acr_quic__api_send(head(ro), tail(ro), data, fin))
+    send(reply, AcrQuic__QRInt(tag, (tail(ro) if al_truthy(tail(rs)) else -1)))
+    return head(rs)
+
+# Apply a stream write command as (conn . bytes written), or nil for any other message; a multiplexed RPC
+# allocates its bidirectional stream unless GOAWAY has frozen opens.
+# local
+# !caps: (!io !actors)
+def acr_quic__write_msg(c: AcrQuic__QConn, msg: AcrQuic__QMsg) -> tuple[AcrQuic__QConn, int] | None:
+    match msg:
+        case AcrQuic__QSendAsync(sid, data, fin):
+            return cons(head(acr_quic__api_send(c, sid, data, fin)), al_len(data))
+        case AcrQuic__QSendPart(sid, data):
+            return cons(head(acr_quic__api_send(c, sid, data, None)), al_len(data))
+        case AcrQuic__QOpenSendRecv(reply, tag, data, tmo):
+            r = acr_quic__gated_open(c, True, True)
+            return cons(acr_quic__queue_rpc(head(r), reply, tag, tail(r), data, tmo), al_len(data))
+        case AcrQuic__QSendRecv(reply, tag, sid, data, tmo):
+            return cons(acr_quic__queue_rpc(c, reply, tag, sid, data, tmo), al_len(data))
+        case _:
+            return None
+
+# Gather at most 16 slab-sized writes without waiting (a larger write ends the burst). Process received
+# datagrams before servicing readers, so DATA already dequeued can satisfy a read whose deadline fell during the burst.
 # local
 # !caps: (!io !actors)
 def acr_quic__conn_send_burst(c: AcrQuic__QConn, left: int) -> str:
@@ -3160,14 +3258,6 @@ def acr_quic__conn_send_burst(c: AcrQuic__QConn, left: int) -> str:
         else:
             __xar_m = __xar_msg[1]
             match __xar_m:
-                case AcrQuic__QSendAsync(sid, data, fin):
-                    return acr_quic__conn_send_burst(head(acr_quic__api_send(c, sid, data, fin)), acr_quic__send_burst_left(data, left))
-                case AcrQuic__QSendPart(sid, data):
-                    return acr_quic__conn_send_burst(head(acr_quic__api_send(c, sid, data, None)), acr_quic__send_burst_left(data, left))
-                case AcrQuic__QOpenSendRecv(reply, tag, data, tmo):
-                    return acr_quic__conn_send_burst(acr_quic__open_rpc(c, reply, tag, data, tmo), acr_quic__send_burst_left(data, left))
-                case AcrQuic__QSendRecv(reply, tag, sid, data, tmo):
-                    return acr_quic__conn_send_burst(acr_quic__queue_rpc(c, reply, tag, sid, data, tmo), acr_quic__send_burst_left(data, left))
                 case AcrQuic__QDgram(d, ip, port):
                     return acr_quic__conn_step(acr_quic__drain_dgrams(acr_quic__on_dgram(c, d, ip, port, sys_time_ns()), 0))
                 case AcrQuic__QDgrams(ds):
@@ -3175,14 +3265,11 @@ def acr_quic__conn_send_burst(c: AcrQuic__QConn, left: int) -> str:
                 case [_xa_m0, _, _] if _xa_m0 == sym("down"):
                     return acr_quic__conn_step(c)
                 case next:
-                    return acr_quic__conn_step_next(c, next)
-
-# Allocate a new bidirectional stream for a multiplexed RPC unless GOAWAY has frozen opens.
-# local
-# !caps: (!io !actors)
-def acr_quic__open_rpc(c: AcrQuic__QConn, reply: Pid[AcrQuic__QReply], tag: int, data: str, tmo: int) -> AcrQuic__QConn:
-    r = (cons(c, -1) if (acr_quic__qconn_app_goaway(c) >= 0) else acr_quic__api_open(c, True))
-    return acr_quic__queue_rpc(head(r), reply, tag, tail(r), data, tmo)
+                    w = acr_quic__write_msg(c, next)
+                    if (w is None):
+                        return acr_quic__conn_step_next(c, next)
+                    else:
+                        return acr_quic__conn_send_burst(head(w), (0 if (tail(w) > 3600) else al_wrap((left - 1))))
 
 # Wait for the first message or timer before starting another connection turn.
 # local
@@ -3222,36 +3309,12 @@ def acr_quic__conn_on_msg(c: AcrQuic__QConn, msg: AcrQuic__QMsg) -> str:
             r = acr_quic__api_send(c, sid, data, fin)
             send(reply, AcrQuic__QRBool(tag, tail(r)))
             return acr_quic__conn_step(head(r))
-        case AcrQuic__QSendAsync(sid, data, fin):
-            return acr_quic__conn_send_burst(head(acr_quic__api_send(c, sid, data, fin)), acr_quic__send_burst_left(data, 16))
         case AcrQuic__QSendPart(sid, data):
             return acr_quic__conn_loop(head(acr_quic__api_send(c, sid, data, None)))
         case AcrQuic__QOpenSend(reply, tag, bidi, data, fin):
-            ro = acr_quic__api_open(c, bidi)
-            if (tail(ro) < 0):
-                send(reply, AcrQuic__QRInt(tag, -1))
-                return acr_quic__conn_loop(head(ro))
-            else:
-                rs = acr_quic__api_send(head(ro), tail(ro), data, fin)
-                send(reply, AcrQuic__QRInt(tag, (tail(ro) if al_truthy(tail(rs)) else -1)))
-                return acr_quic__conn_step(head(rs))
+            return acr_quic__conn_step(acr_quic__open_send(c, reply, tag, bidi, data, fin, None))
         case AcrQuic__QOpenBuf(reply, tag, data):
-            if (acr_quic__qconn_app_goaway(c) >= 0):
-                send(reply, AcrQuic__QRInt(tag, -1))
-                return acr_quic__conn_loop(c)
-            else:
-                ro = acr_quic__api_open(c, True)
-                if (tail(ro) < 0):
-                    send(reply, AcrQuic__QRInt(tag, -1))
-                    return acr_quic__conn_loop(head(ro))
-                else:
-                    rs = acr_quic__api_send(head(ro), tail(ro), data, None)
-                    send(reply, AcrQuic__QRInt(tag, (tail(ro) if al_truthy(tail(rs)) else -1)))
-                    return acr_quic__conn_loop(head(rs))
-        case AcrQuic__QSendRecv(reply, tag, sid, data, tmo):
-            return acr_quic__conn_send_burst(acr_quic__queue_rpc(c, reply, tag, sid, data, tmo), acr_quic__send_burst_left(data, 16))
-        case AcrQuic__QOpenSendRecv(reply, tag, data, tmo):
-            return acr_quic__conn_send_burst(acr_quic__open_rpc(c, reply, tag, data, tmo), acr_quic__send_burst_left(data, 16))
+            return acr_quic__conn_loop(acr_quic__open_send(c, reply, tag, True, data, None, True))
         case AcrQuic__QSetGoaway(reply, tag, id):
             send(reply, AcrQuic__QRBool(tag, True))
             return acr_quic__conn_loop(acr_quic__qconn_with_app_goaway(c, id))
@@ -3267,6 +3330,8 @@ def acr_quic__conn_on_msg(c: AcrQuic__QConn, msg: AcrQuic__QMsg) -> str:
             )
             send(reply, AcrQuic__QRBool(tag, ok))
             return acr_quic__conn_step((acr_quic__reset_local(c, sid, code) if al_truthy(ok) else c))
+        case AcrQuic__QAbort(sid, code):
+            return acr_quic__conn_step(acr_quic__abort_stream(c, sid, code))
         case AcrQuic__QAcceptStream(reply, tag, tmo):
             ns = acr_quic__qconn_new_streams(c)
             if (not (ns is None)):
@@ -3275,10 +3340,7 @@ def acr_quic__conn_on_msg(c: AcrQuic__QConn, msg: AcrQuic__QMsg) -> str:
             else:
                 return acr_quic__conn_step(acr_quic__qconn_with_accepts(
                     c,
-                    append(
-                        acr_quic__qconn_accepts(c),
-                        [acr_quic__make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), tmo), None)]
-                    )
+                    acr_quic__park(acr_quic__qconn_accepts(c), reply, tag, -1, tmo, None)
                 ))
         case AcrQuic__QAcceptStreamData(reply, tag, tmo):
             ns = acr_quic__qconn_new_streams(c)
@@ -3291,19 +3353,10 @@ def acr_quic__conn_on_msg(c: AcrQuic__QConn, msg: AcrQuic__QMsg) -> str:
             else:
                 return acr_quic__conn_loop(acr_quic__qconn_with_accepts(
                     c,
-                    append(
-                        acr_quic__qconn_accepts(c),
-                        [acr_quic__make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), tmo), True)]
-                    )
+                    acr_quic__park(acr_quic__qconn_accepts(c), reply, tag, -1, tmo, True)
                 ))
         case AcrQuic__QWaitReady(reply, tag, tmo):
-            return acr_quic__conn_step(acr_quic__qconn_with_readys(
-                c,
-                append(
-                    acr_quic__qconn_readys(c),
-                    [acr_quic__make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), tmo), None)]
-                )
-            ))
+            return acr_quic__conn_step(acr_quic__qconn_with_readys(c, acr_quic__park(acr_quic__qconn_readys(c), reply, tag, -1, tmo, None)))
         case AcrQuic__QClose(reply, tag, code, reason):
             if ((acr_quic__qconn_state(c) >= 2) or (not (acr_quic__qconn_close_req(c) is None))):
                 send(reply, AcrQuic__QRBool(tag, True))
@@ -3339,7 +3392,11 @@ def acr_quic__conn_on_msg(c: AcrQuic__QConn, msg: AcrQuic__QMsg) -> str:
             send(reply, AcrQuic__QRInfo(tag, acr_quic__stats_of(c)))
             return acr_quic__conn_loop(c)
         case _:
-            return acr_quic__conn_loop(c)
+            w = acr_quic__write_msg(c, msg)
+            if (w is None):
+                return acr_quic__conn_loop(c)
+            else:
+                return acr_quic__conn_send_burst(head(w), (0 if (tail(w) > 3600) else 15))
 
 # Send pre-chunked datagram sublists to target as QDgram / QDgrams messages.
 # local
@@ -3479,36 +3536,34 @@ def acr_quic__ep_route(ep: AcrQuic__QEp, d: str, ip: str, port: int) -> AcrQuic_
                 map_put(acr_quic__qep_live(ep), pid, 1)
             )
 
+# Send the datagrams gathered for connection cur (if any) as 4 KiB-slab-friendly QDgrams messages.
+# local
+# !caps: !actors
+def acr_quic__route_flush(cur: Pid[AcrQuic__QMsg] | None, acc: list[tuple[str, tuple[str, list[int]]]]) -> bool:
+    if (cur is None):
+        return None
+    else:
+        return acr_quic__send_chunk_list(cur, qtx.chunk_dgrams(reverse(acc)))
+
 # Route a batch of datagrams returned by udp-recv-batch/acr-udp-recv-gro, coalescing consecutive
-# datagrams targeting the same connection pid into 4 KiB-slab-friendly QDgrams messages.
+# datagrams targeting the same connection pid.
 # local
 # !caps: (!io !actors !fs-ro)
 def acr_quic__ep_route_run(ep: AcrQuic__QEp, ds: list[tuple[str, tuple[str, list[int]]]], cur: Pid[AcrQuic__QMsg] | None, acc: list[tuple[str, tuple[str, list[int]]]]) -> AcrQuic__QEp:
     if (ds is None):
-        if (cur is None):
-            None
-        else:
-            acr_quic__send_chunk_list(cur, qtx.chunk_dgrams(reverse(acc)))
+        acr_quic__route_flush(cur, acc)
         return ep
     else:
         it = head(ds)
-        dcid = dgram_dcid(head(it))
         conns = acr_quic__qep_conns(ep)
-        if (dcid in conns):
-            p = conns.get(dcid)
-            if ((not (cur is None)) and al_equal(p, cur)):
-                return acr_quic__ep_route_run(ep, tail(ds), cur, cons(it, acc))
-            else:
-                if (cur is None):
-                    None
-                else:
-                    acr_quic__send_chunk_list(cur, qtx.chunk_dgrams(reverse(acc)))
-                return acr_quic__ep_route_run(ep, tail(ds), p, [it])
+        p = al_map_get_or(conns, dgram_dcid(head(it)), None)
+        if ((not (p is None)) and al_equal(p, cur)):
+            return acr_quic__ep_route_run(ep, tail(ds), cur, cons(it, acc))
+        elif (not (p is None)):
+            acr_quic__route_flush(cur, acc)
+            return acr_quic__ep_route_run(ep, tail(ds), p, [it])
         else:
-            if (cur is None):
-                None
-            else:
-                acr_quic__send_chunk_list(cur, qtx.chunk_dgrams(reverse(acc)))
+            acr_quic__route_flush(cur, acc)
             return acr_quic__ep_route_run(acr_quic__ep_route(ep, head(it), head(tail(it)), head(tail(tail(it)))), tail(ds), None, None)
 
 # A server connection actor exited: forget it, remove it from the ready queue and drop its routing keys.
@@ -3533,12 +3588,12 @@ def acr_quic__ep_service(ep: AcrQuic__QEp, ws: list[AcrQuic__QPend], keep: list[
     else:
         w = head(ws)
         rd = acr_quic__qep_ready(ep)
-        if (not (rd is None)):
-            send(acr_quic__qpend_reply(w), AcrQuic__QRConn(acr_quic__qpend_tag(w), head(rd)))
-            return acr_quic__ep_service(acr_quic__qep_with_ready(ep, tail(rd)), tail(ws), keep, now)
-        elif (acr_quic__qpend_deadline(w) <= now):
-            send(acr_quic__qpend_reply(w), AcrQuic__QRConn(acr_quic__qpend_tag(w), None))
-            return acr_quic__ep_service(ep, tail(ws), keep, now)
+        if ((not (rd is None)) or (acr_quic__qpend_deadline(w) <= now)):
+            send(
+                acr_quic__qpend_reply(w),
+                AcrQuic__QRConn(acr_quic__qpend_tag(w), (None if (rd is None) else head(rd)))
+            )
+            return acr_quic__ep_service((ep if (rd is None) else acr_quic__qep_with_ready(ep, tail(rd))), tail(ws), keep, now)
         else:
             return acr_quic__ep_service(ep, tail(ws), cons(w, keep), now)
 
@@ -3610,11 +3665,7 @@ def acr_quic__ep_loop(ep: AcrQuic__QEp, rd: Pid[AcrQuic__QMsg]) -> str:
                     send(reply, AcrQuic__QRInt(tag, al_len(acr_quic__qep_live(ep))))
                     return acr_quic__ep_loop(ep, rd)
                 case AcrQuic__QAccept(reply, tag, tmo):
-                    t1 = sys_time_ns()
-                    return acr_quic__ep_loop(acr_quic__ep_service(ep, append(
-                        acr_quic__qep_waiters(ep),
-                        [acr_quic__make_qpend(reply, tag, -1, deadline_after(t1, tmo), None)]
-                    ), None, t1), rd)
+                    return acr_quic__ep_loop(acr_quic__ep_service(ep, acr_quic__park(acr_quic__qep_waiters(ep), reply, tag, -1, tmo, None), None, sys_time_ns()), rd)
                 case AcrQuic__QStop(reply, tag):
                     if (not (acr_quic__qep_stopping(ep) is None)):
                         send(reply, AcrQuic__QRBool(tag, None))
@@ -3764,32 +3815,24 @@ def acr_quic__quic_stream_send(c: AcrQuic__QuicConn, sid: int, data: str, fin: b
     tag = call_tag()
     return acr_quic__call_bool(c, AcrQuic__QSend(self(), tag, sid, data, fin), tag, 10000)
 
-# Send chunks asynchronously via QSendPart (leading <= 3600 B chunks) + QSendAsync (final chunk + FIN).
+# Send every chunk of a non-empty list but the last as QSendPart and return the last one.
 # local
 # !caps: !actors
-def acr_quic__send_async_chunks(p: Pid[AcrQuic__QMsg], sid: int, cs: list[str], fin: bool) -> bool:
-    if (cs is None):
-        return True
-    elif (tail(cs) is None):
-        return send(p, AcrQuic__QSendAsync(sid, head(cs), fin))
+def acr_quic__send_parts(p: Pid[AcrQuic__QMsg], sid: int, cs: list[str]) -> str:
+    if (tail(cs) is None):
+        return head(cs)
     else:
         send(p, AcrQuic__QSendPart(sid, head(cs)))
-        return acr_quic__send_async_chunks(p, sid, tail(cs), fin)
+        return acr_quic__send_parts(p, sid, tail(cs))
 
 # Queue data (and optionally FIN) on a stream asynchronously in <= 3600 B slab-friendly chunks.
 # !caps: !actors
 def acr_quic__quic_stream_send_async(c: AcrQuic__QuicConn, sid: int, data: str, fin: bool) -> bool:
-    return acr_quic__send_async_chunks(acr_quic__quicconn_pid(c), sid, qtx.split_send_chunks(data, 3600), fin)
-
-# Send middle chunks via QSendPart and the final chunk + FIN via QSendRecv.
-# local
-# !caps: !actors
-def acr_quic__rpc_send_rest(p: Pid[AcrQuic__QMsg], sid: int, cs: list[str], tag: int, tmo: int) -> bool:
-    if (tail(cs) is None):
-        return send(p, AcrQuic__QSendRecv(self(), tag, sid, head(cs), tmo))
-    else:
-        send(p, AcrQuic__QSendPart(sid, head(cs)))
-        return acr_quic__rpc_send_rest(p, sid, tail(cs), tag, tmo)
+    p = acr_quic__quicconn_pid(c)
+    return send(
+        p,
+        AcrQuic__QSendAsync(sid, acr_quic__send_parts(p, sid, qtx.split_send_chunks(data, 3600)), fin)
+    )
 
 # Open a stream and queue data (and optionally FIN) in one actor message; returns stream id or -1.
 # !caps: (!io !actors)
@@ -3803,18 +3846,26 @@ def acr_quic__quic_open_send(c: AcrQuic__QuicConn, bidi: bool, data: str, fin: b
 def acr_quic__quic_stream_rpc(c: AcrQuic__QuicConn, data: str, tmo: int) -> tuple[int, tuple[str, bool]] | None:
     tag = call_tag()
     p = acr_quic__quicconn_pid(c)
-    if (al_len(data) <= 3600):
-        send(p, AcrQuic__QOpenSendRecv(self(), tag, data, tmo))
-        return acr_quic__quic_await(tag, al_wrap((tmo + 5000)), AcrQuic__QRRpc(tg, sid, d, fin, ok), (cons(sid, cons(d, fin)) if al_truthy(ok) else None), None)
+    big = al_bool((al_len(data) > 3600))
+    cs = (qtx.split_send_chunks(data, 3600) if al_truthy(big) else None)
+    sid = (
+        acr_quic__call_int(c, AcrQuic__QOpenBuf(self(), tag, head(cs)), tag, 10000)
+        if al_truthy(big)
+        else 0
+    )
+    rtag = (call_tag() if al_truthy(big) else tag)
+    if (sid < 0):
+        return None
     else:
-        cs = qtx.split_send_chunks(data, 3600)
-        sid = acr_quic__call_int(c, AcrQuic__QOpenBuf(self(), tag, head(cs)), tag, 10000)
-        if (sid < 0):
-            return None
-        else:
-            rtag = call_tag()
-            acr_quic__rpc_send_rest(p, sid, tail(cs), rtag, tmo)
-            return acr_quic__quic_await(rtag, al_wrap((tmo + 5000)), AcrQuic__QRRpc(tg, s2, d, fin, ok), (cons(s2, cons(d, fin)) if al_truthy(ok) else None), None)
+        send(
+            p,
+            (
+                AcrQuic__QSendRecv(self(), rtag, sid, acr_quic__send_parts(p, sid, tail(cs)), tmo)
+                if al_truthy(big)
+                else AcrQuic__QOpenSendRecv(self(), tag, data, tmo)
+            )
+        )
+        return acr_quic__quic_await(rtag, al_wrap((tmo + 5000)), AcrQuic__QRRpc(tg, s2, d, fin, ok), (cons(s2, cons(d, fin)) if al_truthy(ok) else None), None)
 
 # Record an application-level GOAWAY id on the QUIC connection so quic-stream-rpc fails fast without an extra RPC.
 # !caps: (!io !actors)
@@ -3859,6 +3910,12 @@ def acr_quic__quic_stream_recv(c: AcrQuic__QuicConn, sid: int, tmo: int) -> tupl
 def acr_quic__quic_stream_reset(c: AcrQuic__QuicConn, sid: int, code: int) -> bool:
     tag = call_tag()
     return acr_quic__call_bool(c, AcrQuic__QReset(self(), tag, sid, code), tag, 10000)
+
+# Fire-and-forget cancel of both directions of a stream with one application error code: STOP_SENDING unless
+# the peer finished or the stream is our unidirectional one, RESET_STREAM unless it is the peer's; other streams go on.
+# !caps: !actors
+def acr_quic__quic_stream_abort(c: AcrQuic__QuicConn, sid: int, code: int) -> bool:
+    return send(acr_quic__quicconn_pid(c), AcrQuic__QAbort(sid, code))
 
 # Ask for the next peer-initiated stream; the reply is (QRInt tag sid-or--1).
 # !caps: !actors
