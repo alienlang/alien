@@ -151,12 +151,13 @@
   (def- route-of ((rs (list DistAqlRoute)) (pk i64)) -> DistAqlRoute
     (if (or (null (cdr rs)) (fx<= pk (distaqlroute-hi (car rs)))) (car rs) (route-of (cdr rs) pk)))
 
-  ;; Routes whose interval intersects [lo, hi], in key order.
+  ;; Routes whose interval intersects [lo, hi], in key order (empty when lo > hi).
   (def- routes-in ((rs (list DistAqlRoute)) (lo i64) (hi i64) (acc (list DistAqlRoute))) -> (list DistAqlRoute)
-    (if (null rs)
-      (reverse acc)
-      (let ((r (car rs)))
-        (routes-in (cdr rs) lo hi (if (and (fx<= (distaqlroute-lo r) hi) (fx>= (distaqlroute-hi r) lo)) (cons r acc) acc)))))
+    (cond
+      ((fx> lo hi) nil)
+      ((null rs) (reverse acc))
+      (t (let ((r (car rs)))
+           (routes-in (cdr rs) lo hi (if (and (fx<= (distaqlroute-lo r) hi) (fx>= (distaqlroute-hi r) lo)) (cons r acc) acc))))))
 
   ;; Index of the shard owning pk.
   (def dist-aql-shard-of ((cl DistAqlCluster) (pk i64)) -> i64
@@ -800,11 +801,14 @@
   ;; Hybrid search: Reciprocal Rank Fusion (k = 60) of distributed vector and BM25 candidate lists (4k each).
   (def dist-aql-hybrid ((cl DistAqlCluster) (vname str) (fname str) (metric vec/VecDist) (q-vec f32-vec) (q-text str) (k i64))
       -> (res/Result (list (pair i64 f64)) str) (!actors !io)
-    (match (dist-aql-vec-search cl vname metric q-vec (fx* k 4))
-      ((res/Err e) (res/Err e))
-      ((res/Ok vh) (match (dist-aql-fts-search cl fname q-text (fx* k 4))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok fh) (res/Ok (aq/aql-rrf (list vh fh) k 60.0)))))))
+    (if (fx<= k 0)
+      (res/Ok nil)
+      (let ((cand (if (fx> k 268435456) 1073741824 (fx* k 4))))
+        (match (dist-aql-vec-search cl vname metric q-vec cand)
+          ((res/Err e) (res/Err e))
+          ((res/Ok vh) (match (dist-aql-fts-search cl fname q-text cand)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok fh) (res/Ok (aq/aql-rrf (list vh fh) k 60.0)))))))))
 
   ;; Co-located join: both tables are range-partitioned on their pk, so joining lkeys = rkeys on the pk columns runs
   ;; entirely shard-local (INNER / LEFT hash join) and the coordinator only concatenates.
@@ -937,7 +941,7 @@
   (def- write-list ((ws (map str AqlWrite)) (ks (list str)) (acc (list AqlWrite))) -> (list AqlWrite)
     (if (null ks) (reverse acc) (write-list ws (cdr ks) (cons (get ws (car ks)) acc))))
 
-;; Schema of table tid among the cluster's tables, or nil.
+  ;; Schema of table tid among the cluster's tables, or nil.
   (def- schema-of ((ss (list dbt/TableSchema)) (tid i64)) -> (? dbt/TableSchema)
     (cond ((null ss) nil) ((fx= (dbt/tableschema-id (car ss)) tid) (car ss)) (t (schema-of (cdr ss) tid))))
 
@@ -1053,13 +1057,16 @@
            (got (gather ref 0 (len rs) (distaqlcluster-timeout cl) nil)))
       (if (equal (first-err got) "") (res/Ok (loads-of got rs nil)) (res/Err (first-err got)))))
 
-  ;; Attach route bounds to load replies.
+  ;; Attach route bounds to load replies (empty shards pin median to route lo so rebalance never splits at 0).
   (def- loads-of ((got (list AqlReply)) (rs (list DistAqlRoute)) (acc (list DistAqlLoad))) -> (list DistAqlLoad)
     (if (or (null got) (null rs)) (reverse acc)
       (loads-of (cdr got) (cdr rs)
                 (match (car got)
-                  ((RLoad _ _ l) (cons (make-distaqlload (distaqlroute-lo (car rs)) (distaqlroute-hi (car rs)) (distaqlload-rows l)
-                                                         (distaqlload-ops l) (distaqlload-median l)) acc))
+                  ((RLoad _ _ l)
+                   (let* ((lo (distaqlroute-lo (car rs)))
+                          (rows (distaqlload-rows l))
+                          (med (if (fx<= rows 0) lo (distaqlload-median l))))
+                     (cons (make-distaqlload lo (distaqlroute-hi (car rs)) rows (distaqlload-ops l) med) acc)))
                   (_ acc)))))
 
   ;; Hot thresholds trigger splits and cold thresholds merges (split > merge thresholds give hysteresis).

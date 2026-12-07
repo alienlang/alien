@@ -18,6 +18,7 @@
           httpcache-bytes httpcache-max-entries httpcache-max-bytes
           http-cache-new http-cache-key http-cache-lookup http-cache-lookup-stale http-cache-put
           http-cache-conditional-headers http-cache-parse-max-age http-cache-has-no-store?
+          http-cache-has-no-cache? http-cache-vary-uncacheable?
           CookieEntry make-cookieentry cookieentry-p
           cookieentry-top-origin cookieentry-host cookieentry-path cookieentry-name
           cookieentry-value cookieentry-secure cookieentry-http-only cookieentry-same-site
@@ -141,15 +142,53 @@
     (let ((ok (orig-key top-origin)))
       (cat (str (len ok)) ":" ok "|" (str (len accept)) ":" accept "|" canonical-url)))
 
-  ;; True when Cache-Control header contains `no-store` or `private` disallowing shared storage.
-  (def http-cache-has-no-store? ((cc str)) -> bool
-    (or (fx>= (find-sub-ci cc "no-store" 0 (len cc) 8) 0)
-        (fx>= (find-sub-ci cc "private" 0 (len cc) 7) 0)))
+  ;; True when byte is a Cache-Control directive separator (comma or ASCII whitespace).
+  (def- cc-sep? ((b i64)) -> bool
+    (or (fx= b 44) (ws? b)))
 
-  ;; Parse `max-age=N` seconds from Cache-Control (returns 0 if absent or negative).
+  ;; Find case-insensitive Cache-Control directive `pat` at a real token boundary (`need-eq` for `key=` forms).
+  (def- find-cc-dir ((s str) (pat str) (i i64) (n i64) (pn i64) (need-eq bool)) -> i64
+    (cond
+      ((fx> (fx+ i pn) n) -1)
+      ((and (or (fx= i 0) (cc-sep? (byte s (fx- i 1))))
+            (has-sub-ci-at? s i pat 0 pn)
+            (let ((end (fx+ i pn)))
+              (if need-eq
+                t
+                (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61)))))
+       i)
+      (t (find-cc-dir s pat (fx+ i 1) n pn need-eq))))
+
+  ;; True when Cache-Control header contains `no-store` or `private` directive disallowing shared storage.
+  (def http-cache-has-no-store? ((cc str)) -> bool
+    (let ((n (len cc)))
+      (or (fx>= (find-cc-dir cc "no-store" 0 n 8 nil) 0)
+          (fx>= (find-cc-dir cc "private" 0 n 7 nil) 0))))
+
+  ;; True when Cache-Control header contains `no-cache` directive requiring origin revalidation before reuse.
+  (def http-cache-has-no-cache? ((cc str)) -> bool
+    (fx>= (find-cc-dir cc "no-cache" 0 (len cc) 8 nil) 0))
+
+  ;; Parse `max-age=N` seconds from Cache-Control at a directive token boundary (returns 0 if absent or negative).
   (def http-cache-parse-max-age ((cc str)) -> i64
-    (let ((pos (find-sub-ci cc "max-age=" 0 (len cc) 8)))
+    (let ((pos (find-cc-dir cc "max-age=" 0 (len cc) 8 t)))
       (if (fx< pos 0) 0 (parse-uint cc (fx+ pos 8) (len cc) 0))))
+
+  ;; Check whether any comma-separated Vary header token lies outside the cache key (`accept` / `accept-encoding`).
+  (def- vary-tokens-bad? ((s str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n)
+      nil
+      (let* ((cm (find-byte s 44 pos n))
+             (end (if (fx< cm 0) n cm))
+             (tok (bytes-ascii-downcase (trim-s (sub s pos end))))
+             (nxt (if (fx< cm 0) n (fx+ cm 1))))
+        (if (or (fx= (len tok) 0) (equal tok "accept") (equal tok "accept-encoding"))
+          (vary-tokens-bad? s nxt n)
+          t))))
+
+  ;; True when Vary header names `*` or any request header not represented in the cache key (e.g. Cookie, Authorization).
+  (def http-cache-vary-uncacheable? ((vary str)) -> bool
+    (vary-tokens-bad? vary 0 (len vary)))
 
   ;; Lookup fresh cache entry for `(top-origin, canonical-url, accept)` at `now-ms`.
   ;; Opaque top-origins NEVER share cache slots (always return nil -- Neon M6 / Opus L fix!).
@@ -210,12 +249,13 @@
           (cache-evict es rem-ord bytes add-bytes max-e max-b)))))
 
   ;; Insert a cacheable response strictly partitioned by `(top-origin, canonical-url, accept)`.
-  ;; Opaque top-origins are never cached; overwrites deduplicate `order` (Opus M8 / Neon M6 fix!).
+  ;; Opaque top-origins are never cached; `no-cache` forces stale storage (ETag revalidation only); overwrites deduplicate `order`.
   (def http-cache-put ((c HttpCache) (top-origin u/Origin) (canonical-url str) (accept str)
                        (status i64) (content-type str) (etag str) (cache-ctrl str)
                        (body str) (now-ms i64)) -> HttpCache
-    (let ((blen (len body))
-          (max-age (http-cache-parse-max-age cache-ctrl)))
+    (let* ((blen (len body))
+           (raw-age (http-cache-parse-max-age cache-ctrl))
+           (max-age (if (http-cache-has-no-cache? cache-ctrl) 0 raw-age)))
       (if (or (u/origin-opaque top-origin)
               (http-cache-has-no-store? cache-ctrl)
               (and (fx<= max-age 0) (fx= (len etag) 0))
@@ -250,13 +290,20 @@
           (reverse (cons (trim-s (sub s pos n)) acc))
           (split-semi s (fx+ p 1) n (cons (trim-s (sub s pos p)) acc))))))
 
-  ;; Parse signed integer seconds for cookie `Max-Age=` (returns -2 when absent, <= 0 triggers immediate delete).
+  ;; True when all bytes in `s[i..n)` are ASCII digits `'0'..'9'`.
+  (def- all-digits? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (all-digits? s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Parse RFC 6265 signed integer seconds for cookie `Max-Age=` (returns -2 when invalid/absent, 0 triggers immediate delete).
   (def- parse-cookie-max-age ((s str)) -> i64
     (let ((n (len s)))
       (cond
         ((fx= n 0) -2)
-        ((fx= (byte s 0) 45) 0)
-        ((and (fx>= (byte s 0) 48) (fx<= (byte s 0) 57)) (parse-uint s 0 n 0))
+        ((and (fx= (byte s 0) 45) (fx> n 1) (all-digits? s 1 n)) 0)
+        ((all-digits? s 0 n) (parse-uint s 0 n 0))
         (t -2))))
 
   ;; Parse Set-Cookie attribute flags (Secure, HttpOnly, Path=..., Domain=..., SameSite=..., Max-Age=...).
@@ -278,6 +325,17 @@
           ((and (fx>= (len al) 8) (equal (sub al 0 8) "max-age="))
            (parse-cookie-attrs (cdr ps) path dom sec ho ss (parse-cookie-max-age (trim-s (sub a 8 (len a))))))
           (t (parse-cookie-attrs (cdr ps) path dom sec ho ss ma))))))
+
+  ;; Evict expired entries (`expires-ms > 0 && now-ms >= expires-ms`) before enforcing cookie quotas.
+  (def- purge-expired-cookies ((ks (list str)) (es (map str CookieEntry)) (cnt i64) (now-ms i64)) -> CookieJar
+    (if (null ks)
+      (make-cookiejar es cnt)
+      (let* ((k (car ks))
+             (ce (get es k))
+             (exp-ms (cookieentry-expires-ms ce)))
+        (if (and (fx> exp-ms 0) (fx>= now-ms exp-ms))
+          (purge-expired-cookies (cdr ks) (del es k) (if (fx> cnt 0) (fx- cnt 1) 0) now-ms)
+          (purge-expired-cookies (cdr ks) es cnt now-ms)))))
 
   ;; Count how many cookies are currently stored for `top-origin-key` (enforces 64/origin quota -- Opus M9 fix!).
   (def- count-origin-cookies ((ks (list str)) (es (map str CookieEntry)) (tok str) (acc i64)) -> i64
@@ -306,8 +364,9 @@
            (let* ((cname (trim-s (sub nv 0 eqp)))
                   (cval (trim-s (sub nv (fx+ eqp 1) (len nv))))
                   (attrs (parse-cookie-attrs (cdr parts) "/" "" nil nil "strict" -2))
-                  (cpath (at attrs 0)) (cdom (at attrs 1)) (csec (at attrs 2))
+                  (raw-cpath (at attrs 0)) (cdom (at attrs 1)) (csec (at attrs 2))
                   (cho (at attrs 3)) (css (at attrs 4)) (cma (at attrs 5))
+                  (cpath (if (or (fx= (len raw-cpath) 0) (not (fx= (byte raw-cpath 0) 47))) "/" raw-cpath))
                   (is-https (fx= (u/safeurl-scheme-id req-url) (vs/SCHEME-HTTPS)))
                   (is-host-pfx (and (fx>= (len cname) 7) (equal (sub cname 0 7) "__Host-")))
                   (is-sec-pfx (and (fx>= (len cname) 9) (equal (sub cname 0 9) "__Secure-")))
@@ -317,46 +376,48 @@
                ((and csec (not is-https)) (res/Err "ERR_COOKIE_SECURE: Secure cookie refused on non-HTTPS"))
                ((and is-sec-pfx (or (not csec) (not is-https)))
                 (res/Err "ERR_COOKIE_PREFIX: __Secure- requires HTTPS and Secure"))
-               ((and is-host-pfx (or (not csec) (not is-https) (not (equal cpath "/")) (fx> (len cdom) 0)))
+               ((and is-host-pfx (or (not csec) (not is-https) (not (equal raw-cpath "/")) (fx> (len cdom) 0)))
                 (res/Err "ERR_COOKIE_PREFIX: __Host- requires HTTPS, Secure, Path=/, and no Domain"))
                ((and (fx> (len cdom) 0) (not (equal (bytes-ascii-downcase cdom) host)))
                 (res/Err "ERR_COOKIE_DOMAIN: cross-host cookie domain rejected"))
                (t
-                (let* ((tok (orig-key top-origin))
+                (let* ((jar0 (purge-expired-cookies (map-keys (cookiejar-entries jar))
+                               (cookiejar-entries jar) (cookiejar-count jar) now-ms))
+                       (tok (orig-key top-origin))
                        (k (cat (str (len tok)) ":" tok "|" (str (len host)) ":" host "|"
                                (str (len cpath)) ":" cpath "|" cname))
-                       (es (cookiejar-entries jar))
+                       (es (cookiejar-entries jar0))
                        (existed? (has es k)))
                   (if (fx= cma 0)
                     ;; Max-Age <= 0 deletes cookie cleanly.
                     (if existed?
-                      (res/Ok (make-cookiejar (del es k) (fx- (cookiejar-count jar) 1)))
-                      (res/Ok jar))
+                      (res/Ok (make-cookiejar (del es k) (fx- (cookiejar-count jar0) 1)))
+                      (res/Ok jar0))
                     (let ((orig-cnt (count-origin-cookies (map-keys es) es tok 0))
                           (exp-ms (if (fx> cma 0) (fx+ now-ms (fx* cma 1000)) 0)))
                       (cond
                         ((and (not existed?) (fx>= orig-cnt 64))
                          (res/Err "ERR_LIMIT: per-origin cookie quota (64) exceeded"))
-                        ((and (not existed?) (fx>= (cookiejar-count jar) 512))
+                        ((and (not existed?) (fx>= (cookiejar-count jar0) 512))
                          (res/Err "ERR_LIMIT: total CookieJar capacity (512) exceeded"))
                         (t
                          (let ((ce (make-cookieentry tok host cpath cname cval csec cho css exp-ms)))
                            (res/Ok (make-cookiejar (put es k ce)
-                                     (if existed? (cookiejar-count jar) (fx+ (cookiejar-count jar) 1))))))))))))))))))
+                                     (if existed? (cookiejar-count jar0) (fx+ (cookiejar-count jar0) 1))))))))))))))))))
 
   ;; Convenience wrapper using now-ms=0 (session cookies or explicit Max-Age relative to 0).
   (def cookie-jar-set-header ((jar CookieJar) (top-origin u/Origin) (req-url u/SafeUrl)
                               (set-cookie-hdr str)) -> (res/Result CookieJar str)
     (cookie-jar-set-header-at jar top-origin req-url set-cookie-hdr 0))
 
-  ;; True when request path matches cookie path prefix cleanly (`/` or exact or followed by `/`).
+  ;; True when request path matches cookie path per RFC 6265 section 5.1.4 (handles trailing `/`).
   (def- path-matches? ((req-path str) (cpath str)) -> bool
     (let ((rn (len req-path)) (cn (len cpath)))
       (cond
         ((equal cpath "/") t)
-        ((fx< rn cn) nil)
+        ((or (fx= cn 0) (fx< rn cn)) nil)
         ((not (equal (sub req-path 0 cn) cpath)) nil)
-        (t (or (fx= rn cn) (fx= (byte req-path cn) 47))))))
+        (t (or (fx= rn cn) (fx= (byte cpath (fx- cn 1)) 47) (fx= (byte req-path cn) 47))))))
 
   ;; Collect non-expired matching first-party cookies for `(top-origin, req-url)` at `now-ms`.
   (def- collect-cookies ((ks (list str)) (es (map str CookieEntry)) (tok str) (host str)
@@ -390,20 +451,25 @@
 
   ;; --- Bounded Server-Sent Events (SSE) Parser ---
 
-  ;; O(N) SSE line parser tracking `out-cnt` in O(1) (eliminates quadratic `(len out)` DoS -- Opus M7 / Neon M7 fix!).
+  ;; Find next SSE line terminator (`\r\n`, `\n`, or standalone `\r`) starting at `i`; returns -1 if none.
+  (def- find-sse-eol ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((or (fx= (byte s i) 10) (fx= (byte s i) 13)) i)
+      (t (find-sse-eol s (fx+ i 1) n))))
+
+  ;; O(N) SSE line parser handling CRLF/LF/CR endings, NUL-id rejection, EOF discard of incomplete events, and O(1) `out-cnt` budget.
   (def- sse-loop ((s str) (pos i64) (n i64) (cur-id str) (cur-ev str) (cur-data (list str))
                   (out (list SseEvent)) (out-cnt i64) (max-ev i64)) -> (list SseEvent)
     (if (or (fx>= pos n) (fx>= out-cnt max-ev))
-      (let ((fin (if (null cur-data)
-                   out
-                   (cons (make-sseevent cur-id (if (fx= (len cur-ev) 0) "message" cur-ev)
-                           (string-join (reverse cur-data) "\n")) out))))
-        (reverse fin))
-      (let* ((nl (find-byte s 10 pos n))
-             (end (if (fx< nl 0) n nl))
-             (end1 (if (and (fx> end pos) (fx= (byte s (fx- end 1)) 13)) (fx- end 1) end))
-             (line (sub s pos end1))
-             (nxt (if (fx< nl 0) n (fx+ nl 1))))
+      (reverse out)
+      (let* ((eol (find-sse-eol s pos n))
+             (end (if (fx< eol 0) n eol))
+             (line (sub s pos end))
+             (nxt (cond
+                    ((fx< eol 0) n)
+                    ((and (fx= (byte s eol) 13) (fx< (fx+ eol 1) n) (fx= (byte s (fx+ eol 1)) 10)) (fx+ eol 2))
+                    (t (fx+ eol 1)))))
         (cond
           ((fx= (len line) 0)
            (if (null cur-data)
@@ -421,15 +487,20 @@
              (cond
                ((equal fld "data") (sse-loop s nxt n cur-id cur-ev (cons val cur-data) out out-cnt max-ev))
                ((equal fld "event") (sse-loop s nxt n cur-id val cur-data out out-cnt max-ev))
-               ((equal fld "id") (sse-loop s nxt n val cur-ev cur-data out out-cnt max-ev))
+               ((equal fld "id")
+                (let ((next-id (if (fx>= (find-byte val 0 0 (len val)) 0) cur-id val)))
+                  (sse-loop s nxt n next-id cur-ev cur-data out out-cnt max-ev)))
                (t (sse-loop s nxt n cur-id cur-ev cur-data out out-cnt max-ev)))))))))
 
-  ;; Parse SSE `text/event-stream` response body under BrowserLimits (max 1024 events, O(N) time).
+  ;; Parse SSE `text/event-stream` response body under BrowserLimits (strips leading UTF-8 BOM, max 1024 events, O(N) time).
   (def sse-parse-events ((body str) (limits lim/BrowserLimits)) -> (res/Result (list SseEvent) str)
-    (let ((l (lim/browser-clamp-limits limits)))
-      (if (fx> (len body) (lim/browserlimits-max-response-bytes l))
+    (let* ((l (lim/browser-clamp-limits limits))
+           (n (len body)))
+      (if (fx> n (lim/browserlimits-max-response-bytes l))
         (res/Err "ERR_LIMIT: SSE stream exceeds max_response_bytes")
-        (res/Ok (sse-loop body 0 (len body) "" "" nil nil 0 1024)))))
+        (let ((start (if (and (fx>= n 3) (fx= (byte body 0) 239) (fx= (byte body 1) 187) (fx= (byte body 2) 191))
+                       3 0)))
+          (res/Ok (sse-loop body start n "" "" nil nil 0 1024))))))
 
   ;; --- Protocol Capability Gates (WS / SSE) ---
 
