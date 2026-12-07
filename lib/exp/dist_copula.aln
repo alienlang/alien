@@ -1,0 +1,476 @@
+;;; Bivariate elliptical and Archimedean copulas, calibration, and maximum likelihood.
+(module exp.dist_copula
+  (import result :as r)
+  (import exp.dist_mvn :as d)
+  (import exp.quant_math :as q)
+  (import exp.ml.math_pure :as m)
+  (import exp.sobol :as s)
+  (import exp.stats_dist :as st)
+  (import exp.optim_scalar :as opt)
+  (export CopulaFit dist-copula-fit-data
+    dist-copula-cdf dist-copula-logpdf dist-copula-pdf dist-copula-h dist-copula-inverse-h
+    dist-copula-tau dist-copula-theta dist-copula-tail dist-copula-sample dist-copula-pobs dist-copula-fit)
+
+  ;; Student-t df is fixed during correlation fitting, and zero for other families.
+  (struct CopulaFit (theta f64) (df f64) (loglik f64))
+
+  ;; Clayton keeps the term in addition to max(-log u,-log v) separate.
+  (struct ClaytonParts (x f64) (y f64) (base f64) (extra f64))
+
+  ;; Gumbel retains log coordinates and the shared power sum for its derivatives.
+  (struct GumbelParts (x f64) (y f64) (lx f64) (ly f64) (root f64) (lr f64))
+
+  ;; Frank stores the normalized denominator and the cancellation-free small-C ratio.
+  (struct FrankParts (w f64) (ratio f64) (den f64) (ln-scale f64))
+
+  ;; Erases a type only for explicit runtime layout checks before field access.
+  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+
+  ;; Forms the fixed-width result without erasing its public tuple type.
+  (def- fit-tuple ((theta f64) (df f64) (ll f64)) -> (tuple f64 f64 f64)
+    (narrow (vec theta df ll)))
+
+  ;; Safely extracts (theta, df, loglik) from the opaque result.
+  (def (dist-copula-fit-data a) ((raw a)) -> (r/Result (tuple f64 f64 f64) str)
+    (if (and (copulafit-p raw)
+             (let (((v (vec a)) (narrow raw)))
+               (and (fx= (len v) 4) (f64p (at v 1)) (f64p (at v 2)) (f64p (at v 3)))))
+      (let* (((v CopulaFit) (narrow raw)) (theta (copulafit-theta v)) (df (copulafit-df v)) (ll (copulafit-loglik v)))
+        (if (and (q/finite? theta) (q/finite? df) (not (f64< df 0.0)) (q/finite? ll))
+          (r/Ok (fit-tuple theta df ll)) (r/Err "copula: invalid fit values")))
+      (r/Err "copula: malformed fit")))
+
+  ;; Family names and their parameter domains. Clayton includes its independence boundary.
+  (def- domain? ((f sym) (theta f64) (df f64)) -> bool
+    (and (q/finite? theta) (q/finite? df)
+      (case f
+        ((gaussian) (and (f64= df 0.0) (f64< (q/abs-f theta) 1.0)))
+        ((student-t) (and (f64> (f64* 0.5 df) 0.0) (f64< (q/abs-f theta) 1.0)))
+        ((clayton) (and (f64= df 0.0) (or (f64= theta 0.0) (f64> theta 0.0))))
+        ((gumbel) (and (f64= df 0.0) (not (f64< theta 1.0))))
+        ((frank) (f64= df 0.0))
+        (t nil))))
+
+  ;; Endpoints are allowed only for CDF and the predicted coordinate of h.
+  (def- closed? ((p f64)) -> bool (and (or (f64= p 0.0) (f64> p 0.0)) (or (f64= p 1.0) (f64< p 1.0))))
+
+  ;; Interior probabilities keep log and quantile transformations in domain.
+  (def- interior? ((p f64)) -> bool (and (f64> p 0.0) (f64< p 1.0)))
+
+  ;; Student-t with zero correlation still shares a random scale and is not independent.
+  (def- independent? ((f sym) (theta f64)) -> bool
+    (if (eq f 'gumbel) (f64= theta 1.0) (and (not (eq f 'student-t)) (f64= theta 0.0))))
+
+  ;; Stable factorization of 1-rho^2 near the correlation boundary.
+  (def- complement ((rho f64)) -> f64 (f64* (f64- 1.0 rho) (f64+ 1.0 rho)))
+
+  ;; Small-argument expm1(x)/x without cancellation, including at zero.
+  (def- exp-ratio ((x f64)) -> f64
+    (if (f64< (q/abs-f x) 0.001)
+      (f64+ 1.0 (f64* x (f64+ 0.5 (f64* x (f64+ 0.16666666666666666667
+        (f64* x (f64+ 0.04166666666666666667 (f64* x (f64+ 0.00833333333333333333 (f64* x 0.00138888888888888889))))))))))
+      (f64/ (f64- (m/exp x) 1.0) x)))
+
+  ;; Small-argument log1p(x)/x, including at zero.
+  (def- log-ratio ((x f64)) -> f64
+    (if (f64= x 0.0) 1.0 (f64/ (q/log1p x) x)))
+
+  ;; Computes 1-exp(-x), including when the exponential would round to one.
+  (def- exp-complement ((x f64)) -> f64
+    (if (f64< x 0.001) (f64* x (exp-ratio (f64- 0.0 x))) (f64- 1.0 (m/exp (f64- 0.0 x)))))
+
+  ;; log(exp(a)+exp(b)), also when one term is zero in probability space.
+  (def- log-add ((a f64) (b f64)) -> f64
+    (let ((hi (q/max-f a b)))
+      (if (q/finite? hi) (f64+ hi (q/log1p (m/exp (f64- (q/min-f a b) hi)))) hi)))
+
+  ;; Stable Clayton log normalizer via exp(-max)*(exp(min)-1), in units of theta.
+  (def- clayton ((u f64) (v f64) (theta f64)) -> ClaytonParts
+    (let* ((x (f64- 0.0 (m/log u))) (y (f64- 0.0 (m/log v))) (a (q/max-f x y)) (b (q/min-f x y))
+           (p (f64* theta b)) (weight (m/exp (f64* theta (f64- b a))))
+           (w (f64* weight (exp-complement p)))
+           (extra (if (f64< p 0.001) (f64* (f64* b weight) (f64* (exp-ratio (f64- 0.0 p)) (log-ratio w)))
+                    (f64/ (q/log1p w) theta))))
+      (make-claytonparts x y a extra)))
+
+  ;; Computes Gumbel's power mean in log space even when powers overflow.
+  (def- gumbel ((u f64) (v f64) (theta f64)) -> GumbelParts
+    (let* ((x (f64- 0.0 (m/log u))) (y (f64- 0.0 (m/log v))) (a (m/log x)) (b (m/log y))
+           (inc (f64/ (q/log1p (m/exp (f64* (f64- 0.0 theta) (q/abs-f (f64- a b))))) theta)))
+      (make-gumbelparts x y a b (f64* (q/max-f x y) (m/exp inc)) (f64+ (q/max-f a b) inc))))
+
+  ;; Uses a log sum of positive denominator terms when 1-w would be near zero.
+  (def- frank ((u f64) (v f64) (theta f64)) -> FrankParts
+    (let* ((a (f64* theta u)) (b (f64* theta v)) (lt (if (f64< theta 0.001) (m/log (exp-ratio (f64- 0.0 theta)))
+                                                       (f64- (m/log (exp-complement theta)) (m/log theta))))
+           (ratio (if (f64< theta 0.001)
+                     (f64/ (f64* (f64* u v) (f64* (exp-ratio (f64- 0.0 a)) (exp-ratio (f64- 0.0 b)))) (m/exp lt))
+                     (f64/ (f64* (exp-complement a) (exp-complement b)) (f64* theta (exp-complement theta)))))
+           (w (f64* theta ratio))
+           (den (if (f64< w 0.5) (q/log1p (f64- 0.0 w))
+                  (f64- (log-add (f64- (m/log (exp-complement (f64* theta (f64- 1.0 u)))) a)
+                           (f64- (m/log (exp-complement a)) b)) (m/log (exp-complement theta))))))
+      (make-frankparts w ratio den lt)))
+
+  ;; Frank CDF for theta>0. Negative association is handled as a reflection by the caller.
+  (def- frank-cdf ((u f64) (v f64) (theta f64)) -> f64
+    (let ((p (frank u v theta)))
+      (if (f64< (frankparts-w p) 0.5)
+        (f64* (frankparts-ratio p) (log-ratio (f64- 0.0 (frankparts-w p))))
+        (f64/ (f64- 0.0 (frankparts-den p)) theta))))
+
+  ;; Direct negative-Frank CDF avoids subtracting two nearly equal probabilities in the reflected tail.
+  (def- frank-negative-cdf ((u f64) (v f64) (theta f64)) -> f64
+    (let* ((a (f64* theta u)) (b (f64* theta v)) (z (f64* theta (f64- u (f64- 1.0 v)))))
+      (if (f64< theta 0.001)
+        (let* ((e0 (exp-ratio (f64- 0.0 a))) (e1 (exp-ratio (f64- 0.0 b))) (e2 (exp-ratio (f64- 0.0 theta)))
+               (ratio (f64* (f64* u v) (f64* (m/exp z) (f64/ (f64* e0 e1) e2)))))
+          (f64* ratio (log-ratio (f64* theta ratio))))
+        (let ((w (f64+ z (f64- (f64+ (m/log (exp-complement a)) (m/log (exp-complement b))) (m/log (exp-complement theta))))))
+          (f64/ (if (f64> w 0.0) (f64+ w (q/log1p (m/exp (f64- 0.0 w)))) (q/log1p (m/exp w))) theta)))))
+
+  ;; Converts marginal probabilities to elliptical scores, propagating failed inversions as internal NaN.
+  (def- quantile ((u f64) (df f64)) -> f64
+    (if (f64= df 0.0) (s/norm-inv-cdf u)
+      (match (st/student-t-ppf u df) ((r/Ok v) v) ((r/Err _) (q/nan)))))
+
+  ;; Converts a standardized score back into a marginal probability, including arithmetic saturation.
+  (def- marginal ((x f64) (df f64)) -> f64
+    (cond ((f64= df 0.0) (s/norm-cdf x)) ((f64= x (q/inf)) 1.0) ((f64= x (f64- 0.0 (q/inf))) 0.0)
+      (t (match (st/student-t-cdf x df) ((r/Ok v) v) ((r/Err _) (q/nan))))))
+
+  ;; Evaluates the interior CDF and clamps only roundoff at the Frechet-Hoeffding bounds.
+  (def- cdf-value ((f sym) (u f64) (v f64) (theta f64) (df f64)) -> f64
+    (cond ((independent? f theta) (f64* u v))
+      ((eq f 'clayton) (let ((p (clayton u v theta))) (m/exp (f64- 0.0 (f64+ (claytonparts-base p) (claytonparts-extra p))))))
+      ((eq f 'gumbel) (m/exp (f64- 0.0 (gumbelparts-root (gumbel u v theta)))))
+      ((eq f 'frank) (if (f64> theta 0.0) (frank-cdf u v theta)
+                      (frank-negative-cdf u v (f64- 0.0 theta))))
+      (t (match (d/dist-elliptical-cdf2 (quantile u df) (quantile v df) theta df) ((r/Ok p) p) ((r/Err _) (q/nan))))))
+
+  ;; Bivariate CDF on the closed unit square.
+  (def dist-copula-cdf ((family sym) (u f64) (v f64) (theta f64) (df f64)) -> (r/Result f64 str)
+    (cond ((not (and (domain? family theta df) (closed? u) (closed? v))) (r/Err "copula: invalid family, parameters, or probabilities"))
+      ((or (f64= u 0.0) (f64= v 0.0)) (r/Ok 0.0))
+      ((f64= u 1.0) (r/Ok v)) ((f64= v 1.0) (r/Ok u))
+      (t (let ((p (cdf-value family u v theta df)))
+           (if (q/finite? p) (r/Ok (q/clamp-f p (q/max-f 0.0 (f64- u (f64- 1.0 v))) (q/min-f u v)))
+             (r/Err "copula: CDF is not representable"))))))
+
+  ;; Ratio of the standardized t normalizer to the standard normal normalizer, per marginal.
+  (def- t-normalizer ((df f64)) -> f64
+    (if (f64> df 512.0)
+      (let ((v (f64/ 1.0 df))) (f64* v (f64+ -0.25 (f64* (f64* v v) 0.04166666666666666667))))
+      (let ((a (f64* 0.5 df)))
+        (match (st/lgamma (f64+ a 0.5))
+          ((r/Err _) (q/nan))
+          ((r/Ok x) (match (st/lgamma a) ((r/Err _) (q/nan)) ((r/Ok y) (f64- (f64- x y) (f64* 0.5 (m/log a))))))))))
+
+  ;; Log1p of a two-coordinate squared norm without overflowing its radial argument.
+  (def- log-radial ((x f64) (y f64) (df f64)) -> f64
+    (let* ((sd (f64sqrt df)) (a (f64/ x sd)) (b (f64/ y sd)) (v (f64+ (f64* a a) (f64* b b))))
+      (if (q/finite? v) (q/log1p v)
+        (let* ((hi (q/max-f (q/abs-f x) (q/abs-f y))) (lo (q/min-f (q/abs-f x) (q/abs-f y))) (r0 (f64/ lo hi)))
+          (f64+ (f64- (f64* 2.0 (m/log hi)) (m/log df)) (q/log1p (f64* r0 r0)))))))
+
+  ;; Gaussian log-density factors rho near zero and rotates the quadratic near singular correlation.
+  (def- normal-logpdf ((x f64) (y f64) (rho f64)) -> f64
+    (if (f64> (q/abs-f rho) 0.9)
+      (let* ((v (complement rho)) (p (f64+ x y)) (n (f64- x y))
+             (a (f64/ (f64* p p) (f64+ 1.0 rho))) (b (f64/ (f64* n n) (f64- 1.0 rho))))
+        (f64+ (f64* -0.5 (m/log v)) (f64* (f64* 0.25 rho) (f64- a b))))
+      (let* ((v (complement rho)) (a (f64* 0.5 rho))
+             (b (f64- (f64* 2.0 (f64* x y)) (f64* rho (f64+ (f64* x x) (f64* y y))))))
+        (f64+ (f64* -0.5 (q/log1p (f64* (f64- 0.0 rho) rho))) (f64* a (f64/ b v))))))
+
+  ;; Student-t log-density in quantile coordinates, with stable gamma cancellation.
+  (def- t-logpdf ((x f64) (y f64) (rho f64) (df f64) (norm f64)) -> f64
+    (let* ((v (complement rho)) (z (f64/ (f64- y (f64* rho x)) (f64sqrt v)))
+           (a (log-radial x 0.0 df)) (b (log-radial y 0.0 df)) (c (log-radial x z df))
+           (base (f64- (f64* -0.5 (m/log v)) (f64* 2.0 norm))))
+      (f64+ base (f64+ (f64* (f64* 0.5 df) (f64- (f64+ a b) c)) (f64- (f64* 0.5 (f64+ a b)) c)))))
+
+  ;; Analytic Archimedean density, using log space for high association.
+  (def- arch-logpdf ((f sym) (u f64) (v f64) (th f64)) -> f64
+    (case f
+      ((clayton) (let* ((p (clayton u v th)) (a (claytonparts-base p)) (b (q/min-f (claytonparts-x p) (claytonparts-y p))) (e (claytonparts-extra p)))
+                   (f64+ (q/log1p th) (f64+ (f64- b e) (f64* th (f64- (f64- b a) (f64* 2.0 e)))))))
+      ((gumbel) (let* ((p (gumbel u v th)) (k (gumbelparts-root p)) (l (gumbelparts-lr p)) (tm (f64- th 1.0)))
+                  (f64+ (f64- (f64+ (gumbelparts-x p) (gumbelparts-y p)) k)
+                    (f64+ (f64* tm (f64+ (f64- (gumbelparts-lx p) l) (f64- (gumbelparts-ly p) l))) (q/log1p (f64/ tm k))))))
+      (t (let* ((positive (f64> th 0.0)) (theta (q/abs-f th)) (w (if positive v (f64- 1.0 v))) (p (frank u w theta)))
+           (f64- (f64- (f64- 0.0 (frankparts-ln-scale p)) (f64* theta (f64+ u w))) (f64* 2.0 (frankparts-den p)))))))
+
+  ;; Log-density requires interior probabilities because endpoint derivatives may not exist.
+  (def dist-copula-logpdf ((family sym) (u f64) (v f64) (theta f64) (df f64)) -> (r/Result f64 str)
+    (if (not (and (domain? family theta df) (interior? u) (interior? v)))
+      (r/Err "copula: density needs valid parameters and interior probabilities")
+      (let ((p (cond ((independent? family theta) 0.0)
+                 ((eq family 'gaussian) (normal-logpdf (quantile u 0.0) (quantile v 0.0) theta))
+                 ((eq family 'student-t) (t-logpdf (quantile u df) (quantile v df) theta df (t-normalizer df)))
+                 (t (arch-logpdf family u v theta)))))
+        (if (and (f64= p p) (not (f64= p (q/inf)))) (r/Ok p) (r/Err "copula: log-density is not representable")))))
+
+  ;; Density, with explicit failure rather than an infinite overflowed result.
+  (def dist-copula-pdf ((family sym) (u f64) (v f64) (theta f64) (df f64)) -> (r/Result f64 str)
+    (match (dist-copula-logpdf family u v theta df)
+      ((r/Err e) (r/Err e))
+      ((r/Ok l) (let ((p (m/exp l))) (if (q/finite? p) (r/Ok p) (r/Err "copula: density overflow"))))))
+
+  ;; Scale of a conditional elliptical variate after conditioning on x.
+  (def- conditional-scale ((x f64) (rho f64) (df f64)) -> f64
+    (let ((base (f64sqrt (complement rho))))
+      (if (f64= df 0.0) base
+        (let* ((n (f64+ df 1.0)) (a (f64/ x (f64sqrt n))) (b (f64sqrt (f64/ df n))) (c (q/max-f (q/abs-f a) b)))
+          (if (f64= c 0.0) 0.0
+            (let ((p (f64/ a c)) (w (f64/ b c))) (f64* (f64* c base) (f64sqrt (f64+ (f64* p p) (f64* w w))))))))))
+
+  ;; Frank derivative or its complement, evaluated as a ratio rather than subtracting from one.
+  (def- frank-h ((u f64) (v f64) (theta f64)) -> f64
+    (let* ((positive (f64> theta 0.0)) (th (q/abs-f theta)) (w (if positive v (f64- 1.0 v)))
+           (p (frank u w th)) (a (f64* th u)) (b (f64* th w)))
+      (if (f64< th 0.001)
+        (let* ((y (if positive a b)) (z (f64* th v)))
+          (f64* v (f64* (exp-ratio (f64- 0.0 z)) (m/exp (f64- (f64- (f64- 0.0 y) (frankparts-ln-scale p)) (frankparts-den p))))))
+        (let* ((e (if positive a b)) (b0 (if positive b (f64* th v)))
+               (lp (f64- (f64- (m/log (exp-complement b0)) e) (m/log (exp-complement th)))))
+          (m/exp (f64- lp (frankparts-den p)))))))
+
+  ;; Computes H(v|u)=partial C(u,v)/partial u inside the unit square.
+  (def- h-value ((f sym) (u f64) (v f64) (theta f64) (df f64)) -> f64
+    (cond ((independent? f theta) v)
+      ((eq f 'clayton) (let* ((p (clayton u v theta)) (u0 (f64- (claytonparts-base p) (claytonparts-x p))))
+                         (m/exp (f64* (f64- -1.0 theta) (f64+ u0 (claytonparts-extra p))))))
+      ((eq f 'gumbel) (let ((p (gumbel u v theta)))
+                        (m/exp (f64+ (f64- (gumbelparts-x p) (gumbelparts-root p))
+                                 (f64* (f64- theta 1.0) (f64- (gumbelparts-lx p) (gumbelparts-lr p)))))))
+      ((eq f 'frank) (frank-h u v theta))
+      (t (let* ((x (quantile u df)) (y (quantile v df)) (sc (conditional-scale x theta df)) (z (f64/ (f64- y (f64* theta x)) sc)))
+           (marginal z (if (f64= df 0.0) 0.0 (f64+ df 1.0)))))))
+
+  ;; Conditional CDF of the second coordinate given the first coordinate.
+  (def dist-copula-h ((family sym) (u f64) (v f64) (theta f64) (df f64)) -> (r/Result f64 str)
+    (cond
+      ((not (and (domain? family theta df) (interior? u) (closed? v)))
+       (r/Err "copula: need interior conditioning probability and valid parameters"))
+      ((not (interior? v)) (r/Ok v))
+      (t
+       (let ((p (h-value family u v theta df)))
+         (if (q/finite? p) (r/Ok (q/clamp-f p 0.0 1.0)) (r/Err "copula: conditional probability is not representable"))))))
+
+  ;; Monotone conditional inverse for Archimedean families; uses geometric stepping in extreme tails.
+  (def- h-bisect ((f sym) (u f64) (p f64) (theta f64) (lo f64) (hi f64) (left i64)) -> f64
+    (let ((v (f64+ lo (f64* 0.5 (f64- hi lo)))))
+      (if (or (f64= v lo) (f64= v hi) (fx= left 0)) v
+        (let ((h (h-value f u v theta 0.0)))
+          (cond ((not (q/finite? h)) (q/nan)) ((f64= h p) v)
+            ((f64< h p) (h-bisect f u p theta v hi (fx- left 1)))
+            (t (h-bisect f u p theta lo v (fx- left 1))))))))
+
+  ;; Inverse Rosenblatt conditional; elliptical families have a closed-form conditional quantile.
+  (def- inverse-h ((family sym) (u f64) (p f64) (theta f64) (df f64)) -> f64
+    (cond ((independent? family theta) p)
+      ((or (eq family 'gaussian) (eq family 'student-t))
+       (let* ((x (quantile u df)) (z (quantile p (if (f64= df 0.0) 0.0 (f64+ df 1.0)))))
+         (marginal (f64+ (f64* theta x) (f64* z (conditional-scale x theta df))) df)))
+      (t (h-bisect family u p theta 0.0 1.0 1075))))
+
+  ;; Returns an interior conditional draw or Err if the mathematical draw rounds to an endpoint.
+  (def dist-copula-inverse-h ((family sym) (u f64) (p f64) (theta f64) (df f64)) -> (r/Result f64 str)
+    (if (not (and (domain? family theta df) (interior? u) (interior? p)))
+      (r/Err "copula: inverse h needs interior probabilities and valid parameters")
+      (let ((v (inverse-h family u p theta df)))
+        (if (interior? v) (r/Ok v) (r/Err "copula: draw is not representable as an interior probability")))))
+
+  ;; Fills the second lane from each pair of caller-supplied uniforms.
+  (def- sample-loop ((out !f64-vec) (uv f64-vec) (f sym) (theta f64) (df f64) (i i64)) -> (r/Result f64-vec str)
+    (if (fx= i (len uv)) (r/Ok out)
+      (let* ((u (at uv i)) (j (fx+ i 1)) (p (at uv j)))
+        (if (not (and (interior? u) (interior? p))) (r/Err "copula: draw uniforms must be interior")
+          (let ((v (inverse-h f u p theta df)))
+            (if (interior? v) (sample-loop (put (put out i u) j v) uv f theta df (fx+ i 2))
+              (r/Err "copula: draw is not representable as an interior probability")))))))
+
+  ;; Applies the inverse Rosenblatt transform in row-major order without any hidden RNG state.
+  (def (dist-copula-sample a) ((family sym) (uniforms f64-vec) (theta f64) (df f64) (lim a)) -> (r/Result f64-vec str)
+    (let ((n (len uniforms)))
+      (if (and (domain? family theta df) (fx= (fxand n 1) 0) (d/dist-size-ok? lim n n))
+        (sample-loop (f64-vec-make n 0.0) uniforms family theta df 0)
+        (r/Err "copula: invalid parameters, pair count, or sample limits"))))
+
+  ;; The exponentially convergent Debye tail series beyond the Taylor region.
+  (def- debye-tail ((theta f64) (q0 f64) (power f64) (k i64) (acc f64)) -> f64
+    (let* ((inv (f64/ 1.0 (f64 k))) (x (f64* power (f64* inv (f64+ theta inv)))))
+      (if (or (f64< x 1e-19) (fx= k 256)) acc
+        (debye-tail theta q0 (f64* power q0) (fx+ k 1) (f64+ acc x)))))
+
+  ;; Kendall's tau for positive Frank theta. The origin uses the odd Bernoulli expansion.
+  (def- frank-tau ((theta f64)) -> f64
+    (if (f64< theta 0.5)
+      (let ((x (f64* theta theta)))
+        (f64* theta (f64+ 0.11111111111111111111 (f64* x (f64+ -0.0011111111111111111111
+          (f64* x (f64+ 0.00001889644746787604 (f64* x (f64+ -0.00000036743092298647854 (f64* x 0.000000007591711449298216))))))))))
+      (let* ((q0 (m/exp (f64- 0.0 theta))) (i (f64- 1.6449340668482264365 (debye-tail theta q0 q0 1 0.0))))
+        (f64+ 1.0 (f64* (f64/ 4.0 theta) (f64- (f64/ i theta) 1.0))))))
+
+  ;; Calculates the closed-form tau maps and the Frank Debye-1 relation.
+  (def dist-copula-tau ((family sym) (theta f64) (df f64)) -> (r/Result f64 str)
+    (if (not (domain? family theta df)) (r/Err "copula: invalid family or parameters")
+      (case family
+        ((clayton) (r/Ok (f64/ theta (f64+ theta 2.0))))
+        ((gumbel) (r/Ok (f64/ (f64- theta 1.0) theta)))
+        ((frank) (r/Ok (if (f64< theta 0.0) (f64- 0.0 (frank-tau (f64- 0.0 theta))) (frank-tau theta))))
+        (t (match (d/dist-elliptical-cdf2 0.0 0.0 theta df)
+             ((r/Ok v) (r/Ok (f64- (f64* 4.0 v) 1.0))) ((r/Err e) (r/Err e)))))))
+
+  ;; Inverts the strictly increasing positive Frank calibration, including small tau.
+  (def- frank-invert ((tau f64) (a f64) (b f64) (left i64)) -> f64
+    (let ((z (f64+ a (f64* 0.5 (f64- b a)))))
+      (if (or (fx= left 0) (f64= z a) (f64= z b)) z
+        (let ((x (frank-tau z)))
+          (cond ((f64= x tau) z) ((f64< x tau) (frank-invert tau z b (fx- left 1)))
+            (t (frank-invert tau a z (fx- left 1))))))))
+
+  ;; Checks calibrated theta before publishing it, including the rounding to a singular correlation.
+  (def- checked-theta ((family sym) (theta f64) (df f64)) -> (r/Result f64 str)
+    (if (domain? family theta df) (r/Ok theta) (r/Err "copula: calibrated parameter is not representable")))
+
+  ;; Converts Kendall's tau into the identifiable association parameter, keeping Student-t df fixed.
+  (def dist-copula-theta ((family sym) (tau f64) (df f64)) -> (r/Result f64 str)
+    (if (not (f64< (q/abs-f tau) 1.0)) (r/Err "copula: tau must be strictly between -1 and 1")
+      (case family
+        ((clayton) (checked-theta family (f64/ (f64* 2.0 tau) (f64- 1.0 tau)) df))
+        ((gumbel) (if (f64< tau 0.0) (r/Err "copula: Gumbel requires nonnegative tau")
+                    (checked-theta family (f64/ 1.0 (f64- 1.0 tau)) df)))
+        ((frank) (let* ((y (q/abs-f tau)) (theta (if (f64< y 1e-9) (f64* 9.0 y)
+                                                    (frank-invert y 0.0 (f64/ 4.0 (f64- 1.0 y)) 110))))
+                   (checked-theta family (if (f64< tau 0.0) (f64- 0.0 theta) theta) df)))
+        (t (checked-theta family (m/sin (f64* 1.57079632679489661923 tau)) df)))))
+
+  ;; Exact lower and upper tail dependence coefficients, as a pair.
+  (def dist-copula-tail ((family sym) (theta f64) (df f64)) -> (r/Result (pair f64 f64) str)
+    (if (not (domain? family theta df)) (r/Err "copula: invalid family or parameters")
+      (case family
+        ((clayton) (r/Ok (cons (if (f64= theta 0.0) 0.0 (m/exp (f64/ -0.69314718055994530942 theta))) 0.0)))
+        ((gumbel) (let ((a (f64* 0.69314718055994530942 (f64/ (f64- theta 1.0) theta))))
+                    (r/Ok (cons 0.0 (f64* 2.0 (exp-complement a))))))
+        ((student-t) (let* ((n (f64+ df 1.0)) (v (f64/ (f64- 1.0 theta) (f64+ 1.0 theta)))
+                            (x (f64* (f64sqrt n) (f64sqrt v)))
+                            (p (f64* 2.0 (if (q/finite? x) (st/student-tail x n) 0.0))))
+                       (if (q/finite? p) (let ((w (q/clamp-f p 0.0 1.0))) (r/Ok (cons w w)))
+                         (r/Err "copula: tail coefficient is not representable"))))
+        (t (r/Ok (cons 0.0 0.0))))))
+
+  ;; Ensures a contiguous finite sample or an interior-only likelihood sample.
+  (def- sample-ok? ((x f64-vec) (interior bool) (i i64)) -> bool
+    (or (fx= i (len x))
+      (and (if interior (interior? (at x i)) (q/finite? (at x i))) (sample-ok? x interior (fx+ i 1)))))
+
+  ;; Creates the packed permutation for stable rank sorting.
+  (def- indices ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx= i n) v (indices (put v i i) (fx+ i 1) n)))
+
+  ;; Merges two adjacent runs and then moves on to the next run in the pass.
+  (def- merge-ranks ((x f64-vec) (src !i32-vec) (dst !i32-vec) (n i64) (stride i64)
+                     (a i64) (mid i64) (b i64) (end i64) (i i64)) -> i32-vec
+    (cond ((fx= i n) (rank-pass x dst src n (fx* stride 2) 0))
+      ((fx= i end) (rank-pass x src dst n stride end))
+      ((and (fx< a mid) (or (fx= b end) (not (f64> (at x (at src a)) (at x (at src b))))))
+       (let ((id (at src a))) (merge-ranks x src (put dst i id) n stride (fx+ a 1) mid b end (fx+ i 1))))
+      (t (let ((id (at src b))) (merge-ranks x src (put dst i id) n stride a mid (fx+ b 1) end (fx+ i 1))))))
+
+  ;; Bottom-up merge sort over indices preserves input order within exact ties.
+  (def- rank-pass ((x f64-vec) (src !i32-vec) (dst !i32-vec) (n i64) (stride i64) (i i64)) -> i32-vec
+    (if (fx>= stride n) src
+      (let* ((j (fx+ i stride)) (k (fx+ j stride)) (mid (if (fx< j n) j n)) (end (if (fx< k n) k n)))
+        (merge-ranks x src dst n stride i mid mid end i))))
+
+  ;; Locates the end of the current tie run.
+  (def- tie-end ((x f64-vec) (ord i32-vec) (v f64) (j i64) (n i64)) -> i64
+    (if (and (fx< j n) (f64= v (at x (at ord j)))) (tie-end x ord v (fx+ j 1) n) j))
+
+  ;; Writes the common pseudo-probability in original observation order.
+  (def- write-rank ((out !f64-vec) (ord i32-vec) (p f64) (i i64) (end i64)) -> !f64-vec
+    (if (fx= i end) out (write-rank (put out (at ord i) p) ord p (fx+ i 1) end)))
+
+  ;; Maps each tie run to its average one-based rank divided by n+1.
+  (def- ranks ((out !f64-vec) (x f64-vec) (ord i32-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((end (tie-end x ord (at x (at ord i)) (fx+ i 1) n))
+             (p (f64/ (f64 (fx+ (fx+ i end) 1)) (f64 (fx* 2 (fx+ n 1))))))
+        (ranks (write-rank out ord p i end) x ord end n))))
+
+  ;; Converts one margin to pseudo-observations with average ranks at ties.
+  (def (dist-copula-pobs a) ((x f64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let ((n (len x)))
+      (if (not (and (fx> n 0) (d/dist-size-ok? lim n n) (sample-ok? x nil 0))) (r/Err "copula: invalid marginal sample or limits")
+        (let ((ord (rank-pass x (indices (i32-vec-make n 0) 0 n) (i32-vec-make n 0) n 1 0)))
+          (r/Ok (ranks (f64-vec-make n 0.0) x ord 0 n))))))
+
+  ;; Detects a constant margin without rejecting tied but informative samples.
+  (def- varies? ((x f64-vec) (i i64) (a f64)) -> bool
+    (and (fx< i (len x)) (or (not (f64= (at x i) a)) (varies? x (fx+ i 1) a))))
+
+  ;; Caches elliptical quantiles before the likelihood is evaluated repeatedly.
+  (def- scores ((out !f64-vec) (x f64-vec) (df f64) (j i64)) -> (r/Result f64-vec str)
+    (if (fx= j (len x)) (r/Ok out)
+      (let ((v (quantile (at x j) df)))
+        (if (q/finite? v) (scores (put out j v) x df (fx+ j 1)) (r/Err "copula: nonrepresentable elliptical scores")))))
+
+  ;; Accumulates log-likelihood on contiguous observations, including fixed-df Student-t.
+  (def- loglik ((f sym) (x f64-vec) (y f64-vec) (th f64) (df f64) (norm f64) (j i64) (acc f64)) -> f64
+    (if (fx= j (len x)) acc
+      (let* ((u (at x j)) (v (at y j))
+             (p (cond ((eq f 'gaussian) (normal-logpdf u v th))
+                  ((eq f 'student-t) (t-logpdf u v th df norm)) (t (arch-logpdf f u v th))))
+             (z (f64+ acc p)))
+        (if (q/finite? z) (loglik f x y th df norm (fx+ j 1) z) (q/nan)))))
+
+  ;; Uses a finite infeasible sentinel for the scalar optimizer, not as a reported likelihood.
+  (def- loss ((f sym) (x f64-vec) (y f64-vec) (df f64) (norm f64) (th f64)) -> f64
+    (if (independent? f th) 0.0
+      (let ((v (loglik f x y th df norm 0 0.0)))
+        (if (q/finite? v) (f64/ (f64- 0.0 v) (f64 (len x))) 1e100))))
+
+  ;; Expands the search bracket until the outer point no longer improves the likelihood.
+  (def- extend ((f (fn (f64) f64)) (lo f64) (mid f64) (hi f64) (left i64)) -> f64
+    (if (or (fx= left 0) (not (f64< (f hi) (f mid)))) hi
+      (extend f lo hi (f64+ lo (f64* 2.0 (f64- hi lo))) (fx- left 1))))
+
+  ;; Uses the best of the signed likelihood brackets; rejects fit at an artificial boundary.
+  (def- fit-brackets ((fun (fn (f64) f64)) (lo f64) (mid f64) (hi f64) (df f64)) -> (r/Result CopulaFit str)
+    (match (if (f64= lo mid) (r/Ok mid) (opt/brent-min fun lo mid 1e-10 128))
+      ((r/Err e) (r/Err e))
+      ((r/Ok a) (match (opt/brent-min fun mid hi 1e-10 128)
+        ((r/Err e) (r/Err e))
+        ((r/Ok b) (let* ((pick (if (f64< (fun a) (fun b)) a b)) (v (fun pick)))
+                    (if (or (and (f64= pick lo) (not (f64= lo mid))) (f64= pick hi) (not (f64< v 1e100)))
+                      (r/Err "copula: no finite interior MLE in the search bracket")
+                      (r/Ok (make-copulafit pick df (f64- 0.0 v))))))))))
+
+  ;; Sets family-specific brackets, including the exact independence boundary where attainable.
+  (def- fit-scores ((f sym) (x f64-vec) (y f64-vec) (df f64)) -> (r/Result CopulaFit str)
+    (let* ((norm (if (f64= df 0.0) 0.0 (t-normalizer df)))
+           (fun (lambda ((theta f64)) -> f64 (loss f x y df norm theta)))
+           (mid (if (eq f 'gumbel) 1.0 0.0))
+           (elliptical (or (eq f 'gaussian) (eq f 'student-t)))
+           (lo (cond (elliptical -0.999999999999) ((eq f 'frank) (extend fun 0.0 -2.0 -4.0 20)) (t mid)))
+           (hi (if elliptical 0.999999999999 (extend fun mid (f64+ mid 2.0) (f64+ mid 4.0) 20))))
+      (match (fit-brackets fun lo mid hi df)
+        ((r/Err e) (r/Err e))
+        ((r/Ok a) (r/Ok (make-copulafit (copulafit-theta a) df (f64* (f64 (len x)) (copulafit-loglik a))))))))
+
+  ;; Maximizes dependence likelihood on two interior margins, optionally produced by dist-copula-pobs.
+  (def (dist-copula-fit a) ((family sym) (u f64-vec) (v f64-vec) (df f64) (lim a)) -> (r/Result CopulaFit str)
+    (let ((n (len u)))
+      (cond
+        ((not (and (domain? family (if (eq family 'gumbel) 1.0 0.0) df) (fx>= n 3) (fx= n (len v))
+                   (d/dist-size-ok? lim n n) (sample-ok? u t 0) (sample-ok? v t 0)
+                   (varies? u 1 (at u 0)) (varies? v 1 (at v 0))))
+         (r/Err "copula: invalid, constant, or over-budget sample"))
+        ((or (eq family 'gaussian) (eq family 'student-t))
+         (match (scores (f64-vec-make n 0.0) u df 0)
+           ((r/Err e) (r/Err e))
+           ((r/Ok x) (match (scores (f64-vec-make n 0.0) v df 0)
+             ((r/Err e) (r/Err e)) ((r/Ok y) (fit-scores family x y df))))))
+        (t (fit-scores family u v df))))))
