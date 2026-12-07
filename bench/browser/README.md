@@ -1,4 +1,4 @@
-# AlienBrowser Competitive Benchmarks (V6)
+# AlienBrowser Competitive Benchmarks (V7)
 
 Head-to-head browser pipeline benchmark suite comparing:
 1. **AlienBrowser AML-Native (`.amlb` v2 / `.aml` / `AMLP1` + `AMLV1`) vs AlienBrowser Legacy Web (`HTML5 + CSS4 + Legacy JS`)** on the exact same 200-card (~1,000-node) interactive grid page at `1280x720` RGBA.
@@ -33,15 +33,15 @@ Median of 3 pinned interleaved rounds (192-vCPU AMD EPYC Genoa, Linux x86-64):
 | Stage | AML Binary (`.amlb` v2 / `AMLP1`) | AML Text (`.aml`) | Legacy Web (`HTML5 + CSS4 + JS`) | AML Advantage |
 |---|---:|---:|---:|---|
 | **W1 Wire Size (raw / gzip)** | **5,748 B** / 1,246 B *(v1: 35,272 B; `AMLP1` patch: **30 B**)* | 18,478 B / 910 B | 20,041 B / 905 B | **`.amlb` v2 is 3.49x smaller raw than HTML+CSS (6.14x smaller than v1)** |
-| **W1 Parse + Security Audit** | **74 us** *(V6 fused decode+audit)* | 389 us | 916 us | **`.amlb` v2 is 12.4x faster** |
-| **W2 200-Card Q4 Grid Layout** | **83 us** | **83 us** | 72 us | Sub-85 us (`>12,000 FPS`) on both |
-| **W3a Full 720p RGBA Paint (Swapchain)** | **168 us** (`5,952 FPS`) | **168 us** | 117 us | **Zero-overdraw span-strip band compositor (`paint_band.aln`)** |
-| **W3b Dirty-Tile Repaint (1/15 tile)** | **13 us** (`76,923 FPS`) | **13 us** | N/A | **15-tile spatial `TileGrid` + pre-warmed LUT/band spans** |
-| **W3c Cold First Frame (Parse+Audit+Layout+Paint)** | **354 us** *(viewport-culled DL)* | ~660 us | 1,177 us | **`.amlb` v2 is 3.32x faster (sub-0.36 ms cold load!)** |
-| **W3d `AMLP1` Live Patch + Incremental Relayout** | **6 us** (`30 B` wire) / **19 us** E2E w/ dirty tile | N/A | N/A | **>52,000 FPS live-patch-to-pixel streaming (`aml_patch.aln`)** |
-| **W5 Reactive Logic (Click / 100-iter+DOM)** | **155 ns** (`AMLV1`) | **155 ns** | **446 ns** (`JBC` fused) / 2 us cold / 57 us AST | **`AMLV1` is #1 vs JS VMs; fused `JBC` is 128x faster than AST JS** |
+| **W1 Parse + Security Audit** | **75 us** *(fused decode+audit)* | 459 us | 929 us | **`.amlb` v2 is 12.4x faster** |
+| **W2 200-Card Q4 Grid Layout** | **84 us** | **84 us** | 70 us | Sub-85 us (`>11,900 FPS`) on both |
+| **W3a Full 720p RGBA Paint (Swapchain)** | **153 us** (`6,536 FPS`) | **153 us** | 113 us | **Zero-overdraw L1 `PAT64` 2-char band compositor (`paint_band.aln`)** |
+| **W3b Dirty-Tile Repaint (1/15 tile)** | **11 us** (`90,909 FPS`) | **11 us** | N/A | **15-tile spatial `TileGrid` + pre-warmed `PAT64`/band spans** |
+| **W3c Cold First Frame (Parse+Audit+Layout+Paint)** | **349 us** *(viewport-culled DL)* | ~690 us | 1,181 us | **`.amlb` v2 is 3.38x faster (sub-0.35 ms cold load!)** |
+| **W3d `AMLP1` Live Patch + Incremental Relayout** | **10 us** (`30 B` wire) / **21 us** E2E w/ dirty tile | N/A | N/A | **>47,000 FPS live-patch-to-pixel streaming (`aml_patch.aln`)** |
+| **W5 Reactive Logic (Click / 100-iter+DOM)** | **152 ns** (`AMLV1`) | **152 ns** | **225 ns** (`JBC` O(1) fused) / 2 us cold / 61 us AST | **Both `AMLV1` & `JBC` beat Node V8 & Bun JSC (`JBC` is 271x over AST)** |
 
-*Wasm32 binary profiles (`--target wasm32-web -O2`):* Full 15-export playground `2.55 MB` raw (`997 KB` gz) vs opt-in Slim AML Core (`browser_wasm_slim.aln`: AML + `.amlb` v2 + `AMLP1` + incremental layout + RGBA paint + A11y + Find + CSP3) **`1.04 MB` raw (`410 KB` gz, `2.45x` smaller!)**.
+*Stripped zero-import Wasm32 binary profiles (`--target wasm32-web -O2` + `strip_wasm.aln`):* Full 16-export playground `2.45 MB` raw (`983 KiB` gz), Slim AML+Paint (`browser_wasm_slim.aln`) **`1.02 MB` raw (`410 KiB` gz)**, and Ultra-Slim Binary AML + Security Core (`browser_wasm_core.aln`: URL/SSRF + `.amlb` v2 + `AMLP1` + CORS/CORP + W3C SRI) **`555 KiB` raw (`218 KiB` gz, `4.5x` smaller than Full!)**.
 
 ## Table 2: Head-to-Head 5-Engine Competitive Scorecard
 
@@ -49,12 +49,12 @@ Median of 3 pinned interleaved rounds (same 192-vCPU AMD EPYC Genoa host):
 
 | Metric | AlienBrowser (`-O2`) | C11 (`-O3`) | Rust (`-O3`) | Bun (JSC) | Node.js (V8) |
 |---|---:|---:|---:|---:|---:|
-| **W6 Full-Fidelity 720p Paint (Rounded + Borders + Glyphs)** | **168 us** (**#1**, `1.36x` C, `1.73x` Rust, `10.0x` V8) | 229 us | 290 us | 1,372 us | 1,684 us |
-| **W3b Dirty-Tile Repaint (1/15 tile, full fidelity)** | **13 us** (**#1**, `2.23x` C, `2.85x` Rust, `16.2x` V8) | 29 us *(11 us flat)* | 37 us *(11 us flat)* | 106 us *(26 us flat)* | 211 us *(65 us flat)* |
-| **W4 Tab Isolation Recycle** | **33 us** (**#1**, `3.64x-15.9x` faster) | 122 us (`fork`) | 456 us (proc) | 120 us (`vm`) | 526 us (`vm`) |
-| **W5a Sandboxed Reactive Click** | **155 ns** (`AMLV1`, **#1** vs JS VMs) | 41 ns (unsafe C) | 35 ns (native) | 311 ns | 290 ns |
-| **W1 Parse + Audit** | `.amlb` v2 **74 us** (full CRC-32 + 4-gate audit) / HTML5+CSS4 916 us | 8 us (`<h3>` subset) | 17 us (`<h3>` subset) | 36 us (`<h3>` subset) | 43 us (`<h3>` subset) |
-| **W2 200-Card Grid Layout** | **83 us** (full Q4 Flexbox/Grid) | 203 ns (fixed struct) | 293 ns (fixed struct) | 3,229 ns (fixed struct) | 2,093 ns (fixed struct) |
+| **W6 Full-Fidelity 720p Paint (Rounded + Borders + Glyphs)** | **153 us** (**#1**, `1.73x` C, `1.93x` Rust, `10.7x` V8) | 265 us | 295 us | 1,330 us | 1,632 us |
+| **W3b Dirty-Tile Repaint (1/15 tile, full fidelity)** | **11 us** (**#1**, `3.45x` C, `3.18x` Rust, `18.5x` V8; beats flat too!) | 38 us *(15 us flat)* | 35 us *(17 us flat)* | 113 us *(27 us flat)* | 204 us *(89 us flat)* |
+| **W4 Tab Isolation Recycle** | **35 us** (**#1**, `3.49x-14.6x` faster) | 139 us (`fork`) | 462 us (proc) | 122 us (`vm`) | 512 us (`vm`) |
+| **W5a Sandboxed Reactive Update** | **152 ns** `AMLV1` / **225 ns** `JBC` (**#1** vs JS VMs) | 41 ns (unsafe C) | 33 ns (native) | 477 ns | 276 ns |
+| **W1 Parse + Audit** | `.amlb` v2 **75 us** (full CRC-32 + 4-gate audit) / HTML5+CSS4 929 us | 8 us (`<h3>` subset) | 17 us (`<h3>` subset) | 42 us (`<h3>` subset) | 31 us (`<h3>` subset) |
+| **W2 200-Card Grid Layout** | **84 us** (full Q4 Flexbox/Grid) | 158 ns (fixed struct) | 278 ns (fixed struct) | 3,970 ns (fixed struct) | 2,685 ns (fixed struct) |
 
 ## Optimization Trajectory (AlienBrowser 720p Full-Fidelity Paint)
 
@@ -65,4 +65,5 @@ Median of 3 pinned interleaved rounds (same 192-vCPU AMD EPYC Genoa host):
 5. 128-entry `i64-vec` glyph LUT + unrolled `sc=2` memcpy text blitter + per-frame span cache + inline 1px vertical border loops (V3): `339-371 us` (`2,695-2,950 FPS`); dirty-tile: `57 us`
 6. Register-resident `PaintReg` + unrolled `rad=6` cap blits + solid-bg `PAT8` text + 15-tile spatial `TileGrid` index + native `bytes-u16/u32-at` `.amlb` v1 decode (V4): `268 us` full paint, `24 us` dirty-tile, `118 us` `.amlb` parse+audit, `536 us` cold 720p first frame
 7. Single-pass zero-overdraw span-strip band compositor (`paint_band.aln`) + L1-resident 4-row bursts + pre-warmed `TileGrid` + compact `.amlb` v2 LEB128 DFS + verified `OP-LOOP-ADD1` JBC loop fusion (V5): `165 us` paint, `13 us` dirty-tile, `85 us` parse+audit, `377 us` cold first frame
-8. Fused single-pass `.amlb` v2 decode+audit (`aml-decode-bin-audited`), viewport-culled `build-display-list-visible`, O(1) pointer-eq incremental subtree relayout (`layout-aml-doc-incremental`), and `30 B` `AMLP1` binary live-patch streaming (V6): **`74 us` `.amlb` v2 parse+audit (`12.4x` faster than Legacy), `354 us` cold 720p first frame (`3.32x` faster than Legacy), `6 us` live-patch + incremental relayout (`19 us` live-patch-to-pixel E2E, >52,000 FPS), and `1.04 MB` (`410 KB` gz) Slim Wasm32 Core profile!**
+8. Fused single-pass `.amlb` v2 decode+audit (`aml-decode-bin-audited`), viewport-culled `build-display-list-visible`, O(1) pointer-eq incremental subtree relayout (`layout-aml-doc-incremental`), and `30 B` `AMLP1` binary live-patch streaming (V6): `74 us` parse+audit, `354 us` cold 720p, `6 us` live-patch relayout, `1.04 MB` Slim Wasm32
+9. L1-resident 72-entry 2-character-pair `PAT64` text blitter + zero-alloc `strbuf-push-slice!` cap-dedup `paint_band` + 16x unrolled bursts + Lean-verified O(1) `OP-LOOP-ADD1` closed-form JBC superinstruction + Wasm custom-section stripper & Ultra-Slim Core profile (V7): **`153 us` 720p full-fidelity paint (`6,536 FPS`, `1.73x` C11, `1.93x` Rust), `11 us` dirty-tile (`#1` beating C11/Rust even vs flat fill!), `225 ns` Legacy JS `JBC` (beating Node V8 `276 ns` & Bun `477 ns`), `349 us` cold 720p, and `555 KiB` (`218 KiB` gz) zero-import Ultra-Slim Wasm32 Core!**
