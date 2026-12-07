@@ -163,6 +163,12 @@ export function xaAcrReactorDataIr(): unknown {
         quadData(0n),
         quadData(0n),
         quadData(0n),
+        quadData(0n),
+        label("acr_shutdown_pending"),
+        quadData(0n),
+        label("acr_shutdown_armed"),
+        quadData(0n),
+        label("acr_shutdown_lock"),
         quadData(0n)
       );
       const __th_2 = xaRtDataBclo("rt_acr_clo_unix_listen", "rt_acr_unix_listen", 1n, __th_1);
@@ -206,6 +212,9 @@ export function xaAcrReactorDataLabels(): unknown {
     "acr_ctrl_fl_head",
     "acr_tcp_rbufs",
     "acr_udp_batch_cache",
+    "acr_shutdown_pending",
+    "acr_shutdown_armed",
+    "acr_shutdown_lock",
     "rt_acr_clo_unix_listen",
     "rt_acr_clo_unix_connect",
     "rt_acr_clo_unix_accept",
@@ -282,8 +291,8 @@ export function xaAcrReactorRelocTargets(): unknown {
 }
 
 /**
- * Emit forward normalized x86-64 ASM IR for raw Linux epoll/eventfd2/getsockname/sendmsg syscalls.
- * Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_pwait=281, eventfd2=290, getsockname=51,
+ * Emit forward normalized x86-64 ASM IR for raw Linux epoll/eventfd2/getsockname/getpeername/sendmsg syscalls.
+ * Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_pwait=281, eventfd2=290, getsockname=51, getpeername=52,
  * sendmsg=46, sendfile=40, splice=275, io_uring setup/enter/register=425/426/427, epoll_pwait2=441.
  * SysV 4th arg is rcx (reg 1); Linux syscall ABI expects 4th arg in r10 (reg 10), 5th in r8, 6th in r9.
  */
@@ -291,6 +300,14 @@ export function xaAcrReactorX64AsmIr(): unknown {
   return reverse(
     xaAsm(
       null,
+      label("rt_acr_signal_return"),
+      movRi(0n, 15n),
+      syscall(),
+      label("rt_acr_signal_return_failed"),
+      movRi(0n, 231n),
+      movRi(7n, 127n),
+      syscall(),
+      jmp("rt_acr_signal_return_failed"),
       label("rt_acr_sys_epoll_create1"),
       movRi(0n, 291n),
       syscall(),
@@ -311,6 +328,10 @@ export function xaAcrReactorX64AsmIr(): unknown {
       ret(),
       label("rt_acr_sys_getsockname"),
       movRi(0n, 51n),
+      syscall(),
+      ret(),
+      label("rt_acr_sys_getpeername"),
+      movRi(0n, 52n),
       syscall(),
       ret(),
       label("rt_acr_sys_sendmsg"),
@@ -365,8 +386,8 @@ export function xaAcrReactorX64AsmIr(): unknown {
 }
 
 /**
- * Emit forward AArch64 ASM IR for raw Linux epoll/eventfd2/getsockname/sendmsg syscalls.
- * Linux AArch64 numbers: epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19, getsockname=204,
+ * Emit forward AArch64 ASM IR for raw Linux epoll/eventfd2/getsockname/getpeername/sendmsg syscalls.
+ * Linux AArch64 numbers: epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19, getsockname=204, getpeername=205,
  * sendmsg=211, sendfile=71, splice=76, io_uring setup/enter/register=425/426/427, epoll_pwait2=441.
  * On AArch64 Linux syscall ABI, arguments 0..5 are already in x0..x5.
  */
@@ -390,6 +411,10 @@ export function xaAcrReactorA64AsmIr(): unknown {
     [sym("ret")],
     [sym("lbl"), "rt_acr_sys_getsockname"],
     [sym("movz"), 8n, 204n, 0n],
+    [sym("svc"), 0n],
+    [sym("ret")],
+    [sym("lbl"), "rt_acr_sys_getpeername"],
+    [sym("movz"), 8n, 205n, 0n],
     [sym("svc"), 0n],
     [sym("ret")],
     [sym("lbl"), "rt_acr_sys_sendmsg"],
@@ -507,25 +532,29 @@ export function xaAcrReactorA64AsmIrAndroid(): unknown {
   return xaAcrA64AndroidStubLoop(xaAcrReactorA64AsmIr(), null);
 }
 
-/** Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls. */
-export function xaAcrReactorAsmRoots(): unknown {
-  return [
-    ["rt_acr_sys_epoll_create1", ["i64"], ["i64"]],
-    ["rt_acr_sys_epoll_ctl", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_epoll_pwait", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_eventfd2", ["i64", "i64"], ["i64"]],
-    ["rt_acr_sys_getsockname", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_sendmsg", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_recvmsg", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_sendfile", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_splice", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_io_uring_setup", ["i64", "i64"], ["i64"]],
-    ["rt_acr_sys_io_uring_enter", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_io_uring_register", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_epoll_pwait2", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_recvmmsg", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_sendmmsg", ["i64", "i64", "i64", "i64"], ["i64"]]
-  ];
+/** Declare handwritten ASM root signatures; only Linux x86-64 supplies its own signal restorer. */
+export function xaAcrReactorAsmRoots(x64P: unknown): unknown {
+  return xaAppendFast(
+    (al_truthy(x64P) ? [["rt_acr_signal_return", null, null]] : null),
+    [
+      ["rt_acr_sys_epoll_create1", ["i64"], ["i64"]],
+      ["rt_acr_sys_epoll_ctl", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_epoll_pwait", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_eventfd2", ["i64", "i64"], ["i64"]],
+      ["rt_acr_sys_getsockname", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_getpeername", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_sendmsg", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_recvmsg", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_sendfile", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_splice", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_io_uring_setup", ["i64", "i64"], ["i64"]],
+      ["rt_acr_sys_io_uring_enter", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_io_uring_register", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_epoll_pwait2", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_recvmmsg", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_sys_sendmmsg", ["i64", "i64", "i64", "i64"], ["i64"]]
+    ]
+  );
 }
 
 /** Return static AIR (data ...) forms for reactor empty string, localhost, and fatal error message. */
@@ -534,6 +563,7 @@ function xaAcrReactorDataForms(): unknown {
   return [
     [sym("data"), "acr_d_reactor_empty", "string", ""],
     [sym("data"), "acr_d_reactor_localhost", "raw", "localhost"],
+    [sym("data"), "acr_d_tcp_peer_mapped", "raw", "::ffff:"],
     [sym("data"), "acr_d_msg_reactor_init_err", "string", "ACR epoll reactor initialization error\n"],
     [sym("data"), "acr_d_env_reactors", "raw", "ALIEN_ACR_REACTORS="],
     [sym("data"), "acr_d_env_rspin", "raw", "ALIEN_ACR_REACTOR_SPIN="],
@@ -1052,6 +1082,15 @@ function xaAcrReactorAppleSysRoutines(): unknown {
     ],
     [
       sym("routine"),
+      "rt_acr_sys_getpeername",
+      [[sym("fd"), sym("i64")], [sym("sa"), sym("i64")], [sym("alen"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("tailcall"), "rt_pal_getpeername", sym("fd"), sym("sa"), sym("alen")]
+    ],
+    [
+      sym("routine"),
       "rt_acr_sys_sendmsg",
       [[sym("fd"), sym("i64")], [sym("mh"), sym("i64")], [sym("flags"), sym("i64")]],
       sym("->"),
@@ -1235,6 +1274,7 @@ export function xaAcrReactorAppleExpectedSigs(): unknown {
     ["rt_acr_sys_epoll_pwait", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
     ["rt_acr_sys_epoll_pwait2", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
     ["rt_acr_sys_getsockname", ["i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_sys_getpeername", ["i64", "i64", "i64"], ["i64"]],
     ["rt_acr_sys_sendmsg", ["i64", "i64", "i64"], ["i64"]],
     ["rt_acr_sys_recvmsg", ["i64", "i64", "i64"], ["i64"]],
     ["rt_acr_sys_sendfile", ["i64", "i64", "i64", "i64"], ["i64"]],
@@ -1279,9 +1319,11 @@ export function xaAcrReactorForms(): unknown {
     xaAcrReactorCloseRoutines(),
     xaAcrReactorCoreRoutines(),
     xaAcrReactorWaitRoutines(),
+    xaAcrReactorSignalRoutines(),
     xaAcrReactorUnixRoutines(),
     xaAcrReactorTcpRoutines(),
     xaAcrReactorTcpReadRoutines(),
+    xaAcrReactorTcpPeerRoutines(),
     xaAcrReactorV6UdpRoutines(),
     xaAcrReactorNodeDataForms(),
     xaAcrReactorNodeRoutines(),
@@ -1399,7 +1441,11 @@ function xaAcrReactorCoreSigs(): unknown {
     ["rt_acr_tcp_fd_publish_kind", ["i64", "i64"], ["val"]],
     ["rt_acr_reactor_wait_park", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
     ["rt_acr_reactor_wait_fd", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_epoll_wait_fd", ["i64", "i64", "i64"], ["i64"]]
+    ["rt_acr_epoll_wait_fd", ["i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_signal_record", ["i64"], null],
+    ["rt_acr_signal_arm", null, ["val"]],
+    ["rt_acr_signal_take", null, ["val"]],
+    ["rt_acr_signal_wait", ["val"], ["val"]]
   ];
 }
 
@@ -1439,6 +1485,8 @@ function xaAcrReactorNetSigs(): unknown {
     ["rt_acr_tcp_read_stk", ["val", "val", "val"], ["val"]],
     ["rt_acr_tcp_read_core", ["val", "val", "val", "i64"], ["val"]],
     ["rt_acr_tcp_rbuf", null, ["i64"]],
+    ["rt_acr_tcp_peer_format", ["val", "i64", "i64", "i64"], ["val"]],
+    ["rt_acr_tcp_peer_addr", ["val"], ["val"]],
     ["rt_acr_tcp_write", ["val", "val", "val"], ["val"]],
     ["rt_acr_tcp_owner_cas", ["val", "val", "val", "val"], ["val"]],
     ["rt_acr_tcp_sendfile", ["val", "val", "val"], ["val"]],
@@ -1577,7 +1625,7 @@ export function xaAcrReactorManifestFor(target: unknown): unknown {
     xaAppendFast(xaAcrReactorExpectedSigs(), xaAcrReactorAppleSigsFor(td)),
     null,
     asmIr,
-    (al_truthy(linuxK) ? xaAcrReactorAsmRoots() : null),
+    (al_truthy(linuxK) ? xaAcrReactorAsmRoots(al_equal(isa, "x86-64")) : null),
     xaAppendFast(xaAcrReactorDataIr(), xaAcrUringDataIr()),
     xaAppendFast(xaAcrReactorDataLabels(), xaAcrUringDataLabels()),
     xaAcrReactorRelocTargets()
@@ -1622,35 +1670,36 @@ function xaAcrReactorRtDepSigs(sigs: unknown): unknown {
   const __th_1 = sigs;
   const __th_2 = xaSbPut("rt_acr_current_actor", ["i64"], __th_1);
   const __th_3 = xaSbPut("rt_acr_park_wait_io", null, __th_2);
-  const __th_4 = xaSbPut("rt_acr_wake_from_io", null, __th_3);
-  const __th_5 = xaSbPut("rt_acr_desc_release", null, __th_4);
-  const __th_6 = xaSbPut("rt_acr_ctx_switch", null, __th_5);
-  const __th_7 = xaSbPut("rt_acr_finish_handoff", null, __th_6);
-  const __th_8 = xaSbPut("rt_acr_tbl_lookup", ["i64"], __th_7);
-  const __th_9 = xaSbPut("rt_acr_deliver_msg", ["i64"], __th_8);
-  const __th_10 = xaSbPut("rt_acr_ensure_sched", null, __th_9);
-  const __th_11 = xaSbPut("rt_acr_conn_alloc", ["i64"], __th_10);
-  const __th_12 = xaSbPut("rt_acr_conn_close", null, __th_11);
-  const __th_13 = xaSbPut("rt_acr_conn_release", null, __th_12);
-  const __th_14 = xaSbPut("rt_acr_rmon_add", ["i64"], __th_13);
-  const __th_15 = xaSbPut("rt_acr_rmon_handle_down", null, __th_14);
-  const __th_16 = xaSbPut("rt_acr_rmon_flush_node_gen", null, __th_15);
-  const __th_17 = xaSbPut("rt_acr_rwatch_attach", ["i64"], __th_16);
-  const __th_18 = xaSbPut("rt_acr_rwatch_remove", null, __th_17);
-  const __th_19 = xaSbPut("rt_acr_rwatch_purge_conn", null, __th_18);
-  const __th_20 = xaSbPut("rt_w2p_tcl_reserve", ["i64"], __th_19);
-  const __th_21 = xaSbPut("rt_w2p_cpend_claim", ["i64"], __th_20);
-  const __th_22 = xaSbPut("rt_acr_parse_env_u64", ["i64"], __th_21);
-  const __th_23 = xaSbPut("rt_acr_now_ns", ["i64"], __th_22);
-  const __th_24 = xaSbPut("rt_acr_parse_sim_seed", ["i64"], __th_23);
-  const __th_25 = xaSbPut("rt_acr_claim_worker_wake_ex", ["i64"], __th_24);
-  const __th_26 = xaSbPut("rt_acr_signal_worker", null, __th_25);
-  const __th_27 = xaSbPut("rt_acr_signal_sleeping_peer", null, __th_26);
-  const __th_28 = xaSbPut("rt_acr_wake_batch_on_worker", ["i64"], __th_27);
-  const __th_29 = xaSbPut("rt_acr_dio_stat_fd", ["i64"], __th_28);
-  const __th_30 = xaSbPut("rt_acr_dio_detach_cstr", ["i64", "i64"], __th_29);
-  const __th_31 = xaSbPut("rt_acr_pagesz", ["i64"], __th_30);
-  return xaSbPut("rt_acr_madvise", ["i64"], __th_31);
+  const __th_4 = xaSbPut("rt_acr_poll_slow", null, __th_3);
+  const __th_5 = xaSbPut("rt_acr_wake_from_io", null, __th_4);
+  const __th_6 = xaSbPut("rt_acr_desc_release", null, __th_5);
+  const __th_7 = xaSbPut("rt_acr_ctx_switch", null, __th_6);
+  const __th_8 = xaSbPut("rt_acr_finish_handoff", null, __th_7);
+  const __th_9 = xaSbPut("rt_acr_tbl_lookup", ["i64"], __th_8);
+  const __th_10 = xaSbPut("rt_acr_deliver_msg", ["i64"], __th_9);
+  const __th_11 = xaSbPut("rt_acr_ensure_sched", null, __th_10);
+  const __th_12 = xaSbPut("rt_acr_conn_alloc", ["i64"], __th_11);
+  const __th_13 = xaSbPut("rt_acr_conn_close", null, __th_12);
+  const __th_14 = xaSbPut("rt_acr_conn_release", null, __th_13);
+  const __th_15 = xaSbPut("rt_acr_rmon_add", ["i64"], __th_14);
+  const __th_16 = xaSbPut("rt_acr_rmon_handle_down", null, __th_15);
+  const __th_17 = xaSbPut("rt_acr_rmon_flush_node_gen", null, __th_16);
+  const __th_18 = xaSbPut("rt_acr_rwatch_attach", ["i64"], __th_17);
+  const __th_19 = xaSbPut("rt_acr_rwatch_remove", null, __th_18);
+  const __th_20 = xaSbPut("rt_acr_rwatch_purge_conn", null, __th_19);
+  const __th_21 = xaSbPut("rt_w2p_tcl_reserve", ["i64"], __th_20);
+  const __th_22 = xaSbPut("rt_w2p_cpend_claim", ["i64"], __th_21);
+  const __th_23 = xaSbPut("rt_acr_parse_env_u64", ["i64"], __th_22);
+  const __th_24 = xaSbPut("rt_acr_now_ns", ["i64"], __th_23);
+  const __th_25 = xaSbPut("rt_acr_parse_sim_seed", ["i64"], __th_24);
+  const __th_26 = xaSbPut("rt_acr_claim_worker_wake_ex", ["i64"], __th_25);
+  const __th_27 = xaSbPut("rt_acr_signal_worker", null, __th_26);
+  const __th_28 = xaSbPut("rt_acr_signal_sleeping_peer", null, __th_27);
+  const __th_29 = xaSbPut("rt_acr_wake_batch_on_worker", ["i64"], __th_28);
+  const __th_30 = xaSbPut("rt_acr_dio_stat_fd", ["i64"], __th_29);
+  const __th_31 = xaSbPut("rt_acr_dio_detach_cstr", ["i64", "i64"], __th_30);
+  const __th_32 = xaSbPut("rt_acr_pagesz", ["i64"], __th_31);
+  return xaSbPut("rt_acr_madvise", ["i64"], __th_32);
 }
 
 /**

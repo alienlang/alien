@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 119 fns, 0 structs | 68 effectful]
+// [Alien pure view (rust) | 125 fns, 0 structs | 74 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,7 +16,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_net {
-    // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-udp-set-gro, acr-udp-send-gso, acr-udp-recv-gro, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns, acr-tcp-owner-cas
+    // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp-peer-addr, acr-signal-arm, acr-signal-wait, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-udp-set-gro, acr-udp-send-gso, acr-udp-recv-gro, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns, acr-tcp-owner-cas
 
     /// Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
     pub type FdPort = (i64, i64);
@@ -113,6 +113,30 @@ pub mod acr_net {
         acr_net_hook_if(None, (fd >= 0))
     }
 
+    /// Late-bound address lookup. Keep the effectful call site available to ACR; stock fails closed.
+    // local
+    // !caps: !io
+    fn __acr_rt_tcp_peer_addr(_fd: i64) -> Option<String> {
+        let _clock = sys_time_ns();
+        None
+    }
+
+    /// Late-bound opt-in signal handling. Stock never changes process signal dispositions.
+    // local
+    // !caps: !io
+    fn __acr_rt_signal_arm() -> bool {
+        let _clock = sys_time_ns();
+        None
+    }
+
+    /// Late-bound cooperative wait. Stock has no ACR timer and returns nil without waiting.
+    // local
+    // !caps: !io
+    fn __acr_rt_signal_wait(_timeout_ms: i64) -> Option<i64> {
+        let _clock = sys_time_ns();
+        None
+    }
+
     /// Non-inlinable runtime hook. Without ACR it fails closed rather than claiming an unchecked owner epoch.
     // local
     // !caps: !io
@@ -131,6 +155,25 @@ pub mod acr_net {
     // !caps: !io
     pub fn acr_monotonic_ns() -> i64 {
         __acr_rt_monotonic_ns(0)
+    }
+
+    /// Return the remote IP and port of a live ACR TCP handle, or nil if no IP peer is available.
+    // !caps: !io
+    pub fn acr_tcp_peer_addr(fd: i64) -> Option<String> {
+        __acr_rt_tcp_peer_addr(fd)
+    }
+
+    /// Opt in process-wide to collecting SIGINT and SIGTERM until process exit. Call before advertising readiness.
+    // !caps: !io
+    pub fn acr_signal_arm() -> bool {
+        __acr_rt_signal_arm()
+    }
+
+    /// Consume a pending SIGINT (2) or SIGTERM (15), waiting cooperatively if needed.
+    /// Negative waits indefinitely, zero polls, and expiration or error returns nil.
+    // !caps: !io
+    pub fn acr_signal_wait(timeout_ms: i64) -> Option<i64> {
+        __acr_rt_signal_wait(timeout_ms)
     }
 
     /// Non-inlinable hook stub for SO_REUSEPORT IPv4 TCP listen.

@@ -2723,6 +2723,48 @@ fn xa_air_rt_pal_win_socket_options() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_pal_getpeername",
+            vec![
+                vec![sym("fd"), sym("i64")],
+                vec![sym("addr"), sym("i64")],
+                vec![sym("addrlen_ptr"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("s"), sym("i64"), vec![sym("call"), "rt_win_sock_of", sym("fd")]]],
+                vec![sym("if"), vec![sym("=="), sym("s"), -1], vec![sym("ret"), -88]],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![
+                            sym("rc"),
+                            sym("i64"),
+                            vec![
+                                sym("sext"),
+                                sym("i64"),
+                                vec![
+                                    sym("trunc"),
+                                    sym("i32"),
+                                    vec![sym("call-ext-raw"), "getpeername", 0, sym("s"), sym("addr"), sym("addrlen_ptr")]
+                                ]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("<"), sym("rc"), 0],
+                        vec![sym("ret"), vec![sym("call"), "rt_win_wsa_neg_errno"]]
+                    ],
+                    vec![sym("call-void"), "rt_win_sa_out", sym("addr")],
+                    vec![sym("ret"), 0]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_pal_shutdown",
             vec![vec![sym("fd"), sym("i64")], vec![sym("how"), sym("i64")]],
             sym("->"),
