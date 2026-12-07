@@ -287,8 +287,8 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 197) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..197: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 206) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..206: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -369,7 +369,7 @@
           (151
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-i32-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid movdqu-mx operand in op 151")))
-          ((152 153 154 156 158 159 160 179 181 184 185 192 193 194 195)
+          ((152 153 154 156 158 159 160 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206)
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
              nil (cat fn-name "@" (str idx) ": invalid SSE/SHA-NI reg-reg operand in op " (str op))))
           ((155 157)

@@ -902,6 +902,8 @@
     (v-sub (xa-be-a64-dproc2-word (fxor 773882880 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
     (v-mul (xa-be-a64-dproc2-word (fxor 237018112 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
     (v-mla (xa-be-a64-dproc2-word (fxor 237016064 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
+    (v-smin (xa-be-a64-dproc2-word (fxor 237005824 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
+    (v-smax (xa-be-a64-dproc2-word (fxor 237003776 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
     (v-cmeq (xa-be-a64-dproc2-word (fxor 773884928 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
     (v-fadd (xa-be-a64-dproc2-word (fxor 237032448 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-fsub (xa-be-a64-dproc2-word (fxor 245421056 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
@@ -923,6 +925,10 @@
     (v-and
      (xa-be-a64-dproc2-word
        (fxor 236985344 (case a1 (b8 0) (b16 1073741824) (else (error "Invalid AArch64 NEON and arrangement"))))
+       a2 a3 a4))
+    (v-bsl
+     (xa-be-a64-dproc2-word
+       (fxor 778050560 (case a1 (b8 0) (b16 1073741824) (else (error "Invalid AArch64 NEON bsl arrangement"))))
        a2 a3 a4))
     (v-eor
      (if (numberp a1)
