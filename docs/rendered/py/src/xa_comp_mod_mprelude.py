@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 0 structs | 27 effectful]
+# [Alien pure view (python) | 156 fns, 0 structs | 27 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2145,29 +2145,68 @@ def xa_str_last_byte(s, ch, i):
     else:
         return xa_str_last_byte(s, ch, (i - 1))
 
+# True when every byte of `s` from `i` to `n - 1` is an ASCII decimal digit (`0`..`9`).
+def xa_str_digits_from_p(s, i, n):
+    if (i >= n):
+        return True
+    elif al_truthy((lambda c: (al_bool((c >= 48)) and al_bool((c <= 57))))(al_at(s, i))):
+        return xa_str_digits_from_p(s, al_wrap((i + 1)), n)
+    else:
+        return None
+
+# Strip any trailing `__sroa_env<digits>` suffix(es) from `fname`, returning the base name.
+def xa_air_strip_sroa_env(fname):
+    n = al_len(fname)
+    us = xa_str_last_byte(fname, 95, al_wrap((n - 1)))
+    p = al_wrap((us - 6))
+    if ((p > 0) and
+        (al_wrap((us + 4)) < n) and
+        al_truthy(string_eq_at(fname, p, "__sroa_env")) and
+        al_truthy(xa_str_digits_from_p(fname, al_wrap((us + 4)), n))):
+        return xa_air_strip_sroa_env(al_sub(fname, 0, p))
+    else:
+        return fname
+
 # Extract the enclosing owner function name from a lifted-lambda symbol `__air_lam_<owner>_<id>`, or `nil`.
 def xa_air_lam_owner(fname):
-    n = al_len(fname)
-    if ((n > 10) and al_equal(al_sub(fname, 0, 10), "__air_lam_")):
-        us = xa_str_last_byte(fname, 95, al_wrap((n - 1)))
+    base = xa_air_strip_sroa_env(fname)
+    n = al_len(base)
+    if ((n > 10) and al_equal(al_sub(base, 0, 10), "__air_lam_")):
+        us = xa_str_last_byte(base, 95, al_wrap((n - 1)))
         if (us > 10):
-            return al_sub(fname, 10, us)
+            return al_sub(base, 10, us)
         else:
             return None
     else:
         return None
 
-# Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda name.
-def xa_air_fn_bt_owner(afn):
+# Return the integer function id for `name` in `fn-lbl-map` when it is a user function, else `nil`.
+def xa_air_lbl_user_fid(name, fn_lbl_map):
+    hit = (None if ((name is None) or (fn_lbl_map is None)) else xa_sb_get(name, fn_lbl_map))
+    if ((not (hit is None)) and pairp(tail(tail(tail(tail(hit)))))):
+        return nth(3, tail(hit))
+    else:
+        return None
+
+# Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda
+# name, skipping `xa-air-lam-owner` stripping whenever the name is a user function in `funs`.
+def xa_air_fn_bt_owner(afn, funs):
+    fname = xa_air_fn_name(afn)
     a = xa_air_v_get_attr(xa_air_fn_attrs(afn), "ipa-owner")
     io = (tail(a) if (pairp(a) and stringp(tail(a))) else None)
-    lo = (xa_air_lam_owner(io) if (not (io is None)) else None)
-    if stringp(lo):
-        return lo
-    elif stringp(io):
-        return io
+    if stringp(io):
+        if ((not (funs is None)) and (not (xa_sb_get(io, funs) is None))):
+            return io
+        else:
+            lo = xa_air_lam_owner(io)
+            if stringp(lo):
+                return lo
+            else:
+                return io
+    elif ((not (funs is None)) and (not (xa_sb_get(fname, funs) is None))):
+        return None
     else:
-        return xa_air_lam_owner(xa_air_fn_name(afn))
+        return xa_air_lam_owner(fname)
 
 # Assign `(xfn_lam_*, xclo_lam_*, arity)` entries in `fn-lbl-map` for lambda functions lifted by AIR lowering.
 def xa_air_reg_lifted_lams_pfx_loop(funcs, fn_lbl_map, objpfx, idx):
@@ -2177,9 +2216,15 @@ def xa_air_reg_lifted_lams_pfx_loop(funcs, fn_lbl_map, objpfx, idx):
         afn = head(funcs)
         fname = xa_air_fn_name(afn)
         if (xa_sb_get(fname, fn_lbl_map) is None):
-            owner = xa_air_fn_bt_owner(afn)
-            ohit = (None if (owner is None) else xa_sb_get(owner, fn_lbl_map))
-            ofid = (nth(3, tail(ohit)) if ((not (ohit is None)) and pairp(tail(tail(tail(tail(ohit)))))) else None)
+            a = xa_air_v_get_attr(xa_air_fn_attrs(afn), "ipa-owner")
+            io = (tail(a) if (pairp(a) and stringp(tail(a))) else None)
+            ofid0 = (xa_air_lbl_user_fid(io, fn_lbl_map) if stringp(io) else None)
+            owner = (
+                io
+                if (not (ofid0 is None))
+                else (xa_air_lam_owner(io) if stringp(io) else xa_air_lam_owner(fname))
+            )
+            ofid = (ofid0 if (not (ofid0 is None)) else xa_air_lbl_user_fid(owner, fn_lbl_map))
             flbl = xa_cat3(objpfx, "xfn_lam_", str(idx))
             clbl = (
                 xa_cat3(objpfx, "xclo_lam_t_", str(idx))
@@ -2446,15 +2491,15 @@ def xa_dump_air_mir_sexp_core(forms, m4b_p, o2):
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
     hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
-    hfuncs0 = xa_air_mod_funcs(hmod)
     mod_data = xa_air_mod_data(hmod)
-    fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
-    cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0)
     data_map = xa_air_build_data_map_loop(mod_data, {})
     lmod = xa_air_opt_compile_hmod(None, hmod)
+    lfuncs = xa_air_mod_funcs(lmod)
+    fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0)
+    cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
     sh = xa_air_print_mod(hmod)
     sl = xa_air_print_mod(lmod)
-    smir = xa_dump_air_mir_fns_loop(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0b, cons("(\n", None))
+    smir = xa_dump_air_mir_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, cons("(\n", None))
     mode_str = (("\"air-m4b-o2\"" if al_truthy(o2) else "\"air-m4b\"") if al_truthy(m4b_p) else ("\"air-o2\"" if al_truthy(o2) else "\"air\""))
     return xa_cat5(xa_cat4("(xa-air-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", (smir + ")\n"))
 
@@ -2541,13 +2586,12 @@ def xa_dump_air_a64_mir_sexp_core(forms, o2):
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
     hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
-    hfuncs0 = xa_air_mod_funcs(hmod)
     mod_data = xa_air_mod_data(hmod)
-    fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
-    cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0)
     data_map = xa_air_build_data_map_loop(mod_data, {})
     lmod = xa_air_opt_compile_hmod(None, hmod)
     lfuncs = xa_air_mod_funcs(lmod)
+    fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0)
+    cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
     sv_m = xa_be_a64_compute_sv_lbls(lfuncs, fn_lbl_map)
     sh = xa_air_print_mod(hmod)
     sl = xa_air_print_mod(lmod)

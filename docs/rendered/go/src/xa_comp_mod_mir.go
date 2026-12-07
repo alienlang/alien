@@ -224,12 +224,12 @@ func xaDumpAirLeanCore(forms any, o2 any) any {
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
 	hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
-	hfuncs0 := xaAirModFuncs(hmod)
-	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
-	cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
 	dataMap := xaAirBuildDataMapLoop(xaAirModData(hmod), map[any]any{})
 	lmod := xaAirOptCompileHmod(nil, hmod)
-	code := xaAirLeanConcatRev(xaAirLeanCodeLoop(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0b, nil), nil)
+	lfuncs := xaAirModFuncs(lmod)
+	fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
+	cmod0b := xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0)
+	code := xaAirLeanConcatRev(xaAirLeanCodeLoop(lfuncs, fnLblMap, dataMap, cmod0b, nil), nil)
 	sets := xaAirLeanLabelSets(code, map[any]any{}, map[any]any{})
 	seed := xaAirLeanSeedExt(mapKeys(alHead(sets)), alTail(sets), 71303168, nil)
 	rel := xaRelaxCodeChunk(code, xaElfCodeOff(), 4194304, seed)
@@ -1318,7 +1318,8 @@ func xaAirSplitTopFn(funcs any, topFn any, funs any, nonAcc any, topAcc any) any
 		return alCons(reverse(nonAcc), reverse(topAcc))
 	} else {
 		afn := alHead(funcs)
-		if (alTruthy(xaAirTopFnP(xaAirFnName(afn), topFn, funs)) || alEqual(xaAirFnBtOwner(afn), topFn)) {
+		if (alTruthy(xaAirTopFnP(xaAirFnName(afn), topFn, funs)) ||
+			alEqual(xaAirFnBtOwner(afn, funs), topFn)) {
 			return xaAirSplitTopFn(alTail(funcs), topFn, funs, nonAcc, alCons(afn, topAcc))
 		} else {
 			return xaAirSplitTopFn(alTail(funcs), topFn, funs, alCons(afn, nonAcc), topAcc)

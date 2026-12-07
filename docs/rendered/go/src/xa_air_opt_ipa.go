@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1428,9 +1428,21 @@ func xaAirIpaDropDeadCloBlks(blocks any, b int64, nb int64, uses any, acc any, c
 	}
 }
 
-// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function.
+// True when `fn` is a synthetic one-shot top-level init function (`__air_top_init` or `__air_top_init_<N>`).
+func xaAirIpaTopInitP(fn any) any {
+	nm := xaAirFnName(fn)
+	n := alLen(nm)
+	return alOr(
+		alEqual(nm, "__air_top_init"),
+		func() any {
+			return alAnd((n > 15), func() any { return stringEqAt(nm, 0, "__air_top_init_") })
+		},
+	)
+}
+
+// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
 func xaAirIpaHofCaller(fn any, st any) any {
-	if (!alTruthy(xaAirIpaLoopOptP(fn))) {
+	if ((!alTruthy(xaAirIpaLoopOptP(fn))) || alTruthy(xaAirIpaTopInitP(fn))) {
 		return alCons(fn, st)
 	} else {
 		blocks := xaAirFnBlocks(fn)

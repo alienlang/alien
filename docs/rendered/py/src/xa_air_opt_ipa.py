@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 77 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 78 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -958,9 +958,19 @@ def xa_air_ipa_drop_dead_clo_blks(blocks, b: int, nb: int, uses, acc, chg):
         )
         return xa_air_ipa_drop_dead_clo_blks(blocks, al_wrap((b + 1)), nb, uses, cons(nblk, acc), (chg if al_truthy(chg) else tail(r)))
 
-# Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function.
+# True when `fn` is a synthetic one-shot top-level init function (`__air_top_init` or `__air_top_init_<N>`).
+def xa_air_ipa_top_init_p(fn):
+    nm = xa_air_fn_name(fn)
+    n = al_len(nm)
+    return (
+        True
+        if al_equal(nm, "__air_top_init")
+        else (string_eq_at(nm, 0, "__air_top_init_") if (n > 15) else None)
+    )
+
+# Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
 def xa_air_ipa_hof_caller(fn, st):
-    if (not al_truthy(xa_air_ipa_loop_opt_p(fn))):
+    if ((not al_truthy(xa_air_ipa_loop_opt_p(fn))) or al_truthy(xa_air_ipa_top_init_p(fn))):
         return cons(fn, st)
     else:
         blocks = xa_air_fn_blocks(fn)
