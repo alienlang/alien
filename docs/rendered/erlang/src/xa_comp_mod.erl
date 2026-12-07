@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 191 fns, 0 structs | 15 effectful]
+% [Alien pure view (erlang) | 194 fns, 0 structs | 15 effectful]
 -module(alien_mod).
--export([xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_mt_opts_mk/6, xa_cmod_mt_opts/1, xa_cmod_target_desc/1, xa_cmod_out_obj_p/1, xa_cmod_lib_mode_p/1, xa_cmod_lib_prefix/1, xa_cmod_minos/1, xa_cmod_sdk_ver/1, xa_cflags_with_mt/2, xa_cmod_acr_preempt_p/1, xa_cmod_with_acr_preempt/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qvec_heap_buf/5, xa_init_emit_qvec_heap_loop_buf/6, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_seq_quotes/5, xa_init_stream_par_quotes/8, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec_heap/4, xa_init_build_qvec_heap_loop/5, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_emit_init_topcode/4, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_air_pool_qwords/2, xa_air_pool_qwords_find/2, xa_air_pool_qwords_copy/3, xa_air_pool_raw_data_loop/4, xa_air_pool_raw_data_aliases/3, xa_air_pool_raw_data/1, xa_build_user_data_opts/3, xa_emit_data_btbl/2, xa_build_user_data/1, xa_build_user_data_pooled/1, xa_peephole_for_mod/2, xa_take_drop/3, xa_par_reset_code/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3, xa_par_pack_cacc/4, xa_push_nops/2, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_head/1, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_range/18, xa_par_merge_chunks_opts/17, xa_o2_precheck_applies_p/1, xa_air_run_deferred_chk/1, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_aln_std_roots/2, xa_jit_aln_demand_shake/3, xa_jit_aln_ffi_p/1, xa_jit_aln_scan_insts/4, xa_jit_aln_scan_blks/4, xa_jit_aln_scan_fns/2, xa_jit_aln_qtag/1, xa_jit_aln_qspine/2, xa_jit_aln_qmap_entries/2, xa_jit_aln_qv_ok_p/1, xa_jit_aln_tvec_loop/3, xa_jit_aln_data_ok_p/1, xa_jit_aln_whole_p/2, xa_jit_aln_compile_x64/4, xa_jit_aln_par_min/0, xa_jit_compile/3, xa_jit_compile_demand/4, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_jit_ext_table/2, xa_jit_x64_emit/6, xa_jit_x64_from_cmod/3, xa_jit_x64_compile/3, xa_jit_aln_fe_mod/1, xa_jit_aln_prep_fast/3, xa_jit_aln_chk_prep/1, xa_jit_aln_canon/5, xa_jit_aln_diag/2, xa_jit_aln_diag_chunk/5, xa_jit_aln_need_union/3, xa_jit_aln_diag_whole_p/3, xa_jit_aln_diag_par/2, xa_jit_aln_chk_unique/1, xa_jit_aln_checked_compile/6, xa_jit_aln_mod_weight/4, xa_jit_aln_overlap_worth_p/2, xa_jit_aln_overlap/6]).
+-export([xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_mt_opts_mk/6, xa_cmod_mt_opts/1, xa_cmod_target_desc/1, xa_cmod_out_obj_p/1, xa_cmod_lib_mode_p/1, xa_cmod_lib_prefix/1, xa_cmod_minos/1, xa_cmod_sdk_ver/1, xa_cflags_with_mt/2, xa_cmod_acr_preempt_p/1, xa_cmod_with_acr_preempt/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qvec_heap_buf/5, xa_init_emit_qvec_heap_loop_buf/6, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_seq_quotes/5, xa_init_stream_par_quotes/8, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec_heap/4, xa_init_build_qvec_heap_loop/5, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_emit_init_topcode/4, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_export_uniq_p/2, xa_host_export_filter/3, xa_host_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_air_pool_qwords/2, xa_air_pool_qwords_find/2, xa_air_pool_qwords_copy/3, xa_air_pool_raw_data_loop/4, xa_air_pool_raw_data_aliases/3, xa_air_pool_raw_data/1, xa_build_user_data_opts/3, xa_emit_data_btbl/2, xa_build_user_data/1, xa_build_user_data_pooled/1, xa_peephole_for_mod/2, xa_take_drop/3, xa_par_reset_code/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3, xa_par_pack_cacc/4, xa_push_nops/2, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_head/1, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_range/18, xa_par_merge_chunks_opts/17, xa_o2_precheck_applies_p/1, xa_air_run_deferred_chk/1, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_aln_std_roots/2, xa_jit_aln_demand_shake/3, xa_jit_aln_ffi_p/1, xa_jit_aln_scan_insts/4, xa_jit_aln_scan_blks/4, xa_jit_aln_scan_fns/2, xa_jit_aln_qtag/1, xa_jit_aln_qspine/2, xa_jit_aln_qmap_entries/2, xa_jit_aln_qv_ok_p/1, xa_jit_aln_tvec_loop/3, xa_jit_aln_data_ok_p/1, xa_jit_aln_whole_p/2, xa_jit_aln_compile_x64/4, xa_jit_aln_par_min/0, xa_jit_compile/3, xa_jit_compile_demand/4, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_jit_ext_table/2, xa_jit_x64_emit/6, xa_jit_x64_from_cmod/3, xa_jit_x64_compile/3, xa_jit_aln_fe_mod/1, xa_jit_aln_prep_fast/3, xa_jit_aln_chk_prep/1, xa_jit_aln_canon/5, xa_jit_aln_diag/2, xa_jit_aln_diag_chunk/5, xa_jit_aln_need_union/3, xa_jit_aln_diag_whole_p/3, xa_jit_aln_diag_par/2, xa_jit_aln_chk_unique/1, xa_jit_aln_checked_compile/6, xa_jit_aln_mod_weight/4, xa_jit_aln_overlap_worth_p/2, xa_jit_aln_overlap/6]).
 -export_type([xa_comp_str_list/0, xa_comp_str_pair/0, xa_comp_u64_map/0, xa_comp_alist/2, xa_comp_str_alist/1, xa_comp_fx_alist/1, xa_comp_pred/1]).
 
 %% List of strings used across compiler-driver symbol, export, and path tables.
@@ -1416,6 +1416,38 @@ xa_export_names_for(Mod) ->
         false -> xa_tgx_drop_names(Names, xa_tgx_union(Tgx, nil), nil)
     end.
 
+%% True when exported function `nm` declares a unique (`!`) parameter in the module's uniqueness table `utbl`.
+xa_export_uniq_p(Nm, Utbl) ->
+    Uhit = xa_uq_utbl_get(Nm, Utbl),
+    case (not (Uhit =:= nil orelse Uhit =:= [])) of
+        true ->
+            case (not al_null(al_cdr(Uhit))) of
+                true ->
+                    xa_uq_any_nonnull_p(al_car(al_cdr(Uhit)));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Drop imported-module functions (qualified `mod/name`) that take unique parameters: they are library kit
+%% internals (for example `exp.crypto_mlkem_ntt/ntt-at`) that other modules call, never host entry points, so the
+%% host-resolvable export table leaves them out instead of rejecting the whole program.
+xa_host_export_filter(Names, Utbl, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Nm = al_car(Names),
+            case ((xa_mod_last_slash(Nm, 0, -1) >= 0) andalso al_truthy(xa_export_uniq_p(Nm, Utbl))) of
+                true -> xa_host_export_filter(al_cdr(Names), Utbl, Acc);
+                false -> xa_host_export_filter(al_cdr(Names), Utbl, al_cons(Nm, Acc))
+            end
+    end.
+
+%% Names a host (`xa_exports_table`, JIT and sandbox calls by name) may resolve: xa-export-names-for without the
+%% unique-parameter functions of imported modules.
+xa_host_export_names_for(Mod) ->
+    xa_host_export_filter(xa_export_names_for(Mod), xa_cmod_utbl(Mod), nil).
+
 %% Reject any JIT/sandbox host-callable exported function that declares a unique (`!`) parameter.
 xa_jit_export_uniq_loop(Names, Utbl) ->
     case (Names =:= nil orelse Names =:= []) of
@@ -1433,9 +1465,10 @@ xa_jit_export_uniq_loop(Names, Utbl) ->
 %% JIT / sandbox units are entered by NAME (xa-jit-call, xa-jit-sandbox*), which bypasses the first-class-use
 %% check of the uniqueness checker. Entry functions receive host-owned (shared) arguments, so FBIP in-place
 %% updates on a "!" entry parameter would write into host objects. The resolvable names are exactly
-%% xa-export-names-for (the (export ...) set, else every non-def- function), so reject unique params there.
+%% xa-host-export-names-for (the (export ...) set, else every non-def- function, minus imported-module functions with
+%% unique params, which the host cannot resolve), so reject unique params on the remaining names.
 xa_check_jit_export_uniq(Mod) ->
-    _Ok = xa_jit_export_uniq_loop(xa_export_names_for(Mod), xa_cmod_utbl(Mod)),
+    _Ok = xa_jit_export_uniq_loop(xa_host_export_names_for(Mod), xa_cmod_utbl(Mod)),
     Mod.
 
 %% Emit `(name-ptr, closure-ptr, arity)` triples for `xa_exports_table` without a trailing terminator.
@@ -1699,7 +1732,7 @@ xa_build_user_data_opts(Mod, PoolP, BtblP) ->
     ),
     D9 = xa_emit_data_fnclos(xa_cmod_xcmfunord(Mod), Mod, D8b),
     D10 = xa_asm(D9, label("xa_exports_table")),
-    D11 = xa_emit_data_exports_body(xa_export_names_for(Mod), Mod, D10),
+    D11 = xa_emit_data_exports_body(xa_host_export_names_for(Mod), Mod, D10),
     D12 = case al_truthy(BtblP) of
         true -> xa_emit_data_btbl(Mod, D11);
         false -> D11

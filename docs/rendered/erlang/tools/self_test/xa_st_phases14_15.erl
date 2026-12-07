@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 76 fns, 0 structs | 40 effectful]
+% [Alien pure view (erlang) | 77 fns, 0 structs | 40 effectful]
 % effects: sys-exec=35
 -module(alien_mod).
--export([xat_sec_sandbox_run/2, xat_run_phase13_core/2, xat_run_phase13/2, xat_sec_toolchain_planted/2, xat_sec_toolchain_a1/2, xat_sec_toolchain_a2/3, xat_sec_toolchain_a3/2, xat_sec_toolchain_a4/2, xat_sec_toolchain_a5/1, xat_sec_toolchain_a6/3, xat_sec_toolchain_a7/2, xat_sec_toolchain_a8/2, xat_sec_toolchain_a9/2, xat_sec_toolchain_a10/2, xat_sec_toolchain_a11/2, xat_sec_toolchain_a12/2, xat_sec_toolchain_a13/2, xat_sec_toolchain_a14/3, xat_pg_fixtures_script/0, xat_sec_pg_fixtures/3, xat_sec_toolchain_a15/4, xat_sec_toolchain_a16/5, xat_run_sec_toolchain/2, xat_parity_bins/7, xat_p14_check_parity/8, xat_p14a_src/0, xat_p14b_src/0, xat_p14c_axpy_src/0, xat_p14c_unroll_src/0, xat_p14c_pmap_src/0, xat_p14_axpy_exp/0, xat_p14_unroll_exp/0, xat_p14_pmap_round_exp_loop/3, xat_p14_pmap_exp/0, xat_p14b_exp/0, xat_p14d_export_fbip_src/0, xat_p14d_tco_leaf_f64_src/0, xat_p14d_pmap_try_src/0, xat_find_mini_alien/1, xat_p14d_mini_audit_run/4, xat_check_p14d_mini_alien/2, xat_p14d_r2_src/0, xat_p14d_r3_shad_typ_src/0, xat_p14d_r3_shad_fx_src/0, xat_p14d_r4_o2_src/0, xat_p14d_r5_s23_src/0, xat_check_p14d_r2/2, xat_p14e_src/0, xat_p14e_exp/0, xat_check_p14e/2, xat_run_phase14/2, xat_p15_tier1_src/0, xat_p15_tier2_src/0, xat_run_p15b_aot/2, xat_p15_repeat_chunk/3, xat_check_p15_seccomp_kernel/2, xat_run_p15d_cli/3, xat_p15u_err_p_src/0, xat_p15u_case_src/4, xat_p15u_names/0, xat_p15u_src/0, xat_p15u_checks/3, xat_p15u_names_loop/4, xat_run_p15e_uniq/2, xat_p15_iso_64m_src/0, xat_check_p15_peep_f3/1, xat_p15_f1_src/0, xat_check_p15_f1/2, xat_run_phase15/2, xat_check_cli_rejects_loop/4]).
+-export([xat_sec_sandbox_run/2, xat_run_phase13_core/2, xat_run_phase13/2, xat_sec_toolchain_planted/2, xat_sec_toolchain_a1/2, xat_sec_toolchain_a2/3, xat_sec_toolchain_a3/2, xat_sec_toolchain_a4/2, xat_sec_toolchain_a5/1, xat_sec_toolchain_a6/3, xat_sec_toolchain_a7/2, xat_sec_toolchain_a8/2, xat_sec_toolchain_a9/2, xat_sec_toolchain_a10/2, xat_sec_toolchain_a11/2, xat_sec_toolchain_a12/2, xat_sec_toolchain_a13/2, xat_sec_toolchain_a14/3, xat_pg_fixtures_script/0, xat_sec_pg_fixtures/3, xat_sec_toolchain_a15/4, xat_sec_toolchain_a16/5, xat_run_sec_toolchain/2, xat_parity_bins/7, xat_p14_check_parity/8, xat_p14a_src/0, xat_p14b_src/0, xat_p14c_axpy_src/0, xat_p14c_unroll_src/0, xat_p14c_pmap_src/0, xat_p14_axpy_exp/0, xat_p14_unroll_exp/0, xat_p14_pmap_round_exp_loop/3, xat_p14_pmap_exp/0, xat_p14b_exp/0, xat_p14d_export_fbip_src/0, xat_p14d_tco_leaf_f64_src/0, xat_p14d_pmap_try_src/0, xat_find_mini_alien/1, xat_p14d_mini_audit_run/4, xat_check_p14d_mini_alien/2, xat_p14d_r2_src/0, xat_p14d_r3_shad_typ_src/0, xat_p14d_r3_shad_fx_src/0, xat_p14d_r4_o2_src/0, xat_p14d_r5_s23_src/0, xat_check_p14d_r2/2, xat_p14e_src/0, xat_p14e_exp/0, xat_check_p14e/2, xat_run_phase14/2, xat_p15_tier1_src/0, xat_p15_tier2_src/0, xat_run_p15b_aot/2, xat_p15_repeat_chunk/3, xat_check_p15_seccomp_kernel/2, xat_run_p15d_cli/3, xat_p15u_err_p_src/0, xat_p15u_case_src/4, xat_p15u_names/0, xat_p15u_src/0, xat_p15u_checks/3, xat_p15u_names_loop/4, xat_p15u_mod_src/0, xat_run_p15e_uniq/2, xat_p15_iso_64m_src/0, xat_check_p15_peep_f3/1, xat_p15_f1_src/0, xat_check_p15_f1/2, xat_run_phase15/2, xat_check_cli_rejects_loop/4]).
 
 %% Run the JIT sandbox capability-integrity, compile-cost, stack-budget, and warm-daemon survival security suite.
 % !caps: (!io !fs !exec)
@@ -2753,11 +2753,32 @@ xat_p15u_names_loop(Comp, Lp, Gc, Names) ->
             end
     end.
 
+%% Return the Phase 15E module fixture: an imported module function with a unique parameter (a library kit helper,
+%% as in exp.crypto_mlkem_ntt) compiles under --jit-aln and runs internally, but the host cannot resolve it by name.
+xat_p15u_mod_src() ->
+    ("(module p15m (export bump) (def bump ((q !vec)) -> !vec (vec-set q 0 7)))\n(import p15m)\n" ++ "(def p15u-modq () (vec-ref (p15m/bump (vec 5 2)) 0))\n").
+
 %% Phase 15E: run unique JIT/sandbox entry-argument protection checks under both normal and 64KB GC.
 % !caps: (!fs !exec)
 xat_run_p15e_uniq(Comp, Td) ->
     Lp = xat_put_file(Td, "p15_uniq_entry.aln", xat_p15u_src()),
-    xat_first_err([xat_p15u_checks(Comp, Lp, nil), xat_p15u_checks(Comp, Lp, true)]).
+    Mp = xat_put_file(Td, "p15_uniq_mod.aln", xat_p15u_mod_src()),
+    xat_first_err(
+        [
+            xat_p15u_checks(Comp, Lp, nil),
+            xat_p15u_checks(Comp, Lp, true),
+            xat_expect_ok_exact(
+                [Comp, "--jit-aln", Mp, "--call", "p15u-modq"],
+                "7",
+                "Phase15E module ! helper under --jit-aln"
+            ),
+            xat_expect_fail_tokens(
+                [Comp, "--jit-aln", Mp, "--call", "p15m/bump", "--args", "((vec 1 2))"],
+                ["Function not found"],
+                "Phase15E module ! helper not host-resolvable"
+            )
+        ]
+    ).
 
 %% Return the Phase 15 Tier-2 64 MiB `--max-bytes 67108864` guest fixture verifying isolated workers skip the 4x nursery reservation (opus-o2audit F2).
 xat_p15_iso_64m_src() ->

@@ -547,7 +547,7 @@
          (and (equal argc 10) (equal hn "f32-vec-rng-select"))
          (and (equal argc 10) (equal hn "f32-beam-step"))
          (and (equal argc 10) (equal hn "f32-beam-search"))
-         (and (equal argc 4) (equal hn "i64-vec-ntt")))
+         (and (equal argc 4) (xa-str-in hn "i64-vec-ntt" "i64-vec-pqmul")))
      0)
     (t -1)))
 

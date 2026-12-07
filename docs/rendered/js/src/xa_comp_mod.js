@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 191 fns, 0 structs | 15 effectful]
+// [Alien pure view (js) | 194 fns, 0 structs | 15 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1490,6 +1490,42 @@ function xaExportNamesFor(mod) {
   }
 }
 
+/** True when exported function `nm` declares a unique (`!`) parameter in the module's uniqueness table `utbl`. */
+function xaExportUniqP(nm, utbl) {
+  const uhit = xaUqUtblGet(nm, utbl);
+  return (
+    (!(uhit === null))
+      ? ((!(tail(uhit) === null)) ? xaUqAnyNonnullP(head(tail(uhit))) : null)
+      : null
+  );
+}
+
+/**
+ * Drop imported-module functions (qualified `mod/name`) that take unique parameters: they are library kit
+ * internals (for example `exp.crypto_mlkem_ntt/ntt-at`) that other modules call, never host entry points, so the
+ * host-resolvable export table leaves them out instead of rejecting the whole program.
+ */
+function xaHostExportFilter(names, utbl, acc) {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const nm = head(names);
+    if (((xaModLastSlash(nm, 0n, -1n) >= 0n) && al_truthy(xaExportUniqP(nm, utbl)))) {
+      return xaHostExportFilter(tail(names), utbl, acc);
+    } else {
+      return xaHostExportFilter(tail(names), utbl, cons(nm, acc));
+    }
+  }
+}
+
+/**
+ * Names a host (`xa_exports_table`, JIT and sandbox calls by name) may resolve: xa-export-names-for without the
+ * unique-parameter functions of imported modules.
+ */
+function xaHostExportNamesFor(mod) {
+  return xaHostExportFilter(xaExportNamesFor(mod), xaCmodUtbl(mod), null);
+}
+
 /** Reject any JIT/sandbox host-callable exported function that declares a unique (`!`) parameter. */
 function xaJitExportUniqLoop(names, utbl) {
   if ((names === null)) {
@@ -1508,10 +1544,11 @@ function xaJitExportUniqLoop(names, utbl) {
  * JIT / sandbox units are entered by NAME (xa-jit-call, xa-jit-sandbox*), which bypasses the first-class-use
  * check of the uniqueness checker. Entry functions receive host-owned (shared) arguments, so FBIP in-place
  * updates on a "!" entry parameter would write into host objects. The resolvable names are exactly
- * xa-export-names-for (the (export ...) set, else every non-def- function), so reject unique params there.
+ * xa-host-export-names-for (the (export ...) set, else every non-def- function, minus imported-module functions with
+ * unique params, which the host cannot resolve), so reject unique params on the remaining names.
  */
 function xaCheckJitExportUniq(mod) {
-  const _ok = xaJitExportUniqLoop(xaExportNamesFor(mod), xaCmodUtbl(mod));
+  const _ok = xaJitExportUniqLoop(xaHostExportNamesFor(mod), xaCmodUtbl(mod));
   return mod;
 }
 
@@ -1763,7 +1800,7 @@ function xaBuildUserDataOpts(mod, poolP, btblP) {
   );
   const d9 = xaEmitDataFnclos(xaCmodXcmfunord(mod), mod, d8b);
   const d10 = xaAsm(d9, label("xa_exports_table"));
-  const d11 = xaEmitDataExportsBody(xaExportNamesFor(mod), mod, d10);
+  const d11 = xaEmitDataExportsBody(xaHostExportNamesFor(mod), mod, d10);
   const d12 = (al_truthy(btblP) ? xaEmitDataBtbl(mod, d11) : d11);
   const __th_1 = d12;
   const __th_2 = xaEmitExportsTermOnto(__th_1);

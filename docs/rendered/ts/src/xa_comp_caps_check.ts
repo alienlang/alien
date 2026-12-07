@@ -944,7 +944,7 @@ export function xaUqRoUpdIdx(hn: unknown, argc: unknown): unknown {
     (al_equal(argc, 10n) && al_equal(hn, "f32-vec-rng-select")) ||
     (al_equal(argc, 10n) && al_equal(hn, "f32-beam-step")) ||
     (al_equal(argc, 10n) && al_equal(hn, "f32-beam-search")) ||
-    (al_equal(argc, 4n) && al_equal(hn, "i64-vec-ntt")))) {
+    (al_equal(argc, 4n) && al_truthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul"))))) {
     return 0n;
   } else {
     return -1n;

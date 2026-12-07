@@ -1058,6 +1058,27 @@
          (tgx (xa-tgx-marked mod)))
     (if (null tgx) names (xa-tgx-drop-names names (xa-tgx-union tgx nil) nil))))
 
+;; True when exported function `nm` declares a unique (`!`) parameter in the module's uniqueness table `utbl`.
+(def xa-export-uniq-p (nm utbl)
+  (let ((uhit (xa-uq-utbl-get nm utbl)))
+    (and (not (null uhit)) (not (null (cdr uhit))) (xa-uq-any-nonnull-p (car (cdr uhit))))))
+
+;; Drop imported-module functions (qualified `mod/name`) that take unique parameters: they are library kit
+;; internals (for example `exp.crypto_mlkem_ntt/ntt-at`) that other modules call, never host entry points, so the
+;; host-resolvable export table leaves them out instead of rejecting the whole program.
+(def xa-host-export-filter (names utbl acc)
+  (if (null names)
+    (reverse acc)
+    (let ((nm (car names)))
+      (if (and (>= (xa-mod-last-slash nm 0 -1) 0) (xa-export-uniq-p nm utbl))
+        (xa-host-export-filter (cdr names) utbl acc)
+        (xa-host-export-filter (cdr names) utbl (cons nm acc))))))
+
+;; Names a host (`xa_exports_table`, JIT and sandbox calls by name) may resolve: xa-export-names-for without the
+;; unique-parameter functions of imported modules.
+(def xa-host-export-names-for (mod)
+  (xa-host-export-filter (xa-export-names-for mod) (xa-cmod-utbl mod) nil))
+
 ;; Reject any JIT/sandbox host-callable exported function that declares a unique (`!`) parameter.
 (def xa-jit-export-uniq-loop (names utbl)
   (if (null names)
@@ -1072,9 +1093,10 @@
 ;; JIT / sandbox units are entered by NAME (xa-jit-call, xa-jit-sandbox*), which bypasses the first-class-use
 ;; check of the uniqueness checker. Entry functions receive host-owned (shared) arguments, so FBIP in-place
 ;; updates on a "!" entry parameter would write into host objects. The resolvable names are exactly
-;; xa-export-names-for (the (export ...) set, else every non-def- function), so reject unique params there.
+;; xa-host-export-names-for (the (export ...) set, else every non-def- function, minus imported-module functions with
+;; unique params, which the host cannot resolve), so reject unique params on the remaining names.
 (def xa-check-jit-export-uniq (mod)
-  (let ((_ok (xa-jit-export-uniq-loop (xa-export-names-for mod) (xa-cmod-utbl mod)))) mod))
+  (let ((_ok (xa-jit-export-uniq-loop (xa-host-export-names-for mod) (xa-cmod-utbl mod)))) mod))
 
 ;; Emit `(name-ptr, closure-ptr, arity)` triples for `xa_exports_table` without a trailing terminator.
 (def xa-emit-data-exports-body (names mod acc)
@@ -1262,7 +1284,7 @@
                 d8))
          (d9 (xa-emit-data-fnclos (xa-cmod-xcmfunord mod) mod d8b))
          (d10 (xa-asm d9 (label "xa_exports_table")))
-         (d11 (xa-emit-data-exports-body (xa-export-names-for mod) mod d10))
+         (d11 (xa-emit-data-exports-body (xa-host-export-names-for mod) mod d10))
          (d12 (if btbl-p (xa-emit-data-btbl mod d11) d11)))
     (->> d12 xa-emit-exports-term-onto (xa-emit-data-prof-table mod) reverse)))
 
