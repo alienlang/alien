@@ -5,9 +5,11 @@ const ALIEN_KW = new Set([
   "def", "def-", "struct", "data", "let", "let*", "if", "cond", "case", "match",
   "lambda", "progn", "and", "or", "not", "caps", "config", "route", "html-route",
   "model", "training", "features", "import", "module", "export", "t", "nil",
-  "query", "tables", "render-sql", "render-ddl", "explain", "insert", "update", "delete",
+  "query", "with", "union", "union-all", "intersect", "except",
+  "tables", "render-sql", "render-ddl", "explain", "insert", "update", "delete",
   "inner", "left", "semi", "anti", "asc", "desc", "as", "col",
   "count", "count-distinct", "sum", "avg", "min", "max",
+  "row-number", "rank", "dense-rank", "lag", "lead",
   "like", "ilike", "not-like", "not-ilike", "between", "in", "not-in",
   "is-null", "is-not-null", "true", "false", "null",
 ]);
@@ -83,10 +85,10 @@ export function highlightInto(doc, codeEl, text, lang = "aln") {
   codeEl.replaceChildren(frag);
 }
 
-/** Analytical Wave 7 AlienQL (AQL) Warehouse presets (all pass pre-execution AQL + DwPlan guards). */
+/** Analytical Wave 8 AlienQL (AQL) Warehouse presets (all pass pre-execution AQL + DwPlan guards). */
 export const WAREHOUSE_PRESETS = {
   funnel: [
-    ";; AlienDW Wave 7 AlienQL (AQL): World Conversion Funnel (vectorized ALNDW1 scan + HashAgg)",
+    ";; AlienDW Wave 8 AlienQL (AQL): World Conversion Funnel (vectorized ALNDW1 scan + HashAgg)",
     "(query :from engagement_events",
     "       :group (creator_world)",
     "       :select ((as (count *) exposures)",
@@ -96,15 +98,29 @@ export const WAREHOUSE_PRESETS = {
     "       :order ((desc exposures))",
     "       :limit 6)",
   ].join("\n"),
+  cte_window: [
+    ";; AlienDW Wave 8 AlienQL (AQL): CTE + :having + Window RANK() + Export-Only SQL",
+    "(with ((world_stats",
+    "        (query :from engagement_events",
+    "               :group (creator_world)",
+    "               :having (> exposures 100)",
+    "               :select ((as (count *) exposures)",
+    "                        (as (sum engaged) engaged_cnt)",
+    "                        (as (sum future_viral) viral_24h)))))",
+    "  (query :from world_stats",
+    "         :select (creator_world exposures engaged_cnt viral_24h)",
+    "         :window ((as (rank :order ((desc engaged_cnt))) eng_rank))",
+    "         :order ((asc eng_rank))))",
+  ].join("\n"),
   events: [
-    ";; AlienDW Wave 7 AlienQL (AQL): Latest Engagement Exposures + Live OLTP Deltas",
+    ";; AlienDW Wave 8 AlienQL (AQL): Latest Engagement Exposures + Live OLTP Deltas",
     "(query :from engagement_events",
     "       :select (event_id user_id post_id creator_world event_type engaged saved ts_sec)",
     "       :order ((desc ts_sec))",
     "       :limit 25)",
   ].join("\n"),
   devices: [
-    ";; AlienDW Wave 7 AlienQL (AQL): Account Activity by Device & Event Type",
+    ";; AlienDW Wave 8 AlienQL (AQL): Account Activity by Device & Event Type",
     "(query :from account_events",
     "       :group (device event_type)",
     "       :select ((as (count *) events)",
@@ -113,7 +129,7 @@ export const WAREHOUSE_PRESETS = {
     "       :limit 16)",
   ].join("\n"),
   top_users: [
-    ";; AlienDW Wave 7 AlienQL (AQL): Star-Schema Equi-Join (engagement_events JOIN users_dim)",
+    ";; AlienDW Wave 8 AlienQL (AQL): Star-Schema Equi-Join (engagement_events JOIN users_dim)",
     "(query :from engagement_events",
     "       :join ((inner users_dim :on (= engagement_events.user_id users_dim.user_id)))",
     "       :group (handle home_world)",
