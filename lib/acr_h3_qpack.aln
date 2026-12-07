@@ -483,7 +483,7 @@
   ;; 5. Field Section Encoding & Decoding (Static Fast Path + Dynamic RFC 9204)
   ;; ==========================================================================
 
-  ;; Fast-path static QPACK encoding for common HTTP/3 headers (zero vector allocation).
+  ;; Fast-path static QPACK encoding for common HTTP/3 headers (zero static-table linear scan).
   (def- enc-field-fast ((name str) (value str)) -> str
     (cond
       ((and (equal name ":method") (equal value "GET")) (bytes-byte 209))
@@ -495,6 +495,15 @@
       ((and (equal name ":authority") (fx> (len value) 0)) (cat (bytes-byte 80) (qpack-encode-str 0 7 value nil nil)))
       ((equal name "content-length")
        (if (equal value "0") (bytes-byte 196) (cat (bytes-byte 84) (qpack-encode-str 0 7 value nil nil))))
+      ((and (equal name "x-content-type-options") (equal value "nosniff")) (bytes-byte 253))
+      ((equal name "content-type")
+       (cond
+         ((equal value "application/json") (bytes-byte 238))
+         ((equal value "text/html; charset=utf-8") (bytes-byte 244))
+         ((equal value "text/plain") (bytes-byte 245))
+         ((or (equal value "application/json; charset=utf-8") (equal value "text/plain; charset=utf-8"))
+          (cat (bytes-byte 95) (bytes-byte 29) (qpack-encode-str 0 7 value nil nil)))
+         (t "")))
       (t "")))
 
   ;; Encode one field line using only the static table and raw literals.

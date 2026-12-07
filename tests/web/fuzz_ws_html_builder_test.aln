@@ -137,6 +137,35 @@
       (check (match (sse/sse-comment-bytes bad) ((res/Err _) t) (_ nil)) "comment UTF-8")
       (sse-utf8-cases (cdr bad-sequences) (fx+ offset 1)))))
 
+;; Build n copies of chunk into sb (used to construct 2 MB / 40k-line SSE payloads).
+(def- repeat-chunk ((n i64) (chunk str) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-chunk (fx- n 1) chunk (strbuf-push-str! sb chunk))))
+
+;; Verify CR/LF/CRLF splitting parity and O(N) runtime on 2 MB / 40,000-line LF-only and CR-only SSE payloads.
+(def- sse-linear-eol-case () -> bool !io
+  (let* ((mixed (must (sse/sse-event-bytes "" "a\rb\nc\r\nd\r\r\n\n" "")))
+         (cr1 (must (sse/sse-event-bytes "" "\r" "")))
+         (crlf1 (must (sse/sse-event-bytes "" "\r\n" "")))
+         (lf-line "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
+         (cr-line "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r")
+         (lf-2m (repeat-chunk 40000 lf-line (strbuf-new 2000000)))
+         (cr-2m (repeat-chunk 40000 cr-line (strbuf-new 2000000)))
+         (t0 (sys-time-ns))
+         (lf-out (must (sse/sse-event-bytes "" lf-2m "")))
+         (t1 (sys-time-ns))
+         (cr-out (must (sse/sse-event-bytes "" cr-2m "")))
+         (t2 (sys-time-ns))
+         (lf-ms (fx/ (fx- t1 t0) 1000000))
+         (cr-ms (fx/ (fx- t2 t1) 1000000)))
+    (and (check (equal mixed "data: a\ndata: b\ndata: c\ndata: d\ndata: \ndata: \ndata: \n\n") "SSE mixed CR/LF/CRLF")
+         (check (equal cr1 "data: \ndata: \n\n") "SSE single CR")
+         (check (equal crlf1 "data: \ndata: \n\n") "SSE single CRLF")
+         (check (fx= (len lf-out) 2240008) "SSE 2MB LF-only exact length")
+         (check (fx= (len cr-out) 2240008) "SSE 2MB CR-only exact length")
+         (check (equal lf-out cr-out) "SSE 2MB LF and CR framing identical")
+         (check (fx< lf-ms 250) (cat "SSE 2MB LF-only linear time (ms=" (str lf-ms) ")"))
+         (check (fx< cr-ms 250) (cat "SSE 2MB CR-only linear time (ms=" (str cr-ms) ")")))))
+
 ;; Pin empty fields, a trailing data newline, and both sides of the retry bound.
 (def- sse-boundary-cases () -> bool
   (and (check (equal (must (sse/sse-event-bytes "" "" "")) "data: \n\n") "empty event")
@@ -367,6 +396,7 @@
   (utf8-cases)
   (sse-cases 512 71)
   (sse-boundary-cases)
+  (sse-linear-eol-case)
   (html-cases 1024 131)
   (html-policy-cases (list "javascript:" "data:" "//example.test" "/a\\b" (cat "/a" (bytes-byte 127))))
   (depth-case 126 'textarea)
