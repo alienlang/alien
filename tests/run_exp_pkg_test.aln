@@ -247,7 +247,7 @@
 ;;;   tsa     Exact ARIMA, GJR-GARCH, VAR and diagnostic oracles; four-mode SHA-256 and 51,200 edge trials.
 ;;;   nfilt   Nonlinear Gaussian, particle and interacting multiple-model filters.
 ;;;   ssm     Gaussian filter, smoother, diffuse, forecast and fit oracles with 51,200 bounded edge trials per heap size,
-;;;           plus R77 diffuse-rank and noiseless-residue regressions in every mode and on AArch64.
+;;;           plus R77/R79 diffuse-rank, noiseless-residue and residue-settling regressions in every mode and on AArch64.
 
 ;;;   xlsx  exp.xlsx, exp.xlsx_write and exp.xlsx_formula pure OOXML .xlsx reader/writer and formula DAG evaluator:
 ;;;         zero-caps strict compile checks, pure unit/round-trip/formula suite (tests/exp_xlsx_test.aln, --strict-types
