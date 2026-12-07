@@ -1,10 +1,16 @@
-% [Alien pure view (erlang) | 35 fns, 1 structs | 2 effectful]
+% [Alien pure view (erlang) | 41 fns, 3 structs | 3 effectful]
 -module(alien_mod).
--export([ord_i64_cmp/2, show_i64_show/1, ord_str_cmp/2, show_str_show/1, ord_score_cmp/2, cmp/2, show_score_show/1, show/1, merge_sort/1, clamp/3, map_sorted/2, render/1, convert_i64_str/1, convert_score_str/1, seq_head_list/1, seq_len_list/1, seq_head_str/1, seq_len_str/1, first_or/3, with_tag/2, main/0]).
+-export([ord_i64_cmp/2, show_i64_show/1, ord_str_cmp/2, show_str_show/1, ord_score_cmp/2, cmp/2, show_score_show/1, show/1, merge_sort/1, clamp/3, map_sorted/2, render/1, convert_i64_str/1, convert_score_str/1, seq_head_list/1, seq_len_list/1, seq_head_str/1, seq_len_str/1, first_or/3, with_tag/2, store_memstore_store_get/2, store_layered_s_store_get/2, store_get/2, fetch_or/3, main/0]).
 -export_type([scorerec/0]).
 
 %% Named record ordered by points first and tag second, showing traits over a user struct type.
 -record(score, {tag, pts}).
+
+%% Pure in-memory store.
+-record(memstore, {m}).
+
+%% Overlay store: a pure top map consulted before a base store of any type and any effects.
+-record(layered, {top, base}).
 
 %% Total order over one type: cmp returns a negative, zero, or positive i64 like strcmp.
 % Alien trait Ord: statically monomorphized, zero runtime dispatch.
@@ -26,6 +32,12 @@
 % type Elem
 % -callback seq_head(C) -> Elem | nil.
 % -callback seq_len(C) -> integer().
+
+%% Key-value source whose lookups perform effect !e: each impl binds !e, to !pure for an in-memory map or
+%% to a capability for an effectful source (the !fs-ro FileStore of examples/traits_fs_demo.aln).
+% Alien trait Store: statically monomorphized, zero runtime dispatch.
+% Effects: !e
+% -callback store_get(S, string()) -> string() | nil.
 
 make_score(Tag, Pts) -> #score{tag = Tag, pts = Pts}.
 score_p(X) -> is_record(X, score).
@@ -121,6 +133,13 @@ show(X) when is_list(X) ->
     show_str_show(X);
 show(X) ->
     show_score_show(X).
+
+al_dyn_show_show({dyn, show_i64, Recv}) ->
+    show_i64_show(Recv);
+al_dyn_show_show({dyn, show_str, Recv}) ->
+    show_str_show(Recv);
+al_dyn_show_show({dyn, show_score, Recv}) ->
+    show_score_show(Recv).
 
 %% Reverses one element list onto acc in a single tail-recursive pass, the loop every worker shares.
 % local
@@ -342,7 +361,105 @@ first_or(_XarW0, Xs, D) ->
 with_tag(Rec, Tag) ->
     al_put(Rec, ':tag', Tag).
 
-%% One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 demos.
+make_memstore(M) -> #memstore{m = M}.
+memstore_p(X) -> is_record(X, memstore).
+memstore_m(#memstore{m = Val}) -> Val.
+memstore_with_m(Rec, Val) -> Rec#memstore{m = Val}.
+
+make_layered(Top, Base) -> #layered{top = Top, base = Base}.
+layered_p(X) -> is_record(X, layered).
+layered_top(#layered{top = Val}) -> Val.
+layered_with_top(Rec, Val) -> Rec#layered{top = Val}.
+layered_base(#layered{base = Val}) -> Val.
+layered_with_base(Rec, Val) -> Rec#layered{base = Val}.
+
+% Alien impl (Store memstore)
+% -spec store_memstore_store_get(memstore(), string()) -> string() | nil.
+store_memstore_store_get(X, K) ->
+    maps:get(K, memstore_m(X), nil).
+
+% Alien impl (Store layered-s)
+% requires: S: Store
+% -spec store_layered_s_store_get(layered(S), string()) -> string() | nil.
+store_layered_s_store_get(X, K) ->
+    H = maps:get(K, layered_top(X), nil),
+    case al_truthy(H) of
+        true -> H;
+        false -> store_get(layered_base(X), K)
+    end.
+
+% Alien resolves trait method store-get statically; this view dispatches on the implementing argument.
+store_get(X, K) when is_tuple(X), tuple_size(X) >= 1, element(1, X) =:= memstore ->
+    store_memstore_store_get(X, K);
+store_get(X, K) ->
+    store_layered_s_store_get(X, K).
+
+al_dyn_store_store_get({dyn, store_memstore, Recv}, K) ->
+    store_memstore_store_get(Recv, K);
+al_dyn_store_store_get({dyn, store_layered_s, Recv}, K) ->
+    store_layered_s_store_get(Recv, K).
+
+%% Effect-polymorphic lookup with a default: each specialization takes its store's effects, so the pure
+%% instances below run under --caps none and an effectful store requires its capability at the caller.
+% !caps: !e
+% requires: A: Store
+% -spec fetch_or(A, string(), string()) -> string().
+fetch_or(St, K, D) ->
+    V = store_get(St, K),
+    case al_truthy(V) of
+        true -> V;
+        false -> D
+    end.
+
+%% Joins a heterogeneous list of (dyn Show) trait objects, each dispatched through its own pack's vtable.
+% local
+% -spec show_dyns(list({dyn, atom(), any()}), string()) -> string().
+show_dyns(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false ->
+            show_dyns(
+                al_cdr(Xs),
+                begin
+                    S = al_dyn_show_show(al_car(Xs)),
+                    case (Acc =:= "") of
+                        true -> S;
+                        false -> (Acc ++ "," ++ S)
+                    end
+                end
+            )
+    end.
+
+%% First store in a (dyn Store) chain holding k, or d; one loop serves packs of different concrete types.
+% local
+% -spec dyn_fetch(list({dyn, atom(), any()}), string(), string()) -> string().
+dyn_fetch(Xs, K, D) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> D;
+        false ->
+            V = al_dyn_store_store_get(al_car(Xs), K),
+            case al_truthy(V) of
+                true -> V;
+                false -> dyn_fetch(al_cdr(Xs), K, D)
+            end
+    end.
+
+%% The Wave-T18B rows: effect-polymorphic lookups on a pure and a layered store, then the same Show and
+%% Store traits used as runtime trait objects over heterogeneous element types.
+% local
+% -spec t18b_rows() -> list(string()).
+t18b_rows() ->
+    Mem = make_memstore(#{"lang" => "alien", "ed" => "mem"}),
+    Layered = make_layered(#{"ed" => "top"}, Mem),
+    Shows = [{dyn, show_i64, 42}, {dyn, show_str, "fig"}, {dyn, show_score, make_score("mu", 30)}],
+    Chain = [{dyn, store_layered_s, Layered}, {dyn, store_memstore, Mem}],
+    [
+        ("fetch=" ++ fetch_or(Mem, "lang", "?") ++ "/" ++ fetch_or(Layered, "ed", "?") ++ "/" ++ fetch_or(Layered, "zz", "-")),
+        ("dyn=" ++ show_dyns(Shows, "")),
+        ("chain=" ++ dyn_fetch(Chain, "ed", "-") ++ "/" ++ dyn_fetch(Chain, "lang", "-") ++ "/" ++ dyn_fetch(Chain, "zz", "-"))
+    ].
+
+%% One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 and Wave-T18B demos.
 % -spec main() -> list(string()).
 main() ->
     ClampedI64 = [clamp(42, 0, 10), clamp(-7, 0, 10), clamp(5, 0, 10)],
@@ -358,19 +475,19 @@ main() ->
         make_score("none", 0)
     ),
     LeadByte = first_or(#{seq_head => fun seq_head_str/1, seq_len => fun seq_len_str/1}, "Alien", 0),
-    [
-        render(merge_sort(nums())),
-        render(merge_sort(fruits())),
-        render(merge_sort(roster())),
-        render(ClampedI64),
-        render(ClampedStr),
-        render(ClampedScore),
-        render(map_sorted(fun double_pts/1, roster())),
-        (ConvN ++ "/" ++ ConvS),
-        format_rec(Rec1),
-        (show(Lead) ++ "/" ++ al_str(seq_len_list(roster()))),
-        ("b0=" ++ al_str(LeadByte) ++ "/len=" ++ al_str(seq_len_str("Alien")))
-    ].
+    ([
+    render(merge_sort(nums())),
+    render(merge_sort(fruits())),
+    render(merge_sort(roster())),
+    render(ClampedI64),
+    render(ClampedStr),
+    render(ClampedScore),
+    render(map_sorted(fun double_pts/1, roster())),
+    (ConvN ++ "/" ++ ConvS),
+    format_rec(Rec1),
+    (show(Lead) ++ "/" ++ al_str(seq_len_list(roster()))),
+    ("b0=" ++ al_str(LeadByte) ++ "/len=" ++ al_str(seq_len_str("Alien")))
+] ++ t18b_rows()).
 
 %% Alien semantics helpers
 
