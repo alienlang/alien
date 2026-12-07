@@ -422,6 +422,41 @@ If a process pauses or drops the in-memory `stream-publish` call after committin
 
 ---
 
+### Verified attachments and transactional mail
+
+- Authenticate the tenant in the controller, then call `exp.mvc.storage/storage-upload-webreq!`
+  with the policy and the name of the multipart file field. The default buffered cap is 1 MiB;
+  the largest buffered policy is 4 MiB. The controller-side check does not replace transport
+  admission limits. The standalone `storage-stream-upload-fd!` accepts a fixed-length cleartext
+  H1 handoff, including bytes already read with the head. The caller must authenticate before
+  handing off the socket, check bearer credentials or a pre-body CSRF token, reject transfer
+  encoding, and keep the connection registered for drain. The handoff is bounded, not
+  constant-memory. Its 16 slots and 256 MiB of declared bytes are shared per backend.
+  The backend reclaims reservations and blob leases when their owning actor exits.
+  The handoff does not install an MVC route or change the server's default limits.
+- Use a `DurableTier2Sync` repository so tenant generation counters are durable before the
+  physical write. Provision one `LocalFsStore` per trusted root/repository. The application
+  must own the root and control its ancestors; untrusted users must not be able to modify the tree.
+  Supply a path through real directories, not symlinks.
+  Stop/drain one backend instance before replacing it. Keep the repository and blob root in
+  the same recovery domain: do not roll back the generation counter against newer blob files.
+  Use `storage-download!` rather than serving the root statically. Magic bytes are screening,
+  not proof against polyglots. Prefer an isolated cookieless origin for active formats.
+  Run `storage-local-sweep-orphans!` under the same backend instance as uploads and reads.
+  It walks in pages and checks at most 64 keys per Writer request. To bound work per maintenance
+  tick, call `storage-local-sweep-page!` with an entry limit (1 to 1024) and pass its returned
+  cursor to the next call. A nil cursor starts a new pass or, when returned, marks its end.
+- Build a validated message and `MailJobPayload` with `exp.mvc.mail_core`, using one stable,
+  nonempty idempotency key per logical delivery. Include the result of
+  `exp.mvc.mail/mail-enqueue-outbox-op` in the same `repo-write-batch` as the domain change.
+  Use `mail-start-outbox` for the dedicated mail queue. It returns `Err` for invalid transport
+  settings before starting any workers. Use implicit TLS in production; STARTTLS is not available.
+  Provider acceptance and job completion cannot be atomic, so delivery is **at least once**.
+  HTTP providers receive the idempotency key; SMTP does not promise deduplication.
+- `mail-preview-page` is a development-only escaped-source view, not a redaction mechanism or
+  endpoint. Mount it only behind the hardened dev inspector gate and use fixture messages,
+  not real reset links, credentials, or other sensitive mail. No mailbox route is mounted by default.
+
 ## 9. Universal AlienMVC: AlienTouch, Web PWA, Native Desktop & AlienOS
 
 AlienMVC is a **compile-time universal application framework**: define your pure models (`defschema` / `TableSchema`), `Changeset` validators, strong parameters, canonical routes, capability-explicit effects, and authoritative sync deltas **once** (`--caps none --strict-types`).
