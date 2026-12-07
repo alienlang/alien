@@ -4097,7 +4097,7 @@ export function xaAirLRccParamFix(defs: unknown, pm: unknown, rset: unknown, fpa
 
 /**
  * Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
- * xa-air-l-rcc-let-fpar finds.
+ * xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
  */
 export function xaAirLRccFpars(defs: unknown, pm: unknown, fnSigs: unknown, acc: unknown): unknown {
   if ((defs === null)) {
@@ -4111,7 +4111,7 @@ export function xaAirLRccFpars(defs: unknown, pm: unknown, fnSigs: unknown, acc:
         ? acc
         : xaSbPut(
           nm,
-          xaAirLRccLetFpar(nth(4n, d), xaAirLRccFpar(nth(9n, d), ptys, new Map()), fnSigs, 4n),
+          xaAirLRccLetFpar(nth(4n, d), xaAirLRccFpar(nth(9n, d), ptys, new Map()), fnSigs, 32n),
           acc
         )
     ));
@@ -4121,8 +4121,8 @@ export function xaAirLRccFpars(defs: unknown, pm: unknown, fnSigs: unknown, acc:
 /**
  * `fpar` plus the `let` / `let*` names of `body` every binding of which is statically an f64 (an f64 builtin result, a
  * name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
- * such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals; a name bound anywhere to
- * something else stays out. Only profitability depends on it (H->L lowering boxes whenever a use needs the box).
+ * such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
+ * a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
  */
 export function xaAirLRccLetFpar(body: unknown, fpar: unknown, fnSigs: unknown, iters: bigint): unknown {
   const r = xaAirLRccLetScan([body], fpar, fnSigs, new Map(), new Map());

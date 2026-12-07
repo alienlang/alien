@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 175 fns, 0 structs | 16 effectful]
+// [Alien pure view (js) | 177 fns, 0 structs | 16 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1266,8 +1266,11 @@ function xaAirM4bInlineCalleeBlocks(blocks, i, n, vt, kinds, sigs, nrets, rets, 
   }
 }
 
-/** Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks. */
-function xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, acc) {
+/**
+ * Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks. A callee
+ * must also pass xa-air-m4b-inline-capfree-p (`fmap` maps names to functions), so a clone never moves a capability.
+ */
+function xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, fmap, acc) {
   if ((fns === null)) {
     return acc;
   } else {
@@ -1286,11 +1289,39 @@ function xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, acc) {
         (nb <= 16n) &&
         (xaAirFnCaps(fn) === 0n) &&
         (!al_truthy(xaAirOptHInlineFnForbiddenAttrP(fn))) &&
-        al_truthy(xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn))))
+        al_truthy(xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn))) &&
+        al_truthy(xaAirM4bInlineCapfreeP(fn, fmap)))
         ? xaAirM4bInlineCalleeBlocks(blocks, 0n, nb, xaAirFnValtbl(fn), kinds, sigs, nrets, rets, 0n, null)
         : null
     );
-    return xaAirM4bInlineAirCandidates(tail(fns), plan, sigs, kinds, (al_truthy(new_) ? mapPut(acc, name, xaAirOptRebuildFn(fn, xaAirListToVec(new_))) : acc));
+    return xaAirM4bInlineAirCandidates(tail(fns), plan, sigs, kinds, fmap, (al_truthy(new_) ? mapPut(acc, name, xaAirOptRebuildFn(fn, xaAirListToVec(new_))) : acc));
+  }
+}
+
+/**
+ * True when `fn` is pure under an empty capability grant: the AIR verifier's capability walk (xa-air-v-caps-eff-blks,
+ * zero caps, unprivileged) finds no `(cap ...)` / `(caps ...)` attribute, privileged op, unproven-pure dynamic call or
+ * call of a function holding a capability (`fmap` maps names to functions). Inlining such a body into any caller,
+ * under any `--caps` grant, adds no capability use to it.
+ */
+// local
+function xaAirM4bInlineCapfreeP(fn, fmap) {
+  const bs = xaAirFnBlocks(fn);
+  return al_bool((tail(xaAirVCapsEffBlks(bs, 0n, al_len(bs), null, 0n, fmap, xaAirFnName(fn), 0n, null)) === null));
+}
+
+/**
+ * The inline plan `acc` with the raw worker of each dual-entry function among `names` (the xa-air-l-dual-target of its
+ * signature in `sigs`) given its wrapper's plan entry: every direct call of the function enters the worker, so the
+ * inliner takes the worker there, and a call site it skips still passes `f64` arguments unboxed.
+ */
+// local
+function xaAirM4bInlinePlanDuals(names, sigs, acc) {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const w = xaAirLDualTarget(xaSbGetVal(head(names), sigs));
+    return xaAirM4bInlinePlanDuals(tail(names), sigs, (stringp(w) ? mapPut(acc, w, (acc.get(head(names)) ?? null)) : acc));
   }
 }
 
@@ -3626,19 +3657,21 @@ function xaAirM4bInlinePhases(cmod, fns, ct, plan, kinds) {
 
 /**
  * Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
- * (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
+ * (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen). The plan
+ * gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
  */
-function xaAirM4bO2InlineSinglePass(cmod, plan, chk) {
+function xaAirM4bO2InlineSinglePass(cmod, plan0, chk) {
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod), 0n);
   const sr = xaAirLScanCmod(cmod, topFn, null);
   const sigs = (al_truthy(xaAirErrP(sr)) ? (() => { throw new Error(tail(sr)); })() : nth(0n, tail(sr)));
+  const plan = xaAirM4bInlinePlanDuals(mapKeys(plan0), sigs, plan0);
   const defs = nth(1n, tail(sr));
   const pureClo = xaAirLCmodPureCloP(cmod, true);
   const hd = xaAirM4bLowerDefsPar(defs, sigs, topFn, pureClo);
   const fns = head(hd);
   const data = tail(hd);
   const kinds = xaAirOptHInlineBuildDataKinds(data, new Map());
-  const ct = xaAirM4bInlineFinalCands(xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, new Map()), plan);
+  const ct = xaAirM4bInlineFinalCands(xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, xaAirLBuildFnMap(fns, new Map()), new Map()), plan);
   const picked = (
     (al_len(head(ct)) === 0n)
       ? cons(cmod, xaAirOptHInlineM4bFns(fns, kinds))
@@ -3666,14 +3699,18 @@ function xaCompileAirM4bCmodElf(cmod, prof) {
 
 /**
  * `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
- * the parallel codegen wave, or before codegen on the sequential paths.
+ * the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
+ * frontend has already checked the whole program against its grant, and every inlinee is capability-free
+ * (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
  */
 /** @caps (!jit !try) */
 function xaCompileAirM4bCmodElfChk(cmod, prof, chk) {
-  const verifyP = al_or(xaCmodSandboxP(cmod), () => al_bool((!(xaCmodCaps(cmod) === null))));
   const enabled = (
     al_truthy(xaCmodO2P(cmod))
-      ? (al_bool((!al_truthy(verifyP))) && al_bool((!(al_truthy(xaAirM4bNoInlineP(cmod, prof))))))
+      ? (
+        al_bool((!al_truthy(xaCmodSandboxP(cmod)))) &&
+        al_bool((!(al_truthy(xaAirM4bNoInlineP(cmod, prof)))))
+      )
       : null
   );
   const plan = (al_truthy(enabled) ? xaAirM4bInlinePlan(cmod) : new Map());
@@ -3686,21 +3723,17 @@ function xaCompileAirM4bCmodElfChk(cmod, prof, chk) {
 
 /**
  * Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
- * pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen.
+ * pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen. Only the sandbox
+ * selects the sequential uninlined path; a `--caps` grant changes no code generation.
  */
 /** @caps (!jit !try) */
 function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const sb = xaCmodSandboxP(cmod0);
-  const verifyP = (al_truthy(sb) ? sb : al_bool((!(xaCmodCaps(cmod0) === null))));
   const noInl = xaAirM4bNoInlineP(cmod0, prof);
-  const inlineP = (
-    al_truthy(xaCmodO2P(cmod0))
-      ? (al_bool((noInl === null)) && al_bool((verifyP === null)))
-      : null
-  );
-  const parFusedP = (al_bool((sb === null)) && (al_bool((verifyP === null)) && al_bool((nF0 >= 64n))));
+  const inlineP = (al_truthy(xaCmodO2P(cmod0)) ? (al_bool((noInl === null)) && al_bool((sb === null))) : null);
+  const parFusedP = (al_bool((sb === null)) && al_bool((nF0 >= 64n)));
   if (al_truthy(parFusedP)) {
     const sr = xaAirLScanCmod(cmod0, topFn, null);
     const fnLblMap0 = xaAirAddScanDefLbls(sr, xaAirBuildFnLblMap(cmod0, topFn));

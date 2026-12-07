@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 72 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 68 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -283,20 +283,6 @@ function xaAirLDualCands(defs, locals, exports, fnSigs, cmod, tfn, cands, acc) {
   }
 }
 
-/**
- * The functions the M4b inliner may inline into their callers (xa-air-m4b-inline-plan) when this compile runs it, at
- * -O2 on x86-64 without `--caps`; else an empty map (an AArch64 build names its target, xa-be-a64-cmod-with-tgt).
- */
-function xaAirLDualThin(cmod) {
-  if ((al_truthy(xaCmodO2P(cmod)) &&
-    (xaCmodCaps(cmod) === null) &&
-    al_truthy(xaTgtX64P(xaCmodTargetDesc(cmod))))) {
-    return xaAirM4bInlinePlan(cmod);
-  } else {
-    return new Map();
-  }
-}
-
 /** Map `m` with the entries of `src` named by `ks` added. */
 function xaAirLDualMerge(ks, src, m) {
   if ((ks === null)) {
@@ -372,7 +358,7 @@ function xaAirLDualFinish(defs, sqs, sr, dset, fnSigs, cmod, tfn) {
   const sh = xaAirLDualSharedSet(rel);
   const tr = xaAirLDualTailReach(mapKeys(dset), xaAirLDualTailCallees(rel, fnSigs, new Map()), new Map());
   const eu = xaAirLDualFilter(mapKeys(dset), esc, null, esc);
-  const live = xaAirLDualLive(mapKeys(dset), al_vec_ref(ctx, 12n), xaAirLDualThin(cmod), al_vec_ref(ctx, 2n), dset, xaAirLDualMerge(mapKeys(esc), esc, sh), defs, new Map());
+  const live = xaAirLDualFilter(mapKeys(dset), al_vec_ref(ctx, 12n), true, new Map());
   const outer = xaAirLDualFilter(mapKeys(xaAirLDualFilter(mapKeys(dset), al_vec_ref(ctx, 12n), null, new Map())), esc, null, new Map());
   const fs = xaAirLRccApply(
     defs,
@@ -421,55 +407,6 @@ function xaAirLDualTailReach(ks, tm, seen) {
   } else {
     const cs = xaSbGetVal(head(ks), tm);
     return xaAirLDualTailReach(((cs === null) ? tail(ks) : xaAppendFast(mapKeys(cs), tail(ks))), tm, xaSbPut(head(ks), true, seen));
-  }
-}
-
-/**
- * The candidates among `ks` with a recorded direct call (set `called`), as a set. One the thin inliner takes (`thin`,
- * xa-air-l-dual-thin) is left to it unless its worker would take every `f64` argument raw (each guard proven at every
- * direct call, per `proofs`) and return a raw `f64` (a single `f64` return guard, not in `boxed`, the escaped or
- * possibly shared ones): inlining removes the boxes its worker would keep, and a call costs more than an inlined body.
- */
-function xaAirLDualLive(ks, called, thin, proofs, dset, boxed, defs, acc) {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    const nm = head(ks);
-    return xaAirLDualLive(tail(ks), called, thin, proofs, dset, boxed, defs, (
-      (al_truthy(xaSbHasP(nm, called)) &&
-        ((!(al_truthy(xaSbHasP(nm, thin)))) ||
-          (al_truthy(xaAirLDualProvenP(xaSbGetVal(nm, dset), xaSbGetVal(nm, proofs))) &&
-            (!(al_truthy(xaSbHasP(nm, boxed)))) &&
-            al_truthy(xaAirLDualRetF64P(nm, defs)))))
-        ? xaSbPut(nm, true, acc)
-        : acc
-    ));
-  }
-}
-
-/** True when the definition named `nm` in `defs` has a single `f64` return guard. */
-function xaAirLDualRetF64P(nm, defs) {
-  if ((defs === null)) {
-    return null;
-  } else if (al_equal(nth(0n, head(defs)), nm)) {
-    const rg = nth(7n, head(defs));
-    return (
-      al_equal(nth(2n, head(defs)), 1n) &&
-      (pairp(rg) && (al_bool((tail(rg) === null)) && al_equal(head(rg), "f64")))
-    );
-  } else {
-    return xaAirLDualRetF64P(nm, tail(defs));
-  }
-}
-
-/** True when every `f64` guard of `gs` has a `t` proof in the aligned list `pf`. */
-function xaAirLDualProvenP(gs, pf) {
-  if ((!pairp(gs))) {
-    return true;
-  } else if ((al_equal(head(gs), "f64") && (!(pairp(pf) && al_truthy(head(pf)))))) {
-    return null;
-  } else {
-    return xaAirLDualProvenP(tail(gs), (pairp(pf) ? tail(pf) : null));
   }
 }
 

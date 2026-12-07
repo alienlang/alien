@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 175 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 177 fns, 0 structs | 16 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1226,8 +1226,9 @@ pub fn xa_air_m4b_inline_callee_blocks(blocks: Val, i: Val, n: Val, vt: Val, kin
     }
 }
 
-/// Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks.
-pub fn xa_air_m4b_inline_air_candidates(fns: Val, plan: Val, sigs: Val, kinds: Val, acc: Val) -> Val {
+/// Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks. A callee
+/// must also pass xa-air-m4b-inline-capfree-p (`fmap` maps names to functions), so a clone never moves a capability.
+pub fn xa_air_m4b_inline_air_candidates(fns: Val, plan: Val, sigs: Val, kinds: Val, fmap: Val, acc: Val) -> Val {
     if fns.is_none() {
         acc
     } else {
@@ -1245,16 +1246,40 @@ pub fn xa_air_m4b_inline_air_candidates(fns: Val, plan: Val, sigs: Val, kinds: V
                 (nb <= 16) &&
                 (xa_air_fn_caps(fn_) == 0) &&
                 (!al_truthy(&(xa_air_opt_h_inline_fn_forbidden_attr_p(fn_)))) &&
-                al_truthy(&(xa_air_opt_h_inline_acyclic_p(blocks, xa_air_fn_blkidx(fn_))))) {
+                al_truthy(&(xa_air_opt_h_inline_acyclic_p(blocks, xa_air_fn_blkidx(fn_)))) &&
+                al_truthy(&(xa_air_m4b_inline_capfree_p(fn_, fmap)))) {
             xa_air_m4b_inline_callee_blocks(blocks, 0, nb, xa_air_fn_valtbl(fn_), kinds, sigs, nrets, rets, 0, None)
         } else {
             None
         };
-        xa_air_m4b_inline_air_candidates(tail(fns), plan, sigs, kinds, if al_truthy(&(new)) {
+        xa_air_m4b_inline_air_candidates(tail(fns), plan, sigs, kinds, fmap, if al_truthy(&(new)) {
             map_put(acc, name, xa_air_opt_rebuild_fn(fn_, xa_air_list_to_vec(new)))
         } else {
             acc
         })
+    }
+}
+
+/// True when `fn` is pure under an empty capability grant: the AIR verifier's capability walk (xa-air-v-caps-eff-blks,
+/// zero caps, unprivileged) finds no `(cap ...)` / `(caps ...)` attribute, privileged op, unproven-pure dynamic call or
+/// call of a function holding a capability (`fmap` maps names to functions). Inlining such a body into any caller,
+/// under any `--caps` grant, adds no capability use to it.
+// local
+fn xa_air_m4b_inline_capfree_p(fn_: Val, fmap: Val) -> Val {
+    let bs = xa_air_fn_blocks(fn_);
+    (tail(xa_air_v_caps_eff_blks(bs, 0, bs.len(), None, 0, fmap, xa_air_fn_name(fn_), 0, None))).is_none()
+}
+
+/// The inline plan `acc` with the raw worker of each dual-entry function among `names` (the xa-air-l-dual-target of its
+/// signature in `sigs`) given its wrapper's plan entry: every direct call of the function enters the worker, so the
+/// inliner takes the worker there, and a call site it skips still passes `f64` arguments unboxed.
+// local
+fn xa_air_m4b_inline_plan_duals(names: Val, sigs: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let w = xa_air_l_dual_target(xa_sb_get_val(head(names), sigs));
+        xa_air_m4b_inline_plan_duals(tail(names), sigs, (if stringp(w) { map_put(acc, w, acc.get(head(names))) } else { acc }))
     }
 }
 
@@ -3633,18 +3658,20 @@ fn xa_air_m4b_inline_phases(cmod: Val, fns: Val, ct: Val, plan: Val, kinds: Val)
 }
 
 /// Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
-/// (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
-pub fn xa_air_m4b_o2_inline_single_pass(cmod: Val, plan: Val, chk: Val) -> Val {
+/// (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen). The plan
+/// gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+pub fn xa_air_m4b_o2_inline_single_pass(cmod: Val, plan0: Val, chk: Val) -> Val {
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0);
     let sr = xa_air_l_scan_cmod(cmod, top_fn, None);
     let sigs = (if al_truthy(&(xa_air_err_p(sr))) { panic!("{}", tail(sr)) } else { nth(0, tail(sr)) });
+    let plan = xa_air_m4b_inline_plan_duals(map_keys(plan0), sigs, plan0);
     let defs = nth(1, tail(sr));
     let pure_clo = xa_air_l_cmod_pure_clo_p(cmod, true);
     let hd = xa_air_m4b_lower_defs_par(defs, sigs, top_fn, pure_clo);
     let fns = head(hd);
     let data = tail(hd);
     let kinds = xa_air_opt_h_inline_build_data_kinds(data, HashMap::new());
-    let ct = xa_air_m4b_inline_final_cands(xa_air_m4b_inline_air_candidates(fns, plan, sigs, kinds, HashMap::new()), plan);
+    let ct = xa_air_m4b_inline_final_cands(xa_air_m4b_inline_air_candidates(fns, plan, sigs, kinds, xa_air_l_build_fn_map(fns, HashMap::new()), HashMap::new()), plan);
     let picked = if (head(ct).len() == 0) {
         cons(cmod, xa_air_opt_h_inline_m4b_fns(fns, kinds))
     } else {
@@ -3669,12 +3696,16 @@ pub fn xa_compile_air_m4b_cmod_elf(cmod: Val, prof: Val) -> Val {
 }
 
 /// `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
-/// the parallel codegen wave, or before codegen on the sequential paths.
+/// the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
+/// frontend has already checked the whole program against its grant, and every inlinee is capability-free
+/// (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
 // !caps: (!jit !try)
 pub fn xa_compile_air_m4b_cmod_elf_chk(cmod: Val, prof: Val, chk: Val) -> Val {
-    let verify_p = al_or(xa_cmod_sandbox_p(cmod), || (!xa_cmod_caps(cmod).is_none()));
     let enabled = if al_truthy(&(xa_cmod_o2_p(cmod))) {
-        ((!al_truthy(&(verify_p))) && (!(al_truthy(&(xa_air_m4b_no_inline_p(cmod, prof))))))
+        (
+            (!al_truthy(&(xa_cmod_sandbox_p(cmod)))) &&
+            (!(al_truthy(&(xa_air_m4b_no_inline_p(cmod, prof)))))
+        )
     } else {
         None
     };
@@ -3687,20 +3718,16 @@ pub fn xa_compile_air_m4b_cmod_elf_chk(cmod: Val, prof: Val, chk: Val) -> Val {
 }
 
 /// Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
-/// pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen.
+/// pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen. Only the sandbox
+/// selects the sequential uninlined path; a `--caps` grant changes no code generation.
 // !caps: (!jit !try)
 pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val {
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
     let sb = xa_cmod_sandbox_p(cmod0);
-    let verify_p = (if al_truthy(&(sb)) { sb } else { (!xa_cmod_caps(cmod0).is_none()) });
     let no_inl = xa_air_m4b_no_inline_p(cmod0, prof);
-    let inline_p = if al_truthy(&(xa_cmod_o2_p(cmod0))) {
-        (no_inl.is_none() && verify_p.is_none())
-    } else {
-        None
-    };
-    let par_fused_p = (sb.is_none() && (verify_p.is_none() && (n_f0 >= 64)));
+    let inline_p = (if al_truthy(&(xa_cmod_o2_p(cmod0))) { (no_inl.is_none() && sb.is_none()) } else { None });
+    let par_fused_p = (sb.is_none() && (n_f0 >= 64));
     if al_truthy(&(par_fused_p)) {
         let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);
         let fn_lbl_map0 = xa_air_add_scan_def_lbls(sr, xa_air_build_fn_lbl_map(cmod0, top_fn));
