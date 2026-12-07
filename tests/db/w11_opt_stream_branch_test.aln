@@ -7,6 +7,7 @@
 (import exp.db.branch :as br)
 (import exp.db.aql :as aq)
 (import exp.db.aql_opt :as opt)
+(import exp.db.aql_multi :as aqm)
 (import exp.db.sql_render :as sql)
 (import exp.db.vector :as vx)
 (import exp.db.fts :as ft)
@@ -100,15 +101,15 @@
          (hn (vx/hnsw-build-batch (vx/VecDistL2) 2 8 32 vs))
          (flat (vx/flat-vec-build (vx/VecDistL2) 2 (i64-vec-from-list (list 2)) (vec b)))
          (f (aq/AqlEq 0 (dbt/DbInt 2))) (wide (aq/AqlTrue))
-         (hits (opt/aql-opt-vector c 1 hn ids q 2 32 f))
+         (hits (aqm/aql-opt-vector c 1 hn ids q 2 32 f))
          (docs (ft/fts-build (ft/fts-config-default) (vec "database search" "unrelated notes" "database")))
-         (ft-hits (opt/aql-opt-fts docs ids "database" 3)))
+         (ft-hits (aqm/aql-opt-fts docs ids "database" 3)))
     (check "filtered vector routes agree with exact/reference fixtures and FTS delegates to BM25"
-      (and (eq (opt/explain-node (opt/aql-opt-vector-explain c 1 f)) 'HnswPreFilter)
-        (eq (opt/explain-node (opt/aql-opt-vector-explain c 1 wide)) 'HnswAdaptivePostFilter)
-        (equal hits (aq/aql-vec-exact flat q 2))
-        (equal (opt/aql-opt-vector c 1 hn ids q 2 32 wide) (aq/aql-vec-knn-where snap 1 hn ids q 2 32 wide))
-        (fx= 2 (len ft-hits)) (equal ft-hits (aq/aql-fts docs ids "database" 3))))))
+      (and (eq (opt/explain-node (aqm/aql-opt-vector-explain c 1 f)) 'HnswPreFilter)
+        (eq (opt/explain-node (aqm/aql-opt-vector-explain c 1 wide)) 'HnswAdaptivePostFilter)
+        (equal hits (aqm/aql-vec-exact flat q 2))
+        (equal (aqm/aql-opt-vector c 1 hn ids q 2 32 wide) (aqm/aql-vec-knn-where snap 1 hn ids q 2 32 wide))
+        (fx= 2 (len ft-hits)) (equal ft-hits (aqm/aql-fts docs ids "database" 3))))))
 
 ;; The native storage key and declared PK column can differ; the planner must not miss such rows.
 (def- misaligned-key ((s st/DbSnap)) -> bool !io
@@ -143,7 +144,7 @@
          (_m (check "sorted PK streams choose merge join" (and (eq (opt/explain-node (opt/aql-explain merge)) 'SortMergeJoin)
                    (fx= 38 (len (opt/aql-opt-execute merge))))))
          (q (sql/make-queryast "q" "table1" (list "id") (sql/PredEq "a" (dbt/DbInt 3)) nil -1 (sql/AggNone) ""))
-         (sql-out (db-ok (opt/aql-opt-render-sql (sql/DialectPostgres) q))))
+         (sql-out (db-ok (aqm/aql-opt-render-sql (sql/DialectPostgres) q))))
     (check "SQL delegation binds rather than interpolates parameters"
       (and (equal (sql/renderedsql-params sql-out) (list (dbt/DbInt 3)))
         (fx>= (string-find (sql/renderedsql-sql sql-out) "$1" 0) 0)))))

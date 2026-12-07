@@ -5,6 +5,7 @@
 (import exp.testkit :as tk)
 (import exp.db.sql_render :as sr)
 (import exp.db.graph :as gr)
+(import exp.db.graph_sql :as gsql)
 (import exp.db.graph_acr :as gacr)
 
 ;; Test assertion helper printing failure label on mismatch.
@@ -41,8 +42,8 @@
          ;; 2-hop neighbor traversal from 1 in s10: 1 -> 2 -> 3 => distinct count = 1 (node 3)
          (hop2 (gr/graph-2hop-neighbors s10 1 'peer 10 10))
          ;; SQL renderer for AlienGraph DDL & edge_range
-         (ddl-pg (gr/graph-render-ddl (sr/DialectPostgres)))
-         (q-pg (gr/graph-render-edge-range-sql (sr/DialectPostgres) 1 'peer 0 20)))
+         (ddl-pg (gsql/graph-render-ddl (sr/DialectPostgres)))
+         (q-pg (gsql/graph-render-edge-range-sql (sr/DialectPostgres) 1 'peer 0 20)))
     (and (chk "graph-obj-get" (let ((o (gr/graph-obj-get s9 1))) (and (not (null o)) (equal (gr/graphobj-data o) "gateway"))))
          (chk "graph-count-no-double-on-overwrite" (= c1 2))
          (chk "graph-inverse-count" (and (= c2 2) (= c100 1)))

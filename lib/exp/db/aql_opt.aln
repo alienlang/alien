@@ -1,22 +1,19 @@
-;;; Snapshot-bound AQL planner. Cost units are relative page/tuple work, not time.
+;;; Snapshot-bound core relational AQL planner. Cost units are relative page/tuple work, not time.
 ;;; Results are unordered bags unless the caller explicitly orders them.
+;;; Multimodal vector/FTS planning and SQL rendering live in opt-in exp.db.aql_multi.
 (module exp.db.aql_opt
   (export AqlStats aql-analyze aqlstats-rows aqlstats-columns aqlstats-pk-column
     ColumnStats columnstats-ndv columnstats-nulls columnstats-minimum columnstats-maximum columnstats-buckets
     Bucket bucket-low bucket-high bucket-rows
-    Catalog aql-opt-catalog aql-opt-add-composite
+    Catalog catalog-snap catalog-stats aql-opt-catalog aql-opt-add-composite
     Relation make-relation JoinEdge make-joinedge
-    Planned aql-opt-plan aql-opt-execute aql-explain aql-opt-render-sql
-    Explain explain-node explain-rows explain-cost explain-index explain-children
-    aql-opt-vector-explain aql-opt-vector aql-opt-fts)
+    Planned aql-opt-plan aql-opt-execute aql-explain aql-opt-selectivity
+    Explain make-explain explain-node explain-rows explain-cost explain-index explain-children)
   (import result :as res)
   (import exp.db.types :as dbt)
   (import exp.db.store :as st)
   (import exp.db.aql :as aq)
   (import exp.db.cidx :as cx)
-  (import exp.db.vector :as vx)
-  (import exp.db.fts :as ft)
-  (import exp.db.sql_render :as sql)
 
   ;; Equi-depth bucket over non-null ordered observations, inclusive at both ends.
   (struct Bucket (low dbt/DbVal) (high dbt/DbVal) (rows i64))
@@ -466,34 +463,6 @@
   (def aql-opt-execute ((p Planned)) -> (list (vec dbt/DbVal))
     (aq/aql-project (execute (planned-snap p) (planned-root p)) (planned-project p)))
 
-  ;; Delegate parameterized SQL generation only, with no SQL execution path.
-  (def aql-opt-render-sql ((d sql/SqlDialect) (q sql/QueryAst)) -> (res/Result sql/RenderedSql dbt/DbErr)
-    (sql/db-render-query d q))
-
-  ;; Use analyzed selectivity for the HNSW routing estimate, not as a membership decision.
-  (def aql-opt-vector-explain ((c Catalog) (tid i64) (pred aq/AqlPred)) -> Explain
-    (let* ((s (get (catalog-stats c) tid)) (sel (if (null s) 1.0 (selectivity s pred)))
-           (n (f64 (st/db-snap-count (catalog-snap c) tid))))
-      (make-explain (if (not (f64> sel 0.30)) 'HnswPreFilter 'HnswAdaptivePostFilter) (f64* n sel) n "HNSW" nil)))
-
-  ;; Narrow filters build a verified bitmap; broad ones use AQL's recall-aware adaptive traversal.
-  (def aql-opt-vector ((c Catalog) (tid i64) (ix vx/HnswIndex) (ids i64-vec) (q f32-vec) (k i64) (ef i64)
-                       (pred aq/AqlPred)) -> (list (pair i64 f64))
-    (cond ((or (fx<= k 0) (not (fx= (f32-vec-len q) (vx/hnsw-dim ix)))) nil)
-      ((eq (explain-node (aql-opt-vector-explain c tid pred)) 'HnswPreFilter)
-       (let* ((snap (catalog-snap c)) (n (i64-vec-len ids))
-             (mask (vx/hnsw-bitmap-from-pred (vx/hnsw-slot-count ix)
-                     (lambda ((slot i64)) -> bool
-                       (and (fx< slot n) (let ((row (aq/aql-pk snap tid (i64-vec-ref ids slot))))
-                         (and (not (null row)) (fx= 1 (aq/aql-pred-eval pred row)))))))))
-         (vector-hits ids (vx/hnsw-search-filtered-bitmap ix q k ef (car mask) (cdr mask)) nil)))
-      (t (aq/aql-vec-knn-where (catalog-snap c) tid ix ids q k ef pred))))
-
-  ;; Translate verified bitmap result slots to logical primary keys.
-  (def- vector-hits ((ids i64-vec) (xs (list (pair i64 f64))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (null xs) (reverse acc)
-      (let ((x (car xs))) (vector-hits ids (cdr xs) (cons (cons (i64-vec-ref ids (car x)) (cdr x)) acc)))))
-
-  ;; A full-text predicate uses the native inverted index/BM25 execution kernel.
-  (def aql-opt-fts ((ix ft/FtsIndex) (ids i64-vec) (query str) (k i64)) -> (list (pair i64 f64))
-    (aq/aql-fts ix ids query k)))
+  ;; Estimate predicate selectivity against analyzed table statistics (used by opt-in multimodal planners).
+  (def aql-opt-selectivity ((s AqlStats) (p aq/AqlPred)) -> f64
+    (selectivity s p)))
