@@ -549,10 +549,12 @@
         (if (not (l/f64-vec-all-finite-p data)) (r/Err "cp: factors exceed the floating-point range")
           (r/Ok (put as i (l/make-matrix (l/matrix-rows a) (l/matrix-cols a) data)))))))
 
-  ;; Binary exponent of a factor's peak, or 0 when it lies in [-300, 300) or the factor is zero.
+  ;; Binary exponent of a factor's peak, or 0 when it lies in [-16, 16) or the factor is zero. The narrow band keeps
+  ;; every Khatri-Rao product of up to seven factors within 2^+-112 and every Hadamard product of their Gram matrices
+  ;; within 2^+-224, so the first sweep of a warm start can neither overflow nor flush.
   (def- factor-expo ((a l/Matrix)) -> i64
-    (let* ((d (l/matrix-data a)) (p (l/vec-max-abs d 0 (len d) 0.0)))
-      (if (c/tensor-pow2-safe? p) 0 (c/tensor-expo2 p))))
+    (let* ((d (l/matrix-data a)) (p (l/vec-max-abs d 0 (len d) 0.0)) (k (c/tensor-expo2 p)))
+      (if (and (fx>= k -16) (fx< k 16)) 0 k)))
 
   ;; Moves a warm start into the scaled input's unit 2^e: an extreme factor i >= 1 is brought to a [1, 2) peak by its
   ;; own power of two and factor zero takes the rest, so the model's scale may sit in any factor.
