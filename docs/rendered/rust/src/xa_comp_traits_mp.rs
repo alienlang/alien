@@ -3017,7 +3017,9 @@ pub fn xa_trmp_defaulted(recs: Val, acc: Val) -> Val {
 }
 
 /// Tests whether an impl form publishes a meta2 record: several target positions, an associated type binding, a
-/// bare-variable position, or a Wave-T15 trait known to this unit.
+/// bare-variable position, a Wave-T15 trait known to this unit, or a Wave-T18 effect slot. The last test reads the
+/// impl form alone, so an effectful impl of a trait a sibling unit declares keeps its effects in the interface
+/// instead of the effect-free Wave-T11 record, which importers would read as pure.
 pub fn xa_trmp_meta2_impl_p(f: Val, ctx: Val) -> Val {
     let h = xa_trmp_impl_hdr(f);
     let trec = if (pairp(h) && symbolp(head(h)) && (!head(h).is_none())) {
@@ -3034,7 +3036,10 @@ pub fn xa_trmp_meta2_impl_p(f: Val, ctx: Val) -> Val {
                     (if al_truthy(&(trec)) { xa_trmp_mp_trec_p(trec) } else { None }),
                     || al_or(
                         xa_trmp_has_assoc_p((if al_truthy(&(xa_trmp_pimpl_form_p(f))) { tail(tail(tail(f))) } else { tail(tail(f)) })),
-                        || (if al_truthy(&(xa_trmp_pimpl_form_p(f))) { symbolp(nth(1, h)) } else { None })
+                        || al_or(
+                            (if al_truthy(&(xa_trmp_pimpl_form_p(f))) { symbolp(nth(1, h)) } else { None }),
+                            || pairp(xa_tref_meta2_impl_slot(f))
+                        )
                     )
                 )
             }
@@ -3170,17 +3175,19 @@ pub fn xa_trmp_find_trait_form(tlow: Val, fs: Val) -> Val {
 }
 
 /// Inherited-method `def`s of one concrete impl `f` (header `h`) of the trait form `tf`: the trait's parameters and
-/// the impl's `(:type Assoc T)` bindings are both substituted, so a stub never names an associated type.
+/// the impl's `(:type Assoc T)` bindings are both substituted, so a stub never names an associated type, and the
+/// trait's effect parameters are instantiated at the impl's effect arguments (`xa-tref-sig-tail`).
 pub fn xa_trmp_inh_stubs(f: Val, h: Val, tf: Val) -> Val {
     let tlow = string_downcase(head(h).to_string());
     let comp = xa_trmp_tuple_comp(tail(h), None);
-    let env0 = xa_trmp_zip_avl(xa_tr_lows(tail(nth(1, tf)), None), tail(h), None);
+    let env0 = xa_trmp_zip_avl(xa_tr_lows(xa_tref_hdr_types(tail(nth(1, tf)), None), None), tail(h), None);
     let env = xa_trmp_bind_env(xa_trmp_iface_binds(head(xa_trmp_split_assocs(tail(tail(f)), None, None)), None), env0);
     let have = xa_trmp_iface_methods(tail(tail(f)), tlow, comp, None, None);
+    let sg = xa_trxu_impl_sigma(f, xa_tref_hdr_evars(tail(nth(1, tf)), None));
     if comp.is_none() {
         None
     } else {
-        xa_trmp_inh_stub_loop(tail(tail(tf)), have, tlow, comp, env, None)
+        xa_trmp_inh_stub_loop(tail(tail(tf)), have, tlow, comp, env, sg, None)
     }
 }
 
@@ -3198,7 +3205,7 @@ pub fn xa_trmp_bind_env(bs: Val, env: Val) -> Val {
 }
 
 /// One `def` per default member of a trait body the impl does not define.
-pub fn xa_trmp_inh_stub_loop(ms: Val, have: Val, tlow: Val, comp: Val, env: Val, acc: Val) -> Val {
+pub fn xa_trmp_inh_stub_loop(ms: Val, have: Val, tlow: Val, comp: Val, env: Val, sg: Val, acc: Val) -> Val {
     if pairp(ms).is_none() {
         reverse(acc)
     } else {
@@ -3213,13 +3220,16 @@ pub fn xa_trmp_inh_stub_loop(ms: Val, have: Val, tlow: Val, comp: Val, env: Val,
         } else {
             None
         };
-        xa_trmp_inh_stub_loop(tail(ms), have, tlow, comp, env, if (nm.is_none() || al_truthy(&(xa_trmp_ms_has_p(nm, have)))) {
+        xa_trmp_inh_stub_loop(tail(ms), have, tlow, comp, env, sg, if (nm.is_none() || al_truthy(&(xa_trmp_ms_has_p(nm, have)))) {
             acc
         } else {
             cons(
                 cons(
                     sym("def"),
-                    cons(string_to_symbol(xa_tr_impl_name_c(tlow, comp, nm)), xa_tr_subst_env(tail(tail(d)), env))
+                    cons(
+                        string_to_symbol(xa_tr_impl_name_c(tlow, comp, nm)),
+                        xa_tref_sig_tail(xa_tr_subst_env(tail(tail(d)), env), sg)
+                    )
                 ),
                 acc
             )

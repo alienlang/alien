@@ -2944,9 +2944,10 @@ def xa_tr_lows(xs, acc):
         return xa_tr_lows(tail(xs), (cons(string_downcase(str(head(xs))), acc) if symbolp(head(xs)) else acc))
 
 # Constraint slot of a blanket-impl coherence record: one `("<tparam>" "<trait>" ...)` entry per constrained type
-# parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none).
+# parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none). The walk
+# stops at `:where`: a constraint there names its trait first, and the impl's transported templates carry it.
 def xa_tr_bimpl_cons(xs, acc):
-    if (pairp(xs) is None):
+    if ((pairp(xs) is None) or al_truthy(xa_tref_where_kw_p(head(xs)))):
         return reverse(acc)
     else:
         e = (
