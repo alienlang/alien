@@ -655,7 +655,7 @@
          (script (cat root "/tools/scripts/update-bench-docs.aln"))
          (r-chk (r13-exec (list runner script "--root" root "--check")))
          (_1 (r13-assert (and (fx= (nth 0 r-chk) 0)
-                              (r13-contains (nth 1 r-chk) "134 benchmark output files"))
+                              (r13-contains (nth 1 r-chk) "136 benchmark output files"))
                "update-bench-docs live --check"
                (cat (nth 1 r-chk) (nth 2 r-chk))))
          (copy-root (cat work "/bench_repo"))
@@ -667,6 +667,7 @@
                   "cp \"$root/bench/acr/conc_bench/results.json\" \"$dst/bench/acr/conc_bench/results.json\"; "
                   "cp \"$root/bench/ml/results.json\" \"$dst/bench/ml/results.json\"; "
                   "cp \"$root/bench/ml/results_a100_infer.json\" \"$dst/bench/ml/results_a100_infer.json\"; "
+                  "cp \"$root/bench/ml/results_a100_multigpu.json\" \"$dst/bench/ml/results_a100_multigpu.json\"; "
                   "cp \"$root/bench/db/results.json\" \"$dst/bench/db/results.json\"; "
                   "cp \"$root/bench/web/results.json\" \"$dst/bench/web/results.json\"; "
                   "cp \"$root/bench/web/techempower/results.json\" \"$dst/bench/web/techempower/results.json\"; "
@@ -682,7 +683,7 @@
                   "cp \"$root/docs/concurrency-guide.md\" \"$dst/docs/concurrency-guide.md\"")
              (list root copy-root)))
          (_2 (r13-assert (fx= (nth 0 r-setup) 0) "update-bench-docs stage copy" (nth 2 r-setup)))
-         ;; Generate all 12 combined SVGs, 118 responsive Light/Dark SVGs, and 4 Markdown files from scratch and verify byte-for-byte equality with committed files.
+         ;; Generate all 12 combined SVGs, 120 responsive Light/Dark SVGs, and 4 Markdown files from scratch and verify byte-for-byte equality with committed files.
          (r-gen (r13-exec (list runner script "--root" copy-root)))
          (_3 (r13-assert (fx= (nth 0 r-gen) 0) "update-bench-docs regenerate" (cat (nth 1 r-gen) (nth 2 r-gen))))
          (r-cmp
@@ -699,9 +700,9 @@
                   "  bn=$(basename \"$p\"); "
                   "  cmp -s \"$root/docs/assets/bench/$bn\" \"$p\" || { echo \"MISMATCH:docs/assets/bench/$bn\" >&2; exit 1; }; "
                   "  cnt=$((cnt+1)); "
-                  "done; [ \"$cnt\" -eq 118 ] || { echo \"COUNT:$cnt\" >&2; exit 1; }")
+                  "done; [ \"$cnt\" -eq 120 ] || { echo \"COUNT:$cnt\" >&2; exit 1; }")
              (list root copy-root)))
-         (_4 (r13-assert (fx= (nth 0 r-cmp) 0) "update-bench-docs 134-file byte parity" (nth 2 r-cmp)))
+         (_4 (r13-assert (fx= (nth 0 r-cmp) 0) "update-bench-docs 136-file byte parity" (nth 2 r-cmp)))
          (r-chk2 (r13-exec (list runner script "--root" copy-root "--check")))
          (_5 (r13-assert (fx= (nth 0 r-chk2) 0) "update-bench-docs --check on regenerated copy" (nth 2 r-chk2)))
          ;; Tamper one SVG and confirm --check reports stale.
