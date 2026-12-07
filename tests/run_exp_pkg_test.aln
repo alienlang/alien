@@ -3277,6 +3277,9 @@
     (run-reject-check repo-dir alien tmp-dir "sdp_priv_ly.aln" "exp.sdp_admm hides raw make-sdplyapunov"
       "(import exp.sdp_admm :as s)\n(def main () -> int (let ((_x s/make-sdplyapunov)) 0))\n" "not exported")
     (transcript-parity repo-dir alien tmp-dir "exp_sdp_solver" "tests/exp_sdp_solver_test.aln")
+    (run-modes repo-dir alien "SDP IPM never certifies infeasibility of weakly feasible SOS problems"
+      "tests/exp_sdp_cert_regress_test.aln" (list "--strict-types" "--caps" "none") "SDP_CERT_REGRESS_OK cases=5" (all-modes))
+    (transcript-parity repo-dir alien tmp-dir "exp_sdp_cert_regress" "tests/exp_sdp_cert_regress_test.aln")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_sdp_solver 51,200 hostile/wide-int/forged trials"
       "tests/exp_sdp_solver_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
       "SDP_EDGE_OK TRIALS=51200 RAISES=0 ALL_TESTS_PASSED" (mem-limits 16777216 268435456 0) (list 'o2 'o2gc))))
@@ -5886,6 +5889,9 @@
       (run-modes repo-dir alien "NLP adversarial-review regressions" "tests/exp_nlp_opt_review_test.aln" flags "NLP_OPT_REVIEW_OK CHECKS=12"
         (all-modes))
       (transcript-parity repo-dir alien tmp-dir "nlp_opt_review" "tests/exp_nlp_opt_review_test.aln")
+      (run-modes repo-dir alien "NLP finite-difference SQP never certifies dependent-equality noise, still certifies 1e-6 angle optima"
+        "tests/exp_nlp_opt_fd_cert_test.aln" flags "NLP_FD_CERT_OK cases=15 certified=9" (all-modes))
+      (transcript-parity repo-dir alien tmp-dir "nlp_opt_fd_cert" "tests/exp_nlp_opt_fd_cert_test.aln")
       (run-peak-live-cases-rt repo-dir alien tmp-dir "NLP 50,400 hostile-input and solve trials" "tests/exp_nlp_opt_edge_test.aln" flags
         (list "main") "NLP_OPT_EDGE_OK TRIALS=50400 RAISES=0" (mem-limits 67108864 17179869184 0) (list 'o2 'o2gc)))))
 
