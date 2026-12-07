@@ -2346,6 +2346,8 @@ def xrt_fmt_check_bench_files():
         "bench/poly2d/run.aln",
         "bench/gopt/alien_arm.aln",
         "bench/gopt/run.aln",
+        "bench/heat_transfer/alien_arm.aln",
+        "bench/heat_transfer/run.aln",
         "bench/manifold/alien_arm.aln",
         "bench/manifold/run.aln",
         "bench/bvp_colloc/alien_arm.aln",
@@ -2593,6 +2595,9 @@ def xrt_fmt_check_test_files():
         "tests/exp_manifold_tsne_test.aln",
         "tests/exp_manifold_tsne_edge_test.aln",
         "tests/exp_manifold_review_test.aln",
+        "tests/exp_heat_transfer_test.aln",
+        "tests/exp_heat_transfer_edge_test.aln",
+        "tests/exp_heat_transfer_review_test.aln",
         "tests/exp_quad_cubature_test.aln",
         "tests/exp_quad_cubature_edge_test.aln",
         "tests/exp_bvp_colloc_test.aln",
@@ -3203,6 +3208,7 @@ def xrt_wave1_exp_jobs_a(repo, env_s, wd):
 # local
 def xrt_wave1_exp_jobs_b(repo, env_s, wd):
     return [
+        xrt_cmd_job("exp-heat-transfer-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["heat_transfer"]), env_s, wd, None),
         xrt_cmd_job("exp-echem-battery-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["echem_battery"]), env_s, wd, None),
         xrt_cmd_job("exp-sph-xpbd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sph_xpbd"]), env_s, wd, None),
         xrt_cmd_job("exp-color-cie-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["color_cie"]), env_s, wd, None),
