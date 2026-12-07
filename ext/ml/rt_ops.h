@@ -12831,14 +12831,14 @@ static bool rt_op_qgemm(RtState *st, const char *mode_str,
         int64_t mk_buf = 0;
         if (__builtin_mul_overflow(m, k_stride, &mk_buf))
             return rt_op_err(errcode, errbuf, errsz, "OVERFLOW", "QGEMM dimension overflow");
-        RtQgemmScratch *sc = rt_qgemm_scratch_ensure(st, (size_t)mk_buf, (size_t)m);
-        if (!sc)
+        RtQgemmScratch *qsc = rt_qgemm_scratch_ensure(st, (size_t)mk_buf, (size_t)m);
+        if (!qsc)
             return rt_op_err(errcode, errbuf, errsz, "OOM", "q8_vnni temp allocation failed");
-        a_u8 = sc->a_buf;
-        a_scales = sc->a_scales;
-        a_zero = sc->a_zero;
-        a_sum = sc->a_sum;
-        a_corr = sc->a_corr;
+        a_u8 = qsc->a_buf;
+        a_scales = qsc->a_scales;
+        a_zero = qsc->a_zero;
+        a_sum = qsc->a_sum;
+        a_corr = qsc->a_corr;
         if (use_vnni_s8) a_s8 = (int8_t *)a_u8;
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
         use_fused_m = (use_vnni_s8 && m >= 8 && k <= 16384 && nk <= 262144);

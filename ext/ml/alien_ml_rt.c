@@ -899,6 +899,8 @@ static void rt_cuda_kvq_lora_teardown(void *opaque) {
     if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);
 }
 
+static void rt_cuda_mxfp4_shutdown(RtState *st);
+
 static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     pq_cleanup();
     rt_shm_cleanup(st);
@@ -954,6 +956,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
         st->cu.sampling_teardown = rt_serving_teardown;
     }
     rt_sk_chain_teardown(st);
+    rt_cuda_mxfp4_shutdown(st);
     rt_cuda_shutdown(st);
     rt_mtl_shutdown(st);
     rt_close_vulkan(st);
@@ -1124,6 +1127,12 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
 #include "rt_cuda_llama3.h"
 #include "rt_cuda_llama3_tp4.h"
 #include "rt_cuda_serve_ext.h"
+#include "rt_cuda_w8a8.h"
+#include "rt_cuda_sparse24.h"
+#include "rt_cuda_awq_gptq.h"
+#include "rt_cuda_mxfp4.h"
+#include "rt_cuda_nvfp4.h"
+#include "rt_cuda_quant_suite.h"
 
 static int split_ws(char *s, char **toks, int max_toks) {
     int n = 0;
@@ -3476,29 +3485,163 @@ static bool rt_ext_verb_uses_mmap(RtState *st, const char *verb, char **toks, in
  * V1 ASCII-Line Protocol Dispatcher
  * ------------------------------------------------------------------------- */
 
-/* Serving verbs (SAFETENSORS_/LLAMA3_/L3_/SV_) reply with up to RT_ST_PAYLOAD (64 KiB) bytes.
- * The buffer lives on the heap in this out-of-line helper: inlined into handle_line it added
- * 64 KiB to every request frame, and the SHM serve loop nests handle_line, so plain GEMM RPCs
- * overflowed a 256 KiB daemon stack. */
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-static void rt_dispatch_serving_verb(RtState *st, int fd, uint64_t req_id, const char *verb,
-                                     char **toks, int ntoks) {
-    char *payload = calloc(1, RT_ST_PAYLOAD);
-    char errcode[64] = {0}, errbuf[256] = {0};
-    if (!payload) {
-        send_err(fd, req_id, 0, "ERR_OOM", "serving reply buffer allocation failed");
+
+#define RT_EXT_MULTI_MAX_OPS 4096
+
+static bool rt_ext_multi_verb_disallowed(const char *verb) {
+    return strncmp(verb, "CGRAPH_", 7) == 0 ||
+           strncmp(verb, "DIST_GRAPH_", 11) == 0 ||
+           strncmp(verb, "PROF_", 5) == 0 ||
+           strcmp(verb, "EXT_MULTI") == 0 ||
+           strcmp(verb, "UPLOAD_MULTI") == 0 ||
+           strcmp(verb, "DOWNLOAD_MULTI") == 0 ||
+           strcmp(verb, "BATCH_INLINE") == 0 ||
+           strcmp(verb, "BATCH_RUN") == 0 ||
+           strcmp(verb, "SHUTDOWN") == 0;
+}
+
+static bool rt_is_big_ext_verb(const char *verb) {
+    return strncmp(verb, "SAFETENSORS_", 12) == 0 ||
+           strncmp(verb, "LLAMA3_", 7) == 0 ||
+           strncmp(verb, "L3_", 3) == 0 ||
+           strncmp(verb, "SV_", 3) == 0 ||
+           strncmp(verb, "AWQ_", 4) == 0 ||
+           strncmp(verb, "NVFP4_", 6) == 0;
+}
+
+/* Unified extension dispatcher shared by handle_line and EXT_MULTI. */
+static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+                               char *payload, size_t psz, char *big_payload, size_t bpsz,
+                               char *errcode, char *errbuf, size_t errsz) {
+    if (rt_is_big_ext_verb(verb)) {
+        bool path_verb = strncmp(verb, "SAFETENSORS_", 12) == 0 || strncmp(verb, "LLAMA3_", 7) == 0;
+        if (path_verb && !rt_serving_daemon_paths()) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "safetensors and native Llama-3 engine require the daemon");
+            return -1;
+        }
+        int dr = rt_safetensors_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_llama3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_serve_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_llama3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_awq_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_nvfp4_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr != 0) return dr;
+    }
+    int dr = rt_nccl_p2p_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_xform_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_sampling_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_optim_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_paged_attn_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) {
+        dr = rt_cuda_kv_quant_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_lora_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+        if (dr < 0) rt_cgraph_mark_failed(st);
+    }
+    if (dr == 0) dr = rt_cuda_quant_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+    if (dr == 0 && rt_smp_replay_wrong_stream(st, verb, toks, ntoks)) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "sampling graph must replay on its capture stream");
+        dr = -1;
+    }
+    if (dr == 0 && rt_smp_stream_has_graph(st, verb, toks, ntoks)) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "free the sampling graph before destroying its capture stream");
+        dr = -1;
+    }
+    if (dr == 0) dr = rt_cuda_ext_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_streams_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_recsys_v2_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cublaslt_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_w4_turbo_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_flash_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_vit_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_sp24_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_w8a8_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_mxfp4_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_qs_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    return dr;
+}
+
+/* EXT_MULTI <cmd> ; <cmd> ; ... runs extension-chain verbs in order in one round trip. */
+static void handle_ext_multi(RtState *st, int fd, uint64_t req_id, char *t0, char *t1, char *rest) {
+    if (st->ext_multi_depth > 0) {
+        send_err(fd, req_id, 0, "ERR_PARSE", "EXT_MULTI: nested EXT_MULTI not allowed");
         return;
     }
-    const size_t psz = RT_ST_PAYLOAD;
-    int dr = rt_safetensors_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, sizeof(errbuf));
-    if (dr == 0) dr = rt_cuda_llama3_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, sizeof(errbuf));
-    if (dr == 0) dr = rt_cuda_serve_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, sizeof(errbuf));
-    if (dr == 0) dr = rt_llama3_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, sizeof(errbuf));
-    if (dr > 0) send_ok(fd, req_id, payload[0] ? payload : NULL);
-    else send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_PARSE", dr ? errbuf : "unknown verb");
-    free(payload);
+    st->ext_multi_depth++;
+    char *big_payload = (char *)malloc(RT_ST_PAYLOAD);
+    if (!big_payload) {
+        st->ext_multi_depth--;
+        send_err(fd, req_id, 0, "ERR_OOM", "EXT_MULTI: reply buffer allocation failed");
+        return;
+    }
+    char *toks[256];
+    char *p = rest;
+    int idx = 0;
+    while (p && *p) {
+        char *semi = strchr(p, ';');
+        if (semi) *semi = '\0';
+        toks[0] = t0;
+        toks[1] = t1;
+        const int n = split_ws(p, toks + 2, 254);
+        if (n < 0) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "EXT_MULTI op %d: too many tokens (max 254)", idx);
+            free(big_payload);
+            st->ext_multi_depth--;
+            send_err(fd, req_id, 0, "ERR_PARSE", msg);
+            return;
+        }
+        if (n > 0) {
+            if (idx >= RT_EXT_MULTI_MAX_OPS) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "EXT_MULTI op %d: batch limit exceeded (max %d)", idx, RT_EXT_MULTI_MAX_OPS);
+                free(big_payload);
+                st->ext_multi_depth--;
+                send_err(fd, req_id, 0, "ERR_INVALID_ARG", msg);
+                return;
+            }
+            const char *verb = toks[2];
+            char payload[128] = {0}, errcode[64] = {0}, errbuf[256] = {0};
+            big_payload[0] = '\0';
+            int dr = -1;
+            if (st->poisoned) {
+                strcpy(errcode, "ERR_SESSION_POISONED");
+                snprintf(errbuf, sizeof(errbuf), "session is poisoned");
+            } else if (rt_ext_multi_verb_disallowed(verb)) {
+                strcpy(errcode, "ERR_PARSE");
+                snprintf(errbuf, sizeof(errbuf), "verb not allowed in EXT_MULTI");
+            } else if (rt_ext_verb_uses_mmap(st, verb, toks, n + 2)) {
+                /* Same mmap-handle refusal as the single-line path (a batched op must not bypass it). */
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, sizeof(errbuf), "%s", RT_MMAP_OP_ERR);
+            } else {
+                dr = rt_try_ext_dispatch(st, verb, toks, n + 2, payload, sizeof(payload),
+                                         big_payload, RT_ST_PAYLOAD, errcode, errbuf, sizeof(errbuf));
+                if (dr == 0) {
+                    dr = -1;
+                    strcpy(errcode, "ERR_PARSE");
+                    snprintf(errbuf, sizeof(errbuf), "not an extension verb");
+                }
+            }
+            if (dr < 0) {
+                char msg[384];
+                snprintf(msg, sizeof(msg), "EXT_MULTI op %d (%.32s): %s", idx, verb, errbuf);
+                free(big_payload);
+                st->ext_multi_depth--;
+                send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL"), msg);
+                return;
+            }
+            idx++;
+        }
+        p = semi ? semi + 1 : NULL;
+    }
+    free(big_payload);
+    st->ext_multi_depth--;
+    char reply[32];
+    snprintf(reply, sizeof(reply), "%d", idx);
+    send_ok(fd, req_id, reply);
 }
 
 static bool handle_line(RtState *st, int fd, char *line) {
@@ -3532,6 +3675,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
 
     if ((verb[0] == 'P' || verb[0] == 'A') && pq_dispatch(st, fd, req_id, verb, rest)) return true;
     if ((verb[0] == 'U' || verb[0] == 'D') && rt_bulk_dispatch(st, fd, req_id, verb, rest)) return true;
+    if (verb[0] == 'E' && strcmp(verb, "EXT_MULTI") == 0) {
+        handle_ext_multi(st, fd, req_id, t0, t1, rest);
+        return true;
+    }
 
     /* Fast dispatch for highest-frequency verbs before generic split_ws. */
     switch (verb[0]) {
@@ -3924,6 +4071,19 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         st->deterministic = toks[3][0] == '1';
+        send_ok(fd, req_id, NULL);
+        return true;
+    }
+    if (strcmp(verb, "SET_TF32") == 0) {
+        if (ntoks != 4 || (strcmp(toks[3], "0") != 0 && strcmp(toks[3], "1") != 0)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "SET_TF32 expects 0 or 1");
+            return true;
+        }
+        if (st->is_cuda && st->cu.is_capturing) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "SET_TF32 is not allowed during CUDA Graph capture");
+            return true;
+        }
+        st->tf32 = toks[3][0] == '1';
         send_ok(fd, req_id, NULL);
         return true;
     }
@@ -5060,68 +5220,35 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
     }
     /* CR1-W4 end */
-    bool path_verb = strncmp(verb, "SAFETENSORS_", 12) == 0 || strncmp(verb, "LLAMA3_", 7) == 0;
-    if (path_verb || strncmp(verb, "L3_", 3) == 0 || strncmp(verb, "SV_", 3) == 0) {
-        if (path_verb && !rt_serving_daemon_paths()) {
-            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "safetensors and native Llama-3 engine require the daemon");
-            return true;
-        }
-        rt_dispatch_serving_verb(st, fd, req_id, verb, toks, ntoks);
-        return true;
-    }
+
     {
-        char ext_payload[128] = {0}, errcode[64] = {0}, errbuf[256] = {0};
-        /* S18: W4 turbo stages its capture-time state before CGRAPH_BEGIN starts capturing. */
         if (ntoks == 3 && strcmp(verb, "CGRAPH_BEGIN") == 0 && st->is_cuda && !st->cu.is_capturing) {
             rt_cuda_w4_turbo_prepare_capture(st);
+            rt_cuda_mxfp4_prepare_capture(st);
+            rt_cuda_w8a8_prepare_capture(st);
+            rt_cuda_qs_prepare_capture(st);
         }
-        /* Extension dispatch chain: every verb belongs to one disjoint family. */
-        int dr = rt_nccl_p2p_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
-                                          errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_cuda_xform_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
-                                                     errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_cuda_sampling_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
-                                                        errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_cuda_optim_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
-                                                     errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_cuda_paged_attn_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
-                                                          errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) {
-            dr = rt_cuda_kv_quant_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
-                                               errcode, errbuf, sizeof(errbuf));
-            if (dr == 0) dr = rt_cuda_lora_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
-            if (dr < 0) rt_cgraph_mark_failed(st);
+        char ext_payload[128] = {0}, errcode[64] = {0}, errbuf[256] = {0};
+        char *big_payload = rt_is_big_ext_verb(verb) ? (char *)calloc(1, RT_ST_PAYLOAD) : NULL;
+        if (rt_is_big_ext_verb(verb) && !big_payload) {
+            send_err(fd, req_id, 0, "ERR_OOM", "extension reply buffer allocation failed");
+            return true;
         }
-        if (dr == 0) dr = rt_cuda_quant_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
-        if (dr == 0 && rt_smp_replay_wrong_stream(st, verb, toks, ntoks)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, sizeof(errbuf), "sampling graph must replay on its capture stream");
-            dr = -1;
-        }
-        if (dr == 0 && rt_smp_stream_has_graph(st, verb, toks, ntoks)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, sizeof(errbuf), "free the sampling graph before destroying its capture stream");
-            dr = -1;
-        }
-        if (dr == 0) dr = rt_cuda_ext_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
-                                                   errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_cuda_streams_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
-                                                       errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_cuda_recsys_v2_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
-                                                         errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_cublaslt_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_cuda_w4_turbo_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_cuda_flash_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
-        if (dr == 0) dr = rt_cuda_vit_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
+        int dr = rt_try_ext_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
+                                     big_payload, big_payload ? RT_ST_PAYLOAD : 0u,
+                                     errcode, errbuf, sizeof(errbuf));
         if (dr != 0) {
+            const char *out_p = (big_payload && big_payload[0]) ? big_payload : (ext_payload[0] ? ext_payload : NULL);
             if (dr > 0) {
-                send_ok(fd, req_id, ext_payload[0] ? ext_payload : NULL);
+                send_ok(fd, req_id, out_p);
             } else {
                 const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL");
                 send_err(fd, req_id, 0, code, errbuf);
             }
+            free(big_payload);
             return true;
         }
+        free(big_payload);
     }
 
     send_err(fd, req_id, 0, "ERR_PARSE", "unknown verb");

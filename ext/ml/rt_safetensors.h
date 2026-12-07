@@ -961,7 +961,7 @@ typedef struct {
 } RtStDtypeInfo;
 
 static const RtStDtypeInfo rt_st_dtypes[] = {
-    {"BOOL", 1, DT_BOOL}, {"U8", 1, DT_U8}, {"I8", 1, -1}, {"F8_E4M3", 1, -1}, {"F8_E5M2", 1, -1},
+    {"BOOL", 1, DT_BOOL}, {"U8", 1, DT_U8}, {"I8", 1, -1}, {"F8_E4M3", 1, DT_U8}, {"F8_E5M2", 1, -1},
     {"I16", 2, -1}, {"U16", 2, -1}, {"F16", 2, DT_F16}, {"BF16", 2, DT_BF16}, {"I32", 4, DT_I32},
     {"U32", 4, DT_U32}, {"F32", 4, DT_F32}, {"I64", 8, DT_I64}, {"U64", 8, DT_U64}, {"F64", 8, DT_F64},
 };
@@ -1173,6 +1173,28 @@ static bool rt_st_guarded_copy(void *dst, const void *src, size_t n) {
     if (sigsetjmp(g_rt_st_jmp, 1) == 0) {
         g_rt_st_guard = 1;
         memcpy(dst, src, n);
+        g_rt_st_guard = 0;
+    } else {
+        ok = false;
+    }
+    g_rt_st_guard = 0;
+    sigaction(SIGBUS, &old, NULL);
+    return ok;
+}
+
+/* Copies `rows` rows of n bytes (source stride src_stride, destination stride dst_stride) out of a mapping under ONE
+ * SIGBUS guard. Returns false if the pages vanished. */
+static bool rt_st_guarded_copy_rows(uint8_t *dst, size_t dst_stride, const uint8_t *src, size_t src_stride, size_t n,
+                                    uint64_t rows) {
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = rt_st_sigbus;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGBUS, &sa, &old) != 0) return false;
+    bool ok = true;
+    if (sigsetjmp(g_rt_st_jmp, 1) == 0) {
+        g_rt_st_guard = 1;
+        for (uint64_t i = 0; i < rows; ++i) memcpy(dst + i * dst_stride, src + i * src_stride, n);
         g_rt_st_guard = 0;
     } else {
         ok = false;
@@ -2391,17 +2413,14 @@ RT_ST_UNUSED static bool rt_st_upload_strided_rows(RtState *st, RtStState *s, co
             ok = false;
             break;
         }
-        for (uint64_t i = 0; i < take; ++i) {
-            const uint8_t *rs = src + (r + i) * src_row_bytes + col_byte_off;
-            uint8_t *rd = buf + i * dst_row_bytes;
-            if (!rt_st_guarded_copy(rd, rs, (size_t)copy_bytes)) {
-                RT_ST_ERR("ERR_IO", "safetensors file pages vanished during load (truncated?)");
-                ok = false;
-                break;
-            }
-            if (dst_row_bytes > copy_bytes) memset(rd + copy_bytes, 0, (size_t)(dst_row_bytes - copy_bytes));
+        if (!rt_st_guarded_copy_rows(buf, (size_t)dst_row_bytes, src + r * src_row_bytes + col_byte_off,
+                                     (size_t)src_row_bytes, (size_t)copy_bytes, take)) {
+            RT_ST_ERR("ERR_IO", "safetensors file pages vanished during load (truncated?)");
+            ok = false;
+            break;
         }
-        if (!ok) break;
+        for (uint64_t i = 0; dst_row_bytes > copy_bytes && i < take; ++i)
+            memset(buf + i * dst_row_bytes + copy_bytes, 0, (size_t)(dst_row_bytes - copy_bytes));
         size_t len = (size_t)(take * dst_row_bytes);
         CUdeviceptr dp = dst + (CUdeviceptr)(r * dst_row_bytes);
         if (s->pinned[0]) {
@@ -2455,7 +2474,9 @@ static int rt_st_launch(RtState *st, CUfunction fn, uint64_t threads, void **par
 static bool rt_st_load_tensor(RtState *st, RtStState *s, RtStFile *f, const RtStTensor *t, RtSlot *dst,
                               uint64_t elem_off, char *errcode, char *errbuf, size_t errsz) {
     const RtStDtypeInfo *fd = &rt_st_dtypes[t->dtype];
-    bool same = fd->rt >= 0 && (RtDtype)fd->rt == dst->dtype;
+    bool raw_fp8_u8 = (dst->dtype == DT_U8 && fd->size == 1 &&
+                       (strcmp(fd->name, "F8_E4M3") == 0 || strcmp(fd->name, "F8_E5M2") == 0));
+    bool same = (fd->rt >= 0 && (RtDtype)fd->rt == dst->dtype) || raw_fp8_u8;
     int sc = fd->rt >= 0 ? rt_st_float_code((RtDtype)fd->rt) : -1;
     int dc = rt_st_float_code(dst->dtype);
     if (!same && (sc < 0 || dc < 0)) {
@@ -2500,6 +2521,77 @@ static bool rt_st_load_tensor(RtState *st, RtStState *s, RtStFile *f, const RtSt
     return ok;
 }
 
+/* One SAFETENSORS_LOAD_QUANT_W4 source, a whole 2-D tensor or its [r0, r0 + nr) x [c0, c0 + nc) window. */
+typedef struct {
+    int idx;
+    uint64_t r0, nr, c0, nc;
+} RtStQuantSrc;
+
+/* Resolves a name token, splitting an optional "@r0:nr:c0:nc" window (decimal, all four fields) off the end. */
+static int rt_st_quant_src(const RtStFile *f, const char *tok, RtStQuantSrc *src) {
+    memset(src, 0, sizeof(*src));
+    src->idx = -1;
+    const char *at = strrchr(tok, '@');
+    uint64_t v[4] = {0, 0, 0, 0};
+    bool sliced = false;
+    if (at && at != tok && at[1]) {
+        int colons = 0, digits = 0;
+        bool good = true;
+        for (const char *q = at + 1; *q && good; ++q) {
+            if (*q == ':') {
+                good = digits > 0;
+                colons++;
+                digits = 0;
+            } else {
+                good = *q >= '0' && *q <= '9' && ++digits <= 19;
+            }
+        }
+        if (good && colons == 3 && digits > 0) {
+            unsigned long long a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+            sliced = sscanf(at + 1, "%llu:%llu:%llu:%llu", &a0, &a1, &a2, &a3) == 4;
+            v[0] = a0, v[1] = a1, v[2] = a2, v[3] = a3;
+        }
+    }
+    if (sliced) {
+        size_t blen = (size_t)(at - tok);
+        char base[RT_ST_MAX_NAME * 3 + 1];
+        if (blen >= sizeof(base)) return -1;
+        memcpy(base, tok, blen);
+        base[blen] = '\0';
+        src->idx = rt_st_lookup(f, base);
+    } else {
+        src->idx = rt_st_lookup(f, tok);
+    }
+    if (src->idx < 0) return -1;
+    const RtStTensor *t = &f->tensors[src->idx];
+    if (t->rank != 2) return src->idx;
+    if (!sliced) {
+        src->nr = t->shape[0];
+        src->nc = t->shape[1];
+        return src->idx;
+    }
+    if (v[1] == 0 || v[3] == 0 || v[0] > t->shape[0] || v[1] > t->shape[0] - v[0] || v[2] > t->shape[1] ||
+        v[3] > t->shape[1] - v[2])
+        return -2;
+    src->r0 = v[0];
+    src->nr = v[1];
+    src->c0 = v[2];
+    src->nc = v[3];
+    return src->idx;
+}
+
+static bool rt_st_quant_upload(RtState *st, RtStState *s, const RtStFile *f, const RtStQuantSrc *q, CUdeviceptr raw,
+                               char *errcode, char *errbuf, size_t errsz) {
+    const RtStTensor *t = &f->tensors[q->idx];
+    const RtStShard *sh = &f->shards[t->shard];
+    uint64_t es = (uint64_t)rt_st_dtypes[t->dtype].size, row_bytes = t->shape[1] * es;
+    uint64_t off = sh->data_off + t->begin + q->r0 * row_bytes;
+    if (q->c0 == 0 && q->nc == t->shape[1])
+        return rt_st_upload(st, s, sh, off, q->nr * row_bytes, raw, NULL, errcode, errbuf, errsz);
+    return rt_st_upload_strided_rows(st, s, sh, off, q->nr, row_bytes, q->c0 * es, q->nc * es, q->nc * es, raw,
+                                     errcode, errbuf, errsz);
+}
+
 static bool rt_st_quant_w4(RtState *st, RtStState *s, RtStFile *f, char **names, int nnames, RtSlot *packed,
                            RtSlot *scales, RtSlot *codes, int group, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_st_cuda_ok(st) || !rt_w4t_supported(st)) {
@@ -2510,36 +2602,40 @@ static bool rt_st_quant_w4(RtState *st, RtStState *s, RtStFile *f, char **names,
         RT_ST_ERR("ERR_INVALID_ARG", "group must be 32, 64 or 128");
         return false;
     }
-    int idx[64];
+    RtStQuantSrc src[64];
     if (nnames < 1 || nnames > 64) {
         RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_LOAD_QUANT_W4 takes 1 to 64 tensor names");
         return false;
     }
     uint64_t K = 0, N = 0, max_bytes = 0;
     for (int i = 0; i < nnames; ++i) {
-        idx[i] = rt_st_lookup(f, names[i]);
-        if (idx[i] < 0) {
+        int ti = rt_st_quant_src(f, names[i], &src[i]);
+        if (ti == -2) {
+            RT_ST_ERR("ERR_INVALID_ARG", "slice of %.200s outside the tensor (or empty)", names[i]);
+            return false;
+        }
+        if (ti < 0) {
             RT_ST_ERR("ERR_NOT_FOUND", "tensor %.200s not found", names[i]);
             return false;
         }
-        const RtStTensor *t = &f->tensors[idx[i]];
+        const RtStTensor *t = &f->tensors[ti];
         int rt = rt_st_dtypes[t->dtype].rt;
         if (t->rank != 2 || rt < 0 || rt_st_float_code((RtDtype)rt) < 0) {
             RT_ST_ERR("ERR_INVALID_ARG", "tensor %.200s must be a 2-D f32/bf16/f16 matrix", names[i]);
             return false;
         }
-        if (i == 0) K = t->shape[1];
-        if (t->shape[1] != K || t->shape[0] == 0) {
+        if (i == 0) K = src[i].nc;
+        if (src[i].nc != K || src[i].nr == 0) {
             RT_ST_ERR("ERR_INVALID_ARG", "tensors must share K and have rows");
             return false;
         }
-        /* Bound each row count before summing: 64 huge tensors could otherwise wrap N back under the limit. */
-        if (t->shape[0] > 0x7fffffffULL || N + t->shape[0] > 0x7fffffffULL) {
+        if (src[i].nr > 0x7fffffffULL || N + src[i].nr > 0x7fffffffULL) {
             RT_ST_ERR("ERR_INVALID_ARG", "total rows N must stay below 2^31");
             return false;
         }
-        N += t->shape[0];
-        if (t->end - t->begin > max_bytes) max_bytes = t->end - t->begin;
+        N += src[i].nr;
+        uint64_t bytes = src[i].nr * src[i].nc * (uint64_t)rt_st_dtypes[t->dtype].size;
+        if (bytes > max_bytes) max_bytes = bytes;
     }
     if (K == 0 || K % (uint64_t)group != 0 || N > 0x7fffffffULL || K > 0x7fffffffULL) {
         RT_ST_ERR("ERR_INVALID_ARG", "K must be a positive multiple of the group size");
@@ -2576,12 +2672,11 @@ static bool rt_st_quant_w4(RtState *st, RtStState *s, RtStFile *f, char **names,
     }
     uint32_t row_off = 0;
     for (int i = 0; ok && i < nnames; ++i) {
-        const RtStTensor *t = &f->tensors[idx[i]];
-        const RtStShard *sh = &f->shards[t->shard];
-        ok = rt_st_upload(st, s, sh, sh->data_off + t->begin, t->end - t->begin, raw, NULL, errcode, errbuf, errsz);
+        const RtStTensor *t = &f->tensors[src[i].idx];
+        ok = rt_st_quant_upload(st, s, f, &src[i], raw, errcode, errbuf, errsz);
         if (!ok) break;
         int sdt = rt_st_float_code((RtDtype)rt_st_dtypes[t->dtype].rt);
-        uint32_t rows = (uint32_t)t->shape[0];
+        uint32_t rows = (uint32_t)src[i].nr;
         void *params[] = {&raw, &sdt, &pc, &ps, &rows, &k32, &g32, &row_off, &err};
         uint64_t threads = (uint64_t)rows * (k32 / g32) * 32u;
         ok = rt_st_launch(st, s->fn_quant, threads, params, errcode, errbuf, errsz) > 0;
@@ -2609,10 +2704,150 @@ static bool rt_st_quant_w4(RtState *st, RtStState *s, RtStFile *f, char **names,
             ok = false;
         }
     }
+    if (!ok && !st->poisoned) (void)rt_cuda_sync(st);
     if (raw) rt_cuda_free_dev(st, raw, raw_alloc);
     if (cbuf) rt_cuda_free_dev(st, cbuf, cbuf_alloc);
     if (err) rt_cuda_free_dev(st, err, err_alloc);
     if (ok) s->tensors_loaded += (uint64_t)nnames;
+    return ok;
+}
+
+static bool rt_st_quant_w4_slice(RtState *st, RtStState *s, RtStFile *f, const char *name, RtSlot *codes,
+                                 RtSlot *scales, int group, uint64_t row_off, uint64_t nrows, uint64_t col_off,
+                                 uint64_t ncols, char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_st_cuda_ok(st) || !rt_w4t_supported(st)) {
+        RT_ST_ERR("ERR_UNSUPPORTED", "SAFETENSORS_LOAD_QUANT_W4_SLICE requires an sm_80+ CUDA device");
+        return false;
+    }
+    if (group != 32 && group != 64 && group != 128) {
+        RT_ST_ERR("ERR_INVALID_ARG", "group must be 32, 64 or 128");
+        return false;
+    }
+    int ti = rt_st_lookup(f, name);
+    if (ti < 0) {
+        RT_ST_ERR("ERR_NOT_FOUND", "tensor %.200s not found", name);
+        return false;
+    }
+    const RtStTensor *t = &f->tensors[ti];
+    int rt_dt = rt_st_dtypes[t->dtype].rt;
+    int sdt = rt_dt >= 0 ? rt_st_float_code((RtDtype)rt_dt) : -1;
+    if (t->rank != 2 || sdt < 0) {
+        RT_ST_ERR("ERR_INVALID_ARG", "tensor %.200s must be a 2-D f32/bf16/f16 matrix", name);
+        return false;
+    }
+    if (nrows == 0 || ncols == 0 || row_off > t->shape[0] || nrows > t->shape[0] - row_off ||
+        col_off > t->shape[1] || ncols > t->shape[1] - col_off ||
+        ncols % (uint64_t)group != 0 || nrows > 0x7fffffffULL || ncols > 0x7fffffffULL) {
+        RT_ST_ERR("ERR_INVALID_ARG", "invalid W4 slice geometry for %.200s", name);
+        return false;
+    }
+    uint64_t code_words = nrows * ((ncols + 7u) / 8u);
+    uint64_t nscales = nrows * (ncols / (uint64_t)group);
+    if (!codes->is_cuda || (codes->dtype != DT_U32 && codes->dtype != DT_I32) || (uint64_t)codes->numel != code_words ||
+        !scales->is_cuda || scales->dtype != DT_F32 || (uint64_t)scales->numel != nscales || codes == scales) {
+        RT_ST_ERR("ERR_INVALID_ARG", "codes must be u32/i32[%" PRIu64 "], scales f32[%" PRIu64 "]",
+                  code_words, nscales);
+        return false;
+    }
+    if (!rt_st_ensure_module(st, s, errcode, errbuf, errsz)) return false;
+
+    uint64_t es = (uint64_t)rt_st_dtypes[t->dtype].size;
+    uint64_t dst_row_bytes = ncols * es;
+    uint64_t src_row_bytes = t->shape[1] * es;
+    uint64_t total_slice_bytes = nrows * dst_row_bytes;
+    uint64_t raw_cap = 16ULL * 1024ULL * 1024ULL;
+    if (raw_cap < dst_row_bytes) raw_cap = dst_row_bytes;
+    if (raw_cap > total_slice_bytes) raw_cap = total_slice_bytes;
+    uint32_t chunk_rows = (uint32_t)(raw_cap / dst_row_bytes);
+    if (chunk_rows < 1u) chunk_rows = 1u;
+    if ((uint64_t)chunk_rows > nrows) chunk_rows = (uint32_t)nrows;
+
+    CUdeviceptr raw = 0, err = 0;
+    size_t raw_alloc = 0, err_alloc = 0;
+    bool ok = rt_cuda_alloc_dev(st, (size_t)((uint64_t)chunk_rows * dst_row_bytes), &raw, &raw_alloc) &&
+              rt_cuda_alloc_dev(st, 4, &err, &err_alloc);
+    if (!ok) {
+        RT_ST_ERR("ERR_OOM", "temporary device buffers for slice quantization could not be allocated");
+    }
+    if (ok && st->cu.cuMemsetD32Async(err, 0u, 1, st->cu.stream) != CUDA_SUCCESS) {
+        RT_ST_ERR("ERR_CUDA", "cuMemsetD32Async failed");
+        ok = false;
+    }
+    const RtStShard *sh = &f->shards[t->shard];
+    CUdeviceptr pc = codes->dev_ptr, ps = scales->dev_ptr;
+    uint32_t k32 = (uint32_t)ncols, g32 = (uint32_t)group;
+    bool full_cols = (col_off == 0 && ncols == t->shape[1]);
+    for (uint32_t r0 = 0; ok && r0 < (uint32_t)nrows; r0 += chunk_rows) {
+        uint32_t take = (uint32_t)nrows - r0;
+        if (take > chunk_rows) take = chunk_rows;
+        uint64_t off = sh->data_off + t->begin + (row_off + (uint64_t)r0) * src_row_bytes;
+        if (full_cols) {
+            ok = rt_st_upload(st, s, sh, off, (uint64_t)take * dst_row_bytes, raw, NULL, errcode, errbuf, errsz);
+        } else {
+            ok = rt_st_upload_strided_rows(st, s, sh, off, take, src_row_bytes, col_off * es, dst_row_bytes,
+                                           dst_row_bytes, raw, errcode, errbuf, errsz);
+        }
+        if (!ok) break;
+        void *params[] = {&raw, &sdt, &pc, &ps, &take, &k32, &g32, &r0, &err};
+        uint64_t threads = (uint64_t)take * (uint64_t)(k32 / g32) * 32u;
+        ok = rt_st_launch(st, s->fn_quant, threads, params, errcode, errbuf, errsz) > 0;
+    }
+    uint32_t flag = 0;
+    if (ok) {
+        bool cp = st->cu.cuMemcpyDtoHAsync_v2 && st->cu.cuMemcpyDtoHAsync_v2(&flag, err, 4, st->cu.stream) == CUDA_SUCCESS;
+        CUresult sr = cp ? rt_cuda_sync(st) : CUDA_SUCCESS;
+        if (cp && sr == RT_CUDA_ERROR_DIST_TIMEOUT && !st->poisoned) {
+            RT_ST_ERR("ERR_DIST_TIMEOUT", "quantization error-flag readback timed out behind a comm join");
+            ok = false;
+        } else if (!cp || sr != CUDA_SUCCESS) {
+            st->poisoned = true;
+            RT_ST_ERR("ERR_SESSION_POISONED", "quantization error-flag readback failed");
+            ok = false;
+        } else if (flag) {
+            RT_ST_ERR("ERR_INVALID_ARG", "non-finite weights found while quantizing slice");
+            ok = false;
+        }
+    }
+    if (!ok && !st->poisoned) (void)rt_cuda_sync(st);
+    if (raw) rt_cuda_free_dev(st, raw, raw_alloc);
+    if (err) rt_cuda_free_dev(st, err, err_alloc);
+    if (ok) s->tensors_loaded++;
+    return ok;
+}
+
+static bool rt_st_load_slice_into(RtState *st, RtStState *s, RtStFile *f, const char *name, RtSlot *dst,
+                                  uint64_t row_off, uint64_t nrows, uint64_t col_off, uint64_t ncols,
+                                  char *errcode, char *errbuf, size_t errsz) {
+    int ti = rt_st_lookup(f, name);
+    if (ti < 0) {
+        RT_ST_ERR("ERR_NOT_FOUND", "tensor %.200s not found", name);
+        return false;
+    }
+    const RtStTensor *t = &f->tensors[ti];
+    const RtStDtypeInfo *fd = &rt_st_dtypes[t->dtype];
+    if (t->rank != 2 || fd->rt < 0 || (RtDtype)fd->rt != dst->dtype || !dst->is_cuda) {
+        RT_ST_ERR("ERR_DTYPE", "SAFETENSORS_LOAD_SLICE_INTO requires a 2-D tensor matching the CUDA slot dtype");
+        return false;
+    }
+    if (nrows == 0 || ncols == 0 || row_off > t->shape[0] || nrows > t->shape[0] - row_off ||
+        col_off > t->shape[1] || ncols > t->shape[1] - col_off || nrows > (uint64_t)dst->numel / ncols) {
+        RT_ST_ERR("ERR_INVALID_ARG", "slice [%" PRIu64 "+%" PRIu64 ", %" PRIu64 "+%" PRIu64 "] invalid for %.200s",
+                  row_off, nrows, col_off, ncols, name);
+        return false;
+    }
+    uint64_t es = (uint64_t)fd->size;
+    uint64_t src_row_bytes = t->shape[1] * es;
+    uint64_t copy_bytes = ncols * es;
+    const RtStShard *sh = &f->shards[t->shard];
+    uint64_t off = sh->data_off + t->begin + row_off * src_row_bytes;
+    bool ok;
+    if (col_off == 0 && ncols == t->shape[1]) {
+        ok = rt_st_upload(st, s, sh, off, nrows * copy_bytes, dst->dev_ptr, NULL, errcode, errbuf, errsz);
+    } else {
+        ok = rt_st_upload_strided_rows(st, s, sh, off, nrows, src_row_bytes, col_off * es, copy_bytes, copy_bytes,
+                                       dst->dev_ptr, errcode, errbuf, errsz);
+    }
+    if (ok) s->tensors_loaded++;
     return ok;
 }
 
@@ -3195,11 +3430,16 @@ RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, const char *ver
         }
         RtDtype dt;
         if (strcmp(toks[5], "raw") == 0) {
-            if (rt_st_dtypes[t->dtype].rt < 0) {
+            if (rt_st_dtypes[t->dtype].rt >= 0) {
+                dt = (RtDtype)rt_st_dtypes[t->dtype].rt;
+            } else if (rt_st_dtypes[t->dtype].size == 1 &&
+                       (strcmp(rt_st_dtypes[t->dtype].name, "F8_E4M3") == 0 ||
+                        strcmp(rt_st_dtypes[t->dtype].name, "F8_E5M2") == 0)) {
+                dt = DT_U8;
+            } else {
                 RT_ST_ERR("ERR_DTYPE", "%s tensors have no runtime dtype", rt_st_dtypes[t->dtype].name);
                 return -1;
             }
-            dt = (RtDtype)rt_st_dtypes[t->dtype].rt;
         } else if (!rt_parse_dtype(toks[5], &dt)) {
             RT_ST_ERR("ERR_PARSE", "bad dtype");
             return -1;
@@ -3233,6 +3473,38 @@ RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, const char *ver
         }
         return rt_st_quant_w4(st, s, f, toks + 8, ntoks - 8, packed, scales, codes, group, errcode, errbuf, errsz)
                    ? 1 : -1;
+    }
+    if (strcmp(op, "LOAD_QUANT_W4_SLICE") == 0) {
+        uint64_t hc = 0, hs = 0, row_off = 0, nrows = 0, col_off = 0, ncols = 0;
+        int group = 0;
+        if (ntoks != 12 || !rt_parse_u64(toks[4], &hc) || !rt_parse_u64(toks[5], &hs) ||
+            !rt_parse_int(toks[6], &group) || !rt_parse_u64(toks[7], &row_off) ||
+            !rt_parse_u64(toks[8], &nrows) || !rt_parse_u64(toks[9], &col_off) || !rt_parse_u64(toks[10], &ncols)) {
+            RT_ST_ERR("ERR_PARSE", "SAFETENSORS_LOAD_QUANT_W4_SLICE expects fid codes scales group r0 nr c0 nc name");
+            return -1;
+        }
+        RtSlot *codes = rt_lookup_handle(st, hc), *scales = rt_lookup_handle(st, hs);
+        if (!codes || !scales) {
+            RT_ST_ERR("ERR_STALE_HANDLE", "SAFETENSORS_LOAD_QUANT_W4_SLICE: invalid handle");
+            return -1;
+        }
+        return rt_st_quant_w4_slice(st, s, f, toks[11], codes, scales, group, row_off, nrows, col_off, ncols,
+                                    errcode, errbuf, errsz) ? 1 : -1;
+    }
+    if (strcmp(op, "LOAD_SLICE_INTO") == 0) {
+        uint64_t hd = 0, row_off = 0, nrows = 0, col_off = 0, ncols = 0;
+        if (ntoks != 10 || !rt_parse_u64(toks[5], &hd) || !rt_parse_u64(toks[6], &row_off) ||
+            !rt_parse_u64(toks[7], &nrows) || !rt_parse_u64(toks[8], &col_off) || !rt_parse_u64(toks[9], &ncols)) {
+            RT_ST_ERR("ERR_PARSE", "SAFETENSORS_LOAD_SLICE_INTO expects fid name dst r0 nr c0 nc");
+            return -1;
+        }
+        RtSlot *dst = rt_lookup_handle(st, hd);
+        if (!dst) {
+            RT_ST_ERR("ERR_STALE_HANDLE", "SAFETENSORS_LOAD_SLICE_INTO: invalid destination");
+            return -1;
+        }
+        return rt_st_load_slice_into(st, s, f, toks[4], dst, row_off, nrows, col_off, ncols,
+                                     errcode, errbuf, errsz) ? 1 : -1;
     }
     RT_ST_ERR("ERR_PARSE", "unknown SAFETENSORS verb");
     return -1;

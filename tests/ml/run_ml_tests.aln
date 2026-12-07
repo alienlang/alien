@@ -1970,6 +1970,21 @@
     (run-modes repo-dir alien "m11_llama3_8b_serve_test" "tests/ml/m11_llama3_8b_serve_test.aln"
       nil "M11_ALL_TESTS_PASSED" (list 'o1))))
 
+;; Runs Wave 5+6 physical GPU suites stacked over core ML & RecSys CUDA gates.
+(def- run-w56-gpu-suites (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
+  (let ((_tmp tmp-dir)
+        (env (physical-gpu-env)))
+    (->> tally
+      (run-marker-check repo-dir "cuda native W8A8 SmoothQuant INT8 engine (m11)"
+        (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_w8a8_test.aln" "--run" "main")
+        env "M11_W8A8_ALL_TESTS_PASSED")
+      (run-marker-check repo-dir "cuda 2:4 structured sparsity mma.sp engine (m11)"
+        (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_sparse24_test.aln" "--run" "main")
+        env "M11_SPARSE24_TESTS_PASSED")
+      (run-marker-check repo-dir "cuda alien-quant universal quantizer & Wanda 2:4 suite (m11)"
+        (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/m11_alien_quant_test.aln" "--run" "xa-cli-main")
+        env "M11_ALIEN_QUANT_PASSED"))))
+
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)
   (cond
@@ -1985,7 +2000,8 @@
          (run-serve-gpu-modes repo-dir alien "--require-gpu --skip-mock" (list 'o1))
          (run-fp8-recsys repo-dir alien "M13_FP8_CUDA_GRAPH_PASSED" (list 'o1)
            (cons (cons "ALIEN_ML_FP8_GPU" "1") (physical-gpu-env)))
-         (run-cuda-parity repo-dir alien tmp-dir))))
+         (run-cuda-parity repo-dir alien tmp-dir)
+         (run-w56-gpu-suites repo-dir alien tmp-dir))))
     ((equal section "multigpu")
      (run-multigpu repo-dir alien tmp-dir (tally-init)))
     ((equal section "m8_llama")

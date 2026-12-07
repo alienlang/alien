@@ -59,14 +59,18 @@ typedef enum {
     CUDA_R_32F = 0,
     CUDA_R_64F = 1,
     CUDA_R_16F = 2,
+    CUDA_R_8I = 3,
+    CUDA_R_32I = 10,
     CUDA_R_16BF = 14,
     CUDA_R_8F_E4M3 = 28
 } cudaDataType_t;
 
 typedef enum {
     CUBLAS_COMPUTE_32F = 68,
+    CUBLAS_COMPUTE_32F_FAST_TF32 = 77,
     CUBLAS_COMPUTE_32F_PEDANTIC = 69,
-    CUBLAS_COMPUTE_64F = 70
+    CUBLAS_COMPUTE_64F = 70,
+    CUBLAS_COMPUTE_32I = 72
 } cublasComputeType_t;
 
 typedef enum {
@@ -75,6 +79,7 @@ typedef enum {
 } cublasGemmAlgo_t;
 
 #define CUBLAS_STATUS_SUCCESS 0
+#define CUBLAS_STATUS_EXECUTION_FAILED 13
 
 typedef int ncclResult_t;
 typedef struct ncclComm *ncclComm_t;
