@@ -198,17 +198,31 @@
                (t (bad 'bad-method "invalid method override")))))
       (res/Ok method)))
 
-  (def- singleton-p ((key str)) -> bool
-    (or (equal key "host") (equal key "origin") (equal key "sec-fetch-site")
-        (equal key "content-type") (equal key "content-length") (equal key "authorization")
-        (equal key "x-csrf-token")))
+  ;; Return the bit flag (1..64) for a singleton header name (already lowercase or mixed-case), or 0 otherwise.
+  (def- singleton-bit ((raw str)) -> i64
+    (case (len raw)
+      (4 (if (or (equal raw "host") (equal (wt/ascii-lower raw) "host")) 1 0))
+      (6 (if (or (equal raw "origin") (equal (wt/ascii-lower raw) "origin")) 2 0))
+      (12 (cond
+            ((or (equal raw "content-type") (equal (wt/ascii-lower raw) "content-type")) 8)
+            ((or (equal raw "x-csrf-token") (equal (wt/ascii-lower raw) "x-csrf-token")) 64)
+            (t 0)))
+      (13 (if (or (equal raw "authorization") (equal (wt/ascii-lower raw) "authorization")) 32 0))
+      (14 (cond
+            ((or (equal raw "sec-fetch-site") (equal (wt/ascii-lower raw) "sec-fetch-site")) 4)
+            ((or (equal raw "content-length") (equal (wt/ascii-lower raw) "content-length")) 16)
+            (t 0)))
+      (else 0)))
 
-  (def- check-headers ((hs (list (pair str str))) (seen (map str bool))) -> (res/Result bool core/ParamErr)
+  ;; Scan request headers for duplicate singleton fields using a 7-bit mask (zero heap allocation).
+  (def- check-headers ((hs (list (pair str str))) (seen i64)) -> (res/Result bool core/ParamErr)
     (if (null hs) (res/Ok t)
-      (let ((key (wt/ascii-lower (car (car hs)))))
-        (cond ((not (singleton-p key)) (check-headers (cdr hs) seen))
-              ((has seen key) (res/Err (core/make-paramerr 'duplicate-header key "duplicate singleton header")))
-              (t (check-headers (cdr hs) (put seen key t)))))))
+      (let* ((raw (car (car hs))) (bit (singleton-bit raw)))
+        (cond
+          ((fx= bit 0) (check-headers (cdr hs) seen))
+          ((not (fx= (fxand seen bit) 0))
+           (res/Err (core/make-paramerr 'duplicate-header (wt/ascii-lower raw) "duplicate singleton header")))
+          (t (check-headers (cdr hs) (fxor seen bit)))))))
 
   (def params-check-headers ((req wt/WebReq)) -> (res/Result bool core/ParamErr)
-    (check-headers (wt/webreq-headers req) (map))))
+    (check-headers (wt/webreq-headers req) 0)))

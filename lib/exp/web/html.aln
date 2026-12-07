@@ -10,14 +10,14 @@
   (export
     HtmlAttr AAttr AUrl AData AAria ABool
     HtmlNode HText HElem HFrag HJsonScript HScriptBootstrap
-    SafeHtml safehtml-bytes safehtml-part-count safehtml-push-part!
+    SafeHtml safehtml-bytes safehtml-byte-len safehtml-chunks-list safehtml-part-count safehtml-push-part!
     SafeHtmlBuilder html-builder-new html-sb-open html-sb-attr html-sb-attr-url html-sb-attr-id html-sb-end-open
     html-sb-text html-sb-int html-sb-close html-sb-finish
     HTML-MAX-BUILDER-BYTES html-builder-new-with-limit html-sb-finish-checked
     html-sb-data html-sb-aria html-sb-bool html-sb-doctype html-sb-live-root-open html-sb-json-script
     html-sb-bootstrap html-sb-open-class html-sb-leaf html-sb-embed html-sb-embed-checked
     html-sb-run html-prog-tag-code html-prog-attr-code html-prog-char html-int-text
-    DxFrame html-dx-frame DxKid DxRep DxDoc html-dx-render
+    DxFrame html-dx-frame DxKid DxRep DxDoc html-dx-render html-dx-render-flat
     SafeHtmlFragment safehtml-to-fragment safehtml-fragment-bytes
     ScriptManifest make-scriptmanifest scriptmanifest-entries
     html-tag-allowed-p html-void-tag-p html-rcdata-tag-p html-attr-allowed-p html-url-attr-p
@@ -31,6 +31,7 @@
 
   (import result :as res)
   (import exp.json :as json)
+  (import exp.web.html_escape :as esc)
 
   ;; Deferred auto-escaped table page: the escaped link-text row tails are computed once at mint time, and rows are
   ;; rendered from the pure cell functions only when the document is serialized (see safehtml-push-part!).
@@ -50,6 +51,8 @@
   ;; make-safehtml and every accessor are intentionally unexported so no external module can forge HTML bytes.
   (struct SafeHtml
     (raw str)
+    (chunks (list str))
+    (nbytes i64)
     (page (? (TablePage !pure)))
     (parts i64)
     (max-depth i64)
@@ -60,6 +63,25 @@
     (has-dup-script-id bool)
     (has-live-root bool))
 
+  ;; Materialize a non-deferred SafeHtml's raw bytes (zero-copy when already a single string).
+  (def- doc-raw-str ((doc SafeHtml)) -> str
+    (if (null (safehtml-chunks doc)) (safehtml-raw doc) (bytes-concat (safehtml-chunks doc))))
+
+  ;; Exact byte length of a non-deferred SafeHtml without concatenating chunks (-1 for deferred TablePage).
+  (def safehtml-byte-len ((doc SafeHtml)) -> i64
+    (if (null (safehtml-page doc)) (safehtml-nbytes doc) -1))
+
+  ;; Ordered non-empty byte chunks of a non-deferred SafeHtml (empty list for deferred TablePage).
+  (def safehtml-chunks-list ((doc SafeHtml)) -> (list str)
+    (cond
+      ((not (null (safehtml-page doc))) nil)
+      ((not (null (safehtml-chunks doc))) (safehtml-chunks doc))
+      (t (list (safehtml-raw doc)))))
+
+  ;; Prepend each chunk of xs (in order) onto reversed chunk accumulator cs.
+  (def- prepend-chunks-rev ((xs (list str)) (cs (list str))) -> (list str)
+    (if (null xs) cs (prepend-chunks-rev (cdr xs) (cons (car xs) cs))))
+
   ;; Opaque materialized stream patch: finished bytes only (zero closures, so ACR send-safe), minted exclusively by
   ;; safehtml-to-fragment from a doc-root-free, live-root-free, duplicate-free SafeHtml of depth <= 128, <= 256 KiB.
   (struct SafeHtmlFragment
@@ -69,14 +91,8 @@
     (contains-interactive bool)
     (script-ids (list str)))
 
-  ;; Local ASCII lowercase helper (keeps exp.web.html dependency-free from exp.web.types).
-  (def- html-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((b (byte s i)))
-        (html-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-  (def- html-ascii-lower ((s str)) -> str
-    (html-lower-loop s 0 (len s) (strbuf-new (len s))))
+  ;; Local ASCII lowercase helper delegating to exp.web.html_escape.
+  (def- html-ascii-lower ((s str)) -> str (esc/html-ascii-lower s))
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Closed HtmlNode & HtmlAttr ADTs + Static Script Manifest
@@ -171,31 +187,11 @@
     (let ((n (len s)))
       (and (fx> n 0) (fx<= n 64) (suffix-loop s 0 n))))
 
-  ;; Strip C0/DEL control bytes before ID/name clobber checks so control stripping cannot synthesize reserved names.
-  (def- strip-ctl-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((b (byte s i)))
-        (if (or (fx<= b 31) (fx= b 127))
-          (strip-ctl-loop s (fx+ i 1) n sb)
-          (strip-ctl-loop s (fx+ i 1) n (strbuf-push-byte! sb b))))))
-
   ;; True iff normalized id/name collides with the reserved aw-* server prefix or DOM clobbering globals.
-  (def html-reserved-dom-id-p ((s str)) -> bool
-    (let* ((clean (strip-ctl-loop s 0 (len s) (strbuf-new (len s))))
-           (lo (html-ascii-lower clean)))
-      (or (and (fx>= (len lo) 3) (string-eq-at lo 0 "aw-"))
-          (equal lo "location") (equal lo "document") (equal lo "window")
-          (equal lo "cookie") (equal lo "domain") (equal lo "forms")
-          (equal lo "scripts") (equal lo "body") (equal lo "head")
-          (equal lo "top") (equal lo "parent") (equal lo "self")
-          (equal lo "getelementbyid") (equal lo "addeventlistener")
-          (equal lo "queryselector") (equal lo "createelement"))))
+  (def html-reserved-dom-id-p ((s str)) -> bool (esc/html-reserved-dom-id-p s))
 
   ;; Unambiguously namespace user-controlled id/name values with "u-" after control stripping (universal DOM-clobber defense).
-  (def html-sanitize-user-id ((s str)) -> str
-    (let ((clean (strip-ctl-loop s 0 (len s) (strbuf-new (len s)))))
-      (cat "u-" clean)))
+  (def html-sanitize-user-id ((s str)) -> str (esc/html-sanitize-user-id s))
 
   ;; Verify HJsonScript reserved ID syntax: ^aw-[a-z0-9_-]{1,60}$.
   (def- json-id-loop ((s str) (i i64) (n i64)) -> bool
@@ -314,286 +310,32 @@
   (def html-int-text ((i i64)) -> str (str i))
 
   ;; ---------------------------------------------------------------------------
-  ;; 3. Hardened URL Validation (Neutralizing WHATWG Control-Stripping & // Bypass)
+  ;; 3 & 4. Hardened URL Validation & SWAR !strbuf Escapers (delegated to exp.web.html_escape)
   ;; ---------------------------------------------------------------------------
 
   ;; True iff s contains any C0/DEL control byte (0x00..0x1F, 0x7F) or backslash '\' (92).
-  (def- url-has-bad-byte-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      nil
-      (let ((b (byte s i)))
-        (if (or (fx<= b 31) (fx= b 127) (fx= b 92))
-          t
-          (url-has-bad-byte-p s (fx+ i 1) n)))))
-
-  ;; Zero-allocation case-insensitive ASCII prefix match on s[0..pn).
-  (def- starts-ci-loop ((s str) (pfx str) (i i64) (pn i64)) -> bool
-    (if (fx>= i pn)
-      t
-      (let* ((b (byte s i))
-             (lo (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
-        (if (fx= lo (byte pfx i))
-          (starts-ci-loop s pfx (fx+ i 1) pn)
-          nil))))
-
-  ;; True iff s starts with lowercase ASCII prefix pfx case-insensitively (zero allocations).
-  (def- starts-ci-p ((s str) (pfx str)) -> bool
-    (let ((pn (len pfx)))
-      (and (fx>= (len s) pn) (starts-ci-loop s pfx 0 pn))))
+  (def- url-has-bad-byte-p ((s str) (i i64) (n i64)) -> bool (esc/html-url-has-bad-byte-p s i n))
 
   ;; True iff s is a local-only single-slash path ("/..." with second byte neither '/' nor '\').
-  (def- local-single-slash-p ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx> n 0)
-           (fx= (byte s 0) 47)
-           (or (fx= n 1) (and (not (fx= (byte s 1) 47)) (not (fx= (byte s 1) 92)))))))
+  (def- local-single-slash-p ((s str)) -> bool (esc/html-local-single-slash-p s))
 
   ;; Validate URL against strict allowlist; checks https:// and / first (common case), rejects controls, \, and //.
-  (def html-safe-url ((u str)) -> str
-    (let ((n (len u)))
-      (cond
-        ((fx= n 0) "#blocked-url")
-        ((url-has-bad-byte-p u 0 n) "#blocked-url")
-        ((and (fx>= n 2) (fx= (byte u 0) 47) (fx= (byte u 1) 47)) "#blocked-url")
-        ((or (starts-ci-p u "https://")
-             (local-single-slash-p u)
-             (starts-ci-p u "http://")
-             (starts-ci-p u "mailto:")
-             (and (fx>= n 2) (string-eq-at u 0 "./"))
-             (and (fx>= n 3) (string-eq-at u 0 "../"))
-             (fx= (byte u 0) 35)
-             (fx= (byte u 0) 63))
-         u)
-        (t "#blocked-url"))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 4. High-Speed Single-Buffer !strbuf Escapers (Single-Comparison Fast Path)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Entity for one of the 5 HTML special bytes (& < > " '), shared by the text, attribute and builder escapers.
-  (def- html-entity ((b i64)) -> str
-    (case b
-      (38 "&amp;")
-      (60 "&lt;")
-      (62 "&gt;")
-      (34 "&quot;")
-      (else "&#x27;")))
-
-  ;; Flush the pending clean source run s[rs..i) with one bulk copy (a 1-byte run is a cheaper single-byte push).
-  (def- flush-run! ((s str) (rs i64) (i i64) (sb !strbuf)) -> !strbuf
-    (cond
-      ((fx>= rs i) sb)
-      ((fx= (fx+ rs 1) i) (strbuf-push-byte! sb (byte s rs)))
-      (t (strbuf-push-slice! sb s rs i))))
-
-  ;; True iff byte b is one of the 5 HTML specials. All of them are <= 62, so one compare clears every other byte
-  ;; and a 63-entry class string (1 = special) replaces the 5-way compare chain for the rest.
-  (def- html-special-p ((b i64)) -> bool
-    (and (fx<= b 62) (fx= (byte "000000000000000000000000000000000010001100000000000000000000101" b) 49)))
-
-  ;; Append the k = sh / 8 (0..6) pending bytes of the output word acc with at most two inline word stores.
-  (def- flush-acc! ((sb !strbuf) (acc i64) (sh i64)) -> !strbuf
-    (cond
-      ((fx= sh 0) sb)
-      ((fx= sh 8) (strbuf-push-byte! sb acc))
-      ((fx= sh 16) (strbuf-push-u16! sb acc))
-      ((fx= sh 32) (strbuf-push-u32! sb acc))
-      ((fx= sh 24) (strbuf-push-byte! (strbuf-push-u16! sb acc) (fxshr acc 16)))
-      ((fx= sh 40) (strbuf-push-byte! (strbuf-push-u32! sb acc) (fxshr acc 32)))
-      (t (strbuf-push-u16! (strbuf-push-u32! sb acc) (fxshr acc 32)))))
-
-  ;; Shift the nb-bit little-endian byte string v (nb <= 56) into the output word acc at bit sh, appending the word
-  ;; with one inline 7-byte store when it fills, and bind the new state to acc2 / sh2 / sb2 around body. fxshl
-  ;; wraps at 61 bits, so the low 56 bits of the merged word stay exact and v >> (56 - sh) is the spilled rest.
-  (defmacro acc-append (acc sh sb v nb acc2 sh2 sb2 body)
-    `(let* ((v# ,v)
-            (t# (fx+ ,sh ,nb))
-            (m# (fxor ,acc (fxshl v# ,sh))))
-       (if (fx< t# 56)
-         (let ((,acc2 m#) (,sh2 t#) ((,sb2 !strbuf) ,sb)) ,body)
-         (let* (((,sb2 !strbuf) (strbuf-push-u56! ,sb (fxand m# 72057594037927935)))
-                (,acc2 (fxshr v# (fx- 56 ,sh)))
-                (,sh2 (fx- t# 56)))
-           ,body))))
-
-  ;; Nonzero iff some byte of the 7-byte word v is zero (the haszero borrow test with the 0x01 broadcast, the
-  ;; all-ones 56-bit mask and the 0x80 high-bit mask). Its lowest set bit is exactly bit 7 of the lowest zero byte.
-  (defmacro swar-zero (v)
-    `(let ((v# ,v))
-       (fxand (fxand (fx- v# 282578800148737) (fxxor v# 72057594037927935)) 36170086419038336)))
-
-  ;; Byte mask of the HTML specials (& < > " ') and "#" in the 7-byte word w: b | 5 = 0x27 exactly for " # & ' and
-  ;; b | 2 = 0x3e exactly for < >. Zero proves all 7 bytes clean; otherwise the lowest set bit marks the first one.
-  (defmacro swar-special (w)
-    `(let ((w# ,w))
-       (fxor (swar-zero (fxxor (fxor w# 1412894000743685) 11020573205800743))
-             (swar-zero (fxxor (fxor w# 565157600297474) 17519885609221694)))))
-
-  ;; Byte index (0..6) of the single set bit 8p + 7 of low.
-  (defmacro low-byte-index (low)
-    `(let ((l# ,low))
-       (if (fx< l# 4294967296)
-         (if (fx< l# 65536) (if (fx< l# 256) 0 1) (if (fx< l# 16777216) 2 3))
-         (if (fx< l# 281474976710656) (if (fx< l# 1099511627776) 4 5) 6))))
-
-  ;; Little-endian word of the k (0..6) bytes s[i..i+k), for strings too short for one 7-byte load.
-  (def- small-word ((s str) (i i64) (k i64) (j i64) (w i64)) -> i64
-    (if (fx>= j k) w (small-word s i k (fx+ j 1) (fxor w (fxshl (byte s (fx+ i j)) (fx* 8 j))))))
-
-  ;; End of the run of whole clean 7-byte words of s starting at j (j itself when the word at j is not clean or
-  ;; does not fit before n).
-  (def- clean-words-end ((s str) (j i64) (n i64)) -> i64
-    (if (and (fx<= (fx+ j 7) n) (fx= (swar-special (bytes-u56-at s j)) 0)) (clean-words-end s (fx+ j 7) n) j))
-
-  ;; Continue the escaper at a clean 7-byte word w = s[i..i+7) with 14+ bytes left: a run of 3+ clean words is
-  ;; bulk-copied after flushing the output word, a shorter one merges w and resumes the scan after it.
-  (def- push-clean-words! ((s str) (i i64) (n i64) (acc i64) (sh i64) (w i64) (sb !strbuf)) -> !strbuf
-    (let ((j (clean-words-end s (fx+ i 7) n)))
-      (if (fx>= (fx- j i) 21)
-        (push-escaped-loop s j n 0 0 (strbuf-push-slice! (flush-acc! sb acc sh) s i j))
-        (acc-append acc sh sb w 56 a1 s1 b1 (push-escaped-loop s (fx+ i 7) n a1 s1 b1)))))
-
-  ;; HTML text escaper into !strbuf through a 7-byte output word (see acc-append), so a string costs about one
-  ;; inline append per 7 output bytes plus the final flush. Each step loads the next (up to) 7 input bytes as one
-  ;; word: a clean word is merged whole; otherwise its clean prefix and the entity of its first special byte are
-  ;; merged and the scan resumes after that byte ("#", the one non-special the word test flags, stays verbatim).
-  ;; A clean run of 3+ whole words is bulk-copied after flushing the word instead.
-  ;; The last 1..6 bytes of a string of 7+ bytes are re-read as the tail of the final 7-byte word.
-  (def- push-escaped-loop ((s str) (i i64) (n i64) (acc i64) (sh i64) (sb !strbuf)) -> !strbuf
-    (let ((k (fx- n i)))
-      (if (fx<= k 0)
-        (flush-acc! sb acc sh)
-        (let* ((kk (if (fx> k 7) 7 k))
-               (w (cond
-                    ((fx>= k 7) (bytes-u56-at s i))
-                    ((fx>= n 7) (fxshr (bytes-u56-at s (fx- n 7)) (fx* 8 (fx- 7 k))))
-                    (t (small-word s i k 0 0))))
-               (z (swar-special w)))
-          (if (fx= z 0)
-            (if (fx>= k 14)
-              (push-clean-words! s i n acc sh w sb)
-              (acc-append acc sh sb w (fx* 8 kk) a1 s1 b1 (push-escaped-loop s (fx+ i kk) n a1 s1 b1)))
-            (let* ((p (low-byte-index (fxand z (fx- 0 z))))
-                   (b (fxand (fxshr w (fx* 8 p)) 255)))
-              (if (fx= b 35)
-                (acc-append acc sh sb (fxand w (fx- (fxshl 1 (fx* 8 (fx+ p 1))) 1)) (fx* 8 (fx+ p 1)) a1 s1 b1
-                  (push-escaped-loop s (fx+ (fx+ i p) 1) n a1 s1 b1))
-                (let* ((e (cond
-                            ((fx= b 60) 997485606)
-                            ((fx= b 62) 997484326)
-                            ((fx= b 38) 255289286950)
-                            ((fx= b 34) 65371272212774)
-                            (t 65108255974182)))
-                       (eb (cond ((fx> b 59) 32) ((fx= b 38) 40) (t 48)))
-                       (pb (fx* 8 p))
-                       (pre (fxand w (fx- (fxshl 1 pb) 1))))
-                  (if (fx<= (fx+ pb eb) 56)
-                    (acc-append acc sh sb (fxor pre (fxshl e pb)) (fx+ pb eb) a1 s1 b1
-                      (push-escaped-loop s (fx+ (fx+ i p) 1) n a1 s1 b1))
-                    (acc-append acc sh sb pre pb a1 s1 b1
-                      (acc-append a1 s1 b1 e eb a2 s2 b2 (push-escaped-loop s (fx+ (fx+ i p) 1) n a2 s2 b2))))))))))))
+  (def html-safe-url ((u str)) -> str (esc/html-safe-url u))
 
   ;; Stream HTML-escaped text directly into !strbuf with zero intermediate string allocations.
-  (def strbuf-push-html-text! ((sb !strbuf) (s str)) -> !strbuf
-    (push-escaped-loop s 0 (len s) 0 0 sb))
-
-  ;; True iff the 7-byte word w needs no attribute escaping: no HTML special or "#" (swar-special), no C0 control
-  ;; (byte - 0x20 borrows) and no DEL (byte ^ 0x7f is zero); bytes >= 0x80 are clean.
-  (def- attr-clean-word-p ((w i64)) -> bool
-    (and (fx= (swar-special w) 0)
-         (fx= (fxand (fxand (fx- w 9042521604759584) (fxxor w 72057594037927935)) 36170086419038336) 0)
-         (fx= (swar-zero (fxxor w 35887507618889599)) 0)))
-
-  ;; Stream double-quoted HTML attribute value (stripping C0/DEL controls and escaping &, <, >, ", ') into !strbuf,
-  ;; skipping clean 7-byte words with one SWAR test and bulk-copying every clean run between dropped or escaped bytes.
-  (def- push-attr-loop ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      (flush-run! s run-start n sb)
-      (let ((b (byte s i)))
-        (cond
-          ((and (fx<= (fx+ i 7) n) (attr-clean-word-p (bytes-u56-at s i))) (push-attr-loop s (fx+ i 7) n run-start sb))
-          ((and (fx> b 62) (not (fx= b 127)))
-           (push-attr-loop s (fx+ i 1) n run-start sb))
-          ((or (fx<= b 31) (fx= b 127))
-           (push-attr-loop s (fx+ i 1) n (fx+ i 1) (flush-run! s run-start i sb)))
-          ((html-special-p b)
-           (push-attr-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! (flush-run! s run-start i sb) (html-entity b))))
-          (t (push-attr-loop s (fx+ i 1) n run-start sb))))))
+  (def strbuf-push-html-text! ((sb !strbuf) (s str)) -> !strbuf (esc/strbuf-push-html-text! sb s))
 
   ;; Stream an escaped HTML attribute value into !strbuf.
-  (def strbuf-push-html-attr! ((sb !strbuf) (s str)) -> !strbuf
-    (push-attr-loop s 0 (len s) 0 sb))
+  (def strbuf-push-html-attr! ((sb !strbuf) (s str)) -> !strbuf (esc/strbuf-push-html-attr! sb s))
 
-  ;; 256-entry URL byte class string: '0' clean (incl. non-ASCII), '1' needs attribute escaping (& < > " '),
-  ;; '2' blocked (C0 controls, backslash, DEL). ORing entries keeps bit 0 = escape, bit 1 = blocked.
-  (def- url-class-table () -> str
-    "2222222222222222222222222222222200100011000000000000000000001010000000000000000000000000000020000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
-
-  ;; Branch-free URL classifier, 4 bytes per step: ORs the class entries of u[i..n) and returns acc & 3, so a result
-  ;; >= 2 blocks the URL and 1 means it needs attribute escaping.
-  (def- url-class-loop ((u str) (tbl str) (i i64) (n i64) (acc i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (url-class-loop u tbl (fx+ i 4) n
-         (fxor (fxor acc (fxor (byte tbl (byte u i)) (byte tbl (byte u (fx+ i 1)))))
-               (fxor (byte tbl (byte u (fx+ i 2))) (byte tbl (byte u (fx+ i 3)))))))
-      ((fx< i n) (url-class-loop u tbl (fx+ i 1) n (fxor acc (byte tbl (byte u i)))))
-      (t (fxand acc 3))))
-
-  ;; Fast check for standard safe URL schemes: "https://" and "http://" as little-endian word compares ("http",
-  ;; "s://" and "p://"), then the case-insensitive and relative forms.
-  (def- url-scheme-ok-p ((u str) (n i64)) -> bool
-    (or (and (fx>= n 8) (fx= (bytes-u32-at u 0) 1886680168) (fx= (bytes-u32-at u 4) 791624307))
-        (local-single-slash-p u)
-        (and (fx>= n 7) (fx= (bytes-u32-at u 0) 1886680168) (fx= (bytes-u32-at u 3) 791624304))
-        (starts-ci-p u "https://")
-        (starts-ci-p u "http://")
-        (starts-ci-p u "mailto:")
-        (and (fx>= n 2) (string-eq-at u 0 "./"))
-        (and (fx>= n 3) (string-eq-at u 0 "../"))
-        (fx= (byte u 0) 35)
-        (fx= (byte u 0) 63)))
-
-  ;; Single-pass validated URL emitter: scheme allowlist, one classifier scan, then a single bulk append for clean
-  ;; URLs (attribute escaping only when the scan saw &, <, >, " or '). Output equals html-safe-url + attr escaping.
-  (def strbuf-push-safe-url! ((sb !strbuf) (u str)) -> !strbuf
-    (let ((n (len u)))
-      (if (or (fx= n 0)
-              (and (fx>= n 2) (fx= (byte u 0) 47) (fx= (byte u 1) 47))
-              (not (url-scheme-ok-p u n)))
-        (strbuf-push-str! sb "#blocked-url")
-        (let ((cls (url-class-loop u (url-class-table) 0 n 0)))
-          (cond
-            ((fx>= cls 2) (strbuf-push-str! sb "#blocked-url"))
-            ((fx= cls 1) (push-attr-loop u 0 n 0 sb))
-            (t (strbuf-push-str! sb u)))))))
-
-  ;; True iff s[i..e) holds none of the 5 HTML specials (byte at a time).
-  (def- clean-bytes-p ((s str) (i i64) (e i64)) -> bool
-    (cond
-      ((fx>= i e) t)
-      ((html-special-p (byte s i)) nil)
-      (t (clean-bytes-p s (fx+ i 1) e))))
-
-  ;; True iff s[i..n) holds none of the 5 HTML specials: each whole 7-byte word is cleared by one SWAR test (a
-  ;; flagged word is rechecked bytewise because the word test also flags "#"), the last 0..6 bytes one by one.
-  (def- clean-text-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 7) n)
-       (if (or (fx= (swar-special (bytes-u56-at s i)) 0) (clean-bytes-p s i (fx+ i 7)))
-         (clean-text-loop s (fx+ i 7) n)
-         nil))
-      (t (clean-bytes-p s i n))))
+  ;; Single-pass validated URL emitter into !strbuf.
+  (def strbuf-push-safe-url! ((sb !strbuf) (u str)) -> !strbuf (esc/strbuf-push-safe-url! sb u))
 
   ;; Escape text for HTML text context; text with no special byte is returned as s itself (zero copy).
-  (def html-escape-text ((s str)) -> str
-    (if (clean-text-loop s 0 (len s))
-      s
-      (strbuf-to-str (strbuf-push-html-text! (strbuf-new (len s)) s))))
+  (def html-escape-text ((s str)) -> str (esc/html-escape-text s))
 
   ;; Escape text for double-quoted HTML attribute context.
-  (def html-escape-attr ((s str)) -> str
-    (strbuf-to-str (strbuf-push-html-attr! (strbuf-new (len s)) s)))
+  (def html-escape-attr ((s str)) -> str (esc/html-escape-attr s))
 
   ;; Escape <, >, &, U+2028, and U+2029 inside an already-validated JSON string for <script type="application/json">.
   (def- push-json-script-loop ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf
@@ -824,8 +566,9 @@
   ;; from walks that mirror the renderer, so tree-rendered documents obey the same embed checks as builder ones.
   (def html-render-safe-with ((node HtmlNode) (mf ScriptManifest) (nonce str)) -> SafeHtml
     (let* ((m (meta-node node mf nonce 128 0 0))
-           (ids (if (fx= (fxand m 2048) 0) nil (reverse (ids-node node 128 nil)))))
-      (make-safehtml (html-render-with node mf nonce) nil 1 (fxand m 255) (not (fx= (fxand m 256) 0))
+           (ids (if (fx= (fxand m 2048) 0) nil (reverse (ids-node node 128 nil))))
+           (raw (html-render-with node mf nonce)))
+      (make-safehtml raw nil (len raw) nil 1 (fxand m 255) (not (fx= (fxand m 256) 0))
         (not (fx= (fxand m 512) 0)) (not (fx= (fxand m 1024) 0)) ids (ids-dup-p ids) nil)))
 
   ;; Render closed HtmlNode with empty manifest into an unforgeable SafeHtml document.
@@ -1528,7 +1271,7 @@
   ;; Seal b and append the pre-sealed bytes of frag, merging its metadata.
   (def- shb-embed-apply ((b SafeHtmlBuilder) (frag SafeHtml)) -> SafeHtmlBuilder
     (let ((m (safehtmlbuilder-meta b)))
-      (shb-emit-block b (safehtml-raw frag) (fx+ (shb-eff-depth b) (safehtml-max-depth frag))
+      (shb-emit-block b (doc-raw-str frag) (fx+ (shb-eff-depth b) (safehtml-max-depth frag))
         (make-shbmeta (shbmeta-max-bytes m) nil (shbmeta-max-depth m) (or (shbmeta-has-doc-root m) (safehtml-has-doc-root frag))
           (shbmeta-form-depth m) (shbmeta-interactive-depth m)
           (or (shbmeta-contains-form m) (safehtml-contains-form frag))
@@ -1541,7 +1284,7 @@
   (def html-sb-embed ((b SafeHtmlBuilder) (frag SafeHtml)) -> SafeHtmlBuilder
     (cond
       ((not (equal (embed-refusal b frag) "")) b)
-      ((shb-fits-p b (len (safehtml-raw frag))) (shb-embed-apply b frag))
+      ((shb-fits-p b (safehtml-nbytes frag)) (shb-embed-apply b frag))
       (t (shb-overflow b))))
 
   ;; Checked html-sb-embed: Err with the refusal reason, or Err "html-builder: byte limit exceeded" when frag does
@@ -1550,7 +1293,7 @@
     (let ((why (embed-refusal b frag)))
       (cond
         ((not (equal why "")) (res/Err why))
-        ((shb-fits-p b (len (safehtml-raw frag))) (res/Ok (shb-embed-apply b frag)))
+        ((shb-fits-p b (safehtml-nbytes frag)) (res/Ok (shb-embed-apply b frag)))
         (t (res/Err "html-builder: byte limit exceeded")))))
 
   ;; Close every open element (always within the cap: their close tags are reserved).
@@ -1565,9 +1308,10 @@
 
   ;; Seal a fully closed builder: one exact-capacity buffer receives every chunk; metadata is carried over.
   (def- shb-seal-doc ((b SafeHtmlBuilder)) -> SafeHtml
-    (let ((m (safehtmlbuilder-meta b))
-          ((sb !strbuf) (strbuf-new (safehtmlbuilder-total-bytes b))))
-      (make-safehtml (strbuf-to-str (push-chunks! sb (reverse (safehtmlbuilder-chunks b)))) nil 1
+    (let* ((m (safehtmlbuilder-meta b))
+           (tot (safehtmlbuilder-total-bytes b))
+           ((sb !strbuf) (strbuf-new tot)))
+      (make-safehtml (strbuf-to-str (push-chunks! sb (reverse (safehtmlbuilder-chunks b)))) nil tot nil 1
         (shbmeta-max-depth m) (shbmeta-has-doc-root m) (shbmeta-contains-form m)
         (shbmeta-contains-interactive m) (reverse (shbmeta-script-ids m)) nil (shbmeta-has-live-root m))))
 
@@ -1575,7 +1319,7 @@
   ;; overflowed its byte cap).
   (def html-sb-finish ((b SafeHtmlBuilder)) -> SafeHtml
     (let ((c (shb-close-all b)))
-      (if (shb-over-p c) (make-safehtml "" nil 1 0 nil nil nil nil nil nil) (shb-seal-doc c))))
+      (if (shb-over-p c) (make-safehtml "" nil 0 nil 1 0 nil nil nil nil nil nil) (shb-seal-doc c))))
 
   ;; html-sb-finish that reports an overflowed builder as Err instead of the empty document.
   (def html-sb-finish-checked ((b SafeHtmlBuilder)) -> (res/Result SafeHtml str)
@@ -1591,8 +1335,8 @@
       ((safehtml-has-dup-script-id doc) (res/Err "html-fragment: duplicate script id"))
       ((safehtml-has-live-root doc) (res/Err "html-fragment: live root container"))
       ((fx> (safehtml-max-depth doc) 128) (res/Err "html-fragment: depth limit"))
-      ((fx> (len (safehtml-raw doc)) 262144) (res/Err "html-fragment: larger than 256 KiB"))
-      (t (res/Ok (make-safehtmlfragment (safehtml-raw doc) (safehtml-max-depth doc) (safehtml-contains-form doc)
+      ((fx> (safehtml-nbytes doc) 262144) (res/Err "html-fragment: larger than 256 KiB"))
+      (t (res/Ok (make-safehtmlfragment (doc-raw-str doc) (safehtml-max-depth doc) (safehtml-contains-form doc)
                    (safehtml-contains-interactive doc) (safehtml-script-ids doc))))))
 
   ;; The finished bytes of a stream fragment.
@@ -1629,7 +1373,9 @@
   (data DxSeg
     (DxLit (s str) (res i64))
     (DxText (h i64) (res i64))
+    (DxInt (res i64))
     (DxAttr (op i64) (tag sym) (nm (? sym)) (x i64) (y i64) (res i64))
+    (DxFastAttr (url bool) (h i64) (res i64))
     (DxRepeat (k i64) (skip i64) (maxd i64) (flags i64))
     (DxEnd)
     (DxEmbed (k i64) (pend bool) (st (list sym)) (d i64) (res i64))
@@ -1646,7 +1392,7 @@
   (struct DxCtl (body i64) (rest (list DxFrame)) (outer DxFrame))
 
   ;; The empty document sealed for an overflowed or malformed direct program.
-  (def- dx-empty () -> SafeHtml (make-safehtml "" nil 1 0 nil nil nil nil nil nil))
+  (def- dx-empty () -> SafeHtml (make-safehtml "" nil 0 nil 1 0 nil nil nil nil nil nil))
 
   ;; c with literal markup piece s.
   (def- pc-lit ((c DxPc) (s str)) -> DxPc (dxpc-with-lit c (cons s (dxpc-lit c))))
@@ -1707,6 +1453,13 @@
         (inl (let* ((v (sub prog (fx+ i 4) next)) ((sb !strbuf) (strbuf-new (fx+ 16 (fx* 6 n))))
                     (lit (strbuf-to-str (push-prog-attr! (if (fx= op 115) 97 117) (car (dxpc-st c)) nm "" v sb))))
                (cons (if (fx= (fxand (dxpc-flags c) 16) 0) (pc-lit c lit) (pc-seg c (DxIf lit (dxpc-res c) nil))) next)))
+        ((and named (not (null nm)) (fx= (fxand (dxpc-flags c) 16) 0)
+              (let ((tag (car (dxpc-st c)))) (and (not (eq tag 'meta)) (not (eq tag 'link))))
+              (if (fx= op 97) (html-attr-allowed-p nm) (html-url-attr-p nm)))
+         (let* ((tag (car (dxpc-st c)))
+                (lead (if (and (fx= op 97) (uid-attr-p tag nm)) (cat (attr-lead nm) "u-") (attr-lead nm)))
+                (c1 (pc-seg (pc-lit c lead) (DxFastAttr (fx= op 117) y (dxpc-res c)))))
+           (cons (pc-lit c1 "\"") next)))
         (t (cons (pc-seg c (DxAttr op (car (dxpc-st c)) nm x y (dxpc-res c))) next)))))
 
   ;; Plan one operation at i of block state c in rd nested repeats: (state . next offset), or nil when malformed.
@@ -1728,6 +1481,10 @@
              ((or (fx< h 0) (fx< n 0) (and (fx>= (dxpc-d c1) 128) (not (rcdata-top-p (dxpc-st c1))))) nil)
              ((fx= op 116) (cons (pc-seg c1 (DxText h (dxpc-res c1))) (fx+ i 2)))
              (t (cons (pc-lit c1 (html-escape-text (sub prog (fx+ i 3) (fx+ (fx+ i 3) n)))) (fx+ (fx+ i 3) n))))))
+        ((fx= op 105)
+         (let ((c1 (pc-seal c)))
+           (if (and (fx>= (dxpc-d c1) 128) (not (rcdata-top-p (dxpc-st c1)))) nil
+             (cons (pc-seg c1 (DxInt (dxpc-res c1))) (fx+ i 1)))))
         ((fx= op 33)
          (cons (if (or (dxpc-pend c) (pairp (dxpc-st c))) c (pc-seg c (DxDoctype (dxpc-res c)))) (fx+ i 1)))
         ((fx= op 109)
@@ -1816,10 +1573,10 @@
            (b (make-safehtmlbuilder nil st nil d 0 nil (fx+ (fx+ tot (strbuf-len sb)) (if pr 1 0)) res (dx-meta st maxd flags ids))))
       (cond
         ((not (equal (embed-refusal b doc) "")) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb))
-        ((not (shb-fits-p b (len (safehtml-raw doc)))) (dx-empty))
+        ((not (shb-fits-p b (safehtml-nbytes doc))) (dx-empty))
         (t (let ((m (safehtmlbuilder-meta (shb-embed-apply b doc))))
              (dx-push-doc plan (fx+ i 1) fr ctl (shbmeta-max-depth m) (fxor (dx-flags m) (if pend 16 0)) (shbmeta-script-ids m) cs
-               tot (safehtml-raw doc) (if pr (strbuf-push-byte! sb 62) sb)))))))
+               tot (doc-raw-str doc) (if pr (strbuf-push-byte! sb 62) sb)))))))
 
   ;; Enter a repeat at i: merge its block metadata and run its body once per frame (skipping it without frames).
   (defmacro dx-repeat-step (k skip bmaxd bflags)
@@ -1845,18 +1602,25 @@
                  (cs (list str)) (tot i64) (sb !strbuf)) -> SafeHtml
     (if (fx>= i (len plan))
       (if (pairp ctl) (dx-empty)
-        (make-safehtml (if (null cs) (strbuf-to-str sb) (bytes-concat (reverse (cons (strbuf-to-str sb) cs)))) nil 1 maxd (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
-          (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0))))
+        (let ((raw (if (null cs) (strbuf-to-str sb) (bytes-concat (reverse (cons (strbuf-to-str sb) cs))))))
+          (make-safehtml raw nil (len raw) nil 1 maxd (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
+            (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0)))))
       (match (at plan i)
         ((DxLit s res) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-str! sb s)))
         ((DxText h res)
          (let ((v (dx-str fr h)))
            (if (null v) (dx-empty) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-html-text! sb v)))))
+        ((DxInt _res) (dx-empty))
         ((DxAttr op tag nm x y res)
          (let ((xv (if (fx< x 0) "" (dx-str fr x))) (yv (dx-str fr y)))
            (cond ((or (null xv) (null yv)) (dx-empty))
                  ((or (fx= op 0) (fx> (fxand flags 16) 0)) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb))
                  (t (dx-next res (fx+ i 1) fr ctl maxd flags ids (push-prog-attr! op tag nm xv yv sb))))))
+        ((DxFastAttr url h res)
+         (let ((yv (dx-str fr h)))
+           (if (null yv) (dx-empty)
+             (dx-next res (fx+ i 1) fr ctl maxd flags ids
+               (if url (esc/strbuf-push-safe-url! sb yv) (esc/strbuf-push-html-attr! sb yv))))))
         ((DxIf s res seal)
          (if (fx= (fxand flags 16) 0) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-str! sb s))
            (dx-exec plan (fx+ i 1) fr ctl maxd (if seal (fxand flags -17) flags) ids cs tot sb)))
@@ -1880,6 +1644,129 @@
           (dx-exec (apply vec (reverse (dxpc-segs c))) 0 fr nil (dxpc-maxd c) (dxpc-flags c) nil nil 0
             (strbuf-new (cond ((fx< cap-hint 256) 256) ((fx> cap-hint 4096) 4096) (t cap-hint))))))))
 
+  ;; Flat repeat frame for html-dx-render-flat: resume index and remaining iterations.
+  (struct DxFlatCtl (body i64) (rem i64))
+
+  ;; Continue flat execution at i checking HTML-MAX-BUILDER-BYTES, flushing > 3 KiB chunks to avoid nursery spills.
+  (defmacro dx-flat-next (res i2 ss2 is2 sb2 lb2 lr2 ds2 ctl2 maxd2 flags2 ids2)
+    `(let* (((sb# !strbuf) ,sb2) (n# (strbuf-len sb#)))
+       (cond
+         ((fx> (fx+ (fx+ tot n#) ,res) 16777216) (dx-empty))
+         ((fx< n# (DX-CHUNK-BYTES)) (dx-exec-flat plan ,i2 ,ss2 ,is2 sb# ,lb2 ,lr2 ,ds2 ,ctl2 ,maxd2 ,flags2 ,ids2 cs tot))
+         (t (dx-exec-flat plan ,i2 ,ss2 ,is2 (strbuf-new 4096) ,lb2 ,lr2 ,ds2 ,ctl2 ,maxd2 ,flags2 ,ids2 (cons (strbuf-to-str sb#) cs) (fx+ tot n#))))))
+
+  ;; Append an embedded document in flat execution: small single-string docs copy into sb; large or chunked docs
+  ;; splice their existing chunks onto cs with zero bytes copied.
+  (def- dx-flat-push-doc ((plan (vec DxSeg)) (i i64) (ss (list str)) (is (list i64)) (sb !strbuf)
+                          (lbody i64) (lrem i64) (ds (list SafeHtml)) (ctl (list DxFlatCtl)) (maxd i64) (flags i64) (ids (list str))
+                          (cs (list str)) (tot i64) (doc SafeHtml)) -> SafeHtml
+    (let ((dchunks (safehtml-chunks doc)) (dlen (safehtml-nbytes doc)))
+      (cond
+        ((not (null dchunks))
+         (let* ((n (strbuf-len sb))
+                (cs1 (if (fx> n 0) (cons (strbuf-to-str sb) cs) cs))
+                (cs2 (prepend-chunks-rev dchunks cs1)))
+           (dx-exec-flat plan i ss is (strbuf-new 256) lbody lrem ds ctl maxd flags ids cs2 (fx+ tot (fx+ n dlen)))))
+        ((fx< dlen 1024)
+         (dx-exec-flat plan i ss is (strbuf-push-str! sb (safehtml-raw doc)) lbody lrem ds ctl maxd flags ids cs tot))
+        (t
+         (let ((n (strbuf-len sb)))
+           (dx-exec-flat plan i ss is (strbuf-new 256) lbody lrem ds ctl maxd flags ids
+             (cons (safehtml-raw doc) (if (fx> n 0) (cons (strbuf-to-str sb) cs) cs))
+             (fx+ tot (fx+ n dlen))))))))
+
+  ;; Embed a pre-sealed SafeHtml in flat execution with exact html-sb-embed refusal and metadata merge rules.
+  (def- dx-flat-embed ((plan (vec DxSeg)) (i i64) (ss (list str)) (is (list i64)) (sb !strbuf)
+                       (lbody i64) (lrem i64) (ds (list SafeHtml)) (ctl (list DxFlatCtl)) (maxd i64) (flags i64) (ids (list str))
+                       (cs (list str)) (tot i64) (doc SafeHtml) (pend bool) (st (list sym)) (d i64) (res i64)) -> SafeHtml
+    (let* ((pr (and pend (fx= (fxand flags 16) 0)))
+           (b (make-safehtmlbuilder nil st nil d 0 nil (fx+ (fx+ tot (strbuf-len sb)) (if pr 1 0)) res (dx-meta st maxd flags ids))))
+      (cond
+        ((not (equal (embed-refusal b doc) "")) (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd flags ids cs tot))
+        ((not (shb-fits-p b (safehtml-nbytes doc))) (dx-empty))
+        (t (let ((m (safehtmlbuilder-meta (shb-embed-apply b doc))))
+             (dx-flat-push-doc plan (fx+ i 1) ss is (if pr (strbuf-push-byte! sb 62) sb) lbody lrem ds ctl
+               (shbmeta-max-depth m) (fxor (dx-flags m) (if pend 16 0)) (shbmeta-script-ids m) cs tot doc))))))
+
+  ;; Stream a validated direct plan over flat sequential operand lists; places the 6 hottest arguments
+  ;; (plan, i, ss, is, sb, lbody) in x86-64 register slots and defers multi-chunk concatenation until serialization.
+  (def- dx-exec-flat ((plan (vec DxSeg)) (i i64) (ss (list str)) (is (list i64)) (sb !strbuf)
+                      (lbody i64) (lrem i64) (ds (list SafeHtml)) (ctl (list DxFlatCtl))
+                      (maxd i64) (flags i64) (ids (list str)) (cs (list str)) (tot i64)) -> SafeHtml
+    (if (fx>= i (len plan))
+      (if (or (fx>= lbody 0) (pairp ctl)) (dx-empty)
+        (let ((n (strbuf-len sb)))
+          (if (null cs)
+            (make-safehtml (strbuf-to-str sb) nil n nil 1 maxd (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
+              (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0)))
+            (make-safehtml "" (reverse (if (fx> n 0) (cons (strbuf-to-str sb) cs) cs)) (fx+ tot n) nil 1 maxd
+              (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
+              (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0))))))
+      (match (at plan i)
+        ((DxLit s res) (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb s) lbody lrem ds ctl maxd flags ids))
+        ((DxText _h res)
+         (if (null ss) (dx-empty)
+           (dx-flat-next res (fx+ i 1) (cdr ss) is (esc/strbuf-push-html-text! sb (car ss)) lbody lrem ds ctl maxd flags ids)))
+        ((DxInt res)
+         (if (null is) (dx-empty)
+           (dx-flat-next res (fx+ i 1) ss (cdr is) (strbuf-push-i64! sb (car is)) lbody lrem ds ctl maxd flags ids)))
+        ((DxFastAttr url _h res)
+         (if (null ss) (dx-empty)
+           (dx-flat-next res (fx+ i 1) (cdr ss) is
+             (if url (esc/strbuf-push-safe-url! sb (car ss)) (esc/strbuf-push-html-attr! sb (car ss)))
+             lbody lrem ds ctl maxd flags ids)))
+        ((DxAttr op tag nm x _y res)
+          (cond
+            ((fx>= x 0)
+             (if (or (null ss) (null (cdr ss))) (dx-empty)
+               (let ((xv (car ss)) (yv (car (cdr ss))) (ss2 (cdr (cdr ss))))
+                 (if (or (fx= op 0) (fx> (fxand flags 16) 0))
+                   (dx-exec-flat plan (fx+ i 1) ss2 is sb lbody lrem ds ctl maxd flags ids cs tot)
+                   (dx-flat-next res (fx+ i 1) ss2 is (push-prog-attr! op tag nm xv yv sb) lbody lrem ds ctl maxd flags ids)))))
+            ((null ss) (dx-empty))
+            (t
+             (let ((yv (car ss)) (ss2 (cdr ss)))
+               (if (or (fx= op 0) (fx> (fxand flags 16) 0))
+                 (dx-exec-flat plan (fx+ i 1) ss2 is sb lbody lrem ds ctl maxd flags ids cs tot)
+                 (dx-flat-next res (fx+ i 1) ss2 is (push-prog-attr! op tag nm "" yv sb) lbody lrem ds ctl maxd flags ids))))))
+        ((DxIf s res seal)
+         (if (fx= (fxand flags 16) 0)
+           (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb s) lbody lrem ds ctl maxd flags ids)
+           (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd (if seal (fxand flags -17) flags) ids cs tot)))
+        ((DxRepeat _k skip bmaxd bflags)
+         (if (null is) (dx-empty)
+           (let ((cnt (car is)) (is2 (cdr is)))
+             (if (fx<= cnt 0)
+               (dx-exec-flat plan (fx+ i skip) ss is2 sb lbody lrem ds ctl maxd flags ids cs tot)
+               (dx-exec-flat plan (fx+ i 1) ss is2 sb (fx+ i 1) (fx- cnt 1) ds
+                 (if (fx>= lbody 0) (cons (make-dxflatctl lbody lrem) ctl) ctl)
+                 (if (fx> bmaxd maxd) bmaxd maxd) (fxor flags bflags) ids cs tot)))))
+        ((DxEnd)
+         (cond
+           ((fx< lbody 0) (dx-empty))
+           ((fx> lrem 0) (dx-exec-flat plan lbody ss is sb lbody (fx- lrem 1) ds ctl maxd flags ids cs tot))
+           ((pairp ctl)
+            (let ((c (car ctl)))
+              (dx-exec-flat plan (fx+ i 1) ss is sb (dxflatctl-body c) (dxflatctl-rem c) ds (cdr ctl) maxd flags ids cs tot)))
+           (t (dx-exec-flat plan (fx+ i 1) ss is sb -1 0 ds nil maxd flags ids cs tot))))
+        ((DxFlag f) (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd (fxor flags f) ids cs tot))
+        ((DxEmbed _k pend st d res)
+         (if (null ds) (dx-empty)
+           (dx-flat-embed plan i ss is sb lbody lrem (cdr ds) ctl maxd flags ids cs tot (car ds) pend st d res)))
+        ((DxDoctype res)
+         (if (or (fx> (fx+ tot (strbuf-len sb)) 0) (not (fx= (fxand flags 1) 0)))
+           (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd flags ids cs tot)
+           (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb "<!doctype html>") lbody lrem ds ctl maxd (fxor flags 1) ids))))))
+
+  ;; Render direct program prog over flat sequential operand lists into chunked !strbufs (zero DxFrame allocation).
+  (def html-dx-render-flat ((prog str) (strs (list str)) (ints (list i64)) (docs (list SafeHtml)) (cap-hint i64)) -> SafeHtml
+    (let ((b (pc-block prog 0 (make-dxpc nil nil 0 0 nil nil 0 0 0) 0)))
+      (if (or (null b) (fx< (cdr b) (len prog))) (dx-empty)
+        (let ((c (pc-flush (pc-close-all (car b)))))
+          (dx-exec-flat (apply vec (reverse (dxpc-segs c))) 0 strs ints
+            (strbuf-new (cond ((fx< cap-hint 256) 256) ((fx> cap-hint 4096) 4096) (t cap-hint)))
+            -1 0 docs nil (dxpc-maxd c) (dxpc-flags c) nil nil 0)))))
+
   ;; ---------------------------------------------------------------------------
   ;; 7. Direct-Streaming Auto-Escaped Table Page
   ;; ---------------------------------------------------------------------------
@@ -1893,9 +1780,9 @@
       (let* ((uid (fx+ base i))
              ((sb1 !strbuf) (strbuf-push-i64! sb uid))
              ((sb2 !strbuf) (strbuf-push-str! sb1 "</td><td>"))
-             ((sb3 !strbuf) (strbuf-push-html-text! sb2 (funcall (tablepage-name-fn tp) uid)))
+             ((sb3 !strbuf) (esc/strbuf-push-html-text! sb2 (funcall (tablepage-name-fn tp) uid)))
              ((sb4 !strbuf) (strbuf-push-str! sb3 "</td><td><a href=\""))
-             ((sb5 !strbuf) (strbuf-push-safe-url! sb4 (funcall (tablepage-url-fn tp) uid)))
+             ((sb5 !strbuf) (esc/strbuf-push-safe-url! sb4 (funcall (tablepage-url-fn tp) uid)))
              ((sb6 !strbuf) (strbuf-push-str! sb5 (if (fx< (fx+ i 1) rows) tail-mid tail-last))))
         (table-rows-safe-loop (fx+ i 1) end rows base tp tail-mid tail-last sb6))))
 
@@ -1933,7 +1820,10 @@
           (parts (safehtml-parts doc)))
       (cond
         ((or (fx< k 0) (fx>= k parts)) sb)
-        ((null tp) (strbuf-push-str! sb (safehtml-raw doc)))
+        ((null tp)
+         (if (null (safehtml-chunks doc))
+           (strbuf-push-str! sb (safehtml-raw doc))
+           (push-chunks! sb (safehtml-chunks doc))))
         ((fx= k 0) (push-table-head! sb tp))
         (t (push-table-part! sb tp k parts)))))
 
@@ -1946,11 +1836,11 @@
   (def- table-page-cap ((tp (TablePage !pure))) -> i64
     (fx+ (fx+ 160 (fx* 6 (len (tablepage-title tp)))) (fx* (tablepage-rows tp) (fx+ 130 (len (tablepage-tail-mid tp))))))
 
-  ;; The complete document bytes; a deferred table page is rendered into one pre-sized buffer on each call.
+  ;; The complete document bytes; a deferred table page or chunked doc is materialized into one buffer on demand.
   (def safehtml-bytes ((doc SafeHtml)) -> str
     (let ((tp (safehtml-page doc)))
       (if (null tp)
-        (safehtml-raw doc)
+        (doc-raw-str doc)
         (strbuf-to-str (push-parts-loop (strbuf-new (table-page-cap tp)) doc 0 (safehtml-parts doc))))))
 
   ;; Mint an auto-escaped HTML5 table document (zero HtmlNode allocations; title, names and link text are
@@ -1963,7 +1853,7 @@
            (tail-last (cat "\">" link-esc "</a></td></tr>"))
            (tail-mid (cat tail-last "<tr><td>"))
            (rows (if (fx> count 0) count 0)))
-      (make-safehtml "" (make-tablepage title base rows name-fn url-fn tail-mid tail-last)
+      (make-safehtml "" nil 0 (make-tablepage title base rows name-fn url-fn tail-mid tail-last)
         (fx+ (fx/ (fx+ rows 3) 4) 2) 7 t nil t nil nil nil)))
 
   ;; Validate a dynamic DOM patch SetAttr operation using the exact same tag, URL, and "u-" ID prefix rules as SSR.
