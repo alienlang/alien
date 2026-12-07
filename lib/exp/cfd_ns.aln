@@ -403,14 +403,375 @@
                   ((next !f64-vec) (sweeps p1 rhs w nx ny px py open hop omega count)))
              (poisson-u next rhs w nx ny px py open hop omega tol (fx- left count)))))))
 
-  ;; Check initial guess without copying if already converged, else solve in place on one unique copy.
-  (def- poisson ((p f64-vec) (rhs f64-vec) (w i64) (nx i64) (ny i64) (px bool) (py bool) (open bool)
+  ;; Immutable geometry and right-hand-side bundle for even-odd split Red-Black SOR.
+  (struct RbCtx (w i64) (nh i64) (m i64) (hw i64) (sz i64)
+                (px bool) (py bool) (open bool) (omega f64) (tol f64) (rred f64-vec) (rblk f64-vec))
+
+  ;; Pack one row of even-indexed or odd-indexed cells from src into split dst (unit-stride #505 BCE).
+  (def- rb-pack-row1 ((src f64-vec) (dst !f64-vec) (sbase i64) (dbase i64) (k i64) (m1 i64)) -> !f64-vec
+    (if (fx>= k m1) dst
+      (rb-pack-row1 src (f64-vec-set dst (fx+ dbase k) (f64-vec-ref src (fx+ sbase (fxshl k 1)))) sbase dbase (fx+ k 1) m1)))
+
+  ;; Pack all rows of src into one split color buffer (color=0: red, color=1: blk) with zero branch per cell.
+  (def- rb-pack-color ((src f64-vec) (dst !f64-vec) (t0 i64) (nh i64) (w i64) (m1 i64) (hw i64) (sz i64) (blk? bool)) -> !f64-vec
+    (if (fx> t0 nh) dst
+      (let* ((so (fx* (fx- (fxshl t0 1) 1) w)) (se (fx* (fxshl t0 1) w)) (db (fx* t0 hw))
+             ((d1 !f64-vec) (rb-pack-row1 src dst (if blk? so (fx- so 1)) (fx+ sz db) 1 m1)))
+        (rb-pack-color src (rb-pack-row1 src d1 (if blk? (fx- se 1) se) db 1 m1) (fx+ t0 1) nh w m1 hw sz blk?))))
+
+  ;; Compute and pack MAC divergence RHS directly from (u, v) into one split color buffer (zero intermediate rhs alloc).
+  (def- rb-rhs-row1 ((u f64-vec) (v f64-vec) (dst !f64-vec) (sbase i64) (dbase i64) (w i64) (k i64) (m1 i64)) -> !f64-vec
+    (if (fx>= k m1) dst
+      (let* ((i (fx+ sbase (fxshl k 1)))
+             (f (f64+ (f64- (f64-vec-ref u i) (f64-vec-ref u (fx- i 1)))
+                      (f64- (f64-vec-ref v i) (f64-vec-ref v (fx- i w))))))
+        (rb-rhs-row1 u v (f64-vec-set dst (fx+ dbase k) f) sbase dbase w (fx+ k 1) m1))))
+
+  ;; Pack divergence RHS directly from (u, v) across all rows into one split color buffer.
+  (def- rb-rhs-color ((u f64-vec) (v f64-vec) (dst !f64-vec) (t0 i64) (nh i64) (w i64) (m1 i64) (hw i64) (sz i64) (blk? bool)) -> !f64-vec
+    (if (fx> t0 nh) dst
+      (let* ((so (fx* (fx- (fxshl t0 1) 1) w)) (se (fx* (fxshl t0 1) w)) (db (fx* t0 hw))
+             ((d1 !f64-vec) (rb-rhs-row1 u v dst (if blk? so (fx- so 1)) (fx+ sz db) w 1 m1)))
+        (rb-rhs-color u v (rb-rhs-row1 u v d1 (if blk? (fx- se 1) se) db w 1 m1) (fx+ t0 1) nh w m1 hw sz blk?))))
+
+  ;; Copy one row [src..src+m) to [dst..dst+m) inside a single unique split color buffer.
+  (def- rb-copy-row ((p !f64-vec) (src i64) (dst i64) (k i64) (m i64)) -> !f64-vec
+    (if (fx>= k m) p (rb-copy-row (f64-vec-set p (fx+ dst k) (f64-vec-ref p (fx+ src k))) src dst (fx+ k 1) m)))
+
+  ;; Clear left/right ghost slots (k=0, k=m+1) across rows [t0..t1) at plane offset off.
+  (def- rb-zero-xghost ((p !f64-vec) (off i64) (t0 i64) (t1 i64) (hw i64) (m1 i64)) -> !f64-vec
+    (if (fx>= t0 t1) p
+      (let ((base (fx+ off (fx* t0 hw))))
+        (rb-zero-xghost (f64-vec-set (f64-vec-set p base 0.0) (fx+ base m1) 0.0) off (fx+ t0 1) t1 hw m1))))
+
+  ;; Set periodic x-wrap ghosts across rows [t0..t1) at plane offset off.
+  (def- rb-wrap-xghost ((p !f64-vec) (off i64) (t0 i64) (t1 i64) (hw i64) (m i64)) -> !f64-vec
+    (if (fx>= t0 t1) p
+      (let* ((base (fx+ off (fx* t0 hw))) (v1 (f64-vec-ref p (fx+ base 1))) (vm (f64-vec-ref p (fx+ base m))))
+        (rb-wrap-xghost (f64-vec-set (f64-vec-set p base vm) (fx+ base (fx+ m 1)) v1) off (fx+ t0 1) t1 hw m))))
+
+  ;; Refresh x and y ghosts on both halves ([0..sz) even, [sz..2*sz) odd) of one color buffer.
+  (def- rb-init-ghosts ((p !f64-vec) (nh i64) (m i64) (hw i64) (sz i64) (px bool) (py bool)) -> !f64-vec
+    (let* (((p1 !f64-vec) (if px (rb-wrap-xghost (rb-wrap-xghost p 0 1 (fx+ nh 1) hw m) sz 1 (fx+ nh 1) hw m)
+                            (rb-zero-xghost (rb-zero-xghost p 0 1 (fx+ nh 1) hw (fx+ m 1)) sz 1 (fx+ nh 1) hw (fx+ m 1)))))
+      (if (not py) p1
+        (let (((p2 !f64-vec) (rb-copy-row p1 (fx+ (fx* nh hw) 1) 1 0 m)))
+          (rb-copy-row p2 (fx+ sz (fx+ hw 1)) (fx+ sz (fx+ (fx* (fx+ nh 1) hw) 1)) 0 m)))))
+
+  ;; Unpack one even row (x odd=blk, x even=red) with branch-free #505 BCE loop.
+  (def- rb-unpack-ev ((red f64-vec) (blk f64-vec) (dst !f64-vec) (sbase i64) (dbase i64) (k i64) (m1 i64)) -> !f64-vec
+    (if (fx>= k m1) dst
+      (let ((sj (fx+ sbase k)) (je (fx+ dbase (fxshl k 1))))
+        (rb-unpack-ev red blk (f64-vec-set (f64-vec-set dst (fx- je 1) (f64-vec-ref blk sj)) je (f64-vec-ref red sj))
+          sbase dbase (fx+ k 1) m1))))
+
+  ;; Unpack one odd row (x odd=red, x even=blk) with branch-free #505 BCE loop.
+  (def- rb-unpack-od ((red f64-vec) (blk f64-vec) (dst !f64-vec) (sbase i64) (dbase i64) (k i64) (m1 i64)) -> !f64-vec
+    (if (fx>= k m1) dst
+      (let ((sj (fx+ sbase k)) (je (fx+ dbase (fxshl k 1))))
+        (rb-unpack-od red blk (f64-vec-set (f64-vec-set dst (fx- je 1) (f64-vec-ref red sj)) je (f64-vec-ref blk sj))
+          sbase dbase (fx+ k 1) m1))))
+
+  ;; Unpack all rows from split red/blk planes into dst and return Ok.
+  (def- rb-unpack ((cx RbCtx) (red f64-vec) (blk f64-vec) (dst !f64-vec) (t0 i64)) -> (r/Result f64-vec str)
+    (let ((nh (rbctx-nh cx)))
+      (if (fx> t0 nh) (r/Ok dst)
+        (let* ((hw (rbctx-hw cx)) (w (rbctx-w cx)) (m1 (fx+ (rbctx-m cx) 1)) (sz (rbctx-sz cx))
+               (sb (fx* t0 hw)) (so (fx* (fx- (fxshl t0 1) 1) w)) (se (fx* (fxshl t0 1) w))
+               ((d1 !f64-vec) (rb-unpack-od red blk dst (fx+ sz sb) so 1 m1))
+               ((d2 !f64-vec) (rb-unpack-ev red blk d1 sb se 1 m1)))
+          (rb-unpack cx red blk d2 (fx+ t0 1))))))
+
+  ;; Unit-stride 128-bit SLP-vectorizable SOR sweep for right-shifted planes (re at phase=0, bo at phase=3).
+  (def- rb-sweep-p1 ((dst !f64-vec) (nbr !f64-vec) (rhs f64-vec) (j i64) (end i64) (vo1 i64) (vo2 i64) (omega f64)
+                     (cx RbCtx) (tmp !f64-vec) (meta i64)) -> (r/Result f64-vec str)
+    (if (fx>= j end)
+      (rb-after-flat cx dst nbr tmp (fxand (fxshr meta 16) 255) (fxshr meta 24) (fxand meta 65535))
+      (let* ((sum (f64+ (f64+ (f64-vec-ref nbr j) (f64-vec-ref nbr (fx+ j 1)))
+                        (f64+ (f64-vec-ref nbr (fx+ j vo1)) (f64-vec-ref nbr (fx+ j vo2)))))
+             (old (f64-vec-ref dst j))
+             (target (f64* (f64- sum (f64-vec-ref rhs j)) 0.25))
+             (v (f64+ old (f64* omega (f64- target old)))))
+        (rb-sweep-p1 (f64-vec-set dst j v) nbr rhs (fx+ j 1) end vo1 vo2 omega cx tmp meta))))
+
+  ;; Unit-stride 128-bit SLP-vectorizable SOR sweep for left-shifted planes (ro at phase=1, be at phase=2).
+  (def- rb-sweep-m1 ((dst !f64-vec) (nbr !f64-vec) (rhs f64-vec) (j i64) (end i64) (vo1 i64) (vo2 i64) (omega f64)
+                     (cx RbCtx) (tmp !f64-vec) (meta i64)) -> (r/Result f64-vec str)
+    (if (fx>= j end)
+      (rb-after-flat cx dst nbr tmp (fxand (fxshr meta 16) 255) (fxshr meta 24) (fxand meta 65535))
+      (let* ((sum (f64+ (f64+ (f64-vec-ref nbr (fx- j 1)) (f64-vec-ref nbr j))
+                        (f64+ (f64-vec-ref nbr (fx+ j vo1)) (f64-vec-ref nbr (fx+ j vo2)))))
+             (old (f64-vec-ref dst j))
+             (target (f64* (f64- sum (f64-vec-ref rhs j)) 0.25))
+             (v (f64+ old (f64* omega (f64- target old)))))
+        (rb-sweep-m1 (f64-vec-set dst j v) nbr rhs (fx+ j 1) end vo1 vo2 omega cx tmp meta))))
+
+  ;; Save non-periodic boundary column into tmp (zero struct reads in loop), then tail-call the flat sweep.
+  (def- rb-save-col-go ((cx RbCtx) (dst !f64-vec) (nbr !f64-vec) (tmp !f64-vec)
+                        (j i64) (t0 i64) (t1 i64) (hw i64) (st i64) (en i64) (vo1 i64) (vo2 i64)
+                        (p1? bool) (meta i64)) -> (r/Result f64-vec str)
+    (if (fx>= t0 t1)
+      (let ((rhs (if (fx< (fxand (fxshr meta 16) 255) 2) (rbctx-rred cx) (rbctx-rblk cx))) (omega (rbctx-omega cx)))
+        (if p1?
+          (rb-sweep-p1 dst nbr rhs st en vo1 vo2 omega cx tmp meta)
+          (rb-sweep-m1 dst nbr rhs st en vo1 vo2 omega cx tmp meta)))
+      (let ((v (f64-vec-ref dst j)))
+        (rb-save-col-go cx dst nbr (f64-vec-set tmp t0 v)
+          (fx+ j hw) (fx+ t0 1) t1 hw st en vo1 vo2 p1? meta))))
+
+  ;; Fix non-periodic right edge column (k=m) and zero row x-ghosts (k=0, k=m+1) in one tight loop.
+  (def- rb-fix-col-p1 ((cx RbCtx) (dst !f64-vec) (nbr !f64-vec) (tmp !f64-vec) (rhs f64-vec)
+                       (j i64) (t0 i64) (t1 i64) (hw i64) (m i64) (vo1 i64) (vo2 i64) (diag f64) (omega f64)
+                       (meta i64)) -> (r/Result f64-vec str)
+    (if (fx>= t0 t1)
+      (rb-fix-row-start cx dst nbr tmp (fxand (fxshr meta 16) 255) (fxshr meta 24) (fxand meta 65535))
+      (let* ((sum (f64+ (f64+ (f64-vec-ref nbr j) (f64-vec-ref nbr (fx+ j 1)))
+                        (f64+ (f64-vec-ref nbr (fx+ j vo1)) (f64-vec-ref nbr (fx+ j vo2)))))
+             (old (f64-vec-ref tmp t0))
+             (v (f64+ old (f64* omega (f64- (f64/ (f64- sum (f64-vec-ref rhs j)) diag) old))))
+             ((d1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set dst j v) (fx- j m) 0.0) (fx+ j 1) 0.0)))
+        (rb-fix-col-p1 cx d1 nbr tmp rhs (fx+ j hw) (fx+ t0 1) t1 hw m vo1 vo2 diag omega meta))))
+
+  ;; Fix non-periodic left edge column (k=1) and zero row x-ghosts (k=0, k=m+1) in one tight loop.
+  (def- rb-fix-col-m1 ((cx RbCtx) (dst !f64-vec) (nbr !f64-vec) (tmp !f64-vec) (rhs f64-vec)
+                       (j i64) (t0 i64) (t1 i64) (hw i64) (m i64) (vo1 i64) (vo2 i64) (diag f64) (omega f64)
+                       (meta i64)) -> (r/Result f64-vec str)
+    (if (fx>= t0 t1)
+      (rb-fix-row-start cx dst nbr tmp (fxand (fxshr meta 16) 255) (fxshr meta 24) (fxand meta 65535))
+      (let* ((sum (f64+ (f64+ (f64-vec-ref nbr (fx- j 1)) (f64-vec-ref nbr j))
+                        (f64+ (f64-vec-ref nbr (fx+ j vo1)) (f64-vec-ref nbr (fx+ j vo2)))))
+             (old (f64-vec-ref tmp t0))
+             (v (f64+ old (f64* omega (f64- (f64/ (f64- sum (f64-vec-ref rhs j)) diag) old))))
+             ((d1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set dst j v) (fx- j 1) 0.0) (fx+ j m) 0.0)))
+        (rb-fix-col-m1 cx d1 nbr tmp rhs (fx+ j hw) (fx+ t0 1) t1 hw m vo1 vo2 diag omega meta))))
+
+  ;; Update non-periodic boundary row interior cells [j..end) for right-shifted plane (diag=3.0, zero struct reads).
+  (def- rb-fix-row-p1 ((cx RbCtx) (dst !f64-vec) (nbr !f64-vec) (tmp !f64-vec) (rhs f64-vec)
+                       (j i64) (end i64) (vo1 i64) (vo2 i64) (omega f64) (cd f64) (meta i64)) -> (r/Result f64-vec str)
+    (if (fx>= j end)
+      (let* ((sum (f64+ (f64+ (f64-vec-ref nbr j) (f64-vec-ref nbr (fx+ j 1)))
+                        (f64+ (f64-vec-ref nbr (fx+ j vo1)) (f64-vec-ref nbr (fx+ j vo2)))))
+             (old (f64-vec-ref dst j))
+             (target (if (f64= cd 4.0) (f64* (f64- sum (f64-vec-ref rhs j)) 0.25)
+                       (f64/ (f64- sum (f64-vec-ref rhs j)) cd)))
+             (v (f64+ old (f64* omega (f64- target old)))))
+        (rb-finish-phase cx (f64-vec-set dst j v) nbr tmp (fxand (fxshr meta 16) 255) (fxshr meta 24) (fxand meta 65535)))
+      (let* ((sum (f64+ (f64+ (f64-vec-ref nbr j) (f64-vec-ref nbr (fx+ j 1)))
+                        (f64+ (f64-vec-ref nbr (fx+ j vo1)) (f64-vec-ref nbr (fx+ j vo2)))))
+             (old (f64-vec-ref dst j))
+             (v (f64+ old (f64* omega (f64- (f64/ (f64- sum (f64-vec-ref rhs j)) 3.0) old)))))
+        (rb-fix-row-p1 cx (f64-vec-set dst j v) nbr tmp rhs (fx+ j 1) end vo1 vo2 omega cd meta))))
+
+  ;; Update non-periodic boundary row interior cells [j..end) for left-shifted plane (diag=3.0, zero struct reads).
+  (def- rb-fix-row-m1 ((cx RbCtx) (dst !f64-vec) (nbr !f64-vec) (tmp !f64-vec) (rhs f64-vec)
+                       (j i64) (end i64) (vo1 i64) (vo2 i64) (omega f64) (meta i64)) -> (r/Result f64-vec str)
+    (if (fx>= j end)
+      (rb-finish-phase cx dst nbr tmp (fxand (fxshr meta 16) 255) (fxshr meta 24) (fxand meta 65535))
+      (let* ((sum (f64+ (f64+ (f64-vec-ref nbr (fx- j 1)) (f64-vec-ref nbr j))
+                        (f64+ (f64-vec-ref nbr (fx+ j vo1)) (f64-vec-ref nbr (fx+ j vo2)))))
+             (old (f64-vec-ref dst j))
+             (v (f64+ old (f64* omega (f64- (f64/ (f64- sum (f64-vec-ref rhs j)) 3.0) old)))))
+        (rb-fix-row-m1 cx (f64-vec-set dst j v) nbr tmp rhs (fx+ j 1) end vo1 vo2 omega meta))))
+
+  ;; Dispatch non-periodic top/bottom row update after edge-column fixup.
+  (def- rb-fix-row-start ((cx RbCtx) (dst !f64-vec) (nbr !f64-vec) (tmp !f64-vec)
+                          (phase i64) (left i64) (rem i64)) -> (r/Result f64-vec str)
+    (if (rbctx-py cx)
+      (rb-finish-phase cx dst nbr tmp phase left rem)
+      (let* ((nh (rbctx-nh cx)) (m (rbctx-m cx)) (hw (rbctx-hw cx)) (sz (rbctx-sz cx))
+             (omega (rbctx-omega cx)) (px (rbctx-px cx)) (open (rbctx-open cx))
+             (even-p (or (fx= phase 0) (fx= phase 2)))
+             (p1? (or (fx= phase 0) (fx= phase 3)))
+             (off (if even-p 0 sz)) (bt (if even-p nh 1)) (base (fx+ off (fx* bt hw)))
+             (vo1 (if even-p sz (fx- 0 (fx+ sz hw))))
+             (vo2 (if even-p (fx+ sz hw) (fx- 0 sz)))
+             (rhs (if (fx< phase 2) (rbctx-rred cx) (rbctx-rblk cx)))
+             (meta (fxor (fxshl left 24) (fxor (fxshl phase 16) rem))))
+        (if p1?
+          (let ((cd (cond (px 3.0) (open 4.0) (t 2.0))))
+            (rb-fix-row-p1 cx dst nbr tmp rhs (fx+ base 1) (fx+ base m) vo1 vo2 omega cd meta))
+          (let* ((j1 (fx+ base 1))
+                 (sum (f64+ (f64+ (f64-vec-ref nbr base) (f64-vec-ref nbr j1))
+                            (f64+ (f64-vec-ref nbr (fx+ j1 vo1)) (f64-vec-ref nbr (fx+ j1 vo2)))))
+                 (old (f64-vec-ref dst j1))
+                 (cd (if px 3.0 2.0))
+                 (v (f64+ old (f64* omega (f64- (f64/ (f64- sum (f64-vec-ref rhs j1)) cd) old)))))
+            (rb-fix-row-m1 cx (f64-vec-set dst j1 v) nbr tmp rhs (fx+ base 2) (fx+ base (fx+ m 1)) vo1 vo2 omega meta))))))
+
+  ;; Run non-periodic edge-column fixup (when not px) after flat interior sweep.
+  (def- rb-after-flat ((cx RbCtx) (dst !f64-vec) (nbr !f64-vec) (tmp !f64-vec)
+                       (phase i64) (left i64) (rem i64)) -> (r/Result f64-vec str)
+    (if (rbctx-px cx)
+      (rb-fix-row-start cx dst nbr tmp phase left rem)
+      (let* ((nh (rbctx-nh cx)) (m (rbctx-m cx)) (hw (rbctx-hw cx)) (sz (rbctx-sz cx)) (py (rbctx-py cx))
+             (omega (rbctx-omega cx))
+             (even-p (or (fx= phase 0) (fx= phase 2)))
+             (p1? (or (fx= phase 0) (fx= phase 3)))
+             (off (if even-p 0 sz))
+             (t0 (if (or py even-p) 1 2))
+             (t1 (if (or py (not even-p)) (fx+ nh 1) nh))
+             (vo1 (if even-p sz (fx- 0 (fx+ sz hw))))
+             (vo2 (if even-p (fx+ sz hw) (fx- 0 sz)))
+             (rhs (if (fx< phase 2) (rbctx-rred cx) (rbctx-rblk cx)))
+             (meta (fxor (fxshl left 24) (fxor (fxshl phase 16) rem))))
+        (if p1?
+          (let ((diag (if (rbctx-open cx) 5.0 3.0)))
+            (rb-fix-col-p1 cx dst nbr tmp rhs (fx+ off (fx+ (fx* t0 hw) m)) t0 t1 hw m vo1 vo2 diag omega meta))
+          (rb-fix-col-m1 cx dst nbr tmp rhs (fx+ off (fx+ (fx* t0 hw) 1)) t0 t1 hw m vo1 vo2 3.0 omega meta)))))
+
+  ;; Refresh x/y ghosts after one phase and advance through phases 0(re)->1(ro)->2(be)->3(bo).
+  (def- rb-finish-phase ((cx RbCtx) (dst !f64-vec) (nbr !f64-vec) (tmp !f64-vec)
+                         (phase i64) (left i64) (rem i64)) -> (r/Result f64-vec str)
+    (let* ((nh (rbctx-nh cx))
+           (m (rbctx-m cx))
+           (hw (rbctx-hw cx))
+           (sz (rbctx-sz cx))
+           (px (rbctx-px cx))
+           (py (rbctx-py cx))
+           (even-p (or (fx= phase 0) (fx= phase 2)))
+           (off (if even-p 0 sz))
+           ((d1 !f64-vec) (if px (rb-wrap-xghost dst off 1 (fx+ nh 1) hw m) dst))
+           ((d2 !f64-vec)
+             (cond
+               ((not py) d1)
+               (even-p (rb-copy-row d1 (fx+ (fx* nh hw) 1) 1 0 m))
+               (t
+                (rb-copy-row d1 (fx+ sz (fx+ hw 1)) (fx+ sz (fx+ (fx* (fx+ nh 1) hw) 1)) 0 m)))))
+      (cond
+        ((fx= phase 0) (rb-start-phase cx d2 nbr tmp 1 left rem))
+        ((fx= phase 1) (rb-start-phase cx nbr d2 tmp 2 left rem))
+        ((fx= phase 2) (rb-start-phase cx d2 nbr tmp 3 left rem))
+        ((fx> rem 1) (rb-start-phase cx nbr d2 tmp 0 left (fx- rem 1)))
+        (t (rb-check-entry cx nbr d2 tmp left)))))
+
+  ;; Launch phase 0(re), 1(ro), 2(be), or 3(bo) with dst = active color and nbr = opposite color.
+  (def- rb-start-phase ((cx RbCtx) (dst !f64-vec) (nbr !f64-vec) (tmp !f64-vec)
+                        (phase i64) (left i64) (rem i64)) -> (r/Result f64-vec str)
+    (let* ((nh (rbctx-nh cx)) (m (rbctx-m cx)) (hw (rbctx-hw cx)) (sz (rbctx-sz cx))
+           (px (rbctx-px cx)) (py (rbctx-py cx))
+           (even-p (or (fx= phase 0) (fx= phase 2)))
+           (p1? (or (fx= phase 0) (fx= phase 3)))
+           (off (if even-p 0 sz))
+           (t0 (if (or py even-p) 1 2))
+           (t1 (if (or py (not even-p)) (fx+ nh 1) nh))
+           (st (fx+ off (fx+ (fx* t0 hw) 1)))
+           (en (fx+ off (fx+ (fx* (fx- t1 1) hw) (fx+ m 1))))
+           (vo1 (if even-p sz (fx- 0 (fx+ sz hw))))
+           (vo2 (if even-p (fx+ sz hw) (fx- 0 sz)))
+           (meta (fxor (fxshl left 24) (fxor (fxshl phase 16) rem))))
+      (if px
+        (let ((rhs (if (fx< phase 2) (rbctx-rred cx) (rbctx-rblk cx))) (omega (rbctx-omega cx)))
+          (if p1?
+            (rb-sweep-p1 dst nbr rhs st en vo1 vo2 omega cx tmp meta)
+            (rb-sweep-m1 dst nbr rhs st en vo1 vo2 omega cx tmp meta)))
+        (rb-save-col-go cx dst nbr tmp (fx+ off (fx+ (fx* t0 hw) (if p1? m 1))) t0 t1 hw st en vo1 vo2 p1? meta))))
+
+  ;; Branch-free #505 BCE residual scan over a uniform-diagonal right-shifted range [j..end).
+  (def- rb-chk-p1 ((dst !f64-vec) (nbr !f64-vec) (rhs f64-vec) (j i64) (end i64) (vo1 i64) (vo2 i64)
+                   (diag f64) (tol f64) (cx RbCtx) (tmp !f64-vec) (phase i64) (t0 i64) (left i64) (tail-d f64)) -> (r/Result f64-vec str)
+    (if (fx>= j end)
+      (if (f64= tail-d 0.0)
+        (rb-check-plane cx dst nbr tmp phase (fx+ t0 1) left)
+        (let* ((sum (f64+ (f64+ (f64-vec-ref nbr j) (f64-vec-ref nbr (fx+ j 1)))
+                          (f64+ (f64-vec-ref nbr (fx+ j vo1)) (f64-vec-ref nbr (fx+ j vo2)))))
+               (res (f64- (f64- sum (f64* tail-d (f64-vec-ref dst j))) (f64-vec-ref rhs j))))
+          (if (f64< (abs-f64 res) tol)
+            (rb-check-plane cx dst nbr tmp phase (fx+ t0 1) left)
+            (rb-resume-sweeps cx dst nbr tmp phase left))))
+      (let* ((sum (f64+ (f64+ (f64-vec-ref nbr j) (f64-vec-ref nbr (fx+ j 1)))
+                        (f64+ (f64-vec-ref nbr (fx+ j vo1)) (f64-vec-ref nbr (fx+ j vo2)))))
+             (res (f64- (f64- sum (f64* diag (f64-vec-ref dst j))) (f64-vec-ref rhs j))))
+        (if (f64< (abs-f64 res) tol)
+          (rb-chk-p1 dst nbr rhs (fx+ j 1) end vo1 vo2 diag tol cx tmp phase t0 left tail-d)
+          (rb-resume-sweeps cx dst nbr tmp phase left)))))
+
+  ;; Branch-free #505 BCE residual scan over a uniform-diagonal left-shifted range [j..end).
+  (def- rb-chk-m1 ((dst !f64-vec) (nbr !f64-vec) (rhs f64-vec) (j i64) (end i64) (vo1 i64) (vo2 i64)
+                   (diag f64) (tol f64) (cx RbCtx) (tmp !f64-vec) (phase i64) (t0 i64) (left i64)) -> (r/Result f64-vec str)
+    (if (fx>= j end)
+      (rb-check-plane cx dst nbr tmp phase (fx+ t0 1) left)
+      (let* ((sum (f64+ (f64+ (f64-vec-ref nbr (fx- j 1)) (f64-vec-ref nbr j))
+                        (f64+ (f64-vec-ref nbr (fx+ j vo1)) (f64-vec-ref nbr (fx+ j vo2)))))
+             (res (f64- (f64- sum (f64* diag (f64-vec-ref dst j))) (f64-vec-ref rhs j))))
+        (if (f64< (abs-f64 res) tol)
+          (rb-chk-m1 dst nbr rhs (fx+ j 1) end vo1 vo2 diag tol cx tmp phase t0 left)
+          (rb-resume-sweeps cx dst nbr tmp phase left)))))
+
+  ;; Resume next batch of up to 8 sweeps after an unconverged residual check, or fail if budget exhausted.
+  (def- rb-resume-sweeps ((cx RbCtx) (dst !f64-vec) (nbr !f64-vec) (tmp !f64-vec) (phase i64) (left i64)) -> (r/Result f64-vec str)
+    (if (fx= left 0)
+      (r/Err "ns: Poisson iteration budget exhausted")
+      (let ((count (if (fx< left 8) left 8)))
+        (if (fx< phase 2)
+          (rb-start-phase cx dst nbr tmp 0 (fx- left count) count)
+          (rb-start-phase cx nbr dst tmp 0 (fx- left count) count)))))
+
+  ;; Check infinity residual across all four split planes (phases 0..3) without copying.
+  (def- rb-check-plane ((cx RbCtx) (dst !f64-vec) (nbr !f64-vec) (tmp !f64-vec)
+                        (phase i64) (t0 i64) (left i64)) -> (r/Result f64-vec str)
+    (let ((nh (rbctx-nh cx)))
+      (if (fx> t0 nh)
+        (cond
+          ((fx= phase 0) (rb-check-plane cx dst nbr tmp 1 1 left))
+          ((fx= phase 1) (rb-check-plane cx nbr dst tmp 2 1 left))
+          ((fx= phase 2) (rb-check-plane cx dst nbr tmp 3 1 left))
+          (t (let ((n (fx* (rbctx-w cx) (fx+ (fxshl nh 1) 2))))
+               (rb-unpack cx nbr dst (f64-vec-make n 0.0) 1))))
+        (let* ((hw (rbctx-hw cx)) (m (rbctx-m cx)) (sz (rbctx-sz cx)) (px (rbctx-px cx)) (py (rbctx-py cx))
+               (open (rbctx-open cx)) (tol (rbctx-tol cx))
+               (even-p (or (fx= phase 0) (fx= phase 2)))
+               (p1? (or (fx= phase 0) (fx= phase 3)))
+               (off (if even-p 0 sz)) (base (fx+ off (fx* t0 hw)))
+               (vo1 (if even-p sz (fx- 0 (fx+ sz hw))))
+               (vo2 (if even-p (fx+ sz hw) (fx- 0 sz)))
+               (yb (and (not py) (if even-p (fx= t0 nh) (fx= t0 1))))
+               (d-row (if yb 3.0 4.0))
+               (rhs (if (fx< phase 2) (rbctx-rred cx) (rbctx-rblk cx))))
+          (cond
+            (p1?
+             (if px
+               (rb-chk-p1 dst nbr rhs (fx+ base 1) (fx+ base (fx+ m 1)) vo1 vo2 d-row tol cx tmp phase t0 left 0.0)
+               (rb-chk-p1 dst nbr rhs (fx+ base 1) (fx+ base m) vo1 vo2 d-row tol cx tmp phase t0 left
+                 (if open (f64+ d-row 1.0) (f64- d-row 1.0)))))
+            (px
+             (rb-chk-m1 dst nbr rhs (fx+ base 1) (fx+ base (fx+ m 1)) vo1 vo2 d-row tol cx tmp phase t0 left))
+            (t
+             (let* ((j1 (fx+ base 1))
+                    (sum (f64+ (f64+ (f64-vec-ref nbr base) (f64-vec-ref nbr j1))
+                               (f64+ (f64-vec-ref nbr (fx+ j1 vo1)) (f64-vec-ref nbr (fx+ j1 vo2)))))
+                    (res (f64- (f64- sum (f64* (f64- d-row 1.0) (f64-vec-ref dst j1))) (f64-vec-ref rhs j1))))
+               (if (f64< (abs-f64 res) tol)
+                 (rb-chk-m1 dst nbr rhs (fx+ base 2) (fx+ base (fx+ m 1)) vo1 vo2 d-row tol cx tmp phase t0 left)
+                 (rb-resume-sweeps cx dst nbr tmp phase left)))))))))
+
+  ;; Entry point to check convergence of (red, blk) after a batch of sweeps.
+  (def- rb-check-entry ((cx RbCtx) (red !f64-vec) (blk !f64-vec) (tmp !f64-vec) (left i64)) -> (r/Result f64-vec str)
+    (rb-check-plane cx red blk tmp 0 1 left))
+
+  ;; Solve Poisson on an even-by-even grid using split Red-Black 128-bit SLP sweeps (initial guess already known unconverged).
+  (def- poisson-rb ((p f64-vec) (u f64-vec) (v f64-vec) (w i64) (nx i64) (ny i64)
+                    (px bool) (py bool) (open bool) (omega f64) (tol f64) (left i64)) -> (r/Result f64-vec str)
+    (let* ((m (fxshr nx 1)) (m1 (fx+ m 1)) (nh (fxshr ny 1)) (hw (fx+ m 2)) (sz (fx* (fx+ nh 2) hw))
+           (rred (rb-rhs-color u v (f64-vec-make (fxshl sz 1) 0.0) 1 nh w m1 hw sz nil))
+           (rblk (rb-rhs-color u v (f64-vec-make (fxshl sz 1) 0.0) 1 nh w m1 hw sz t))
+           ((red !f64-vec) (rb-init-ghosts (rb-pack-color p (f64-vec-make (fxshl sz 1) 0.0) 1 nh w m1 hw sz nil) nh m hw sz px py))
+           ((blk !f64-vec) (rb-init-ghosts (rb-pack-color p (f64-vec-make (fxshl sz 1) 0.0) 1 nh w m1 hw sz t) nh m hw sz px py))
+           (cx (make-rbctx w nh m hw sz px py open omega tol rred rblk))
+           ((tmp !f64-vec) (f64-vec-make (fx+ nh 2) 0.0)))
+      (rb-check-entry cx red blk tmp left)))
+
+  ;; Check initial guess without copying if already converged, else solve via split Red-Black or fallback.
+  (def- poisson ((p f64-vec) (u f64-vec) (v f64-vec) (w i64) (nx i64) (ny i64) (px bool) (py bool) (open bool)
                   (hop i64) (omega f64) (tol f64) (left i64)) -> (r/Result f64-vec str)
-    (cond ((residual-rows? p rhs 1 w nx ny px py open tol) (r/Ok p))
-      ((fx= left 0) (r/Err "ns: Poisson iteration budget exhausted"))
-      (t (let* ((count (if (fx< left 8) left 8))
-                ((next !f64-vec) (sweeps (f64-vec-scale p 1.0) rhs w nx ny px py open hop omega count)))
-           (poisson-u next rhs w nx ny px py open hop omega tol (fx- left count))))))
+    (if (and (fx= hop 2) (fx>= nx 4) (fx>= ny 4) (fx= (fxand nx 1) 0) (fx= (fxand ny 1) 0)
+             (fx<= (fx* (fx+ (fxshr ny 1) 2) (fx+ (fxshr nx 1) 2)) 16777216))
+      (poisson-rb p u v w nx ny px py open omega tol left)
+      (let ((rhs (rhs-rows u v (fx+ w 1) (fx+ (fx* w (fx+ ny 1)) 1) nx w (f64-vec-make (len u) 0.0))))
+        (cond ((residual-rows? p rhs 1 w nx ny px py open tol) (r/Ok p))
+          ((fx= left 0) (r/Err "ns: Poisson iteration budget exhausted"))
+          (t (let* ((count (if (fx< left 8) left 8))
+                    ((next !f64-vec) (sweeps (f64-vec-scale p 1.0) rhs w nx ny px py open hop omega count)))
+               (poisson-u next rhs w nx ny px py open hop omega tol (fx- left count))))))))
 
   ;; Remove the pressure gradient on interior faces with fixed forward offset and unit-stride BCE loop.
   (def- correct-interior ((a f64-vec) (p f64-vec) (i i64) (end i64) (offset i64) (out !f64-vec)) -> !f64-vec
@@ -438,15 +799,23 @@
               (py (correct-interior a p i end (fx* w (fx- 1 ny)) out))
               (t (copy-range a i end out))))))))
 
-  ;; Measure actual face speeds, returning a finite sentinel for any nonfinite or implausible sample.
-  (def- max-speed ((a f64-vec) (i i64) (n i64) (m f64)) -> f64
-    (if (fx>= i n) m
-      (let ((v (abs-f64 (f64-vec-ref a i))))
-        (if (f64< v 1e12) (max-speed a (fx+ i 1) n (max-f64 v m)) 1e12))))
+  ;; Fast 4x-unrolled BCE check that every lane of a satisfies |v| < 1e12 (rejecting NaN and +/-Inf).
+  (def- bound-ok? ((a f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((v0 (f64-vec-ref a i)) (v1 (f64-vec-ref a (fx+ i 1)))
+             (v2 (f64-vec-ref a (fx+ i 2))) (v3 (f64-vec-ref a (fx+ i 3))))
+         (if (and (f64> v0 -1e12) (f64< v0 1e12) (f64> v1 -1e12) (f64< v1 1e12)
+                  (f64> v2 -1e12) (f64< v2 1e12) (f64> v3 -1e12) (f64< v3 1e12))
+           (bound-ok? a (fx+ i 4) n) nil)))
+      ((fx< i n)
+       (let ((v (f64-vec-ref a i)))
+         (if (and (f64> v -1e12) (f64< v 1e12)) (bound-ok? a (fx+ i 1) n) nil)))
+      (t t)))
 
   ;; Scan the unprojected velocity fields before attempting a solve.
   (def- finite-faces? ((u f64-vec) (v f64-vec)) -> bool
-    (and (f64< (max-speed u 0 (len u) 0.0) 1e12) (f64< (max-speed v 0 (len v) 0.0) 1e12)))
+    (and (bound-ok? u 0 (len u)) (bound-ok? v 0 (len v))))
 
   ;; Scan one row of fluxes; return a sentinel if the arithmetic is nonfinite.
   (def- div-lanes ((u f64-vec) (v f64-vec) (i i64) (end i64) (w i64) (m f64)) -> f64
@@ -469,14 +838,13 @@
     (if (not (finite-faces? u v)) (r/Err "ns: nonfinite or excessive predictor velocities")
       (bind (px py open _speed) (bc-flags (nsstate-boundary s))
         (let* ((w (fx+ nx 2)) (n (len u))
-               (rhs (rhs-rows u v (fx+ w 1) (fx+ (fx* w (fx+ ny 1)) 1) nx w (f64-vec-make n 0.0)))
                (hop (if (or (and px (fx= 1 (fxand nx 1))) (and py (fx= 1 (fxand ny 1)))) 1 2))
                ;; Mixed Neumann/Dirichlet ends double the effective pressure wavelength in x.
                (width (if open (fx* 2 nx) nx))
                (m (if (fx< width ny) ny width))
                (omega (f64/ 2.0 (f64+ 1.0 (f64/ 3.141592653589793 (f64 (if (fx< m 6) 6 m))))))
                (it (c/cfd-fixed (c/cfdlimits-iterations (nsstate-limits s)))))
-          (match (poisson guess rhs w nx ny px py open hop omega (f64* 2.5e-9 (nsstate-h s)) it)
+          (match (poisson guess u v w nx ny px py open hop omega (f64* 2.5e-9 (nsstate-h s)) it)
             ((r/Err e) (r/Err e))
             ((r/Ok p)
              (let* (((a !f64-vec) (correct-rows u p 1 w nx ny px py open t (f64-vec-make n 0.0)))
