@@ -38,10 +38,11 @@
                                            (cat work "/smp-net-leaves.x64.airdump") mode))
          (emit-call exe "xa-sn-emit-a64-dump" (list (cat work "/smp-net-leaves.a64.airdump"))))))
 
-;; Freestanding kernel flags shared by the glue and the C -O3 twin (no SSE, no red zone, no PIC).
+;; Freestanding kernel flags shared by the glue and the C -O3 twin (no SSE/MMX/x87, no red zone, no PIC).
 (def- kflags () -> (list str)
   (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffreestanding" "-fno-stack-protector" "-fno-pie" "-fno-pic"
-        "-m64" "-mno-red-zone" "-mgeneral-regs-only" "-fno-asynchronous-unwind-tables"))
+        "-m64" "-mno-red-zone" "-mgeneral-regs-only" "-mno-sse" "-mno-sse2" "-mno-mmx" "-mno-80387"
+        "-fno-asynchronous-unwind-tables"))
 
 ;; Links the same entry stubs and kernel glue against the Alien-S blob and against the C twin.
 (def- build-guests ((work str) (cc str) (as str) (ld str)) -> bool (!io !exec)

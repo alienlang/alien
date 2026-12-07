@@ -42,6 +42,41 @@
                             (f64= (g/geoinversesolution-scale12 a) -1.0)
                             (f64= (g/geoinversesolution-scale21 a) -1.0)))))))
 
+;; Signed longitude gap folded into [-180, 180] so a direct endpoint can be compared across the cut.
+(def- lon-gap ((got f64) (want f64)) -> f64
+  (let ((d (f64- got want)))
+    (cond ((f64> d 180.0) (f64- d 360.0)) ((f64< d -180.0) (f64+ d 360.0)) (t d))))
+
+;; Solve, compare with GeographicLib/PROJ, then require the direct problem to land on the second point.
+(def- near-symmetric? ((f f64) (lat1 f64) (lon1 f64) (lat2 f64) (lon2 f64) (s12 f64) (azi1 f64) (atol f64)) -> bool
+  (match (e/geo-ellipsoid 6378137.0 f)
+    ((r/Err _) nil)
+    ((r/Ok w)
+     (match (g/geo-inverse w lat1 lon1 lat2 lon2)
+       ((r/Err _) nil)
+       ((r/Ok a)
+        (and (close? (g/geoinversesolution-s12 a) s12 5.0e-8) (close? (g/geoinversesolution-azi1 a) azi1 atol)
+          (match (g/geo-direct w lat1 lon1 (g/geoinversesolution-azi1 a) (g/geoinversesolution-s12 a))
+            ((r/Err _) nil)
+            ((r/Ok d) (and (close? (g/geodirectsolution-lat d) lat2 1.0e-11)
+                        (close? (lon-gap (g/geodirectsolution-lon d) lon2) 0.0 1.0e-11))))))))))
+
+;; Prolate endpoints an ulp off exact antipodal symmetry once inverted |bet1| >= |bet2| by roundoff,
+;; so Lambda12 lost its root bracket or took a square root of a negative and reported no convergence.
+;; Nearly spherical shapes keep only a loose azimuth check because the antipodal azimuth is ill-conditioned there.
+(def prolate-near-symmetric () -> bool
+  (and (near-symmetric? -1.0e-12 24.96661371395308 -138.6122421889484 -24.966613713953084 41.387757811051614
+         20037508.34279103 90.00135884947493 0.01)
+    (near-symmetric? -1.0e-9 40.348074756070936 117.19620921721031 -40.34807475607094 -62.80379078274526
+      20037508.346984986 -90.00000461702132 0.01)
+    (near-symmetric? -0.006666666666666667 39.75207960347606 -140.9477375077276 -39.752079603476055 39.052262492272405
+      20065045.20740802 90.29437788027317 1.0e-9)
+    (near-symmetric? -0.003 -49.33698053450464 0.0 49.33698053450465 180.0 20054850.62885964 89.86671682275878 1.0e-9)
+    (near-symmetric? -0.01 24.52798764206692 0.0 -24.527987642066915 180.0 20055065.61955992 90.33948054353347 1.0e-9)
+    (near-symmetric? -0.05 52.8681007949802 22.861019791414265 -52.86810079498021 -157.1389802085857
+      20368460.94479892 -92.11432751173285 1.0e-9)
+    (near-symmetric? -0.0999 35.75741683643201 0.0 -35.757416836432014 180.0 20426141.018951766 94.15737730712179 1.0e-9)))
+
 ;; An exact boundary in projected space must map back into the forward domain.
 (def- webmerc-corner? ((sign f64)) -> bool
   (let ((x (f64* sign 20037508.342789244)))
@@ -71,8 +106,38 @@
                        ((r/Ok c) (and (close? (p/geoprojected-x c) (p/geoprojected-x a) 2.0e-8)
                                    (close? (p/geoprojected-y c) (p/geoprojected-y a) 2.0e-8)))))))))))
 
+;; Private instances of the exported exp.geo_ellipsoid kernel templates, built the way sibling modules build them.
+(def- atan-poly-r ((x f64)) -> f64 (e/geo-atan-poly-m x))
+
+;; atan of a nonnegative argument from the template.
+(def- atan-pos-r ((x f64)) -> f64 (e/geo-atan-pos-m x atan-poly-r))
+
+;; An integer selector outside the fixnum range (2^60).
+(def- wide-selector () -> int 1152921504606846976)
+
+;; The sincosd template picks the cosine lane for any selector but fixnum 0, wide integers included, without raising.
+(def template-selector () -> bool
+  (bind ((s f64) (c f64)) (e/geo-sincosd 30.0)
+    (and (f64= (e/geo-sincosd-m 30.0 (wide-selector)) c) (f64= (e/geo-sincosd-m 30.0 0) s)
+      (f64= (e/geo-sincosd-m 30.0 1) c))))
+
+;; The atan-pos template keeps NaN as NaN (it used to return pi/2) and still maps +inf to pi/2.
+(def template-nan () -> bool
+  (let* ((nan (f64/ 0.0 0.0)) (r (atan-pos-r nan)))
+    (and (not (f64= r r)) (f64= (atan-pos-r (f64/ 1.0 0.0)) 1.5707963267948966))))
+
+;; Expression arguments of the atan2 and arc-ratio templates are evaluated exactly once: each consumes a unique
+;; lane, which the uniqueness checker rejects if the expansion duplicates the argument.
+(def template-single-eval () -> bool
+  (let* (((v !f64-vec) (f64-vec-make 1 0.0)) ((w !f64-vec) (f64-vec-make 1 0.0))
+         (a (e/geo-atan2-m (f64-vec-ref (f64-vec-set v 0 1.0) 0) 2.0 atan-pos-r))
+         (b (e/geo-arc-ratio-m (f64-vec-ref (f64-vec-set w 0 0.5) 0) 0.0066943799901413165))
+         (s 0.5) (e2 0.0066943799901413165))
+    (and (f64= a (e/geo-atan2 1.0 2.0)) (f64= b (e/geo-arc-ratio-m s e2)))))
+
 ;; Require every regression and expose each check separately for baseline replay.
 (def main () -> str
-  (if (and (oblate-astroid) (legacy-bracket) (prolate-astroid) (prolate-poles) (webmerc-corners) (polar-tm-strip))
+  (if (and (oblate-astroid) (legacy-bracket) (prolate-astroid) (prolate-poles) (prolate-near-symmetric) (webmerc-corners)
+           (polar-tm-strip) (template-selector) (template-nan) (template-single-eval))
     "GEODESY_REVIEW_OK ALL_TESTS_PASSED"
     (error "geodesy review regression failed")))

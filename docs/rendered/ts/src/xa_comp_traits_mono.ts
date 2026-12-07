@@ -759,7 +759,7 @@ export function xaTrCallTy(hn0: unknown, tys: unknown, args: unknown, tps: unkno
   } else if ((al_truthy(xaStrIn(hn, "get-or", "map-get-or")) && al_equal(xaListLen(args), 3n))) {
     return xaTrRecReadTy(true, tys, args, tps, ctx);
   } else {
-    return xaTrBuiltinTy(hn, tys);
+    return xaTrxuXfTy(hn0, hn, tys, ctx);
   }
 }
 
@@ -1392,7 +1392,7 @@ export function xaTrRwMethod1(hn: unknown, args: unknown, tys: unknown, tps: unk
   } else if ((!(impl === null))) {
     return [cons(stringToSymbol(tail(impl)), args), rty, st];
   } else {
-    return xaTrRwBmethod(hn, args, tps, ctx, st, tlow, tdisp, tp, mrec, dty, rty);
+    return xaTrRwBmethod(hn, args, tps, ctx, st, tlow, tdisp, tp, mrec, xaTrdynDispTy(dty, tlow, tps, ctx), rty);
   }
 }
 
@@ -1552,7 +1552,7 @@ export function xaTrRwCall(hn: unknown, e: unknown, env: unknown, tps: unknown, 
   if (al_truthy(xaTrEnvHasP(hn, env))) {
     return [cons(head(e), nth(0n, r)), null, nth(2n, r)];
   } else if (al_truthy(xaSbHasP(("f:" + hn), ctx))) {
-    return [cons(head(e), nth(0n, r)), xaTrCallTy(hn, nth(1n, r), nth(0n, r), tps, ctx), nth(2n, r)];
+    return xaTrdynNullWrap(hn, r, e, env, tps, ctx);
   } else if (al_truthy(xaSbHasP(("m:" + hn), ctx))) {
     return xaTrRwMethod(hn, nth(0n, r), nth(1n, r), tps, ctx, nth(2n, r));
   } else if (al_truthy(xaSbHasP(("g:" + hn), ctx))) {
@@ -1560,7 +1560,7 @@ export function xaTrRwCall(hn: unknown, e: unknown, env: unknown, tps: unknown, 
   } else if ((stringFind(hn, "__xat__chk", 0n) >= 0n)) {
     throw new Error(("Trait error: forbidden internal compiler name " + (hn + ": a template check copy is never callable")));
   } else {
-    return [cons(head(e), nth(0n, r)), xaTrCallTy(hn, nth(1n, r), nth(0n, r), tps, ctx), nth(2n, r)];
+    return xaTrdynNullWrap(hn, r, e, env, tps, ctx);
   }
 }
 
@@ -2244,8 +2244,15 @@ export function xaTrMakeSpec(it: unknown, ctx: unknown, st: unknown): unknown {
   const g = tail(xaAvlGet(("g:" + fnlow), ctx));
   const cps = nth(8n, g);
   const benv = xaNthSafe(4n, it);
-  const tyenv = xaTrmpSpecEnv(((benv === null) ? xaTrBindCps(cps, nth(2n, it), null) : benv), ctx);
-  const rest = ((benv === null) ? xaTrFreeTps(nth(10n, g), cps, null) : null);
+  const tyenv = xaTrmpSpecEnv(
+    ((benv === null) ? xaTrBindCps(cps, nth(2n, it), null) : xaTrdynUnmarkEnv(nth(10n, g), benv)),
+    ctx
+  );
+  const rest = (
+    (benv === null)
+      ? xaTrFreeTps(nth(10n, g), cps, null)
+      : xaTrdynMarkedVars(nth(10n, g), benv, null)
+  );
   const effenv = xaTrefSpecEffenv(xaNthSafe(14n, g), xaTrefBangNames(nth(11n, g), null), tyenv, fnlow, ctx);
   const gp = xaTrefSpecParts(g, effenv);
   const hps = xaAppendFast(xaTrSyms(rest, null), xaTrEffSyms(xaTrefUndet(nth(11n, g), effenv, null), null));
@@ -2728,15 +2735,16 @@ export function xaMacSeedMetas(ms: unknown, stbl: unknown, alltp: unknown): unkn
  * incremental `.xao` builds.
  */
 export function xaExpandMacrosSeeded(forms0: unknown, ifm: unknown): unknown {
-  return head(xaExpandMacrosSeededX(forms0, ifm, null, null, null));
+  return head(xaExpandMacrosSeededX(forms0, ifm, null, null, null, null));
 }
 
 /**
  * Seeded expansion returning `(forms . linked)`. With `plan-p` it also plans the unit's Wave-T14 templates
  * (`xa-tgx-plan`) and returns the private functions they call, which the unit must compile as linkable symbols;
- * the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`).
+ * the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`), and the
+ * `xif-sig` items of `sigs` give Pass B the result types of sibling functions (`xa-trxu-seed-sigs`).
  */
-export function xaExpandMacrosSeededX(forms0: unknown, ifm: unknown, tgen: unknown, privmap: unknown, planP: unknown): unknown {
+export function xaExpandMacrosSeededX(forms0: unknown, ifm: unknown, tgen: unknown, privmap: unknown, planP: unknown, sigs: unknown): unknown {
   if (((ifm === null) && (tgen === null))) {
     return xaTgxExpandPlain(forms0, privmap, planP);
   } else if (((xaMacTopNeedsP(forms0) === null) &&
@@ -2753,7 +2761,11 @@ export function xaExpandMacrosSeededX(forms0: unknown, ifm: unknown, tgen: unkno
     const imp = ((pa === null) ? null : xaTgxInject(res0, ifm, tgen));
     return cons(
       xaModEnforcePrivsOpts(
-        ((pa === null) ? res0 : xaTrPassBX(res0, imp, xaTrxuSeedB(tgen, tail(pa)))),
+        (
+          (pa === null)
+            ? res0
+            : xaTrPassBX(res0, imp, xaTrxuSeedSigs(sigs, ifm, xaTrxuSeedB(tgen, tail(pa))))
+        ),
         null
       ),
       lk

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 228 fns, 26 structs | 131 effectful]
+// [Alien pure view (js) | 230 fns, 26 structs | 133 effectful]
 // effects: spawn=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -742,7 +742,7 @@ class AcrGrpc__GsDisp {
  * its stream finished); idle holds the watchers that reported their handler gone and may take a new stream.
  */
 class AcrGrpc__GsConn {
-  constructor(tr, dec, enc, streams, lastSid, contSid, contChunks, contEs, connRecvWin, connUnacked, connSendWin, peerInitWin, peerMaxFrame, gotSettings, goawayIn, wbuf, routesDispatch, routesPaths, opts, peerCert, prefaceUntil, contAt, progressAt, activity, rxProgress, watchers, idle) {
+  constructor(tr, dec, enc, streams, lastSid, contSid, contChunks, contEs, connRecvWin, connUnacked, connSendWin, peerInitWin, peerMaxFrame, gotSettings, goawayIn, wbuf, wbytes, routesDispatch, routesPaths, opts, peerCert, prefaceUntil, contAt, progressAt, activity, rxProgress, watchers, idle) {
     this.tr = tr;
     this.dec = dec;
     this.enc = enc;
@@ -759,6 +759,7 @@ class AcrGrpc__GsConn {
     this.gotSettings = gotSettings;
     this.goawayIn = goawayIn;
     this.wbuf = wbuf;
+    this.wbytes = wbytes;
     this.routesDispatch = routesDispatch;
     this.routesPaths = routesPaths;
     this.opts = opts;
@@ -1189,7 +1190,10 @@ function acr_grpc__gsEmitBound() {
 // local
 /** @param {AcrGrpc__GsConn} st @param {string} wire @caps !e @returns {AcrGrpc__GsConn} */
 function acr_grpc__gsPush(st, wire) {
-  return acr_grpc__gsconnWithWbuf(st, cons(wire, acr_grpc__gsconnWbuf(st)));
+  return acr_grpc__gsconnWithWbytes(
+    acr_grpc__gsconnWithWbuf(st, cons(wire, acr_grpc__gsconnWbuf(st))),
+    al_wrap((acr_grpc__gsconnWbytes(st) + al_len(wire)))
+  );
 }
 
 /** HPACK-encode pairs (advancing the encoder state in wire order) and queue the header frames. */
@@ -1351,25 +1355,21 @@ function acr_grpc__gsStreamTail(st, sid) {
   } else {
     const s = (ss.get(sid) ?? null);
     const w = acr_grpc__gsstreamWaiter(s);
-    const s1 = (
-      ((!(w === null)) && (acr_grpc__gsstreamOutBytes(s) < acr_grpc__gsEmitBound()))
-        ? (() => {
-          acr_grpc__gsAck(w, true);
-          return acr_grpc__gsstreamWithWaiter(s, null);
-        })()
-        : s
-    );
-    const st1 = acr_grpc__gsPut(st, sid, s1);
-    const trl = acr_grpc__gsstreamTrailers(s1);
-    if (((acr_grpc__gsstreamOut(s1) === null) && (!(trl === null)))) {
+    const trl = acr_grpc__gsstreamTrailers(s);
+    if (((acr_grpc__gsstreamOut(s) === null) && (!(trl === null)))) {
+      acr_grpc__gsAck(w, true);
+      const st1 = ((w === null) ? st : acr_grpc__gsPut(st, sid, acr_grpc__gsstreamWithWaiter(s, null)));
       const st2 = acr_grpc__gsEmitHeaders(st1, sid, trl, true);
       return acr_grpc__gsDrop((
-        al_truthy(acr_grpc__gsstreamRemoteClosed(s1))
+        al_truthy(acr_grpc__gsstreamRemoteClosed(s))
           ? st2
           : acr_grpc__gsPush(st2, h2.acrH2FrameRstStream(sid, 0n))
       ), sid);
+    } else if (((!(w === null)) && (acr_grpc__gsstreamOutBytes(s) < acr_grpc__gsEmitBound()))) {
+      acr_grpc__gsAck(w, true);
+      return acr_grpc__gsPut(st, sid, acr_grpc__gsstreamWithWaiter(s, null));
     } else {
-      return st1;
+      return st;
     }
   }
 }
@@ -1382,11 +1382,14 @@ function acr_grpc__gsDrainPass(st, sids, progressed) {
     return acr_grpc__makeGspass(st, progressed);
   } else {
     const sid = head(sids);
-    const ss = acr_grpc__gsconnStreams(st);
-    if ((!ss.has(sid))) {
+    const s = al_map_get_or(acr_grpc__gsconnStreams(st), sid, null);
+    if (((s === null) ||
+      ((acr_grpc__gsstreamOut(s) === null) &&
+        (acr_grpc__gsstreamTrailers(s) === null) &&
+        (acr_grpc__gsstreamWaiter(s) === null)))) {
       return acr_grpc__gsDrainPass(st, tail(sids), progressed);
     } else {
-      const r = acr_grpc__gsSendOne(st, sid, (ss.get(sid) ?? null));
+      const r = acr_grpc__gsSendOne(st, sid, s);
       const st1 = acr_grpc__gsStreamTail(acr_grpc__gspassSt(r), sid);
       return acr_grpc__gsDrainPass(st1, tail(sids), (al_truthy(progressed) ? progressed : acr_grpc__gspassProgressed(r)));
     }
@@ -2770,6 +2773,17 @@ function acr_grpc__gsCancelAll(st, ks) {
   }
 }
 
+/** Reset the wire batch after a successful write without copying an already-empty state. */
+// local
+/** @param {AcrGrpc__GsConn} st @caps !e @returns {AcrGrpc__GsConn} */
+function acr_grpc__gsClearOut(st) {
+  if ((acr_grpc__gsconnWbuf(st) === null)) {
+    return st;
+  } else {
+    return acr_grpc__gsconnWithWbytes(acr_grpc__gsconnWithWbuf(st, null), 0n);
+  }
+}
+
 /** Flush the output buffer under budget ms (at least 1). */
 // local
 /** @param {AcrGrpc__GsConn} st @param {bigint} ms @caps (!io !actors !try !e) @returns {boolean} */
@@ -2780,6 +2794,15 @@ function acr_grpc__gsWriteOutMs(st, ms) {
   } else {
     return gs.gsWriteLoopImpl(acr_grpc__gsconnTr(st), bytesConcat(reverse(wb)), 0n, ((ms < 1n) ? 1n : ms));
   }
+}
+
+/** Try to deliver already queued frames on input failure without holding teardown behind a slow peer. */
+// local
+/** @param {AcrGrpc__GsConn} st @caps (!io !actors !try !e) @returns {(AcrGrpc__GsConn | null)} */
+function acr_grpc__gsInputClosed(st) {
+  acr_grpc__gsWriteOutMs(st, 1000n);
+  acr_grpc__gsShutdown(st);
+  return null;
 }
 
 /** Flush the output buffer: bounded by the preface deadline until SETTINGS arrived, then 10 s per chunk. */
@@ -2968,32 +2991,38 @@ function acr_grpc__gsWithout(ws, w, acc) {
 }
 
 /**
- * Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is the
- * activity count at the last progress mark; an idle connection is closed with GOAWAY(NO_ERROR), and a
- * header block left unfinished (CONTINUATION pending) for 2 s is GOAWAY(PROTOCOL_ERROR).
+ * Coalesce small writes across ready events in FIFO order, without waiting for more work. The
+ * turn and byte caps bound control-frame delay; a full TLS plaintext record flushes immediately.
  */
 // local
-/** @param {AcrGrpc__GsConn} st @param {Pid<AcrGrpc__GsReadAck>} reader @param {bigint} seen @caps (!io !actors !e !try) @returns {string} */
-function acr_grpc__gsLoop(st, reader, seen) {
+/** @param {AcrGrpc__GsConn} st @param {Pid<AcrGrpc__GsReadAck>} reader @param {bigint} seen @param {bigint} turn @caps (!io !actors !e !try) @returns {string} */
+function acr_grpc__gsLoop(st, reader, seen, turn) {
   const now = net.acrMonotonicNs();
   const init = al_bool((!al_truthy(acr_grpc__gsconnGotSettings(st))));
   const inCont = al_bool((!(acr_grpc__gsconnContSid(st) === 0n)));
   const contUntil = (al_truthy(inCont) ? al_wrap((acr_grpc__gsconnContAt(st) + 2000000000n)) : 0n);
-  const s0 = acr_grpc__gsDrain(acr_grpc__gsExpireDue(st, mapKeys(acr_grpc__gsconnStreams(st)), now));
-  const busy = acr_grpc__gsBusyP(acr_grpc__gsconnStreams(s0), mapKeys(acr_grpc__gsconnStreams(s0)));
+  const s0 = acr_grpc__gsExpireDue(st, mapKeys(acr_grpc__gsconnStreams(st)), now);
+  const sendable = acr_grpc__gsSendableP(s0, mapKeys(acr_grpc__gsconnStreams(s0)));
+  const s1 = (al_truthy(sendable) ? acr_grpc__gsDrain(s0) : s0);
+  const ss = acr_grpc__gsconnStreams(s1);
+  const keys = mapKeys(ss);
+  const busy = acr_grpc__gsBusyP(ss, keys);
   const s = (
-    (al_truthy(busy) || (!(acr_grpc__gsconnActivity(s0) === seen)))
-      ? acr_grpc__gsconnWithProgressAt(s0, now)
-      : s0
+    (al_truthy(busy) || (!(acr_grpc__gsconnActivity(s1) === seen)))
+      ? acr_grpc__gsconnWithProgressAt(s1, now)
+      : s1
   );
-  const ss = acr_grpc__gsconnStreams(s);
   const idleNs = acr_grpc__gsIdleNs(s);
   const idleAt = al_wrap((acr_grpc__gsconnProgressAt(s) + idleNs));
   const baseUntil = (al_truthy(init) ? acr_grpc__gsconnPrefaceUntil(s) : idleAt);
+  const batch = (
+    al_bool((turn > 0n)) &&
+    (al_bool((acr_grpc__gsconnWbytes(s) > 0n)) && al_bool((acr_grpc__gsconnWbytes(s) < 16384n)))
+  );
   const until = (
-    al_truthy(acr_grpc__gsSendableP(s, mapKeys(ss)))
+    (al_truthy(batch) || (al_truthy(sendable) && al_truthy(acr_grpc__gsSendableP(s, keys))))
       ? now
-      : acr_grpc__gsNextDeadline(ss, mapKeys(ss), (al_truthy(inCont) ? gc.imin(baseUntil, contUntil) : baseUntil), idleNs)
+      : acr_grpc__gsNextDeadline(ss, keys, (al_truthy(inCont) ? gc.imin(baseUntil, contUntil) : baseUntil), idleNs)
   );
   if ((al_truthy(init) && (now >= acr_grpc__gsconnPrefaceUntil(s)))) {
     acr_grpc__gsShutdown(s);
@@ -3004,70 +3033,74 @@ function acr_grpc__gsLoop(st, reader, seen) {
   } else if (((!al_truthy(init)) && (!al_truthy(busy)) && (now >= idleAt))) {
     acr_grpc__gsFatal(s, 0n, "idle timeout");
     return sym("idle-timeout");
-  } else if ((!al_truthy(acr_grpc__gsWriteOut(s)))) {
+  } else if (((!al_truthy(batch)) && (!al_truthy(acr_grpc__gsWriteOut(s))))) {
     acr_grpc__gsShutdown(s);
     return sym("write-failed");
   } else {
-    const s1 = acr_grpc__gsconnWithWbuf(s, null);
+    const s2 = (al_truthy(batch) ? s : acr_grpc__gsClearOut(s));
     const r = (() => {
       const __xar_msg = recvTimeout(gc.msUntil(until, net.acrMonotonicNs())); // recv-match
       if (__xar_msg === null) {
-        return s1;
+        if ((!al_truthy(batch))) {
+          return s2;
+        } else if (al_truthy(acr_grpc__gsWriteOut(s2))) {
+          return acr_grpc__gsClearOut(s2);
+        } else {
+          acr_grpc__gsShutdown(s2);
+          return null;
+        }
       } else {
         const __xar_m = __xar_msg[1];
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpc__GsInFrame")) {
           const frame = __xar_m.frame;
           const atNs = __xar_m.atNs;
           if (al_truthy(gt.grpcSend(reader, AcrGrpc__GsReadNext()))) {
-            return acr_grpc__gsOnFrame(acr_grpc__gsCheckDeadlines(s1), frame, atNs);
+            return acr_grpc__gsOnFrame(acr_grpc__gsCheckDeadlines(s2), frame, atNs);
           } else {
-            acr_grpc__gsShutdown(s1);
-            return null;
+            return acr_grpc__gsInputClosed(s2);
           }
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpc__GsInEnd")) {
           const code = __xar_m.code;
           const detail = __xar_m.detail;
           if ((code === 0n)) {
-            acr_grpc__gsShutdown(s1);
-            return null;
+            return acr_grpc__gsInputClosed(s2);
           } else {
-            return acr_grpc__gsFatal(s1, code, detail);
+            return acr_grpc__gsFatal(s2, code, detail);
           }
         }
         if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
           const p = head(tail(__xar_m));
           if (al_equal(p, reader)) {
-            acr_grpc__gsShutdown(s1);
-            return null;
+            return acr_grpc__gsInputClosed(s2);
           }
         }
         if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
           const p = head(tail(__xar_m));
-          return acr_grpc__gsWatcherDown(s1, p);
+          return acr_grpc__gsWatcherDown(s2, p);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpc__GsEmit")) {
           const sid = __xar_m.sid;
           const data = __xar_m.data;
           const replyTo = __xar_m.replyTo;
           const token = __xar_m.token;
-          return acr_grpc__gsOnEmit(acr_grpc__gsCheckDeadlines(s1), sid, data, replyTo, token);
+          return acr_grpc__gsOnEmit(acr_grpc__gsCheckDeadlines(s2), sid, data, replyTo, token);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpc__GsEmitCancel")) {
           const sid = __xar_m.sid;
           const token = __xar_m.token;
-          return acr_grpc__gsCancelEmit(s1, sid, token);
+          return acr_grpc__gsCancelEmit(s2, sid, token);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpc__GsPull")) {
           const sid = __xar_m.sid;
           const replyTo = __xar_m.replyTo;
           const token = __xar_m.token;
-          return acr_grpc__gsOnPull(acr_grpc__gsCheckDeadlines(s1), sid, replyTo, token);
+          return acr_grpc__gsOnPull(acr_grpc__gsCheckDeadlines(s2), sid, replyTo, token);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpc__GsPullCancel")) {
           const sid = __xar_m.sid;
           const token = __xar_m.token;
-          return acr_grpc__gsCancelPull(s1, sid, token);
+          return acr_grpc__gsCancelPull(s2, sid, token);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpc__GsFinish")) {
           const sid = __xar_m.sid;
@@ -3076,14 +3109,14 @@ function acr_grpc__gsLoop(st, reader, seen) {
           const payload = __xar_m.payload;
           const unary = __xar_m.unary;
           const md = __xar_m.trailers;
-          return acr_grpc__gsOnFinish(acr_grpc__gsFinishedBy(acr_grpc__gsCheckDeadlines(s1), sid), sid, status, message, payload, unary, md);
+          return acr_grpc__gsOnFinish(acr_grpc__gsFinishedBy(acr_grpc__gsCheckDeadlines(s2), sid), sid, status, message, payload, unary, md);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpc__GsWatchIdle")) {
           const w = __xar_m.w;
-          return acr_grpc__gsWatcherIdle(s1, w);
+          return acr_grpc__gsWatcherIdle(s2, w);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpc__GsStop")) {
-          return acr_grpc__gsFatal(s1, 0n, "server shutdown");
+          return acr_grpc__gsFatal(s2, 0n, "server shutdown");
         }
         return null;
       }
@@ -3095,7 +3128,7 @@ function acr_grpc__gsLoop(st, reader, seen) {
       acr_grpc__gsShutdown(r);
       return sym("goaway");
     } else {
-      return acr_grpc__gsLoop(r, reader, acr_grpc__gsconnActivity(s));
+      return acr_grpc__gsLoop(r, reader, acr_grpc__gsconnActivity(s), (al_truthy(batch) ? al_wrap((turn - 1n)) : 8n));
     }
   }
 }
@@ -3142,6 +3175,7 @@ function acr_grpc__gsConnRun(tr, dispatch, paths, opts, peerCert) {
     null,
     null,
     [init],
+    al_len(init),
     dispatch,
     paths,
     opts,
@@ -3155,7 +3189,7 @@ function acr_grpc__gsConnRun(tr, dispatch, paths, opts, peerCert) {
     null
   );
   monitor(reader);
-  return acr_grpc__gsLoop(st, reader, 0n);
+  return acr_grpc__gsLoop(st, reader, 0n, 0n);
 }
 
 /** Live connections: coordinator pid to its transport (closed by the manager if the coordinator crashes). */

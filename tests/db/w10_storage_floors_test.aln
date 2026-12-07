@@ -4,6 +4,7 @@
 
 (import exp.db.pager :as pg)
 (import exp.db.pager_schema :as ps)
+(import exp.db.pager_schema_jsonb :as psj)
 (import exp.db.jsonb :as jb)
 (import exp.db.store :as st)
 (import exp.db.storage :as stor)
@@ -287,7 +288,7 @@
 (def- prow ((pk i64) (name str) (age i64)) -> dbt/DbRow
   (dbt/make-dbrow pk (vec (dbt/DbText name) (dbt/DbInt age)
                           (if (fx= (fxmod pk 9) 0) (dbt/DbNull) (dbt/DbReal (f64* 0.25 (f64 pk))))
-                          (dbt/DbBool (fx= (fxmod pk 2) 0)) (ps/pschema-jsonb (jdoc (cat "{\"k\":" (str pk) ",\"tags\":[1,\"x\"]}"))))))
+                          (dbt/DbBool (fx= (fxmod pk 2) 0)) (psj/pschema-jsonb (jdoc (cat "{\"k\":" (str pk) ",\"tags\":[1,\"x\"]}"))))))
 
 ;; Generated row pk (name "n" + pk mod 50, age pk mod 70).
 (def- grow ((pk i64)) -> dbt/DbRow (prow pk (cat "n" (str (fxmod pk 50))) (fxmod pk 70)))
@@ -339,7 +340,7 @@
          ((s2 !i64-vec) (ps/pschema-idx-create (ps/pschema-idx-create s1 1) 0))
          ((s3 !i64-vec) (ps/pschema-get s2 17))
          (r17 (ps/pschema-row (i64-vec-ref s3 (ps/pschema-ix-fd)) (i64-vec-ref s3 (ps/pschema-ix-loc)) 17))
-         (crud-ok (and (fx= new0 n) (equal r17 (grow 17)) (not (null (ps/pschema-val-jsonb (at (dbt/dbrow-vals (grow 17)) 4))))))
+         (crud-ok (and (fx= new0 n) (equal r17 (grow 17)) (not (null (psj/pschema-val-jsonb (at (dbt/dbrow-vals (grow 17)) 4))))))
          ((s4 !i64-vec) (pdel s3 0 n))
          ((s5 !i64-vec) (ps/pschema-put s4 (prow 20 "moved" 69)))
          ((s6 !i64-vec) (ps/pschema-put s5 (prow 20 "n20" 20)))

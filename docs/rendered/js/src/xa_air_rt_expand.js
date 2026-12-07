@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 198 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -397,11 +397,16 @@ function xaAirRtSElimOnes(fs, xs) {
   }
 }
 
-/** Forgets atom x (and any derived `xa-s-sar-*-<x>` atoms when x is a slice length), keeping implied facts. */
+/** Forgets derived MMIO base-alignment atoms (`xa-s-al4-<len-nm>`, `xa-s-al8-<len-nm>`) for slice length `len-nm`. */
+function xaAirRtSElimMmioAlign(fs, lenNm) {
+  return xaAirRtSElimOnes(fs, [("xa-s-al4-" + lenNm), ("xa-s-al8-" + lenNm)]);
+}
+
+/** Forgets atom x (and any derived `xa-s-sar-*-<x>` and MMIO-alignment atoms when x is a slice length), keeping implied facts. */
 function xaAirRtSElim(fs, x) {
   const fs1 = xaAirRtSElimOne(fs, x);
   if (((al_len(x) >= 9n) && al_equal(al_sub(x, 0n, 9n), "xa-s-len-"))) {
-    return xaAirRtSElimOnes(fs1, xaAirRtSSarAtomsFor(xaAirRtSAtoms(fs1, null), x, null));
+    return xaAirRtSElimMmioAlign(xaAirRtSElimOnes(fs1, xaAirRtSSarAtomsFor(xaAirRtSAtoms(fs1, null), x, null)), x);
   } else {
     return fs1;
   }
@@ -1495,7 +1500,7 @@ function xaAirRtSExprType(x, env, fs) {
         sym("i64"),
         (
           al_eq(mode, sym("none"))
-            ? [sym("zext"), sym("i64"), [sym("load"), sym("i8"), head(sl), idx]]
+            ? xaAirRtSEmitElidedLoad(1n, 0n, sl, nth(2n, x), idx, env, fs)
             : [sym("xa-s-byte-at"), mode, head(sl), nth(1n, sl), idx]
         )
       );
@@ -1511,7 +1516,7 @@ function xaAirRtSExprType(x, env, fs) {
         sym("i64"),
         (
           al_eq(mode, sym("none"))
-            ? [sym("load"), sym("i64"), head(sl), idx]
+            ? xaAirRtSEmitElidedLoad(8n, 0n, sl, nth(2n, x), idx, env, fs)
             : [sym("xa-s-load-u64"), mode, head(sl), nth(1n, sl), idx]
         )
       );
@@ -1520,7 +1525,14 @@ function xaAirRtSExprType(x, env, fs) {
       const sl = xaAirRtSSlice(nth(1n, x), env);
       const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
       const mode = xaAirRtSCheckMode(nth(2n, x), sl, w, env, fs);
-      return cons(sym("i64"), [sym("xa-s-load-w"), w, 0n, mode, head(sl), nth(1n, sl), idx]);
+      return cons(
+        sym("i64"),
+        (
+          al_eq(mode, sym("none"))
+            ? xaAirRtSEmitElidedLoad(w, 0n, sl, nth(2n, x), idx, env, fs)
+            : [sym("xa-s-load-w"), w, 0n, mode, head(sl), nth(1n, sl), idx]
+        )
+      );
     } else if (((al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-load-u64"))) &&
       al_truthy(xaAirRtSFormP(x, 3n)))) {
       return cons(sym("i64"), xaAirRtSMmioForm(x, env, fs, null));
@@ -1535,7 +1547,14 @@ function xaAirRtSExprType(x, env, fs) {
       const sl = xaAirRtSSlice(nth(3n, x), env);
       const idx = xaAirRtSExpr(nth(4n, x), sym("i64"), env, fs);
       const mode = xaAirRtSCheckMode(nth(4n, x), sl, (off + w), env, fs);
-      return cons(sym("i64"), [sym("xa-s-load-w"), w, off, mode, head(sl), nth(1n, sl), idx]);
+      return cons(
+        sym("i64"),
+        (
+          al_eq(mode, sym("none"))
+            ? xaAirRtSEmitElidedLoad(w, off, sl, nth(4n, x), idx, env, fs)
+            : [sym("xa-s-load-w"), w, off, mode, head(sl), nth(1n, sl), idx]
+        )
+      );
     } else if ((al_eq(op, sym("call-leaf")) && (xaListLen(x) >= 2n))) {
       return cons(sym("i64"), xaAirRtSExpandCallLeaf(nth(1n, x), tail(tail(x)), env, fs));
     } else if ((al_truthy(xaAirRtSUnopP(op)) && al_truthy(xaAirRtSFormP(x, 2n)))) {
@@ -1668,6 +1687,270 @@ function xaAirRtSIfValue(c, a, b) {
   }
 }
 
+/**
+ * Finds the tightest strictly smaller exact-equality local `root` in `fs` with `atom == root + d` (`d > 0`)
+ * such that `0 <= base-k + d <= max-off`; returns `(root . (+ base-k d))` or `(atom . base-k)`.
+ */
+function xaAirRtSEqRoot(fs, cur, atom, baseK, maxOff, env, bestR, bestD) {
+  if ((cur === null)) {
+    if ((bestR === null)) {
+      return cons(atom, baseK);
+    } else {
+      return cons(bestR, (baseK + bestD));
+    }
+  } else {
+    const f = head(cur);
+    const a = nth(0n, f);
+    const b = nth(1n, f);
+    const d = nth(2n, f);
+    if ((al_equal(a, atom) &&
+      (!(al_equal(b, atom))) &&
+      (d > bestD) &&
+      al_eq(xaSbGetVal(b, env), sym("i64")) &&
+      ((baseK + d) >= 0n) &&
+      ((baseK + d) <= maxOff) &&
+      al_truthy(xaAirRtSDirectP(fs, b, atom, (0n - d))))) {
+      return xaAirRtSEqRoot(fs, tail(cur), atom, baseK, maxOff, env, b, d);
+    } else {
+      return xaAirRtSEqRoot(fs, tail(cur), atom, baseK, maxOff, env, bestR, bestD);
+    }
+  }
+}
+
+/**
+ * Splits a proven-in-bounds index expression into `('const . k)` or `(base-sym . off)` (with `0 <= off <= 65544 - w`),
+ * canonicalizing linear offsets and exact equality aliases so nearby accesses share one `l.ptr.add` base pointer.
+ */
+function xaAirRtSSplitBaseOff(idxSrc, extraOff, w, env, fs) {
+  const l = xaAirRtSLin(idxSrc, env, fs);
+  if ((l === null)) {
+    return null;
+  } else {
+    const atom = head(l);
+    const k = (tail(l) + extraOff);
+    const maxOff = (65544n - w);
+    if (al_equal(atom, xaAirRtSZero())) {
+      if (((k >= 0n) && ((k + w) <= 2147483647n))) {
+        return cons(sym("const"), k);
+      } else {
+        return null;
+      }
+    } else if (al_eq(xaSbGetVal(atom, env), sym("i64"))) {
+      const rr = xaAirRtSEqRoot(fs, fs, atom, k, maxOff, env, null, 0n);
+      if (((tail(rr) >= 0n) && (tail(rr) <= maxOff))) {
+        return cons(stringToSymbol(head(rr)), tail(rr));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Maps byte width 1/2/4/8 to its Alien-S v2 memory type symbol (`i8`/`i16`/`i32`/`i64`). */
+function xaAirRtSMemSym(w) {
+  if ((w === 1n)) {
+    return sym("i8");
+  } else if ((w === 2n)) {
+    return sym("i16");
+  } else if ((w === 4n)) {
+    return sym("i32");
+  } else {
+    return sym("i64");
+  }
+}
+
+/** Maximum unsigned value for sub-64-bit store widths 1/2/4, or -1 for u64. */
+function xaAirRtSVmax(w) {
+  if ((w === 1n)) {
+    return 255n;
+  } else if ((w === 2n)) {
+    return 65535n;
+  } else if ((w === 4n)) {
+    return 4294967295n;
+  } else {
+    return -1n;
+  }
+}
+
+/** Single-node non-recursive check that expression `e` lies in `[0, vmax]` (literals, narrow reads, linear bounds). */
+function xaAirRtSValAtomInRangeP(e, vmax, env, fs) {
+  if ((numberp(e) && (!f64p(e)))) {
+    return (al_bool((e >= 0n)) && al_bool((e <= vmax)));
+  } else if ((!(xaAirRtSReadSpan(e, env) === null))) {
+    const rw = nth(3n, xaAirRtSReadSpan(e, env));
+    return (al_bool((rw < 8n)) && al_bool(((xaAirOptPow2Val((8n * rw), 1n) - 1n) <= vmax)));
+  } else {
+    const l = xaAirRtSLin(e, env, fs);
+    const hi = (al_truthy(xaAirRtSNonnegP(fs, l)) ? xaAirRtSUpper(e, env, fs) : null);
+    return (al_bool((!(hi === null))) && al_bool((hi <= vmax)));
+  }
+}
+
+/** Tail-recursive worklist proving every `(expr vmax fs)` obligation in `stk` lies in `[0, vmax]` (`vmax = 2^k - 1`). */
+function xaAirRtSValRangeLoop(stk, env, fuel) {
+  if ((stk === null)) {
+    return true;
+  } else if ((fuel <= 0n)) {
+    return null;
+  } else {
+    const it = head(stk);
+    const rest = tail(stk);
+    const e = nth(0n, it);
+    const vmax = nth(1n, it);
+    const fs = nth(2n, it);
+    if ((vmax < 0n)) {
+      return null;
+    } else if (al_truthy(xaAirRtSValAtomInRangeP(e, vmax, env, fs))) {
+      return xaAirRtSValRangeLoop(rest, env, al_wrap((fuel - 1n)));
+    } else if ((al_truthy(xaAirRtSFormP(e, 3n)) && al_eq(head(e), sym("bit-and")))) {
+      if ((al_truthy(xaAirRtSValAtomInRangeP(nth(1n, e), vmax, env, fs)) ||
+        al_truthy(xaAirRtSValAtomInRangeP(nth(2n, e), vmax, env, fs)))) {
+        return xaAirRtSValRangeLoop(rest, env, al_wrap((fuel - 1n)));
+      } else {
+        return xaAirRtSValRangeLoop(cons([nth(2n, e), vmax, fs], rest), env, al_wrap((fuel - 1n)));
+      }
+    } else if ((al_truthy(xaAirRtSFormP(e, 3n)) &&
+      (al_eq(head(e), sym("bit-or")) || al_eq(head(e), sym("bit-xor"))))) {
+      return xaAirRtSValRangeLoop(cons([nth(1n, e), vmax, fs], cons([nth(2n, e), vmax, fs], rest)), env, al_wrap((fuel - 1n)));
+    } else if ((al_truthy(xaAirRtSFormP(e, 3n)) &&
+      al_eq(head(e), sym("shr")) &&
+      numberp(nth(2n, e)) &&
+      (!(f64p(nth(2n, e)))))) {
+      const n = al_mod((al_mod(nth(2n, e), 64n) + 64n), 64n);
+      if (((n > 0n) && ((xaAirOptPow2Val((64n - n), 1n) - 1n) <= vmax))) {
+        return xaAirRtSValRangeLoop(rest, env, al_wrap((fuel - 1n)));
+      } else if (((n > 0n) && (n <= 30n))) {
+        const hi = (((vmax + 1n) * xaAirOptPow2Val(n, 1n)) - 1n);
+        return xaAirRtSValRangeLoop(cons([nth(1n, e), ((hi > 9223372036854775807n) ? 9223372036854775807n : hi), fs], rest), env, al_wrap((fuel - 1n)));
+      } else {
+        return null;
+      }
+    } else if ((al_truthy(xaAirRtSFormP(e, 4n)) && al_eq(head(e), sym("if")))) {
+      return xaAirRtSValRangeLoop(cons(
+        [nth(2n, e), vmax, xaAirRtSCondFacts(nth(1n, e), true, env, fs)],
+        cons([nth(3n, e), vmax, xaAirRtSCondFacts(nth(1n, e), null, env, fs)], rest)
+      ), env, al_wrap((fuel - 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when expression `e` is statically proven to lie in `[0, vmax]` (with `vmax = 2^k - 1`), eliding `l.ugt`. */
+function xaAirRtSValInRangeP(e, vmax, env, fs, fuel) {
+  return xaAirRtSValRangeLoop([[e, vmax, fs]], env, al_wrap((fuel * 4n)));
+}
+
+/** Emits a proven-in-bounds slice load, sharing `ptr+` base pointers across offsets and direct displacements for constants. */
+function xaAirRtSEmitElidedLoad(w, extraOff, sl, idxSrc, idx, env, fs) {
+  const ptr = head(sl);
+  const slen = nth(1n, sl);
+  const ms = xaAirRtSMemSym(w);
+  const sp = xaAirRtSSplitBaseOff(idxSrc, extraOff, w, env, fs);
+  if (((!(sp === null)) && al_eq(head(sp), sym("const")))) {
+    const ld = [sym("load"), ms, ptr, tail(sp)];
+    if ((w === 8n)) {
+      return ld;
+    } else {
+      return [sym("zext"), sym("i64"), ld];
+    }
+  } else if (((w === 8n) && (extraOff === 0n))) {
+    return [sym("load"), sym("i64"), ptr, idx];
+  } else if (((!(sp === null)) && (tail(sp) > 0n))) {
+    return [sym("xa-s-load-w"), w, tail(sp), sym("none"), ptr, slen, head(sp)];
+  } else if (((!(sp === null)) && ((w === 2n) || (w === 4n)))) {
+    return [sym("zext"), sym("i64"), [sym("load"), ms, [sym("ptr+"), ptr, head(sp)], 0n]];
+  } else if ((extraOff === 0n)) {
+    if ((w === 8n)) {
+      return [sym("load"), sym("i64"), ptr, idx];
+    } else if ((w === 1n)) {
+      return [sym("zext"), sym("i64"), [sym("load"), sym("i8"), ptr, idx]];
+    } else {
+      return [sym("xa-s-load-w"), w, 0n, sym("none"), ptr, slen, idx];
+    }
+  } else {
+    return [sym("xa-s-load-w"), w, extraOff, sym("none"), ptr, slen, idx];
+  }
+}
+
+/** Emits a proven-in-bounds slice store, sharing `ptr+` base pointers and dropping `l.ugt` when value range is proven. */
+function xaAirRtSEmitElidedStore(w, extraOff, sl, idxSrc, idx, valSrc, val, env, fs) {
+  const ptr = head(sl);
+  const slen = nth(1n, sl);
+  const ms = xaAirRtSMemSym(w);
+  const vmax = xaAirRtSVmax(w);
+  const litOk = (
+    al_bool((vmax >= 0n)) &&
+    (numberp(val) && (al_bool((!f64p(val))) && (al_bool((val >= 0n)) && al_bool((val <= vmax)))))
+  );
+  const valOk = (
+    (w === 8n)
+      ? true
+      : (al_truthy(litOk) ? litOk : xaAirRtSValInRangeP(valSrc, vmax, env, fs, 8n))
+  );
+  const sp = xaAirRtSSplitBaseOff(idxSrc, extraOff, w, env, fs);
+  const vform = ((w === 8n) ? val : [sym("trunc"), ms, val]);
+  if ((al_truthy(valOk) && (!(sp === null)) && al_eq(head(sp), sym("const")))) {
+    return [sym("store"), ms, ptr, tail(sp), vform];
+  } else if (((!(sp === null)) && al_eq(head(sp), sym("const")))) {
+    if ((w === 1n)) {
+      return [sym("xa-s-byte-put"), sym("none"), ptr, slen, tail(sp), val];
+    } else {
+      return [sym("xa-s-put-w"), w, 0n, sym("none"), ptr, slen, tail(sp), val];
+    }
+  } else if ((((w === 8n) || al_truthy(litOk)) && (!(sp === null)) && (tail(sp) > 0n))) {
+    return [sym("xa-s-put-w"), w, tail(sp), sym("none"), ptr, slen, head(sp), val];
+  } else if ((al_truthy(valOk) && (!(sp === null)) && ((tail(sp) > 0n) || (w === 2n) || (w === 4n)))) {
+    return [sym("store"), ms, [sym("ptr+"), ptr, head(sp)], tail(sp), vform];
+  } else if ((al_truthy(valOk) && (extraOff === 0n) && ((w === 1n) || (w === 8n)))) {
+    return [sym("store"), ms, ptr, idx, vform];
+  } else if (((!(sp === null)) && (tail(sp) > 0n))) {
+    return [sym("xa-s-put-w"), w, tail(sp), sym("none"), ptr, slen, head(sp), val];
+  } else if (((w === 1n) && (extraOff === 0n))) {
+    return [sym("xa-s-byte-put"), sym("none"), ptr, slen, idx, val];
+  } else {
+    return [sym("xa-s-put-w"), w, extraOff, sym("none"), ptr, slen, idx, val];
+  }
+}
+
+/**
+ * Records proven natural base alignment (`4` or `8` bytes) for slice `sl` only when `idx` is an integer literal
+ * divisible by `w` (`idx mod w == 0`, so `(base | idx) & (w-1) == 0` / `(base + idx) & (w-1) == 0` strictly implies `base mod w == 0`).
+ */
+function xaAirRtSAddMmioAlign(sl, idx, w, fs) {
+  if ((numberp(idx) && (!f64p(idx)) && (al_mod(idx, w) === 0n))) {
+    const n = symbolToString(nth(1n, sl));
+    const z = xaAirRtSZero();
+    const fs1 = xaAirRtSFactAdd(fs, ("xa-s-al4-" + n), z, 0n);
+    if ((w === 8n)) {
+      return xaAirRtSFactAdd(fs1, ("xa-s-al8-" + n), z, 0n);
+    } else {
+      return fs1;
+    }
+  } else {
+    return fs;
+  }
+}
+
+/** True when `fs` already proves slice `sl` is naturally `w`-byte aligned and `idx` is an aligned constant offset. */
+function xaAirRtSMmioAlignedP(sl, idx, w, fs) {
+  return (
+    numberp(idx)
+      ? (
+        (!f64p(idx))
+          ? (
+            (al_mod(idx, w) === 0n)
+              ? xaAirRtSDirectP(fs, (((w === 8n) ? "xa-s-al8-" : "xa-s-al4-") + symbolToString(nth(1n, sl))), xaAirRtSZero(), 0n)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /** Describes a checked read as (slice index span width), or nil for a different expression. */
 function xaAirRtSReadSpan(e, env) {
   if ((!pairp(e))) {
@@ -1713,14 +1996,39 @@ function xaAirRtSAfterAccess(sl, index, span, env, entry, fs) {
   }
 }
 
-/** Learn only from a directly evaluated checked read, never from an unchecked or conditional subexpression. */
-function xaAirRtSAfterRead(e, env, entry, fs) {
-  const span = xaAirRtSReadSpan(e, env);
-  if ((span === null)) {
+/** Worklist walk learning bounds and MMIO alignment from strictly evaluated checked reads (never into if/and/or). */
+function xaAirRtSAfterReadLoop(stk, env, entry, fs) {
+  if ((stk === null)) {
     return fs;
   } else {
-    return xaAirRtSAfterAccess(xaAirRtSSlice(head(span), env), nth(1n, span), nth(2n, span), env, entry, fs);
+    const e = head(stk);
+    const rest = tail(stk);
+    const span = xaAirRtSReadSpan(e, env);
+    if ((!(span === null))) {
+      const sl = xaAirRtSSlice(head(span), env);
+      const op = head(e);
+      const fs1 = xaAirRtSAfterAccess(sl, nth(1n, span), nth(2n, span), env, entry, fs);
+      const fs2 = (al_eq(op, sym("mmio-load-u32")) ? xaAirRtSAddMmioAlign(sl, nth(1n, span), 4n, fs1) : (al_eq(op, sym("mmio-load-u64")) ? xaAirRtSAddMmioAlign(sl, nth(1n, span), 8n, fs1) : fs1));
+      return xaAirRtSAfterReadLoop(cons(nth(1n, span), rest), env, entry, fs2);
+    } else if ((pairp(e) && al_truthy(xaAirProperListP(e)))) {
+      const op = head(e);
+      const n = xaListLen(e);
+      if (((n === 2n) && al_truthy(xaAirRtSUnopP(op)))) {
+        return xaAirRtSAfterReadLoop(cons(nth(1n, e), rest), env, entry, fs);
+      } else if (((n === 3n) && (al_truthy(xaAirRtSBinopP(op)) || al_truthy(xaAirRtSShiftP(op))))) {
+        return xaAirRtSAfterReadLoop(cons(nth(1n, e), cons(nth(2n, e), rest)), env, entry, fs);
+      } else {
+        return xaAirRtSAfterReadLoop(rest, env, entry, fs);
+      }
+    } else {
+      return xaAirRtSAfterReadLoop(rest, env, entry, fs);
+    }
   }
+}
+
+/** Learn from strictly evaluated checked reads (and MMIO alignment), never from unchecked or conditional subexpressions. */
+function xaAirRtSAfterRead(e, env, entry, fs) {
+  return xaAirRtSAfterReadLoop([e], env, entry, fs);
 }
 
 /** Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names). */
@@ -1832,7 +2140,10 @@ function xaAirRtSWhileFix(x, env, base, cands, brk) {
   }
 }
 
-/** Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`. */
+/**
+ * Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
+ * Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
+ */
 function xaAirRtSMmioForm(x, env, fs, writeP) {
   const op = head(x);
   const w = ((al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-put-u32!"))) ? 4n : 8n);
@@ -1842,6 +2153,12 @@ function xaAirRtSMmioForm(x, env, fs, writeP) {
   const args = [cons(w, mode), head(sl), nth(1n, sl), nth(3n, sl), idx];
   if (al_truthy(writeP)) {
     return cons(sym("xa-s-mmio-put"), append(args, [xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs)]));
+  } else if ((al_eq(mode, sym("none")) && al_truthy(xaAirRtSMmioAlignedP(sl, idx, w, fs)))) {
+    if ((w === 8n)) {
+      return [sym("load-vol"), sym("i64"), head(sl), idx];
+    } else {
+      return [sym("zext"), sym("i64"), [sym("load-vol"), sym("i32"), head(sl), idx]];
+    }
   } else {
     return cons(sym("xa-s-mmio-load"), args);
   }
@@ -1864,7 +2181,7 @@ function xaAirRtSStmt(x, env, fs, brk) {
       if (al_eq(xaAirRtSBinding(v, env), sym("i64"))) {
         return [
           [sym("set!"), v, xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs)],
-          xaAirRtSAssign(fs, symbolToString(v), nth(2n, x), env),
+          xaAirRtSAssign(xaAirRtSAfterRead(nth(2n, x), env, fs, fs), symbolToString(v), nth(2n, x), env),
           null,
           brk
         ];
@@ -1874,11 +2191,17 @@ function xaAirRtSStmt(x, env, fs, brk) {
     } else if ((al_eq(op, sym("put!")) && (n === 4n))) {
       const sl = xaAirRtSMutSlice(nth(1n, x), env);
       const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
-      const val = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs);
-      const mode = xaAirRtSCheckMode(nth(2n, x), sl, 1n, env, fs);
+      const fs1 = xaAirRtSAfterRead(nth(2n, x), env, fs, fs);
+      const val = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs1);
+      const fs2 = xaAirRtSAfterRead(nth(3n, x), env, fs1, fs1);
+      const mode = xaAirRtSCheckMode(nth(2n, x), sl, 1n, env, fs1);
       return [
-        [sym("xa-s-byte-put"), mode, head(sl), nth(1n, sl), idx, val],
-        xaAirRtSAfterAccess(sl, nth(2n, x), 1n, env, fs, fs),
+        (
+          al_eq(mode, sym("none"))
+            ? xaAirRtSEmitElidedStore(1n, 0n, sl, nth(2n, x), idx, nth(3n, x), val, env, fs1)
+            : [sym("xa-s-byte-put"), mode, head(sl), nth(1n, sl), idx, val]
+        ),
+        xaAirRtSAfterAccess(sl, nth(2n, x), 1n, env, fs2, fs2),
         null,
         brk
       ];
@@ -1887,18 +2210,29 @@ function xaAirRtSStmt(x, env, fs, brk) {
       const w = (al_eq(op, sym("put-u16!")) ? 2n : (al_eq(op, sym("put-u32!")) ? 4n : 8n));
       const sl = xaAirRtSMutSlice(nth(1n, x), env);
       const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
-      const val = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs);
-      const mode = xaAirRtSCheckMode(nth(2n, x), sl, w, env, fs);
+      const fs1 = xaAirRtSAfterRead(nth(2n, x), env, fs, fs);
+      const val = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs1);
+      const fs2 = xaAirRtSAfterRead(nth(3n, x), env, fs1, fs1);
+      const mode = xaAirRtSCheckMode(nth(2n, x), sl, w, env, fs1);
       return [
-        [sym("xa-s-put-w"), w, 0n, mode, head(sl), nth(1n, sl), idx, val],
-        xaAirRtSAfterAccess(sl, nth(2n, x), w, env, fs, fs),
+        (
+          al_eq(mode, sym("none"))
+            ? xaAirRtSEmitElidedStore(w, 0n, sl, nth(2n, x), idx, nth(3n, x), val, env, fs1)
+            : [sym("xa-s-put-w"), w, 0n, mode, head(sl), nth(1n, sl), idx, val]
+        ),
+        xaAirRtSAfterAccess(sl, nth(2n, x), w, env, fs2, fs2),
         null,
         brk
       ];
     } else if (((al_eq(op, sym("mmio-put-u32!")) || al_eq(op, sym("mmio-put-u64!"))) && (n === 4n))) {
       const w = (al_eq(op, sym("mmio-put-u32!")) ? 4n : 8n);
       const sl = xaAirRtSMutSlice(nth(1n, x), env);
-      return [xaAirRtSMmioForm(x, env, fs, true), xaAirRtSAfterAccess(sl, nth(2n, x), w, env, fs, fs), null, brk];
+      return [
+        xaAirRtSMmioForm(x, env, fs, true),
+        xaAirRtSAddMmioAlign(sl, nth(2n, x), w, xaAirRtSAfterAccess(sl, nth(2n, x), w, env, fs, fs)),
+        null,
+        brk
+      ];
     } else if (((n === 1n) &&
       al_truthy(xaAirRtInListP(op, [sym("fence-acq"), sym("fence-rel"), sym("fence-seq")])))) {
       return [
@@ -1916,11 +2250,17 @@ function xaAirRtSStmt(x, env, fs, brk) {
       const w = nth(1n, fld);
       const sl = xaAirRtSMutSlice(nth(3n, x), env);
       const idx = xaAirRtSExpr(nth(4n, x), sym("i64"), env, fs);
-      const val = xaAirRtSExpr(nth(5n, x), sym("i64"), env, fs);
-      const mode = xaAirRtSCheckMode(nth(4n, x), sl, (off + w), env, fs);
+      const fs1 = xaAirRtSAfterRead(nth(4n, x), env, fs, fs);
+      const val = xaAirRtSExpr(nth(5n, x), sym("i64"), env, fs1);
+      const fs2 = xaAirRtSAfterRead(nth(5n, x), env, fs1, fs1);
+      const mode = xaAirRtSCheckMode(nth(4n, x), sl, (off + w), env, fs1);
       return [
-        [sym("xa-s-put-w"), w, off, mode, head(sl), nth(1n, sl), idx, val],
-        xaAirRtSAfterAccess(sl, nth(4n, x), (off + w), env, fs, fs),
+        (
+          al_eq(mode, sym("none"))
+            ? xaAirRtSEmitElidedStore(w, off, sl, nth(4n, x), idx, nth(5n, x), val, env, fs1)
+            : [sym("xa-s-put-w"), w, off, mode, head(sl), nth(1n, sl), idx, val]
+        ),
+        xaAirRtSAfterAccess(sl, nth(4n, x), (off + w), env, fs2, fs2),
         null,
         brk
       ];

@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // bench/db/bench_wasm_vs_sqljs.mjs -- Fair head-to-head wasm32 benchmark:
-// Pure AlienQL (AlienDB embed_wasm.aln) vs sql.js (SQLite WASM) in the same process.
-// Runs under both Node.js and Bun. Uses median of 5 runs and independent JS ground-truth
-// checksums verified outside timed loops.
+// Full and lite AlienDB embeddings vs sql.js (SQLite WASM) in the same process.
+// Runs under Node.js and Bun. Checks independent JS checksums outside timed loops.
+// The pure profiles do not retain database state across calls. The optional,
+// import-free FFI adapter instead stages one row per host call in a caller-owned
+// buffer. It bulk builds the index at commit; SQLite maintains it per INSERT.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,9 +23,11 @@ const SUM_THRESH = 50000;
 const RUNS = 5;
 
 function parseArgs(argv) {
-  const opts = { wasm: '', sqljs: process.env.SQLJS_DIR || '', outJson: '' };
+  const opts = { wasm: '', liteWasm: '', hostRowsWasm: '', sqljs: process.env.SQLJS_DIR || '', outJson: '' };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === '--wasm' && i + 1 < argv.length) opts.wasm = argv[++i];
+    else if (argv[i] === '--lite-wasm' && i + 1 < argv.length) opts.liteWasm = argv[++i];
+    else if (argv[i] === '--host-rows-wasm' && i + 1 < argv.length) opts.hostRowsWasm = argv[++i];
     else if (argv[i] === '--sqljs' && i + 1 < argv.length) opts.sqljs = argv[++i];
     else if (argv[i] === '--json' && i + 1 < argv.length) opts.outJson = argv[++i];
   }
@@ -121,13 +125,13 @@ function loadSqlJs(sqljsDir) {
   throw new Error('sql.js not found; pass --sqljs <path-to-sql.js-pkg> or set SQLJS_DIR');
 }
 
-function buildAlienWasm(tmpDir) {
-  const outPath = path.join(tmpDir, 'alndb_aql.wasm');
+function buildAlienWasm(tmpDir, profile, caps = 'none') {
+  const outPath = path.join(tmpDir, `${profile}.wasm`);
   execFileSync(
     './build/alien',
     [
-      '--target', 'wasm32', '--caps', 'none', '--strict-types', '-O2',
-      '--lib-dir', 'lib', '--file', 'lib/exp/db/embed_wasm.aln',
+      '--target', 'wasm32', '--caps', caps, '--strict-types', '-O2',
+      '--lib-dir', 'lib', '--file', `lib/exp/db/${profile}.aln`,
       '--out-obj', outPath,
     ],
     { stdio: 'pipe' }
@@ -174,6 +178,43 @@ function measureColdStartFreshProc(mode, arg1, arg2, runs = RUNS) {
   return median(samples);
 }
 
+const ACCOUNTS_DDL = 'CREATE TABLE accounts (id INTEGER PRIMARY KEY, code INTEGER NOT NULL, balance INTEGER NOT NULL, tier INTEGER NOT NULL)';
+const INDEX_DDL = 'CREATE INDEX idx_code ON accounts(code)';
+
+// Time BEGIN, individual prepared INSERT calls and COMMIT only. A live index is
+// already present and maintained for each insert; schema/prepare are excluded.
+function benchSqlTransaction(SQL, truth) {
+  const times = [];
+  for (let sample = 0; sample <= RUNS; sample++) {
+    const db = new SQL.Database();
+    try {
+      db.run(ACCOUNTS_DDL);
+      db.run(INDEX_DDL);
+      const ins = db.prepare('INSERT INTO accounts VALUES (?, ?, ?, ?)');
+      try {
+        const t0 = performance.now();
+        db.run('BEGIN');
+        for (let id = 0; id < N_ROWS; id++) {
+          ins.run([id, genCode(id), genBal(id), id & 3]);
+        }
+        db.run('COMMIT');
+        const elapsed = performance.now() - t0;
+        if (sample !== 0) times.push(elapsed);
+      } finally {
+        ins.free();
+      }
+      const [[count, sum]] = db.exec('SELECT COUNT(*), SUM(balance) FROM accounts WHERE balance >= 50000')[0].values;
+      const [[total]] = db.exec('SELECT COUNT(*) FROM accounts')[0].values;
+      if (count <= 0 || total !== N_ROWS || BigInt(sum) !== truth.wantSumGe) {
+        throw new Error('sql.js per-row transaction checksum mismatch');
+      }
+    } finally {
+      db.close();
+    }
+  }
+  return median(times);
+}
+
 async function benchSqlJs(initSqlJs, distDir, entryPath, truth) {
   const wasmPath = path.join(distDir, 'sql-wasm.wasm');
   const jsPath = path.join(distDir, 'sql-wasm.js');
@@ -190,7 +231,7 @@ async function benchSqlJs(initSqlJs, distDir, entryPath, truth) {
   // 10k inserts + secondary B-Tree index build
   function buildDb() {
     const db = new SQL.Database();
-    db.run('CREATE TABLE accounts (id INTEGER PRIMARY KEY, code INTEGER NOT NULL, balance INTEGER NOT NULL, tier INTEGER NOT NULL)');
+    db.run(ACCOUNTS_DDL);
     db.run('BEGIN');
     const ins = db.prepare('INSERT INTO accounts VALUES (?, ?, ?, ?)');
     for (let id = 0; id < N_ROWS; id++) {
@@ -198,7 +239,7 @@ async function benchSqlJs(initSqlJs, distDir, entryPath, truth) {
     }
     ins.free();
     db.run('COMMIT');
-    db.run('CREATE INDEX idx_code ON accounts(code)');
+    db.run(INDEX_DDL);
     return db;
   }
 
@@ -272,13 +313,14 @@ async function benchSqlJs(initSqlJs, distDir, entryPath, truth) {
     total_gzip_bytes: wasmGz + jsGz,
     cold_start_ms: +coldStartMs.toFixed(3),
     build_10k_ms: +buildRes.ms.toFixed(3),
+    insert_10k_js_per_row_transaction_ms: +benchSqlTransaction(SQL, truth).toFixed(3),
     pk_50k_ms: +pkRes.ms.toFixed(3),
     idx_10k_ms: +idxRes.ms.toFixed(3),
     sum_ge_50x_ms: +sumRes.ms.toFixed(3),
   };
 }
 
-async function benchAlienWasm(wasmPath, truth) {
+async function benchAlienWasm(wasmPath, truth, ingestOnly = false) {
   const wasmBytes = fs.readFileSync(wasmPath);
   const wasmGz = zlib.gzipSync(wasmBytes, { level: 9 }).length;
 
@@ -340,12 +382,29 @@ async function benchAlienWasm(wasmPath, truth) {
     throw new Error(`AlienDB alndb_put_batch verify mismatch: got ${putBatchVerify}, want ${truth.wantSumGe}`);
   }
 
-  // Honest 1-by-1 single-row st/db-snap-put baseline (pre-W11-3 path)
+  // One host call, with one persistent upsert per row entirely inside Wasm.
   e = await freshExports();
-  const buildSingleRes = measureMedian(() => e.alndb_wasm_build_10k_single(BigInt(N_ROWS)), 3);
+  const buildSingleRes = measureMedian(() => e.alndb_wasm_build_10k_single(BigInt(N_ROWS)));
   if (buildSingleRes.val !== BigInt(N_ROWS)) {
     throw new Error(`AlienDB build_10k_single mismatch: got ${buildSingleRes.val}, want ${N_ROWS}`);
   }
+
+  e = await freshExports();
+  const stagedRes = measureMedian(() => e.alndb_wasm_build_staged(BigInt(N_ROWS)));
+  if (stagedRes.val !== BigInt(N_ROWS)) {
+    throw new Error(`AlienDB in-Wasm staged transaction failed: got ${stagedRes.val}`);
+  }
+  const ingest = {
+    wasm_raw_bytes: wasmBytes.length,
+    wasm_gzip_bytes: wasmGz,
+    cold_start_ms: +coldStartMs.toFixed(3),
+    build_10k_ms: +putBatchRes.ms.toFixed(3),
+    build_10k_js_batch_ms: +putBatchRes.ms.toFixed(3),
+    build_10k_in_wasm_ms: +buildRes.ms.toFixed(3),
+    build_10k_single_row_ms: +buildSingleRes.ms.toFixed(3),
+    build_10k_in_wasm_staged_ms: +stagedRes.ms.toFixed(3),
+  };
+  if (ingestOnly) return ingest;
 
   // Exact JS->Wasm per-call boundary cost (50k calls and 10k calls)
   e = await freshExports();
@@ -440,17 +499,11 @@ async function benchAlienWasm(wasmPath, truth) {
   }
 
   return {
-    wasm_raw_bytes: wasmBytes.length,
-    wasm_gzip_bytes: wasmGz,
+    ...ingest,
     js_glue_raw_bytes: 0,
     js_glue_gzip_bytes: 0,
     total_raw_bytes: wasmBytes.length,
     total_gzip_bytes: wasmGz,
-    cold_start_ms: +coldStartMs.toFixed(3),
-    build_10k_ms: +putBatchRes.ms.toFixed(3),
-    build_10k_js_batch_ms: +putBatchRes.ms.toFixed(3),
-    build_10k_in_wasm_ms: +buildRes.ms.toFixed(3),
-    build_10k_single_row_ms: +buildSingleRes.ms.toFixed(3),
     pk_50k_in_wasm_batch_ms: +pkPure50kMs.toFixed(3),
     pk_50k_js_wasm_boundary_ms: +bnd50kRes.ms.toFixed(3),
     pk_50k_projected_per_call_ms: +(pkPure50kMs + bnd50kRes.ms).toFixed(3),
@@ -479,20 +532,75 @@ async function benchAlienWasm(wasmPath, truth) {
   };
 }
 
+// Match the per-row host-call shape without claiming a database write per call.
+// Allocate/free outside the timed interval, like the SQL schema/prepare/close.
+async function benchHostStaging(wasmPath, truth) {
+  const bytes = fs.readFileSync(wasmPath);
+  const { module, instance } = await WebAssembly.instantiate(bytes, {});
+  if (WebAssembly.Module.imports(module).length !== 0) throw new Error('Host staging adapter has imports');
+  const e = instance.exports;
+  const size = N_ROWS * 24;
+  const totals = [], stages = [], commits = [];
+  for (let sample = 0; sample <= RUNS; sample++) {
+    const allocation = e.alien_wasm_alloc(size);
+    if (!allocation) throw new Error('alien_wasm_alloc failed');
+    const ptr = BigInt(allocation);
+    try {
+      const start = performance.now();
+      for (let id = 0; id < N_ROWS; id++) {
+        const pk = BigInt(id);
+        if (e.alndb_stage_row(ptr, pk, pk, BigInt(genBal(id)), BigInt(genCode(id))) !== 1n) {
+          throw new Error(`AlienDB host staging failed at row ${id}`);
+        }
+      }
+      const staged = performance.now();
+      const count = e.alndb_put_staged_batch(ptr, BigInt(N_ROWS), -1n);
+      const end = performance.now();
+      if (sample > 0) {
+        totals.push(end - start);
+        stages.push(staged - start);
+        commits.push(end - staged);
+      }
+      if (count !== BigInt(N_ROWS) || e.alndb_put_staged_batch(ptr, BigInt(N_ROWS), BigInt(SUM_THRESH)) !== truth.wantSumGe) {
+        throw new Error('AlienDB host staging count or checksum mismatch');
+      }
+    } finally {
+      e.alien_wasm_free(allocation, size);
+    }
+  }
+  return {
+    wasm_raw_bytes: bytes.length,
+    wasm_gzip_bytes: zlib.gzipSync(bytes, { level: 9 }).length,
+    insert_10k_js_per_row_transaction_ms: +median(totals).toFixed(3),
+    stage_10k_js_per_row_ms: +median(stages).toFixed(3),
+    bulk_commit_10k_ms: +median(commits).toFixed(3),
+  };
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
   const runtimeName = typeof Bun !== 'undefined' ? `bun ${Bun.version}` : `node ${process.version}`;
-  const tmpDir = opts.wasm ? '' : fs.mkdtempSync(path.join(os.tmpdir(), 'alndb_w10_bench_'));
+  const tmpDir = opts.wasm && opts.liteWasm && opts.hostRowsWasm ? '' : fs.mkdtempSync(path.join(os.tmpdir(), 'alndb_w10_bench_'));
   try {
-    const wasmPath = opts.wasm || buildAlienWasm(tmpDir);
+    const wasmPath = opts.wasm || buildAlienWasm(tmpDir, 'embed_wasm');
+    const litePath = opts.liteWasm || buildAlienWasm(tmpDir, 'embed_lite_wasm');
+    const hostRowsPath = opts.hostRowsWasm || buildAlienWasm(tmpDir, 'embed_wasm_host_rows', 'ffi');
     const { initSqlJs, distDir, entryPath } = loadSqlJs(opts.sqljs);
     const truth = computeGroundTruth();
 
     const sqljs = await benchSqlJs(initSqlJs, distDir, entryPath, truth);
     const aliendb = await benchAlienWasm(wasmPath, truth);
+    const lite = await benchAlienWasm(litePath, truth, true);
+    const hostRows = await benchHostStaging(hostRowsPath, truth);
 
     const report = {
       runtime: runtimeName,
+      insert_methodology: {
+        build_10k_js_batch_ms: 'JS pack plus one Wasm bulk load and secondary index build; no column projection.',
+        build_10k_in_wasm_staged_ms: 'One host call: generate and stage 10k rows in Wasm, then commit the snapshot, indexes and balance ColSegment.',
+        build_10k_single_row_ms: 'One host call: 10k persistent row writes and index maintenance inside Wasm.',
+        insert_10k_js_per_row_transaction_ms: 'AlienDB FFI adapter (zero Wasm imports, no persistent heap roots): 10k alndb_stage_row calls into caller-owned linear memory, then alndb_put_staged_batch builds the snapshot and index. Buffer allocation/free excluded. sql.js: BEGIN, one prepared insert per row with live secondary index, COMMIT. Schema and preparation excluded. Same per-row host-call shape, different index maintenance.',
+      },
       dataset: {
         rows: N_ROWS,
         pk_lookups: PK_LOOKUPS,
@@ -509,8 +617,11 @@ async function main() {
         reactive_10k: truth.wantReact.toString(),
       },
       aliendb_aql_wasm32: aliendb,
+      aliendb_lite_wasm32: lite,
+      aliendb_host_rows_wasm32: hostRows,
       sql_js: sqljs,
       ratios: {
+        insert_10k_js_per_row_transaction_speedup: +(sqljs.insert_10k_js_per_row_transaction_ms / hostRows.insert_10k_js_per_row_transaction_ms).toFixed(2),
         gzip_total_size_ratio_sqljs_over_aliendb: +(sqljs.total_gzip_bytes / aliendb.total_gzip_bytes).toFixed(2),
         cold_start_speedup: +(sqljs.cold_start_ms / aliendb.cold_start_ms).toFixed(2),
         build_10k_speedup: +(sqljs.build_10k_ms / aliendb.build_10k_js_batch_ms).toFixed(2),
@@ -529,6 +640,9 @@ async function main() {
     console.log(`Wasm size (raw / gzip):  AlienDB=${aliendb.wasm_raw_bytes} B / ${aliendb.wasm_gzip_bytes} B (0 B JS glue) vs sql.js=${sqljs.total_raw_bytes} B / ${sqljs.total_gzip_bytes} B (${sqljs.wasm_gzip_bytes} B wasm + ${sqljs.js_glue_gzip_bytes} B js)`);
     console.log(`Cold start:              AlienDB=${aliendb.cold_start_ms} ms vs sql.js=${sqljs.cold_start_ms} ms (${report.ratios.cold_start_speedup}x)`);
     console.log(`10k insert + B+Tree idx: AlienDB JS-packed alndb_put_batch=${aliendb.build_10k_js_batch_ms} ms (in-wasm=${aliendb.build_10k_in_wasm_ms} ms, 1-by-1 single=${aliendb.build_10k_single_row_ms} ms) vs sql.js=${sqljs.build_10k_ms} ms (${report.ratios.build_10k_speedup}x JS-batch / ${report.ratios.build_10k_in_wasm_speedup}x in-wasm)`);
+    console.log(`AlienDB-only 10k staged build (one host invocation, includes schema and ColSegment): full=${aliendb.build_10k_in_wasm_staged_ms} ms, lite=${lite.build_10k_in_wasm_staged_ms} ms`);
+    console.log(`10k lite inserts: JS-packed=${lite.build_10k_js_batch_ms} ms, single-row writes inside Wasm=${lite.build_10k_single_row_ms} ms`);
+    console.log(`10k per-row host calls: AlienDB FFI staging + bulk commit=${hostRows.insert_10k_js_per_row_transaction_ms} ms (staging=${hostRows.stage_10k_js_per_row_ms}, commit=${hostRows.bulk_commit_10k_ms} ms) vs sql.js BEGIN/INSERTs/COMMIT with live index=${sqljs.insert_10k_js_per_row_transaction_ms} ms (${report.ratios.insert_10k_js_per_row_transaction_speedup}x)`);
     console.log(`50k PK lookups:          AlienDB in-wasm=${aliendb.pk_50k_in_wasm_batch_ms} ms (+${aliendb.pk_50k_js_wasm_boundary_ms} ms 50k JS->Wasm = ${aliendb.pk_50k_projected_per_call_ms} ms per-call; stateless E2E=${aliendb.pk_50k_stateless_e2e_ms} ms) vs sql.js=${sqljs.pk_50k_ms} ms`);
     console.log(`10k B+Tree idx lookups:  AlienDB in-wasm=${aliendb.idx_10k_in_wasm_batch_ms} ms (+${aliendb.idx_10k_js_wasm_boundary_ms} ms 10k JS->Wasm = ${aliendb.idx_10k_projected_per_call_ms} ms per-call; stateless E2E=${aliendb.idx_10k_stateless_e2e_ms} ms) vs sql.js=${sqljs.idx_10k_ms} ms`);
     console.log(`50x SUM(bal>=50000):     AlienDB ColSegment=${aliendb.sum_ge_50x_in_wasm_batch_ms} ms (stateless E2E=${aliendb.sum_ge_50x_stateless_e2e_ms} ms) vs sql.js=${sqljs.sum_ge_50x_ms} ms (${report.ratios.sum_ge_50x_in_wasm_batch_speedup}x)`);

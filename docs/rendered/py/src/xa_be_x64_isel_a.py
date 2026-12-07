@@ -648,6 +648,11 @@ def xa_be_x64_emit_alu_gpr(rr_op, ri_op, dst_xloc, op_a0, op_b0, dty, loc_map, v
             __th_1 = st1
             __th_2 = xa_be_x64_emit([rr_op, dg, (ag if (ag >= 0) else 11)], __th_1)
             return xa_be_x64_wrap_reg_width(dg, dty, True, __th_2)
+        elif (al_truthy(comm_p) and (ag >= 0) and (bg < 0) and (not al_num_eq(ag, dg))):
+            __th_1 = st
+            __th_2 = xa_be_x64_load_op_gpr(op_b, dg, loc_map, vmap, fr, None, data_map, __th_1)
+            __th_3 = xa_be_x64_emit([rr_op, dg, ag], __th_2)
+            return xa_be_x64_wrap_reg_width(dg, dty, True, __th_3)
         elif (al_num_eq(bg, dg) and (not al_equal(a_xloc, b_xloc))):
             __th_1 = st
             __th_2 = xa_be_x64_emit([1, 11, bg], __th_1)
@@ -1194,6 +1199,10 @@ def xa_be_x64_emit_addr_add(addr_reg, op_base, op_off, loc_map, vmap, fr, data_m
             __th_1 = st
             __th_2 = xa_be_x64_load_op_gpr(op_base, addr_reg, loc_map, vmap, fr, None, data_map, __th_1)
             return xa_be_x64_emit([23, addr_reg, og], __th_2)
+        elif (al_truthy(b_var_p) and (bg >= 0) and (not al_num_eq(bg, addr_reg))):
+            __th_1 = st
+            __th_2 = xa_be_x64_load_op_gpr(op_off, addr_reg, loc_map, vmap, fr, None, data_map, __th_1)
+            return xa_be_x64_emit([23, addr_reg, bg], __th_2)
         else:
             t0 = xa_be_x64_pick_gpr_temp(([addr_reg, bg] if (bg >= 0) else [addr_reg]))
             tmp2 = xa_be_x64_fr_tmp2(fr)

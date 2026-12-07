@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 112 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1564,6 +1564,108 @@ export function xaTrxuChkPubLink(nm: unknown, pub: unknown, mods: unknown): unkn
     return true;
   } else {
     throw new Error(("Module error: " + (nm + " is linked as a public function by a template of a separately compiled unit, but its module does not export it")));
+  }
+}
+
+/**
+ * Pass B call-result types of sibling functions (Wave-T20): each plain `xif-sig` stub, its aliases expanded and its
+ * dyn types rewritten to this unit's nominals, is recorded as `xf:<name>`, a fallback `xa-tr-call-ty` reads only
+ * when no local definition answers, so `(read-key (mk-mem) "k")` dispatches on a sibling's `(dyn Source)` result.
+ */
+export function xaTrxuSeedSigs(items: unknown, ifm: unknown, ctx: unknown): unknown {
+  if ((items === null)) {
+    return ctx;
+  } else {
+    const it = head(items);
+    return xaTrxuSeedSigs(tail(items), ifm, (
+      (al_truthy(xaXifItemKindP(it, "xif-sig")) &&
+        stringp(nth(1n, it)) &&
+        pairp(tail(tail(tail(it)))))
+        ? xaTrxuSeedSig(nth(1n, it), nth(3n, it), ifm, ctx)
+        : ctx
+    ));
+  }
+}
+
+/** Records one sibling stub `(def hdr params -> ret ...)` under its interface name and its header name. */
+export function xaTrxuSeedSig(nm: unknown, stub0: unknown, ifm: unknown, ctx: unknown): unknown {
+  const stub1 = (
+    (ifm === null)
+      ? stub0
+      : (() => {
+        const ex = xaExpandTypeAliasesIf([stub0], ifm);
+        if (pairp(ex)) {
+          return head(ex);
+        } else {
+          return stub0;
+        }
+      })()
+  );
+  const specs = xaTrdynCollect([stub1], null, sym("all"));
+  const ctx0 = ((specs === null) ? ctx : xaTrdynNoteNoms(xaTrdynCollect([stub1], null, ctx), ctx));
+  const stub = ((specs === null) ? stub1 : xaTrdynRw(stub1, ctx0));
+  const hdr = ((pairp(stub) && pairp(tail(stub))) ? nth(1n, stub) : null);
+  const sig = ((pairp(hdr) && (xaTrxuPlainHdrP(tail(hdr)) === null)) ? null : xaTrxuStubSig(stub, hdr));
+  if ((sig === null)) {
+    return ctx0;
+  } else {
+    const c1 = xaAvlPut(("xf:" + stringDowncase(nm)), sig, ctx0);
+    const hn = xaDefHdrName(hdr);
+    if ((symbolp(hn) && (!(hn === null)))) {
+      return xaAvlPut(("xf:" + stringDowncase(al_str(hn))), sig, c1);
+    } else {
+      return c1;
+    }
+  }
+}
+
+/** `(params ret-or-nil tpset ret)` of a stub with a declared return, the `f:` record shape; nil otherwise. */
+export function xaTrxuStubSig(stub: unknown, hdr: unknown): unknown {
+  const sig = (pairp(tail(tail(stub))) ? xaSplitDefunSig(tail(tail(tail(stub)))) : null);
+  const tpset = (pairp(hdr) ? xaStrListToAvl(xaTrxuHdrNames(tail(hdr), null), null) : null);
+  const ret = ((al_truthy(sig) && al_truthy(nth(0n, sig))) ? nth(1n, sig) : null);
+  if ((ret === null)) {
+    return null;
+  } else {
+    return [nth(2n, stub), (al_truthy(xaTrTyOpenP(ret, tpset)) ? null : ret), tpset, ret];
+  }
+}
+
+/** True when a generic stub header lists only type and effect parameter names (no constraint, no keyword). */
+export function xaTrxuPlainHdrP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((symbolp(head(xs)) && (!(head(xs) === null)) && (!(al_equal(al_at(al_str(head(xs)), 0n), 58n))))) {
+    return xaTrxuPlainHdrP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Lowercase names of a plain header's type and effect parameters: a result mentioning either stays open, so it is
+ * instantiated from the call's argument types or left unknown, never recorded with a free `!e`.
+ */
+export function xaTrxuHdrNames(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrxuHdrNames(tail(xs), cons(stringDowncase(al_str(head(xs))), acc));
+  }
+}
+
+/**
+ * `xa-tr-call-ty` fallback for a name no local definition, constructor or accessor answers: a sibling function's
+ * recorded result (instantiated at the call's argument types when generic), else the builtin's type.
+ */
+export function xaTrxuXfTy(hn0: unknown, hn: unknown, tys: unknown, ctx: unknown): unknown {
+  const xf = xaAvlGet(("xf:" + hn0), ctx);
+  if ((xf === null)) {
+    return xaTrBuiltinTy(hn, tys);
+  } else if ((nth(2n, tail(xf)) === null)) {
+    return nth(1n, tail(xf));
+  } else {
+    return xaTrInstRet(nth(3n, tail(xf)), nth(0n, tail(xf)), tys, nth(2n, tail(xf)));
   }
 }
 

@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 268" width="390" height="268" role="img" aria-label="Live Device Hot Reload (ms, lower wins)">
+  <title>Live Device Hot Reload (ms, lower wins)</title>
+  <desc>Live Android 15 and iPhone 17 Pro iOS 26.2 differential hot reload vs Native Android and SwiftUI.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="264.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16.0" y="28.0" font-size="15.5" font-weight="700" fill="#f0f6fc">Live Device Hot Reload (ms, lower wins)</text>
+  <text x="16.0" y="46.0" font-size="12.0" fill="#94a3b8">State-preserving diff reload vs native rebuild</text>
+  <text x="16.0" y="72.0" font-size="13.0" font-weight="700" fill="#f0f6fc">Android 15 AlienTouch</text>
+  <text x="370.0" y="72.0" text-anchor="end" font-size="13.0" font-weight="700" fill="#2dd4bf">2.19 ms (4,780x)</text>
+  <rect x="16.0" y="78.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="78.0" width="14.1" height="10.0" rx="4" fill="#2dd4bf"/>
+  <text x="16.0" y="110.0" font-size="13.0" font-weight="700" fill="#f0f6fc">iOS 26.2 Core Diff</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="13.0" font-weight="700" fill="#2dd4bf">0.17 ms (735 B)</text>
+  <rect x="16.0" y="116.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="116.0" width="12.3" height="10.0" rx="4" fill="#2dd4bf"/>
+  <text x="16.0" y="148.0" font-size="13.0" font-weight="700" fill="#f0f6fc">iOS 26.2 AlienTouch</text>
+  <text x="370.0" y="148.0" text-anchor="end" font-size="13.0" font-weight="700" fill="#2dd4bf">13.32 ms (225x)</text>
+  <rect x="16.0" y="154.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="154.0" width="19.4" height="10.0" rx="4" fill="#2dd4bf"/>
+  <text x="16.0" y="186.0" font-size="13.0" font-weight="600" fill="#94a3b8">iOS 26.2 SwiftUI</text>
+  <text x="370.0" y="186.0" text-anchor="end" font-size="13.0" font-weight="700" fill="#f0f6fc">2995.8 ms (lost state)</text>
+  <rect x="16.0" y="192.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="192.0" width="101.2" height="10.0" rx="4" fill="#f59e0b"/>
+  <text x="16.0" y="224.0" font-size="13.0" font-weight="600" fill="#94a3b8">Android 15 Native</text>
+  <text x="370.0" y="224.0" text-anchor="end" font-size="13.0" font-weight="700" fill="#f0f6fc">10469.2 ms (lost state)</text>
+  <rect x="16.0" y="230.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="230.0" width="354.0" height="10.0" rx="4" fill="#fb7185"/>
+</svg>

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 113 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 123 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -308,6 +308,8 @@ pub fn xcb_decide_vals(cc: String, x: i64, y: i64) -> i64 {
 /// Flags source for a compare of a and b (same-p = same dynamic value).
 pub fn xcb_cmp_src(a: Val, b: Val, same_p: bool) -> Val {
     if al_truthy(&(same_p)) {
+        vec!["eq"]
+    } else if ((!xct_so(a).is_none()) && (!xct_so(b).is_none()) && (xct_so(a) == xct_so(b))) {
         vec!["eq"]
     } else if (al_truthy(&(xct_known_p(a))) && al_truthy(&(xct_known_p(b)))) {
         vec!["vals", xct_ko(a), xct_ko(b)]
@@ -977,25 +979,125 @@ pub fn xcb_step_stack(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     }
 }
 
+/// Pseudo-register key under which a path tracks the last value it stored into thread-context word off: the
+/// multi-value count and marker (216, 224) and the GC-scanned value slots (multi-value roots, extra arguments), or nil.
+/// The key travels with the register map into callees (which read their extra arguments through it) and back with
+/// their exit state (multi-value results), is rebased like any frame address, joins to top when paths disagree on
+/// whether they wrote it, and is dropped at every runtime helper call.
+pub fn xcb_tc_key(off: i64) -> Val {
+    if ((off == 216) || (off == 224) || al_truthy(&(xct_tc_val_slot_p(off)))) {
+        concat("tc", off.to_string())
+    } else {
+        None
+    }
+}
+
+/// Record a w=8 store of v to thread-context word off in the path-tracked pseudo registers.
+pub fn xcb_tc_path_store(st: Val, off: i64, v: Val) -> Val {
+    let k = xcb_tc_key(off);
+    if k.is_none() {
+        st
+    } else {
+        vec![map_put(al_at(st, 0), k, v), al_at(st, 1), al_at(st, 2), al_at(st, 3)]
+    }
+}
+
+/// Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
+/// the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
+/// (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
+/// read from it is widened to carry no known constant bits that could prune a reachable branch.
+pub fn xcb_tc_path_load(c: XaiCfgMap, st: Val, off: i64, where_: String) -> Val {
+    let k = xcb_tc_key(off);
+    let v = (if k.is_none() { None } else { (al_at(st, 0)).get(k) });
+    if ((!v.is_none()) && (!al_truthy(&(xct_top_like_p(v))))) {
+        (c, v)
+    } else if k.is_none() {
+        xct_tc_load(c, off, where_)
+    } else {
+        let (c1, gv) = xct_tc_load(c, off, where_);
+        (c1, xct_tc_widen(gv, xct_tc_val_slot_p(off)))
+    }
+}
+
+/// Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
+/// value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
+/// Every other known bit, non-negativity and object position is dropped.
+pub fn xct_tc_widen(v: Val, slot_p: bool) -> Val {
+    let rs = (if (!xct_so(v).is_none()) { xct_unk_rs() } else { (if al_truthy(&(slot_p)) { xct_rs(v) } else { None }) });
+    if (al_truthy(&(slot_p)) && al_truthy(&(xct_fixnum_p(v)))) {
+        xct_mk(xct_s(v), 7, 0, None, xct_fx(v), rs, None)
+    } else {
+        xct_mk(xct_s(v), 0, 0, None, (if al_truthy(&(slot_p)) { xct_fx(v) } else { None }), rs, None)
+    }
+}
+
+/// Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
+/// its prologue reloads them exactly (the "gs" fallback is widened).
+pub fn xcb_seed_tc_args(st: Val, avs: Vec<Val>, i: i64, nreg: i64) -> Val {
+    if avs.is_none() {
+        st
+    } else if (i < nreg) {
+        xcb_seed_tc_args(st, tail(avs), al_wrap((i + 1)), nreg)
+    } else {
+        xcb_seed_tc_args(xcb_tc_path_store(st, al_wrap((512 + al_wrap((8 * al_wrap((i - nreg)))))), head(avs)), tail(avs), al_wrap((i + 1)), nreg)
+    }
+}
+
+/// True when v carries no more information than fail-closed top (what a join with a path lacking the key yields).
+pub fn xct_top_like_p(v: Val) -> bool {
+    if al_truthy(&(xct_s(v))) {
+        (
+            (xct_kz(v) == 0) &&
+            ((xct_ko(v) == 0) && ((!xct_rs(v).is_none()) && xct_rs(v).contains_key("unk")))
+        )
+    } else {
+        None
+    }
+}
+
+/// Forget every path-tracked thread-context word (a runtime helper may rewrite any of them).
+pub fn xcb_drop_tc(st: Val) -> Val {
+    vec![
+        xav_list_fold(
+            (|acc: XctAmap, k| -> XctAmap {
+                if (stringp(k) && al_truthy(&(xav_str_starts_with_p(k, "tc")))) {
+                    map_del(acc, k)
+                } else {
+                    acc
+                }
+            }),
+            al_at(st, 0),
+            map_keys(al_at(st, 0))
+        ),
+        al_at(st, 1),
+        al_at(st, 2),
+        al_at(st, 3)
+    ]
+}
+
 /// GS (thread control block) and RIP-relative global accesses.
 pub fn xcb_step_global(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     if (op == 70) {
-        (c, xcb_set_vn(st, nth(1, ins), al_map_get_or(c.get("gs"), nth(2, ins), xct_pub()), xcb_fresh(idx)), 0, None)
+        let (c1, v) = xcb_tc_path_load(c, st, nth(2, ins), xcb_where(c, idx));
+        (c1, xcb_set_vn(st, nth(1, ins), v, xcb_fresh(idx)), 0, None)
     } else if (op == 71) {
-        let c1 = if al_truthy(&(xct_s(xcb_reg(st, nth(2, ins))))) {
+        let v = xcb_reg(st, nth(2, ins));
+        let c1 = if (al_truthy(&(xct_s(v))) && (!(al_truthy(&(xct_tc_fix_slot_p(nth(1, ins), v)))))) {
             xct_viol(c, concat(xcb_where(c, idx), ": secret store into the thread control block"))
         } else {
             c
         };
-        (map_put(c1, "gs", map_put(c1.get("gs"), nth(1, ins), xct_join(c1.get("gs").get(nth(1, ins)), xcb_reg(st, nth(2, ins))))), st, 0, None)
+        (map_put(c1, "gs", map_put(c1.get("gs"), nth(1, ins), xct_join(c1.get("gs").get(nth(1, ins)), v))), xcb_tc_path_store(st, nth(1, ins), v), 0, None)
     } else if (op == 150) {
-        (map_put(c, "gs", map_put(c.get("gs"), nth(1, ins), xct_join(c.get("gs").get(nth(1, ins)), xct_const(nth(2, ins))))), st, 0, None)
+        (map_put(c, "gs", map_put(c.get("gs"), nth(1, ins), xct_join(c.get("gs").get(nth(1, ins)), xct_const(nth(2, ins))))), xcb_tc_path_store(st, nth(1, ins), xct_const(nth(2, ins))), 0, None)
     } else if (op == 15) {
         (c, xcb_set(st, nth(1, ins), xct_ptr_av(concat("g:", (nth(2, ins)).to_string()), "obj")), 0, None)
-    } else if ((op == 16) || (op == 180)) {
+    } else if (op == 16) {
+        (c, xcb_set_vn(st, nth(1, ins), xct_cell_load_av(c, nth(2, ins)), xcb_fresh(idx)), 0, None)
+    } else if (op == 180) {
         let (s, fx) = xct_rg_read_loop(c, vec![concat("g:", (nth(2, ins)).to_string())], None, None, true);
-        (c, xcb_set_vn(st, al_wrap((nth(1, ins) + (if (op == 180) { 16 } else { 0 }))), xct_mk(s, 0, 0, None, fx, xct_unk_rs(), None), xcb_fresh(idx)), 0, None)
+        (c, xcb_set_vn(st, al_wrap((nth(1, ins) + 16)), xct_mk(s, 0, 0, None, fx, xct_unk_rs(), None), xcb_fresh(idx)), 0, None)
     } else {
         (xct_rg_write_loop(
             c,
@@ -1204,7 +1306,7 @@ pub fn xcb_rt_call(c: XaiCfgMap, st: Val, name: String, idx: i64) -> Val {
         (c2, None)
     } else {
         let (gset, gclr, xset, xclr) = xav_call_clobber_masks(name, c.get("rt"), HashMap::new());
-        let st2 = xcb_clobber(xcb_clobber(st, gset, 0, 0), xset, 16, 0);
+        let st2 = xcb_clobber(xcb_clobber(xcb_drop_tc(st), gset, 0, 0), xset, 16, 0);
         (c2, xcb_set_flags(xcb_set(st2, 0, r), true, None))
     }
 }
@@ -1781,8 +1883,9 @@ pub fn xcb_rounds(c: XaiCfgMap, lbl: String, st: Val, n: i64) -> XaiCfgMap {
     }
 }
 
-/// Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (more than six arguments are not modeled),
-/// every other register public, rsp at offset 0.
+/// Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (later arguments are seeded into the
+/// extra-argument words by xcb-seed-extra-args), the pinned heap pointer r12 a public pointer into the "hp" region
+/// of inline-allocated objects, every other register public, rsp at offset 0.
 pub fn xcb_entry_state(avs: Vec<Val>) -> Val {
     let regs = xav_list_fold(
         (|acc: XctAmap, r: i64| -> XctAmap {
@@ -1826,7 +1929,7 @@ pub fn xcb_entry_state(avs: Vec<Val>) -> Val {
     let argr = vec![7, 6, 2, 1, 8, 9];
     let regs2 = xcb_bind_arg_regs(regs, argr, avs);
     vec![
-        map_put(regs2, 4, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(map_put(regs2, 12, xct_hp_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)),
         vec![None, None, None],
         HashMap::new(),
         HashMap::new()
@@ -1897,13 +2000,14 @@ pub fn xcb_check_mir(lmod: Val, mir: Vec<Val>, want: String, idxs: Vec<Val>, ovr
         (None, (if rerr.is_none() { concat("MIR function not found: ", want) } else { rerr }), None)
     } else if ((!by_air.is_none()) && (!(xav_list_len(labels) == xav_list_len(lnames)))) {
         (None, concat("AIR-L/MIR function count mismatch (", xav_list_len(lnames).to_string(), " vs ", xav_list_len(labels).to_string(), "): cannot map ", want, " to its MIR label"), None)
-    } else if al_truthy(&(xav_list_any_p(
-        (|i| -> bool {
-            (i >= (if (arch == "a64") { 8 } else { 6 }))
-        }),
-        idxs
-    ))) {
-        (None, concat(want, ": secret parameter index >= ", (if (arch == "a64") { "8" } else { "6" }), " (stack-passed arguments are not modeled at Level B)"), None)
+    } else if (al_truthy(&(xav_list_any_p(
+            (|i| -> bool {
+                (i >= xcb_nreg(arch))
+            }),
+            idxs
+        ))) &&
+        (f.is_none() || (!(al_truthy(&(xcb_gpr_params_p(nth(2, f)))))))) {
+        (None, concat(want, ": secret parameter index >= ", xcb_nreg(arch).to_string(), " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)"), None)
     } else if al_truthy(&(xav_list_any_p(
         (|i| -> bool {
             (i >= xav_list_len(kinds))
@@ -1912,10 +2016,44 @@ pub fn xcb_check_mir(lmod: Val, mir: Vec<Val>, want: String, idxs: Vec<Val>, ovr
     ))) {
         (None, concat(want, ": secret parameter index out of range"), None)
     } else {
-        let c0 = xcb_arch_ctx(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", HashMap::new()), arch);
-        let (c1, avs) = xct_entry_args_loop(c0, kinds, 0, idxs, ovr, None);
-        let viols = reverse((xcb_rounds(c1, lbl, (if (arch == "a64") { xca_entry_state(avs) } else { xcb_entry_state(avs) }), 0)).get("viol"));
+        let c0 = xct_hp_init(xcb_arch_ctx(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", HashMap::new()), arch));
+        let (c1a, avs) = xct_entry_args_loop(c0, kinds, 0, idxs, ovr, None);
+        let c1 = xcb_seed_extra_args(c1a, avs, 0, xcb_nreg(arch));
+        let viols = reverse((xcb_rounds(c1, lbl, xcb_seed_tc_args((if (arch == "a64") { xca_entry_state(avs) } else { xcb_entry_state(avs) }), avs, 0, xcb_nreg(arch)), 0)).get("viol"));
         (viols.is_none(), (if viols.is_none() { "OK" } else { head(viols) }), viols)
+    }
+}
+
+/// Number of register-passed integer arguments: six on x86-64 (rdi..r9), eight on AArch64 (x0..x7).
+pub fn xcb_nreg(arch: String) -> i64 {
+    if (arch == "a64") {
+        8
+    } else {
+        6
+    }
+}
+
+/// True when every AIR-L parameter travels in a general-purpose register or extra-argument word (val, i64 or ptr),
+/// so argument i >= nreg sits at extra-argument index i - nreg (FP/SIMD parameters use their own registers).
+pub fn xcb_gpr_params_p(ps: Val) -> bool {
+    xav_list_all_p(
+        (|p| -> bool {
+            let ty = (if (pairp(p) && pairp(tail(p))) { xav_air_type_str(nth(1, p)) } else { "unknown" });
+            ((ty == "val") || ((ty == "i64") || (ty == "ptr")))
+        }),
+        ps
+    )
+}
+
+/// Seed the entry function's arguments past the register limit into the thread-context extra-argument words
+/// gs:[512 + 8 (i - nreg)], where the caller stores them (boxed) and the callee prologue reloads them.
+pub fn xcb_seed_extra_args(c: XaiCfgMap, avs: Vec<Val>, i: i64, nreg: i64) -> XaiCfgMap {
+    if avs.is_none() {
+        c
+    } else if (i < nreg) {
+        xcb_seed_extra_args(c, tail(avs), al_wrap((i + 1)), nreg)
+    } else {
+        xcb_seed_extra_args(map_put(c, "gs", map_put(c.get("gs"), al_wrap((512 + al_wrap((8 * al_wrap((i - nreg)))))), head(avs))), tail(avs), al_wrap((i + 1)), nreg)
     }
 }
 

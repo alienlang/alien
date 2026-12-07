@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 113 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 123 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_entry_state/1, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_level_missing/3, xcb_viol_lines/1, xcb_run_dump/6, xcb_run_file/7]).
+-export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_path_load/4, xct_tc_widen/2, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_entry_state/1, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_level_missing/3, xcb_viol_lines/1, xcb_run_dump/6, xcb_run_file/7]).
 
 %% Register accessor (an absent register is fail-closed top).
 % -spec xcb_reg(any(), integer()) -> any().
@@ -322,11 +322,14 @@ xcb_decide_vals(Cc, X, Y) ->
 xcb_cmp_src(A, B, SameP) ->
     case al_truthy(SameP) of
         true -> ["eq"];
-        false -> case (al_truthy(xct_known_p(A)) andalso al_truthy(xct_known_p(B))) of
-            true -> ["vals", xct_ko(A), xct_ko(B)];
-            false -> case (not (((xct_kz(A) band xct_ko(B)) bor (xct_ko(A) band xct_kz(B))) =:= 0)) of
-                true -> ["zf", 0];
-                false -> nil
+        false -> case ((not al_null(xct_so(A))) andalso (not al_null(xct_so(B))) andalso (xct_so(A) =:= xct_so(B))) of
+            true -> ["eq"];
+            false -> case (al_truthy(xct_known_p(A)) andalso al_truthy(xct_known_p(B))) of
+                true -> ["vals", xct_ko(A), xct_ko(B)];
+                false -> case (not (((xct_kz(A) band xct_ko(B)) bor (xct_ko(A) band xct_kz(B))) =:= 0)) of
+                    true -> ["zf", 0];
+                    false -> nil
+                end
             end
         end
     end.
@@ -1261,45 +1264,157 @@ xcb_step_stack(C, St, Ins, Idx) ->
         end
     end.
 
+%% Pseudo-register key under which a path tracks the last value it stored into thread-context word off: the
+%% multi-value count and marker (216, 224) and the GC-scanned value slots (multi-value roots, extra arguments), or nil.
+%% The key travels with the register map into callees (which read their extra arguments through it) and back with
+%% their exit state (multi-value results), is rebased like any frame address, joins to top when paths disagree on
+%% whether they wrote it, and is dropped at every runtime helper call.
+% -spec xcb_tc_key(integer()) -> any().
+xcb_tc_key(Off) ->
+    case ((Off =:= 216) orelse (Off =:= 224) orelse al_truthy(xct_tc_val_slot_p(Off))) of
+        true -> ("tc" ++ al_str(Off));
+        false -> nil
+    end.
+
+%% Record a w=8 store of v to thread-context word off in the path-tracked pseudo registers.
+% -spec xcb_tc_path_store(any(), integer(), any()) -> any().
+xcb_tc_path_store(St, Off, V) ->
+    K = xcb_tc_key(Off),
+    case (K =:= nil orelse K =:= []) of
+        true -> St;
+        false -> al_vec([al_put(al_at(St, 0), K, V), al_at(St, 1), al_at(St, 2), al_at(St, 3)])
+    end.
+
+%% Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
+%% the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
+%% (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
+%% read from it is widened to carry no known constant bits that could prune a reachable branch.
+% -spec xcb_tc_path_load(xai_cfg_map(), any(), integer(), string()) -> any().
+xcb_tc_path_load(C, St, Off, Where) ->
+    K = xcb_tc_key(Off),
+    V = case (K =:= nil orelse K =:= []) of
+        true -> nil;
+        false -> maps:get(K, al_at(St, 0), nil)
+    end,
+    case ((not (V =:= nil orelse V =:= [])) andalso (not al_truthy(xct_top_like_p(V)))) of
+        true -> {values, C, V};
+        false -> case (K =:= nil orelse K =:= []) of
+            true -> xct_tc_load(C, Off, Where);
+            false -> {values, C1, Gv} = xct_tc_load(C, Off, Where),
+            {values, C1, xct_tc_widen(Gv, xct_tc_val_slot_p(Off))}
+        end
+    end.
+
+%% Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
+%% value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
+%% Every other known bit, non-negativity and object position is dropped.
+% -spec xct_tc_widen(any(), boolean()) -> any().
+xct_tc_widen(V, SlotP) ->
+    Rs = case (not al_null(xct_so(V))) of
+        true -> xct_unk_rs();
+        false -> case al_truthy(SlotP) of
+            true -> xct_rs(V);
+            false -> nil
+        end
+    end,
+    case (al_truthy(SlotP) andalso al_truthy(xct_fixnum_p(V))) of
+        true -> xct_mk(xct_s(V), 7, 0, nil, xct_fx(V), Rs, nil);
+        false ->
+            xct_mk(
+                xct_s(V),
+                0,
+                0,
+                nil,
+                case al_truthy(SlotP) of
+                    true -> xct_fx(V);
+                    false -> nil
+                end,
+                Rs,
+                nil
+            )
+    end.
+
+%% Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
+%% its prologue reloads them exactly (the "gs" fallback is widened).
+% -spec xcb_seed_tc_args(any(), list(), integer(), integer()) -> any().
+xcb_seed_tc_args(St, Avs, I, Nreg) ->
+    case (Avs =:= nil orelse Avs =:= []) of
+        true -> St;
+        false -> case (I < Nreg) of
+            true -> xcb_seed_tc_args(St, al_cdr(Avs), al_wrap((I + 1)), Nreg);
+            false -> xcb_seed_tc_args(
+                xcb_tc_path_store(St, al_wrap((512 + al_wrap((8 * al_wrap((I - Nreg)))))), al_car(Avs)),
+                al_cdr(Avs),
+                al_wrap((I + 1)),
+                Nreg
+            )
+        end
+    end.
+
+%% True when v carries no more information than fail-closed top (what a join with a path lacking the key yields).
+% -spec xct_top_like_p(any()) -> boolean().
+xct_top_like_p(V) ->
+    case al_truthy(xct_s(V)) of
+        true ->
+            ((xct_kz(V) =:= 0) andalso
+                (xct_ko(V) =:= 0) andalso
+                (not al_null(xct_rs(V))) andalso
+                maps:is_key("unk", xct_rs(V)));
+        false -> nil
+    end.
+
+%% Forget every path-tracked thread-context word (a runtime helper may rewrite any of them).
+xcb_drop_tc(St) ->
+    al_vec([
+        xav_list_fold(
+            fun(Acc, K) -> case (is_list(K) andalso al_truthy(xav_str_starts_with_p(K, "tc"))) of
+                    true -> maps:remove(K, Acc);
+                    false -> Acc
+                end end,
+            al_at(St, 0),
+            maps:keys(al_at(St, 0))
+        ),
+        al_at(St, 1),
+        al_at(St, 2),
+        al_at(St, 3)
+    ]).
+
 %% GS (thread control block) and RIP-relative global accesses.
 % -spec xcb_step_global(xai_cfg_map(), any(), any(), integer()) -> any().
 xcb_step_global(C, St, Ins, Idx) ->
     Op = al_nth(0, Ins),
     case (Op =:= 70) of
-        true -> {values, C, xcb_set_vn(
-    St,
-    al_nth(1, Ins),
-    al_map_get_or(maps:get("gs", C, nil), al_nth(2, Ins), xct_pub()),
-    xcb_fresh(Idx)
-), 0, nil};
+        true -> {values, C1, V} = xcb_tc_path_load(C, St, al_nth(2, Ins), xcb_where(C, Idx)),
+        {values, C1, xcb_set_vn(St, al_nth(1, Ins), V, xcb_fresh(Idx)), 0, nil};
         false -> case (Op =:= 71) of
-            true -> C1 = case al_truthy(xct_s(xcb_reg(St, al_nth(2, Ins)))) of
+            true -> V_1 = xcb_reg(St, al_nth(2, Ins)),
+            C1_1 = case (al_truthy(xct_s(V_1)) andalso (not al_truthy(xct_tc_fix_slot_p(al_nth(1, Ins), V_1)))) of
                 true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret store into the thread control block"));
                 false -> C
             end,
-            {values, al_put(C1, "gs", al_put(maps:get("gs", C1, nil), al_nth(1, Ins), xct_join(maps:get(al_nth(1, Ins), maps:get("gs", C1, nil), nil), xcb_reg(St, al_nth(2, Ins))))), St, 0, nil};
+            {values, al_put(C1_1, "gs", al_put(maps:get("gs", C1_1, nil), al_nth(1, Ins), xct_join(maps:get(al_nth(1, Ins), maps:get("gs", C1_1, nil), nil), V_1))), xcb_tc_path_store(St, al_nth(1, Ins), V_1), 0, nil};
             false -> case (Op =:= 150) of
-                true -> {values, al_put(C, "gs", al_put(maps:get("gs", C, nil), al_nth(1, Ins), xct_join(maps:get(al_nth(1, Ins), maps:get("gs", C, nil), nil), xct_const(al_nth(2, Ins))))), St, 0, nil};
+                true -> {values, al_put(C, "gs", al_put(maps:get("gs", C, nil), al_nth(1, Ins), xct_join(maps:get(al_nth(1, Ins), maps:get("gs", C, nil), nil), xct_const(al_nth(2, Ins))))), xcb_tc_path_store(St, al_nth(1, Ins), xct_const(al_nth(2, Ins))), 0, nil};
                 false -> case (Op =:= 15) of
                     true -> {values, C, xcb_set(St, al_nth(1, Ins), xct_ptr_av(("g:" ++ al_str(al_nth(2, Ins))), "obj")), 0, nil};
-                    false -> case ((Op =:= 16) orelse (Op =:= 180)) of
-                        true -> {values, S, Fx} = xct_rg_read_loop(C, [("g:" ++ al_str(al_nth(2, Ins)))], nil, nil, true),
-                        {values, C, xcb_set_vn(
+                    false -> case (Op =:= 16) of
+                        true -> {values, C, xcb_set_vn(St, al_nth(1, Ins), xct_cell_load_av(C, al_nth(2, Ins)), xcb_fresh(Idx)), 0, nil};
+                        false -> case (Op =:= 180) of
+                            true -> {values, S, Fx} = xct_rg_read_loop(C, [("g:" ++ al_str(al_nth(2, Ins)))], nil, nil, true),
+                            {values, C, xcb_set_vn(
     St,
-    al_wrap((al_nth(1, Ins) + case (Op =:= 180) of
-        true -> 16;
-        false -> 0
-    end)),
+    al_wrap((al_nth(1, Ins) + 16)),
     xct_mk(S, 0, 0, nil, Fx, xct_unk_rs(), nil),
     xcb_fresh(Idx)
 ), 0, nil};
-                        false -> {values, xct_rg_write_loop(
+                            false -> {values, xct_rg_write_loop(
     C,
     [("g:" ++ al_str(al_nth(1, Ins)))],
     nil,
     xct_store_taint(C, xcb_reg(St, al_nth(2, Ins))),
     nil
 ), St, 0, nil}
+                        end
                     end
                 end
             end
@@ -1521,7 +1636,7 @@ xcb_rt_call(C, St, Name, Idx) ->
         false -> case (R =:= nil orelse R =:= []) of
             true -> {values, C2, nil};
             false -> {values, Gset, Gclr, Xset, Xclr} = xav_call_clobber_masks(Name, maps:get("rt", C, nil), #{}),
-            St2 = xcb_clobber(xcb_clobber(St, Gset, 0, 0), Xset, 16, 0),
+            St2 = xcb_clobber(xcb_clobber(xcb_drop_tc(St), Gset, 0, 0), Xset, 16, 0),
             {values, C2, xcb_set_flags(xcb_set(St2, 0, R), true, nil)}
         end
     end.
@@ -2126,8 +2241,9 @@ xcb_rounds(C, Lbl, St, N) ->
         end
     end.
 
-%% Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (more than six arguments are not modeled),
-%% every other register public, rsp at offset 0.
+%% Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (later arguments are seeded into the
+%% extra-argument words by xcb-seed-extra-args), the pinned heap pointer r12 a public pointer into the "hp" region
+%% of inline-allocated objects, every other register public, rsp at offset 0.
 % -spec xcb_entry_state(list()) -> any().
 xcb_entry_state(Avs) ->
     Regs = xav_list_fold(
@@ -2169,7 +2285,12 @@ xcb_entry_state(Avs) ->
     ),
     Argr = [7, 6, 2, 1, 8, 9],
     Regs2 = xcb_bind_arg_regs(Regs, Argr, Avs),
-    al_vec([al_put(Regs2, 4, xct_mk(nil, 0, 0, nil, nil, nil, 0)), al_vec([nil, nil, nil]), #{}, #{}]).
+    al_vec([
+        al_put(al_put(Regs2, 12, xct_hp_av()), 4, xct_mk(nil, 0, 0, nil, nil, nil, 0)),
+        al_vec([nil, nil, nil]),
+        #{},
+        #{}
+    ]).
 
 %% Place argument values into argument registers.
 % -spec xcb_bind_arg_regs(xct_amap(), list(), list()) -> xct_amap().
@@ -2278,31 +2399,31 @@ end, nil};
         false -> case ((not (ByAir =:= nil orelse ByAir =:= [])) andalso
             (not (xav_list_len(Labels) =:= xav_list_len(Lnames)))) of
             true -> {values, nil, ("AIR-L/MIR function count mismatch (" ++ al_str(xav_list_len(Lnames)) ++ " vs " ++ al_str(xav_list_len(Labels)) ++ "): cannot map " ++ Want ++ " to its MIR label"), nil};
-            false -> case al_truthy(xav_list_any_p(
-                fun(I) -> (I >= case (Arch =:= "a64") of
-                    true -> 8;
-                    false -> 6
-                end) end,
-                Idxs
-            )) of
-                true -> {values, nil, (Want ++ ": secret parameter index >= " ++ case (Arch =:= "a64") of
-    true -> "8";
-    false -> "6"
-end ++ " (stack-passed arguments are not modeled at Level B)"), nil};
+            false -> case (al_truthy(xav_list_any_p(fun(I) -> (I >= xcb_nreg(Arch)) end, Idxs)) andalso
+                ((F =:= nil orelse F =:= []) orelse (not al_truthy(xcb_gpr_params_p(al_nth(2, F)))))) of
+                true -> {values, nil, (Want ++ ": secret parameter index >= " ++ al_str(xcb_nreg(Arch)) ++ " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)"), nil};
                 false -> case al_truthy(xav_list_any_p(fun(I_1) -> (I_1 >= xav_list_len(Kinds)) end, Idxs)) of
                     true -> {values, nil, (Want ++ ": secret parameter index out of range"), nil};
-                    false -> C0 = xcb_arch_ctx(
-                        al_put(al_put(al_put(al_put(xct_new_ctx(Declass), "mfns", Mfns), "mnames", Mnames), "rt", RtTbls), "gs", #{}),
-                        Arch
+                    false -> C0 = xct_hp_init(
+                        xcb_arch_ctx(
+                            al_put(al_put(al_put(al_put(xct_new_ctx(Declass), "mfns", Mfns), "mnames", Mnames), "rt", RtTbls), "gs", #{}),
+                            Arch
+                        )
                     ),
-                    {values, C1, Avs} = xct_entry_args_loop(C0, Kinds, 0, Idxs, Ovr, nil),
+                    {values, C1a, Avs} = xct_entry_args_loop(C0, Kinds, 0, Idxs, Ovr, nil),
+                    C1 = xcb_seed_extra_args(C1a, Avs, 0, xcb_nreg(Arch)),
                     Viols = lists:reverse(maps:get("viol", xcb_rounds(
     C1,
     Lbl,
-    case (Arch =:= "a64") of
-        true -> xca_entry_state(Avs);
-        false -> xcb_entry_state(Avs)
-    end,
+    xcb_seed_tc_args(
+        case (Arch =:= "a64") of
+            true -> xca_entry_state(Avs);
+            false -> xcb_entry_state(Avs)
+        end,
+        Avs,
+        0,
+        xcb_nreg(Arch)
+    ),
     0
 ), nil)),
                     {values, (Viols =:= nil orelse Viols =:= []), case (Viols =:= nil orelse Viols =:= []) of
@@ -2311,6 +2432,44 @@ end ++ " (stack-passed arguments are not modeled at Level B)"), nil};
 end, Viols}
                 end
             end
+        end
+    end.
+
+%% Number of register-passed integer arguments: six on x86-64 (rdi..r9), eight on AArch64 (x0..x7).
+% -spec xcb_nreg(string()) -> integer().
+xcb_nreg(Arch) ->
+    case (Arch =:= "a64") of
+        true -> 8;
+        false -> 6
+    end.
+
+%% True when every AIR-L parameter travels in a general-purpose register or extra-argument word (val, i64 or ptr),
+%% so argument i >= nreg sits at extra-argument index i - nreg (FP/SIMD parameters use their own registers).
+% -spec xcb_gpr_params_p(any()) -> boolean().
+xcb_gpr_params_p(Ps) ->
+    xav_list_all_p(
+        fun(P) -> Ty = case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                true -> xav_air_type_str(al_nth(1, P));
+                false -> "unknown"
+            end,
+            ((Ty =:= "val") orelse (Ty =:= "i64") orelse (Ty =:= "ptr")) end,
+        Ps
+    ).
+
+%% Seed the entry function's arguments past the register limit into the thread-context extra-argument words
+%% gs:[512 + 8 (i - nreg)], where the caller stores them (boxed) and the callee prologue reloads them.
+% -spec xcb_seed_extra_args(xai_cfg_map(), list(), integer(), integer()) -> xai_cfg_map().
+xcb_seed_extra_args(C, Avs, I, Nreg) ->
+    case (Avs =:= nil orelse Avs =:= []) of
+        true -> C;
+        false -> case (I < Nreg) of
+            true -> xcb_seed_extra_args(C, al_cdr(Avs), al_wrap((I + 1)), Nreg);
+            false -> xcb_seed_extra_args(
+                al_put(C, "gs", al_put(maps:get("gs", C, nil), al_wrap((512 + al_wrap((8 * al_wrap((I - Nreg)))))), al_car(Avs))),
+                al_cdr(Avs),
+                al_wrap((I + 1)),
+                Nreg
+            )
         end
     end.
 
@@ -2612,6 +2771,9 @@ al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}
     catch _:Reason -> {al_vec, [err, Reason]}
     end.
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 
 al_null(nil) -> true;
 al_null([]) -> true;

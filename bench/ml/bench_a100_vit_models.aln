@@ -244,7 +244,7 @@
                       (cons "qkv" (alloc! sess cdt (fx* m (fx* 3 d)))) (cons "att" (alloc! sess cdt (fx* m d)))
                       (cons "t" (alloc! sess cdt (fx* m d))) (cons "u" (alloc! sess cdt (fx* m (n-ff))))
                       (cons "logits" (alloc! sess cdt (fx* b (n-cls))))
-                      (cons "ws" (alloc! sess "f32" 8388608))
+                      (cons "ws" (alloc! sess "f32" 16777216))
                       (cons "awork" (if (and (equal cdt "f32") (fx<= b 2))
                                       (alloc! sess "f32" (fx* 3 (fx+ (fx* m d) (fx* 2 (fx* b (fx* 12 (n-tok)))))))
                                       0))))))
@@ -590,7 +590,7 @@
                       (cons "dupre" (alloc! sess cdt (fx* m (n-ff)))) (cons "dbf1" (alloc! sess cdt (n-ff)))
                       (cons "awork" (alloc! sess "f32" (fx+ (fx* (if bf 1 4) (fx* m d)) (fx* b (fx* 12 (n-tok))))))
                       (cons "work" (alloc! sess "f32" (work-elems m)))
-                      (cons "ws" (alloc! sess "f32" 8388608))))))
+                      (cons "ws" (alloc! sess "f32" 16777216))))))
 
 ;; Training layout of (role, kind), e.g. ("fwd", "qkv") -> "lt-nn"; defaults mirror cuBLAS conventions.
 (def- tlay ((bu (map str any)) (role str) (kind str)) -> str

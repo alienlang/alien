@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 47 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 49 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/0, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0]).
 
@@ -80,30 +80,61 @@ xa_be_x64_tramp_save_fprs(I, N, Acc) ->
 
 %% Accumulate 61-bit fixnum range failures for i64/int/u64/c-ptr leaf-entry C arguments into r11 without
 %% branching per argument; all C argument registers remain intact until the single guard branch completes.
-xa_be_x64_tramp_leaf_chk_args(Params, Gi, Lslow, Acc) ->
+% local
+xa_be_x64_tramp_leaf_cnt_i64(Params, N) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> N;
+        false ->
+            Fty = xa_be_x64_param_fty(al_car(Params)),
+            xa_be_x64_tramp_leaf_cnt_i64(
+                al_cdr(Params),
+                case ((Fty =:= "i64") orelse (Fty =:= "int")) of
+                    true -> al_wrap((N + 1));
+                    false -> N
+                end
+            )
+    end.
+
+% local
+xa_be_x64_tramp_leaf_chk_loop(Params, Gi, UseBias, Lslow, Acc) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> Acc;
         false ->
             Fty = xa_be_x64_param_fty(al_car(Params)),
             Reg = al_nth(Gi, [7, 6, 2, 1, 8, 9]),
-            case ((Fty =:= "i64") orelse (Fty =:= "int")) of
+            case (al_truthy(UseBias) andalso ((Fty =:= "i64") orelse (Fty =:= "int"))) of
                 true -> _Th1 = Acc,
-                _Th2 = al_cons([1, 0, Reg], _Th1),
-                _Th3 = al_cons([34, 0, 3], _Th2),
-                _Th4 = al_cons([36, 0, 3], _Th3),
-                _Th5 = al_cons([27, 0, Reg], _Th4),
-                _Th6 = al_cons([25, 11, 0], _Th5),
-                xa_be_x64_tramp_leaf_chk_args(al_cdr(Params), al_wrap((Gi + 1)), Lslow, _Th6);
-                false -> case ((Fty =:= "u64") orelse (Fty =:= "c-ptr")) of
+                _Th2 = al_cons([148, 0, Reg, 10, 0, 0], _Th1),
+                _Th3 = al_cons([35, 0, 61], _Th2),
+                _Th4 = al_cons([25, 11, 0], _Th3),
+                xa_be_x64_tramp_leaf_chk_loop(al_cdr(Params), al_wrap((Gi + 1)), UseBias, Lslow, _Th4);
+                false -> case ((Fty =:= "i64") orelse (Fty =:= "int")) of
                     true -> _Th1_1 = Acc,
                     _Th2_1 = al_cons([1, 0, Reg], _Th1_1),
-                    _Th3_1 = al_cons([35, 0, 60], _Th2_1),
-                    _Th4_1 = al_cons([25, 11, 0], _Th3_1),
-                    xa_be_x64_tramp_leaf_chk_args(al_cdr(Params), al_wrap((Gi + 1)), Lslow, _Th4_1);
-                    false -> xa_be_x64_tramp_leaf_chk_args(al_cdr(Params), al_wrap((Gi + 1)), Lslow, Acc)
+                    _Th3_1 = al_cons([34, 0, 3], _Th2_1),
+                    _Th4_1 = al_cons([36, 0, 3], _Th3_1),
+                    _Th5 = al_cons([27, 0, Reg], _Th4_1),
+                    _Th6 = al_cons([25, 11, 0], _Th5),
+                    xa_be_x64_tramp_leaf_chk_loop(al_cdr(Params), al_wrap((Gi + 1)), UseBias, Lslow, _Th6);
+                    false -> case ((Fty =:= "u64") orelse (Fty =:= "c-ptr")) of
+                        true -> _Th1_2 = Acc,
+                        _Th2_2 = al_cons([1, 0, Reg], _Th1_2),
+                        _Th3_2 = al_cons([35, 0, 60], _Th2_2),
+                        _Th4_2 = al_cons([25, 11, 0], _Th3_2),
+                        xa_be_x64_tramp_leaf_chk_loop(al_cdr(Params), al_wrap((Gi + 1)), UseBias, Lslow, _Th4_2);
+                        false -> xa_be_x64_tramp_leaf_chk_loop(al_cdr(Params), al_wrap((Gi + 1)), UseBias, Lslow, Acc)
+                    end
                 end
             end
     end.
+
+xa_be_x64_tramp_leaf_chk_args(Params, Gi, Lslow, Acc) ->
+    UseBias = ((Gi =:= 0) andalso (xa_be_x64_tramp_leaf_cnt_i64(Params, 0) >= 2)),
+    Acc0 = case al_truthy(UseBias) of
+        true -> al_cons([4, 10, 1152921504606846976], Acc);
+        false -> Acc
+    end,
+    xa_be_x64_tramp_leaf_chk_loop(Params, Gi, UseBias, Lslow, Acc0).
 
 %% Tag range-checked leaf-entry C scalar arguments in place in the SysV GPRs (rdi..r9) exactly as the general
 %% trampoline marshals them: integers become x << 3 fixnums (i32 sign- and u32 zero-extended from the low 32 bits),

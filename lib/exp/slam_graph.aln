@@ -495,12 +495,130 @@
                             (narrow (graphopts-pcg-steps o)) (f64-vec-make n 0.0) rhs z0 rz))
                  (f64-vec-make 0 0.0)))))))))
 
+  ;; Scalar absolute value for adaptive linear-system scaling.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Finds the largest absolute entry of a vector without squaring lanes.
+  (def- vec-max-abs ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let ((a (absf (f64-vec-ref v i))))
+        (vec-max-abs v (fx+ i 1) n (if (f64> a best) a best)))))
+
+  ;; Finds the smallest and largest diagonal magnitudes of H to detect extreme or heterogeneous scales.
+  (def- diag-range ((ptr i32-vec) (inds i32-vec) (data f64-vec) (i i64) (n i64) (lo f64) (hi f64)) -> (pair f64 f64)
+    (if (fx>= i n) (cons lo hi)
+      (let ((a (absf (find-lane inds data i (i32-vec-ref ptr i) (i32-vec-ref ptr (fx+ i 1))))))
+        (diag-range ptr inds data (fx+ i 1) n (if (f64< a lo) a lo) (if (f64> a hi) a hi)))))
+
+  ;; Computes an exact integer base-2 exponent e such that v * 2^e lies in [0.5, 2.0].
+  (def- pow2-exp ((v f64) (e i64)) -> i64
+    (cond
+      ((not (and (f64> v 0.0) (finite-m v))) 0)
+      ((f64> v 1.8446744073709552e19) (pow2-exp (f64* v 5.421010862427522e-20) (fx- e 64)))
+      ((f64< v 5.421010862427522e-20) (pow2-exp (f64* v 1.8446744073709552e19) (fx+ e 64)))
+      ((f64> v 2.0) (pow2-exp (f64* v 0.5) (fx- e 1)))
+      ((f64< v 0.5) (pow2-exp (f64* v 2.0) (fx+ e 1)))
+      (t e)))
+
+  ;; Multiplies x by 2^e in bounded power-of-two steps without overflowing intermediate factors.
+  (def- mul-pow2 ((x f64) (e i64)) -> f64
+    (cond
+      ((fx= e 0) x)
+      ((fx>= e 512) (mul-pow2 (f64* x 1.3407807929942597e154) (fx- e 512)))
+      ((fx<= e -512) (mul-pow2 (f64* x 7.458340731200207e-155) (fx+ e 512)))
+      ((fx>= e 64) (mul-pow2 (f64* x 1.8446744073709552e19) (fx- e 64)))
+      ((fx<= e -64) (mul-pow2 (f64* x 5.421010862427522e-20) (fx+ e 64)))
+      ((fx> e 0) (mul-pow2 (f64* x 2.0) (fx- e 1)))
+      (t (mul-pow2 (f64* x 0.5) (fx+ e 1)))))
+
+  ;; Chooses per-DOF symmetric power-of-two equilibration exponents so D H D has O(1) diagonal everywhere.
+  (def- diag-exps ((ptr i32-vec) (inds i32-vec) (data f64-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) out
+      (let* ((a (absf (find-lane inds data i (i32-vec-ref ptr i) (i32-vec-ref ptr (fx+ i 1)))))
+             (ei (if (and (f64> a 0.0) (finite-m a)) (fx/ (pow2-exp a 0) 2) 0)))
+        (diag-exps ptr inds data (fx+ i 1) n (i64-vec-set out i ei)))))
+
+  ;; Applies symmetric power-of-two scaling D H D to CSR values without modifying sparsity.
+  (def- scale-csr-sym ((ptr i32-vec) (inds i32-vec) (data f64-vec) (exps i64-vec)
+                       (row i64) (k i64) (nnz i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= k nnz) out)
+      ((fx= k (i32-vec-ref ptr (fx+ row 1))) (scale-csr-sym ptr inds data exps (fx+ row 1) k nnz out))
+      (t
+       (let* ((c (i32-vec-ref inds k))
+              (s (fx+ (i64-vec-ref exps row) (i64-vec-ref exps c))))
+         (scale-csr-sym ptr inds data exps row (fx+ k 1) nnz
+                        (f64-vec-set out k (mul-pow2 (f64-vec-ref data k) s)))))))
+
+  ;; Scales each vector lane i by 2^(exps[i] + bias) using exact power-of-two shifts.
+  (def- scale-vec-exps ((v f64-vec) (exps i64-vec) (bias i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (scale-vec-exps v exps bias (fx+ i 1) n
+                      (f64-vec-set out i (mul-pow2 (f64-vec-ref v i) (fx+ (i64-vec-ref exps i) bias))))))
+
+  ;; Scales every lane of a vector by a uniform exact power of two.
+  (def- scale-vec-pow2 ((v f64-vec) (e i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (scale-vec-pow2 v e (fx+ i 1) n (f64-vec-set out i (mul-pow2 (f64-vec-ref v i) e)))))
+
+  ;; Accumulates row i of hs*y and |hs|*|y| to detect weak-block PCG blow-ups hidden by strong-block norms.
+  (def- row-check-loop ((inds i32-vec) (data f64-vec) (y f64-vec) (k i64) (end i64) (hy f64) (ay f64)) -> (pair f64 f64)
+    (if (fx>= k end) (cons hy ay)
+      (let ((a (f64-vec-ref data k)) (yc (f64-vec-ref y (i32-vec-ref inds k))))
+        (row-check-loop inds data y (fx+ k 1) end (f64+ hy (f64* a yc)) (f64+ ay (f64* (absf a) (absf yc)))))))
+
+  ;; Computes the largest absolute row residual of the scaled PCG solution across all rows.
+  (def- resid-max ((ptr i32-vec) (inds i32-vec) (data f64-vec) (bs f64-vec) (y f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let* ((ha (row-check-loop inds data y (i32-vec-ref ptr i) (i32-vec-ref ptr (fx+ i 1)) 0.0 0.0))
+             (ri (absf (f64- (car ha) (f64-vec-ref bs i)))))
+        (resid-max ptr inds data bs y (fx+ i 1) n (if (f64> ri best) ri best)))))
+
+  ;; Rejects a scaled step if a large unscaled jump (> 1) has > 0.25 backward error or activity <= 8x max residual.
+  (def- step-corrupted? ((ptr i32-vec) (inds i32-vec) (data f64-vec) (bs f64-vec) (y f64-vec) (x f64-vec)
+                         (i i64) (n i64) (rn f64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((f64> (absf (f64-vec-ref x i)) 1.0)
+       (let* ((ha (row-check-loop inds data y (i32-vec-ref ptr i) (i32-vec-ref ptr (fx+ i 1)) 0.0 0.0))
+              (ri (absf (f64- (car ha) (f64-vec-ref bs i))))
+              (bi (absf (f64-vec-ref bs i))))
+         (if (and (f64> ri (f64* 2.0 bi))
+                  (or (f64> ri (f64* 0.25 (cdr ha))) (not (f64> (cdr ha) (f64* 8.0 rn)))))
+           t
+           (step-corrupted? ptr inds data bs y x (fx+ i 1) n rn))))
+      (t (step-corrupted? ptr inds data bs y x (fx+ i 1) n rn))))
+
+  ;; Solves the damped normal system after per-DOF symmetric power-of-two equilibration of H and rhs.
+  (def- solve-scaled ((h sp/CsrMatrix) (b f64-vec) (o GraphOpts) (lambda0 f64)) -> f64-vec
+    (let* ((n (f64-vec-len b)) (ptr (sp/csrmatrix-indptr h)) (inds (sp/csrmatrix-indices h))
+           (data (sp/csrmatrix-data h)) (nnz (f64-vec-len data))
+           (exps (diag-exps ptr inds data 0 n (i64-vec-make n 0)))
+           (db (scale-vec-exps b exps 0 0 n (f64-vec-make n 0.0)))
+           (bmax (vec-max-abs db 0 n 0.0)))
+      (if (not (and (f64> bmax 0.0) (finite-m bmax))) (f64-vec-make 0 0.0)
+        (let* ((eb (pow2-exp bmax 0))
+               (hs-data (scale-csr-sym ptr inds data exps 0 0 nnz (f64-vec-make nnz 0.0)))
+               (hs (damp (sp/make-csrmatrix n n ptr inds hs-data) lambda0))
+               (bs (scale-vec-pow2 db eb 0 n (f64-vec-make n 0.0)))
+               (y (solve hs bs o)))
+          (if (fx= (f64-vec-len y) n)
+            (let ((x (scale-vec-exps y exps (fx- 0 eb) 0 n (f64-vec-make n 0.0))))
+              (if (step-corrupted? ptr inds (sp/csrmatrix-data hs) bs y x 0 n
+                                   (resid-max ptr inds (sp/csrmatrix-data hs) bs y 0 n 0.0))
+                (f64-vec-make 0 0.0) x))
+            (f64-vec-make 0 0.0))))))
+
   ;; Attempts a block-Jacobi PCG step and applies it only if all coordinates are finite.
   (def- candidate ((xs (vec Se2Pose)) (h sp/CsrMatrix) (b f64-vec) (o GraphOpts) (lambda0 f64)) -> (r/Option (vec Se2Pose))
-    (let ((d (solve (damp h lambda0) b o)))
-      (if (not (and (fx= (f64-vec-len d) (f64-vec-len b)) (f/lanes-finite? d))) (r/None)
-        (let* ((n (len xs)) (p (retract-from xs d 1 n (vec-make n (at xs 0)))))
-          (if (poses? p 0 n) (r/Some p) (r/None))))))
+    (let* ((n (f64-vec-len b)) (rr (scalar-dot b b 0 n 0.0))
+           (dr (diag-range (sp/csrmatrix-indptr h) (sp/csrmatrix-indices h) (sp/csrmatrix-data h) 0 n 1.0e308 0.0))
+           (d (if (and (f64> rr 1.0e-220) (f64< rr 1.0e220) (f64> (car dr) 1.0e-100) (f64< (cdr dr) 1.0e100))
+                (solve (damp h lambda0) b o)
+                (solve-scaled h b o lambda0))))
+      (if (not (and (fx= (f64-vec-len d) n) (f/lanes-finite? d))) (r/None)
+        (let* ((nx (len xs)) (p (retract-from xs d 1 nx (vec-make nx (at xs 0)))))
+          (if (poses? p 0 nx) (r/Some p) (r/None))))))
 
   ;; Holds the immutable optimization context and one accepted iterate.
   (struct Problem (edges (vec Se2Edge)) (pattern Pattern) (opts GraphOpts))
@@ -550,5 +668,4 @@
               ((fx= 1 (len xs)) (r/Ok (make-slamresult xs (list cost) 0 'converged)))
               (t (let* ((n (fx* (len es) 36))
                         (p (make-pattern (pattern-from es nil 0 n (i64-vec-make n 0)) (pattern-from es t 0 n (i64-vec-make n 0)))))
-                   (optimize-from (make-problem es p o) (make-iterate xs (list cost) 0 (graphopts-lambda o)) (r/None))))))))
-)
+                   (optimize-from (make-problem es p o) (make-iterate xs (list cost) 0 (graphopts-lambda o)) (r/None)))))))))

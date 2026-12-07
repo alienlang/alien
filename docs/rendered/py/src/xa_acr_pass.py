@@ -97,6 +97,8 @@ def xa_acr_p_hook_info(nm):
             return ["rt_acr_exit_signal", "actors", 2]
         elif al_equal(b, "__acr_rt_demonitor"):
             return ["rt_acr_demonitor", "actors", 1]
+        elif al_equal(b, "__acr_rt_make_ref"):
+            return ["rt_acr_make_ref", "actors", 0]
         elif al_equal(b, "__acr_rt_monotonic_ns"):
             return ["rt_acr_monotonic_ns", "io", 1]
         elif al_equal(b, "__acr_rt_tcp_listen"):
