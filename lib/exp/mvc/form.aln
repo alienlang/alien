@@ -12,50 +12,37 @@
       (html/html-sb-attr b3 'value value)))
 
   (def form-hidden ((b html/SafeHtmlBuilder) (key str) (value str)) -> html/SafeHtmlBuilder
-    (html/html-sb-end-open (input-base b "hidden" key value)))
+    (html/html-sb-form-input b "hidden" key value nil))
 
   (def form-open ((b html/SafeHtmlBuilder) (action str) (method str) (csrf str)) -> html/SafeHtmlBuilder
     ;; A token-bearing form must never submit to another origin. The builder checks the remaining URL syntax.
-    (let* ((local (if (and (string-eq-at action 0 "/") (not (string-eq-at action 0 "//"))) action "/"))
-           (b1 (html/html-sb-open b 'form))
-           (b2 (html/html-sb-attr-url b1 'action local))
-           (b3 (html/html-sb-attr b2 'method "POST"))
-           (b4 (if (or (equal method "PATCH") (equal method "PUT") (equal method "DELETE"))
-                 (form-hidden b3 "_method" method) b3)))
-      (form-hidden b4 "_csrf" csrf)))
+    (let ((local (if (and (string-eq-at action 0 "/") (not (string-eq-at action 0 "//"))) action "/")))
+      (html/html-sb-form-open b local method csrf)))
 
   (def form-close ((b html/SafeHtmlBuilder)) -> html/SafeHtmlBuilder
     (html/html-sb-close b))
 
   (def form-label ((b html/SafeHtmlBuilder) (key str) (label str)) -> html/SafeHtmlBuilder
-    (let* ((b1 (html/html-sb-open b 'label))
-           (b2 (html/html-sb-attr b1 'for (html/html-sanitize-user-id key))))
-      (html/html-sb-close (html/html-sb-text b2 label))))
+    (html/html-sb-form-label b key label))
 
   (def form-text-input ((b html/SafeHtmlBuilder) (key str) (value str)) -> html/SafeHtmlBuilder
-    (html/html-sb-end-open (html/html-sb-attr-id (input-base b "text" key value) key)))
+    (html/html-sb-form-input b "text" key value t))
 
   (def form-textarea ((b html/SafeHtmlBuilder) (key str) (value str)) -> html/SafeHtmlBuilder
-    (let* ((b1 (html/html-sb-open b 'textarea))
-           (b2 (html/html-sb-attr-id b1 key))
-           (b3 (html/html-sb-attr b2 'name key)))
-      (html/html-sb-close (html/html-sb-text b3 value))))
+    (html/html-sb-form-textarea b key value))
 
   (def form-checkbox ((b html/SafeHtmlBuilder) (key str) (checked bool)) -> html/SafeHtmlBuilder
     (let ((b1 (html/html-sb-attr-id (input-base b "checkbox" key "1") key)))
       (html/html-sb-end-open (html/html-sb-bool b1 'checked checked))))
 
   (def form-submit ((b html/SafeHtmlBuilder) (text str)) -> html/SafeHtmlBuilder
-    (let* ((b1 (html/html-sb-open b 'button)) (b2 (html/html-sb-attr b1 'type "submit")))
-      (html/html-sb-close (html/html-sb-text b2 text))))
+    (html/html-sb-form-submit b text))
 
   (def- field-errors ((b html/SafeHtmlBuilder) (field str) (errors (list core/FieldErr))) -> html/SafeHtmlBuilder
     (cond
       ((null errors) b)
       ((equal (core/fielderr-field (car errors)) field)
-       (let* ((row (html/html-sb-open-class b 'p "field-error"))
-              (msg (html/html-sb-text row (core/fielderr-msg (car errors)))))
-         (field-errors (html/html-sb-close msg) field (cdr errors))))
+       (field-errors (html/html-sb-form-err b (core/fielderr-msg (car errors))) field (cdr errors)))
       (t (field-errors b field (cdr errors)))))
 
   (def (form-field-errors a) ((b html/SafeHtmlBuilder) (cs (core/Changeset a)) (field str)) -> html/SafeHtmlBuilder
