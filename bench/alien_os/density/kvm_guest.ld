@@ -25,8 +25,10 @@ SECTIONS {
     .k4_typed : { KEEP(*(.k4_typed)) } :text
     .rodata : { *(.rodata .rodata.*) } :text
     .iplt : { *(.iplt) } :text
+    . = ALIGN(4096);
+    k4_text_end = .;
 
-    .data : { *(.data .data.*) } :data
+    .data : ALIGN(4096) { *(.data .data.*) } :data
     .got : { *(.got .got.plt .igot.plt) } :data
     .rela.dyn : { *(.rela .rela.*) } :data
     k4_image_end = .;
@@ -41,10 +43,11 @@ SECTIONS {
      * (INFO) keeps it out of kvm_guest.bin and out of guest RAM. */
     .k4_layout 0 (INFO) : {
         QUAD(0x4b344c41594f5554); /* K4_LAYOUT_MAGIC ("K4LAYOUT") */
-        QUAD(1);                  /* K4_LAYOUT_VERSION */
+        QUAD(2);                  /* K4_LAYOUT_VERSION */
         QUAD(k4_start);
         QUAD(k4_user_page);
         QUAD(k4_user_end);
+        QUAD(k4_text_end);
         QUAD(k4_image_end);
         QUAD(k4_bss_start);
         QUAD(k4_bss_end);
@@ -54,17 +57,21 @@ SECTIONS {
     /DISCARD/ : { *(.comment .note.* .eh_frame .eh_frame.* .llvm_addrsig) }
 
     /* Link-time ascending region order contract:
-     * domains (0x6000..0x8000) < entry (0x10000) < user (0x11000) <
-     * image_end <= bss < samples (0x200000) < responses (0x280000) <
-     * irq page (0x3df000) < stack (0x400000) <= heap (0x410000). */
-    ASSERT(0x6000 + 0x2000 <= k4_start, "K4 domain roots must precede guest entry")
+     * domains (0x6000..0x8000) <= pt0 (0x8000..0x9000) < entry (0x10000) <
+     * user (0x11000) < text_end <= image_end <= bss < samples (0x200000) <
+     * responses (0x280000) < irq page (0x3df000) < stack (0x400000) <= heap (0x410000). */
+    ASSERT(0x6000 + 0x2000 <= 0x8000 && 0x8000 + 0x1000 <= k4_start,
+           "K4 domain roots and boot PT0 must precede guest entry")
     ASSERT(k4_start == 0x10000, "K4 entry must be at 0x10000")
     ASSERT(k4_user_page == 0x11000, "K4 user page must be at K4_USER_CODE_PAGE")
     ASSERT(SIZEOF(.k4_typed) > 0, "K4 typed leaf image is missing")
     ASSERT(k4_user_end > k4_user_page && k4_user_end - k4_user_page <= 4096,
            "K4 user payload must fit in one nonempty page")
-    ASSERT(k4_image_end > k4_user_page + 4096,
-           "K4 guest image must extend past the user code page")
+    ASSERT((k4_text_end & 4095) == 0 && k4_text_end >= k4_user_page + 4096 &&
+           k4_text_end <= k4_image_end,
+           "K4 W^X text end must be page-aligned between user page and image end")
+    ASSERT(k4_image_end > k4_text_end,
+           "K4 guest image must include writable data after page-aligned text")
     ASSERT(SIZEOF(.got) + SIZEOF(.iplt) + SIZEOF(.rela.dyn) == 0,
            "K4 guest must not use a GOT, PLT, or dynamic relocations")
     ASSERT((k4_bss_start & 4095) == 0 && k4_bss_start == ALIGN(k4_image_end, 4096),
@@ -79,7 +86,7 @@ SECTIONS {
            "K4_RESPONSES must precede K4 IRQ stack page")
     ASSERT(0x3e0000 + 0x10000 <= 0x400000 - 0x10000 && 0x400000 + 0x10000 <= 0x410000,
            "K4 IRQ and supervisor stacks must stay ordered before heap")
-    ASSERT(SIZEOF(.k4_layout) == 72, "K4 host layout metadata size mismatch")
+    ASSERT(SIZEOF(.k4_layout) == 80, "K4 host layout metadata size mismatch")
 }
 
 /* The user page runs at an alias, so forbid user-to-supervisor relocations. */

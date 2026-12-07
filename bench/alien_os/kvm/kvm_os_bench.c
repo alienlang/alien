@@ -48,7 +48,7 @@
 #define KVM_SANITIZED 0
 #endif
 
-/* Guest physical == guest virtual layout (identity mapped with 2 MiB pages). */
+/* Guest physical == guest virtual layout (W^X, unmapped NULL page, 2 MiB code windows). */
 #define G_PML4 0x1000
 #define G_PDPT 0x2000
 #define G_PD 0x3000
@@ -59,6 +59,7 @@
 #define G_SAVED_RSP 0x7f80 /* low 12 bits clear of the kernel state, table and stack slots (no 4K aliasing) */
 #define G_EXC 0x8000
 #define G_GSAREA 0x9000
+#define G_PT0 0xa000 /* 4 KiB page table for PDE 0: unmaps NULL page 0 and marks supervisor data/stacks NX */
 #define G_STATE 0x10000
 #define G_KSTACK_TOP 0x1ff000
 #define G_EXC_STACK_TOP 0x2ff000
@@ -68,14 +69,18 @@
 #define G_AOSB 0xa00000
 #define G_AOS_HI 0xc00000
 #define G_USER 0x1000000
-#define G_USER_STACK_TOP 0x11f0000
+#define G_USER_STACK_TOP 0x13f0000 /* separate PDE (9) from user code (PDE 8) for hardware W^X */
 #define G_USER_PDE 8
+#define G_USER_STACK_PDE 9
 #define G_MEM_SIZE 0x2000000
+#define G_PTE_NX (UINT64_C(1) << 63)
 #define KNOPS 9
+#define KLEAFS 10
 #define OP_EXIT 0x100
 #define OP_FAULT 0x1ff
 #define OP_ALIEN_TRAP 60
 #define KADDR_MASK UINT64_C(4503599627366400)
+_Static_assert(G_AOS_HI - G_AOSB == G_AOSB - G_AOS, "AOS current and baseline windows must match");
 
 /* Kernel state block: bitmap, object table, capability slots, IPC ring, page table. */
 #define ST_BM 0x000
@@ -182,7 +187,7 @@ __asm__(".text\n"
 /* ---- Ring-3 user loops (copied to the user page; position independent) ----
  * In: rsi = iterations. r12 = i, r13 = n, r14 = sum, r15 = start TSC. Exit: rdi = cycles, rsi = sum. */
 extern const char __start_guest_user[], __stop_guest_user[];
-extern const char ku_null[], ku_cap[], ku_frame[], ku_pte[], ku_ipc[], ku_caplife[];
+extern const char ku_null[], ku_cap[], ku_frame[], ku_pte[], ku_ipc[], ku_caplife[], ku_probe_u32[];
 #define U_HEAD(name) ".p2align 6\n" #name ":\n  mov %rsi, %r13\n  xor %r12d, %r12d\n  xor %r14d, %r14d\n"
 #define U_TSC0 "  lfence\n  rdtsc\n  lfence\n  shl $32, %rdx\n  or %rdx, %rax\n  mov %rax, %r15\n.p2align 5\n1:\n"
 #define U_TAIL                                                                                          \
@@ -202,6 +207,14 @@ __asm__(".pushsection guest_user,\"ax\",@progbits\n"
         "  mov $4, %eax\n  mov %r12, %rdi\n  mov %r12, %rsi\n  syscall\n  add %rax, %r14\n" U_TAIL
         U_HEAD(ku_ipc) U_TSC0 U_SC(5) "  mov $6, %eax\n  syscall\n  add %rax, %r14\n" U_TAIL
         U_HEAD(ku_caplife) U_TSC0 U_SC(7) U_SC(1) U_SC(8) U_TAIL
+        ".p2align 6\nku_probe_u32:\n"
+        "  mov $5, %eax\n"
+        "  mov $" STR(G_STATE) "+" STR(ST_RING) ", %rdi\n"
+        "  mov $" STR(LEN_RING) ", %rsi\n"
+        "  syscall\n"
+        "  mov $" STR(OP_EXIT) ", %eax\n"
+        "  syscall\n"
+        "  ud2\n"
         ".popsection\n");
 
 enum { K_NULL, K_CAP, K_FRAME, K_PTE, K_IPC, K_CAPLIFE, K_COUNT };
@@ -316,53 +329,126 @@ static uint64_t run_direct(const KDesc *t, int kind, int64_t n) {
 static const char *const aos_names[KNOPS] = {"sys_null",     "sys_cap_check", "sys_frame_alloc",
                                              "sys_frame_free", "sys_pte_map", "sys_ipc_send",
                                              "sys_ipc_recv", "sys_cap_mint",  "sys_cap_revoke"};
+enum {
+    LF_OBJ_EPOCH,
+    LF_OBJ_INIT,
+    LF_OBJ_REVOKE,
+    LF_CAP_CHECK,
+    LF_CAP_MINT,
+    LF_CAP_REVOKE,
+    LF_IPC_PUSH,
+    LF_IPC_POP,
+    LF_ALLOC,
+    LF_FREE
+};
+static const char *const aos_leaf_names[KLEAFS] = {
+    "obj_get_epoch", "obj_init",     "obj_revoke_all", "cap_check",        "cap_mint",
+    "cap_revoke_slot", "ipc_ring_push", "ipc_ring_pop",  "phys_alloc_frame", "phys_free_frame"};
 typedef struct {
     uint64_t off[KNOPS];
+    uint64_t leaf_off[KLEAFS];
+    int has_leaves;
     uint8_t *bytes;
     size_t size;
 } AosImage;
 static AosImage aos, aosb; /* current image and the optional baseline ("before") image */
 
-/* Loads only trusted output of kvm_os_kernels.aln: one R+X PT_LOAD at file offset 0. */
+/* Strictly parses "<symbol> <uint64>\n" without accepting negative numbers, overflow, or trailing junk. */
+static int parse_offset_line(const char *line, char *name, size_t ncap, uint64_t *off_out) {
+    size_t i = 0;
+    while (line[i] && line[i] != ' ' && line[i] != '\t' && line[i] != '\n' && line[i] != '\r') {
+        if (i + 1 >= ncap) return -1;
+        name[i] = line[i];
+        ++i;
+    }
+    if (i == 0 || line[i] != ' ') return -1;
+    name[i] = '\0';
+    const char *p = line + i + 1;
+    if (*p < '0' || *p > '9') return -1;
+    uint64_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10) return -1;
+        v = v * 10 + d;
+        ++p;
+    }
+    if (*p != '\n' && *p != '\0') return -1;
+    *off_out = v;
+    return 0;
+}
+
+/* Loads only trusted output of kvm_os_kernels.aln: one R+X PT_LOAD at file offset 0 (plus optional empty data PHDR). */
 static void load_aos(AosImage *img, const char *elf, const char *offsets) {
     int fd = open(elf, O_RDONLY | O_CLOEXEC);
     struct stat st;
-    if (fd < 0 || fstat(fd, &st) || st.st_size < (off_t)sizeof(Elf64_Ehdr)) die("open Alien-S image");
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr))
+        die("open Alien-S image");
     Elf64_Ehdr eh;
-    Elf64_Phdr ph;
+    Elf64_Phdr ph, ph1;
     if (pread(fd, &eh, sizeof eh, 0) != (ssize_t)sizeof eh || memcmp(eh.e_ident, ELFMAG, SELFMAG) ||
-        eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_X86_64 || eh.e_phnum == 0 ||
+        eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+        eh.e_ident[EI_VERSION] != EV_CURRENT || eh.e_type != ET_EXEC || eh.e_machine != EM_X86_64 ||
+        eh.e_version != EV_CURRENT || eh.e_phnum < 1 || eh.e_phnum > 2 ||
         eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phoff != sizeof eh ||
         pread(fd, &ph, sizeof ph, (off_t)eh.e_phoff) != (ssize_t)sizeof ph || ph.p_type != PT_LOAD ||
-        ph.p_offset != 0 || ph.p_filesz == 0 || ph.p_filesz > (uint64_t)st.st_size ||
-        ph.p_filesz > G_AOSB - G_AOS) {
+        ph.p_offset != 0 || ph.p_memsz != ph.p_filesz ||
+        ph.p_filesz <= sizeof eh + (uint64_t)eh.e_phnum * sizeof ph ||
+        ph.p_filesz > (uint64_t)st.st_size || ph.p_filesz > G_AOSB - G_AOS ||
+        (ph.p_flags & (PF_R | PF_W | PF_X)) != (PF_R | PF_X)) {
         fprintf(stderr, "kvm_os_bench: bad Alien-S image %s\n", elf);
         exit(1);
     }
+    if (eh.e_phnum == 2 &&
+        (pread(fd, &ph1, sizeof ph1, (off_t)(eh.e_phoff + sizeof ph)) != (ssize_t)sizeof ph1 ||
+         ph1.p_type != PT_LOAD || ph1.p_filesz != 0 || ph1.p_memsz != 0)) {
+        fprintf(stderr, "kvm_os_bench: unexpected non-empty extra segment in %s\n", elf);
+        exit(1);
+    }
+    uint64_t hdr_end = sizeof eh + (uint64_t)eh.e_phnum * sizeof ph;
     img->size = ph.p_filesz;
     img->bytes = mmap(NULL, img->size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
     close(fd);
     if (img->bytes == MAP_FAILED) die("mmap Alien-S image");
     FILE *f = fopen(offsets, "r");
     if (!f) die("open offsets");
-    char name[128];
-    unsigned long long off;
-    int found = 0;
-    while (fscanf(f, "%127s %llu", name, &off) == 2)
+    char line[256], name[128];
+    uint64_t off;
+    int found = 0, found_leaves = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (!strchr(line, '\n') && !feof(f)) {
+            fprintf(stderr, "kvm_os_bench: overlong offset line in %s\n", offsets);
+            exit(1);
+        }
+        if (line[0] == '\n' || line[0] == '\0') continue;
+        if (parse_offset_line(line, name, sizeof name, &off) != 0 || off < hdr_end || off >= img->size) {
+            fprintf(stderr, "kvm_os_bench: malformed or out-of-range offset line in %s\n", offsets);
+            exit(1);
+        }
         for (int op = 0; op < KNOPS; ++op)
             if (!strcmp(name, aos_names[op])) {
-                if (off >= img->size) {
-                    fprintf(stderr, "kvm_os_bench: offset of %s out of range\n", name);
+                if (found & (1 << op)) {
+                    fprintf(stderr, "kvm_os_bench: duplicate offset for %s\n", name);
                     exit(1);
                 }
                 img->off[op] = off;
                 found |= 1 << op;
             }
+        for (int lf = 0; lf < KLEAFS; ++lf)
+            if (!strcmp(name, aos_leaf_names[lf])) {
+                if (found_leaves & (1 << lf)) {
+                    fprintf(stderr, "kvm_os_bench: duplicate leaf offset for %s\n", name);
+                    exit(1);
+                }
+                img->leaf_off[lf] = off;
+                found_leaves |= 1 << lf;
+            }
+    }
     fclose(f);
     if (found != (1 << KNOPS) - 1) {
         fprintf(stderr, "kvm_os_bench: offsets file lacks syscall handlers\n");
         exit(1);
     }
+    img->has_leaves = (found_leaves == (1 << KLEAFS) - 1);
 }
 
 /* ---- /dev/kvm guest ---- */
@@ -403,10 +489,24 @@ static struct kvm_cpuid2 *get_supported_cpuid(int kvm_fd) {
 
 static void guest_tables(uint8_t *m) {
     uint64_t *pml4 = (uint64_t *)(m + G_PML4), *pdpt = (uint64_t *)(m + G_PDPT), *pd = (uint64_t *)(m + G_PD);
+    uint64_t *pt0 = (uint64_t *)(m + G_PT0);
+    memset(pml4, 0, 4096);
+    memset(pdpt, 0, 4096);
+    memset(pd, 0, 4096);
     pml4[0] = G_PDPT | 7;
     pdpt[0] = G_PD | 7;
-    for (uint64_t i = 0; i < G_MEM_SIZE >> 21; ++i)
-        pd[i] = (i << 21) | 0x83 | (i == G_USER_PDE ? 4 : 0); /* P|RW|PS, U only for the user page */
+    /* PDE 0 (0x000000..0x1fffff): 4 KiB PT unmaps NULL page 0 and marks all supervisor data/tables/stack NX. */
+    pt0[0] = 0;
+    for (uint64_t i = 1; i < 512; ++i) pt0[i] = (i << 12) | 0x03 | G_PTE_NX; /* P|RW|NX */
+    pd[0] = G_PT0 | 0x03;                                                    /* P|RW */
+    /* PDE 1 (0x200000..0x3fffff): supervisor exception stack (RW+NX). */
+    pd[1] = (UINT64_C(1) << 21) | 0x83 | G_PTE_NX;
+    /* PDE 2..3 (host C Ring-0 image) and PDE 4..5 (Alien-S Ring-0 images): supervisor R+X (hardware W^X). */
+    for (uint64_t i = 2; i < 6; ++i) pd[i] = (i << 21) | 0x81; /* P|PS, read-only + executable */
+    /* Explicitly keep unused gaps unmapped: pd[6..7] and pd[10..15] remain 0 from memset above. */
+    /* PDE 8: Ring-3 user code (R+X, read-only); PDE 9: Ring-3 user stack (RW+NX). */
+    pd[G_USER_PDE] = ((uint64_t)G_USER_PDE << 21) | 0x85; /* P|U|PS */
+    pd[G_USER_STACK_PDE] = ((uint64_t)G_USER_STACK_PDE << 21) | 0x87 | G_PTE_NX; /* P|RW|U|PS|NX */
     uint64_t *gdt = (uint64_t *)(m + G_GDT);
     gdt[0] = 0;
     gdt[1] = UINT64_C(0x00af9b000000ffff); /* 0x08 kernel code64 */
@@ -433,10 +533,13 @@ static void guest_tables(uint8_t *m) {
 extern const Elf64_Ehdr __ehdr_start;
 static int guest_image(uint8_t *m) {
     const Elf64_Ehdr *eh = &__ehdr_start;
+    if (eh->e_phentsize != sizeof(Elf64_Phdr)) return -1;
     const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
     for (int i = 0; i < eh->e_phnum; ++i) {
         if (ph[i].p_type != PT_LOAD) continue;
-        if (ph[i].p_vaddr < G_IMG_LO || ph[i].p_vaddr + ph[i].p_memsz > G_IMG_HI) return -1;
+        if (ph[i].p_vaddr < G_IMG_LO || ph[i].p_vaddr > G_IMG_HI || ph[i].p_memsz > G_IMG_HI - ph[i].p_vaddr ||
+            ph[i].p_filesz > ph[i].p_memsz)
+            return -1;
         memcpy(m + ph[i].p_vaddr, (const void *)(uintptr_t)ph[i].p_vaddr, ph[i].p_memsz);
     }
     return 0;
@@ -492,7 +595,13 @@ static int guest_open(Guest *g) {
         guest_close(g);
         return -1;
     }
-    size_t ulen = (size_t)(__stop_guest_user - __start_guest_user);
+    if ((uintptr_t)__stop_guest_user <= (uintptr_t)__start_guest_user ||
+        (size_t)((uintptr_t)__stop_guest_user - (uintptr_t)__start_guest_user) > (UINT64_C(1) << 21)) {
+        kvm_skip_reason = "guest_user section empty or exceeds 2 MiB user code window";
+        guest_close(g);
+        return -1;
+    }
+    size_t ulen = (size_t)((uintptr_t)__stop_guest_user - (uintptr_t)__start_guest_user);
     memcpy(g->mem + G_USER, __start_guest_user, ulen);
     memcpy(g->mem + G_AOS, aos.bytes, aos.size);
     if (aosb.bytes) memcpy(g->mem + G_AOSB, aosb.bytes, aosb.size);
@@ -505,11 +614,21 @@ static int guest_open(Guest *g) {
     g->run = mmap(NULL, g->run_size, PROT_READ | PROT_WRITE, MAP_SHARED, g->vcpu, 0);
     if (g->run == MAP_FAILED) die("mmap kvm_run");
     struct kvm_cpuid2 *cpuid = get_supported_cpuid(g->kvm);
-    if (ioctl(g->vcpu, KVM_SET_CPUID2, cpuid)) die("KVM_SET_CPUID2");
+    int has_nx = 0;
     uint64_t xcr0 = 3; /* x87 | SSE, plus every XSAVE state the host CPU offers (the compiler may emit AVX) */
-    for (uint32_t i = 0; i < cpuid->nent; ++i)
+    for (uint32_t i = 0; i < cpuid->nent; ++i) {
+        if (cpuid->entries[i].function == 0x80000001u && (cpuid->entries[i].edx & (1u << 20))) has_nx = 1;
         if (cpuid->entries[i].function == 0xd && cpuid->entries[i].index == 0)
             xcr0 |= cpuid->entries[i].eax & 0xe7;
+    }
+    if (!has_nx) {
+        free(cpuid);
+        kvm_skip_reason = "KVM guest CPUID lacks NX (0x80000001 EDX bit 20)";
+        guest_close(g);
+        return -1;
+    }
+    /* KVM_SET_CPUID2 must precede KVM_SET_SREGS so the vCPU advertises NX before setting EFER.NXE. */
+    if (ioctl(g->vcpu, KVM_SET_CPUID2, cpuid)) die("KVM_SET_CPUID2");
     free(cpuid);
     struct kvm_sregs sr;
     if (ioctl(g->vcpu, KVM_GET_SREGS, &sr)) die("KVM_GET_SREGS");
@@ -529,8 +648,8 @@ static int guest_open(Guest *g) {
     sr.idt.limit = 32 * 16 - 1;
     sr.cr3 = G_PML4;
     sr.cr4 = (1u << 5) | (1u << 9) | (1u << 10) | (1u << 18); /* PAE, OSFXSR, OSXMMEXCPT, OSXSAVE */
-    sr.cr0 = 0x80050033;                        /* PG, AM, WP, NE, ET, MP, PE */
-    sr.efer = (1u << 0) | (1u << 8) | (1u << 10); /* SCE, LME, LMA */
+    sr.cr0 = 0x80050033;                                      /* PG, AM, WP, NE, ET, MP, PE */
+    sr.efer = (1u << 0) | (1u << 8) | (1u << 10) | (1u << 11); /* SCE, LME, LMA, NXE */
     if (ioctl(g->vcpu, KVM_SET_SREGS, &sr)) die("KVM_SET_SREGS");
     struct kvm_xcrs xcrs;
     memset(&xcrs, 0, sizeof xcrs);
@@ -562,15 +681,31 @@ static void arm_fns(int arm, int guest, uint64_t fns[KNOPS]) {
                                    : (uint64_t)(uintptr_t)handlers_ipa[op];
 }
 
-/* Trap probes corrupt one kernel object so the next syscall must hit an S1 check:
+/* Trap probes corrupt one kernel object or syscall descriptor so the next call must hit an S1 check:
  * P_SLICE shrinks the page-table slice to 8 bytes (pte_map then reads past it),
- * P_U32 sets the IPC ring tail to 2^32-1 (the u32 store of tail+1 is out of range). */
+ * P_U32 invokes ipc_ring_push with src = 2^32 (out-of-range u32 store into IpcDesc.src-dom; for legacy
+ * baseline images without exported leaves, falls back to tail = 2^32 - 1 on sys_ipc_send). */
 enum { P_NONE, P_SLICE, P_U32 };
-static void prepare(int probe, uint8_t *st, KDesc *tab, uint64_t st_addr, const uint64_t fns[KNOPS]) {
+static void prepare(int probe, int arm, int guest, uint8_t *st, KDesc *tab, uint64_t st_addr,
+                    const uint64_t fns[KNOPS]) {
     state_init(st);
     build_table(tab, fns, st_addr);
     if (probe == P_SLICE) tab[4].l1 = 8;
-    if (probe == P_U32) memset(st + ST_RING, 0xff, 8);
+    if (probe == P_U32) {
+        int impl = arms[arm].impl;
+        if (impl == I_AOSB && !aosb.has_leaves) {
+            memset(st + ST_RING, 0xff, 8);
+        } else {
+            tab[5].fn = impl == I_AOS    ? (guest ? G_AOS : (uint64_t)(uintptr_t)aos.bytes) + aos.leaf_off[LF_IPC_PUSH]
+                        : impl == I_AOSB ? (guest ? G_AOSB : (uint64_t)(uintptr_t)aosb.bytes) + aosb.leaf_off[LF_IPC_PUSH]
+                        : impl == I_C    ? (uint64_t)(uintptr_t)ipc_ring_push_inl
+                                         : (uint64_t)(uintptr_t)ipc_ring_push_ipa;
+            tab[5].p1 = 0;
+            tab[5].l1 = UINT64_C(1) << 32; /* out-of-range u32 src argument */
+            tab[5].p2 = 2;
+            tab[5].l2 = 4096;
+        }
+    }
 }
 
 enum { XK_OK, XK_ALIEN_TRAP, XK_UD, XK_OTHER };
@@ -580,7 +715,7 @@ typedef struct { int kind; Result r; } Exit;
 static Exit guest_exec(Guest *g, int arm, int kind, int64_t n, int probe) {
     uint64_t fns[KNOPS];
     arm_fns(arm, 1, fns);
-    prepare(probe, g->mem + G_STATE, (KDesc *)(g->mem + G_KTABLE), G_STATE, fns);
+    prepare(probe, arm, 1, g->mem + G_STATE, (KDesc *)(g->mem + G_KTABLE), G_STATE, fns);
     memset(g->mem + G_EXC, 0xff, 24);
     int floor = arms[arm].impl == I_FLOOR;
     if (set_msr(g, 0xc0000082, (uint64_t)(uintptr_t)(floor ? kvm_raw_entry : kvm_syscall_entry))) die("LSTAR");
@@ -589,7 +724,10 @@ static Exit guest_exec(Guest *g, int arm, int kind, int64_t n, int probe) {
     r.rip = (uint64_t)(uintptr_t)kvm_kstart;
     r.rflags = 2;
     r.rsi = (uint64_t)n;
-    r.rdx = G_USER + (uint64_t)(kind_user[kind] - __start_guest_user);
+    const char *ucode = (probe == P_U32 && (arms[arm].impl != I_AOSB || aosb.has_leaves))
+                            ? ku_probe_u32
+                            : kind_user[kind];
+    r.rdx = G_USER + (uint64_t)(ucode - __start_guest_user);
     if (ioctl(g->vcpu, KVM_SET_REGS, &r)) die("KVM_SET_REGS");
     int64_t t0 = now_ns();
     int rc;
@@ -628,7 +766,7 @@ static KDesc host_table[KNOPS];
 static Result direct_run(int arm, int kind, int64_t n) {
     uint64_t fns[KNOPS];
     arm_fns(arm, 0, fns);
-    prepare(P_NONE, host_state, host_table, (uint64_t)(uintptr_t)host_state, fns);
+    prepare(P_NONE, arm, 0, host_state, host_table, (uint64_t)(uintptr_t)host_state, fns);
     int64_t t0 = now_ns();
     uint64_t c0 = rdtsc_begin();
     uint64_t sum = run_direct(host_table, kind, n);
@@ -644,7 +782,7 @@ static uint64_t fuzz_arm(int arm, int64_t steps) {
                                    (int64_t)UINT32_MAX, (int64_t)1 << 32, INT64_MAX, INT64_MIN};
     uint64_t fns[KNOPS], x = UINT64_C(0x9e3779b97f4a7c15), h = 0;
     arm_fns(arm, 0, fns);
-    prepare(P_NONE, host_state, host_table, (uint64_t)(uintptr_t)host_state, fns);
+    prepare(P_NONE, arm, 0, host_state, host_table, (uint64_t)(uintptr_t)host_state, fns);
     for (int64_t i = 0; i < steps; ++i) {
         int64_t v[3];
         for (int j = 0; j < 3; ++j) {
@@ -672,8 +810,11 @@ static int direct_probe(int arm, int kind, int probe) {
     if (pid == 0) {
         uint64_t fns[KNOPS];
         arm_fns(arm, 0, fns);
-        prepare(probe, host_state, host_table, (uint64_t)(uintptr_t)host_state, fns);
-        run_direct(host_table, kind, 1);
+        prepare(probe, arm, 0, host_state, host_table, (uint64_t)(uintptr_t)host_state, fns);
+        if (probe == P_U32 && (arms[arm].impl != I_AOSB || aosb.has_leaves))
+            kcall(host_table, 5, (int64_t)(uintptr_t)(host_state + ST_RING), LEN_RING);
+        else
+            run_direct(host_table, kind, 1);
         _exit(0);
     }
     int status;
@@ -831,7 +972,7 @@ static uint64_t calibrate_tsc_khz(void) {
     while (now_ns() - t0 < 50000000) {}
     uint64_t c1 = rdtsc_end();
     int64_t t1 = now_ns();
-    return (c1 - c0) * 1000000 / (uint64_t)(t1 - t0);
+    return (uint64_t)((__uint128_t)(c1 - c0) * 1000000 / (uint64_t)(t1 - t0));
 }
 
 static void print_meta(int cpu, uint64_t khz, int kvm_ok) {
@@ -899,6 +1040,152 @@ static int trap_probes(Guest *g, int kvm_ok) {
     return 0;
 }
 
+typedef int64_t (*lf_obj_epoch_fn)(const uint8_t *, int64_t, int64_t);
+typedef int64_t (*lf_obj_init_fn)(uint8_t *, int64_t, int64_t, uint64_t, uint64_t);
+typedef int64_t (*lf_obj_revoke_fn)(uint8_t *, int64_t, int64_t);
+typedef int64_t (*lf_cap_check_fn)(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, uint64_t);
+typedef int64_t (*lf_cap_mint_fn)(uint8_t *, int64_t, const uint8_t *, int64_t, uint64_t, uint64_t);
+typedef int64_t (*lf_cap_revoke_fn)(uint8_t *, int64_t, int64_t);
+typedef int64_t (*lf_ipc_push_fn)(uint8_t *, int64_t, int64_t, uint64_t, uint64_t, uint64_t);
+typedef int64_t (*lf_ipc_pop_fn)(uint8_t *, int64_t);
+typedef int64_t (*lf_alloc_fn)(uint8_t *, int64_t);
+typedef int64_t (*lf_free_fn)(uint8_t *, int64_t, int64_t);
+
+/* Direct-leaf hardening check: verifies wraparound, non-positive epoch, monotonic obj_init non-resurrection,
+ * 32-bit IPC ring counter wraparound, full/corrupted rings, and short lengths identically across C and Alien-S. */
+static int verify_leaf_suite(const char *tag, lf_obj_epoch_fn fn_ep, lf_obj_init_fn fn_init,
+                             lf_obj_revoke_fn fn_obj_rev, lf_cap_check_fn fn_chk, lf_cap_mint_fn fn_mint,
+                             lf_cap_revoke_fn fn_rev, lf_ipc_push_fn fn_push, lf_ipc_pop_fn fn_pop,
+                             lf_alloc_fn fn_alloc, lf_free_fn fn_free) {
+    uint8_t objs[80], caps[128], ring[128], bm[16];
+    memset(objs, 0, sizeof objs);
+    memset(caps, 0, sizeof caps);
+    memset(ring, 0, sizeof ring);
+    memset(bm, 0, sizeof bm);
+    /* Monotonic obj_init: fresh slot 0 -> epoch 1, re-init -> epoch 2 invalidating old cap. */
+    if (fn_init(objs, sizeof objs, 0, 10, 1) != 0 || fn_ep(objs, sizeof objs, 0) != 1) goto fail;
+    if (fn_mint(caps, sizeof caps, objs, sizeof objs, 0, 3) != 0) goto fail;
+    if (fn_mint(caps, sizeof caps, objs, sizeof objs, (UINT64_C(1) << 32) | 1, 3) != -1) goto fail;
+    if (fn_chk(caps, sizeof caps, objs, sizeof objs, 0, 3) != 1) goto fail;
+    if (fn_init(objs, sizeof objs, 0, 11, 1) != 0 || fn_ep(objs, sizeof objs, 0) != 2) goto fail;
+    if (fn_chk(caps, sizeof caps, objs, sizeof objs, 0, 1) != 0) goto fail;
+    if (fn_mint(caps, sizeof caps, objs, sizeof objs, 0, 3) != 0 ||
+        fn_chk(caps, sizeof caps, objs, sizeof objs, 0, 3) != 1)
+        goto fail;
+    /* Retired object (epoch == -1) and saturated object (INT64_MAX) must never resurrect via obj_init. */
+    if (fn_obj_rev(objs, sizeof objs, 3) != -2 || fn_ep(objs, sizeof objs, 3) != -1) goto fail;
+    if (fn_init(objs, sizeof objs, 3, 20, 1) != -2 || fn_ep(objs, sizeof objs, 3) != -1) goto fail;
+    uint64_t max_ep = (uint64_t)INT64_MAX;
+    memcpy(objs + 64, &max_ep, 8);
+    if (fn_init(objs, sizeof objs, 4, 21, 1) != -2 || fn_ep(objs, sizeof objs, 4) != -1) goto fail;
+    /* Slot/object byte-offset wraparound boundaries must reject without reading or mutating slot 0. */
+    static const int64_t bad_idx[] = {-1, INT64_MIN, INT64_MAX, INT64_C(1) << 58, INT64_C(1) << 59,
+                                      INT64_C(1) << 60, INT64_C(1) << 61};
+    for (size_t i = 0; i < sizeof bad_idx / sizeof bad_idx[0]; ++i) {
+        if (fn_ep(objs, sizeof objs, bad_idx[i]) != -1) goto fail;
+        if (fn_init(objs, sizeof objs, bad_idx[i], 1, 1) != -1) goto fail;
+        if (fn_obj_rev(objs, sizeof objs, bad_idx[i]) != -1) goto fail;
+        if (fn_chk(caps, sizeof caps, objs, sizeof objs, bad_idx[i], 1) != 0) goto fail;
+        if (fn_rev(caps, sizeof caps, bad_idx[i]) != -1) goto fail;
+        if (fn_free(bm, sizeof bm, bad_idx[i]) != -1) goto fail;
+    }
+    if (fn_ep(objs, -1, 0) != -1 || fn_ep(objs, 15, 0) != -1) goto fail;
+    if (fn_chk(caps, -1, objs, sizeof objs, 0, 1) != 0 || fn_rev(caps, 31, 0) != -1) goto fail;
+    if (fn_chk(caps, sizeof caps, objs, sizeof objs, 0, 3) != 1) goto fail;
+    /* Forged CapSlot with OOB object id and epoch=-1 must never match obj_get_epoch's -1 sentinel. */
+    uint64_t bad_oid = 999, neg_ep = UINT64_MAX;
+    uint32_t rights = 3;
+    uint16_t flags = 1;
+    memcpy(caps + 32, &bad_oid, 8);
+    memcpy(caps + 40, &neg_ep, 8);
+    memcpy(caps + 48, &rights, 4);
+    memcpy(caps + 58, &flags, 2);
+    if (fn_chk(caps, sizeof caps, objs, sizeof objs, 1, 1) != 0) goto fail;
+    /* Uninitialized (epoch=0) and INT64_MIN-epoch objects must fail both cap_mint and cap_check. */
+    uint64_t z_oid = 1, z_ep = 0, min_oid = 2, min_ep = (uint64_t)INT64_MIN;
+    memcpy(objs + 32, &min_ep, 8);
+    if (fn_mint(caps, sizeof caps, objs, sizeof objs, (min_oid << 32) | 2, 3) != -1) goto fail;
+    memcpy(caps + 64, &z_oid, 8);
+    memcpy(caps + 72, &z_ep, 8);
+    memcpy(caps + 80, &rights, 4);
+    memcpy(caps + 90, &flags, 2);
+    memcpy(caps + 96, &min_oid, 8);
+    memcpy(caps + 104, &min_ep, 8);
+    memcpy(caps + 112, &rights, 4);
+    memcpy(caps + 122, &flags, 2);
+    if (fn_chk(caps, sizeof caps, objs, sizeof objs, 2, 1) != 0 ||
+        fn_chk(caps, sizeof caps, objs, sizeof objs, 3, 1) != 0)
+        goto fail;
+    /* 32-bit IPC ring counter wraparound (head=0xffffffff -> tail wraps 0 -> 1, head wraps 0 -> 1). */
+    uint32_t h = UINT32_MAX, t = UINT32_MAX, mask = 3, h2 = 0, t2 = 0;
+    memcpy(ring, &h, 4);
+    memcpy(ring + 4, &t, 4);
+    memcpy(ring + 8, &mask, 4);
+    if (fn_push(ring, sizeof ring, 501, 1, 2, 64) != 0) goto fail;
+    memcpy(&t2, ring + 4, 4);
+    if (t2 != 0) goto fail;
+    if (fn_push(ring, sizeof ring, 502, 1, 2, 64) != 0) goto fail;
+    if (fn_pop(ring, sizeof ring) != 501) goto fail;
+    memcpy(&h2, ring, 4);
+    if (h2 != 0) goto fail;
+    if (fn_pop(ring, sizeof ring) != 502 || fn_pop(ring, sizeof ring) != -1) goto fail;
+    /* Full ring (used == mask + 1): push rejects with -2, pop drains. */
+    h = 0, t = 4;
+    memcpy(ring, &h, 4);
+    memcpy(ring + 4, &t, 4);
+    if (fn_push(ring, sizeof ring, 503, 1, 2, 64) != -2 || fn_pop(ring, sizeof ring) < 0) goto fail;
+    /* Corrupted IPC rings (head > tail and tail - head > mask + 1) must fail closed without mutation. */
+    h = 5, t = 2;
+    memcpy(ring, &h, 4);
+    memcpy(ring + 4, &t, 4);
+    if (fn_push(ring, sizeof ring, 42, 1, 2, 64) != -2 || fn_pop(ring, sizeof ring) != -1) goto fail;
+    memcpy(&h2, ring, 4);
+    memcpy(&t2, ring + 4, 4);
+    if (h2 != 5 || t2 != 2) goto fail;
+    h = 0, t = 8;
+    memcpy(ring, &h, 4);
+    memcpy(ring + 4, &t, 4);
+    if (fn_push(ring, sizeof ring, 43, 1, 2, 64) != -2 || fn_pop(ring, sizeof ring) != -1) goto fail;
+    memcpy(&h2, ring, 4);
+    memcpy(&t2, ring + 4, 4);
+    if (h2 != 0 || t2 != 8) goto fail;
+    /* Short and negative lengths on phys_alloc_frame must return -1 without trapping or UB. */
+    if (fn_alloc(bm, 0) != -1 || fn_alloc(bm, 7) != -1 || fn_alloc(bm, -1) != -1 ||
+        fn_alloc(bm, INT64_MIN) != -1)
+        goto fail;
+    return 0;
+fail:
+    fprintf(stderr, "kvm_os_bench: direct-leaf hardening check failed for %s\n", tag);
+    return -1;
+}
+
+static int leaf_security_checks(void) {
+    if (verify_leaf_suite("c_inl", obj_get_epoch_inl, obj_init_inl, obj_revoke_all_inl, cap_check_inl,
+                          cap_mint_inl, cap_revoke_slot_inl, ipc_ring_push_inl, ipc_ring_pop_inl,
+                          phys_alloc_frame_inl, phys_free_frame_inl) ||
+        verify_leaf_suite("c_ipa", obj_get_epoch_ipa, obj_init_ipa, obj_revoke_all_ipa, cap_check_ipa,
+                          cap_mint_ipa, cap_revoke_slot_ipa, ipc_ring_push_ipa, ipc_ring_pop_ipa,
+                          phys_alloc_frame_ipa, phys_free_frame_ipa))
+        return -1;
+    if (!aos.has_leaves) {
+        fprintf(stderr, "kvm_os_bench: offsets file lacks direct leaf symbols for security checks\n");
+        return -1;
+    }
+    if (verify_leaf_suite("aos", (lf_obj_epoch_fn)(aos.bytes + aos.leaf_off[LF_OBJ_EPOCH]),
+                          (lf_obj_init_fn)(aos.bytes + aos.leaf_off[LF_OBJ_INIT]),
+                          (lf_obj_revoke_fn)(aos.bytes + aos.leaf_off[LF_OBJ_REVOKE]),
+                          (lf_cap_check_fn)(aos.bytes + aos.leaf_off[LF_CAP_CHECK]),
+                          (lf_cap_mint_fn)(aos.bytes + aos.leaf_off[LF_CAP_MINT]),
+                          (lf_cap_revoke_fn)(aos.bytes + aos.leaf_off[LF_CAP_REVOKE]),
+                          (lf_ipc_push_fn)(aos.bytes + aos.leaf_off[LF_IPC_PUSH]),
+                          (lf_ipc_pop_fn)(aos.bytes + aos.leaf_off[LF_IPC_POP]),
+                          (lf_alloc_fn)(aos.bytes + aos.leaf_off[LF_ALLOC]),
+                          (lf_free_fn)(aos.bytes + aos.leaf_off[LF_FREE])))
+        return -1;
+    printf("META leaf_security_checks pass\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int no_kvm = argc > 1 && !strcmp(argv[argc - 1], "--no-kvm");
     int npos = argc - 1 - no_kvm;
@@ -927,6 +1214,7 @@ int main(int argc, char **argv) {
     print_meta(cpu, khz, kvm_ok);
     if (!kvm_ok) printf("SKIP %s\n", kvm_skip_reason ? kvm_skip_reason : "/dev/kvm unavailable");
     if (trap_probes(&g, kvm_ok)) return 1;
+    if (leaf_security_checks()) return 1;
     uint64_t fz = fuzz_arm(6, 200000); /* c_direct is the oracle */
     for (int a = 0; a < A_COUNT; ++a)
         if (!arms[a].kvm && arm_enabled(a, K_NULL, kvm_ok) && fuzz_arm(a, 200000) != fz) {

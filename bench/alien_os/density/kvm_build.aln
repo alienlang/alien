@@ -18,8 +18,9 @@
     "-fno-asynchronous-unwind-tables" "-fno-jump-tables" "-fcf-protection=none" "-mno-red-zone"
     "-mgeneral-regs-only" "-Wall" "-Wextra" "-Werror"))
 
-;; Reuse S1 and the existing privileged AIR verification pipeline before guest text generation.
-(def- emitter ((work str) (compiler str) (src str)) -> nil (!fs-ro !fs !exec)
+;; Reuse S1 and the existing privileged AIR verification pipeline, then enforce `--strict-unpriv` MIR verification
+;; on all 9 emitted K4 leaves (x86-64 and AArch64) before guest text generation.
+(def- emitter ((work str) (compiler str) (verifier str) (src str)) -> nil (!fs-ro !fs !exec)
   (let ((combined (bytes-concat
                     (list (read-file "src/xa_compiler_all.aln") "\n"
                           (read-file "tests/alien_s_os_selftest.aln") "\n"
@@ -30,6 +31,8 @@
     (run work (list compiler "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" "kvm_emit.aln" "--out-elf" "kvm_emit") nil)
     (if (not (equal (run work (list (cat work "/kvm_emit") "--call" "xa-k4-emit-leaves" "--args" "()") nil) "\"ok\""))
       (error "verified Typed Alien-S leaf emission did not return success"))
+    (run work (list verifier "--strict-unpriv" "--air-file" "kvm_leaves_x64.mir") nil)
+    (run work (list verifier "--strict-unpriv" "--air-file" "kvm_leaves_a64.mir") nil)
     nil))
 
 ;; Link a freestanding guest with the generated leaves and no unresolved/orphan sections.
@@ -58,14 +61,15 @@
                   "kvm_embedded_guest.S" "-o" "kvm-density") nil)
   nil)
 
-;; Honor missing prerequisite skips, but fail on compiler or linker errors with present tools.
+;; Honor missing prerequisite skips, but fail on compiler, verifier, or linker errors with present tools.
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
   (let* ((args (cdr (sys-argv))) (work (if args (car args) ""))
          (gcc (sh/which "gcc")) (ld (sh/which "ld")) (objcopy (sh/which "objcopy"))
          (compiler (sh/realpath-existing "./build/alien-compiler"))
+         (verifier (sh/realpath-existing "./build/alien-ir-verify"))
          (src (sh/realpath-existing "bench/alien_os/density")))
     (cond ((not (and (fx= (length args) 1) (s/starts-with work "/") (not (equal work "/")) (sh/dir-p work)))
            (print-err "usage from repo root: kvm_build.aln ABS_SCRATCH_WORKDIR") 2)
-          ((not (and gcc ld objcopy src compiler (sh/exec-p compiler)))
-           (print-err "[SKIP] KVM build: gcc, ld, objcopy or prebuilt alien-compiler not found") 2)
-          (t (emitter work compiler src) (guest work src gcc ld objcopy) (host work src gcc) 0))))
+          ((not (and gcc ld objcopy src compiler (sh/exec-p compiler) verifier (sh/exec-p verifier)))
+           (print-err "[SKIP] KVM build: gcc, ld, objcopy, alien-compiler or alien-ir-verify not found") 2)
+          (t (emitter work compiler verifier src) (guest work src gcc ld objcopy) (host work src gcc) 0))))
