@@ -8,22 +8,15 @@
 ;;;   - bench/ml/results.json
 ;;;   - bench/db/results.json
 ;;;   - bench/web/results.json
+;;;   - bench/web/techempower/results.json
+;;;   - bench/web/mvc/results.json
 ;;;   - bench/dw/results.json
 ;;;   - bench/ml/results_a100_infer.json
+;;;   - bench/alien_os/{results,kvm_md_results,density_results}.json
 ;;;
-;;; Generates 12 self-contained publication-grade SVG charts under docs/assets/:
-;;;   - docs/assets/bench-compile-time.svg
-;;;   - docs/assets/bench-steady-state.svg
-;;;   - docs/assets/bench-concurrency.svg
-;;;   - docs/assets/bench-ml.svg
-;;;   - docs/assets/bench-ml-inference.svg
-;;;   - docs/assets/bench-ml-a100.svg
-;;;   - docs/assets/bench-db.svg
-;;;   - docs/assets/bench-web.svg
-;;;   - docs/assets/bench-dw.svg
-;;;   - docs/assets/bench-verification.svg
-;;;   - docs/assets/bench-tokens.svg
-;;;   - docs/assets/bench-code-and-binary.svg
+;;; Generates 126 self-contained publication-grade SVG charts (12 combined under
+;;; docs/assets/bench-*.svg + 114 responsive Light/Dark per-panel SVGs under
+;;; docs/assets/bench/) and updates 4 Markdown files (130 managed outputs total):
 ;;;
 ;;; Updates delimited BENCH:* marker blocks in README.md, docs/benchmarks.md,
 ;;; docs/concurrency-guide.md, and docs/ML-GUIDE.md. Validates every generated SVG as
@@ -456,7 +449,7 @@
         r
         (load-optional-inputs (cdr specs) (put acc (at sp 0) (cdr r)))))))
 
-;; Generates all 12 SVG charts and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
+;; Generates all 126 SVG charts (12 combined + 114 responsive Light/Dark) and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
 (def- generate-all-artifacts (assets-dir results opt-maps)
   (let* ((verif (get opt-maps "verif"))
          (conc (get opt-maps "conc"))
