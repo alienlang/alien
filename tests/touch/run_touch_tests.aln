@@ -600,6 +600,7 @@
       "tests/touch/test_touch_mvc_sync.aln"
       "tests/touch/test_touch_offline_sync.aln"
       "tests/touch/test_touch_bench_charts.aln"
+      "tests/touch/test_aot_wasm32.aln"
       "tests/touch/ui_v1_native_fixture.aln"
       "lib/touch/gen_proto_ids.aln"
       "tests/touch/r15_textfield.aln"
@@ -973,8 +974,9 @@
 (def- mvc-sync-and-charts-suite ((r48 str)) -> i64 (!io !fs-ro !exec)
   (let* ((a (alien-regress-checked r48 "AlienMVC mobile sync (touch.mvc)" "test_touch_mvc_sync" "io,fs,fs-ro,actors,try" "42"))
          (b (alien-regress-checked r48 "AlienTouch offline sync (touch.offline_sync)" "test_touch_offline_sync" "fs-ro,io,try" "0"))
-         (c (alien-regress-checked r48 "AlienTouch benchmark chart renderer" "test_touch_bench_charts" "fs,fs-ro,io,exec,actors,try" "0")))
-    (+ a (+ b c))))
+         (c (alien-regress-checked r48 "AlienTouch benchmark chart renderer" "test_touch_bench_charts" "fs,fs-ro,io,exec,actors,try" "0"))
+         (d (alien-regress-checked r48 "AlienTouch Direct Wasm32 AOT emitter/stubs" "test_aot_wasm32" "io" "0")))
+    (+ a (+ b (+ c d)))))
 
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)

@@ -307,7 +307,8 @@
              (o (run-alienpic-universal env dir n1))
              (p (run-suite env "mvc_w6_storage_pure_test.aln" "-O2" o))
              (q (run-suite env "mvc_w6_storage_pure_test.aln" "-O1" p))
-             (r (run-suite env "mvc_w6_mail_pure_test.aln" "-O2" q))
+             (q1 (run-suite-flags env "mvc_warehouse_os_test.aln" "-O2" (list "-O2") q))
+             (r (run-suite env "mvc_w6_mail_pure_test.aln" "-O2" q1))
              (s (run-suite env "mvc_w6_mail_pure_test.aln" "-O1" r))
              (u (run-acr env dir "mvc_w6_storage_mail_acr_test" "-O2" s))
              (u1 (run-acr env dir "fuzz_wave6_adversarial_test" "-O2" u))
@@ -329,7 +330,7 @@
              (w10 (run-acr env dir "mvc_w75_range_head_test" "-O2" w9))
              (w11 (run-acr env dir "mvc_w75_range_head_test" "-O1" w10))
              (failed (run-cli env w11))
-             (total (fx+ (fx+ 54 (if (null qemu) 0 1)) (fx+ (len neg) (len wasm)))))
+             (total (fx+ (fx+ 55 (if (null qemu) 0 1)) (fx+ (len neg) (len wasm)))))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
         (if (fx= failed 0) 0 1)))))
 
