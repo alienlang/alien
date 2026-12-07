@@ -412,6 +412,23 @@
   (def- extract-seg-dict ((seg pqb/Seg) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
     (if (fx>= i n) acc (extract-seg-dict seg (fx+ i 1) n (pvec-push acc (pqb/seg-value seg i)))))
 
+  ;; Materialize Parquet BYTE_ARRAY slice [base..base+n) as a pvec of strings ("" at null rows).
+  (def- pq-strs-pvec ((col pq/Column) (base i64) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
+    (if (fx>= i n)
+      acc
+      (let ((k (fx+ base i)))
+        (pq-strs-pvec col base (fx+ i 1) n (pvec-push acc (if (pq/column-valid? col k) (pq/column-bytes col k) ""))))))
+
+  ;; ChunkStrDict for a DwStrDict slice whose values did not decode as one dictionary (a footer whose encoding_stats
+  ;; claim dictionary-only pages can still carry PLAIN pages): build a bijective dictionary so the column never holds
+  ;; a ChunkStrView that the DwStrDict executors would misread. The dictionary is never empty (all-NULL slices).
+  (def- pq-built-strdict ((col pq/Column) (off i64) (n i64) (bm (? i64-vec))) -> c/DwColChunk
+    (let ((ch (c/dw-col-make-str-dict (pq-strs-pvec col off 0 n (pvec-empty)) bm)))
+      (match ch
+        ((c/ChunkStrDict codes dict v)
+         (if (fx= (pvec-len dict) 0) (c/ChunkStrDict codes (pvec-push (pvec-empty) "") v) ch))
+        (_ ch))))
+
   ;; Convert one decoded Parquet Column slice [off..off+n) into an AlienDW DwColChunk (checking column-count!).
   (def- pq-col-slice->dw-chunk ((ty s/DwType) (col pq/Column) (off i64) (n i64)) -> (res/Result c/DwColChunk s/DwErr)
     (if (or (fx< off 0) (fx< n 0) (fx> (fx+ off n) (pq/column-count col)))
@@ -445,10 +462,8 @@
                        (dict (extract-seg-dict seg 0 (pqb/seg-count seg) (pvec-empty)))
                        (codes (copy-dict-codes ix off 0 n (i32-vec-make n 0))))
                   (res/Ok (c/ChunkStrDict codes dict bm)))
-                (let ((t3 (pq-fill-strs col off 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) t nil)))
-                  (res/Ok (c/ChunkStrView (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) bm)))))
-             (_ (let ((t3 (pq-fill-strs col off 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) t nil)))
-                  (res/Ok (c/ChunkStrView (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) bm))))))
+                (res/Ok (pq-built-strdict col off n bm))))
+             (_ (res/Ok (pq-built-strdict col off n bm)))))
           (s/DwStrView
            (let ((t3 (pq-fill-strs col off 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) t nil)))
              (res/Ok (c/ChunkStrView (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) bm))))
@@ -585,9 +600,17 @@
         (let* ((st (pqm/chunk-stats ch))
                (leg (pqm/stats-legacy st))
                (mnc (pq/stats-null-count ch))
-               (nc0 (if (null mnc) -1 (if (fixnump mnc) (fx+ mnc 0) -1)))
+               (nc0
+                 (cond
+                   ((null mnc) -1)
+                   ((fixnump mnc) (fx+ mnc 0))
+                   (t -1)))
                (has-nc (and (fx>= nc0 0) (fx<= nc0 rows)))
-               (nc (if has-nc nc0 (if (fx> rows 0) 1 0)))
+               (nc
+                 (cond
+                   (has-nc nc0)
+                   ((fx> rows 0) 1)
+                   (t 0)))
                (nn (if has-nc (fx- rows nc0) rows))
                (cmin (pq/stats-min ch))
                (cmax (pq/stats-max ch))
@@ -674,13 +697,18 @@
       (let* ((rows (pq/group-rows pf rg))
              (ch (pq/chunk-of pf rg ci))
              (ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))))
-        (if (null ch) nil
+        (if (null ch)
+          nil
           (match op
             (p/AggCount
-             (let* ((mnc (pq/stats-null-count ch))
-                    (nc0 (if (null mnc) -1 (if (fixnump mnc) (fx+ mnc 0) -1))))
-               (if (or (fx< nc0 0) (fx> nc0 rows)) nil
-                 (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng (fx+ cnt (fx- rows nc0)) best))))
+              (let* ((mnc (pq/stats-null-count ch))
+                     (nc0
+                       (cond
+                         ((null mnc) -1)
+                         ((fixnump mnc) (fx+ mnc 0))
+                         (t -1))))
+                (if (or (fx< nc0 0) (fx> nc0 rows)) nil
+                  (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng (fx+ cnt (fx- rows nc0)) best))))
             (p/AggMin
              (match (pq/stats-min ch)
                ((pq/Int lo)
