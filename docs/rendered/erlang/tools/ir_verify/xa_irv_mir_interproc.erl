@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 134 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 143 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_amir_top_entry_lbl_p/1, xav_env_ext_entry_p/1, xav_env_ext_call_p/1, xav_a64_fn_lbl_ok_p/2, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_env_unbounded/0, xav_a64_env_extents/3, xav_a64_arg_masks/1, xav_a64_alloc_roots/5, xav_amir_fn_same_unit_p/1, xav_a64_env_cfgs/2, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4]).
+-export([xav_amir_top_entry_lbl_p/1, xav_env_ext_entry_p/1, xav_env_ext_call_p/1, xav_a64_fn_lbl_ok_p/2, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_env_unbounded/0, xav_a64_env_extents/3, xav_a64_arg_masks/1, xav_a64_alloc_roots/5, xav_amir_fn_same_unit_p/1, xav_a64_env_cfgs/2, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4, xav_amir_compute_ipra/3]).
 
 %% SysV GPR argument mask for a fixed arity `n` (rdi, rsi, rdx, rcx, r8, r9 in order; 6 or more means all six).
 % local
@@ -3345,6 +3345,273 @@ xav_a64_env_fix_rounds(Cfgs, Env, Fresh, K) ->
     case ((al_len(Added) > 0) andalso (K > 0)) of
         true -> xav_a64_env_fix_rounds(Cfgs, Env2, Added, al_wrap((K - 1)));
         false -> Env2
+    end.
+
+%% Scan one `mir-nhr` function's instruction list for IPRA eligibility and local written caller-saved GPR mask:
+%% returns `(values w0 deps)` with `w0 = -1` if disqualified.
+% local
+% -spec xav_amir_ipra_scan_insts(list(), integer(), integer(), any(), xai_str_int_map(), xai_str_int_map(), any(), integer(), list()) -> {integer(), list()}.
+xav_amir_ipra_scan_insts(Insts, Idx, BlkStart, Imap, L2b, MirNhr, Jtbls, W0, Deps) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> {values, W0, Deps};
+        false -> case (not al_pairp(al_car(Insts))) of
+            true -> {values, -1, nil};
+            false -> Ins = al_car(Insts),
+            Op = al_car(Ins),
+            NextBs = case ((Op =:= 0) orelse
+                (Op =:= 5) orelse
+                (Op =:= 6) orelse
+                (Op =:= 7) orelse
+                (Op =:= 8) orelse
+                (Op =:= 21) orelse
+                (Op =:= 60)) of
+                true -> al_wrap((Idx + 1));
+                false -> BlkStart
+            end,
+            {values, _Rm, _Wm, Xrm, Xwm} = xav_amir_rw_masks(Ins),
+            case ((Op =:= 53) orelse
+                (Op =:= 54) orelse
+                (Op =:= 55) orelse
+                (Op =:= 59) orelse
+                (Op =:= 70) orelse
+                (Op =:= 71) orelse
+                (Op =:= 103) orelse
+                (Op =:= 104) orelse
+                (Op =:= 105) orelse
+                (Op =:= 150) orelse
+                (Op =:= 177) orelse
+                (Op =:= 178) orelse
+                (Op =:= 180) orelse
+                (not ((Xrm bor Xwm) =:= 0))) of
+                true -> {values, -1, nil};
+                false -> case (Op =:= 60) of
+                    true -> Tlbl = case ((is_list(Jtbls) andalso Jtbls =/= []) andalso (not (Imap =:= nil orelse Imap =:= []))) of
+                        true -> xav_amir_jtbl_find_mov(Imap, BlkStart, al_wrap((Idx - 1)), xav_i1(Ins), 3);
+                        false -> nil
+                    end,
+                    case ((not (Tlbl =:= nil orelse Tlbl =:= [])) andalso
+                        al_truthy(xav_amir_jtbl_meta_local_p(Jtbls, Tlbl, L2b))) of
+                        true ->
+                            xav_amir_ipra_scan_insts(
+                                al_cdr(Insts),
+                                al_wrap((Idx + 1)),
+                                NextBs,
+                                Imap,
+                                L2b,
+                                MirNhr,
+                                Jtbls,
+                                W0,
+                                Deps
+                            );
+                        false -> {values, -1, nil}
+                    end;
+                    false -> case ((Op =:= 5) orelse (Op =:= 6) orelse (Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) of
+                        true -> Tgt = case ((Op =:= 5) orelse (Op =:= 6)) of
+                            true -> xav_i2(Ins);
+                            false -> xav_i1(Ins)
+                        end,
+                        case ((not (Op =:= 9)) andalso maps:is_key(xav_lbl_key(Tgt), L2b)) of
+                            true -> xav_amir_ipra_scan_insts(
+                                al_cdr(Insts),
+                                al_wrap((Idx + 1)),
+                                NextBs,
+                                Imap,
+                                L2b,
+                                MirNhr,
+                                Jtbls,
+                                W0,
+                                Deps
+                            );
+                            false -> case (is_list(Tgt) andalso al_truthy(xav_amir_ipra_noreturn_p(Tgt))) of
+                                true -> xav_amir_ipra_scan_insts(
+                                    al_cdr(Insts),
+                                    al_wrap((Idx + 1)),
+                                    NextBs,
+                                    Imap,
+                                    L2b,
+                                    MirNhr,
+                                    Jtbls,
+                                    W0,
+                                    Deps
+                                );
+                                false -> case (is_list(Tgt) andalso maps:is_key(Tgt, MirNhr)) of
+                                    true -> xav_amir_ipra_scan_insts(
+                                        al_cdr(Insts),
+                                        al_wrap((Idx + 1)),
+                                        NextBs,
+                                        Imap,
+                                        L2b,
+                                        MirNhr,
+                                        Jtbls,
+                                        W0,
+                                        al_cons(Tgt, Deps)
+                                    );
+                                    false -> {values, -1, nil}
+                                end
+                            end
+                        end;
+                        false -> Iw = (xav_gpr_write_superset(Ins) band 4039),
+                        xav_amir_ipra_scan_insts(
+                            al_cdr(Insts),
+                            al_wrap((Idx + 1)),
+                            NextBs,
+                            Imap,
+                            L2b,
+                            MirNhr,
+                            Jtbls,
+                            (W0 bor Iw),
+                            Deps
+                        )
+                    end
+                end
+            end
+        end
+    end.
+
+%% Collect optimistic IPRA candidates (`wmap`: fn -> local caller-saved write mask) and callee edges across `fents`.
+% local
+% -spec xav_amir_ipra_init(list(), xai_str_int_map(), map(), xai_str_int_map(), list()) -> {xai_str_int_map(), list()}.
+xav_amir_ipra_init(Fents, MirNhr, Icache, Wmap, Edges) ->
+    case (Fents =:= nil orelse Fents =:= []) of
+        true -> {values, Wmap, Edges};
+        false ->
+            Fe = al_car(Fents),
+            Flen = case (is_list(Fe) andalso Fe =/= []) of
+                true -> xav_list_len(Fe);
+                false -> -1
+            end,
+            Nm = case (Flen >= 5) of
+                true -> al_str(al_nth(0, Fe));
+                false -> nil
+            end,
+            case ((Nm =:= nil orelse Nm =:= []) orelse
+                (not maps:is_key(Nm, MirNhr)) orelse
+                (Icache =:= nil orelse Icache =:= []) orelse
+                (not maps:is_key(Nm, Icache))) of
+                true -> xav_amir_ipra_init(al_cdr(Fents), MirNhr, Icache, Wmap, Edges);
+                false ->
+                    Ix = maps:get(Nm, Icache, nil),
+                    Imap = al_nth(1, Ix),
+                    L2b = al_nth(4, Ix),
+                    Jtbls = case (Flen =:= 6) of
+                        true -> al_nth(5, Fe);
+                        false -> nil
+                    end,
+                    {values, W0, Deps} = xav_amir_ipra_scan_insts(al_nth(4, Fe), 0, 0, Imap, L2b, MirNhr, Jtbls, 0, nil),
+                    case (W0 < 0) of
+                        true -> xav_amir_ipra_init(al_cdr(Fents), MirNhr, Icache, Wmap, Edges);
+                        false ->
+                            xav_amir_ipra_init(
+                                al_cdr(Fents),
+                                MirNhr,
+                                Icache,
+                                al_put(Wmap, Nm, W0),
+                                case (Deps =:= nil orelse Deps =:= []) of
+                                    true -> Edges;
+                                    false -> al_cons(al_cons(Nm, Deps), Edges)
+                                end
+                            )
+                    end
+            end
+    end.
+
+%% True when every callee target in `ds` remains in IPRA map `wmap`.
+% local
+% -spec xav_amir_ipra_deps_ok_p(list(), xai_str_int_map()) -> boolean().
+xav_amir_ipra_deps_ok_p(Ds, Wmap) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> true;
+        false -> case (not maps:is_key(al_car(Ds), Wmap)) of
+            true -> nil;
+            false -> xav_amir_ipra_deps_ok_p(al_cdr(Ds), Wmap)
+        end
+    end.
+
+%% One GFP eligibility pruning pass over IPRA callee edges: drops any function calling a disqualified callee.
+% local
+% -spec xav_amir_ipra_prune_pass(list(), xai_str_int_map(), list(), boolean()) -> {xai_str_int_map(), list(), boolean()}.
+xav_amir_ipra_prune_pass(Edges, Wmap, Keep, Chg) ->
+    case (Edges =:= nil orelse Edges =:= []) of
+        true -> {values, Wmap, Keep, Chg};
+        false ->
+            E = al_car(Edges),
+            Nm = al_car(E),
+            case (not maps:is_key(Nm, Wmap)) of
+                true -> xav_amir_ipra_prune_pass(al_cdr(Edges), Wmap, Keep, Chg);
+                false -> case al_truthy(xav_amir_ipra_deps_ok_p(al_cdr(E), Wmap)) of
+                    true -> xav_amir_ipra_prune_pass(al_cdr(Edges), Wmap, al_cons(E, Keep), Chg);
+                    false -> xav_amir_ipra_prune_pass(al_cdr(Edges), maps:remove(Nm, Wmap), Keep, true)
+                end
+            end
+    end.
+
+%% Iterate IPRA GFP pruning until all surviving functions call only surviving IPRA functions.
+% local
+% -spec xav_amir_ipra_prune_fix(list(), xai_str_int_map()) -> {xai_str_int_map(), list()}.
+xav_amir_ipra_prune_fix(Edges, Wmap) ->
+    {values, W2, K2, Chg} = xav_amir_ipra_prune_pass(Edges, Wmap, nil, nil),
+    case al_truthy(Chg) of
+        true -> xav_amir_ipra_prune_fix(K2, W2);
+        false -> {values, W2, K2}
+    end.
+
+%% Bitwise OR of `wmap[t]` over all callee labels `ds`.
+% local
+% -spec xav_amir_ipra_union_deps(list(), xai_str_int_map(), integer()) -> integer().
+xav_amir_ipra_union_deps(Ds, Wmap, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> Acc;
+        false -> xav_amir_ipra_union_deps(al_cdr(Ds), Wmap, (Acc bor al_map_get_or(Wmap, al_car(Ds), 4039)))
+    end.
+
+%% One LFP pass propagating transitive caller-saved GPR write masks across surviving IPRA edges.
+% local
+% -spec xav_amir_ipra_lfp_pass(list(), xai_str_int_map(), boolean()) -> {xai_str_int_map(), boolean()}.
+xav_amir_ipra_lfp_pass(Edges, Wmap, Chg) ->
+    case (Edges =:= nil orelse Edges =:= []) of
+        true -> {values, Wmap, Chg};
+        false ->
+            E = al_car(Edges),
+            Nm = al_car(E),
+            Ov = al_map_get_or(Wmap, Nm, 4039),
+            Nv = xav_amir_ipra_union_deps(al_cdr(E), Wmap, Ov),
+            case (Nv =:= Ov) of
+                true -> xav_amir_ipra_lfp_pass(al_cdr(Edges), Wmap, Chg);
+                false -> xav_amir_ipra_lfp_pass(al_cdr(Edges), al_put(Wmap, Nm, Nv), true)
+            end
+    end.
+
+%% Iterate IPRA LFP write-mask propagation to convergence, failing closed to empty map if the step cap expires.
+% local
+% -spec xav_amir_ipra_lfp_fix(list(), xai_str_int_map(), integer()) -> xai_str_int_map().
+xav_amir_ipra_lfp_fix(Edges, Wmap, Steps) ->
+    case (Steps =< 0) of
+        true -> #{};
+        false ->
+            {values, W2, Chg} = xav_amir_ipra_lfp_pass(Edges, Wmap, nil),
+            case al_truthy(Chg) of
+                true -> xav_amir_ipra_lfp_fix(Edges, W2, al_wrap((Steps - 1)));
+                false -> W2
+            end
+    end.
+
+%% Independently compute per-function conservative caller-saved GPR clobber masks (`0..4039`) for closed `no-tc`
+%% integer-only `mir-nhr` functions in `fents` (rt-tbls slot 13).
+% -spec xav_amir_compute_ipra(list(), xai_str_int_map(), map()) -> xai_str_int_map().
+xav_amir_compute_ipra(Fents, MirNhr, Icache) ->
+    case ((Fents =:= nil orelse Fents =:= []) orelse (al_len(MirNhr) =:= 0)) of
+        true -> #{};
+        false ->
+            {values, W0, Edges0} = xav_amir_ipra_init(Fents, MirNhr, Icache, #{}, nil),
+            case (Edges0 =:= nil orelse Edges0 =:= []) of
+                true -> W0;
+                false ->
+                    {values, W1, Edges1} = xav_amir_ipra_prune_fix(Edges0, W0),
+                    case (Edges1 =:= nil orelse Edges1 =:= []) of
+                        true -> W1;
+                        false -> xav_amir_ipra_lfp_fix(Edges1, W1, al_wrap((2 + al_wrap((16 * al_len(W1))))))
+                    end
+            end
     end.
 
 %% Alien semantics helpers
