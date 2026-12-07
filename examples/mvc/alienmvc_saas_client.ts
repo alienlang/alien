@@ -19,6 +19,13 @@ export interface ApiClientOptions {
   fetch?: typeof fetch;
 }
 
+export interface ApiResponse<T> {
+  readonly data: T;
+  readonly status: number;
+  readonly etag?: string;
+  readonly headers: Headers;
+}
+
 export interface workspace {
   id?: number;
   slug?: string;
@@ -127,8 +134,8 @@ export class ApiClient {
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
-  private async request<T>(method: string, path: string, query: URLSearchParams,
-                           headers: Record<string, string>, body: unknown, expected: string): Promise<T> {
+  private async requestWithHeaders<T>(method: string, path: string, query: URLSearchParams,
+                                      headers: Record<string, string>, body: unknown, expected: string): Promise<ApiResponse<T>> {
     const qs = query.toString();
     const init: RequestInit = { method, headers };
     if (body !== undefined) {
@@ -136,16 +143,27 @@ export class ApiClient {
       init.body = JSON.stringify(body);
     }
     const resp = await this.fetchImpl(this.baseUrl + path + (qs.length > 0 ? "?" + qs : ""), init);
+    const etag = resp.headers.get("etag") ?? undefined;
+    if (resp.status === 304) {
+      return { data: undefined as T, status: 304, etag, headers: resp.headers };
+    }
     if (!resp.ok) {
       throw new ApiError(resp.status, await resp.text());
     }
-    if (expected === "") return undefined as T;
+    if (expected === "") return { data: undefined as T, status: resp.status, etag, headers: resp.headers };
     const media = (resp.headers.get("content-type") ?? "").split(";", 1)[0]
       .replace(/^[ \t]+|[ \t]+$/g, "").replace(/[A-Z]/g, c => c.toLowerCase());
     const json = media === "application/json" || /^[a-z0-9!#$%&'*+.^_`|~-]+\/[a-z0-9!#$%&'*+.^_`|~-]+\+json(?![\s\S])/.test(media);
     const text = await resp.text();
     if (expected === "json" ? !json : media !== expected) throw new ApiError(resp.status, text);
-    return (expected === "json" ? JSON.parse(text) : text) as T;
+    return { data: (expected === "json" ? JSON.parse(text) : text) as T, status: resp.status, etag, headers: resp.headers };
+  }
+
+  private async request<T>(method: string, path: string, query: URLSearchParams,
+                           headers: Record<string, string>, body: unknown, expected: string): Promise<T> {
+    const res = await this.requestWithHeaders<T>(method, path, query, headers, body, expected);
+    if (res.status === 304) throw new ApiError(304, "");
+    return res.data;
   }
 
   /** GET /peer: Inspect socket peer */
@@ -153,6 +171,13 @@ export class ApiClient {
     const query = new URLSearchParams();
     const headers: Record<string, string> = { accept: "application/json" };
     return this.request<PeerInfo>("GET", "/peer", query, headers, undefined, "json");
+  }
+
+  /** GET /peer: Inspect socket peer (with response status, ETag, and headers) */
+  async saasctrl_peer_with_headers(): Promise<ApiResponse<PeerInfo>> {
+    const query = new URLSearchParams();
+    const headers: Record<string, string> = { accept: "application/json" };
+    return this.requestWithHeaders<PeerInfo>("GET", "/peer", query, headers, undefined, "json");
   }
 
   /** GET /api/v1/plans: List public SaaS plans */
@@ -165,6 +190,16 @@ export class ApiClient {
     return this.request<PlanTier[]>("GET", "/api/v1/plans", query, headers, undefined, "json");
   }
 
+  /** GET /api/v1/plans: List public SaaS plans (with response status, ETag, and headers) */
+  async saasctrl_list_plans_with_headers(params: { "if-none-match"?: string }): Promise<ApiResponse<PlanTier[]>> {
+    const query = new URLSearchParams();
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (params["if-none-match"] !== undefined) {
+      headers["if-none-match"] = String(params["if-none-match"]);
+    }
+    return this.requestWithHeaders<PlanTier[]>("GET", "/api/v1/plans", query, headers, undefined, "json");
+  }
+
   /** GET /api/v1/workspaces: List tenant workspaces */
   async saasctrl_list_workspaces(): Promise<workspace[]> {
     const query = new URLSearchParams();
@@ -173,6 +208,16 @@ export class ApiClient {
       headers["authorization"] = "Bearer " + this.opts.token;
     }
     return this.request<workspace[]>("GET", "/api/v1/workspaces", query, headers, undefined, "json");
+  }
+
+  /** GET /api/v1/workspaces: List tenant workspaces (with response status, ETag, and headers) */
+  async saasctrl_list_workspaces_with_headers(): Promise<ApiResponse<workspace[]>> {
+    const query = new URLSearchParams();
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (this.opts.token !== undefined) {
+      headers["authorization"] = "Bearer " + this.opts.token;
+    }
+    return this.requestWithHeaders<workspace[]>("GET", "/api/v1/workspaces", query, headers, undefined, "json");
   }
 
   /** GET /api/v1/workspaces/summary: Cached tenant workspace summary */
@@ -185,6 +230,16 @@ export class ApiClient {
     return this.request<WorkspaceSummary>("GET", "/api/v1/workspaces/summary", query, headers, undefined, "json");
   }
 
+  /** GET /api/v1/workspaces/summary: Cached tenant workspace summary (with response status, ETag, and headers) */
+  async saasctrl_workspace_summary_with_headers(): Promise<ApiResponse<WorkspaceSummary>> {
+    const query = new URLSearchParams();
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (this.opts.token !== undefined) {
+      headers["authorization"] = "Bearer " + this.opts.token;
+    }
+    return this.requestWithHeaders<WorkspaceSummary>("GET", "/api/v1/workspaces/summary", query, headers, undefined, "json");
+  }
+
   /** GET /api/v1/docs: List tenant documents */
   async saasctrl_list_docs(): Promise<doc[]> {
     const query = new URLSearchParams();
@@ -195,6 +250,16 @@ export class ApiClient {
     return this.request<doc[]>("GET", "/api/v1/docs", query, headers, undefined, "json");
   }
 
+  /** GET /api/v1/docs: List tenant documents (with response status, ETag, and headers) */
+  async saasctrl_list_docs_with_headers(): Promise<ApiResponse<doc[]>> {
+    const query = new URLSearchParams();
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (this.opts.token !== undefined) {
+      headers["authorization"] = "Bearer " + this.opts.token;
+    }
+    return this.requestWithHeaders<doc[]>("GET", "/api/v1/docs", query, headers, undefined, "json");
+  }
+
   /** GET /api/v1/docs/{id}: Get tenant document with strong ETag */
   async saasctrl_show_doc(params: { "id": number }): Promise<doc> {
     const query = new URLSearchParams();
@@ -203,6 +268,16 @@ export class ApiClient {
       headers["authorization"] = "Bearer " + this.opts.token;
     }
     return this.request<doc>("GET", "/api/v1/docs/" + encodeURIComponent(String(params["id"])), query, headers, undefined, "json");
+  }
+
+  /** GET /api/v1/docs/{id}: Get tenant document with strong ETag (with response status, ETag, and headers) */
+  async saasctrl_show_doc_with_headers(params: { "id": number }): Promise<ApiResponse<doc>> {
+    const query = new URLSearchParams();
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (this.opts.token !== undefined) {
+      headers["authorization"] = "Bearer " + this.opts.token;
+    }
+    return this.requestWithHeaders<doc>("GET", "/api/v1/docs/" + encodeURIComponent(String(params["id"])), query, headers, undefined, "json");
   }
 
   /** PUT /api/v1/docs/{id}: Optimistically update document with If-Match */
@@ -216,5 +291,18 @@ export class ApiClient {
       headers["authorization"] = "Bearer " + this.opts.token;
     }
     return this.request<doc>("PUT", "/api/v1/docs/" + encodeURIComponent(String(params["id"])), query, headers, body, "json");
+  }
+
+  /** PUT /api/v1/docs/{id}: Optimistically update document with If-Match (with response status, ETag, and headers) */
+  async saasctrl_update_doc_with_headers(params: { "id": number; "if-match": string }, body: docUpdate): Promise<ApiResponse<doc>> {
+    const query = new URLSearchParams();
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (params["if-match"] !== undefined) {
+      headers["if-match"] = String(params["if-match"]);
+    }
+    if (this.opts.token !== undefined) {
+      headers["authorization"] = "Bearer " + this.opts.token;
+    }
+    return this.requestWithHeaders<doc>("PUT", "/api/v1/docs/" + encodeURIComponent(String(params["id"])), query, headers, body, "json");
   }
 }

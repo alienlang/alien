@@ -66,8 +66,10 @@
                 "Get tenant document with strong ETag"
                 "Returns the tenant document with a strong ETag header for optimistic PUT updates; cross-tenant IDs return 404 without ETag."
                 nil)
-              (api/make-apibinding-ex "saasctrl-update-doc" (opt-str "put") (cat doc-name "Update")
-                (oa/ShapeJsonObject doc-name) 200 "application/json" "Optimistically update document with If-Match"
-                "Requires If-Match from GET /api/v1/docs/{id}: 428 if absent, 412 if stale/mismatched, 404 if missing/cross-tenant, 200 with bumped ETag on match."
-                (list im-p)))
+              (api/apibinding-with-statuses
+                (api/make-apibinding-ex "saasctrl-update-doc" (opt-str "put") (cat doc-name "Update")
+                  (oa/ShapeJsonObject doc-name) 200 "application/json" "Optimistically update document with If-Match"
+                  "Requires If-Match from GET /api/v1/docs/{id}: 428 if absent, 412 if stale/mismatched, 404 if missing/cross-tenant, 200 with bumped ETag on match."
+                  (list im-p))
+                (list 412 428)))
         (list "saasctrl-peer" "saasctrl-list-plans") nil t (list peer-s plan-s sum-s)))))

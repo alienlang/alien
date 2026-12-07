@@ -232,19 +232,21 @@
         (t (let ((spec (hc/range-spec-parse rh))) (if (null spec) (PlanFull) (PlanRange spec)))))))
 
   ;; Last byte actually served for a satisfied range, bounded so at most cap bytes are ever read; a cap <= 0 yields
-  ;; start - 1 (an empty span), which callers treat as a failed read.
+  ;; start - 1 (an empty span), which callers treat as a failed read. Overflow-safe for all fixnum bounds.
   (def storage-range-clamp ((start i64) (end i64) (cap i64)) -> i64
     (cond ((fx<= cap 0) (fx- start 1))
-          ((fx> (fx+ (fx- end start) 1) cap) (fx- (fx+ start cap) 1))
+          ((and (fx>= end start) (fx>= (fx- end start) cap)) (fx+ start (fx- cap 1)))
           (t end)))
 
-  ;; Bound a range-spec forwarded to an origin to at most cap bytes before the length is known; nil when cap <= 0
-  ;; (nothing may be read, so the caller fails closed).
+  ;; Bound a range-spec to at most cap bytes before the length is known; nil when cap <= 0 (nothing may be read, so
+  ;; the caller fails closed). Shared across LocalFs, Memory, and S3 so suffix ranges always return the true tail.
   (def storage-range-spec-cap ((spec hc/RangeSpec) (cap i64)) -> (? hc/RangeSpec)
     (if (fx<= cap 0) nil
       (match spec
         ((hc/RangeFromTo a b) (hc/RangeFromTo a (storage-range-clamp a b cap)))
-        ((hc/RangeFrom a) (hc/RangeFromTo a (fx- (fx+ a cap) 1)))
+        ((hc/RangeFrom a)
+         (let ((step (fx- cap 1)) (fx-max 1152921504606846975))
+           (hc/RangeFromTo a (if (fx>= (fx- fx-max a) step) (fx+ a step) fx-max))))
         ((hc/RangeSuffix k) (hc/RangeSuffix (if (fx> k cap) cap k))))))
 
   ;; Create empty quota state; a negative capacity cannot permit writes.

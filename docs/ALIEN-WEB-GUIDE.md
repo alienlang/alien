@@ -768,7 +768,9 @@ The gate checks the file, runs Lean with warnings treated as errors, and audits 
 
 The Wave 6 production-battery models (SSRF classifier, webhook dual-key replay, telemetry cardinality, mail header CRLF safety, upload key containment, drain termination and the unified nonce allocator; see [the Wave 6 design](ALIEN-WEB-WAVE6-DESIGN.md)) live in [`bench/verify/web/AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean) (**194** public theorems) and run with `make verify-wave6`, which is part of `make verify`.
 
-The Wave 7 production-battery models (BREACH-safe compression and conditional responses, GCRA rate limiting, bounded S3-FIFO/TTL cache eviction, and OpenAPI secret exclusion; see [the Wave 7 design](ALIEN-WEB-WAVE7-DESIGN.md)) live in [`bench/verify/web/AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean) (**235** public / **381** total theorems) and run with `make verify-wave7`, bringing `bench/verify/web/` to **582 public / 738 total** theorems (`0 sorry`).
+The Wave 7 production-battery models (BREACH-safe compression and conditional responses, GCRA rate limiting, bounded S3-FIFO/TTL cache eviction, and OpenAPI secret exclusion; see [the Wave 7 design](ALIEN-WEB-WAVE7-DESIGN.md)) live in [`bench/verify/web/AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean) (**235** public / **381** total theorems) and run with `make verify-wave7`.
+
+The Wave 7.5 transport and storage range models (RFC 9110 §8.6 `HEAD` framing across H1/H2/H3, RFC 9110 §14 single byte-range / `If-Range` / bounded pread slicing across LocalFs/Memory/S3, and RFC 8297 `103 Early Hints` injection freedom and protocol suppression) live in [`bench/verify/web/AlienWebWave75Safety.lean`](../bench/verify/web/AlienWebWave75Safety.lean) (**49** public / **50** total theorems) and run with `make verify-wave75`, bringing `bench/verify/web/` to **631 public / 788 total** theorems (`0 sorry`).
 
 ## Test Suites
 

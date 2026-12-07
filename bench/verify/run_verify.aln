@@ -8293,6 +8293,25 @@
           "mob_lazy_guard_theorem" "mob_lazy_vis_le_worst" "mob_lazy_success_bounds" "mob_lazy_surface_runway"
           "mob_lazy_window_runway" "mob_lazy_window_tight_budget_fixture")))
 
+;; Required headline theorems for AlienWebWave75Safety.lean (W75-M1..W75-M3).
+(def rv-wave75-required-theorems ()
+  (append
+    (rv-prefix-names "AlienWebWave75Safety.HeadFramingSoundness."
+      (list "respHeadLen_non_head_fails_closed" "head_always_zero_body_bytes" "head_zero_body_across_h1_h2_h3"
+            "respHeadLen_nonneg_emits_exact_cl" "respHeadLen_neg_omits_cl" "respHeadLen_204_omits_cl"
+            "respHeadLen_304_omits_cl" "respHeadBody_deferred_never_fabricates_zero"
+            "respHeadLen_no_synthetic_etag" "respHeadLen_no_compression" "head_framing_witness"))
+    (rv-prefix-names "AlienWebWave75Safety.ByteRangeSoundness."
+      (list "duplicate_range_headers_yield_full" "weak_if_range_disables_partial"
+            "nonmatching_if_range_disables_partial" "rangeResolve_slice_bounds" "clampSlice_bounded_memory"
+            "zero_cap_fails_closed" "rangeSpecCap_slice_bounded" "empty_total_pos_suffix_yields_whole"
+            "zero_suffix_yields_unsat" "start_ge_total_yields_unsat" "backend_range_parity" "byte_range_witness"))
+    (rv-prefix-names "AlienWebWave75Safety.EarlyHintsSoundness."
+      (list "valid_hint_no_cr" "valid_hint_no_lf" "valid_hint_no_nul" "valid_hint_no_htab"
+            "valid_hint_no_ctl_or_del" "valid_hint_no_trailing_sp" "emitted_103_injection_free"
+            "suppress_http10" "suppress_304" "suppress_4xx" "suppress_5xx"
+            "empty_hints_never_emit_103" "early_hints_witness"))))
+
 ;; Headline obligations a domain proof file must keep declaring as public theorems, keyed by file name, so deleting or
 ;; renaming a planned obligation fails `--verify-acr-file` closed instead of silently shrinking the audited set.
 (def rv-required-theorems (label)
@@ -8300,6 +8319,7 @@
     ((equal label "AlienWebWave6Safety.lean") (rv-wave6-required-theorems))
     ((equal label "verify_touch_theorems.lean") (rv-touch-required-theorems))
     ((equal label "AlienWebWave7Safety.lean") (rvp/wave7-required-theorems))
+    ((equal label "AlienWebWave75Safety.lean") (rv-wave75-required-theorems))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).

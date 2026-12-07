@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -984,6 +984,16 @@ verify-wave7: build/alien-compiler build/alien build/alien-run
 	[ -f tests/web/w7_vectors.sexp ] || { echo "ERROR: missing tests/web/w7_vectors.sexp" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave7Safety.lean
 
+# Verify the three Init-only AlienWeb + AlienMVC Wave 7.5 safety models (W75-M1..W75-M3: HEAD framing,
+# single byte-range / If-Range / bounded pread slicing, and 103 Early Hints injection freedom & suppression)
+# with static scan, required headline-theorem manifest, explicit `#print axioms` audit of every public theorem,
+# and `lean -DwarningAsError=true`. FAILS, exit 1, if lean is missing.
+verify-wave75: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f bench/verify/web/AlienWebWave75Safety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebWave75Safety.lean" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave75Safety.lean
+
 # Verify AlienWeb core protocol safety proofs (bench/verify/web/AlienWebSafety.lean).
 verify-web-core: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -1041,10 +1051,10 @@ verify-contracts: build/alien-compiler build/alien build/alien-lean build/alien-
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/contracts_demo.lean
 
 # Single-file domain proof gates that verify-domains runs in parallel (each also has its own standalone target:
-# verify-web-core, verify-wave6, verify-wave7, verify-db, verify-dw, verify-browser, verify-touch, verify-contracts).
+# verify-web-core, verify-wave6, verify-wave7, verify-wave75, verify-db, verify-dw, verify-browser, verify-touch, verify-contracts).
 VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/AlienWebWave6Safety.lean \
-	bench/verify/web/AlienWebWave7Safety.lean bench/verify/db/AlienDbSafety.lean \
-	bench/verify/db/AlienDbExtractedProof.lean bench/verify/dw/DwOptProofs.lean \
+	bench/verify/web/AlienWebWave7Safety.lean bench/verify/web/AlienWebWave75Safety.lean \
+	bench/verify/db/AlienDbSafety.lean bench/verify/db/AlienDbExtractedProof.lean bench/verify/dw/DwOptProofs.lean \
 	lib/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean bench/verify/contracts_demo.lean
 
 # Run every single-file domain proof gate concurrently (VERIFY_JOBS workers) after one run_verify pre-build and the
@@ -1192,7 +1202,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
 # Note: verify-crypto already runs all 24 crypto Lean files + drift checks, so verify-crypto-lean is not repeated here,
-# and verify-domains already runs every single-file domain gate (web-core, wave6, wave7, db, dw, browser, touch,
+# and verify-domains already runs every single-file domain gate (web-core, wave6, wave7, wave75, db, dw, browser, touch,
 # contracts) in parallel. With UPDATE_BENCH_DOCS=0 (gate mode) run_verify extracts once and writes its JSON to a temp
 # file, leaving the tracked bench/verify/verif_results.json and docs untouched; otherwise (benchmark mode) it reports
 # the median of 5 extractions, rewrites verif_results.json and regenerates the benchmark docs itself.

@@ -5,7 +5,7 @@
     MvcBindInfo make-mvcbindinfo mvcbindinfo-effective-origin mvcbindinfo-bind-host mvcbindinfo-trusted-proxies-empty mvcbindinfo-dev mvcbindinfo-jwt-on
     MvcServices mvcservices-repo mvcservices-broker mvcservices-scripts mvc-services-bind-info
     MvcRateMsg MvcRateAsk MvcRateCall MvcRateBind MvcRateUnbind MvcRateArm MvcRateFree MvcRateDown MvcRateShardTell MvcRateShardExpired MvcRateQuery MvcRateStop
-    MvcRateReply MvcRateBound MvcRateDenied MvcRateTell MvcRateUnavailable MvcRateStale
+    MvcRateReply MvcRateBound MvcRateDenied MvcRateTell MvcRateUnavailable MvcRateStale mvc-rate-gate-call
     MvcExtOpts make-mvcextopts mvcextopts-rate-gate mvcextopts-body-decode mvcextopts-resp-filter mvcextopts-resp-encode mvc-ext-none
     MvcStreamCfg make-mvcstreamcfg MvcAsset make-mvcasset MvcJobsCfg make-mvcjobscfg mvcjobscfg-queue mvcjobscfg-workers mvcjobscfg-lease-ms mvcjobscfg-poll-ms
     mvc-serve mvc-serve-with-jobs mvc-serve-with-jobs-ex mvc-boot-local mvc-boot-local-ex mvc-app-port mvc-app-origin mvc-app-repo mvc-app-broker mvc-app-stopped-p
@@ -462,8 +462,9 @@
       ((MvcRateStale _) (drain-stale-rate)) ((:after 0) t)))
 
   ;; Execute the bounded two-actor slot-gate call protocol against rgate under one 500 ms absolute backstop.
-  (def- rate-gate-call ((rgate (pid MvcRateMsg)) (ten str) (peer str) (cip str) (ctrust bool)
-                        (bearer str) (uid i64) (usrc sym) (path str)) -> (? wt/WebResp) (!io !actors !try)
+  ;; Shared by MVC dispatch (rate-rejection) and pre-MVC hooks (mvc.ratelimit/mvc-rate-gate-check).
+  (def mvc-rate-gate-call ((rgate (pid MvcRateMsg)) (ten str) (peer str) (cip str) (ctrust bool)
+                           (bearer str) (uid i64) (usrc sym) (path str)) -> (? wt/WebResp) (!io !actors !try)
     (if (or (not (ext/rate-call-fields-ok-p ten peer cip bearer path)) (not (__acr_rt_pid_alive rgate)))
       (proxy/drain-503-resp)
       (let* ((_dr (drain-stale-rate)) (t0 (net/acr-monotonic-ns)) (backstop (fx+ t0 500000000))
@@ -500,7 +501,7 @@
                (bearer (or subject ""))
                (up (extract-rate-uid r req (wt/reqenv-now-unix env) subject pre)))
           (if (not (null rgate))
-            (rate-gate-call rgate (wt/reqenv-tenant env) peer cip ctrust bearer (car up) (cdr up) (wt/webreq-path req))
+            (mvc-rate-gate-call rgate (wt/reqenv-tenant env) peer cip ctrust bearer (car up) (cdr up) (wt/webreq-path req))
             (let* ((ref (net/acr-monotonic-ns)) ((me (pid GateReply)) (self))
                    (key (ext/rate-key-string peer cip ctrust bearer (car up))))
               (send (runtime-gate r) (RateCheck ref key (now-ms) me))

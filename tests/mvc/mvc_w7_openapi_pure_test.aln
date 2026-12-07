@@ -255,9 +255,36 @@
       (equal (cs/cs-errors->json-redacted cs2 (post-api-secret-names))
         "{\"errors\":{\"_redacted\":[\"is invalid\"],\"title\":[\"is required\"]}}"))))
 
+;; Verify extra-statuses validation rejects 2xx/out-of-range codes and sorts+deduplicates valid codes cleanly.
+(def- extra-statuses-tests () -> bool
+  (let* ((d-get (core/make-routedoc "GET" "/items/:id<i64>" "item-show" 'session 'json ""))
+         (d-put (core/make-routedoc "PUT" "/items/:id<i64>" "item-put" 'session 'json ""))
+         (pn (post-api-name))
+         (b-get (api/make-apibinding "item-show" nil nil (oa/ShapeJsonObject pn) 200 "application/json" "Show"))
+         (b-bad (api/apibinding-with-statuses
+                  (api/make-apibinding "item-put" nil (cat pn "Update") (oa/ShapeJsonObject pn) 200 "application/json" "Put")
+                  (list 201)))
+         (b-ok (api/apibinding-with-statuses
+                 (api/make-apibinding "item-put" nil (cat pn "Update") (oa/ShapeJsonObject pn) 200 "application/json" "Put")
+                 (list 428 412 428)))
+         (c-bad (cfg (list d-put) (list b-bad) nil nil nil t "http://127.0.0.1:8080"))
+         (c-ok (cfg (list d-get d-put) (list b-get b-ok) nil nil nil t "http://127.0.0.1:8080"))
+         (js (must (api/mvc-openapi-render "json" c-ok)))
+         (put-i (string-find js "\"put\":" 0))
+         (get-s (if (fx> put-i 0) (sub js 0 put-i) ""))
+         (put-s (if (fx> put-i 0) (sub js put-i (len js)) ""))
+         (i412 (string-find put-s "\"412\":" 0))
+         (i428 (string-find put-s "\"428\":" 0))
+         (i428-2 (if (fx>= i428 0) (string-find put-s "\"428\":" (fx+ i428 5)) -1)))
+    (and (check "extra-statuses rejects 2xx code" (res/err-p (api/mvc-openapi-build c-bad)))
+         (check "safe GET automatically emits 304 and 412 without 428"
+           (and (contains get-s "\"304\":") (contains get-s "\"412\":") (not (contains get-s "\"428\":"))))
+         (check "unsafe PUT emits sorted deduplicated 412 and 428 without 304"
+           (and (fx>= i412 0) (fx> i428 i412) (fx< i428-2 0) (not (contains put-s "\"304\":")))))))
+
 ;; Run native pure vectors with either optimization level.
 (def main () -> i64
   (let ((c (cfg (append (sample-routes-table) (shape-docs)) (shape-bindings) nil nil t t "http://127.0.0.1:8080")))
     (artifact-tests c) (conformance-tests c) (shape-rejections) (schema-audits) (emitter-validation) (nonstrict-tests)
-    (operation-id-tests) (auth-tests) (cookie-name-tests) (serving-tests c) (redaction-test)
+    (operation-id-tests) (auth-tests) (cookie-name-tests) (serving-tests c) (redaction-test) (extra-statuses-tests)
     42))
