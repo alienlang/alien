@@ -1864,6 +1864,7 @@ func xrtCompilerModules() any {
 		"src/xa_comp_types_bipoly.aln",
 		"src/xa_comp_types_apply.aln",
 		"src/xa_comp_types_chk.aln",
+		"src/xa_comp_types_strict.aln",
 		"src/xa_comp_o2.aln",
 		"src/xa_comp_o2_rewrite.aln",
 		"src/xa_comp_o2_fbip.aln",
