@@ -1217,14 +1217,19 @@ def acr_quic_wire__sn_join3[F](l: AcrQuicWire__SentTree[F], p: AcrQuicWire__QSen
     else:
         return acr_quic_wire__sn_node(l, p, r)
 
-# Join two trees where every packet of l is numbered below every packet of r.
+# Join two trees where every packet of l is numbered below every packet of r (r itself when l is empty, so the
+# right boundary of a cut stays O(log n)).
 # local
 def acr_quic_wire__sn_join2[F](l: AcrQuicWire__SentTree[F], r: AcrQuicWire__SentTree[F]) -> AcrQuicWire__SentTree[F]:
-    m = acr_quic_wire__sn_min(r)
-    if (m is None):
-        return l
-    else:
-        return acr_quic_wire__sn_join3(l, m, acr_quic_wire__sn_drop_min(r))
+    match l:
+        case AcrQuicWire__SnNode(_, _, _, _, _, _):
+            m = acr_quic_wire__sn_min(r)
+            if (m is None):
+                return l
+            else:
+                return acr_quic_wire__sn_join3(l, m, acr_quic_wire__sn_drop_min(r))
+        case _:
+            return r
 
 # Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the
 # range drops whole, so a range costs O(log n) rebuilds however many packets it removes (st itself when none).

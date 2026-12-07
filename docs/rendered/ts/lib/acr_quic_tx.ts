@@ -6,6 +6,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -756,18 +757,23 @@ export namespace acr_quic_tx {
   }
 
   /**
-   * Append outbound data (and FIN) onto stream st in O(1): an empty queue takes data as its head chunk, a busy
-   * one conses it onto the reversed tail, and an empty write stores no chunk (so a queued chunk is never empty).
+   * Append outbound data (and a latched FIN) onto st in O(1): an empty queue takes data as its head chunk, a busy
+   * one conses it onto the reversed tail; an empty write stores no chunk and returns st itself when FIN is unchanged.
    */
   export function streamAppendTx(st: w.Qstream, data: string, fin: boolean): w.Qstream {
     const n = al_len(data);
     const u = w.qstreamTxUnsent(st);
+    const f = al_or(w.qstreamTxFin(st), () => fin);
     if ((n === 0n)) {
-      return w.qstreamWithTxFin(st, fin);
+      if (al_eq(f, w.qstreamTxFin(st))) {
+        return st;
+      } else {
+        return w.qstreamWithTxFin(st, f);
+      }
     } else if ((u === 0n)) {
-      return withTx(st, data, 0n, null, null, n, w.qstreamTxOff(st), fin, w.qstreamTxFinSent(st));
+      return withTx(st, data, 0n, null, null, n, w.qstreamTxOff(st), f, w.qstreamTxFinSent(st));
     } else {
-      return withTx(st, w.qstreamTxHead(st), w.qstreamTxPos(st), w.qstreamTxQ(st), cons(data, w.qstreamTxRq(st)), al_wrap((u + n)), w.qstreamTxOff(st), fin, w.qstreamTxFinSent(st));
+      return withTx(st, w.qstreamTxHead(st), w.qstreamTxPos(st), w.qstreamTxQ(st), cons(data, w.qstreamTxRq(st)), al_wrap((u + n)), w.qstreamTxOff(st), f, w.qstreamTxFinSent(st));
     }
   }
 
@@ -855,7 +861,7 @@ export namespace acr_quic_tx {
         ? (al_bool((!al_truthy(w.qstreamTxFinSent(st)))) && al_bool((n === rem)))
         : null
     );
-    if ((al_truthy(w.qstreamTxReset(st)) || ((n === 0n) && (!al_truthy(finNow))))) {
+    if ((al_truthy(w.qstreamTxReset(st)) || (room < hdr) || ((n === 0n) && (!al_truthy(finNow))))) {
       return makeFillstep(null, st, fl, off, "", null, 0n, null);
     } else {
       const tk = (

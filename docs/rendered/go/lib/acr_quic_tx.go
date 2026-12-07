@@ -859,15 +859,20 @@ func withTx(st w.Qstream, head string, pos int64, q []string, rq []string, unsen
 	)
 }
 
-// Append outbound data (and FIN) onto stream st in O(1): an empty queue takes data as its head chunk, a busy
-// one conses it onto the reversed tail, and an empty write stores no chunk (so a queued chunk is never empty).
+// Append outbound data (and a latched FIN) onto st in O(1): an empty queue takes data as its head chunk, a busy
+// one conses it onto the reversed tail; an empty write stores no chunk and returns st itself when FIN is unchanged.
 func streamAppendTx(st w.Qstream, data string, fin bool) w.Qstream {
 	n := alLen(data)
 	u := w.qstreamTxUnsent(st)
+	f := alOr(w.qstreamTxFin(st), func() any { return fin })
 	if (n == 0) {
-		return w.qstreamWithTxFin(st, fin)
+		if alEq(f, w.qstreamTxFin(st)) {
+			return st
+		} else {
+			return w.qstreamWithTxFin(st, f)
+		}
 	} else if (u == 0) {
-		return withTx(st, data, 0, nil, nil, n, w.qstreamTxOff(st), fin, w.qstreamTxFinSent(st))
+		return withTx(st, data, 0, nil, nil, n, w.qstreamTxOff(st), f, w.qstreamTxFinSent(st))
 	} else {
 		return withTx(
 			st,
@@ -877,7 +882,7 @@ func streamAppendTx(st w.Qstream, data string, fin bool) w.Qstream {
 			alCons(data, w.qstreamTxRq(st)),
 			alWrap((u + n)),
 			w.qstreamTxOff(st),
-			fin,
+			f,
 			w.qstreamTxFinSent(st),
 		)
 	}
@@ -972,7 +977,7 @@ func fillOneStream(st w.Qstream, fl w.Qflow, sid int64, room int64) FillStep {
 			return ((!alTruthy(w.qstreamTxFinSent(st))) && (n == rem))
 		},
 	)
-	if (alTruthy(w.qstreamTxReset(st)) || ((n == 0) && (!alTruthy(finNow)))) {
+	if (alTruthy(w.qstreamTxReset(st)) || (room < hdr) || ((n == 0) && (!alTruthy(finNow)))) {
 		return makeFillstep(nil, st, fl, off, "", nil, 0, nil)
 	} else {
 		tk := func() any { if (n > 0) { return txqTake(w.qstreamTxHead(st), w.qstreamTxPos(st), w.qstreamTxQ(st), w.qstreamTxRq(st), n, nil) }; return makeTxtake("", "", 0, nil, nil) }()
