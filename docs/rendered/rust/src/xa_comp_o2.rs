@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -224,6 +224,9 @@ pub fn xa_o2_inline_ast_loop(stk: Val, fname: Val, funs: Val, nodes: Val, selfcn
                     }
                 } else if al_truthy(&(xa_o2_inline_banned_head_p(hname))) {
                     None
+                } else if (((hname == "let") || (hname == "let*")) &&
+                    (xa_o2_inline_shadow_idx(head(args), fname, 0) >= 0)) {
+                    xa_o2_inline_ast_shadow((hname == "let*"), args, rem, fname, funs, nn, selfcnt, ucnt)
                 } else if ((hname == "let") || (hname == "let*")) {
                     let s1 = xa_push_mc_rhss(head(args), rem);
                     xa_o2_inline_ast_loop(xa_rev_prepend(tail(args), s1), fname, funs, nn, selfcnt, ucnt)
@@ -239,6 +242,39 @@ pub fn xa_o2_inline_ast_loop(stk: Val, fname: Val, funs: Val, nodes: Val, selfcn
                 }
             }
         }
+    }
+}
+
+/// Index of the first `let`/`let*` binding of `bnds` from `i` whose variable is `fname`, or -1: a local that lexically
+/// shadows the inlinee's own name, so references to it in its scope are neither self-calls nor self-references.
+pub fn xa_o2_inline_shadow_idx(bnds: Val, fname: Val, i: i64) -> Val {
+    if (!pairp(bnds)) {
+        -1
+    } else if (pairp(head(bnds)) &&
+        symbolp(xa_mac_bnd_var(head(bnds))) &&
+        (xa_mac_bnd_var(head(bnds)).to_string() == fname)) {
+        i
+    } else {
+        xa_o2_inline_shadow_idx(tail(bnds), fname, al_wrap((i + 1)))
+    }
+}
+
+/// xa-o2-inline-ast-loop step for a `let` (`seq` nil) or `let*` binding `fname` at xa-o2-inline-shadow-idx `k`: the
+/// initializers outside the shadow's scope (all of a `let`'s, a `let*`'s up to its shadowing binding) are scanned
+/// against `fname` with the rest of the stack, while the body and the later `let*` initializers are scanned first
+/// with a name no symbol matches, keeping the node, self-call and user-call budgets exact.
+pub fn xa_o2_inline_ast_shadow(seq: Val, args: Val, rem: Val, fname: Val, funs: Val, nn: Val, selfcnt: Val, ucnt: Val) -> Val {
+    let bnds = head(args);
+    let sp = if al_truthy(&(seq)) {
+        xa_take_drop(bnds, al_wrap((xa_o2_inline_shadow_idx(bnds, fname, 0) + 1)), None)
+    } else {
+        cons(bnds, None)
+    };
+    let r = xa_o2_inline_ast_loop(xa_push_mc_rhss(tail(sp), tail(args)), "", funs, nn, selfcnt, ucnt);
+    if r.is_none() {
+        None
+    } else {
+        xa_o2_inline_ast_loop(xa_push_mc_rhss(head(sp), rem), fname, funs, nth(0, r), nth(1, r), nth(2, r))
     }
 }
 

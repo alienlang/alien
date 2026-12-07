@@ -701,9 +701,27 @@
     (or (equal nm "__air_top_init")
         (and (fx> n 15) (string-eq-at nm 0 "__air_top_init_")))))
 
+;; True when a block of `blocks` from `b` makes a closure (`h.clo.new`): every HOF specialization needs a known local
+;; closure argument (xa-air-ipa-clo-origin), so a caller without one is skipped before any call site is screened.
+(def xa-air-ipa-blks-clo-new-p (blocks (b i64) (nb i64))
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+       (xa-air-ipa-insts-clo-new-p insts 0 (vec-len insts)))
+     t)
+    (t (xa-air-ipa-blks-clo-new-p blocks (fx+ b 1) nb))))
+
+;; True when an instruction of `insts` from `i` is an `h.clo.new`.
+(def xa-air-ipa-insts-clo-new-p (insts (i i64) (n i64))
+  (cond
+    ((fx>= i n) nil)
+    ((equal (str (xa-air-inst-op (vec-ref insts i))) "h.clo.new") t)
+    (t (xa-air-ipa-insts-clo-new-p insts (fx+ i 1) n))))
+
 ;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
 (def xa-air-ipa-hof-caller (fn st)
-  (if (or (not (xa-air-ipa-loop-opt-p fn)) (xa-air-ipa-top-init-p fn))
+  (if (or (not (xa-air-ipa-loop-opt-p fn)) (xa-air-ipa-top-init-p fn)
+          (not (xa-air-ipa-blks-clo-new-p (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)))))
     (cons fn st)
     (let* ((blocks (xa-air-fn-blocks fn))
            (nb (vec-len blocks))
@@ -882,10 +900,35 @@
                (put rmap b (cons (nth 2 m) (nth 3 m)))))))
         (t nil)))))
 
+;; True when every terminator of `blocks` from `b` is a `jump` / `br` / `switch` / `trap`, or a `ret` of one variable
+;; its own block defines by `h.cons`, `h.vec.new` or `l.tag`: the use-count-free shape test xa-air-ipa-ret-scan-blks
+;; needs to pass, so the whole-function use count is only taken for a function that can still match.
+(def xa-air-ipa-ret-shape-p (blocks (b i64) (nb i64))
+  (if (fx>= b nb)
+    t
+    (let* ((blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (op (if (null term) "" (str (xa-air-term-op term)))))
+      (cond
+        ((or (equal op "jump") (equal op "br") (equal op "switch") (equal op "trap"))
+         (xa-air-ipa-ret-shape-p blocks (fx+ b 1) nb))
+        ((not (equal op "ret")) nil)
+        (t
+         (let* ((targs (xa-air-term-args term))
+                (insts (xa-air-blk-insts blk))
+                (di (if (and (pairp targs) (null (cdr targs)) (eq (xa-air-v-op-tag (car targs)) 'var))
+                      (xa-air-ipa-find-def-idx insts 0 (vec-len insts) (xa-air-v-op-arg1 (car targs)))
+                      -1))
+                (dop (if (fx< di 0) "" (str (xa-air-inst-op (vec-ref insts di))))))
+           (if (or (equal dop "h.cons") (equal dop "h.vec.new") (equal dop "l.tag"))
+             (xa-air-ipa-ret-shape-p blocks (fx+ b 1) nb)
+             nil)))))))
+
 ;; Analyzes `fn` as a single-shape fresh-aggregate returner; returns `(shape ftys rmap)` or nil.
 (def xa-air-ipa-ret-analyze (fn)
-  (if (or (not (xa-air-ipa-callee-ok-p fn 600))
-          (not (equal (xa-air-fn-rets fn) (list "val"))))
+  (if (or (not (equal (xa-air-fn-rets fn) (list "val")))
+          (not (xa-air-ipa-ret-shape-p (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn))))
+          (not (xa-air-ipa-callee-ok-p fn 600)))
     nil
     (let* ((blocks (xa-air-fn-blocks fn))
            (nb (vec-len blocks))
@@ -1113,6 +1156,46 @@
       (let* ((fm (xa-air-sroa-fn-map funcs (map)))
              (st (list fm rinfo (map) 0 0 nil)))
         (xa-air-ipa-ret-sroa-loop funcs funcs st nil nil)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Shared AIR-H inliner fast paths (xa-air-opt-h-inline-local-fns)
+;;; ---------------------------------------------------------------------------
+
+;; The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
+;; same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
+;; `data-kinds`, and no pass changes a signature, so the return map is the same), so only rewritten functions are
+;; screened again. Returns `cands` itself when no function changed.
+(def xa-air-opt-h-inline-update-cands (old new data-kinds rets-map cands)
+  (cond
+    ((or (null old) (null new)) cands)
+    ((eq (car old) (car new)) (xa-air-opt-h-inline-update-cands (cdr old) (cdr new) data-kinds rets-map cands))
+    (t
+     (let* ((fn (car new))
+            (nm (xa-air-fn-name fn))
+            (r (xa-air-opt-h-inline-build-cands-loop (list fn) data-kinds rets-map (map)))
+            (nc (cond ((has r nm) (put cands nm (get r nm))) ((has cands nm) (del cands nm)) (t cands))))
+       (xa-air-opt-h-inline-update-cands (cdr old) (cdr new) data-kinds rets-map nc)))))
+
+;; True when a block of `blocks` from `b` holds a direct `call` to a `cand-map` name other than `self`: the only sites
+;; xa-air-opt-h-inline-insts can splice, so a caller without one skips the RPO walk and name seeding.
+(def xa-air-opt-h-inline-has-site-p (blocks (b i64) (nb i64) cand-map self)
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+       (xa-air-opt-h-inline-insts-site-p insts 0 (vec-len insts) cand-map self))
+     t)
+    (t (xa-air-opt-h-inline-has-site-p blocks (fx+ b 1) nb cand-map self))))
+
+;; True when an instruction of `insts` from `i` is a direct `call` to a `cand-map` name other than `self`.
+(def xa-air-opt-h-inline-insts-site-p (insts (i i64) (n i64) cand-map self)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (vec-ref insts i))
+           (args (xa-air-inst-args ins)))
+      (if (and (equal (str (xa-air-inst-op ins)) "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+               (let ((cn (str (xa-air-v-op-arg1 (car args))))) (and (has cand-map cn) (not (equal cn self)))))
+        t
+        (xa-air-opt-h-inline-insts-site-p insts (fx+ i 1) n cand-map self)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Self-test

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -253,6 +253,9 @@ function xaO2InlineAstLoop(stk, fname, funs, nodes, selfcnt, ucnt) {
           }
         } else if (al_truthy(xaO2InlineBannedHeadP(hname))) {
           return null;
+        } else if (((al_equal(hname, "let") || al_equal(hname, "let*")) &&
+          (xaO2InlineShadowIdx(head(args), fname, 0n) >= 0n))) {
+          return xaO2InlineAstShadow(al_equal(hname, "let*"), args, rem, fname, funs, nn, selfcnt, ucnt);
         } else if ((al_equal(hname, "let") || al_equal(hname, "let*"))) {
           const s1 = xaPushMcRhss(head(args), rem);
           return xaO2InlineAstLoop(xaRevPrepend(tail(args), s1), fname, funs, nn, selfcnt, ucnt);
@@ -268,6 +271,44 @@ function xaO2InlineAstLoop(stk, fname, funs, nodes, selfcnt, ucnt) {
         }
       }
     }
+  }
+}
+
+/**
+ * Index of the first `let`/`let*` binding of `bnds` from `i` whose variable is `fname`, or -1: a local that lexically
+ * shadows the inlinee's own name, so references to it in its scope are neither self-calls nor self-references.
+ */
+/** @param {bigint} i */
+function xaO2InlineShadowIdx(bnds, fname, i) {
+  if ((!pairp(bnds))) {
+    return -1n;
+  } else if ((pairp(head(bnds)) &&
+    symbolp(xaMacBndVar(head(bnds))) &&
+    al_equal(al_str(xaMacBndVar(head(bnds))), fname))) {
+    return i;
+  } else {
+    return xaO2InlineShadowIdx(tail(bnds), fname, al_wrap((i + 1n)));
+  }
+}
+
+/**
+ * xa-o2-inline-ast-loop step for a `let` (`seq` nil) or `let*` binding `fname` at xa-o2-inline-shadow-idx `k`: the
+ * initializers outside the shadow's scope (all of a `let`'s, a `let*`'s up to its shadowing binding) are scanned
+ * against `fname` with the rest of the stack, while the body and the later `let*` initializers are scanned first
+ * with a name no symbol matches, keeping the node, self-call and user-call budgets exact.
+ */
+function xaO2InlineAstShadow(seq, args, rem, fname, funs, nn, selfcnt, ucnt) {
+  const bnds = head(args);
+  const sp = (
+    al_truthy(seq)
+      ? xaTakeDrop(bnds, al_wrap((xaO2InlineShadowIdx(bnds, fname, 0n) + 1n)), null)
+      : cons(bnds, null)
+  );
+  const r = xaO2InlineAstLoop(xaPushMcRhss(tail(sp), tail(args)), "", funs, nn, selfcnt, ucnt);
+  if ((r === null)) {
+    return null;
+  } else {
+    return xaO2InlineAstLoop(xaPushMcRhss(head(sp), rem), fname, funs, nth(0n, r), nth(1n, r), nth(2n, r));
   }
 }
 

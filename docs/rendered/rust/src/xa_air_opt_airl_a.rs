@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 150 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4181,7 +4181,8 @@ fn xa_air_opt_l_sbpos_insts_use2_p(insts: Val, i: Val, n: Val, v1: Val, v2: Val)
     }
 }
 
-/// True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2`.
+/// True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2` (allocation-free prefix
+/// test: this scan runs over every SSA definition once per sandbox-peeling candidate header).
 // local
 fn xa_air_opt_l_sbpos_entries_hit_p(es: Val, pfx: Val, pn: Val, v1: Val, v2: Val) -> Val {
     if es.is_none() {
@@ -4190,9 +4191,7 @@ fn xa_air_opt_l_sbpos_entries_hit_p(es: Val, pfx: Val, pn: Val, v1: Val, v2: Val
         let nm = head(head(es));
         if ((nm == v1) ||
             (nm == v2) ||
-            (stringp(nm) &&
-                (nm.len() >= pn) &&
-                ((&nm[0..pn] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx))) {
+            (stringp(nm) && (nm.len() >= pn) && al_truthy(&(string_eq_at(nm, 0, pfx))))) {
             true
         } else {
             xa_air_opt_l_sbpos_entries_hit_p(tail(es), pfx, pn, v1, v2)
@@ -4484,8 +4483,7 @@ fn xa_air_opt_l_sbpos_try_split_loop(rpo: Val, blocks: Val, preds: Val, in_m: Va
                 term.is_none() ||
                 (!(xa_air_term_op(term).to_string() == "br")) ||
                 blkidx.contains_key(pre_name) ||
-                blkidx.contains_key(trp_name) ||
-                al_truthy(&(xa_air_opt_l_sbpos_ssa_clash_p(blocks, 0, nb, ppfx, ppfx.len(), v_sb2, v_eq2)))) {
+                blkidx.contains_key(trp_name)) {
                 xa_air_opt_l_sbpos_try_split_loop(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, nb)
             } else {
                 let i0 = insts[0];
@@ -4514,7 +4512,8 @@ fn xa_air_opt_l_sbpos_try_split_loop(rpo: Val, blocks: Val, preds: Val, in_m: Va
                     (!(al_truthy(&(xa_air_opt_l_sbpos_ops_use2_p(xa_air_v_op_arg2(bt_op), vsb, veq))))) &&
                     (!(al_truthy(&(xa_air_opt_l_sbpos_ops_use2_p(xa_air_v_op_arg2(bf_op), vsb, veq))))) &&
                     (!(al_truthy(&(xa_air_opt_l_sbpos_used_other_p(blocks, 0, nb, b, vsb, veq))))) &&
-                    (!(xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None)).is_none())) {
+                    (!(xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None)).is_none()) &&
+                    (!(al_truthy(&(xa_air_opt_l_sbpos_ssa_clash_p(blocks, 0, nb, ppfx, ppfx.len(), v_sb2, v_eq2)))))) {
                     let pp = xa_air_opt_l_sbpos_mk_pre_params(xa_air_blk_params(blk), ppfx, 0, None, None);
                     let pi0 = xa_air_mk_inst(
                         vec![vec![v_sb2, "i64"]],
@@ -4570,6 +4569,50 @@ fn xa_air_opt_l_sbpos_try_split_loop(rpo: Val, blocks: Val, preds: Val, in_m: Va
     }
 }
 
+/// Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
+/// `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
+/// skip every other block, so walking only these finds the same first match without per-block name-clash scans.
+pub fn xa_air_opt_l_sbpos_split_cands(rpo: Val, blocks: Val, preds: Val, in_m: Val, out_m: Val, blkidx: Val, info: Val, acc: Val) -> Val {
+    if rpo.is_none() {
+        reverse(acc)
+    } else {
+        let b = head(rpo);
+        let st = in_m.get(b);
+        let ps = preds.get(b);
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let ok = (
+            (!(b == 0)) &&
+            (
+                (!st.is_none()) &&
+                (
+                    (!(al_truthy(&(nth(0, st))))) &&
+                    (
+                        (!(al_eq(ps, sym("handler")))) &&
+                        (
+                            pairp(ps) &&
+                            (
+                                pairp(tail(ps)) &&
+                                (
+                                    (xa_air_blk_insts(blk).len() <= 8) &&
+                                    (
+                                        (!term.is_none()) &&
+                                        (
+                                            (xa_air_term_op(term).to_string() == "br") &&
+                                            (!(xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None)).is_none())
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        );
+        xa_air_opt_l_sbpos_split_cands(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, (if al_truthy(&(ok)) { cons(b, acc) } else { acc }))
+    }
+}
+
 /// Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants,
 /// plus W12C loop-header sandbox pre-check peeling when entry has `sb=nil` and back-edges prove `sb=t`.
 pub fn xa_air_opt_l_sb_pos_core(blocks: Val, blkidx: Val, rr_opt: Val, has_hnd: Val, has_hcase: Val) -> Val {
@@ -4599,11 +4642,16 @@ pub fn xa_air_opt_l_sb_pos_core(blocks: Val, blkidx: Val, rr_opt: Val, has_hnd: 
                     if (blks_m.len() > 0) {
                         cons(xa_air_opt_h_merge_blks(blocks, 0, nb, blks_m, None), true)
                     } else {
-                        let s1 = xa_air_opt_l_sbpos_try_split_loop(rpo, blocks, preds, in_m, out_m, blkidx, info, nb);
-                        let sblks = if s1.is_none() {
-                            xa_air_opt_l_sbpos_try_split_hdr(rpo, blocks, preds, in_m, out_m, blkidx, info, nb)
+                        let cands = xa_air_opt_l_sbpos_split_cands(rpo, blocks, preds, in_m, out_m, blkidx, info, None);
+                        let s1 = if cands.is_none() {
+                            None
                         } else {
+                            xa_air_opt_l_sbpos_try_split_loop(cands, blocks, preds, in_m, out_m, blkidx, info, nb)
+                        };
+                        let sblks = if (al_truthy(&(s1)) || cands.is_none()) {
                             s1
+                        } else {
+                            xa_air_opt_l_sbpos_try_split_hdr(cands, blocks, preds, in_m, out_m, blkidx, info, nb)
                         };
                         if sblks.is_none() {
                             cons(blocks, None)

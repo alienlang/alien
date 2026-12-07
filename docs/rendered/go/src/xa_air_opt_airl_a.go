@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -106,16 +106,6 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	default:
 		return 0
-	}
-}
-func alSub(s any, i, j int64) any {
-	switch x := s.(type) {
-	case string:
-		return x[i:j]
-	case []any:
-		return x[i:j]
-	default:
-		return nil
 	}
 }
 func alStr(x any) string {
@@ -5961,7 +5951,8 @@ func xaAirOptLSbposInstsUse2P(insts any, i any, n any, v1 any, v2 any) any {
 	}
 }
 
-// True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2`.
+// True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2` (allocation-free prefix
+// test: this scan runs over every SSA definition once per sandbox-peeling candidate header).
 // local
 func xaAirOptLSbposEntriesHitP(es any, pfx any, pn any, v1 any, v2 any) any {
 	if (es == nil) {
@@ -5970,7 +5961,7 @@ func xaAirOptLSbposEntriesHitP(es any, pfx any, pn any, v1 any, v2 any) any {
 		nm := alHead(alHead(es))
 		if (alEqual(nm, v1) ||
 			alEqual(nm, v2) ||
-			(stringp(nm) && (alLen(nm) >= pn) && alEqual(alSub(nm, 0, pn), pfx))) {
+			(stringp(nm) && (alLen(nm) >= pn) && alTruthy(stringEqAt(nm, 0, pfx)))) {
 			return true
 		} else {
 			return xaAirOptLSbposEntriesHitP(alTail(es), pfx, pn, v1, v2)
@@ -6288,8 +6279,7 @@ func xaAirOptLSbposTrySplitLoop(rpo any, blocks any, preds any, inM any, outM an
 				(term == nil) ||
 				(!(alEqual(alStr(xaAirTermOp(term)), "br"))) ||
 				alHas(blkidx, preName) ||
-				alHas(blkidx, trpName) ||
-				alTruthy(xaAirOptLSbposSsaClashP(blocks, 0, nb, ppfx, alLen(ppfx), vSb2, vEq2))) {
+				alHas(blkidx, trpName)) {
 				return xaAirOptLSbposTrySplitLoop(alTail(rpo), blocks, preds, inM, outM, blkidx, info, nb)
 			} else {
 				i0 := alVecRef(insts, 0)
@@ -6318,7 +6308,8 @@ func xaAirOptLSbposTrySplitLoop(rpo any, blocks any, preds any, inM any, outM an
 					(!(alTruthy(xaAirOptLSbposOpsUse2P(xaAirVOpArg2(btOp), vsb, veq)))) &&
 					(!(alTruthy(xaAirOptLSbposOpsUse2P(xaAirVOpArg2(bfOp), vsb, veq)))) &&
 					(!(alTruthy(xaAirOptLSbposUsedOtherP(blocks, 0, nb, b, vsb, veq)))) &&
-					(!(xaAirOptLSbposPredSbMix(ps, b, blocks, outM, blkidx, info, nil, nil) == nil))) {
+					(!(xaAirOptLSbposPredSbMix(ps, b, blocks, outM, blkidx, info, nil, nil) == nil)) &&
+					(!(alTruthy(xaAirOptLSbposSsaClashP(blocks, 0, nb, ppfx, alLen(ppfx), vSb2, vEq2))))) {
 					pp := xaAirOptLSbposMkPreParams(xaAirBlkParams(blk), ppfx, 0, nil, nil)
 					pi0 := xaAirMkInst(
 						[]any{[]any{vSb2, "i64"}},
@@ -6383,6 +6374,41 @@ func xaAirOptLSbposTrySplitLoop(rpo any, blocks any, preds any, inM any, outM an
 	}
 }
 
+// Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
+// `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
+// skip every other block, so walking only these finds the same first match without per-block name-clash scans.
+func xaAirOptLSbposSplitCands(rpo any, blocks any, preds any, inM any, outM any, blkidx any, info any, acc any) any {
+	if (rpo == nil) {
+		return reverse(acc)
+	} else {
+		b := alHead(rpo)
+		st := alGet(inM, b)
+		ps := alGet(preds, b)
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		ok := ((!(b == 0)) &&
+			(!(st == nil)) &&
+			(!(alTruthy(nth(0, st)))) &&
+			(!(alEq(ps, alSym("handler")))) &&
+			pairp(ps) &&
+			pairp(alTail(ps)) &&
+			(alLen(xaAirBlkInsts(blk)) <= 8) &&
+			(!(term == nil)) &&
+			alEqual(alStr(xaAirTermOp(term)), "br") &&
+			(!(xaAirOptLSbposPredSbMix(ps, b, blocks, outM, blkidx, info, nil, nil) == nil)))
+		return xaAirOptLSbposSplitCands(
+			alTail(rpo),
+			blocks,
+			preds,
+			inM,
+			outM,
+			blkidx,
+			info,
+			func() any { if alTruthy(ok) { return alCons(b, acc) }; return acc }(),
+		)
+	}
+}
+
 // Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants,
 // plus W12C loop-header sandbox pre-check peeling when entry has `sb=nil` and back-edges prove `sb=t`.
 func xaAirOptLSbPosCore(blocks any, blkidx any, rrOpt any, hasHnd any, hasHcase any) any {
@@ -6433,8 +6459,9 @@ func xaAirOptLSbPosCore(blocks any, blkidx any, rrOpt any, hasHnd any, hasHcase 
 					if (alLen(blksM) > 0) {
 						return alCons(xaAirOptHMergeBlks(blocks, 0, nb, blksM, nil), true)
 					} else {
-						s1 := xaAirOptLSbposTrySplitLoop(rpo, blocks, preds, inM, outM, blkidx, info, nb)
-						sblks := func() any { if (s1 == nil) { return xaAirOptLSbposTrySplitHdr(rpo, blocks, preds, inM, outM, blkidx, info, nb) }; return s1 }()
+						cands := xaAirOptLSbposSplitCands(rpo, blocks, preds, inM, outM, blkidx, info, nil)
+						s1 := func() any { if (cands == nil) { return nil }; return xaAirOptLSbposTrySplitLoop(cands, blocks, preds, inM, outM, blkidx, info, nb) }()
+						sblks := func() any { if (alTruthy(s1) || (cands == nil)) { return s1 }; return xaAirOptLSbposTrySplitHdr(cands, blocks, preds, inM, outM, blkidx, info, nb) }()
 						if (sblks == nil) {
 							return alCons(blocks, nil)
 						} else {

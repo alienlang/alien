@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 78 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 84 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -968,9 +968,33 @@ def xa_air_ipa_top_init_p(fn):
         else (string_eq_at(nm, 0, "__air_top_init_") if (n > 15) else None)
     )
 
+# True when a block of `blocks` from `b` makes a closure (`h.clo.new`): every HOF specialization needs a known local
+# closure argument (xa-air-ipa-clo-origin), so a caller without one is skipped before any call site is screened.
+def xa_air_ipa_blks_clo_new_p(blocks, b: int, nb: int):
+    if (b >= nb):
+        return None
+    elif al_truthy((
+        lambda insts:
+            xa_air_ipa_insts_clo_new_p(insts, 0, al_len(insts))
+    )(xa_air_blk_insts(al_vec_ref(blocks, b)))):
+        return True
+    else:
+        return xa_air_ipa_blks_clo_new_p(blocks, al_wrap((b + 1)), nb)
+
+# True when an instruction of `insts` from `i` is an `h.clo.new`.
+def xa_air_ipa_insts_clo_new_p(insts, i: int, n: int):
+    if (i >= n):
+        return None
+    elif al_equal(str(xa_air_inst_op(al_vec_ref(insts, i))), "h.clo.new"):
+        return True
+    else:
+        return xa_air_ipa_insts_clo_new_p(insts, al_wrap((i + 1)), n)
+
 # Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
 def xa_air_ipa_hof_caller(fn, st):
-    if ((not al_truthy(xa_air_ipa_loop_opt_p(fn))) or al_truthy(xa_air_ipa_top_init_p(fn))):
+    if ((not al_truthy(xa_air_ipa_loop_opt_p(fn))) or
+        al_truthy(xa_air_ipa_top_init_p(fn)) or
+        (not al_truthy(xa_air_ipa_blks_clo_new_p(xa_air_fn_blocks(fn), 0, al_len(xa_air_fn_blocks(fn)))))):
         return cons(fn, st)
     else:
         blocks = xa_air_fn_blocks(fn)
@@ -1195,10 +1219,39 @@ def xa_air_ipa_ret_scan_blks(blocks, b: int, nb: int, fn, use_cnt, shape, ftys, 
         else:
             return None
 
+# True when every terminator of `blocks` from `b` is a `jump` / `br` / `switch` / `trap`, or a `ret` of one variable
+# its own block defines by `h.cons`, `h.vec.new` or `l.tag`: the use-count-free shape test xa-air-ipa-ret-scan-blks
+# needs to pass, so the whole-function use count is only taken for a function that can still match.
+def xa_air_ipa_ret_shape_p(blocks, b: int, nb: int):
+    if (b >= nb):
+        return True
+    else:
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
+        op = ("" if (term is None) else str(xa_air_term_op(term)))
+        if (al_equal(op, "jump") or al_equal(op, "br") or al_equal(op, "switch") or al_equal(op, "trap")):
+            return xa_air_ipa_ret_shape_p(blocks, al_wrap((b + 1)), nb)
+        elif (not al_equal(op, "ret")):
+            return None
+        else:
+            targs = xa_air_term_args(term)
+            insts = xa_air_blk_insts(blk)
+            di = (
+                xa_air_ipa_find_def_idx(insts, 0, al_len(insts), xa_air_v_op_arg1(head(targs)))
+                if (pairp(targs) and (tail(targs) is None) and al_eq(xa_air_v_op_tag(head(targs)), sym("var")))
+                else -1
+            )
+            dop = ("" if (di < 0) else str(xa_air_inst_op(al_vec_ref(insts, di))))
+            if (al_equal(dop, "h.cons") or al_equal(dop, "h.vec.new") or al_equal(dop, "l.tag")):
+                return xa_air_ipa_ret_shape_p(blocks, al_wrap((b + 1)), nb)
+            else:
+                return None
+
 # Analyzes `fn` as a single-shape fresh-aggregate returner; returns `(shape ftys rmap)` or nil.
 def xa_air_ipa_ret_analyze(fn):
-    if ((not al_truthy(xa_air_ipa_callee_ok_p(fn, 600))) or
-        (not al_equal(xa_air_fn_rets(fn), ["val"]))):
+    if ((not al_equal(xa_air_fn_rets(fn), ["val"])) or
+        (not al_truthy(xa_air_ipa_ret_shape_p(xa_air_fn_blocks(fn), 0, al_len(xa_air_fn_blocks(fn))))) or
+        (not al_truthy(xa_air_ipa_callee_ok_p(fn, 600)))):
         return None
     else:
         blocks = xa_air_fn_blocks(fn)
@@ -1521,6 +1574,53 @@ def xa_air_ipa_ret_sroa(funcs, data_kinds):
         fm = xa_air_sroa_fn_map(funcs, {})
         st = [fm, rinfo, {}, 0, 0, None]
         return xa_air_ipa_ret_sroa_loop(funcs, funcs, st, None, None)
+
+# The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
+# same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
+# `data-kinds`, and no pass changes a signature, so the return map is the same), so only rewritten functions are
+# screened again. Returns `cands` itself when no function changed.
+def xa_air_opt_h_inline_update_cands(old, new, data_kinds, rets_map, cands):
+    if ((old is None) or (new is None)):
+        return cands
+    elif al_eq(head(old), head(new)):
+        return xa_air_opt_h_inline_update_cands(tail(old), tail(new), data_kinds, rets_map, cands)
+    else:
+        fn = head(new)
+        nm = xa_air_fn_name(fn)
+        r = xa_air_opt_h_inline_build_cands_loop([fn], data_kinds, rets_map, {})
+        nc = (map_put(cands, nm, r.get(nm)) if (nm in r) else (map_del(cands, nm) if (nm in cands) else cands))
+        return xa_air_opt_h_inline_update_cands(tail(old), tail(new), data_kinds, rets_map, nc)
+
+# True when a block of `blocks` from `b` holds a direct `call` to a `cand-map` name other than `self`: the only sites
+# xa-air-opt-h-inline-insts can splice, so a caller without one skips the RPO walk and name seeding.
+def xa_air_opt_h_inline_has_site_p(blocks, b: int, nb: int, cand_map, self):
+    if (b >= nb):
+        return None
+    elif al_truthy((
+        lambda insts:
+            xa_air_opt_h_inline_insts_site_p(insts, 0, al_len(insts), cand_map, self)
+    )(xa_air_blk_insts(al_vec_ref(blocks, b)))):
+        return True
+    else:
+        return xa_air_opt_h_inline_has_site_p(blocks, al_wrap((b + 1)), nb, cand_map, self)
+
+# True when an instruction of `insts` from `i` is a direct `call` to a `cand-map` name other than `self`.
+def xa_air_opt_h_inline_insts_site_p(insts, i: int, n: int, cand_map, self):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        args = xa_air_inst_args(ins)
+        if (al_equal(str(xa_air_inst_op(ins)), "call") and
+            pairp(args) and
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
+            al_truthy((
+                lambda cn:
+                    (al_bool((cn in cand_map)) and al_bool((not al_equal(cn, self))))
+            )(str(xa_air_v_op_arg1(head(args)))))):
+            return True
+        else:
+            return xa_air_opt_h_inline_insts_site_p(insts, al_wrap((i + 1)), n, cand_map, self)
 
 # Self-test IR fixture part 1: looping HOF called with a capturing lambda (specialized), a zero-capture
 # function (specialized), a non-`loop-opt` caller (untouched), and a wrong-arity HOF (untouched).

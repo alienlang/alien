@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 84 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1133,9 +1133,37 @@ pub fn xa_air_ipa_top_init_p(fn_: Val) -> Val {
     }
 }
 
+/// True when a block of `blocks` from `b` makes a closure (`h.clo.new`): every HOF specialization needs a known local
+/// closure argument (xa-air-ipa-clo-origin), so a caller without one is skipped before any call site is screened.
+pub fn xa_air_ipa_blks_clo_new_p(blocks: Val, b: i64, nb: i64) -> Val {
+    if (b >= nb) {
+        None
+    } else if al_truthy(&({
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_ipa_insts_clo_new_p(insts, 0, insts.len())
+    })) {
+        true
+    } else {
+        xa_air_ipa_blks_clo_new_p(blocks, al_wrap((b + 1)), nb)
+    }
+}
+
+/// True when an instruction of `insts` from `i` is an `h.clo.new`.
+pub fn xa_air_ipa_insts_clo_new_p(insts: Val, i: i64, n: i64) -> Val {
+    if (i >= n) {
+        None
+    } else if ((xa_air_inst_op(al_vec_ref(insts, i))).to_string() == "h.clo.new") {
+        true
+    } else {
+        xa_air_ipa_insts_clo_new_p(insts, al_wrap((i + 1)), n)
+    }
+}
+
 /// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
 pub fn xa_air_ipa_hof_caller(fn_: Val, st: Val) -> Val {
-    if ((!al_truthy(&(xa_air_ipa_loop_opt_p(fn_)))) || al_truthy(&(xa_air_ipa_top_init_p(fn_)))) {
+    if ((!al_truthy(&(xa_air_ipa_loop_opt_p(fn_)))) ||
+        al_truthy(&(xa_air_ipa_top_init_p(fn_))) ||
+        (!(al_truthy(&(xa_air_ipa_blks_clo_new_p(xa_air_fn_blocks(fn_), 0, xa_air_fn_blocks(fn_).len())))))) {
         cons(fn_, st)
     } else {
         let blocks = xa_air_fn_blocks(fn_);
@@ -1407,9 +1435,43 @@ pub fn xa_air_ipa_ret_scan_blks(blocks: Val, b: i64, nb: i64, fn_: Val, use_cnt:
     }
 }
 
+/// True when every terminator of `blocks` from `b` is a `jump` / `br` / `switch` / `trap`, or a `ret` of one variable
+/// its own block defines by `h.cons`, `h.vec.new` or `l.tag`: the use-count-free shape test xa-air-ipa-ret-scan-blks
+/// needs to pass, so the whole-function use count is only taken for a function that can still match.
+pub fn xa_air_ipa_ret_shape_p(blocks: Val, b: i64, nb: i64) -> Val {
+    if (b >= nb) {
+        true
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let op = (if term.is_none() { "" } else { xa_air_term_op(term).to_string() });
+        if ((op == "jump") || (op == "br") || (op == "switch") || (op == "trap")) {
+            xa_air_ipa_ret_shape_p(blocks, al_wrap((b + 1)), nb)
+        } else if (!(op == "ret")) {
+            None
+        } else {
+            let targs = xa_air_term_args(term);
+            let insts = xa_air_blk_insts(blk);
+            let di = if (pairp(targs) && tail(targs).is_none() && al_eq(xa_air_v_op_tag(head(targs)), sym("var"))) {
+                xa_air_ipa_find_def_idx(insts, 0, insts.len(), xa_air_v_op_arg1(head(targs)))
+            } else {
+                -1
+            };
+            let dop = (if (di < 0) { "" } else { (xa_air_inst_op(al_vec_ref(insts, di))).to_string() });
+            if ((dop == "h.cons") || (dop == "h.vec.new") || (dop == "l.tag")) {
+                xa_air_ipa_ret_shape_p(blocks, al_wrap((b + 1)), nb)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Analyzes `fn` as a single-shape fresh-aggregate returner; returns `(shape ftys rmap)` or nil.
 pub fn xa_air_ipa_ret_analyze(fn_: Val) -> Val {
-    if ((!(al_truthy(&(xa_air_ipa_callee_ok_p(fn_, 600))))) || (!(xa_air_fn_rets(fn_) == vec!["val"]))) {
+    if ((!(xa_air_fn_rets(fn_) == vec!["val"])) ||
+        (!(al_truthy(&(xa_air_ipa_ret_shape_p(xa_air_fn_blocks(fn_), 0, xa_air_fn_blocks(fn_).len()))))) ||
+        (!(al_truthy(&(xa_air_ipa_callee_ok_p(fn_, 600)))))) {
         None
     } else {
         let blocks = xa_air_fn_blocks(fn_);
@@ -1795,6 +1857,60 @@ pub fn xa_air_ipa_ret_sroa(funcs: Val, data_kinds: Val) -> Val {
         let fm = xa_air_sroa_fn_map(funcs, HashMap::new());
         let st = vec![fm, rinfo, HashMap::new(), 0, 0, None];
         xa_air_ipa_ret_sroa_loop(funcs, funcs, st, None, None)
+    }
+}
+
+/// The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
+/// same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
+/// `data-kinds`, and no pass changes a signature, so the return map is the same), so only rewritten functions are
+/// screened again. Returns `cands` itself when no function changed.
+pub fn xa_air_opt_h_inline_update_cands(old: Val, new: Val, data_kinds: Val, rets_map: Val, cands: Val) -> Val {
+    if (old.is_none() || new.is_none()) {
+        cands
+    } else if al_eq(head(old), head(new)) {
+        xa_air_opt_h_inline_update_cands(tail(old), tail(new), data_kinds, rets_map, cands)
+    } else {
+        let fn_ = head(new);
+        let nm = xa_air_fn_name(fn_);
+        let r = xa_air_opt_h_inline_build_cands_loop(vec![fn_], data_kinds, rets_map, HashMap::new());
+        let nc = (if r.contains_key(nm) { map_put(cands, nm, r.get(nm)) } else { (if cands.contains_key(nm) { map_del(cands, nm) } else { cands }) });
+        xa_air_opt_h_inline_update_cands(tail(old), tail(new), data_kinds, rets_map, nc)
+    }
+}
+
+/// True when a block of `blocks` from `b` holds a direct `call` to a `cand-map` name other than `self`: the only sites
+/// xa-air-opt-h-inline-insts can splice, so a caller without one skips the RPO walk and name seeding.
+pub fn xa_air_opt_h_inline_has_site_p(blocks: Val, b: i64, nb: i64, cand_map: Val, self_: Val) -> Val {
+    if (b >= nb) {
+        None
+    } else if al_truthy(&({
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_opt_h_inline_insts_site_p(insts, 0, insts.len(), cand_map, self_)
+    })) {
+        true
+    } else {
+        xa_air_opt_h_inline_has_site_p(blocks, al_wrap((b + 1)), nb, cand_map, self_)
+    }
+}
+
+/// True when an instruction of `insts` from `i` is a direct `call` to a `cand-map` name other than `self`.
+pub fn xa_air_opt_h_inline_insts_site_p(insts: Val, i: i64, n: i64, cand_map: Val, self_: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let args = xa_air_inst_args(ins);
+        if ((xa_air_inst_op(ins).to_string() == "call") &&
+            pairp(args) &&
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
+            al_truthy(&({
+                let cn = xa_air_v_op_arg1(head(args)).to_string();
+                (cand_map.contains_key(cn) && (!(cn == self_)))
+            }))) {
+            true
+        } else {
+            xa_air_opt_h_inline_insts_site_p(insts, al_wrap((i + 1)), n, cand_map, self_)
+        }
     }
 }
 

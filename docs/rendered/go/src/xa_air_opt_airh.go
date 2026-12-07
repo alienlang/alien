@@ -3226,7 +3226,6 @@ func xaAirOptHInlineTcRetsMatchP(blocks any, b any, nb any, fnRets any, retsMap 
 }
 
 // Accumulates inline-eligible module callees whose tailcalls match their own return signature.
-// local
 func xaAirOptHInlineBuildCandsLoop(fns any, dataKinds any, retsMap any, acc any) any {
 	if (fns == nil) {
 		return acc
@@ -4459,7 +4458,7 @@ func xaAirOptHInlineAppendExtra(b any, endB any, extraBlksM any, acc any) any {
 func xaAirOptHInlineFn(fn any, candMap any, fnFixM any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
-	if (nb <= 0) {
+	if ((nb <= 0) || (!(alTruthy(xaAirOptHInlineHasSiteP(blocks, 0, nb, candMap, xaAirFnName(fn)))))) {
 		return fn
 	} else {
 		valtbl := func() any {
@@ -4761,20 +4760,21 @@ func xaAirOptHTcDevirtFnsLoop(fns any, orig any, candMap any, acc any, chg any) 
 // become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
 // actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
 func xaAirOptHInlineLocalFns(funcs any, dataKinds any) any {
-	candMap := xaAirOptHInlineBuildCands(funcs, dataKinds, map[any]any{})
+	retsMap := xaAirOptHInlineBuildRetsMap(funcs, map[any]any{})
+	candMap := xaAirOptHInlineBuildCandsLoop(funcs, dataKinds, retsMap, map[any]any{})
 	if (alLen(candMap) == 0) {
 		return funcs
 	} else {
 		devirtFns := xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, nil, nil)
-		candMap2 := func() any { if alEq(devirtFns, funcs) { return candMap }; return xaAirOptHInlineBuildCands(devirtFns, dataKinds, map[any]any{}) }()
+		candMap2 := func() any { if alEq(devirtFns, funcs) { return candMap }; return xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap) }()
 		fixM1 := xaAirOptHFnSlotFixBuild(devirtFns)
 		pass1 := xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, nil, nil)
 		if alEq(pass1, devirtFns) {
 			return pass1
 		} else {
-			candP1 := xaAirOptHInlineBuildCands(pass1, dataKinds, map[any]any{})
+			candP1 := xaAirOptHInlineUpdateCands(devirtFns, pass1, dataKinds, retsMap, candMap2)
 			devirt2 := func() any { if (alLen(candP1) == 0) { return pass1 }; return xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, nil, nil) }()
-			candMap3 := func() any { if alEq(devirt2, pass1) { return candP1 }; return xaAirOptHInlineBuildCands(devirt2, dataKinds, map[any]any{}) }()
+			candMap3 := func() any { if alEq(devirt2, pass1) { return candP1 }; return xaAirOptHInlineUpdateCands(pass1, devirt2, dataKinds, retsMap, candP1) }()
 			fixM2 := xaAirOptHFnSlotFixBuild(devirt2)
 			if (alLen(candMap3) == 0) {
 				return devirt2
