@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-dw test-touch test-browser test-ml-cpu verify-web-core verify-db verify-dw
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-dw test-touch test-browser test-ml-cpu verify-web-core verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -934,31 +934,29 @@ verify-acr: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	printf '%s\n' bench/verify/acr/*.lean | xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-acr] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
 
-# Verify the six Init-only AlienMVC safety models with the same proof gate as verify-acr and verify-ml.
+# Verify the six Init-only AlienMVC safety models with the same proof gate as verify-acr and verify-ml, and the
+# extracted privacy chain: AlienPicPrivacyCert.lean is re-emitted from alienpic_privacy.aln by a driver built from a
+# private temp snapshot (nothing is written into the source tree) and must match byte for byte; then
+# `run_verify.aln --verify-acr-file` on it re-extracts PrivacyPolicyExtracted.lean from lib/privacy/policy.aln (any
+# stale byte fails), and runs the full static gate, `lean -DwarningAsError=true` and a 1-to-1 `#print axioms` audit
+# of every public theorem on all three files (PrivacyPolicyExtracted, PrivacySafety, AlienPicPrivacyCert).
 verify-mvc: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	./bench/verify/run_verify.aln --verify-acr-file bench/verify/mvc/AlienMvcSafety.lean; \
-	PV_TMP=$$(mktemp -d); trap 'rm -rf "$$PV_TMP" examples/alienpic/mvc/.verify_emit_cert.aln' EXIT; \
-	PV_ROOTS="privacy.policy/privacy-single-purpose-p,privacy.policy/privacy-valid-id-p,privacy.policy/privacy-valid-purp-mask-p,privacy.policy/privacy-valid-role-mask-p,privacy.policy/privacy-vis-code-ok,privacy.policy/privacy-purpose-ok,privacy.policy/privacy-consent-ok,privacy.policy/privacy-field-allowed-core,privacy.policy/privacy-public-sink-allowed-core,privacy.policy/privacy-shared-export-allowed-core,privacy.policy/privacy-filter-field-pairs"; \
-	./build/alien --expand-macros --file lib/privacy/policy.aln --lib-dir lib --out "$$PV_TMP/policy.expanded.aln"; \
-	./build/alien-lean --file "$$PV_TMP/policy.expanded.aln" --module PrivacyPolicyExtracted --roots "$$PV_ROOTS" --out "$$PV_TMP/PrivacyPolicyExtracted.lean"; \
-	cmp -s "$$PV_TMP/PrivacyPolicyExtracted.lean" bench/verify/privacy/PrivacyPolicyExtracted.lean || { echo "ERROR: bench/verify/privacy/PrivacyPolicyExtracted.lean is stale" >&2; exit 1; }; \
-	printf '(import result :as res)\n(import alienpic_privacy :as apriv)\n(def main () -> i64 (!io !fs)\n  (match (apriv/ap-emit-privacy-lean-cert) ((res/Err e) (progn (print-err e) 1)) ((res/Ok s) (progn (write-file "%s/AlienPicPrivacyCert.lean" s) 0))))\n' "$$PV_TMP" > examples/alienpic/mvc/.verify_emit_cert.aln; \
-	./build/alien --file examples/alienpic/mvc/.verify_emit_cert.aln --lib-dir lib --out-elf "$$PV_TMP/emit_cert" >/dev/null; \
-	rm -f examples/alienpic/mvc/.verify_emit_cert.aln; \
+	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
+	PV_TMP=$$(mktemp -d); MVC_PID=""; \
+	trap 'if [ -n "$$MVC_PID" ]; then kill "$$MVC_PID" 2>/dev/null || true; wait "$$MVC_PID" 2>/dev/null || true; fi; rm -rf "$$PV_TMP"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/mvc/AlienMvcSafety.lean > "$$PV_TMP/mvc.log" 2>&1 & MVC_PID=$$!; \
+	cp examples/alienpic/mvc/alienpic_privacy.aln examples/alienpic/mvc/alienpic_schema.aln examples/alienpic/mvc/alienpic_store.aln "$$PV_TMP/"; \
+	printf '(import result :as res)\n(import alienpic_privacy :as apriv)\n(def main () -> i64 (!io !fs)\n  (match (apriv/ap-emit-privacy-lean-cert) ((res/Err e) (progn (print-err e) 1)) ((res/Ok s) (progn (write-file "%s/AlienPicPrivacyCert.lean" s) 0))))\n' "$$PV_TMP" > "$$PV_TMP/emit_cert.aln"; \
+	./build/alien --file "$$PV_TMP/emit_cert.aln" --lib-dir lib --out-elf "$$PV_TMP/emit_cert" >/dev/null; \
 	"$$PV_TMP/emit_cert" --call main >/dev/null; \
 	cmp -s "$$PV_TMP/AlienPicPrivacyCert.lean" bench/verify/privacy/AlienPicPrivacyCert.lean || { echo "ERROR: bench/verify/privacy/AlienPicPrivacyCert.lean is stale vs alienpic_privacy.aln" >&2; exit 1; }; \
-	awk 'BEGIN{blk=0} {l=$$0; if(blk){if(sub(/.*-\//,"",l)){blk=0}else{next}} while(match(l,/\/-.*-\//)){l=substr(l,1,RSTART-1) substr(l,RSTART+RLENGTH)} if(sub(/\/-.*/,"",l)){blk=1} sub(/--.*/,"",l); print l}' bench/verify/privacy/PrivacySafety.lean bench/verify/privacy/AlienPicPrivacyCert.lean > "$$PV_TMP/code.lean"; \
-	! grep -Eq "(^|[^A-Za-z0-9_])(axiom|opaque|unsafe|native_decide|implemented_by|extern|sorry|admit)([^A-Za-z0-9_]|$$)" "$$PV_TMP/code.lean" || { echo "ERROR: forbidden Lean construct in bench/verify/privacy/" >&2; exit 1; }; \
-	lean -DwarningAsError=true bench/verify/privacy/PrivacyPolicyExtracted.lean -o "$$PV_TMP/PrivacyPolicyExtracted.olean"; \
-	LEAN_PATH="$$PV_TMP" lean -DwarningAsError=true bench/verify/privacy/PrivacySafety.lean -o "$$PV_TMP/PrivacySafety.olean" > "$$PV_TMP/safety.ax"; \
-	LEAN_PATH="$$PV_TMP" lean -DwarningAsError=true bench/verify/privacy/AlienPicPrivacyCert.lean -o "$$PV_TMP/AlienPicPrivacyCert.olean" > "$$PV_TMP/cert.ax"; \
-	awk 'BEGIN{inb=0; buf=""} /depends on axioms:/ { inb=1; buf=$$0; if(index(buf,"]")){ inb=0; check(buf) } next } inb { buf=buf " " $$0; if(index(buf,"]")){ inb=0; check(buf) } } function check(s, n,a,i){ sub(/.*\[/,"",s); sub(/\].*/,"",s); n=split(s,a,/[[:space:],]+/); for(i=1;i<=n;i++){ if(a[i]!="" && a[i]!="propext" && a[i]!="Classical.choice" && a[i]!="Quot.sound"){ print "DISALLOWED AXIOM: " a[i] > "/dev/stderr"; exit 1 } } }' "$$PV_TMP/safety.ax" "$$PV_TMP/cert.ax"; \
-	S_THMS=$$(grep -c "^theorem " bench/verify/privacy/PrivacySafety.lean); S_AX=$$(grep -Ec "depends on axioms:|does not depend on any axioms" "$$PV_TMP/safety.ax"); \
-	C_THMS=$$(grep -c "^theorem " bench/verify/privacy/AlienPicPrivacyCert.lean); C_AX=$$(grep -Ec "depends on axioms:|does not depend on any axioms" "$$PV_TMP/cert.ax"); \
-	[ "$$S_THMS" = "$$S_AX" ] && [ "$$C_THMS" = "$$C_AX" ] || { echo "ERROR: axiom audit count mismatch in bench/verify/privacy/" >&2; exit 1; }; \
-	echo "[OK] Privacy extracted chain: PrivacyPolicyExtracted.lean (fresh) + PrivacySafety.lean ($$S_THMS theorems, allowlist OK) + AlienPicPrivacyCert.lean ($$C_THMS theorems, fresh + allowlist OK), lean exit 0"
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/privacy/AlienPicPrivacyCert.lean; \
+	MVC_RC=0; wait "$$MVC_PID" || MVC_RC=$$?; MVC_PID=""; cat "$$PV_TMP/mvc.log"; \
+	[ "$$MVC_RC" = 0 ] || { echo "ERROR: proof gate rejected bench/verify/mvc/AlienMvcSafety.lean" >&2; exit 1; }; \
+	echo "[OK] Privacy extracted chain: PrivacyPolicyExtracted.lean (fresh) + PrivacySafety.lean + AlienPicPrivacyCert.lean (fresh), all public theorems axiom-audited, lean exit 0"
 
 # Verify the seven Init-only AlienWeb + AlienMVC Wave 6 safety models (W6-M1..W6-M7, docs/ALIEN-WEB-WAVE6-DESIGN.md
 # §6.2) with the same proof gate: static scan, the in-file `#print axioms` audit of every public theorem, the Wave 6
@@ -1001,6 +999,55 @@ verify-dw: build/alien-compiler build/alien build/alien-run
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/dw/DwOptProofs.lean ] || { echo "ERROR: missing bench/verify/dw/DwOptProofs.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/dw/DwOptProofs.lean
+
+# Verify the Init-only AlienTouch LazyList, Wave 3, ARM64/Wasm32 and C11 model proofs (lib/touch/verify_touch_theorems.lean)
+# with the canonical proof gate, including its AlienTouch headline-theorem manifest. FAILS, exit 1, if lean is missing.
+verify-touch: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f lib/touch/verify_touch_theorems.lean ] || { echo "ERROR: missing lib/touch/verify_touch_theorems.lean" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --verify-acr-file lib/touch/verify_touch_theorems.lean
+
+# Verify the AlienBrowser security theorems (lib/browser/verify_sec_theorems.lean) with the canonical proof gate.
+# FAILS, exit 1, if lean is missing.
+verify-browser: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f lib/browser/verify_sec_theorems.lean ] || { echo "ERROR: missing lib/browser/verify_sec_theorems.lean" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean
+
+# Fail unless bench/verify/contracts_demo.lean equals a fresh `alien-lean` extraction of contracts_demo.aln (shared by
+# verify-contracts and verify-domains).
+CONTRACTS_FRESH_SH = CD_TMP=$$(mktemp -d); trap 'rm -rf "$$CD_TMP"' EXIT; trap 'exit 1' HUP INT TERM; \
+	./build/alien-lean --file bench/verify/contracts_demo.aln --module ContractsDemo --out "$$CD_TMP/contracts_demo.lean" >/dev/null; \
+	cmp -s "$$CD_TMP/contracts_demo.lean" bench/verify/contracts_demo.lean || { echo "ERROR: bench/verify/contracts_demo.lean is stale (run build/alien-lean --file bench/verify/contracts_demo.aln --module ContractsDemo --out bench/verify/contracts_demo.lean)" >&2; exit 1; }; \
+	echo "[OK] bench/verify/contracts_demo.lean matches a fresh extraction of contracts_demo.aln"
+
+# Verify the auto-extracted contract proofs: contracts_demo.lean must be a fresh extraction of contracts_demo.aln,
+# then the canonical proof gate audits every public theorem. FAILS, exit 1, if lean is missing.
+verify-contracts: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	$(CONTRACTS_FRESH_SH); \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/contracts_demo.lean
+
+# Single-file domain proof gates that verify-domains runs in parallel (each also has its own standalone target:
+# verify-web-core, verify-wave6, verify-wave7, verify-db, verify-dw, verify-browser, verify-touch, verify-contracts).
+VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/AlienWebWave6Safety.lean \
+	bench/verify/web/AlienWebWave7Safety.lean bench/verify/db/AlienDbSafety.lean bench/verify/dw/DwOptProofs.lean \
+	lib/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean bench/verify/contracts_demo.lean
+
+# Run every single-file domain proof gate concurrently (VERIFY_JOBS workers) after one run_verify pre-build and the
+# contracts_demo.lean freshness check. FAILS, exit 1, if lean is missing or any gate rejects its file.
+verify-domains: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	for req in $(VERIFY_DOMAIN_FILES) bench/verify/web/AlienWebWave7Safety.pins tests/web/w7_vectors.sexp; do \
+		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
+	done; \
+	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
+	$(CONTRACTS_FRESH_SH); \
+	printf '%s\n' $(VERIFY_DOMAIN_FILES) | xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-domains] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
 
 # Verify the AlienOS Layer-0 microkernel Lean 4 formal proofs in bench/verify/os/ (Init-only, 0 sorry,
 # 0 custom axioms, 100% #print axioms audited) and the pure-Alien --verify extraction of os_spec_extract.aln.
@@ -1114,10 +1161,11 @@ sync-doc-links: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tools/scripts/sync-doc-links.aln
 
 # Verify the Alien-ML Lean 4 proofs bench/verify/ml/*.lean (arena/plan memory safety, lossless speculative decoding,
-# Q8_0/Q4 quantization bounds). Each file goes through `run_verify.aln --verify-acr-file`, the proof gate verify-acr
-# uses (its static scan, then `lean -DwarningAsError=true`, which must exit 0 and print nothing); then the m13 driver
-# checks theorem counts, the Neon R32 bypass regression (each fixture must fail that gate) and the gate again on each
-# file plus one `#print axioms` per theorem (every public theorem audited, standard axioms only).
+# Q8_0/Q4 quantization bounds) through the m13 driver: one parallel batch (VERIFY_JOBS workers) compiles and audits
+# each file exactly once with `run_verify.aln --verify-acr-file` (the verify-acr gate: static scan, then
+# `lean -DwarningAsError=true` with a synthetic `#print axioms` per public theorem, standard axioms only, and the gate's
+# audited count must equal the driver's own theorem count), alongside the gate's `--scan-lean-file` on each file and
+# the Neon R32 bypass regression (each fixture must fail that gate while plain lean compiles it silently).
 # FAILS, exit 1, if lean is missing, like verify-acr: the proofs are the point of this target.
 verify-ml: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -1126,15 +1174,17 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 		[ -f "bench/verify/ml/$$req.lean" ] || { echo "ERROR: missing bench/verify/ml/$$req.lean" >&2; exit 1; }; \
 	done; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
-	printf '%s\n' bench/verify/ml/*.lean | xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-ml] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}; \
-	build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean
+	build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean --jobs "$(VERIFY_JOBS)"
 
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
-# Note: verify-crypto already runs all 24 crypto Lean files + drift checks, so verify-crypto-lean is not repeated here.
-verify: all verify-acr verify-ml verify-crypto verify-mvc verify-web-core verify-wave6 verify-wave7 verify-db verify-dw verify-os
+# Note: verify-crypto already runs all 24 crypto Lean files + drift checks, so verify-crypto-lean is not repeated here,
+# and verify-domains already runs every single-file domain gate (web-core, wave6, wave7, db, dw, browser, touch,
+# contracts) in parallel. With UPDATE_BENCH_DOCS=0 (gate mode) run_verify extracts once and writes its JSON to a temp
+# file, leaving the tracked bench/verify/verif_results.json and docs untouched; otherwise (benchmark mode) it reports
+# the median of 5 extractions, rewrites verif_results.json and regenerates the benchmark docs itself.
+verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 ./bench/verify/run_verify.aln
-	@if [ "$${UPDATE_BENCH_DOCS:-1}" = "1" ]; then $(MAKE) update-bench-docs; fi
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 
 # Run 7-language head-to-head benchmark (Alien vs Python vs Node.js vs C vs Rust vs Go vs Erlang)
 # bench/run_bench.aln gates update-bench-docs on full 7-language runs and honors UPDATE_BENCH_DOCS=0.

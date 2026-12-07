@@ -10,8 +10,9 @@
 ;;;      in the leaf, hardware, SDK, reference-kernel, or Wasm backend and adapter source (`model-anchors`).
 ;;;      The T35..T38 pins quote whole definitions or guards with their neighbors, never test assertions.
 ;;;   3. Canonical `run_verify.aln --scan-lean-file` on all 6 modules + `--verify-native` on os_spec_extract.aln.
-;;;   4. With `lean` on PATH: builds all 6 modules in dependency order with `lean -DwarningAsError=true` into
-;;;      an isolated temp dir, runs `#print axioms` on EVERY public theorem across all 6 files (joining
+;;;   0. Every module is read once into a private 0700 temp snapshot; every later step reads only that snapshot.
+;;;   4. With `lean` on PATH: builds all 6 snapshots with `lean -DwarningAsError=true` into an isolated temp dir in
+;;;      dependency waves (independent modules in parallel via sh/run-parallel), runs `#print axioms` on EVERY public theorem across all 6 files (joining
 ;;;      multi-line wrapped reports and allowing only `propext`, `Quot.sound`, `Classical.choice`), runs
 ;;;      `run_verify.aln --verify-acr-file` on `AlienOSModel.lean`, and runs `build/alien --verify --json`
 ;;;      on `os_spec_extract.aln` (0 sorry).
@@ -473,10 +474,10 @@
 ;; Step 1: Pure static audit of all bench/verify/os/*.lean modules
 ;; ---------------------------------------------------------------------------
 
-;; Audit one Lean file statically; returns `#(ok pub-names priv-cnt err-msg)`.
-(def- audit-file-static ((mod str)) -> (vec any) (!fs-ro !try)
+;; Audit the private snapshot of one Lean file in src-dir statically; returns `#(ok pub-names priv-cnt err-msg)`.
+(def- audit-file-static ((src-dir str) (mod str)) -> (vec any) (!fs-ro !try)
   (let* ((path (cat "bench/verify/os/" mod ".lean"))
-         (raw (sh/read-file-or path "")))
+         (raw (sh/read-file-or (sh/path-join src-dir (cat mod ".lean")) "")))
     (if (equal raw "")
       (vec nil nil 0 (cat "missing or empty " path))
       (let* ((em (count-em-dash raw 0 0))
@@ -505,19 +506,19 @@
                (vec nil nil 0 (cat path ": theorem keyword count mismatch")))
               (t (vec t pubs privs "")))))))))
 
-;; Statically audit every module in list; returns `#(ok all-pub-names total-privs err-msg)`.
-(def- audit-all-static ((mods (list str)) (pubs (list str)) (privs i64)) -> (vec any) (!io !fs-ro !try)
+;; Statically audit every module snapshot in list; returns `#(ok all-pub-names total-privs err-msg)`.
+(def- audit-all-static ((src-dir str) (mods (list str)) (pubs (list str)) (privs i64)) -> (vec any) (!io !fs-ro !try)
   (if (null mods)
     (vec t pubs privs "")
     (let* ((m (car mods))
-           (r (audit-file-static m)))
+           (r (audit-file-static src-dir m)))
       (if (not (at r 0))
         (vec nil nil 0 (at r 3))
         (let ((mpubs (at r 1))
               (mpriv (at r 2)))
           (print (cat "[PASS] static-audit bench/verify/os/" m ".lean (" (str (len mpubs))
                       " public, " (str mpriv) " private, 0 forbidden)"))
-          (audit-all-static (cdr mods) (append pubs mpubs) (fx+ privs mpriv)))))))
+          (audit-all-static src-dir (cdr mods) (append pubs mpubs) (fx+ privs mpriv)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Step 2 & 3: Native verifier, Lean 4 kernel build, `#print axioms`, `--verify`
@@ -533,26 +534,53 @@
       (progn (print (cat "[PASS] verify-native " (os-spec-path) ": " (s/trim out))) t)
       (progn (print-err (cat "[FAIL] verify-native " (os-spec-path) ": " out (at res 2))) nil))))
 
-;; Compile one Lean module into `tmp-dir` with `-DwarningAsError=true`.
-(def- build-lean-mod ((lean str) (tmp-dir str) (mod str)) -> bool (!io !fs-ro !exec)
-  (let* ((src (cat "bench/verify/os/" mod ".lean"))
-         (olean (sh/path-join tmp-dir (cat mod ".olean")))
-         (argv (list lean "-DwarningAsError=true" "-o" olean src))
-         (res (sh/exec-env (list (cons "LEAN_PATH" tmp-dir)) argv ""))
-         (rc (at res 0))
-         (out (s/trim (at res 1)))
-         (err (s/trim (at res 2))))
+;; Per-job time limit in seconds for every Lean build, gate and `--verify` subprocess.
+(def- job-timeout-secs () -> i64 1800)
+
+;; Copy every module once from bench/verify/os/ into the private src-dir snapshot (0600), so the static audit, the
+;; canonical scan, the Lean builds and the canonical gate all read the exact same bytes (no file-swap TOCTOU window).
+(def- snapshot-modules ((src-dir str) (mods (list str))) -> str (!fs !try)
+  (if (null mods)
+    ""
+    (let* ((m (car mods))
+           (raw (sh/read-file-or (cat "bench/verify/os/" m ".lean") "")))
+      (cond
+        ((equal raw "") (cat "missing or empty bench/verify/os/" m ".lean"))
+        ((not (sh/write-atomic (sh/path-join src-dir (cat m ".lean")) raw 384))
+         (cat "cannot snapshot bench/verify/os/" m ".lean"))
+        (t (snapshot-modules src-dir (cdr mods)))))))
+
+;; sh/run-parallel job compiling snapshot module mod to `<olean-dir>/<mod>.olean` with `-DwarningAsError=true`.
+(def- lean-build-job ((lean str) (src-dir str) (olean-dir str) (mod str)) -> any
+  (vec mod (list lean "-DwarningAsError=true" "-R" src-dir "-o" (sh/path-join olean-dir (cat mod ".olean"))
+                 (sh/path-join src-dir (cat mod ".lean")))
+       (list (cons "LEAN_PATH" olean-dir)) nil (job-timeout-secs)))
+
+;; Index sh/run-parallel results #(id rc stdout stderr ms) by job id into acc.
+(def- index-results ((rs (list any)) (acc (map str any))) -> (map str any)
+  (if (null rs) acc (index-results (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+;; Run one wave of independent jobs in parallel and fold their results into acc.
+(def- run-wave ((specs (list any)) (acc (map str any))) -> (map str any) (!io !fs-ro !exec !actors !try)
+  (index-results (sh/run-parallel 16 specs) acc))
+
+;; True when build job mod exited 0 with no output; prints its verdict.
+(def- build-ok-p ((m (map str any)) (mod str)) -> bool !io
+  (let* ((r (if (has m mod) (get m mod) (vec mod 127 "" "did not run" 0)))
+         (rc (at r 1))
+         (out (s/trim (at r 2)))
+         (err (s/trim (at r 3)))
+         (src (cat "bench/verify/os/" mod ".lean")))
     (if (and (fx= rc 0) (equal out "") (equal err ""))
-      (progn (print (cat "[PASS] lean -DwarningAsError=true " src)) t)
+      (progn (print (cat "[PASS] lean -DwarningAsError=true " src " (" (str (at r 4)) " ms)")) t)
       (progn (print-err (cat "[FAIL] lean " src " (exit " (str rc) "): " out " " err)) nil))))
 
-;; Compile all ordered Lean modules sequentially into `tmp-dir`.
-(def- build-all-lean ((lean str) (tmp-dir str) (mods (list str))) -> bool (!io !fs-ro !exec)
-  (cond
-    ((null mods) t)
-    ((build-lean-mod lean tmp-dir (car mods))
-     (build-all-lean lean tmp-dir (cdr mods)))
-    (t nil)))
+;; True when every build job in mods succeeded (checks all, so every failure is reported).
+(def- builds-ok-p ((m (map str any)) (mods (list str))) -> bool !io
+  (if (null mods)
+    t
+    (let ((ok (build-ok-p m (car mods))))
+      (and (builds-ok-p m (cdr mods)) ok))))
 
 ;; Filter out exact local `import <AllowedMod>` lines so `run_verify.aln --scan-lean-file` can audit the full body.
 (def- strip-local-imports ((lines (list str)) (acc (list str))) -> (list str)
@@ -564,13 +592,14 @@
                            (not (null (member (car (cdr ws)) (allowed-imports)))))))
       (strip-local-imports (cdr lines) (if local-imp acc (cons ln acc))))))
 
-;; Run `run_verify.aln --scan-lean-file` on a temp copy of each module with only exact allowed local imports stripped.
-(def- canonical-scan-all ((runner str) (tmp-dir str) (mods (list str))) -> bool (!io !fs !exec !try)
+;; Run `run_verify.aln --scan-lean-file` on a temp copy of each module snapshot with only exact allowed local imports
+;; stripped.
+(def- canonical-scan-all ((runner str) (src-dir str) (tmp-dir str) (mods (list str))) -> bool (!io !fs !exec !try)
   (if (null mods)
     t
     (let* ((m (car mods))
            (src (cat "bench/verify/os/" m ".lean"))
-           (raw (sh/read-file-or src ""))
+           (raw (sh/read-file-or (sh/path-join src-dir (cat m ".lean")) ""))
            (filtered (cat (string-join (strip-local-imports (s/split-lines raw) nil) "\n") "\n"))
            (tmp-f (sh/path-join tmp-dir (cat m ".scan.lean"))))
       (if (not (sh/write-atomic tmp-f filtered 420))
@@ -578,7 +607,7 @@
         (let* ((argv (list runner "bench/verify/run_verify.aln" "--scan-lean-file" tmp-f))
                (res (sh/exec-cmd argv "")))
           (if (fx= (at res 0) 0)
-            (canonical-scan-all runner tmp-dir (cdr mods))
+            (canonical-scan-all runner src-dir tmp-dir (cdr mods))
             (progn (print-err (cat "[FAIL] canonical-scan " src ": " (at res 1) (at res 2))) nil)))))))
 
 ;; Run `#print axioms` on every public theorem and require 1-to-1 name match with standard axioms only.
@@ -601,45 +630,61 @@
                              " public theorems verified 1-to-1 (standard axioms only, 0 sorryAx)")) t)
           (progn (print-err (cat "[FAIL] #print axioms audit: rc=" (str rc) " " (at chk 2) " err=" err)) nil))))))
 
-;; Run canonical `run_verify.aln --verify-acr-file` on zero-import `AlienOSModel.lean`.
-(def- check-canonical-gate ((runner str)) -> bool (!io !fs-ro !exec)
-  (let* ((argv (list runner "bench/verify/run_verify.aln" "--verify-acr-file"
-                     "bench/verify/os/AlienOSModel.lean"))
-         (res (sh/exec-cmd argv "")))
-    (if (fx= (at res 0) 0)
-      (progn (print (cat "[PASS] canonical gate AlienOSModel.lean: " (s/trim (at res 1)))) t)
-      (progn (print-err (cat "[FAIL] canonical gate AlienOSModel.lean: " (at res 1) (at res 2))) nil))))
+;; Job running the canonical `run_verify.aln --verify-acr-file` on the zero-import `AlienOSModel.lean` snapshot.
+(def- canonical-gate-job ((runner str) (src-dir str)) -> any
+  (vec "gate" (list runner "bench/verify/run_verify.aln" "--verify-acr-file" (sh/path-join src-dir "AlienOSModel.lean"))
+       nil nil (job-timeout-secs)))
 
-;; Run `build/alien --verify --json` on os_spec_extract.aln and assert 0 sorry.
-(def- check-lean-spec ((alien str)) -> bool (!io !fs-ro !exec)
-  (let* ((argv (list alien "--file" (os-spec-path) "--verify" "--json"))
-         (res (sh/exec-cmd argv ""))
-         (rc (at res 0))
-         (out (at res 1)))
-    (if (and (fx= rc 0) (s/contains out "\"ok\":true") (s/contains out "\"lean_exit\":0")
+;; Check the canonical gate job result.
+(def- check-canonical-gate ((m (map str any))) -> bool !io
+  (let ((r (get m "gate")))
+    (if (and (fx= (at r 1) 0) (s/contains (at r 2) "[OK] AlienOSModel.lean: "))
+      (progn (print (cat "[PASS] canonical gate AlienOSModel.lean: " (s/trim (at r 2)))) t)
+      (progn (print-err (cat "[FAIL] canonical gate AlienOSModel.lean: " (at r 2) (at r 3))) nil))))
+
+;; Job running `build/alien --verify --json` on os_spec_extract.aln.
+(def- lean-spec-job ((alien str)) -> any
+  (vec "spec" (list alien "--file" (os-spec-path) "--verify" "--json") nil nil (job-timeout-secs)))
+
+;; Check the `--verify` job result: exit 0, ok, lean exit 0 and 0 sorry.
+(def- check-lean-spec ((m (map str any))) -> bool !io
+  (let* ((r (get m "spec"))
+         (out (at r 2)))
+    (if (and (fx= (at r 1) 0) (s/contains out "\"ok\":true") (s/contains out "\"lean_exit\":0")
              (s/contains out "\"sorry\":0"))
       (progn (print (cat "[PASS] alien --verify " (os-spec-path) ": " (s/trim out))) t)
-      (progn (print-err (cat "[FAIL] alien --verify " (os-spec-path) ": " out (at res 2))) nil))))
+      (progn (print-err (cat "[FAIL] alien --verify " (os-spec-path) ": " out (at r 3))) nil))))
 
-;; Execute canonical static scan on all 6 modules (works without lean).
-(def- run-canonical-scan ((runner str)) -> bool (!io !fs !exec !try)
+;; Execute canonical static scan on all 6 module snapshots (works without lean).
+(def- run-canonical-scan ((runner str) (src-dir str)) -> bool (!io !fs !exec !try)
   (sh/with-temp-dir "os-formal-scan"
     (lambda ((tmp-dir str))
-      (if (canonical-scan-all runner tmp-dir (os-lean-modules))
+      (if (canonical-scan-all runner src-dir tmp-dir (os-lean-modules))
         (progn (print "[PASS] canonical run_verify.aln --scan-lean-file on all 6 modules (0 forbidden, 0 core-shadows)") t)
         nil))))
 
-;; Execute all Lean 4 kernel checks inside an isolated temporary directory.
-(def- run-lean-checks ((lean str) (alien str) (runner str) (pubs (list str))) -> i64
-                      (!io !fs !exec !try)
-  (sh/with-temp-dir "os-formal-verify"
-    (lambda ((tmp-dir str))
-      (if (and (build-all-lean lean tmp-dir (os-lean-modules))
-               (run-axioms-audit lean tmp-dir pubs)
-               (check-canonical-gate runner)
-               (check-lean-spec alien))
-        0
-        1))))
+;; Execute all Lean 4 kernel checks on the snapshot in dependency waves, independent jobs in parallel: AlienOSModel;
+;; then CapProofs, FrameProofs, IpcProofs and the canonical gate; then MovePageProofs; then KernelInvariants with
+;; the `--verify` extraction of os_spec_extract.aln; then the 1-to-1 `#print axioms` audit of every public theorem.
+(def- run-lean-checks ((lean str) (alien str) (runner str) (pubs (list str)) (src-dir str) (olean-dir str)) -> i64
+                      (!io !fs !exec !actors !try)
+  (let* ((bj (lambda ((mod str)) -> any (lean-build-job lean src-dir olean-dir mod)))
+         (m1 (run-wave (list (bj "AlienOSModel")) (map)))
+         (ok1 (builds-ok-p m1 (list "AlienOSModel")))
+         (m2 (if ok1
+               (run-wave (list (bj "CapProofs") (bj "FrameProofs") (bj "IpcProofs") (canonical-gate-job runner src-dir)) m1)
+               m1))
+         (ok2 (and ok1 (builds-ok-p m2 (list "CapProofs" "FrameProofs" "IpcProofs"))))
+         (m3 (if ok2 (run-wave (list (bj "MovePageProofs")) m2) m2))
+         (ok3 (and ok2 (builds-ok-p m3 (list "MovePageProofs"))))
+         (m4 (if ok3 (run-wave (list (bj "KernelInvariants") (lean-spec-job alien)) m3) m3))
+         (ok4 (and ok3 (builds-ok-p m4 (list "KernelInvariants")))))
+    (if (and ok4
+             (run-axioms-audit lean olean-dir pubs)
+             (check-canonical-gate m4)
+             (check-lean-spec m4))
+      0
+      1)))
 
 ;; Verify that every .lean file in bench/verify/os/ is listed in os-lean-modules (no unaudited files).
 (def- check-all-lean-covered () -> bool (!io !fs-ro !exec)
@@ -1238,15 +1283,29 @@
     (progn (print-err (cat "[FAIL] model anchor drift: " (car errs) " (update the Lean model and anchor)"))
            (print-anchor-errs (cdr errs)))))
 
-;; Entrypoint: runs scanner self-test + static + native checks always, then Lean 4 checks when lean is on PATH.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
+;; Entrypoint: snapshots the modules into a private temp dir, then runs the checks of os-formal-main on it.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (sh/with-temp-dir "os-formal"
+    (lambda ((tmp str)) -> i64
+      (let ((src-dir (sh/path-join tmp "src"))
+            (olean-dir (sh/path-join tmp "olean")))
+        (if (and (sh/mkdir-p src-dir) (sh/mkdir-p olean-dir))
+          (os-formal-main src-dir olean-dir)
+          (progn (print-err "[FAIL] os-formal: cannot create snapshot directories") 1))))))
+
+;; Runs scanner self-test + static + native checks always, then Lean 4 checks when lean is on PATH, all on the
+;; private module snapshot in src-dir.
+(def- os-formal-main ((src-dir str) (olean-dir str)) -> i64 (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (require-lean (not (null (member "--require-lean" args))))
          (alien (sh/abs-path "build/alien"))
          (runner (sh/abs-path "build/alien-run"))
          (scan-ok (run-scanner-self-tests))
          (covered (if scan-ok (check-all-lean-covered) nil))
-         (st (if covered (audit-all-static (os-lean-modules) nil 0) (vec nil nil 0 "pre-check failed"))))
+         (snap-err (if covered (snapshot-modules src-dir (os-lean-modules)) "pre-check failed"))
+         (st (if (equal snap-err "")
+               (audit-all-static src-dir (os-lean-modules) nil 0)
+               (vec nil nil 0 snap-err))))
     (cond
       ((not (at st 0)) (progn (print-err (cat "[FAIL] " (at st 3))) 1))
       ((not (fx= (len (at st 1)) (expected-public-theorems)))
@@ -1270,7 +1329,7 @@
       ((not (check-model-anchors)) 1)
       ((not (sh/exec-p alien)) (progn (print-err "[FAIL] build/alien not found") 1))
       ((not (sh/exec-p runner)) (progn (print-err "[FAIL] build/alien-run not found") 1))
-      ((not (run-canonical-scan runner)) 1)
+      ((not (run-canonical-scan runner src-dir)) 1)
       ((not (check-native-spec alien)) 1)
       (t
        (let ((lean (find-on-path "lean"))
@@ -1285,7 +1344,7 @@
               (progn (print-err "[FAIL] os-formal: lean not found on PATH (--require-lean)") 1)
               (progn (print "[SKIP] os-formal: lean not found") 0)))
            (t
-            (let ((rc (run-lean-checks lean alien runner (at st 1))))
+            (let ((rc (run-lean-checks lean alien runner (at st 1) src-dir olean-dir)))
               (if (fx= rc 0)
                 (progn
                   (print (cat "[PASS] os-formal: 6 Lean modules (" (str npub) " public / "

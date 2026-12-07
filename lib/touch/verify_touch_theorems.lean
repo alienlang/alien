@@ -1,5 +1,3 @@
-import Lean
-
 /-! Integer model of TOUCH §4.2. Divisions use `Int.ediv`; on the
 accepted branch every runtime dividend is nonnegative, so truncating and
 Euclidean division agree. The model does not assume C11 equivalence. -/
@@ -41,12 +39,12 @@ def window (total viewport h scale overscan raw : Int) : Int × Int :=
 def logicalBase (origin span content surface : Int) : Int :=
   clamp (origin - (surface - span) / 2) 0 (max 0 (content - surface))
 
-private theorem clamp_bounds (x lo hi : Int) (ordered : lo ≤ hi) :
+theorem clamp_bounds (x lo hi : Int) (ordered : lo ≤ hi) :
     lo ≤ clamp x lo hi ∧ clamp x lo hi ≤ hi := by
   unfold clamp
   split <;> (try split) <;> omega
 
-private theorem max_rows_nonneg (scale h : Int) (hs : 0 < scale) (hh : 0 < h) :
+theorem max_rows_nonneg (scale h : Int) (hs : 0 < scale) (hh : 0 < h) :
     0 ≤ maxRows scale h :=
   Int.le_min.mpr ⟨by decide, Int.ediv_nonneg (Int.ediv_nonneg (by decide) (by omega)) (by omega)⟩
 
@@ -77,7 +75,7 @@ theorem mob_lazy_guard_theorem (total viewport h scale : Int)
     mobLazyCheck total viewport h scale = -11 := by
   simp [mobLazyCheck, reject]
 
-private theorem visible_order (total viewport h raw : Int)
+theorem visible_order (total viewport h raw : Int)
     (ht : 0 ≤ total) (hv : 0 ≤ viewport) (hh : 0 < h) :
     0 ≤ (visible total viewport h raw).1 ∧
     (visible total viewport h raw).1 ≤ (visible total viewport h raw).2 ∧
@@ -224,8 +222,9 @@ theorem mob_lazy_window_runway (total viewport h scale overscan raw : Int)
     rw [Int.sub_mul]
     omega
 
--- Keep the tight remaining-budget fixture in step with the runtime gate.
-#guard window 500 4048 16 16 64 1600 == (99, 355)
+-- Keep the tight remaining-budget fixture in step with the runtime gate (kernel-checked, not `#guard`).
+theorem mob_lazy_window_tight_budget_fixture :
+    window 500 4048 16 16 64 1600 = (99, 355) := by decide
 
 -- =============================================================================
 -- Wave 3 Core Invariants (docs/TOUCH-WAVE3.md §A.4, §A.5.3, §A.5.4)
@@ -900,6 +899,7 @@ theorem android_offset_reposition_size_invariant (l r t b dx dy : Int) :
 #print axioms mob_lazy_success_bounds
 #print axioms mob_lazy_surface_runway
 #print axioms mob_lazy_window_runway
+#print axioms mob_lazy_window_tight_budget_fixture
 #print axioms wave3_event10_permanent_hole
 #print axioms wave3_legacy_rejects_wave3_events
 #print axioms wave3_deeplink_singleton_required
