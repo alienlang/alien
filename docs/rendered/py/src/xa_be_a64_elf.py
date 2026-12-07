@@ -2502,7 +2502,8 @@ def xa_be_a64_peephole_core_sv(ir_list, safe_slot_min, has_jtbl_p, call_use_m, s
             None
         )
         ir2d = xa_be_a64_peep_strip_dead_blks(ir2)
-        ir3 = xa_be_a64_peep_dce_retarget(ir2d, nth(1, info), call_use_m)
+        flag_m2 = nth(1, xa_be_a64_peep_label_info_ex(ir2d, {}, {}, {}, {}, {}))
+        ir3 = xa_be_a64_peep_dce_retarget(ir2d, flag_m2, call_use_m)
         return xa_be_a64_peep_mvclr_opt(ir3, sv_m)
 
 # Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing).
