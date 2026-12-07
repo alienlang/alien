@@ -2649,7 +2649,7 @@ func xaAirOptHlFnsLoop(fns any, dataKinds any, acc any) any {
 		return xaAirOptHlFnsLoop(
 			alTail(fns),
 			dataKinds,
-			alCons(xaAirOptLFn(xaAirH2lFnWithData(xaAirOptHFn(alHead(fns)), dataKinds)), acc),
+			alCons(xaAirOptLFn(xaAirH2lFnWithData(xaAirOptHFnDk(alHead(fns), dataKinds), dataKinds)), acc),
 		)
 	}
 }

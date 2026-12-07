@@ -5126,7 +5126,7 @@ func xaBeA64ParFusedChunkLoop(hfuncs any, dataKinds any, funs any, topFn any, pr
 	if (hfuncs == nil) {
 		return []any{mod, sst, jitP, bcloSeen, bcloAcc, rtAcc}
 	} else {
-		afn1 := xaAirOptHFn(alHead(hfuncs))
+		afn1 := xaAirOptHFnDk(alHead(hfuncs), dataKinds)
 		afn2 := xaAirH2lFnWithData(afn1, dataKinds)
 		afn3 := xaAirOptLFn(afn2)
 		afn4 := func() any { if (prof == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, funs, topFn) }()

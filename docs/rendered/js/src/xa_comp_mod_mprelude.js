@@ -2336,7 +2336,7 @@ function xaAirOptHlFnsLoop(fns, dataKinds, acc) {
   if ((fns === null)) {
     return reverse(acc);
   } else {
-    return xaAirOptHlFnsLoop(tail(fns), dataKinds, cons(xaAirOptLFn(xaAirH2lFnWithData(xaAirOptHFn(head(fns)), dataKinds)), acc));
+    return xaAirOptHlFnsLoop(tail(fns), dataKinds, cons(xaAirOptLFn(xaAirH2lFnWithData(xaAirOptHFnDk(head(fns), dataKinds), dataKinds)), acc));
   }
 }
 

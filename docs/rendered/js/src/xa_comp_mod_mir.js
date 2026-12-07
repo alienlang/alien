@@ -970,7 +970,7 @@ function xaAirParVhlList(fns, dataKinds, vctx, acc) {
   if ((fns === null)) {
     return reverse(acc);
   } else {
-    const afn1 = xaAirOptHFn(head(fns));
+    const afn1 = xaAirOptHFnDk(head(fns), dataKinds);
     const _vr1 = (
       (vctx === null)
         ? null

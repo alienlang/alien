@@ -2026,7 +2026,10 @@ def xa_air_opt_hl_fns_loop(fns, data_kinds, acc):
     if (fns is None):
         return reverse(acc)
     else:
-        return xa_air_opt_hl_fns_loop(tail(fns), data_kinds, cons(xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn(head(fns)), data_kinds)), acc))
+        return xa_air_opt_hl_fns_loop(tail(fns), data_kinds, cons(
+            xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(head(fns), data_kinds), data_kinds)),
+            acc
+        ))
 
 # Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions.
 def xa_air_opt_hl_par_chunk(task):
