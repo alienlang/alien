@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 260 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 271 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1079,8 +1079,8 @@ function xat21ParamEnv(ps, env, tvs) {
   }
 }
 
-/** Forget every symbol a pattern binds, typing `(: v T)` binders with `T`. */
-function xat21PatEnv(pat, env, tvs) {
+/** Forget every variable a `match` pattern binds, typing `(: v T)` binders with `T` and skipping constructor heads. */
+function xat21PatEnv(pat, env, tvs, st) {
   if ((pairp(pat) &&
     al_truthy(xat21Is(head(pat), ":")) &&
     (xat21Plen(pat) === 3n) &&
@@ -1088,12 +1088,43 @@ function xat21PatEnv(pat, env, tvs) {
     return xat21EnvBind(env, nth(1n, pat), xat21DeclTy(nth(2n, pat), tvs));
   } else if ((pairp(pat) && al_truthy(xat21Is(head(pat), "quote")))) {
     return env;
+  } else if ((pairp(pat) && al_truthy(xat21NameP(head(pat))))) {
+    return xat21PatListEnv(tail(pat), env, tvs, st);
   } else if (pairp(pat)) {
-    return xat21PatEnv(tail(pat), xat21PatEnv(head(pat), env, tvs), tvs);
-  } else if (al_truthy(xat21NameP(pat))) {
+    return xat21PatEnv(tail(pat), xat21PatEnv(head(pat), env, tvs, st), tvs, st);
+  } else if ((al_truthy(xat21NameP(pat)) &&
+    (!(al_equal(xat21Lc(pat), "_"))) &&
+    (!(al_at(st, 7n)).has(xat21Lc(pat))))) {
     return xat21EnvBind(env, pat, null);
   } else {
     return env;
+  }
+}
+
+/** Bind variables across sub-patterns of a compound `match` pattern. */
+function xat21PatListEnv(ps, env, tvs, st) {
+  if ((!pairp(ps))) {
+    return env;
+  } else {
+    return xat21PatListEnv(tail(ps), xat21PatEnv(head(ps), env, tvs, st), tvs, st);
+  }
+}
+
+/** Bind every name of an `mv-let` / `bind` binder list (with optional `(: v T)` or `(v T)` annotations). */
+function xat21VarsEnv(vs, env, tvs) {
+  if ((!pairp(vs))) {
+    return env;
+  } else if ((pairp(head(vs)) &&
+    al_truthy(xat21Is(head(head(vs)), ":")) &&
+    (xat21Plen(head(vs)) === 3n) &&
+    al_truthy(xat21NameP(nth(1n, head(vs)))))) {
+    return xat21VarsEnv(tail(vs), xat21EnvBind(env, nth(1n, head(vs)), xat21DeclTy(nth(2n, head(vs)), tvs)), tvs);
+  } else if ((pairp(head(vs)) && al_truthy(xat21NameP(head(head(vs)))) && pairp(tail(head(vs))))) {
+    return xat21VarsEnv(tail(vs), xat21EnvBind(env, head(head(vs)), xat21DeclTy(head(tail(head(vs))), tvs)), tvs);
+  } else if (al_truthy(xat21NameP(head(vs)))) {
+    return xat21VarsEnv(tail(vs), xat21EnvBind(env, head(vs), null), tvs);
+  } else {
+    return xat21VarsEnv(tail(vs), env, tvs);
   }
 }
 
@@ -1322,7 +1353,7 @@ function xat21WalkBinds(bs, env, cx, acc, seq, out) {
 /** Walk `mv-let` / `bind`: `(head (vars) init body...)`, vars unknown-typed in the body. */
 function xat21WalkMv(e, env, cx, acc) {
   const ri = xat21Walk(nth(2n, e), env, cx, acc);
-  const env2 = xat21PatEnv(nth(1n, e), env, al_at(cx, 2n));
+  const env2 = xat21VarsEnv(nth(1n, e), env, al_at(cx, 2n));
   const rb = xat21WalkList(tail(tail(tail(e))), env2, cx, tail(ri), null);
   return cons(cons(head(e), cons(nth(1n, e), cons(head(ri), head(rb)))), tail(rb));
 }
@@ -1357,7 +1388,7 @@ function xat21WalkClauses(cs, env, cx, acc, out) {
   } else if ((!(pairp(head(cs)) && al_truthy(xat21PlistP(head(cs)))))) {
     return xat21WalkClauses(tail(cs), env, cx, acc, cons(head(cs), out));
   } else {
-    const rb = xat21WalkList(tail(head(cs)), xat21PatEnv(head(head(cs)), env, al_at(cx, 2n)), cx, acc, null);
+    const rb = xat21WalkList(tail(head(cs)), xat21PatEnv(head(head(cs)), env, al_at(cx, 2n), al_at(cx, 0n)), cx, acc, null);
     return xat21WalkClauses(tail(cs), env, cx, tail(rb), cons(cons(head(head(cs)), head(rb)), out));
   }
 }
@@ -1425,7 +1456,13 @@ function xat21SpecialHeadP(h) {
                     al_equal(s, "match") ||
                     (
                       al_equal(s, "recv-match") ||
-                      (al_equal(s, "case") || (al_equal(s, "progn") || al_equal(s, "if")))
+                      (
+                        al_equal(s, "case") ||
+                        (
+                          al_equal(s, "progn") ||
+                          (al_equal(s, "if") || (al_equal(s, "cond") || (al_equal(s, "and") || al_equal(s, "or"))))
+                        )
+                      )
                     )
                   )
                 )
@@ -2792,7 +2829,19 @@ function xat21LabelTrait(lb) {
  * method's trait when the receiver type is unknown; 0 for a statically known non-dyn receiver.
  */
 function xat21FactorSize(f, table, st) {
-  const ty = al_at(f, 2n);
+  const raw = (
+    ((al_at(f, 2n) === null) || vecp(al_at(f, 2n)))
+      ? al_at(f, 2n)
+      : xat21NormTy(al_at(f, 2n), st, 16n)
+  );
+  const ty = (() => {
+    const uq = xat21Unq(raw);
+    if ((uq === null)) {
+      return raw;
+    } else {
+      return uq;
+    }
+  })();
   if ((pairp(ty) && al_truthy(xat21Is(head(ty), "dyn")))) {
     const g = al_map_get_or(table, xat21Gkey(xat21Spec(head(tail(ty))), st), null);
     if ((g === null)) {
@@ -2882,7 +2931,7 @@ function xat21DynDesugar(forms, pre, reach) {
         const w2 = xat21WalkAll(forms, st, reach, al_at(tab, 0n), [null, null], null, null, null);
         const body = xat21FinishForms(al_at(w2, 0n), al_at(w2, 2n), st, al_at(tab, 0n), al_at(tab, 2n), null);
         const gf = xat21GenForms(al_at(tab, 1n), null, null);
-        const out = xat21App(head(gf), xat21App(body, tail(gf)));
+        const out = xat21App(head(gf), xat21App(body, xat21RwDynList(tail(gf), st, al_at(tab, 0n), null)));
         const idx = xat21CgIndex(out, xat21Collect(out), new Map(), new Map());
         return xat21LetOk((_d8(xat21ChkD8(mapKeys(head(idx)), idx)))(), cons(true, out));
       })());
@@ -2923,6 +2972,12 @@ function xat21MsgFree(ctx, n) {
 /** @returns {string} */
 function xat21MsgReserved(b) {
   return ("Invalid binder " + xat21Lc(b) + ": the __xa_ prefix is reserved");
+}
+
+/** Duplicate binder in a predicate `let` or `lambda`. */
+/** @param {string} what @param {string} form @param {string} ctx @returns {string} */
+function xat21MsgDup(what, nm, form, ctx) {
+  return ("Duplicate " + what + " " + xat21Lc(nm) + " in " + form + " in " + ctx);
 }
 
 /** True for a user binder spelled with the reserved `__xa_` prefix. */
@@ -3197,8 +3252,17 @@ function xat21Rp(e, ren, rs, ctx) {
     al_truthy(xat21Is(head(e), "match")) ||
     al_truthy(xat21Is(head(e), "case")))) {
     return cons(null, xat21MsgR3(ctx, head(e)));
+  } else if (al_truthy(xat21Is(head(e), "cond"))) {
+    return xat21RpCond(tail(e), ren, rs, ctx, null);
   } else {
-    return xat21LetOk((r(xat21RpList(tail(e), ren, rs, ctx, null)))(), cons(true, cons(cons(head(e), head(r)), tail(r))));
+    return xat21LetOk((r(xat21RpList(tail(e), ren, rs, ctx, null)))(), (() => {
+      const hd = (
+        (al_truthy(xat21NameP(head(e))) && (!al_truthy(xat21SpecialHeadP(head(e)))))
+          ? al_map_get_or(ren, xat21Lc(head(e)), head(e))
+          : head(e)
+      );
+      return cons(true, cons(cons(hd, head(r)), tail(r)));
+    })());
   }
 }
 
@@ -3212,10 +3276,22 @@ function xat21RpList(es, ren, rs, ctx, acc) {
   }
 }
 
+/** `cond` clauses: every clause element, its test included, is a value position (renamed like any other). */
+/** @param {string} ctx */
+function xat21RpCond(cs, ren, rs, ctx, acc) {
+  if ((cs === null)) {
+    return cons(true, cons(cons(sym("cond"), reverse(acc)), rs));
+  } else if ((pairp(head(cs)) && al_truthy(xat21PlistP(head(cs))))) {
+    return xat21LetOk((r(xat21RpList(head(cs), ren, rs, ctx, null)))(), xat21RpCond(tail(cs), ren, tail(r), ctx, cons(head(r), acc)));
+  } else {
+    return cons(null, xat21MsgR3(ctx, sym("cond")));
+  }
+}
+
 /** Rename `let` / `let*` binders: initializers under the outer (let) or growing (let*) map, bodies under the new one. */
 /** @param {string} ctx */
 function xat21RpLet(e, ren, rs, ctx) {
-  return xat21LetOk((bs(xat21RpBinds(head(tail(e)), ren, ren, rs, ctx, xat21Is(head(e), "let*"), null)))(), (() => {
+  return xat21LetOk((bs(xat21RpBinds(head(tail(e)), ren, ren, rs, ctx, xat21Is(head(e), "let*"), new Map(), null)))(), (() => {
     const ren2 = al_at(bs, 1n);
     const rs2 = al_at(bs, 2n);
     return xat21LetOk((body(xat21RpList(tail(tail(e)), ren2, rs2, ctx, null)))(), cons(true, cons(cons(head(e), cons(al_at(bs, 0n), head(body))), tail(body))));
@@ -3224,7 +3300,7 @@ function xat21RpLet(e, ren, rs, ctx) {
 
 /** Binding list renaming: `(cons t (vec binds new-map state))`. */
 /** @param {string} ctx */
-function xat21RpBinds(bs, ren0, ren, rs, ctx, seq, acc) {
+function xat21RpBinds(bs, ren0, ren, rs, ctx, seq, seen, acc) {
   if ((bs === null)) {
     return cons(true, [reverse(acc), ren, rs]);
   } else {
@@ -3234,6 +3310,8 @@ function xat21RpBinds(bs, ren0, ren, rs, ctx, seq, acc) {
       return cons(null, xat21MsgR3(ctx, sym("let")));
     } else if (al_truthy(xat21ReservedP(nm))) {
       return cons(null, xat21MsgReserved(nm));
+    } else if (((!al_truthy(seq)) && seen.has(xat21Lc(nm)))) {
+      return cons(null, xat21MsgDup("binding", nm, "let", ctx));
     } else if ((pairp(head(b)) &&
       pairp(tail(head(b))) &&
       al_truthy(xat21RefineShapeP(head(tail(head(b))), new Map())))) {
@@ -3242,7 +3320,7 @@ function xat21RpBinds(bs, ren0, ren, rs, ctx, seq, acc) {
       return xat21LetOk((iv(xat21Rp(nth(1n, b), (al_truthy(seq) ? ren : ren0), rs, ctx)))(), (() => {
         const fr = xat21FreshSym(tail(iv));
         const nb = (pairp(head(b)) ? [cons(head(fr), tail(head(b))), head(iv)] : [head(fr), head(iv)]);
-        return xat21RpBinds(tail(bs), ren0, mapPut(ren, xat21Lc(nm), head(fr)), tail(fr), ctx, seq, cons(nb, acc));
+        return xat21RpBinds(tail(bs), ren0, mapPut(ren, xat21Lc(nm), head(fr)), tail(fr), ctx, seq, mapPut(seen, xat21Lc(nm), true), cons(nb, acc));
       })());
     }
   }
@@ -3264,7 +3342,7 @@ function xat21RpBeta(e, ren, rs, ctx) {
     (pairp(body) && al_truthy(xat21Is(head(body), "->"))))) {
     return cons(null, xat21MsgR2(ctx));
   } else {
-    return xat21LetOk((ra(xat21RpList(args, ren, rs, ctx, null)))(bs(xat21BetaBinds(ps, head(ra), null, null, ctx, al_at(tail(ra), 2n)))), xat21RpBetaBind(head(bs), xat21AndTests(tail(bs), ((tail(body) === null) ? head(body) : cons(sym("progn"), body))), ren, tail(ra), ctx, null));
+    return xat21LetOk((ra(xat21RpList(args, ren, rs, ctx, null)))(bs(xat21BetaBinds(ps, head(ra), null, null, ctx, al_at(tail(ra), 2n), new Map()))), xat21RpBetaBind(head(bs), xat21AndTests(tail(bs), ((tail(body) === null) ? head(body) : cons(sym("progn"), body))), ren, tail(ra), ctx, null));
   }
 }
 
@@ -3284,28 +3362,30 @@ function xat21RpBetaBind(binds, body, ren, rs, ctx, acc) {
 
 /** Let bindings and kind tests of a reduced lambda: `(cons t (cons binds tests))`. */
 /** @param {string} ctx */
-function xat21BetaBinds(ps, args, bs, ts, ctx, pts) {
+function xat21BetaBinds(ps, args, bs, ts, ctx, pts, seen) {
   if ((ps === null)) {
     return cons(true, cons(reverse(bs), reverse(ts)));
   } else {
     const p = head(ps);
-    if ((al_truthy(xat21NameP(p)) &&
-      (!(al_truthy(xat21Is(p, "&rest")))) &&
-      (!al_truthy(xat21ReservedP(p))))) {
-      return xat21BetaBinds(tail(ps), tail(args), cons([p, head(args)], bs), ts, ctx, pts);
-    } else if ((pairp(p) &&
-      (xat21Plen(p) === 2n) &&
-      al_truthy(xat21NameP(head(p))) &&
-      (!al_truthy(xat21ReservedP(head(p)))) &&
-      (!(xat21KindTest(head(tail(p)), head(p)) === null)))) {
-      return xat21BetaBinds(tail(ps), tail(args), cons([head(p), head(args)], bs), (() => {
-        const k = xat21KindTest(head(tail(p)), head(p));
-        if ((al_eq(k, true) || al_truthy(xat21GuardedP(head(args), head(tail(p)), pts)))) {
+    const nm = ((pairp(p) && (xat21Plen(p) === 2n)) ? head(p) : p);
+    const ty = ((pairp(p) && (xat21Plen(p) === 2n)) ? head(tail(p)) : null);
+    if (((!al_truthy(xat21NameP(nm))) || al_truthy(xat21Is(nm, "&rest")))) {
+      return cons(null, xat21MsgR2(ctx));
+    } else if (al_truthy(xat21ReservedP(nm))) {
+      return cons(null, xat21MsgReserved(nm));
+    } else if (seen.has(xat21Lc(nm))) {
+      return cons(null, xat21MsgDup("parameter", nm, "lambda", ctx));
+    } else if ((!pairp(p))) {
+      return xat21BetaBinds(tail(ps), tail(args), cons([nm, head(args)], bs), ts, ctx, pts, mapPut(seen, xat21Lc(nm), true));
+    } else if ((!(xat21KindTest(ty, nm) === null))) {
+      return xat21BetaBinds(tail(ps), tail(args), cons([nm, head(args)], bs), (() => {
+        const k = xat21KindTest(ty, nm);
+        if ((al_eq(k, true) || al_truthy(xat21GuardedP(head(args), ty, pts)))) {
           return ts;
         } else {
           return cons(k, ts);
         }
-      })(), ctx, pts);
+      })(), ctx, pts, mapPut(seen, xat21Lc(nm), true));
     } else {
       return cons(null, xat21MsgR2(ctx));
     }
@@ -3341,6 +3421,8 @@ function xat21PredFree(e, bound) {
     (xat21Plen(e) >= 3n) &&
     al_truthy(xat21PlistP(head(tail(e)))))) {
     return xat21PredFreeLet(head(tail(e)), tail(tail(e)), bound, bound, xat21Is(head(e), "let*"));
+  } else if (al_truthy(xat21Is(head(e), "cond"))) {
+    return xat21PredFreeCond(tail(e), bound);
   } else if (pairp(head(e))) {
     return xat21PredFreeList(e, bound);
   } else {
@@ -3356,6 +3438,27 @@ function xat21PredFreeList(xs, bound) {
     const a = xat21PredFree(head(xs), bound);
     if ((a === null)) {
       return xat21PredFreeList(tail(xs), bound);
+    } else {
+      return a;
+    }
+  }
+}
+
+/** Free-name scan over `cond` clauses: clause tests and bodies are all value positions. */
+function xat21PredFreeCond(cs, bound) {
+  if ((!pairp(cs))) {
+    return null;
+  } else if ((pairp(head(cs)) && al_truthy(xat21PlistP(head(cs))))) {
+    const a = xat21PredFreeList(head(cs), bound);
+    if ((a === null)) {
+      return xat21PredFreeCond(tail(cs), bound);
+    } else {
+      return a;
+    }
+  } else {
+    const a = xat21PredFree(head(cs), bound);
+    if ((a === null)) {
+      return xat21PredFreeCond(tail(cs), bound);
     } else {
       return a;
     }
@@ -3407,16 +3510,67 @@ function xat21NamesSet(xs, acc) {
   }
 }
 
-/** Substitute a symbol in an expression, never inside quoted data. */
+/** Substitute a symbol in value positions of an expression, preserving special-form heads, quotes, and let binders/types. */
 function xat21SubstSym(e, from, to_2) {
   if ((al_truthy(xat21NameP(e)) && al_equal(xat21Lc(e), xat21Lc(from)))) {
     return to_2;
-  } else if ((!pairp(e))) {
+  } else if ((!(pairp(e) && al_truthy(xat21PlistP(e))))) {
     return e;
   } else if (al_truthy(xat21Is(head(e), "quote"))) {
     return e;
+  } else if (((al_truthy(xat21Is(head(e), "let")) || al_truthy(xat21Is(head(e), "let*"))) &&
+    (xat21Plen(e) >= 3n) &&
+    al_truthy(xat21PlistP(head(tail(e)))))) {
+    return cons(
+      head(e),
+      cons(
+        xat21SubstBinds(head(tail(e)), from, to_2, null),
+        xat21SubstList(tail(tail(e)), from, to_2, null)
+      )
+    );
+  } else if (al_truthy(xat21Is(head(e), "cond"))) {
+    return cons(head(e), xat21SubstCond(tail(e), from, to_2, null));
+  } else if ((al_truthy(xat21NameP(head(e))) && al_truthy(xat21SpecialHeadP(head(e))))) {
+    return cons(head(e), xat21SubstList(tail(e), from, to_2, null));
   } else {
-    return cons(xat21SubstSym(head(e), from, to_2), xat21SubstSym(tail(e), from, to_2));
+    return xat21SubstList(e, from, to_2, null);
+  }
+}
+
+/** Value-position substitution over `cond` clauses: every clause element (test included) is a value expression. */
+function xat21SubstCond(cs, from, to_2, acc) {
+  if ((cs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(cs)) && al_truthy(xat21PlistP(head(cs))))) {
+    return xat21SubstCond(tail(cs), from, to_2, cons(xat21SubstList(head(cs), from, to_2, null), acc));
+  } else {
+    return xat21SubstCond(tail(cs), from, to_2, cons(xat21SubstSym(head(cs), from, to_2), acc));
+  }
+}
+
+/** Value-position substitution over a list of expressions. */
+function xat21SubstList(xs, from, to_2, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xat21SubstList(tail(xs), from, to_2, cons(xat21SubstSym(head(xs), from, to_2), acc));
+  }
+}
+
+/** Value-position substitution over `let` / `let*` binding initializers (binder names and types stay untouched). */
+function xat21SubstBinds(bs, from, to_2, acc) {
+  if ((bs === null)) {
+    return reverse(acc);
+  } else {
+    const b = head(bs);
+    return xat21SubstBinds(tail(bs), from, to_2, cons(
+      (
+        (pairp(b) && pairp(tail(b)))
+          ? cons(head(b), cons(xat21SubstSym(nth(1n, b), from, to_2), tail(tail(b))))
+          : b
+      ),
+      acc
+    ));
   }
 }
 
@@ -3424,7 +3578,7 @@ function xat21SubstSym(e, from, to_2) {
 /** @param {string} ctx */
 function xat21RfConj(preds, binder, subj, base, rs, ctx) {
   return xat21LetOk((r(xat21RpList(preds, new Map(), xat21RsWith(rs, xat21Lc(binder), base), ctx, null)))(), (() => {
-    const ps = xat21SubstSym(head(r), binder, subj);
+    const ps = xat21SubstList(head(r), binder, subj, null);
     return cons(
       true,
       cons(
@@ -3478,20 +3632,24 @@ function xat21RfParam(p, ptys, bound, rs, ctx) {
   }
 }
 
-/** Build `(x T q)` (or the nullable form), checking the predicate's scope. */
+/** Build `(x T q)` (or the nullable form), checking reserved binders and predicate scope. */
 /** @param {string} ctx */
 function xat21RfChecked(nm, base, preds, binder, nullable, ptys, bound, rs, ctx) {
-  return xat21LetOk((c(xat21RfConj(preds, binder, nm, (pairp(base) ? null : base), rs, ctx)))(), (() => {
-    const free = xat21PredFree(head(c), bound);
-    if ((!(free === null))) {
-      return cons(null, xat21MsgFree(ctx, free));
-    } else {
-      return cons(
-        true,
-        cons([nm, base, (al_truthy(nullable) ? [sym("or"), [sym("null"), nm], head(c)] : head(c))], tail(c))
-      );
-    }
-  })());
+  if (al_truthy(xat21ReservedP(binder))) {
+    return cons(null, xat21MsgReserved(binder));
+  } else {
+    return xat21LetOk((c(xat21RfConj(preds, binder, nm, (pairp(base) ? null : base), rs, ctx)))(), (() => {
+      const free = xat21PredFree(head(c), bound);
+      if ((!(free === null))) {
+        return cons(null, xat21MsgFree(ctx, free));
+      } else {
+        return cons(
+          true,
+          cons([nm, base, (al_truthy(nullable) ? [sym("or"), [sym("null"), nm], head(c)] : head(c))], tail(c))
+        );
+      }
+    })());
+  }
 }
 
 /** Rewrite a parameter list. */
@@ -3508,14 +3666,18 @@ function xat21RfParams(ps, ptys, bound, rs, ctx, acc) {
 /** @param {string} ctx */
 function xat21RfRet(rt, ptys, bound, rs, ctx) {
   if (al_truthy(xat21RefineShapeP(rt, ptys))) {
-    return xat21LetOk((c(xat21RfConj(tail(tail(rt)), head(tail(rt)), sym("result"), head(rt), rs, ctx)))(), (() => {
-      const free = xat21PredFree(head(c), mapPut(bound, "result", true));
-      if ((!(free === null))) {
-        return cons(null, xat21MsgFree(ctx, free));
-      } else {
-        return cons(true, cons([head(rt), head(c)], tail(c)));
-      }
-    })());
+    if (al_truthy(xat21ReservedP(head(tail(rt))))) {
+      return cons(null, xat21MsgReserved(head(tail(rt))));
+    } else {
+      return xat21LetOk((c(xat21RfConj(tail(tail(rt)), head(tail(rt)), sym("result"), head(rt), rs, ctx)))(), (() => {
+        const free = xat21PredFree(head(c), mapPut(bound, "result", true));
+        if ((!(free === null))) {
+          return cons(null, xat21MsgFree(ctx, free));
+        } else {
+          return cons(true, cons([head(rt), head(c)], tail(c)));
+        }
+      })());
+    }
   } else if ((pairp(rt) &&
     (xat21Plen(rt) === 2n) &&
     al_truthy(xat21NameP(head(rt))) &&
@@ -3543,7 +3705,7 @@ function xat21Unq(ty) {
   }
 }
 
-/** Body scan: reserved binders, refined `let` / `lambda` annotations (R1). */
+/** Body scan: reserved binders, refined `let` / `lambda` / `match` annotations (R1). */
 /** @param {string} ctx */
 function xat21RfScan(stk, ptys, ctx) {
   if ((stk === null)) {
@@ -3562,11 +3724,77 @@ function xat21RfScan(stk, ptys, ctx) {
       pairp(tail(e)) &&
       al_truthy(xat21PlistP(head(tail(e))))) ? xat21ParamsBad(head(tail(e)), ptys, ctx) : (((al_truthy(xat21Is(head(e), "mv-let")) || al_truthy(xat21Is(head(e), "bind"))) &&
       pairp(tail(e)) &&
-      al_truthy(xat21PlistP(head(tail(e))))) ? xat21ParamsBad(head(tail(e)), ptys, ctx) : null)));
+      al_truthy(xat21PlistP(head(tail(e))))) ? xat21ParamsBad(head(tail(e)), ptys, ctx) : (((al_truthy(xat21Is(head(e), "match")) || al_truthy(xat21Is(head(e), "recv-match"))) &&
+      (xat21Plen(e) >= 2n)) ? xat21ClausesBad(tail(tail(e)), ptys, ctx) : null))));
     if ((!(bad === null))) {
       return bad;
     } else {
       return xat21RfScan(xat21App(e, tail(stk)), ptys, ctx);
+    }
+  }
+}
+
+/** Reserved or refined binders in `match` / `recv-match` clause patterns. */
+/** @param {string} ctx */
+function xat21ClausesBad(cs, ptys, ctx) {
+  if ((!pairp(cs))) {
+    return null;
+  } else if ((pairp(head(cs)) && al_truthy(xat21PlistP(head(cs))))) {
+    const b = xat21PatBad(head(head(cs)), ptys, ctx);
+    if ((!(b === null))) {
+      return b;
+    } else {
+      return xat21ClausesBad(tail(cs), ptys, ctx);
+    }
+  } else {
+    return xat21ClausesBad(tail(cs), ptys, ctx);
+  }
+}
+
+/** Reserved or refined binders in one `match` pattern. */
+/** @param {string} ctx */
+function xat21PatBad(pat, ptys, ctx) {
+  if ((pairp(pat) &&
+    al_truthy(xat21Is(head(pat), ":")) &&
+    (xat21Plen(pat) === 3n) &&
+    al_truthy(xat21NameP(nth(1n, pat))))) {
+    const ty = nth(2n, pat);
+    if (al_truthy(xat21ReservedP(nth(1n, pat)))) {
+      return xat21MsgReserved(nth(1n, pat));
+    } else if ((al_truthy(xat21RefineShapeP(ty, ptys)) || (!(xat21NestedRefine(ty, ptys) === null)))) {
+      return xat21MsgR1(ty, ctx);
+    } else {
+      return null;
+    }
+  } else if ((pairp(pat) && al_truthy(xat21Is(head(pat), "quote")))) {
+    return null;
+  } else if ((pairp(pat) && al_truthy(xat21NameP(head(pat))))) {
+    return xat21PatListBad(tail(pat), ptys, ctx);
+  } else if (pairp(pat)) {
+    const a = xat21PatBad(head(pat), ptys, ctx);
+    if ((!(a === null))) {
+      return a;
+    } else {
+      return xat21PatBad(tail(pat), ptys, ctx);
+    }
+  } else if (al_truthy(xat21ReservedP(pat))) {
+    return xat21MsgReserved(pat);
+  } else {
+    return null;
+  }
+}
+
+/** Scan sub-patterns of a compound `match` pattern. */
+/** @param {string} ctx */
+function xat21PatListBad(ps, ptys, ctx) {
+  if ((!pairp(ps))) {
+    return null;
+  } else {
+    const a = xat21PatBad(head(ps), ptys, ctx);
+    if ((!(a === null))) {
+      return a;
+    } else {
+      return xat21PatListBad(tail(ps), ptys, ctx);
     }
   }
 }
@@ -3671,6 +3899,8 @@ function xat21RfDef(f, off, ptys, rs0) {
 function xat21RfDeclTy(ty, ptys, rs, ctx) {
   if ((!(al_truthy(xat21RefineShapeP(ty, ptys))))) {
     return cons(true, cons(ty, rs));
+  } else if (al_truthy(xat21ReservedP(head(tail(ty))))) {
+    return cons(null, xat21MsgReserved(head(tail(ty))));
   } else {
     return xat21LetOk((r(xat21RpList(tail(tail(ty)), new Map(), rs, ctx, null)))(), cons(true, cons(cons(head(ty), cons(head(tail(ty)), head(r))), tail(r))));
   }
@@ -3872,7 +4102,20 @@ function xat21StGood() {
     [
       "t21_rf_pos_params",
       "(def sub2 ((a (i64 q (and (> q 0) (< q 1000)))) (b (i64 p (and (< p a) (> p 0))))) -> (i64 r (> r 0)) (- a b))"
-    ]
+    ],
+    [
+      "t21_pos_cross_dyn",
+      "(trait (Get a) (get-val ((x a)) -> i64 (ensures (>= result 1)))) (trait (Use a) (use-it ((x a) (g (dyn Get))) -> i64 (ensures (>= result 1)))) (struct One (v i64)) (struct U1 (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Use U1) (def use-it ((x U1) (g (dyn Get))) -> i64 (get-val g))) (def run ((u (dyn Use)) (g (dyn Get))) -> (i64 (>= result 1)) (use-it u g)) (def main () -> i64 (run (pack-dyn Use (make-U1 0)) (pack-dyn Get (make-One 1))))"
+    ],
+    [
+      "t21_pos_match_ctor_pack",
+      "(trait (Get a) (get-val ((x a)) -> i64)) (data Opt (Non) (Som (v i64))) (impl (Get Opt) (def get-val ((x Opt)) -> i64 (match x ((Som v) 1) (Non 0)))) (def run ((d (dyn Get))) -> (i64 (>= result 0)) (get-val d)) (def f ((o Opt)) -> i64 (match o ((Som v) (run (pack-dyn Get (Som 1)))) (Non 0))) (def main () -> i64 (f (Som 1)))"
+    ],
+    [
+      "t21_rf_pos_callhead_let",
+      "(def f ((x (i64 let (let ((y let)) (> y 0))))) -> (i64 (> result 0)) x)"
+    ],
+    ["t21_rf_pos_callhead_if", "(def f ((x (i64 if (if (> if 0) t nil)))) -> (i64 (> result 0)) x)"]
   ];
 }
 
@@ -4001,6 +4244,18 @@ function xat21StRefuted() {
       "(type Pos (i64 x (let ((y (- x 1))) (>= y 0)))) (def f ((a Pos)) -> (i64 (> result 1)) a)",
       "f_spec",
       "¬ (f_typed 1 (by decide) > 1)"
+    ],
+    [
+      "t21_neg_default_self_dyn",
+      "(trait (Get a) (get-val ((x a)) -> i64) (def as-dyn ((x a)) -> (dyn Get) (pack-dyn Get x))) (struct One (v i64)) (struct Two (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Get Two) (def get-val ((x Two)) -> i64 2)) (def run ((d (dyn Get))) -> (i64 (= result 1)) (get-val d)) (def main () -> i64 (run (as-dyn (make-One 1))))",
+      "run_spec",
+      "¬ (run_typed (XaDynGet.__xa_dync_get__two (Two.mk 0)) = 1)"
+    ],
+    [
+      "t21_neg_bind_typed_shadow",
+      "(trait (Get a) (get-val ((x a)) -> i64)) (struct One (v i64)) (struct Two (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Get Two) (def get-val ((x Two)) -> i64 2)) (def run ((d (dyn Get))) -> (i64 (= result 1)) (get-val d)) (def f ((a One)) -> i64 (bind ((a Two) (n i64)) (values (make-Two 0) 0) (run (pack-dyn Get a)))) (def main () -> i64 (+ (run (pack-dyn Get (make-One 1))) (f (make-One 1))))",
+      "run_spec",
+      "¬ (run_typed (XaDynGet.__xa_dync_get__two (Two.mk 0)) = 1)"
     ]
   ];
 }
@@ -4103,6 +4358,36 @@ function xat21StBad() {
       "t21_rf_reserved",
       "(def f ((x i64)) -> i64 (let ((__xa_q x)) __xa_q))",
       "Invalid binder __xa_q: the __xa_ prefix is reserved"
+    ],
+    [
+      "t21_rf_reserved_inline",
+      "(def f ((x (i64 __xa_p (> __xa_p 0)))) -> i64 x)",
+      "Invalid binder __xa_p: the __xa_ prefix is reserved"
+    ],
+    [
+      "t21_rf_reserved_type",
+      "(type Bad (i64 __xa_v (> __xa_v 0))) (def f ((x Bad)) -> i64 x)",
+      "Invalid binder __xa_v: the __xa_ prefix is reserved"
+    ],
+    [
+      "t21_rf_reserved_match",
+      "(data Opt (Non) (Som (v i64))) (def f ((o Opt)) -> i64 (match o ((Som __xa_v) __xa_v) (_ 0)))",
+      "Invalid binder __xa_v: the __xa_ prefix is reserved"
+    ],
+    [
+      "t21_rf_dup_let",
+      "(def f ((x i64 (let ((y x) (y 5)) (> y 0)))) -> i64 x)",
+      "Duplicate binding y in let"
+    ],
+    [
+      "t21_rf_dup_lambda",
+      "(def f ((x i64 (funcall (lambda (q q) (> q 0)) x 5))) -> i64 x)",
+      "Duplicate parameter q in lambda"
+    ],
+    [
+      "t21_rf_free_cond",
+      "(def f ((x (i64 p (cond (z (> p 0)) (t (> p 1)))))) -> i64 x)",
+      "uses the free name 'z'"
     ]
   ];
 }
