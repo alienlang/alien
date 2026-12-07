@@ -1,9 +1,20 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 131 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -516,6 +527,25 @@ def xcl_step_stack(st, ins, op: int, av):
                 (None if (tail(r) is None) else [tail(r)])
             )
 
+# AArch64 has no red zone: tracked stack accesses must fit in the currently allocated frame.
+def xcl_a64_frame_err(st, ins, av):
+    mem = al_at(ins, 4)
+    if ((mem is None) or (not al_num_eq(al_at(av, 0), 31))):
+        return None
+    else:
+        ea = xcl_ea(st, mem)
+        k = al_at(ea, 0)
+        sp = xcl_rv(st, 31)
+        if al_num_eq(k, 1):
+            return "unbounded offset in AArch64 stack access"
+        elif (al_num_eq(k, 0) and
+            ((not al_num_eq(xcl_k(sp), 5)) or
+                (al_at(ea, 1) < xcl_sphi(sp)) or
+                (al_wrap((al_at(ea, 2) + al_at(mem, 3))) > 0))):
+            return "stack access outside the allocated frame"
+        else:
+            return None
+
 # Transfer of one non-branch instruction under arch info av (vec spk fk vkeys pubm): (pair state errors).
 def xcl_step(st, ins, av):
     op = al_at(ins, 1)
@@ -523,11 +553,8 @@ def xcl_step(st, ins, av):
     pubm = al_at(av, 3)
     ml = xcl_mload(st, ins, pubm)
     lv = head(ml)
-    e0 = (
-        (lambda e: (None if (e is None) else [e]))(xcl_saddr_err(st, ins))
-        if (tail(ml) is None)
-        else [tail(ml)]
-    )
+    err = al_or(tail(ml), lambda: al_or(xcl_saddr_err(st, ins), lambda: xcl_a64_frame_err(st, ins, av)))
+    e0 = (None if (err is None) else [err])
     sv = xcl_jkeys(st, al_at(ins, 3), (-1 if al_num_eq(lv, -1) else lv))
     gv = (1 if al_num_eq(sv, -1) else sv)
     if al_num_eq(op, 14):
@@ -541,6 +568,8 @@ def xcl_step(st, ins, av):
             return xcl_finish(st, ins, xcl_lea_v(st, al_at(ins, 4)), av, e0)
         elif al_num_eq(op, 13):
             return xcl_finish(st, ins, xcl_norm(gv), av, (cons("bit scan of a secret operand", e0) if al_num_eq(gv, 2) else e0))
+        elif al_num_eq(op, 16):
+            return xcl_finish(st, ins, (xcl_pv(al_at(ins, 9)) if al_num_eq(xcl_k(gv), 1) else xcl_norm(gv)), av, e0)
         else:
             return xcl_finish(st, ins, xcl_add2_v(xcl_rv(st, head(al_at(ins, 3))), xcl_rv(st, nth(1, al_at(ins, 3)))), av, e0)
     elif al_num_eq(op, 2):
@@ -614,8 +643,47 @@ def xcl_prop(cx, j0: int, st):
             else:
                 return map_put(map_put(cx1, "st", map_put(sts, j, nw)), "wl", cons(j, cx1.get("wl")))
 
-# Check that a conditional branch tests public data, or is a declared verdict branch (prev is an OR fold / vptest
-# whose result the branch tests): (pair cx verdict-p).
+# Check that no branch can enter a verdict sequence after its first instruction.
+def xcl_verdict_linear(lo: int, hi: int, leaders):
+    return (
+        True
+        if (lo > hi)
+        else (xcl_verdict_linear(al_wrap((lo + 1)), hi, leaders) if (not (lo in leaders)) else None)
+    )
+
+# The AArch64 ChaCha verdict must test both tag words from ctx+56. Pin the contiguous six-word sequence
+# (tag pointer load, two tag loads, two XORs, ORR); the only variable encoding is the CBZ target.
+def xcl_cc_verdict(cx, i: int, ins, st, key: int):
+    sig = cx.get("cc-verdict")
+    off = al_wrap((al_at(ins, 11) - 24))
+    return (
+        True
+        if (sig is None)
+        else (
+            (
+                (
+                    (
+                        (
+                            string_eq_at(cx.get("code"), al_wrap((cx.get("base") + off)), sig)
+                            if al_truthy(xcl_verdict_linear(al_wrap((i - 5)), i, cx.get("lead")))
+                            else None
+                        )
+                        if al_num_eq(xcl_rv(st, 15), 3)
+                        else None
+                    )
+                    if al_num_eq(al_at(ins, 9), 10)
+                    else None
+                )
+                if al_num_eq(key, 8)
+                else None
+            )
+            if (off >= 0)
+            else None
+        )
+    )
+
+# Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
+# AArch64 requires a full-register zero test with no edge bypassing the fold. Returns (pair cx verdict-p).
 def xcl_cond_chk(cx, i: int, ins, st, prev):
     fk = al_at(cx.get("av"), 1)
     key = (fk if al_num_eq(al_at(ins, 1), 3) else head(al_at(ins, 3)))
@@ -624,7 +692,10 @@ def xcl_cond_chk(cx, i: int, ins, st, prev):
     elif ((not (prev is None)) and
         al_truthy(al_at(prev, 7)) and
         al_truthy(member(key, al_at(prev, 2))) and
-        (al_at(cx.get("pol"), 1) > 0)):
+        (al_at(cx.get("pol"), 1) > 0) and
+        ((not al_equal(cx.get("arch"), "aarch64")) or
+            (al_truthy(member(al_at(ins, 9), [10, 11])) and (not (i in cx.get("lead"))))) and
+        al_truthy(xcl_cc_verdict(cx, i, ins, st, key))):
         return cons(map_put(cx, "vd", map_put(cx.get("vd"), i, True)), True)
     else:
         return cons(xcl_err(cx, i, "conditional branch on secret data"), None)
@@ -688,7 +759,7 @@ def xcl_sec_keys(st, ks, acc):
     else:
         return xcl_sec_keys(st, tail(ks), (cons(head(ks), acc) if al_num_eq(xcl_rv(st, head(ks)), 2) else acc))
 
-# Checks at `ret`: balanced stack pointer, untainted AArch64 link register, no secret vector register and no secret frame cell.
+# Check stack balance, AArch64 link register taint, and the register and frame wipe requirements at each return.
 def xcl_ret(cx, i: int, st):
     av = cx.get("av")
     sp = xcl_rv(st, al_at(av, 0))
@@ -698,7 +769,7 @@ def xcl_ret(cx, i: int, st):
         if (al_equal(cx.get("arch"), "aarch64") and al_num_eq(xcl_rv(st, 30), 2))
         else cx0
     )
-    vs = xcl_sec_keys(st, al_at(av, 2), None)
+    vs = xcl_sec_keys(st, append(cx.get("wipe-gprs"), al_at(av, 2)), None)
     cx2 = (
         cx1
         if (vs is None)
@@ -814,20 +885,23 @@ def xcl_resolve(im, om, n: int, addr: int, i: int, lead, errs):
         else:
             return xcl_resolve(map_put(im, i, vec_set(ins, 5, ti)), om, n, addr, al_wrap((i + 1)), map_put(lead1, ti, True), errs)
 
-# Policy of a known leaf: (vec kind max-verdicts) with kind 0 = probe (public inputs only), 1 = context struct in the
-# first argument register, 2 = pointer arguments; nil for an unknown symbol.
+# Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
+# probe (public inputs only), 1 is a context pointer in the first argument, and 2 is pointer arguments.
 def xcl_policy(arch: str, name: str):
     tbl = (
         [
             ["rt_aead_hw_probe", 0, 0],
             ["rt_sha512_hw_probe", 0, 0],
             ["rt_pqc_hw_probe", 0, 0],
-            ["rt_aead_aes128_ecb_hw", 1, 0],
+            ["rt_aead_aes128_ecb_hw", 1, 0, [1, 2, 3, 4, 9]],
             ["rt_aead_aes128_gcm_hw", 1, 1],
             ["rt_aead_aes256_gcm_hw", 1, 1],
-            ["rt_aead_chacha20_avx2", 1, 0],
+            ["rt_aead_chacha20_avx2", 1, 1, sym("strict-cc")],
             ["rt_sha512_blocks_hw", 2, 0],
-            ["rt_sha256_blocks_shani", 2, 0]
+            ["rt_keccak1x_hw", 2, 0],
+            ["rt_sha256_blocks_shani", 2, 0],
+            ["rt_ntt_a64", 2, 0],
+            ["rt_pqmul_a64", 2, 0]
         ]
         if al_equal(arch, "aarch64")
         else [
@@ -852,8 +926,12 @@ def xcl_policy(arch: str, name: str):
 def xcl_policy_find(tbl, name: str):
     if (tbl is None):
         return None
-    elif al_equal(head(head(tbl)), name):
-        return [nth(1, head(tbl)), nth(2, head(tbl))]
+    elif al_equal(caar(tbl), name):
+        row = cdar(tbl)
+        if (tail(tail(row)) is None):
+            return [head(row), nth(1, row)]
+        else:
+            return [head(row), nth(1, row), nth(2, row)]
     else:
         return xcl_policy_find(tail(tbl), name)
 
@@ -869,7 +947,10 @@ def xcl_known_leaves(arch: str):
             "rt_aead_aes256_gcm_hw",
             "rt_aead_chacha20_avx2",
             "rt_sha512_blocks_hw",
-            "rt_sha256_blocks_shani"
+            "rt_keccak1x_hw",
+            "rt_sha256_blocks_shani",
+            "rt_ntt_a64",
+            "rt_pqmul_a64"
         ]
     else:
         return [
@@ -958,7 +1039,22 @@ def xcl_audit(code: str, p: int, size: int, addr: int, arch: str, sym_2: str, po
     av = xcl_av(arch, pk)
     ctxk = (0 if al_equal(arch, "aarch64") else 7)
     st0 = xcl_init_st(al_at(av, 0), ([cons(ctxk, 3)] if al_num_eq(pk, 1) else None))
+    extra = (al_at(pol, 2) if (al_len(pol) > 2) else None)
+    strict_cc = al_eq(extra, sym("strict-cc"))
+    cc_sig = (
+        xcl_unhex("ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa", 0, None)
+        if al_truthy(strict_cc)
+        else None
+    )
     cx0 = xcl_cx_new([
+        "cc-verdict",
+        cc_sig,
+        "wipe-gprs",
+        (None if al_truthy(strict_cc) else extra),
+        "code",
+        code,
+        "base",
+        p,
         "ins",
         al_at(r, 0),
         "n",

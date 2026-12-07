@@ -1,14 +1,18 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 131 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -825,6 +829,28 @@ func xclStepStack(st any, ins any, op int64, av any) any {
 	}
 }
 
+// AArch64 has no red zone: tracked stack accesses must fit in the currently allocated frame.
+func xclA64FrameErr(st any, ins any, av any) any {
+	mem := alAt(ins, 4)
+	if ((mem == nil) || (!(alAt(av, 0) == 31))) {
+		return nil
+	} else {
+		ea := xclEa(st, mem)
+		k := alAt(ea, 0)
+		sp := xclRv(st, 31)
+		if (k == 1) {
+			return "unbounded offset in AArch64 stack access"
+		} else if ((k == 0) &&
+			((!(xclK(sp) == 5)) ||
+				(alAt(ea, 1) < xclSphi(sp)) ||
+				(alWrap((alAt(ea, 2) + alAt(mem, 3))) > 0))) {
+			return "stack access outside the allocated frame"
+		} else {
+			return nil
+		}
+	}
+}
+
 // Transfer of one non-branch instruction under arch info av (vec spk fk vkeys pubm): (pair state errors).
 func xclStep(st any, ins any, av any) any {
 	op := alAt(ins, 1)
@@ -832,18 +858,13 @@ func xclStep(st any, ins any, av any) any {
 	pubm := alAt(av, 3)
 	ml := xclMload(st, ins, pubm)
 	lv := alHead(ml)
-	e0 := func() any {
-		if (alTail(ml) == nil) {
-			e := xclSaddrErr(st, ins)
-			if (e == nil) {
-				return nil
-			} else {
-				return []any{e}
-			}
-		} else {
-			return []any{alTail(ml)}
-		}
-	}()
+	err := alOr(
+		alTail(ml),
+		func() any {
+			return alOr(xclSaddrErr(st, ins), func() any { return xclA64FrameErr(st, ins, av) })
+		},
+	)
+	e0 := func() any { if (err == nil) { return nil }; return []any{err} }()
 	sv := xclJkeys(st, alAt(ins, 3), func() any { if (lv == -1) { return -1 }; return lv }())
 	gv := func() any { if (sv == -1) { return 1 }; return sv }()
 	if (op == 14) {
@@ -862,6 +883,14 @@ func xclStep(st any, ins any, av any) any {
 				xclNorm(gv),
 				av,
 				func() any { if (gv == 2) { return alCons("bit scan of a secret operand", e0) }; return e0 }(),
+			)
+		} else if (op == 16) {
+			return xclFinish(
+				st,
+				ins,
+				func() any { if (xclK(gv) == 1) { return xclPv(alAt(ins, 9)) }; return xclNorm(gv) }(),
+				av,
+				e0,
 			)
 		} else {
 			return xclFinish(
@@ -971,8 +1000,61 @@ func xclProp(cx any, j0 int64, st any) any {
 	}
 }
 
-// Check that a conditional branch tests public data, or is a declared verdict branch (prev is an OR fold / vptest
-// whose result the branch tests): (pair cx verdict-p).
+// Check that no branch can enter a verdict sequence after its first instruction.
+func xclVerdictLinear(lo int64, hi int64, leaders any) any {
+	return alOr(
+		(lo > hi),
+		func() any {
+			return alAnd(
+				(!(alHas(leaders, lo))),
+				func() any {
+					return xclVerdictLinear(alWrap((lo + 1)), hi, leaders)
+				},
+			)
+		},
+	)
+}
+
+// The AArch64 ChaCha verdict must test both tag words from ctx+56. Pin the contiguous six-word sequence
+// (tag pointer load, two tag loads, two XORs, ORR); the only variable encoding is the CBZ target.
+func xclCcVerdict(cx any, i int64, ins any, st any, key int64) any {
+	sig := alGet(cx, "cc-verdict")
+	off := alWrap((alAt(ins, 11) - 24))
+	return alOr(
+		(sig == nil),
+		func() any {
+			return alAnd(
+				(off >= 0),
+				func() any {
+					return alAnd(
+						(key == 8),
+						func() any {
+							return alAnd(
+								(alAt(ins, 9) == 10),
+								func() any {
+									return alAnd(
+										(xclRv(st, 15) == 3),
+										func() any {
+											return alAnd(
+												xclVerdictLinear(alWrap((i - 5)), i, alGet(cx, "lead")),
+												func() any {
+													return stringEqAt(alGet(cx, "code"), alWrap((alGet(cx, "base") + off)), sig)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
+// AArch64 requires a full-register zero test with no edge bypassing the fold. Returns (pair cx verdict-p).
 func xclCondChk(cx any, i int64, ins any, st any, prev any) any {
 	fk := alAt(alGet(cx, "av"), 1)
 	key := func() any { if (alAt(ins, 1) == 3) { return fk }; return alHead(alAt(ins, 3)) }()
@@ -981,7 +1063,10 @@ func xclCondChk(cx any, i int64, ins any, st any, prev any) any {
 	} else if ((!(prev == nil)) &&
 		alTruthy(alAt(prev, 7)) &&
 		alTruthy(member(key, alAt(prev, 2))) &&
-		(alAt(alGet(cx, "pol"), 1) > 0)) {
+		(alAt(alGet(cx, "pol"), 1) > 0) &&
+		((!(alEqual(alGet(cx, "arch"), "aarch64"))) ||
+			(alTruthy(member(alAt(ins, 9), []any{10, 11})) && (!(alHas(alGet(cx, "lead"), i))))) &&
+		alTruthy(xclCcVerdict(cx, i, ins, st, key))) {
 		return alCons(alPut(cx, "vd", alPut(alGet(cx, "vd"), i, true)), true)
 	} else {
 		return alCons(xclErr(cx, i, "conditional branch on secret data"), nil)
@@ -1069,13 +1154,13 @@ func xclSecKeys(st any, ks any, acc any) any {
 	}
 }
 
-// Checks at `ret`: balanced stack pointer, untainted AArch64 link register, no secret vector register and no secret frame cell.
+// Check stack balance, AArch64 link register taint, and the register and frame wipe requirements at each return.
 func xclRet(cx any, i int64, st any) any {
 	av := alGet(cx, "av")
 	sp := xclRv(st, alAt(av, 0))
 	cx0 := func() any { if (sp == xclSpv(0, 0)) { return cx }; return xclErr(cx, i, "unbalanced stack pointer at ret") }()
 	cx1 := func() any { if (alEqual(alGet(cx, "arch"), "aarch64") && (xclRv(st, 30) == 2)) { return xclErr(cx0, i, "secret link register x30 at ret") }; return cx0 }()
-	vs := xclSecKeys(st, alAt(av, 2), nil)
+	vs := xclSecKeys(st, append(alGet(cx, "wipe-gprs"), alAt(av, 2)), nil)
 	cx2 := func() any {
 		if (vs == nil) {
 			return cx1
@@ -1275,8 +1360,8 @@ func xclResolve(im any, om any, n int64, addr int64, i int64, lead any, errs any
 	}
 }
 
-// Policy of a known leaf: (vec kind max-verdicts) with kind 0 = probe (public inputs only), 1 = context struct in the
-// first argument register, 2 = pointer arguments; nil for an unknown symbol.
+// Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
+// probe (public inputs only), 1 is a context pointer in the first argument, and 2 is pointer arguments.
 func xclPolicy(arch string, name string) any {
 	tbl := func() any {
 		if alEqual(arch, "aarch64") {
@@ -1284,12 +1369,15 @@ func xclPolicy(arch string, name string) any {
 				[]any{"rt_aead_hw_probe", 0, 0},
 				[]any{"rt_sha512_hw_probe", 0, 0},
 				[]any{"rt_pqc_hw_probe", 0, 0},
-				[]any{"rt_aead_aes128_ecb_hw", 1, 0},
+				[]any{"rt_aead_aes128_ecb_hw", 1, 0, []any{1, 2, 3, 4, 9}},
 				[]any{"rt_aead_aes128_gcm_hw", 1, 1},
 				[]any{"rt_aead_aes256_gcm_hw", 1, 1},
-				[]any{"rt_aead_chacha20_avx2", 1, 0},
+				[]any{"rt_aead_chacha20_avx2", 1, 1, alSym("strict-cc")},
 				[]any{"rt_sha512_blocks_hw", 2, 0},
+				[]any{"rt_keccak1x_hw", 2, 0},
 				[]any{"rt_sha256_blocks_shani", 2, 0},
+				[]any{"rt_ntt_a64", 2, 0},
+				[]any{"rt_pqmul_a64", 2, 0},
 			}
 		} else {
 			return []any{
@@ -1316,8 +1404,13 @@ func xclPolicy(arch string, name string) any {
 func xclPolicyFind(tbl any, name string) any {
 	if (tbl == nil) {
 		return nil
-	} else if alEqual(alHead(alHead(tbl)), name) {
-		return []any{nth(1, alHead(tbl)), nth(2, alHead(tbl))}
+	} else if alEqual(caar(tbl), name) {
+		row := cdar(tbl)
+		if (alTail(alTail(row)) == nil) {
+			return []any{alHead(row), nth(1, row)}
+		} else {
+			return []any{alHead(row), nth(1, row), nth(2, row)}
+		}
 	} else {
 		return xclPolicyFind(alTail(tbl), name)
 	}
@@ -1335,7 +1428,10 @@ func xclKnownLeaves(arch string) any {
 			"rt_aead_aes256_gcm_hw",
 			"rt_aead_chacha20_avx2",
 			"rt_sha512_blocks_hw",
+			"rt_keccak1x_hw",
 			"rt_sha256_blocks_shani",
+			"rt_ntt_a64",
+			"rt_pqmul_a64",
 		}
 	} else {
 		return []any{
@@ -1449,8 +1545,19 @@ func xclAudit(code string, p int64, size int64, addr int64, arch string, sym str
 		alAt(av, 0),
 		func() any { if (pk == 1) { return []any{alCons(ctxk, 3)} }; return nil }(),
 	)
+	extra := func() any { if (alLen(pol) > 2) { return alAt(pol, 2) }; return nil }()
+	strictCc := alEq(extra, alSym("strict-cc"))
+	ccSig := func() any { if alTruthy(strictCc) { return xclUnhex("ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa", 0, nil) }; return nil }()
 	cx0 := xclCxNew(
 		[]any{
+			"cc-verdict",
+			ccSig,
+			"wipe-gprs",
+			func() any { if alTruthy(strictCc) { return nil }; return extra }(),
+			"code",
+			code,
+			"base",
+			p,
 			"ins",
 			alAt(r, 0),
 			"n",

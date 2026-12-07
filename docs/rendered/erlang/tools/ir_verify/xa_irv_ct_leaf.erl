@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 128 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 131 fns, 0 structs | 5 effectful]
 -module(alien_mod).
--export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_cjoin_keys/5, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_ceq/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_smear_keys/3, xcl_store/5, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_saddr_err/2, xcl_addi_v/2, xcl_add2_v/2, xcl_lea_v/2, xcl_step_stack/4, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret/3, xcl_sec_keys_c/3, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_evex_form/4, xcl_evex_op/10, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_syms/8, xcl_elf/1, xcl_report/4, xcl_run_syms/7, xcl_run_elf/2, xcl_run_hex/3]).
+-export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_cjoin_keys/5, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_ceq/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_smear_keys/3, xcl_store/5, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_saddr_err/2, xcl_addi_v/2, xcl_add2_v/2, xcl_lea_v/2, xcl_step_stack/4, xcl_a64_frame_err/3, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_verdict_linear/3, xcl_cc_verdict/5, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret/3, xcl_sec_keys_c/3, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_evex_form/4, xcl_evex_op/10, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_syms/8, xcl_elf/1, xcl_report/4, xcl_run_syms/7, xcl_run_elf/2, xcl_run_hex/3]).
 
 %% Public value with unsigned upper bound ub (-1 = unbounded; bounds past 2^32 widen to unbounded).
 % -spec xcl_pv(integer()) -> integer().
@@ -708,6 +708,27 @@ end)
         end
     end.
 
+%% AArch64 has no red zone: tracked stack accesses must fit in the currently allocated frame.
+xcl_a64_frame_err(St, Ins, Av) ->
+    Mem = al_at(Ins, 4),
+    case ((Mem =:= nil orelse Mem =:= []) orelse (not (al_at(Av, 0) =:= 31))) of
+        true -> nil;
+        false ->
+            Ea = xcl_ea(St, Mem),
+            K = al_at(Ea, 0),
+            Sp = xcl_rv(St, 31),
+            case (K =:= 1) of
+                true -> "unbounded offset in AArch64 stack access";
+                false -> case ((K =:= 0) andalso
+                    ((not (xcl_k(Sp) =:= 5)) orelse
+                        (al_at(Ea, 1) < xcl_sphi(Sp)) orelse
+                        (al_wrap((al_at(Ea, 2) + al_at(Mem, 3))) > 0))) of
+                    true -> "stack access outside the allocated frame";
+                    false -> nil
+                end
+            end
+    end.
+
 %% Transfer of one non-branch instruction under arch info av (vec spk fk vkeys pubm): (pair state errors).
 xcl_step(St, Ins, Av) ->
     Op = al_at(Ins, 1),
@@ -715,14 +736,18 @@ xcl_step(St, Ins, Av) ->
     Pubm = al_at(Av, 3),
     Ml = xcl_mload(St, Ins, Pubm),
     Lv = al_car(Ml),
-    E0 = case al_null(al_cdr(Ml)) of
-        true ->
-            E = xcl_saddr_err(St, Ins),
-            case (E =:= nil orelse E =:= []) of
-                true -> nil;
-                false -> [E]
-            end;
-        false -> [al_cdr(Ml)]
+    Err = case al_cdr(Ml) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xcl_saddr_err(St, Ins) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xcl_a64_frame_err(St, Ins, Av)
+            end
+    end,
+    E0 = case (Err =:= nil orelse Err =:= []) of
+        true -> nil;
+        false -> [Err]
     end,
     Sv = xcl_jkeys(
         St,
@@ -756,13 +781,25 @@ xcl_step(St, Ins, Av) ->
                                     false -> E0
                                 end
                             );
-                            false -> xcl_finish(
-                                St,
-                                Ins,
-                                xcl_add2_v(xcl_rv(St, al_car(al_at(Ins, 3))), xcl_rv(St, al_nth(1, al_at(Ins, 3)))),
-                                Av,
-                                E0
-                            )
+                            false -> case (Op =:= 16) of
+                                true -> xcl_finish(
+                                    St,
+                                    Ins,
+                                    case (xcl_k(Gv) =:= 1) of
+                                        true -> xcl_pv(al_at(Ins, 9));
+                                        false -> xcl_norm(Gv)
+                                    end,
+                                    Av,
+                                    E0
+                                );
+                                false -> xcl_finish(
+                                    St,
+                                    Ins,
+                                    xcl_add2_v(xcl_rv(St, al_car(al_at(Ins, 3))), xcl_rv(St, al_nth(1, al_at(Ins, 3)))),
+                                    Av,
+                                    E0
+                                )
+                            end
                         end
                     end
                 end
@@ -893,8 +930,53 @@ xcl_prop(Cx, J0, St) ->
             end
     end.
 
-%% Check that a conditional branch tests public data, or is a declared verdict branch (prev is an OR fold / vptest
-%% whose result the branch tests): (pair cx verdict-p).
+%% Check that no branch can enter a verdict sequence after its first instruction.
+% -spec xcl_verdict_linear(integer(), integer(), any()) -> any().
+xcl_verdict_linear(Lo, Hi, Leaders) ->
+    case (Lo > Hi) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (not maps:is_key(Lo, Leaders)) of
+                true ->
+                    xcl_verdict_linear(al_wrap((Lo + 1)), Hi, Leaders);
+                false -> nil
+            end
+    end.
+
+%% The AArch64 ChaCha verdict must test both tag words from ctx+56. Pin the contiguous six-word sequence
+%% (tag pointer load, two tag loads, two XORs, ORR); the only variable encoding is the CBZ target.
+% -spec xcl_cc_verdict(any(), integer(), any(), any(), integer()) -> any().
+xcl_cc_verdict(Cx, I, Ins, St, Key) ->
+    Sig = maps:get("cc-verdict", Cx, nil),
+    Off = al_wrap((al_at(Ins, 11) - 24)),
+    case (Sig =:= nil orelse Sig =:= []) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Off >= 0) of
+                true ->
+                    case (Key =:= 8) of
+                        true ->
+                            case (al_at(Ins, 9) =:= 10) of
+                                true ->
+                                    case (xcl_rv(St, 15) =:= 3) of
+                                        true ->
+                                            case al_truthy(xcl_verdict_linear(al_wrap((I - 5)), I, maps:get("lead", Cx, nil))) of
+                                                true ->
+                                                    string_eq_at(maps:get("code", Cx, nil), al_wrap((maps:get("base", Cx, nil) + Off)), Sig);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
+%% AArch64 requires a full-register zero test with no edge bypassing the fold. Returns (pair cx verdict-p).
 % -spec xcl_cond_chk(any(), integer(), any(), any(), any()) -> any().
 xcl_cond_chk(Cx, I, Ins, St, Prev) ->
     Fk = al_at(maps:get("av", Cx, nil), 1),
@@ -907,7 +989,11 @@ xcl_cond_chk(Cx, I, Ins, St, Prev) ->
         false -> case ((not (Prev =:= nil orelse Prev =:= [])) andalso
             al_truthy(al_at(Prev, 7)) andalso
             al_truthy(member(Key, al_at(Prev, 2))) andalso
-            (al_at(maps:get("pol", Cx, nil), 1) > 0)) of
+            (al_at(maps:get("pol", Cx, nil), 1) > 0) andalso
+            ((not (maps:get("arch", Cx, nil) =:= "aarch64")) orelse
+                (al_truthy(member(al_at(Ins, 9), [10, 11])) andalso
+                    (not maps:is_key(I, maps:get("lead", Cx, nil))))) andalso
+            al_truthy(xcl_cc_verdict(Cx, I, Ins, St, Key))) of
             true -> al_cons(al_put(Cx, "vd", al_put(maps:get("vd", Cx, nil), I, true)), true);
             false -> [xcl_err(Cx, I, "conditional branch on secret data")]
         end
@@ -1007,7 +1093,7 @@ xcl_sec_keys(St, Ks, Acc) ->
             )
     end.
 
-%% Checks at `ret`: balanced stack pointer, untainted AArch64 link register, no secret vector register and no secret frame cell.
+%% Check stack balance, AArch64 link register taint, and the register and frame wipe requirements at each return.
 % -spec xcl_ret(any(), integer(), any()) -> any().
 xcl_ret(Cx, I, St) ->
     Av = maps:get("av", Cx, nil),
@@ -1020,7 +1106,7 @@ xcl_ret(Cx, I, St) ->
         true -> xcl_err(Cx0, I, "secret link register x30 at ret");
         false -> Cx0
     end,
-    Vs = xcl_sec_keys(St, al_at(Av, 2), nil),
+    Vs = xcl_sec_keys(St, (maps:get("wipe-gprs", Cx, nil) ++ al_at(Av, 2)), nil),
     Cx2 = case (Vs =:= nil orelse Vs =:= []) of
         true -> Cx1;
         false ->
@@ -1214,8 +1300,8 @@ xcl_resolve(Im, Om, N, Addr, I, Lead, Errs) ->
             end
     end.
 
-%% Policy of a known leaf: (vec kind max-verdicts) with kind 0 = probe (public inputs only), 1 = context struct in the
-%% first argument register, 2 = pointer arguments; nil for an unknown symbol.
+%% Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
+%% probe (public inputs only), 1 is a context pointer in the first argument, and 2 is pointer arguments.
 % -spec xcl_policy(string(), string()) -> any().
 xcl_policy(Arch, Name) ->
     Tbl = case (Arch =:= "aarch64") of
@@ -1224,12 +1310,15 @@ xcl_policy(Arch, Name) ->
                 ["rt_aead_hw_probe", 0, 0],
                 ["rt_sha512_hw_probe", 0, 0],
                 ["rt_pqc_hw_probe", 0, 0],
-                ["rt_aead_aes128_ecb_hw", 1, 0],
+                ["rt_aead_aes128_ecb_hw", 1, 0, [1, 2, 3, 4, 9]],
                 ["rt_aead_aes128_gcm_hw", 1, 1],
                 ["rt_aead_aes256_gcm_hw", 1, 1],
-                ["rt_aead_chacha20_avx2", 1, 0],
+                ["rt_aead_chacha20_avx2", 1, 1, 'strict-cc'],
                 ["rt_sha512_blocks_hw", 2, 0],
-                ["rt_sha256_blocks_shani", 2, 0]
+                ["rt_keccak1x_hw", 2, 0],
+                ["rt_sha256_blocks_shani", 2, 0],
+                ["rt_ntt_a64", 2, 0],
+                ["rt_pqmul_a64", 2, 0]
             ];
         false ->
             [
@@ -1255,8 +1344,12 @@ xcl_policy(Arch, Name) ->
 xcl_policy_find(Tbl, Name) ->
     case (Tbl =:= nil orelse Tbl =:= []) of
         true -> nil;
-        false -> case (al_car(al_car(Tbl)) =:= Name) of
-            true -> al_vec([al_nth(1, al_car(Tbl)), al_nth(2, al_car(Tbl))]);
+        false -> case (caar(Tbl) =:= Name) of
+            true -> Row = cdar(Tbl),
+            case al_null(al_cdr(al_cdr(Row))) of
+                true -> al_vec([al_car(Row), al_nth(1, Row)]);
+                false -> al_vec([al_car(Row), al_nth(1, Row), al_nth(2, Row)])
+            end;
             false -> xcl_policy_find(al_cdr(Tbl), Name)
         end
     end.
@@ -1275,7 +1368,10 @@ xcl_known_leaves(Arch) ->
                 "rt_aead_aes256_gcm_hw",
                 "rt_aead_chacha20_avx2",
                 "rt_sha512_blocks_hw",
-                "rt_sha256_blocks_shani"
+                "rt_keccak1x_hw",
+                "rt_sha256_blocks_shani",
+                "rt_ntt_a64",
+                "rt_pqmul_a64"
             ];
         false ->
             [
@@ -1390,8 +1486,28 @@ xcl_audit(Code, P, Size, Addr, Arch, Sym, Pol) ->
             false -> nil
         end
     ),
+    Extra = case (al_len(Pol) > 2) of
+        true -> al_at(Pol, 2);
+        false -> nil
+    end,
+    StrictCc = (Extra =:= 'strict-cc'),
+    CcSig = case al_truthy(StrictCc) of
+        true -> xcl_unhex("ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa", 0, nil);
+        false -> nil
+    end,
     Cx0 = xcl_cx_new(
         [
+            "cc-verdict",
+            CcSig,
+            "wipe-gprs",
+            case al_truthy(StrictCc) of
+                true -> nil;
+                false -> Extra
+            end,
+            "code",
+            Code,
+            "base",
+            P,
             "ins",
             al_at(R, 0),
             "n",

@@ -22,7 +22,8 @@
 ;;; verdict branches taken on this path; states are split per (leader, verdict count)),
 ;;; cells maps 4-byte frame cells (key (off + 2^20) / 4) to values. Instruction records are
 ;;; (vec len op dsts srcs mem tgt txt verdict zero-dsts imm cmp off) with op 0 gen, 1 mov, 2 pub, 3 jcc, 4 cbr,
-;;; 5 jmp, 6 ret, 7 bad, 8 push, 9 pop, 10 stos, 11 add-imm, 12 lea, 13 bit scan, 14 nop, 15 add-reg and mem
+;;; 5 jmp, 6 ret, 7 bad, 8 push, 9 pop, 10 stos, 11 add-imm, 12 lea, 13 bit scan, 14 nop, 15 add-reg, 16 bounded extract;
+;;; mem is
 ;;; (vec base index disp width dir scale), dir 1 load, 2 store, 3 read-modify-write, base -2 = pc relative.
 
 ;; Public value with unsigned upper bound ub (-1 = unbounded; bounds past 2^32 widen to unbounded).
@@ -348,6 +349,18 @@
                      (xcl-rv st spk))))
              (cons (xcl-set (xcl-set (xcl-set (car r) 7 (xcl-norm dv)) 1 (xcl-pv 0)) 81 -1) (if (null (cdr r)) nil (list (cdr r)))))))))))
 
+;; AArch64 has no red zone: tracked stack accesses must fit in the currently allocated frame.
+(def xcl-a64-frame-err (st ins av)
+  (let ((mem (at ins 4)))
+    (if (or (null mem) (not (fx= (at av 0) 31))) nil
+      (let* ((ea (xcl-ea st mem)) (k (at ea 0)) (sp (xcl-rv st 31)))
+        (cond
+          ((fx= k 1) "unbounded offset in AArch64 stack access")
+          ((and (fx= k 0) (or (not (fx= (xcl-k sp) 5)) (fx< (at ea 1) (xcl-sphi sp))
+                            (fx> (fx+ (at ea 2) (at mem 3)) 0)))
+           "stack access outside the allocated frame")
+          (t nil))))))
+
 ;; Transfer of one non-branch instruction under arch info av (vec spk fk vkeys pubm): (pair state errors).
 (def xcl-step (st ins av)
   (let* ((op (at ins 1))
@@ -355,7 +368,8 @@
          (pubm (at av 3))
          (ml (xcl-mload st ins pubm))
          (lv (car ml))
-         (e0 (if (null (cdr ml)) (let ((e (xcl-saddr-err st ins))) (if (null e) nil (list e))) (list (cdr ml))))
+         (err (or (cdr ml) (xcl-saddr-err st ins) (xcl-a64-frame-err st ins av)))
+         (e0 (if (null err) nil (list err)))
          (sv (xcl-jkeys st (at ins 3) (if (fx= lv -1) -1 lv)))
          (gv (if (fx= sv -1) 1 sv)))
     (cond
@@ -367,6 +381,8 @@
          ((fx= op 12) (xcl-finish st ins (xcl-lea-v st (at ins 4)) av e0))
          ((fx= op 13)
           (xcl-finish st ins (xcl-norm gv) av (if (fx= gv 2) (cons "bit scan of a secret operand" e0) e0)))
+         ((fx= op 16)
+          (xcl-finish st ins (if (fx= (xcl-k gv) 1) (xcl-pv (at ins 9)) (xcl-norm gv)) av e0))
          (t (xcl-finish st ins (xcl-add2-v (xcl-rv st (car (at ins 3))) (xcl-rv st (nth 1 (at ins 3)))) av e0))))
       ((fx= op 2) (xcl-finish st ins (xcl-pv (at ins 9)) av e0))
       ((fx= op 1) (xcl-finish st ins (let ((v (if (fx= lv -1) (xcl-rv st (car (at ins 3))) lv))) (if (fx= v 6) 1 v)) av e0))
@@ -413,13 +429,29 @@
         (let ((nw (xcl-sjoin old st (fx> vis 64))))
           (if (xcl-seq nw old) cx1 (put (put cx1 "st" (put sts j nw)) "wl" (cons j (get cx1 "wl")))))))))
 
-;; Check that a conditional branch tests public data, or is a declared verdict branch (prev is an OR fold / vptest
-;; whose result the branch tests): (pair cx verdict-p).
+;; Check that no branch can enter a verdict sequence after its first instruction.
+(def xcl-verdict-linear ((lo i64) (hi i64) leaders)
+  (or (fx> lo hi) (and (not (has leaders lo)) (xcl-verdict-linear (fx+ lo 1) hi leaders))))
+
+;; The AArch64 ChaCha verdict must test both tag words from ctx+56. Pin the contiguous six-word sequence
+;; (tag pointer load, two tag loads, two XORs, ORR); the only variable encoding is the CBZ target.
+(def xcl-cc-verdict (cx (i i64) ins st (key i64))
+  (let ((sig (get cx "cc-verdict")) (off (fx- (at ins 11) 24)))
+    (or (null sig)
+      (and (fx>= off 0) (fx= key 8) (fx= (at ins 9) 10) (fx= (xcl-rv st 15) 3)
+        (xcl-verdict-linear (fx- i 5) i (get cx "lead"))
+        (string-eq-at (get cx "code") (fx+ (get cx "base") off) sig)))))
+
+;; Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
+;; AArch64 requires a full-register zero test with no edge bypassing the fold. Returns (pair cx verdict-p).
 (def xcl-cond-chk (cx (i i64) ins st prev)
   (let* ((fk (at (get cx "av") 1)) (key (if (fx= (at ins 1) 3) fk (car (at ins 3)))))
     (cond
       ((not (fx= (xcl-rv st key) 2)) (cons cx nil))
-      ((and (not (null prev)) (at prev 7) (member key (at prev 2)) (fx> (at (get cx "pol") 1) 0))
+      ((and (not (null prev)) (at prev 7) (member key (at prev 2)) (fx> (at (get cx "pol") 1) 0)
+         (or (not (equal (get cx "arch") "aarch64"))
+           (and (member (at ins 9) '(10 11)) (not (has (get cx "lead") i))))
+         (xcl-cc-verdict cx i ins st key))
        (cons (put cx "vd" (put (get cx "vd") i t)) t))
       (t (cons (xcl-err cx i "conditional branch on secret data") nil)))))
 
@@ -461,13 +493,13 @@
 (def xcl-sec-keys (st ks acc)
   (if (null ks) (reverse acc) (xcl-sec-keys st (cdr ks) (if (fx= (xcl-rv st (car ks)) 2) (cons (car ks) acc) acc))))
 
-;; Checks at `ret`: balanced stack pointer, untainted AArch64 link register, no secret vector register and no secret frame cell.
+;; Check stack balance, AArch64 link register taint, and the register and frame wipe requirements at each return.
 (def xcl-ret (cx (i i64) st)
   (let* ((av (get cx "av")) (sp (xcl-rv st (at av 0)))
          (cx0 (if (fx= sp (xcl-spv 0 0)) cx (xcl-err cx i "unbalanced stack pointer at ret")))
          (cx1 (if (and (equal (get cx "arch") "aarch64") (fx= (xcl-rv st 30) 2))
                 (xcl-err cx0 i "secret link register x30 at ret") cx0))
-         (vs (xcl-sec-keys st (at av 2) nil))
+         (vs (xcl-sec-keys st (append (get cx "wipe-gprs") (at av 2)) nil))
          (cx2 (if (null vs) cx1
                 (xcl-err-k cx1 i "vec" (cat "missing zeroization: secret left in "
                                  (string-join (xcl-mapl (lambda (k) (xcl-kname cx k)) vs) ",") " at ret"))))
@@ -547,13 +579,15 @@
                      (cons (cat "+0x" (xcl-hex (at ins 11)) " " (at ins 6) ": branch target outside the leaf or inside an instruction") errs)))
         (t (xcl-resolve (put im i (vec-set ins 5 ti)) om n addr (fx+ i 1) (put lead1 ti t) errs))))))
 
-;; Policy of a known leaf: (vec kind max-verdicts) with kind 0 = probe (public inputs only), 1 = context struct in the
-;; first argument register, 2 = pointer arguments; nil for an unknown symbol.
+;; Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
+;; probe (public inputs only), 1 is a context pointer in the first argument, and 2 is pointer arguments.
 (def xcl-policy ((arch str) (name str))
   (let ((tbl (if (equal arch "aarch64")
-               '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0) ("rt_aead_aes128_ecb_hw" 1 0)
-                 ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1) ("rt_aead_chacha20_avx2" 1 0)
-                 ("rt_sha512_blocks_hw" 2 0) ("rt_sha256_blocks_shani" 2 0))
+               '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0)
+                 ("rt_aead_aes128_ecb_hw" 1 0 (1 2 3 4 9))
+                 ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1) ("rt_aead_chacha20_avx2" 1 1 strict-cc)
+                 ("rt_sha512_blocks_hw" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_sha256_blocks_shani" 2 0)
+                 ("rt_ntt_a64" 2 0) ("rt_pqmul_a64" 2 0))
                '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0) ("rt_aead_aes128_ecb_hw" 1 0)
                  ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1) ("rt_aead_chacha20_avx2" 1 1)
                  ("rt_sha512_blocks_hw" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_keccak4x_hw" 2 0) ("rt_ntt_avx2" 2 4)
@@ -562,13 +596,19 @@
 
 ;; Linear lookup in a policy table.
 (def xcl-policy-find (tbl (name str))
-  (cond ((null tbl) nil) ((equal (car (car tbl)) name) (vec (nth 1 (car tbl)) (nth 2 (car tbl)))) (t (xcl-policy-find (cdr tbl) name))))
+  (cond
+    ((null tbl) nil)
+    ((equal (caar tbl) name)
+     (let ((row (cdar tbl)))
+       (if (null (cddr row)) (vec (car row) (nth 1 row)) (vec (car row) (nth 1 row) (nth 2 row)))))
+    (t (xcl-policy-find (cdr tbl) name))))
 
 ;; Every known leaf name of arch.
 (def xcl-known-leaves ((arch str))
   (if (equal arch "aarch64")
     '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw"
-      "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_sha512_blocks_hw" "rt_sha256_blocks_shani")
+      "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_sha512_blocks_hw" "rt_keccak1x_hw" "rt_sha256_blocks_shani"
+      "rt_ntt_a64" "rt_pqmul_a64")
     '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw"
       "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_sha512_blocks_hw" "rt_keccak1x_hw" "rt_keccak4x_hw"
       "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani")))
@@ -614,7 +654,11 @@
          (av (xcl-av arch pk))
          (ctxk (if (equal arch "aarch64") 0 7))
          (st0 (xcl-init-st (at av 0) (if (fx= pk 1) (list (cons ctxk 3)) nil)))
-         (cx0 (xcl-cx-new (list "ins" (at r 0) "n" n "lead" (at r 1) "st" (put (map) 0 st0) "vis" (map) "wl" (list 0)
+         (extra (if (fx> (len pol) 2) (at pol 2) nil))
+         (strict-cc (eq extra 'strict-cc))
+         (cc-sig (if strict-cc (xcl-unhex "ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa" 0 nil) nil))
+         (cx0 (xcl-cx-new (list "cc-verdict" cc-sig "wipe-gprs" (if strict-cc nil extra)
+                            "code" code "base" p "ins" (at r 0) "n" n "lead" (at r 1) "st" (put (map) 0 st0) "vis" (map) "wl" (list 0)
                             "errs" nil "eset" (map) "vd" (map) "seen" (map) "pol" pol "av" av "arch" arch "sym" sym "size" size)
                 (map)))
          (cx (if (or (fx= n 0) (not (null (at r 2)))) cx0 (xcl-fix cx0 400000)))
