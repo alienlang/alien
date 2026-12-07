@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R61 negative space: a trait method's return and parameters typed with the trait's own parameter `a` name that
+;; parameter even beside a refined alias `A`, so they carry no `even-p` contract in any impl; alien-eval's check that an
+;; impl restates a plain `-> (T pred)` trait return reads the trait's return in the trait's scope, never the impl's.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type A (i64 p (even-p p)))
+(trait (C a)
+  (mk ((x a) (y A)) -> a)
+  (def dm ((x a)) -> (i64 (> result 0)) 5))
+(impl (C str)
+  (def mk ((x str) (y str)) -> str (cat x y)))
+(def main () -> (list any) (list (mk "h" "i") (dm "s")))

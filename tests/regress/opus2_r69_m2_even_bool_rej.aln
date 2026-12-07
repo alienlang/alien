@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R69 (R68 MED-2): a bool parameter in the predicate slot, `-> (Even b)`, is rejected at every tier; compiled
+;; builds ran it and tested `b` as part of the `ensures`.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((b bool) (x i64)) -> (Even b) x)
+(def main () -> i64 (f t 4))
