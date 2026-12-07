@@ -100,7 +100,8 @@ xar_t18_variants(Vs, Owner, Index, Acc) ->
             )
     end.
 
-%% Keep raw aliases and nominal declarations available before target erasure.
+%% Keep raw aliases and nominal declarations available before target erasure; a parameterized `data` or `struct`
+%% header `(Box a)` is indexed under its constructor name, so typed matches over its variants keep their fallthrough.
 % local
 % -spec xar_t18_aliases(any(), map()) -> map().
 xar_t18_aliases(Forms, Acc) ->
@@ -112,9 +113,13 @@ xar_t18_aliases(Forms, Acc) ->
                 true -> al_car(F);
                 false -> nil
             end,
-            Name = case (is_list(F) andalso F =/= []) of
+            Raw = case (is_list(F) andalso F =/= []) of
                 true -> al_car(al_cdr(F));
                 false -> nil
+            end,
+            Name = case ((is_list(Raw) andalso Raw =/= []) andalso (not (H =:= type)) andalso is_atom(al_car(Raw))) of
+                true -> al_car(Raw);
+                false -> Raw
             end,
             xar_t18_aliases(
                 al_cdr(Forms),
@@ -389,22 +394,28 @@ xar_t18_type_test(Ty, V, Aliases, Seen, Lang) ->
                         true -> xar_t18_kind(Ty, V);
                         false -> case (al_car(Ty) =:= quote) of
                             true -> xar_t18_equal(V, Ty);
-                            false -> case (al_car(Ty) =:= '?') of
-                                true -> ['or', xar_t18_kind(nil, V), xar_t18_type_test(al_car(al_cdr(Ty)), V, Aliases, Seen, Lang)];
-                                false -> case (al_car(Ty) =:= 'or') of
-                                    true -> xar_t18_type_any(al_cdr(Ty), V, Aliases, Seen, Lang, nil);
-                                    false -> case (al_car(Ty) =:= record) of
-                                        true -> xar_t18_record_type(al_cdr(Ty), V, Aliases, Seen, Lang, [xar_t18_kind(map, V)], nil);
-                                        false -> case (al_car(Ty) =:= tuple) of
-                                            true -> xar_t18_kind(vec, V);
-                                            false -> case ((al_car(Ty) =:= map) orelse
-                                                (al_car(Ty) =:= vec) orelse
-                                                (al_car(Ty) =:= list) orelse
-                                                (al_car(Ty) =:= fn) orelse
-                                                (al_car(Ty) =:= pid) orelse
-                                                (al_car(Ty) =:= future)) of
-                                                true -> xar_t18_kind(al_car(Ty), V);
-                                                false -> xar_t18_unsupported(("type pattern " ++ format_sexp(Ty)), Lang)
+                            false -> case (is_atom(al_car(Ty)) andalso maps:is_key(("data:" ++ al_str(al_car(Ty))), Aliases)) of
+                                true -> xar_t18_nominal_any(maps:get(("data:" ++ al_str(al_car(Ty))), Aliases, nil), V, nil);
+                                false -> case (is_atom(al_car(Ty)) andalso maps:is_key(("struct:" ++ al_str(al_car(Ty))), Aliases)) of
+                                    true -> xar_t18_op('__xar_t18_nominal', [al_car(Ty), V]);
+                                    false -> case (al_car(Ty) =:= '?') of
+                                        true -> ['or', xar_t18_kind(nil, V), xar_t18_type_test(al_car(al_cdr(Ty)), V, Aliases, Seen, Lang)];
+                                        false -> case (al_car(Ty) =:= 'or') of
+                                            true -> xar_t18_type_any(al_cdr(Ty), V, Aliases, Seen, Lang, nil);
+                                            false -> case (al_car(Ty) =:= record) of
+                                                true -> xar_t18_record_type(al_cdr(Ty), V, Aliases, Seen, Lang, [xar_t18_kind(map, V)], nil);
+                                                false -> case (al_car(Ty) =:= tuple) of
+                                                    true -> xar_t18_kind(vec, V);
+                                                    false -> case ((al_car(Ty) =:= map) orelse
+                                                        (al_car(Ty) =:= vec) orelse
+                                                        (al_car(Ty) =:= list) orelse
+                                                        (al_car(Ty) =:= fn) orelse
+                                                        (al_car(Ty) =:= pid) orelse
+                                                        (al_car(Ty) =:= future)) of
+                                                        true -> xar_t18_kind(al_car(Ty), V);
+                                                        false -> xar_t18_unsupported(("type pattern " ++ format_sexp(Ty)), Lang)
+                                                    end
+                                                end
                                             end
                                         end
                                     end

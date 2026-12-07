@@ -1102,7 +1102,9 @@ func xaChkPushProperExprs(xs any, istop any, acc any) any {
 	}
 }
 
-// Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols.
+// Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols. A
+// `#(...)` vector literal in a refinement predicate (the `__xa_vec_lit` form, or a vector object from the daemon's
+// reader) has only its elements checked: data, and the holes of a quasiquoted template.
 func xaChkDeclLoop(dstk any) any {
 	if (dstk == nil) {
 		return true
@@ -1118,6 +1120,10 @@ func xaChkDeclLoop(dstk any) any {
 			}
 		} else if alTruthy(xaSymTypeQuoteP(d)) {
 			return xaChkDeclLoop(rem)
+		} else if (pairp(d) && symbolp(alHead(d)) && alEqual(alStr(alHead(d)), "__xa_vec_lit")) {
+			return xaChkDeclLoop(xaChkPushList(alTail(d), rem))
+		} else if vecp(d) {
+			return xaChkDeclLoop(xaAppendFast(xaQqVecToList(d, (alLen(d) - 1), nil), rem))
 		} else if pairp(d) {
 			return xaChkDeclLoop(xaChkPushList(d, rem))
 		} else {

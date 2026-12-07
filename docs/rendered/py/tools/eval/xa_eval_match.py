@@ -2084,6 +2084,7 @@ def xae_eval_program(forms0, genv):
     expanded_t15 = xae_t15_static_and_rewrite(expanded, smap1)
     smap1d = xae_xat_prescan_defs(expanded_t15, smap1)
     g1 = xae_genv_with_structs(genv, smap1d)
+    eval_forms = (xae_t12e_wr_program(expanded_t15, smap1) if al_truthy(xae_genv_ctr(genv)) else expanded_t15)
     g2 = (
         map_put(g1, 17, (
             sym("plain-maps")
@@ -2095,7 +2096,7 @@ def xae_eval_program(forms0, genv):
         if al_eq(al_at(genv, 17), sym("check-maps"))
         else g1
     )
-    v, ng = xae_eval_forms_loop(xae_trait_order(expanded_t15), g2, None)
+    v, ng = xae_eval_forms_loop(xae_trait_order(eval_forms), g2, None)
     smap2 = xae_genv_structs(ng)
     xae_impl_chk_pending(reverse(al_map_get_or(smap2, sym("__xat_pending_sup"), None)), smap2)
     xae_t15_chk_pending(reverse(al_map_get_or(smap2, sym("__xat_t15_pending"), None)), smap2)

@@ -148,7 +148,25 @@
          (if (and (mc/f64-finite? raw) (mc/f64-finite? rel)) (r/Ok (make-fistafit x i restarts step raw rel (model-divisor m)))
            (r/Err "prox: FISTA residual is not representable"))))))
 
-  ;; One accelerated sweep and optional certificate; the fixed mode certifies only its last sweep.
+  ;; Extrapolates z + beta (z - x) in one pass, each difference lane formed as affine's z + (-1) x, so no
+  ;; difference vector is allocated.
+  (def- momentum ((z f64-vec) (x f64-vec) (beta f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len z)) out
+      (let ((zi (f64-vec-ref z i)))
+        (momentum z x beta (fx+ i 1) (f64-vec-set out i (f64+ zi (f64* beta (f64+ zi (f64* -1.0 (f64-vec-ref x i))))))))))
+
+  ;; Starts the next sweep from the accepted point z: plainly after a restart or without acceleration, else from
+  ;; the Nesterov extrapolation with the next momentum parameter.
+  (def- advance ((m Model) (x f64-vec) (z f64-vec) (step f64) (theta f64) (tol f64) (scale f64) (empty f64-vec)
+                 (i i64) (max-steps i64) (nr i64) (accelerated bool) (restart bool)) -> (r/Result FistaFit str)
+    (if (or restart (not accelerated)) (iterate m z z step 1.0 tol scale empty (fx+ i 1) max-steps nr accelerated)
+      (let* ((next (f64* 0.5 (f64+ 1.0 (f64sqrt (f64+ 1.0 (f64* 4.0 (f64* theta theta)))))))
+             (beta (f64/ (f64- theta 1.0) next)))
+        (iterate m z (momentum z x beta 0 (f64-vec-make (dimension m) 0.0)) step next tol scale empty (fx+ i 1)
+                 max-steps nr accelerated))))
+
+  ;; One accelerated sweep and optional certificate; the fixed mode certifies only its last sweep and builds no
+  ;; result before it.
   (def- iterate ((m Model) (x f64-vec) (y f64-vec) (step f64) (theta f64) (tol f64) (scale f64) (empty f64-vec)
                   (i i64) (max-steps i64) (restarts i64) (accelerated bool)) -> (r/Result FistaFit str)
     (match (backtrack m y (gradient m y empty) step empty 64)
@@ -156,21 +174,15 @@
       ((r/Ok trial)
        (let* ((z (car trial)) (next-step (cdr trial))
               (restart (and accelerated (f64> (restart-dot x y z 0 0.0) 0.0)))
-              (nr (if restart (fx+ restarts 1) restarts)) (fixed (f64= tol 0.0))
-              (fit (if (and fixed (fx< i max-steps)) (r/Ok (make-fistafit z i nr next-step 0.0 0.0 (model-divisor m)))
-                     (certificate m z next-step scale empty i nr))))
-         (match fit
-           ((r/Err e) (r/Err e))
-           ((r/Ok f)
-            (cond
-              ((or (and fixed (fx= i max-steps)) (and (not fixed) (f64< (fistafit-relative f) tol))) (r/Ok f))
-              ((fx= i max-steps) (r/Err "prox: FISTA tolerance not reached"))
-              ((or restart (not accelerated)) (iterate m z z next-step 1.0 tol scale empty (fx+ i 1) max-steps nr accelerated))
-              (t (let* ((next (f64* 0.5 (f64+ 1.0 (f64sqrt (f64+ 1.0 (f64* 4.0 (f64* theta theta)))))))
-                        (beta (f64/ (f64- theta 1.0) next))
-                        (d (affine z x -1.0 0 (f64-vec-make (dimension m) 0.0)))
-                        (w (affine z d beta 0 (f64-vec-make (dimension m) 0.0))))
-                   (iterate m z w next-step next tol scale empty (fx+ i 1) max-steps nr accelerated))))))))))
+              (nr (if restart (fx+ restarts 1) restarts)) (fixed (f64= tol 0.0)))
+         (if (and fixed (fx< i max-steps)) (advance m x z next-step theta tol scale empty i max-steps nr accelerated restart)
+           (match (certificate m z next-step scale empty i nr)
+             ((r/Err e) (r/Err e))
+             ((r/Ok f)
+              (cond
+                ((or (and fixed (fx= i max-steps)) (and (not fixed) (f64< (fistafit-relative f) tol))) (r/Ok f))
+                ((fx= i max-steps) (r/Err "prox: FISTA tolerance not reached"))
+                (t (advance m x z next-step theta tol scale empty i max-steps nr accelerated restart))))))))))
 
   ;; Initialize with zero and normalize the certificate by the gradient at zero or the penalty.
   (def- solve ((m Model) (tol f64) (steps i64) (accelerated bool)) -> (r/Result FistaFit str)

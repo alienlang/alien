@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 85 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2118,6 +2118,52 @@ function xaAirIpaSelftest() {
       ],
       null
     );
+  }
+}
+
+/**
+ * Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
+ * `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
+ * skip every other block, so walking only these finds the same first match without per-block name-clash scans.
+ */
+function xaAirOptLSbposSplitCands(rpo, blocks, preds, inM, outM, blkidx, info, acc) {
+  if ((rpo === null)) {
+    return reverse(acc);
+  } else {
+    const b = head(rpo);
+    const st = (inM.get(b) ?? null);
+    const ps = (preds.get(b) ?? null);
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const ok = (
+      al_bool((!(b === 0n))) &&
+      (
+        al_bool((!(st === null))) &&
+        (
+          al_bool((!(al_truthy(nth(0n, st))))) &&
+          (
+            al_bool((!(al_eq(ps, sym("handler"))))) &&
+            (
+              pairp(ps) &&
+              (
+                pairp(tail(ps)) &&
+                (
+                  al_bool((al_len(xaAirBlkInsts(blk)) <= 8n)) &&
+                  (
+                    al_bool((!(term === null))) &&
+                    (
+                      al_equal(al_str(xaAirTermOp(term)), "br") &&
+                      al_bool((!(xaAirOptLSbposPredSbMix(ps, b, blocks, outM, blkidx, info, null, null) === null)))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+    return xaAirOptLSbposSplitCands(tail(rpo), blocks, preds, inM, outM, blkidx, info, (al_truthy(ok) ? cons(b, acc) : acc));
   }
 }
 

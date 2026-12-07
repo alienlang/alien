@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6377,41 +6377,6 @@ func xaAirOptLSbposTrySplitLoop(rpo any, blocks any, preds any, inM any, outM an
 				}
 			}
 		}
-	}
-}
-
-// Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
-// `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
-// skip every other block, so walking only these finds the same first match without per-block name-clash scans.
-func xaAirOptLSbposSplitCands(rpo any, blocks any, preds any, inM any, outM any, blkidx any, info any, acc any) any {
-	if (rpo == nil) {
-		return reverse(acc)
-	} else {
-		b := alHead(rpo)
-		st := alGet(inM, b)
-		ps := alGet(preds, b)
-		blk := alVecRef(blocks, b)
-		term := xaAirBlkTerm(blk)
-		ok := ((!(b == 0)) &&
-			(!(st == nil)) &&
-			(!(alTruthy(nth(0, st)))) &&
-			(!(alEq(ps, alSym("handler")))) &&
-			pairp(ps) &&
-			pairp(alTail(ps)) &&
-			(alLen(xaAirBlkInsts(blk)) <= 8) &&
-			(!(term == nil)) &&
-			alEqual(alStr(xaAirTermOp(term)), "br") &&
-			(!(xaAirOptLSbposPredSbMix(ps, b, blocks, outM, blkidx, info, nil, nil) == nil)))
-		return xaAirOptLSbposSplitCands(
-			alTail(rpo),
-			blocks,
-			preds,
-			inM,
-			outM,
-			blkidx,
-			info,
-			func() any { if alTruthy(ok) { return alCons(b, acc) }; return acc }(),
-		)
 	}
 }
 

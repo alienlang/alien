@@ -620,3 +620,450 @@
 ;; All but the last element of a non-empty proper list.
 (def xae-t12e-butlast (xs acc)
   (if (not (pairp (cdr xs))) (reverse acc) (xae-t12e-butlast (cdr xs) (cons (car xs) acc))))
+
+;;; ============================================================================
+;;; Wave-T18D: Lambda refinement guards, container-element refinements, and write checks
+;;; ============================================================================
+
+;; Validates type annotations inside any 3-element `(x T pred)` inline predicate of a `lambda` parameter list.
+(def xae-t12e-validate-lam-preds (ps smap tpset effset) -> bool
+  (if (not (pairp ps))
+    t
+    (let ((p (car ps)))
+      (progn
+        (if (and (pairp p) (pairp (cdr p)) (pairp (cddr p)) (null (cdr (cddr p))))
+          (xae-validate-expr-types (nth 2 p) smap tpset effset)
+          t)
+        (xae-t12e-validate-lam-preds (cdr ps) smap tpset effset)))))
+
+;; Splits a `lambda` `-> rawret` annotation into `(base-ret . pred-over-__xa_lrr-or-nil)`, mirroring `xa-ref-lam-ret-pred`.
+(def xae-t12e-split-lam-ret (rawret smap tpset)
+  (let ((ps (xae-t12-preds-for rawret smap tpset '__xa_lrr)))
+    (cond
+      ((pairp ps)
+       (cons (if (xae-t12-refine-p rawret smap tpset) (car rawret) rawret) (xae-t12-conj ps)))
+      ((and (pairp rawret) (xae-proper-list-p rawret) (fx= (xae-proper-list-len-loop rawret 0) 2)
+            (not (null (car rawret))) (xae-t12-ret-pred-form-p (cadr rawret) smap tpset))
+       (let ((ps2 (xae-t12-preds-for (car rawret) smap tpset '__xa_lrr)))
+         (if (null ps2)
+           (cons rawret nil)
+           (let ((p2 (xae-t12-rebind-pred (cadr rawret) "result" '__xa_lrr)))
+             (cons (if (xae-t12-refine-p (car rawret) smap tpset) (car (car rawret)) (car rawret))
+                   (xae-t12-conj (append ps2 (list p2))))))))
+      (t (cons rawret nil)))))
+
+;; Builds always-on entry guard forms for every refined parameter `(x T)` or `(x T pred)` of a `lambda`.
+(def- xae-t12e-lam-param-guards (ps smap tpset acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (let ((p (car ps)))
+      (cond
+        ((xae-rest-marker-p p) (reverse acc))
+        ((and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p)))
+         (let* ((nm (car p))
+                (tps (xae-t12-preds-for (cadr p) smap tpset nm))
+                (preds (if (and (pairp (cddr p)) (null (cdr (cddr p)))) (append tps (list (nth 2 p))) tps))
+                (g (if (null preds)
+                     nil
+                     (list 'if (xae-t12-conj preds) nil
+                           (list '__xa_b_error (cat "Type error: lambda parameter " (str nm) " failed refinement check"))))))
+           (xae-t12e-lam-param-guards (cdr ps) smap tpset (if (null g) acc (cons g acc)))))
+        (t (xae-t12e-lam-param-guards (cdr ps) smap tpset acc))))))
+
+;; Wraps a `lambda` body with its always-on parameter and return refinement checks, mirroring `xa-ref-rw-lam`.
+(def xae-t12e-wrap-lam-body (ps ret-pred body smap tpset)
+  (let* ((gs (xae-t12e-lam-param-guards ps smap tpset nil))
+         (body1 (if (null ret-pred)
+                  body
+                  (let ((bexpr (if (and (pairp body) (null (cdr body))) (car body) (cons 'progn body))))
+                    (list (list 'let (list (list '__xa_lrr bexpr))
+                                (list 'if ret-pred '__xa_lrr
+                                      (list '__xa_b_error "Type error: lambda return failed refinement check"))))))))
+    (if (null gs) body1 (append gs body1))))
+
+;; Splits a container type into `#(kind key-type elem-type)` (`kind` in `'list`, `'vec`, `'pvec`, `'map`, `'uniq`), or nil.
+(def xae-t12e-ctr-parts (u smap)
+  (if (not (and (pairp u) (xae-proper-list-p u) (symbolp (car u)) (not (null (car u)))))
+    nil
+    (let ((h (string-downcase (str (car u))))
+          (n (xae-proper-list-len-loop u 0)))
+      (cond
+        ((not (null (xae-lookup-tdecl-arity h smap))) nil)
+        ((and (fx= n 2) (equal h "list")) (vec 'list nil (cadr u)))
+        ((and (fx= n 2) (or (equal h "vec") (equal h "vector"))) (vec 'vec nil (cadr u)))
+        ((and (fx= n 2) (equal h "pvec")) (vec 'pvec nil (cadr u)))
+        ((and (fx= n 3) (or (equal h "vec") (equal h "vector")) (xae-t12-len-idx-p (nth 2 u))) (vec 'vec nil (cadr u)))
+        ((and (fx= n 3) (equal h "map")) (vec 'map (cadr u) (nth 2 u)))
+        ((and (fx= n 2) (equal h "!vec")) (vec 'uniq nil (cadr u)))
+        ((and (fx= n 3) (equal h "!vec") (xae-t12-len-idx-p (nth 2 u))) (vec 'uniq nil (cadr u)))
+        ((and (fx= n 3) (equal h "!map")) (vec 'uniq (cadr u) (nth 2 u)))
+        (t nil)))))
+
+;; Cycle-safe wrapper around `xae-t12-preds-for` for container elements, keeping visited alias names in `seen`.
+(def- xae-t12e-el-preds (texpr smap tpset to seen)
+  (cond
+    ((xae-t12-opt-type-p texpr)
+     (let ((inner (xae-t12e-el-preds (cadr texpr) smap tpset to seen)))
+       (if (null inner) nil (list (list 'if (list 'null to) t (xae-t12-conj inner))))))
+    ((and (symbolp texpr) (not (null texpr)) (has seen (string-downcase (str texpr)))) nil)
+    (t
+     (let ((r (xae-t12-refine-of texpr smap tpset)))
+       (if (not (null r))
+         (xae-t12-lvl-preds (cdr r) (car r) to nil)
+         (let ((rnm (xae-t12-recal-name texpr smap tpset)))
+           (cond
+             ((and (not (equal rnm "")) (has seen rnm)) nil)
+             ((not (null (xae-t15-rec-refine-preds texpr smap tpset to)))
+              (xae-t15-rec-refine-preds texpr smap tpset to))
+             (t (xae-t12e-ctr-preds-for texpr smap tpset to seen)))))))))
+
+;; Builds the `__xae_b_ref_all` predicate list for a container type or container-alias name bound to `to`, or nil.
+(def xae-t12e-ctr-preds-for (texpr smap tpset to seen)
+  (cond
+    ((and (symbolp texpr) (not (null texpr)) (not (xae-sym-bang-p texpr)))
+     (let ((nm (string-downcase (str texpr))))
+       (if (or (has tpset nm) (has seen nm))
+         nil
+         (let ((arec (xae-lookup-alias nm smap)))
+           (if (or (null arec) (not (null (at arec 0))))
+             nil
+             (let ((rhs (at arec 1)))
+               (if (xae-t12-opt-type-p rhs)
+                 (let ((inner (xae-t12e-ctr-preds-for (cadr rhs) smap tpset to (put seen nm t))))
+                   (if (null inner) nil (list (list 'if (list 'null to) t (xae-t12-conj inner)))))
+                 (xae-t12e-ctr-preds-for rhs smap tpset to (put seen nm t)))))))))
+    ((xae-t12-opt-type-p texpr)
+     (let ((inner (xae-t12e-ctr-preds-for (cadr texpr) smap tpset to seen)))
+       (if (null inner) nil (list (list 'if (list 'null to) t (xae-t12-conj inner))))))
+    (t
+     (let ((parts (xae-t12e-ctr-parts texpr smap)))
+       (if (null parts)
+         nil
+         (let* ((kind (at parts 0))
+                (kt (at parts 1))
+                (vt (at parts 2))
+                (kps (if (null kt) nil (xae-t12e-el-preds kt smap tpset '__xa_re seen)))
+                (vps (if (null vt) nil (xae-t12e-el-preds vt smap tpset '__xa_re seen))))
+           (cond
+             ((eq kind 'uniq)
+              (if (or (pairp kps) (pairp vps))
+                (xae-raise "Type error: refined element type in a unique container is not supported; use (vec T) / (map K V)")
+                nil))
+             ((and (null kps) (null vps)) nil)
+             (t
+              (list (list '__xae_b_ref_all (list 'quote kind) to
+                          (if (null kps) nil (list 'lambda (list '__xa_re) (xae-t12-conj kps)))
+                          (if (null vps) nil (list 'lambda (list '__xa_re) (xae-t12-conj vps)))))))))))))
+
+;; Tail-recursive list element refinement loop for internal `__xae_b_ref_all`.
+(def- xae-t12e-all-list-d (xs vf genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp xs))
+    (values t genv)
+    (bind (r ng) (xae-apply-tail-d vf (list (car xs)) genv d)
+      (if (xae-single r)
+        (xae-t12e-all-list-d (cdr xs) vf ng d)
+        (values nil ng)))))
+
+;; Tail-recursive vector element refinement loop for internal `__xae_b_ref_all`.
+(def- xae-t12e-all-vec-d (v vf (i i64) (n i64) genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (if (fx>= i n)
+    (values t genv)
+    (bind (r ng) (xae-apply-tail-d vf (list (at v i)) genv d)
+      (if (xae-single r)
+        (xae-t12e-all-vec-d v vf (fx+ i 1) n ng d)
+        (values nil ng)))))
+
+;; Tail-recursive persistent-vector element refinement loop using unshadowable `xa-pvec-ref`.
+(def- xae-t12e-all-pvec-d (v vf (i i64) (n i64) genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (if (fx>= i n)
+    (values t genv)
+    (bind (r ng) (xae-apply-tail-d vf (list (xa-pvec-ref v i)) genv d)
+      (if (xae-single r)
+        (xae-t12e-all-pvec-d v vf (fx+ i 1) n ng d)
+        (values nil ng)))))
+
+;; Tail-recursive map key/value refinement loop for internal `__xae_b_ref_all`.
+(def- xae-t12e-all-map-d (m ks kf vf genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp ks))
+    (values t genv)
+    (let ((k (car ks)))
+      (bind (kok ng1) (if (null kf) (values t genv) (xae-apply-tail-d kf (list k) genv d))
+        (if (not (xae-single kok))
+          (values nil ng1)
+          (bind (vok ng2) (if (null vf) (values t ng1) (xae-apply-tail-d vf (list (get m k)) ng1 d))
+            (if (not (xae-single vok))
+              (values nil ng2)
+              (xae-t12e-all-map-d m (cdr ks) kf vf ng2 d))))))))
+
+;; Evaluates internal `(__xae_b_ref_all kind container key-fn val-fn)` shadow-proof element checks.
+(def xae-t12e-eval-ref-all-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (bind (vals ng) (xae-eval-args-d args lenv genv d)
+    (let ((kind (car vals))
+          (ctr (cadr vals))
+          (kf (nth 2 vals))
+          (vf (nth 3 vals)))
+      (cond
+        ((eq kind 'list) (xae-t12e-all-list-d ctr vf ng d))
+        ((eq kind 'vec) (if (xae-vecp ctr) (xae-t12e-all-vec-d ctr vf 0 (len ctr) ng d) (values t ng)))
+        ((eq kind 'pvec) (if (xa-pvec-ok-p ctr) (xae-t12e-all-pvec-d ctr vf 0 (xa-pvec-len ctr) ng d) (values t ng)))
+        ((eq kind 'map) (if (xae-mapp ctr) (xae-t12e-all-map-d ctr (map-keys ctr) kf vf ng d) (values t ng)))
+        (t (values t ng))))))
+
+;; Resolves a declared binder type (peeling `?` and following container-alias chains) to `#(kind kt vt)` or nil.
+(def- xae-t12e-wr-parts (rawt smap tpset (depth i64))
+  (if (or (null rawt) (fx> depth 16))
+    nil
+    (let ((u (xae-t12-unwrap-opt rawt)))
+      (cond
+        ((and (symbolp u) (not (null u)) (not (has tpset (string-downcase (str u)))))
+         (let ((arec (xae-lookup-alias (string-downcase (str u)) smap)))
+           (if (and (not (null arec)) (null (at arec 0)))
+             (xae-t12e-wr-parts (at arec 1) smap tpset (fx+ depth 1))
+             nil)))
+        (t (xae-t12e-ctr-parts u smap))))))
+
+;; Peels `(progn ... last)` wrappers off a write receiver expression so `(vec-set (progn xs) 0 v)` stays tracked.
+(def- xae-t12e-wr-recv (c)
+  (if (and (pairp c) (symbolp (car c)) (not (null (car c)))
+           (equal (string-downcase (str (car c))) "progn") (pairp (cdr c)) (xae-proper-list-p c))
+    (xae-t12e-wr-recv (car (reverse c)))
+    c))
+
+;; Extends write-check scope `env` with a parameter or `bind` variable list.
+(def- xae-t12e-wr-env-params (ps env)
+  (if (not (pairp ps))
+    env
+    (let ((p (car ps)))
+      (cond
+        ((and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p)))
+         (xae-t12e-wr-env-params (cdr ps) (put env (string-downcase (str (car p))) (cadr p))))
+        ((and (symbolp p) (not (null p)))
+         (xae-t12e-wr-env-params (cdr ps) (put env (string-downcase (str p)) 'shadow)))
+        (t (xae-t12e-wr-env-params (cdr ps) env))))))
+
+;; Extends write-check scope `env` with one `let`/`let*` binding `(lhs init)`, propagating untyped aliases of tracked vars.
+(def- xae-t12e-wr-env-let1 (b oenv env)
+  (if (not (and (pairp b) (pairp (cdr b)) (null (cddr b))))
+    env
+    (let ((lhs (car b)))
+      (cond
+        ((and (pairp lhs) (symbolp (car lhs)) (not (null (car lhs))) (pairp (cdr lhs)))
+         (put env (string-downcase (str (car lhs))) (cadr lhs)))
+        ((and (symbolp lhs) (not (null lhs)))
+         (let* ((rc (xae-t12e-wr-recv (cadr b)))
+                (ty (if (and (symbolp rc) (not (null rc))) (get-or oenv (string-downcase (str rc)) nil) nil)))
+           (put env (string-downcase (str lhs)) (if (or (null ty) (eq ty 'shadow)) 'shadow ty))))
+        (t env)))))
+
+;; Wraps a written element or merged map expression in a runtime refinement check under `--check-contracts`.
+(def- xae-t12e-wr-wrap (expr etype smap tpset (hs str) rc (mid str))
+  (let ((ps (if (null etype) nil (xae-t12-preds-for etype smap tpset '__xa_rv))))
+    (if (null ps)
+      expr
+      (list 'let (list (list '__xa_rv expr))
+            (list 'if (xae-t12-conj ps) '__xa_rv
+                  (list '__xa_b_error (cat "Contract violation: " hs " " mid " " (str rc) " failed refinement check")))))))
+
+;; Rewrites a direct container write node (`vec-set`, `put`, `map-put`, `pvec-set`, `pvec-push`, `map-merge`).
+(def- xae-t12e-wr-fix-direct (node env smap tpset)
+  (let* ((hs (if (and (pairp node) (symbolp (car node)) (not (null (car node)))) (string-downcase (str (car node))) ""))
+         (is-wr (or (equal hs "vec-set") (equal hs "put") (equal hs "map-put")
+                    (equal hs "pvec-set") (equal hs "pvec-push") (equal hs "map-merge")))
+         (n (if is-wr (xae-proper-list-len-loop node 0) 0))
+         (c (if (fx> n 2) (cadr node) nil))
+         (rc (xae-t12e-wr-recv c))
+         (ty (if (and is-wr (symbolp rc) (not (null rc)) (not (has env hs))) (get-or env (string-downcase (str rc)) nil) nil))
+         (parts (if (or (null ty) (eq ty 'shadow)) nil (xae-t12e-wr-parts ty smap tpset 0)))
+         (kind (if (null parts) nil (at parts 0))))
+    (cond
+      ((and (fx= n 4) (eq kind 'vec) (or (equal hs "vec-set") (equal hs "put")))
+       (list (car node) c (nth 2 node) (xae-t12e-wr-wrap (nth 3 node) (at parts 2) smap tpset hs rc "element written into")))
+      ((and (fx= n 4) (eq kind 'map) (or (equal hs "put") (equal hs "map-put")))
+       (list (car node) c
+             (xae-t12e-wr-wrap (nth 2 node) (at parts 1) smap tpset hs rc "element written into")
+             (xae-t12e-wr-wrap (nth 3 node) (at parts 2) smap tpset hs rc "element written into")))
+      ((and (fx= n 4) (eq kind 'pvec) (equal hs "pvec-set"))
+       (list (car node) c (nth 2 node) (xae-t12e-wr-wrap (nth 3 node) (at parts 2) smap tpset hs rc "element written into")))
+      ((and (fx= n 3) (eq kind 'pvec) (equal hs "pvec-push"))
+       (list (car node) c (xae-t12e-wr-wrap (nth 2 node) (at parts 2) smap tpset hs rc "element written into")))
+      ((and (fx= n 3) (eq kind 'map) (equal hs "map-merge"))
+       (list (car node) c (xae-t12e-wr-wrap (nth 2 node) (list 'map (at parts 1) (at parts 2)) smap tpset hs rc "entries merged into")))
+      (t node))))
+
+;; Rewrites a rebuilt call node (direct or via unshadowed `funcall`) when it writes into a refined container binder.
+(def- xae-t12e-wr-fix (node env smap tpset)
+  (let ((hs (if (and (pairp node) (symbolp (car node)) (not (null (car node)))) (string-downcase (str (car node))) "")))
+    (if (and (equal hs "funcall") (pairp (cdr node)) (symbolp (cadr node)) (not (null (cadr node))) (not (has env "funcall")))
+      (cons (car node) (xae-t12e-wr-fix-direct (cdr node) env smap tpset))
+      (xae-t12e-wr-fix-direct node env smap tpset))))
+
+;; Shadows every variable symbol of a pattern in write-check scope `env`.
+(def- xae-t12e-wr-shadow-pat (pat env)
+  (cond
+    ((and (symbolp pat) (not (null pat))) (put env (string-downcase (str pat)) 'shadow))
+    ((pairp pat) (xae-t12e-wr-shadow-pat (cdr pat) (xae-t12e-wr-shadow-pat (car pat) env)))
+    (t env)))
+
+;; Rewrites a list of expressions for element write checks under `env`.
+(def- xae-t12e-wr-exprs (xs env smap tpset acc)
+  (if (not (pairp xs))
+    (xae-rev-onto acc xs)
+    (xae-t12e-wr-exprs (cdr xs) env smap tpset (cons (xae-t12e-wr-expr (car xs) env smap tpset) acc))))
+
+;; Rewrites parallel `let`/`par-let` bindings under outer `oenv` and returns `(nbnds . body-env)`.
+(def- xae-t12e-wr-let-bnds (bs oenv cur smap tpset acc)
+  (if (not (pairp bs))
+    (cons (reverse acc) cur)
+    (let* ((b (car bs))
+           (nb (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
+                 (list (car b) (xae-t12e-wr-expr (cadr b) oenv smap tpset))
+                 b)))
+      (xae-t12e-wr-let-bnds (cdr bs) oenv (xae-t12e-wr-env-let1 b oenv cur) smap tpset (cons nb acc)))))
+
+;; Rewrites sequential `let*` bindings and returns `(nbnds . body-env)`.
+(def- xae-t12e-wr-letstar-bnds (bs env smap tpset acc)
+  (if (not (pairp bs))
+    (cons (reverse acc) env)
+    (let* ((b (car bs))
+           (nb (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
+                 (list (car b) (xae-t12e-wr-expr (cadr b) env smap tpset))
+                 b)))
+      (xae-t12e-wr-letstar-bnds (cdr bs) (xae-t12e-wr-env-let1 b env env) smap tpset (cons nb acc)))))
+
+;; Rewrites `cond` clauses (each clause is an expression sequence, never a call form).
+(def- xae-t12e-wr-cond (cls env smap tpset acc)
+  (if (not (pairp cls))
+    (reverse acc)
+    (let ((cl (car cls)))
+      (xae-t12e-wr-cond (cdr cls) env smap tpset
+        (cons (if (pairp cl) (xae-t12e-wr-exprs cl env smap tpset nil) cl) acc)))))
+
+;; Rewrites `case`/`match`/`recv-match` clauses, leaving clause heads verbatim and shadowing pattern vars when `pat-p`.
+(def- xae-t12e-wr-cls (cls env (pat-p bool) smap tpset acc)
+  (if (not (pairp cls))
+    (reverse acc)
+    (let ((cl (car cls)))
+      (if (pairp cl)
+        (let ((cenv (if pat-p (xae-t12e-wr-shadow-pat (car cl) env) env)))
+          (xae-t12e-wr-cls (cdr cls) env pat-p smap tpset
+            (cons (cons (car cl) (xae-t12e-wr-exprs (cdr cl) cenv smap tpset nil)) acc)))
+        (xae-t12e-wr-cls (cdr cls) env pat-p smap tpset (cons cl acc))))))
+
+;; Rewrites one expression inserting element write checks for refined container binders under `--check-contracts`.
+(def- xae-t12e-wr-expr (e env smap tpset)
+  (if (not (and (pairp e) (xae-proper-list-p e)))
+    e
+    (let ((hd (car e))
+          (args (cdr e))
+          (hs (if (and (symbolp (car e)) (not (null (car e)))) (string-downcase (str (car e))) "")))
+      (cond
+        ((or (equal hs "quote") (equal hs "quasiquote") (equal hs "__xa_vec_lit")) e)
+        ((and (or (equal hs "let") (equal hs "par-let")) (pairp args) (pairp (cdr args)))
+         (let ((r (xae-t12e-wr-let-bnds (car args) env env smap tpset nil)))
+           (cons hd (cons (car r) (xae-t12e-wr-exprs (cdr args) (cdr r) smap tpset nil)))))
+        ((and (equal hs "let*") (pairp args) (pairp (cdr args)))
+         (let ((r (xae-t12e-wr-letstar-bnds (car args) env smap tpset nil)))
+           (cons hd (cons (car r) (xae-t12e-wr-exprs (cdr args) (cdr r) smap tpset nil)))))
+        ((and (equal hs "lambda") (pairp args) (pairp (cdr args)))
+         (let* ((benv (xae-t12e-wr-env-params (car args) env))
+                (rest (cdr args))
+                (has-ret (xae-return-arrow-p rest)))
+           (if has-ret
+             (cons hd (cons (car args) (cons (car rest) (cons (cadr rest) (xae-t12e-wr-exprs (cddr rest) benv smap tpset nil)))))
+             (cons hd (cons (car args) (xae-t12e-wr-exprs rest benv smap tpset nil))))))
+        ((and (or (equal hs "bind") (equal hs "mv-let")) (pairp args) (pairp (cdr args)) (pairp (cddr args)))
+         (let ((benv (xae-t12e-wr-env-params (car args) env)))
+           (cons hd (cons (car args) (cons (xae-t12e-wr-expr (cadr args) env smap tpset)
+                                           (xae-t12e-wr-exprs (cddr args) benv smap tpset nil))))))
+        ((equal hs "cond") (cons hd (xae-t12e-wr-cond args env smap tpset nil)))
+        ((and (or (equal hs "match") (equal hs "case")) (pairp args))
+         (cons hd (cons (xae-t12e-wr-expr (car args) env smap tpset)
+                        (xae-t12e-wr-cls (cdr args) env (equal hs "match") smap tpset nil))))
+        ((equal hs "recv-match") (cons hd (xae-t12e-wr-cls args env t smap tpset nil)))
+        ((and (or (equal hs "if-some") (equal hs "when-some")) (pairp args) (pairp (cdr args)))
+         (let ((bnds (car args)))
+           (if (and (pairp bnds) (symbolp (car bnds)) (pairp (cdr bnds)) (null (cddr bnds)))
+             (let* ((ne (xae-t12e-wr-expr (cadr bnds) env smap tpset))
+                    (benv (xae-t12e-wr-env-let1 bnds env env)))
+               (if (equal hs "if-some")
+                 (if (pairp (cddr args))
+                   (list hd (list (car bnds) ne) (xae-t12e-wr-expr (cadr args) benv smap tpset)
+                         (xae-t12e-wr-expr (nth 2 args) env smap tpset))
+                   (list hd (list (car bnds) ne) (xae-t12e-wr-expr (cadr args) benv smap tpset)))
+                 (cons hd (cons (list (car bnds) ne) (xae-t12e-wr-exprs (cdr args) benv smap tpset nil)))))
+             (let ((r (xae-t12e-wr-letstar-bnds bnds env smap tpset nil)))
+               (if (equal hs "if-some")
+                 (if (pairp (cddr args))
+                   (list hd (car r) (xae-t12e-wr-expr (cadr args) (cdr r) smap tpset)
+                         (xae-t12e-wr-expr (nth 2 args) env smap tpset))
+                   (list hd (car r) (xae-t12e-wr-expr (cadr args) (cdr r) smap tpset)))
+                 (cons hd (cons (car r) (xae-t12e-wr-exprs (cdr args) (cdr r) smap tpset nil))))))))
+        ((and (or (equal hs "if-match") (equal hs "when-match")) (pairp args) (pairp (cdr args)) (pairp (cddr args)))
+         (let ((benv (xae-t12e-wr-shadow-pat (car args) env))
+               (ne (xae-t12e-wr-expr (cadr args) env smap tpset)))
+           (if (equal hs "if-match")
+             (if (pairp (cdr (cddr args)))
+               (list hd (car args) ne (xae-t12e-wr-expr (nth 2 args) benv smap tpset)
+                     (xae-t12e-wr-expr (nth 3 args) env smap tpset))
+               (list hd (car args) ne (xae-t12e-wr-expr (nth 2 args) benv smap tpset)))
+             (cons hd (cons (car args) (cons ne (xae-t12e-wr-exprs (cddr args) benv smap tpset nil)))))))
+        (t
+         (xae-t12e-wr-fix (xae-t12e-wr-exprs e env smap tpset nil) env smap tpset))))))
+
+;; Rewrites the body of a `def`/`def-`/`defun`/`defun-local` form while preserving signature, caps, and contracts.
+(def- xae-t12e-wr-def (f smap)
+  (if (or (not (pairp (cdr f))) (not (pairp (cddr f))) (not (pairp (cdr (cddr f)))))
+    f
+    (let* ((hinfo (xae-parse-fn-hdr (cadr f)))
+           (tpset (at hinfo 2))
+           (ps (nth 2 f))
+           (env0 (xae-t12e-wr-env-params ps (map)))
+           (after (cdr (cddr f)))
+           (has-ret (xae-return-arrow-p after))
+           (after1 (if has-ret (cddr after) after))
+           (has-cap (and (pairp after1) (pairp (cdr after1)) (xae-trait-cap-form-p (car after1))))
+           (after2 (if has-cap (cdr after1) after1)))
+      (bind (ctrs body) (xae-t12e-wr-split-ctrs after2 nil)
+        (let* ((nbody (xae-t12e-wr-exprs body env0 smap tpset nil))
+               (t1 (append ctrs nbody))
+               (t2 (if has-cap (cons (car after1) t1) t1))
+               (t3 (if has-ret (cons (car after) (cons (cadr after) t2)) t2)))
+          (cons (car f) (cons (cadr f) (cons ps t3))))))))
+
+;; Splits leading `requires`/`ensures`/`decreases` clauses from a definition body, leaving at least one body form.
+(def- xae-t12e-wr-split-ctrs (xs acc)
+  (if (and (pairp xs) (pairp (cdr xs)) (pairp (car xs)) (symbolp (car (car xs))) (not (null (car (car xs))))
+           (let ((h (string-downcase (str (car (car xs))))))
+             (or (equal h "requires") (equal h "ensures") (equal h "decreases"))))
+    (xae-t12e-wr-split-ctrs (cdr xs) (cons (car xs) acc))
+    (values (reverse acc) xs)))
+
+;; Rewrites method definitions inside an `impl` block.
+(def- xae-t12e-wr-impl-items (xs smap acc)
+  (if (not (pairp xs))
+    (reverse acc)
+    (let ((it (car xs)))
+      (xae-t12e-wr-impl-items (cdr xs) smap
+        (cons (if (and (pairp it) (xae-impl-def-head-p (car it))) (xae-t12e-wr-def it smap) it) acc)))))
+
+;; Rewrites one top-level form to enforce element write checks on refined containers under `--check-contracts`.
+(def- xae-t12e-wr-top (f smap)
+  (if (not (and (pairp f) (symbolp (car f)) (not (null (car f)))))
+    f
+    (let ((h (string-downcase (str (car f)))))
+      (cond
+        ((equal h "progn") (cons (car f) (xae-t12e-wr-program (cdr f) smap)))
+        ((and (equal h "__xa_mod_top") (pairp (cdr f)) (pairp (cddr f)))
+         (list (car f) (cadr f) (xae-t12e-wr-top (nth 2 f) smap)))
+        ((xae-impl-def-head-p (car f)) (xae-t12e-wr-def f smap))
+        ((equal h "impl") (cons (car f) (xae-t12e-wr-impl-items (cdr f) smap nil)))
+        ((or (equal h "struct") (equal h "defstruct") (equal h "data") (equal h "type") (equal h "trait")
+             (equal h "export") (equal h "extern-c") (equal h "export-c") (equal h "defmacro"))
+         f)
+        (t (xae-t12e-wr-expr f (map) smap (map)))))))
+
+;; Rewrites every top-level form of an expanded program with element write checks (called only under `--check-contracts`).
+(def xae-t12e-wr-program (forms smap)
+  (if (not (pairp forms))
+    nil
+    (cons (xae-t12e-wr-top (car forms) smap) (xae-t12e-wr-program (cdr forms) smap))))
