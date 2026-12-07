@@ -203,7 +203,7 @@ Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, 
 
 </details>
 
-> In the [six-language concurrency scorecard](../bench/acr/conc_bench/README.md) (`7061532c1`, 192-CPU Genoa), Alien leads **5/6** workloads at matched counts. It leads repeated-request `http_ka` (**603.1k req/s** vs C `596.1k` / Rust `447.1k`); on unique-request-ID `http_ka_varied`, it reaches **642.4k req/s** (**1.40x** Rust `459.8k`, **2.95x-5.57x** Erlang/Go/Node) and trails only C `epoll` (**668.5k req/s**) by 3.9%. The [Wave 12F protocol and scale scorecard](../bench/acr/proto_bench/README.md) (`d8a53c549`) covers TLS, gRPC, Raft, larger actor counts, and an Alien-only HTTP/3 showcase.
+> The separate [protocol and scale scorecard](../bench/acr/proto_bench/README.md) records 155 checksum-verified samples across ten default workloads, including fresh and resumed TLS 1.3, gRPC over TLS and h2c, Raft, up to 500,000 live actors, and an Alien-only HTTP/3 showcase. The `https-psk` rates include each language's native client.
 
 ---
 
