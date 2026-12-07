@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 58 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 64 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -26,8 +26,31 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
   }
   return Uint8Array.from(out);
 }
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -2391,6 +2414,164 @@ export function xaBeX64DssNhrSelftest(): unknown {
     return true;
   } else {
     throw new Error("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination");
+  }
+}
+
+/**
+ * Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
+ * r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, both SSE and both VEX.256 kinds.
+ */
+// local
+function xaBeX64StVsibGolden(): unknown {
+  return [
+    cons([210n, 0n, 0n, 1n, 0n, 0n, 0n], "660f100408"),
+    cons([210n, 15n, 5n, 1n, 0n, 0n, 0n], "66440f107c0d00"),
+    cons([210n, 0n, 13n, 0n, 0n, 0n, 1n], "f3410f6f440500"),
+    cons([210n, 8n, 13n, 12n, -129n, 3n, 1n], "f3470f6f84e57fffffff"),
+    cons([211n, 4n, 0n, 7n, 127n, 3n, 0n], "660f117cc47f"),
+    cons([211n, 12n, 13n, 15n, 128n, 0n, 3n], "c4017e7fbc2c80000000"),
+    cons([210n, 0n, 0n, 1n, 0n, 0n, 2n], "c4e17d100408")
+  ];
+}
+
+/** True when every golden case of `gs` passes the MIR checker and encodes to its bytes at its size-table length. */
+// local
+function xaBeX64StVsibGoldenOk(gs: unknown): unknown {
+  if ((gs === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const chs = xaEncInstRaw(head(head(gs)), 0n, new Map(), null);
+    return (
+      al_equal(xaChunksToHexSafe(reverse(chs)), tail(head(gs))) &&
+      (
+        al_bool((xaInstSize(head(head(gs)), 0n) === xaEncChunksLen(chs, 0n))) &&
+        al_bool((xaBeX64ChkOneInst(head(head(gs)), 0n, null) === null))
+      )
+    );
+  })())) {
+    return xaBeX64StVsibGoldenOk(tail(gs));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Size-table mismatches (from `bad`) over encodings n..16127 of the SIB vector move matrix: bases {rax, rbp, rsp, r8,
+ * r12, r13} x indexes {rax, rcx, rbp, r8, r12, r13} x xmm {0, 7, 8, 15} x scales {1, 8} x displacements {0, 8, 127,
+ * 128, -128, -129, 4096} x kinds 0..3 x load / store.
+ */
+// local
+function xaBeX64StVsibMatrix(n: unknown, bad: unknown): unknown {
+  if ((n >= 16128n)) {
+    return bad;
+  } else {
+    const q1 = al_wrap(al_div(n, 6n));
+    const q2 = al_wrap(al_div(q1, 6n));
+    const q3 = al_wrap(al_div(q2, 4n));
+    const q4 = al_wrap(al_div(q3, 2n));
+    const q5 = al_wrap(al_div(q4, 7n));
+    const b = nth(al_mod(n, 6n), [0n, 5n, 4n, 8n, 12n, 13n]);
+    const i = nth(al_mod(q1, 6n), [0n, 1n, 5n, 8n, 12n, 13n]);
+    const x = nth(al_mod(q2, 4n), [0n, 7n, 8n, 15n]);
+    const sc = al_wrap((3n * al_mod(q3, 2n)));
+    const d = nth(al_mod(q4, 7n), [0n, 8n, 127n, 128n, -128n, -129n, 4096n]);
+    const k = al_mod(q5, 4n);
+    const ins = ((al_wrap(al_div(q5, 4n)) === 0n) ? [210n, x, b, i, d, sc, k] : [211n, b, i, x, d, sc, k]);
+    return xaBeX64StVsibMatrix(al_wrap((n + 1n)), (
+      (xaInstSize(ins, 0n) === xaEncChunksLen(xaEncInstRaw(ins, 0n, new Map(), null), 0n))
+        ? bad
+        : al_wrap((bad + 1n))
+    ));
+  }
+}
+
+/**
+ * Vector address selection (xa-be-x64-v-mem-addr) over vregs b (r13), i (r12), sp (rsp) and a spilled s: `(base idx
+ * disp sc)` with the scratch-r11 load it emits, or nil when the address needs the slow path.
+ */
+// local
+function xaBeX64StVsibAddr(ob: unknown, oo: unknown, ext: unknown): unknown {
+  const fr = [
+    sym("x64-frame"),
+    null,
+    null,
+    0n,
+    0n,
+    0n,
+    0n,
+    null,
+    null,
+    new Map(),
+    -16n,
+    -24n,
+    -32n,
+    -40n,
+    48n,
+    48n,
+    new Map(),
+    null,
+    new Map(),
+    null,
+    0n,
+    0n,
+    new Map(),
+    0n,
+    0n,
+    new Map()
+  ];
+  const vm = mapPut(mapPut(mapPut(mapPut(new Map(), "s", 3n), "sp", 2n), "i", 1n), "b", 0n);
+  const lm = mapPut(mapPut(mapPut(mapPut(new Map(), 3n, [sym("gc-slot"), 2n]), 2n, "rsp"), 1n, "r12"), 0n, "r13");
+  const ad = xaBeX64VMemAddr(ob, oo, ext, lm, vm, fr, [null, null, xaCmodNew()]);
+  if ((ad === null)) {
+    return null;
+  } else {
+    return [nth(0n, ad), nth(1n, ad), nth(2n, ad), nth(3n, ad), nth(0n, nth(4n, ad))];
+  }
+}
+
+/**
+ * AIR fixture for the vector offset fold (xa-be-x64-vsib-fold-fn): o and p fold into their vector uses, q keeps a
+ * non-vector use and r is returned, so both stay.
+ */
+// local
+function xaBeX64StVsibFoldSrc(): unknown {
+  return "(air-module vf\n     (func vf ((b val) (x i64) (y i64)) -> (i64)\n       (attrs (effects read write) (caps))\n       (block entry ((b val) (x i64) (y i64))\n         (= (o i64) (l.add x (i 24)))\n         (= (p i64) (l.sub x (i 8)))\n         (= (q i64) (l.add (i 16) y))\n         (= (r i64) (l.add y (i 8)))\n         (= (v (v f64 2)) (v.load (type (v f64 2)) b o))\n         (v.store (type (v f64 2)) b p v)\n         (= (w (v f64 2)) (v.load (type (v f64 2)) b q))\n         (= (z i64) (l.add r q))\n         (ret z))))";
+}
+
+/**
+ * Selftest of the SIB vector moves 210 / 211: golden encodings, the size table over the whole encoding matrix, MIR
+ * checker rejections (rsp index, kind, scale), address selection (swap, spill, displacement limits) and the fold.
+ */
+export function xaBeX64VsibSelftest(): unknown {
+  const pr = xaAirParseStr(xaBeX64StVsibFoldSrc());
+  const fn0 = (al_truthy(head(pr)) ? head(xaAirModFuncs(tail(pr))) : null);
+  const fn1 = ((fn0 === null) ? null : xaBeX64VsibFoldFn(fn0));
+  const ins1 = ((fn1 === null) ? null : xaAirBlkInsts(al_vec_ref(xaAirFnBlocks(fn1), 0n)));
+  const vt1 = ((fn1 === null) ? null : xaAirFnValtbl(fn1));
+  if ((al_truthy(xaBeX64StVsibGoldenOk(xaBeX64StVsibGolden())) &&
+    (xaBeX64StVsibMatrix(0n, 0n) === 0n) &&
+    (!(xaBeX64ChkOneInst([210n, 0n, 8n, 4n, 0n, 0n, 0n], 0n, null) === null)) &&
+    (!(xaBeX64ChkOneInst([211n, 8n, 4n, 0n, 0n, 0n, 1n], 0n, null) === null)) &&
+    (!(xaBeX64ChkOneInst([210n, 0n, 8n, 1n, 0n, 0n, 4n], 0n, null) === null)) &&
+    (!(xaBeX64ChkOneInst([211n, 8n, 1n, 0n, 0n, 4n, 0n], 0n, null) === null)) &&
+    al_equal(xaBeX64StVsibAddr([sym("var"), "b"], [sym("var"), "i"], null), [13n, 12n, 0n, 0n, null]) &&
+    al_equal(xaBeX64StVsibAddr([sym("var"), "b"], [sym("var"), "i"], [[sym("imm-i"), -129n]]), [13n, 12n, -129n, 0n, null]) &&
+    al_equal(xaBeX64StVsibAddr([sym("var"), "b"], [sym("var"), "sp"], null), [4n, 13n, 0n, 0n, null]) &&
+    al_equal(xaBeX64StVsibAddr([sym("var"), "s"], [sym("var"), "i"], [[sym("imm-i"), 8n]]), [11n, 12n, 8n, 0n, [[2n, 11n, 5n, -32n]]]) &&
+    al_equal(xaBeX64StVsibAddr([sym("var"), "b"], [sym("imm-i"), 4096n], null), [13n, -1n, 4096n, 0n, null]) &&
+    (xaBeX64StVsibAddr([sym("var"), "b"], [sym("imm-i"), 4294967296n], null) === null) &&
+    (xaBeX64StVsibAddr([sym("var"), "b"], [sym("var"), "i"], [[sym("imm-i"), 2147483648n]]) === null) &&
+    (xaBeX64StVsibAddr([sym("var"), "s"], [sym("var"), "s"], null) === null) &&
+    (!(ins1 === null)) &&
+    (al_len(ins1) === 6n) &&
+    al_equal(tail(xaAirInstArgs(al_vec_ref(ins1, 2n))), [[sym("var"), "b"], [sym("var"), "x"], [sym("imm-i"), 24n]]) &&
+    al_equal(tail(xaAirInstArgs(al_vec_ref(ins1, 3n))), [[sym("var"), "b"], [sym("var"), "x"], [sym("var"), "v"], [sym("imm-i"), -8n]]) &&
+    al_equal(tail(xaAirInstArgs(al_vec_ref(ins1, 4n))), [[sym("var"), "b"], [sym("var"), "q"]]) &&
+    (xaAirVValEntry("o", vt1) === null) &&
+    al_equal(nth(4n, xaAirVValEntry("z", vt1)), 5n))) {
+    return true;
+  } else {
+    throw new Error("x64 selftest: SIB vector move (210 / 211) encoding, selection or offset fold regression");
   }
 }
 

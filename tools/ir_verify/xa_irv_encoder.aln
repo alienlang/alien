@@ -251,7 +251,8 @@
          (tb (list 0 3 4 5 8 12 13 15))
          (ti (list 0 1 5 12 13 15))
          (ds (list 0 1 -1 127 -128 128 -129 65536 -65536))
-         (ids (list 0 -128 127 128 -129 70000)))
+         (ids (list 0 -128 127 128 -129 70000))
+         (vds (list 0 8 127 128 -128 -129 4096)))
     (->> a0
       (xav-gen-cross 140 (list ccs regs16))
       (xav-gen-cross 141 (list regs16))
@@ -276,6 +277,10 @@
       ;; SSE SIB movsd / movss (196 / 197): every REX.R/X/B combination, rbp/r13 disp0, rsp/r12 bases, all scales
       (xav-gen-cross 196 (list (list 0 7 8 15) (list 0 4 5 12 13) (list 1 5 12 15) ids (list 0 1 2 3)))
       (xav-gen-cross 197 (list (list 0 7 8 15) (list 0 4 5 12 13) (list 1 5 12 15) ids (list 0 1 2 3)))
+      ;; SIB vector moves (210 load / 211 store) of every kind (movupd, movdqu, vmovupd, vmovdqu): REX.R/X/B and
+      ;; VEX ~R/~X/~B, rsp/r12 bases, rbp/r13 disp0, r12/r13 indexes, scales 1 and 8, disp8/disp32 boundaries
+      (xav-gen-cross 210 (list (list 0 7 8 15) (list 0 4 5 8 12 13) (list 0 1 5 8 12 13) vds (list 0 3) (list 0 1 2 3)))
+      (xav-gen-cross 211 (list (list 0 4 5 8 12 13) (list 0 1 5 8 12 13) (list 0 7 8 15) vds (list 0 3) (list 0 1 2 3)))
       ;; SHA-NI & SSE/SSSE3 opcodes 151..160 + paddb (179), pcmpgtb (181), minsd/maxsd (184, 185), paddq/psubq/subpd/pand (192..195)
       (xav-gen-sse-mem 151 (list 0 7 8 12 15) (list 0 4 5 12 13) (list 0 16 -16 256))
       (xav-gen-rr-ops (list 152 153 154 156 158 159 160 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206

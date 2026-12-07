@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 58 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 64 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0, xa_be_x64_crf_demote_selftest/0, xa_be_x64_dss_nhr_selftest/0]).
+-export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0, xa_be_x64_crf_demote_selftest/0, xa_be_x64_dss_nhr_selftest/0, xa_be_x64_vsib_selftest/0]).
 
 %% Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 xa_be_x64_tramp_nil_slots(Idx, M, Acc) ->
@@ -2525,14 +2525,202 @@ xa_be_x64_dss_nhr_selftest() ->
         false -> error("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")
     end.
 
+%% Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
+%% r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, both SSE and both VEX.256 kinds.
+% local
+xa_be_x64_st_vsib_golden() ->
+    [
+        al_cons([210, 0, 0, 1, 0, 0, 0], "660f100408"),
+        al_cons([210, 15, 5, 1, 0, 0, 0], "66440f107c0d00"),
+        al_cons([210, 0, 13, 0, 0, 0, 1], "f3410f6f440500"),
+        al_cons([210, 8, 13, 12, -129, 3, 1], "f3470f6f84e57fffffff"),
+        al_cons([211, 4, 0, 7, 127, 3, 0], "660f117cc47f"),
+        al_cons([211, 12, 13, 15, 128, 0, 3], "c4017e7fbc2c80000000"),
+        al_cons([210, 0, 0, 1, 0, 0, 2], "c4e17d100408")
+    ].
+
+%% True when every golden case of `gs` passes the MIR checker and encodes to its bytes at its size-table length.
+% local
+xa_be_x64_st_vsib_golden_ok(Gs) ->
+    case (Gs =:= nil orelse Gs =:= []) of
+        true -> true;
+        false -> case al_truthy(begin
+            Chs = xa_enc_inst_raw(al_car(al_car(Gs)), 0, #{}, nil),
+            ((xa_chunks_to_hex_safe(lists:reverse(Chs)) =:= al_cdr(al_car(Gs))) andalso
+                (xa_inst_size(al_car(al_car(Gs)), 0) =:= xa_enc_chunks_len(Chs, 0)) andalso
+                al_null(xa_be_x64_chk_one_inst(al_car(al_car(Gs)), 0, nil)))
+        end) of
+            true -> xa_be_x64_st_vsib_golden_ok(al_cdr(Gs));
+            false -> nil
+        end
+    end.
+
+%% Size-table mismatches (from `bad`) over encodings n..16127 of the SIB vector move matrix: bases {rax, rbp, rsp, r8,
+%% r12, r13} x indexes {rax, rcx, rbp, r8, r12, r13} x xmm {0, 7, 8, 15} x scales {1, 8} x displacements {0, 8, 127,
+%% 128, -128, -129, 4096} x kinds 0..3 x load / store.
+% local
+xa_be_x64_st_vsib_matrix(N, Bad) ->
+    case (N >= 16128) of
+        true -> Bad;
+        false ->
+            Q1 = al_wrap(al_div(N, 6)),
+            Q2 = al_wrap(al_div(Q1, 6)),
+            Q3 = al_wrap(al_div(Q2, 4)),
+            Q4 = al_wrap(al_div(Q3, 2)),
+            Q5 = al_wrap(al_div(Q4, 7)),
+            B = al_nth(al_mod(N, 6), [0, 5, 4, 8, 12, 13]),
+            I = al_nth(al_mod(Q1, 6), [0, 1, 5, 8, 12, 13]),
+            X = al_nth(al_mod(Q2, 4), [0, 7, 8, 15]),
+            Sc = al_wrap((3 * al_mod(Q3, 2))),
+            D = al_nth(al_mod(Q4, 7), [0, 8, 127, 128, -128, -129, 4096]),
+            K = al_mod(Q5, 4),
+            Ins = case (al_wrap(al_div(Q5, 4)) =:= 0) of
+                true -> [210, X, B, I, D, Sc, K];
+                false -> [211, B, I, X, D, Sc, K]
+            end,
+            xa_be_x64_st_vsib_matrix(
+                al_wrap((N + 1)),
+                case (xa_inst_size(Ins, 0) =:= xa_enc_chunks_len(xa_enc_inst_raw(Ins, 0, #{}, nil), 0)) of
+                    true -> Bad;
+                    false -> al_wrap((Bad + 1))
+                end
+            )
+    end.
+
+%% Vector address selection (xa-be-x64-v-mem-addr) over vregs b (r13), i (r12), sp (rsp) and a spilled s: `(base idx
+%% disp sc)` with the scratch-r11 load it emits, or nil when the address needs the slow path.
+% local
+xa_be_x64_st_vsib_addr(Ob, Oo, Ext) ->
+    Fr = al_vec([
+        'x64-frame',
+        nil,
+        nil,
+        0,
+        0,
+        0,
+        0,
+        nil,
+        nil,
+        #{},
+        -16,
+        -24,
+        -32,
+        -40,
+        48,
+        48,
+        #{},
+        nil,
+        #{},
+        nil,
+        0,
+        0,
+        #{},
+        0,
+        0,
+        #{}
+    ]),
+    Vm = al_put(al_put(al_put(al_put(#{}, "s", 3), "sp", 2), "i", 1), "b", 0),
+    Lm = al_put(al_put(al_put(al_put(#{}, 3, ['gc-slot', 2]), 2, "rsp"), 1, "r12"), 0, "r13"),
+    Ad = xa_be_x64_v_mem_addr(Ob, Oo, Ext, Lm, Vm, Fr, [nil, nil, xa_cmod_new()]),
+    case (Ad =:= nil orelse Ad =:= []) of
+        true -> nil;
+        false -> [al_nth(0, Ad), al_nth(1, Ad), al_nth(2, Ad), al_nth(3, Ad), al_nth(0, al_nth(4, Ad))]
+    end.
+
+%% AIR fixture for the vector offset fold (xa-be-x64-vsib-fold-fn): o and p fold into their vector uses, q keeps a
+%% non-vector use and r is returned, so both stay.
+% local
+xa_be_x64_st_vsib_fold_src() ->
+    "(air-module vf\n     (func vf ((b val) (x i64) (y i64)) -> (i64)\n       (attrs (effects read write) (caps))\n       (block entry ((b val) (x i64) (y i64))\n         (= (o i64) (l.add x (i 24)))\n         (= (p i64) (l.sub x (i 8)))\n         (= (q i64) (l.add (i 16) y))\n         (= (r i64) (l.add y (i 8)))\n         (= (v (v f64 2)) (v.load (type (v f64 2)) b o))\n         (v.store (type (v f64 2)) b p v)\n         (= (w (v f64 2)) (v.load (type (v f64 2)) b q))\n         (= (z i64) (l.add r q))\n         (ret z))))".
+
+%% Selftest of the SIB vector moves 210 / 211: golden encodings, the size table over the whole encoding matrix, MIR
+%% checker rejections (rsp index, kind, scale), address selection (swap, spill, displacement limits) and the fold.
+xa_be_x64_vsib_selftest() ->
+    Pr = xa_air_parse_str(xa_be_x64_st_vsib_fold_src()),
+    Fn0 = case al_truthy(al_car(Pr)) of
+        true -> al_car(xa_air_mod_funcs(al_cdr(Pr)));
+        false -> nil
+    end,
+    Fn1 = case (Fn0 =:= nil orelse Fn0 =:= []) of
+        true -> nil;
+        false -> xa_be_x64_vsib_fold_fn(Fn0)
+    end,
+    Ins1 = case (Fn1 =:= nil orelse Fn1 =:= []) of
+        true -> nil;
+        false -> xa_air_blk_insts(al_at(xa_air_fn_blocks(Fn1), 0))
+    end,
+    Vt1 = case (Fn1 =:= nil orelse Fn1 =:= []) of
+        true -> nil;
+        false -> xa_air_fn_valtbl(Fn1)
+    end,
+    case (al_truthy(xa_be_x64_st_vsib_golden_ok(xa_be_x64_st_vsib_golden())) andalso
+        (xa_be_x64_st_vsib_matrix(0, 0) =:= 0) andalso
+        (not al_null(xa_be_x64_chk_one_inst([210, 0, 8, 4, 0, 0, 0], 0, nil))) andalso
+        (not al_null(xa_be_x64_chk_one_inst([211, 8, 4, 0, 0, 0, 1], 0, nil))) andalso
+        (not al_null(xa_be_x64_chk_one_inst([210, 0, 8, 1, 0, 0, 4], 0, nil))) andalso
+        (not al_null(xa_be_x64_chk_one_inst([211, 8, 1, 0, 0, 4, 0], 0, nil))) andalso
+        (xa_be_x64_st_vsib_addr([var, "b"], [var, "i"], nil) =:= [13, 12, 0, 0, nil]) andalso
+        (xa_be_x64_st_vsib_addr([var, "b"], [var, "i"], [['imm-i', -129]]) =:= [13, 12, -129, 0, nil]) andalso
+        (xa_be_x64_st_vsib_addr([var, "b"], [var, "sp"], nil) =:= [4, 13, 0, 0, nil]) andalso
+        (xa_be_x64_st_vsib_addr([var, "s"], [var, "i"], [['imm-i', 8]]) =:= [11, 12, 8, 0, [[2, 11, 5, -32]]]) andalso
+        (xa_be_x64_st_vsib_addr([var, "b"], ['imm-i', 4096], nil) =:= [13, -1, 4096, 0, nil]) andalso
+        al_null(xa_be_x64_st_vsib_addr([var, "b"], ['imm-i', 4294967296], nil)) andalso
+        al_null(xa_be_x64_st_vsib_addr([var, "b"], [var, "i"], [['imm-i', 2147483648]])) andalso
+        al_null(xa_be_x64_st_vsib_addr([var, "s"], [var, "s"], nil)) andalso
+        (not (Ins1 =:= nil orelse Ins1 =:= [])) andalso
+        (al_len(Ins1) =:= 6) andalso
+        (al_cdr(xa_air_inst_args(al_at(Ins1, 2))) =:= [[var, "b"], [var, "x"], ['imm-i', 24]]) andalso
+        (al_cdr(xa_air_inst_args(al_at(Ins1, 3))) =:= [[var, "b"], [var, "x"], [var, "v"], ['imm-i', -8]]) andalso
+        (al_cdr(xa_air_inst_args(al_at(Ins1, 4))) =:= [[var, "b"], [var, "q"]]) andalso
+        al_null(xa_air_v_val_entry("o", Vt1)) andalso
+        (al_nth(4, xa_air_v_val_entry("z", Vt1)) =:= 5)) of
+        true -> true;
+        false -> error("x64 selftest: SIB vector move (210 / 211) encoding, selection or offset fold regression")
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
 
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
+
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

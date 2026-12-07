@@ -3129,7 +3129,11 @@ function xaBeX64TryVloadWiden(ins0, ins1, ctx, st) {
       const fr = al_at(ctx, 4n);
       const opc = (al_equal(nth(0n, xaBeX64VecInfo(xaAirVDstType(head(d1s)))), "f64") ? 134n : 171n);
       const dx = xaBeX64OpXmmId(xaBeX64VregLoc(xaAirVDstName(head(d1s)), locMap, vmap, fr));
-      const ad = ((dx < 0n) ? null : xaBeX64VAddr(nth(0n, rem0), nth(1n, rem0), locMap, vmap, fr, st));
+      const ad = (
+        (dx < 0n)
+          ? null
+          : xaBeX64VAddr(nth(0n, rem0), nth(1n, rem0), tail(tail(rem0)), locMap, vmap, fr, st)
+      );
       if ((ad === null)) {
         return null;
       } else {
@@ -3654,8 +3658,8 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + al_str(idx)), errs);
-    } else if (((op < 0n) || (op > 209n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
-      return cons(("opcode out of range 0..209 at #" + al_str(idx)), errs);
+    } else if (((op < 0n) || (op > 211n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
+      return cons(("opcode out of range 0..211 at #" + al_str(idx)), errs);
     } else if ((op === 191n)) {
       if (((tail(ins) === null) ||
         ((tail(tail(ins)) === null) &&
@@ -4024,6 +4028,27 @@ function xaBeX64ChkOneInstExt(ins, op, idx, errs) {
     } else {
       return errs;
     }
+  } else if (((op === 210n) || (op === 211n))) {
+    if ((!((xaListLen(ins) === 7n) &&
+      al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
+      al_truthy(xaBeX64ChkRegP(nth(2n, ins))) &&
+      al_truthy(xaBeX64ChkRegP(nth(3n, ins))) &&
+      numberp(nth(4n, ins)) &&
+      al_truthy(xaBeX64I32Fits(nth(4n, ins))) &&
+      numberp(nth(5n, ins)) &&
+      (!(f64p(nth(5n, ins)))) &&
+      (nth(5n, ins) >= 0n) &&
+      (nth(5n, ins) <= 3n) &&
+      numberp(nth(6n, ins)) &&
+      (!(f64p(nth(6n, ins)))) &&
+      (nth(6n, ins) >= 0n) &&
+      (nth(6n, ins) <= 3n)))) {
+      return cons(("invalid SIB vector move operand at #" + al_str(idx)), errs);
+    } else if ((nth(((op === 211n) ? 2n : 3n), ins) === 4n)) {
+      return cons(("illegal rsp SIB index at #" + al_str(idx)), errs);
+    } else {
+      return errs;
+    }
   } else if ((op === 190n)) {
     if ((!((xaListLen(ins) === 6n) &&
       al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
@@ -4138,6 +4163,7 @@ function xaBeX64ChkNegRbpP(ins) {
       case 187n:
       case 196n:
       case 197n:
+      case 210n:
       case 120n:
       {
         const t4 = tail(tail(tail(tail(ins))));
@@ -4148,6 +4174,7 @@ function xaBeX64ChkNegRbpP(ins) {
       case 45n:
       case 188n:
       case 190n:
+      case 211n:
       {
         const t4 = tail(tail(tail(tail(ins))));
         return (al_equal(nth(1n, ins), 5n) && (pairp(t4) && (numberp(head(t4)) && al_bool((head(t4) < 0n)))));

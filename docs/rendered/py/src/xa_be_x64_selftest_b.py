@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 58 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 64 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2678,4 +2678,142 @@ def xa_be_x64_dss_nhr_selftest():
         return True
     else:
         raise RuntimeError("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")
+
+# Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
+# r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, both SSE and both VEX.256 kinds.
+# local
+def xa_be_x64_st_vsib_golden():
+    return [
+        cons([210, 0, 0, 1, 0, 0, 0], "660f100408"),
+        cons([210, 15, 5, 1, 0, 0, 0], "66440f107c0d00"),
+        cons([210, 0, 13, 0, 0, 0, 1], "f3410f6f440500"),
+        cons([210, 8, 13, 12, -129, 3, 1], "f3470f6f84e57fffffff"),
+        cons([211, 4, 0, 7, 127, 3, 0], "660f117cc47f"),
+        cons([211, 12, 13, 15, 128, 0, 3], "c4017e7fbc2c80000000"),
+        cons([210, 0, 0, 1, 0, 0, 2], "c4e17d100408")
+    ]
+
+# True when every golden case of `gs` passes the MIR checker and encodes to its bytes at its size-table length.
+# local
+def xa_be_x64_st_vsib_golden_ok(gs):
+    if (gs is None):
+        return True
+    elif al_truthy((
+        lambda chs:
+            (
+                al_equal(xa_chunks_to_hex_safe(reverse(chs)), tail(head(gs))) and
+                (
+                    al_bool(al_num_eq(xa_inst_size(head(head(gs)), 0), xa_enc_chunks_len(chs, 0))) and
+                    al_bool((xa_be_x64_chk_one_inst(head(head(gs)), 0, None) is None))
+                )
+            )
+    )(xa_enc_inst_raw(head(head(gs)), 0, {}, None))):
+        return xa_be_x64_st_vsib_golden_ok(tail(gs))
+    else:
+        return None
+
+# Size-table mismatches (from `bad`) over encodings n..16127 of the SIB vector move matrix: bases {rax, rbp, rsp, r8,
+# r12, r13} x indexes {rax, rcx, rbp, r8, r12, r13} x xmm {0, 7, 8, 15} x scales {1, 8} x displacements {0, 8, 127,
+# 128, -128, -129, 4096} x kinds 0..3 x load / store.
+# local
+def xa_be_x64_st_vsib_matrix(n, bad):
+    if (n >= 16128):
+        return bad
+    else:
+        q1 = al_wrap((n // 6))
+        q2 = al_wrap((q1 // 6))
+        q3 = al_wrap((q2 // 4))
+        q4 = al_wrap((q3 // 2))
+        q5 = al_wrap((q4 // 7))
+        b = nth((n % 6), [0, 5, 4, 8, 12, 13])
+        i = nth((q1 % 6), [0, 1, 5, 8, 12, 13])
+        x = nth((q2 % 4), [0, 7, 8, 15])
+        sc = al_wrap((3 * (q3 % 2)))
+        d = nth((q4 % 7), [0, 8, 127, 128, -128, -129, 4096])
+        k = (q5 % 4)
+        ins = ([210, x, b, i, d, sc, k] if al_num_eq(al_wrap((q5 // 4)), 0) else [211, b, i, x, d, sc, k])
+        return xa_be_x64_st_vsib_matrix(al_wrap((n + 1)), (
+            bad
+            if al_num_eq(xa_inst_size(ins, 0), xa_enc_chunks_len(xa_enc_inst_raw(ins, 0, {}, None), 0))
+            else al_wrap((bad + 1))
+        ))
+
+# Vector address selection (xa-be-x64-v-mem-addr) over vregs b (r13), i (r12), sp (rsp) and a spilled s: `(base idx
+# disp sc)` with the scratch-r11 load it emits, or nil when the address needs the slow path.
+# local
+def xa_be_x64_st_vsib_addr(ob, oo, ext):
+    fr = [
+        sym("x64-frame"),
+        None,
+        None,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        {},
+        -16,
+        -24,
+        -32,
+        -40,
+        48,
+        48,
+        {},
+        None,
+        {},
+        None,
+        0,
+        0,
+        {},
+        0,
+        0,
+        {}
+    ]
+    vm = map_put(map_put(map_put(map_put({}, "s", 3), "sp", 2), "i", 1), "b", 0)
+    lm = map_put(map_put(map_put(map_put({}, 3, [sym("gc-slot"), 2]), 2, "rsp"), 1, "r12"), 0, "r13")
+    ad = xa_be_x64_v_mem_addr(ob, oo, ext, lm, vm, fr, [None, None, xa_cmod_new()])
+    if (ad is None):
+        return None
+    else:
+        return [nth(0, ad), nth(1, ad), nth(2, ad), nth(3, ad), nth(0, nth(4, ad))]
+
+# AIR fixture for the vector offset fold (xa-be-x64-vsib-fold-fn): o and p fold into their vector uses, q keeps a
+# non-vector use and r is returned, so both stay.
+# local
+def xa_be_x64_st_vsib_fold_src():
+    return "(air-module vf\n     (func vf ((b val) (x i64) (y i64)) -> (i64)\n       (attrs (effects read write) (caps))\n       (block entry ((b val) (x i64) (y i64))\n         (= (o i64) (l.add x (i 24)))\n         (= (p i64) (l.sub x (i 8)))\n         (= (q i64) (l.add (i 16) y))\n         (= (r i64) (l.add y (i 8)))\n         (= (v (v f64 2)) (v.load (type (v f64 2)) b o))\n         (v.store (type (v f64 2)) b p v)\n         (= (w (v f64 2)) (v.load (type (v f64 2)) b q))\n         (= (z i64) (l.add r q))\n         (ret z))))"
+
+# Selftest of the SIB vector moves 210 / 211: golden encodings, the size table over the whole encoding matrix, MIR
+# checker rejections (rsp index, kind, scale), address selection (swap, spill, displacement limits) and the fold.
+def xa_be_x64_vsib_selftest():
+    pr = xa_air_parse_str(xa_be_x64_st_vsib_fold_src())
+    fn0 = (head(xa_air_mod_funcs(tail(pr))) if al_truthy(head(pr)) else None)
+    fn1 = (None if (fn0 is None) else xa_be_x64_vsib_fold_fn(fn0))
+    ins1 = (None if (fn1 is None) else xa_air_blk_insts(xa_air_fn_blocks(fn1)[0]))
+    vt1 = (None if (fn1 is None) else xa_air_fn_valtbl(fn1))
+    if (al_truthy(xa_be_x64_st_vsib_golden_ok(xa_be_x64_st_vsib_golden())) and
+        al_num_eq(xa_be_x64_st_vsib_matrix(0, 0), 0) and
+        (not (xa_be_x64_chk_one_inst([210, 0, 8, 4, 0, 0, 0], 0, None) is None)) and
+        (not (xa_be_x64_chk_one_inst([211, 8, 4, 0, 0, 0, 1], 0, None) is None)) and
+        (not (xa_be_x64_chk_one_inst([210, 0, 8, 1, 0, 0, 4], 0, None) is None)) and
+        (not (xa_be_x64_chk_one_inst([211, 8, 1, 0, 0, 4, 0], 0, None) is None)) and
+        al_equal(xa_be_x64_st_vsib_addr([sym("var"), "b"], [sym("var"), "i"], None), [13, 12, 0, 0, None]) and
+        al_equal(xa_be_x64_st_vsib_addr([sym("var"), "b"], [sym("var"), "i"], [[sym("imm-i"), -129]]), [13, 12, -129, 0, None]) and
+        al_equal(xa_be_x64_st_vsib_addr([sym("var"), "b"], [sym("var"), "sp"], None), [4, 13, 0, 0, None]) and
+        al_equal(xa_be_x64_st_vsib_addr([sym("var"), "s"], [sym("var"), "i"], [[sym("imm-i"), 8]]), [11, 12, 8, 0, [[2, 11, 5, -32]]]) and
+        al_equal(xa_be_x64_st_vsib_addr([sym("var"), "b"], [sym("imm-i"), 4096], None), [13, -1, 4096, 0, None]) and
+        (xa_be_x64_st_vsib_addr([sym("var"), "b"], [sym("imm-i"), 4294967296], None) is None) and
+        (xa_be_x64_st_vsib_addr([sym("var"), "b"], [sym("var"), "i"], [[sym("imm-i"), 2147483648]]) is None) and
+        (xa_be_x64_st_vsib_addr([sym("var"), "s"], [sym("var"), "s"], None) is None) and
+        (not (ins1 is None)) and
+        al_num_eq(al_len(ins1), 6) and
+        al_equal(tail(xa_air_inst_args(ins1[2])), [[sym("var"), "b"], [sym("var"), "x"], [sym("imm-i"), 24]]) and
+        al_equal(tail(xa_air_inst_args(ins1[3])), [[sym("var"), "b"], [sym("var"), "x"], [sym("var"), "v"], [sym("imm-i"), -8]]) and
+        al_equal(tail(xa_air_inst_args(ins1[4])), [[sym("var"), "b"], [sym("var"), "q"]]) and
+        (xa_air_v_val_entry("o", vt1) is None) and
+        al_equal(nth(4, xa_air_v_val_entry("z", vt1)), 5)):
+        return True
+    else:
+        raise RuntimeError("x64 selftest: SIB vector move (210 / 211) encoding, selection or offset fold regression")
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 58 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 64 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,8 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
@@ -2360,6 +2362,158 @@ pub fn xa_be_x64_dss_nhr_selftest() -> Val {
         true
     } else {
         panic!("{}", "x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination");
+    }
+}
+
+/// Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
+/// r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, both SSE and both VEX.256 kinds.
+// local
+fn xa_be_x64_st_vsib_golden() -> Val {
+    vec![
+        cons(vec![210, 0, 0, 1, 0, 0, 0], "660f100408"),
+        cons(vec![210, 15, 5, 1, 0, 0, 0], "66440f107c0d00"),
+        cons(vec![210, 0, 13, 0, 0, 0, 1], "f3410f6f440500"),
+        cons(vec![210, 8, 13, 12, -129, 3, 1], "f3470f6f84e57fffffff"),
+        cons(vec![211, 4, 0, 7, 127, 3, 0], "660f117cc47f"),
+        cons(vec![211, 12, 13, 15, 128, 0, 3], "c4017e7fbc2c80000000"),
+        cons(vec![210, 0, 0, 1, 0, 0, 2], "c4e17d100408")
+    ]
+}
+
+/// True when every golden case of `gs` passes the MIR checker and encodes to its bytes at its size-table length.
+// local
+fn xa_be_x64_st_vsib_golden_ok(gs: Val) -> Val {
+    if gs.is_none() {
+        true
+    } else if al_truthy(&({
+        let chs = xa_enc_inst_raw(head(head(gs)), 0, HashMap::new(), None);
+        (
+            (xa_chunks_to_hex_safe(reverse(chs)) == tail(head(gs))) &&
+            (
+                (xa_inst_size(head(head(gs)), 0) == xa_enc_chunks_len(chs, 0)) &&
+                (xa_be_x64_chk_one_inst(head(head(gs)), 0, None)).is_none()
+            )
+        )
+    })) {
+        xa_be_x64_st_vsib_golden_ok(tail(gs))
+    } else {
+        None
+    }
+}
+
+/// Size-table mismatches (from `bad`) over encodings n..16127 of the SIB vector move matrix: bases {rax, rbp, rsp, r8,
+/// r12, r13} x indexes {rax, rcx, rbp, r8, r12, r13} x xmm {0, 7, 8, 15} x scales {1, 8} x displacements {0, 8, 127,
+/// 128, -128, -129, 4096} x kinds 0..3 x load / store.
+// local
+fn xa_be_x64_st_vsib_matrix(n: Val, bad: Val) -> Val {
+    if (n >= 16128) {
+        bad
+    } else {
+        let q1 = al_wrap(al_div(n, 6));
+        let q2 = al_wrap(al_div(q1, 6));
+        let q3 = al_wrap(al_div(q2, 4));
+        let q4 = al_wrap(al_div(q3, 2));
+        let q5 = al_wrap(al_div(q4, 7));
+        let b = nth(al_mod(n, 6), vec![0, 5, 4, 8, 12, 13]);
+        let i = nth(al_mod(q1, 6), vec![0, 1, 5, 8, 12, 13]);
+        let x = nth(al_mod(q2, 4), vec![0, 7, 8, 15]);
+        let sc = al_wrap((3 * al_mod(q3, 2)));
+        let d = nth(al_mod(q4, 7), vec![0, 8, 127, 128, -128, -129, 4096]);
+        let k = al_mod(q5, 4);
+        let ins = if (al_wrap(al_div(q5, 4)) == 0) {
+            vec![210, x, b, i, d, sc, k]
+        } else {
+            vec![211, b, i, x, d, sc, k]
+        };
+        xa_be_x64_st_vsib_matrix(al_wrap((n + 1)), if (xa_inst_size(ins, 0) == xa_enc_chunks_len(xa_enc_inst_raw(ins, 0, HashMap::new(), None), 0)) {
+            bad
+        } else {
+            al_wrap((bad + 1))
+        })
+    }
+}
+
+/// Vector address selection (xa-be-x64-v-mem-addr) over vregs b (r13), i (r12), sp (rsp) and a spilled s: `(base idx
+/// disp sc)` with the scratch-r11 load it emits, or nil when the address needs the slow path.
+// local
+fn xa_be_x64_st_vsib_addr(ob: Val, oo: Val, ext: Val) -> Val {
+    let fr = vec![
+        sym("x64-frame"),
+        None,
+        None,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        HashMap::new(),
+        -16,
+        -24,
+        -32,
+        -40,
+        48,
+        48,
+        HashMap::new(),
+        None,
+        HashMap::new(),
+        None,
+        0,
+        0,
+        HashMap::new(),
+        0,
+        0,
+        HashMap::new()
+    ];
+    let vm = map_put(map_put(map_put(map_put(HashMap::new(), "s", 3), "sp", 2), "i", 1), "b", 0);
+    let lm = map_put(map_put(map_put(map_put(HashMap::new(), 3, vec![sym("gc-slot"), 2]), 2, "rsp"), 1, "r12"), 0, "r13");
+    let ad = xa_be_x64_v_mem_addr(ob, oo, ext, lm, vm, fr, vec![None, None, xa_cmod_new()]);
+    if ad.is_none() {
+        None
+    } else {
+        vec![nth(0, ad), nth(1, ad), nth(2, ad), nth(3, ad), nth(0, nth(4, ad))]
+    }
+}
+
+/// AIR fixture for the vector offset fold (xa-be-x64-vsib-fold-fn): o and p fold into their vector uses, q keeps a
+/// non-vector use and r is returned, so both stay.
+// local
+fn xa_be_x64_st_vsib_fold_src() -> Val {
+    "(air-module vf\n     (func vf ((b val) (x i64) (y i64)) -> (i64)\n       (attrs (effects read write) (caps))\n       (block entry ((b val) (x i64) (y i64))\n         (= (o i64) (l.add x (i 24)))\n         (= (p i64) (l.sub x (i 8)))\n         (= (q i64) (l.add (i 16) y))\n         (= (r i64) (l.add y (i 8)))\n         (= (v (v f64 2)) (v.load (type (v f64 2)) b o))\n         (v.store (type (v f64 2)) b p v)\n         (= (w (v f64 2)) (v.load (type (v f64 2)) b q))\n         (= (z i64) (l.add r q))\n         (ret z))))"
+}
+
+/// Selftest of the SIB vector moves 210 / 211: golden encodings, the size table over the whole encoding matrix, MIR
+/// checker rejections (rsp index, kind, scale), address selection (swap, spill, displacement limits) and the fold.
+pub fn xa_be_x64_vsib_selftest() -> Val {
+    let pr = xa_air_parse_str(xa_be_x64_st_vsib_fold_src());
+    let fn0 = (if al_truthy(&(head(pr))) { head(xa_air_mod_funcs(tail(pr))) } else { None });
+    let fn1 = (if fn0.is_none() { None } else { xa_be_x64_vsib_fold_fn(fn0) });
+    let ins1 = (if fn1.is_none() { None } else { xa_air_blk_insts(xa_air_fn_blocks(fn1)[0]) });
+    let vt1 = (if fn1.is_none() { None } else { xa_air_fn_valtbl(fn1) });
+    if (al_truthy(&(xa_be_x64_st_vsib_golden_ok(xa_be_x64_st_vsib_golden()))) &&
+        (xa_be_x64_st_vsib_matrix(0, 0) == 0) &&
+        (!(xa_be_x64_chk_one_inst(vec![210, 0, 8, 4, 0, 0, 0], 0, None)).is_none()) &&
+        (!(xa_be_x64_chk_one_inst(vec![211, 8, 4, 0, 0, 0, 1], 0, None)).is_none()) &&
+        (!(xa_be_x64_chk_one_inst(vec![210, 0, 8, 1, 0, 0, 4], 0, None)).is_none()) &&
+        (!(xa_be_x64_chk_one_inst(vec![211, 8, 1, 0, 0, 4, 0], 0, None)).is_none()) &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("var"), "i"], None) == vec![13, 12, 0, 0, None]) &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("var"), "i"], vec![vec![sym("imm-i"), -129]]) == vec![13, 12, -129, 0, None]) &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("var"), "sp"], None) == vec![4, 13, 0, 0, None]) &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "s"], vec![sym("var"), "i"], vec![vec![sym("imm-i"), 8]]) == vec![11, 12, 8, 0, vec![vec![2, 11, 5, -32]]]) &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("imm-i"), 4096], None) == vec![13, -1, 4096, 0, None]) &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("imm-i"), 4294967296], None)).is_none() &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("var"), "i"], vec![vec![sym("imm-i"), 2147483648]])).is_none() &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "s"], vec![sym("var"), "s"], None)).is_none() &&
+        (!ins1.is_none()) &&
+        (ins1.len() == 6) &&
+        (tail(xa_air_inst_args(ins1[2])) == vec![vec![sym("var"), "b"], vec![sym("var"), "x"], vec![sym("imm-i"), 24]]) &&
+        (tail(xa_air_inst_args(ins1[3])) == vec![vec![sym("var"), "b"], vec![sym("var"), "x"], vec![sym("var"), "v"], vec![sym("imm-i"), -8]]) &&
+        (tail(xa_air_inst_args(ins1[4])) == vec![vec![sym("var"), "b"], vec![sym("var"), "q"]]) &&
+        (xa_air_v_val_entry("o", vt1)).is_none() &&
+        (nth(4, xa_air_v_val_entry("z", vt1)) == 5)) {
+        true
+    } else {
+        panic!("{}", "x64 selftest: SIB vector move (210 / 211) encoding, selection or offset fold regression");
     }
 }
 

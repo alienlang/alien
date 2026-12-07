@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 58 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 64 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -53,7 +53,37 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -105,6 +135,15 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
@@ -2560,6 +2599,166 @@ func xaBeX64DssNhrSelftest() any {
 		return true
 	} else {
 		panic("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")
+	}
+}
+
+// Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
+// r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, both SSE and both VEX.256 kinds.
+// local
+func xaBeX64StVsibGolden() any {
+	return []any{
+		alCons([]any{210, 0, 0, 1, 0, 0, 0}, "660f100408"),
+		alCons([]any{210, 15, 5, 1, 0, 0, 0}, "66440f107c0d00"),
+		alCons([]any{210, 0, 13, 0, 0, 0, 1}, "f3410f6f440500"),
+		alCons([]any{210, 8, 13, 12, -129, 3, 1}, "f3470f6f84e57fffffff"),
+		alCons([]any{211, 4, 0, 7, 127, 3, 0}, "660f117cc47f"),
+		alCons([]any{211, 12, 13, 15, 128, 0, 3}, "c4017e7fbc2c80000000"),
+		alCons([]any{210, 0, 0, 1, 0, 0, 2}, "c4e17d100408"),
+	}
+}
+
+// True when every golden case of `gs` passes the MIR checker and encodes to its bytes at its size-table length.
+// local
+func xaBeX64StVsibGoldenOk(gs any) any {
+	if (gs == nil) {
+		return true
+	} else if alTruthy(func() any {
+		chs := xaEncInstRaw(alHead(alHead(gs)), 0, map[any]any{}, nil)
+		return (alEqual(xaChunksToHexSafe(reverse(chs)), alTail(alHead(gs))) &&
+			(xaInstSize(alHead(alHead(gs)), 0) == xaEncChunksLen(chs, 0)) &&
+			(xaBeX64ChkOneInst(alHead(alHead(gs)), 0, nil) == nil))
+	}()) {
+		return xaBeX64StVsibGoldenOk(alTail(gs))
+	} else {
+		return nil
+	}
+}
+
+// Size-table mismatches (from `bad`) over encodings n..16127 of the SIB vector move matrix: bases {rax, rbp, rsp, r8,
+// r12, r13} x indexes {rax, rcx, rbp, r8, r12, r13} x xmm {0, 7, 8, 15} x scales {1, 8} x displacements {0, 8, 127,
+// 128, -128, -129, 4096} x kinds 0..3 x load / store.
+// local
+func xaBeX64StVsibMatrix(n any, bad any) any {
+	if (n >= 16128) {
+		return bad
+	} else {
+		q1 := alWrap(alDiv(n, 6))
+		q2 := alWrap(alDiv(q1, 6))
+		q3 := alWrap(alDiv(q2, 4))
+		q4 := alWrap(alDiv(q3, 2))
+		q5 := alWrap(alDiv(q4, 7))
+		b := nth(alMod(n, 6), []any{0, 5, 4, 8, 12, 13})
+		i := nth(alMod(q1, 6), []any{0, 1, 5, 8, 12, 13})
+		x := nth(alMod(q2, 4), []any{0, 7, 8, 15})
+		sc := alWrap((3 * alMod(q3, 2)))
+		d := nth(alMod(q4, 7), []any{0, 8, 127, 128, -128, -129, 4096})
+		k := alMod(q5, 4)
+		ins := func() any { if (alWrap(alDiv(q5, 4)) == 0) { return []any{210, x, b, i, d, sc, k} }; return []any{211, b, i, x, d, sc, k} }()
+		return xaBeX64StVsibMatrix(
+			alWrap((n + 1)),
+			func() any { if (xaInstSize(ins, 0) == xaEncChunksLen(xaEncInstRaw(ins, 0, map[any]any{}, nil), 0)) { return bad }; return alWrap((bad + 1)) }(),
+		)
+	}
+}
+
+// Vector address selection (xa-be-x64-v-mem-addr) over vregs b (r13), i (r12), sp (rsp) and a spilled s: `(base idx
+// disp sc)` with the scratch-r11 load it emits, or nil when the address needs the slow path.
+// local
+func xaBeX64StVsibAddr(ob any, oo any, ext any) any {
+	fr := []any{
+		alSym("x64-frame"),
+		nil,
+		nil,
+		0,
+		0,
+		0,
+		0,
+		nil,
+		nil,
+		map[any]any{},
+		-16,
+		-24,
+		-32,
+		-40,
+		48,
+		48,
+		map[any]any{},
+		nil,
+		map[any]any{},
+		nil,
+		0,
+		0,
+		map[any]any{},
+		0,
+		0,
+		map[any]any{},
+	}
+	vm := alPut(alPut(alPut(alPut(map[any]any{}, "s", 3), "sp", 2), "i", 1), "b", 0)
+	lm := alPut(alPut(alPut(alPut(map[any]any{}, 3, []any{alSym("gc-slot"), 2}), 2, "rsp"), 1, "r12"), 0, "r13")
+	ad := xaBeX64VMemAddr(ob, oo, ext, lm, vm, fr, []any{nil, nil, xaCmodNew()})
+	if (ad == nil) {
+		return nil
+	} else {
+		return []any{nth(0, ad), nth(1, ad), nth(2, ad), nth(3, ad), nth(0, nth(4, ad))}
+	}
+}
+
+// AIR fixture for the vector offset fold (xa-be-x64-vsib-fold-fn): o and p fold into their vector uses, q keeps a
+// non-vector use and r is returned, so both stay.
+// local
+func xaBeX64StVsibFoldSrc() any {
+	return "(air-module vf\n     (func vf ((b val) (x i64) (y i64)) -> (i64)\n       (attrs (effects read write) (caps))\n       (block entry ((b val) (x i64) (y i64))\n         (= (o i64) (l.add x (i 24)))\n         (= (p i64) (l.sub x (i 8)))\n         (= (q i64) (l.add (i 16) y))\n         (= (r i64) (l.add y (i 8)))\n         (= (v (v f64 2)) (v.load (type (v f64 2)) b o))\n         (v.store (type (v f64 2)) b p v)\n         (= (w (v f64 2)) (v.load (type (v f64 2)) b q))\n         (= (z i64) (l.add r q))\n         (ret z))))"
+}
+
+// Selftest of the SIB vector moves 210 / 211: golden encodings, the size table over the whole encoding matrix, MIR
+// checker rejections (rsp index, kind, scale), address selection (swap, spill, displacement limits) and the fold.
+func xaBeX64VsibSelftest() any {
+	pr := xaAirParseStr(xaBeX64StVsibFoldSrc())
+	fn0 := func() any { if alTruthy(alHead(pr)) { return alHead(xaAirModFuncs(alTail(pr))) }; return nil }()
+	fn1 := func() any { if (fn0 == nil) { return nil }; return xaBeX64VsibFoldFn(fn0) }()
+	ins1 := func() any { if (fn1 == nil) { return nil }; return xaAirBlkInsts(alVecRef(xaAirFnBlocks(fn1), 0)) }()
+	vt1 := func() any { if (fn1 == nil) { return nil }; return xaAirFnValtbl(fn1) }()
+	if (alTruthy(xaBeX64StVsibGoldenOk(xaBeX64StVsibGolden())) &&
+		(xaBeX64StVsibMatrix(0, 0) == 0) &&
+		(!(xaBeX64ChkOneInst([]any{210, 0, 8, 4, 0, 0, 0}, 0, nil) == nil)) &&
+		(!(xaBeX64ChkOneInst([]any{211, 8, 4, 0, 0, 0, 1}, 0, nil) == nil)) &&
+		(!(xaBeX64ChkOneInst([]any{210, 0, 8, 1, 0, 0, 4}, 0, nil) == nil)) &&
+		(!(xaBeX64ChkOneInst([]any{211, 8, 1, 0, 0, 4, 0}, 0, nil) == nil)) &&
+		alEqual(xaBeX64StVsibAddr([]any{alSym("var"), "b"}, []any{alSym("var"), "i"}, nil), []any{13, 12, 0, 0, nil}) &&
+		alEqual(xaBeX64StVsibAddr(
+			[]any{alSym("var"), "b"},
+			[]any{alSym("var"), "i"},
+			[]any{[]any{alSym("imm-i"), -129}},
+		), []any{13, 12, -129, 0, nil}) &&
+		alEqual(xaBeX64StVsibAddr([]any{alSym("var"), "b"}, []any{alSym("var"), "sp"}, nil), []any{4, 13, 0, 0, nil}) &&
+		alEqual(xaBeX64StVsibAddr(
+			[]any{alSym("var"), "s"},
+			[]any{alSym("var"), "i"},
+			[]any{[]any{alSym("imm-i"), 8}},
+		), []any{11, 12, 8, 0, []any{[]any{2, 11, 5, -32}}}) &&
+		alEqual(xaBeX64StVsibAddr([]any{alSym("var"), "b"}, []any{alSym("imm-i"), 4096}, nil), []any{13, -1, 4096, 0, nil}) &&
+		(xaBeX64StVsibAddr([]any{alSym("var"), "b"}, []any{alSym("imm-i"), 4294967296}, nil) == nil) &&
+		(xaBeX64StVsibAddr(
+			[]any{alSym("var"), "b"},
+			[]any{alSym("var"), "i"},
+			[]any{[]any{alSym("imm-i"), 2147483648}},
+		) == nil) &&
+		(xaBeX64StVsibAddr([]any{alSym("var"), "s"}, []any{alSym("var"), "s"}, nil) == nil) &&
+		(!(ins1 == nil)) &&
+		(alLen(ins1) == 6) &&
+		alEqual(alTail(xaAirInstArgs(alVecRef(ins1, 2))), []any{[]any{alSym("var"), "b"}, []any{alSym("var"), "x"}, []any{alSym("imm-i"), 24}}) &&
+		alEqual(alTail(xaAirInstArgs(alVecRef(ins1, 3))), []any{
+			[]any{alSym("var"), "b"},
+			[]any{alSym("var"), "x"},
+			[]any{alSym("var"), "v"},
+			[]any{alSym("imm-i"), -8},
+		}) &&
+		alEqual(alTail(xaAirInstArgs(alVecRef(ins1, 4))), []any{[]any{alSym("var"), "b"}, []any{alSym("var"), "q"}}) &&
+		(xaAirVValEntry("o", vt1) == nil) &&
+		alEqual(nth(4, xaAirVValEntry("z", vt1)), 5)) {
+		return true
+	} else {
+		panic("x64 selftest: SIB vector move (210 / 211) encoding, selection or offset fold regression")
 	}
 }
 

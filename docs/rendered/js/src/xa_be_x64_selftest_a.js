@@ -1953,6 +1953,7 @@ function xaBeX64Selftest() {
   const _crfDemoteCheck = xaBeX64CrfDemoteSelftest();
   const _nhrHardenCheck = xaBeX64NhrHardenSelftest();
   const _dssNhrCheck = xaBeX64DssNhrSelftest();
+  const _vsibCheck = xaBeX64VsibSelftest();
   const _wordAbiCheck = xaWordAbiSelftest();
   const abiVec = xaBeX64RtAbi("rt_b_vec");
   const abiCons = xaBeX64RtAbi("rt_b_cons");

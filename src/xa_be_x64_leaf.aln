@@ -1180,6 +1180,60 @@
                (xa-be-x64-store-xmm d0-xloc tx fr))))
     (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest-op fr 97 tx tmp0 s1) s1)))
 
+;; Address `base + off + disp` of a register-resident v.load / v.store (`ext`: nil or the `((imm-i disp))` tail
+;; xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)`: an immediate offset folds into disp (idx -1, a
+;; base+disp access), a GPR offset is the SIB index (an rsp index trades places with the base), and one spilled base
+;; or offset loads into scratch r11 first. nil when neither form applies (the memory-staged lowering takes over).
+(def xa-be-x64-v-mem-addr (op-base op-off ext loc-map vmap fr st)
+  (let* ((d0 (xa-be-x64-v-ext-disp ext))
+         (b-var (eq (xa-air-v-op-tag op-base) 'var))
+         (bg (xa-be-x64-sel-op-gpr op-base loc-map vmap fr))
+         (og (xa-be-x64-sel-op-gpr op-off loc-map vmap fr))
+         (oimm (if (eq (xa-air-v-op-tag op-off) 'imm-i) (+ d0 (xa-air-v-op-arg1 op-off)) nil)))
+    (cond
+      ((not (null oimm))
+       (cond
+         ((not (xa-be-x64-i32-fits oimm)) nil)
+         ((fx>= bg 0) (list bg -1 oimm 0 st))
+         (b-var (list 11 -1 oimm 0 (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil nil st)))
+         (t nil)))
+      ((not (and (eq (xa-air-v-op-tag op-off) 'var) (xa-be-x64-i32-fits d0))) nil)
+      ((and (fx>= bg 0) (fx>= og 0))
+       (cond ((not (fx= og 4)) (list bg og d0 0 st)) ((not (fx= bg 4)) (list og bg d0 0 st)) (t nil)))
+      ((and (fx>= og 0) b-var)
+       (let ((st1 (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil nil st)))
+         (if (fx= og 4) (list og 11 d0 0 st1) (list 11 og d0 0 st1))))
+      ((fx>= bg 0) (list bg 11 d0 0 (xa-be-x64-load-op-gpr op-off 11 loc-map vmap fr nil nil st)))
+      (t nil))))
+
+;; SIB vector move kind (xa-enc-vsib-raw) of a `tb`-byte vector with float lanes `fl`: 0 movupd, 1 movdqu, 2 vmovupd,
+;; 3 vmovdqu.
+(def xa-be-x64-v-kind (tb fl)
+  (fx+ (if (fx= tb 32) 2 0) (if fl 0 1)))
+
+;; Displacement of a folded vector address tail (nil or `((imm-i disp))`, see xa-be-x64-vsib-fold-fn), else 0.
+(def xa-be-x64-v-ext-disp (ext)
+  (if (pairp ext) (xa-air-v-op-arg1 (car ext)) 0))
+
+;; Emit a vector move of XMM/YMM register `x` for address `ad` (xa-be-x64-v-mem-addr): the base+disp opcode `opc`, or
+;; the SIB form of kind `k` (210 load, or 211 store when `st-p`; xa-enc-vsib-raw). nil when there is no address.
+(def xa-be-x64-v-mem-emit (ad opc x k st-p)
+  (cond
+    ((null ad) nil)
+    ((fx< (nth 1 ad) 0)
+     (xa-be-x64-emit (if st-p (list opc (nth 0 ad) (nth 2 ad) x) (list opc x (nth 0 ad) (nth 2 ad))) (nth 4 ad)))
+    (st-p (xa-be-x64-emit (list 211 (nth 0 ad) (nth 1 ad) x (nth 2 ad) (nth 3 ad) k) (nth 4 ad)))
+    (t (xa-be-x64-emit (list 210 x (nth 0 ad) (nth 1 ad) (nth 2 ad) (nth 3 ad) k) (nth 4 ad)))))
+
+;; Resolve a register-resident SIMD address (xa-be-x64-v-mem-addr) to `(list base-reg disp st)` for an op with only a
+;; base+disp memory form (the widening loads): a SIB address is first summed into scratch r11 with one lea.
+(def xa-be-x64-v-addr (op-base op-off ext loc-map vmap fr st)
+  (let ((ad (xa-be-x64-v-mem-addr op-base op-off ext loc-map vmap fr st)))
+    (cond
+      ((null ad) nil)
+      ((fx< (nth 1 ad) 0) (list (nth 0 ad) (nth 2 ad) (nth 4 ad)))
+      (t (list 11 0 (xa-be-x64-emit (list 148 11 (nth 0 ad) (nth 1 ad) (nth 3 ad) (nth 2 ad)) (nth 4 ad)))))))
+
 ;; Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
 ;; Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.
 (def xa-be-x64-v-fast-i32-mul (dx ax bx fr st)
@@ -1301,3 +1355,110 @@
       (xa-be-x64-emit (list (if f32-p 114 95) t2 5 d-b))
       (xa-be-x64-emit (list opc tx t2))
       (xa-be-x64-emit (list (if f32-p 115 96) 5 d-a tx)))))
+
+;;; ============================================================================
+;;; 9d. Pre-RA Vector Address Folding (x86-64 SIB Displacements)
+;;; ============================================================================
+
+;; Fold every `o = l.add x (i c)` (either operand order) or `o = l.sub x (i c)`, with o and x i64, into the v.load /
+;; v.store ops that take o as their byte offset when those are all of o's uses and sit in o's block: each then reads
+;; `[base + x + c]` (operands `base x (i c)`, a store's value before the tail; xa-be-x64-v-mem-addr) and o's add is
+;; gone. x is a raw word, never a GC root, and its live range only grows over o's, which disappears, so register
+;; pressure never rises. Runs right before MIR construction; the rebuilt value table keeps later def positions exact.
+(def xa-be-x64-vsib-fold-fn (fn)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (xa-air-v-nblks blocks))
+         (nbs (if (fx= nb 0)
+                nil
+                (xa-be-x64-vsf-blks blocks 0 nb (xa-air-fn-valtbl fn) (xa-be-x64-count-fn-uses blocks nb nil 0) nil nil))))
+    (if (null nbs) fn (xa-air-opt-rebuild-fn-bi fn nbs (xa-air-fn-blkidx fn)))))
+
+;; Blocks `blocks[b..)` with their vector addresses folded onto `acc`; nil when no block changed.
+(def xa-be-x64-vsf-blks (blocks b nb valtbl ucm acc chg)
+  (if (fx>= b nb)
+    (if chg (xa-air-list-to-vec (reverse acc)) nil)
+    (let* ((blk (xa-air-v-blk-at blocks b))
+           (insts (xa-air-blk-insts blk))
+           (n (xa-air-v-ninsts insts))
+           (fm (xa-be-x64-vsf-pick insts 0 n valtbl ucm (map) (map)))
+           (ni (if (fx= (map-len fm) 0) nil (xa-air-list-to-vec (xa-be-x64-vsf-insts insts 0 n fm nil)))))
+      (xa-be-x64-vsf-blks blocks (fx+ b 1) nb valtbl ucm
+        (cons (if (null ni)
+                blk
+                (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) ni
+                  (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
+              acc)
+        (or chg (not (null ni)))))))
+
+;; Fold candidate of `ins` as `(o x . c)`: `o = l.add x (i c)` (either order) or `o = l.sub x (i c)` (c negated)
+;; with o and x i64 and c within i32; nil for anything else.
+(def xa-be-x64-vsf-cand (ins valtbl)
+  (let ((op (str (xa-air-inst-op ins)))
+        (dsts (xa-air-inst-dsts ins))
+        (a (xa-air-inst-args ins)))
+    (if (not (and (or (equal op "l.add") (equal op "l.sub")) (pairp dsts) (null (cdr dsts))
+                  (equal (str (xa-air-v-dst-type (car dsts))) "i64") (pairp a) (pairp (cdr a)) (null (cdr (cdr a)))))
+      nil
+      (let* ((swap (and (equal op "l.add") (eq (xa-air-v-op-tag (car a)) 'imm-i)))
+             (xo (if swap (nth 1 a) (car a)))
+             (co (if swap (car a) (nth 1 a)))
+             (c (if (eq (xa-air-v-op-tag co) 'imm-i) (xa-air-v-op-arg1 co) nil))
+             (d (cond ((not (numberp c)) nil) ((equal op "l.sub") (- 0 c)) (t c))))
+        (if (and (not (null d)) (eq (xa-air-v-op-tag xo) 'var) (xa-be-x64-i32-fits d)
+                 (equal (str (xa-air-v-val-type (xa-air-v-op-arg1 xo) valtbl)) "i64"))
+          (cons (xa-air-v-dst-name (car dsts)) (cons (xa-air-v-op-arg1 xo) d))
+          nil)))))
+
+;; The offset variable of a v.load `((type T)) base off` or v.store `((type T)) base off val` with no folded
+;; displacement yet, or nil.
+(def xa-be-x64-vsf-off-var (ins)
+  (let* ((op (str (xa-air-inst-op ins)))
+         (a (xa-air-inst-args ins))
+         (rem (if (and (pairp a) (eq (xa-air-v-op-tag (car a)) 'imm-type)) (cdr a) a))
+         (k (cond ((equal op "v.load") 2) ((equal op "v.store") 3) (t 0))))
+    (if (and (fx> k 0) (fx= (xa-list-len rem) k) (eq (xa-air-v-op-tag (nth 1 rem)) 'var))
+      (xa-air-v-op-arg1 (nth 1 rem))
+      nil)))
+
+;; Scan insts[i..n) collecting fold candidates `cm` (o -> (x . c)) and their vector-offset use counts `km`, then keep
+;; the candidates (map o -> (x . c)) whose every use (function-wide count `ucm`) is such an offset in this block.
+(def xa-be-x64-vsf-pick (insts i n valtbl ucm cm km)
+  (if (fx>= i n)
+    (xa-be-x64-vsf-keep (map-keys cm) cm km ucm (map))
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (cd (xa-be-x64-vsf-cand ins valtbl))
+           (ov (xa-be-x64-vsf-off-var ins)))
+      (xa-be-x64-vsf-pick insts (fx+ i 1) n valtbl ucm
+        (if (null cd) cm (put cm (car cd) (cdr cd)))
+        (if (and (not (null ov)) (has cm ov)) (put km ov (fx+ 1 (if (has km ov) (get km ov) 0))) km)))))
+
+;; The candidates of `ks` whose vector-offset use count in `km` equals their whole use count in `ucm`.
+(def xa-be-x64-vsf-keep (ks cm km ucm acc)
+  (cond
+    ((null ks) acc)
+    ((and (has km (car ks)) (equal (get km (car ks)) (xa-be-x64-use-cnt ucm (car ks))))
+     (xa-be-x64-vsf-keep (cdr ks) cm km ucm (put acc (car ks) (get cm (car ks)))))
+    (t (xa-be-x64-vsf-keep (cdr ks) cm km ucm acc))))
+
+;; insts[i..n) as a list with the folded offsets `fm` applied: their defs dropped, each vector use rewritten to
+;; `base x ... (i c)`.
+(def xa-be-x64-vsf-insts (insts i n fm acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (ds (xa-air-inst-dsts ins))
+           (ov (xa-be-x64-vsf-off-var ins)))
+      (cond
+        ((and (pairp ds) (null (cdr ds)) (has fm (xa-air-v-dst-name (car ds))))
+         (xa-be-x64-vsf-insts insts (fx+ i 1) n fm acc))
+        ((and (not (null ov)) (has fm ov))
+         (let* ((xc (get fm ov))
+                (a (xa-air-inst-args ins))
+                (ty-p (eq (xa-air-v-op-tag (car a)) 'imm-type))
+                (rem (if ty-p (cdr a) a))
+                (nrem (cons (car rem) (cons (list 'var (car xc)) (append (cdr (cdr rem)) (list (list 'imm-i (cdr xc))))))))
+           (xa-be-x64-vsf-insts insts (fx+ i 1) n fm
+             (cons (xa-air-mk-inst ds (xa-air-inst-op ins) (if ty-p (cons (car a) nrem) nrem) (xa-air-inst-facts ins)
+                     (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                   acc))))
+        (t (xa-be-x64-vsf-insts insts (fx+ i 1) n fm (cons ins acc)))))))

@@ -3107,7 +3107,7 @@ pub fn xa_be_x64_try_vload_widen(ins0: Val, ins1: Val, ctx: Val, st: Val) -> Val
             let ad = if (dx < 0) {
                 None
             } else {
-                xa_be_x64_v_addr(nth(0, rem0), nth(1, rem0), loc_map, vmap, fr, st)
+                xa_be_x64_v_addr(nth(0, rem0), nth(1, rem0), tail(tail(rem0)), loc_map, vmap, fr, st)
             };
             if ad.is_none() {
                 None
@@ -3646,8 +3646,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) || (op > 209) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-            cons(concat("opcode out of range 0..209 at #", idx.to_string()), errs)
+        } else if ((op < 0) || (op > 211) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+            cons(concat("opcode out of range 0..211 at #", idx.to_string()), errs)
         } else if (op == 191) {
             if (tail(ins).is_none() ||
                 (tail(tail(ins)).is_none() &&
@@ -4016,6 +4016,27 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
         } else {
             errs
         }
+    } else if ((op == 210) || (op == 211)) {
+        if (!((xa_list_len(ins) == 7) &&
+            al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
+            al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins)))) &&
+            al_truthy(&(xa_be_x64_chk_reg_p(nth(3, ins)))) &&
+            numberp(nth(4, ins)) &&
+            al_truthy(&(xa_be_x64_i32_fits(nth(4, ins)))) &&
+            numberp(nth(5, ins)) &&
+            (!(f64p(nth(5, ins)))) &&
+            (nth(5, ins) >= 0) &&
+            (nth(5, ins) <= 3) &&
+            numberp(nth(6, ins)) &&
+            (!(f64p(nth(6, ins)))) &&
+            (nth(6, ins) >= 0) &&
+            (nth(6, ins) <= 3))) {
+            cons(concat("invalid SIB vector move operand at #", idx.to_string()), errs)
+        } else if (nth((if (op == 211) { 2 } else { 3 }), ins) == 4) {
+            cons(concat("illegal rsp SIB index at #", idx.to_string()), errs)
+        } else {
+            errs
+        }
     } else if (op == 190) {
         if (!((xa_list_len(ins) == 6) &&
             al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
@@ -4090,11 +4111,11 @@ pub fn xa_be_x64_chk_neg_rbp_p(ins: Val) -> Val {
             148 => {
                 ((nth(2, ins) == 5) && (numberp(nth(5, ins)) && (nth(5, ins) < 0)))
             }
-            40 | 42 | 44 | 187 | 196 | 197 | 120 => {
+            40 | 42 | 44 | 187 | 196 | 197 | 210 | 120 => {
                 let t4 = tail(tail(tail(tail(ins))));
                 ((nth(2, ins) == 5) && (pairp(t4) && (numberp(head(t4)) && (head(t4) < 0))))
             }
-            41 | 43 | 45 | 188 | 190 => {
+            41 | 43 | 45 | 188 | 190 | 211 => {
                 let t4 = tail(tail(tail(tail(ins))));
                 ((nth(1, ins) == 5) && (pairp(t4) && (numberp(head(t4)) && (head(t4) < 0))))
             }

@@ -3255,6 +3255,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"x64-sib-vec",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"x64sibvec",
+				xrtAlnScript(repo, "tests/compiler/x64_sib_vec_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"mt6-licm-remat",
 			"",
 			[]any{
