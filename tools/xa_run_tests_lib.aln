@@ -12,6 +12,7 @@
   (def xrt-fmt-check-bench-files () -> (list str)
     (list
       "bench/turbo_cycle/alien_arm.aln" "bench/turbo_cycle/run.aln"
+      "bench/ocean_wave/alien_arm.aln" "bench/ocean_wave/run.aln"
       "bench/flight_dyn/alien_arm.aln" "bench/flight_dyn/run.aln"
       "bench/mat_constit/alien_arm.aln" "bench/mat_constit/run.aln"
       "bench/vib_rotor/alien_arm.aln" "bench/vib_rotor/run.aln"
@@ -350,6 +351,7 @@
       "tests/spice_test.aln" "tests/spice_edge_test.aln" "tests/spice_review_test.aln"
       "tests/hydro_pipe_test.aln" "tests/hydro_pipe_edge_test.aln"
       "tests/hydro_pipe_review_test.aln"
+      "tests/ocean_wave_test.aln" "tests/ocean_wave_edge_test.aln" "tests/ocean_wave_quad_test.aln"
       "tests/geotech_test.aln" "tests/geotech_edge_test.aln" "tests/geotech_review_test.aln"
       "tests/quant_test.aln" "tests/quant_hostile_test.aln" "tests/quant_regress_test.aln"))
 
@@ -538,6 +540,7 @@
       (pkg-job "lib-dsp-test" (list "dsp"))
       (pkg-job "lib-spice-test" (list "spice"))
       (pkg-job "lib-hydro-pipe-test" (list "hydro_pipe"))
+      (pkg-job "lib-ocean-wave-test" (list "ocean_wave"))
       (pkg-job "lib-geotech-test" (list "geotech"))
       (pkg-job "lib-prob-test" (list "prob"))
       (pkg-job "lib-bayes-nuts-test" (list "bayes_nuts"))
