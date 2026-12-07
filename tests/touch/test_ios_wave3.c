@@ -5,6 +5,14 @@
  *   - am_ios_host_send_viewport_insets paired mount + offered root rect + env_gen bump
  *   - am_ios_host_send_long_press, am_ios_host_send_swipe (4 dirs), am_ios_host_send_refresh
  *   - am_ios_host_enqueue_deep_link (16-cap drop-newest FIFO) + am_ios_host_drain_deep_link
+ *   - [w6] am_ios_host_is_bulk_update flag reset across the hot_reload
+ *     success/error/deferred_destroy paths (UAF guard: finish_turn must
+ *     clear bulk_update_in_progress BEFORE destroy_now, so the Objective-C
+ *     host never reads the flag through a freed AmIosHost).
+ *
+ * Optional argv[1]: path to counter.ambc (any valid AMBC fixture). When
+ * provided, the `bulk_update_in_progress` lifecycle regression suite runs;
+ * otherwise it reports [SKIP] so the test stays runnable standalone.
  */
 #include "AMUIKitMockRuntime.h"
 #include "am_ios_reconciler.h"
@@ -226,9 +234,237 @@ static void test_ios_wave3_lifecycle(void) {
   free(mock);
 }
 
-int main(void) {
+/* ------------------------------------------------------------------------- *
+ * [w6] bulk_update_in_progress lifecycle regression suite.
+ *
+ * Guarded by #ifndef ALIEN_TOUCH_RELEASE because am_ios_host_hot_reload*
+ * is intentionally stripped from release builds (the release gate
+ * `audit-no-reload` depends on these symbols being absent). Release
+ * builds therefore simply skip the suite instead of breaking the link.
+ *
+ * Historical bug: am_ios_host_hot_reload* set bulk_update_in_progress true
+ * before finish_turn() and false after, but finish_turn() may invoke
+ * destroy_now() when a measure_text/UIKit callback set deferred_destroy =
+ * true. Writing to h->bulk_update_in_progress = false after destroy_now()
+ * is a use-after-free (Valgrind: `Invalid write of size 1`).
+ *
+ * Fix: finish_turn() takes a `bulk` flag and manages
+ * bulk_update_in_progress inside its own apply_in_progress window,
+ * clearing it BEFORE the deferred_destroy check.
+ * ------------------------------------------------------------------------- */
+
+#ifndef ALIEN_TOUCH_RELEASE
+
+/* Wrap AMUIKitOps.set_frame so we can observe am_ios_host_is_bulk_update()
+ * at the instant a native callback runs from inside finish_turn(). */
+static AmIosHost *g_observed_host = NULL;
+static int g_bulk_observed_in_callback = 0;
+static int g_frame_calls_in_observer = 0;
+static int (*g_delegate_frame)(void *, uint32_t, int32_t, int32_t, int32_t, int32_t);
+
+static int observe_bulk_frame(void *ctx, uint32_t id, int32_t x, int32_t y,
+                              int32_t w, int32_t h) {
+  if (g_observed_host && am_ios_host_is_bulk_update(g_observed_host))
+    g_bulk_observed_in_callback = 1;
+  g_frame_calls_in_observer++;
+  return g_delegate_frame(ctx, id, x, y, w, h);
+}
+
+/* Load a fixture AMBC into a freshly allocated host-owned buffer. The
+ * caller owns the returned buffer. Returns NULL + sets *out_len=0 on I/O
+ * error so the caller can [SKIP]. Capped at 1 MiB which comfortably fits
+ * every AMBC fixture the suite emits. */
+static uint8_t *slurp_ambc(const char *path, size_t *out_len) {
+  *out_len = 0;
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+  long n = ftell(f);
+  if (n < 0 || n > (long)(1U << 20)) { fclose(f); return NULL; }
+  rewind(f);
+  uint8_t *buf = (uint8_t *)malloc((size_t)n);
+  if (!buf) { fclose(f); return NULL; }
+  size_t got = fread(buf, 1, (size_t)n, f);
+  fclose(f);
+  if (got != (size_t)n) { free(buf); return NULL; }
+  *out_len = (size_t)n;
+  return buf;
+}
+
+/* Confirms the initial flag state + that error-path hot_reloads
+ * consistently reset bulk_update_in_progress to false. These exercise the
+ * finish_turn(bulk=true) path on paths that return rc<0 before reaching
+ * measure/patch, i.e. the simplest invariant: no value of `rc` may leave
+ * the flag stuck true. */
+static void test_bulk_flag_error_paths(void) {
+  AmMockUIKit *mock = (AmMockUIKit *)calloc(1, sizeof(*mock));
+  need(mock != NULL, "alloc mock (error paths)");
+  if (!mock) return;
+  am_mock_uikit_init(mock);
+  AMUIKitOps ops = am_mock_uikit_ops();
+  AmIosHost *host = am_ios_host_create(0U, &ops, mock);
+  need(host != NULL, "create host (error paths)");
+
+  /* Freshly created host must report is_bulk_update == false. */
+  need(am_ios_host_is_bulk_update(host) == false, "fresh host not bulk");
+
+  /* Common hot_reload rejection shapes before any callback window opens.
+   * All of them must leave the bulk flag false on return. */
+  need(am_ios_host_hot_reload(host, NULL, 0, NULL, 0) == AM_ERR_INVALID,
+       "hot_reload(NULL, 0) rejected");
+  need(am_ios_host_is_bulk_update(host) == false,
+       "bulk clear after NULL hot_reload");
+  need(am_ios_host_hot_reload_diff(host, NULL, 0, NULL, 0) == AM_ERR_INVALID,
+       "hot_reload_diff(NULL, 0) rejected");
+  need(am_ios_host_is_bulk_update(host) == false,
+       "bulk clear after NULL hot_reload_diff");
+
+  /* A short / malformed buffer passes the wrapper's null-pointer guard
+   * then the core rejects it. Either way, no callback runs, and bulk
+   * stays false. */
+  uint8_t trash[8] = { 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0 };
+  (void)am_ios_host_hot_reload(host, trash, sizeof(trash), NULL, 0);
+  need(am_ios_host_is_bulk_update(host) == false,
+       "bulk clear after malformed hot_reload");
+  (void)am_ios_host_hot_reload_diff(host, trash, sizeof(trash), NULL, 0);
+  need(am_ios_host_is_bulk_update(host) == false,
+       "bulk clear after malformed hot_reload_diff");
+
+  am_ios_host_destroy(host);
+  free(mock);
+}
+
+/* Live fixture test. Loads a valid AMBC, mounts it, then performs a
+ * second hot_reload with the same bytes:
+ *   (1) during the hot_reload set_frame callback, is_bulk_update MUST be
+ *       true so the Objective-C host can suppress mid-reload animations;
+ *   (2) after the call returns, is_bulk_update MUST be false regardless
+ *       of the return code;
+ *   (3) a step-raw path (e.g. a synthetic tap) never reports bulk;
+ *   (4) UAF guard: with destroy_host_on_next_set_frame=true on the mock,
+ *       the set_frame callback destroys the host, finish_turn clears bulk
+ *       before destroy_now, and Valgrind sees zero use-after-free writes.
+ *
+ * The entire call tree is also what runs under the Wave 3 iOS UBSan+
+ * Valgrind gate, so (4) actively fails that gate if the UAF regresses. */
+static void test_bulk_flag_hot_reload(const char *fixture_path) {
+  size_t fx_len = 0;
+  uint8_t *fx = slurp_ambc(fixture_path, &fx_len);
+  if (!fx || fx_len < 48U) {
+    free(fx);
+    fprintf(stderr, "[SKIP] test_ios_wave3 bulk_update suite: cannot read %s\n",
+            fixture_path);
+    return;
+  }
+
+  /* Observation: is_bulk_update is true during a hot_reload set_frame
+   * callback and clears before the call returns. */
+  {
+    AmMockUIKit *mock = (AmMockUIKit *)calloc(1, sizeof(*mock));
+    need(mock != NULL, "alloc mock (hot_reload observe)");
+    if (!mock) { free(fx); return; }
+    am_mock_uikit_init(mock);
+    AMUIKitOps ops = am_mock_uikit_ops();
+    g_delegate_frame = ops.set_frame;
+    ops.set_frame = observe_bulk_frame;
+    AmIosHost *host = am_ios_host_create(0U, &ops, mock);
+    need(host != NULL, "create host (hot_reload observe)");
+    g_observed_host = host;
+    g_bulk_observed_in_callback = 0;
+    g_frame_calls_in_observer = 0;
+
+    need(am_ios_host_load_bytecode(host, fx, fx_len) == AM_OK,
+         "load counter.ambc fixture");
+    /* Mount via viewport: step_raw path, so bulk stays false. */
+    need(am_ios_host_send_viewport(host, 6240, 13440, 0, 0, 48) == AM_OK,
+         "mount viewport");
+    need(g_bulk_observed_in_callback == 0,
+         "bulk flag stays false during step_raw mount");
+    need(g_frame_calls_in_observer > 0,
+         "step_raw mount actually invoked set_frame");
+    need(am_ios_host_is_bulk_update(host) == false,
+         "bulk clear after step_raw mount");
+
+    /* Reset observer, then hot_reload with the SAME bytecode. This forces
+     * at least one measure/apply round whose callbacks run under
+     * bulk_update_in_progress = true. */
+    g_bulk_observed_in_callback = 0;
+    g_frame_calls_in_observer = 0;
+    int reload_rc = am_ios_host_hot_reload(host, fx, fx_len, NULL, 0);
+    need(reload_rc == AM_OK, "hot_reload same-schema OK");
+    need(g_frame_calls_in_observer > 0,
+         "hot_reload actually invoked set_frame callbacks");
+    need(g_bulk_observed_in_callback == 1,
+         "bulk_update_in_progress true inside hot_reload callback");
+    need(am_ios_host_is_bulk_update(host) == false,
+         "bulk_update_in_progress clears after hot_reload(OK)");
+
+    /* A trash hot_reload bytecode hits finish_turn with rc<0; flag resets. */
+    uint8_t trash[48];
+    memset(trash, 0, sizeof(trash));
+    (void)am_ios_host_hot_reload_diff(host, trash, sizeof(trash), NULL, 0);
+    need(am_ios_host_is_bulk_update(host) == false,
+         "bulk_update_in_progress clears after hot_reload(ERR)");
+
+    g_observed_host = NULL;
+    am_ios_host_destroy(host);
+    free(mock);
+  }
+
+  /* UAF guard: a hot_reload whose set_frame callback triggers
+   * am_ios_host_destroy must unwind without writing to the freed host.
+   * Observable behavior: the call returns an error, the host is actually
+   * freed (so we cannot touch `host` afterwards), and Valgrind reports
+   * zero invalid writes. */
+  {
+    AmMockUIKit *mock = (AmMockUIKit *)calloc(1, sizeof(*mock));
+    need(mock != NULL, "alloc mock (hot_reload UAF)");
+    if (!mock) { free(fx); return; }
+    am_mock_uikit_init(mock);
+    AMUIKitOps ops = am_mock_uikit_ops();
+    AmIosHost *host = am_ios_host_create(0U, &ops, mock);
+    need(host != NULL, "create host (hot_reload UAF)");
+    need(am_ios_host_load_bytecode(host, fx, fx_len) == AM_OK,
+         "load fixture (UAF)");
+    need(am_ios_host_send_viewport(host, 6240, 13440, 0, 0, 48) == AM_OK,
+         "mount viewport (UAF)");
+    /* Arm the callback-triggered destroy: the first set_frame during the
+     * next hot_reload will invoke am_ios_host_destroy(host), setting
+     * deferred_destroy=true because apply_in_progress is held through the
+     * callback window. */
+    mock->host_for_reentrant_destroy = host;
+    mock->destroy_host_on_next_set_frame = true;
+    int rc = am_ios_host_hot_reload(host, fx, fx_len, NULL, 0);
+    /* The deferred destroy aborts the staged turn: finish_turn returns
+     * the host-apply error and then runs destroy_now. Any nonzero rc is
+     * acceptable; the critical invariant is that we got here without
+     * touching freed memory. */
+    need(rc != AM_OK, "deferred_destroy returns an error from hot_reload");
+    /* host is destroyed now; do NOT dereference it. */
+    free(mock);
+  }
+
+  free(fx);
+  printf("[PASS] w6 bulk_update_in_progress reset + deferred-destroy UAF guard\n");
+}
+
+#endif /* !ALIEN_TOUCH_RELEASE */
+
+int main(int argc, char **argv) {
   test_uri_and_route_validators();
   test_ios_wave3_lifecycle();
+#ifndef ALIEN_TOUCH_RELEASE
+  test_bulk_flag_error_paths();
+  if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
+    test_bulk_flag_hot_reload(argv[1]);
+  } else {
+    fprintf(stderr, "[SKIP] w6 bulk_update_in_progress fixture suite: pass counter.ambc as argv[1]\n");
+  }
+#else
+  (void)argc;
+  (void)argv;
+  fprintf(stderr, "[SKIP] w6 bulk_update_in_progress suite: hot_reload stripped under ALIEN_TOUCH_RELEASE\n");
+#endif
   if (g_fails != 0) {
     fprintf(stderr, "[FAIL] test_ios_wave3: %d failure(s)\n", g_fails);
     return 1;

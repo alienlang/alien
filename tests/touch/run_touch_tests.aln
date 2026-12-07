@@ -861,7 +861,7 @@
 ;; DEEP_LINK route grammar. Both drivers consume the same raw wire frames so
 ;; a divergence in am_amev_decode_profile vs decode-amev-profile fails the
 ;; gate immediately. Runs under trapping UBSan + Valgrind + release-mode.
-(def- wave3-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+(def- wave3-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((_ (sh/mkdir-p dir))
          (aln-bin (cat dir "/wave3-amev-aln"))
          (f1 (run "Wave 3 AMEV validation Alien compile"
@@ -890,14 +890,19 @@
                                      "ext/touch/ios/am_ios_reconciler.c"
                                      "ext/touch/ios/AMUIKitMockRuntime.c")
                                (core-srcs)))
+             ;; Pass counter.ambc so the w6 bulk_update_in_progress reset
+             ;; regression tests (hot_reload UAF guard + flag-reset proofs)
+             ;; run against a real bytecode fixture; test_ios_wave3.c falls
+             ;; back to skipping the bulk-update suite if argv is empty.
+             (counter-fx (cat assets "/counter.ambc"))
              (f6 (ubsan-valgrind clang-opt "Wave 3 iOS host" (cat dir "/w3-ios-ubsan")
-                   ios-srcs (list "-lm") nil))
+                   ios-srcs (list "-lm") (list counter-fx)))
              (irel (cat dir "/w3-ios-release"))
              (f7 (run "Wave 3 iOS host release compile"
                    (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                  "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" "-Iext/touch/ios")
                            (append ios-srcs (list "-lm" "-o" irel)))))
-             (f8 (if (= f7 0) (run "Wave 3 iOS host release run" (list irel)) 1)))
+             (f8 (if (= f7 0) (run "Wave 3 iOS host release run" (list irel counter-fx)) 1)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
 
 ;; Differential hot-reload fuzz gate: verifies rollback safety on failed
@@ -998,7 +1003,7 @@
          ;; R60: construction, then lay_build_roots/lay_fill, then layout, across every root and lazy row.
          (f22 (r60-order-suite r48))
          ;; Wave 3 AMEV + runtime admission parity (pure Alien + C driver).
-         (f23 (wave3-suite (cat root "/wave3")))
+         (f23 (wave3-suite (cat root "/wave3") assets))
          ;; Wave 3 direct ARM64 AOT (lib/exp/touch/aot_arm64.aln) milestone 1:
          ;; byte-exact Mach-O + ELF64 relocatable object writers, structural §B.5
          ;; assertions, metadata validation, and double-write determinism.
