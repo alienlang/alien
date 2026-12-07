@@ -386,11 +386,37 @@
        (and (p/finite? (h/pgmhmmposterior-log-likelihood q))
             (f64= (compare (h/pgmhmmposterior-gamma q) (fv 1.0 0.0) 0 0.0) 0.0))))))
 
+;; Normalized per-state M-step weights must not underflow gamma * x to 0 on small responsibilities.
+(def- tiny-gamma-mstep-regression ((lim l/PgmLimits)) -> bool
+  (let* ((pi (fv 0.5 0.5)) (tr (fv 0.9 0.1 0.1 0.9))
+         (h1 (must (h/pgm-hmm-gaussian 1 pi tr (fv 0.0 35.0e-100) (fv 1.0e-200 1.0e-200) nil lim)))
+         (h2 (must (h/pgm-hmm-gaussian 1 pi tr (fv 0.0 38.2) (fv 1.0 1.0) nil lim)))
+         (h3 (must (h/pgm-hmm-gaussian 2 pi tr (fv 0.0 0.0 35.0e-100 0.0)
+                     (fv 1.0e-200 0.0 0.0 1.0e-200 1.0e-200 0.0 0.0 1.0e-200) t lim)))
+         (ok1 (match (h/pgm-hmm-fit-gaussian h1 (vec (fv 1.0e-100 1.0e-100 1.0e-100)) 1 1.0e-200 lim)
+                ((r/Err _) nil)
+                ((r/Ok fit)
+                 (let ((mu (at (must (h/pgm-hmm-parameters (h/pgmhmmfit-model fit) lim)) 4)))
+                   (f64< (ab (f64- (f64-vec-ref mu 1) 1.0e-100)) 1.0e-112)))))
+         (ok2 (match (h/pgm-hmm-fit-gaussian h2 (vec (fv 1.0e-10 1.0e-10 1.0e-10)) 1 1.0e-6 lim)
+                ((r/Err _) nil)
+                ((r/Ok fit)
+                 (let ((mu (at (must (h/pgm-hmm-parameters (h/pgmhmmfit-model fit) lim)) 4)))
+                   (f64< (ab (f64- (f64-vec-ref mu 1) 1.0e-10)) 1.0e-22)))))
+         (ok3 (match (h/pgm-hmm-fit-gaussian h3
+                       (vec (fv 1.0e-100 2.0e-100 1.0e-100 2.0e-100 1.0e-100 2.0e-100)) 1 1.0e-200 lim)
+                ((r/Err _) nil)
+                ((r/Ok fit)
+                 (let ((mu (at (must (h/pgm-hmm-parameters (h/pgmhmmfit-model fit) lim)) 4)))
+                   (and (f64< (ab (f64- (f64-vec-ref mu 2) 1.0e-100)) 1.0e-112)
+                        (f64< (ab (f64- (f64-vec-ref mu 3) 2.0e-100)) 1.0e-112)))))))
+    (and ok1 ok2 ok3)))
+
 ;; Exposes independent review checks so failures can be reproduced on the pre-fix implementation.
 (def numerical-review () -> (list bool)
   (let ((lim (l/pgm-default-limits)))
     (list (ve-ordering-regression) (asymmetric-floor-regression lim) (unresolved-floor-regression lim)
-          (late-floor-regression lim) (tiny-density-regression lim))))
+          (late-floor-regression lim) (tiny-density-regression lim) (tiny-gamma-mstep-regression lim))))
 
 ;; Runs all oracles and prints a digest of actual floating-point intermediates for architecture parity.
 (def main () -> str
@@ -407,7 +433,7 @@
                  (review (numerical-review))
                  (info (cat (str errors) " FD=" (str fd) " GRAD=" (str grad) " LOOPY_GAP=" (str gap)
                           " SHA256=" (hash/sha256-hex data) " REVIEW=" (str review))))
-            (cat (if (and (small? errors) (f64< fd 1e-10) (f64< grad 1e-10) (equal review (list t t t t t)))
+            (cat (if (and (small? errors) (f64< fd 1e-10) (f64< grad 1e-10) (equal review (list t t t t t t)))
                 "ALL_TESTS_PASSED " "PGM_ORACLE_FAILED ") info)))))))
 
 ;; Makes a numerical tolerance failure visible to the runner.
