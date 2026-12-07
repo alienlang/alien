@@ -11,7 +11,7 @@
           "propext"
         ],
         "file": "alien_actor_sandbox_proofs.lean",
-        "lean_check_ms": 7718,
+        "lean_check_ms": 9863,
         "loc": 2425,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -24,7 +24,7 @@
           "propext"
         ],
         "file": "alien_compiler_proofs.lean",
-        "lean_check_ms": 3071,
+        "lean_check_ms": 4072,
         "loc": 2111,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -37,7 +37,7 @@
           "propext"
         ],
         "file": "alien_gc_hamt_proofs.lean",
-        "lean_check_ms": 5963,
+        "lean_check_ms": 7508,
         "loc": 3925,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -50,7 +50,7 @@
           "propext"
         ],
         "file": "alien_macro_proofs.lean",
-        "lean_check_ms": 18195,
+        "lean_check_ms": 22350,
         "loc": 8237,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -63,7 +63,7 @@
           "propext"
         ],
         "file": "alien_opt_rules.lean",
-        "lean_check_ms": 2623,
+        "lean_check_ms": 3540,
         "loc": 2452,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -76,7 +76,7 @@
           "propext"
         ],
         "file": "alien_security_invariants.lean",
-        "lean_check_ms": 13089,
+        "lean_check_ms": 16785,
         "loc": 5303,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -97,10 +97,10 @@
       "core_theorems_total": 7,
       "extracted_lean_code_loc": 1908,
       "extracted_lean_loc": 1992,
-      "extraction_ms": 3.59,
-      "lean_extract_check_ms": 8822,
-      "lean_proofs_check_ms": 999,
-      "lean_total_check_ms": 9821,
+      "extraction_ms": 4.87,
+      "lean_extract_check_ms": 11523,
+      "lean_proofs_check_ms": 1113,
+      "lean_total_check_ms": 12636,
       "mechanical_extraction": true,
       "proofs_lean_code_loc": 77,
       "proofs_lean_loc": 103,
@@ -126,7 +126,7 @@
       ],
       "core_theorems_proved": 7,
       "core_theorems_total": 7,
-      "lean_total_check_ms": 1045,
+      "lean_total_check_ms": 1283,
       "mechanical_extraction": false,
       "model_and_proofs_code_loc": 423,
       "model_and_proofs_lean_loc": 514,
@@ -193,7 +193,7 @@
       "[PASS] t18a-patterns-lean4 -- exit=0 sorry=0 sorryAx=0 warnings=0 defuns=14 positive_theorems=30 kernel_refuted=8 extract_rejected=23",
       "[PASS] t18b-eff-traits-dyn-lean4 -- exit=0 sorry=0 warnings=0 defuns=12 rejected=25 roots_ok=t mod_ok=t kernel_refuted=1/1",
       "[PASS] callgraph-cycles -- diamond, mutual and self recursion in both declaration orders; fuel closure stays in its partition",
-      "SELF-TEST ALL PASSED in 69683.1 ms"
+      "SELF-TEST ALL PASSED in 79652.4 ms"
     ]
   },
   "static_verification_surface": {
