@@ -1734,8 +1734,14 @@ def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: XaiAmirSt, fn_na
                 num,
                 al_at(st, 13)
             )
+            nstc = xav_amir_st_cfi(
+                nst,
+                ((al_at(st, 14) & (17347372908544 ^ -1)) | 205589569),
+                ((al_at(st, 15) & 4294967295) & (264703943 ^ -1)),
+                al_at(st, 16)
+            )
             if al_equal(derr, ""):
-                return (True, nst, catch_edges, None)
+                return (True, nstc, catch_edges, None)
             else:
                 return (None, st, catch_edges, (fn_name + "@" + str(idx) + ": " + derr))
     elif (al_truthy(xav_flag_pm(al_at(st, 2), 2048)) and
@@ -1786,6 +1792,7 @@ def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: XaiAmirSt, fn_na
             return xav_amir_exec_blk(al_wrap((idx + 1)), end, imap, st, fn_name, meta_ngc, is_jtbl, jinfo, next_tail_k, l2b, rt_tbls, code_lbls, catch_edges, ins, cur_vk, cur_aux, cur_nfx, lrip, need_ubnd, jspan_map)
         else:
             is_last = al_bool(al_num_eq(idx, al_wrap((end - 1))))
+            pins = (prev_ins if (lrip is None) else xav_amir_lrip_prev(ins, prev_ins, lrip))
             jberr = (
                 xav_amir_jtbl_bounds_err(ins, st, xav_i1(jinfo), xav_i2(jinfo), fn_name, idx)
                 if (pairp(jinfo) and al_num_eq(idx, head(jinfo)))
@@ -1794,12 +1801,17 @@ def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: XaiAmirSt, fn_na
             if (not al_equal(jberr, "")):
                 return (None, st, catch_edges, jberr)
             else:
-                ok, nst0, err = xav_amir_step_inst(ins, (prev_ins if (lrip is None) else xav_amir_lrip_prev(ins, prev_ins, lrip)), prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, (is_jtbl if al_truthy(is_last) else None), l2b, rt_tbls, code_lbls)
-                if (ok is None):
-                    return (None, st, catch_edges, err)
+                ok, nst0, err = xav_amir_step_inst(ins, pins, prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, (is_jtbl if al_truthy(is_last) else None), l2b, rt_tbls, code_lbls)
+                if ((ok is None) or
+                    (not al_equal(xav_amir_cfi_sink_err(ins, st, (is_jtbl if al_truthy(is_last) else None)), ""))):
+                    return (None, st, catch_edges, (
+                        err
+                        if (ok is None)
+                        else (fn_name + "@" + str(idx) + ": " + xav_amir_cfi_sink_err(ins, st, (is_jtbl if al_truthy(is_last) else None)))
+                    ))
                 else:
                     nst1 = (nst0 if al_num_eq(al_len(al_at(nst0, 10)), 0) else xav_amir_llbl_raw_st(nst0))
-                    nst = (
+                    nstu = (
                         nst1
                         if (not al_truthy(need_ubnd))
                         else (
@@ -1829,6 +1841,7 @@ def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: XaiAmirSt, fn_na
                                 )(*(xav_ubnd_step_inst(ins, u0, m0)))
                         )(al_at(nst1, 11), al_at(nst1, 12))
                     )
+                    nst = xav_amir_cfi_step(ins, pins, st, nstu, l2b, code_lbls)
                     tok, ce1, terr = (
     (True, catch_edges, "")
     if al_num_eq(al_len(al_at(st, 10)), 0)
@@ -1842,21 +1855,24 @@ def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: XaiAmirSt, fn_na
                                 cons(
                                     l2b.get(xav_lbl_key(xav_i2(ins))),
                                     xav_amir_handler_st(
-                                        xav_amir_mk_st(
-                                            al_at(nst, 0),
-                                            al_at(nst, 1),
-                                            al_at(nst, 2),
-                                            al_at(nst, 3),
-                                            al_at(nst, 4),
-                                            al_at(nst, 5),
-                                            xav_rslots_drop_fx(al_at(nst, 6)),
-                                            al_at(nst, 7),
-                                            al_at(nst, 8),
-                                            al_at(nst, 9),
-                                            al_at(nst, 10),
-                                            al_at(nst, 11),
-                                            al_at(nst, 12),
-                                            al_at(nst, 13)
+                                        xav_amir_st_cfi_of(
+                                            xav_amir_mk_st(
+                                                al_at(nst, 0),
+                                                al_at(nst, 1),
+                                                al_at(nst, 2),
+                                                al_at(nst, 3),
+                                                al_at(nst, 4),
+                                                al_at(nst, 5),
+                                                xav_rslots_drop_fx(al_at(nst, 6)),
+                                                al_at(nst, 7),
+                                                al_at(nst, 8),
+                                                al_at(nst, 9),
+                                                al_at(nst, 10),
+                                                al_at(nst, 11),
+                                                al_at(nst, 12),
+                                                al_at(nst, 13)
+                                            ),
+                                            nst
                                         ),
                                         al_at(st, 0),
                                         (None if al_num_eq(al_len(al_at(st, 10)), 0) else al_map_get_or(al_at(st, 10), 35, None))
@@ -1887,8 +1903,10 @@ def xav_amir_jtbl_lrip_p(lrip: list[Any], r: int) -> bool:
     )
 
 # Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
-# still holds a same-block `lea-rip` of a jump table must index inside that table's span, and a rt_tail_guard
-# transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err). "" or why.
+# still holds a same-block `lea-rip` of a jump table must index inside that table's span, a rt_tail_guard
+# transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a transfer into
+# a closure body passes it a guarded closure environment in r10 (xav-amir-cfi-env-err), and a decremented fuel store
+# has the exact fuel tick shape (xav-amir-fuel-tick-err; a forged value is refused by xav-amir-cfi-sink-err). "" or why.
 # local
 def xav_amir_pre_step_err(ins: list[Any], op: int, st: XaiAmirSt, imap: XaiInstVec, lrip: list[Any], jspan_map: XaiStrIntMap, rt_tbls: list[Any], fn_name: str, idx: int) -> str:
     if (al_num_eq(op, 44) and (not (lrip is None))):
@@ -1908,8 +1926,23 @@ def xav_amir_pre_step_err(ins: list[Any], op: int, st: XaiAmirSt, imap: XaiInstV
         return (fn_name + "@" + str(idx) + ": unscaled SIB load from a jump table")
     elif ((al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) and
         al_equal(xav_i1(ins), "rt_tail_guard") and
-        (not al_num_eq(xav_cd_dead(al_at(st, 13)), 0))):
+        (not al_num_eq(xav_cd_dead(al_at(st, 13)), 0)) and
+        (not al_equal(xav_amir_tg_clob_err(st, imap, rt_tbls, fn_name, idx), ""))):
         return xav_amir_tg_clob_err(st, imap, rt_tbls, fn_name, idx)
+    elif ((al_num_eq(op, 5) or
+            al_num_eq(op, 6) or
+            al_num_eq(op, 7) or
+            al_num_eq(op, 8) or
+            al_num_eq(op, 9) or
+            al_num_eq(op, 59) or
+            al_num_eq(op, 60)) and
+        (not al_equal(xav_amir_cfi_env_err(ins, st, imap, rt_tbls, idx), ""))):
+        return (fn_name + "@" + str(idx) + ": " + xav_amir_cfi_env_err(ins, st, imap, rt_tbls, idx))
+    elif (al_num_eq(op, 71) and
+        al_equal(xav_i1(ins), 328) and
+        al_truthy(xav_cfi_has_p(al_at(st, 15), 48, xav_i2(ins))) and
+        (not al_equal(xav_amir_fuel_tick_err(ins, imap, idx), ""))):
+        return (fn_name + "@" + str(idx) + ": " + xav_amir_fuel_tick_err(ins, imap, idx))
     else:
         return ""
 
@@ -2122,24 +2155,27 @@ def xav_amir_make_edges_fx(succs: XaiIntList, st: XaiAmirSt, fall_blk: int, fx_b
                                                                                         lambda rtag:
                                                                                             (
                                                                                                 lambda nrs:
-                                                                                                    xav_amir_mk_st(
-                                                                                                        al_at(st, 0),
-                                                                                                        al_at(st, 1),
-                                                                                                        nfl,
-                                                                                                        al_at(st, 3),
-                                                                                                        al_at(st, 4),
-                                                                                                        nvk,
-                                                                                                        nrs,
-                                                                                                        al_at(st, 7),
-                                                                                                        naux,
-                                                                                                        nnfx,
-                                                                                                        al_at(st, 10),
-                                                                                                        al_at(st, 11),
-                                                                                                        al_at(st, 12),
-                                                                                                        (
-                                                                                                            lambda cd:
-                                                                                                                ((cd & (262 ^ -1)) if (al_truthy(do_mv) and (not al_num_eq((cd & 262), 0))) else cd)
-                                                                                                        )(al_at(st, 13))
+                                                                                                    xav_amir_st_cfi_of(
+                                                                                                        xav_amir_mk_st(
+                                                                                                            al_at(st, 0),
+                                                                                                            al_at(st, 1),
+                                                                                                            nfl,
+                                                                                                            al_at(st, 3),
+                                                                                                            al_at(st, 4),
+                                                                                                            nvk,
+                                                                                                            nrs,
+                                                                                                            al_at(st, 7),
+                                                                                                            naux,
+                                                                                                            nnfx,
+                                                                                                            al_at(st, 10),
+                                                                                                            al_at(st, 11),
+                                                                                                            al_at(st, 12),
+                                                                                                            (
+                                                                                                                lambda cd:
+                                                                                                                    ((cd & (262 ^ -1)) if (al_truthy(do_mv) and (not al_num_eq((cd & 262), 0))) else cd)
+                                                                                                            )(al_at(st, 13))
+                                                                                                        ),
+                                                                                                        st
                                                                                                     )
                                                                                             )((
                                                                                                     xav_rs_put(al_at(st, 6), fx_slot, sym("fx"))
@@ -2264,21 +2300,24 @@ def xav_amir_mark_facts(edges: XaiEdgeList, cb: int, facts: list[Any], acc: XaiE
         ned = (
             cons(
                 head(ed),
-                xav_amir_mk_st(
-                    al_at(st, 0),
-                    al_at(st, 1),
-                    al_at(st, 2),
-                    al_at(st, 3),
-                    al_at(st, 4),
-                    al_at(st, 5),
-                    al_at(st, 6),
-                    al_at(st, 7),
-                    al_at(st, 8),
-                    al_at(st, 9),
-                    xav_fpm_put_facts(al_at(st, 10), facts),
-                    al_at(st, 11),
-                    al_at(st, 12),
-                    al_at(st, 13)
+                xav_amir_st_cfi_of(
+                    xav_amir_mk_st(
+                        al_at(st, 0),
+                        al_at(st, 1),
+                        al_at(st, 2),
+                        al_at(st, 3),
+                        al_at(st, 4),
+                        al_at(st, 5),
+                        al_at(st, 6),
+                        al_at(st, 7),
+                        al_at(st, 8),
+                        al_at(st, 9),
+                        xav_fpm_put_facts(al_at(st, 10), facts),
+                        al_at(st, 11),
+                        al_at(st, 12),
+                        al_at(st, 13)
+                    ),
+                    st
                 )
             )
             if al_num_eq(head(ed), cb)
@@ -2356,7 +2395,18 @@ def xav_amir_blk_desc(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist:
                 ub_reg,
                 ub_lim,
                 xav_amir_fallthrough_catch_ptr_p(imap, s, e),
-                xav_amir_fallthrough_mv_marker_p(imap, s, e, l2b, nb1)
+                xav_amir_fallthrough_mv_marker_p(imap, s, e, l2b, nb1),
+                xav_amir_clo_guard_info(
+                    imap,
+                    s,
+                    e,
+                    l2b,
+                    nb1,
+                    (
+                        lambda pre:
+                            (head(pre) if pairp(pre) else None)
+                    )((None if al_num_eq(al_len(eq_m), 0) else eq_m.get(b)))
+                )
             ])
 
 # Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants,
@@ -2399,10 +2449,15 @@ def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiBlkVec, imap: XaiInstVec,
                 nb1 = al_wrap((b + 1))
                 fx_edges = xav_amir_make_edges_fx(succs, out_st, nb1, al_at(desc, 7), al_at(desc, 8), al_at(desc, 11), al_at(desc, 9), al_at(desc, 10), al_at(desc, 15), al_at(desc, 16), None)
                 ub_blk = al_at(desc, 12)
-                ub_edges = (
+                ub_edges0 = (
                     fx_edges
                     if (ub_blk < 0)
                     else xav_ubnd_mark_edges(fx_edges, ub_blk, al_at(desc, 13), al_at(desc, 14), None)
+                )
+                ub_edges = (
+                    ub_edges0
+                    if (al_at(desc, 17) is None)
+                    else xav_amir_mark_clo_edges(ub_edges0, al_at(desc, 17), None)
                 )
                 all_edges = (
                     (ub_edges if (cedges is None) else xav_append_fast(ub_edges, cedges))

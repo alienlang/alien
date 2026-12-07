@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1199,8 +1199,29 @@ func xavAmirMemInfo(ins any) any {
 //  13: cd            (packed call-clobber word, kept out of fp-map so P3's empty-fpm fast paths survive user calls:
 //                     bits 0..15 the call-clobbered dead GPR mask, bits 16..19 the multi-value publication word
 //                     `count | 8*bad`, bit 20 the sticky 'clob-spill marker; xav-amir-clob-dead-step)
+//  14..16: cfa, cfb, cfm (closure CFI provenance and sandbox fuel facts, Section 9d in xa_irv_mir_policy.aln): built
+//                     fail-closed here (every GPR forged and static-derived, no guard, code-word, entry or fuel proof,
+//                     every frame and TC word forged) and set exactly by xav-amir-st-cfi after each instruction.
 func xavAmirMkSt(rsp int64, nslots int64, flags int64, amask int64, r12b int64, vk int64, rslots XaiRslotsMap, soffs any, aux int64, nfx int64, fpm XaiFpMap, ubnds XaiIntIntMap, um int64, cd int64) XaiAmirSt {
-	return []any{rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nfx, fpm, ubnds, um, cd}
+	return []any{
+		rsp,
+		nslots,
+		flags,
+		amask,
+		r12b,
+		vk,
+		rslots,
+		soffs,
+		aux,
+		nfx,
+		fpm,
+		ubnds,
+		um,
+		cd,
+		4294967295,
+		0,
+		alSym("all"),
+	}
 }
 
 // Call-clobbered dead GPR mask (bits 0..15) of a packed state slot-13 word (xav-amir-mk-st).
@@ -1236,8 +1257,15 @@ func xavCdJoin(a int64, b int64) int64 {
 }
 
 // Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, `rsp`/`rbp`/`r12`/`r13` raw (`2`) and all other GPRs tagged (`1`), and empty raw/saved/fp/ubnd state.
+// CFI (Section 9d): the parameters are unforged values, rax and r11 (scratch, no parameter) forged, and r10 a guarded
+// closure (every verified transfer into a function that reads r10 passes one, xav-amir-cfi-env-err).
 func xavAmirEntrySt() XaiAmirSt {
-	return xavAmirMkSt(0, 0, 0, 4096, 0, 1515543125, 0, nil, 0, 0, map[any]any{}, map[any]any{}, 0, 0)
+	return xavAmirStCfi(
+		xavAmirMkSt(0, 0, 0, 4096, 0, 1515543125, 0, nil, 0, 0, map[any]any{}, map[any]any{}, 0, 0),
+		2049,
+		1024,
+		nil,
+	)
 }
 
 // Test whether register `r` is marked as holding a loaded heap-object header word in packed provenance mask `aux`.
@@ -1879,10 +1907,13 @@ func xavAmirSoffsEqP(a any, b any) bool {
 	}
 }
 
-// Check structural equality of two 13-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
+// Check structural equality of two 17-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
 func xavAmirStEqP(s1 XaiAmirSt, s2 XaiAmirSt) bool {
 	return (alEq(s1, s2) ||
 		((alAt(s1, 0) == alAt(s2, 0)) &&
+			(alAt(s1, 14) == alAt(s2, 14)) &&
+			(alAt(s1, 15) == alAt(s2, 15)) &&
+			alTruthy(xavCfmEqP(alAt(s1, 16), alAt(s2, 16))) &&
 			(alAt(s1, 1) == alAt(s2, 1)) &&
 			(alAt(s1, 2) == alAt(s2, 2)) &&
 			(alAt(s1, 3) == alAt(s2, 3)) &&
@@ -1944,6 +1975,7 @@ func xavAmirStMerge(old XaiAmirSt, new_2 XaiAmirSt, fnName string, blk int64) (b
 		mfpm := xavFpmMerge(fpm1, fpm2)
 		mcd := xavCdJoin(alAt(old, 13), alAt(new_2, 13))
 		mub, mum := xavUbndMerge(alAt(old, 11), alAt(old, 12), alAt(new_2, 11), alAt(new_2, 12))
+		mca, mcb, mcm := xavAmirCfiJoin(old, new_2)
 		if ((mns == ns1) &&
 			(mfl == fl1) &&
 			(mam == alAt(old, 3)) &&
@@ -1955,10 +1987,18 @@ func xavAmirStMerge(old XaiAmirSt, new_2 XaiAmirSt, fnName string, blk int64) (b
 			(mcd == alAt(old, 13)) &&
 			alEq(mrs, alAt(old, 6)) &&
 			alEq(mfpm, fpm1) &&
-			alEq(mub, alAt(old, 11))) {
+			alEq(mub, alAt(old, 11)) &&
+			(mca == alAt(old, 14)) &&
+			(mcb == alAt(old, 15)) &&
+			alEq(mcm, alAt(old, 16))) {
 			return true, old
 		} else {
-			return true, xavAmirMkSt(rsp1, mns, mfl, mam, mb1, mvk, mrs, alAt(old, 7), maux, mnfx, mfpm, mub, mum, mcd)
+			return true, xavAmirStCfi(
+				xavAmirMkSt(rsp1, mns, mfl, mam, mb1, mvk, mrs, alAt(old, 7), maux, mnfx, mfpm, mub, mum, mcd),
+				mca,
+				mcb,
+				mcm,
+			)
 		}
 	}
 }
@@ -2696,7 +2736,9 @@ func xavAmirTcEscapeErr(ins []any, fpm XaiFpMap) string {
 
 // True when unprivileged MIR store `ins` (through a 'tcb base, or directly with `gs:` op 71/150) may write the
 // thread-context bytes `[off, off+w)`: mv-count and mv-marker gs:[216..232) (a write there forgets the multi-value
-// proofs, xav-amir-step-inst), mv-roots gs:[232..264), the sandbox fuel gs:[328], extra-args gs:[512..8704),
+// proofs, xav-amir-step-inst), mv-roots gs:[232..264), the sandbox fuel gs:[328] only as the direct qword `mov` the
+// fuel tick makes (whose value xav-amir-cfi-sink-err requires to be the current fuel minus a positive immediate, so
+// guest code can never reset or raise its budget), extra-args gs:[512..8704),
 // extra-argc gs:[200] only as an immediate qword count in 0..1024 (every collection scans gs:[512 .. 512 + 8*count) as
 // roots, so a larger count would make it scan the catch records, the arena stack and memory past the TC block), and,
 // as the direct qword stores of exactly r12 / r13 that `call.ext` makes, the FFI heap pointer and limit gs:[70016] /
@@ -2717,7 +2759,7 @@ func xavTcWritableP(ins []any, off int64, w int64) bool {
 		}
 	}()
 	return (((off >= 216) && (end <= 264)) ||
-		((off >= 328) && (end <= 336)) ||
+		((op == 71) && (off == 328)) ||
 		((off >= 512) && (end <= 8704)) ||
 		((off == 200) && (w == 8) && numberp(imm) && (imm >= 0) && (imm <= 1024)) ||
 		((op == 71) && (off == 70016) && alEqual(nth(2, ins), 12)) ||
@@ -3156,8 +3198,8 @@ func xavFpmCallClobber(fpm XaiFpMap, mask int64, r int64) XaiFpMap {
 
 // True when GPR `r` of state `st` may be handed to a catch handler as a catch-return value: no frame or TC provenance,
 // no local code label or exact label address (fpm keys 36, 37: the handler receives it in an unmarked rax, see
-// xav-amir-handler-st), no call-clobbered dead value (fpm key 57) and a value the handler may root (tagged or any),
-// never a raw or uninitialized word.
+// xav-amir-handler-st), no call-clobbered dead value (state slot 13) and a value the handler may root (tagged or any),
+// never a raw or uninitialized word (a forged word stays forged in the handler, xav-amir-handler-dlv-cfi).
 func xavAmirDeliverOkP(st XaiAmirSt, r int64) bool {
 	fpm := alAt(st, 10)
 	k := xavVkGet(alAt(st, 5), r)
@@ -3621,7 +3663,7 @@ func xavAmirLlblEscapeErr(ins []any, prevIns any, fpm XaiFpMap, l2b XaiStrIntMap
 // Exact-label-address escape check: "", or why `ins` copies an exact label address (fpm key 37) where the verifier
 // would lose its mark although it tracks the destination: an XMM register, a frame slot (push, or a store whose base
 // is rbp, rsp or a frame copy, `be` non-nil) or a thread-context word (a direct `gs:` store, or a store through a TC
-// pointer, `tcbp` non-nil: the fuel and multi-value words take any value and reload unmarked from the code-free
+// pointer, `tcbp` non-nil: the multi-value words take any value and reload unmarked from the code-free
 // allowlist), from which a reload or round trip could take arithmetic unmarked (MED-1: `entry + offset`), or a global
 // (mov-ripr, whose only target, a profiling counter, mov-rrip reloads raw and unmarked). A store to other memory is
 // allowed (a closure's code pointer) and reloads untracked, like every word read through an untracked pointer
@@ -3677,21 +3719,26 @@ func xavAmirHandlerSt(s XaiAmirSt, rspH int64, rest []any) XaiAmirSt {
 	}()
 	scd := alAt(s, 13)
 	hcd := xavCdPack((326 | (xavCdDead(scd) & ((3585 ^ 65535) & 65535))), 0, scd)
-	return xavAmirMkSt(
-		rspH,
-		alAt(s, 1),
-		xavFlagSet(xavFlagSet(xavFlagClr(alAt(s, 2), 14848), 16384), 448),
-		4096,
+	return xavAmirStCfi(
+		xavAmirMkSt(
+			rspH,
+			alAt(s, 1),
+			xavFlagSet(xavFlagSet(xavFlagClr(alAt(s, 2), 14848), 16384), 448),
+			4096,
+			0,
+			xavVkSet(xavVkClobberMaskLoop(alAt(s, 5), 53198, 0), 0, 1),
+			alAt(s, 6),
+			alAt(s, 7),
+			xavAmirPackAux(0, 0, 0),
+			(alAt(s, 9) & 4096),
+			f3,
+			map[any]any{},
+			0,
+			hcd,
+		),
+		4294901758,
 		0,
-		xavVkSet(xavVkClobberMaskLoop(alAt(s, 5), 53198, 0), 0, 1),
-		alAt(s, 6),
-		alAt(s, 7),
-		xavAmirPackAux(0, 0, 0),
-		(alAt(s, 9) & 4096),
-		f3,
-		map[any]any{},
-		0,
-		hcd,
+		alAt(s, 16),
 	)
 }
 
@@ -3728,21 +3775,24 @@ func xavAmirThrowEdge(ins []any, st XaiAmirSt, nst XaiAmirSt, tailP bool, l2b Xa
 				if alTruthy(tailP) {
 					return nst
 				} else if (alTruthy(trap) || (op == 9) || (op == 59)) {
-					return xavAmirMkSt(
-						alAt(nst, 0),
-						alAt(nst, 1),
-						alAt(nst, 2),
-						alAt(nst, 3),
-						alAt(nst, 4),
-						alAt(nst, 5),
-						alAt(nst, 6),
-						alAt(nst, 7),
-						alAt(nst, 8),
-						alAt(nst, 9),
-						xavFpmCallClobber(fpmSt, 4039, 0),
-						alAt(nst, 11),
-						alAt(nst, 12),
-						alAt(nst, 13),
+					return xavAmirStCfiOf(
+						xavAmirMkSt(
+							alAt(nst, 0),
+							alAt(nst, 1),
+							alAt(nst, 2),
+							alAt(nst, 3),
+							alAt(nst, 4),
+							alAt(nst, 5),
+							alAt(nst, 6),
+							alAt(nst, 7),
+							alAt(nst, 8),
+							alAt(nst, 9),
+							xavFpmCallClobber(fpmSt, 4039, 0),
+							alAt(nst, 11),
+							alAt(nst, 12),
+							alAt(nst, 13),
+						),
+						nst,
 					)
 				} else {
 					return nil
@@ -3762,9 +3812,47 @@ func xavAmirThrowEdge(ins []any, st XaiAmirSt, nst XaiAmirSt, tailP bool, l2b Xa
 				(alTail(top) > alWrap((-8 * alWrap((sNhi + 2)))))) {
 				return nil, edges, alCat(fnName, "@", alStr(idx), ": unwind to saved rsp=", alStr(alTail(top)), " above active GC root slots (nhi=", alStr(sNhi), ")")
 			} else {
-				return true, alCons(alCons(alGet(l2b, xavLblKey(alHead(top))), xavAmirHandlerSt(s, alTail(top), alTail(cs))), edges), ""
+				return true, alCons(alCons(alGet(l2b, xavLblKey(alHead(top))), xavAmirHandlerDlvCfi(
+					xavAmirHandlerSt(s, alTail(top), alTail(cs)),
+					func() any { if alTruthy(tailP) { return nst }; return st }(),
+					tailP,
+					((!alTruthy(tailP)) && alEqual(tgt, "rt_unwind_return")),
+				)), edges), ""
 			}
 		}
+	}
+}
+
+// Handler entry state `hst` (xav-amir-handler-st) for a delivery from throw state `s` of this function (the state
+// before the transfer: a `call rt_unwind_return` step already clobbers rdi's marks): rax takes the F/S marks of the
+// delivered rdi (an rt_unwind_return transfer `uw-p`, or the inline catch-ret tail `tail-p`, which
+// also delivers rdx, rcx and r8 with their own marks), so a forged word never comes back as a clean value.
+func xavAmirHandlerDlvCfi(hst XaiAmirSt, s XaiAmirSt, tailP bool, uwP bool) XaiAmirSt {
+	if (!(alTruthy(tailP) || alTruthy(uwP))) {
+		return hst
+	} else {
+		as := alAt(s, 14)
+		a1 := xavCfaPut(alAt(hst, 14), 0, xavCfiHasP(as, 0, 7), xavCfiHasP(as, 16, 7), nil)
+		a2 := func() any {
+			if alTruthy(tailP) {
+				return xavCfaPut(
+					xavCfaPut(
+						xavCfaPut(a1, 2, xavCfiHasP(as, 0, 2), xavCfiHasP(as, 16, 2), nil),
+						1,
+						xavCfiHasP(as, 0, 1),
+						xavCfiHasP(as, 16, 1),
+						nil,
+					),
+					8,
+					xavCfiHasP(as, 0, 8),
+					xavCfiHasP(as, 16, 8),
+					nil,
+				)
+			} else {
+				return a1
+			}
+		}()
+		return xavAmirStCfi(hst, a2, alAt(hst, 15), alAt(hst, 16))
 	}
 }
 
