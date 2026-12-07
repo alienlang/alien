@@ -1016,9 +1016,9 @@ remove_pid(Xs, P, Acc) ->
         end
     end.
 
-%% A worker finished stream sid cleanly (its response is already queued on the writer): release the
-%% handler slot and pool the worker, or stop it past the pool bound, when the stream was reset, or when
-%% the job carried a large body (reuse nil).
+%% A worker finished stream sid cleanly (response queueing follows on the writer): release the handler
+%% bit (bit 1 remains held until writer completion) and pool the worker, or stop it past the pool bound,
+%% when the stream was reset, or when the job carried a large body (reuse nil).
 % !caps: !actors
 % -spec srv_worker_done(h2srvstate(), integer(), pid(), boolean()) -> h2srvstate().
 srv_worker_done(Ss, Sid, W, Reuse) ->
