@@ -54,9 +54,9 @@
   (def f64-vec-copy ((v f64-vec)) -> !f64-vec
     (f64-vec-scale v 1.0))
 
-  ;; Absolute value preserving NaN.
-  (def- absf ((x f64)) -> f64
-    (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Absolute value preserving NaN, without a data-dependent branch (maxsd): bit for bit the value of
+  ;; x * sign(x), -0.0 included, so the filter bound is unchanged.
+  (defmacro absf (x) `(let* ((v# ,x) (n# (f64- 0.0 v#))) (if (f64> n# v#) n# v#)))
 
   ;; Number of vertices of a ring, ignoring a repeated closing vertex.
   (def- ring-n ((r f64-vec)) -> i64
@@ -75,7 +75,7 @@
            (r (f64* (f64- ay cy) (f64- bx cx)))
            (det (f64- l r))
            (b (f64+ (f64* 3.3306690738754716e-16
-                          (f64+ (f64* l (f64 (if (f64< l 0.0) -1 1))) (f64* r (f64 (if (f64< r 0.0) -1 1)))))
+                          (f64+ (absf l) (absf r)))
                     1.0e-300)))
       (cond ((f64> det b) 1) ((f64< det (f64- 0.0 b)) -1) (t 2))))
 
@@ -83,18 +83,6 @@
   (def- orient ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> i64
     (let ((s (orient-fast ax ay bx by cx cy)))
       (if (fx= s 2) (gp/orient2d-exact ax ay bx by cx cy) s)))
-
-  ;; Exact expansion orientation of points a, b, p of c; the cold path reloads the coordinates so the hot caller
-  ;; never has to box the values it loaded.
-  (def- orient-exact-ids ((c f64-vec) (a i64) (b i64) (p i64)) -> i64
-    (gp/orient2d-exact (f64-vec-ref c (fx* 2 a)) (f64-vec-ref c (fx+ (fx* 2 a) 1)) (f64-vec-ref c (fx* 2 b))
-                       (f64-vec-ref c (fx+ (fx* 2 b) 1)) (f64-vec-ref c (fx* 2 p)) (f64-vec-ref c (fx+ (fx* 2 p) 1))))
-
-  ;; Exact orientation sign of points a, b, p of interleaved coordinates c.
-  (def- orient-ids ((c f64-vec) (a i64) (b i64) (p i64)) -> i64
-    (let ((s (orient-fast (f64-vec-ref c (fx* 2 a)) (f64-vec-ref c (fx+ (fx* 2 a) 1)) (f64-vec-ref c (fx* 2 b))
-                          (f64-vec-ref c (fx+ (fx* 2 b) 1)) (f64-vec-ref c (fx* 2 p)) (f64-vec-ref c (fx+ (fx* 2 p) 1)))))
-      (if (fx= s 2) (orient-exact-ids c a b p) s)))
 
   ;; Exact orientation of ring edge (i, j) against the point (px, py), reloading the edge (cold path).
   (def- orient-exact-edge ((r f64-vec) (i i64) (j i64) (px f64) (py f64)) -> i64
@@ -305,10 +293,6 @@
              (xy-trips (f64-vec-set (f64-vec-set (f64-vec-set out q x) (fx+ q 1) y) (fx+ q 2) (f64 i)) c (fx+ i 1) n (fx+ k 1))))
           (t (xy-trips out c (fx+ i 1) n k))))
 
-  ;; Copies the first k lanes of v into a fresh vector.
-  (def- prefix-i32 ((out !i32-vec) (v i32-vec) (i i64) (k i64)) -> !i32-vec
-    (if (fx>= i k) out (prefix-i32 (put out i (at v i)) v (fx+ i 1) k)))
-
   ;; Ids of the finite points of interleaved coordinates c, sorted lexicographically by (x, y, id). More than
   ;; geo-max-points finite points yield an empty vector (refused before allocation).
   (def sort-points-xy ((c f64-vec)) -> i32-vec
@@ -322,39 +306,52 @@
   ;; Convex hull (Andrew's monotone chain)
   ;; ---------------------------------------------------------------------------
 
-  ;; True unless a -> b -> p makes a strict left turn (point ids of c).
-  (def- not-left? ((c f64-vec) (a i64) (b i64) (p i64)) -> bool
-    (fx<= (orient-ids c a b p) 0))
+  ;; Exact orientation of rows a, b, p of the sorted (x, y, id) triples: the chain reads coordinates in sweep order,
+  ;; so it walks memory sequentially instead of gathering every point from c.
+  (def- orient-rows ((tr f64-vec) (a i64) (b i64) (p i64)) -> i64
+    (let* ((ia (fx* 3 a)) (ib (fx* 3 b)) (ip (fx* 3 p))
+           (s (orient-fast (f64-vec-ref tr ia) (f64-vec-ref tr (fx+ ia 1)) (f64-vec-ref tr ib) (f64-vec-ref tr (fx+ ib 1))
+                           (f64-vec-ref tr ip) (f64-vec-ref tr (fx+ ip 1)))))
+      (if (fx= s 2) (orient-exact-rows tr ia ib ip) s)))
 
-  ;; Monotone chain over sorted ids from position i in direction step: pops chain vertices (never below lim) that
-  ;; fail to turn left toward the next point, then pushes it. The final chain length lands in the last lane of h.
-  (def- hull-chain ((h !i32-vec) (k i64) (lim i64) (c f64-vec) (ids i32-vec) (i i64) (step i64) (stop i64))
-      -> !i32-vec
-    (if (fx= i stop)
-      (let ((slot (fx- (len h) 1))) (put h slot k))
-      (let ((p (at ids i)))
-        (if (and (fx> k lim) (not-left? c (at h (fx- k 2)) (at h (fx- k 1)) p))
-          (hull-chain h (fx- k 1) lim c ids i step stop)
-          (hull-chain (put h k p) (fx+ k 1) lim c ids (fx+ i step) step stop)))))
+  ;; Exact expansion orientation of triple lanes ia, ib, ip (cold path, reloading the coordinates).
+  (def- orient-exact-rows ((tr f64-vec) (ia i64) (ib i64) (ip i64)) -> i64
+    (gp/orient2d-exact (f64-vec-ref tr ia) (f64-vec-ref tr (fx+ ia 1)) (f64-vec-ref tr ib) (f64-vec-ref tr (fx+ ib 1))
+                       (f64-vec-ref tr ip) (f64-vec-ref tr (fx+ ip 1))))
+
+  ;; Monotone chain over sorted triple rows from position i in direction step: pops chain rows (never below lim) that
+  ;; fail to turn strictly left toward the next point, then pushes it. The final chain length lands in the last lane.
+  (def- hull-chain ((h !i32-vec) (k i64) (lim i64) (tr f64-vec) (i i64) (step i64) (stop i64)) -> !i32-vec
+    (cond
+      ((fx= i stop) (let ((slot (fx- (len h) 1))) (put h slot k)))
+      ((and (fx> k lim) (fx<= (orient-rows tr (at h (fx- k 2)) (at h (fx- k 1)) i) 0))
+       (hull-chain h (fx- k 1) lim tr i step stop))
+      (t (hull-chain (put h k i) (fx+ k 1) lim tr (fx+ i step) step stop))))
+
+  ;; Point ids of the first k chain rows.
+  (def- row-ids ((out !i32-vec) (h i32-vec) (tr f64-vec) (i i64) (k i64)) -> !i32-vec
+    (if (fx>= i k) out (row-ids (put out i (f64->int (f64-vec-ref tr (fx+ (fx* 3 (at h i)) 2)))) h tr (fx+ i 1) k)))
+
+  ;; Rows a and b of the sorted triples hold the same point.
+  (def- same-row? ((tr f64-vec) (a i64) (b i64)) -> bool
+    (and (f64= (f64-vec-ref tr (fx* 3 a)) (f64-vec-ref tr (fx* 3 b))) (f64= (f64-vec-ref tr (fx+ (fx* 3 a) 1)) (f64-vec-ref tr (fx+ (fx* 3 b) 1)))))
 
   ;; Indices of the strict convex hull of the finite points of c, counter-clockwise from the lowest (x, y) point.
   ;; Collinear and duplicate points are dropped; a single distinct point yields one index, none yields an empty vector,
   ;; and so do more than geo-max-points finite points.
   (def convex-hull ((c f64-vec)) -> i32-vec
-    (let* ((ids (sort-points-xy c)) (m (len ids)))
-      (if (fx< m 3)
-        (if (and (fx= m 2) (f64= (f64-vec-ref c (fx* 2 (at ids 0))) (f64-vec-ref c (fx* 2 (at ids 1))))
-                 (f64= (f64-vec-ref c (fx+ (fx* 2 (at ids 0)) 1)) (f64-vec-ref c (fx+ (fx* 2 (at ids 1)) 1))))
-          (prefix-i32 (i32-vec-make 1 0) ids 0 1)
-          ids)
-        (let* (((h1 !i32-vec) (hull-chain (i32-vec-make (fx+ (fx* 2 m) 2) 0) 0 1 c ids 0 1 m))
-               (k1 (at h1 (fx- (len h1) 1)))
-               (h2 (hull-chain h1 k1 k1 c ids (fx- m 2) -1 -1))
-               (cnt (fx- (at h2 (fx- (len h2) 1)) 1)))
-          (if (and (fx= cnt 2) (f64= (f64-vec-ref c (fx* 2 (at h2 0))) (f64-vec-ref c (fx* 2 (at h2 1))))
-                   (f64= (f64-vec-ref c (fx+ (fx* 2 (at h2 0)) 1)) (f64-vec-ref c (fx+ (fx* 2 (at h2 1)) 1))))
-            (prefix-i32 (i32-vec-make 1 0) h2 0 1)
-            (prefix-i32 (i32-vec-make cnt 0) h2 0 cnt))))))
+    (let* ((n (fxshr (len c) 1)) (m (count-finite c 0 n 0)))
+      (if (fx> m (geo-max-points))
+        (i32-vec-make 0 0)
+        (let ((tr (sort-triples (xy-trips (f64-vec-zeros (fx* 3 m)) c 0 n 0) m)))
+          (if (fx< m 3)
+            (let ((k (if (and (fx= m 2) (same-row? tr 0 1)) 1 m))) (trip-ids (i32-vec-make k 0) tr 0 k))
+            (let* (((h1 !i32-vec) (hull-chain (i32-vec-make (fx+ (fx* 2 m) 2) 0) 0 1 tr 0 1 m))
+                   (k1 (at h1 (fx- (len h1) 1)))
+                   (h2 (hull-chain h1 k1 k1 tr (fx- m 2) -1 -1))
+                   (cnt (fx- (at h2 (fx- (len h2) 1)) 1))
+                   (k (if (and (fx= cnt 2) (same-row? tr (at h2 0) (at h2 1))) 1 cnt)))
+              (row-ids (i32-vec-make k 0) h2 tr 0 k)))))))
 
   ;; Gathers the coordinates of the given point ids into a fresh interleaved vector.
   (def- gather-xy ((out !f64-vec) (c f64-vec) (ids i32-vec) (i i64) (n i64)) -> !f64-vec
@@ -651,7 +648,7 @@
   (def- max-abs-list ((xs (list f64)) (m f64)) -> f64
     (if (null xs)
       m
-      (let ((a (f64* (car xs) (f64 (if (f64< (car xs) 0.0) -1 1))))) (max-abs-list (cdr xs) (if (f64> a m) a m)))))
+      (let ((a (absf (car xs)))) (max-abs-list (cdr xs) (if (f64> a m) a m)))))
 
   ;; Largest magnitude of eight values.
   (def- max-abs8 ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64)) -> f64
