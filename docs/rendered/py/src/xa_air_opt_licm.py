@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1726,6 +1726,680 @@ def xa_air_opt_licm_merge_subst_loop(ks, subst, m):
     else:
         return xa_air_opt_licm_merge_subst_loop(tail(ks), subst, map_put(m, head(ks), subst.get(head(ks))))
 
+# True when an operand is `(var name)`.
+def xa_air_opt_licm_sink_var_is_p(op, name):
+    return (al_eq(xa_air_v_op_tag(op), sym("var")) and al_equal(xa_air_v_op_arg1(op), name))
+
+# True when an operand is the integer immediate `(i k)`.
+def xa_air_opt_licm_sink_imm_is_p(op, k):
+    return (al_eq(xa_air_v_op_tag(op), sym("imm-i")) and al_equal(xa_air_v_op_arg1(op), k))
+
+# Single destination `(name type ...)` of an instruction, or nil.
+def xa_air_opt_licm_sink_dst(ins):
+    ds = xa_air_inst_dsts(ins)
+    if (pairp(ds) and (tail(ds) is None)):
+        return head(ds)
+    else:
+        return None
+
+# Box triple starting at insts[j] (see the section header): returns `(R . P)`, the box and its raw pointer, or nil.
+def xa_air_opt_licm_sink_box_at(insts: list[Any], j: int, n: int):
+    a = (None if (al_wrap((j + 3)) > n) else al_vec_ref(insts, j))
+    ad = (None if (a is None) else xa_air_opt_licm_sink_dst(a))
+    aa = (None if (ad is None) else xa_air_inst_args(a))
+    if (not ((not (ad is None)) and
+        al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(a)), "l.alloc") and
+        al_equal(str(xa_air_v_dst_type(ad)), "ptr") and
+        (xa_air_inst_facts(a) is None) and
+        al_num_eq(xa_list_len(aa), 2) and
+        al_truthy(xa_air_opt_licm_sink_imm_is_p(head(aa), 16)) and
+        al_truthy(xa_air_opt_licm_sink_imm_is_p(nth(1, aa), 4312)))):
+        return None
+    else:
+        p = xa_air_v_dst_name(ad)
+        s = al_vec_ref(insts, al_wrap((j + 1)))
+        sa = xa_air_inst_args(s)
+        tg = al_vec_ref(insts, al_wrap((j + 2)))
+        td = xa_air_opt_licm_sink_dst(tg)
+        ta = xa_air_inst_args(tg)
+        if (al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(s)), "l.store") and
+            (xa_air_inst_dsts(s) is None) and
+            al_num_eq(xa_list_len(sa), 4) and
+            al_eq(xa_air_v_op_tag(head(sa)), sym("imm-type")) and
+            al_equal(str(xa_air_v_op_arg1(head(sa))), "f64") and
+            al_truthy(xa_air_opt_licm_sink_var_is_p(nth(1, sa), p)) and
+            al_truthy(xa_air_opt_licm_sink_imm_is_p(nth(2, sa), 8)) and
+            (not (td is None)) and
+            al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(tg)), "l.tag") and
+            al_equal(str(xa_air_v_dst_type(td)), "val") and
+            al_num_eq(xa_list_len(ta), 2) and
+            al_truthy(xa_air_opt_licm_sink_var_is_p(head(ta), p)) and
+            al_truthy(xa_air_opt_licm_sink_imm_is_p(nth(1, ta), 5))):
+            return cons(xa_air_v_dst_name(td), p)
+        else:
+            return None
+
+# True for an op that opens, closes or dispatches a region the sinking pass must not cross (`h.case`, catch, arena).
+def xa_air_opt_licm_sink_bad_op_p(opstr):
+    return al_or(
+        string_eq_at(opstr, 0, "h.case"),
+        lambda: al_or(string_eq_at(opstr, 0, "h.catch"), lambda: string_eq_at(opstr, 0, "h.arena"))
+    )
+
+# Adds every `ptr`-typed destination of dsts to pm (name -> defining block b).
+def xa_air_opt_licm_sink_pdefs(dsts, b: int, pm):
+    if (not pairp(dsts)):
+        return pm
+    elif al_equal(str(xa_air_v_dst_type(head(dsts))), "ptr"):
+        return xa_air_opt_licm_sink_pdefs(tail(dsts), b, map_put(pm, xa_air_v_dst_name(head(dsts)), b))
+    else:
+        return xa_air_opt_licm_sink_pdefs(tail(dsts), b, pm)
+
+# Scan of insts[i..n) of block b; st = `(cands bad pm)`: prepends `(R P b j)` for each box triple to cands, records
+# `ptr` definitions in pm, and sets bad on a region op or a `young` fact.
+def xa_air_opt_licm_sink_scan_insts(insts: list[Any], i: int, n: int, b: int, st):
+    if ((i >= n) or al_truthy(nth(1, st))):
+        return st
+    else:
+        ins = al_vec_ref(insts, i)
+        opstr = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
+        bx = (
+            xa_air_opt_licm_sink_box_at(insts, i, n)
+            if al_truthy(xa_air_opt_licm_sink_alloc_op_p(opstr))
+            else None
+        )
+        return xa_air_opt_licm_sink_scan_insts(insts, al_wrap((i + 1)), n, b, [
+            (nth(0, st) if (bx is None) else cons([head(bx), tail(bx), b, i], nth(0, st))),
+            al_or(
+                (
+                    (xa_air_opt_licm_sink_bad_op_p(opstr) if al_num_eq(al_at(opstr, 0), 104) else None)
+                    if (al_len(opstr) > 2)
+                    else None
+                ),
+                lambda: xa_air_opt_licm_tag_p(xa_air_inst_facts(ins), "young")
+            ),
+            xa_air_opt_licm_sink_pdefs(xa_air_inst_dsts(ins), b, nth(2, st))
+        ])
+
+# True for the `l.alloc` opcode, tested by length and third character before the string comparison.
+def xa_air_opt_licm_sink_alloc_op_p(opstr):
+    return (
+        al_bool(al_num_eq(al_len(opstr), 7)) and
+        (al_bool(al_num_eq(al_at(opstr, 2), 97)) and al_equal(opstr, "l.alloc"))
+    )
+
+# True when insts[i..n) hold a box triple (see xa-air-opt-licm-sink-box-at).
+def xa_air_opt_licm_sink_has_box_insts_p(insts: list[Any], i: int, n: int):
+    if (i >= n):
+        return None
+    elif (al_truthy(xa_air_opt_licm_sink_alloc_op_p(xa_air_opt_licm_opstr(xa_air_inst_op(al_vec_ref(insts, i))))) and
+        (not (xa_air_opt_licm_sink_box_at(insts, i, n) is None))):
+        return True
+    else:
+        return xa_air_opt_licm_sink_has_box_insts_p(insts, al_wrap((i + 1)), n)
+
+# True when some block of blocks[b..nb) holds a box triple: the cheap gate before the full scan.
+def xa_air_opt_licm_sink_has_box_p(blocks: list[Any], b: int, nb: int):
+    if (b >= nb):
+        return None
+    elif al_truthy((
+        lambda insts:
+            xa_air_opt_licm_sink_has_box_insts_p(insts, 0, al_len(insts))
+    )(xa_air_blk_insts(al_vec_ref(blocks, b)))):
+        return True
+    else:
+        return xa_air_opt_licm_sink_has_box_p(blocks, al_wrap((b + 1)), nb)
+
+# True when a parameter list carries a `young` fact.
+def xa_air_opt_licm_sink_young_params_p(ps):
+    if (ps is None):
+        return None
+    elif al_truthy(xa_air_opt_licm_tag_p(xa_air_v_param_facts(head(ps)), "young")):
+        return True
+    else:
+        return xa_air_opt_licm_sink_young_params_p(tail(ps))
+
+# Function-wide scan of blocks[b..nb) (see xa-air-opt-licm-sink-scan-insts); block parameters add `ptr`
+# definitions and `young` facts.
+def xa_air_opt_licm_sink_scan(blocks: list[Any], b: int, nb: int, st):
+    if ((b >= nb) or al_truthy(nth(1, st))):
+        return st
+    else:
+        blk = al_vec_ref(blocks, b)
+        ps = xa_air_blk_params(blk)
+        insts = xa_air_blk_insts(blk)
+        st1 = [nth(0, st), xa_air_opt_licm_sink_young_params_p(ps), xa_air_opt_licm_sink_pdefs(ps, b, nth(2, st))]
+        return xa_air_opt_licm_sink_scan(blocks, al_wrap((b + 1)), nb, xa_air_opt_licm_sink_scan_insts(insts, 0, al_len(insts), b, st1))
+
+# Operands naming the referents of the `len-of` facts of a fact list, prepended to acc.
+def xa_air_opt_licm_sink_fact_ops(facts, acc):
+    if (not pairp(facts)):
+        return acc
+    elif (pairp(head(facts)) and al_equal(str(head(head(facts))), "len-of") and pairp(tail(head(facts)))):
+        return xa_air_opt_licm_sink_fact_ops(tail(facts), cons([sym("var"), nth(1, head(facts))], acc))
+    else:
+        return xa_air_opt_licm_sink_fact_ops(tail(facts), acc)
+
+# Records the reads in block b of the names of `want` among operands ops (nested `blk-ref` and `sw-arm` arguments
+# included) into um (name -> list of reading blocks), and flags a `ptr` of pm read outside its defining block.
+# Returns `(um . bad)`.
+def xa_air_opt_licm_sink_ops(ops, b: int, want, pm, um, bad):
+    if (ops is None):
+        return cons(um, bad)
+    else:
+        op = head(ops)
+        if (not pairp(op)):
+            return xa_air_opt_licm_sink_ops(tail(ops), b, want, pm, um, bad)
+        elif al_eq(head(op), sym("var")):
+            v = nth(1, op)
+            return xa_air_opt_licm_sink_ops(tail(ops), b, want, pm, (map_put(um, v, cons(b, um.get(v))) if (v in want) else um), (bad if al_truthy(bad) else (al_bool((v in pm)) and al_bool((not al_equal(pm.get(v), b))))))
+        elif al_eq(head(op), sym("blk-ref")):
+            return xa_air_opt_licm_sink_ops(xa_rev_prepend(nth(2, op), tail(ops)), b, want, pm, um, bad)
+        elif al_eq(head(op), sym("sw-arm")):
+            return xa_air_opt_licm_sink_ops(cons(nth(2, op), tail(ops)), b, want, pm, um, bad)
+        else:
+            return xa_air_opt_licm_sink_ops(tail(ops), b, want, pm, um, bad)
+
+# xa-air-opt-licm-sink-ops over the operands and `len-of` facts of insts[i..n) of block b; st = `(um . bad)`.
+def xa_air_opt_licm_sink_use_insts(insts: list[Any], i: int, n: int, b: int, want, pm, st):
+    if ((i >= n) or al_truthy(tail(st))):
+        return st
+    else:
+        ins = al_vec_ref(insts, i)
+        return xa_air_opt_licm_sink_use_insts(insts, al_wrap((i + 1)), n, b, want, pm, xa_air_opt_licm_sink_ops(xa_air_opt_licm_sink_fact_ops(xa_air_inst_facts(ins), xa_air_inst_args(ins)), b, want, pm, head(st), None))
+
+# Reads of the `want` names over every block's parameter facts, instructions and terminator; st = `(um . bad)`.
+def xa_air_opt_licm_sink_uses(blocks: list[Any], b: int, nb: int, want, pm, st):
+    if ((b >= nb) or al_truthy(tail(st))):
+        return st
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        term = xa_air_blk_term(blk)
+        st1 = xa_air_opt_licm_sink_use_insts(insts, 0, al_len(insts), b, want, pm, xa_air_opt_licm_sink_ops(xa_air_opt_licm_sink_pfact_ops(xa_air_blk_params(blk), None), b, want, pm, head(st), None))
+        st2 = (
+            st1
+            if (al_truthy(tail(st1)) or (term is None))
+            else xa_air_opt_licm_sink_ops(xa_air_term_args(term), b, want, pm, head(st1), None)
+        )
+        return xa_air_opt_licm_sink_uses(blocks, al_wrap((b + 1)), nb, want, pm, st2)
+
+# Operands naming the `len-of` referents of a parameter list's facts, prepended to acc.
+def xa_air_opt_licm_sink_pfact_ops(ps, acc):
+    if (ps is None):
+        return acc
+    else:
+        return xa_air_opt_licm_sink_pfact_ops(tail(ps), xa_air_opt_licm_sink_fact_ops(xa_air_v_param_facts(head(ps)), acc))
+
+# Nearest common dominator of block d and the blocks of us (all reachable), or -1.
+def xa_air_opt_licm_sink_nca(d: int, us, idom, rn, fuel: int) -> int:
+    if ((us is None) or (d < 0)):
+        return d
+    elif (xa_air_opt_rn_get(rn, head(us)) is None):
+        return -1
+    else:
+        return xa_air_opt_licm_sink_nca(xa_air_opt_jt_isect(d, head(us), idom, rn, fuel), tail(us), idom, rn, fuel)
+
+# True when a worklist walk over successors from wl reaches block d without entering block b: some cycle through d
+# avoids b.
+def xa_air_opt_licm_sink_cyc_p(wl, d: int, b: int, seen, blocks: list[Any], blkidx):
+    if (wl is None):
+        return None
+    elif al_num_eq(head(wl), d):
+        return True
+    elif (al_num_eq(head(wl), b) or (head(wl) in seen)):
+        return xa_air_opt_licm_sink_cyc_p(tail(wl), d, b, seen, blocks, blkidx)
+    else:
+        return xa_air_opt_licm_sink_cyc_p(xa_rev_prepend(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, head(wl)), blkidx, None), tail(wl)), d, b, map_put(seen, head(wl), True), blocks, blkidx)
+
+# Sink target of box candidate c = `(R P b j)` under the use map um: the nearest common dominator D of R's reading
+# blocks when P has exactly its store and tag reads, D lies strictly below b, D can take the box at its top (no raw
+# pointer bits live there: D is not in the set unsafe, see xa-air-pwf-gc-unsafe), some hot path from b avoids
+# D, and every cycle through D passes through b; else -1.
+def xa_air_opt_licm_sink_target(c, um, idom, rn, blocks: list[Any], blkidx, fuel: int, unsafe) -> int:
+    us = um.get(nth(0, c))
+    b = nth(2, c)
+    d = (
+        -1
+        if ((us is None) or
+            (not al_truthy(xa_air_opt_licm_sink_ptr_ok_p(c, um))) or
+            (xa_air_opt_rn_get(rn, head(us)) is None))
+        else xa_air_opt_licm_sink_nca(head(us), tail(us), idom, rn, fuel)
+    )
+    if ((d < 0) or al_num_eq(d, b) or (xa_air_opt_rn_get(rn, b) is None) or (d in unsafe)):
+        return -1
+    elif (not al_truthy(xa_air_opt_jt_dom_p(b, d, idom, fuel))):
+        return -1
+    elif (not al_truthy(xa_air_opt_licm_sink_entry_ok_p(al_vec_ref(blocks, d), nth(0, c)))):
+        return -1
+    elif (not al_truthy(xa_air_opt_licm_sink_avoid_p(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, None), d, b, {}, blocks, blkidx))):
+        return -1
+    elif al_truthy(xa_air_opt_licm_sink_cyc_p(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, d), blkidx, None), d, b, {}, blocks, blkidx)):
+        return -1
+    else:
+        return d
+
+# True when the raw pointer of candidate c has exactly its two reads (the store and the tag), both in c's block.
+def xa_air_opt_licm_sink_ptr_ok_p(c, um):
+    pu = um.get(nth(1, c))
+    return (
+        al_bool(al_num_eq(xa_list_len(pu), 2)) and
+        (al_bool(al_num_eq(head(pu), nth(2, c))) and al_bool(al_num_eq(nth(1, pu), nth(2, c))))
+    )
+
+# True when block blk can receive box r at its top: no parameter fact and no instruction of its pinned `h.refine`
+# prefix reads r (the triple goes after that prefix).
+def xa_air_opt_licm_sink_entry_ok_p(blk, r):
+    insts = xa_air_blk_insts(blk)
+    k = xa_air_opt_licm_sink_pfx(insts, 0, al_len(insts))
+    w = map_put({}, r, True)
+    return (
+        al_bool(((head(xa_air_opt_licm_sink_ops(xa_air_opt_licm_sink_pfact_ops(xa_air_blk_params(blk), None), 0, w, {}, {}, None))).get(r) is None)) and
+        al_bool(((head(xa_air_opt_licm_sink_use_insts(insts, 0, k, 0, w, {}, cons({}, None)))).get(r) is None))
+    )
+
+# True when some hot path from the successors wl of block b avoids block d and either returns to b or leaves the
+# function through a `ret` or tail call: only then does moving b's box into d save allocations. `cold` blocks and
+# paths ending in a trap do not count, since they rarely run; when every hot path from b passes through d, the box
+# is still made on (nearly) every run of b, and moving it would only reorder the code.
+def xa_air_opt_licm_sink_avoid_p(wl, d: int, b: int, seen, blocks: list[Any], blkidx):
+    if (wl is None):
+        return None
+    elif al_num_eq(head(wl), b):
+        return True
+    elif (al_num_eq(head(wl), d) or (head(wl) in seen)):
+        return xa_air_opt_licm_sink_avoid_p(tail(wl), d, b, seen, blocks, blkidx)
+    else:
+        blk = al_vec_ref(blocks, head(wl))
+        ss = (
+            None
+            if al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "cold"))
+            else xa_air_opt_blk_succs_opt(blk, blkidx, None)
+        )
+        if ((ss is None) and
+            (not al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "cold"))) and
+            al_truthy(xa_air_opt_licm_sink_ret_p(blk))):
+            return True
+        else:
+            return xa_air_opt_licm_sink_avoid_p(xa_rev_prepend(ss, tail(wl)), d, b, map_put(seen, head(wl), True), blocks, blkidx)
+
+# True when a block leaves the function normally (`ret` or a tail call), not through a trap.
+def xa_air_opt_licm_sink_ret_p(blk):
+    term = xa_air_blk_term(blk)
+    top = ("" if (term is None) else str(xa_air_term_op(term)))
+    return (True if al_equal(top, "ret") else string_eq_at(top, 0, "tailcall"))
+
+# rm (block -> index -> count of instructions removed from that index) with n instructions removed at block b, index i.
+def xa_air_opt_licm_sink_rm_add(rm, b: int, i: int, n: int):
+    return map_put(rm, b, map_put((lambda bm: ({} if (bm is None) else bm))(rm.get(b)), i, n))
+
+# Targets of the candidates, in order: `(c . d)` with d the block c's box moves to, -2 when the box is deleted (each
+# of its reads is a forwarded unboxing read, set fw, or it has none) and -1 when it stays.
+def xa_air_opt_licm_sink_targets(cands, um, fw, idom, rn, blocks: list[Any], blkidx, fuel: int, unsafe, acc):
+    if (cands is None):
+        return reverse(acc)
+    else:
+        c = head(cands)
+        r = nth(0, c)
+        d = (-2 if (((r in fw) or (um.get(r) is None)) and al_truthy(xa_air_opt_licm_sink_ptr_ok_p(c, um))) else (-1 if (r in fw) else xa_air_opt_licm_sink_target(c, um, idom, rn, blocks, blkidx, fuel, unsafe)))
+        return xa_air_opt_licm_sink_targets(tail(cands), um, fw, idom, rn, blocks, blkidx, fuel, unsafe, cons(cons(c, d), acc))
+
+# Allocation index -> batch leader index of the coalesced allocation runs of insts (xa-air-opt-l-scan-coalesce): the
+# allocations of one batch share one heap-limit check. An allocation outside every batch has no entry.
+def xa_air_opt_licm_sink_leaders(insts: list[Any]):
+    n = al_len(insts)
+    return xa_air_opt_licm_sink_leaders_loop(0, n, xa_air_opt_l_scan_coalesce(insts, 0, n, -1, None, 0, None), -1, {})
+
+# Tail-recursive walk backing xa-air-opt-licm-sink-leaders over the batch map bm (leader -> size, follower -> member).
+def xa_air_opt_licm_sink_leaders_loop(i: int, n: int, bm, ld: int, acc):
+    v = (None if ((bm is None) or (i >= n)) else bm.get(i))
+    if (i >= n):
+        return acc
+    elif (v is None):
+        return xa_air_opt_licm_sink_leaders_loop(al_wrap((i + 1)), n, bm, ld, acc)
+    elif al_eq(v, sym("member")):
+        return xa_air_opt_licm_sink_leaders_loop(al_wrap((i + 1)), n, bm, ld, map_put(acc, i, ld))
+    else:
+        return xa_air_opt_licm_sink_leaders_loop(al_wrap((i + 1)), n, bm, i, map_put(acc, i, i))
+
+# Per-block maps of the targets tg: `(tm . lms)`, tm block -> allocation index -> target and lms block -> batch
+# leaders (xa-air-opt-licm-sink-leaders).
+def xa_air_opt_licm_sink_tmaps(tg, blocks: list[Any], tm, lms):
+    if (tg is None):
+        return cons(tm, lms)
+    else:
+        c = head(head(tg))
+        b = nth(2, c)
+        bm = tm.get(b)
+        return xa_air_opt_licm_sink_tmaps(tail(tg), blocks, map_put(tm, b, map_put(({} if (bm is None) else bm), nth(3, c), tail(head(tg)))), (
+            lms
+            if (b in lms)
+            else map_put(lms, b, xa_air_opt_licm_sink_leaders(xa_air_blk_insts(al_vec_ref(blocks, b))))
+        ))
+
+# Allocation indices among ks whose batch leader in lm is ld, prepended to acc.
+def xa_air_opt_licm_sink_batch_of(ks, lm, ld: int, acc):
+    if (ks is None):
+        return acc
+    elif al_num_eq(lm.get(head(ks)), ld):
+        return xa_air_opt_licm_sink_batch_of(tail(ks), lm, ld, cons(head(ks), acc))
+    else:
+        return xa_air_opt_licm_sink_batch_of(tail(ks), lm, ld, acc)
+
+# True when every allocation index of ks is a candidate box that is deleted or also moves to d (index -> target map bt).
+def xa_air_opt_licm_sink_batch_with_p(ks, d: int, bt):
+    if (ks is None):
+        return True
+    elif al_truthy((
+        lambda x:
+            (al_bool((not (x is None))) and (al_bool(al_num_eq(x, d)) or al_bool(al_num_eq(x, -2))))
+    )(bt.get(head(ks)))):
+        return xa_air_opt_licm_sink_batch_with_p(tail(ks), d, bt)
+    else:
+        return None
+
+# True when block d surely runs less often than block b: d is `cold`, ends in a trap, or lies off every cycle while b
+# is on one (a loop exit; every cycle through d would pass through b).
+def xa_air_opt_licm_sink_colder_p(b: int, d: int, blocks: list[Any], blkidx):
+    blk = al_vec_ref(blocks, d)
+    return al_or(
+        xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "cold"),
+        lambda: (
+            True
+            if ((xa_air_opt_blk_succs_opt(blk, blkidx, None) is None) and
+                (not al_truthy(xa_air_opt_licm_sink_ret_p(blk))))
+            else (
+                al_bool((not al_truthy(xa_air_opt_licm_sink_cyc_p(xa_air_opt_blk_succs_opt(blk, blkidx, None), d, -1, {}, blocks, blkidx))))
+                if al_truthy(xa_air_opt_licm_sink_cyc_p(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, None), b, -1, {}, blocks, blkidx))
+                else None
+            )
+        )
+    )
+
+# Batch rule for moving candidate c's box to d: kept when the box is not coalesced with another allocation of its
+# block (leaders lm), when d surely runs less often (xa-air-opt-licm-sink-colder-p), or when its whole batch is deleted
+# or moves to d (block target map bt). Otherwise the move would split the batch: the block keeps its heap-limit check
+# and d pays a second one on each run that still takes it.
+def xa_air_opt_licm_sink_batch_ok_p(c, d: int, lm, bt, blocks: list[Any], blkidx):
+    ld = lm.get(nth(3, c))
+    ks = (None if (ld is None) else xa_air_opt_licm_sink_batch_of(map_keys(lm), lm, ld, None))
+    return (
+        True
+        if (tail(ks) is None)
+        else al_or(
+            xa_air_opt_licm_sink_colder_p(nth(2, c), d, blocks, blkidx),
+            lambda: xa_air_opt_licm_sink_batch_with_p(ks, d, bt)
+        )
+    )
+
+# Plan of the moves and deletions over the targets tg: `(rm . ins)`, rm removing each moved or deleted triple (see
+# xa-air-opt-licm-sink-rm-add) and ins mapping each target block to its reversed list of arriving triples (allocation
+# marks stripped), in candidate order; tms = `(tm . lms)` from xa-air-opt-licm-sink-tmaps.
+def xa_air_opt_licm_sink_plan(tg, tms, blocks: list[Any], blkidx, rm, ins):
+    if (tg is None):
+        return cons(rm, ins)
+    else:
+        c = head(head(tg))
+        d = tail(head(tg))
+        b = nth(2, c)
+        j = nth(3, c)
+        if al_num_eq(d, -2):
+            return xa_air_opt_licm_sink_plan(tail(tg), tms, blocks, blkidx, xa_air_opt_licm_sink_rm_add(rm, b, j, 3), ins)
+        elif ((d < 0) or
+            (not al_truthy(xa_air_opt_licm_sink_batch_ok_p(c, d, tail(tms).get(b), head(tms).get(b), blocks, blkidx)))):
+            return xa_air_opt_licm_sink_plan(tail(tg), tms, blocks, blkidx, rm, ins)
+        else:
+            insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+            tri = [
+                xa_air_opt_l_clear_batch_inst(al_vec_ref(insts, j)),
+                al_vec_ref(insts, al_wrap((j + 1))),
+                al_vec_ref(insts, al_wrap((j + 2)))
+            ]
+            return xa_air_opt_licm_sink_plan(tail(tg), tms, blocks, blkidx, xa_air_opt_licm_sink_rm_add(rm, b, j, 3), map_put(ins, d, cons(tri, ins.get(d))))
+
+# Number of leading pinned `h.refine` instructions of insts[i..n).
+def xa_air_opt_licm_sink_pfx(insts: list[Any], i: int, n: int) -> int:
+    if ((i < n) and al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(al_vec_ref(insts, i))), "h.refine")):
+        return xa_air_opt_licm_sink_pfx(insts, al_wrap((i + 1)), n)
+    else:
+        return i
+
+# insts[i..n), reversed onto acc, without the instructions bm (index -> count) removes and with the triples tris (in
+# order) placed at index k (after the refinement prefix). Allocation marks are stripped for recoalescing.
+def xa_air_opt_licm_sink_rw_insts(insts: list[Any], i: int, n: int, bm, k: int, tris, acc):
+    cnt = (None if ((bm is None) or (i >= n)) else bm.get(i))
+    if al_num_eq(i, k):
+        return xa_air_opt_licm_sink_rw_insts(insts, i, n, bm, -1, None, xa_air_opt_licm_sink_push_tris(tris, acc))
+    elif (i >= n):
+        return acc
+    elif (not (cnt is None)):
+        return xa_air_opt_licm_sink_rw_insts(insts, al_wrap((i + cnt)), n, bm, k, tris, acc)
+    else:
+        return xa_air_opt_licm_sink_rw_insts(insts, al_wrap((i + 1)), n, bm, k, tris, cons(xa_air_opt_l_clear_batch_inst(al_vec_ref(insts, i)), acc))
+
+# Prepends the instructions of the triples tris, in order, to the reversed list acc.
+def xa_air_opt_licm_sink_push_tris(tris, acc):
+    if (tris is None):
+        return acc
+    else:
+        t3 = head(tris)
+        return xa_air_opt_licm_sink_push_tris(tail(tris), cons(nth(2, t3), cons(nth(1, t3), cons(nth(0, t3), acc))))
+
+# Rewritten block: the instructions bm removes dropped, arriving triples placed after its refinement prefix, and its
+# allocation batches recomputed.
+def xa_air_opt_licm_sink_rw_blk(blk, bm, tris):
+    insts = xa_air_blk_insts(blk)
+    n = al_len(insts)
+    k = (-1 if (tris is None) else xa_air_opt_licm_sink_pfx(insts, 0, n))
+    ni = xa_air_list_to_vec(reverse(xa_air_opt_licm_sink_rw_insts(insts, 0, n, bm, k, tris, None)))
+    return head(xa_air_opt_l_coalesce_blk(
+        xa_air_mk_blk(
+            xa_air_blk_id(blk),
+            xa_air_blk_name(blk),
+            xa_air_blk_params(blk),
+            ni,
+            xa_air_blk_term(blk),
+            xa_air_blk_attrs(blk)
+        )
+    ))
+
+# Applies `(rm . ins)` to blocks[b..nb): only the blocks losing or gaining instructions change.
+def xa_air_opt_licm_sink_apply(blocks: list[Any], b: int, nb: int, rm, ins, acc):
+    if (b >= nb):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        blk = al_vec_ref(blocks, b)
+        bm = rm.get(b)
+        tris = reverse(ins.get(b))
+        return xa_air_opt_licm_sink_apply(blocks, al_wrap((b + 1)), nb, rm, ins, cons(
+            (
+                xa_air_opt_licm_sink_rw_blk(blk, bm, tris)
+                if ((not (bm is None)) or (not (tris is None)))
+                else blk
+            ),
+            acc
+        ))
+
+# Name set of the boxes and raw pointers of the candidates.
+def xa_air_opt_licm_sink_want(cands, acc):
+    if (cands is None):
+        return acc
+    else:
+        return xa_air_opt_licm_sink_want(tail(cands), map_put(map_put(acc, nth(0, head(cands)), True), nth(1, head(cands)), True))
+
+# Box -> raw payload operand map of the candidates whose stored value is an SSA variable.
+def xa_air_opt_licm_sink_xmap(cands, blocks: list[Any], acc):
+    if (cands is None):
+        return acc
+    else:
+        c = head(cands)
+        x = nth(
+            3,
+            xa_air_inst_args(al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, nth(2, c))), al_wrap((nth(3, c) + 1))))
+        )
+        return xa_air_opt_licm_sink_xmap(tail(cands), blocks, (map_put(acc, nth(0, c), x) if al_eq(xa_air_v_op_tag(x), sym("var")) else acc))
+
+# Box R of xm an instruction unboxes, `(= (U f64) (l.load (type f64) R (i 3)))` (or `l.load.imm`), or nil.
+def xa_air_opt_licm_sink_unbox_of(ins, xm):
+    ds = xa_air_opt_licm_sink_dst(ins)
+    args = (None if (ds is None) else xa_air_inst_args(ins))
+    op = ("" if (ds is None) else xa_air_opt_licm_opstr(xa_air_inst_op(ins)))
+    if ((al_equal(op, "l.load") or al_equal(op, "l.load.imm")) and
+        al_equal(str(xa_air_v_dst_type(ds)), "f64") and
+        al_num_eq(xa_list_len(args), 3) and
+        al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) and
+        al_equal(str(xa_air_v_op_arg1(head(args))), "f64") and
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
+        al_truthy(xa_air_opt_licm_sink_imm_is_p(nth(2, args), 3)) and
+        (xa_air_v_op_arg1(nth(1, args)) in xm)):
+        return xa_air_v_op_arg1(nth(1, args))
+    else:
+        return None
+
+# Unboxing-read scan of insts[i..n) of block b: prepends `(R U b i)` to acc for each read U of a box R of xm.
+def xa_air_opt_licm_sink_fwd_insts(insts: list[Any], i: int, n: int, b: int, xm, acc):
+    if (i >= n):
+        return acc
+    else:
+        ins = al_vec_ref(insts, i)
+        r = xa_air_opt_licm_sink_unbox_of(ins, xm)
+        return xa_air_opt_licm_sink_fwd_insts(insts, al_wrap((i + 1)), n, b, xm, (acc if (r is None) else cons([r, xa_air_v_dst_name(xa_air_opt_licm_sink_dst(ins)), b, i], acc)))
+
+# xa-air-opt-licm-sink-fwd-insts over blocks[b..nb).
+def xa_air_opt_licm_sink_fwd(blocks: list[Any], b: int, nb: int, xm, acc):
+    if (b >= nb):
+        return acc
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return xa_air_opt_licm_sink_fwd(blocks, al_wrap((b + 1)), nb, xm, xa_air_opt_licm_sink_fwd_insts(insts, 0, al_len(insts), b, xm, acc))
+
+# Number of reads of each box among the unboxing reads rs, as a box -> count map.
+def xa_air_opt_licm_sink_fwd_counts(rs, acc):
+    if (rs is None):
+        return acc
+    else:
+        return xa_air_opt_licm_sink_fwd_counts(tail(rs), map_put(acc, head(head(rs)), (lambda k: (1 if (k is None) else al_wrap((k + 1))))(acc.get(head(head(rs))))))
+
+# Forwarding plan over the unboxing reads rs: `(fw subst rm)`. A box every read of which (per the use map um) is an
+# unboxing read joins fw; each of its reads is removed in rm and its result maps to the raw payload in subst (exact:
+# the box is immutable and holds those very bits), so the box itself becomes dead. A box with any other read keeps its
+# reads: forwarding them would only stretch the raw value's live range, across calls included.
+def xa_air_opt_licm_sink_fwd_plan(rs, cnt, um, xm, st):
+    if (rs is None):
+        return st
+    else:
+        r = head(rs)
+        box = nth(0, r)
+        return xa_air_opt_licm_sink_fwd_plan(tail(rs), cnt, um, xm, (
+            [
+                map_put(nth(0, st), box, True),
+                map_put(nth(1, st), nth(1, r), xm.get(box)),
+                xa_air_opt_licm_sink_rm_add(nth(2, st), nth(2, r), nth(3, r), 1)
+            ]
+            if al_num_eq(cnt.get(box), xa_list_len(um.get(box)))
+            else st
+        ))
+
+# Candidates whose raw pointer has exactly its store and tag reads (xa-air-opt-licm-sink-ptr-ok-p) and whose payload
+# is not tainted: only such a box holds its payload for good and has no alias, so it may move, die or be forwarded.
+def xa_air_opt_licm_sink_clean_cands(cands, um, tm, blocks: list[Any], acc):
+    if (cands is None):
+        return reverse(acc)
+    else:
+        c = head(cands)
+        x = nth(
+            3,
+            xa_air_inst_args(al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, nth(2, c))), al_wrap((nth(3, c) + 1))))
+        )
+        return xa_air_opt_licm_sink_clean_cands(tail(cands), um, tm, blocks, (
+            cons(c, acc)
+            if (al_truthy(xa_air_opt_licm_sink_ptr_ok_p(c, um)) and
+                (not al_truthy(xa_air_pwf_gc_tainted_opnd_p(x, tm))))
+            else acc
+        ))
+
+# Analysis and rewrite of a function with box candidates (see the section header). Only clean candidates count
+# (xa-air-opt-licm-sink-clean-cands); memo edges that need not carry a box pass nil (xa-air-pwf-memo-run), then
+# xa-air-opt-licm-sink-finish forwards, deletes and moves boxes. No new allocation lands where raw pointer bits are
+# live (xa-air-pwf-gc-unsafe).
+def xa_air_opt_licm_sink_run(fn, blocks0: list[Any], nb: int, cands0, pm):
+    blkidx = xa_air_fn_blkidx(fn)
+    us0 = xa_air_opt_licm_sink_uses(blocks0, 0, nb, xa_air_opt_licm_sink_want(cands0, {}), pm, cons({}, None))
+    if al_truthy(tail(us0)):
+        return fn
+    else:
+        valtbl = xa_air_fn_valtbl(fn)
+        pri = xa_air_opt_blks_pri(blocks0, blkidx)
+        tm = xa_air_pwf_gc_taint(blocks0, nb, xa_air_pwf_gc_np_blks(blocks0, 0, nb, {}), valtbl, blkidx, {})
+        unsafe = ({} if al_num_eq(al_len(tm), 0) else xa_air_pwf_gc_unsafe(nth(1, pri), blocks0, blkidx, tm))
+        cands = xa_air_opt_licm_sink_clean_cands(cands0, head(us0), tm, blocks0, None)
+        blocks = (
+            blocks0
+            if (cands is None)
+            else xa_air_pwf_memo_run(blocks0, nb, cands, blkidx, valtbl, unsafe)
+        )
+        us = (
+            us0
+            if al_eq(blocks, blocks0)
+            else xa_air_opt_licm_sink_uses(blocks, 0, nb, xa_air_opt_licm_sink_want(cands, {}), pm, cons({}, None))
+        )
+        if ((cands is None) or al_truthy(tail(us))):
+            return fn
+        else:
+            return xa_air_opt_licm_sink_finish(fn, blocks, al_bool((not al_eq(blocks, blocks0))), nb, cands, head(us), pri, unsafe)
+
+# Rewrite stage of xa-air-opt-licm-sink-run over blocks (memo edges already applied, memo-p when that changed
+# them) and the use map um: a box read only by unboxing reads is deleted with its reads forwarded to the raw payload
+# (xa-air-opt-licm-sink-fwd-plan), then the other boxes are deleted (no read) or moved. The rewrite is kept only when
+# every reachable use is still dominated by its definition (xa-air-opt-loop-fn-ok-p, a structural net).
+def xa_air_opt_licm_sink_finish(fn, blocks: list[Any], memo_p, nb: int, cands, um, pri, unsafe):
+    blkidx = xa_air_fn_blkidx(fn)
+    xm = xa_air_opt_licm_sink_xmap(cands, blocks, {})
+    rs = xa_air_opt_licm_sink_fwd(blocks, 0, nb, xm, None)
+    fp = xa_air_opt_licm_sink_fwd_plan(rs, xa_air_opt_licm_sink_fwd_counts(rs, {}), um, xm, [{}, {}, {}])
+    rn = xa_air_opt_build_rpo_num(nth(1, pri), 0, {})
+    tg = xa_air_opt_licm_sink_targets(cands, um, nth(0, fp), nth(2, pri), rn, blocks, blkidx, al_wrap((nb + 2)), unsafe, None)
+    pl = xa_air_opt_licm_sink_plan(tg, xa_air_opt_licm_sink_tmaps(tg, blocks, {}, {}), blocks, blkidx, nth(2, fp), {})
+    if (al_num_eq(al_len(head(pl)), 0) and (not al_truthy(memo_p))):
+        return fn
+    else:
+        nfn = xa_air_opt_rebuild_fn_bi(
+            fn,
+            xa_air_opt_apply_subst_blks(
+                xa_air_opt_licm_sink_apply(blocks, 0, nb, head(pl), tail(pl), None),
+                0,
+                nb,
+                nth(1, fp),
+                None
+            ),
+            blkidx
+        )
+        if al_truthy(xa_air_opt_loop_fn_ok_p(nfn)):
+            return nfn
+        else:
+            return fn
+
+# Public cold-path `f64` box sinking over one function (see the section header): returns the rewritten function,
+# or fn itself when it is not `loop-opt`, has no box triple, or nothing changes.
+def xa_air_opt_licm_sink_fn(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = (al_len(blocks) if vecp(blocks) else 0)
+    st = (
+        None
+        if ((nb <= 1) or
+            (xa_air_fn_blkidx(fn) is None) or
+            (not al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn), "loop-opt"))) or
+            (not al_truthy(xa_air_opt_licm_sink_has_box_p(blocks, 0, nb))))
+        else xa_air_opt_licm_sink_scan(blocks, 0, nb, [None, None, {}])
+    )
+    if ((st is None) or
+        (nth(0, st) is None) or
+        al_truthy(nth(1, st)) or
+        al_truthy(xa_air_opt_has_handler_p(blocks, 0, nb))):
+        return fn
+    else:
+        return xa_air_opt_licm_sink_run(fn, blocks, nb, reverse(nth(0, st)), nth(2, st))
+
 # Self-test assertion: nil on pass, the check name on failure.
 def xa_air_opt_licm_st_check(ok, name):
     if al_truthy(ok):
@@ -1963,8 +2637,93 @@ def xa_air_opt_licm_selftest():
                     append(xa_air_opt_licm_st_r3_checks(m), xa_air_opt_licm_st_r4_checks(m))
                 )
             ), None),
-            xa_air_opt_licm_gvn_selftest()
+            append(xa_air_opt_licm_gvn_selftest(), xa_air_opt_licm_sink_selftest())
         )
+
+# Box-sinking fixtures: a loop box read only by an error trap, a do-while box read only after the loop, a box read only
+# by a cold call, a box read only by an unboxing load (forwarded, then deleted), a loop memo box read only on a rare
+# path (its common back edge then passes nil), and boxes that must stay: one read at a join every path reaches, one
+# read inside a loop it dominates from outside, and one its own block reads.
+def xa_air_opt_licm_st_sink_src():
+    return ("(air-module licm_sink_st\n" + xa_air_opt_licm_st_sink_src_a() + xa_air_opt_licm_st_sink_src_b() + xa_air_opt_licm_st_sink_src_c() + xa_air_opt_licm_st_sink_src_d() + ")\n")
+
+# First half of the box-sinking fixture functions (xa-air-opt-licm-st-sink-src): error trap, loop exit, cold call,
+# forwarded unboxing read.
+def xa_air_opt_licm_st_sink_src_a():
+    return ("  (func sk_err ((n i64) (x f64)) -> (f64)\n" + "    (attrs (effects write alloc move hp trap div noreturn) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (jump (hdr (i 0) x)))\n" + "    (block hdr ((i i64) (acc f64))\n" + "      (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (a2 f64) (l.fadd acc acc))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)) (facts (kind f64)))\n" + "      (= (big b1) (l.fcmp (sym ogt) a2 x))\n" + "      (br big bad next))\n" + "    (block bad ()\n" + "      (trap (sym user) r))\n" + "    (block next ()\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func sk_exit ((n i64) (x f64)) -> (val)\n" + "    (attrs (effects write alloc move hp div) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (jump (body (i 0) x)))\n" + "    (block body ((i i64) (acc f64))\n" + "      (attrs loop-header)\n" + "      (= (a2 f64) (l.fadd acc x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (= (c b1) (l.lt i2 n))\n" + "      (br c (body i2 a2) done))\n" + "    (block done ()\n" + "      (ret r)))\n" + "  (func sk_cold ((x f64) (f b1)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((x f64) (f b1))\n" + "      (= (y f64) (l.fmul x x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) y)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (br f hot cold))\n" + "    (block hot ()\n" + "      (= (z val) (h.const nil))\n" + "      (ret z))\n" + "    (block cold ()\n" + "      (attrs cold)\n" + "      (= (s val) (call.rt (sym rt_b_str) r))\n" + "      (ret s)))\n" + "  (func sk_fwd ((x f64) (f b1)) -> (f64)\n" + "    (attrs (effects read write alloc move hp) loop-opt)\n" + "    (block entry ((x f64) (f b1))\n" + "      (= (y f64) (l.fmul x x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) y)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (br f a b))\n" + "    (block a ()\n" + "      (jump (j x)))\n" + "    (block b ()\n" + "      (jump (j y)))\n" + "    (block j ((w f64))\n" + "      (= (u f64) (l.load (type f64) r (i 3)))\n" + "      (= (s f64) (l.fadd u w))\n" + "      (ret s)))\n")
+
+# Second half of the box-sinking fixture functions (xa-air-opt-licm-st-sink-src): a join every path reaches, an
+# inner loop, a loop memo, a memo box still read after its join (it must stay), a box its own block reads.
+def xa_air_opt_licm_st_sink_src_b():
+    return ("  (func sk_join ((x f64) (f b1)) -> (val)\n" + "    (attrs (effects write alloc move hp) loop-opt)\n" + "    (block entry ((x f64) (f b1))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) x)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (br f a b))\n" + "    (block a ()\n" + "      (jump j))\n" + "    (block b ()\n" + "      (jump j))\n" + "    (block j ()\n" + "      (ret r)))\n" + "  (func sk_inner ((n i64) (x f64)) -> (val)\n" + "    (attrs (effects write alloc move hp div) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) x)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (z val) (h.const nil))\n" + "      (jump (hdr (i 0) z)))\n" + "    (block hdr ((i i64) (acc val))\n" + "      (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q (i 8) r)\n" + "      (l.store (type val) q (i 16) acc)\n" + "      (= (cell val) (l.tag q (i 1)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 cell)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func sk_memo ((n i64) (x f64)) -> (val)\n" + "    (attrs (effects write alloc move hp div) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (= (z val) (h.const nil))\n" + "      (jump (hdr (i 0) x z z)))\n" + "    (block hdr ((i i64) (acc f64) (log val) (m val))\n" + "      (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body ex))\n" + "    (block ex ()\n" + "      (= (w i64) (l.val.bits m))\n" + "      (= (e b1) (l.eq w (i 7)))\n" + "      (br e mk (out m)))\n" + "    (block mk ()\n" + "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p0 (i 8) acc)\n" + "      (= (r0 val) (l.tag p0 (i 5)))\n" + "      (jump (out r0)))\n" + "    (block out ((v val))\n" + "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q (i 8) v)\n" + "      (l.store (type val) q (i 16) log)\n" + "      (= (cell val) (l.tag q (i 1)))\n" + "      (ret cell))\n" + "    (block body ()\n" + "      (= (a2 f64) (l.fadd acc x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (= (k i64) (l.and i (i 1023)))\n" + "      (= (rare b1) (l.eq k (i 0)))\n" + "      (br rare keep skip))\n" + "    (block keep ()\n" + "      (= (q2 ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q2 (i 8) r)\n" + "      (l.store (type val) q2 (i 16) log)\n" + "      (= (cell2 val) (l.tag q2 (i 1)))\n" + "      (jump (hdr i2 a2 cell2 r)))\n" + "    (block skip ()\n" + "      (jump (hdr i2 a2 log r))))\n" + "  (func sk_live ((x f64) (c1 b1) (c2 b1)) -> (val)\n" + "    (attrs (effects write alloc move hp) loop-opt)\n" + "    (block entry ((x f64) (c1 b1) (c2 b1))\n" + "      (= (two f64) (l.bitcast (type f64) (i 4611686018427387904)))\n" + "      (= (z val) (h.const nil))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) x)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (br c1 (ja x r) (ja two z)))\n" + "    (block ja ((va f64) (ma val))\n" + "      (= (wa i64) (l.val.bits ma))\n" + "      (= (ea b1) (l.eq wa (i 7)))\n" + "      (br ea mka (oa ma)))\n" + "    (block mka ()\n" + "      (= (pa ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) pa (i 8) va)\n" + "      (= (ra val) (l.tag pa (i 5)))\n" + "      (jump (oa ra)))\n" + "    (block oa ((ba val))\n" + "      (br c2 (ob ba r) (ob ba z)))\n" + "    (block ob ((bb val) (mb val))\n" + "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q (i 8) bb)\n" + "      (l.store (type val) q (i 16) mb)\n" + "      (= (cell val) (l.tag q (i 1)))\n" + "      (ret cell)))\n" + "  (func sk_same ((x f64) (f b1)) -> (val)\n" + "    (attrs (effects write alloc move hp) loop-opt)\n" + "    (block entry ((x f64) (f b1))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) x)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (br f (a r) (b r)))\n" + "    (block a ((ra val))\n" + "      (ret ra))\n" + "    (block b ((rb val))\n" + "      (ret rb)))\n")
+
+# Review fixtures of box sinking (part 1): a box whose only reader block is entered with raw pointer bits live (it must
+# stay), the same with only the tag bits live (it moves), and a box whose pointer is stored to again (its unboxing
+# read must stay).
+def xa_air_opt_licm_st_sink_src_c():
+    return ("  (func sk_gcbits ((x f64) (v val) (v2 val)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((x f64) (v val) (v2 val))\n" + "      (= (a2 f64) (l.fadd x x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (w i64) (l.val.bits v))\n" + "      (= (c b1) (l.eq w (i 7)))\n" + "      (br c nul cmp))\n" + "    (block nul ()\n" + "      (= (z val) (h.const nil))\n" + "      (ret z))\n" + "    (block cmp ()\n" + "      (= (w2 i64) (l.val.bits v2))\n" + "      (= (e b1) (l.eq w w2))\n" + "      (br e same diff))\n" + "    (block same ()\n" + "      (ret r))\n" + "    (block diff ()\n" + "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q (i 8) r)\n" + "      (l.store (type val) q (i 16) r)\n" + "      (= (cell val) (l.tag q (i 1)))\n" + "      (ret cell)))\n" + "  (func sk_gctag ((x f64) (v val)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((x f64) (v val))\n" + "      (= (a2 f64) (l.fadd x x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (w i64) (l.val.bits v))\n" + "      (= (wt i64) (l.and w (i 7)))\n" + "      (= (c b1) (l.eq wt (i 7)))\n" + "      (br c nul cmp))\n" + "    (block nul ()\n" + "      (= (z val) (h.const nil))\n" + "      (ret z))\n" + "    (block cmp ()\n" + "      (= (e b1) (l.eq wt (i 1)))\n" + "      (br e same diff))\n" + "    (block same ()\n" + "      (ret r))\n" + "    (block diff ()\n" + "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q (i 8) r)\n" + "      (l.store (type val) q (i 16) r)\n" + "      (= (cell val) (l.tag q (i 1)))\n" + "      (ret cell)))\n" + "  (func sk_fwdmut ((x f64) (y f64) (f b1)) -> (f64)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((x f64) (y f64) (f b1))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) x)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (l.store (type f64) p (i 8) y)\n" + "      (br f a b))\n" + "    (block a ()\n" + "      (jump j))\n" + "    (block b ()\n" + "      (jump j))\n" + "    (block j ()\n" + "      (= (u f64) (l.load (type f64) r (i 3)))\n" + "      (ret u)))\n")
+
+# Review fixtures of box sinking (part 2), memo loops whose edges must keep their box: one edge passes the memo back
+# with a new raw value, one box has an alias (a second tag), and one memo parameter carries a fact.
+def xa_air_opt_licm_st_sink_src_d():
+    return ("  (func sk_memokeep ((n i64) (x f64)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (= (z val) (h.const nil))\n" + "      (jump (hdr (i 0) x z)))\n" + "    (block hdr ((i i64) (acc f64) (m val))\n" + "      (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body ex))\n" + "    (block ex ()\n" + "      (= (w i64) (l.val.bits m))\n" + "      (= (e b1) (l.eq w (i 7)))\n" + "      (br e mk (out m)))\n" + "    (block mk ()\n" + "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p0 (i 8) acc)\n" + "      (= (r0 val) (l.tag p0 (i 5)))\n" + "      (jump (out r0)))\n" + "    (block out ((v val))\n" + "      (ret v))\n" + "    (block body ()\n" + "      (= (a2 f64) (l.fadd acc x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (= (first b1) (l.eq i (i 0)))\n" + "      (br first keep skip))\n" + "    (block keep ()\n" + "      (jump (hdr i2 a2 r)))\n" + "    (block skip ()\n" + "      (jump (hdr i2 a2 m))))\n" + "  (func sk_alias ((n i64) (x f64)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (= (z val) (h.const nil))\n" + "      (jump (hdr (i 0) x z z)))\n" + "    (block hdr ((i i64) (acc f64) (sv val) (m val))\n" + "      (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body ex))\n" + "    (block ex ()\n" + "      (= (w i64) (l.val.bits m))\n" + "      (= (e b1) (l.eq w (i 7)))\n" + "      (br e mk (out m)))\n" + "    (block mk ()\n" + "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p0 (i 8) acc)\n" + "      (= (r0 val) (l.tag p0 (i 5)))\n" + "      (jump (out r0)))\n" + "    (block out ((v val))\n" + "      (= (q ptr) (l.alloc (i 24) (i 6152)))\n" + "      (l.store (type val) q (i 8) v)\n" + "      (l.store (type val) q (i 16) sv)\n" + "      (= (cell val) (l.tag q (i 1)))\n" + "      (ret cell))\n" + "    (block body ()\n" + "      (= (a2 f64) (l.fadd acc x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (r2 val) (l.tag p (i 5)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2 r2 r))))\n" + "  (func sk_mfacts ((n i64) (x f64)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((n i64) (x f64))\n" + "      (= (p1 ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p1 (i 8) x)\n" + "      (= (b0 val) (l.tag p1 (i 5)))\n" + "      (jump (hdr (i 0) x b0)))\n" + "    (block hdr ((i i64) (acc f64) (m val ((kind f64))))\n" + "      (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body ex))\n" + "    (block ex ()\n" + "      (= (w i64) (l.val.bits m))\n" + "      (= (e b1) (l.eq w (i 7)))\n" + "      (br e mk (out m)))\n" + "    (block mk ()\n" + "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p0 (i 8) acc)\n" + "      (= (r0 val) (l.tag p0 (i 5)))\n" + "      (jump (out r0)))\n" + "    (block out ((v val))\n" + "      (ret v))\n" + "    (block body ()\n" + "      (= (a2 f64) (l.fadd acc x))\n" + "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" + "      (l.store (type f64) p (i 8) a2)\n" + "      (= (r val) (l.tag p (i 5)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2 r))))\n")
+
+# Applies xa-air-opt-licm-sink-fn to every function of an AIR module.
+def xa_air_opt_licm_st_sink_mod(m):
+    return xa_air_mk_mod(
+        xa_air_mod_name(m),
+        xa_air_mod_data(m),
+        xa_air_opt_licm_st_sink_fns(xa_air_mod_funcs(m), None),
+        xa_air_mod_attrs(m)
+    )
+
+# xa-air-opt-licm-sink-fn over a function list.
+def xa_air_opt_licm_st_sink_fns(fns, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        return xa_air_opt_licm_st_sink_fns(tail(fns), cons(xa_air_opt_licm_sink_fn(head(fns)), acc))
+
+# True when function fname of module m exists and defines no value named dn.
+def xa_air_opt_licm_st_no_def_p(m, fname, dn):
+    f = xa_air_opt_licm_st_find_fn(m, fname)
+    return (al_bool((not (f is None))) and al_bool((xa_air_opt_licm_st_def_blk(f, dn) is None)))
+
+# Box-sinking self-test: the fixture and its rewrite verify, each box lands where expected, the forwarded box is gone
+# and the boxes that must stay keep their block. Returns the failing check names.
+def xa_air_opt_licm_sink_selftest():
+    pr = xa_air_parse_str(xa_air_opt_licm_st_sink_src())
+    m0 = (None if al_truthy(xa_air_err_p(pr)) else tail(pr))
+    m = (None if (m0 is None) else xa_air_opt_licm_st_sink_mod(m0))
+    fw = (None if (m is None) else xa_air_opt_licm_st_find_fn(m, "sk_fwd"))
+    if (m is None):
+        return ["licm-sink-parse"]
+    else:
+        return xa_air_opt_licm_st_fails([
+            xa_air_opt_licm_st_check(al_bool((not (head(xa_air_verify_mod(m0)) is None))), "licm-sink-fixture-verify"),
+            xa_air_opt_licm_st_check(al_bool((not (head(xa_air_verify_mod(m)) is None))), "licm-sink-out-verify"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "sk_err", "r", "bad"), "licm-sink-error-path"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "sk_exit", "r", "done"), "licm-sink-loop-exit"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "sk_cold", "r", "cold"), "licm-sink-cold-call"),
+            xa_air_opt_licm_st_check((
+                al_bool((not (fw is None))) and
+                (
+                    al_bool(al_num_eq(xa_air_opt_st_count_op(fw, "l.alloc"), 0)) and
+                    al_bool(al_num_eq(xa_air_opt_st_count_op(fw, "l.load"), 0))
+                )
+            ), "licm-sink-unbox-forwarded"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "sk_memo", "r", "keep"), "licm-sink-memo-edge-nil"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_no_def_p(m, "sk_live", "kn_0"), "licm-sink-memo-live-box-kept"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "sk_join", "r", "entry"), "licm-sink-join-stays"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "sk_inner", "r", "entry"), "licm-sink-inner-loop-stays"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "sk_same", "r", "entry"), "licm-sink-own-block-stays"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "sk_gcbits", "r", "entry"), "licm-sink-raw-bits-live-stays"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "sk_gctag", "r", "cmp"), "licm-sink-tag-bits-moves"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "sk_fwdmut", "u", "j"), "licm-sink-stored-again-no-fwd"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_no_def_p(m, "sk_memokeep", "kn_0"), "licm-sink-memo-raw-changed-kept"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_no_def_p(m, "sk_alias", "kn_0"), "licm-sink-memo-alias-kept"),
+            xa_air_opt_licm_st_check(xa_air_opt_licm_st_no_def_p(m, "sk_mfacts", "kn_0"), "licm-sink-memo-fact-kept")
+        ], None)
 
 # True if every instruction in pure header `insts` is a single-dst trap-free scalar op safe to duplicate on entry.
 # local

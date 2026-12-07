@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 188 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2451,5 +2451,968 @@ function xaAirSbfFn(fn) {
       return xaAirOptRebuildFn(fn, xaAirListToVec(xaAirSbfRwBlocks(blocks, 0n, nb, dem, null)));
     }
   }
+}
+
+/**
+ * Occurrences of the names of want among the edge arguments args of block b into block tgt (from position k),
+ * prepended to acc as `(name b (tgt . position))`.
+ */
+/** @param {bigint} b @param {bigint} k */
+function xaAirPwfMemoOccArgs(args, b, tgt, k, want, acc) {
+  if ((args === null)) {
+    return acc;
+  } else if ((pairp(head(args)) && al_eq(head(head(args)), sym("var")) && want.has(nth(1n, head(args))))) {
+    return xaAirPwfMemoOccArgs(tail(args), b, tgt, al_wrap((k + 1n)), want, cons([nth(1n, head(args)), b, cons(tgt, k)], acc));
+  } else {
+    return xaAirPwfMemoOccArgs(tail(args), b, tgt, al_wrap((k + 1n)), want, acc);
+  }
+}
+
+/**
+ * Occurrences of the names of want among operands ops of block b, prepended to acc as `(name b where)`: where is
+ * the instruction index, `(target . position)` for an edge argument, -1 for another terminator operand and -2 for a
+ * parameter fact.
+ */
+/** @param {bigint} b */
+function xaAirPwfMemoOccOps(ops, b, where, want, acc) {
+  if ((ops === null)) {
+    return acc;
+  } else {
+    const op = head(ops);
+    if ((!pairp(op))) {
+      return xaAirPwfMemoOccOps(tail(ops), b, where, want, acc);
+    } else if (al_eq(head(op), sym("var"))) {
+      return xaAirPwfMemoOccOps(tail(ops), b, where, want, (want.has(nth(1n, op)) ? cons([nth(1n, op), b, where], acc) : acc));
+    } else if (al_eq(head(op), sym("blk-ref"))) {
+      return xaAirPwfMemoOccOps(tail(ops), b, where, want, xaAirPwfMemoOccArgs(nth(2n, op), b, nth(1n, op), 0n, want, acc));
+    } else if (al_eq(head(op), sym("sw-arm"))) {
+      return xaAirPwfMemoOccOps(cons(nth(2n, op), tail(ops)), b, where, want, acc);
+    } else {
+      return xaAirPwfMemoOccOps(tail(ops), b, where, want, acc);
+    }
+  }
+}
+
+/** xa-air-pwf-memo-occ-ops over the operands and `len-of` facts of insts[i..n) of block b. */
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n @param {bigint} b */
+function xaAirPwfMemoOccInsts(insts, i, n, b, want, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    return xaAirPwfMemoOccInsts(insts, al_wrap((i + 1n)), n, b, want, xaAirPwfMemoOccOps(xaAirOptLicmSinkFactOps(xaAirInstFacts(ins), xaAirInstArgs(ins)), b, i, want, acc));
+  }
+}
+
+/** Every occurrence (xa-air-pwf-memo-occ-ops) of the names of want in blocks[b..nb), as a name -> list map. */
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
+function xaAirPwfMemoOcc(blocks, b, nb, want, acc) {
+  if ((b >= nb)) {
+    return xaAirPwfMemoGroup(acc, new Map());
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const term = xaAirBlkTerm(blk);
+    const a1 = xaAirPwfMemoOccOps(xaAirOptLicmSinkPfactOps(xaAirBlkParams(blk), null), b, -2n, want, acc);
+    const a2 = xaAirPwfMemoOccInsts(insts, 0n, al_len(insts), b, want, a1);
+    return xaAirPwfMemoOcc(blocks, al_wrap((b + 1n)), nb, want, ((term === null) ? a2 : xaAirPwfMemoOccOps(xaAirTermArgs(term), b, -1n, want, a2)));
+  }
+}
+
+/** Groups occurrence records by name. */
+function xaAirPwfMemoGroup(os, acc) {
+  if ((os === null)) {
+    return acc;
+  } else {
+    return xaAirPwfMemoGroup(tail(os), mapPut(acc, head(head(os)), cons(head(os), (acc.get(head(head(os))) ?? null))));
+  }
+}
+
+/** Position of the parameter named v in the parameter list ps (from k), or -1. */
+/** @param {bigint} k @returns {bigint} */
+function xaAirPwfMemoPpos(ps, v, k) {
+  if ((ps === null)) {
+    return -1n;
+  } else if (al_equal(xaAirVParamName(head(ps)), v)) {
+    return k;
+  } else {
+    return xaAirPwfMemoPpos(tail(ps), v, al_wrap((k + 1n)));
+  }
+}
+
+/** True when instruction ins is `(l.val.bits m)`, with m its only operand. */
+function xaAirPwfMemoBitsOfP(ins, m) {
+  const args = xaAirInstArgs(ins);
+  return (
+    al_equal(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.val.bits")
+      ? (pairp(args) ? ((tail(args) === null) ? xaAirOptLicmSinkVarIsP(head(args), m) : null) : null)
+      : null
+  );
+}
+
+/**
+ * Classifies the occurrences os of memo parameter m (position k of the block named hn): `(x w keeps)` with x the block
+ * of its single nil test `(= (W i64) (l.val.bits m))` (w = its index) and keeps the occurrences outside the test and
+ * the self edges (into hn at k); nil when m has a second test or a parameter-fact read.
+ */
+/** @param {bigint} k @param {readonly unknown[]} blocks */
+function xaAirPwfMemoClassify(os, m, hn, k, blocks, st) {
+  if ((os === null)) {
+    return st;
+  } else {
+    const o = head(os);
+    const where = nth(2n, o);
+    if ((pairp(where) && al_equal(head(where), hn) && (tail(where) === k))) {
+      return xaAirPwfMemoClassify(tail(os), m, hn, k, blocks, st);
+    } else if ((numberp(where) &&
+      (where >= 0n) &&
+      (nth(0n, st) < 0n) &&
+      al_truthy(xaAirPwfMemoBitsOfP(al_vec_ref(xaAirBlkInsts(al_vec_ref(blocks, nth(1n, o))), where), m)))) {
+      return xaAirPwfMemoClassify(tail(os), m, hn, k, blocks, [nth(1n, o), where, nth(2n, st)]);
+    } else if ((numberp(where) && (where === -2n))) {
+      return null;
+    } else {
+      return xaAirPwfMemoClassify(tail(os), m, hn, k, blocks, [nth(0n, st), nth(1n, st), cons(o, nth(2n, st))]);
+    }
+  }
+}
+
+/**
+ * Raw parameter position of the pure memo parameter at position k of header block h (see the section header), or -1.
+ * The memo m is pure when it has no parameter fact (nil must fit it), it is read only by one nil test (see
+ * xa-air-pwf-memo-test-pos) and by the not-nil arm of that test, and every edge passing it back into h passes the raw
+ * parameter unchanged too (xa-air-pwf-memo-pairs-ok-p).
+ */
+/** @param {bigint} h @param {bigint} k @param {readonly unknown[]} blocks @returns {bigint} */
+function xaAirPwfMemoRawPos(h, k, blocks, blkidx, unsafe) {
+  const hb = al_vec_ref(blocks, h);
+  const ps = xaAirBlkParams(hb);
+  const m = (
+    ((k < xaListLen(ps)) && (xaAirVParamFacts(nth(k, ps)) === null))
+      ? xaAirVParamName(nth(k, ps))
+      : null
+  );
+  const cl = (
+    (m === null)
+      ? null
+      : xaAirPwfMemoClassify(((xaAirPwfMemoOcc(blocks, 0n, al_len(blocks), mapPut(new Map(), m, true), null)).get(m) ?? null), m, xaAirBlkName(hb), k, blocks, [-1n, -1n, null])
+  );
+  const pr = (
+    ((cl === null) || (nth(0n, cl) < 0n) || (nth(2n, cl) === null) || pairp(tail(nth(2n, cl))))
+      ? -1n
+      : xaAirPwfMemoTestPos(nth(0n, cl), nth(1n, cl), head(nth(2n, cl)), m, ps, blocks, blkidx, unsafe)
+  );
+  if (((pr >= 0n) &&
+    al_truthy(xaAirPwfMemoPairsOkP(blocks, 0n, al_len(blocks), xaAirBlkName(hb), k, pr, m, xaAirVParamName(nth(pr, ps)))))) {
+    return pr;
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * True when every edge into the block named hn that passes the memo m at position k also passes the raw parameter
+ * rn at position pr, checked over the terminators of blocks[b..nb): the memo then always boxes the current raw value,
+ * or is nil.
+ */
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} k @param {bigint} pr */
+function xaAirPwfMemoPairsOkP(blocks, b, nb, hn, k, pr, m, rn) {
+  if ((b >= nb)) {
+    return true;
+  } else if (al_truthy((() => {
+    const term = xaAirBlkTerm(al_vec_ref(blocks, b));
+    return (
+      al_bool((!(term === null))) &&
+      al_bool((!(al_truthy(xaAirPwfMemoPairsOpsP(xaAirTermArgs(term), hn, k, pr, m, rn)))))
+    );
+  })())) {
+    return null;
+  } else {
+    return xaAirPwfMemoPairsOkP(blocks, al_wrap((b + 1n)), nb, hn, k, pr, m, rn);
+  }
+}
+
+/** xa-air-pwf-memo-pairs-ok-p over the terminator operands ops (`blk-ref` targets, alone or in a `sw-arm`). */
+/** @param {bigint} k @param {bigint} pr */
+function xaAirPwfMemoPairsOpsP(ops, hn, k, pr, m, rn) {
+  if ((ops === null)) {
+    return true;
+  } else {
+    const op = head(ops);
+    const br = (al_eq(xaAirVOpTag(op), sym("blk-ref")) ? op : ((al_eq(xaAirVOpTag(op), sym("sw-arm")) && al_eq(xaAirVOpTag(nth(2n, op)), sym("blk-ref"))) ? nth(2n, op) : null));
+    const args = (((!(br === null)) && al_equal(nth(1n, br), hn)) ? nth(2n, br) : null);
+    return (
+      al_truthy((
+        (args === null)
+          ? true
+          : (
+            (!(al_truthy(xaAirOptLicmSinkVarIsP(nth(k, args), m))))
+              ? true
+              : xaAirOptLicmSinkVarIsP(nth(pr, args), rn)
+          )
+      ))
+        ? xaAirPwfMemoPairsOpsP(tail(ops), hn, k, pr, m, rn)
+        : null
+    );
+  }
+}
+
+/**
+ * Raw parameter position for the nil test at index w of block x and the single other read kp of the memo m: the test
+ * is `(= (W i64) (l.val.bits m))`, `(= (C b1) (l.eq W (i 7)))` and the terminator `br C T F` of x (W and C read
+ * nowhere else), x lies off every cycle (it runs at most once per call), and the arms qualify
+ * (xa-air-pwf-memo-arms); else -1.
+ */
+/** @param {bigint} x @param {bigint} w @param {readonly unknown[]} blocks @returns {bigint} */
+function xaAirPwfMemoTestPos(x, w, kp, m, ps, blocks, blkidx, unsafe) {
+  const xb = al_vec_ref(blocks, x);
+  const insts = xaAirBlkInsts(xb);
+  const wn = xaAirVDstName(xaAirOptLicmSinkDst(al_vec_ref(insts, w)));
+  const term = xaAirBlkTerm(xb);
+  const targs = ((term === null) ? null : xaAirTermArgs(term));
+  const cn = (
+    ((!(wn === null)) && (xaListLen(targs) === 3n) && al_eq(xaAirVOpTag(head(targs)), sym("var")))
+      ? nth(1n, head(targs))
+      : null
+  );
+  const ow = (
+    (cn === null)
+      ? null
+      : xaAirPwfMemoOcc(blocks, 0n, al_len(blocks), mapPut(mapPut(new Map(), wn, true), cn, true), null)
+  );
+  if (((cn === null) || (!(al_equal(al_str(xaAirTermOp(term)), "br"))))) {
+    return -1n;
+  } else if ((!(al_truthy(xaAirPwfMemoEq7P((ow.get(wn) ?? null), wn, cn, insts, x))))) {
+    return -1n;
+  } else if ((!((xaListLen((ow.get(cn) ?? null)) === 1n) && al_equal(nth(2n, head((ow.get(cn) ?? null))), -1n)))) {
+    return -1n;
+  } else if (al_truthy(xaAirOptLicmSinkCycP(xaAirOptBlkSuccsOpt(xb, blkidx, null), x, -1n, new Map(), blocks, blkidx))) {
+    return -1n;
+  } else {
+    return xaAirPwfMemoArms(nth(1n, targs), nth(2n, targs), kp, m, ps, x, blocks, blkidx, unsafe);
+  }
+}
+
+/** True when the only read of wn (occurrences os) is `(= (C b1) (l.eq wn (i 7)))` in block x, C named cn. */
+/** @param {readonly unknown[]} insts @param {bigint} x */
+function xaAirPwfMemoEq7P(os, wn, cn, insts, x) {
+  const o = ((xaListLen(os) === 1n) ? head(os) : null);
+  const i = (((!(o === null)) && (nth(1n, o) === x) && numberp(nth(2n, o))) ? nth(2n, o) : -1n);
+  const ins = ((i >= 0n) ? al_vec_ref(insts, i) : null);
+  const ds = ((ins === null) ? null : xaAirOptLicmSinkDst(ins));
+  const args = ((ds === null) ? null : xaAirInstArgs(ins));
+  return (
+    (!(ds === null))
+      ? (
+        al_equal(xaAirVDstName(ds), cn)
+          ? (
+            al_equal(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.eq")
+              ? (
+                (xaListLen(args) === 2n)
+                  ? (
+                    al_truthy(xaAirOptLicmSinkVarIsP(head(args), wn))
+                      ? xaAirOptLicmSinkImmIsP(nth(1n, args), 7n)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Raw parameter position for the arms of the nil test in block x: the nil arm tr (a `blk-ref` without arguments)
+ * holds exactly the box triple of a raw `f64` parameter of the header (ps; its position is the result), runs its
+ * allocation where no raw pointer bits are live (it is not in the set unsafe) and joins the not-nil arm fr like m's
+ * other read kp does (xa-air-pwf-memo-join-p); else -1.
+ */
+/** @param {bigint} x @param {readonly unknown[]} blocks @returns {bigint} */
+function xaAirPwfMemoArms(tr, fr, kp, m, ps, x, blocks, blkidx, unsafe) {
+  const t0 = (
+    (al_eq(xaAirVOpTag(tr), sym("blk-ref")) && (nth(2n, tr) === null))
+      ? (blkidx.get(nth(1n, tr)) ?? null)
+      : null
+  );
+  const ti = (((t0 === null) || unsafe.has(t0)) ? null : t0);
+  const fi = (al_eq(xaAirVOpTag(fr), sym("blk-ref")) ? (blkidx.get(nth(1n, fr)) ?? null) : null);
+  const tb = ((ti === null) ? null : al_vec_ref(blocks, ti));
+  const tis = ((tb === null) ? null : xaAirBlkInsts(tb));
+  const bx = (((!(tis === null)) && (al_len(tis) === 3n)) ? xaAirOptLicmSinkBoxAt(tis, 0n, 3n) : null);
+  const xv = ((bx === null) ? null : nth(3n, xaAirInstArgs(al_vec_ref(tis, 1n))));
+  const pr = (al_eq(xaAirVOpTag(xv), sym("var")) ? xaAirPwfMemoPpos(ps, nth(1n, xv), 0n) : -1n);
+  if (((pr >= 0n) &&
+    (!(fi === null)) &&
+    al_equal(al_str(xaAirVParamType(nth(pr, ps))), "f64") &&
+    al_truthy(xaAirPwfMemoJoinP(xaAirBlkTerm(tb), head(bx), fr, fi, kp, m, x, blocks)))) {
+    return pr;
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * True when the nil arm's terminator tterm joins the not-nil arm fr (block fi) as m's other read kp does: either kp
+ * is m passed at position q of x's edge into fr and tterm jumps to fr with the same arguments but the box r at q, or
+ * kp is `ret m`, the whole of fr (entered from x without arguments), and tterm returns r.
+ */
+/** @param {bigint} fi @param {bigint} x @param {readonly unknown[]} blocks */
+function xaAirPwfMemoJoinP(tterm, r, fr, fi, kp, m, x, blocks) {
+  const where = nth(2n, kp);
+  const top = ((tterm === null) ? "" : al_str(xaAirTermOp(tterm)));
+  const targs = ((tterm === null) ? null : xaAirTermArgs(tterm));
+  const fb = al_vec_ref(blocks, fi);
+  const fterm = xaAirBlkTerm(fb);
+  const fargs = ((fterm === null) ? null : xaAirTermArgs(fterm));
+  if ((pairp(where) &&
+    (nth(1n, kp) === x) &&
+    al_equal(head(where), nth(1n, fr)) &&
+    al_equal(top, "jump") &&
+    (xaListLen(targs) === 1n) &&
+    al_eq(xaAirVOpTag(head(targs)), sym("blk-ref")) &&
+    al_equal(nth(1n, head(targs)), nth(1n, fr)))) {
+    return xaAirPwfMemoSameArgs(nth(2n, fr), nth(2n, head(targs)), tail(where), 0n, m, r);
+  } else if ((al_equal(where, -1n) &&
+    (nth(1n, kp) === fi) &&
+    (nth(2n, fr) === null) &&
+    al_equal(top, "ret") &&
+    (xaListLen(targs) === 1n) &&
+    al_truthy(xaAirOptLicmSinkVarIsP(head(targs), r)))) {
+    return (
+      (al_len(xaAirBlkInsts(fb)) === 0n)
+        ? (
+          al_equal(al_str(xaAirTermOp(fterm)), "ret")
+            ? ((xaListLen(fargs) === 1n) ? xaAirOptLicmSinkVarIsP(head(fargs), m) : null)
+            : null
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when the edge argument lists xs (of the test block) and ys (of the nil arm) agree everywhere but at position
+ * q (counting from k), where xs passes m and ys passes r.
+ */
+/** @param {bigint} q @param {bigint} k */
+function xaAirPwfMemoSameArgs(xs, ys, q, k, m, r) {
+  if (((xs === null) && (ys === null))) {
+    return true;
+  } else if (((xs === null) || (ys === null))) {
+    return null;
+  } else if ((k === q)) {
+    return (
+      al_truthy(xaAirOptLicmSinkVarIsP(head(xs), m))
+        ? (
+          al_truthy(xaAirOptLicmSinkVarIsP(head(ys), r))
+            ? xaAirPwfMemoSameArgs(tail(xs), tail(ys), q, al_wrap((k + 1n)), m, r)
+            : null
+        )
+        : null
+    );
+  } else {
+    return (
+      al_equal(head(xs), head(ys))
+        ? xaAirPwfMemoSameArgs(tail(xs), tail(ys), q, al_wrap((k + 1n)), m, r)
+        : null
+    );
+  }
+}
+
+/** True when every occurrence among os that lies in block b or s is an edge argument into block hn at position k. */
+/** @param {bigint} b @param {bigint} s @param {bigint} k */
+function xaAirPwfMemoOnlyP(os, b, s, hn, k) {
+  if ((os === null)) {
+    return true;
+  } else if (((!(nth(1n, head(os)) === b)) && (!(nth(1n, head(os)) === s)))) {
+    return xaAirPwfMemoOnlyP(tail(os), b, s, hn, k);
+  } else if (al_truthy((() => {
+    const w = nth(2n, head(os));
+    return (pairp(w) && (al_equal(head(w), hn) && al_bool((tail(w) === k))));
+  })())) {
+    return xaAirPwfMemoOnlyP(tail(os), b, s, hn, k);
+  } else {
+    return null;
+  }
+}
+
+/** Set of the blocks of the occurrence records os. */
+function xaAirPwfMemoBlks(os, acc) {
+  if ((os === null)) {
+    return acc;
+  } else {
+    return xaAirPwfMemoBlks(tail(os), mapPut(acc, nth(1n, head(os)), true));
+  }
+}
+
+/**
+ * True when a walk over successors from the blocks wl reaches a block of the set us without entering block b: the box
+ * defined in b (read in us) is then still live where the walk starts (the header), so a nil memo there could give
+ * one value two boxes. A path through b meets a fresh definition of the box instead.
+ */
+/** @param {bigint} b @param {readonly unknown[]} blocks */
+function xaAirPwfMemoLiveP(wl, b, us, seen, blocks, blkidx) {
+  if ((wl === null)) {
+    return null;
+  } else if (((head(wl) === b) || seen.has(head(wl)))) {
+    return xaAirPwfMemoLiveP(tail(wl), b, us, seen, blocks, blkidx);
+  } else if (us.has(head(wl))) {
+    return true;
+  } else {
+    return xaAirPwfMemoLiveP(xaRevPrepend(xaAirOptBlkSuccsOpt(al_vec_ref(blocks, head(wl)), blkidx, null), tail(wl)), b, us, mapPut(seen, head(wl), true), blocks, blkidx);
+  }
+}
+
+/** True when block b is the only predecessor in the list ps. */
+/** @param {bigint} b */
+function xaAirPwfMemoSolePredP(ps, b) {
+  if ((ps === null)) {
+    return true;
+  } else if ((head(ps) === b)) {
+    return xaAirPwfMemoSolePredP(tail(ps), b);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Memo-nil edges of box candidate c among its occurrences os (all occurrences: oc): `(s hn k r xr pr)` for each edge
+ * argument r of block s at position k into block hn whose parameter there is a pure memo pairing the raw position pr
+ * (cache mc: "h:k" -> pr), when s is r's block or its single successor, r has no other read in either, and r is dead
+ * at hn (xa-air-pwf-memo-live-p). Prepended to acc; returns `(acc . mc)`.
+ */
+/** @param {readonly unknown[]} blocks */
+function xaAirPwfMemoCand(c, os, oc, blocks, blkidx, preds, mc, unsafe, acc) {
+  if ((os === null)) {
+    return cons(acc, mc);
+  } else {
+    const where = nth(2n, head(os));
+    const s = nth(1n, head(os));
+    const h = (pairp(where) ? (blkidx.get(head(where)) ?? null) : null);
+    const key = ((h === null) ? "" : (numberToString(h) + (":" + numberToString(tail(where)))));
+    const pr = ((h === null) ? -1n : (mc.has(key) ? (mc.get(key) ?? null) : xaAirPwfMemoRawPos(h, tail(where), blocks, blkidx, unsafe)));
+    const xop = nth(
+      3n,
+      xaAirInstArgs(al_vec_ref(xaAirBlkInsts(al_vec_ref(blocks, nth(2n, c))), al_wrap((nth(3n, c) + 1n))))
+    );
+    const xr = (al_eq(xaAirVOpTag(xop), sym("var")) ? nth(1n, xop) : null);
+    const ok = (
+      (pr >= 0n)
+        ? (
+          (!(xr === null))
+            ? (
+              al_truthy((
+                (s === nth(2n, c))
+                  ? true
+                  : (
+                    pairp((preds.get(s) ?? null))
+                      ? xaAirPwfMemoSolePredP((preds.get(s) ?? null), nth(2n, c))
+                      : null
+                  )
+              ))
+                ? (
+                  al_truthy(xaAirPwfMemoOnlyP((oc.get(nth(0n, c)) ?? null), nth(2n, c), s, head(where), tail(where)))
+                    ? al_bool((!(al_truthy(xaAirPwfMemoLiveP([h], nth(2n, c), xaAirPwfMemoBlks((oc.get(nth(0n, c)) ?? null), new Map()), new Map(), blocks, blkidx)))))
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xaAirPwfMemoCand(c, tail(os), oc, blocks, blkidx, preds, ((h === null) ? mc : mapPut(mc, key, pr)), unsafe, (al_truthy(ok) ? cons([s, head(where), tail(where), nth(0n, c), xr, pr], acc) : acc));
+  }
+}
+
+/** Memo-nil plan over the candidates: block -> list of its edges `(s hn k r xr pr)` (xa-air-pwf-memo-cand). */
+/** @param {readonly unknown[]} blocks */
+function xaAirPwfMemoPlan(cands, oc, blocks, blkidx, preds, mc, unsafe, acc) {
+  if ((cands === null)) {
+    return acc;
+  } else {
+    const r = xaAirPwfMemoCand(head(cands), (oc.get(nth(0n, head(cands))) ?? null), oc, blocks, blkidx, preds, mc, unsafe, null);
+    return xaAirPwfMemoPlan(tail(cands), oc, blocks, blkidx, preds, tail(r), unsafe, xaAirPwfMemoAdd(head(r), acc));
+  }
+}
+
+/** Adds the edges es to the plan acc, keyed by their block. */
+function xaAirPwfMemoAdd(es, acc) {
+  if ((es === null)) {
+    return acc;
+  } else {
+    return xaAirPwfMemoAdd(tail(es), mapPut(acc, head(head(es)), cons(head(es), (acc.get(head(head(es))) ?? null))));
+  }
+}
+
+/** args with position k replaced by v (from position i). */
+/** @param {bigint} k @param {bigint} i */
+function xaAirPwfMemoSetNth(args, k, v, i, acc) {
+  if ((args === null)) {
+    return reverse(acc);
+  } else if ((i === k)) {
+    return xaAirPwfMemoSetNth(tail(args), k, v, al_wrap((i + 1n)), cons(v, acc));
+  } else {
+    return xaAirPwfMemoSetNth(tail(args), k, v, al_wrap((i + 1n)), cons(head(args), acc));
+  }
+}
+
+/**
+ * Edge arguments args into block hn with each memo-nil edge of es that matches (its box at k, its raw value at pr)
+ * passing the nil constant nv at k.
+ */
+function xaAirPwfMemoRwArgs(hn, args, es, nv) {
+  if ((es === null)) {
+    return args;
+  } else if (al_truthy((() => {
+    const e = head(es);
+    return (
+      al_equal(nth(1n, e), hn)
+        ? (
+          al_truthy(xaAirOptLicmSinkVarIsP(nth(nth(2n, e), args), nth(3n, e)))
+            ? xaAirOptLicmSinkVarIsP(nth(nth(5n, e), args), nth(4n, e))
+            : null
+        )
+        : null
+    );
+  })())) {
+    return xaAirPwfMemoRwArgs(hn, xaAirPwfMemoSetNth(args, nth(2n, head(es)), [sym("var"), nv], 0n, null), tail(es), nv);
+  } else {
+    return xaAirPwfMemoRwArgs(hn, args, tail(es), nv);
+  }
+}
+
+/**
+ * Terminator operand op with the memo-nil edges es applied: a `blk-ref` (alone or as a `sw-arm` target) gets its
+ * arguments rewritten (xa-air-pwf-memo-rw-args); any other operand is returned as is.
+ */
+function xaAirPwfMemoRwOp(op, es, nv) {
+  if (al_eq(xaAirVOpTag(op), sym("blk-ref"))) {
+    return [sym("blk-ref"), nth(1n, op), xaAirPwfMemoRwArgs(nth(1n, op), nth(2n, op), es, nv)];
+  } else if ((al_eq(xaAirVOpTag(op), sym("sw-arm")) && al_eq(xaAirVOpTag(nth(2n, op)), sym("blk-ref")))) {
+    const br = nth(2n, op);
+    return [
+      sym("sw-arm"),
+      nth(1n, op),
+      [sym("blk-ref"), nth(1n, br), xaAirPwfMemoRwArgs(nth(1n, br), nth(2n, br), es, nv)]
+    ];
+  } else {
+    return op;
+  }
+}
+
+/** Terminator operands ops with the memo-nil edges es applied (xa-air-pwf-memo-rw-op). */
+function xaAirPwfMemoRwOps(ops, es, nv, acc) {
+  if ((ops === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirPwfMemoRwOps(tail(ops), es, nv, cons(xaAirPwfMemoRwOp(head(ops), es, nv), acc));
+  }
+}
+
+/**
+ * Applies the memo-nil plan to blocks[b..nb): each planned block ends with a fresh `(h.const nil)` that its edges pass
+ * (names from id, kept clear of valtbl). Returns the new block vector.
+ */
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} id */
+function xaAirPwfMemoApply(blocks, b, nb, plan, valtbl, id, acc) {
+  if ((b >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const es = (plan.get(b) ?? null);
+    if ((es === null)) {
+      return xaAirPwfMemoApply(blocks, al_wrap((b + 1n)), nb, plan, valtbl, id, cons(blk, acc));
+    } else {
+      const fr = xaAirOptFreshVar("kn_", id, valtbl);
+      const insts = xaAirBlkInsts(blk);
+      const term = xaAirBlkTerm(blk);
+      const nc = xaAirMkInst([[head(fr), "val"]], "h.const", [[sym("imm-nil")]], [["tag", 7n]], null, null);
+      const ninsts = xaAirListToVec(xaAppendFast(xaAirOptLicmVecToList(insts, al_wrap((al_len(insts) - 1n)), null), [nc]));
+      const nterm = xaAirMkTerm(
+        xaAirTermOp(term),
+        xaAirPwfMemoRwOps(xaAirTermArgs(term), es, head(fr), null),
+        xaAirTermSrc(term),
+        xaAirTermAttrs(term)
+      );
+      return xaAirPwfMemoApply(blocks, al_wrap((b + 1n)), nb, plan, valtbl, tail(fr), cons(
+        xaAirMkBlk(
+          xaAirBlkId(blk),
+          xaAirBlkName(blk),
+          xaAirBlkParams(blk),
+          ninsts,
+          nterm,
+          xaAirBlkAttrs(blk)
+        ),
+        acc
+      ));
+    }
+  }
+}
+
+/** Name set of the boxes of the candidates. */
+function xaAirPwfMemoNames(cands, acc) {
+  if ((cands === null)) {
+    return acc;
+  } else {
+    return xaAirPwfMemoNames(tail(cands), mapPut(acc, nth(0n, head(cands)), true));
+  }
+}
+
+/**
+ * Blocks with the memo-nil edges of the candidates applied (see the section header), or blocks itself; no re-boxing
+ * site may sit in a block of the set unsafe (xa-air-pwf-gc-unsafe).
+ */
+/** @param {readonly unknown[]} blocks @param {bigint} nb */
+function xaAirPwfMemoRun(blocks, nb, cands, blkidx, valtbl, unsafe) {
+  const oc = xaAirPwfMemoOcc(blocks, 0n, nb, xaAirPwfMemoNames(cands, new Map()), null);
+  const plan = xaAirPwfMemoPlan(cands, oc, blocks, blkidx, nth(0n, xaAirOptBlksPri(blocks, blkidx)), new Map(), unsafe, new Map());
+  if ((al_len(plan) === 0n)) {
+    return blocks;
+  } else {
+    return xaAirPwfMemoApply(blocks, 0n, nb, plan, valtbl, 0n, null);
+  }
+}
+
+/** True when an operand is a variable of the taint set tm (a raw value that may hold moving-GC pointer bits). */
+function xaAirPwfGcTaintedOpndP(op, tm) {
+  return (al_eq(xaAirVOpTag(op), sym("var")) && al_bool(tm.has(xaAirVOpArg1(op))));
+}
+
+/** True when some operand of ops is tainted (xa-air-pwf-gc-tainted-opnd-p). */
+function xaAirPwfGcAnyTaintedP(ops, tm) {
+  if ((ops === null)) {
+    return null;
+  } else if (al_truthy(xaAirPwfGcTaintedOpndP(head(ops), tm))) {
+    return true;
+  } else {
+    return xaAirPwfGcAnyTaintedP(tail(ops), tm);
+  }
+}
+
+/**
+ * True when a value of type ty is raw bits that a moving GC does not update: anything but `val` (rooted), `b1` and
+ * `ptr` (which never crosses a block, rule P1).
+ */
+function xaAirPwfGcRawTyP(ty) {
+  const s = al_str(ty);
+  return al_bool((!(al_equal(s, "val") || al_equal(s, "b1") || al_equal(s, "ptr"))));
+}
+
+/** True when an operand is an immediate within the low 3 tag bits (0..7). */
+function xaAirPwfGcLowImmP(op) {
+  return (
+    al_eq(xaAirVOpTag(op), sym("imm-i")) &&
+    (
+      numberp(xaAirVOpArg1(op)) &&
+      (al_bool((xaAirVOpArg1(op) >= 0n)) && al_bool((xaAirVOpArg1(op) <= 7n)))
+    )
+  );
+}
+
+/**
+ * True when instruction ins (opcode opstr) yields pointer bits: `l.val.bits` of a `val` not proven a non-pointer (by
+ * its facts in valtbl or a definition in the set np), `l.ptr.to.i64`, the heap pointer or limit, or any other non-load
+ * instruction with a tainted operand (set tm), except `(l.and w m)` with 0 <= m <= 7: an object moves to another
+ * 8-aligned address, so its tag bits stay.
+ */
+function xaAirPwfGcTaintsP(ins, opstr, tm, np, valtbl) {
+  const args = xaAirInstArgs(ins);
+  if (al_equal(opstr, "l.val.bits")) {
+    const a = (pairp(args) ? head(args) : null);
+    return (
+      al_eq(xaAirVOpTag(a), sym("var")) &&
+      (
+        al_bool((!np.has(xaAirVOpArg1(a)))) &&
+        al_bool((!(al_truthy(xaAirOptLicmNonptrFactsP(xaAirOptLicmFactsOf(xaAirVOpArg1(a), valtbl))))))
+      )
+    );
+  } else if ((al_equal(opstr, "l.ptr.to.i64") || al_equal(opstr, "l.hp.get") || al_equal(opstr, "l.hl.get"))) {
+    return true;
+  } else if ((al_truthy(stringEqAt(opstr, 0n, "l.load")) || al_equal(opstr, "l.tc.load"))) {
+    return null;
+  } else if ((al_equal(opstr, "l.and") &&
+    pairp(args) &&
+    pairp(tail(args)) &&
+    (al_truthy(xaAirPwfGcLowImmP(head(args))) || al_truthy(xaAirPwfGcLowImmP(nth(1n, args)))))) {
+    return null;
+  } else {
+    return xaAirPwfGcAnyTaintedP(args, tm);
+  }
+}
+
+/** tm with every raw-typed destination of ds added. */
+function xaAirPwfGcTaintDsts(ds, tm) {
+  if ((ds === null)) {
+    return tm;
+  } else if (al_truthy(xaAirPwfGcRawTyP(xaAirVDstType(head(ds))))) {
+    return xaAirPwfGcTaintDsts(tail(ds), mapPut(tm, xaAirVDstName(head(ds)), true));
+  } else {
+    return xaAirPwfGcTaintDsts(tail(ds), tm);
+  }
+}
+
+/** Taint of the instructions insts[i..n) (see xa-air-pwf-gc-taints-p), added to tm. */
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
+function xaAirPwfGcTaintInsts(insts, i, n, tm, np, valtbl) {
+  if ((i >= n)) {
+    return tm;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const ds = xaAirInstDsts(ins);
+    return xaAirPwfGcTaintInsts(insts, al_wrap((i + 1n)), n, (
+      (pairp(ds) &&
+        al_truthy(xaAirPwfGcTaintsP(ins, xaAirOptLicmOpstr(xaAirInstOp(ins)), tm, np, valtbl)))
+        ? xaAirPwfGcTaintDsts(ds, tm)
+        : tm
+    ), np, valtbl);
+  }
+}
+
+/** tm with each raw-typed parameter of ps added whose edge argument (args, in order) is tainted. */
+function xaAirPwfGcTaintParams(ps, args, tm) {
+  if (((ps === null) || (args === null))) {
+    return tm;
+  } else if ((al_truthy(xaAirPwfGcRawTyP(xaAirVParamType(head(ps)))) &&
+    al_truthy(xaAirPwfGcTaintedOpndP(head(args), tm)))) {
+    return xaAirPwfGcTaintParams(tail(ps), tail(args), mapPut(tm, xaAirVParamName(head(ps)), true));
+  } else {
+    return xaAirPwfGcTaintParams(tail(ps), tail(args), tm);
+  }
+}
+
+/** Taint of the block parameters fed by the edges among terminator operands ops (`blk-ref` and `sw-arm` targets). */
+/** @param {readonly unknown[]} blocks */
+function xaAirPwfGcTaintEdges(ops, tm, blocks, blkidx) {
+  if ((ops === null)) {
+    return tm;
+  } else {
+    const op = head(ops);
+    if (al_eq(xaAirVOpTag(op), sym("blk-ref"))) {
+      const bi = (blkidx.get(nth(1n, op)) ?? null);
+      return xaAirPwfGcTaintEdges(tail(ops), (
+        (bi === null)
+          ? tm
+          : xaAirPwfGcTaintParams(xaAirBlkParams(al_vec_ref(blocks, bi)), nth(2n, op), tm)
+      ), blocks, blkidx);
+    } else if (al_eq(xaAirVOpTag(op), sym("sw-arm"))) {
+      return xaAirPwfGcTaintEdges(cons(nth(2n, op), tail(ops)), tm, blocks, blkidx);
+    } else {
+      return xaAirPwfGcTaintEdges(tail(ops), tm, blocks, blkidx);
+    }
+  }
+}
+
+/** Set of the `val`s that non-pointer instructions (xa-air-opt-licm-nonptr-def-p) define in insts[i..n), added to acc. */
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
+function xaAirPwfGcNpInsts(insts, i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const ds = xaAirOptLicmSinkDst(ins);
+    return xaAirPwfGcNpInsts(insts, al_wrap((i + 1n)), n, (
+      ((!(ds === null)) &&
+        al_truthy(xaAirOptLicmNonptrDefP(xaAirOptLicmOpstr(xaAirInstOp(ins)), xaAirInstArgs(ins))))
+        ? mapPut(acc, xaAirVDstName(ds), true)
+        : acc
+    ));
+  }
+}
+
+/** xa-air-pwf-gc-np-insts over blocks[b..nb). */
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
+function xaAirPwfGcNpBlks(blocks, b, nb, acc) {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirPwfGcNpBlks(blocks, al_wrap((b + 1n)), nb, xaAirPwfGcNpInsts(insts, 0n, al_len(insts), acc));
+  }
+}
+
+/** One taint round over blocks[b..nb): instructions in order, then the edges into block parameters. */
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
+function xaAirPwfGcTaintBlks(blocks, b, nb, tm, np, valtbl, blkidx) {
+  if ((b >= nb)) {
+    return tm;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const tm1 = xaAirPwfGcTaintInsts(insts, 0n, al_len(insts), tm, np, valtbl);
+    const term = xaAirBlkTerm(blk);
+    return xaAirPwfGcTaintBlks(blocks, al_wrap((b + 1n)), nb, ((term === null) ? tm1 : xaAirPwfGcTaintEdges(xaAirTermArgs(term), tm1, blocks, blkidx)), np, valtbl, blkidx);
+  }
+}
+
+/**
+ * Taint set of a function: the raw values that may hold moving-GC pointer bits, a fixpoint of
+ * xa-air-pwf-gc-taint-blks (the set only grows); np is xa-air-pwf-gc-np-blks of the whole function.
+ */
+/** @param {readonly unknown[]} blocks @param {bigint} nb */
+function xaAirPwfGcTaint(blocks, nb, np, valtbl, blkidx, tm) {
+  const tm1 = xaAirPwfGcTaintBlks(blocks, 0n, nb, tm, np, valtbl, blkidx);
+  if ((al_len(tm1) === al_len(tm))) {
+    return tm1;
+  } else {
+    return xaAirPwfGcTaint(blocks, nb, np, valtbl, blkidx, tm1);
+  }
+}
+
+/** Tainted operands among ops (edge arguments included) that the set def does not hold, added to the set acc. */
+function xaAirPwfGcExposedOps(ops, tm, def, acc) {
+  if ((ops === null)) {
+    return acc;
+  } else {
+    const op = head(ops);
+    if ((!pairp(op))) {
+      return xaAirPwfGcExposedOps(tail(ops), tm, def, acc);
+    } else if (al_eq(head(op), sym("var"))) {
+      return xaAirPwfGcExposedOps(tail(ops), tm, def, ((tm.has(nth(1n, op)) && (!(def.has(nth(1n, op))))) ? mapPut(acc, nth(1n, op), true) : acc));
+    } else if (al_eq(head(op), sym("blk-ref"))) {
+      return xaAirPwfGcExposedOps(xaRevPrepend(nth(2n, op), tail(ops)), tm, def, acc);
+    } else if (al_eq(head(op), sym("sw-arm"))) {
+      return xaAirPwfGcExposedOps(cons(nth(2n, op), tail(ops)), tm, def, acc);
+    } else {
+      return xaAirPwfGcExposedOps(tail(ops), tm, def, acc);
+    }
+  }
+}
+
+/** Set of the destination names of ds added to acc. */
+function xaAirPwfGcDefDsts(ds, acc) {
+  if ((ds === null)) {
+    return acc;
+  } else {
+    return xaAirPwfGcDefDsts(tail(ds), mapPut(acc, xaAirVDstName(head(ds)), true));
+  }
+}
+
+/**
+ * `(ub . db)` of a block from insts[i..n) and its terminator term: ub the tainted values it reads before any
+ * definition in the block (its parameters count as read), db the names its instructions define.
+ */
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
+function xaAirPwfGcUbdb(insts, i, n, term, tm, ub, db) {
+  if ((i >= n)) {
+    return cons(((term === null) ? ub : xaAirPwfGcExposedOps(xaAirTermArgs(term), tm, db, ub)), db);
+  } else {
+    const ins = al_vec_ref(insts, i);
+    return xaAirPwfGcUbdb(insts, al_wrap((i + 1n)), n, term, tm, xaAirPwfGcExposedOps(xaAirInstArgs(ins), tm, db, ub), xaAirPwfGcDefDsts(xaAirInstDsts(ins), db));
+  }
+}
+
+/** The members of the set s that the set db does not hold, added to acc (keys ks of s). */
+function xaAirPwfGcMinus(ks, db, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else if (db.has(head(ks))) {
+    return xaAirPwfGcMinus(tail(ks), db, acc);
+  } else {
+    return xaAirPwfGcMinus(tail(ks), db, mapPut(acc, head(ks), true));
+  }
+}
+
+/** Union of the live-in sets lin of the blocks of the successor list ss, added to acc. */
+function xaAirPwfGcOut(ss, lin, acc) {
+  if ((ss === null)) {
+    return acc;
+  } else {
+    const s = (lin.get(head(ss)) ?? null);
+    return xaAirPwfGcOut(tail(ss), lin, ((s === null) ? acc : xaAirPwfGcMinus(mapKeys(s), new Map(), acc)));
+  }
+}
+
+/**
+ * Tainted values live at the top of block b, after its parameters: ub(b) and the values live out of b that b does
+ * not define (ubdm: block -> `(ub . db)`, lin: block -> live-in set).
+ */
+/** @param {bigint} b @param {readonly unknown[]} blocks */
+function xaAirPwfGcTop(b, blocks, blkidx, ubdm, lin) {
+  const ud = (ubdm.get(b) ?? null);
+  return xaAirPwfGcMinus(mapKeys(xaAirPwfGcOut(xaAirOptBlkSuccsOpt(al_vec_ref(blocks, b), blkidx, null), lin, new Map())), tail(ud), head(ud));
+}
+
+/**
+ * One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
+ * set (xa-air-pwf-gc-top) without its own parameters; the sets only grow.
+ */
+/** @param {readonly unknown[]} blocks */
+function xaAirPwfGcLiveRound(ord, blocks, blkidx, ubdm, lin, changed) {
+  if ((ord === null)) {
+    return cons(lin, changed);
+  } else {
+    const b = head(ord);
+    const top = xaAirPwfGcTop(b, blocks, blkidx, ubdm, lin);
+    const in_ = xaAirPwfGcMinus(mapKeys(top), xaAirPwfGcParamSet(xaAirBlkParams(al_vec_ref(blocks, b)), new Map()), new Map());
+    const old = (lin.get(b) ?? null);
+    if ((al_len(in_) > ((old === null) ? 0n : al_len(old)))) {
+      return xaAirPwfGcLiveRound(tail(ord), blocks, blkidx, ubdm, mapPut(lin, b, in_), true);
+    } else {
+      return xaAirPwfGcLiveRound(tail(ord), blocks, blkidx, ubdm, lin, changed);
+    }
+  }
+}
+
+/** Set of the names of a parameter list, added to acc. */
+function xaAirPwfGcParamSet(ps, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    return xaAirPwfGcParamSet(tail(ps), mapPut(acc, xaAirVParamName(head(ps)), true));
+  }
+}
+
+/** Fixpoint of xa-air-pwf-gc-live-round. */
+/** @param {readonly unknown[]} blocks */
+function xaAirPwfGcLiveFix(ord, blocks, blkidx, ubdm, lin) {
+  const r = xaAirPwfGcLiveRound(ord, blocks, blkidx, ubdm, lin, null);
+  if (al_truthy(tail(r))) {
+    return xaAirPwfGcLiveFix(ord, blocks, blkidx, ubdm, head(r));
+  } else {
+    return head(r);
+  }
+}
+
+/** Block -> `(ub . db)` map (xa-air-pwf-gc-ubdb) of the blocks of the list ord. */
+/** @param {readonly unknown[]} blocks */
+function xaAirPwfGcUbdm(ord, blocks, tm, acc) {
+  if ((ord === null)) {
+    return acc;
+  } else {
+    const blk = al_vec_ref(blocks, head(ord));
+    const insts = xaAirBlkInsts(blk);
+    return xaAirPwfGcUbdm(tail(ord), blocks, tm, mapPut(acc, head(ord), xaAirPwfGcUbdb(insts, 0n, al_len(insts), xaAirBlkTerm(blk), tm, new Map(), new Map())));
+  }
+}
+
+/** Set of the blocks of ord whose top (xa-air-pwf-gc-top) holds a live tainted value, added to acc. */
+/** @param {readonly unknown[]} blocks */
+function xaAirPwfGcUnsafeSet(ord, blocks, blkidx, ubdm, lin, acc) {
+  if ((ord === null)) {
+    return acc;
+  } else {
+    return xaAirPwfGcUnsafeSet(tail(ord), blocks, blkidx, ubdm, lin, (
+      (al_len(xaAirPwfGcTop(head(ord), blocks, blkidx, ubdm, lin)) > 0n)
+        ? mapPut(acc, head(ord), true)
+        : acc
+    ));
+  }
+}
+
+/**
+ * Blocks where a new allocation at the top would be a safepoint crossed by raw pointer bits (taint set tm): after a
+ * moving GC there, such a value would still hold the object's old address. rpo is the reachable block order.
+ */
+/** @param {readonly unknown[]} blocks */
+function xaAirPwfGcUnsafe(rpo, blocks, blkidx, tm) {
+  const ord = reverse(rpo);
+  const ubdm = xaAirPwfGcUbdm(ord, blocks, tm, new Map());
+  return xaAirPwfGcUnsafeSet(ord, blocks, blkidx, ubdm, xaAirPwfGcLiveFix(ord, blocks, blkidx, ubdm, new Map()), new Map());
 }
 
