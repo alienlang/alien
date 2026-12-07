@@ -165,6 +165,7 @@
 (def xcb-cmp-src (a b (same-p bool))
   (cond
     (same-p (list "eq"))
+    ((and (not (null (xct-so a))) (not (null (xct-so b))) (fx= (xct-so a) (xct-so b))) (list "eq"))
     ((and (xct-known-p a) (xct-known-p b)) (list "vals" (xct-ko a) (xct-ko b)))
     ((not (fx= (fxor (fxand (xct-kz a) (xct-ko b)) (fxand (xct-ko a) (xct-kz b))) 0)) (list "zf" 0))
     (t nil)))
@@ -584,19 +585,60 @@
            (values c (xcb-set (xcb-set-sp st (fx+ sp 8)) (nth 1 ins) v) 0 nil))))
       (t (values (xct-viol c (cat (xcb-where c idx) ": unmodeled MIR opcode " (str op) " (fail closed)")) st 3 nil)))))
 
+;; Pseudo-register key under which a path tracks the last value it stored into thread-context word off: the
+;; multi-value count and marker (216, 224) and the GC-scanned value slots (multi-value roots, extra arguments), or nil.
+;; The key travels with the register map into callees (which read their extra arguments through it) and back with
+;; their exit state (multi-value results), is rebased like any frame address, joins to top when paths disagree on
+;; whether they wrote it, and is dropped at every runtime helper call.
+(def xcb-tc-key ((off i64))
+  (if (or (fx= off 216) (fx= off 224) (xct-tc-val-slot-p off)) (cat "tc" (str off)) nil))
+
+;; Record a w=8 store of v to thread-context word off in the path-tracked pseudo registers.
+(def xcb-tc-path-store (st (off i64) v)
+  (let ((k (xcb-tc-key off)))
+    (if (null k) st (vec (put (at st 0) k v) (at st 1) (at st 2) (at st 3)))))
+
+;; Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
+;; the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere.
+(def xcb-tc-path-load ((c xai-cfg-map) st (off i64) (where str))
+  (let* ((k (xcb-tc-key off))
+         (v (if (null k) nil (get (at st 0) k))))
+    (if (or (null v) (xct-top-like-p v))
+      (xct-tc-load c off where)
+      (values c v))))
+
+;; True when v carries no more information than fail-closed top (what a join with a path lacking the key yields).
+(def xct-top-like-p (v) -> bool
+  (and (xct-s v) (fx= (xct-kz v) 0) (fx= (xct-ko v) 0) (not (null (xct-rs v))) (has (xct-rs v) "unk")))
+
+;; Forget every path-tracked thread-context word (a runtime helper may rewrite any of them).
+(def xcb-drop-tc (st)
+  (vec (xav-list-fold (lambda ((acc xct-amap) k) -> xct-amap (if (and (stringp k) (xav-str-starts-with-p k "tc")) (del acc k) acc))
+                      (at st 0) (map-keys (at st 0)))
+       (at st 1) (at st 2) (at st 3)))
+
 ;; GS (thread control block) and RIP-relative global accesses.
 (def xcb-step-global ((c xai-cfg-map) st ins (idx i64))
   (let ((op (nth 0 ins)))
     (cond
-      ((fx= op 70) (values c (xcb-set-vn st (nth 1 ins) (get-or (get c "gs") (nth 2 ins) (xct-pub)) (xcb-fresh idx)) 0 nil))
+      ((fx= op 70)
+       (bind (c1 v) (xcb-tc-path-load c st (nth 2 ins) (xcb-where c idx))
+         (values c1 (xcb-set-vn st (nth 1 ins) v (xcb-fresh idx)) 0 nil)))
       ((fx= op 71)
-       (let ((c1 (if (xct-s (xcb-reg st (nth 2 ins))) (xct-viol c (cat (xcb-where c idx) ": secret store into the thread control block")) c)))
-         (values (put c1 "gs" (put (get c1 "gs") (nth 1 ins) (xct-join (get (get c1 "gs") (nth 1 ins)) (xcb-reg st (nth 2 ins))))) st 0 nil)))
-      ((fx= op 150) (values (put c "gs" (put (get c "gs") (nth 1 ins) (xct-join (get (get c "gs") (nth 1 ins)) (xct-const (nth 2 ins))))) st 0 nil))
+       (let* ((v (xcb-reg st (nth 2 ins)))
+              (c1 (if (and (xct-s v) (not (xct-tc-fix-slot-p (nth 1 ins) v)))
+                    (xct-viol c (cat (xcb-where c idx) ": secret store into the thread control block"))
+                    c)))
+         (values (put c1 "gs" (put (get c1 "gs") (nth 1 ins) (xct-join (get (get c1 "gs") (nth 1 ins)) v)))
+                 (xcb-tc-path-store st (nth 1 ins) v) 0 nil)))
+      ((fx= op 150)
+       (values (put c "gs" (put (get c "gs") (nth 1 ins) (xct-join (get (get c "gs") (nth 1 ins)) (xct-const (nth 2 ins)))))
+               (xcb-tc-path-store st (nth 1 ins) (xct-const (nth 2 ins))) 0 nil))
       ((fx= op 15) (values c (xcb-set st (nth 1 ins) (xct-ptr-av (cat "g:" (str (nth 2 ins))) "obj")) 0 nil))
-      ((or (fx= op 16) (fx= op 180))
+      ((fx= op 16) (values c (xcb-set-vn st (nth 1 ins) (xct-cell-load-av c (nth 2 ins)) (xcb-fresh idx)) 0 nil))
+      ((fx= op 180)
        (bind (s fx) (xct-rg-read-loop c (list (cat "g:" (str (nth 2 ins)))) nil nil t)
-         (values c (xcb-set-vn st (fx+ (nth 1 ins) (if (fx= op 180) 16 0)) (xct-mk s 0 0 nil fx (xct-unk-rs) nil) (xcb-fresh idx)) 0 nil)))
+         (values c (xcb-set-vn st (fx+ (nth 1 ins) 16) (xct-mk s 0 0 nil fx (xct-unk-rs) nil) (xcb-fresh idx)) 0 nil)))
       (t (values (xct-rg-write-loop c (list (cat "g:" (str (nth 1 ins)))) nil (xct-store-taint c (xcb-reg st (nth 2 ins))) nil) st 0 nil)))))
 
 ;; SSE/AVX register forms: integer SIMD is data flow; floating-point arithmetic on secrets is a sink.
@@ -671,7 +713,7 @@
       ((null r) (values c2 nil))
       (t
        (bind (gset gclr xset xclr) (xav-call-clobber-masks name (get c "rt") (map))
-         (let ((st2 (xcb-clobber (xcb-clobber st gset 0 0) xset 16 0)))
+         (let ((st2 (xcb-clobber (xcb-clobber (xcb-drop-tc st) gset 0 0) xset 16 0)))
            (values c2 (xcb-set-flags (xcb-set st2 0 r) t nil))))))))
 
 ;; Rebase stack-offset pointers in a register map by -delta (into a callee frame) or +delta (back to the caller,
@@ -970,14 +1012,15 @@
         ((fx> n 40) (put c2 "viol" (cons (cat "[B] " lbl ": interprocedural taint rounds did not converge (fail closed)") (get c2 "viol"))))
         (t (xcb-rounds c2 lbl st (fx+ n 1)))))))
 
-;; Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (more than six arguments are not modeled),
-;; every other register public, rsp at offset 0.
+;; Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (later arguments are seeded into the
+;; extra-argument words by xcb-seed-extra-args), the pinned heap pointer r12 a public pointer into the "hp" region
+;; of inline-allocated objects, every other register public, rsp at offset 0.
 (def xcb-entry-state ((avs list))
   (let* ((regs (xav-list-fold (lambda ((acc xct-amap) (r i64)) -> xct-amap (put acc r (xct-pub))) (map)
                               (list 0 1 2 3 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)))
          (argr (list 7 6 2 1 8 9))
          (regs2 (xcb-bind-arg-regs regs argr avs)))
-    (vec (put regs2 4 (xct-mk nil 0 0 nil nil nil 0)) (vec nil nil nil) (map) (map))))
+    (vec (put (put regs2 12 (xct-hp-av)) 4 (xct-mk nil 0 0 nil nil nil 0)) (vec nil nil nil) (map) (map))))
 
 ;; Place argument values into argument registers.
 (def xcb-bind-arg-regs ((regs xct-amap) (rs list) (avs list)) -> xct-amap
@@ -1012,16 +1055,36 @@
             ((and (not (null by-air)) (not (fx= (xav-list-len labels) (xav-list-len lnames))))
              (values nil (cat "AIR-L/MIR function count mismatch (" (str (xav-list-len lnames)) " vs " (str (xav-list-len labels))
                               "): cannot map " want " to its MIR label") nil))
-            ((xav-list-any-p (lambda (i) -> bool (fx>= i (if (equal arch "a64") 8 6))) idxs)
-             (values nil (cat want ": secret parameter index >= " (if (equal arch "a64") "8" "6")
-                              " (stack-passed arguments are not modeled at Level B)") nil))
+            ((and (xav-list-any-p (lambda (i) -> bool (fx>= i (xcb-nreg arch))) idxs) (or (null f) (not (xcb-gpr-params-p (nth 2 f)))))
+             (values nil (cat want ": secret parameter index >= " (str (xcb-nreg arch))
+                              " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)") nil))
             ((xav-list-any-p (lambda (i) -> bool (fx>= i (xav-list-len kinds))) idxs)
              (values nil (cat want ": secret parameter index out of range") nil))
             (t
-             (let ((c0 (xcb-arch-ctx (put (put (put (put (xct-new-ctx declass) "mfns" mfns) "mnames" mnames) "rt" rt-tbls) "gs" (map)) arch)))
-               (bind (c1 avs) (xct-entry-args-loop c0 kinds 0 idxs ovr nil)
-                 (let ((viols (reverse (get (xcb-rounds c1 lbl (if (equal arch "a64") (xca-entry-state avs) (xcb-entry-state avs)) 0) "viol"))))
+             (let ((c0 (xct-hp-init (xcb-arch-ctx (put (put (put (put (xct-new-ctx declass) "mfns" mfns) "mnames" mnames) "rt" rt-tbls) "gs" (map)) arch))))
+               (bind (c1a avs) (xct-entry-args-loop c0 kinds 0 idxs ovr nil)
+                 (let* ((c1 (xcb-seed-extra-args c1a avs 0 (xcb-nreg arch)))
+                        (viols (reverse (get (xcb-rounds c1 lbl (if (equal arch "a64") (xca-entry-state avs) (xcb-entry-state avs)) 0) "viol"))))
                    (values (null viols) (if (null viols) "OK" (car viols)) viols)))))))))))
+
+;; Number of register-passed integer arguments: six on x86-64 (rdi..r9), eight on AArch64 (x0..x7).
+(def xcb-nreg ((arch str)) -> i64 (if (equal arch "a64") 8 6))
+
+;; True when every AIR-L parameter travels in a general-purpose register or extra-argument word (val, i64 or ptr),
+;; so argument i >= nreg sits at extra-argument index i - nreg (FP/SIMD parameters use their own registers).
+(def xcb-gpr-params-p (ps) -> bool
+  (xav-list-all-p (lambda (p) -> bool
+                    (let ((ty (if (and (pairp p) (pairp (cdr p))) (xav-air-type-str (nth 1 p)) "unknown")))
+                      (or (equal ty "val") (equal ty "i64") (equal ty "ptr"))))
+                  ps))
+
+;; Seed the entry function's arguments past the register limit into the thread-context extra-argument words
+;; gs:[512 + 8 (i - nreg)], where the caller stores them (boxed) and the callee prologue reloads them.
+(def xcb-seed-extra-args ((c xai-cfg-map) (avs list) (i i64) (nreg i64)) -> xai-cfg-map
+  (cond
+    ((null avs) c)
+    ((fx< i nreg) (xcb-seed-extra-args c (cdr avs) (fx+ i 1) nreg))
+    (t (xcb-seed-extra-args (put c "gs" (put (get c "gs") (fx+ 512 (fx* 8 (fx- i nreg))) (car avs))) (cdr avs) (fx+ i 1) nreg))))
 
 ;; Record the target architecture in a Level B context: AArch64 keys sp as register 31 and V0..V31 as 32..63.
 (def xcb-arch-ctx ((c xai-cfg-map) (arch str)) -> xai-cfg-map
