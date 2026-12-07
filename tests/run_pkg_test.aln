@@ -379,7 +379,8 @@
 ;;;         finite differences and implied-volatility round trips over 500 cases each, PDE/lattice/QMC convergence to
 ;;;         Black-Scholes and QuantLib reference values, Sobol equidistribution, pinned SHA-256 digest) in every mode and
 ;;;         AArch64 -O2 under qemu-aarch64, the same digest on 1 and 8 CPUs (taskset; [SKIP] without it), the 23
-;;;         adversarial-review regressions (tests/quant_regress_test.aln) in every mode and on AArch64, and the hostile
+;;;         adversarial-review regressions (tests/quant_regress_test.aln) and the 12 overflowed-leg and far-tail
+;;;         Black-Scholes regressions (tests/quant_r111_regress_test.aln) in every mode and on AArch64, and the hostile
 ;;;         suite (tests/quant_hostile_test.aln: over 160,000 mutated calls, 0 raises, PEAK_LIVE <= 64 MiB) at -O2
 ;;;         and -O2 GC64K.
 ;;;   html5 html5 (html5_tok, html5_ent, html5_tags, html5_dom, html5_body, html5_tree, html5_table), html5_sanitize
@@ -5889,6 +5890,11 @@
     (run-modes repo-dir alien "quant review regressions --strict-types --caps none" "tests/quant_regress_test.aln"
       (list "--strict-types" "--caps" "none") "QUANT_REGRESS_OK checks=23" (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "quant_regress" "tests/quant_regress_test.aln" "QUANT_REGRESS_OK checks=23")
+    (run-modes repo-dir alien "quant R111 overflowed legs and far tails --strict-types --caps none"
+      "tests/quant_r111_regress_test.aln" (list "--strict-types" "--caps" "none") "QUANT_R111_OK checks=12 ALL_TESTS_PASSED"
+      (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "quant_r111" "tests/quant_r111_regress_test.aln"
+      "QUANT_R111_OK checks=12 ALL_TESTS_PASSED")
     (run-peak-live-modes repo-dir alien "quant_hostile 0 raises" "tests/quant_hostile_test.aln"
       (list "--strict-types" "--caps" "none") "QUANT_HOSTILE_OK" 67108864 (list 'o2 'o2gc))))
 ;; Builds tests/jsonschema_hostile_test.aln for aarch64-linux -O2 and runs main-quick (the crafted attacks with
