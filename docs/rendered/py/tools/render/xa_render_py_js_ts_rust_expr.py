@@ -1188,13 +1188,16 @@ def xar_render_compound_expr(expr, env, stbl, lang):
     hd = head(expr)
     args = tail(expr)
     hn = str(hd)
-    if al_truthy(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match")):
+    if (al_truthy(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match")) or
+        al_truthy(xar_monadic_form_p(expr))):
         if al_truthy(xar_str_eq2(lang, "js", "ts")):
             bstr = xar_render_stmts([expr], "ret", 1, env, stbl, lang, None)
             return ("(() => {\n" + bstr + "})()")
         elif al_equal(lang, "rust"):
             bstr = xar_render_stmts([expr], "ret", 1, env, stbl, lang, None)
             return ("{\n" + bstr + "}")
+        elif al_truthy(xar_monadic_form_p(expr)):
+            return xar_py_monadic_expr(expr, env, stbl)
         elif al_truthy(xar_str_eq2(hn, "let", "par-let")):
             return xar_py_let_expr(head(args), tail(args), env, stbl)
         elif al_equal(hn, "let*"):
@@ -1772,7 +1775,8 @@ def xar_render_compound_call(expr, hd, hn: str, args, n: int, env, stbl, lang: s
             return ("[" + string_join(vals, ", ") + "]")
         else:
             return ("(" + string_join(vals, ", ") + ")")
-    elif al_truthy(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "progn", "with-arena", "cond", "case", "match", "recv-match", "lambda", "error", "catch-return", "return-val")):
+    elif (al_truthy(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "progn", "with-arena", "cond", "case", "match", "recv-match", "lambda", "error", "catch-return", "return-val")) or
+        al_truthy(xar_monadic_form_p(expr))):
         return xar_render_compound_expr(expr, env, stbl, lang)
     elif al_truthy(xar_pjtr_m_str_in(hn, "mmap-file", "f64-vec-axpy", "f64-vec-set", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "u8-vec-set", "u8-vec-find", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-write", "unix-close")):
         return xar_pjtr_m_call_list(xar_env_lookup_str(hn, env, lang), args, env, stbl, lang)
