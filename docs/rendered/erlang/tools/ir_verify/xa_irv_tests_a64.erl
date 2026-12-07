@@ -5366,9 +5366,26 @@ xav_a64_run_real_dumps(Comp, Td, RtA, RtB, Verbose) ->
         al_truthy(xav_file_exists_p(OsPath)) andalso
         al_truthy(xav_file_exists_p(SPath)) andalso
         al_truthy(xav_file_exists_p("lib/exp/json_scan.aln")) andalso
-        al_truthy(xav_file_exists_p("lib/exp/json.aln")))) of
+        al_truthy(xav_file_exists_p("lib/exp/json.aln")) andalso
+        al_truthy(xav_file_exists_p("lib/exp/str.aln")) andalso
+        al_truthy(xav_file_exists_p("lib/exp/os_sys.aln")) andalso
+        al_truthy(xav_file_exists_p("lib/exp/os_vfs.aln")))) of
         true -> {values, nil, 0, 0, nil, "missing real AArch64 self-test source file"};
-        false -> OsSrc = bytes_concat([read_file("lib/exp/json_scan.aln"), "\n", read_file("lib/exp/json.aln"), "\n", read_file(OsPath)]),
+        false -> OsSrc = bytes_concat(
+            [
+                read_file("lib/exp/json_scan.aln"),
+                "\n",
+                read_file("lib/exp/json.aln"),
+                "\n",
+                read_file("lib/exp/str.aln"),
+                "\n",
+                read_file("lib/exp/os_sys.aln"),
+                "\n",
+                read_file("lib/exp/os_vfs.aln"),
+                "\n",
+                read_file(OsPath)
+            ]
+        ),
         _W1 = write_file(OsBundle, OsSrc),
         SParsed = parse_lisp(read_file(SPath)),
         SMod = xav_a64_find_os_s_mod(SParsed),
