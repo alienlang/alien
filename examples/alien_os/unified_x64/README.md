@@ -53,7 +53,7 @@ Errors are negative (`AOS_EPERM`, `AOS_EAGAIN`, `AOS_ENOEXEC`, `AOS_ERR_MOVED`, 
 
 ```sh
 export PATH="$PWD/build:$PATH"
-build/alien-run --lib-dir lib tests/run_os_unified_test.aln          # build + 23 live checks
+build/alien-run --lib-dir lib tests/run_os_unified_test.aln          # build + 24 live checks
 WORK=$(mktemp -d) && build/alien-run --lib-dir lib examples/alien_os/unified_x64/build_unified.aln "$WORK"
 "$WORK/kvm_unified" --kernel "$WORK/unified.elf" --disk "$WORK/disk.img" --cpus 4 --net-echo \
   --script-text $'smp\nprot\nsched 300 6 1000\nshoot 32\nhalt\n'
@@ -65,6 +65,6 @@ WORK=$(mktemp -d) && build/alien-run --lib-dir lib examples/alien_os/unified_x64
 
 The figures below come from one run of the test suite on an AMD EPYC (Genoa) host under nested KVM with no CPU pinning. They are illustrative, not a pinned benchmark.
 
-- All 23 checks pass. FPU isolation is checked with 2 stress domains per vCPU on 1, 2 and 4 vCPUs. Each stress domain was preempted at least 5 times, and every checksum matches a value recomputed independently in the test. Without the XSAVE switch, the same test reports corrupted checksums and a fresh-domain probe sees 64 non-zero lanes.
+- All 24 checks pass. FPU isolation is checked with 2 stress domains per vCPU on 1, 2 and 4 vCPUs. Each stress domain was preempted at least 5 times, and every checksum matches a value recomputed independently in the test. Without the XSAVE switch, the same test reports corrupted checksums and a fresh-domain probe sees 64 non-zero lanes.
 - TLB shootdown (the kernel `shoot` command unmaps a shared probe page, revokes its capability and shoots down the other vCPUs; `SYS_CAP_REVOKE` itself only invalidates capability slots) takes about 30-34 us median per revocation (2-4 vCPUs) with at most one stale read after the acknowledgement.
 - A Ring-3 `SYSCALL`+`SYSRETQ` round trip (`clock_ns`) takes about 128 cycles in the guest. A raw `getppid` on the host Linux kernel takes about 92 cycles. The comparison is guest under KVM against the host kernel, so it is not like-for-like.
