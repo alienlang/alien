@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 131 fns, 0 structs | 11 effectful]
+% [Alien pure view (erlang) | 135 fns, 0 structs | 11 effectful]
 -module(alien_mod).
--export([xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_obj_cb_fn_names/2, xa_air_prep_cmod_mt/7, xa_air_prep_cmod_mt_stash/8, xa_obj_rt_extra_roots/3, xa_obj_rt_extra_roots_opts/4, xa_obj_rt_roots_for/4, xa_obj_allowed_exts/1, xa_obj_allowed_exts_td/2, xa_obj_str_set_loop/2, xa_obj_extern_c_syms/2, xa_obj_check_exts/2, xa_obj_check_extern_collisions/2, xa_obj_x64_check_dup_labels/3, xa_obj_a64_check_dup_labels/3, xa_obj_pair_key_set/2, xa_obj_a64_label_set/2, xa_obj_init_rt_roots/1, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns_td/7, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps_td/5, xa_obj_x64_emit_tramps/4, xa_obj_x64_pro_r15/2, xa_obj_x64_epi_r15/1, xa_obj_x64_init_program_ir_opts/3, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_compile_fns_nhr/7, xa_obj_a64_emit_tramps_indexed/8, xa_obj_a64_emit_tramps_opts/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_has_fn_p/2, xa_obj_a64_apple_pthread_swap/2, xa_obj_x64_android_pthread_swap/2, xa_obj_a64_darwin_main_roots/3, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps/2, xa_obj_norm_cb_params_loop/2, xa_obj_norm_cbs_for_x64_loop/2, xa_obj_sa_anchor_p/3, xa_obj_ir_insert_after/4, xa_obj_x64_standalone_cb_enter_ir/1, xa_obj_x64_sa_anchor_data/0, xa_obj_a64_sa_anchor_data/0, xa_obj_x64_sa_anchor_main/2, xa_obj_a64_sa_anchor_main/1, xa_obj_finish_x64/11, xa_obj_a64_jit_roots/2, xa_obj_a64_irs_label_set/2, xa_obj_a64_jit_syms/5, xa_obj_a64_build_ir/12, xa_obj_a64_build_bundle/7, xa_obj_finish_a64/13, xa_obj_last_slash_loop/3, xa_obj_path_basename/1, xa_obj_strip_trail_us/1, xa_obj_sanitize_modname_loop/4, xa_obj_path_comps_loop/4, xa_obj_drop_common/2, xa_obj_dotdot_loop/2, xa_obj_join_comps/2, xa_obj_abs_path_p/1, xa_obj_norm_dots_loop/2, xa_obj_abs_comps/2, xa_obj_modmap_hdr_ref/3, xa_obj_safe_cwd/0, xa_obj_modname_ok_p/1, xa_obj_modmap_name/2, xa_compile_air_obj_opts/15, xa_obj_prep_lmod/14, xa_obj_finish_isa/7, xa_compile_air_obj_opts_stash/16, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_obj_main_nursery_bytes/1, xa_obj_main_nursery_bytes_td/2, xa_compile_air_obj_cli/0, xa_umac_std_def_names/2, xa_umac_scratch_roots/3, xa_umac_scratch_shake/3, xa_mpm_reject/1, xa_mpm_head/1, xa_mpm_split_body/3, xa_mpm_macro_names/2, xa_mpm_chk_export_syms/2, xa_mpm_chk_headers/2, xa_mpm_export_set/2, xa_mpm_put_syms/2, xa_mpm_def_names/2, xa_mpm_chk_exports_kept/3, xa_mpm_chk_no_decls/1, xa_mpm_body_prep/1, xa_mpm_body_post/2, xa_mpm_flat_prep/1, xa_mpm_flat_post/2, xa_mpm_sym_set_loop/2, xa_mpm_chk_wave_syms_loop/2, xa_mpm_run_waves/3, xa_mpm_flatten/1, xa_mpm_mg_span/1, xa_mpm_digits_end/3, xa_mpm_canon_loop/4, xa_mpm_tokens_eq/2, xa_mpm_alpha_eq/2, xa_mpm_unwrap/2, xa_mpm_chk_mod_shape/2, xa_mpm_chk_deps/1, xa_mpm_butlast/2, xa_mpm_last/1, xa_expand_module_private_macros_source/1]).
+-export([xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_obj_cb_fn_names/2, xa_air_prep_cmod_mt/7, xa_air_prep_cmod_mt_stash/8, xa_obj_rt_extra_roots/3, xa_obj_rt_extra_roots_opts/4, xa_obj_rt_roots_for/4, xa_obj_allowed_exts/1, xa_obj_allowed_exts_td/2, xa_obj_str_set_loop/2, xa_obj_extern_c_syms/2, xa_obj_check_exts/2, xa_obj_check_extern_collisions/2, xa_obj_x64_check_dup_labels/3, xa_obj_a64_check_dup_labels/3, xa_obj_pair_key_set/2, xa_obj_a64_label_set/2, xa_obj_init_rt_roots/1, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns_td/7, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps_td/5, xa_obj_x64_emit_tramps/4, xa_obj_x64_pro_r15/2, xa_obj_x64_epi_r15/1, xa_obj_x64_init_program_ir_opts/3, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_compile_fns_nhr/7, xa_obj_a64_emit_tramps_indexed/8, xa_obj_a64_emit_tramps_opts/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_has_fn_p/2, xa_obj_a64_apple_pthread_swap/2, xa_obj_x64_android_pthread_swap/2, xa_obj_a64_darwin_main_roots/3, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps/2, xa_obj_norm_cb_params_loop/2, xa_obj_norm_cbs_for_x64_loop/2, xa_obj_sa_anchor_p/3, xa_obj_ir_insert_after/4, xa_obj_x64_standalone_cb_enter_ir/1, xa_obj_x64_sa_anchor_data/0, xa_obj_a64_sa_anchor_data/0, xa_obj_x64_sa_anchor_main/2, xa_obj_a64_sa_anchor_main/1, xa_obj_finish_x64/11, xa_obj_a64_jit_roots/2, xa_obj_a64_irs_label_set/2, xa_obj_a64_jit_syms/5, xa_obj_a64_build_ir/12, xa_obj_a64_build_bundle/7, xa_obj_finish_a64/13, xa_obj_last_slash_loop/3, xa_obj_path_basename/1, xa_obj_strip_trail_us/1, xa_obj_sanitize_modname_loop/4, xa_obj_path_comps_loop/4, xa_obj_drop_common/2, xa_obj_dotdot_loop/2, xa_obj_join_comps/2, xa_obj_abs_path_p/1, xa_obj_norm_dots_loop/2, xa_obj_abs_comps/2, xa_obj_modmap_hdr_ref/3, xa_obj_safe_cwd/0, xa_obj_modname_ok_p/1, xa_obj_modmap_name/2, xa_compile_air_obj_opts/15, xa_obj_prep_lmod/14, xa_obj_wasm_no_simd_p/1, xa_obj_no_loop_vec_mod/1, xa_obj_no_loop_vec_fns/2, xa_obj_finish_isa/7, xa_compile_air_obj_opts_stash/16, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_obj_cli_wasm_opt/3, xa_obj_main_nursery_bytes/1, xa_obj_main_nursery_bytes_td/2, xa_compile_air_obj_cli/0, xa_umac_std_def_names/2, xa_umac_scratch_roots/3, xa_umac_scratch_shake/3, xa_mpm_reject/1, xa_mpm_head/1, xa_mpm_split_body/3, xa_mpm_macro_names/2, xa_mpm_chk_export_syms/2, xa_mpm_chk_headers/2, xa_mpm_export_set/2, xa_mpm_put_syms/2, xa_mpm_def_names/2, xa_mpm_chk_exports_kept/3, xa_mpm_chk_no_decls/1, xa_mpm_body_prep/1, xa_mpm_body_post/2, xa_mpm_flat_prep/1, xa_mpm_flat_post/2, xa_mpm_sym_set_loop/2, xa_mpm_chk_wave_syms_loop/2, xa_mpm_run_waves/3, xa_mpm_flatten/1, xa_mpm_mg_span/1, xa_mpm_digits_end/3, xa_mpm_canon_loop/4, xa_mpm_tokens_eq/2, xa_mpm_alpha_eq/2, xa_mpm_unwrap/2, xa_mpm_chk_mod_shape/2, xa_mpm_chk_deps/1, xa_mpm_butlast/2, xa_mpm_last/1, xa_expand_module_private_macros_source/1]).
 
 %% Parse a dotted major.minor[.patch] Apple version string into packed Mach-O LC_BUILD_VERSION u32 (0 if nil/empty).
 xa_obj_parse_ver_parts(S, I, N, Cur, Parts) ->
@@ -936,11 +936,10 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
     CbIr = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(Cbs, nil), TgtDesc, FnLblMap),
     LinkMode = case al_truthy(UsesJitP) of
         true -> nil;
-        false ->
-            case al_truthy(LibP) of
-                true -> 'compact-lib';
-                false -> compact
-            end
+        false -> case al_truthy(LibP) of
+            true -> 'compact-lib';
+            false -> compact
+        end
     end,
     IrRefs = case (LinkMode =:= 'compact-lib') of
         true -> xa_obj_x64_irs_rt_refs([ExpIr | al_cons(CbIr, UIrs)], #{}, nil);
@@ -1164,11 +1163,10 @@ xa_obj_a64_build_ir(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, 
     CbIr = xa_be_a64_emit_callback_tramps_lse(Cbs, LibP, TgtDesc, FnLblMap, xa_be_a64_use_lse_p(Cmod0)),
     LinkMode = case al_truthy(UsesJitP) of
         true -> nil;
-        false ->
-            case al_truthy(LibP) of
-                true -> 'compact-lib';
-                false -> compact
-            end
+        false -> case al_truthy(LibP) of
+            true -> 'compact-lib';
+            false -> compact
+        end
     end,
     IrRefs = case (LinkMode =:= 'compact-lib') of
         true -> xa_obj_a64_irs_rt_refs([ExpIr | al_cons(CbIr, UIrs)], #{}, nil);
@@ -1576,9 +1574,13 @@ xa_obj_prep_lmod(Forms, Td, LibP, Pfx, HdrPath, ModmapPath, Minos, Sdk, CapsStr,
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
     FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
     Lr = xa_air_l_lower_mod_cmod_opts(Cmod0, TopFn, ["module", true, nil]),
-    Hmod = case al_truthy(xa_air_err_p(Lr)) of
+    Hmod0 = case al_truthy(xa_air_err_p(Lr)) of
         true -> error(al_cdr(Lr));
         false -> al_cdr(Lr)
+    end,
+    Hmod = case al_truthy(xa_obj_wasm_no_simd_p(Td)) of
+        true -> xa_obj_no_loop_vec_mod(Hmod0);
+        false -> Hmod0
     end,
     ModData = xa_air_mod_data(Hmod),
     DataMap = xa_air_build_data_map_loop(ModData, #{}),
@@ -1589,6 +1591,52 @@ xa_obj_prep_lmod(Forms, Td, LibP, Pfx, HdrPath, ModmapPath, Minos, Sdk, CapsStr,
     Cmod0b = xa_cmod_upd(Cmod0, ':data', LamDacc),
     Cmod0p = xa_air_preintern_data_loop(ModData, Cmod0b),
     [Cmod0p, Lmod, TopFn, FnLblMap, DataMap, Exps, Exts].
+
+%% True when a wasm32 descriptor carries --wasm-no-simd (or the --wasm-embedded preset) in its slot-8 option map.
+xa_obj_wasm_no_simd_p(Td) ->
+    Wo = al_nth(8, Td),
+    case (not (Wo =:= nil orelse Wo =:= [])) of
+        true ->
+            case al_truthy(xa_tgt_wasm_p(Td)) of
+                true ->
+                    (not al_null(maps:get("no-simd", Wo, nil)));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer
+%% keeps --wasm-no-simd loops scalar instead of emitting v.* ops the backend would reject.
+xa_obj_no_loop_vec_mod(Hmod) ->
+    xa_air_mk_mod(
+        xa_air_mod_name(Hmod),
+        xa_air_mod_data(Hmod),
+        xa_obj_no_loop_vec_fns(xa_air_mod_funcs(Hmod), nil),
+        xa_air_mod_attrs(Hmod)
+    ).
+
+%% xa-obj-no-loop-vec-mod over a function list, preserving order.
+xa_obj_no_loop_vec_fns(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Fns),
+            xa_obj_no_loop_vec_fns(
+                al_cdr(Fns),
+                al_cons(xa_air_mk_fn(
+                    xa_air_fn_name(F),
+                    xa_air_fn_params(F),
+                    xa_air_fn_rets(F),
+                    xa_air_fn_effects(F),
+                    xa_air_fn_caps(F),
+                    xa_air_fn_blocks(F),
+                    xa_air_fn_valtbl(F),
+                    xa_air_fn_valord(F),
+                    xa_air_fn_blkidx(F),
+                    al_cons("no-loop-vec", xa_air_fn_attrs(F))
+                ), Acc)
+            )
+    end.
 
 %% Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
 xa_obj_finish_isa(Prep, Td, LibP, Pfx, Minos, Sdk, NurseryBytes) ->
@@ -1814,7 +1862,10 @@ xa_obj_cli_parse(Av, Opts) ->
                                                                                             true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts, "file", al_car(Rest)));
                                                                                             false -> case (A =:= "--aln-manifest") of
                                                                                                 true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts, "manifest", al_car(Rest)));
-                                                                                                false -> xa_dwarf_obj_cli_opt(A, Rest, Opts)
+                                                                                                false -> case ((al_len(A) > 7) andalso (al_sub(A, 0, 7) =:= "--wasm-")) of
+                                                                                                    true -> xa_obj_cli_wasm_opt(A, Rest, Opts);
+                                                                                                    false -> xa_dwarf_obj_cli_opt(A, Rest, Opts)
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end
@@ -1836,6 +1887,48 @@ xa_obj_cli_parse(Av, Opts) ->
                     end
                 end
             end
+    end.
+
+%% Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-compact,
+%% --wasm-strip, --wasm-min-pages <1..4095>, and the --wasm-embedded preset (all four, minimal pages unless set).
+xa_obj_cli_wasm_opt(A, Rest, Opts) ->
+    Wo = begin
+        M = maps:get("wasm", Opts, nil),
+        case (M =:= nil orelse M =:= []) of
+            true -> #{};
+            false -> M
+        end
+    end,
+    K = al_sub(A, 7, al_len(A)),
+    case (K =:= "min-pages") of
+        true -> Raw = case (Rest =:= nil orelse Rest =:= []) of
+            true -> "";
+            false -> al_car(Rest)
+        end,
+        N = case ((al_len(Raw) =:= 0) orelse (al_len(Raw) > 4)) of
+            true -> nil;
+            false -> xa_parse_uint_until((Raw ++ ":"), 0, al_wrap((al_len(Raw) + 1)), 58, 0, nil)
+        end,
+        case ((N =:= nil orelse N =:= []) orelse (N < 1) orelse (N > 4095)) of
+            true -> error(("--wasm-min-pages expects a page count from 1 to 4095, got: " ++ Raw));
+            false -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts, "wasm", al_put(Wo, "min-pages", N)))
+        end;
+        false -> case (K =:= "embedded") of
+            true -> xa_obj_cli_parse(
+                Rest,
+                al_put(Opts, "wasm", al_put(al_put(al_put(al_put(al_put(Wo, "min-pages", begin
+                    N_1 = maps:get("min-pages", Wo, nil),
+                    case (N_1 =:= nil orelse N_1 =:= []) of
+                        true -> 1;
+                        false -> N_1
+                    end
+                end), "no-eh", true), "no-simd", true), "compact", true), "strip", true))
+            );
+            false -> case ((K =:= "no-eh") orelse (K =:= "no-simd") orelse (K =:= "compact") orelse (K =:= "strip")) of
+                true -> xa_obj_cli_parse(Rest, al_put(Opts, "wasm", al_put(Wo, K, true)));
+                false -> error(("xa-compile-air-obj-cli: unknown option: " ++ A))
+            end
+        end
     end.
 
 %% Validate the decimal size and apply the native startup minimum and page rounding.
@@ -1895,7 +1988,17 @@ xa_compile_air_obj_cli() ->
             false -> error("xa-compile-air-obj-cli: missing --file or --aln-manifest")
         end
     end,
-    Td = xa_tgt_lookup(maps:get("target", Opts, nil)),
+    Td0 = xa_tgt_lookup(maps:get("target", Opts, nil)),
+    Wo = maps:get("wasm", Opts, nil),
+    _Wchk = case ((Wo =:= nil orelse Wo =:= []) orelse
+        ((is_list(Td0) andalso Td0 =/= []) andalso al_truthy(xa_tgt_wasm_p(Td0)))) of
+        true -> true;
+        false -> error(("Target error: --wasm-* flags require a wasm32 target, got " ++ al_str(maps:get("target", Opts, nil))))
+    end,
+    Td = case (Wo =:= nil orelse Wo =:= []) of
+        true -> Td0;
+        false -> xa_append_fast(Td0, [Wo])
+    end,
     LibP = (not al_null(maps:get("lib", Opts, nil))),
     LibPfx = maps:get("lib-prefix", Opts, nil),
     Hdr = maps:get("emit-header", Opts, nil),
@@ -1907,7 +2010,13 @@ xa_compile_air_obj_cli() ->
     O2 = (not al_null(maps:get("o2", Opts, nil))),
     Contracts = (not al_null(maps:get("contracts", Opts, nil))),
     TcMode = maps:get("tc", Opts, nil),
-    NurseryBytes = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), Td),
+    Gcsz = case (al_null(maps:get("gc-size", Opts, nil)) andalso
+        (not (Wo =:= nil orelse Wo =:= [])) andalso
+        al_truthy(maps:get("compact", Wo, nil))) of
+        true -> "65536";
+        false -> maps:get("gc-size", Opts, nil)
+    end,
+    NurseryBytes = xa_obj_main_nursery_bytes_td(Gcsz, Td),
     xa_compile_air_obj_opts_stash(
         xa_obj_read_forms_loop(Paths, nil),
         Td,

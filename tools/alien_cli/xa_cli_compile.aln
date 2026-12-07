@@ -788,7 +788,7 @@
          (r9 (cons (if (get opts "no-shake") "--no-shake" "--shake") r8))
          (r10 (xac-push-opt-flag r9 "--check-contracts" (get opts "check-contracts")))
          (lse-f (xac-a64-lse-flag opts))
-         (r10a (if (not (null lse-f)) (cons lse-f r10) r10))
+         (r10a (xac-push-wasm-flags opts (if (not (null lse-f)) (cons lse-f r10) r10)))
          (man (get opts "manifest"))
          (r11 (if (not (null man))
                 (xac-push-opt-kv r10a "--aln-manifest" man)
@@ -1799,6 +1799,8 @@
          (e6 (if e5 e5 (xac-validate-out-path opts "--emit-modulemap" mm compiler))))
     (cond
       ((not (null e6)) e6)
+      ((and (xac-wasm-flags-p opts) (not (and (xac-wasm-target-p opts) (not (null out-obj)))))
+       "--wasm-* flags require --target wasm32-unknown-unknown or wasm32-wasi with --out-obj <path.wasm>")
       ((not (null (xac-soname-err opts))) (xac-soname-err opts))
       ((and (not (null hdr)) (not (null primary))
             (or (equal hdr primary) (xac-output-alias-p hdr primary)))
@@ -2176,3 +2178,13 @@
         ((and (fx= cc 92) (fx< (fx+ idx 1) n))
          (xac-skip-str-bytes s (fx+ idx 2) n))
         (t (xac-skip-str-bytes s (fx+ idx 1) n))))))
+
+;; Forward the opt-in embedded wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
+;; --wasm-min-pages after it still overrides its page floor.
+(def xac-push-wasm-flags ((opts xac-Opts) (rev xac-StrList)) -> xac-StrList
+  (let* ((r0 (xac-push-opt-flag rev "--wasm-embedded" (get opts "wasm-embedded")))
+         (r1 (xac-push-opt-flag r0 "--wasm-no-eh" (get opts "wasm-no-eh")))
+         (r2 (xac-push-opt-flag r1 "--wasm-no-simd" (get opts "wasm-no-simd")))
+         (r3 (xac-push-opt-flag r2 "--wasm-compact" (get opts "wasm-compact")))
+         (r4 (xac-push-opt-flag r3 "--wasm-strip" (get opts "wasm-strip"))))
+    (xac-push-opt-kv r4 "--wasm-min-pages" (get opts "wasm-min-pages"))))

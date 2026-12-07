@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 169 fns, 0 structs | 50 effectful]
+// [Alien pure view (js) | 172 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1886,6 +1886,7 @@ function xacPrintHelp() {
   print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools");
   print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)");
   print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports");
+  xacPrintHelpWasm();
   print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols");
   print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header");
   print("  --android-api <N>         Android API level 21..99 for NDK linking (default: 26)");
@@ -1947,6 +1948,26 @@ function xacPrintHelp() {
   print("  --workers <N>             Parallel compile workers for --xao-cache");
   print("  --compiler, --native-compiler <path>");
   print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)");
+  xacPrintHelpRun();
+  print("  --help, -h                Show this help message");
+  return 0n;
+}
+
+/** Print the opt-in freestanding wasm32 flags of the Target & Output help section (all off by default). */
+/** @caps !io @returns {bigint} */
+function xacPrintHelpWasm() {
+  print("  --wasm-no-eh              wasm32: emit no exception handling (no tag section, try or throw; errors trap)");
+  print("  --wasm-no-simd            wasm32: emit no v128 (runtime copies lowered to i64; loops stay scalar)");
+  print("  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery");
+  print("  --wasm-strip              wasm32: omit the custom name section");
+  print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..4095 (default: 128)");
+  print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-compact --wasm-strip --wasm-min-pages 1");
+  return 0n;
+}
+
+/** Print the Execution help section (run-time flags forwarded to --run / --call / --jit-aln). */
+/** @caps !io @returns {bigint} */
+function xacPrintHelpRun() {
   print("");
   print("Execution (--run / --call / --jit-aln):");
   print("  --run, --call <fn>        Exported function to invoke on compiled binary or JIT");
@@ -1958,7 +1979,6 @@ function xacPrintHelp() {
   print("  --bench <N>               Run benchmark loop N iterations");
   print("  --gc-stats                Print GC statistics");
   print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)");
-  print("  --help, -h                Show this help message");
   return 0n;
 }
 
@@ -2263,6 +2283,27 @@ function xacWasmTargetP(opts) {
   return (
     al_equal((opts.get("target") ?? null), "wasm32-unknown-unknown") ||
     al_equal((opts.get("target") ?? null), "wasm32-wasi")
+  );
+}
+
+/** Check whether any opt-in embedded wasm32 flag (--wasm-no-eh/-no-simd/-compact/-strip/-embedded/-min-pages) is set. */
+/** @param {XacOpts} opts @returns {boolean} */
+function xacWasmFlagsP(opts) {
+  return al_or(
+    (opts.get("wasm-no-eh") ?? null),
+    () => al_or(
+      (opts.get("wasm-no-simd") ?? null),
+      () => al_or(
+        (opts.get("wasm-compact") ?? null),
+        () => al_or(
+          (opts.get("wasm-strip") ?? null),
+          () => al_or(
+            (opts.get("wasm-embedded") ?? null),
+            () => al_bool((!((opts.get("wasm-min-pages") ?? null) === null)))
+          )
+        )
+      )
+    )
   );
 }
 
@@ -2664,6 +2705,16 @@ function xacBoolFlagKey(a) {
     return "no-actor-fastpath";
   } else if (al_equal(a, "--lib")) {
     return "lib";
+  } else if (al_equal(a, "--wasm-no-eh")) {
+    return "wasm-no-eh";
+  } else if (al_equal(a, "--wasm-no-simd")) {
+    return "wasm-no-simd";
+  } else if (al_equal(a, "--wasm-compact")) {
+    return "wasm-compact";
+  } else if (al_equal(a, "--wasm-strip")) {
+    return "wasm-strip";
+  } else if (al_equal(a, "--wasm-embedded")) {
+    return "wasm-embedded";
   } else if (al_equal(a, "--auto-xao")) {
     return "auto-xao";
   } else if (al_equal(a, "--raw")) {
@@ -2786,6 +2837,8 @@ function xacUintFlagKey(a) {
     return "workers";
   } else if (al_equal(a, "--bench")) {
     return "bench";
+  } else if (al_equal(a, "--wasm-min-pages")) {
+    return "wasm-min-pages";
   } else {
     return null;
   }

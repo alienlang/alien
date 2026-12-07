@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 223 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 231 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3659,6 +3659,10 @@ func xaBeWasmUnsupInsts(insts any, i any, n any, mc any) any {
 		m := func() any {
 			if (!alTruthy(xaBeWasmOpSupportedP(op))) {
 				return alCat("AIR-L op ", op)
+			} else if (alTruthy(xaBeWasmVopP(op)) &&
+				(!(alEqual(op, "v.zeroupper"))) &&
+				alTruthy(xaBeWasmO(mc, "no-simd"))) {
+				return alCat("SIMD op ", op, " under --wasm-no-simd")
 			} else if (alTruthy(xaBeWasmVopP(op)) && alTruthy(xaBeWasmVWideP(op, args, xaAirInstDsts(ins)))) {
 				return alCat(op, " of a vector that is not 128 bits wide")
 			} else if (alEqual(op, "l.fence") && alTruthy(xaAirVIoFenceOrd(args, xaAirInstAttrs(ins)))) {
@@ -4342,8 +4346,11 @@ func xaBeWasmEmitBody(fn any, fx any, mc any) any {
 	return alCons(xaObjWasmUnreachable(a2), alTail(r))
 }
 
-// Compile one AIR function to (list name type-params type-results locals body-rev), threading mc.
-func xaBeWasmCompileFn(fn any, dm any, flm any, rtP any, mc any) any {
+// Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Under
+// --wasm-no-simd 128-bit copies are scalarized first and any v128 local, parameter or result left fails closed.
+func xaBeWasmCompileFn(fn0 any, dm any, flm any, rtP any, mc any) any {
+	ns := xaBeWasmO(mc, "no-simd")
+	fn := func() any { if alTruthy(ns) { return xaBeWasmNosimdFn(fn0) }; return fn0 }()
 	nm := xaAirFnName(fn)
 	pv := xaBeWasmParamVts(xaAirFnParams(fn), nil)
 	msg := xaBeWasmFnUnsup(fn, mc)
@@ -4351,8 +4358,205 @@ func xaBeWasmCompileFn(fn any, dm any, flm any, rtP any, mc any) any {
 		panic(alCat("unsupported on wasm32: ", msg, " in ", alStr(nm)))
 	} else {
 		fx := xaBeWasmMkFx(fn, dm, flm, rtP, mc)
+		_ = func() any {
+			if (alTruthy(ns) &&
+				(alTruthy(xaAirVInListP(123, pv)) ||
+					alTruthy(xaAirVInListP(123, alGet(fx, "res"))) ||
+					alTruthy(xaAirVInListP(123, alGet(fx, "ltypes"))))) {
+				panic(alCat("unsupported on wasm32 with --wasm-no-simd: v128 value in ", alStr(nm)))
+			} else {
+				return true
+			}
+		}()
 		r := xaBeWasmEmitBody(fn, fx, mc)
 		return alCons([]any{nm, pv, alGet(fx, "res"), reverse(alGet(fx, "ltypes")), alHead(r)}, alTail(r))
+	}
+}
+
+// Add one reference to each of names in the count map m.
+func xaBeWasmNsBump(names any, m any) any {
+	if (names == nil) {
+		return m
+	} else {
+		c := alGet(m, alHead(names))
+		return xaBeWasmNsBump(
+			alTail(names),
+			alPut(m, alHead(names), func() any { if (c == nil) { return 1 }; return alWrap((c + 1)) }()),
+		)
+	}
+}
+
+// --wasm-no-simd use counts of a block's instructions, threading (all references, v.store value references, names
+// defined by 128-bit v.load).
+func xaBeWasmNsCountInsts(insts any, i any, n any, c any) any {
+	if (i >= n) {
+		return c
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		d := alHead(xaAirInstDsts(ins))
+		v := func() any { if alEqual(op, "v.store") { return nth(3, args) }; return nil }()
+		return xaBeWasmNsCountInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			[]any{
+				xaBeWasmNsBump(xaBeWasmOpsVars(args, nil), nth(0, c)),
+				func() any { if alEq(xaAirVOpTag(v), alSym("var")) { return xaBeWasmNsBump([]any{nth(1, v)}, nth(1, c)) }; return nth(1, c) }(),
+				func() any { if (alEqual(op, "v.load") && alTruthy(xaBeWasmV128TyP(xaAirVDstType(d)))) { return alPut(nth(2, c), xaAirVDstName(d), true) }; return nth(2, c) }(),
+			},
+		)
+	}
+}
+
+// Use counts of all blocks, terminator operands included.
+func xaBeWasmNsCount(blks any, i any, n any, c any) any {
+	if (i >= n) {
+		return c
+	} else {
+		b := xaAirVBlkAt(blks, i)
+		insts := xaAirBlkInsts(b)
+		c1 := xaBeWasmNsCountInsts(insts, 0, xaAirVNinsts(insts), c)
+		tm := xaAirBlkTerm(b)
+		return xaBeWasmNsCount(
+			blks,
+			alWrap((i + 1)),
+			n,
+			func() any { if (tm == nil) { return c1 }; return alCons(xaBeWasmNsBump(xaBeWasmOpsVars(xaAirTermArgs(tm), nil), alHead(c1)), alTail(c1)) }(),
+		)
+	}
+}
+
+// Whether 128-bit value nm is scalarized: a v.load result whose every reference is a v.store value.
+func xaBeWasmNsP(nm any, c any) any {
+	return alAnd(
+		(!(nm == nil)),
+		func() any {
+			return alAnd(
+				alGet(nth(2, c), nm),
+				func() any {
+					return alEqual(alGet(nth(0, c), nm), alGet(nth(1, c), nm))
+				},
+			)
+		},
+	)
+}
+
+// Rewrite a scalarized v.load (v.store) into two i64 l.load (l.store) at off and off + 8, adding the offset in a
+// fresh i64 when it is not an immediate. Returns (insts-rev . valtbl).
+func xaBeWasmNsSplit(ins any, nm any, bi any, i any, vt any, acc any) any {
+	args := xaAirInstArgs(ins)
+	ld := alEqual(alStr(xaAirInstOp(ins)), "v.load")
+	off := nth(2, args)
+	imm := alEq(xaAirVOpTag(off), alSym("imm-i"))
+	tmp := alCat(alStr(nm), alCat("%o", alCat(alStr(bi), alCat("_", alStr(i)))))
+	off8 := func() any { if alTruthy(imm) { return []any{alSym("imm-i"), (nth(1, off) + 8)} }; return []any{alSym("var"), tmp} }()
+	pre := func() any {
+		if alTruthy(imm) {
+			return acc
+		} else {
+			return alCons(xaAirMkInst(
+				[]any{[]any{tmp, "i64"}},
+				"l.add",
+				[]any{off, []any{alSym("imm-i"), 8}},
+				nil,
+				nil,
+				nil,
+			), acc)
+		}
+	}()
+	lo := alCat(alStr(nm), "%lo")
+	hi := alCat(alStr(nm), "%hi")
+	ty := []any{alSym("imm-type"), "i64"}
+	base := nth(1, args)
+	vt1 := func() any {
+		__th_1 := vt
+		__th_2 := xaBeWasmMput(tmp, []any{tmp, "i64", nil}, __th_1)
+		__th_3 := xaBeWasmMput(lo, []any{lo, "i64", nil}, __th_2)
+		return xaBeWasmMput(hi, []any{hi, "i64", nil}, __th_3)
+	}()
+	return alCons(func() any { if alTruthy(ld) { return alCons(xaAirMkInst([]any{[]any{hi, "i64"}}, "l.load", []any{ty, base, off8}, nil, nil, nil), alCons(xaAirMkInst([]any{[]any{lo, "i64"}}, "l.load", []any{ty, base, off}, nil, nil, nil), pre)) }; return alCons(xaAirMkInst(nil, "l.store", []any{ty, base, off8, []any{alSym("var"), hi}}, nil, nil, nil), alCons(xaAirMkInst(nil, "l.store", []any{ty, base, off, []any{alSym("var"), lo}}, nil, nil, nil), pre)) }(), vt1)
+}
+
+// Scalarize one block's instructions. Returns (insts-rev . valtbl).
+func xaBeWasmNsInsts(insts any, i any, n any, bi any, c any, vt any, acc any) any {
+	if (i >= n) {
+		return alCons(acc, vt)
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		v := nth(3, xaAirInstArgs(ins))
+		nm := func() any {
+			if alEqual(op, "v.load") {
+				return xaAirVDstName(alHead(xaAirInstDsts(ins)))
+			} else if (alEqual(op, "v.store") && alEq(xaAirVOpTag(v), alSym("var"))) {
+				return nth(1, v)
+			} else {
+				return nil
+			}
+		}()
+		r := func() any { if alTruthy(xaBeWasmNsP(nm, c)) { return xaBeWasmNsSplit(ins, nm, bi, i, vt, acc) }; return alCons(alCons(ins, acc), vt) }()
+		return xaBeWasmNsInsts(insts, alWrap((i + 1)), n, bi, c, alTail(r), alHead(r))
+	}
+}
+
+// Scalarize every block. Returns (blocks-rev . valtbl).
+func xaBeWasmNsBlks(blks any, i any, n any, c any, vt any, acc any) any {
+	if (i >= n) {
+		return alCons(acc, vt)
+	} else {
+		b := xaAirVBlkAt(blks, i)
+		insts := xaAirBlkInsts(b)
+		r := xaBeWasmNsInsts(insts, 0, xaAirVNinsts(insts), i, c, vt, nil)
+		b1 := xaAirMkBlk(
+			xaAirBlkId(b),
+			xaAirBlkName(b),
+			xaAirBlkParams(b),
+			xaAirListToVec(reverse(alHead(r))),
+			xaAirBlkTerm(b),
+			xaAirBlkAttrs(b),
+		)
+		return xaBeWasmNsBlks(blks, alWrap((i + 1)), n, c, alTail(r), alCons(b1, acc))
+	}
+}
+
+// --wasm-no-simd: lower the 128-bit copies of the runtime (a v.load feeding only v.stores, as in the GC's object
+// moves) to scalar i64 loads and stores; any other vector code is left for the fail-closed pre-scan.
+func xaBeWasmNosimdFn(fn any) any {
+	blks := xaAirFnBlocks(fn)
+	nb := xaAirVNblks(blks)
+	c := xaBeWasmNsCount(blks, 0, nb, []any{map[any]any{}, map[any]any{}, map[any]any{}})
+	if (alLen(nth(2, c)) == 0) {
+		return fn
+	} else {
+		r := xaBeWasmNsBlks(
+			blks,
+			0,
+			nb,
+			c,
+			func() any {
+				vt := xaAirFnValtbl(fn)
+				if (vt == nil) {
+					return map[any]any{}
+				} else {
+					return vt
+				}
+			}(),
+			nil,
+		)
+		return xaAirMkFn(
+			xaAirFnName(fn),
+			xaAirFnParams(fn),
+			xaAirFnRets(fn),
+			xaAirFnEffects(fn),
+			xaAirFnCaps(fn),
+			xaAirListToVec(reverse(alHead(r))),
+			alTail(r),
+			xaAirFnValord(fn),
+			xaAirFnBlkidx(fn),
+			xaAirFnAttrs(fn),
+		)
 	}
 }
 

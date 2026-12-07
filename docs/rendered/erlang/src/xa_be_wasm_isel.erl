@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 223 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 231 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_loc/2, xa_be_wasm_kconst_of/2, xa_be_wasm_lvt/2, xa_be_wasm_conv/3, xa_be_wasm_load_cell/2, xa_be_wasm_fbits/1, xa_be_wasm_new_lbl/2, xa_be_wasm_emit_data/2, xa_be_wasm_static_f64_box/3, xa_be_wasm_str_const/3, xa_be_wasm_sym_const/3, xa_be_wasm_int_val/3, xa_be_wasm_tvec_const/4, xa_be_wasm_data_const/5, xa_be_wasm_bytes_to_str/2, xa_be_wasm_op/6, xa_be_wasm_ops/5, xa_be_wasm_set/4, xa_be_wasm_wrap/2, xa_be_wasm_zmask/1, xa_be_wasm_mem_width/1, xa_be_wasm_chk_stub/1, xa_be_wasm_chk_addr/4, xa_be_wasm_chk_addr_b/4, xa_be_wasm_bias_p/1, xa_be_wasm_moff/1, xa_be_wasm_chk_limit/3, xa_be_wasm_oob_br/1, xa_be_wasm_chk_span/2, xa_be_wasm_chk_range/4, xa_be_wasm_addr/6, xa_be_wasm_vmem_addr/5, xa_be_wasm_addr_b/6, xa_be_wasm_addrx_b/8, xa_be_wasm_addrx/8, xa_be_wasm_load_ty/2, xa_be_wasm_load_ty_o/3, xa_be_wasm_store_ty/2, xa_be_wasm_store_ty_o/3, xa_be_wasm_mem_vt/1, xa_be_wasm_imm_type/1, xa_be_wasm_fn_info/2, xa_be_wasm_thunk_slot/2, xa_be_wasm_code_lbl_name/2, xa_be_wasm_spill/3, xa_be_wasm_reload/3, xa_be_wasm_any_local_val_p/2, xa_be_wasm_any_local_val_loop/2, xa_be_wasm_across/3, xa_be_wasm_unsynced/4, xa_be_wasm_ssync_drop/3, xa_be_wasm_stage/5, xa_be_wasm_argv32/2, xa_be_wasm_clear_stage/3, xa_be_wasm_recv/5, xa_be_wasm_recv_extra/5, xa_be_wasm_native_rets_p/3, xa_be_wasm_native_pops/3, xa_be_wasm_native_recv/3, xa_be_wasm_native_pad/4, xa_be_wasm_native_to_mv/3, xa_be_wasm_call_legacy/2, xa_be_wasm_info_rvts/1, xa_be_wasm_info_pvts/1, xa_be_wasm_tys_to_vts/2, xa_be_wasm_info_rvt/1, xa_be_wasm_info_nres/1, xa_be_wasm_variadic_p/2, xa_be_wasm_emit_call_core/5, xa_be_wasm_emit_call/6, xa_be_wasm_clo_callee/6, xa_be_wasm_clo_argv/3, xa_be_wasm_emit_call_clo/6, xa_be_wasm_emit_alloc/6, xa_be_wasm_emit_alloc_fill/6, xa_be_wasm_emit_clo_new/6, xa_be_wasm_clo_fill/5, xa_be_wasm_op2/5, xa_be_wasm_alu/6, xa_be_wasm_cmp_vt/2, xa_be_wasm_cmp/6, xa_be_wasm_shift/5, xa_be_wasm_mul_pow2_ovf/5, xa_be_wasm_mul_ovf/4, xa_be_wasm_ovf/5, xa_be_wasm_divrem/5, xa_be_wasm_sdiv_m1_fix/2, xa_be_wasm_fbin/6, xa_be_wasm_fminmax/4, xa_be_wasm_fcmp/4, xa_be_wasm_opty/2, xa_be_wasm_move/4, xa_be_wasm_ld64_off_stub/1, xa_be_wasm_st64_off_stub/1, xa_be_wasm_emit_load/4, xa_be_wasm_emit_store/4, xa_be_wasm_emit_loadx/4, xa_be_wasm_emit_storex/4, xa_be_wasm_emit_store_wb/4, xa_be_wasm_tc_addr/5, xa_be_wasm_emit_tc_load/4, xa_be_wasm_emit_tc_store/4, xa_be_wasm_emit_mem_bulk/5, xa_be_wasm_emit_atomic/5, xa_be_wasm_sys_routine_p/1, xa_be_wasm_sys_const/1, xa_be_wasm_unsup_sys_msg/2, xa_be_wasm_emit_sys/6, xa_be_wasm_take_pad/3, xa_be_wasm_scrub/3, xa_be_wasm_slot_ids/3, xa_be_wasm_scrub_loop/5, xa_be_wasm_emit_arena_exit/6, xa_be_wasm_scrub_keep_stage/3, xa_be_wasm_keep_range/3, xa_be_wasm_unstage/4, xa_be_wasm_emit_unary/5, xa_be_wasm_emit_rotr32/4, xa_be_wasm_emit_select/4, xa_be_wasm_emit_fma_ex/5, xa_be_wasm_emit_fma/4, xa_be_wasm_emit_sym_addr/4, xa_be_wasm_emit_nullary_call/6, xa_be_wasm_lower_inst/6, xa_be_wasm_ffi_vt/1, xa_be_wasm_emit_call_ext/6, xa_be_wasm_ext_args/5, xa_be_wasm_host_enter/3, xa_be_wasm_outlined_frame_p/2, xa_be_wasm_epi/3, xa_be_wasm_pro/3, xa_be_wasm_edge_idx/2, xa_be_wasm_label_level/2, xa_be_wasm_fwd_depth/4, xa_be_wasm_edge_copy/5, xa_be_wasm_edge/6, xa_be_wasm_back_edge/5, xa_be_wasm_edge_push/5, xa_be_wasm_edge_pop/3, xa_be_wasm_brif_p/3, xa_be_wasm_brif/5, xa_be_wasm_fall_p/3, xa_be_wasm_br_arm/6, xa_be_wasm_emit_br/5, xa_be_wasm_emit_ret/4, xa_be_wasm_ret_extra/5, xa_be_wasm_ret_after_call/4, xa_be_wasm_retguard/1, xa_be_wasm_emit_tailcall/4, xa_be_wasm_guard_ret/5, xa_be_wasm_stage_tail/5, xa_be_wasm_emit_tailcall_clo/4, xa_be_wasm_trap_fn/1, xa_be_wasm_lower_term/5, xa_be_wasm_emit_switch/6, xa_be_wasm_switch_arms/9, xa_be_wasm_op_supported_p/1, xa_be_wasm_fn_unsup/2, xa_be_wasm_unsup_blks/4, xa_be_wasm_unsup_rt_msg/2, xa_be_wasm_unsup_insts/4, xa_be_wasm_unsup_term/2, xa_be_wasm_data_lbl_known_p/2, xa_be_wasm_assign_locals/7, xa_be_wasm_assign_params/5, xa_be_wasm_assign_dsts/7, xa_be_wasm_assign_dlist/5, xa_be_wasm_seed_params/5, xa_be_wasm_inst_stage/2, xa_be_wasm_term_stage/2, xa_be_wasm_scan_fn/9, xa_be_wasm_call_op_p/1, xa_be_wasm_native_reserve/1, xa_be_wasm_scan_insts/9, xa_be_wasm_bparams/4, xa_be_wasm_label_targets/5, xa_be_wasm_label_marks/5, xa_be_wasm_label_levels/5, xa_be_wasm_dispatch_plan/7, xa_be_wasm_insts_has_hnd_p/3, xa_be_wasm_fn_has_hnd_p/3, xa_be_wasm_mk_fx/5, xa_be_wasm_emit_blk/5, xa_be_wasm_emit_insts/7, xa_be_wasm_emit_blks/6, xa_be_wasm_open_blocks/2, xa_be_wasm_alloc_pro/3, xa_be_wasm_emit_dispatch/2, xa_be_wasm_init_slot_params_loop/6, xa_be_wasm_init_slot_params/3, xa_be_wasm_emit_body/3, xa_be_wasm_compile_fn/5, xa_be_wasm_compile_fns/6, xa_be_wasm_vinfo/1, xa_be_wasm_vop_ty/2, xa_be_wasm_vfl_p/1, xa_be_wasm_vbin_code/2, xa_be_wasm_vpush2/6, xa_be_wasm_vfmm_code/2, xa_be_wasm_emit_v_i64mm/6, xa_be_wasm_emit_v_i8mul/5, xa_be_wasm_emit_vbin/5, xa_be_wasm_emit_vsqrt/4, xa_be_wasm_vlane_f64/6, xa_be_wasm_vlane_i64/6, xa_be_wasm_vfma_lanes/7, xa_be_wasm_emit_vfma/4, xa_be_wasm_vconst_rep/4, xa_be_wasm_emit_vbcast/4, xa_be_wasm_emit_vextract/4, xa_be_wasm_emit_vmovemask/4, xa_be_wasm_emit_vwiden/4, xa_be_wasm_vred_i/8, xa_be_wasm_vred_f/8, xa_be_wasm_vred_stack/8, xa_be_wasm_vred_stack_op/2, xa_be_wasm_emit_vreduce/4, xa_be_wasm_simd_op_p/1, xa_be_wasm_vop_p/1, xa_be_wasm_v128_ty_p/1, xa_be_wasm_v_wide_dsts_p/1, xa_be_wasm_v_wide_ty_p/1, xa_be_wasm_v_wide_p/3]).
+-export([xa_be_wasm_loc/2, xa_be_wasm_kconst_of/2, xa_be_wasm_lvt/2, xa_be_wasm_conv/3, xa_be_wasm_load_cell/2, xa_be_wasm_fbits/1, xa_be_wasm_new_lbl/2, xa_be_wasm_emit_data/2, xa_be_wasm_static_f64_box/3, xa_be_wasm_str_const/3, xa_be_wasm_sym_const/3, xa_be_wasm_int_val/3, xa_be_wasm_tvec_const/4, xa_be_wasm_data_const/5, xa_be_wasm_bytes_to_str/2, xa_be_wasm_op/6, xa_be_wasm_ops/5, xa_be_wasm_set/4, xa_be_wasm_wrap/2, xa_be_wasm_zmask/1, xa_be_wasm_mem_width/1, xa_be_wasm_chk_stub/1, xa_be_wasm_chk_addr/4, xa_be_wasm_chk_addr_b/4, xa_be_wasm_bias_p/1, xa_be_wasm_moff/1, xa_be_wasm_chk_limit/3, xa_be_wasm_oob_br/1, xa_be_wasm_chk_span/2, xa_be_wasm_chk_range/4, xa_be_wasm_addr/6, xa_be_wasm_vmem_addr/5, xa_be_wasm_addr_b/6, xa_be_wasm_addrx_b/8, xa_be_wasm_addrx/8, xa_be_wasm_load_ty/2, xa_be_wasm_load_ty_o/3, xa_be_wasm_store_ty/2, xa_be_wasm_store_ty_o/3, xa_be_wasm_mem_vt/1, xa_be_wasm_imm_type/1, xa_be_wasm_fn_info/2, xa_be_wasm_thunk_slot/2, xa_be_wasm_code_lbl_name/2, xa_be_wasm_spill/3, xa_be_wasm_reload/3, xa_be_wasm_any_local_val_p/2, xa_be_wasm_any_local_val_loop/2, xa_be_wasm_across/3, xa_be_wasm_unsynced/4, xa_be_wasm_ssync_drop/3, xa_be_wasm_stage/5, xa_be_wasm_argv32/2, xa_be_wasm_clear_stage/3, xa_be_wasm_recv/5, xa_be_wasm_recv_extra/5, xa_be_wasm_native_rets_p/3, xa_be_wasm_native_pops/3, xa_be_wasm_native_recv/3, xa_be_wasm_native_pad/4, xa_be_wasm_native_to_mv/3, xa_be_wasm_call_legacy/2, xa_be_wasm_info_rvts/1, xa_be_wasm_info_pvts/1, xa_be_wasm_tys_to_vts/2, xa_be_wasm_info_rvt/1, xa_be_wasm_info_nres/1, xa_be_wasm_variadic_p/2, xa_be_wasm_emit_call_core/5, xa_be_wasm_emit_call/6, xa_be_wasm_clo_callee/6, xa_be_wasm_clo_argv/3, xa_be_wasm_emit_call_clo/6, xa_be_wasm_emit_alloc/6, xa_be_wasm_emit_alloc_fill/6, xa_be_wasm_emit_clo_new/6, xa_be_wasm_clo_fill/5, xa_be_wasm_op2/5, xa_be_wasm_alu/6, xa_be_wasm_cmp_vt/2, xa_be_wasm_cmp/6, xa_be_wasm_shift/5, xa_be_wasm_mul_pow2_ovf/5, xa_be_wasm_mul_ovf/4, xa_be_wasm_ovf/5, xa_be_wasm_divrem/5, xa_be_wasm_sdiv_m1_fix/2, xa_be_wasm_fbin/6, xa_be_wasm_fminmax/4, xa_be_wasm_fcmp/4, xa_be_wasm_opty/2, xa_be_wasm_move/4, xa_be_wasm_ld64_off_stub/1, xa_be_wasm_st64_off_stub/1, xa_be_wasm_emit_load/4, xa_be_wasm_emit_store/4, xa_be_wasm_emit_loadx/4, xa_be_wasm_emit_storex/4, xa_be_wasm_emit_store_wb/4, xa_be_wasm_tc_addr/5, xa_be_wasm_emit_tc_load/4, xa_be_wasm_emit_tc_store/4, xa_be_wasm_emit_mem_bulk/5, xa_be_wasm_emit_atomic/5, xa_be_wasm_sys_routine_p/1, xa_be_wasm_sys_const/1, xa_be_wasm_unsup_sys_msg/2, xa_be_wasm_emit_sys/6, xa_be_wasm_take_pad/3, xa_be_wasm_scrub/3, xa_be_wasm_slot_ids/3, xa_be_wasm_scrub_loop/5, xa_be_wasm_emit_arena_exit/6, xa_be_wasm_scrub_keep_stage/3, xa_be_wasm_keep_range/3, xa_be_wasm_unstage/4, xa_be_wasm_emit_unary/5, xa_be_wasm_emit_rotr32/4, xa_be_wasm_emit_select/4, xa_be_wasm_emit_fma_ex/5, xa_be_wasm_emit_fma/4, xa_be_wasm_emit_sym_addr/4, xa_be_wasm_emit_nullary_call/6, xa_be_wasm_lower_inst/6, xa_be_wasm_ffi_vt/1, xa_be_wasm_emit_call_ext/6, xa_be_wasm_ext_args/5, xa_be_wasm_host_enter/3, xa_be_wasm_outlined_frame_p/2, xa_be_wasm_epi/3, xa_be_wasm_pro/3, xa_be_wasm_edge_idx/2, xa_be_wasm_label_level/2, xa_be_wasm_fwd_depth/4, xa_be_wasm_edge_copy/5, xa_be_wasm_edge/6, xa_be_wasm_back_edge/5, xa_be_wasm_edge_push/5, xa_be_wasm_edge_pop/3, xa_be_wasm_brif_p/3, xa_be_wasm_brif/5, xa_be_wasm_fall_p/3, xa_be_wasm_br_arm/6, xa_be_wasm_emit_br/5, xa_be_wasm_emit_ret/4, xa_be_wasm_ret_extra/5, xa_be_wasm_ret_after_call/4, xa_be_wasm_retguard/1, xa_be_wasm_emit_tailcall/4, xa_be_wasm_guard_ret/5, xa_be_wasm_stage_tail/5, xa_be_wasm_emit_tailcall_clo/4, xa_be_wasm_trap_fn/1, xa_be_wasm_lower_term/5, xa_be_wasm_emit_switch/6, xa_be_wasm_switch_arms/9, xa_be_wasm_op_supported_p/1, xa_be_wasm_fn_unsup/2, xa_be_wasm_unsup_blks/4, xa_be_wasm_unsup_rt_msg/2, xa_be_wasm_unsup_insts/4, xa_be_wasm_unsup_term/2, xa_be_wasm_data_lbl_known_p/2, xa_be_wasm_assign_locals/7, xa_be_wasm_assign_params/5, xa_be_wasm_assign_dsts/7, xa_be_wasm_assign_dlist/5, xa_be_wasm_seed_params/5, xa_be_wasm_inst_stage/2, xa_be_wasm_term_stage/2, xa_be_wasm_scan_fn/9, xa_be_wasm_call_op_p/1, xa_be_wasm_native_reserve/1, xa_be_wasm_scan_insts/9, xa_be_wasm_bparams/4, xa_be_wasm_label_targets/5, xa_be_wasm_label_marks/5, xa_be_wasm_label_levels/5, xa_be_wasm_dispatch_plan/7, xa_be_wasm_insts_has_hnd_p/3, xa_be_wasm_fn_has_hnd_p/3, xa_be_wasm_mk_fx/5, xa_be_wasm_emit_blk/5, xa_be_wasm_emit_insts/7, xa_be_wasm_emit_blks/6, xa_be_wasm_open_blocks/2, xa_be_wasm_alloc_pro/3, xa_be_wasm_emit_dispatch/2, xa_be_wasm_init_slot_params_loop/6, xa_be_wasm_init_slot_params/3, xa_be_wasm_emit_body/3, xa_be_wasm_compile_fn/5, xa_be_wasm_ns_bump/2, xa_be_wasm_ns_count_insts/4, xa_be_wasm_ns_count/4, xa_be_wasm_ns_p/2, xa_be_wasm_ns_split/6, xa_be_wasm_ns_insts/7, xa_be_wasm_ns_blks/6, xa_be_wasm_nosimd_fn/1, xa_be_wasm_compile_fns/6, xa_be_wasm_vinfo/1, xa_be_wasm_vop_ty/2, xa_be_wasm_vfl_p/1, xa_be_wasm_vbin_code/2, xa_be_wasm_vpush2/6, xa_be_wasm_vfmm_code/2, xa_be_wasm_emit_v_i64mm/6, xa_be_wasm_emit_v_i8mul/5, xa_be_wasm_emit_vbin/5, xa_be_wasm_emit_vsqrt/4, xa_be_wasm_vlane_f64/6, xa_be_wasm_vlane_i64/6, xa_be_wasm_vfma_lanes/7, xa_be_wasm_emit_vfma/4, xa_be_wasm_vconst_rep/4, xa_be_wasm_emit_vbcast/4, xa_be_wasm_emit_vextract/4, xa_be_wasm_emit_vmovemask/4, xa_be_wasm_emit_vwiden/4, xa_be_wasm_vred_i/8, xa_be_wasm_vred_f/8, xa_be_wasm_vred_stack/8, xa_be_wasm_vred_stack_op/2, xa_be_wasm_emit_vreduce/4, xa_be_wasm_simd_op_p/1, xa_be_wasm_vop_p/1, xa_be_wasm_v128_ty_p/1, xa_be_wasm_v_wide_dsts_p/1, xa_be_wasm_v_wide_ty_p/1, xa_be_wasm_v_wide_p/3]).
 
 %% Local index of an SSA value in the current function (error when unknown).
 xa_be_wasm_loc(Name, Fx) ->
@@ -3734,40 +3734,45 @@ xa_be_wasm_unsup_insts(Insts, I, N, Mc) ->
             M = case (not al_truthy(xa_be_wasm_op_supported_p(Op))) of
                 true -> ("AIR-L op " ++ Op);
                 false -> case (al_truthy(xa_be_wasm_vop_p(Op)) andalso
-                    al_truthy(xa_be_wasm_v_wide_p(Op, Args, xa_air_inst_dsts(Ins)))) of
-                    true -> (Op ++ " of a vector that is not 128 bits wide");
-                    false -> case ((Op =:= "l.fence") andalso al_truthy(xa_air_v_io_fence_ord(Args, xa_air_inst_attrs(Ins)))) of
-                        true -> "native hardware I/O fence";
-                        false -> case (Op =:= "call.ext.raw") of
-                            true -> ("native-only call.ext.raw " ++ al_str(xa_air_v_op_arg1(al_car(Args))));
-                            false -> case (Op =:= "call.ext") of
-                                true -> S = al_str(xa_air_v_op_arg1(al_car(Args))),
-                                Imp = maps:get(S, maps:get("imports", Mc, nil), nil),
-                                case ((Imp =:= nil orelse Imp =:= []) orelse
-                                    (not (xa_air_v_op_arg1(al_nth(1, Args)) == 0)) orelse
-                                    (not (xa_list_len(al_cdr(al_cdr(Args))) == xa_list_len(al_nth(1, Imp))))) of
-                                    true -> ("undeclared or mismatched host import " ++ S);
-                                    false -> nil
-                                end;
-                                false -> case ((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.rt")) of
-                                    true -> Nm = xa_air_v_callee_name(Args),
-                                    case al_null(xa_be_wasm_fn_info(Nm, Mc)) of
-                                        true -> xa_be_wasm_unsup_rt_msg(Nm, "call");
+                    (not (Op =:= "v.zeroupper")) andalso
+                    al_truthy(xa_be_wasm_o(Mc, "no-simd"))) of
+                    true -> ("SIMD op " ++ Op ++ " under --wasm-no-simd");
+                    false -> case (al_truthy(xa_be_wasm_vop_p(Op)) andalso
+                        al_truthy(xa_be_wasm_v_wide_p(Op, Args, xa_air_inst_dsts(Ins)))) of
+                        true -> (Op ++ " of a vector that is not 128 bits wide");
+                        false -> case ((Op =:= "l.fence") andalso al_truthy(xa_air_v_io_fence_ord(Args, xa_air_inst_attrs(Ins)))) of
+                            true -> "native hardware I/O fence";
+                            false -> case (Op =:= "call.ext.raw") of
+                                true -> ("native-only call.ext.raw " ++ al_str(xa_air_v_op_arg1(al_car(Args))));
+                                false -> case (Op =:= "call.ext") of
+                                    true -> S = al_str(xa_air_v_op_arg1(al_car(Args))),
+                                    Imp = maps:get(S, maps:get("imports", Mc, nil), nil),
+                                    case ((Imp =:= nil orelse Imp =:= []) orelse
+                                        (not (xa_air_v_op_arg1(al_nth(1, Args)) == 0)) orelse
+                                        (not (xa_list_len(al_cdr(al_cdr(Args))) == xa_list_len(al_nth(1, Imp))))) of
+                                        true -> ("undeclared or mismatched host import " ++ S);
                                         false -> nil
                                     end;
-                                    false -> case (Op =:= "l.sym.addr") of
-                                        true -> S_1 = al_str(xa_air_v_op_arg1(al_car(Args))),
-                                        case (al_null(xa_be_wasm_code_lbl_name(S_1, Mc)) andalso
-                                            (not al_truthy(xa_be_wasm_data_lbl_known_p(S_1, Mc)))) of
-                                            true -> ("address of native-only symbol " ++ S_1);
+                                    false -> case ((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.rt")) of
+                                        true -> Nm = xa_air_v_callee_name(Args),
+                                        case al_null(xa_be_wasm_fn_info(Nm, Mc)) of
+                                            true -> xa_be_wasm_unsup_rt_msg(Nm, "call");
                                             false -> nil
                                         end;
-                                        false -> case ((Op =:= "h.clo.new") andalso al_null(al_cdr(Args))) of
-                                            true -> case al_null(xa_be_a64_clo_lbl(xa_air_v_callee_name(Args), maps:get("flm-any", Mc, nil))) of
-                                                true -> ("closure of " ++ xa_air_v_callee_name(Args));
+                                        false -> case (Op =:= "l.sym.addr") of
+                                            true -> S_1 = al_str(xa_air_v_op_arg1(al_car(Args))),
+                                            case (al_null(xa_be_wasm_code_lbl_name(S_1, Mc)) andalso
+                                                (not al_truthy(xa_be_wasm_data_lbl_known_p(S_1, Mc)))) of
+                                                true -> ("address of native-only symbol " ++ S_1);
                                                 false -> nil
                                             end;
-                                            false -> nil
+                                            false -> case ((Op =:= "h.clo.new") andalso al_null(al_cdr(Args))) of
+                                                true -> case al_null(xa_be_a64_clo_lbl(xa_air_v_callee_name(Args), maps:get("flm-any", Mc, nil))) of
+                                                    true -> ("closure of " ++ xa_air_v_callee_name(Args));
+                                                    false -> nil
+                                                end;
+                                                false -> nil
+                                            end
                                         end
                                     end
                                 end
@@ -4481,16 +4486,217 @@ xa_be_wasm_emit_body(Fn, Fx, Mc) ->
     end,
     al_cons(xa_obj_wasm_unreachable(A2), al_cdr(R)).
 
-%% Compile one AIR function to (list name type-params type-results locals body-rev), threading mc.
-xa_be_wasm_compile_fn(Fn, Dm, Flm, RtP, Mc) ->
+%% Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Under
+%% --wasm-no-simd 128-bit copies are scalarized first and any v128 local, parameter or result left fails closed.
+xa_be_wasm_compile_fn(Fn0, Dm, Flm, RtP, Mc) ->
+    Ns = xa_be_wasm_o(Mc, "no-simd"),
+    Fn = case al_truthy(Ns) of
+        true -> xa_be_wasm_nosimd_fn(Fn0);
+        false -> Fn0
+    end,
     Nm = xa_air_fn_name(Fn),
     Pv = xa_be_wasm_param_vts(xa_air_fn_params(Fn), nil),
     Msg = xa_be_wasm_fn_unsup(Fn, Mc),
     case (not (Msg =:= nil orelse Msg =:= [])) of
         true -> error(("unsupported on wasm32: " ++ Msg ++ " in " ++ al_str(Nm)));
         false -> Fx = xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc),
+        _ = case (al_truthy(Ns) andalso
+            (al_truthy(xa_air_v_in_list_p(123, Pv)) orelse
+                al_truthy(xa_air_v_in_list_p(123, maps:get("res", Fx, nil))) orelse
+                al_truthy(xa_air_v_in_list_p(123, maps:get("ltypes", Fx, nil))))) of
+            true -> error(("unsupported on wasm32 with --wasm-no-simd: v128 value in " ++ al_str(Nm)));
+            false -> true
+        end,
         R = xa_be_wasm_emit_body(Fn, Fx, Mc),
         al_cons([Nm, Pv, maps:get("res", Fx, nil), lists:reverse(maps:get("ltypes", Fx, nil)), al_car(R)], al_cdr(R))
+    end.
+
+%% Add one reference to each of names in the count map m.
+xa_be_wasm_ns_bump(Names, M) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> M;
+        false ->
+            C = maps:get(al_car(Names), M, nil),
+            xa_be_wasm_ns_bump(
+                al_cdr(Names),
+                al_put(M, al_car(Names), case (C =:= nil orelse C =:= []) of
+                    true -> 1;
+                    false -> al_wrap((C + 1))
+                end)
+            )
+    end.
+
+%% --wasm-no-simd use counts of a block's instructions, threading (all references, v.store value references, names
+%% defined by 128-bit v.load).
+xa_be_wasm_ns_count_insts(Insts, I, N, C) ->
+    case (I >= N) of
+        true -> C;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            D = al_car(xa_air_inst_dsts(Ins)),
+            V = case (Op =:= "v.store") of
+                true -> al_nth(3, Args);
+                false -> nil
+            end,
+            xa_be_wasm_ns_count_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                [
+                    xa_be_wasm_ns_bump(xa_be_wasm_ops_vars(Args, nil), al_nth(0, C)),
+                    case (xa_air_v_op_tag(V) =:= var) of
+                        true -> xa_be_wasm_ns_bump([al_nth(1, V)], al_nth(1, C));
+                        false -> al_nth(1, C)
+                    end,
+                    case ((Op =:= "v.load") andalso al_truthy(xa_be_wasm_v128_ty_p(xa_air_v_dst_type(D)))) of
+                        true -> al_put(al_nth(2, C), xa_air_v_dst_name(D), true);
+                        false -> al_nth(2, C)
+                    end
+                ]
+            )
+    end.
+
+%% Use counts of all blocks, terminator operands included.
+xa_be_wasm_ns_count(Blks, I, N, C) ->
+    case (I >= N) of
+        true -> C;
+        false ->
+            B = xa_air_v_blk_at(Blks, I),
+            Insts = xa_air_blk_insts(B),
+            C1 = xa_be_wasm_ns_count_insts(Insts, 0, xa_air_v_ninsts(Insts), C),
+            Tm = xa_air_blk_term(B),
+            xa_be_wasm_ns_count(
+                Blks,
+                al_wrap((I + 1)),
+                N,
+                case (Tm =:= nil orelse Tm =:= []) of
+                    true -> C1;
+                    false -> al_cons(xa_be_wasm_ns_bump(xa_be_wasm_ops_vars(xa_air_term_args(Tm), nil), al_car(C1)), al_cdr(C1))
+                end
+            )
+    end.
+
+%% Whether 128-bit value nm is scalarized: a v.load result whose every reference is a v.store value.
+xa_be_wasm_ns_p(Nm, C) ->
+    case (not (Nm =:= nil orelse Nm =:= [])) of
+        true ->
+            case al_truthy(maps:get(Nm, al_nth(2, C), nil)) of
+                true ->
+                    (maps:get(Nm, al_nth(0, C), nil) =:= maps:get(Nm, al_nth(1, C), nil));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Rewrite a scalarized v.load (v.store) into two i64 l.load (l.store) at off and off + 8, adding the offset in a
+%% fresh i64 when it is not an immediate. Returns (insts-rev . valtbl).
+xa_be_wasm_ns_split(Ins, Nm, Bi, I, Vt, Acc) ->
+    Args = xa_air_inst_args(Ins),
+    Ld = (al_str(xa_air_inst_op(Ins)) =:= "v.load"),
+    Off = al_nth(2, Args),
+    Imm = (xa_air_v_op_tag(Off) =:= 'imm-i'),
+    Tmp = (al_str(Nm) ++ ("%o" ++ (al_str(Bi) ++ ("_" ++ al_str(I))))),
+    Off8 = case al_truthy(Imm) of
+        true -> ['imm-i', (al_nth(1, Off) + 8)];
+        false -> [var, Tmp]
+    end,
+    Pre = case al_truthy(Imm) of
+        true -> Acc;
+        false -> al_cons(xa_air_mk_inst([[Tmp, "i64"]], "l.add", [Off, ['imm-i', 8]], nil, nil, nil), Acc)
+    end,
+    Lo = (al_str(Nm) ++ "%lo"),
+    Hi = (al_str(Nm) ++ "%hi"),
+    Ty = ['imm-type', "i64"],
+    Base = al_nth(1, Args),
+    Vt1 = begin
+        _Th1 = Vt,
+        _Th2 = xa_be_wasm_mput(Tmp, [Tmp, "i64", nil], _Th1),
+        _Th3 = xa_be_wasm_mput(Lo, [Lo, "i64", nil], _Th2),
+        xa_be_wasm_mput(Hi, [Hi, "i64", nil], _Th3)
+    end,
+    al_cons(case al_truthy(Ld) of
+    true -> [xa_air_mk_inst([[Hi, "i64"]], "l.load", [Ty, Base, Off8], nil, nil, nil) | al_cons(xa_air_mk_inst([[Lo, "i64"]], "l.load", [Ty, Base, Off], nil, nil, nil), Pre)];
+    false -> [xa_air_mk_inst(nil, "l.store", [Ty, Base, Off8, [var, Hi]], nil, nil, nil) | al_cons(xa_air_mk_inst(nil, "l.store", [Ty, Base, Off, [var, Lo]], nil, nil, nil), Pre)]
+end, Vt1).
+
+%% Scalarize one block's instructions. Returns (insts-rev . valtbl).
+xa_be_wasm_ns_insts(Insts, I, N, Bi, C, Vt, Acc) ->
+    case (I >= N) of
+        true -> al_cons(Acc, Vt);
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            V = al_nth(3, xa_air_inst_args(Ins)),
+            Nm = case (Op =:= "v.load") of
+                true -> xa_air_v_dst_name(al_car(xa_air_inst_dsts(Ins)));
+                false -> case ((Op =:= "v.store") andalso (xa_air_v_op_tag(V) =:= var)) of
+                    true -> al_nth(1, V);
+                    false -> nil
+                end
+            end,
+            R = case al_truthy(xa_be_wasm_ns_p(Nm, C)) of
+                true -> xa_be_wasm_ns_split(Ins, Nm, Bi, I, Vt, Acc);
+                false -> al_cons(al_cons(Ins, Acc), Vt)
+            end,
+            xa_be_wasm_ns_insts(Insts, al_wrap((I + 1)), N, Bi, C, al_cdr(R), al_car(R))
+    end.
+
+%% Scalarize every block. Returns (blocks-rev . valtbl).
+xa_be_wasm_ns_blks(Blks, I, N, C, Vt, Acc) ->
+    case (I >= N) of
+        true -> al_cons(Acc, Vt);
+        false ->
+            B = xa_air_v_blk_at(Blks, I),
+            Insts = xa_air_blk_insts(B),
+            R = xa_be_wasm_ns_insts(Insts, 0, xa_air_v_ninsts(Insts), I, C, Vt, nil),
+            B1 = xa_air_mk_blk(
+                xa_air_blk_id(B),
+                xa_air_blk_name(B),
+                xa_air_blk_params(B),
+                xa_air_list_to_vec(lists:reverse(al_car(R))),
+                xa_air_blk_term(B),
+                xa_air_blk_attrs(B)
+            ),
+            xa_be_wasm_ns_blks(Blks, al_wrap((I + 1)), N, C, al_cdr(R), al_cons(B1, Acc))
+    end.
+
+%% --wasm-no-simd: lower the 128-bit copies of the runtime (a v.load feeding only v.stores, as in the GC's object
+%% moves) to scalar i64 loads and stores; any other vector code is left for the fail-closed pre-scan.
+xa_be_wasm_nosimd_fn(Fn) ->
+    Blks = xa_air_fn_blocks(Fn),
+    Nb = xa_air_v_nblks(Blks),
+    C = xa_be_wasm_ns_count(Blks, 0, Nb, [#{}, #{}, #{}]),
+    case (al_len(al_nth(2, C)) =:= 0) of
+        true -> Fn;
+        false ->
+            R = xa_be_wasm_ns_blks(
+                Blks,
+                0,
+                Nb,
+                C,
+                begin
+                    Vt = xa_air_fn_valtbl(Fn),
+                    case (Vt =:= nil orelse Vt =:= []) of
+                        true -> #{};
+                        false -> Vt
+                    end
+                end,
+                nil
+            ),
+            xa_air_mk_fn(
+                xa_air_fn_name(Fn),
+                xa_air_fn_params(Fn),
+                xa_air_fn_rets(Fn),
+                xa_air_fn_effects(Fn),
+                xa_air_fn_caps(Fn),
+                xa_air_list_to_vec(lists:reverse(al_car(R))),
+                al_cdr(R),
+                xa_air_fn_valord(Fn),
+                xa_air_fn_blkidx(Fn),
+                xa_air_fn_attrs(Fn)
+            )
     end.
 
 %% Compile a list of AIR functions, accumulating compiled records (reversed).

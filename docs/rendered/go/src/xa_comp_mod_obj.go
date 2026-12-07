@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 11 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 11 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1061,7 +1061,15 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	uIrs := alTail(ur)
 	expIr := xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs)
 	cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), tgtDesc, fnLblMap)
-	linkMode := func() any { if alTruthy(usesJitP) { return nil }; return func() any { if alTruthy(libP) { return alSym("compact-lib") }; return alSym("compact") }() }()
+	linkMode := func() any {
+		if alTruthy(usesJitP) {
+			return nil
+		} else if alTruthy(libP) {
+			return alSym("compact-lib")
+		} else {
+			return alSym("compact")
+		}
+	}()
 	irRefs := func() any { if alEq(linkMode, alSym("compact-lib")) { return xaObjX64IrsRtRefs(alCons(expIr, alCons(cbIr, uIrs)), map[any]any{}, nil) }; return nil }()
 	extraRoots := xaObjRtRootsForOpts(
 		cmod2,
@@ -1239,7 +1247,15 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 		nil,
 	)
 	cbIr := xaBeA64EmitCallbackTrampsLse(cbs, libP, tgtDesc, fnLblMap, xaBeA64UseLseP(cmod0))
-	linkMode := func() any { if alTruthy(usesJitP) { return nil }; return func() any { if alTruthy(libP) { return alSym("compact-lib") }; return alSym("compact") }() }()
+	linkMode := func() any {
+		if alTruthy(usesJitP) {
+			return nil
+		} else if alTruthy(libP) {
+			return alSym("compact-lib")
+		} else {
+			return alSym("compact")
+		}
+	}()
 	irRefs := func() any { if alEq(linkMode, alSym("compact-lib")) { return xaObjA64IrsRtRefs(alCons(expIr, alCons(cbIr, uIrs)), map[any]any{}, nil) }; return nil }()
 	extraRoots := xaObjA64JitRoots(
 		usesJitP,
@@ -1614,7 +1630,8 @@ func xaObjPrepLmod(forms any, td any, libP any, pfx any, hdrPath any, modmapPath
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
-	hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+	hmod0 := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+	hmod := func() any { if alTruthy(xaObjWasmNoSimdP(td)) { return xaObjNoLoopVecMod(hmod0) }; return hmod0 }()
 	modData := xaAirModData(hmod)
 	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 	lmod := xaAirOptCompileHmodOpts(nil, hmod, nil)
@@ -1624,6 +1641,52 @@ func xaObjPrepLmod(forms any, td any, libP any, pfx any, hdrPath any, modmapPath
 	cmod0b := xaCmodUpd(cmod0, _data, lamDacc)
 	cmod0p := xaAirPreinternDataLoop(modData, cmod0b)
 	return []any{cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts}
+}
+
+// True when a wasm32 descriptor carries --wasm-no-simd (or the --wasm-embedded preset) in its slot-8 option map.
+func xaObjWasmNoSimdP(td any) any {
+	wo := nth(8, td)
+	return alAnd(
+		(!(wo == nil)),
+		func() any {
+			return alAnd(xaTgtWasmP(td), func() any { return (!(alGet(wo, "no-simd") == nil)) })
+		},
+	)
+}
+
+// Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer
+// keeps --wasm-no-simd loops scalar instead of emitting v.* ops the backend would reject.
+func xaObjNoLoopVecMod(hmod any) any {
+	return xaAirMkMod(
+		xaAirModName(hmod),
+		xaAirModData(hmod),
+		xaObjNoLoopVecFns(xaAirModFuncs(hmod), nil),
+		xaAirModAttrs(hmod),
+	)
+}
+
+// xa-obj-no-loop-vec-mod over a function list, preserving order.
+func xaObjNoLoopVecFns(fns any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(fns)
+		return xaObjNoLoopVecFns(
+			alTail(fns),
+			alCons(xaAirMkFn(
+				xaAirFnName(f),
+				xaAirFnParams(f),
+				xaAirFnRets(f),
+				xaAirFnEffects(f),
+				xaAirFnCaps(f),
+				xaAirFnBlocks(f),
+				xaAirFnValtbl(f),
+				xaAirFnValord(f),
+				xaAirFnBlkidx(f),
+				alCons("no-loop-vec", xaAirFnAttrs(f)),
+			), acc),
+		)
+	}
 }
 
 // Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
@@ -1835,9 +1898,50 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(alTail(rest), alPut(opts, "file", alHead(rest)))
 		} else if alEqual(a, "--aln-manifest") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "manifest", alHead(rest)))
+		} else if ((alLen(a) > 7) && alEqual(alSub(a, 0, 7), "--wasm-")) {
+			return xaObjCliWasmOpt(a, rest, opts)
 		} else {
 			return xaDwarfObjCliOpt(a, rest, opts)
 		}
+	}
+}
+
+// Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-compact,
+// --wasm-strip, --wasm-min-pages <1..4095>, and the --wasm-embedded preset (all four, minimal pages unless set).
+func xaObjCliWasmOpt(a any, rest any, opts any) any {
+	wo := func() any {
+		m := alGet(opts, "wasm")
+		if (m == nil) {
+			return map[any]any{}
+		} else {
+			return m
+		}
+	}()
+	k := alSub(a, 7, alLen(a))
+	if alEqual(k, "min-pages") {
+		raw := func() any { if (rest == nil) { return "" }; return alHead(rest) }()
+		n := func() any { if ((alLen(raw) == 0) || (alLen(raw) > 4)) { return nil }; return xaParseUintUntil(alCat(raw, ":"), 0, alWrap((alLen(raw) + 1)), 58, 0, nil) }()
+		if ((n == nil) || (n < 1) || (n > 4095)) {
+			panic(alCat("--wasm-min-pages expects a page count from 1 to 4095, got: ", raw))
+		} else {
+			return xaObjCliParse(alTail(rest), alPut(opts, "wasm", alPut(wo, "min-pages", n)))
+		}
+	} else if alEqual(k, "embedded") {
+		return xaObjCliParse(
+			rest,
+			alPut(opts, "wasm", alPut(alPut(alPut(alPut(alPut(wo, "min-pages", func() any {
+				n := alGet(wo, "min-pages")
+				if (n == nil) {
+					return 1
+				} else {
+					return n
+				}
+			}()), "no-eh", true), "no-simd", true), "compact", true), "strip", true)),
+		)
+	} else if (alEqual(k, "no-eh") || alEqual(k, "no-simd") || alEqual(k, "compact") || alEqual(k, "strip")) {
+		return xaObjCliParse(rest, alPut(opts, "wasm", alPut(wo, k, true)))
+	} else {
+		panic(alCat("xa-compile-air-obj-cli: unknown option: ", a))
 	}
 }
 
@@ -1897,7 +2001,10 @@ func xaCompileAirObjCli() any {
 			panic("xa-compile-air-obj-cli: missing --file or --aln-manifest")
 		}
 	}()
-	td := xaTgtLookup(alGet(opts, "target"))
+	td0 := xaTgtLookup(alGet(opts, "target"))
+	wo := alGet(opts, "wasm")
+	_wchk := func() any { if ((wo == nil) || (pairp(td0) && alTruthy(xaTgtWasmP(td0)))) { return true }; return func() any { panic(alCat("Target error: --wasm-* flags require a wasm32 target, got ", alStr(alGet(opts, "target")))) }() }()
+	td := func() any { if (wo == nil) { return td0 }; return xaAppendFast(td0, []any{wo}) }()
 	libP := (!(alGet(opts, "lib") == nil))
 	libPfx := alGet(opts, "lib-prefix")
 	hdr := alGet(opts, "emit-header")
@@ -1909,7 +2016,8 @@ func xaCompileAirObjCli() any {
 	o2 := (!(alGet(opts, "o2") == nil))
 	contracts := (!(alGet(opts, "contracts") == nil))
 	tcMode := alGet(opts, "tc")
-	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), td)
+	gcsz := func() any { if ((alGet(opts, "gc-size") == nil) && (!(wo == nil)) && alTruthy(alGet(wo, "compact"))) { return "65536" }; return alGet(opts, "gc-size") }()
+	nurseryBytes := xaObjMainNurseryBytesTd(gcsz, td)
 	xaCompileAirObjOptsStash(
 		xaObjReadFormsLoop(paths, nil),
 		td,
