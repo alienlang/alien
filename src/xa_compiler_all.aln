@@ -161172,27 +161172,18 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       (xa-be-x64-emit (list 4 11 -1))
       (xa-be-x64-emit (list 76 "g" 0 11)))))
 
-;; Emit scalar emulation for one SIMD lane (f32 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2.
+;; Emit scalar emulation for one SIMD lane (f32, f64 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2; an op
+;; the lane type has no emulation for fails closed instead of falling into another op's sequence.
 (def xa-be-x64-simd-lane-step (opstr ety off tmp0 tmp1 tmp2 tx t2 st)
   (let ((d-a (fx+ tmp0 off))
         (d-b (fx+ tmp1 off))
-        (d-c (fx+ tmp2 off)))
+        (d-c (fx+ tmp2 off))
+        (fopc (xa-be-x64-simd-flt-lane-opc opstr ety)))
     (cond
-      ((equal ety "f64") st)
+      ((not (null fopc)) (xa-be-x64-simd-flt-lane-binop fopc ety d-a d-b tx t2 st))
+      ((equal ety "f64") (error (cat "x64 SIMD: no f64 lane emulation for " opstr)))
       ((equal ety "f32")
        (cond
-         ((equal opstr "v.add")
-          (->> st
-            (xa-be-x64-emit (list 114 tx 5 d-a))
-            (xa-be-x64-emit (list 114 t2 5 d-b))
-            (xa-be-x64-emit (list 118 tx t2))
-            (xa-be-x64-emit (list 115 5 d-a tx))))
-         ((equal opstr "v.mul")
-          (->> st
-            (xa-be-x64-emit (list 114 tx 5 d-a))
-            (xa-be-x64-emit (list 114 t2 5 d-b))
-            (xa-be-x64-emit (list 119 tx t2))
-            (xa-be-x64-emit (list 115 5 d-a tx))))
          ((equal opstr "v.fma")
           (->> st
             (xa-be-x64-emit (list 114 tx 5 d-a))
@@ -161205,7 +161196,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
             (xa-be-x64-emit (list 86 tx t2))
             (xa-be-x64-emit (list 117 tx tx))
             (xa-be-x64-emit (list 115 5 d-a tx))))
-         (t ;; v.cmpeq / v.cmpgt f32
+         ((or (equal opstr "v.cmpeq") (equal opstr "v.cmpgt"))
           (let* ((lf-r (xa-be-x64-new-lbl ".Lvf32cf_" st))
                  (lf (car lf-r))
                  (ldn-r (xa-be-x64-new-lbl ".Lvf32cd_" (cdr lf-r)))
@@ -161225,7 +161216,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
               (xa-be-x64-emit (list 0 lf))
               (xa-be-x64-emit (list 4 11 0))
               (xa-be-x64-emit (list 0 ldn))
-              (xa-be-x64-emit (list 136 5 d-a 11)))))))
+              (xa-be-x64-emit (list 136 5 d-a 11)))))
+         (t (error (cat "x64 SIMD: no f32 lane emulation for " opstr)))))
       (t
        ;; Integer lanes i8 / i16 / i32 / i64 (0=rax as temp, 11=r11)
        (let* ((ld-ins (cond ((equal ety "i8") 38) ((equal ety "i32") 135) (t 2)))
@@ -161247,6 +161239,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                     (xa-be-x64-emit (list ld-ins 11 5 d-b) s1)))
               (s3 (cond
                     ((equal opstr "v.add") (xa-be-x64-emit (list 23 0 11) s2))
+                    ((equal opstr "v.sub") (xa-be-x64-emit (list 24 0 11) s2))
                     ((equal opstr "v.mul") (xa-be-x64-emit (list 37 0 11) s2))
                     ((equal opstr "v.fma")
                      (let ((s3a (xa-be-x64-emit (list 37 0 11) s2)))
@@ -161262,12 +161255,13 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                            (xa-be-x64-emit (list 23 0 11))))))
                     ((equal opstr "v.cmpgt") (xa-be-x64-simd-int-cmpgt ety s2))
                     ((or (equal opstr "v.min") (equal opstr "v.max")) (xa-be-x64-simd-int-minmax opstr ety s2))
-                    (t ;; v.cmpeq int
+                    ((equal opstr "v.cmpeq")
                      (->> s2
                        (xa-be-x64-emit (list 22 0 11))
                        (xa-be-x64-emit (list 4 0 0))
                        (xa-be-x64-emit (list 4 11 -1))
-                       (xa-be-x64-emit (list 76 "e" 0 11)))))))
+                       (xa-be-x64-emit (list 76 "e" 0 11))))
+                    (t (error (cat "x64 SIMD: no integer lane emulation for " opstr))))))
          (cond
            ((equal ety "i8") (xa-be-x64-emit (list 39 5 d-a 0) s3))
            ((equal ety "i16")
@@ -183717,15 +183711,40 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
            (t nil))))
       (t nil))))
 
-;; Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled or 64-bit.
+;; Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled, 64-bit or
+;; narrower than 16 bytes: i8 / i16 / i32 lanes arrive zero-extended, so both are sign-extended first and the compare
+;; is signed like NEON `smin`/`smax`, wasm `min_s`/`max_s` and alien-air-eval.
 (def xa-be-x64-simd-int-minmax (opstr ety st)
-  (let* ((s0 (if (equal ety "i32")
-               (->> st (xa-be-x64-emit (list 145 32 0 0)) (xa-be-x64-emit (list 145 32 11 11)))
+  (let* ((w (cond ((equal ety "i8") 8) ((equal ety "i16") 16) ((equal ety "i32") 32) (t 0)))
+         (s0 (if (fx> w 0)
+               (->> st (xa-be-x64-emit (list 145 w 0 0)) (xa-be-x64-emit (list 145 w 11 11)))
                st))
          (cc (if (equal opstr "v.min") "g" "l")))
     (->> s0
       (xa-be-x64-emit (list 22 0 11))
       (xa-be-x64-emit (list 76 cc 0 11)))))
+
+;; SSE opcode of one emulated f32 (`addss`, `mulss`, or packed `subps`/`minps`/`maxps`, exact on a `movss`-loaded lane
+;; whose upper lanes are zero) or f64 (`addsd`/`subsd`/`mulsd`/`minsd`/`maxsd`) lane of `v.add`/`v.sub`/`v.mul`/
+;; `v.min`/`v.max`, or nil.
+(def xa-be-x64-simd-flt-lane-opc (opstr ety)
+  (let ((k (cond ((equal opstr "v.add") 0) ((equal opstr "v.sub") 1) ((equal opstr "v.mul") 2)
+                 ((equal opstr "v.min") 3) ((equal opstr "v.max") 4) (t -1))))
+    (cond
+      ((fx< k 0) nil)
+      ((equal ety "f32") (nth k (list 118 198 119 200 202)))
+      ((equal ety "f64") (nth k (list 86 87 88 184 185)))
+      (t nil))))
+
+;; One emulated f32/f64 lane `a op b` (opcode `opc`, operand order kept so NaN payloads and min/max selection match the
+;; native packed op): loads lane a at [rbp + d-a] into `tx` and lane b at [rbp + d-b] into `t2`, stores the result to d-a.
+(def xa-be-x64-simd-flt-lane-binop (opc ety d-a d-b tx t2 st)
+  (let ((f32-p (equal ety "f32")))
+    (->> st
+      (xa-be-x64-emit (list (if f32-p 114 95) tx 5 d-a))
+      (xa-be-x64-emit (list (if f32-p 114 95) t2 5 d-b))
+      (xa-be-x64-emit (list opc tx t2))
+      (xa-be-x64-emit (list (if f32-p 115 96) 5 d-a tx)))))
 
 ;;; xa_be_a64.aln -- AArch64 AIR-L Backend Kit (Encoder, ELF64, MIR, Isel, Frame, Emitter, Checker)
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-a64- namespace)
