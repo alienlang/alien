@@ -350,7 +350,9 @@ func xaBeA64RtNogcP(rtName string) bool {
 			return (alEqual(rtName, "rt_b_string_length") ||
 				alEqual(rtName, "rt_b_bytes_skip_ws") ||
 				alEqual(rtName, "rt_arena_unwind_to") ||
-				alEqual(rtName, "rt_b_recv_deadline"))
+				alEqual(rtName, "rt_b_recv_deadline") ||
+				alEqual(rtName, "rt_b_f64_vec_sum_u") ||
+				alEqual(rtName, "rt_b_f64_vec_dot_u"))
 		case 19:
 			return (alEqual(rtName, "rt_b_recv_stash_put") ||
 				alEqual(rtName, "rt_b_shm_ring_close") ||
@@ -738,6 +740,8 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			return 3
 		} else if alEqual(rtName, "rt_jit_invoke_tramp") {
 			return 7
+		} else if alEqual(rtName, "rt_b_f64_vec_axpy_u") {
+			return 2
 		} else {
 			return -1
 		}
@@ -747,7 +751,8 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 		} else if (alEqual(rtName, "rt_b_shm_ring_attach") ||
 			alEqual(rtName, "rt_b_slice_to_string") ||
 			alEqual(rtName, "rt_b_slice_to_symbol") ||
-			alEqual(rtName, "rt_b_string_downcase")) {
+			alEqual(rtName, "rt_b_string_downcase") ||
+			alEqual(rtName, "rt_b_f64_vec_scale_u")) {
 			return 1
 		} else if (alEqual(rtName, "rt_b_bytes_scan_atom") ||
 			alEqual(rtName, "rt_b_map_get_sym_raw") ||
@@ -782,6 +787,8 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			alEqual(rtName, "rt_b_i32_vec_from_list") ||
 			alEqual(rtName, "rt_b_i64_vec_from_list")) {
 			return 1
+		} else if alEqual(rtName, "rt_fbip_f64_vec_axpy_u") {
+			return 2
 		} else if alEqual(rtName, "rt_sha256_blocks_shani") {
 			return 3
 		} else {

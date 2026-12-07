@@ -2240,7 +2240,15 @@ func xaBeX64NhrHardenSelftest() any {
 	fnMap := xaBeX64StNhrFn("nhr_map", []any{xaBeX64StNhrIns(alSym("call.rt"), "rt_b_map_get")})
 	fnAr := xaBeX64StNhrFn("nhr_ar", []any{xaBeX64StNhrIns(alSym("l.arena.enter"), nil)})
 	fnBadcall := xaBeX64StNhrFn("nhr_badcall", []any{xaBeX64StNhrIns(alSym("call"), "nhr_eq")})
-	m := xaBeX64ComputeNhrFns([]any{fnPure, fnOkcall, fnSbuf, fnEq, fnMap, fnAr, fnBadcall})
+	fnDot := xaBeX64StNhrFn(
+		"nhr_dot",
+		[]any{
+			xaBeX64StNhrIns(alSym("call.rt"), "rt_b_f64_vec_dot_u"),
+			xaBeX64StNhrIns(alSym("call.rt"), "rt_b_f64_vec_sum_u"),
+		},
+	)
+	fnAxpy := xaBeX64StNhrFn("nhr_axpy", []any{xaBeX64StNhrIns(alSym("call.rt"), "rt_fbip_f64_vec_axpy_u")})
+	m := xaBeX64ComputeNhrFns([]any{fnPure, fnOkcall, fnSbuf, fnEq, fnMap, fnAr, fnBadcall, fnDot, fnAxpy})
 	if (alTruthy(m) &&
 		alHas(m, "nhr_pure") &&
 		alHas(m, "nhr_okcall") &&
@@ -2248,7 +2256,9 @@ func xaBeX64NhrHardenSelftest() any {
 		(!(alHas(m, "nhr_eq"))) &&
 		(!(alHas(m, "nhr_map"))) &&
 		(!(alHas(m, "nhr_ar"))) &&
-		(!(alHas(m, "nhr_badcall")))) {
+		(!(alHas(m, "nhr_badcall"))) &&
+		alHas(m, "nhr_dot") &&
+		(!(alHas(m, "nhr_axpy")))) {
 		return true
 	} else {
 		panic("x64 selftest: no-heap-regs hardening regression")

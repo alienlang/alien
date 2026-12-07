@@ -568,7 +568,9 @@ func xaBeX64RtNogcP(rtName string) bool {
 				alEqual(rtName, "rt_b_f32_vec_len") ||
 				alEqual(rtName, "rt_b_f64_lt") ||
 				alEqual(rtName, "rt_b_f64_gt") ||
-				alEqual(rtName, "rt_b_f64_eq"))
+				alEqual(rtName, "rt_b_f64_eq") ||
+				alEqual(rtName, "rt_b_f64_vec_sum_u") ||
+				alEqual(rtName, "rt_b_f64_vec_dot_u"))
 		case 103:
 			return (alEqual(rtName, "rt_b_gt") || alEqual(rtName, "rt_b_ge"))
 		case 105:
@@ -770,10 +772,13 @@ func xaBeX64RtFixedArityBLo(rtName any, c5 any) any {
 			alEqual(rtName, "rt_b_f64_vec_len") ||
 			alEqual(rtName, "rt_b_f64_vec_sum") ||
 			alEqual(rtName, "rt_b_f64_vec_sum_u") ||
+			alEqual(rtName, "rt_b_f64_vec_scale_u") ||
 			alEqual(rtName, "rt_b_f32_vec_from_list") ||
 			alEqual(rtName, "rt_b_f32_vec_len") ||
 			alEqual(rtName, "rt_b_f32_vec_sum")) {
 			return 1
+		} else if alEqual(rtName, "rt_b_f64_vec_axpy_u") {
+			return 2
 		} else if (alEqual(rtName, "rt_b_f64_vec_axpy") ||
 			alEqual(rtName, "rt_b_f64_vec_set") ||
 			alEqual(rtName, "rt_b_f32_vec_set")) {
@@ -1113,6 +1118,8 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			alEqual(rtName, "rt_fbip_ffi_read_f64_vec_into") ||
 			alEqual(rtName, "rt_ffi_f64_dot_ptr_u")) {
 			return 3
+		} else if alEqual(rtName, "rt_fbip_f64_vec_axpy_u") {
+			return 2
 		} else if (alEqual(rtName, "rt_ffi_leb128_dec_bmi2") || alEqual(rtName, "rt_ffi_leb128_enc_bmi2")) {
 			return 5
 		} else {
