@@ -451,12 +451,29 @@ If a process pauses or drops the in-memory `stream-publish` call after committin
   Supply a path through real directories, not symlinks.
   Stop/drain one backend instance before replacing it. Keep the repository and blob root in
   the same recovery domain: do not roll back the generation counter against newer blob files.
-  Use `storage-download!` rather than serving the root statically. Magic bytes are screening,
+  Use `storage-download!` (or `storage-download-range!`, below) rather than serving the root statically. Magic bytes are screening,
   not proof against polyglots. Prefer an isolated cookieless origin for active formats.
   Run `storage-local-sweep-orphans!` under the same backend instance as uploads and reads.
   It walks in pages and checks at most 64 keys per Writer request. To bound work per maintenance
   tick, call `storage-local-sweep-page!` with an entry limit (1 to 1024) and pass its returned
   cursor to the next call. A nil cursor starts a new pass or, when returned, marks its end.
+- `storage-download-range! repo backend tenant key req` is the additive RFC 9110 `GET`/`HEAD` download
+  (`storage-download!` is unchanged). Every reply carries `Accept-Ranges: bytes`, and the blob's strong
+  `ETag` (its SHA-256) is what `If-Range` must match:
+  - `HEAD` answers `200` with `RespHeadLen <size>`, so the transport sends the exact `Content-Length` with
+    zero body bytes; `LocalFsStore` only `fstat`s the file and reads no data.
+  - One valid `Range` (`bytes=S-E`, `S-`, `-N`) whose `If-Range`, when present, strongly matches the `ETag`
+    gets `206 Partial Content` with `Content-Range: bytes S-E/TOTAL`. `LocalFsStore` positional-reads only
+    the slice (at most the backend read cap), `MemoryStore` slices its verified value, and `S3SigV4Store`
+    forwards the validated, capped `Range` on the signed `GET` and fails closed unless the origin's `206`,
+    `416` or full `200` is consistent with it (the origin's `Content-Range` unit is matched case-insensitively).
+  - A start at or past the end, or `bytes=-0`, gets `416` with `Content-Range: bytes */TOTAL` on every
+    backend, including when an S3 origin ignores the `Range` and answers a full `200`.
+  - A non-zero suffix (`bytes=-N`) of an empty blob gets the verified empty `200` on every backend.
+  - A malformed or multi-range `Range`, two or more `Range` field lines, or a weak, mismatched or date
+    `If-Range`, gets the full digest-verified `200`.
+  - A `206` slice is read from the immutable content-addressed generation without hashing the whole blob;
+    use `storage-download!` when every response must be digest-verified end to end.
 - Build a validated message and `MailJobPayload` with `mvc.mail_core`, using one stable,
   nonempty idempotency key per logical delivery. Include the result of
   `mvc.mail/mail-enqueue-outbox-op` in the same `repo-write-batch` as the domain change.
@@ -676,6 +693,8 @@ Wave 7 integrates production compression, caching, conditional writes, and bound
   - `cache-repo-table-meta` defines the binary-safe `DbBytes` table (`_cache_ckey` unique hash index, `_cache_stns` ordered shard-scoped namespace index, `table-id >= 10`).
   - `cache-repo-start` acquires an exclusive Writer table lease (`repo-table-lease`), verifies effective `DurableTier2Sync` and exact schema/indexes via `repo-table-info`, scans the full `[DB-I61-MIN, DB-I61-MAX]` domain in 3-row pages (deleting malformed, oversized, and expired rows on disk in bounded solo batches while streaming live pages directly into shards), repairs mismatched canonical `stns`, raises `_mvc_seq` via `repo-table-seq-floor`, runs sequential per-shard writer startup handshakes, flushes in `<= 16 MiB` staged WAL `repo-write-batch-solo` transactions, and drops buffered puts unconditionally on purge.
   - Warm-start reclaims expired rows on disk, and operators should use `cache-purge!` or bounded key spaces for long-running persistent caches. Always call `cache-repo-stop` after `cache-stop` to confirm writer exits and release the Writer table lease.
+
+- **Wave 7.5 `HEAD` framing:** `private-response` no longer empties a `HEAD` body to `RespEmpty`. It converts the body with `wt/resp-head-body` into `RespHeadLen`: the exact `GET` byte count for bytes and HTML (`0` for an empty body), and `-1` (no `Content-Length`) for a deferred table page. Every transport now frames an MVC `HEAD` per RFC 9110 §8.6 and never sends a bogus `Content-Length: 0`. The Wave 7 rules are unchanged: an uncertified bodyless `HEAD` still gets no generated `ETag`, no `Content-Encoding` and `200` on conditional requests, and a `head-certified` route still keeps its handler `ETag`. [`tests/mvc/mvc_w75_range_head_test.aln`](../tests/mvc/mvc_w75_range_head_test.aln) covers the live framing, the Wave 7 parity and every `storage-download-range!` case.
 
 ---
 

@@ -140,10 +140,12 @@
   (def- parameter-error ((e core/ParamErr)) -> wt/WebResp
     (wt/resp-text (params/params-error-status e) (core/param-err-msg e)))
 
+  ;; HEAD drops the body but keeps RFC 9110 8.6 framing: wt/resp-head-body declares the GET byte count (or -1, an
+  ;; omitted Content-Length, for a deferred page), so transports never send a bogus Content-Length: 0.
   (def- private-response ((r wt/WebResp) (req wt/WebReq) (mode sym)) -> wt/WebResp
     (let ((w (if (eq mode 'bearer) r (sess/session-cache-private r))))
       (if (equal (wt/webreq-method req) "HEAD")
-        (wt/make-webresp (wt/webresp-status w) (wt/webresp-headers w) nil (wt/RespEmpty) nil) w)))
+        (wt/make-webresp (wt/webresp-status w) (wt/webresp-headers w) nil (wt/resp-head-body (wt/webresp-body w)) nil) w)))
 
   ;; Keep the principal for existing callers, but attest only identities verified by dispatch.
   (def- with-env ((env wt/ReqEnv) (entropy mvc/MvcEntropy) (principal str) (verified bool)) -> wt/ReqEnv

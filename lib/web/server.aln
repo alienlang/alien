@@ -14,7 +14,7 @@
     H1Head h1head-method h1head-path h1head-raw-query h1head-version h1head-authority h1head-headers
     h1head-content-len h1head-has-cl h1head-chunked h1head-keep-alive h1head-expect-100 h1head-body-start
     web-wall-clock-offset-s web-parse-h1-request web-parse-h1-request-reuse
-    web-serialize-h1-response web-serialize-h1-parts
+    web-serialize-h1-response web-serialize-h1-parts web-serialize-h1-early-hints
     web-server-start web-server-start-opts web-server-port web-server-stop)
 
   (import result :as res)
@@ -537,11 +537,12 @@
       (res/Ok prev-head)
       (parse-h1-at buf 0 hdr-end nil nil)))
 
-  ;; Identify caller headers owned by the server's framing and nosniff policy.
+  ;; Identify caller headers owned by the server's framing and nosniff policy (and transport-owned :early-hint).
   (def- reserved-resp-header-p ((k str)) -> bool
     (let ((n (len k)))
       (case n
         (10 (slice-eq-ci-p k 0 n "connection"))
+        (11 (wt/early-hint-field-p k))
         (14 (slice-eq-ci-p k 0 n "content-length"))
         (17 (slice-eq-ci-p k 0 n "transfer-encoding"))
         (22 (or (equal k "x-content-type-options") (slice-eq-ci-p k 0 n "x-content-type-options")))
@@ -562,8 +563,9 @@
                  ((sb4 !strbuf) (strbuf-push-str! sb3 "\r\n")))
             (emit-resp-hdrs! (cdr hs) sb4))))))
 
-  ;; Validate all fields before touching the batch so an invalid response cannot corrupt earlier responses.
-  (def- check-resp-hdrs ((hs (list (pair str str))) (allow-html bool) (need-ct bool) (ct-cnt i64)) -> (? str)
+  ;; Validate all fields before touching the batch so an invalid response cannot corrupt earlier responses;
+  ;; :early-hint fields must each hold a valid Link value, at most wt/EARLY-HINTS-MAX of them.
+  (def- check-resp-hdrs ((hs (list (pair str str))) (allow-html bool) (need-ct bool) (ct-cnt i64) (eh-cnt i64)) -> (? str)
     (if (null hs)
       (cond
         ((fx> ct-cnt 1) "duplicate Content-Type header")
@@ -577,13 +579,17 @@
              (plain-ct (and is-ct (or (equal v "application/json; charset=utf-8")
                                      (equal v "text/plain; charset=utf-8")))))
         (cond
+          ((and (fx= kn 11) (wt/early-hint-field-p k))
+           (if (and (fx< eh-cnt (wt/EARLY-HINTS-MAX)) (wt/early-hint-value-ok-p v))
+             (check-resp-hdrs (cdr hs) allow-html need-ct ct-cnt (fx+ eh-cnt 1))
+             "invalid or excessive 103 Early Hints Link value"))
           ((not (fast-hdr-name-ok-p k kn)) (cat "invalid response header name: " k))
           ((and (not plain-ct) (or (fx> (len v) 8192) (not (slice-hval-fast v 0 (len v)))))
            (cat "invalid response header value for: " k))
           ((and is-ct (not plain-ct) (not (wt/valid-media-type-p v))) (cat "malformed Content-Type value: " v))
           ((and is-ct (not plain-ct) (not allow-html) (wt/forbidden-html-mime-p v))
            "active HTML/XML/SVG Content-Type requires RespHtml or explicit resp-raw-html-unsafe")
-          (t (check-resp-hdrs (cdr hs) allow-html need-ct (if is-ct (fx+ ct-cnt 1) ct-cnt)))))))
+          (t (check-resp-hdrs (cdr hs) allow-html need-ct (if is-ct (fx+ ct-cnt 1) ct-cnt) eh-cnt))))))
 
   ;; Enforce the Content-Type rules for the response body variant before emission.
   ;; Non-final (1xx) and out-of-range statuses are rejected so they can never be framed as a final response.
@@ -592,9 +598,33 @@
       (if (not (wt/resp-status-final-p (wt/webresp-status resp)))
         "response status must be a final status (200..599)"
         (match (wt/webresp-body resp)
-          ((wt/RespBytes b) (check-resp-hdrs hs (wt/webresp-raw-html-unsafe resp) (fx> (len b) 0) 0))
-          ((wt/RespAssetId _) (check-resp-hdrs hs nil nil 0))
-          (_ (check-resp-hdrs hs t nil 0))))))
+          ((wt/RespBytes b) (check-resp-hdrs hs (wt/webresp-raw-html-unsafe resp) (fx> (len b) 0) 0 0))
+          ((wt/RespAssetId _) (check-resp-hdrs hs nil nil 0 0))
+          (_ (check-resp-hdrs hs t nil 0 0))))))
+
+  ;; check-response plus the HEAD-only rule of RespHeadLen: a declared HEAD length on any other method would frame a
+  ;; Content-Length with no body bytes and desynchronize the connection, so it fails closed.
+  (def- check-response-for ((resp wt/WebResp) (is-head bool)) -> (? str)
+    (match (wt/webresp-body resp)
+      ((wt/RespHeadLen _) (if is-head (check-response resp) "RespHeadLen requires a HEAD request"))
+      (_ (check-response resp))))
+
+  ;; One RFC 8297 103 Early Hints block (status line, one link field per hint, blank line) for hs, or "" when hs
+  ;; holds no hint, st may not carry hints (4xx, 5xx, 304) or a hint is invalid or excessive.
+  (def- early-hints-block ((st i64) (hs (list (pair str str)))) -> str
+    (let ((vs (if (wt/early-hints-status-p st) (wt/resp-early-hints hs) nil)))
+      (if (or (null vs) (res/err-p (wt/early-hints-validate vs)))
+        ""
+        (strbuf-to-str (strbuf-push-str! (hint-lines vs (strbuf-push-str! (strbuf-new 256) "HTTP/1.1 103 Early Hints\r\n")) "\r\n")))))
+
+  ;; Append one "link: <value>" line per hint value in order.
+  (def- hint-lines ((vs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null vs) sb (hint-lines (cdr vs) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "link: ") (car vs)) "\r\n"))))
+
+  ;; The 103 Early Hints block to write before resp on an HTTP/1.1 connection ("" when it carries no eligible hints).
+  ;; Callers must never send it to an HTTP/1.0 client.
+  (def web-serialize-h1-early-hints ((resp wt/WebResp)) -> str
+    (early-hints-block (wt/webresp-status resp) (wt/webresp-headers resp)))
 
   ;; Extract the representation bytes without copying; manifest assets use the separate sendfile path.
   (def- response-bytes ((resp wt/WebResp)) -> str
@@ -629,7 +659,8 @@
 
   ;; Per-connection cache of the last validated response head prefix, keyed by status and header list identity,
   ;; with the check flags it passed under, plus a 2-slot validated HTTP/1.1 header-block cache (hm0, hm1),
-  ;; exact request memoization keyed by the complete request bytes, and kernel-verified peer address.
+  ;; exact request memoization keyed by the complete request bytes, kernel-verified peer address, and the validated
+  ;; 103 Early Hints block of the cached head ("" when none).
   (struct HdrCache
     (hs (list (pair str str)))
     (status i64)
@@ -641,7 +672,8 @@
     (hm0 (? HdrBlockMemo))
     (hm1 (? HdrBlockMemo))
     (req-memo (? (pair str wt/WebReq)))
-    (peer-addr str))
+    (peer-addr str)
+    (hints str))
 
   ;; Return the validated head prefix for resp as a (possibly reused) cache entry. check-resp-hdrs is monotone in its
   ;; flags (disallowing HTML or requiring a Content-Type only adds failures), so an identical (eq) immutable list with
@@ -652,7 +684,7 @@
     (match resp
       ((wt/WebResp st hs _ body raw-html)
        (match hc
-         ((HdrCache chs cst _ jmax c-html c-ct _ hm0 hm1 memo peer)
+         ((HdrCache chs cst _ jmax c-html c-ct _ hm0 hm1 memo peer _)
           (if (and (pairp hs) (eq hs chs) (fx= st cst)
                    (or (not c-html) (body-allows-html-p body raw-html)) (or c-ct (not (body-needs-ct-p body))))
             hc
@@ -660,8 +692,9 @@
                   (n (body-needs-ct-p body)))
               (cond
                 ((not (wt/resp-status-final-p st)) nil)
-                ((not (null (check-resp-hdrs hs a n 0))) nil)
-                (t (make-hdrcache hs st (resp-head-prefix st hs) jmax a n (wt/resp-status-bodyless-p st) hm0 hm1 memo peer))))))))))
+                ((not (null (check-resp-hdrs hs a n 0 0))) nil)
+                (t (make-hdrcache hs st (resp-head-prefix st hs) jmax a n (wt/resp-status-bodyless-p st) hm0 hm1 memo peer
+                     (early-hints-block st hs)))))))))))
 
   ;; Append a validated head prefix and the authoritative Content-Length / Connection framing to the batch
   ;; (no Content-Length for a bodyless status).
@@ -672,16 +705,18 @@
         (strbuf-push-str! (strbuf-push-i64! sb0 cl)
           (if ka "\r\nconnection: keep-alive\r\n\r\n" "\r\nconnection: close\r\n\r\n")))))
 
-  ;; Serialize a standalone, validated HTTP/1.1 response as a flat wire string.
+  ;; Serialize a standalone, validated HTTP/1.1 response as a flat wire string. A RespHeadLen HEAD reply frames its
+  ;; declared GET length (or omits Content-Length when negative) with zero body bytes (RFC 9110 8.6).
   (def web-serialize-h1-response ((resp wt/WebResp) (is-head bool) (keep-alive bool)) -> (res/Result str str)
-    (let ((err (check-response resp)))
+    (let ((err (check-response-for resp is-head)))
       (if (null err)
         (let* ((body (response-bytes resp))
                (st (wt/webresp-status resp))
-               ((sb !strbuf) (append-response-head! (wt/resp-status-bodyless-p st) (resp-head-prefix st (wt/webresp-headers resp))
-                               (len body) keep-alive (strbuf-new 256))))
-          (res/Ok (strbuf-to-str (if (or is-head (wt/resp-status-bodyless-p st))
-                                  sb (strbuf-push-str! sb body)))))
+               (hl (wt/resp-head-len (wt/webresp-body resp)))
+               (bodyless (or (wt/resp-status-bodyless-p st) (fx= hl -1)))
+               ((sb !strbuf) (build-h1-head st (wt/webresp-headers resp) bodyless (if (fx>= hl 0) hl (len body))
+                               keep-alive 256)))
+          (res/Ok (strbuf-to-str (if (or is-head bodyless) sb (strbuf-push-str! sb body)))))
         (res/Err err))))
 
   ;; Serialize the HTTP/1.1 response head (status line, validated headers, nosniff, content-length, connection).
@@ -698,7 +733,7 @@
 
   ;; Serialize a validated HTTP/1.1 response as (head-or-full . optional-large-body) avoiding intermediate copies.
   (def web-serialize-h1-parts ((resp wt/WebResp) (is-head bool) (keep-alive bool)) -> (res/Result (pair str str) str)
-    (let ((err (check-response resp)))
+    (let ((err (check-response-for resp is-head)))
       (if (not (null err))
         (res/Err err)
         (let* ((st (wt/webresp-status resp))
@@ -722,6 +757,8 @@
                    (if join
                      (res/Ok (cons (strbuf-to-str (strbuf-push-str! sb body)) ""))
                      (res/Ok (cons (strbuf-to-str sb) (if omit "" body))))))))
+            ((wt/RespHeadLen hl)
+             (res/Ok (cons (strbuf-to-str (build-h1-head st hs (or bodyless (fx< hl 0)) hl keep-alive 512)) "")))
             (_
              (let* ((body (response-bytes resp))
                     (omit (or is-head bodyless (fx= (len body) 0)))
@@ -742,7 +779,8 @@
 
   ;; Emit a startup-manifest VerifiedAsset over plain TCP via zero-copy sendfile(2): validates ALL handler & manifest
   ;; headers via wt/validate-asset-resp-headers BEFORE writing any bytes, enforces canonical nosniff & bodyless statuses.
-  (def- send-asset-h1 ((fd i64) (resp wt/WebResp) (asset wt/VerifiedAsset) (is-head bool) (ka bool) (timeout-ms i64))
+  (def- send-asset-h1 ((fd i64) (resp wt/WebResp) (asset wt/VerifiedAsset) (is-head bool) (ka bool) (timeout-ms i64)
+                       (h11 bool))
     -> bool (!io !fs-ro)
     (let ((r-asset (wt/resp-with-header
                      (wt/resp-with-header resp "content-type" (wt/verifiedasset-content-type asset))
@@ -753,7 +791,7 @@
          (let* ((st (wt/webresp-status r-asset))
                 (bodyless (wt/resp-status-bodyless-p st))
                 (sz (wt/verifiedasset-size asset))
-                ((sb0 !strbuf) (strbuf-new 256))
+                ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 256) (if h11 (web-serialize-h1-early-hints r-asset) "")))
                 ((sb1 !strbuf) (strbuf-push-str! sb0 (cat "HTTP/1.1 " (str st) " " (wt/http-status-reason st) "\r\n")))
                 ((sb2 !strbuf) (emit-resp-hdrs! (wt/webresp-headers r-asset) sb1))
                 ((sb3 !strbuf) (strbuf-push-str! sb2 "x-content-type-options: nosniff\r\n"))
@@ -801,15 +839,17 @@
                            (rb !strbuf) (hc HdrCache))
     -> bool (!io !fs-ro !e)
     (match hd
-      ((H1Head method path raw-q _ authority hdrs cl _ _ ka _ body-start)
+      ((H1Head method path raw-q version authority hdrs cl _ _ ka _ body-start)
        (let* ((req (wt/make-webreq (wt/ProtoH1) method path raw-q authority
                      hdrs #() (if (fx= cl 0) (wt/ReqEmpty) (wt/ReqBytes (sub raw body-start next)))
                      (hdrcache-peer-addr hc) "" 0 ""))
               (hc1 (if (reusable-head-p hd off (len raw)) (hdrcache-with-req-memo hc (cons raw req)) hc)))
-         (dispatch-http fd raw next req ka handled wall-off-s opts handler sb rb hc1)))))
+         (dispatch-http fd raw next req ka (equal version "HTTP/1.1") handled wall-off-s opts handler sb rb hc1)))))
 
   ;; Invoke the handler afresh even when the request was reused, with new timestamps and keep-alive accounting.
-  (def- (dispatch-http !e) ((fd i64) (raw str) (next i64) (req wt/WebReq) (keep-alive bool) (handled i64) (wall-off-s i64)
+  ;; h11 is set only for HTTP/1.1 requests, the only H1 clients that may receive 103 Early Hints.
+  (def- (dispatch-http !e) ((fd i64) (raw str) (next i64) (req wt/WebReq) (keep-alive bool) (h11 bool) (handled i64)
+                            (wall-off-s i64)
                             (opts WebServerOpts) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf)
                             (rb !strbuf) (hc HdrCache))
     -> bool (!io !fs-ro !e)
@@ -820,11 +860,13 @@
            (resp (funcall handler req (wt/make-reqenv now-u mono-ms "" nil "" ""))))
       (match resp
         ((wt/WebResp _ _ _ (wt/RespAssetId aid) _)
-         (respond-asset fd raw next resp aid head ka handled wall-off-s opts handler sb rb hc mono-ms))
-        (_ (emit-http fd raw next resp head ka handled wall-off-s opts handler sb rb hc mono-ms)))))
+         (respond-asset fd raw next resp aid head ka h11 handled wall-off-s opts handler sb rb hc mono-ms))
+        ((wt/WebResp _ _ _ (wt/RespHeadLen _) _)
+         (respond-head-len fd raw next resp head ka h11 handled wall-off-s opts handler sb rb hc mono-ms))
+        (_ (emit-http fd raw next resp head ka h11 handled wall-off-s opts handler sb rb hc mono-ms)))))
 
   ;; Serve a manifest asset response after flushing earlier replies; unknown ids get 404 and close.
-  (def- (respond-asset !e) ((fd i64) (raw str) (next i64) (resp wt/WebResp) (aid str) (head bool) (ka bool)
+  (def- (respond-asset !e) ((fd i64) (raw str) (next i64) (resp wt/WebResp) (aid str) (head bool) (ka bool) (h11 bool)
                             (handled i64) (wall-off-s i64) (opts WebServerOpts)
                             (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf) (rb !strbuf) (hc HdrCache)
                             (mono-ms i64))
@@ -834,13 +876,32 @@
         (let ((a (get (webserveropts-assets opts) aid)))
           (cond
             ((null a) (write-err-close fd 404 "Asset Not Found") nil)
-            ((send-asset-h1 fd resp a head ka tmo)
+            ((send-asset-h1 fd resp a head ka tmo h11)
              (conn-loop fd raw next (fx+ handled 1) wall-off-s opts handler (reset-http! sb) rb hc mono-ms))
             (t nil)))
         nil)))
 
-  ;; Validate (or reuse the cached validation of) a non-asset response, then batch, flush or stream it.
-  (def- (emit-http !e) ((fd i64) (raw str) (next i64) (resp wt/WebResp) (head bool) (ka bool)
+  ;; Frame a RespHeadLen HEAD reply (declared GET length, or no Content-Length when negative, and zero body bytes)
+  ;; after any eligible 103 Early Hints, then resume the connection; RespHeadLen on any other method fails closed (500).
+  (def- (respond-head-len !e) ((fd i64) (raw str) (next i64) (resp wt/WebResp) (head bool) (ka bool) (h11 bool)
+                               (handled i64) (wall-off-s i64) (opts WebServerOpts)
+                               (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf) (rb !strbuf) (hc HdrCache)
+                               (mono-ms i64))
+    -> bool (!io !fs-ro !e)
+    (let ((tmo (webserveropts-body-timeout-ms opts))
+          (h1 (fx+ handled 1)))
+      (match (web-serialize-h1-response resp head ka)
+        ((res/Err _) (fail-http fd sb tmo 500))
+        ((res/Ok wire)
+         (let (((out !strbuf) (strbuf-push-str! (strbuf-push-str! sb (if h11 (web-serialize-h1-early-hints resp) "")) wire)))
+           (and (flush-http fd (strbuf-to-str out) tmo) ka
+                (if (fx>= next (len raw))
+                  (conn-loop fd "" 0 h1 wall-off-s opts handler (reset-http! out) rb hc mono-ms)
+                  (conn-loop fd raw next h1 wall-off-s opts handler (reset-http! out) rb hc mono-ms))))))))
+
+  ;; Validate (or reuse the cached validation of) a non-asset response, then batch, flush or stream it; an eligible
+  ;; cached 103 Early Hints block is written first on HTTP/1.1 connections.
+  (def- (emit-http !e) ((fd i64) (raw str) (next i64) (resp wt/WebResp) (head bool) (ka bool) (h11 bool)
                         (handled i64) (wall-off-s i64) (opts WebServerOpts)
                         (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf) (rb !strbuf) (hc HdrCache)
                             (mono-ms i64))
@@ -851,13 +912,15 @@
           (sdoc (stream-doc resp)))
       (cond
         ((null hc1) (fail-http fd sb tmo 500))
+        ;; sb is empty here (earlier replies are flushed before any handler runs), so the hints go out first.
+        ((and (fx> (len (hdrcache-hints hc1)) 0) h11 (not (flush-http fd (hdrcache-hints hc1) tmo))) nil)
         ((not (null sdoc))
          (stream-html sdoc 0 (html/safehtml-part-count sdoc) (stream-cut (hdrcache-join-max hc1)) nil 0 sb rb
            (make-streamctx fd raw next h1 wall-off-s opts hc1 mono-ms (or head (hdrcache-bodyless hc1)) ka)
            handler))
         (t
          (match hc1
-           ((HdrCache _ _ prefix jmax _ _ bodyless _ _ _ _)
+           ((HdrCache _ _ prefix jmax _ _ bodyless _ _ _ _ _)
             (let* ((bv (response-bytes resp))
                    (blen (len bv))
                    (omit (or head bodyless))
@@ -962,7 +1025,7 @@
     (match hd
       ((H1Head _ _ _ ver authority hdrs cl has-cl chunked ka exp100 _)
        (match hc
-         ((HdrCache hs st prefix jmax a n bl hm0 hm1 memo peer)
+         ((HdrCache hs st prefix jmax a n bl hm0 hm1 memo peer eh)
           (cond
             ((or (and (not (null hm0)) (eq hdrs (hdrblockmemo-hdrs hm0)))
                  (and (not (null hm1)) (eq hdrs (hdrblockmemo-hdrs hm1))))
@@ -975,7 +1038,7 @@
                (if (or (fx< le off) (fx< blen 0) (fx> blen 512))
                  hc
                  (make-hdrcache hs st prefix jmax a n bl
-                   (make-hdrblockmemo (sub raw pos hend) authority hdrs cl has-cl ka) hm0 memo peer))))))))))
+                   (make-hdrblockmemo (sub raw pos hend) authority hdrs cl has-cl ka) hm0 memo peer eh))))))))))
 
   ;; The exact-head reuse path never matches a prefix, partial head, body or pipelined buffer.
   (def- (handle-http-head !e) ((fd i64) (raw str) (off i64) (hend i64) (handled i64) (wall-off-s i64)
@@ -985,7 +1048,7 @@
     (let ((memo (hdrcache-req-memo hc)))
       (if (and (not (null memo)) (fx= off 0) (fx= (fx+ hend 4) (len raw))
                (fx= (strbuf-len sb) 0) (equal raw (car memo)))
-        (dispatch-http fd raw (len raw) (cdr memo) t handled wall-off-s opts handler sb rb hc)
+        (dispatch-http fd raw (len raw) (cdr memo) t t handled wall-off-s opts handler sb rb hc)
         (parse-http-head fd raw off hend handled wall-off-s opts handler sb rb hc))))
 
   ;; Flush earlier replies before any blocking body read or handler invocation, which may raise an error.
@@ -1100,7 +1163,7 @@
                        (spawn (lambda ()
                                 (let ((peer (or (net/acr-tcp-peer-addr cfd) "")))
                                   (conn-loop cfd "" 0 0 wall-off-s opts handler (strbuf-new 512) (strbuf-new 512)
-                                    (make-hdrcache nil 0 "" join-max t nil nil nil nil nil peer) 0)))
+                                    (make-hdrcache nil 0 "" join-max t nil nil nil nil nil peer "") 0)))
                               nil)))
                   (monitor p)
                   (acceptor-loop lfd (put am2 p cfd) cap wall-off-s join-max opts handler)))))))))

@@ -757,9 +757,7 @@
 
   ;; Materialize safe HTML before crossing xa-try: its deferred page can contain a typed closure.
   (def- pack-local ((w wt/WebResp)) -> LocalResponse
-    (let* ((b (wt/webresp-body w))
-           (part (match b ((wt/RespEmpty) (cons 'empty "")) ((wt/RespBytes bytes) (cons 'bytes bytes))
-                   ((wt/RespHtml doc) (cons 'html (html/safehtml-bytes doc))) ((wt/RespAssetId id) (cons 'asset id)))))
+    (let ((part (ext/ext-body-kind-bytes w)))
       (make-localresponse (wt/webresp-status w) (wt/webresp-headers w) (wt/webresp-trailers w)
         (car part) (cdr part) (or (eq (car part) 'html) (wt/webresp-raw-html-unsafe w)))))
 
