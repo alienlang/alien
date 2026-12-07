@@ -499,6 +499,42 @@
 ;; Pure Boot-Benchmark JSON Schema Validator (alien-os-kvm-boot-bench/1)
 ;; ===========================================================================
 
+;; Count samples at or below x to reconstruct the nearest-rank quantiles.
+(def- rank-count ((xs (vec any)) (x int) (i i64) (n i64)) -> i64
+  (if (= i (len xs)) n
+    (rank-count xs x (+ i 1) (if (<= (at xs i) x) (+ n 1) n))))
+
+;; The smallest sample with rank at least k is the nearest-rank quantile.
+(def- nearest-rank ((xs (vec any)) (k i64) (i i64) (best int)) -> int
+  (if (= i (len xs)) best
+    (let ((x (at xs i)))
+      (nearest-rank xs k (+ i 1) (if (and (< x best) (>= (rank-count xs x 0 0) k)) x best)))))
+
+;; Keep the exact integer sum until the final conversion for the rounded mean.
+(def- sample-sum ((xs (vec any)) (i i64) (acc int)) -> int
+  (if (= i (len xs)) acc (sample-sum xs (+ i 1) (+ acc (at xs i)))))
+
+;; Derive endpoints directly from the observations, not the reported extrema.
+(def- sample-extreme ((xs (vec any)) (i i64) (best int) (largest bool)) -> int
+  (if (= i (len xs)) best
+    (let ((x (at xs i)))
+      (sample-extreme xs (+ i 1) (if (if largest (> x best) (< x best)) x best) largest))))
+
+;; Validate endpoints, nearest-rank quantiles, and mean directly against the 31 raw samples.
+(def- arm-stats-match-p ((arm (map str any))) -> bool
+  (let ((xs (j/jget-vec arm "samples_ns" (vec))))
+    (if (not (= (len xs) 31))
+      nil
+      (let* ((mn (sample-extreme xs 1 (at xs 0) nil))
+             (mx (sample-extreme xs 1 (at xs 0) t))
+             (mean (f64/ (f64 (sample-sum xs 0 0)) 31.0))
+             (reported (j/jget-f64 arm "mean_ns" 0.0)))
+        (and (= mn (j/jget-int arm "min_ns" -1)) (= mx (j/jget-int arm "max_ns" -1))
+             (= (nearest-rank xs 16 0 mx) (j/jget-int arm "median_ns" -1))
+             (= (nearest-rank xs 30 0 mx) (j/jget-int arm "p95_ns" -1))
+             (= mx (j/jget-int arm "p99_ns" -1))
+             (not (f64< reported (f64- mean 0.051))) (not (f64> reported (f64+ mean 0.051))))))))
+
 ;; Verify all sample elements are exact integers in [lo, hi] and observe both extrema.
 (def- check-samples-loop ((xs (vec any)) (i i64) (lo int) (hi int) (saw-lo bool) (saw-hi bool)) -> (r/Result bool str)
   (if (fx>= i (len xs))
@@ -533,7 +569,23 @@
       (check-ps-delta-loop label bs ps ds 0)
       (r/Err (cat label ": missing or unequal sample counts")))))
 
-;; Validate one ok-status benchmark arm's run count, ordered percentiles, mean, and samples_ns array.
+;; Verify every ready-reset-to-ps sample strictly exceeds its corresponding ready-reset sample.
+(def- check-dirty-ready-loop ((ps (vec any)) (rs (vec any)) (i i64)) -> (r/Result bool str)
+  (cond
+    ((fx>= i (len ps)) (r/Ok t))
+    ((> (at ps i) (at rs i)) (check-dirty-ready-loop ps rs (fx+ i 1)))
+    (t
+     (r/Err (cat "alienos_kvm_warm_dirty_ps[" (str i) "] <= alienos_kvm_warm_dirty_reset[" (str i) "]")))))
+
+;; Check per-sample ordering between alienos_kvm_warm_dirty_ps and alienos_kvm_warm_dirty_reset.
+(def- check-dirty-ready-order ((res (map str any))) -> (r/Result bool str)
+  (let ((ps (j/jget-vec (get res "alienos_kvm_warm_dirty_ps") "samples_ns" (vec)))
+        (rs (j/jget-vec (get res "alienos_kvm_warm_dirty_reset") "samples_ns" (vec))))
+    (if (and (fx> (len ps) 0) (fx= (len ps) (len rs)))
+      (check-dirty-ready-loop ps rs 0)
+      (r/Err "alienos_kvm_warm_dirty_ps/reset: missing or unequal sample counts"))))
+
+;; Validate one ok-status benchmark arm's run count, positive ordered percentiles, mean, and samples_ns array.
 (def- validate-ok-arm ((name str) (arm (map str any)) (want-runs int)) -> (r/Result bool str)
   (let ((aruns (j/jget-int arm "runs" -1))
         (mn (j/jget-int arm "min_ns" -1))
@@ -546,8 +598,8 @@
     (cond
       ((not (= aruns want-runs))
        (r/Err (cat name ": runs=" (str aruns) " != expected " (str want-runs))))
-      ((or (< mn 0) (< med mn) (< p95 med) (< p99 p95) (< mx p99) (<= mx 0))
-       (r/Err (cat name ": invalid/unordered latency stats")))
+      ((or (<= mn 0) (< med mn) (< p95 med) (< p99 p95) (< mx p99) (<= mx 0))
+       (r/Err (cat name ": invalid/non-positive/unordered latency stats")))
       ((or (null mean)
            (f64< mean (f64- (f64 mn) 1.0))
            (f64> mean (f64+ (f64 mx) 1.0)))
@@ -557,7 +609,10 @@
       (t
        (match (check-samples-loop smps 0 mn mx nil nil)
          ((r/Err e) (r/Err (cat name ": " e)))
-         ((r/Ok _) (r/Ok t)))))))
+         ((r/Ok _)
+          (if (and (= want-runs 31) (not (arm-stats-match-p arm)))
+            (r/Err (cat name ": reported percentiles or mean do not match samples_ns"))
+            (r/Ok t))))))))
 
 ;; Map each arm to its expected timing endpoints; unknown arms have no scope.
 (def- bench-arm-scope ((name str)) -> str
@@ -567,6 +622,9 @@
                "alienos_kvm_warm_banner" "reset-to-banner"
                "alienos_kvm_warm_ps" "reset-to-ps"
                "alienos_kvm_warm_ps_delta" "banner-to-ps"
+               "alienos_kvm_warm_dirty_banner" "pre-banner-reset-to-banner"
+               "alienos_kvm_warm_dirty_ps" "ready-reset-to-ps"
+               "alienos_kvm_warm_dirty_reset" "ready-reset"
                "linux_posix_spawn" "spawn-to-ready"
                "linux_fork_exec" "fork-to-ready"
                "linux_unshare_user_mnt_pid" "unshare-launch-to-ready"
@@ -589,7 +647,7 @@
                (r/Err (cat name ": skipped arm missing non-empty skip_reason")))))
           (t (r/Err (cat name ": unexpected status " (format-sexp st)))))))))
 
-;; Check meta.cpu_set: [28, 29] unless meta.cpu_set_fallback is true; returns an error message or nil.
+;; Check meta.cpu_set: [12, 13] unless meta.cpu_set_fallback is true; returns an error message or nil.
 (def- cpu-set-error ((cpus (? (vec any))) (fb-raw any)) -> (? str)
   (cond
     ((not (j/json-bool-p fb-raw)) "meta.cpu_set_fallback must be a JSON boolean")
@@ -597,11 +655,31 @@
      "meta.cpu_set must hold exactly two CPU numbers")
     ((or (< (at cpus 0) 0) (>= (at cpus 0) (at cpus 1)))
      "meta.cpu_set must be two distinct non-negative CPUs in ascending order")
-    ((and (j/json-false-p fb-raw) (not (equal cpus (vec 28 29))))
-     "meta.cpu_set must be [28, 29] unless cpu_set_fallback is true")
-    ((and (j/json-true-p fb-raw) (equal cpus (vec 28 29)))
-     "meta.cpu_set_fallback is true but cpu_set is the preferred [28, 29]")
+    ((and (j/json-false-p fb-raw) (not (equal cpus (vec 12 13))))
+     "meta.cpu_set must be [12, 13] unless cpu_set_fallback is true")
+    ((and (j/json-true-p fb-raw) (equal cpus (vec 12 13)))
+     "meta.cpu_set_fallback is true but cpu_set is the preferred [12, 13]")
     (t nil)))
+
+;; Validate warm-reset witness and dirty-tracking metadata fields in alien-os-kvm-boot-bench/1.
+(def- validate-warm-meta ((meta (map str any))) -> (r/Result bool str)
+  (let ((witness (j/jget-str meta "warm_witness" ""))
+        (rounds (j/jget-int meta "warm_verified_rounds" -1))
+        (slots (j/jget-int meta "warm_dirty_slots" -1))
+        (msrs (j/jget-int meta "warm_msr_count" -1))
+        (pages (j/jget-int meta "warm_restored_pages_max" -1)))
+    (cond
+      ((not (equal witness "ring0-ring3-alienfs-read-only"))
+       (r/Err (cat "meta.warm_witness unexpected: " (format-sexp witness))))
+      ((not (= rounds 96))
+       (r/Err (cat "meta.warm_verified_rounds=" (str rounds) ", expected 96")))
+      ((not (= slots 3))
+       (r/Err (cat "meta.warm_dirty_slots=" (str slots) ", expected 3")))
+      ((< msrs 14)
+       (r/Err (cat "meta.warm_msr_count=" (str msrs) ", expected >= 14")))
+      ((or (<= pages 0) (>= pages 2048))
+       (r/Err (cat "meta.warm_restored_pages_max=" (str pages) ", expected in (0, 2048)")))
+      (t (r/Ok t)))))
 
 ;; Validate the meta object of alien-os-kvm-boot-bench/1 (requires strict CPU pinning on emitted JSON).
 (def- validate-bench-meta ((meta (map str any))) -> (r/Result bool str)
@@ -623,17 +701,17 @@
       ((not pinned) (r/Err "meta.pinned must be JSON true (unpinned runs must exit 77 without JSON)"))
       ((not (null cpu-err)) (r/Err cpu-err))
       ((not (j/json-null-p pin-skip)) (r/Err "meta.pin_skip_reason must be null when pinned"))
-      ((<= ram 0) (r/Err "meta.guest_ram_bytes must be positive"))
-      ((not (= dsk 65536)) (r/Err (cat "meta.disk_bytes=" (str dsk) ", expected the 65536-byte bench.img")))
+      ((not (= ram 8388608)) (r/Err "meta.guest_ram_bytes must be 8 MiB"))
+      ((not (= dsk 131072)) (r/Err (cat "meta.disk_bytes=" (str dsk) ", expected the 131072-byte bench.img")))
+      ((not (equal (j/jget-str meta "serial_transport" "") "pvh-packed-com1"))
+       (r/Err "meta.serial_transport must describe the boot timing path"))
       ((not (equal banner "AlienOS x86-64 blk=ok\nos> "))
        (r/Err (cat "meta.banner unexpected: " (format-sexp banner))))
       ((not (equal ps-rep "ps active=0\nos> "))
        (r/Err (cat "meta.ps_reply unexpected: " (format-sexp ps-rep))))
       ((not (equal base-rep "ready\n"))
        (r/Err (cat "meta.baseline_reply unexpected: " (format-sexp base-rep))))
-      ((not (equal (j/jget-str meta "warm_witness" "") "spawn-and-rejected-write-after-ps"))
-       (r/Err "meta.warm_witness must describe the checked reset witnesses"))
-      (t (r/Ok t)))))
+      (t (validate-warm-meta meta)))))
 
 ;; Validate every mandatory arm name in names against want-runs with skips disallowed.
 (def- validate-req-arms-loop ((res (map str any)) (names (list str)) (want-runs int)) -> (r/Result bool str)
@@ -662,29 +740,37 @@
           ((r/Err e) (r/Err e))
           ((r/Ok arm-ok) (validate-opt-arms-loop res (cdr keys) reqs runs (and all-ok arm-ok))))))))
 
-;; Require both VM triplets and all baseline arm names; only namespace arms may skip.
-(def- validate-bench-results ((res (map str any)) (runs int)) -> (r/Result bool str)
-  (let ((reqs (list "alienos_kvm_banner" "alienos_kvm_ps" "alienos_kvm_ps_delta"
-                    "alienos_kvm_warm_banner" "alienos_kvm_warm_ps" "alienos_kvm_warm_ps_delta"
-                    "linux_posix_spawn" "linux_fork_exec")))
-    (match (validate-req-arms-loop res reqs runs)
+;; Keep the first failed check and its specific diagnostic.
+(def- first-bench-error ((checks (list (r/Result bool str)))) -> (r/Result bool str)
+  (if (null checks) (r/Ok t)
+    (match (car checks)
+      ((r/Err e) (r/Err e))
+      ((r/Ok _) (first-bench-error (cdr checks))))))
+
+;; The standalone warm invocation has no cold/baseline arms. Combined mode requires both.
+(def- validate-bench-results ((res (map str any)) (runs int) (combined bool)) -> (r/Result bool str)
+  (let* ((warm (list "alienos_kvm_warm_banner" "alienos_kvm_warm_ps" "alienos_kvm_warm_ps_delta"
+                     "alienos_kvm_warm_dirty_banner" "alienos_kvm_warm_dirty_ps" "alienos_kvm_warm_dirty_reset"))
+         (reqs (if combined (append warm (list "alienos_kvm_banner" "alienos_kvm_ps" "alienos_kvm_ps_delta"
+                                               "linux_posix_spawn" "linux_fork_exec")) warm))
+         (checks (list (validate-req-arms-loop res reqs runs)
+                       (check-vm-delta res "alienos_kvm_warm")
+                       (check-dirty-ready-order res)))
+         (cold (if combined (check-vm-delta res "alienos_kvm") (r/Ok t))))
+    (match (first-bench-error (cons cold checks))
       ((r/Err e) (r/Err e))
       ((r/Ok _)
-       (match (check-vm-delta res "alienos_kvm")
-         ((r/Err e) (r/Err e))
-         ((r/Ok _)
-          (match (check-vm-delta res "alienos_kvm_warm")
-            ((r/Err e) (r/Err e))
-            ((r/Ok _)
-             (cond
-               ((null (j/jget-map res "linux_unshare_user_mnt_pid" nil))
-                (r/Err "results missing arm linux_unshare_user_mnt_pid"))
-               ((null (j/jget-map res "linux_clone_user_mnt_pid" nil))
-                (r/Err "results missing arm linux_clone_user_mnt_pid"))
-               (t (validate-opt-arms-loop res (map-keys res) reqs runs t)))))))))))
+       (cond
+         ((not combined)
+          (if (fx= (length (map-keys res)) (length warm)) (r/Ok t) (r/Err "unexpected standalone warm arm")))
+         ((null (j/jget-map res "linux_unshare_user_mnt_pid" nil))
+          (r/Err "results missing arm linux_unshare_user_mnt_pid"))
+         ((null (j/jget-map res "linux_clone_user_mnt_pid" nil))
+          (r/Err "results missing arm linux_clone_user_mnt_pid"))
+         (t (validate-opt-arms-loop res (map-keys res) reqs runs t)))))))
 
 ;; Validate the complete alien-os-kvm-boot-bench/1 JSON payload; returns (Ok #(pinned all-opt-ok)) or Err.
-(def- validate-bench-json ((raw str)) -> (r/Result (vec bool) str)
+(def- validate-bench-json ((raw str) (combined bool)) -> (r/Result (vec bool) str)
   (let ((dec (j/decode raw)))
     (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
       (r/Err (cat "invalid JSON object: " (str dec)))
@@ -700,8 +786,8 @@
         (cond
           ((not (equal schema "alien-os-kvm-boot-bench/1"))
            (r/Err (cat "unexpected schema: " (format-sexp schema))))
-          ((< runs 25) (r/Err (cat "runs=" (str runs) " < 25 minimum")))
-          ((< warmup 0) (r/Err (cat "warmup=" (str warmup) " < 0")))
+          ((not (= runs 31)) (r/Err (cat "runs=" (str runs) ", expected 31")))
+          ((not (= warmup 1)) (r/Err (cat "warmup=" (str warmup) ", expected 1")))
           ((not (equal pmeth "nearest-rank"))
            (r/Err (cat "unexpected percentile_method: " (format-sexp pmeth))))
           ((not (equal units "ns")) (r/Err (cat "unexpected units: " (format-sexp units))))
@@ -713,7 +799,7 @@
            (match (validate-bench-meta meta)
              ((r/Err e) (r/Err e))
              ((r/Ok pinned)
-              (match (validate-bench-results res runs)
+              (match (validate-bench-results res runs combined)
                 ((r/Err e) (r/Err e))
                 ((r/Ok unshare-ok) (r/Ok (vec pinned unshare-ok))))))))))))
 
@@ -952,26 +1038,40 @@
         t
         (cpu-in-list-p cpu (cdr parts))))))
 
-;; Require CPUs 28,29 whenever this host allows both, and otherwise two allowed fallback CPUs.
+;; Find the lowest usable fallback CPUs in the launcher's Linux CPU mask range.
+(def- lowest-cpus ((parts (list str)) (cpu i64) (n i64)) -> (list i64)
+  (cond ((or (= n 0) (= cpu 1024)) nil)
+        ((cpu-in-list-p cpu parts) (cons cpu (lowest-cpus parts (+ cpu 1) (- n 1))))
+        (t (lowest-cpus parts (+ cpu 1) n))))
+
+;; Flip exactly one byte, including checksum byte 508 in corruption fixtures.
+(def- fs-flip-byte ((disk str) (i i64)) -> str
+  (cat (sub disk 0 i) (bytes-byte (fxxor (byte disk i) 1)) (sub disk (+ i 1) (len disk))))
+
+;; Require CPUs 12,13 whenever this host allows both, and otherwise the two lowest allowed CPUs.
 (def- host-cpu-error ((raw str) (allowed str)) -> (? str)
   (let* ((meta (j/jget-map (cdr (j/decode raw)) "meta" (map)))
          (cpus (j/jget-vec meta "cpu_set" (vec -1 -1)))
          (fallback (j/json-true-p (get-or meta "cpu_set_fallback" nil)))
          (parts (s/split-char allowed ","))
-         (both (and (cpu-in-list-p 28 parts) (cpu-in-list-p 29 parts))))
+         (both (and (cpu-in-list-p 12 parts) (cpu-in-list-p 13 parts)))
+         (low (lowest-cpus parts 0 2)))
     (cond
-      ((and both fallback) (cat "host allows CPUs 28,29 (" allowed ") but the benchmark fell back"))
-      ((and (not both) (not fallback)) (cat "benchmark claims CPUs 28,29 outside the allowed set " allowed))
+      ((and both fallback) (cat "host allows CPUs 12,13 (" allowed ") but the benchmark fell back"))
+      ((and (not both) (not fallback)) (cat "benchmark claims CPUs 12,13 outside the allowed set " allowed))
+      ((and (not both) (fx= (length low) 2) (not (equal cpus (vec (car low) (cadr low)))))
+       (cat "fallback benchmark pinned " (str cpus) ", expected lowest two allowed CPUs ["
+            (str (car low)) ", " (str (cadr low)) "] from " allowed))
       ((not (and (cpu-in-list-p (at cpus 0) parts) (cpu-in-list-p (at cpus 1) parts)))
        (cat "benchmark pinned CPUs outside the allowed set " allowed))
       (t nil))))
 
 ;; Validate a freshly written bench JSON, including its CPU choice against this host's affinity.
-(def- bench-json-verdict ((json-out str) (out str) (err str)) -> str (!fs-ro !io !exec)
+(def- bench-json-verdict ((json-out str) (out str) (err str) (verbose bool) (combined bool)) -> str (!fs-ro !io !exec)
   (let* ((raw (read-file json-out))
-         (_ (if (fx> (len (s/trim out)) 0) (print (s/rstrip-nl out)) t))
-         (_ (if (and (fx> (len (s/trim err)) 0) (s/contains err "[SKIP]")) (print (s/rstrip-nl err)) t)))
-    (match (validate-bench-json raw)
+         (_ (if (and verbose (fx> (len (s/trim out)) 0)) (print (s/rstrip-nl out)) t))
+         (_ (if (and verbose (fx> (len (s/trim err)) 0) (s/contains err "[SKIP]")) (print (s/rstrip-nl err)) t)))
+    (match (validate-bench-json raw combined)
       ((r/Err e)
        (print-err (cat "FAIL: bench JSON schema violation in " json-out ": " e))
        "fail")
@@ -984,36 +1084,61 @@
             (print-err (cat "FAIL: " cpu-err))
             "fail")
            (t
-            (if (null allowed)
+            (if (and verbose (null allowed))
               (print "[SKIP] AlienOS x86-64 boot benchmark CPU-choice check: Cpus_allowed_list unreadable"))
-            (if (and (not opt-ok) (not (s/contains (cat out err) "[SKIP]")))
+            (if (and verbose (not opt-ok) (not (s/contains (cat out err) "[SKIP]")))
               (print "[SKIP] AlienOS x86-64 boot benchmark optional arm: skipped by host"))
             (if (and opt-ok (not (null allowed))) "ok" "ok-skip"))))))))
 
-;; A warm report may not use the backing disk path, even before the first boot.
-(def- warm-report-alias-rejected-p ((vmm str) (elf-path str) (disk str)) -> bool (!fs-ro !exec)
-  (let ((res (sh/exec-timeout 10 nil
-               (list vmm "--kernel" elf-path "--disk" disk "--bench-warm" "--json" disk) "")))
-    (and (fx= (at res 0) 1) (s/contains (at res 2) "disk and JSON destination must be distinct"))))
+;; Normal scripted VM steps that preformat the 131072-byte AlienFS benchmark disk.
+(def- bench-seed-steps () -> (list (pair str str))
+  (list
+    (cons "fs-status" "fs ready\n")
+    (cons "fs-put warm-reference initialized" "fs-put ok\n")
+    (cons "halt" "halt\n")))
 
-;; Run cold and warm benchmarks on a fresh 64 KiB disk and validate the new JSON file.
-(def- run-bench-json ((vmm str) (elf-path str) (disk str) (probe str) (json-out str)) -> str (!fs-ro !fs !io !exec)
-  (let* ((parent (sh/dirname json-out))
-         (_ (if (and (stringp parent) (fx> (len parent) 0) (not (equal parent ".")))
-              (sh/mkdir-p parent)
-              t))
-         (_ (if (sh/exists-p json-out) (sys-unlink json-out) t))
+;; Normal scripted VM steps creating a clean AlienFS disk where key warm-reset-probe is present.
+(def- warm-probe-present-steps () -> (list (pair str str))
+  (list
+    (cons "fs-status" "fs ready\n")
+    (cons "fs-put warm-reference initialized" "fs-put ok\n")
+    (cons "fs-put warm-reset-probe present" "fs-put ok\n")
+    (cons "halt" "halt\n")))
+
+;; Preformat a 131072-byte AlienFS disk via a normal scripted VM and return its exact post-seed bytes.
+(def- seed-bench-disk ((vmm str) (elf-path str) (disk str) (script-path str) (steps (list (pair str str)))
+                       (label str)) -> (r/Result str str) (!fs-ro !fs !io !exec)
+  (let* ((_ (write-file disk (zero-bytes 131072)))
+         (rc (run-kvm-script vmm elf-path disk script-path label steps nil)))
+    (if (not (equal rc "ok"))
+      (r/Err (cat label " failed"))
+      (let ((raw (read-file disk)))
+        (if (not (fx= (len raw) 131072))
+          (r/Err (cat label " produced " (str (len raw)) " bytes, expected 131072"))
+          (r/Ok raw))))))
+
+;; Reports must not overwrite the backing disk or the input ELF.
+(def- warm-report-alias-rejected-p ((vmm str) (elf-path str) (disk str) (probe str)) -> bool (!fs-ro !exec)
+  (let ((r1 (sh/exec-timeout 10 nil
+              (list vmm "--kernel" elf-path "--disk" disk "--bench-warm" "--json" disk) ""))
+        (r2 (sh/exec-timeout 10 nil
+              (list vmm "--kernel" elf-path "--disk" disk "--bench" "--baseline" probe "--json" disk) ""))
+        (r3 (sh/exec-timeout 10 nil
+              (list vmm "--kernel" elf-path "--disk" disk "--bench" "--baseline" probe "--json" elf-path) "")))
+    (and (fx= (at r1 0) 1) (s/contains (at r1 2) "disk and JSON destination must be distinct")
+         (fx= (at r2 0) 1) (s/contains (at r2 2) "disk and JSON destination must be distinct")
+         (fx= (at r3 0) 1) (s/contains (at r3 2) "kernel and JSON destination must be distinct"))))
+
+;; Run a combined or standalone benchmark, verify disk immutability, and validate its JSON.
+(def- run-one-bench-mode ((vmm str) (elf-path str) (disk str) (disk-before str) (probe str) (json-out str)
+                          (mode-flags (list str)) (label str) (verbose bool)) -> str (!fs-ro !fs !io !exec)
+  (let* ((_ (if (sh/exists-p json-out) (sys-unlink json-out) t))
          (stale (sh/exists-p json-out))
-         (seed "read-only benchmark disk\n")
-         (disk-before (cat seed (zero-bytes (fx- 65536 (len seed)))))
-         (_ (write-file disk disk-before))
-         (alias-ok (and (not stale) (warm-report-alias-rejected-p vmm elf-path disk)
-                        (equal disk-before (read-file disk))))
-         (res (if (not alias-ok)
-                (vec 1 "" "")
-                (sh/exec-timeout 180 nil
-                  (list vmm "--kernel" elf-path "--disk" disk
-                        "--bench-boot" "--bench-warm" "--baseline" probe "--json" json-out) "")))
+         (combined (not (equal mode-flags (list "--bench-warm"))))
+         (args (if combined (append mode-flags (list "--baseline" probe)) mode-flags))
+         (skip-mode (if combined "bench-boot + bench-warm" "bench-warm"))
+         (argv (append (list vmm "--kernel" elf-path "--disk" disk) (append args (list "--json" json-out))))
+         (res (if stale (vec 1 "" "") (sh/exec-timeout 180 nil argv "")))
          (rc (at res 0))
          (out (at res 1))
          (err (at res 2)))
@@ -1021,61 +1146,132 @@
       (stale
        (print-err (cat "FAIL: cannot remove pre-existing " json-out))
        "fail")
-      ((not alias-ok)
-       (print-err "FAIL: warm benchmark did not reject a report aliasing the backing disk cleanly")
-       "fail")
       ((and (fx= rc 77) (sh/exists-p json-out))
-       (print-err (cat "FAIL: boot benchmarks exited 77 but still wrote " json-out))
+       (print-err (cat "FAIL: " label " exited 77 but still wrote " json-out))
        "fail")
-      ((and (fx= rc 77) (s/contains out "[SKIP] bench-boot + bench-warm: "))
-       (report-rc77-skip "AlienOS x86-64 boot benchmark" out err "CPU pinning unavailable (exit 77)")
+      ((and (fx= rc 77) (s/contains out (cat "[SKIP] " skip-mode ": ")))
+       (if verbose
+         (report-rc77-skip "AlienOS x86-64 boot benchmark" out err "CPU pinning unavailable (exit 77)"))
        "skip-bench")
       ((not (fx= rc 0))
-       (print-err (cat "FAIL: kvm_boot --bench-boot exited " (str rc) "\n" out err))
+       (print-err (cat "FAIL: kvm_boot " label " exited " (str rc) "\n" out err))
        "fail")
       ((not (sh/file-p json-out))
-       (print-err (cat "FAIL: --bench-boot did not create " json-out))
+       (print-err (cat "FAIL: " label " did not create " json-out))
        "fail")
       ((or (not (sh/file-p disk)) (not (equal disk-before (read-file disk))))
-       (print-err "FAIL: boot benchmarks changed the backing disk")
+       (print-err (cat "FAIL: " label " changed the backing disk"))
        "fail")
-      (t (bench-json-verdict json-out out err)))))
+      (t (bench-json-verdict json-out out err verbose combined)))))
 
-;; Count samples at or below x to reconstruct the nearest-rank quantiles.
-(def- rank-count ((xs (vec any)) (x int) (i i64) (n i64)) -> i64
-  (if (= i (len xs)) n
-    (rank-count xs x (+ i 1) (if (<= (at xs i) x) (+ n 1) n))))
+;; Verify one invalid warm-benchmark disk exits 1 without emitting JSON or modifying existing media.
+(def- warm-bad-disk-rejected-p ((vmm str) (elf-path str) (disk str) (bad-json str) (expect-before (? str)) (reason str))
+  -> bool (!fs-ro !fs !exec)
+  (let* ((_ (if (sh/exists-p bad-json) (sys-unlink bad-json) t))
+         (res (sh/exec-timeout 30 nil
+                (list vmm "--kernel" elf-path "--disk" disk "--bench-warm" "--json" bad-json) ""))
+         (rc (at res 0))
+         (no-json (not (sh/exists-p bad-json))))
+    (and (fx= rc 1)
+         (s/contains (at res 2) reason)
+         no-json
+         (if (null expect-before)
+           (not (sh/exists-p disk))
+           (and (sh/file-p disk) (equal expect-before (read-file disk)))))))
 
-;; The smallest sample with rank at least k is the nearest-rank quantile.
-(def- nearest-rank ((xs (vec any)) (k i64) (i i64) (best int)) -> int
-  (if (= i (len xs)) best
-    (let ((x (at xs i)))
-      (nearest-rank xs k (+ i 1) (if (and (< x best) (>= (rank-count xs x 0 0) k)) x best)))))
+;; Verify --bench-warm rejects missing, 64 KiB non-AlienFS, corrupt, and warm-reset-probe-populated disks.
+(def- warm-disk-guards-p ((work str) (vmm str) (elf-path str) (clean-disk-bytes str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((bad-json (cat work "/warm-bad.json"))
+         (missing (cat work "/warm-missing.img"))
+         (_ (if (sh/exists-p missing) (sys-unlink missing) t))
+         (small (cat work "/warm-small.img"))
+         (small-bytes (zero-bytes 65536))
+         (_ (write-file small small-bytes))
+         (corrupt (cat work "/warm-corrupt.img"))
+         (corrupt-bytes (fs-flip-byte clean-disk-bytes (+ (* 128 512) 508)))
+         (_ (write-file corrupt corrupt-bytes))
+         (probe-disk (cat work "/warm-probe-present.img")))
+    (match (seed-bench-disk vmm elf-path probe-disk (cat work "/warm-probe-seed.script")
+                            (warm-probe-present-steps) "warm probe-present disk seed")
+      ((r/Err e) (print-err (cat "FAIL: " e)) nil)
+      ((r/Ok probe-bytes)
+       (cond
+         ((not (warm-bad-disk-rejected-p vmm elf-path missing bad-json nil (cat "open disk '" missing "':")))
+          (print-err "FAIL: --bench-warm did not reject a missing disk cleanly") nil)
+         ((not (warm-bad-disk-rejected-p vmm elf-path small bad-json small-bytes "warm AlienFS disk must contain at least 256 sectors"))
+          (print-err "FAIL: --bench-warm did not reject a 65536-byte non-AlienFS disk cleanly") nil)
+         ((not (warm-bad-disk-rejected-p vmm elf-path corrupt bad-json corrupt-bytes "unexpected AlienFS mount output"))
+          (print-err "FAIL: --bench-warm did not reject a corrupt AlienFS superblock cleanly") nil)
+         ((not (warm-bad-disk-rejected-p vmm elf-path probe-disk bad-json probe-bytes "unexpected clean AlienFS keyspace output"))
+          (print-err "FAIL: --bench-warm did not reject a disk containing key warm-reset-probe cleanly") nil)
+         (t t))))))
 
-;; Keep the exact integer sum until the final conversion for the rounded mean.
-(def- sample-sum ((xs (vec any)) (i i64) (acc int)) -> int
-  (if (= i (len xs)) acc (sample-sum xs (+ i 1) (+ acc (at xs i)))))
+;; Omit one restore operation and require a specific witness failure without a report.
+(def- warm-fault-rejected-p ((vmm str) (elf-path str) (disk str) (report str) (fault str) (reason str) (want i64))
+  -> bool (!fs-ro !fs !io !exec)
+  (let* ((_ (if (sh/exists-p report) (sys-unlink report) t))
+         (res (sh/exec-timeout 30 nil
+                (list vmm "--kernel" elf-path "--disk" disk "--bench-warm" "--json" report
+                      (cat "--warm-inject-fault=" fault)) "")))
+    (if (and (fx= (at res 0) want) (not (sh/exists-p report)) (s/contains (at res 2) reason)) t
+      (progn (print-err (cat "FAIL: warm control " fault ": " (at res 1) (at res 2))) nil))))
 
-;; Derive endpoints directly from the observations, not the reported extrema.
-(def- sample-extreme ((xs (vec any)) (i i64) (best int) (largest bool)) -> int
-  (if (= i (len xs)) best
-    (let ((x (at xs i)))
-      (sample-extreme xs (+ i 1) (if (if largest (> x best) (< x best)) x best) largest))))
+;; Fault controls run through the actual verifier in a separately compiled test-only launcher.
+(def- warm-fault-controls-p ((work str) (elf-path str) (disk str)) -> bool (!fs-ro !fs !io !exec)
+  (let ((cc (sh/which "cc"))
+        (vmm (cat work "/kvm_boot_faults"))
+        (report (cat work "/warm-fault.json")))
+    (if (null cc)
+      (progn (print-err "FAIL: warm fault controls require the boot build's cc") nil)
+      (let ((build (sh/exec-timeout 60 nil
+                     (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIENOS_TEST_WARM_FAULTS"
+                           "examples/alien_os/boot_x64/kvm_boot.c" "-o" vmm) "")))
+        (if (not (fx= (at build 0) 0))
+          (progn (print-err (cat "FAIL: build warm fault controls: " (at build 2))) nil)
+          (and (warm-fault-rejected-p vmm elf-path disk report "slot1" "leaked a slot 1 guest canary" 1)
+               (warm-fault-rejected-p vmm elf-path disk report "slot2" "leaked a slot 2 guest canary" 1)
+               (warm-fault-rejected-p vmm elf-path disk report "host-bitmap" "leaked a host bitmap canary" 1)
+               (warm-fault-rejected-p vmm elf-path disk report "dr0" "warm debug registers differ from checkpoint" 1)
+               (warm-fault-rejected-p vmm elf-path disk report "tsc" "warm TSC did not rewind to checkpoint" 1)
+               (warm-fault-rejected-p vmm elf-path disk report "unknown" "unknown or repeated warm test fault" 2)))))))
 
-;; Validate endpoints, rank and mean rather than trusting ordered labels in the report.
-(def- user-stats-p ((arm (map str any))) -> bool
-  (let ((xs (j/jget-vec arm "samples_ns" (vec))))
-    (if (not (= (len xs) 31))
-      nil
-      (let* ((mn (sample-extreme xs 1 (at xs 0) nil))
-             (mx (sample-extreme xs 1 (at xs 0) t))
-             (mean (f64/ (f64 (sample-sum xs 0 0)) 31.0))
-             (reported (j/jget-f64 arm "mean_ns" 0.0)))
-        (and (= mn (j/jget-int arm "min_ns" -1)) (= mx (j/jget-int arm "max_ns" -1))
-             (= (nearest-rank xs 16 0 mx) (j/jget-int arm "median_ns" -1))
-             (= (nearest-rank xs 30 0 mx) (j/jget-int arm "p95_ns" -1))
-             (= mx (j/jget-int arm "p99_ns" -1))
-             (not (f64< reported (f64- mean 0.051))) (not (f64> reported (f64+ mean 0.051))))))))
+;; Seed AlienFS, exercise the three positive CLI spellings, then run disk and replay fault controls.
+(def- run-bench-json ((work str) (vmm str) (elf-path str) (disk str) (probe str) (json-out str))
+  -> str (!fs-ro !fs !io !exec)
+  (let* ((parent (sh/dirname json-out))
+         (_ (if (and (stringp parent) (fx> (len parent) 0) (not (equal parent ".")))
+              (sh/mkdir-p parent)
+              t)))
+    (match (seed-bench-disk vmm elf-path disk (cat work "/bench-seed.script")
+                            (bench-seed-steps) "bench AlienFS disk seed")
+      ((r/Err e) (print-err (cat "FAIL: " e)) "fail")
+      ((r/Ok disk-before)
+       (if (not (and (warm-report-alias-rejected-p vmm elf-path disk probe)
+                     (equal disk-before (read-file disk))))
+         (progn
+           (print-err "FAIL: warm benchmark did not reject a report aliasing the backing disk cleanly")
+           "fail")
+         (let ((primary (run-one-bench-mode vmm elf-path disk disk-before probe json-out
+                                            (list "--bench") "--bench" t)))
+           (cond
+             ((or (equal primary "fail") (equal primary "skip-bench")) primary)
+             (t
+              (let ((compat (run-one-bench-mode vmm elf-path disk disk-before probe
+                                                (cat work "/boot_bench_compat.json")
+                                                (list "--bench-boot" "--bench-warm")
+                                                "--bench-boot --bench-warm" nil))
+                    (standalone (run-one-bench-mode vmm elf-path disk disk-before probe
+                                                   (cat work "/boot_bench_warm.json")
+                                                   (list "--bench-warm") "--bench-warm" nil)))
+                (cond
+                  ((or (equal compat "fail") (equal compat "skip-bench")
+                       (equal standalone "fail") (equal standalone "skip-bench")) "fail")
+                  ((not (and (warm-disk-guards-p work vmm elf-path disk-before)
+                             (warm-fault-controls-p work elf-path disk))) "fail")
+                  ((not (equal disk-before (read-file disk)))
+                   (print-err "FAIL: boot benchmarks changed the backing disk")
+                   "fail")
+                  (t primary)))))))))))
 
 ;; Match the actual timing boundaries of the two workloads.
 (def- user-timing-scope ((moving bool)) -> str
@@ -1132,7 +1328,7 @@
              ((r/Ok _)
               (match (validate-ok-arm "elf-bench-move" move 31)
                 ((r/Err e) (r/Err e))
-                ((r/Ok _) (if (and (user-stats-p sys) (user-stats-p move)) (r/Ok t)
+                ((r/Ok _) (if (and (arm-stats-match-p sys) (arm-stats-match-p move)) (r/Ok t)
                             (r/Err "user benchmark statistics do not match raw samples"))))))))))))
 
 ;; Prefer the strict and reproducible 12..15 mask whenever the host allows it.
@@ -1173,12 +1369,6 @@
          (= (at b 0) 1) (s/contains (at b 2) "kernel and JSON destination must be distinct")
          c-ok (= (at d 0) 1) (= (at e 0) 1) (not (sh/exists-p report)) (not (sh/exists-p missing))
          (equal "" (read-file empty)) (equal seed (read-file disk)) (equal before (read-file elf-path)))))
-
-;; Find the lowest usable fallback CPUs in the launcher's Linux CPU mask range.
-(def- lowest-cpus ((parts (list str)) (cpu i64) (n i64)) -> (list i64)
-  (cond ((or (= n 0) (= cpu 1024)) nil)
-        ((cpu-in-list-p cpu parts) (cons cpu (lowest-cpus parts (+ cpu 1) (- n 1))))
-        (t (lowest-cpus parts (+ cpu 1) n))))
 
 ;; Run a pinned workload and verify the report and unchanged read-only media.
 (def- run-user-bench-capture ((work str) (vmm str) (elf-path str) (taskset str) (cpus (vec any)) (fallback bool))
@@ -1270,10 +1460,6 @@
          (fs-boot vmm elf-path disk script "AlienFS replay after first-format repair"
            (list (cons "fs-status" "fs ready\n") (cons "fs-get first" "fs-get:\nhello\n")
                  (cons "halt" "halt\n")) repaired))))
-
-;; Flip one byte without changing the on-disk checksum or any other sector.
-(def- fs-flip-byte ((disk str) (i i64)) -> str
-  (cat (sub disk 0 i) (bytes-byte (fxxor (byte disk i) 1)) (sub disk (+ i 1) (len disk))))
 
 ;; Corruption in a used volume's superblock or before a later occupied slot fails closed.
 (def- run-fs-corruption ((vmm str) (elf-path str) (disk str) (script str) (good str)) -> bool (!fs-ro !fs !io !exec)
@@ -1367,7 +1553,7 @@
             (print-final-pass (equal estat "ok-skip") "disabled"))
            (t
             (let* ((json-path (if (null results-json) (cat work "/boot_bench.json") results-json))
-                   (bs (run-bench-json vmm elf-path (cat work "/bench.img") probe json-path))
+                   (bs (run-bench-json work vmm elf-path (cat work "/bench.img") probe json-path))
                    (us (if (equal bs "fail") "fail" (run-user-bench work vmm elf-path))))
               (if (equal us "fail") 1
                 (print-final-pass (equal estat "ok-skip")

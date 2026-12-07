@@ -2,7 +2,7 @@
  * all virtio MMIO/queue operations execute the verified Typed Alien-S leaves. */
 #include <stddef.h>
 #include <stdint.h>
-#include "alienfs.h"
+#include "boot_bench_protocol.h"
 #include "user_domain.h"
 
 #define SLOTS 8u
@@ -74,7 +74,7 @@ _Static_assert(sizeof(dma) == DMA_PAYLOAD + PAGE, "DMA buffer holds the ring and
 static struct domain domains[SLOTS];
 static void *blk;
 static uint64_t blk_sectors;
-static int fs_status, fs_attempted, fs_deferred;
+static int fs_status, fs_attempted, fs_deferred, packed_com1;
 static const char *boot_proto;
 static uint64_t boot_ram;
 static unsigned boot_memmap_entries;
@@ -104,13 +104,36 @@ static void uart_init(void) {
     out8(COM1 + 4, 3);
 }
 
+/* The opt-in KVM transport interprets OUTL/OUTW as four/two UART bytes. Nested
+ * KVM may exit per byte even for REP OUTSB, so preserve bytes but reduce exits. */
+static void uart_write_packed(const char *s, size_t n) {
+    while (n >= 4u) {
+        uint32_t word;
+        __builtin_memcpy(&word, s, sizeof word);
+        __asm__ volatile("outl %0,%1" :: "a"(word), "Nd"((uint16_t)COM1));
+        s += 4; n -= 4u;
+    }
+    if (n >= 2u) {
+        uint16_t word;
+        __builtin_memcpy(&word, s, sizeof word);
+        out16(COM1, word);
+        s += 2; n -= 2u;
+    }
+    if (n) out8(COM1, (uint8_t)*s);
+}
+
 /* THRE guarantees the transmit FIFO is empty. Each string-I/O batch fits its 16 bytes. */
 static void uart_write(const char *s, size_t n) {
     while (n != 0) {
         size_t count = n > 16 ? 16 : n;
         n -= count;
         while (!(in8(COM1 + 5) & 0x20)) __asm__ volatile("pause");
-        __asm__ volatile("rep outsb" : "+S"(s), "+c"(count) : "d"((uint16_t)COM1) : "memory");
+        if (packed_com1) {
+            uart_write_packed(s, count);
+            s += count;
+        } else {
+            __asm__ volatile("rep outsb" : "+S"(s), "+c"(count) : "d"((uint16_t)COM1) : "memory");
+        }
     }
 }
 
@@ -368,6 +391,8 @@ static void spawn(char *args) {
 }
 
 static void ps(void) {
+    /* The empty reply fits one UART FIFO batch. */
+    if (!active_count) { print("ps active=0\n"); return; }
     print("ps active="); number(active_count); print("\n");
     for (unsigned i = 0; i < SLOTS; ++i) {
         const struct domain *d = &domains[i];
@@ -587,7 +612,12 @@ static int storage_command(const char *cmd, char *args) {
 static void dispatch(char *args) {
     const char *cmd = word(&args);
     if (!*cmd) return;
-    if (eq(cmd, "spawn")) spawn(args);
+    if (packed_com1 && eq(cmd, "warm-dirty-probe") && !*args) {
+        /* Real supervisor writes in each KVM-logged slot, on pages the host never marks. */
+        *(volatile uint64_t *)(uintptr_t)WARM_GUEST_LOW_GPA = WARM_GUEST_CANARY;
+        *(volatile uint64_t *)(uintptr_t)WARM_GUEST_HIGH_GPA = ~WARM_GUEST_CANARY;
+        print("warm-dirty-probe ok\n");
+    } else if (eq(cmd, "spawn")) spawn(args);
     else if (eq(cmd, "send")) send(args);
     else if (eq(cmd, "revoke")) revoke_or_fault(args, 0);
     else if (eq(cmd, "fault")) revoke_or_fault(args, 1);
@@ -620,11 +650,10 @@ static void *probe_window(uintptr_t base, uintptr_t step) {
     return NULL;
 }
 
-static int defer_replay(uint64_t ptr) {
-    static const char option[] = ALIENFS_DEFER_CMDLINE;
-    if (!ptr || ptr > BOOT_RAM_LIMIT - sizeof(option)) return 0;
+static int pvh_cmdline_is(uint64_t ptr, const char *option, size_t size) {
+    if (!ptr || ptr > BOOT_RAM_LIMIT - size) return 0;
     const char *s = (const void *)(uintptr_t)ptr;
-    for (size_t i = 0; i < sizeof(option); ++i) if (s[i] != option[i]) return 0;
+    for (size_t i = 0; i < size; ++i) if (s[i] != option[i]) return 0;
     return 1;
 }
 
@@ -651,7 +680,8 @@ static void check_boot_info(void) {
     boot_proto = "pvh";
     boot_ram = ram;
     boot_memmap_entries = (unsigned)n;
-    fs_deferred = defer_replay(si->cmdline_paddr);
+    packed_com1 = pvh_cmdline_is(si->cmdline_paddr, ALIENOS_KVM_BENCH_CMDLINE, sizeof ALIENOS_KVM_BENCH_CMDLINE);
+    fs_deferred = packed_com1 || pvh_cmdline_is(si->cmdline_paddr, ALIENFS_DEFER_CMDLINE, sizeof ALIENFS_DEFER_CMDLINE);
 }
 
 _Noreturn void kernel_main(void) {
@@ -677,10 +707,11 @@ _Noreturn void kernel_main(void) {
     if (!blk) blk = probe_window(0xd0000000, 0x1000);
     blk_sectors = blk ? boot_blk_capacity(blk, VIRTIO_REG_BYTES) : 0;
     if (!fs_deferred) (void)os_fs_ensure();
-    print(blk ? "AlienOS x86-64 blk=ok\n" : "AlienOS x86-64 blk=none\n");
+    /* Share the final banner FIFO batch with the first prompt. */
+    print(blk ? "AlienOS x86-64 blk=ok\nos> " : "AlienOS x86-64 blk=none\nos> ");
     for (;;) {
-        print("os> ");
         if (readline(line, sizeof(line))) dispatch(line);
         else err("line too long");
+        print("os> ");
     }
 }
