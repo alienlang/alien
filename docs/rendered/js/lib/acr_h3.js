@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 141 fns, 13 structs | 52 effectful]
-// effects: spawn=7
+// [Alien pure view (js) | 148 fns, 14 structs | 55 effectful]
+// effects: spawn=8
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -69,7 +69,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_h3
 
-// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 // import acr_net as net
 
@@ -1286,21 +1286,14 @@ function acr_h3__requestFrameCode(s, off, fromServer) {
   } else {
     return acr_h3__withVlqPair(t1(l1), s, off, (() => {
       const ft = ((t1 === null) ? -1n : head(t1));
-      if (((ft === 2n) ||
-        (ft === 3n) ||
-        (ft === 4n) ||
-        (ft === 6n) ||
-        (ft === 7n) ||
-        (ft === 8n) ||
-        (ft === 9n) ||
-        (ft === 13n))) {
-        return 261n;
-      } else if ((ft === 5n)) {
+      if ((ft === 5n)) {
         if (al_truthy(fromServer)) {
           return 264n;
         } else {
           return 261n;
         }
+      } else if (al_truthy(acr_h3__reqForbidden(ft))) {
+        return 261n;
       } else if (((l1 === null) || (head(l1) > al_wrap((al_len(s) - tail(l1)))))) {
         return 262n;
       } else {
@@ -1310,31 +1303,132 @@ function acr_h3__requestFrameCode(s, off, fromServer) {
   }
 }
 
+/**
+ * Frame types never allowed on a request stream (RFC 9114 Section 7.2): reserved HTTP/2 types, SETTINGS,
+ * PUSH_PROMISE, GOAWAY and MAX_PUSH_ID.
+ */
+// local
+/** @param {bigint} ft @returns {boolean} */
+function acr_h3__reqForbidden(ft) {
+  return ((al_bool((ft >= 2n)) && al_bool((ft <= 9n))) || al_bool((ft === 13n)));
+}
+
 /** Test hook: the H3 connection error for a complete request (from-server nil) or response stream, or 0. */
 /** @param {string} wire @param {boolean} fromServer @returns {bigint} */
 function acr_h3__h3RequestFrameCheck(wire, fromServer) {
   return acr_h3__requestFrameCode(wire, 0n, fromServer);
 }
 
-/** Read a stream to FIN within deadline-ns, refusing more than limit bytes; nil on error or timeout. */
+/**
+ * Incremental frame scan of a response stream: ft is the frame being consumed with rem payload bytes left
+ * (-1 before the first frame, -2 once a frame header is malformed), data counts DATA payload bytes seen so
+ * far and hb holds a frame header split across chunks.
+ */
+class AcrH3__H3Scan {
+  constructor(ft, rem, data, hb) {
+    this.ft = ft;
+    this.rem = rem;
+    this.data = data;
+    this.hb = hb;
+    Object.freeze(this);
+  }
+}
+
+/** Advance sc over chunk s from offset i, so a response's DATA bytes are counted while it streams in. */
 // local
-/** @param {q.Quicconn} c @param {bigint} sid @param {readonly string[]} acc @param {bigint} total @param {bigint} limit @param {bigint} deadline @caps (!io !actors) @returns {(string | null)} */
-function acr_h3__readToFin(c, sid, acc, total, limit, deadline) {
+/** @param {AcrH3__H3Scan} sc @param {string} s @param {bigint} i @returns {AcrH3__H3Scan} */
+function acr_h3__scanChunk(sc, s, i) {
+  const ft = acr_h3__h3scanFt(sc);
+  const rem = acr_h3__h3scanRem(sc);
+  const n = acr_h3__h3scanData(sc);
+  if (((i >= al_len(s)) || (ft === -2n))) {
+    return sc;
+  } else if ((rem > 0n)) {
+    const k = ((rem < al_wrap((al_len(s) - i))) ? rem : al_wrap((al_len(s) - i)));
+    return acr_h3__scanChunk(acr_h3__makeH3scan(ft, al_wrap((rem - k)), ((ft === 0n) ? al_wrap((n + k)) : n), ""), s, al_wrap((i + k)));
+  } else {
+    const hb = acr_h3__h3scanHb(sc);
+    const b = (hb + al_sub(s, i, ((al_wrap((i + 16n)) < al_len(s)) ? al_wrap((i + 16n)) : al_len(s))));
+    return acr_h3__withVlqPair(t1(l1), b, 0n, (() => {
+      const ty = ((t1 === null) ? -1n : head(t1));
+      const tl = ((t1 === null) ? 0n : tail(t1));
+      if ((al_truthy(acr_h3__reqForbidden(ty)) || ((l1 === null) && (al_wrap((al_len(b) - tl)) >= 8n)))) {
+        return acr_h3__makeH3scan(-2n, 0n, n, "");
+      } else if ((!(l1 === null))) {
+        return acr_h3__scanChunk(acr_h3__makeH3scan(ty, head(l1), n, ""), s, al_wrap((i + al_wrap((tail(l1) - al_len(hb))))));
+      } else {
+        return acr_h3__makeH3scan(ft, 0n, n, (hb + al_sub(s, i, al_len(s))));
+      }
+    })());
+  }
+}
+
+/** Test hook: DATA payload bytes the incremental scanner counts over chunks, or -1 for a malformed frame header. */
+/** @param {readonly string[]} chunks @returns {bigint} */
+function acr_h3__h3ScanDataBytes(chunks) {
+  const sc = acr_h3__scanAll(acr_h3__makeH3scan(-1n, 0n, 0n, ""), chunks);
+  if ((acr_h3__h3scanFt(sc) === -2n)) {
+    return -1n;
+  } else {
+    return acr_h3__h3scanData(sc);
+  }
+}
+
+/** Scan every chunk in order. */
+// local
+/** @param {AcrH3__H3Scan} sc @param {readonly string[]} cs @returns {AcrH3__H3Scan} */
+function acr_h3__scanAll(sc, cs) {
+  if ((cs === null)) {
+    return sc;
+  } else {
+    return acr_h3__scanAll(acr_h3__scanChunk(sc, head(cs), 0n), tail(cs));
+  }
+}
+
+/**
+ * Read a response stream to FIN within deadline-ns, scanning chunks as they arrive. Returns (0 . frames) once
+ * complete or at a malformed or forbidden frame header (the caller's frame check then closes the connection),
+ * (1 . "") on timeout, DATA payload above cap or raw stream bytes above 64 MiB (cap + 128 KiB of header and
+ * framing room when cap >= 0), and (2 . "") once the stream was reset or the connection failed.
+ */
+// local
+/** @param {q.Quicconn} c @param {bigint} sid @param {readonly string[]} acc @param {bigint} total @param {AcrH3__H3Scan} sc @param {boolean} fin @param {bigint} cap @param {bigint} deadline @caps (!io !actors) @returns {[bigint, string]} */
+function acr_h3__readResponse(c, sid, acc, total, sc, fin, cap, deadline) {
   const left = al_wrap(al_div(al_wrap((deadline - sysTimeNs())), 1000000n));
-  if ((left <= 0n)) {
-    return null;
+  const raw = (((cap >= 0n) && (cap < al_wrap((67108864n - 131072n)))) ? al_wrap((cap + 131072n)) : 67108864n);
+  if (((!(acr_h3__h3scanFt(sc) === -2n)) &&
+    ((total > raw) || ((cap >= 0n) && (acr_h3__h3scanData(sc) > cap))))) {
+    return cons(1n, "");
+  } else if ((al_truthy(fin) || (acr_h3__h3scanFt(sc) === -2n))) {
+    return cons(0n, ((tail(acc) === null) ? head(acc) : bytesConcat(reverse(acc))));
+  } else if ((left <= 0n)) {
+    return cons(1n, "");
   } else {
     const r = q.quicStreamRecv(c, sid, ((left < 5000n) ? left : 5000n));
     if ((r === null)) {
-      return null;
-    } else if ((al_wrap((total + al_len(head(r)))) > limit)) {
-      return null;
-    } else if (al_truthy(tail(r))) {
-      return bytesConcat(reverse(cons(head(r), acc)));
+      return cons(2n, "");
     } else {
-      return acr_h3__readToFin(c, sid, cons(head(r), acc), al_wrap((total + al_len(head(r)))), limit, deadline);
+      return acr_h3__readResponse(c, sid, cons(head(r), acc), al_wrap((total + al_len(head(r)))), acr_h3__scanChunk(sc, head(r), 0n), tail(r), cap, deadline);
     }
   }
+}
+
+/**
+ * Give up on response stream sid without touching the shared connection: STOP_SENDING (plus RESET_STREAM while the
+ * request is unsent) with H3_REQUEST_CANCELLED (RFC 9114 Section 4.1.1), then a helper drains for up to 10 s,
+ * returning connection credit only, so the stream's state is collected.
+ */
+// local
+/** @param {q.Quicconn} c @param {bigint} sid @caps (!io !actors) @returns {boolean} */
+function acr_h3__cancelStream(c, sid) {
+  q.quicStreamAbort(c, sid, 268n);
+  spawn(
+    (() => {
+      return acr_h3__drainUntil(c, sid, al_wrap((sysTimeNs() + 10000000000n)));
+    }),
+    null
+  );
+  return true;
 }
 
 /** Look up setting identifier k in decoded SETTINGS pairs, returning defval when absent. */
@@ -3294,6 +3388,16 @@ function acr_h3__acrH3ClientPolling(cl) {
  */
 /** @param {AcrH3__H3Client} cl @param {string} method @param {string} path @param {readonly [string, string][]} headers @param {string} body @param {bigint} tmo @caps (!io !actors) @returns {(AcrH3__H3Response | null)} */
 function acr_h3__acrH3Request(cl, method, path, headers, body, tmo) {
+  return acr_h3__acrH3RequestCap(cl, method, path, headers, body, tmo, -1n);
+}
+
+/**
+ * As acr-h3-request, but with max-bytes >= 0 a response whose DATA payload exceeds max-bytes is refused while
+ * it streams in: only its stream is cancelled (H3_REQUEST_CANCELLED) and nil is returned, so the shared QUIC
+ * connection keeps serving concurrent and later requests. A timed-out request is cancelled the same way.
+ */
+/** @param {AcrH3__H3Client} cl @param {string} method @param {string} path @param {readonly [string, string][]} headers @param {string} body @param {bigint} tmo @param {bigint} maxBytes @caps (!io !actors) @returns {(AcrH3__H3Response | null)} */
+function acr_h3__acrH3RequestCap(cl, method, path, headers, body, tmo, maxBytes) {
   const c = acr_h3__h3clientConn(cl);
   const qon = acr_h3__h3clientQpack(cl);
   const base = [
@@ -3309,6 +3413,7 @@ function acr_h3__acrH3Request(cl, method, path, headers, body, tmo) {
       : append(base, acr_h3__userHeaders(acr_h3__lowerHeaders(headers, null), null), tail_2)
   );
   const deadline = al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n))));
+  const sc0 = acr_h3__makeH3scan(-1n, 0n, 0n, "");
   if ((!al_truthy(qon))) {
     const wire = acr_h3__h3EncodeFrames(cons(AcrH3__H3Headers(acr_h3__qpackEncodeFieldSection(fields)), acr_h3__dataFrames(body, 0n, null)));
     const r0 = q.quicStreamRpc(c, wire, tmo);
@@ -3317,17 +3422,7 @@ function acr_h3__acrH3Request(cl, method, path, headers, body, tmo) {
     } else {
       const sid = head(r0);
       const first = head(tail(r0));
-      const fin = tail(tail(r0));
-      const resp = (al_truthy(fin) ? first : ((al_len(first) > 67108864n) ? null : acr_h3__readToFin(c, sid, [first], al_len(first), 67108864n, deadline)));
-      const code = ((resp === null) ? 0n : acr_h3__requestFrameCode(resp, 0n, true));
-      if ((resp === null)) {
-        return null;
-      } else if ((code > 0n)) {
-        q.quicClose(c, code, "frame not allowed on request stream");
-        return null;
-      } else {
-        return acr_h3__parseResponseOpt(resp, sid, acr_h3__h3clientCtl(cl), al_equal(method, "HEAD"), null);
-      }
+      return acr_h3__finishResponse(cl, sid, acr_h3__readResponse(c, sid, [first], al_len(first), acr_h3__scanChunk(sc0, first, 0n), tail(tail(r0)), maxBytes, deadline), al_equal(method, "HEAD"));
     }
   } else if ((acr_h3__acrH3Goaway(cl) >= 0n)) {
     return null;
@@ -3339,24 +3434,41 @@ function acr_h3__acrH3Request(cl, method, path, headers, body, tmo) {
       const hblk = acr_h3__qpackRpcEnc(acr_h3__h3clientCtl(cl), sid, fields);
       const wire = acr_h3__h3EncodeFrames(cons(AcrH3__H3Headers(hblk), acr_h3__dataFrames(body, 0n, null)));
       const _s = q.quicStreamSendAsync(c, sid, wire, true);
-      const resp = acr_h3__readToFin(c, sid, null, 0n, 67108864n, deadline);
-      const code = ((resp === null) ? 0n : acr_h3__requestFrameCode(resp, 0n, true));
-      if ((resp === null)) {
-        send(acr_h3__h3clientCtl(cl), AcrH3__H3QpackCancel(sid));
-        return null;
-      } else if ((code > 0n)) {
-        q.quicClose(c, code, "frame not allowed on request stream");
-        return null;
-      } else {
-        const pr = acr_h3__parseResponseOpt(resp, sid, acr_h3__h3clientCtl(cl), al_equal(method, "HEAD"), true);
-        if ((pr === null)) {
-          send(acr_h3__h3clientCtl(cl), AcrH3__H3QpackCancel(sid));
-          return null;
-        } else {
-          return pr;
-        }
-      }
+      return acr_h3__finishResponse(cl, sid, acr_h3__readResponse(c, sid, [""], 0n, sc0, null, maxBytes, deadline), al_equal(method, "HEAD"));
     }
+  }
+}
+
+/**
+ * Validate and parse a client's response stream from read-response result rr (dynamic QPACK through the helper
+ * when enabled). A forbidden or malformed frame closes the connection; any other failure QPACK-cancels the stream
+ * and, when the stream was abandoned (status 1, not reset or failed), cancels it on the wire.
+ */
+// local
+/** @param {AcrH3__H3Client} cl @param {bigint} sid @param {[bigint, string]} rr @param {boolean} head_2 @caps (!io !actors) @returns {(AcrH3__H3Response | null)} */
+function acr_h3__finishResponse(cl, sid, rr, head_2) {
+  const c = acr_h3__h3clientConn(cl);
+  const qon = acr_h3__h3clientQpack(cl);
+  const ok = al_bool((rr[0] === 0n));
+  const code = (al_truthy(ok) ? acr_h3__requestFrameCode(rr[1], 0n, true) : 0n);
+  const pr = (
+    (al_truthy(ok) && (code === 0n))
+      ? acr_h3__parseResponseOpt(rr[1], sid, acr_h3__h3clientCtl(cl), head_2, qon)
+      : null
+  );
+  if ((code > 0n)) {
+    q.quicClose(c, code, "frame not allowed on request stream");
+    return null;
+  } else if ((!(pr === null))) {
+    return pr;
+  } else {
+    if (al_truthy(qon)) {
+      send(acr_h3__h3clientCtl(cl), AcrH3__H3QpackCancel(sid));
+    }
+    if ((rr[0] === 1n)) {
+      acr_h3__cancelStream(c, sid);
+    }
+    return null;
   }
 }
 

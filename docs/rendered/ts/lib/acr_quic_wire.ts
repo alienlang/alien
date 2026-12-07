@@ -2067,7 +2067,7 @@ export namespace acr_quic_wire {
             imax(high, end),
             qstreamRxMax(st),
             qstreamRxRead(st),
-            -1n,
+            qstreamRxReset(st),
             qstreamFinDelivered(st)
           );
           return makeStreamrxres(
@@ -2099,7 +2099,7 @@ export namespace acr_quic_wire {
               imax(high, end),
               qstreamRxMax(st),
               qstreamRxRead(st),
-              -1n,
+              qstreamRxReset(st),
               qstreamFinDelivered(st)
             );
             return makeStreamrxres(-1n, "", st2, qflowWithRxData(fl, al_wrap((qflowRxData(fl) + delta))));

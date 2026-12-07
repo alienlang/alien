@@ -2276,7 +2276,7 @@ function acr_quic_wire__streamRxStep(st, fl, off, d, fin) {
           acr_quic_wire__imax(high, end),
           acr_quic_wire__qstreamRxMax(st),
           acr_quic_wire__qstreamRxRead(st),
-          -1n,
+          acr_quic_wire__qstreamRxReset(st),
           acr_quic_wire__qstreamFinDelivered(st)
         );
         return acr_quic_wire__makeStreamrxres(
@@ -2312,7 +2312,7 @@ function acr_quic_wire__streamRxStep(st, fl, off, d, fin) {
             acr_quic_wire__imax(high, end),
             acr_quic_wire__qstreamRxMax(st),
             acr_quic_wire__qstreamRxRead(st),
-            -1n,
+            acr_quic_wire__qstreamRxReset(st),
             acr_quic_wire__qstreamFinDelivered(st)
           );
           return acr_quic_wire__makeStreamrxres(

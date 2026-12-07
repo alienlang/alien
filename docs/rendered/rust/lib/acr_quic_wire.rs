@@ -2169,7 +2169,7 @@ pub mod acr_quic_wire {
                         imax(high, end),
                         qstream_rx_max(st),
                         qstream_rx_read(st),
-                        -1,
+                        qstream_rx_reset(st),
                         qstream_fin_delivered(st)
                     );
                     make_streamrxres(
@@ -2201,7 +2201,7 @@ pub mod acr_quic_wire {
                             imax(high, end),
                             qstream_rx_max(st),
                             qstream_rx_read(st),
-                            -1,
+                            qstream_rx_reset(st),
                             qstream_fin_delivered(st)
                         );
                         make_streamrxres(-1, "", st2, qflow_with_rx_data(fl, al_wrap((qflow_rx_data(fl) + delta))))

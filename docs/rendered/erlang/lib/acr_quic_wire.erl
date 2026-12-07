@@ -2051,7 +2051,7 @@ stream_rx_step(St, Fl, Off, D, Fin) ->
                                                         imax(High, End),
                                                         qstream_rx_max(St),
                                                         qstream_rx_read(St),
-                                                        -1,
+                                                        qstream_rx_reset(St),
                                                         qstream_fin_delivered(St)
                                                     ),
                                                     make_streamrxres(
@@ -2089,7 +2089,7 @@ stream_rx_step(St, Fl, Off, D, Fin) ->
                                                                 imax(High, End),
                                                                 qstream_rx_max(St),
                                                                 qstream_rx_read(St),
-                                                                -1,
+                                                                qstream_rx_reset(St),
                                                                 qstream_fin_delivered(St)
                                                             ),
                                                             make_streamrxres(-1, "", St2_1, qflow_with_rx_data(Fl, al_wrap((qflow_rx_data(Fl) + Delta))))
