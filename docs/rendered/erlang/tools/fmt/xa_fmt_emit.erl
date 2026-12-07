@@ -623,7 +623,14 @@ xaf_emit_list_node(Src, Nd, Col) ->
                                                                         true -> xaf_t18_emit_ty_pat(Src, Nd, HdS, Args, Trail, Col);
                                                                         false -> case (al_vec_get_or(Nd, 6, nil) =:= 't18-bind-form') of
                                                                             true -> xaf_t18_emit_bind_form(Src, Nd, HdS, Hn, Args, Trail, Col);
-                                                                            false -> xaf_emit_list_default(Src, Nd, HdS, Args, Trail, Col)
+                                                                            false -> case (al_vec_get_or(Nd, 6, nil) =:= 't21-len') of
+                                                                                true -> Flat = xaf_t21_flat_len_node(Src, Nd, Col),
+                                                                                case (not (Flat =:= nil orelse Flat =:= [])) of
+                                                                                    true -> Flat;
+                                                                                    false -> xaf_emit_list_default(Src, Nd, HdS, Args, Trail, Col)
+                                                                                end;
+                                                                                false -> xaf_emit_list_default(Src, Nd, HdS, Args, Trail, Col)
+                                                                            end
                                                                         end
                                                                     end
                                                                 end

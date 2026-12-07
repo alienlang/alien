@@ -615,7 +615,15 @@ function xaGtypContAt2(val, fr, rem, state, dyn) {
   const mset = al_vec_ref(state, 4n);
   const pval = xaGtypPrimaryType(val, head(dyn));
   const btyp = xaGtypBindValType(vn, pval, bgid, mset, head(dyn), state);
-  const nenv = xaGtypEnvPutAlias(vn, btyp, rhs0, oenv, mset, cenv);
+  const nenv = xaVluEnvBindLen(
+    vn,
+    rhs0,
+    oenv,
+    mset,
+    state,
+    head(dyn),
+    xaGtypEnvPutAlias(vn, btyp, rhs0, oenv, mset, cenv)
+  );
   if ((btodo === null)) {
     return xaGtypEval(bprog, nenv, rem, state, dyn);
   } else {
@@ -638,7 +646,15 @@ function xaGtypContAt3(val, fr, rem, state, dyn) {
   const mset = al_vec_ref(state, 4n);
   const pval = xaGtypPrimaryType(val, head(dyn));
   const btyp = xaGtypBindValType(vn, pval, bgid, mset, head(dyn), state);
-  const nenv = xaGtypEnvPutAlias(vn, btyp, rhs0, cenv, mset, cenv);
+  const nenv = xaVluEnvBindLen(
+    vn,
+    rhs0,
+    cenv,
+    mset,
+    state,
+    head(dyn),
+    xaGtypEnvPutAlias(vn, btyp, rhs0, cenv, mset, cenv)
+  );
   if ((btodo === null)) {
     return xaGtypEval(bprog, nenv, rem, state, dyn);
   } else {
@@ -804,7 +820,16 @@ function xaGtypChkLetBnds(bnds, isstar, oenv, cenv, state, dyn) {
     const tb = xaGtypPrimaryType(head(er), head(tail(er)));
     const dyn1 = tail(er);
     const tbind = xaGtypBindValType(vn, tb, bgid, al_vec_ref(state, 4n), head(dyn1), state);
-    return xaGtypChkLetBnds(tail(bnds), isstar, oenv, xaGtypEnvPutAlias(vn, tbind, nth(1n, b), evalenv, al_vec_ref(state, 4n), cenv), state, dyn1);
+    const nenv = xaVluEnvBindLen(
+      vn,
+      nth(1n, b),
+      evalenv,
+      al_vec_ref(state, 4n),
+      state,
+      head(dyn1),
+      xaGtypEnvPutAlias(vn, tbind, nth(1n, b), evalenv, al_vec_ref(state, 4n), cenv)
+    );
+    return xaGtypChkLetBnds(tail(bnds), isstar, oenv, nenv, state, dyn1);
   }
 }
 
@@ -1379,7 +1404,7 @@ function xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, selfs, grtbl, wl
 function xaGtypInferOne(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, grtbl, wlim, w) {
   const env0 = xaGtypEnvBindParams(params, ptypes, cons(null, null));
   const state = xaGtypMakeState(fn, funs, ft2, st0, mset, grtbl, true, sktmap, wlim);
-  const er = xaGtypEval(xaTypLastExpr(body), env0, null, state, xaGtypInitDyn(st0, wlim, w));
+  const er = xaGtypEval(xaTypLastExpr(body), env0, null, state, xaVluWithFacts(xaGtypInitDyn(st0, wlim, w), ptypes, null));
   const w1 = ((wlim === null) ? w : tail(tail(er)));
   const inf0 = xaGtypResolveEval(head(er), head(tail(er)), null);
   const inf = ((pairp(inf0) &&
@@ -1676,7 +1701,7 @@ function xaGtypChkDefunsIdx(names, funs, ft2, st0, hasGen, gidx, midx, tpidx, ef
       const mset = (msets.get(fn) ?? null);
       const env0 = xaGtypEnvBindParams(params, ptypes, cons(null, null));
       const state = xaGtypMakeState(fn, funs, ft2, st0, mset, grtbl, null, sktmap, wlim);
-      const dyn0 = xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, null), state, xaGtypInitDyn(st0, wlim, w));
+      const dyn0 = xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, null), state, xaVluWithFacts(xaGtypInitDyn(st0, wlim, w), ptypes, ret));
       const dyn = xaGtypEffTpDrain(state, dyn0);
       return xaGtypChkDefunsIdx(tail(names), funs, ft2, st0, hasGen, gidx, midx, tpidx, efidx, fnidx, msets, grtbl, wlim, ((wlim === null) ? w : tail(dyn)));
     }

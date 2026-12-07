@@ -429,6 +429,7 @@ function xaeT15ValidateRecFields(fields, smap, tpset, effset, depth) {
     return true;
   } else {
     const ft = al_at(head(fields), 2n);
+    xaeT21ChkRecFieldNoLin(ft);
     xaeValidateTypeExpr(ft, smap, tpset, effset, true, null);
     xaeT15ChkRecDepth(ft, smap, tpset, al_wrap((depth + 1n)));
     return xaeT15ValidateRecFields(tail(fields), smap, tpset, effset, depth);
@@ -587,6 +588,8 @@ function xaeT15PtToSexp(pt) {
     return [sym("i32-vec"), xaeParseUintLoop(pt, 6n, al_len(pt), 0n)];
   } else if (al_truthy(xaeStrPfxP(pt, "u8vn:"))) {
     return [sym("u8-vec"), xaeParseUintLoop(pt, 5n, al_len(pt), 0n)];
+  } else if (al_truthy(xaeT12LenvarPtP(pt))) {
+    return xaeT21LenvarToSexp(pt);
   } else if (al_truthy(xaeStrPfxP(pt, "opt:"))) {
     const inn = xaeOptInnerPt(pt);
     return [sym("?"), xaeT15PtToSexp(inn)];

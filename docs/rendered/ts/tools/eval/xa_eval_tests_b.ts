@@ -74,6 +74,8 @@ export function xaeRunSuiteByName(nm: unknown): unknown {
     return xaeTestT18c();
   } else if (al_equal(nm, "t18b")) {
     return xaeTestT18b();
+  } else if (al_equal(nm, "t21c")) {
+    return xaeTestT21c();
   } else if (al_equal(nm, "parity")) {
     return xaeTestParity();
   } else {
@@ -3017,6 +3019,7 @@ export function xaeRunSelfTest(): bigint {
     "t18",
     "t18c",
     "t18b",
+    "t21c",
     "parity"
   ], null, null);
 }

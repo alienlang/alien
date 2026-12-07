@@ -1098,7 +1098,13 @@ func xaGtypFreshUvsCont(val any, tmap any, uvmap any, kstk any, gid any) any {
 				)
 			}
 		} else if alEqual(kind, 10) {
-			return xaGtypFreshUvsCont(xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)), tmap, uvmap, rem, gid)
+			return xaGtypFreshUvsCont(
+				func() any { if (nth(2, fr) == nil) { return func() any { if alEqual(nth(1, fr), "vec") { return []any{"g", "vec", []any{val}} }; return nth(1, fr) }() }; return xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)) }(),
+				tmap,
+				uvmap,
+				rem,
+				gid,
+			)
 		} else {
 			return xaGtypFreshUvsCont(xaGtypMkOpt(val), tmap, uvmap, rem, gid)
 		}
@@ -1271,7 +1277,7 @@ func xaGtypInstPolyCont(val any, min_gid any, uvmap any, kstk any, gid any) any 
 			}
 		} else if alEqual(kind, 10) {
 			return xaGtypInstPolyCont(
-				xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)),
+				func() any { if (nth(2, fr) == nil) { return func() any { if alEqual(nth(1, fr), "vec") { return []any{"g", "vec", []any{val}} }; return nth(1, fr) }() }; return xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)) }(),
 				min_gid,
 				uvmap,
 				rem,
@@ -1341,12 +1347,13 @@ func xaGtypInstPolyEval(tp any, min_gid any, uvmap any, kstk any, gid any) any {
 	} else if (pairp(tp) && alEqual(alHead(tp), "u")) {
 		return xaGtypInstPolyEval(nth(1, tp), min_gid, uvmap, alCons([]any{3, nth(2, tp)}, kstk), gid)
 	} else if alTruthy(xaGtypVnP(tp)) {
+		lr := xaVluInstPolyLen(nth(3, tp), min_gid, uvmap, gid)
 		return xaGtypInstPolyEval(
 			nth(2, tp),
 			min_gid,
-			uvmap,
-			alCons([]any{10, nth(1, tp), nth(3, tp), xaNthSafe(4, tp)}, kstk),
-			gid,
+			nth(1, lr),
+			alCons([]any{10, nth(1, tp), nth(0, lr), xaNthSafe(4, tp)}, kstk),
+			nth(2, lr),
 		)
 	} else {
 		return xaGtypInstPolyCont(tp, min_gid, uvmap, kstk, gid)
@@ -1378,6 +1385,12 @@ func xaGtypHasUvGeP(stk any, min_gid any, subst any) any {
 			return xaGtypHasUvGeP(alCons(nth(2, t0), xaRevPrepend(nth(1, t0), rem)), min_gid, subst)
 		} else if (pairp(t0) && alEqual(alHead(t0), "u")) {
 			return xaGtypHasUvGeP(alCons(nth(1, t0), alCons(nth(2, t0), rem)), min_gid, subst)
+		} else if alTruthy(xaGtypVnP(t0)) {
+			if alTruthy(xaVluLenHasUvGeP(nth(3, t0), min_gid, subst)) {
+				return true
+			} else {
+				return xaGtypHasUvGeP(alCons(nth(2, t0), rem), min_gid, subst)
+			}
 		} else {
 			return xaGtypHasUvGeP(rem, min_gid, subst)
 		}
@@ -3696,7 +3709,10 @@ func xaGtypFnRefType(nm any, state any, dyn any) any {
 		fr := xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, alHead(fr0), alTail(fr0))
 		tmap1 := alHead(fr)
 		gid1 := alTail(fr)
-		subst1 := alHead(xaGtypEffTpNoteRef(nm, xaGtypTmapNames(tmap1), tmap1, state, dyn))
+		subst1 := xaVluNoteTmapNames(
+			tmap1,
+			alHead(xaGtypEffTpNoteRef(nm, xaGtypTmapNames(tmap1), tmap1, state, dyn)),
+		)
 		iptypes0 := xaGtypRawList(rawps, tmap1, st0, nil)
 		iptypes := func() any { if (fneff == nil) { return iptypes0 }; return xaGtypInstEffPtypes(iptypes0, fneff, nil) }()
 		feff1 := func() any { if (fneff == nil) { return feff }; return xaGtypEffSubstOne(feff, fneff, nil, alSym("erase"), nil) }()
@@ -3845,7 +3861,7 @@ func xaGtypCallFnType(callee any, ftype any, arg_vals any, args_orig any, env an
 			feff2 := func() any { if (emap == nil) { return feff }; return xaGtypEffSubstOne(feff, evs, emap, alSym("subst"), nil) }()
 			_efok := xaGtypChkCallEffAllowed(callee, feff2, state)
 			fret2 := func() any { if (emap == nil) { return fret }; return xaGtypRwEffEval(fret, evs, emap, alSym("substt"), nil) }()
-			return alCons(xaGtypResolveEval(fret2, alHead(dyn2), nil), dyn2)
+			return alCons(xaVluWidenCallRet(xaGtypResolveEval(fret2, alHead(dyn2), nil), alCons(fret2, fps1)), dyn2)
 		}
 	} else if (pairp(ft) && alEqual(alHead(ft), "uv")) {
 		_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
@@ -3901,7 +3917,9 @@ func xaGtypCountUv(uid any, stk any, subst any, cnt any) any {
 		} else if (pairp(t0) && alEqual(alHead(t0), "fn")) {
 			return xaGtypCountUv(uid, alCons(nth(2, t0), xaRevPrepend(nth(1, t0), rem)), subst, cnt)
 		} else if alTruthy(xaGtypVnP(t0)) {
-			return xaGtypCountUv(uid, alCons(nth(2, t0), rem), subst, cnt)
+			return xaGtypCountUv(uid, alCons(nth(2, t0), alCons(nth(3, t0), rem)), subst, cnt)
+		} else if alTruthy(xaVlinP(t0)) {
+			return xaGtypCountUv(uid, xaVluPushVars(nth(2, t0), rem), subst, cnt)
 		} else {
 			return xaGtypCountUv(uid, rem, subst, cnt)
 		}

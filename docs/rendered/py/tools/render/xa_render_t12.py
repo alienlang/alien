@@ -9,7 +9,6 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
-def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
@@ -162,21 +161,29 @@ def xar_t12_len_var_p(x, stbl, tpset) -> bool:
         else None
     )
 
-# Symbolic length of `(vec T N)` / `(pvec T N)`, or "" when the annotation declares no length
-# variable (a literal length keeps the existing integer path).
+# Symbolic or compound linear length of `(vec T L)` / `(pvec T L)`, or "" when none.
 def xar_t12_vec_tail_len_sym(args, stbl, tpset) -> str:
-    if (pairp(args) and
-        pairp(tail(args)) and
-        (tail(tail(args)) is None) and
-        al_truthy(xar_t12_len_var_p(head(tail(args)), stbl, tpset))):
-        return str(head(tail(args)))
+    if (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None)):
+        slot = head(tail(args))
+        if al_truthy(xar_t12_len_var_p(slot, stbl, tpset)):
+            return str(slot)
+        elif al_truthy(xar_t21_compound_len_p(slot, stbl, tpset)):
+            return xar_t21_len_raw_str(slot)
+        else:
+            return ""
     else:
         return ""
 
-# Symbolic length of a packed `(f64-vec N)`-style annotation, or "" when it declares none.
+# Symbolic or compound linear length of a packed `(f64-vec L)`-style annotation, or "" when none.
 def xar_t12_prim_vec_len_sym(args, stbl, tpset) -> str:
-    if (pairp(args) and (tail(args) is None) and al_truthy(xar_t12_len_var_p(head(args), stbl, tpset))):
-        return str(head(args))
+    if (pairp(args) and (tail(args) is None)):
+        slot = head(args)
+        if al_truthy(xar_t12_len_var_p(slot, stbl, tpset)):
+            return str(slot)
+        elif al_truthy(xar_t21_compound_len_p(slot, stbl, tpset)):
+            return xar_t21_len_raw_str(slot)
+        else:
+            return ""
     else:
         return ""
 
@@ -184,13 +191,9 @@ def xar_t12_prim_vec_len_sym(args, stbl, tpset) -> str:
 def xar_t12_len_cmt_s(s: str) -> str:
     return (" /* len=" + s + " */")
 
-# Comment spelling of a symbolic vector length: the reader lowercases symbols, so a length variable
-# is shown in the same identifier casing a target gives its type parameters (`N`, not `n`).
+# Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
 def xar_t12_len_ident(s: str, kw) -> str:
-    if al_num_eq(al_len(s), 0):
-        return s
-    else:
-        return xar_pascal_ident(s, kw)
+    return xar_t21_len_ident(s, kw)
 
 # Python, JavaScript, TypeScript and Rust spelling of a vector whose length is a header length
 # variable: erasable everywhere, so only the provenance tag each target can carry survives.
@@ -224,7 +227,7 @@ def xar_t12_sig_forms(form):
             return [params]
 
 # Split a form into its length slot (nil when it is not a length-indexed vector) and the subforms
-# still to walk, so `(f64-vec N)` never files `N` as an ordinary type use.
+# still to walk, so `(f64-vec N)` and `(f64-vec (+ M N))` never file length variables as ordinary type uses.
 # local
 def xar_t12_split_len_slot(f):
     _isb, hn = xar_strip_bang(string_downcase(str(head(f))))
@@ -232,13 +235,13 @@ def xar_t12_split_len_slot(f):
     if (al_truthy(xar_prim_vec_head_p(hn)) and
         pairp(args) and
         (tail(args) is None) and
-        symbolp(head(args))):
+        (symbolp(head(args)) or al_truthy(xar_t21_len_shape_p(head(args))))):
         return (head(args), None)
     elif ((al_equal(hn, "vec") or al_equal(hn, "pvec")) and
         pairp(args) and
         pairp(tail(args)) and
         (tail(tail(args)) is None) and
-        symbolp(head(tail(args)))):
+        (symbolp(head(tail(args))) or al_truthy(xar_t21_len_shape_p(head(tail(args)))))):
         return (head(tail(args)), [head(args)])
     else:
         return (None, f)
@@ -262,7 +265,7 @@ def xar_t12_scan_loop(stk, lens, others):
             return xar_t12_scan_loop((xar_push_list_rev(f, rem) if pairp(f) else rem), lens, others)
         else:
             lslot, subs = xar_t12_split_len_slot(f)
-            return xar_t12_scan_loop(xar_push_list_rev(subs, rem), (lens if (lslot is None) else map_put(lens, string_downcase(str(lslot)), True)), others)
+            return xar_t12_scan_loop(xar_push_list_rev(subs, rem), (lens if (lslot is None) else (map_put(lens, string_downcase(str(lslot)), True) if symbolp(lslot) else xar_t21_collect_len_vars(lslot, lens))), others)
 
 # Keep the header parameters that occur only in length slots, in declaration order.
 # local

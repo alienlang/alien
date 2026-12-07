@@ -301,7 +301,8 @@ pub fn xa_gtyp_erase_uvset_eval(t0: Val, uvset: Val, kstk: Val) -> Val {
     } else if (head(t0) == "u") {
         xa_gtyp_erase_uvset_eval(nth(1, t0), uvset, cons(vec![3, nth(2, t0)], kstk))
     } else if (head(t0) == "vn") {
-        xa_gtyp_erase_uvset_eval(nth(2, t0), uvset, cons(vec![10, nth(1, t0), nth(3, t0), xa_nth_safe(4, t0)], kstk))
+        let len0 = (if al_truthy(&(xa_vlu_len_has_uv_in_p(nth(3, t0), uvset))) { None } else { nth(3, t0) });
+        xa_gtyp_erase_uvset_eval(nth(2, t0), uvset, cons(vec![10, nth(1, t0), len0, xa_nth_safe(4, t0)], kstk))
     } else {
         xa_gtyp_erase_uvset_cont(t0, uvset, kstk)
     }
@@ -360,7 +361,11 @@ pub fn xa_gtyp_erase_uvset_cont(val: Val, uvset: Val, kstk: Val) -> Val {
                 xa_gtyp_erase_uvset_eval(head(rest), uvset, cons(vec![9, ndone, tail(rest), inf], rem))
             }
         } else if (kind == 10) {
-            xa_gtyp_erase_uvset_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), uvset, rem)
+            xa_gtyp_erase_uvset_cont(if (nth(2, fr)).is_none() {
+                (if (nth(1, fr) == "vec") { vec!["g", "vec", vec![val]] } else { nth(1, fr) })
+            } else {
+                xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr))
+            }, uvset, rem)
         } else {
             xa_gtyp_erase_uvset_cont(xa_gtyp_mk_opt(val), uvset, rem)
         }
@@ -1192,7 +1197,7 @@ fn xa_gtyp_apcv_gen(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val
 /// concrete fn-type return.
 // local
 fn xa_gtyp_apcv_gen_check(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val, argc: Val, rawps: Val, rawret: Val, fhit: Val, fneff: Val, tmap1: Val, iptypes0: Val, iptypes: Val, la: Val, grhit: Val, curfn: Val, ft2: Val, st0: Val, isinf: Val, grtbl: Val) -> Val {
-    let dyn2a = xa_gtyp_chk_arg_pairs(hn, head(la), iptypes, state, tail(la));
+    let dyn2a = xa_vlu_chk_arg_pairs_tmap(hn, head(la), iptypes, tmap1, state, tail(la));
     let _pe = xa_gtyp_strict_pid_chk_erasure(hn, head(la), iptypes, state, dyn2a);
     let _sl = xa_gtyp_chk_strict_lam_args(args_orig, iptypes, state, dyn2a);
     let dyn2b = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, iptypes, env, state, dyn2a);
@@ -1300,7 +1305,14 @@ fn xa_gtyp_apcv_bi(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val,
         )
     } else if ((hn_2 == "vec-make") && (argc == 2)) {
         let _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn_);
-        xa_gtyp_eval_vec_make(args_orig, arg_vals, state, dyn_)
+        xa_gtyp_eval_vec_make(args_orig, arg_vals, env, state, dyn_)
+    } else if al_truthy(&(xa_vlu_bi_p(hn_2, argc))) {
+        let _sl = if (hn_2 == "vec-push") {
+            true
+        } else {
+            xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn_)
+        };
+        xa_vlu_eval_bi(hn_2, argc, args_orig, arg_vals, env, state, dyn_)
     } else if al_truthy(&(xa_gtyp_packed_bi_p(hn_2, argc))) {
         let _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn_);
         let pres = xa_gtyp_eval_packed_vecn(hn_2, argc, args_orig, arg_vals, env, state, dyn_);

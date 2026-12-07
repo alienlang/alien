@@ -1854,70 +1854,73 @@ xan_vc_eval_app_b(Hd, Args, Alen, Expr, Env, St, Genv, ExpK) ->
                                         (Hd =:= len) orelse
                                         (Hd =:= length)) of
                                         true -> xan_let_ok((ar(xan_vc_eval_args(Args, Env, St, Genv)))(), xan_vc_eval_vec_op(Hd, ar, nil));
-                                        false -> case ((Hd =:= 'vec-ref') orelse
-                                            (Hd =:= at) orelse
-                                            (Hd =:= 'vec-make') orelse
-                                            (Hd =:= 'vec-set') orelse
-                                            (Hd =:= car) orelse
-                                            (Hd =:= cdr) orelse
-                                            (Hd =:= nth) orelse
-                                            (Hd =:= 'pvec-empty') orelse
-                                            (Hd =:= 'pvec-len') orelse
-                                            (Hd =:= 'pvec-ref') orelse
-                                            (Hd =:= 'pvec-set') orelse
-                                            (Hd =:= 'pvec-push') orelse
-                                            (Hd =:= 'make-map') orelse
-                                            (Hd =:= map) orelse
-                                            (Hd =:= has) orelse
-                                            (Hd =:= 'map-has') orelse
-                                            (Hd =:= get) orelse
-                                            (Hd =:= 'map-get') orelse
-                                            (Hd =:= put) orelse
-                                            (Hd =:= 'map-put') orelse
-                                            (Hd =:= del) orelse
-                                            (Hd =:= 'map-del')) of
-                                            true -> xan_t18_eval_op(Hd, Args, Alen, Env, St, Genv, ExpK);
-                                            false -> case (((Hd =:= has) orelse (Hd =:= 'map-has')) andalso (Alen =:= 2)) of
-                                                true -> xan_let_ok((ar(xan_vc_eval_args(Args, Env, St, Genv)))(), xan_vc_map_membership(ar, nil));
-                                                false -> case ((Hd =:= 'map-get-or') orelse
-                                                    (Hd =:= 'get-or') orelse
-                                                    (Hd =:= 'vec-get-or') orelse
-                                                    (Hd =:= 'pvec-get-or')) of
-                                                    true -> xan_let_ok(
-                                                        (ar(xan_vc_eval_args_typed(Args, [nil, nil, ExpK], Env, St, Genv)))(),
-                                                        xan_t18_eval_get_or_ref(Hd, ar, Genv, nil)
-                                                    );
-                                                    false -> case (Hd =:= 'list-head-or') of
+                                        false -> case al_truthy(xan_t21c_vecx_op_p(Hd)) of
+                                            true -> xan_t21c_eval_vecx(Hd, Args, Alen, Env, St, Genv, ExpK);
+                                            false -> case ((Hd =:= 'vec-ref') orelse
+                                                (Hd =:= at) orelse
+                                                (Hd =:= 'vec-make') orelse
+                                                (Hd =:= 'vec-set') orelse
+                                                (Hd =:= car) orelse
+                                                (Hd =:= cdr) orelse
+                                                (Hd =:= nth) orelse
+                                                (Hd =:= 'pvec-empty') orelse
+                                                (Hd =:= 'pvec-len') orelse
+                                                (Hd =:= 'pvec-ref') orelse
+                                                (Hd =:= 'pvec-set') orelse
+                                                (Hd =:= 'pvec-push') orelse
+                                                (Hd =:= 'make-map') orelse
+                                                (Hd =:= map) orelse
+                                                (Hd =:= has) orelse
+                                                (Hd =:= 'map-has') orelse
+                                                (Hd =:= get) orelse
+                                                (Hd =:= 'map-get') orelse
+                                                (Hd =:= put) orelse
+                                                (Hd =:= 'map-put') orelse
+                                                (Hd =:= del) orelse
+                                                (Hd =:= 'map-del')) of
+                                                true -> xan_t18_eval_op(Hd, Args, Alen, Env, St, Genv, ExpK);
+                                                false -> case (((Hd =:= has) orelse (Hd =:= 'map-has')) andalso (Alen =:= 2)) of
+                                                    true -> xan_let_ok((ar(xan_vc_eval_args(Args, Env, St, Genv)))(), xan_vc_map_membership(ar, nil));
+                                                    false -> case ((Hd =:= 'map-get-or') orelse
+                                                        (Hd =:= 'get-or') orelse
+                                                        (Hd =:= 'vec-get-or') orelse
+                                                        (Hd =:= 'pvec-get-or')) of
                                                         true -> xan_let_ok(
-                                                            (ar(xan_vc_eval_args_typed(Args, ['empty-list', ExpK], Env, St, Genv)))(),
+                                                            (ar(xan_vc_eval_args_typed(Args, [nil, nil, ExpK], Env, St, Genv)))(),
                                                             xan_t18_eval_get_or_ref(Hd, ar, Genv, nil)
                                                         );
-                                                        false -> case (Hd =:= 'try-parse-lisp') of
-                                                            true -> xan_let_ok((ar(xan_vc_eval_args(Args, Env, St, Genv)))(), xan_vc_eval_safe_stdlib(Hd, ar, nil));
-                                                            false -> case maps:is_key(Hd, xan_ge_vmap(Genv)) of
-                                                                true -> Eks = xan_vc_expected_adt_arg_ks(Hd, Genv, ExpK),
-                                                                xan_let_ok(
-                                                                    (ar(xan_vc_eval_args_typed(Args, Eks, Env, St, Genv)))(),
-                                                                    xan_vc_eval_adt_ctor(Hd, ar, Genv, ExpK, nil)
-                                                                );
-                                                                false -> case maps:is_key(Hd, xan_ge_sopmap(Genv)) of
-                                                                    true -> Sinfo = maps:get(Hd, xan_ge_sopmap(Genv), nil),
-                                                                    Eks_1 = xan_vc_expected_struct_arg_ks(Sinfo, Genv, ExpK),
+                                                        false -> case (Hd =:= 'list-head-or') of
+                                                            true -> xan_let_ok(
+                                                                (ar(xan_vc_eval_args_typed(Args, ['empty-list', ExpK], Env, St, Genv)))(),
+                                                                xan_t18_eval_get_or_ref(Hd, ar, Genv, nil)
+                                                            );
+                                                            false -> case (Hd =:= 'try-parse-lisp') of
+                                                                true -> xan_let_ok((ar(xan_vc_eval_args(Args, Env, St, Genv)))(), xan_vc_eval_safe_stdlib(Hd, ar, nil));
+                                                                false -> case maps:is_key(Hd, xan_ge_vmap(Genv)) of
+                                                                    true -> Eks = xan_vc_expected_adt_arg_ks(Hd, Genv, ExpK),
                                                                     xan_let_ok(
-                                                                        (ar(xan_vc_eval_args_typed(Args, Eks_1, Env, St, Genv)))(),
-                                                                        xan_vc_eval_struct_op(Sinfo, ar, Genv, ExpK, nil)
+                                                                        (ar(xan_vc_eval_args_typed(Args, Eks, Env, St, Genv)))(),
+                                                                        xan_vc_eval_adt_ctor(Hd, ar, Genv, ExpK, nil)
                                                                     );
-                                                                    false -> case maps:is_key(Hd, xan_ge_tsigs(Genv)) of
-                                                                        true -> Sig = maps:get(Hd, xan_ge_tsigs(Genv), nil),
-                                                                        Pkinds = case al_null(al_at(Sig, 8)) of
-                                                                            true -> al_at(Sig, 1);
-                                                                            false -> nil
-                                                                        end,
+                                                                    false -> case maps:is_key(Hd, xan_ge_sopmap(Genv)) of
+                                                                        true -> Sinfo = maps:get(Hd, xan_ge_sopmap(Genv), nil),
+                                                                        Eks_1 = xan_vc_expected_struct_arg_ks(Sinfo, Genv, ExpK),
                                                                         xan_let_ok(
-                                                                            (ar(xan_vc_eval_args_typed(Args, Pkinds, Env, St, Genv)))(),
-                                                                            xan_vc_eval_fn_call(Hd, ar, Genv, ExpK, nil)
+                                                                            (ar(xan_vc_eval_args_typed(Args, Eks_1, Env, St, Genv)))(),
+                                                                            xan_vc_eval_struct_op(Sinfo, ar, Genv, ExpK, nil)
                                                                         );
-                                                                        false -> al_cons(nil, ("Unsupported or unmodeled op in verified contract/body: (" ++ al_str(Hd) ++ " ...)"))
+                                                                        false -> case maps:is_key(Hd, xan_ge_tsigs(Genv)) of
+                                                                            true -> Sig = maps:get(Hd, xan_ge_tsigs(Genv), nil),
+                                                                            Pkinds = case al_null(al_at(Sig, 8)) of
+                                                                                true -> al_at(Sig, 1);
+                                                                                false -> nil
+                                                                            end,
+                                                                            xan_let_ok(
+                                                                                (ar(xan_vc_eval_args_typed(Args, Pkinds, Env, St, Genv)))(),
+                                                                                xan_vc_eval_fn_call(Hd, ar, Genv, ExpK, nil)
+                                                                            );
+                                                                            false -> al_cons(nil, ("Unsupported or unmodeled op in verified contract/body: (" ++ al_str(Hd) ++ " ...)"))
+                                                                        end
                                                                     end
                                                                 end
                                                             end

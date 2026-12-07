@@ -373,6 +373,7 @@ fn xae_t15_validate_rec_fields(fields: Val, smap: Val, tpset: Val, effset: Val, 
         true
     } else {
         let ft = al_at(head(fields), 2);
+        xae_t21_chk_rec_field_no_lin(ft);
         xae_validate_type_expr(ft, smap, tpset, effset, true, None);
         xae_t15_chk_rec_depth(ft, smap, tpset, al_wrap((depth + 1)));
         xae_t15_validate_rec_fields(tail(fields), smap, tpset, effset, depth)
@@ -526,6 +527,8 @@ fn xae_t15_pt_to_sexp(pt: Val) -> Val {
         vec![sym("i32-vec"), xae_parse_uint_loop(pt, 6, pt.len(), 0)]
     } else if al_truthy(&(xae_str_pfx_p(pt, "u8vn:"))) {
         vec![sym("u8-vec"), xae_parse_uint_loop(pt, 5, pt.len(), 0)]
+    } else if al_truthy(&(xae_t12_lenvar_pt_p(pt))) {
+        xae_t21_lenvar_to_sexp(pt)
     } else if al_truthy(&(xae_str_pfx_p(pt, "opt:"))) {
         let inn = xae_opt_inner_pt(pt);
         vec![sym("?"), xae_t15_pt_to_sexp(inn)]

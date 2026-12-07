@@ -3620,6 +3620,7 @@ func xalEmitPreludeParts() []struct{ Head string; Tail string } {
 		alCons("", alCat(xalEmitPreludeBytes(), xalEmitPreludeIndexedContainers())),
 		alCons("Text", xalEmitPreludePrinting()),
 		alCons("", xalEmitPreludeT18()),
+		alCons("", xalEmitPreludeT21c()),
 	}
 }
 
@@ -3678,6 +3679,7 @@ func xalEmitPreludeExports() any {
 			"aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym ",
 			xalEmitPreludeBytesExports(),
 			xalEmitPreludeT18Exports(),
+			xalEmitPreludeT21cExports(),
 		},
 	)
 }

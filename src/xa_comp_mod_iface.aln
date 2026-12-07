@@ -586,34 +586,44 @@
     ((pairp (car ps)) t)
     (t (xa-xif-params-typed-p (cdr ps)))))
 
-;; True for the head of a Wave-T9B length-indexed typed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
-;; its `!`-unique spelling. The plain `(vec T N)` form is headed by `vec`, which every caller already treats as
-;; a parameterized container.
+;; True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
+;; its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 (def xa-xif-lenvec-head-p (hs)
   (or (equal hs "f64-vec") (equal hs "i64-vec") (equal hs "f32-vec") (equal hs "i32-vec") (equal hs "u8-vec")
-      (equal hs "!f64-vec") (equal hs "!i64-vec") (equal hs "!f32-vec") (equal hs "!i32-vec")
-      (equal hs "!u8-vec")))
+      (equal hs "!f64-vec") (equal hs "!i64-vec") (equal hs "!f32-vec") (equal hs "!i32-vec") (equal hs "!u8-vec")
+      (equal hs "&f64-vec") (equal hs "&i64-vec") (equal hs "&f32-vec") (equal hs "&i32-vec") (equal hs "&u8-vec")))
 
-;; True for a fixed length index inside a type application: a non-negative integer literal, never a refinement
-;; predicate, so `-> (f64-vec 16)` and `-> (vec i64 4)` survive an XIF1 round trip with their length intact.
+;; True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
+;; so `-> (f64-vec 16)` and `-> (f64-vec (+ N 1))` survive an XIF1 round trip with their length intact.
 (def xa-xif-len-index-p (x)
-  (and (numberp x) (null (f64p x)) (>= x 0)))
+  (or (and (numberp x) (null (f64p x)) (>= x 0))
+      (and (pairp x) (xa-proper-list-p x) (symbolp (car x)) (not (null (car x)))
+           (let ((op (str (car x))))
+             (and (or (equal op "+") (equal op "-") (equal op "*"))
+                  (pairp (cdr x)) (pairp (cdr (cdr x))))))))
+
+;; True when a 2-element return annotation is a packed length-indexed vector `(f64-vec len)` rather than a refinement.
+(def xa-xif-lenvec-ret-p (rawret)
+  (and (pairp rawret) (xa-proper-list-p rawret) (pairp (cdr rawret)) (null (cdr (cdr rawret)))
+       (symbolp (car rawret)) (not (null (car rawret)))
+       (xa-xif-lenvec-head-p (string-downcase (str (car rawret))))
+       (or (not (pairp (nth 1 rawret))) (xa-xif-len-index-p (nth 1 rawret)))))
 
 ;; Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
 ;; `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
 ;; round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
 ;; a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
 ;; (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
-;; predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` .. `(u8-vec 16)` is a
-;; type as well: its argument is a fixed-length integer literal, so it is never read as a refinement, while a
-;; genuine refinement on such a return (`((f64-vec 16) (pred result))`) still strips to `(f64-vec 16)`.
+;; predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` or `(f64-vec (+ N 1))` is a
+;; type as well: its argument is a length index, so it is never read as a refinement, while a genuine refinement on
+;; such a return (`((f64-vec (+ N 1)) (pred result))`) still strips to `(f64-vec (+ N 1))`.
 (def xa-xif-strip-ret-ref (rawret fntpset)
   (if (and (pairp rawret)
            (xa-proper-list-p rawret)
            (pairp (cdr rawret))
            (null (cdr (cdr rawret)))
            (pairp (nth 1 rawret))
-           (null (xa-xif-len-index-p (nth 1 rawret))))
+           (null (xa-xif-lenvec-ret-p rawret)))
     (let* ((t0 (car rawret))
            (p0 (nth 1 rawret))
            (res-is-tp (and (not (null fntpset)) (not (null (xa-sb-has-p "result" fntpset)))))
@@ -744,14 +754,134 @@
   (let ((e (xa-xif-last-form body)))
     (if (null e) 1 (xa-xif-body-mv-count-stk (list e)))))
 
-;; Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
-;; without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
-;; A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
-;; has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
-;; A Wave-T9C constrained header `(f (a Ord) !e)` is published with its constraints stripped (`(f a !e)`): the
-;; stub carries the parameter and return types a caller needs, while the trait obligations are checked where the
-;; generic is defined, and the interface stays the plain symbol-tail header the linker validates.
-(def xa-xif-sig-line (f stypes isgen)
+;; Canonicalizes one compound linear length AST via `xa-vlin-parse` and `xa-vlin-fmt-user` into grammar-valid user AST.
+(def xa-xif-canon-vlin-slot (expr)
+  (let* ((slot (xa-vlin-parse expr))
+         (txt (xa-vlin-fmt-user slot))
+         (fs (xa-std-parse-lisp txt)))
+    (if (pairp fs) (car fs) expr)))
+
+;; Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual.
+(def xa-xif-canon-vlin-list (xs acc)
+  (if (null (pairp xs))
+    (reverse acc)
+    (xa-xif-canon-vlin-list (cdr xs) (cons (xa-xif-canon-vlin-raw1 (car xs)) acc))))
+
+;; Canonicalizes compound linear lengths in structural record items, rejecting direct compound field lengths with C9.
+(def xa-xif-canon-vlin-rec (items acc)
+  (cond
+    ((null (pairp items)) (reverse acc))
+    ((and (symbolp (car items)) (not (null (car items))) (equal (string-downcase (str (car items))) "&open"))
+     (xa-append-fast (reverse acc) items))
+    (t
+     (let ((it (car items)))
+       (cond
+         ((null (and (pairp it) (xa-proper-list-p it) (pairp (cdr it))))
+          (xa-xif-canon-vlin-rec (cdr items) (cons it acc)))
+         ((pairp (cdr (cdr it)))
+          (let* ((fty (nth 2 it))
+                 (bad (xa-xao-t21-direct-vlin-len fty)))
+            (if (not (null bad))
+              (error (cat "Type error: record field length " (cat (xa-std-format-sexp bad) " must be a length variable or a literal")))
+              (xa-xif-canon-vlin-rec (cdr items) (cons (list (nth 0 it) (nth 1 it) (xa-xif-canon-vlin-raw1 fty)) acc)))))
+         (t
+          (let* ((fty (nth 1 it))
+                 (bad (xa-xao-t21-direct-vlin-len fty)))
+            (if (not (null bad))
+              (error (cat "Type error: record field length " (cat (xa-std-format-sexp bad) " must be a length variable or a literal")))
+              (xa-xif-canon-vlin-rec (cdr items) (cons (list (nth 0 it) (xa-xif-canon-vlin-raw1 fty)) acc))))))))))
+
+;; Canonicalizes compound linear lengths inside associated-type RHS items of a `(dyn (Trait ...))` spec.
+(def xa-xif-canon-vlin-dyn (items acc)
+  (cond
+    ((null (pairp items)) (reverse acc))
+    ((and (pairp (car items)) (xa-proper-list-p (car items)) (equal (xa-list-len (car items)) 3)
+          (symbolp (car (car items))) (equal (str (car (car items))) "="))
+     (xa-xif-canon-vlin-dyn (cdr items)
+       (cons (list (nth 0 (car items)) (nth 1 (car items)) (xa-xif-canon-vlin-raw1 (nth 2 (car items)))) acc)))
+    (t (xa-xif-canon-vlin-dyn (cdr items) (cons (car items) acc)))))
+
+;; Canonicalizes compound linear lengths inside a raw type expression into user-facing grammar-valid AST.
+(def xa-xif-canon-vlin-raw (ty)
+  (if (null (and (pairp ty) (xa-proper-list-p ty) (symbolp (car ty)) (not (null (car ty)))))
+    ty
+    (let ((hs (string-downcase (str (car ty)))))
+      (cond
+        ((equal hs "quote") ty)
+        ((and (xa-xao-t21-vec-head-p hs) (equal (xa-list-len ty) 3))
+         (let ((et (xa-xif-canon-vlin-raw1 (nth 1 ty)))
+               (l0 (nth 2 ty)))
+           (list (car ty) et (if (pairp l0) (xa-xif-canon-vlin-slot l0) l0))))
+        ((and (xa-xao-t21-lenvec-head-p hs) (equal (xa-list-len ty) 2))
+         (let ((l0 (nth 1 ty)))
+           (list (car ty) (if (pairp l0) (xa-xif-canon-vlin-slot l0) l0))))
+        ((xa-xao-t21-rec-head-p hs)
+         (cons (car ty) (xa-xif-canon-vlin-rec (cdr ty) nil)))
+        ((and (equal hs "fn") (pairp (cdr ty)) (pairp (cdr (cdr ty))))
+         (let ((ps (if (xa-proper-list-p (nth 1 ty)) (xa-xif-canon-vlin-list (nth 1 ty) nil) (nth 1 ty)))
+               (rt (xa-xif-canon-vlin-raw1 (nth 2 ty))))
+           (cons (car ty) (cons ps (cons rt (cdr (cdr (cdr ty))))))))
+        ((and (equal hs "dyn") (pairp (cdr ty)) (pairp (nth 1 ty)))
+         (list (car ty) (cons (car (nth 1 ty)) (xa-xif-canon-vlin-dyn (cdr (nth 1 ty)) nil))))
+        (t (cons (car ty) (xa-xif-canon-vlin-list (cdr ty) nil)))))))
+
+;; Mutual-recursion indirection for `xa-xif-canon-vlin-raw` to preserve Stage-0 zero direct non-tail recursion.
+(def xa-xif-canon-vlin-raw1 (ty)
+  (xa-xif-canon-vlin-raw ty))
+
+;; Canonicalizes compound linear lengths in the type annotations of a stub parameter list.
+(def xa-xif-canon-vlin-params (ps acc)
+  (cond
+    ((null (pairp ps)) (reverse acc))
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (not (stringp (nth 1 (car ps)))))
+     (xa-xif-canon-vlin-params (cdr ps)
+       (cons (cons (car (car ps)) (cons (xa-xif-canon-vlin-raw (nth 1 (car ps))) (cdr (cdr (car ps))))) acc)))
+    (t (xa-xif-canon-vlin-params (cdr ps) (cons (car ps) acc)))))
+
+;; Canonicalizes raw variant field types `(vname ft1 ...)` of a `__xa_data_meta` `rawvars` list.
+(def xa-xif-canon-vlin-rawvars (rvs acc)
+  (if (null (pairp rvs))
+    (reverse acc)
+    (let ((v (car rvs)))
+      (xa-xif-canon-vlin-rawvars (cdr rvs)
+        (cons (if (and (pairp v) (pairp (cdr v))) (cons (car v) (xa-xif-canon-vlin-list (cdr v) nil)) v) acc)))))
+
+;; Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, and `__xa_data_meta` records.
+(def xa-xif-canon-vlin-metas (ms acc)
+  (if (null (pairp ms))
+    (reverse acc)
+    (let* ((m (car ms))
+           (mh (if (and (pairp m) (symbolp (car m))) (string-downcase (str (car m))) ""))
+           (ml (if (pairp m) (xa-list-len m) 0))
+           (nm (cond
+                 ((and (equal mh "__xa_type_meta") (>= ml 5))
+                  (let ((b1 (xa-xif-canon-vlin-raw (nth 4 m))))
+                    (if (equal ml 6)
+                      (let* ((mk (nth 5 m))
+                             (mk1 (if (and (pairp mk) (symbolp (car mk)) (equal (string-downcase (str (car mk))) "ctr") (pairp (cdr mk)))
+                                    (list (car mk) (xa-xif-canon-vlin-raw (nth 1 mk)))
+                                    mk)))
+                        (list (nth 0 m) (nth 1 m) (nth 2 m) (nth 3 m) b1 mk1))
+                      (list (nth 0 m) (nth 1 m) (nth 2 m) (nth 3 m) b1))))
+                 ((and (equal mh "__xa_struct_meta") (equal ml 7))
+                  (list (nth 0 m) (nth 1 m) (nth 2 m) (nth 3 m) (nth 4 m)
+                    (xa-xif-canon-vlin-list (nth 5 m) nil) (nth 6 m)))
+                 ((and (equal mh "__xa_data_meta") (equal ml 7))
+                  (list (nth 0 m) (nth 1 m) (nth 2 m) (nth 3 m) (nth 4 m) (nth 5 m)
+                    (xa-xif-canon-vlin-rawvars (nth 6 m) nil)))
+                 (t m))))
+      (xa-xif-canon-vlin-metas (cdr ms) (cons nm acc)))))
+
+;; Checks whether any published metadata record in `ms` carries a Pillar C compound length or `#L:` descriptor.
+(def xa-xif-metas-need-t21-p (ms)
+  (cond
+    ((null (pairp ms)) nil)
+    ((xa-xao-t21-meta-needs-p (car ms)) t)
+    (t (xa-xif-metas-need-t21-p (cdr ms)))))
+
+;; Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
+;; without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
+(def xa-xif-sig-line-pair (f stypes isgen)
   (let* ((hdr (nth 1 f))
          (isgenfn (pairp hdr))
          (hdn (xa-def-hdr-name hdr))
@@ -761,13 +891,13 @@
          (params (nth 2 f))
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
          (hasret (car sig))
-         (rawret (if hasret (xa-rec-sort-raw (xa-xif-strip-ret-ref (nth 1 sig) fntpset)) nil))
+         (rawret (if hasret (xa-xif-canon-vlin-raw (xa-rec-sort-raw (xa-xif-strip-ret-ref (nth 1 sig) fntpset))) nil))
          (hascap (nth 2 sig))
          (rawcap (nth 3 sig))
          (mv-cnt (if hasret 1 (xa-xif-body-mv-count (nth 4 sig)))))
     (cond
       ((or isgen isgenfn hasret (xa-xif-params-typed-p params) (>= (xa-rest-marker-idx params 0) 0))
-       (let* ((sp (xa-rec-sort-raw-params (xa-xif-strip-params params nil) nil))
+       (let* ((sp (xa-xif-canon-vlin-params (xa-rec-sort-raw-params (xa-xif-strip-params params nil) nil) nil))
               (pts (xa-xif-param-raw-types sp nil))
               (rawtypes (if hasret (cons rawret pts) pts))
               ;; A Wave-T9C impl helper keeps its capability spec too: no source scan sees the lowered name, so the
@@ -783,13 +913,15 @@
                       ((> mv-cnt 1) (list 'def sthdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) nil))
                       (keep-cap (list 'def sthdr sp rawcap nil))
                       (t (list 'def sthdr sp nil)))))
-         (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-xif-param-count params 0))
-           (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n"))))
+         (cons (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-xif-param-count params 0))
+                 (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n"))
+               stub)))
       ((> mv-cnt 1)
        (let* ((sp (xa-xif-strip-params params nil))
               (stub (list 'def sthdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) nil)))
-         (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-xif-param-count params 0))
-           (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n"))))
+         (cons (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-xif-param-count params 0))
+                 (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n"))
+               stub)))
       (t nil))))
 
 ;; Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
@@ -803,23 +935,32 @@
   (and (pairp b) (symbolp (car b)) (equal (str (car b)) "__xa_vec_lit") (pairp (cdr b)) (null (cdr (cdr b)))
        (numberp (nth 1 b)) (not (f64p (nth 1 b)))))
 
-;; Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
-;; seen name (even untyped) so later redefinitions shadow earlier typed signatures; a malformed (dotted or too-short)
-;; definition is skipped here so the unit's own compile reports it with the frontend diagnostic.
-(def xa-xif-sig-lines (defs stypes isgen seen acc)
+;; Format one function definition as an `S <name> <arity> <stub>` XIF1 line, or nil if untyped scalar.
+(def xa-xif-sig-line (f stypes isgen)
+  (let ((pr (xa-xif-sig-line-pair f stypes isgen)))
+    (if (null pr) nil (car pr))))
+
+;; Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length.
+(def xa-xif-sig-lines-t21 (defs stypes isgen seen acc t21p)
   (cond
-    ((null defs) (cons acc seen))
-    ((null (xa-xif-def-shape-ok-p (car defs))) (xa-xif-sig-lines (cdr defs) stypes isgen seen acc))
+    ((null defs) (list acc seen t21p))
+    ((null (xa-xif-def-shape-ok-p (car defs))) (xa-xif-sig-lines-t21 (cdr defs) stypes isgen seen acc t21p))
     (t
      (let* ((f (car defs))
             (nm (string-downcase (str (xa-def-hdr-name (nth 1 f))))))
        (if (xa-sb-get nm seen)
-         (xa-xif-sig-lines (cdr defs) stypes isgen seen acc)
-         (let ((ln (xa-xif-sig-line f stypes isgen))
+         (xa-xif-sig-lines-t21 (cdr defs) stypes isgen seen acc t21p)
+         (let ((pr (xa-xif-sig-line-pair f stypes isgen))
                (seen1 (xa-sb-put nm t seen)))
-           (if (null ln)
-             (xa-xif-sig-lines (cdr defs) stypes isgen seen1 acc)
-             (xa-xif-sig-lines (cdr defs) stypes isgen seen1 (cons ln acc)))))))))
+           (if (null pr)
+             (xa-xif-sig-lines-t21 (cdr defs) stypes isgen seen1 acc t21p)
+             (xa-xif-sig-lines-t21 (cdr defs) stypes isgen seen1 (cons (car pr) acc)
+               (or t21p (xa-xao-t21-stub-needs-p (cdr pr)))))))))))
+
+;; Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator.
+(def xa-xif-sig-lines (defs stypes isgen seen acc)
+  (let ((r (xa-xif-sig-lines-t21 defs stypes isgen seen acc nil)))
+    (cons (nth 0 r) (nth 1 r))))
 
 ;; Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
 ;; tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
@@ -937,8 +1078,9 @@
 ;; tag-base pins exactly as compiled. Pins alone (no sibling metas) repeat the isolated, provisional derivation.
 (def xa-xao-iface-with (forms0 extforms) (!jit !try)
   (let* ((_shape (if (or (null extforms) (and (pairp extforms) (null (cdr extforms)))) t (error "Malformed XAO extforms")))
-         (items (if (pairp extforms) (car extforms) nil))
-         (_ok (xa-xao-chk-ifitems items))
+         (raw-items (if (pairp extforms) (car extforms) nil))
+         (_ok (xa-xao-chk-ifitems raw-items))
+         (items (xa-xao-drop-unit-items raw-items nil))
          (_t18 (xa-tref-chk-items-t18 items nil nil))
          (ifm (xa-xif-pick-item-metas items nil)))
     (xa-xao-iface-core forms0 ifm (xa-xif-pick-dbase-pins items nil) (null ifm) nil)))
@@ -1022,26 +1164,29 @@
          (tgen0 (xa-tgx-iface-records forms0b ifm pins privmap partial))
          (tgen (xa-trxu-pub-recs tgen0 privmap (xa-xif-udefs-sig-types udefs nil) nil))
          (sig-types (if (null privmap) nil (xa-xif-collect-type-syms (list tgen) (xa-xif-udefs-sig-types udefs nil))))
-         (pub-metas (xa-mod-filter-pub-metas (xa-append-fast tmetas sdmetas) privmap gpub-set gpub-keys sig-types nil))
+         (pub-metas (xa-xif-canon-vlin-metas
+                      (xa-mod-filter-pub-metas (xa-append-fast tmetas sdmetas) privmap gpub-set gpub-keys sig-types nil)
+                      nil))
          ;; Wave-T9C: a unit that declares a `trait` or provides an `impl` publishes one metadata record for
          ;; each, so a sibling unit's compile seeds its trait table (`xa-tr-seed-ctx`) and resolves trait-method
          ;; calls and constrained generics exactly as a whole-program build does, and so the linker sees one
          ;; owner per trait and per `(trait, type)` impl.
          (trmetas (xa-xif-pub-trait-metas (xa-trxu-metas-inh (xa-tr-metas mforms) mforms ifm nil) privmap sig-types nil))
          (metas0 (xa-append-fast mod-metas (xa-append-fast pub-metas (xa-append-fast trmetas tgen))))
-         ;; Wave-T15: an interface with meta2 trait records or record-typed signatures carries ONE
-         ;; `(__xa_xif_feat "t15")` marker (Feature A and Feature B share it), placed before the trait records,
-         ;; so a linker that predates Wave-T15 rejects the interface as unknown metadata instead of misreading it.
-         (dynp (xa-trdyn-forms-use-p (list udefs gdefs)))
-         (feat (if (or (xa-trmp-has-meta2-p trmetas) (xa-rec-forms-use-p (list udefs gdefs metas0)) dynp)
-                 (if (or dynp (xa-tref-xif-t18-p trmetas))
-                   (list (list '__xa_xif_feat "t15") (list '__xa_xif_feat "t18"))
-                   (list (list '__xa_xif_feat "t15")))
-                 nil))
-         (metas (xa-append-fast mod-metas (xa-append-fast pub-metas (xa-append-fast (xa-append-fast feat trmetas) tgen))))
          (atset (xa-trat-iface-names (xa-append-fast mforms ifm) nil))
-         (r1 (xa-xif-sig-lines (reverse (xa-trdyn-canon (xa-trat-iface-strip udefs atset nil))) stypes nil nil nil))
-         (r2 (xa-xif-sig-lines (reverse (xa-trdyn-canon (xa-trat-iface-strip gdefs atset nil))) stypes t (cdr r1) (car r1)))
+         (r1 (xa-xif-sig-lines-t21 (reverse (xa-trdyn-canon (xa-trat-iface-strip udefs atset nil))) stypes nil nil nil nil))
+         (r2 (xa-xif-sig-lines-t21 (reverse (xa-trdyn-canon (xa-trat-iface-strip gdefs atset nil))) stypes t (nth 1 r1) (nth 0 r1) (nth 2 r1)))
+         ;; Wave-T15/T18/T21: emit at most one marker per active feature, placed before trait and template records,
+         ;; so an older linker fails closed on unknown metadata instead of misreading the interface.
+         (dynp (xa-trdyn-forms-use-p (list udefs gdefs)))
+         (feat0 (if (or (xa-trmp-has-meta2-p trmetas) (xa-rec-forms-use-p (list udefs gdefs metas0)) dynp)
+                  (if (or dynp (xa-tref-xif-t18-p trmetas))
+                    (list (list '__xa_xif_feat "t15") (list '__xa_xif_feat "t18"))
+                    (list (list '__xa_xif_feat "t15")))
+                  nil))
+         (t21p (or (nth 2 r2) (xa-xif-metas-need-t21-p metas0)))
+         (feat (if t21p (xa-append-fast feat0 (list (list '__xa_xif_feat "t21"))) feat0))
+         (metas (xa-append-fast mod-metas (xa-append-fast pub-metas (xa-append-fast (xa-append-fast feat trmetas) tgen))))
          ;; Trait names, trait method names and impl trait/type names are triggers too: mentioning any of them in
          ;; a sibling unit requires this module's interface (top-level forms only, as module blocks are expanded).
          (trigs0 (xa-tgx-trigger-names tgen
@@ -1050,7 +1195,7 @@
          (trigs (xa-xif-slash-mod-triggers trigs0 (car mtrig) (cdr mtrig)))
          (tline (xa-join-rev (cons "\n" (xa-xif-join-names trigs (list "T")))))
          (mlines (xa-xif-meta-lines metas nil)))
-    (xa-join-rev (xa-rev-prepend (reverse (car r2)) (xa-rev-prepend (reverse mlines) (list tline "XIF1\n"))))))
+    (xa-join-rev (xa-rev-prepend (reverse (nth 0 r2)) (xa-rev-prepend (reverse mlines) (list tline "XIF1\n"))))))
 
 ;;; Interface items handed to xa-compile-xao: (xif-meta <meta>) / (xif-sig "<name>" <arity> <stub>)
 ;; Check whether a parsed XIF interface item tuple has head tag `kind` (`xif-meta` or `xif-sig`).
@@ -1192,7 +1337,11 @@
          (params (xa-xif-sanitize-params rawparams stypes fntpset name nil))
          (pr (xa-parse-typed-params-tp params stypes fntpset nil nil nil nil nil))
          (sig (xa-split-defun-sig (cdr (cdr (cdr stub)))))
-         (rawret0 (if (car sig) (car (xa-split-ret-refinement-tp (nth 1 sig) stypes t fntpset)) nil))
+         (rawret0 (if (car sig)
+                    (if (xa-xif-lenvec-ret-p (nth 1 sig))
+                      (nth 1 sig)
+                      (car (xa-split-ret-refinement-tp (nth 1 sig) stypes t fntpset)))
+                    nil))
          (ret-ok (and (car sig) (not (stringp rawret0)) (xa-xif-chk-known-type rawret0 stypes fntpset name)))
          (rawret (if ret-ok rawret0 nil))
          (rtype (if ret-ok (xa-norm-type-val-in rawret stypes t fntpset t) 0))

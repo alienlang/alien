@@ -2086,7 +2086,8 @@ export function xafRunSelfTest(): unknown {
     xafRunWaveT12SelfTests(),
     xafRunWaveT15SelfTests(),
     xafRunWaveT18SelfTests(),
-    xafRunWaveT18bSelfTests()
+    xafRunWaveT18bSelfTests(),
+    xafRunWaveT21SelfTests()
   );
   if (al_truthy(ok)) {
     print("[PASS] alien-fmt self-test: 302/302 cases passed");

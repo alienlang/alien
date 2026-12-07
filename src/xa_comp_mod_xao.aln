@@ -1377,35 +1377,247 @@
        (>= (nth 2 m) 1000) (< (nth 2 m) 6401000)
        (equal (mod (- (nth 2 m) 1000) 64) 0)))
 
-;; Validate that every XAO interface item is a well-formed `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd "name")` tuple.
-(def xa-xao-chk-ifitems (xs)
+;; Recognizes parameterized `vec` heads (bare, unique `!`, borrowed `&`) whose 3-element form carries a length slot.
+(def xa-xao-t21-vec-head-p (hs)
+  (or (equal hs "vec") (equal hs "!vec") (equal hs "&vec")))
+
+;; Recognizes the five packed length-indexed vector heads in bare, unique `!`, and borrowed `&` spellings.
+(def xa-xao-t21-lenvec-head-p (hs)
+  (or (equal hs "f64-vec") (equal hs "i64-vec") (equal hs "f32-vec") (equal hs "i32-vec") (equal hs "u8-vec")
+      (equal hs "!f64-vec") (equal hs "!i64-vec") (equal hs "!f32-vec") (equal hs "!i32-vec") (equal hs "!u8-vec")
+      (equal hs "&f64-vec") (equal hs "&i64-vec") (equal hs "&f32-vec") (equal hs "&i32-vec") (equal hs "&u8-vec")))
+
+;; Recognizes structural record type heads (bare, unique `!`, borrowed `&`).
+(def xa-xao-t21-rec-head-p (hs)
+  (or (equal hs "record") (equal hs "!record") (equal hs "&record")))
+
+;; Returns the compound length AST of a direct length-indexed vector type, or nil when atomic or not a vector type.
+(def xa-xao-t21-direct-vlin-len (ty)
+  (if (and (pairp ty) (xa-proper-list-p ty) (symbolp (car ty)) (not (null (car ty))))
+    (let ((hs (string-downcase (str (car ty)))))
+      (cond
+        ((and (xa-xao-t21-vec-head-p hs) (equal (xa-list-len ty) 3) (pairp (nth 2 ty))) (nth 2 ty))
+        ((and (xa-xao-t21-lenvec-head-p hs) (equal (xa-list-len ty) 2) (pairp (nth 1 ty))) (nth 1 ty))
+        (t nil)))
+    nil))
+
+;; Pushes record field types onto `stk`, rejecting any direct compound vector length in a record field with C9.
+(def xa-xao-t21-rec-fields-push (items stk)
+  (cond
+    ((null (pairp items)) stk)
+    ((and (symbolp (car items)) (not (null (car items))) (equal (string-downcase (str (car items))) "&open")) stk)
+    (t
+     (let* ((it (car items))
+            (fty (cond
+                   ((null (and (pairp it) (pairp (cdr it)))) nil)
+                   ((pairp (cdr (cdr it))) (nth 2 it))
+                   (t (nth 1 it))))
+            (bad (xa-xao-t21-direct-vlin-len fty)))
+       (if (not (null bad))
+         (error (cat "Type error: record field length " (cat (xa-std-format-sexp bad) " must be a length variable or a literal")))
+         (xa-xao-t21-rec-fields-push (cdr items) (if (null fty) stk (cons fty stk))))))))
+
+;; Pushes associated-type RHS types of a `(dyn (Trait ...))` spec onto `stk`.
+(def xa-xao-t21-dyn-push (items stk)
+  (cond
+    ((null (pairp items)) stk)
+    ((and (pairp (car items)) (xa-proper-list-p (car items)) (equal (xa-list-len (car items)) 3)
+          (symbolp (car (car items))) (equal (str (car (car items))) "="))
+     (xa-xao-t21-dyn-push (cdr items) (cons (nth 2 (car items)) stk)))
+    (t (xa-xao-t21-dyn-push (cdr items) stk))))
+
+;; Validates and reports whether a descriptor string carries an internal `#L:` compound linear length suffix.
+(def xa-xao-t21-desc-str-p (s)
+  (let ((idx (string-find s "#L:" 0)))
+    (if (< idx 0)
+      nil
+      (let ((slot (xa-vlin-desc-parse (sub s idx (len s)))))
+        (if (null slot) (error "Malformed XAO interface meta item") t)))))
+
+;; Walks a type worklist, re-validating every compound length via `xa-vlin-parse` and returning true if any Wave-T21 length occurs.
+(def xa-xao-t21-types-chk (stk found)
+  (if (null stk)
+    found
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((stringp x) (xa-xao-t21-types-chk rem (or found (xa-xao-t21-desc-str-p x))))
+        ((null (and (pairp x) (xa-proper-list-p x))) (xa-xao-t21-types-chk rem found))
+        ((null (and (symbolp (car x)) (not (null (car x)))))
+         (xa-xao-t21-types-chk (xa-append-fast x rem) found))
+        (t
+         (let ((hs (string-downcase (str (car x)))))
+           (cond
+             ((equal hs "quote") (xa-xao-t21-types-chk rem found))
+             ((and (xa-xao-t21-vec-head-p hs) (equal (xa-list-len x) 3))
+              (if (pairp (nth 2 x))
+                (let ((_v (xa-vlin-parse (nth 2 x))))
+                  (xa-xao-t21-types-chk (cons (nth 1 x) rem) t))
+                (xa-xao-t21-types-chk (cons (nth 1 x) rem) found)))
+             ((and (xa-xao-t21-lenvec-head-p hs) (equal (xa-list-len x) 2))
+              (if (pairp (nth 1 x))
+                (let ((_v (xa-vlin-parse (nth 1 x))))
+                  (xa-xao-t21-types-chk rem t))
+                (xa-xao-t21-types-chk rem found)))
+             ((xa-xao-t21-rec-head-p hs)
+              (xa-xao-t21-types-chk (xa-xao-t21-rec-fields-push (cdr x) rem) found))
+             ((and (equal hs "fn") (pairp (cdr x)) (pairp (cdr (cdr x))))
+              (let ((rem1 (cons (nth 2 x) rem)))
+                (xa-xao-t21-types-chk (if (xa-proper-list-p (nth 1 x)) (xa-append-fast (nth 1 x) rem1) rem1) found)))
+             ((and (equal hs "dyn") (pairp (cdr x)) (pairp (nth 1 x)))
+              (xa-xao-t21-types-chk (xa-xao-t21-dyn-push (cdr (nth 1 x)) rem) found))
+             (t (xa-xao-t21-types-chk (xa-append-fast (cdr x) rem) found)))))))))
+
+;; Collects `:where` constraint type arguments from a generic `def` header tail onto `acc`.
+(def xa-xao-t21-where-types (xs acc)
+  (cond
+    ((null (pairp xs)) acc)
+    ((and (symbolp (car xs)) (not (null (car xs))) (equal (string-downcase (str (car xs))) ":where"))
+     (xa-append-fast (cdr xs) acc))
+    (t (xa-xao-t21-where-types (cdr xs) acc))))
+
+;; Collects parameter types, return type, and `:where` constraint types of one `def`/`defun` form onto `acc`.
+(def xa-xao-t21-def-types (f acc)
+  (if (null (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f)))))
+    acc
+    (let* ((hdr (nth 1 f))
+           (a1 (if (pairp hdr) (xa-xao-t21-where-types (cdr hdr) acc) acc))
+           (a2 (xa-xif-param-raw-types (nth 2 f) a1))
+           (sig (xa-split-defun-sig (cdr (cdr (cdr f))))))
+      (if (and (car sig) (not (stringp (nth 1 sig)))) (cons (nth 1 sig) a2) a2))))
+
+;; Collects parameter and return types from every method tuple of a `__xa_trait_meta` or `__xa_trait_meta2` record.
+(def xa-xao-t21-tmethods-types (ms acc)
+  (if (null (pairp ms))
+    acc
+    (let ((m (car ms)))
+      (xa-xao-t21-tmethods-types (cdr ms)
+        (if (and (pairp m) (pairp (cdr m)) (pairp (cdr (cdr m))))
+          (xa-xif-param-raw-types (nth 1 m) (cons (nth 2 m) acc))
+          acc)))))
+
+;; Collects associated-type RHS types from `__xa_impl_meta2` bindings onto `acc`.
+(def xa-xao-t21-binds-types (bs acc)
+  (if (null (pairp bs))
+    acc
+    (xa-xao-t21-binds-types (cdr bs)
+      (if (and (pairp (car bs)) (pairp (cdr (car bs)))) (cons (nth 1 (car bs)) acc) acc))))
+
+;; Collects descriptor codes from `__xa_data_meta` variant records and raw field types from `rawvars`.
+(def xa-xao-t21-data-types (vmeta rawvars acc)
+  (cond
+    ((pairp vmeta)
+     (let ((v (car vmeta)))
+       (xa-xao-t21-data-types (cdr vmeta) rawvars
+         (if (and (pairp v) (>= (xa-list-len v) 4) (pairp (nth 3 v))) (xa-append-fast (nth 3 v) acc) acc))))
+    ((pairp rawvars)
+     (let ((v (car rawvars)))
+       (xa-xao-t21-data-types nil (cdr rawvars)
+         (if (and (pairp v) (pairp (cdr v))) (xa-append-fast (cdr v) acc) acc))))
+    (t acc)))
+
+;; Collects signature types from a list of `def`/`defun` forms and a template `links` stub table onto `acc`.
+(def xa-xao-t21-defs-links-types (defs links acc)
+  (cond
+    ((pairp defs) (xa-xao-t21-defs-links-types (cdr defs) links (xa-xao-t21-def-types (car defs) acc)))
+    ((pairp links)
+     (let ((e (car links)))
+       (xa-xao-t21-defs-links-types nil (cdr links)
+         (if (and (pairp e) (>= (xa-list-len e) 6) (pairp (nth 5 e))) (xa-xao-t21-def-types (nth 5 e) acc) acc))))
+    (t acc)))
+
+;; Extracts the type-position worklist of one XIF1 metadata record `m` for Pillar C validation and `t21` marker checks.
+(def xa-xao-t21-meta-types (m)
+  (let ((mh (string-downcase (str (car m))))
+        (ml (xa-list-len m)))
+    (cond
+      ((equal mh "__xa_type_meta")
+       (let ((a0 (if (>= ml 5) (list (nth 4 m)) nil)))
+         (if (and (equal ml 6) (pairp (nth 5 m)) (symbolp (car (nth 5 m)))
+                  (equal (string-downcase (str (car (nth 5 m)))) "ctr") (pairp (cdr (nth 5 m))))
+           (cons (nth 1 (nth 5 m)) a0)
+           a0)))
+      ((equal mh "__xa_struct_meta")
+       (let ((a0 (if (and (>= ml 4) (pairp (nth 3 m))) (nth 3 m) nil)))
+         (if (and (>= ml 6) (pairp (nth 5 m))) (xa-append-fast (nth 5 m) a0) a0)))
+      ((equal mh "__xa_data_meta")
+       (xa-xao-t21-data-types (if (>= ml 4) (nth 3 m) nil) (if (>= ml 7) (nth 6 m) nil) nil))
+      ((or (equal mh "__xa_trait_meta") (equal mh "__xa_trait_meta2"))
+       (if (>= ml 5) (xa-xao-t21-tmethods-types (nth 4 m) nil) nil))
+      ((equal mh "__xa_impl_meta2")
+       (if (>= ml 6) (xa-xao-t21-binds-types (nth 5 m) nil) nil))
+      ((equal mh "__xa_tgen_meta")
+       (xa-xao-t21-defs-links-types (if (>= ml 4) (list (nth 3 m)) nil) (if (>= ml 5) (nth 4 m) nil) nil))
+      ((equal mh "__xa_pimpl_meta")
+       (xa-xao-t21-defs-links-types (if (>= ml 7) (nth 6 m) nil) (if (>= ml 8) (nth 7 m) nil) nil))
+      ((equal mh "__xa_tdef_meta")
+       (xa-xao-t21-defs-links-types (if (>= ml 5) (list (nth 4 m)) nil) (if (>= ml 6) (nth 5 m) nil) nil))
+      (t nil))))
+
+;; Validates any Pillar C compound lengths in metadata form `m` and returns true when `m` requires the `t21` marker.
+(def xa-xao-t21-meta-needs-p (m)
+  (xa-xao-t21-types-chk (xa-xao-t21-meta-types m) nil))
+
+;; Validates any Pillar C compound lengths in signature stub `st` and returns true when `st` requires the `t21` marker.
+(def xa-xao-t21-stub-needs-p (st)
+  (xa-xao-t21-types-chk (xa-xao-t21-def-types st nil) nil))
+
+;; Validates a `(xif-unit <index> <t21-p>)` producer boundary item.
+(def xa-xao-t21-unit-ok-p (it)
+  (and (pairp (cdr it)) (pairp (cdr (cdr it))) (null (cdr (cdr (cdr it))))
+       (numberp (nth 1 it)) (null (f64p (nth 1 it))) (>= (nth 1 it) 0)
+       (or (eq (nth 2 it) t) (null (nth 2 it)))))
+
+;; Enforces that a Wave-T21 record belongs to a `(xif-unit <id> t)` producer group.
+(def xa-xao-t21-chk-marker (need in-grp grp-id grp-t21)
+  (if (and need (or (null in-grp) (null grp-t21)))
+    (error (cat "cross-unit interface of " (cat (if in-grp grp-id "unknown") " uses Wave-T21 records without the t21 marker")))
+    t))
+
+;; Validates one `(xif-meta m)` payload and rejects forged `t21` markers inside a `nil`-boundary group.
+(def xa-xao-chk-meta-item-p (it in-grp grp-t21)
+  (and (pairp (cdr it)) (null (cdr (cdr it)))
+       (let ((m (nth 1 it)))
+         (and (pairp m) (symbolp (car m))
+              (let ((mh (string-downcase (str (car m)))))
+                (and (not (and in-grp (null grp-t21) (equal mh "__xa_xif_feat") (equal (cdr m) (list "t21"))))
+                     (or (equal mh "__xa_struct_meta")
+                         (equal mh "__xa_data_meta")
+                         (and (equal mh "__xa_data_base")
+                              (xa-xao-dbase-pin-ok-p m))
+                         (and (equal mh "__xa_type_meta")
+                              (xa-ta-valid-meta-p m))
+                         (and (equal mh "__xa_mod_meta")
+                              (xa-mod-valid-meta-p m))
+                         (and (xa-trmp-trait-meta-head-p mh)
+                              (xa-tr-valid-meta-p m))
+                         (and (equal mh "__xa_tgen_meta")
+                              (xa-tgx-valid-meta-p m))
+                         (and (equal mh "__xa_tgen_none") (xa-tgx-valid-none-p m))
+                         (and (xa-trxu-meta-p m) (xa-trxu-valid-meta-p m))
+                         (and (equal mh "__xa_xif_feat")
+                              (or (equal (cdr m) (list "t15"))
+                                  (equal (cdr m) (list "t18"))
+                                  (equal (cdr m) (list "t21")))))))))))
+
+;; Group-by-group validator for `xa-xao-chk-ifitems`: checks item shapes, grammar, and per-producer `t21` provenance.
+(def xa-xao-chk-ifitems-grp (xs in-grp grp-id grp-t21 seen-pre)
   (cond
     ((null xs) t)
     ((not (pairp xs)) (error "Malformed XAO interface items"))
     (t
      (let ((it (car xs)))
        (cond
+         ((xa-xif-item-kind-p it "xif-unit")
+          (cond
+            ((null (xa-xao-t21-unit-ok-p it)) (error "Malformed XAO interface unit item"))
+            (seen-pre (error "Malformed XAO interface items: item before first xif-unit boundary"))
+            (t (xa-xao-chk-ifitems-grp (cdr xs) t (str (nth 1 it)) (not (null (nth 2 it))) nil))))
          ((xa-xif-item-kind-p it "xif-meta")
-          (if (and (pairp (cdr it)) (null (cdr (cdr it)))
-                   (let ((m (nth 1 it)))
-                     (and (pairp m) (symbolp (car m))
-                          (let ((mh (string-downcase (str (car m)))))
-                            (or (equal mh "__xa_struct_meta")
-                                (equal mh "__xa_data_meta")
-                                (and (equal mh "__xa_data_base")
-                                     (xa-xao-dbase-pin-ok-p m))
-                                (and (equal mh "__xa_type_meta")
-                                     (xa-ta-valid-meta-p m))
-                                (and (equal mh "__xa_mod_meta")
-                                     (xa-mod-valid-meta-p m))
-                                (and (xa-trmp-trait-meta-head-p mh)
-                                     (xa-tr-valid-meta-p m))
-                                (and (equal mh "__xa_tgen_meta")
-                                     (xa-tgx-valid-meta-p m))
-                                (and (equal mh "__xa_tgen_none") (xa-tgx-valid-none-p m))
-                                (and (xa-trxu-meta-p m) (xa-trxu-valid-meta-p m))
-                                (and (equal mh "__xa_xif_feat") (or (equal (cdr m) (list "t15")) (equal (cdr m) (list "t18")))))))))
-            (xa-xao-chk-ifitems (cdr xs))
+          (if (xa-xao-chk-meta-item-p it in-grp grp-t21)
+            (let* ((neutral (xa-xif-dbase-pin-item-p it))
+                   (_t21 (if neutral t (xa-xao-t21-chk-marker (xa-xao-t21-meta-needs-p (nth 1 it)) in-grp grp-id grp-t21))))
+              (xa-xao-chk-ifitems-grp (cdr xs) in-grp grp-id grp-t21 (if (or in-grp neutral) seen-pre t)))
             (error "Malformed XAO interface meta item")))
          ((xa-xif-item-kind-p it "xif-sig")
           (if (and (pairp (cdr it)) (pairp (cdr (cdr it))) (pairp (cdr (cdr (cdr it))))
@@ -1419,13 +1631,25 @@
                           (let ((hdn (xa-def-hdr-name (nth 1 st))))
                             (and (symbolp hdn)
                                  (equal (string-downcase (str hdn)) (string-downcase (nth 1 it))))))))
-            (xa-xao-chk-ifitems (cdr xs))
+            (let ((_t21 (xa-xao-t21-chk-marker (xa-xao-t21-stub-needs-p (nth 3 it)) in-grp grp-id grp-t21)))
+              (xa-xao-chk-ifitems-grp (cdr xs) in-grp grp-id grp-t21 (if in-grp seen-pre t)))
             (error "Malformed XAO interface sig item")))
          ((xa-xif-item-kind-p it "xif-ustd")
           (if (and (pairp (cdr it)) (null (cdr (cdr it))) (stringp (nth 1 it)) (> (len (nth 1 it)) 0))
-            (xa-xao-chk-ifitems (cdr xs))
+            (xa-xao-chk-ifitems-grp (cdr xs) in-grp grp-id grp-t21 seen-pre)
             (error "Malformed XAO interface ustd item")))
          (t (error "Unknown XAO interface item")))))))
+
+;; Validate that every XAO interface item is a well-formed `(xif-unit ...)`, `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd ...)` tuple.
+(def xa-xao-chk-ifitems (xs)
+  (xa-xao-chk-ifitems-grp xs nil nil nil nil))
+
+;; Drops `(xif-unit ...)` boundary items after group validation so downstream consumers see one flat item list.
+(def xa-xao-drop-unit-items (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((xa-xif-item-kind-p (car xs) "xif-unit") (xa-xao-drop-unit-items (cdr xs) acc))
+    (t (xa-xao-drop-unit-items (cdr xs) (cons (car xs) acc)))))
 
 ;; Validate and unpack `(externs-alist [interface-items])`, failing closed on trailing forms or malformed items.
 (def xa-xao-unpack-extforms (extforms)
@@ -1437,9 +1661,11 @@
        (cons (car extforms) nil)))
     ((and (pairp (cdr extforms)) (null (cdr (cdr extforms))))
      (let* ((_ok1 (xa-xao-chk-extalist (car extforms)))
-            (_ok2 (xa-xao-chk-ifitems (car (cdr extforms))))
-            (_t18 (xa-tref-chk-items-t18 (car (cdr extforms)) nil nil)))
-       (cons (car extforms) (car (cdr extforms)))))
+            (raw-items (car (cdr extforms)))
+            (_ok2 (xa-xao-chk-ifitems raw-items))
+            (items (xa-xao-drop-unit-items raw-items nil))
+            (_t18 (xa-tref-chk-items-t18 items nil nil)))
+       (cons (car extforms) items)))
     (t (error "Malformed XAO extforms: unexpected trailing forms"))))
 
 ;; Format AArch64 `(tag offset sym)` relocations as `XAO1` text lines.

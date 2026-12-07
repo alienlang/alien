@@ -1975,10 +1975,11 @@ pub fn xar_go_render_prelude(body: Val) -> Val {
     } else {
         u4
     };
-    if (map_keys(u5).len() == 0) {
+    let t21 = xar_t21_go_prelude(body);
+    if ((map_keys(u5).len() == 0) && (t21.len() == 0)) {
         ""
     } else {
-        concat("// Alien semantics helpers used below\n", xar_go_prelude_code(u5), "\n")
+        concat("// Alien semantics helpers used below\n", xar_go_prelude_code(u5), t21, "\n")
     }
 }
 

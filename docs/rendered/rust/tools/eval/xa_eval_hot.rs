@@ -850,6 +850,9 @@ fn xae_eval_def_form(args: Val, lenv: Val, genv: Val) -> Val {
         } else {
             lenv
         };
+        let ptypes = xae_opt_pts(xae_params_ptypes(head(tail(args)), tpset, smap));
+        let rt = (if al_truthy(&(has_ret)) { xae_ret_marker(head(rpair), tpset, smap) } else { None });
+        let _vlinchk = xae_t21_chk_sig_anchors(ptypes, rt);
         let clo = xae_make_clo_trc(
             params,
             cbody,
@@ -859,8 +862,8 @@ fn xae_eval_def_form(args: Val, lenv: Val, genv: Val) -> Val {
             reqs,
             ens,
             decs,
-            xae_opt_pts(xae_params_ptypes(head(tail(args)), tpset, smap)),
-            (if al_truthy(&(has_ret)) { xae_ret_marker(head(rpair), tpset, smap) } else { None }),
+            ptypes,
+            rt,
             rest_idx,
             xae_caps_of_def(
                 after1,

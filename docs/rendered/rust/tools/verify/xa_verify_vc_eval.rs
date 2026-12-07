@@ -1712,6 +1712,8 @@ pub fn xan_vc_eval_app_b(hd: Val, args: Val, alen: Val, expr: Val, env: Val, st:
         al_eq(hd, sym("len")) ||
         al_eq(hd, sym("length"))) {
         xan_let_ok((ar(xan_vc_eval_args(args, env, st, genv)))(), xan_vc_eval_vec_op(hd, ar, None))
+    } else if al_truthy(&(xan_t21c_vecx_op_p(hd))) {
+        xan_t21c_eval_vecx(hd, args, alen, env, st, genv, exp_k)
     } else if (al_eq(hd, sym("vec-ref")) ||
         al_eq(hd, sym("at")) ||
         al_eq(hd, sym("vec-make")) ||

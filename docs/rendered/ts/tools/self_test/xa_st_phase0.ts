@@ -2146,9 +2146,12 @@ export function xatRunPhase0(cfg: unknown): unknown {
         const issues = xatStaticAudit(forms, arities);
         const badTr = xatAuditTailRec(forms);
         const badNs = xatAppendList(xatCheckNsLoop(names, null), xatCheckTypeNsLoop(tnames, null));
-        const borG = al_or(xatPhase0T18cGuardSelfcheck(), () => xatPhase0T18cBorrowGuard(rawForms));
-        if ((!(borG === null))) {
-          return ("Phase 0 Wave-T18 borrow source guard: " + borG);
+        const borG = xatPhase0T21Selfcheck(rawForms);
+        const t18g = al_or(xatPhase0T18cGuardSelfcheck(), () => xatPhase0T18cBorrowGuard(rawForms));
+        if (al_truthy(borG)) {
+          return ("Phase 0 linear length source guard: " + borG);
+        } else if (al_truthy(t18g)) {
+          return ("Phase 0 Wave-T18 borrow source guard: " + t18g);
         } else if ((!(dupDefs === null))) {
           return ("Phase 0 duplicate def: " + head(dupDefs));
         } else if ((!(dupTypes === null))) {

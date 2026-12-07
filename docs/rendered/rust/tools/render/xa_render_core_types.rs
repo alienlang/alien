@@ -477,8 +477,11 @@ pub fn xar_t11_prepare(forms: Val, lang: String) -> Val {
     let norms = xar_user_norms(forms);
     let pre = xar_t18b_prepare_pre(forms, lang);
     let (ui, un) = xar_num_type_uses(pre);
-    let out = xar_t15_prepare(
-        xar_t18b_prepare_dyn(xar_t11_num_pass(xar_t11_desugar(pre, lang), lang), lang),
+    let out = xar_t21_prepare_vecops(
+        xar_t15_prepare(
+            xar_t18b_prepare_dyn(xar_t11_num_pass(xar_t11_desugar(pre, lang), lang), lang),
+            lang
+        ),
         lang
     );
     (out, map_put(map_put(map_put(map_put(HashMap::new(), "norms", norms), "ui", ui), "un", un), "helpers", xar_t11_helper_uses(out, HashMap::new())))
@@ -1243,7 +1246,10 @@ pub fn xar_is_type_expr_ctx_p(ty: Val, stbl: Val, tpset: Val, mod_ctx: Val) -> V
                         if (xar_vec_tail_len(args) >= 0) {
                             true
                         } else {
-                            xar_t12_len_var_p(head(tail(args)), stbl, tpset)
+                            al_or(
+                                xar_t12_len_var_p(head(tail(args)), stbl, tpset),
+                                || xar_t21_compound_len_p(head(tail(args)), stbl, tpset)
+                            )
                         }
                     } else {
                         None
@@ -1257,7 +1263,14 @@ pub fn xar_is_type_expr_ctx_p(ty: Val, stbl: Val, tpset: Val, mod_ctx: Val) -> V
             (if (n == 2) { xar_is_type_expr_list_ctx_p(args, stbl, tpset, mod_ctx) } else { None })
         } else if al_truthy(&(xar_prim_vec_head_p(hn))) {
             if (n == 1) {
-                (if (xar_prim_vec_len(args) >= 0) { true } else { xar_t12_len_var_p(head(args), stbl, tpset) })
+                if (xar_prim_vec_len(args) >= 0) {
+                    true
+                } else {
+                    al_or(
+                        xar_t12_len_var_p(head(args), stbl, tpset),
+                        || xar_t21_compound_len_p(head(args), stbl, tpset)
+                    )
+                }
             } else {
                 None
             }
@@ -1271,7 +1284,10 @@ pub fn xar_is_type_expr_ctx_p(ty: Val, stbl: Val, tpset: Val, mod_ctx: Val) -> V
                         if (xar_vec_tail_len(args) >= 0) {
                             true
                         } else {
-                            xar_t12_len_var_p(head(tail(args)), stbl, tpset)
+                            al_or(
+                                xar_t12_len_var_p(head(tail(args)), stbl, tpset),
+                                || xar_t21_compound_len_p(head(tail(args)), stbl, tpset)
+                            )
                         }
                     } else {
                         None

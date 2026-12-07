@@ -3077,7 +3077,8 @@ def xat_run_phase17(cfg, td):
                 xat_check_o4r9_xao(cli_bin, comp, linker_bin, td),
                 xat_check_p16c(cli_bin, comp, linker_bin, td),
                 xat_check_p16d(cli_bin, comp, td),
-                xat_check_p16e(cli_bin, comp, td)
+                xat_check_p16e(cli_bin, comp, td),
+                xat_t21c_ret_guards(cfg)
             ]
         ),
         lambda: xat_pass(

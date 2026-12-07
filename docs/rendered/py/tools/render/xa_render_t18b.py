@@ -1263,6 +1263,14 @@ def xar_t18b_infer_call_ty(hn: str, ts, idx, scope: str):
         return xar_t18b_elem_type(hn, head(tail(ts)), idx, scope)
     elif (al_equal(hn, "cdr") and pairp(ts)):
         return head(ts)
+    elif ((al_equal(hn, "vec-append") or
+            al_equal(hn, "vec-push") or
+            al_equal(hn, "vec-sub") or
+            al_equal(hn, "vec-take") or
+            al_equal(hn, "vec-drop") or
+            al_equal(hn, "vec-tail")) and
+        pairp(ts)):
+        return head(ts)
     elif (al_equal(hn, "list") and pairp(ts) and (not (head(ts) is None))):
         return [sym("list"), head(ts)]
     elif (al_equal(hn, "vec") and pairp(ts) and (not (head(ts) is None))):

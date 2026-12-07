@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 167 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 28 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 package alien
 
@@ -1035,9 +1035,8 @@ func xaXifParamsTypedP(ps any) any {
 	}
 }
 
-// True for the head of a Wave-T9B length-indexed typed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
-// its `!`-unique spelling. The plain `(vec T N)` form is headed by `vec`, which every caller already treats as
-// a parameterized container.
+// True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
+// its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 func xaXifLenvecHeadP(hs any) any {
 	return (alEqual(hs, "f64-vec") ||
 		alEqual(hs, "i64-vec") ||
@@ -1048,13 +1047,88 @@ func xaXifLenvecHeadP(hs any) any {
 		alEqual(hs, "!i64-vec") ||
 		alEqual(hs, "!f32-vec") ||
 		alEqual(hs, "!i32-vec") ||
-		alEqual(hs, "!u8-vec"))
+		alEqual(hs, "!u8-vec") ||
+		alEqual(hs, "&f64-vec") ||
+		alEqual(hs, "&i64-vec") ||
+		alEqual(hs, "&f32-vec") ||
+		alEqual(hs, "&i32-vec") ||
+		alEqual(hs, "&u8-vec"))
 }
 
-// True for a fixed length index inside a type application: a non-negative integer literal, never a refinement
-// predicate, so `-> (f64-vec 16)` and `-> (vec i64 4)` survive an XIF1 round trip with their length intact.
+// True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
+// so `-> (f64-vec 16)` and `-> (f64-vec (+ N 1))` survive an XIF1 round trip with their length intact.
 func xaXifLenIndexP(x any) any {
-	return (numberp(x) && (f64p(x) == nil) && (x >= 0))
+	return alOr(
+		(numberp(x) && (f64p(x) == nil) && (x >= 0)),
+		func() any {
+			return alAnd(
+				pairp(x),
+				func() any {
+					return alAnd(
+						xaProperListP(x),
+						func() any {
+							return alAnd(
+								symbolp(alHead(x)),
+								func() any {
+									return alAnd(
+										(!(alHead(x) == nil)),
+										func() any {
+											return func() any {
+												op := alStr(alHead(x))
+												return ((alEqual(op, "+") || alEqual(op, "-") || alEqual(op, "*")) &&
+													pairp(alTail(x)) &&
+													pairp(alTail(alTail(x))))
+											}()
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when a 2-element return annotation is a packed length-indexed vector `(f64-vec len)` rather than a refinement.
+func xaXifLenvecRetP(rawret any) any {
+	return alAnd(
+		pairp(rawret),
+		func() any {
+			return alAnd(
+				xaProperListP(rawret),
+				func() any {
+					return alAnd(
+						pairp(alTail(rawret)),
+						func() any {
+							return alAnd(
+								(alTail(alTail(rawret)) == nil),
+								func() any {
+									return alAnd(
+										symbolp(alHead(rawret)),
+										func() any {
+											return alAnd(
+												(!(alHead(rawret) == nil)),
+												func() any {
+													return alAnd(
+														xaXifLenvecHeadP(stringDowncase(alStr(alHead(rawret)))),
+														func() any {
+															return alOr((!(pairp(nth(1, rawret)))), func() any { return xaXifLenIndexP(nth(1, rawret)) })
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
@@ -1062,16 +1136,16 @@ func xaXifLenIndexP(x any) any {
 // round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
 // a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
 // (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
-// predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` .. `(u8-vec 16)` is a
-// type as well: its argument is a fixed-length integer literal, so it is never read as a refinement, while a
-// genuine refinement on such a return (`((f64-vec 16) (pred result))`) still strips to `(f64-vec 16)`.
+// predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` or `(f64-vec (+ N 1))` is a
+// type as well: its argument is a length index, so it is never read as a refinement, while a genuine refinement on
+// such a return (`((f64-vec (+ N 1)) (pred result))`) still strips to `(f64-vec (+ N 1))`.
 func xaXifStripRetRef(rawret any, fntpset any) any {
 	if (pairp(rawret) &&
 		alTruthy(xaProperListP(rawret)) &&
 		pairp(alTail(rawret)) &&
 		(alTail(alTail(rawret)) == nil) &&
 		pairp(nth(1, rawret)) &&
-		(xaXifLenIndexP(nth(1, rawret)) == nil)) {
+		(xaXifLenvecRetP(rawret) == nil)) {
 		t0 := alHead(rawret)
 		p0 := nth(1, rawret)
 		resIsTp := ((!(fntpset == nil)) && (!(xaSbHasP("result", fntpset) == nil)))
@@ -1267,14 +1341,224 @@ func xaXifBodyMvCount(body any) any {
 	}
 }
 
-// Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
-// without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
-// A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
-// has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
-// A Wave-T9C constrained header `(f (a Ord) !e)` is published with its constraints stripped (`(f a !e)`): the
-// stub carries the parameter and return types a caller needs, while the trait obligations are checked where the
-// generic is defined, and the interface stays the plain symbol-tail header the linker validates.
-func xaXifSigLine(f any, stypes any, isgen any) any {
+// Canonicalizes one compound linear length AST via `xa-vlin-parse` and `xa-vlin-fmt-user` into grammar-valid user AST.
+func xaXifCanonVlinSlot(expr any) any {
+	slot := xaVlinParse(expr)
+	txt := xaVlinFmtUser(slot)
+	fs := xaStdParseLisp(txt)
+	if pairp(fs) {
+		return alHead(fs)
+	} else {
+		return expr
+	}
+}
+
+// Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual.
+func xaXifCanonVlinList(xs any, acc any) any {
+	if (pairp(xs) == nil) {
+		return reverse(acc)
+	} else {
+		return xaXifCanonVlinList(alTail(xs), alCons(xaXifCanonVlinRaw1(alHead(xs)), acc))
+	}
+}
+
+// Canonicalizes compound linear lengths in structural record items, rejecting direct compound field lengths with C9.
+func xaXifCanonVlinRec(items any, acc any) any {
+	if (pairp(items) == nil) {
+		return reverse(acc)
+	} else if (symbolp(alHead(items)) &&
+		(!(alHead(items) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(items))), "&open")) {
+		return xaAppendFast(reverse(acc), items)
+	} else {
+		it := alHead(items)
+		if (alAnd(
+			pairp(it),
+			func() any {
+				return alAnd(xaProperListP(it), func() any { return pairp(alTail(it)) })
+			},
+		) == nil) {
+			return xaXifCanonVlinRec(alTail(items), alCons(it, acc))
+		} else if pairp(alTail(alTail(it))) {
+			fty := nth(2, it)
+			bad := xaXaoT21DirectVlinLen(fty)
+			if (!(bad == nil)) {
+				panic(alCat("Type error: record field length ", alCat(xaStdFormatSexp(bad), " must be a length variable or a literal")))
+			} else {
+				return xaXifCanonVlinRec(
+					alTail(items),
+					alCons([]any{nth(0, it), nth(1, it), xaXifCanonVlinRaw1(fty)}, acc),
+				)
+			}
+		} else {
+			fty := nth(1, it)
+			bad := xaXaoT21DirectVlinLen(fty)
+			if (!(bad == nil)) {
+				panic(alCat("Type error: record field length ", alCat(xaStdFormatSexp(bad), " must be a length variable or a literal")))
+			} else {
+				return xaXifCanonVlinRec(alTail(items), alCons([]any{nth(0, it), xaXifCanonVlinRaw1(fty)}, acc))
+			}
+		}
+	}
+}
+
+// Canonicalizes compound linear lengths inside associated-type RHS items of a `(dyn (Trait ...))` spec.
+func xaXifCanonVlinDyn(items any, acc any) any {
+	if (pairp(items) == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(items)) &&
+		alTruthy(xaProperListP(alHead(items))) &&
+		alEqual(xaListLen(alHead(items)), 3) &&
+		symbolp(alHead(alHead(items))) &&
+		alEqual(alStr(alHead(alHead(items))), "=")) {
+		return xaXifCanonVlinDyn(
+			alTail(items),
+			alCons([]any{nth(0, alHead(items)), nth(1, alHead(items)), xaXifCanonVlinRaw1(nth(2, alHead(items)))}, acc),
+		)
+	} else {
+		return xaXifCanonVlinDyn(alTail(items), alCons(alHead(items), acc))
+	}
+}
+
+// Canonicalizes compound linear lengths inside a raw type expression into user-facing grammar-valid AST.
+func xaXifCanonVlinRaw(ty any) any {
+	if (alAnd(
+		pairp(ty),
+		func() any {
+			return alAnd(xaProperListP(ty), func() any { return (symbolp(alHead(ty)) && (!(alHead(ty) == nil))) })
+		},
+	) == nil) {
+		return ty
+	} else {
+		hs := stringDowncase(alStr(alHead(ty)))
+		if alEqual(hs, "quote") {
+			return ty
+		} else if (alTruthy(xaXaoT21VecHeadP(hs)) && alEqual(xaListLen(ty), 3)) {
+			et := xaXifCanonVlinRaw1(nth(1, ty))
+			l0 := nth(2, ty)
+			return []any{
+				alHead(ty),
+				et,
+				func() any { if pairp(l0) { return xaXifCanonVlinSlot(l0) }; return l0 }(),
+			}
+		} else if (alTruthy(xaXaoT21LenvecHeadP(hs)) && alEqual(xaListLen(ty), 2)) {
+			l0 := nth(1, ty)
+			return []any{alHead(ty), func() any { if pairp(l0) { return xaXifCanonVlinSlot(l0) }; return l0 }()}
+		} else if alTruthy(xaXaoT21RecHeadP(hs)) {
+			return alCons(alHead(ty), xaXifCanonVlinRec(alTail(ty), nil))
+		} else if (alEqual(hs, "fn") && pairp(alTail(ty)) && pairp(alTail(alTail(ty)))) {
+			ps := func() any { if alTruthy(xaProperListP(nth(1, ty))) { return xaXifCanonVlinList(nth(1, ty), nil) }; return nth(1, ty) }()
+			rt := xaXifCanonVlinRaw1(nth(2, ty))
+			return alCons(alHead(ty), alCons(ps, alCons(rt, alTail(alTail(alTail(ty))))))
+		} else if (alEqual(hs, "dyn") && pairp(alTail(ty)) && pairp(nth(1, ty))) {
+			return []any{alHead(ty), alCons(alHead(nth(1, ty)), xaXifCanonVlinDyn(alTail(nth(1, ty)), nil))}
+		} else {
+			return alCons(alHead(ty), xaXifCanonVlinList(alTail(ty), nil))
+		}
+	}
+}
+
+// Mutual-recursion indirection for `xa-xif-canon-vlin-raw` to preserve Stage-0 zero direct non-tail recursion.
+func xaXifCanonVlinRaw1(ty any) any {
+	return xaXifCanonVlinRaw(ty)
+}
+
+// Canonicalizes compound linear lengths in the type annotations of a stub parameter list.
+func xaXifCanonVlinParams(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(ps)) && pairp(alTail(alHead(ps))) && (!(stringp(nth(1, alHead(ps)))))) {
+		return xaXifCanonVlinParams(
+			alTail(ps),
+			alCons(alCons(alHead(alHead(ps)), alCons(xaXifCanonVlinRaw(nth(1, alHead(ps))), alTail(alTail(alHead(ps))))), acc),
+		)
+	} else {
+		return xaXifCanonVlinParams(alTail(ps), alCons(alHead(ps), acc))
+	}
+}
+
+// Canonicalizes raw variant field types `(vname ft1 ...)` of a `__xa_data_meta` `rawvars` list.
+func xaXifCanonVlinRawvars(rvs any, acc any) any {
+	if (pairp(rvs) == nil) {
+		return reverse(acc)
+	} else {
+		v := alHead(rvs)
+		return xaXifCanonVlinRawvars(
+			alTail(rvs),
+			alCons(func() any { if (pairp(v) && pairp(alTail(v))) { return alCons(alHead(v), xaXifCanonVlinList(alTail(v), nil)) }; return v }(), acc),
+		)
+	}
+}
+
+// Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, and `__xa_data_meta` records.
+func xaXifCanonVlinMetas(ms any, acc any) any {
+	if (pairp(ms) == nil) {
+		return reverse(acc)
+	} else {
+		m := alHead(ms)
+		mh := func() any { if (pairp(m) && symbolp(alHead(m))) { return stringDowncase(alStr(alHead(m))) }; return "" }()
+		ml := func() any { if pairp(m) { return xaListLen(m) }; return 0 }()
+		nm := func() any {
+			if (alEqual(mh, "__xa_type_meta") && (ml >= 5)) {
+				b1 := xaXifCanonVlinRaw(nth(4, m))
+				if alEqual(ml, 6) {
+					mk := nth(5, m)
+					mk1 := func() any {
+						if (pairp(mk) &&
+							symbolp(alHead(mk)) &&
+							alEqual(stringDowncase(alStr(alHead(mk))), "ctr") &&
+							pairp(alTail(mk))) {
+							return []any{alHead(mk), xaXifCanonVlinRaw(nth(1, mk))}
+						} else {
+							return mk
+						}
+					}()
+					return []any{nth(0, m), nth(1, m), nth(2, m), nth(3, m), b1, mk1}
+				} else {
+					return []any{nth(0, m), nth(1, m), nth(2, m), nth(3, m), b1}
+				}
+			} else if (alEqual(mh, "__xa_struct_meta") && alEqual(ml, 7)) {
+				return []any{
+					nth(0, m),
+					nth(1, m),
+					nth(2, m),
+					nth(3, m),
+					nth(4, m),
+					xaXifCanonVlinList(nth(5, m), nil),
+					nth(6, m),
+				}
+			} else if (alEqual(mh, "__xa_data_meta") && alEqual(ml, 7)) {
+				return []any{
+					nth(0, m),
+					nth(1, m),
+					nth(2, m),
+					nth(3, m),
+					nth(4, m),
+					nth(5, m),
+					xaXifCanonVlinRawvars(nth(6, m), nil),
+				}
+			} else {
+				return m
+			}
+		}()
+		return xaXifCanonVlinMetas(alTail(ms), alCons(nm, acc))
+	}
+}
+
+// Checks whether any published metadata record in `ms` carries a Pillar C compound length or `#L:` descriptor.
+func xaXifMetasNeedT21P(ms any) any {
+	if (pairp(ms) == nil) {
+		return nil
+	} else if alTruthy(xaXaoT21MetaNeedsP(alHead(ms))) {
+		return true
+	} else {
+		return xaXifMetasNeedT21P(alTail(ms))
+	}
+}
+
+// Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
+// without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
+func xaXifSigLinePair(f any, stypes any, isgen any) any {
 	hdr := nth(1, f)
 	isgenfn := pairp(hdr)
 	hdn := xaDefHdrName(hdr)
@@ -1284,7 +1568,7 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 	params := nth(2, f)
 	sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
 	hasret := alHead(sig)
-	rawret := func() any { if alTruthy(hasret) { return xaRecSortRaw(xaXifStripRetRef(nth(1, sig), fntpset)) }; return nil }()
+	rawret := func() any { if alTruthy(hasret) { return xaXifCanonVlinRaw(xaRecSortRaw(xaXifStripRetRef(nth(1, sig), fntpset))) }; return nil }()
 	hascap := nth(2, sig)
 	rawcap := nth(3, sig)
 	mvCnt := func() any { if alTruthy(hasret) { return 1 }; return xaXifBodyMvCount(nth(4, sig)) }()
@@ -1293,7 +1577,7 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 		alTruthy(hasret) ||
 		alTruthy(xaXifParamsTypedP(params)) ||
 		(xaRestMarkerIdx(params, 0) >= 0)) {
-		sp := xaRecSortRawParams(xaXifStripParams(params, nil), nil)
+		sp := xaXifCanonVlinParams(xaRecSortRawParams(xaXifStripParams(params, nil), nil), nil)
 		pts := xaXifParamRawTypes(sp, nil)
 		rawtypes := func() any { if alTruthy(hasret) { return alCons(rawret, pts) }; return pts }()
 		keepCap := alAnd(
@@ -1337,13 +1621,13 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 				return []any{alSym("def"), sthdr, sp, nil}
 			}
 		}()
-		return xaCat5(
+		return alCons(xaCat5(
 			"S ",
 			xaXaoEsc(fname),
 			" ",
 			alStr(xaXifParamCount(params, 0)),
 			alCat(" ", xaXifEscLine(xaStdFormatSexp(stub)), "\n"),
-		)
+		), stub)
 	} else if (mvCnt > 1) {
 		sp := xaXifStripParams(params, nil)
 		stub := []any{
@@ -1354,13 +1638,13 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 			alCons(alSym("values"), xaXifMkAnys(mvCnt, nil)),
 			nil,
 		}
-		return xaCat5(
+		return alCons(xaCat5(
 			"S ",
 			xaXaoEsc(fname),
 			" ",
 			alStr(xaXifParamCount(params, 0)),
 			alCat(" ", xaXifEscLine(xaStdFormatSexp(stub)), "\n"),
-		)
+		), stub)
 	} else {
 		return nil
 	}
@@ -1392,29 +1676,50 @@ func xaXifNullLitP(b any) any {
 		(!(f64p(nth(1, b)))))
 }
 
-// Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
-// seen name (even untyped) so later redefinitions shadow earlier typed signatures; a malformed (dotted or too-short)
-// definition is skipped here so the unit's own compile reports it with the frontend diagnostic.
-func xaXifSigLines(defs any, stypes any, isgen any, seen any, acc any) any {
+// Format one function definition as an `S <name> <arity> <stub>` XIF1 line, or nil if untyped scalar.
+func xaXifSigLine(f any, stypes any, isgen any) any {
+	pr := xaXifSigLinePair(f, stypes, isgen)
+	if (pr == nil) {
+		return nil
+	} else {
+		return alHead(pr)
+	}
+}
+
+// Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length.
+func xaXifSigLinesT21(defs any, stypes any, isgen any, seen any, acc any, t21p any) any {
 	if (defs == nil) {
-		return alCons(acc, seen)
+		return []any{acc, seen, t21p}
 	} else if (xaXifDefShapeOkP(alHead(defs)) == nil) {
-		return xaXifSigLines(alTail(defs), stypes, isgen, seen, acc)
+		return xaXifSigLinesT21(alTail(defs), stypes, isgen, seen, acc, t21p)
 	} else {
 		f := alHead(defs)
 		nm := stringDowncase(alStr(xaDefHdrName(nth(1, f))))
 		if alTruthy(xaSbGet(nm, seen)) {
-			return xaXifSigLines(alTail(defs), stypes, isgen, seen, acc)
+			return xaXifSigLinesT21(alTail(defs), stypes, isgen, seen, acc, t21p)
 		} else {
-			ln := xaXifSigLine(f, stypes, isgen)
+			pr := xaXifSigLinePair(f, stypes, isgen)
 			seen1 := xaSbPut(nm, true, seen)
-			if (ln == nil) {
-				return xaXifSigLines(alTail(defs), stypes, isgen, seen1, acc)
+			if (pr == nil) {
+				return xaXifSigLinesT21(alTail(defs), stypes, isgen, seen1, acc, t21p)
 			} else {
-				return xaXifSigLines(alTail(defs), stypes, isgen, seen1, alCons(ln, acc))
+				return xaXifSigLinesT21(
+					alTail(defs),
+					stypes,
+					isgen,
+					seen1,
+					alCons(alHead(pr), acc),
+					alOr(t21p, func() any { return xaXaoT21StubNeedsP(alTail(pr)) }),
+				)
 			}
 		}
 	}
+}
+
+// Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator.
+func xaXifSigLines(defs any, stypes any, isgen any, seen any, acc any) any {
+	r := xaXifSigLinesT21(defs, stypes, isgen, seen, acc, nil)
+	return alCons(nth(0, r), nth(1, r))
 }
 
 // Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
@@ -1588,8 +1893,9 @@ func xaXaoIface(forms0 any) any {
 // !caps: (!jit !try)
 func xaXaoIfaceWith(forms0 any, extforms any) any {
 	_shape := func() any { if ((extforms == nil) || (pairp(extforms) && (alTail(extforms) == nil))) { return true }; return func() any { panic("Malformed XAO extforms") }() }()
-	items := func() any { if pairp(extforms) { return alHead(extforms) }; return nil }()
-	_ok := xaXaoChkIfitems(items)
+	rawItems := func() any { if pairp(extforms) { return alHead(extforms) }; return nil }()
+	_ok := xaXaoChkIfitems(rawItems)
+	items := xaXaoDropUnitItems(rawItems, nil)
 	_t18 := xaTrefChkItemsT18(items, nil, nil)
 	ifm := xaXifPickItemMetas(items, nil)
 	return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, nil), (ifm == nil), nil)
@@ -1689,11 +1995,31 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 	tgen0 := xaTgxIfaceRecords(forms0b, ifm, pins, privmap, partial)
 	tgen := xaTrxuPubRecs(tgen0, privmap, xaXifUdefsSigTypes(udefs, nil), nil)
 	sigTypes := func() any { if (privmap == nil) { return nil }; return xaXifCollectTypeSyms([]any{tgen}, xaXifUdefsSigTypes(udefs, nil)) }()
-	pubMetas := xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, nil)
+	pubMetas := xaXifCanonVlinMetas(
+		xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, nil),
+		nil,
+	)
 	trmetas := xaXifPubTraitMetas(xaTrxuMetasInh(xaTrMetas(mforms), mforms, ifm, nil), privmap, sigTypes, nil)
 	metas0 := xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(trmetas, tgen)))
+	atset := xaTratIfaceNames(xaAppendFast(mforms, ifm), nil)
+	r1 := xaXifSigLinesT21(
+		reverse(xaTrdynCanon(xaTratIfaceStrip(udefs, atset, nil))),
+		stypes,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	r2 := xaXifSigLinesT21(
+		reverse(xaTrdynCanon(xaTratIfaceStrip(gdefs, atset, nil))),
+		stypes,
+		true,
+		nth(1, r1),
+		nth(0, r1),
+		nth(2, r1),
+	)
 	dynp := xaTrdynFormsUseP([]any{udefs, gdefs})
-	feat := func() any {
+	feat0 := func() any {
 		if (alTruthy(xaTrmpHasMeta2P(trmetas)) ||
 			alTruthy(xaRecFormsUseP([]any{udefs, gdefs, metas0})) ||
 			alTruthy(dynp)) {
@@ -1706,16 +2032,9 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 			return nil
 		}
 	}()
+	t21p := alOr(nth(2, r2), func() any { return xaXifMetasNeedT21P(metas0) })
+	feat := func() any { if alTruthy(t21p) { return xaAppendFast(feat0, []any{[]any{alSym("__xa_xif_feat"), "t21"}}) }; return feat0 }()
 	metas := xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(xaAppendFast(feat, trmetas), tgen)))
-	atset := xaTratIfaceNames(xaAppendFast(mforms, ifm), nil)
-	r1 := xaXifSigLines(reverse(xaTrdynCanon(xaTratIfaceStrip(udefs, atset, nil))), stypes, nil, nil, nil)
-	r2 := xaXifSigLines(
-		reverse(xaTrdynCanon(xaTratIfaceStrip(gdefs, atset, nil))),
-		stypes,
-		true,
-		alTail(r1),
-		alHead(r1),
-	)
 	trigs0 := xaTgxTriggerNames(
 		tgen,
 		xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, nil))),
@@ -1724,7 +2043,7 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 	trigs := xaXifSlashModTriggers(trigs0, alHead(mtrig), alTail(mtrig))
 	tline := xaJoinRev(alCons("\n", xaXifJoinNames(trigs, []any{"T"})))
 	mlines := xaXifMetaLines(metas, nil)
-	return xaJoinRev(xaRevPrepend(reverse(alHead(r2)), xaRevPrepend(reverse(mlines), []any{tline, "XIF1\n"})))
+	return xaJoinRev(xaRevPrepend(reverse(nth(0, r2)), xaRevPrepend(reverse(mlines), []any{tline, "XIF1\n"})))
 }
 
 // Interface items handed to xa-compile-xao: (xif-meta <meta>) / (xif-sig "<name>" <arity> <stub>)
@@ -1926,7 +2245,7 @@ func xaXifApplySigIf(name any, stub0 any, ifm any, mod any) any {
 	params := xaXifSanitizeParams(rawparams, stypes, fntpset, name, nil)
 	pr := xaParseTypedParamsTp(params, stypes, fntpset, nil, nil, nil, nil, nil)
 	sig := xaSplitDefunSig(alTail(alTail(alTail(stub))))
-	rawret0 := func() any { if alTruthy(alHead(sig)) { return alHead(xaSplitRetRefinementTp(nth(1, sig), stypes, true, fntpset)) }; return nil }()
+	rawret0 := func() any { if alTruthy(alHead(sig)) { return func() any { if alTruthy(xaXifLenvecRetP(nth(1, sig))) { return nth(1, sig) }; return alHead(xaSplitRetRefinementTp(nth(1, sig), stypes, true, fntpset)) }() }; return nil }()
 	retOk := alAnd(
 		alHead(sig),
 		func() any {

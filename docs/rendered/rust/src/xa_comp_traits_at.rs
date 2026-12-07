@@ -1542,7 +1542,7 @@ pub fn xa_trmp_valid_binds_p(bs: Val) -> Val {
     }
 }
 
-/// Tests whether an interface record is a well-formed meta2 record or the Wave-T15 feature marker.
+/// Tests whether an interface record is a well-formed meta2 record or an accepted XIF1 feature marker.
 pub fn xa_trmp_valid_meta_p(m: Val) -> Val {
     let h = string_downcase(head(m).to_string());
     if (h == "__xa_trait_meta2") {
@@ -1551,7 +1551,7 @@ pub fn xa_trmp_valid_meta_p(m: Val) -> Val {
         xa_trmp_valid_impl2_p(m)
     } else if (h == "__xa_xif_feat") {
         if al_truthy(&(xa_proper_list_p(m))) {
-            (if (xa_list_len(m) == 2) { xa_str_in(nth(1, m), "t15", "t18") } else { None })
+            (if (xa_list_len(m) == 2) { xa_str_in(nth(1, m), "t15", "t18", "t21") } else { None })
         } else {
             None
         }

@@ -811,6 +811,8 @@ export function xaeT12sPackedSty(hn: unknown, args: unknown, env: unknown, cx: u
     const l = head(args);
     if ((numberp(l) && (!f64p(l)) && (l >= 0n) && (l <= 1048576n))) {
       return [sym("vn"), mk, null, l];
+    } else if (al_truthy(xaeT21MaybeLenExprP(l))) {
+      return null;
     } else {
       return [sym("bare"), mk, mk];
     }
@@ -1542,9 +1544,9 @@ export function xaeT12sVecnParse(typ: unknown): unknown {
   }
 }
 
-/** True for an integer literal or a plausible length parameter name in a vector length slot. */
+/** True for an integer literal, a plausible length parameter name, or a compound length form. */
 export function xaeT12sLenArgP(x: unknown): boolean {
-  return ((numberp(x) && (!f64p(x))) ? true : xaeT12LenSymP(x));
+  return (pairp(x) ? true : ((numberp(x) && (!f64p(x))) ? true : xaeT12LenSymP(x)));
 }
 
 /** Pushes a list of type arguments onto the role-scan worklist, all in value-type position. */
@@ -1577,7 +1579,8 @@ export function xaeT12sRolesPush(typ: unknown, rem: unknown): unknown {
   const pr = xaeT12sVecnParse(typ);
   const hn = xaeT12sHd(typ);
   if ((!(pr === null))) {
-    const rem1 = cons(cons(al_at(pr, 2n), true), rem);
+    const l = al_at(pr, 2n);
+    const rem1 = (pairp(l) ? xaeT21RolesPushLen(l, rem) : cons(cons(l, true), rem));
     if ((al_at(pr, 1n) === null)) {
       return rem1;
     } else {

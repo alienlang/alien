@@ -1,7 +1,38 @@
-// [Alien pure view (js) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 165 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function _alVecMax(v) {
+  if (Array.isArray(v) || v instanceof Float64Array) return 33554432;
+  if (v instanceof Float32Array || v instanceof Int32Array) return 134217724;
+  if (v instanceof Uint8Array) return 268435456;
+  return -1;
+}
+function alVecPush(v, x) {
+  const maxLen = _alVecMax(v);
+  if (maxLen < 0) throw new TypeError("vec-push: expected vector");
+  if (Array.isArray(v)) {
+    if (v.length >= maxLen) throw new RangeError("vector size limit exceeded");
+    return [...v, x];
+  }
+  let elem;
+  if (v instanceof Float64Array) {
+    if (typeof x !== "number" && typeof x !== "bigint") throw new TypeError("f64-vec: expected number");
+    elem = Number(x);
+  } else if (v instanceof Float32Array) {
+    if (typeof x !== "number" && typeof x !== "bigint") throw new TypeError("f32-vec: expected number");
+    elem = Math.fround(Number(x));
+  } else if (v instanceof Int32Array) {
+    if (typeof x !== "bigint" || x < -2147483648n || x > 2147483647n) throw new RangeError("i32 out of range");
+    elem = Number(x);
+  } else {
+    if (typeof x !== "bigint" || x < 0n || x > 255n) throw new RangeError("u8 out of range");
+    elem = Number(x);
+  }
+  if (v.length >= maxLen) throw new RangeError("vector size limit exceeded");
+  const out = new v.constructor(v.length + 1);
+  out.set(v, 0); out[v.length] = elem; return out;
+}
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -742,6 +773,31 @@ function xaUqConsumeAny(val, env, dead, fn) {
   }
 }
 
+/** True when `base` is one of the six vector container bases produced by the family-polymorphic `vec-*` builtins. */
+function xaUqVecxBaseP(base) {
+  return xaStrIn(base, "vec", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec");
+}
+
+/** Exact vector family base of a polymorphic `vec-*` call's first argument when it is a `!T`/`&T` variable, else `"!vecx"`. */
+function xaUqVecxResBase(args, env) {
+  if ((pairp(args) && symbolp(head(args)))) {
+    const hit = xaAvlGet(al_str(head(args)), xaUqEnvVars(env));
+    if ((hit === null)) {
+      return "!vecx";
+    } else {
+      const slot = nth(0n, tail(hit));
+      const b = (stringp(slot) ? slot : (al_truthy(xaBorSlotP(slot)) ? nth(1n, slot) : null));
+      if ((stringp(b) && al_truthy(xaUqVecxBaseP(b)))) {
+        return b;
+      } else {
+        return "!vecx";
+      }
+    }
+  } else {
+    return "!vecx";
+  }
+}
+
 /**
  * Requires a value to be an unconsumed unique handle matching `want` (or `"!any"`), consuming `'uvar` and
  * verifying container base type.
@@ -767,6 +823,8 @@ function xaUqConsumeToUniq(val, want, msg, env, dead) {
     const ubase = nth(1n, val);
     if ((al_equal(want, "!any") || al_equal(ubase, want))) {
       return cons(val, dead);
+    } else if ((al_equal(ubase, "!vecx") && al_truthy(xaUqVecxBaseP(want)))) {
+      return cons([sym("ufresh"), want], dead);
     } else {
       throw new Error((msg + (" (expected !" + (want + (", got !" + (ubase + ")"))))));
     }
@@ -788,12 +846,18 @@ function xaUqJoinVals(v1, v2) {
     return v2;
   } else if (al_eq(v2, sym("err"))) {
     return v1;
-  } else if ((pairp(v1) &&
-    pairp(v2) &&
-    al_eq(head(v1), sym("ufresh")) &&
-    al_eq(head(v2), sym("ufresh")) &&
-    al_equal(nth(1n, v1), nth(1n, v2)))) {
-    return v1;
+  } else if ((pairp(v1) && pairp(v2) && al_eq(head(v1), sym("ufresh")) && al_eq(head(v2), sym("ufresh")))) {
+    const b1 = nth(1n, v1);
+    const b2 = nth(1n, v2);
+    if (al_equal(b1, b2)) {
+      return v1;
+    } else if ((al_equal(b1, "!vecx") && al_truthy(xaUqVecxBaseP(b2)))) {
+      return v2;
+    } else if ((al_equal(b2, "!vecx") && al_truthy(xaUqVecxBaseP(b1)))) {
+      return v1;
+    } else {
+      return sym("shared");
+    }
   } else {
     return sym("shared");
   }
@@ -903,25 +967,38 @@ function xaUqFreshProdType(hn, argc) {
     (al_equal(argc, 2n) &&
       al_truthy(xaStrIn(hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))))) {
     return "u8-vec";
+  } else if (((al_equal(argc, 2n) && al_truthy(xaStrIn(hn, "vec-append", "vec-push", "vec-take", "vec-drop"))) ||
+    (al_equal(argc, 3n) && al_equal(hn, "vec-sub")) ||
+    (al_equal(argc, 1n) && al_equal(hn, "vec-tail")))) {
+    return "!vecx";
   } else {
     return null;
   }
 }
 
-/** Recognizes fresh-allocating SIMD builtins that only borrow their input vectors read-only. */
+/** Recognizes fresh-allocating vector/SIMD builtins that only borrow all their input arguments read-only. */
 function xaUqFreshRoP(hn, argc) {
-  return (
-    al_equal(argc, 2n)
-      ? xaStrIn(
-        hn,
-        "f64-vec-add",
-        "f64-vec-mul",
-        "f64-vec-scale",
-        "f32-vec-add",
-        "f32-vec-scale",
-        "i32-vec-add"
-      )
-      : null
+  return al_or(
+    (
+      al_equal(argc, 2n)
+        ? xaStrIn(
+          hn,
+          "f64-vec-add",
+          "f64-vec-mul",
+          "f64-vec-scale",
+          "f32-vec-add",
+          "f32-vec-scale",
+          "i32-vec-add",
+          "vec-append",
+          "vec-take",
+          "vec-drop"
+        )
+        : null
+    ),
+    () => (
+      (al_equal(argc, 3n) && al_equal(hn, "vec-sub")) ||
+      (al_equal(argc, 1n) && al_equal(hn, "vec-tail"))
+    )
   );
 }
 
@@ -1501,6 +1578,19 @@ function xaUqEvalRoArgs(args, env, dead, uid, kstk, state) {
 }
 
 /**
+ * Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only, treats the pushed element `x` as a storing
+ * position (rejecting `&T` borrows and consuming `!T` owners), guards `v` against sibling consumption, and returns fresh.
+ */
+function xaUqEvalVecPush(bhn, args, env, dead, uid, kstk, state) {
+  const roArg = [nth(0n, args)];
+  const bs = xaUqCollectRoBorrows(roArg, env, null);
+  const rbase = xaUqVecxResBase(args, env);
+  const k1 = cons([sym("ret-fresh"), rbase], kstk);
+  const k2 = ((bs === null) ? k1 : cons([sym("chk-borrows"), bs], k1));
+  return xaUqEvalRoArgsLoop(roArg, env, dead, uid, cons([sym("call-arg"), null, [nth(1n, args)], 1n, null, bhn, env], k2), state);
+}
+
+/**
  * Call dispatcher for the uniqueness checker handling parallel ops, user fns with `!T` params/returns,
  * read-only borrows, updaters, and fresh constructors.
  */
@@ -1562,6 +1652,8 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
             return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-err")], kstk), state);
           } else if ((al_equal(argc, 2n) && al_equal(bhn, "vec-make"))) {
             return xaUqEvalFnArgs([head(args)], 0n, null, bhn, env, dead, uid, cons([sym("vmk-init"), nth(1n, args), env], kstk), state);
+          } else if ((al_equal(argc, 2n) && al_equal(bhn, "vec-push"))) {
+            return xaUqEvalVecPush(bhn, args, env, dead, uid, kstk, state);
           } else if (al_truthy(xaUqApplyVecP(bhn, args, env, state))) {
             return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state);
           } else if (((al_equal(argc, 1n) && al_truthy(xaUqRo1argP(bhn))) ||
@@ -1581,10 +1673,11 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
             } else {
               const fprod = xaUqFreshProdType(bhn, argc);
               if ((!(fprod === null))) {
+                const rbase = (al_equal(fprod, "!vecx") ? xaUqVecxResBase(args, env) : fprod);
                 if (al_truthy(xaUqFreshRoP(bhn, argc))) {
-                  return xaUqEvalRoArgs(args, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state);
+                  return xaUqEvalRoArgs(args, env, dead, uid, cons([sym("ret-fresh"), rbase], kstk), state);
                 } else {
-                  return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state);
+                  return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-fresh"), rbase], kstk), state);
                 }
               } else {
                 const _qchk = (

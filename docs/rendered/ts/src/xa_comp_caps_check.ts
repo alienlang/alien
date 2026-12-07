@@ -1,7 +1,43 @@
-// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 165 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function _alVecMax(v: any): number {
+  if (Array.isArray(v) || v instanceof Float64Array) return 33554432;
+  if (v instanceof Float32Array || v instanceof Int32Array) return 134217724;
+  if (v instanceof Uint8Array) return 268435456;
+  return -1;
+}
+function alVecPush(v: Readonly<Float64Array>, x: number | bigint): Float64Array;
+function alVecPush(v: Readonly<Float32Array>, x: number | bigint): Float32Array;
+function alVecPush(v: Readonly<Int32Array>, x: bigint): Int32Array;
+function alVecPush(v: Readonly<Uint8Array>, x: bigint): Uint8Array;
+function alVecPush<T>(v: readonly T[], x: T): T[];
+function alVecPush(v: any, x: any): any {
+  const maxLen = _alVecMax(v);
+  if (maxLen < 0) throw new TypeError("vec-push: expected vector");
+  if (Array.isArray(v)) {
+    if (v.length >= maxLen) throw new RangeError("vector size limit exceeded");
+    return [...v, x];
+  }
+  let elem: number;
+  if (v instanceof Float64Array) {
+    if (typeof x !== "number" && typeof x !== "bigint") throw new TypeError("f64-vec: expected number");
+    elem = Number(x);
+  } else if (v instanceof Float32Array) {
+    if (typeof x !== "number" && typeof x !== "bigint") throw new TypeError("f32-vec: expected number");
+    elem = Math.fround(Number(x));
+  } else if (v instanceof Int32Array) {
+    if (typeof x !== "bigint" || x < -2147483648n || x > 2147483647n) throw new RangeError("i32 out of range");
+    elem = Number(x);
+  } else {
+    if (typeof x !== "bigint" || x < 0n || x > 255n) throw new RangeError("u8 out of range");
+    elem = Number(x);
+  }
+  if (v.length >= maxLen) throw new RangeError("vector size limit exceeded");
+  const out = new v.constructor(v.length + 1);
+  out.set(v, 0); out[v.length] = elem; return out;
+}
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -742,6 +778,31 @@ export function xaUqConsumeAny(val: unknown, env: unknown, dead: unknown, fn: un
   }
 }
 
+/** True when `base` is one of the six vector container bases produced by the family-polymorphic `vec-*` builtins. */
+export function xaUqVecxBaseP(base: unknown): unknown {
+  return xaStrIn(base, "vec", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec");
+}
+
+/** Exact vector family base of a polymorphic `vec-*` call's first argument when it is a `!T`/`&T` variable, else `"!vecx"`. */
+export function xaUqVecxResBase(args: unknown, env: unknown): unknown {
+  if ((pairp(args) && symbolp(head(args)))) {
+    const hit = xaAvlGet(al_str(head(args)), xaUqEnvVars(env));
+    if ((hit === null)) {
+      return "!vecx";
+    } else {
+      const slot = nth(0n, tail(hit));
+      const b = (stringp(slot) ? slot : (al_truthy(xaBorSlotP(slot)) ? nth(1n, slot) : null));
+      if ((stringp(b) && al_truthy(xaUqVecxBaseP(b)))) {
+        return b;
+      } else {
+        return "!vecx";
+      }
+    }
+  } else {
+    return "!vecx";
+  }
+}
+
 /**
  * Requires a value to be an unconsumed unique handle matching `want` (or `"!any"`), consuming `'uvar` and
  * verifying container base type.
@@ -767,6 +828,8 @@ export function xaUqConsumeToUniq(val: unknown, want: unknown, msg: unknown, env
     const ubase = nth(1n, val);
     if ((al_equal(want, "!any") || al_equal(ubase, want))) {
       return cons(val, dead);
+    } else if ((al_equal(ubase, "!vecx") && al_truthy(xaUqVecxBaseP(want)))) {
+      return cons([sym("ufresh"), want], dead);
     } else {
       throw new Error((msg + (" (expected !" + (want + (", got !" + (ubase + ")"))))));
     }
@@ -788,12 +851,18 @@ export function xaUqJoinVals(v1: unknown, v2: unknown): unknown {
     return v2;
   } else if (al_eq(v2, sym("err"))) {
     return v1;
-  } else if ((pairp(v1) &&
-    pairp(v2) &&
-    al_eq(head(v1), sym("ufresh")) &&
-    al_eq(head(v2), sym("ufresh")) &&
-    al_equal(nth(1n, v1), nth(1n, v2)))) {
-    return v1;
+  } else if ((pairp(v1) && pairp(v2) && al_eq(head(v1), sym("ufresh")) && al_eq(head(v2), sym("ufresh")))) {
+    const b1 = nth(1n, v1);
+    const b2 = nth(1n, v2);
+    if (al_equal(b1, b2)) {
+      return v1;
+    } else if ((al_equal(b1, "!vecx") && al_truthy(xaUqVecxBaseP(b2)))) {
+      return v2;
+    } else if ((al_equal(b2, "!vecx") && al_truthy(xaUqVecxBaseP(b1)))) {
+      return v1;
+    } else {
+      return sym("shared");
+    }
   } else {
     return sym("shared");
   }
@@ -903,25 +972,38 @@ export function xaUqFreshProdType(hn: unknown, argc: unknown): unknown {
     (al_equal(argc, 2n) &&
       al_truthy(xaStrIn(hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))))) {
     return "u8-vec";
+  } else if (((al_equal(argc, 2n) && al_truthy(xaStrIn(hn, "vec-append", "vec-push", "vec-take", "vec-drop"))) ||
+    (al_equal(argc, 3n) && al_equal(hn, "vec-sub")) ||
+    (al_equal(argc, 1n) && al_equal(hn, "vec-tail")))) {
+    return "!vecx";
   } else {
     return null;
   }
 }
 
-/** Recognizes fresh-allocating SIMD builtins that only borrow their input vectors read-only. */
+/** Recognizes fresh-allocating vector/SIMD builtins that only borrow all their input arguments read-only. */
 export function xaUqFreshRoP(hn: unknown, argc: unknown): unknown {
-  return (
-    al_equal(argc, 2n)
-      ? xaStrIn(
-        hn,
-        "f64-vec-add",
-        "f64-vec-mul",
-        "f64-vec-scale",
-        "f32-vec-add",
-        "f32-vec-scale",
-        "i32-vec-add"
-      )
-      : null
+  return al_or(
+    (
+      al_equal(argc, 2n)
+        ? xaStrIn(
+          hn,
+          "f64-vec-add",
+          "f64-vec-mul",
+          "f64-vec-scale",
+          "f32-vec-add",
+          "f32-vec-scale",
+          "i32-vec-add",
+          "vec-append",
+          "vec-take",
+          "vec-drop"
+        )
+        : null
+    ),
+    () => (
+      (al_equal(argc, 3n) && al_equal(hn, "vec-sub")) ||
+      (al_equal(argc, 1n) && al_equal(hn, "vec-tail"))
+    )
   );
 }
 
@@ -1501,6 +1583,19 @@ export function xaUqEvalRoArgs(args: unknown, env: unknown, dead: unknown, uid: 
 }
 
 /**
+ * Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only, treats the pushed element `x` as a storing
+ * position (rejecting `&T` borrows and consuming `!T` owners), guards `v` against sibling consumption, and returns fresh.
+ */
+export function xaUqEvalVecPush(bhn: unknown, args: unknown, env: unknown, dead: unknown, uid: unknown, kstk: unknown, state: unknown): unknown {
+  const roArg = [nth(0n, args)];
+  const bs = xaUqCollectRoBorrows(roArg, env, null);
+  const rbase = xaUqVecxResBase(args, env);
+  const k1 = cons([sym("ret-fresh"), rbase], kstk);
+  const k2 = ((bs === null) ? k1 : cons([sym("chk-borrows"), bs], k1));
+  return xaUqEvalRoArgsLoop(roArg, env, dead, uid, cons([sym("call-arg"), null, [nth(1n, args)], 1n, null, bhn, env], k2), state);
+}
+
+/**
  * Call dispatcher for the uniqueness checker handling parallel ops, user fns with `!T` params/returns,
  * read-only borrows, updaters, and fresh constructors.
  */
@@ -1562,6 +1657,8 @@ export function xaUqEvalCall(hn: unknown, args: unknown, borrowP: unknown, env: 
             return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-err")], kstk), state);
           } else if ((al_equal(argc, 2n) && al_equal(bhn, "vec-make"))) {
             return xaUqEvalFnArgs([head(args)], 0n, null, bhn, env, dead, uid, cons([sym("vmk-init"), nth(1n, args), env], kstk), state);
+          } else if ((al_equal(argc, 2n) && al_equal(bhn, "vec-push"))) {
+            return xaUqEvalVecPush(bhn, args, env, dead, uid, kstk, state);
           } else if (al_truthy(xaUqApplyVecP(bhn, args, env, state))) {
             return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state);
           } else if (((al_equal(argc, 1n) && al_truthy(xaUqRo1argP(bhn))) ||
@@ -1581,10 +1678,11 @@ export function xaUqEvalCall(hn: unknown, args: unknown, borrowP: unknown, env: 
             } else {
               const fprod = xaUqFreshProdType(bhn, argc);
               if ((!(fprod === null))) {
+                const rbase = (al_equal(fprod, "!vecx") ? xaUqVecxResBase(args, env) : fprod);
                 if (al_truthy(xaUqFreshRoP(bhn, argc))) {
-                  return xaUqEvalRoArgs(args, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state);
+                  return xaUqEvalRoArgs(args, env, dead, uid, cons([sym("ret-fresh"), rbase], kstk), state);
                 } else {
-                  return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-fresh"), fprod], kstk), state);
+                  return xaUqEvalFnArgs(args, 0n, null, bhn, env, dead, uid, cons([sym("ret-fresh"), rbase], kstk), state);
                 }
               } else {
                 const _qchk = (

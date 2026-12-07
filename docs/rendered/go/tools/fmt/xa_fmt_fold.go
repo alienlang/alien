@@ -547,40 +547,109 @@ func xafIsCoreSymP(s any) any {
 																	return alOr(
 																		xafPureOpP(s),
 																		func() any {
-																			return (alEqual(s, "f64/") ||
-																				alEqual(s, "bytes-concat") ||
-																				alEqual(s, "bytes-find-byte") ||
-																				alEqual(s, "string-find") ||
-																				alEqual(s, "char-code-at") ||
-																				alEqual(s, "read-file") ||
-																				alEqual(s, "write-file") ||
-																				alEqual(s, "map-keys") ||
-																				alEqual(s, "map-len") ||
-																				alEqual(s, "map-get") ||
-																				alEqual(s, "map-has") ||
-																				alEqual(s, "map-put") ||
-																				alEqual(s, "map-del") ||
-																				alEqual(s, "make-map") ||
-																				alEqual(s, "vec-len") ||
-																				alEqual(s, "vec-ref") ||
-																				alEqual(s, "pvecp") ||
-																				alEqual(s, "pvec-empty") ||
-																				alEqual(s, "pvec-len") ||
-																				alEqual(s, "pvec-ref") ||
-																				alEqual(s, "pvec-set") ||
-																				alEqual(s, "pvec-push") ||
-																				alEqual(s, "i64") ||
-																				alEqual(s, "f64") ||
-																				alEqual(s, "num") ||
-																				alEqual(s, "number") ||
-																				alEqual(s, "bool") ||
-																				alEqual(s, "any") ||
-																				alEqual(s, "pvec") ||
-																				alEqual(s, "f64-vec") ||
-																				alEqual(s, "i64-vec") ||
-																				alEqual(s, "f32-vec") ||
-																				alEqual(s, "i32-vec") ||
-																				alEqual(s, "u8-vec"))
+																			return alOr(
+																				alEqual(s, "f64/"),
+																				func() any {
+																					return alOr(
+																						alEqual(s, "bytes-concat"),
+																						func() any {
+																							return alOr(
+																								alEqual(s, "bytes-find-byte"),
+																								func() any {
+																									return alOr(
+																										alEqual(s, "string-find"),
+																										func() any {
+																											return alOr(
+																												alEqual(s, "char-code-at"),
+																												func() any {
+																													return alOr(
+																														alEqual(s, "read-file"),
+																														func() any {
+																															return alOr(
+																																alEqual(s, "write-file"),
+																																func() any {
+																																	return alOr(
+																																		alEqual(s, "map-keys"),
+																																		func() any {
+																																			return alOr(
+																																				alEqual(s, "map-len"),
+																																				func() any {
+																																					return alOr(
+																																						alEqual(s, "map-get"),
+																																						func() any {
+																																							return alOr(
+																																								alEqual(s, "map-has"),
+																																								func() any {
+																																									return alOr(
+																																										alEqual(s, "map-put"),
+																																										func() any {
+																																											return alOr(
+																																												alEqual(s, "map-del"),
+																																												func() any {
+																																													return alOr(
+																																														alEqual(s, "make-map"),
+																																														func() any {
+																																															return alOr(
+																																																alEqual(s, "vec-len"),
+																																																func() any {
+																																																	return alOr(
+																																																		alEqual(s, "vec-ref"),
+																																																		func() any {
+																																																			return alOr(
+																																																				xafT21VecBuiltinP(s),
+																																																				func() any {
+																																																					return (alEqual(s, "pvecp") ||
+																																																						alEqual(s, "pvec-empty") ||
+																																																						alEqual(s, "pvec-len") ||
+																																																						alEqual(s, "pvec-ref") ||
+																																																						alEqual(s, "pvec-set") ||
+																																																						alEqual(s, "pvec-push") ||
+																																																						alEqual(s, "i64") ||
+																																																						alEqual(s, "f64") ||
+																																																						alEqual(s, "num") ||
+																																																						alEqual(s, "number") ||
+																																																						alEqual(s, "bool") ||
+																																																						alEqual(s, "any") ||
+																																																						alEqual(s, "pvec") ||
+																																																						alEqual(s, "f64-vec") ||
+																																																						alEqual(s, "i64-vec") ||
+																																																						alEqual(s, "f32-vec") ||
+																																																						alEqual(s, "i32-vec") ||
+																																																						alEqual(s, "u8-vec"))
+																																																				},
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
 																		},
 																	)
 																},
@@ -3434,6 +3503,8 @@ func xafXformTypeNode(nd any, bound any, flags any) (any, any) {
 				}
 			} else if alTruthy(xafT15RecordHeadP(hn)) {
 				return xafT15XformRecordType(nd, items, bound, flags, src)
+			} else if ((!(hn == nil)) && alTruthy(xafT21VecnHeadP(hn))) {
+				return xafT21XformVecnType(nd, items, bound, flags, src)
 			} else if ((alEqual(hn, "fn") || alEqual(hn, "function")) && pairp(alTail(items))) {
 				return xafXformFnType(nd, items, bound, flags)
 			} else if alEqual(hn, "quote") {
@@ -3555,6 +3626,18 @@ func xafTypeHasWrapP(nd any, tmap any) any {
 				return true
 			} else if alTruthy(xafT15RecordHeadP(hn)) {
 				return true
+			} else if ((!(hn == nil)) && alTruthy(xafT21VecnHeadP(hn))) {
+				return alAnd(
+					xafT21PolyVecHeadP(hn),
+					func() any {
+						return alAnd(
+							pairp(alTail(items)),
+							func() any {
+								return xafTypeHasWrapP(xafItemNode(alHead(alTail(items))), tmap)
+							},
+						)
+					},
+				)
 			} else {
 				return xafAnyP(
 					alTail(items),

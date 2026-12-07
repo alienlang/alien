@@ -510,7 +510,7 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any,
 				if (n == 1) {
 					return xaeValidateTypeExpr(alHead(args), smap, tpset, effset, true, nil)
 				} else if alTruthy(xaeVecLenFormP(args, n, "!vec")) {
-					xaeT12ChkLenvarScope(alHead(alTail(args)), tpset, texpr)
+					xaeT21ChkLenScope(alHead(alTail(args)), tpset, texpr)
 					return xaeValidateTypeExpr(alHead(args), smap, tpset, effset, true, nil)
 				} else {
 					return xaeRaise("Type error: !vec expects 1 type argument")
@@ -523,7 +523,7 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any,
 				}
 			} else if (alTruthy(isb) && alTruthy(xaeTypedVecHeadP(s))) {
 				if alTruthy(xaeTypedVecLenFormP(args, n, alCat("!", s))) {
-					return xaeT12ChkLenvarScope(alHead(args), tpset, texpr)
+					return xaeT21ChkLenScope(alHead(args), tpset, texpr)
 				} else {
 					return xaeRaise(alCat("Type error: uniqueness annotation !", s, " cannot be parameterized"))
 				}
@@ -533,14 +533,14 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any,
 				if (n == 1) {
 					return xaeValidateTypeExpr(alHead(args), smap, tpset, effset, true, nil)
 				} else if alTruthy(xaeVecLenFormP(args, n, "vec")) {
-					xaeT12ChkLenvarScope(alHead(alTail(args)), tpset, texpr)
+					xaeT21ChkLenScope(alHead(alTail(args)), tpset, texpr)
 					return xaeValidateTypeExpr(alHead(args), smap, tpset, effset, true, nil)
 				} else {
 					return xaeRaise("Type error: vec expects 1 type argument")
 				}
 			} else if alTruthy(xaeTypedVecHeadP(s)) {
 				if alTruthy(xaeTypedVecLenFormP(args, n, s)) {
-					return xaeT12ChkLenvarScope(alHead(args), tpset, texpr)
+					return xaeT21ChkLenScope(alHead(args), tpset, texpr)
 				} else {
 					return xaeRaise(alCat("Type error: type ", s, " expects 0 type arguments, got ", alStr(n)))
 				}
@@ -2253,6 +2253,8 @@ func xaeNormType(typ0 any, tpset any, smap any) any {
 			as := alTail(typ)
 			if (!(xaeProperListLenLoop(as, 0) == 2)) {
 				return "vec"
+			} else if pairp(alHead(alTail(as))) {
+				return xaeT21NormVecLen("vec", alHead(alTail(as)))
 			} else if alTruthy(xaeT12LenSymP(alHead(alTail(as)))) {
 				return xaeT12LenvarPt("vec", alHead(alTail(as)))
 			} else if alTruthy(xaeVecLenOkP(alHead(alTail(as)))) {
@@ -2264,6 +2266,8 @@ func xaeNormType(typ0 any, tpset any, smap any) any {
 			as := alTail(typ)
 			if (!(xaeProperListLenLoop(as, 0) == 1)) {
 				return hs
+			} else if pairp(alHead(as)) {
+				return xaeT21NormVecLen(hs, alHead(as))
 			} else if alTruthy(xaeT12LenSymP(alHead(as))) {
 				return xaeT12LenvarPt(hs, alHead(as))
 			} else if alTruthy(xaeVecLenOkP(alHead(as))) {
@@ -2453,6 +2457,8 @@ func xaeTypeExpectedName(pt any) string {
 		return alCat("(? (", xaeTypeExpectedName(alTail(pt)), "))")
 	} else if pairp(pt) {
 		return alStr(alHead(pt))
+	} else if alTruthy(xaeT21VlinPtP(pt)) {
+		return xaeT21VlinPtName(pt)
 	} else if alTruthy(xaeStrPfxP(pt, "vecn:")) {
 		return alCat("(vec _ ", alSub(pt, 5, alLen(pt)), ")")
 	} else if alTruthy(xaeStrPfxP(pt, "f64vn:")) {
@@ -2486,7 +2492,9 @@ func xaeTypeExpectedName(pt any) string {
 
 // Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, tuple, future, optional, and i64 checks.
 func xaeTypeOkP(pt any, v any, smap any) any {
-	if alEqual(pt, 0) {
+	if alTruthy(xaeT21RetPtP(pt)) {
+		return xaeT21RetOkP(pt, v)
+	} else if alEqual(pt, 0) {
 		return true
 	} else if alEqual(pt, "any") {
 		return true
@@ -2608,6 +2616,8 @@ func xaeTypeOkP(pt any, v any, smap any) any {
 		return f64Vecp(v)
 	} else if alEqual(pt, "i64raw") {
 		return xaeFix64p(v)
+	} else if alTruthy(xaeT21VlinPtP(pt)) {
+		return xaeT21VlinKindOkP(pt, v)
 	} else if alTruthy(xaeStrPfxP(pt, "vecn:")) {
 		n := xaeParseUintLoop(pt, 5, alLen(pt), 0)
 		return alAnd(

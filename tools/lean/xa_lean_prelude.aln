@@ -2448,7 +2448,8 @@
     (cons "Text" (xal-emit-prelude-strings))
     (cons "" (cat (xal-emit-prelude-bytes) (xal-emit-prelude-indexed-containers)))
     (cons "Text" (xal-emit-prelude-printing))
-    (cons "" (xal-emit-prelude-t18))))
+    (cons "" (xal-emit-prelude-t18))
+    (cons "" (xal-emit-prelude-t21c))))
 
 ;; Emit the full prelude in its original declaration order for ordinary extraction.
 (def xal-emit-prelude-body () -> str
@@ -2491,7 +2492,8 @@
       "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail "
       "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym "
       (xal-emit-prelude-bytes-exports)
-      (xal-emit-prelude-t18-exports))))
+      (xal-emit-prelude-t18-exports)
+      (xal-emit-prelude-t21c-exports))))
 
 ;; Emits a self-test header importing the precompiled AlienPrelude .olean and re-exporting all prelude names into mod-name.
 (def xal-emit-prelude-import (mod-name)

@@ -617,7 +617,7 @@ func xaAirLDualSplit(defs any, rdefs any, duals any, cmod any, acc any) any {
 func xaAirLDualWrapper(d any, cmod any) any {
 	call := []any{alCons(alSym(xaAirLDualWname(nth(0, d))), xaAirLDualSyms(nth(9, d), nil))}
 	sgi := func() any { if (xaListLen(d) > 12) { return nth(12, d) }; return nil }()
-	body := func() any { if (sgi == nil) { return call }; return xaAirLCwRewrapBody([]any{call, nth(1, sgi), nth(2, sgi), nth(3, sgi)}, nil, cmod) }()
+	body := func() any { if (sgi == nil) { return call }; return xaAirLCwRewrapBody([]any{call, nth(1, sgi), nth(2, sgi), nth(3, sgi), nth(4, sgi)}, nil, cmod) }()
 	return xaDwsDefKeep(
 		d,
 		[]any{

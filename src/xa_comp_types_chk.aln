@@ -368,7 +368,8 @@
          (mset (vec-ref state 4))
          (pval (xa-gtyp-primary-type val (car dyn)))
          (btyp (xa-gtyp-bind-val-type vn pval bgid mset (car dyn) state))
-         (nenv (xa-gtyp-env-put-alias vn btyp rhs0 oenv mset cenv)))
+         (nenv (xa-vlu-env-bind-len vn rhs0 oenv mset state (car dyn)
+                 (xa-gtyp-env-put-alias vn btyp rhs0 oenv mset cenv))))
     (if (null btodo)
       (xa-gtyp-eval bprog nenv rem state dyn)
       (let* ((bn (car btodo))
@@ -387,7 +388,8 @@
          (mset (vec-ref state 4))
          (pval (xa-gtyp-primary-type val (car dyn)))
          (btyp (xa-gtyp-bind-val-type vn pval bgid mset (car dyn) state))
-         (nenv (xa-gtyp-env-put-alias vn btyp rhs0 cenv mset cenv)))
+         (nenv (xa-vlu-env-bind-len vn rhs0 cenv mset state (car dyn)
+                 (xa-gtyp-env-put-alias vn btyp rhs0 cenv mset cenv))))
     (if (null btodo)
       (xa-gtyp-eval bprog nenv rem state dyn)
       (let* ((bn (car btodo))
@@ -534,8 +536,10 @@
            (er (xa-gtyp-eval (nth 1 b) evalenv nil state dyn))
            (tb (xa-gtyp-primary-type (car er) (car (cdr er))))
            (dyn1 (cdr er))
-           (tbind (xa-gtyp-bind-val-type vn tb bgid (vec-ref state 4) (car dyn1) state)))
-      (xa-gtyp-chk-let-bnds (cdr bnds) isstar oenv (xa-gtyp-env-put-alias vn tbind (nth 1 b) evalenv (vec-ref state 4) cenv) state dyn1))))
+           (tbind (xa-gtyp-bind-val-type vn tb bgid (vec-ref state 4) (car dyn1) state))
+           (nenv (xa-vlu-env-bind-len vn (nth 1 b) evalenv (vec-ref state 4) state (car dyn1)
+                   (xa-gtyp-env-put-alias vn tbind (nth 1 b) evalenv (vec-ref state 4) cenv))))
+      (xa-gtyp-chk-let-bnds (cdr bnds) isstar oenv nenv state dyn1))))
 
 ;; Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
 ;; test's generic type `tt` without a `(? T)` wrapper must fit `exp`; a `nil`-typed test never takes the clause.
@@ -929,7 +933,8 @@
 (def xa-gtyp-infer-one (fn params body ptypes sktmap funs ft2 st0 mset grtbl wlim w)
   (let* ((env0 (xa-gtyp-env-bind-params params ptypes (cons nil nil)))
          (state (xa-gtyp-make-state fn funs ft2 st0 mset grtbl t sktmap wlim))
-         (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (xa-gtyp-init-dyn st0 wlim w)))
+         (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state
+               (xa-vlu-with-facts (xa-gtyp-init-dyn st0 wlim w) ptypes nil)))
          (w1 (if (null wlim) w (cdr (cdr er))))
          (inf0 (xa-gtyp-resolve-eval (car er) (car (cdr er)) nil))
          (inf
@@ -1155,7 +1160,8 @@
                (mset (get msets fn))
                (env0 (xa-gtyp-env-bind-params params ptypes (cons nil nil)))
                (state (xa-gtyp-make-state fn funs ft2 st0 mset grtbl nil sktmap wlim))
-               (dyn0 (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq body env0 ret nil) state (xa-gtyp-init-dyn st0 wlim w)))
+               (dyn0 (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq body env0 ret nil) state
+                       (xa-vlu-with-facts (xa-gtyp-init-dyn st0 wlim w) ptypes ret)))
                (dyn (xa-gtyp-eff-tp-drain state dyn0)))
           (xa-gtyp-chk-defuns-idx (cdr names) funs ft2 st0 has-gen gidx midx tpidx efidx fnidx msets grtbl wlim
             (if (null wlim) w (cdr dyn))))))))

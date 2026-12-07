@@ -1477,6 +1477,7 @@ function xaScanDefun(f, isloc, rem, mod) {
   const rawret = head(retsp);
   const retpred = tail(retsp);
   const rtype = (al_truthy(head(sig)) ? xaNormTypeValIn(rawret, stypes, true, fntpset, true) : 0n);
+  const _lin = xaVlinCheckSignature(params, ptypes, rtype, rawptypes, rawret);
   const _effok = (
     (al_truthy(hastyp) || al_truthy(head(sig)) || al_truthy(xaListHasNonnilP(rawptypes)))
       ? xaValidateFnTypeEffs((al_truthy(head(sig)) ? cons(rawret, rawptypes) : rawptypes), fneffset)

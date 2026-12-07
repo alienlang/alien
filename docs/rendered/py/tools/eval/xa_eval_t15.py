@@ -353,6 +353,7 @@ def xae_t15_validate_rec_fields(fields, smap, tpset, effset, depth: int) -> bool
         return True
     else:
         ft = al_at(head(fields), 2)
+        xae_t21_chk_rec_field_no_lin(ft)
         xae_validate_type_expr(ft, smap, tpset, effset, True, None)
         xae_t15_chk_rec_depth(ft, smap, tpset, al_wrap((depth + 1)))
         return xae_t15_validate_rec_fields(tail(fields), smap, tpset, effset, depth)
@@ -490,6 +491,8 @@ def xae_t15_pt_to_sexp(pt):
         return [sym("i32-vec"), xae_parse_uint_loop(pt, 6, al_len(pt), 0)]
     elif al_truthy(xae_str_pfx_p(pt, "u8vn:")):
         return [sym("u8-vec"), xae_parse_uint_loop(pt, 5, al_len(pt), 0)]
+    elif al_truthy(xae_t12_lenvar_pt_p(pt)):
+        return xae_t21_lenvar_to_sexp(pt)
     elif al_truthy(xae_str_pfx_p(pt, "opt:")):
         inn = xae_opt_inner_pt(pt)
         return [sym("?"), xae_t15_pt_to_sexp(inn)]

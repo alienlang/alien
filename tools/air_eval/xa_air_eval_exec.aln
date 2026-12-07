@@ -172,6 +172,9 @@
                   (let ((nv (xaire-list-to-vec (xaire-href-vec-to-list mem addr 0 vlen nil))))
                     (values t (list (xaire-wrap-arena (vec-set nv idx (nth 2 vals)) astk)))))))
              (t (xaire-trap "type" (cat rname " expects vec or struct")))))))
+      (("rt_b_vecx_append" "rt_b_vecx_push" "rt_b_vecx_sub"
+        "rt_b_vecx_take" "rt_b_vecx_drop" "rt_b_vecx_tail")
+       (xaire-rt-vecx rname vals st))
       ("rt_b_string_eq_at" (xaire-rt-string-eq-at vals dgen mem))
       ("rt_b_string_join" (xaire-rt-string-join vals dgen mem astk))
       ("rt_b_string_length"

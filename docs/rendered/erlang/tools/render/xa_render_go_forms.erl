@@ -1859,9 +1859,10 @@ xar_go_render_prelude(Body) ->
         true -> al_put(U4, "AlPair", true);
         false -> U4
     end,
-    case (al_len(maps:keys(U5)) =:= 0) of
+    T21 = xar_t21_go_prelude(Body),
+    case ((al_len(maps:keys(U5)) =:= 0) andalso (al_len(T21) =:= 0)) of
         true -> "";
-        false -> ("// Alien semantics helpers used below\n" ++ xar_go_prelude_code(U5) ++ "\n")
+        false -> ("// Alien semantics helpers used below\n" ++ xar_go_prelude_code(U5) ++ T21 ++ "\n")
     end.
 
 %% Emit the Go view summary header comment, optional effect list, and `package <name>` declaration.

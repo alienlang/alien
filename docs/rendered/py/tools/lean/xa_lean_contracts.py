@@ -556,7 +556,9 @@ def xal_contract_term_struct(hd, args, len_2, vt, tsigs, tenv, expected_k, sop, 
 # Check i64-vector operations against index, length, and element facts in contracts.
 # local
 def xal_contract_term_i64_vectors(hd, args, len_2, vt, tsigs, tenv, expected_k, vmap, sop, smap, dmap):
-    if (al_eq(hd, sym("i64-vec-len")) and al_num_eq(len_2, 1)):
+    if al_truthy(xal_t21c_vecx_op_p(hd)):
+        return xal_t21c_typed_expr(hd, args, len_2, vt, tsigs, tenv, True)
+    elif (al_eq(hd, sym("i64-vec-len")) and al_num_eq(len_2, 1)):
         r = xal_contract_term(head(args), vt, tsigs, tenv, sym("i64vec"))
         if ((not (r is None)) and al_truthy(xaln_tag_p(r, sym("i64vec")))):
             return cons(sym("int"), ("(aI64VecLenTyped " + tail(r) + ")"))
@@ -1838,7 +1840,8 @@ def xal_try_emit_typed_defun(d, tsigs, tenv, cg, nf, is_rec, in_mutual):
                                 )
                                 if ((not al_truthy(is_rec)) and
                                     (not al_truthy(xal_str_contains_p(emit_body, "aVecSetChecked"))) and
-                                    (not al_truthy(xal_str_contains_p(emit_body, "aMapPutChecked"))))
+                                    (not al_truthy(xal_str_contains_p(emit_body, "aMapPutChecked"))) and
+                                    (not al_truthy(xal_t21c_checked_body_p(emit_body))))
                                 else ""
                             )
                             tsimp_attr = (
@@ -1847,7 +1850,8 @@ def xal_try_emit_typed_defun(d, tsigs, tenv, cg, nf, is_rec, in_mutual):
                                     (al_len(emit_body) < 512) and
                                     al_num_eq(al_len(inv_thm), 0) and
                                     (not al_truthy(xal_str_contains_p(emit_body, "aVecSetChecked"))) and
-                                    (not al_truthy(xal_str_contains_p(emit_body, "aMapPutChecked"))))
+                                    (not al_truthy(xal_str_contains_p(emit_body, "aMapPutChecked"))) and
+                                    (not al_truthy(xal_t21c_checked_body_p(emit_body))))
                                 else ""
                             )
                             tdef = (

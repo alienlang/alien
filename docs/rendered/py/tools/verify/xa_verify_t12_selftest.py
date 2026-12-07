@@ -439,9 +439,13 @@ def xan_st_t12_sym_polyvec_refine():
         if al_truthy(head(gr))
         else None
     )
-    return xan_st_report(
-        "t12-sym-polyvec-refine",
-        ok,
-        (("positive suite failed: " + str(tail(gr))) if (not al_truthy(head(gr))) else (("negative suite failed: " + str(tail(br))) if (not al_truthy(head(br))) else (("counted symbol-union positive failed: " + str(tail(cnt))) if (not al_truthy(head(cnt))) else (("counted field-invariant positive failed: " + str(tail(cnt6))) if (not al_truthy(head(cnt6))) else (("closed-union case equivalence failed: " + str(tail(eq1))) if (not al_truthy(head(eq1))) else (("length-indexed equivalence failed: " + str(tail(eq2))) if (not al_truthy(head(eq2))) else (("match-binder equivalence failed: " + str(tail(eq3))) if (not al_truthy(head(eq3))) else ("a drifted closed-union case body was accepted as equivalent" if al_truthy(head(eqb1)) else ("a drifted match-binder body was accepted as equivalent" if al_truthy(head(eqb2)) else ("positive=" + str(tail(gr)) + " rejected=" + str(tail(br)) + "/" + str(tail(br)) + " case_vcs=" + str(al_at(tail(cnt), 3)) + " case_kernel_certs=" + str(al_at(tail(cnt), 4)) + " field_vcs=" + str(al_at(tail(cnt6), 3)) + " field_kernel_certs=" + str(al_at(tail(cnt6), 4)) + " equiv_valid=3/3 equiv_bad_rejected=2/2"))))))))))
+    return (
+        xan_st_t21c_vecn()
+        if al_truthy(xan_st_report(
+            "t12-sym-polyvec-refine",
+            ok,
+            (("positive suite failed: " + str(tail(gr))) if (not al_truthy(head(gr))) else (("negative suite failed: " + str(tail(br))) if (not al_truthy(head(br))) else (("counted symbol-union positive failed: " + str(tail(cnt))) if (not al_truthy(head(cnt))) else (("counted field-invariant positive failed: " + str(tail(cnt6))) if (not al_truthy(head(cnt6))) else (("closed-union case equivalence failed: " + str(tail(eq1))) if (not al_truthy(head(eq1))) else (("length-indexed equivalence failed: " + str(tail(eq2))) if (not al_truthy(head(eq2))) else (("match-binder equivalence failed: " + str(tail(eq3))) if (not al_truthy(head(eq3))) else ("a drifted closed-union case body was accepted as equivalent" if al_truthy(head(eqb1)) else ("a drifted match-binder body was accepted as equivalent" if al_truthy(head(eqb2)) else ("positive=" + str(tail(gr)) + " rejected=" + str(tail(br)) + "/" + str(tail(br)) + " case_vcs=" + str(al_at(tail(cnt), 3)) + " case_kernel_certs=" + str(al_at(tail(cnt), 4)) + " field_vcs=" + str(al_at(tail(cnt6), 3)) + " field_kernel_certs=" + str(al_at(tail(cnt6), 4)) + " equiv_valid=3/3 equiv_bad_rejected=2/2"))))))))))
+        ))
+        else None
     )
 

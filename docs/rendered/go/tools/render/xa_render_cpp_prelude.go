@@ -844,13 +844,7 @@ func xarCppPreludeSequences(used map[any]any) string {
 			"  return c;\n",
 			"}\n",
 		),
-		"al_vec_push"(
-			"template <typename C, typename V> inline C al_vec_push(C c, V&& v) {\n",
-			"  if constexpr (requires { typename C::value_type; c.push_back(static_cast<typename C::value_type>(v)); }) c.push_back(static_cast<typename C::value_type>(std::forward<V>(v)));\n",
-			"  else { (void)v; }\n",
-			"  return c;\n",
-			"}\n",
-		),
+		"al_vec_push"(xarT21CppVecPushDef()),
 		"al_vec_dot"(
 			"template <typename C> inline auto al_vec_dot(const C& a, const C& b) {\n",
 			"  using E = typename std::decay_t<C>::value_type;\n",
@@ -1440,10 +1434,11 @@ func xarCppRenderPrelude(body any) any {
 		alHas(u7, "al_jit_call") ||
 		alHas(u7, "al_assoc"))
 	u8 := func() any { if alTruthy(needsVal) { return alPut(u7, "AlVal", true) }; return u7 }()
-	if (alLen(mapKeys(u8)) == 0) {
+	t21 := xarT21CppPrelude(body)
+	if ((alLen(mapKeys(u8)) == 0) && (alLen(t21) == 0)) {
 		return ""
 	} else {
-		return alCat("// Alien C++20 lightweight runtime declarations\n", xarCppPreludeCode(u8), "\n")
+		return alCat("// Alien C++20 lightweight runtime declarations\n", xarCppPreludeCode(u8), t21, "\n")
 	}
 }
 

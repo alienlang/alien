@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 130 fns, 0 structs | 7 effectful]
+// [Alien pure view (js) | 152 fns, 0 structs | 7 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1992,62 +1992,427 @@ function xaXaoDbasePinOkP(m) {
   );
 }
 
-/** Validate that every XAO interface item is a well-formed `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd "name")` tuple. */
-function xaXaoChkIfitems(xs) {
+/** Recognizes parameterized `vec` heads (bare, unique `!`, borrowed `&`) whose 3-element form carries a length slot. */
+function xaXaoT21VecHeadP(hs) {
+  return (al_equal(hs, "vec") || (al_equal(hs, "!vec") || al_equal(hs, "&vec")));
+}
+
+/** Recognizes the five packed length-indexed vector heads in bare, unique `!`, and borrowed `&` spellings. */
+function xaXaoT21LenvecHeadP(hs) {
+  return (
+    al_equal(hs, "f64-vec") ||
+    (
+      al_equal(hs, "i64-vec") ||
+      (
+        al_equal(hs, "f32-vec") ||
+        (
+          al_equal(hs, "i32-vec") ||
+          (
+            al_equal(hs, "u8-vec") ||
+            (
+              al_equal(hs, "!f64-vec") ||
+              (
+                al_equal(hs, "!i64-vec") ||
+                (
+                  al_equal(hs, "!f32-vec") ||
+                  (
+                    al_equal(hs, "!i32-vec") ||
+                    (
+                      al_equal(hs, "!u8-vec") ||
+                      (
+                        al_equal(hs, "&f64-vec") ||
+                        (
+                          al_equal(hs, "&i64-vec") ||
+                          (al_equal(hs, "&f32-vec") || (al_equal(hs, "&i32-vec") || al_equal(hs, "&u8-vec")))
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Recognizes structural record type heads (bare, unique `!`, borrowed `&`). */
+function xaXaoT21RecHeadP(hs) {
+  return (al_equal(hs, "record") || (al_equal(hs, "!record") || al_equal(hs, "&record")));
+}
+
+/** Returns the compound length AST of a direct length-indexed vector type, or nil when atomic or not a vector type. */
+function xaXaoT21DirectVlinLen(ty) {
+  if ((pairp(ty) && al_truthy(xaProperListP(ty)) && symbolp(head(ty)) && (!(head(ty) === null)))) {
+    const hs = stringDowncase(al_str(head(ty)));
+    if ((al_truthy(xaXaoT21VecHeadP(hs)) && al_equal(xaListLen(ty), 3n) && pairp(nth(2n, ty)))) {
+      return nth(2n, ty);
+    } else if ((al_truthy(xaXaoT21LenvecHeadP(hs)) && al_equal(xaListLen(ty), 2n) && pairp(nth(1n, ty)))) {
+      return nth(1n, ty);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Pushes record field types onto `stk`, rejecting any direct compound vector length in a record field with C9. */
+function xaXaoT21RecFieldsPush(items, stk) {
+  if ((pairp(items) === null)) {
+    return stk;
+  } else if ((symbolp(head(items)) &&
+    (!(head(items) === null)) &&
+    al_equal(stringDowncase(al_str(head(items))), "&open"))) {
+    return stk;
+  } else {
+    const it = head(items);
+    const fty = (((pairp(it) && pairp(tail(it))) === null) ? null : (pairp(tail(tail(it))) ? nth(2n, it) : nth(1n, it)));
+    const bad = xaXaoT21DirectVlinLen(fty);
+    if ((!(bad === null))) {
+      throw new Error(("Type error: record field length " + (xaStdFormatSexp(bad) + " must be a length variable or a literal")));
+    } else {
+      return xaXaoT21RecFieldsPush(tail(items), ((fty === null) ? stk : cons(fty, stk)));
+    }
+  }
+}
+
+/** Pushes associated-type RHS types of a `(dyn (Trait ...))` spec onto `stk`. */
+function xaXaoT21DynPush(items, stk) {
+  if ((pairp(items) === null)) {
+    return stk;
+  } else if ((pairp(head(items)) &&
+    al_truthy(xaProperListP(head(items))) &&
+    al_equal(xaListLen(head(items)), 3n) &&
+    symbolp(head(head(items))) &&
+    al_equal(al_str(head(head(items))), "="))) {
+    return xaXaoT21DynPush(tail(items), cons(nth(2n, head(items)), stk));
+  } else {
+    return xaXaoT21DynPush(tail(items), stk);
+  }
+}
+
+/** Validates and reports whether a descriptor string carries an internal `#L:` compound linear length suffix. */
+function xaXaoT21DescStrP(s) {
+  const idx = stringFind(s, "#L:", 0n);
+  if ((idx < 0n)) {
+    return null;
+  } else {
+    const slot = xaVlinDescParse(al_sub(s, idx, al_len(s)));
+    if ((slot === null)) {
+      throw new Error("Malformed XAO interface meta item");
+    } else {
+      return true;
+    }
+  }
+}
+
+/** Walks a type worklist, re-validating every compound length via `xa-vlin-parse` and returning true if any Wave-T21 length occurs. */
+function xaXaoT21TypesChk(stk, found) {
+  if ((stk === null)) {
+    return found;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (stringp(x)) {
+      return xaXaoT21TypesChk(rem, (al_truthy(found) ? found : xaXaoT21DescStrP(x)));
+    } else if (((pairp(x) ? xaProperListP(x) : null) === null)) {
+      return xaXaoT21TypesChk(rem, found);
+    } else if (((symbolp(head(x)) && al_bool((!(head(x) === null)))) === null)) {
+      return xaXaoT21TypesChk(xaAppendFast(x, rem), found);
+    } else {
+      const hs = stringDowncase(al_str(head(x)));
+      if (al_equal(hs, "quote")) {
+        return xaXaoT21TypesChk(rem, found);
+      } else if ((al_truthy(xaXaoT21VecHeadP(hs)) && al_equal(xaListLen(x), 3n))) {
+        if (pairp(nth(2n, x))) {
+          const _v = xaVlinParse(nth(2n, x));
+          return xaXaoT21TypesChk(cons(nth(1n, x), rem), true);
+        } else {
+          return xaXaoT21TypesChk(cons(nth(1n, x), rem), found);
+        }
+      } else if ((al_truthy(xaXaoT21LenvecHeadP(hs)) && al_equal(xaListLen(x), 2n))) {
+        if (pairp(nth(1n, x))) {
+          const _v = xaVlinParse(nth(1n, x));
+          return xaXaoT21TypesChk(rem, true);
+        } else {
+          return xaXaoT21TypesChk(rem, found);
+        }
+      } else if (al_truthy(xaXaoT21RecHeadP(hs))) {
+        return xaXaoT21TypesChk(xaXaoT21RecFieldsPush(tail(x), rem), found);
+      } else if ((al_equal(hs, "fn") && pairp(tail(x)) && pairp(tail(tail(x))))) {
+        const rem1 = cons(nth(2n, x), rem);
+        return xaXaoT21TypesChk((al_truthy(xaProperListP(nth(1n, x))) ? xaAppendFast(nth(1n, x), rem1) : rem1), found);
+      } else if ((al_equal(hs, "dyn") && pairp(tail(x)) && pairp(nth(1n, x)))) {
+        return xaXaoT21TypesChk(xaXaoT21DynPush(tail(nth(1n, x)), rem), found);
+      } else {
+        return xaXaoT21TypesChk(xaAppendFast(tail(x), rem), found);
+      }
+    }
+  }
+}
+
+/** Collects `:where` constraint type arguments from a generic `def` header tail onto `acc`. */
+function xaXaoT21WhereTypes(xs, acc) {
+  if ((pairp(xs) === null)) {
+    return acc;
+  } else if ((symbolp(head(xs)) &&
+    (!(head(xs) === null)) &&
+    al_equal(stringDowncase(al_str(head(xs))), ":where"))) {
+    return xaAppendFast(tail(xs), acc);
+  } else {
+    return xaXaoT21WhereTypes(tail(xs), acc);
+  }
+}
+
+/** Collects parameter types, return type, and `:where` constraint types of one `def`/`defun` form onto `acc`. */
+function xaXaoT21DefTypes(f, acc) {
+  if (((pairp(f) && (pairp(tail(f)) && pairp(tail(tail(f))))) === null)) {
+    return acc;
+  } else {
+    const hdr = nth(1n, f);
+    const a1 = (pairp(hdr) ? xaXaoT21WhereTypes(tail(hdr), acc) : acc);
+    const a2 = xaXifParamRawTypes(nth(2n, f), a1);
+    const sig = xaSplitDefunSig(tail(tail(tail(f))));
+    if ((al_truthy(head(sig)) && (!(stringp(nth(1n, sig)))))) {
+      return cons(nth(1n, sig), a2);
+    } else {
+      return a2;
+    }
+  }
+}
+
+/** Collects parameter and return types from every method tuple of a `__xa_trait_meta` or `__xa_trait_meta2` record. */
+function xaXaoT21TmethodsTypes(ms, acc) {
+  if ((pairp(ms) === null)) {
+    return acc;
+  } else {
+    const m = head(ms);
+    return xaXaoT21TmethodsTypes(tail(ms), (
+      (pairp(m) && pairp(tail(m)) && pairp(tail(tail(m))))
+        ? xaXifParamRawTypes(nth(1n, m), cons(nth(2n, m), acc))
+        : acc
+    ));
+  }
+}
+
+/** Collects associated-type RHS types from `__xa_impl_meta2` bindings onto `acc`. */
+function xaXaoT21BindsTypes(bs, acc) {
+  if ((pairp(bs) === null)) {
+    return acc;
+  } else {
+    return xaXaoT21BindsTypes(tail(bs), ((pairp(head(bs)) && pairp(tail(head(bs)))) ? cons(nth(1n, head(bs)), acc) : acc));
+  }
+}
+
+/** Collects descriptor codes from `__xa_data_meta` variant records and raw field types from `rawvars`. */
+function xaXaoT21DataTypes(vmeta, rawvars, acc) {
+  if (pairp(vmeta)) {
+    const v = head(vmeta);
+    return xaXaoT21DataTypes(tail(vmeta), rawvars, ((pairp(v) && (xaListLen(v) >= 4n) && pairp(nth(3n, v))) ? xaAppendFast(nth(3n, v), acc) : acc));
+  } else if (pairp(rawvars)) {
+    const v = head(rawvars);
+    return xaXaoT21DataTypes(null, tail(rawvars), ((pairp(v) && pairp(tail(v))) ? xaAppendFast(tail(v), acc) : acc));
+  } else {
+    return acc;
+  }
+}
+
+/** Collects signature types from a list of `def`/`defun` forms and a template `links` stub table onto `acc`. */
+function xaXaoT21DefsLinksTypes(defs, links, acc) {
+  if (pairp(defs)) {
+    return xaXaoT21DefsLinksTypes(tail(defs), links, xaXaoT21DefTypes(head(defs), acc));
+  } else if (pairp(links)) {
+    const e = head(links);
+    return xaXaoT21DefsLinksTypes(null, tail(links), (
+      (pairp(e) && (xaListLen(e) >= 6n) && pairp(nth(5n, e)))
+        ? xaXaoT21DefTypes(nth(5n, e), acc)
+        : acc
+    ));
+  } else {
+    return acc;
+  }
+}
+
+/** Extracts the type-position worklist of one XIF1 metadata record `m` for Pillar C validation and `t21` marker checks. */
+function xaXaoT21MetaTypes(m) {
+  const mh = stringDowncase(al_str(head(m)));
+  const ml = xaListLen(m);
+  if (al_equal(mh, "__xa_type_meta")) {
+    const a0 = ((ml >= 5n) ? [nth(4n, m)] : null);
+    if ((al_equal(ml, 6n) &&
+      pairp(nth(5n, m)) &&
+      symbolp(head(nth(5n, m))) &&
+      al_equal(stringDowncase(al_str(head(nth(5n, m)))), "ctr") &&
+      pairp(tail(nth(5n, m))))) {
+      return cons(nth(1n, nth(5n, m)), a0);
+    } else {
+      return a0;
+    }
+  } else if (al_equal(mh, "__xa_struct_meta")) {
+    const a0 = (((ml >= 4n) && pairp(nth(3n, m))) ? nth(3n, m) : null);
+    if (((ml >= 6n) && pairp(nth(5n, m)))) {
+      return xaAppendFast(nth(5n, m), a0);
+    } else {
+      return a0;
+    }
+  } else if (al_equal(mh, "__xa_data_meta")) {
+    return xaXaoT21DataTypes(((ml >= 4n) ? nth(3n, m) : null), ((ml >= 7n) ? nth(6n, m) : null), null);
+  } else if ((al_equal(mh, "__xa_trait_meta") || al_equal(mh, "__xa_trait_meta2"))) {
+    if ((ml >= 5n)) {
+      return xaXaoT21TmethodsTypes(nth(4n, m), null);
+    } else {
+      return null;
+    }
+  } else if (al_equal(mh, "__xa_impl_meta2")) {
+    if ((ml >= 6n)) {
+      return xaXaoT21BindsTypes(nth(5n, m), null);
+    } else {
+      return null;
+    }
+  } else if (al_equal(mh, "__xa_tgen_meta")) {
+    return xaXaoT21DefsLinksTypes(((ml >= 4n) ? [nth(3n, m)] : null), ((ml >= 5n) ? nth(4n, m) : null), null);
+  } else if (al_equal(mh, "__xa_pimpl_meta")) {
+    return xaXaoT21DefsLinksTypes(((ml >= 7n) ? nth(6n, m) : null), ((ml >= 8n) ? nth(7n, m) : null), null);
+  } else if (al_equal(mh, "__xa_tdef_meta")) {
+    return xaXaoT21DefsLinksTypes(((ml >= 5n) ? [nth(4n, m)] : null), ((ml >= 6n) ? nth(5n, m) : null), null);
+  } else {
+    return null;
+  }
+}
+
+/** Validates any Pillar C compound lengths in metadata form `m` and returns true when `m` requires the `t21` marker. */
+function xaXaoT21MetaNeedsP(m) {
+  return xaXaoT21TypesChk(xaXaoT21MetaTypes(m), null);
+}
+
+/** Validates any Pillar C compound lengths in signature stub `st` and returns true when `st` requires the `t21` marker. */
+function xaXaoT21StubNeedsP(st) {
+  return xaXaoT21TypesChk(xaXaoT21DefTypes(st, null), null);
+}
+
+/** Validates a `(xif-unit <index> <t21-p>)` producer boundary item. */
+function xaXaoT21UnitOkP(it) {
+  return (
+    pairp(tail(it)) &&
+    (
+      pairp(tail(tail(it))) &&
+      (
+        al_bool((tail(tail(tail(it))) === null)) &&
+        (
+          numberp(nth(1n, it)) &&
+          (
+            al_bool((f64p(nth(1n, it)) === null)) &&
+            (al_bool((nth(1n, it) >= 0n)) && (al_eq(nth(2n, it), true) || al_bool((nth(2n, it) === null))))
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Enforces that a Wave-T21 record belongs to a `(xif-unit <id> t)` producer group. */
+function xaXaoT21ChkMarker(need, inGrp, grpId, grpT21) {
+  if ((al_truthy(need) && ((inGrp === null) || (grpT21 === null)))) {
+    throw new Error(("cross-unit interface of " + ((al_truthy(inGrp) ? grpId : "unknown") + " uses Wave-T21 records without the t21 marker")));
+  } else {
+    return true;
+  }
+}
+
+/** Validates one `(xif-meta m)` payload and rejects forged `t21` markers inside a `nil`-boundary group. */
+function xaXaoChkMetaItemP(it, inGrp, grpT21) {
+  return (
+    pairp(tail(it))
+      ? (
+        (tail(tail(it)) === null)
+          ? (() => {
+            const m = nth(1n, it);
+            return (
+              pairp(m)
+                ? (
+                  symbolp(head(m))
+                    ? (() => {
+                      const mh = stringDowncase(al_str(head(m)));
+                      return (
+                        (!(al_truthy(inGrp) &&
+                          (grpT21 === null) &&
+                          al_equal(mh, "__xa_xif_feat") &&
+                          al_equal(tail(m), ["t21"])))
+                          ? (
+                            al_equal(mh, "__xa_struct_meta")
+                              ? true
+                              : (
+                                al_equal(mh, "__xa_data_meta")
+                                  ? true
+                                  : al_or(
+                                    (al_equal(mh, "__xa_data_base") ? xaXaoDbasePinOkP(m) : null),
+                                    () => al_or(
+                                      (al_equal(mh, "__xa_type_meta") ? xaTaValidMetaP(m) : null),
+                                      () => al_or(
+                                        (al_equal(mh, "__xa_mod_meta") ? xaModValidMetaP(m) : null),
+                                        () => al_or(
+                                          (al_truthy(xaTrmpTraitMetaHeadP(mh)) ? xaTrValidMetaP(m) : null),
+                                          () => al_or(
+                                            (al_equal(mh, "__xa_tgen_meta") ? xaTgxValidMetaP(m) : null),
+                                            () => al_or(
+                                              (al_equal(mh, "__xa_tgen_none") ? xaTgxValidNoneP(m) : null),
+                                              () => al_or(
+                                                (al_truthy(xaTrxuMetaP(m)) ? xaTrxuValidMetaP(m) : null),
+                                                () => (
+                                                  al_equal(mh, "__xa_xif_feat") &&
+                                                  (al_equal(tail(m), ["t15"]) || (al_equal(tail(m), ["t18"]) || al_equal(tail(m), ["t21"])))
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                              )
+                          )
+                          : null
+                      );
+                    })()
+                    : null
+                )
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** Group-by-group validator for `xa-xao-chk-ifitems`: checks item shapes, grammar, and per-producer `t21` provenance. */
+function xaXaoChkIfitemsGrp(xs, inGrp, grpId, grpT21, seenPre) {
   if ((xs === null)) {
     return true;
   } else if ((!pairp(xs))) {
     throw new Error("Malformed XAO interface items");
   } else {
     const it = head(xs);
-    if (al_truthy(xaXifItemKindP(it, "xif-meta"))) {
-      if ((pairp(tail(it)) &&
-        (tail(tail(it)) === null) &&
-        al_truthy((() => {
-          const m = nth(1n, it);
-          return (
-            pairp(m)
-              ? (
-                symbolp(head(m))
-                  ? (() => {
-                    const mh = stringDowncase(al_str(head(m)));
-                    return (
-                      al_equal(mh, "__xa_struct_meta")
-                        ? true
-                        : (
-                          al_equal(mh, "__xa_data_meta")
-                            ? true
-                            : al_or(
-                              (al_equal(mh, "__xa_data_base") ? xaXaoDbasePinOkP(m) : null),
-                              () => al_or(
-                                (al_equal(mh, "__xa_type_meta") ? xaTaValidMetaP(m) : null),
-                                () => al_or(
-                                  (al_equal(mh, "__xa_mod_meta") ? xaModValidMetaP(m) : null),
-                                  () => al_or(
-                                    (al_truthy(xaTrmpTraitMetaHeadP(mh)) ? xaTrValidMetaP(m) : null),
-                                    () => al_or(
-                                      (al_equal(mh, "__xa_tgen_meta") ? xaTgxValidMetaP(m) : null),
-                                      () => al_or(
-                                        (al_equal(mh, "__xa_tgen_none") ? xaTgxValidNoneP(m) : null),
-                                        () => al_or(
-                                          (al_truthy(xaTrxuMetaP(m)) ? xaTrxuValidMetaP(m) : null),
-                                          () => (al_equal(mh, "__xa_xif_feat") && (al_equal(tail(m), ["t15"]) || al_equal(tail(m), ["t18"])))
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                        )
-                    );
-                  })()
-                  : null
-              )
-              : null
-          );
-        })()))) {
-        return xaXaoChkIfitems(tail(xs));
+    if (al_truthy(xaXifItemKindP(it, "xif-unit"))) {
+      if ((xaXaoT21UnitOkP(it) === null)) {
+        throw new Error("Malformed XAO interface unit item");
+      } else if (al_truthy(seenPre)) {
+        throw new Error("Malformed XAO interface items: item before first xif-unit boundary");
+      } else {
+        return xaXaoChkIfitemsGrp(tail(xs), true, al_str(nth(1n, it)), al_bool((!(nth(2n, it) === null))), null);
+      }
+    } else if (al_truthy(xaXifItemKindP(it, "xif-meta"))) {
+      if (al_truthy(xaXaoChkMetaItemP(it, inGrp, grpT21))) {
+        const neutral = xaXifDbasePinItemP(it);
+        const _t21 = (
+          al_truthy(neutral)
+            ? true
+            : xaXaoT21ChkMarker(xaXaoT21MetaNeedsP(nth(1n, it)), inGrp, grpId, grpT21)
+        );
+        return xaXaoChkIfitemsGrp(tail(xs), inGrp, grpId, grpT21, ((al_truthy(inGrp) || al_truthy(neutral)) ? seenPre : true));
       } else {
         throw new Error("Malformed XAO interface meta item");
       }
@@ -2088,7 +2453,8 @@ function xaXaoChkIfitems(xs) {
               : null
           );
         })()))) {
-        return xaXaoChkIfitems(tail(xs));
+        const _t21 = xaXaoT21ChkMarker(xaXaoT21StubNeedsP(nth(3n, it)), inGrp, grpId, grpT21);
+        return xaXaoChkIfitemsGrp(tail(xs), inGrp, grpId, grpT21, (al_truthy(inGrp) ? seenPre : true));
       } else {
         throw new Error("Malformed XAO interface sig item");
       }
@@ -2097,13 +2463,29 @@ function xaXaoChkIfitems(xs) {
         (tail(tail(it)) === null) &&
         stringp(nth(1n, it)) &&
         (al_len(nth(1n, it)) > 0n))) {
-        return xaXaoChkIfitems(tail(xs));
+        return xaXaoChkIfitemsGrp(tail(xs), inGrp, grpId, grpT21, seenPre);
       } else {
         throw new Error("Malformed XAO interface ustd item");
       }
     } else {
       throw new Error("Unknown XAO interface item");
     }
+  }
+}
+
+/** Validate that every XAO interface item is a well-formed `(xif-unit ...)`, `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd ...)` tuple. */
+function xaXaoChkIfitems(xs) {
+  return xaXaoChkIfitemsGrp(xs, null, null, null, null);
+}
+
+/** Drops `(xif-unit ...)` boundary items after group validation so downstream consumers see one flat item list. */
+function xaXaoDropUnitItems(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaXifItemKindP(head(xs), "xif-unit"))) {
+    return xaXaoDropUnitItems(tail(xs), acc);
+  } else {
+    return xaXaoDropUnitItems(tail(xs), cons(head(xs), acc));
   }
 }
 
@@ -2118,9 +2500,11 @@ function xaXaoUnpackExtforms(extforms) {
     return cons(head(extforms), null);
   } else if ((pairp(tail(extforms)) && (tail(tail(extforms)) === null))) {
     const _ok1 = xaXaoChkExtalist(head(extforms));
-    const _ok2 = xaXaoChkIfitems(head(tail(extforms)));
-    const _t18 = xaTrefChkItemsT18(head(tail(extforms)), null, null);
-    return cons(head(extforms), head(tail(extforms)));
+    const rawItems = head(tail(extforms));
+    const _ok2 = xaXaoChkIfitems(rawItems);
+    const items = xaXaoDropUnitItems(rawItems, null);
+    const _t18 = xaTrefChkItemsT18(items, null, null);
+    return cons(head(extforms), items);
   } else {
     throw new Error("Malformed XAO extforms: unexpected trailing forms");
   }

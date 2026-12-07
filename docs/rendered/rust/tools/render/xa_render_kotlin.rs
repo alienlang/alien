@@ -1499,6 +1499,8 @@ fn xar_kt_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> String {
         xar_t18b_kt_dyn_pack(args, env, stbl)
     } else if (hn == "__xar_t18b_dyn_call") {
         xar_t18b_kt_dyn_call(args, env, stbl)
+    } else if (hn == "__xar_t21_vecop") {
+        xar_t21_render_kotlin(args, env, stbl)
     } else if ((!al_truthy(&(xar_go_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none())) {
         xar_fmt_delim_packed(
             concat(xar_kt_env_lookup(hn, env, stbl), "("),

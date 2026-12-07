@@ -372,12 +372,13 @@
 ;; bound by the enclosing generic def/def- header. A free symbol is rejected, so no length is ever unanchored.
 (def xan-t12-tylen-slot-p (x tp-set)
   (or (xan-tylen-lit-p x)
-      (and (xan-name-sym-p x) (not (null tp-set)) (has tp-set x))))
+      (and (xan-name-sym-p x) (not (null tp-set)) (has tp-set x))
+      (xan-t21c-lin-slot-p x tp-set)))
 
 ;; Length slot as seen when canonicalizing an ALREADY VALIDATED type into a kind, where the binding scope is no
 ;; longer available: the length never enters the kind, so admitting any bound name here loses nothing.
 (def xan-t12-tylen-slot-k-p (x)
-  (or (xan-tylen-lit-p x) (xan-name-sym-p x)))
+  (or (xan-tylen-lit-p x) (xan-name-sym-p x) (xan-t21c-lin-shape-p x)))
 
 ;; The top-level length index expression of a length-indexed vector type, or nil when the type carries none.
 (def xan-t12-tylen-index (ty)
@@ -445,8 +446,7 @@
 (def xan-t12-len-tvars (tys tp-set acc)
   (if (null tys)
     acc
-    (let ((v (xan-t12-tylen-var (car tys) tp-set)))
-      (xan-t12-len-tvars (cdr tys) tp-set (if (null v) acc (cons v acc))))))
+    (xan-t12-len-tvars (cdr tys) tp-set (xan-t21c-type-len-vars (car tys) tp-set acc))))
 
 ;; First element of one list that also occurs in the other, or nil when the two are disjoint.
 (def xan-t12-first-member (xs ys)
@@ -511,15 +511,18 @@
 ;; Whole-signature entry point for feature #5: reject a header symbol used as both a length index and an element
 ;; type, then return the implicit length preconditions and the implicit length return obligation.
 (def xan-t12-vlen-sig-facts (names types ret-ty tps ctx)
-  (if (null tps)
-    (cons t (cons nil nil))
-    (let* ((tp-set (xan-mod-bind-syms tps (map)))
-           (all-tys (if (null ret-ty) types (append types (list ret-ty))))
-           (bad (xan-t12-vlen-tvar-conflict all-tys tps tp-set)))
-      (if (not (null bad))
-        (cons nil (cat "Type parameter '" (str bad) "' of " ctx
-                       " is used as both a vector length index and an element type"))
-        (xan-t12-vlen-fold names types ret-ty tps tp-set ctx nil nil)))))
+  (cond
+    ((xan-t21c-sig-has-compound-p types ret-ty)
+     (xan-t21c-vlen-sig-facts names types ret-ty tps (xan-mod-bind-syms tps (map)) ctx))
+    ((null tps) (cons t (cons nil nil)))
+    (t
+     (let* ((tp-set (xan-mod-bind-syms tps (map)))
+            (all-tys (if (null ret-ty) types (append types (list ret-ty))))
+            (bad (xan-t12-vlen-tvar-conflict all-tys tps tp-set)))
+       (if (not (null bad))
+         (cons nil (cat "Type parameter '" (str bad) "' of " ctx
+                        " is used as both a vector length index and an element type"))
+         (xan-t12-vlen-fold names types ret-ty tps tp-set ctx nil nil))))))
 
 ;; Bind every length-only type parameter of a callee to a placeholder kind so signature instantiation resolves
 ;; each formal: a length carries no value kind, and its agreement is enforced by the implicit entry precondition

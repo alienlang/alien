@@ -3661,6 +3661,7 @@ func xatRunPhase17(cfg any, td any) any {
 				xatCheckP16c(cliBin, comp, linkerBin, td),
 				xatCheckP16d(cliBin, comp, td),
 				xatCheckP16e(cliBin, comp, td),
+				xatT21cRetGuards(cfg),
 			},
 		),
 		func() any {

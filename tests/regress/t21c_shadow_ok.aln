@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar C: user definitions of vec-append/push/sub/take/drop/tail shadow the builtins cleanly.
+(def vec-append (a b) (+ a b))
+(def vec-push (v x) (* v x))
+(def vec-sub (v lo hi) (+ v (+ lo hi)))
+(def vec-take (v k) (- v k))
+(def vec-drop (v k) (+ (* v 10) k))
+(def vec-tail (v) (+ v 100))
+
+(def main ()
+  (list (vec-append 3 4)
+        (vec-push 5 6)
+        (vec-sub 1 2 3)
+        (vec-take 10 3)
+        (vec-drop 4 2)
+        (vec-tail 7)))

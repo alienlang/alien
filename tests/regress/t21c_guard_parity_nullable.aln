@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; A nullable value is tested only when present, after the non-nullable anchor.
+(def (f N) ((a (vec i64 N)) (b (? (vec i64 (+ 1 N))))) -> i64
+  (if (null b) 0 (len b)))
+
+(def hide (x) x)
+
+(def main () !try
+  (list (f (hide (vec 1)) nil)
+        (f (hide (vec 1)) (hide (vec 2 3)))
+        (at (xa-try (lambda () (f (hide (vec 1)) (hide (vec 2))))) 1)))

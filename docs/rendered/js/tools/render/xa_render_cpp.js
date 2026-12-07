@@ -3698,6 +3698,7 @@ function xarCppRenderBuiltinExpr(expr, env, stbl) {
     (al_equal(hn, "__xar_t15_call"))(xarT15CppRenderCall(args, env, stbl)),
     (al_equal(hn, "__xar_t18b_dyn_pack"))(xarT18bCppDynPack(args, env, stbl)),
     (al_equal(hn, "__xar_t18b_dyn_call"))(xarT18bCppDynCall(args, env, stbl)),
+    (al_equal(hn, "__xar_t21_vecop"))(xarT21RenderCpp(args, env, stbl)),
     (
       al_bool((!al_truthy(xarCppSpecialHeadP(hn)))) &&
       al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)))

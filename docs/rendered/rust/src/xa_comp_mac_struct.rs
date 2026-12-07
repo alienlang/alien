@@ -577,7 +577,8 @@ pub fn xa_split_ret_refinement_tp(rawret: Val, stbl: Val, isstypes: Val, tpset: 
             cons(rawret, None)
         } else if symbolp(t0) {
             let ts = string_downcase(t0.to_string());
-            if ((ts == "values") ||
+            if (al_truthy(&(xa_xif_lenvec_ret_p(rawret))) ||
+                (ts == "values") ||
                 (ts == "fn") ||
                 (ts == "struct") ||
                 (ts == "?") ||

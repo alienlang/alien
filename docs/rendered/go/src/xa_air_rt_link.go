@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -436,8 +436,9 @@ func xaAirRtBcloAddSpecs(specs any, m any) any {
 	}
 }
 
-// Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
-func xaAirRtBcloTable() any {
+// First half of the builtin-closure descriptor map (core, collections, strings, packed vectors, concurrency).
+// local
+func xaAirRtBcloTableA() any {
 	m0 := xaAirRtBcloAddSpecs(
 		[]any{
 			[]any{"cons", 2},
@@ -590,7 +591,7 @@ func xaAirRtBcloTable() any {
 		},
 		map[any]any{},
 	)
-	m1 := xaAirRtBcloAddSpecs(
+	return xaAirRtBcloAddSpecs(
 		[]any{
 			[]any{"bytes_skip_ws", 2},
 			[]any{"bytes_scan_atom", 2},
@@ -696,7 +697,13 @@ func xaAirRtBcloTable() any {
 		},
 		m0,
 	)
-	m2 := xaAirRtBcloAddSpecs(
+}
+
+// Second half of the builtin-closure descriptor map (FFI, fd/uring, SIMD kernels, crypto, word and vecx builtins).
+// local
+func xaAirRtBcloTableB(m1 any) any {
+	__th_1 := m1
+	__th_2 := xaAirRtBcloAddSpecs(
 		[]any{
 			[]any{"ffi_ptr_add", 2, "rt_ffi_ptr_add"},
 			[]any{"ffi_read_bytes", 2, "rt_ffi_read_bytes"},
@@ -710,13 +717,7 @@ func xaAirRtBcloTable() any {
 			[]any{"ffi_read_u32", 2, "rt_ffi_read_u32"},
 			[]any{"ffi_write_i32", 3, "rt_ffi_write_i32"},
 			[]any{"ffi_read_f64", 2, "rt_ffi_read_f64"},
-			[]any{"ffi_read_f32", 2, "rt_ffi_read_f32"},
 			[]any{"ffi_write_f64", 3, "rt_ffi_write_f64"},
-			[]any{"ffi_write_f32", 3, "rt_ffi_write_f32"},
-			[]any{"ffi_read_u32_be", 2, "rt_ffi_read_u32_be"},
-			[]any{"ffi_write_u32_be", 3, "rt_ffi_write_u32_be"},
-			[]any{"ffi_read_u64_be", 2, "rt_ffi_read_u64_be"},
-			[]any{"ffi_write_u64_be", 3, "rt_ffi_write_u64_be"},
 			[]any{"ffi_read_u8", 2, "rt_ffi_read_u8"},
 			[]any{"ffi_write_u8", 3, "rt_ffi_write_u8"},
 			[]any{"ffi_memcpy", 3, "rt_ffi_memcpy"},
@@ -756,9 +757,9 @@ func xaAirRtBcloTable() any {
 			[]any{"sys_fd_read_bytes", 2},
 			[]any{"sys_fd_write_bytes", 4},
 		},
-		m1,
+		__th_1,
 	)
-	m3 := xaAirRtBcloAddSpecs(
+	__th_3 := xaAirRtBcloAddSpecs(
 		[]any{
 			[]any{"fd_open", 3},
 			[]any{"fd_close", 1},
@@ -827,9 +828,9 @@ func xaAirRtBcloTable() any {
 			[]any{"uring_ring_pwrite_sync", 5},
 			[]any{"uring_ring_pread_u8", 4},
 		},
-		m2,
+		__th_2,
 	)
-	m4 := xaAirRtBcloAddSpecs(
+	return xaAirRtBcloAddSpecs(
 		[]any{
 			[]any{"bytes_u16_at", 2},
 			[]any{"bytes_u56_at", 2},
@@ -870,10 +871,20 @@ func xaAirRtBcloTable() any {
 			[]any{"strbuf_push_f32", 2},
 			[]any{"f64_to_bits", 1},
 			[]any{"bits_to_f64", 1},
+			[]any{"vecx_append", 2},
+			[]any{"vecx_push", 2},
+			[]any{"vecx_sub", 3},
+			[]any{"vecx_take", 2},
+			[]any{"vecx_drop", 2},
+			[]any{"vecx_tail", 1},
 		},
-		m3,
+		__th_3,
 	)
-	return m4
+}
+
+// Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
+func xaAirRtBcloTable() any {
+	return xaAirRtBcloTableB(xaAirRtBcloTableA())
 }
 
 // Proven result kind of the f32 gather-dot, f64 beam, beam-step and diversity-selection runtime builtins (copying

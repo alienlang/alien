@@ -1534,10 +1534,11 @@
          (u2b (if (has u2 "alEqual") (put u2 "alEq" t) u2))
          (u3 (if (xar-str-contains-p body "AlSym") (put u2b "AlSym" t) u2b))
          (u4 (if (xar-str-contains-p body "AlPid") (put u3 "AlPid" t) u3))
-         (u5 (if (or (xar-str-contains-p body "AlPair") (has u4 "alListHeadOr") (has u4 "alVecFromList")) (put u4 "AlPair" t) u4)))
-    (if (fx= (len (map-keys u5)) 0)
+         (u5 (if (or (xar-str-contains-p body "AlPair") (has u4 "alListHeadOr") (has u4 "alVecFromList")) (put u4 "AlPair" t) u4))
+         (t21 (xar-t21-go-prelude body)))
+    (if (and (fx= (len (map-keys u5)) 0) (fx= (len t21) 0))
       ""
-      (cat "// Alien semantics helpers used below\n" (xar-go-prelude-code u5) "\n"))))
+      (cat "// Alien semantics helpers used below\n" (xar-go-prelude-code u5) t21 "\n"))))
 
 ;; Emit the Go view summary header comment, optional effect list, and `package <name>` declaration.
 (def xar-go-render-banner (stats pkg-name)

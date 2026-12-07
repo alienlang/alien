@@ -1162,7 +1162,8 @@ xaire_run_all_self_tests() ->
     _Th18 = xaire_tests_17(_Th17),
     _Th19 = xaire_tests_18(_Th18),
     _Th20 = xaire_tests_19(_Th19),
-    lists:reverse(_Th20).
+    _Th21 = xaire_tests_20_t21(_Th20),
+    lists:reverse(_Th21).
 
 %% Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
 % -spec xaire_repeat_wrap(integer(), string()) -> string().

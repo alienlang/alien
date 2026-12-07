@@ -605,7 +605,15 @@ xa_gtyp_cont_at_2(Val, Fr, Rem, State, Dyn) ->
     Mset = al_at(State, 4),
     Pval = xa_gtyp_primary_type(Val, al_car(Dyn)),
     Btyp = xa_gtyp_bind_val_type(Vn, Pval, Bgid, Mset, al_car(Dyn), State),
-    Nenv = xa_gtyp_env_put_alias(Vn, Btyp, Rhs0, Oenv, Mset, Cenv),
+    Nenv = xa_vlu_env_bind_len(
+        Vn,
+        Rhs0,
+        Oenv,
+        Mset,
+        State,
+        al_car(Dyn),
+        xa_gtyp_env_put_alias(Vn, Btyp, Rhs0, Oenv, Mset, Cenv)
+    ),
     case (Btodo =:= nil orelse Btodo =:= []) of
         true -> xa_gtyp_eval(Bprog, Nenv, Rem, State, Dyn);
         false ->
@@ -633,7 +641,15 @@ xa_gtyp_cont_at_3(Val, Fr, Rem, State, Dyn) ->
     Mset = al_at(State, 4),
     Pval = xa_gtyp_primary_type(Val, al_car(Dyn)),
     Btyp = xa_gtyp_bind_val_type(Vn, Pval, Bgid, Mset, al_car(Dyn), State),
-    Nenv = xa_gtyp_env_put_alias(Vn, Btyp, Rhs0, Cenv, Mset, Cenv),
+    Nenv = xa_vlu_env_bind_len(
+        Vn,
+        Rhs0,
+        Cenv,
+        Mset,
+        State,
+        al_car(Dyn),
+        xa_gtyp_env_put_alias(Vn, Btyp, Rhs0, Cenv, Mset, Cenv)
+    ),
     case (Btodo =:= nil orelse Btodo =:= []) of
         true -> xa_gtyp_eval(Bprog, Nenv, Rem, State, Dyn);
         false ->
@@ -837,14 +853,16 @@ xa_gtyp_chk_let_bnds(Bnds, Isstar, Oenv, Cenv, State, Dyn) ->
             Tb = xa_gtyp_primary_type(al_car(Er), al_car(al_cdr(Er))),
             Dyn1 = al_cdr(Er),
             Tbind = xa_gtyp_bind_val_type(Vn, Tb, Bgid, al_at(State, 4), al_car(Dyn1), State),
-            xa_gtyp_chk_let_bnds(
-                al_cdr(Bnds),
-                Isstar,
-                Oenv,
-                xa_gtyp_env_put_alias(Vn, Tbind, al_nth(1, B), Evalenv, al_at(State, 4), Cenv),
+            Nenv = xa_vlu_env_bind_len(
+                Vn,
+                al_nth(1, B),
+                Evalenv,
+                al_at(State, 4),
                 State,
-                Dyn1
-            )
+                al_car(Dyn1),
+                xa_gtyp_env_put_alias(Vn, Tbind, al_nth(1, B), Evalenv, al_at(State, 4), Cenv)
+            ),
+            xa_gtyp_chk_let_bnds(al_cdr(Bnds), Isstar, Oenv, Nenv, State, Dyn1)
     end.
 
 %% Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
@@ -1570,7 +1588,13 @@ xa_gtyp_infer_round(Names, Funs, Ft2, St0, HasGen, Msets, Selfs, Grtbl, Wlim, W,
 xa_gtyp_infer_one(Fn, Params, Body, Ptypes, Sktmap, Funs, Ft2, St0, Mset, Grtbl, Wlim, W) ->
     Env0 = xa_gtyp_env_bind_params(Params, Ptypes, [nil]),
     State = xa_gtyp_make_state(Fn, Funs, Ft2, St0, Mset, Grtbl, true, Sktmap, Wlim),
-    Er = xa_gtyp_eval(xa_typ_last_expr(Body), Env0, nil, State, xa_gtyp_init_dyn(St0, Wlim, W)),
+    Er = xa_gtyp_eval(
+        xa_typ_last_expr(Body),
+        Env0,
+        nil,
+        State,
+        xa_vlu_with_facts(xa_gtyp_init_dyn(St0, Wlim, W), Ptypes, nil)
+    ),
     W1 = case (Wlim =:= nil orelse Wlim =:= []) of
         true -> W;
         false -> al_cdr(al_cdr(Er))
@@ -2085,7 +2109,11 @@ xa_gtyp_chk_defuns_idx(Names, Funs, Ft2, St0, HasGen, Gidx, Midx, Tpidx, Efidx, 
                     Mset = maps:get(Fn, Msets, nil),
                     Env0 = xa_gtyp_env_bind_params(Params, Ptypes, [nil]),
                     State = xa_gtyp_make_state(Fn, Funs, Ft2, St0, Mset, Grtbl, nil, Sktmap, Wlim),
-                    Dyn0 = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(Body, Env0, Ret, nil), State, xa_gtyp_init_dyn(St0, Wlim, W)),
+                    Dyn0 = xa_gtyp_chk_loop(
+                        xa_gtyp_chk_push_seq(Body, Env0, Ret, nil),
+                        State,
+                        xa_vlu_with_facts(xa_gtyp_init_dyn(St0, Wlim, W), Ptypes, Ret)
+                    ),
                     Dyn = xa_gtyp_eff_tp_drain(State, Dyn0),
                     xa_gtyp_chk_defuns_idx(
                         al_cdr(Names),

@@ -1950,7 +1950,8 @@
                 (xat-check-o4r9-xao cli-bin comp linker-bin td)
                 (xat-check-p16c cli-bin comp linker-bin td)
                 (xat-check-p16d cli-bin comp td)
-                (xat-check-p16e cli-bin comp td)))
+                (xat-check-p16e cli-bin comp td)
+                (xat-t21c-ret-guards cfg)))
         (xat-pass t0 "Phase 17"
           (cat "!unique(7 types+FBIP+10 rejects+macro-gen FBIP/reject+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02, refined-unit sibling-typed fields)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+"
                "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+"

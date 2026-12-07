@@ -2131,6 +2131,8 @@
        (xar-t18b-erl-dyn-pack args env stbl))
       ((equal hn "__xar_t18b_dyn_call")
        (xar-t18b-erl-dyn-call args env stbl))
+      ((equal hn "__xar_t21_vecop")
+       (xar-t21-render-erl args env stbl))
       ;; Local variable holding a fun (shadows non-special builtins)
       ((and (not (xar-special-head-p hn)) (not (null lhit)))
        (bind (avals0 u1) (xar-erl-expr-list args env stbl nil)

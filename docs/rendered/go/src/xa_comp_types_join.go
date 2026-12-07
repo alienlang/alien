@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -641,7 +641,7 @@ func xaGtypEnvRebind(vn any, tp any, alias any, env any) any {
 	ver := xaSbGetVal(vkey, vt0)
 	nver := func() any { if (alTruthy(ver) || alTruthy(xaSbHasP(vkey, vt0))) { return (ver + 1) }; return 1 }()
 	vt1 := xaAvlPut(vn, nil, vt0)
-	return alCons(tm, alPut(alPut(vt1, alCat(" ?al:", vn), alias), vkey, nver))
+	return alCons(tm, alPut(alPut(alPut(vt1, alCat(" ?al:", vn), alias), alCat(" ?le:", vn), nil), vkey, nver))
 }
 
 // Updates a variable's generic type and invalidates variant facts or aliases from its old binding.
@@ -1845,25 +1845,40 @@ func xaGtypHasNoncovPosP(name any, mode any, idx any, n any, subst any) any {
 	}
 }
 
-// Non-raising pass of `xa-gtyp-chk-arg-pairs`: returns `(-1 . dyn)` when every argument fits its expected
-// type (including effect-claim guards and unknown-value absorption), else `(i . dyn)` for the first failing index.
+// Non-raising pass of `xa-gtyp-chk-arg-pairs` wrapped in a call-level length transaction: returns
+// `(-1 . dyn')` when every argument fits and the length system commits, else `(i . dyn)` rolled back.
 func xaGtypArgPairsFit(args any, exps any, dyn any, i any) any {
+	r := xaGtypArgPairsFitLoop(args, exps, xaVluTxOpen(dyn), i)
+	if (alHead(r) < 0) {
+		cr := xaVluTxCommit(alTail(r))
+		if alTruthy(alHead(cr)) {
+			return alCons(-1, alTail(cr))
+		} else {
+			return alCons(0, dyn)
+		}
+	} else {
+		return alCons(alHead(r), dyn)
+	}
+}
+
+// Worker of `xa-gtyp-arg-pairs-fit` collecting length equations and gradual absorptions per argument.
+func xaGtypArgPairsFitLoop(args any, exps any, dyn any, i any) any {
 	if ((args == nil) || (exps == nil)) {
 		return alCons(-1, dyn)
 	} else {
 		ta := alHead(args)
 		tk := alHead(exps)
 		if alTruthy(xaGtypArgSkipP(ta, tk, dyn)) {
-			return xaGtypArgPairsFit(
+			return xaGtypArgPairsFitLoop(
 				alTail(args),
 				alTail(exps),
-				func() any { if (ta == nil) { return alCons(xaGtypAbsorbUnkDeep(tk, alHead(dyn)), alTail(dyn)) }; return dyn }(),
+				func() any { if (ta == nil) { return alCons(xaVluTxAbsorbType(tk, xaGtypAbsorbUnkDeep(tk, alHead(dyn))), alTail(dyn)) }; return dyn }(),
 				(i + 1),
 			)
 		} else {
 			ur := xaGtypCompatOne(ta, tk, dyn)
 			if alTruthy(alHead(ur)) {
-				return xaGtypArgPairsFit(alTail(args), alTail(exps), alTail(ur), (i + 1))
+				return xaGtypArgPairsFitLoop(alTail(args), alTail(exps), alTail(ur), (i + 1))
 			} else {
 				return alCons(i, dyn)
 			}
@@ -1923,25 +1938,30 @@ func xaGtypChkArgPairs(hn any, args any, exps any, state any, dyn any) any {
 }
 
 // Raising left-to-right pass of `xa-gtyp-chk-arg-pairs`: raises capability errors on function sub-effect
-// mismatches and type errors on all other mismatches.
+// mismatches, type errors on argument mismatches, and C4/C5/C6/C7 diagnostics on length transaction failure.
 func xaGtypChkArgPairsRaise(hn any, args any, exps any, state any, dyn any) any {
+	return xaGtypChkArgPairsRaiseLoop(hn, args, exps, state, xaVluTxOpen(dyn))
+}
+
+// Worker of `xa-gtyp-chk-arg-pairs-raise` running inside the opened call length transaction.
+func xaGtypChkArgPairsRaiseLoop(hn any, args any, exps any, state any, dyn any) any {
 	if ((args == nil) || (exps == nil)) {
-		return dyn
+		return xaVluTxCommitOrRaise(dyn)
 	} else {
 		ta := alHead(args)
 		tk := alHead(exps)
 		if alTruthy(xaGtypArgSkipP(ta, tk, dyn)) {
-			return xaGtypChkArgPairsRaise(
+			return xaGtypChkArgPairsRaiseLoop(
 				hn,
 				alTail(args),
 				alTail(exps),
 				state,
-				func() any { if (ta == nil) { return alCons(xaGtypAbsorbUnkDeep(tk, alHead(dyn)), alTail(dyn)) }; return dyn }(),
+				func() any { if (ta == nil) { return alCons(xaVluTxAbsorbType(tk, xaGtypAbsorbUnkDeep(tk, alHead(dyn))), alTail(dyn)) }; return dyn }(),
 			)
 		} else {
 			ur := xaGtypCompatOne(ta, tk, dyn)
 			if alTruthy(alHead(ur)) {
-				return xaGtypChkArgPairsRaise(hn, alTail(args), alTail(exps), state, alTail(ur))
+				return xaGtypChkArgPairsRaiseLoop(hn, alTail(args), alTail(exps), state, alTail(ur))
 			} else {
 				da := xaGtypDeref(ta, alHead(dyn))
 				dk := xaGtypDeref(tk, alHead(dyn))

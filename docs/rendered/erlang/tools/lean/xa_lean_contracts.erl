@@ -638,64 +638,67 @@ xal_contract_term_struct(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Sop, Smap, D
 %% Check i64-vector operations against index, length, and element facts in contracts.
 % local
 xal_contract_term_i64_vectors(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Vmap, Sop, Smap, Dmap) ->
-    case ((Hd =:= 'i64-vec-len') andalso (Len =:= 1)) of
-        true -> R = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, i64vec),
-        case ((not (R =:= nil orelse R =:= [])) andalso al_truthy(xaln_tag_p(R, i64vec))) of
-            true -> al_cons(int, ("(aI64VecLenTyped " ++ al_cdr(R) ++ ")"));
-            false -> nil
-        end;
-        false -> case ((Hd =:= 'i64-vec-make') andalso (Len =:= 2)) of
-            true -> case (not al_truthy(xal_i64vec_safe_p('i64-vec-make', Args, Vt))) of
-                true -> nil;
-                false ->
-                    R0 = xal_contract_term(al_nth(0, Args), Vt, Tsigs, Tenv, int),
-                    R1 = xal_contract_term(al_nth(1, Args), Vt, Tsigs, Tenv, int),
-                    case ((not (R0 =:= nil orelse R0 =:= [])) andalso
-                        (not (R1 =:= nil orelse R1 =:= [])) andalso
-                        al_truthy(xaln_tag_p(R0, int)) andalso
-                        al_truthy(xaln_tag_p(R1, int))) of
-                        true -> al_cons(i64vec, ("(aI64VecMakeTyped " ++ al_cdr(R0) ++ " " ++ al_cdr(R1) ++ ")"));
-                        false -> nil
-                    end
+    case al_truthy(xal_t21c_vecx_op_p(Hd)) of
+        true -> xal_t21c_typed_expr(Hd, Args, Len, Vt, Tsigs, Tenv, true);
+        false -> case ((Hd =:= 'i64-vec-len') andalso (Len =:= 1)) of
+            true -> R = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, i64vec),
+            case ((not (R =:= nil orelse R =:= [])) andalso al_truthy(xaln_tag_p(R, i64vec))) of
+                true -> al_cons(int, ("(aI64VecLenTyped " ++ al_cdr(R) ++ ")"));
+                false -> nil
             end;
-            false -> case ((Hd =:= 'i64-vec-ref') andalso (Len =:= 2)) of
-                true -> case (not al_truthy(xal_i64vec_safe_p('i64-vec-ref', Args, Vt))) of
+            false -> case ((Hd =:= 'i64-vec-make') andalso (Len =:= 2)) of
+                true -> case (not al_truthy(xal_i64vec_safe_p('i64-vec-make', Args, Vt))) of
                     true -> nil;
                     false ->
-                        R0_1 = xal_contract_term(al_nth(0, Args), Vt, Tsigs, Tenv, i64vec),
-                        R1_1 = xal_contract_term(al_nth(1, Args), Vt, Tsigs, Tenv, int),
-                        case ((not (R0_1 =:= nil orelse R0_1 =:= [])) andalso
-                            (not (R1_1 =:= nil orelse R1_1 =:= [])) andalso
-                            al_truthy(xaln_tag_p(R0_1, i64vec)) andalso
-                            al_truthy(xaln_tag_p(R1_1, int))) of
-                            true -> al_cons(int, ("(aI64VecRefTyped " ++ al_cdr(R0_1) ++ " " ++ al_cdr(R1_1) ++ ")"));
+                        R0 = xal_contract_term(al_nth(0, Args), Vt, Tsigs, Tenv, int),
+                        R1 = xal_contract_term(al_nth(1, Args), Vt, Tsigs, Tenv, int),
+                        case ((not (R0 =:= nil orelse R0 =:= [])) andalso
+                            (not (R1 =:= nil orelse R1 =:= [])) andalso
+                            al_truthy(xaln_tag_p(R0, int)) andalso
+                            al_truthy(xaln_tag_p(R1, int))) of
+                            true -> al_cons(i64vec, ("(aI64VecMakeTyped " ++ al_cdr(R0) ++ " " ++ al_cdr(R1) ++ ")"));
                             false -> nil
                         end
                 end;
-                false -> case ((Hd =:= 'i64-vec-set') andalso (Len =:= 3)) of
-                    true -> case (not al_truthy(xal_i64vec_safe_p('i64-vec-set', Args, Vt))) of
+                false -> case ((Hd =:= 'i64-vec-ref') andalso (Len =:= 2)) of
+                    true -> case (not al_truthy(xal_i64vec_safe_p('i64-vec-ref', Args, Vt))) of
                         true -> nil;
                         false ->
-                            R0_2 = xal_contract_term(al_nth(0, Args), Vt, Tsigs, Tenv, i64vec),
-                            R1_2 = xal_contract_term(al_nth(1, Args), Vt, Tsigs, Tenv, int),
-                            R2 = xal_contract_term(al_nth(2, Args), Vt, Tsigs, Tenv, int),
-                            case ((not (R0_2 =:= nil orelse R0_2 =:= [])) andalso
-                                (not (R1_2 =:= nil orelse R1_2 =:= [])) andalso
-                                (not (R2 =:= nil orelse R2 =:= [])) andalso
-                                al_truthy(xaln_tag_p(R0_2, i64vec)) andalso
-                                al_truthy(xaln_tag_p(R1_2, int)) andalso
-                                al_truthy(xaln_tag_p(R2, int))) of
-                                true -> al_cons(i64vec, ("(aI64VecSetTyped " ++ al_cdr(R0_2) ++ " " ++ al_cdr(R1_2) ++ " " ++ al_cdr(R2) ++ ")"));
+                            R0_1 = xal_contract_term(al_nth(0, Args), Vt, Tsigs, Tenv, i64vec),
+                            R1_1 = xal_contract_term(al_nth(1, Args), Vt, Tsigs, Tenv, int),
+                            case ((not (R0_1 =:= nil orelse R0_1 =:= [])) andalso
+                                (not (R1_1 =:= nil orelse R1_1 =:= [])) andalso
+                                al_truthy(xaln_tag_p(R0_1, i64vec)) andalso
+                                al_truthy(xaln_tag_p(R1_1, int))) of
+                                true -> al_cons(int, ("(aI64VecRefTyped " ++ al_cdr(R0_1) ++ " " ++ al_cdr(R1_1) ++ ")"));
                                 false -> nil
                             end
                     end;
-                    false -> case ((Hd =:= 'i64-vec-sum') andalso (Len =:= 1)) of
-                        true -> R_1 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, i64vec),
-                        case ((not (R_1 =:= nil orelse R_1 =:= [])) andalso al_truthy(xaln_tag_p(R_1, i64vec))) of
-                            true -> al_cons(int, ("(aSumInts " ++ al_cdr(R_1) ++ ")"));
-                            false -> nil
+                    false -> case ((Hd =:= 'i64-vec-set') andalso (Len =:= 3)) of
+                        true -> case (not al_truthy(xal_i64vec_safe_p('i64-vec-set', Args, Vt))) of
+                            true -> nil;
+                            false ->
+                                R0_2 = xal_contract_term(al_nth(0, Args), Vt, Tsigs, Tenv, i64vec),
+                                R1_2 = xal_contract_term(al_nth(1, Args), Vt, Tsigs, Tenv, int),
+                                R2 = xal_contract_term(al_nth(2, Args), Vt, Tsigs, Tenv, int),
+                                case ((not (R0_2 =:= nil orelse R0_2 =:= [])) andalso
+                                    (not (R1_2 =:= nil orelse R1_2 =:= [])) andalso
+                                    (not (R2 =:= nil orelse R2 =:= [])) andalso
+                                    al_truthy(xaln_tag_p(R0_2, i64vec)) andalso
+                                    al_truthy(xaln_tag_p(R1_2, int)) andalso
+                                    al_truthy(xaln_tag_p(R2, int))) of
+                                    true -> al_cons(i64vec, ("(aI64VecSetTyped " ++ al_cdr(R0_2) ++ " " ++ al_cdr(R1_2) ++ " " ++ al_cdr(R2) ++ ")"));
+                                    false -> nil
+                                end
                         end;
-                        false -> xal_contract_term_f32_vectors(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Vmap, Sop, Smap, Dmap)
+                        false -> case ((Hd =:= 'i64-vec-sum') andalso (Len =:= 1)) of
+                            true -> R_1 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, i64vec),
+                            case ((not (R_1 =:= nil orelse R_1 =:= [])) andalso al_truthy(xaln_tag_p(R_1, i64vec))) of
+                                true -> al_cons(int, ("(aSumInts " ++ al_cdr(R_1) ++ ")"));
+                                false -> nil
+                            end;
+                            false -> xal_contract_term_f32_vectors(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Vmap, Sop, Smap, Dmap)
+                        end
                     end
                 end
             end
@@ -2232,7 +2235,8 @@ xal_try_emit_typed_defun(D, Tsigs, Tenv, Cg, Nf, IsRec, InMutual) ->
                                                     end,
                                                     InvThm = case ((not al_truthy(IsRec)) andalso
                                                         (not al_truthy(xal_str_contains_p(EmitBody, "aVecSetChecked"))) andalso
-                                                        (not al_truthy(xal_str_contains_p(EmitBody, "aMapPutChecked")))) of
+                                                        (not al_truthy(xal_str_contains_p(EmitBody, "aMapPutChecked"))) andalso
+                                                        (not al_truthy(xal_t21c_checked_body_p(EmitBody)))) of
                                                         true ->
                                                             xal_t18_emit_inv_theorem(
                                                                 Lname,
@@ -2256,7 +2260,8 @@ xal_try_emit_typed_defun(D, Tsigs, Tenv, Cg, Nf, IsRec, InMutual) ->
                                                         (al_len(EmitBody) < 512) andalso
                                                         (al_len(InvThm) =:= 0) andalso
                                                         (not al_truthy(xal_str_contains_p(EmitBody, "aVecSetChecked"))) andalso
-                                                        (not al_truthy(xal_str_contains_p(EmitBody, "aMapPutChecked")))) of
+                                                        (not al_truthy(xal_str_contains_p(EmitBody, "aMapPutChecked"))) andalso
+                                                        (not al_truthy(xal_t21c_checked_body_p(EmitBody)))) of
                                                         true -> "@[simp] ";
                                                         false -> ""
                                                     end,

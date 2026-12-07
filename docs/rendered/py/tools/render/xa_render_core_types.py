@@ -404,8 +404,11 @@ def xar_t11_prepare(forms, lang: str):
     norms = xar_user_norms(forms)
     pre = xar_t18b_prepare_pre(forms, lang)
     ui, un = xar_num_type_uses(pre)
-    out = xar_t15_prepare(
-        xar_t18b_prepare_dyn(xar_t11_num_pass(xar_t11_desugar(pre, lang), lang), lang),
+    out = xar_t21_prepare_vecops(
+        xar_t15_prepare(
+            xar_t18b_prepare_dyn(xar_t11_num_pass(xar_t11_desugar(pre, lang), lang), lang),
+            lang
+        ),
         lang
     )
     return (out, map_put(map_put(map_put(map_put({}, "norms", norms), "ui", ui), "un", un), "helpers", xar_t11_helper_uses(out, {})))
@@ -1078,7 +1081,14 @@ def xar_is_type_expr_ctx_p(ty, stbl, tpset, mod_ctx):
                     True
                     if al_num_eq(n, 1)
                     else (
-                        (True if (xar_vec_tail_len(args) >= 0) else xar_t12_len_var_p(head(tail(args)), stbl, tpset))
+                        (
+                            True
+                            if (xar_vec_tail_len(args) >= 0)
+                            else al_or(
+                                xar_t12_len_var_p(head(tail(args)), stbl, tpset),
+                                lambda: xar_t21_compound_len_p(head(tail(args)), stbl, tpset)
+                            )
+                        )
                         if al_num_eq(n, 2)
                         else None
                     )
@@ -1089,7 +1099,14 @@ def xar_is_type_expr_ctx_p(ty, stbl, tpset, mod_ctx):
             return (xar_is_type_expr_list_ctx_p(args, stbl, tpset, mod_ctx) if al_num_eq(n, 2) else None)
         elif al_truthy(xar_prim_vec_head_p(hn)):
             return (
-                (True if (xar_prim_vec_len(args) >= 0) else xar_t12_len_var_p(head(args), stbl, tpset))
+                (
+                    True
+                    if (xar_prim_vec_len(args) >= 0)
+                    else al_or(
+                        xar_t12_len_var_p(head(args), stbl, tpset),
+                        lambda: xar_t21_compound_len_p(head(args), stbl, tpset)
+                    )
+                )
                 if al_num_eq(n, 1)
                 else None
             )
@@ -1102,7 +1119,14 @@ def xar_is_type_expr_ctx_p(ty, stbl, tpset, mod_ctx):
                     True
                     if al_num_eq(n, 1)
                     else (
-                        (True if (xar_vec_tail_len(args) >= 0) else xar_t12_len_var_p(head(tail(args)), stbl, tpset))
+                        (
+                            True
+                            if (xar_vec_tail_len(args) >= 0)
+                            else al_or(
+                                xar_t12_len_var_p(head(tail(args)), stbl, tpset),
+                                lambda: xar_t21_compound_len_p(head(tail(args)), stbl, tpset)
+                            )
+                        )
                         if al_num_eq(n, 2)
                         else None
                     )

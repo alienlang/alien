@@ -1998,7 +1998,7 @@ export function xarGoRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknow
   const args = tail(expr);
   const hn = al_str(hd);
   const n = xarProperListLen(args);
-  return xarCgeMCond(hn, n, xarGoMCall(args, env, stbl), (al_equal(hn, "__xar_t15_call"))(xarT15GoRenderCall(args, env, stbl)), (al_equal(hn, "__xar_t15_generic"))(xarT15GoRenderGeneric(args, env, stbl)), (al_equal(hn, "__xar_t18b_dyn_pack"))(xarT18bGoDynPack(args, env, stbl)), (al_equal(hn, "__xar_t18b_dyn_call"))(xarT18bGoDynCall(args, env, stbl)), (
+  return xarCgeMCond(hn, n, xarGoMCall(args, env, stbl), (al_equal(hn, "__xar_t15_call"))(xarT15GoRenderCall(args, env, stbl)), (al_equal(hn, "__xar_t15_generic"))(xarT15GoRenderGeneric(args, env, stbl)), (al_equal(hn, "__xar_t18b_dyn_pack"))(xarT18bGoDynPack(args, env, stbl)), (al_equal(hn, "__xar_t18b_dyn_call"))(xarT18bGoDynCall(args, env, stbl)), (al_equal(hn, "__xar_t21_vecop"))(xarT21RenderGo(args, env, stbl)), (
     al_bool((!al_truthy(xarGoSpecialHeadP(hn)))) &&
     al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)))
   )(xarGoRenderUserCall(hn, args, env, stbl)), (al_equal(hn, "quote"))((pairp(args) ? xarGoRenderQuote(head(args)) : "nil")), (al_equal(hn, "quasiquote"))((pairp(args) ? ("alQuasiquote(" + xarGoRenderQq(head(args), env, stbl, 1n) + ")") : "nil")), "alUnquote"(1n, "unquote"), "alUnquoteSplice"(1n, "unquote-splicing"), (al_equal(hn, "->>"))(xarGoRenderExpr(xarDesugarThread(args, env), env, stbl)), (al_equal(hn, "__xa_vec_lit"))(xarFmtDelim("[]any{", "}", xarGoRenderExprList(args, env, stbl, null), "\t", true, 96n)), (xarStrEq2(hn, "and", "or"))(xarGoRenderAndor(hn, args, env, stbl)), "alEq"(2n, "eq"), "alEqual"(2n, "equal"), (al_truthy(xarStrEq2(hn, "/", "fx/")) ? al_bool((n >= 2n)) : null)(

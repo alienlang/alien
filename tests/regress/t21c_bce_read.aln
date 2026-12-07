@@ -1,0 +1,41 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar C H2L post-guard BCE: exact promoting guards eliminate inner-loop bounds checks on vec-ref and f64-vec-ref.
+(def- sum-left ((v (vec i64)) (a (vec i64)) (b (vec i64)) (i i64) (acc i64)) -> i64
+  (if (= (len v) (+ (len a) (len b)))
+    (if (>= i (len a)) acc (sum-left v a b (+ i 1) (+ acc (vec-ref v i))))
+    (error "Runtime type error\n")))
+
+(def- sum-ge ((v (vec i64)) (a (vec i64)) (b (vec i64)) (i i64) (acc i64)) -> i64
+  (if (>= (len v) (+ (len a) (len b)))
+    (if (>= i (len a)) acc (sum-ge v a b (+ i 1) (+ acc (vec-ref v i))))
+    (error "Runtime type error\n")))
+
+(def- sum-mul ((v (vec i64)) (a (vec i64)) (i i64) (acc i64)) -> i64
+  (if (= (len v) (* 2 (len a)))
+    (if (>= i (len a)) acc (sum-mul v a (+ i 1) (+ acc (vec-ref v i))))
+    (error "Runtime type error\n")))
+
+(def- sum-f64 ((v f64-vec) (a f64-vec) (b f64-vec) (i i64) (acc f64)) -> f64
+  (if (= (len v) (+ (len a) (len b)))
+    (if (>= i (len a)) acc (sum-f64 v a b (+ i 1) (f64+ acc (f64-vec-ref v i))))
+    (error "Runtime type error\n")))
+
+(def head-plus1 ((v (vec i64)) (a (vec i64))) -> i64
+  (if (= (len v) (+ (len a) 1)) (vec-ref v 0) (error "Runtime type error\n")))
+
+(def- r1 ((v (vec i64)) (w (vec i64))) -> i64
+  (let ((i (- (len v) 1)))
+    (if (and (>= i 0) (< i (len w)))
+      (vec-ref w i)
+      0)))
+
+(def main ()
+  (let ((a (vec 10 20))
+        (b (vec 30))
+        (v (vec 10 20 30))
+        (v4 (vec 1 2 3 4))
+        (fa (f64-vec-from-list (list 1.5 2.5)))
+        (fb (f64-vec-from-list (list 3.0)))
+        (fv (f64-vec-from-list (list 1.5 2.5 3.0))))
+    (list (sum-left v a b 0 0) (sum-ge v4 a b 0 0) (sum-mul v4 a 0 0) (sum-f64 fv fa fb 0 0.0) (head-plus1 v a)
+      (r1 a v) (r1 (vec) v) (r1 v a))))

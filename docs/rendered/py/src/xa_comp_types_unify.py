@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 171 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -324,7 +324,7 @@ def xa_gtyp_absorb_deep_loop(stk, subst, n):
         elif al_equal(head(t0), "u"):
             return xa_gtyp_absorb_deep_loop(cons(nth(1, t0), cons(nth(2, t0), rem)), subst_2, (n + 1))
         elif al_equal(head(t0), "vn"):
-            return xa_gtyp_absorb_deep_loop(cons(nth(2, t0), rem), subst_2, (n + 1))
+            return xa_gtyp_absorb_deep_loop(cons(nth(2, t0), rem), xa_vlu_tx_absorb_slot(nth(3, t0), subst_2), (n + 1))
         else:
             return xa_gtyp_absorb_deep_loop(rem, subst_2, (n + 1))
 
@@ -1524,7 +1524,7 @@ def xa_gtyp_unify_nil_t1(t2, rem, subst, n):
     if (al_equal(t2, "nil") or al_equal(t2, "bool") or al_equal(t2, "list")):
         return xa_gtyp_unify_loop_n(rem, subst, n)
     elif (pairp(t2) and al_equal(head(t2), "?")):
-        return xa_gtyp_unify_loop_n(rem, subst, n)
+        return xa_gtyp_unify_loop_n(rem, xa_vlu_tx_absorb_type(nth(1, t2), subst), n)
     elif (pairp(t2) and
         (al_equal(head(t2), "g") or al_equal(head(t2), "h")) and
         al_equal(nth(1, t2), "list")):
@@ -1854,15 +1854,24 @@ def xa_gtyp_bot_sink_loop(stk, subst, n, seen):
 # `(ok . subst)`; failed attempts never leak their bindings because `subst` is persistent, and the shared
 # step count `n` bounds the search.
 def xa_gtyp_unify_or_some(t1, ms, subst, n):
+    if (al_truthy(subst) and
+        (not (subst.get(" ?vltx") is None)) and
+        al_truthy(xa_vlu_or_has_vn_p(ms, subst))):
+        return xa_vlu_or_some(t1, ms, subst, n)
+    else:
+        return xa_gtyp_unify_or_some_plain(t1, ms, subst, n)
+
+# Plain member-by-member union matching when no active length-indexed disjunction is present.
+def xa_gtyp_unify_or_some_plain(t1, ms, subst, n):
     if (ms is None):
         return cons(None, subst)
     else:
         _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()))
         r = xa_gtyp_unify_loop_n([cons(t1, head(ms))], subst, n)
-        if al_truthy(head(r)):
+        if (al_truthy(head(r)) and al_truthy(xa_vlu_tx_trial_ok_p(tail(r)))):
             return r
         else:
-            return xa_gtyp_unify_or_some(t1, tail(ms), subst, (n + 1))
+            return xa_gtyp_unify_or_some_plain(t1, tail(ms), subst, (n + 1))
 
 # Checks that every member of an actual closed union is accepted by some member of the expected union.
 def xa_gtyp_unify_or_all(ss, ms, subst, n):
@@ -2204,7 +2213,8 @@ def xa_gtyp_inv_eq_loop(stk, subst):
                 else:
                     return None
             elif al_equal(head(a), "vn"):
-                if (al_equal(nth(1, a), nth(1, b)) and al_equal(nth(3, a), nth(3, b))):
+                if (al_equal(nth(1, a), nth(1, b)) and
+                    al_equal(xa_vecn_deref_len(nth(3, a), subst), xa_vecn_deref_len(nth(3, b), subst))):
                     return xa_gtyp_inv_eq_loop(cons(cons(nth(2, a), nth(2, b)), rem), subst)
                 else:
                     return None
@@ -3221,11 +3231,12 @@ def xa_gtyp_join_vn(d1, d2, subst):
                 return None
             else:
                 return nth(1, d1)
-        elif al_equal(nth(3, d1), nth(3, d2)):
+        elif ((not (xa_vecn_deref_len(nth(3, d1), subst) is None)) and
+            al_equal(xa_vecn_deref_len(nth(3, d1), subst), xa_vecn_deref_len(nth(3, d2), subst))):
             return xa_gtyp_mk_vn_k(
                 nth(1, d1),
                 nth(2, d1),
-                nth(3, d1),
+                xa_vecn_deref_len(nth(3, d1), subst),
                 al_or(xa_nth_safe(4, d1), lambda: xa_nth_safe(4, d2))
             )
         else:

@@ -2103,7 +2103,12 @@ xan_check_tylen_exp(Exp, Ctx, AllowLen, TpSet) ->
 %% admitting a top-level length index only where the caller discharges it.
 xan_resolve_type_expr_in(Ty, Tmap, NormAmap, TpSet, EpSet, Ctx, AllowLen) ->
     case (not al_truthy(xan_type_expr_p(Ty, Tmap, TpSet, EpSet, nil))) of
-        true -> al_cons(nil, ("Invalid type in " ++ Ctx ++ ": " ++ al_str(Ty)));
+        true ->
+            Diag = xan_t21c_diagnose_bad_vec_len(Ty, TpSet),
+            al_cons(nil, case (not (Diag =:= nil orelse Diag =:= [])) of
+    true -> Diag;
+    false -> ("Invalid type in " ++ Ctx ++ ": " ++ al_str(Ty))
+end);
         false ->
             xan_let_ok(
                 (a__rf(xan_t12_check_refine_pos_in(Ty, Tmap, NormAmap, TpSet, Ctx, AllowLen)))(exp(xan_t12_expand_type(Ty, Tmap, NormAmap, TpSet, AllowLen))),
@@ -2126,7 +2131,12 @@ xan_resolve_param_type_expr(Ty, Tmap, NormAmap, TpSet, EpSet, Ctx) ->
 %% admitting a top-level length index only where the caller discharges it.
 xan_resolve_ret_type_expr_in(Ty, Tmap, NormAmap, TpSet, EpSet, Ctx, AllowLen) ->
     case (not al_truthy(xan_type_expr_p(Ty, Tmap, TpSet, EpSet, true))) of
-        true -> al_cons(nil, ("Invalid return type in " ++ Ctx ++ ": " ++ al_str(Ty)));
+        true ->
+            Diag = xan_t21c_diagnose_bad_vec_len(Ty, TpSet),
+            al_cons(nil, case (not (Diag =:= nil orelse Diag =:= [])) of
+    true -> Diag;
+    false -> ("Invalid return type in " ++ Ctx ++ ": " ++ al_str(Ty))
+end);
         false ->
             xan_let_ok(
                 (a__rf(xan_t12_check_refine_pos_in(Ty, Tmap, NormAmap, TpSet, Ctx, AllowLen)))(exp(xan_t12_expand_type(Ty, Tmap, NormAmap, TpSet, AllowLen))),
@@ -2786,7 +2796,14 @@ xan_cc_ret_split_p(Rawret, Tmap, TpSet, EpSet) ->
                                                 xan_cc_ret_pred_head_p(P0)
                                         end
                                 end;
-                                false -> true
+                                false -> case al_truthy(xan_packed_vec_base_p(xan_unbang_type_str(T0))) of
+                                    true -> case Ment of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            xan_cc_ret_pred_head_p(P0)
+                                    end;
+                                    false -> true
+                                end
                             end
                         end
                     end

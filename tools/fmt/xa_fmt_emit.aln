@@ -436,6 +436,9 @@
            (xaf-t18-emit-ty-pat src nd hd-s args trail col))
           ((eq (vec-get-or nd 6 nil) 't18-bind-form)
            (xaf-t18-emit-bind-form src nd hd-s hn args trail col))
+          ((eq (vec-get-or nd 6 nil) 't21-len)
+           (let ((flat (xaf-t21-flat-len-node src nd col)))
+             (if (not (null flat)) flat (xaf-emit-list-default src nd hd-s args trail col))))
           (t (xaf-emit-list-default src nd hd-s args trail col)))))))
 
 ;; Pretty-print a CST node: verbatim-reindent unmodified spans and lay out rewritten forms cleanly.
