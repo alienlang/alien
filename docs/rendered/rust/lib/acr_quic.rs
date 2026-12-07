@@ -1712,7 +1712,8 @@ pub mod acr_quic {
                 on_path_challenge(c, d)
             }
             acr_quic::QFrame::FPathResponse(d) => {
-                if ((qcc::qpath_challenge(qconn_path(c)).len() > 0) && (d == qcc::qpath_challenge(qconn_path(c)))) {
+                if ((qcc::qpath_challenge(qconn_path(c)).len() > 0) &&
+                    al_truthy(&(ct_eq(d, qcc::qpath_challenge(qconn_path(c)))))) {
                     qconn_with_path(c, qcc::path_clear(qconn_path(c)))
                 } else {
                     c
@@ -1973,7 +1974,7 @@ pub mod acr_quic {
         } else {
             match head(fs) {
                 acr_quic::QFrame::FPathResponse(d) => {
-                    if (d == want) {
+                    if al_truthy(&(ct_eq(d, want))) {
                         true
                     } else {
                         has_path_resp(tail(fs), want)

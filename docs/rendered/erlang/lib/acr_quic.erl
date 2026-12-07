@@ -1664,7 +1664,7 @@ on_app_frame(C, F) ->
         end;
         {fpathchallenge, D_1} -> on_path_challenge(C, D_1);
         {fpathresponse, D_2} -> case ((al_len(acr_quic_cc:qpath_challenge(qconn_path(C))) > 0) andalso
-            (D_2 =:= acr_quic_cc:qpath_challenge(qconn_path(C)))) of
+            al_truthy(ct_eq(D_2, acr_quic_cc:qpath_challenge(qconn_path(C))))) of
             true -> qconn_with_path(C, acr_quic_cc:path_clear(qconn_path(C)));
             false -> C
         end;
@@ -1931,7 +1931,7 @@ has_path_resp(Fs, Want) ->
         true -> nil;
         false ->
             case al_car(Fs) of
-                {fpathresponse, D} -> case (D =:= Want) of
+                {fpathresponse, D} -> case al_truthy(ct_eq(D, Want)) of
                     true -> true;
                     false -> has_path_resp(al_cdr(Fs), Want)
                 end;
