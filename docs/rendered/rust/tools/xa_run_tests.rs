@@ -2637,6 +2637,8 @@ fn xrt_fmt_check_bench_files() -> Val {
     vec![
         "bench/gopt/alien_arm.aln",
         "bench/gopt/run.aln",
+        "bench/manifold/alien_arm.aln",
+        "bench/manifold/run.aln",
         "bench/bvp_colloc/alien_arm.aln",
         "bench/bvp_colloc/run.aln",
         "bench/sat/run.aln",
@@ -2833,6 +2835,9 @@ fn xrt_fmt_check_test_files() -> Val {
     vec![
         "tests/exp_gopt_cmaes_test.aln",
         "tests/exp_gopt_cmaes_edge_test.aln",
+        "tests/exp_manifold_tsne_test.aln",
+        "tests/exp_manifold_tsne_edge_test.aln",
+        "tests/exp_manifold_review_test.aln",
         "tests/exp_quad_cubature_test.aln",
         "tests/exp_quad_cubature_edge_test.aln",
         "tests/exp_bvp_colloc_test.aln",
@@ -3421,6 +3426,7 @@ fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
 // local
 fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
+        xrt_cmd_job("exp-manifold-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["manifold"]), env_s, wd, None),
         xrt_cmd_job("exp-bvp-colloc-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["bvp_colloc"]), env_s, wd, None),
         xrt_cmd_job("exp-specfn-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["specfn"]), env_s, wd, None),
         xrt_cmd_job("exp-quad-nd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quad_nd"]), env_s, wd, None),
