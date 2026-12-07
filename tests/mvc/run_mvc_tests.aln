@@ -326,8 +326,10 @@
              (w7 (run-w7-gc-decode env dir w6))
              (w8 (run-acr env dir "fuzz_w7_mvc_adversarial_test" "-O2" w7))
              (w9 (run-acr env dir "fuzz_w7_mvc_adversarial_test" "-O1" w8))
-             (failed (run-cli env w9))
-             (total (fx+ (fx+ 52 (if (null qemu) 0 1)) (fx+ (len neg) (len wasm)))))
+             (w10 (run-acr env dir "mvc_w75_range_head_test" "-O2" w9))
+             (w11 (run-acr env dir "mvc_w75_range_head_test" "-O1" w10))
+             (failed (run-cli env w11))
+             (total (fx+ (fx+ 54 (if (null qemu) 0 1)) (fx+ (len neg) (len wasm)))))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
         (if (fx= failed 0) 0 1)))))
 

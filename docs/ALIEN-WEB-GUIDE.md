@@ -205,7 +205,7 @@ In-memory assets also support byte ranges and precompressed variants:
 
 - **Range (RFC 9110):**
   - A `GET` with one `Range: bytes=S-E`, `S-` or `-N` range gets `206 Partial Content` with `Content-Range: bytes S-E/TOTAL`; a range starting at or past the end gets `416` with `Content-Range: bytes */TOTAL`.
-  - Multi-range, malformed or reversed specs fall back to a full `200`, and so does an `If-Range` that is weak or does not match the strong ETag.
+  - Multi-range, malformed or reversed specs, and two or more `Range` field lines (RFC 9110 5.3 joins them into one multi-range list), fall back to a full `200`, and so does an `If-Range` that is weak or does not match the strong ETag.
   - A non-zero suffix range of an empty asset is satisfiable per RFC 9110 but has no `206` form, so it also gets the full `200`; `bytes=-0` and every `S-` or `S-E` range of an empty asset get `416`. `static-parse-byte-range` returns the `ByteRange` ADT (`RangeValid`, `RangeUnsatisfiable`, `RangeIgnore`) for your own handlers.
 - **Pre-compressed br, zstd and gzip:**
   - [`static-bundle-add-precompressed`](../lib/web/compress_static.aln) requires registered in-memory identity bytes. It creates gzip and can verify an offline zstd variant. Only strictly smaller variants that decode to the exact identity bytes are registered, with strong tags of their encoded bytes. A verified variant that is not smaller removes any old variant of the same coding, without affecting sibling codings.
@@ -672,6 +672,36 @@ Wave 7 adds three strictly opt-in production batteries (see [the Wave 7 design](
   - Per-policy isolated tables with idle-only eviction, keyed overflow buckets, HMAC-SHA256 56-bit sharding, and a single joint stage plan (`rl-stages-plan`) enforcing disjoint network and principal policies.
   - Default middleware order (outermost first): `mw-security-headers -> [mw-ratelimit-network] -> mw-jwt-auth -> mw-ratelimit-principal -> mw-decompress-req -> mw-compress -> mw-response-cache -> handler`.
 
+## Wave 7.5 Transport Conformance: HEAD Framing, Byte Ranges & 103 Early Hints
+
+- **RFC 9110 8.6 `HEAD` framing (`RespHeadLen`):**
+  - `(wt/RespHeadLen n)` is a bodyless `HEAD` reply: `n >= 0` sends `Content-Length: n` (the length the matching `GET` carries) and zero body bytes, and a negative `n` omits `Content-Length`.
+  - The H1 server (`web-serialize-h1-response`, `web-serialize-h1-parts`, the keep-alive writer), H2 over TLS (`content-length` in the final `HEADERS` with `END_STREAM`, no `DATA`) and H3 (`h3-finalize-resp-for`) all honor it.
+  - It is valid only for `HEAD`: a handler that returns it for any other method gets a fail-closed `500`.
+  - `wt/resp-head-body` maps a `GET` body to its `HEAD` form: exact byte counts for bytes and HTML, `-1` (omitted length) for a deferred table page.
+- **Shared byte ranges (`web.http_cond`):**
+  - `range-field`, `range-spec-parse`, `range-resolve`, `range-select`, `if-range-permits-p` and the `Content-Range` helpers implement single byte ranges (`bytes=S-E`, `S-`, `-N`), the one-field-line rule and strong-ETag `If-Range` once; `content-range-parse` and `content-range-unsatisfied-parse` match the range unit case-insensitively.
+  - `static-parse-byte-range` and MVC blob storage both use them, so a static asset and a stored blob give the same `206`, `416` or `200` answer for the same fields.
+- **RFC 8297 `103 Early Hints`:**
+  - Validate `Link` values with `wt/early-hints-validate` (CR, LF, NUL, other controls, a trailing space, empty values, more than 16 hints or a hint over 2,048 bytes fail closed, so H2 never drops a validated hint), then attach them with `wt/resp-with-early-hints`.
+  - HTTP/1.1 (plain and TLS) writes `HTTP/1.1 103 Early Hints` with one `link` line per hint immediately before the final response on the same keep-alive connection; H2 sends an interim `HEADERS` frame (`:status 103`, joined `link`, no `END_STREAM`) before the final `HEADERS` and `DATA`.
+  - Hints are never sent to HTTP/1.0 clients or before a `304`, `4xx` or `5xx`; H3 and the legacy MVC H1 listener drop them (the unified MVC path serves through `web.server` and `web.tls_split`, so it sends them). Responses without hints take the unchanged hot path; `web-serialize-h1-early-hints` returns the H1 block for custom transports.
+
+```lisp
+(import result :as res)
+(import web.types :as wt)
+(import web.server :as srv)
+(def main () -> i64 !io
+  (match (wt/early-hints-validate (list "</app.css>; rel=preload; as=style"))
+    ((res/Ok hs)
+     (let ((r (wt/resp-with-early-hints (wt/resp-text 200 "ok") hs))
+           (h (wt/make-webresp 200 nil nil (wt/RespHeadLen 1234) nil)))
+       (print (srv/web-serialize-h1-early-hints r))
+       (match (srv/web-serialize-h1-response h t nil) ((res/Ok w) (print w)) ((res/Err e) (print e)))
+       0))
+    ((res/Err e) (print e) 1)))
+```
+
 ## Full-Stack Demo
 
 [`examples/web/alienweb_fullstack.aln`](../examples/web/alienweb_fullstack.aln) serves a whole app from one native binary: SSR with `SafeHtml` and `SafeHtmlBuilder` over MVCC state, a JSON REST API at `/api/items`, `ALNR` v1 binary RPC at `/rpc`, an RFC 6455 WebSocket at `/ws`, and live SSE at `/events`.
@@ -742,13 +772,13 @@ The Wave 7 production-battery models (BREACH-safe compression and conditional re
 
 ## Test Suites
 
-Run the consolidated AlienWeb suite via `make test-web` or `build/alien-runner web` (backed by [`tests/web/run_web_tests.aln`](../tests/web/run_web_tests.aln): **47** suites by default / `--fast`, **50** suites with `--full` adding the long fuzz and 20-seed DST stress suites, and `-j N` for parallel pure suites):
+Run the consolidated AlienWeb suite via `make test-web` or `build/alien-runner web` (backed by [`tests/web/run_web_tests.aln`](../tests/web/run_web_tests.aln): **49** suites by default / `--fast`, **52** suites with `--full` adding the long fuzz and 20-seed DST stress suites, and `-j N` for parallel pure suites):
 
 ```bash
-make test-web                                            # 25 fast suites
-make test-web WEB_TEST_ARGS="--full -j 4"                # 28 full suites
-build/alien-runner web                                   # standalone no-make runner (25 fast)
-build/alien-runner web --full -j 4                       # standalone no-make runner (28 full)
+make test-web                                            # 49 default suites
+make test-web WEB_TEST_ARGS="--full -j 4"                # 52 full suites
+build/alien-runner web                                   # standalone no-make runner (49 default)
+build/alien-runner web --full -j 4                       # standalone no-make runner (52 full)
 ```
 
 Or run individual suites from the repository root. Pure suites build under `--caps none`; the others need `--acr`. Most headers also list `-O1`, `-O2` and `ALIEN_ACR_SIM_SEED` variants; keep `-O1` and `-O2` results identical.
@@ -771,6 +801,9 @@ Or run individual suites from the repository root. Pure suites build under `--ca
 - **[`otel_test`](../tests/web/otel_test.aln)**
   - **Covers:** Trace Context parsing and propagation, histogram, Prometheus text, probes
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/otel_test.aln --run main`
+- **[`w75_transport_rfc_test`](../tests/web/w75_transport_rfc_test.aln)**
+  - **Covers:** Live H1/H2/H3 RFC 9110 8.6 `HEAD` framing (`RespHeadLen` exact length and omitted `Content-Length`), RFC 8297 `103 Early Hints` (HTTP/1.1 keep-alive, HTTP/1.0 suppression, H2 interim `HEADERS`, CR/LF and trailing-space rejection), static-bundle `Range`/`If-Range`/`416` parity and repeated `Range` lines
+  - **Command:** `./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/w75_transport_rfc_test.aln --run main`
 - **[`static_bundle_range_test`](../tests/web/static_bundle_range_test.aln)**
   - **Covers:** `206`/`416` ranges, empty-asset suffix ranges, `If-Range`, br/gzip negotiation, per-encoding ETags
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/static_bundle_range_test.aln --run main`

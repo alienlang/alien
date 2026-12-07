@@ -512,13 +512,20 @@
         (user-headers (cdr hs)
           (if (or (pseudo-p n) (equal n "content-length") (equal n "te") (conn-specific n (cdr (car hs)))) acc (cons (car hs) acc))))))
 
-  ;; Response header fields for r.
-  (def- response-fields ((r H3Response)) -> (list (pair str str))
+  ;; Response header fields for r. A HEAD response sends no content (RFC 9110 8.6): a strict decimal content-length
+  ;; supplied by the handler is the GET length it reports; without one the body length is used when a body was
+  ;; supplied, and content-length is omitted for an empty body.
+  (def- response-fields ((r H3Response) (head bool)) -> (list (pair str str))
     (let* ((body (h3response-body r))
            (st (h3response-status r))
            (bare (or (fx= st 204) (fx= st 304)))
            (uhs (h3response-headers r))
-           (cl (if bare nil (list (cons "content-length" (str (len body)))))))
+           (hcl (if head (parse-dec (h3-header-get (lower-headers uhs nil) "content-length") 0 0) -1))
+           (cl (cond
+                 (bare nil)
+                 ((fx>= hcl 0) (list (cons "content-length" (str hcl))))
+                 ((and head (fx= (len body) 0)) nil)
+                 (t (list (cons "content-length" (str (len body))))))))
       (if (null uhs)
         (cons (cons ":status" (str st)) cl)
         (append (list (cons ":status" (str st))) (user-headers (lower-headers uhs nil) nil) cl))))
@@ -531,7 +538,7 @@
 
   ;; Wire form of a response using static-only QPACK encoding.
   (def- response-wire ((r H3Response) (head bool)) -> str
-    (response-wire-blk r head (qpack-encode-field-section (response-fields r))))
+    (response-wire-blk r head (qpack-encode-field-section (response-fields r head))))
 
   ;; H3 connection error for the first frame that may not appear on a request stream (RFC 9114 Sections
   ;; 7.1, 7.2): HTTP/2-only types (0x02, 0x06, 0x08, 0x09) and control-only frames (CANCEL_PUSH,
@@ -1073,11 +1080,11 @@
         (t
          (let* ((resp (handler req))
                 (head (equal (h3request-method req) "HEAD"))
-                (enc-blk (if qpack-on (qpack-rpc-enc-opt owner sid (response-fields resp)) nil))
+                (enc-blk (if qpack-on (qpack-rpc-enc-opt owner sid (response-fields resp head)) nil))
                 (enc-ok (or (not qpack-on) (not (null enc-blk))))
                 (out (if qpack-on
                        (response-wire-blk resp head
-                         (if (null enc-blk) (qpack-encode-field-section (response-fields resp)) enc-blk))
+                         (if (null enc-blk) (qpack-encode-field-section (response-fields resp head)) enc-blk))
                        (response-wire resp head))))
            (q/quic-stream-send-async c sid out t)
            (and fast enc-ok (fx< (h3response-status resp) 500) (fx<= (len out) 16384)))))))
