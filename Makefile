@@ -4,6 +4,7 @@
 # `make verify` needs lean (it fails closed without it; zero python3).
 
 CC ?= cc
+PTX_PYTHON ?= $(or $(wildcard /usr/bin/python3),python3)
 COMPILER ?= build/alien-compiler
 # Host detection: Linux x86-64 is the default build; a macOS Apple Silicon host (Darwin + arm64) builds native arm64
 # Mach-O executables instead (the `ifdef DARWIN_HOST` recipes below; docs/MULTI-TARGET.md#native-macos-apple-silicon-host-build).
@@ -828,8 +829,15 @@ $(ML_RT_BUILD)/rt_metal_ops.o: $(ML_RT_DIR)/rt_metal_ops.m $(ML_RT_HEADERS) Make
 	$(CC) $(ML_RT_FLAGS) -fPIC -fobjc-arc -c $< -o $@
 endif
 
-.PHONY: ml-runtime test-ml-vulkan
+.PHONY: ml-runtime test-ml-vulkan ptx-check
 ml-runtime: $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so
+
+# Optional CUDA gate. Check shipped PTX images even when a generator is unavailable or drifts.
+ptx-check:
+	@status=0; \
+	$(PTX_PYTHON) -B tools/scripts/verify_ptx_repro.py || status=1; \
+	$(PTX_PYTHON) -B tools/scripts/audit_all_ptx_sass.py --fail-on-spill || status=1; \
+	exit $$status
 
 test-ml-vulkan: build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m13_vulkan_ml_test.aln
