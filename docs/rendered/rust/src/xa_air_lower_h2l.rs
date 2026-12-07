@@ -626,8 +626,7 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_i64_vec_from_list") ||
             (rtn == "rt_b_i64_vec_set") ||
             (rtn == "rt_fbip_i64_vec_set") ||
-            (rtn == "rt_b_i64_vec_ntt") ||
-            (rtn == "rt_fbip_i64_vec_ntt") ||
+            al_truthy(&(xa_word_ntt_rt_p(rtn))) ||
             (rtn == "rt_b_fd_mmap_read_i64_vec") ||
             (rtn == "rt_b_bytes_to_i64_vec") ||
             (rtn == "rt_b_i32_vec_hist")) {

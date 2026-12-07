@@ -128,6 +128,10 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"}
 	} else if alEqual(name, "bytes-keccak-sponge") {
 		return []any{4, "rt_b_bytes_keccak_sponge", "rt_clo_bytes_keccak_sponge"}
+	} else if alEqual(name, "bytes-keccak-f1600-4x") {
+		return []any{1, "rt_b_bytes_keccak_f1600_4x", "rt_clo_bytes_keccak_f1600_4x"}
+	} else if alEqual(name, "bytes-keccak-xof4x") {
+		return []any{4, "rt_b_bytes_keccak_xof4x", "rt_clo_bytes_keccak_xof4x"}
 	} else if alEqual(name, "f64->bits") {
 		return []any{1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"}
 	} else if alEqual(name, "bits->f64") {
@@ -190,14 +194,19 @@ func xaWordAead4P(hn any) any {
 	)
 }
 
-// The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)` and
-// `(bytes-keccak-sponge msg rate ds outlen)`, keyed by their exact arity.
+// The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)`,
+// `(bytes-keccak-sponge msg rate ds outlen)` and the 4-way `(bytes-keccak-f1600-4x st4)` and
+// `(bytes-keccak-xof4x msgs rate ds outlen)`, keyed by their exact arity.
 func xaWordKeccakP(hn any, argc any) any {
 	if alEqual(hn, "bytes-keccak-f1600") {
 		return alEqual(argc, 1)
 	} else if alEqual(hn, "bytes-keccak-absorb") {
 		return alEqual(argc, 3)
 	} else if alEqual(hn, "bytes-keccak-sponge") {
+		return alEqual(argc, 4)
+	} else if alEqual(hn, "bytes-keccak-f1600-4x") {
+		return alEqual(argc, 1)
+	} else if alEqual(hn, "bytes-keccak-xof4x") {
 		return alEqual(argc, 4)
 	} else {
 		return nil
@@ -241,7 +250,7 @@ func xaWordRetType(hn any, argc any) any {
 		return "str"
 	} else if (alEqual(argc, 1) && alTruthy(xaWordSha512P(hn))) {
 		return "str"
-	} else if (alEqual(argc, 4) && alEqual(hn, "i64-vec-ntt")) {
+	} else if (alEqual(argc, 4) && alTruthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul"))) {
 		return "i64-vec"
 	} else {
 		return 0
@@ -295,6 +304,12 @@ func xaWordArgType(hn any, argc any, idx any) any {
 		} else {
 			return 1
 		}
+	} else if (alEqual(argc, 4) && alEqual(hn, "i64-vec-pqmul")) {
+		if (idx < 3) {
+			return "i64-vec"
+		} else {
+			return 1
+		}
 	} else {
 		return 0
 	}
@@ -335,6 +350,8 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_keccak_sponge",
 		"rt_b_bytes_sha512",
 		"rt_b_bytes_sha384",
+		"rt_b_bytes_keccak_f1600_4x",
+		"rt_b_bytes_keccak_xof4x",
 	)) {
 		return "string"
 	} else if alTruthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")) {
@@ -431,7 +448,12 @@ func xaWordRtArity2P(rtn any) any {
 							return alOr(
 								xaWordRtF64P(rtn),
 								func() any {
-									return xaStrIn(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block")
+									return alOr(
+										xaStrIn(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block"),
+										func() any {
+											return (alEqual(rtn, "rt_keccak4x_hw") || alEqual(rtn, "rt_keccak1x_hw"))
+										},
+									)
 								},
 							)
 						},
@@ -466,15 +488,23 @@ func xaWordRtArity1P(rtn any) any {
 				"rt_b_bytes_sha512",
 				"rt_b_bytes_sha384",
 				"rt_sha512_hw_probe",
+				"rt_b_bytes_keccak_f1600_4x",
+				"rt_pqc_hw_probe",
 			)
 		},
 	)
 }
 
-// The `i64-vec-ntt` runtime labels: the copying `rt_b_` form and the in-place `rt_fbip_` form, each returning an
-// i64-vec or raising.
+// The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+// forms, each returning an i64-vec or raising.
 func xaWordNttRtP(rtn any) any {
-	return xaStrIn(rtn, "rt_b_i64_vec_ntt", "rt_fbip_i64_vec_ntt")
+	return xaStrIn(
+		rtn,
+		"rt_b_i64_vec_ntt",
+		"rt_fbip_i64_vec_ntt",
+		"rt_b_i64_vec_pqmul",
+		"rt_fbip_i64_vec_pqmul",
+	)
 }
 
 // Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
@@ -500,6 +530,10 @@ func xaWordRtArity4P(rtn any) any {
 		"rt_b_i64_vec_ntt",
 		"rt_fbip_i64_vec_ntt",
 		"rt_sha512_blocks_hw",
+		"rt_b_bytes_keccak_xof4x",
+		"rt_ntt_avx2",
+		"rt_b_i64_vec_pqmul",
+		"rt_fbip_i64_vec_pqmul",
 	)
 }
 

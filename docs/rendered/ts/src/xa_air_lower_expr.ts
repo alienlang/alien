@@ -848,7 +848,7 @@ export function xaAirLRoUpdIdx(bn: unknown, argc: unknown): unknown {
     ((argc === 10n) && al_equal(bn, "f32-vec-rng-select")) ||
     ((argc === 10n) && al_equal(bn, "f32-beam-step")) ||
     ((argc === 10n) && al_equal(bn, "f32-beam-search")) ||
-    ((argc === 4n) && al_equal(bn, "i64-vec-ntt")))) {
+    ((argc === 4n) && (al_equal(bn, "i64-vec-ntt") || al_equal(bn, "i64-vec-pqmul"))))) {
     return 0n;
   } else {
     return -1n;
@@ -857,12 +857,12 @@ export function xaAirLRoUpdIdx(bn: unknown, argc: unknown): unknown {
 
 /**
  * Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
- * `i64-vec-ntt`, else f64-vec.
+ * `i64-vec-ntt` and `i64-vec-pqmul`, else f64-vec.
  */
 export function xaAirLRoUpdBase(bn: unknown): unknown {
   if (al_equal(bn, "f32-vec-rng-select")) {
     return "i32-vec";
-  } else if (al_equal(bn, "i64-vec-ntt")) {
+  } else if ((al_equal(bn, "i64-vec-ntt") || al_equal(bn, "i64-vec-pqmul"))) {
     return "i64-vec";
   } else {
     return "f64-vec";

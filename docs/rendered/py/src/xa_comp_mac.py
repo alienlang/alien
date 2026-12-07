@@ -1533,6 +1533,8 @@ def xa_builtin_info_i(name):
         return [4, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"]
     elif al_equal(name, "i64-vec-ntt"):
         return [4, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"]
+    elif al_equal(name, "i64-vec-pqmul"):
+        return [4, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"]
     else:
         return xa_builtin_info_i32(name)
 
@@ -3360,7 +3362,8 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 2) and al_equal(hname, "ffi-read-i64-vec")) or
                 (al_equal(argc, 3) and
                     al_truthy(xa_str_in(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) or
-                (al_equal(argc, 4) and al_truthy(xa_str_in(hname, "i32-vec-hist", "i64-vec-ntt")))):
+                (al_equal(argc, 4) and
+                    al_truthy(xa_str_in(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul")))):
                 return "i64-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "i32-vec-from-list")) or
                 (al_equal(argc, 2) and al_truthy(xa_str_in(hname, "i32-vec-make", "i32-vec-add"))) or

@@ -2141,13 +2141,23 @@
               (xat-expect-ok-exact (append base (list "--call" (cat "p15u-" n "-jc"))) "t" (cat "Phase15E unique entry param " n " jit-call"))))
           (xat-p15u-names-loop comp lp gc (cdr names))))))
 
+;; Return the Phase 15E module fixture: an imported module function with a unique parameter (a library kit helper,
+;; as in exp.crypto_mlkem_ntt) compiles under --jit-aln and runs internally, but the host cannot resolve it by name.
+(def xat-p15u-mod-src ()
+  (cat "(module p15m (export bump) (def bump ((q !vec)) -> !vec (vec-set q 0 7)))\n(import p15m)\n"
+       "(def p15u-modq () (vec-ref (p15m/bump (vec 5 2)) 0))\n"))
+
 ;; Phase 15E: run unique JIT/sandbox entry-argument protection checks under both normal and 64KB GC.
 (def xat-run-p15e-uniq (comp td) (!fs !exec)
-  (let ((lp (xat-put-file td "p15_uniq_entry.aln" (xat-p15u-src))))
+  (let ((lp (xat-put-file td "p15_uniq_entry.aln" (xat-p15u-src)))
+        (mp (xat-put-file td "p15_uniq_mod.aln" (xat-p15u-mod-src))))
     (xat-first-err
       (list
         (xat-p15u-checks comp lp nil)
-        (xat-p15u-checks comp lp t)))))
+        (xat-p15u-checks comp lp t)
+        (xat-expect-ok-exact (list comp "--jit-aln" mp "--call" "p15u-modq") "7" "Phase15E module ! helper under --jit-aln")
+        (xat-expect-fail-tokens (list comp "--jit-aln" mp "--call" "p15m/bump" "--args" "((vec 1 2))")
+                                (list "Function not found") "Phase15E module ! helper not host-resolvable")))))
 
 ;; Return the Phase 15 Tier-2 64 MiB `--max-bytes 67108864` guest fixture verifying isolated workers skip the 4x nursery reservation (opus-o2audit F2).
 (def xat-p15-iso-64m-src ()

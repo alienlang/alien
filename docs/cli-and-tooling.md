@@ -438,6 +438,7 @@ Standalone ELF64 executables produced by Alien (for programs that do not define 
 - **Hardware crypto dispatch switches** (read once per process by the lazy capability probes, for A/B parity tests):
   - `ALIEN_NO_HW_AEAD=1`: AES-GCM, AES-ECB and ChaCha20-Poly1305 use the portable runtime code. `ALIEN_NO_HW_AEAD=2` keeps x86-64 hardware but disables the wide leaves: AES-GCM runs the 4-block AES-NI + PCLMULQDQ loop instead of 8-block VAES + VPCLMULQDQ, and ChaCha20-Poly1305 uses AVX2 shift rotates and `mul` instead of AVX-512VL `vprold` and BMI2 `mulx`.
   - `ALIEN_NO_HW_SHA=1`: `bytes-sha512` / `bytes-sha384` use the portable compressor instead of the AArch64 `SHA512H` leaf or the x86-64 BMI2 + AVX leaf.
+  - `ALIEN_NO_HW_PQC=1`: the Keccak builtins (`bytes-keccak-*`), `i64-vec-ntt` and `i64-vec-pqmul` use the portable runtime routines instead of the x86-64 scalar Keccak leaf and the AVX2 4-lane Keccak, NTT and NTT-domain product leaves.
 
 ### Profiling Reports & Flamegraphs (`tools/scripts/alien-flamegraph.aln`)
 

@@ -988,7 +988,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_ascii_downcase") or
             al_equal(nm, "rt_b_bytes_keccak_f1600") or
             al_equal(nm, "rt_b_bytes_sha512") or
-            al_equal(nm, "rt_b_bytes_sha384")):
+            al_equal(nm, "rt_b_bytes_sha384") or
+            al_equal(nm, "rt_b_bytes_keccak_f1600_4x")):
             return 1
         elif (al_equal(nm, "rt_b_bytes_u32_at") or
             al_equal(nm, "rt_b_bytes_u64_at") or
@@ -1028,7 +1029,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_aes256_gcm_open") or
             al_equal(nm, "rt_b_bytes_chacha20_poly1305_seal") or
             al_equal(nm, "rt_b_bytes_chacha20_poly1305_open") or
-            al_equal(nm, "rt_b_bytes_keccak_sponge")):
+            al_equal(nm, "rt_b_bytes_keccak_sponge") or
+            al_equal(nm, "rt_b_bytes_keccak_xof4x")):
             return 4
         else:
             return -1
@@ -1137,7 +1139,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_i32_vec_hist") or
             al_equal(nm, "rt_b_i64_vec_radix_part8") or
             al_equal(nm, "rt_b_i64_vec_hash_sum") or
-            al_equal(nm, "rt_b_i64_vec_ntt")):
+            al_equal(nm, "rt_b_i64_vec_ntt") or
+            al_equal(nm, "rt_b_i64_vec_pqmul")):
             return 4
         elif (al_equal(nm, "rt_b_i32_vec_mask_range") or al_equal(nm, "rt_b_i32_vec_filter_range")):
             return 5

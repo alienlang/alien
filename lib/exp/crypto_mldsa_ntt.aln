@@ -97,14 +97,29 @@
   (def invntt-at ((v !i64-vec) (o i64)) -> !i64-vec
     (i64-vec-ntt v 1 o 1))
 
-  ;; Write or accumulate count pointwise products (each scaled by 1/R).
-  (def product-at ((v !i64-vec) (o i64) (a i64-vec) (ai i64) (b i64-vec) (bi i64) (count i64) (acc bool))
-                  -> !i64-vec
+  ;; Write or accumulate count pointwise products (each scaled by 1/R), one coefficient at a time.
+  (def- product-loop ((v !i64-vec) (o i64) (a i64-vec) (ai i64) (b i64-vec) (bi i64) (count i64) (acc bool))
+                     -> !i64-vec
     (if (fx= count 0)
       v
       (let* ((p (montgomery-reduce (fx* (i64-vec-ref a ai) (i64-vec-ref b bi))))
              (x (if acc (reduce32 (fx+ p (i64-vec-ref v o))) p)))
-        (product-at (put v o x) (fx+ o 1) a (fx+ ai 1) b (fx+ bi 1) (fx- count 1) acc))))
+        (product-loop (put v o x) (fx+ o 1) a (fx+ ai 1) b (fx+ bi 1) (fx- count 1) acc))))
+
+  ;; Polynomial index of a whole-polynomial offset below 2^16 (the `i64-vec-pqmul` spec field), else -1.
+  (def- poly-index ((off i64)) -> i64
+    (if (and (fx= (fxand off 255) 0) (fx>= off 0) (fx< off 65536)) (fxshr off 8) -1))
+
+  ;; Write or accumulate count pointwise products (each scaled by 1/R). A whole aligned polynomial runs in the
+  ;; `i64-vec-pqmul` runtime builtin (spec mode 0 or 1), bit-identical to the coefficient loop.
+  (def product-at ((v !i64-vec) (o i64) (a i64-vec) (ai i64) (b i64-vec) (bi i64) (count i64) (acc bool))
+                  -> !i64-vec
+    (let ((po (poly-index o))
+          (pa (poly-index ai))
+          (pb (poly-index bi)))
+      (if (and (fx= count 256) (fx>= po 0) (fx>= pa 0) (fx>= pb 0))
+        (i64-vec-pqmul v a b (fxor (if acc 1 0) (fxor (fxshl po 5) (fxor (fxshl pa 13) (fxshl pb 29)))))
+        (product-loop v o a ai b bi count acc))))
 
   ;; High and low parts of a canonical coefficient.
   (struct Parts (hi i64) (lo i64))

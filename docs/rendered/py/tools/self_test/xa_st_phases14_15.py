@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 76 fns, 0 structs | 40 effectful]
+# [Alien pure view (python) | 77 fns, 0 structs | 40 effectful]
 # effects: sys-exec=35
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2482,11 +2482,32 @@ def xat_p15u_names_loop(comp, lp, gc, names):
             lambda: xat_p15u_names_loop(comp, lp, gc, tail(names))
         )
 
+# Return the Phase 15E module fixture: an imported module function with a unique parameter (a library kit helper,
+# as in exp.crypto_mlkem_ntt) compiles under --jit-aln and runs internally, but the host cannot resolve it by name.
+def xat_p15u_mod_src():
+    return ("(module p15m (export bump) (def bump ((q !vec)) -> !vec (vec-set q 0 7)))\n(import p15m)\n" + "(def p15u-modq () (vec-ref (p15m/bump (vec 5 2)) 0))\n")
+
 # Phase 15E: run unique JIT/sandbox entry-argument protection checks under both normal and 64KB GC.
 # !caps: (!fs !exec)
 def xat_run_p15e_uniq(comp, td):
     lp = xat_put_file(td, "p15_uniq_entry.aln", xat_p15u_src())
-    return xat_first_err([xat_p15u_checks(comp, lp, None), xat_p15u_checks(comp, lp, True)])
+    mp = xat_put_file(td, "p15_uniq_mod.aln", xat_p15u_mod_src())
+    return xat_first_err(
+        [
+            xat_p15u_checks(comp, lp, None),
+            xat_p15u_checks(comp, lp, True),
+            xat_expect_ok_exact(
+                [comp, "--jit-aln", mp, "--call", "p15u-modq"],
+                "7",
+                "Phase15E module ! helper under --jit-aln"
+            ),
+            xat_expect_fail_tokens(
+                [comp, "--jit-aln", mp, "--call", "p15m/bump", "--args", "((vec 1 2))"],
+                ["Function not found"],
+                "Phase15E module ! helper not host-resolvable"
+            )
+        ]
+    )
 
 # Return the Phase 15 Tier-2 64 MiB `--max-bytes 67108864` guest fixture verifying isolated workers skip the 4x nursery reservation (opus-o2audit F2).
 def xat_p15_iso_64m_src():

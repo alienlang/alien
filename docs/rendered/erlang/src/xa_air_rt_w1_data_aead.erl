@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 44 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 54 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_aead_data/0, xa_air_rt_w1d_keccak_data/0, xa_air_rt_w1d_kk_rc_halves/0, xa_air_rt_w1d_kk_u32_rev/2, xa_air_rt_w1d_kk_rc_bytes/2, xa_air_rt_w1d_kk_rho/0, xa_air_rt_w1d_kk_v/2, xa_air_rt_w1d_kk_rotl/2, xa_air_rt_w1d_kk_loads/2, xa_air_rt_w1d_kk_stores/2, xa_air_rt_w1d_kk_theta/3, xa_air_rt_w1d_kk_rhopi/3, xa_air_rt_w1d_kk_chi/2, xa_air_rt_w1d_keccak_f1600_routine/0, xa_air_rt_w1d_keccak_routines/0, xa_air_rt_w1d_pq_mldsa_zetas/0, xa_air_rt_w1d_pq_mlkem_zetas/0, xa_air_rt_w1d_pq_i32_bytes/2, xa_air_rt_w1d_pq_data/0, xa_air_rt_w1d_pq_ntt_routines/0, xa_air_rt_w1d_sha512_k_halves/0, xa_air_rt_w1d_sha512_iv_halves/0, xa_air_rt_w1d_sha384_iv_halves/0, xa_air_rt_w1d_sha512_data/0, xa_air_rt_w1d_rotr64/2, xa_air_rt_w1d_sha512_w/2, xa_air_rt_w1d_sha512_round_form/3, xa_air_rt_w1d_sha512_rounds/4, xa_air_rt_w1d_sha512_block_routine/0, xa_air_rt_w1d_sha512_routines/0, xa_air_rt_w1d_aead_nonx64_stubs/0, xa_air_rt_w1d_aead_a64_stubs/0, xa_air_rt_w1d_aead_routines/0]).
+-export([xa_air_rt_w1d_aead_data/0, xa_air_rt_w1d_keccak_data/0, xa_air_rt_w1d_kk_rc_halves/0, xa_air_rt_w1d_kk_u32_rev/2, xa_air_rt_w1d_kk_rc_bytes/2, xa_air_rt_w1d_kk_rho/0, xa_air_rt_w1d_kk_v/2, xa_air_rt_w1d_kk_rotl/2, xa_air_rt_w1d_kk_loads/2, xa_air_rt_w1d_kk_stores/2, xa_air_rt_w1d_kk_theta/3, xa_air_rt_w1d_kk_rhopi/3, xa_air_rt_w1d_kk_chi/2, xa_air_rt_w1d_keccak_f1600_routine/0, xa_air_rt_w1d_keccak_routines/0, xa_air_rt_w1d_pq_mldsa_zetas/0, xa_air_rt_w1d_pq_mlkem_zetas/0, xa_air_rt_w1d_pq_i32_bytes/2, xa_air_rt_w1d_pq_aux4/5, xa_air_rt_w1d_pq_zs/3, xa_air_rt_w1d_pq_aux_tbl/5, xa_air_rt_w1d_pq_aux_vals/0, xa_air_rt_w1d_pq_mul_zetas/3, xa_air_rt_w1d_pq_data/0, xa_air_rt_w1d_pq_ntt_routines/0, xa_air_rt_w1d_sha512_k_halves/0, xa_air_rt_w1d_sha512_iv_halves/0, xa_air_rt_w1d_sha384_iv_halves/0, xa_air_rt_w1d_sha512_data/0, xa_air_rt_w1d_rotr64/2, xa_air_rt_w1d_sha512_w/2, xa_air_rt_w1d_sha512_round_form/3, xa_air_rt_w1d_sha512_rounds/4, xa_air_rt_w1d_sha512_block_routine/0, xa_air_rt_w1d_sha512_routines/0, xa_air_rt_w1d_aead_nonx64_stubs/0, xa_air_rt_w1d_aead_a64_stubs/0, xa_air_rt_w1d_aead_routines/0]).
 
 %% Data definitions for AEAD, Keccak and SHA-512: lazy CPUID flag words, public AES Rcon, Keccak iota constants,
 %% SHA-512 round constants and initial values, and error strings.
@@ -29,7 +29,8 @@ xa_air_rt_w1d_keccak_data() ->
             "rt_d_keccak_bad",
             "string",
             "Keccak: invalid sponge rate, domain byte, output length or state\n"
-        ]
+        ],
+        [data, "rt_d_pqc_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]]
     ].
 
 %% Portable AES-128/256 key expansion (16 B -> 176 B, 32 B -> 240 B) and single-block encryption with `nr` rounds.
@@ -1794,7 +1795,16 @@ xa_air_rt_w1d_keccak_sponge_sw() ->
             '->',
             nil,
             [attrs, noguard],
-            ['call-void', "rt_w1d_keccak_f1600_sw", stp]
+            [
+                'let',
+                [[done, i64, 0]],
+                [
+                    'if',
+                    ['!=', ['and', [call, "rt_w1d_pqc_hw_flags"], 4], 0],
+                    ['set!', done, [call, "rt_keccak1x_hw", stp, ['val->i64', [data, "rt_d_keccak_rc"]]]]
+                ],
+                ['if', ['==', done, 0], ['call-void', "rt_w1d_keccak_f1600_sw", stp]]
+            ]
         ],
         [
             routine,
@@ -2028,9 +2038,355 @@ xa_air_rt_w1d_keccak_builtins() ->
         ]
     ].
 
+%% 4-way Keccak core over four interleaved 200-byte states (lane i of state j at byte 32 i + 8 j): the lazily probed
+%% AVX2 leaf `rt_keccak4x_hw` (x86-64, unless ALIEN_NO_HW_PQC=1), else four portable scalar permutations.
+% local
+xa_air_rt_w1d_keccak4_sw() ->
+    [
+        [
+            routine,
+            "rt_w1d_pqc_hw_flags",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [[p, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_pqc_hw_flags"]]]], [f, i64, [load, i64, p, 0]]],
+                ['if', ['!=', f, 0], [ret, f]],
+                ['let', [[v, i64, [call, "rt_pqc_hw_probe", 0]]], [store, i64, p, 0, v], [ret, v]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_keccak_p4",
+            [[stp, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[tmp, ptr, [alloca, 200]], [st, ptr, ['i64->ptr', stp]], [done, i64, 0], [j, i64, 0]],
+                [
+                    'if',
+                    ['!=', ['and', [call, "rt_w1d_pqc_hw_flags"], 2], 0],
+                    ['set!', done, [call, "rt_keccak4x_hw", stp, ['val->i64', [data, "rt_d_keccak_rc"]]]]
+                ],
+                [
+                    'if',
+                    ['==', done, 0],
+                    [
+                        progn,
+                        [
+                            while,
+                            ['<', j, 4],
+                            [
+                                'let',
+                                [[i, i64, 0], [k, i64, 0]],
+                                [
+                                    while,
+                                    ['<', i, 25],
+                                    [store, i64, tmp, [shl, i, 3], [load, i64, st, ['+', [shl, i, 5], [shl, j, 3]]]],
+                                    ['set!', i, ['+', i, 1]]
+                                ],
+                                ['call-void', "rt_w1d_keccak_f1600_sw", ['ptr->i64', tmp]],
+                                [
+                                    while,
+                                    ['<', k, 25],
+                                    [store, i64, st, ['+', [shl, k, 5], [shl, j, 3]], [load, i64, tmp, [shl, k, 3]]],
+                                    ['set!', k, ['+', k, 1]]
+                                ]
+                            ],
+                            ['set!', j, ['+', j, 1]]
+                        ],
+                        [memset, tmp, [trunc, i8, 0], 200]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_keccak_absorb4",
+            [[stp, i64], [mp, i64], [n, i64], [rate, i64], [ds, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[st, ptr, ['i64->ptr', stp]], [i, i64, 0], [pos, i64, 0], ['rem', i64, 0], [j, i64, 0]],
+                [while, ['<', i, 800], [store, i64, st, i, 0], ['set!', i, ['+', i, 8]]],
+                [
+                    while,
+                    ['<=', ['+', pos, rate], n],
+                    [
+                        'let',
+                        [[jb, i64, 0]],
+                        [
+                            while,
+                            ['<', jb, 4],
+                            [
+                                'let',
+                                [[w, i64, 0], [src, i64, ['+', mp, ['+', ['*', jb, n], pos]]]],
+                                [
+                                    while,
+                                    ['<', w, rate],
+                                    [
+                                        'let',
+                                        [[o, i64, ['+', [shl, w, 2], [shl, jb, 3]]]],
+                                        [store, i64, st, o, ['xor', [load, i64, st, o], [load, i64, ['i64->ptr', ['+', src, w]], 0]]]
+                                    ],
+                                    ['set!', w, ['+', w, 8]]
+                                ]
+                            ],
+                            ['set!', jb, ['+', jb, 1]]
+                        ]
+                    ],
+                    ['call-void', "rt_w1d_keccak_p4", stp],
+                    ['set!', pos, ['+', pos, rate]]
+                ],
+                ['set!', 'rem', ['-', n, pos]],
+                [
+                    while,
+                    ['<', j, 4],
+                    [
+                        'let',
+                        [
+                            [k, i64, 0],
+                            [src, i64, ['+', mp, ['+', ['*', j, n], pos]]],
+                            [o1, i64, ['+', ['+', [shl, [shr, 'rem', 3], 5], [shl, j, 3]], ['and', 'rem', 7]]],
+                            [o2, i64, ['+', ['+', [shl, [shr, ['-', rate, 1], 3], 5], [shl, j, 3]], 7]]
+                        ],
+                        [
+                            while,
+                            ['<', k, 'rem'],
+                            [
+                                'let',
+                                [[o, i64, ['+', ['+', [shl, [shr, k, 3], 5], [shl, j, 3]], ['and', k, 7]]]],
+                                [
+                                    store,
+                                    i8,
+                                    st,
+                                    o,
+                                    [
+                                        trunc,
+                                        i8,
+                                        ['xor', [zext, i64, [load, i8, st, o]], [zext, i64, [load, i8, ['i64->ptr', ['+', src, k]], 0]]]
+                                    ]
+                                ]
+                            ],
+                            ['set!', k, ['+', k, 1]]
+                        ],
+                        [store, i8, st, o1, [trunc, i8, ['xor', [zext, i64, [load, i8, st, o1]], ds]]],
+                        [store, i8, st, o2, [trunc, i8, ['xor', [zext, i64, [load, i8, st, o2]], 128]]]
+                    ],
+                    ['set!', j, ['+', j, 1]]
+                ],
+                ['call-void', "rt_w1d_keccak_p4", stp]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_keccak_squeeze4",
+            [[stp, i64], [op, i64], [outlen, i64], [rate, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[st, ptr, ['i64->ptr', stp]], [pos, i64, 0]],
+                [
+                    while,
+                    ['<', pos, outlen],
+                    [
+                        'let',
+                        [[k, i64, ['if', ['>', ['-', outlen, pos], rate], rate, ['-', outlen, pos]]], [j, i64, 0]],
+                        [
+                            while,
+                            ['<', j, 4],
+                            [
+                                'let',
+                                [[dp, i64, ['+', op, ['+', ['*', j, outlen], pos]]], [b, i64, 0]],
+                                [
+                                    while,
+                                    ['<=', ['+', b, 8], k],
+                                    [store, i64, ['i64->ptr', ['+', dp, b]], 0, [load, i64, st, ['+', [shl, b, 2], [shl, j, 3]]]],
+                                    ['set!', b, ['+', b, 8]]
+                                ],
+                                [
+                                    while,
+                                    ['<', b, k],
+                                    [
+                                        store,
+                                        i8,
+                                        ['i64->ptr', ['+', dp, b]],
+                                        0,
+                                        [load, i8, st, ['+', ['+', [shl, [shr, b, 3], 5], [shl, j, 3]], ['and', b, 7]]]
+                                    ],
+                                    ['set!', b, ['+', b, 1]]
+                                ]
+                            ],
+                            ['set!', j, ['+', j, 1]]
+                        ],
+                        ['set!', pos, ['+', pos, k]],
+                        ['if', ['<', pos, outlen], ['call-void', "rt_w1d_keccak_p4", stp]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_keccak_il4",
+            [[il, i64], [src, i64], [dir, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[ip, ptr, ['i64->ptr', il]], [sp, ptr, ['i64->ptr', src]], [j, i64, 0]],
+                [
+                    while,
+                    ['<', j, 4],
+                    [
+                        'let',
+                        [[l, i64, 0]],
+                        [
+                            while,
+                            ['<', l, 25],
+                            [
+                                'if',
+                                ['==', dir, 0],
+                                [
+                                    store,
+                                    i64,
+                                    ip,
+                                    ['+', [shl, l, 5], [shl, j, 3]],
+                                    [load, i64, sp, ['+', ['*', j, 200], [shl, l, 3]]]
+                                ],
+                                [
+                                    store,
+                                    i64,
+                                    sp,
+                                    ['+', ['*', j, 200], [shl, l, 3]],
+                                    [load, i64, ip, ['+', [shl, l, 5], [shl, j, 3]]]
+                                ]
+                            ],
+                            ['set!', l, ['+', l, 1]]
+                        ]
+                    ],
+                    ['set!', j, ['+', j, 1]]
+                ]
+            ]
+        ]
+    ].
+
+%% 4-way Keccak builtin entrypoints: `bytes-keccak-f1600-4x` and `bytes-keccak-xof4x`.
+% local
+xa_air_rt_w1d_keccak4_builtins() ->
+    [
+        [
+            routine,
+            "rt_b_bytes_keccak_f1600_4x",
+            [[s, val]],
+            '->',
+            [val],
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]]],
+                ['if', ['!=', ['and', ws, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
+                [
+                    'if',
+                    ['!=', [load, i64, ['i64->ptr', ['-', ws, 2]], 8], 800],
+                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_keccak_bad"]], [ret, [nil]]]
+                ],
+                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", 16]],
+                [
+                    'let*',
+                    [[out, val, [call, "rt_str_alloc", 800]], [st, ptr, [alloca, 800]]],
+                    ['call-void', "rt_w1d_keccak_il4", ['ptr->i64', st], ['+', ['-', ['val->i64', s], 2], 16], 0],
+                    ['call-void', "rt_w1d_keccak_p4", ['ptr->i64', st]],
+                    ['call-void', "rt_w1d_keccak_il4", ['ptr->i64', st], ['+', ['-', ['val->i64', out], 2], 16], 1],
+                    [memset, st, [trunc, i8, 0], 800],
+                    [ret, out]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_bytes_keccak_xof4x",
+            [[msg, val], [rate, val], [ds, val], [outlen, val]],
+            '->',
+            [val],
+            [
+                'let',
+                [
+                    [wm, i64, ['val->i64', msg]],
+                    [wr, i64, ['val->i64', rate]],
+                    [wd, i64, ['val->i64', ds]],
+                    [wo, i64, ['val->i64', outlen]]
+                ],
+                ['if', ['!=', ['and', wm, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
+                [
+                    'if',
+                    ['!=', ['or', ['and', wr, 7], ['or', ['and', wd, 7], ['and', wo, 7]]], 0],
+                    [tailcall, "rt_w1d_err_not_num_val"]
+                ],
+                [
+                    'let',
+                    [
+                        [r, i64, [sar, wr, 3]],
+                        [d, i64, [sar, wd, 3]],
+                        [o, i64, [sar, wo, 3]],
+                        [n4, i64, [load, i64, ['i64->ptr', ['-', wm, 2]], 8]]
+                    ],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['==', [call, "rt_w1d_keccak_params_ok", r, d], 0],
+                            ['or', ['u>', o, 1073741824], ['!=', ['and', n4, 3], 0]]
+                        ],
+                        [progn, ['call-void', "rt_fatal_str", [data, "rt_d_keccak_bad"]], [ret, [nil]]]
+                    ],
+                    [
+                        'if',
+                        ['==', ['tc-load', sandbox], 2],
+                        ['call-void', "rt_w1d_sb_charge", ['+', 16, [shr, ['+', n4, [shl, o, 2]], 5]]]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [out, val, [call, "rt_str_alloc", ['+', [shl, o, 2], 800]]],
+                            [st, ptr, [alloca, 800]],
+                            [op, i64, ['+', ['-', ['val->i64', out], 2], 16]]
+                        ],
+                        [
+                            'call-void',
+                            "rt_w1d_keccak_absorb4",
+                            ['ptr->i64', st],
+                            ['+', ['-', ['val->i64', msg], 2], 16],
+                            [shr, n4, 2],
+                            r,
+                            d
+                        ],
+                        ['call-void', "rt_w1d_keccak_squeeze4", ['ptr->i64', st], op, o, r],
+                        ['call-void', "rt_w1d_keccak_il4", ['ptr->i64', st], ['+', op, [shl, o, 2]], 1],
+                        [memset, st, [trunc, i8, 0], 800],
+                        [ret, out]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
 %% Complete Keccak routine list merged into `xa-air-rt-w1d-aead-routines`.
 xa_air_rt_w1d_keccak_routines() ->
-    al_cons(xa_air_rt_w1d_keccak_f1600_routine(), xa_append_fast(xa_air_rt_w1d_keccak_sponge_sw(), xa_air_rt_w1d_keccak_builtins())).
+    al_cons(xa_air_rt_w1d_keccak_f1600_routine(), xa_append_fast(
+    xa_air_rt_w1d_keccak_sponge_sw(),
+    xa_append_fast(
+        xa_air_rt_w1d_keccak_builtins(),
+        xa_append_fast(xa_air_rt_w1d_keccak4_sw(), xa_air_rt_w1d_keccak4_builtins())
+    )
+)).
 
 %% FIPS 204 centered Montgomery twiddles 1753^BitRev8(i) * 2^32 mod q (index 0 unused), as in exp.crypto_mldsa_ntt.
 xa_air_rt_w1d_pq_mldsa_zetas() ->
@@ -2443,12 +2799,111 @@ xa_air_rt_w1d_pq_i32_bytes(Xs, Acc) ->
             )
     end.
 
-%% NTT data: both twiddle tables as little-endian i32 slots and the argument error string.
+%% The four twiddles (z0, z1, z2, z3) of one AVX2 small-step vector, appended reversed to acc.
+xa_air_rt_w1d_pq_aux4(Z0, Z1, Z2, Z3, Acc) ->
+    [Z3 | [Z2 | [Z1 | al_cons(Z0, Acc)]]].
+
+%% Signed twiddle s * zs[k] of the table zs.
+xa_air_rt_w1d_pq_zs(Zs, K, S) ->
+    (S * al_nth(K, Zs)).
+
+%% One 32-vector AVX2 small-step twiddle table (reversed onto acc): kind 0 = step 2 forward ([k k k+1 k+1] with
+%% k = 64 + 2m), 1 = step 1 forward ([k k+2 k+1 k+3], k = 128 + 4m), 2 = step 1 inverse ([k k-2 k-1 k-3], k = 255 - 4m),
+%% 3 = step 2 inverse ([k k k-1 k-1], k = 127 - 2m); s is the sign applied to every twiddle.
+xa_air_rt_w1d_pq_aux_tbl(Zs, Kind, S, M, Acc) ->
+    case (M >= 32) of
+        true -> Acc;
+        false ->
+            xa_air_rt_w1d_pq_aux_tbl(
+                Zs,
+                Kind,
+                S,
+                (M + 1),
+                case (Kind == 0) of
+                    true -> K = (64 + (2 * M)),
+                    xa_air_rt_w1d_pq_aux4(
+                        xa_air_rt_w1d_pq_zs(Zs, K, S),
+                        xa_air_rt_w1d_pq_zs(Zs, K, S),
+                        xa_air_rt_w1d_pq_zs(Zs, (K + 1), S),
+                        xa_air_rt_w1d_pq_zs(Zs, (K + 1), S),
+                        Acc
+                    );
+                    false -> case (Kind == 1) of
+                        true -> K_1 = (128 + (4 * M)),
+                        xa_air_rt_w1d_pq_aux4(
+                            xa_air_rt_w1d_pq_zs(Zs, K_1, S),
+                            xa_air_rt_w1d_pq_zs(Zs, (K_1 + 2), S),
+                            xa_air_rt_w1d_pq_zs(Zs, (K_1 + 1), S),
+                            xa_air_rt_w1d_pq_zs(Zs, (K_1 + 3), S),
+                            Acc
+                        );
+                        false -> case (Kind == 2) of
+                            true -> K_2 = (255 - (4 * M)),
+                            xa_air_rt_w1d_pq_aux4(
+                                xa_air_rt_w1d_pq_zs(Zs, K_2, S),
+                                xa_air_rt_w1d_pq_zs(Zs, (K_2 - 2), S),
+                                xa_air_rt_w1d_pq_zs(Zs, (K_2 - 1), S),
+                                xa_air_rt_w1d_pq_zs(Zs, (K_2 - 3), S),
+                                Acc
+                            );
+                            false -> K_3 = (127 - (2 * M)),
+                            xa_air_rt_w1d_pq_aux4(
+                                xa_air_rt_w1d_pq_zs(Zs, K_3, S),
+                                xa_air_rt_w1d_pq_zs(Zs, K_3, S),
+                                xa_air_rt_w1d_pq_zs(Zs, (K_3 - 1), S),
+                                xa_air_rt_w1d_pq_zs(Zs, (K_3 - 1), S),
+                                Acc
+                            )
+                        end
+                    end
+                end
+            )
+    end.
+
+%% The six 512-byte AVX2 small-step twiddle tables of `rt_ntt_avx2`, as i32 values in order: ML-DSA forward step 2
+%% and step 1, ML-DSA inverse step 1 and step 2 (negated twiddles), ML-KEM forward step 2 and inverse step 2.
+xa_air_rt_w1d_pq_aux_vals() ->
+    D = xa_air_rt_w1d_pq_mldsa_zetas(),
+    K = xa_air_rt_w1d_pq_mlkem_zetas(),
+    _Th1 = nil,
+    _Th2 = xa_air_rt_w1d_pq_aux_tbl(D, 0, 1, 0, _Th1),
+    _Th3 = xa_air_rt_w1d_pq_aux_tbl(D, 1, 1, 0, _Th2),
+    _Th4 = xa_air_rt_w1d_pq_aux_tbl(D, 2, -1, 0, _Th3),
+    _Th5 = xa_air_rt_w1d_pq_aux_tbl(D, 3, -1, 0, _Th4),
+    _Th6 = xa_air_rt_w1d_pq_aux_tbl(K, 0, 1, 0, _Th5),
+    _Th7 = xa_air_rt_w1d_pq_aux_tbl(K, 3, 1, 0, _Th6),
+    lists:reverse(_Th7).
+
+%% The AVX2 ML-KEM BaseCaseMultiply twiddles (reversed onto acc): for each 4-coefficient vector v (pairs 2v, 2v + 1)
+%% the lanes [z 0 -z 0] with z = zetas[64 + v].
+xa_air_rt_w1d_pq_mul_zetas(Zs, V, Acc) ->
+    case (V >= 64) of
+        true -> Acc;
+        false ->
+            xa_air_rt_w1d_pq_mul_zetas(
+                Zs,
+                (V + 1),
+                xa_air_rt_w1d_pq_aux4(al_nth((64 + V), Zs), 0, (0 - al_nth((64 + V), Zs)), 0, Acc)
+            )
+    end.
+
+%% NTT data: both twiddle tables and the AVX2 small-step tables as little-endian i32 slots, and the error string.
 xa_air_rt_w1d_pq_data() ->
     [
         [data, "rt_d_mldsa_zeta", "raw", xa_air_rt_w1d_pq_i32_bytes(xa_air_rt_w1d_pq_mldsa_zetas(), nil)],
         [data, "rt_d_mlkem_zeta", "raw", xa_air_rt_w1d_pq_i32_bytes(xa_air_rt_w1d_pq_mlkem_zetas(), nil)],
-        [data, "rt_d_pq_ntt_bad", "string", "i64-vec-ntt: invalid mode, offset or polynomial count\n"]
+        [data, "rt_d_pq_ntt_aux", "raw", xa_air_rt_w1d_pq_i32_bytes(xa_air_rt_w1d_pq_aux_vals(), nil)],
+        [
+            data,
+            "rt_d_pq_mul_zeta",
+            "raw",
+            xa_air_rt_w1d_pq_i32_bytes(
+                lists:reverse(xa_air_rt_w1d_pq_mul_zetas(xa_air_rt_w1d_pq_mlkem_zetas(), 0, nil)),
+                nil
+            )
+        ],
+        [data, "rt_d_pq_ntt_bad", "string", "i64-vec-ntt: invalid mode, offset or polynomial count\n"],
+        [data, "rt_d_pq_mul_bad", "string", "i64-vec-pqmul: invalid spec or polynomial index\n"]
     ].
 
 %% Portable constant-time transforms over one 256-coefficient polynomial of raw i64 lanes at vp. Every loop bound,
@@ -2734,7 +3189,16 @@ xa_air_rt_w1d_pq_ntt_sw() ->
                     ['set!', j, ['+', j, 1]]
                 ]
             ]
-        ],
+        ]
+    ].
+
+%% AVX2 NTT dispatch: the leaf's exact 32-bit lane arithmetic matches the scalar routines bit for bit while every input
+%% lane x satisfies -2^b <= x < 2^b (b = 30, 29, 15, 13 for modes 0..3; valid FIPS 203 / 204 operands always do). The
+%% leaf checks that range itself (OR-accumulated over all lanes, one branch on the aggregate) and returns 0 untouched
+%% otherwise; its outputs are sign-extended in-range lanes, so they need no fixnum normalization.
+% local
+xa_air_rt_w1d_pq_ntt_hw() ->
+    [
         [
             routine,
             "rt_w1d_pq_ntt_run",
@@ -2744,25 +3208,58 @@ xa_air_rt_w1d_pq_ntt_sw() ->
             [attrs, noguard],
             [
                 'let',
-                [[i, i64, 0], [p, ptr, ['i64->ptr', vp]], [j, i64, 0]],
+                [[i, i64, 0], [hw, i64, ['and', [call, "rt_w1d_pqc_hw_flags"], 2]]],
                 [
                     while,
                     ['<', i, n],
                     [
                         'let',
-                        [[q, i64, ['+', vp, [shl, i, 11]]]],
-                        ['if', ['==', mode, 0], ['call-void', "rt_w1d_mldsa_ntt", q]],
-                        ['if', ['==', mode, 1], ['call-void', "rt_w1d_mldsa_invntt", q]],
-                        ['if', ['==', mode, 2], ['call-void', "rt_w1d_mlkem_ntt", q]],
-                        ['if', ['==', mode, 3], ['call-void', "rt_w1d_mlkem_invntt", q]]
+                        [[q, i64, ['+', vp, [shl, i, 11]]], [done, i64, 0]],
+                        ['if', ['!=', hw, 0], ['set!', done, [call, "rt_w1d_pq_ntt_hw", q, mode]]],
+                        [
+                            'if',
+                            ['==', done, 0],
+                            [
+                                'let',
+                                [[p, ptr, ['i64->ptr', q]], [j, i64, 0]],
+                                ['if', ['==', mode, 0], ['call-void', "rt_w1d_mldsa_ntt", q]],
+                                ['if', ['==', mode, 1], ['call-void', "rt_w1d_mldsa_invntt", q]],
+                                ['if', ['==', mode, 2], ['call-void', "rt_w1d_mlkem_ntt", q]],
+                                ['if', ['==', mode, 3], ['call-void', "rt_w1d_mlkem_invntt", q]],
+                                [
+                                    while,
+                                    ['<', j, 256],
+                                    [store, i64, p, [shl, j, 3], [sar, [shl, [load, i64, p, [shl, j, 3]], 3], 3]],
+                                    ['set!', j, ['+', j, 1]]
+                                ]
+                            ]
+                        ]
                     ],
                     ['set!', i, ['+', i, 1]]
-                ],
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_pq_ntt_hw",
+            [[q, i64], [mode, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                ret,
                 [
-                    while,
-                    ['<', j, [shl, n, 8]],
-                    [store, i64, p, [shl, j, 3], [sar, [shl, [load, i64, p, [shl, j, 3]], 3], 3]],
-                    ['set!', j, ['+', j, 1]]
+                    call,
+                    "rt_ntt_avx2",
+                    q,
+                    mode,
+                    [
+                        'if',
+                        ['<', mode, 2],
+                        ['val->i64', [data, "rt_d_mldsa_zeta"]],
+                        ['val->i64', [data, "rt_d_mlkem_zeta"]]
+                    ],
+                    ['val->i64', [data, "rt_d_pq_ntt_aux"]]
                 ]
             ]
         ]
@@ -2892,9 +3389,294 @@ xa_air_rt_w1d_pq_ntt_builtins() ->
         ]
     ].
 
-%% Complete NTT routine list merged into `xa-air-rt-w1d-aead-routines`.
+%% NTT-domain products (`i64-vec-pqmul`): every i64 product and sum is wrapped to 61 bits (sar (shl x 3) 3) before each
+%% shift, so the results equal the wrapping fixnum arithmetic of exp.crypto_mldsa_ntt/product-at and the deferred
+%% BaseCaseMultiply of exp.crypto_mlkem_ntt/basemul-acc-at bit for bit on every input; loop bounds, offsets and twiddles
+%% are public.
+% local
+xa_air_rt_w1d_pqmul_sw() ->
+    [
+        [
+            routine,
+            "rt_w1d_pqmul_dsa",
+            [[dp, i64], [ap, i64], [bp, i64], [acc, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[d, ptr, ['i64->ptr', dp]], [a, ptr, ['i64->ptr', ap]], [b, ptr, ['i64->ptr', bp]], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, 2048],
+                    [
+                        'let*',
+                        [
+                            [p, i64, ['*', [load, i64, a, i], [load, i64, b, i]]],
+                            [s, i64, ['-', ['xor', ['and', p, 4294967295], 2147483648], 2147483648]],
+                            [t0, i64, ['-', ['xor', ['and', ['*', s, 58728449], 4294967295], 2147483648], 2147483648]],
+                            [m, i64, [sar, [sar, [shl, ['-', p, ['*', t0, 8380417]], 3], 3], 32]]
+                        ],
+                        [
+                            'if',
+                            ['==', acc, 0],
+                            [store, i64, d, i, m],
+                            [
+                                'let*',
+                                [[x, i64, ['+', m, [load, i64, d, i]]], [q, i64, [sar, [sar, [shl, ['+', x, 4194304], 3], 3], 23]]],
+                                [store, i64, d, i, [sar, [shl, ['-', x, ['*', q, 8380417]], 3], 3]]
+                            ]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 8]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_pqmul_kem",
+            [[dp, i64], [ap, i64], [bp, i64], [k, i64], [asb, i64], [zt, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[d, ptr, ['i64->ptr', dp]], [z, ptr, ['i64->ptr', zt]], [p, i64, 0]],
+                [
+                    while,
+                    ['<', p, 128],
+                    [
+                        'let*',
+                        [
+                            [zz, i64, [sext, i64, [load, i32, z, [shl, ['+', 64, [shr, p, 1]], 2]]]],
+                            [zv, i64, ['if', ['==', ['and', p, 1], 0], zz, ['-', 0, zz]]],
+                            [off, i64, [shl, p, 4]],
+                            [s00, i64, 0],
+                            [s11, i64, 0],
+                            [s01, i64, 0],
+                            [j, i64, 0]
+                        ],
+                        [
+                            while,
+                            ['<', j, k],
+                            [
+                                'let*',
+                                [
+                                    [aj, ptr, ['i64->ptr', ['+', ap, ['+', ['*', j, asb], off]]]],
+                                    [bj, ptr, ['i64->ptr', ['+', bp, ['+', [shl, j, 11], off]]]],
+                                    [a0, i64, [load, i64, aj, 0]],
+                                    [a1, i64, [load, i64, aj, 8]],
+                                    [b0, i64, [load, i64, bj, 0]],
+                                    [b1, i64, [load, i64, bj, 8]]
+                                ],
+                                ['set!', s00, ['+', s00, ['*', a0, b0]]],
+                                ['set!', s11, ['+', s11, ['*', a1, b1]]],
+                                ['set!', s01, ['+', s01, ['+', ['*', a0, b1], ['*', a1, b0]]]]
+                            ],
+                            ['set!', j, ['+', j, 1]]
+                        ],
+                        [
+                            'let*',
+                            [
+                                [x1, i64, [sar, [shl, s01, 3], 3]],
+                                [t1, i64, ['-', ['xor', ['and', ['*', x1, 62209], 65535], 32768], 32768]],
+                                [y, i64, [sar, [shl, s11, 3], 3]],
+                                [ty, i64, ['-', ['xor', ['and', ['*', y, 62209], 65535], 32768], 32768]],
+                                [my, i64, [sar, [sar, [shl, ['-', y, ['*', ty, 3329]], 3], 3], 16]],
+                                [x0, i64, [sar, [shl, ['+', s00, ['*', my, zv]], 3], 3]],
+                                [t0, i64, ['-', ['xor', ['and', ['*', x0, 62209], 65535], 32768], 32768]]
+                            ],
+                            [store, i64, d, off, [sar, [sar, [shl, ['-', x0, ['*', t0, 3329]], 3], 3], 16]],
+                            [store, i64, d, ['+', off, 8], [sar, [sar, [shl, ['-', x1, ['*', t1, 3329]], 3], 3], 16]]
+                        ]
+                    ],
+                    ['set!', p, ['+', p, 1]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_pqmul_run",
+            [[dl, i64], [al, i64], [bl, i64], [spec, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [mode, i64, ['and', spec, 3]],
+                    [k, i64, ['and', [shr, spec, 2], 7]],
+                    [asb, i64, [shl, ['and', [shr, spec, 21], 255], 11]],
+                    [dp, i64, ['+', dl, [shl, ['and', [shr, spec, 5], 255], 11]]],
+                    [ap, i64, ['+', al, [shl, ['and', [shr, spec, 13], 255], 11]]],
+                    [bp, i64, ['+', bl, [shl, ['and', [shr, spec, 29], 255], 11]]],
+                    [done, i64, 0]
+                ],
+                [
+                    'if',
+                    ['!=', ['and', [call, "rt_w1d_pqc_hw_flags"], 2], 0],
+                    [
+                        'set!',
+                        done,
+                        [
+                            call,
+                            "rt_pqmul_avx2",
+                            dp,
+                            ap,
+                            bp,
+                            ['if', ['<', mode, 2], mode, ['or', 2, [shl, k, 2]]],
+                            asb,
+                            ['val->i64', [data, "rt_d_pq_mul_zeta"]]
+                        ]
+                    ]
+                ],
+                [
+                    'if',
+                    ['==', done, 0],
+                    [
+                        'if',
+                        ['<', mode, 2],
+                        ['call-void', "rt_w1d_pqmul_dsa", dp, ap, bp, mode],
+                        ['call-void', "rt_w1d_pqmul_kem", dp, ap, bp, k, asb, ['val->i64', [data, "rt_d_mlkem_zeta"]]]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% `i64-vec-pqmul` entrypoints: argument checks, the copying `rt_b_` form and the in-place `rt_fbip_` form.
+% local
+xa_air_rt_w1d_pqmul_builtins() ->
+    [
+        [
+            routine,
+            "rt_w1d_pqmul_chk",
+            [[d, val], [a, val], [b, val], [spec, val]],
+            '->',
+            [i64],
+            [
+                'let',
+                [
+                    [wd, i64, ['val->i64', d]],
+                    [wa, i64, ['val->i64', a]],
+                    [wb, i64, ['val->i64', b]],
+                    [ws, i64, ['val->i64', spec]]
+                ],
+                [
+                    'if',
+                    ['or', ['!=', ['and', wd, 7], 5], ['!=', ['and', [load, i64, ['i64->ptr', wd], -5], 248], 136]],
+                    [progn, ['call-void', "rt_err_not_i64v", wd], [ret, 0]]
+                ],
+                [
+                    'if',
+                    ['or', ['!=', ['and', wa, 7], 5], ['!=', ['and', [load, i64, ['i64->ptr', wa], -5], 248], 136]],
+                    [progn, ['call-void', "rt_err_not_i64v", wa], [ret, 0]]
+                ],
+                [
+                    'if',
+                    ['or', ['!=', ['and', wb, 7], 5], ['!=', ['and', [load, i64, ['i64->ptr', wb], -5], 248], 136]],
+                    [progn, ['call-void', "rt_err_not_i64v", wb], [ret, 0]]
+                ],
+                ['if', ['!=', ['and', ws, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, 0]]],
+                [
+                    'let*',
+                    [
+                        [sp, i64, [sar, ws, 3]],
+                        [mode, i64, ['and', sp, 3]],
+                        [k, i64, ['if', ['<', mode, 2], 1, ['and', [shr, sp, 2], 7]]],
+                        [o, i64, [shl, ['and', [shr, sp, 5], 255], 8]],
+                        [ao, i64, [shl, ['and', [shr, sp, 13], 255], 8]],
+                        [as, i64, [shl, ['and', [shr, sp, 21], 255], 8]],
+                        [bo, i64, [shl, ['and', [shr, sp, 29], 255], 8]]
+                    ],
+                    [
+                        'if',
+                        ['or', ['u>', sp, 137438953471], ['or', ['==', mode, 3], ['==', k, 0]]],
+                        [progn, ['call-void', "rt_fatal_str", [data, "rt_d_pq_mul_bad"]], [ret, 0]]
+                    ],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['u>', ['+', o, 256], [load, i64, ['i64->ptr', wd], 3]],
+                            [
+                                'or',
+                                ['u>', ['+', ao, ['+', ['*', ['-', k, 1], as], 256]], [load, i64, ['i64->ptr', wa], 3]],
+                                ['u>', ['+', bo, [shl, k, 8]], [load, i64, ['i64->ptr', wb], 3]]
+                            ]
+                        ],
+                        [progn, ['call-void', "rt_fatal_str", [data, "rt_d_pq_mul_bad"]], [ret, 0]]
+                    ],
+                    [ret, 1]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_i64_vec_pqmul",
+            [[d, val], [a, val], [b, val], [spec, val]],
+            '->',
+            [val],
+            ['if', ['==', [call, "rt_w1d_pqmul_chk", d, a, b, spec], 0], [ret, [nil]]],
+            ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", 64]],
+            [
+                'let*',
+                [
+                    [cnt, i64, [load, i64, ['i64->ptr', ['val->i64', d]], 3]],
+                    [totb, i64, ['+', 16, [shl, cnt, 3]]],
+                    [pc, i64, [call, "rt_alloc", totb]]
+                ],
+                [memcpy, ['i64->ptr', pc], ['i64->ptr', ['-', ['val->i64', d], 5]], totb],
+                [
+                    store,
+                    i64,
+                    ['i64->ptr', pc],
+                    0,
+                    ['and', [load, i64, ['i64->ptr', ['-', ['val->i64', d], 5]], 0], -5]
+                ],
+                [
+                    'call-void',
+                    "rt_w1d_pqmul_run",
+                    ['+', pc, 16],
+                    ['+', ['val->i64', a], 11],
+                    ['+', ['val->i64', b], 11],
+                    [sar, ['val->i64', spec], 3]
+                ],
+                [ret, ['i64->val', ['or', pc, 5]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_fbip_i64_vec_pqmul",
+            [[d, val], [a, val], [b, val], [spec, val]],
+            '->',
+            [val],
+            ['if', ['==', [call, "rt_w1d_i64v_inplace", d], 0], [tailcall, "rt_b_i64_vec_pqmul", d, a, b, spec]],
+            ['if', ['==', [call, "rt_w1d_pqmul_chk", d, a, b, spec], 0], [ret, [nil]]],
+            [
+                'call-void',
+                "rt_w1d_pqmul_run",
+                ['+', ['val->i64', d], 11],
+                ['+', ['val->i64', a], 11],
+                ['+', ['val->i64', b], 11],
+                [sar, ['val->i64', spec], 3]
+            ],
+            [ret, d]
+        ]
+    ].
+
+%% Complete NTT and NTT-domain product routine list merged into `xa-air-rt-w1d-aead-routines`.
 xa_air_rt_w1d_pq_ntt_routines() ->
-    xa_append_fast(xa_air_rt_w1d_pq_ntt_sw(), xa_air_rt_w1d_pq_ntt_builtins()).
+    xa_append_fast(
+        xa_air_rt_w1d_pq_ntt_sw(),
+        xa_append_fast(
+            xa_air_rt_w1d_pq_ntt_hw(),
+            xa_append_fast(
+                xa_air_rt_w1d_pq_ntt_builtins(),
+                xa_append_fast(xa_air_rt_w1d_pqmul_sw(), xa_air_rt_w1d_pqmul_builtins())
+            )
+        )
+    ).
 
 %% FIPS 180-4 SHA-512 round constants K[0..79] as (low32 high32) halves (Stage-0 never builds a 64-bit literal).
 xa_air_rt_w1d_sha512_k_halves() ->
@@ -3280,7 +4062,7 @@ xa_air_rt_w1d_sha512_drivers() ->
 xa_air_rt_w1d_sha512_routines() ->
     al_cons(xa_air_rt_w1d_sha512_block_routine(), xa_air_rt_w1d_sha512_drivers()).
 
-%% Portable stubs for the 7 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
+%% Portable stubs for the 12 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 xa_air_rt_w1d_aead_nonx64_stubs() ->
     [
         [routine, "rt_sha512_hw_probe", [[dummy, i64]], '->', [i64], [attrs, noguard], [ret, 1]],
@@ -3297,7 +4079,28 @@ xa_air_rt_w1d_aead_nonx64_stubs() ->
         [routine, "rt_aead_aes128_ecb_hw", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
         [routine, "rt_aead_aes128_gcm_hw", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
         [routine, "rt_aead_aes256_gcm_hw", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
-        [routine, "rt_aead_chacha20_avx2", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]]
+        [routine, "rt_aead_chacha20_avx2", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
+        [routine, "rt_pqc_hw_probe", [[dummy, i64]], '->', [i64], [attrs, noguard], [ret, 1]],
+        [routine, "rt_keccak4x_hw", [[stp, i64], [rcp, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
+        [routine, "rt_keccak1x_hw", [[stp, i64], [rcp, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
+        [
+            routine,
+            "rt_ntt_avx2",
+            [[vp, i64], [mode, i64], [zt, i64], [aux, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_pqmul_avx2",
+            [[dp, i64], [ap, i64], [bp, i64], [ctl, i64], [asb, i64], [zt, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ]
     ].
 
 %% Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
@@ -3366,6 +4169,27 @@ xa_air_rt_w1d_aead_a64_stubs() ->
             '->',
             [i64],
             [attrs, noguard, noinline, 'a64-aead-hw'],
+            [ret, 0]
+        ],
+        [routine, "rt_pqc_hw_probe", [[dummy, i64]], '->', [i64], [attrs, noguard], [ret, 1]],
+        [routine, "rt_keccak4x_hw", [[stp, i64], [rcp, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
+        [routine, "rt_keccak1x_hw", [[stp, i64], [rcp, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
+        [
+            routine,
+            "rt_ntt_avx2",
+            [[vp, i64], [mode, i64], [zt, i64], [aux, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_pqmul_avx2",
+            [[dp, i64], [ap, i64], [bp, i64], [ctl, i64], [asb, i64], [zt, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
             [ret, 0]
         ]
     ].

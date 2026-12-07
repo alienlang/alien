@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -792,11 +792,15 @@ export function xctRtKind(name: string): unknown {
     return "vmake";
   } else if ((al_equal(name, "rt_b_i64_vec_ntt") || al_equal(name, "rt_fbip_i64_vec_ntt"))) {
     return "vntt";
+  } else if ((al_equal(name, "rt_b_i64_vec_pqmul") || al_equal(name, "rt_fbip_i64_vec_pqmul"))) {
+    return "vpqmul";
   } else if ((al_equal(name, "rt_b_bytes_keccak_f1600") ||
     al_equal(name, "rt_b_bytes_keccak_absorb") ||
     al_equal(name, "rt_b_bytes_keccak_sponge") ||
     al_equal(name, "rt_b_bytes_sha512") ||
-    al_equal(name, "rt_b_bytes_sha384"))) {
+    al_equal(name, "rt_b_bytes_sha384") ||
+    al_equal(name, "rt_b_bytes_keccak_f1600_4x") ||
+    al_equal(name, "rt_b_bytes_keccak_xof4x"))) {
     return "keccak";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
@@ -882,6 +886,8 @@ export function xctRtWrite(c: XaiCfgMap, kind: string, name: string, args: reado
     return [xctRgWriteLoop(c2, xctBaseIds(a0), 16n, xctStoreTaint(c2, a2), xctFixnumP(a2)), a0];
   } else if (al_equal(kind, "vntt")) {
     return xctRtNtt(c, name, args, site, where);
+  } else if (al_equal(kind, "vpqmul")) {
+    return xctRtPqmul(c, name, args, site, where);
   } else if (al_equal(kind, "keccak")) {
     return xctRtKeccak(c, name, args, site, where);
   } else if (al_equal(kind, "vmake")) {
@@ -925,7 +931,32 @@ export function xctRtNtt(c: XaiCfgMap, name: string, args: readonly unknown[], s
 }
 
 /**
- * CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`) and the SHA-2 builtins
+ * CT summary of `i64-vec-pqmul` (`rt_b_` copy, `rt_fbip_` in place): the three vector pointers and the spec (mode,
+ * term count and polynomial indices) must be public, as must the three vector lengths; the product reads every lane of
+ * the addressed operand polynomials with data-independent control flow, so the content taint of the destination and
+ * both operands joins into the result, whose untouched lanes keep the destination's fixnum-range status.
+ */
+export function xctRtPqmul(c: XaiCfgMap, name: string, args: readonly unknown[], site: string, where: string): unknown {
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a2 = xctArg(args, 2n);
+  const c1 = xctNeedPub(xctNeedPub(c, a0, ("object pointer passed to " + name), where), a1, ("operand pointer passed to " + name), where);
+  const c2 = xctNeedPub(xctNeedPub(c1, a2, ("operand pointer passed to " + name), where), xctArg(args, 3n), ("spec passed to " + name), where);
+  const [ms, mfx] = xctRgReadLoop(c2, append(xctBaseIds(a0), append(xctBaseIds(a1), xctBaseIds(a2))), 8n, null, true);
+  const [s, fx] = xctRgReadLoop(c2, xctBaseIds(a0), 16n, null, true);
+  const [so, ofx] = xctRgReadLoop(c2, append(xctBaseIds(a1), xctBaseIds(a2)), 16n, null, true);
+  const c3 = (al_truthy(ms) ? xctViol(c2, (where + ": secret vector length passed to " + name)) : c2);
+  const taint = (al_truthy(s) ? s : so);
+  if (al_equal(name, "rt_fbip_i64_vec_pqmul")) {
+    return [xctRgWriteLoop(c3, xctBaseIds(a0), 16n, taint, fx), a0];
+  } else {
+    return [xctRgPut(c3, site, null, taint, fx, "i64vec"), xctPtrAv(site, "i64vec")];
+  }
+}
+
+/**
+ * CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
+ * and `bytes-keccak-xof4x`) and the SHA-2 builtins
  * (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
  * (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
  * independent control flow, so the message content taint joins into the content of the fresh result.
@@ -934,7 +965,8 @@ export function xctRtKeccak(c: XaiCfgMap, name: string, args: readonly unknown[]
   const a0 = xctArg(args, 0n);
   const na = ((al_equal(name, "rt_b_bytes_keccak_f1600") ||
     al_equal(name, "rt_b_bytes_sha512") ||
-    al_equal(name, "rt_b_bytes_sha384")) ? 1n : (al_equal(name, "rt_b_bytes_keccak_absorb") ? 3n : 4n));
+    al_equal(name, "rt_b_bytes_sha384") ||
+    al_equal(name, "rt_b_bytes_keccak_f1600_4x")) ? 1n : (al_equal(name, "rt_b_bytes_keccak_absorb") ? 3n : 4n));
   const c1 = xctNeedPub(c, a0, ("string pointer passed to " + name), where);
   const c2 = (
     (na < 3n)

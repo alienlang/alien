@@ -991,7 +991,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             (Nm =:= "rt_b_bytes_ascii_downcase") orelse
             (Nm =:= "rt_b_bytes_keccak_f1600") orelse
             (Nm =:= "rt_b_bytes_sha512") orelse
-            (Nm =:= "rt_b_bytes_sha384")) of
+            (Nm =:= "rt_b_bytes_sha384") orelse
+            (Nm =:= "rt_b_bytes_keccak_f1600_4x")) of
             true -> 1;
             false -> case ((Nm =:= "rt_b_bytes_u32_at") orelse
                 (Nm =:= "rt_b_bytes_u64_at") orelse
@@ -1031,7 +1032,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_bytes_aes256_gcm_open") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_open") orelse
-                        (Nm =:= "rt_b_bytes_keccak_sponge")) of
+                        (Nm =:= "rt_b_bytes_keccak_sponge") orelse
+                        (Nm =:= "rt_b_bytes_keccak_xof4x")) of
                         true -> 4;
                         false -> -1
                     end
@@ -1147,7 +1149,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                     (Nm =:= "rt_b_i32_vec_hist") orelse
                     (Nm =:= "rt_b_i64_vec_radix_part8") orelse
                     (Nm =:= "rt_b_i64_vec_hash_sum") orelse
-                    (Nm =:= "rt_b_i64_vec_ntt")) of
+                    (Nm =:= "rt_b_i64_vec_ntt") orelse
+                    (Nm =:= "rt_b_i64_vec_pqmul")) of
                     true -> 4;
                     false -> case ((Nm =:= "rt_b_i32_vec_mask_range") orelse (Nm =:= "rt_b_i32_vec_filter_range")) of
                         true -> 5;
