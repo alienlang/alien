@@ -202,9 +202,10 @@
              (k (run-acr env dir "mvc_fullstack_test" "-O1" j))
              (l (run-board env dir k))
              (m (run-acr env dir "mvc_universal_test" "-O2" l))
-             (n (run-alienpic-universal env m))
-             (failed (run-cli env n))
-             (total (fx+ 18 (fx+ (len neg) (len wasm)))))
+             (n (run-acr env dir "fuzz_mvc_adversarial_test" "-O2" m))
+             (o (run-alienpic-universal env n))
+             (failed (run-cli env o))
+             (total (fx+ 19 (fx+ (len neg) (len wasm)))))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
         (if (fx= failed 0) 0 1)))))
 
