@@ -37,6 +37,20 @@
         If partition `S` neither creates/spawns `oid` nor receives any `capGrant`/`capSend` of
         `oid` crossing from outside `S`, no domain in `S` can ever hold a valid cap to `oid`.
     - `alienos_master_kernel_safety` & 15-step full-protocol witness `kernel_reachable_witness`.
+    - Wave 9/10 VFS, Launcher & Scheduler Invariants (T15..T18):
+      * T15 `vfs_ancestor_conflict_order_independent`: whole-manifest VFS initialization (`init-files`)
+        accept/reject outcome and byte accounting are invariant under arbitrary list permutations, and
+        any ancestor/descendant pair forces rejection regardless of insertion order.
+      * T16 `vfs_write_no_mutation_on_reject_and_quota`: every rejected VFS write leaves state
+        100% identical to pre-write `s`, and every accepted write preserves full `VfsInv`
+        (unique paths, tree non-overlap, exact `used`, `used <= quota_total`, `files.length <= max_files`,
+        and 52-bit `rev` ceiling).
+      * T17 `launch_role_intersection_containment`: every role principal admitted by `os-launch-for`
+        lies strictly in `declared_roles ∩ host_launch_rows`, undeclared roles receive zero grants
+        (and cannot alter `kst`), admitted role names are duplicate-free, and failures roll back to `kst0`.
+      * T18 `atomic_step_rollback_consistency`: on any failed trap (including buggy drivers mutating
+        state or compound `advance` failing on `clock_ns` after `yield`) or effect-log overflow (>1024),
+        step output state and materialized effects remain 1-to-1 equal to pre-step state and effects.
 -/
 
 import AlienOSModel
@@ -1693,5 +1707,1248 @@ theorem kernel_reachable_witness :
     change (s14.dom_live 1 && cap_check s14.objs (s14.caps 1 2) req) = false ∧
            (s14.dom_live 1 && cap_check s14.objs (s14.caps 1 3) req) = false
     exact ⟨hroot', halias'⟩
+
+/-! ## Wave 9/10 Formal Invariants (T15..T18): VFS Manifest, VFS CAS/Quota, Launcher & Atomic Rollback -/
+
+/-! ### T15: VFS Manifest Ancestor-Conflict Order Independence & `VfsInv` Bridge (`lib/exp/os_vfs.aln:52-70`) -/
+
+/-- Canonical VFS path represented as a list of validated path segments (`[]` denotes root `"/"`). -/
+abbrev VfsPath := List String
+
+/-- Largest exact 52-bit counter value (`os-ctr-max` = `2^52 - 1` in `lib/exp/os_sys.aln`). -/
+def VFS_CTR_MAX : Nat := 4503599627370495
+
+/-- One entry of a finite initial VFS manifest `(path, byte-size, syntactic-validity)`. -/
+structure VfsManifestEntry where
+  path  : VfsPath
+  size  : Nat
+  valid : Bool
+  deriving DecidableEq, Repr
+
+/-- One stored file entry in the VFS table (`path -> {size, rev}`). -/
+structure VfsFileEntry where
+  path : VfsPath
+  size : Nat
+  rev  : Nat
+  deriving DecidableEq, Repr
+
+/-- Complete VFS state modeled directly from `os-vfs-new` (`lib/exp/os_vfs.aln:63-70`). -/
+structure VfsState where
+  files       : List VfsFileEntry
+  immutable   : List VfsPath
+  quota_file  : Nat
+  quota_total : Nat
+  max_files   : Nat
+  used        : Nat
+  rev         : Nat
+  deriving DecidableEq, Repr
+
+/-- Segment-exact strict ancestor relation: `vfsStrictPrefix a b = true` iff `a` is a proper
+    segment-boundary ancestor of `b` (for example `["a"]` is a strict ancestor of `["a", "b"]`,
+    but neither of `["a"]` nor of `["ab"]`). -/
+def vfsStrictPrefix : VfsPath → VfsPath → Bool
+  | [], _ :: _ => true
+  | x :: xs, y :: ys => (x == y) && vfsStrictPrefix xs ys
+  | _, _ => false
+
+/-- Segment-exact containment (`os-vfs-under-p`, `lib/exp/os_vfs.aln:46-48`): `scope = []` (`"/"`)
+    contains every path, otherwise `path` equals `scope` or lies strictly beneath `scope`. -/
+def vfsUnder (path scope : VfsPath) : Bool :=
+  scope.isEmpty || (path == scope) || vfsStrictPrefix scope path
+
+/-- True when some non-root entry in `all` is a proper ancestor of `p` (`parent-file-p`,
+    `lib/exp/os_vfs.aln:121-123`). -/
+def vfsHasAncestorIn (all : List VfsManifestEntry) (p : VfsPath) : Bool :=
+  all.any (fun e => !e.path.isEmpty && vfsStrictPrefix e.path p)
+
+/-- Sum of entry sizes across a manifest list. -/
+def vfsManifestTotalSize : List VfsManifestEntry → Nat
+  | [] => 0
+  | e :: rest => e.size + vfsManifestTotalSize rest
+
+/-- Sum of stored file byte sizes across a VFS file list. -/
+def vfsFilesTotalSize : List VfsFileEntry → Nat
+  | [] => 0
+  | f :: rest => f.size + vfsFilesTotalSize rest
+
+/-- Core VFS state invariant: unique paths, non-root valid file sizes, ancestor/descendant
+    disjointness, exact `used` byte accounting, `used ≤ quota_total`, `files.length ≤ max_files`,
+    and 52-bit `rev`. -/
+def VfsInv (s : VfsState) : Prop :=
+  (s.files.map VfsFileEntry.path).Nodup ∧
+  (∀ f ∈ s.files, f.path ≠ [] ∧ f.size ≤ s.quota_file) ∧
+  (∀ f1 ∈ s.files, ∀ f2 ∈ s.files, vfsStrictPrefix f1.path f2.path = false) ∧
+  s.used = vfsFilesTotalSize s.files ∧
+  s.used ≤ s.quota_total ∧
+  s.files.length ≤ s.max_files ∧
+  s.rev ≤ VFS_CTR_MAX
+
+/-- Exact functional model of `init-files` (`lib/exp/os_vfs.aln:52-60`): validates each entry
+    against per-file quota `qfile`, running total `qtotal`, and `parent-file-p init p 1` against
+    the whole input manifest `all`. -/
+def vfsInitFold (all : List VfsManifestEntry) (qfile qtotal : Nat) :
+    List VfsManifestEntry → Nat → Option Nat
+  | [], used => some used
+  | e :: rest, used =>
+    if e.valid && !e.path.isEmpty && decide (e.size ≤ qfile) &&
+       decide (used + e.size ≤ qtotal) && !vfsHasAncestorIn all e.path then
+      vfsInitFold all qfile qtotal rest (used + e.size)
+    else
+      none
+
+/-- Initialize a VFS manifest (`os-vfs-new` + `init-files`, `lib/exp/os_vfs.aln:52-70`), enforcing
+    the file-count bound `m.length ≤ maxFiles`, per-file quota `qfile`, total byte quota `qtotal`,
+    and whole-manifest ancestor-conflict checks. -/
+def vfsInitManifest (m : List VfsManifestEntry) (qfile qtotal maxFiles : Nat) : Option Nat :=
+  if decide (m.length ≤ maxFiles) then
+    vfsInitFold m qfile qtotal m 0
+  else
+    none
+
+/-- Materialize the initial `VfsState` returned by `os-vfs-new` (`lib/exp/os_vfs.aln:63-70`),
+    assigning initial per-file and global revision `1`. -/
+def vfsStateOfManifest (m : List VfsManifestEntry) (immut : List VfsPath)
+    (qfile qtotal maxFiles used : Nat) : VfsState :=
+  { files := m.map (fun e => { path := e.path, size := e.size, rev := 1 })
+    immutable := immut
+    quota_file := qfile
+    quota_total := qtotal
+    max_files := maxFiles
+    used := used
+    rev := 1 }
+
+private theorem list_not_isEmpty_iff_ne_nil {α : Type} (xs : List α) :
+    (!xs.isEmpty) = true ↔ xs ≠ [] := by
+  cases xs <;> simp
+
+private theorem vfsFilesTotalSize_of_manifest (m : List VfsManifestEntry) :
+    vfsFilesTotalSize (m.map (fun e => { path := e.path, size := e.size, rev := 1 })) =
+      vfsManifestTotalSize m := by
+  induction m with
+  | nil => rfl
+  | cons e rest ih => simp [vfsFilesTotalSize, vfsManifestTotalSize, ih]
+
+private theorem vfsHasAncestorIn_perm {m1 m2 : List VfsManifestEntry}
+    (hp : m1.Perm m2) (p : VfsPath) :
+    vfsHasAncestorIn m1 p = vfsHasAncestorIn m2 p := by
+  unfold vfsHasAncestorIn
+  let pred : VfsManifestEntry → Bool := fun e => !e.path.isEmpty && vfsStrictPrefix e.path p
+  change m1.any pred = m2.any pred
+  cases h1 : m1.any pred with
+  | true =>
+    rcases List.any_eq_true.mp h1 with ⟨e, he1, hpred⟩
+    exact (List.any_eq_true.mpr ⟨e, hp.mem_iff.mp he1, hpred⟩).symm
+  | false =>
+    cases h2 : m2.any pred with
+    | false => rfl
+    | true =>
+      rcases List.any_eq_true.mp h2 with ⟨e, he2, hpred⟩
+      have ht : m1.any pred = true := List.any_eq_true.mpr ⟨e, hp.mem_iff.mpr he2, hpred⟩
+      rw [h1] at ht; cases ht
+
+private theorem vfsManifestTotalSize_perm {m1 m2 : List VfsManifestEntry}
+    (hp : m1.Perm m2) :
+    vfsManifestTotalSize m1 = vfsManifestTotalSize m2 := by
+  induction hp with
+  | nil => rfl
+  | cons x _ ih => simp [vfsManifestTotalSize, ih]
+  | swap x y l =>
+    simp [vfsManifestTotalSize]
+    omega
+  | trans _ _ ih1 ih2 => exact ih1.trans ih2
+
+private theorem vfsInitFold_some_iff (all : List VfsManifestEntry) (qfile qtotal : Nat)
+    (xs : List VfsManifestEntry) (used total : Nat) (hused : used ≤ qtotal) :
+    vfsInitFold all qfile qtotal xs used = some total ↔
+      (∀ e ∈ xs, e.valid = true ∧ e.path ≠ [] ∧ e.size ≤ qfile ∧
+                 vfsHasAncestorIn all e.path = false) ∧
+      used + vfsManifestTotalSize xs ≤ qtotal ∧
+      total = used + vfsManifestTotalSize xs := by
+  induction xs generalizing used with
+  | nil =>
+    simp only [vfsInitFold, vfsManifestTotalSize, Nat.add_zero, List.not_mem_nil, false_implies,
+      implies_true, true_and, Option.some.injEq]
+    constructor
+    · intro h; exact ⟨hused, h.symm⟩
+    · intro h; exact h.2.symm
+  | cons e rest ih =>
+    unfold vfsInitFold vfsManifestTotalSize
+    by_cases hcond : (e.valid && !e.path.isEmpty && decide (e.size ≤ qfile) &&
+                      decide (used + e.size ≤ qtotal) && !vfsHasAncestorIn all e.path) = true
+    · simp only [hcond, ↓reduceIte]
+      have hc := hcond
+      simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hc
+      have hval : e.valid = true := hc.1.1.1.1
+      have hne : e.path ≠ [] := (list_not_isEmpty_iff_ne_nil e.path).mp (by simp [hc.1.1.1.2])
+      have hqf : e.size ≤ qfile := hc.1.1.2
+      have hu1 : used + e.size ≤ qtotal := hc.1.2
+      have hanc : vfsHasAncestorIn all e.path = false := hc.2
+      rw [ih (used + e.size) hu1]
+      constructor
+      · intro ⟨hrest, htot, heq⟩
+        refine ⟨?_, by omega, by omega⟩
+        intro x hx
+        rcases List.mem_cons.mp hx with rfl | hxr
+        · exact ⟨hval, hne, hqf, hanc⟩
+        · exact hrest x hxr
+      · intro ⟨hall, htot, heq⟩
+        refine ⟨fun x hx => hall x (List.mem_cons_of_mem e hx), by omega, by omega⟩
+    · simp only [hcond, Bool.false_eq_true, ↓reduceIte, reduceCtorEq, false_iff]
+      intro ⟨hall, htot, _⟩
+      have he := hall e (List.mem_cons_self ..)
+      have hneB : (!e.path.isEmpty) = true := (list_not_isEmpty_iff_ne_nil e.path).mpr he.2.1
+      have hstepLe : used + e.size ≤ qtotal := by omega
+      apply hcond
+      simp [he.1, hneB, he.2.2.1, hstepLe, he.2.2.2]
+
+/-- T15->T16 bridge (`vfs_init_establishes_vfs_inv`): any duplicate-free manifest accepted by
+    `vfsInitManifest` (`os-vfs-new` + `init-files`, `lib/exp/os_vfs.aln:52-70`, where the input is
+    a map with unique keys) produces a `VfsState` directly satisfying T16's `VfsInv` precondition. -/
+theorem vfs_init_establishes_vfs_inv {m : List VfsManifestEntry} {immut : List VfsPath}
+    {qfile qtotal maxFiles used : Nat}
+    (hok : vfsInitManifest m qfile qtotal maxFiles = some used)
+    (hnd : (m.map VfsManifestEntry.path).Nodup) :
+    VfsInv (vfsStateOfManifest m immut qfile qtotal maxFiles used) := by
+  unfold vfsInitManifest at hok
+  by_cases hlen : decide (m.length ≤ maxFiles) = true
+  · simp only [hlen, ↓reduceIte] at hok
+    have hlenLe : m.length ≤ maxFiles := by simpa using hlen
+    have ⟨hall, hle, htot⟩ := (vfsInitFold_some_iff m qfile qtotal m 0 used (Nat.zero_le _)).mp hok
+    dsimp only [VfsInv, vfsStateOfManifest]
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · rw [List.map_map]
+      exact hnd
+    · intro f hf
+      rcases List.mem_map.mp hf with ⟨e, he, rfl⟩
+      have ⟨_, hne, hqf, _⟩ := hall e he
+      exact ⟨hne, hqf⟩
+    · intro f1 hf1 f2 hf2
+      rcases List.mem_map.mp hf1 with ⟨e1, he1, rfl⟩
+      rcases List.mem_map.mp hf2 with ⟨e2, he2, rfl⟩
+      have ⟨_, hne1, _, _⟩ := hall e1 he1
+      have ⟨_, _, _, hanc2⟩ := hall e2 he2
+      cases hp : vfsStrictPrefix e1.path e2.path with
+      | false => rfl
+      | true =>
+        exfalso
+        have hneB : (!e1.path.isEmpty) = true := (list_not_isEmpty_iff_ne_nil e1.path).mpr hne1
+        have hancT : vfsHasAncestorIn m e2.path = true :=
+          List.any_eq_true.mpr ⟨e1, he1, by simp [hneB, hp]⟩
+        rw [hanc2] at hancT; cases hancT
+    · rw [vfsFilesTotalSize_of_manifest]; omega
+    · omega
+    · simpa using hlenLe
+    · show 1 ≤ VFS_CTR_MAX; decide
+  · simp [hlen] at hok
+
+/-- T15 (`vfs_ancestor_conflict_order_independent`): whole-manifest VFS initialization
+    (`os-vfs-new` + `init-files`, `lib/exp/os_vfs.aln:52-70`, checking `parent-file-p init p 1`
+    against the whole input map and `map-len init ≤ maxf`) produces the exact same accept/reject
+    outcome and byte total under ANY permutation of insertion order, forces rejection on any
+    ancestor/descendant pair regardless of order, and establishes T16's `VfsInv` on every accepted
+    duplicate-free manifest (in both orders). -/
+theorem vfs_ancestor_conflict_order_independent {m1 m2 : List VfsManifestEntry}
+    (hperm : m1.Perm m2) (qfile qtotal maxFiles : Nat) :
+    vfsInitManifest m1 qfile qtotal maxFiles = vfsInitManifest m2 qfile qtotal maxFiles ∧
+    (vfsInitManifest m1 qfile qtotal maxFiles = none ↔
+     vfsInitManifest m2 qfile qtotal maxFiles = none) ∧
+    (∀ e1 e2, e1 ∈ m1 → e2 ∈ m1 → e1.path ≠ [] → vfsStrictPrefix e1.path e2.path = true →
+      vfsInitManifest m1 qfile qtotal maxFiles = none ∧
+      vfsInitManifest m2 qfile qtotal maxFiles = none) ∧
+    (∀ immut u, vfsInitManifest m1 qfile qtotal maxFiles = some u →
+      (m1.map VfsManifestEntry.path).Nodup →
+      VfsInv (vfsStateOfManifest m1 immut qfile qtotal maxFiles u) ∧
+      VfsInv (vfsStateOfManifest m2 immut qfile qtotal maxFiles u)) := by
+  have heq : vfsInitManifest m1 qfile qtotal maxFiles = vfsInitManifest m2 qfile qtotal maxFiles := by
+    unfold vfsInitManifest
+    rw [hperm.length_eq]
+    by_cases hlen : decide (m2.length ≤ maxFiles) = true
+    · simp only [hlen, ↓reduceIte]
+      have hs12 : ∀ t, vfsInitFold m1 qfile qtotal m1 0 = some t ↔
+                       vfsInitFold m2 qfile qtotal m2 0 = some t := by
+        intro t
+        rw [vfsInitFold_some_iff m1 qfile qtotal m1 0 t (Nat.zero_le _)]
+        rw [vfsInitFold_some_iff m2 qfile qtotal m2 0 t (Nat.zero_le _)]
+        rw [vfsManifestTotalSize_perm hperm]
+        constructor
+        · intro ⟨hall, hle, htot⟩
+          refine ⟨?_, hle, htot⟩
+          intro e he2
+          have ⟨hv, hne, hqf, hanc⟩ := hall e (hperm.mem_iff.mpr he2)
+          rw [vfsHasAncestorIn_perm hperm e.path] at hanc
+          exact ⟨hv, hne, hqf, hanc⟩
+        · intro ⟨hall, hle, htot⟩
+          refine ⟨?_, hle, htot⟩
+          intro e he1
+          have ⟨hv, hne, hqf, hanc⟩ := hall e (hperm.mem_iff.mp he1)
+          rw [← vfsHasAncestorIn_perm hperm e.path] at hanc
+          exact ⟨hv, hne, hqf, hanc⟩
+      cases h1 : vfsInitFold m1 qfile qtotal m1 0 with
+      | some t => exact ((hs12 t).mp h1).symm
+      | none =>
+        cases h2 : vfsInitFold m2 qfile qtotal m2 0 with
+        | none => rfl
+        | some t =>
+          have hc := (hs12 t).mpr h2
+          rw [h1] at hc; cases hc
+    · simp only [hlen, Bool.false_eq_true, ↓reduceIte]
+  refine ⟨heq, by rw [heq], ?_, ?_⟩
+  · intro e1 e2 he1 he2 hne1 hpre
+    have hnone1 : vfsInitManifest m1 qfile qtotal maxFiles = none := by
+      unfold vfsInitManifest
+      by_cases hlen : decide (m1.length ≤ maxFiles) = true
+      · simp only [hlen, ↓reduceIte]
+        cases h1 : vfsInitFold m1 qfile qtotal m1 0 with
+        | none => rfl
+        | some t =>
+          exfalso
+          have ⟨hall, _, _⟩ := (vfsInitFold_some_iff m1 qfile qtotal m1 0 t (Nat.zero_le _)).mp h1
+          have hancF := (hall e2 he2).2.2.2
+          have hneB : (!e1.path.isEmpty) = true := (list_not_isEmpty_iff_ne_nil e1.path).mpr hne1
+          have hancT : vfsHasAncestorIn m1 e2.path = true := by
+            unfold vfsHasAncestorIn
+            exact List.any_eq_true.mpr ⟨e1, he1, by simp [hneB, hpre]⟩
+          rw [hancF] at hancT; cases hancT
+      · simp [hlen]
+    exact ⟨hnone1, heq.symm.trans hnone1⟩
+  · intro immut u hok1 hnd1
+    have hok2 : vfsInitManifest m2 qfile qtotal maxFiles = some u := heq.symm.trans hok1
+    have hnd2 : (m2.map VfsManifestEntry.path).Nodup :=
+      (hperm.map VfsManifestEntry.path).nodup_iff.mp hnd1
+    exact ⟨vfs_init_establishes_vfs_inv hok1 hnd1, vfs_init_establishes_vfs_inv hok2 hnd2⟩
+
+/-! ### T16: VFS Write Rejection Non-Mutation & Quota / Invariant Preservation (`lib/exp/os_vfs.aln:126-154`) -/
+
+/-- Error registry codes returned by `os-vfs-write` (`lib/exp/os_vfs.aln:130-154`). -/
+inductive VfsErr where
+  | ok | errPath | errArg | errRo | errExist | errEnoent | errCas | errQuota | errLimit
+  deriving DecidableEq, Repr
+
+/-- Outcome of `vfsWrite`: success flag, error code, new revision (or 0 on reject), and output VFS state. -/
+structure VfsWriteResult where
+  ok     : Bool
+  err    : VfsErr
+  newRev : Nat
+  state  : VfsState
+  deriving DecidableEq, Repr
+
+/-- Lookup a file entry by exact canonical path. -/
+def vfsLookup (files : List VfsFileEntry) (path : VfsPath) : Option VfsFileEntry :=
+  files.find? (fun f => f.path == path)
+
+/-- Replace an existing file entry's size and rev in place, preserving list length and path order. -/
+def vfsReplace (files : List VfsFileEntry) (path : VfsPath) (newSize newRev : Nat) :
+    List VfsFileEntry :=
+  match files with
+  | [] => []
+  | f :: rest =>
+    if f.path == path then { f with size := newSize, rev := newRev } :: rest
+    else f :: vfsReplace rest path newSize newRev
+
+/-- True when `path` lies under any configured immutable scope (`os-vfs-immutable-p`,
+    `lib/exp/os_vfs.aln:76-82`). -/
+def vfsUnderAny (immut : List VfsPath) (path : VfsPath) : Bool :=
+  immut.any (fun sc => vfsUnder path sc)
+
+/-- True when some existing file is a proper ancestor of `path` (`parent-file-p`,
+    `lib/exp/os_vfs.aln:121-123`). -/
+def vfsHasParentFile (files : List VfsFileEntry) (path : VfsPath) : Bool :=
+  files.any (fun f => vfsStrictPrefix f.path path)
+
+/-- True when some existing file lies strictly below `path`, making `path` an implicit directory
+    (`dir-p`, `lib/exp/os_vfs.aln:116-118`). -/
+def vfsIsImplicitDir (files : List VfsFileEntry) (path : VfsPath) : Bool :=
+  files.any (fun f => vfsStrictPrefix path f.path)
+
+/-- Exact pure functional guard-then-commit model of `os-vfs-write` (`lib/exp/os_vfs.aln:130-154`,
+    calling `reject-write` at lines `126-127` to return `v` untouched on every reject arm):
+    checks all 12 guard classes (1: invalid path, 2: root `"/"`, 3: immutable prefix,
+    4: create-on-existing, 5: update-on-missing, 6: create-CAS `expectedRev ≠ 0`,
+    7: update-CAS `expectedRev ≠ f.rev`, 8: file/dir ancestor or descendant overlap,
+    9: file-count quota, 10: per-file quota, 11: total-byte quota, 12: 52-bit rev ceiling). -/
+def vfsWrite (s : VfsState) (pathValid : Bool) (path : VfsPath)
+    (newSize expectedRev : Nat) (create : Bool) : VfsWriteResult :=
+  if !pathValid then
+    { ok := false, err := .errPath, newRev := 0, state := s }
+  else if path.isEmpty then
+    { ok := false, err := .errArg, newRev := 0, state := s }
+  else if vfsUnderAny s.immutable path then
+    { ok := false, err := .errRo, newRev := 0, state := s }
+  else
+    let existing := vfsLookup s.files path
+    let oldSize := match existing with | none => 0 | some f => f.size
+    let nextUsed := (s.used - oldSize) + newSize
+    if create && existing.isSome then
+      { ok := false, err := .errExist, newRev := 0, state := s }
+    else if !create && existing.isNone then
+      { ok := false, err := .errEnoent, newRev := 0, state := s }
+    else if create && (expectedRev != 0) then
+      { ok := false, err := .errCas, newRev := 0, state := s }
+    else if !create && (match existing with | none => true | some f => expectedRev != f.rev) then
+      { ok := false, err := .errCas, newRev := 0, state := s }
+    else if create && (vfsHasParentFile s.files path || vfsIsImplicitDir s.files path) then
+      { ok := false, err := .errExist, newRev := 0, state := s }
+    else if create && decide (s.files.length ≥ s.max_files) then
+      { ok := false, err := .errQuota, newRev := 0, state := s }
+    else if decide (newSize > s.quota_file) then
+      { ok := false, err := .errQuota, newRev := 0, state := s }
+    else if decide (nextUsed > s.quota_total) then
+      { ok := false, err := .errQuota, newRev := 0, state := s }
+    else if decide (s.rev ≥ VFS_CTR_MAX) then
+      { ok := false, err := .errLimit, newRev := 0, state := s }
+    else
+      let nrev := s.rev + 1
+      let newFiles :=
+        if create then { path := path, size := newSize, rev := nrev } :: s.files
+        else vfsReplace s.files path newSize nrev
+      { ok := true, err := .ok, newRev := nrev,
+        state := { s with files := newFiles, used := nextUsed, rev := nrev } }
+
+private theorem vfsStrictPrefix_irrefl (p : VfsPath) : vfsStrictPrefix p p = false := by
+  induction p with
+  | nil => rfl
+  | cons x xs ih => simp [vfsStrictPrefix, ih]
+
+private theorem vfsLookup_some_mem {files : List VfsFileEntry} {path : VfsPath} {f : VfsFileEntry}
+    (h : vfsLookup files path = some f) : f ∈ files ∧ f.path = path := by
+  unfold vfsLookup at h
+  have hm := List.mem_of_find?_eq_some h
+  have hp := List.find?_some h
+  exact ⟨hm, eq_of_beq hp⟩
+
+private theorem vfsLookup_none_not_mem {files : List VfsFileEntry} {path : VfsPath}
+    (h : vfsLookup files path = none) : ∀ f ∈ files, f.path ≠ path := by
+  unfold vfsLookup at h
+  intro f hf heq
+  have hfalse := List.find?_eq_none.mp h f hf
+  simp [heq] at hfalse
+
+private theorem vfsReplace_map_path (files : List VfsFileEntry) (path : VfsPath) (ns nr : Nat) :
+    (vfsReplace files path ns nr).map VfsFileEntry.path = files.map VfsFileEntry.path := by
+  induction files with
+  | nil => rfl
+  | cons f rest ih =>
+    unfold vfsReplace
+    by_cases h : (f.path == path) = true
+    · simp only [h, ↓reduceIte, List.map_cons]
+    · simp only [h, Bool.false_eq_true, ↓reduceIte, List.map_cons, ih]
+
+private theorem vfsReplace_length (files : List VfsFileEntry) (path : VfsPath) (ns nr : Nat) :
+    (vfsReplace files path ns nr).length = files.length := by
+  have h := congrArg List.length (vfsReplace_map_path files path ns nr)
+  simpa using h
+
+private theorem vfsReplace_mem {files : List VfsFileEntry} {path : VfsPath} {ns nr : Nat}
+    {g : VfsFileEntry} (hg : g ∈ vfsReplace files path ns nr) :
+    g ∈ files ∨ (g.path = path ∧ g.size = ns ∧ g.rev = nr) := by
+  induction files with
+  | nil => cases hg
+  | cons f rest ih =>
+    unfold vfsReplace at hg
+    by_cases h : (f.path == path) = true
+    · simp only [h, ↓reduceIte, List.mem_cons] at hg
+      rcases hg with rfl | hrest
+      · exact Or.inr ⟨eq_of_beq h, rfl, rfl⟩
+      · exact Or.inl (List.mem_cons_of_mem f hrest)
+    · simp only [h, Bool.false_eq_true, ↓reduceIte, List.mem_cons] at hg
+      rcases hg with rfl | hrest
+      · exact Or.inl (List.mem_cons_self ..)
+      · rcases ih hrest with h1 | h2
+        · exact Or.inl (List.mem_cons_of_mem f h1)
+        · exact Or.inr h2
+
+private theorem vfsReplace_totalSize {files : List VfsFileEntry} {path : VfsPath} {f : VfsFileEntry}
+    (hnd : (files.map VfsFileEntry.path).Nodup)
+    (hlook : vfsLookup files path = some f) (ns nr : Nat) :
+    f.size ≤ vfsFilesTotalSize files ∧
+    vfsFilesTotalSize (vfsReplace files path ns nr) = (vfsFilesTotalSize files - f.size) + ns := by
+  induction files with
+  | nil => simp [vfsLookup] at hlook
+  | cons x rest ih =>
+    simp only [List.map_cons, List.nodup_cons] at hnd
+    unfold vfsLookup at hlook
+    simp only [List.find?_cons] at hlook
+    unfold vfsReplace vfsFilesTotalSize
+    by_cases hx : (x.path == path) = true
+    · simp only [hx, ↓reduceIte, Option.some.injEq] at hlook ⊢
+      subst hlook
+      omega
+    · simp only [hx, Bool.false_eq_true, ↓reduceIte] at hlook ⊢
+      have ⟨hle, hsum⟩ := ih hnd.2 hlook
+      omega
+
+private theorem vfsWrite_ok_false_state (s : VfsState) (pathValid : Bool) (path : VfsPath)
+    (newSize expectedRev : Nat) (create : Bool)
+    (hrej : (vfsWrite s pathValid path newSize expectedRev create).ok = false) :
+    (vfsWrite s pathValid path newSize expectedRev create).state = s := by
+  unfold vfsWrite at hrej ⊢
+  by_cases h1 : (!pathValid) = true
+  · simp [h1]
+  simp only [h1, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+  by_cases h2 : path.isEmpty = true
+  · simp [h2]
+  simp only [h2, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+  by_cases h3 : vfsUnderAny s.immutable path = true
+  · simp [h3]
+  simp only [h3, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+  by_cases h4 : (create && (vfsLookup s.files path).isSome) = true
+  · simp [h4]
+  simp only [h4, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+  by_cases h5 : (!create && (vfsLookup s.files path).isNone) = true
+  · simp [h5]
+  simp only [h5, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+  by_cases h6 : (create && (expectedRev != 0)) = true
+  · simp [h6]
+  simp only [h6, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+  by_cases h7 : (!create && (match vfsLookup s.files path with | none => true | some f => expectedRev != f.rev)) = true
+  · simp [h7]
+  simp only [h7, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+  by_cases h8 : (create && (vfsHasParentFile s.files path || vfsIsImplicitDir s.files path)) = true
+  · simp [h8]
+  simp only [h8, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+  by_cases h9 : (create && decide (s.files.length ≥ s.max_files)) = true
+  · simp [h9]
+  simp only [h9, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+  by_cases h10 : decide (newSize > s.quota_file) = true
+  · simp [h10]
+  simp only [h10, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+  by_cases h11 : decide ((s.used - match vfsLookup s.files path with | none => 0 | some f => f.size) + newSize > s.quota_total) = true
+  · simp [h11]
+  simp only [h11, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+  by_cases h12 : decide (s.rev ≥ VFS_CTR_MAX) = true
+  · simp [h12]
+  simp only [h12, Bool.false_eq_true, ↓reduceIte] at hrej
+  cases hrej
+
+/-- T16 (`vfs_write_no_mutation_on_reject_and_quota`): exact pure functional guard-then-commit
+    specification of `os-vfs-write` (`lib/exp/os_vfs.aln:130-154`, `reject-write` at lines
+    `126-127`): any rejected write across all 12 guard classes (invalid path, root `"/"`,
+    immutable scope, create-on-existing, update-on-missing, create-CAS `expectedRev ≠ 0`,
+    update-CAS `expectedRev ≠ f.rev`, file/dir ancestor or descendant overlap, file-count quota,
+    per-file quota, total-byte quota, or 52-bit rev limit) leaves the VFS state 100% identical to
+    `s`; any accepted write preserves full `VfsInv` (including exact `used` accounting,
+    `used ≤ quota_total`, `files.length ≤ max_files`, tree non-overlap, and `rev = s.rev + 1`). -/
+theorem vfs_write_no_mutation_on_reject_and_quota {s : VfsState} (hinv : VfsInv s)
+    (pathValid : Bool) (path : VfsPath) (newSize expectedRev : Nat) (create : Bool) :
+    let res := vfsWrite s pathValid path newSize expectedRev create
+    (res.ok = false → res.state = s) ∧
+    (res.ok = true →
+      VfsInv res.state ∧
+      res.state.used ≤ res.state.quota_total ∧
+      res.state.files.length ≤ res.state.max_files ∧
+      res.state.rev = s.rev + 1 ∧
+      res.state.rev ≤ VFS_CTR_MAX) := by
+  intro res
+  constructor
+  · intro hrej
+    exact vfsWrite_ok_false_state s pathValid path newSize expectedRev create hrej
+  · intro hok
+    rcases hinv with ⟨hnd, hfiles, htree, husedEq, husedLe, hlenLe, hrevLe⟩
+    dsimp only [res, vfsWrite] at hok ⊢
+    by_cases h1 : (!pathValid) = true
+    · simp [h1] at hok
+    by_cases h2 : path.isEmpty = true
+    · simp [h1, h2] at hok
+    by_cases h3 : vfsUnderAny s.immutable path = true
+    · simp [h1, h2, h3] at hok
+    have hpathNe : path ≠ [] := by
+      cases path with
+      | nil => simp at h2
+      | cons _ _ => simp
+    simp only [h1, h2, h3, Bool.false_eq_true, ↓reduceIte] at hok ⊢
+    cases hlook : vfsLookup s.files path with
+    | none =>
+      simp only [hlook, Option.isSome_none, Option.isNone_none, Bool.and_false, Bool.and_true] at hok ⊢
+      cases create with
+      | false => simp at hok
+      | true =>
+        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.true_and, Nat.sub_zero] at hok ⊢
+        by_cases hcas : (expectedRev != 0) = true
+        · simp [hcas] at hok
+        by_cases hov : (vfsHasParentFile s.files path || vfsIsImplicitDir s.files path) = true
+        · simp [hcas, hov] at hok
+        by_cases hmf : decide (s.files.length ≥ s.max_files) = true
+        · simp [hcas, hov, hmf] at hok
+        by_cases hqf : decide (newSize > s.quota_file) = true
+        · simp [hcas, hov, hmf, hqf] at hok
+        by_cases hqt : decide (s.used + newSize > s.quota_total) = true
+        · simp [hcas, hov, hmf, hqf, hqt] at hok
+        by_cases hrl : decide (s.rev ≥ VFS_CTR_MAX) = true
+        · simp [hcas, hov, hmf, hqf, hqt, hrl] at hok
+        simp only [hcas, hov, hmf, hqf, hqt, hrl, Bool.false_eq_true, ↓reduceIte]
+        have hmfLt : s.files.length < s.max_files := by
+          have : ¬ (s.files.length ≥ s.max_files) := by simpa using hmf
+          omega
+        have hqfLe : newSize ≤ s.quota_file := by
+          have : ¬ (newSize > s.quota_file) := by simpa using hqf
+          omega
+        have hqtLe : s.used + newSize ≤ s.quota_total := by
+          have : ¬ (s.used + newSize > s.quota_total) := by simpa using hqt
+          omega
+        have hrevLt : s.rev < VFS_CTR_MAX := by
+          have : ¬ (s.rev ≥ VFS_CTR_MAX) := by simpa using hrl
+          omega
+        have hnoPar : ∀ f ∈ s.files, vfsStrictPrefix f.path path = false := by
+          intro f hf
+          cases hp : vfsStrictPrefix f.path path with
+          | false => rfl
+          | true =>
+            exfalso; apply hov
+            have : vfsHasParentFile s.files path = true :=
+              List.any_eq_true.mpr ⟨f, hf, hp⟩
+            simp [this]
+        have hnoDir : ∀ f ∈ s.files, vfsStrictPrefix path f.path = false := by
+          intro f hf
+          cases hp : vfsStrictPrefix path f.path with
+          | false => rfl
+          | true =>
+            exfalso; apply hov
+            have : vfsIsImplicitDir s.files path = true :=
+              List.any_eq_true.mpr ⟨f, hf, hp⟩
+            simp [this]
+        have hnotMemPath : path ∉ s.files.map VfsFileEntry.path := by
+          intro hm
+          rcases List.mem_map.mp hm with ⟨f, hf, hfeq⟩
+          exact vfsLookup_none_not_mem hlook f hf hfeq
+        have hrevSuccLe : s.rev + 1 ≤ VFS_CTR_MAX := by omega
+        have hlenSuccLe : s.files.length + 1 ≤ s.max_files := by omega
+        have hinv' : VfsInv { s with
+            files := { path := path, size := newSize, rev := s.rev + 1 } :: s.files
+            used := s.used + newSize
+            rev := s.rev + 1 } := by
+          refine ⟨?_, ?_, ?_, ?_, hqtLe, hlenSuccLe, hrevSuccLe⟩
+          · simp [List.nodup_cons, hnotMemPath, hnd]
+          · intro f hf
+            rcases List.mem_cons.mp hf with rfl | hfr
+            · exact ⟨hpathNe, hqfLe⟩
+            · exact hfiles f hfr
+          · intro f1 hf1 f2 hf2
+            rcases List.mem_cons.mp hf1 with rfl | h1r <;>
+            rcases List.mem_cons.mp hf2 with rfl | h2r
+            · exact vfsStrictPrefix_irrefl path
+            · exact hnoDir f2 h2r
+            · exact hnoPar f1 h1r
+            · exact htree f1 h1r f2 h2r
+          · simp [vfsFilesTotalSize, husedEq]; omega
+        exact ⟨hinv', hqtLe, hlenSuccLe, trivial, hrevSuccLe⟩
+    | some f =>
+      simp only [hlook, Option.isSome_some, Option.isNone_some, Bool.and_true, Bool.and_false] at hok ⊢
+      cases create with
+      | true => simp at hok
+      | false =>
+        simp only [Bool.false_and, Bool.not_false, Bool.true_and, Bool.false_eq_true, ↓reduceIte] at hok ⊢
+        by_cases hcas : (expectedRev != f.rev) = true
+        · simp [hcas] at hok
+        by_cases hqf : decide (newSize > s.quota_file) = true
+        · simp [hcas, hqf] at hok
+        by_cases hqt : decide ((s.used - f.size) + newSize > s.quota_total) = true
+        · simp [hcas, hqf, hqt] at hok
+        by_cases hrl : decide (s.rev ≥ VFS_CTR_MAX) = true
+        · simp [hcas, hqf, hqt, hrl] at hok
+        simp only [hcas, hqf, hqt, hrl, Bool.false_eq_true, ↓reduceIte]
+        have hqfLe : newSize ≤ s.quota_file := by
+          have : ¬ (newSize > s.quota_file) := by simpa using hqf
+          omega
+        have hqtLe : (s.used - f.size) + newSize ≤ s.quota_total := by
+          have : ¬ ((s.used - f.size) + newSize > s.quota_total) := by simpa using hqt
+          omega
+        have hrevLt : s.rev < VFS_CTR_MAX := by
+          have : ¬ (s.rev ≥ VFS_CTR_MAX) := by simpa using hrl
+          omega
+        have hrevSuccLe : s.rev + 1 ≤ VFS_CTR_MAX := by omega
+        have ⟨hfMem, hfPath⟩ := vfsLookup_some_mem hlook
+        have ⟨_, hsumRep⟩ := vfsReplace_totalSize hnd hlook newSize (s.rev + 1)
+        have hlenRep : (vfsReplace s.files path newSize (s.rev + 1)).length ≤ s.max_files := by
+          rw [vfsReplace_length]; exact hlenLe
+        have hinv' : VfsInv { s with
+            files := vfsReplace s.files path newSize (s.rev + 1)
+            used := (s.used - f.size) + newSize
+            rev := s.rev + 1 } := by
+          refine ⟨?_, ?_, ?_, ?_, hqtLe, hlenRep, hrevSuccLe⟩
+          · rw [vfsReplace_map_path]; exact hnd
+          · intro g hg
+            rcases vfsReplace_mem hg with hgm | ⟨hgp, hgs, _⟩
+            · exact hfiles g hgm
+            · exact ⟨hgp ▸ hpathNe, hgs ▸ hqfLe⟩
+          · intro g1 hg1 g2 hg2
+            have hp1 : ∃ x1 ∈ s.files, x1.path = g1.path := by
+              rcases vfsReplace_mem hg1 with hm1 | ⟨hp, _, _⟩
+              · exact ⟨g1, hm1, rfl⟩
+              · exact ⟨f, hfMem, hfPath.trans hp.symm⟩
+            have hp2 : ∃ x2 ∈ s.files, x2.path = g2.path := by
+              rcases vfsReplace_mem hg2 with hm2 | ⟨hp, _, _⟩
+              · exact ⟨g2, hm2, rfl⟩
+              · exact ⟨f, hfMem, hfPath.trans hp.symm⟩
+            rcases hp1 with ⟨x1, hx1, heq1⟩
+            rcases hp2 with ⟨x2, hx2, heq2⟩
+            rw [← heq1, ← heq2]
+            exact htree x1 hx1 x2 hx2
+          · rw [hsumRep, husedEq]
+        exact ⟨hinv', hqtLe, hlenRep, trivial, hrevSuccLe⟩
+
+/-! ### T17: Role Intersection Containment & Zero Grants for Undeclared Roles (`lib/exp/os.aln:664-751`) -/
+
+/-- Principal identity bound to a launched role (`Principal` in `lib/exp/os_sys.aln`). -/
+structure LaunchPrincipal where
+  bootId : Nat
+  dom    : String
+  gen    : Nat
+  deriving DecidableEq, Repr
+
+/-- One requested grant entry inside a host launch row. -/
+structure LaunchGrant where
+  name   : String
+  mask   : Nat
+  derive : Bool
+  deriving DecidableEq, Repr
+
+/-- One host-provided launch row `{role, principal, grants}`. -/
+structure LaunchRow where
+  role      : String
+  principal : LaunchPrincipal
+  grants    : List LaunchGrant
+  deriving DecidableEq, Repr
+
+/-- One admitted role produced by `os-launch-for`. -/
+structure AdmittedRole where
+  role      : String
+  principal : LaunchPrincipal
+  grants    : List LaunchGrant
+  deriving DecidableEq, Repr
+
+/-- Result of `osLaunchFor`: success flag, resulting kernel state, and admitted role rows. -/
+structure LaunchResult (K : Type) where
+  ok       : Bool
+  kst      : K
+  admitted : List AdmittedRole
+  deriving DecidableEq, Repr
+
+/-- Filter host launch rows strictly to roles declared by the AppSpec (`filter-role-rows`,
+    `lib/exp/os.aln:721-726`). -/
+def filterRoleRows (rows : List LaunchRow) (declared : List String) : List LaunchRow :=
+  rows.filter (fun r => declared.contains r.role)
+
+/-- Validate and mint grants for one role sequentially, enforcing non-empty unique grant names
+    and 8-bit masks (`grants-loop` + `grant-one`, `lib/exp/os.aln:664-712`). -/
+def launchGrantsLoop {K : Type} (kst : K) (p : LaunchPrincipal)
+    (grantStep : K → LaunchPrincipal → LaunchGrant → Option K)
+    (seen : List String) : List LaunchGrant → Option K
+  | [] => some kst
+  | g :: rest =>
+    if g.name.isEmpty || seen.contains g.name || decide (g.mask > 255) then
+      none
+    else
+      match grantStep kst p g with
+      | none => none
+      | some kst' => launchGrantsLoop kst' p grantStep (g.name :: seen) rest
+
+/-- Atomic fold over filtered role rows (`launch-loop`, `lib/exp/os.aln:736-751`), rolling back to
+    `kst0` with zero admitted roles on any duplicate, empty-name, or grant failure. -/
+def launchLoop {K : Type} (kst0 kst : K)
+    (grantStep : K → LaunchPrincipal → LaunchGrant → Option K)
+    (acc : List AdmittedRole) : List LaunchRow → LaunchResult K
+  | [] => { ok := true, kst := kst, admitted := acc.reverse }
+  | row :: rest =>
+    if row.role.isEmpty || acc.any (fun a => a.role == row.role) then
+      { ok := false, kst := kst0, admitted := [] }
+    else
+      match launchGrantsLoop kst row.principal grantStep [] row.grants with
+      | none => { ok := false, kst := kst0, admitted := [] }
+      | some kst' =>
+        let entry : AdmittedRole := { role := row.role, principal := row.principal, grants := row.grants }
+        launchLoop kst0 kst' grantStep (entry :: acc) rest
+
+/-- Exact functional model of `os-launch-for` (`lib/exp/os.aln:729-733`, delegating to `os-launch`
+    at lines `717-718` and `launch-loop` at lines `736-751`). -/
+def osLaunchFor {K : Type} (kst0 : K) (hostRows : List LaunchRow) (declaredRoles : List String)
+    (grantStep : K → LaunchPrincipal → LaunchGrant → Option K) : LaunchResult K :=
+  match declaredRoles with
+  | [] => { ok := false, kst := kst0, admitted := [] }
+  | entryRole :: _ =>
+    if entryRole.isEmpty then
+      { ok := false, kst := kst0, admitted := [] }
+    else
+      launchLoop kst0 kst0 grantStep [] (filterRoleRows hostRows declaredRoles)
+
+/-- Total number of capability grants admitted to `role` in a launch result. -/
+def roleGrantCount {K : Type} (res : LaunchResult K) (role : String) : Nat :=
+  (res.admitted.filter (fun a => a.role == role)).foldl (fun n a => n + a.grants.length) 0
+
+private theorem list_nodup_reverse {α : Type} {xs : List α} (h : xs.Nodup) : xs.reverse.Nodup :=
+  (List.reverse_perm xs).nodup_iff.mpr h
+
+private theorem launchLoop_spec {K : Type} (kst0 kst : K)
+    (grantStep : K → LaunchPrincipal → LaunchGrant → Option K)
+    (acc : List AdmittedRole) (rows : List LaunchRow)
+    (haccNodup : (acc.map AdmittedRole.role).Nodup)
+    (P : AdmittedRole → Prop)
+    (haccP : ∀ a ∈ acc, P a)
+    (hrowsP : ∀ row ∈ rows, P { role := row.role, principal := row.principal, grants := row.grants }) :
+    let res := launchLoop kst0 kst grantStep acc rows
+    (∀ a ∈ res.admitted, P a) ∧
+    (res.admitted.map AdmittedRole.role).Nodup ∧
+    (res.ok = false → res.kst = kst0 ∧ res.admitted = []) := by
+  induction rows generalizing kst acc with
+  | nil =>
+    dsimp only [launchLoop]
+    refine ⟨?_, ?_, ?_⟩
+    · intro a ha
+      exact haccP a (List.mem_reverse.mp ha)
+    · rw [List.map_reverse]
+      exact list_nodup_reverse haccNodup
+    · intro h; cases h
+  | cons row rest ih =>
+    dsimp only [launchLoop]
+    by_cases hbad : (row.role.isEmpty || acc.any (fun a => a.role == row.role)) = true
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hbad)]
+      refine ⟨?_, List.nodup_nil, ?_⟩
+      · intro _ h; cases h
+      · intro _; exact ⟨rfl, rfl⟩
+    · simp only [hbad, Bool.false_eq_true, ↓reduceIte]
+      cases hg : launchGrantsLoop kst row.principal grantStep [] row.grants with
+      | none =>
+        refine ⟨?_, List.nodup_nil, ?_⟩
+        · intro _ h; cases h
+        · intro _; exact ⟨rfl, rfl⟩
+      | some kst' =>
+        have hnotInAcc : row.role ∉ acc.map AdmittedRole.role := by
+          intro hm
+          rcases List.mem_map.mp hm with ⟨a, ha, haeq⟩
+          apply hbad
+          have : acc.any (fun x => x.role == row.role) = true :=
+            List.any_eq_true.mpr ⟨a, ha, by simp [haeq]⟩
+          simp [this]
+        let entry : AdmittedRole := { role := row.role, principal := row.principal, grants := row.grants }
+        have hnd' : ((entry :: acc).map AdmittedRole.role).Nodup := by
+          simp only [List.map_cons, List.nodup_cons]
+          exact ⟨hnotInAcc, haccNodup⟩
+        have hP' : ∀ a ∈ entry :: acc, P a := by
+          intro a ha
+          rcases List.mem_cons.mp ha with rfl | har
+          · exact hrowsP row (List.mem_cons_self ..)
+          · exact haccP a har
+        exact ih kst' (entry :: acc) hnd' hP' (fun r hr => hrowsP r (List.mem_cons_of_mem row hr))
+
+private theorem filter_empty_of_forall_false {α : Type} {xs : List α} {p : α → Bool}
+    (h : ∀ x ∈ xs, p x = false) : xs.filter p = [] := by
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+    simp [h x (List.mem_cons_self ..), ih (fun y hy => h y (List.mem_cons_of_mem x hy))]
+
+/-- T17 (`launch_role_intersection_containment`): models `os-launch-for` (`lib/exp/os.aln:729-733`),
+    `filter-role-rows` (`721-726`), `grants-loop` (`699-712`), and `launch-loop` (`736-751`): every
+    launched `(role, principal)` admitted lies strictly in `declaredRoles ∩ hostRows`, undeclared
+    roles receive zero capability grants (and never alter `kst` or consume derived kernel slots),
+    admitted role names are duplicate-free, and any failure rolls back atomically to `kst0`. -/
+theorem launch_role_intersection_containment {K : Type} (kst0 : K)
+    (hostRows : List LaunchRow) (declaredRoles : List String)
+    (grantStep : K → LaunchPrincipal → LaunchGrant → Option K) :
+    let res := osLaunchFor kst0 hostRows declaredRoles grantStep
+    (∀ a ∈ res.admitted,
+      a.role ∈ declaredRoles ∧
+      ∃ row ∈ hostRows, row.role = a.role ∧ row.principal = a.principal ∧ row.grants = a.grants) ∧
+    (∀ role, role ∉ declaredRoles →
+      roleGrantCount res role = 0 ∧ ∀ a ∈ res.admitted, a.role ≠ role) ∧
+    (res.admitted.map AdmittedRole.role).Nodup ∧
+    (res.ok = false → res.kst = kst0 ∧ res.admitted = []) ∧
+    (∀ hostRows', filterRoleRows hostRows' declaredRoles = filterRoleRows hostRows declaredRoles →
+      osLaunchFor kst0 hostRows' declaredRoles grantStep = res) := by
+  intro res
+  have hnoninterf : ∀ hostRows',
+      filterRoleRows hostRows' declaredRoles = filterRoleRows hostRows declaredRoles →
+      osLaunchFor kst0 hostRows' declaredRoles grantStep = res := by
+    intro hostRows' hfilt
+    dsimp only [res, osLaunchFor]
+    cases declaredRoles with
+    | nil => rfl
+    | cons er rest =>
+      by_cases hemp : er.isEmpty = true
+      · simp [hemp]
+      · simp [hemp, hfilt]
+  cases hdec : declaredRoles with
+  | nil =>
+    have hres : res = { ok := false, kst := kst0, admitted := [] } := by
+      simp [res, osLaunchFor, hdec]
+    rw [hres]
+    refine ⟨?_, ?_, List.nodup_nil, ?_, by simpa [hres, hdec] using hnoninterf⟩
+    · intro _ h; cases h
+    · intro _ _; refine ⟨rfl, ?_⟩; intro _ h; cases h
+    · intro _; exact ⟨rfl, rfl⟩
+  | cons er rest =>
+    by_cases hemp : er.isEmpty = true
+    · have hres : res = { ok := false, kst := kst0, admitted := [] } := by
+        simp [res, osLaunchFor, hdec, hemp]
+      rw [hres]
+      refine ⟨?_, ?_, List.nodup_nil, ?_, by simpa [hres, hdec, hemp] using hnoninterf⟩
+      · intro _ h; cases h
+      · intro _ _; refine ⟨rfl, ?_⟩; intro _ h; cases h
+      · intro _; exact ⟨rfl, rfl⟩
+    · have hresEq : res = launchLoop kst0 kst0 grantStep [] (filterRoleRows hostRows (er :: rest)) := by
+        simp [res, osLaunchFor, hdec, hemp]
+      let P : AdmittedRole → Prop := fun a =>
+        a.role ∈ er :: rest ∧
+        ∃ row ∈ hostRows, row.role = a.role ∧ row.principal = a.principal ∧ row.grants = a.grants
+      have hrowsP : ∀ row ∈ filterRoleRows hostRows (er :: rest),
+          P { role := row.role, principal := row.principal, grants := row.grants } := by
+        intro row hr
+        unfold filterRoleRows at hr
+        have ⟨hmem, hcont⟩ := List.mem_filter.mp hr
+        exact ⟨List.contains_iff_mem.mp hcont, ⟨row, hmem, rfl, rfl, rfl⟩⟩
+      have ⟨hcont, hnd, hrb⟩ :=
+        launchLoop_spec kst0 kst0 grantStep [] (filterRoleRows hostRows (er :: rest))
+          List.nodup_nil P (fun _ h => False.elim (List.not_mem_nil h)) hrowsP
+      rw [← hresEq] at hcont hnd hrb
+      refine ⟨hcont, ?_, hnd, hrb, by simpa [hdec] using hnoninterf⟩
+      intro role hnotDec
+      have hne : ∀ a ∈ res.admitted, a.role ≠ role := by
+        intro a ha heq
+        exact hnotDec (heq ▸ (hcont a ha).1)
+      have hfiltNil : res.admitted.filter (fun a => a.role == role) = [] :=
+        filter_empty_of_forall_false (fun a ha => beq_false_of_ne (hne a ha))
+      exact ⟨by simp [roleGrantCount, hfiltNil], hne⟩
+
+/-! ### T18: Atomic Scheduler Step Rollback & Effect-Log Consistency (`lib/exp/os_sys.aln:116-125`, `lib/exp/os.aln:275-292,510-523,594-621`) -/
+
+/-- Effect-log hard ceiling enforced by `trap` (`lib/exp/os.aln:280-292`) and `run-loop`
+    (`lib/exp/os.aln:594-603`). -/
+def EFFECT_LOG_MAX : Nat := 1024
+
+/-- Raw outcome returned by an untrusted or custom `OsDriver` trap callback (which may return
+    malformed data or a mutated `kstMut` alongside `ok = false`). -/
+inductive RawTrapOutcome (K : Type) where
+  | malformed
+  | failed (kstMut : K)
+  | ok (kstNext : K)
+
+/-- Scheduler runtime state mirroring `lib/exp/os.aln` (`kst`, reversed `effects-rev`, `effects-len`,
+    `steps`, and `overflow` flag). -/
+structure SchedRun (K E : Type) where
+  kst        : K
+  effectsRev : List E
+  effectsLen : Nat
+  steps      : Nat
+  overflow   : Bool
+
+/-- Materialize the reversed effect accumulator into chronological order (`rev-list-to-vec` /
+    `rev-fill-vec` in `finish`, `lib/exp/os.aln:607-621`). -/
+def schedMaterializeEffects {K E : Type} (r : SchedRun K E) : List E :=
+  r.effectsRev.reverse
+
+/-- Scheduler state invariant: tracked length equals `effectsRev.length`, stays `≤ 1024`,
+    and `overflow` is clear prior to stepping. -/
+def SchedRunInv {K E : Type} (r : SchedRun K E) : Prop :=
+  r.effectsLen = r.effectsRev.length ∧ r.effectsLen ≤ EFFECT_LOG_MAX ∧ r.overflow = false
+
+/-- Exact model of `os-trap` (`lib/exp/os_sys.aln:120-125`, validated by `trap-result-p` at lines
+    `116-117`): discards mutated state on failure and converts malformed driver results into failed
+    traps with input `kst` preserved. -/
+def osTrapSafe {K : Type} (rawTrap : K → RawTrapOutcome K) (kst : K) : Bool × K :=
+  match rawTrap kst with
+  | .malformed => (false, kst)
+  | .failed _  => (false, kst)
+  | .ok kst'   => (true, kst')
+
+/-- Exact model of `push-effects` (`lib/exp/os.aln:275-276`): folds newly drained effects onto the
+    reversed accumulator in O(m) time. -/
+def pushEffects {E : Type} (add acc : List E) : List E :=
+  add.foldl (fun xs e => e :: xs) acc
+
+/-- Exact model of `trap` (`lib/exp/os.aln:280-292`): skips drain on failure, checks
+    `effectsLen + m ≤ 1024` before updating `kst` or `effectsRev`, and flags `overflow := true` on
+    overflow without mutating `kst` or `effectsRev`. -/
+def schedTrap {K E : Type} (run : SchedRun K E)
+    (rawTrap : K → RawTrapOutcome K) (rawDrain : K → K × List E) : Bool × SchedRun K E :=
+  let tr := osTrapSafe rawTrap run.kst
+  if !tr.1 then
+    (false, run)
+  else
+    let drained := rawDrain tr.2
+    let kst2 := drained.1
+    let add := drained.2
+    let n := run.effectsLen + add.length
+    if decide (n > EFFECT_LOG_MAX) then
+      (false, { run with overflow := true })
+    else if add.isEmpty then
+      (true, { run with kst := kst2 })
+    else
+      (true, { run with kst := kst2, effectsRev := pushEffects add run.effectsRev, effectsLen := n })
+
+/-- Tier-1 scheduler request model covering both single-trap ops and the two-trap compound
+    `advance` op (`yield` followed by `clock_ns` with atomic rollback in `h-clock`,
+    `lib/exp/os.aln:510-523`). -/
+inductive SchedStepReq (K E : Type) where
+  | singleTrap (rawTrap : K → RawTrapOutcome K) (rawDrain : K → K × List E)
+  | compoundAdvance (rawYield : K → RawTrapOutcome K) (rawClock : K → RawTrapOutcome K)
+      (rawDrain : K → K × List E)
+
+/-- Execute one Tier-1 request (`exec-req` + `h-clock advance` atomic rollback,
+    `lib/exp/os.aln:510-523`). -/
+def schedExecReq {K E : Type} (run : SchedRun K E) (req : SchedStepReq K E) : Bool × SchedRun K E :=
+  match req with
+  | .singleTrap rt rd => schedTrap run rt rd
+  | .compoundAdvance ry rc rd =>
+    let tr := schedTrap run ry rd
+    if !tr.1 then tr
+    else
+      let ck := schedTrap tr.2 rc rd
+      if ck.1 then ck
+      else if ck.2.overflow then ck
+      else (false, run)
+
+/-- Outcome of one `run-loop` step (`lib/exp/os.aln:594-603`). -/
+inductive SchedStepOutcome (K E : Type) where
+  | haltedOverflow (kstOut : K) (effectsOut : List E) (stepsOut : Nat)
+  | stepFailed (kstOut : K) (effectsOut : List E) (stepsOut : Nat) (nextRun : SchedRun K E)
+  | stepOk (kstOut : K) (effectsOut : List E) (stepsOut : Nat) (nextRun : SchedRun K E)
+
+/-- Exact model of one `OsStep` iteration in `run-loop` (`lib/exp/os.aln:594-603`): on
+    `next.overflow`, terminates with pre-step `run` (`finish run 1 ERR_LIMIT`) rolling back the
+    entire step atomically. -/
+def schedRunStep {K E : Type} (run : SchedRun K E) (req : SchedStepReq K E) :
+    SchedStepOutcome K E :=
+  let r := schedExecReq run req
+  let next := r.2
+  if next.overflow then
+    .haltedOverflow run.kst (schedMaterializeEffects run) run.steps
+  else
+    let next1 := { next with steps := next.steps + 1 }
+    if r.1 then
+      .stepOk next1.kst (schedMaterializeEffects next1) next1.steps next1
+    else
+      .stepFailed next1.kst (schedMaterializeEffects next1) next1.steps next1
+
+private theorem pushEffects_eq_reverse_append {E : Type} (add acc : List E) :
+    pushEffects add acc = add.reverse ++ acc := by
+  unfold pushEffects
+  induction add generalizing acc with
+  | nil => rfl
+  | cons x rest ih =>
+    simp only [List.foldl_cons, List.reverse_cons, List.append_assoc, List.singleton_append]
+    exact ih (x :: acc)
+
+private theorem schedTrap_spec {K E : Type} {run : SchedRun K E} (hinv : SchedRunInv run)
+    (rt : K → RawTrapOutcome K) (rd : K → K × List E) :
+    let r := schedTrap run rt rd
+    (r.1 = false → r.2.overflow = false → r.2 = run) ∧
+    (r.1 = true →
+      SchedRunInv r.2 ∧
+      r.2.steps = run.steps ∧
+      ∃ added, schedMaterializeEffects r.2 = schedMaterializeEffects run ++ added) := by
+  rcases hinv with ⟨hlen, hle, hov⟩
+  dsimp only [schedTrap]
+  cases htr : (osTrapSafe rt run.kst).1 with
+  | false =>
+    simp only [Bool.not_false, ↓reduceIte]
+    constructor
+    · intro _ _; trivial
+    · intro h; cases h
+  | true =>
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    by_cases hgt : decide (run.effectsLen + (rd (osTrapSafe rt run.kst).2).2.length > EFFECT_LOG_MAX) = true
+    · simp only [hgt, ↓reduceIte]
+      constructor
+      · intro _ hno; cases hno
+      · intro h; cases h
+    · simp only [hgt, Bool.false_eq_true, ↓reduceIte]
+      have hle' : run.effectsLen + (rd (osTrapSafe rt run.kst).2).2.length ≤ EFFECT_LOG_MAX := by
+        have : ¬ (run.effectsLen + (rd (osTrapSafe rt run.kst).2).2.length > EFFECT_LOG_MAX) := by simpa using hgt
+        omega
+      cases hemp : (rd (osTrapSafe rt run.kst).2).2.isEmpty with
+      | true =>
+        simp only [↓reduceIte]
+        constructor
+        · intro h; cases h
+        · intro _
+          exact ⟨⟨hlen, hle, hov⟩, trivial, ⟨[], by simp [schedMaterializeEffects]⟩⟩
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        constructor
+        · intro h; cases h
+        · intro _
+          have hlen' : run.effectsLen + (rd (osTrapSafe rt run.kst).2).2.length =
+              (pushEffects (rd (osTrapSafe rt run.kst).2).2 run.effectsRev).length := by
+            rw [pushEffects_eq_reverse_append, List.length_append, List.length_reverse, hlen]
+            omega
+          refine ⟨⟨hlen', hle', hov⟩, trivial, ⟨(rd (osTrapSafe rt run.kst).2).2, ?_⟩⟩
+          unfold schedMaterializeEffects
+          rw [pushEffects_eq_reverse_append, List.reverse_append, List.reverse_reverse]
+
+/-- T18 (`atomic_step_rollback_consistency`): models `os-trap` (`lib/exp/os_sys.aln:120-125`),
+    `trap` (`lib/exp/os.aln:280-292`), compound `h-clock advance` (`lib/exp/os.aln:510-523`), and
+    `run-loop` / `finish` (`lib/exp/os.aln:594-621`). On any failed trap (including buggy custom
+    drivers returning mutated state or compound `advance` failing on `clock_ns` after `yield`) OR
+    on any effect-log overflow (`> 1024`), the step output state and materialized effect log remain
+    1-to-1 equal to pre-step state and pre-step effects; on any accepted step, `SchedRunInv` is
+    preserved and effects append strictly in chronological order within the 1024-effect ceiling. -/
+theorem atomic_step_rollback_consistency {K E : Type} {run : SchedRun K E}
+    (hinv : SchedRunInv run) (req : SchedStepReq K E) :
+    (∀ kstOut effOut stepsOut next,
+      schedRunStep run req = .stepFailed kstOut effOut stepsOut next →
+        kstOut = run.kst ∧
+        effOut = schedMaterializeEffects run ∧
+        next.kst = run.kst ∧
+        next.effectsRev = run.effectsRev ∧
+        next.effectsLen = run.effectsLen ∧
+        SchedRunInv next) ∧
+    (∀ kstOut effOut stepsOut,
+      schedRunStep run req = .haltedOverflow kstOut effOut stepsOut →
+        kstOut = run.kst ∧
+        effOut = schedMaterializeEffects run ∧
+        stepsOut = run.steps) ∧
+    (∀ kstOut effOut stepsOut next,
+      schedRunStep run req = .stepOk kstOut effOut stepsOut next →
+        SchedRunInv next ∧
+        stepsOut = run.steps + 1 ∧
+        effOut.length ≤ EFFECT_LOG_MAX ∧
+        ∃ added, effOut = schedMaterializeEffects run ++ added) := by
+  have hexec :
+      let r := schedExecReq run req
+      (r.1 = false → r.2.overflow = false → r.2 = run) ∧
+      (r.1 = true →
+        SchedRunInv r.2 ∧
+        r.2.steps = run.steps ∧
+        ∃ added, schedMaterializeEffects r.2 = schedMaterializeEffects run ++ added) := by
+    cases req with
+    | singleTrap rt rd =>
+      exact schedTrap_spec hinv rt rd
+    | compoundAdvance ry rc rd =>
+      dsimp only [schedExecReq]
+      have ⟨h1f, h1t⟩ := schedTrap_spec hinv ry rd
+      cases ht1 : (schedTrap run ry rd).1 with
+      | false =>
+        simp only [Bool.not_false, ↓reduceIte]
+        constructor
+        · intro _ hno; exact h1f ht1 hno
+        · intro h; rw [ht1] at h; cases h
+      | true =>
+        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        have ⟨hinv1, hsteps1, ⟨add1, heff1⟩⟩ := h1t ht1
+        have ⟨_, h2t⟩ := schedTrap_spec hinv1 rc rd
+        cases ht2 : (schedTrap (schedTrap run ry rd).2 rc rd).1 with
+        | true =>
+          simp only [↓reduceIte]
+          have ⟨hinv2, hsteps2, ⟨add2, heff2⟩⟩ := h2t ht2
+          constructor
+          · intro h; rw [ht2] at h; cases h
+          · intro _
+            refine ⟨hinv2, hsteps2.trans hsteps1, ⟨add1 ++ add2, ?_⟩⟩
+            rw [heff2, heff1, List.append_assoc]
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          cases hov2 : (schedTrap (schedTrap run ry rd).2 rc rd).2.overflow with
+          | true =>
+            simp only [↓reduceIte]
+            constructor
+            · intro _ hno; rw [hov2] at hno; cases hno
+            · intro h; rw [ht2] at h; cases h
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            constructor
+            · intro _ _; trivial
+            · intro h; cases h
+  rcases hexec with ⟨hfail, hok⟩
+  refine ⟨?_, ?_, ?_⟩
+  · intro kstOut effOut stepsOut next hstep
+    unfold schedRunStep at hstep
+    cases hov : (schedExecReq run req).2.overflow with
+    | true => simp [hov] at hstep
+    | false =>
+      simp only [hov, Bool.false_eq_true, ↓reduceIte] at hstep
+      cases hr1 : (schedExecReq run req).1 with
+      | true => simp [hr1] at hstep
+      | false =>
+        simp only [hr1, Bool.false_eq_true, ↓reduceIte] at hstep
+        injection hstep with hk he hs hn
+        have heq := hfail hr1 hov
+        subst hk; subst he; subst hn
+        rw [heq]
+        exact ⟨rfl, rfl, rfl, rfl, rfl, ⟨hinv.1, hinv.2.1, rfl⟩⟩
+  · intro kstOut effOut stepsOut hstep
+    unfold schedRunStep at hstep
+    cases hov : (schedExecReq run req).2.overflow with
+    | false =>
+      simp only [hov, Bool.false_eq_true, ↓reduceIte] at hstep
+      cases hr1 : (schedExecReq run req).1 with
+      | true => simp [hr1] at hstep
+      | false => simp [hr1] at hstep
+    | true =>
+      simp only [hov, ↓reduceIte] at hstep
+      injection hstep with hk he hs
+      exact ⟨hk.symm, he.symm, hs.symm⟩
+  · intro kstOut effOut stepsOut next hstep
+    unfold schedRunStep at hstep
+    cases hov : (schedExecReq run req).2.overflow with
+    | true => simp [hov] at hstep
+    | false =>
+      simp only [hov, Bool.false_eq_true, ↓reduceIte] at hstep
+      cases hr1 : (schedExecReq run req).1 with
+      | false => simp [hr1] at hstep
+      | true =>
+        simp only [hr1, ↓reduceIte] at hstep
+        injection hstep with hk he hs hn
+        have ⟨⟨hlen', hle', _⟩, hsteps', ⟨added, heff'⟩⟩ := hok hr1
+        subst hk; subst he; subst hs; subst hn
+        refine ⟨⟨hlen', hle', rfl⟩, by simp [hsteps'], ?_, ⟨added, heff'⟩⟩
+        unfold schedMaterializeEffects
+        rw [List.length_reverse, ← hlen']
+        exact hle'
+
+/-- Non-vacuity check confirming concrete positive (accept) AND negative (reject/rollback)
+    witnesses across all four Wave 9/10 formal models (T15..T18) plus the T15->T16 `VfsInv` bridge. -/
+private theorem wave9_10_nonvacuity_witness :
+    -- T15: accept, reject in both orders, reject on maxFiles, and VfsInv bridge on accepted init state
+    let eA : VfsManifestEntry := { path := ["a"], size := 4, valid := true }
+    let eAB : VfsManifestEntry := { path := ["a", "b"], size := 5, valid := true }
+    let eC : VfsManifestEntry := { path := ["c"], size := 6, valid := true }
+    let sInit := vfsStateOfManifest [eA, eC] [["etc"]] 64 100 4 10
+    vfsInitManifest [eA, eC] 64 100 4 = some 10 ∧
+    vfsInitManifest [eA, eAB] 64 100 4 = none ∧
+    vfsInitManifest [eAB, eA] 64 100 4 = none ∧
+    vfsInitManifest [eA, eC] 64 100 1 = none ∧
+    VfsInv sInit ∧
+    -- T16: accept, immutable reject (state unchanged), and quota-exceeding reject (state unchanged)
+    let rOk := vfsWrite sInit true ["work", "x"] 10 0 true
+    let rRo := vfsWrite sInit true ["etc", "p"] 10 0 true
+    let rQ  := vfsWrite sInit true ["work", "big"] 65 0 true
+    rOk.ok = true ∧
+    (rRo.ok = false ∧ rRo.state = sInit) ∧
+    (rQ.ok = false ∧ rQ.err = .errQuota ∧ rQ.state = sInit) ∧
+    -- T17: accept with role intersection AND invalid-grant rollback to kst = 0 / admitted = []
+    let pApp : LaunchPrincipal := { bootId := 1, dom := "app", gen := 1 }
+    let pWork : LaunchPrincipal := { bootId := 1, dom := "worker", gen := 2 }
+    let pRogue : LaunchPrincipal := { bootId := 1, dom := "rogue", gen := 3 }
+    let gOk : LaunchGrant := { name := "dir", mask := 3, derive := true }
+    let gBad : LaunchGrant := { name := "bad", mask := 256, derive := true }
+    let resL := osLaunchFor (0 : Nat)
+      [{ role := "app", principal := pApp, grants := [gOk] },
+       { role := "rogue", principal := pRogue, grants := [gOk] }]
+      ["app"] (fun k _ _ => some (k + 1))
+    let resBad := osLaunchFor (0 : Nat)
+      [{ role := "app", principal := pApp, grants := [gOk] },
+       { role := "worker", principal := pWork, grants := [gBad] }]
+      ["app", "worker"] (fun k _ _ => some (k + 1))
+    (resL.ok = true ∧ resL.kst = 1 ∧ resL.admitted.map AdmittedRole.role = ["app"] ∧
+      roleGrantCount resL "rogue" = 0) ∧
+    (resBad.ok = false ∧ resBad.kst = 0 ∧ resBad.admitted = []) ∧
+    -- T18: accept (chronological ["e0", "e1"]), failed compound-advance rollback, AND 1024+1 overflow rollback
+    let r0 : SchedRun Nat String :=
+      { kst := 7, effectsRev := ["e0"], effectsLen := 1, steps := 2, overflow := false }
+    let okStep := schedRunStep r0
+      (.singleTrap (fun k => .ok (k + 1)) (fun k => (k, ["e1"])))
+    let failStep := schedRunStep r0
+      (.compoundAdvance (fun k => .ok (k + 1)) (fun _ => .failed 999) (fun k => (k, ["e1"])))
+    let rFull : SchedRun Nat String :=
+      { kst := 7, effectsRev := List.replicate 1024 "e", effectsLen := 1024, steps := 2, overflow := false }
+    let ovfStep := schedRunStep rFull
+      (.singleTrap (fun k => .ok (k + 1)) (fun k => (k, ["boom"])))
+    (match okStep with | .stepOk k eff steps _ => k = 8 ∧ eff = ["e0", "e1"] ∧ steps = 3 | _ => False) ∧
+    (match failStep with | .stepFailed k eff _ _ => k = 7 ∧ eff = ["e0"] | _ => False) ∧
+    (match ovfStep with
+      | .haltedOverflow k eff steps => k = 7 ∧ eff = schedMaterializeEffects rFull ∧ steps = 2
+      | _ => False) := by
+  refine ⟨rfl, rfl, rfl, rfl, ?_, rfl, ⟨rfl, rfl⟩, ⟨rfl, rfl, rfl⟩,
+    ⟨rfl, rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl⟩, ⟨rfl, rfl⟩, ⟨rfl, rfl, rfl⟩⟩
+  exact vfs_init_establishes_vfs_inv rfl (by decide)
 
 end AlienOS

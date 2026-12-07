@@ -156,9 +156,18 @@
   (def- vec-list-loop ((v (vec any)) (i i64) (acc (list any))) -> (list any)
     (if (fx< i 0) acc (vec-list-loop v (fx- i 1) (cons (at v i) acc))))
 
-  ;; Return a fresh vector with `x` appended.
+  ;; Copy elements `[i, n)` of `src` into affine vector `dst` without allocating cons cells.
+  (def- vec-copy-loop ((src (vec any)) (i i64) (n i64) (dst (!vec any))) -> (!vec any)
+    (if (fx>= i n) dst
+      (let (((next (!vec any)) (put dst i (at src i))))
+        (vec-copy-loop src (fx+ i 1) n next))))
+
+  ;; Return a fresh vector with `x` appended using a single affine copy and zero cons cells.
   (def os-vec-push ((v (vec any)) (x any)) -> (vec any)
-    (apply vec (append (os-vec-list v) (list x))))
+    (let ((n (len v)))
+      (if (fx= n 0) (vec x)
+        (let (((dst (!vec any)) (vec-make (fx+ n 1) x)))
+          (vec-copy-loop v 0 n dst)))))
 
   ;; Build one structured host effect record `{kind, ...}` from alternating key/value pairs.
   (def os-effect ((kind str) (kvs (list any))) -> (map str any)
