@@ -162,10 +162,9 @@
 
   ;; Validate TLS options: forbid any insecure-skip-verify != "false" and require 32-byte 'pin or non-empty 'ca-pem.
   (def- tls-opts-trust-ok? ((opts (map sym str))) -> bool
-    (let ((insec (get-or opts 'insecure-skip-verify "false"))
-          (pin (get-or opts 'pin ""))
+    (let ((pin (get-or opts 'pin ""))
           (ca (get-or opts 'ca-pem "")))
-      (and (equal insec "false")
+      (and (equal (get-or opts 'insecure-skip-verify "false") "false")
            (or (fx= (len pin) 32)
                (and (equal pin "") (fx> (len ca) 0))))))
 
