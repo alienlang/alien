@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 170 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 175 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mod_all_types_env/1, xa_mod_collect_typs_unqual/4, xa_mod_type_arity/2, xa_mod_rw_ret_sig/3, xa_mod_rw_struct_fields/4, xa_mod_rw_data_vars/5, xa_mod_rw_top_hdr/2, xa_mod_env_with_tpset/2, xa_mod_rw_hdr_tnames/3, xa_mod_rw_hdr_tcon/2, xa_mod_rw_hdr_tcons/3, xa_mod_rw_where_cons/4, xa_mod_rw_type_all/4, xa_mod_rw_def_hdr_cons/2, xa_mod_rw_def_form/2, xa_mod_put_tdecls/3, xa_mod_mac_param_lex/2, xa_mod_env_mt/1, xa_mfl_copyset/3, xa_mod_rw_def_copy/2, xa_mod_rw_defmacro_form/2, xa_mod_rw_trait_name/2, xa_mod_rw_method_name/3, xa_mod_tp_set/2, xa_mod_rw_trait_ctrs/4, xa_mod_rw_trait_msig/3, xa_mod_rw_trait_method/5, xa_mod_rw_trait_methods/6, xa_mod_rw_super_spec/2, xa_mod_rw_super_list/3, xa_mod_rw_super_entry/2, xa_mod_rw_trait_form/2, xa_mod_rw_impl_method/4, xa_mod_rw_impl_methods/5, xa_mod_rw_assoc_decl/4, xa_mod_rw_assoc_bind/2, xa_mod_rw_impl_form/2, xa_mod_rw_cimpl_form/2, xa_mod_rw_pimpl_form/2, xa_mod_pimpl_tp_set/2, xa_mod_rw_pimpl_tps/3, xa_mod_rw_top_list_u/6, xa_mod_rw_top_list/6, xa_mod_priv_keys_loop/4, xa_mod_build_privmap_loop/3, xa_mod_ac_inc/2, xa_mod_ac_inc_list/2, xa_mod_ac_consume/2, xa_mod_struct_field_keys/3, xa_mod_struct_gen_keys/2, xa_mod_data_field_keys/3, xa_mod_data_var_keys/2, xa_mod_data_gen_keys/2, xa_mod_put_exp_keys/3, xa_mod_build_authcounts/3, xa_mod_imp_only_set/2, xa_mod_imp_unqual_opts/3, xa_mod_imp_add_types/6, xa_mod_imp_types_step/3, xa_mod_top_decl_defs/4, xa_mod_valid_str_list_p/1, xa_mod_valid_typ_list_p/1, xa_mod_valid_meta_p/1, xa_mod_avl_from_strs/3, xa_mod_avl_from_typs/2, xa_mod_ifm_mods/2, xa_mod_seed_exptyps/3, xa_mod_exported_typ_pairs/4, xa_mod_exported_nullaries/4, xa_mod_exported_macs/3, xa_mod_mrec_to_meta/2, xa_mod_extract_metas_loop/4, xa_mod_unit_iface/2, xa_mod_localize_priv_defs/3, xa_mod_filter_pub_defs/4, xa_mod_any_key_prefix_p/3, xa_mod_any_vmeta_pub_p/3, xa_mod_filter_pub_metas/6, xa_mod_ifm_types/2, xa_expand_modules_if_ext/2, xa_expand_modules_if_opt/3, xa_expand_modules_if/2, xa_expand_modules_with_mods_ext/5, xa_expand_modules_with_mods_opt/4, xa_expand_modules_with_types_opt/3, xa_expand_modules_with_types/2, xa_expand_modules/1, xa_mod_push_param_preds/2, xa_mod_push_clause_bodies/2, xa_mod_push_any/2, xa_mod_push_pairs/2, xa_mod_chk_expr_slow/3, xa_mod_chk_expr_loop/1, xa_mod_chk_modbody/2, xa_mod_chk_top_push/2, xa_mod_chk_nested_modimp/1, xa_mod_priv_of_fn/1, xa_mod_chk_priv_quote/3, xa_mod_push_param_types/2, xa_mod_push_let_lhs_types/2, xa_mod_chk_priv_loop_ex/4, xa_mod_chk_priv_loop/3, xa_mod_chk_export_priv/2, xa_mod_chk_defun_priv_in_ex/4, xa_mod_chk_defun_priv_in/3, xa_mod_find_privmeta/5, xa_mod_chk_mtop_inner_def/1, xa_mod_xam_mangled_p/1, xa_mod_own_of_def/3, xa_tr_impl_helper_p/1, xa_mod_decl_own/1, xa_mod_enforce_loop/6, xa_mod_enforce_privs_opts/2, xa_mod_chk_privs_pre/1, xa_mod_enforce_privs/1, xa_def_hdr_name/1, xa_ta_has_alias_p/2, xa_ta_collect_sd_loop/2, xa_ta_valid_tparams_p/2, xa_ta_valid_meta_p/1, xa_ta_seed_metas/3, xa_ta_collect_aliases/4, xa_ta_tpset_submap/2, xa_ta_bind_submap/3, xa_ta_exp_eval/7, xa_ta_exp_eval_at/7, xa_ta_exp_cont/5, xa_ta_type_lim/1, xa_ta_total_lim/1, xa_ta_chk_size/2, xa_ta_rw_type/5, xa_ta_check_target/3, xa_ta_validate_all/8, xa_ta_rw_expr_list/6, xa_ta_rw_expr_clauses/7, xa_ta_rw_bnd_lhs/5, xa_ta_rw_bnds_plain_p/1, xa_ta_rw_need_expr/4, xa_ta_rw_need_let/4, xa_ta_rw_expr_eval/6, xa_ta_rw_expr_cont/6, xa_ta_rw_params/6, xa_ta_rw_ret/5, xa_ta_rw_struct_fields/6, xa_ta_rw_data_vars/6, xa_ta_put_decls/4, xa_ta_rw_top_loop/6, xa_expand_type_aliases_if/2, xa_expand_type_aliases_lim/3, xa_ta_expand_lim_d/3, xa_ta_chk_foreign_refined/2, xa_ta_mark_refined_metas/3, xa_ta_own_metas/2, xa_ta_own_metas_d/2, xa_ta_xif_expand_if/2, xa_ta_xif_expand_d/2, xa_expand_macros_body/2, xa_expand_macros_pre_b/2, xa_expand_macros_post_b/2, xa_expand_macros_lim/2, xa_expand_macros/1, xa_cmod_xcmqlbls/1, xa_cmod_xcmdbg/1, xa_cmod_qlbl_find/2, xa_cmod_quote_lbl_get/3, xa_cmod_add_quote_lbl/4, xa_cmod_prereg_quote/4, xa_cmod_prereg_quote_item/2, xa_cmod_prereg_quote_keys/3, xa_cmod_prereg_quote_dm/2]).
+-export([xa_mod_all_types_env/1, xa_mod_collect_typs_unqual/4, xa_mod_type_arity/2, xa_mod_rw_ret_sig/3, xa_mod_rw_struct_fields/4, xa_mod_rw_data_vars/5, xa_mod_rw_top_hdr/2, xa_mod_env_with_tpset/2, xa_mod_rw_hdr_tnames/3, xa_mod_rw_hdr_tcon/2, xa_mod_rw_hdr_tcons/3, xa_mod_rw_where_cons/4, xa_mod_rw_type_all/4, xa_mod_rw_def_hdr_cons/2, xa_mod_rw_def_form/2, xa_mod_put_tdecls/3, xa_mod_mac_param_lex/2, xa_mod_env_mt/1, xa_mfl_copyset/3, xa_mod_rw_def_copy/2, xa_mod_rw_defmacro_form/2, xa_mod_rw_trait_name/2, xa_mod_rw_method_name/3, xa_mod_tp_set/2, xa_mod_rw_trait_ctrs/4, xa_mod_rw_trait_msig/3, xa_mod_rw_trait_method/5, xa_mod_rw_trait_methods/6, xa_mod_rw_super_spec/2, xa_mod_rw_super_list/3, xa_mod_rw_super_entry/2, xa_mod_rw_trait_form/2, xa_mod_rw_impl_method/4, xa_mod_rw_impl_methods/5, xa_mod_rw_assoc_decl/4, xa_mod_rw_assoc_bind/2, xa_mod_rw_impl_form/2, xa_mod_rw_cimpl_form/2, xa_mod_rw_pimpl_form/2, xa_mod_pimpl_tp_set/2, xa_mod_rw_pimpl_tps/3, xa_mod_rw_top_list_u/6, xa_mod_rw_top_list/6, xa_mod_priv_keys_loop/4, xa_mod_build_privmap_loop/3, xa_mod_ac_inc/2, xa_mod_ac_inc_list/2, xa_mod_ac_consume/2, xa_mod_struct_field_keys/3, xa_mod_struct_gen_keys/2, xa_mod_data_field_keys/3, xa_mod_data_var_keys/2, xa_mod_data_gen_keys/2, xa_mod_put_exp_keys/3, xa_mod_build_authcounts/3, xa_mod_imp_only_set/2, xa_mod_imp_unqual_opts/3, xa_mod_imp_add_types/6, xa_mod_imp_types_step/3, xa_mod_top_decl_defs/4, xa_mod_valid_str_list_p/1, xa_mod_valid_typ_list_p/1, xa_mod_valid_meta_p/1, xa_mod_avl_from_strs/3, xa_mod_avl_from_typs/2, xa_mod_ifm_mods/2, xa_mod_seed_exptyps/3, xa_mod_exported_typ_pairs/4, xa_mod_exported_nullaries/4, xa_mod_exported_macs/3, xa_mod_mrec_to_meta/2, xa_mod_extract_metas_loop/4, xa_mod_unit_iface/2, xa_mod_localize_priv_defs/3, xa_mod_filter_pub_defs/4, xa_mod_any_key_prefix_p/3, xa_mod_any_vmeta_pub_p/3, xa_mod_filter_pub_metas/6, xa_mod_ifm_types/2, xa_expand_modules_if_ext/2, xa_expand_modules_if_opt/3, xa_expand_modules_if/2, xa_expand_modules_with_mods_ext/5, xa_expand_modules_with_mods_opt/4, xa_expand_modules_with_types_opt/3, xa_expand_modules_with_types/2, xa_expand_modules/1, xa_mod_push_param_preds/2, xa_mod_push_clause_bodies/2, xa_mod_push_any/2, xa_mod_push_pairs/2, xa_mod_chk_expr_slow/3, xa_mod_chk_expr_loop/1, xa_mod_chk_modbody/2, xa_mod_chk_top_push/2, xa_mod_chk_nested_modimp/1, xa_mod_priv_of_fn/1, xa_mod_chk_priv_quote/3, xa_mod_push_param_types/2, xa_mod_push_let_lhs_types/2, xa_mod_chk_priv_loop_ex/4, xa_mod_chk_priv_loop/3, xa_mod_chk_export_priv/2, xa_mod_chk_defun_priv_in_ex/4, xa_mod_chk_defun_priv_in/3, xa_mod_find_privmeta/5, xa_mod_chk_mtop_inner_def/1, xa_mod_xam_mangled_p/1, xa_mod_own_of_def/3, xa_tr_impl_helper_p/1, xa_mod_decl_own/1, xa_mod_enforce_loop/6, xa_mod_enforce_privs_opts/2, xa_mod_chk_privs_pre/1, xa_mod_enforce_privs/1, xa_def_hdr_name/1, xa_ta_has_alias_p/2, xa_ta_collect_sd_loop/2, xa_ta_valid_tparams_p/2, xa_ta_valid_meta_p/1, xa_ta_seed_metas/3, xa_ta_collect_aliases/4, xa_ta_tpset_submap/2, xa_ta_bind_submap/3, xa_ta_exp_eval/7, xa_ta_exp_eval_at/7, xa_ta_exp_cont/5, xa_ta_type_lim/1, xa_ta_total_lim/1, xa_ta_chk_size/2, xa_ta_rw_type/5, xa_ta_check_target/3, xa_ta_validate_all/8, xa_ta_rw_expr_list/6, xa_ta_rw_expr_clauses/7, xa_ta_rw_some_spec/5, xa_ta_rw_some_inits/6, xa_ta_rw_some_ents/6, xa_ta_rw_pat/5, xa_ta_rw_pslots/6, xa_ta_rw_bnd_lhs/5, xa_ta_rw_bnds_plain_p/1, xa_ta_rw_need_expr/4, xa_ta_rw_need_let/4, xa_ta_rw_expr_eval/6, xa_ta_rw_expr_cont/6, xa_ta_rw_params/6, xa_ta_rw_ret/5, xa_ta_rw_struct_fields/6, xa_ta_rw_data_vars/6, xa_ta_put_decls/4, xa_ta_rw_top_loop/6, xa_expand_type_aliases_if/2, xa_expand_type_aliases_lim/3, xa_ta_expand_lim_d/3, xa_ta_chk_foreign_refined/2, xa_ta_mark_refined_metas/3, xa_ta_own_metas/2, xa_ta_own_metas_d/2, xa_ta_xif_expand_if/2, xa_ta_xif_expand_d/2, xa_expand_macros_body/2, xa_expand_macros_pre_b/2, xa_expand_macros_post_b/2, xa_expand_macros_lim/2, xa_expand_macros/1, xa_cmod_xcmqlbls/1, xa_cmod_xcmdbg/1, xa_cmod_qlbl_find/2, xa_cmod_quote_lbl_get/3, xa_cmod_add_quote_lbl/4, xa_cmod_prereg_quote/4, xa_cmod_prereg_quote_item/2, xa_cmod_prereg_quote_keys/3, xa_cmod_prereg_quote_dm/2]).
 
 %% Merges local module type arities with unqualified imported exported types into one lookup map.
 xa_mod_all_types_env(Env) ->
@@ -1933,7 +1933,7 @@ xa_mod_push_clause_bodies(Cls, Stk) ->
         false ->
             Cl = al_car(Cls),
             Ns = case (is_list(Cl) andalso Cl =/= []) of
-                true -> xa_rev_prepend(al_cdr(Cl), Stk);
+                true -> xa_rev_prepend(al_cdr(Cl), xa_rev_prepend(xa_mpat_dflt_exprs(al_car(Cl)), Stk));
                 false -> Stk
             end,
             xa_mod_push_clause_bodies(al_cdr(Cls), Ns)
@@ -3288,10 +3288,71 @@ xa_ta_rw_expr_clauses(Cls, Isrecv, Submap, Sdmap, Tamap, Tlim, Kstk) ->
                         Sdmap,
                         Tamap,
                         Tlim,
-                        al_cons([4, nil, al_cdr(Cls), al_car(Cl0), Isrecv], Kstk)
+                        al_cons([4, nil, al_cdr(Cls), xa_ta_rw_pat(al_car(Cl0), Submap, Sdmap, Tamap, Tlim), Isrecv], Kstk)
                     )
                 end
             end
+    end.
+
+%% Expands aliases in the typed binders and initializers of an `if-some` / `when-some` binding spec.
+xa_ta_rw_some_spec(Spec, Submap, Sdmap, Tamap, Tlim) ->
+    case ((is_list(Spec) andalso Spec =/= []) andalso is_atom(al_car(Spec))) of
+        true -> al_cons(al_car(Spec), xa_ta_rw_some_inits(al_cdr(Spec), Submap, Sdmap, Tamap, Tlim, nil));
+        false -> xa_ta_rw_some_ents(Spec, Submap, Sdmap, Tamap, Tlim, nil)
+    end.
+
+%% Rewrites initializer expressions of one binding entry.
+xa_ta_rw_some_inits(Es, Submap, Sdmap, Tamap, Tlim, Acc) ->
+    case al_null((is_list(Es) andalso Es =/= [])) of
+        true -> xa_rev_prepend(Acc, Es);
+        false ->
+            xa_ta_rw_some_inits(
+                al_cdr(Es),
+                Submap,
+                Sdmap,
+                Tamap,
+                Tlim,
+                al_cons(xa_ta_rw_expr_eval(al_car(Es), Submap, Sdmap, Tamap, Tlim, nil), Acc)
+            )
+    end.
+
+%% Rewrites binding-list entries: typed binder types as types, initializers as expressions.
+xa_ta_rw_some_ents(Bs, Submap, Sdmap, Tamap, Tlim, Acc) ->
+    case al_null((is_list(Bs) andalso Bs =/= [])) of
+        true -> xa_rev_prepend(Acc, Bs);
+        false ->
+            B = al_car(Bs),
+            Nb = case (is_list(B) andalso B =/= []) of
+                true -> al_cons(xa_ta_rw_bnd_lhs(B, Submap, Sdmap, Tamap, Tlim), xa_ta_rw_some_inits(al_cdr(B), Submap, Sdmap, Tamap, Tlim, nil));
+                false -> B
+            end,
+            xa_ta_rw_some_ents(al_cdr(Bs), Submap, Sdmap, Tamap, Tlim, al_cons(Nb, Acc))
+    end.
+
+%% Expands aliases in the types of a clause pattern's type patterns and walks its record defaults as expressions.
+xa_ta_rw_pat(Pat, Submap, Sdmap, Tamap, Tlim) ->
+    case al_null(xa_mpat_pslots_p(Pat)) of
+        true -> Pat;
+        false -> xa_mpat_pfill(Pat, xa_ta_rw_pslots(xa_mpat_pslots(Pat), Submap, Sdmap, Tamap, Tlim, nil))
+    end.
+
+%% Rewrites pattern slots: types through `xa-ta-rw-type`, defaults through `xa-ta-rw-expr-eval`.
+xa_ta_rw_pslots(Slots, Submap, Sdmap, Tamap, Tlim, Acc) ->
+    case (Slots =:= nil orelse Slots =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            S = al_car(Slots),
+            xa_ta_rw_pslots(
+                al_cdr(Slots),
+                Submap,
+                Sdmap,
+                Tamap,
+                Tlim,
+                al_cons(case (al_car(S) =:= "T") of
+                    true -> xa_ta_rw_type(al_nth(1, S), Submap, Sdmap, Tamap, Tlim);
+                    false -> xa_ta_rw_expr_eval(al_nth(1, S), Submap, Sdmap, Tamap, Tlim, nil)
+                end, Acc)
+            )
     end.
 
 %% Rewrites a single `let`/`let*`/`par-let` binding LHS to expand any type alias in `((x T) init)`; a malformed typed
@@ -3353,14 +3414,17 @@ xa_ta_rw_need_expr(X, Kind, Rest, Stk) ->
                 end;
                 'recv-match' -> true;
                 _ -> Hn = al_str(Hd),
-                case (Hn =:= "__xa_vec_lit") of
-                    true -> xa_rw_need_loop(Kind, Rest, Stk, 1);
-                    false -> case (Hn =:= "__xa_setq") of
-                        true -> case (is_list(Args) andalso Args =/= []) of
-                            true -> xa_rw_need_loop(0, al_cdr(Args), xa_rw_need_push(Kind, Rest, Stk), 1);
-                            false -> xa_rw_need_loop(Kind, Rest, Stk, 1)
-                        end;
-                        false -> xa_rw_need_loop(0, Args, xa_rw_need_push(Kind, Rest, Stk), 1)
+                case al_truthy(xa_str_in(Hn, "if-some", "when-some", "if-match", "when-match")) of
+                    true -> true;
+                    false -> case (Hn =:= "__xa_vec_lit") of
+                        true -> xa_rw_need_loop(Kind, Rest, Stk, 1);
+                        false -> case (Hn =:= "__xa_setq") of
+                            true -> case (is_list(Args) andalso Args =/= []) of
+                                true -> xa_rw_need_loop(0, al_cdr(Args), xa_rw_need_push(Kind, Rest, Stk), 1);
+                                false -> xa_rw_need_loop(Kind, Rest, Stk, 1)
+                            end;
+                            false -> xa_rw_need_loop(0, Args, xa_rw_need_push(Kind, Rest, Stk), 1)
+                        end
                     end
                 end
             end
@@ -3426,39 +3490,59 @@ xa_ta_rw_expr_eval(Expr, Submap, Sdmap, Tamap, Tlim, Kstk) ->
                                         xa_ta_rw_expr_list(al_nth(4, Lh), Submap, Sdmap, Tamap, Tlim, al_cons([1, Pfx], Kstk));
                                     false -> xa_ta_rw_expr_cont(Expr, Submap, Sdmap, Tamap, Tlim, Kstk)
                                 end;
-                                false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind")) of
-                                    true -> case (is_list(Args) andalso Args =/= []) of
-                                        true ->
-                                            Nps_1 = xa_ta_rw_params(al_car(Args), Submap, Sdmap, Tamap, Tlim, nil),
-                                            xa_ta_rw_expr_list(al_cdr(Args), Submap, Sdmap, Tamap, Tlim, al_cons([1, [Hd, Nps_1]], Kstk));
-                                        false -> xa_ta_rw_expr_cont(Expr, Submap, Sdmap, Tamap, Tlim, Kstk)
-                                    end;
-                                    false -> case (Hn =:= "__xa_setq") of
-                                        true -> case (is_list(Args) andalso Args =/= []) of
-                                            true -> xa_ta_rw_expr_list(al_cdr(Args), Submap, Sdmap, Tamap, Tlim, al_cons([1, [Hd, al_car(Args)]], Kstk));
-                                            false -> xa_ta_rw_expr_cont(Expr, Submap, Sdmap, Tamap, Tlim, Kstk)
-                                        end;
-                                        false -> case (Hn =:= "cond") of
-                                            true -> case (Args =:= nil orelse Args =:= []) of
-                                                true -> xa_ta_rw_expr_cont(Expr, Submap, Sdmap, Tamap, Tlim, Kstk);
-                                                false ->
-                                                    xa_ta_rw_expr_list(
-                                                        al_car(Args),
-                                                        Submap,
-                                                        Sdmap,
-                                                        Tamap,
-                                                        Tlim,
-                                                        [[3, nil, al_cdr(Args)] | al_cons([1, [Hd]], Kstk)]
-                                                    )
+                                false -> case (al_truthy(xa_str_in(Hn, "if-some", "when-some")) andalso (is_list(Args) andalso Args =/= [])) of
+                                    true -> xa_ta_rw_expr_list(
+                                        al_cdr(Args),
+                                        Submap,
+                                        Sdmap,
+                                        Tamap,
+                                        Tlim,
+                                        al_cons([1, [Hd, xa_ta_rw_some_spec(al_car(Args), Submap, Sdmap, Tamap, Tlim)]], Kstk)
+                                    );
+                                    false -> case (al_truthy(xa_str_in(Hn, "if-match", "when-match")) andalso (is_list(Args) andalso Args =/= [])) of
+                                        true -> xa_ta_rw_expr_list(
+                                            al_cdr(Args),
+                                            Submap,
+                                            Sdmap,
+                                            Tamap,
+                                            Tlim,
+                                            al_cons([1, [Hd, xa_ta_rw_pat(al_car(Args), Submap, Sdmap, Tamap, Tlim)]], Kstk)
+                                        );
+                                        false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind")) of
+                                            true -> case (is_list(Args) andalso Args =/= []) of
+                                                true ->
+                                                    Nps_1 = xa_ta_rw_params(al_car(Args), Submap, Sdmap, Tamap, Tlim, nil),
+                                                    xa_ta_rw_expr_list(al_cdr(Args), Submap, Sdmap, Tamap, Tlim, al_cons([1, [Hd, Nps_1]], Kstk));
+                                                false -> xa_ta_rw_expr_cont(Expr, Submap, Sdmap, Tamap, Tlim, Kstk)
                                             end;
-                                            false -> case ((Hn =:= "case") orelse (Hn =:= "match")) of
+                                            false -> case (Hn =:= "__xa_setq") of
                                                 true -> case (is_list(Args) andalso Args =/= []) of
-                                                    true -> xa_ta_rw_expr_eval(al_car(Args), Submap, Sdmap, Tamap, Tlim, al_cons([6, Hd, al_cdr(Args)], Kstk));
+                                                    true -> xa_ta_rw_expr_list(al_cdr(Args), Submap, Sdmap, Tamap, Tlim, al_cons([1, [Hd, al_car(Args)]], Kstk));
                                                     false -> xa_ta_rw_expr_cont(Expr, Submap, Sdmap, Tamap, Tlim, Kstk)
                                                 end;
-                                                false -> case (Hn =:= "recv-match") of
-                                                    true -> xa_ta_rw_expr_clauses(Args, true, Submap, Sdmap, Tamap, Tlim, al_cons([1, [Hd]], Kstk));
-                                                    false -> xa_ta_rw_expr_list(Args, Submap, Sdmap, Tamap, Tlim, al_cons([1, [Hd]], Kstk))
+                                                false -> case (Hn =:= "cond") of
+                                                    true -> case (Args =:= nil orelse Args =:= []) of
+                                                        true -> xa_ta_rw_expr_cont(Expr, Submap, Sdmap, Tamap, Tlim, Kstk);
+                                                        false ->
+                                                            xa_ta_rw_expr_list(
+                                                                al_car(Args),
+                                                                Submap,
+                                                                Sdmap,
+                                                                Tamap,
+                                                                Tlim,
+                                                                [[3, nil, al_cdr(Args)] | al_cons([1, [Hd]], Kstk)]
+                                                            )
+                                                    end;
+                                                    false -> case ((Hn =:= "case") orelse (Hn =:= "match")) of
+                                                        true -> case (is_list(Args) andalso Args =/= []) of
+                                                            true -> xa_ta_rw_expr_eval(al_car(Args), Submap, Sdmap, Tamap, Tlim, al_cons([6, Hd, al_cdr(Args)], Kstk));
+                                                            false -> xa_ta_rw_expr_cont(Expr, Submap, Sdmap, Tamap, Tlim, Kstk)
+                                                        end;
+                                                        false -> case (Hn =:= "recv-match") of
+                                                            true -> xa_ta_rw_expr_clauses(Args, true, Submap, Sdmap, Tamap, Tlim, al_cons([1, [Hd]], Kstk));
+                                                            false -> xa_ta_rw_expr_list(Args, Submap, Sdmap, Tamap, Tlim, al_cons([1, [Hd]], Kstk))
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -3558,7 +3642,7 @@ xa_ta_rw_expr_cont(Val, Submap, Sdmap, Tamap, Tlim, Kstk) ->
                                                     Sdmap,
                                                     Tamap,
                                                     Tlim,
-                                                    al_cons([4, Ndone_3, al_cdr(Todo_2), al_car(Nxt), Isrecv], Rem)
+                                                    al_cons([4, Ndone_3, al_cdr(Todo_2), xa_ta_rw_pat(al_car(Nxt), Submap, Sdmap, Tamap, Tlim), Isrecv], Rem)
                                                 )
                                         end
                                 end;

@@ -339,7 +339,9 @@ func xalAvalOrConds(alts any, sv any, vmap any, smap any, acc any) any {
 
 // Compiles an Alien `match` pattern into Lean `Option Bool` predicates over the scrutinee (`none` means opaque/unmodelled).
 func xalAvalPatConds(pat any, sv any, vmap any, smap any, acc any) any {
-	if (pat == nil) {
+	if alTruthy(xalT18aPatP(pat)) {
+		return xalT18aPatConds(pat, sv, vmap, smap, acc)
+	} else if (pat == nil) {
 		return alCons(alCat("(some (decide (", sv, " = AVal.nil)))"), acc)
 	} else if alEq(pat, true) {
 		return alCons(alCat("(some (decide (", sv, " = aTrue)))"), acc)
@@ -435,7 +437,9 @@ func xalAvalPatVecBinds(pats any, sv any, idx any, vmap any, smap any, bnds any,
 // Extracts Lean `(var . scrutinee-projection)` bindings introduced by a `match` pattern (an `else` left after
 // `xal-mnorm-pat` binds like any variable).
 func xalAvalPatBinds(pat any, sv any, vmap any, smap any, bnds any, bvs any) any {
-	if ((pat == nil) || alEq(pat, true) || numberp(pat) || stringp(pat)) {
+	if alTruthy(xalT18aPatP(pat)) {
+		return xalT18aPatBinds(pat, sv, vmap, smap, bnds, bvs)
+	} else if ((pat == nil) || alEq(pat, true) || numberp(pat) || stringp(pat)) {
 		return alCons(bnds, bvs)
 	} else if symbolp(pat) {
 		if (alEq(pat, alSym("_")) ||
@@ -732,6 +736,8 @@ func xalEmitMatchClauses(clauses any, nf any, intVars any, tenv any, bvars any, 
 		sr := xalSplitMatchClause(cl)
 		if (alAt(sr, 0) == nil) {
 			return xalEmitMatchClauses(alTail(clauses), nf, intVars, tenv, bvars, isAdt)
+		} else if alTruthy(xalT18aClauseP(sr)) {
+			return xalT18aEmitClause(sr, alTail(clauses), nf, intVars, tenv, bvars, isAdt)
 		} else {
 			pat := alAt(sr, 1)
 			hasg := alAt(sr, 2)

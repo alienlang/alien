@@ -2409,7 +2409,7 @@ pub fn xa_rw_need_loop(kind: Val, xs: Val, stk: Val, mode: Val) -> Val {
                 true
             }
         } else if (kind == 3) {
-            if pairp(x) {
+            if (pairp(x) && xa_mpat_rich_p(head(x)).is_none()) {
                 xa_rw_need_loop(0, tail(x), xa_rw_need_push(3, rest, stk), mode)
             } else {
                 true

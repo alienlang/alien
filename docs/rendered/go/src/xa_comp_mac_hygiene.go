@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 153 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1397,7 +1397,9 @@ func xaModRwType(texpr any, tpset any, env any) any {
 // Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 // pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
 func xaModPatEval(pat any, headp any, env any, pvars any, kstk any) any {
-	if ((pat == nil) || alEq(pat, true) || numberp(pat) || stringp(pat)) {
+	if ((headp == nil) && pairp(pat) && alTruthy(xaMpatRichP(pat))) {
+		return xaModPatRich(pat, env, pvars, kstk)
+	} else if ((pat == nil) || alEq(pat, true) || numberp(pat) || stringp(pat)) {
 		return xaModPatCont(pat, pvars, env, kstk)
 	} else if symbolp(pat) {
 		sn := stringDowncase(alStr(pat))
@@ -1434,6 +1436,119 @@ func xaModPatEval(pat any, headp any, env any, pvars any, kstk any) any {
 				return xaModPatList(alTail(pat), env, pvars, alCons([]any{0, []any{nhd}}, kstk))
 			}
 		}
+	}
+}
+
+// Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
+// as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
+func xaModPatRich(pat any, env any, pvars any, kstk any) any {
+	r := xaModPatRichSlots(xaMpatPslotsFull(pat), env, pvars, pvars, nil)
+	return xaModPatCont(xaMpatPfillFull(pat, alHead(r)), alTail(r), env, kstk)
+}
+
+// Rewrites the full slots of a rich pattern; returns `(values . pvars)`.
+func xaModPatRichSlots(slots any, env any, lex any, pvars any, acc any) any {
+	if (slots == nil) {
+		return alCons(reverse(acc), pvars)
+	} else {
+		s := alHead(slots)
+		k := alHead(s)
+		v := nth(1, s)
+		if alEqual(k, "P") {
+			r := xaModPatEval(v, nil, env, pvars, nil)
+			return xaModPatRichSlots(alTail(slots), env, lex, alTail(r), alCons(alHead(r), acc))
+		} else if alEqual(k, "B") {
+			return xaModPatRichSlots(
+				alTail(slots),
+				env,
+				lex,
+				xaAvlPut(stringDowncase(alStr(v)), true, pvars),
+				alCons(v, acc),
+			)
+		} else if alEqual(k, "T") {
+			return xaModPatRichSlots(
+				alTail(slots),
+				env,
+				lex,
+				pvars,
+				alCons(xaModRwType(v, xaNthSafe(11, env), env), acc),
+			)
+		} else {
+			return xaModPatRichSlots(alTail(slots), env, lex, pvars, alCons(xaModRwExpr(v, lex, env), acc))
+		}
+	}
+}
+
+// Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
+// initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
+func xaModRwBform(hd any, hn any, args any, lex any, env any) any {
+	if alTruthy(xaStrIn(hn, "if-match", "when-match")) {
+		if (pairp(args) && pairp(alTail(args))) {
+			pr := xaModPatEval(alHead(args), nil, env, lex, nil)
+			ne := xaModRwExpr(nth(1, args), lex, env)
+			nthen := xaModRwExprs(
+				func() any { if alEqual(hn, "if-match") { return xaListHeadN(alTail(alTail(args)), 1) }; return alTail(alTail(args)) }(),
+				alTail(pr),
+				env,
+			)
+			nelse := func() any { if alEqual(hn, "if-match") { return xaModRwExprs(xaListTailSafe(args, 3), lex, env) }; return nil }()
+			return alCons(hd, alCons(alHead(pr), alCons(ne, xaAppendFast(nthen, nelse))))
+		} else {
+			return alCons(hd, args)
+		}
+	} else if pairp(args) {
+		sr := xaModRwSomeSpec(alHead(args), lex, env)
+		nthen := xaModRwExprs(
+			func() any { if alEqual(hn, "if-some") { return xaListHeadN(alTail(args), 1) }; return alTail(args) }(),
+			alTail(sr),
+			env,
+		)
+		nelse := func() any { if alEqual(hn, "if-some") { return xaModRwExprs(xaListTailSafe(args, 2), lex, env) }; return nil }()
+		return alCons(hd, alCons(alHead(sr), xaAppendFast(nthen, nelse)))
+	} else {
+		return alCons(hd, args)
+	}
+}
+
+// First `n` elements of a list.
+func xaListHeadN(xs any, n any) any {
+	return xaListHeadNAcc(xs, n, nil)
+}
+
+// Worker of `xa-list-head-n`.
+func xaListHeadNAcc(xs any, n any, acc any) any {
+	if ((n <= 0) || (pairp(xs) == nil)) {
+		return reverse(acc)
+	} else {
+		return xaListHeadNAcc(alTail(xs), (n - 1), alCons(alHead(xs), acc))
+	}
+}
+
+// Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`.
+func xaModRwSomeSpec(spec any, lex any, env any) any {
+	if (pairp(spec) && symbolp(alHead(spec)) && (!(alHead(spec) == nil))) {
+		return alCons(alCons(alHead(spec), xaModRwExprs(alTail(spec), lex, env)), xaAvlPut(stringDowncase(alStr(alHead(spec))), true, lex))
+	} else {
+		return xaModRwSomeEnts(spec, lex, env, nil)
+	}
+}
+
+// Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders.
+func xaModRwSomeEnts(bs any, lex any, env any, acc any) any {
+	if (pairp(bs) == nil) {
+		return alCons(reverse(acc), lex)
+	} else {
+		b := alHead(bs)
+		lhs := func() any { if pairp(b) { return alHead(b) }; return nil }()
+		x := func() any { if pairp(lhs) { return alHead(lhs) }; return lhs }()
+		nlhs := func() any { if (pairp(lhs) && pairp(alTail(lhs))) { return []any{alHead(lhs), xaModRwType(nth(1, lhs), xaNthSafe(11, env), env)} }; return lhs }()
+		nb := func() any { if pairp(b) { return alCons(nlhs, xaModRwExprs(alTail(b), lex, env)) }; return b }()
+		return xaModRwSomeEnts(
+			alTail(bs),
+			func() any { if (symbolp(x) && (!(x == nil))) { return xaAvlPut(stringDowncase(alStr(x)), true, lex) }; return lex }(),
+			env,
+			alCons(nb, acc),
+		)
 	}
 }
 
@@ -3048,7 +3163,9 @@ func xaModRwExprEval(expr any, lex any, env any, kstk any) any {
 			return xaModRwExprList(expr, lex, env, kstk)
 		} else {
 			hn := stringDowncase(alStr(hd))
-			if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+			if alTruthy(xaStrIn(hn, "if-some", "when-some", "if-match", "when-match")) {
+				return xaModRwExprCont(xaModRwBform(hd, hn, args, lex, env), lex, env, kstk)
+			} else if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 				return xaModRwExprCont(
 					func() any {
 						if (alEqual(hn, "quote") &&

@@ -629,6 +629,10 @@ function xafEmitListNode(src: unknown, nd: unknown, col: unknown): unknown {
       return xafT15EmitRecord(src, nd, hdS, args, trail, col);
     } else if (al_eq(al_vec_get_or(nd, 6n, null), sym("t15-where-hdr"))) {
       return xafT15EmitWhereHdr(src, nd, col);
+    } else if (al_eq(al_vec_get_or(nd, 6n, null), sym("t18-ty-pat"))) {
+      return xafT18EmitTyPat(src, nd, hdS, args, trail, col);
+    } else if (al_eq(al_vec_get_or(nd, 6n, null), sym("t18-bind-form"))) {
+      return xafT18EmitBindForm(src, nd, hdS, hn, args, trail, col);
     } else {
       return xafEmitListDefault(src, nd, hdS, args, trail, col);
     }

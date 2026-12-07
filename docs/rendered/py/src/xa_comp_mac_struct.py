@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -242,6 +244,8 @@ def xa_mac_has_match_loop(stk):
             args = tail(expr)
             if (symbolp(hd) is None):
                 return xa_mac_has_match_loop(xa_rev_prepend_safe(expr, rem))
+            elif al_truthy(xa_str_in(str(hd), "if-some", "when-some", "if-match", "when-match")):
+                return True
             else:
                 __xar_case_k = hd
                 if al_equal(__xar_case_k, sym("match")) or al_equal(__xar_case_k, sym("bind")) or al_equal(__xar_case_k, sym("recv-match")) or al_equal(__xar_case_k, sym("par-let")) or al_equal(__xar_case_k, sym("future")) or al_equal(__xar_case_k, sym("->>")) or al_equal(__xar_case_k, sym("quasiquote")) or al_equal(__xar_case_k, sym("unquote")) or al_equal(__xar_case_k, sym("unquote-splicing")):
@@ -1433,7 +1437,7 @@ def xa_mac_data_build_vmeta_in(tname, vars, base, idx, acc, racc, stbl, tpset):
             raise RuntimeError(("Data error: invalid variant spec in " + tname))
         else:
             vname = (string_downcase(str(v)) if symbolp(v) else string_downcase(str(head(v))))
-            if (al_equal(vname, "nil") or al_equal(vname, "t") or al_equal(vname, "_")):
+            if al_truthy(xa_str_in(vname, "nil", "t", "_", "record", ":")):
                 raise RuntimeError(("Data error: reserved variant name " + vname))
             else:
                 fspecs = (tail(v) if pairp(v) else None)

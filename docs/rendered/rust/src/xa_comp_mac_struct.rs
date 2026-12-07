@@ -246,6 +246,8 @@ pub fn xa_mac_has_match_loop(stk: Val) -> Val {
             let args = tail(expr);
             if symbolp(hd).is_none() {
                 xa_mac_has_match_loop(xa_rev_prepend_safe(expr, rem))
+            } else if al_truthy(&(xa_str_in(hd.to_string(), "if-some", "when-some", "if-match", "when-match"))) {
+                true
             } else {
                 let __xar_case_k = hd;
                 if __xar_case_k == sym("match") || __xar_case_k == sym("bind") || __xar_case_k == sym("recv-match") || __xar_case_k == sym("par-let") || __xar_case_k == sym("future") || __xar_case_k == sym("->>") || __xar_case_k == sym("quasiquote") || __xar_case_k == sym("unquote") || __xar_case_k == sym("unquote-splicing") {
@@ -1615,7 +1617,7 @@ pub fn xa_mac_data_build_vmeta_in(tname: Val, vars: Val, base: Val, idx: Val, ac
             panic!("{}", concat("Data error: invalid variant spec in ", tname));
         } else {
             let vname = (if symbolp(v) { string_downcase(v.to_string()) } else { string_downcase(head(v).to_string()) });
-            if ((vname == "nil") || (vname == "t") || (vname == "_")) {
+            if al_truthy(&(xa_str_in(vname, "nil", "t", "_", "record", ":"))) {
                 panic!("{}", concat("Data error: reserved variant name ", vname));
             } else {
                 let fspecs = (if pairp(v) { tail(v) } else { None });

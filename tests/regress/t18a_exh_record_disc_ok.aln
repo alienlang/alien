@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: Exhaustiveness through singleton discriminants, with defaults.
+(type GetCmd (record (:op 'get) (:key str)))
+(type PutCmd (record (:op 'put) (:key str) (:val :opt i64)))
+(def run ((c (or GetCmd PutCmd))) -> i64
+  (match c
+    ((record (:op 'get) (:key k)) (len k))
+    ((record (:op 'put) (:key k) (:val :opt v 0)) (+ (len k) v))))
+(def main () (list (run (map ':op 'get ':key "ab")) (run (map ':op 'put ':key "a")) (run (map ':op 'put ':key "a" ':val 5))))

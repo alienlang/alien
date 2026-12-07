@@ -683,18 +683,19 @@ func xaeRecvMatchFirstArmD(pcls any, msg any, menv any, lenv any, genv any, isAd
 		if (res == nil) {
 			return xaeRecvMatchFirstArmD(alTail(pcls), msg, menv, lenv, genv, isAdt, skRev, q, q0ok, d)
 		} else {
-			mg := func() any { if ((xaeGenvHotRedef(genv) == 0) && alTruthy(xaeLenvHasHotBiP(alTail(res), lenv))) { return alPut(genv, 16, 1) }; return genv }()
+			alenv, ng0 := xaeT18FinishArmD(alTail(res), lenv, genv, d)
+			mg := func() any { if ((xaeGenvHotRedef(ng0) == 0) && alTruthy(xaeLenvHasHotBiP(alenv, lenv))) { return alPut(ng0, 16, 1) }; return ng0 }()
 			if (!alTruthy(hasg)) {
-				return alCons(alTail(res), body), mg, skRev, q, nil, q0ok
+				return alCons(alenv, body), mg, skRev, q, nil, q0ok
 			} else {
 				saved := xaeRevAppend(skRev, alCons(menv, q))
 				__xa_recv_stash_put(saved)
-				gv, ng := xaeEvalNtD(guard, alTail(res), mg, d)
+				gv, ng := xaeEvalNtD(guard, alenv, mg, d)
 				post := __xa_recv_stash_take()
 				nq0ok := func() any { if alEq(post, saved) { return q0ok }; return nil }()
 				nsk, nq, stolen := xaeRecvReconcile(post, saved, menv, skRev, q)
 				if alTruthy(gv) {
-					return alCons(alTail(res), body), ng, nsk, nq, stolen, nq0ok
+					return alCons(alenv, body), ng, nsk, nq, stolen, nq0ok
 				} else if alTruthy(stolen) {
 					return nil, ng, nsk, nq, true, nq0ok
 				} else {
@@ -1473,9 +1474,10 @@ func xaeEvalMatchD(args any, lenv any, genv any, d int64) any {
 	} else {
 		scrut, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
 		cls := alTail(args)
-		isAdt := xaeIsAdtMatchP(cls, xaeGenvStructs(ng1))
-		xaeValidateMatchClauses(cls, ng1, isAdt)
-		return xaeEvalMatchClausesD(scrut, cls, lenv, ng1, isAdt, d)
+		smap := xaeGenvStructs(ng1)
+		mode := func() any { if alTruthy(xaeT18TypedMatchP(cls, smap)) { return alSym("typed") }; return xaeIsAdtMatchP(cls, smap) }()
+		xaeValidateMatchClauses(cls, ng1, mode, xaeT18LenvTpset(lenv))
+		return xaeEvalMatchClausesD(scrut, cls, lenv, ng1, mode, d)
 	}
 }
 
@@ -1668,6 +1670,10 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeEvalMatchD(args, lenv, genv, d)
 	case alSym("recv-match"):
 		return xaeEvalRecvMatchD(args, lenv, genv, d)
+	case alSym("if-some"), alSym("when-some"):
+		return xaeT18EvalSomeD(stringDowncase(alStr(hd)), args, lenv, genv, d)
+	case alSym("if-match"), alSym("when-match"):
+		return xaeT18EvalIfmatchD(stringDowncase(alStr(hd)), args, lenv, genv, d)
 	case alSym("module"):
 		return xaeRaise("Module error: module must be at top level")
 	case alSym("import"):
@@ -1928,6 +1934,10 @@ func xaeThreadBadHeadP(hn any) any {
 		alEqual(hn, "case") ||
 		alEqual(hn, "match") ||
 		alEqual(hn, "recv-match") ||
+		alEqual(hn, "if-some") ||
+		alEqual(hn, "when-some") ||
+		alEqual(hn, "if-match") ||
+		alEqual(hn, "when-match") ||
 		alEqual(hn, "let") ||
 		alEqual(hn, "let*") ||
 		alEqual(hn, "par-let") ||

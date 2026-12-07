@@ -1404,6 +1404,10 @@ function xaeMatchPat(pat, val, lenv, genv) {
       }
     } else if (al_eq(hd, sym("or"))) {
       return xaeMatchOrPats(pargs, val, lenv, genv);
+    } else if (al_truthy(xaeT18RecPatP(pat))) {
+      return xaeT18MatchRecord(pat, val, lenv, genv);
+    } else if (al_truthy(xaeT18TyPatP(pat))) {
+      return xaeT18MatchType(pat, val, lenv, genv);
     } else {
       return xaeMatchConstructor(hd, pargs, val, lenv, genv);
     }
@@ -1465,6 +1469,10 @@ function xaePatCheckDups(pat, genv, seen) {
       }
     } else if (al_eq(hd, sym("or"))) {
       return xaePatCheckDupsOr(pargs, genv, seen, seen);
+    } else if (al_truthy(xaeT18RecPatP(pat))) {
+      return xaeT18PatDupsRec(pat, genv, seen);
+    } else if (al_truthy(xaeT18TyPatP(pat))) {
+      return xaePatCheckDups(head(xaeT18ParseTyPat(pat)), genv, seen);
     } else {
       return xaePatCheckDupsList(pargs, genv, seen);
     }
@@ -1493,6 +1501,14 @@ function xaePatOrVars(pat, genv, acc) {
     return acc;
   } else if ((al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
     return acc;
+  } else if (al_truthy(xaeT18RecPatP(pat))) {
+    return xaeT18PatOrVarsRec(pat, genv, acc);
+  } else if (al_truthy(xaeT18TyPatP(pat))) {
+    if (pairp(tail(pat))) {
+      return xaePatOrVars(head(tail(pat)), genv, acc);
+    } else {
+      return acc;
+    }
   } else if (al_eq(head(pat), sym("or"))) {
     if (pairp(tail(pat))) {
       return xaePatOrVars(head(tail(pat)), genv, acc);
@@ -1547,6 +1563,14 @@ function xaePatCheckOrs(pat, genv) {
     return true;
   } else if ((al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
     return true;
+  } else if (al_truthy(xaeT18TyPatP(pat))) {
+    if (pairp(tail(pat))) {
+      return xaePatCheckOrs(head(tail(pat)), genv);
+    } else {
+      return true;
+    }
+  } else if (al_truthy(xaeT18RecPatP(pat))) {
+    return xaePatCheckOrsList(tail(xaeT18RecExtractItems(tail(pat), null, null)), genv);
   } else {
     if (al_eq(head(pat), sym("or"))) {
       if (((tail(pat) === null) || (xaeProperListLenLoop(tail(pat), 0n) < 0n))) {
@@ -1592,8 +1616,8 @@ function xaeSplitMatchClause(cl) {
   }
 }
 
-/** Validates all match arms up front for syntax, duplicate binders, and unreachable arms after ADT wildcards. */
-function xaeValidateMatchClauses(cls, genv, isAdt) {
+/** Validates all match arms up front for syntax, duplicate binders, T18 patterns, and unreachable arms after ADT wildcards. */
+function xaeValidateMatchClauses(cls, genv, isAdt, tpset) {
   if ((cls === null)) {
     return true;
   } else if ((!pairp(cls))) {
@@ -1601,13 +1625,17 @@ function xaeValidateMatchClauses(cls, genv, isAdt) {
   } else {
     const sc = xaeSplitMatchClause(head(cls));
     const pat = al_at(sc, 0n);
-    const npat = xaeNormTopPat(pat, isAdt);
+    const npat = xaeNormTopPat(pat, al_eq(isAdt, true));
     xaePatCheckDups(npat, genv, new Map());
     xaePatCheckOrs(npat, genv);
-    if ((al_truthy(isAdt) && (!(al_truthy(al_at(sc, 1n)))) && al_eq(npat, sym("_")) && pairp(tail(cls)))) {
+    xaeT18ValidatePatRt(npat, xaeGenvStructs(genv), tpset, null);
+    if ((al_eq(isAdt, true) &&
+      (!(al_truthy(al_at(sc, 1n)))) &&
+      al_eq(npat, sym("_")) &&
+      pairp(tail(cls)))) {
       return xaeRaise("Match error: unreachable arm after wildcard");
     } else {
-      return xaeValidateMatchClauses(tail(cls), genv, isAdt);
+      return xaeValidateMatchClauses(tail(cls), genv, isAdt, tpset);
     }
   }
 }
@@ -1629,28 +1657,29 @@ function xaeEvalMatchClausesD(scrut, cls, lenv, genv, isAdt, d) {
     const hasg = al_at(sc, 1n);
     const guard = al_at(sc, 2n);
     const body = al_at(sc, 3n);
-    const res = xaeMatchPat(xaeNormTopPat(pat, isAdt), scrut, lenv, genv);
+    const res = xaeMatchPat(xaeNormTopPat(pat, al_eq(isAdt, true)), scrut, lenv, genv);
     if ((res === null)) {
       return xaeEvalMatchClausesD(scrut, tail(cls), lenv, genv, isAdt, d);
     } else {
+      const [alenv, ng0] = xaeT18FinishArmD(tail(res), lenv, genv, d);
       const mg = (
-        ((xaeGenvHotRedef(genv) === 0n) && al_truthy(xaeLenvHasHotBiP(tail(res), lenv)))
-          ? mapPut(genv, 16n, 1n)
-          : genv
+        ((xaeGenvHotRedef(ng0) === 0n) && al_truthy(xaeLenvHasHotBiP(alenv, lenv)))
+          ? mapPut(ng0, 16n, 1n)
+          : ng0
       );
       if ((!al_truthy(hasg))) {
         if ((body === null)) {
           return [null, mg];
         } else {
-          return xaeEvalSeqD(body, tail(res), mg, d);
+          return xaeEvalSeqD(body, alenv, mg, d);
         }
       } else {
-        const [gv, ng] = xaeEvalNtD(guard, tail(res), mg, d);
+        const [gv, ng] = xaeEvalNtD(guard, alenv, mg, d);
         if (al_truthy(gv)) {
           if ((body === null)) {
             return [null, ng];
           } else {
-            return xaeEvalSeqD(body, tail(res), ng, d);
+            return xaeEvalSeqD(body, alenv, ng, d);
           }
         } else {
           return xaeEvalMatchClausesD(scrut, tail(cls), lenv, ng, isAdt, d);

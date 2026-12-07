@@ -1857,6 +1857,13 @@ func xaeModRwExpr(expr any, lex any, env any) any {
 				return alCons(hd, alCons(xaeModRwExpr(alHead(args), lex, env), xaeModRwMatchCls(alTail(args), nil, lex, env, nil)))
 			} else if (alEqual(hn, "recv-match") && alTruthy(xaeModAllProperPairsP(args))) {
 				return alCons(hd, xaeModRwMatchCls(args, true, lex, env, nil))
+			} else if ((alEqual(hn, "if-some") || alEqual(hn, "when-some")) && pairp(args) && pairp(alTail(args))) {
+				return xaeT18ModRwSome(hd, hn, args, lex, env)
+			} else if ((alEqual(hn, "if-match") || alEqual(hn, "when-match")) &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				pairp(alTail(alTail(args)))) {
+				return xaeT18ModRwIfmatch(hd, hn, args, lex, env)
 			} else if (alEqual(hn, "if") ||
 				alEqual(hn, "and") ||
 				alEqual(hn, "or") ||
@@ -1876,7 +1883,11 @@ func xaeModRwExpr(expr any, lex any, env any) any {
 				alEqual(hn, "case") ||
 				alEqual(hn, "cond") ||
 				alEqual(hn, "match") ||
-				alEqual(hn, "recv-match")) {
+				alEqual(hn, "recv-match") ||
+				alEqual(hn, "if-some") ||
+				alEqual(hn, "when-some") ||
+				alEqual(hn, "if-match") ||
+				alEqual(hn, "when-match")) {
 				return alCons(hd, xaeModRwExprs(args, lex, env))
 			} else if (alEqual(hn, "setq") || alEqual(hn, "defvar") || alEqual(hn, "while")) {
 				return xaeRaise(alCat("Pure error: Alien is strictly pure; ", hn, " is not supported"))

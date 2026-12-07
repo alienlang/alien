@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 160 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2412,10 +2412,24 @@ export function xaMacSubstSymCont(val: unknown, target: unknown, rep: unknown, k
 }
 
 /**
- * Main `match` macro expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
+ * Main `match` macro expander: typed matches and arms with record or type patterns go to `xa-mpat-expand-match`;
+ * every other match expands exactly as before through `xa-mac-expand-match-base`.
+ */
+export function xaMacExpandMatch(scrut: unknown, clauses: unknown, stbl: unknown, gid: unknown): unknown {
+  const scls = xaMacSplitAllClauses(clauses, null);
+  const kind = xaMpatMatchKind(scls, stbl);
+  if ((kind === null)) {
+    return xaMacExpandMatchBase(scrut, xaMpatDesynClauses(clauses, null), stbl, gid);
+  } else {
+    return xaMpatExpandMatch(scrut, scls, stbl, gid, kind);
+  }
+}
+
+/**
+ * Untyped `match` expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
  * or `if` chain.
  */
-export function xaMacExpandMatch(scrut: unknown, clauses: unknown, stbl0: unknown, gid0: unknown): unknown {
+export function xaMacExpandMatchBase(scrut: unknown, clauses: unknown, stbl0: unknown, gid0: unknown): unknown {
   const scls0 = xaMacSplitAllClauses(clauses, null);
   const adt = xaMacAdtDetect(clauses, stbl0);
   const allowAdt = ((!(adt === null)) ? true : xaMacHasAnyAdtP(clauses, stbl0));
@@ -3268,7 +3282,11 @@ export function xaMacThreadBadHeadP(hn: unknown): unknown {
     "quasiquote",
     "unquote",
     "unquote-splicing",
-    "defmacro"
+    "defmacro",
+    "if-some",
+    "when-some",
+    "if-match",
+    "when-match"
   );
 }
 

@@ -395,6 +395,9 @@ func xaMacRwEval(expr any, kstk any, stbl any, gid any) any {
 				return xaMacRwEval(alHead(args), alCons([]any{5, hd, alTail(args)}, kstk), stbl, gid)
 			} else if alEqual(hn, "match") {
 				return xaMacRwEval(alHead(args), alCons([]any{6, alTail(args)}, kstk), stbl, gid)
+			} else if alTruthy(xaStrIn(hn, "if-some", "when-some", "if-match", "when-match")) {
+				bf := xaMpatBindingForm(hn, args, gid)
+				return xaMacRwEval(alHead(bf), kstk, stbl, alTail(bf))
 			} else if alEqual(hn, "recv-match") {
 				parsed := xaMacParseRecvRaw(args, nil, nil, nil)
 				return xaMacRwClauses(xaMacRecvToClauses(parsed), alCons([]any{9}, kstk), stbl, gid)

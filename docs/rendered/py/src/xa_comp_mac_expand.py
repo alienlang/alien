@@ -6,6 +6,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -274,6 +276,9 @@ def xa_mac_rw_eval(expr, kstk, stbl, gid):
                 return xa_mac_rw_eval(head(args), cons([5, hd, tail(args)], kstk), stbl, gid)
             elif al_equal(hn, "match"):
                 return xa_mac_rw_eval(head(args), cons([6, tail(args)], kstk), stbl, gid)
+            elif al_truthy(xa_str_in(hn, "if-some", "when-some", "if-match", "when-match")):
+                bf = xa_mpat_binding_form(hn, args, gid)
+                return xa_mac_rw_eval(head(bf), kstk, stbl, tail(bf))
             elif al_equal(hn, "recv-match"):
                 parsed = xa_mac_parse_recv_raw(args, None, None, None)
                 return xa_mac_rw_clauses(xa_mac_recv_to_clauses(parsed), cons([9], kstk), stbl, gid)

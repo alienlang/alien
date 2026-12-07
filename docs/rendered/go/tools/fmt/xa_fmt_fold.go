@@ -786,6 +786,10 @@ func xafBindPatVars(patNd any, bound any) any {
 			hn := xafSymLow(xafItemNode(alHead(items)))
 			if alEqual(hn, "quote") {
 				return bound
+			} else if (alEqual(hn, ":") && pairp(alTail(items))) {
+				return xafBindPatVars(xafItemNode(alHead(alTail(items))), bound)
+			} else if alEqual(hn, "record") {
+				return xafT18BindRecPatVars(alTail(items), bound)
 			} else {
 				return xafBindPatVarsItems(alTail(items), bound)
 			}
@@ -3923,12 +3927,15 @@ func xafBindPatSpecialsLoop(patNd any, bound map[any]any, names XafStrlist) map[
 	}
 }
 
-// Keep formatter-introduced special forms from capturing pattern variables.
+// Keep formatter-introduced special forms from capturing pattern variables (including record puns).
 func xafBindPatSpecials(patNd any, bound any) any {
-	return xafBindPatSpecialsLoop(patNd, bound, []any{"t", "cond", "and", "or", "->>", "let*"})
+	return xafT18BindPatPunSpecials(
+		patNd,
+		xafBindPatSpecialsLoop(patNd, bound, []any{"t", "cond", "and", "or", "->>", "let*"}),
+	)
 }
 
-// Transform `match`/`recv-match` clause guards and bodies with pattern variables added to the bound map.
+// Transform `match`/`recv-match` clause patterns (record/type/defaults), guards, and bodies with pattern variables bound.
 func xafXformMatchCls(cls any, bound any, flags any, acc any, anyChg any) (any, any) {
 	if (cls == nil) {
 		return anyChg, reverse(acc)
@@ -3936,22 +3943,25 @@ func xafXformMatchCls(cls any, bound any, flags any, acc any, anyChg any) (any, 
 		ci := alHead(cls)
 		cnd := xafItemNode(ci)
 		if (alEq(alAt(cnd, 0), alSym("list")) && pairp(alAt(cnd, 1)) && pairp(alTail(alAt(cnd, 1)))) {
-			patNd := xafItemNode(alHead(alAt(cnd, 1)))
+			patIt := alHead(alAt(cnd, 1))
+			patNd := xafItemNode(patIt)
 			b1 := xafBindPatSpecials(patNd, bound)
 			b2 := func() any { if alTruthy(alAt(flags, 4)) { return xafBindPatVars(patNd, b1) }; return b1 }()
 			rest := alTail(alAt(cnd, 1))
+			pchg, patNd2 := xafT18XformPat(patNd, bound, flags)
+			patIt2 := func() any { if alTruthy(pchg) { return xafItemWithNode(patIt, patNd2) }; return patIt }()
 			if (alEqual(xafSymLow(xafItemNode(alHead(rest))), ":when") &&
 				pairp(alTail(rest)) &&
 				pairp(alTail(alTail(rest)))) {
 				chg1, g2 := xafXformNode(xafItemNode(alHead(alTail(rest))), b2, flags)
 				chg2, bd2 := xafXformItems(alTail(alTail(rest)), b2, flags)
-				chg := alOr(chg1, func() any { return chg2 })
+				chg := alOr(pchg, func() any { return alOr(chg1, func() any { return chg2 }) })
 				ci2 := func() any {
 					if alTruthy(chg) {
 						return xafItemWithNode(
 							ci,
 							xafMkListNode(
-								alCons(alHead(alAt(cnd, 1)), alCons(alHead(rest), alCons(xafItemWithNode(alHead(alTail(rest)), g2), bd2))),
+								alCons(patIt2, alCons(alHead(rest), alCons(xafItemWithNode(alHead(alTail(rest)), g2), bd2))),
 								alAt(cnd, 2),
 							),
 						)
@@ -3967,8 +3977,9 @@ func xafXformMatchCls(cls any, bound any, flags any, acc any, anyChg any) (any, 
 					alOr(anyChg, func() any { return chg }),
 				)
 			} else {
-				chg, bd2 := xafXformItems(rest, b2, flags)
-				ci2 := func() any { if alTruthy(chg) { return xafItemWithNode(ci, xafMkListNode(alCons(alHead(alAt(cnd, 1)), bd2), alAt(cnd, 2))) }; return ci }()
+				chg0, bd2 := xafXformItems(rest, b2, flags)
+				chg := alOr(pchg, func() any { return chg0 })
+				ci2 := func() any { if alTruthy(chg) { return xafItemWithNode(ci, xafMkListNode(alCons(patIt2, bd2), alAt(cnd, 2))) }; return ci }()
 				return xafXformMatchCls(
 					alTail(cls),
 					bound,
@@ -4574,8 +4585,16 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 					case 105:
 						if alEqual(hn, "if") {
 							return xafXformIfForm(nd, bound, flags)
+						} else if (alEqual(hn, "if-some") || alEqual(hn, "if-match")) {
+							return xafT18XformForm(nd, hn, items, bound, flags)
 						} else if (alEqual(hn, "impl") && (alGet(bound, hn) == nil) && (xafListLen(items) >= 2)) {
 							return xafXformTraitImplForm(nd, hn, items, bound, flags)
+						} else {
+							return xafXformCallDefault(nd, items, bound, flags)
+						}
+					case 119:
+						if (alEqual(hn, "when-some") || alEqual(hn, "when-match")) {
+							return xafT18XformForm(nd, hn, items, bound, flags)
 						} else {
 							return xafXformCallDefault(nd, items, bound, flags)
 						}

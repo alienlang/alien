@@ -3506,13 +3506,8 @@ def xan_t9c_rmap_sops(keys, sops, rmap):
 def xan_prepare_forms(raw_forms0):
     struct_forms = xan_norm_struct_forms(raw_forms0, None)
     return xan_let_ok(
-        (nforms(
-            (
-                xan_mnorm_eval(struct_forms, None)
-                if al_truthy(xan_mnorm_needed_p(struct_forms, None))
-                else cons(True, struct_forms)
-            )
-        ))(
+        t18f(xan_t18a_desugar(struct_forms))(
+            nforms((xan_mnorm_eval(t18f, None) if al_truthy(xan_mnorm_needed_p(t18f, None)) else cons(True, t18f))),
             flat(xan_flatten_modules(nforms)),
             threaded(xan_expand_thread_forms(flat)),
             t15f(xan_t15_desugar(threaded)),

@@ -5018,7 +5018,7 @@ xa_air_rt_w1d_poly_part_18() ->
                 'let*',
                 [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
                 ['if', ['==', w, 7], [ret, [data, "rt_d_nil"]]],
-                ['if', ['==', w, ['val->i64', [true]]], [ret, [data, "rt_d_t"]]],
+                ['if', ['==', w, ['val->i64', ['$alien:sym:true']]], [ret, [data, "rt_d_t"]]],
                 ['if', ['==', tg, 0], [tailcall, "rt_b_number_to_string", x]],
                 ['if', ['==', tg, 6], [tailcall, "rt_b_number_to_string", x]],
                 ['if', ['==', tg, 2], [tailcall, "rt_w1d_quote_bytes", x, 0]],

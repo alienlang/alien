@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 160 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1134,6 +1134,19 @@ export function xaTypEvalLet(isstar: unknown, args: unknown, env: unknown, kstk:
 }
 
 /**
+ * Legacy-pass view of a Wave-T18 pattern marker: a typed match chain (`__xa_mexh`) and a field default
+ * (`__xa_mdflt`) are typed as their wrapped code; every binder, probe and narrowing marker is unknown (0), since
+ * only the generic checker models narrowed pattern types.
+ */
+export function xaTypEvalMtyMarker(args: unknown, env: unknown, kstk: unknown, state: unknown): unknown {
+  if (al_truthy(xaMtyLegacyInnerP(args))) {
+    return xaTypEval(nth(1n, args), env, kstk, state);
+  } else {
+    return xaTypCont(0n, kstk, state);
+  }
+}
+
+/**
  * Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
  * whose type the binder takes when `v` is statically the variant's monomorphic ADT and `acc` is unshadowed, else nil.
  */
@@ -1210,7 +1223,9 @@ export function xaTypEval(expr: unknown, env: unknown, kstk: unknown, state: unk
           return xaTypEval(xaTypLastExpr(args), env, kstk, state);
         }
       } else if (al_equal(hn, "__xa_uniq")) {
-        if (al_truthy(xaTypMfldHint(args, env, state))) {
+        if (al_truthy(xaMtyMarkerSpec(args))) {
+          return xaTypEvalMtyMarker(args, env, kstk, state);
+        } else if (al_truthy(xaTypMfldHint(args, env, state))) {
           return xaTypCont(xaTypMfldHint(args, env, state), kstk, state);
         } else if (al_truthy(xaTypMfldCall(args, env))) {
           return xaTypEval(xaTypMfldCall(args, env), env, kstk, state);
@@ -2487,7 +2502,13 @@ export function xaTypChkLoop(stk: unknown, state: unknown): unknown {
               } else if (al_equal(hn, "__xa_contract_fail")) {
                 return xaTypChkLoop(xaTypChkPushAll0(args, env, rem), state);
               } else if (al_equal(hn, "__xa_uniq")) {
-                if ((!(xaGtypMfldSpec(args) === null))) {
+                if (al_truthy(xaMtyMarkerSpec(args))) {
+                  if (al_truthy(xaMtyLegacyInnerP(args))) {
+                    return xaTypChkLoop(cons([nth(1n, args), env, exp], rem), state);
+                  } else {
+                    return xaTypChkLoop(rem, state);
+                  }
+                } else if ((!(xaGtypMfldSpec(args) === null))) {
                   if (al_truthy(xaTypChkRet(expr, env, exp, state))) {
                     return xaTypChkLoop(rem, state);
                   } else {

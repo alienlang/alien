@@ -141,7 +141,7 @@ xa_air_rt_w1d_slice_part_01() ->
                 [
                     'let',
                     [[hdr, i64, [load, i64, ['i64->ptr', ['-', w, 5]], 0]]],
-                    [ret, ['if', ['==', ['and', hdr, 248], 200], [true], [nil]]]
+                    [ret, ['if', ['==', ['and', hdr, 248], 200], ['$alien:sym:true'], [nil]]]
                 ]
             ]
         ],
@@ -369,8 +369,8 @@ xa_air_rt_w1d_slice_part_02() ->
                 ],
                 ['if', ['!=', la, lb], [ret, [nil]]],
                 ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, la, 6]]]],
-                ['if', ['==', ba, bb], [ret, [true]]],
-                [ret, ['if', ['!=', [call, "rt_w1d_eq_bytes_raw", ba, la, bb, lb], 0], [true], [nil]]]
+                ['if', ['==', ba, bb], [ret, ['$alien:sym:true']]],
+                [ret, ['if', ['!=', [call, "rt_w1d_eq_bytes_raw", ba, la, bb, lb], 0], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -547,7 +547,7 @@ xa_air_rt_w1d_slice_part_03() ->
                             [
                                 'let',
                                 [[pa, i64, ['+', ba, si]]],
-                                ['if', ['==', pa, bb], [ret, [true]]],
+                                ['if', ['==', pa, bb], [ret, ['$alien:sym:true']]],
                                 [
                                     'if',
                                     ['<', rlen, 16],
@@ -566,7 +566,7 @@ xa_air_rt_w1d_slice_part_03() ->
                                                         ['==', [load, i64, a, 0], [load, i64, b, 0]],
                                                         ['==', [load, i64, a, ['-', rlen, 8]], [load, i64, b, ['-', rlen, 8]]]
                                                     ],
-                                                    [true],
+                                                    ['$alien:sym:true'],
                                                     [nil]
                                                 ]
                                             ]
@@ -583,7 +583,7 @@ xa_air_rt_w1d_slice_part_03() ->
                                                         ['==', [zext, i64, [load, i32, a, 0]], [zext, i64, [load, i32, b, 0]]],
                                                         ['==', [zext, i64, [load, i32, a, ['-', rlen, 4]]], [zext, i64, [load, i32, b, ['-', rlen, 4]]]]
                                                     ],
-                                                    [true],
+                                                    ['$alien:sym:true'],
                                                     [nil]
                                                 ]
                                             ]
@@ -600,7 +600,7 @@ xa_air_rt_w1d_slice_part_03() ->
                                                         ['==', [zext, i64, [load, i16, a, 0]], [zext, i64, [load, i16, b, 0]]],
                                                         ['==', [zext, i64, [load, i16, a, ['-', rlen, 2]]], [zext, i64, [load, i16, b, ['-', rlen, 2]]]]
                                                     ],
-                                                    [true],
+                                                    ['$alien:sym:true'],
                                                     [nil]
                                                 ]
                                             ]
@@ -608,12 +608,23 @@ xa_air_rt_w1d_slice_part_03() ->
                                         [
                                             'if',
                                             ['==', rlen, 1],
-                                            [ret, ['if', ['==', [zext, i64, [load, i8, a, 0]], [zext, i64, [load, i8, b, 0]]], [true], [nil]]]
+                                            [
+                                                ret,
+                                                [
+                                                    'if',
+                                                    ['==', [zext, i64, [load, i8, a, 0]], [zext, i64, [load, i8, b, 0]]],
+                                                    ['$alien:sym:true'],
+                                                    [nil]
+                                                ]
+                                            ]
                                         ],
-                                        [ret, [true]]
+                                        [ret, ['$alien:sym:true']]
                                     ]
                                 ],
-                                [ret, ['if', ['!=', [call, "rt_w1d_eq_bytes_raw", pa, rlen, bb, lb], 0], [true], [nil]]]
+                                [
+                                    ret,
+                                    ['if', ['!=', [call, "rt_w1d_eq_bytes_raw", pa, rlen, bb, lb], 0], ['$alien:sym:true'], [nil]]
+                                ]
                             ]
                         ]
                     ]
@@ -828,7 +839,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                                 ['==', [load, i64, a, 0], [load, i64, b, 0]],
                                                 ['==', [load, i64, a, ['-', n, 8]], [load, i64, b, ['-', n, 8]]]
                                             ],
-                                            [true],
+                                            ['$alien:sym:true'],
                                             [nil]
                                         ]
                                     ]
@@ -845,7 +856,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                                 ['==', [zext, i64, [load, i32, a, 0]], [zext, i64, [load, i32, b, 0]]],
                                                 ['==', [zext, i64, [load, i32, a, ['-', n, 4]]], [zext, i64, [load, i32, b, ['-', n, 4]]]]
                                             ],
-                                            [true],
+                                            ['$alien:sym:true'],
                                             [nil]
                                         ]
                                     ]
@@ -862,7 +873,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                                 ['==', [zext, i64, [load, i16, a, 0]], [zext, i64, [load, i16, b, 0]]],
                                                 ['==', [zext, i64, [load, i16, a, ['-', n, 2]]], [zext, i64, [load, i16, b, ['-', n, 2]]]]
                                             ],
-                                            [true],
+                                            ['$alien:sym:true'],
                                             [nil]
                                         ]
                                     ]
@@ -870,9 +881,17 @@ xa_air_rt_w1d_slice_part_04() ->
                                 [
                                     'if',
                                     ['==', n, 1],
-                                    [ret, ['if', ['==', [zext, i64, [load, i8, a, 0]], [zext, i64, [load, i8, b, 0]]], [true], [nil]]]
+                                    [
+                                        ret,
+                                        [
+                                            'if',
+                                            ['==', [zext, i64, [load, i8, a, 0]], [zext, i64, [load, i8, b, 0]]],
+                                            ['$alien:sym:true'],
+                                            [nil]
+                                        ]
+                                    ]
                                 ],
-                                [ret, [true]]
+                                [ret, ['$alien:sym:true']]
                             ]
                         ],
                         [
@@ -903,7 +922,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                         ['set!', b, ['ptr+', b, 16]],
                                         ['set!', k, ['-', k, 1]]
                                     ],
-                                    [ret, [true]]
+                                    [ret, ['$alien:sym:true']]
                                 ]
                             ],
                             [
@@ -932,7 +951,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                         ['set!', b, ['ptr+', b, 16]],
                                         ['set!', k, ['-', k, 1]]
                                     ],
-                                    [ret, [true]]
+                                    [ret, ['$alien:sym:true']]
                                 ]
                             ]
                         ],
@@ -953,7 +972,7 @@ xa_air_rt_w1d_slice_part_04() ->
                 [
                     'x86-64',
                     ['if', ['!=', n, lb], [ret, [nil]]],
-                    ['if', ['==', pa, pb], [ret, [true]]],
+                    ['if', ['==', pa, pb], [ret, ['$alien:sym:true']]],
                     [
                         'if',
                         ['>=', n, 16],
@@ -981,7 +1000,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                 ['set!', b, ['ptr+', b, 16]],
                                 ['set!', k, ['-', k, 1]]
                             ],
-                            [ret, [true]]
+                            [ret, ['$alien:sym:true']]
                         ]
                     ],
                     [
@@ -999,7 +1018,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                         ['==', [load, i64, a, 0], [load, i64, b, 0]],
                                         ['==', [load, i64, a, ['-', n, 8]], [load, i64, b, ['-', n, 8]]]
                                     ],
-                                    [true],
+                                    ['$alien:sym:true'],
                                     [nil]
                                 ]
                             ]
@@ -1016,7 +1035,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                         ['==', [zext, i64, [load, i32, a, 0]], [zext, i64, [load, i32, b, 0]]],
                                         ['==', [zext, i64, [load, i32, a, ['-', n, 4]]], [zext, i64, [load, i32, b, ['-', n, 4]]]]
                                     ],
-                                    [true],
+                                    ['$alien:sym:true'],
                                     [nil]
                                 ]
                             ]
@@ -1033,7 +1052,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                         ['==', [zext, i64, [load, i16, a, 0]], [zext, i64, [load, i16, b, 0]]],
                                         ['==', [zext, i64, [load, i16, a, ['-', n, 2]]], [zext, i64, [load, i16, b, ['-', n, 2]]]]
                                     ],
-                                    [true],
+                                    ['$alien:sym:true'],
                                     [nil]
                                 ]
                             ]
@@ -1041,15 +1060,23 @@ xa_air_rt_w1d_slice_part_04() ->
                         [
                             'if',
                             ['==', n, 1],
-                            [ret, ['if', ['==', [zext, i64, [load, i8, a, 0]], [zext, i64, [load, i8, b, 0]]], [true], [nil]]]
+                            [
+                                ret,
+                                [
+                                    'if',
+                                    ['==', [zext, i64, [load, i8, a, 0]], [zext, i64, [load, i8, b, 0]]],
+                                    ['$alien:sym:true'],
+                                    [nil]
+                                ]
+                            ]
                         ],
-                        [ret, [true]]
+                        [ret, ['$alien:sym:true']]
                     ]
                 ],
                 [
                     aarch64,
                     ['if', ['!=', n, lb], [ret, [nil]]],
-                    ['if', ['==', pa, pb], [ret, [true]]],
+                    ['if', ['==', pa, pb], [ret, ['$alien:sym:true']]],
                     [
                         'if',
                         ['>=', n, 16],
@@ -1077,7 +1104,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                 ['set!', b, ['ptr+', b, 16]],
                                 ['set!', k, ['-', k, 1]]
                             ],
-                            [ret, [true]]
+                            [ret, ['$alien:sym:true']]
                         ]
                     ],
                     [
@@ -1095,7 +1122,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                         ['==', [load, i64, a, 0], [load, i64, b, 0]],
                                         ['==', [load, i64, a, ['-', n, 8]], [load, i64, b, ['-', n, 8]]]
                                     ],
-                                    [true],
+                                    ['$alien:sym:true'],
                                     [nil]
                                 ]
                             ]
@@ -1112,7 +1139,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                         ['==', [zext, i64, [load, i32, a, 0]], [zext, i64, [load, i32, b, 0]]],
                                         ['==', [zext, i64, [load, i32, a, ['-', n, 4]]], [zext, i64, [load, i32, b, ['-', n, 4]]]]
                                     ],
-                                    [true],
+                                    ['$alien:sym:true'],
                                     [nil]
                                 ]
                             ]
@@ -1129,7 +1156,7 @@ xa_air_rt_w1d_slice_part_04() ->
                                         ['==', [zext, i64, [load, i16, a, 0]], [zext, i64, [load, i16, b, 0]]],
                                         ['==', [zext, i64, [load, i16, a, ['-', n, 2]]], [zext, i64, [load, i16, b, ['-', n, 2]]]]
                                     ],
-                                    [true],
+                                    ['$alien:sym:true'],
                                     [nil]
                                 ]
                             ]
@@ -1137,12 +1164,23 @@ xa_air_rt_w1d_slice_part_04() ->
                         [
                             'if',
                             ['==', n, 1],
-                            [ret, ['if', ['==', [zext, i64, [load, i8, a, 0]], [zext, i64, [load, i8, b, 0]]], [true], [nil]]]
+                            [
+                                ret,
+                                [
+                                    'if',
+                                    ['==', [zext, i64, [load, i8, a, 0]], [zext, i64, [load, i8, b, 0]]],
+                                    ['$alien:sym:true'],
+                                    [nil]
+                                ]
+                            ]
                         ],
-                        [ret, [true]]
+                        [ret, ['$alien:sym:true']]
                     ]
                 ],
-                [portable, [ret, ['if', ['!=', [call, "rt_w1d_eq_bytes_raw", pa, n, pb, lb], 0], [true], [nil]]]]
+                [
+                    portable,
+                    [ret, ['if', ['!=', [call, "rt_w1d_eq_bytes_raw", pa, n, pb, lb], 0], ['$alien:sym:true'], [nil]]]
+                ]
             ]
         ]
     ].
@@ -1202,7 +1240,7 @@ xa_air_rt_w1d_slice_part_05() ->
                                 ],
                                 0
                             ],
-                            [true],
+                            ['$alien:sym:true'],
                             [nil]
                         ]
                     ]

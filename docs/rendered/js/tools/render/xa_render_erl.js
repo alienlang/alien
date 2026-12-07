@@ -450,7 +450,7 @@ function xarErlCapAtom(s, maxLen) {
  * capping BEAM UTF-8 atom length safely below BEAM's 255-byte limit.
  */
 function xarErlAtomLit(raw, kw) {
-  const r = xarErlCapAtom(raw, 240n);
+  const r = xarErlCapAtom(xarT18ErlSymbolSpelling(raw), 240n);
   if (al_truthy(xarErlBareAtomP(r, kw))) {
     return r;
   } else {
@@ -1888,7 +1888,9 @@ function xarErlCond(expr, env, stbl) {
   const local = al_bool((!((xarErlEnvRmap(env).get(hn) ?? null) === null)));
   const args = (pairp(expr) ? tail(expr) : null);
   const n = xarProperListLen(args);
-  if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
+  if (al_truthy(xarT18PredicateP(expr))) {
+    return xarErlExpr(expr, env, stbl, null, 0n);
+  } else if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
     const [s, u1] = xarErlCond(head(args), env, stbl);
     return [("(not " + s + ")"), u1];
   } else if (((!al_truthy(local)) && al_truthy(xarStrEq2(hn, "and", "or")) && (n >= 2n))) {
@@ -2732,7 +2734,9 @@ function xarErlRenderSpawn(args, env, stbl) {
 function xarErlExpr(expr, env, stbl, inSeq, lvl) {
   const kw = xarErlEnvKw(env);
   const u = xarErlEnvUsed(env);
-  if ((expr === null)) {
+  if (al_truthy(xarT18MarkerP(expr))) {
+    return [xarT18Expr(expr, env, stbl, "erl"), u];
+  } else if ((expr === null)) {
     return ["nil", u];
   } else if ((al_eq(expr, true) && ((xarErlEnvRmap(env).get("t") ?? null) === null))) {
     return ["true", u];

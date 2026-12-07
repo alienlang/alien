@@ -3027,6 +3027,8 @@ pub fn xan_pat_collect_vars(pat: Val, vmap: Val, smap: Val, seen: Val, ctx: Val)
         let hd = head(pat);
         if (al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")) || al_eq(hd, sym("__xan_float"))) {
             cons(true, seen)
+        } else if al_truthy(&(xan_t18a_pat_head_p(hd))) {
+            xan_pat_collect_vars_list(tail(pat), vmap, smap, seen, ctx)
         } else if al_eq(hd, sym("or")) {
             if tail(pat).is_none() {
                 xan_err_cat("Match error: empty (or) pattern in ", ctx)
@@ -3158,6 +3160,8 @@ pub fn xan_pat_check_or_alts(alts: Val, vmap: Val, smap: Val, outer_seen: Val, c
 pub fn xan_pat_irrefutable_p(pat: Val, vmap: Val) -> Val {
     if al_eq(pat, sym("_")) {
         true
+    } else if al_eq(pat, sym("__xt18a_end")) {
+        None
     } else if al_truthy(&(xan_name_sym_p(pat))) {
         (!(vmap.contains_key(pat) && (al_at(vmap.get(pat), 2)).is_none()))
     } else {
@@ -3315,7 +3319,7 @@ pub fn xan_expand_match_clauses(cls: Val, acc: Val) -> Val {
         if (al_at(sr, 0)).is_none() {
             cons(None, "Match error: malformed match clause")
         } else {
-            xan_expand_match_clauses(tail(cls), xan_expand_or_items(al_at(sr, 1), al_at(sr, 2), None, acc))
+            xan_expand_match_clauses(tail(cls), xan_expand_or_items(al_at(sr, 1), xan_t18a_real_guard_p(al_at(sr, 2), al_at(sr, 3)), None, acc))
         }
     }
 }
@@ -4056,6 +4060,8 @@ pub fn xan_audit_expr(expr: Val, bnd: Val, ctx: Val, allowed: Val, effects: Val,
             cons(None, concat("Purity violation in ", ctx, ": non-symbol call head"))
         } else if (al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")) || al_eq(hd, sym("__xan_float"))) {
             cons(true, None)
+        } else if al_truthy(&(xan_t18a_expr_head_p(hd))) {
+            xan_audit_expr_list(tail(expr), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx)
         } else if al_truthy(&(xan_impure_op_p(hd))) {
             cons(
                 None,
@@ -4144,7 +4150,13 @@ pub fn xan_audit_expr(expr: Val, bnd: Val, ctx: Val, allowed: Val, effects: Val,
                     {
                         let has_adt = xan_items_has_adt_p(items, vmap);
                         xan_let_ok(
-                            (exr(xan_check_match_exhaust(items, has_adt, None, None, None, None, None, None, None, HashMap::new(), true, dmap, vmap, ctx)))(),
+                            (exr(
+                                if al_truthy(&(xan_t18a_typed_cls_p(tail(tail(expr))))) {
+                                    cons(true, None)
+                                } else {
+                                    xan_check_match_exhaust(items, has_adt, None, None, None, None, None, None, None, HashMap::new(), true, dmap, vmap, ctx)
+                                }
+                            ))(),
                             xan_audit_match_clauses(tail(tail(expr)), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx)
                         )
                     }

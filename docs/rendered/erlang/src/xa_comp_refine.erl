@@ -3060,7 +3060,10 @@ xa_ref_desugar_if(Forms, Ifm) ->
         false ->
             Bt = xa_ref_build_tabs(Forms, Ft),
             Top = xa_ref_rw_top(Forms, al_nth(0, Bt), al_nth(1, Bt), nil),
-            xa_ref_ctr_add_helpers(xa_ref_rw_lams(Top, al_nth(0, Bt), al_nth(1, Bt), nil))
+            xa_mpat_ref_mark(
+                xa_ref_ctr_add_helpers(xa_ref_rw_lams(Top, al_nth(0, Bt), al_nth(1, Bt), nil)),
+                al_nth(0, Bt)
+            )
     end.
 
 %% Refinement predicate carried by a field spec `(f T pred)`, or nil for a plain field.

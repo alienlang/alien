@@ -617,6 +617,14 @@ pub fn xao_collect_match_subpat_vars(pat: Val, acc: Val) -> Val {
         if (symbolp(head(pat)) &&
             (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit")))) {
             acc
+        } else if al_truthy(&(xao_t18_ty_pat_p(pat))) {
+            if (pairp(tail(pat)) && pairp(tail(tail(pat)))) {
+                xao_collect_match_subpat_vars(head(tail(pat)), acc)
+            } else {
+                acc
+            }
+        } else if al_truthy(&(xao_t18_rec_pat_p(pat))) {
+            xao_t18_collect_rec_pat_vars(tail(pat), acc)
         } else {
             xao_collect_match_pat_vars_list(tail(pat), acc)
         }
@@ -3687,7 +3695,7 @@ pub fn xao_valid_match_clauses_p(clauses: Val) -> Val {
     }
 }
 
-/// Push match guards and bodies onto the purity worklist with pattern-bound variables shadowed.
+/// Push match defaults (in outer scope), guards, and bodies onto the purity worklist with pattern-bound variables shadowed.
 pub fn xao_push_match_clauses_sh(clauses: Val, sh: Val, stk: Val) -> Val {
     if clauses.is_none() {
         stk
@@ -3696,7 +3704,8 @@ pub fn xao_push_match_clauses_sh(clauses: Val, sh: Val, stk: Val) -> Val {
         let (pat, has_g, guard, body, _wkw) = xao_split_match_clause(cl);
         let pvars = xao_collect_match_pat_vars(pat, None);
         let csh = xao_shadow_add_syms(pvars, sh);
-        let stk1 = xao_push_exprs_sh(body, csh, stk);
+        let stk0 = xao_t18_push_pat_dflts_sh(pat, sh, stk);
+        let stk1 = xao_push_exprs_sh(body, csh, stk0);
         let stk2 = (if al_truthy(&(has_g)) { cons(cons(guard, csh), stk1) } else { stk1 });
         xao_push_match_clauses_sh(tail(clauses), sh, stk2)
     }
@@ -3794,6 +3803,20 @@ pub fn xao_pure_expr_loop_ctx(stk: Val, impure_fns: Val, tctx: Val) -> Val {
                     xao_pure_expr_loop_ctx(cons(cons(scrut, sh), stk1), impure_fns, tctx)
                 } else {
                     None
+                }
+            } else if (al_eq(hd, sym("if-some")) || al_eq(hd, sym("when-some"))) {
+                let r = xao_t18_push_some_sh(expr, sh, rem, tctx);
+                if r.is_none() {
+                    None
+                } else {
+                    xao_pure_expr_loop_ctx(tail(r), impure_fns, tctx)
+                }
+            } else if (al_eq(hd, sym("if-match")) || al_eq(hd, sym("when-match"))) {
+                let r = xao_t18_push_ifmatch_sh(expr, sh, rem);
+                if r.is_none() {
+                    None
+                } else {
+                    xao_pure_expr_loop_ctx(tail(r), impure_fns, tctx)
                 }
             } else if (al_eq(hd, sym("if")) ||
                 al_eq(hd, sym("and")) ||

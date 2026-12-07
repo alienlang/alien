@@ -3032,12 +3032,12 @@ function xaeModPatEval(pat, headp, env, pvars) {
   if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(al_str(pat)), "else"))) {
     return cons(pat, pvars);
   } else {
-    return xaeModSubpatEval(pat, headp, env, pvars);
+    return xaeModSubpatEval(pat, headp, env, pvars, pvars);
   }
 }
 
-/** Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included). */
-function xaeModSubpatEval(pat, headp, env, pvars) {
+/** Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included) while keeping enclosing `base-lex` for record defaults. */
+function xaeModSubpatEval(pat, headp, env, pvars, baseLex) {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return cons(pat, pvars);
   } else if (symbolp(pat)) {
@@ -3063,13 +3063,20 @@ function xaeModSubpatEval(pat, headp, env, pvars) {
         return cons(pat, pvars);
       } else if ((!al_truthy(xaeProperListP(tail(pat))))) {
         return xaeRaise((al_equal(hn, "or") ? "match: invalid or pattern" : "match: invalid pattern list"));
+      } else if ((al_equal(hn, ":") && pairp(tail(pat)) && pairp(tail(tail(pat))))) {
+        const r1 = xaeModSubpatEval(head(tail(pat)), null, env, pvars, baseLex);
+        const nt = xaeModRwType(nth(2n, pat), xaeModEnvTpset(env), env);
+        return cons(cons(hd, cons(head(r1), cons(nt, tail(tail(tail(pat)))))), tail(r1));
+      } else if (al_equal(hn, "record")) {
+        const res = xaeT18ModRwRecPat(tail(pat), baseLex, env, pvars, null);
+        return cons(cons(hd, head(res)), tail(res));
       } else {
         const nhd = (
           (al_equal(hn, "cons") || al_equal(hn, "vec") || al_equal(hn, "list") || al_equal(hn, "or"))
             ? hd
             : xaeModRwSym(hd, new Map(), null, env)
         );
-        const res = xaeModPatList(tail(pat), env, pvars, null);
+        const res = xaeModPatList(tail(pat), env, pvars, baseLex, null);
         return cons(cons(nhd, head(res)), tail(res));
       }
     }
@@ -3077,12 +3084,12 @@ function xaeModSubpatEval(pat, headp, env, pvars) {
 }
 
 /** Rewrites a list of sub-patterns left-to-right, threading accumulated pattern variable bindings. */
-function xaeModPatList(xs, env, pvars, acc) {
+function xaeModPatList(xs, env, pvars, baseLex, acc) {
   if ((xs === null)) {
     return cons(reverse(acc), pvars);
   } else {
-    const r1 = xaeModSubpatEval(head(xs), null, env, pvars);
-    return xaeModPatList(tail(xs), env, tail(r1), cons(head(r1), acc));
+    const r1 = xaeModSubpatEval(head(xs), null, env, pvars, baseLex);
+    return xaeModPatList(tail(xs), env, tail(r1), baseLex, cons(head(r1), acc));
   }
 }
 

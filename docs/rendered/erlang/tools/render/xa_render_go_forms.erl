@@ -56,7 +56,12 @@ xar_go_let_prep_loop(Bnds, OuterEnv, Env, Stbl, Acc) ->
                 false -> nil
             end,
             Ity = case (TyS =:= nil orelse TyS =:= []) of
-                true -> xar_t15_go_let_inferred_ty(Rhs, OuterEnv, Stbl);
+                true ->
+                    case xar_t18_go_let_type(Sym, Rhs, OuterEnv, Stbl) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xar_t15_go_let_inferred_ty(Rhs, OuterEnv, Stbl)
+                    end;
                 false -> TyS
             end,
             Stbl2 = case ((not (Stbl =:= nil orelse Stbl =:= [])) andalso

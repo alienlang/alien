@@ -2034,6 +2034,7 @@
 (def xan-pat-wild-like-p (pat vmap)
   (cond
     ((or (eq pat '_) (eq pat 'else) (eq pat t)) t)
+    ((eq pat '__xt18a_end) nil)
     ((and (symbolp pat) (not (null pat)))
      (not (and (has vmap pat) (null (at (get vmap pat) 2)))))
     ((and (pairp pat) (eq (car pat) 'or)) (xan-pats-any-wild-like-p (cdr pat) vmap))
@@ -2053,6 +2054,7 @@
   (let* ((u (xan-utd-p sk0))
          (sk (xan-strip-utd sk0)))
   (cond
+    ((xan-t18a-pat-p pat) (xan-t18a-vc-match-pat pat sv sk0 env st genv trust-inv))
     ((and u is-top (pairp sk) (or (eq (car sk) 'data) (eq (car sk) 'struct))
           (xan-pat-wild-like-p pat (xan-ge-vmap genv)))
      (cons nil (cat "Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " (str sk))))
@@ -2483,9 +2485,7 @@
              (let* ((m-ests (at mr 0))
                     (f-sts (at mr 1)))
                ;; Handle optional :when guard
-               (xan-let-ok ((gr (if hasg
-                                  (xan-vc-eval-guard-ests guard m-ests genv nil nil)
-                                  (cons t (cons m-ests nil)))))
+               (xan-let-ok ((gr (xan-t18a-guard-ests hasg guard m-ests env genv)))
                  (let* ((run-ests (car gr))
                         (gfail-sts (cdr gr)))
                    (xan-let-ok ((br0 (xan-vc-eval-over-ests body run-ests genv exp-k nil)))

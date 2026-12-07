@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: No reachability error on the synthetic fallback arm of if-match.
+(def h ((a i64)) -> i64 (if-match (: n i64) a (+ n 1) 0))
+(def k ((a (? i64))) -> i64 (if-match (: n i64) a (+ n 1) 0))
+(def main () (list (h 3) (k 3) (k nil)))

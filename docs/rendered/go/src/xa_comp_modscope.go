@@ -316,7 +316,7 @@ func xaModUsesClauses(cs any, bnd any, patp any, stk any) any {
 					return xaModUsesPush(
 						xaListTailSafe(c, 1),
 						func() any { if alTruthy(patp) { return xaModUsesPatNames(xaModPatVars(alHead(c)), bnd) }; return bnd }(),
-						stk,
+						func() any { if alTruthy(patp) { return xaModUsesPush(xaMpatDfltExprs(alHead(c)), bnd, stk) }; return stk }(),
 					)
 				}
 			}(),

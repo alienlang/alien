@@ -1745,7 +1745,8 @@
             ((null x) (xa-rw-need-loop 2 rest stk mode))
             ((pairp x) (xa-rw-need-loop 0 x (xa-rw-need-push 2 rest stk) mode))
             (t t)))
-         ((equal kind 3) (if (pairp x) (xa-rw-need-loop 0 (cdr x) (xa-rw-need-push 3 rest stk) mode) t))
+         ((equal kind 3)
+          (if (and (pairp x) (null (xa-mpat-rich-p (car x)))) (xa-rw-need-loop 0 (cdr x) (xa-rw-need-push 3 rest stk) mode) t))
          ((equal kind 4) (xa-rw-need-step x 3 rest stk mode))
          (t (xa-rw-need-step x 0 rest stk mode)))))))
 

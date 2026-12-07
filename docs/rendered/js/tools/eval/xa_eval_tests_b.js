@@ -68,6 +68,8 @@ function xaeRunSuiteByName(nm) {
     return xaeTestT12();
   } else if (al_equal(nm, "t15")) {
     return xaeTestT15();
+  } else if (al_equal(nm, "t18")) {
+    return xaeTestT18();
   } else if (al_equal(nm, "parity")) {
     return xaeTestParity();
   } else {
@@ -2986,7 +2988,7 @@ function xaeRunAllSuites(suites, passed, failed) {
   }
 }
 
-/** Runs all 19 built-in reference-evaluator verification suites for CLI --self-test (parity last). */
+/** Runs all 20 built-in reference-evaluator verification suites for CLI --self-test (parity last). */
 /** @caps (!io !fs !net !exec !actors !jit !try) @returns {bigint} */
 function xaeRunSelfTest() {
   return xaeRunAllSuites([
@@ -3008,6 +3010,7 @@ function xaeRunSelfTest() {
     "t11",
     "t12",
     "t15",
+    "t18",
     "parity"
   ], null, null);
 }

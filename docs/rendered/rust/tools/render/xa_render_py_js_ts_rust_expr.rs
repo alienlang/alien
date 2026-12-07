@@ -297,7 +297,9 @@ pub fn xar_render_cond(expr: Val, env: Val, stbl: Val, lang: Val) -> Val {
     let local = (!xar_env_rmap(env).get(hn).is_none());
     let args = (if pairp(expr) { tail(expr) } else { None });
     let n = xar_proper_list_len(args);
-    if ((!al_truthy(&(local))) && (hn == "not") && (n == 1)) {
+    if al_truthy(&(xar_t18_predicate_p(expr))) {
+        xar_t18_expr(expr, env, stbl, lang)
+    } else if ((!al_truthy(&(local))) && (hn == "not") && (n == 1)) {
         xar_not_str(xar_render_cond(head(args), env, stbl, lang), lang)
     } else if ((!al_truthy(&(local))) && al_truthy(&(xar_str_eq2(hn, "and", "or"))) && (n >= 2)) {
         xar_fmt_bin_chain(
@@ -476,7 +478,8 @@ pub fn xar_helper_names() -> Val {
         "al_int",
         "al_idx",
         "al_str",
-        "sym"
+        "sym",
+        "raise_err"
     ]
 }
 
@@ -497,7 +500,7 @@ pub fn xar_helpers_used_loop(hs: Val, body: Val, acc: Val) -> Val {
 /// Emit Python implementations of the referenced `al_*` and `sym` helpers preserving Alien truthiness,
 /// byte strings, and 61-bit wrap.
 pub fn xar_prelude_py(used: Val) -> Val {
-    xar_pjtr_m_prelude(used, "sym"(concat("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n", "    __slots__ = (\"name\",)\n", "    def __init__(self, name): self.name = name\n", "    def __repr__(self): return self.name\n", "_al_syms = {}\n", "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n")), "al_truthy"("def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n"), "al_bool"("def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n"), "al_num_eq"("def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n"), "al_or"("def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n"), "al_eq"(concat("def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n", "    if a is b: return True\n", "    if (a is None or a is False) and (b is None or b is False): return True\n", "    return True if (type(a) is int and type(b) is int and a == b) else None\n")), "al_equal"(concat("def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n", "    if a is b: return True\n", "    if (a is None or a is False) and (b is None or b is False): return True\n", "    if type(a) is not type(b): return None\n", "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n", "    if isinstance(a, dict):\n", "        if len(a) != len(b): return None\n", "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n", "        for k, v in a.items():\n", "            hit = bm.get((type(k), k))\n", "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n", "        return True\n", "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n", "    return True if a == b else None\n")), "al_div"(concat("def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n", "    if type(a) is int and type(b) is int: return a // b\n", "    if type(a) is float and type(b) is float:\n", "        if b == 0.0:\n", "            if a == 0.0 or a != a: return float(\"nan\")\n", "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n", "        return a / b\n", "    raise TypeError(\"Cannot mix integer and float operands\")\n")), "al_int"(concat("def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n", "    if type(x) is int: return x\n", "    if type(x) is float:\n", "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n", "        return int(x)\n", "    if type(x) is str:\n", "        i, n = 0, len(x)\n", "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n", "        j = i + 1 if i < n and x[i] in \"+-\" else i\n", "        k = j\n", "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n", "        return int(x[i:k]) if k > j else 0\n", "    raise TypeError(\"int: unsupported operand\")\n")), "al_at"(concat("def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n", "    if v is None: return None\n", "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n")), "al_len"(concat("def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n", "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n")), "al_sub"(concat("def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n", "    if not isinstance(s, str): return s[i:j]\n", "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n")), "al_vec_ref"("def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n"), "al_map_get_or"(concat("def al_map_get_or(m, k, d):  # preserves nil values when key is present\n", "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n", "    return m[k] if k in m else d\n")), "al_map_fold"(concat("def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry\n", "    if not callable(fn): raise TypeError(\"map-fold: expected function\")\n", "    if not isinstance(m, dict): raise TypeError(\"map-fold: expected map\")\n", "    acc = init\n", "    for k, v in m.items(): acc = fn(acc, k, v)\n", "    return acc\n")), "al_vec_get_or"(concat("def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n", "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n", "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n", "    k = i + len(v) if i < 0 else i\n", "    return v[k] if 0 <= k < len(v) else d\n")), "al_list_head_or"(concat("def al_list_head_or(xs, d):  # head of list or default when empty\n", "    if xs is None: return d\n", "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n", "    return d if len(xs) == 0 else xs[0]\n")), "al_wrap"("def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n"))
+    xar_pjtr_m_prelude(used, "sym"(concat("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n", "    __slots__ = (\"name\",)\n", "    def __init__(self, name): self.name = name\n", "    def __repr__(self): return self.name\n", "_al_syms = {}\n", "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n")), "raise_err"("class AlienError(RuntimeError): pass\ndef raise_err(message): raise AlienError(message)\n"), "al_truthy"("def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n"), "al_bool"("def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n"), "al_num_eq"("def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n"), "al_or"("def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n"), "al_eq"(concat("def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n", "    if a is b: return True\n", "    if (a is None or a is False) and (b is None or b is False): return True\n", "    return True if (type(a) is int and type(b) is int and a == b) else None\n")), "al_equal"(concat("def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n", "    if a is b: return True\n", "    if (a is None or a is False) and (b is None or b is False): return True\n", "    if type(a) is not type(b): return None\n", "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n", "    if isinstance(a, dict):\n", "        if len(a) != len(b): return None\n", "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n", "        for k, v in a.items():\n", "            hit = bm.get((type(k), k))\n", "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n", "        return True\n", "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n", "    return True if a == b else None\n")), "al_div"(concat("def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n", "    if type(a) is int and type(b) is int: return a // b\n", "    if type(a) is float and type(b) is float:\n", "        if b == 0.0:\n", "            if a == 0.0 or a != a: return float(\"nan\")\n", "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n", "        return a / b\n", "    raise TypeError(\"Cannot mix integer and float operands\")\n")), "al_int"(concat("def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n", "    if type(x) is int: return x\n", "    if type(x) is float:\n", "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n", "        return int(x)\n", "    if type(x) is str:\n", "        i, n = 0, len(x)\n", "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n", "        j = i + 1 if i < n and x[i] in \"+-\" else i\n", "        k = j\n", "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n", "        return int(x[i:k]) if k > j else 0\n", "    raise TypeError(\"int: unsupported operand\")\n")), "al_at"(concat("def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n", "    if v is None: return None\n", "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n")), "al_len"(concat("def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n", "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n")), "al_sub"(concat("def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n", "    if not isinstance(s, str): return s[i:j]\n", "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n")), "al_vec_ref"("def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n"), "al_map_get_or"(concat("def al_map_get_or(m, k, d):  # preserves nil values when key is present\n", "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n", "    return m[k] if k in m else d\n")), "al_map_fold"(concat("def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry\n", "    if not callable(fn): raise TypeError(\"map-fold: expected function\")\n", "    if not isinstance(m, dict): raise TypeError(\"map-fold: expected map\")\n", "    acc = init\n", "    for k, v in m.items(): acc = fn(acc, k, v)\n", "    return acc\n")), "al_vec_get_or"(concat("def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n", "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n", "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n", "    k = i + len(v) if i < 0 else i\n", "    return v[k] if 0 <= k < len(v) else d\n")), "al_list_head_or"(concat("def al_list_head_or(xs, d):  # head of list or default when empty\n", "    if xs is None: return d\n", "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n", "    return d if len(xs) == 0 else xs[0]\n")), "al_wrap"("def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n"))
 }
 
 /// Emit JS or TypeScript implementations of the referenced `al_*` and `sym` helpers (BigInt
@@ -1475,103 +1478,147 @@ pub fn xar_special_head_p(hn: Val) -> Val {
 /// Reject special forms and declarations as `->>` pipeline steps, matching the compiler's thread-last
 /// expansion rules.
 pub fn xar_thread_bad_head_p(hn: Val) -> Val {
-    (
-        (hn == "quote") ||
-        (
-            (hn == "__xa_vec_lit") ||
-            (
-                (hn == "if") ||
-                (
-                    (hn == "cond") ||
-                    (
-                        (hn == "case") ||
-                        (
-                            (hn == "match") ||
-                            (
-                                (hn == "recv-match") ||
-                                (
-                                    (hn == "let") ||
-                                    (
-                                        (hn == "let*") ||
-                                        (
-                                            (hn == "par-let") ||
-                                            (
-                                                (hn == "mv-let") ||
-                                                (
-                                                    (hn == "bind") ||
-                                                    (
-                                                        (hn == "lambda") ||
-                                                        (
-                                                            (hn == "progn") ||
-                                                            (
-                                                                (hn == "and") ||
-                                                                (
-                                                                    (hn == "or") ||
-                                                                    (
-                                                                        (hn == "def") ||
-                                                                        (
-                                                                            (hn == "defun") ||
-                                                                            (
-                                                                                (hn == "def-") ||
-                                                                                (
-                                                                                    (hn == "defun-local") ||
-                                                                                    (
-                                                                                        (hn == "struct") ||
-                                                                                        (
-                                                                                            (hn == "defstruct") ||
-                                                                                            (
-                                                                                                (hn == "data") ||
-                                                                                                (
-                                                                                                    (hn == "module") ||
-                                                                                                    (
-                                                                                                        (hn == "import") ||
-                                                                                                        (
-                                                                                                            (hn == "export") ||
-                                                                                                            (
-                                                                                                                (hn == "setq") ||
-                                                                                                                (
-                                                                                                                    (hn == "defvar") ||
-                                                                                                                    (
-                                                                                                                        (hn == "while") ||
-                                                                                                                        (
-                                                                                                                            (hn == "with-arena") ||
-                                                                                                                            (
-                                                                                                                                (hn == "catch-return") ||
-                                                                                                                                (
-                                                                                                                                    (hn == "return-val") ||
-                                                                                                                                    ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    if (hn == "quote") {
+        true
+    } else {
+        if (hn == "__xa_vec_lit") {
+            true
+        } else {
+            if (hn == "if") {
+                true
+            } else {
+                if (hn == "cond") {
+                    true
+                } else {
+                    if (hn == "case") {
+                        true
+                    } else {
+                        if (hn == "match") {
+                            true
+                        } else {
+                            if (hn == "recv-match") {
+                                true
+                            } else {
+                                if (hn == "let") {
+                                    true
+                                } else {
+                                    if (hn == "let*") {
+                                        true
+                                    } else {
+                                        if (hn == "par-let") {
+                                            true
+                                        } else {
+                                            if (hn == "mv-let") {
+                                                true
+                                            } else {
+                                                if (hn == "bind") {
+                                                    true
+                                                } else {
+                                                    if (hn == "lambda") {
+                                                        true
+                                                    } else {
+                                                        if (hn == "progn") {
+                                                            true
+                                                        } else {
+                                                            if (hn == "and") {
+                                                                true
+                                                            } else {
+                                                                if (hn == "or") {
+                                                                    true
+                                                                } else {
+                                                                    if (hn == "def") {
+                                                                        true
+                                                                    } else {
+                                                                        if (hn == "defun") {
+                                                                            true
+                                                                        } else {
+                                                                            if (hn == "def-") {
+                                                                                true
+                                                                            } else {
+                                                                                if (hn == "defun-local") {
+                                                                                    true
+                                                                                } else {
+                                                                                    if (hn == "struct") {
+                                                                                        true
+                                                                                    } else {
+                                                                                        if (hn == "defstruct") {
+                                                                                            true
+                                                                                        } else {
+                                                                                            if (hn == "data") {
+                                                                                                true
+                                                                                            } else {
+                                                                                                if (hn == "module") {
+                                                                                                    true
+                                                                                                } else {
+                                                                                                    if (hn == "import") {
+                                                                                                        true
+                                                                                                    } else {
+                                                                                                        if (hn == "export") {
+                                                                                                            true
+                                                                                                        } else {
+                                                                                                            if (hn == "setq") {
+                                                                                                                true
+                                                                                                            } else {
+                                                                                                                if (hn == "defvar") {
+                                                                                                                    true
+                                                                                                                } else {
+                                                                                                                    if (hn == "while") {
+                                                                                                                        true
+                                                                                                                    } else {
+                                                                                                                        if (hn == "with-arena") {
+                                                                                                                            true
+                                                                                                                        } else {
+                                                                                                                            if (hn == "catch-return") {
+                                                                                                                                true
+                                                                                                                            } else {
+                                                                                                                                if (hn == "return-val") {
+                                                                                                                                    true
+                                                                                                                                } else {
+                                                                                                                                    if (hn == "values") {
+                                                                                                                                        true
+                                                                                                                                    } else {
+                                                                                                                                        if (hn == "future") {
+                                                                                                                                            true
+                                                                                                                                        } else {
+                                                                                                                                            if (hn == "map") {
+                                                                                                                                                true
+                                                                                                                                            } else {
+                                                                                                                                                (if (hn == "->>") { true } else { xar_t18_binding_p(string_to_symbol(hn)) })
+                                                                                                                                            }
+                                                                                                                                        }
+                                                                                                                                    }
+                                                                                                                                }
+                                                                                                                            }
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                }
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Validate that a `->>` step is a callable symbol or proper call list whose head is not a disallowed
@@ -2241,7 +2288,9 @@ pub fn xar_stbl_get_field_tys_in(hn: Val, env: Val, stbl: Val) -> Val {
 /// Top-level expression renderer handling literals, symbols, zero-field ADT constructors, vectors,
 /// builtin forms, and indirect calls.
 pub fn xar_render_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val {
-    if expr.is_none() {
+    if al_truthy(&(xar_t18_marker_p(expr))) {
+        xar_t18_expr(expr, env, stbl, lang)
+    } else if expr.is_none() {
         xar_lit_nil(lang)
     } else if (al_eq(expr, true) && xar_env_rmap(env).get("t").is_none()) {
         xar_lit_true(lang)
@@ -2451,8 +2500,7 @@ fn xar_pjtr_m_pat_struct_fields_in(fields: Val, args: Val, scrut: Val, env: Val,
 }
 
 /// Compile a struct or ADT variant test with all non-trivial field sub-conditions.
-// local
-fn xar_pjtr_m_pat_struct_in(hn: Val, fields: Val, args: Val, scrut: Val, env: Val, stbl: Val, lang: Val) -> Val {
+pub fn xar_pjtr_m_pat_struct_in(hn: Val, fields: Val, args: Val, scrut: Val, env: Val, stbl: Val, lang: Val) -> Val {
     let kw = xar_stbl_kw(stbl, lang);
     let hdr = xar_lang_case(
         lang,

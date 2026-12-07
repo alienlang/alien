@@ -74,7 +74,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 # variants #(name nfields field-types) in declaration order, " tp" -> every generic struct/data tparam, and for the
 # alias pass "n:<name>" -> struct/data tparam count, "t:<alias>" -> #(tparams target), " al" -> t when aliases exist.
 def xae_smv_table(forms, smap):
-    return xae_smv_table_loop(forms, smap, xae_smv_decl_loop(forms, map_put({}, " tp", {})))
+    return xae_smv_table_loop(forms, smap, xae_smv_decl_loop(forms, map_put(map_put({}, " tp", {}), " smap", smap)))
 
 # Pass 1: records struct/data tparam counts and generic tparams, and top-level type aliases (xa-ta-collect-sd-loop,
 # xa-ta-collect-aliases); malformed declarations are skipped, their own validation reports them.
@@ -326,6 +326,13 @@ def xae_smv_dup_loop(stk, seen, alts, allow_adt, tbl, brcnt: int, orsteps: int, 
                 return xae_raise(("match: invalid or pattern" if al_equal(hn, "or") else "match: invalid pattern list"))
             elif (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                 return xae_smv_dup_loop(rem, seen, alts, allow_adt, tbl, brcnt, orsteps, nsteps)
+            elif al_equal(hn, ":"):
+                sub = (cons(head(tail(p)), rem) if pairp(tail(p)) else rem)
+                return xae_smv_dup_loop(sub, seen, alts, allow_adt, tbl, brcnt, orsteps, nsteps)
+            elif al_equal(hn, "record"):
+                it = xae_t18_rec_extract_items(tail(p), None, None)
+                ns = xae_t18_smv_add_binders_dup(head(it), seen)
+                return xae_smv_dup_loop(xae_rev_onto(tail(it), rem), ns, alts, allow_adt, tbl, brcnt, orsteps, nsteps)
             elif al_equal(hn, "or"):
                 nos = al_wrap((orsteps + 1))
                 if (nos > 512):
@@ -362,6 +369,11 @@ def xae_smv_flat_vars(stk, allow_adt, tbl, vset):
         hn = string_downcase(str(head(p)))
         if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
             return xae_smv_flat_vars(tail(stk), allow_adt, tbl, vset)
+        elif al_equal(hn, ":"):
+            return xae_smv_flat_vars((cons(head(tail(p)), tail(stk)) if pairp(tail(p)) else tail(stk)), allow_adt, tbl, vset)
+        elif al_equal(hn, "record"):
+            it = xae_t18_rec_extract_items(tail(p), None, None)
+            return xae_smv_flat_vars(xae_rev_onto(tail(it), tail(stk)), allow_adt, tbl, xae_t18_add_binders_set(head(it), vset))
         elif al_equal(hn, "or"):
             return xae_smv_flat_vars((cons(head(tail(p)), tail(stk)) if pairp(tail(p)) else tail(stk)), allow_adt, tbl, vset)
         else:
@@ -378,6 +390,11 @@ def xae_smv_collect_ors(stk, acc):
         hn = string_downcase(str(head(p)))
         if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
             return xae_smv_collect_ors(tail(stk), acc)
+        elif al_equal(hn, ":"):
+            return xae_smv_collect_ors((cons(head(tail(p)), tail(stk)) if pairp(tail(p)) else tail(stk)), acc)
+        elif al_equal(hn, "record"):
+            it = xae_t18_rec_extract_items(tail(p), None, None)
+            return xae_smv_collect_ors(xae_rev_onto(tail(it), tail(stk)), acc)
         else:
             return xae_smv_collect_ors(xae_rev_onto(tail(p), tail(stk)), (cons(tail(p), acc) if al_equal(hn, "or") else acc))
 
@@ -477,6 +494,11 @@ def xae_smv_any_adt_pat(stk, tbl):
         hn = string_downcase(str(head(pat)))
         if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
             return xae_smv_any_adt_pat(tail(stk), tbl)
+        elif al_equal(hn, ":"):
+            return xae_smv_any_adt_pat((cons(head(tail(pat)), tail(stk)) if pairp(tail(pat)) else tail(stk)), tbl)
+        elif al_equal(hn, "record"):
+            it = xae_t18_rec_extract_items(tail(pat), None, None)
+            return xae_smv_any_adt_pat(append(tail(it), tail(stk)), tbl)
         elif (not (xae_smv_var(tbl, hn) is None)):
             return True
         else:
@@ -924,8 +946,14 @@ def xae_smv_pt_chk(pat, allow_adt, tbl):
         args = tail(pat)
         if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
             return True
-        elif (al_equal(hn, "list") or al_equal(hn, "vec") or al_equal(hn, "or")):
+        elif al_equal(hn, "record"):
+            return xae_t18_smv_pt_chk_rec(pat, allow_adt, tbl, None)
+        elif al_equal(hn, ":"):
+            return xae_t18_smv_pt_chk_ty(pat, allow_adt, tbl, None)
+        elif (al_equal(hn, "list") or al_equal(hn, "vec")):
             return xae_smv_pt_chk_list(args, allow_adt, tbl)
+        elif al_equal(hn, "or"):
+            return xae_t18_smv_pt_chk_or_list(args, allow_adt, tbl, True)
         elif al_equal(hn, "cons"):
             if al_num_eq(xae_proper_list_len_loop(args, 0), 2):
                 return xae_smv_pt_chk_list(args, allow_adt, tbl)
@@ -963,6 +991,11 @@ def xae_smv_has_or_vars(stk, allow_adt, tbl):
         hn = string_downcase(str(head(p)))
         if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
             return xae_smv_has_or_vars(tail(stk), allow_adt, tbl)
+        elif al_equal(hn, ":"):
+            return xae_smv_has_or_vars((cons(head(tail(p)), tail(stk)) if pairp(tail(p)) else tail(stk)), allow_adt, tbl)
+        elif al_equal(hn, "record"):
+            it = xae_t18_rec_extract_items(tail(p), None, None)
+            return xae_smv_has_or_vars(xae_rev_onto(tail(it), tail(stk)), allow_adt, tbl)
         elif al_equal(hn, "or"):
             if (al_len(xae_smv_flat_vars([p], allow_adt, tbl, {})) > 0):
                 return True
@@ -978,6 +1011,10 @@ def xae_smv_find_or(cur, ctx):
         if (symbolp(hd) and
             (al_equal(string_downcase(str(hd)), "quote") or al_equal(str(hd), "__xa_vec_lit"))):
             return xae_smv_find_or_cont(cur, ctx)
+        elif (symbolp(hd) and al_equal(string_downcase(str(hd)), ":")):
+            return xae_t18_smv_find_or_ty(cur, ctx)
+        elif (symbolp(hd) and al_equal(string_downcase(str(hd)), "record")):
+            return xae_t18_smv_find_or_rec(cur, ctx)
         elif (symbolp(hd) and al_equal(string_downcase(str(hd)), "or")):
             return xae_smv_plug_alts(tail(cur), ctx, None)
         else:
@@ -1029,6 +1066,7 @@ def xae_smv_dist_ors(todo, done, cnt: int):
 # Mirrors one arm's lowering (xa-mac-match-clause-one): an arm whose `or` subpatterns bind variables is distributed
 # into disjuncts lowered last-first, any other pattern is lowered as is.
 def xae_smv_arm_chk(pat, allow_adt, tbl):
+    xae_t18_chk_no_dflt_in_or(pat, None)
     if al_truthy(xae_smv_has_or_vars([pat], allow_adt, tbl)):
         return xae_smv_pt_chk_list(reverse(xae_smv_dist_ors([pat], None, 0)), allow_adt, tbl)
     else:
@@ -1112,9 +1150,10 @@ def xae_smv_adt_arms_chk(rscls, tbl):
 # Mirrors the checks of xa-mac-expand-match for one `match` (ctx #(table fn-tparams scoped-typed-params)): clause
 # shapes, binder rules, ADT arm validation and exhaustiveness (when no unguarded wildcard arm), then pattern lowering.
 def xae_smv_match(scrut, cls, ctx):
-    tbl = al_at(ctx, 0)
+    tbl = map_put(al_at(ctx, 0), " fntps", al_at(ctx, 1))
     scls0 = xae_smv_split_all(cls, None)
-    drec = xae_smv_detect(cls, tbl)
+    is_typed = xae_t18_smv_typed_match_p(scls0, tbl)
+    drec = (None if al_truthy(is_typed) else xae_smv_detect(cls, tbl))
     allow_adt = (True if (not (drec is None)) else xae_smv_any_adt(cls, tbl))
     _d = xae_smv_check_dups(scls0, allow_adt, tbl)
     if (drec is None):
@@ -1255,19 +1294,26 @@ def xae_smv_walk(e, ctx):
             elif al_equal(hn, "match"):
                 if pairp(args):
                     xae_smv_walk(head(args), ctx)
+                    xae_t18_walk_cls_dflts(tail(args), (lambda x: xae_smv_walk(x, ctx)))
                     xae_smv_walk_bodies(tail(args), ctx)
                     return xae_smv_match(head(args), tail(args), ctx)
                 else:
                     return True
             elif al_equal(hn, "recv-match"):
                 pr = xae_smv_parse_recv(args, None, None, None)
+                rtbl = map_put(al_at(ctx, 0), " fntps", al_at(ctx, 1))
+                xae_t18_walk_cls_dflts(args, (lambda x: xae_smv_walk(x, ctx)))
                 xae_smv_walk_recv_bodies(al_at(pr, 0), ctx)
                 xae_smv_walk_list(al_at(pr, 2), ctx)
                 return xae_smv_recv_loop(reverse(al_at(pr, 0)), (
                     True
-                    if (not (xae_smv_detect_recv(al_at(pr, 0), al_at(ctx, 0)) is None))
-                    else xae_smv_any_adt_recv(al_at(pr, 0), al_at(ctx, 0))
-                ), al_at(ctx, 0))
+                    if (not (xae_smv_detect_recv(al_at(pr, 0), rtbl) is None))
+                    else xae_smv_any_adt_recv(al_at(pr, 0), rtbl)
+                ), rtbl)
+            elif (al_equal(hn, "if-some") or al_equal(hn, "when-some")):
+                return xae_t18_smv_walk_some(hn, args, ctx)
+            elif (al_equal(hn, "if-match") or al_equal(hn, "when-match")):
+                return xae_t18_smv_walk_ifmatch(hn, args, ctx)
             else:
                 return xae_smv_walk_list(args, ctx)
 
@@ -1406,7 +1452,7 @@ def xae_smv_binders(stk, acc):
                 al_equal(hn, "defun") or
                 al_equal(hn, "def-") or
                 al_equal(hn, "defun-local") or
-                al_equal(hn, "defmacro")) else (xae_smv_param_names([head(args)], acc) if (al_equal(hn, "setq") or al_equal(hn, "defvar")) else (xae_smv_cls_pat_syms(tail(args), acc) if al_equal(hn, "match") else (xae_smv_cls_pat_syms(args, acc) if al_equal(hn, "recv-match") else acc))))))))
+                al_equal(hn, "defmacro")) else (xae_smv_param_names([head(args)], acc) if (al_equal(hn, "setq") or al_equal(hn, "defvar")) else (xae_smv_cls_pat_syms(tail(args), acc) if al_equal(hn, "match") else (xae_smv_cls_pat_syms(args, acc) if al_equal(hn, "recv-match") else (xae_t18_smv_some_binders(args, acc) if (al_equal(hn, "if-some") or al_equal(hn, "when-some")) else (xae_smv_pat_syms([head(args)], acc) if (al_equal(hn, "if-match") or al_equal(hn, "when-match")) else acc))))))))))
 
 # Pushes every element of a list, an improper tail included, onto a worklist (xa-mod-push-any).
 def xae_smv_push_any(xs, stk):
@@ -1445,12 +1491,19 @@ def xae_smv_cls_pat_syms(cls, acc):
     else:
         return xae_smv_cls_pat_syms(tail(cls), acc)
 
-# Adds every symbol of a pattern tree to a set.
+# Adds every binder symbol of a pattern tree to a set (skipping types in `(: p T)` and keys/defaults in `(record ...)`).
 def xae_smv_pat_syms(stk, acc):
     if (stk is None):
         return acc
     elif pairp(head(stk)):
-        return xae_smv_pat_syms(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc)
+        p = head(stk)
+        if al_truthy(xae_t18_ty_pat_p(p)):
+            return xae_smv_pat_syms((cons(head(tail(p)), tail(stk)) if pairp(tail(p)) else tail(stk)), acc)
+        elif al_truthy(xae_t18_rec_pat_p(p)):
+            it = xae_t18_rec_extract_items(tail(p), None, None)
+            return xae_smv_pat_syms(xae_rev_onto(tail(it), tail(stk)), xae_t18_add_binders_set(head(it), acc))
+        else:
+            return xae_smv_pat_syms(cons(head(p), cons(tail(p), tail(stk))), acc)
     elif (symbolp(head(stk)) and (not (head(stk) is None))):
         return xae_smv_pat_syms(tail(stk), map_put(acc, string_downcase(str(head(stk))), True))
     else:

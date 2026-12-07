@@ -854,9 +854,11 @@ func xaoOptCaseClauses(clauses any, laws any, maxIters any, nodeCap any, impureF
 // local
 func xaoOptPatternClause(cl any, scrut any, laws any, maxIters int64, nodeCap int64, impureFns any, shadow any, intVars any, hasSetq bool, epset any, scrutK any) (any, any, any, any) {
 	pat, hasG, guard, body, wkw := xaoSplitMatchClause(cl)
+	opat, ok0, chgP, pcerts := xaoT18OptPat(pat, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset)
+	ivD := xaoDropSetqIvList(xaoT18CollectPatDflts(pat, nil), hasSetq, intVars)
 	pvars := xaoCollectMatchPatVars(pat, nil)
 	csh := xaoShadowAddSyms(pvars, shadow)
-	civ := xaoMatchClauseIv(pat, scrut, scrutK, shadow, intVars, epset)
+	civ := xaoMatchClauseIv(pat, scrut, scrutK, shadow, ivD, epset)
 	if alTruthy(hasG) {
 		og, _, ok1, chg1, gpc := xaoOptimizeExprRec(guard, laws, maxIters, nodeCap, impureFns, csh, civ, hasSetq, epset)
 		civ1 := xaoDropSetqIv(guard, hasSetq, civ)
@@ -875,7 +877,7 @@ func xaoOptPatternClause(cl any, scrut any, laws any, maxIters int64, nodeCap in
 	true,
 	nil,
 )
-		return alCons(pat, alCons(wkw, alCons(og, obody))), alAnd(ok1, func() any { return ok2 }), alOr(chg1, func() any { return chg2 }), alCons(gpc, bcerts)
+		return alCons(opat, alCons(wkw, alCons(og, obody))), alAnd(ok0, func() any { return alAnd(ok1, func() any { return ok2 }) }), alOr(chgP, func() any { return alOr(chg1, func() any { return chg2 }) }), xaoAppendFast(pcerts, alCons(gpc, bcerts))
 	} else {
 		obody0, ok, chg0, bcerts := xaoOptExprList(
 	body,
@@ -893,9 +895,9 @@ func xaoOptPatternClause(cl any, scrut any, laws any, maxIters int64, nodeCap in
 	nil,
 )
 		obody := xaoGuardlessBodyFix(body, obody0)
-		chg := alAnd(chg0, func() any { return (alEq(obody, obody0) || (!(alEqual(obody, body)))) })
+		chgB := alAnd(chg0, func() any { return (alEq(obody, obody0) || (!(alEqual(obody, body)))) })
 		bcerts1 := func() any { if alEq(obody, obody0) { return bcerts }; return alCons(nil, alTail(bcerts)) }()
-		return alCons(pat, obody), ok, chg, bcerts1
+		return alCons(opat, obody), alAnd(ok0, func() any { return ok }), alOr(chgP, func() any { return chgB }), xaoAppendFast(pcerts, bcerts1)
 	}
 }
 
@@ -1300,6 +1302,10 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 	nil,
 )
 			return func() any { if alTruthy(chg) { return alCons(alSym("recv-match"), ocl) }; return expr }(), nil, ok, chg, func() any { if alTruthy(chg) { return cpc }; return nil }()
+		} else if (alEq(hd, alSym("if-some")) || alEq(hd, alSym("when-some"))) {
+			return xaoT18OptSome(hd, expr, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset)
+		} else if (alEq(hd, alSym("if-match")) || alEq(hd, alSym("when-match"))) {
+			return xaoT18OptIfmatch(hd, expr, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset)
 		} else if (alEq(hd, alSym("module")) || alEq(hd, alSym("import"))) {
 			return expr, nil, true, nil, nil
 		} else if alEq(hd, alSym("while")) {

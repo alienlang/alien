@@ -488,6 +488,14 @@ func xaoSpecialOpaqueHeadP(sym any) any {
 		return true
 	case alSym("recv-match"):
 		return true
+	case alSym("if-some"):
+		return true
+	case alSym("when-some"):
+		return true
+	case alSym("if-match"):
+		return true
+	case alSym("when-match"):
+		return true
 	case alSym("with-arena"):
 		return true
 	case alSym("module"):

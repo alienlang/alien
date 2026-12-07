@@ -1534,7 +1534,9 @@ export function xarGoRenderCond(expr: unknown, env: unknown, stbl: unknown): unk
   const local = al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)));
   const args = (pairp(expr) ? tail(expr) : null);
   const n = xarProperListLen(args);
-  if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
+  if (al_truthy(xarT18PredicateP(expr))) {
+    return xarT18Expr(expr, env, stbl, "go");
+  } else if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
     return ("(!" + xarGoWrapRecv(xarGoRenderCond(head(args), env, stbl)) + ")");
   } else if (((!al_truthy(local)) && al_truthy(xarStrEq2(hn, "and", "or")) && (n >= 2n))) {
     return xarFmtBinChain(
@@ -2147,7 +2149,9 @@ export function xarGoRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknow
 
 /** Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls. */
 export function xarGoRenderExpr(expr: unknown, env: unknown, stbl: unknown): unknown {
-  if ((expr === null)) {
+  if (al_truthy(xarT18MarkerP(expr))) {
+    return xarT18Expr(expr, env, stbl, "go");
+  } else if ((expr === null)) {
     return "nil";
   } else if ((al_eq(expr, true) && ((xarEnvRmap(env).get("t") ?? null) === null))) {
     return "true";

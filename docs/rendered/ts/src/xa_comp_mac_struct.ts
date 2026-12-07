@@ -294,6 +294,8 @@ export function xaMacHasMatchLoop(stk: unknown): unknown {
       const args = tail(expr);
       if ((symbolp(hd) === null)) {
         return xaMacHasMatchLoop(xaRevPrependSafe(expr, rem));
+      } else if (al_truthy(xaStrIn(al_str(hd), "if-some", "when-some", "if-match", "when-match"))) {
+        return true;
       } else {
         switch (hd) {
           case sym("match"):
@@ -1729,7 +1731,7 @@ export function xaMacDataBuildVmetaIn(tname: unknown, vars: unknown, base: unkno
       throw new Error(("Data error: invalid variant spec in " + tname));
     } else {
       const vname = (symbolp(v) ? stringDowncase(al_str(v)) : stringDowncase(al_str(head(v))));
-      if ((al_equal(vname, "nil") || al_equal(vname, "t") || al_equal(vname, "_"))) {
+      if (al_truthy(xaStrIn(vname, "nil", "t", "_", "record", ":"))) {
         throw new Error(("Data error: reserved variant name " + vname));
       } else {
         const fspecs = (pairp(v) ? tail(v) : null);

@@ -285,10 +285,18 @@ def xaf_disc_del_pat_vars(pat_nd, rmap):
         return xaf_disc_del_pat_vars(xaf_item_node(al_at(pat_nd, 2)), xaf_disc_del_pat_vars_items(al_at(pat_nd, 1), rmap))
     elif al_eq(k, sym("list")):
         items = al_at(pat_nd, 1)
-        if ((items is None) or al_equal(xaf_sym_low(xaf_item_node(head(items))), "quote")):
+        if (items is None):
             return rmap
         else:
-            return xaf_disc_del_pat_vars_items(tail(items), rmap)
+            hn = xaf_sym_low(xaf_item_node(head(items)))
+            if al_equal(hn, "quote"):
+                return rmap
+            elif (al_equal(hn, ":") and pairp(tail(items))):
+                return xaf_disc_del_pat_vars(xaf_item_node(head(tail(items))), rmap)
+            elif al_equal(hn, "record"):
+                return xaf_t18_del_rec_pat_vars(tail(items), rmap)
+            else:
+                return xaf_disc_del_pat_vars_items(tail(items), rmap)
     else:
         return rmap
 
@@ -348,13 +356,13 @@ def xaf_disc_alpha_match_cls(cls, rmap, used_orig, gcnt, acc):
         cnd = xaf_item_node(head(cls))
         if (al_eq(al_at(cnd, 0), sym("list")) and pairp(al_at(cnd, 1)) and pairp(tail(al_at(cnd, 1)))):
             pat = xaf_item_node(head(al_at(cnd, 1)))
-            pat2 = xaf_disc_strip_spans(pat)
             rmap2 = xaf_disc_del_pat_vars(pat, rmap)
             rest = tail(al_at(cnd, 1))
+            pat2, u0, gc0 = xaf_t18_disc_alpha_pat(pat, rmap, used_orig, gcnt)
             if (al_equal(xaf_sym_low(xaf_item_node(head(rest))), ":when") and
                 pairp(tail(rest)) and
                 pairp(tail(tail(rest)))):
-                g2, u1, gc1 = xaf_disc_alpha_node(xaf_item_node(head(tail(rest))), rmap2, used_orig, gcnt)
+                g2, u1, gc1 = xaf_disc_alpha_node(xaf_item_node(head(tail(rest))), rmap2, u0, gc0)
                 bd2, u2, gc2 = xaf_disc_alpha_items(tail(tail(rest)), rmap2, u1, gc1, None)
                 nc = xaf_mk_list_node(
                     cons(
@@ -365,7 +373,7 @@ def xaf_disc_alpha_match_cls(cls, rmap, used_orig, gcnt, acc):
                 )
                 return xaf_disc_alpha_match_cls(tail(cls), rmap, u2, gc2, cons(xaf_mk_item(None, nc, ""), acc))
             else:
-                bd2, u1, gc1 = xaf_disc_alpha_items(rest, rmap2, used_orig, gcnt, None)
+                bd2, u1, gc1 = xaf_disc_alpha_items(rest, rmap2, u0, gc0, None)
                 nc = xaf_mk_list_node(cons(xaf_mk_item(None, pat2, ""), bd2), None)
                 return xaf_disc_alpha_match_cls(tail(cls), rmap, u1, gc1, cons(xaf_mk_item(None, nc, ""), acc))
         else:
@@ -455,6 +463,11 @@ def xaf_disc_alpha_node(nd, rmap, used_orig, gcnt):
                     cons(xaf_mk_item(None, xaf_disc_strip_spans(xaf_item_node(head(items))), ""), c2),
                     None
                 ), u1, g1)
+            elif (al_equal(hn, "if-some") or
+                al_equal(hn, "when-some") or
+                al_equal(hn, "if-match") or
+                al_equal(hn, "when-match")):
+                return xaf_t18_disc_alpha_form(hn, items, rmap, used_orig, gcnt)
             else:
                 xs2, u1, g1 = xaf_disc_alpha_items(items, rmap, used_orig, gcnt, None)
                 return (xaf_mk_list_node(xs2, None), u1, g1)
@@ -523,6 +536,7 @@ def xaf_disc_push_match_cls(rcls, bound, fctx, stk):
             pat_nd = xaf_item_node(head(al_at(cnd, 1)))
             b1 = xaf_bind_pat_specials(pat_nd, bound)
             b2 = xaf_bind_pat_vars(pat_nd, b1)
+            dflts = reverse(xaf_t18_pat_dflt_items(pat_nd, None))
             rest = tail(al_at(cnd, 1))
             if (al_equal(xaf_sym_low(xaf_item_node(head(rest))), ":when") and
                 pairp(tail(rest)) and
@@ -530,9 +544,10 @@ def xaf_disc_push_match_cls(rcls, bound, fctx, stk):
                 __th_1 = stk
                 __th_2 = xaf_disc_push_items(tail(tail(rest)), b2, fctx, __th_1)
                 __th_3 = cons([sym("enter"), xaf_item_node(head(tail(rest))), b2, fctx], __th_2)
-                return xaf_disc_push_match_cls(tail(rcls), bound, fctx, __th_3)
+                __th_4 = xaf_disc_push_items(dflts, bound, fctx, __th_3)
+                return xaf_disc_push_match_cls(tail(rcls), bound, fctx, __th_4)
             else:
-                return xaf_disc_push_match_cls(tail(rcls), bound, fctx, xaf_disc_push_items(rest, b2, fctx, stk))
+                return xaf_disc_push_match_cls(tail(rcls), bound, fctx, xaf_disc_push_items(dflts, bound, fctx, xaf_disc_push_items(rest, b2, fctx, stk)))
         else:
             return xaf_disc_push_match_cls(tail(rcls), bound, fctx, stk)
 
@@ -732,10 +747,13 @@ def xaf_disc_walk_loop(stk, file_idx, fn_has_cmts, file_has_int, seq, sites_rev,
                         )(xaf_disc_push_case_cls(reverse(tail(tail(items))), bound, fctx, rem1)) if (al_equal(hn, "case") and (xaf_list_len(items) >= 2)) else ((
                             lambda s1:
                                 cons([sym("enter"), xaf_item_node(head(tail(items))), bound, fctx], s1)
-                        )(xaf_disc_push_match_cls(reverse(tail(tail(items))), bound, fctx, rem1)) if (al_equal(hn, "match") and (xaf_list_len(items) >= 2)) else (xaf_disc_push_match_cls(reverse(tail(items)), bound, fctx, rem1) if al_equal(hn, "recv-match") else (xaf_disc_push_cond_cls(reverse(tail(items)), bound, fctx, rem1) if al_equal(hn, "cond") else ((
+                        )(xaf_disc_push_match_cls(reverse(tail(tail(items))), bound, fctx, rem1)) if (al_equal(hn, "match") and (xaf_list_len(items) >= 2)) else (xaf_disc_push_match_cls(reverse(tail(items)), bound, fctx, rem1) if al_equal(hn, "recv-match") else (xaf_t18_disc_push_form(hn, items, bound, fctx, rem1) if (al_equal(hn, "if-some") or
+                            al_equal(hn, "when-some") or
+                            al_equal(hn, "if-match") or
+                            al_equal(hn, "when-match")) else (xaf_disc_push_cond_cls(reverse(tail(items)), bound, fctx, rem1) if al_equal(hn, "cond") else ((
                             lambda s1:
                                 cons([sym("enter"), xaf_item_node(head(tail(items))), bound, fctx], s1)
-                        )(xaf_disc_push_thread_steps(reverse(tail(tail(items))), bound, fctx, rem1)) if (al_equal(hn, "->>") and pairp(tail(items))) else xaf_disc_push_items((items if (hn is None) else tail(items)), bound, fctx, rem1)))))))))
+                        )(xaf_disc_push_thread_steps(reverse(tail(tail(items))), bound, fctx, rem1)) if (al_equal(hn, "->>") and pairp(tail(items))) else xaf_disc_push_items((items if (hn is None) else tail(items)), bound, fctx, rem1))))))))))
                         return xaf_disc_walk_loop(stk2, file_idx, fn_has_cmts, file_has_int, in_id, sites2, out_map)
 
 # Attach each site's DFS exit timestamp (`out-id`) for O(1) non-overlapping match skipping.
@@ -1642,13 +1660,18 @@ def xaf_disc_extract_match_cls(tcls, ncls, gs_map, cur_b, hmap):
             (not al_num_eq(xaf_list_len(al_at(tc, 1)), xaf_list_len(al_at(nc, 1))))):
             return (None, None)
         else:
+            tpat = xaf_item_node(head(al_at(tc, 1)))
             npat = xaf_item_node(head(al_at(nc, 1)))
             b2 = xaf_bind_pat_vars(npat, cur_b)
-            ok1, hm1 = xaf_disc_extract_items(tail(al_at(tc, 1)), tail(al_at(nc, 1)), gs_map, b2, hmap)
-            if (ok1 is None):
+            ok0, hm0 = xaf_t18_disc_extract_pat(tpat, npat, gs_map, cur_b, hmap)
+            if (ok0 is None):
                 return (None, None)
             else:
-                return xaf_disc_extract_match_cls(tail(tcls), tail(ncls), gs_map, cur_b, hm1)
+                ok1, hm1 = xaf_disc_extract_items(tail(al_at(tc, 1)), tail(al_at(nc, 1)), gs_map, b2, hm0)
+                if (ok1 is None):
+                    return (None, None)
+                else:
+                    return xaf_disc_extract_match_cls(tail(tcls), tail(ncls), gs_map, cur_b, hm1)
 
 # Map each template hole ID to its concrete subtree and lexical bound map, recording any captured template gensyms.
 def xaf_disc_extract_holes(tnd, nd, gs_map, cur_b, hmap):
@@ -1705,6 +1728,11 @@ def xaf_disc_extract_holes(tnd, nd, gs_map, cur_b, hmap):
                     return (None, None)
                 else:
                     return xaf_disc_extract_match_cls(tail(tail(tits)), tail(tail(nits)), gs_map, cur_b, hm1)
+            elif (al_equal(thn, "if-some") or
+                al_equal(thn, "when-some") or
+                al_equal(thn, "if-match") or
+                al_equal(thn, "when-match")):
+                return xaf_t18_disc_extract_form(thn, tits, nits, gs_map, cur_b, hmap)
             else:
                 return xaf_disc_extract_items(tits, nits, gs_map, cur_b, hmap)
     else:

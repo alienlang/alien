@@ -590,7 +590,7 @@ func xarErlCapAtom(s any, maxLen any) any {
 // Render an Alien symbol as a bare Erlang atom when valid, or a single-quoted Erlang atom otherwise,
 // capping BEAM UTF-8 atom length safely below BEAM's 255-byte limit.
 func xarErlAtomLit(raw any, kw any) any {
-	r := xarErlCapAtom(raw, 240)
+	r := xarErlCapAtom(xarT18ErlSymbolSpelling(raw), 240)
 	if alTruthy(xarErlBareAtomP(r, kw)) {
 		return r
 	} else {
@@ -2001,7 +2001,9 @@ func xarErlCond(expr any, env any, stbl any) any {
 	local := (!(alGet(xarErlEnvRmap(env), hn) == nil))
 	args := func() any { if pairp(expr) { return alTail(expr) }; return nil }()
 	n := xarProperListLen(args)
-	if ((!alTruthy(local)) && alEqual(hn, "not") && (n == 1)) {
+	if alTruthy(xarT18PredicateP(expr)) {
+		return xarErlExpr(expr, env, stbl, nil, 0)
+	} else if ((!alTruthy(local)) && alEqual(hn, "not") && (n == 1)) {
 		s, u1 := xarErlCond(alHead(args), env, stbl)
 		return alValues(alCat("(not ", s, ")"), u1)
 	} else if ((!alTruthy(local)) && alTruthy(xarStrEq2(hn, "and", "or")) && (n >= 2)) {
@@ -2956,7 +2958,9 @@ func xarErlRenderSpawn(args any, env any, stbl any) any {
 func xarErlExpr(expr any, env any, stbl any, inSeq any, lvl any) any {
 	kw := xarErlEnvKw(env)
 	u := xarErlEnvUsed(env)
-	if (expr == nil) {
+	if alTruthy(xarT18MarkerP(expr)) {
+		return alValues(xarT18Expr(expr, env, stbl, "erl"), u)
+	} else if (expr == nil) {
 		return alValues("nil", u)
 	} else if (alEq(expr, true) && (alGet(xarErlEnvRmap(env), "t") == nil)) {
 		return alValues("true", u)

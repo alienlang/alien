@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 Pillar A: A refined alias is inexact against any.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(def f (v) (match v ((: p Port) p) (_ 0)))
+(def main () (f 80))

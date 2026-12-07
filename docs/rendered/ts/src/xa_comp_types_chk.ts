@@ -2537,7 +2537,7 @@ export function xaRwNeedLoop(kind: unknown, xs: unknown, stk: unknown, mode: unk
         return true;
       }
     } else if (al_equal(kind, 3n)) {
-      if (pairp(x)) {
+      if ((pairp(x) && (xaMpatRichP(head(x)) === null))) {
         return xaRwNeedLoop(0n, tail(x), xaRwNeedPush(3n, rest, stk), mode);
       } else {
         return true;

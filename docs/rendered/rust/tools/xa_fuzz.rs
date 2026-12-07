@@ -2128,7 +2128,7 @@ pub fn xaf_run_curated_loop(cfg: XafzCfg, td: String, cases: XafzCuratedList, le
     }
 }
 
-/// Dispatch a PRNG seed and generator mode (0..5) to the corresponding fuzz program synthesizer.
+/// Dispatch a PRNG seed and generator mode (0..5 default, 6 opt-in t18a) to the corresponding fuzz program synthesizer.
 pub fn xaf_gen_by_mode(seed: i64, mode: i64) -> (i64, String) {
     match mode {
         0 => {
@@ -2145,6 +2145,9 @@ pub fn xaf_gen_by_mode(seed: i64, mode: i64) -> (i64, String) {
         }
         4 => {
             xaf_gen_jit_stress_prog(seed)
+        }
+        6 => {
+            xaf_gen_t18a_prog(seed)
         }
         _ => {
             xaf_gen_wave2_prog(seed)
@@ -3182,6 +3185,7 @@ pub fn xaf_print_help() -> i64 {
     print("");
     print("Usage: alien-fuzz [options]");
     print("  --seed <N>            PRNG seed (default: 1337)");
+    print("  --family <name>       Opt-in generator family (t18a; excluded from default; supports --parse-only)");
     print("  --count <K>           Full ELF/opt/eval/AIR/IR fuzz count (default: 15 self-test, 25 default)");
     print("  --jit-batch <N>       Fast batch JIT/GC64K/seccomp count (default: 40 self-test, 60 default; 0 disables)");
     print("  --jobs <N>            Parallel worker actors 1..16 (default: 6)");
@@ -3464,145 +3468,150 @@ pub fn xaf_cleanup_and_exit(td: Option<String>, t0: Val, ok_p: Val, msg: String)
 // !caps: (!io !fs !exec !actors !try)
 pub fn xa_cli_main() -> i64 {
     let t0 = sys_time_ns();
-    let pres = xaf_parse_args_loop(tail(sys_argv()), xaf_default_cfg());
-    if head(pres).is_none() {
-        print(concat("alien-fuzz: error: ", tail(pres)));
-        2
+    let argv = tail(sys_argv());
+    if al_truthy(&(xaf_t18_cli_intercept_p(argv))) {
+        xaf_t18_cli_main(argv, t0)
     } else {
-        let raw_cfg = tail(pres);
-        let exp_lean_tool = raw_cfg.get("lean");
-        let exp_ir_ver = raw_cfg.get("ir-verifier");
-        let cfg0 = xaf_fill_defaults(raw_cfg);
-        if al_truthy(&(cfg0.get("help"))) {
-            xaf_print_help()
+        let pres = xaf_parse_args_loop(argv, xaf_default_cfg());
+        if head(pres).is_none() {
+            print(concat("alien-fuzz: error: ", tail(pres)));
+            2
         } else {
-            let self_test = cfg0.get("self-test");
-            let raw_cnt = cfg0.get("count");
-            let count = (if raw_cnt.is_none() { (if al_truthy(&(self_test)) { 15 } else { 25 }) } else { raw_cnt });
-            let raw_jb = cfg0.get("jit-batch");
-            let jit_n = (if raw_jb.is_none() { (if al_truthy(&(self_test)) { 40 } else { 60 }) } else { raw_jb });
-            let exp_lean_bin = cfg0.get("lean-bin");
-            let exp_lean_oracle = cfg0.get("lean-oracle");
-            let lean_tool = cfg0.get("lean");
-            let lean_tool_ok = xaf_executable_p(lean_tool);
-            let exp_lean_bin_bad = ((!exp_lean_bin.is_none()) && (!al_truthy(&(xaf_executable_p(exp_lean_bin)))));
-            let exp_lean_tool_bad = ((!exp_lean_tool.is_none()) && (!al_truthy(&(xaf_executable_p(exp_lean_tool)))));
-            let exp_ir_ver_bad = ((!exp_ir_ver.is_none()) && (!al_truthy(&(xaf_executable_p(exp_ir_ver)))));
-            let lean_bin = if (al_truthy(&(exp_lean_bin_bad)) ||
-                    ((!al_truthy(&(self_test))) && (!al_truthy(&(exp_lean_oracle))) && exp_lean_bin.is_none())) {
-                None
+            let raw_cfg = tail(pres);
+            let exp_lean_tool = raw_cfg.get("lean");
+            let exp_ir_ver = raw_cfg.get("ir-verifier");
+            let cfg0 = xaf_fill_defaults(raw_cfg);
+            if al_truthy(&(cfg0.get("help"))) {
+                xaf_print_help()
             } else {
-                xaf_resolve_lean(exp_lean_bin)
-            };
-            let ir_ver = cfg0.get("ir-verifier");
-            let ir_mode0 = cfg0.get("ir-verify-mode");
-            let ir_mode = (if (al_truthy(&(self_test)) && al_eq(ir_mode0, sym("auto"))) { sym("on") } else { ir_mode0 });
-            let ir_avail = xaf_executable_p(ir_ver);
-            let want_ir = (if al_eq(ir_mode, sym("on")) { true } else { (if al_eq(ir_mode, sym("off")) { None } else { ir_avail }) });
-            let comp = cfg0.get("compiler");
-            let opt_bin = cfg0.get("opt");
-            let eval_bin = cfg0.get("eval");
-            let air_eval_bin = cfg0.get("air-eval");
-            let jobs = cfg0.get("jobs");
-            if al_truthy(&(exp_lean_bin_bad)) {
-                print(concat("alien-fuzz: --lean-bin not executable: ", exp_lean_bin));
-                1
-            } else if al_truthy(&(exp_lean_tool_bad)) {
-                print(concat("alien-fuzz: --lean not executable: ", exp_lean_tool));
-                1
-            } else if al_truthy(&(exp_ir_ver_bad)) {
-                print(concat("alien-fuzz: --ir-verifier not executable: ", exp_ir_ver));
-                1
-            } else if (al_truthy(&(exp_lean_oracle)) && lean_bin.is_none()) {
-                print("alien-fuzz: --lean-oracle requested but lean binary not found");
-                1
-            } else if (al_truthy(&(exp_lean_oracle)) && (!al_truthy(&(lean_tool_ok)))) {
-                print(concat("alien-fuzz: --lean-oracle requested but alien-lean not executable: ", lean_tool));
-                1
-            } else if (!al_truthy(&(xaf_executable_p(comp)))) {
-                print(concat("alien-fuzz: compiler not executable: ", comp));
-                1
-            } else if (!al_truthy(&(xaf_executable_p(opt_bin)))) {
-                print(concat("alien-fuzz: optimizer not executable: ", opt_bin));
-                1
-            } else if (!al_truthy(&(xaf_executable_p(eval_bin)))) {
-                print(concat("alien-fuzz: evaluator not executable: ", eval_bin));
-                1
-            } else if (!al_truthy(&(xaf_executable_p(air_eval_bin)))) {
-                print(concat("alien-fuzz: AIR evaluator not executable: ", air_eval_bin));
-                1
-            } else if (al_eq(ir_mode, sym("on")) && (!al_truthy(&(ir_avail)))) {
-                print(concat("alien-fuzz: --ir-verify enabled but verifier not executable: ", ir_ver));
-                1
-            } else if (al_truthy(&(self_test)) && (!al_truthy(&(xaf_ir_summary_self_test())))) {
-                print("alien-fuzz: IR summary parser self-test failed");
-                1
-            } else if (al_truthy(&(self_test)) && (!al_truthy(&(xaf_lean_oracle_template_self_test())))) {
-                print("alien-fuzz: Lean oracle template self-test failed");
-                1
-            } else {
-                let lean_skip = if al_truthy(&(self_test)) {
-                    ((!al_truthy(&(exp_lean_oracle))) && (lean_bin.is_none() || (!al_truthy(&(lean_tool_ok)))))
-                } else {
+                let self_test = cfg0.get("self-test");
+                let raw_cnt = cfg0.get("count");
+                let count = (if raw_cnt.is_none() { (if al_truthy(&(self_test)) { 15 } else { 25 }) } else { raw_cnt });
+                let raw_jb = cfg0.get("jit-batch");
+                let jit_n = (if raw_jb.is_none() { (if al_truthy(&(self_test)) { 40 } else { 60 }) } else { raw_jb });
+                let exp_lean_bin = cfg0.get("lean-bin");
+                let exp_lean_oracle = cfg0.get("lean-oracle");
+                let lean_tool = cfg0.get("lean");
+                let lean_tool_ok = xaf_executable_p(lean_tool);
+                let exp_lean_bin_bad = ((!exp_lean_bin.is_none()) && (!al_truthy(&(xaf_executable_p(exp_lean_bin)))));
+                let exp_lean_tool_bad = ((!exp_lean_tool.is_none()) && (!al_truthy(&(xaf_executable_p(exp_lean_tool)))));
+                let exp_ir_ver_bad = ((!exp_ir_ver.is_none()) && (!al_truthy(&(xaf_executable_p(exp_ir_ver)))));
+                let lean_bin = if (al_truthy(&(exp_lean_bin_bad)) ||
+                        ((!al_truthy(&(self_test))) && (!al_truthy(&(exp_lean_oracle))) && exp_lean_bin.is_none())) {
                     None
-                };
-                let lean_skip_why = (if lean_bin.is_none() { "lean not found" } else { "alien-lean not found" });
-                let ir_skip = (al_eq(ir_mode, sym("auto")) && (!al_truthy(&(ir_avail))));
-                let _lsk = if al_truthy(&(lean_skip)) {
-                    print(concat("[SKIP] Lean 4 differential oracle: ", lean_skip_why))
                 } else {
-                    None
+                    xaf_resolve_lean(exp_lean_bin)
                 };
-                let _isk = if al_truthy(&(ir_skip)) {
-                    print("[SKIP] Live IR CFG verifier: alien-ir-verify not found")
-                } else {
-                    None
-                };
-                let skip_banner = (if (al_truthy(&(lean_skip)) && al_truthy(&(ir_skip))) { concat(lean_skip_why, "; alien-ir-verify not found") } else { (if al_truthy(&(lean_skip)) { concat(lean_skip_why, "; Lean oracle NOT verified") } else { (if al_truthy(&(ir_skip)) { "alien-ir-verify not found; IR verification NOT run" } else { true }) }) });
-                let want_lean = if (!lean_bin.is_none()) {
-                    if al_truthy(&(lean_tool_ok)) {
-                        (if al_truthy(&(exp_lean_oracle)) { exp_lean_oracle } else { self_test })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let cfg1 = map_put(cfg0, "lean-bin", lean_bin);
-                let cfg2 = map_put(cfg1, "lean-oracle", want_lean);
-                let cfg = map_put(cfg2, "ir-verify", want_ir);
-                let td_res = xaf_mktemp_dir();
-                if head(td_res).is_none() {
-                    print(concat("alien-fuzz: ", tail(td_res)));
+                let ir_ver = cfg0.get("ir-verifier");
+                let ir_mode0 = cfg0.get("ir-verify-mode");
+                let ir_mode = (if (al_truthy(&(self_test)) && al_eq(ir_mode0, sym("auto"))) { sym("on") } else { ir_mode0 });
+                let ir_avail = xaf_executable_p(ir_ver);
+                let want_ir = (if al_eq(ir_mode, sym("on")) { true } else { (if al_eq(ir_mode, sym("off")) { None } else { ir_avail }) });
+                let comp = cfg0.get("compiler");
+                let opt_bin = cfg0.get("opt");
+                let eval_bin = cfg0.get("eval");
+                let air_eval_bin = cfg0.get("air-eval");
+                let jobs = cfg0.get("jobs");
+                if al_truthy(&(exp_lean_bin_bad)) {
+                    print(concat("alien-fuzz: --lean-bin not executable: ", exp_lean_bin));
+                    1
+                } else if al_truthy(&(exp_lean_tool_bad)) {
+                    print(concat("alien-fuzz: --lean not executable: ", exp_lean_tool));
+                    1
+                } else if al_truthy(&(exp_ir_ver_bad)) {
+                    print(concat("alien-fuzz: --ir-verifier not executable: ", exp_ir_ver));
+                    1
+                } else if (al_truthy(&(exp_lean_oracle)) && lean_bin.is_none()) {
+                    print("alien-fuzz: --lean-oracle requested but lean binary not found");
+                    1
+                } else if (al_truthy(&(exp_lean_oracle)) && (!al_truthy(&(lean_tool_ok)))) {
+                    print(concat("alien-fuzz: --lean-oracle requested but alien-lean not executable: ", lean_tool));
+                    1
+                } else if (!al_truthy(&(xaf_executable_p(comp)))) {
+                    print(concat("alien-fuzz: compiler not executable: ", comp));
+                    1
+                } else if (!al_truthy(&(xaf_executable_p(opt_bin)))) {
+                    print(concat("alien-fuzz: optimizer not executable: ", opt_bin));
+                    1
+                } else if (!al_truthy(&(xaf_executable_p(eval_bin)))) {
+                    print(concat("alien-fuzz: evaluator not executable: ", eval_bin));
+                    1
+                } else if (!al_truthy(&(xaf_executable_p(air_eval_bin)))) {
+                    print(concat("alien-fuzz: AIR evaluator not executable: ", air_eval_bin));
+                    1
+                } else if (al_eq(ir_mode, sym("on")) && (!al_truthy(&(ir_avail)))) {
+                    print(concat("alien-fuzz: --ir-verify enabled but verifier not executable: ", ir_ver));
+                    1
+                } else if (al_truthy(&(self_test)) && (!al_truthy(&(xaf_ir_summary_self_test())))) {
+                    print("alien-fuzz: IR summary parser self-test failed");
+                    1
+                } else if (al_truthy(&(self_test)) && (!al_truthy(&(xaf_lean_oracle_template_self_test())))) {
+                    print("alien-fuzz: Lean oracle template self-test failed");
                     1
                 } else {
-                    let td = tail(td_res);
-                    let tr = xa_try(
-                        (|| -> Vec<Val> {
-                            let (run_err, lean_c1, ir_c1, air_c1, t2_n, je_n): (Option<String>, i64, i64, i64, i64, i64) = if (jobs <= 1) {
-                            xaf_run_serial(cfg, td, self_test, count, jit_n)
-                        } else {
-                            xaf_run_parallel(cfg, td, self_test, count, jit_n, jobs)
-                        };
-                            vec![run_err, lean_c1, ir_c1, air_c1, t2_n, je_n]
-                        })
-                    );
-                    if (!(vecp(tr) && al_eq(al_at(tr, 0), sym("ok")))) {
-                        xaf_cleanup_and_exit(td, t0, None, concat("fuzz runtime error: ", (al_vec_get_or(tr, 1, None)).to_string()))
+                    let lean_skip = if al_truthy(&(self_test)) {
+                        ((!al_truthy(&(exp_lean_oracle))) && (lean_bin.is_none() || (!al_truthy(&(lean_tool_ok)))))
                     } else {
-                        let rv = al_at(tr, 1);
-                        let run_err = al_at(rv, 0);
-                        let lean_c1 = al_at(rv, 1);
-                        let ir_c1 = al_at(rv, 2);
-                        let air_c1 = al_at(rv, 3);
-                        let t2_n = al_at(rv, 4);
-                        let je_n = al_at(rv, 5);
-                        if (!run_err.is_none()) {
-                            xaf_cleanup_and_exit(td, t0, None, run_err)
+                        None
+                    };
+                    let lean_skip_why = (if lean_bin.is_none() { "lean not found" } else { "alien-lean not found" });
+                    let ir_skip = (al_eq(ir_mode, sym("auto")) && (!al_truthy(&(ir_avail))));
+                    let _lsk = if al_truthy(&(lean_skip)) {
+                        print(concat("[SKIP] Lean 4 differential oracle: ", lean_skip_why))
+                    } else {
+                        None
+                    };
+                    let _isk = if al_truthy(&(ir_skip)) {
+                        print("[SKIP] Live IR CFG verifier: alien-ir-verify not found")
+                    } else {
+                        None
+                    };
+                    let skip_banner = (if (al_truthy(&(lean_skip)) && al_truthy(&(ir_skip))) { concat(lean_skip_why, "; alien-ir-verify not found") } else { (if al_truthy(&(lean_skip)) { concat(lean_skip_why, "; Lean oracle NOT verified") } else { (if al_truthy(&(ir_skip)) { "alien-ir-verify not found; IR verification NOT run" } else { true }) }) });
+                    let want_lean = if (!lean_bin.is_none()) {
+                        if al_truthy(&(lean_tool_ok)) {
+                            (if al_truthy(&(exp_lean_oracle)) { exp_lean_oracle } else { self_test })
                         } else {
-                            let cur_n = (if al_truthy(&(self_test)) { xaf_list_len(xaf_curated_cases()) } else { 0 });
-                            let tot = al_wrap((al_wrap((cur_n + count)) + jit_n));
-                            xaf_cleanup_and_exit(td, t0, skip_banner, concat("cases=", tot.to_string(), " curated=", cur_n.to_string(), " random=", count.to_string(), " seed=", cfg.get("seed").to_string(), " lean_oracles=", lean_c1.to_string(), (if al_truthy(&(lean_skip)) { concat("(SKIPPED: ", lean_skip_why, ")") } else { "" }), " air_eval=", air_c1.to_string(), " ir_verified=", ir_c1.to_string(), (if al_truthy(&(ir_skip)) { "(SKIPPED: alien-ir-verify not found)" } else { "" }), " jit_batch=", jit_n.to_string(), " tier2_seccomp=", t2_n.to_string(), " jit_eval=", je_n.to_string(), " mismatches=0 crashes=0"))
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let cfg1 = map_put(cfg0, "lean-bin", lean_bin);
+                    let cfg2 = map_put(cfg1, "lean-oracle", want_lean);
+                    let cfg = map_put(cfg2, "ir-verify", want_ir);
+                    let td_res = xaf_mktemp_dir();
+                    if head(td_res).is_none() {
+                        print(concat("alien-fuzz: ", tail(td_res)));
+                        1
+                    } else {
+                        let td = tail(td_res);
+                        let tr = xa_try(
+                            (|| -> Vec<Val> {
+                                let (run_err, lean_c1, ir_c1, air_c1, t2_n, je_n): (Option<String>, i64, i64, i64, i64, i64) = if (jobs <= 1) {
+                                xaf_run_serial(cfg, td, self_test, count, jit_n)
+                            } else {
+                                xaf_run_parallel(cfg, td, self_test, count, jit_n, jobs)
+                            };
+                                vec![run_err, lean_c1, ir_c1, air_c1, t2_n, je_n]
+                            })
+                        );
+                        if (!(vecp(tr) && al_eq(al_at(tr, 0), sym("ok")))) {
+                            xaf_cleanup_and_exit(td, t0, None, concat("fuzz runtime error: ", (al_vec_get_or(tr, 1, None)).to_string()))
+                        } else {
+                            let rv = al_at(tr, 1);
+                            let run_err = al_at(rv, 0);
+                            let lean_c1 = al_at(rv, 1);
+                            let ir_c1 = al_at(rv, 2);
+                            let air_c1 = al_at(rv, 3);
+                            let t2_n = al_at(rv, 4);
+                            let je_n = al_at(rv, 5);
+                            if (!run_err.is_none()) {
+                                xaf_cleanup_and_exit(td, t0, None, run_err)
+                            } else {
+                                let cur_n = (if al_truthy(&(self_test)) { xaf_list_len(xaf_curated_cases()) } else { 0 });
+                                let tot = al_wrap((al_wrap((cur_n + count)) + jit_n));
+                                xaf_cleanup_and_exit(td, t0, skip_banner, concat("cases=", tot.to_string(), " curated=", cur_n.to_string(), " random=", count.to_string(), " seed=", cfg.get("seed").to_string(), " lean_oracles=", lean_c1.to_string(), (if al_truthy(&(lean_skip)) { concat("(SKIPPED: ", lean_skip_why, ")") } else { "" }), " air_eval=", air_c1.to_string(), " ir_verified=", ir_c1.to_string(), (if al_truthy(&(ir_skip)) { "(SKIPPED: alien-ir-verify not found)" } else { "" }), " jit_batch=", jit_n.to_string(), " tier2_seccomp=", t2_n.to_string(), " jit_eval=", je_n.to_string(), " mismatches=0 crashes=0"))
+                            }
                         }
                     }
                 }

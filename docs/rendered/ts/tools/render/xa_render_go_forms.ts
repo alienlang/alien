@@ -104,7 +104,14 @@ export function xarGoLetPrepLoop(bnds: unknown, outerEnv: unknown, env: unknown,
     const [sym_2, hasTy, ty] = xarSplitLetLhs(lhs);
     const [nm, env2] = xarGoEnvAllocWild(sym_2, env);
     const tyS = (al_truthy(hasTy) ? xarGoRenderType(ty, xarEnvKw(env), outerEnv, stbl) : null);
-    const ity = ((tyS === null) ? xarT15GoLetInferredTy(rhs, outerEnv, stbl) : tyS);
+    const ity = (
+      (tyS === null)
+        ? al_or(
+          xarT18GoLetType(sym_2, rhs, outerEnv, stbl),
+          () => xarT15GoLetInferredTy(rhs, outerEnv, stbl)
+        )
+        : tyS
+    );
     const stbl2 = (
       ((!(stbl === null)) && stringp(ity) && (!(al_equal(nm, "_"))) && (!(al_equal(ity, "any"))))
         ? mapPut(stbl, ("__go_ltype_" + nm), ity)

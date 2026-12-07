@@ -1150,10 +1150,10 @@ xal_translate_program_roots(Forms0, ModName, UsePre, Roots) ->
                     false -> [true]
                 end
             end
-        ))(nforms(
-            case al_truthy(xal_mnorm_needed_p(Forms0, nil)) of
-                true -> xal_mnorm_eval(Forms0, nil);
-                false -> al_cons(true, Forms0)
+        ))(t18f(xal_t18a_desugar(Forms0)), nforms(
+            case al_truthy(xal_mnorm_needed_p(t18f, nil)) of
+                true -> xal_mnorm_eval(t18f, nil);
+                false -> al_cons(true, t18f)
             end
         ), a__pc(xal_t9c_precheck_raw(nforms)), mforms(xal_expand_modules(nforms)), t15(xal_t15_desugar(mforms)), tforms(xal_t9c_desugar(al_at(t15, 0))), forms1(xal_expand_thread_forms(tforms)), forms(
             case (Roots =:= nil orelse Roots =:= []) of

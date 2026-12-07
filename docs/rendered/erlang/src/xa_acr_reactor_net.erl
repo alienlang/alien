@@ -738,7 +738,7 @@ xa_acr_reactor_unix_write_routines() ->
                             ],
                             ['call-void', "rt_acr_reactor_del_fd", fd, 1],
                             ['sys-void', close, fd],
-                            [ret, ['if', ['!=', ok, 0], [true], [nil]]]
+                            [ret, ['if', ['!=', ok, 0], ['$alien:sym:true'], [nil]]]
                         ]
                     ]
                 ]
@@ -791,7 +791,7 @@ xa_acr_reactor_unix_write_routines() ->
                     ['call-void', "rt_acr_reactor_cancel_key", ['or', [shl, 1, 62], ['+', uh, 1]]],
                     ['call-void', "rt_acr_reactor_del_fd", fd, 1],
                     ['sys-void', close, fd],
-                    [ret, [true]]
+                    [ret, ['$alien:sym:true']]
                 ]
             ]
         ]
@@ -1298,7 +1298,7 @@ xa_acr_reactor_tcp_owner_routines() ->
                             [[seen, i64], [ok, b1]],
                             [cas, i64, ['i64->ptr', at], 0, ew, nw],
                             ['call-void', "rt_acr_tcp_fd_put", th],
-                            [ret, ['if', ok, [true], [nil]]]
+                            [ret, ['if', ok, ['$alien:sym:true'], [nil]]]
                         ]
                     ]
                 ]
@@ -2307,10 +2307,10 @@ xa_acr_reactor_tcp_sendfile_routines() ->
                     [[th, i64, [sar, fw, 3]], [fd, i64, [call, "rt_acr_tcp_fd_take", th]]],
                     ['if', ['<', fd, 0], [ret, [nil]]],
                     ['call-void', "rt_acr_reactor_cancel_key_fd", ['+', th, 1], fd],
-                    ['if', ['!=', [call, "rt_acr_upb_accept_close", th, fd], 0], [ret, [true]]],
+                    ['if', ['!=', [call, "rt_acr_upb_accept_close", th, fd], 0], [ret, ['$alien:sym:true']]],
                     ['sys-void', shutdown, fd, 2],
                     ['call-void', "rt_acr_tcp_fd_put", th],
-                    [ret, [true]]
+                    [ret, ['$alien:sym:true']]
                 ]
             ]
         ]
@@ -4085,7 +4085,7 @@ xa_acr_reactor_v6_udp_gso_routines() ->
                             'let',
                             [[rc, i64, [sys, setsockopt, fd, 17, 104, opt_i, 4]]],
                             ['call-void', "rt_acr_tcp_fd_put", th],
-                            [ret, ['if', ['==', rc, 0], [true], [nil]]]
+                            [ret, ['if', ['==', rc, 0], ['$alien:sym:true'], [nil]]]
                         ]
                     ]
                 ]

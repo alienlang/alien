@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 172 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_lit_nil/1, xar_lit_true/1, xar_lit_false/1, xar_render_int_lit/2, xar_bool_head_p/1, xar_static_bool_p/2, xar_truthy_call/2, xar_not_str/2, xar_cond_op/2, xar_render_cond_list/5, xar_cmp_head_p/1, xar_wrap_al_bool/2, xar_raw_bool_call_p/2, xar_py_num_eq_chain/2, xar_render_raw_bool_call/6, xar_render_cond/4, xar_atom_expr_p/1, xar_all_static_bool_p/2, xar_fmt_cond_expr/4, xar_andor_value_str/9, xar_render_andor_tail/5, xar_render_andor/5, xar_fx_wrap/1, xar_fx_wrap_op_p/1, xar_helper_names/0, xar_helpers_used_loop/3, xar_prelude_py/1, xar_prelude_js/2, xar_prelude_rust/1, xar_drop_name/2, xar_render_prelude/2, xar_wrap_recv/1, xar_f64_lit/2, xar_num_lit/2, xar_finite_f64_p/1, xar_render_quote_list/3, xar_fold_cons_pair/2, xar_render_quote/2, xar_render_qq_list/7, xar_render_qq/5, xar_render_expr_list/5, xar_infix_op/2, xar_render_infix/5, xar_render_helper_fold/3, xar_render_infix_raw/5, xar_render_cond_expr_loop/4, xar_render_progn_expr/4, xar_py_bind_unique/4, xar_py_let_expr_prep/6, xar_py_fmt_iife_lambda/3, xar_py_let_expr/4, xar_py_letstar_expr/4, xar_py_mvlet_expr/5, xar_case_default_p/1, xar_case_keys/1, xar_py_case_key_cond/3, xar_py_case_key_checks/4, xar_py_case_expr_loop/4, xar_fmt_untyped_params/4, xar_any_nonnull_p/1, xar_fmt_ts_lambda_params/4, xar_fmt_rust_lambda_params/4, xar_render_lambda_expr/5, xar_render_compound_expr/4, xar_render_map_pairs/3, xar_render_map_expr/4, xar_wrap_rust_box_args/3, xar_special_head_p/1, xar_thread_bad_head_p/1, xar_thread_step_ok_p/1, xar_thread_used_loop/2, xar_thread_fresh/3, xar_thread_apply_step/2, xar_desugar_thread_steps/6, xar_desugar_thread/2, xar_py_float_vals/3, xar_render_builtin_expr/4, xar_varfn_fixed_k/3, xar_rust_pack_args_loop/3, xar_rust_pack_args/2, xar_varfn_call_k/4, xar_resolve_adt_var_bare/3, xar_adt_var_qual_p/4, xar_resolve_adt_var/3, xar_adt_ctor_head_p/3, xar_adt_zero_field_in_p/3, xar_stbl_resolve_key/3, xar_stbl_has_in_p/3, xar_stbl_get_fields_in/3, xar_stbl_get_field_tys_in/3, xar_render_expr/4, xar_pat_expr_cond_in/4, xar_pat_collect_binds_in/6, xar_pat_collect_list_binds_in/6, xar_pat_collect_vec_binds_in/7, xar_pat_collect_struct_binds_in/7, xar_pat_bind_vars_in/4, xar_pats_bind_vars_in/4, xar_map_same_keys_loop/2, xar_map_same_keys_p/2, xar_or_same_vars_loop/4, xar_or_same_vars_in_p/3, xar_shared_add_vars/3, xar_pat_has_or_binds_in_p/3, xar_pats_has_or_binds_in_p/3, xar_pat_cart_prepend_one/3, xar_pat_cart_prepend/3, xar_pat_expand_args/3, xar_pat_wrap_head/3, xar_pat_expand_or_list/4, xar_pat_expand_ors_in/3, xar_or_plain_clauses/3, xar_negate_cond_list/3, xar_prepend_prev_negs/3, xar_split_match_clause/1, xar_split_recv_clauses/2, xar_pat_is_adt_in_p/3, xar_pats_any_adt_in_p/3, xar_match_adt_in_p/3, xar_py_wrap_pat_guard/4, xar_py_match_expr_or_alts/9, xar_py_match_expr_loop/5, xar_py_recv_match_expr/3, xar_py_wrap_pat_binds/4, xar_py_pat_binds_prep/4, xar_py_pat_is_var_in_p/3, xar_py_pat_has_binds_in_p/3, xar_py_pats_any_bind_in_p/3, xar_py_cons_flatten/4, xar_py_pat_can_match_in_p/4, xar_py_pats_can_match_in_p/4, xar_py_pats_can_match_or_in_p/4, xar_py_pats_no_quote_p/1, xar_py_match_all_ok_loop/4, xar_py_match_all_ok_in_p/3, xar_py_fresh_temp/2, xar_str_list_has_p/2, xar_py_star_norm_lines/3, xar_py_star_guard_args/2, xar_py_compile_pat_in/7, xar_py_compile_pat_list_in/8, xar_py_compile_pat/5, xar_render_py_match_clauses/7, xar_rust_and_parts/1, xar_rust_keep_nontrivial/2, xar_emit_pat_binds/5, xar_collect_guard_bind_parts/5, xar_render_guard_with_binds/5, xar_if_pat_cond/6, xar_render_if_match_or_guarded/14, xar_fmt_if_hdr/4, xar_render_js_ret_match_clauses/8, xar_render_if_match_clauses/10, xar_rust_pat_ok_in_p/4, xar_rust_pats_ok_in_p/4, xar_rust_match_all_ok_in_p/3, xar_rust_compile_pat_in/4, xar_rust_struct_pat_items/7, xar_rust_compile_struct_pat/7, xar_rust_compile_pat_list_in/5, xar_rust_compile_pat/3, xar_render_rust_match_clauses/8]).
+-export([xar_lit_nil/1, xar_lit_true/1, xar_lit_false/1, xar_render_int_lit/2, xar_bool_head_p/1, xar_static_bool_p/2, xar_truthy_call/2, xar_not_str/2, xar_cond_op/2, xar_render_cond_list/5, xar_cmp_head_p/1, xar_wrap_al_bool/2, xar_raw_bool_call_p/2, xar_py_num_eq_chain/2, xar_render_raw_bool_call/6, xar_render_cond/4, xar_atom_expr_p/1, xar_all_static_bool_p/2, xar_fmt_cond_expr/4, xar_andor_value_str/9, xar_render_andor_tail/5, xar_render_andor/5, xar_fx_wrap/1, xar_fx_wrap_op_p/1, xar_helper_names/0, xar_helpers_used_loop/3, xar_prelude_py/1, xar_prelude_js/2, xar_prelude_rust/1, xar_drop_name/2, xar_render_prelude/2, xar_wrap_recv/1, xar_f64_lit/2, xar_num_lit/2, xar_finite_f64_p/1, xar_render_quote_list/3, xar_fold_cons_pair/2, xar_render_quote/2, xar_render_qq_list/7, xar_render_qq/5, xar_render_expr_list/5, xar_infix_op/2, xar_render_infix/5, xar_render_helper_fold/3, xar_render_infix_raw/5, xar_render_cond_expr_loop/4, xar_render_progn_expr/4, xar_py_bind_unique/4, xar_py_let_expr_prep/6, xar_py_fmt_iife_lambda/3, xar_py_let_expr/4, xar_py_letstar_expr/4, xar_py_mvlet_expr/5, xar_case_default_p/1, xar_case_keys/1, xar_py_case_key_cond/3, xar_py_case_key_checks/4, xar_py_case_expr_loop/4, xar_fmt_untyped_params/4, xar_any_nonnull_p/1, xar_fmt_ts_lambda_params/4, xar_fmt_rust_lambda_params/4, xar_render_lambda_expr/5, xar_render_compound_expr/4, xar_render_map_pairs/3, xar_render_map_expr/4, xar_wrap_rust_box_args/3, xar_special_head_p/1, xar_thread_bad_head_p/1, xar_thread_step_ok_p/1, xar_thread_used_loop/2, xar_thread_fresh/3, xar_thread_apply_step/2, xar_desugar_thread_steps/6, xar_desugar_thread/2, xar_py_float_vals/3, xar_render_builtin_expr/4, xar_varfn_fixed_k/3, xar_rust_pack_args_loop/3, xar_rust_pack_args/2, xar_varfn_call_k/4, xar_resolve_adt_var_bare/3, xar_adt_var_qual_p/4, xar_resolve_adt_var/3, xar_adt_ctor_head_p/3, xar_adt_zero_field_in_p/3, xar_stbl_resolve_key/3, xar_stbl_has_in_p/3, xar_stbl_get_fields_in/3, xar_stbl_get_field_tys_in/3, xar_render_expr/4, xar_pjtr_m_pat_struct_in/7, xar_pat_expr_cond_in/4, xar_pat_collect_binds_in/6, xar_pat_collect_list_binds_in/6, xar_pat_collect_vec_binds_in/7, xar_pat_collect_struct_binds_in/7, xar_pat_bind_vars_in/4, xar_pats_bind_vars_in/4, xar_map_same_keys_loop/2, xar_map_same_keys_p/2, xar_or_same_vars_loop/4, xar_or_same_vars_in_p/3, xar_shared_add_vars/3, xar_pat_has_or_binds_in_p/3, xar_pats_has_or_binds_in_p/3, xar_pat_cart_prepend_one/3, xar_pat_cart_prepend/3, xar_pat_expand_args/3, xar_pat_wrap_head/3, xar_pat_expand_or_list/4, xar_pat_expand_ors_in/3, xar_or_plain_clauses/3, xar_negate_cond_list/3, xar_prepend_prev_negs/3, xar_split_match_clause/1, xar_split_recv_clauses/2, xar_pat_is_adt_in_p/3, xar_pats_any_adt_in_p/3, xar_match_adt_in_p/3, xar_py_wrap_pat_guard/4, xar_py_match_expr_or_alts/9, xar_py_match_expr_loop/5, xar_py_recv_match_expr/3, xar_py_wrap_pat_binds/4, xar_py_pat_binds_prep/4, xar_py_pat_is_var_in_p/3, xar_py_pat_has_binds_in_p/3, xar_py_pats_any_bind_in_p/3, xar_py_cons_flatten/4, xar_py_pat_can_match_in_p/4, xar_py_pats_can_match_in_p/4, xar_py_pats_can_match_or_in_p/4, xar_py_pats_no_quote_p/1, xar_py_match_all_ok_loop/4, xar_py_match_all_ok_in_p/3, xar_py_fresh_temp/2, xar_str_list_has_p/2, xar_py_star_norm_lines/3, xar_py_star_guard_args/2, xar_py_compile_pat_in/7, xar_py_compile_pat_list_in/8, xar_py_compile_pat/5, xar_render_py_match_clauses/7, xar_rust_and_parts/1, xar_rust_keep_nontrivial/2, xar_emit_pat_binds/5, xar_collect_guard_bind_parts/5, xar_render_guard_with_binds/5, xar_if_pat_cond/6, xar_render_if_match_or_guarded/14, xar_fmt_if_hdr/4, xar_render_js_ret_match_clauses/8, xar_render_if_match_clauses/10, xar_rust_pat_ok_in_p/4, xar_rust_pats_ok_in_p/4, xar_rust_match_all_ok_in_p/3, xar_rust_compile_pat_in/4, xar_rust_struct_pat_items/7, xar_rust_compile_struct_pat/7, xar_rust_compile_pat_list_in/5, xar_rust_compile_pat/3, xar_render_rust_match_clauses/8]).
 
 %% Return true when `x` equals any of the given string literals (evaluating `x` once).
 % @macro
@@ -296,29 +296,32 @@ xar_render_cond(Expr, Env, Stbl, Lang) ->
         false -> nil
     end,
     N = xar_proper_list_len(Args),
-    case ((not al_truthy(Local)) andalso (Hn =:= "not") andalso (N =:= 1)) of
-        true -> xar_not_str(xar_render_cond(al_car(Args), Env, Stbl, Lang), Lang);
-        false -> case ((not al_truthy(Local)) andalso al_truthy(xar_str_eq2(Hn, "and", "or")) andalso (N >= 2)) of
-            true -> xar_fmt_bin_chain(
-                xar_render_cond_list(Args, Env, Stbl, Lang, nil),
-                xar_cond_op(Hn, Lang),
-                xar_lang_unit(Lang),
-                96
-            );
-            false -> Rb = case ((not al_truthy(Local)) andalso
-                (is_list(Expr) andalso Expr =/= []) andalso
-                is_atom(al_car(Expr))) of
-                true -> xar_render_raw_bool_call(Hn, Args, N, Env, Stbl, Lang);
-                false -> nil
-            end,
-            case (not (Rb =:= nil orelse Rb =:= [])) of
-                true -> Rb;
-                false ->
-                    S = xar_render_expr(Expr, Env, Stbl, Lang),
-                    case al_truthy(xar_static_bool_p(Expr, Env)) of
-                        true -> S;
-                        false -> xar_truthy_call(S, Lang)
-                    end
+    case al_truthy(xar_t18_predicate_p(Expr)) of
+        true -> xar_t18_expr(Expr, Env, Stbl, Lang);
+        false -> case ((not al_truthy(Local)) andalso (Hn =:= "not") andalso (N =:= 1)) of
+            true -> xar_not_str(xar_render_cond(al_car(Args), Env, Stbl, Lang), Lang);
+            false -> case ((not al_truthy(Local)) andalso al_truthy(xar_str_eq2(Hn, "and", "or")) andalso (N >= 2)) of
+                true -> xar_fmt_bin_chain(
+                    xar_render_cond_list(Args, Env, Stbl, Lang, nil),
+                    xar_cond_op(Hn, Lang),
+                    xar_lang_unit(Lang),
+                    96
+                );
+                false -> Rb = case ((not al_truthy(Local)) andalso
+                    (is_list(Expr) andalso Expr =/= []) andalso
+                    is_atom(al_car(Expr))) of
+                    true -> xar_render_raw_bool_call(Hn, Args, N, Env, Stbl, Lang);
+                    false -> nil
+                end,
+                case (not (Rb =:= nil orelse Rb =:= [])) of
+                    true -> Rb;
+                    false ->
+                        S = xar_render_expr(Expr, Env, Stbl, Lang),
+                        case al_truthy(xar_static_bool_p(Expr, Env)) of
+                            true -> S;
+                            false -> xar_truthy_call(S, Lang)
+                        end
+                end
             end
         end
     end.
@@ -473,7 +476,8 @@ xar_helper_names() ->
         "al_int",
         "al_idx",
         "al_str",
-        "sym"
+        "sym",
+        "raise_err"
     ].
 
 %% Scan rendered output for `<helper>(` occurrences to emit only the prelude helpers actually
@@ -497,7 +501,7 @@ xar_helpers_used_loop(Hs, Body, Acc) ->
 xar_prelude_py(Used) ->
     xar_pjtr_m_prelude(
         Used,
-        [("sym")(("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n" ++ "    __slots__ = (\"name\",)\n" ++ "    def __init__(self, name): self.name = name\n" ++ "    def __repr__(self): return self.name\n" ++ "_al_syms = {}\n" ++ "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n")), ("al_truthy")("def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n"), ("al_bool")("def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n"), ("al_num_eq")("def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n"), ("al_or")("def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n"), ("al_eq")(("def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n" ++ "    if a is b: return True\n" ++ "    if (a is None or a is False) and (b is None or b is False): return True\n" ++ "    return True if (type(a) is int and type(b) is int and a == b) else None\n")), ("al_equal")(("def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n" ++ "    if a is b: return True\n" ++ "    if (a is None or a is False) and (b is None or b is False): return True\n" ++ "    if type(a) is not type(b): return None\n" ++ "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n" ++ "    if isinstance(a, dict):\n" ++ "        if len(a) != len(b): return None\n" ++ "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n" ++ "        for k, v in a.items():\n" ++ "            hit = bm.get((type(k), k))\n" ++ "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n" ++ "        return True\n" ++ "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n" ++ "    return True if a == b else None\n")), ("al_div")(("def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n" ++ "    if type(a) is int and type(b) is int: return a // b\n" ++ "    if type(a) is float and type(b) is float:\n" ++ "        if b == 0.0:\n" ++ "            if a == 0.0 or a != a: return float(\"nan\")\n" ++ "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n" ++ "        return a / b\n" ++ "    raise TypeError(\"Cannot mix integer and float operands\")\n")), ("al_int")(("def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n" ++ "    if type(x) is int: return x\n" ++ "    if type(x) is float:\n" ++ "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n" ++ "        return int(x)\n" ++ "    if type(x) is str:\n" ++ "        i, n = 0, len(x)\n" ++ "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n" ++ "        j = i + 1 if i < n and x[i] in \"+-\" else i\n" ++ "        k = j\n" ++ "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n" ++ "        return int(x[i:k]) if k > j else 0\n" ++ "    raise TypeError(\"int: unsupported operand\")\n")), ("al_at")(("def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n" ++ "    if v is None: return None\n" ++ "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n")), ("al_len")(("def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n" ++ "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n")), ("al_sub")(("def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n" ++ "    if not isinstance(s, str): return s[i:j]\n" ++ "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n")), ("al_vec_ref")("def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n"), ("al_map_get_or")(("def al_map_get_or(m, k, d):  # preserves nil values when key is present\n" ++ "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n" ++ "    return m[k] if k in m else d\n")), ("al_map_fold")(("def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry\n" ++ "    if not callable(fn): raise TypeError(\"map-fold: expected function\")\n" ++ "    if not isinstance(m, dict): raise TypeError(\"map-fold: expected map\")\n" ++ "    acc = init\n" ++ "    for k, v in m.items(): acc = fn(acc, k, v)\n" ++ "    return acc\n")), ("al_vec_get_or")(("def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n" ++ "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n" ++ "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n" ++ "    k = i + len(v) if i < 0 else i\n" ++ "    return v[k] if 0 <= k < len(v) else d\n")), ("al_list_head_or")(("def al_list_head_or(xs, d):  # head of list or default when empty\n" ++ "    if xs is None: return d\n" ++ "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n" ++ "    return d if len(xs) == 0 else xs[0]\n")), ("al_wrap")("def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n")]
+        [("sym")(("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n" ++ "    __slots__ = (\"name\",)\n" ++ "    def __init__(self, name): self.name = name\n" ++ "    def __repr__(self): return self.name\n" ++ "_al_syms = {}\n" ++ "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n")), ("raise_err")("class AlienError(RuntimeError): pass\ndef raise_err(message): raise AlienError(message)\n"), ("al_truthy")("def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n"), ("al_bool")("def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n"), ("al_num_eq")("def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n"), ("al_or")("def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n"), ("al_eq")(("def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n" ++ "    if a is b: return True\n" ++ "    if (a is None or a is False) and (b is None or b is False): return True\n" ++ "    return True if (type(a) is int and type(b) is int and a == b) else None\n")), ("al_equal")(("def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n" ++ "    if a is b: return True\n" ++ "    if (a is None or a is False) and (b is None or b is False): return True\n" ++ "    if type(a) is not type(b): return None\n" ++ "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n" ++ "    if isinstance(a, dict):\n" ++ "        if len(a) != len(b): return None\n" ++ "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n" ++ "        for k, v in a.items():\n" ++ "            hit = bm.get((type(k), k))\n" ++ "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n" ++ "        return True\n" ++ "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n" ++ "    return True if a == b else None\n")), ("al_div")(("def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n" ++ "    if type(a) is int and type(b) is int: return a // b\n" ++ "    if type(a) is float and type(b) is float:\n" ++ "        if b == 0.0:\n" ++ "            if a == 0.0 or a != a: return float(\"nan\")\n" ++ "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n" ++ "        return a / b\n" ++ "    raise TypeError(\"Cannot mix integer and float operands\")\n")), ("al_int")(("def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n" ++ "    if type(x) is int: return x\n" ++ "    if type(x) is float:\n" ++ "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n" ++ "        return int(x)\n" ++ "    if type(x) is str:\n" ++ "        i, n = 0, len(x)\n" ++ "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n" ++ "        j = i + 1 if i < n and x[i] in \"+-\" else i\n" ++ "        k = j\n" ++ "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n" ++ "        return int(x[i:k]) if k > j else 0\n" ++ "    raise TypeError(\"int: unsupported operand\")\n")), ("al_at")(("def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n" ++ "    if v is None: return None\n" ++ "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n")), ("al_len")(("def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n" ++ "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n")), ("al_sub")(("def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n" ++ "    if not isinstance(s, str): return s[i:j]\n" ++ "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n")), ("al_vec_ref")("def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n"), ("al_map_get_or")(("def al_map_get_or(m, k, d):  # preserves nil values when key is present\n" ++ "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n" ++ "    return m[k] if k in m else d\n")), ("al_map_fold")(("def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry\n" ++ "    if not callable(fn): raise TypeError(\"map-fold: expected function\")\n" ++ "    if not isinstance(m, dict): raise TypeError(\"map-fold: expected map\")\n" ++ "    acc = init\n" ++ "    for k, v in m.items(): acc = fn(acc, k, v)\n" ++ "    return acc\n")), ("al_vec_get_or")(("def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n" ++ "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n" ++ "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n" ++ "    k = i + len(v) if i < 0 else i\n" ++ "    return v[k] if 0 <= k < len(v) else d\n")), ("al_list_head_or")(("def al_list_head_or(xs, d):  # head of list or default when empty\n" ++ "    if xs is None: return d\n" ++ "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n" ++ "    return d if len(xs) == 0 else xs[0]\n")), ("al_wrap")("def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n")]
     ).
 
 %% Emit JS or TypeScript implementations of the referenced `al_*` and `sym` helpers (BigInt
@@ -1538,42 +1542,151 @@ xar_special_head_p(Hn) ->
 %% Reject special forms and declarations as `->>` pipeline steps, matching the compiler's thread-last
 %% expansion rules.
 xar_thread_bad_head_p(Hn) ->
-    ((Hn =:= "quote") orelse
-        (Hn =:= "__xa_vec_lit") orelse
-        (Hn =:= "if") orelse
-        (Hn =:= "cond") orelse
-        (Hn =:= "case") orelse
-        (Hn =:= "match") orelse
-        (Hn =:= "recv-match") orelse
-        (Hn =:= "let") orelse
-        (Hn =:= "let*") orelse
-        (Hn =:= "par-let") orelse
-        (Hn =:= "mv-let") orelse
-        (Hn =:= "bind") orelse
-        (Hn =:= "lambda") orelse
-        (Hn =:= "progn") orelse
-        (Hn =:= "and") orelse
-        (Hn =:= "or") orelse
-        (Hn =:= "def") orelse
-        (Hn =:= "defun") orelse
-        (Hn =:= "def-") orelse
-        (Hn =:= "defun-local") orelse
-        (Hn =:= "struct") orelse
-        (Hn =:= "defstruct") orelse
-        (Hn =:= "data") orelse
-        (Hn =:= "module") orelse
-        (Hn =:= "import") orelse
-        (Hn =:= "export") orelse
-        (Hn =:= "setq") orelse
-        (Hn =:= "defvar") orelse
-        (Hn =:= "while") orelse
-        (Hn =:= "with-arena") orelse
-        (Hn =:= "catch-return") orelse
-        (Hn =:= "return-val") orelse
-        (Hn =:= "values") orelse
-        (Hn =:= "future") orelse
-        (Hn =:= "map") orelse
-        (Hn =:= "->>")).
+    case (Hn =:= "quote") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Hn =:= "__xa_vec_lit") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Hn =:= "if") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (Hn =:= "cond") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (Hn =:= "case") of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case (Hn =:= "match") of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    case (Hn =:= "recv-match") of
+                                                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                        _ ->
+                                                            case (Hn =:= "let") of
+                                                                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                _ ->
+                                                                    case (Hn =:= "let*") of
+                                                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                        _ ->
+                                                                            case (Hn =:= "par-let") of
+                                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                _ ->
+                                                                                    case (Hn =:= "mv-let") of
+                                                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                        _ ->
+                                                                                            case (Hn =:= "bind") of
+                                                                                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                _ ->
+                                                                                                    case (Hn =:= "lambda") of
+                                                                                                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                                                                        _ ->
+                                                                                                            case (Hn =:= "progn") of
+                                                                                                                AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                                                                                                                _ ->
+                                                                                                                    case (Hn =:= "and") of
+                                                                                                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                                                                                        _ ->
+                                                                                                                            case (Hn =:= "or") of
+                                                                                                                                AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                                                                                                                                _ ->
+                                                                                                                                    case (Hn =:= "def") of
+                                                                                                                                        AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
+                                                                                                                                        _ ->
+                                                                                                                                            case (Hn =:= "defun") of
+                                                                                                                                                AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
+                                                                                                                                                _ ->
+                                                                                                                                                    case (Hn =:= "def-") of
+                                                                                                                                                        AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
+                                                                                                                                                        _ ->
+                                                                                                                                                            case (Hn =:= "defun-local") of
+                                                                                                                                                                AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                                                                                                                                                                _ ->
+                                                                                                                                                                    case (Hn =:= "struct") of
+                                                                                                                                                                        AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                                                                                                                                                                        _ ->
+                                                                                                                                                                            case (Hn =:= "defstruct") of
+                                                                                                                                                                                AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                                                                                                                                                                                _ ->
+                                                                                                                                                                                    case (Hn =:= "data") of
+                                                                                                                                                                                        AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                                                                                                                                                        _ ->
+                                                                                                                                                                                            case (Hn =:= "module") of
+                                                                                                                                                                                                AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                    case (Hn =:= "import") of
+                                                                                                                                                                                                        AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
+                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                            case (Hn =:= "export") of
+                                                                                                                                                                                                                AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
+                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                    case (Hn =:= "setq") of
+                                                                                                                                                                                                                        AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
+                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                            case (Hn =:= "defvar") of
+                                                                                                                                                                                                                                AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
+                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                    case (Hn =:= "while") of
+                                                                                                                                                                                                                                        AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
+                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                            case (Hn =:= "with-arena") of
+                                                                                                                                                                                                                                                AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
+                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                    case (Hn =:= "catch-return") of
+                                                                                                                                                                                                                                                        AlOr_31 when AlOr_31 =/= nil, AlOr_31 =/= false -> AlOr_31;
+                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                            case (Hn =:= "return-val") of
+                                                                                                                                                                                                                                                                AlOr_32 when AlOr_32 =/= nil, AlOr_32 =/= false -> AlOr_32;
+                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                    case (Hn =:= "values") of
+                                                                                                                                                                                                                                                                        AlOr_33 when AlOr_33 =/= nil, AlOr_33 =/= false -> AlOr_33;
+                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                            case (Hn =:= "future") of
+                                                                                                                                                                                                                                                                                AlOr_34 when AlOr_34 =/= nil, AlOr_34 =/= false -> AlOr_34;
+                                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                                    case (Hn =:= "map") of
+                                                                                                                                                                                                                                                                                        AlOr_35 when AlOr_35 =/= nil, AlOr_35 =/= false -> AlOr_35;
+                                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                                            case (Hn =:= "->>") of
+                                                                                                                                                                                                                                                                                                AlOr_36 when AlOr_36 =/= nil, AlOr_36 =/= false -> AlOr_36;
+                                                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                                                    xar_t18_binding_p(al_sym(Hn))
+                                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                    end
+                                                                                                                                                                                                            end
+                                                                                                                                                                                                    end
+                                                                                                                                                                                            end
+                                                                                                                                                                                    end
+                                                                                                                                                                            end
+                                                                                                                                                                    end
+                                                                                                                                                            end
+                                                                                                                                                    end
+                                                                                                                                            end
+                                                                                                                                    end
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
 
 %% Validate that a `->>` step is a callable symbol or proper call list whose head is not a disallowed
 %% special form.
@@ -2362,58 +2475,61 @@ xar_stbl_get_field_tys_in(Hn, Env, Stbl) ->
 %% Top-level expression renderer handling literals, symbols, zero-field ADT constructors, vectors,
 %% builtin forms, and indirect calls.
 xar_render_expr(Expr, Env, Stbl, Lang) ->
-    case (Expr =:= nil orelse Expr =:= []) of
-        true -> xar_lit_nil(Lang);
-        false -> case ((Expr =:= true) andalso al_null(maps:get("t", xar_env_rmap(Env), nil))) of
-            true -> xar_lit_true(Lang);
-            false -> case is_number(Expr) of
-                true -> xar_render_int_lit(Expr, Lang);
-                false -> case is_float(Expr) of
-                    true -> xar_f64_lit(Expr, Lang);
-                    false -> case is_list(Expr) of
-                        true -> xar_escape_str(Expr);
-                        false -> case is_atom(Expr) of
-                            true -> case (al_null(maps:get(al_str(Expr), xar_env_rmap(Env), nil)) andalso
-                                al_truthy(xar_adt_zero_field_in_p(Expr, Env, Stbl))) of
-                                true ->
-                                    {values, Ak, _Bk, _M, Tmod} = xar_resolve_adt_var(al_str(Expr), Env, Stbl),
-                                    Kw = xar_env_kw(Env),
-                                    Vname = xar_lookup_pascal_in(al_str(Expr), Env, Stbl, Kw, Lang),
-                                    case (Lang =:= "rust") of
-                                        true ->
-                                            EnumRaw = maps:get(Ak, Stbl, nil),
-                                            EnumKey = case (Tmod =:= nil orelse Tmod =:= []) of
-                                                true -> EnumRaw;
-                                                false -> (Tmod ++ "/" ++ EnumRaw)
-                                            end,
-                                            (xar_lookup_pascal_in(EnumKey, Env, Stbl, Kw, Lang) ++ "::" ++ Vname);
-                                        false -> (Vname ++ "()")
-                                    end;
-                                false -> xar_env_lookup_in(al_str(Expr), Env, Stbl, Lang)
-                            end;
-                            false -> case (is_tuple(Expr) andalso element(1, Expr) =:= al_vec) of
-                                true -> Vals = xar_render_expr_list(xar_vec_to_list(Expr), Env, Stbl, Lang, nil),
-                                xar_fmt_delim(
-                                    case (Lang =:= "rust") of
-                                        true -> "vec![";
-                                        false -> "["
-                                    end,
-                                    "]",
-                                    Vals,
-                                    xar_lang_unit(Lang),
-                                    nil,
-                                    100
-                                );
-                                false -> case (is_list(Expr) andalso Expr =/= []) of
-                                    true -> Hd = al_car(Expr),
-                                    case is_atom(Hd) of
-                                        true -> xar_render_builtin_expr(Expr, Env, Stbl, Lang);
-                                        false ->
-                                            Fn = xar_wrap_recv(xar_render_expr(Hd, Env, Stbl, Lang)),
-                                            Vals_1 = xar_render_expr_list(al_cdr(Expr), Env, Stbl, Lang, nil),
-                                            xar_fmt_delim((Fn ++ "("), ")", Vals_1, xar_lang_unit(Lang), nil, 100)
-                                    end;
-                                    false -> xar_lit_nil(Lang)
+    case al_truthy(xar_t18_marker_p(Expr)) of
+        true -> xar_t18_expr(Expr, Env, Stbl, Lang);
+        false -> case (Expr =:= nil orelse Expr =:= []) of
+            true -> xar_lit_nil(Lang);
+            false -> case ((Expr =:= true) andalso al_null(maps:get("t", xar_env_rmap(Env), nil))) of
+                true -> xar_lit_true(Lang);
+                false -> case is_number(Expr) of
+                    true -> xar_render_int_lit(Expr, Lang);
+                    false -> case is_float(Expr) of
+                        true -> xar_f64_lit(Expr, Lang);
+                        false -> case is_list(Expr) of
+                            true -> xar_escape_str(Expr);
+                            false -> case is_atom(Expr) of
+                                true -> case (al_null(maps:get(al_str(Expr), xar_env_rmap(Env), nil)) andalso
+                                    al_truthy(xar_adt_zero_field_in_p(Expr, Env, Stbl))) of
+                                    true ->
+                                        {values, Ak, _Bk, _M, Tmod} = xar_resolve_adt_var(al_str(Expr), Env, Stbl),
+                                        Kw = xar_env_kw(Env),
+                                        Vname = xar_lookup_pascal_in(al_str(Expr), Env, Stbl, Kw, Lang),
+                                        case (Lang =:= "rust") of
+                                            true ->
+                                                EnumRaw = maps:get(Ak, Stbl, nil),
+                                                EnumKey = case (Tmod =:= nil orelse Tmod =:= []) of
+                                                    true -> EnumRaw;
+                                                    false -> (Tmod ++ "/" ++ EnumRaw)
+                                                end,
+                                                (xar_lookup_pascal_in(EnumKey, Env, Stbl, Kw, Lang) ++ "::" ++ Vname);
+                                            false -> (Vname ++ "()")
+                                        end;
+                                    false -> xar_env_lookup_in(al_str(Expr), Env, Stbl, Lang)
+                                end;
+                                false -> case (is_tuple(Expr) andalso element(1, Expr) =:= al_vec) of
+                                    true -> Vals = xar_render_expr_list(xar_vec_to_list(Expr), Env, Stbl, Lang, nil),
+                                    xar_fmt_delim(
+                                        case (Lang =:= "rust") of
+                                            true -> "vec![";
+                                            false -> "["
+                                        end,
+                                        "]",
+                                        Vals,
+                                        xar_lang_unit(Lang),
+                                        nil,
+                                        100
+                                    );
+                                    false -> case (is_list(Expr) andalso Expr =/= []) of
+                                        true -> Hd = al_car(Expr),
+                                        case is_atom(Hd) of
+                                            true -> xar_render_builtin_expr(Expr, Env, Stbl, Lang);
+                                            false ->
+                                                Fn = xar_wrap_recv(xar_render_expr(Hd, Env, Stbl, Lang)),
+                                                Vals_1 = xar_render_expr_list(al_cdr(Expr), Env, Stbl, Lang, nil),
+                                                xar_fmt_delim((Fn ++ "("), ")", Vals_1, xar_lang_unit(Lang), nil, 100)
+                                        end;
+                                        false -> xar_lit_nil(Lang)
+                                    end
                                 end
                             end
                         end
@@ -2661,7 +2777,6 @@ xar_pjtr_m_pat_struct_fields_in(Fields, Args, Scrut, Env, Stbl, Lang, Acc) ->
     end.
 
 %% Compile a struct or ADT variant test with all non-trivial field sub-conditions.
-% local
 xar_pjtr_m_pat_struct_in(Hn, Fields, Args, Scrut, Env, Stbl, Lang) ->
     Kw = xar_stbl_kw(Stbl, Lang),
     Hdr = xar_lang_case(

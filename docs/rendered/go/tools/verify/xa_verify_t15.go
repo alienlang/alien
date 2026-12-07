@@ -1130,6 +1130,10 @@ func xanT15RwScoped(e any, wenv any, want any) any {
 		sr := xanT15RwExpr(alHead(alTail(e)), wenv, nil)
 		if (alAt(sr, 0) == nil) {
 			return sr
+		} else if (alEq(alHead(e), alSym("match")) &&
+			stringp(alAt(sr, 2)) &&
+			alTruthy(xanT18aT15ArmsP(alTail(alTail(e))))) {
+			return xanT18aT15Match(e, sr, wenv, want)
 		} else if alTruthy(xanT15ReckP(alAt(sr, 2))) {
 			return xanT15Bad("Unmodelled record operation: record value as a match or case scrutinee")
 		} else {

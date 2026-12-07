@@ -495,16 +495,17 @@ xae_recv_match_first_arm_d(Pcls, Msg, Menv, Lenv, Genv, IsAdt, SkRev, Q, Q0ok, D
             Res = xae_match_pat(xae_norm_top_pat(Pat, IsAdt), Msg, Lenv, Genv),
             case (Res =:= nil orelse Res =:= []) of
                 true -> xae_recv_match_first_arm_d(al_cdr(Pcls), Msg, Menv, Lenv, Genv, IsAdt, SkRev, Q, Q0ok, D);
-                false -> Mg = case ((xae_genv_hot_redef(Genv) =:= 0) andalso al_truthy(xae_lenv_has_hot_bi_p(al_cdr(Res), Lenv))) of
-                    true -> al_put(Genv, 16, 1);
-                    false -> Genv
+                false -> {values, Alenv, Ng0} = xae_t18_finish_arm_d(al_cdr(Res), Lenv, Genv, D),
+                Mg = case ((xae_genv_hot_redef(Ng0) =:= 0) andalso al_truthy(xae_lenv_has_hot_bi_p(Alenv, Lenv))) of
+                    true -> al_put(Ng0, 16, 1);
+                    false -> Ng0
                 end,
                 case (not al_truthy(Hasg)) of
-                    true -> {values, al_cons(al_cdr(Res), Body), Mg, SkRev, Q, nil, Q0ok};
+                    true -> {values, al_cons(Alenv, Body), Mg, SkRev, Q, nil, Q0ok};
                     false ->
                         Saved = xae_rev_append(SkRev, al_cons(Menv, Q)),
                         a___xa_recv_stash_put(Saved),
-                        {values, Gv, Ng} = xae_eval_nt_d(Guard, al_cdr(Res), Mg, D),
+                        {values, Gv, Ng} = xae_eval_nt_d(Guard, Alenv, Mg, D),
                         Post = a___xa_recv_stash_take(),
                         Nq0ok = case (Post =:= Saved) of
                             true -> Q0ok;
@@ -512,7 +513,7 @@ xae_recv_match_first_arm_d(Pcls, Msg, Menv, Lenv, Genv, IsAdt, SkRev, Q, Q0ok, D
                         end,
                         {values, Nsk, Nq, Stolen} = xae_recv_reconcile(Post, Saved, Menv, SkRev, Q),
                         case al_truthy(Gv) of
-                            true -> {values, al_cons(al_cdr(Res), Body), Ng, Nsk, Nq, Stolen, Nq0ok};
+                            true -> {values, al_cons(Alenv, Body), Ng, Nsk, Nq, Stolen, Nq0ok};
                             false -> case al_truthy(Stolen) of
                                 true -> {values, nil, Ng, Nsk, Nq, true, Nq0ok};
                                 false -> xae_recv_match_first_arm_d(al_cdr(Pcls), Msg, Menv, Lenv, Ng, IsAdt, Nsk, Nq, Nq0ok, D)
@@ -1393,9 +1394,13 @@ xae_eval_match_d(Args, Lenv, Genv, D) ->
         false ->
             {values, Scrut, Ng1} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
             Cls = al_cdr(Args),
-            IsAdt = xae_is_adt_match_p(Cls, xae_genv_structs(Ng1)),
-            xae_validate_match_clauses(Cls, Ng1, IsAdt),
-            xae_eval_match_clauses_d(Scrut, Cls, Lenv, Ng1, IsAdt, D)
+            Smap = xae_genv_structs(Ng1),
+            Mode = case al_truthy(xae_t18_typed_match_p(Cls, Smap)) of
+                true -> typed;
+                false -> xae_is_adt_match_p(Cls, Smap)
+            end,
+            xae_validate_match_clauses(Cls, Ng1, Mode, xae_t18_lenv_tpset(Lenv)),
+            xae_eval_match_clauses_d(Scrut, Cls, Lenv, Ng1, Mode, D)
     end.
 
 %% Dispatch internal builtin names after evaluating operands in order.
@@ -1514,11 +1519,13 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
         '__xae_b_tcon_chk' -> xae_eval_trait_check_form(Args, Lenv, Genv);
         match -> xae_eval_match_d(Args, Lenv, Genv, D);
         'recv-match' -> xae_eval_recv_match_d(Args, Lenv, Genv, D);
+        AlCase_7 when AlCase_7 =:= 'if-some'; AlCase_7 =:= 'when-some' -> xae_t18_eval_some_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
+        AlCase_8 when AlCase_8 =:= 'if-match'; AlCase_8 =:= 'when-match' -> xae_t18_eval_ifmatch_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
         module -> xae_raise("Module error: module must be at top level");
         import -> xae_raise("Module error: import must be at top level");
         '__xa_vec_lit' -> {values, al_apply(vec, Args), Genv};
-        AlCase_7 when AlCase_7 =:= '__xae_b_vec'; AlCase_7 =:= '__xae_b_vecp'; AlCase_7 =:= '__xae_b_vec-len'; AlCase_7 =:= '__xae_b_vec-ref'; AlCase_7 =:= '__xae_b_vec-set'; AlCase_7 =:= '__xae_b_plain-vec-p'; AlCase_7 =:= '__xae_b_raw-f64-struct-p'; AlCase_7 =:= '__xae_b_raw-i64-struct-p'; AlCase_7 =:= '__xae_b_eq'; AlCase_7 =:= '__xae_b_fx='; AlCase_7 =:= '__xae_b_fx>='; AlCase_7 =:= '__xae_b_fx<'; AlCase_7 =:= '__xae_b_fx-'; AlCase_7 =:= '__xae_b_fx+'; AlCase_7 =:= '__xae_b_>='; AlCase_7 =:= '__xae_b_<'; AlCase_7 =:= '__xae_b_numberp' -> xae_eval_internal_builtin_d(Hd, Args, Lenv, Genv, D);
-        AlCase_8 when AlCase_8 =:= fxshl; AlCase_8 =:= fxshr -> xae_eval_literal_shift_d(Hd, Args, Lenv, Genv, D);
+        AlCase_9 when AlCase_9 =:= '__xae_b_vec'; AlCase_9 =:= '__xae_b_vecp'; AlCase_9 =:= '__xae_b_vec-len'; AlCase_9 =:= '__xae_b_vec-ref'; AlCase_9 =:= '__xae_b_vec-set'; AlCase_9 =:= '__xae_b_plain-vec-p'; AlCase_9 =:= '__xae_b_raw-f64-struct-p'; AlCase_9 =:= '__xae_b_raw-i64-struct-p'; AlCase_9 =:= '__xae_b_eq'; AlCase_9 =:= '__xae_b_fx='; AlCase_9 =:= '__xae_b_fx>='; AlCase_9 =:= '__xae_b_fx<'; AlCase_9 =:= '__xae_b_fx-'; AlCase_9 =:= '__xae_b_fx+'; AlCase_9 =:= '__xae_b_>='; AlCase_9 =:= '__xae_b_<'; AlCase_9 =:= '__xae_b_numberp' -> xae_eval_internal_builtin_d(Hd, Args, Lenv, Genv, D);
+        AlCase_10 when AlCase_10 =:= fxshl; AlCase_10 =:= fxshr -> xae_eval_literal_shift_d(Hd, Args, Lenv, Genv, D);
         _ -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
     end.
 
@@ -1772,6 +1779,10 @@ xae_thread_bad_head_p(Hn) ->
         (Hn =:= "case") orelse
         (Hn =:= "match") orelse
         (Hn =:= "recv-match") orelse
+        (Hn =:= "if-some") orelse
+        (Hn =:= "when-some") orelse
+        (Hn =:= "if-match") orelse
+        (Hn =:= "when-match") orelse
         (Hn =:= "let") orelse
         (Hn =:= "let*") orelse
         (Hn =:= "par-let") orelse

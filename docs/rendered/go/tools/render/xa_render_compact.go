@@ -2539,7 +2539,7 @@ func xarPyNeedsFutureAnnP(body any, stbl any) any {
 // injective mangling, PascalCase collision fix, TS import disambiguation, banner, body, minimal
 // `al_*` prelude, and UTF-8 byte escaping.
 func xarRenderProgramWithCases(forms0 any, lang any, annotate any, cases any, docmap any) any {
-	forms := func() any { if alEqual(lang, "compact") { return forms0 }; return xarMnormForms(xarFfiCbNormForms(forms0), lang) }()
+	forms := func() any { if alEqual(lang, "compact") { return forms0 }; return xarMnormForms(xarFfiCbNormForms(xarT18Forms(forms0, lang)), lang) }()
 	return xarRenderProgramDispatch(forms, lang, annotate, cases, docmap)
 }
 
