@@ -635,10 +635,10 @@ func xcaUbfx(a any, w int64) any {
 }
 
 // Signed bitfield extract: sxtb/sxth/sxtw (immr = 0) keep the low imms+1 known bits; the result of a field no wider
-// than 60 bits is a fixnum.
+// than 61 bits is a fixnum (a signed 61-bit field spans exactly the fixnum range).
 func xcaSext(a any, immr int64, imms int64) any {
 	w := alWrap((alWrap((imms - immr)) + 1))
-	fx_2 := ((imms >= immr) && (w <= 60))
+	fx_2 := ((imms >= immr) && (w <= 61))
 	if (immr == 0) {
 		m := func() any { if (w >= 16) { return 65535 }; return alWrap((alWrap(alShl(1, w)) - 1)) }()
 		return xcaKeepRs(xctMk(xctS(a), (xctKz(a) & m), (xctKo(a) & m), nil, fx_2, nil, nil), a)
@@ -765,6 +765,9 @@ func xcaStepMov(c XaiCfgMap, st any, ins any, idx int64) any {
 	s := nth(2, ins)
 	if (d == 31) {
 		return alValues(c, xcbSet(st, 31, xcbReg(st, s)), 0, nil)
+	} else if ((s == 27) && alTruthy(xctHpRegP(xcbReg(st, 27)))) {
+		c2, av := xctHpCopy(c, idx)
+		return alValues(c2, xcbSetVn(st, d, av, xcbFresh(idx)), 0, nil)
 	} else {
 		return alValues(c, xcbSetVn(st, d, xcbReg(st, s), xcbVn(st, s)), 0, nil)
 	}

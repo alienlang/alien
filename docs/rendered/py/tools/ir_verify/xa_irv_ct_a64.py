@@ -450,10 +450,10 @@ def xca_ubfx(a, w: int):
     return xct_with_nn(r)
 
 # Signed bitfield extract: sxtb/sxth/sxtw (immr = 0) keep the low imms+1 known bits; the result of a field no wider
-# than 60 bits is a fixnum.
+# than 61 bits is a fixnum (a signed 61-bit field spans exactly the fixnum range).
 def xca_sext(a, immr: int, imms: int):
     w = al_wrap((al_wrap((imms - immr)) + 1))
-    fx = (al_bool((imms >= immr)) and al_bool((w <= 60)))
+    fx = (al_bool((imms >= immr)) and al_bool((w <= 61)))
     if al_num_eq(immr, 0):
         m = (65535 if (w >= 16) else al_wrap((al_wrap((1 << (w & 63))) - 1)))
         return xca_keep_rs(xct_mk(xct_s(a), (xct_kz(a) & m), (xct_ko(a) & m), None, fx, None, None), a)
@@ -536,6 +536,9 @@ def xca_step_mov(c: XaiCfgMap, st, ins, idx: int):
     s = nth(2, ins)
     if al_num_eq(d, 31):
         return (c, xcb_set(st, 31, xcb_reg(st, s)), 0, None)
+    elif (al_num_eq(s, 27) and al_truthy(xct_hp_reg_p(xcb_reg(st, 27)))):
+        c2, av = xct_hp_copy(c, idx)
+        return (c2, xcb_set_vn(st, d, av, xcb_fresh(idx)), 0, None)
     else:
         return (c, xcb_set_vn(st, d, xcb_reg(st, s), xcb_vn(st, s)), 0, None)
 
