@@ -253,6 +253,54 @@ static cublasStatus_t rt_cublas_classic_gemm(RtState *st, const RtSlot *a, const
                                    &beta, cp, dt, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 }
 
+/* Classic-cuBLAS capture discipline shared by GEMM and BMM: inside a capture the handle records against a private
+ * graph workspace (split-K or batched kernels may use one even on a cold shape), never the eager stream's pool that
+ * a replay could overlap; eager calls bank graph workspaces for later captures. Returns false (graph marked failed)
+ * when no private workspace is available; *graph_ws / *original are what rt_cublas_capture_ws_end restores. */
+static bool rt_cublas_capture_ws_begin(RtState *st, CUdeviceptr *graph_ws, CUdeviceptr *original, const char *what,
+                                       char *errbuf, size_t errsz) {
+    CublasApi *cb = &st->cublas;
+    *graph_ws = 0;
+    *original = 0;
+    if (st->cu.is_capturing && !st->cu.is_mock) {
+        if (!cb->cublasSetWorkspace_v2) {
+            rt_cgraph_mark_failed(st);
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS %s capture requires cublasSetWorkspace_v2", what);
+            return false;
+        }
+        *graph_ws = rt_cublaslt_classic_graph_workspace(st);
+        if (!*graph_ws) {
+            rt_cgraph_mark_failed(st);
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS %s capture needs a private workspace; warm it first", what);
+            return false;
+        }
+        *original = rt_cublas_stream_workspace(cb, st->cu.stream);
+        if (cb->cublasSetWorkspace_v2(cb->handle, (void *)(uintptr_t)*graph_ws, RT_CUBLAS_WORKSPACE_BYTES) !=
+            CUBLAS_STATUS_SUCCESS) {
+            rt_cgraph_mark_failed(st);
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS %s could not bind its graph workspace", what);
+            return false;
+        }
+    } else if (!st->cu.is_mock) {
+        rt_lt_warm_graph_workspace(st);
+    }
+    return true;
+}
+
+/* Restores the stream workspace after a captured call (no-op outside capture); failure poisons the session. */
+static bool rt_cublas_capture_ws_end(RtState *st, CUdeviceptr graph_ws, CUdeviceptr original, const char *what,
+                                     char *errbuf, size_t errsz) {
+    CublasApi *cb = &st->cublas;
+    if (graph_ws && cb->cublasSetWorkspace_v2(cb->handle, (void *)(uintptr_t)original,
+                                              RT_CUBLAS_WORKSPACE_BYTES) != CUBLAS_STATUS_SUCCESS) {
+        st->poisoned = true;
+        rt_cgraph_mark_failed(st);
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS %s could not restore stream workspace", what);
+        return false;
+    }
+    return true;
+}
+
 static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
                            int64_t M, int64_t N, int64_t K, bool ta, bool tb,
                            char *errbuf, size_t errsz) {
@@ -323,35 +371,9 @@ static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
     /* A captured classic GEMM may use split-K, even on a cold shape. Never
      * record it against the eager pool; replay may overlap that stream. */
     CUdeviceptr original = 0, graph_ws = 0;
-    CublasApi *cb = &st->cublas;
-    if (st->cu.is_capturing && !st->cu.is_mock) {
-        if (!cb->cublasSetWorkspace_v2) {
-            rt_cgraph_mark_failed(st);
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS GEMM capture requires cublasSetWorkspace_v2");
-            return false;
-        }
-        graph_ws = rt_cublaslt_classic_graph_workspace(st);
-        if (!graph_ws) {
-            rt_cgraph_mark_failed(st);
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS GEMM capture needs a private workspace; warm it first");
-            return false;
-        }
-        original = rt_cublas_stream_workspace(cb, st->cu.stream);
-    } else if (!st->cu.is_mock) {
-        rt_lt_warm_graph_workspace(st);
-    }
-    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-    if (graph_ws)
-        status = cb->cublasSetWorkspace_v2(cb->handle, (void *)(uintptr_t)graph_ws, RT_CUBLAS_WORKSPACE_BYTES);
-    if (status == CUBLAS_STATUS_SUCCESS)
-        status = rt_cublas_classic_gemm(st, A, B, C, (int)M, (int)N, (int)K, ta, tb, lda, ldb, ldc);
-    if (graph_ws && cb->cublasSetWorkspace_v2(cb->handle, (void *)(uintptr_t)original,
-                                              RT_CUBLAS_WORKSPACE_BYTES) != CUBLAS_STATUS_SUCCESS) {
-        st->poisoned = true;
-        rt_cgraph_mark_failed(st);
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS GEMM could not restore stream workspace");
-        return false;
-    }
+    if (!rt_cublas_capture_ws_begin(st, &graph_ws, &original, "GEMM", errbuf, errsz)) return false;
+    cublasStatus_t status = rt_cublas_classic_gemm(st, A, B, C, (int)M, (int)N, (int)K, ta, tb, lda, ldb, ldc);
+    if (!rt_cublas_capture_ws_end(st, graph_ws, original, "GEMM", errbuf, errsz)) return false;
     if (status != CUBLAS_STATUS_SUCCESS) {
         rt_cgraph_mark_failed(st);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS GEMM failed: status=%d", status);
@@ -423,6 +445,10 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
     long long int strideA = (long long int)mk;
     long long int strideC = (long long int)mn;
 
+    /* CR8-W3: a captured BMM (f16 / bf16 Tensor-Core batched kernels included) records against a private graph
+     * workspace like GEMM, never the eager stream's pool. */
+    CUdeviceptr original = 0, graph_ws = 0;
+    if (!rt_cublas_capture_ws_begin(st, &graph_ws, &original, "BMM", errbuf, errsz)) return false;
     cublasStatus_t status;
     if (A->dtype == DT_F32) {
         float alpha = 1.0f;
@@ -461,8 +487,10 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
             CUBLAS_COMPUTE_32F,
             CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
+    if (!rt_cublas_capture_ws_end(st, graph_ws, original, "BMM", errbuf, errsz)) return false;
 
     if (status != CUBLAS_STATUS_SUCCESS) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM failed: status=%d", status);
         return false;
     }
