@@ -397,9 +397,9 @@
       ((fx= sh 8) (strbuf-push-byte! sb acc))
       ((fx= sh 16) (strbuf-push-u16! sb acc))
       ((fx= sh 32) (strbuf-push-u32! sb acc))
-      ((fx= sh 24) (let (((sb1 !strbuf) (strbuf-push-u16! sb acc))) (strbuf-push-byte! sb1 (fxshr acc 16))))
-      ((fx= sh 40) (let (((sb1 !strbuf) (strbuf-push-u32! sb acc))) (strbuf-push-byte! sb1 (fxshr acc 32))))
-      (t (let (((sb1 !strbuf) (strbuf-push-u32! sb acc))) (strbuf-push-u16! sb1 (fxshr acc 32))))))
+      ((fx= sh 24) (strbuf-push-byte! (strbuf-push-u16! sb acc) (fxshr acc 16)))
+      ((fx= sh 40) (strbuf-push-byte! (strbuf-push-u32! sb acc) (fxshr acc 32)))
+      (t (strbuf-push-u16! (strbuf-push-u32! sb acc) (fxshr acc 32)))))
 
   ;; Shift the nb-bit little-endian byte string v (nb <= 56) into the output word acc at bit sh, appending the word
   ;; with one inline 7-byte store when it fills, and bind the new state to acc2 / sh2 / sb2 around body. fxshl
@@ -449,9 +449,7 @@
   (def- push-clean-words! ((s str) (i i64) (n i64) (acc i64) (sh i64) (w i64) (sb !strbuf)) -> !strbuf
     (let ((j (clean-words-end s (fx+ i 7) n)))
       (if (fx>= (fx- j i) 21)
-        (let* (((sb1 !strbuf) (flush-acc! sb acc sh))
-               ((sb2 !strbuf) (strbuf-push-slice! sb1 s i j)))
-          (push-escaped-loop s j n 0 0 sb2))
+        (push-escaped-loop s j n 0 0 (strbuf-push-slice! (flush-acc! sb acc sh) s i j))
         (acc-append acc sh sb w 56 a1 s1 b1 (push-escaped-loop s (fx+ i 7) n a1 s1 b1)))))
 
   ;; HTML text escaper into !strbuf through a 7-byte output word (see acc-append), so a string costs about one
@@ -508,12 +506,9 @@
           ((and (fx> b 62) (not (fx= b 127)))
            (push-attr-loop s (fx+ i 1) n run-start sb))
           ((or (fx<= b 31) (fx= b 127))
-           (let (((sb1 !strbuf) (flush-run! s run-start i sb)))
-             (push-attr-loop s (fx+ i 1) n (fx+ i 1) sb1)))
+           (push-attr-loop s (fx+ i 1) n (fx+ i 1) (flush-run! s run-start i sb)))
           ((html-special-p b)
-           (let* (((sb1 !strbuf) (flush-run! s run-start i sb))
-                  ((sb2 !strbuf) (strbuf-push-str! sb1 (html-entity b))))
-             (push-attr-loop s (fx+ i 1) n (fx+ i 1) sb2)))
+           (push-attr-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! (flush-run! s run-start i sb) (html-entity b))))
           (t (push-attr-loop s (fx+ i 1) n run-start sb))))))
 
   ;; Stream an escaped HTML attribute value into !strbuf.
@@ -598,19 +593,19 @@
       (let ((b (byte s i)))
         (cond
           ((fx= b 60)
-           (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
-             (push-json-script-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "\\u003c"))))
+           (push-json-script-loop s (fx+ i 1) n (fx+ i 1)
+             (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) "\\u003c")))
           ((fx= b 62)
-           (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
-             (push-json-script-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "\\u003e"))))
+           (push-json-script-loop s (fx+ i 1) n (fx+ i 1)
+             (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) "\\u003e")))
           ((fx= b 38)
-           (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
-             (push-json-script-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "\\u0026"))))
+           (push-json-script-loop s (fx+ i 1) n (fx+ i 1)
+             (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) "\\u0026")))
           ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128)
                 (or (fx= (byte s (fx+ i 2)) 168) (fx= (byte s (fx+ i 2)) 169)))
-           (let* (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb))
-                  (esc (if (fx= (byte s (fx+ i 2)) 168) "\\u2028" "\\u2029")))
-             (push-json-script-loop s (fx+ i 3) n (fx+ i 3) (strbuf-push-str! sb1 esc))))
+           (let ((esc (if (fx= (byte s (fx+ i 2)) 168) "\\u2028" "\\u2029")))
+             (push-json-script-loop s (fx+ i 3) n (fx+ i 3)
+               (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) esc))))
           (t (push-json-script-loop s (fx+ i 1) n run-start sb))))))
 
   ;; Validate strict RFC 8259 JSON and escape <, >, &, U+2028, U+2029 for script-data safety.
@@ -644,28 +639,21 @@
   ;; otherwise). Attribute escaping strips C0/DEL exactly like html-sanitize-user-id.
   (def- push-plain-attr! ((tag sym) (nm sym) (v str) (sb !strbuf)) -> !strbuf
     (if (and (html-attr-allowed-p nm) (tag-attr-ok-p tag nm v))
-      (let* (((sb1 !strbuf) (strbuf-push-str! sb (attr-lead nm)))
-             ((sb2 !strbuf) (if (uid-attr-p tag nm) (strbuf-push-str! sb1 "u-") sb1))
-             ((sb3 !strbuf) (strbuf-push-html-attr! sb2 v)))
-        (strbuf-push-byte! sb3 34))
+      (let (((sb1 !strbuf) (strbuf-push-str! sb (attr-lead nm))))
+        (strbuf-push-byte! (strbuf-push-html-attr! (if (uid-attr-p tag nm) (strbuf-push-str! sb1 "u-") sb1) v) 34))
       sb))
 
   ;; Emit an AUrl: URL attribute allowed on tag, html-safe-url validation, then attribute escaping (or nothing).
   (def- push-url-attr! ((tag sym) (nm sym) (u str) (sb !strbuf)) -> !strbuf
     (if (and (html-url-attr-p nm) (tag-attr-ok-p tag nm u))
-      (let* (((sb1 !strbuf) (strbuf-push-str! sb (attr-lead nm)))
-             ((sb2 !strbuf) (strbuf-push-safe-url! sb1 u)))
-        (strbuf-push-byte! sb2 34))
+      (strbuf-push-byte! (strbuf-push-safe-url! (strbuf-push-str! sb (attr-lead nm)) u) 34)
       sb))
 
   ;; Emit a data-/aria- attribute (prefix " data-" or " aria-") with a validated suffix, or nothing.
   (def- push-suffix-attr! ((prefix str) (suf str) (v str) (sb !strbuf)) -> !strbuf
     (if (html-safe-suffix-p suf)
-      (let* (((sb1 !strbuf) (strbuf-push-str! sb prefix))
-             ((sb2 !strbuf) (strbuf-push-str! sb1 suf))
-             ((sb3 !strbuf) (strbuf-push-str! sb2 "=\""))
-             ((sb4 !strbuf) (strbuf-push-html-attr! sb3 v)))
-        (strbuf-push-byte! sb4 34))
+      (let (((sb3 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb prefix) suf) "=\"")))
+        (strbuf-push-byte! (strbuf-push-html-attr! sb3 v) 34))
       sb))
 
   ;; Emit one validated HtmlAttr onto tag into !strbuf (failing closed by dropping disallowed attributes).
@@ -708,9 +696,8 @@
         ((HElem tag attrs kids)
          (if (not (html-tag-allowed-p tag))
            sb
-           (let* (((sb1 !strbuf) (strbuf-push-str! sb (tag-open-lit tag)))
-                  ((sb2 !strbuf) (render-attrs! tag attrs sb1))
-                  ((sb4 !strbuf) (strbuf-push-byte! sb2 62)))
+           (let (((sb4 !strbuf) (strbuf-push-byte! (render-attrs! tag attrs (strbuf-push-str! sb (tag-open-lit tag)))
+                                  62)))
              (cond
                ((html-void-tag-p tag) sb4)
                ((html-rcdata-tag-p tag) (strbuf-push-str! (render-rcdata-kids! kids sb4) (tag-close-lit tag)))
