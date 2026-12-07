@@ -228,11 +228,13 @@
         default
         (list 'match '__res (list pat expr) (list '_ default)))))
 
-  ;; Staggered election timeout in ticks without leader contact (6..6+2(n-1)), varying per term
+  ;; Deterministic staggered election timeout in ticks (6..6+2(n-1) in-memory, 10..10+4(n-1) persistent), rotated by term.
   ;; so replicas rarely split votes.
-  (def- election-ticks ((st RaftNodeState) (n i64)) -> i64
+  (def- election-ticks ((st RaftNodeState) (n i64) (has-store bool)) -> i64
     (let ((slots (if (fx> n 0) n 1)))
-      (fx+ (rw/min-election-ticks) (fx* 2 (fxmod (fx+ (raftnodestate-id st) (fx* 3 (raftnodestate-term st))) slots)))))
+      (fx+ (rw/min-election-ticks-for has-store)
+           (fx* (rw/election-stagger-for has-store)
+                (fxmod (fx+ (raftnodestate-id st) (fx* 3 (raftnodestate-term st))) slots)))))
 
   ;; Return true when votes form a strict majority of total replicas.
   (def raft-majority ((votes i64) (total i64)) -> bool
@@ -1100,7 +1102,7 @@
            (vs (raftnodert-voters rt)))
       (match rpc
         ((RpcVoteReq term last-index last-term)
-         (if (fx< (raftnodert-leader-idle rt) (rw/min-election-ticks))
+         (if (fx< (raftnodert-leader-idle rt) (rw/min-election-ticks-for (not (null (raftnodert-store rt)))))
            rt
            (let* ((r (raft-request-vote st from term last-term last-index))
                   (st1 (car r))
@@ -1177,9 +1179,6 @@
            (nid (rs/parse-node-id (at cmd 1)))
            (vs (raftnodert-voters rt)))
       (cond
-        ((not (raft-read-ready st))
-         (send reply-to (RaftReply ref (ResNotLeader (raftnodestate-id st))))
-         rt)
         ((or (fx> (raftnodert-config-index rt) (raftnodestate-commit-index st))
              (fx< nid 0)
              (and (eq tag 'cfg-add) (rs/voters-has vs nid))
@@ -1203,6 +1202,7 @@
                        (raftnodert-with-config-index idx)
                        (raftnodert-with-n (len vs1))
                        (raftnodert-with-pend-w (put (raftnodert-pend-w rt) idx pw))))
+                (_hb (if (not (null (raftnodert-store rt))) (broadcast-append rt nil) t))
                 (mpr (persist-meta rt1))
                 (apr (if (cdr mpr) (persist-append (car mpr) (list entry)) mpr)))
            (if (not (cdr apr))
@@ -1224,23 +1224,28 @@
           rt)
         (match req
           ((ClientWrite cmd)
-           (if (config-cmd-p cmd)
-             (handle-config-write rt reply-to ref cmd)
-             (let* ((st1 (raft-client-append st cmd))
-                    (idx (raftnodestate-last-index st1))
-                    (entry (get (raftnodestate-log st1) idx))
-                    (pw (make-raftpendwrite (raftnodestate-term st1) reply-to ref))
-                    (pr (persist-append
-                          (raftnodert-with-pend-w (raftnodert-with-st rt st1)
-                            (put (raftnodert-pend-w rt) idx pw))
-                          (list entry))))
-               (if (not (cdr pr))
-                 (progn
-                   (send reply-to (RaftReply ref (ResBool nil)))
-                   (raftnodert-with-store-seq rt (raftnodert-store-seq (car pr))))
-                 (let ((rt1 (car pr)))
-                   (broadcast-append rt1 t)
-                   rt1)))))
+           (cond
+             ((not (raft-read-ready st))
+              (send reply-to (RaftReply ref (ResNotLeader (raftnodestate-id st))))
+              rt)
+             ((config-cmd-p cmd)
+              (handle-config-write rt reply-to ref cmd))
+             (t
+              (let* ((st1 (raft-client-append st cmd))
+                     (idx (raftnodestate-last-index st1))
+                     (entry (get (raftnodestate-log st1) idx))
+                     (pw (make-raftpendwrite (raftnodestate-term st1) reply-to ref))
+                     (pr (persist-append
+                           (raftnodert-with-pend-w (raftnodert-with-st rt st1)
+                             (put (raftnodert-pend-w rt) idx pw))
+                           (list entry))))
+                (if (not (cdr pr))
+                  (progn
+                    (send reply-to (RaftReply ref (ResBool nil)))
+                    (raftnodert-with-store-seq rt (raftnodert-store-seq (car pr))))
+                  (let ((rt1 (car pr)))
+                    (broadcast-append rt1 t)
+                    rt1))))))
           ((ClientRead key)
            (let* ((round (fx+ (raftnodert-round rt) 1))
                   (pr (make-raftpendread round reply-to ref key)))
@@ -1403,7 +1408,7 @@
                        (raftnodert-with-acked (make-map))
                        (raftnodert-with-leader-hint -1)
                        (raftnodert-with-idle 0)
-                       (raftnodert-with-leader-idle (rw/min-election-ticks)))))
+                       (raftnodert-with-leader-idle (rw/min-election-ticks-for t)))))
             (announce rt1)
             (cons rt1 t))))
       (let* ((st (raftnodert-st rt))
@@ -1441,7 +1446,7 @@
           (let ((rt0 (raftnodert-with-leader-idle rt lidle)))
             (cond
               ((not (rs/voters-has vs (raftnodestate-id st))) rt0)
-              ((fx>= idle (election-ticks st (len vs)))
+              ((fx>= idle (election-ticks st (len vs) (not (null (raftnodert-store rt)))))
                (start-election (raftnodert-with-idle rt0 0)))
               (t (raftnodert-with-idle rt0 idle))))))))
 
@@ -1530,7 +1535,7 @@
   (def- spawn-one-node ((id i64) (vs (list i64)) (router (pid RaftRouterMsg))
                         (store (? (pid rs/RaftStoreMsg)))) -> (pid (or RaftNodeControl rw/PackedAppend)) !actors
     (let ((rt (make-raftnodert (initial-state id) (len vs) router (make-map) -1 0 (make-map)
-                (make-map) nil nil 0 (rw/min-election-ticks) nil vs vs 0 store 0)))
+                (make-map) nil nil 0 (rw/min-election-ticks-for (not (null store))) nil vs vs 0 store 0)))
       (spawn node-start (list rt))))
 
   ;; Spawn every initial replica actor bound to the router and return the id -> pid map.

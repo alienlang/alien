@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 14 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 16 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -11,7 +11,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_raft_wire
 
-# export: packedappend, pack-append, packed-from, packed-to, packed-term, packed-ok, packed-match, packed-round, tick-ms, max-batch, compact-threshold, min-election-ticks, node-group, chaos-hit, fill-groups-ids
+# export: packedappend, pack-append, packed-from, packed-to, packed-term, packed-ok, packed-match, packed-round, tick-ms, max-batch, compact-threshold, min-election-ticks, min-election-ticks-for, election-stagger-for, node-group, chaos-hit, fill-groups-ids
 
 # Two immediate fixnums use ACR's inline pair transport without a wire encode or decode.
 type AcrRaftWire__PackedAppend = tuple[int, int]
@@ -75,6 +75,21 @@ def acr_raft_wire__compact_threshold() -> int:
 # Minimum election timeout in ticks (Ongaro §4.2.3 leader-lease guard against disrupted/removed servers).
 def acr_raft_wire__min_election_ticks() -> int:
     return 6
+
+# Disk-backed persistent replicas need wider election timeouts (250 ms) and stagger (100 ms) so
+# multi-fsync meta/WAL writes do not trigger spurious step-downs or even-quorum split-vote livelocks.
+def acr_raft_wire__min_election_ticks_for(has_store: bool) -> int:
+    if al_truthy(has_store):
+        return 10
+    else:
+        return 6
+
+# Per-slot election stagger in ticks (100 ms persistent so meta fsync beats the next voter, 50 ms in-memory).
+def acr_raft_wire__election_stagger_for(has_store: bool) -> int:
+    if al_truthy(has_store):
+        return 4
+    else:
+        return 2
 
 # Return the partition label of one node id (default 0).
 def acr_raft_wire__node_group(groups: dict[int, int], id: int) -> int:
