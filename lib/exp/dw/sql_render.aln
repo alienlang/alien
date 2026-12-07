@@ -114,10 +114,16 @@
   (def- placeholder ((d SqlDialect) (idx i64)) -> str
     (match d ((DialectSqlite) (cat "?" (str idx))) (_ (cat "$" (str idx)))))
 
+  ;; Quote column name at ci; supports internal `_l.` / `_r.` join-side qualifiers for unambiguous residual predicates!
   (def- col-name-at ((cols (pvec str)) (ci i64)) -> (res/Result str s/DwErr)
     (if (or (fx< ci 0) (fx>= ci (pvec-len cols)))
       (res/Ok (cat "c" (str ci)))
-      (sql-quote-ident (pvec-ref cols ci))))
+      (let ((raw (pvec-ref cols ci)))
+        (if (and (fx> (len raw) 3) (or (equal (sub raw 0 3) "_l.") (equal (sub raw 0 3) "_r.")))
+          (match (sql-quote-ident (sub raw 3 (len raw)))
+            ((res/Err e) (res/Err e))
+            ((res/Ok qn) (res/Ok (cat (sub raw 0 3) qn))))
+          (sql-quote-ident raw)))))
 
   (def- render-expr ((d SqlDialect) (cols (pvec str)) (ex p/DwExpr) (idx i64) (ps (list s/DwVal))) -> (res/Result RenderSt s/DwErr)
     (match ex
@@ -420,6 +426,12 @@
             (render-join-keys lcs rcs lk rk (fx+ i 1) n
                               (cons (cat (if (fx> i 0) " AND " "") "_l." qlk " = _r." qrk) acc))))))))
 
+  (def- qual-cols-lp ((pfx str) (cs (pvec str)) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
+    (if (fx>= i n) acc (qual-cols-lp pfx cs (fx+ i 1) n (pvec-push acc (cat pfx (pvec-ref cs i))))))
+
+  (def- qual-join-cols ((lcs (pvec str)) (rcs (pvec str))) -> (pvec str)
+    (qual-cols-lp "_r." rcs 0 (pvec-len rcs) (qual-cols-lp "_l." lcs 0 (pvec-len lcs) (pvec-empty))))
+
   (def- render-proj-list ((d SqlDialect) (ics (pvec str)) (es (pvec p/DwExpr)) (nms (pvec str)) (i i64) (n i64)
                           (idx i64) (ps (list s/DwVal)) (acc (list str))) -> (res/Result RenderSt s/DwErr)
     (if (fx>= i n) (res/Ok (make-renderst (bytes-concat (reverse acc)) idx ps))
@@ -566,7 +578,7 @@
                       ((res/Ok on-eq)
                        (let* ((ex-res (if (null resid)
                                         (res/Ok (make-renderst on-eq (renderst-next-idx sr) (renderst-params sr)))
-                                        (match (render-pred d (concat-pvec lcs rcs 0) resid (renderst-next-idx sr) (renderst-params sr))
+                                        (match (render-pred d (qual-join-cols lcs rcs) resid (renderst-next-idx sr) (renderst-params sr))
                                           ((res/Err e) (res/Err e))
                                           ((res/Ok sres) (res/Ok (make-renderst (cat "(" on-eq " AND " (renderst-sql sres) ")")
                                                                                 (renderst-next-idx sres) (renderst-params sres))))))))
