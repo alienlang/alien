@@ -424,7 +424,7 @@ xcb_load(C, St, B, Ix, Disp, W, SignedP, Idx) ->
             {values, S, Fx} = xct_rg_read_loop(C1, xct_base_ids(Base), Orel, nil, true),
             V = xcb_loaded_av(S, Fx, W, SignedP, xcb_raw_regions_p(C1, Base)),
             {values, C1, case ((Ix < 0) andalso al_truthy(xct_meta_load_p(C1, Base, Orel))) of
-    true -> xct_with_nn(V);
+    true -> xct_meta_av(V, Orel);
     false -> V
 end}
         end

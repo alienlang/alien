@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 172 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -416,7 +416,10 @@ function xctTz(v, i) {
   }
 }
 
-/** Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum). */
+/**
+ * Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum;
+ * 0 <= a < 2^60 shifted by k <= 3 stays in [0, 2^63), non-negative).
+ */
 /** @param {bigint} k */
 function xctShlK(a, k) {
   if ((k <= 0n)) {
@@ -425,8 +428,17 @@ function xctShlK(a, k) {
     return xctMk(xctS(a), 65535n, 0n, null, null, xctRs(a), null);
   } else {
     const hzNn = (al_truthy(xctHz(a)) ? (al_bool((xctRs(a) === null)) && al_bool((xctSo(a) === null))) : null);
+    const fxNn = (
+      (k <= 3n)
+        ? (
+          al_truthy(xctNn(a))
+            ? (al_truthy(xctFx(a)) ? (al_bool((xctRs(a) === null)) && al_bool((xctSo(a) === null))) : null)
+            : null
+        )
+        : null
+    );
     const r = xctMk(xctS(a), ((al_wrap((xctKz(a) << (k & 63n))) | xctLomask(k)) & 65535n), (al_wrap((xctKo(a) << (k & 63n))) & 65535n), null, hzNn, xctRs(a), null);
-    if (al_truthy(hzNn)) {
+    if ((al_truthy(hzNn) || al_truthy(fxNn))) {
       return xctWithNn(r);
     } else {
       return r;
@@ -720,6 +732,11 @@ function xctMetaLoadP(c, base, objrel) {
       )
       : null
   );
+}
+
+/** Tag a metadata load as non-negative, and as a fixnum when reading a length/capacity word (objrel >= 8). */
+function xctMetaAv(v, objrel) {
+  return xctWithNn(((numberp(objrel) && (objrel >= 8n)) ? mapPut(v, 4n, true) : v));
 }
 
 /** Region ids of a base value; a non-pointer base is unattributed. */
@@ -1748,7 +1765,7 @@ function xctEvalLoad(c, op, dsts, args) {
     const orel = xctOrelW(xctObjrel(base, xctDispOf(nth(3n, sh)), indexed, xctIdxNnP(c, nth(1n, sh), idx)), (al_wrap((xctTyWidth(ty) + 7n)) >> 3n));
     const [s, fx] = xctRgReadLoop(c2, xctBaseIds(base), orel, null, true);
     const v = xctLoaded(ty, s, fx);
-    return xctDefDsts(c2, dsts, (((!al_truthy(indexed)) && al_truthy(xctMetaLoadP(c2, base, orel))) ? xctWithNn(v) : v));
+    return xctDefDsts(c2, dsts, (((!al_truthy(indexed)) && al_truthy(xctMetaLoadP(c2, base, orel))) ? xctMetaAv(v, orel) : v));
   }
 }
 

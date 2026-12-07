@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 171 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -344,7 +344,8 @@ def xct_tz(v: Any, i: int) -> int:
     else:
         return xct_tz(v, al_wrap((i + 1)))
 
-# Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum).
+# Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum;
+# 0 <= a < 2^60 shifted by k <= 3 stays in [0, 2^63), non-negative).
 def xct_shl_k(a, k: int):
     if (k <= 0):
         return a
@@ -356,8 +357,21 @@ def xct_shl_k(a, k: int):
             if al_truthy(xct_hz(a))
             else None
         )
+        fx_nn = (
+            (
+                (
+                    (al_bool((xct_rs(a) is None)) and al_bool((xct_so(a) is None)))
+                    if al_truthy(xct_fx(a))
+                    else None
+                )
+                if al_truthy(xct_nn(a))
+                else None
+            )
+            if (k <= 3)
+            else None
+        )
         r = xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, hz_nn, xct_rs(a), None)
-        if al_truthy(hz_nn):
+        if (al_truthy(hz_nn) or al_truthy(fx_nn)):
             return xct_with_nn(r)
         else:
             return r
@@ -577,6 +591,10 @@ def xct_meta_load_p(c: XaiCfgMap, base, objrel) -> bool:
         if numberp(objrel)
         else None
     )
+
+# Tag a metadata load as non-negative, and as a fixnum when reading a length/capacity word (objrel >= 8).
+def xct_meta_av(v, objrel):
+    return xct_with_nn((map_put(v, 4, True) if (numberp(objrel) and (objrel >= 8)) else v))
 
 # Region ids of a base value; a non-pointer base is unattributed.
 def xct_base_ids(base) -> XaiStrList:
@@ -1366,7 +1384,7 @@ def xct_eval_load(c: XaiCfgMap, op: str, dsts: list[Any], args: list[Any]):
         s, fx = xct_rg_read_loop(c2, xct_base_ids(base), orel, None, True)
         v = xct_loaded(ty, s, fx)
         return xct_def_dsts(c2, dsts, (
-            xct_with_nn(v)
+            xct_meta_av(v, orel)
             if ((not al_truthy(indexed)) and al_truthy(xct_meta_load_p(c2, base, orel)))
             else v
         ))

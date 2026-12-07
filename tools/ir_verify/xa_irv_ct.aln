@@ -225,7 +225,7 @@
        (let ((orel (xct-orel-w (xct-objrel base disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w)))
          (bind (s fx) (xct-rg-read-loop c1 (xct-base-ids base) orel nil t)
            (let ((v (xcb-loaded-av s fx w signed-p (xcb-raw-regions-p c1 base))))
-             (values c1 (if (and (fx< ix 0) (xct-meta-load-p c1 base orel)) (xct-with-nn v) v)))))))))
+             (values c1 (if (and (fx< ix 0) (xct-meta-load-p c1 base orel)) (xct-meta-av v orel) v)))))))))
 
 ;; The 8-byte aligned stack slot offsets overlapping [off, off + w), in increasing order.
 (def xcb-span ((off i64) (w i64)) -> list
