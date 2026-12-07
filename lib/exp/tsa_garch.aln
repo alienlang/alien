@@ -77,10 +77,10 @@
   ;; The reader and vec-set can forge a tag or fields, so validate every field before use.
   (def- (valid-model? a) ((x a) (cap i64) (dim i64)) -> bool
     (and (vecp x) (fx= (len x) 6) (eq (at x 0) '__struct_exp.tsa_garch/tsagarch)
-      (let ((p (at x 1)) (o (at x 2)) (q (at x 3)) (fam (at x 4)) (z (at x 5)))
-        (and (fixnump p) (fixnump o) (fixnump q) (symbolp fam) (f64-vecp z)
-          (valid-orders? p o q fam cap dim)
-          (parameters? (cast z) (c/ctrl-lane p) (c/ctrl-lane o) (c/ctrl-lane q) fam)))))
+      (let ((p (at x 1)) (o (at x 2)) (q (at x 3)) (family (at x 4)) (z (at x 5)))
+        (and (fixnump p) (fixnump o) (fixnump q) (symbolp family) (f64-vecp z)
+          (valid-orders? p o q (cast family) cap dim)
+          (parameters? (cast z) (c/ctrl-lane p) (c/ctrl-lane o) (c/ctrl-lane q) (cast family))))))
 
   ;; Stable softmax uses a fixed zero logit for unused persistence.
   (def- max-logit ((u f64-vec) (i i64) (n i64) (mx f64)) -> f64
@@ -306,17 +306,169 @@
       (f64- norm (f64* 0.5 (f64+ l (if (f64= nu 0.0) s
         (f64* (f64+ nu 1.0) (b/tsa-log1p (f64/ s (f64- nu 2.0))))))))))
 
-  ;; One-lag models have one live variance. Use a scalar loop instead of moving ring entries.
-  (def- loglik-one ((y f64-vec) (t0 i64) (n i64) (om f64) (a f64) (g f64) (b0 f64)
-                    (nu f64) (norm f64) (h f64) (s f64) (sc f64)) -> f64
+  ;; One lane of the per-evaluation constant vector of a one-lag model: omega, alpha, gamma, beta, nu+1 and nu-2, the
+  ;; c/ctrl-fast-log series coefficients 1/17 down to 1/3 and its unit offset, the inline range (1/16, 16), the cascade
+  ;; cut points sqrt(2) and sqrt(1/2), and the density's one half. Reads stay unboxed and need no bounds check once the
+  ;; loop has checked the vector's length.
+  (defmacro lane (kv name)
+    `(f64-vec-ref ,kv ,(case name (om 0) (a 1) (g 2) (b 3) (n1 4) (df 5) (c8 6) (c7 7) (c6 8) (c5 9) (c4 10) (c3 11)
+                         (c2 12) (c1 13) (one 14) (lo 15) (hi 16) (r2 17) (rh 18) (half 19) (else -1))))
+
+  ;; Lane count of one-lag-lanes, checked by every loop before its unchecked lane reads.
+  (defmacro lanes-ok? (kv) `(fx>= (len ,kv) 20))
+
+  ;; Builds the constant vector of one evaluation in lane order.
+  (def- one-lag-lanes ((om f64) (a f64) (g f64) (b f64) (nu f64)) -> f64-vec
+    (f64-vec-from-list (list om a g b (f64+ nu 1.0) (f64- nu 2.0) 0.058823529411764705 0.06666666666666667
+      0.07692307692307693 0.09090909090909091 0.1111111111111111 0.14285714285714285 0.2 0.3333333333333333 1.0
+      0.0625 16.0 1.4142135623730951 0.7071067811865476 0.5)))
+
+  ;; The odd atanh series 2u*p(u*u) of c/ctrl-fast-log at a reduced argument, evaluated with the same operations and
+  ;; rounding. Products and sums are commuted, which IEEE arithmetic leaves exact, and 2u is the exact u+u.
+  (defmacro log-series (m kv)
+    `(let* ((m# ,m) (one# (lane ,kv one)) (u# (f64/ (f64- m# one#) (f64+ m# one#))) (s# (f64* u# u#))
+            (p# (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64*
+                  (lane ,kv c8) s#) (lane ,kv c7)) s#) (lane ,kv c6)) s#) (lane ,kv c5)) s#) (lane ,kv c4)) s#)
+                  (lane ,kv c3)) s#) (lane ,kv c2)) s#) (lane ,kv c1)) s#) one#)))
+       (f64* (f64+ u# u#) p#)))
+
+  ;; A leaf of log-tree: the exact power of two f that scales the argument, or the exponent term e*ln2.
+  (defmacro log-leaf (kind e f) (if (eq kind 'scale) f `(f64* ,e 0.6931471805599453)))
+
+  ;; The scaling decisions of the c/ctrl-fast-log cascade for a variable x in (1/16, 16), or in [1, 16) when ge1:
+  ;; halve until x <= sqrt(2) or double until x >= sqrt(1/2). Kind scale yields the exact power of two (1.0 when x
+  ;; needs none, so x times it is exactly the cascade's argument) and kind exp the exponent term (0.0 then, as
+  ;; 0*ln2 + v = v for a series value, which is never -0.0).
+  (defmacro log-tree (kind x kv ge1)
+    `(cond ((f64> ,x (lane ,kv r2))
+            (cond ((f64> ,x 5.656854249492381)
+                   (if (f64> ,x 11.313708498984761) (log-leaf ,kind 4.0 0.0625) (log-leaf ,kind 3.0 0.125)))
+                  ((f64> ,x 2.8284271247461903) (log-leaf ,kind 2.0 0.25))
+                  (t (log-leaf ,kind 1.0 0.5))))
+           ,@(if ge1 nil
+               `(((f64< ,x (lane ,kv rh))
+                  (cond ((f64< ,x 0.1767766952966369)
+                         (if (f64< ,x 0.08838834764831845) (log-leaf ,kind -4.0 16.0) (log-leaf ,kind -3.0 8.0)))
+                        ((f64< ,x 0.3535533905932738) (log-leaf ,kind -2.0 4.0))
+                        (t (log-leaf ,kind -1.0 2.0))))))
+           (t ,(if (eq kind 'scale) 1.0 0.0))))
+
+  ;; c/ctrl-fast-log of a variable x in (1/16, 16) (or [1, 16) when ge1), bit-identical to the shared routine.
+  (defmacro log-near (x kv ge1)
+    `(let ((f# (log-tree scale ,x ,kv ,ge1)) (el# (log-tree exp ,x ,kv ,ge1)))
+       (f64+ el# (log-series (f64* ,x f#) ,kv))))
+
+  ;; Binds va and vb to the series values 2u*p(u*u) of two reduced arguments with the operations of log-series, and
+  ;; interleaves the two independent chains so a small scheduler window always holds ready work from both.
+  (defmacro log-series2 (va ma vb mb kv body)
+    `(let* ((one# (lane ,kv one)) (ma# ,ma) (mb# ,mb)
+            (na# (f64- ma# one#)) (nb# (f64- mb# one#)) (da# (f64+ ma# one#)) (db# (f64+ mb# one#))
+            (ua# (f64/ na# da#)) (ub# (f64/ nb# db#)) (sa# (f64* ua# ua#)) (sb# (f64* ub# ub#))
+            (c8# (lane ,kv c8)) (pa# (f64* c8# sa#)) (pb# (f64* c8# sb#))
+            (c7# (lane ,kv c7)) (pa# (f64* (f64+ pa# c7#) sa#)) (pb# (f64* (f64+ pb# c7#) sb#))
+            (c6# (lane ,kv c6)) (pa# (f64* (f64+ pa# c6#) sa#)) (pb# (f64* (f64+ pb# c6#) sb#))
+            (c5# (lane ,kv c5)) (pa# (f64* (f64+ pa# c5#) sa#)) (pb# (f64* (f64+ pb# c5#) sb#))
+            (c4# (lane ,kv c4)) (pa# (f64* (f64+ pa# c4#) sa#)) (pb# (f64* (f64+ pb# c4#) sb#))
+            (c3# (lane ,kv c3)) (pa# (f64* (f64+ pa# c3#) sa#)) (pb# (f64* (f64+ pb# c3#) sb#))
+            (c2# (lane ,kv c2)) (pa# (f64* (f64+ pa# c2#) sa#)) (pb# (f64* (f64+ pb# c2#) sb#))
+            (c1# (lane ,kv c1)) (pa# (f64* (f64+ pa# c1#) sa#)) (pb# (f64* (f64+ pb# c1#) sb#))
+            (pa# (f64+ pa# one#)) (pb# (f64+ pb# one#))
+            (,va (f64* (f64+ ua# ua#) pa#)) (,vb (f64* (f64+ ub# ub#) pb#)))
+       ,body))
+
+  ;; True when a positive finite x lies in the open inline range (1/16, 16); false for NaN.
+  (defmacro near? (x kv) `(let ((lo# (lane ,kv lo)) (hi# (lane ,kv hi))) (and (f64> ,x lo#) (f64< ,x hi#))))
+
+  ;; Next one-lag conditional variance, with the operations of the general recursion.
+  (defmacro one-lag-next (kv e v h)
+    `(let ((om# (lane ,kv om)) (a# (lane ,kv a)) (g# (lane ,kv g)) (b# (lane ,kv b)))
+       (f64+ (f64+ (f64+ om# (f64* a# ,v)) (f64* g# (if (f64< ,e 0.0) ,v 0.0))) (f64* b# ,h))))
+
+  ;; Observation t0 of a one-lag model by the general formulas of log-density, for a variance or Student argument
+  ;; outside the inline range; the run then resumes in the loop of its family.
+  (def- one-edge ((y f64-vec) (kv f64-vec) (t0 i64) (gauss bool) (norm f64) (h f64) (s f64) (sc f64)) -> f64
+    (if (not (and (lanes-ok? kv) (f64> h 0.0) (f64= (f64- h h) 0.0))) (f64/ 0.0 0.0)
+      (let* ((e (f64-vec-ref y t0)) (v (f64* e e)) (hn (one-lag-next kv e v h))
+             (x (f64/ e (f64sqrt h))) (q (f64* x x)) (half (lane kv half)) (lh (c/ctrl-fast-log h))
+             (dens (if gauss q (let ((n1 (lane kv n1)) (lp (b/tsa-log1p (f64/ q (lane kv df))))) (f64* n1 lp))))
+             (d (f64- norm (f64* half (f64+ lh dens)))) (z (f64- d sc)) (sn (f64+ s z)) (next (f64- (f64- sn s) z)))
+        (if gauss (gauss-start y kv (fx+ t0 1) norm hn sn next) (student-start y kv (fx+ t0 1) norm hn sn next)))))
+
+  ;; Enters the Student loop at observation t0 once its variance and log1p argument are in the inline range, which
+  ;; the loop then checks one observation ahead.
+  (def- student-start ((y f64-vec) (kv f64-vec) (t0 i64) (norm f64) (h f64) (s f64) (sc f64)) -> f64
     (cond
-      ((fx= t0 n) s)
-      ((not (and (f64> h 0.0) (c/ctrl-finite? h))) (f64/ 0.0 0.0))
+      ((fx>= t0 (len y)) s)
+      ((not (and (lanes-ok? kv) (near? h kv))) (one-edge y kv t0 nil norm h s sc))
       (t
-       (let* ((e (f64-vec-ref y t0)) (v (f64* e e))
-              (hn (f64+ (f64+ (f64+ om (f64* a v)) (f64* g (if (f64< e 0.0) v 0.0))) (f64* b0 h)))
-              (z (f64- (log-density e h nu norm) sc)) (sn (f64+ s z)))
-         (loglik-one y (fx+ t0 1) n om a g b0 nu norm hn sn (f64- (f64- sn s) z))))))
+       (let* ((e (f64-vec-ref y t0)) (r (f64sqrt h)) (x (f64/ e r)) (q (f64* x x)) (df (lane kv df)) (w (f64/ q df))
+              (one (lane kv one)) (u (f64+ one w)) (hi (lane kv hi)))
+         (if (f64< u hi) (student-run y kv t0 norm h (log-near h kv nil) w u s sc) (one-edge y kv t0 nil norm h s sc))))))
+
+  ;; Binds sn and cn to the compensated sum after the Student density of an observation with log variance lh and
+  ;; log1p argument u = 1 + w, given the log of u.
+  (defmacro student-sum (sn cn lu kv norm lh w u s sc body)
+    `(let* ((one# (lane ,kv one)) (um1# (f64- ,u one#)) (c# (f64/ ,w um1#)) (lp# (if (f64= ,u one#) (f64* ,w one#) (f64* ,lu c#)))
+            (n1# (lane ,kv n1)) (half# (lane ,kv half)) (d# (f64- ,norm (f64* half# (f64+ ,lh (f64* n1# lp#)))))
+            (z# (f64- d# ,sc)) (,sn (f64+ ,s z#)) (,cn (f64- (f64- ,sn ,s) z#)))
+       ,body))
+
+  ;; Continues the Student loop at observation t1 when its log1p argument u1 is in the inline range.
+  (defmacro student-next (y kv t1 norm hn lh1 w1 u1 sn cn)
+    `(if (f64< ,u1 (lane ,kv hi)) (student-run ,y ,kv ,t1 ,norm ,hn ,lh1 ,w1 ,u1 ,sn ,cn)
+       (one-edge ,y ,kv ,t1 nil ,norm ,hn ,sn ,cn)))
+
+  ;; Student one-lag log likelihood, software-pipelined: observation t0 arrives with log h, w = x*x/(nu-2) and u = 1+w
+  ;; already formed. Its log1p series runs interleaved with the series of the next log variance while the next
+  ;; argument is formed; when neither argument needs the cascade's scaling the two series take them unchanged. The loop
+  ;; makes no call and keeps its state unboxed; each value has the operations of log-density, so the compensated sum
+  ;; matches it bit for bit.
+  (def- student-run ((y f64-vec) (kv f64-vec) (t0 i64) (norm f64) (h f64) (lh f64) (w f64) (u f64) (s f64) (sc f64)) -> f64
+    (let ((t1 (fx+ t0 1)))
+      (cond
+        ((not (lanes-ok? kv)) (f64/ 0.0 0.0))
+        ((fx>= t1 (len y)) (student-sum sn cn (log-near u kv t) kv norm lh w u s sc sn))
+        (t
+         (let* ((e (f64-vec-ref y t0))
+                (v (f64* e e))
+                (hn (one-lag-next kv e v h))
+                (r2 (lane kv r2))
+                (rh (lane kv rh)))
+           (cond
+             ((and (f64< u r2) (f64> hn rh) (f64< hn r2))
+              (let* ((e1 (f64-vec-ref y t1)) (r (f64sqrt hn)) (x (f64/ e1 r)) (q (f64* x x)) (df (lane kv df))
+                     (w1 (f64/ q df)) (one (lane kv one)) (u1 (f64+ one w1)))
+                (log-series2 vu u vh hn kv
+                  (student-sum sn cn vu kv norm lh w u s sc (student-next y kv t1 norm hn vh w1 u1 sn cn)))))
+             ((not (near? hn kv))
+              (student-sum sn cn (log-near u kv t) kv norm lh w u s sc (one-edge y kv t1 nil norm hn sn cn)))
+             (t
+              (let* ((e1 (f64-vec-ref y t1)) (r (f64sqrt hn)) (x (f64/ e1 r)) (q (f64* x x)) (df (lane kv df))
+                     (w1 (f64/ q df)) (one (lane kv one)) (u1 (f64+ one w1))
+                     (fu (log-tree scale u kv t)) (eu (log-tree exp u kv t)) (mu (f64* u fu))
+                     (fh (log-tree scale hn kv nil)) (eh (log-tree exp hn kv nil)) (mh (f64* hn fh)))
+                (log-series2 vu mu vh mh kv
+                  (student-sum sn cn (f64+ eu vu) kv norm lh w u s sc
+                    (student-next y kv t1 norm hn (f64+ eh vh) w1 u1 sn cn)))))))))))
+
+  ;; Enters the Gaussian loop at observation t0 once its variance is in the inline range.
+  (def- gauss-start ((y f64-vec) (kv f64-vec) (t0 i64) (norm f64) (h f64) (s f64) (sc f64)) -> f64
+    (cond
+      ((fx>= t0 (len y)) s)
+      ((not (and (lanes-ok? kv) (near? h kv))) (one-edge y kv t0 t norm h s sc))
+      (t (let* ((e (f64-vec-ref y t0)) (r (f64sqrt h)) (x (f64/ e r)) (q (f64* x x)))
+           (gauss-run y kv t0 norm h (log-near h kv nil) q s sc)))))
+
+  ;; Gaussian one-lag log likelihood, pipelined like student-run: observation t0 arrives with log h and x*x.
+  (def- gauss-run ((y f64-vec) (kv f64-vec) (t0 i64) (norm f64) (h f64) (lh f64) (q f64) (s f64) (sc f64)) -> f64
+    (if (not (lanes-ok? kv)) (f64/ 0.0 0.0)
+      (let* ((half (lane kv half)) (d (f64- norm (f64* half (f64+ lh q))))
+             (z (f64- d sc)) (sn (f64+ s z)) (cn (f64- (f64- sn s) z)) (t1 (fx+ t0 1)))
+        (if (fx>= t1 (len y)) sn
+          (let* ((e (f64-vec-ref y t0)) (v (f64* e e)) (hn (one-lag-next kv e v h)))
+            (if (not (near? hn kv)) (one-edge y kv t1 t norm hn sn cn)
+              (let* ((e1 (f64-vec-ref y t1)) (r (f64sqrt hn)) (x (f64/ e1 r)) (q1 (f64* x x)))
+                (gauss-run y kv t1 norm hn (log-near hn kv nil) q1 sn cn))))))))
 
   ;; Run general-order likelihood using only the variance ring and a compensated sum.
   (def- loglik-loop ((z f64-vec) (y f64-vec) (ring f64-vec) (bc f64) (a i64) (g i64) (end i64)
@@ -339,8 +491,9 @@
                 (s (if (and (fx= p 1) (fx<= o 1) (fx<= q 1))
                      (let ((om (f64-vec-ref z 0)) (aa (f64-vec-ref z 1))
                            (gg (lag-value z a 0 o)) (bbe (lag-value z g 0 q)))
-                       (loglik-one y 0 (len y) om aa gg bbe nu norm
-                         (f64+ (f64+ (f64+ om (f64* aa back)) (f64* gg (f64* 0.5 back))) (f64* bbe back)) 0.0 0.0))
+                       (let ((kv (one-lag-lanes om aa gg bbe nu))
+                             (h0 (f64+ (f64+ (f64+ om (f64* aa back)) (f64* gg (f64* 0.5 back))) (f64* bbe back))))
+                         (if (f64= nu 0.0) (gauss-start y kv 0 norm h0 0.0 0.0) (student-start y kv 0 norm h0 0.0 0.0))))
                      (loglik-loop z y (f64-vec-make (kernel-ring k) 0.0) back a g end nu norm 0 0.0 0.0))))
            (if (c/ctrl-finite? s) (r/Ok s) (r/Err "tsa-garch: nonfinite likelihood")))))))
 
