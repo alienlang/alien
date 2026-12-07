@@ -394,6 +394,369 @@
        (and (fx> nn 0) (fx<= zmin mx) (fx>= zmax mn)))
       (_ t)))
 
+  ;; Sum total row count across chunks [ci..nc).
+  (def- sum-filtered-rows ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (acc i64)) -> i64
+    (if (fx>= ci nc) acc (sum-filtered-rows chs (fx+ ci 1) nc (fx+ acc (c/dwchunk-rows (pvec-ref chs ci))))))
+
+  ;; Return index of the first non-final chunk deviating from the canonical 2,048-row grid, or nc if canonical.
+  (def- find-first-short-chunk ((chs (pvec c/DwChunk)) (ci i64) (last i64)) -> i64
+    (cond
+      ((fx>= ci last) (fx+ last 1))
+      ((not (fx= (c/dwchunk-rows (pvec-ref chs ci)) (s/DW-VEC-LEN))) ci)
+      (t (find-first-short-chunk chs (fx+ ci 1) last))))
+
+  ;; True when any ChunkStrDict column in chunk 0 carries more dictionary entries than surviving stripe rows.
+  (def- chunk-dict-oversized-p ((cols (pvec c/DwColChunk)) (ci i64) (nc i64) (srows i64)) -> bool
+    (if (fx>= ci nc)
+      nil
+      (match (pvec-ref cols ci)
+        ((c/ChunkStrDict _ dict _)
+         (if (fx> (pvec-len dict) srows) t (chunk-dict-oversized-p cols (fx+ ci 1) nc srows)))
+        (_ (chunk-dict-oversized-p cols (fx+ ci 1) nc srows)))))
+
+  ;; Compact one oversized ChunkStrDict column across all surviving chunks via an affine old->new code table.
+  (def- compact-dict-chunks ((fchs (pvec c/DwChunk)) (col-idx i64) (old-dict (pvec str))
+                             (ci i64) (nc i64) (i i64) (n i64) (codes i32-vec) (bm (? i64-vec))
+                             (remap !i32-vec) (nd (pvec str))) -> (pair (pvec str) i32-vec)
+    (cond
+      ((fx>= i n)
+       (let ((ci1 (fx+ ci 1)))
+         (if (fx>= ci1 nc)
+           (cons nd remap)
+           (let ((col (pvec-ref (c/dwchunk-cols (pvec-ref fchs ci1)) col-idx)))
+             (match col
+               ((c/ChunkStrDict c1 _ b1)
+                (compact-dict-chunks fchs col-idx old-dict ci1 nc 0 (i32-vec-len c1) c1 b1 remap nd))
+               (_ (cons nd remap)))))))
+      ((not (c/dw-valid-get bm i))
+       (compact-dict-chunks fchs col-idx old-dict ci nc (fx+ i 1) n codes bm remap nd))
+      (t
+       (let ((oc (i32-vec-ref codes i)))
+         (if (fx>= (i32-vec-ref remap oc) 0)
+           (compact-dict-chunks fchs col-idx old-dict ci nc (fx+ i 1) n codes bm remap nd)
+           (let ((id (pvec-len nd)))
+             (compact-dict-chunks fchs col-idx old-dict ci nc (fx+ i 1) n codes bm
+                                  (i32-vec-set remap oc id)
+                                  (pvec-push nd (pvec-ref old-dict oc)))))))))
+
+  ;; Precompute optional (new-dict . remap) pairs for all columns [ci..ncols) whose dictionary exceeds srows.
+  (def- build-col-remaps ((fchs (pvec c/DwChunk)) (c0-cols (pvec c/DwColChunk))
+                          (ci i64) (ncols i64) (srows i64)
+                          (acc (pvec (? (pair (pvec str) i32-vec)))))
+      -> (pvec (? (pair (pvec str) i32-vec)))
+    (if (fx>= ci ncols)
+      acc
+      (let ((rmp (match (pvec-ref c0-cols ci)
+                   ((c/ChunkStrDict c0 d0 b0)
+                    (if (fx> (pvec-len d0) srows)
+                      (compact-dict-chunks fchs ci d0 0 (pvec-len fchs) 0 (i32-vec-len c0) c0 b0
+                                           (i32-vec-make (pvec-len d0) -1) (pvec-empty))
+                      nil))
+                   (_ nil))))
+        (build-col-remaps fchs c0-cols (fx+ ci 1) ncols srows (pvec-push acc rmp)))))
+
+  ;; Copy remapped ChunkStrDict codes from src[s..s+(end-d)) into affine out[d..end).
+  (def- copy-dict-remap-slice ((src i32-vec) (bm (? i64-vec)) (remap i32-vec)
+                               (s i64) (d i64) (end i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= d end)
+      out
+      (let ((nc (if (c/dw-valid-get bm s) (i32-vec-ref remap (i32-vec-ref src s)) 0)))
+        (copy-dict-remap-slice src bm remap (fx+ s 1) (fx+ d 1) end (i32-vec-set out d nc)))))
+
+  ;; Remap oversized ChunkStrDict columns in one already-aligned chunk, sharing all other columns zero-copy.
+  (def- remap-chunk-cols ((cols (pvec c/DwColChunk)) (remaps (pvec (? (pair (pvec str) i32-vec))))
+                          (ci i64) (ncols i64) (acc (pvec c/DwColChunk))) -> (pvec c/DwColChunk)
+    (if (fx>= ci ncols)
+      acc
+      (let* ((col (pvec-ref cols ci))
+             (rmp (pvec-ref remaps ci))
+             (col2 (if (null rmp)
+                     col
+                     (match col
+                       ((c/ChunkStrDict codes _ bm)
+                        (let ((n (i32-vec-len codes)))
+                          (c/ChunkStrDict (copy-dict-remap-slice codes bm (cdr rmp) 0 0 n (i32-vec-make n 0))
+                                          (car rmp) bm)))
+                       (_ col)))))
+        (remap-chunk-cols cols remaps (fx+ ci 1) ncols (pvec-push acc col2)))))
+
+  ;; Copy canonical prefix chunks [ci..end), applying dictionary remaps only when remaps is non-empty.
+  (def- copy-prefix-chunks ((fchs (pvec c/DwChunk)) (remaps (pvec (? (pair (pvec str) i32-vec))))
+                            (ci i64) (end i64) (ncols i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx>= ci end)
+      acc
+      (let* ((ch (pvec-ref fchs ci))
+             (ch2 (if (fx= (pvec-len remaps) 0)
+                    ch
+                    (c/make-dwchunk (c/dwchunk-rows ch)
+                                    (remap-chunk-cols (c/dwchunk-cols ch) remaps 0 ncols (pvec-empty))))))
+        (copy-prefix-chunks fchs remaps (fx+ ci 1) end ncols (pvec-push acc ch2)))))
+
+  ;; Advance chunk cursor (ci, off) forward by skip rows across fchs.
+  (def- advance-cursor ((fchs (pvec c/DwChunk)) (ci i64) (off i64) (skip i64)) -> (pair i64 i64)
+    (if (fx<= skip 0)
+      (cons ci off)
+      (let ((rem-ch (fx- (c/dwchunk-rows (pvec-ref fchs ci)) off)))
+        (if (fx< skip rem-ch)
+          (cons ci (fx+ off skip))
+          (advance-cursor fchs (fx+ ci 1) 0 (fx- skip rem-ch))))))
+
+  ;; True when any chunk slice covering [ci:off .. +rem) has a non-nil validity bitmap on column col-idx.
+  (def- range-has-valid-p ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64) (rem i64)) -> bool
+    (if (fx<= rem 0)
+      nil
+      (let* ((ch (pvec-ref fchs ci))
+             (col (pvec-ref (c/dwchunk-cols ch) col-idx)))
+        (if (not (null (c/dw-col-valid col)))
+          t
+          (range-has-valid-p fchs col-idx (fx+ ci 1) 0 (fx- rem (fx- (c/dwchunk-rows ch) off)))))))
+
+  ;; Set validity bits [d..end) to true in affine bitmap out.
+  (def- fill-valid-true ((out !i64-vec) (d i64) (end i64)) -> !i64-vec
+    (if (fx>= d end) out (fill-valid-true (c/dw-valid-set out d t) (fx+ d 1) end)))
+
+  ;; Copy validity bits from bm[s..s+(end-d)) into affine bitmap out[d..end).
+  (def- copy-valid-slice ((bm i64-vec) (s i64) (d i64) (end i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= d end)
+      out
+      (copy-valid-slice bm (fx+ s 1) (fx+ d 1) end (c/dw-valid-set out d (c/dw-valid-get bm s)))))
+
+  ;; Re-chunk validity bits for column col-idx covering rem rows starting at (ci, off).
+  (def- rechunk-valid-loop ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+                            (d i64) (rem i64) (out !i64-vec)) -> i64-vec
+    (if (fx<= rem 0)
+      out
+      (let* ((ch (pvec-ref fchs ci))
+             (avail (fx- (c/dwchunk-rows ch) off))
+             (take (if (fx< rem avail) rem avail))
+             (bm (c/dw-col-valid (pvec-ref (c/dwchunk-cols ch) col-idx)))
+             ((out1 !i64-vec) (if (null bm)
+                                (fill-valid-true out d (fx+ d take))
+                                (copy-valid-slice bm off d (fx+ d take) out))))
+        (rechunk-valid-loop fchs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+
+  ;; Copy i64 lanes from src[s..s+(end-d)) into affine out[d..end).
+  (def- copy-i64-slice ((src i64-vec) (s i64) (d i64) (end i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= d end)
+      out
+      (copy-i64-slice src (fx+ s 1) (fx+ d 1) end (i64-vec-set out d (i64-vec-ref src s)))))
+
+  ;; Re-chunk ChunkI64 data lanes covering rem rows starting at (ci, off).
+  (def- rechunk-i64 ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+                     (d i64) (rem i64) (out !i64-vec)) -> i64-vec
+    (if (fx<= rem 0)
+      out
+      (let* ((ch (pvec-ref fchs ci))
+             (avail (fx- (c/dwchunk-rows ch) off))
+             (take (if (fx< rem avail) rem avail))
+             ((out1 !i64-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+                                ((c/ChunkI64 src _) (copy-i64-slice src off d (fx+ d take) out))
+                                (_ out))))
+        (rechunk-i64 fchs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+
+  ;; Copy i32 lanes from src[s..s+(end-d)) into affine out[d..end).
+  (def- copy-i32-slice ((src i32-vec) (s i64) (d i64) (end i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= d end)
+      out
+      (copy-i32-slice src (fx+ s 1) (fx+ d 1) end (i32-vec-set out d (i32-vec-ref src s)))))
+
+  ;; Re-chunk ChunkI32 data lanes covering rem rows starting at (ci, off).
+  (def- rechunk-i32 ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+                     (d i64) (rem i64) (out !i32-vec)) -> i32-vec
+    (if (fx<= rem 0)
+      out
+      (let* ((ch (pvec-ref fchs ci))
+             (avail (fx- (c/dwchunk-rows ch) off))
+             (take (if (fx< rem avail) rem avail))
+             ((out1 !i32-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+                                ((c/ChunkI32 src _) (copy-i32-slice src off d (fx+ d take) out))
+                                (_ out))))
+        (rechunk-i32 fchs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+
+  ;; Copy f64 lanes from src[s..s+(end-d)) into affine out[d..end).
+  (def- copy-f64-slice ((src f64-vec) (s i64) (d i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= d end)
+      out
+      (copy-f64-slice src (fx+ s 1) (fx+ d 1) end (f64-vec-set out d (f64-vec-ref src s)))))
+
+  ;; Re-chunk ChunkF64 data lanes covering rem rows starting at (ci, off).
+  (def- rechunk-f64 ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+                     (d i64) (rem i64) (out !f64-vec)) -> f64-vec
+    (if (fx<= rem 0)
+      out
+      (let* ((ch (pvec-ref fchs ci))
+             (avail (fx- (c/dwchunk-rows ch) off))
+             (take (if (fx< rem avail) rem avail))
+             ((out1 !f64-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+                                ((c/ChunkF64 src _) (copy-f64-slice src off d (fx+ d take) out))
+                                (_ out))))
+        (rechunk-f64 fchs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+
+  ;; Copy f32 lanes from src[s..s+(end-d)) into affine out[d..end).
+  (def- copy-f32-slice ((src f32-vec) (s i64) (d i64) (end i64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= d end)
+      out
+      (copy-f32-slice src (fx+ s 1) (fx+ d 1) end (f32-vec-set out d (f32-vec-ref src s)))))
+
+  ;; Re-chunk ChunkF32 data lanes covering rem rows starting at (ci, off).
+  (def- rechunk-f32 ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+                     (d i64) (rem i64) (out !f32-vec)) -> f32-vec
+    (if (fx<= rem 0)
+      out
+      (let* ((ch (pvec-ref fchs ci))
+             (avail (fx- (c/dwchunk-rows ch) off))
+             (take (if (fx< rem avail) rem avail))
+             ((out1 !f32-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+                                ((c/ChunkF32 src _) (copy-f32-slice src off d (fx+ d take) out))
+                                (_ out))))
+        (rechunk-f32 fchs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+
+  ;; Copy u8 lanes from src[s..s+(end-d)) into affine out[d..end).
+  (def- copy-u8-slice ((src u8-vec) (s i64) (d i64) (end i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= d end)
+      out
+      (copy-u8-slice src (fx+ s 1) (fx+ d 1) end (u8-vec-set out d (u8-vec-ref src s)))))
+
+  ;; Re-chunk ChunkBool data lanes covering rem rows starting at (ci, off).
+  (def- rechunk-bool ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+                      (d i64) (rem i64) (out !u8-vec)) -> u8-vec
+    (if (fx<= rem 0)
+      out
+      (let* ((ch (pvec-ref fchs ci))
+             (avail (fx- (c/dwchunk-rows ch) off))
+             (take (if (fx< rem avail) rem avail))
+             ((out1 !u8-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+                               ((c/ChunkBool src _) (copy-u8-slice src off d (fx+ d take) out))
+                               (_ out))))
+        (rechunk-bool fchs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+
+  ;; Re-chunk ChunkStrDict codes covering rem rows starting at (ci, off), remapping when remap is non-nil.
+  (def- rechunk-dict-codes ((fchs (pvec c/DwChunk)) (col-idx i64) (remap (? i32-vec))
+                            (ci i64) (off i64) (d i64) (rem i64) (out !i32-vec)) -> i32-vec
+    (if (fx<= rem 0)
+      out
+      (let* ((ch (pvec-ref fchs ci))
+             (avail (fx- (c/dwchunk-rows ch) off))
+             (take (if (fx< rem avail) rem avail))
+             ((out1 !i32-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+                                ((c/ChunkStrDict src _ bm)
+                                 (if (null remap)
+                                   (copy-i32-slice src off d (fx+ d take) out)
+                                   (copy-dict-remap-slice src bm remap off d (fx+ d take) out)))
+                                (_ out))))
+        (rechunk-dict-codes fchs col-idx remap (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+
+  ;; Copy shifted byte offsets (src[s] + delta) into affine out[d..end).
+  (def- copy-offs-slice ((src i64-vec) (delta i64) (s i64) (d i64) (end i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= d end)
+      out
+      (copy-offs-slice src delta (fx+ s 1) (fx+ d 1) end (i64-vec-set out d (fx+ (i64-vec-ref src s) delta)))))
+
+  ;; Re-chunk ChunkStrView by bulk-slicing byte buffers and copying offsets and prefix7 without per-row allocation.
+  (def- rechunk-str-view ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+                          (d i64) (rem i64) (bbase i64) (offs !i64-vec) (pfx !i64-vec)
+                          (parts (list str)) (bm (? i64-vec))) -> c/DwColChunk
+    (if (fx<= rem 0)
+      (c/ChunkStrView (i64-vec-set offs d bbase) (bytes-concat (reverse parts)) pfx bm)
+      (let* ((ch (pvec-ref fchs ci))
+             (avail (fx- (c/dwchunk-rows ch) off))
+             (take (if (fx< rem avail) rem avail)))
+        (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+          ((c/ChunkStrView s-offs s-bs s-pfx _)
+           (let* ((b0 (i64-vec-ref s-offs off))
+                  (b1 (i64-vec-ref s-offs (fx+ off take)))
+                  (blen (fx- b1 b0))
+                  ((offs1 !i64-vec) (copy-offs-slice s-offs (fx- bbase b0) off d (fx+ d take) offs))
+                  ((pfx1 !i64-vec) (copy-i64-slice s-pfx off d (fx+ d take) pfx))
+                  (parts1 (if (fx> blen 0) (cons (sub s-bs b0 b1) parts) parts)))
+             (rechunk-str-view fchs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take)
+                               (fx+ bbase blen) offs1 pfx1 parts1 bm)))
+          (_ (c/ChunkStrView (i64-vec-set offs d bbase) (bytes-concat (reverse parts)) pfx bm))))))
+
+  ;; Re-chunk ChunkBytes by bulk-slicing byte buffers and adjusting offsets directly.
+  (def- rechunk-bytes ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+                       (d i64) (rem i64) (bbase i64) (offs !i64-vec)
+                       (parts (list str)) (bm (? i64-vec))) -> c/DwColChunk
+    (if (fx<= rem 0)
+      (c/ChunkBytes (i64-vec-set offs d bbase) (bytes-concat (reverse parts)) bm)
+      (let* ((ch (pvec-ref fchs ci))
+             (avail (fx- (c/dwchunk-rows ch) off))
+             (take (if (fx< rem avail) rem avail)))
+        (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+          ((c/ChunkBytes s-offs s-bs _)
+           (let* ((b0 (i64-vec-ref s-offs off))
+                  (b1 (i64-vec-ref s-offs (fx+ off take)))
+                  (blen (fx- b1 b0))
+                  ((offs1 !i64-vec) (copy-offs-slice s-offs (fx- bbase b0) off d (fx+ d take) offs))
+                  (parts1 (if (fx> blen 0) (cons (sub s-bs b0 b1) parts) parts)))
+             (rechunk-bytes fchs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take)
+                            (fx+ bbase blen) offs1 parts1 bm)))
+          (_ (c/ChunkBytes (i64-vec-set offs d bbase) (bytes-concat (reverse parts)) bm))))))
+
+  ;; Re-chunk one column col-idx of length out-n directly from raw column chunks starting at (ci, off).
+  (def- rechunk-one-col ((fchs (pvec c/DwChunk)) (col-idx i64) (rmp (? (pair (pvec str) i32-vec)))
+                         (ci i64) (off i64) (out-n i64)) -> c/DwColChunk
+    (let* ((sample (pvec-ref (c/dwchunk-cols (pvec-ref fchs ci)) col-idx))
+           (bm (if (range-has-valid-p fchs col-idx ci off out-n)
+                 (rechunk-valid-loop fchs col-idx ci off 0 out-n (i64-vec-make (c/dw-valid-words out-n) 0))
+                 nil)))
+      (match sample
+        ((c/ChunkI64 _ _) (c/ChunkI64 (rechunk-i64 fchs col-idx ci off 0 out-n (i64-vec-make out-n 0)) bm))
+        ((c/ChunkI32 _ _) (c/ChunkI32 (rechunk-i32 fchs col-idx ci off 0 out-n (i32-vec-make out-n 0)) bm))
+        ((c/ChunkF64 _ _) (c/ChunkF64 (rechunk-f64 fchs col-idx ci off 0 out-n (f64-vec-make out-n 0.0)) bm))
+        ((c/ChunkF32 _ _) (c/ChunkF32 (rechunk-f32 fchs col-idx ci off 0 out-n (f32-vec-make out-n 0.0)) bm))
+        ((c/ChunkBool _ _) (c/ChunkBool (rechunk-bool fchs col-idx ci off 0 out-n (u8-vec-make out-n 0)) bm))
+        ((c/ChunkStrDict _ d0 _)
+         (if (null rmp)
+           (c/ChunkStrDict (rechunk-dict-codes fchs col-idx nil ci off 0 out-n (i32-vec-make out-n 0)) d0 bm)
+           (c/ChunkStrDict (rechunk-dict-codes fchs col-idx (cdr rmp) ci off 0 out-n (i32-vec-make out-n 0))
+                           (car rmp) bm)))
+        ((c/ChunkStrView _ _ _ _)
+         (rechunk-str-view fchs col-idx ci off 0 out-n 0 (i64-vec-make (fx+ out-n 1) 0)
+                           (i64-vec-make out-n 0) nil bm))
+        ((c/ChunkBytes _ _ _)
+         (rechunk-bytes fchs col-idx ci off 0 out-n 0 (i64-vec-make (fx+ out-n 1) 0) nil bm))
+        (_ sample))))
+
+  ;; Re-chunk all columns [col-idx..ncols) into one output DwChunk of out-n rows starting at (ci, off).
+  (def- rechunk-cols-loop ((fchs (pvec c/DwChunk)) (remaps (pvec (? (pair (pvec str) i32-vec))))
+                           (ci i64) (off i64) (out-n i64) (col-idx i64) (ncols i64)
+                           (acc (pvec c/DwColChunk))) -> c/DwChunk
+    (if (fx>= col-idx ncols)
+      (c/make-dwchunk out-n acc)
+      (let* ((rmp (if (fx= (pvec-len remaps) 0) nil (pvec-ref remaps col-idx)))
+             (col (rechunk-one-col fchs col-idx rmp ci off out-n)))
+        (rechunk-cols-loop fchs remaps ci off out-n (fx+ col-idx 1) ncols (pvec-push acc col)))))
+
+  ;; Stream tail chunks starting at (ci, off) onto the canonical 2,048-row grid without boxing rows.
+  (def- rechunk-tail-loop ((fchs (pvec c/DwChunk)) (remaps (pvec (? (pair (pvec str) i32-vec))))
+                           (ncols i64) (ci i64) (off i64) (rem i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx<= rem 0)
+      acc
+      (let* ((vlen (s/DW-VEC-LEN))
+             (out-n (if (fx> rem vlen) vlen rem))
+             (ch (rechunk-cols-loop fchs remaps ci off out-n 0 ncols (pvec-empty)))
+             (nxt (advance-cursor fchs ci off out-n)))
+        (rechunk-tail-loop fchs remaps ncols (car nxt) (cdr nxt) (fx- rem out-n) (pvec-push acc ch)))))
+
+  ;; Re-chunk suppressed chunks directly at the column level only when the 2,048-row grid or StrDict cap broke.
+  (def- emit-suppressed-stripe ((sc s/DwSchema) (fchs (pvec c/DwChunk)) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+    (let* ((nc (pvec-len fchs))
+           (srows (sum-filtered-rows fchs 0 nc 0))
+           (first-short (find-first-short-chunk fchs 0 (fx- nc 1)))
+           (c0-cols (c/dwchunk-cols (pvec-ref fchs 0)))
+           (ncols (pvec-len c0-cols))
+           (need-dict (chunk-dict-oversized-p c0-cols 0 ncols srows)))
+      (if (and (fx= first-short nc) (not need-dict))
+        (pvec-push acc (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc fchs 0))
+        (let* ((remaps (if need-dict (build-col-remaps fchs c0-cols 0 ncols srows (pvec-empty)) (pvec-empty)))
+               (pref (copy-prefix-chunks fchs remaps 0 first-short ncols (pvec-empty)))
+               (tail-rows (sum-filtered-rows fchs first-short nc 0))
+               (chs2 (if (fx= first-short nc)
+                       pref
+                       (rechunk-tail-loop fchs remaps ncols first-short 0 tail-rows pref))))
+          (pvec-push acc (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc chs2 0))))))
+
   ;; Suppress PKs in sup across stripes [si..ns), skipping non-overlapping stripes via PK zone maps.
   (def- suppress-stripes ((sc s/DwSchema) (stripes (pvec c/DwStripe)) (pk-idx i64)
                           (proj (pvec i64)) (sup (map i64 bool)) (mn i64) (mx i64)
@@ -415,9 +778,8 @@
               ((fx= (pvec-len fchs) 0)
                (suppress-stripes sc stripes pk-idx proj sup mn mx (fx+ si 1) ns acc (fx+ dropped d1)))
               (t
-               (let ((st2 (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc fchs 0)))
-                 (suppress-stripes sc stripes pk-idx proj sup mn mx (fx+ si 1) ns
-                                   (pvec-push acc st2) (fx+ dropped d1))))))))))
+               (suppress-stripes sc stripes pk-idx proj sup mn mx (fx+ si 1) ns
+                                 (emit-suppressed-stripe sc fchs acc) (fx+ dropped d1)))))))))
 
   ;; Remove superseded/deleted PKs from both base-stripes and delta-stripes of a DwDeltaTable.
   (def- suppress-in-delta-table ((dt hd/DwDeltaTable) (pk-idx i64) (sup (map i64 bool))
@@ -532,7 +894,7 @@
     (if (null pks)
       (vec sup cnt mn mx rows)
       (let ((pk (car pks)))
-        (if (null (st/db-snap-get old-snap tid pk))
+        (if (r/err-p (st/db-snap-get old-snap tid pk))
           (classify-dels old-snap tid (cdr pks) sup cnt mn mx rows)
           (let ((mn2 (if (or (fx= cnt 0) (fx< pk mn)) pk mn))
                 (mx2 (if (or (fx= cnt 0) (fx> pk mx)) pk mx)))
@@ -546,7 +908,7 @@
     (if (null pks)
       (classify-dels old-snap tid del-pks sup cnt mn mx rows)
       (let* ((pk (car pks)) (row (get fput pk))
-             (existed (not (null (st/db-snap-get old-snap tid pk)))))
+             (existed (r/ok-p (st/db-snap-get old-snap tid pk))))
         (if existed
           (let ((mn2 (if (or (fx= cnt 0) (fx< pk mn)) pk mn))
                 (mx2 (if (or (fx= cnt 0) (fx> pk mx)) pk mx)))
