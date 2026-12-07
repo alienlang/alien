@@ -2850,7 +2850,9 @@ function xrtFmtCheckBenchFiles() {
     "bench/nurbs/alien_arm.aln",
     "bench/nurbs/run.aln",
     "bench/stoch/alien_arm.aln",
-    "bench/stoch/run.aln"
+    "bench/stoch/run.aln",
+    "bench/quantum/alien_arm.aln",
+    "bench/quantum/run.aln"
   ];
 }
 
@@ -3182,6 +3184,8 @@ function xrtFmtCheckTestFiles() {
     "tests/exp_control_edge_test.aln",
     "tests/exp_wavelet_test.aln",
     "tests/exp_wavelet_edge_test.aln",
+    "tests/exp_quantum_test.aln",
+    "tests/exp_quantum_edge_test.aln",
     "tests/exp_nurbs_test.aln",
     "tests/exp_nurbs_edge_test.aln",
     "tests/exp_nurbs_review_test.aln"
@@ -3414,7 +3418,8 @@ function xrtWave1ExpJobsB(repo, envS, wd) {
     xrtCmdJob("exp-slam-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["slam"]), envS, wd, null),
     xrtCmdJob("exp-control-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["control"]), envS, wd, null),
     xrtCmdJob("exp-wavelet-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["wavelet"]), envS, wd, null),
-    xrtCmdJob("exp-stoch-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["stoch"]), envS, wd, null)
+    xrtCmdJob("exp-stoch-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["stoch"]), envS, wd, null),
+    xrtCmdJob("exp-quantum-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["quantum"]), envS, wd, null)
   ];
 }
 
