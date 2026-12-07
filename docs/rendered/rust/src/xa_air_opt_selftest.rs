@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2435,9 +2435,28 @@ pub fn xa_air_sroa_st_reads_insts(insts: Val, i: Val, op: Val, vn: Val) -> Val {
     }
 }
 
-/// Runs the box-forwarding self-test over the three fixture parts. Returns the failing check names.
+/// Box-forwarding fixtures, part 4: unreachable block and unreachable cycle with non-f64 facts (excluded from
+/// xa-air-opt-edge-fed-params), reachable contradicting h.refine and block-param facts (kept for l.load offset window),
+/// and a reachable all-f64 loop feeding rt_b_f64_vec_set (forwarded).
+// local
+fn xa_air_sroa_st_bx_src_d() -> Val {
+    let hd = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+    concat("  (func bx_dead_efp ((v0 val ((kind f64)))) -> (f64)\n", hd, "    (block entry ((v0 val ((kind f64))))\n      (= (u0 f64) (h.f64.unbox v0))\n      (ret u0))\n", "    (block dead ((p val ((kind pair) (tag 0))))\n      (= (u1 f64) (h.f64.unbox p))\n", "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (= (ld f64) (l.load (type f64) b1 (i 3)))\n      (ret ld)))\n", "  (func bx_dead_cyc_efp ((v0 val ((kind f64)))) -> (f64)\n", hd, "    (block entry ((v0 val ((kind f64))))\n      (= (u0 f64) (h.f64.unbox v0))\n      (ret u0))\n", "    (block dead1 ((p1 val ((kind pair) (tag 0))))\n      (= (u1 f64) (h.f64.unbox p1))\n", "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (= (ld f64) (l.load (type f64) b1 (i 3)))\n      (jump dead2 p1))\n", "    (block dead2 ((p2 val ((kind pair) (tag 0))))\n      (jump dead1 p2)))\n", "  (func bx_refine_win ((v0 val ((kind f64))) (c b1)) -> (f64)\n", hd, "    (block entry ((v0 val ((kind f64))) (c b1))\n      (br c (k v0) (exit v0)))\n", "    (block k ((p val))\n      (= (p1 val) (h.refine p (fact (kind pair))))\n", "      (= (pr val) (h.refine p1 (fact (tag 0))))\n      (= (u1 f64) (h.f64.unbox pr))\n", "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (= (ld f64) (l.load (type f64) b1 (i 3)))\n      (ret ld))\n", "    (block exit ((z val ((kind f64))))\n      (= (u0 f64) (h.f64.unbox z))\n      (ret u0)))\n", "  (func bx_param_win ((v0 val ((kind f64))) (c b1)) -> (f64)\n", hd, "    (block entry ((v0 val ((kind f64))) (c b1))\n      (br c (k v0) (exit v0)))\n", "    (block k ((p val ((kind pair) (tag 0))))\n      (= (u1 f64) (h.f64.unbox p))\n", "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (= (ld f64) (l.load (type f64) b1 (i 3)))\n      (ret ld))\n", "    (block exit ((z val ((kind f64))))\n      (= (u0 f64) (h.f64.unbox z))\n      (ret u0)))\n", "  (func bx_efp_fset ((v0 val ((kind f64))) (fv val) (ix val) (c b1)) -> (val)\n", hd, "    (block entry ((v0 val ((kind f64))) (fv val) (ix val) (c b1))\n      (jump lp v0 fv))\n", "    (block lp ((p val) (cur val))\n      (= (u1 f64) (h.f64.unbox p))\n", "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n", "      (= (nv val) (call.rt (sym rt_b_f64_vec_set) cur ix b1))\n      (br c (lp p nv) (done nv)))\n", "    (block done ((r val))\n      (ret r)))\n")
+}
+
+/// Box-forwarding fixtures, part 5: payload loads through `h.refine` alias chains of forwarded boxes (F1 alias kind over
+/// tag-0 parent, F2 pair parent under tag-5 alias, F3 fact-free box under tag-2 alias, F4 transitive two-box chain where
+/// only the outer box can forward), plus a load-free `h.refine` alias feeding `rt_b_f64_vec_set` (forwarded).
+// local
+fn xa_air_sroa_st_bx_src_e() -> Val {
+    let hd = "    (attrs (effects read write alloc move hp trap div) loop-opt)\n";
+    let ex = "    (block exit ((z val ((kind f64))))\n      (= (u9 f64) (h.f64.unbox z))\n      (ret u9)))\n";
+    concat("  (func bx_f1_alias_kind ((v0 val ((kind f64))) (c b1)) -> (f64)\n", hd, "    (block entry ((v0 val ((kind f64))) (c b1))\n      (br c (k v0) (exit v0)))\n", "    (block k ((p val))\n      (= (pr val) (h.refine p (fact (tag 0))))\n      (= (u1 f64) (h.f64.unbox pr))\n", "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (jump m))\n", "    (block m ()\n      (= (b2 val) (h.refine b1 (fact (kind f64))))\n", "      (= (ld f64) (l.load (type f64) b2 (i 3)))\n      (ret ld))\n", ex, "  (func bx_f2_pair_tag5 ((v0 val ((kind f64))) (c b1)) -> (f64)\n", hd, "    (block entry ((v0 val ((kind f64))) (c b1))\n      (br c (k v0) (exit v0)))\n", "    (block k ((p val))\n      (= (pk val) (h.refine p (fact (kind pair))))\n      (= (u1 f64) (h.f64.unbox pk))\n", "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (jump m))\n", "    (block m ()\n      (= (b2 val) (h.refine b1 (fact (tag 5))))\n", "      (= (ld f64) (l.load (type f64) b2 (i 3)))\n      (ret ld))\n", ex, "  (func bx_f3_nofacts_tag2 ((v0 val ((kind f64))) (c b1)) -> (f64)\n", hd, "    (block entry ((v0 val ((kind f64))) (c b1))\n      (br c (k v0) (exit v0)))\n", "    (block k ((p val ((kind f64))))\n      (= (u1 f64) (h.f64.unbox p))\n", "      (= (b1 val) (h.f64.box u1))\n      (jump m))\n", "    (block m ()\n      (= (b2 val) (h.refine b1 (fact (tag 2))))\n", "      (= (ld f64) (l.load (type f64) b2 (i 3)))\n      (ret ld))\n", ex, "  (func bx_f4_trans ((v0 val ((kind f64))) (c b1)) -> (f64)\n", hd, "    (block entry ((v0 val ((kind f64))) (c b1))\n      (br c (k v0) (exit v0)))\n", "    (block k ((p val))\n      (= (pr val) (h.refine p (fact (tag 0))))\n      (= (u0 f64) (h.f64.unbox pr))\n", "      (= (b0 val) (h.f64.box u0) (facts (kind f64)))\n      (jump m))\n", "    (block m ()\n      (= (w val) (h.refine b0 (fact (kind f64))))\n      (= (u1 f64) (h.f64.unbox w))\n", "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (= (ld f64) (l.load (type f64) b1 (i 3)))\n      (ret ld))\n", ex, "  (func bx_f6_lane_alias ((v0 val ((kind f64))) (fv val) (ix val) (c b1)) -> (val)\n", hd, "    (block entry ((v0 val ((kind f64))) (fv val) (ix val) (c b1))\n      (br c (k v0) (exit fv)))\n", "    (block k ((p val))\n      (= (pr val) (h.refine p (fact (tag 0))))\n      (= (u1 f64) (h.f64.unbox pr))\n", "      (= (b1 val) (h.f64.box u1) (facts (kind f64)))\n      (jump m))\n", "    (block m ()\n      (= (b2 val) (h.refine b1 (fact (kind f64))))\n", "      (= (nv val) (call.rt (sym rt_b_f64_vec_set) fv ix b2))\n      (ret nv))\n", "    (block exit ((z val))\n      (ret z)))\n")
+}
+
+/// Runs the box-forwarding self-test over the five fixture parts. Returns the failing check names.
 pub fn xa_air_sroa_bx_selftest() -> Val {
-    let pr = xa_air_parse_str(concat("(air-module st_bx\n", xa_air_sroa_st_bx_src_a(), xa_air_sroa_st_bx_src_b(), xa_air_sroa_st_bx_src_c(), ")\n"));
+    let pr = xa_air_parse_str(concat("(air-module st_bx\n", xa_air_sroa_st_bx_src_a(), xa_air_sroa_st_bx_src_b(), xa_air_sroa_st_bx_src_c(), xa_air_sroa_st_bx_src_d(), xa_air_sroa_st_bx_src_e(), ")\n"));
     if al_truthy(&(xa_air_err_p(pr))) {
         vec![concat("bx-parse: ", tail(pr).to_string())]
     } else {
@@ -2543,6 +2562,51 @@ pub fn xa_air_sroa_bx_selftest() -> Val {
                 xa_air_opt_licm_st_check(
                     al_eq(xa_air_opt_licm_st_find_fn(m, "bx_noattr"), xa_air_opt_licm_st_find_fn(m0, "bx_noattr")),
                     "bx-no-attr-untouched"
+                ),
+                xa_air_opt_licm_st_check((xa_air_sroa_st_n(m, "bx_dead_efp", "h.f64.box") == 1), "bx-dead-efp-kept"),
+                xa_air_opt_licm_st_check(
+                    (xa_air_sroa_st_n(m, "bx_dead_cyc_efp", "h.f64.box") == 1),
+                    "bx-dead-cyc-efp-kept"
+                ),
+                xa_air_opt_licm_st_check(
+                    (xa_air_sroa_st_n(m, "bx_refine_win", "h.f64.box") == 1),
+                    "bx-refine-win-kept"
+                ),
+                xa_air_opt_licm_st_check(
+                    (xa_air_sroa_st_n(m, "bx_param_win", "h.f64.box") == 1),
+                    "bx-param-win-kept"
+                ),
+                xa_air_opt_licm_st_check(
+                    if (xa_air_sroa_st_n(m, "bx_efp_fset", "h.f64.box") == 0) {
+                        xa_air_sroa_st_reads_p(m, "bx_efp_fset", "call.rt", "p")
+                    } else {
+                        None
+                    },
+                    "bx-efp-fset-forwarded"
+                ),
+                xa_air_opt_licm_st_check(
+                    (xa_air_sroa_st_n(m, "bx_f1_alias_kind", "h.f64.box") == 1),
+                    "bx-f1-alias-kind-kept"
+                ),
+                xa_air_opt_licm_st_check(
+                    (xa_air_sroa_st_n(m, "bx_f2_pair_tag5", "h.f64.box") == 1),
+                    "bx-f2-pair-tag5-kept"
+                ),
+                xa_air_opt_licm_st_check(
+                    (xa_air_sroa_st_n(m, "bx_f3_nofacts_tag2", "h.f64.box") == 1),
+                    "bx-f3-nofacts-tag2-kept"
+                ),
+                xa_air_opt_licm_st_check(
+                    if (xa_air_sroa_st_n(m, "bx_f4_trans", "h.f64.box") == 1) {
+                        xa_air_sroa_st_reads_p(m, "bx_f4_trans", "l.load", "w")
+                    } else {
+                        None
+                    },
+                    "bx-f4-trans-inner-kept"
+                ),
+                xa_air_opt_licm_st_check(
+                    (xa_air_sroa_st_n(m, "bx_f6_lane_alias", "h.f64.box") == 0),
+                    "bx-f6-lane-alias-forwarded"
                 )
             ],
             None
