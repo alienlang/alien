@@ -91,8 +91,9 @@
 ;; Section 1: Live --verify-native and Lean 4 --verify (0 sorry) on all 4 modules
 ;; ---------------------------------------------------------------------------
 
-;; Run both --verify-native and Lean 4 --verify on one module, returning (contracts theorems vcs certs).
-(def verify-one-module! ((path str) (env-pairs (list (pair str str)))) -> (list i64) (!io !exec)
+;; Run --verify-native and optionally Lean 4 --verify on one module, returning (contracts theorems vcs certs).
+;; When has-lean is nil the Lean pass is skipped and theorems is set to contracts (native-only).
+(def verify-one-module! ((path str) (env-pairs (list (pair str str))) (has-lean bool)) -> (list i64) (!io !exec)
   (let* ((r-nat (sh/exec-in-dir "." env-pairs
                   (list "build/alien" "--lib-dir" "lib" "--verify-native" "--file" path "--json") ""))
          (_rc-nat (assert-eq (cat path " --verify-native rc") 0 (at r-nat 0)))
@@ -102,28 +103,36 @@
          (_caps-nat (assert-eq (cat path " --verify-native caps") "none" (get j-nat "caps")))
          (c-nat (get j-nat "contracts"))
          (vcs (get j-nat "vcs"))
-         (certs (get j-nat "kernel_certs"))
-         (r-lean (sh/exec-in-dir "." env-pairs
-                   (list "build/alien" "--lib-dir" "lib" "--verify" "--file" path "--json") ""))
-         (_rc-lean (assert-eq (cat path " --verify (Lean 4) rc") 0 (at r-lean 0)))
-         (j-lean (decode-last-json (cat path " --verify (Lean 4)") (at r-lean 1)))
-         (_ok-lean (assert-true (cat path " --verify (Lean 4) ok") (sjson/json-true-p (get j-lean "ok"))))
-         (_lexit (assert-eq (cat path " --verify (Lean 4) lean_exit") 0 (get j-lean "lean_exit")))
-         (_sorry (assert-eq (cat path " --verify (Lean 4) sorry == 0") 0 (get j-lean "sorry")))
-         (thms (get j-lean "theorems")))
-    (assert-eq (cat path " contracts == theorems") c-nat thms)
-    (assert-true (cat path " theorems > 0") (fx> thms 0))
-    (print (cat "  [PASS] " path ": native(" (str c-nat) " contracts, " (str vcs) " VCs, "
-                (str certs) " certs) + Lean 4(" (str thms) " theorems, 0 sorry)"))
-    (list c-nat thms vcs certs)))
+         (certs (get j-nat "kernel_certs")))
+    (if has-lean
+      (let* ((r-lean (sh/exec-in-dir "." env-pairs
+                       (list "build/alien" "--lib-dir" "lib" "--verify" "--file" path "--json") ""))
+             (_rc-lean (assert-eq (cat path " --verify (Lean 4) rc") 0 (at r-lean 0)))
+             (j-lean (decode-last-json (cat path " --verify (Lean 4)") (at r-lean 1)))
+             (_ok-lean (assert-true (cat path " --verify (Lean 4) ok") (sjson/json-true-p (get j-lean "ok"))))
+             (_lexit (assert-eq (cat path " --verify (Lean 4) lean_exit") 0 (get j-lean "lean_exit")))
+             (_sorry (assert-eq (cat path " --verify (Lean 4) sorry == 0") 0 (get j-lean "sorry")))
+             (thms (get j-lean "theorems")))
+        (assert-eq (cat path " contracts == theorems") c-nat thms)
+        (assert-true (cat path " theorems > 0") (fx> thms 0))
+        (print (cat "  [PASS] " path ": native(" (str c-nat) " contracts, " (str vcs) " VCs, "
+                    (str certs) " certs) + Lean 4(" (str thms) " theorems, 0 sorry)"))
+        (list c-nat thms vcs certs))
+      (progn
+        (assert-true (cat path " contracts > 0") (fx> c-nat 0))
+        (print (cat "  [PASS] " path ": native(" (str c-nat) " contracts, " (str vcs) " VCs, "
+                    (str certs) " certs) [SKIP] Lean 4: lean not found"))
+        (list c-nat c-nat vcs certs)))))
 
 ;; Verify all 4 formal proof modules live via both --verify-native and Lean 4 --verify (0 sorry).
 (def test-formal-modules-live! ((tmp-dir str)) -> any (!io !fs !fs-ro !exec)
   (let* ((env-pairs (lean-env-pairs))
-         (t1 (verify-one-module! "lib/ml/shape.aln" env-pairs))
-         (t2 (verify-one-module! "lib/ml/verify_num.aln" env-pairs))
-         (t3 (verify-one-module! "lib/ml/verify_pytree.aln" env-pairs))
-         (t4 (verify-one-module! "lib/ml/verify_gpu.aln" env-pairs))
+         (has-lean (not (null (sh/find-lean))))
+         (_skip (if (not has-lean) (print "  [SKIP] Lean 4 --verify passes: lean not found") nil))
+         (t1 (verify-one-module! "lib/ml/shape.aln" env-pairs has-lean))
+         (t2 (verify-one-module! "lib/ml/verify_num.aln" env-pairs has-lean))
+         (t3 (verify-one-module! "lib/ml/verify_pytree.aln" env-pairs has-lean))
+         (t4 (verify-one-module! "lib/ml/verify_gpu.aln" env-pairs has-lean))
          (tot-c (fx+ (fx+ (nth 0 t1) (nth 0 t2)) (fx+ (nth 0 t3) (nth 0 t4))))
          (tot-t (fx+ (fx+ (nth 1 t1) (nth 1 t2)) (fx+ (nth 1 t3) (nth 1 t4))))
          (tot-v (fx+ (fx+ (nth 2 t1) (nth 2 t2)) (fx+ (nth 2 t3) (nth 2 t4))))
@@ -146,7 +155,8 @@
     (assert-eq "caps-none pure probe rc" 0 (at r-caps 0))
     (assert-true "total theorems >= 90" (fx>= tot-t 90))
     (print (cat "  [PASS] ALL 4 FORMAL MODULES VERIFIED: "
-                (str tot-c) " contracts, " (str tot-t) " Lean 4 theorems (0 sorry), "
+                (str tot-c) " contracts, "
+                (if has-lean (cat (str tot-t) " Lean 4 theorems (0 sorry)") "Lean 4 [SKIP] (native-only)") ", "
                 (str tot-v) " VCs, " (str tot-k) " kernel certs, --caps none clean"))))
 
 ;; ---------------------------------------------------------------------------
@@ -840,7 +850,8 @@
 ;; Verify that bad contracts, bad decreases, un-awaited cp-async, OOB SMEM, divergent barriers, and double-donate are rejected.
 (def test-negative-soundness! ((tmp-dir str)) -> any (!io !fs !fs-ro !exec)
   (let* ((env-pairs (lean-env-pairs))
-         ;; 5a. Bad ensures contract must fail BOTH --verify-native and Lean 4 --verify
+         (has-lean (not (null (sh/find-lean))))
+         ;; 5a. Bad ensures contract must fail --verify-native (and Lean 4 when available)
          (bad-c-path (sh/path-join tmp-dir "bad_contract.aln"))
          (_w1 (write-file bad-c-path
                 (cat "(module bad_contract\n"
@@ -852,9 +863,7 @@
                      "    (+ x 1)))\n")))
          (r-bnat (sh/exec-in-dir "." env-pairs
                    (list "build/alien" "--verify-native" "--file" bad-c-path "--json") ""))
-         (r-blean (sh/exec-in-dir "." env-pairs
-                    (list "build/alien" "--verify" "--file" bad-c-path "--json") ""))
-         ;; 5b. Bad decreases (non-decreasing recursion) must fail BOTH --verify-native and Lean 4 --verify
+         ;; 5b. Bad decreases (non-decreasing recursion) must fail --verify-native
          (bad-d-path (sh/path-join tmp-dir "bad_decreases.aln"))
          (_w2 (write-file bad-d-path
                 (cat "(module bad_decreases\n"
@@ -866,14 +875,18 @@
                      "    (ensures (= result 0))\n"
                      "    (if (<= n 0) 0 (bad-loop (+ n 1)))))\n")))
          (r-dnat (sh/exec-in-dir "." env-pairs
-                   (list "build/alien" "--verify-native" "--file" bad-d-path "--json") ""))
-         (r-dlean (sh/exec-in-dir "." env-pairs
-                    (list "build/alien" "--verify" "--file" bad-d-path "--json") "")))
+                   (list "build/alien" "--verify-native" "--file" bad-d-path "--json") "")))
     (assert-true "bad contract rejected by --verify-native" (not (fx= (at r-bnat 0) 0)))
-    (assert-true "bad contract rejected by Lean 4 --verify" (not (fx= (at r-blean 0) 0)))
     (assert-true "bad decreases rejected by --verify-native" (not (fx= (at r-dnat 0) 0)))
-    (assert-true "bad decreases rejected by Lean 4 --verify" (not (fx= (at r-dlean 0) 0)))
-    (print "  [PASS] bad contracts & bad decreases rejected fail-closed by --verify-native and Lean 4 --verify"))
+    (if has-lean
+      (let* ((r-blean (sh/exec-in-dir "." env-pairs
+                        (list "build/alien" "--verify" "--file" bad-c-path "--json") ""))
+             (r-dlean (sh/exec-in-dir "." env-pairs
+                        (list "build/alien" "--verify" "--file" bad-d-path "--json") "")))
+        (assert-true "bad contract rejected by Lean 4 --verify" (not (fx= (at r-blean 0) 0)))
+        (assert-true "bad decreases rejected by Lean 4 --verify" (not (fx= (at r-dlean 0) 0)))
+        (print "  [PASS] bad contracts & bad decreases rejected fail-closed by --verify-native and Lean 4 --verify"))
+      (print "  [PASS] bad contracts & bad decreases rejected by --verify-native [SKIP] Lean 4: lean not found")))
 
   ;; 5c. Un-awaited cp-async before sync-threads rejected by gpu_verify, gpu_bank_check, and verify_gpu
   (let* ((bad-cp-ast
