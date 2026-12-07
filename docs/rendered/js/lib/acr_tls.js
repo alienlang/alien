@@ -2430,7 +2430,7 @@ function acr_tls__tlsServerKex(kx, priv, kemRnd) {
 
 /** Validate and select a PSK identity from ClientHello; nil for full handshake, (cons idx ticket) on match, idx<0 on bad binder. */
 // local
-/** @param {AcrTls__TLSServerCfg} cfg @param {string} hrrPfx @param {string} ch @param {bigint} cipher @param {string} alpn @caps !fs-ro @ensures al_truthy(pair(i64, tlsserverticket)) @returns {P} */
+/** @param {AcrTls__TLSServerCfg} cfg @param {string} hrrPfx @param {string} ch @param {bigint} cipher @param {string} alpn @caps !io @ensures al_truthy(pair(i64, tlsserverticket)) @returns {P} */
 function acr_tls__tlsServerTryPsk(cfg, hrrPfx, ch, cipher, alpn) {
   const tkey = acr_tls__tlsservercfgTicketKey(cfg);
   if (al_equal(tkey, "")) {

@@ -756,6 +756,33 @@ def xa_be_wasm_rt_override_routines():
         ],
         [
             sym("routine"),
+            "rt_b_sys_wall_seconds",
+            None,
+            sym("->"),
+            [sym("val")],
+            [sym("call-void"), "rt_w1s_chk_cap", 1],
+            [
+                sym("let"),
+                [[sym("ns"), sym("i64"), [sym("call"), "rt_wasm_clock_ns", 0]]],
+                [sym("if"), [sym("<"), sym("ns"), 0], [sym("ret"), [sym("fix-word"), -8]]],
+                [
+                    sym("let"),
+                    [[sym("sec"), sym("i64"), [sym("sdiv"), sym("ns"), 1000000000]]],
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym(">="), sym("sec"), 0],
+                            [sym("=="), [sym("sar"), [sym("shl"), sym("sec"), 3], 3], sym("sec")]
+                        ],
+                        [sym("ret"), [sym("fix-word"), [sym("shl"), sym("sec"), 3]]]
+                    ],
+                    [sym("ret"), [sym("fix-word"), -8]]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_print_backtrace",
             None,
             sym("->"),

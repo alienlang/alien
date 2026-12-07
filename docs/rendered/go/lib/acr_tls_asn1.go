@@ -1860,45 +1860,24 @@ func decimalAt(s string, off int64, v int64) int64 {
 	}
 }
 
-// Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
-// /sys/class/rtc/rtc0/since_epoch when present and within [-1, +3]s (eliminating floor(btime)+floor(uptime)
-// 0..1.99s truncation lag and preventing a +2s->+3s boundary flap back to proc-now, while still rejecting
-// unsynced or local-time hardware RTCs).
-// !caps: !fs-ro
+// Obtain current Unix epoch seconds via CLOCK_REALTIME (Linux vDSO under --acr, clock_gettime / OS PAL elsewhere);
+// returns -1 on error so certificate and ticket validity checks fail closed.
+// !caps: !io
 func x509NowSeconds() int64 {
-	stat := readFile("/proc/stat")
-	at := stringFind(stat, "btime ", 0)
-	uptime := readFile("/proc/uptime")
-	procNow := func() any { if (at < 0) { return -1 }; return alWrap((decimalAt(stat, alWrap((at + 6)), 0) + decimalAt(uptime, 0, 0))) }()
-	if ((procNow < 0) || (sysStat("/sys/class/rtc/rtc0/since_epoch") == nil)) {
-		return procNow
-	} else {
-		rtcS := readFile("/sys/class/rtc/rtc0/since_epoch")
-		if ((alLen(rtcS) > 0) && (alAt(rtcS, 0) >= 48) && (alAt(rtcS, 0) <= 57)) {
-			rtc := decimalAt(rtcS, 0, 0)
-			diff := alWrap((rtc - procNow))
-			if ((diff >= -1) && (diff <= 3)) {
-				return rtc
-			} else {
-				return procNow
-			}
-		} else {
-			return procNow
-		}
-	}
+	return sysWallSeconds()
 }
 
-// Whole seconds the true time may exceed x509-now-seconds: that clock is floor(btime) + floor(uptime), trailing
-// true time by under 2 s, so a certificate whose notBefore is the next second may already be valid.
+// Whole seconds of slack for cross-process certificate issuance within the same clock tick.
 // local
 func x509ClockSlack() int64 {
 	return 1
 }
 
-// Return t if cert's validity period can contain the true time, which lies in [now, now + 2) seconds: a
-// certificate issued within the last 2 s is never read as not yet valid (notAfter keeps the lower bound).
+// Return t if now is a valid non-negative Unix timestamp and cert's validity period contains [now, now + slack]
+// (notAfter keeps the strict lower bound). Negative clock error sentinel (-1) fails closed even for notBefore == 0.
 func x509TimeValid(cert X509Certificate, now int64) bool {
-	return ((alWrap((now + x509ClockSlack())) >= x509certificateNotBefore(cert)) &&
+	return ((now >= 0) &&
+		(alWrap((now + x509ClockSlack())) >= x509certificateNotBefore(cert)) &&
 		(now <= x509certificateNotAfter(cert)))
 }
 

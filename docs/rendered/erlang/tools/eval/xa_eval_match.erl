@@ -3973,6 +3973,7 @@ al_toplevel() ->
     xae_def_b_cap('xae-b-sys-rename', "sys-rename", '!fs', 'sys-rename', str, str),
     xae_def_b_cap('xae-b-sys-unlink', "sys-unlink", '!fs', 'sys-unlink', str),
     xae_def_b_cap('xae-b-sys-time-ns', "sys-time-ns", '!io', 'sys-time-ns'),
+    xae_def_b_cap('xae-b-sys-wall-seconds', "sys-wall-seconds", '!io', 'sys-wall-seconds'),
     xae_def_b_cap('xae-b-sys-readdir', "sys-readdir", '!fs-ro', 'sys-readdir', str),
     xae_def_b('xae-b-futurep', "futurep", 'xae-futurep', any),
     xae_def_b_bytes_at('xae-b-bytes-i64-at', "bytes-i64-at", 8, 'bytes-i64-at'),

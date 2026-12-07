@@ -437,6 +437,7 @@ def xa_air_rt_bclo_table():
         ["sys_rename", 2],
         ["sys_unlink", 1],
         ["sys_time_ns", 0],
+        ["sys_wall_seconds", 0],
         ["sys_readdir", 1],
         ["sys_exec", 2],
         ["proc_spawn", 1],

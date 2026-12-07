@@ -2970,6 +2970,10 @@ func init() {
 }
 
 func init() {
+	xaeDefBCap(xaeBSysWallSeconds, "sys-wall-seconds", Bangio, sysWallSeconds)
+}
+
+func init() {
 	xaeDefBCap(xaeBSysReaddir, "sys-readdir", BangfsRo, sysReaddir, str)
 }
 

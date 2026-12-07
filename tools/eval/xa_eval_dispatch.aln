@@ -327,6 +327,7 @@
     (self (values (xae-b-self arg-vals genv) genv))
     (sys-argv (values (xae-b-sys-argv arg-vals genv) genv))
     (sys-time-ns (values (xae-b-sys-time-ns arg-vals genv) genv))
+    (sys-wall-seconds (values (xae-b-sys-wall-seconds arg-vals genv) genv))
     (xa-jit-call (values (xae-b-xa-jit-call arg-vals genv) genv))
     (pmap (xae-b-pmap arg-vals genv))
     (xa-try (bind (v ng) (xae-b-xa-try arg-vals genv) (values v (xae-genv-with-caps ng (xae-genv-caps genv)))))
@@ -391,7 +392,7 @@
                  spawn self pidp make-pid send recv recv-timeout monitor
                  node-listen node-connect xa-jit-call
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
-                 sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait
+                 sys-time-ns sys-wall-seconds sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait
                  pmap pmap-vec pfold force futurep
                  bytes-skip-ws bytes-scan-atom bytes-find-byte bytes-find-non-ascii bytes-i64-at
                  bytes-find-byte-in bytes-find-json-special bytes-skip-json-ws bytes-span-eq
@@ -441,7 +442,7 @@
                  spawn self make-pid send recv recv-timeout monitor
                  node-listen node-connect xa-jit-call
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
-                 sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try
+                 sys-time-ns sys-wall-seconds sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try
                  ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr ffi-find-json-special ffi-skip-json-ws
                  ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-f64 ffi-write-f64 ffi-span-eq ffi-memeq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag ffi-write-zigzag-from ffi-write-zigzag-array
                  ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset

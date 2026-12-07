@@ -653,11 +653,28 @@ xae_test_sys() ->
     Dir = ("/tmp/xae_sys_" ++ al_str(sys_time_ns())),
     F1 = (Dir ++ "/alpha.txt"),
     F2 = (Dir ++ "/beta.txt"),
-    Code = ("(let* ((av (sys-argv))\n                         (t0 (sys-time-ns))\n                         (mk (sys-mkdir \"" ++ Dir ++ "\"))\n                         (st-d (sys-stat \"" ++ Dir ++ "\"))\n                         (wf (write-file \"" ++ F1 ++ "\" \"hello-sys\"))\n                         (st-f (sys-stat \"" ++ F1 ++ "\"))\n                         (rd1 (sys-readdir \"" ++ Dir ++ "\"))\n                         (rn (sys-rename \"" ++ F1 ++ "\" \"" ++ F2 ++ "\"))\n                         (st-old (sys-stat \"" ++ F1 ++ "\"))\n                         (st-new (sys-stat \"" ++ F2 ++ "\"))\n                         (rd2 (sys-readdir \"" ++ Dir ++ "\"))\n                         (ex (sys-exec '(\"/bin/cat\") \"pipe-ok\"))\n                         (ul (sys-unlink \"" ++ F2 ++ "\"))\n                         (st-gone (sys-stat \"" ++ F2 ++ "\"))\n                         (t1 (sys-time-ns)))\n                    (list\n                      (and (pairp av) (stringp (car av)))\n                      mk\n                      (nth 3 st-d)\n                      wf\n                      (nth 0 st-f)\n                      (nth 3 st-f)\n                      (not (null (member \"alpha.txt\" rd1)))\n                      rn\n                      st-old\n                      (nth 0 st-new)\n                      (not (null (member \"beta.txt\" rd2)))\n                      ex\n                      ul\n                      st-gone\n                      (>= t1 t0)))"),
+    Code = ("(let* ((av (sys-argv))\n                         (t0 (sys-time-ns))\n                         (w0 (sys-wall-seconds))\n                         (mk (sys-mkdir \"" ++ Dir ++ "\"))\n                         (st-d (sys-stat \"" ++ Dir ++ "\"))\n                         (wf (write-file \"" ++ F1 ++ "\" \"hello-sys\"))\n                         (st-f (sys-stat \"" ++ F1 ++ "\"))\n                         (rd1 (sys-readdir \"" ++ Dir ++ "\"))\n                         (rn (sys-rename \"" ++ F1 ++ "\" \"" ++ F2 ++ "\"))\n                         (st-old (sys-stat \"" ++ F1 ++ "\"))\n                         (st-new (sys-stat \"" ++ F2 ++ "\"))\n                         (rd2 (sys-readdir \"" ++ Dir ++ "\"))\n                         (ex (sys-exec '(\"/bin/cat\") \"pipe-ok\"))\n                         (ul (sys-unlink \"" ++ F2 ++ "\"))\n                         (st-gone (sys-stat \"" ++ F2 ++ "\"))\n                         (t1 (sys-time-ns))\n                         (w1 (funcall sys-wall-seconds)))\n                    (list\n                      (and (pairp av) (stringp (car av)))\n                      mk\n                      (nth 3 st-d)\n                      wf\n                      (nth 0 st-f)\n                      (nth 3 st-f)\n                      (not (null (member \"alpha.txt\" rd1)))\n                      rn\n                      st-old\n                      (nth 0 st-new)\n                      (not (null (member \"beta.txt\" rd2)))\n                      ex\n                      ul\n                      st-gone\n                      (>= t1 t0)\n                      (and (> w0 1700000000) (>= w1 w0) (<= (- w1 w0) 60))))"),
     Ok = xae_check_eval(
         "sys-main",
         Code,
-        [true, true, true, true, 9, nil, true, true, nil, 9, true, [0, "pipe-ok", ""], true, nil, true]
+        [
+            true,
+            true,
+            true,
+            true,
+            9,
+            nil,
+            true,
+            true,
+            nil,
+            9,
+            true,
+            [0, "pipe-ok", ""],
+            true,
+            nil,
+            true,
+            true
+        ]
     ),
     sys_unlink(F1),
     sys_unlink(F2),

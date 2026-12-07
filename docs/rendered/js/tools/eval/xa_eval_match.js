@@ -2645,6 +2645,8 @@ xaeDefBCap(xaeBSysUnlink, "sys-unlink", Bangfs, sysUnlink, str);
 
 xaeDefBCap(xaeBSysTimeNs, "sys-time-ns", Bangio, sysTimeNs);
 
+xaeDefBCap(xaeBSysWallSeconds, "sys-wall-seconds", Bangio, sysWallSeconds);
+
 xaeDefBCap(xaeBSysReaddir, "sys-readdir", BangfsRo, sysReaddir, str);
 
 /**

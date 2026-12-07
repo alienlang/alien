@@ -1634,21 +1634,24 @@ xa_builtin_info_sy(Name) ->
                                                     true -> [1, "rt_b_sys_unlink", "rt_clo_sys_unlink"];
                                                     false -> case (Name =:= "sys-time-ns") of
                                                         true -> [0, "rt_b_sys_time_ns", "rt_clo_sys_time_ns"];
-                                                        false -> case (Name =:= "sys-readdir") of
-                                                            true -> [1, "rt_b_sys_readdir", "rt_clo_sys_readdir"];
-                                                            false -> case (Name =:= "sys-exec") of
-                                                                true -> [2, "rt_b_sys_exec", "rt_clo_sys_exec"];
-                                                                false -> case (Name =:= "sys-fd-read-ptr") of
-                                                                    true -> [3, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"];
-                                                                    false -> case (Name =:= "sys-fd-read-exact-ptr") of
-                                                                        true -> [3, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"];
-                                                                        false -> case (Name =:= "sys-fd-write-ptr") of
-                                                                            true -> [3, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"];
-                                                                            false -> case (Name =:= "sys-fd-read-bytes") of
-                                                                                true -> [2, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"];
-                                                                                false -> case (Name =:= "sys-fd-write-bytes") of
-                                                                                    true -> [4, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"];
-                                                                                    false -> nil
+                                                        false -> case (Name =:= "sys-wall-seconds") of
+                                                            true -> [0, "rt_b_sys_wall_seconds", "rt_clo_sys_wall_seconds"];
+                                                            false -> case (Name =:= "sys-readdir") of
+                                                                true -> [1, "rt_b_sys_readdir", "rt_clo_sys_readdir"];
+                                                                false -> case (Name =:= "sys-exec") of
+                                                                    true -> [2, "rt_b_sys_exec", "rt_clo_sys_exec"];
+                                                                    false -> case (Name =:= "sys-fd-read-ptr") of
+                                                                        true -> [3, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"];
+                                                                        false -> case (Name =:= "sys-fd-read-exact-ptr") of
+                                                                            true -> [3, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"];
+                                                                            false -> case (Name =:= "sys-fd-write-ptr") of
+                                                                                true -> [3, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"];
+                                                                                false -> case (Name =:= "sys-fd-read-bytes") of
+                                                                                    true -> [2, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"];
+                                                                                    false -> case (Name =:= "sys-fd-write-bytes") of
+                                                                                        true -> [4, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"];
+                                                                                        false -> nil
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end
@@ -4138,7 +4141,7 @@ xa_typ_struct_all_i64_p(St, Mod) ->
 %% Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity.
 xa_typ_builtin_ret_fix(Hname, Argc) ->
     case (Argc =:= 0) of
-        true -> case (Hname =:= "ffi-null-ptr") of
+        true -> case ((Hname =:= "ffi-null-ptr") orelse (Hname =:= "sys-wall-seconds")) of
             true -> 1;
             false -> 0
         end;

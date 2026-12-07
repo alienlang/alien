@@ -749,6 +749,7 @@ xa_be_x64_rt_fixed_arity_b_hi(RtName, C5) ->
                         true -> 4;
                         false -> case ((RtName =:= "rt_b_sys_argv") orelse
                             (RtName =:= "rt_b_sys_time_ns") orelse
+                            (RtName =:= "rt_b_sys_wall_seconds") orelse
                             (RtName =:= "rt_b_sys_getcwd") orelse
                             (RtName =:= "rt_b_self")) of
                             true -> 0;

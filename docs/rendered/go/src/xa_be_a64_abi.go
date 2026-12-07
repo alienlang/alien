@@ -761,7 +761,9 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			return -1
 		}
 	case 21:
-		if (alEqual(rtName, "rt_b_number_to_string") ||
+		if alEqual(rtName, "rt_b_sys_wall_seconds") {
+			return 0
+		} else if (alEqual(rtName, "rt_b_number_to_string") ||
 			alEqual(rtName, "rt_b_string_to_number") ||
 			alEqual(rtName, "rt_b_string_to_symbol") ||
 			alEqual(rtName, "rt_b_symbol_to_string") ||

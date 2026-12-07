@@ -1285,6 +1285,7 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
     elif al_equal(__xar_case_k, 115):
         if (al_equal(nm, "rt_b_sys_argv") or
             al_equal(nm, "rt_b_sys_time_ns") or
+            al_equal(nm, "rt_b_sys_wall_seconds") or
             al_equal(nm, "rt_b_sys_getcwd") or
             al_equal(nm, "rt_b_self")):
             return 0
@@ -1633,7 +1634,8 @@ def xav_amir_rt_arity_acr(nm: str) -> int:
         al_equal(nm, "rt_acr_poll") or
         al_equal(nm, "rt_acr_recv") or
         al_equal(nm, "rt_acr_self") or
-        al_equal(nm, "rt_acr_sys_time_ns")):
+        al_equal(nm, "rt_acr_sys_time_ns") or
+        al_equal(nm, "rt_acr_sys_wall_seconds")):
         return 0
     elif (al_equal(nm, "rt_acr_demonitor") or
         al_equal(nm, "rt_acr_force") or

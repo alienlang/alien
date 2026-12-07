@@ -475,6 +475,8 @@ fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
         "rt_acr_io_shm_ring_call"
     } else if (nm == "rt_b_sys_time_ns") {
         "rt_acr_sys_time_ns"
+    } else if (nm == "rt_b_sys_wall_seconds") {
+        "rt_acr_sys_wall_seconds"
     } else {
         None
     }

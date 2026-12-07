@@ -1337,7 +1337,7 @@ pub mod acr_http_pool {
 
     /// Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
     // local
-    // !caps: !fs-ro
+    // !caps: !io
     fn fresh_ticket_or_empty(ticket: String) -> String {
         if (ticket.len() <= 36) {
             ""
@@ -1371,7 +1371,7 @@ pub mod acr_http_pool {
 
     /// Merge caller TLS options with optional validated PSK ticket and ALPN override.
     // local
-    // !caps: !fs-ro
+    // !caps: !io
     fn build_tls_opts(base: HashMap<Symbol, String>, override_: Option<HashMap<Symbol, String>>, ticket: String, alpn: String) -> HashMap<Symbol, String> {
         let m0 = (if override_.is_none() { base } else { merge_sym_map(base, override_, map_keys(override_)) });
         let m1 = (if (alpn.len() > 0) { map_put(m0, sym("alpn"), alpn) } else { m0 });

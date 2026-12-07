@@ -2557,7 +2557,7 @@ tls_server_kex(Kx, Priv, KemRnd) ->
 
 %% Validate and select a PSK identity from ClientHello; nil for full handshake, (cons idx ticket) on match, idx<0 on bad binder.
 % local
-% !caps: !fs-ro
+% !caps: !io
 % -spec tls_server_try_psk(tlsservercfg(), string(), string(), integer(), string()) -> a__p().
 tls_server_try_psk(Cfg, HrrPfx, Ch, Cipher, Alpn) ->
     Result_1 = begin

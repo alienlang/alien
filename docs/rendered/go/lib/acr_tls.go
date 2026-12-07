@@ -2501,7 +2501,7 @@ func tlsServerKex(kx struct{ Head int64; Tail string }, priv string, kemRnd stri
 
 // Validate and select a PSK identity from ClientHello; nil for full handshake, (cons idx ticket) on match, idx<0 on bad binder.
 // local
-// !caps: !fs-ro
+// !caps: !io
 func tlsServerTryPsk(cfg TLSServerCfg, hrrPfx string, ch string, cipher int64, alpn string) P {
 	result := func() P {
 		tkey := tlsservercfgTicketKey(cfg)

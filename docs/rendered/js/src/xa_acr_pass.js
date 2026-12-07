@@ -533,6 +533,8 @@ function xaAcrPRewriteActorRt(nm) {
     return "rt_acr_io_shm_ring_call";
   } else if (al_equal(nm, "rt_b_sys_time_ns")) {
     return "rt_acr_sys_time_ns";
+  } else if (al_equal(nm, "rt_b_sys_wall_seconds")) {
+    return "rt_acr_sys_wall_seconds";
   } else {
     return null;
   }

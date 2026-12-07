@@ -851,6 +851,7 @@ func xalImpureOpP(sym any) any {
 			alEqual(s, "sys-rename") ||
 			alEqual(s, "sys-unlink") ||
 			alEqual(s, "sys-time-ns") ||
+			alEqual(s, "sys-wall-seconds") ||
 			alEqual(s, "sys-readdir") ||
 			alEqual(s, "sys-exec") ||
 			alEqual(s, "proc-spawn") ||

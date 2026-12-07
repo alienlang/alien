@@ -590,6 +590,29 @@ xa_be_wasm_rt_override_routines() ->
                 [tailcall, "rt_u64_to_val", ns]
             ]
         ],
+        [
+            routine,
+            "rt_b_sys_wall_seconds",
+            nil,
+            '->',
+            [val],
+            ['call-void', "rt_w1s_chk_cap", 1],
+            [
+                'let',
+                [[ns, i64, [call, "rt_wasm_clock_ns", 0]]],
+                ['if', ['<', ns, 0], [ret, ['fix-word', -8]]],
+                [
+                    'let',
+                    [[sec, i64, [sdiv, ns, 1000000000]]],
+                    [
+                        'if',
+                        ['and', ['>=', sec, 0], ['==', [sar, [shl, sec, 3], 3], sec]],
+                        [ret, ['fix-word', [shl, sec, 3]]]
+                    ],
+                    [ret, ['fix-word', -8]]
+                ]
+            ]
+        ],
         [routine, "rt_print_backtrace", nil, '->', [i64], [attrs, noguard], [ret, 0]],
         [
             routine,

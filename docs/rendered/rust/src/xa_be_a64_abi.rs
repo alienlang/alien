@@ -770,7 +770,9 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
             }
         }
         21 => {
-            if ((rt_name == "rt_b_number_to_string") ||
+            if (rt_name == "rt_b_sys_wall_seconds") {
+                0
+            } else if ((rt_name == "rt_b_number_to_string") ||
                 (rt_name == "rt_b_string_to_number") ||
                 (rt_name == "rt_b_string_to_symbol") ||
                 (rt_name == "rt_b_symbol_to_string") ||

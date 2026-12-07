@@ -1017,7 +1017,7 @@
     "string-to-number" "string-to-symbol" "stringp" "sub" "substring" "sym" "symbol-to-string" "symbolp" "sys-argv"
     "sys-exec" "sys-fd-read-bytes" "sys-fd-read-exact-ptr" "sys-fd-read-ptr" "sys-fd-write-bytes" "sys-fd-write-ptr"
     "sys-getcwd" "sys-lstat" "sys-mkdir" "sys-readdir" "sys-readlink" "sys-rename" "sys-stat" "sys-time-ns"
-    "sys-unlink" "u8-vec-copy-str" "u8-vec-find" "u8-vec-from-list" "u8-vec-len" "u8-vec-make" "u8-vec-ref"
+    "sys-unlink" "sys-wall-seconds" "u8-vec-copy-str" "u8-vec-find" "u8-vec-from-list" "u8-vec-len" "u8-vec-make" "u8-vec-ref"
     "u8-vec-set" "u8-vec-sum" "u8-vecp" "unix-accept" "unix-close" "unix-connect" "unix-listen" "unix-read-line"
     "unix-read-line-bounded" "unix-write" "unix-write-bounded" "uring-batch-pread-u8" "uring-batch-pwrite-sync"
     "uring-probe" "vec" "vec-len" "vec-make" "vec-ref" "vec-set" "vecp" "write-file"

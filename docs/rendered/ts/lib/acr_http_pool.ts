@@ -1327,7 +1327,7 @@ export namespace acr_http_pool {
 
   /** Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "". */
   // local
-  /** @caps !fs-ro */
+  /** @caps !io */
   function freshTicketOrEmpty(ticket: string): string {
     if ((al_len(ticket) <= 36n)) {
       return "";
@@ -1361,7 +1361,7 @@ export namespace acr_http_pool {
 
   /** Merge caller TLS options with optional validated PSK ticket and ALPN override. */
   // local
-  /** @caps !fs-ro */
+  /** @caps !io */
   function buildTlsOpts(base: ReadonlyMap<string, string>, override: ReadonlyMap<string, string> | null, ticket: string, alpn: string): ReadonlyMap<string, string> {
     const m0 = ((override === null) ? base : mergeSymMap(base, override, mapKeys(override)));
     const m1 = ((al_len(alpn) > 0n) ? mapPut(m0, sym("alpn"), alpn) : m0);

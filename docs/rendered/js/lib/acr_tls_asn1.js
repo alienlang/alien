@@ -1970,43 +1970,15 @@ function acr_tls_asn1__decimalAt(s, off, v) {
 }
 
 /**
- * Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
- * /sys/class/rtc/rtc0/since_epoch when present and within [-1, +3]s (eliminating floor(btime)+floor(uptime)
- * 0..1.99s truncation lag and preventing a +2s->+3s boundary flap back to proc-now, while still rejecting
- * unsynced or local-time hardware RTCs).
+ * Obtain current Unix epoch seconds via CLOCK_REALTIME (Linux vDSO under --acr, clock_gettime / OS PAL elsewhere);
+ * returns -1 on error so certificate and ticket validity checks fail closed.
  */
-/** @caps !fs-ro @returns {bigint} */
+/** @caps !io @returns {bigint} */
 function acr_tls_asn1__x509NowSeconds() {
-  const stat = readFile("/proc/stat");
-  const at = stringFind(stat, "btime ", 0n);
-  const uptime = readFile("/proc/uptime");
-  const procNow = (
-    (at < 0n)
-      ? -1n
-      : al_wrap((acr_tls_asn1__decimalAt(stat, al_wrap((at + 6n)), 0n) + acr_tls_asn1__decimalAt(uptime, 0n, 0n)))
-  );
-  if (((procNow < 0n) || (sysStat("/sys/class/rtc/rtc0/since_epoch") === null))) {
-    return procNow;
-  } else {
-    const rtcS = readFile("/sys/class/rtc/rtc0/since_epoch");
-    if (((al_len(rtcS) > 0n) && (al_at(rtcS, 0n) >= 48n) && (al_at(rtcS, 0n) <= 57n))) {
-      const rtc = acr_tls_asn1__decimalAt(rtcS, 0n, 0n);
-      const diff = al_wrap((rtc - procNow));
-      if (((diff >= -1n) && (diff <= 3n))) {
-        return rtc;
-      } else {
-        return procNow;
-      }
-    } else {
-      return procNow;
-    }
-  }
+  return sysWallSeconds();
 }
 
-/**
- * Whole seconds the true time may exceed x509-now-seconds: that clock is floor(btime) + floor(uptime), trailing
- * true time by under 2 s, so a certificate whose notBefore is the next second may already be valid.
- */
+/** Whole seconds of slack for cross-process certificate issuance within the same clock tick. */
 // local
 /** @returns {bigint} */
 function acr_tls_asn1__x509ClockSlack() {
@@ -2014,14 +1986,17 @@ function acr_tls_asn1__x509ClockSlack() {
 }
 
 /**
- * Return t if cert's validity period can contain the true time, which lies in [now, now + 2) seconds: a
- * certificate issued within the last 2 s is never read as not yet valid (notAfter keeps the lower bound).
+ * Return t if now is a valid non-negative Unix timestamp and cert's validity period contains [now, now + slack]
+ * (notAfter keeps the strict lower bound). Negative clock error sentinel (-1) fails closed even for notBefore == 0.
  */
 /** @param {AcrTlsAsn1__X509Certificate} cert @param {bigint} now @returns {boolean} */
 function acr_tls_asn1__x509TimeValid(cert, now) {
   return (
-    al_bool((al_wrap((now + acr_tls_asn1__x509ClockSlack())) >= acr_tls_asn1__x509certificateNotBefore(cert))) &&
-    al_bool((now <= acr_tls_asn1__x509certificateNotAfter(cert)))
+    al_bool((now >= 0n)) &&
+    (
+      al_bool((al_wrap((now + acr_tls_asn1__x509ClockSlack())) >= acr_tls_asn1__x509certificateNotBefore(cert))) &&
+      al_bool((now <= acr_tls_asn1__x509certificateNotAfter(cert)))
+    )
   );
 }
 

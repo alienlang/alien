@@ -2456,11 +2456,12 @@ function xatRunPhase5(cfg, td) {
   );
 }
 
-/** Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-exec`, `bytes-u32/u64-at`). */
+/** Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-wall-seconds`, `sys-exec`, `bytes-u32/u64-at`). */
 /** @caps (!io !fs !exec) */
 function xatVerifyOsBuiltins(td) {
   const av = sysArgv();
   const t1 = sysTimeNs();
+  const w1 = sysWallSeconds();
   const sub = xatPathJoin(td, "os_sub");
   const f1 = xatPathJoin(sub, "f1.txt");
   const f2 = xatPathJoin(sub, "f2.txt");
@@ -2493,6 +2494,7 @@ function xatVerifyOsBuiltins(td) {
         return "Phase6 sys-unlink post-stat failed";
       } else {
         const t2 = sysTimeNs();
+        const w2 = sysWallSeconds();
         const exOk = sysExec(["cat"], "pipe-ok-42");
         const exFl = sysExec(["false"], "");
         const raw = bytesConcat([bytesU32(305419896n), bytesU64(1147797409030816545n), bytesU64(18446744073709551615n)]);
@@ -2501,6 +2503,8 @@ function xatVerifyOsBuiltins(td) {
         const u64b = bytesU64At(raw, 12n);
         if ((!(numberp(t1) && (t1 > 0n) && (t2 >= t1)))) {
           return "Phase6 sys-time-ns non-monotonic";
+        } else if ((!(numberp(w1) && (w1 > 1700000000n) && (w2 >= w1) && ((w2 - w1) <= 60n)))) {
+          return "Phase6 sys-wall-seconds invalid";
         } else if ((!((head(exOk) === 0n) && al_equal(head(tail(exOk)), "pipe-ok-42") && al_equal(nth(2n, exOk), "")))) {
           return "Phase6 sys-exec cat mismatch";
         } else if ((!(head(exFl) === 1n))) {
@@ -2846,7 +2850,7 @@ function xatVerifyCliBin(cliBin, comp, td) {
     const src = xatPutFile(
       td,
       "cli_demo.aln",
-      "(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n"
+      ("(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n" + "(def wall-clo () -> i64 (!io !dyn) (let* ((f sys-wall-seconds) (w (funcall f))) (if (fx> w 1700000000) 1 0)))\n")
     );
     const [ok1, out1, err1] = xatExecCheck(
   [cliBin, "--native-compiler", comp, "--file", src, "--run", "sq-sum", "--args", "(100 0)"],
@@ -2856,7 +2860,16 @@ function xatVerifyCliBin(cliBin, comp, td) {
     if (((ok1 === null) || (!(al_equal(xatLastNonemptyLine(out1), "338350"))))) {
       return [("Phase6 cli ELF mismatch: " + out1), "cli:FAIL"];
     } else {
-      return [null, "cli:PASS"];
+      const [ok2, out2, err2] = xatExecCheck(
+  [cliBin, "--native-compiler", comp, "--file", src, "--run", "wall-clo"],
+  "",
+  "Phase6 cli wall-clo ELF"
+);
+      if (((ok2 === null) || (!(al_equal(xatLastNonemptyLine(out2), "1"))))) {
+        return [("Phase6 cli wall-clo mismatch: " + out2), "cli:FAIL"];
+      } else {
+        return [null, "cli:PASS"];
+      }
     }
   }
 }

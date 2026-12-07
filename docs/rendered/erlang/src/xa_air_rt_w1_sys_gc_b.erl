@@ -4501,6 +4501,35 @@ xa_air_rt_w1s_gc_arena_routines_b_part_16() ->
                     ]
                 ]
             ]
+        ],
+        [
+            routine,
+            "rt_b_sys_wall_seconds",
+            nil,
+            '->',
+            [val],
+            ['call-void', "rt_w1s_chk_cap", 1],
+            [
+                'let',
+                [[ts, ptr, [alloca, 16]]],
+                [store, i64, ts, 0, 0],
+                [store, i64, ts, 8, 0],
+                [
+                    'let',
+                    [[rc, i64, [sys, clock_gettime, 0, ['ptr->i64', ts]]]],
+                    ['if', ['<', rc, 0], [ret, ['fix-word', -8]]],
+                    [
+                        'let',
+                        [[sec, i64, [load, i64, ts, 0]]],
+                        [
+                            'if',
+                            ['and', ['>=', sec, 0], ['==', [sar, [shl, sec, 3], 3], sec]],
+                            [ret, ['fix-word', [shl, sec, 3]]]
+                        ],
+                        [ret, ['fix-word', -8]]
+                    ]
+                ]
+            ]
         ]
     ].
 

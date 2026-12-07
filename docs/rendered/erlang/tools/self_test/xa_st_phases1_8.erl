@@ -2677,11 +2677,12 @@ xat_run_phase5(Cfg, Td) ->
             )
     end.
 
-%% Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-exec`, `bytes-u32/u64-at`).
+%% Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-wall-seconds`, `sys-exec`, `bytes-u32/u64-at`).
 % !caps: (!io !fs !exec)
 xat_verify_os_builtins(Td) ->
     Av = sys_argv(),
     T1 = sys_time_ns(),
+    W1 = sys_wall_seconds(),
     Sub = xat_path_join(Td, "os_sub"),
     F1 = xat_path_join(Sub, "f1.txt"),
     F2 = xat_path_join(Sub, "f2.txt"),
@@ -2712,6 +2713,7 @@ xat_verify_os_builtins(Td) ->
                                         false -> case (not al_null(sys_stat(F2))) of
                                             true -> "Phase6 sys-unlink post-stat failed";
                                             false -> T2 = sys_time_ns(),
+                                            W2 = sys_wall_seconds(),
                                             ExOk = sys_exec(["cat"], "pipe-ok-42"),
                                             ExFl = sys_exec(["false"], ""),
                                             Raw = bytes_concat([bytes_u32(305419896), bytes_u64(1147797409030816545), bytes_u64(18446744073709551615)]),
@@ -2720,17 +2722,20 @@ xat_verify_os_builtins(Td) ->
                                             U64b = bytes_u64_at(Raw, 12),
                                             case (not (is_number(T1) andalso (T1 > 0) andalso (T2 >= T1))) of
                                                 true -> "Phase6 sys-time-ns non-monotonic";
-                                                false -> case (not ((al_car(ExOk) =:= 0) andalso
-                                                    (al_car(al_cdr(ExOk)) =:= "pipe-ok-42") andalso
-                                                    (al_nth(2, ExOk) =:= ""))) of
-                                                    true -> "Phase6 sys-exec cat mismatch";
-                                                    false -> case (not (al_car(ExFl) =:= 1)) of
-                                                        true -> "Phase6 sys-exec false expected rc=1";
-                                                        false -> case (not ((U32v == 305419896) andalso
-                                                            (U64a == 1147797409030816545) andalso
-                                                            (U64b == 18446744073709551615))) of
-                                                            true -> "Phase6 bytes-u32-at / bytes-u64-at mismatch";
-                                                            false -> nil
+                                                false -> case (not (is_number(W1) andalso (W1 > 1700000000) andalso (W2 >= W1) andalso ((W2 - W1) =< 60))) of
+                                                    true -> "Phase6 sys-wall-seconds invalid";
+                                                    false -> case (not ((al_car(ExOk) =:= 0) andalso
+                                                        (al_car(al_cdr(ExOk)) =:= "pipe-ok-42") andalso
+                                                        (al_nth(2, ExOk) =:= ""))) of
+                                                        true -> "Phase6 sys-exec cat mismatch";
+                                                        false -> case (not (al_car(ExFl) =:= 1)) of
+                                                            true -> "Phase6 sys-exec false expected rc=1";
+                                                            false -> case (not ((U32v == 305419896) andalso
+                                                                (U64a == 1147797409030816545) andalso
+                                                                (U64b == 18446744073709551615))) of
+                                                                true -> "Phase6 bytes-u32-at / bytes-u64-at mismatch";
+                                                                false -> nil
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -3085,7 +3090,7 @@ xat_verify_cli_bin(CliBin, Comp, Td) ->
             Src = xat_put_file(
                 Td,
                 "cli_demo.aln",
-                "(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n"
+                ("(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n" ++ "(def wall-clo () -> i64 (!io !dyn) (let* ((f sys-wall-seconds) (w (funcall f))) (if (fx> w 1700000000) 1 0)))\n")
             ),
             {values, Ok1, Out1, Err1} = xat_exec_check(
                 [CliBin, "--native-compiler", Comp, "--file", Src, "--run", "sq-sum", "--args", "(100 0)"],
@@ -3094,7 +3099,16 @@ xat_verify_cli_bin(CliBin, Comp, Td) ->
             ),
             case ((Ok1 =:= nil orelse Ok1 =:= []) orelse (not (xat_last_nonempty_line(Out1) =:= "338350"))) of
                 true -> {values, ("Phase6 cli ELF mismatch: " ++ Out1), "cli:FAIL"};
-                false -> {values, nil, "cli:PASS"}
+                false ->
+                    {values, Ok2, Out2, Err2} = xat_exec_check(
+                        [CliBin, "--native-compiler", Comp, "--file", Src, "--run", "wall-clo"],
+                        "",
+                        "Phase6 cli wall-clo ELF"
+                    ),
+                    case ((Ok2 =:= nil orelse Ok2 =:= []) orelse (not (xat_last_nonempty_line(Out2) =:= "1"))) of
+                        true -> {values, ("Phase6 cli wall-clo mismatch: " ++ Out2), "cli:FAIL"};
+                        false -> {values, nil, "cli:PASS"}
+                    end
             end
     end.
 
