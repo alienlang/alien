@@ -1610,14 +1610,22 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// Join two trees where every packet of l is numbered below every packet of r.
+    /// Join two trees where every packet of l is numbered below every packet of r (r itself when l is empty, so the
+    /// right boundary of a cut stays O(log n)).
     // local
     fn sn_join2<F>(l: SentTree<F>, r: SentTree<F>) -> SentTree<F> {
-        let m = sn_min(r);
-        if m.is_none() {
-            l
-        } else {
-            sn_join3(l, m, sn_drop_min(r))
+        match l {
+            acr_quic_wire::SentTree::SnNode(_, _, _, _, _, _) => {
+                let m = sn_min(r);
+                if m.is_none() {
+                    l
+                } else {
+                    sn_join3(l, m, sn_drop_min(r))
+                }
+            }
+            _ => {
+                r
+            }
         }
     }
 

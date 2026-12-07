@@ -422,16 +422,17 @@
       (w/qstream-rx-fin st) (w/qstream-rx-high st) (w/qstream-rx-max st) (w/qstream-rx-read st)
       (w/qstream-rx-reset st) (w/qstream-fin-delivered st)))
 
-  ;; Append outbound data (and FIN) onto stream st in O(1): an empty queue takes data as its head chunk, a busy
-  ;; one conses it onto the reversed tail, and an empty write stores no chunk (so a queued chunk is never empty).
+  ;; Append outbound data (and a latched FIN) onto st in O(1): an empty queue takes data as its head chunk, a busy
+  ;; one conses it onto the reversed tail; an empty write stores no chunk and returns st itself when FIN is unchanged.
   (def stream-append-tx ((st w/QStream) (data str) (fin bool)) -> w/QStream
     (let ((n (len data))
-          (u (w/qstream-tx-unsent st)))
+          (u (w/qstream-tx-unsent st))
+          (f (or (w/qstream-tx-fin st) fin)))
       (cond
-        ((fx= n 0) (w/qstream-with-tx-fin st fin))
-        ((fx= u 0) (with-tx st data 0 nil nil n (w/qstream-tx-off st) fin (w/qstream-tx-fin-sent st)))
+        ((fx= n 0) (if (eq f (w/qstream-tx-fin st)) st (w/qstream-with-tx-fin st f)))
+        ((fx= u 0) (with-tx st data 0 nil nil n (w/qstream-tx-off st) f (w/qstream-tx-fin-sent st)))
         (t (with-tx st (w/qstream-tx-head st) (w/qstream-tx-pos st) (w/qstream-tx-q st) (cons data (w/qstream-tx-rq st))
-             (fx+ u n) (w/qstream-tx-off st) fin (w/qstream-tx-fin-sent st))))))
+             (fx+ u n) (w/qstream-tx-off st) f (w/qstream-tx-fin-sent st))))))
 
   ;; Abandon the send side (RFC 9000 Section 3.1 "Reset Sent"): mark st reset and drop every queued chunk.
   (def stream-reset-tx ((st w/QStream)) -> w/QStream
@@ -473,7 +474,7 @@
            (credit (w/imin (fx- (w/qstream-tx-max st) off) (fx- (w/qflow-peer-max-data fl) (w/qflow-tx-data fl))))
            (n (w/imax 0 (w/imin (w/imin rem credit) (fx- room hdr))))
            (fin-now (and (w/qstream-tx-fin st) (not (w/qstream-tx-fin-sent st)) (fx= n rem))))
-      (if (or (w/qstream-tx-reset st) (and (fx= n 0) (not fin-now)))
+      (if (or (w/qstream-tx-reset st) (fx< room hdr) (and (fx= n 0) (not fin-now)))
         (make-fillstep nil st fl off "" nil 0 nil)
         (let* ((tk (if (fx> n 0) (txq-take (w/qstream-tx-head st) (w/qstream-tx-pos st) (w/qstream-tx-q st) (w/qstream-tx-rq st) n nil)
                      (make-txtake "" "" 0 nil nil)))
