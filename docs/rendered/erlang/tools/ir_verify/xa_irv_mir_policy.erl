@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 108 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 113 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_rt_variadic_p/1, xav_amir_check_mask_regs/10, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfie/5, xav_amir_st_cfi/4, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/9, xav_amir_cfi_call/2, xav_amir_cfi_words/8, xav_amir_cfi_env_step/4, xav_amir_cfi_rt_kind/1, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/6, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/5, xav_amir_fuel_tick_err/3]).
+-export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_rt_variadic_p/1, xav_amir_check_mask_regs/10, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfie/5, xav_amir_st_cfi/4, xav_cfe_en_p/1, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/9, xav_amir_cfi_call/2, xav_amir_cfi_words/8, xav_amir_cfi_env_step/4, xav_amir_cfi_rt_kind/1, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/6, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/6, xav_amir_arity_need/1, xav_amir_fuel_tick_err/3, xav_amir_entry_edges_err/1]).
 
 %% Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
 % -spec xav_rt_strict_unpriv_p(list()) -> boolean().
@@ -2636,7 +2636,12 @@ xav_amir_st_cfie(St, A, B, M, E) ->
 %% code word `b` no longer marks W (WR is a subset of W).
 % -spec xav_amir_st_cfi(xai_amir_st(), integer(), integer(), any()) -> xai_amir_st().
 xav_amir_st_cfi(St, A, B, M) ->
-    xav_amir_st_cfie(St, A, B, M, (al_at(St, 17) band (65535 bor (B band 4294901760)))).
+    xav_amir_st_cfie(St, A, B, M, (al_at(St, 17) band (4294967296 bor (65535 bor (B band 4294901760))))).
+
+%% True when environment word `e` (slot 17) carries EN: r10 is still the very closure the function was entered with.
+% -spec xav_cfe_en_p(integer()) -> boolean().
+xav_cfe_en_p(E) ->
+    (not ((E band 4294967296) =:= 0)).
 
 %% State `dst` carrying the CFI slots of `src`.
 % -spec xav_amir_st_cfi_of(xai_amir_st(), xai_amir_st()) -> xai_amir_st().
@@ -3131,14 +3136,19 @@ xav_cfe_r10_p(E, S) ->
 %% as {s}; a copy from r10 or a Q register, or a cmov between two of them, keeps r10's value); a copy of r10 or a Q
 %% register joins Q, any other write leaves it; a copy keeps the WR mark of its source, a cmov only when both sides
 %% carry it, and `mov d, [c+4]` of a guarded closure `c` (a W code word, xav-amir-cfi-load-dst) is WR when `c` is
-%% r10 or in Q. WR stays a subset of the post-step W marks.
+%% r10 or in Q. WR stays a subset of the post-step W marks, and EN survives only while r10 keeps its value.
 % -spec xav_amir_cfi_env_step(list(), xai_amir_st(), integer(), integer()) -> integer().
 xav_amir_cfi_env_step(Ins, St, Wmask, Nb) ->
     Ew = al_at(St, 17),
     case (Wmask =:= 0) of
-        true -> Ew;
+        true ->
+            case ((Ew < 4294967296) orelse ((xav_gpr_write_superset(Ins) band 1024) =:= 0)) of
+                true -> Ew;
+                false -> (Ew band 4294967295)
+            end;
         false ->
             Op = al_car(Ins),
+            En = (Ew band 4294967296),
             E = (Ew band 65535),
             Wr = ((Ew bsr 16) band 65535),
             Cp = ((Op =:= 1) orelse ((Op =:= 14) andalso (xav_i3(Ins) =:= 0))),
@@ -3168,7 +3178,7 @@ xav_amir_cfi_env_step(Ins, St, Wmask, Nb) ->
             Wr1 = (Wr band Keep),
             case (not ((Wmask band 1024) =:= 0)) of
                 true -> case ((al_truthy(Cp) orelse (Op =:= 76)) andalso (D =:= 10) andalso al_truthy(SR10)) of
-                    true -> (Ew band (65535 bor (Nb band 4294901760)));
+                    true -> (Ew band (4294967296 bor (65535 bor (Nb band 4294901760))));
                     false -> case (al_truthy(Cp) andalso
                         (D =:= 10) andalso
                         al_truthy(fixnump(S)) andalso
@@ -3179,7 +3189,7 @@ xav_amir_cfi_env_step(Ins, St, Wmask, Nb) ->
                     end
                 end;
                 false -> case (al_truthy(Cp) andalso al_truthy(fixnump(D)) andalso (D >= 0) andalso (D < 16)) of
-                    true -> (case al_truthy(SR10) of
+                    true -> (En bor (case al_truthy(SR10) of
     true -> (E1 bor xav_bitm(D));
     false -> E1
 end bor al_wrap((((Wr1 bor case (al_truthy(fixnump(S)) andalso
@@ -3188,9 +3198,9 @@ end bor al_wrap((((Wr1 bor case (al_truthy(fixnump(S)) andalso
     (not ((Wr band xav_bitm(S)) =:= 0))) of
     true -> xav_bitm(D);
     false -> 0
-end) band (Nb bsr 16)) bsl 16)));
+end) band (Nb bsr 16)) bsl 16))));
                     false -> case ((Op =:= 76) andalso al_truthy(fixnump(D)) andalso (D >= 0) andalso (D < 16)) of
-                        true -> (case (al_truthy(SR10) andalso (not ((E band xav_bitm(D)) =:= 0))) of
+                        true -> (En bor (case (al_truthy(SR10) andalso (not ((E band xav_bitm(D)) =:= 0))) of
     true -> (E1 bor xav_bitm(D));
     false -> E1
 end bor al_wrap((((Wr1 bor case (al_truthy(fixnump(S)) andalso
@@ -3200,15 +3210,15 @@ end bor al_wrap((((Wr1 bor case (al_truthy(fixnump(S)) andalso
     (not ((Wr band xav_bitm(D)) =:= 0))) of
     true -> xav_bitm(D);
     false -> 0
-end) band (Nb bsr 16)) bsl 16)));
+end) band (Nb bsr 16)) bsl 16))));
                         false -> case ((Op =:= 2) andalso
                             (xav_i3(Ins) =:= 4) andalso
                             al_truthy(SR10) andalso
                             al_truthy(fixnump(D)) andalso
                             (D >= 0) andalso
                             (D < 16)) of
-                            true -> (E1 bor al_wrap((((Wr1 bor xav_bitm(D)) band (Nb bsr 16)) bsl 16)));
-                            false -> (E1 bor al_wrap(((Wr1 band (Nb bsr 16)) bsl 16)))
+                            true -> (En bor (E1 bor al_wrap((((Wr1 bor xav_bitm(D)) band (Nb bsr 16)) bsl 16))));
+                            false -> (En bor (E1 bor al_wrap(((Wr1 band (Nb bsr 16)) bsl 16))))
                         end
                     end
                 end
@@ -3686,16 +3696,15 @@ xav_amir_lrip_src(Imap, I, R, Rem) ->
             end
     end.
 
-%% Closure-environment check of transfer `ins` at `idx` in state `st`: a user function that reads r10 on entry
-%% (xav-amir-env-reader-p) takes its captured values from the closure in r10, so r10 must be a guarded closure there
-%% (an entry's own r10 counts, xav-amir-entry-st) and no static closure record (S: its 40 bytes hold no captured slot,
-%% xav-sclo-err). A direct call or jump names its callee; an indirect transfer through an exact entry address (E) is
-%% resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
-% -spec xav_amir_cfi_env_err(list(), xai_amir_st(), xai_inst_vec(), list(), integer()) -> string().
-xav_amir_cfi_env_err(Ins, St, Imap, RtTbls, Idx) ->
+%% Closure-environment check of transfer `ins` at `idx` of function `fn-name` in state `st`: a user function that reads
+%% r10 on entry (xav-amir-env-reader-p) takes its captured values from the closure in r10, which holds them only when it
+%% is the closure the body was allocated for, the one whose code word an indirect closure transfer jumps through
+%% (xav-amir-cfi-tgt-err). Any other entry is refused: a direct call or jump naming the reader, and an indirect
+%% transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
+%% while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
+% -spec xav_amir_cfi_env_err(list(), xai_amir_st(), xai_inst_vec(), list(), integer(), string()) -> string().
+xav_amir_cfi_env_err(Ins, St, Imap, RtTbls, Idx, FnName) ->
     Op = al_car(Ins),
-    G = xav_cfi_has_p(al_at(St, 15), 0, 10),
-    S = xav_cfi_has_p(al_at(St, 14), 16, 10),
     Tgt = case ((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) of
         true -> xav_i1(Ins);
         false -> case ((Op =:= 5) orelse (Op =:= 6)) of
@@ -3710,34 +3719,162 @@ xav_amir_cfi_env_err(Ins, St, Imap, RtTbls, Idx) ->
             false -> -1
         end
     end,
-    Lbl = case (al_truthy(G) andalso (not al_truthy(S))) of
-        true -> nil;
-        false -> case (is_list(Tgt) andalso (not al_truthy(string_eq_at(Tgt, 0, "rt_")))) of
-            true -> Tgt;
-            false -> case (al_truthy(fixnump(Ireg)) andalso
-                (Ireg >= 0) andalso
-                al_truthy(xav_cfi_has_p(al_at(St, 14), 32, Ireg))) of
-                true -> L = xav_amir_lrip_src(Imap, al_wrap((Idx - 1)), Ireg, 24),
-                case (L =:= nil orelse L =:= []) of
-                    true -> unknown;
-                    false -> L
-                end;
-                false -> nil
-            end
+    Lbl = case (is_list(Tgt) andalso (not al_truthy(string_eq_at(Tgt, 0, "rt_")))) of
+        true -> Tgt;
+        false -> case (al_truthy(fixnump(Ireg)) andalso
+            (Ireg >= 0) andalso
+            al_truthy(xav_cfi_has_p(al_at(St, 14), 32, Ireg)) andalso
+            (al_len(xav_rt_tbl(RtTbls, 12, #{})) > 0)) of
+            true -> L = xav_amir_lrip_src(Imap, al_wrap((Idx - 1)), Ireg, 24),
+            case (L =:= nil orelse L =:= []) of
+                true -> unknown;
+                false -> L
+            end;
+            false -> nil
         end
     end,
     case (not ((Lbl =:= unknown) orelse (is_list(Lbl) andalso al_truthy(xav_amir_env_reader_p(Lbl, RtTbls))))) of
         true -> "";
-        false -> case (not al_truthy(G)) of
-            true -> ("function " ++ case is_list(Lbl) of
-    true -> Lbl;
-    false -> "<indirect entry>"
-end ++ " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure");
+        false -> case ((Lbl =:= FnName) andalso al_truthy(xav_cfe_en_p(al_at(St, 17)))) of
+            true -> "";
             false -> ("function " ++ case is_list(Lbl) of
     true -> Lbl;
     false -> "<indirect entry>"
-end ++ " reads r10 as its closure environment but is entered with a static closure record in r10" ++ " (no captured slots)")
+end ++ " reads r10 as its closure environment but is entered " ++ xav_amir_env_entry_why(St, (Lbl =:= FnName)))
         end
+    end.
+
+%% Why state `st` may not enter a function that reads r10 on entry (xav-amir-cfi-env-err; `self-p` a self transfer,
+%% the edge back into its entry block included): the existing guard and static-record reasons first, then the
+%% identity reason (another closure, even a guarded one, may hold fewer captured slots than the body reads).
+% local
+% -spec xav_amir_env_entry_why(xai_amir_st(), boolean()) -> string().
+xav_amir_env_entry_why(St, SelfP) ->
+    case (not al_truthy(xav_cfi_has_p(al_at(St, 15), 0, 10))) of
+        true -> "with an r10 that is not a guarded closure";
+        false -> case al_truthy(xav_cfi_has_p(al_at(St, 14), 16, 10)) of
+            true -> "with a static closure record in r10 (no captured slots)";
+            false -> case al_truthy(SelfP) of
+                true -> "again with an r10 other than its unmodified entry closure";
+                false -> "directly, not through the code word of its own closure (another closure may hold fewer captured slots)"
+            end
+        end
+    end.
+
+%% Immediate the last same-block write of GPR `r` before `imap[i]` stored (`mov r, imm`, or a zeroing `xor` / `sub r,
+%% r`; scanning back at most `rem` instructions), or nil when a label, call, any other write or the limit comes first.
+% local
+% -spec xav_amir_const_src(xai_inst_vec(), integer(), integer(), integer()) -> any().
+xav_amir_const_src(Imap, I, R, Rem) ->
+    case ((I < 0) orelse (Rem < 0)) of
+        true -> nil;
+        false ->
+            Ins = al_at(Imap, I),
+            Op = al_car(Ins),
+            case ((Op =:= 0) orelse (Op =:= 9) orelse (Op =:= 59)) of
+                true -> nil;
+                false -> case ((xav_gpr_write_superset(Ins) band xav_bit(R)) =:= 0) of
+                    true -> xav_amir_const_src(Imap, al_wrap((I - 1)), R, al_wrap((Rem - 1)));
+                    false -> case ((Op =:= 4) andalso (xav_i1(Ins) =:= R) andalso al_truthy(fixnump(xav_i2(Ins)))) of
+                        true -> xav_i2(Ins);
+                        false -> case (((Op =:= 24) orelse (Op =:= 27) orelse (Op =:= 163)) andalso
+                            (xav_i1(Ins) =:= R) andalso
+                            (xav_i2(Ins) =:= R)) of
+                            true -> 0;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Number of SysV argument registers (rdi, rsi, rdx, rcx, r8, r9 in order) up to the last one GPR mask `m` holds: the
+%% arity a closure body with live-on-entry mask `m` must declare.
+% -spec xav_amir_arity_need(integer()) -> integer().
+xav_amir_arity_need(M) ->
+    case (not ((M band 512) =:= 0)) of
+        true -> 6;
+        false -> case (not ((M band 256) =:= 0)) of
+            true -> 5;
+            false -> case (not ((M band 2) =:= 0)) of
+                true -> 4;
+                false -> case (not ((M band 4) =:= 0)) of
+                    true -> 3;
+                    false -> case (not ((M band 64) =:= 0)) of
+                        true -> 2;
+                        false -> case (not ((M band 128) =:= 0)) of
+                            true -> 1;
+                            false -> 0
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Capture-count and arity check of a transfer to rt_alloc_clo at `idx` of `imap` from state `st`: the closure body it
+%% allocates for (the same-block lea-rip of rdi, xav-amir-lrip-src) reads `k` captured slots of its environment (rt-tbls
+%% slot 12, xav-amir-env-extents; 0 when it reads none), so `nenv` in rdx must be a same-block constant of at least `k`
+%% (xav-amir-const-src); and it reads the argument registers of its live-on-entry mask (rt-tbls slot 7), so the arity
+%% in rsi must be a same-block constant covering them (a negative one never passes an arity guard): a guarded closure
+%% call trusts the arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry
+%% address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
+%% define (but in Tier A another unit's export) fail closed.
+% local
+% -spec xav_amir_alloc_clo_err(xai_amir_st(), xai_inst_vec(), integer(), list()) -> string().
+xav_amir_alloc_clo_err(St, Imap, Idx, RtTbls) ->
+    case (not al_truthy(xav_cfi_has_p(al_at(St, 14), 32, 7))) of
+        true -> "";
+        false ->
+            Lbl = xav_amir_lrip_src(Imap, al_wrap((Idx - 1)), 7, 64),
+            Ext = xav_rt_tbl(RtTbls, 12, #{}),
+            Amap = xav_rt_tbl(RtTbls, 7, #{}),
+            K = case (not is_list(Lbl)) of
+                true -> 0;
+                false -> case maps:is_key(Lbl, Ext) of
+                    true -> maps:get(Lbl, Ext, nil);
+                    false -> 0
+                end
+            end,
+            Need = case (is_list(Lbl) andalso maps:is_key(Lbl, Amap)) of
+                true -> xav_amir_arity_need(maps:get(Lbl, Amap, nil));
+                false -> 0
+            end,
+            Arity = case (Need > 0) of
+                true -> xav_amir_const_src(Imap, al_wrap((Idx - 1)), 6, 64);
+                false -> 0
+            end,
+            Nenv = case (K > 0) of
+                true -> xav_amir_const_src(Imap, al_wrap((Idx - 1)), 2, 64);
+                false -> 0
+            end,
+            case (not is_list(Lbl)) of
+                true -> "rt_alloc_clo code pointer rdi is not a same-block lea-rip of a function entry";
+                false -> case ((not maps:is_key(Lbl, Amap)) andalso
+                    (al_truthy(xav_rt_strict_unpriv_p(RtTbls)) orelse al_truthy(xav_amir_fn_same_unit_p(Lbl)))) of
+                    true -> ("rt_alloc_clo of " ++ Lbl ++ ", a closure body this dump does not define (its captured slots are unknown)");
+                    false -> case ((Need > 0) andalso
+                        ((not al_truthy(fixnump(Arity))) orelse ((Arity >= 0) andalso (Arity < Need)))) of
+                        true -> ("rt_alloc_clo of " ++ Lbl ++ " declares arity " ++ case al_truthy(fixnump(Arity)) of
+    true -> al_str(Arity);
+    false -> "<no same-block constant>"
+end ++ " in rsi, but its body reads " ++ al_str(Need) ++ " argument registers");
+                        false -> case (K =:= 0) of
+                            true -> "";
+                            false -> case (K >= xav_env_unbounded()) of
+                                true -> ("rt_alloc_clo of " ++ Lbl ++ ", whose closure environment escapes or is read at an unknown offset");
+                                false -> case (not al_truthy(fixnump(Nenv))) of
+                                    true -> ("rt_alloc_clo of " ++ Lbl ++ " (its body reads " ++ al_str(K) ++ " captured slots) with no same-block constant nenv in rdx");
+                                    false -> case (Nenv < K) of
+                                        true -> ("rt_alloc_clo of " ++ Lbl ++ " allocates " ++ al_str(Nenv) ++ " captured slots, but its body reads " ++ al_str(K));
+                                        false -> ""
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
     end.
 
 %% True when local label `lbl` of `imap` starts a block whose first instruction calls or jumps to rt_sandbox_fuel_err:
@@ -3803,19 +3940,22 @@ xav_amir_fuel_tick_err(Ins, Imap, Idx) ->
         end
     end.
 
-%% True when every edge of `edges` into the entry block 0 carries a guarded closure in r10 that is no static closure
-%% record (xav-amir-cfi-env-err): a jump back to the entry of a function that reads r10 on entry re-enters its body
-%% with that environment (`need` bit 2, xav-amir-verify-fn).
-% local
-% -spec xav_amir_entry_edges_ok_p(xai_edge_list()) -> boolean().
-xav_amir_entry_edges_ok_p(Edges) ->
+%% Why some edge of `edges` into the entry block 0 of a function that reads r10 on entry may not re-enter its body
+%% (`need` bit 2, xav-amir-verify-fn), or "": every such edge must still carry the unmodified entry closure in r10
+%% (EN, xav-cfe-en-p), since a jump back re-enters the body with that environment (xav-amir-cfi-env-err).
+% -spec xav_amir_entry_edges_err(xai_edge_list()) -> string().
+xav_amir_entry_edges_err(Edges) ->
     case (Edges =:= nil orelse Edges =:= []) of
-        true -> true;
+        true -> "";
         false -> case ((al_car(al_car(Edges)) =:= 0) andalso
-            ((not al_truthy(xav_cfi_has_p(al_at(al_cdr(al_car(Edges)), 15), 0, 10))) orelse
-                al_truthy(xav_cfi_has_p(al_at(al_cdr(al_car(Edges)), 14), 16, 10)))) of
-            true -> nil;
-            false -> xav_amir_entry_edges_ok_p(al_cdr(Edges))
+            (not al_truthy(xav_cfe_en_p(al_at(al_cdr(al_car(Edges)), 17))))) of
+            true -> St = al_cdr(al_car(Edges)),
+            ("jump back to the entry of a function that reads r10 as its closure environment with an r10 " ++ case ((not al_truthy(xav_cfi_has_p(al_at(St, 15), 0, 10))) orelse
+    al_truthy(xav_cfi_has_p(al_at(St, 14), 16, 10))) of
+    true -> "that is not a guarded closure (or is a static closure record)";
+    false -> "other than its unmodified entry closure"
+end);
+            false -> xav_amir_entry_edges_err(al_cdr(Edges))
         end
     end.
 
