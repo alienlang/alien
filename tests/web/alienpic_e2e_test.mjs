@@ -163,27 +163,31 @@ async function main() {
   }
   console.log(`[PASS] Manifest & media integrity: gen=${gen}, ${Object.keys(manifest.files).length} core SHA-256 files + 240 photos + 12 avatars at ${assetsRel}`);
 
-  // 2. Boot real built Wasm + AMBC + AlienPicHost!
-  const { createAlienPicHost, installDeviceShell } = await import(pathToFileURL(path.join(vDir, "alienpic_web.mjs")).href);
+  // 2. Boot real built Direct-Wasm32-AOT core + app Wasm + AlienPicHost!
+  const { createAlienPicHost, installDeviceShell, instantiateAlienPicAot } = await import(pathToFileURL(path.join(vDir, "alienpic_web.mjs")).href);
   const { TextMeasurer } = await import(pathToFileURL(path.join(vDir, "am_web_measure.mjs")).href);
   // Grapheme segmenter stand-in avoids small-ICU Node crashes while preserving ZWJ clusters.
   const fakeSeg = { segment: (s) => Array.from(s.matchAll(/\P{M}\p{M}*(?:\u200D\P{M}\p{M}*)*/gu), (m) => ({ segment: m[0] })) };
-  const wasmBytes = fs.readFileSync(path.join(vDir, "alien_touch_vm.wasm"));
-  const ambcBytes = new Uint8Array(fs.readFileSync(path.join(vDir, "alienpic.ambc")));
-  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  assert.ok(!fs.existsSync(path.join(vDir, "alien_touch_vm.wasm")), "AOT bundle omits AMBC VM wasm");
+  assert.ok(!fs.existsSync(path.join(vDir, "alienpic.ambc")), "AOT bundle omits AMBC bytecode");
+  const coreBytes = fs.readFileSync(path.join(vDir, "alien_touch_core.wasm"));
+  const appBytes = fs.readFileSync(path.join(vDir, "alienpic.aot.wasm"));
+  assert.ok(WebAssembly.validate(coreBytes), "alien_touch_core.wasm validates");
+  assert.ok(WebAssembly.validate(appBytes), "alienpic.aot.wasm validates");
+  const wasm = await instantiateAlienPicAot(coreBytes, appBytes);
   const env = makeFakeEnv();
   const rafQueue = [];
   const timerQueue = [];
   const faults = [];
   const host = createAlienPicHost({
-    wasm: instance, mount: env.mount, win: env.win, doc: env.doc,
+    wasm, mount: env.mount, win: env.win, doc: env.doc,
     navigator: env.nav, history: env.history, assetBase: assetsRel,
     measurer: new TextMeasurer({ ctx: { font: "", measureText: (s) => ({ width: s.length * 7.5 }) }, segmenter: fakeSeg }),
     raf: (fn) => { rafQueue.push(fn); return rafQueue.length; },
     timers: { setTimeout: (fn, ms) => { const id = timerQueue.length + 1; timerQueue.push({ id, fn, ms, done: false }); return id; }, clearTimeout() {} },
   });
   host.onFault = (r) => faults.push(r);
-  assert.equal(host.start(ambcBytes), 0, "AlienPic booted cleanly");
+  assert.equal(host.start(new Uint8Array(0)), 0, "AlienPic Direct-Wasm32-AOT booted cleanly");
   assert.equal(host.state, "READY");
   assert.equal(faults.length, 0);
 

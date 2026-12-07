@@ -461,10 +461,11 @@
       (command (append flags (list "-c" src "-o" obj)))
       (compile-files (cdr sources) flags tmp (cons obj out)))))
 
-;; Drop non-semantic Wasm custom metadata sections (producers/name/sourceMappingURL)
-;; after the static stack audit succeeds so published .wasm binaries carry zero
-;; compiler/host provenance strings and shrink by ~3 KiB.
-(def- strip-custom-loop ((b str) (p i64) (acc (list str))) -> str
+;; Drop non-semantic Wasm custom metadata sections after the static stack audit
+;; succeeds so published .wasm binaries carry zero compiler/host provenance
+;; strings. VM builds retain the `name` section for downstream audit tests;
+;; AOT-only core builds also drop `name` to save ~3 KiB.
+(def- strip-custom-loop ((b str) (p i64) (drop-names (list str)) (acc (list str))) -> str
   (if (>= p (len b))
     (s/join-nonempty (reverse acc) "")
     (let* ((id (byte b p))
@@ -475,12 +476,15 @@
                    (let* ((nl (leb b body))
                           (ns (at nl 1))
                           (nm (sub b ns (+ ns (at nl 0)))))
-                     (includes nm '("producers" "name" "sourceMappingURL")))
+                     (includes nm drop-names))
                    nil)))
-      (strip-custom-loop b end (if drop acc (cons (sub b p end) acc))))))
+      (strip-custom-loop b end drop-names (if drop acc (cons (sub b p end) acc))))))
 
-(def- strip-custom-sections ((b str)) -> str
-  (strip-custom-loop b 8 (list (sub b 0 8))))
+(def- strip-custom-sections ((b str) (drop-name-sec bool)) -> str
+  (let ((drop-names (if drop-name-sec
+                      '("producers" "name" "sourceMappingURL")
+                      '("producers" "sourceMappingURL"))))
+    (strip-custom-loop b 8 drop-names (list (sub b 0 8)))))
 
 ;; Stage the build privately and publish only after all gates pass.
 (def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool)) -> i64 (!fs-ro !fs !io !exec !try)
@@ -501,7 +505,7 @@
     (check-bound-sources core (bound-sources))
     (let* ((audited (read-file wasm))
            (stack (audit audited dev))
-           (bytes (strip-custom-sections audited))
+           (bytes (strip-custom-sections audited nil))
            (stripped (cat tmp "/stripped_" file))
            (_ (need (sh/write-atomic stripped bytes 420) "could not stage stripped Wasm"))
            (raw (len bytes))
@@ -518,7 +522,7 @@
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          (engine (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c"))
          (src (cons (cat web "/am_wasm_aot_exports.c") (prefix-names (cat core "/") engine)))
-         (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
+         (flags (list cc "--target=wasm32" "-std=c11" "-Os" "-flto" "-ffreestanding" "-fno-builtin"
                       "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
                       "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DALIEN_TOUCH_RELEASE"
                       "-DAM_WASM_AOT_ONLY" (cat "-I" core)))
@@ -529,7 +533,7 @@
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                              "--strip-debug" "--lto-O3" "-o" wasm) objects)))
     (check-bound-sources core (bound-sources))
-    (let* ((bytes (strip-custom-sections (read-file wasm)))
+    (let* ((bytes (strip-custom-sections (read-file wasm) t))
            (stripped (cat tmp "/stripped_" file))
            (_ (need (sh/write-atomic stripped bytes 420) "could not stage stripped AOT core Wasm"))
            (raw (len bytes))
