@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 81 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 82 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 package alien
 
@@ -3406,6 +3406,110 @@ func xavAirMirPosGroup09() []any {
 				[]any{"xfn:q", 0, 80, true, []any{[]any{0, "xfn:q"}, []any{4, 0, 7}, []any{21}}},
 			},
 		}),
+		xavAmirPos(
+			"air-mir-pos-r86-fx-guard-spill-je",
+			"xfn_r86p1",
+			2,
+			true,
+			[]any{0, "xfn_r86p1"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 1, 7},
+			[]any{3, 5, -56, 1},
+			[]any{13, 1, 7},
+			[]any{5, "e", 1},
+			[]any{7, 9},
+			[]any{0, 1},
+			[]any{2, 0, 5, -56},
+			[]any{12, 0, 8},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-r86-fx-guard-spill-jne",
+			"xfn_r86p2",
+			2,
+			true,
+			[]any{0, "xfn_r86p2"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 1, 7},
+			[]any{3, 5, -56, 1},
+			[]any{13, 1, 7},
+			[]any{5, "ne", 9},
+			[]any{2, 0, 5, -56},
+			[]any{12, 0, 8},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-r86-setcc-zero-reuse",
+			"xfn_r86p3",
+			2,
+			true,
+			[]any{0, "xfn_r86p3"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{10, 7, 7},
+			[]any{140, "e", 6},
+			[]any{141, 6},
+			[]any{5, "e", 9},
+			[]any{3, 5, -24, 6},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-r86-setcc-zero-negated",
+			"xfn_r86p4",
+			2,
+			true,
+			[]any{0, "xfn_r86p4"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{10, 7, 7},
+			[]any{140, "ne", 6},
+			[]any{141, 6},
+			[]any{5, "e", 1},
+			[]any{7, 9},
+			[]any{0, 1},
+			[]any{3, 5, -24, 6},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
 	}
 }
 
@@ -4697,6 +4801,21 @@ func xavAirNegExpectedGroup15() XaiStrPairList {
 	}
 }
 
+// Expected rejection reasons of the R86 negative group 49 (a fixnum guard proves only the slot it reloads or spills, on
+// its ZF=1 edge; a zero-extended setcc proves zero only where its condition is false).
+// local
+func xavAirNegExpectedGroup16() XaiStrPairList {
+	return []any{
+		alCons("air-mir-neg-r86-fx-guard-spill-other-reg", "xfn_r86n1@15: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r86-fx-guard-spill-other-slot", "xfn_r86n2@16: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r86-fx-guard-spill-raw-slot", "xfn_r86n3@15: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r86-fx-guard-spill-polarity", "xfn_r86n4@16: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r86-setcc-zero-polarity", "xfn_r86n5@14: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r86-setcc-zero-other-reg", "xfn_r86n6@12: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r86-setcc-zero-no-movzx", "xfn_r86n7@11: R1 violation: raw/uninit value live in GC-root slot"),
+	}
+}
+
 // Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 // case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 func xavAirNegExpected() XaiStrPairList {
@@ -4717,6 +4836,7 @@ func xavAirNegExpected() XaiStrPairList {
 			xavAirNegExpectedGroup13(),
 			xavAirNegExpectedGroup14(),
 			xavAirNegExpectedGroup15(),
+			xavAirNegExpectedGroup16(),
 		},
 		nil,
 	)
@@ -4942,7 +5062,7 @@ func xavStShapeErrors(rtTbls []any) *string {
 // check of xav-st-suite-integrity-err) turns into a self-test failure.
 // local
 func xavAirMirPosCount() int64 {
-	return 117
+	return 121
 }
 
 // First string of `xs` already in `seen` (a repeated fixture name), or nil.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 58 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2299,6 +2299,60 @@ pub fn xa_be_x64_crf_demote_selftest() -> Val {
         true
     } else {
         panic!("{}", "x64 selftest: CRF cs->r11 demotion regression");
+    }
+}
+
+/// Fixture: a framed allocation-free leaf after the forward peephole folded its epilogue reloads of the never-written
+/// `r12`/`r13`, behind a prologue `push-i hdr`. It saves `rbx` (reloaded), `r12`, `r13` and a scratch `rbx` copy at
+/// `-56` (never read), then guard-traps to rt_err_i64_val.
+// local
+fn xa_be_x64_st_dss_nhr_ir(hdr: Val) -> Val {
+    vec![
+        vec![0, "f_nhr"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, hdr],
+        vec![12, 4, 56],
+        vec![3, 5, -16, 3],
+        vec![3, 5, -40, 12],
+        vec![3, 5, -48, 13],
+        vec![3, 5, -56, 3],
+        vec![13, 6, 7],
+        vec![5, "ne", 1],
+        vec![2, 3, 5, -16],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21],
+        vec![0, 1],
+        vec![1, 7, 6],
+        vec![9, "rt_err_i64_val"],
+        vec![75]
+    ]
+}
+
+/// Dead-slot-store elimination over xa-be-x64-st-dss-nhr-ir `hdr`: the kept-store flags of slots -40, -48 and -56.
+// local
+fn xa_be_x64_st_dss_nhr_kept(hdr: Val) -> Val {
+    let ir = xa_be_x64_st_dss_nhr_ir(hdr);
+    let out = xa_be_x64_dss_filter(ir, -8, -1000000000, xa_be_x64_dss_scan(ir, HashMap::new()), None);
+    vec![
+        xa_be_x64_ir_has_exact_op_p(out, vec![3, 5, -40, 12]),
+        xa_be_x64_ir_has_exact_op_p(out, vec![3, 5, -48, 13]),
+        xa_be_x64_ir_has_exact_op_p(out, vec![3, 5, -56, 3])
+    ]
+}
+
+/// Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
+/// makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
+/// them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+pub fn xa_be_x64_dss_nhr_selftest() -> Val {
+    if ((xa_be_x64_st_dss_nhr_kept(1515870806) == vec![true, true, None]) &&
+        (xa_be_x64_st_dss_nhr_kept(1515870800) == vec![true, None, None]) &&
+        (xa_be_x64_st_dss_nhr_kept(1515870726) == vec![None, true, None]) &&
+        (xa_be_x64_st_dss_nhr_kept(0) == vec![None, None, None])) {
+        true
+    } else {
+        panic!("{}", "x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination");
     }
 }
 
