@@ -5604,4 +5604,654 @@ theorem wave16_nonvacuity_witness :
     by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide, hpath⟩
 
+/-! ### T31: Canonical VFS paths and host adapter confinement -/
+
+abbrev OsBytes := List Nat
+abbrev OsPath := List OsBytes
+
+/-- Segment-boundary projection of `segs-scan`: printable ASCII, no navigation or separators. -/
+def osSegmentOK (seg : OsBytes) : Bool :=
+  decide (0 < seg.length ∧ seg.length ≤ 255 ∧ seg ≠ [46] ∧ seg ≠ [46, 46]) &&
+    seg.all (fun b => decide (32 ≤ b ∧ b ≤ 126 ∧ b ≠ 47 ∧ b ≠ 92))
+
+def osRelativePath (raw : OsBytes) : Option OsPath :=
+  let ss := raw.splitOn 47
+  if raw.length ≤ 1024 && ss.length ≤ 32 && ss.all osSegmentOK then some ss else none
+
+def osCanonicalPath : OsBytes → Option OsPath
+  | 47 :: [] => some []
+  | 47 :: tail => if tail.length < 1024 then osRelativePath tail else none
+  | _ => none
+
+private theorem os_relative_path_sound {raw : OsBytes} {ss : OsPath}
+    (h : osRelativePath raw = some ss) :
+    raw = [47].intercalate ss ∧ ss ≠ [] ∧ ss.length ≤ 32 ∧
+      ∀ seg ∈ ss, 0 < seg.length ∧ seg.length ≤ 255 ∧ seg ≠ [46] ∧ seg ≠ [46, 46] ∧
+        ∀ b ∈ seg, 32 ≤ b ∧ b ≤ 126 ∧ b ≠ 47 ∧ b ≠ 92 := by
+  dsimp [osRelativePath] at h
+  split at h
+  next hg =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hg
+    cases h
+    refine ⟨(List.intercalate_splitOn 47).symm, List.splitOn_ne_nil 47 raw, hg.1.2, ?_⟩
+    intro seg hs
+    have hv := hg.2 seg hs
+    simp only [osSegmentOK, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hv
+    exact ⟨hv.1.1, hv.1.2.1, hv.1.2.2.1, hv.1.2.2.2, hv.2⟩
+  next _ => cases h
+
+private theorem os_canonical_path_sound {raw : OsBytes} {ss : OsPath}
+    (h : osCanonicalPath raw = some ss) :
+    raw = 47 :: [47].intercalate ss ∧ raw.length ≤ 1024 ∧ ss.length ≤ 32 ∧
+      (ss = [] ↔ raw = [47]) ∧
+      ∀ seg ∈ ss, 0 < seg.length ∧ seg.length ≤ 255 ∧ seg ≠ [46] ∧ seg ≠ [46, 46] ∧
+        ∀ b ∈ seg, 32 ≤ b ∧ b ≤ 126 ∧ b ≠ 47 ∧ b ≠ 92 := by
+  unfold osCanonicalPath at h
+  split at h
+  next => cases h; simp
+  next tail ht =>
+    split at h
+    next hlen =>
+      have ⟨he, hn, hd, hs⟩ := os_relative_path_sound h
+      exact ⟨congrArg (47 :: ·) he, by simp; omega, hd,
+        ⟨fun he => False.elim (hn he), fun he => False.elim (ht (List.cons.inj he).2)⟩, hs⟩
+    next _ => cases h
+  next _ => cases h
+
+/-- `record-fold-path` processes all nonempty prefixes, including each leaf. -/
+def osPathEntries (manifest : List OsPath) : List OsBytes :=
+  manifest.flatMap (fun ss => (List.range ss.length).map (fun i => [47].intercalate (ss.take (i + 1))))
+
+def osAsciiFold (name : OsBytes) : OsBytes :=
+  name.map (fun b => if 65 ≤ b ∧ b ≤ 90 then b + 32 else b)
+
+/-- Index by ASCII lowercase; revisiting an identically spelled ancestor is valid. -/
+def osRecordFold : List OsBytes → (OsBytes → Option OsBytes) → Option (OsBytes → Option OsBytes)
+  | [], seen => some seen
+  | p :: rest, seen =>
+    let key := osAsciiFold p
+    match seen key with
+    | some old => if old = p then osRecordFold rest seen else none
+    | none => osRecordFold rest (fun k => if k = key then some p else seen k)
+
+def osHostManifestFoldOK (manifest : List OsPath) : Bool :=
+  (osRecordFold (osPathEntries manifest) (fun _ => none)).isSome
+
+private theorem os_fold_records {entries : List OsBytes} {seen out : OsBytes → Option OsBytes}
+    (h : osRecordFold entries seen = some out) :
+    (∀ k p, seen k = some p → out k = some p) ∧
+    (∀ p ∈ entries, out (osAsciiFold p) = some p) := by
+  induction entries generalizing seen with
+  | nil => cases h; simp
+  | cons p rest ih =>
+    cases hk : seen (osAsciiFold p) with
+    | none =>
+      have hr : osRecordFold rest (fun k => if k = osAsciiFold p then some p else seen k) = some out := by
+        simpa [osRecordFold, hk] using h
+      obtain ⟨keep, recorded⟩ := ih hr
+      refine ⟨?_, ?_⟩
+      · intro k old hv
+        apply keep
+        by_cases he : k = osAsciiFold p
+        · simp [he, hk] at hv
+        · simp [he, hv]
+      · intro q hq
+        rcases List.mem_cons.mp hq with he | hm
+        · subst q; exact keep _ _ (by simp)
+        · exact recorded q hm
+    | some old =>
+      by_cases he : old = p
+      · subst old
+        obtain ⟨keep, recorded⟩ := ih (by simpa [osRecordFold, hk] using h)
+        exact ⟨keep, fun q hq => (List.mem_cons.mp hq).elim (fun he => he ▸ keep _ _ hk) (recorded q)⟩
+      · simp [osRecordFold, hk, he] at h
+
+private theorem os_fold_disjoint {manifest : List OsPath} (h : osHostManifestFoldOK manifest = true) :
+    ∀ a ∈ osPathEntries manifest, ∀ b ∈ osPathEntries manifest, a ≠ b → osAsciiFold a ≠ osAsciiFold b := by
+  obtain ⟨out, hout⟩ := Option.isSome_iff_exists.mp h
+  intro a ha b hb hne he
+  have recorded := (os_fold_records hout).2
+  have hsame := (recorded a ha).symm.trans (he ▸ recorded b hb)
+  exact hne (Option.some.inj hsame)
+
+inductive OsHostKind where
+  | absent | directory | regular (bytes : Nat) | other
+
+/-- `rootOK` and `listingOK` stand for root revalidation and alias/listing probes. -/
+structure OsHostProbe where
+  rootOK : Bool
+  listingOK : OsPath → OsBytes → Bool
+  kind : OsPath → OsHostKind
+
+/-- `lstat` distinguishes real directories and leaves from links (`.other`). A missing
+    component ends the checked walk because its suffix does not exist in a static tree. -/
+def osHostWalkOK (probe : OsHostProbe) (loaded : Bool) (dir : OsPath) : OsPath → Bool
+  | [] => false
+  | seg :: rest =>
+    probe.listingOK dir seg &&
+      match probe.kind (dir ++ [seg]), rest with
+      | .absent, _ => true
+      | .directory, _ :: _ => osHostWalkOK probe loaded (dir ++ [seg]) rest
+      | .regular n, [] => loaded && decide (n ≤ 65536)
+      | _, _ => false
+
+/-- Every visited segment passes the listing probe. A static walk only descends through
+    real directories and an existing leaf must have been loaded and fit the file cap. -/
+inductive OsHostLinkFree (probe : OsHostProbe) (loaded : Bool) : OsPath → OsPath → Prop where
+  | absent (dir seg rest) : probe.listingOK dir seg = true → probe.kind (dir ++ [seg]) = .absent →
+      OsHostLinkFree probe loaded dir (seg :: rest)
+  | leaf (dir seg n) : probe.listingOK dir seg = true → probe.kind (dir ++ [seg]) = .regular n →
+      n ≤ 65536 ∧ loaded = true → OsHostLinkFree probe loaded dir [seg]
+  | child (dir seg next rest) : probe.listingOK dir seg = true → probe.kind (dir ++ [seg]) = .directory →
+      OsHostLinkFree probe loaded (dir ++ [seg]) (next :: rest) → OsHostLinkFree probe loaded dir (seg :: next :: rest)
+
+private theorem os_walk_link_free {probe : OsHostProbe} {loaded : Bool} {dir ss : OsPath}
+    (h : osHostWalkOK probe loaded dir ss = true) : OsHostLinkFree probe loaded dir ss := by
+  induction ss generalizing dir with
+  | nil => simp [osHostWalkOK] at h
+  | cons seg rest ih =>
+    cases hk : probe.kind (dir ++ [seg]) with
+    | absent => exact .absent _ _ _ (by simpa [osHostWalkOK, hk] using h) hk
+    | directory =>
+      cases rest with
+      | nil => simp [osHostWalkOK, hk] at h
+      | cons next tail =>
+        simp only [osHostWalkOK, hk, Bool.and_eq_true] at h
+        exact .child _ _ _ _ h.1 hk (ih (by simpa only [osHostWalkOK, Bool.and_eq_true] using h.2))
+    | regular n =>
+      cases rest with
+      | nil =>
+        simp only [osHostWalkOK, hk, Bool.and_eq_true, decide_eq_true_eq] at h
+        exact .leaf _ _ n h.1 hk ⟨h.2.2, h.2.1⟩
+      | cons next tail => simp [osHostWalkOK, hk] at h
+    | other => cases rest <;> simp [osHostWalkOK, hk] at h
+
+/-- On the successful path, the resolver result must equal the lexical join. The probes
+    are the observations before and after parent creation, not an open-time sandbox. -/
+def osHostCommitTarget (pre post : OsHostProbe) (root : OsPath) (raw : OsBytes)
+    (bytes : Nat) (loaded : Bool) (resolved : Option OsPath) : Option OsPath := do
+  let ss ← osRelativePath raw
+  if bytes ≤ 65536 && ss.all (fun seg => !(seg.head? == some 46)) &&
+      pre.rootOK && osHostWalkOK pre loaded root ss && post.rootOK && osHostWalkOK post loaded root ss &&
+      resolved == some (root ++ ss) then resolved else none
+
+private theorem os_host_commit_contained {pre post : OsHostProbe} {root : OsPath} {raw : OsBytes}
+    {bytes : Nat} {loaded : Bool} {resolved : Option OsPath} {path : OsPath}
+    (h : osHostCommitTarget pre post root raw bytes loaded resolved = some path) :
+    bytes ≤ 65536 ∧ pre.rootOK = true ∧ post.rootOK = true ∧
+    ∃ ss : OsPath, osRelativePath raw = some ss ∧ ss ≠ [] ∧ path = root ++ ss ∧
+      (∀ seg ∈ ss, seg.head? ≠ some 46) ∧ OsHostLinkFree pre loaded root ss ∧ OsHostLinkFree post loaded root ss := by
+  unfold osHostCommitTarget at h
+  cases hp : osRelativePath raw with
+  | none => simp [hp] at h
+  | some ss =>
+    rw [hp] at h
+    dsimp at h
+    split at h
+    next hg =>
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hg
+      obtain ⟨⟨⟨⟨⟨⟨hbytes, hhidden⟩, hpre⟩, hpreWalk⟩, hpost⟩, hpostWalk⟩, hresolved⟩ := hg
+      refine ⟨hbytes, hpre, hpost, ss, rfl, (os_relative_path_sound hp).2.1,
+        Option.some.inj (h.symm.trans hresolved), ?_, os_walk_link_free hpreWalk, os_walk_link_free hpostWalk⟩
+      intro seg hm
+      simpa using List.all_eq_true.mp hhidden seg hm
+    next _ => cases h
+
+/-- T31: a canonical path is root or ordinary child steps; distinct files and ancestors
+    cannot shadow one another after host folding. A checked commit target strictly extends root. -/
+theorem vfs_canonical_fold_commit_sound :
+    (∀ raw ss, osCanonicalPath raw = some ss →
+      raw = 47 :: [47].intercalate ss ∧ raw.length ≤ 1024 ∧ ss.length ≤ 32 ∧
+        (ss = [] ↔ raw = [47]) ∧
+        ∀ seg ∈ ss, 0 < seg.length ∧ seg.length ≤ 255 ∧ seg ≠ [46] ∧ seg ≠ [46, 46] ∧
+          ∀ b ∈ seg, 32 ≤ b ∧ b ≤ 126 ∧ b ≠ 47 ∧ b ≠ 92) ∧
+    (∀ manifest, osHostManifestFoldOK manifest = true →
+      ∀ a ∈ osPathEntries manifest, ∀ b ∈ osPathEntries manifest, a ≠ b → osAsciiFold a ≠ osAsciiFold b) ∧
+    (∀ pre post root raw bytes loaded resolved path,
+      osHostCommitTarget pre post root raw bytes loaded resolved = some path →
+      bytes ≤ 65536 ∧ pre.rootOK = true ∧ post.rootOK = true ∧
+      ∃ ss : OsPath, osRelativePath raw = some ss ∧ ss ≠ [] ∧ path = root ++ ss ∧
+        (∀ seg ∈ ss, seg.head? ≠ some 46) ∧ OsHostLinkFree pre loaded root ss ∧ OsHostLinkFree post loaded root ss) :=
+  ⟨fun _ _ => os_canonical_path_sound, fun _ => os_fold_disjoint,
+    fun _ _ _ _ _ _ _ _ => os_host_commit_contained⟩
+
+/-! ### T32: Endpoint-bound service execution and retained replies -/
+
+structure OsRpcReply where
+  reqId : Nat
+  endpoint : OsBytes
+  json : OsBytes
+  deriving DecidableEq
+
+/-- Newest first, equivalent to the ID table and FIFO vector for strictly increasing IDs.
+    `calls` is ghost state counting fresh handler executions. -/
+structure OsRpcState (σ : Type) where
+  booted : Bool
+  data : σ
+  latest : Option (Nat × OsBytes)
+  replies : List OsRpcReply
+  calls : Nat
+  deriving DecidableEq
+
+def osRpcLookup (s : OsRpcState σ) (id : Nat) (ep : OsBytes) : Option OsRpcReply := do
+  let e ← s.replies.find? (fun e => e.reqId == id)
+  if e.endpoint = ep then some e else none
+
+def osRpcRead (s : OsRpcState σ) (id : Nat) (ep : OsBytes) : Int × OsBytes :=
+  match osRpcLookup s id ep with
+  | none => (-2, [])
+  | some e => (0, e.json)
+
+/-- Only the latest byte-identical `exec` can replay. Older-ID rejection is independent of
+    retention. Decoding and the fresh handler plus its encoding outcome are parameters. -/
+def osRpcExec (decode : OsBytes → Option Nat) (run : σ → Nat → OsBytes → σ × OsBytes)
+    (s : OsRpcState σ) (ep text : OsBytes) : OsRpcState σ × Int :=
+  if !s.booted then (s, -5)
+  else if 524288 < text.length then (s, -3)
+  else if let some last := s.latest.filter (fun last => last.2 == text) then
+    (s, if (osRpcLookup s last.1 ep).isSome then Int.ofNat last.1 else -4)
+  else match decode text with
+    | none => (s, -1)
+    | some id =>
+      if s.latest.any (fun last => id ≤ last.1) then
+        (s, if s.latest.any (fun last => id == last.1) then -4 else -2)
+      else
+        let (data, json) := run s.data id text
+        (⟨true, data, some (id, text), (⟨id, ep, json⟩ :: s.replies).take 64, s.calls + 1⟩, Int.ofNat id)
+
+/-- Latest bytes are from the successfully decoded request that inserted the newest reply. -/
+structure OsRpcCacheInv (decode : OsBytes → Option Nat) (s : OsRpcState σ) : Prop where
+  bounded : s.replies.length ≤ 64
+  ordered : s.replies.Pairwise (fun a b => b.reqId < a.reqId)
+  latestRetained : s.latest.map Prod.fst = s.replies.head?.map OsRpcReply.reqId
+  latestDecodes : ∀ last, s.latest = some last → decode last.2 = some last.1
+
+/-- Signed ABI sentinel before the first request. Subsequent IDs never decrease. -/
+def osRpcLastId (s : OsRpcState σ) : Int := (s.latest.map (fun last => Int.ofNat last.1)).getD (-1)
+
+private theorem os_rpc_cache_precedes {decode : OsBytes → Option Nat} {s : OsRpcState σ}
+    (hs : OsRpcCacheInv decode s) {id : Nat}
+    (hnew : s.latest.any (fun last => id ≤ last.1) = false) : ∀ e ∈ s.replies, e.reqId < id := by
+  intro e he
+  cases hr : s.replies with
+  | nil => simp [hr] at he
+  | cons top rest =>
+    have hlatest := hs.latestRetained
+    cases hl : s.latest with
+    | none => simp [hl, hr] at hlatest
+    | some last =>
+      have htop : last.1 = top.reqId := by simpa [hl, hr] using hlatest
+      have hlt : last.1 < id := by simpa [hl] using hnew
+      have hpair : (top :: rest).Pairwise (fun a b : OsRpcReply => b.reqId < a.reqId) := hr ▸ hs.ordered
+      rw [hr, List.mem_cons] at he
+      rcases he with h | h
+      · subst e; omega
+      · have := (List.pairwise_cons.mp hpair).1 e h; omega
+
+private theorem os_rpc_cache_preserved (decode : OsBytes → Option Nat)
+    (run : σ → Nat → OsBytes → σ × OsBytes) {s : OsRpcState σ} (hs : OsRpcCacheInv decode s) (ep text : OsBytes) :
+    let next := (osRpcExec decode run s ep text).1
+    OsRpcCacheInv decode next ∧ osRpcLastId s ≤ osRpcLastId next := by
+  dsimp only
+  unfold osRpcExec
+  split
+  · exact ⟨hs, Int.le_refl _⟩
+  split
+  · exact ⟨hs, Int.le_refl _⟩
+  split
+  · exact ⟨hs, Int.le_refl _⟩
+  split
+  · exact ⟨hs, Int.le_refl _⟩
+  next id hdecoded =>
+    split
+    · exact ⟨hs, Int.le_refl _⟩
+    next hnew =>
+      have hb := Bool.eq_false_iff.mpr hnew
+      have hlt := os_rpc_cache_precedes hs hb
+      cases run s.data id text with
+      | mk data json =>
+        refine ⟨⟨List.length_take_le _ _, ?_, rfl, ?_⟩, ?_⟩
+        · exact (List.pairwise_cons.mpr ⟨hlt, hs.ordered⟩).sublist (List.take_sublist _ _)
+        · intro last hlast
+          cases hlast
+          exact hdecoded
+        · cases he : s.latest with
+          | none => simp [osRpcLastId, he]
+          | some last =>
+            have hlt : last.1 < id := by simpa [he] using hb
+            simp [osRpcLastId, he]; omega
+
+private theorem os_rpc_find {entries : List OsRpcReply} {e : OsRpcReply}
+    (hs : entries.Pairwise (fun a b => b.reqId < a.reqId)) (he : e ∈ entries) :
+    entries.find? (fun r => r.reqId == e.reqId) = some e := by
+  induction entries with
+  | nil => cases he
+  | cons top rest ih =>
+    rcases List.mem_cons.mp he with h | h
+    · subst top; simp
+    · have hlt := (List.pairwise_cons.mp hs).1 e h
+      have hne : top.reqId ≠ e.reqId := by omega
+      simpa [List.find?_cons, hne] using ih hs.of_cons h
+
+private theorem os_rpc_latest_exec {s : OsRpcState σ} {text : OsBytes} {id : Nat}
+    (hb : s.booted = true) (hlen : text.length ≤ 524288) (hl : s.latest = some (id, text))
+    (decode : OsBytes → Option Nat) (run : σ → Nat → OsBytes → σ × OsBytes) (ep : OsBytes) :
+    osRpcExec decode run s ep text = (s, if (osRpcLookup s id ep).isSome then Int.ofNat id else -4) := by
+  simp [osRpcExec, hb, Nat.not_lt.mpr hlen, hl, Option.filter]
+
+private theorem os_rpc_old_exec {s : OsRpcState σ} {text lastText : OsBytes} {id last : Nat}
+    (hb : s.booted = true) (hlen : text.length ≤ 524288) (hl : s.latest = some (last, lastText))
+    (hd : text ≠ lastText) (hold : id < last) {decode : OsBytes → Option Nat}
+    (hdec : decode text = some id) (run : σ → Nat → OsBytes → σ × OsBytes) (ep : OsBytes) :
+    osRpcExec decode run s ep text = (s, -2) := by
+  simp [osRpcExec, hb, Nat.not_lt.mpr hlen, hl, Option.filter, Ne.symm hd, hdec,
+    Nat.le_of_lt hold, Nat.ne_of_lt hold]
+
+private theorem os_rpc_latest_retained {decode : OsBytes → Option Nat} {s : OsRpcState σ}
+    (hs : OsRpcCacheInv decode s) {id : Nat} {text : OsBytes} (hl : s.latest = some (id, text)) :
+    ∃ e ∈ s.replies, e.reqId = id := by
+  have hc := hs.latestRetained
+  cases hr : s.replies with
+  | nil => simp [hl, hr] at hc
+  | cons e rest => exact ⟨e, List.mem_cons_self, by simpa [hl, hr, eq_comm] using hc⟩
+
+/-- T32: reads are endpoint-bound, only an identical latest request can replay, and an
+    older valid `exec` never calls the handler whether its reply is retained or evicted. -/
+theorem service_endpoint_replay_isolation (decode : OsBytes → Option Nat)
+    (run : σ → Nat → OsBytes → σ × OsBytes) :
+    (∀ s, OsRpcCacheInv decode s → ∀ ep text,
+      let next := (osRpcExec decode run s ep text).1
+      OsRpcCacheInv decode next ∧ osRpcLastId s ≤ osRpcLastId next) ∧
+    (∀ s : OsRpcState σ, OsRpcCacheInv decode s → ∀ e ∈ s.replies,
+      osRpcRead s e.reqId e.endpoint = (0, e.json) ∧
+      ∀ foreign, foreign ≠ e.endpoint → osRpcRead s e.reqId foreign = (-2, [])) ∧
+    (∀ s, OsRpcCacheInv decode s → ∀ id text, s.booted = true → text.length ≤ 524288 →
+      s.latest = some (id, text) → ∃ e ∈ s.replies, e.reqId = id ∧
+      osRpcExec decode run s e.endpoint text = (s, Int.ofNat id) ∧
+      osRpcRead s id e.endpoint = (0, e.json) ∧
+      ∀ foreign, foreign ≠ e.endpoint →
+        osRpcExec decode run s foreign text = (s, -4) ∧ osRpcRead s id foreign = (-2, [])) ∧
+    (∀ s, OsRpcCacheInv decode s → ∀ ep text id last lastText, s.booted = true → text.length ≤ 524288 →
+      s.latest = some (last, lastText) → decode text = some id → id < last →
+      osRpcExec decode run s ep text = (s, -2)) ∧
+    (∀ s ep text id lastText, s.booted = true → text.length ≤ 524288 →
+      s.latest = some (id, lastText) → decode text = some id → text ≠ lastText →
+      osRpcExec decode run s ep text = (s, -4)) := by
+  refine ⟨fun _ hs => os_rpc_cache_preserved decode run hs, ?_, ?_, ?_, ?_⟩
+  · intro s hs e he
+    have hf := os_rpc_find hs.ordered he
+    exact ⟨by simp [osRpcRead, osRpcLookup, hf], fun foreign hne => by simp [osRpcRead, osRpcLookup, hf, Ne.symm hne]⟩
+  · intro s hs id text hb hlen hl
+    obtain ⟨e, he, hid⟩ := os_rpc_latest_retained hs hl
+    have hf := hid ▸ os_rpc_find hs.ordered he
+    refine ⟨e, he, hid, ?_, by simp [osRpcRead, osRpcLookup, hf], ?_⟩
+    · rw [os_rpc_latest_exec hb hlen hl]; simp [osRpcLookup, hf]
+    · intro foreign hne
+      rw [os_rpc_latest_exec hb hlen hl]
+      simp [osRpcRead, osRpcLookup, hf, Ne.symm hne]
+  · intro s hs ep text id last lastText hb hlen hl hdec hold
+    have hd : text ≠ lastText := by
+      intro he
+      rw [he, hs.latestDecodes (last, lastText) hl] at hdec
+      have := Option.some.inj hdec
+      omega
+    exact os_rpc_old_exec hb hlen hl hd hold hdec run ep
+  · intro s ep text id lastText hb hlen hl hdec hd
+    simp [osRpcExec, hb, Nat.not_lt.mpr hlen, hl, Option.filter, Ne.symm hd, hdec]
+
+/-! ### T33: K4 pre-KVM and boot ELF64 load validation -/
+
+/-- `alignPow` is the exponent of an ELF header's checked power-of-two `p_align`. -/
+structure OsElfLoad where
+  span : ElfLoad
+  vaddr : Nat
+  alignPow : Nat
+
+inductive OsElfHost where
+  | density | boot (pvhEntry : Nat)
+
+/-- Byte window and half-open reserved PFN ranges for each loader. -/
+def osElfWindow : OsElfHost → Nat × Nat × List (Nat × Nat)
+  | .density => (0x10000, 0x200000, [(0, 16), (512, 8192)])
+  | .boot _ => (4096, 0x800000, [(0, 1), (6, 7), (7, 8), (2046, 2048)])
+
+def osElfLoadHeaderOK (fileSize : Nat) (c : OsElfLoad) : Bool :=
+  decide (c.vaddr = c.span.addr ∧ 12 ≤ c.alignPow ∧ c.alignPow < 64 ∧
+    c.span.offset % 2^c.alignPow = c.vaddr % 2^c.alignPow ∧
+    c.span.offset ≤ fileSize ∧ c.span.filesz ≤ fileSize - c.span.offset)
+
+def osElfFileEntry (entry : Nat) (s : ElfLoad) : Bool :=
+  s.flags.getLsbD 2 && s.flags.getLsbD 0 && decide (s.addr ≤ entry ∧ entry < s.addr + s.filesz)
+
+/-- Validate parsed nonempty loads. Boot skips empty spans after checking their headers;
+    K4 rejects empty loads and separately checks its linked layout metadata. -/
+def osElfHostOK (host : OsElfHost) (entry fileSize : Nat) (cmds : List OsElfLoad) : Bool :=
+  let spans := cmds.map OsElfLoad.span
+  let (lo, hi, reserved) := osElfWindow host
+  elfLoadsCheck .sameWX lo hi fileSize reserved spans && cmds.all (osElfLoadHeaderOK fileSize) &&
+    spans.any (osElfFileEntry entry) &&
+    (match host with
+     | .density => decide (entry = 0x10000) && elfProfileShape .k4Linked spans
+     | .boot pvh => decide (pvh = entry))
+
+/-- T33: page congruence and identity, exact inclusive PFNs, page-level W^X and reserved
+    page exclusion, and a file-backed readable/executable entry. This is not a later PTE theorem. -/
+theorem elf64_pre_kvm_entry_page_sound (host : OsElfHost) (entry fileSize : Nat) (cmds : List OsElfLoad)
+    (h : osElfHostOK host entry fileSize cmds = true) :
+    ElfLoadSafety fileSize (osElfWindow host).2.2 (cmds.map OsElfLoad.span) ∧
+    (∀ p a, a ∈ cmds → ∀ b, b ∈ cmds →
+      ¬ (a.span.flags.getLsbD 1 = true ∧ b.span.flags.getLsbD 0 = true ∧
+        ((elfLoadPages a.span).1 ≤ p ∧ p < (elfLoadPages a.span).2) ∧
+        ((elfLoadPages b.span).1 ≤ p ∧ p < (elfLoadPages b.span).2))) ∧
+    (∀ c ∈ cmds, c.vaddr = c.span.addr ∧ c.span.offset % 4096 = c.vaddr % 4096 ∧
+      ∀ p, ((elfLoadPages c.span).1 ≤ p ∧ p < (elfLoadPages c.span).2) ↔
+        c.span.addr / 4096 ≤ p ∧ p ≤ (c.span.addr + c.span.memsz - 1) / 4096) ∧
+    (∃ c ∈ cmds, c.span.flags.getLsbD 2 = true ∧ c.span.flags.getLsbD 0 = true ∧
+      c.span.addr ≤ entry ∧ entry < c.span.addr + c.span.filesz) := by
+  rcases hw : osElfWindow host with ⟨lo, hi, reserved⟩
+  simp only [osElfHostOK, hw, Bool.and_eq_true, List.all_eq_true, List.any_eq_true] at h
+  obtain ⟨⟨⟨hloads, hh⟩, ⟨s, hs, he⟩⟩, _⟩ := h
+  have safety := elf_load_page_safety .sameWX lo hi fileSize reserved _ hloads
+  refine ⟨safety, ?_, ?_, ?_⟩
+  · intro p a ha b hb ⟨hw, hx, hap, hbp⟩
+    exact safety.2.1 p ⟨⟨a.span, List.mem_map_of_mem ha, hw, hap⟩, ⟨b.span, List.mem_map_of_mem hb, hx, hbp⟩⟩
+  · intro c hc
+    have hheader := hh c hc
+    simp only [osElfLoadHeaderOK, decide_eq_true_eq] at hheader
+    obtain ⟨hidentity, halign, _, hmod, _, _⟩ := hheader
+    have hdiv : (4096 : Nat) ∣ 2^c.alignPow := Nat.pow_dvd_pow 2 halign
+    have hm := congrArg (· % 4096) hmod
+    rw [Nat.mod_mod_of_dvd _ hdiv, Nat.mod_mod_of_dvd _ hdiv] at hm
+    have hspan := (elf_load_checks hloads).1 c.span (List.mem_map_of_mem hc)
+    simp only [elfLoadCheck, Bool.and_eq_true, decide_eq_true_eq] at hspan
+    have hsize := hspan.1.1.1.1.2.2.2.2.1
+    refine ⟨hidentity, hm, ?_⟩
+    intro p
+    unfold elfLoadPages
+    dsimp
+    omega
+  · rcases List.mem_map.mp hs with ⟨c, hc, rfl⟩
+    simp only [osElfFileEntry, Bool.and_eq_true, decide_eq_true_eq] at he
+    exact ⟨c, hc, he.1.1, he.1.2, he.2⟩
+
+/-! ### T34: K4 I/O admission, payload interval and live entry flags -/
+
+def k4IoScalarOut (io : KvmExitFields) : Prop :=
+  io.ioPort = 0xe9#16 ∧ io.ioDirection = 1#8 ∧ io.ioSize = 1#8 ∧ io.ioCount = 1#32
+
+def k4IoPortOK (io : KvmExitFields) : Bool :=
+  (io.ioPort == 0xe9#16) && (io.ioDirection == 1#8) && (io.ioSize == 1#8) && (io.ioCount == 1#32)
+
+/-- K4 first checks the header and nonzero fields. The product and subtraction use u64. -/
+def k4IoPayloadOK (present : Bool) (io : KvmExitFields) (hdr size : BitVec 64) : Bool :=
+  present && decide (hdr.toNat ≤ size.toNat ∧ 0 < io.ioSize.toNat ∧ 0 < io.ioCount.toNat) &&
+    kvmIoPayloadOK io hdr size
+
+def k4IoExitOK (present : Bool) (io : KvmExitFields) (hdr size : BitVec 64) : Bool :=
+  k4IoPortOK io && k4IoPayloadOK present io hdr size
+
+inductive K4ExitOutcome where
+  | fail | read (offset : Nat)
+  deriving DecidableEq
+
+/-- Model dispatch up to the first payload byte read, not the later guest-status handling. -/
+def k4HandleExit (isIo present : Bool) (io : KvmExitFields) (hdr size : BitVec 64) : K4ExitOutcome :=
+  if isIo && k4IoExitOK present io hdr size then .read io.ioOffset.toNat else .fail
+
+inductive K4EntryPath where
+  | syscall | exception (vec : Fin 32)
+
+/-- The hardware SYSCALL mask or the `cld; clac` prologue common to vectors 0..31. -/
+def k4EntryFlags (path : K4EntryPath) (user : BitVec 64) : BitVec 64 :=
+  match path with
+  | .syscall => syscallFlags 0x57700#64 user
+  | .exception _ => (user &&& ~~~0x400#64) &&& ~~~0x40000#64
+
+/-- T34: dispatch fails before reading unless scalar OUT on port 0xe9 and the payload
+    fits without wrap. SYSCALL and each exception stub clear arbitrary incoming AC/DF. -/
+theorem k4_io_payload_entry_flags_sound :
+    (∀ io, k4IoPortOK io = true ↔ k4IoScalarOut io) ∧
+    (∀ present io hdr size, k4IoPayloadOK present io hdr size = true →
+      KvmIoInBounds io hdr size ∧
+      ∀ i < io.ioSize.toNat * io.ioCount.toNat,
+        hdr.toNat ≤ io.ioOffset.toNat + i ∧ io.ioOffset.toNat + i < size.toNat) ∧
+    (∀ isIo present io hdr size, (isIo = false ∨ k4IoExitOK present io hdr size = false) →
+      k4HandleExit isIo present io hdr size = .fail) ∧
+    (∀ isIo present io hdr size offset, k4HandleExit isIo present io hdr size = .read offset →
+      isIo = true ∧ k4IoScalarOut io ∧ offset = io.ioOffset.toNat ∧ hdr.toNat ≤ offset ∧ offset < size.toNat) ∧
+    (∀ path user, (k4EntryFlags path user).getLsbD 18 = false ∧ (k4EntryFlags path user).getLsbD 10 = false) := by
+  have policy : ∀ io, k4IoPortOK io = true ↔ k4IoScalarOut io := fun _ =>
+    by simp [k4IoPortOK, k4IoScalarOut, and_assoc]
+  refine ⟨policy, ?_, ?_, ?_, ?_⟩
+  · intro present io hdr size h
+    simp only [k4IoPayloadOK, Bool.and_eq_true] at h
+    have hb := kvm_payload_sound h.2
+    refine ⟨hb, ?_⟩
+    intro i hi
+    unfold KvmIoInBounds at hb
+    exact ⟨by omega, by omega⟩
+  · intro isIo present io hdr size h
+    rcases h with h | h <;> simp [k4HandleExit, h]
+  · intro isIo present io hdr size offset h
+    unfold k4HandleExit at h
+    split at h
+    next allowed =>
+      simp only [k4IoExitOK, Bool.and_eq_true] at allowed
+      obtain ⟨hisIo, hport, hpayload⟩ := allowed
+      have hscalar := (policy io).mp hport
+      simp only [k4IoPayloadOK, Bool.and_eq_true] at hpayload
+      have hbound := kvm_payload_sound hpayload.2
+      cases h
+      unfold KvmIoInBounds at hbound
+      rw [hscalar.2.2.1, hscalar.2.2.2] at hbound
+      simp at hbound
+      exact ⟨hisIo, hscalar, rfl, by omega, by omega⟩
+    next _ => cases h
+  · intro path user
+    cases path <;> simp [k4EntryFlags, syscallFlags]
+
+/-! ### T31 through T34 non-vacuity -/
+
+private def wave18Pre : OsHostProbe := ⟨true, fun _ _ => true, fun _ => .absent⟩
+private def wave18Post : OsHostProbe :=
+  ⟨true, fun _ _ => true, fun p => if p = [[114], [65]] then .directory else .absent⟩
+private def wave18Decode : OsBytes → Option Nat
+  | [id] | [id, 0] => some id
+  | _ => none
+private def wave18Handler (n id : Nat) (_ : OsBytes) : Nat × OsBytes := (n + 1, [123, id, 125])
+private def wave18Exec (s : OsRpcState Nat) (ep text : OsBytes) : OsRpcState Nat × Int :=
+  osRpcExec wave18Decode wave18Handler s ep text
+private def wave18At64 : OsRpcState Nat :=
+  ⟨true, 64, some (63, [63]), (List.range 64).reverse.map (fun id => ⟨id, [65], [123, id, 125]⟩), 64⟩
+private def wave18At65 : OsRpcState Nat := (wave18Exec wave18At64 [66] [64]).1
+
+private theorem wave18_cache_inv : OsRpcCacheInv wave18Decode wave18At64 := by
+  refine ⟨by decide, ?_, rfl, ?_⟩
+  · unfold wave18At64
+    rw [List.pairwise_map, List.pairwise_reverse]
+    exact List.pairwise_lt_range
+  · intro last hlast
+    cases hlast
+    rfl
+
+private def wave18Rx : OsElfLoad := ⟨⟨0x10000, 0x3800, 0x1000, 0x3800, 5#32⟩, 0x10000, 12⟩
+private def wave18Rw : OsElfLoad := ⟨⟨0x14000, 0x2800, 0x5000, 0x800, 6#32⟩, 0x14000, 12⟩
+private def wave18SharedRw : OsElfLoad := ⟨⟨0x13800, 0x800, 0x4800, 0x800, 6#32⟩, 0x13800, 12⟩
+private def wave18Io : KvmExitFields := ⟨0xe9#16, 1#8, 1#8, 1#32, 0x1000#64⟩
+
+/-- Positive and negative executions through the modeled checks, including a fresh commit
+    across the FIFO horizon, a byte-disjoint pair sharing a page, and dirty incoming flags. -/
+theorem wave18_nonvacuity_witness :
+    osCanonicalPath [47] = some [] ∧
+    osCanonicalPath [47, 65, 47, 97] = some [[65], [97]] ∧
+    ([[47, 65, 47], [47, 47, 65], [47, 46], [47, 46, 46, 47, 65], [47, 0], [47, 92]].all
+      (fun p => (osCanonicalPath p).isNone)) = true ∧
+    osHostManifestFoldOK [[[65], [97]], [[65], [98]]] = true ∧
+    osHostManifestFoldOK [[[65], [97]], [[97], [98]]] = false ∧
+    osHostManifestFoldOK [[[65]], [[97], [98]]] = false ∧
+    osHostCommitTarget wave18Pre wave18Post [[114]] [65, 47, 97] 65536 false
+      (some [[114], [65], [97]]) = some [[114], [65], [97]] ∧
+    osHostCommitTarget wave18Pre wave18Post [[114]] [65, 47, 97] 65537 false
+      (some [[114], [65], [97]]) = none ∧
+    osHostCommitTarget wave18Pre { wave18Post with kind := fun _ => .other } [[114]] [65, 47, 97] 1 false
+      (some [[114], [65], [97]]) = none ∧
+    osHostCommitTarget wave18Pre wave18Post [[114]] [65, 47, 97] 1 false (some [[115]]) = none ∧
+    osHostCommitTarget wave18Pre wave18Post [[114]] [46, 97] 1 false (some [[114], [46, 97]]) = none ∧
+    osHostCommitTarget wave18Pre { wave18Post with listingOK := fun _ _ => false } [[114]] [65] 1 false
+      (some [[114], [65]]) = none ∧
+    osHostCommitTarget wave18Pre { wave18Post with rootOK := false } [[114]] [65] 1 false
+      (some [[114], [65]]) = none ∧
+    osHostCommitTarget wave18Pre { wave18Post with kind := fun _ => .regular 65536 } [[114]] [65] 1 true
+      (some [[114], [65]]) = some [[114], [65]] ∧
+    osHostCommitTarget wave18Pre { wave18Post with kind := fun _ => .regular 65536 } [[114]] [65] 1 false
+      (some [[114], [65]]) = none ∧
+    osHostCommitTarget wave18Pre { wave18Post with kind := fun _ => .regular 65537 } [[114]] [65] 1 true
+      (some [[114], [65]]) = none ∧
+    OsRpcCacheInv wave18Decode wave18At64 ∧ OsRpcCacheInv wave18Decode wave18At65 ∧
+    wave18At64.calls = 64 ∧ wave18At65.calls = 65 ∧
+    wave18At64.replies.length = 64 ∧ wave18At65.replies.length = 64 ∧
+    wave18Exec wave18At64 [65] [0] = (wave18At64, -2) ∧
+    osRpcRead wave18At64 0 [65] = (0, [123, 0, 125]) ∧
+    osRpcRead wave18At64 0 [66] = (-2, []) ∧
+    wave18Exec wave18At65 [65] [0] = (wave18At65, -2) ∧
+    osRpcRead wave18At65 0 [65] = (-2, []) ∧
+    wave18Exec wave18At65 [65] [64] = (wave18At65, -4) ∧
+    osRpcRead wave18At65 64 [65] = (-2, []) ∧
+    wave18Exec wave18At65 [66] [64, 0] = (wave18At65, -4) ∧
+    wave18Exec wave18At65 [66] [64] = (wave18At65, 64) ∧
+    osRpcRead wave18At65 64 [66] = (0, [123, 64, 125]) ∧
+    osElfHostOK .density 0x10000 0x6000 [wave18Rx, wave18Rw] = true ∧
+    osElfHostOK (.boot 0x10000) 0x10000 0x6000 [wave18Rx, wave18Rw] = true ∧
+    osElfHostOK .density 0x10000 0x6000 [wave18Rx, wave18SharedRw] = false ∧
+    osElfHostOK (.boot 0x10000) 0x10000 0x6000 [wave18Rx, wave18SharedRw] = false ∧
+    osElfHostOK .density 0x10000 0x6000 [wave18Rx, { wave18Rw with vaddr := 0x15000 }] = false ∧
+    osElfHostOK .density 0x10000 0x6000
+      [wave18Rx, { wave18Rw with span := { wave18Rw.span with offset := 0x5001 } }] = false ∧
+    osElfHostOK .density 0x10000 0x6000
+      [wave18Rx, ⟨{ wave18Rw.span with addr := 0x200000 }, 0x200000, 12⟩] = false ∧
+    osElfHostOK (.boot 0x10000) 0x10000 0x6000
+      [wave18Rx, ⟨{ wave18Rw.span with addr := 0x6000 }, 0x6000, 12⟩] = false ∧
+    osElfHostOK (.boot 0x10000) 0x10000 0x6000
+      [wave18Rx, ⟨{ wave18Rw.span with addr := 0 }, 0, 12⟩] = false ∧
+    osElfHostOK .density 0x10000 0x6000 [{ wave18Rx with span := { wave18Rx.span with filesz := 0 } },
+      wave18Rw] = false ∧
+    osElfFileEntry 0x10000 { wave18Rx.span with flags := 1#32 } = false ∧
+    k4HandleExit true true wave18Io 0x800#64 0x1001#64 = .read 0x1000 ∧
+    k4HandleExit false true wave18Io 0x800#64 0x1001#64 = .fail ∧
+    k4HandleExit true true { wave18Io with ioPort := 0xe8#16 } 0x800#64 0x1001#64 = .fail ∧
+    k4HandleExit true true wave18Io 0x800#64 0x1000#64 = .fail ∧
+    k4IoExitOK true wave18Io 0x800#64 0x1001#64 = true ∧
+    k4IoExitOK true { wave18Io with ioDirection := 0#8 } 0x800#64 0x1001#64 = false ∧
+    k4IoExitOK true { wave18Io with ioCount := 2#32 } 0x800#64 0x1002#64 = false ∧
+    k4IoPayloadOK true wave18Io 0x800#64 0x1000#64 = false ∧
+    k4IoPayloadOK true { wave18Io with ioOffset := 0xffffffffffffffff#64 }
+      0x800#64 0xffffffffffffffff#64 = false ∧
+    k4EntryFlags .syscall 0x40402#64 = 2#64 ∧
+    (List.finRange 32).all (fun v => k4EntryFlags (.exception v) 0x40402#64 == 2#64) = true := by
+  repeat' first
+    | exact wave18_cache_inv
+    | exact (os_rpc_cache_preserved wave18Decode wave18Handler wave18_cache_inv [66] [64]).1
+    | apply And.intro
+  all_goals first | rfl | decide
+
 end AlienOS

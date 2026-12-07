@@ -1,6 +1,6 @@
 # AlienOS Prototype & Zero-Server WebAssembly Demo
 
-This directory contains the Layer-1 capability/actor microkernel prototype, its zero-server `wasm32-web` browser demo, and the two freestanding x86-64 KVM guest images ([`boot_x64/`](boot_x64/README.md) and [`smp_net_x64/`](smp_net_x64/README.md)). See [`docs/ALIEN-OS-DESIGN.md`](../../docs/ALIEN-OS-DESIGN.md) for the three-layer architecture, [`docs/ALIEN-OS-FORMAL.md`](../../docs/ALIEN-OS-FORMAL.md) for the 30/30 headline invariants in Lean 4.36.0 (204 public / 330 total theorems, 0 `sorry`), and [`tests/alien_s_os_selftest.aln`](../../tests/alien_s_os_selftest.aln) for the native Layer-0 `Alien-S` kernel primitives.
+This directory contains the Layer-1 capability/actor microkernel prototype, its zero-server `wasm32-web` browser demo, and the two freestanding x86-64 KVM guest images ([`boot_x64/`](boot_x64/README.md) and [`smp_net_x64/`](smp_net_x64/README.md)). See [`docs/ALIEN-OS-DESIGN.md`](../../docs/ALIEN-OS-DESIGN.md) for the three-layer architecture, [`docs/ALIEN-OS-FORMAL.md`](../../docs/ALIEN-OS-FORMAL.md) for the 34/34 headline invariants in Lean 4.36.0 (209 public / 348 total theorems, 0 `sorry`), and [`tests/alien_s_os_selftest.aln`](../../tests/alien_s_os_selftest.aln) for the native Layer-0 `Alien-S` kernel primitives.
 
 ## Files
 
