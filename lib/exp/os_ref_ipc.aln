@@ -304,12 +304,15 @@
   (def- reclaim ((fr (map str any))) -> (map str any)
     (put (put (put fr "owner" "kernel") "state" "reclaimed") "data" ""))
 
-  ;; Reclaim frames held by or queued for `dom` and frames it staged: `#(frames reclaimed-ids)`.
-  (def- crash-frames ((ks (list str)) (frames (map str any)) (xfers (map str any)) (dom str) (hits (list str))) -> (vec any)
-    (if (null ks) (vec frames hits)
-      (let* ((fr (get frames (car ks))) (s (get fr "state"))
-             (hit (and (equal (get fr "owner") dom) (or (equal s "owned") (equal s "queued") (equal s "staged")))))
-        (crash-frames (cdr ks) (if hit (put frames (car ks) (reclaim fr)) frames) xfers dom (if hit (cons (car ks) hits) hits)))))
+  ;; Reclaim held, queued or staged frames without sorting or relooking up the table's entries.
+  ;; Updates affect disjoint keys, and evq-add-all inserts the collected ids in numeric order.
+  (def- crash-frames ((frames (map str any)) (dom str)) -> (vec any)
+    (map-fold (lambda ((acc (vec any)) (fid str) (fr (map str any))) -> (vec any)
+                (if (and (equal (get fr "owner") dom)
+                         (let ((s (get fr "state"))) (or (equal s "owned") (equal s "queued") (equal s "staged"))))
+                  (vec (put (at acc 0) fid (reclaim fr)) (cons fid (at acc 1)))
+                  acc))
+              (vec frames nil) frames))
 
   ;; Drop reservations sent by `dom` (their frames were reclaimed).
   (def- crash-xfers ((ks (list str)) (st (map str any)) (dom str)) -> (map str any)
@@ -330,8 +333,7 @@
   ;; Section 6.4 crash handling for frames, reservations and queues (IRQ registrations die by generation check).
   (def ipc-crash-cleanup ((st (map str any)) (dom str)) -> (map str any)
     (let* ((frames (get st "frames"))
-           (fr (if (fx= (map-len frames) 0) (vec frames nil)
-                 (crash-frames (map-keys frames) frames (get st "xfers") dom nil)))
+           (fr (crash-frames frames dom))
            (xfers (get st "xfers"))
            (next (if (fx= (map-len xfers) 0) st (crash-xfers (map-keys xfers) st dom)))
            (qs (get next "queues"))
