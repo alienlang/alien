@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 47 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 50 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -6,7 +6,10 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -2296,7 +2299,18 @@ def xa_acr_rt_abi_send():
                             [
                                 sym("if"),
                                 [sym("and"), [sym("!="), sym("dst_node"), sym("my_node")], [sym("!="), sym("dst_node"), 0]],
-                                [sym("tailcall"), "rt_acr_node_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
+                                [
+                                    sym("impl"),
+                                    [
+                                        sym("acr-no-node"),
+                                        [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_node_msg_no_peer"]],
+                                        [sym("ret"), [None]]
+                                    ],
+                                    [
+                                        sym("portable"),
+                                        [sym("tailcall"), "rt_acr_node_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
+                                    ]
+                                ]
                             ],
                             [
                                 sym("let"),
@@ -4180,61 +4194,76 @@ def xa_acr_rt_abi_monitor():
                         ]
                     ],
                     [
-                        sym("let*"),
+                        sym("let"),
                         [
-                            [
-                                sym("my_lid"),
-                                sym("i64"),
-                                [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("self_act")], 0], 4294967295]
-                            ],
                             [
                                 sym("ref"),
                                 sym("i64"),
                                 [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_rmon_next_ref"]], 0, 1]
-                            ],
-                            [sym("peer"), sym("i64"), [sym("call"), "rt_w2p_peer_lookup", sym("dst_node")]]
-                        ],
-                        [
-                            sym("if"),
-                            [
-                                sym("or"),
-                                [sym("=="), sym("peer"), 0],
-                                [sym("<"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("peer")], 8], 0]
-                            ],
-                            [
-                                sym("progn"),
-                                [sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3],
-                                [sym("ret"), [sym("fix-word"), [sym("shl"), sym("ref"), 3]]]
                             ]
                         ],
-                        [sym("call-void"), "rt_acr_reactor_ensure"],
                         [
-                            sym("let"),
+                            sym("impl"),
                             [
+                                sym("acr-no-node"),
+                                [sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3]
+                            ],
+                            [
+                                sym("portable"),
                                 [
-                                    sym("rc"),
-                                    sym("i64"),
+                                    sym("let*"),
                                     [
-                                        sym("call"),
-                                        "rt_acr_node_send_mon_req",
-                                        sym("raw_pid"),
-                                        sym("dst_node"),
-                                        sym("peer"),
-                                        sym("my_node"),
-                                        sym("my_lid"),
-                                        sym("ref")
+                                        [
+                                            sym("my_lid"),
+                                            sym("i64"),
+                                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("self_act")], 0], 4294967295]
+                                        ],
+                                        [sym("peer"), sym("i64"), [sym("call"), "rt_w2p_peer_lookup", sym("dst_node")]]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("or"),
+                                            [sym("=="), sym("peer"), 0],
+                                            [sym("<"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("peer")], 8], 0]
+                                        ],
+                                        [
+                                            sym("progn"),
+                                            [sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3],
+                                            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("ref"), 3]]]
+                                        ]
+                                    ],
+                                    [sym("call-void"), "rt_acr_reactor_ensure"],
+                                    [
+                                        sym("let"),
+                                        [
+                                            [
+                                                sym("rc"),
+                                                sym("i64"),
+                                                [
+                                                    sym("call"),
+                                                    "rt_acr_node_send_mon_req",
+                                                    sym("raw_pid"),
+                                                    sym("dst_node"),
+                                                    sym("peer"),
+                                                    sym("my_node"),
+                                                    sym("my_lid"),
+                                                    sym("ref")
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("<"), sym("rc"), 0],
+                                            [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), [None]]]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("=="), sym("rc"), 0],
+                                            [sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3]
+                                        ]
                                     ]
                                 ]
-                            ],
-                            [
-                                sym("if"),
-                                [sym("<"), sym("rc"), 0],
-                                [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), [None]]]
-                            ],
-                            [
-                                sym("if"),
-                                [sym("=="), sym("rc"), 0],
-                                [sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3]
                             ]
                         ],
                         [sym("ret"), [sym("fix-word"), [sym("shl"), sym("ref"), 3]]]
@@ -4249,6 +4278,60 @@ def xa_acr_rt_abi_monitor():
 def xa_acr_rt_abi_routines():
     return [*xa_acr_rt_abi_park_gc_move(), *xa_acr_rt_abi_park_evac(), *xa_acr_rt_abi_park_restore(), *xa_acr_rt_abi_park_timers(), *xa_acr_rt_abi_mailbox_recv(), *xa_acr_rt_abi_self(), *xa_acr_rt_abi_make_ref(), *xa_acr_rt_abi_spawn(), *xa_acr_rt_abi_send(), *xa_acr_rt_abi_move_detach(), *xa_acr_rt_abi_move_old_space(), *xa_acr_rt_abi_move_adopt(), *xa_acr_rt_abi_recv(), *xa_acr_rt_abi_recv_timeout(), *xa_acr_rt_abi_monitor()]
 
+# Wrap the exit-signal cancellation site, which can only have work once the reactor is reachable.
+# Each pending cell is a singleton visit task or nil to join two rebuilt children.
+# local
+def xa_acr_rt_gate_cancel(pending, done, hits):
+    if (pending is None):
+        if al_num_eq(hits, 1):
+            return head(done)
+        else:
+            raise RuntimeError("ACR force-exit reactor hook changed")
+    else:
+        task = head(pending)
+        rest = tail(pending)
+        x = head(task)
+        if (task is None):
+            return xa_acr_rt_gate_cancel(rest, cons(cons(head(tail(done)), head(done)), tail(tail(done))), hits)
+        elif al_equal(x, [
+            sym("if"),
+            [sym("!="), sym("marked"), 0],
+            [sym("call-void"), "rt_acr_reactor_cancel_actor", sym("target")]
+        ]):
+            return xa_acr_rt_gate_cancel(rest, cons([sym("impl"), [sym("acr-no-reactor"), [sym("progn")]], [sym("portable"), x]], done), al_wrap((hits + 1)))
+        elif pairp(x):
+            return xa_acr_rt_gate_cancel(cons([head(x)], cons([tail(x)], cons(None, rest))), done, hits)
+        else:
+            return xa_acr_rt_gate_cancel(rest, cons(x, done), hits)
+
+# Preserve the demonitor header and capability check; without a transport no remote registration can exist.
+# local
+def xa_acr_rt_gate_demonitor(xs, n, head_2):
+    if al_num_eq(n, 0):
+        return xa_rev_prepend(
+            head_2,
+            [[sym("impl"), [sym("acr-no-node"), [sym("ret"), [sym("true")]]], cons(sym("portable"), xs)]]
+        )
+    else:
+        return xa_acr_rt_gate_demonitor(tail(xs), al_wrap((n - 1)), cons(head(xs), head_2))
+
+# Attach compile-time gates to the two passive observers supplied by the supervision runtime.
+# local
+def xa_acr_rt_gate_links(fs, acc):
+    if (fs is None):
+        return reverse(acc)
+    else:
+        f = head(fs)
+        nm = xa_air_rt_routine_name(f)
+        return xa_acr_rt_gate_links(tail(fs), cons(
+            (xa_acr_rt_gate_cancel([[f]], None, 0) if al_equal(nm, "rt_acr_otp_force_exit") else ((
+                xa_acr_rt_gate_demonitor(f, 6, None)
+                if al_equal(nth(5, f), [sym("call-void"), "rt_w1s_chk_cap", 32])
+                else raise_err("ACR demonitor capability guard changed")
+            ) if al_equal(nm, "rt_acr_demonitor") else f)),
+            acc
+        ))
+
 # Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
 def xa_acr_rt_forms():
     return xa_acr_rt_concat([
@@ -4257,7 +4340,7 @@ def xa_acr_rt_forms():
         xa_acr_rt_core_routines(),
         xa_acr_rt_sched_routines(),
         xa_acr_rt_abi_routines(),
-        xa_acr_links_routines(),
+        xa_acr_rt_gate_links(xa_acr_links_routines(), None),
         [xa_air_rt_w1s_rt_gc_run_form_for(True)]
     ])
 
