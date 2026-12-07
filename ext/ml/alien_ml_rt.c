@@ -363,6 +363,20 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
             snprintf(errbuf, errsz, "cuda device allocation failed");
             return -1;
         }
+        /* Zero the trailing 2-byte pad of odd-numel bf16/f16 slots so that
+         * downstream fused kernels reading packed u32 words never touch
+         * uninitialized bytes in the last word.  alloc_bytes is always
+         * rounded to >= 256 by rt_cuda_align_alloc, so nbytes + 2 fits. */
+        if ((dt == DT_BF16 || dt == DT_F16) && (numel & 1) && nbytes > 0) {
+            CUresult mr = st->cu.cuMemsetD8Async(
+                dev_ptr + (CUdeviceptr)nbytes, 0, 2, st->cu.stream);
+            if (mr != CUDA_SUCCESS) {
+                if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+                rt_cuda_free_dev(st, dev_ptr, alloc_bytes);
+                snprintf(errbuf, errsz, "cuMemsetD8Async pad failed: %d", (int)mr);
+                return -1;
+            }
+        }
     } else if (st->is_metal) {
         if (!rt_mtl_slot_alloc(st, nbytes, zero_init, &host_ptr, &metal_h, errbuf, errsz)) return -1;
     } else {
