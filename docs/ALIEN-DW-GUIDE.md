@@ -8,7 +8,7 @@
 
 # AlienDW User Guide (`dw`)
 
-**AlienDW (`dw`)** is an opt-in, pure-by-default, formally verified columnar analytical warehouse and lakehouse (`lib/dw/`, 48 modules, 41,137 LOC) built directly on Alien. It unifies:
+**AlienDW (`dw`)** is an opt-in, pure-by-default, formally verified columnar analytical warehouse and lakehouse (`lib/dw/`) built directly on Alien. It unifies:
 
 - **Native columnar lakehouse storage (`ALNDW1` / `ALNDWC1`) & direct-on-disk `io_uring` Parquet pushdown**:
   - Immutable Castagnoli CRC32C-checksummed stripes (`<= 65,536` rows per stripe, fixed `2,048`-row vectorized chunks), per-stripe total-order zone maps, and 256-bit split-block Bloom filters (SBBF).
@@ -54,7 +54,7 @@ build/alien -O2 --strict-types --lib-dir lib --file tools/dw/alien_dw.aln --out-
 # 4. Zero-dependency native contract verifier on pure AlienDW invariants (7 contracts, 20 VCs)
 build/alien --strict-types --caps none --file lib/dw/verify_dw.aln --verify-native --json
 
-# 5. Mechanized Lean 4.36.0 proofs (132 #print axioms-audited / 134 public / 138 total zero-sorry theorems; requires lean)
+# 5. Mechanized Lean 4.36.0 proofs (requires lean)
 build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/dw/DwOptProofs.lean
 ```
 
@@ -131,7 +131,7 @@ Both the compile-time staged query (`rev-by-region`) and dynamic AlienQL (`dw-aq
 
 ## 3. Core Capabilities & Module Map
 
-All 48 checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a pure `--caps none --strict-types` analytical core and thin effectful shells for multicore execution, local/cloud storage, `ALNR` wire servers, disk spilling, W^X sandboxed UDFs, and multi-GPU CUDA execution:
+The checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a pure `--caps none --strict-types` analytical core and thin effectful shells for multicore execution, local/cloud storage, `ALNR` wire servers, disk spilling, W^X sandboxed UDFs, and multi-GPU CUDA execution:
 
 - **Schema, Columnar Format, Planning & Core Operators (Pure `--caps none`)**:
   - [`lib/dw/schema.aln`](../lib/dw/schema.aln): `DwType`, `DwSchema` (`u60` schema hash), `DwVal`, `DwExecConfig`, exact 117-bit `IntSum117`, 3-limb checked `DwDec64`, canonical float total order, `SafeNeumaier` summation, and `8 x 256` `u56` tabulation SBBF hashing.
@@ -192,6 +192,46 @@ All 48 checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a 
   - [`lib/dw/gpu_multi.aln`](../lib/dw/gpu_multi.aln) *(`!io !fs !net !exec !try`)*: 1..8 GPU multi-GPU sharded cluster coordinator with fail-closed rollback, sync-before-free teardown, deterministic ascending reductions, and exact 4-pass Radix Histogram + Real-Index Top-K over 1B+ rows.
   - [`lib/dw/gpu_ml_bridge.aln`](../lib/dw/gpu_ml_bridge.aln) *(`!io !fs !net !exec !try`)*: Zero-copy GPU VRAM OLAP→Alien-ML feature packing and CUDA SGD training bridge (eliminating Host PCIe D2H+H2D bounce; **11.7× faster** on NVIDIA A100).
 
+### GPU Batch Slabs and Jagged CSR
+
+[`dw.gpu_dlpack_slab`](../lib/dw/gpu_dlpack_slab.aln) is a pure, `--caps none` layout API. Call
+`dw-gpu-slab-plan` with `B`, `D`, the dense dtype, a list of CSR group specs, and a byte budget. The dense
+matrix is row-major and uses f32 (`0`), f64 (`1`), f16 (`7`), or bf16 (`8`). These are Alien-ML's
+[`RtDtype`](../ext/ml/rt_common.h) codes, not DLPack `DLDataType.code` values. For each
+`make-dwjaggedspec` pass the table count, `nnz`, and the dtypes of values, lengths, offsets and weights in
+that order. Values, lengths and offsets independently use i32 (`2`) or i64 (`4`); weights use f32 (`0`),
+f16 (`7`), or `-1` to omit them. A group is table-major: table `k` and batch row `b` use logical row
+`k * B + b`. The offsets have `B * tables + 1` entries, including the terminal `nnz` sentinel. Even a
+zero-row group has one offset. If `nnz` exceeds the signed i32 limit, use i64 lengths and offsets: the
+planner has no per-row counts and must allow for one row containing all the values.
+
+The plan lists `dense`, then `jagged.0.values`, `jagged.0.lengths`, `jagged.0.offsets`, optional
+`jagged.0.weights`, and so on. The slices occupy disjoint half-open byte ranges with 256-byte-aligned
+starts; empty slices occupy no bytes and may share an address. `total-bytes` includes padding for an
+aligned slot stride. The planner refuses a stride greater than `budget / 2` before any device allocation.
+The budget covers the two slab slots, not CUDA Graph staging or other runtime workspace. At most
+1,024 slices are allowed, so the entire batch fits in one ABI input array.
+
+For host data, `dw-jagged-col` validates the offsets, values and optional f32/f64 weights.
+`dw-jagged-row` returns a borrowed span (backing vectors, start and count), and `dw-jagged-truncate`
+keeps a logical prefix without slicing or copying the vectors. Truncation is over flattened rows, not
+independently over each table. `dw-jagged-encode` takes the same batch size and group spec as the planner
+and returns contiguous little-endian buffers, one per CSR tensor, without padding. It rejects i32
+narrowing overflow and any staging buffer larger than 64 MiB. The caller can copy each payload to its
+slice offset or place it in a single host staging slab for one H2D transfer. Device producers can fill
+those offsets directly and skip host serialization entirely.
+
+For [DLPack ABI v1](../ext/ml/rt_dlpack.h), allocate two aligned slots or a single ring allocation with
+slot bases `base` and `base + total_bytes`. `dw-gpu-slab-bind` computes the logical `(dev_ptr, numel,
+dtype, flags)` fields; marshal them into native `RtDlPtrArg` records in the compiled plan's input/output
+order. These are not Alien structs to cast to C. Load kernels with `alien_ml_dlpack_load_ptx` and use
+`alien_ml_dlpack_wrap_cuda` only when a handle is needed. Submit pointer plans on the caller CUDA stream
+with `RT_DLPACK_RUN_ASYNC`. Keep rotating inputs unmarked (`flags = 0`); graph replay may stage them
+with device-to-device copies. Order producers before consumers on the stream (or insert stream waits),
+then record one batch completion event after the final consumer. Wait for that event before reusing or
+freeing the slot, and release any wrapped handles before freeing their storage. The pure module does not
+allocate device memory, submit CUDA work or manage events.
+
 ### Zero-ETL AlienDB & Alien-ML Integration
 
 - **From AlienDB (`db`)**:
@@ -209,7 +249,8 @@ Unit tests only check the few datasets someone thought to construct.
 
 AlienDW backs its query optimizer, pruning rules, and storage invariants with **machine-checked mathematical proofs** that hold for **every possible input**, checked by a small proof kernel with zero skipped steps and zero unproven gaps:
 
-- **132 `#print axioms`-audited (134 public / 138 total) machine-checked zero-sorry theorems** in [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) (Lean 4.36.0, 0 errors, 0 warnings, 0 `sorryAx`):
+- **Machine-checked model theorems** in [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) (Lean 4.36.0, 0 `sorryAx`; see the [proof inventory](verification-and-security.md#complete-lean-4-verification-inventory) for counts):
+  - **GPU batch slab and CSR**: the natural-number model proves alignment, pairwise non-overlap, stride containment, the double-buffer budget inequality, and monotone offsets bounded by `nnz`. These are model properties, not a proof of the Alien implementation or CUDA ABI; the slab tests check those layout and encoding rules on the CPU.
   - **20 Wave 10 theorems**: probe-range SEMI/ANTI pruning, bitset span overflow guard, multi-way semi-join bitset pushdown & intersection exactness, Snappy SWAR8/overlap causality, fast Parquet PLAIN bounds, HLL zero-count & linear-counting monotonicity, multi-stripe HTAP LSN fencing, row conservation, idempotent compaction & schema compatibility, Iceberg schema-match & multi-file union row conservation, and non-NaN Top-N trichotomy & cutoff pruning.
   - **26 Wave 9 theorems**: build-side 32-bit bitset bijection & SEMI/ANTI soundness, direct-head slot injectivity, `[bmin, bmax]` range pushdown, inner-join build-side flip commutativity, vectorized `CASE WHEN` conditional sum & 3VL else soundness, stripe-disjoint Direct1+HAVING partition exactness, zero-boxing `PlanTopN` cutoff completeness, unique-left `LEFT JOIN + COUNT` equivalence, 3-key 61-bit `pack3`/`unpack3` bijection, 3VL `PredAnd` commutativity, interior-RG filter-column elision soundness, Thrift Compact ZigZag roundtrip, multi-file Iceberg pruning & row conservation, 1-RG streaming fold equivalence, GPU K17–K22 & DDP all-reduce invariants, and HTAP delta-stripe LSN monotonicity & compaction preservation.
   - **16 `Int` / `Option Int` zone-map pruning theorems**: proving that skipping a stripe on `<`, `<=`, `=`, `>=`, `>`, `<>`, `BETWEEN`, `IS NULL`, or `IS NOT NULL` can never drop a matching row.
@@ -309,7 +350,7 @@ All Wave 2-9 scale-out, AlienQL, ClickBench, 22-query TPC-H, direct-on-disk Parq
 - **Wave 9A Dynamic AQL 22-Query TPC-H SF1 (`T=8`)**: **5.0x** end-to-end speedup over Wave 8A (`5,980 ms -> 1,180 ms`, beating DuckDB 1.4.5's `1,258 ms` full-suite wall time!): `Q18` `2,695 -> 24.9 ms` (**108x**, #1 over DataFusion & DuckDB), `Q13` `420 -> 13.9 ms` (**30x**, #1), `Q12` `495 -> 31.4 ms` (**15.8x**), `Q22` `132 -> 9.0 ms` (**14.7x**, #1).
 - **Wave 9B Direct-on-Disk `io_uring` Parquet (`5/5 #1` clean sweep, 100% pure zero-C Alien!)**: `PQ1` footer meta **`0.227 ms`** (3.6x-460x faster), `PQ2` pruned 5% **`2.03 ms`** (1.6x-34.5x), `PQ3` Q6 disk **`3.93 ms`** (1.24x-19.4x), `PQ4` Q1 Snappy **`24.4 ms`** (beats DuckDB/Polars/DataFusion/chdb), `PQ5` ZSTD pruned **`0.87 ms`** (3.7x-141x).
 - **Wave 9C 22/22 Verified PTX, 8x A100 SF100 (600M Rows) & DDP MLP**: `K17` bit-unpack `0.52 ms` (`123.4 GB/s`), `K21` SEMI 75M `1.21 ms` (`62.1B rows/s`), `K18` gather `0.31 ms` (`95.6 GB/s`), 8x A100 **600M-row SF100** Q6 `7.28 ms` / Q1 `19.8 ms` / K19 3-table Star-Join / K20 CASE-Ratio + **64M-row 8-GPU zero-copy VRAM feature-store → DDP ReLU MLP** (`MSE 0.245 -> 0.145`, 0 host copies); plus Wave 8C **10B-row 480 GB OOV** in `1.98 s` Q6 / `2.20 s` Q1.
-- **Wave 9D/10 `<90 KiB` `AlienDW-Lite` Wasm, HTAP Delta-Stripe, 2,500-Query Fuzzer & 132 Audited (134 Public / 138 Total) Lean 4 Proofs**: `embed_lite_wasm.aln` compiles to **`85.9 KiB` raw (`87,939 B`) / `39.5 KiB` gzip (`40,425 B`)** (**>400x smaller** than ~35 MiB DuckDB-Wasm, `1.12 ms` Node inst / `1.02 ms` StarJoin live in `dw_w9d_lite_wasm_test.aln`, `224 KiB` AArch64 `--lib`), **2,500/2,500** 4-oracle DuckDB parity, and **132** `#print axioms`-audited (**134** public / **138** total) zero-sorry Lean 4.36.0 theorems.
+- **Wave 9D/10 `<90 KiB` `AlienDW-Lite` Wasm, HTAP Delta-Stripe & 2,500-Query Fuzzer**: `embed_lite_wasm.aln` compiles to **`85.9 KiB` raw (`87,939 B`) / `39.5 KiB` gzip (`40,425 B`)** (**>400x smaller** than ~35 MiB DuckDB-Wasm, `1.12 ms` Node inst / `1.02 ms` StarJoin live in `dw_w9d_lite_wasm_test.aln`, `224 KiB` AArch64 `--lib`), with **2,500/2,500** 4-oracle DuckDB parity.
 
 <details>
 <summary>Full Multi-Wave scale-out, AlienQL, Parquet io_uring, disk spill & GPU benchmark table (Waves 2-9)</summary>
