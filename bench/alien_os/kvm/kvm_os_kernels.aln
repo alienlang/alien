@@ -178,6 +178,79 @@
       (error (cat "AIR verify failed after inlining: " (str (cdr v))))
       (progn (xa-os-s-verify-fns (xa-air-mod-funcs m) "x86-64") m))))
 
+;; Collects numeric labels immediately followed by `(21)` (`ret`) in x86-64 IR list `ir`.
+(def xa-os-kvm-ret-lbls (ir m)
+  (cond
+    ((or (null ir) (null (cdr ir))) m)
+    ((and (pairp (car ir)) (equal (car (car ir)) 0) (numberp (nth 1 (car ir)))
+          (equal (cadr ir) '(21)))
+     (xa-os-kvm-ret-lbls (cddr ir) (put m (nth 1 (car ir)) t)))
+    (t (xa-os-kvm-ret-lbls (cdr ir) m))))
+
+;; Replaces unconditional `(7 L)` jumps to a bare-`ret` label with direct `(21)` (`ret`).
+(def xa-os-kvm-inline-jmp-ret (ir ret-lbls acc)
+  (if (null ir)
+    (reverse acc)
+    (let ((ins (car ir)))
+      (if (and (pairp ins) (equal (car ins) 7) (numberp (nth 1 ins)) (get ret-lbls (nth 1 ins)))
+        (xa-os-kvm-inline-jmp-ret (cdr ir) ret-lbls (cons '(21) acc))
+        (xa-os-kvm-inline-jmp-ret (cdr ir) ret-lbls (cons ins acc))))))
+
+;; Records any numeric operand matching a label in `ret-lbls` inside non-label instructions (fail-closed over all ops).
+(def xa-os-kvm-mark-args (args ret-lbls m)
+  (if (null args)
+    m
+    (let ((a (car args)))
+      (xa-os-kvm-mark-args (cdr args) ret-lbls
+        (if (and (numberp a) (not (f64p a)) (get ret-lbls a)) (put m a t) m)))))
+
+;; Records every `ret-lbls` label still referenced by any non-label instruction in `ir`.
+(def xa-os-kvm-live-lbls (ir ret-lbls m)
+  (if (null ir)
+    m
+    (let ((ins (car ir)))
+      (if (and (pairp ins) (not (equal (car ins) 0)))
+        (xa-os-kvm-live-lbls (cdr ir) ret-lbls (xa-os-kvm-mark-args (cdr ins) ret-lbls m))
+        (xa-os-kvm-live-lbls (cdr ir) ret-lbls m)))))
+
+;; Drops bare-`ret` numeric labels `(0 L)` in `ret-lbls` that are no longer referenced anywhere in `ir`.
+(def xa-os-kvm-drop-dead-lbls (ir ret-lbls live acc)
+  (if (null ir)
+    (reverse acc)
+    (let ((ins (car ir)))
+      (if (and (pairp ins) (equal (car ins) 0) (numberp (nth 1 ins))
+               (get ret-lbls (nth 1 ins)) (null (get live (nth 1 ins))))
+        (xa-os-kvm-drop-dead-lbls (cdr ir) ret-lbls live acc)
+        (xa-os-kvm-drop-dead-lbls (cdr ir) ret-lbls live (cons ins acc))))))
+
+;; Inserts a 6-byte NOP before a trailing `(163 0 0) (21)` (`xor %eax,%eax; ret`) when exactly two short
+;; instructions separate it from a preceding conditional branch `(5 _ _)` (~11 bytes `jcc..ret`), avoiding
+;; AMD Zen 4 BTB fetch-window branch collisions and 16-byte boundary straddling before `ret`.
+(def xa-os-kvm-space-jcc-ret (ir since-jcc acc)
+  (if (null ir)
+    (reverse acc)
+    (let* ((ins (car ir))
+           (op (if (pairp ins) (car ins) -1)))
+      (cond
+        ((equal op 5) (xa-os-kvm-space-jcc-ret (cdr ir) 0 (cons ins acc)))
+        ((or (equal op 0) (equal op 7) (equal op 21)) (xa-os-kvm-space-jcc-ret (cdr ir) 99 (cons ins acc)))
+        ((and (equal ins '(163 0 0)) (pairp (cdr ir)) (equal (cadr ir) '(21)) (= since-jcc 2))
+         (xa-os-kvm-space-jcc-ret (cddr ir) 99 (cons '(21) (cons ins (cons '(191 6) acc)))))
+        (t (xa-os-kvm-space-jcc-ret (cdr ir) (+ since-jcc 1) (cons ins acc)))))))
+
+;; Applies tail-return inlining, dead label removal, and `jcc..ret` BTB spacing to one function's x86-64 IR.
+(def xa-os-kvm-opt-ret-fn (ir)
+  (let* ((rl (xa-os-kvm-ret-lbls ir (map)))
+         (ir1 (if (null (map-keys rl)) ir (xa-os-kvm-inline-jmp-ret ir rl nil)))
+         (ir2 (if (null (map-keys rl)) ir1 (xa-os-kvm-drop-dead-lbls ir1 rl (xa-os-kvm-live-lbls ir1 rl (map)) nil))))
+    (xa-os-kvm-space-jcc-ret ir2 99 nil)))
+
+;; Applies `xa-os-kvm-opt-ret-fn` to every function in `fn-irs`.
+(def xa-os-kvm-opt-ret-all (fn-irs acc)
+  (if (null fn-irs)
+    (reverse acc)
+    (xa-os-kvm-opt-ret-all (cdr fn-irs) (cons (xa-os-kvm-opt-ret-fn (car fn-irs)) acc))))
+
 ;; Emits position-independent x86-64 text; a bounds trap re-enters the Ring-0 stub as syscall 60 (fatal).
 (def xa-os-kvm-emit (out offsets) !fs-rw
   (xa-os-kvm-emit-mode out offsets "inline-opt-align64"))
@@ -189,13 +262,15 @@
          (m (xa-os-kvm-build-mod routines mode))
          (labels (xa-os-s-build-labels routines (map)))
          (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
-         (fn-irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
+         (fn-irs0 (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
+         (fn-irs (if (xa-os-kvm-mode-p mode "opt") (xa-os-kvm-opt-ret-all fn-irs0 nil) fn-irs0))
+         (names (xa-os-kvm-routine-names routines nil))
          (entry (reverse (xa-asm nil (label "_start") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
-         (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall))))
+         ;; Leading arity-0 `(191)` is `align32` (`xa-align32-op-pad`), padding to a 32-byte boundary before `rt_prim_oob`.
+         (trap (cons '(191) (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall)))))
          (core (if (xa-os-kvm-mode-p mode "align64")
                  (xa-os-kvm-emit-core64 (xa-os-kvm-wrap32 fn-irs nil)
-                                        (xa-os-kvm-routine-names routines nil)
-                                        entry trap (+ (* 2 (xa-list-len routines)) 4))
+                                        names entry trap (+ (* 2 (xa-list-len routines)) 4))
                  (let ((ir (xa-os-kvm-flatten fn-irs (xa-os-kvm-mode-p mode "align") nil)))
                    (xa-emit-elf-core (append entry ir trap) nil 0)))))
     (xa-write-elf-raw out (cons (nth 1 core) (car core)))
