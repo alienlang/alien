@@ -8,19 +8,21 @@
 ;;;      `#print axioms` per public theorem, 0 sorry), with fresh extractions, negative provenance checks on
 ;;;      hand-edited Field25519, ML-DSA, P-256 and ChaCha20/GHASH artifacts, and the five extraction drift checks
 ;;;      (`check-{mldsa,p256,crypto,aes-poly,chacha-ghash}-extraction.aln --check`). Fails closed without `lean`.
-;;;   2. `tests/run_exp_pkg_test.aln crypto`: 15 zero-capability module compiles, exp.crypto, codec memory/scale
-;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, P-256, Wycheproof/ACVP, the
+;;;   2. `tests/run_exp_pkg_test.aln crypto`: 16 zero-capability module compiles, exp.crypto, codec memory/scale
+;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, P-256, exp.crypto_safe, Wycheproof/ACVP, the
 ;;;      Wycheproof-derived classical corpus, the ACVP-style PQC KAT suite, the P-256 fast path, SHA-256 and
 ;;;      SHA-512/384 HW parity and linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
 ;;;   3. Remaining tests/crypto/*_test.aln suites (`aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln`
 ;;;      with automatic `--qemu` discovery, `hw_aead_v2_test.aln` through `hw_aead_v2_driver.aln` (hardware dispatch,
 ;;;      `ALIEN_NO_HW_AEAD=1`, -O1/-O2/GC64K and `qemu-aarch64` against live OpenSSL), `pqc_x509_ssh_test.aln` at
 ;;;      -O1/-O2 with live OpenSSL / ssh-keygen interop, `scram_test.aln` (RFC 5802 / RFC 7677 SCRAM-SHA-256) at
-;;;      -O1/-O2/GC64K, plus any newly added tests/crypto/*_test.aln).
+;;;      -O1/-O2/GC64K, `crypto_safe_static_test.aln` (compile-time misuse rejection + GCM-SIV CT-taint audit), plus
+;;;      any newly added tests/crypto/*_test.aln).
 ;;;   4. The dudect timing harness positive control (DUDECT_SANITY_OK); CT rows are printed, not gated.
-;;;   5. All 6 OpenSSL 3.5+ differential drivers (`diff_openssl_fuzz.py`, `diff_pqc_openssl.py`,
-;;;      `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py`, `diff_webauth_jwks_openssl.py`, and the RFC 9180 HPKE /
-;;;      X-Wing reference oracle `diff_hpke_xwing.py`) under python3; fails
+;;;   5. All 7 OpenSSL 3.5+ differential drivers (`diff_openssl_fuzz.py`, `diff_pqc_openssl.py`,
+;;;      `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py`, `diff_webauth_jwks_openssl.py`, the RFC 8452
+;;;      AES-256-GCM-SIV oracle `diff_gcm_siv_openssl.py`, and the RFC 9180 HPKE / X-Wing reference oracle
+;;;      `diff_hpke_xwing.py`) under python3; fails
 ;;;      closed if any required driver is missing, [SKIP] without python3.
 ;;;   6. Two-level constant-time taint verification (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`)
 ;;;      and the machine-code audit of every hand-emitted leaf (`alien-ir-verify --ct-leaf` via
@@ -67,17 +69,17 @@
         "bench/verify/crypto/Scalar25519ExtractedProof.lean"
         "bench/verify/crypto/TlsAndAsn1Proofs.lean"))
 
-;; All 6 required OpenSSL differential drivers under tests/crypto/.
+;; All 7 required OpenSSL differential drivers under tests/crypto/.
 (def- required-fuzzers () -> (list str)
-  (list "diff_hpke_xwing.py" "diff_mldsa_openssl.py" "diff_openssl_fuzz.py" "diff_pqc_openssl.py"
-        "diff_slhdsa_openssl.py" "diff_webauth_jwks_openssl.py"))
+  (list "diff_gcm_siv_openssl.py" "diff_hpke_xwing.py" "diff_mldsa_openssl.py" "diff_openssl_fuzz.py"
+        "diff_pqc_openssl.py" "diff_slhdsa_openssl.py" "diff_webauth_jwks_openssl.py"))
 
 ;; Suites already run by `tests/run_exp_pkg_test.aln crypto` or step 6, excluded from the step 3 sweep.
 (def- covered-suites () -> (list str)
   (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
         "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "acvp_pqc_kat_test.aln"
         "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
-        "ct_leaf_audit_test.aln" "p256_fast_test.aln"))
+        "ct_leaf_audit_test.aln" "p256_fast_test.aln" "crypto_safe_test.aln"))
 
 ;; Adds a skip line to the gate unless already recorded.
 (def- add-skip ((g Gate) (ln str)) -> Gate
@@ -303,6 +305,7 @@
     ((equal name "diff_slhdsa_openssl.py") "Summary: 50/50 passed, 0 failed")
     ((equal name "diff_webauth_jwks_openssl.py") "ALL_WEBAUTH_JWKS_OPENSSL_DIFF_OK")
     ((equal name "diff_hpke_xwing.py") "ALL_HPKE_XWING_DIFF_OK")
+    ((equal name "diff_gcm_siv_openssl.py") "ALL_GCM_SIV_OPENSSL_DIFF_OK")
     (t "")))
 
 ;; Python interpreter for the OpenSSL oracles: $PYTHON3 when set, else /usr/bin/python3, else nil.
