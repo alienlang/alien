@@ -36,25 +36,38 @@
   (def pde-max-work () -> i64
     268435456)
 
+  ;; Local unboxed finiteness check (x - x is zero iff x is finite).
+  (def- fin? ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
   ;; ---------------------------------------------------------------------------------------------------------------
   ;; General tridiagonal solver
   ;; ---------------------------------------------------------------------------------------------------------------
 
-  ;; Forward sweep of the Thomas algorithm: c'[i] in cp, d'[i] in dp; nil on a zero or non-finite pivot.
-  (def- thomas-fwd ((sub f64-vec) (diag f64-vec) (sup f64-vec) (rhs f64-vec) (cp !f64-vec) (dp !f64-vec) (i i64) (n i64)) -> (? (pair f64-vec f64-vec))
-    (if (fx>= i n) (cons cp dp)
-      (let* ((a (if (fx= i 0) 0.0 (at sub i)))
-             (m (f64- (at diag i) (if (fx= i 0) 0.0 (f64* a (at cp (fx- i 1))))))
-             (c (if (fx= i (fx- n 1)) 0.0 (f64/ (at sup i) m)))
-             (d (f64/ (f64- (at rhs i) (if (fx= i 0) 0.0 (f64* a (at dp (fx- i 1))))) m)))
-        (if (and (qm/finite? m) (not (f64= m 0.0)) (qm/finite? c) (qm/finite? d))
-          (thomas-fwd sub diag sup rhs (put cp i c) (put dp i d) (fx+ i 1) n)
-          nil))))
+  ;; Back substitution x[idx] = d'[idx] - c'[idx] * x[idx + 1] ascending in k = 0..cnt-1 (idx = top - k) for BCE.
+  (def- thomas-back ((cp f64-vec) (x !f64-vec) (k i64) (cnt i64) (top i64) (xnext f64)) -> f64-vec
+    (if (fx>= k cnt) x
+      (let* ((idx (fx- top k))
+             (xi (f64- (f64-vec-ref x idx) (f64* (f64-vec-ref cp idx) xnext))))
+        (thomas-back cp (f64-vec-set x idx xi) (fx+ k 1) cnt top xi))))
 
-  ;; Back substitution x[i] = d'[i] - c'[i] x[i + 1], in place over d'.
-  (def- thomas-back ((cp f64-vec) (x !f64-vec) (i i64)) -> !f64-vec
-    (if (fx< i 0) x
-      (thomas-back cp (put x i (f64- (at x i) (f64* (at cp i) (at x (fx+ i 1))))) (fx- i 1))))
+  ;; Forward sweep over interior rows i..m1-1 (m1 = n - 1), then finishes row m1 and runs in-place back substitution.
+  (def- thomas-fwd ((sub f64-vec) (diag f64-vec) (sup f64-vec) (rhs f64-vec) (cp !f64-vec) (dp !f64-vec)
+                    (i i64) (m1 i64) (cprev f64) (dprev f64)) -> (? f64-vec)
+    (if (fx>= i m1)
+      (let* ((a (f64-vec-ref sub m1))
+             (m (f64- (f64-vec-ref diag m1) (f64* a cprev)))
+             (d (f64/ (f64- (f64-vec-ref rhs m1) (f64* a dprev)) m)))
+        (if (and (fin? m) (not (f64= m 0.0)) (fin? d))
+          (thomas-back cp (f64-vec-set dp m1 d) 0 m1 (fx- m1 1) d)
+          nil))
+      (let* ((a (f64-vec-ref sub i))
+             (m (f64- (f64-vec-ref diag i) (f64* a cprev)))
+             (c (f64/ (f64-vec-ref sup i) m))
+             (d (f64/ (f64- (f64-vec-ref rhs i) (f64* a dprev)) m)))
+        (if (and (fin? m) (not (f64= m 0.0)) (fin? c) (fin? d))
+          (thomas-fwd sub diag sup rhs (f64-vec-set cp i c) (f64-vec-set dp i d) (fx+ i 1) m1 c d)
+          nil))))
 
   ;; Solves the tridiagonal system sub[i] x[i-1] + diag[i] x[i] + sup[i] x[i+1] = rhs[i] in O(n) (sub[0] and
   ;; sup[n-1] are ignored); Err on mismatched lengths, more than 33,554,432 rows or a zero pivot.
@@ -63,10 +76,23 @@
       (cond
         ((not (and (fx= (len sub) n) (fx= (len sup) n) (fx= (len rhs) n))) (res/Err "thomas-solve: length mismatch"))
         ((fx= n 0) (res/Ok (f64-vec-make 0 0.0)))
-        (t (let ((fw (thomas-fwd sub diag sup rhs (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n)))
-             (if (null fw) (res/Err "thomas-solve: zero or non-finite pivot")
-               (let* ((cp (car fw)) ((x !f64-vec) (f64-vec-scale (cdr fw) 1.0)) (sol (thomas-back cp x (fx- n 2))))
-                 (if (qm/finite? (f64-vec-sum sol)) (res/Ok sol) (res/Err "thomas-solve: solution overflowed")))))))))
+        ((fx= n 1)
+         (let* ((m (f64-vec-ref diag 0)) (d (f64/ (f64-vec-ref rhs 0) m)))
+           (if (and (fin? m) (not (f64= m 0.0)) (fin? d))
+             (res/Ok (f64-vec-make 1 d))
+             (res/Err "thomas-solve: zero or non-finite pivot"))))
+        (t
+         (let* ((m0 (f64-vec-ref diag 0))
+                (c0 (f64/ (f64-vec-ref sup 0) m0))
+                (d0 (f64/ (f64-vec-ref rhs 0) m0)))
+           (if (not (and (fin? m0) (not (f64= m0 0.0)) (fin? c0) (fin? d0)))
+             (res/Err "thomas-solve: zero or non-finite pivot")
+             (let ((sol (thomas-fwd sub diag sup rhs (f64-vec-set (f64-vec-make n 0.0) 0 c0)
+                          (f64-vec-set (f64-vec-make n 0.0) 0 d0) 1 (fx- n 1) c0 d0)))
+               (cond
+                 ((null sol) (res/Err "thomas-solve: zero or non-finite pivot"))
+                 ((fin? (f64-vec-sum sol)) (res/Ok sol))
+                 (t (res/Err "thomas-solve: solution overflowed"))))))))))
 
   ;; ---------------------------------------------------------------------------------------------------------------
   ;; Grid, coefficients and boundary data
@@ -81,13 +107,15 @@
   ;; the precomputed Thomas factors cp/minv and the PSOR relaxation factor.
   (struct Step (sub f64) (diag f64) (sup f64) (w f64) (h f64) (cp f64-vec) (minv f64-vec) (omega f64))
 
-  ;; Precomputes the constant-coefficient Thomas factors for interior rows 1..m-1 (cp[m-1] = 0 keeps the folded
-  ;; boundary term out of back substitution).
-  (def- factor ((cp !f64-vec) (minv !f64-vec) (sub f64) (diag f64) (sup f64) (i i64) (m i64)) -> (pair f64-vec f64-vec)
-    (if (fx>= i m) (cons cp minv)
-      (let* ((piv (if (fx= i 1) diag (f64- diag (f64* sub (at cp (fx- i 1))))))
-             (inv (f64/ 1.0 piv)))
-        (factor (put cp i (if (fx= i (fx- m 1)) 0.0 (f64* sup inv))) (put minv i inv) sub diag sup (fx+ i 1) m))))
+  ;; Precomputes the constant-coefficient Thomas factors for interior rows i..m1-1 (m1 = m - 1), then finishes m1
+  ;; with cp[m1] = 0 so back substitution ignores the folded right boundary.
+  (def- factor ((cp !f64-vec) (minv !f64-vec) (sub f64) (diag f64) (sup f64) (i i64) (m1 i64) (cprev f64)) -> (pair f64-vec f64-vec)
+    (if (fx>= i m1)
+      (let ((inv (f64/ 1.0 (f64- diag (f64* sub cprev)))))
+        (cons (f64-vec-set cp m1 0.0) (f64-vec-set minv m1 inv)))
+      (let* ((inv (f64/ 1.0 (f64- diag (f64* sub cprev))))
+             (ci (f64* sup inv)))
+        (factor (f64-vec-set cp i ci) (f64-vec-set minv i inv) sub diag sup (fx+ i 1) m1 ci))))
 
   ;; Builds the step record for theta and step size h; omega = 2 / (1 + sqrt(1 - rho^2)) from the Jacobi radius
   ;; rho = 2 sqrt(sub sup) / diag of the constant tridiagonal matrix (1 when the bands change sign).
@@ -96,14 +124,17 @@
            (diag (f64- 1.0 (f64* (f64* theta h) (spec-di sp))))
            (sup (f64- 0.0 (f64* (f64* theta h) (spec-up sp))))
            (m (spec-m sp))
-           (fac (factor (f64-vec-make (fx+ m 1) 0.0) (f64-vec-make (fx+ m 1) 0.0) sub diag sup 1 m))
+           (inv1 (f64/ 1.0 diag))
+           (cp1 (f64* sup inv1))
+           (fac (factor (f64-vec-set (f64-vec-make (fx+ m 1) 0.0) 1 cp1) (f64-vec-set (f64-vec-make (fx+ m 1) 0.0) 1 inv1)
+                  sub diag sup 2 (fx- m 1) cp1))
            (rho (if (f64> (f64* sub sup) 0.0) (f64/ (f64* 2.0 (f64sqrt (f64* sub sup))) diag) 0.0))
            (omega (if (and (f64> rho 0.0) (f64< rho 1.0)) (f64/ 2.0 (f64+ 1.0 (f64sqrt (f64- 1.0 (f64* rho rho))))) 1.0)))
       (make-step sub diag sup (f64* (f64- 1.0 theta) h) h (car fac) (cdr fac) omega)))
 
   ;; Fills sv[i] = s exp((i - i0) dx), the spot price at every node (exactly s at the spot node i0).
-  (def- fill-spots ((sv !f64-vec) (s f64) (i0 i64) (dx f64) (i i64) (m i64)) -> !f64-vec
-    (if (fx> i m) sv (fill-spots (put sv i (f64* s (qm/exp (f64* (f64 (fx- i i0)) dx)))) s i0 dx (fx+ i 1) m)))
+  (def- fill-spots ((sv !f64-vec) (s f64) (i0 i64) (dx f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) sv (fill-spots (f64-vec-set sv i (f64* s (qm/exp (f64* (f64 (fx- i i0)) dx)))) s i0 dx (fx+ i 1) n)))
 
   ;; Average of the payoff over the cell [x - dx/2, x + dx/2] around a node with spot s (eh = exp(dx/2)).
   (def- cell-payoff ((call bool) (s f64) (k f64) (lk f64) (x f64) (dx f64) (eh f64)) -> f64
@@ -120,15 +151,16 @@
         ((not (f64> xr lk)) (f64- k (f64/ (f64- sr sl) dx)))
         (t (f64/ (f64- (f64* k (f64- lk xl)) (f64- k sl)) dx)))))
 
-  ;; Writes the cell-averaged initial condition (and the exact payoff obstacle at offset m + 1) for every node.
-  (def- fill-payoff ((buf !f64-vec) (sv f64-vec) (sp Spec) (xmin f64) (eh f64) (lk f64) (i i64)) -> !f64-vec
-    (let ((m (spec-m sp)))
-      (if (fx> i m) buf
-        (let* ((s (at sv i)) (call (spec-call sp)) (k (spec-k sp))
-               (x (f64+ xmin (f64* (f64 i) (spec-dx sp))))
-               (ex (if call (qm/max-f (f64- s k) 0.0) (qm/max-f (f64- k s) 0.0))))
-          (fill-payoff (put (put buf i (cell-payoff call s k lk x (spec-dx sp) eh)) (fx+ (fx+ m 1) i) ex)
-            sv sp xmin eh lk (fx+ i 1))))))
+  ;; Writes the cell-averaged initial condition (and the exact payoff obstacle at offset ob = m + 1) for every node.
+  (def- fill-payoff ((buf !f64-vec) (sv f64-vec) (call bool) (k f64) (dx f64) (xmin f64) (eh f64) (lk f64)
+                     (ob i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) buf
+      (let* ((s (f64-vec-ref sv i))
+             (x (f64+ xmin (f64* (f64 i) dx)))
+             (diff (if call (f64- s k) (f64- k s)))
+             (ex (if (f64> diff 0.0) diff 0.0)))
+        (fill-payoff (f64-vec-set (f64-vec-set buf i (cell-payoff call s k lk x dx eh)) (fx+ ob i) ex)
+          sv call k dx xmin eh lk ob (fx+ i 1) n))))
 
   ;; Dirichlet value at the low-spot boundary after time to maturity tau: the discounted forward intrinsic, never below
   ;; 0 (and never below the exercise value for American puts).
@@ -148,80 +180,96 @@
   ;; Time stepping. buf holds V at [0, m], the obstacle at [m+1, 2m+1] and the Thomas/PSOR work row at [2m+2, 3m+2].
   ;; ---------------------------------------------------------------------------------------------------------------
 
-  ;; Explicit part of row i, V_i + w (lo V_{i-1} + di V_i + up V_{i+1}), expanded inline so the unique buffer is
-  ;; only borrowed by `at` (buf, sp, w and i must be variables).
-  (defmacro explicit-row (buf sp w i)
-    `(f64+ (at ,buf ,i) (f64* ,w (f64+ (f64+ (f64* (spec-lo ,sp) (at ,buf (fx- ,i 1))) (f64* (spec-di ,sp) (at ,buf ,i)))
-                                     (f64* (spec-up ,sp) (at ,buf (fx+ ,i 1)))))))
+  ;; Thomas forward pass fused with the explicit right-hand side for interior rows i..m1-1 (m1 = m - 1); carries
+  ;; V_{i-1}, V_i and R_{i-1} in registers and unpacks all operator constants for full multi-affine loop BCE.
+  (def- fwd-pass ((buf !f64-vec) (minv f64-vec) (lo f64) (di f64) (up f64) (w f64) (sub f64)
+                  (base i64) (i i64) (m1 i64) (vprev f64) (vi f64) (rprev f64)) -> !f64-vec
+    (if (fx>= i m1) buf
+      (let* ((vnext (f64-vec-ref buf (fx+ i 1)))
+             (e (f64+ vi (f64* w (f64+ (f64+ (f64* lo vprev) (f64* di vi)) (f64* up vnext)))))
+             (ri (f64* (f64- e (f64* sub rprev)) (f64-vec-ref minv i))))
+        (fwd-pass (f64-vec-set buf (fx+ base i) ri) minv lo di up w sub base (fx+ i 1) m1 vi vnext ri))))
 
-  ;; Thomas forward pass fused with the right-hand side: R_i = (rhs_i - sub R_{i-1}) / pivot_i, with R_0 = b0 and the
-  ;; right boundary folded into row m-1.
-  (def- fwd-pass ((buf !f64-vec) (sp Spec) (st Step) (bm f64) (i i64)) -> !f64-vec
-    (let ((m (spec-m sp)))
-      (if (fx>= i m) buf
-        (let* ((base (fx+ (fx* 2 m) 2))
-               (w (step-w st))
-               (e (explicit-row buf sp w i))
-               (e2 (if (fx= i (fx- m 1)) (f64- e (f64* (step-sup st) bm)) e))
-               (ri (f64* (f64- e2 (f64* (step-sub st) (at buf (fx+ base (fx- i 1))))) (at (step-minv st) i))))
-          (fwd-pass (put buf (fx+ base i) ri) sp st bm (fx+ i 1))))))
-
-  ;; Thomas back substitution V_i = R_i - cp_i V_{i+1}, descending from row m-1.
-  (def- back-pass ((buf !f64-vec) (sp Spec) (st Step) (i i64)) -> !f64-vec
-    (if (fx< i 1) buf
-      (let ((base (fx+ (fx* 2 (spec-m sp)) 2)))
-        (back-pass (put buf i (f64- (at buf (fx+ base i)) (f64* (at (step-cp st) i) (at buf (fx+ i 1))))) sp st (fx- i 1)))))
+  ;; Thomas back substitution V[idx] = R[idx] - cp[idx] * V[idx + 1] ascending in k = 0..cnt-1 (idx = top - k,
+  ;; work slot btop - k) so multi-affine loop BCE eliminates all bounds checks and vnext stays in a register.
+  (def- back-pass ((buf !f64-vec) (cp f64-vec) (btop i64) (top i64) (k i64) (cnt i64) (vnext f64)) -> !f64-vec
+    (if (fx>= k cnt) buf
+      (let* ((idx (fx- top k))
+             (vn (f64- (f64-vec-ref buf (fx- btop k)) (f64* (f64-vec-ref cp idx) vnext))))
+        (back-pass (f64-vec-set buf idx vn) cp btop top (fx+ k 1) cnt vn))))
 
   ;; One exact Crank-Nicolson or implicit-Euler step ending at time to maturity tau.
   (def- thomas-step ((buf !f64-vec) (sp Spec) (st Step) (s0 f64) (sm f64) (tau f64)) -> !f64-vec
     (let* ((m (spec-m sp))
+           (m1 (fx- m 1))
+           (base (fx+ (fx* 2 m) 2))
+           (lo (spec-lo sp)) (di (spec-di sp)) (up (spec-up sp))
+           (w (step-w st)) (sub (step-sub st)) (sup (step-sup st))
+           (minv (step-minv st)) (cp (step-cp st))
            (b0 (left-value sp s0 tau))
            (bm (right-value sp sm tau))
-           ((b1 !f64-vec) (put buf (fx+ (fx* 2 m) 2) b0))
-           ((b2 !f64-vec) (fwd-pass b1 sp st bm 1))
-           ((b3 !f64-vec) (put b2 m bm))
-           ((b4 !f64-vec) (back-pass b3 sp st (fx- m 1))))
-      (put b4 0 b0)))
+           ((b1 !f64-vec) (f64-vec-set buf base b0))
+           (v0 (f64-vec-ref b1 0)) (v1 (f64-vec-ref b1 1))
+           ((b2 !f64-vec) (fwd-pass b1 minv lo di up w sub base 1 m1 v0 v1 b0))
+           (vp (f64-vec-ref b2 (fx- m1 1))) (vi (f64-vec-ref b2 m1)) (vn (f64-vec-ref b2 m))
+           (em (f64+ vi (f64* w (f64+ (f64+ (f64* lo vp) (f64* di vi)) (f64* up vn)))))
+           (rm1 (f64* (f64- (f64- em (f64* sup bm)) (f64* sub (f64-vec-ref b2 (fx+ base (fx- m1 1))))) (f64-vec-ref minv m1)))
+           ((b3 !f64-vec) (f64-vec-set (f64-vec-set b2 (fx+ base m1) rm1) m bm))
+           ((b4 !f64-vec) (back-pass b3 cp (fx+ base m1) m1 0 m1 bm)))
+      (f64-vec-set b4 0 b0)))
 
   ;; Stores the explicit right-hand side of every interior row in the work row (PSOR keeps it fixed while sweeping).
-  (def- rhs-pass ((buf !f64-vec) (sp Spec) (w f64) (i i64)) -> !f64-vec
-    (let ((m (spec-m sp)))
-      (if (fx>= i m) buf
-        (let ((e (explicit-row buf sp w i)))
-          (rhs-pass (put buf (fx+ (fx+ (fx* 2 m) 2) i) e) sp w (fx+ i 1))))))
+  (def- rhs-pass ((buf !f64-vec) (lo f64) (di f64) (up f64) (w f64) (wk i64) (i i64) (m i64)
+                  (vprev f64) (vi f64)) -> !f64-vec
+    (if (fx>= i m) buf
+      (let* ((vnext (f64-vec-ref buf (fx+ i 1)))
+             (e (f64+ vi (f64* w (f64+ (f64+ (f64* lo vprev) (f64* di vi)) (f64* up vnext))))))
+        (rhs-pass (f64-vec-set buf (fx+ wk i) e) lo di up w wk (fx+ i 1) m vi vnext))))
 
-  ;; One projected Gauss-Seidel/SOR sweep in place; returns the buffer after recording the sweep's largest change
-  ;; in the last work slot.
-  (def- psor-sweep ((buf !f64-vec) (sp Spec) (st Step) (i i64) (err f64)) -> !f64-vec
-    (let ((m (spec-m sp)))
-      (if (fx>= i m) (put buf (fx+ (fx* 3 m) 2) err)
-        (let* ((v (at buf i))
-               (gs (f64/ (f64- (f64- (at buf (fx+ (fx+ (fx* 2 m) 2) i)) (f64* (step-sub st) (at buf (fx- i 1))))
-                               (f64* (step-sup st) (at buf (fx+ i 1))))
-                         (step-diag st)))
-               (vn (qm/max-f (at buf (fx+ (fx+ m 1) i)) (f64+ v (f64* (step-omega st) (f64- gs v)))))
-               (d (qm/abs-f (f64- vn v))))
-          (psor-sweep (put buf i vn) sp st (fx+ i 1) (if (or (f64> d err) (not (f64= d d))) d err))))))
+  ;; One projected Gauss-Seidel/SOR sweep in place with unpacked constants and register-carried neighbors; branching
+  ;; on early exercise (obi > cand) breaks the divsd carry chain across in-the-money nodes while remaining bit-exact.
+  (def- psor-sweep-loop ((buf !f64-vec) (sub f64) (sup f64) (diag f64) (omega f64)
+                         (ob i64) (wk i64) (i i64) (m i64) (vprev f64) (vi f64) (err f64)) -> !f64-vec
+    (if (fx>= i m)
+      (f64-vec-set buf (fx+ wk m) err)
+      (let* ((vnext (f64-vec-ref buf (fx+ i 1)))
+             (gs (f64/ (f64- (f64- (f64-vec-ref buf (fx+ wk i)) (f64* sub vprev)) (f64* sup vnext)) diag))
+             (cand (f64+ vi (f64* omega (f64- gs vi))))
+             (obi (f64-vec-ref buf (fx+ ob i))))
+        (if (f64> obi cand)
+          (let* ((dv (f64- obi vi))
+                 (d (if (f64< dv 0.0) (f64- 0.0 dv) dv))
+                 (err1 (if (or (f64> d err) (not (f64= d d))) d err)))
+            (psor-sweep-loop (f64-vec-set buf i obi) sub sup diag omega ob wk (fx+ i 1) m obi vnext err1))
+          (let* ((dv (f64- cand vi))
+                 (d (if (f64< dv 0.0) (f64- 0.0 dv) dv))
+                 (err1 (if (or (f64> d err) (not (f64= d d))) d err)))
+            (psor-sweep-loop (f64-vec-set buf i cand) sub sup diag omega ob wk (fx+ i 1) m cand vnext err1))))))
 
-  ;; Repeats PSOR sweeps until the largest change is at most the tolerance and stores the sweeps used in the last work
-  ;; slot, or -1 when a sweep produces NaN, the step needs more than 1,000 sweeps or the remaining budget runs out
-  ;; first (an ill-conditioned or non-monotone discretisation, reported as Err instead of spinning).
-  (def- psor-solve ((buf !f64-vec) (sp Spec) (st Step) (n i64) (budget i64)) -> !f64-vec
-    (let* ((m (spec-m sp))
-           ((b2 !f64-vec) (psor-sweep buf sp st 1 0.0))
-           (err (at b2 (fx+ (fx* 3 m) 2))))
+  ;; Repeats PSOR sweeps until the largest change is at most tol and stores the sweeps used in slot err-slot, or -1
+  ;; when a sweep produces NaN, exceeds 1,000 sweeps or exhausts budget.
+  (def- psor-solve ((buf !f64-vec) (sub f64) (sup f64) (diag f64) (omega f64) (tol f64)
+                    (ob i64) (wk i64) (err-slot i64) (m i64) (b0 f64) (n i64) (budget i64)) -> !f64-vec
+    (let* ((v1 (f64-vec-ref buf 1))
+           ((b2 !f64-vec) (psor-sweep-loop buf sub sup diag omega ob wk 1 m b0 v1 0.0))
+           (err (f64-vec-ref b2 err-slot)))
       (cond
-        ((not (f64= err err)) (put b2 (fx+ (fx* 3 m) 2) -1.0))
-        ((not (f64> err (spec-tol sp))) (put b2 (fx+ (fx* 3 m) 2) (f64 (fx+ n 1))))
-        ((or (fx>= (fx+ n 1) budget) (fx>= n 1000)) (put b2 (fx+ (fx* 3 m) 2) -1.0))
-        (t (psor-solve b2 sp st (fx+ n 1) budget)))))
+        ((not (f64= err err)) (f64-vec-set b2 err-slot -1.0))
+        ((not (f64> err tol)) (f64-vec-set b2 err-slot (f64 (fx+ n 1))))
+        ((or (fx>= (fx+ n 1) budget) (fx>= n 1000)) (f64-vec-set b2 err-slot -1.0))
+        (t (psor-solve b2 sub sup diag omega tol ob wk err-slot m b0 (fx+ n 1) budget)))))
 
   ;; One projected step ending at tau: fixed right-hand side, new boundary values, then PSOR.
   (def- psor-step ((buf !f64-vec) (sp Spec) (st Step) (s0 f64) (sm f64) (tau f64) (budget i64)) -> !f64-vec
     (let* ((m (spec-m sp))
-           ((b1 !f64-vec) (rhs-pass buf sp (step-w st) 1))
-           ((b2 !f64-vec) (put (put b1 0 (left-value sp s0 tau)) m (right-value sp sm tau))))
-      (psor-solve b2 sp st 0 budget)))
+           (ob (fx+ m 1))
+           (wk (fx+ (fx* 2 m) 2))
+           (err-slot (fx+ wk m))
+           (v0 (f64-vec-ref buf 0)) (v1 (f64-vec-ref buf 1))
+           ((b1 !f64-vec) (rhs-pass buf (spec-lo sp) (spec-di sp) (spec-up sp) (step-w st) wk 1 m v0 v1))
+           (b0 (left-value sp s0 tau))
+           ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 0 b0) m (right-value sp sm tau))))
+      (psor-solve b2 (step-sub st) (step-sup st) (step-diag st) (step-omega st) (spec-tol sp) ob wk err-slot m b0 0 budget)))
 
   ;; Marching state: steps done, sweeps used, the spot-node value before the latest full step.
   (struct March (n i64) (sweeps i64) (prev f64))
@@ -296,8 +344,9 @@
            (theta (if fit 1.0 0.5)))
       (if (not (f64< (f64* (f64* theta dt) (f64- 0.0 r)) 1.0))
         (res/Err "pde: time step too large for the negative rate (need more steps for diagonal dominance)")
-        (let* ((sv (fill-spots (f64-vec-make (fx+ m 1) 0.0) s i0 dx 0 m))
-               ((buf0 !f64-vec) (fill-payoff (f64-vec-make (fx+ (fx* 3 m) 3) 0.0) sv sp xmin (qm/exp (f64* 0.5 dx)) (qm/log k) 0))
+        (let* ((n1 (fx+ m 1))
+               (sv (fill-spots (f64-vec-make n1 0.0) s i0 dx 0 n1))
+               ((buf0 !f64-vec) (fill-payoff (f64-vec-make (fx+ (fx* 3 m) 3) 0.0) sv call k dx xmin (qm/exp (f64* 0.5 dx)) (qm/log k) n1 0 n1))
                ((buf1 !f64-vec) (if left-zero (put buf0 0 0.0) buf0))
                ((buf !f64-vec) (if right-zero (put buf1 m 0.0) buf1))
                (out (march buf sp (build-step sp theta dt) (build-step sp 1.0 (f64* 0.5 dt)) (at sv 0) (at sv m) dt 0 steps 0 0.0)))
