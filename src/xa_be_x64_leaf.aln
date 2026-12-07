@@ -1267,12 +1267,37 @@
            (t nil))))
       (t nil))))
 
-;; Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled or 64-bit.
+;; Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled, 64-bit or
+;; narrower than 16 bytes: i8 / i16 / i32 lanes arrive zero-extended, so both are sign-extended first and the compare
+;; is signed like NEON `smin`/`smax`, wasm `min_s`/`max_s` and alien-air-eval.
 (def xa-be-x64-simd-int-minmax (opstr ety st)
-  (let* ((s0 (if (equal ety "i32")
-               (->> st (xa-be-x64-emit (list 145 32 0 0)) (xa-be-x64-emit (list 145 32 11 11)))
+  (let* ((w (cond ((equal ety "i8") 8) ((equal ety "i16") 16) ((equal ety "i32") 32) (t 0)))
+         (s0 (if (fx> w 0)
+               (->> st (xa-be-x64-emit (list 145 w 0 0)) (xa-be-x64-emit (list 145 w 11 11)))
                st))
          (cc (if (equal opstr "v.min") "g" "l")))
     (->> s0
       (xa-be-x64-emit (list 22 0 11))
       (xa-be-x64-emit (list 76 cc 0 11)))))
+
+;; SSE opcode of one emulated f32 (`addss`, `mulss`, or packed `subps`/`minps`/`maxps`, exact on a `movss`-loaded lane
+;; whose upper lanes are zero) or f64 (`addsd`/`subsd`/`mulsd`/`minsd`/`maxsd`) lane of `v.add`/`v.sub`/`v.mul`/
+;; `v.min`/`v.max`, or nil.
+(def xa-be-x64-simd-flt-lane-opc (opstr ety)
+  (let ((k (cond ((equal opstr "v.add") 0) ((equal opstr "v.sub") 1) ((equal opstr "v.mul") 2)
+                 ((equal opstr "v.min") 3) ((equal opstr "v.max") 4) (t -1))))
+    (cond
+      ((fx< k 0) nil)
+      ((equal ety "f32") (nth k (list 118 198 119 200 202)))
+      ((equal ety "f64") (nth k (list 86 87 88 184 185)))
+      (t nil))))
+
+;; One emulated f32/f64 lane `a op b` (opcode `opc`, operand order kept so NaN payloads and min/max selection match the
+;; native packed op): loads lane a at [rbp + d-a] into `tx` and lane b at [rbp + d-b] into `t2`, stores the result to d-a.
+(def xa-be-x64-simd-flt-lane-binop (opc ety d-a d-b tx t2 st)
+  (let ((f32-p (equal ety "f32")))
+    (->> st
+      (xa-be-x64-emit (list (if f32-p 114 95) tx 5 d-a))
+      (xa-be-x64-emit (list (if f32-p 114 95) t2 5 d-b))
+      (xa-be-x64-emit (list opc tx t2))
+      (xa-be-x64-emit (list (if f32-p 115 96) 5 d-a tx)))))
