@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 244 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 245 fns, 0 structs | 4 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1708,10 +1708,37 @@ fn xa_be_x64_nzc_var_imm(args: Val, valtbl: Val) -> Val {
     }
 }
 
-/// True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)` or
-/// `~v` for k = -1, so it is nonzero wherever v != k is known.
+/// True when `v` is `(l.val.bits p)` of a proven fixnum `p` (low 3 bits zero, so `v != 0` iff `(v >> 3) != 0`).
 // local
-fn xa_be_x64_nzc_diff_p(ins: Val, v: Val, k: Val) -> Val {
+fn xa_be_x64_nzc_fix_bits_p(v: Val, defs: Val, valtbl: Val) -> Val {
+    let vd = defs.get(v);
+    let vargs = if ((!vd.is_none()) && (xa_air_inst_op(vd).to_string() == "l.val.bits")) {
+        xa_air_inst_args(vd)
+    } else {
+        None
+    };
+    let p = if (pairp(vargs) && al_eq(xa_air_v_op_tag(head(vargs)), sym("var"))) {
+        xa_air_v_op_arg1(head(vargs))
+    } else {
+        None
+    };
+    let vt = (if p.is_none() { None } else { valtbl.get(p) });
+    let fs = (if pairp(vt) { nth(2, vt) } else { None });
+    let pd = (if p.is_none() { None } else { defs.get(p) });
+    if (!p.is_none()) {
+        al_or(
+            xa_air_v_has_fact_p(fs, "fix"),
+            || ((!pd.is_none()) && (xa_air_inst_op(pd).to_string() == "l.fix.word"))
+        )
+    } else {
+        None
+    }
+}
+
+/// True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)`,
+/// `~v` for k = -1, or `(l.sar v 3)` when `v-fix-p` proves low 3 bits of `v` zero (`k = 0`).
+// local
+fn xa_be_x64_nzc_diff_p(ins: Val, v: Val, k: Val, v_fix_p: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
     let args = xa_air_inst_args(ins);
     let a = nth(0, args);
@@ -1744,6 +1771,16 @@ fn xa_be_x64_nzc_diff_p(ins: Val, v: Val, k: Val) -> Val {
         )
     } else if (op == "l.not") {
         (if al_truthy(&(a_v)) { (k == -1) } else { None })
+    } else if (op == "l.sar") {
+        if al_truthy(&(v_fix_p)) {
+            if al_truthy(&(a_v)) {
+                (al_eq(xa_air_v_op_tag(b), sym("imm-i")) && (xa_air_v_op_arg1(b) == 3))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -1752,7 +1789,7 @@ fn xa_be_x64_nzc_diff_p(ins: Val, v: Val, k: Val) -> Val {
 /// Scans the instructions of a single-entry block in which v != k holds, adding to res the destination of each i64
 /// `l.ctz` whose operand is v (k = 0) or an earlier value of the block that is zero only when v = k.
 // local
-fn xa_be_x64_nzc_scan(insts: Val, i: Val, n: Val, v: Val, k: Val, nzs: Val, res: Val) -> Val {
+fn xa_be_x64_nzc_scan(insts: Val, i: Val, n: Val, v: Val, k: Val, v_fix_p: Val, nzs: Val, res: Val) -> Val {
     if (i >= n) {
         res
     } else {
@@ -1762,16 +1799,16 @@ fn xa_be_x64_nzc_scan(insts: Val, i: Val, n: Val, v: Val, k: Val, nzs: Val, res:
         let args = xa_air_inst_args(ins);
         let a = (if pairp(args) { head(args) } else { None });
         if d.is_none() {
-            xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, nzs, res)
+            xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, v_fix_p, nzs, res)
         } else if ((xa_air_inst_op(ins).to_string() == "l.ctz") &&
             al_eq(xa_air_v_op_tag(a), sym("var")) &&
             (xa_air_v_dst_type(d).to_string() == "i64") &&
             nzs.contains_key(xa_air_v_op_arg1(a))) {
-            xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, nzs, map_put(res, xa_air_v_dst_name(d), true))
-        } else if al_truthy(&(xa_be_x64_nzc_diff_p(ins, v, k))) {
-            xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, map_put(nzs, xa_air_v_dst_name(d), true), res)
+            xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, v_fix_p, nzs, map_put(res, xa_air_v_dst_name(d), true))
+        } else if al_truthy(&(xa_be_x64_nzc_diff_p(ins, v, k, v_fix_p))) {
+            xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, v_fix_p, map_put(nzs, xa_air_v_dst_name(d), true), res)
         } else {
-            xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, nzs, res)
+            xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, v_fix_p, nzs, res)
         }
     }
 }
@@ -1809,20 +1846,20 @@ fn xa_be_x64_nzc_blk(blks: Val, i: Val, defs: Val, refs: Val, valtbl: Val, entry
         (!(refs.get(sn) == 1))) {
         res
     } else {
-        xa_be_x64_nzc_target(blks, 0, xa_air_v_nblks(blks), sn, head(vk), tail(vk), res)
+        xa_be_x64_nzc_target(blks, 0, xa_air_v_nblks(blks), sn, head(vk), tail(vk), (if (tail(vk) == 0) { xa_be_x64_nzc_fix_bits_p(head(vk), defs, valtbl) } else { None }), res)
     }
 }
 
 /// Finds block sn and scans it with v != k known (an initial nonzero set {v} when k = 0).
 // local
-fn xa_be_x64_nzc_target(blks: Val, j: Val, n: Val, sn: Val, v: Val, k: Val, res: Val) -> Val {
+fn xa_be_x64_nzc_target(blks: Val, j: Val, n: Val, sn: Val, v: Val, k: Val, v_fix_p: Val, res: Val) -> Val {
     if (j >= n) {
         res
     } else if (xa_air_blk_name(xa_air_v_blk_at(blks, j)) == sn) {
         let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, j));
-        xa_be_x64_nzc_scan(insts, 0, xa_air_v_ninsts(insts), v, k, (if (k == 0) { map_put(HashMap::new(), v, true) } else { HashMap::new() }), res)
+        xa_be_x64_nzc_scan(insts, 0, xa_air_v_ninsts(insts), v, k, v_fix_p, (if (k == 0) { map_put(HashMap::new(), v, true) } else { HashMap::new() }), res)
     } else {
-        xa_be_x64_nzc_target(blks, al_wrap((j + 1)), n, sn, v, k, res)
+        xa_be_x64_nzc_target(blks, al_wrap((j + 1)), n, sn, v, k, v_fix_p, res)
     }
 }
 

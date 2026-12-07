@@ -50,7 +50,10 @@ pub fn xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap {
             sym("strbuf-push-f64!"),
             sym("strbuf-push-f32!"),
             sym("f64->bits"),
-            sym("bits->f64")
+            sym("bits->f64"),
+            sym("i64-popcnt"),
+            sym("i64-ctz"),
+            sym("i64-clz")
         ]
     )
 }
@@ -104,6 +107,12 @@ pub fn xae_dispatch_word(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_f64_to_bits(arg_vals, genv)
     } else if __xar_case_k == sym("bits->f64") {
         xae_b_bits_to_f64(arg_vals, genv)
+    } else if __xar_case_k == sym("i64-popcnt") {
+        xae_b_i64_popcnt(arg_vals, genv)
+    } else if __xar_case_k == sym("i64-ctz") {
+        xae_b_i64_ctz(arg_vals, genv)
+    } else if __xar_case_k == sym("i64-clz") {
+        xae_b_i64_clz(arg_vals, genv)
     } else {
         xae_raise(concat("Unknown builtin: ", bname.to_string()))
     }
@@ -130,5 +139,8 @@ pub fn al_toplevel() {
     xae_def_b(xae_b_bytes_ascii_downcase, "bytes-ascii-downcase", bytes_ascii_downcase, str);
     xae_def_b(xae_b_f64_to_bits, "f64->bits", f64_to_bits, f64);
     xae_def_b(xae_b_bits_to_f64, "bits->f64", bits_to_f64, any);
+    xae_def_b(xae_b_i64_popcnt, "i64-popcnt", i64_popcnt, any);
+    xae_def_b(xae_b_i64_ctz, "i64-ctz", i64_ctz, any);
+    xae_def_b(xae_b_i64_clz, "i64-clz", i64_clz, any);
 }
 

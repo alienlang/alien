@@ -1362,6 +1362,10 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
             if ((nm == "rt_b_int") ||
                 (nm == "rt_b_i64_vecp") ||
                 (nm == "rt_b_i32_vecp") ||
+                (nm == "rt_b_i64_bit_raw") ||
+                (nm == "rt_b_i64_popcnt") ||
+                (nm == "rt_b_i64_ctz") ||
+                (nm == "rt_b_i64_clz") ||
                 (nm == "rt_b_i64_vec_from_list") ||
                 (nm == "rt_b_i64_vec_len") ||
                 (nm == "rt_b_i64_vec_sum") ||
@@ -1630,16 +1634,11 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
             }
         }
         118 => {
-            if ((nm == "rt_b_vec_ref") ||
-                (nm == "rt_b_vec_make") ||
-                (nm == "rt_b_vecx_append") ||
-                (nm == "rt_b_vecx_push") ||
-                (nm == "rt_b_vecx_take") ||
-                (nm == "rt_b_vecx_drop")) {
+            if ((nm == "rt_b_vec_ref") || (nm == "rt_b_vec_make")) {
                 2
-            } else if ((nm == "rt_b_vec_set") || (nm == "rt_b_vecx_sub")) {
+            } else if (nm == "rt_b_vec_set") {
                 3
-            } else if ((nm == "rt_b_vecp") || (nm == "rt_b_vec_len") || (nm == "rt_b_vecx_tail")) {
+            } else if ((nm == "rt_b_vecp") || (nm == "rt_b_vec_len")) {
                 1
             } else {
                 -1

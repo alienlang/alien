@@ -1103,11 +1103,11 @@ function xavInstRwMasks(ins) {
     }
     case 56n:
     case 69n:
+    case 189n:
     {
       return [xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 78n:
-    case 189n:
     case 139n:
     {
       return [(xavBitm(xavI1(ins)) | xavBitm(xavI2(ins))), xavBitm(xavI1(ins)), 0n, 0n];
@@ -1226,7 +1226,6 @@ function xavInstRwMasks(ins) {
     case 204n:
     case 205n:
     case 206n:
-    case 208n:
     {
       const d = xavI1(ins);
       const s = xavI2(ins);
@@ -1239,7 +1238,6 @@ function xavInstRwMasks(ins) {
     case 133n:
     case 152n:
     case 155n:
-    case 209n:
     {
       return [0n, 0n, xavBitm(xavI2(ins)), xavBitm(xavI1(ins))];
     }
@@ -2474,8 +2472,6 @@ function xavGprWriteSuperset(ins) {
     case 204n:
     case 205n:
     case 206n:
-    case 208n:
-    case 209n:
     {
       return 0n;
     }

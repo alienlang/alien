@@ -889,18 +889,19 @@ export function xaAirOptLvChk61Branch(targs: unknown, lp: unknown, iv: unknown, 
 }
 
 /**
- * Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (`lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5`):
- * returns `#(src rop acc-idx t t)` or nil.
+ * Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (either the 6-block returning-call
+ * form `lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5` or the 3-block direct-trap form): returns `#(src rop acc-idx t t)` or nil.
  */
 export function xaAirOptLvMatchRedChk61(lp: unknown, iv: unknown, fx: unknown): unknown {
   const blocks = al_vec_ref(fx, 0n);
   const blkidx = al_vec_ref(fx, 1n);
+  const nb = xaListLen(al_vec_ref(lp, 2n));
   const tbid = (blkidx.get(nth(1n, al_vec_ref(iv, 6n))) ?? null);
   const tblk = (numberp(tbid) ? al_vec_ref(blocks, tbid) : null);
   const tterm = ((tblk === null) ? null : xaAirBlkTerm(tblk));
   const targs = ((tterm === null) ? null : xaAirTermArgs(tterm));
   const br61 = (
-    ((xaListLen(al_vec_ref(lp, 2n)) === 6n) &&
+    (((nb === 6n) || (nb === 3n)) &&
       (!(tblk === null)) &&
       al_truthy(xaAirOptLvNoncoldPureP(al_vec_ref(lp, 2n), blocks)) &&
       al_equal(xaAirOptLvMemCounts(xaAirBlkInsts(tblk), 0n, al_len(xaAirBlkInsts(tblk)), 0n, 0n), cons(1n, 0n)) &&
@@ -922,6 +923,10 @@ export function xaAirOptLvMatchRedChk61(lp: unknown, iv: unknown, fx: unknown): 
       numberp(okb) &&
       numberp(slb) &&
       al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(al_vec_ref(blocks, slb)), "cold"))))) {
+      return null;
+    } else if (((nb === 3n) && (okb === lbid) && al_truthy(xaAirOptLvTrapBlkP(slb, blocks)))) {
+      return xaAirOptLvFindRedParam(xaAirBlkParams(al_vec_ref(blocks, al_vec_ref(lp, 0n))), 0n, lp, iv, fx, [src, shOp]);
+    } else if ((!(nb === 6n))) {
       return null;
     } else {
       const okt = xaAirBlkTerm(al_vec_ref(blocks, okb));
@@ -1244,16 +1249,9 @@ export function xaAirOptLvI64RedExit(veNm: unknown, lp: unknown, hvars: unknown,
   }
 }
 
-/**
- * Maps scalar elementwise op to SIMD op for element type `ety`, or nil. `f64` lanes also map `l.fdiv` / `l.fsqrt` to
- * `v.div` / `v.sqrt` (`divpd`/`sqrtpd`, `fdiv`/`fsqrt` .2d, `f64x2.div`/`.sqrt`), each lane exactly the scalar op.
- */
+/** Maps scalar elementwise op to SIMD op for element type `ety`, or nil. */
 export function xaAirOptLvMapVop(op: unknown, ety: unknown): unknown {
-  if ((al_equal(ety, "f64") && al_equal(op, "l.fdiv"))) {
-    return "v.div";
-  } else if ((al_equal(ety, "f64") && al_equal(op, "l.fsqrt"))) {
-    return "v.sqrt";
-  } else if ((al_equal(ety, "f64") || al_equal(ety, "f32"))) {
+  if ((al_equal(ety, "f64") || al_equal(ety, "f32"))) {
     if (al_equal(op, "l.fadd")) {
       return "v.add";
     } else if (al_equal(op, "l.fsub")) {
@@ -2792,7 +2790,7 @@ export function xaAirOptLvMatchIntMm(lp: unknown, iv: unknown, fx: unknown): unk
         return null;
       }
     }
-  } else if (((nb === 7n) &&
+  } else if ((((nb === 7n) || (nb === 4n)) &&
     (!(tblk === null)) &&
     al_truthy(xaAirOptLvNoncoldPureP(bids, blocks)) &&
     al_equal(xaAirOptLvMemCounts(xaAirBlkInsts(tblk), 0n, al_len(xaAirBlkInsts(tblk)), 0n, 0n), cons(1n, 0n)))) {
@@ -2802,10 +2800,11 @@ export function xaAirOptLvMatchIntMm(lp: unknown, iv: unknown, fx: unknown): unk
   }
 }
 
-/** Recognizes the 7-block user-level `i64-vec-ref` `min`/`max` reduction with 61-bit fixnum range check. */
+/** Recognizes the 7-block (or 4-block direct-trap) user-level `i64-vec-ref` `min`/`max` reduction with 61-bit fixnum check. */
 export function xaAirOptLvMatchI64MmChk61(tblk: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
   const blocks = al_vec_ref(fx, 0n);
   const blkidx = al_vec_ref(fx, 1n);
+  const nb = xaListLen(al_vec_ref(lp, 2n));
   const tterm = xaAirBlkTerm(tblk);
   const br61 = (
     ((!(tterm === null)) && al_equal(xaAirOptLicmOpstr(xaAirTermOp(tterm)), "br"))
@@ -2823,6 +2822,32 @@ export function xaAirOptLvMatchI64MmChk61(tblk: unknown, lp: unknown, iv: unknow
       numberp(okb) &&
       numberp(slb) &&
       al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(al_vec_ref(blocks, slb)), "cold"))))) {
+      return null;
+    } else if (((nb === 4n) && al_truthy(xaAirOptLvTrapBlkP(slb, blocks)))) {
+      const b = xaAirOptLvIntMmBr(al_vec_ref(blocks, okb), lp, iv, fx);
+      if (((b === null) ||
+        (!(al_truthy(nth(6n, b)))) ||
+        (!(al_equal(xaAirOptLoopDefOp(nth(3n, b), fx), "l.fix.word") &&
+          al_equal(xaAirOptLoopDefArgs(nth(3n, b), fx), [shOp]))))) {
+        return null;
+      } else {
+        const aCmp = (
+          al_truthy(xaAirOptLoopXP(nth(1n, b), nth(7n, b), true, fx))
+            ? nth(1n, b)
+            : (al_truthy(xaAirOptLoopXP(nth(2n, b), nth(7n, b), true, fx)) ? nth(2n, b) : null)
+        );
+        const dir = (
+          (aCmp === null)
+            ? null
+            : xaAirOptLvMmDir(nth(0n, b), nth(1n, b), nth(2n, b), shOp, aCmp, nth(4n, b))
+        );
+        if ((dir === null)) {
+          return null;
+        } else {
+          return ["i64", head(dir), src, nth(5n, b), true, true];
+        }
+      }
+    } else if ((!(nb === 7n))) {
       return null;
     } else {
       const okt = xaAirBlkTerm(al_vec_ref(blocks, okb));

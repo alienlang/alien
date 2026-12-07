@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -436,9 +436,8 @@ func xaAirRtBcloAddSpecs(specs any, m any) any {
 	}
 }
 
-// First half of the builtin-closure descriptor map (core, collections, strings, packed vectors, concurrency).
-// local
-func xaAirRtBcloTableA() any {
+// Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
+func xaAirRtBcloTable() any {
 	m0 := xaAirRtBcloAddSpecs(
 		[]any{
 			[]any{"cons", 2},
@@ -591,7 +590,7 @@ func xaAirRtBcloTableA() any {
 		},
 		map[any]any{},
 	)
-	return xaAirRtBcloAddSpecs(
+	m1 := xaAirRtBcloAddSpecs(
 		[]any{
 			[]any{"bytes_skip_ws", 2},
 			[]any{"bytes_scan_atom", 2},
@@ -697,13 +696,7 @@ func xaAirRtBcloTableA() any {
 		},
 		m0,
 	)
-}
-
-// Second half of the builtin-closure descriptor map (FFI, fd/uring, SIMD kernels, crypto, word and vecx builtins).
-// local
-func xaAirRtBcloTableB(m1 any) any {
-	__th_1 := m1
-	__th_2 := xaAirRtBcloAddSpecs(
+	m2 := xaAirRtBcloAddSpecs(
 		[]any{
 			[]any{"ffi_ptr_add", 2, "rt_ffi_ptr_add"},
 			[]any{"ffi_read_bytes", 2, "rt_ffi_read_bytes"},
@@ -717,7 +710,13 @@ func xaAirRtBcloTableB(m1 any) any {
 			[]any{"ffi_read_u32", 2, "rt_ffi_read_u32"},
 			[]any{"ffi_write_i32", 3, "rt_ffi_write_i32"},
 			[]any{"ffi_read_f64", 2, "rt_ffi_read_f64"},
+			[]any{"ffi_read_f32", 2, "rt_ffi_read_f32"},
 			[]any{"ffi_write_f64", 3, "rt_ffi_write_f64"},
+			[]any{"ffi_write_f32", 3, "rt_ffi_write_f32"},
+			[]any{"ffi_read_u32_be", 2, "rt_ffi_read_u32_be"},
+			[]any{"ffi_write_u32_be", 3, "rt_ffi_write_u32_be"},
+			[]any{"ffi_read_u64_be", 2, "rt_ffi_read_u64_be"},
+			[]any{"ffi_write_u64_be", 3, "rt_ffi_write_u64_be"},
 			[]any{"ffi_read_u8", 2, "rt_ffi_read_u8"},
 			[]any{"ffi_write_u8", 3, "rt_ffi_write_u8"},
 			[]any{"ffi_memcpy", 3, "rt_ffi_memcpy"},
@@ -757,9 +756,9 @@ func xaAirRtBcloTableB(m1 any) any {
 			[]any{"sys_fd_read_bytes", 2},
 			[]any{"sys_fd_write_bytes", 4},
 		},
-		__th_1,
+		m1,
 	)
-	__th_3 := xaAirRtBcloAddSpecs(
+	m3 := xaAirRtBcloAddSpecs(
 		[]any{
 			[]any{"fd_open", 3},
 			[]any{"fd_close", 1},
@@ -828,9 +827,9 @@ func xaAirRtBcloTableB(m1 any) any {
 			[]any{"uring_ring_pwrite_sync", 5},
 			[]any{"uring_ring_pread_u8", 4},
 		},
-		__th_2,
+		m2,
 	)
-	return xaAirRtBcloAddSpecs(
+	m4 := xaAirRtBcloAddSpecs(
 		[]any{
 			[]any{"bytes_u16_at", 2},
 			[]any{"bytes_u56_at", 2},
@@ -871,20 +870,13 @@ func xaAirRtBcloTableB(m1 any) any {
 			[]any{"strbuf_push_f32", 2},
 			[]any{"f64_to_bits", 1},
 			[]any{"bits_to_f64", 1},
-			[]any{"vecx_append", 2},
-			[]any{"vecx_push", 2},
-			[]any{"vecx_sub", 3},
-			[]any{"vecx_take", 2},
-			[]any{"vecx_drop", 2},
-			[]any{"vecx_tail", 1},
+			[]any{"i64_popcnt", 1},
+			[]any{"i64_ctz", 1},
+			[]any{"i64_clz", 1},
 		},
-		__th_3,
+		m3,
 	)
-}
-
-// Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
-func xaAirRtBcloTable() any {
-	return xaAirRtBcloTableB(xaAirRtBcloTableA())
+	return m4
 }
 
 // Proven result kind of the f32 gather-dot, f64 beam, beam-step and diversity-selection runtime builtins (copying
@@ -1741,6 +1733,36 @@ func xaAirRtShakeCoreRoots() any {
 	}
 }
 
+// Compact core roots for non-JIT `--lib` objects: retains GC, allocation, symbol interning and core trap
+// targets while letting `rt_b_error` (formatter/Ryu) and `rt_arena_*` (arena evacuation) be shaken out unless used.
+func xaAirRtCompactLibCoreRoots() any {
+	return []any{
+		"rt_alloc",
+		"rt_alloc_slow",
+		"rt_rem_slot",
+		"rt_gc_run",
+		"rt_gc_copy",
+		"rt_gc_scan_obj",
+		"rt_gc_scan_range",
+		"rt_gc_sweep_syms",
+		"rt_gc_grow_for",
+		"rt_intern_buf",
+		"rt_str_alloc",
+		"rt_sb_stack_err",
+		"rt_div_zero",
+		"rt_prim_oob",
+		"rt_fatal_str",
+		"rt_restore_heap_regs",
+		"rt_err_notfn",
+		"rt_err_arity",
+		"rt_err_type",
+		"rt_err_i64_val",
+		"rt_err_catch_depth",
+		"rt_arena_unwind_to",
+		"rt_alloc_clo",
+	}
+}
+
 // A stock static ELF without a JIT host cannot populate the JIT chain. Bind the same ABI names
 // to the small diagnostic and no-op alternatives without retaining their unreachable JIT bodies.
 func xaAirRtStandaloneJitAlts() any {
@@ -1748,6 +1770,164 @@ func xaAirRtStandaloneJitAlts() any {
 		alCons("rt_b_xa_jit_call", "rt_aot_jit_call"),
 		alCons("rt_w2s_jit_cli_exec", "rt_aot_jit_cli_exec"),
 		alCons("rt_w2s_unwind_try_jit", "rt_aot_jit_unwind"),
+	}
+}
+
+// Compact no-par alternatives for `--lib` objects that never spawn actors, nodes, futures or work-steal pool jobs.
+func xaAirRtCompactNoparAlts() any {
+	return []any{
+		alCons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+		alCons("rt_lib_stop_threads", "rt_lib_stop_threads_nopar"),
+	}
+}
+
+// Combined compact alternative list (JIT + no-par + no-closure-call arity stub) for stub emission in object backends.
+func xaAirRtCompactAllAlts() any {
+	return alCons(alCons("rt_err_arity_clo", "rt_err_arity"), xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtCompactNoparAlts()))
+}
+
+// True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`.
+// local
+func xaAirRtRefUsesCloP(nm any) any {
+	return alAnd(
+		stringp(nm),
+		func() any {
+			return alOr(
+				alEqual(nm, "rt_call_clo"),
+				func() any {
+					return alOr(
+						alEqual(nm, "rt_call_clo_vec"),
+						func() any {
+							return alOr(
+								alEqual(nm, "rt_b_apply"),
+								func() any {
+									return alOr(
+										alEqual(nm, "rt_b_funcall"),
+										func() any {
+											return alOr(
+												alEqual(nm, "rt_b_xa_try"),
+												func() any {
+													return alOr(
+														alEqual(nm, "rt_b_map_fold"),
+														func() any {
+															return alOr(alEqual(nm, "rt_b_pvec_fold"), func() any { return xaAirRtRefUsesParP(nm) })
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when any symbol in `refs` can invoke a closure indirectly.
+// local
+func xaAirRtRefsUseCloP(refs any) any {
+	if (refs == nil) {
+		return nil
+	} else if alTruthy(xaAirRtRefUsesCloP(alHead(refs))) {
+		return true
+	} else {
+		return xaAirRtRefsUseCloP(alTail(refs))
+	}
+}
+
+// True when a runtime symbol name can initialize or spawn actors, nodes, futures, work-steal pool workers, or ACR threads.
+// local
+func xaAirRtRefUsesParP(nm any) any {
+	return alAnd(
+		stringp(nm),
+		func() any {
+			return alOr(
+				stringEqAt(nm, 0, "rt_b_spawn"),
+				func() any {
+					return alOr(
+						stringEqAt(nm, 0, "rt_b_send"),
+						func() any {
+							return alOr(
+								stringEqAt(nm, 0, "rt_b_recv"),
+								func() any {
+									return alOr(
+										stringEqAt(nm, 0, "rt_b_self"),
+										func() any {
+											return alOr(
+												stringEqAt(nm, 0, "rt_b_monitor"),
+												func() any {
+													return alOr(
+														stringEqAt(nm, 0, "rt_b_node_"),
+														func() any {
+															return alOr(
+																stringEqAt(nm, 0, "rt_b_par_"),
+																func() any {
+																	return alOr(
+																		stringEqAt(nm, 0, "rt_b_pmap"),
+																		func() any {
+																			return alOr(
+																				stringEqAt(nm, 0, "rt_b_pfold"),
+																				func() any {
+																					return alOr(
+																						stringEqAt(nm, 0, "rt_b_future"),
+																						func() any {
+																							return alOr(
+																								stringEqAt(nm, 0, "rt_b_force"),
+																								func() any {
+																									return alOr(
+																										stringEqAt(nm, 0, "rt_b_make_pid"),
+																										func() any {
+																											return alOr(
+																												stringEqAt(nm, 0, "rt_acr_"),
+																												func() any {
+																													return alOr(
+																														stringEqAt(nm, 0, "rt_pal_thread_"),
+																														func() any {
+																															return (alEqual(nm, "rt_w2p_enter_multicore") || alEqual(nm, "rt_w2p_pool_init"))
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when any symbol in `refs` can spawn runtime concurrency threads (actors, nodes, futures, or pool).
+func xaAirRtRefsUseParP(refs any) any {
+	if (refs == nil) {
+		return nil
+	} else if alTruthy(xaAirRtRefUsesParP(alHead(refs))) {
+		return true
+	} else {
+		return xaAirRtRefsUseParP(alTail(refs))
 	}
 }
 
@@ -1766,8 +1946,9 @@ func xaAirRtStandaloneJitAliases(alts any, recs any, aliases any) any {
 	}
 }
 
-// Select reachable raw routines. A non-nil link mode also trims portable data; `compact` additionally
-// selects the no-JIT alternatives. Always preserve complete signatures and the original ABI labels.
+// Select reachable raw routines. A non-nil link mode also trims portable data; `compact` selects no-JIT
+// alternatives, and `compact-lib` additionally drops unused error/arena/concurrency roots for `--lib` objects.
+// Always preserve complete signatures and the original ABI labels.
 func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, linkMode any, index any) any {
 	forms := xaAirRtFullMergedFormsFor(target)
 	maps := xaAirRtRawBuildMapsAndLbls(
@@ -1779,27 +1960,36 @@ func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, linkMod
 		map[any]any{},
 	)
 	bodyM := nth(0, maps)
-	aliasM := nth(1, maps)
+	aliasM0 := nth(1, maps)
 	sigs := nth(2, maps)
 	errRoots := nth(3, maps)
 	lblMap := xaAirRtAddTrampLbls(nth(4, maps))
-	wl0 := xaRevPrepend(errRoots, xaRevPrepend(xaAirRtShakeCoreRoots(), xaRevPrepend(extraRoots, uRefs)))
-	bcloTbl := xaAirRtBcloTable()
-	visited := func() any {
-		if alTruthy(linkMode) {
-			return xaAirRtRawWorklistIndexed(
-				wl0,
-				map[any]any{},
-				func() any { if alEq(linkMode, alSym("compact")) { return alTail(xaAirRtStandaloneJitAliases(xaAirRtStandaloneJitAlts(), nil, aliasM)) }; return aliasM }(),
-				bodyM,
-				target,
-				bcloTbl,
-				index,
-			)
+	clP := alEq(linkMode, alSym("compact-lib"))
+	clCloP := alAnd(
+		clP,
+		func() any {
+			return alOr(xaAirRtRefsUseCloP(uRefs), func() any { return xaAirRtRefsUseCloP(extraRoots) })
+		},
+	)
+	coreRoots := func() any { if alTruthy(clP) { return func() any { if alTruthy(clCloP) { return alCons("rt_err_arity_clo", xaAirRtCompactLibCoreRoots()) }; return xaAirRtCompactLibCoreRoots() }() }; return xaAirRtShakeCoreRoots() }()
+	wl0 := func() any { if alTruthy(clP) { return xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)) }; return xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs))) }()
+	alts := func() any {
+		if alTruthy(clP) {
+			a0 := func() any { if (alTruthy(xaAirRtRefsUseParP(uRefs)) || alTruthy(xaAirRtRefsUseParP(extraRoots))) { return xaAirRtStandaloneJitAlts() }; return xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtCompactNoparAlts()) }()
+			if alTruthy(clCloP) {
+				return a0
+			} else {
+				return alCons(alCons("rt_err_arity_clo", "rt_err_arity"), a0)
+			}
+		} else if alEq(linkMode, alSym("compact")) {
+			return xaAirRtStandaloneJitAlts()
 		} else {
-			return xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl)
+			return nil
 		}
 	}()
+	aliasM := func() any { if (alts == nil) { return aliasM0 }; return alTail(xaAirRtStandaloneJitAliases(alts, nil, aliasM0)) }()
+	bcloTbl := xaAirRtBcloTable()
+	visited := func() any { if alTruthy(linkMode) { return xaAirRtRawWorklistIndexed(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl, index) }; return xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl) }()
 	keptForms0 := xaAirRtRawFilterForms(forms, visited, nil)
 	keptForms := func() any {
 		if alTruthy(xaAirRtStaticTargetP(target)) {
@@ -1822,12 +2012,17 @@ func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, linkMod
 	}
 }
 
-// Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
-func xaAirRtShakenModFromRefsOpts(target any, uRefs any, extraRoots any, fixEffP any) any {
-	raw := xaAirRtShakenRawFromRefs(target, uRefs, extraRoots)
+// Pre-shakes raw merged runtime routines before lowering with an explicit `link-mode`, returning (rt-mod . full-lbl-map).
+func xaAirRtShakenModFromRefsMode(target any, uRefs any, extraRoots any, fixEffP any, linkMode any) any {
+	raw := xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, linkMode, nil)
 	fns0 := xaAirRtLowerRoutines(nth(1, raw), target, nth(2, raw))
 	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffectsOpts(fns0, true) }; return fns0 }()
 	return alCons(xaAirMkMod("xa_rt_full", nth(0, raw), fns, []any{"privileged"}), nth(3, raw))
+}
+
+// Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
+func xaAirRtShakenModFromRefsOpts(target any, uRefs any, extraRoots any, fixEffP any) any {
+	return xaAirRtShakenModFromRefsMode(target, uRefs, extraRoots, fixEffP, nil)
 }
 
 // Split the target's complete runtime without lowering it, including its platform-specific stubs.
@@ -1909,10 +2104,15 @@ func xaAirRtBcloRefsFromFnLists(fnLists any, data any, cmod any, tbl any) any {
 	return reverse(alTail(r3))
 }
 
+// Pre-shakes and lowers the portable runtime from a user AIR module's references with explicit link mode.
+func xaAirRtShakenModAndLblMapMode(target any, userLmod any, extraRoots any, fixEffP any, linkMode any) any {
+	uRefs := func() any { if (userLmod == nil) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(userLmod), nil) }()
+	return xaAirRtShakenModFromRefsMode(target, uRefs, extraRoots, fixEffP, linkMode)
+}
+
 // Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
 func xaAirRtShakenModAndLblMapOpts(target any, userLmod any, extraRoots any, fixEffP any) any {
-	uRefs := func() any { if (userLmod == nil) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(userLmod), nil) }()
-	return xaAirRtShakenModFromRefsOpts(target, uRefs, extraRoots, fixEffP)
+	return xaAirRtShakenModAndLblMapMode(target, userLmod, extraRoots, fixEffP, nil)
 }
 
 // Pre-shakes and lowers the portable runtime (without effect fixup) together with its full label map.

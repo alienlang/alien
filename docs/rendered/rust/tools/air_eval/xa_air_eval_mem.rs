@@ -3025,6 +3025,15 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         "rt_b_bits_to_f64" => {
             cons(1, bits_to_f64)
         }
+        "rt_b_i64_popcnt" => {
+            cons(1, i64_popcnt)
+        }
+        "rt_b_i64_ctz" => {
+            cons(1, i64_ctz)
+        }
+        "rt_b_i64_clz" => {
+            cons(1, i64_clz)
+        }
         _ => {
             None
         }

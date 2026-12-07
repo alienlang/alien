@@ -4198,6 +4198,14 @@ fn xa_air_h2l_lower_rt_access(ins: Val, dsts: Val, orig_args: Val, args: Val, fa
             dst,
             st0
         )
+    } else if al_truthy(&(xa_air_h2l_word_bitop_p(cname, args, valtbl, dst))) {
+        xa_air_h2l_word_emit_bitop(
+            cname,
+            nth(1, args),
+            xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks),
+            dst,
+            st0
+        )
     } else if al_truthy(&(xa_air_h2l_word_b2f_p(cname, args, valtbl))) {
         xa_air_h2l_word_emit_b2f(
             nth(1, args),

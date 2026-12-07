@@ -1760,7 +1760,7 @@ xa_builtin_info_s(Name) ->
             end
     end.
 
-%% Builtin table partition (`v*`): boxed polymorphic vector primitives and family-polymorphic vector ops.
+%% Builtin table partition (`v*`): boxed polymorphic vector primitives.
 xa_builtin_info_v(Name) ->
     case (Name =:= "vec") of
         true -> [-1, "rt_b_vec", "rt_clo_vec"];
@@ -1772,25 +1772,7 @@ xa_builtin_info_v(Name) ->
                     true -> [1, "rt_b_vec_len", "rt_clo_vec_len"];
                     false -> case (Name =:= "vecp") of
                         true -> [1, "rt_b_vecp", "rt_clo_vecp"];
-                        false -> case (Name =:= "vec-append") of
-                            true -> [2, "rt_b_vecx_append", "rt_clo_vecx_append"];
-                            false -> case (Name =:= "vec-push") of
-                                true -> [2, "rt_b_vecx_push", "rt_clo_vecx_push"];
-                                false -> case (Name =:= "vec-sub") of
-                                    true -> [3, "rt_b_vecx_sub", "rt_clo_vecx_sub"];
-                                    false -> case (Name =:= "vec-take") of
-                                        true -> [2, "rt_b_vecx_take", "rt_clo_vecx_take"];
-                                        false -> case (Name =:= "vec-drop") of
-                                            true -> [2, "rt_b_vecx_drop", "rt_clo_vecx_drop"];
-                                            false -> case (Name =:= "vec-tail") of
-                                                true -> [1, "rt_b_vecx_tail", "rt_clo_vecx_tail"];
-                                                false -> xa_word_builtin_info(Name)
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
+                        false -> xa_word_builtin_info(Name)
                     end
                 end
             end
@@ -1873,7 +1855,16 @@ xa_builtin_info_i(Name) ->
                                                         true -> [4, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"];
                                                         false -> case (Name =:= "i64-vec-pqmul") of
                                                             true -> [4, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"];
-                                                            false -> xa_builtin_info_i32(Name)
+                                                            false -> case (Name =:= "i64-popcnt") of
+                                                                true -> [1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
+                                                                false -> case (Name =:= "i64-ctz") of
+                                                                    true -> [1, "rt_b_i64_ctz", "rt_clo_i64_ctz"];
+                                                                    false -> case (Name =:= "i64-clz") of
+                                                                        true -> [1, "rt_b_i64_clz", "rt_clo_i64_clz"];
+                                                                        false -> xa_builtin_info_i32(Name)
+                                                                    end
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -3559,7 +3550,6 @@ end ++ al_str(Got)))))));
 xa_norm_type_validate_rec(Expr, Intarg, Rem, Stbl, Isstypes, Tpset, AllowAlltp, Partial, Pending) ->
     Pr = xa_rec_parse(Expr),
     Rv = xa_rec_p_row(Pr),
-    _L = xa_vlin_check_record_fields(xa_rec_raw_field_types(Expr)),
     case ((not (Intarg =:= nil orelse Intarg =:= [])) andalso al_truthy(xa_rec_unique_p(Expr))) of
         true -> error("Type error: uniqueness annotation ! is only allowed at top level");
         false -> case ((not (Rv =:= nil orelse Rv =:= [])) andalso
@@ -3725,8 +3715,7 @@ xa_norm_type_in(Typ, Stbl, Isstypes, Tpset, AllowAlltp) ->
                     true -> Pr = xa_vecn_parse(Typ),
                     xa_vecn_desc(al_nth(0, Pr), xa_vecn_norm_len(Pr, Typ, Stbl, Isstypes, Tpset, AllowAlltp));
                     false -> case al_truthy(xa_rec_type_p(Typ)) of
-                        true -> _L = xa_vlin_check_record_fields(xa_rec_raw_field_types(Typ)),
-                        xa_rec_code(Typ, [Stbl, Isstypes, Tpset, AllowAlltp]);
+                        true -> xa_rec_code(Typ, [Stbl, Isstypes, Tpset, AllowAlltp]);
                         false -> case al_truthy(xa_type_is_unique_p(Typ)) of
                             true -> xa_type_unique_base(Typ);
                             false -> case is_list(Typ) of
@@ -4189,7 +4178,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
         false -> case (Argc =:= 1) of
             true -> case al_truthy(xa_str_in(
                 Hname,
-                ["fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc"]
+                ["fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "i64-popcnt", "i64-ctz", "i64-clz"]
             )) of
                 true -> 1;
                 false -> 0

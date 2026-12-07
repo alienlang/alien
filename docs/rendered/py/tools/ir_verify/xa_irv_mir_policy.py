@@ -1153,6 +1153,10 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
         if (al_equal(nm, "rt_b_int") or
             al_equal(nm, "rt_b_i64_vecp") or
             al_equal(nm, "rt_b_i32_vecp") or
+            al_equal(nm, "rt_b_i64_bit_raw") or
+            al_equal(nm, "rt_b_i64_popcnt") or
+            al_equal(nm, "rt_b_i64_ctz") or
+            al_equal(nm, "rt_b_i64_clz") or
             al_equal(nm, "rt_b_i64_vec_from_list") or
             al_equal(nm, "rt_b_i64_vec_len") or
             al_equal(nm, "rt_b_i64_vec_sum") or
@@ -1404,16 +1408,11 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
         else:
             return -1
     elif al_equal(__xar_case_k, 118):
-        if (al_equal(nm, "rt_b_vec_ref") or
-            al_equal(nm, "rt_b_vec_make") or
-            al_equal(nm, "rt_b_vecx_append") or
-            al_equal(nm, "rt_b_vecx_push") or
-            al_equal(nm, "rt_b_vecx_take") or
-            al_equal(nm, "rt_b_vecx_drop")):
+        if (al_equal(nm, "rt_b_vec_ref") or al_equal(nm, "rt_b_vec_make")):
             return 2
-        elif (al_equal(nm, "rt_b_vec_set") or al_equal(nm, "rt_b_vecx_sub")):
+        elif al_equal(nm, "rt_b_vec_set"):
             return 3
-        elif (al_equal(nm, "rt_b_vecp") or al_equal(nm, "rt_b_vec_len") or al_equal(nm, "rt_b_vecx_tail")):
+        elif (al_equal(nm, "rt_b_vecp") or al_equal(nm, "rt_b_vec_len")):
             return 1
         else:
             return -1

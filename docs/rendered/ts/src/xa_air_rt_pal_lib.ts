@@ -2596,6 +2596,15 @@ function xaAirRtPalLibStopThreads(): unknown {
         ],
         [sym("portable"), [sym("ret"), 0n]]
       ]
+    ],
+    [
+      sym("routine"),
+      "rt_lib_stop_threads_nopar",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [sym("ret"), 0n]
     ]
   ];
 }

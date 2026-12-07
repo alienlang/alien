@@ -4602,6 +4602,7 @@ function xaAirOptLIdxConstDisp(idxOp: unknown, scOp: unknown, dispOp: unknown, c
       (!numberp(k)) ||
       (!numberp(sc)) ||
       (!numberp(d)) ||
+      ((d > 0n) && (k < 0n)) ||
       (k < -2147483648n) ||
       (k > 2147483647n) ||
       (sc < 1n) ||

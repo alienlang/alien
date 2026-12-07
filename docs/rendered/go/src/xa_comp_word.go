@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 64 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -136,6 +136,12 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"}
 	} else if alEqual(name, "bits->f64") {
 		return []any{1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"}
+	} else if alEqual(name, "i64-popcnt") {
+		return []any{1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"}
+	} else if alEqual(name, "i64-ctz") {
+		return []any{1, "rt_b_i64_ctz", "rt_clo_i64_ctz"}
+	} else if alEqual(name, "i64-clz") {
+		return []any{1, "rt_b_i64_clz", "rt_clo_i64_clz"}
 	} else {
 		return nil
 	}
@@ -320,6 +326,24 @@ func xaWordRtF64P(rtn any) any {
 	return xaStrIn(rtn, "rt_b_bytes_f64_at", "rt_b_bytes_f32_at", "rt_b_bytes_f64be_at")
 }
 
+// Runtime labels of the 64-bit bit-manipulation builtins (`i64-popcnt`, `i64-ctz`, `i64-clz`).
+func xaWordRtBitopP(rtn any) any {
+	return xaStrIn(rtn, "rt_b_i64_popcnt", "rt_b_i64_ctz", "rt_b_i64_clz")
+}
+
+// AIR-L opcode for a 64-bit bit-manipulation runtime label, or nil.
+func xaWordBitopLop(rtn any) any {
+	if alEqual(rtn, "rt_b_i64_popcnt") {
+		return "l.popcnt"
+	} else if alEqual(rtn, "rt_b_i64_ctz") {
+		return "l.ctz"
+	} else if alEqual(rtn, "rt_b_i64_clz") {
+		return "l.clz"
+	} else {
+		return nil
+	}
+}
+
 // Runtime labels of the IEEE-754 bit casts: `rt_b_f64_to_bits` (an exact integer) and `rt_b_bits_to_f64` (an f64).
 func xaWordRtBitsP(rtn any) any {
 	return xaStrIn(rtn, "rt_b_f64_to_bits", "rt_b_bits_to_f64")
@@ -354,7 +378,8 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_keccak_xof4x",
 	)) {
 		return "string"
-	} else if alTruthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")) {
+	} else if (alTruthy(xaWordRtBitopP(rtn)) ||
+		alTruthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
 		return "fix"
 	} else if alTruthy(xaWordStrbufRtP(rtn)) {
 		return "strbuf"
@@ -415,19 +440,29 @@ func xaWordRtFixresP(rtn any) any {
 }
 
 // Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins, the
-// in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
+// 64-bit bitops, the in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
 func xaWordRtNogcP(rtn any) any {
 	return alOr(
 		xaWordRtFixP(rtn),
 		func() any {
-			return xaStrIn(
-				rtn,
-				"rt_w1d_strbuf_writable",
-				"rt_aead_hw_probe",
-				"rt_aead_aes128_ecb_hw",
-				"rt_aead_aes128_gcm_hw",
-				"rt_aead_aes256_gcm_hw",
-				"rt_aead_chacha20_avx2",
+			return alOr(
+				xaWordRtBitopP(rtn),
+				func() any {
+					return alOr(
+						alEqual(rtn, "rt_b_i64_bit_raw"),
+						func() any {
+							return xaStrIn(
+								rtn,
+								"rt_w1d_strbuf_writable",
+								"rt_aead_hw_probe",
+								"rt_aead_aes128_ecb_hw",
+								"rt_aead_aes128_gcm_hw",
+								"rt_aead_aes256_gcm_hw",
+								"rt_aead_chacha20_avx2",
+							)
+						},
+					)
+				},
 			)
 		},
 	)
@@ -465,31 +500,41 @@ func xaWordRtArity2P(rtn any) any {
 }
 
 // Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
-// casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
-// `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
+// casts, the 64-bit bitops, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery`
+// and `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
 func xaWordRtArity1P(rtn any) any {
 	return alOr(
 		xaWordRtBitsP(rtn),
 		func() any {
-			return xaStrIn(
-				rtn,
-				"rt_b_bytes_ascii_upcase",
-				"rt_b_bytes_ascii_downcase",
-				"rt_b_list_to_vec",
-				"rt_w1d_strbuf_writable",
-				"rt_w1d_vec_writable",
-				"rt_w1d_in_nursery",
-				"rt_aead_hw_probe",
-				"rt_aead_aes128_ecb_hw",
-				"rt_aead_aes128_gcm_hw",
-				"rt_aead_aes256_gcm_hw",
-				"rt_aead_chacha20_avx2",
-				"rt_b_bytes_keccak_f1600",
-				"rt_b_bytes_sha512",
-				"rt_b_bytes_sha384",
-				"rt_sha512_hw_probe",
-				"rt_b_bytes_keccak_f1600_4x",
-				"rt_pqc_hw_probe",
+			return alOr(
+				xaWordRtBitopP(rtn),
+				func() any {
+					return alOr(
+						alEqual(rtn, "rt_b_i64_bit_raw"),
+						func() any {
+							return xaStrIn(
+								rtn,
+								"rt_b_bytes_ascii_upcase",
+								"rt_b_bytes_ascii_downcase",
+								"rt_b_list_to_vec",
+								"rt_w1d_strbuf_writable",
+								"rt_w1d_vec_writable",
+								"rt_w1d_in_nursery",
+								"rt_aead_hw_probe",
+								"rt_aead_aes128_ecb_hw",
+								"rt_aead_aes128_gcm_hw",
+								"rt_aead_aes256_gcm_hw",
+								"rt_aead_chacha20_avx2",
+								"rt_b_bytes_keccak_f1600",
+								"rt_b_bytes_sha512",
+								"rt_b_bytes_sha384",
+								"rt_sha512_hw_probe",
+								"rt_b_bytes_keccak_f1600_4x",
+								"rt_pqc_hw_probe",
+							)
+						},
+					)
+				},
 			)
 		},
 	)
@@ -551,7 +596,11 @@ func xaWordAbiSelftest() any {
 		alTruthy(xaWordAbiArityOkP("rt_b_strbuf_push_f64", 2)) &&
 		alTruthy(xaWordAbiArityOkP("rt_fbip_strbuf_push_f32", 2)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_f64_to_bits", 1)) &&
-		alTruthy(xaWordAbiArityOkP("rt_b_bits_to_f64", 1))) {
+		alTruthy(xaWordAbiArityOkP("rt_b_bits_to_f64", 1)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_i64_popcnt", 1)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_i64_ctz", 1)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_i64_clz", 1)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_i64_bit_raw", 1))) {
 		return true
 	} else {
 		panic("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")
@@ -1753,5 +1802,92 @@ func xaAirH2lWordEmitB2f(xOp any, kf any, dst any, facts any, attrs any, st any)
 	fvr := xaAirH2lFreshVal(st5)
 	st6 := xaAirH2lOpenBlk(jblk, []any{[]any{alHead(fvr), "f64", nil}}, nil, alTail(fvr))
 	return alTail(xaAirH2lBoxF64To(alHead(fvr), dst, facts, attrs, st6))
+}
+
+// Selects the `rt_b_i64_{popcnt,ctz,clz}` sites lowered inline (one tagged argument and a destination).
+func xaAirH2lWordBitopP(cname any, args any, valtbl any, dst any) any {
+	return alAnd(
+		xaWordRtBitopP(cname),
+		func() any {
+			return ((xaListLen(args) == 2) &&
+				(!(dst == nil)) &&
+				alEqual(xaAirVOpType(nth(1, args), valtbl), "val"))
+		},
+	)
+}
+
+// Lowers `(i64-popcnt x)` / `(i64-ctz x)` / `(i64-clz x)` inline to native `l.popcnt`/`l.ctz`/`l.clz`.
+// Proven fixnums emit zero branches and zero calls; unproven values guard tag 0 and delegate BigInt/errors cold.
+func xaAirH2lWordEmitBitop(cname any, xOp any, kf any, dst any, st any) any {
+	lop := xaWordBitopLop(cname)
+	if alTruthy(kf) {
+		wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{xOp}, st)
+		ur := xaAirH2lEmitFresh(
+			"i64",
+			"l.sar",
+			[]any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 3}},
+			alTail(wr),
+		)
+		br := xaAirH2lEmitFresh("i64", lop, []any{[]any{alSym("var"), alHead(ur)}}, alTail(ur))
+		sr := xaAirH2lEmitFresh(
+			"i64",
+			"l.shl",
+			[]any{[]any{alSym("var"), alHead(br)}, []any{alSym("imm-i"), 3}},
+			alTail(br),
+		)
+		return xaAirH2lEmitDst(
+			dst,
+			"val",
+			"l.fix.word",
+			[]any{[]any{alSym("var"), alHead(sr)}},
+			[]any{[]any{"tag0", true}},
+			alTail(sr),
+		)
+	} else {
+		src := xaAirH2lStSrc(st)
+		brs := xaAirH2lFreshBlk(st)
+		sblk := alHead(brs)
+		brj := xaAirH2lFreshBlk(alTail(brs))
+		jblk := alHead(brj)
+		wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{xOp}, alTail(brj))
+		tg := xaAirH2lEmitFresh(
+			"i64",
+			"l.and",
+			[]any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 7}},
+			alTail(wr),
+		)
+		st1 := xaAirH2lWordGuard(
+			"l.eq",
+			[]any{[]any{alSym("var"), alHead(tg)}, []any{alSym("imm-i"), 0}},
+			sblk,
+			src,
+			alTail(tg),
+		)
+		ur := xaAirH2lEmitFresh(
+			"i64",
+			"l.sar",
+			[]any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 3}},
+			st1,
+		)
+		br := xaAirH2lEmitFresh("i64", lop, []any{[]any{alSym("var"), alHead(ur)}}, alTail(ur))
+		sr := xaAirH2lEmitFresh(
+			"i64",
+			"l.shl",
+			[]any{[]any{alSym("var"), alHead(br)}, []any{alSym("imm-i"), 3}},
+			alTail(br),
+		)
+		fwr := xaAirH2lEmitFreshAttrs(
+			"val",
+			"l.fix.word",
+			[]any{[]any{alSym("var"), alHead(sr)}},
+			[]any{[]any{"tag0", true}},
+			alTail(sr),
+		)
+		st2 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fwr)}, src), alTail(fwr))
+		st3 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st2)
+		cr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), cname}, xOp}, st3)
+		st4 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(cr)}, src), alTail(cr))
+		return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st4)
+	}
 }
 

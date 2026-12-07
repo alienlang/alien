@@ -2531,6 +2531,15 @@ def xa_air_rt_pal_lib_stop_threads():
                 ],
                 [sym("portable"), [sym("ret"), 0]]
             ]
+        ],
+        [
+            sym("routine"),
+            "rt_lib_stop_threads_nopar",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [sym("ret"), 0]
         ]
     ]
 

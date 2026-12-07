@@ -2833,10 +2833,16 @@ def xa_air_opt_l_sbpos_safe_op_p(op):
             return (
                 al_equal(op, "l.copy") or
                 (
-                    al_equal(op, "l.cvt.f64.f32") or
+                    al_equal(op, "l.clz") or
                     (
-                        al_equal(op, "l.cvt.f32.f64") or
-                        (al_equal(op, "l.cvt.f64.i64") or al_equal(op, "l.cvt.i64.f64"))
+                        al_equal(op, "l.ctz") or
+                        (
+                            al_equal(op, "l.cvt.f64.f32") or
+                            (
+                                al_equal(op, "l.cvt.f32.f64") or
+                                (al_equal(op, "l.cvt.f64.i64") or al_equal(op, "l.cvt.i64.f64"))
+                            )
+                        )
                     )
                 )
             )
@@ -2914,7 +2920,7 @@ def xa_air_opt_l_sbpos_safe_op_p(op):
         elif al_num_eq(c2, 111):
             return al_equal(op, "l.or")
         elif al_num_eq(c2, 112):
-            return al_equal(op, "l.ptr.to.i64")
+            return (al_equal(op, "l.ptr.to.i64") or al_equal(op, "l.popcnt"))
         elif al_num_eq(c2, 115):
             return (
                 al_equal(op, "l.sub") or

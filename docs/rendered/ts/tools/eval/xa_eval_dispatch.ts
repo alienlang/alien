@@ -209,15 +209,6 @@ function xaeDispatchPureTail(bname: unknown, argVals: unknown, genv: unknown): u
     {
       return xaeBFuturep(argVals, genv);
     }
-    case sym("vec-append"):
-    case sym("vec-push"):
-    case sym("vec-sub"):
-    case sym("vec-take"):
-    case sym("vec-drop"):
-    case sym("vec-tail"):
-    {
-      return xaeT21Dispatch(bname, argVals, genv);
-    }
     case sym("ffi-null-ptr"):
     {
       xaeArity0(argVals, "ffi-null-ptr");
@@ -1344,6 +1335,9 @@ function xaeDispatchBuiltinGo(bname: unknown, argVals: unknown, genv: unknown): 
     case sym("vec-make"):
     case sym("f64->bits"):
     case sym("bits->f64"):
+    case sym("i64-popcnt"):
+    case sym("i64-ctz"):
+    case sym("i64-clz"):
     case sym("sha256"):
     case sym("hmac-sha256"):
     {
@@ -1698,7 +1692,7 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("sys-fd-write-bytes")
   ]);
   return [
-    xaeT21RegBuiltins(xaeWordRegBuiltins(m2)),
+    xaeWordRegBuiltins(m2),
     0n,
     new Map(),
     new Map(),

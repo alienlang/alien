@@ -353,6 +353,7 @@
       u8-vec-make u8-vec-from-list u8-vec-sum
       bytes-byte bytes-u32 bytes-u64 bytes-concat bytes-patch-u32 bytes-u32-at bytes-u64-at bytes-i64-at
       bytes-xxh32 bytes-xxh64 bytes-xxh64-low f64-vec-make vec-make f64->bits bits->f64
+      i64-popcnt i64-ctz i64-clz
       sha256 hmac-sha256)
      (if (fx> (xae-genv-try-depth genv) 0)
        (xae-dispatch-leaf bname arg-vals genv)

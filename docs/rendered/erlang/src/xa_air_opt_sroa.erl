@@ -4744,27 +4744,34 @@ xa_air_opt_sroa_inl_rt_p(RtName, DataKinds) ->
     case xa_air_opt_h_inline_leaf_rt_p(RtName) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            ((not al_null(maps:get('rt-ok', DataKinds, nil))) andalso
-                ((RtName =:= "rt_val_to_raw_i64") orelse
-                    (RtName =:= "rt_i64_to_val") orelse
-                    (RtName =:= "rt_b_vec_ref") orelse
-                    (RtName =:= "rt_b_f64") orelse
-                    (RtName =:= "rt_b_f64_add") orelse
-                    (RtName =:= "rt_b_f64_sub") orelse
-                    (RtName =:= "rt_b_f64_mul") orelse
-                    (RtName =:= "rt_b_f64_div") orelse
-                    (RtName =:= "rt_b_f64_lt") orelse
-                    (RtName =:= "rt_b_f64_gt") orelse
-                    (RtName =:= "rt_b_f64_eq") orelse
-                    (RtName =:= "rt_b_f64_sqrt") orelse
-                    (RtName =:= "rt_b_f64_to_int") orelse
-                    (RtName =:= "rt_b_f64_to_bits") orelse
-                    (RtName =:= "rt_b_bits_to_f64") orelse
-                    (RtName =:= "rt_b_f64_vec_ref") orelse
-                    (RtName =:= "rt_b_f32_vec_ref") orelse
-                    (RtName =:= "rt_b_i64_vec_ref") orelse
-                    (RtName =:= "rt_b_i32_vec_ref") orelse
-                    (RtName =:= "rt_b_u8_vec_ref")))
+            case (not al_null(maps:get('rt-ok', DataKinds, nil))) of
+                true ->
+                    case xa_word_rt_bitop_p(RtName) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            ((RtName =:= "rt_val_to_raw_i64") orelse
+                                (RtName =:= "rt_i64_to_val") orelse
+                                (RtName =:= "rt_b_vec_ref") orelse
+                                (RtName =:= "rt_b_f64") orelse
+                                (RtName =:= "rt_b_f64_add") orelse
+                                (RtName =:= "rt_b_f64_sub") orelse
+                                (RtName =:= "rt_b_f64_mul") orelse
+                                (RtName =:= "rt_b_f64_div") orelse
+                                (RtName =:= "rt_b_f64_lt") orelse
+                                (RtName =:= "rt_b_f64_gt") orelse
+                                (RtName =:= "rt_b_f64_eq") orelse
+                                (RtName =:= "rt_b_f64_sqrt") orelse
+                                (RtName =:= "rt_b_f64_to_int") orelse
+                                (RtName =:= "rt_b_f64_to_bits") orelse
+                                (RtName =:= "rt_b_bits_to_f64") orelse
+                                (RtName =:= "rt_b_f64_vec_ref") orelse
+                                (RtName =:= "rt_b_f32_vec_ref") orelse
+                                (RtName =:= "rt_b_i64_vec_ref") orelse
+                                (RtName =:= "rt_b_i32_vec_ref") orelse
+                                (RtName =:= "rt_b_u8_vec_ref"))
+                    end;
+                false -> nil
+            end
     end.
 
 %% Per-function `-O2` entry with the module data kinds `dk` (or nil): SROA rounds, then f64 box forwarding, on

@@ -2349,7 +2349,7 @@ func xaAirOptLoopGconds(gs any, ep any, st any, fx any) any {
 // power-of-two c (low bits are exact even when the difference wraps), else `L' - 1` (tagged: & -8). `ok` conjoins
 // `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne` guard, every group test (xa-air-opt-loop-gcond)
 // free of signed overflow, and the writable plan's probes (`wf`). Returns nil when a term cannot be materialized.
-func xaAirOptLoopBceCond(cks any, wf any, lp any, iv any, fx any, dk any) any {
+func xaAirOptLoopBceCond(cks any, fcks any, wf any, lp any, iv any, fx any, dk any) any {
 	am := alVecRef(dk, 2)
 	pval := alVecRef(iv, 2)
 	c := alVecRef(iv, 5)
@@ -2461,22 +2461,22 @@ func xaAirOptLoopBceCond(cks any, wf any, lp any, iv any, fx any, dk any) any {
 				return alCons(alHead(xhi), alTail(ulo))
 			}
 		}()
+		ep := []any{alHead(b0), alHead(xhi), alHead(ulo), alHead(uhi)}
 		gs := xaAirOptLoopGroups(cks, lp, fx, am, alVecRef(alTail(uhi), 2), nil)
-		st := func() any {
+		st0 := func() any {
 			if (gs == nil) {
 				return nil
 			} else {
-				return xaAirOptLoopNobad(
-					xaAirOptLoopGconds(
-						alHead(gs),
-						[]any{alHead(b0), alHead(xhi), alHead(ulo), alHead(uhi)},
-						[]any{alVecRef(alTail(uhi), 0), alVecRef(alTail(uhi), 1), alTail(gs)},
-						fx,
-					),
+				return xaAirOptLoopGconds(
+					alHead(gs),
+					ep,
+					[]any{alVecRef(alTail(uhi), 0), alVecRef(alTail(uhi), 1), alTail(gs)},
 					fx,
 				)
 			}
 		}()
+		st1 := func() any { if (st0 == nil) { return nil }; return xaAirOptLoopFfiConds(fcks, lp, iv, fx, am, ep, st0, map[any]any{}) }()
+		st := func() any { if (st1 == nil) { return nil }; return xaAirOptLoopNobad(st1, fx) }()
 		wc := func() any {
 			if (st == nil) {
 				return nil
@@ -2800,12 +2800,13 @@ func xaAirOptLoopBce(fn any, fx any, lp any, iv any) any {
 	return xaAirOptLoopBceN(fn, fx, lp, iv, 1)
 }
 
-// Loop BCE versioning of one canonical loop with at least `mn` bounds checks: returns (new-fn . header-names) or nil.
-// When every inline setter of the loop qualifies (xa-air-opt-loop-wf-plan), the dispatch also proves their
-// containers writable and the clone drops their sandbox and ownership checks with the bounds checks.
+// Loop BCE/FFI versioning of one canonical loop with at least `mn` bounds or FFI guards: returns (new-fn . header-names)
+// or nil. When every inline setter of the loop qualifies (xa-air-opt-loop-wf-plan), the dispatch also proves their
+// containers writable and the clone drops their sandbox and ownership checks with the bounds and FFI checks.
 func xaAirOptLoopBceN(fn any, fx any, lp any, iv any, mn int64) any {
 	cks := xaAirOptLoopChecks(alVecRef(lp, 2), lp, iv, fx, nil)
-	if (xaListLen(cks) < mn) {
+	fcks := xaAirOptLoopFfiChecks(alVecRef(lp, 2), lp, iv, fx, nil)
+	if (alWrap((xaListLen(cks) + xaListLen(fcks))) < mn) {
 		return nil
 	} else {
 		rg := xaAirOptLoopRegion(lp, fx)
@@ -2813,13 +2814,13 @@ func xaAirOptLoopBceN(fn any, fx any, lp any, iv any, mn int64) any {
 		if alEq(lc, alSym("no")) {
 			return nil
 		} else {
-			wf := xaAirOptLoopWfPlan(fx, lp, iv, cks)
+			wf := xaAirOptLoopWfPlan(fx, lp, iv, cks, fcks)
 			dk := xaAirOptLoopDisp(lp, fx, alTail(lc))
-			cr := xaAirOptLoopBceCond(cks, wf, lp, iv, fx, dk)
+			cr := xaAirOptLoopBceCond(cks, fcks, wf, lp, iv, fx, dk)
 			if (cr == nil) {
 				return nil
 			} else {
-				return xaAirOptLoopBceApply(fn, fx, lp, iv, cks, alHead(lc), dk, cr, alTail(rg), wf)
+				return xaAirOptLoopBceApply(fn, fx, lp, iv, cks, fcks, alHead(lc), dk, cr, alTail(rg), wf)
 			}
 		}
 	}
@@ -2906,12 +2907,17 @@ func xaAirOptLoopAllInSetP(ids any, set any) any {
 // overflow branches and the planned setter sites (`wf`) of the clone, and routes the preheader through the dispatch:
 // its first block sends short trips to the original loop, its second block (marked `lv-wdisp` under a writable plan,
 // for the ACR revocation xa-air-opt-loop-unforce-fn) picks the clone when every term `cr` holds.
-func xaAirOptLoopBceApply(fn any, fx any, lp any, iv any, cks any, rm any, dk any, cr any, rids any, wf any) any {
+func xaAirOptLoopBceApply(fn any, fx any, lp any, iv any, cks any, fcks any, rm any, dk any, cr any, rids any, wf any) any {
 	blocks := alVecRef(fx, 0)
 	ms := alVecRef(cr, 3)
 	cl := xaAirOptLoopClone(xaAirOptLoopCurBlks(rids, rm, blocks, nil), fx, "_lf", alVecRef(ms, 1))
 	bmap := alVecRef(cl, 1)
-	cb1 := xaAirOptLoopForce(alVecRef(cl, 0), xaAirOptLoopCkBids(cks, nil), blocks, bmap, 1)
+	cb1 := xaAirOptLoopFfiForce(
+		fcks,
+		xaAirOptLoopForce(alVecRef(cl, 0), xaAirOptLoopCkBids(cks, nil), blocks, bmap, 1),
+		blocks,
+		bmap,
+	)
 	cb2 := xaAirOptLoopForce(cb1, alVecRef(iv, 9), blocks, bmap, 2)
 	hn := alVecRef(lp, 5)
 	fh := alGet(bmap, hn)
@@ -3322,7 +3328,7 @@ func xaAirOptLoopHdrop(sites any, blocks any, uses any, m any) any {
 // Writable-versioning plan (sites hps fmap hdrop) of a loop with bounds checks `cks`, or nil (see the section
 // header): the body's setter sites, their distinct container parameters, the forcing map and the check-block test
 // lengths (xa-air-opt-loop-hdrop).
-func xaAirOptLoopWfPlan(fx any, lp any, iv any, cks any) any {
+func xaAirOptLoopWfPlan(fx any, lp any, iv any, cks any, fcks any) any {
 	blocks := alVecRef(fx, 0)
 	nb := alLen(blocks)
 	blkidx := alVecRef(fx, 1)
@@ -3350,10 +3356,13 @@ func xaAirOptLoopWfPlan(fx any, lp any, iv any, cks any) any {
 	} else {
 		fm := xaAirOptLoopFmapSites(
 			sites,
-			xaAirOptLoopFmapArm(
-				xaAirOptLoopCkBids(cks, nil),
-				1,
-				xaAirOptLoopFmapArm(alVecRef(iv, 9), 2, map[any]any{}),
+			xaAirOptLoopFfiFmap(
+				fcks,
+				xaAirOptLoopFmapArm(
+					xaAirOptLoopCkBids(cks, nil),
+					1,
+					xaAirOptLoopFmapArm(alVecRef(iv, 9), 2, map[any]any{}),
+				),
 			),
 		)
 		rs := xaAirOptLoopReach([]any{alVecRef(lp, 0)}, fm, blocks, blkidx, alVecRef(lp, 1), map[any]any{})
