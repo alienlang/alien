@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1457,9 +1457,12 @@ func xctRtKind(name string) any {
 		alEqual(name, "rt_b_bytes_keccak_sponge") ||
 		alEqual(name, "rt_b_bytes_sha512") ||
 		alEqual(name, "rt_b_bytes_sha384") ||
+		alEqual(name, "rt_b_sha256") ||
 		alEqual(name, "rt_b_bytes_keccak_f1600_4x") ||
 		alEqual(name, "rt_b_bytes_keccak_xof4x")) {
 		return "keccak"
+	} else if alEqual(name, "rt_b_hmac_sha256") {
+		return "hmac"
 	} else if alEqual(name, "rt_b_strbuf_new") {
 		return "sbnew"
 	} else if alEqual(name, "rt_alloc") {
@@ -1563,6 +1566,8 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		return xctRtPqmul(c, name, args, site, where)
 	} else if alEqual(kind, "keccak") {
 		return xctRtKeccak(c, name, args, site, where)
+	} else if alEqual(kind, "hmac") {
+		return xctRtHmac(c, name, args, site, where)
 	} else if alEqual(kind, "strcopy") {
 		return xctRtStrcopy(c, name, args, site, where)
 	} else if alEqual(kind, "vmake") {
@@ -1798,7 +1803,7 @@ func xctRtPqmul(c XaiCfgMap, name string, args []any, site string, where string)
 
 // CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
 // and `bytes-keccak-xof4x`) and the SHA-2 builtins
-// (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
+// (`bytes-sha512`, `bytes-sha384`, `sha256`): the string pointer, its length, rate, domain byte and output length must be public
 // (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
 // independent control flow, so the message content taint joins into the content of the fresh result.
 func xctRtKeccak(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
@@ -1806,6 +1811,7 @@ func xctRtKeccak(c XaiCfgMap, name string, args []any, site string, where string
 	na := func() any {
 		if (alEqual(name, "rt_b_bytes_keccak_f1600") ||
 			alEqual(name, "rt_b_bytes_sha512") ||
+			alEqual(name, "rt_b_sha256") ||
 			alEqual(name, "rt_b_bytes_sha384") ||
 			alEqual(name, "rt_b_bytes_keccak_f1600_4x")) {
 			return 1
@@ -1841,9 +1847,32 @@ func xctRtKeccak(c XaiCfgMap, name string, args []any, site string, where string
 	), xctWithLn(xctPtrAv(site, "str"), xctHashLn(name, xctArg(args, 3)))
 }
 
-// Length set of a SHA-2 or sponge digest: 64 or 48 bytes, or the sponge's known positive output length (else nil).
+// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
+// key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
+// `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+func xctRtHmac(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
+	k := xctBaseIds(xctArg(args, 0))
+	m := xctBaseIds(xctArg(args, 1))
+	c1 := xctNeedPub(
+		xctNeedPub(c, xctArg(args, 0), alCat("key pointer passed to ", name), where),
+		xctArg(args, 1),
+		alCat("message pointer passed to ", name),
+		where,
+	)
+	ks, _ := xctRgReadMeta(c1, k)
+	ms, _ := xctRgReadMeta(c1, m)
+	kc, _ := xctRgReadLoop(c1, k, 16, nil, true)
+	mc, _ := xctRgReadLoop(c1, m, 16, nil, true)
+	c2 := func() any { if alTruthy(ks) { return xctViol(c1, alCat(where, ": secret key length passed to ", name)) }; return c1 }()
+	c3 := func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret message length passed to ", name)) }; return c2 }()
+	return xctRgPut(c3, site, nil, alOr(kc, func() any { return mc }), nil, "str"), xctWithLn(xctPtrAv(site, "str"), alPut(map[any]any{}, 32, true))
+}
+
+// Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
 func xctHashLn(name string, a3 any) any {
-	if alEqual(name, "rt_b_bytes_sha512") {
+	if alEqual(name, "rt_b_sha256") {
+		return alPut(map[any]any{}, 32, true)
+	} else if alEqual(name, "rt_b_bytes_sha512") {
 		return alPut(map[any]any{}, 64, true)
 	} else if alEqual(name, "rt_b_bytes_sha384") {
 		return alPut(map[any]any{}, 48, true)
