@@ -472,7 +472,45 @@
         (find-top-field-loop raw (+ p 1) n key)
         -1)))
 
-  ;; Extract a JSON string value starting after its opening quote, strictly validating escapes & ctrl chars.
+  ;; Value of the four hex digits at s[i..i+4), or -1 when one is missing or not a hex digit.
+  (def- json-hex4 ((s str) (i i64) (n i64) (k i64) (acc i64)) -> i64
+    (cond
+      ((= k 4) acc)
+      ((>= (+ i k) n) -1)
+      (t
+       (let* ((b (byte s (+ i k)))
+              (d (cond ((and (>= b 48) (<= b 57)) (- b 48))
+                       ((and (>= b 97) (<= b 102)) (- b 87))
+                       ((and (>= b 65) (<= b 70)) (- b 55))
+                       (t -1))))
+         (if (< d 0) -1 (json-hex4 s i n (+ k 1) (+ (* acc 16) d)))))))
+
+  ;; UTF-8 bytes of one Unicode scalar value (callers exclude surrogates and values past U+10FFFF).
+  (def- json-utf8 ((cp i64)) -> str
+    (let ((t6 (bytes-byte (+ 128 (fxand cp 63)))))
+      (cond
+        ((< cp 128) (bytes-byte cp))
+        ((< cp 2048) (cat (bytes-byte (+ 192 (fxshr cp 6))) t6))
+        ((< cp 65536) (cat (bytes-byte (+ 224 (fxshr cp 12))) (bytes-byte (+ 128 (fxand (fxshr cp 6) 63))) t6))
+        (t (cat (bytes-byte (+ 240 (fxshr cp 18))) (bytes-byte (+ 128 (fxand (fxshr cp 12) 63)))
+                (bytes-byte (+ 128 (fxand (fxshr cp 6) 63))) t6)))))
+
+  ;; Decodes the \uXXXX escape whose backslash is s[i], joining a surrogate pair; U+0000, malformed hex and lone
+  ;; surrogates fail closed, as in exp.mvc.sync. Continues the string scan after the escape.
+  (def- unescape-json-u ((s str) (i i64) (n i64) (acc (list str))) -> (res/Option str)
+    (let ((cp (json-hex4 s (+ i 2) n 0 0)))
+      (cond
+        ((or (< cp 1) (and (>= cp 56320) (<= cp 57343))) (res/None))
+        ((and (>= cp 55296) (<= cp 56319))
+         (let ((lo (if (and (< (+ i 7) n) (= (byte s (+ i 6)) 92) (= (byte s (+ i 7)) 117))
+                     (json-hex4 s (+ i 8) n 0 0) -1)))
+           (if (and (>= lo 56320) (<= lo 57343))
+             (unescape-json-str s (+ i 12) n (cons (json-utf8 (+ 65536 (+ (* (- cp 55296) 1024) (- lo 56320)))) acc))
+             (res/None))))
+        (t (unescape-json-str s (+ i 6) n (cons (json-utf8 cp) acc))))))
+
+  ;; Extract a JSON string value starting after its opening quote: raw control bytes fail, every RFC 8259 escape that
+  ;; json/quote-str emits (\b, \f, \uXXXX included) decodes, so decode-alienpic-delta inverts encode-alienpic-delta.
   (def- unescape-json-str ((s str) (i i64) (n i64) (acc (list str))) -> (res/Option str)
     (if (>= i n)
       (res/None)
@@ -491,6 +529,9 @@
                  ((= nx 110) (unescape-json-str s (+ i 2) n (cons "\n" acc)))
                  ((= nx 114) (unescape-json-str s (+ i 2) n (cons "\r" acc)))
                  ((= nx 116) (unescape-json-str s (+ i 2) n (cons "\t" acc)))
+                 ((= nx 98) (unescape-json-str s (+ i 2) n (cons (bytes-byte 8) acc)))
+                 ((= nx 102) (unescape-json-str s (+ i 2) n (cons (bytes-byte 12) acc)))
+                 ((= nx 117) (unescape-json-u s i n acc))
                  (t (res/None))))))
           (t (unescape-json-str s (+ i 1) n (cons (sub s i (+ i 1)) acc)))))))
 
