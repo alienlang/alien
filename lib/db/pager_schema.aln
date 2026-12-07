@@ -433,7 +433,7 @@
            (ok (and (fx>= fd 0) (fx= (fd-ftruncate fd 0) 0) (fx= (fd-pwrite fd text 0) (len text))
                     (fx= (fd-fdatasync fd) 0)))
            (_c (if (fx>= fd 0) (fd-close fd) 0))
-           (rn (and ok (eq (at (xa-try (lambda () (sys-rename tmp (cat dir "/schema.aps")))) 0) 'ok))))
+           (rn (and ok (let ((rr (xa-try (lambda () (sys-rename tmp (cat dir "/schema.aps")))))) (and (eq (at rr 0) 'ok) (not (null (at rr 1))))))))
       (and rn (fx>= (fd-fsync-dir dir) 0))))
 
   ;; Read schema.aps read-only (never creating it): (0 . text) when present and non-empty, (1 . "") when it does
