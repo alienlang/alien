@@ -16,8 +16,9 @@ struct irqline {
     u32 pin, vec;
     volatile int owner;       /* registered domain or -1 */
     volatile u64 pending;     /* interrupts not yet consumed by SYS_IRQ_WAIT */
+    volatile int masked;      /* mask state last requested outside kernel reads (restored after them) */
 };
-static struct irqline lines[2] = {{GSI_BLK, VEC_BLK, -1, 0}, {GSI_NET, VEC_NET, -1, 0}};
+static struct irqline lines[2] = {{GSI_BLK, VEC_BLK, -1, 0, 0}, {GSI_NET, VEC_NET, -1, 0, 1}};
 volatile u64 irq_count[2], irq_spurious;
 static volatile u32 dev_lock, io_lock;
 static volatile int blk_busy, rx_busy, tx_busy; /* 0 idle, BUSY_KERNEL, or owning domain + 1 */
@@ -27,7 +28,15 @@ static int blk_up, net_up;
 
 static void pin_mask(unsigned which, int masked) {
     spin_lock(&io_lock);
+    lines[which].masked = masked;
     ioapic_mask(IOAPIC, 4096, lines[which].pin, masked);
+    spin_unlock(&io_lock);
+}
+/* Kernel reads unmask GSI_BLK temporarily (kernel=1) and then reinstate the recorded owner state (kernel=0),
+ * so a Ring-3 owner that is masked awaiting SYS_IRQ_ACK stays masked across a concurrent ELF load. */
+static void pin_kernel(unsigned which, int kernel) {
+    spin_lock(&io_lock);
+    ioapic_mask(IOAPIC, 4096, lines[which].pin, kernel ? 0 : lines[which].masked);
     spin_unlock(&io_lock);
 }
 static int net_bringup(void) {
@@ -78,7 +87,7 @@ i64 blk_kernel_read(u64 sector, u64 bytes) {
     blk_busy = BUSY_KERNEL;
     blk_kdone = 0;
     blk_kcpu = cpu_id();
-    pin_mask(0, 0);
+    pin_kernel(0, 1);
     i64 rc = blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector, (i64)G_DMA_STAGE, (i64)bytes);
     if (rc == 0) vdev_notify(VBLK, VDEV_LEN, 0);
     spin_unlock(&dev_lock);
@@ -86,6 +95,7 @@ i64 blk_kernel_read(u64 sector, u64 bytes) {
     spin_lock(&dev_lock);
     i64 done = rc == 0 ? blk_done(BLKQ, VQ_LEN) : -2;
     blk_busy = 0;
+    pin_kernel(0, 0);
     spin_unlock(&dev_lock);
     return done == 1 ? 0 : AOS_EIO;
 }
