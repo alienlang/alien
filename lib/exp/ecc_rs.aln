@@ -39,9 +39,8 @@
   ;; The exponent period is repeated so a multiplication does not need a modulus.
   (struct Field (exp u8-vec) (log u8-vec))
 
-  ;; Unpack bytes explicitly before any fixnum operation, including those in table lookups.
-  (def- u ((v &u8-vec) (i i64)) -> i64
-    (let ((x (u8-vec-ref v i))) (if (fixnump x) (fx+ x 0) 0)))
+  ;; Unpack bytes explicitly before any fixnum operation, including those in table lookups (inline at every use).
+  (defmacro u (v i) `(let ((x# (u8-vec-ref ,v ,i))) (if (fixnump x#) (fx+ x# 0) 0)))
 
   ;; XOR a byte into a unique vector without using the vector after its ownership has moved.
   (def- xor-at ((i i64) (delta i64) (v !u8-vec)) -> !u8-vec
@@ -65,15 +64,17 @@
   ;; Look up a nonnegative power in the order-255 multiplicative group.
   (def- alpha ((f Field) (n i64)) -> i64 (u (field-exp f) (fxmod n 255)))
 
-  ;; Multiply polynomial-basis symbols by adding their discrete logarithms.
-  (def- mul ((f Field) (a i64) (b i64)) -> i64
-    (if (or (fx= a 0) (fx= b 0)) 0
-      (let ((log (field-log f))) (u (field-exp f) (fx+ (u log a) (u log b))))))
+  ;; Multiply polynomial-basis symbols by adding their discrete logarithms (inline at every use).
+  (defmacro mul (f a b)
+    `(let ((a# ,a) (b# ,b))
+       (if (or (fx= a# 0) (fx= b# 0)) 0
+         (let ((log# (field-log ,f))) (u (field-exp ,f) (fx+ (u log# a#) (u log# b#)))))))
 
-  ;; Divide symbols when the caller has established a nonzero denominator.
-  (def- div ((f Field) (a i64) (b i64)) -> i64
-    (if (fx= a 0) 0
-      (let ((log (field-log f))) (u (field-exp f) (fx+ 255 (fx- (u log a) (u log b)))))))
+  ;; Divide symbols when the caller has established a nonzero denominator (inline at every use).
+  (defmacro div (f a b)
+    `(let ((a# ,a) (b# ,b))
+       (if (fx= a# 0) 0
+         (let ((log# (field-log ,f))) (u (field-exp ,f) (fx+ 255 (fx- (u log# a#) (u log# b#))))))))
 
   ;; Euclid's algorithm checks that root spacing permutes all nonzero field elements.
   (def- gcd ((a i64) (b i64)) -> i64 (if (fx= b 0) a (gcd b (fxmod a b))))
@@ -96,17 +97,24 @@
     (if (fx= i p) v
       (generator f first step p (fx+ i 1) (linear f (alpha f (fx+ first (fx* i step))) 1 (fx+ i 1) v))))
 
-  ;; Add one scaled, shifted generator row to the dividend below its canceled lead byte.
-  (def- divide-row ((f Field) (g u8-vec) (lead i64) (i i64) (j i64) (v !u8-vec)) -> !u8-vec
+  ;; Add one scaled, shifted generator row to the dividend below its canceled lead byte. `ll` is the lead's
+  ;; logarithm and `glog` the coefficient logarithms (255 for a zero coefficient), so each term is one table read.
+  (def- divide-row ((ex &u8-vec) (glog &u8-vec) (ll i64) (i i64) (j i64) (v !u8-vec)) -> !u8-vec
     (if (fx< j 0) v
-      (let* ((next (fx+ i 1)) (x (fxxor (u v next) (mul f lead (u g j)))))
-        (divide-row f g lead next (fx- j 1) (u8-vec-set v next x)))))
+      (let* ((next (fx+ i 1)) (gl (u glog j)) (x (u v next))
+             (y (if (fx= gl 255) x (fxxor x (u ex (fx+ ll gl))))))
+        (divide-row ex glog ll next (fx- j 1) (u8-vec-set v next y)))))
 
   ;; Reduce the padded message in place and retain the untouched message as a systematic prefix.
-  (def- divide-message ((f Field) (g u8-vec) (p i64) (i i64) (msg str) (v !u8-vec)) -> str
+  (def- divide-message ((ex &u8-vec) (lg &u8-vec) (glog u8-vec) (p i64) (i i64) (msg str) (v !u8-vec)) -> str
     (if (fx= i (len msg)) (cat msg (bytes-from-tvec v i p))
       (let ((lead (u v i)))
-        (divide-message f g p (fx+ i 1) msg (if (fx= lead 0) v (divide-row f g lead i (fx- p 1) v))))))
+        (divide-message ex lg glog p (fx+ i 1) msg (if (fx= lead 0) v (divide-row ex glog (u lg lead) i (fx- p 1) v))))))
+
+  ;; Logarithms of polynomial coefficients, with 255 marking a zero coefficient.
+  (def- coeff-logs ((lg &u8-vec) (poly &u8-vec) (d i64) (v !u8-vec)) -> u8-vec
+    (if (fx= d (len poly)) v
+      (coeff-logs lg poly (fx+ d 1) (u8-vec-set v d (let ((c (u poly d))) (if (fx= c 0) 255 (u lg c)))))))
 
   ;; Encode k bytes with n-k parity bytes. Root i is x^(first+i*step).
   (def (ecc-rs-encode a) ((poly int) (n int) (k int) (first int) (step int) (msg str) (lim a)) -> (r/Result str str)
@@ -115,20 +123,61 @@
         ((r/Err e) (r/Err e))
         ((r/Ok f)
          (let* ((p (fx- (small n) (small k))) (g (generator f (small first) (small step) p 0 (u8-vec-set (u8-vec-make (fx+ p 1) 0) 0 1))))
-           (r/Ok (divide-message f g p 0 msg (u8-vec-copy-str (u8-vec-make (small n) 0) 0 msg))))))))
+           (r/Ok (divide-message (field-exp f) (field-log f) (coeff-logs (field-log f) g 0 (u8-vec-make (fx+ p 1) 0)) p 0 msg
+                   (u8-vec-copy-str (u8-vec-make (small n) 0) 0 msg))))))))
 
-  ;; Horner evaluation walks a high-coefficient-first word.
-  (def- word-at ((f Field) (s str) (x i64) (i i64) (acc i64)) -> i64
-    (if (fx= i (len s)) acc (word-at f s x (fx+ i 1) (fxxor (mul f acc x) (byte s i)))))
+  ;; One syndrome term: a byte with logarithm l (255 for a zero byte) times x^(c e), where res = c e mod 255.
+  (defmacro syn-term (ex l res acc) `(let ((l# ,l) (a# ,acc)) (if (fx= l# 255) a# (fxxor a# (u ,ex (fx+ l# ,res))))))
 
-  ;; Evaluate a word at all its generator roots, or stop once a verification root fails.
-  (def- roots-zero? ((f Field) (s str) (j i64) (step i64) (p i64)) -> bool
-    (or (fx= p 0) (and (fx= (word-at f s (alpha f j) 0 0) 0) (roots-zero? f s (fx+ j step) step (fx- p 1)))))
+  ;; The exponent residue after the power e drops by one: res - c mod 255.
+  (defmacro back-mod (res c) `(let ((w# (fx- ,res ,c))) (if (fx< w# 0) (fx+ w# 255) w#)))
 
-  ;; Collect the syndromes in ascending root order for the key equation.
-  (def- syndromes ((f Field) (s str) (j i64) (step i64) (i i64) (v !u8-vec)) -> !u8-vec
-    (if (fx= i (len v)) v
-      (syndromes f s (fx+ j step) step (fx+ i 1) (u8-vec-set v i (word-at f s (alpha f j) 0 0)))))
+  ;; Sum four syndromes over the logarithm form of a word: byte j has power e = n-1-j and contributes
+  ;; x^(l_j + c_k e) to root k, whose logarithm c_k is byte k of `logs` and whose residue t_k = c_k e mod 255 steps
+  ;; down with j. Every term is independent, so there is no Horner multiplication chain; the result packs the four
+  ;; syndromes one per byte.
+  (def- direct4 ((ex &u8-vec) (lw &u8-vec) (logs i64) (j i64) (t0 i64) (t1 i64) (t2 i64) (t3 i64) (a0 i64) (a1 i64)
+                 (a2 i64) (a3 i64)) -> i64
+    (if (fx= j (len lw)) (fxor a0 (fxor (fxshl a1 8) (fxor (fxshl a2 16) (fxshl a3 24))))
+      (let ((l (u lw j)))
+        (direct4 ex lw logs (fx+ j 1) (back-mod t0 (fxand logs 255)) (back-mod t1 (fxand (fxshr logs 8) 255))
+                 (back-mod t2 (fxand (fxshr logs 16) 255)) (back-mod t3 (fxshr logs 24))
+                 (syn-term ex l t0 a0) (syn-term ex l t1 a1) (syn-term ex l t2 a2) (syn-term ex l t3 a3)))))
+
+  ;; Logarithm form of a word, 255 marking a zero byte.
+  (def- word-logs ((lg &u8-vec) (s str) (i i64) (v !u8-vec)) -> u8-vec
+    (if (fx= i (len s)) v
+      (word-logs lg s (fx+ i 1) (u8-vec-set v i (let ((b (byte s i))) (if (fx= b 0) 255 (u lg b)))))))
+
+  ;; Root logarithms (first + r * step) mod 255 for r in [i, i + 4), packed one per byte.
+  (def- root-logs ((first i64) (step i64) (i i64) (r i64) (out i64)) -> i64
+    (if (fx= r 4) out
+      (root-logs first step i (fx+ r 1) (fxor out (fxshl (fxmod (fx+ first (fx* (fx+ i r) step)) 255) (fx* 8 r))))))
+
+  ;; Store the packed values of roots [i, i + 4) that lie inside the syndrome vector.
+  (def- unpack-syndromes ((acc i64) (i i64) (r i64) (v !u8-vec)) -> !u8-vec
+    (if (or (fx= r 4) (fx>= (fx+ i r) (len v))) v
+      (unpack-syndromes acc i (fx+ r 1) (u8-vec-set v (fx+ i r) (fxand (fxshr acc (fx* 8 r)) 255)))))
+
+  ;; Initial residue c (n-1) mod 255 of the root packed at byte k of `logs`, for the word's first (highest) power.
+  (defmacro top-residue (logs k e) `(fxmod (fx* (fxand (fxshr ,logs (fx* 8 ,k)) 255) ,e) 255))
+
+  ;; Collect the syndromes S_r = word(x^(first + r*step)) in ascending root order, four roots per pass over the
+  ;; logarithm form `lw` of the word.
+  (def- syndromes-of ((ex &u8-vec) (lw &u8-vec) (first i64) (step i64) (i i64) (v !u8-vec)) -> !u8-vec
+    (if (fx>= i (len v)) v
+      (let* ((logs (root-logs first step i 0 0)) (e (fx- (len lw) 1))
+             (acc (direct4 ex lw logs 0 (top-residue logs 0 e) (top-residue logs 1 e) (top-residue logs 2 e)
+                           (top-residue logs 3 e) 0 0 0 0)))
+        (syndromes-of ex lw first step (fx+ i 4) (unpack-syndromes acc i 0 v)))))
+
+  ;; Syndromes of a word: its logarithm form, then four roots per pass.
+  (def- syndromes ((ex &u8-vec) (lg &u8-vec) (s str) (first i64) (step i64) (v !u8-vec)) -> !u8-vec
+    (syndromes-of ex (word-logs lg s 0 (u8-vec-make (len s) 0)) first step 0 v))
+
+  ;; True when every syndrome is zero, that is, the word evaluates to zero at every generator root.
+  (def- zero-syndromes? ((v &u8-vec) (i i64)) -> bool
+    (or (fx= i (len v)) (and (fx= (u v i) 0) (zero-syndromes? v (fx+ i 1)))))
 
   ;; Mark erasures and reject repeated, wide, or out-of-range indices before indexing.
   (def- erasure-mask ((xs i64-vec) (i i64) (mark !u8-vec)) -> (r/Result u8-vec str)
@@ -197,36 +246,46 @@
   (def- derivative ((f Field) (v u8-vec) (x2 i64) (j i64) (acc i64)) -> i64
     (if (fx< j 1) acc (derivative f v x2 (fx- j 2) (fxxor (mul f acc x2) (u v j)))))
 
-  ;; Chien search and Forney correction: only roots belonging to this shortened word are legal.
-  (def- correct ((f Field) (loc u8-vec) (ev u8-vec) (first i64) (step i64) (j i64) (found i64) (v !u8-vec)) -> (r/Result str str)
-    (let ((degree (len ev)))
+  ;; Evaluate the locator at z = x^e from its coefficient logarithms (255 marks a zero coefficient): term d has the
+  ;; logarithm L_d + d e, accumulated incrementally modulo 255, so the search needs no Horner multiplication chain.
+  (def- chien-at ((ex &u8-vec) (logs &u8-vec) (e i64) (d i64) (w i64) (acc i64)) -> i64
+    (if (fx= d (len logs)) acc
+      (let* ((t0 (fx+ w e)) (wd (if (fx>= t0 255) (fx- t0 255) t0)) (l (u logs d)))
+        (chien-at ex logs e (fx+ d 1) wd (if (fx= l 255) acc (fxxor acc (u ex (fx+ l wd))))))))
+
+  ;; Chien search and Forney correction: only roots belonging to this shortened word are legal. Position j has power
+  ;; n-1-j and index = step * power mod 255, maintained incrementally; a root is tested at z = x^(255 - index).
+  (def- correct ((f Field) (loc u8-vec) (logs u8-vec) (ev u8-vec) (first i64) (step i64) (j i64) (index i64)
+                 (found i64) (v !u8-vec)) -> (r/Result str str)
+    (let ((degree (len ev)) (ex (field-exp f)))
       (cond
         ((fx= j (len v)) (if (fx= found degree) (r/Ok (bytes-from-tvec v 0 j)) (r/Err "ecc-rs: wrong root count")))
-        (t (let* ((power (fx- (fx- (len v) 1) j)) (index (fxmod (fx* step power) 255))
-                  (z (alpha f (fx- 255 index))))
-             (if (not (fx= (at-root f loc z degree 0) 0)) (correct f loc ev first step (fx+ j 1) found v)
-               (let ((slope (derivative f loc (mul f z z) (if (fx= (fxand degree 1) 1) degree (fx- degree 1)) 0)))
+        (t (let* ((power (fx- (fx- (len v) 1) j)) (e (if (fx= index 0) 0 (fx- 255 index)))
+                  (back (fx- index step)) (next (if (fx< back 0) (fx+ back 255) back)))
+             (if (not (fx= (chien-at ex logs e 1 0 (u loc 0)) 0)) (correct f loc logs ev first step (fx+ j 1) next found v)
+               (let* ((z (u ex e)) (slope (derivative f loc (mul f z z) (if (fx= (fxand degree 1) 1) degree (fx- degree 1)) 0)))
                  (if (fx= slope 0) (r/Err "ecc-rs: repeated root")
                    (let* ((w (at-root f ev z (fx- degree 1) 0))
                           (scale (div f (alpha f index) (alpha f (fx* first power))))
                           (delta (div f (mul f w scale) slope)))
-                     (correct f loc ev first step (fx+ j 1) (fx+ found 1) (xor-at j delta v)))))))))))
+                     (correct f loc logs ev first step (fx+ j 1) next (fx+ found 1) (xor-at j delta v)))))))))))
 
   ;; Solve the key equation within the declared radius, then verify the corrected word exactly.
   (def- decode-word ((f Field) (word str) (mark u8-vec) (first i64) (step i64) (k i64) (nu i64)) -> (r/Result str str)
-    (let ((p (fx- (len word) k)))
-      (if (roots-zero? f word first step p) (r/Ok (sub word 0 k))
-        (let* ((s (syndromes f word first step 0 (u8-vec-make p 0)))
-               (n (fx- (len word) 1))
+    (let* ((p (fx- (len word) k)) (ex (field-exp f)) (lg (field-log f))
+           (s (syndromes ex lg word first step (u8-vec-make p 0))))
+      (if (zero-syndromes? s 0) (r/Ok (sub word 0 k))
+        (let* ((n (fx- (len word) 1))
                (filtered (filter-all f mark step n p (u8-vec-copy-str (u8-vec-make p 0) 0 (bytes-from-tvec s 0 p))))
                (one (bytes-from-tvec (u8-vec-make 1 1) 0 1))
                (c (bm f filtered (fx- p nu) 0 one one 1 1)) (e (fx- (len c) 1)) (degree (fx+ e nu)))
           (if (or (fx= degree 0) (fx> (fx+ nu (fx* 2 e)) p)) (r/Err "ecc-rs: outside decoding radius")
             (let* ((loc (locator f mark step n e (u8-vec-copy-str (u8-vec-make (fx+ degree 1) 0) 0 c)))
-                   (ev (omega f s loc 0 (u8-vec-make degree 0))))
-              (match (correct f loc ev first step 0 0 (u8-vec-copy-str (u8-vec-make (len word) 0) 0 word))
+                   (ev (omega f s loc 0 (u8-vec-make degree 0))) (logs (coeff-logs lg loc 0 (u8-vec-make (len loc) 0))))
+              (match (correct f loc logs ev first step 0 (fxmod (fx* step n) 255) 0
+                       (u8-vec-copy-str (u8-vec-make (len word) 0) 0 word))
                 ((r/Err msg) (r/Err msg))
-                ((r/Ok fixed) (if (roots-zero? f fixed first step p) (r/Ok (sub fixed 0 k))
+                ((r/Ok fixed) (if (zero-syndromes? (syndromes ex lg fixed first step (u8-vec-make p 0)) 0) (r/Ok (sub fixed 0 k))
                                 (r/Err "ecc-rs: nonzero corrected syndrome"))))))))))
 
   ;; Return the systematic message for a bounded-distance candidate, not an authenticity certificate.
