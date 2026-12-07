@@ -806,9 +806,11 @@
   ;; Natural-Order Sparse-Envelope Real LU (n > 16 non-banded & exact fallback)
   ;; ============================================================================
   ;; Metadata meta (!i32-vec, len 4n+4): [0..n-1] rhi, [n..2n-1] chi, [2n..3n-1] cols,
-  ;; [3n..4n-1] nzrows, [4n] cnt, [4n+1] nz-cnt, [4n+2] best. Scales live in a[n*(n+1)..n*(n+1)+n).
+  ;; [3n..4n-1] nzrows, [4n] cnt, [4n+1] nz-cnt, [4n+2] best. Row r's scale lives in its own ground-column
+  ;; lane a[r*(n+1)], structurally zero below the ground identity row (whose scale is a[0] = 1), so the
+  ;; workspace is exactly n*(n+1) lanes and fits the vector cap for every layout-accepted size.
 
-  ;; Scans coefficient rows with 4x zero-skip to fill scales in a[sc-off..sc-off+n) and initial rhi/chi.
+  ;; Scans coefficient rows with 4x zero-skip to fill each row's ground-column scale lane and initial rhi/chi.
   (def- srow-scales-scan ((a !f64-vec) (meta !i32-vec) (n i64) (row i64) (j i64) (p i64) (rhi i64) (mx f64)) -> !f64-vec
     (cond
       ((fx>= row n) (sfactor-loop a meta n (fx+ n 1) 0))
@@ -825,9 +827,8 @@
                (srow-scales-scan a (i32-vec-set meta (fx+ n j) row) n row (fx+ j 1) (fx+ p 1) j
                  (if (f64> v0 mx) v0 mx))
                (f64-vec-set a 0 2.0))))))
-      (t (let ((sc-off (fx* n (fx+ n 1))))
-           (srow-scales-scan (f64-vec-set a (fx+ sc-off row) mx) (i32-vec-set meta row rhi)
-             n (fx+ row 1) 0 (fx+ p 1) -1 0.0)))))
+      (t (srow-scales-scan (f64-vec-set a (fx- p n) mx) (i32-vec-set meta row rhi)
+           n (fx+ row 1) 0 (fx+ p 1) -1 0.0))))
 
   ;; Scans column k across [i..end) stepping idx by +s to find pivot best and record nonzero rows > k.
   (def- spivot-scan-nz ((a &f64-vec) (meta !i32-vec) (n i64) (k i64) (idx i64) (i i64) (end i64)
@@ -929,8 +930,7 @@
   (def- sfactor-loop ((a !f64-vec) (meta !i32-vec) (n i64) (s i64) (k i64)) -> !f64-vec
     (if (fx>= k n)
       (sbacksolve a meta n s (fx- n 1))
-      (let* ((sc-off (fx* n s))
-             (chi-k (i32-vec-ref meta (fx+ n k)))
+      (let* ((chi-k (i32-vec-ref meta (fx+ n k)))
              (row-end (if (fx> chi-k k) chi-k k))
              (nz-off (fx* 3 n))
              (base4 (fxshl n 2))
@@ -941,7 +941,7 @@
         (cond
           ((fx= best -2) (f64-vec-set a 0 2.0))
           ((or (fx< best 0)
-               (fle-v (fabs-v (f64-vec-ref a (fx+ (fx* best s) k))) (f64* 1e-13 (f64-vec-ref a (fx+ sc-off best)))))
+               (fle-v (fabs-v (f64-vec-ref a (fx+ (fx* best s) k))) (f64* 1e-13 (f64-vec-ref a (fx* best s)))))
            (f64-vec-set a 0 1.0))
           (t
            (let* ((rk-hi (i32-vec-ref meta0 k))
@@ -952,9 +952,8 @@
                                    (let* (((aa !f64-vec) (swap-range a rk rb k (fx+ swap-hi 1)))
                                           (p (fx+ rk n)) (q (fx+ rb n)) (u (f64-vec-ref aa p)) (v (f64-vec-ref aa q))
                                           ((aa1 !f64-vec) (f64-vec-set (f64-vec-set aa p v) q u))
-                                          (pa (fx+ sc-off k)) (pb (fx+ sc-off best))
-                                          (su (f64-vec-ref aa1 pa)) (sv (f64-vec-ref aa1 pb)))
-                                     (f64-vec-set (f64-vec-set aa1 pa sv) pb su))))
+                                          (su (f64-vec-ref aa1 rk)) (sv (f64-vec-ref aa1 rb)))
+                                     (f64-vec-set (f64-vec-set aa1 rk sv) rb su))))
                   ((meta1 !i32-vec)
                    (if (fx= k best) meta0
                      (bump-chi-row-nz a1 (i32-vec-set (i32-vec-set meta0 k rb-hi) best rk-hi) n best (fx+ k 1) (fx+ rk-hi 1))))
@@ -1035,10 +1034,23 @@
           (merit-ws aux n (fx+ i 1) (if (f64> q worst) q worst))
           (f64/ 1.0 0.0)))))
 
+  ;; Keeps the unmoved start point once every damped step is rejected, if that point already meets the same
+  ;; residual certificate (and, when nonlinear, the Newton step-size test); otherwise backtracking failed.
+  (def- keep-start ((sys RealSystem) (aux !f64-vec) (g f64) (old f64)) -> (r/Result SpiceOp str)
+    (let* ((layout (realsystem-layout sys)) (n (lane (nl/spicelayout-size layout))) (x-off (fx* 3 n))
+           (vn (norm-slice aux x-off 0 n 0.0)) (tol (f64+ 1e-12 (f64* 1e-9 vn))))
+      (if (and (fge-v old 0.0) (fle-v old 1.0) (fin-v vn)
+               (or (not (nl/spicelayout-nonlinear layout)) (fle-v (norm-slice aux (fxshl n 1) 0 n 0.0) tol)))
+        (let* (((aux1 !f64-vec) (fill-residuals aux sys x-off -1 g))
+               (nodes (len (nl/spicecircuit-names (realsystem-c sys))))
+               (mk (norm-slice aux1 0 0 nodes 0.0)) (mr (norm-slice aux1 0 nodes n mk)))
+          (r/Ok (make-spiceop (clone-slice aux1 x-off n) mk mr)))
+        (r/Err "spice: Newton backtracking failed"))))
+
   ;; Backtracks in place on aux: rr=[0..2n), dx=[2n..3n), x=[3n..4n), v=[4n..5n), dcache=[5n..5n+2*nd) for nonlinear.
   (def- backtrack-ws ((sys RealSystem) (a !f64-vec) (aux !f64-vec) (g f64)
                       (iter i64) (old f64) (alpha f64) (tries i64)) -> (r/Result SpiceOp str)
-    (if (fx<= tries 0) (r/Err "spice: Newton backtracking failed")
+    (if (fx<= tries 0) (keep-start sys aux g old)
       (let* ((layout (realsystem-layout sys)) (n (lane (nl/spicelayout-size layout))) (nlp (nl/spicelayout-nonlinear layout))
              (dx-off (fxshl n 1)) (x-off (fx* 3 n)) (v-off (fxshl n 2)) (dc-off (if nlp (fx* 5 n) -1))
              ((aux1 !f64-vec) (advance-ws (f64-vec-set aux v-off 0.0) x-off dx-off v-off alpha 1 n))
@@ -1089,8 +1101,8 @@
                     (alpha (if nlp (limit-step-ws (nl/spicecircuit-devices (realsystem-c sys))
                                      (nl/spicelayout-branches layout) aux1 x-off dx-off 0 1.0) 1.0)))
                (backtrack-ws sys a1 aux1 g iter cached-old alpha (if nlp 24 1))))
-            ((and perm (fx>= bw 0) (f64= st 1.0) (fx<= (fx+ (fx* n (fx+ n 1)) n) 33554432))
-             (let* (((af !f64-vec) (fill-jacobian (f64-vec-make (fx+ (fx* n (fx+ n 1)) n) 0.0) sys aux x-off dc-off g nil))
+            ((and perm (fx>= bw 0) (f64= st 1.0) (fx<= (fx* n (fx+ n 1)) 33554432))
+             (let* (((af !f64-vec) (fill-jacobian (f64-vec-make (fx* n (fx+ n 1)) 0.0) sys aux x-off dc-off g nil))
                     ((af1 !f64-vec) (srow-scales-scan af (i32-vec-make (fx+ (fxshl n 2) 4) -1) n 0 0 0 -1 0.0))
                     (st2 (f64-vec-ref af1 0)))
                (if (not (f64= st2 0.0)) (r/Err (status-err st2))
@@ -1104,9 +1116,9 @@
   (def- run-newton ((sys RealSystem) (x f64-vec) (g f64) (iter i64)) -> (r/Result SpiceOp str)
     (let* ((l (realsystem-layout sys)) (n (lane (nl/spicelayout-size l))) (bw (realsystem-bw sys))
            (dc-sz (if (nl/spicelayout-nonlinear l) (fxshl (len (nl/spicecircuit-devices (realsystem-c sys))) 1) 0))
-           (alen (if (and (fx> n 16) (fx>= bw 0))
-                   (fx+ (fx* n (fx+ (fx* 3 bw) 2)) n)
-                   (fx+ (fx* n (fx+ n 1)) n)))
+           (alen (cond ((fx<= n 16) (fx+ (fx* n (fx+ n 1)) n))
+                   ((fx>= bw 0) (fx+ (fx* n (fx+ (fx* 3 bw) 2)) n))
+                   (t (fx* n (fx+ n 1)))))
            ((a !f64-vec) (f64-vec-make alen 0.0))
            ((aux !f64-vec) (copy-f64 x 0 (f64-vec-make (fx+ (fx* 5 n) dc-sz) 0.0) (fx* 3 n) 0 n)))
       (newton-ws sys a aux g iter -1.0 nil -1)))
@@ -1828,7 +1840,7 @@
   ;; Exact natural-order 2m x 2m real AC fallback when banded/complex LU hits singularity or residual drift.
   (def- ac-solve-real-2m-fb ((prep AcPrep) (cws !f64-vec) (sz i64) (omega f64)) -> !f64-vec
     (let* ((m (acprep-m prep)) (w (fxshl m 1)) (ws (fx+ w 1)) (st-off (fx+ (fxshl sz 1) (fx* 7 m)))
-           (alen (fx+ (fx* w ws) w)))
+           (alen (if (fx<= w 16) (fx+ (fx* w ws) w) (fx* w ws))))
       (if (fx> alen 33554432) (f64-vec-set cws st-off 1.0)
         (let* ((perm (acprep-perm prep))
                (invp (if perm (invert-perm perm (i32-vec-make m 0) 0 m) nil))
