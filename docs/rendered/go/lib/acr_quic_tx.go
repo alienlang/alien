@@ -151,6 +151,8 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // import acr_quic_cc as qcc
 
+// import acr_tls_crypto as tc
+
 // Per-connection UDP GSO/GRO runtime state and transmit telemetry.
 type QGso struct {
 	Ok bool
@@ -325,16 +327,16 @@ func kuInit(cipher int64, txSec string, rxSec string) QKeyUp {
 // True when this endpoint is permitted to initiate a Key Update (RFC 9001 Section 6.2): no local update
 // is still awaiting peer confirmation and at least one packet from the current phase was acknowledged.
 func kuCanInitiate(ku QKeyUp, largestAcked int64) bool {
-	return ((alLen(qkeyupTxSec(ku)) == 32) &&
+	return (alTruthy(qc.quicSecretLenOk(qkeyupTxSec(ku))) &&
 		(qkeyupTxPhase(ku) == qkeyupRxPhase(ku)) &&
 		(qkeyupFirstTxPn(ku) >= 0) &&
 		(largestAcked >= qkeyupFirstTxPn(ku)))
 }
 
-// Derive (key . iv) for a rotated 1-RTT application secret (the header protection key never changes).
+// Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
+// TLS_AES_256_GCM_SHA384 secret, else HKDF-SHA256); the header protection key never changes.
 func kuDeriveKeyIv(cipher int64, sec string) struct{ Head string; Tail string } {
-	n := qc.quicKeyLen(cipher)
-	return struct{ Head string; Tail string }{Head: tls.hkdfExpandLabel(sec, "quic key", "", n), Tail: tls.hkdfExpandLabel(sec, "quic iv", "", 12)}
+	return struct{ Head string; Tail string }{Head: qc.quicHkdfLabel(sec, "quic key", qc.quicKeyLen(cipher)), Tail: qc.quicHkdfLabel(sec, "quic iv", 12)}
 }
 
 // Advance local 1-RTT write keys to the next key phase, returning (updated-ku . (new-key . new-iv)).
@@ -401,7 +403,7 @@ func kuUnprotect1rtt(ku QKeyUp, cipher int64, pkt string, pnoff int64, end int64
 			} else {
 				return kuFail(ku)
 			}
-		} else if (!(alLen(qkeyupRxSec(ku)) == 32)) {
+		} else if (!alTruthy(qc.quicSecretLenOk(qkeyupRxSec(ku)))) {
 			return kuFail(ku)
 		} else {
 			ns := qc.quicNextAppSecret(qkeyupRxSec(ku))
@@ -477,7 +479,7 @@ func hsCliSh(hs w.Qhs, fl w.Qflow, body string, raw string) HsStepRes {
 			return hsErr(303, "degenerate key share", hs, fl)
 		} else {
 			tr := alCat(w.qhsTranscript(hs), raw)
-			sec := w.hsSecrets(shared, sha256(tr))
+			sec := w.hsSecrets(shared, tc.tlsTh(cipher, tr))
 			hs2 := w.qhsWithCipher(
 				w.qhsWithStep(
 					w.qhsWithSHs(
@@ -516,11 +518,12 @@ func hsCliEe(hs w.Qhs, fl w.Qflow, alpn string, dcid string, odcid string, body 
 	}
 }
 
-// Client: Certificate (X.509 DER Ed25519) -> extract public key and verify pin.
+// Client: Certificate (X.509 DER Ed25519 or ML-DSA-44/65/87) -> extract the leaf public key and verify the pin.
 // local
 func hsCliCert(hs w.Qhs, fl w.Qflow, pin string, body string, raw string) HsStepRes {
-	pub := qc.tlsParseCert(body)
-	if ((pub == nil) || (!(alLen(pub) == 32))) {
+	ck := qc.tlsParseCertKey(body)
+	pub := func() any { if (ck == nil) { return "" }; return alTail(ck) }()
+	if (alLen(pub) == 0) {
 		return hsErr(298, "bad certificate", hs, fl)
 	} else if ((alLen(pin) > 0) && (!(alEqual(pin, pub)))) {
 		return hsErr(298, "server key does not match pin", hs, fl)
@@ -535,15 +538,12 @@ func hsCliCert(hs w.Qhs, fl w.Qflow, pin string, body string, raw string) HsStep
 	}
 }
 
-// Client: CertificateVerify -> Ed25519 proof of possession over the transcript.
+// Client: CertificateVerify -> Ed25519 or ML-DSA proof of possession over the suite's transcript hash.
 // local
 func hsCliCv(hs w.Qhs, fl w.Qflow, body string, raw string) HsStepRes {
-	th := sha256(w.qhsTranscript(hs))
+	th := tc.tlsTh(w.qhsCipher(hs), w.qhsTranscript(hs))
 	cv := qc.tlsParseCv(body)
-	if ((cv == nil) ||
-		(!(alHead(cv) == 2055)) ||
-		(!(alLen(alTail(cv)) == 64)) ||
-		(!(alTruthy(tls.ed25519Verify(w.qhsPeerKey(hs), w.cvContent(th), alTail(cv)))))) {
+	if ((cv == nil) || (!(alTruthy(qc.quicCvVerify(w.qhsPeerKey(hs), alHead(cv), alTail(cv), th))))) {
 		return hsErr(307, "CertificateVerify failed", hs, fl)
 	} else {
 		return hsOk(w.qhsWithStep(w.qhsWithTranscript(hs, alCat(w.qhsTranscript(hs), raw)), 4), fl)
@@ -553,12 +553,12 @@ func hsCliCv(hs w.Qhs, fl w.Qflow, body string, raw string) HsStepRes {
 // Client: server Finished -> 1-RTT secrets, client Finished, discard Initial space.
 // local
 func hsCliFin(hs w.Qhs, fl w.Qflow, body string, raw string) HsStepRes {
-	expect := w.finishedMac(w.qhsSHs(hs), sha256(w.qhsTranscript(hs)))
+	expect := w.finishedMac(w.qhsSHs(hs), tc.tlsTh(w.qhsCipher(hs), w.qhsTranscript(hs)))
 	if (!(alTruthy(w.ctEq(body, expect)))) {
 		return hsErr(307, "server Finished mismatch", hs, fl)
 	} else {
 		tr := alCat(w.qhsTranscript(hs), raw)
-		th := sha256(tr)
+		th := tc.tlsTh(w.qhsCipher(hs), tr)
 		aps := w.apSecrets(w.qhsHsSecret(hs), th)
 		cfin := w.hsWrap(20, w.finishedMac(w.qhsCHs(hs), th))
 		hs2 := w.qhsWithStep(w.qhsWithTranscript(hs, tr), 5)
@@ -579,6 +579,8 @@ func hsSrvCh(hs w.Qhs, fl w.Qflow, alpn string, seed string, pub string, dcid st
 			return hsErr(8, "malformed transport parameters", hs, fl)
 		} else if (alLen(alTail(kx)) == 0) {
 			return hsErr(303, "degenerate key share", hs, fl)
+		} else if (!(alTruthy(qc.tlsChSigOffered(body, qc.quicServerScheme(seed, pub))))) {
+			return hsErr(296, "no common signature algorithm", hs, fl)
 		} else {
 			fl2 := w.peerTpFlow(tpm, fl, nil, dcid, odcid)
 			if (fl2 == nil) {
@@ -587,15 +589,20 @@ func hsSrvCh(hs w.Qhs, fl w.Qflow, alpn string, seed string, pub string, dcid st
 				cipher := qc.tlschparsedCipher(ch)
 				sh := qc.tlsBuildSh(w.qhsRandom(hs), qc.tlschparsedSessionId(ch), cipher, alHead(kx))
 				tr1 := alCat(raw, sh)
-				sec := w.hsSecrets(alTail(kx), sha256(tr1))
+				sec := w.hsSecrets(alTail(kx), tc.tlsTh(cipher, tr1))
 				ee := qc.tlsBuildEe(qc.tlschparsedAlpn(ch), localTp)
-				cert := qc.tlsBuildCert(qc.quicEd25519Cert(seed, pub))
+				cert := qc.tlsBuildCert(qc.quicServerCert(seed, pub))
 				tr2 := alCat(tr1, ee, cert)
-				cv := qc.tlsBuildCv(tls.ed25519Sign(seed, w.cvContent(sha256(tr2))))
+				cv := qc.quicServerCv(
+					seed,
+					pub,
+					tc.tlsTh(cipher, tr2),
+					tls.hkdfExpandLabel(w.qhsPriv(hs), "quic mldsa rnd", "", 32),
+				)
 				tr3 := alCat(tr2, cv)
-				sfin := w.hsWrap(20, w.finishedMac(nth(2, sec), sha256(tr3)))
+				sfin := w.hsWrap(20, w.finishedMac(nth(2, sec), tc.tlsTh(cipher, tr3)))
 				tr4 := alCat(tr3, sfin)
-				aps := w.apSecrets(nth(0, sec), sha256(tr4))
+				aps := w.apSecrets(nth(0, sec), tc.tlsTh(cipher, tr4))
 				hs2 := w.qhsWithCipher(
 					w.qhsWithStep(
 						w.qhsWithSHs(
@@ -628,7 +635,7 @@ func hsSrvCh(hs w.Qhs, fl w.Qflow, alpn string, seed string, pub string, dcid st
 // Server: client Finished -> verify MAC and mark handshake established.
 // local
 func hsSrvFin(hs w.Qhs, fl w.Qflow, body string) HsStepRes {
-	expect := w.finishedMac(w.qhsCHs(hs), sha256(w.qhsTranscript(hs)))
+	expect := w.finishedMac(w.qhsCHs(hs), tc.tlsTh(w.qhsCipher(hs), w.qhsTranscript(hs)))
 	if (!(alTruthy(w.ctEq(body, expect)))) {
 		return hsErr(307, "client Finished mismatch", hs, fl)
 	} else {
@@ -1073,7 +1080,8 @@ func protectSpacePkt(i int64, cipher int64, phase int64, dcid string, scid strin
 	} else if (i == 2) {
 		return qc.protectShortCipher(cipher, phase, dcid, pn, la, payload, key, iv, hp)
 	} else {
-		return qc.protectLongRaw(
+		return qc.protectLongCipher(
+			qc.quicSuiteForKey(cipher, key),
 			func() any { if (i == 0) { return 0 }; return 2 }(),
 			dcid,
 			scid,

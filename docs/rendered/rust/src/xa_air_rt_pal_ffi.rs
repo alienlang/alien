@@ -1895,7 +1895,19 @@ fn xa_air_rt_pal_ffi_secret_memory() -> Val {
             ],
             vec![
                 sym("let"),
-                vec![vec![sym("n"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("nv")]]],
+                vec![
+                    vec![sym("n"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("nv")]],
+                    vec![sym("lk"), sym("i64"), 0]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("<"), sym("n"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![sym("set!"), sym("n"), vec![sym("-"), 0, sym("n")]],
+                        vec![sym("set!"), sym("lk"), 1]
+                    ]
+                ],
                 vec![
                     sym("if"),
                     vec![sym("or"), vec![sym("<="), sym("n"), 0], vec![sym("u>"), sym("n"), 268435456]],
@@ -1918,6 +1930,17 @@ fn xa_air_rt_pal_ffi_secret_memory() -> Val {
                     ],
                     vec![sym("call"), "rt_pal_madvise", sym("m"), sym("sz"), 16],
                     vec![sym("call"), "rt_pal_madvise", sym("m"), sym("sz"), 18],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("lk"), 0],
+                        vec![
+                            sym("store"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), sym("m")],
+                            0,
+                            vec![sym("call"), "rt_pal_mlock", sym("m"), sym("sz")]
+                        ]
+                    ],
                     vec![sym("tailcall"), "rt_ffi_u64_to_val", sym("m")]
                 ]
             ]

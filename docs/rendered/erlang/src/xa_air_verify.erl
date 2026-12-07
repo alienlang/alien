@@ -1690,6 +1690,7 @@ xa_air_v_known_sys_p(Sname) ->
         (Sname =:= "mprotect") orelse
         (Sname =:= "munmap") orelse
         (Sname =:= "madvise") orelse
+        (Sname =:= "mlock") orelse
         (Sname =:= "brk") orelse
         (Sname =:= "rt_sigaction") orelse
         (Sname =:= "ioctl") orelse

@@ -32,6 +32,8 @@ pub mod acr_quic_tx {
 
     use acr_quic_cc as qcc;
 
+    use acr_tls_crypto as tc;
+
     /// Per-connection UDP GSO/GRO runtime state and transmit telemetry.
     pub struct QGso {
         pub ok: bool,
@@ -200,19 +202,23 @@ pub mod acr_quic_tx {
     /// True when this endpoint is permitted to initiate a Key Update (RFC 9001 Section 6.2): no local update
     /// is still awaiting peer confirmation and at least one packet from the current phase was acknowledged.
     pub fn ku_can_initiate(ku: QKeyUp, largest_acked: i64) -> bool {
-        (
-            (qkeyup_tx_sec(ku).len() == 32) &&
+        if al_truthy(&(qc::quic_secret_len_ok(qkeyup_tx_sec(ku)))) {
             (
                 (qkeyup_tx_phase(ku) == qkeyup_rx_phase(ku)) &&
                 ((qkeyup_first_tx_pn(ku) >= 0) && (largest_acked >= qkeyup_first_tx_pn(ku)))
             )
-        )
+        } else {
+            None
+        }
     }
 
-    /// Derive (key . iv) for a rotated 1-RTT application secret (the header protection key never changes).
+    /// Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
+    /// TLS_AES_256_GCM_SHA384 secret, else HKDF-SHA256); the header protection key never changes.
     pub fn ku_derive_key_iv(cipher: i64, sec: String) -> (String, String) {
-        let n = qc::quic_key_len(cipher);
-        cons(tls::hkdf_expand_label(sec, "quic key", "", n), tls::hkdf_expand_label(sec, "quic iv", "", 12))
+        cons(
+            qc::quic_hkdf_label(sec, "quic key", qc::quic_key_len(cipher)),
+            qc::quic_hkdf_label(sec, "quic iv", 12)
+        )
     }
 
     /// Advance local 1-RTT write keys to the next key phase, returning (updated-ku . (new-key . new-iv)).
@@ -288,7 +294,7 @@ pub mod acr_quic_tx {
                 } else {
                     ku_fail(ku)
                 }
-            } else if (!(qkeyup_rx_sec(ku).len() == 32)) {
+            } else if (!al_truthy(&(qc::quic_secret_len_ok(qkeyup_rx_sec(ku))))) {
                 ku_fail(ku)
             } else {
                 let ns = qc::quic_next_app_secret(qkeyup_rx_sec(ku));
@@ -364,7 +370,7 @@ pub mod acr_quic_tx {
                 hs_err(303, "degenerate key share", hs, fl)
             } else {
                 let tr = concat(w::qhs_transcript(hs), raw);
-                let sec = w::hs_secrets(shared, sha256(tr));
+                let sec = w::hs_secrets(shared, tc::tls_th(cipher, tr));
                 let hs2 = w::qhs_with_cipher(
                     w::qhs_with_step(
                         w::qhs_with_s_hs(
@@ -403,11 +409,12 @@ pub mod acr_quic_tx {
         }
     }
 
-    /// Client: Certificate (X.509 DER Ed25519) -> extract public key and verify pin.
+    /// Client: Certificate (X.509 DER Ed25519 or ML-DSA-44/65/87) -> extract the leaf public key and verify the pin.
     // local
     fn hs_cli_cert(hs: w::Qhs, fl: w::Qflow, pin: String, body: String, raw: String) -> HsStepRes {
-        let pub_ = qc::tls_parse_cert(body);
-        if (pub_.is_none() || (!(pub_.len() == 32))) {
+        let ck = qc::tls_parse_cert_key(body);
+        let pub_ = (if ck.is_none() { "" } else { tail(ck) });
+        if (pub_.len() == 0) {
             hs_err(298, "bad certificate", hs, fl)
         } else if ((pin.len() > 0) && (!(pin == pub_))) {
             hs_err(298, "server key does not match pin", hs, fl)
@@ -419,15 +426,13 @@ pub mod acr_quic_tx {
         }
     }
 
-    /// Client: CertificateVerify -> Ed25519 proof of possession over the transcript.
+    /// Client: CertificateVerify -> Ed25519 or ML-DSA proof of possession over the suite's transcript hash.
     // local
     fn hs_cli_cv(hs: w::Qhs, fl: w::Qflow, body: String, raw: String) -> HsStepRes {
-        let th = sha256(w::qhs_transcript(hs));
+        let th = tc::tls_th(w::qhs_cipher(hs), w::qhs_transcript(hs));
         let cv = qc::tls_parse_cv(body);
         if (cv.is_none() ||
-            (!(head(cv) == 2055)) ||
-            (!(tail(cv).len() == 64)) ||
-            (!(al_truthy(&(tls::ed25519_verify(w::qhs_peer_key(hs), w::cv_content(th), tail(cv))))))) {
+            (!(al_truthy(&(qc::quic_cv_verify(w::qhs_peer_key(hs), head(cv), tail(cv), th)))))) {
             hs_err(307, "CertificateVerify failed", hs, fl)
         } else {
             hs_ok(w::qhs_with_step(w::qhs_with_transcript(hs, concat(w::qhs_transcript(hs), raw)), 4), fl)
@@ -437,12 +442,12 @@ pub mod acr_quic_tx {
     /// Client: server Finished -> 1-RTT secrets, client Finished, discard Initial space.
     // local
     fn hs_cli_fin(hs: w::Qhs, fl: w::Qflow, body: String, raw: String) -> HsStepRes {
-        let expect = w::finished_mac(w::qhs_s_hs(hs), sha256(w::qhs_transcript(hs)));
+        let expect = w::finished_mac(w::qhs_s_hs(hs), tc::tls_th(w::qhs_cipher(hs), w::qhs_transcript(hs)));
         if (!(al_truthy(&(w::ct_eq(body, expect))))) {
             hs_err(307, "server Finished mismatch", hs, fl)
         } else {
             let tr = concat(w::qhs_transcript(hs), raw);
-            let th = sha256(tr);
+            let th = tc::tls_th(w::qhs_cipher(hs), tr);
             let aps = w::ap_secrets(w::qhs_hs_secret(hs), th);
             let cfin = w::hs_wrap(20, w::finished_mac(w::qhs_c_hs(hs), th));
             let hs2 = w::qhs_with_step(w::qhs_with_transcript(hs, tr), 5);
@@ -463,6 +468,8 @@ pub mod acr_quic_tx {
                 hs_err(8, "malformed transport parameters", hs, fl)
             } else if (tail(kx).len() == 0) {
                 hs_err(303, "degenerate key share", hs, fl)
+            } else if (!(al_truthy(&(qc::tls_ch_sig_offered(body, qc::quic_server_scheme(seed, pub_)))))) {
+                hs_err(296, "no common signature algorithm", hs, fl)
             } else {
                 let fl2 = w::peer_tp_flow(tpm, fl, None, dcid, odcid);
                 if fl2.is_none() {
@@ -471,15 +478,20 @@ pub mod acr_quic_tx {
                     let cipher = qc::tlschparsed_cipher(ch);
                     let sh = qc::tls_build_sh(w::qhs_random(hs), qc::tlschparsed_session_id(ch), cipher, head(kx));
                     let tr1 = concat(raw, sh);
-                    let sec = w::hs_secrets(tail(kx), sha256(tr1));
+                    let sec = w::hs_secrets(tail(kx), tc::tls_th(cipher, tr1));
                     let ee = qc::tls_build_ee(qc::tlschparsed_alpn(ch), local_tp);
-                    let cert = qc::tls_build_cert(qc::quic_ed25519_cert(seed, pub_));
+                    let cert = qc::tls_build_cert(qc::quic_server_cert(seed, pub_));
                     let tr2 = concat(tr1, ee, cert);
-                    let cv = qc::tls_build_cv(tls::ed25519_sign(seed, w::cv_content(sha256(tr2))));
+                    let cv = qc::quic_server_cv(
+                        seed,
+                        pub_,
+                        tc::tls_th(cipher, tr2),
+                        tls::hkdf_expand_label(w::qhs_priv(hs), "quic mldsa rnd", "", 32)
+                    );
                     let tr3 = concat(tr2, cv);
-                    let sfin = w::hs_wrap(20, w::finished_mac(nth(2, sec), sha256(tr3)));
+                    let sfin = w::hs_wrap(20, w::finished_mac(nth(2, sec), tc::tls_th(cipher, tr3)));
                     let tr4 = concat(tr3, sfin);
-                    let aps = w::ap_secrets(nth(0, sec), sha256(tr4));
+                    let aps = w::ap_secrets(nth(0, sec), tc::tls_th(cipher, tr4));
                     let hs2 = w::qhs_with_cipher(
                         w::qhs_with_step(
                             w::qhs_with_s_hs(
@@ -512,7 +524,7 @@ pub mod acr_quic_tx {
     /// Server: client Finished -> verify MAC and mark handshake established.
     // local
     fn hs_srv_fin(hs: w::Qhs, fl: w::Qflow, body: String) -> HsStepRes {
-        let expect = w::finished_mac(w::qhs_c_hs(hs), sha256(w::qhs_transcript(hs)));
+        let expect = w::finished_mac(w::qhs_c_hs(hs), tc::tls_th(w::qhs_cipher(hs), w::qhs_transcript(hs)));
         if (!(al_truthy(&(w::ct_eq(body, expect))))) {
             hs_err(307, "client Finished mismatch", hs, fl)
         } else {
@@ -974,7 +986,19 @@ pub mod acr_quic_tx {
         } else if (i == 2) {
             qc::protect_short_cipher(cipher, phase, dcid, pn, la, payload, key, iv, hp)
         } else {
-            qc::protect_long_raw((if (i == 0) { 0 } else { 2 }), dcid, scid, "", pn, la, payload, key, iv, hp)
+            qc::protect_long_cipher(
+                qc::quic_suite_for_key(cipher, key),
+                (if (i == 0) { 0 } else { 2 }),
+                dcid,
+                scid,
+                "",
+                pn,
+                la,
+                payload,
+                key,
+                iv,
+                hp
+            )
         }
     }
 
