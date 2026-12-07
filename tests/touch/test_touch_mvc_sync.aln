@@ -231,6 +231,28 @@
                        (= (clientstate-follows s-late) 1)
                        (= (mmvc/touchsynccursor-last-seq (clientstate-cur s-late)) 3)))
              (chk "session revoke delivered SyncRevoked"
-                  (mmvc/touchsynccursor-needs-resync (clientstate-cur s-web-rev))))
-      (progn (print "[PASS] test_touch_mvc_sync: MvcRepo + StreamBroker + 3-platform SSE sync OK") 42)
+                  (mmvc/touchsynccursor-needs-resync (clientstate-cur s-web-rev)))
+             ;; Adversarial SSE/JSON hardening tests (w5-mvc-sse-fuzz closure)
+             (chk "reject embedded NUL byte in SSE"
+                  (match (mmvc/parse-mvc-sse-frame (cat "event: mvc-op\ndata: {\"ch\":\"a\"" (bytes-byte 0) "}\n\n"))
+                    ((mmvc/SyncInvalid _) t) (_ nil)))
+             (chk "reject trailing garbage on integer seq"
+                  (match (mmvc/parse-mvc-sse-frame "event: mvc-op\ndata: {\"ch\":\"a\",\"seq\":12abc,\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"\"}\n\n")
+                    ((mmvc/SyncInvalid _) t) (_ nil)))
+             (chk "reject >15 digit overflowing seq"
+                  (match (mmvc/parse-mvc-sse-frame "event: mvc-op\ndata: {\"ch\":\"a\",\"seq\":99999999999999999999,\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"\"}\n\n")
+                    ((mmvc/SyncInvalid _) t) (_ nil)))
+             (chk "reject negative seq"
+                  (match (mmvc/parse-mvc-sse-frame "event: mvc-op\ndata: {\"ch\":\"a\",\"seq\":-1,\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"\"}\n\n")
+                    ((mmvc/SyncInvalid _) t) (_ nil)))
+             (chk "reject invalid JSON escape \\x"
+                  (match (mmvc/parse-mvc-sse-frame "event: mvc-op\ndata: {\"ch\":\"a\",\"seq\":1,\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"\\x41\"}\n\n")
+                    ((mmvc/SyncInvalid _) t) (_ nil)))
+             (chk "reject spoofed key inside nested string value"
+                  (match (mmvc/parse-mvc-sse-frame "event: mvc-op\ndata: {\"h\":\"{\\\"ch\\\":\\\"spoof\\\"}\",\"seq\":1,\"gen\":1,\"a\":\"u\",\"t\":\"x\"}\n\n")
+                    ((mmvc/SyncInvalid _) t) (_ nil)))
+             (chk "reject unterminated quote in delta"
+                  (match (mmvc/decode-alienpic-delta "{\"k\":\"like\",\"p\":1,\"u\":1,\"v\":1,\"b\":\"unterminated}")
+                    ((res/None) t) (_ nil))))
+      (progn (print "[PASS] test_touch_mvc_sync: MvcRepo + StreamBroker + 3-platform SSE sync + adversarial fuzz OK") 42)
       1)))

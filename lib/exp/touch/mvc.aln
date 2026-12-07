@@ -380,43 +380,137 @@
              (scan-sse-lines (cdr ls) ev-nm d1 saw-cmt)))
           (t (scan-sse-lines (cdr ls) ev-nm datas saw-cmt))))))
 
-  ;; Unescape a JSON string token value from a flat JSON object field ("key":"..." or "key":123).
-  (def- find-sub-from ((hay str) (needle str) (i i64)) -> i64
-    (let ((nh (len hay))
-          (nn (len needle)))
-      (cond
-        ((> (+ i nn) nh) -1)
-        ((equal (sub hay i (+ i nn)) needle) i)
-        (t (find-sub-from hay needle (+ i 1))))))
+  ;; True iff s contains an embedded NUL byte (0x00).
+  (def- has-nul-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((>= i n) nil)
+      ((= (byte s i) 0) t)
+      (t (has-nul-loop s (+ i 1) n))))
 
-  ;; Extract a JSON string value starting at opening quote index q, unescaping \", \\, \n, \r, \t.
+  ;; Skip a JSON string literal starting after its opening quote; returns index after closing quote or -1.
+  (def- skip-json-str ((s str) (i i64) (n i64)) -> i64
+    (if (>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((= b 34) (+ i 1))
+          ((< b 32) -1)
+          ((= b 92) (if (< (+ i 1) n) (skip-json-str s (+ i 2) n) -1))
+          (t (skip-json-str s (+ i 1) n))))))
+
+  ;; Skip ASCII JSON whitespace.
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (>= i n)
+      i
+      (let ((b (byte s i)))
+        (if (or (= b 32) (= b 9) (= b 10) (= b 13))
+          (skip-ws s (+ i 1) n)
+          i))))
+
+  ;; Skip a flat JSON value (string, number, bool, null, or balanced nested object/array).
+  (def- skip-json-val ((s str) (i i64) (n i64) (depth i64)) -> i64
+    (if (or (>= i n) (> depth 32))
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((= b 34) (skip-json-str s (+ i 1) n))
+          ((or (= b 123) (= b 91)) (skip-json-nested s (+ i 1) n (+ depth 1)))
+          (t (skip-json-atom s i n))))))
+
+  (def- skip-json-nested ((s str) (i i64) (n i64) (depth i64)) -> i64
+    (cond
+      ((or (>= i n) (> depth 32)) -1)
+      ((= depth 0) i)
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((= b 34)
+            (let ((nx (skip-json-str s (+ i 1) n)))
+              (if (< nx 0) -1 (skip-json-nested s nx n depth))))
+           ((or (= b 123) (= b 91)) (skip-json-nested s (+ i 1) n (+ depth 1)))
+           ((or (= b 125) (= b 93)) (skip-json-nested s (+ i 1) n (- depth 1)))
+           (t (skip-json-nested s (+ i 1) n depth)))))))
+
+  (def- skip-json-atom ((s str) (i i64) (n i64)) -> i64
+    (if (>= i n)
+      i
+      (let ((b (byte s i)))
+        (if (or (= b 44) (= b 125) (= b 93) (= b 32) (= b 9) (= b 10) (= b 13))
+          i
+          (skip-json-atom s (+ i 1) n)))))
+
+  ;; Locate the value start offset for a top-level key in a JSON object (immune to nested string spoofing).
+  (def- find-top-field-loop ((s str) (i i64) (n i64) (key str)) -> i64
+    (let ((p (skip-ws s i n)))
+      (cond
+        ((>= p n) -1)
+        ((= (byte s p) 125) -1)
+        ((not (= (byte s p) 34)) -1)
+        (t
+         (let ((k-end (skip-json-str s (+ p 1) n)))
+           (if (< k-end 0)
+             -1
+             (let* ((k-str (sub s (+ p 1) (- k-end 1)))
+                    (c-pos (skip-ws s k-end n)))
+               (if (or (>= c-pos n) (not (= (byte s c-pos) 58)))
+                 -1
+                 (let ((v-pos (skip-ws s (+ c-pos 1) n)))
+                   (if (equal k-str key)
+                     v-pos
+                     (let ((v-end (skip-json-val s v-pos n 0)))
+                       (if (< v-end 0)
+                         -1
+                         (let ((nx (skip-ws s v-end n)))
+                           (if (and (< nx n) (= (byte s nx) 44))
+                             (find-top-field-loop s (+ nx 1) n key)
+                             -1))))))))))))))
+
+  (def- find-top-field ((raw str) (key str)) -> i64
+    (let* ((n (len raw))
+           (p (skip-ws raw 0 n)))
+      (if (and (< p n) (= (byte raw p) 123))
+        (find-top-field-loop raw (+ p 1) n key)
+        -1)))
+
+  ;; Extract a JSON string value starting after its opening quote, strictly validating escapes & ctrl chars.
   (def- unescape-json-str ((s str) (i i64) (n i64) (acc (list str))) -> (res/Option str)
     (if (>= i n)
       (res/None)
       (let ((b (byte s i)))
         (cond
           ((= b 34) (res/Some (bytes-concat (reverse acc))))
-          ((and (= b 92) (< (+ i 1) n))
-           (let ((nx (byte s (+ i 1))))
-             (cond
-               ((= nx 34) (unescape-json-str s (+ i 2) n (cons "\"" acc)))
-               ((= nx 92) (unescape-json-str s (+ i 2) n (cons "\\" acc)))
-               ((= nx 110) (unescape-json-str s (+ i 2) n (cons "\n" acc)))
-               ((= nx 114) (unescape-json-str s (+ i 2) n (cons "\r" acc)))
-               ((= nx 116) (unescape-json-str s (+ i 2) n (cons "\t" acc)))
-               (t (unescape-json-str s (+ i 2) n (cons (sub s (+ i 1) (+ i 2)) acc))))))
+          ((< b 32) (res/None))
+          ((= b 92)
+           (if (>= (+ i 1) n)
+             (res/None)
+             (let ((nx (byte s (+ i 1))))
+               (cond
+                 ((= nx 34) (unescape-json-str s (+ i 2) n (cons "\"" acc)))
+                 ((= nx 92) (unescape-json-str s (+ i 2) n (cons "\\" acc)))
+                 ((= nx 47) (unescape-json-str s (+ i 2) n (cons "/" acc)))
+                 ((= nx 110) (unescape-json-str s (+ i 2) n (cons "\n" acc)))
+                 ((= nx 114) (unescape-json-str s (+ i 2) n (cons "\r" acc)))
+                 ((= nx 116) (unescape-json-str s (+ i 2) n (cons "\t" acc)))
+                 (t (res/None))))))
           (t (unescape-json-str s (+ i 1) n (cons (sub s i (+ i 1)) acc)))))))
 
-  ;; Read signed base-10 integer from JSON scalar starting at index i.
+  ;; Read bounded signed base-10 integer (<= 15 digits, strict JSON terminator, no leading-zero abuse).
+  (def- json-int-term? ((b i64)) -> bool
+    (or (= b 44) (= b 125) (= b 93) (= b 32) (= b 9) (= b 10) (= b 13)))
+
   (def- parse-json-i64-loop ((s str) (i i64) (n i64) (acc i64) (digits i64)) -> (res/Option i64)
-    (if (>= i n)
-      (if (> digits 0) (res/Some acc) (res/None))
-      (let ((b (byte s i)))
-        (cond
-          ((and (>= b 48) (<= b 57))
-           (parse-json-i64-loop s (+ i 1) n (+ (* acc 10) (- b 48)) (+ digits 1)))
-          ((> digits 0) (res/Some acc))
-          (t (res/None))))))
+    (cond
+      ((> digits 15) (res/None))
+      ((>= i n) (if (> digits 0) (res/Some acc) (res/None)))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((and (>= b 48) (<= b 57))
+            (if (and (= digits 1) (= acc 0))
+              (res/None)
+              (parse-json-i64-loop s (+ i 1) n (+ (* acc 10) (- b 48)) (+ digits 1))))
+           ((and (> digits 0) (json-int-term? b)) (res/Some acc))
+           (t (res/None)))))))
 
   (def- parse-json-i64-at ((s str) (i i64)) -> (res/Option i64)
     (let ((n (len s)))
@@ -426,59 +520,65 @@
           ((res/Some v) (res/Some (- 0 v))))
         (parse-json-i64-loop s i n 0 0))))
 
-  ;; Extract flat string field "k" from canonical JSON object emitted by exp.mvc.stream.
+  ;; Extract top-level string field "k" from canonical JSON object emitted by exp.mvc.stream.
   (def- jfield-str ((raw str) (key str)) -> (res/Option str)
-    (let* ((pat (cat "\"" key "\":\""))
-           (idx (find-sub-from raw pat 0)))
-      (if (< idx 0)
-        (res/None)
-        (unescape-json-str raw (+ idx (len pat)) (len raw) nil))))
+    (let ((vpos (find-top-field raw key)))
+      (if (and (>= vpos 0) (< vpos (len raw)) (= (byte raw vpos) 34))
+        (unescape-json-str raw (+ vpos 1) (len raw) nil)
+        (res/None))))
 
-  ;; Extract flat i64 field "k" from canonical JSON object emitted by exp.mvc.stream.
+  ;; Extract top-level i64 field "k" from canonical JSON object emitted by exp.mvc.stream.
   (def- jfield-i64 ((raw str) (key str)) -> (res/Option i64)
-    (let* ((pat (cat "\"" key "\":"))
-           (idx (find-sub-from raw pat 0)))
-      (if (< idx 0)
-        (res/None)
-        (parse-json-i64-at raw (+ idx (len pat))))))
+    (let ((vpos (find-top-field raw key)))
+      (if (< vpos 0) (res/None) (parse-json-i64-at raw vpos))))
 
   ;; Parse one SSE frame produced by exp.mvc.stream (mvc-op, mvc-resync, mvc-revoked, keepalive).
+  ;; Hardened against oversized frames (> 65536 B), embedded NULs, invalid escapes, and negative seq/gen.
   (def parse-mvc-sse-frame ((raw str)) -> TouchSyncEvent
-    (let* ((ls (split-lines raw 0 (len raw) 0 nil))
-           (sc (scan-sse-lines ls "" nil nil))
-           (ev (ssescan-ev sc))
-           (data (ssescan-data sc))
-           (cmt (ssescan-cmt sc)))
-      (cond
-        ((and (equal ev "") (equal data "") cmt) (SyncKeepalive))
-        ((equal ev "mvc-revoked") (SyncRevoked))
-        ((equal ev "mvc-resync")
-         (match (jfield-str data "ch")
-           ((res/None) (SyncInvalid "missing ch"))
-           ((res/Some ch)
-            (match (jfield-i64 data "min_seq")
-              ((res/None) (SyncInvalid "missing min_seq"))
-              ((res/Some ms) (SyncResync ch ms))))))
-        ((equal ev "mvc-op")
-         (match (jfield-str data "ch")
-           ((res/None) (SyncInvalid "missing ch"))
-           ((res/Some ch)
-            (match (jfield-i64 data "seq")
-              ((res/None) (SyncInvalid "missing seq"))
-              ((res/Some sq)
-               (match (jfield-i64 data "gen")
-                 ((res/None) (SyncInvalid "missing gen"))
-                 ((res/Some gn)
-                  (match (jfield-str data "a")
-                    ((res/None) (SyncInvalid "missing a"))
-                    ((res/Some act)
-                     (match (jfield-str data "t")
-                       ((res/None) (SyncInvalid "missing t"))
-                       ((res/Some tgt)
-                        (match (jfield-str data "h")
-                          ((res/None) (SyncInvalid "missing h"))
-                          ((res/Some pl) (SyncOp ch sq gn act tgt pl))))))))))))))
-        (t (SyncInvalid (cat "unknown sse event " ev))))))
+    (cond
+      ((> (len raw) 65536) (SyncInvalid "sse frame too large"))
+      ((has-nul-loop raw 0 (len raw)) (SyncInvalid "embedded nul byte"))
+      (t
+       (let* ((ls (split-lines raw 0 (len raw) 0 nil))
+              (sc (scan-sse-lines ls "" nil nil))
+              (ev (ssescan-ev sc))
+              (data (ssescan-data sc))
+              (cmt (ssescan-cmt sc)))
+         (cond
+           ((and (equal ev "") (equal data "") cmt) (SyncKeepalive))
+           ((equal ev "mvc-revoked") (SyncRevoked))
+           ((equal ev "mvc-resync")
+            (match (jfield-str data "ch")
+              ((res/None) (SyncInvalid "missing ch"))
+              ((res/Some ch)
+               (match (jfield-i64 data "min_seq")
+                 ((res/None) (SyncInvalid "missing min_seq"))
+                 ((res/Some ms)
+                  (if (< ms 0) (SyncInvalid "negative min_seq") (SyncResync ch ms)))))))
+           ((equal ev "mvc-op")
+            (match (jfield-str data "ch")
+              ((res/None) (SyncInvalid "missing ch"))
+              ((res/Some ch)
+               (match (jfield-i64 data "seq")
+                 ((res/None) (SyncInvalid "missing seq"))
+                 ((res/Some sq)
+                  (if (< sq 0)
+                    (SyncInvalid "negative seq")
+                    (match (jfield-i64 data "gen")
+                      ((res/None) (SyncInvalid "missing gen"))
+                      ((res/Some gn)
+                       (if (< gn 0)
+                         (SyncInvalid "negative gen")
+                         (match (jfield-str data "a")
+                           ((res/None) (SyncInvalid "missing a"))
+                           ((res/Some act)
+                            (match (jfield-str data "t")
+                              ((res/None) (SyncInvalid "missing t"))
+                              ((res/Some tgt)
+                               (match (jfield-str data "h")
+                                 ((res/None) (SyncInvalid "missing h"))
+                                 ((res/Some pl) (SyncOp ch sq gn act tgt pl))))))))))))))))
+           (t (SyncInvalid (cat "unknown sse event " ev))))))))
 
   ;; Encode one canonical AlienPic real-time domain delta JSON payload.
   (def encode-alienpic-delta ((d AlienPicDelta)) -> str
@@ -507,9 +607,16 @@
          (t (unescape-html-loop s (+ i 1) n (cons "&" acc)))))
       (t (unescape-html-loop s (+ i 1) n (cons (sub s i (+ i 1)) acc)))))
 
+  (def- strip-outer-json ((s str) (i i64) (n i64)) -> str
+    (cond
+      ((>= i n) "")
+      ((= (byte s i) 123) (sub s i n))
+      (t (strip-outer-json s (+ i 1) n))))
+
   ;; Decode one AlienPic domain delta JSON payload from a StreamOp SafeHtmlFragment body.
   (def decode-alienpic-delta ((payload str)) -> (res/Option AlienPicDelta)
-    (let ((raw (unescape-html-text payload)))
+    (let* ((u (unescape-html-text payload))
+           (raw (strip-outer-json u 0 (len u))))
       (match (jfield-str raw "k")
         ((res/None) (res/None))
         ((res/Some k)
