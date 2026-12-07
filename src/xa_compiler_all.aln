@@ -111289,15 +111289,14 @@ zF U2 ^ !zF0 xA8w
 ;;;   (4) pure CSE of `l.ptr.add` (across non-call ops including stores) and `l.add (var x) (imm-i k)` (across
 ;;;       non-call ops, plus `nogc` calls in `no-tc` functions).
 
-;; Increments predecessor counts in `pm` for every `blk-ref` or `sw-arm` operand in `args`.
+;; Counts incoming edges into `pm` for every `blk-ref` operand in `args`, including the target each `sw-arm` wraps.
 (def xa-air-opt-l-dp-count-ops (args blkidx pm)
   (if (not (pairp args))
     pm
     (let* ((o (car args))
            (tag (xa-air-v-op-tag o))
-           (tname (cond ((eq tag 'blk-ref) (xa-air-v-op-arg1 o))
-                        ((eq tag 'sw-arm) (xa-air-v-op-arg2 o))
-                        (t nil)))
+           (bref (if (eq tag 'sw-arm) (xa-air-v-op-arg2 o) o))
+           (tname (if (and (pairp bref) (eq (xa-air-v-op-tag bref) 'blk-ref)) (xa-air-v-op-arg1 bref) nil))
            (tid (if (null tname) nil (get blkidx tname))))
       (xa-air-opt-l-dp-count-ops (cdr args) blkidx
         (if (null tid) pm (let ((c (get pm tid))) (put pm tid (fx+ (if (null c) 0 c) 1))))))))
@@ -113758,7 +113757,7 @@ zF U2 ^ !zF0 xA8w
             (xa-air-opt-h-inline-tc-rets-match-p blocks (fx+ b 1) nb fn-rets rets-map)))))))
 
 ;; Accumulates inline-eligible module callees whose tailcalls match their own return signature.
-(def xa-air-opt-h-inline-build-cands-loop (fns data-kinds rets-map acc)
+(def- xa-air-opt-h-inline-build-cands-loop (fns data-kinds rets-map acc)
   (if (null fns) acc
     (let* ((fn (car fns))
            (blks (xa-air-fn-blocks fn))
@@ -114443,7 +114442,7 @@ zF U2 ^ !zF0 xA8w
 (def xa-air-opt-h-inline-fn (fn cand-map fn-fix-m)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks)))
-    (if (or (fx<= nb 0) (not (xa-air-opt-h-inline-has-site-p blocks 0 nb cand-map (xa-air-fn-name fn))))
+    (if (fx<= nb 0)
       fn
       (let* ((valtbl (let ((v (xa-air-fn-valtbl fn))) (if (mapp v) v (map))))
              ;; Used-SSA-name set: only ever probed with `has` and extended with `put`, so the value
@@ -114602,22 +114601,21 @@ zF U2 ^ !zF0 xA8w
 ;; become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
 ;; actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
 (def xa-air-opt-h-inline-local-fns (funcs data-kinds)
-  (let* ((rets-map (xa-air-opt-h-inline-build-rets-map funcs (map)))
-         (cand-map (xa-air-opt-h-inline-build-cands-loop funcs data-kinds rets-map (map))))
+  (let ((cand-map (xa-air-opt-h-inline-build-cands funcs data-kinds (map))))
     (if (fx= (map-len cand-map) 0)
       funcs
       (let* ((devirt-fns (xa-air-opt-h-tc-devirt-fns-loop funcs funcs cand-map nil nil))
              (cand-map2 (if (eq devirt-fns funcs) cand-map
-                          (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
+                          (xa-air-opt-h-inline-build-cands devirt-fns data-kinds (map))))
              (fix-m1 (xa-air-opt-h-fn-slot-fix-build devirt-fns))
              (pass1 (xa-air-opt-h-inline-fns-loop devirt-fns devirt-fns cand-map2 fix-m1 nil nil)))
         (if (eq pass1 devirt-fns)
           pass1
-          (let* ((cand-p1 (xa-air-opt-h-inline-update-cands devirt-fns pass1 data-kinds rets-map cand-map2))
+          (let* ((cand-p1 (xa-air-opt-h-inline-build-cands pass1 data-kinds (map)))
                  (devirt2 (if (fx= (map-len cand-p1) 0) pass1
                             (xa-air-opt-h-tc-devirt-fns-loop pass1 pass1 cand-p1 nil nil)))
                  (cand-map3 (if (eq devirt2 pass1) cand-p1
-                              (xa-air-opt-h-inline-update-cands pass1 devirt2 data-kinds rets-map cand-p1)))
+                              (xa-air-opt-h-inline-build-cands devirt2 data-kinds (map))))
                  (fix-m2 (xa-air-opt-h-fn-slot-fix-build devirt2)))
             (if (fx= (map-len cand-map3) 0)
               devirt2
@@ -118630,27 +118628,9 @@ zF U2 ^ !zF0 xA8w
     (or (equal nm "__air_top_init")
         (and (fx> n 15) (string-eq-at nm 0 "__air_top_init_")))))
 
-;; True when a block of `blocks` from `b` makes a closure (`h.clo.new`): every HOF specialization needs a known local
-;; closure argument (xa-air-ipa-clo-origin), so a caller without one is skipped before any call site is screened.
-(def xa-air-ipa-blks-clo-new-p (blocks (b i64) (nb i64))
-  (cond
-    ((fx>= b nb) nil)
-    ((let ((insts (xa-air-blk-insts (vec-ref blocks b))))
-       (xa-air-ipa-insts-clo-new-p insts 0 (vec-len insts)))
-     t)
-    (t (xa-air-ipa-blks-clo-new-p blocks (fx+ b 1) nb))))
-
-;; True when an instruction of `insts` from `i` is an `h.clo.new`.
-(def xa-air-ipa-insts-clo-new-p (insts (i i64) (n i64))
-  (cond
-    ((fx>= i n) nil)
-    ((equal (str (xa-air-inst-op (vec-ref insts i))) "h.clo.new") t)
-    (t (xa-air-ipa-insts-clo-new-p insts (fx+ i 1) n))))
-
 ;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
 (def xa-air-ipa-hof-caller (fn st)
-  (if (or (not (xa-air-ipa-loop-opt-p fn)) (xa-air-ipa-top-init-p fn)
-          (not (xa-air-ipa-blks-clo-new-p (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)))))
+  (if (or (not (xa-air-ipa-loop-opt-p fn)) (xa-air-ipa-top-init-p fn))
     (cons fn st)
     (let* ((blocks (xa-air-fn-blocks fn))
            (nb (vec-len blocks))
@@ -118829,35 +118809,10 @@ zF U2 ^ !zF0 xA8w
                (put rmap b (cons (nth 2 m) (nth 3 m)))))))
         (t nil)))))
 
-;; True when every terminator of `blocks` from `b` is a `jump` / `br` / `switch` / `trap`, or a `ret` of one variable
-;; its own block defines by `h.cons`, `h.vec.new` or `l.tag`: the use-count-free shape test xa-air-ipa-ret-scan-blks
-;; needs to pass, so the whole-function use count is only taken for a function that can still match.
-(def xa-air-ipa-ret-shape-p (blocks (b i64) (nb i64))
-  (if (fx>= b nb)
-    t
-    (let* ((blk (vec-ref blocks b))
-           (term (xa-air-blk-term blk))
-           (op (if (null term) "" (str (xa-air-term-op term)))))
-      (cond
-        ((or (equal op "jump") (equal op "br") (equal op "switch") (equal op "trap"))
-         (xa-air-ipa-ret-shape-p blocks (fx+ b 1) nb))
-        ((not (equal op "ret")) nil)
-        (t
-         (let* ((targs (xa-air-term-args term))
-                (insts (xa-air-blk-insts blk))
-                (di (if (and (pairp targs) (null (cdr targs)) (eq (xa-air-v-op-tag (car targs)) 'var))
-                      (xa-air-ipa-find-def-idx insts 0 (vec-len insts) (xa-air-v-op-arg1 (car targs)))
-                      -1))
-                (dop (if (fx< di 0) "" (str (xa-air-inst-op (vec-ref insts di))))))
-           (if (or (equal dop "h.cons") (equal dop "h.vec.new") (equal dop "l.tag"))
-             (xa-air-ipa-ret-shape-p blocks (fx+ b 1) nb)
-             nil)))))))
-
 ;; Analyzes `fn` as a single-shape fresh-aggregate returner; returns `(shape ftys rmap)` or nil.
 (def xa-air-ipa-ret-analyze (fn)
-  (if (or (not (equal (xa-air-fn-rets fn) (list "val")))
-          (not (xa-air-ipa-ret-shape-p (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn))))
-          (not (xa-air-ipa-callee-ok-p fn 600)))
+  (if (or (not (xa-air-ipa-callee-ok-p fn 600))
+          (not (equal (xa-air-fn-rets fn) (list "val"))))
     nil
     (let* ((blocks (xa-air-fn-blocks fn))
            (nb (vec-len blocks))
@@ -119087,46 +119042,6 @@ zF U2 ^ !zF0 xA8w
         (xa-air-ipa-ret-sroa-loop funcs funcs st nil nil)))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Shared AIR-H inliner fast paths (xa-air-opt-h-inline-local-fns)
-;;; ---------------------------------------------------------------------------
-
-;; The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
-;; same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
-;; `data-kinds`, and no pass changes a signature, so the return map is the same), so only rewritten functions are
-;; screened again. Returns `cands` itself when no function changed.
-(def xa-air-opt-h-inline-update-cands (old new data-kinds rets-map cands)
-  (cond
-    ((or (null old) (null new)) cands)
-    ((eq (car old) (car new)) (xa-air-opt-h-inline-update-cands (cdr old) (cdr new) data-kinds rets-map cands))
-    (t
-     (let* ((fn (car new))
-            (nm (xa-air-fn-name fn))
-            (r (xa-air-opt-h-inline-build-cands-loop (list fn) data-kinds rets-map (map)))
-            (nc (cond ((has r nm) (put cands nm (get r nm))) ((has cands nm) (del cands nm)) (t cands))))
-       (xa-air-opt-h-inline-update-cands (cdr old) (cdr new) data-kinds rets-map nc)))))
-
-;; True when a block of `blocks` from `b` holds a direct `call` to a `cand-map` name other than `self`: the only sites
-;; xa-air-opt-h-inline-insts can splice, so a caller without one skips the RPO walk and name seeding.
-(def xa-air-opt-h-inline-has-site-p (blocks (b i64) (nb i64) cand-map self)
-  (cond
-    ((fx>= b nb) nil)
-    ((let ((insts (xa-air-blk-insts (vec-ref blocks b))))
-       (xa-air-opt-h-inline-insts-site-p insts 0 (vec-len insts) cand-map self))
-     t)
-    (t (xa-air-opt-h-inline-has-site-p blocks (fx+ b 1) nb cand-map self))))
-
-;; True when an instruction of `insts` from `i` is a direct `call` to a `cand-map` name other than `self`.
-(def xa-air-opt-h-inline-insts-site-p (insts (i i64) (n i64) cand-map self)
-  (if (fx>= i n)
-    nil
-    (let* ((ins (vec-ref insts i))
-           (args (xa-air-inst-args ins)))
-      (if (and (equal (str (xa-air-inst-op ins)) "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-               (let ((cn (str (xa-air-v-op-arg1 (car args))))) (and (has cand-map cn) (not (equal cn self)))))
-        t
-        (xa-air-opt-h-inline-insts-site-p insts (fx+ i 1) n cand-map self)))))
-
-;;; ---------------------------------------------------------------------------
 ;;; Self-test
 ;;; ---------------------------------------------------------------------------
 
@@ -119265,23 +119180,6 @@ zF U2 ^ !zF0 xA8w
                                            (not (null (xa-air-v-get-attr bm "pure"))))
               "ipa-drop-bmask"))
           nil)))))
-
-;; Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
-;; `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
-;; skip every other block, so walking only these finds the same first match without per-block name-clash scans.
-(def xa-air-opt-l-sbpos-split-cands (rpo blocks preds in-m out-m blkidx info acc)
-  (if (null rpo)
-    (reverse acc)
-    (let* ((b (car rpo))
-           (st (get in-m b))
-           (ps (get preds b))
-           (blk (vec-ref blocks b))
-           (term (xa-air-blk-term blk))
-           (ok (and (not (fx= b 0)) (not (null st)) (not (nth 0 st)) (not (eq ps 'handler)) (pairp ps) (pairp (cdr ps))
-                    (fx<= (vec-len (xa-air-blk-insts blk)) 8) (not (null term)) (equal (str (xa-air-term-op term)) "br")
-                    (not (null (xa-air-opt-l-sbpos-pred-sb-mix ps b blocks out-m blkidx info nil nil))))))
-      (xa-air-opt-l-sbpos-split-cands (cdr rpo) blocks preds in-m out-m blkidx info (if ok (cons b acc) acc)))))
-
 
 ;;; ============================================================================
 ;;; 2a. AIR-L Strength Reduction, Allocation Coalescing & Jump Threading
@@ -122016,14 +121914,13 @@ zF U2 ^ !zF0 xA8w
      t)
     (t (xa-air-opt-l-sbpos-insts-use2-p insts (fx+ i 1) n v1 v2))))
 
-;; True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2` (allocation-free prefix
-;; test: this scan runs over every SSA definition once per sandbox-peeling candidate header).
+;; True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2`.
 (def- xa-air-opt-l-sbpos-entries-hit-p (es pfx pn v1 v2)
   (if (null es)
     nil
     (let ((nm (car (car es))))
       (if (or (equal nm v1) (equal nm v2)
-              (and (stringp nm) (fx>= (len nm) pn) (string-eq-at nm 0 pfx)))
+              (and (stringp nm) (fx>= (len nm) pn) (equal (sub nm 0 pn) pfx)))
         t
         (xa-air-opt-l-sbpos-entries-hit-p (cdr es) pfx pn v1 v2)))))
 
@@ -122196,7 +122093,8 @@ zF U2 ^ !zF0 xA8w
                (v-sb2 (cat "__sbv_" (str nb)))
                (v-eq2 (cat "__sbe_" (str nb))))
           (if (or (not (fx= (vec-len insts) 2)) (null term) (not (equal (str (xa-air-term-op term)) "br"))
-                  (has blkidx pre-name) (has blkidx trp-name))
+                  (has blkidx pre-name) (has blkidx trp-name)
+                  (xa-air-opt-l-sbpos-ssa-clash-p blocks 0 nb ppfx (len ppfx) v-sb2 v-eq2))
             (xa-air-opt-l-sbpos-try-split-loop (cdr rpo) blocks preds in-m out-m blkidx info nb)
             (let* ((i0 (vec-ref insts 0)) (i1 (vec-ref insts 1))
                    (d0s (xa-air-inst-dsts i0)) (d1s (xa-air-inst-dsts i1))
@@ -122217,8 +122115,7 @@ zF U2 ^ !zF0 xA8w
                        (not (xa-air-opt-l-sbpos-ops-use2-p (xa-air-v-op-arg2 bt-op) vsb veq))
                        (not (xa-air-opt-l-sbpos-ops-use2-p (xa-air-v-op-arg2 bf-op) vsb veq))
                        (not (xa-air-opt-l-sbpos-used-other-p blocks 0 nb b vsb veq))
-                       (not (null (xa-air-opt-l-sbpos-pred-sb-mix ps b blocks out-m blkidx info nil nil)))
-                       (not (xa-air-opt-l-sbpos-ssa-clash-p blocks 0 nb ppfx (len ppfx) v-sb2 v-eq2)))
+                       (not (null (xa-air-opt-l-sbpos-pred-sb-mix ps b blocks out-m blkidx info nil nil))))
                 (let* ((pp (xa-air-opt-l-sbpos-mk-pre-params (xa-air-blk-params blk) ppfx 0 nil nil))
                        (pi0 (xa-air-mk-inst (list (list v-sb2 "i64")) "l.tc.load"
                               (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) nil nil nil))
@@ -122264,11 +122161,8 @@ zF U2 ^ !zF0 xA8w
                          (blks-m (xa-air-opt-l-sbpos-rw-rpo rpo blocks in-m info (map) (map))))
                     (if (fx> (map-len blks-m) 0)
                       (cons (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil) t)
-                      (let* ((cands (xa-air-opt-l-sbpos-split-cands rpo blocks preds in-m out-m blkidx info nil))
-                             (s1 (if (null cands) nil
-                                   (xa-air-opt-l-sbpos-try-split-loop cands blocks preds in-m out-m blkidx info nb)))
-                             (sblks (if (or s1 (null cands)) s1
-                                      (xa-air-opt-l-sbpos-try-split-hdr cands blocks preds in-m out-m blkidx info nb))))
+                      (let* ((s1 (xa-air-opt-l-sbpos-try-split-loop rpo blocks preds in-m out-m blkidx info nb))
+                             (sblks (if (null s1) (xa-air-opt-l-sbpos-try-split-hdr rpo blocks preds in-m out-m blkidx info nb) s1)))
                         (if (null sblks) (cons blocks nil) (cons sblks t))))))))))))))
 
 ;;; xa_air_opt_licm.aln -- AIR-L natural-loop loop-invariant code motion (Stage-0 pure ALIEN Lisp)
@@ -126186,13 +126080,15 @@ zF U2 ^ !zF0 xA8w
               (xa-air-opt-loop-prop-hdrs (cdr rpo) fx (put rm h h2) (nth 1 res) t))
             (xa-air-opt-loop-prop-hdrs (cdr rpo) fx rm (if (null res) fm (nth 1 res)) changed)))))))
 
-;; Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across the nested loop headers of
-;; `fn`, given its already built (non-nil) function context `fx`.
-(def xa-air-opt-loop-prop-facts-fx (fn fx)
-  (let ((r (xa-air-opt-loop-prop-hdrs (vec-ref fx 4) fx (map) (map) nil)))
-    (if (not (cdr r))
+;; Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across nested loop headers.
+(def xa-air-opt-loop-prop-facts (fn)
+  (let ((fx (xa-air-opt-loop-fcx fn)))
+    (if (null fx)
       fn
-      (xa-air-opt-opt-rebuild-or-noop fn fx (car r)))))
+      (let ((r (xa-air-opt-loop-prop-hdrs (vec-ref fx 4) fx (map) (map) nil)))
+        (if (not (cdr r))
+          fn
+          (xa-air-opt-opt-rebuild-or-noop fn fx (car r)))))))
 
 ;; Rebuilds `fn` from `fx` with replaced blocks `rm`.
 (def xa-air-opt-opt-rebuild-or-noop (fn fx rm)
@@ -127653,43 +127549,29 @@ zF U2 ^ !zF0 xA8w
 
 ;; Runs `kind` until no loop is left, the budget is spent or the function has grown past 600 blocks: (fn done count).
 (def xa-air-opt-loop-phase (kind fn done (cnt i64) (left i64))
-  (let ((r (xa-air-opt-loop-phase-c kind fn done cnt left nil)))
-    (list (nth 0 r) (nth 1 r) (nth 2 r))))
-
-;; Function context of `fn` (xa-air-opt-loop-fcx), reusing `cache` `(fn0 . fx0)` when `fn` is still the very function
-;; `fx0` was built for: a phase that rewrites nothing hands its context on, so a loop-carrying function whose loops no
-;; phase transforms builds its CFG, RPO and dominator tables once instead of once per phase.
-(def xa-air-opt-loop-fcx-c (fn cache)
-  (if (and (pairp cache) (eq (car cache) fn)) (cdr cache) (xa-air-opt-loop-fcx fn)))
-
-;; xa-air-opt-loop-phase threading the context cache `cache` (or nil): (fn done count cache), the returned cache
-;; holding the context of the returned function when one was built for it.
-(def xa-air-opt-loop-phase-c (kind fn done (cnt i64) (left i64) cache)
-  (let ((fx (if (or (fx<= left 0) (fx> (vec-len (xa-air-fn-blocks fn)) 600)) nil (xa-air-opt-loop-fcx-c fn cache))))
+  (let ((fx (if (or (fx<= left 0) (fx> (vec-len (xa-air-fn-blocks fn)) 600)) nil (xa-air-opt-loop-fcx fn))))
     (if (null fx)
-      (list fn done cnt (if (and (pairp cache) (eq (car cache) fn)) cache nil))
+      (list fn done cnt)
       (let ((r (xa-air-opt-loop-try kind (xa-air-opt-licm-headers (vec-ref fx 4) (vec-ref fx 6) nil) fn fx done)))
         (if (null r)
-          (list fn done cnt (cons fn fx))
-          (xa-air-opt-loop-phase-c kind (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt 1) cnt) (fx- left 1) nil))))))
+          (list fn done cnt)
+          (xa-air-opt-loop-phase kind (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt 1) cnt) (fx- left 1)))))))
 
 ;; Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped for functions marked `no-loop-vec`; every
 ;; target, wasm32 SIMD128 included, lowers the vector ops), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
-;; serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count). Phases share
-;; one function context while none of them rewrites the function (xa-air-opt-loop-fcx-c).
+;; serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count).
 (def xa-air-opt-loop-phases (fn)
-  (let* ((fx0 (xa-air-opt-loop-fcx fn))
-         (f0 (if (null fx0) fn (xa-air-opt-loop-prop-facts-fx fn fx0)))
-         (p1 (xa-air-opt-loop-phase-c 'bce f0 (map) 0 6 (if (eq f0 fn) (cons fn fx0) nil)))
+  (let* ((f0 (xa-air-opt-loop-prop-facts fn))
+         (p1 (xa-air-opt-loop-phase 'bce f0 (map) 0 6))
          (f1 (if (fx> (nth 2 p1) 0) (xa-air-opt-l-fn-core (nth 0 p1)) (nth 0 p1)))
          (no-vec (xa-air-opt-licm-tag-p (xa-air-fn-attrs f1) "no-loop-vec"))
          (pv (if no-vec (list f1 (nth 1 p1) (nth 2 p1)) (xa-air-opt-loop-vec-phase f1 (nth 1 p1) (nth 2 p1) 4)))
          (vd (fx> (nth 2 pv) (nth 2 p1)))
          (f2 (if vd (xa-air-opt-l-fn-core (nth 0 pv)) (nth 0 pv)))
-         (pm (if vd (list f2 (nth 1 pv) (nth 2 pv) nil) (xa-air-opt-loop-phase-c 'mbce f2 (nth 1 pv) (nth 2 pv) 6 (nth 3 p1))))
+         (pm (if vd (list f2 (nth 1 pv) (nth 2 pv)) (xa-air-opt-loop-phase 'mbce f2 (nth 1 pv) (nth 2 pv) 6)))
          (f3 (if (fx> (nth 2 pm) (nth 2 pv)) (xa-air-opt-l-fn-core (nth 0 pm)) (nth 0 pm)))
-         (p2 (xa-air-opt-loop-phase-c 'lsr f3 (nth 1 pm) (nth 2 pm) 6 (nth 3 pm)))
-         (p3 (xa-air-opt-loop-phase-c 'unroll (nth 0 p2) (nth 1 p2) (nth 2 p2) 6 (nth 3 p2))))
+         (p2 (xa-air-opt-loop-phase 'lsr f3 (nth 1 pm) (nth 2 pm) 6))
+         (p3 (xa-air-opt-loop-phase 'unroll (nth 0 p2) (nth 1 p2) (nth 2 p2) 6)))
     (list (nth 0 p3) (nth 2 p3))))
 
 ;; Public AIR-L loop pass: loop BCE versioning, IV strength reduction and selective unrolling on `loop-opt`
@@ -228409,9 +228291,7 @@ zF U2 ^ !zF0 xA8w
      (xa-chk-push-proper-exprs (cdr xs) istop (cons (cons (car xs) istop) acc)))
     (t (error "Malformed expression: improper argument list"))))
 
-;; Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols. A
-;; `#(...)` vector literal in a refinement predicate (the `__xa_vec_lit` form, or a vector object from the daemon's
-;; reader) has only its elements checked: data, and the holes of a quasiquoted template.
+;; Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols.
 (def xa-chk-decl-loop (dstk)
   (if (null dstk)
     t
@@ -228424,8 +228304,6 @@ zF U2 ^ !zF0 xA8w
              (error (cat "Forbidden internal compiler op in user code: " dn))
              (xa-chk-decl-loop rem))))
         ((xa-sym-type-quote-p d) (xa-chk-decl-loop rem))
-        ((and (pairp d) (symbolp (car d)) (equal (str (car d)) "__xa_vec_lit")) (xa-chk-decl-loop (xa-chk-push-list (cdr d) rem)))
-        ((vecp d) (xa-chk-decl-loop (xa-append-fast (xa-qq-vec-to-list d (- (vec-len d) 1) nil) rem)))
         ((pairp d) (xa-chk-decl-loop (xa-chk-push-list d rem)))
         (t (xa-chk-decl-loop rem))))))
 
@@ -234546,7 +234424,7 @@ zF U2 ^ !zF0 xA8w
             (hs (string-downcase (str hd)))
             (args (cdr texpr)))
        (cond
-         ((or (equal hs "struct") (equal hs "quote"))
+         ((equal hs "struct")
           (xa-ta-exp-cont texpr sdmap tamap kstk steps))
          ((equal hs "fn")
           (let ((alen (xa-list-len args)))
@@ -237229,9 +237107,8 @@ zF U2 ^ !zF0 xA8w
             ((and (equal hn "__xa_data_meta") (stringp (nth 1 f)))
              (let ((low (string-downcase (nth 1 f))))
                (xa-tr-seed-loop (cdr forms)
-                 (xa-trxu-seed-vfields f low
-                   (xa-tr-seed-variants (if (pairp (cdr (cdr (cdr f)))) (nth 3 f) nil) low
-                     (xa-avl-put (cat "ty:" low) low (xa-tr-collect-dmeta f ctx)))))))
+                 (xa-tr-seed-variants (if (pairp (cdr (cdr (cdr f)))) (nth 3 f) nil) low
+                   (xa-avl-put (cat "ty:" low) low ctx)))))
             (t (xa-tr-seed-loop (cdr forms) ctx))))
         (xa-tr-seed-loop (cdr forms) ctx)))))
 
@@ -245768,14 +245645,11 @@ zF U2 ^ !zF0 xA8w
 (def xa-trat-iface-meta-names (as acc)
   (if (null (pairp as)) acc (xa-trat-iface-meta-names (cdr as) (xa-avl-put (string-downcase (car (car as))) t acc))))
 
-;; Tests whether a type mentions a projection over a name of `atset`. The left side of a dyn binding
-;; `(= (Elem) T)` names an associated type, not a projection, so only its right side is scanned.
+;; Tests whether a type mentions a projection over a name of `atset`.
 (def xa-trat-iface-proj-p (stk atset)
   (cond
     ((null stk) nil)
     ((null (pairp (car stk))) (xa-trat-iface-proj-p (cdr stk) atset))
-    ((and (symbolp (car (car stk))) (equal (str (car (car stk))) "=") (pairp (cdr (car stk))) (pairp (cdr (cdr (car stk)))))
-     (xa-trat-iface-proj-p (cons (cdr (cdr (car stk))) (cdr stk)) atset))
     ((and (symbolp (car (car stk))) (not (null (car (car stk)))) (xa-sb-has-p (string-downcase (str (car (car stk)))) atset)) t)
     (t (xa-trat-iface-proj-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) atset))))
 
@@ -246164,49 +246038,6 @@ zF U2 ^ !zF0 xA8w
 ;; Tests whether a head names a default-method transport record or its refusal.
 (def xa-trxu-tdef-head-p (h)
   (xa-str-in h "__xa_tdef_meta" "__xa_tdef_none"))
-
-;; Records the variant field types of a sibling ADT from its `__xa_data_meta` (`vf:` entries, as a local `data`
-;; declaration does): slot 3 names each variant's fields, slot 6 keeps their raw types under the slot 5 type
-;; parameters. Pass B then types a sibling's variant arguments and wraps its nullary `(C)` at an expected instance
-;; (`xa-trdyn-null-wrap`); the checker still proves the callee a generated constructor. No `acc:` entry is added: a
-;; sibling accessor's result is instantiated from its interface stub (`xa-trxu-xf-ty`), never read as an open `a`.
-(def xa-trxu-seed-vfields (f tlow ctx)
-  (let ((vs (xa-nth-safe 3 f))
-        (raws (xa-nth-safe 6 f))
-        (tps (xa-nth-safe 5 f)))
-    (if (or (null (pairp vs)) (null (pairp raws)) (null (xa-proper-list-p tps)) (null (xa-trxu-strs-p tps)))
-      ctx
-      (xa-trxu-note-vfields tlow (xa-trxu-meta-vdecls vs raws nil) (xa-trxu-lows tps nil) ctx))))
-
-;; `vf:<variant>` field records of rebuilt sibling variant declarations `(C (field T) ...)`.
-(def xa-trxu-note-vfields (tlow vds tvs ctx)
-  (if (null vds)
-    ctx
-    (xa-trxu-note-vfields tlow (cdr vds) tvs
-      (xa-trmp-note-fields (cat "vf:" (string-downcase (str (car (car vds))))) tlow tvs (cdr (car vds)) ctx))))
-
-;; Lowercased copies of the strings `xs`.
-(def xa-trxu-lows (xs acc)
-  (if (null xs) (reverse acc) (xa-trxu-lows (cdr xs) (cons (string-downcase (car xs)) acc))))
-
-;; Variant declarations `(C (field T) ...)` rebuilt from a data meta's descriptors `("c" tag (field ...) ...)` and raw
-;; variants `("c" T ...)`, pairing them by name; a variant whose field names and types disagree in count is skipped.
-(def xa-trxu-meta-vdecls (vs raws acc)
-  (if (or (null (pairp vs)) (null (pairp raws)))
-    (reverse acc)
-    (let* ((v (car vs))
-           (r (car raws))
-           (ok (and (pairp v) (stringp (car v)) (pairp (cdr v)) (pairp r) (stringp (car r)) (equal (car v) (car r))
-                    (xa-proper-list-p (xa-nth-safe 2 v)) (xa-proper-list-p (cdr r))
-                    (equal (xa-list-len (xa-nth-safe 2 v)) (xa-list-len (cdr r))))))
-      (xa-trxu-meta-vdecls (cdr vs) (cdr raws)
-        (if ok (cons (cons (string-to-symbol (car v)) (xa-trxu-zip-fields (xa-nth-safe 2 v) (cdr r) nil)) acc) acc)))))
-
-;; `(name type)` field entries from parallel name and raw type lists.
-(def xa-trxu-zip-fields (ns ts acc)
-  (if (or (null ns) (null ts))
-    (reverse acc)
-    (xa-trxu-zip-fields (cdr ns) (cdr ts) (cons (list (car ns) (car ts)) acc))))
 
 ;; Tests whether a metadata form is any Wave-T18E transport record.
 (def xa-trxu-meta-p (m)
@@ -249368,23 +249199,14 @@ zF U2 ^ !zF0 xA8w
 ;; Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
 ;; are instances of one ADT and whose callee is that ADT's generated nullary constructor: no parameters and the
 ;; single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
-;; definition replacing the constructor's name never matches. With no local body for `C` (none, or the body-less record
-;; of an extern), a sibling unit's constructor qualifies when its interface stub carried that generated body
-;; (`" ?xnull:<C>"`, `xa-xif-record-xnull`).
+;; definition replacing the constructor's name never matches.
 (def xa-trdyn-null-ok-p (rhs ct dt env state)
   (let ((tname (if (and (pairp dt) (equal (car dt) "g") (pairp (cdr dt)) (stringp (nth 1 dt))) (nth 1 dt) nil)))
     (and tname (pairp rhs) (symbolp (car rhs)) (not (null (car rhs))) (null (cdr rhs))
       (null (xa-avl-get (str (car rhs)) (car env)))
       (or (equal ct (cat "struct:" tname)) (and (pairp ct) (equal (car ct) "g") (equal (nth 1 ct) tname)))
-      (let ((frec (if (null (vec-ref state 1)) nil (get (vec-ref state 1) (str (car rhs))))))
-        (if (or (null frec) (and (pairp frec) (equal (xa-list-len frec) 4) (null (nth 3 frec))))
-          (xa-trdyn-null-xctor-p (str (car rhs)) tname (vec-ref state 3))
-          (xa-trdyn-null-ctor-p frec tname (vec-ref state 3)))))))
-
-;; Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
-(def xa-trdyn-null-xctor-p (nm tname st0)
-  (let ((k (xa-sb-get-val (cat " ?xnull:" (string-downcase nm)) st0)))
-    (and (numberp k) (equal (xa-sb-get-val (cat "datatag:" (str k)) st0) (cat "struct:" tname)))))
+      (not (null (vec-ref state 1)))
+      (xa-trdyn-null-ctor-p (get (vec-ref state 1) (str (car rhs))) tname (vec-ref state 3)))))
 
 ;; Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
 (def xa-trdyn-null-ctor-p (frec tname st0)
@@ -264914,7 +264736,7 @@ zF U2 ^ !zF0 xA8w
        (cond
          ((> nn 95) nil)
          ((symbolp expr)
-          (if (and fname (equal (str expr) fname))
+          (if (equal (str expr) fname)
             nil
             (xa-o2-inline-ast-loop rem fname funs nn selfcnt ucnt)))
          ((null (pairp expr))
@@ -264926,7 +264748,7 @@ zF U2 ^ !zF0 xA8w
               (xa-o2-inline-ast-loop (xa-rev-prepend expr rem) fname funs nn selfcnt ucnt)
               (let ((hname (str hd)))
                 (cond
-                  ((and fname (equal hname fname))
+                  ((equal hname fname)
                    (xa-o2-inline-ast-loop (xa-rev-prepend args rem) fname funs nn (+ selfcnt 1) ucnt))
                   ((equal hname "__xa_vec_lit") nil)
                   ((equal hname "quote")
@@ -264934,8 +264756,6 @@ zF U2 ^ !zF0 xA8w
                      nil
                      (xa-o2-inline-ast-loop rem fname funs nn selfcnt ucnt)))
                   ((xa-o2-inline-banned-head-p hname) nil)
-                  ((and (or (equal hname "let") (equal hname "let*")) (fx>= (xa-o2-inline-shadow-idx (car args) fname 0) 0))
-                   (xa-o2-inline-ast-shadow (equal hname "let*") args rem fname funs nn selfcnt ucnt))
                   ((or (equal hname "let") (equal hname "let*"))
                    (let ((s1 (xa-push-mc-rhss (car args) rem)))
                      (xa-o2-inline-ast-loop (xa-rev-prepend (cdr args) s1) fname funs nn selfcnt ucnt)))
@@ -264948,26 +264768,6 @@ zF U2 ^ !zF0 xA8w
                   (t
                    (let ((nuc (if (null (xa-sb-get hname funs)) ucnt (+ ucnt 1))))
                      (xa-o2-inline-ast-loop (xa-rev-prepend args rem) fname funs nn selfcnt nuc)))))))))))))
-
-;; Index of the first `let`/`let*` binding of `bnds` from `i` whose variable is `fname`, or -1: a local that lexically
-;; shadows the inlinee's own name, so references to it in its scope are neither self-calls nor self-references.
-(def xa-o2-inline-shadow-idx (bnds fname (i i64))
-  (cond
-    ((not (pairp bnds)) -1)
-    ((and fname (pairp (car bnds)) (symbolp (xa-mac-bnd-var (car bnds))) (equal (str (xa-mac-bnd-var (car bnds))) fname)) i)
-    (t (xa-o2-inline-shadow-idx (cdr bnds) fname (fx+ i 1)))))
-
-;; xa-o2-inline-ast-loop step for a `let` (`seq` nil) or `let*` binding `fname` at xa-o2-inline-shadow-idx `k`: the
-;; initializers outside the shadow's scope (all of a `let`'s, a `let*`'s up to its shadowing binding) are scanned
-;; against `fname` with the rest of the stack, while the body and the later `let*` initializers are scanned first
-;; with a nil name (matching no symbol, not even `||`), keeping the node, self-call and user-call budgets exact.
-(def xa-o2-inline-ast-shadow (seq args rem fname funs nn selfcnt ucnt)
-  (let* ((bnds (car args))
-         (sp (if seq (xa-take-drop bnds (fx+ (xa-o2-inline-shadow-idx bnds fname 0) 1) nil) (cons bnds nil)))
-         (r (xa-o2-inline-ast-loop (xa-push-mc-rhss (cdr sp) (cdr args)) nil funs nn selfcnt ucnt)))
-    (if (null r)
-      nil
-      (xa-o2-inline-ast-loop (xa-push-mc-rhss (car sp) rem) fname funs (nth 0 r) (nth 1 r) (nth 2 r)))))
 
 ;; Increments a function's external (non-self) call-site count in the `-O2` inline cost table.
 (def xa-o2-cc-inc (nm cnts)
@@ -281460,11 +281260,9 @@ zF U2 ^ !zF0 xA8w
 ;; Skipping records let `(r (record (:port Even)))` beside a parameter `even-p` waive `Even` on an odd port, and skipping
 ;; containers let `(v (vec Even))` waive it on every element.
 (def xa-ref-alias-part (rawt to rtab tn tpset ret)
-  (let ((uw (xa-ref-unwrap-opt rawt 0))
-        (rt (xa-ref-recal-tgt rawt (xa-ref-ratab rtab tn) tpset)))
+  (let ((uw (xa-ref-unwrap-opt rawt 0)))
     (cond
       ((> (cdr uw) 0) (xa-ref-alias-part (car uw) to rtab tn tpset nil))
-      ((and (not (null rt)) (null (xa-rec-type-p rawt))) (xa-ref-alias-parts-decl (xa-ref-rec-leaves (list rt) nil) to rtab tn nil 0))
       ((and (symbolp rawt) (not (null rawt)))
        (or (xa-ref-alias-pred-tp (xa-ref-low rawt) to rtab tpset) (xa-ref-ctr-alias-part rawt to rtab tn tpset)))
       ((null (pairp rawt)) nil)
@@ -281475,37 +281273,6 @@ zF U2 ^ !zF0 xA8w
       ((and ret (xa-proper-list-p rawt) (equal (xa-list-len rawt) 2) (xa-ref-ret-pred-form-p (nth 1 rawt) tn tpset))
        (xa-ref-alias-part (car rawt) to rtab tn tpset nil))
       (t nil))))
-
-;; Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
-;; declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
-;; records and container key and element types (bounded worklist).
-(def xa-ref-alias-parts-decl (ts to rtab tn acc n)
-  (if (or (null ts) (> n 512))
-    acc
-    (let* ((u (car (xa-ref-unwrap-opt (car ts) 0)))
-           (els (if (pairp u) (xa-ref-ctr-elems u tn) nil)))
-      (cond
-        ((not (null els)) (xa-ref-alias-parts-decl (xa-append-fast els (cdr ts)) to rtab tn acc (+ n 1)))
-        ((xa-rec-type-p u) (xa-ref-alias-parts-decl (xa-append-fast (xa-ref-rec-leaves (list u) nil) (cdr ts)) to rtab tn acc (+ n 1)))
-        (t
-         (let ((own (if (equal (xa-ref-spec-kind u tn nil) 2) (cons 'and (cdr (cdr u))) nil)))
-           (xa-ref-alias-parts-decl (cdr ts) to rtab tn (xa-ref-conj (xa-ref-conj acc own) (xa-ref-alias-part u to rtab tn nil nil))
-             (+ n 1))))))))
-
-;; Record a record alias `rawt` (plain `Cfg` or applied `(Cfg i64)`) names in `ratab` (`xa-rec-refine-target`), or nil
-;; when its head is a generic type parameter of `tpset`, which shadows an alias of the same spelling.
-(def xa-ref-recal-tgt (rawt ratab tpset)
-  (let ((h (cond
-             ((and (symbolp rawt) (not (null rawt))) rawt)
-             ((and (pairp rawt) (symbolp (car rawt)) (not (null (car rawt))) (null (xa-rec-type-p rawt))) (car rawt))
-             (t nil))))
-    (if (and (not (null h)) (not (null (xa-sb-has-p (xa-ref-low h) tpset))))
-      nil
-      (xa-rec-refine-target rawt ratab))))
-
-;; The record alias table the desugaring passes along in the refined-alias table or the type-name set.
-(def xa-ref-ratab (rtab tn)
-  (let ((a (xa-sb-get-val " ?recalias" rtab))) (if (null a) (xa-sb-get-val " ?recalias" tn) a)))
 
 ;; Alias-contributed predicate of a container alias name, every element and key check of its declared target, inline
 ;; element specs included: the declaration is expanded at the use site (`xa-ref-ctr-alias-pred`). nil for a type
@@ -282094,7 +281861,7 @@ zF U2 ^ !zF0 xA8w
 ;; alias of the same spelling.
 (def xa-ref-type-pred-base (rawt to rtab tnames tpset ctx)
   (cond
-    ((not (null (xa-ref-recal-tgt rawt (xa-sb-get-val " ?recalias" rtab) tpset)))
+    ((not (null (xa-rec-refine-target rawt (xa-sb-get-val " ?recalias" rtab))))
      (xa-rec-refine-pred rawt to rtab tnames tpset ctx (xa-sb-get-val " ?recalias" rtab)))
     ((and (symbolp rawt) (not (null rawt)))
      (let ((p (xa-ref-alias-pred-tp (xa-ref-low rawt) to rtab tpset)))
@@ -285365,12 +285132,11 @@ zF U2 ^ !zF0 xA8w
        (let ((r (xa-ref-type-pred ftype to rtab tnames tpset ctx)))
          (if (null r) nil (cdr r)))))))
 
-;; Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined (or the
-;; name is a generic type parameter of `tpset`, which shadows a record alias of the same spelling);
+;; Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined;
 ;; the base type keeps its spelling with inline field refinements stripped (`xa-rec-strip-ref`), and alias
 ;; expansion reduces refined field aliases to their base later.
 (def xa-rec-refine-pred (rawt to rtab tnames tpset ctx ratab)
-  (let ((rt (xa-ref-recal-tgt rawt ratab tpset)))
+  (let ((rt (xa-rec-refine-target rawt ratab)))
     (if (null rt)
       nil
       (let ((p (xa-rec-refine-fields (xa-rec-p-fields (xa-rec-parse rt)) to rtab tnames tpset ctx ratab 1 nil)))
@@ -287507,14 +287273,7 @@ zF U2 ^ !zF0 xA8w
   (if (null idxs)
     (reverse acc)
     (let ((m (nth (car idxs) ms)))
-      (xa-mty-clip (cdr idxs) ms term cx (cons (if (or (xa-mty-sub-p m term cx) (xa-mty-same-adt-p m term cx)) m term) acc)))))
-
-;; True when member `m` applies the parameterized nominal that a bare `"struct:<n>"` pattern type names (the variant
-;; arm of a `(D T)` member): the bare name unifies with no instance, so the member keeps its own type arguments.
-(def xa-mty-same-adt-p (m term cx)
-  (let ((d (xa-gtyp-deref m (nth 0 cx))))
-    (and (stringp term) (pairp d) (equal (car d) "g") (pairp (cdr d)) (stringp (nth 1 d))
-         (equal term (cat "struct:" (nth 1 d))))))
+      (xa-mty-clip (cdr idxs) ms term cx (cons (if (xa-mty-sub-p m term cx) m term) acc)))))
 
 ;; Residual atoms of type `st` after the prior unguarded arm summaries `pri`, with its members: `(atoms . ms)`.
 (def xa-mty-residual (st pri cx)
@@ -287533,31 +287292,11 @@ zF U2 ^ !zF0 xA8w
 ;; `T`; returns `(type . dyn)`.
 (def xa-mty-binder-type (st rawt pri cx)
   (let* ((tr (xa-mty-ty-term rawt cx))
-         (term (xa-mty-open-adt (car tr) cx))
+         (term (car tr))
          (rs (xa-mty-residual st pri cx))
          (tms (xa-mty-members term (nth 0 cx)))
          (idxs (xa-mty-res-idx (car rs) (cdr rs) tms cx nil)))
     (xa-mty-join-all (xa-mty-clip idxs (cdr rs) term cx nil) term (nth 3 cx))))
-
-;; A bare `"struct:<n>"` naming a parameterized ADT with no effect parameter becomes `(n ? ...)`, so an `any` member
-;; clipped to a variant arm's type still reaches that ADT's accessors; any other type is returned unchanged.
-(def xa-mty-open-adt (term cx)
-  (let* ((n (if (and (stringp term) (> (len term) 7) (equal (sub term 0 7) "struct:")) (sub term 7 (len term)) ""))
-         (tm (if (equal n "") nil (xa-sb-get-val (cat " ?typmeta:" n) (nth 1 cx)))))
-    (if (and (pairp tm) (> (nth 0 tm) 0) (xa-mty-no-eff-params-p (nth 1 tm)))
-      (list "g" n (xa-mty-nils (nth 0 tm) nil))
-      term)))
-
-;; True when no declared parameter name carries the effect `!` prefix.
-(def xa-mty-no-eff-params-p (ps)
-  (cond
-    ((null ps) t)
-    ((and (stringp (car ps)) (> (len (car ps)) 0) (equal (at (car ps) 0) 33)) nil)
-    (t (xa-mty-no-eff-params-p (cdr ps)))))
-
-;; A list of `n` gradual (`nil`) type arguments.
-(def xa-mty-nils (n acc)
-  (if (> n 0) (xa-mty-nils (- n 1) (cons nil acc)) acc))
 
 ;; Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when it contributes
 ;; nothing (a closed record lacking the key under `req`/`dflt`, a non-map member); under `opt` such a record
@@ -290245,31 +289984,6 @@ zF U2 ^ !zF0 xA8w
       (cons "END\n")
       xa-join-rev)))
 
-;; Embedded-stdlib functions that compiler-generated code calls although the unit's source need not name them, so
-;; `alien-link`'s reference scan cannot list them as externs, as `(name . arity)` for a unit whose function table is
-;; `funs`: the variadic `apply` proper-list guard, and, when the unit defines the refined-container `pvec` loop, the
-;; private `pvec` readers that loop calls (`xa-ref-ctr-helper`).
-(def xa-xao-gen-std-refs (funs)
-  (let ((plp (list (cons "xa-std-proper-list-p" 1))))
-    (if (null (xa-sb-get "__xa_ref_all_pvec_l" funs))
-      plp
-      (cons (cons "xa-pvec-len" 1) (cons (cons "xa-pvec-ref" 2) plp)))))
-
-;; Seeds each generated stdlib callee of `refs` (`xa-xao-gen-std-refs`) that the module neither defines nor already
-;; imports as an extern.
-(def xa-xao-seed-gen-refs (refs mod)
-  (cond
-    ((null refs) mod)
-    ((not (null (xa-sb-get (car (car refs)) (xa-cmod-xcmfuns mod)))) (xa-xao-seed-gen-refs (cdr refs) mod))
-    (t (xa-xao-seed-gen-refs (cdr refs) (xa-xao-seed-externs (list (car refs)) mod)))))
-
-;; `extalist` with each generated stdlib callee of `refs` that `local-set` does not define added in front.
-(def xa-xao-gen-ref-externs (refs local-set extalist)
-  (cond
-    ((null refs) extalist)
-    ((not (null (xa-sb-get (car (car refs)) local-set))) (xa-xao-gen-ref-externs (cdr refs) local-set extalist))
-    (t (xa-xao-gen-ref-externs (cdr refs) local-set (cons (car refs) extalist)))))
-
 ;; Pre-populate the module's function and metadata tables with external sibling-module symbols, arities, uniqueness, and cap masks.
 ;; An extern value is `ar`, `(ar . umask)`, `(ar umask . cmask)` or (Wave-T18) `(ar umask cmask . bmask)`, whose borrow
 ;; mask is recorded under ` ?xb <name>` (cmask may then be 0).
@@ -291415,8 +291129,10 @@ zF U2 ^ !zF0 xA8w
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
-         (gen-refs (xa-xao-gen-std-refs (xa-cmod-xcmfuns mod1a)))
-         (mod1 (xa-rstl-lower-cmod (xa-xao-seed-gen-refs gen-refs mod1a)))
+         (mod1 (xa-rstl-lower-cmod
+                 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
+                   mod1a
+                   (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a))))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)))
          (mod1s0 (xa-shake-mod (xa-trm-keep-impls mod1u) nil))
          (mod1s (if (eq (xa-cmod-xcmfunord mod1s0) (xa-cmod-xcmfunord mod1u))
@@ -291425,7 +291141,9 @@ zF U2 ^ !zF0 xA8w
          (mod1f (xa-infer-fixparams mod1s))
          (mod1ty (xa-xao-eta-wrap-effpoly-mod (xa-infer-types-mod mod1f)))
          (local-set (xa-build-name-set (xa-cmod-xcmfunord mod1ty) nil))
-         (extalist1 (xa-xao-gen-ref-externs gen-refs local-set extalist))
+         (extalist1 (if (not (null (xa-sb-get "xa-std-proper-list-p" local-set)))
+                      extalist
+                      (cons (cons "xa-std-proper-list-p" 1) extalist)))
          (alias-metas (xa-append-fast ifm (xa-ta-own-metas mforms ifm)))
          (mv-ret-map (xa-xao-a64-mv-ret-map (xa-tgx-ext-items ifitems) alias-metas (map)))
          (ext-sigs (xa-xao-a64-ext-sigs-loop extalist1 local-set mv-ret-map (map)))
@@ -291707,8 +291425,10 @@ zF U2 ^ !zF0 xA8w
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
-         (gen-refs (xa-xao-gen-std-refs (xa-cmod-xcmfuns mod1a)))
-         (mod1 (xa-rstl-lower-cmod (xa-xao-seed-gen-refs gen-refs mod1a)))
+         (mod1 (xa-rstl-lower-cmod
+                 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
+                   mod1a
+                   (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a))))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)))
          (mod1s0 (xa-shake-mod (xa-trm-keep-impls mod1u) nil))
          (mod1s (if (eq (xa-cmod-xcmfunord mod1s0) (xa-cmod-xcmfunord mod1u))
@@ -291717,7 +291437,9 @@ zF U2 ^ !zF0 xA8w
          (mod1f (xa-infer-fixparams mod1s))
          (mod1ty (xa-xao-eta-wrap-effpoly-mod (xa-infer-types-mod mod1f)))
          (local-set (xa-build-name-set (xa-cmod-xcmfunord mod1ty) nil))
-         (extalist1 (xa-xao-gen-ref-externs gen-refs local-set extalist))
+         (extalist1 (if (not (null (xa-sb-get "xa-std-proper-list-p" local-set)))
+                      extalist
+                      (cons (cons "xa-std-proper-list-p" 1) extalist)))
          (alias-metas (xa-append-fast ifm (xa-ta-own-metas mforms ifm)))
          (mv-ret-map (xa-xao-a64-mv-ret-map (xa-tgx-ext-items ifitems) alias-metas (map)))
          (ext-sigs (xa-xao-a64-ext-sigs-loop extalist1 local-set mv-ret-map (map)))
@@ -292340,7 +292062,7 @@ zF U2 ^ !zF0 xA8w
                                  (xa-trm-impl-fn-p fname))))
               (stub (cond
                       ((and hasret keep-cap) (list 'def sthdr sp '-> rawret rawcap nil))
-                      (hasret (list 'def sthdr sp '-> rawret (xa-xif-null-body isgen params (nth 4 sig))))
+                      (hasret (list 'def sthdr sp '-> rawret nil))
                       ((and (> mv-cnt 1) keep-cap) (list 'def sthdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) rawcap nil))
                       ((> mv-cnt 1) (list 'def sthdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) nil))
                       (keep-cap (list 'def sthdr sp rawcap nil))
@@ -292353,17 +292075,6 @@ zF U2 ^ !zF0 xA8w
          (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-xif-param-count params 0))
            (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n"))))
       (t nil))))
-
-;; Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
-;; `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
-;; instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
-(def xa-xif-null-body (isgen params body)
-  (if (and isgen (null params) (pairp body) (null (cdr body)) (xa-xif-null-lit-p (car body))) (car body) nil))
-
-;; True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`.
-(def xa-xif-null-lit-p (b)
-  (and (pairp b) (symbolp (car b)) (equal (str (car b)) "__xa_vec_lit") (pairp (cdr b)) (null (cdr (cdr b)))
-       (numberp (nth 1 b)) (not (f64p (nth 1 b)))))
 
 ;; Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
 ;; seen name (even untyped) so later redefinitions shadow earlier typed signatures; a malformed (dotted or too-short)
@@ -292776,24 +292487,11 @@ zF U2 ^ !zF0 xA8w
          (mod5 (if (equal sname name) mod4 (xa-xif-record-gfn sname rawptypes rawret ret-ok fntps need-gen mod4)))
          (mod6 (xa-scan-record-fneff name fneff fneffdecl mod5))
          (ridx (xa-rest-marker-idx rawparams 0))
-         (mod6b (xa-xif-record-xnull name sname rawparams (nth 4 sig) mod6))
-         (mod7 (if (< ridx 0) mod6b (xa-xif-record-rest name ridx mod6b))))
+         (mod7 (if (< ridx 0) mod6 (xa-xif-record-rest name ridx mod6))))
     (if (equal sname name)
       mod7
       (let ((mod8 (xa-scan-record-fneff sname fneff fneffdecl mod7)))
         (if (< ridx 0) mod8 (xa-xif-record-rest sname ridx mod8))))))
-
-;; Records a sibling's generated nullary constructor, proven by its stub's tag-only body (`xa-xif-null-body`), under
-;; `" ?xnull:<name>"` = tag, which `xa-trdyn-null-ok-p` reads for a `(C)` call no local definition answers.
-(def xa-xif-record-xnull (name sname rawparams body mod)
-  (if (and (null rawparams) (pairp body) (null (cdr body)) (xa-xif-null-lit-p (car body)))
-    (let* ((tt (xa-cmod-typtbl mod))
-           (ft (if (null tt) nil (car tt)))
-           (st (if (null tt) nil (car (cdr tt))))
-           (k (nth 1 (car body)))
-           (st1 (xa-sb-put (cat " ?xnull:" (string-downcase name)) k st)))
-      (xa-cmod-set-typtbl mod (list ft (xa-sb-put (cat " ?xnull:" (string-downcase sname)) k st1))))
-    mod))
 
 ;; Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
 ;; the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
@@ -314440,79 +314138,9 @@ zF U2 ^ !zF0 xA8w
            (xa-acr-scan-a64-asm-refs (cdr insts) (if (stringp t3) (cons t3 acc) acc))))
         (t (xa-acr-scan-a64-asm-refs (cdr insts) acc))))))
 
-;; Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
-(def- xa-acr-feature-target (target node-p reactor-p)
-  (if (and node-p reactor-p)
-    target
-    (let* ((td (if (stringp target) (xa-tgt-lookup target) target))
-           (chain (xa-air-rt-target-chain target))
-           (r (if reactor-p chain (cons "acr-no-reactor" chain))))
-      (list (nth 0 td) (nth 1 td) (nth 2 td) (nth 3 td) (nth 4 td) (nth 5 td) (nth 6 td)
-        (if node-p r (cons "acr-no-node" r))))))
-
-;; Detect any visited routine from the reactor manifest, including UDP, Unix, signals and probe hooks.
-(def- xa-acr-reached-reactor-p (sigs visited)
-  (and (pairp sigs)
-       (or (xa-sb-has-p (car (car sigs)) visited)
-           (xa-acr-reached-reactor-p (cdr sigs) visited))))
-
-;; Stock node builtin labels may also be roots (e.g. address-taken aliases).
-(def- xa-acr-stock-node-ref-p (refs)
-  (and (pairp refs)
-       (or (equal (car refs) "rt_b_node_listen") (equal (car refs) "rt_b_node_connect")
-           (equal (car refs) "rt_clo_node_listen") (equal (car refs) "rt_clo_node_connect")
-           (xa-acr-stock-node-ref-p (cdr refs)))))
-
-;; Recognize any node routine or remote registration endpoint, even without a node builtin root.
-(def- xa-acr-reached-node-p (names)
-  (and (pairp names)
-       (or (xa-acr-p-starts-with-p (car names) "rt_acr_node_")
-           (equal (car names) "rt_acr_rmon_add")
-           (equal (car names) "rt_acr_rwatch_attach")
-           (xa-acr-reached-node-p (cdr names)))))
-
-;; Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
-;; independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
-(def- xa-acr-feature-reach (roots aliases bodies target node-p reactor-p)
-  (let* ((td (xa-acr-feature-target target node-p reactor-p))
-         (seen (xa-air-rt-raw-worklist roots (map) aliases bodies td (map)))
-         (node1 (or node-p (xa-acr-reached-node-p (map-keys seen))))
-         (reactor1 (or reactor-p node1 (xa-acr-reached-reactor-p (xa-acr-reactor-expected-sigs) seen))))
-    (if (and (equal node1 node-p) (equal reactor1 reactor-p))
-      (cons seen td)
-      (xa-acr-feature-reach roots aliases bodies target node1 reactor1))))
-
-;; Index reactor syscall stubs as graph leaves, so unused assembly does not escape AIR pruning.
-(def- xa-acr-reactor-asm-leaves (roots m)
-  (if (null roots)
-    m
-    (let ((nm (car (car roots))))
-      (xa-acr-reactor-asm-leaves (cdr roots) (xa-sb-put nm nm m)))))
-
-;; Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
-(def- xa-acr-optional-asm-leaves (m)
-  (xa-acr-reactor-asm-leaves (xa-acr-reactor-asm-roots t)
-    (xa-sb-put "rt_acr_sys_epoll_wait" "rt_acr_sys_epoll_wait" m)))
-
-;; Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
-(def- xa-acr-prune-asm-leaves (ir lbl-op leaves visited keep acc)
-  (if (null ir)
-    (reverse acc)
-    (let* ((ins (car ir))
-           (label (if (equal (car ins) lbl-op) (nth 1 ins) nil))
-           (keep1 (cond
-                    ((or (null label) (equal label "rt_acr_signal_return_failed")) keep)
-                    ((xa-sb-has-p label leaves) (xa-sb-has-p label visited))
-                    (t t))))
-      (xa-acr-prune-asm-leaves (cdr ir) lbl-op leaves visited keep1
-        (if keep1 (cons ins acc) acc)))))
-
-;; Closed ELF images retain only reachable optional syscall stubs.
-(def xa-acr-shake-asm (ir lbl-op shaken)
-  (xa-acr-prune-asm-leaves ir lbl-op (xa-acr-optional-asm-leaves (map)) (nth 2 shaken) t nil))
-
-;; Pre-shake optional ACR routines and builtin closure records from lowered AIR, ASM and relocations.
-;; Return (kept-rforms kept-data-norm visited optional-target); stock lowering keeps its original target.
+;; Pre-shake optional ACR Alien-S v2 routine forms and static .data bclo records before lowering.
+;; Returns (list kept-rforms kept-data-norm visited) containing every routine reachable from user code,
+;; bclo refs, handwritten ASM stubs, and non-bclo static .data relocations.
 (def xa-acr-shake-opt-bundle (opt-rforms data-norm asm-refs user-refs fn-lbl-map target)
   (let* ((ds (xa-acr-scan-data-bclos data-norm (map) nil))
          (bclo-m (car ds))
@@ -314521,17 +314149,12 @@ zF U2 ^ !zF0 xA8w
          (body-m (nth 0 maps))
          (alias-m0 (nth 1 maps))
          (alias-m1 (xa-acr-add-bclo-aliases (map-keys bclo-m) bclo-m alias-m0 alias-m0))
-         (alias-m (xa-acr-optional-asm-leaves
-                    (xa-acr-add-fnlbl-aliases (map-keys fn-lbl-map) fn-lbl-map alias-m0 alias-m1)))
+         (alias-m (xa-acr-add-fnlbl-aliases (map-keys fn-lbl-map) fn-lbl-map alias-m0 alias-m1))
          (wl0 (xa-rev-prepend asm-refs (xa-rev-prepend extra-relocs user-refs)))
-         ;; Object/linker clients (descriptor targets) are open-world, including --lib lifecycle and FFI.
-         ;; Only closed executables (legacy ISA targets) specialize the runtime's passive feature hooks.
-         (node-p (or (pairp target) (xa-acr-stock-node-ref-p wl0)))
-         (reach (xa-acr-feature-reach wl0 alias-m body-m target node-p node-p))
-         (visited (car reach))
+         (visited (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target (map)))
          (kept-rforms (xa-air-rt-raw-filter-forms opt-rforms visited nil))
          (kept-data (xa-acr-shake-data-norm data-norm visited alias-m0 nil)))
-    (list kept-rforms kept-data visited (cdr reach))))
+    (list kept-rforms kept-data visited)))
 
 ;; Compile user-forms with a validated optional manifest via sequential M4b Stage 1, untouched stock Stage 2,
 ;; live-lowered optional routines (zero x64 template lookup), Stage 3 user emission, and extended .data ELF finish.
@@ -318884,11 +318507,7 @@ zF U2 ^ !zF0 xA8w
               ;; [cap-acr-node] dispatch remote PIDs to rt_acr_node_send_remote. Node 0 is the local alias every
               ;; pid minted before node-listen carries, so it stays local after this node takes its id.
               (if (and (!= dst_node my_node) (!= dst_node 0))
-                (impl
-                  (acr-no-node
-                    (call-void "rt_fatal_str" (data "acr_d_node_msg_no_peer"))
-                    (ret (nil)))
-                  (portable (tailcall "rt_acr_node_send_remote" raw_pid dst_node msg))))
+                (tailcall "rt_acr_node_send_remote" raw_pid dst_node msg))
               (let ((mw i64 (val->i64 msg))
                     (pair_buf i64 (ptr->i64 (alloca 16)))
                     (imm i64 1)
@@ -319516,22 +319135,19 @@ zF U2 ^ !zF0 xA8w
                 (ret (true)))))
           ;; Remote PID: allocate unique ref, atomically register (ref, conn_gen) under peer write lock,
           ;; and send MON_REQ via the non-blocking epoll-reactor peer transport.
-          (let ((ref i64 (xadd i64 (i64->ptr (sym-addr "acr_rmon_next_ref")) 0 1)))
-            (impl
-              (acr-no-node (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3))
-              (portable
-                (let* ((my_lid i64 (and (load i64 (i64->ptr self_act) 0) 4294967295))
-                       (peer i64 (call "rt_w2p_peer_lookup" dst_node)))
-                  (if (or (== peer 0) (< (load-acq i64 (i64->ptr peer) 8) 0))
-                    (progn
-                      (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3)
-                      (ret (fix-word (shl ref 3)))))
-                  (call-void "rt_acr_reactor_ensure")
-                  (let ((rc i64 (call "rt_acr_node_send_mon_req" raw_pid dst_node peer my_node my_lid ref)))
-                    (if (< rc 0)
-                      (progn (call-void "rt_gc_oom") (ret (nil))))
-                    (if (== rc 0)
-                      (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3))))))
+          (let* ((my_lid i64 (and (load i64 (i64->ptr self_act) 0) 4294967295))
+                 (ref i64 (xadd i64 (i64->ptr (sym-addr "acr_rmon_next_ref")) 0 1))
+                 (peer i64 (call "rt_w2p_peer_lookup" dst_node)))
+            (if (or (== peer 0) (< (load-acq i64 (i64->ptr peer) 8) 0))
+              (progn
+                (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3)
+                (ret (fix-word (shl ref 3)))))
+            (call-void "rt_acr_reactor_ensure")
+            (let ((rc i64 (call "rt_acr_node_send_mon_req" raw_pid dst_node peer my_node my_lid ref)))
+              (if (< rc 0)
+                (progn (call-void "rt_gc_oom") (ret (nil))))
+              (if (== rc 0)
+                (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3)))
             (ret (fix-word (shl ref 3)))))))))
 
 ;; Return Alien-S v2 routines implementing the 7 ACR actor ABI entries and mailbox recv engine.
@@ -319553,44 +319169,6 @@ zF U2 ^ !zF0 xA8w
     ,@(xa-acr-rt-abi-recv-timeout)
     ,@(xa-acr-rt-abi-monitor)))
 
-;; Wrap the exit-signal cancellation site, which can only have work once the reactor is reachable.
-;; Each pending cell is a singleton visit task or nil to join two rebuilt children.
-(def- xa-acr-rt-gate-cancel (pending done hits)
-  (if (null pending)
-    (if (fx= hits 1) (car done) (error "ACR force-exit reactor hook changed"))
-    (let* ((task (car pending)) (rest (cdr pending)) (x (car task)))
-      (cond
-        ((null task)
-         (xa-acr-rt-gate-cancel rest (cons (cons (cadr done) (car done)) (cdr (cdr done))) hits))
-        ((equal x '(if (!= marked 0) (call-void "rt_acr_reactor_cancel_actor" target)))
-         (xa-acr-rt-gate-cancel rest (cons (list 'impl '(acr-no-reactor (progn)) (list 'portable x)) done)
-           (fx+ hits 1)))
-        ((pairp x)
-         (xa-acr-rt-gate-cancel (cons (list (car x)) (cons (list (cdr x)) (cons nil rest))) done hits))
-        (t (xa-acr-rt-gate-cancel rest (cons x done) hits))))))
-
-;; Preserve the demonitor header and capability check; without a transport no remote registration can exist.
-(def- xa-acr-rt-gate-demonitor (xs n head)
-  (if (fx= n 0)
-    (xa-rev-prepend head
-      (list (list 'impl '(acr-no-node (ret (true))) (cons 'portable xs))))
-    (xa-acr-rt-gate-demonitor (cdr xs) (fx- n 1) (cons (car xs) head))))
-
-;; Attach compile-time gates to the two passive observers supplied by the supervision runtime.
-(def- xa-acr-rt-gate-links (fs acc)
-  (if (null fs)
-    (reverse acc)
-    (let* ((f (car fs)) (nm (xa-air-rt-routine-name f)))
-      (xa-acr-rt-gate-links (cdr fs)
-        (cons (cond
-                ((equal nm "rt_acr_otp_force_exit") (xa-acr-rt-gate-cancel (list (list f)) nil 0))
-                ((equal nm "rt_acr_demonitor")
-                 (if (equal (nth 5 f) '(call-void "rt_w1s_chk_cap" 32))
-                   (xa-acr-rt-gate-demonitor f 6 nil)
-                   (error "ACR demonitor capability guard changed")))
-                (t f))
-          acc)))))
-
 ;; Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
 (def xa-acr-rt-forms ()
   (xa-acr-rt-concat
@@ -319599,7 +319177,7 @@ zF U2 ^ !zF0 xA8w
       (xa-acr-rt-core-routines)
       (xa-acr-rt-sched-routines)
       (xa-acr-rt-abi-routines)
-      (xa-acr-rt-gate-links (xa-acr-links-routines) nil)
+      (xa-acr-links-routines)
       (list (xa-air-rt-w1s-rt-gc-run-form-for t)))))
 
 ;; Return signature allowlist entries for fresh-TC, capture-pool, old-gen slab pool, and Linux vDSO helpers.
@@ -320182,25 +319760,13 @@ zF U2 ^ !zF0 xA8w
       (if (> dl 0)
         (let ((now i64 (call "rt_acr_now_ns")))
           (if (or (< now 0) (>= now dl)) (ret 1))))
-      (impl (acr-no-reactor (progn)) (portable
-        (if (>= epfd 0)
-          (if (> (call "rt_w1s_ppoll_fd" epfd 1 0) 0) (ret 1)))))
+      (if (>= epfd 0)
+        (if (> (call "rt_w1s_ppoll_fd" epfd 1 0) 0) (ret 1)))
       (ret 0))))
-
-;; Set the idle reclaimer's optional epoll fd; no shard state exists in the actor-only variant.
-(def- xa-acr-rt-core-idle-epfd ()
-  '(impl (acr-no-reactor (progn)) (portable
-    (let* ((shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
-           (wid i64 (load i64 (i64->ptr w) 72))
-           (sh i64 (if (and (!= shs 0) (>= wid 0)
-                            (< wid (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
-                     (+ shs (shl wid 7)) 0)))
-      (if (and (!= sh 0) (> (load-acq i64 (i64->ptr sh) 32) 0))
-        (set! epfd (load i64 (i64->ptr sh) 8)))))))
 
 ;; Emit the idle slab reclamation path.
 (def- xa-acr-rt-core-slab-idle ()
-  `(
+  '(
     ;; At idle, release excess slab pages outside the slab lock. Low caps also trim this worker's
     ;; magazine. Keep the global burst reserve warm unless the user explicitly requested a low cap. A slot is only
     ;; 4 KiB aligned (stack + nursery + 12 KiB), so only the whole pages inside it are dropped (rt_acr_madvise_inward).
@@ -320225,8 +319791,12 @@ zF U2 ^ !zF0 xA8w
              (gb i64 (sym-addr "acr_slab_batches"))
              (fp i64 (sym-addr "acr_slab_free"))
              (sp_buf i64 (ptr->i64 (alloca 256)))
-             (epfd i64 -1))
-        ,(xa-acr-rt-core-idle-epfd)
+             (shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
+             (wid i64 (load i64 (i64->ptr w) 72))
+             (sh i64 (if (and (!= shs 0) (>= wid 0)
+                              (< wid (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+                       (+ shs (shl wid 7)) 0))
+             (epfd i64 (if (and (!= sh 0) (> (load-acq i64 (i64->ptr sh) 32) 0)) (load i64 (i64->ptr sh) 8) -1)))
         ;; 1. Under small ALIEN_ACR_POOL_CAP (<= 16, including 0), trim this worker's hot slab magazine to pcap.
         (if (<= pcap 16)
           (let ((mslot i64 (+ (load i64 (i64->ptr w) 48) 124064)))
@@ -322039,13 +321609,12 @@ zF U2 ^ !zF0 xA8w
               (progn
                 (xadd i64 wp 32 1)
                 (ret 1)))))
-        (impl (acr-no-reactor (progn)) (portable
-          (if (== sf 2)
-            (let-mv ((_old2 i64) (claimed2 b1)) (cas i64 wp 176 2 0)
-              (if claimed2
-                (progn
-                  (xadd i64 wp 32 1)
-                  (ret 2))))))))
+        (if (== sf 2)
+          (let-mv ((_old2 i64) (claimed2 b1)) (cas i64 wp 176 2 0)
+            (if claimed2
+              (progn
+                (xadd i64 wp 32 1)
+                (ret 2))))))
       (ret 0))
 
     ;; Compatibility wrapper: claims any sleep mode (1 or 2) and returns 1 if claimed else 0.
@@ -322088,9 +321657,8 @@ zF U2 ^ !zF0 xA8w
       (attrs noguard)
       (if (== kind 1)
         (sys-void futex (+ w 32) 129 1 0 0 0)
-        (impl (acr-no-reactor (progn)) (portable
-          (if (== kind 2)
-            (call-void "rt_acr_reactor_kick_worker" w))))))
+        (if (== kind 2)
+          (call-void "rt_acr_reactor_kick_worker" w))))
 
     ;; Complete an already parked local waiter under the scheduler lock. As with the park commit,
     ;; w.lock protects state and runqueue membership; no cross-worker mailbox handoff is needed.
@@ -322312,7 +321880,7 @@ zF U2 ^ !zF0 xA8w
 
 ;; Emit pooled 4 KiB (16 KiB AArch64) closure-capture block allocation and bounded release.
 (def- xa-acr-rt-core-cap-pool ()
-  `(
+  '(
     ;; Return the standalone capture-block size (4 KiB x86-64, 16 KiB AArch64), matching rt_w2p_copy_capture.
     (routine "rt_acr_cap_pgz" () -> (i64)
       (attrs noguard)
@@ -322389,9 +321957,13 @@ zF U2 ^ !zF0 xA8w
       (let* ((pcap i64 (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0))
              (keep i64 (if (<= pcap 16) 0 4))
              (pgz i64 (call "rt_acr_cap_pgz"))
-             (epfd i64 -1)
+             (shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
+             (wid i64 (load i64 (i64->ptr w) 72))
+             (sh i64 (if (and (!= shs 0) (>= wid 0)
+                              (< wid (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+                       (+ shs (shl wid 7)) 0))
+             (epfd i64 (if (and (!= sh 0) (> (load-acq i64 (i64->ptr sh) 32) 0)) (load i64 (i64->ptr sh) 8) -1))
              (mslot i64 (+ (load i64 (i64->ptr w) 48) 127520)))
-        ,(xa-acr-rt-core-idle-epfd)
         (while (and (> (load i64 (i64->ptr mslot) 8) keep)
                     (!= (load i64 (i64->ptr mslot) 0) 0)
                     (== (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
@@ -323479,12 +323051,11 @@ zF U2 ^ !zF0 xA8w
         ;; Once marked dead under the mailbox lock, this list can only shrink.
         (if (!= (load-acq i64 (i64->ptr act) 176) 0)
           (call-void "rt_acr_propagate_links" act is_err))
-        (impl (acr-no-node (progn)) (portable
-          (let ((lid_r i64 (and (load i64 (i64->ptr act) 0) 4294967295)))
-            (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_rwatch_cnt")) 0) 0)
-              (call-void "rt_acr_rwatch_on_exit" lid_r is_err))
-            (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_rmon_head")) 0) 0)
-              (call-void "rt_acr_rmon_purge_watcher" lid_r)))))
+        (let ((lid_r i64 (and (load i64 (i64->ptr act) 0) 4294967295)))
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_rwatch_cnt")) 0) 0)
+            (call-void "rt_acr_rwatch_on_exit" lid_r is_err))
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_rmon_head")) 0) 0)
+            (call-void "rt_acr_rmon_purge_watcher" lid_r)))
         (if (or (!= imon 0) (!= mons 0))
           (let* ((nid i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0))
                  (lid i64 (and (load i64 (i64->ptr act) 0) 4294967295))
@@ -323620,14 +323191,13 @@ zF U2 ^ !zF0 xA8w
     (if (!= wake_peer_t 0)
       (call-void "rt_acr_wake_sleeping_peer" w))
     ;; Periodic non-blocking integrated epoll shard poll under CPU saturation (plus peer steal-poll every 64 ticks).
-    (impl (acr-no-reactor (progn)) (portable
-      (if (and (!= act 0) (== sim 0) (== (and tk 7) 0)
-               (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0) 0))
-        (progn
-          (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
-            (call-void "rt_acr_reactor_poll_shard" w 0 0 0 0))
-          (if (== (and tk 63) 0)
-            (call-void "rt_acr_reactor_steal_poll_peers" w 0 0 0))))))))
+    (if (and (!= act 0) (== sim 0) (== (and tk 7) 0)
+             (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0) 0))
+      (progn
+        (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
+          (call-void "rt_acr_reactor_poll_shard" w 0 0 0 0))
+        (if (== (and tk 63) 0)
+          (call-void "rt_acr_reactor_steal_poll_peers" w 0 0 0))))))
 
 ;; Build the idle recheck and sleep path.
 (def- xa-acr-rt-sched-worker-idle ()
@@ -323635,10 +323205,9 @@ zF U2 ^ !zF0 xA8w
   ;; flushes batched TC-attached delta, publishes w+176 = smode, rechecks local runq, shard waiters,
   ;; stealable peers, busy peer shards, bounds timeout for backlog/linger/busy-peers, and reclaims idle slabs.
   '(if (== act 0)
-    (let ((wseq_s i64 (load-acq i64 (i64->ptr w) 32)) (smode i64 1))
-      (impl (acr-no-reactor (progn)) (portable
-        (if (and (== sim 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
-          (set! smode 2))))
+    (let* ((wseq_s i64 (load-acq i64 (i64->ptr w) 32))
+           (has_wsh i64 (if (== sim 0) (call "rt_acr_reactor_shard_has_waiters" w) 0))
+           (smode i64 (if (!= has_wsh 0) 2 1)))
       ;; --acr --lib shutdown: an idle worker exits once rt_acr_lib_stop_threads raised the stop flag.
       (impl (acr-lib (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_lib_stopping")) 0) 0) (break))))
       (let* ((tdp ptr (i64->ptr (+ (load i64 (i64->ptr w) 48) 124112)))
@@ -323661,11 +323230,10 @@ zF U2 ^ !zF0 xA8w
               (continue))))
         ;; Dekker recheck for futex mode: if an epoll waiter arrived on our shard before cas(w+176, 0, 1),
         ;; abort futex sleep and loop to enter smode=2 (epoll_pwait).
-        (impl (acr-no-reactor (progn)) (portable
-          (if (and (== smode 1) (== sim 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
-            (progn
-              (store-rel i64 (i64->ptr w) 176 0)
-              (continue)))))
+        (if (and (== smode 1) (== sim 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
+          (progn
+            (store-rel i64 (i64->ptr w) 176 0)
+            (continue)))
         (let* ((lg_p i64 (+ (load i64 (i64->ptr w) 48) 124080))
                (lg i64 (load i64 (i64->ptr lg_p) 0))
                (mw i64 (if (and (!= (load-acq i64 (i64->ptr (sym-addr "acr_steal_enabled")) 0) 0)
@@ -323676,17 +323244,17 @@ zF U2 ^ !zF0 xA8w
               (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 1)
               (fence)))
           (set! act (call "rt_acr_try_steal" w))
-          (impl (acr-no-reactor (progn)) (portable
-            (if (and (== act 0) (== sim 0))
-              (progn
-                (store i64 (i64->ptr oa_i) 0 0)
-                (call-void "rt_acr_reactor_steal_poll_peers" w 1 oa_i pdl_i)
-                (set! act (load i64 (i64->ptr oa_i) 0))))))
+          (if (and (== act 0) (== sim 0))
+            (progn
+              (store i64 (i64->ptr oa_i) 0 0)
+              (call-void "rt_acr_reactor_steal_poll_peers" w 1 oa_i pdl_i)
+              (set! act (load i64 (i64->ptr oa_i) 0))))
           (if (!= act 0)
             (progn
               (if (!= cand 0) (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1))
               (store-rel i64 (i64->ptr w) 176 0))
             (let* ((seen i64 (load i64 (i64->ptr w) 168))
+                   (pdl i64 (load i64 (i64->ptr pdl_i) 0))
                    ;; A thief tracking a peer backlog or a stalled runnext actor (w+168 bit 1, set by
                    ;; rt_acr_try_steal) or still lingering after an idle wake naps at most 250 us, so it can rob
                    ;; once the backlog has persisted even if no enqueue wakes it.
@@ -323699,10 +323267,8 @@ zF U2 ^ !zF0 xA8w
                                               probing)
                                            0))
                                 1 0)))
-              (impl (acr-no-reactor (progn)) (portable
-                (let ((pdl i64 (load i64 (i64->ptr pdl_i) 0)))
-                  (if (and (> pdl 0) (or (== min_dl 0) (< pdl min_dl)))
-                    (set! min_dl pdl)))))
+              (if (and (> pdl 0) (or (== min_dl 0) (< pdl min_dl)))
+                (set! min_dl pdl))
               ;; Heading for an unbounded sleep: leave the probing role only now, already counted as a sleeper
               ;; (a handoff producer never sees this worker in neither count), then read every peer's runnext
               ;; under its lock, since a runnext handoff samples both counts without a fence
@@ -323737,7 +323303,7 @@ zF U2 ^ !zF0 xA8w
                     (if (and (> td 0) (or (== min_dl 0) (< td min_dl))) (set! min_dl td)))))
               (set! ran 0)
               (if (== smode 2)
-                (impl (acr-no-reactor (progn)) (portable
+                (progn
                   (store i64 (i64->ptr oa_i) 0 0)
                   (call-void "rt_acr_reactor_poll_shard" w 1 min_dl 1 oa_i)
                   (if (!= cand 0)
@@ -323746,7 +323312,7 @@ zF U2 ^ !zF0 xA8w
                       (store i64 (i64->ptr lg_p) 0 4)))
                   (store-rel i64 (i64->ptr w) 176 0)
                   (set! act (load i64 (i64->ptr oa_i) 0))
-                  (if (== act 0) (continue))))
+                  (if (== act 0) (continue)))
                 (progn
                   (if (> min_dl 0)
                     (let* ((sec i64 (udiv min_dl 1000000000))
@@ -323907,31 +323473,27 @@ zF U2 ^ !zF0 xA8w
   ;; prober burn a third of a core. At most one worker spins: each newly idle one takes over acr_idle_spinner and an
   ;; older spinner stops at once, since the worker that ran last most likely owns the next message's recipient. Several
   ;; spinners would only hold CPUs (and native main, an OS thread outside the pool) off the one serial critical path.
-  '(if (and (== act 0) (!= ran 0) (== sim 0))
-    (let ((spin_ok i64 1))
-      (impl (acr-no-reactor (progn)) (portable
-        (if (or (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
-                (!= (load i64 (i64->ptr pdl_i) 0) 0))
-          (set! spin_ok 0))))
-      (if (!= spin_ok 0)
-        (let ((sp i64 0)
-              (spa i64 (sym-addr "acr_idle_spinner")))
-          (xchg i64 (i64->ptr spa) 0 w)
-          (while (< sp 4096)
-            (if (or (!= (load-acq i64 (i64->ptr w) 80) 0)
-                    (!= (load-acq i64 (i64->ptr w) 8) 0)
-                    (!= (load-acq i64 (i64->ptr spa) 0) w)) (break))
-            (spin-hint)
-            (if (== (and sp 255) 255)
-              (progn
-                (set! act (call "rt_acr_try_steal" w))
-                (if (!= act 0) (break))))
-            (set! sp (+ sp 1)))
-          (let-mv ((_sp_old i64) (_sp_ok b1)) (cas i64 (i64->ptr spa) 0 w 0)
-            (if (and (== act 0)
-                     (or (!= (load-acq i64 (i64->ptr w) 80) 0)
-                         (!= (load-acq i64 (i64->ptr w) 8) 0)))
-              (continue))))))))
+  '(if (and (== act 0) (!= ran 0) (== sim 0)
+            (== (call "rt_acr_reactor_shard_has_waiters" w) 0)
+            (== (load i64 (i64->ptr pdl_i) 0) 0))
+    (let ((sp i64 0)
+          (spa i64 (sym-addr "acr_idle_spinner")))
+      (xchg i64 (i64->ptr spa) 0 w)
+      (while (< sp 4096)
+        (if (or (!= (load-acq i64 (i64->ptr w) 80) 0)
+                (!= (load-acq i64 (i64->ptr w) 8) 0)
+                (!= (load-acq i64 (i64->ptr spa) 0) w)) (break))
+        (spin-hint)
+        (if (== (and sp 255) 255)
+          (progn
+            (set! act (call "rt_acr_try_steal" w))
+            (if (!= act 0) (break))))
+        (set! sp (+ sp 1)))
+      (let-mv ((_sp_old i64) (_sp_ok b1)) (cas i64 (i64->ptr spa) 0 w 0)
+        (if (and (== act 0)
+                 (or (!= (load-acq i64 (i64->ptr w) 80) 0)
+                     (!= (load-acq i64 (i64->ptr w) 8) 0)))
+          (continue))))))
 
 ;; Assemble the worker loop with the original lexical scopes.
 (def- xa-acr-rt-sched-worker-loop ()
@@ -323941,17 +323503,14 @@ zF U2 ^ !zF0 xA8w
       (attrs noguard)
       (let ((tc i64 (tc-load base))
             (ts_i i64 (ptr->i64 (alloca 16)))
-            (oa_i i64 0)
-            (pdl_i i64 0)
+            (oa_i i64 (ptr->i64 (alloca 8)))
+            (pdl_i i64 (ptr->i64 (alloca 8)))
             ;; 1 while this idle worker is counted in acr_idle_nappers (from its first nap until it runs an actor or
             ;; sleeps without bound).
             (probing i64 0)
             ;; 1 once this worker has run an actor since it last slept: only then is a burst of follow-up work likely
             ;; enough to be worth the adaptive spin (a worker back from a nap or an idle wake just probes and naps).
             (ran i64 0))
-        (impl (acr-no-reactor (progn)) (portable
-          (set! oa_i (ptr->i64 (alloca 8)))
-          (set! pdl_i (ptr->i64 (alloca 8)))))
         (store i64 (i64->ptr w) 48 tc)
         (store i64 (i64->ptr (+ tc 122888)) 0 0)
         (store i64 (i64->ptr (+ tc 122896)) 0 w)
@@ -323965,7 +323524,20 @@ zF U2 ^ !zF0 xA8w
                 (sim i64 (load i64 (i64->ptr w) 184)))
             (call-void "rt_spin_lock" w)
             ,(xa-acr-rt-sched-worker-select)
-            ,(xa-acr-rt-sched-worker-poll)
+            ;; When local runq is empty, poll our integrated epoll shard and busy peers' shards before stealing/sleeping.
+            (store i64 (i64->ptr pdl_i) 0 0)
+            (if (and (== act 0) (== sim 0))
+              (progn
+                (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
+                  (progn
+                    (store i64 (i64->ptr oa_i) 0 0)
+                    (call-void "rt_acr_reactor_poll_shard" w 0 0 1 oa_i)
+                    (set! act (load i64 (i64->ptr oa_i) 0))))
+                (if (== act 0)
+                  (progn
+                    (store i64 (i64->ptr oa_i) 0 0)
+                    (call-void "rt_acr_reactor_steal_poll_peers" w 1 oa_i pdl_i)
+                    (set! act (load i64 (i64->ptr oa_i) 0))))))
             ;; Work-stealing: when local runq is empty, probe victims (rt_acr_try_steal gates on depth and progress).
             (if (== act 0)
               (set! act (call "rt_acr_try_steal" w)))
@@ -325656,23 +325228,6 @@ zF U2 ^ !zF0 xA8w
             (call-void "rt_acr_wake_stat" 0)
             (if (!= pairs 0) (call-void "rt_acr_wake_stat" 1))
             (if (!= rr 0) (call-void "rt_acr_wake_stat" 2))))))))
-
-;; Poll local and peer shards before stealing work; closed actor-only images have no shard deadlines.
-(def- xa-acr-rt-sched-worker-poll ()
-  '(impl (acr-no-reactor (progn)) (portable
-    (store i64 (i64->ptr pdl_i) 0 0)
-    (if (and (== act 0) (== sim 0))
-      (progn
-        (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
-          (progn
-            (store i64 (i64->ptr oa_i) 0 0)
-            (call-void "rt_acr_reactor_poll_shard" w 0 0 1 oa_i)
-            (set! act (load i64 (i64->ptr oa_i) 0))))
-        (if (== act 0)
-          (progn
-            (store i64 (i64->ptr oa_i) 0 0)
-            (call-void "rt_acr_reactor_steal_poll_peers" w 1 oa_i pdl_i)
-            (set! act (load i64 (i64->ptr oa_i) 0)))))))))
 
 ;; Return Alien-S v2 routines for message delivery, off-stack reaping, worker scheduling loop,
 ;; lazy scheduler startup, green-actor entry/catch, and preemption slow path.
@@ -328759,11 +328314,9 @@ zF U2 ^ !zF0 xA8w
         (store i64 (i64->ptr job) 56 rc)
         (store i64 (i64->ptr job) 88 0)
         (ret)))
-    ;; OP 9 is submitted only by the standalone dirty-I/O manifest's legacy fd wait.
-    ;; Bundled ACR uses the reactor instead; omit this path when the reactor is absent.
+    ;; OP 9: epoll_wait_fd (Linux epoll_create1/ctl/wait; Apple libSystem poll)
     (if (== op 9)
       (impl
-        (acr-no-reactor (progn))
         (apple
           (let ((pfd_i i64 (ptr->i64 (alloca 8))))
             (store i32 (i64->ptr pfd_i) 0 (trunc i32 arg0))
@@ -343740,7 +343293,7 @@ zF U2 ^ !zF0 xA8w
               ;; Live-lower only reachable optional Alien-S v2 runtime routines (never touching x64 templates).
               (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
               (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
-              (opt-fns0 (xa-air-rt-lower-routines opt-rforms (nth 3 shaken) merged-sigs))
+              (opt-fns0 (xa-air-rt-lower-routines opt-rforms "x86-64" merged-sigs))
               (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
               (_asm-ok (xa-acr-c-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
               (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
@@ -343760,8 +343313,7 @@ zF U2 ^ !zF0 xA8w
                   (opr (xa-acr-c-compile-opt-fns opt-fns opt-data merged-lbls opt-dm cmod0d sst2))
                   (cmod-opt (xa-cmod-upd (car opr) :code nil))
                   (sst-opt0 (cdr opr))
-                  (asm-live (xa-acr-shake-asm asm-norm 0 shaken))
-                  (sst-opt (if (null asm-live) sst-opt0 (xa-stream-add-ir asm-live 4194304 sst-opt0)))
+                  (sst-opt (if (null asm-norm) sst-opt0 (xa-stream-add-ir asm-norm 4194304 sst-opt0)))
                   ;; Stage 3: compile user functions (split top-init, parallel workers), verify post-RA CFG, emit init & ELF.
                   (f-sp (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod-opt) nil nil))
                   (fpr (xa-acr-c-compile-user-fns (car f-sp) (xa-air-mod-data lmod1) fn-lbl-map data-map cmod-opt o2-p preempt-p sst-opt 0))
@@ -345524,7 +345076,7 @@ zF U2 ^ !zF0 xA8w
               ;; Live-lower only reachable optional Alien-S v2 ACR routines for AArch64.
               (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
               (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
-              (opt-fns0 (xa-air-rt-lower-routines opt-rforms (nth 3 shaken) merged-sigs))
+              (opt-fns0 (xa-air-rt-lower-routines opt-rforms "aarch64" merged-sigs))
               (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
               (_asm-ok (xa-acr-a64-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
               (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
@@ -345575,8 +345127,7 @@ zF U2 ^ !zF0 xA8w
                   (cmod2 (xa-be-a64-cmod-reset-code (nth 1 opt-pl)))
                   ;; Stream AArch64 handwritten ASM IR chunk.
                   (asm-chunk (xa-be-a64-stream-finish-chunk
-                               (xa-be-a64-stream-add-fn-ir (xa-acr-shake-asm a64-asm-ir 'lbl shaken) 0
-                                 (xa-be-a64-stream-new 0 nil))))
+                               (xa-be-a64-stream-add-fn-ir a64-asm-ir 0 (xa-be-a64-stream-new 0 nil))))
                   ;; Synthesize init program and trampoline prefix chunk.
                   (ipr (xa-be-a64-init-program-ir cmod2 top-fn fn-lbl-map))
                   (modf (car ipr))
