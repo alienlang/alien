@@ -226,9 +226,6 @@
                  (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
     (values (ct-sel mask a0 b0) (ct-sel mask a1 b1) (ct-sel mask a2 b2) (ct-sel mask a3 b3) (ct-sel mask a4 b4)))
 
-  ;; Field zero.
-  (def- fe-zero () -> (values i64 i64 i64 i64 i64) (values 0 0 0 0 0))
-
   ;; Montgomery representation of 1 (2^260 mod P).
   (def- fe-one () -> (values i64 i64 i64 i64 i64)
     (values 16 4222124650659840 4503599627370495 4502500115742719 1048575))
@@ -366,6 +363,33 @@
          (g2 (fe-sqr gamma)) (g8 (fe-mulk g2 8)) (bx (fe-sub b4 x3)) (ab (fe-mul alpha bx)) (y3 (fe-sub ab g8)))
         (make-p256pt x3 y3 z3 (p256pt-inf p)))))
 
+  ;; Branch-free incomplete mixed addition p + (x2, y2) (8M + 3S) for a finite Jacobian p and an affine point with
+  ;; x2 != x(p); a coinciding x shows up as Z3 = 0.
+  (def- jac-madd-xy ((p P256Pt) (x2-0 i64) (x2-1 i64) (x2-2 i64) (x2-3 i64) (x2-4 i64)
+                     (y2-0 i64) (y2-1 i64) (y2-2 i64) (y2-3 i64) (y2-4 i64)) -> P256Pt
+    (pt-let p x1 y1 z1
+      (fe-let* (x1 y1 z1 x2 y2)
+        ((z1z1 (fe-sqr z1)) (u2 (fe-mul x2 z1z1)) (z1c (fe-mul z1 z1z1)) (s2 (fe-mul y2 z1c))
+         (h (fe-sub u2 x1)) (rr (fe-sub s2 y1)) (hh (fe-sqr h)) (hhh (fe-mul h hh))
+         (v (fe-mul x1 hh)) (r2 (fe-sqr rr)) (x3a (fe-sub r2 hhh)) (v2 (fe-mulk v 2))
+         (x3 (fe-sub x3a v2)) (vx (fe-sub v x3)) (ry (fe-mul rr vx)) (yh (fe-mul y1 hhh))
+         (y3 (fe-sub ry yh)) (z3 (fe-mul z1 h)))
+        (make-p256pt x3 y3 z3 0))))
+
+  ;; Branch-free incomplete Jacobian addition p + q (12M + 4S) for finite points with x(p) != x(q); a
+  ;; coinciding x shows up as Z3 = 0.
+  (def- jac-add-ct ((p P256Pt) (q P256Pt)) -> P256Pt
+    (pt-let p x1 y1 z1
+      (pt-let q x2 y2 z2
+        (fe-let* (x1 y1 z1 x2 y2 z2)
+          ((z1z1 (fe-sqr z1)) (z2z2 (fe-sqr z2)) (u1 (fe-mul x1 z2z2)) (u2 (fe-mul x2 z1z1))
+           (z2c (fe-mul z2 z2z2)) (s1 (fe-mul y1 z2c)) (z1c (fe-mul z1 z1z1)) (s2 (fe-mul y2 z1c))
+           (h (fe-sub u2 u1)) (rr (fe-sub s2 s1)) (hh (fe-sqr h)) (hhh (fe-mul h hh))
+           (v (fe-mul u1 hh)) (r2 (fe-sqr rr)) (x3a (fe-sub r2 hhh)) (v2 (fe-mulk v 2))
+           (x3 (fe-sub x3a v2)) (vx (fe-sub v x3)) (ry (fe-mul rr vx)) (sh (fe-mul s1 hhh))
+           (y3 (fe-sub ry sh)) (z12 (fe-mul z1 z2)) (z3 (fe-mul z12 h)))
+          (make-p256pt x3 y3 z3 0)))))
+
   ;; Complete a = -3 projective addition (Renes-Costello-Batina 2016, Algorithm 4); valid for P = Q and identities.
   (def- proj-add ((p P256Pt) (q P256Pt)) -> P256Pt
     (pt-let p x1 y1 z1
@@ -383,20 +407,6 @@
            (m7 (fe-mul xd zb)) (m8 (fe-mul t0b yd)) (y3 (fe-add m7 m8))
            (m9 (fe-mul t4 zb)) (m10 (fe-mul t3 t0b)) (z3 (fe-add m9 m10)))
           (make-p256pt x3 y3 z3 0)))))
-
-  ;; Complete a = -3 projective doubling (Renes-Costello-Batina 2016, Algorithm 6; 8M + 3S); identity-safe.
-  (def- proj-dbl ((p P256Pt)) -> P256Pt
-    (pt-let p x y z
-      (fe-let* (x y z)
-        ((b (fe-b)) (t0 (fe-sqr x)) (t1 (fe-sqr y)) (t2 (fe-sqr z)) (xy (fe-mul x y))
-         (t3 (fe-addl xy xy)) (xz (fe-mul x z)) (z3a (fe-mulk xz 2)) (bt2 (fe-mul b t2))
-         (y3a (fe-sub bt2 z3a)) (y3b (fe-mulk y3a 3)) (x3b (fe-sub t1 y3b)) (y3c (fe-addl t1 y3b))
-         (y3d (fe-mul x3b y3c)) (x3c (fe-mul x3b t3)) (t2b (fe-mulk t2 3))
-         (bz (fe-mul b z3a)) (z3b (fe-sub bz t2b)) (z3c (fe-sub z3b t0)) (z3d (fe-mulk z3c 3))
-         (t0b (fe-mulk t0 3)) (t0c (fe-sub t0b t2b)) (t0d (fe-mul t0c z3d))
-         (y3 (fe-add y3d t0d)) (yz (fe-mul y z)) (t0e (fe-addl yz yz))
-         (z3e (fe-mul t0e z3d)) (x3 (fe-sub x3c z3e)) (z3f (fe-mul t0e t1)) (z3 (fe-mulk z3f 4)))
-        (make-p256pt x3 y3 z3 0))))
 
   ;; Affine (x32 . y32) bytes of a finite projective point (one constant-time field inversion).
   (def- proj->bytes ((p P256Pt)) -> (pair str str)
@@ -419,8 +429,8 @@
   ;; Combining k*G = A_0 + 16(A_1 + 16(A_2 + 16 A_3)) uses the complete projective formulas.
 
   ;; Comb tables j = 0..7: entry (j, m) at index 80j + 10m holds x then y of (2m+1) * 2^(16j) * G (Montgomery).
-  (def- comb-tbl-lo () -> (vec i64)
-    #(
+  (def- comb-tbl-lo () -> i64-vec
+    (i64-vec-from-list (quote (
       859000078943169 3465582099921383 1726581271406943 1625533376047991 150658718847861 1466185490456744
       1189782786727410 597251050482574 3805765832181981 95794707978373 1118224510620274 2788900539727788
       3584174015545220 1264741929966983 115683400445943 1620665513443005 3439693246672972 825290406487162
@@ -528,11 +538,11 @@
       15304254266284 3810116464555211 2415164674386066 1117815518947365 990528156028442 194699099735808
       3528996307790585 3277573078839197 2278911258660434 4018487874692350 232126354379659 2589160592938824
       2247739052401387 3916112496737216 920021203709453 253685732553972
-      ))
+      ))))
 
   ;; Comb tables j = 8..15: entry (j, m) at index 80(j-8) + 10m, laid out as in comb-tbl-lo.
-  (def- comb-tbl-hi () -> (vec i64)
-    #(
+  (def- comb-tbl-hi () -> i64-vec
+    (i64-vec-from-list (quote (
       3417608525222486 897050768532136 992885727828396 1396356524922333 32265896205618 2034277824282287
       2079689927944310 3284532790315008 4430073952476677 177158294299166 926042784367426 2938923317772535
       3988688234242565 1120039623661316 72054282006328 2084760082716022 4443959719089943 2390830267045036
@@ -640,11 +650,11 @@
       280768706674926 3566526645444847 3598461995446464 1303247744790172 2502580938258570 122215600357225
       1766820209813917 86313902513227 1191126074269960 2324603088028726 256009415022827 376256873275556
       596666354921522 343565049430639 3719521040383366 65335105749633
-      ))
+      ))))
 
   ;; Odd multiples (2i+1) * G for i = 0..31 as affine Montgomery x then y at index 10i (wNAF-7 verification).
-  (def- godd-tbl () -> (vec i64)
-    #(
+  (def- godd-tbl () -> i64-vec
+    (i64-vec-from-list (quote (
       859000078943169 3465582099921383 1726581271406943 1625533376047991 150658718847861 1466185490456744
       1189782786727410 597251050482574 3805765832181981 95794707978373 1118224510620274 2788900539727788
       3584174015545220 1264741929966983 115683400445943 1620665513443005 3439693246672972 825290406487162
@@ -698,26 +708,26 @@
       309238979376743 3636431328466530 1682123101983614 163433344579635 4364639160350352 262595190577146
       1209162754409832 3364189456590554 230607397876413 3820914568461904 264233080961235 2300944443884672
       1844524229210769 129992608985029 85021090605993 4488543646216316 616680175274898 3219381848674193 9305585420633
-      ))
+      ))))
 
   ;; Five consecutive table limbs v[k..k+5) (public index).
-  (def- vec5 ((v (vec i64)) (k i64)) -> (values i64 i64 i64 i64 i64)
+  (def- vec5 ((v i64-vec) (k i64)) -> (values i64 i64 i64 i64 i64)
     (values (at v k) (at v (fx+ k 1)) (at v (fx+ k 2)) (at v (fx+ k 3)) (at v (fx+ k 4))))
 
   ;; Affine table entry (x at k, y at k+5) as a point with Z = 1.
-  (def- tbl-point ((v (vec i64)) (k i64)) -> P256Pt
+  (def- tbl-point ((v i64-vec) (k i64)) -> P256Pt
     (fe-let* () ((x (vec5 v k)) (y (vec5 v (fx+ k 5))) (one (fe-one))) (make-p256pt x y one 0)))
 
-  ;; Masked scan of all 8 entries of one comb table, keeping the limbs at base + 10m for m = a (0..7).
-  (def- comb-sel5 ((tbl (vec i64)) (base i64) (a i64) (m i64)
-                   (l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64)) -> (values i64 i64 i64 i64 i64)
+  ;; Masked scan of all 8 entries of one comb table, keeping the limb at base + 10m for m = a (0..7).
+  (def- comb-sel1 ((tbl i64-vec) (base i64) (a i64) (m i64) (l i64)) -> i64
     (if (fx> m 7)
-      (values l0 l1 l2 l3 l4)
-      (let ((mask (ct-eq-mask m a))
-            (k (fx+ base (fx* m 10))))
-        (comb-sel5 tbl base a (fx+ m 1) (ct-sel mask l0 (at tbl k)) (ct-sel mask l1 (at tbl (fx+ k 1)))
-                   (ct-sel mask l2 (at tbl (fx+ k 2))) (ct-sel mask l3 (at tbl (fx+ k 3)))
-                   (ct-sel mask l4 (at tbl (fx+ k 4)))))))
+      l
+      (comb-sel1 tbl base a (fx+ m 1) (ct-sel (ct-eq-mask m a) l (at tbl (fx+ base (fx* m 10)))))))
+
+  ;; Five limbs at base + 10a of one comb table for a secret a (0..7), each by a masked scan of all 8 entries.
+  (def- comb-sel5 ((tbl i64-vec) (base i64) (a i64)) -> (values i64 i64 i64 i64 i64)
+    (values (comb-sel1 tbl base a 0 0) (comb-sel1 tbl (fx+ base 1) a 0 0) (comb-sel1 tbl (fx+ base 2) a 0 0)
+            (comb-sel1 tbl (fx+ base 3) a 0 0) (comb-sel1 tbl (fx+ base 4) a 0 0)))
 
   ;; Nibble i (0 = least significant; public index) of the 32-byte big-endian scalar k32, 0 outside 0..63.
   (def- nib ((k32 str) (i i64)) -> i64
@@ -725,70 +735,80 @@
       0
       (fxand (fxshr (byte k32 (fx- 31 (fxshr i 1))) (fxshl (fxand i 1) 2)) 15)))
 
-  ;; Odd signed digit d_i of the odd scalar k32: 2 v - 15 for v = bits 4i+1..4i+4 (i < 63), else 2 (k >> 253) + 1.
-  (def- odd-digit ((k32 str) (i i64)) -> i64
-    (let ((v (fxor (fxshr (nib k32 i) 1) (fxshl (fxand (nib k32 (fx+ i 1)) 1) 3))))
+  ;; Limb q (public index; 0 above the top limb) of the five-limb scalar k.
+  (def- limb-at ((q i64) (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)) -> i64
+    (case q (0 k0) (1 k1) (2 k2) (3 k3) (4 k4) (else 0)))
+
+  ;; Odd signed digit d_i of the odd five-limb scalar k: v = bits 4i+1..4i+4 (public position, bits above 255
+  ;; read as zero), d_i = 2 v - 15 for i < 63, else 2 v + 1 = 2 (k >> 253) + 1.
+  (def- odd-digit ((k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (i i64)) -> i64
+    (let* ((p (fx+ (fxshl i 2) 1))
+           (q (fx/ p 52))
+           (o (fx- p (fx* q 52)))
+           (lo (fxshr (limb-at q k0 k1 k2 k3 k4) o))
+           (hi (fxshl (fxand (limb-at (fx+ q 1) k0 k1 k2 k3 k4) 15) (fx- 52 o)))
+           (v (fxand (fxor lo hi) 15)))
       (if (fx< i 63) (fx- (fxshl v 1) 15) (fx+ (fxshl v 1) 1))))
 
   ;; Affine table point d * T_j[|d|] for an odd digit d, by masked lookup and branch-free negation of y.
-  (def- comb-point ((tbl (vec i64)) (base i64) (d i64)) -> P256Pt
+  (def- comb-point ((tbl i64-vec) (base i64) (d i64)) -> P256Pt
     (let* ((s (fxshr d 8))
            (a (fxshr (fx- (fxxor d s) s) 1)))
       (fe-let* ()
-        ((x (comb-sel5 tbl base a 0 0 0 0 0 0)) (yp (comb-sel5 tbl (fx+ base 5) a 0 0 0 0 0 0))
+        ((x (comb-sel5 tbl base a)) (yp (comb-sel5 tbl (fx+ base 5) a))
          (yn (fe-neg yp)) (y (fe-csel s yp yn)) (one (fe-one)))
         (make-p256pt x y one 0))))
 
-  ;; acc + d * T_j[|d|] by masked lookup, branch-free negation and incomplete mixed addition (8M + 3S).
-  (def- comb-step ((tbl (vec i64)) (base i64) (d i64) (acc P256Pt)) -> P256Pt
+  ;; acc + d * T_j[|d|] by masked lookup, branch-free negation of y and incomplete mixed addition.
+  (def- comb-step ((tbl i64-vec) (base i64) (d i64) (acc P256Pt)) -> P256Pt
     (let* ((s (fxshr d 8))
            (a (fxshr (fx- (fxxor d s) s) 1)))
-      (pt-let acc x1 y1 z1
-        (fe-let* (x1 y1 z1)
-          ((x2 (comb-sel5 tbl base a 0 0 0 0 0 0)) (yp (comb-sel5 tbl (fx+ base 5) a 0 0 0 0 0 0))
-           (yn (fe-neg yp)) (y2 (fe-csel s yp yn))
-           (z1z1 (fe-sqr z1)) (u2 (fe-mul x2 z1z1)) (z1c (fe-mul z1 z1z1)) (s2 (fe-mul y2 z1c))
-           (h (fe-sub u2 x1)) (rr (fe-sub s2 y1)) (hh (fe-sqr h)) (hhh (fe-mul h hh))
-           (v (fe-mul x1 hh)) (r2 (fe-sqr rr)) (x3a (fe-sub r2 hhh)) (v2 (fe-mulk v 2))
-           (x3 (fe-sub x3a v2)) (vx (fe-sub v x3)) (ry (fe-mul rr vx)) (yh (fe-mul y1 hhh))
-           (y3 (fe-sub ry yh)) (z3 (fe-mul z1 h)))
-          (make-p256pt x3 y3 z3 0)))))
+      (fe-let* ()
+        ((x2 (comb-sel5 tbl base a)) (yp (comb-sel5 tbl (fx+ base 5) a))
+         (yn (fe-neg yp)) (y2 (fe-csel s yp yn)))
+        (jac-madd-xy acc x2 y2))))
 
   ;; Accumulator A_g over comb tables j..15 (tables 0..7 live in lo, 8..15 in hi).
-  (def- comb-acc ((lo (vec i64)) (hi (vec i64)) (k32 str) (g i64) (j i64) (acc P256Pt)) -> P256Pt
+  (def- comb-acc ((lo i64-vec) (hi i64-vec) (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (g i64) (j i64)
+                  (acc P256Pt)) -> P256Pt
     (if (fx> j 15)
       acc
-      (comb-acc lo hi k32 g (fx+ j 1)
-                (comb-step (if (fx< j 8) lo hi) (fx* (fxand j 7) 80) (odd-digit k32 (fx+ (fxshl j 2) g)) acc))))
+      (comb-acc lo hi k0 k1 k2 k3 k4 g (fx+ j 1)
+                (comb-step (if (fx< j 8) lo hi) (fx* (fxand j 7) 80) (odd-digit k0 k1 k2 k3 k4 (fx+ (fxshl j 2) g))
+                           acc))))
 
-  ;; Accumulator A_g as a projective point: table-0 start, 15 mixed additions, then (X*Z : Y : Z^3).
-  (def- comb-group ((lo (vec i64)) (hi (vec i64)) (k32 str) (g i64)) -> P256Pt
-    (let ((p (comb-acc lo hi k32 g 1 (comb-point lo 0 (odd-digit k32 g)))))
-      (pt-let p x y z
-        (fe-let* (x y z) ((xz (fe-mul x z)) (zz (fe-sqr z)) (z3 (fe-mul zz z))) (make-p256pt xz y z3 0)))))
+  ;; Accumulator A_g as a Jacobian point: table-0 start then 15 mixed additions.
+  (def- comb-group ((lo i64-vec) (hi i64-vec) (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (g i64)) -> P256Pt
+    (comb-acc lo hi k0 k1 k2 k3 k4 g 1 (comb-point lo 0 (odd-digit k0 k1 k2 k3 k4 g))))
 
-  ;; Four complete projective doublings (multiply by 16).
-  (def- proj-dbl4 ((p P256Pt)) -> P256Pt
-    (proj-dbl (proj-dbl (proj-dbl (proj-dbl p)))))
+  ;; Jacobian (X : Y : Z) to projective (X*Z : Y : Z^3).
+  (def- jac->proj ((p P256Pt)) -> P256Pt
+    (pt-let p x y z
+      (fe-let* (x y z) ((xz (fe-mul x z)) (zz (fe-sqr z)) (z3 (fe-mul zz z))) (make-p256pt xz y z3 0))))
 
-  ;; The odd scalar k' (k, or N - k when k is even) as 32 bytes, and the mask -1 when k was even (branch-free).
-  (def- comb-odd ((k32 str)) -> (pair str i64)
+  ;; Four Jacobian doublings (multiply by 16) of a finite point.
+  (def- jac-dbl4 ((p P256Pt)) -> P256Pt
+    (jac-dbl (jac-dbl (jac-dbl (jac-dbl p)))))
+
+  ;; The odd scalar k' (k, or N - k when k is even) as five limbs, then the mask -1 when k was even (branch-free).
+  (def- comb-odd ((k32 str)) -> (values i64 i64 i64 i64 i64 i64)
     (fe-let* ()
-      ((kl (be32-limbs k32 0)) (even :s (fx- (fxand kl-0 1) 1)) (nk (sn-neg kl)) (ko (fe-csel even kl nk))
-       (kb :s (limbs-be32 ko)))
-      (cons kb even)))
+      ((kl (be32-limbs k32 0)) (even :s (fx- (fxand kl-0 1) 1)) (nk (sn-neg kl)) (ko (fe-csel even kl nk)))
+      (values ko even)))
 
-  ;; k*G for a 32-byte big-endian scalar 1 <= k < N as a projective point, in constant time.
+  ;; k*G for a 32-byte big-endian scalar 1 <= k < N as a projective point, in constant time. The partial
+  ;; sums S_3 = A_3, S_2 = 16 S_3 + A_2, S_1 = 16 S_2 + A_1 are odd multiples of G of magnitude below 2^254,
+  ;; so the Jacobian doublings and incomplete additions up to S_1 meet no exceptional case; only the final
+  ;; 16 S_1 + A_0 (where 16 S_1 - A_0 may equal +-N) uses the complete projective addition.
   (def- comb-mul ((k32 str)) -> P256Pt
-    (let* ((lo (comb-tbl-lo))
-           (hi (comb-tbl-hi))
-           (ko (comb-odd k32))
-           (kk (car ko))
-           (s2 (proj-add (proj-dbl4 (comb-group lo hi kk 3)) (comb-group lo hi kk 2)))
-           (s1 (proj-add (proj-dbl4 s2) (comb-group lo hi kk 1)))
-           (s0 (proj-add (proj-dbl4 s1) (comb-group lo hi kk 0))))
-      (pt-let s0 x y z
-        (fe-let* (x y z) ((yn (fe-neg y)) (yo (fe-csel (cdr ko) y yn))) (make-p256pt x yo z 0)))))
+    (bind ((k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (even i64)) (comb-odd k32)
+      (let* ((lo (comb-tbl-lo))
+             (hi (comb-tbl-hi))
+             (s2 (jac-add-ct (jac-dbl4 (comb-group lo hi k0 k1 k2 k3 k4 3)) (comb-group lo hi k0 k1 k2 k3 k4 2)))
+             (s1 (jac-add-ct (jac-dbl4 s2) (comb-group lo hi k0 k1 k2 k3 k4 1)))
+             (s0 (proj-add (jac->proj (jac-dbl4 s1)) (jac->proj (comb-group lo hi k0 k1 k2 k3 k4 0)))))
+        (pt-let s0 x y z
+          (fe-let* (x y z) ((yn (fe-neg y)) (yo (fe-csel even y yn))) (make-p256pt x yo z 0))))))
 
   ;; Affine (x32 . y32) of k*G through the comb, for a 32-byte scalar 1 <= k < N.
   (def p256-base-mul-comb ((k32 str)) -> (pair str str)
@@ -906,12 +926,12 @@
   ;; with masked selects only; d and e stay in (-2M, M) by folding M into every batch update.
 
   ;; Radix-2^26 limbs of P.
-  (def- mod26-p () -> (vec i64)
-    #(67108863 67108863 67108863 262143 0 0 0 1024 67043328 4194303))
+  (def- mod26-p () -> i64-vec
+    (i64-vec-from-list (quote (67108863 67108863 67108863 262143 0 0 0 1024 67043328 4194303))))
 
   ;; Radix-2^26 limbs of N.
-  (def- mod26-n () -> (vec i64)
-    #(6497617 41070783 32001851 45522014 62711546 67108863 67108863 1023 67043328 4194303))
+  (def- mod26-n () -> i64-vec
+    (i64-vec-from-list (quote (6497617 41070783 32001851 45522014 62711546 67108863 67108863 1023 67043328 4194303))))
 
   ;; Remaining of 26 half-delta divsteps (delta = 2 * half-integer delta) on the low limbs f, g, tracking the
   ;; transition matrix (u v q r) with 2^26 (f', g') = (u f + v g, q f + r g); returns (delta u v q r).
@@ -945,7 +965,7 @@
             (upd-fg st u v q r (fx+ j 1) (fxshr af 26) (fxshr ag 26)))))))
 
   ;; d, e <- (u d + v e + md M) / 2^26, (q d + r e + me M) / 2^26 in place on st[20..30) and st[30..40).
-  (def- upd-de ((st !i64-vec) (m (vec i64)) (u i64) (v i64) (q i64) (r i64) (md i64) (me i64) (j i64) (cd i64)
+  (def- upd-de ((st !i64-vec) (m i64-vec) (u i64) (v i64) (q i64) (r i64) (md i64) (me i64) (j i64) (cd i64)
                 (ce i64)) -> !i64-vec
     (if (fx> j 9)
       (let (((st !i64-vec) (put st 29 cd)))
@@ -963,7 +983,7 @@
 
   ;; Remaining safegcd batches k..22: divsteps on the low limbs, then the f, g and d, e updates, where md, me add
   ;; M for negative d, e and cancel the low limb (minv = M^-1 mod 2^26).
-  (def- inv-batch ((st !i64-vec) (m (vec i64)) (minv i64) (k i64) (delta i64)) -> !i64-vec
+  (def- inv-batch ((st !i64-vec) (m i64-vec) (minv i64) (k i64) (delta i64)) -> !i64-vec
     (if (fx>= k 23)
       st
       (bind ((nd i64) (u i64) (v i64) (q i64) (r i64)) (divsteps 0 delta (at st 0) (at st 10) 1 0 0 1)
@@ -982,7 +1002,7 @@
           (inv-batch st m minv (fx+ k 1) nd)))))
 
   ;; d <- d + (M & mask) (sel = 0) or d <- mask ? -d : d (sel = 1) on st[20..30), carry-normalized in place.
-  (def- inv-fix ((st !i64-vec) (m (vec i64)) (mask i64) (sel i64) (j i64) (c i64)) -> !i64-vec
+  (def- inv-fix ((st !i64-vec) (m i64-vec) (mask i64) (sel i64) (j i64) (c i64)) -> !i64-vec
     (if (fx> j 9)
       st
       (let* ((dj (at st (fx+ j 20)))
@@ -990,7 +1010,7 @@
         (inv-fix (put st (fx+ j 20) (if (fx= j 9) t (fxand t 67108863))) m mask sel (fx+ j 1) (fxshr t 26)))))
 
   ;; Load f = M, g = a (radix-2^26), d = 0 and e = 1 into a fresh 40-slot buffer.
-  (def- inv-load ((st !i64-vec) (m (vec i64)) (j i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> !i64-vec
+  (def- inv-load ((st !i64-vec) (m i64-vec) (j i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> !i64-vec
     (if (fx> j 9)
       (put st 30 1)
       (let* ((w (case (fxshr j 1) (0 a0) (1 a1) (2 a2) (3 a3) (else a4)))
@@ -999,7 +1019,7 @@
         (inv-load (put st (fx+ j 10) lj) m (fx+ j 1) a0 a1 a2 a3 a4))))
 
   ;; Constant-time inverse a^-1 mod M of a canonical a in [1, M) (standard domain, canonical result).
-  (def- ct-inv ((m (vec i64)) (minv i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+  (def- ct-inv ((m i64-vec) (minv i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
     (let* (((st !i64-vec) (inv-batch (inv-load (i64-vec-make 40 0) m 0 a0 a1 a2 a3 a4) m minv 0 1))
            (sf (fxshr (at st 9) 59))
            (sd (fxshr (at st 29) 59))
@@ -1170,13 +1190,20 @@
     (pt-let p x y z
       (fe-let* (x y z) ((yn (fe-neg y))) (make-p256pt x yn z (p256pt-inf p)))))
 
-  ;; Finish a checked addition: h = 0 means equal x (double when r = 0, else infinity).
-  (def- add-pick ((p P256Pt) (hz i64) (rz i64) (x-0 i64) (x-1 i64) (x-2 i64) (x-3 i64) (x-4 i64)
-                  (y-0 i64) (y-1 i64) (y-2 i64) (y-3 i64) (y-4 i64)
-                  (z-0 i64) (z-1 i64) (z-2 i64) (z-3 i64) (z-4 i64)) -> P256Pt
+  ;; True iff Jacobian points p and q with equal x also have equal y (y1 z2^3 = y2 z1^3).
+  (def- jac-same-y ((p P256Pt) (q P256Pt)) -> bool
+    (pt-let p x1 y1 z1
+      (pt-let q x2 y2 z2
+        (fe-let* (y1 z1 y2 z2)
+          ((a2 (fe-sqr z2)) (a3 (fe-mul a2 z2)) (s1 (fe-mul y1 a3)) (b2 (fe-sqr z1)) (b3 (fe-mul b2 z1))
+           (s2 (fe-mul y2 b3)) (ok :s (fe-eq s1 s2)))
+          (and ok)))))
+
+  ;; Resolve an incomplete addition result r of public p + q: Z3 = 0 means equal x, so double or return infinity.
+  (def- add-fix ((p P256Pt) (q P256Pt) (r P256Pt)) -> P256Pt
     (cond
-      ((fx= hz 0) (make-p256pt x-0 x-1 x-2 x-3 x-4 y-0 y-1 y-2 y-3 y-4 z-0 z-1 z-2 z-3 z-4 0))
-      ((fx= rz -1) (jac-dbl p))
+      ((not (fe-eq (p256pt-z0 r) (p256pt-z1 r) (p256pt-z2 r) (p256pt-z3 r) (p256pt-z4 r) 0 0 0 0 0)) r)
+      ((jac-same-y p q) (jac-dbl p))
       (t (jac-inf))))
 
   ;; Checked Jacobian addition p + q for public points, handling infinity, doubling and inverse inputs.
@@ -1184,33 +1211,14 @@
     (cond
       ((fx= (p256pt-inf p) -1) q)
       ((fx= (p256pt-inf q) -1) p)
-      (t
-       (pt-let p x1 y1 z1
-         (pt-let q x2 y2 z2
-           (fe-let* (x1 y1 z1 x2 y2 z2)
-             ((z1z1 (fe-sqr z1)) (z2z2 (fe-sqr z2)) (u1 (fe-mul x1 z2z2)) (u2 (fe-mul x2 z1z1))
-              (z2c (fe-mul z2 z2z2)) (s1 (fe-mul y1 z2c)) (z1c (fe-mul z1 z1z1)) (s2 (fe-mul y2 z1c))
-              (h (fe-sub u2 u1)) (rr (fe-sub s2 s1)) (hh (fe-sqr h)) (hhh (fe-mul h hh))
-              (v (fe-mul u1 hh)) (r2 (fe-sqr rr)) (x3a (fe-sub r2 hhh)) (v2 (fe-mulk v 2))
-              (x3 (fe-sub x3a v2)) (vx (fe-sub v x3)) (ry (fe-mul rr vx)) (sh (fe-mul s1 hhh))
-              (y3 (fe-sub ry sh)) (z12 (fe-mul z1 z2)) (z3 (fe-mul z12 h))
-              (hc (fe-canon h)) (rc (fe-canon rr)) (hz :s (ct-zero-mask hc)) (rz :s (ct-zero-mask rc)))
-             (add-pick p hz rz x3 y3 z3)))))))
+      (t (add-fix p q (jac-add-ct p q)))))
 
   ;; Checked mixed addition p + q for a public affine q (Z = 1), handling infinity, doubling and inverses.
   (def- jac-madd-chk ((p P256Pt) (q P256Pt)) -> P256Pt
     (if (fx= (p256pt-inf p) -1)
       q
-      (pt-let p x1 y1 z1
-        (pt-let q x2 y2 z2
-          (fe-let* (x1 y1 z1 x2 y2)
-            ((z1z1 (fe-sqr z1)) (u2 (fe-mul x2 z1z1)) (z1c (fe-mul z1 z1z1)) (s2 (fe-mul y2 z1c))
-             (h (fe-sub u2 x1)) (rr (fe-sub s2 y1)) (hh (fe-sqr h)) (hhh (fe-mul h hh))
-             (v (fe-mul x1 hh)) (r2 (fe-sqr rr)) (x3a (fe-sub r2 hhh)) (v2 (fe-mulk v 2))
-             (x3 (fe-sub x3a v2)) (vx (fe-sub v x3)) (ry (fe-mul rr vx)) (yh (fe-mul y1 hhh))
-             (y3 (fe-sub ry yh)) (z3 (fe-mul z1 h)) (hc (fe-canon h)) (rc (fe-canon rr)) (hz :s (ct-zero-mask hc))
-             (rz :s (ct-zero-mask rc)))
-            (add-pick p hz rz x3 y3 z3))))))
+      (add-fix p q (jac-madd-xy p (p256pt-x0 q) (p256pt-x1 q) (p256pt-x2 q) (p256pt-x3 q) (p256pt-x4 q)
+                                (p256pt-y0 q) (p256pt-y1 q) (p256pt-y2 q) (p256pt-y3 q) (p256pt-y4 q)))))
 
   ;; w bits of the 5-limb scalar in lv starting at bit pos (bits above 255 read as zero).
   (def- bits-at ((lv i64-vec) (pos i64) (w i64)) -> i64
@@ -1246,11 +1254,11 @@
     (if (fx< d 0) (pt-neg (at qt (fxshr (fx- 0 d) 1))) (at qt (fxshr d 1))))
 
   ;; Signed affine point for a non-zero odd wNAF digit d from the 32-entry odd-multiple G table.
-  (def- g-entry ((gt (vec i64)) (d i64)) -> P256Pt
+  (def- g-entry ((gt i64-vec) (d i64)) -> P256Pt
     (if (fx< d 0) (pt-neg (tbl-point gt (fx* (fxshr (fx- 0 d) 1) 10))) (tbl-point gt (fx* (fxshr d 1) 10))))
 
   ;; Interleaved double-and-add over bit positions i..0 accumulating u1*G + u2*Q.
-  (def- vfy-loop ((qt (vec P256Pt)) (gt (vec i64)) (wq i64-vec) (wg i64-vec) (i i64) (acc P256Pt)) -> P256Pt
+  (def- vfy-loop ((qt (vec P256Pt)) (gt i64-vec) (wq i64-vec) (wg i64-vec) (i i64) (acc P256Pt)) -> P256Pt
     (if (fx< i 0)
       acc
       (let* ((a1 (if (fx= (p256pt-inf acc) 0) (jac-dbl acc) acc))

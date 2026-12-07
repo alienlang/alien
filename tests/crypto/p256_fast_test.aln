@@ -117,13 +117,17 @@
       (record (equal (p/p256-godd-entry i) (p/p256-base-mul-ladder (be32 (+ (* 2 i) 1))))
         (cat "godd table entry " (str i)) tl))))
 
+;; The unique odd scalar whose comb partial sums satisfy 16 S_1 - A_0 = N (the final combine addition doubles).
+(def- comb-doubling-scalar () -> int
+  (uint (h2b "ffe1ffe1001e001effe1ffe1ffe1ffe1bcf8fab3a7099e9af3a7cadcfc7d254f")))
+
 ;; Edge scalars exercising digit recoding (both parities, all-ones nibbles, N-1, N-2, 2^255 neighbours).
 (def- edge-scalars () -> (list int)
   (let ((n (order)))
     (list 1 2 3 4 15 16 17 31 32 33 255 256 65535 65536 65537 (pow2 64) (- (pow2 128) 1) (pow2 128)
           (- (pow2 252) 1) (pow2 252) (+ (pow2 252) 1) (- (pow2 255) 1) (pow2 255) (+ (pow2 255) 1)
           (/ (- n 1) 2) (/ (+ n 1) 2) (- n 17) (- n 16) (- n 15) (- n 3) (- n 2) (- n 1)
-          (- (pow2 256) (pow2 224) 1))))
+          (- (pow2 256) (pow2 224) 1) (comb-doubling-scalar) (- n (comb-doubling-scalar)))))
 
 ;; Pseudo-random scalar i (SHA-256 chain reduced into [1, N)).
 (def- rand-scalar ((i i64)) -> int
@@ -220,6 +224,44 @@
       (record (not (vfy comp-flip h r s)) "edge: wrong-parity compressed key rejected")
       (record (vfy pub (cat h (c/sha256 "tail")) r s) "edge: long digest truncated to 256 bits")
       (record (not (vfy (ok-or (p/p256-public-key (be32 (rand-scalar 9002))) "") h r s)) "edge: other key rejected"))))
+
+;; Verification with u1 = u2 = k/2 against Q = G and Q = -G: for d = 1, digest z = r and s = 2r/k form a valid
+;; signature with R = kG whose interleaved loop doubles (Q = G) or cancels to infinity (Q = -G) on its first
+;; G addition when the wNAF digits coincide (k = 2, 6, 254); a pseudo-random k checks the generic path.
+(def- check-collision ((k int) (tl Tally)) -> Tally
+  (let* ((n (order))
+         (r (mod (uint (car (p/p256-base-mul-ladder (be32 k)))) n))
+         (s (mod (* (* 2 r) (modpow k (- n 2) n 1)) n))
+         (g (ok-or (p/p256-public-key (be32 1)) ""))
+         (neg-g (ok-or (p/p256-public-key (be32 (- n 1))) ""))
+         (tag (cat " k=" (str k))))
+    (->> tl
+      (record (vfy g (be32 r) r s) (cat "collision: u1 = u2 with Q = G verifies" tag))
+      (record (not (vfy g (be32 r) r (mod (+ s 1) n))) (cat "collision: perturbed s rejected" tag))
+      (record (equal (p/p256-verify-digest neg-g (be32 r) r s) (res/Ok nil))
+        (cat "collision: Q = -G (R = infinity) is Ok(false)" tag)))))
+
+;; Q-table addition collisions: with d = 2, u1 = 2 and u2 = 1 (k = 4, z = 2r, s = r) the loop adds Q = 2G to the
+;; doubled G term 2G (doubling); with d = N - 2 the same scalars cancel to infinity on the Q addition.
+(def- test-q-collision ((tl Tally)) -> Tally
+  (let* ((n (order))
+         (r (mod (uint (car (p/p256-base-mul-ladder (be32 4)))) n))
+         (z (be32 (mod (* 2 r) n)))
+         (q (ok-or (p/p256-public-key (be32 2)) ""))
+         (neg-q (ok-or (p/p256-public-key (be32 (- n 2))) "")))
+    (->> tl
+      (record (vfy q z r r) "q-collision: Q = 2G, u1 = 2, u2 = 1 verifies")
+      (record (not (vfy q z r (mod (+ r 1) n))) "q-collision: perturbed s rejected")
+      (record (equal (p/p256-verify-digest neg-q z r r) (res/Ok nil)) "q-collision: Q = -2G (R = infinity) is Ok(false)"))))
+
+;; Collision checks for a few nonces.
+(def- test-verify-collisions ((tl Tally)) -> Tally
+  (->> tl
+    (check-collision 2)
+    (check-collision 6)
+    (check-collision 254)
+    (check-collision (rand-scalar 77))
+    (test-q-collision)))
 
 ;; Short digests are interpreted as their big-endian value (left-padded to 32 bytes).
 (def- test-short-digest ((tl Tally)) -> Tally
@@ -334,6 +376,7 @@
                (test-comb-vs-ladder (rand-scalars 0 200 nil))
                (test-key-edges)
                (test-verify-edges)
+               (test-verify-collisions)
                (test-short-digest)
                (test-limb-api 0)
                (test-inv 0 64)
