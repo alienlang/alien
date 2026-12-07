@@ -174,6 +174,8 @@
      (and (equal fnm "acr-tls-connect-opts") (equal x '(get-or opts 'insecure-skip-verify "false"))))
     ((equal p "lib/acr_http_client.aln")
      (and (equal fnm "https-fetch-dial-impl") (equal x '(equal (get-or tls-opts 'insecure-skip-verify "false") "false"))))
+    ((equal p "lib/browser/net_live.aln")
+     (and (equal fnm "tls-opts-trust-ok?") (equal x '(equal (get-or opts 'insecure-skip-verify "false") "false"))))
     ((equal p "lib/acr_http_pool.aln")
      (cond ((equal fnm "http-pool-dial-error")
             (equal x '((not (equal (get-or to 'insecure-skip-verify "false") "false")) "ERR_POOL_TLS_INSECURE")))
@@ -310,8 +312,11 @@
 
 ;; The pinned checks are allowed only at their real sites, with a false default and the rejection predicate intact.
 (def- pinned-tls-tests-p () -> bool
-  (let ((client "lib/acr_http_client.aln") (pool "lib/acr_http_pool.aln"))
-    (and (null (scan client "(def (https-fetch-dial-impl k u) (tls-opts) (equal (get-or tls-opts 'insecure-skip-verify \"false\") \"false\"))"))
+  (let ((client "lib/acr_http_client.aln") (pool "lib/acr_http_pool.aln") (browser "lib/browser/net_live.aln"))
+    (and (null (scan browser "(def tls-opts-trust-ok? (opts) (equal (get-or opts 'insecure-skip-verify \"false\") \"false\"))"))
+         (equal (scan browser "(def tls-opts-trust-ok? (opts) (equal (get-or opts 'insecure-skip-verify \"false\") \"true\"))") "tls-default")
+         (equal (scan browser "(def tls-opts-trust-ok? (opts) (equal (get-or opts 'insecure-skip-verify \"true\") \"false\"))") "tls-default")
+         (null (scan client "(def (https-fetch-dial-impl k u) (tls-opts) (equal (get-or tls-opts 'insecure-skip-verify \"false\") \"false\"))"))
          (equal (scan client "(def https-fetch-dial-impl (tls-opts) (equal (get-or tls-opts 'insecure-skip-verify \"true\") \"false\"))") "tls-default")
          (equal (scan client "(def elsewhere (tls-opts) (equal (get-or tls-opts 'insecure-skip-verify \"false\") \"false\"))") "tls-default")
          (null (scan pool "(def http-pool-dial-error (to) (cond ((not (equal (get-or to 'insecure-skip-verify \"false\") \"false\")) \"ERR_POOL_TLS_INSECURE\")))"))
