@@ -3,22 +3,13 @@
 // Runs `alien_os.wasm` (compiled via `alien --target wasm32-web -O2`) directly in-browser.
 
 const TE = new TextEncoder();
-const TD = new TextDecoder();
+const TD = new TextDecoder("utf-8", { fatal: true });
 
 function decodeBase64(b64) {
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
-}
-
-function makeWasmImports() {
-  return {
-    env: {
-      alien_js_log: () => {},
-      alien_js_time_ns: () => BigInt(Math.floor(performance.now() * 1e6)),
-    },
-  };
 }
 
 // Shell commands and SDK apps offered by Tab completion (apps run via `run <app> [args]`).
@@ -41,42 +32,48 @@ function completeCommand(partial) {
 
 let outputCapacity = 65536;
 const maxRememberedCapacity = 2 * 1024 * 1024;
+const maxRequestBytes = 2 * 1024 * 1024;
+const maxResponseBytes = 4 * 1024 * 1024;
 
-function callWasm(exp, fn, payloadBytes = null) {
+export function callWasm(exp, fn, payloadBytes = null) {
   const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = exp;
+  const inLen = payloadBytes?.length ?? 0;
+  if (inLen > maxRequestBytes) throw new Error("request exceeds 2 MiB");
   let inPtr = 0;
-  let inLen = 0;
-  if (payloadBytes !== null) {
-    inLen = payloadBytes.length;
-    inPtr = alloc(Math.max(1, inLen));
-    if (!inPtr) throw new Error("wasm alloc OOM (in)");
-    if (inLen > 0) new Uint8Array(memory.buffer, inPtr, inLen).set(payloadBytes);
-  }
+  let outPtr = 0;
   let cap = outputCapacity;
-  let outPtr = alloc(cap);
-  if (!outPtr) {
-    if (inPtr) free(inPtr, Math.max(1, inLen));
-    throw new Error("wasm alloc OOM (out)");
-  }
+  const invoke = () => {
+    const rawRc = payloadBytes === null
+      ? fn(outPtr, BigInt(cap))
+      : fn(inPtr, BigInt(inLen), outPtr, BigInt(cap));
+    if (typeof rawRc !== "bigint" && typeof rawRc !== "number") {
+      throw new Error(`invalid wasm return type ${typeof rawRc}`);
+    }
+    return Number(rawRc);
+  };
   try {
-    let rc = Number(
-      payloadBytes === null
-        ? fn(outPtr, BigInt(cap))
-        : fn(inPtr, BigInt(inLen), outPtr, BigInt(cap))
-    );
+    if (payloadBytes !== null) {
+      inPtr = alloc(Math.max(1, inLen));
+      if (!inPtr) throw new Error("wasm alloc OOM (in)");
+      new Uint8Array(memory.buffer, inPtr, inLen).set(payloadBytes);
+    }
+    outPtr = alloc(cap);
+    if (!outPtr) throw new Error("wasm alloc OOM (out)");
+    let rc = invoke();
     if (rc <= -2) {
+      const need = -rc - 1;
+      if (!Number.isSafeInteger(need) || need <= cap || need > maxResponseBytes) {
+        throw new Error(`invalid wasm resize length ${need}`);
+      }
       free(outPtr, cap);
       outPtr = 0;
-      cap = -rc - 1;
+      cap = need;
       outPtr = alloc(cap);
       if (!outPtr) throw new Error("wasm alloc OOM (resize)");
-      rc = Number(
-        payloadBytes === null
-          ? fn(outPtr, BigInt(cap))
-          : fn(inPtr, BigInt(inLen), outPtr, BigInt(cap))
-      );
+      rc = invoke();
+      if (rc !== need) throw new Error(`inconsistent wasm resize result ${rc}`);
     }
-    if (rc < 0 || rc > cap) throw new Error(`wasm error rc=${rc}`);
+    if (!Number.isSafeInteger(rc) || rc < 0 || rc > cap) throw new Error(`wasm error rc=${rc}`);
     outputCapacity = Math.min(maxRememberedCapacity, cap);
     return TD.decode(new Uint8Array(memory.buffer, outPtr, rc));
   } finally {
@@ -85,7 +82,7 @@ function callWasm(exp, fn, payloadBytes = null) {
   }
 }
 
-async function loadAlienOsWasm() {
+export async function loadAlienOsWasm() {
   let bytes;
   if (typeof window !== "undefined" && window.__ALIEN_OS_WASM_B64__) {
     bytes = decodeBase64(window.__ALIEN_OS_WASM_B64__);
@@ -94,7 +91,9 @@ async function loadAlienOsWasm() {
     if (!res.ok) throw new Error(`Failed to fetch alien_os.wasm (${res.status})`);
     bytes = new Uint8Array(await res.arrayBuffer());
   }
-  const { instance } = await WebAssembly.instantiate(bytes, makeWasmImports());
+  const mod = await WebAssembly.compile(bytes);
+  if (WebAssembly.Module.imports(mod).length !== 0) throw new Error("AlienOS Wasm must not require imports");
+  const instance = await WebAssembly.instantiate(mod);
   const exp = instance.exports;
   if (typeof exp.alien_lib_init === "function") {
     const irc = exp.alien_lib_init();
@@ -251,7 +250,7 @@ async function main() {
       const req = TE.encode(JSON.stringify(cmd === "reset" ? { cmd } : { state: osState, cmd }));
       const raw = callWasm(wasmExp, wasmExp.os_step_json, req);
       const resp = JSON.parse(raw);
-      if (resp.state) osState = resp.state;
+      if (resp.ok === true && resp.state) osState = resp.state;
       appendEntry(cmd, resp.output || "");
       renderStats();
       renderInspector();
@@ -308,6 +307,7 @@ async function main() {
     wasmSize = loaded.wasmBytes;
     const bootRaw = callWasm(wasmExp, wasmExp.os_boot_json, null);
     const boot = JSON.parse(bootRaw);
+    if (boot.ok !== true || !boot.state) throw new Error("missing boot snapshot");
     osState = boot.state;
     appendEntry("", boot.output);
     renderStats();
@@ -318,4 +318,4 @@ async function main() {
   }
 }
 
-main();
+if (typeof document !== "undefined") main();
