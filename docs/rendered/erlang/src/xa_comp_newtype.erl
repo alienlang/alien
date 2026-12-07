@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 138 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 139 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_nt_err/1, xa_nt_head_name/1, xa_nt_head_p/2, xa_nt_head_any_p/1, xa_nt_import_aliases/2, xa_nt_any_top_p/1, xa_nt_any_p/1, xa_nt_desugar_forms/1, xa_nt_nested_roots/2, xa_nt_case_bodies/2, xa_nt_chk_nested/1, xa_nt_ds_list/3, xa_nt_ds_body/3, xa_nt_valid_sym_p/1, xa_nt_valid_binder_p/1, xa_nt_valid_type_ident_p/1, xa_nt_numeric_text_p/1, xa_nt_valid_type_sym_p/1, xa_nt_chk_tparams/2, xa_nt_chk_hdr/1, xa_nt_chk_base/1, xa_nt_chk_field/1, xa_nt_len_slot/1, xa_nt_chk_no_len_param/2, xa_nt_hdr_tparams/2, xa_nt_desugar_form/1, xa_nt_decl_args/2, xa_nt_unit/2, xa_nt_nested_err/0, xa_nt_marker_p/1, xa_nt_strip_marker/1, xa_nt_carrier_spec/1, xa_nt_carrier_p/1, xa_nt_carrier_base/1, xa_nt_chk_carrier/1, xa_nt_meta/1, xa_nt_meta_tparams/2, xa_nt_meta_form_p/1, xa_nt_collect_metas/2, xa_nt_step_name/2, xa_nt_mentions_p/2, xa_nt_plain_tps/2, xa_nt_fmt_path/2, xa_nt_resolve_chain/3, xa_nt_resolve_chain_next/5, xa_nt_code_rk/1, xa_nt_affine_raw_p/1, xa_nt_seed_reps/2, xa_nt_names/2, xa_nt_collect_bases/2, xa_nt_collect_all/3, xa_nt_collect_bodies/2, xa_nt_unwrap_top/1, xa_nt_meta_forms/2, xa_nt_seed_typmeta/2, xa_nt_scan_seed/2, xa_nt_genfn_count/2, xa_nt_rep/2, xa_nt_rep_test/3, xa_nt_raw_read/4, xa_nt_tpsyms/1, xa_nt_mk_fn/3, xa_nt_strip_nil/1, xa_nt_acc_fn/3, xa_nt_with_fn/3, xa_nt_pred_fn/3, xa_nt_expand_decl/3, xa_nt_code/2, xa_nt_code_of_raw/2, xa_nt_norm_code/2, xa_nt_code_p/1, xa_nt_code_name/1, xa_nt_code_cls/1, xa_nt_internal_type_head_p/1, xa_nt_cast_head_p/1, xa_nt_cast_type/1, xa_nt_cast_code/2, xa_nt_code_cls_of/1, xa_nt_member_cls/2, xa_nt_members/1, xa_nt_members_inner/1, xa_nt_overlap/4, xa_nt_chk_pred_call/3, xa_nt_disp/1, xa_nt_pred_name/2, xa_nt_chk_pred_value/2, xa_nt_code_has_nt_p/1, xa_nt_list_has_nt_p/1, xa_nt_all_known_p/1, xa_nt_common_p/2, xa_nt_code_disp/1, xa_nt_disp_list/2, xa_nt_ident/1, xa_nt_known_p/1, xa_nt_chk_eq_call/3, xa_nt_eq_err/3, xa_nt_chk_case_mono/5, xa_nt_case_lit/1, xa_nt_lit_kind/1, xa_nt_lit_kind_list/1, xa_nt_coll_op_p/1, xa_nt_chk_coll_call/3, xa_nt_eq_op_p/1, xa_nt_refined_name_p/3, xa_nt_grefined_name/3, xa_nt_gchk_refined/4, xa_nt_gchk_refined_args/4, xa_nt_chk_sym_val/3, xa_nt_chk_mono_call/6, xa_nt_gmember_code/2, xa_nt_gcode/3, xa_nt_gcode_list/4, xa_nt_gchk_call/5, xa_nt_gchk_apply/4, xa_nt_gchk_refined_all/4, xa_nt_geq_code/3, xa_nt_strip_struct_pfx/2, xa_nt_gcast_term/2, xa_nt_ntu_p/1, xa_nt_ntb_p/1, xa_nt_amp_of/1, xa_nt_rw_ref/4, xa_nt_head_ref/2, xa_nt_rw_type/2, xa_nt_rw_types/3, xa_nt_rw_params/3, xa_nt_rw_tail/2, xa_nt_rw_binds/3, xa_nt_typed_bind_p/1, xa_nt_rw_expr/2, xa_nt_rw_variants/3, xa_nt_rw_vfields/3, xa_nt_rw_list/3, xa_nt_rw_forms/2, xa_nt_affine_acc_name/3, xa_nt_proj_call_p/2, xa_nt_unproj_args/3, xa_nt_mod_rw_prefixed/3]).
+-export([xa_nt_err/1, xa_nt_head_name/1, xa_nt_head_p/2, xa_nt_head_any_p/1, xa_nt_import_aliases/2, xa_nt_any_top_p/1, xa_nt_any_p/1, xa_nt_desugar_forms/1, xa_nt_nested_roots/2, xa_nt_case_bodies/2, xa_nt_head_cand/1, xa_nt_chk_nested/2, xa_nt_ds_list/3, xa_nt_ds_body/3, xa_nt_valid_sym_p/1, xa_nt_valid_binder_p/1, xa_nt_valid_type_ident_p/1, xa_nt_numeric_text_p/1, xa_nt_valid_type_sym_p/1, xa_nt_chk_tparams/2, xa_nt_chk_hdr/1, xa_nt_chk_base/1, xa_nt_chk_field/1, xa_nt_len_slot/1, xa_nt_chk_no_len_param/2, xa_nt_hdr_tparams/2, xa_nt_desugar_form/1, xa_nt_decl_args/2, xa_nt_unit/2, xa_nt_nested_err/0, xa_nt_marker_p/1, xa_nt_strip_marker/1, xa_nt_carrier_spec/1, xa_nt_carrier_p/1, xa_nt_carrier_base/1, xa_nt_chk_carrier/1, xa_nt_meta/1, xa_nt_meta_tparams/2, xa_nt_meta_form_p/1, xa_nt_collect_metas/2, xa_nt_step_name/2, xa_nt_mentions_p/2, xa_nt_plain_tps/2, xa_nt_fmt_path/2, xa_nt_resolve_chain/3, xa_nt_resolve_chain_next/5, xa_nt_code_rk/1, xa_nt_affine_raw_p/1, xa_nt_seed_reps/2, xa_nt_names/2, xa_nt_collect_bases/2, xa_nt_collect_all/3, xa_nt_collect_bodies/2, xa_nt_unwrap_top/1, xa_nt_meta_forms/2, xa_nt_seed_typmeta/2, xa_nt_scan_seed/2, xa_nt_genfn_count/2, xa_nt_rep/2, xa_nt_rep_test/3, xa_nt_raw_read/4, xa_nt_tpsyms/1, xa_nt_mk_fn/3, xa_nt_strip_nil/1, xa_nt_acc_fn/3, xa_nt_with_fn/3, xa_nt_pred_fn/3, xa_nt_expand_decl/3, xa_nt_code/2, xa_nt_code_of_raw/2, xa_nt_norm_code/2, xa_nt_code_p/1, xa_nt_code_name/1, xa_nt_code_cls/1, xa_nt_internal_type_head_p/1, xa_nt_cast_head_p/1, xa_nt_cast_type/1, xa_nt_cast_code/2, xa_nt_code_cls_of/1, xa_nt_member_cls/2, xa_nt_members/1, xa_nt_members_inner/1, xa_nt_overlap/4, xa_nt_chk_pred_call/3, xa_nt_disp/1, xa_nt_pred_name/2, xa_nt_chk_pred_value/2, xa_nt_code_has_nt_p/1, xa_nt_list_has_nt_p/1, xa_nt_all_known_p/1, xa_nt_common_p/2, xa_nt_code_disp/1, xa_nt_disp_list/2, xa_nt_ident/1, xa_nt_known_p/1, xa_nt_chk_eq_call/3, xa_nt_eq_err/3, xa_nt_chk_case_mono/5, xa_nt_case_lit/1, xa_nt_lit_kind/1, xa_nt_lit_kind_list/1, xa_nt_coll_op_p/1, xa_nt_chk_coll_call/3, xa_nt_eq_op_p/1, xa_nt_refined_name_p/3, xa_nt_grefined_name/3, xa_nt_gchk_refined/4, xa_nt_gchk_refined_args/4, xa_nt_chk_sym_val/3, xa_nt_chk_mono_call/6, xa_nt_gmember_code/2, xa_nt_gcode/3, xa_nt_gcode_list/4, xa_nt_gchk_call/5, xa_nt_gchk_apply/4, xa_nt_gchk_refined_all/4, xa_nt_geq_code/3, xa_nt_strip_struct_pfx/2, xa_nt_gcast_term/2, xa_nt_ntu_p/1, xa_nt_ntb_p/1, xa_nt_amp_of/1, xa_nt_rw_ref/4, xa_nt_head_ref/2, xa_nt_rw_type/2, xa_nt_rw_types/3, xa_nt_rw_params/3, xa_nt_rw_tail/2, xa_nt_rw_binds/3, xa_nt_typed_bind_p/1, xa_nt_rw_expr/2, xa_nt_rw_variants/3, xa_nt_rw_vfields/3, xa_nt_rw_list/3, xa_nt_rw_forms/2, xa_nt_affine_acc_name/3, xa_nt_proj_call_p/2, xa_nt_unproj_args/3, xa_nt_mod_rw_prefixed/3]).
 
 %% Raises a newtype declaration diagnostic with the exact `Macro expansion error:` prefix the old macro produced.
 xa_nt_err(Msg) ->
@@ -74,7 +74,7 @@ xa_nt_import_aliases(Forms, Acc) ->
 xa_nt_any_top_p(Forms) ->
     case al_null((is_list(Forms) andalso Forms =/= [])) of
         true -> nil;
-        false -> case al_truthy(xa_nt_head_any_p(xa_nt_head_name(al_car(Forms)))) of
+        false -> case al_truthy(xa_nt_head_any_p(xa_nt_head_cand(al_car(Forms)))) of
             true -> true;
             false -> xa_nt_any_top_p(al_cdr(Forms))
         end
@@ -84,9 +84,9 @@ xa_nt_any_top_p(Forms) ->
 xa_nt_any_p(Forms) ->
     case al_null((is_list(Forms) andalso Forms =/= [])) of
         true -> nil;
-        false -> case al_truthy(xa_nt_head_any_p(xa_nt_head_name(al_car(Forms)))) of
+        false -> case al_truthy(xa_nt_head_any_p(xa_nt_head_cand(al_car(Forms)))) of
             true -> true;
-            false -> case ((xa_nt_head_name(al_car(Forms)) =:= "module") andalso
+            false -> case ((xa_nt_head_cand(al_car(Forms)) =:= "module") andalso
                 al_pairp(al_cdr(al_car(Forms))) andalso
                 al_truthy(xa_nt_any_top_p(al_cdr(al_cdr(al_car(Forms)))))) of
                 true -> true;
@@ -98,7 +98,7 @@ xa_nt_any_p(Forms) ->
 %% Desugars every newtype declaration at top level and in module bodies; returns `forms` itself when none occurs.
 %% A declaration nested anywhere else raises message 9.
 xa_nt_desugar_forms(Forms) ->
-    _N = xa_nt_chk_nested(xa_nt_nested_roots(Forms, nil)),
+    _N = xa_nt_chk_nested(xa_nt_nested_roots(Forms, nil), nil),
     case al_null(xa_nt_any_p(Forms)) of
         true -> Forms;
         false -> xa_nt_ds_list(Forms, xa_nt_import_aliases(Forms, nil), nil)
@@ -108,11 +108,11 @@ xa_nt_desugar_forms(Forms) ->
 xa_nt_nested_roots(Forms, Acc) ->
     case al_null((is_list(Forms) andalso Forms =/= [])) of
         true -> Acc;
-        false -> case ((xa_nt_head_name(al_car(Forms)) =:= "module") andalso
+        false -> case ((xa_nt_head_cand(al_car(Forms)) =:= "module") andalso
             al_pairp(al_cdr(al_car(Forms))) andalso
             al_truthy(xa_proper_list_p(al_car(Forms)))) of
             true -> xa_nt_nested_roots(xa_rev_prepend(al_cdr(al_cdr(al_car(Forms))), al_cdr(Forms)), Acc);
-            false -> case al_truthy(xa_nt_head_any_p(xa_nt_head_name(al_car(Forms)))) of
+            false -> case al_truthy(xa_nt_head_any_p(xa_nt_head_cand(al_car(Forms)))) of
                 true -> xa_nt_nested_roots(al_cdr(Forms), Acc);
                 false -> case (al_pairp(al_car(Forms)) andalso al_truthy(xa_proper_list_p(al_car(Forms)))) of
                     true -> xa_nt_nested_roots(al_cdr(Forms), xa_rev_prepend(al_cdr(al_car(Forms)), Acc));
@@ -132,25 +132,49 @@ xa_nt_case_bodies(Cls, Stk) ->
         end
     end.
 
-%% Explicit-stack walk raising message 9 on a `newtype`-headed form below declaration position (quoted data skipped).
-xa_nt_chk_nested(Stk) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> true;
-        false -> case al_null(al_pairp(al_car(Stk))) of
-            true -> xa_nt_chk_nested(al_cdr(Stk));
-            false -> case al_truthy(xa_str_in(xa_nt_head_name(al_car(Stk)), "quote", "quasiquote")) of
-                true -> xa_nt_chk_nested(al_cdr(Stk));
-                false -> case ((xa_nt_head_name(al_car(Stk)) =:= "case") andalso
-                    al_pairp(al_cdr(al_car(Stk))) andalso
-                    al_truthy(xa_proper_list_p(al_car(Stk)))) of
-                    true -> xa_nt_chk_nested(al_cons(al_nth(1, al_car(Stk)), xa_nt_case_bodies(al_cdr(al_cdr(al_car(Stk))), al_cdr(Stk))));
-                    false -> case (al_truthy(xa_nt_head_any_p(xa_nt_head_name(al_car(Stk)))) andalso
-                        al_pairp(al_cdr(al_car(Stk))) andalso
-                        al_pairp(al_cdr(al_cdr(al_car(Stk))))) of
+%% Downcased head name of a symbol-headed form when its byte length could spell a head the declaration walks test
+%% (`case`, `quote`, `module`, `newtype`, `quasiquote` or `<alias>/newtype`), else nil, so most forms skip the downcase.
+xa_nt_head_cand(F) ->
+    case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (not al_null(al_car(F)))) of
+        true ->
+            S = al_str(al_car(F)),
+            N = al_len(S),
+            case (((N >= 4) andalso (N =< 7)) orelse
+                (N =:= 10) orelse
+                ((N > 8) andalso (al_at(S, (N - 8)) =:= 47))) of
+                true -> string:lowercase(S);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Raises message 9 on a `newtype`-headed form below declaration position (quoted data skipped), walking proper-list
+%% tails `cur` with a stack of pending tails so a nested list costs one cons instead of one per element.
+xa_nt_chk_nested(Cur, Stk) ->
+    case (not (is_list(Cur) andalso Cur =/= [])) of
+        true -> case (Stk =:= nil orelse Stk =:= []) of
+            true -> true;
+            false -> xa_nt_chk_nested(al_car(Stk), al_cdr(Stk))
+        end;
+        false -> case (not al_pairp(al_car(Cur))) of
+            true -> xa_nt_chk_nested(al_cdr(Cur), Stk);
+            false -> E = al_car(Cur),
+            Hn = xa_nt_head_cand(E),
+            Stk2 = case al_null(al_cdr(Cur)) of
+                true -> Stk;
+                false -> al_cons(al_cdr(Cur), Stk)
+            end,
+            case al_truthy(xa_str_in(Hn, "quote", "quasiquote")) of
+                true -> xa_nt_chk_nested(al_cdr(Cur), Stk);
+                false -> case ((Hn =:= "case") andalso al_pairp(al_cdr(E)) andalso al_truthy(xa_proper_list_p(E))) of
+                    true -> xa_nt_chk_nested(al_cons(al_nth(1, E), xa_nt_case_bodies(al_cdr(al_cdr(E)), nil)), Stk2);
+                    false -> case (al_truthy(xa_nt_head_any_p(Hn)) andalso
+                        al_pairp(al_cdr(E)) andalso
+                        al_pairp(al_cdr(al_cdr(E)))) of
                         true -> xa_nt_nested_err();
-                        false -> case al_truthy(xa_proper_list_p(al_car(Stk))) of
-                            true -> xa_nt_chk_nested(xa_rev_prepend(al_car(Stk), al_cdr(Stk)));
-                            false -> xa_nt_chk_nested(al_cdr(Stk))
+                        false -> case al_truthy(xa_proper_list_p(E)) of
+                            true -> xa_nt_chk_nested(E, Stk2);
+                            false -> xa_nt_chk_nested(al_cdr(Cur), Stk)
                         end
                     end
                 end

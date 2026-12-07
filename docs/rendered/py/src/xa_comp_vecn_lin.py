@@ -66,20 +66,20 @@ def xa_vlin_in_bound_p(x, lim):
         else None
     )
 
-# Adds signed coefficients by identity and drops zero terms immediately.
-def xa_vlin_insert(v, c, ts, acc):
+# Adds signed coefficients by identity and drops zero terms immediately; `vk` is `v`'s identity key, computed once
+# per insertion by the caller rather than on every step of the sorted walk.
+def xa_vlin_insert(v, vk, c, ts, acc):
     if al_equal(c, 0):
         return cons(True, xa_append_fast(reverse(acc), ts))
     elif (ts is None):
         return cons(True, reverse(cons(cons(v, c), acc)))
     else:
         e = head(ts)
-        vk = xa_vlin_key(v)
         ek = xa_vlin_key(head(e))
         if al_truthy(xa_rec_str_lt(vk, ek)):
             return cons(True, xa_append_fast(reverse(cons(cons(v, c), acc)), ts))
         elif al_truthy(xa_rec_str_lt(ek, vk)):
-            return xa_vlin_insert(v, c, tail(ts), cons(e, acc))
+            return xa_vlin_insert(v, vk, c, tail(ts), cons(e, acc))
         else:
             n = (c + tail(e))
             if (xa_vlin_in_bound_p(n, 1073741824) is None):
@@ -96,7 +96,11 @@ def xa_vlin_insert_all(xs, ts):
     else:
         v = head(head(xs))
         c = tail(head(xs))
-        r = (xa_vlin_insert(v, c, ts, None) if al_truthy(xa_vlin_in_bound_p(c, 1073741824)) else None)
+        r = (
+            xa_vlin_insert(v, xa_vlin_key(v), c, ts, None)
+            if al_truthy(xa_vlin_in_bound_p(c, 1073741824))
+            else None
+        )
         if (r is None):
             return None
         else:

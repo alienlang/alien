@@ -27,16 +27,17 @@
 (def xa-vlin-in-bound-p (x lim)
   (and (xa-vecn-int-lit-p x) (>= x (- 0 lim)) (<= x lim)))
 
-;; Adds signed coefficients by identity and drops zero terms immediately.
-(def xa-vlin-insert (v c ts acc)
+;; Adds signed coefficients by identity and drops zero terms immediately; `vk` is `v`'s identity key, computed once
+;; per insertion by the caller rather than on every step of the sorted walk.
+(def xa-vlin-insert (v vk c ts acc)
   (cond
     ((equal c 0) (cons t (xa-append-fast (reverse acc) ts)))
     ((null ts) (cons t (reverse (cons (cons v c) acc))))
     (t
-     (let* ((e (car ts)) (vk (xa-vlin-key v)) (ek (xa-vlin-key (car e))))
+     (let* ((e (car ts)) (ek (xa-vlin-key (car e))))
        (cond
          ((xa-rec-str-lt vk ek) (cons t (xa-append-fast (reverse (cons (cons v c) acc)) ts)))
-         ((xa-rec-str-lt ek vk) (xa-vlin-insert v c (cdr ts) (cons e acc)))
+         ((xa-rec-str-lt ek vk) (xa-vlin-insert v vk c (cdr ts) (cons e acc)))
          (t
           (let ((n (+ c (cdr e))))
             (cond
@@ -49,7 +50,7 @@
   (if (null xs)
     (cons t ts)
     (let* ((v (car (car xs))) (c (cdr (car xs)))
-           (r (if (xa-vlin-in-bound-p c 1073741824) (xa-vlin-insert v c ts nil) nil)))
+           (r (if (xa-vlin-in-bound-p c 1073741824) (xa-vlin-insert v (xa-vlin-key v) c ts nil) nil)))
       (if (null r)
         nil
         (xa-vlin-insert-all (cdr xs) (cdr r))))))

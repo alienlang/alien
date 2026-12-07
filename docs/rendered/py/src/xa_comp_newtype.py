@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 138 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 139 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -94,7 +94,7 @@ def xa_nt_import_aliases(forms, acc):
 def xa_nt_any_top_p(forms):
     if (pairp(forms) is None):
         return None
-    elif al_truthy(xa_nt_head_any_p(xa_nt_head_name(head(forms)))):
+    elif al_truthy(xa_nt_head_any_p(xa_nt_head_cand(head(forms)))):
         return True
     else:
         return xa_nt_any_top_p(tail(forms))
@@ -103,9 +103,9 @@ def xa_nt_any_top_p(forms):
 def xa_nt_any_p(forms):
     if (pairp(forms) is None):
         return None
-    elif al_truthy(xa_nt_head_any_p(xa_nt_head_name(head(forms)))):
+    elif al_truthy(xa_nt_head_any_p(xa_nt_head_cand(head(forms)))):
         return True
-    elif (al_equal(xa_nt_head_name(head(forms)), "module") and
+    elif (al_equal(xa_nt_head_cand(head(forms)), "module") and
         pairp(tail(head(forms))) and
         al_truthy(xa_nt_any_top_p(tail(tail(head(forms)))))):
         return True
@@ -115,7 +115,7 @@ def xa_nt_any_p(forms):
 # Desugars every newtype declaration at top level and in module bodies; returns `forms` itself when none occurs.
 # A declaration nested anywhere else raises message 9.
 def xa_nt_desugar_forms(forms):
-    _n = xa_nt_chk_nested(xa_nt_nested_roots(forms, None))
+    _n = xa_nt_chk_nested(xa_nt_nested_roots(forms, None), None)
     if (xa_nt_any_p(forms) is None):
         return forms
     else:
@@ -125,11 +125,11 @@ def xa_nt_desugar_forms(forms):
 def xa_nt_nested_roots(forms, acc):
     if (pairp(forms) is None):
         return acc
-    elif (al_equal(xa_nt_head_name(head(forms)), "module") and
+    elif (al_equal(xa_nt_head_cand(head(forms)), "module") and
         pairp(tail(head(forms))) and
         al_truthy(xa_proper_list_p(head(forms)))):
         return xa_nt_nested_roots(xa_rev_prepend(tail(tail(head(forms))), tail(forms)), acc)
-    elif al_truthy(xa_nt_head_any_p(xa_nt_head_name(head(forms)))):
+    elif al_truthy(xa_nt_head_any_p(xa_nt_head_cand(head(forms)))):
         return xa_nt_nested_roots(tail(forms), acc)
     elif (pairp(head(forms)) and al_truthy(xa_proper_list_p(head(forms)))):
         return xa_nt_nested_roots(tail(forms), xa_rev_prepend(tail(head(forms)), acc))
@@ -145,26 +145,43 @@ def xa_nt_case_bodies(cls, stk):
     else:
         return xa_nt_case_bodies(tail(cls), stk)
 
-# Explicit-stack walk raising message 9 on a `newtype`-headed form below declaration position (quoted data skipped).
-def xa_nt_chk_nested(stk):
-    if (stk is None):
-        return True
-    elif (pairp(head(stk)) is None):
-        return xa_nt_chk_nested(tail(stk))
-    elif al_truthy(xa_str_in(xa_nt_head_name(head(stk)), "quote", "quasiquote")):
-        return xa_nt_chk_nested(tail(stk))
-    elif (al_equal(xa_nt_head_name(head(stk)), "case") and
-        pairp(tail(head(stk))) and
-        al_truthy(xa_proper_list_p(head(stk)))):
-        return xa_nt_chk_nested(cons(nth(1, head(stk)), xa_nt_case_bodies(tail(tail(head(stk))), tail(stk))))
-    elif (al_truthy(xa_nt_head_any_p(xa_nt_head_name(head(stk)))) and
-        pairp(tail(head(stk))) and
-        pairp(tail(tail(head(stk))))):
-        return xa_nt_nested_err()
-    elif al_truthy(xa_proper_list_p(head(stk))):
-        return xa_nt_chk_nested(xa_rev_prepend(head(stk), tail(stk)))
+# Downcased head name of a symbol-headed form when its byte length could spell a head the declaration walks test
+# (`case`, `quote`, `module`, `newtype`, `quasiquote` or `<alias>/newtype`), else nil, so most forms skip the downcase.
+def xa_nt_head_cand(f):
+    if (pairp(f) and symbolp(head(f)) and (not (head(f) is None))):
+        s = str(head(f))
+        n = al_len(s)
+        if (((n >= 4) and (n <= 7)) or al_equal(n, 10) or ((n > 8) and al_equal(al_at(s, (n - 8)), 47))):
+            return string_downcase(s)
+        else:
+            return None
     else:
-        return xa_nt_chk_nested(tail(stk))
+        return None
+
+# Raises message 9 on a `newtype`-headed form below declaration position (quoted data skipped), walking proper-list
+# tails `cur` with a stack of pending tails so a nested list costs one cons instead of one per element.
+def xa_nt_chk_nested(cur, stk):
+    if (not pairp(cur)):
+        if (stk is None):
+            return True
+        else:
+            return xa_nt_chk_nested(head(stk), tail(stk))
+    elif (not pairp(head(cur))):
+        return xa_nt_chk_nested(tail(cur), stk)
+    else:
+        e = head(cur)
+        hn = xa_nt_head_cand(e)
+        stk2 = (stk if (tail(cur) is None) else cons(tail(cur), stk))
+        if al_truthy(xa_str_in(hn, "quote", "quasiquote")):
+            return xa_nt_chk_nested(tail(cur), stk)
+        elif (al_equal(hn, "case") and pairp(tail(e)) and al_truthy(xa_proper_list_p(e))):
+            return xa_nt_chk_nested(cons(nth(1, e), xa_nt_case_bodies(tail(tail(e)), None)), stk2)
+        elif (al_truthy(xa_nt_head_any_p(hn)) and pairp(tail(e)) and pairp(tail(tail(e)))):
+            return xa_nt_nested_err()
+        elif al_truthy(xa_proper_list_p(e)):
+            return xa_nt_chk_nested(e, stk2)
+        else:
+            return xa_nt_chk_nested(tail(cur), stk)
 
 # Rewrites one scope's form list, recursing into directly nested module bodies.
 def xa_nt_ds_list(forms, als, acc):

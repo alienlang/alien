@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 81 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_vlin_p/1, xa_vlin_key/1, xa_vlin_parts/1, xa_vlin_in_bound_p/2, xa_vlin_insert/4, xa_vlin_insert_all/2, xa_vlin_coeffs_in_bound_p/2, xa_vlin_collapse/2, xa_vlin_pack/2, xa_vlin_scale_terms/3, xa_vlin_work_add/2, xa_vlin_work_scale/2, xa_vlin_work_slot/1, xa_vlin_add/2, xa_vlin_sub/2, xa_vlin_scale/2, xa_vlin_budget_error/1, xa_vlin_negative_error/1, xa_vlin_scan/5, xa_vlin_push_nodes/3, xa_vlin_parse_work/3, xa_vlin_parse_sum/4, xa_vlin_parse_op/3, xa_vlin_parse_data/2, xa_vlin_parse/1, xa_vlin_name/1, xa_vlin_sum_tail/3, xa_vlin_sum_tree/1, xa_vlin_print_terms/3, xa_vlin_user_tree/1, xa_vlin_fmt_user/1, xa_vlin_desc_suffix/1, xa_vlin_desc_suffix_p/1, xa_vlin_desc_parse/1, xa_vlin_work_nonneg_p/1, xa_vlin_terms_nonneg_p/1, xa_vlin_nonneg_syn_p/1, xa_vlin_nonneg_facts/2, xa_vlin_nonneg_p/2, xa_vlin_check_record_fields/1, xa_vlin_check_names/6, xa_vlin_norm_len/6, xa_vlin_role_items/2, xa_vlin_raw_name/4, xa_vlin_raw_terms/5, xa_vlin_raw_len/4, xa_vlin_ptype_lin/1, xa_vlin_ptype_union_p/1, xa_vlin_union_slots/2, xa_vlin_ptype_slots/1, xa_vlin_union_occs/3, xa_vlin_chk_anchored/3, xa_vlin_chk_anchor_names/3, xa_vlin_chk_param_anchors/3, xa_vlin_check_signature/5, xa_vlin_direct_p/2, xa_vlin_atomic_anchors/3, xa_vlin_mentioned_p/2, xa_vlin_self_anchor/3, xa_vlin_anchor_atoms/3, xa_vlin_anchor_selves/3, xa_vlin_anchor_map/3, xa_vlin_anchor_value/3, xa_vlin_guard_terms/4, xa_vlin_guard_sum/2, xa_vlin_guard_expr/2, xa_vlin_self_guard/2, xa_vlin_param_relation/2, xa_vlin_return_pre/2, xa_vlin_param_guards/4, xa_vlin_wrap_check/2, xa_vlin_params_p/1, xa_vlin_union_guards/6, xa_vlin_union_guard/5, xa_vlin_union_param_guards/5, xa_vlin_return_pres/3, xa_vlin_wrap_param_guards/5, xa_vlin_union_captures/5, xa_vlin_wrap_ret_union/5, xa_vlin_ret_expected/3, xa_vlin_wrap_ret_expected/3]).
+-export([xa_vlin_p/1, xa_vlin_key/1, xa_vlin_parts/1, xa_vlin_in_bound_p/2, xa_vlin_insert/5, xa_vlin_insert_all/2, xa_vlin_coeffs_in_bound_p/2, xa_vlin_collapse/2, xa_vlin_pack/2, xa_vlin_scale_terms/3, xa_vlin_work_add/2, xa_vlin_work_scale/2, xa_vlin_work_slot/1, xa_vlin_add/2, xa_vlin_sub/2, xa_vlin_scale/2, xa_vlin_budget_error/1, xa_vlin_negative_error/1, xa_vlin_scan/5, xa_vlin_push_nodes/3, xa_vlin_parse_work/3, xa_vlin_parse_sum/4, xa_vlin_parse_op/3, xa_vlin_parse_data/2, xa_vlin_parse/1, xa_vlin_name/1, xa_vlin_sum_tail/3, xa_vlin_sum_tree/1, xa_vlin_print_terms/3, xa_vlin_user_tree/1, xa_vlin_fmt_user/1, xa_vlin_desc_suffix/1, xa_vlin_desc_suffix_p/1, xa_vlin_desc_parse/1, xa_vlin_work_nonneg_p/1, xa_vlin_terms_nonneg_p/1, xa_vlin_nonneg_syn_p/1, xa_vlin_nonneg_facts/2, xa_vlin_nonneg_p/2, xa_vlin_check_record_fields/1, xa_vlin_check_names/6, xa_vlin_norm_len/6, xa_vlin_role_items/2, xa_vlin_raw_name/4, xa_vlin_raw_terms/5, xa_vlin_raw_len/4, xa_vlin_ptype_lin/1, xa_vlin_ptype_union_p/1, xa_vlin_union_slots/2, xa_vlin_ptype_slots/1, xa_vlin_union_occs/3, xa_vlin_chk_anchored/3, xa_vlin_chk_anchor_names/3, xa_vlin_chk_param_anchors/3, xa_vlin_check_signature/5, xa_vlin_direct_p/2, xa_vlin_atomic_anchors/3, xa_vlin_mentioned_p/2, xa_vlin_self_anchor/3, xa_vlin_anchor_atoms/3, xa_vlin_anchor_selves/3, xa_vlin_anchor_map/3, xa_vlin_anchor_value/3, xa_vlin_guard_terms/4, xa_vlin_guard_sum/2, xa_vlin_guard_expr/2, xa_vlin_self_guard/2, xa_vlin_param_relation/2, xa_vlin_return_pre/2, xa_vlin_param_guards/4, xa_vlin_wrap_check/2, xa_vlin_params_p/1, xa_vlin_union_guards/6, xa_vlin_union_guard/5, xa_vlin_union_param_guards/5, xa_vlin_return_pres/3, xa_vlin_wrap_param_guards/5, xa_vlin_union_captures/5, xa_vlin_wrap_ret_union/5, xa_vlin_ret_expected/3, xa_vlin_wrap_ret_expected/3]).
 
 %% Identifies the compound slot; atomic counts and type parameter terms are unchanged.
 xa_vlin_p(X) ->
@@ -41,19 +41,19 @@ xa_vlin_in_bound_p(X, Lim) ->
         false -> nil
     end.
 
-%% Adds signed coefficients by identity and drops zero terms immediately.
-xa_vlin_insert(V, C, Ts, Acc) ->
+%% Adds signed coefficients by identity and drops zero terms immediately; `vk` is `v`'s identity key, computed once
+%% per insertion by the caller rather than on every step of the sorted walk.
+xa_vlin_insert(V, Vk, C, Ts, Acc) ->
     case (C =:= 0) of
         true -> al_cons(true, xa_append_fast(lists:reverse(Acc), Ts));
         false -> case (Ts =:= nil orelse Ts =:= []) of
             true -> al_cons(true, lists:reverse(al_cons(al_cons(V, C), Acc)));
             false -> E = al_car(Ts),
-            Vk = xa_vlin_key(V),
             Ek = xa_vlin_key(al_car(E)),
             case al_truthy(xa_rec_str_lt(Vk, Ek)) of
                 true -> al_cons(true, xa_append_fast(lists:reverse(al_cons(al_cons(V, C), Acc)), Ts));
                 false -> case al_truthy(xa_rec_str_lt(Ek, Vk)) of
-                    true -> xa_vlin_insert(V, C, al_cdr(Ts), al_cons(E, Acc));
+                    true -> xa_vlin_insert(V, Vk, C, al_cdr(Ts), al_cons(E, Acc));
                     false -> N = (C + al_cdr(E)),
                     case al_null(xa_vlin_in_bound_p(N, 1073741824)) of
                         true -> nil;
@@ -75,7 +75,7 @@ xa_vlin_insert_all(Xs, Ts) ->
             V = al_car(al_car(Xs)),
             C = al_cdr(al_car(Xs)),
             R = case al_truthy(xa_vlin_in_bound_p(C, 1073741824)) of
-                true -> xa_vlin_insert(V, C, Ts, nil);
+                true -> xa_vlin_insert(V, xa_vlin_key(V), C, Ts, nil);
                 false -> nil
             end,
             case (R =:= nil orelse R =:= []) of
