@@ -3031,36 +3031,47 @@ def xa_air_ra_remat_f64_p(op, dsts, args, tname):
                                 (
                                     (
                                         (
-                                            lambda b:
+                                            (
                                                 (
-                                                    (
+                                                    lambda b:
                                                         (
                                                             (
-                                                                lambda bits:
+                                                                (
                                                                     (
-                                                                        al_equal(bits, 0) or
-                                                                        (
-                                                                            al_equal(tname, "aarch64") and
+                                                                        lambda bits:
                                                                             (
-                                                                                numberp(bits) and
+                                                                                al_equal(bits, 0) or
                                                                                 (
-                                                                                    al_bool((not f64p(bits))) and
-                                                                                    (al_bool((bits >= 0)) and al_bool((xa_be_a64_fmov_imm8(bits) >= 0)))
+                                                                                    al_equal(tname, "aarch64") and
+                                                                                    (
+                                                                                        numberp(bits) and
+                                                                                        (
+                                                                                            al_bool((not f64p(bits))) and
+                                                                                            (
+                                                                                                al_bool((bits >= 0)) and
+                                                                                                (al_bool((bits < (4294967296 * 4294967296))) and al_bool((xa_be_a64_fmov_imm8(bits) >= 0)))
+                                                                                            )
+                                                                                        )
+                                                                                    )
                                                                                 )
                                                                             )
-                                                                        )
-                                                                    )
-                                                            )(nth(1, b))
-                                                            if pairp(tail(b))
+                                                                    )(nth(1, b))
+                                                                    if pairp(tail(b))
+                                                                    else None
+                                                                )
+                                                                if al_eq(head(b), sym("imm-i"))
+                                                                else None
+                                                            )
+                                                            if pairp(b)
                                                             else None
                                                         )
-                                                        if al_eq(head(b), sym("imm-i"))
-                                                        else None
-                                                    )
-                                                    if pairp(b)
-                                                    else None
-                                                )
-                                        )(nth(1, args))
+                                                )(nth(1, args))
+                                                if al_equal(str(nth(1, head(args))), "f64")
+                                                else None
+                                            )
+                                            if pairp(tail(head(args)))
+                                            else None
+                                        )
                                         if al_eq(head(head(args)), sym("imm-type"))
                                         else None
                                     )
@@ -3267,14 +3278,18 @@ def xa_air_ra_bs_lc_same_p(rm, a, b):
     return (stringp(la) and al_equal(la, lm.get(xa_air_ra_vmap_get(vmap, b))))
 
 # One target's loop-coalescing check of the backend allocation `rm` of a fixture: the post-RA checker accepts it,
-# the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
+# the allocator sees the loop, the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
 def xa_air_ra_bs_lc_ok_p(rm, target, max_movs, a, b):
     mfn = nth(0, nth(1, rm))
     res = nth(2, rm)
     return (
         (
-            (True if (a is None) else xa_air_ra_bs_lc_same_p(rm, a, b))
-            if (nth(1, xa_air_ra_loop_stats_res(mfn, res, xa_air_ra_ls_fw(rm, target))) <= max_movs)
+            (
+                (True if (a is None) else xa_air_ra_bs_lc_same_p(rm, a, b))
+                if (nth(1, xa_air_ra_loop_stats_res(mfn, res, xa_air_ra_ls_fw(rm, target))) <= max_movs)
+                else None
+            )
+            if (not (xa_air_ra_loop_depths(xa_air_ra_res_order(res), mfn[3]) is None))
             else None
         )
         if (not (head(xa_air_ra_check_result(mfn, target, res)) is None))
@@ -3440,7 +3455,8 @@ def xa_air_ra_ls_n_slots(vregs, i, n, loc_map, acc):
             else acc
         ))
 
-# Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`:
+# Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`
+# (MIR-level estimates: an instruction may count both a copy and a constraint move, and an operand per reference):
 # all edge-copy moves; the register moves inside hot loop blocks (their outgoing edge copies, unmet fixed and tied
 # constraints and re-typing copies between two registers); the stack-slot operand references there (reloads and spill
 # stores); the stack-slot vregs; the callee-saved registers saved; the frame size; the weighted cost xa-air-ra-ls-wcost
@@ -3490,15 +3506,23 @@ def xa_air_ra_loop_stats_forms(forms, tx, ta, acc):
         al_equal(xa_air_ident_str(head(head(forms))), "func") and
         (not al_truthy(xa_air_ra_parcopy_starts_with_p(xa_air_ident_str(nth(1, head(forms))), "xa-")))):
         pr = xa_air_parse_func(head(forms))
-        return xa_air_ra_loop_stats_forms(tail(forms), tx, ta, (cons(xa_air_ra_loop_stats_fn(tail(pr), tx, ta), acc) if al_truthy(head(pr)) else acc))
+        return xa_air_ra_loop_stats_forms(tail(forms), tx, ta, cons(
+            (
+                xa_air_ra_loop_stats_fn(tail(pr), tx, ta)
+                if al_truthy(head(pr))
+                else [xa_air_ident_str(nth(1, head(forms))), sym("error"), tail(pr)]
+            ),
+            acc
+        ))
     else:
         return xa_air_ra_loop_stats_forms(tail(forms), tx, ta, acc)
 
 # `--call xa-air-ra-loop-stats --aln-file-arg <air-l>`: per-function loop allocation statistics of an AIR-L module
-# dump (`alien --emit-air-l`), one `(name (x64 ...) (a64 ...))` entry each (fields as xa-air-ra-loop-stats-res).
+# dump (`alien --emit-air-l`, or bare `func` forms), one `(name (x64 ...) (a64 ...))` entry each (fields as
+# xa-air-ra-loop-stats-res), or `(name error msg)` for a function that does not parse.
 def xa_air_ra_loop_stats(forms):
-    mod = (head(forms) if (pairp(forms) and
+    fs = (tail(head(forms)) if (pairp(forms) and
         pairp(head(forms)) and
         al_equal(xa_air_ident_str(head(head(forms))), "air-module")) else (forms if pairp(forms) else None))
-    return xa_air_ra_loop_stats_forms((None if (mod is None) else tail(mod)), xa_air_ra_target_x64(), xa_air_ra_target_a64(), None)
+    return xa_air_ra_loop_stats_forms(fs, xa_air_ra_target_x64(), xa_air_ra_target_a64(), None)
 

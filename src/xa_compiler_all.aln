@@ -138848,9 +138848,9 @@ lF U2 ^ !lF0 xA8w
 ;;; ----------------------------------------------------------------------------
 ;;; Each block parameter and each value copied into one on an outgoing edge prefers the register of its already
 ;;; allocated edge-copy partners (a shared register makes that copy a self-move, which the parallel-copy resolver
-;;; drops). Partners are weighted by the execution weight of the edge that carries the copy (xa-air-ra-w-blk-bw:
-;;; 10^(min(depth, 4) + 1) inside loops, 1 on cold edges), so a loop backedge copy beats the preheader copy and a hot
-;;; join beats its cold slow-path arms. Every hint is only a preference: the register must be a candidate of the
+;;; drops). Partners are weighted by the execution weight of the edge that carries the copy (xa-air-ra-w-blk-bw of its
+;;; source block: 1 in a cold block, else 10^(min(depth, 4) + 1), so 10 outside loops), so a loop backedge copy beats
+;;; the preheader copy and a hot join beats its cold slow-path arms. Every hint is only a preference: the register must be a candidate of the
 ;;; interval's class, unclobbered at its crossed positions and free over its live ranges (xa-air-ra-lx-fits-p), exactly
 ;;; as for any other assignment, so the R1-R4 rooting rules and fixed operand constraints are untouched.
 
@@ -139092,13 +139092,14 @@ lF U2 ^ !lF0 xA8w
   (and (equal op "l.bitcast")
        (pairp dsts) (null (cdr dsts)) (equal (str (nth 1 (car dsts))) "f64")
        (pairp args) (pairp (cdr args)) (null (cdr (cdr args)))
-       (pairp (car args)) (eq (car (car args)) 'imm-type)
+       (pairp (car args)) (eq (car (car args)) 'imm-type) (pairp (cdr (car args)))
+       (equal (str (nth 1 (car args))) "f64")
        (let ((b (nth 1 args)))
          (and (pairp b) (eq (car b) 'imm-i) (pairp (cdr b))
               (let ((bits (nth 1 b)))
                 (or (equal bits 0)
                     (and (equal tname "aarch64") (numberp bits) (not (f64p bits)) (>= bits 0)
-                         (fx>= (xa-be-a64-fmov-imm8 bits) 0))))))))
+                         (< bits (* 4294967296 4294967296)) (fx>= (xa-be-a64-fmov-imm8 bits) 0))))))))
 
 ;; The pre-allocation split set `split` (name -> t) without its `f64` constants (`defs`: name -> defining instruction)
 ;; unless `target` is x86-64: there an `f64` live across a call or safepoint always takes a stack slot, while AArch64
@@ -139235,11 +139236,12 @@ lF U2 ^ !lF0 xA8w
     (and (stringp la) (equal la (get lm (xa-air-ra-vmap-get vmap b))))))
 
 ;; One target's loop-coalescing check of the backend allocation `rm` of a fixture: the post-RA checker accepts it,
-;; the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
+;; the allocator sees the loop, the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
 (def xa-air-ra-bs-lc-ok-p (rm target max-movs a b)
   (let ((mfn (nth 0 (nth 1 rm)))
         (res (nth 2 rm)))
     (and (not (null (car (xa-air-ra-check-result mfn target res))))
+         (not (null (xa-air-ra-loop-depths (xa-air-ra-res-order res) (vec-ref mfn 3))))
          (fx<= (nth 1 (xa-air-ra-loop-stats-res mfn res (xa-air-ra-ls-fw rm target))) max-movs)
          (or (null a) (xa-air-ra-bs-lc-same-p rm a b)))))
 
@@ -139383,7 +139385,8 @@ lF U2 ^ !lF0 xA8w
     (xa-air-ra-ls-n-slots vregs (fx+ i 1) n loc-map
       (if (xa-air-ra-any-slot-p (get loc-map (vec-ref (vec-ref vregs i) 0))) (fx+ acc 1) acc))))
 
-;; Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`:
+;; Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`
+;; (MIR-level estimates: an instruction may count both a copy and a constraint move, and an operand per reference):
 ;; all edge-copy moves; the register moves inside hot loop blocks (their outgoing edge copies, unmet fixed and tied
 ;; constraints and re-typing copies between two registers); the stack-slot operand references there (reloads and spill
 ;; stores); the stack-slot vregs; the callee-saved registers saved; the frame size; the weighted cost xa-air-ra-ls-wcost
@@ -139426,19 +139429,22 @@ lF U2 ^ !lF0 xA8w
           (not (xa-air-ra-parcopy-starts-with-p (xa-air-ident-str (nth 1 (car forms))) "xa-")))
      (let ((pr (xa-air-parse-func (car forms))))
        (xa-air-ra-loop-stats-forms (cdr forms) tx ta
-         (if (car pr) (cons (xa-air-ra-loop-stats-fn (cdr pr) tx ta) acc) acc))))
+         (cons (if (car pr)
+                 (xa-air-ra-loop-stats-fn (cdr pr) tx ta)
+                 (list (xa-air-ident-str (nth 1 (car forms))) 'error (cdr pr)))
+               acc))))
     (t (xa-air-ra-loop-stats-forms (cdr forms) tx ta acc))))
 
 ;; `--call xa-air-ra-loop-stats --aln-file-arg <air-l>`: per-function loop allocation statistics of an AIR-L module
-;; dump (`alien --emit-air-l`), one `(name (x64 ...) (a64 ...))` entry each (fields as xa-air-ra-loop-stats-res).
+;; dump (`alien --emit-air-l`, or bare `func` forms), one `(name (x64 ...) (a64 ...))` entry each (fields as
+;; xa-air-ra-loop-stats-res), or `(name error msg)` for a function that does not parse.
 (def xa-air-ra-loop-stats (forms)
-  (let ((mod
-          (cond
-            ((and (pairp forms) (pairp (car forms)) (equal (xa-air-ident-str (car (car forms))) "air-module"))
-             (car forms))
-            ((pairp forms) forms)
-            (t nil))))
-    (xa-air-ra-loop-stats-forms (if (null mod) nil (cdr mod)) (xa-air-ra-target-x64) (xa-air-ra-target-a64) nil)))
+  (let ((fs (cond
+              ((and (pairp forms) (pairp (car forms)) (equal (xa-air-ident-str (car (car forms))) "air-module"))
+               (cdr (car forms)))
+              ((pairp forms) forms)
+              (t nil))))
+    (xa-air-ra-loop-stats-forms fs (xa-air-ra-target-x64) (xa-air-ra-target-a64) nil)))
 
 ;;; src/xa_air_ra_live.aln -- AIR RA Liveness, Arena Regions, Must-Spill & Live Interval Builder (sections 4-5)
 ;;; Shard of the shared AIR MIR register allocator (src/xa_air_ra.aln holds the module overview and shard list);

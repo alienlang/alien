@@ -3438,30 +3438,44 @@ pub fn xa_air_ra_remat_f64_p(op: Val, dsts: Val, args: Val, tname: Val) -> Val {
                             if tail(tail(args)).is_none() {
                                 if pairp(head(args)) {
                                     if al_eq(head(head(args)), sym("imm-type")) {
-                                        {
-                                            let b = nth(1, args);
-                                            if pairp(b) {
-                                                if al_eq(head(b), sym("imm-i")) {
-                                                    if pairp(tail(b)) {
-                                                        {
-                                                            let bits = nth(1, b);
-                                                            (
-                                                                (bits == 0) ||
-                                                                (
-                                                                    (tname == "aarch64") &&
-                                                                    (numberp(bits) && ((!f64p(bits)) && ((bits >= 0) && (xa_be_a64_fmov_imm8(bits) >= 0))))
-                                                                )
-                                                            )
+                                        if pairp(tail(head(args))) {
+                                            if ((nth(1, head(args))).to_string() == "f64") {
+                                                {
+                                                    let b = nth(1, args);
+                                                    if pairp(b) {
+                                                        if al_eq(head(b), sym("imm-i")) {
+                                                            if pairp(tail(b)) {
+                                                                {
+                                                                    let bits = nth(1, b);
+                                                                    (
+                                                                        (bits == 0) ||
+                                                                        (
+                                                                            (tname == "aarch64") &&
+                                                                            (
+                                                                                numberp(bits) &&
+                                                                                (
+                                                                                    (!f64p(bits)) &&
+                                                                                    ((bits >= 0) && ((bits < (4294967296 * 4294967296)) && (xa_be_a64_fmov_imm8(bits) >= 0)))
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
                                                         }
                                                     } else {
                                                         None
                                                     }
-                                                } else {
-                                                    None
                                                 }
                                             } else {
                                                 None
                                             }
+                                        } else {
+                                            None
                                         }
                                     } else {
                                         None
@@ -3700,13 +3714,17 @@ pub fn xa_air_ra_bs_lc_same_p(rm: Val, a: Val, b: Val) -> Val {
 }
 
 /// One target's loop-coalescing check of the backend allocation `rm` of a fixture: the post-RA checker accepts it,
-/// the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
+/// the allocator sees the loop, the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
 pub fn xa_air_ra_bs_lc_ok_p(rm: Val, target: Val, max_movs: Val, a: Val, b: Val) -> Val {
     let mfn = nth(0, nth(1, rm));
     let res = nth(2, rm);
     if (!(head(xa_air_ra_check_result(mfn, target, res))).is_none()) {
-        if (nth(1, xa_air_ra_loop_stats_res(mfn, res, xa_air_ra_ls_fw(rm, target))) <= max_movs) {
-            (if a.is_none() { true } else { xa_air_ra_bs_lc_same_p(rm, a, b) })
+        if (!(xa_air_ra_loop_depths(xa_air_ra_res_order(res), mfn[3])).is_none()) {
+            if (nth(1, xa_air_ra_loop_stats_res(mfn, res, xa_air_ra_ls_fw(rm, target))) <= max_movs) {
+                (if a.is_none() { true } else { xa_air_ra_bs_lc_same_p(rm, a, b) })
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -3904,7 +3922,8 @@ pub fn xa_air_ra_ls_n_slots(vregs: Val, i: Val, n: Val, loc_map: Val, acc: Val) 
     }
 }
 
-/// Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`:
+/// Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`
+/// (MIR-level estimates: an instruction may count both a copy and a constraint move, and an operand per reference):
 /// all edge-copy moves; the register moves inside hot loop blocks (their outgoing edge copies, unmet fixed and tied
 /// constraints and re-typing copies between two registers); the stack-slot operand references there (reloads and spill
 /// stores); the stack-slot vregs; the callee-saved registers saved; the frame size; the weighted cost xa-air-ra-ls-wcost
@@ -3958,20 +3977,24 @@ pub fn xa_air_ra_loop_stats_forms(forms: Val, tx: Val, ta: Val, acc: Val) -> Val
         (xa_air_ident_str(head(head(forms))) == "func") &&
         (!(al_truthy(&(xa_air_ra_parcopy_starts_with_p(xa_air_ident_str(nth(1, head(forms))), "xa-")))))) {
         let pr = xa_air_parse_func(head(forms));
-        xa_air_ra_loop_stats_forms(tail(forms), tx, ta, if al_truthy(&(head(pr))) {
-            cons(xa_air_ra_loop_stats_fn(tail(pr), tx, ta), acc)
-        } else {
+        xa_air_ra_loop_stats_forms(tail(forms), tx, ta, cons(
+            if al_truthy(&(head(pr))) {
+                xa_air_ra_loop_stats_fn(tail(pr), tx, ta)
+            } else {
+                vec![xa_air_ident_str(nth(1, head(forms))), sym("error"), tail(pr)]
+            },
             acc
-        })
+        ))
     } else {
         xa_air_ra_loop_stats_forms(tail(forms), tx, ta, acc)
     }
 }
 
 /// `--call xa-air-ra-loop-stats --aln-file-arg <air-l>`: per-function loop allocation statistics of an AIR-L module
-/// dump (`alien --emit-air-l`), one `(name (x64 ...) (a64 ...))` entry each (fields as xa-air-ra-loop-stats-res).
+/// dump (`alien --emit-air-l`, or bare `func` forms), one `(name (x64 ...) (a64 ...))` entry each (fields as
+/// xa-air-ra-loop-stats-res), or `(name error msg)` for a function that does not parse.
 pub fn xa_air_ra_loop_stats(forms: Val) -> Val {
-    let mod_ = (if (pairp(forms) && pairp(head(forms)) && (xa_air_ident_str(head(head(forms))) == "air-module")) { head(forms) } else { (if pairp(forms) { forms } else { None }) });
-    xa_air_ra_loop_stats_forms((if mod_.is_none() { None } else { tail(mod_) }), xa_air_ra_target_x64(), xa_air_ra_target_a64(), None)
+    let fs = (if (pairp(forms) && pairp(head(forms)) && (xa_air_ident_str(head(head(forms))) == "air-module")) { tail(head(forms)) } else { (if pairp(forms) { forms } else { None }) });
+    xa_air_ra_loop_stats_forms(fs, xa_air_ra_target_x64(), xa_air_ra_target_a64(), None)
 }
 

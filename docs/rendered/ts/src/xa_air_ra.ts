@@ -3600,34 +3600,48 @@ export function xaAirRaRematF64P(op: unknown, dsts: unknown, args: unknown, tnam
                                 pairp(head(args))
                                   ? (
                                     al_eq(head(head(args)), sym("imm-type"))
-                                      ? (() => {
-                                        const b = nth(1n, args);
-                                        return (
-                                          pairp(b)
-                                            ? (
-                                              al_eq(head(b), sym("imm-i"))
-                                                ? (
-                                                  pairp(tail(b))
-                                                    ? (() => {
-                                                      const bits = nth(1n, b);
-                                                      return (
-                                                        al_equal(bits, 0n) ||
-                                                        (
-                                                          al_equal(tname, "aarch64") &&
-                                                          (
-                                                            numberp(bits) &&
-                                                            (al_bool((!f64p(bits))) && (al_bool((bits >= 0n)) && al_bool((xaBeA64FmovImm8(bits) >= 0n))))
-                                                          )
+                                      ? (
+                                        pairp(tail(head(args)))
+                                          ? (
+                                            al_equal(al_str(nth(1n, head(args))), "f64")
+                                              ? (() => {
+                                                const b = nth(1n, args);
+                                                return (
+                                                  pairp(b)
+                                                    ? (
+                                                      al_eq(head(b), sym("imm-i"))
+                                                        ? (
+                                                          pairp(tail(b))
+                                                            ? (() => {
+                                                              const bits = nth(1n, b);
+                                                              return (
+                                                                al_equal(bits, 0n) ||
+                                                                (
+                                                                  al_equal(tname, "aarch64") &&
+                                                                  (
+                                                                    numberp(bits) &&
+                                                                    (
+                                                                      al_bool((!f64p(bits))) &&
+                                                                      (
+                                                                        al_bool((bits >= 0n)) &&
+                                                                        (al_bool((bits < (4294967296n * 4294967296n))) && al_bool((xaBeA64FmovImm8(bits) >= 0n)))
+                                                                      )
+                                                                    )
+                                                                  )
+                                                                )
+                                                              );
+                                                            })()
+                                                            : null
                                                         )
-                                                      );
-                                                    })()
+                                                        : null
+                                                    )
                                                     : null
-                                                )
-                                                : null
-                                            )
-                                            : null
-                                        );
-                                      })()
+                                                );
+                                              })()
+                                              : null
+                                          )
+                                          : null
+                                      )
                                       : null
                                   )
                                   : null
@@ -3874,7 +3888,7 @@ export function xaAirRaBsLcSameP(rm: unknown, a: unknown, b: unknown): unknown {
 
 /**
  * One target's loop-coalescing check of the backend allocation `rm` of a fixture: the post-RA checker accepts it,
- * the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
+ * the allocator sees the loop, the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
  */
 export function xaAirRaBsLcOkP(rm: unknown, target: unknown, maxMovs: unknown, a: unknown, b: unknown): unknown {
   const mfn = nth(0n, nth(1n, rm));
@@ -3882,8 +3896,12 @@ export function xaAirRaBsLcOkP(rm: unknown, target: unknown, maxMovs: unknown, a
   return (
     (!(head(xaAirRaCheckResult(mfn, target, res)) === null))
       ? (
-        (nth(1n, xaAirRaLoopStatsRes(mfn, res, xaAirRaLsFw(rm, target))) <= maxMovs)
-          ? ((a === null) ? true : xaAirRaBsLcSameP(rm, a, b))
+        (!(xaAirRaLoopDepths(xaAirRaResOrder(res), al_vec_ref(mfn, 3n)) === null))
+          ? (
+            (nth(1n, xaAirRaLoopStatsRes(mfn, res, xaAirRaLsFw(rm, target))) <= maxMovs)
+              ? ((a === null) ? true : xaAirRaBsLcSameP(rm, a, b))
+              : null
+          )
           : null
       )
       : null
@@ -4092,7 +4110,8 @@ export function xaAirRaLsNSlots(vregs: unknown, i: unknown, n: unknown, locMap: 
 }
 
 /**
- * Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`:
+ * Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`
+ * (MIR-level estimates: an instruction may count both a copy and a constraint move, and an operand per reference):
  * all edge-copy moves; the register moves inside hot loop blocks (their outgoing edge copies, unmet fixed and tied
  * constraints and re-typing copies between two registers); the stack-slot operand references there (reloads and spill
  * stores); the stack-slot vregs; the callee-saved registers saved; the frame size; the weighted cost xa-air-ra-ls-wcost
@@ -4149,7 +4168,14 @@ export function xaAirRaLoopStatsForms(forms: unknown, tx: unknown, ta: unknown, 
     al_equal(xaAirIdentStr(head(head(forms))), "func") &&
     (!(al_truthy(xaAirRaParcopyStartsWithP(xaAirIdentStr(nth(1n, head(forms))), "xa-")))))) {
     const pr = xaAirParseFunc(head(forms));
-    return xaAirRaLoopStatsForms(tail(forms), tx, ta, (al_truthy(head(pr)) ? cons(xaAirRaLoopStatsFn(tail(pr), tx, ta), acc) : acc));
+    return xaAirRaLoopStatsForms(tail(forms), tx, ta, cons(
+      (
+        al_truthy(head(pr))
+          ? xaAirRaLoopStatsFn(tail(pr), tx, ta)
+          : [xaAirIdentStr(nth(1n, head(forms))), sym("error"), tail(pr)]
+      ),
+      acc
+    ));
   } else {
     return xaAirRaLoopStatsForms(tail(forms), tx, ta, acc);
   }
@@ -4157,10 +4183,11 @@ export function xaAirRaLoopStatsForms(forms: unknown, tx: unknown, ta: unknown, 
 
 /**
  * `--call xa-air-ra-loop-stats --aln-file-arg <air-l>`: per-function loop allocation statistics of an AIR-L module
- * dump (`alien --emit-air-l`), one `(name (x64 ...) (a64 ...))` entry each (fields as xa-air-ra-loop-stats-res).
+ * dump (`alien --emit-air-l`, or bare `func` forms), one `(name (x64 ...) (a64 ...))` entry each (fields as
+ * xa-air-ra-loop-stats-res), or `(name error msg)` for a function that does not parse.
  */
 export function xaAirRaLoopStats(forms: unknown): unknown {
-  const mod = ((pairp(forms) && pairp(head(forms)) && al_equal(xaAirIdentStr(head(head(forms))), "air-module")) ? head(forms) : (pairp(forms) ? forms : null));
-  return xaAirRaLoopStatsForms(((mod === null) ? null : tail(mod)), xaAirRaTargetX64(), xaAirRaTargetA64(), null);
+  const fs = ((pairp(forms) && pairp(head(forms)) && al_equal(xaAirIdentStr(head(head(forms))), "air-module")) ? tail(head(forms)) : (pairp(forms) ? forms : null));
+  return xaAirRaLoopStatsForms(fs, xaAirRaTargetX64(), xaAirRaTargetA64(), null);
 }
 
