@@ -2322,6 +2322,8 @@ def xrt_tool_shard_files(repo_root):
 # local
 def xrt_fmt_check_bench_files():
     return [
+        "bench/plasma_mhd/alien_arm.aln",
+        "bench/plasma_mhd/run.aln",
         "bench/echem_battery/alien_arm.aln",
         "bench/echem_battery/run.aln",
         "bench/power_grid/alien_arm.aln",
@@ -2559,6 +2561,9 @@ def xrt_fmt_check_bench_files():
 # local
 def xrt_fmt_check_test_files():
     return [
+        "tests/exp_plasma_mhd_test.aln",
+        "tests/exp_plasma_mhd_edge_test.aln",
+        "tests/exp_plasma_mhd_review_test.aln",
         "tests/exp_echem_battery_test.aln",
         "tests/exp_echem_battery_edge_test.aln",
         "tests/exp_echem_battery_review_test.aln",
@@ -3199,6 +3204,7 @@ def xrt_wave1_exp_jobs_b(repo, env_s, wd):
         xrt_cmd_job("exp-echem-battery-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["echem_battery"]), env_s, wd, None),
         xrt_cmd_job("exp-sph-xpbd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sph_xpbd"]), env_s, wd, None),
         xrt_cmd_job("exp-color-cie-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["color_cie"]), env_s, wd, None),
+        xrt_cmd_job("exp-plasma-mhd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["plasma_mhd"]), env_s, wd, None),
         xrt_cmd_job("exp-astro-ephem-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["astro_ephem"]), env_s, wd, None),
         xrt_cmd_job("exp-rf-network-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["rf_network"]), env_s, wd, None),
         xrt_cmd_job("exp-power-grid-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["power_grid"]), env_s, wd, None),
