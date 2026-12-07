@@ -1,0 +1,688 @@
+;;; Brown-Conrady calibrated projection and an O(n) EPnP initializer with SE(3) refinement.
+;;; Poses map world points into camera coordinates. Twists are ordered (wx,wy,wz,vx,vy,vz).
+(module exp.mvg_pnp
+  (import result :as r)
+  (import exp.mvg_epipolar :as ep)
+  (import exp.linalg_core :as lc)
+  (import exp.linalg_decomp :as ld)
+  (import exp.nlsq_linear :as nl)
+  (import exp.ml.math_pure :as math)
+  (export MvgCamera MvgPose mvg-camera mvg-camera-valid? mvg-pose mvg-pose-valid? mvg-pose-data mvg-pose-update
+          mvg-project mvg-undistort mvg-project-jacobian mvg-pnp-epnp mvg-pnp-ransac)
+
+  ;; Raw f64 calibration, with focal length, principal point, and OpenCV's five distortion coefficients.
+  (struct MvgCamera (fx f64) (fy f64) (cx f64) (cy f64) (k1 f64) (k2 f64) (p1 f64) (p2 f64) (k3 f64))
+
+  ;; Compact rigid transform. Its packed rotation and translation are externally viewable only after validation.
+  (struct MvgPose (rot f64-vec) (tr f64-vec))
+
+  ;; Checks the calibrated domain before constructing a native raw-f64 record.
+  (def mvg-camera ((fx f64) (fy f64) (cx f64) (cy f64) (k1 f64) (k2 f64) (p1 f64) (p2 f64) (k3 f64))
+    -> (r/Result MvgCamera str)
+    (let ((k (make-mvgcamera fx fy cx cy k1 k2 p1 p2 k3)))
+      (if (mvg-camera-valid? k) (r/Ok k) (r/Err "mvg: nonfinite calibration or nonpositive focal length"))))
+
+  ;; Refines a runtime-checked representation without adding a checked conversion.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; Shortens fixed-layout packed vector lookups.
+  (defmacro v (a i) `(f64-vec-ref ,a ,i))
+
+  ;; Creates a small packed workspace with explicit lane order.
+  (defmacro packed (x &rest xs) `(f64-vec-from-list (list ,x ,@xs)))
+
+  ;; Evaluates x^2 in the scalar f64 path.
+  (defmacro sq (x) `(let ((_s ,x)) (f64* _s _s)))
+
+  ;; Ordered floating comparison rejects NaNs rather than using negated greater-than.
+  (defmacro f64<= (a b)
+    `(let ((_le_a ,a) (_le_b ,b)) (or (f64< _le_a _le_b) (f64= _le_a _le_b))))
+
+  ;; Checks the native struct predicate and every reader-visible lane before using typed accessors.
+  (def (mvg-camera-valid? a) ((raw a)) -> bool
+    (and (mvgcamera-p raw)
+      (let (((slots (vec a)) (narrow raw)))
+        (and (fx= (len slots) 10) (camera-lanes? slots 1)
+          (let (((k MvgCamera) (narrow raw)))
+            (and (f64> (mvgcamera-fx k) 0.0) (f64> (mvgcamera-fy k) 0.0)))))))
+
+  ;; Raw f64 slots are always floats, but a reader-built boxed vector can carry arbitrary tags.
+  (def- (camera-lanes? a) ((slots (vec a)) (i i64)) -> bool
+    (or (fx= i 10)
+      (let ((x (at slots i)))
+        (and (f64p x) (lc/f64-finite-p (narrow x)) (camera-lanes? slots (fx+ i 1))))))
+
+  ;; Computes a contiguous three-lane dot with stable evaluation order.
+  (def- dot3 ((a f64-vec) (i i64) (b f64-vec) (j i64)) -> f64
+    (f64+ (f64+ (f64* (v a i) (v b j)) (f64* (v a (fx+ i 1)) (v b (fx+ j 1))))
+      (f64* (v a (fx+ i 2)) (v b (fx+ j 2)))))
+
+  ;; Returns the exact-sign determinant expression of a row-major rotation candidate.
+  (def- det3 ((a f64-vec)) -> f64
+    (f64+ (f64- (f64* (v a 0) (f64- (f64* (v a 4) (v a 8)) (f64* (v a 5) (v a 7))))
+                 (f64* (v a 1) (f64- (f64* (v a 3) (v a 8)) (f64* (v a 5) (v a 6)))))
+      (f64* (v a 2) (f64- (f64* (v a 3) (v a 7)) (f64* (v a 4) (v a 6))))))
+
+  ;; Rejects non-rotations and reflected transforms instead of silently projecting them onto SO(3).
+  (def- rigid? ((a f64-vec) (t0 f64-vec)) -> bool
+    (and (fx= (len a) 9) (fx= (len t0) 3) (lc/f64-vec-all-finite-p a) (lc/f64-vec-all-finite-p t0)
+         (f64< (sq (f64- (det3 a) 1.0)) 1.0e-18)
+         (f64< (sq (f64- (dot3 a 0 a 0) 1.0)) 1.0e-18)
+         (f64< (sq (f64- (dot3 a 3 a 3) 1.0)) 1.0e-18)
+         (f64< (sq (f64- (dot3 a 6 a 6) 1.0)) 1.0e-18)
+         (f64< (sq (dot3 a 0 a 3)) 1.0e-18) (f64< (sq (dot3 a 0 a 6)) 1.0e-18) (f64< (sq (dot3 a 3 a 6)) 1.0e-18)))
+
+  ;; Checks a possibly forged boxed rigid transform before using its typed fields.
+  (def (mvg-pose-valid? a) ((raw a)) -> bool
+    (and (mvgpose-p raw)
+      (let (((s (vec a)) (narrow raw)))
+        (and (fx= (len s) 3) (f64-vecp (at s 1)) (f64-vecp (at s 2))
+          (let (((p MvgPose) (narrow raw))) (rigid? (mvgpose-rot p) (mvgpose-tr p)))))))
+
+  ;; Validates a world-to-camera rigid transform without exposing the raw constructor.
+  (def mvg-pose ((rot f64-vec) (tr f64-vec)) -> (r/Result MvgPose str)
+    (if (rigid? rot tr) (r/Ok (make-mvgpose rot tr)) (r/Err "mvg: invalid proper rigid transform")))
+
+  ;; Reads a checked rotation and translation, rejecting malformed symbolic records.
+  (def (mvg-pose-data a) ((raw a)) -> (r/Result (pair f64-vec f64-vec) str)
+    (if (mvg-pose-valid? raw)
+      (let (((p MvgPose) (narrow raw))) (r/Ok (cons (mvgpose-rot p) (mvgpose-tr p))))
+      (r/Err "mvg: malformed pose")))
+
+  ;; Projects an already indexed world point into camera coordinates.
+  (def- change-frame ((p MvgPose) (x f64-vec) (i i64)) -> (values f64 f64 f64)
+    (let ((a (mvgpose-rot p)) (t0 (mvgpose-tr p)))
+      (values (f64+ (dot3 a 0 x i) (v t0 0)) (f64+ (dot3 a 3 x i) (v t0 1)) (f64+ (dot3 a 6 x i) (v t0 2)))))
+
+  ;; Computes the Brown-Conrady map and its exact symmetric image-plane Jacobian.
+  (def- distort ((k MvgCamera) (x f64) (y f64)) -> (values f64 f64 f64 f64 f64)
+    (let* ((xx (sq x)) (yy (sq y)) (xy (f64* x y)) (s (f64+ xx yy))
+           (k1 (mvgcamera-k1 k)) (k2 (mvgcamera-k2 k)) (k3 (mvgcamera-k3 k))
+           (p1 (mvgcamera-p1 k)) (p2 (mvgcamera-p2 k)) (a (f64* p1 2.0)) (b (f64* p2 2.0))
+           (rad (f64+ 1.0 (f64* s (f64+ k1 (f64* s (f64+ k2 (f64* s k3)))))))
+           (rad2 (f64* 2.0 (f64+ k1 (f64* s (f64+ (f64* 2.0 k2) (f64* s (f64* 3.0 k3))))))))
+      (values
+        (f64+ (f64+ (f64* x rad) (f64* a xy)) (f64* p2 (f64+ s (f64* 2.0 xx))))
+        (f64+ (f64+ (f64* y rad) (f64* b xy)) (f64* p1 (f64+ s (f64* 2.0 yy))))
+        (f64+ (f64+ rad (f64* rad2 xx)) (f64+ (f64* a y) (f64* 3.0 (f64* b x))))
+        (f64+ (f64* rad2 xy) (f64+ (f64* a x) (f64* b y)))
+        (f64+ (f64+ rad (f64* rad2 yy)) (f64+ (f64* 3.0 (f64* a y)) (f64* b x))))))
+
+  ;; Returns a finite pixel only for a visible camera-frame point.
+  (def- pixel ((k MvgCamera) (x f64) (y f64) (z f64)) -> (r/Option f64-vec)
+    (if (not (and (f64> z 0.0) (lc/f64-finite-p z))) (r/None)
+      (bind (u w _a _b _c) (distort k (f64/ x z) (f64/ y z))
+        (let ((out (packed (f64+ (f64* (mvgcamera-fx k) u) (mvgcamera-cx k))
+                     (f64+ (f64* (mvgcamera-fy k) w) (mvgcamera-cy k)))))
+          (if (lc/f64-vec-all-finite-p out) (r/Some out) (r/None))))))
+
+  ;; Projects a world point through calibration and distortion; negative depth is an error.
+  (def (mvg-project a b) ((camera a) (pose b) (x f64-vec)) -> (r/Result f64-vec str)
+    (if (not (and (mvg-camera-valid? camera) (mvg-pose-valid? pose) (fx= (len x) 3) (lc/f64-vec-all-finite-p x)))
+      (r/Err "mvg: malformed projection inputs")
+      (bind (xc yc zc) (change-frame (narrow pose) x 0)
+        (match (pixel (narrow camera) xc yc zc)
+          ((r/None) (r/Err "mvg: invisible point or projection overflow"))
+          ((r/Some p) (r/Ok p))))))
+
+  ;; Identifies the locally orientation-preserving, positive-definite distortion branch.
+  (def- positive-jacobian? ((j11 f64) (j22 f64) (det f64)) -> bool
+    (and (f64> j11 0.0) (f64> j22 0.0) (f64> det 0.0) (lc/f64-finite-p det)))
+
+  ;; A steep forward polynomial can round off before its inverse stops being accurate.
+  (def- rounded-inverse? ((u f64) (w f64) (x f64) (y f64) (dx f64) (dy f64) (cost f64)) -> bool
+    (let ((step (f64+ (sq dx) (sq dy))))
+      (and (lc/f64-finite-p step)
+        (f64<= step (f64* 1.0e-28 (f64+ 1.0 (f64+ (sq x) (sq y)))))
+        (f64<= cost (f64* 1.0e-24 (f64+ 1.0 (f64+ (sq u) (sq w))))))))
+
+  ;; Inverts distortion on the positive-definite branch with bounded Newton and residual-decreasing backtracking.
+  (def- undistort-loop ((k MvgCamera) (u f64) (w f64) (x f64) (y f64) (left i64)) -> (r/Option f64-vec)
+    (bind (a b j11 j12 j22) (distort k x y)
+      (let* ((dx (f64- a u)) (dy (f64- b w)) (cost (f64+ (sq dx) (sq dy)))
+             (det (f64- (f64* j11 j22) (sq j12))))
+        (cond
+          ((not (and (lc/f64-finite-p cost) (positive-jacobian? j11 j22 det))) (r/None))
+          ((f64<= cost (f64* 5.0e-32 (f64+ 1.0 (f64+ (sq u) (sq w))))) (r/Some (packed x y)))
+          (t (backtrack k u w x y (f64/ (f64- (f64* j22 dx) (f64* j12 dy)) det)
+               (f64/ (f64- (f64* j11 dy) (f64* j12 dx)) det) cost 1.0 (if (fx= left 0) 0 12) left))))))
+
+  ;; Backtracks within the branch; a stalled inverse is accepted only with a small Newton correction and image residual.
+  (def- backtrack ((k MvgCamera) (u f64) (w f64) (x f64) (y f64) (dx f64) (dy f64)
+                   (cost f64) (scale f64) (trials i64) (left i64)) -> (r/Option f64-vec)
+    (if (fx= trials 0)
+      (if (rounded-inverse? u w x y dx dy cost) (r/Some (packed x y)) (r/None))
+      (let ((a (f64- x (f64* dx scale))) (b (f64- y (f64* dy scale))))
+        (bind (qa qb j11 j12 j22) (distort k a b)
+          (if (and (f64< (f64+ (sq (f64- qa u)) (sq (f64- qb w))) cost)
+                (positive-jacobian? j11 j22 (f64- (f64* j11 j22) (sq j12))))
+            (undistort-loop k u w a b (fx- left 1))
+            (backtrack k u w x y dx dy cost (f64* scale 0.5) (fx- trials 1) left))))))
+
+  ;; Removes focal length, principal point and Brown-Conrady distortion.
+  (def- undistort ((k MvgCamera) (x f64) (y f64)) -> (r/Option f64-vec)
+    (let ((u (f64/ (f64- x (mvgcamera-cx k)) (mvgcamera-fx k))) (w (f64/ (f64- y (mvgcamera-cy k)) (mvgcamera-fy k))))
+      (if (and (lc/f64-finite-p u) (lc/f64-finite-p w)) (undistort-loop k u w u w 40) (r/None))))
+
+  ;; Returns uncalibrated ray coordinates (x/z,y/z) for a measured pixel.
+  (def (mvg-undistort a) ((camera a) (x f64) (y f64)) -> (r/Result f64-vec str)
+    (if (not (mvg-camera-valid? camera)) (r/Err "mvg: malformed intrinsics")
+      (match (undistort (narrow camera) x y)
+        ((r/None) (r/Err "mvg: distortion inverse did not converge"))
+        ((r/Some q) (r/Ok q)))))
+
+  ;; Multiplies a row of the camera-space derivative by [-[Xc]x | I].
+  (def- pose-jac ((a f64) (b f64) (c f64) (x f64) (y f64) (z f64)) -> f64-vec
+    (packed (f64- (f64* c y) (f64* b z)) (f64- (f64* a z) (f64* c x))
+      (f64- (f64* b x) (f64* a y)) a b c))
+
+  ;; Multiplies a camera-space derivative by the world-to-camera rotation.
+  (def- point-jac ((rot f64-vec) (a f64) (b f64) (c f64) (j i64)) -> f64
+    (f64+ (f64+ (f64* a (v rot j)) (f64* b (v rot (fx+ j 3)))) (f64* c (v rot (fx+ j 6)))))
+
+  ;; Copies a packed segment to its checked destination.
+  (def- write-row ((out !f64-vec) (a f64-vec) (base i64) (j i64)) -> !f64-vec
+    (if (fx= j (len a)) out
+      (write-row (f64-vec-set out (fx+ base j) (v a j)) a base (fx+ j 1))))
+
+  ;; Returns predicted pixel, analytic 2x6 camera Jacobian and 2x3 world-point Jacobian.
+  (def- jacobian ((k MvgCamera) (rot f64-vec) (x f64) (y f64) (z f64))
+    -> (r/Option (vec f64-vec))
+    (if (not (and (f64> z 0.0) (lc/f64-finite-p z))) (r/None)
+      (let ((xn (f64/ x z)) (yn (f64/ y z)))
+        (bind (u w j11 j12 j22) (distort k xn yn)
+          (let* ((fx (mvgcamera-fx k)) (fy (mvgcamera-fy k))
+                 (a (f64/ (f64* fx j11) z)) (b (f64/ (f64* fx j12) z))
+                 (d (f64/ (f64* fy j12) z)) (e (f64/ (f64* fy j22) z))
+                 (c (f64- 0.0 (f64+ (f64* a xn) (f64* b yn))))
+                 (f (f64- 0.0 (f64+ (f64* d xn) (f64* e yn))))
+                 (px (packed (f64+ (f64* fx u) (mvgcamera-cx k)) (f64+ (f64* fy w) (mvgcamera-cy k))))
+                 ((j0 !f64-vec) (write-row (f64-vec-make 12 0.0) (pose-jac a b c x y z) 0 0))
+                 (jc (write-row j0 (pose-jac d e f x y z) 6 0))
+                 (jp (packed (point-jac rot a b c 0) (point-jac rot a b c 1) (point-jac rot a b c 2)
+                       (point-jac rot d e f 0) (point-jac rot d e f 1) (point-jac rot d e f 2))))
+            (if (and (lc/f64-vec-all-finite-p px) (lc/f64-vec-all-finite-p jc) (lc/f64-vec-all-finite-p jp))
+              (r/Some (vec px jc jp)) (r/None)))))))
+
+  ;; Linearizes the checked distorted projection using a left SE(3) perturbation.
+  (def (mvg-project-jacobian a b) ((camera a) (pose b) (x f64-vec)) -> (r/Result (vec f64-vec) str)
+    (if (not (and (mvg-camera-valid? camera) (mvg-pose-valid? pose) (fx= (len x) 3) (lc/f64-vec-all-finite-p x)))
+      (r/Err "mvg: malformed linearization inputs")
+      (let (((p MvgPose) (narrow pose)))
+        (bind (xc yc zc) (change-frame p x 0)
+          (match (jacobian (narrow camera) (mvgpose-rot p) xc yc zc)
+            ((r/None) (r/Err "mvg: point is behind camera or derivative overflowed"))
+            ((r/Some d) (r/Ok d)))))))
+
+  ;; Transposes a compact 3x3 matrix for rotations and covariance factors.
+  (def- transpose ((a f64-vec)) -> f64-vec
+    (packed (v a 0) (v a 3) (v a 6) (v a 1) (v a 4) (v a 7) (v a 2) (v a 5) (v a 8)))
+
+  ;; Forms a product given the right factor's transpose.
+  (def- mm-loop ((a f64-vec) (b f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i 9) out
+      (mm-loop a b (fx+ i 1) (f64-vec-set out i (dot3 a (fx* 3 (fx/ i 3)) b (fx* 3 (fxmod i 3)))))))
+
+  ;; Multiplies a 3x3 matrix by a three-vector.
+  (def- mv ((a f64-vec) (b f64-vec)) -> f64-vec
+    (packed (dot3 a 0 b 0) (dot3 a 3 b 0) (dot3 a 6 b 0)))
+
+  ;; Skew matrix for the rotational part of the tangent increment.
+  (def- skew ((x f64) (y f64) (z f64)) -> f64-vec
+    (packed 0.0 (f64- 0.0 z) y z 0.0 (f64- 0.0 x) (f64- 0.0 y) x 0.0))
+
+  ;; Forms I + aW + bW^2 for SO(3)'s exponential and left Jacobian.
+  (def- exp-poly ((w f64-vec) (ww f64-vec) (a f64) (b f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i 9) out
+      (let ((x (f64+ (if (fx= (fxmod i 4) 0) 1.0 0.0) (f64+ (f64* a (v w i)) (f64* b (v ww i))))))
+        (exp-poly w ww a b (fx+ i 1) (f64-vec-set out i x)))))
+
+  ;; Exponential coefficients, using Taylor series at the removable singularity.
+  (def- exp-coeff ((s f64)) -> (values f64 f64 f64)
+    (if (f64< s 1.0e-6)
+      (values (f64+ 1.0 (f64* s (f64+ -0.16666666666666666 (f64* s 0.008333333333333333))))
+        (f64+ 0.5 (f64* s (f64+ -0.041666666666666664 (f64* s 0.001388888888888889))))
+        (f64+ 0.16666666666666666 (f64* s (f64+ -0.008333333333333333 (f64* s 0.0001984126984126984)))))
+      (let* ((h (f64sqrt s)) (a (f64/ (math/sin h) h)))
+        (values a (f64/ (f64- 1.0 (math/cos h)) s) (f64/ (f64- 1.0 a) s)))))
+
+  ;; Composes exp(step) * pose, including the translation left Jacobian.
+  (def- update ((p MvgPose) (d f64-vec)) -> MvgPose
+    (let* ((x (v d 0)) (y (v d 1)) (z (v d 2)) (s (f64+ (f64+ (sq x) (sq y)) (sq z)))
+           (w (skew x y z)) (ww (mm-loop w (transpose w) 0 (f64-vec-make 9 0.0))))
+      (bind (a b c) (exp-coeff s)
+        (let* ((rr (exp-poly w ww a b 0 (f64-vec-make 9 0.0)))
+               (j (exp-poly w ww b c 0 (f64-vec-make 9 0.0)))
+               (rot (mm-loop rr (transpose (mvgpose-rot p)) 0 (f64-vec-make 9 0.0)))
+               (ut (mv rr (mvgpose-tr p))) (vt (mv j (packed (v d 3) (v d 4) (v d 5)))))
+          (make-mvgpose rot (packed (f64+ (v ut 0) (v vt 0)) (f64+ (v ut 1) (v vt 1)) (f64+ (v ut 2) (v vt 2))))))))
+
+  ;; Applies a finite tangent increment to a checked pose.
+  (def (mvg-pose-update a) ((raw a) (step f64-vec)) -> (r/Result MvgPose str)
+    (if (not (and (mvg-pose-valid? raw) (fx= (len step) 6) (lc/f64-vec-all-finite-p step)))
+      (r/Err "mvg: malformed pose update")
+      (let ((p (update (narrow raw) step)))
+        (if (mvg-pose-valid? p) (r/Ok p) (r/Err "mvg: pose update overflow")))))
+
+  ;; Fills the pixel residual and camera Jacobian for all correspondence rows.
+  (def- linearize ((k MvgCamera) (p MvgPose) (x f64-vec) (xy f64-vec) (i i64) (rr !f64-vec) (j !f64-vec))
+    -> (r/Option (pair f64-vec f64-vec))
+    (if (fx= i (len xy)) (r/Some (cons rr j))
+      (bind (a b c) (change-frame p x (fx* 3 (fx/ i 2)))
+        (match (jacobian k (mvgpose-rot p) a b c)
+          ((r/None) (r/None))
+          ((r/Some q)
+           (let* ((px (at q 0)) (i1 (fx+ i 1)) ((s !f64-vec) (f64-vec-set rr i (f64- (v px 0) (v xy i)))))
+             (linearize k p x xy (fx+ i 2) (f64-vec-set s i1 (f64- (v px 1) (v xy i1))) (write-row j (at q 1) (fx* i 6) 0))))))))
+
+  ;; Squared pixel error, with invalid depth mapped to non-consensus in the robust estimator.
+  (def- residual2 ((k MvgCamera) (p MvgPose) (x f64-vec) (xy f64-vec) (i i64)) -> f64
+    (bind (a b c) (change-frame p x (fx* 3 (fx/ i 2)))
+      (match (pixel k a b c)
+        ((r/None) (f64/ 1.0 0.0))
+        ((r/Some px) (f64+ (sq (f64- (v px 0) (v xy i))) (sq (f64- (v px 1) (v xy (fx+ i 1)))))))))
+
+  ;; Scores all observations, including exposing an invisible candidate as infinite cost.
+  (def- cost ((k MvgCamera) (p MvgPose) (x f64-vec) (xy f64-vec) (i i64) (s f64)) -> f64
+    (if (fx= i (len xy)) s
+      (cost k p x xy (fx+ i 2) (f64+ s (residual2 k p x xy i)))))
+
+  ;; Damped analytic pose-only refinement, keeping only monotonic, positive-depth updates.
+  (def- refine ((k MvgCamera) (p MvgPose) (x f64-vec) (xy f64-vec) (c f64) (lambda f64) (left i64)) -> MvgPose
+    (if (or (fx= left 0) (f64<= c 1.0e-29)) p
+      (let ((n (len xy)))
+        (match (linearize k p x xy 0 (f64-vec-make n 0.0) (f64-vec-make (fx* 6 n) 0.0))
+          ((r/None) p)
+          ((r/Some q)
+           (match (nl/cholesky-step (nl/normal-hessian (cdr q) 6 n) (nl/normal-gradient (cdr q) (car q) 6 n)
+                    (i32-vec-make 6 0) lambda)
+             ((r/None) (refine k p x xy c (f64* lambda 10.0) (fx- left 1)))
+             ((r/Some d)
+              (let* ((p1 (update p d)) (c1 (cost k p1 x xy 0 0.0)))
+                (cond ((and (f64< c1 c) (mvg-pose-valid? p1)) (refine k p1 x xy c1 (f64* lambda 0.25) (fx- left 1)))
+                      ((f64<= (f64-vec-dot d d) 1.0e-30) p)
+                      (t (refine k p x xy c (f64* lambda 10.0) (fx- left 1))))))))))))
+
+  ;; Mean of bounded-stride coordinates, prescaling by the count before accumulation.
+  (def- mean ((x f64-vec) (i i64) (n f64) (a f64) (b f64) (c f64)) -> f64-vec
+    (if (fx= i (len x)) (packed a b c)
+      (mean x (fx+ i 3) n (f64+ a (f64/ (v x i) n)) (f64+ b (f64/ (v x (fx+ i 1)) n)) (f64+ c (f64/ (v x (fx+ i 2)) n)))))
+
+  ;; Centers world points in the PCA frame.
+  (def- center ((x f64-vec) (m f64-vec) (i i64) (o !f64-vec)) -> f64-vec
+    (if (fx= i (len x)) o
+      (center x m (fx+ i 1) (f64-vec-set o i (f64- (v x i) (v m (fxmod i 3)))))))
+
+  ;; EPnP model: C0 at the centroid, the remaining controls on PCA axes.
+  (struct ControlFrame (world f64-vec) (origin f64-vec) (axes f64-vec) (lengths f64-vec) (size i64) (scale f64))
+
+  ;; Selects three controls for coplanar data or four for spatial data; rank below two is ambiguous.
+  (def- controls ((xyz f64-vec)) -> (r/Option ControlFrame)
+    (let* ((s (lc/vec-max-abs xyz 0 (len xyz) 0.0)) (n (fx/ (len xyz) 3)))
+      (if (not (f64<= 1.0e-300 s)) (r/None)
+        (let* ((x (f64-vec-scale xyz (f64/ 1.0 s))) (mu (mean x 0 (f64 n) 0.0 0.0 0.0))
+               (xc (center x mu 0 (f64-vec-make (len x) 0.0))))
+          (match (ld/svd (lc/make-matrix n 3 xc))
+            ((r/Err _) (r/None))
+            ((r/Ok q)
+             (let* ((ss (ld/svdresult-s q)) (eps (f64* 1.0e-11 (v ss 0)))
+                    (nc (if (f64> (v ss 2) eps) 4 3)))
+               (if (not (f64> (v ss 1) eps)) (r/None)
+                 (r/Some (make-controlframe xc mu (lc/matrix-data (ld/svdresult-vt q))
+                           (f64-vec-scale ss (f64/ 1.0 (f64sqrt (f64 n)))) nc s))))))))))
+
+  ;; Computes PCA barycentric coordinates with respect to the four (or three) world controls.
+  (def- alphas ((f ControlFrame) (i i64) (out !f64-vec)) -> f64-vec
+    (let ((x (controlframe-world f)) (ax (controlframe-axes f)) (s (controlframe-lengths f)) (nc (controlframe-size f)))
+      (if (fx= i (len x)) out
+        (let* ((a (f64/ (dot3 ax 0 x i) (v s 0))) (b (f64/ (dot3 ax 3 x i) (v s 1)))
+               (c (if (fx= nc 4) (f64/ (dot3 ax 6 x i) (v s 2)) 0.0)) (j (fx* nc (fx/ i 3)))
+               ((o1 !f64-vec) (f64-vec-set out j (f64- (f64- (f64- 1.0 a) b) c)))
+               ((o2 !f64-vec) (f64-vec-set o1 (fx+ j 1) a)) ((o3 !f64-vec) (f64-vec-set o2 (fx+ j 2) b)))
+          (alphas f (fx+ i 3) (if (fx= nc 4) (f64-vec-set o3 (fx+ j 3) c) o3))))))
+
+  ;; Converts one pixel batch once; robust sampling reuses the same calibrated rays.
+  (def- rays ((k MvgCamera) (xy f64-vec) (i i64) (out !f64-vec)) -> (r/Option f64-vec)
+    (if (fx= i (len xy)) (r/Some out)
+      (match (undistort k (v xy i) (v xy (fx+ i 1)))
+        ((r/None) (r/None))
+        ((r/Some u) (rays k xy (fx+ i 2) (write-row out u i 0))))))
+
+  ;; Writes alpha_j [1,0,-u] and alpha_j [0,1,-v] into the homogeneous EPnP design.
+  (def- design ((a f64-vec) (xy f64-vec) (nc i64) (i i64) (j i64) (o !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i (len xy)) o)
+      ((fx= j nc) (design a xy nc (fx+ i 1) 0 o))
+      (t (let* ((s (v a (fx+ (fx* (fx/ i 2) nc) j))) (k (fx* 3 (fx+ (fx* i nc) j)))
+                ((o1 !f64-vec) (f64-vec-set o (fx+ k (fxand i 1)) s)))
+           (design a xy nc i (fx+ j 1) (f64-vec-set o1 (fx+ k 2) (f64- 0.0 (f64* s (v xy i)))))))))
+
+  ;; Reads the linear combination of the last N right singular vectors in one lane.
+  (def- camera-lane ((basis f64-vec) (b f64-vec) (width i64) (i i64) (j i64) (s f64)) -> f64
+    (if (fx= j (len b)) s
+      (camera-lane basis b width i (fx+ j 1)
+        (f64+ s (f64* (v b j) (v basis (fx+ (fx* width (fx- (fx- width 1) j)) i)))))))
+
+  ;; Reconstructs all camera control coordinates from beta and the selected nullspace.
+  (def- camera-controls ((basis f64-vec) (b f64-vec) (w i64) (i i64) (o !f64-vec)) -> f64-vec
+    (if (fx= i w) o
+      (camera-controls basis b w (fx+ i 1) (f64-vec-set o i (camera-lane basis b w i 0 0.0)))))
+
+  ;; Squared length of a world control measured from the centroid control (orthogonal PCA axes).
+  (def- control-dist ((s f64-vec) (i i64)) -> f64
+    (if (fx= i 0) 0.0 (sq (v s (fx- i 1)))))
+
+  ;; Dot of the camera control separation with basis j's control separation.
+  (def- sep-dot ((c f64-vec) (b f64-vec) (i i64) (j i64) (q i64) (h i64) (k i64) (s f64)) -> f64
+    (if (fx= k 3) s
+      (sep-dot c b i j q h (fx+ k 1)
+        (f64+ s (f64* (f64- (v c (fx+ i k)) (v c (fx+ j k)))
+          (f64- (v b (fx+ q k)) (v b (fx+ h k))))))))
+
+  ;; Linearizes the metric control-pair constraints in the small beta subspace.
+  (def- beta-jac-row ((cam f64-vec) (basis f64-vec) (w i64) (i i64) (j i64) (p i64) (dim i64) (d i64)
+                      (out !f64-vec)) -> !f64-vec
+    (if (fx= d dim) out
+      (let* ((k (fx* w (fx- (fx- w 1) d))) (a (fx* 3 i)) (b (fx* 3 j))
+             (v0 (f64* 2.0 (sep-dot cam basis a b (fx+ k a) (fx+ k b) 0 0.0))))
+        (beta-jac-row cam basis w i j p dim (fx+ d 1) (f64-vec-set out (fx+ (fx* p dim) d) v0)))))
+
+  ;; Builds the residual and Jacobian for the six spatial or three planar distance equations.
+  (def- beta-system ((f ControlFrame) (cam f64-vec) (basis f64-vec) (dim i64) (i i64) (j i64) (p i64)
+                     (rr !f64-vec) (jac !f64-vec)) -> (pair f64-vec f64-vec)
+    (cond
+      ((fx= i (controlframe-size f)) (cons rr jac))
+      ((fx= i j) (beta-system f cam basis dim (fx+ i 1) 0 p rr jac))
+      (t (let* ((a (fx* 3 i)) (b (fx* 3 j)) (s (controlframe-lengths f))
+                (e (f64- (sep-dot cam cam a b a b 0 0.0) (f64+ (control-dist s i) (control-dist s j)))))
+           (beta-system f cam basis dim i (fx+ j 1) (fx+ p 1) (f64-vec-set rr p e)
+             (beta-jac-row cam basis (len cam) i j p dim 0 jac))))))
+
+  ;; Evaluates control distance constraints at a trial beta.
+  (def- beta-linear ((f ControlFrame) (b f64-vec) (basis f64-vec)) -> (pair f64-vec f64-vec)
+    (let* ((w (fx* 3 (controlframe-size f))) (n (if (fx= w 12) 6 3))
+           (c (camera-controls basis b w 0 (f64-vec-make w 0.0))))
+      (beta-system f c basis (len b) 1 0 0 (f64-vec-make n 0.0) (f64-vec-make (fx* n (len b)) 0.0))))
+
+  ;; Adds two short packed vectors without mutating either input.
+  (def- add ((a f64-vec) (b f64-vec) (i i64) (o !f64-vec)) -> f64-vec
+    (if (fx= i (len a)) o
+      (add a b (fx+ i 1) (f64-vec-set o i (f64+ (v a i) (v b i))))))
+
+  ;; Damped Gauss-Newton on EPnP's beta distance constraints, with a monotonic merit check.
+  (def- beta-refine ((f ControlFrame) (basis f64-vec) (b f64-vec) (q (pair f64-vec f64-vec))
+                     (c f64) (mu f64) (left i64)) -> f64-vec
+    (if (or (fx= left 0) (f64<= c 1.0e-33)) b
+      (let* ((j (cdr q)) (e (car q)) (n (len e)) (d (len b)))
+        (match (nl/cholesky-step (nl/normal-hessian j d n) (nl/normal-gradient j e d n) (i32-vec-make d 0) mu)
+          ((r/None) (beta-refine f basis b q c (f64* mu 10.0) (fx- left 1)))
+          ((r/Some step)
+           (let* ((b1 (add b step 0 (f64-vec-make d 0.0))) (q1 (beta-linear f b1 basis))
+                  (e1 (car q1)) (c1 (f64-vec-dot e1 e1)))
+             (if (f64< c1 c) (beta-refine f basis b1 q1 c1 (f64* mu 0.25) (fx- left 1))
+               (beta-refine f basis b q c (f64* mu 10.0) (fx- left 1)))))))))
+
+  ;; Fits the positive scale of a beta direction by linear least squares in scale squared.
+  (def- beta-scale ((r0 f64-vec) (r1 f64-vec) (i i64) (d f64) (s f64)) -> f64
+    (if (fx= i (len r0)) (if (and (f64> s 0.0) (f64> d 0.0)) (f64sqrt (f64/ s d)) 0.0)
+      (let ((a (f64- (v r1 i) (v r0 i))))
+        (beta-scale r0 r1 (fx+ i 1) (f64+ d (sq a)) (f64- s (f64* a (v r0 i)))))))
+
+  ;; Reconstructs one camera coordinate using the same barycentric weights as the world point.
+  (def- bary ((a f64-vec) (c f64-vec) (i i64) (j i64) (n i64) (k i64) (s f64)) -> f64
+    (if (fx= k n) s
+      (bary a c i j n (fx+ k 1) (f64+ s (f64* (v a (fx+ i k)) (v c (fx+ (fx* 3 k) j)))))))
+
+  ;; Recovers all camera points for the absolute-orientation pass.
+  (def- camera-cloud ((alpha f64-vec) (c f64-vec) (nc i64) (i i64) (o !f64-vec)) -> f64-vec
+    (if (fx= i (len o)) o
+      (camera-cloud alpha c nc (fx+ i 1)
+        (f64-vec-set o i (bary alpha c (fx* nc (fx/ i 3)) (fxmod i 3) nc 0 0.0)))))
+
+  ;; Accumulates one element of covariance between the camera and centered world clouds.
+  (def- cov ((x f64-vec) (y f64-vec) (ym f64-vec) (i i64) (j i64) (k i64) (s f64)) -> f64
+    (if (fx= k (len x)) s
+      (cov x y ym i j (fx+ k 3) (f64+ s (f64* (f64- (v y (fx+ k i)) (v ym i)) (v x (fx+ k j)))))))
+
+  ;; Packs the covariance, using no dense workspace proportional to the point count.
+  (def- covariance ((x f64-vec) (y f64-vec) (ym f64-vec) (i i64) (o !f64-vec)) -> f64-vec
+    (if (fx= i 9) o
+      (covariance x y ym (fx+ i 1) (f64-vec-set o i (cov x y ym (fx/ i 3) (fxmod i 3) 0 0.0)))))
+
+  ;; Rescales a rotation factor's third column for proper Kabsch orientation.
+  (def- flip-col ((x f64-vec) (sign f64)) -> f64-vec
+    (packed (v x 0) (v x 1) (f64* sign (v x 2)) (v x 3) (v x 4) (f64* sign (v x 5)) (v x 6) (v x 7) (f64* sign (v x 8))))
+
+  ;; Kabsch alignment after both point clouds have been made metric by beta.
+  (def- align ((f ControlFrame) (y f64-vec)) -> (r/Option MvgPose)
+    (let* ((x (controlframe-world f)) (ym (mean y 0 (f64 (fx/ (len y) 3)) 0.0 0.0 0.0))
+           (c (covariance x y ym 0 (f64-vec-make 9 0.0))))
+      (match (ld/svd (lc/make-matrix 3 3 c))
+        ((r/Err _) (r/None))
+        ((r/Ok q)
+         (let* ((s (ld/svdresult-s q)) (u (lc/matrix-data (ld/svdresult-u q))) (vt (lc/matrix-data (ld/svdresult-vt q)))
+                (rot (mm-loop (flip-col u (if (f64< (f64* (det3 u) (det3 vt)) 0.0) -1.0 1.0))
+                       (transpose vt) 0 (f64-vec-make 9 0.0)))
+                (shift (mv rot (controlframe-origin f))) (sc (controlframe-scale f))
+                (tr (packed (f64* sc (f64- (v ym 0) (v shift 0))) (f64* sc (f64- (v ym 1) (v shift 1)))
+                      (f64* sc (f64- (v ym 2) (v shift 2))))))
+           (if (and (f64> (v s 1) (f64* (v s 0) 1.0e-12)) (rigid? rot tr)) (r/Some (make-mvgpose rot tr)) (r/None)))))))
+
+  ;; Candidate with finite pixel error, retained across beta dimensions and ray sign ambiguity.
+  (struct Candidate (pose MvgPose) (cost f64))
+
+  ;; Ranks a beta solution in the physically visible pixel domain.
+  (def- choose ((f ControlFrame) (alpha f64-vec) (basis f64-vec) (beta f64-vec) (sign f64) (k MvgCamera) (x f64-vec) (xy f64-vec)
+                (best (r/Option Candidate))) -> (r/Option Candidate)
+    (let* ((nc (controlframe-size f)) (w (fx* nc 3))
+           (c (camera-controls basis (f64-vec-scale beta sign) w 0 (f64-vec-make w 0.0)))
+           (cloud (camera-cloud alpha c nc 0 (f64-vec-make (len x) 0.0))))
+      (match (align f cloud)
+        ((r/None) best)
+        ((r/Some p)
+         (let ((s (cost k p x xy 0 0.0)))
+           (if (not (lc/f64-finite-p s)) best
+             (match best
+               ((r/None) (r/Some (make-candidate p s)))
+               ((r/Some b) (if (f64< s (candidate-cost b)) (r/Some (make-candidate p s)) best)))))))))
+
+  ;; Creates a deterministic starting direction from an axis or signed all-axis combination.
+  (def- beta-dir ((d i64) (mode i64) (i i64) (o !f64-vec)) -> f64-vec
+    (if (fx= i d) o
+      (beta-dir d mode (fx+ i 1) (f64-vec-set o i
+        (if (fx< mode d) (if (fx= mode i) 1.0 0.0)
+          (if (fx= 0 (fxand (fxshr (fx- mode d) i) 1)) 1.0 -1.0))))))
+
+  ;; Reuses immutable inputs across the candidate loop.
+  (struct Search (frame ControlFrame) (alpha f64-vec) (basis f64-vec) (camera MvgCamera) (xyz f64-vec) (xy f64-vec))
+
+  ;; Scores both signs for a beta solution because homogeneous design cannot fix handed depth.
+  (def- choose-sign ((s Search) (b f64-vec) (p (r/Option Candidate))) -> (r/Option Candidate)
+    (let ((f (search-frame s)) (a (search-alpha s)) (bs (search-basis s)) (k (search-camera s))
+          (x (search-xyz s)) (xy (search-xy s)))
+      (choose f a bs b -1.0 k x xy (choose f a bs b 1.0 k x xy p))))
+
+  ;; Tries bounded deterministic starts within one N-dimensional metric subspace.
+  (def- beta-starts ((s Search) (d i64) (mode i64) (end i64) (z f64-vec) (best (r/Option Candidate))) -> (r/Option Candidate)
+    (if (fx= mode end) best
+      (let* ((f (search-frame s)) (basis (search-basis s)) (dir (beta-dir d mode 0 (f64-vec-make d 0.0)))
+             (b0 (f64-vec-scale dir (beta-scale z (car (beta-linear f dir basis)) 0 0.0 0.0)))
+             (q (beta-linear f b0 basis)) (e (car q)) (c (f64-vec-dot e e))
+             (b (if (fx= d 1) b0 (beta-refine f basis b0 q c 1.0e-6 24))))
+        (beta-starts s d (fx+ mode 1) end z (choose-sign s b best)))))
+
+  ;; Checks whether an exact overdetermined N=1 hypothesis already explains all pixels to roundoff.
+  (def- exact? ((p (r/Option Candidate)) (n i64)) -> bool
+    (match p ((r/None) nil) ((r/Some c) (f64< (candidate-cost c) (f64* (f64 n) 1.0e-24)))))
+
+  ;; Evaluates the N=1..4 EPnP subspaces unless the one-dimensional fit is already exact.
+  (def- beta-search ((s Search) (d i64) (z f64-vec) (best (r/Option Candidate))) -> (r/Option Candidate)
+    (if (or (fx> d 4) (exact? best (len (search-xy s)))) best
+      (beta-search s (fx+ d 1) z
+        (beta-starts s d 0 (if (fx= d 1) 1 (fx+ d (fxshl 1 (fx- d 1)))) z best))))
+
+  ;; Finds a separated second image ray using the largest translated component as scale.
+  (def- ray-baseline ((uv f64-vec) (i i64) (a f64) (b f64) (s f64) (best i64) (mag f64)) -> (pair i64 f64)
+    (if (fx= i (len uv)) (cons best mag)
+      (let* ((x (f64- (f64/ (v uv i) s) a)) (y (f64- (f64/ (v uv (fx+ i 1)) s) b)) (n (f64+ (sq x) (sq y))))
+        (if (f64> n mag) (ray-baseline uv (fx+ i 2) a b s i n)
+          (ray-baseline uv (fx+ i 2) a b s best mag)))))
+
+  ;; Certifies a nonzero image triangle; a collinear calibrated view cannot constrain a generic pose.
+  (def- ray-area? ((uv f64-vec) (i i64) (a f64) (b f64) (x f64) (y f64) (s f64) (min-area f64)) -> bool
+    (and (fx< i (len uv))
+      (let* ((u (f64- (f64/ (v uv i) s) a)) (w (f64- (f64/ (v uv (fx+ i 1)) s) b))
+             (d (f64- (f64* x w) (f64* y u))))
+        (or (f64> d min-area) (f64< d (f64- 0.0 min-area)) (ray-area? uv (fx+ i 2) a b x y s min-area)))))
+
+  ;; Rejects coincident, numerically collapsed or collinear image rays before an EPnP nullspace solve.
+  (def- observable? ((uv f64-vec)) -> bool
+    (let ((s (lc/vec-max-abs uv 0 (len uv) 0.0)))
+      (and (f64> s 0.0)
+        (let* ((a (f64/ (v uv 0) s)) (b (f64/ (v uv 1) s)) (p (ray-baseline uv 2 a b s 0 0.0)) (i (car p)))
+          (and (f64> (cdr p) 1.0e-30)
+            (ray-area? uv 2 a b (f64- (f64/ (v uv i) s) a) (f64- (f64/ (v uv (fx+ i 1)) s) b) s (f64* 1.0e-12 (cdr p))))))))
+
+  ;; Constructs the O(n) homogeneous EPnP design and scores metric pose candidates before pixel refinement.
+  (def- estimate ((k MvgCamera) (x f64-vec) (xy f64-vec) (uv f64-vec) (steps i64)) -> (r/Option MvgPose)
+    (match (if (observable? uv) (controls x) (r/None))
+      ((r/None) (r/None))
+      ((r/Some f)
+       (let* ((nc (controlframe-size f)) (w (fx* nc 3)) (n (len uv))
+              (alpha (alphas f 0 (f64-vec-make (fx* nc (fx/ n 2)) 0.0)))
+              (mat (design alpha uv nc 0 0 (f64-vec-make (fx* n w) 0.0))))
+         (match (ld/svd (lc/make-matrix n w mat))
+           ((r/Err _) (r/None))
+           ((r/Ok q)
+            (let* ((bs (lc/matrix-data (ld/svdresult-vt q))) (s (make-search f alpha bs k x xy))
+                   (z (car (beta-linear f (f64-vec-make 1 0.0) bs))))
+              (match (beta-search s 1 z (r/None))
+                ((r/None) (r/None))
+                ((r/Some p) (r/Some (refine k (candidate-pose p) x xy (candidate-cost p) 1.0e-6 steps)))))))))))
+
+  ;; Bounds the largest design, ray and refinement buffers and checks matching correspondence counts.
+  (def- (inputs? l) ((x f64-vec) (xy f64-vec) (lim l)) -> bool
+    (let ((n (len xy)) (cap (ep/mvg-lane-cap lim)))
+      (and (fixnump cap) (fx>= cap 144) (fx>= n 12) (fx= 0 (fxmod n 2)) (fx<= n (fx/ cap 12))
+        (fx= (len x) (fx* 3 (fx/ n 2))) (lc/f64-vec-all-finite-p x) (lc/f64-vec-all-finite-p xy))))
+
+  ;; Estimates planar or general calibrated pose and refines directly in measured pixel coordinates.
+  (def (mvg-pnp-epnp a l) ((camera a) (x f64-vec) (xy f64-vec) (lim l)) -> (r/Result MvgPose str)
+    (if (not (and (mvg-camera-valid? camera) (inputs? x xy lim))) (r/Err "mvg: invalid PnP inputs or limits")
+      (let (((k MvgCamera) (narrow camera)) (steps (ep/mvg-step-cap lim)))
+        (match (rays k xy 0 (f64-vec-make (len xy) 0.0))
+          ((r/None) (r/Err "mvg: PnP observations cannot be undistorted"))
+          ((r/Some uv)
+           (match (estimate k x xy uv (if (and (fixnump steps) (fx< steps 35)) (fx+ steps 0) 35))
+             ((r/None) (r/Err "mvg: PnP has no visible nondegenerate pose"))
+             ((r/Some p) (r/Ok p))))))))
+
+  ;; Carries only the best pose and its support/error; masks are materialized on demand.
+  (struct Consensus (pose MvgPose) (count int) (cost f64))
+
+  ;; Retains the buffers shared between trials, including the subset with invertible image rays.
+  (struct Batch (camera MvgCamera) (xyz f64-vec) (xy f64-vec) (uv f64-vec) (tol f64) (eligible i32-vec) (count i64) (steps i64))
+
+  ;; Keeps uncalibratable gross outliers from aborting consensus on otherwise usable observations.
+  (def- rays-for-sampling ((k MvgCamera) (xy f64-vec) (i i64) (n i64) (uv !f64-vec) (eligible !i32-vec))
+    -> (values i64 f64-vec i32-vec)
+    (if (fx= i (len xy)) (values n uv eligible)
+      (match (undistort k (v xy i) (v xy (fx+ i 1)))
+        ((r/None) (rays-for-sampling k xy (fx+ i 2) n uv eligible))
+        ((r/Some p) (rays-for-sampling k xy (fx+ i 2) (fx+ n 1) (write-row uv p i 0)
+                      (i32-vec-set eligible n (fx/ i 2)))))))
+
+  ;; Scores one hypothesis by number of inliers and their summed squared reprojection error.
+  (def- score ((b Batch) (p MvgPose) (i i64) (n i64) (s f64)) -> Consensus
+    (if (fx= i (len (batch-xy b))) (make-consensus p n s)
+      (let ((c (residual2 (batch-camera b) p (batch-xyz b) (batch-xy b) i)))
+        (if (and (lc/f64-finite-p c) (f64<= c (batch-tol b))) (score b p (fx+ i 2) (fx+ n 1) (f64+ s c))
+          (score b p (fx+ i 2) n s)))))
+
+  ;; Materializes the deterministic 0/1 mask for a retained hypothesis.
+  (def- mask ((b Batch) (p MvgPose) (i i64) (o !i32-vec)) -> i32-vec
+    (if (fx= i (len (batch-xy b))) o
+      (let ((c (residual2 (batch-camera b) p (batch-xyz b) (batch-xy b) i)))
+        (mask b p (fx+ i 2) (i32-vec-set o (fx/ i 2) (if (and (lc/f64-finite-p c) (f64<= c (batch-tol b))) 1 0))))))
+
+  ;; Copies one correspondence or world point into a compact subset.
+  (def- take-point ((x f64-vec) (w i64) (i i64) (j i64) (k i64) (o !f64-vec)) -> !f64-vec
+    (if (fx= k w) o
+      (take-point x w i j (fx+ k 1) (f64-vec-set o (fx+ (fx* w j) k) (v x (fx+ (fx* w i) k))))))
+
+  ;; Collects consensus inliers in stable original order.
+  (def- gather ((x f64-vec) (w i64) (keep i32-vec) (i i64) (j i64) (o !f64-vec)) -> f64-vec
+    (cond ((fx= i (len keep)) o)
+          ((fx= (i32-vec-ref keep i) 0) (gather x w keep (fx+ i 1) j o))
+          (t (gather x w keep (fx+ i 1) (fx+ j 1) (take-point x w i j 0 o)))))
+
+  ;; Consensus tie-break is independent of incidental allocation or host word width.
+  (def- better? ((a Consensus) (b Consensus)) -> bool
+    (or (> (consensus-count a) (consensus-count b))
+      (and (= (consensus-count a) (consensus-count b)) (f64< (consensus-cost a) (consensus-cost b)))))
+
+  ;; Improves each newly best hypothesis over the inlier pixels before rescoring all correspondences.
+  (def- local-fit ((b Batch) (c Consensus) (left i64)) -> Consensus
+    (let ((n (consensus-count c)))
+      (if (not (and (fx> left 0) (fixnump n) (fx>= n 6))) c
+        (let* ((p (consensus-pose c)) (m (mask b p 0 (i32-vec-make (fx/ (len (batch-xy b)) 2) 0)))
+               (x (gather (batch-xyz b) 3 m 0 0 (f64-vec-make (fx* n 3) 0.0)))
+               (xy (gather (batch-xy b) 2 m 0 0 (f64-vec-make (fx* n 2) 0.0)))
+               (next (score b (refine (batch-camera b) p x xy (consensus-cost c) 1.0e-6 (batch-steps b)) 0 0 0.0)))
+          (if (better? next c) (local-fit b next (fx- left 1)) c)))))
+
+  ;; All source indices in the six-point sample must be distinct, with a fixed collision walk.
+  (def- unused ((ix i32-vec) (j i64) (k i64) (i i64) (n i64)) -> i64
+    (cond ((fx= j k) i)
+          ((fx= (i32-vec-ref ix k) i) (unused ix j 0 (fxmod (fx+ i 1) n) n))
+          (t (unused ix j (fx+ k 1) i n))))
+
+  ;; Unsigned-32 LCG with multiply-high sample mapping (same as the homography estimator).
+  (def- draw ((seed i64) (n i64) (j i64) (ix i32-vec)) -> (pair i64 i32-vec)
+    (if (fx= j 6) (cons seed ix)
+      (let* ((s (fxand 4294967295 (fx+ 1013904223 (fx* 1664525 seed)))) (i (unused ix j 0 (fxshr (fx* s n) 32) n)))
+        (draw s n (fx+ j 1) (i32-vec-set ix j i)))))
+
+  ;; Copies a minimal subset in sample order.
+  (def- subset ((x f64-vec) (w i64) (rows i32-vec) (ix i32-vec) (i i64) (o !f64-vec)) -> f64-vec
+    (if (fx= i (len ix)) o
+      (subset x w rows ix (fx+ i 1) (take-point x w (i32-vec-ref rows (i32-vec-ref ix i)) i 0 o))))
+
+  ;; Accepts only new, nondegenerate support records.
+  (def- update-consensus ((b Batch) (p MvgPose) (best (r/Option Consensus))) -> (r/Option Consensus)
+    (let ((q (score b p 0 0 0.0)))
+      (if (< (consensus-count q) 6) best
+        (match best
+          ((r/None) (r/Some (local-fit b q 4)))
+          ((r/Some c) (if (better? q c) (r/Some (local-fit b q 4)) best))))))
+
+  ;; Runs at most the caller's trial budget; sampling and ties are exactly reproducible.
+  (def- robust ((b Batch) (seed i64) (left i64) (best (r/Option Consensus))) -> (r/Option Consensus)
+    (if (fx= left 0) best
+      (let* ((drawn (draw seed (batch-count b) 0 (i32-vec-make 6 0))) (ix (cdr drawn)) (rows (batch-eligible b))
+             (x (subset (batch-xyz b) 3 rows ix 0 (f64-vec-make 18 0.0)))
+             (xy (subset (batch-xy b) 2 rows ix 0 (f64-vec-make 12 0.0)))
+             (uv (subset (batch-uv b) 2 rows ix 0 (f64-vec-make 12 0.0)))
+             (n (batch-steps b))
+             (next (match (estimate (batch-camera b) x xy uv (if (fx< n 10) n 10))
+                     ((r/None) best) ((r/Some p) (update-consensus b p best)))))
+        (robust b (car drawn) (fx- left 1) next))))
+
+  ;; Estimates a calibrated pose and inlier mask by six-point consensus and pixel LM refits.
+  (def (mvg-pnp-ransac a l) ((camera a) (x f64-vec) (xy f64-vec) (threshold f64) (trials int) (seed int) (lim l))
+    -> (r/Result (pair MvgPose i32-vec) str)
+    (let* ((tol (sq threshold)) (max-it (ep/mvg-step-cap lim)))
+      (if (not (and (fixnump trials) (fixnump seed) (ep/mvg-uint32? seed) (fx> trials 0) (<= trials max-it)
+                    (f64> threshold 0.0) (f64> tol 0.0) (lc/f64-finite-p (f64* tol (f64 (len xy))))
+                    (inputs? x xy lim) (mvg-camera-valid? camera)))
+        (r/Err "mvg: invalid PnP RANSAC inputs or limits")
+        (let (((k MvgCamera) (narrow camera)) (n (fx/ (len xy) 2)))
+          (bind (count uv rows) (rays-for-sampling k xy 0 0 (f64-vec-make (len xy) 0.0) (i32-vec-make n 0))
+            (if (fx< count 6) (r/Err "mvg: fewer than six usable PnP rays")
+              (let* ((steps (if (and (fixnump max-it) (fx< max-it 35)) (fx+ max-it 0) 35))
+                     (b (make-batch k x xy uv tol rows count steps)))
+                (match (robust b (fx+ seed 0) (fx+ trials 0) (r/None))
+                  ((r/None) (r/Err "mvg: PnP found no usable consensus"))
+                  ((r/Some c)
+                   (let ((p (consensus-pose c)))
+                     (r/Ok (cons p (mask b p 0 (i32-vec-make n 0)))))))))))))))
