@@ -132,9 +132,9 @@
          (bad (p10-forbidden-hit (p10-vk-files)))
          (s0 (p10-check st "Vulkan sources: zero Vulkan SDK / NDK / shaderc / glslang headers, no -lvulkan"
                (fx= (len bad) 0) bad))
-         (need-spv (list "#define RT_SPV_KERNEL_COUNT 11" "\"alien_vk_embed_f32\"" "\"alien_vk_q4_g32_gemv\""
+         (need-spv (list "#define RT_SPV_KERNEL_COUNT 15" "\"alien_vk_embed_f32\"" "\"alien_vk_q4_g32_gemv\""
                          "\"alien_vk_sdpa_f32\"" "rt_spv_body_embed(b)" "rt_spv_body_q4(b)" "rt_spv_body_sdpa(b)"))
-         (need-api (list "#define RT_VULKAN_KERNEL_COUNT 11" "rt_vulkan_embed_f32(" "rt_vulkan_q4_g32_gemv("
+         (need-api (list "#define RT_VULKAN_KERNEL_COUNT 15" "rt_vulkan_embed_f32(" "rt_vulkan_q4_g32_gemv("
                          "rt_vulkan_sdpa_f32(" "RT_VULKAN_ID_I64 = 2" "Exact parity with rt_metal_ops.h"))
          (need-imp (list "rt_vulkan_embed_ids_ok(si->map" "RT_SPV_K_EMBED" "RT_SPV_K_Q4_G32_GEMV" "RT_SPV_K_SDPA"
                          "\"libvulkan.so\""))
@@ -226,7 +226,8 @@
 (def- p10-kernel-names () -> (list str)
   (list "alien_vk_add_f32" "alien_vk_swiglu_f32" "alien_vk_rmsnorm_f32" "alien_vk_softmax_f32" "alien_vk_rope_f32"
         "alien_vk_gemm_f32" "alien_vk_gemv_f32" "alien_vk_q8_0_gemv" "alien_vk_embed_f32" "alien_vk_q4_g32_gemv"
-        "alien_vk_sdpa_f32"))
+        "alien_vk_sdpa_f32" "alien_vk_cast_f32_to_f16" "alien_vk_cast_f16_to_f32" "alien_vk_copy_strided_f32"
+        "alien_vk_q4_g32_gemm"))
 
 ;; First kernel whose dump fails the Alien-side header check (or spirv-val when val is non-empty), else "".
 (def- p10-spv-files-bad ((dir str) (names (list str)) (val str)) -> str (!fs-ro !exec !try)
@@ -256,7 +257,7 @@
                (and ok (s/contains out "[PASS] host API contract without a device (embed")) fails))
          (bad (p10-spv-files-bad spv-dir (p10-kernel-names) ""))
          (s3 (p10-check s2 "dumped .spv modules: 4-byte words, 0x07230203 magic, SPIR-V 1.0, bound > 1, schema 0"
-               (and (s/contains out "SPV_DUMPED 11") (fx= (len bad) 0)) bad))
+               (and (s/contains out "SPV_DUMPED 15") (fx= (len bad) 0)) bad))
          (val (p10-tool "spirv-val"))
          (s4 (if (fx= (len val) 0)
                (p10-opt-skip s3 "spirv-val --target-env vulkan1.1 on all 11 kernels: spirv-val not found")

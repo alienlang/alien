@@ -2808,6 +2808,7 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/compiler/p10_phi_clo_sroa_test.aln",
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/multi_target/p10_mt_apple_android_ml_test.aln",
+        "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -3182,7 +3183,10 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
     let repo = cfg.get("repo");
     let wd = (if al_truthy(&(cfg.get("need-cd"))) { repo } else { None });
     let env = vec![cons("PATH", cfg.get("script-path"))];
-    vec![xrt_cmd_job("p10-mt-apple-android-ml", "", xrt_aln_script(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", None), env, wd, 300)]
+    vec![
+        xrt_cmd_job("p10-mt-apple-android-ml", "", xrt_aln_script(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", None), env, wd, 300),
+        xrt_cmd_job("p11-mt-gpu-fp16-wasm", "", xrt_aln_script(repo, "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln", None), env, wd, 300)
+    ]
 }
 
 /// Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
