@@ -116,36 +116,56 @@
          (if (fx= (fx* k tw) room) (r/Ok (make-prep pg k none -1)) (r/Err "parquet: wrong BYTE_STREAM_SPLIT size")))
         (t (r/Err (cat "parquet: unsupported encoding " (str enc) " for physical type " (str ty)))))))
 
-  ;; A validated dense page has no definition-level checks in its inner loop. Expand four independent stores.
-  (defmacro dense4 (store load out s q i stride)
-    (let ((lane (lambda (acc k)
-                  `(,store ,acc (fx+ ,i ,k) (,load ,s (fx+ ,q (fx* ,stride ,k)))))))
-      (lane (lane (lane (lane out 0) 1) 2) 3)))
-
   ;; Sign-extends an unboxed little-endian INT32 into the public i64 lanes.
   (defmacro int32-at (s q)
     `(fx- (fxxor (bytes-u32-at ,s ,q) 2147483648) 2147483648))
 
+  ;; Tail for dense INT32 fill (fewer than 8 values remaining).
+  (def- dense32-tail ((s str) (q i64) (out !i64-vec) (base i64) (k i64) (cnt i64)) -> !i64-vec
+    (if (fx>= k cnt) out
+      (dense32-tail s q (i64-vec-set out (fx+ base k) (int32-at s (fx+ q (fxshl k 2)))) base (fx+ k 1) cnt)))
+
+  ;; 8x-unrolled dense INT32 fill with single induction variable k and fx>= exit (#505 multi-affine loop-BCE on out).
+  (def- dense32-loop ((s str) (q i64) (out !i64-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !i64-vec
+    (if (fx>= k cnt8) (dense32-tail s q out base k cnt)
+      (let* ((p (fx+ q (fxshl k 2))) (o (fx+ base k))
+             ((v0 !i64-vec) (i64-vec-set out o (int32-at s p)))
+             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (int32-at s (fx+ p 4))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (int32-at s (fx+ p 8))))
+             ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (int32-at s (fx+ p 12))))
+             ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (int32-at s (fx+ p 16))))
+             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (int32-at s (fx+ p 20))))
+             ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (int32-at s (fx+ p 24)))))
+        (dense32-loop s q (i64-vec-set v6 (fx+ o 7) (int32-at s (fx+ p 28))) base (fx+ k 8) cnt8 cnt))))
+
   ;; Fills validated dense INT32 values without consulting levels.
   (def- dense32 ((s str) (q i64) (out !i64-vec) (i i64) (stop i64)) -> !i64-vec
-    (cond ((fx<= (fx+ i 4) stop)
-           (dense32 s (fx+ q 16) (dense4 i64-vec-set int32-at out s q i 4) (fx+ i 4) stop))
-          ((fx< i stop) (dense32 s (fx+ q 4) (i64-vec-set out i (int32-at s q)) (fx+ i 1) stop))
-          (t out)))
+    (let ((cnt (fx- stop i)))
+      (dense32-loop s q out i 0 (fx- cnt 7) cnt)))
 
-  ;; Keeps the common sign-extended fixnum case unboxed. Full-width values use the general signed load.
-  (defmacro int64-at (s q)
-    `(let* ((p# ,q) (h# (byte ,s (fx+ p# 7))))
-       (if (fx< (fxand (fx+ h# 16) 255) 32)
-         (fx+ (bytes-u56-at ,s p#) (fxshl (fx- (fxxor h# 128) 128) 56))
-         (bytes-i64-at ,s p#))))
+  ;; Tail for dense INT64 fill (fewer than 8 values remaining).
+  (def- dense64-tail ((s str) (q i64) (out !i64-vec) (base i64) (k i64) (cnt i64)) -> !i64-vec
+    (if (fx>= k cnt) out
+      (dense64-tail s q (i64-vec-set out (fx+ base k) (bytes-i64-at s (fx+ q (fxshl k 3)))) base (fx+ k 1) cnt)))
+
+  ;; 8x-unrolled dense INT64 fill using direct inline bytes-i64-at (1 load + range check, cold BigInt on extrema)
+  ;; with single induction variable k and fx>= exit (#505 multi-affine loop-BCE on out).
+  (def- dense64-loop ((s str) (q i64) (out !i64-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !i64-vec
+    (if (fx>= k cnt8) (dense64-tail s q out base k cnt)
+      (let* ((p (fx+ q (fxshl k 3))) (o (fx+ base k))
+             ((v0 !i64-vec) (i64-vec-set out o (bytes-i64-at s p)))
+             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (bytes-i64-at s (fx+ p 8))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (bytes-i64-at s (fx+ p 16))))
+             ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (bytes-i64-at s (fx+ p 24))))
+             ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (bytes-i64-at s (fx+ p 32))))
+             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (bytes-i64-at s (fx+ p 40))))
+             ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (bytes-i64-at s (fx+ p 48)))))
+        (dense64-loop s q (i64-vec-set v6 (fx+ o 7) (bytes-i64-at s (fx+ p 56))) base (fx+ k 8) cnt8 cnt))))
 
   ;; Fills validated dense INT64 values directly into full-width lanes.
   (def- dense64 ((s str) (q i64) (out !i64-vec) (i i64) (stop i64)) -> !i64-vec
-    (cond ((fx<= (fx+ i 4) stop)
-           (dense64 s (fx+ q 32) (dense4 i64-vec-set int64-at out s q i 8) (fx+ i 4) stop))
-          ((fx< i stop) (dense64 s (fx+ q 8) (i64-vec-set out i (int64-at s q)) (fx+ i 1) stop))
-          (t out)))
+    (let ((cnt (fx- stop i)))
+      (dense64-loop s q out i 0 (fx- cnt 7) cnt)))
 
   ;; PLAIN INT32 into lanes by entry, skipping absent values on sparse pages.
   (def- ints32 ((s str) (q i64) (defs i64-vec) (mx i64) (out !i64-vec) (i i64) (stop i64)) -> !i64-vec
@@ -169,14 +189,41 @@
                   (fx+ i 1) stop))
           (t (bools s q k defs mx dense out (fx+ i 1) stop))))
 
+  ;; 4x-unrolled dense dictionary gather for integer pages (#505 loop-BCE on ix and out).
+  (def- gather-ints-dense ((dv i64-vec) (ix i64-vec) (out !i64-vec) (base i64) (k i64) (cnt4 i64) (cnt i64)) -> !i64-vec
+    (if (fx>= k cnt4)
+      (if (fx>= k cnt) out
+        (gather-ints-dense dv ix (i64-vec-set out (fx+ base k) (i64-vec-ref dv (i64-vec-ref ix k))) base (fx+ k 1) cnt4 cnt))
+      (let* ((o (fx+ base k))
+             ((v0 !i64-vec) (i64-vec-set out o (i64-vec-ref dv (i64-vec-ref ix k))))
+             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (i64-vec-ref dv (i64-vec-ref ix (fx+ k 1)))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (i64-vec-ref dv (i64-vec-ref ix (fx+ k 2))))))
+        (gather-ints-dense dv ix (i64-vec-set v2 (fx+ o 3) (i64-vec-ref dv (i64-vec-ref ix (fx+ k 3))))
+                           base (fx+ k 4) cnt4 cnt))))
+
+  ;; 4x-unrolled dense copy from ix[0..cnt) into out[base..base+cnt) (#505 loop-BCE on ix and out).
+  (def- copy-ints-dense ((ix i64-vec) (out !i64-vec) (base i64) (k i64) (cnt4 i64) (cnt i64)) -> !i64-vec
+    (if (fx>= k cnt4)
+      (if (fx>= k cnt) out
+        (copy-ints-dense ix (i64-vec-set out (fx+ base k) (i64-vec-ref ix k)) base (fx+ k 1) cnt4 cnt))
+      (let* ((o (fx+ base k))
+             ((v0 !i64-vec) (i64-vec-set out o (i64-vec-ref ix k)))
+             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (i64-vec-ref ix (fx+ k 1))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (i64-vec-ref ix (fx+ k 2)))))
+        (copy-ints-dense ix (i64-vec-set v2 (fx+ o 3) (i64-vec-ref ix (fx+ k 3))) base (fx+ k 4) cnt4 cnt))))
+
   ;; Dense auxiliary values (or dictionary entries) into lanes by entry.
   (def- gather-ints ((dv i64-vec) (ix i64-vec) (direct bool) (k i64) (defs i64-vec) (mx i64) (dense bool) (out !i64-vec)
                      (i i64) (stop i64)) -> !i64-vec
-    (cond ((fx= i stop) out)
-          ((present? dense defs i mx)
-           (gather-ints dv ix direct (fx+ k 1) defs mx dense
+    (cond (dense
+           (let ((cnt (fx- stop i)))
+             (if direct (copy-ints-dense ix out i 0 (fx- cnt 3) cnt)
+               (gather-ints-dense dv ix out i 0 (fx- cnt 3) cnt))))
+          ((fx= i stop) out)
+          ((fx= (i64-vec-ref defs i) mx)
+           (gather-ints dv ix direct (fx+ k 1) defs mx nil
                         (i64-vec-set out i (if direct (i64-vec-ref ix k) (i64-vec-ref dv (i64-vec-ref ix k)))) (fx+ i 1) stop))
-          (t (gather-ints dv ix direct k defs mx dense out (fx+ i 1) stop))))
+          (t (gather-ints dv ix direct k defs mx nil out (fx+ i 1) stop))))
 
   ;; BYTE_STREAM_SPLIT integers: byte j of value k lives at q + j * cnt + k.
   (def- bss-ints ((s str) (q i64) (cnt i64) (tw i64) (k i64) (defs i64-vec) (mx i64) (dense bool) (out !i64-vec)
@@ -228,25 +275,45 @@
         (fill-index (cdr ps) defs mx
                     (index-loop (prep-aux (car ps)) 0 defs mx (fx= (prep-present (car ps)) (p/page-n pg)) out base stop)))))
 
-  ;; Writes dense indices by entry, -1 for nulls.
+  ;; Writes dense indices by entry, -1 for nulls (dense pages use 4x-unrolled #505 BCE copy).
   (def- index-loop ((ix i64-vec) (k i64) (defs i64-vec) (mx i64) (dense bool) (out !i64-vec) (i i64) (stop i64)) -> !i64-vec
-    (cond ((fx= i stop) out)
-          ((present? dense defs i mx) (index-loop ix (fx+ k 1) defs mx dense (i64-vec-set out i (i64-vec-ref ix k)) (fx+ i 1) stop))
-          (t (index-loop ix k defs mx dense (i64-vec-set out i -1) (fx+ i 1) stop))))
+    (cond (dense (let ((cnt (fx- stop i))) (copy-ints-dense ix out i 0 (fx- cnt 3) cnt)))
+          ((fx= i stop) out)
+          ((fx= (i64-vec-ref defs i) mx) (index-loop ix (fx+ k 1) defs mx nil (i64-vec-set out i (i64-vec-ref ix k)) (fx+ i 1) stop))
+          (t (index-loop ix k defs mx nil (i64-vec-set out i -1) (fx+ i 1) stop))))
 
-  ;; Loads and canonicalizes a double without a boxed call in the dense loop.
+  ;; Loads and canonicalizes a double without a boxed call in the sparse loop.
   (defmacro canon-double (s q tab)
     `(canon (bytes-f64-at ,s ,q) ,tab))
 
-  ;; Fills dense DOUBLE entries, keeping the NaN side-table pass independent.
-  (def- dense-double ((s str) (q i64) (tab f64-vec) (out !f64-vec) (i i64) (stop i64)) -> !f64-vec
-    (cond ((fx<= (fx+ i 4) stop)
-           (let* (((v0 !f64-vec) (put out i (canon-double s q tab)))
-                  ((v1 !f64-vec) (put v0 (fx+ i 1) (canon-double s (fx+ q 8) tab)))
-                  ((v2 !f64-vec) (put v1 (fx+ i 2) (canon-double s (fx+ q 16) tab))))
-             (dense-double s (fx+ q 32) tab (put v2 (fx+ i 3) (canon-double s (fx+ q 24) tab)) (fx+ i 4) stop)))
-          ((fx< i stop) (dense-double s (fx+ q 8) tab (put out i (canon-double s q tab)) (fx+ i 1) stop))
-          (t out)))
+  ;; Cold canonicalization copy of an f64-vec when AVX2 f64-vec-sum indicates a NaN may be present.
+  (def- canon-f64-copy ((src f64-vec) (i i64) (n i64) (cnan f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) (let ((done out)) done)
+      (let ((x (f64-vec-ref src i)))
+        (canon-f64-copy src (fx+ i 1) n cnan (put out i (if (f64= x x) x cnan))))))
+
+  ;; Tail for dense DOUBLE fill (fewer than 8 values remaining).
+  (def- dense-double-tail ((s str) (q i64) (out !f64-vec) (base i64) (k i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt) out
+      (dense-double-tail s q (put out (fx+ base k) (bytes-f64-at s (fx+ q (fxshl k 3)))) base (fx+ k 1) cnt)))
+
+  ;; 8x-unrolled raw DOUBLE fill (NaN canonicalization deferred to one AVX2 f64-vec-sum check per chunk).
+  (def- dense-double-loop ((s str) (q i64) (out !f64-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt8) (dense-double-tail s q out base k cnt)
+      (let* ((p (fx+ q (fxshl k 3))) (o (fx+ base k))
+             ((v0 !f64-vec) (put out o (bytes-f64-at s p)))
+             ((v1 !f64-vec) (put v0 (fx+ o 1) (bytes-f64-at s (fx+ p 8))))
+             ((v2 !f64-vec) (put v1 (fx+ o 2) (bytes-f64-at s (fx+ p 16))))
+             ((v3 !f64-vec) (put v2 (fx+ o 3) (bytes-f64-at s (fx+ p 24))))
+             ((v4 !f64-vec) (put v3 (fx+ o 4) (bytes-f64-at s (fx+ p 32))))
+             ((v5 !f64-vec) (put v4 (fx+ o 5) (bytes-f64-at s (fx+ p 40))))
+             ((v6 !f64-vec) (put v5 (fx+ o 6) (bytes-f64-at s (fx+ p 48)))))
+        (dense-double-loop s q (put v6 (fx+ o 7) (bytes-f64-at s (fx+ p 56))) base (fx+ k 8) cnt8 cnt))))
+
+  ;; Fills dense DOUBLE entries with raw unboxed loads; caller runs AVX2 f64-vec-sum to canonicalize if NaNs exist.
+  (def- dense-double ((s str) (q i64) (out !f64-vec) (i i64) (stop i64)) -> !f64-vec
+    (let ((cnt (fx- stop i)))
+      (dense-double-loop s q out i 0 (fx- cnt 7) cnt)))
 
   ;; PLAIN DOUBLE into lanes by entry, skipping absent values on sparse pages.
   (def- doubles ((s str) (q i64) (tab f64-vec) (defs i64-vec) (mx i64) (out !f64-vec) (i i64) (stop i64)) -> !f64-vec
@@ -255,13 +322,25 @@
            (doubles s (fx+ q 8) tab defs mx (put out i (canon-double s q tab)) (fx+ i 1) stop))
           (t (doubles s q tab defs mx out (fx+ i 1) stop))))
 
+  ;; 4x-unrolled dense FLOAT widening into f64 lanes (NaN canonicalization checked via AVX2 f64-vec-sum).
+  (def- dense-single-loop ((s str) (q i64) (out !f64-vec) (base i64) (k i64) (cnt4 i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt4)
+      (if (fx>= k cnt) out
+        (dense-single-loop s q (put out (fx+ base k) (bytes-f32-at s (fx+ q (fxshl k 2)))) base (fx+ k 1) cnt4 cnt))
+      (let* ((p (fx+ q (fxshl k 2))) (o (fx+ base k))
+             ((v0 !f64-vec) (put out o (bytes-f32-at s p)))
+             ((v1 !f64-vec) (put v0 (fx+ o 1) (bytes-f32-at s (fx+ p 4))))
+             ((v2 !f64-vec) (put v1 (fx+ o 2) (bytes-f32-at s (fx+ p 8)))))
+        (dense-single-loop s q (put v2 (fx+ o 3) (bytes-f32-at s (fx+ p 12))) base (fx+ k 4) cnt4 cnt))))
+
   ;; PLAIN FLOAT widened into lanes by entry.
   (def- singles ((s str) (q i64) (tab f64-vec) (defs i64-vec) (mx i64) (dense bool) (out !f64-vec) (i i64) (stop i64))
     -> !f64-vec
-    (cond ((fx= i stop) out)
-          ((present? dense defs i mx)
-           (singles s (fx+ q 4) tab defs mx dense (put out i (canon (bytes-f32-at s q) tab)) (fx+ i 1) stop))
-          (t (singles s q tab defs mx dense out (fx+ i 1) stop))))
+    (cond (dense (let ((cnt (fx- stop i))) (dense-single-loop s q out i 0 (fx- cnt 3) cnt)))
+          ((fx= i stop) out)
+          ((fx= (i64-vec-ref defs i) mx)
+           (singles s (fx+ q 4) tab defs mx nil (put out i (canon (bytes-f32-at s q) tab)) (fx+ i 1) stop))
+          (t (singles s q tab defs mx nil out (fx+ i 1) stop))))
 
   ;; Reassembles split float bytes into a 32-bit pattern (part 0) or the high word (part 1) of value k.
   (defmacro split-word (s a cnt part)
@@ -280,13 +359,26 @@
                          (fx+ i 1) stop)))
           (t (bss-floats s q cnt tw k tab defs mx dense out (fx+ i 1) stop))))
 
+  ;; 4x-unrolled dense dictionary gather for float pages (#505 loop-BCE on ix and out).
+  (def- gather-floats-dense ((dv f64-vec) (ix i64-vec) (out !f64-vec) (base i64) (k i64) (cnt4 i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt4)
+      (if (fx>= k cnt) out
+        (gather-floats-dense dv ix (put out (fx+ base k) (f64-vec-ref dv (i64-vec-ref ix k))) base (fx+ k 1) cnt4 cnt))
+      (let* ((o (fx+ base k))
+             ((v0 !f64-vec) (put out o (f64-vec-ref dv (i64-vec-ref ix k))))
+             ((v1 !f64-vec) (put v0 (fx+ o 1) (f64-vec-ref dv (i64-vec-ref ix (fx+ k 1)))))
+             ((v2 !f64-vec) (put v1 (fx+ o 2) (f64-vec-ref dv (i64-vec-ref ix (fx+ k 2))))))
+        (gather-floats-dense dv ix (put v2 (fx+ o 3) (f64-vec-ref dv (i64-vec-ref ix (fx+ k 3))))
+                             base (fx+ k 4) cnt4 cnt))))
+
   ;; Dictionary floats gathered by entry.
   (def- gather-floats ((dv f64-vec) (ix i64-vec) (k i64) (defs i64-vec) (mx i64) (dense bool) (out !f64-vec) (i i64) (stop i64))
     -> !f64-vec
-    (cond ((fx= i stop) out)
-          ((present? dense defs i mx)
-           (gather-floats dv ix (fx+ k 1) defs mx dense (put out i (f64-vec-ref dv (i64-vec-ref ix k))) (fx+ i 1) stop))
-          (t (gather-floats dv ix k defs mx dense out (fx+ i 1) stop))))
+    (cond (dense (let ((cnt (fx- stop i))) (gather-floats-dense dv ix out i 0 (fx- cnt 3) cnt)))
+          ((fx= i stop) out)
+          ((fx= (i64-vec-ref defs i) mx)
+           (gather-floats dv ix (fx+ k 1) defs mx nil (put out i (f64-vec-ref dv (i64-vec-ref ix k))) (fx+ i 1) stop))
+          (t (gather-floats dv ix k defs mx nil out (fx+ i 1) stop))))
 
   ;; Fills one validated float page.
   (def- float-page ((pr Prep) (ty i64) (dv f64-vec) (tab f64-vec) (defs i64-vec) (mx i64) (out !f64-vec)) -> !f64-vec
@@ -294,14 +386,20 @@
            (stop (fx+ base n)) (k (prep-present pr)) (dense (fx= k n)) (enc (p/page-enc pg)))
       (cond
         ((fx= enc 0) (cond ((fx= ty 4) (singles s q tab defs mx dense out base stop))
-                          (dense (dense-double s q tab out base stop))
+                          (dense (dense-double s q out base stop))
                           (t (doubles s q tab defs mx out base stop))))
         ((or (fx= enc 2) (fx= enc 8)) (gather-floats dv (prep-aux pr) 0 defs mx dense out base stop))
         (t (bss-floats s q k (if (fx= ty 4) 4 8) 0 tab defs mx dense out base stop)))))
 
-  ;; Fills every page of a float chunk into one vector by entry.
-  (def fill-floats ((ps (list Prep)) (ty i64) (dv f64-vec) (tab f64-vec) (defs i64-vec) (mx i64) (out !f64-vec)) -> !f64-vec
-    (if (null ps) out (fill-floats (cdr ps) ty dv tab defs mx (float-page (car ps) ty dv tab defs mx out))))
+  ;; Fills every page of a float chunk into one vector by entry, canonicalizing NaNs only if f64-vec-sum is NaN.
+  (def- fill-floats-raw ((ps (list Prep)) (ty i64) (dv f64-vec) (tab f64-vec) (defs i64-vec) (mx i64) (out !f64-vec)) -> !f64-vec
+    (if (null ps) out (fill-floats-raw (cdr ps) ty dv tab defs mx (float-page (car ps) ty dv tab defs mx out))))
+
+  ;; Fills every page of a float chunk into one vector by entry (AVX2 sum proves NaN-free chunks in one pass).
+  (def fill-floats ((ps (list Prep)) (ty i64) (dv f64-vec) (tab f64-vec) (defs i64-vec) (mx i64) (out !f64-vec)) -> f64-vec
+    (let* ((fv (fill-floats-raw ps ty dv tab defs mx out))
+           (sum (f64-vec-sum fv)))
+      (if (f64= sum sum) fv (canon-f64-copy fv 0 (len fv) (f64-vec-ref tab 2048) (f64-vec-make (len fv) 0.0)))))
 
   ;; The exact bits of a stored value when they are a non-canonical NaN, else -1.
   (def- odd-nan ((lo i64) (hi i64) (tw i64)) -> int
@@ -416,9 +514,13 @@
            ((r/Err x) (r/Err x)) ((r/Ok g) (r/Ok (Bytes (vec g))))))
         ((fx> (if (fx= ty 0) (fxshr (fx+ n 7) 3) (fx* n tw)) (fx- e q)) (r/Err "parquet: truncated dictionary page"))
         ((or (fx= ty 4) (fx= ty 5))
-         (let (((v !f64-vec) (f64-vec-make n 0.0)))
-           (r/Ok (Floats (if (fx= ty 4) (singles s q tab none 0 t v 0 n) (dense-double s q tab v 0 n))
-                         (nan-map (plain-nans s q tw none 0 t 0 n nil) (map))))))
+         (let* ((fv (if (fx= ty 4) (singles s q tab none 0 t (f64-vec-make n 0.0) 0 n)
+                      (dense-double s q (f64-vec-make n 0.0) 0 n)))
+                (sum (f64-vec-sum fv)))
+           (if (f64= sum sum)
+             (r/Ok (Floats fv (map)))
+             (r/Ok (Floats (canon-f64-copy fv 0 n (f64-vec-ref tab 2048) (f64-vec-make n 0.0))
+                           (nan-map (plain-nans s q tw none 0 t 0 n nil) (map)))))))
         (t (r/Ok (Ints (dict-ints s q ty n)))))))
 
   ;; The NaN table of dictionary values keyed by dictionary index.
