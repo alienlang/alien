@@ -16,12 +16,13 @@ Core pure-Alien libraries were compiled with `build/alien --target wasm32-web -O
 
 | Module | Pure `.aln` Dependencies | Raw Size | Gzip Size | Measured Probe (Node v24) / Target | Loading & Thread |
 |---|---|---:|---:|---|---|
-| `alien_touch_vm_dev.wasm` | `ext/touch/core/*` (C11->wasm32) | 101 KiB | 41.6 KiB | `< 1 ms` hot-reload (measured) | Eager, main thread |
-| `alien_touch_compiler.wasm` | `exp.touch.{fe,bc_emit}` | 1.65 MiB | 478 KiB | `10.3 ms` full compile (measured) | Eager, main thread |
-| `alienpic_backend.wasm` | `exp.web.*` + `exp.db.{store,btree,graph,wal}` | 2.95 MiB | 810 KiB | `2-8 ms` HTTP/MVCC/WAL (measured) | Eager, main thread |
-| `alienpic_warehouse.wasm` | `exp.dw.{schema,column,format,aql,aql_exec_vec,sql_render}` | ~3.4 MiB | ~760 KiB | Wave 7 vectorized AlienQL (`aql_exec_vec`) + export-only `sql_render`; 40K direct-column scan `< 80 ms` (gated in Group 10) | Lazy, **`playground_wh_worker.mjs`** |
-| `alienpic_ml.wasm` | `exp.ml.{tensor,ops,autograd,nn,optim,recsys_models,math_pure}` | 1.89 MiB | 542 KiB | `3.5 ms` DCNv2 2-row fwd+bwd (measured); 32-row mini-batch target `< 40 ms` | Lazy, **`playground_ml_worker.mjs`** |
-| `alienpic_llm.wasm` | New pure KV-cached `f32-vec` RoPE SwiGLU + `exp.ml.{bpe,sampling}` | ~1.5 MiB (target) | ~450 KiB (target) | Full-seq `nn/minigpt-forward`: `244 ms` (measured); **KV-cached target: 10-30 tok/s** | On-demand, **`playground_llm_worker.mjs`** |
+| `alien_touch_vm_dev.wasm` | `ext/touch/core/*` (C11->wasm32) | 103 KiB | 42 KiB | `< 1 ms` hot-reload (measured) | Eager, main thread |
+| `alien_touch_compiler.wasm` | `exp.touch.{fe,bc_emit}` | 525 KiB | 210 KiB | `10-15 ms` full compile (measured) | Eager, main thread |
+| `alienpic_backend.wasm` | `exp.web.*` + `exp.db.{store,btree,aql,sql_render,graph,wal}` | 1.07 MiB | 449 KiB | `2-8 ms` HTTP/MVCC/AQL/WAL (measured) | Eager, main thread |
+| `alien_os.wasm` | `examples/alien_os/os_wasm_live.aln` (`exp.os*`) | 457 KiB | 190 KiB | Sub-500 KiB stateful capability microkernel (0 imports) | Eager, main thread |
+| `alienpic_warehouse.wasm` | `exp.dw.{schema,column,format,aql,aql_exec_vec,sql_render}` | 2.24 MiB | 913 KiB | Wave 8 vectorized AlienQL (`aql_exec_vec`: CTEs, `:window`, `:having`, `:distinct`, set ops) + export-only `sql_render`; 40K direct-column scan `< 80 ms` (gated in Group 10) | Lazy, **`playground_wh_worker.mjs`** |
+| `alienpic_ml.wasm` | `exp.ml.{tensor,ops,autograd,nn,optim,recsys_models,math_pure}` | 925 KiB | 378 KiB | `3.5 ms` DCNv2 fwd+bwd (measured); 32-row mini-batch `< 40 ms` | Lazy, **`playground_ml_worker.mjs`** |
+| `alienpic_llm.wasm` | Pure KV-cached `f32-vec` RoPE SwiGLU + `exp.ml.{bpe,sampling}` | 792 KiB | 327 KiB | KV-cached Mini-GPT (`787,584` params, INT8 `ALNM1` pack) | On-demand, **`playground_llm_worker.mjs`** |
 
 *Transfer-size note*: GitHub Pages (Fastly CDN) compresses text assets (`.js`/`.css`/`.html`/`.json`/`.svg`), while `.wasm`, `.alndw`, and `.alnm` may transfer near raw size (and INT8 weights compress minimally). Eager cold shell is ~4.7 MiB raw (~1.35 MiB gzipped): expect ~0.5-1.5 s cold boot on desktop broadband and ~2-4 s on mid-range mobile. Warehouse, ML, LLM, and optional data/model packs load strictly lazily or on demand.
 
@@ -116,7 +117,7 @@ Every heavy Wasm engine runs in its own same-origin ES Module Web Worker (`worke
    - `event_id` (`DwI64`), `user_id` (`DwI64`), `post_id` (`DwI64`), `creator_world` (`DwStrDict`), `user_world` (`DwStrDict`: user's `home_world` from `users_dim`), `event_type` (`DwStrDict`: primary outcome `impression`, `click`, `like`, `bookmark`, `comment`), `hour_of_day` (`DwI64`, UTC `0..23`), `post_age_hr` (`DwI64`, floor `(ts_sec - post_created_ts) / 3600`), `author_pop` (`DwI64`, point-in-time creator popularity at `ts_sec`), `caption_len` (`DwI64`), `prior_likes` (`DwI64`, likes strictly before `ts_sec`), `prior_comments` (`DwI64`, comments strictly before `ts_sec`), `engaged` (`DwI64`: `1` if user interacted within 24h attribution window, else `0`), `saved` (`DwI64`: `1` if bookmarked within 24h, else `0`), `future_viral` (`DwI64`: `1` if post gained `>= 25` new likes in `(ts_sec, ts_sec + 86400]`, else `0`), `ts_sec` (`DwI64`, UTC epoch seconds).
 
 #### AlienQL Pipeline, Strict Plan-Level Cardinality Guard & Vectorized Fast Paths
-- **Explicit 4-Stage Pipeline in `warehouse_wasm.aln` (Wave 7 AlienQL-Only, Zero SQL Execution)**:
+- **Explicit 4-Stage Pipeline in `warehouse_wasm.aln` (Wave 8 AlienQL-Only, Zero SQL Execution)**:
   1. `exp.dw.aql/dw-aql-parse-sexp` (homoiconic AlienQL `(query :from ... :join ... :where ... :group ... :select ... :order ... :limit ...)`, `(tables)`, `(explain ...)`, and export-only `(render-sql [:duckdb|:postgres|:sqlite] (query ...))` via `exp.dw.sql_render`; raw SQL strings fail closed) followed immediately by a **Pre-Optimization AlienQL Join Policy Guard (`wh_guard/guard-aql-sexp`)** on the parsed S-expression (before `dw-aql-bind-sexp` / `dw-optimize-plan` can collapse `:where false` into `PlanEmpty`):
      - At most **one fact table** (`account_events` or `engagement_events`) and **at most one `JOIN` (`<= 1` join total)** may appear anywhere in the query (rejecting 2-way/3-way fact-to-fact joins even under `:where false`, AND repeated aliased `users_dim` self-joins, bounding intermediate joined row width to `<= 22` columns).
      - Any join must be an equi-join with the **verified unique-PK** dimension table `users_dim` on the right-hand input whose **sole `:on` equality key is `(= user_id users_dim.user_id)`** (`len(hash_keys) == 1`, rejecting extra string equality join keys; rejecting `:from users_dim :join ((inner <fact> ...))` with a hint to put the fact table on the left).

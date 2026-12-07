@@ -544,7 +544,16 @@ assert.equal(sum50k.account_rows, 10000);
 assert.equal(sum50k.engagement_rows, 40000);
 assert.equal(sum50k.funnel.length, 6);
 
-// Legal Wave 7 AlienQL queries (funnel + star-schema join + render-sql export)
+// Legal Wave 8 AlienQL queries (all 5 WAREHOUSE_PRESETS + render-sql export)
+const { WAREHOUSE_PRESETS } = await import(pathToFileURL(path.join(DIST, "playground_editor.mjs")).href);
+for (const [k, aql] of Object.entries(WAREHOUSE_PRESETS)) {
+  const rp = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+    users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64, aql,
+  })));
+  assert.equal(rp.ok, true, `Warehouse preset ${k} failed: ${rp.error}`);
+  assert.ok(rp.rows.length > 0 && typeof rp.rendered_sql === "string" && rp.rendered_sql.length > 0,
+    `Warehouse preset ${k} must return rows and export-only rendered_sql`);
+}
 const qFunnel = whCall("wh_query_aql", TE2.encode(JSON.stringify({
   users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
   aql: "(query :from engagement_events :group (creator_world) :select ((as (count *) exposures) (as (sum engaged) eng)) :order ((desc exposures)) :limit 6)",
@@ -612,6 +621,79 @@ const qAggConcat = whCall("wh_query_aql", TE2.encode(JSON.stringify({
   aql: "(query :from engagement_events :select ((as (sum (length (concat creator_world creator_world))) x)))",
 })));
 assert.equal(qAggConcat.ok, false, "Nested unbounded concat inside SUM/AVG aggregate expression must be rejected fail-closed");
+
+// AlienDW Wave 8 full AlienQL: CTE (:with) + :having + Window RANK() + :distinct + (union ...) + render-only SQL export
+const qWave8CteWin = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(with ((world_stats (query :from engagement_events :group (creator_world) :having (> exposures 100) :select ((as (count *) exposures) (as (sum engaged) engaged_cnt))))) (query :from world_stats :select (creator_world exposures engaged_cnt) :window ((as (rank :order ((desc engaged_cnt))) eng_rank)) :order ((asc eng_rank))))",
+})));
+assert.equal(qWave8CteWin.ok, true, "Wave 8 CTE + :having + Window RANK() failed: " + qWave8CteWin.error);
+assert.ok(qWave8CteWin.rows.length >= 2 && qWave8CteWin.cols.includes("eng_rank"), "Expected ranked world rows from CTE + Window");
+assert.equal(qWave8CteWin.rows[0][3], 1, "Top world rank must be 1");
+assert.ok(/WITH\b/i.test(qWave8CteWin.rendered_sql) && /RANK\(\)\s+OVER/i.test(qWave8CteWin.rendered_sql),
+  "Wave 8 CTE+Window must emit WITH ... RANK() OVER export-only SQL");
+
+const qWave8DistinctUnion = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(union (query :from engagement_events :select (creator_world) :distinct true :limit 6) (query :from users_dim :select (home_world) :distinct true :limit 6))",
+})));
+assert.equal(qWave8DistinctUnion.ok, true, "Wave 8 :distinct + union failed: " + qWave8DistinctUnion.error);
+assert.ok(qWave8DistinctUnion.rows.length >= 2, "Expected distinct world union rows");
+
+// Wave 8 adversarial guards: CTE shadowing users_dim, duplicate CTE, deep nesting >6, split >1 join across CTE+body, union-all >66536 row cap
+const qCteShadow = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(with ((users_dim (query :from engagement_events :select (user_id creator_world)))) (query :from engagement_events :join ((inner users_dim :on (= engagement_events.user_id users_dim.user_id))) :select (creator_world)))",
+})));
+assert.equal(qCteShadow.ok, false, "CTE shadowing users_dim must be rejected fail-closed");
+
+const qCteDup = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(with ((c1 (query :from users_dim :select (user_id))) (C1 (query :from users_dim :select (user_id)))) (query :from c1 :select (user_id)))",
+})));
+assert.equal(qCteDup.ok, false, "Duplicate case-insensitive CTE name must be rejected fail-closed");
+
+const qCteTwoJoins = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(with ((j1 (query :from engagement_events :join ((inner users_dim :on (= engagement_events.user_id users_dim.user_id))) :select (engagement_events.user_id handle)))) (query :from j1 :join ((inner users_dim :on (= j1.user_id users_dim.user_id))) :select (handle)))",
+})));
+assert.equal(qCteTwoJoins.ok, false, "2 JOINs split across CTE and body must be rejected fail-closed");
+
+const qUnionBlowup = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a10kB64, engagement_events_b64: e40kB64,
+  aql: "(union-all (query :from engagement_events :select (user_id)) (query :from engagement_events :select (user_id)))",
+})));
+assert.equal(qUnionBlowup.ok, false, "union-all exceeding 66,536 combined row cap (40K+40K) must be rejected fail-closed");
+
+const qDeepNest = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(union (union (union (union (union (union (union (query :from users_dim :select (user_id) :limit 1) (query :from users_dim :select (user_id) :limit 1)) (query :from users_dim :select (user_id) :limit 1)) (query :from users_dim :select (user_id) :limit 1)) (query :from users_dim :select (user_id) :limit 1)) (query :from users_dim :select (user_id) :limit 1)) (query :from users_dim :select (user_id) :limit 1)) (query :from users_dim :select (user_id) :limit 1))",
+})));
+assert.equal(qDeepNest.ok, false, "AlienQL nesting depth >6 must be rejected fail-closed");
+
+const qWinDos = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a10kB64, engagement_events_b64: e40kB64,
+  aql: "(query :from engagement_events :select (event_id engaged) :window ((as (sum engaged :rows (-1 0)) rsum)))",
+})));
+assert.equal(qWinDos.ok, false, "PlanWindow on 40K raw rows (>2048 cap) must fail closed against O(N^2) frame/partition DoS");
+
+const qFalseJoinBypass = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(union (query :from engagement_events :join ((inner users_dim :on (= engagement_events.user_id users_dim.user_id))) :where false :select (handle) :limit 5) (query :from account_events :join ((inner users_dim :on (= account_events.user_id users_dim.user_id))) :select (handle) :limit 5))",
+})));
+assert.equal(qFalseJoinBypass.ok, false, "2 JOINs across union branches with :where false must fail closed pre-optimization");
+
+const qNestedFiveCtes = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(with ((c1 (query :from users_dim :select (user_id) :limit 1)) (c2 (query :from users_dim :select (user_id) :limit 1)) (c3 (query :from users_dim :select (user_id) :limit 1))) (with ((c4 (query :from c1 :select (user_id))) (c5 (query :from c2 :select (user_id)))) (query :from c5 :select (user_id))))",
+})));
+assert.equal(qNestedFiveCtes.ok, false, "More than 4 CTEs globally across nested (with ...) must fail closed");
+
+const qWideJoin = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(with ((wide (query :from engagement_events :select (user_id (as user_id c2) (as user_id c3) (as user_id c4) (as user_id c5) (as user_id c6) (as user_id c7) (as user_id c8) (as user_id c9) (as user_id c10) (as user_id c11) (as user_id c12) (as user_id c13) (as user_id c14) (as user_id c15) (as user_id c16) (as user_id c17) (as user_id c18) (as user_id c19) (as user_id c20)) :limit 5))) (query :from wide :join ((inner users_dim :on (= wide.user_id users_dim.user_id)))))",
+})));
+assert.equal(qWideJoin.ok, false, "PlanHashJoin exceeding 24 output columns must fail closed");
 
 // Corrupted ALNDW1 import rejection under TrustUntrusted
 const badDw = packBytes.users_dim_200.slice();
@@ -759,7 +841,7 @@ await assert.rejects(() => whFailClient.queryAql("(tables)"), /timed out|deadlin
 assert(alwaysHangSpawns <= 3, `recoverySpawns cap violated: spawns=${alwaysHangSpawns}`);
 whClient.close();
 whFailClient.close();
-console.log("[PASS] 10. AlienDW 50K scan, Wave 7 AlienQL/DwPlan guards, render-only SQL export, delta capture, watchdog respawn & resetEpoch fencing");
+console.log("[PASS] 10. AlienDW 50K scan, Wave 8 AlienQL (CTE/Window/Distinct/SetOp) & DwPlan guards, render-only SQL export, delta capture, watchdog respawn & resetEpoch fencing");
 
 // 11. Alien-ML RecSys Wasm (DCNv2 + Virality MLP), Sealed Test AUC, Live Browser Training & Feature Parity.
 const mlCall = await makeWasmJsonCaller(path.join(DIST, "alienpic_ml.wasm"));
@@ -945,6 +1027,7 @@ console.log("[PASS] 13. Alien brand SVGs, dual themes, SVG charts, Worker CSP & 
 const { createAlienOsHost, OS_R, OS_W, OS_G } = await import(pathToFileURL(path.join(DIST, "playground_os_host.mjs")).href);
 const { createAlienOsUi, formatRightsMask } = await import(pathToFileURL(path.join(DIST, "playground_os_ui.mjs")).href);
 const osWasmBytes = fs.readFileSync(path.join(DIST, "alien_os.wasm"));
+assert.ok(osWasmBytes.length < 500_000, `alien_os.wasm must stay sub-500 KB raw (got ${osWasmBytes.length} B)`);
 
 // Verify alien_os.wasm exports stateful os_k_* ONLY (never caller-forged os_step_json / os_boot_json!)
 const osModCheck = await WebAssembly.compile(osWasmBytes);
