@@ -121,9 +121,12 @@
 (def xae-trait-resolve-name ((tr str) (ty str) smap)
   (xae-trait-pick-impl tr (xae-trait-name-cands ty) smap))
 
-;; Impl key a runtime value selects for a trait under the most-specific rule, or nil.
+;; Impl key a runtime value selects for a trait under the most-specific rule, or nil; impls declared for erased
+;; newtypes are weighed by xae-t21a-resolve-impl.
 (def xae-trait-resolve-val ((tr str) v smap)
-  (xae-trait-pick-impl-val tr (xae-trait-val-cands v smap) v smap))
+  (let ((k (xae-trait-pick-impl-val tr (xae-trait-val-cands v smap) v smap))
+        (ns (get-or smap '__nt_names nil)))
+    (if (null ns) k (xae-t21a-resolve-impl tr v k ns smap))))
 
 ;; Static numeric subtype order of type names (i64 <: int <: num, f64 <: num); any other name is only itself.
 (def xae-tyname-sub-p ((a str) (b str)) -> bool
@@ -139,10 +142,12 @@
     (t "")))
 
 ;; Whether a runtime value may stand where a trait signature demands type key `want`. An i64 slot takes any exact
-;; integer so the impl's own parameter guard still reports a BigInt with the i64 overflow message.
+;; integer so the impl's own parameter guard still reports a BigInt with the i64 overflow message; a newtype slot
+;; takes whatever its erased base test accepts.
 (def xae-trait-val-fits-p (v (want str) smap) -> bool
   (or (and (xae-eff-member-p want (xae-trait-val-cands v smap)) (xae-trait-cand-ok-p want v))
-      (and (equal want "i64") (numberp v))))
+      (and (equal want "i64") (numberp v))
+      (and (xae-t21a-is-newtype-p want smap) (xae-t21a-type-pat-test want v smap))))
 
 ;; Impl key of one argument for a trait: the impl it selects, else its own runtime type name.
 (def xae-trait-arg-key ((tr str) v smap) -> str

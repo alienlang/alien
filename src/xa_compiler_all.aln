@@ -228284,24 +228284,116 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       (t (let ((nx (xa-nt-step-name (nth 3 m) st)))
            (if (null nx) nil (xa-nt-refined-name-p nx st (cons n seen))))))))
 
-;; Refined newtype a generic expected term requires (through `(? T)` and unions), or nil.
-(def xa-nt-grefined-name (d dyn st)
+;; Refined newtype named at a covariant position of the generic terms on stack `stk` (the term itself, `(? T)`, union
+;; and `values` members, container and nominal type arguments, a function result, never a function parameter), or nil.
+(def xa-nt-gref-mention (stk subst st n)
+  (if (or (null stk) (> n (xa-gtyp-size-lim)))
+    nil
+    (let ((d (xa-gtyp-deref (car stk) subst))
+          (rem (cdr stk)))
+      (cond
+        ((and (xa-nt-code-p d) (xa-nt-refined-name-p (xa-nt-code-name d) st nil)) (xa-nt-code-name d))
+        ((null (pairp d)) (xa-nt-gref-mention rem subst st (+ n 1)))
+        ((and (xa-str-in (car d) "g" "m") (stringp (nth 1 d)) (xa-nt-refined-name-p (nth 1 d) st nil)) (nth 1 d))
+        ((xa-str-in (car d) "g" "m") (xa-nt-gref-mention (xa-nt-gref-push (xa-nth-safe 2 d) rem) subst st (+ n 1)))
+        ((equal (car d) "fn") (xa-nt-gref-mention (cons (xa-nth-safe 2 d) rem) subst st (+ n 1)))
+        ((xa-str-in (car d) "or" "values") (xa-nt-gref-mention (xa-nt-gref-push (xa-nth-safe 1 d) rem) subst st (+ n 1)))
+        ((equal (car d) "?") (xa-nt-gref-mention (cons (xa-nth-safe 1 d) rem) subst st (+ n 1)))
+        ((equal (car d) "vn") (xa-nt-gref-mention (cons (xa-nth-safe 2 d) rem) subst st (+ n 1)))
+        (t (xa-nt-gref-mention rem subst st (+ n 1)))))))
+
+;; Refined newtype an expected term requires where the actual term is unknown (`any`): the whole actual, or the
+;; actual at a covariant position both share (container elements, `(? T)`, union members, a function result), so an
+;; unknown value never reaches a refined newtype through a container or union either. Stack of `(actual . expected)`.
+(def xa-nt-gref-hole (stk subst st n)
+  (if (or (null stk) (> n (xa-gtyp-size-lim)))
+    nil
+    (let* ((da (xa-gtyp-deref (car (car stk)) subst))
+           (dk (xa-gtyp-deref (cdr (car stk)) subst))
+           (rem (cdr stk)))
+      (cond
+        ((null dk) (xa-nt-gref-hole rem subst st (+ n 1)))
+        ((null da)
+         (let ((m (xa-nt-gref-mention (list dk) subst st 0))) (if (null m) (xa-nt-gref-hole rem subst st (+ n 1)) m)))
+        ((null (pairp dk)) (xa-nt-gref-hole rem subst st (+ n 1)))
+        ((and (stringp da) (xa-nt-gref-bare-p da dk))
+         (let ((m (xa-nt-gref-mention (xa-nt-gref-parts dk) subst st 0))) (if (null m) (xa-nt-gref-hole rem subst st (+ n 1)) m)))
+        ((equal (car dk) "?")
+         (xa-nt-gref-hole (cons (cons (if (and (pairp da) (equal (car da) "?")) (nth 1 da) da) (nth 1 dk)) rem) subst st (+ n 1)))
+        ((and (pairp da) (equal (car da) "or")) (xa-nt-gref-hole (xa-nt-gref-each (nth 1 da) dk rem) subst st (+ n 1)))
+        ((equal (car dk) "or") (xa-nt-gref-hole (xa-nt-gref-or-pick da (nth 1 dk) subst rem) subst st (+ n 1)))
+        ((null (pairp da)) (xa-nt-gref-hole rem subst st (+ n 1)))
+        ((and (xa-str-in (car dk) "g" "m") (equal (car da) (car dk)) (equal (nth 1 da) (nth 1 dk)))
+         (xa-nt-gref-hole (xa-nt-gref-zip (xa-nth-safe 2 da) (xa-nth-safe 2 dk) rem) subst st (+ n 1)))
+        ((and (xa-nt-gref-vec-p da) (xa-nt-gref-vec-p dk))
+         (xa-nt-gref-hole (cons (cons (xa-nt-gref-velem da) (xa-nt-gref-velem dk)) rem) subst st (+ n 1)))
+        ((and (equal (car dk) "fn") (equal (car da) "fn"))
+         (xa-nt-gref-hole (cons (cons (xa-nth-safe 2 da) (xa-nth-safe 2 dk)) rem) subst st (+ n 1)))
+        ((and (equal (car dk) "values") (equal (car da) "values"))
+         (xa-nt-gref-hole (xa-nt-gref-zip (nth 1 da) (nth 1 dk) rem) subst st (+ n 1)))
+        (t (xa-nt-gref-hole rem subst st (+ n 1)))))))
+
+;; True when bare container or `fn` name `da` (an actual standing for every instance, its positions unknown) meets an
+;; expected instance `dk` of the same shape: `vec` against `(vec T)` or `(vec T N)`, a bare `pair` or `list` against
+;; `(list T)` or `(pair A B)`, `fn` against a function type.
+(def xa-nt-gref-bare-p (da dk)
   (cond
-    ((and (xa-nt-code-p d) (xa-nt-refined-name-p (xa-nt-code-name d) st nil)) (xa-nt-code-name d))
-    ((and (pairp d) (equal (car d) "g") (stringp (nth 1 d)) (xa-nt-refined-name-p (nth 1 d) st nil)) (nth 1 d))
-    ((and (pairp d) (equal (car d) "?") (pairp (cdr d))) (xa-nt-grefined-name (xa-gtyp-deref (nth 1 d) (car dyn)) dyn st))
+    ((and (xa-str-in (car dk) "g" "m") (xa-str-in da "pair" "list")) (xa-str-in (nth 1 dk) "pair" "list"))
+    ((xa-str-in (car dk) "g" "m") (equal da (nth 1 dk)))
+    ((equal (car dk) "fn") (equal da "fn"))
+    ((equal (car dk) "vn") (equal da "vec"))
     (t nil)))
 
+;; True for a plain vector term, generic `(vec T ...)` or length-indexed `("vn" kind T N)`.
+(def xa-nt-gref-vec-p (d)
+  (and (pairp d)
+    (or (equal (car d) "vn") (and (xa-str-in (car d) "g" "m") (equal (nth 1 d) "vec") (pairp (xa-nth-safe 2 d))))))
+
+;; Element term of a plain vector term accepted by `xa-nt-gref-vec-p`.
+(def xa-nt-gref-velem (d)
+  (if (equal (car d) "vn") (xa-nth-safe 2 d) (car (nth 2 d))))
+
+;; Covariant positions of an expected term that a bare actual leaves unknown: type arguments, or a function result.
+(def xa-nt-gref-parts (dk)
+  (cond
+    ((xa-str-in (car dk) "g" "m") (xa-nt-gref-push (xa-nth-safe 2 dk) nil))
+    (t (list (xa-nth-safe 2 dk)))))
+
+;; Pushes the elements of a term list onto worklist `rem` (a non-list pushes nothing).
+(def xa-nt-gref-push (xs rem)
+  (if (null (pairp xs)) rem (xa-nt-gref-push (cdr xs) (cons (car xs) rem))))
+
+;; Pushes `(a . k)` for every actual union member `a` against expected term `k` onto `rem`.
+(def xa-nt-gref-each (as k rem)
+  (if (null (pairp as)) rem (xa-nt-gref-each (cdr as) k (cons (cons (car as) k) rem))))
+
+;; Pushes the pairs of two term lists, position by position, onto `rem`.
+(def xa-nt-gref-zip (as ks rem)
+  (if (or (null (pairp as)) (null (pairp ks))) rem (xa-nt-gref-zip (cdr as) (cdr ks) (cons (cons (car as) (car ks)) rem))))
+
+;; Pairs a known actual term with the first expected union member of the same shape (`fn`, `values`, or the same
+;; `g`/`m` head), whose positions the actual then fills; no such member adds nothing.
+(def xa-nt-gref-or-pick (da ks subst rem)
+  (if (null (pairp ks))
+    rem
+    (let ((k (xa-gtyp-deref (car ks) subst)))
+      (if (and (pairp da) (pairp k) (equal (car da) (car k))
+            (or (xa-str-in (car k) "fn" "values") (and (xa-str-in (car k) "g" "m") (equal (nth 1 da) (nth 1 k)))))
+        (cons (cons da k) rem)
+        (xa-nt-gref-or-pick da (cdr ks) subst rem)))))
+
 ;; Message 18 in the generic checker: an actual term of static type `any` (unknown) where a refined newtype is
-;; expected; returns t when admissible.
+;; expected, directly or at a covariant position of the expected term; returns t when admissible.
 (def xa-nt-gchk-refined (ta tk state dyn)
   (let ((st (vec-ref state 3)))
-    (if (or (null st) (null (xa-sb-has-p " ?nt" st)) (not (null (xa-gtyp-deref ta (car dyn)))))
+    (if (or (null st) (null (xa-sb-has-p " ?nt" st)))
       t
-      (let ((n (xa-nt-grefined-name (xa-gtyp-deref tk (car dyn)) dyn st)))
+      (let ((n (xa-nt-gref-hole (list (cons ta tk)) (car dyn) st 0)))
         (if (null n)
           t
-          (error (cat "Type error: a value of type any cannot flow into refined newtype " (cat n (cat "; construct it with make-" n)))))))))
+          (let ((mp (xa-split-mod-prefix n)))
+            (error (cat "Type error: a value of type any cannot flow into refined newtype " (cat n (cat "; construct it with "
+              (cat (car mp) (cat "make-" (cdr mp)))))))))))))
 
 ;; `xa-nt-gchk-refined` over argument and parameter term lists.
 (def xa-nt-gchk-refined-args (args exps state dyn)
@@ -264693,6 +264785,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
           (if (or (null declt) (equal st "__err__"))
             (xa-gtyp-bind-mvlet-slots (cdr vars) rts (xa-gtyp-env-put nm declt env) state dyn)
             (let* ((_bc (xa-gtrec-chk-binder-cast st declt (car dyn) "bind binder"))
+                   (_nt (xa-nt-gchk-refined st declt state dyn))
                    (ur (xa-gtyp-unify-one st declt dyn)))
               (if (car ur)
                 (let ((dyn1 (cdr ur)))
@@ -264723,6 +264816,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                (_v (xa-gtyp-validate-binder-type rawt state))
                (declt (xa-gtyp-raw-eval rawt (vec-ref state 7) st0 nil))
                (_rc (if (equal prod "__err__") t (xa-gtrec-chk-binder-cast nil declt (car dyn) "bind binder")))
+               (_nt (if (equal prod "__err__") t (xa-nt-gchk-refined nil declt state dyn)))
                (_c (if (and (not (equal prod "__err__")) (xa-gtyp-eff-cast-bad-p declt (car dyn)))
                      (error
                        (cat "Type error in "
@@ -267125,6 +267219,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       ((equal cval "__err__") (xa-gtyp-cont declt oenv rem state dyn))
       (t
        (let* ((_bc (xa-gtrec-chk-binder-cast cval declt (car dyn) "let binder"))
+              (_nt (xa-nt-gchk-refined cval declt state dyn))
               (ur0 (xa-gtyp-compat-one cval declt dyn))
               (ur (if (car ur0) ur0 (xa-gtyp-lit-fit (vec-ref fr 3) cval declt oenv state dyn))))
          (if (car ur)
@@ -295069,14 +295164,25 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       ((stringp c) (xa-mty-base-classes c st0))
       (t (list "ANY")))))
 
-;; Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does.
+;; Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does. The base test
+;; sees the member's runtime value, so a newtype member is read through its own erased base.
 (def xa-mty-nt-may-p (n m cls cx)
-  (let ((c (xa-nte-name-code n (nth 1 cx))))
+  (let ((c (xa-nte-name-code n (nth 1 cx)))
+        (rm (xa-mty-nt-rt-member m (nth 1 cx))))
     (cond
       ((equal c 0) t)
-      ((equal c 1) (xa-mty-str-may-p "i64" m cls cx))
-      ((stringp c) (xa-mty-str-may-p c m cls cx))
+      ((equal c 1) (xa-mty-str-may-p "i64" rm cls cx))
+      ((stringp c) (xa-mty-str-may-p c rm cls cx))
       (t t))))
+
+;; Runtime view of a member for a base test: a newtype member (nominal code or generic term) carries no identity of
+;; its own, so it reads as its erased base code (`P2` over struct `Pt` reads as `struct:pt`); other members are kept.
+(def xa-mty-nt-rt-member (m st0)
+  (cond
+    ((xa-nt-code-p m) (xa-nte-name-code (xa-nt-code-name m) st0))
+    ((and (pairp m) (equal (car m) "g") (stringp (nth 1 m)) (not (null (xa-nt-rep (nth 1 m) st0))))
+     (xa-nte-name-code (nth 1 m) st0))
+    (t m)))
 
 ;; Runtime classes of one member; unknown and parametric members are `"ANY"`.
 (def xa-mty-classes (m st0)

@@ -445,6 +445,7 @@
       ((equal cval "__err__") (xa-gtyp-cont declt oenv rem state dyn))
       (t
        (let* ((_bc (xa-gtrec-chk-binder-cast cval declt (car dyn) "let binder"))
+              (_nt (xa-nt-gchk-refined cval declt state dyn))
               (ur0 (xa-gtyp-compat-one cval declt dyn))
               (ur (if (car ur0) ur0 (xa-gtyp-lit-fit (vec-ref fr 3) cval declt oenv state dyn))))
          (if (car ur)

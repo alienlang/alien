@@ -106,14 +106,25 @@
       ((stringp c) (xa-mty-base-classes c st0))
       (t (list "ANY")))))
 
-;; Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does.
+;; Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does. The base test
+;; sees the member's runtime value, so a newtype member is read through its own erased base.
 (def xa-mty-nt-may-p (n m cls cx)
-  (let ((c (xa-nte-name-code n (nth 1 cx))))
+  (let ((c (xa-nte-name-code n (nth 1 cx)))
+        (rm (xa-mty-nt-rt-member m (nth 1 cx))))
     (cond
       ((equal c 0) t)
-      ((equal c 1) (xa-mty-str-may-p "i64" m cls cx))
-      ((stringp c) (xa-mty-str-may-p c m cls cx))
+      ((equal c 1) (xa-mty-str-may-p "i64" rm cls cx))
+      ((stringp c) (xa-mty-str-may-p c rm cls cx))
       (t t))))
+
+;; Runtime view of a member for a base test: a newtype member (nominal code or generic term) carries no identity of
+;; its own, so it reads as its erased base code (`P2` over struct `Pt` reads as `struct:pt`); other members are kept.
+(def xa-mty-nt-rt-member (m st0)
+  (cond
+    ((xa-nt-code-p m) (xa-nte-name-code (xa-nt-code-name m) st0))
+    ((and (pairp m) (equal (car m) "g") (stringp (nth 1 m)) (not (null (xa-nt-rep (nth 1 m) st0))))
+     (xa-nte-name-code (nth 1 m) st0))
+    (t m)))
 
 ;; Runtime classes of one member; unknown and parametric members are `"ANY"`.
 (def xa-mty-classes (m st0)
