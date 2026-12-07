@@ -1732,6 +1732,7 @@
 (def- xrt-fmt-check-bench-files ()
   (list "bench/pcloud/alien_arm.aln" "bench/pcloud/run.aln"
         "bench/pgm/alien_arm.aln" "bench/pgm/run.aln"
+        "bench/interp_rbf/alien_arm.aln" "bench/interp_rbf/run.aln"
         "bench/ssm/alien_arm.aln" "bench/ssm/run.aln"
         "bench/ecc/alien_arm.aln" "bench/ecc/run.aln"
         "bench/orbital/alien_arm.aln" "bench/orbital/run.aln"
@@ -1810,12 +1811,14 @@
                          "bench/nurbs/alien_arm.aln" "bench/nurbs/run.aln"
                          "bench/stoch/alien_arm.aln" "bench/stoch/run.aln"
                          "bench/quantum/alien_arm.aln" "bench/quantum/run.aln"
-                         "bench/netflow/alien_arm.aln" "bench/netflow/run.aln"))
+                         "bench/netflow/alien_arm.aln" "bench/netflow/run.aln"
+                         "bench/textidx/alien_arm.aln" "bench/textidx/run.aln"))
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
   (list "tests/exp_pcloud_icp_test.aln" "tests/exp_pcloud_icp_edge_test.aln" "tests/exp_pcloud_scaling_test.aln"
         "tests/exp_pgm_hmm_crf_test.aln" "tests/exp_pgm_hmm_crf_edge_test.aln"
+        "tests/exp_interp_rbf_test.aln" "tests/exp_interp_rbf_edge_test.aln" "tests/exp_interp_rbf_scale_test.aln"
         "tests/exp_ssm_kalman_test.aln" "tests/exp_ssm_kalman_edge_test.aln" "tests/exp_ssm_kalman_review_test.aln"
         "tests/exp_orbital_test.aln" "tests/exp_orbital_edge_test.aln" "tests/exp_orbital_review_test.aln"
         "tests/exp_geodesy_test.aln" "tests/exp_geodesy_edge_test.aln" "tests/exp_geodesy_regress_test.aln"
@@ -1948,7 +1951,8 @@
                         "tests/exp_quantum_test.aln" "tests/exp_quantum_edge_test.aln"
                         "tests/exp_ecc_coding_test.aln" "tests/exp_ecc_coding_edge_test.aln"
                         "tests/exp_nurbs_test.aln" "tests/exp_nurbs_edge_test.aln" "tests/exp_nurbs_review_test.aln"
-                        "tests/exp_netflow_test.aln" "tests/exp_netflow_edge_test.aln"))
+                        "tests/exp_netflow_test.aln" "tests/exp_netflow_edge_test.aln"
+                         "tests/exp_textidx_test.aln" "tests/exp_textidx_edge_test.aln"))
 
 ;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
 (def xrt-fmt-check-files (repo-root) !fs-ro
@@ -2168,6 +2172,7 @@
 ;; Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
 (def- xrt-wave1-exp-jobs-b (repo env-s wd)
   (list
+    (xrt-cmd-job "exp-interp-rbf-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "interp_rbf")) env-s wd nil)
     (xrt-cmd-job "exp-ssm-kalman-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ssm")) env-s wd nil)
     (xrt-cmd-job "exp-ecc-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ecc")) env-s wd nil)
     (xrt-cmd-job "exp-geodesy-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geodesy")) env-s wd nil)
@@ -2259,7 +2264,8 @@
     (xrt-cmd-job "exp-wavelet-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "wavelet")) env-s wd nil)
     (xrt-cmd-job "exp-stoch-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stoch")) env-s wd nil)
     (xrt-cmd-job "exp-quantum-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quantum")) env-s wd nil)
-    (xrt-cmd-job "exp-netflow-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "netflow")) env-s wd nil)))
+    (xrt-cmd-job "exp-netflow-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "netflow")) env-s wd nil)
+    (xrt-cmd-job "exp-textidx-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "textidx")) env-s wd nil)))
 
 ;; Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
 (def- xrt-wave1-exp-jobs (repo env-s wd)

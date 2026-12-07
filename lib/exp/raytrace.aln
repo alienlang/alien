@@ -88,19 +88,21 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Cold path of set-hit for subnormal, huge, zero or non-finite triangle cross products: rescales by 2^+-1000 so
-  ;; tiny triangles still yield exact unit-length oriented normals.
+  ;; tiny triangles still yield exact unit-length oriented normals. The length is recomputed here (len3 is exact and
+  ;; deterministic), so set-hit keeps it unboxed on its hot path.
   (def- set-hit-cold ((st !f64-vec) (px f64) (py f64) (pz f64) (dx f64) (dy f64) (dz f64)
-                      (nx f64) (ny f64) (nz f64) (l f64)) -> !f64-vec
-    (if (and (f64> l 0.0) (f64= (f64- l l) 0.0))
-      (let* ((s (if (f64< l 1.0) 1.0715086071862673e301 9.332636185032189e-302))
-             (sx (f64* nx s)) (sy (f64* ny s)) (sz (f64* nz s))
-             (si (f64/ 1.0 (f64sqrt (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz)))))
-             (ux (f64* sx si)) (uy (f64* sy si)) (uz (f64* sz si))
-             (front (f64< (f64+ (f64+ (f64* dx ux) (f64* dy uy)) (f64* dz uz)) 0.0)))
-        (if front
-          (f64-vec-set (set3 (set3 st 25 px py pz) 28 ux uy uz) 33 1.0)
-          (f64-vec-set (set3 (set3 st 25 px py pz) 28 (f64* ux -1.0) (f64* uy -1.0) (f64* uz -1.0)) 33 0.0)))
-      (f64-vec-set (set3 (set3 st 25 px py pz) 28 0.0 0.0 0.0) 33 0.0)))
+                      (nx f64) (ny f64) (nz f64)) -> !f64-vec
+    (let ((l (len3 nx ny nz)))
+      (if (and (f64> l 0.0) (f64= (f64- l l) 0.0))
+        (let* ((s (if (f64< l 1.0) 1.0715086071862673e301 9.332636185032189e-302))
+               (sx (f64* nx s)) (sy (f64* ny s)) (sz (f64* nz s))
+               (si (f64/ 1.0 (f64sqrt (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz)))))
+               (ux (f64* sx si)) (uy (f64* sy si)) (uz (f64* sz si))
+               (front (f64< (f64+ (f64+ (f64* dx ux) (f64* dy uy)) (f64* dz uz)) 0.0)))
+          (if front
+            (f64-vec-set (set3 (set3 st 25 px py pz) 28 ux uy uz) 33 1.0)
+            (f64-vec-set (set3 (set3 st 25 px py pz) 28 (f64* ux -1.0) (f64* uy -1.0) (f64* uz -1.0)) 33 0.0)))
+        (f64-vec-set (set3 (set3 st 25 px py pz) 28 0.0 0.0 0.0) 33 0.0))))
 
   ;; Records the hit of the ray in lanes 0..7 (t in lane 11, leaf slot k): hit point, unit geometric normal flipped
   ;; to face the incoming ray, and the front-face flag.
@@ -120,7 +122,7 @@
           (if front
             (f64-vec-set (set3 (set3 st 25 px py pz) 28 ux uy uz) 33 1.0)
             (f64-vec-set (set3 (set3 st 25 px py pz) 28 (f64* ux -1.0) (f64* uy -1.0) (f64* uz -1.0)) 33 0.0)))
-        (set-hit-cold st px py pz dx dy dz nx ny nz l))))
+        (set-hit-cold st px py pz dx dy dz nx ny nz))))
 
   ;; Adds factor * (fr, fg, fb) times the throughput to the path radiance.
   (def- add-radiance ((st !f64-vec) (fr f64) (fg f64) (fb f64)) -> !f64-vec
