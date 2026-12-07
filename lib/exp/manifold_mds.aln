@@ -462,7 +462,15 @@
          ((r/Err e) (r/Err e))
          ((r/Ok rot) (procrustes-finish z (la/matrix-data rot) (f64-vec-sum (la/svdresult-s sv)) d))))))
 
-  ;; Normalizes before centering and rejects a shape whose scale is undefined.
+  ;; True when every packed row repeats the first one exactly. A rounded centroid of identical rows can differ from
+  ;; them by an ulp, so only this exact test classifies such a shape as having no spread (and no defined scale).
+  (def- constant-rows? ((x f64-vec) (d i64) (p i64)) -> bool
+    (cond ((fx= p (len x)) t)
+          ((f64= (f64-vec-ref x p) (f64-vec-ref x (fxmod p d))) (constant-rows? x d (fx+ p 1)))
+          (t nil)))
+
+  ;; Normalizes before centering and rejects a shape whose scale is undefined. The exact row test runs on the normalized
+  ;; rows, so distinct rows that divide to identical values (ill-conditioned columns) are rejected as constant too.
   (def- procrustes-core ((reference f64-vec) (moving f64-vec) (n i64) (d i64))
     -> (r/Result (tuple f64-vec f64 f64-vec f64) str)
     (let ((sx (num/max-abs reference)) (sy (num/max-abs moving)))
@@ -473,7 +481,7 @@
                (x (subtract-mean rx mx 0 (f64-vec-make (len rx) 0.0)))
                (y (subtract-mean ry my 0 (f64-vec-make (len ry) 0.0)))
                (xx (f64-vec-dot x x)) (yy (f64-vec-dot y y)))
-          (if (and (f64> xx 0.0) (f64> yy 0.0))
+          (if (and (f64> xx 0.0) (f64> yy 0.0) (not (constant-rows? rx d d)) (not (constant-rows? ry d d)))
             (procrustes-svd (make-procdata x y mx my sx sy xx yy) d)
             (r/Err "manifold: constant Procrustes input"))))))
 
