@@ -3,8 +3,11 @@
 ;;; 10k JSONB documents, 5k distinct city keys, two matches per probe. Before timing, equality and range results are
 ;;; checked against an independent full scan (ids and order). Run:
 ;;;   build/alien -O2 --strict-types --lib-dir lib --file bench/db/bench_jsonb_expr.aln --run main
+;;; For W12 containment, build bench_jsonb_expr_sqlite.c against the SQLite 3.54.1 amalgamation
+;;; and use --run containment --args '("/path/to/jsonb-sqlite")' instead.
 
 (import exp.db.jsonb :as jb)
+(import exp.db.jsonb_gin :as jg)
 (import result :as res)
 
 ;; Use fixed-width text keys so the indexed byte order agrees with the fixture's numeric order.
@@ -78,3 +81,79 @@
                            " range10_ns=" (str (fx/ (fx- t3 t2) 10000)) " hits=" (str b) " parity=ok"))))
         0)
       (error "JSONB expression benchmark checksum or parity mismatch"))))
+
+
+;; Fail rather than measuring a malformed fixture or query.
+(def- parse ((text str)) -> jb/Jsonb
+  (match (jb/jsonb-parse text) ((res/Ok value) value) ((res/Err _) (error "invalid containment fixture"))))
+
+;; Match SQLite's fixture, including split field values that look like array matches in an inverted index.
+(def- gin-docs ((i i64) (acc (list jb/Jsonb))) -> (vec jb/Jsonb)
+  (if (fx< i 0) (apply vec acc)
+    (let* ((match? (fx< i 5000))
+           (doc (parse (cat "{\"user\":{\"city\":\"" (city i) "\",\"role\":\"" (if match? "admin" "visitor")
+                         "\"},\"active\":" (if match? "true" "false")
+                         ",\"items\":[{\"k\":\"needle\",\"v\":" (if match? "7" "8")
+                         "},{\"k\":\"other\",\"v\":" (if match? "8" "7") "}]}"))))
+      (gin-docs (fx- i 1) (cons doc acc)))))
+
+;; Parse one JSONB needle for each bound key outside the timed regions, like prepared SQL.
+(def- needles ((i i64) (array? bool) (acc (list jb/Jsonb))) -> (vec jb/Jsonb)
+  (if (fx< i 0) (apply vec acc)
+    (let ((q (parse (cat "{\"user\":{\"city\":\"" (city i)
+                     (if array? "\"},\"items\":[{\"k\":\"needle\",\"v\":7}]}"
+                       "\",\"role\":\"admin\"},\"active\":true}")))))
+      (needles (fx- i 1) array? (cons q acc)))))
+
+;; Check each expected ID, not just the aggregate match count.
+(def- gin-probes ((idx jg/JsonbGinIdx) (qs (vec jb/Jsonb)) (i i64)) -> bool
+  (if (fx= i 10000) t
+    (let* ((id (fxmod (fx* i 151) 5000)) (got (jg/jsonb-gin-contains idx (at qs id))))
+      (and (not (null got)) (fx= (car got) id) (null (cdr got)) (gin-probes idx qs (fx+ i 1))))))
+
+;; Exclude fixture, query parse and index build from the lookup-only timing.
+(def- gin-time ((idx jg/JsonbGinIdx) (qs (vec jb/Jsonb))) -> i64 !io
+  (let* ((start (sys-time-ns)) (ok (gin-probes idx qs 0)) (end (sys-time-ns)))
+    (if ok (fx/ (fx- end start) 10000) (error "GIN containment result mismatch"))))
+
+;; Interleave Alien lookup timings with the independently checked SQLite driver.
+(def- gin-round ((bin str) (idx jg/JsonbGinIdx) (nested (vec jb/Jsonb)) (arrays (vec jb/Jsonb)))
+    -> (vec i64) (!io !exec)
+  (let* ((a (gin-time idx nested)) (b (gin-time idx arrays))
+         (sql (sys-exec (list bin "--containment") ""))
+         (out (at sql 1)) (sep (string-find out " " 0))
+         (sep2 (if (fx> sep 0) (string-find out " " (fx+ sep 1)) -1)))
+    (if (and (fx= (at sql 0) 0) (fx> sep 0) (fx> sep2 sep))
+      (let ((c (int (sub out 0 sep))) (d (int (sub out (fx+ sep 1) sep2)))
+            (e (int (sub out (fx+ sep2 1) (fx- (len out) 1)))))
+        (if (and (fixnump c) (fixnump d) (fixnump e) (fx> c 0) (fx> d 0) (fx> e 0)) (vec a b c d e)
+          (error "invalid SQLite timing")))
+      (error (cat "SQLite containment comparison failed: " (at sql 2))))))
+
+;; Keep the paired results from five rounds, after warmup.
+(def- gin-rounds ((bin str) (idx jg/JsonbGinIdx) (nested (vec jb/Jsonb)) (arrays (vec jb/Jsonb))
+                  (n i64) (acc (list (vec i64)))) -> (list (vec i64)) (!io !exec)
+  (if (fx= n 0) acc
+    (gin-rounds bin idx nested arrays (fx- n 1) (cons (gin-round bin idx nested arrays) acc))))
+
+;; Insert one duration into a five-element sorted series.
+(def- insert-time ((x i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (insert-time x (cdr xs)))))
+
+;; Select the median in the given column.
+(def- gin-series ((rows (list (vec i64))) (col i64) (acc (list i64))) -> i64
+  (if (null rows) (nth 2 acc) (gin-series (cdr rows) col (insert-time (at (car rows) col) acc))))
+
+;; Report verified medians against the pinned SQLite 3.54.1 executable supplied by the caller.
+(def containment ((bin str)) -> i64 (!io !fs !exec)
+  (let* ((idx (jg/jsonb-gin-build (gin-docs 9999 nil)))
+         (nested (needles 4999 nil nil)) (arrays (needles 4999 t nil))
+         (_warm (gin-round bin idx nested arrays)) (rows (gin-rounds bin idx nested arrays 5 nil))
+         (json (cat "{\n  \"documents\": 10000,\n  \"probes_per_sample\": 10000,\n  \"runs_median\": 5,\n"
+                    "  \"sqlite_version\": \"3.54.1\",\n  \"nested_ns_per_probe\": {\"gin\": "
+                    (str (gin-series rows 0 nil)) ", \"sqlite_covering_expression_index\": " (str (gin-series rows 2 nil))
+                    ", \"sqlite_index_plus_json_tree\": " (str (gin-series rows 4 nil)) "},\n"
+                    "  \"array_ns_per_probe\": {\"gin\": " (str (gin-series rows 1 nil))
+                    ", \"sqlite_index_plus_json_tree\": " (str (gin-series rows 3 nil)) "}\n}\n"))
+         (_ (write-file "bench/db/results_jsonb_w12.json" json)) (_p (print json)))
+    0))
