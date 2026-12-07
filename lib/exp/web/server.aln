@@ -13,7 +13,8 @@
     WebServer make-webserver webserver-port webserver-stop-pids
     H1Head h1head-method h1head-path h1head-raw-query h1head-version h1head-authority h1head-headers
     h1head-content-len h1head-has-cl h1head-chunked h1head-keep-alive h1head-expect-100 h1head-body-start
-    web-wall-clock-offset-s web-parse-h1-request web-serialize-h1-response
+    web-wall-clock-offset-s web-parse-h1-request web-parse-h1-request-reuse
+    web-serialize-h1-response web-serialize-h1-parts
     web-server-start web-server-start-opts web-server-port web-server-stop)
 
   (import result :as res)
@@ -108,11 +109,24 @@
           (slice-hval-loop s (fx+ i 1) end)
           nil))))
 
-  ;; SIMD-accelerated header value check over s[i..end): also rejects DEL (0x7f) before any JSON-special byte!
+  ;; Wave 12B 7-byte SWAR visible ASCII word test (all 7 bytes in [32, 126]).
+  (def- visible-ascii-word-p ((w i64)) -> bool
+    (let ((high 36170086419038336))
+      (and (fx= (fxand w high) 0)
+           (fx= (fxand (fx- (fxor w high) 9042521604759584) high) high)
+           (fx= (fxand (fx+ w 282578800148737) high) 0))))
+
+  ;; SWAR-accelerated header value check over s[i..end): skips 7 visible ASCII bytes per step, falling back to exact CTL check.
   (def- slice-hval-fast ((s str) (i i64) (end i64)) -> bool
-    (let ((js (bytes-find-json-special s i end)))
-      (and (fx< (bytes-find-byte-in s i js 127) 0)
-           (or (fx>= js end) (slice-hval-loop s js end)))))
+    (cond
+      ((fx>= i end) t)
+      ((fx<= (fx+ i 7) end)
+       (if (visible-ascii-word-p (bytes-u56-at s i))
+         (slice-hval-fast s (fx+ i 7) end)
+         (let ((b (byte s i)))
+           (and (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128))
+                (slice-hval-fast s (fx+ i 1) end)))))
+      (t (slice-hval-loop s i end))))
 
   ;; Validate Host authority slice s[i..end) (RFC 9110 host[:port]: alnum, '.', '-', '_', ':', '[', ']', '%').
   (def- valid-host-slice-loop ((s str) (i i64) (end i64)) -> bool
@@ -126,16 +140,20 @@
           (valid-host-slice-loop s (fx+ i 1) end)
           nil))))
 
-  ;; Fast-path check for common canonical lowercase response header names (avoids per-byte tchar loop on hot headers).
+  ;; Fast-path check for common response header names, falling back to full tchar validation for any other name.
   (def- fast-hdr-name-ok-p ((k str) (kn i64)) -> bool
-    (cond
-      ((and (fx= kn 12) (equal k "content-type")) t)
-      ((and (fx= kn 22) (equal k "x-content-type-options")) t)
-      ((and (fx= kn 15) (equal k "x-frame-options")) t)
-      ((and (fx= kn 4) (equal k "vary")) t)
-      ((and (fx= kn 4) (equal k "etag")) t)
-      ((and (fx= kn 13) (equal k "cache-control")) t)
-      (t (and (fx> kn 0) (fx<= kn 256) (slice-tchar-loop k 0 kn)))))
+    (or (case kn
+          (4 (or (equal k "vary") (equal k "etag") (equal k "Vary") (equal k "ETag")))
+          (8 (or (equal k "location") (equal k "Location")))
+          (10 (or (equal k "set-cookie") (equal k "Set-Cookie")))
+          (12 (or (equal k "content-type") (equal k "Content-Type")))
+          (13 (or (equal k "cache-control") (equal k "Cache-Control")))
+          (15 (or (equal k "x-frame-options") (equal k "referrer-policy")))
+          (22 (equal k "x-content-type-options"))
+          (23 (equal k "content-security-policy"))
+          (25 (equal k "strict-transport-security"))
+          (else nil))
+        (and (fx> kn 0) (fx<= kn 256) (slice-tchar-loop k 0 kn))))
 
   ;; Incremental O(N) header reader: scans only 3-byte overlap tail + new chunk, concatenating chunks ONCE at delimiter.
   (def- read-head-chunks ((fd i64) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64))
@@ -513,6 +531,12 @@
   (def web-parse-h1-request ((buf str) (hdr-end i64)) -> (res/Result H1Head i64)
     (parse-h1-at buf 0 hdr-end nil nil))
 
+  ;; Parse an HTTP/1.x request head at offset zero, reusing prev-head when buf[0..hdr-end) is byte-identical to prev-raw.
+  (def web-parse-h1-request-reuse ((buf str) (hdr-end i64) (prev-raw str) (prev-head (? H1Head))) -> (res/Result H1Head i64)
+    (if (and (not (null prev-head)) (fx> hdr-end 0) (fx= hdr-end (len prev-raw)) (string-eq-at buf 0 prev-raw))
+      (res/Ok prev-head)
+      (parse-h1-at buf 0 hdr-end nil nil)))
+
   ;; Identify caller headers owned by the server's framing and nosniff policy.
   (def- reserved-resp-header-p ((k str)) -> bool
     (let ((n (len k)))
@@ -658,6 +682,53 @@
           (res/Ok (strbuf-to-str (if (or is-head (wt/resp-status-bodyless-p st))
                                   sb (strbuf-push-str! sb body)))))
         (res/Err err))))
+
+  ;; Serialize the HTTP/1.1 response head (status line, validated headers, nosniff, content-length, connection).
+  (def- build-h1-head ((st i64) (hs (list (pair str str))) (bodyless bool) (cl i64) (keep-alive bool) (cap i64)) -> !strbuf
+    (let* (((sb0 !strbuf) (strbuf-new cap))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 (if (fx= st 200)
+                                                  "HTTP/1.1 200 OK\r\n"
+                                                  (cat "HTTP/1.1 " (str st) " " (wt/http-status-reason st) "\r\n"))))
+           ((sb2 !strbuf) (strbuf-push-str! (emit-resp-hdrs! hs sb1) "x-content-type-options: nosniff\r\n")))
+      (if bodyless
+        (strbuf-push-str! sb2 (if keep-alive "connection: keep-alive\r\n\r\n" "connection: close\r\n\r\n"))
+        (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! sb2 "content-length: ") cl)
+          (if keep-alive "\r\nconnection: keep-alive\r\n\r\n" "\r\nconnection: close\r\n\r\n")))))
+
+  ;; Serialize a validated HTTP/1.1 response as (head-or-full . optional-large-body) avoiding intermediate copies.
+  (def web-serialize-h1-parts ((resp wt/WebResp) (is-head bool) (keep-alive bool)) -> (res/Result (pair str str) str)
+    (let ((err (check-response resp)))
+      (if (not (null err))
+        (res/Err err)
+        (let* ((st (wt/webresp-status resp))
+               (hs (wt/webresp-headers resp))
+               (bodyless (wt/resp-status-bodyless-p st)))
+          (match (wt/webresp-body resp)
+            ((wt/RespHtml doc)
+             (let ((blen (html/safehtml-byte-len doc)))
+               (if (fx>= blen 0)
+                 (let* ((omit (or is-head bodyless (fx= blen 0)))
+                        (chunks (if omit nil (html/safehtml-chunks-list doc)))
+                        (head (strbuf-to-str (build-h1-head st hs bodyless blen keep-alive 512))))
+                   (cond
+                     (omit (res/Ok (cons head "")))
+                     ((fx<= blen 24576) (res/Ok (cons (bytes-concat (cons head chunks)) "")))
+                     (t (res/Ok (cons head (bytes-concat chunks))))))
+                 (let* ((body (html/safehtml-bytes doc))
+                        (omit (or is-head bodyless (fx= (len body) 0)))
+                        (join (and (not omit) (fx<= (len body) 24576)))
+                        ((sb !strbuf) (build-h1-head st hs bodyless (len body) keep-alive (if join (fx+ 512 (len body)) 512))))
+                   (if join
+                     (res/Ok (cons (strbuf-to-str (strbuf-push-str! sb body)) ""))
+                     (res/Ok (cons (strbuf-to-str sb) (if omit "" body))))))))
+            (_
+             (let* ((body (response-bytes resp))
+                    (omit (or is-head bodyless (fx= (len body) 0)))
+                    (join (and (not omit) (fx<= (len body) 24576)))
+                    ((sb !strbuf) (build-h1-head st hs bodyless (len body) keep-alive (if join (fx+ 512 (len body)) 512))))
+               (if join
+                 (res/Ok (cons (strbuf-to-str (strbuf-push-str! sb body)) ""))
+                 (res/Ok (cons (strbuf-to-str sb) (if omit "" body)))))))))))
 
   ;; Emit a minimal fail-closed error response and close the connection.
   (def- write-err-close ((fd i64) (st i64) (msg str)) -> bool !io

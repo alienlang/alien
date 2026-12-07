@@ -9,7 +9,7 @@
     cors-cfg-build mw-cors
     CspCfg make-cspcfg cspcfg-allow-wasm-eval cspcfg-dev-ws-port
     default-csp-cfg wasm-csp-cfg csp-policy-str-opt
-    mw-security-headers mw-security-headers-opt mw-csp-header-wasm
+    apply-security-headers mw-security-headers mw-security-headers-opt mw-csp-header-wasm
     JwtAlgPin PinHs256 PinHs512 PinEd25519
     JwtProfile make-jwtprofile jwtprofile-alg jwtprofile-key jwtprofile-iss jwtprofile-aud jwtprofile-max-age
     jwt-profile-verify mw-jwt-auth
@@ -90,6 +90,10 @@
       (if tls-p
         (wt/resp-with-header r4 "strict-transport-security" "max-age=63072000; includeSubDomains")
         r4)))
+
+  ;; Attach hardened security headers and default CSP (plus HSTS when tls-p is truthy) directly with zero closures.
+  (def apply-security-headers ((r0 wt/WebResp) (env wt/ReqEnv) (tls-p bool)) -> wt/WebResp
+    (apply-sec-headers r0 env tls-p (default-csp-cfg)))
 
   ;; Attach hardened security headers and configurable CSP (plus HSTS when tls-p is truthy).
   (def (mw-security-headers-opt !e) ((tls-p bool) (cfg CspCfg)) -> (PureMiddleware !e) !e

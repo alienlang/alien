@@ -30,7 +30,7 @@
     proxy-forward-http1 proxy-pool-forward
     DrainStatus make-drainstatus drainstatus-generation drainstatus-draining drainstatus-in-flight
     DrainCoord drain-coord-start drain-enter-req drain-enter-req-meta drain-set-meta
-    drain-leave-req drain-begin-and-wait
+    drain-leave-req drain-begin-and-wait drain-begin-all-and-wait
     drain-reload-gen drain-status drain-coord-stop drain-coord-stop-deadline drain-503-resp drain-handle-req)
 
   (import result :as res)
@@ -1479,9 +1479,9 @@
       (make-draincoord p)))
 
   ;; Wait for DrainEntered reply using liveness-checked slices so a stopped DrainCoord returns nil immediately.
-  (def- drain-await-enter ((dp (pid DrainMsg)) (me (pid DrainAck)) (tag i64) (slice-ms i64) (dl-ns i64))
+  (def- drain-await-enter ((dp (pid DrainMsg)) (me (pid DrainAck)) (tag i64) (slice-ms i64) (dl-ns i64) (now-ns i64))
     -> (? (pair i64 str)) (!io !actors)
-    (let* ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000))
+    (let* ((rem-ms (fx/ (fx- dl-ns now-ns) 1000000))
            (last (fx<= rem-ms slice-ms))
            (wait-ms (cond ((not last) slice-ms) ((fx> rem-ms 0) rem-ms) (t 0))))
       (recv-match
@@ -1492,7 +1492,7 @@
             (if (__acr_rt_pid_alive dp) (send dp (DrainCancel me tag)) nil)
             nil)
            ((__acr_rt_pid_alive dp)
-            (drain-await-enter dp me tag (if (fx< slice-ms 160) (fx* slice-ms 2) 250) dl-ns))
+            (drain-await-enter dp me tag (if (fx< slice-ms 160) (fx* slice-ms 2) 250) dl-ns (net/acr-monotonic-ns)))
            (t
             (recv-match
               ((DrainEntered tg ok gen meta) :when (fx= tg tag) (if ok (cons gen meta) nil))
@@ -1503,10 +1503,10 @@
     (let ((dp (draincoord-pid dc)))
       (if (not (__acr_rt_pid_alive dp))
         nil
-        (let ((tag (net/acr-monotonic-ns))
+        (let ((t0 (net/acr-monotonic-ns))
               ((me (pid DrainAck)) (self)))
-          (send dp (DrainEnter me tag))
-          (drain-await-enter dp me tag 20 (fx+ (net/acr-monotonic-ns) 5000000000))))))
+          (send dp (DrainEnter me t0))
+          (drain-await-enter dp me t0 20 (fx+ t0 5000000000) t0)))))
 
   ;; Admit a new request into dc: returns current generation (truthy i64) when open, or nil once draining/stopped.
   (def drain-enter-req ((dc DrainCoord)) -> (? i64) (!io !actors)
@@ -1543,6 +1543,42 @@
           (recv-match
             ((DrainDrained tg ok) :when (fx= tg tag) ok)
             ((:after tmo) nil))))))
+
+  ;; Send DrainBegin to every live shard first so all shards reject new admissions simultaneously before waiting.
+  (def- drain-send-all-begin ((ds (vec DrainCoord)) (i i64) (n i64) (me (pid DrainAck)) (base i64)
+                              (pending (map i64 bool)) (cnt i64) (all-alive bool))
+    -> (tuple (map i64 bool) i64 bool) !actors
+    (if (fx>= i n)
+      (vec pending cnt all-alive)
+      (let ((dp (draincoord-pid (at ds i))))
+        (if (__acr_rt_pid_alive dp)
+          (let ((tg (fx+ base i)))
+            (send dp (DrainBegin me tg))
+            (drain-send-all-begin ds (fx+ i 1) n me base (put pending tg t) (fx+ cnt 1) all-alive))
+          (drain-send-all-begin ds (fx+ i 1) n me base pending cnt nil)))))
+
+  ;; Await all pending shard DrainDrained replies concurrently against one shared monotonic deadline.
+  (def- drain-wait-all ((pending (map i64 bool)) (rem i64) (dl-ns i64) (ok bool)) -> bool (!io !actors)
+    (if (fx<= rem 0)
+      ok
+      (let* ((now (net/acr-monotonic-ns))
+             (diff (fx- dl-ns now))
+             (tmo (cond ((fx<= diff 0) 0) ((fx< diff 1000000) 1) (t (fx/ diff 1000000)))))
+        (recv-match
+          ((DrainDrained tg rok) :when (has pending tg)
+           (drain-wait-all (del pending tg) (fx- rem 1) dl-ns (and ok rok)))
+          ((:after tmo)
+           (if (fx<= diff 0) nil (drain-wait-all pending rem dl-ns ok)))))))
+
+  ;; Transition every shard in ds into drain mode simultaneously, then wait for all in-flight work against one deadline.
+  (def drain-begin-all-and-wait ((ds (vec DrainCoord)) (timeout-ms i64)) -> bool (!io !actors)
+    (let* ((n (len ds))
+           (t0 (net/acr-monotonic-ns))
+           (tmo (if (fx< timeout-ms 0) 0 timeout-ms))
+           (dl-ns (fx+ t0 (fx* tmo 1000000)))
+           ((me (pid DrainAck)) (self))
+           (st (drain-send-all-begin ds 0 n me t0 (map) 0 t)))
+      (drain-wait-all (at st 0) (at st 1) dl-ns (at st 2))))
 
   ;; Increment generation and clear draining mode for a graceful reload.
   (def drain-reload-gen ((dc DrainCoord)) -> (? DrainStatus) (!io !actors)
