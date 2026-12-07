@@ -1147,73 +1147,6 @@
                    (xa-air-ra-param-prefs params (vec-ref mfn 2) target 0 0 (map)))))
     (if (or (null pref-m) (fx= (map-len pref-m) 0)) ivs (xa-air-ra-add-prefs ivs pref-m (map-len pref-m) nil))))
 
-;; Copy-coalescing register hint (index) for `iv`: among the registers of its edge-copy partners (the sources copied
-;; into this block parameter, then the parameters it is copied into) that `iv` fits in, the one held by the most
-;; partners (each partner sharing it turns one edge copy into a self-move; a source live only up to its block's end-1
-;; never meets the parameter's ranges); -1 when none qualifies.
-(def xa-air-ra-lx-partner (iv cmask active rs s cm loc-map idx-m)
-  (let ((ein (xa-air-ra-iv-ein iv))
-        (eout (xa-air-ra-iv-eout iv)))
-    (if (and (null ein) (null eout))
-      -1
-      (let ((locs (if (null eout)
-                    (xa-air-ra-lx-partner-idxs ein loc-map idx-m nil)
-                    (xa-air-ra-lx-partner-idxs eout loc-map idx-m
-                      (if (null ein) nil (xa-air-ra-lx-partner-idxs ein loc-map idx-m nil))))))
-        (if (null locs)
-          -1
-          (let ((eligible (xa-air-ra-bm-andnot cmask cm)))
-            (cond
-              ((fx= eligible 0) -1)
-              ((null (cdr locs))
-               (let ((i (car locs)))
-                 (if (and (not (fx= (fxand eligible (fxshl 1 i)) 0))
-                          (xa-air-ra-lx-fits-p (vec-ref active i) rs s)) i -1)))
-              (t
-               (let ((counts (if (null (nth 8 locs))
-                               locs
-                               (let (((a !i64-vec) (i64-vec-make (vec-len active) 0)))
-                                 (xa-air-ra-lx-partner-hist locs a)))))
-                 (xa-air-ra-lx-partner-best (reverse locs) counts eligible active rs s -1 0))))))))))
-
-;; Prepends the register indices of the partners `ps` held in registers to `acc`.
-(def xa-air-ra-lx-partner-idxs (ps loc-map idx-m acc)
-  (if (null ps)
-    acc
-    (let* ((l (get loc-map (car ps)))
-           (i (if (stringp l) (get idx-m l) nil)))
-      (xa-air-ra-lx-partner-idxs (cdr ps) loc-map idx-m (if (null i) acc (cons i acc))))))
-
-;; Number of occurrences of register index `x` in a short partner list.
-(def xa-air-ra-lx-count-eq (x xs k)
-  (cond
-    ((null xs) k)
-    ((fx= x (car xs)) (xa-air-ra-lx-count-eq x (cdr xs) (fx+ k 1)))
-    (t (xa-air-ra-lx-count-eq x (cdr xs) k))))
-
-;; Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it.
-(def- xa-air-ra-lx-partner-hist (ps (counts !i64-vec)) -> !i64-vec
-  (if (null ps)
-    counts
-    (let* ((i (car ps))
-           (n (i64-vec-ref counts i)))
-      (xa-air-ra-lx-partner-hist (cdr ps) (i64-vec-set counts i (fx+ n 1))))))
-
-;; Visit only the first occurrence of each eligible register. A strict count comparison preserves
-;; the original edge order as the tie breaker, including when some candidate registers do not fit.
-(def xa-air-ra-lx-partner-best (ps all eligible active rs s best best-k)
-  (if (or (null ps) (fx= eligible 0))
-    best
-    (let* ((i (car ps))
-           (bit (fxshl 1 i)))
-      (if (fx= (fxand eligible bit) 0)
-        (xa-air-ra-lx-partner-best (cdr ps) all eligible active rs s best best-k)
-        (let* ((k (if (pairp all) (xa-air-ra-lx-count-eq i all 0) (i64-vec-ref all i)))
-               (rest-mask (fx- eligible bit)))
-          (if (and (fx> k best-k) (xa-air-ra-lx-fits-p (vec-ref active i) rs s))
-            (xa-air-ra-lx-partner-best (cdr ps) all rest-mask active rs s i k)
-            (xa-air-ra-lx-partner-best (cdr ps) all rest-mask active rs s best best-k)))))))
-
 ;; Linear-scan context `(vec target clob-map allow-gc-p allow-raw-root-p names idx-map pools pool-masks csp-v pos-mask
 ;; caller-mask softv rp raw-copied)`: the register numbering of `target`, the clobber structure's call/default-safepoint
 ;; vector, its explicit clobbers as position -> register mask (nil when none, or when `masks-p`: every record carries its
@@ -1497,14 +1430,15 @@
          (idx-m (vec-ref cx 5))
          (tied (vec-ref iv 7))
          (tloc (if (null tied) nil (get loc-map tied)))
-         (ti (if (stringp tloc) (xa-air-ra-lx-cand-idx tloc idx-m cmask) -1)))
+         (pf (xa-air-ra-lx-partner-pre iv cmask active rs s cm loc-map idx-m cx))
+         (ti (if (and (fx< pf 0) (stringp tloc)) (xa-air-ra-lx-cand-idx tloc idx-m cmask) -1)))
     (if (and (fx>= ti 0)
              (fx= (fxand cm (fxshl 1 ti)) 0)
              (let ((tocc (vec-ref active ti)))
                (or (xa-air-ra-lx-fits-p tocc rs s)
                    (xa-air-ra-lx-copy-fits-p tocc iv rs s))))
       (xa-air-ra-lx-assign iv rs ti (vec-ref names ti) st)
-      (let* ((t2 (xa-air-ra-iv-tied2 iv))
+      (let* ((t2 (if (fx>= pf 0) nil (xa-air-ra-iv-tied2 iv)))
              (t2loc (if (null t2) nil (get loc-map t2)))
              (t2i (if (stringp t2loc) (xa-air-ra-lx-cand-idx t2loc idx-m cmask) -1)))
         (if (and (fx>= t2i 0)
@@ -1519,15 +1453,16 @@
   (let* ((active (vec-ref st 1))
          (names (vec-ref cx 4))
          (idx-m (vec-ref cx 5))
-         (pp (xa-air-ra-lx-partner iv cmask active rs s cm (vec-ref st 0) idx-m)))
+         (pp (xa-air-ra-lx-partner-w iv cmask active rs s cm (vec-ref st 0) idx-m cx)))
     (if (fx>= pp 0)
       (xa-air-ra-lx-assign iv rs pp (vec-ref names pp) st)
-      (let ((pf (xa-air-ra-lx-cand-idx (vec-ref iv 10) idx-m cmask)))
+      (let* ((cp (xa-air-ra-lx-chain-partner iv cmask active rs s cm (vec-ref st 0) idx-m cx))
+             (pf (if (fx>= cp 0) cp (xa-air-ra-lx-cand-idx (vec-ref iv 10) idx-m cmask))))
         (if (and (fx>= pf 0)
                  (fx= (fxand cm (fxshl 1 pf)) 0)
                  (xa-air-ra-lx-fits-p (vec-ref active pf) rs s))
           (xa-air-ra-lx-assign iv rs pf (vec-ref names pf) st)
-          (let* ((r (xa-air-ra-lx-pick-free cands active rs s cm (vec-ref cx 11) (vec-ref iv 0)))
+          (let* ((r (xa-air-ra-lx-pick-free-cs cands active rs s cm cx st (vec-ref iv 0)))
                  (rl (if (fx>= r 0) nil (xa-air-ra-lx-relocate iv rs s cm cands cx st))))
             (cond
               ((fx>= r 0) (xa-air-ra-lx-assign iv rs r (vec-ref names r) st))
@@ -2659,10 +2594,12 @@
                                (not (null (xa-air-ra-ivinfo-csps ivinfo)))))
                (allow-raw-root-p (and (not allow-gc-p) (not (xa-air-ra-mfn-may-stage-p mfn))))
                (st (xa-air-ra-ls-loop sorted-ivs
-                     (xa-air-ra-lx-context target clob-map allow-gc-p allow-raw-root-p t
-                       (xa-air-ra-lx-raw-pressure sorted-ivs target allow-raw-root-p order (vec-ref mfn 3)
-                         (xa-air-ra-ivinfo-blk-spans ivinfo))
-                       sorted-ivs)
+                     (xa-air-ra-lx-loop-cx
+                       (xa-air-ra-lx-context target clob-map allow-gc-p allow-raw-root-p t
+                         (xa-air-ra-lx-raw-pressure sorted-ivs target allow-raw-root-p order (vec-ref mfn 3)
+                           (xa-air-ra-ivinfo-blk-spans ivinfo))
+                         sorted-ivs)
+                       target order (vec-ref mfn 3) (vec-len (vec-ref mfn 2)) sorted-ivs)
                      (xa-air-ra-lx-init-st target (vec 'lazy order (vec-ref mfn 3) (vec-ref mfn 2)))))
                (homes (xa-air-ra-lx-spill-homes st allow-gc-p)))
           (xa-air-ra-finalize-frame-and-res-live
@@ -2677,10 +2614,11 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 7b. Spill-Driven Constant Rematerialization (live-range splitting at uses)
 ;;; ----------------------------------------------------------------------------
-;;; When the linear scan spills a vreg defined by a cheap non-pointer constant (`h.const` of a small fixnum or nil),
-;;; the backend re-lowers the function with that definition cloned right before each use (xa-air-ra-remat-fn): the
-;;; spilled interval, its stack slot and its spill store disappear, and every use materializes the immediate in a
-;;; tiny interval that crosses no call or safepoint. Constants are never pointers, so GC root maps and arena scrub
+;;; When the linear scan spills a vreg defined by a cheap non-pointer constant (`h.const` of a small fixnum or nil,
+;;; or an `f64` constant one register instruction builds, xa-air-ra-remat-f64-p), the backend re-lowers the function
+;;; with that definition cloned right before each use (xa-air-ra-remat-fn): the spilled interval, its stack slot and
+;;; its spill store disappear, and every use materializes the immediate in a tiny interval that crosses no call or
+;;; safepoint. Constants are never pointers, so GC root maps and arena scrub
 ;;; plans only lose entries; edge arguments become ordinary parallel-copy sources.
 
 ;; True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
@@ -2708,9 +2646,10 @@
            (pinned (equal op "h.refine"))
            (bad1 (xa-air-ra-remat-mark-bad (xa-air-ra-remat-fact-vars (xa-air-inst-facts ins) nil)
                    (if pinned (xa-air-ra-remat-arg-vars args nil) nil) bad))
-           (cand (and (equal op "h.const") (pairp dsts) (null (cdr dsts))
-                      (equal (str (nth 1 (car dsts))) "val")
-                      (pairp args) (null (cdr args)) (xa-air-ra-remat-imm-p (car args) tname)))
+           (cand (or (and (equal op "h.const") (pairp dsts) (null (cdr dsts))
+                          (equal (str (nth 1 (car dsts))) "val")
+                          (pairp args) (null (cdr args)) (xa-air-ra-remat-imm-p (car args) tname))
+                     (xa-air-ra-remat-f64-p op dsts args tname)))
            (dn (if cand (nth 0 (car dsts)) nil)))
       (xa-air-ra-remat-scan-insts insts (fx+ i 1) n tname
         (if (and cand (not (has defs dn))) (put defs dn ins) defs)
@@ -2794,7 +2733,8 @@
      (let* ((vn (car vns))
             (ci (get defs vn))
             (nn (xa-air-ra-remat-fresh vn 0 valtbl taken))
-            (clone (xa-air-mk-inst (list (list nn "val")) "h.const" (xa-air-inst-args ci) (xa-air-inst-facts ci)
+            (clone (xa-air-mk-inst (list (list nn (nth 1 (car (xa-air-inst-dsts ci))))) (xa-air-inst-op ci)
+                     (xa-air-inst-args ci) (xa-air-inst-facts ci)
                      (xa-air-inst-src ci) (xa-air-inst-attrs ci))))
        (xa-air-ra-remat-clones (cdr vns) split defs valtbl (put taken nn t) (cons clone acc) (put cm vn nn))))))
 
@@ -2877,11 +2817,13 @@
 ;; constant spill keep their slot instead of doubling their allocation time).
 (def xa-air-ra-remat-vregs-per-slot () -> i64 48)
 
-;; True when some `val` vreg was given a stack slot (the only kind a rematerializable constant can be).
+;; True when some `val` or `f64` vreg was given a stack slot (the only kinds a rematerializable constant can be).
 (def xa-air-ra-remat-any-val-slot-p (vregs (i i64) (n i64) loc-map)
   (cond
     ((fx>= i n) nil)
-    ((and (equal (vec-ref (vec-ref vregs i) 2) "val") (xa-air-ra-any-slot-p (get loc-map (vec-ref (vec-ref vregs i) 0)))) t)
+    ((and (or (equal (vec-ref (vec-ref vregs i) 2) "val") (equal (vec-ref (vec-ref vregs i) 2) "f64"))
+          (xa-air-ra-any-slot-p (get loc-map (vec-ref (vec-ref vregs i) 0))))
+     t)
     (t (xa-air-ra-remat-any-val-slot-p vregs (fx+ i 1) n loc-map))))
 
 ;; True when the rematerialized allocation `ra1` is no worse than `ra0`: a frame no larger (fewer slots).
@@ -2952,7 +2894,8 @@
           defpos totals bad split)))))
 
 ;; Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
-;; its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
+;; its uses (where it would otherwise occupy a root register or a GC slot; for an `f64` constant only on x86-64, which
+;; has no callee-saved FP register, xa-air-ra-remat-presplit-keep), so the common case needs no second
 ;; allocation, after marking x86-64 loop-exit call blocks cold (xa-air-ra-xc-mark-exit-calls). Returns the function
 ;; unchanged when neither applies.
 (def xa-air-ra-remat-presplit (air-fn0 target)
@@ -2963,7 +2906,8 @@
     (if (fx= (map-len (nth 0 sc)) 0)
       air-fn
       (let* ((p1 (xa-air-ra-remat-sp-scan blocks 0 nb (nth 0 sc) (map) (map)))
-             (split (xa-air-ra-remat-sp-split blocks 0 nb (nth 0 p1) (nth 1 p1) (nth 1 sc) (map))))
+             (split (xa-air-ra-remat-presplit-keep
+                      (xa-air-ra-remat-sp-split blocks 0 nb (nth 0 p1) (nth 1 p1) (nth 1 sc) (map)) (nth 0 sc) target)))
         (if (fx= (map-len split) 0)
           air-fn
           (xa-air-opt-rebuild-fn air-fn

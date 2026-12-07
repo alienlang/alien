@@ -4016,6 +4016,8 @@ function xaAirRaBenchSuite() {
   const fastAeChkA64 = nth(2n, fae);
   const ceArOk = xaAirRaBsCatchArenaSnap(tx64, ta64);
   const rematOk = xaAirRaBsRemat(tx64, ta64);
+  const rematF64Ok = xaAirRaBsRematF64(tx64, ta64);
+  const loopCoOk = xaAirRaBsLoopCoalesce(tx64, ta64);
   return [
     (
       al_truthy(pc1)
@@ -4068,18 +4070,26 @@ function xaAirRaBenchSuite() {
                                                                                                     ? (
                                                                                                       al_truthy(rematOk)
                                                                                                         ? (
-                                                                                                          al_truthy(xaAirRaSpillHomesTest())
+                                                                                                          al_truthy(rematF64Ok)
                                                                                                             ? (
-                                                                                                              al_truthy(xaAirRaCompactCrossingTest(tx64))
+                                                                                                              al_truthy(loopCoOk)
                                                                                                                 ? (
-                                                                                                                  al_truthy(xaAirRaCompactCrossingTest(ta64))
+                                                                                                                  al_truthy(xaAirRaSpillHomesTest())
                                                                                                                     ? (
-                                                                                                                      (nth(0n, negChk) === null)
+                                                                                                                      al_truthy(xaAirRaCompactCrossingTest(tx64))
                                                                                                                         ? (
-                                                                                                                          al_truthy(nth(0n, bStressX64))
+                                                                                                                          al_truthy(xaAirRaCompactCrossingTest(ta64))
                                                                                                                             ? (
-                                                                                                                              al_truthy(nth(1n, bStressX64))
-                                                                                                                                ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null)
+                                                                                                                              (nth(0n, negChk) === null)
+                                                                                                                                ? (
+                                                                                                                                  al_truthy(nth(0n, bStressX64))
+                                                                                                                                    ? (
+                                                                                                                                      al_truthy(nth(1n, bStressX64))
+                                                                                                                                        ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null)
+                                                                                                                                        : null
+                                                                                                                                    )
+                                                                                                                                    : null
+                                                                                                                                )
                                                                                                                                 : null
                                                                                                                             )
                                                                                                                             : null
@@ -4159,6 +4169,8 @@ function xaAirRaBenchSuite() {
     [sym("fast-ae"), fastAeOk, fastAeChkX64, fastAeChkA64],
     [sym("catch-arena-snap"), ceArOk],
     [sym("remat"), rematOk],
+    [sym("remat-f64"), rematF64Ok],
+    [sym("loop-coalesce"), loopCoOk],
     [sym("neg-caught"), al_bool((nth(0n, negChk) === null))],
     [sym("stress-x64"), bStressX64],
     [sym("stress-a64"), bStressA64]

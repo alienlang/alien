@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 260 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 255 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1413,89 +1413,6 @@ def xa_air_ra_prefer_entry_params(ivs, mfn, target):
     else:
         return xa_air_ra_add_prefs(ivs, pref_m, al_len(pref_m), None)
 
-# Copy-coalescing register hint (index) for `iv`: among the registers of its edge-copy partners (the sources copied
-# into this block parameter, then the parameters it is copied into) that `iv` fits in, the one held by the most
-# partners (each partner sharing it turns one edge copy into a self-move; a source live only up to its block's end-1
-# never meets the parameter's ranges); -1 when none qualifies.
-def xa_air_ra_lx_partner(iv, cmask, active, rs, s, cm, loc_map, idx_m):
-    ein = xa_air_ra_iv_ein(iv)
-    eout = xa_air_ra_iv_eout(iv)
-    if ((ein is None) and (eout is None)):
-        return -1
-    else:
-        locs = (
-            xa_air_ra_lx_partner_idxs(ein, loc_map, idx_m, None)
-            if (eout is None)
-            else xa_air_ra_lx_partner_idxs(eout, loc_map, idx_m, (None if (ein is None) else xa_air_ra_lx_partner_idxs(ein, loc_map, idx_m, None)))
-        )
-        if (locs is None):
-            return -1
-        else:
-            eligible = xa_air_ra_bm_andnot(cmask, cm)
-            if al_num_eq(eligible, 0):
-                return -1
-            elif (tail(locs) is None):
-                i = head(locs)
-                if ((not al_num_eq((eligible & al_wrap((1 << (i & 63)))), 0)) and
-                    al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s))):
-                    return i
-                else:
-                    return -1
-            else:
-                counts = (
-                    locs
-                    if (nth(8, locs) is None)
-                    else (lambda a: xa_air_ra_lx_partner_hist(locs, a))(([0] * al_len(active)))
-                )
-                return xa_air_ra_lx_partner_best(reverse(locs), counts, eligible, active, rs, s, -1, 0)
-
-# Prepends the register indices of the partners `ps` held in registers to `acc`.
-def xa_air_ra_lx_partner_idxs(ps, loc_map, idx_m, acc):
-    if (ps is None):
-        return acc
-    else:
-        l = loc_map.get(head(ps))
-        i = (idx_m.get(l) if stringp(l) else None)
-        return xa_air_ra_lx_partner_idxs(tail(ps), loc_map, idx_m, (acc if (i is None) else cons(i, acc)))
-
-# Number of occurrences of register index `x` in a short partner list.
-def xa_air_ra_lx_count_eq(x, xs, k):
-    if (xs is None):
-        return k
-    elif al_num_eq(x, head(xs)):
-        return xa_air_ra_lx_count_eq(x, tail(xs), al_wrap((k + 1)))
-    else:
-        return xa_air_ra_lx_count_eq(x, tail(xs), k)
-
-# Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it.
-# local
-# !unique: counts: !i64-vec, -> !i64-vec
-def xa_air_ra_lx_partner_hist(ps, counts: list[int]) -> list[int]:
-    if (ps is None):
-        return counts
-    else:
-        i = head(ps)
-        n = al_vec_ref(counts, i)
-        return xa_air_ra_lx_partner_hist(tail(ps), i64_vec_set(counts, i, al_wrap((n + 1))))
-
-# Visit only the first occurrence of each eligible register. A strict count comparison preserves
-# the original edge order as the tie breaker, including when some candidate registers do not fit.
-def xa_air_ra_lx_partner_best(ps, all, eligible, active, rs, s, best, best_k):
-    if ((ps is None) or al_num_eq(eligible, 0)):
-        return best
-    else:
-        i = head(ps)
-        bit = al_wrap((1 << (i & 63)))
-        if al_num_eq((eligible & bit), 0):
-            return xa_air_ra_lx_partner_best(tail(ps), all, eligible, active, rs, s, best, best_k)
-        else:
-            k = (xa_air_ra_lx_count_eq(i, all, 0) if pairp(all) else al_vec_ref(all, i))
-            rest_mask = al_wrap((eligible - bit))
-            if ((k > best_k) and al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s))):
-                return xa_air_ra_lx_partner_best(tail(ps), all, rest_mask, active, rs, s, i, k)
-            else:
-                return xa_air_ra_lx_partner_best(tail(ps), all, rest_mask, active, rs, s, best, best_k)
-
 # Linear-scan context `(vec target clob-map allow-gc-p allow-raw-root-p names idx-map pools pool-masks csp-v pos-mask
 # caller-mask softv rp raw-copied)`: the register numbering of `target`, the clobber structure's call/default-safepoint
 # vector, its explicit clobbers as position -> register mask (nil when none, or when `masks-p`: every record carries its
@@ -1891,7 +1808,8 @@ def xa_air_ra_lx_step_hints(iv, s, rs, cm, cands, cmask, cx, st):
     idx_m = cx[5]
     tied = iv[7]
     tloc = (None if (tied is None) else loc_map.get(tied))
-    ti = (xa_air_ra_lx_cand_idx(tloc, idx_m, cmask) if stringp(tloc) else -1)
+    pf = xa_air_ra_lx_partner_pre(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx)
+    ti = (xa_air_ra_lx_cand_idx(tloc, idx_m, cmask) if ((pf < 0) and stringp(tloc)) else -1)
     if ((ti >= 0) and
         al_num_eq((cm & al_wrap((1 << (ti & 63)))), 0) and
         al_truthy((
@@ -1900,7 +1818,7 @@ def xa_air_ra_lx_step_hints(iv, s, rs, cm, cands, cmask, cx, st):
         )(al_vec_ref(active, ti)))):
         return xa_air_ra_lx_assign(iv, rs, ti, al_vec_ref(names, ti), st)
     else:
-        t2 = xa_air_ra_iv_tied2(iv)
+        t2 = (None if (pf >= 0) else xa_air_ra_iv_tied2(iv))
         t2loc = (None if (t2 is None) else loc_map.get(t2))
         t2i = (xa_air_ra_lx_cand_idx(t2loc, idx_m, cmask) if stringp(t2loc) else -1)
         if ((t2i >= 0) and
@@ -1916,17 +1834,18 @@ def xa_air_ra_lx_step_rest(iv, s, rs, cm, cands, cmask, cx, st):
     active = st[1]
     names = cx[4]
     idx_m = cx[5]
-    pp = xa_air_ra_lx_partner(iv, cmask, active, rs, s, cm, st[0], idx_m)
+    pp = xa_air_ra_lx_partner_w(iv, cmask, active, rs, s, cm, st[0], idx_m, cx)
     if (pp >= 0):
         return xa_air_ra_lx_assign(iv, rs, pp, al_vec_ref(names, pp), st)
     else:
-        pf = xa_air_ra_lx_cand_idx(iv[10], idx_m, cmask)
+        cp = xa_air_ra_lx_chain_partner(iv, cmask, active, rs, s, cm, st[0], idx_m, cx)
+        pf = (cp if (cp >= 0) else xa_air_ra_lx_cand_idx(iv[10], idx_m, cmask))
         if ((pf >= 0) and
             al_num_eq((cm & al_wrap((1 << (pf & 63)))), 0) and
             al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, pf), rs, s))):
             return xa_air_ra_lx_assign(iv, rs, pf, al_vec_ref(names, pf), st)
         else:
-            r = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], iv[0])
+            r = xa_air_ra_lx_pick_free_cs(cands, active, rs, s, cm, cx, st, iv[0])
             rl = (None if (r >= 0) else xa_air_ra_lx_relocate(iv, rs, s, cm, cands, cx, st))
             if (r >= 0):
                 return xa_air_ra_lx_assign(iv, rs, r, al_vec_ref(names, r), st)
@@ -3233,7 +3152,14 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
                 al_bool((not al_truthy(allow_gc_p))) and
                 al_bool((not al_truthy(xa_air_ra_mfn_may_stage_p(mfn))))
             )
-            st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, True, xa_air_ra_lx_raw_pressure(sorted_ivs, target, allow_raw_root_p, order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo)), sorted_ivs), xa_air_ra_lx_init_st(target, [sym("lazy"), order, mfn[3], mfn[2]]))
+            st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_loop_cx(
+                xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, True, xa_air_ra_lx_raw_pressure(sorted_ivs, target, allow_raw_root_p, order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo)), sorted_ivs),
+                target,
+                order,
+                mfn[3],
+                al_len(mfn[2]),
+                sorted_ivs
+            ), xa_air_ra_lx_init_st(target, [sym("lazy"), order, mfn[3], mfn[2]]))
             homes = xa_air_ra_lx_spill_homes(st, allow_gc_p)
             return xa_air_ra_finalize_frame_and_res_live(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], None, need_moves_p, st[4], live_in)
 
@@ -3269,26 +3195,29 @@ def xa_air_ra_remat_scan_insts(insts, i: int, n: int, tname, defs, bad):
         args = xa_air_inst_args(ins)
         pinned = al_equal(op, "h.refine")
         bad1 = xa_air_ra_remat_mark_bad(xa_air_ra_remat_fact_vars(xa_air_inst_facts(ins), None), (xa_air_ra_remat_arg_vars(args, None) if al_truthy(pinned) else None), bad)
-        cand = (
+        cand = al_or(
             (
                 (
                     (
                         (
-                            (xa_air_ra_remat_imm_p(head(args), tname) if (tail(args) is None) else None)
-                            if pairp(args)
+                            (
+                                (xa_air_ra_remat_imm_p(head(args), tname) if (tail(args) is None) else None)
+                                if pairp(args)
+                                else None
+                            )
+                            if al_equal(str(nth(1, head(dsts))), "val")
                             else None
                         )
-                        if al_equal(str(nth(1, head(dsts))), "val")
+                        if (tail(dsts) is None)
                         else None
                     )
-                    if (tail(dsts) is None)
+                    if pairp(dsts)
                     else None
                 )
-                if pairp(dsts)
+                if al_equal(op, "h.const")
                 else None
-            )
-            if al_equal(op, "h.const")
-            else None
+            ),
+            lambda: xa_air_ra_remat_f64_p(op, dsts, args, tname)
         )
         dn = (nth(0, head(dsts)) if al_truthy(cand) else None)
         return xa_air_ra_remat_scan_insts(insts, al_wrap((i + 1)), n, tname, (map_put(defs, dn, ins) if (al_truthy(cand) and (not (dn in defs))) else defs), (map_put(bad1, dn, True) if (al_truthy(cand) and (dn in defs)) else bad1))
@@ -3386,8 +3315,8 @@ def xa_air_ra_remat_clones(vns, split, defs, valtbl, taken, acc, cm):
         ci = defs.get(vn)
         nn = xa_air_ra_remat_fresh(vn, 0, valtbl, taken)
         clone = xa_air_mk_inst(
-            [[nn, "val"]],
-            "h.const",
+            [[nn, nth(1, head(xa_air_inst_dsts(ci)))]],
+            xa_air_inst_op(ci),
             xa_air_inst_args(ci),
             xa_air_inst_facts(ci),
             xa_air_inst_src(ci),
@@ -3514,11 +3443,11 @@ def xa_air_ra_remat_fn(air_fn, mfn, ra_res, target):
 def xa_air_ra_remat_vregs_per_slot() -> int:
     return 48
 
-# True when some `val` vreg was given a stack slot (the only kind a rematerializable constant can be).
+# True when some `val` or `f64` vreg was given a stack slot (the only kinds a rematerializable constant can be).
 def xa_air_ra_remat_any_val_slot_p(vregs, i: int, n: int, loc_map):
     if (i >= n):
         return None
-    elif (al_equal((al_vec_ref(vregs, i))[2], "val") and
+    elif ((al_equal((al_vec_ref(vregs, i))[2], "val") or al_equal((al_vec_ref(vregs, i))[2], "f64")) and
         al_truthy(xa_air_ra_any_slot_p(loc_map.get((al_vec_ref(vregs, i))[0])))):
         return True
     else:
@@ -3607,7 +3536,8 @@ def xa_air_ra_remat_sp_split(blocks, b: int, nb: int, defpos, totals, bad, split
         return xa_air_ra_remat_sp_split(blocks, al_wrap((b + 1)), nb, defpos, totals, bad, xa_air_ra_remat_sp_blk(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), xa_air_blk_term(blk), b, 0, defpos, totals, bad, split))
 
 # Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
-# its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
+# its uses (where it would otherwise occupy a root register or a GC slot; for an `f64` constant only on x86-64, which
+# has no callee-saved FP register, xa-air-ra-remat-presplit-keep), so the common case needs no second
 # allocation, after marking x86-64 loop-exit call blocks cold (xa-air-ra-xc-mark-exit-calls). Returns the function
 # unchanged when neither applies.
 def xa_air_ra_remat_presplit(air_fn0, target):
@@ -3619,7 +3549,11 @@ def xa_air_ra_remat_presplit(air_fn0, target):
         return air_fn
     else:
         p1 = xa_air_ra_remat_sp_scan(blocks, 0, nb, nth(0, sc), {}, {})
-        split = xa_air_ra_remat_sp_split(blocks, 0, nb, nth(0, p1), nth(1, p1), nth(1, sc), {})
+        split = xa_air_ra_remat_presplit_keep(
+            xa_air_ra_remat_sp_split(blocks, 0, nb, nth(0, p1), nth(1, p1), nth(1, sc), {}),
+            nth(0, sc),
+            target
+        )
         if al_num_eq(al_len(split), 0):
             return air_fn
         else:
