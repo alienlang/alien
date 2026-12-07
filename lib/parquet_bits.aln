@@ -72,9 +72,10 @@
        (fx+ ,i 4) ,e) (fx+ ,i 5) ,f) (fx+ ,i 6) ,g) (fx+ ,i 7) ,h))
 
   ;; Specialized 12-bit packed-group unpack: g counts groups 0..ng (q = q0 + 12*g, out index = base + 8*g),
-  ;; constant shifts 12/24/36, branchless mx check, single induction variable for #505 multi-affine loop-BCE.
-  (def- unpack-w12 ((s str) (q0 i64) (out !i64-vec) (base i64) (g i64) (ng i64) (mx i64)) -> !i64-vec
-    (if (fx>= g ng) out
+  ;; constant shifts 12/24/36, branchless mx check, falling back directly to scalar unpack with zero sentinel mutation.
+  (def- unpack-w12 ((s str) (q0 i64) (out !i64-vec) (base i64) (g i64) (ng i64) (mx i64) (stop i64) (first i64)) -> !i64-vec
+    (if (fx>= g ng)
+      (unpack s (fx+ q0 (fx* ng 12)) 12 4095 mx 0 (fx+ base (fxshl ng 3)) stop out first)
       (let* ((q (fx+ q0 (fx* g 12)))
              (w0 (bytes-u56-at s q))
              (w4 (bytes-u56-at s (fx+ q 6)))
@@ -84,9 +85,9 @@
              (g1 (fxand (fxshr w4 24) 4095)) (h (fxand (fxshr w4 36) 4095)))
         (if (fx< (fxor (fx- mx a) (fxor (fx- mx b) (fxor (fx- mx c) (fxor (fx- mx d)
                    (fxor (fx- mx e) (fxor (fx- mx f) (fxor (fx- mx g1) (fx- mx h)))))))) 0)
-          (i64-vec-set out base (fx- -1000 g))
+          (unpack s q 12 4095 mx 0 (fx+ base (fxshl g 3)) stop out first)
           (let ((o (fx+ base (fxshl g 3))))
-            (unpack-w12 s q0 (put-eight out o a b c d e f g1 h) base (fx+ g 1) ng mx))))))
+            (unpack-w12 s q0 (put-eight out o a b c d e f g1 h) base (fx+ g 1) ng mx stop first))))))
 
   ;; Dispatches 12-bit bit-packed runs through unpack-w12 for all EOF-safe groups, falling back to scalar unpack on
   ;; any tail or out-of-range group so even partial writes on failure match scalar semantics bit-for-bit.
@@ -97,14 +98,8 @@
                ((and (fx> totg 0) (fx<= (fx+ q (fx+ (fx* totg 12) 1)) (len s)))
                 totg)
                ((fx> totg 0) (fx- totg 1))
-               (t 0)))
-           (orig (if (fx> ng 0) (i64-vec-ref out i) 0))
-           ((v !i64-vec) (unpack-w12 s q out i 0 ng mx)))
-      (if (and (fx> ng 0) (fx< (i64-vec-ref v i) 0))
-        (let ((badg (fx- -1000 (i64-vec-ref v i))))
-          (unpack s (fx+ q (fx* badg 12)) 12 4095 mx 0 (fx+ i (fxshl badg 3)) stop
-                  (i64-vec-set v i (if (fx= badg 0) orig (fxand (bytes-u32-at s q) 4095))) first))
-        (unpack s (fx+ q (fx* ng 12)) 12 4095 mx 0 (fx+ i (fxshl ng 3)) stop v first))))
+               (t 0))))
+      (unpack-w12 s q out i 0 ng mx stop first)))
 
   ;; Even widths 8..14 align at the fourth value: uses two direct bytes-u56-at loads whenever 7 bytes remain in s
   ;; past q + half (zero case dispatch, zero calls), falling back to exact-width inline loads on the final EOF group.
