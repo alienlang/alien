@@ -8910,7 +8910,9 @@ func xaAirRtPalFfiBmi2Nonx64Stubs() any {
 	}
 }
 
-// Frameless LEB128 and ZigZag varint decoders writing full 64-bit words directly to foreign memory.
+// Frameless LEB128 and ZigZag varint decoders writing full 64-bit words directly to foreign memory. Every
+// `(data "rt_d_ffi_bmi2_flags")` site lowers to its own 8-byte cell, so only the `_core` routines read the BMI2 flag
+// (each probes once and keeps its own copy); the builtins tail-call them instead of testing a cell nothing writes.
 // local
 func xaAirRtPalFfiLeb128ReadRoutines() any {
 	return []any{
@@ -9324,35 +9326,6 @@ func xaAirRtPalFfiLeb128ReadRoutines() any {
 					},
 				},
 				[]any{
-					alSym("impl"),
-					[]any{
-						alSym("x86-64"),
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("=="),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
-									0,
-								},
-								1,
-							},
-							[]any{
-								alSym("tailcall"),
-								"rt_ffi_leb128_dec_bmi2",
-								[]any{alSym("shr"), alSym("ws"), 3},
-								[]any{alSym("shr"), alSym("wp"), 3},
-								[]any{alSym("shr"), alSym("we"), 3},
-								[]any{alSym("+"), []any{alSym("shr"), alSym("wo"), 3}, []any{alSym("sar"), alSym("wf"), 3}},
-								-1,
-							},
-						},
-					},
-					[]any{alSym("portable"), []any{alSym("progn")}},
-				},
-				[]any{
 					alSym("tailcall"),
 					"rt_ffi_read_leb128_core",
 					[]any{alSym("shr"), alSym("ws"), 3},
@@ -9423,35 +9396,6 @@ func xaAirRtPalFfiLeb128ReadRoutines() any {
 						alSym("ofv"),
 						1,
 					},
-				},
-				[]any{
-					alSym("impl"),
-					[]any{
-						alSym("x86-64"),
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("=="),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
-									0,
-								},
-								1,
-							},
-							[]any{
-								alSym("tailcall"),
-								"rt_ffi_leb128_dec_bmi2",
-								[]any{alSym("shr"), alSym("ws"), 3},
-								[]any{alSym("shr"), alSym("wp"), 3},
-								[]any{alSym("shr"), alSym("we"), 3},
-								[]any{alSym("+"), []any{alSym("shr"), alSym("wo"), 3}, []any{alSym("sar"), alSym("wf"), 3}},
-								-2,
-							},
-						},
-					},
-					[]any{alSym("portable"), []any{alSym("progn")}},
 				},
 				[]any{
 					alSym("tailcall"),
@@ -9768,35 +9712,6 @@ func xaAirRtPalFfiLeb128WriteRoutines() any {
 					},
 				},
 				[]any{
-					alSym("impl"),
-					[]any{
-						alSym("x86-64"),
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("=="),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
-									0,
-								},
-								1,
-							},
-							[]any{
-								alSym("tailcall"),
-								"rt_ffi_leb128_enc_bmi2",
-								[]any{alSym("shr"), alSym("wv"), 3},
-								-1,
-								[]any{alSym("shr"), alSym("wo"), 3},
-								[]any{alSym("shr"), alSym("wp"), 3},
-								[]any{alSym("shr"), alSym("wc"), 3},
-							},
-						},
-					},
-					[]any{alSym("portable"), []any{alSym("progn")}},
-				},
-				[]any{
 					alSym("tailcall"),
 					"rt_ffi_write_leb128_core",
 					[]any{alSym("shr"), alSym("wo"), 3},
@@ -9865,35 +9780,6 @@ func xaAirRtPalFfiLeb128WriteRoutines() any {
 				[]any{
 					alSym("let"),
 					[]any{[]any{alSym("v"), alSym("i64"), []any{alSym("sar"), alSym("wv"), 3}}},
-					[]any{
-						alSym("impl"),
-						[]any{
-							alSym("x86-64"),
-							[]any{
-								alSym("if"),
-								[]any{
-									alSym("=="),
-									[]any{
-										alSym("load"),
-										alSym("i64"),
-										[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
-										0,
-									},
-									1,
-								},
-								[]any{
-									alSym("tailcall"),
-									"rt_ffi_leb128_enc_bmi2",
-									alSym("v"),
-									-2,
-									[]any{alSym("shr"), alSym("wo"), 3},
-									[]any{alSym("shr"), alSym("wp"), 3},
-									[]any{alSym("shr"), alSym("wc"), 3},
-								},
-							},
-						},
-						[]any{alSym("portable"), []any{alSym("progn")}},
-					},
 					[]any{
 						alSym("tailcall"),
 						"rt_ffi_write_leb128_core",
@@ -10067,35 +9953,6 @@ func xaAirRtPalFfiLeb128WriteRoutines() any {
 								0,
 							},
 						},
-					},
-					[]any{
-						alSym("impl"),
-						[]any{
-							alSym("x86-64"),
-							[]any{
-								alSym("if"),
-								[]any{
-									alSym("=="),
-									[]any{
-										alSym("load"),
-										alSym("i64"),
-										[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
-										0,
-									},
-									1,
-								},
-								[]any{
-									alSym("tailcall"),
-									"rt_ffi_leb128_enc_bmi2",
-									alSym("v"),
-									-2,
-									[]any{alSym("shr"), alSym("wo"), 3},
-									[]any{alSym("shr"), alSym("wp"), 3},
-									[]any{alSym("shr"), alSym("wc"), 3},
-								},
-							},
-						},
-						[]any{alSym("portable"), []any{alSym("progn")}},
 					},
 					[]any{
 						alSym("tailcall"),
@@ -10583,35 +10440,6 @@ func xaAirRtPalFfiLeb128ReadArrayRoutines() any {
 					},
 				},
 				[]any{
-					alSym("impl"),
-					[]any{
-						alSym("x86-64"),
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("=="),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
-									0,
-								},
-								1,
-							},
-							[]any{
-								alSym("tailcall"),
-								"rt_ffi_leb128_dec_bmi2",
-								[]any{alSym("shr"), alSym("ws"), 3},
-								[]any{alSym("shr"), alSym("wp"), 3},
-								[]any{alSym("shr"), alSym("we"), 3},
-								[]any{alSym("shr"), alSym("wd"), 3},
-								[]any{alSym("shr"), alSym("wc"), 3},
-							},
-						},
-					},
-					[]any{alSym("portable"), []any{alSym("progn")}},
-				},
-				[]any{
 					alSym("tailcall"),
 					"rt_ffi_read_zigzag_arr_core",
 					[]any{alSym("shr"), alSym("ws"), 3},
@@ -10927,35 +10755,6 @@ func xaAirRtPalFfiLeb128WriteArrayRoutines() any {
 						alSym("pv"),
 						alSym("capv"),
 					},
-				},
-				[]any{
-					alSym("impl"),
-					[]any{
-						alSym("x86-64"),
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("=="),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
-									0,
-								},
-								1,
-							},
-							[]any{
-								alSym("tailcall"),
-								"rt_ffi_leb128_enc_bmi2",
-								[]any{alSym("shr"), alSym("ws"), 3},
-								[]any{alSym("shr"), alSym("wc"), 3},
-								[]any{alSym("shr"), alSym("wo"), 3},
-								[]any{alSym("shr"), alSym("wp"), 3},
-								[]any{alSym("shr"), alSym("wcap"), 3},
-							},
-						},
-					},
-					[]any{alSym("portable"), []any{alSym("progn")}},
 				},
 				[]any{
 					alSym("tailcall"),

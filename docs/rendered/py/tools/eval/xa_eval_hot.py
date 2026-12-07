@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 86 fns, 0 structs | 40 effectful]
+# [Alien pure view (python) | 90 fns, 0 structs | 42 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1074,7 +1074,9 @@ def xae_eval_catch_return_d(args, lenv, genv, d: int):
     v, ng1 = xae_eval_catch(args, lenv, g_sync)
     return (v, xae_genv_with_caps(xae_unsync_depth(genv, g_sync, ng1), xae_genv_caps(genv)))
 
-# Declare an extern-c binding whose body reports unsupported foreign execution.
+# Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
+# name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
+# under `__xae_ffi:<name>`.
 # local
 def xae_eval_extern_c(args, genv):
     if (not (pairp(args) and symbolp(head(args)) and pairp(tail(args)) and stringp(head(tail(args))))):
@@ -1084,6 +1086,19 @@ def xae_eval_extern_c(args, genv):
         csym = head(tail(args))
         _rsv = xae_chk_reserved_name(aname)
         _trm = xae_chk_not_trait_method(aname, xae_genv_structs(genv))
+        key = ("__xae_ffi:" + string_downcase(str(aname)))
+        tl = tail(tail(args))
+        sig = [
+            csym,
+            (nth(2, tl) if (pairp(tl) and pairp(tail(tl)) and pairp(tail(tail(tl)))) else None),
+            xae_ffi_param_types((head(tl) if pairp(tl) else None), None)
+        ]
+        prev = al_map_get_or(xae_genv_structs(genv), string_to_symbol(key), None)
+        _dup = (
+            True
+            if ((prev is None) or al_equal(prev, sig))
+            else xae_raise(("FFI error: duplicate extern-c binding " + str(aname) + " with a different C symbol or signature"))
+        )
         msg = ("FFI error: cannot execute extern-c function '" + str(aname) + "' (\"" + csym + "\") in alien-eval interpreter (compile with --out-obj)")
         clo = xae_make_clo_tr(
             [sym("_ffi_args")],
@@ -1099,7 +1114,14 @@ def xae_eval_extern_c(args, genv):
             0
         )
         ng = xae_env_define_global(aname, clo, genv)
-        return (aname, ng)
+        return (aname, xae_genv_with_structs(ng, xae_xat_put(xae_genv_structs(ng), key, sig)))
+
+# The types of an extern-c parameter list `((p ty) ...)`, in order (names do not take part in a signature).
+def xae_ffi_param_types(ps, acc):
+    if (not pairp(ps)):
+        return reverse(acc)
+    else:
+        return xae_ffi_param_types(tail(ps), cons((head(tail(head(ps))) if (pairp(head(ps)) and pairp(tail(head(ps)))) else head(ps)), acc))
 
 # Validate the export-c shape without executing any foreign code.
 # local
@@ -1296,23 +1318,11 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
             return xae_raise("return-val outside catch-return")
         else:
             raise ReturnVal([xae_ret_sentinel, v, ng1])
-    elif al_equal(__xar_case_k, sym("defun")) or al_equal(__xar_case_k, sym("defun-local")) or al_equal(__xar_case_k, sym("def")) or al_equal(__xar_case_k, sym("def-")):
-        return xae_eval_def_form(args, lenv, genv)
     elif al_equal(__xar_case_k, sym("export")):
         xae_check_sym_list(args, "export")
         return (None, genv)
-    elif al_equal(__xar_case_k, sym("extern-c")):
-        return xae_eval_extern_c(args, genv)
-    elif al_equal(__xar_case_k, sym("export-c")):
-        return xae_eval_export_c(args, genv)
-    elif al_equal(__xar_case_k, sym("defstruct")) or al_equal(__xar_case_k, sym("struct")):
-        return xae_eval_defstruct(args, genv)
-    elif al_equal(__xar_case_k, sym("data")):
-        return xae_eval_data(args, genv)
-    elif al_equal(__xar_case_k, sym("trait")):
-        return xae_eval_trait(args, genv)
-    elif al_equal(__xar_case_k, sym("impl")):
-        return xae_eval_impl(args, genv)
+    elif al_equal(__xar_case_k, sym("defun")) or al_equal(__xar_case_k, sym("defun-local")) or al_equal(__xar_case_k, sym("def")) or al_equal(__xar_case_k, sym("def-")) or al_equal(__xar_case_k, sym("extern-c")) or al_equal(__xar_case_k, sym("export-c")) or al_equal(__xar_case_k, sym("defstruct")) or al_equal(__xar_case_k, sym("struct")) or al_equal(__xar_case_k, sym("data")) or al_equal(__xar_case_k, sym("trait")) or al_equal(__xar_case_k, sym("impl")):
+        return xae_eval_nontop_decl_d(hd, args, lenv, genv, d)
     elif al_equal(__xar_case_k, sym("pack-dyn")):
         return xae_t18b_eval_pack_dyn_d(args, lenv, genv, d)
     elif al_equal(__xar_case_k, sym("__xae_b_tcon_chk")):
@@ -1737,7 +1747,45 @@ def xae_eval_top_progn(forms, genv, last):
         v, ng = xae_eval(head(forms), genv)
         return xae_eval_top_progn(tail(forms), ng, v)
 
-# Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level type aliases.
+# Whether `hd` heads a definition, struct, data, trait, impl or FFI declaration, which only top level declares.
+def xae_top_decl_head_p(hd) -> bool:
+    __xar_case_k = hd
+    if al_equal(__xar_case_k, sym("defun")) or al_equal(__xar_case_k, sym("defun-local")) or al_equal(__xar_case_k, sym("def")) or al_equal(__xar_case_k, sym("def-")) or al_equal(__xar_case_k, sym("extern-c")) or al_equal(__xar_case_k, sym("export-c")) or al_equal(__xar_case_k, sym("defstruct")) or al_equal(__xar_case_k, sym("struct")) or al_equal(__xar_case_k, sym("data")) or al_equal(__xar_case_k, sym("trait")) or al_equal(__xar_case_k, sym("impl")):
+        return True
+    else:
+        return None
+
+# Runs a top-level declaration (`xae-top-decl-head-p`) with its handler.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_eval_top_decl(hd, args, genv):
+    __xar_case_k = hd
+    if al_equal(__xar_case_k, sym("defun")) or al_equal(__xar_case_k, sym("defun-local")) or al_equal(__xar_case_k, sym("def")) or al_equal(__xar_case_k, sym("def-")):
+        return xae_eval_def_form(args, None, genv)
+    elif al_equal(__xar_case_k, sym("extern-c")):
+        return xae_eval_extern_c(args, genv)
+    elif al_equal(__xar_case_k, sym("export-c")):
+        return xae_eval_export_c(args, genv)
+    elif al_equal(__xar_case_k, sym("defstruct")) or al_equal(__xar_case_k, sym("struct")):
+        return xae_eval_defstruct(args, genv)
+    elif al_equal(__xar_case_k, sym("data")):
+        return xae_eval_data(args, genv)
+    elif al_equal(__xar_case_k, sym("trait")):
+        return xae_eval_trait(args, genv)
+    else:
+        return xae_eval_impl(args, genv)
+
+# A declaration head below top level declares nothing: the compiler reads the form as a call, so a local or global
+# function of that name is called and an unbound head raises the compiler's own diagnostic.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_eval_nontop_decl_d(hd, args, lenv, genv, d: int):
+    if (al_truthy(xae_lenv_find(hd, lenv)) or (hd in xae_genv_bindings(genv))):
+        return xae_eval_call_slow(hd, args, lenv, genv, d)
+    else:
+        return xae_raise(("Unbound variable: " + str(hd)))
+
+# Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level declarations.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval(expr, genv):
     if (pairp(expr) and symbolp(head(expr)) and al_eq(head(expr), sym("type"))):
@@ -1747,6 +1795,8 @@ def xae_eval(expr, genv):
         al_eq(head(expr), sym("progn")) and
         al_truthy(xae_proper_list_p(expr))):
         return xae_eval_top_progn(tail(expr), genv, None)
+    elif (pairp(expr) and symbolp(head(expr)) and al_truthy(xae_top_decl_head_p(head(expr)))):
+        return xae_eval_top_decl(head(expr), tail(expr), genv)
     else:
         smap = xae_genv_structs(genv)
         if ((not al_truthy(xae_xat_decl_head_p(expr))) and
