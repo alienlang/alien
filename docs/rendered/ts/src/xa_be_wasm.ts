@@ -472,7 +472,8 @@ export function xaBeWasmIntrinsicSigs(m: unknown): unknown {
   const __th_4 = xaSbPut("rt_wasm_host_write", ["i64"], __th_3);
   const __th_5 = xaSbPut("rt_wasm_host_read", ["i64"], __th_4);
   const __th_6 = xaSbPut("rt_wasm_host_exit", null, __th_5);
-  return xaSbPut("rt_wasm_clock_ns", ["i64"], __th_6);
+  const __th_7 = xaSbPut("rt_wasm_clock_ns", ["i64"], __th_6);
+  return xaSbPut("rt_wasm_wall_ns", ["i64"], __th_7);
 }
 
 /** Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers. */
@@ -864,7 +865,7 @@ export function xaBeWasmRtOverrideRoutines(): unknown {
       [sym("call-void"), "rt_w1s_chk_cap", 1n],
       [
         sym("let"),
-        [[sym("ns"), sym("i64"), [sym("call"), "rt_wasm_clock_ns", 0n]]],
+        [[sym("ns"), sym("i64"), [sym("call"), "rt_wasm_wall_ns"]]],
         [sym("if"), [sym("<"), sym("ns"), 0n], [sym("ret"), [sym("fix-word"), -8n]]],
         [
           sym("let"),
@@ -2129,6 +2130,7 @@ export function xaBeWasmStubSpecs(): unknown {
       ["rt_wasm_host_read", ["i64", "i64", "i64"], ["i64"], [126n, 126n, 126n], [126n]],
       ["rt_wasm_host_exit", ["i64"], null, [126n], null],
       ["rt_wasm_clock_ns", ["i64"], ["i64"], [126n], [126n]],
+      ["rt_wasm_wall_ns", null, ["i64"], null, [126n]],
       ["rt_sb_longjmp", ["i64"], null, [126n], null],
       [
         "rt_jit_invoke_tramp",
@@ -2260,6 +2262,15 @@ export function xaBeWasmStubBody(nm: unknown, mc: unknown): unknown {
           xaBeWasmAsm(null, i32((scr + 48n)), i32((scr + 48n)), mem(41n, 3n, 0n), i64(1000n), op(124n), mem(55n, 3n, 0n), i32((scr + 48n)), mem(41n, 3n, 0n))
         ]
     )
+  ), "rt_wasm_wall_ns"(
+    [
+      null,
+      (
+        al_truthy(wasi)
+          ? xaBeWasmAsm(null, i32(0n), i64(1n), i32((scr + 48n)), callFn("wasi_clock_time_get", mc), if_(126n), i64(-5n), else_(), i32((scr + 48n)), mem(41n, 3n, 0n), end())
+          : xaObjWasmI64Const(-5n, null)
+      )
+    ]
   ), "rt_wasm_oob_trap"([null, xaBeWasmFatalStubBody("rt_wasm_msg_oob", al_len(xaBeWasmMsgOob()), mc)]), "rt_wasm_stack_trap"([null, xaBeWasmFatalStubBody("rt_wasm_msg_stk", al_len(xaBeWasmMsgStk()), mc)]), "rt_wasm_reset_state"([[127n], xaBeWasmResetStateBody(mc)]), "rt_wasm_restore_state"([null, xaBeWasmRestoreStateBody(mc)]), "rt_wasm_host_return"([[127n], xaBeWasmHostReturnBody(mc)]), else_(xaBeWasmCompactStubBody(nm, mc)));
 }
 

@@ -384,7 +384,8 @@ def xa_be_wasm_intrinsic_sigs(m):
     __th_4 = xa_sb_put("rt_wasm_host_write", ["i64"], __th_3)
     __th_5 = xa_sb_put("rt_wasm_host_read", ["i64"], __th_4)
     __th_6 = xa_sb_put("rt_wasm_host_exit", None, __th_5)
-    return xa_sb_put("rt_wasm_clock_ns", ["i64"], __th_6)
+    __th_7 = xa_sb_put("rt_wasm_clock_ns", ["i64"], __th_6)
+    return xa_sb_put("rt_wasm_wall_ns", ["i64"], __th_7)
 
 # Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
 def xa_be_wasm_rt_sys_routines():
@@ -763,7 +764,7 @@ def xa_be_wasm_rt_override_routines():
             [sym("call-void"), "rt_w1s_chk_cap", 1],
             [
                 sym("let"),
-                [[sym("ns"), sym("i64"), [sym("call"), "rt_wasm_clock_ns", 0]]],
+                [[sym("ns"), sym("i64"), [sym("call"), "rt_wasm_wall_ns"]]],
                 [sym("if"), [sym("<"), sym("ns"), 0], [sym("ret"), [sym("fix-word"), -8]]],
                 [
                     sym("let"),
@@ -1835,6 +1836,7 @@ def xa_be_wasm_stub_specs():
             ["rt_wasm_host_read", ["i64", "i64", "i64"], ["i64"], [126, 126, 126], [126]],
             ["rt_wasm_host_exit", ["i64"], None, [126], None],
             ["rt_wasm_clock_ns", ["i64"], ["i64"], [126], [126]],
+            ["rt_wasm_wall_ns", None, ["i64"], None, [126]],
             ["rt_sb_longjmp", ["i64"], None, [126], None],
             [
                 "rt_jit_invoke_tramp",
@@ -1954,6 +1956,15 @@ def xa_be_wasm_stub_body(nm, mc):
                 xa_be_wasm_asm(None, i32((scr + 48)), i32((scr + 48)), mem(41, 3, 0), i64(1000), op(124), mem(55, 3, 0), i32((scr + 48)), mem(41, 3, 0))
             ]
         )
+    ), "rt_wasm_wall_ns"(
+        [
+            None,
+            (
+                xa_be_wasm_asm(None, i32(0), i64(1), i32((scr + 48)), call_fn("wasi_clock_time_get", mc), if_(126), i64(-5), else_(), i32((scr + 48)), mem(41, 3, 0), end())
+                if al_truthy(wasi)
+                else xa_obj_wasm_i64_const(-5, None)
+            )
+        ]
     ), "rt_wasm_oob_trap"([None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_oob", al_len(xa_be_wasm_msg_oob()), mc)]), "rt_wasm_stack_trap"([None, xa_be_wasm_fatal_stub_body("rt_wasm_msg_stk", al_len(xa_be_wasm_msg_stk()), mc)]), "rt_wasm_reset_state"([[127], xa_be_wasm_reset_state_body(mc)]), "rt_wasm_restore_state"([None, xa_be_wasm_restore_state_body(mc)]), "rt_wasm_host_return"([[127], xa_be_wasm_host_return_body(mc)]), else_(xa_be_wasm_compact_stub_body(nm, mc)))
 
 # Body of an outlined bounds-checked address check `(addr: i64) -> i32` for width nb (1/2/4/8/16).
