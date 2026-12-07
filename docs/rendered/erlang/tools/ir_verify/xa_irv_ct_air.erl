@@ -1196,8 +1196,16 @@ xct_rt_write(C, Kind, Name, Args, Site, Where) ->
                         false -> case (Kind =:= "sbnew") of
                             true -> {values, xct_rg_put(xct_need_pub(C, A0, ("capacity passed to " ++ Name), Where), Site, nil, nil, nil, "sbuf"), xct_ptr_av(Site, "sbuf")};
                             false -> case (Kind =:= "vlist") of
-                                true -> C1_2 = xct_need_pub(C, A0, ("list pointer passed to " ++ Name), Where),
-                                {values, xct_rg_put(C1_2, Site, nil, xct_reach_secret_p(C1_2, A0), nil, "i64vec"), xct_ptr_av(Site, "i64vec")};
+                                true -> C0 = xct_need_pub(C, A0, ("list pointer passed to " ++ Name), Where),
+                                C1_2 = case al_truthy(xct_reach_secret_p(C0, A0)) of
+                                    true ->
+                                        xct_viol(
+                                            C0,
+                                            (Where ++ ": secret list content passed to " ++ Name ++ " (secret-dependent spine walk, allocation length and element tag dispatch)")
+                                        );
+                                    false -> C0
+                                end,
+                                {values, xct_rg_put(C1_2, Site, nil, nil, nil, "i64vec"), xct_ptr_av(Site, "i64vec")};
                                 false -> case (Kind =:= "alloc") of
                                     true -> {values, xct_rg_put(
     xct_need_pub(C, A0, ("allocation length passed to " ++ Name), Where),

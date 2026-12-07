@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 121 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 123 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -888,14 +888,39 @@ def xcb_tc_path_store(st, off: int, v):
         return [map_put(al_at(st, 0), k, v), al_at(st, 1), al_at(st, 2), al_at(st, 3)]
 
 # Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
-# the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere.
+# the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
+# (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
+# read from it is widened to carry no known constant bits that could prune a reachable branch.
 def xcb_tc_path_load(c: XaiCfgMap, st, off: int, where: str):
     k = xcb_tc_key(off)
     v = (None if (k is None) else (al_at(st, 0)).get(k))
-    if ((v is None) or al_truthy(xct_top_like_p(v))):
+    if ((not (v is None)) and (not al_truthy(xct_top_like_p(v)))):
+        return (c, v)
+    elif (k is None):
         return xct_tc_load(c, off, where)
     else:
-        return (c, v)
+        c1, gv = xct_tc_load(c, off, where)
+        return (c1, xct_tc_widen(gv, xct_tc_val_slot_p(off)))
+
+# Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
+# value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
+# Every other known bit, non-negativity and object position is dropped.
+def xct_tc_widen(v, slot_p: bool):
+    rs = (xct_unk_rs() if (not (xct_so(v) is None)) else (xct_rs(v) if al_truthy(slot_p) else None))
+    if (al_truthy(slot_p) and al_truthy(xct_fixnum_p(v))):
+        return xct_mk(xct_s(v), 7, 0, None, xct_fx(v), rs, None)
+    else:
+        return xct_mk(xct_s(v), 0, 0, None, (xct_fx(v) if al_truthy(slot_p) else None), rs, None)
+
+# Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
+# its prologue reloads them exactly (the "gs" fallback is widened).
+def xcb_seed_tc_args(st, avs: list[Any], i: int, nreg: int):
+    if (avs is None):
+        return st
+    elif (i < nreg):
+        return xcb_seed_tc_args(st, tail(avs), al_wrap((i + 1)), nreg)
+    else:
+        return xcb_seed_tc_args(xcb_tc_path_store(st, al_wrap((512 + al_wrap((8 * al_wrap((i - nreg)))))), head(avs)), tail(avs), al_wrap((i + 1)), nreg)
 
 # True when v carries no more information than fail-closed top (what a join with a path lacking the key yields).
 def xct_top_like_p(v) -> bool:
@@ -1695,7 +1720,7 @@ def xcb_check_mir(lmod, mir: list[Any], want: str, idxs: list[Any], ovr: XctAmap
         c0 = xct_hp_init(xcb_arch_ctx(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", {}), arch))
         c1a, avs = xct_entry_args_loop(c0, kinds, 0, idxs, ovr, None)
         c1 = xcb_seed_extra_args(c1a, avs, 0, xcb_nreg(arch))
-        viols = reverse((xcb_rounds(c1, lbl, (xca_entry_state(avs) if al_equal(arch, "a64") else xcb_entry_state(avs)), 0)).get("viol"))
+        viols = reverse((xcb_rounds(c1, lbl, xcb_seed_tc_args((xca_entry_state(avs) if al_equal(arch, "a64") else xcb_entry_state(avs)), avs, 0, xcb_nreg(arch)), 0)).get("viol"))
         return (al_bool((viols is None)), ("OK" if (viols is None) else head(viols)), viols)
 
 # Number of register-passed integer arguments: six on x86-64 (rdi..r9), eight on AArch64 (x0..x7).
