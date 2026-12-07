@@ -1,0 +1,75 @@
+;;; WENO5 positivity fallback (near vacuum, vacuum, Mach 1000, gamma 100, extreme scale) and near-isothermal fans.
+
+(import result :as r)
+(import exp.fvm_riemann :as f)
+(import exp.fvm_euler1d :as one)
+
+;; Surface the solver's reason before a failed numerical comparison can mask it.
+(def- (ok a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok q) q) ((r/Err why) (error why))))
+
+;; A failing check terminates the pure process with a diagnostic, never a success marker.
+(def- require ((p bool) (why str)) -> bool (if p t (error why)))
+
+;; Piecewise-constant primitives with the jump exactly on the central cell interface.
+(def- seed ((i i64) (n i64) (l f64-vec) (r0 f64-vec) (v !f64-vec)) -> f64-vec
+  (if (fx= i n) v
+    (let* ((s (if (fx< i (fx/ n 2)) l r0)) (j (fx* 3 i))
+           ((a !f64-vec) (f64-vec-set v j (f64-vec-ref s 0))) ((b !f64-vec) (f64-vec-set a (fx+ j 1) (f64-vec-ref s 1))))
+      (seed (fx+ i 1) n l r0 (f64-vec-set b (fx+ j 2) (f64-vec-ref s 2))))))
+
+;; Exact density at the cell center from the package's own validated similarity sampler.
+(def- exact-density ((l f64-vec) (r0 f64-vec) (g f64) (ray f64)) -> f64
+  (f/fvmsample-density (ok (f/fvm-riemann-sample (f64-vec-ref l 0) (f64-vec-ref l 1) (f64-vec-ref l 2)
+                             (f64-vec-ref r0 0) (f64-vec-ref r0 1) (f64-vec-ref r0 2) g ray))))
+
+;; L1 density error, minimum density and minimum pressure of the conserved result.
+(def- measure ((q f64-vec) (n i64) (i i64) (l f64-vec) (r0 f64-vec) (g f64) (time f64) (sum f64) (dmin f64) (pmin f64))
+    -> (values f64 f64 f64)
+  (if (fx= i n) (values (f64/ sum (f64 n)) dmin pmin)
+    (let* ((k (fx* 3 i)) (d (f64-vec-ref q k)) (m (f64-vec-ref q (fx+ k 1))) (e (f64-vec-ref q (fx+ k 2)))
+           (p (f64* (f64- g 1.0) (f64- e (f64* (f64* 0.5 (f64/ m d)) m))))
+           (x (f64/ (f64+ (f64 i) 0.5) (f64 n))) (want (exact-density l r0 g (f64/ (f64- x 0.5) time))))
+      (measure q n (fx+ i 1) l r0 g time (f64+ sum (f/fvm-abs (f64- d want))) (f/fvm-min dmin d) (f/fvm-min pmin p)))))
+
+;; Every tube failed with exhausted positivity retries before the fallback; now it must reach the end time accurately.
+(def- tube ((name str) (l f64-vec) (r0 f64-vec) (g f64) (n i64) (end f64) (bound f64)) -> str
+  (let* ((lim (f/fvm-default-limits)) (p (seed 0 n l r0 (f64-vec-make (fx* 3 n) 0.0)))
+         (q (ok (one/fvm-euler1d-init p n g lim)))
+         (s (ok (one/fvm-euler1d-run q n (f64/ 1.0 (f64 n)) g 0.45 'outflow 'weno5 100000 end lim)))
+         (a (one/fvmevolution1-cells s)))
+    (bind (err dmin pmin) (measure a n 0 l r0 g end 0.0 1e300 1e300)
+      (require (and (f64= (one/fvmevolution1-time s) end) (f64< err bound) (f64> dmin 0.0) (f64> pmin 0.0))
+        (cat name " WENO5 result: L1=" (f64->str err) " dmin=" (f64->str dmin) " pmin=" (f64->str pmin)))
+      (cat name " L1=" (f64->str err) " dmin=" (f64->str dmin) " pmin=" (f64->str pmin)
+           " steps=" (str (one/fvmevolution1-steps s))))))
+
+;; Primitive (density, velocity, pressure) triple.
+(def- state ((d f64) (u f64) (p f64)) -> f64-vec (f64-vec-from-list (list d u p)))
+
+;; Relative density and pressure error against 70-digit references at 1e-14.
+(def- fan-close? ((s f/FvmSample) (d f64) (p f64)) -> bool
+  (and (f64< (f/fvm-abs (f64- (f/fvmsample-density s) d)) (f64* 1e-14 d))
+       (f64< (f/fvm-abs (f64- (f/fvmsample-pressure s) p)) (f64* 1e-14 p))))
+
+;; Rays inside both fans of a symmetric expansion near the isothermal limit, where pow(z, 2/(g-1)) lost
+;; about eight digits (relative errors 5e-9 at g = 1.00000001 and 1e-9 at g = 1.0000001).
+(def- fans () -> str
+  (let* ((a (ok (f/fvm-riemann-sample 1.0 -2.0 1.0 1.0 2.0 1.0 1.00000001 -2.0)))
+         (b (ok (f/fvm-riemann-sample 1.0 -2.0 1.0 1.0 2.0 1.0 1.00000001 2.0)))
+         (c (ok (f/fvm-riemann-sample 1.0 -2.0 1.0 1.0 2.0 1.0 1.0000001 -2.5))))
+    (require (and (fan-close? a 0.36787944209114093 0.36787943841234655) (fan-close? b 0.36787944209114093 0.36787943841234655)
+                  (fan-close? c 0.6065306559218179 0.6065306255952855))
+      (cat "near-isothermal fan: rho=" (f64->str (f/fvmsample-density a)) " p=" (f64->str (f/fvmsample-pressure a))
+           " rho=" (f64->str (f/fvmsample-density c)) " p=" (f64->str (f/fvmsample-pressure c))))
+    (cat "fans rho=" (f64->str (f/fvmsample-density a)) "," (f64->str (f/fvmsample-density b)) "," (f64->str (f/fvmsample-density c)))))
+
+;; One transcript for every mode and target; each case reports its accuracy and positivity margins.
+(def main () -> str
+  (let* ((a (tube "near-vacuum" (state 1.0 -3.7 0.4) (state 1.0 3.7 0.4) 1.4 200 0.1 0.012))
+         (b (tube "vacuum" (state 1.0 -4.5 0.4) (state 1.0 4.5 0.4) 1.4 200 0.1 0.012))
+         (c (tube "Mach-1000" (state 1.0 1000.0 1.0) (state 1.0 -1000.0 1.0) 1.4 200 0.0002 0.05))
+         (d (tube "gamma-100" (state 1.0 10.0 0.01) (state 1.0 -10.0 0.01) 100.0 100 0.01 0.006))
+         (e (tube "Sod-1e-100" (state 1e-100 0.0 1e-100) (state 1.25e-101 0.0 1e-101) 1.4 200 0.2 4e-103))
+         (g (fans)))
+    (cat "FVM_R121_OK " a "; " b "; " c "; " d "; " e "; " g " ALL_TESTS_PASSED")))
