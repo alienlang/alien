@@ -10,11 +10,11 @@
           Node node-name node-mode node-physical node-width node-logical node-converted node-field-id node-children
           Leaf leaf-path leaf-index leaf-type leaf-width leaf-def leaf-rep leaf-logical leaf-converted leaf-empty-def
           Stats stats-null-count stats-distinct stats-min stats-max stats-legacy no-stats
-          Chunk chunk-leaf chunk-codec chunk-count chunk-start chunk-end chunk-data chunk-dict chunk-raw-size
+          Chunk make-chunk chunk-leaf chunk-codec chunk-count chunk-start chunk-end chunk-data chunk-dict chunk-raw-size
           chunk-stats chunk-encodings chunk-dict-only
           Group group-count group-chunks group-raw-size
           File file-bytes file-version file-root file-leaves file-groups file-count file-created-by file-kv file-pow2
-          open open-limited i32-field i64-field parse-stats pow2-table)
+          open open-limited open-footer-bytes i32-field i64-field parse-stats pow2-table)
 
   ;; Logical annotations from the LogicalType union, or from ConvertedType when only the legacy annotation exists.
   ;; Time units are 1 = millis, 2 = micros, 3 = nanos.
@@ -347,4 +347,14 @@
                                     (r/Err "parquet: trailing footer bytes")))))))))))
 
   ;; Opens a file with the default footer limits (16 MiB, 4 million Thrift nodes).
-  (def open ((s str)) -> (r/Result File str) (open-limited s 16777216 4000000)))
+  (def open ((s str)) -> (r/Result File str) (open-limited s 16777216 4000000))
+
+  ;; Parses a standalone PAR1 footer byte slice read out-of-band (e.g. via pread/io_uring) at offset `footer-off`.
+  ;; Callers subsequently read only surviving [chunk-start..chunk-end) ranges and decode via exp.parquet/decode-chunk.
+  (def open-footer-bytes ((footer str) (footer-off i64) (max-nodes i64)) -> (r/Result File str)
+    (if (or (fx< footer-off 4) (fx<= (len footer) 0) (fx<= max-nodes 0))
+      (r/Err "parquet: invalid footer slice")
+      (match (t/decode-prefix footer 0 (len footer) max-nodes)
+        ((r/Err e) (r/Err e))
+        ((r/Ok v) (if (fx= (car v) (len footer)) (parse-meta "" (cdr v) footer-off)
+                    (r/Err "parquet: trailing footer bytes")))))))
