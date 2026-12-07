@@ -2,9 +2,10 @@
  * Same algorithms, same bounds rules (a violated checked access traps with ud2, like the Alien-S
  * rt_prim_oob trap), same MMIO widths and fences. gcc inlines the leaves freely, which makes this the
  * seL4-style C fastpath baseline. Runs in Ring 0 of the guest (and directly on the host for the
- * single-address-space arms), so it must not call into libc. Like a production kernel it is compiled
- * for general-purpose registers only (the guest runs with CR0.TS set, so no SIMD state exists to leak
- * between domains). */
+ * single-address-space arms), so it must not call into libc or reference host RW globals, GOT/PLT
+ * slots, or TLS (the guest leaves host RW segments and page zero unmapped). Like a production kernel
+ * it is compiled for general-purpose registers only (the guest runs with CR0.TS set, so no SIMD state
+ * exists to leak between domains). */
 #ifndef KVM_MD_C_KERNEL_H
 #define KVM_MD_C_KERNEL_H
 #include <stddef.h>
@@ -13,10 +14,14 @@
 #if defined(__has_attribute)
 #if __has_attribute(no_stack_protector)
 #define CK_NOSSP __attribute__((no_stack_protector))
+#define CK_HAVE_NOSSP 1
 #endif
 #endif
 #ifndef CK_NOSSP
 #define CK_NOSSP
+#endif
+#if !defined(CK_HAVE_NOSSP) && (defined(__SSP__) || defined(__SSP_ALL__) || defined(__SSP_STRONG__))
+#error "Bare-metal C guest handlers require -fno-stack-protector or __attribute__((no_stack_protector))"
 #endif
 #define CK_LEAF static inline __attribute__((always_inline)) CK_NOSSP
 #define CK_HANDLER static __attribute__((used, noinline)) CK_NOSSP
@@ -103,7 +108,7 @@ CK_LEAF int64_t c_phys_alloc_frame(uint8_t *bm, int64_t len) {
 }
 
 CK_LEAF int64_t c_phys_free_frame(uint8_t *bm, int64_t len, int64_t fid) {
-    if (fid < 0) return -1;
+    if (fid < POOL_STATIC_FRAMES) return -1;
     int64_t off = (fid >> 6) * 8;
     if (len < 8 || off > len - 8) return -1;
     st64(bm, len, off, ld64(bm, len, off) & ~(UINT64_C(1) << (fid & 63)));
@@ -204,23 +209,28 @@ CK_HANDLER int64_t c_sys_unmap(int64_t va, int64_t a1, uint8_t *bm, int64_t lb, 
     uint64_t pte = ld64(pt, lp, off);
     if ((pte & 513) != 513) return -2;
     uint64_t fid = (c_pte_phys(pte) - POOL_BASE) >> 12;
-    if (lb != LEN_BM || fid >= POOL_FRAMES) return -3;
+    if (lb != LEN_BM || fid - POOL_STATIC_FRAMES >= POOL_FRAMES - POOL_STATIC_FRAMES) return -3;
     st64(pt, lp, off, 0);
     return c_phys_free_frame(bm, LEN_BM, (int64_t)fid);
 }
 
 /* The fixed user page table is private to the stopped vCPU. Remove every mapping before returning
- * any owned frame; diagnose corrupt metadata without leaving subsequent entries mapped. */
+ * any owned frame; diagnose corrupt metadata without leaving subsequent entries mapped. Group four
+ * inspected PTEs to fast-skip empty regions, matching kmd_dom_teardown in kvm_md_kernels.aln. */
 CK_LEAF int64_t c_dom_teardown(uint8_t *bm, uint8_t *dom, int64_t ld) {
+    if (ld < 4096) return -2;
     int64_t bad = 0;
-    for (int64_t i = 0; i < 4096; i += 8) {
-        uint64_t pte = ld64(dom, ld, i);
-        if (!pte) continue;
-        st64(dom, ld, i, 0);
-        if ((pte & 513) == 513) {
-            uint64_t fid = (c_pte_phys(pte) - POOL_BASE) >> 12;
-            if (fid >= POOL_FRAMES) bad = -2;
-            else c_phys_free_frame(bm, LEN_BM, (int64_t)fid);
+    for (int64_t g = 0; g < 4096; g += 32) {
+        if ((ld64(dom, ld, g) | ld64(dom, ld, g + 8) | ld64(dom, ld, g + 16) | ld64(dom, ld, g + 24)) == 0) continue;
+        for (int64_t i = g; i < g + 32; i += 8) {
+            uint64_t pte = ld64(dom, ld, i);
+            if (!pte) continue;
+            st64(dom, ld, i, 0);
+            if ((pte & 513) == 513) {
+                uint64_t fid = (c_pte_phys(pte) - POOL_BASE) >> 12;
+                if (fid - POOL_STATIC_FRAMES >= POOL_FRAMES - POOL_STATIC_FRAMES) bad = -2;
+                else c_phys_free_frame(bm, LEN_BM, (int64_t)fid);
+            }
         }
     }
     return bad;
