@@ -104,7 +104,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Replaces:** PyTorch, Triton, CUDA C++, NCCL glue ([Details, code & benchmarks](#5-machine-learning-alien-ml) · [Guide](docs/ML-GUIDE.md))
 - **Highlights:**
   - Up to **4.18x** faster than PyTorch `gpt-fast` on A100-80GB Llama-3 inference (**0** PyTorch wins); **1.05x-3.70x** on 4xA100 TP2/TP4.
-  - **1.70x-2.85x** faster CPU GEMM/training/KV decode, **534x-18,418x** faster graph compile, and **352** Lean proofs.
+  - **1.75x-2.58x** faster CPU GEMM/training/KV decode, **589x-14,495x** faster graph compile, and **352** Lean proofs.
 
 <p>
   <a href="#6-data-warehouse-aliendw">
@@ -452,10 +452,10 @@ $$;
 
 - **Injection-proof & verified:**
   - Closed `SafeHtml` tree (zero raw-HTML escape hatch, URL allowlists) covering escaping, smuggling, TLS 1.3, RPC, CDC, and auth.
-  - **347 public proofs** (**153** in [`AlienWebSafety.lean`](bench/verify/web/AlienWebSafety.lean) + **194** in [production safety proofs](bench/verify/web/AlienWebWave6Safety.lean)).
+  - **582 public proofs** (**153** in [`AlienWebSafety.lean`](bench/verify/web/AlienWebSafety.lean) + **194** in [transport/webhook/mailer proofs](bench/verify/web/AlienWebWave6Safety.lean) + **235** in [compression/cache/rate-limit/OpenAPI proofs](bench/verify/web/AlienWebWave7Safety.lean)).
 - **Full-stack with AlienDB & [AlienMVC](docs/ALIEN-MVC-GUIDE.md):**
   - Direct in-process MVCC reader leases, native TLS 1.3 + HTTP/2/3, SSE/WebSocket live views, and `wasm32` browser RPC.
-  - **40** compile-time AlienMVC modules (`exp.mvc`) with **143** public Lean proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean)).
+  - **41** compile-time AlienMVC modules (`exp.mvc`) with **143** public Lean proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean)).
   - Cuts the matched full-stack board app to **211 LOC** (**2.4x-2.5x** smaller than Go/Raw; verified via `make test-web` and `make test-mvc`).
 
 **Start here:** **[Alien App Builder Guide](docs/ALIEN-APP-BUILDER-GUIDE.md)** · **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md)** · **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md)** · **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[4-Platform AlienPic MVC Sample](examples/alienpic/mvc/README.md)**
@@ -737,13 +737,13 @@ def loss_and_grads(params, x, target):
 ```
 
 <!-- BENCH:ML_HEADLINE:START -->
-**vs PyTorch 2.15.0 (CPU):** **1.70x–2.85x faster** across GEMM, fused blocks, KV decode & MiniGPT; **534x–18,418x faster** graph compile ([details](#5-machine-learning-alien-ml)).
+**vs PyTorch 2.15.0 (CPU):** **1.75x–2.58x faster** across GEMM, fused blocks, KV decode & MiniGPT; **589x–14,495x faster** graph compile ([details](#5-machine-learning-alien-ml)).
 <!-- BENCH:ML_HEADLINE:END -->
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-- **Graph compile (AMD EPYC-Genoa Processor, 8 threads, 0 leaked handles):** Compiles graph plans **534x–18,418x faster** than PyTorch `2.15.0+cpu` (**0.027–0.103 ms** vs 51.6–1,605 ms).
-- **GEMM & fused blocks:** Runs `256x256` GEMM **1.70x faster** (**613 GF/s** vs 361 GF/s) and fused RMSNorm+GELU **1.80x faster** (**0.018 ms** vs 0.032 ms).
-- **Training & KV decode:** Runs MiniGPT training step **2.85x faster** (**1.57 ms** vs 4.47 ms) and GPT-2 KV decode **2.62x faster** (**0.105 ms/tok** vs 0.274 ms/tok).
+- **Graph compile (AMD EPYC-Genoa Processor, 8 threads, 0 leaked handles):** Compiles graph plans **589x–14,495x faster** than PyTorch `2.15.0+cpu` (**0.028–0.117 ms** vs 62.1–1,697 ms).
+- **GEMM & fused blocks:** Runs `256x256` GEMM **2.58x faster** (**1,053 GF/s** vs 407 GF/s) and fused RMSNorm+GELU **2.42x faster** (**0.014 ms** vs 0.033 ms).
+- **Training & KV decode:** Runs MiniGPT training step **2.57x faster** (**1.72 ms** vs 4.42 ms) and GPT-2 KV decode **2.36x faster** (**0.103 ms/tok** vs 0.242 ms/tok).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 - **NVIDIA A100 single- & multi-GPU:**
   - **A100-80GB Llama-3 (1B/3B/8B):** Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full parity).
@@ -863,7 +863,7 @@ ORDER BY region ASC;
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames).
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **464 KB** zero-import Wasm32 browser kernel.
 - **Formally verified & hardened:**
-  - **199 public (311 total)** Init-only Lean 4.36.0 microkernel proofs + **106** extracted declarations (**0 `sorry`**; [Formal Proofs](docs/ALIEN-OS-FORMAL.md)).
+  - **199 public (311 total)** Init-only Lean 4.36.0 microkernel proofs + **178** extracted S1 refinement & SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md)) + **106** extracted declarations (**0 `sorry`**; [Formal Proofs](docs/ALIEN-OS-FORMAL.md)).
   - Hardened by **1,412** negative MIR exploit tests and a **200k-step** differential fuzzer.
 
 **Start here:** **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** · **[x86-64 KVM Boot](docs/ALIEN-OS-BOOT.md)** · **[SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md)** · **[Lean 4 Proofs](docs/ALIEN-OS-FORMAL.md)** · **[Design](docs/ALIEN-OS-DESIGN.md)**
@@ -1037,7 +1037,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 **Stack Pillars**
 - **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md):** Embedded & distributed AlienQL database (`lib/exp/db/`), MVCC/SI, WAL, Raft, mobile `--lib`, and benchmarks.
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
-- **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/exp/mvc/`, 40 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
+- **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/exp/mvc/`, 41 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/EXP-TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/exp/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/exp/browser/`, 40 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, and 167 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
@@ -1064,7 +1064,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`.
   - Also holds [`tools/scripts/`](tools/scripts/), sharded tool sources, [`tools/ci/`](tools/ci/), and the C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)) and 53 ACR modules (`lib/acr_*.aln`).
-  - [`lib/exp/`](lib/exp/README.md) (`1,160+` `.aln` modules): [`db/`](lib/exp/db/), [`web/`](lib/exp/web/), [`mvc/`](lib/exp/mvc/), [`touch/`](lib/exp/touch/), [`ml/`](lib/exp/ml/), [`dw/`](lib/exp/dw/), [`browser/`](lib/exp/browser/).
+  - [`lib/exp/`](lib/exp/README.md) (`1,220+` `.aln` modules): [`db/`](lib/exp/db/), [`web/`](lib/exp/web/), [`mvc/`](lib/exp/mvc/), [`touch/`](lib/exp/touch/), [`ml/`](lib/exp/ml/), [`dw/`](lib/exp/dw/), [`browser/`](lib/exp/browser/).
 - [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`) and AlienTouch (`ext/touch/`).
 - [`examples/`](examples/): 6 core demos (`make examples`), 16 Alien-ML, 9 AlienTouch, AlienWeb, and AlienOS (`examples/alien_os/`).
   - Plus AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)) and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).
