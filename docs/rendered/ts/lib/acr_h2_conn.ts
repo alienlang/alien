@@ -1085,9 +1085,9 @@ export namespace acr_h2_conn {
   }
 
   /**
-   * A worker finished stream sid cleanly (its response is already queued on the writer): release the
-   * handler slot and pool the worker, or stop it past the pool bound, when the stream was reset, or when
-   * the job carried a large body (reuse nil).
+   * A worker finished stream sid cleanly (response queueing follows on the writer): release the handler
+   * bit (bit 1 remains held until writer completion) and pool the worker, or stop it past the pool bound,
+   * when the stream was reset, or when the job carried a large body (reuse nil).
    */
   /** @caps !actors */
   export function srvWorkerDone(ss: H2SrvState, sid: bigint, w: Pid<H2WorkerMsg>, reuse: boolean): H2SrvState {
