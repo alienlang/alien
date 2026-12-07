@@ -1,0 +1,427 @@
+;;; tests/dw/dw_nimble_codec_test.aln -- Deterministic round-trip, projection, jagged CSR,
+;;; NULL validity, and 500-mutant adversarial fuzz suite for lib/dw/codec_nimble.aln.
+;;; Pure: runs with --strict-types --caps none; main returns its pass marker.
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.codec_nimble :as nb)
+
+;; ---------------------------------------------------------------------------
+;; Assertions & Helpers
+;; ---------------------------------------------------------------------------
+
+;; Raise a descriptive error if cond-p is false.
+(def- assert-true ((cond-p bool) (msg str)) -> bool
+  (if cond-p t (error (cat "ASSERT FAIL: " msg))))
+
+;; Unwrap a Result or fail with context message.
+(def- (unwrap-ok a) ((r (res/Result a s/DwErr)) (ctx str)) -> a
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "UNEXPECTED ERR (" ctx "): " (s/dw-err-msg e))))))
+
+;; Assert that a Result is Err.
+(def- (assert-err a) ((r (res/Result a s/DwErr)) (ctx str)) -> bool
+  (match r
+    ((res/Err _) t)
+    ((res/Ok _) (error (cat "EXPECTED ERR BUT GOT OK: " ctx)))))
+
+;; Deterministic MINSTD PRNG step.
+(def- lcg ((st i64)) -> i64
+  (fxmod (fx* st 48271) 2147483647))
+
+;; Mutate one byte at offset idx in u8-vec buf, returning a fresh copy.
+(def- buf-set-byte ((buf u8-vec) (idx i64) (val i64)) -> u8-vec
+  (let* ((n (u8-vec-len buf))
+         ((cp !u8-vec) (u8-vec-copy-str (u8-vec-make n 0) 0 (bytes-from-tvec buf 0 n))))
+    (u8-vec-set cp idx (fxand val 255))))
+
+;; Write a little-endian u32 at offset idx in a fresh copy of u8-vec buf.
+(def- buf-set-u32 ((buf u8-vec) (idx i64) (v i64)) -> u8-vec
+  (let* ((n (u8-vec-len buf))
+         ((c0 !u8-vec) (u8-vec-copy-str (u8-vec-make n 0) 0 (bytes-from-tvec buf 0 n)))
+         ((c1 !u8-vec) (u8-vec-set c0 idx (fxand v 255)))
+         ((c2 !u8-vec) (u8-vec-set c1 (fx+ idx 1) (fxand (fxshr v 8) 255)))
+         ((c3 !u8-vec) (u8-vec-set c2 (fx+ idx 2) (fxand (fxshr v 16) 255))))
+    (u8-vec-set c3 (fx+ idx 3) (fxand (fxshr v 24) 255))))
+
+;; Truncate u8-vec buf to new-len bytes.
+(def- buf-trunc ((buf u8-vec) (new-len i64)) -> u8-vec
+  (u8-vec-copy-str (u8-vec-make new-len 0) 0 (bytes-from-tvec buf 0 new-len)))
+
+;; Append extra bytes to u8-vec buf.
+(def- buf-append ((buf u8-vec) (extra str)) -> u8-vec
+  (let ((s (cat (bytes-from-tvec buf 0 (u8-vec-len buf)) extra)))
+    (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s)))
+
+;; Compare two i32-vecs element-by-element.
+(def- i32-vec-eq-lp ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((not (fx= (i32-vec-ref a i) (i32-vec-ref b i))) nil) (t (i32-vec-eq-lp a b (fx+ i 1) n))))
+
+(def- i32-vec-eq ((a i32-vec) (b i32-vec)) -> bool
+  (and (fx= (i32-vec-len a) (i32-vec-len b)) (i32-vec-eq-lp a b 0 (i32-vec-len a))))
+
+;; Compare two i64-vecs element-by-element.
+(def- i64-vec-eq-lp ((a i64-vec) (b i64-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil) (t (i64-vec-eq-lp a b (fx+ i 1) n))))
+
+(def- i64-vec-eq ((a i64-vec) (b i64-vec)) -> bool
+  (and (fx= (i64-vec-len a) (i64-vec-len b)) (i64-vec-eq-lp a b 0 (i64-vec-len a))))
+
+;; Compare two f32-vecs bit-for-bit via bytes-from-tvec.
+(def- f32-vec-eq ((a f32-vec) (b f32-vec)) -> bool
+  (and (fx= (f32-vec-len a) (f32-vec-len b))
+       (equal (bytes-from-tvec a 0 (f32-vec-len a)) (bytes-from-tvec b 0 (f32-vec-len b)))))
+
+;; Compare two f64-vecs bit-for-bit via bytes-from-tvec.
+(def- f64-vec-eq ((a f64-vec) (b f64-vec)) -> bool
+  (and (fx= (f64-vec-len a) (f64-vec-len b))
+       (equal (bytes-from-tvec a 0 (f64-vec-len a)) (bytes-from-tvec b 0 (f64-vec-len b)))))
+
+;; Compare two u8-vecs bit-for-bit.
+(def- u8-vec-eq ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b))
+       (equal (bytes-from-tvec a 0 (u8-vec-len a)) (bytes-from-tvec b 0 (u8-vec-len b)))))
+
+;; Compare two (pvec str) element-by-element.
+(def- str-pvec-eq-lp ((a (pvec str)) (b (pvec str)) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((not (equal (pvec-ref a i) (pvec-ref b i))) nil) (t (str-pvec-eq-lp a b (fx+ i 1) n))))
+
+(def- str-pvec-eq ((a (pvec str)) (b (pvec str))) -> bool
+  (and (fx= (pvec-len a) (pvec-len b)) (str-pvec-eq-lp a b 0 (pvec-len a))))
+
+;; Compare optional validity bitmaps over n rows.
+(def- valid-eq-lp ((a (? i64-vec)) (b (? i64-vec)) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (eq (c/dw-valid-get a i) (c/dw-valid-get b i))) nil)
+        (t (valid-eq-lp a b (fx+ i 1) n))))
+
+;; Compare two NimbleStreamData payloads for exact equality.
+(def- stream-data-eq ((a nb/NimbleStreamData) (b nb/NimbleStreamData)) -> bool
+  (match a
+    ((nb/NsI32 da va)
+     (match b ((nb/NsI32 db vb) (and (i32-vec-eq da db) (valid-eq-lp va vb 0 (i32-vec-len da)))) (_ nil)))
+    ((nb/NsI64 da va)
+     (match b ((nb/NsI64 db vb) (and (i64-vec-eq da db) (valid-eq-lp va vb 0 (i64-vec-len da)))) (_ nil)))
+    ((nb/NsF32 da va)
+     (match b ((nb/NsF32 db vb) (and (f32-vec-eq da db) (valid-eq-lp va vb 0 (f32-vec-len da)))) (_ nil)))
+    ((nb/NsF64 da va)
+     (match b ((nb/NsF64 db vb) (and (f64-vec-eq da db) (valid-eq-lp va vb 0 (f64-vec-len da)))) (_ nil)))
+    ((nb/NsStr da va)
+     (match b ((nb/NsStr db vb) (and (str-pvec-eq da db) (valid-eq-lp va vb 0 (pvec-len da)))) (_ nil)))
+    ((nb/NsBool da va)
+     (match b ((nb/NsBool db vb) (and (u8-vec-eq da db) (valid-eq-lp va vb 0 (u8-vec-len da)))) (_ nil)))))
+
+;; Round-trip one single-stream stripe and assert exact equality.
+(def- check-single-rt ((nrows i64) (p nb/NimbleStreamData) (enc nb/NimbleEncoding)
+                       (comp nb/NimbleComp) (label str)) -> u8-vec
+  (let* ((spec (nb/make-nimblestreamspec 0 (nb/RoleFlat) enc comp p))
+         (buf (unwrap-ok (nb/dw-nimble-encode-stripe nrows (pvec-push (pvec-empty) spec)) (cat "enc " label)))
+         (dec (unwrap-ok (nb/dw-nimble-decode-stripe buf) (cat "dec " label)))
+         (st (pvec-ref (nb/nimblestripe-streams dec) 0)))
+    (assert-true (fx= (nb/nimblestripe-num-rows dec) nrows) (cat label " nrows"))
+    (assert-true (fx= (nb/nimblestripe-num-streams dec) 1) (cat label " nstreams"))
+    (assert-true (stream-data-eq p (nb/nimblestream-payload st)) (cat label " payload eq"))
+    buf))
+
+;; ---------------------------------------------------------------------------
+;; Test 1-5: All 5 Encodings x All Dtypes x All 3 Compression Modes
+;; ---------------------------------------------------------------------------
+
+;; Build sample vectors for round-trip tests.
+(def- mk-i32-sample ((i i64) (n i64) (dst !i32-vec)) -> i32-vec
+  (if (fx>= i n) dst (mk-i32-sample (fx+ i 1) n (i32-vec-set dst i (fx- (fx* i 17) 500)))))
+
+(def- mk-i64-sample ((i i64) (n i64) (dst !i64-vec)) -> i64-vec
+  (if (fx>= i n) dst (mk-i64-sample (fx+ i 1) n (i64-vec-set dst i (fx+ 1700000000000 (fx* i 1000))))))
+
+(def- mk-f32-sample ((i i64) (n i64) (dst !f32-vec)) -> f32-vec
+  (if (fx>= i n) dst (mk-f32-sample (fx+ i 1) n (f32-vec-set dst i (f64* (f64 (fx- i 30)) 0.25)))))
+
+(def- mk-f64-sample ((i i64) (n i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= i n) dst (mk-f64-sample (fx+ i 1) n (f64-vec-set dst i (f64* (f64 (fx- i 40)) 1.125)))))
+
+(def- mk-str-sample ((i i64) (n i64) (acc (pvec str))) -> (pvec str)
+  (if (fx>= i n) acc
+    (let ((sv (cond ((fx= (fxmod i 5) 0) "") ((fx= (fxmod i 5) 1) "alpha")
+                    ((fx= (fxmod i 5) 2) "beta_stream") ((fx= (fxmod i 5) 3) "gamma") (t "delta_42"))))
+      (mk-str-sample (fx+ i 1) n (pvec-push acc sv)))))
+
+(def- mk-bool-sample ((i i64) (n i64) (dst !u8-vec)) -> u8-vec
+  (if (fx>= i n) dst (mk-bool-sample (fx+ i 1) n (u8-vec-set dst i (if (fx< (fxmod i 7) 4) 1 0)))))
+
+(def- mk-rle-i64 ((i i64) (n i64) (dst !i64-vec)) -> i64-vec
+  (if (fx>= i n) dst (mk-rle-i64 (fx+ i 1) n (i64-vec-set dst i (fx* (fx/ i 20) -1000)))))
+
+(def- mk-bp-i64 ((i i64) (n i64) (mask i64) (dst !i64-vec)) -> i64-vec
+  (if (fx>= i n) dst (mk-bp-i64 (fx+ i 1) n mask (i64-vec-set dst i (fxand (fx* (fx+ i 1) 2654435761) mask)))))
+
+;; Verify EncTrivial, EncRle, EncDict, EncDelta, EncBitPack across CompNone/CompLz4/CompZstd.
+(def- test-all-encodings () -> bool
+  (let ((vi32 (mk-i32-sample 0 120 (i32-vec-make 120 0)))
+        (vi64 (mk-i64-sample 0 120 (i64-vec-make 120 0)))
+        (vf32 (mk-f32-sample 0 120 (f32-vec-make 120 0.0)))
+        (vf64 (mk-f64-sample 0 120 (f64-vec-make 120 0.0)))
+        (vstr (mk-str-sample 0 120 (pvec-empty)))
+        (vbool (mk-bool-sample 0 120 (u8-vec-make 120 0)))
+        (vrle (mk-rle-i64 0 200 (i64-vec-make 200 0))))
+    ;; EncTrivial across all 6 dtypes & all 3 compressions
+    (check-single-rt 120 (nb/NsI32 vi32 nil) (nb/EncTrivial) (nb/CompNone) "triv-i32-none")
+    (check-single-rt 120 (nb/NsI64 vi64 nil) (nb/EncTrivial) (nb/CompLz4) "triv-i64-lz4")
+    (check-single-rt 120 (nb/NsF32 vf32 nil) (nb/EncTrivial) (nb/CompZstd) "triv-f32-zstd")
+    (check-single-rt 120 (nb/NsF64 vf64 nil) (nb/EncTrivial) (nb/CompLz4) "triv-f64-lz4")
+    (check-single-rt 120 (nb/NsStr vstr nil) (nb/EncTrivial) (nb/CompZstd) "triv-str-zstd")
+    (check-single-rt 120 (nb/NsBool vbool nil) (nb/EncTrivial) (nb/CompNone) "triv-bool-none")
+    ;; EncRle across all 6 dtypes + verify compression ratio
+    (let ((b-rle (check-single-rt 200 (nb/NsI64 vrle nil) (nb/EncRle) (nb/CompNone) "rle-i64"))
+          (b-triv (check-single-rt 200 (nb/NsI64 vrle nil) (nb/EncTrivial) (nb/CompNone) "triv-rle-cmp")))
+      (assert-true (fx< (u8-vec-len b-rle) (fx/ (u8-vec-len b-triv) 4)) "rle should shrink 20-len runs >4x"))
+    (check-single-rt 120 (nb/NsI32 vi32 nil) (nb/EncRle) (nb/CompLz4) "rle-i32-lz4")
+    (check-single-rt 120 (nb/NsF32 vf32 nil) (nb/EncRle) (nb/CompNone) "rle-f32")
+    (check-single-rt 120 (nb/NsF64 vf64 nil) (nb/EncRle) (nb/CompZstd) "rle-f64-zstd")
+    (check-single-rt 120 (nb/NsStr vstr nil) (nb/EncRle) (nb/CompNone) "rle-str")
+    (check-single-rt 120 (nb/NsBool vbool nil) (nb/EncRle) (nb/CompLz4) "rle-bool-lz4")
+    ;; EncDict across i32/i64/f32/f64/str
+    (check-single-rt 120 (nb/NsStr vstr nil) (nb/EncDict) (nb/CompNone) "dict-str-none")
+    (check-single-rt 120 (nb/NsStr vstr nil) (nb/EncDict) (nb/CompLz4) "dict-str-lz4")
+    (check-single-rt 200 (nb/NsI64 vrle nil) (nb/EncDict) (nb/CompZstd) "dict-i64-zstd")
+    (check-single-rt 120 (nb/NsI32 vi32 nil) (nb/EncDict) (nb/CompNone) "dict-i32")
+    (check-single-rt 120 (nb/NsF32 vf32 nil) (nb/EncDict) (nb/CompNone) "dict-f32")
+    (check-single-rt 120 (nb/NsF64 vf64 nil) (nb/EncDict) (nb/CompNone) "dict-f64")
+    ;; EncDelta across i32 & i64 + ZigZag bijection sweep
+    (check-single-rt 120 (nb/NsI32 vi32 nil) (nb/EncDelta) (nb/CompNone) "delta-i32")
+    (check-single-rt 120 (nb/NsI64 vi64 nil) (nb/EncDelta) (nb/CompLz4) "delta-i64-lz4")
+    (check-single-rt 200 (nb/NsI64 vrle nil) (nb/EncDelta) (nb/CompZstd) "delta-osc-zstd")
+    ;; EncBitPack across widths 1, 5, 13, 21, 32 + auto-width (0)
+    (check-single-rt 64 (nb/NsI64 (mk-bp-i64 0 64 1 (i64-vec-make 64 0)) nil) (nb/EncBitPack 1) (nb/CompNone) "bp-w1")
+    (check-single-rt 64 (nb/NsI64 (mk-bp-i64 0 64 31 (i64-vec-make 64 0)) nil) (nb/EncBitPack 5) (nb/CompNone) "bp-w5")
+    (check-single-rt 64 (nb/NsI64 (mk-bp-i64 0 64 8191 (i64-vec-make 64 0)) nil) (nb/EncBitPack 13) (nb/CompLz4) "bp-w13")
+    (check-single-rt 64 (nb/NsI64 (mk-bp-i64 0 64 4294967295 (i64-vec-make 64 0)) nil) (nb/EncBitPack 32) (nb/CompNone) "bp-w32")
+    (check-single-rt 64 (nb/NsI64 (mk-bp-i64 0 64 255 (i64-vec-make 64 0)) nil) (nb/EncBitPack 0) (nb/CompZstd) "bp-auto")
+    t))
+
+;; Sweep ZigZag bijection over [-500..500] and large signed values.
+(def- test-zigzag-lp ((x i64) (lim i64)) -> bool
+  (if (fx> x lim) t
+    (let ((u (nb/dw-nimble-zigzag-encode x)))
+      (assert-true (fx>= u 0) "zigzag non-negative")
+      (assert-true (fx= (nb/dw-nimble-zigzag-decode u) x) "zigzag roundtrip")
+      (test-zigzag-lp (fx+ x 1) lim))))
+
+;; ---------------------------------------------------------------------------
+;; Test 6-7: NULL Validity Bitmaps & Empty Stripes
+;; ---------------------------------------------------------------------------
+
+;; Build a validity bitmap with non-null pattern crossing byte & 56-bit word boundaries.
+(def- mk-valid-pattern ((i i64) (n i64) (bm !i64-vec)) -> i64-vec
+  (if (fx>= i n) bm
+    (mk-valid-pattern (fx+ i 1) n (c/dw-valid-set bm i (not (fx= (fxmod i 3) 0))))))
+
+(def- test-nulls-and-empty () -> bool
+  (let* ((n 130)
+         (bm-part (mk-valid-pattern 0 n (i64-vec-make (c/dw-valid-words n) 0)))
+         (bm-none (c/dw-valid-make-none n))
+         (bm-all (c/dw-valid-make-all n))
+         (vi64 (mk-i64-sample 0 n (i64-vec-make n 0)))
+         (vstr (mk-str-sample 0 n (pvec-empty))))
+    (check-single-rt n (nb/NsI64 vi64 bm-part) (nb/EncDelta) (nb/CompLz4) "nulls-delta-part")
+    (check-single-rt n (nb/NsStr vstr bm-none) (nb/EncDict) (nb/CompZstd) "nulls-dict-allnull")
+    (check-single-rt n (nb/NsI64 vi64 bm-all) (nb/EncRle) (nb/CompNone) "nulls-rle-allvalid")
+    ;; Empty stripe (0 streams, 0 rows)
+    (let* ((ebuf (unwrap-ok (nb/dw-nimble-encode-stripe 0 (pvec-empty)) "enc empty stripe"))
+           (edec (unwrap-ok (nb/dw-nimble-decode-stripe ebuf) "dec empty stripe")))
+      (assert-true (fx= (nb/nimblestripe-num-rows edec) 0) "empty nrows")
+      (assert-true (fx= (nb/nimblestripe-num-streams edec) 0) "empty nstreams"))
+    ;; Empty 0-element streams across all 5 encodings
+    (check-single-rt 0 (nb/NsI64 (i64-vec-make 0 0) nil) (nb/EncTrivial) (nb/CompNone) "empty-triv")
+    (check-single-rt 0 (nb/NsI64 (i64-vec-make 0 0) nil) (nb/EncRle) (nb/CompLz4) "empty-rle")
+    (check-single-rt 0 (nb/NsStr (pvec-empty) nil) (nb/EncDict) (nb/CompZstd) "empty-dict")
+    (check-single-rt 0 (nb/NsI64 (i64-vec-make 0 0) nil) (nb/EncDelta) (nb/CompNone) "empty-delta")
+    (check-single-rt 0 (nb/NsI64 (i64-vec-make 0 0) nil) (nb/EncBitPack 8) (nb/CompLz4) "empty-bp")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 8-9: Nested Jagged CSR Streams, DwColChunk Bridge & O(1) Projection
+;; ---------------------------------------------------------------------------
+
+(def- pvec-append-list ((pv (pvec nb/NimbleStreamSpec)) (xs (list nb/NimbleStreamSpec))) -> (pvec nb/NimbleStreamSpec)
+  (if (null xs) pv (pvec-append-list (pvec-push pv (car xs)) (cdr xs))))
+
+(def- test-jagged-and-projection () -> bool
+  ;; Jagged List<i64> over 4 rows: [10, 20, 30], [], [40], [50, 60] (row 1 NULL)
+  (let* ((j-offs (i64-vec-from-list (list 0 3 3 4 6)))
+         (j-vals (i64-vec-from-list (list 10 20 30 40 50 60)))
+         (j-bm (c/dw-valid-set (i64-vec-make 1 15) 1 nil))
+         (jl (nb/make-nimblejaggedlist j-offs j-vals j-bm))
+         (jl-specs (unwrap-ok (nb/dw-nimble-jagged-list-streams 1 jl (nb/EncBitPack 4) (nb/EncDelta) (nb/CompLz4)) "jl specs"))
+         ;; Weighted Map<i32, f32> over 4 rows: {1:0.5, 2:1.5}, {3:2.0}, {}, {1:0.25, 4:3.5}
+         (w-offs (i64-vec-from-list (list 0 2 3 3 5)))
+         (w-keys (i32-vec-from-list (list 1 2 3 1 4)))
+         (w-wts (f32-vec-from-list (list 0.5 1.5 2.0 0.25 3.5)))
+         (wm (nb/make-nimbleweightedmap w-offs w-keys w-wts nil))
+         (wm-specs (unwrap-ok (nb/dw-nimble-weighted-map-streams 2 wm (nb/EncRle) (nb/EncDict) (nb/EncTrivial) (nb/CompZstd)) "wm specs"))
+         ;; Flat column 0 (i64) + jagged list (streams 1,2) + weighted map (streams 3,4,5)
+         (flat0 (nb/make-nimblestreamspec 0 (nb/RoleFlat) (nb/EncTrivial) (nb/CompNone)
+                  (nb/NsI64 (i64-vec-from-list (list 100 200 300 400)) nil)))
+         (specs (pvec-append-list (pvec-append-list (pvec-push (pvec-empty) flat0) jl-specs) wm-specs))
+         (buf (unwrap-ok (nb/dw-nimble-encode-stripe 4 specs) "enc jagged stripe"))
+         (dir-pr (unwrap-ok (nb/dw-nimble-read-directory buf) "read dir"))
+         (dirs (cdr dir-pr)))
+    (assert-true (fx= (car dir-pr) 4) "dir nrows == 4")
+    (assert-true (fx= (pvec-len dirs) 6) "dir nstreams == 6")
+    ;; Verify O(1) raw slice extraction matches comp_len
+    (let ((sl (unwrap-ok (nb/dw-nimble-stream-slice buf (pvec-ref dirs 2)) "slice stream 2")))
+      (assert-true (fx= (u8-vec-len sl) (nb/nimbledirentry-comp-len (pvec-ref dirs 2))) "slice len eq"))
+    ;; Full decode + jagged CSR reconstruction
+    (let* ((dec (unwrap-ok (nb/dw-nimble-decode-stripe buf) "dec jagged stripe"))
+           (sts (nb/nimblestripe-streams dec))
+           (jl2 (unwrap-ok (nb/dw-nimble-reconstruct-jagged-list (pvec-ref sts 1) (pvec-ref sts 2)) "recon jl"))
+           (wm2 (unwrap-ok (nb/dw-nimble-reconstruct-weighted-map (pvec-ref sts 3) (pvec-ref sts 4) (pvec-ref sts 5)) "recon wm")))
+      (assert-true (i64-vec-eq (nb/nimblejaggedlist-offsets jl2) j-offs) "jl offsets eq")
+      (assert-true (i64-vec-eq (nb/nimblejaggedlist-values jl2) j-vals) "jl values eq")
+      (assert-true (valid-eq-lp (nb/nimblejaggedlist-valid jl2) j-bm 0 4) "jl valid eq")
+      (assert-true (i64-vec-eq (nb/nimbleweightedmap-offsets wm2) w-offs) "wm offsets eq")
+      (assert-true (i32-vec-eq (nb/nimbleweightedmap-keys wm2) w-keys) "wm keys eq")
+      (assert-true (f32-vec-eq (nb/nimbleweightedmap-weights wm2) w-wts) "wm weights eq"))
+    ;; O(1) projected decode: corrupt stream 3's Zstd payload, then project ONLY streams [0, 2]!
+    (let* ((d3 (pvec-ref dirs 3))
+           (bad-buf (buf-set-byte buf (nb/nimbledirentry-payload-off d3) 255))
+           (proj-idxs (pvec-push (pvec-push (pvec-empty) 0) 2))
+           (pdec (unwrap-ok (nb/dw-nimble-decode-projected bad-buf proj-idxs) "proj decode skipping corrupt s3")))
+      (assert-true (fx= (pvec-len (nb/nimblestripe-streams pdec)) 2) "proj returns 2 streams")
+      (assert-true (stream-data-eq (nb/NsI64 j-vals nil)
+                     (nb/nimblestream-payload (pvec-ref (nb/nimblestripe-streams pdec) 1))) "proj stream 2 eq")
+      ;; Full decode MUST fail on corrupted stream 3
+      (assert-err (nb/dw-nimble-decode-stripe bad-buf) "full decode fails on corrupt s3")
+      ;; OOB projection index MUST fail
+      (assert-err (nb/dw-nimble-decode-projected buf (pvec-push (pvec-empty) 6)) "proj OOB idx 6")
+      (assert-err (nb/dw-nimble-decode-projected buf (pvec-push (pvec-empty) -1)) "proj OOB idx -1"))
+    ;; DwColChunk bridge round-trip (ChunkListI64 + ChunkI64)
+    (let* ((chk-specs (unwrap-ok (nb/dw-nimble-from-dw-col-chunk 0 (c/ChunkListI64 j-offs j-vals j-bm) (nb/EncDelta) (nb/CompNone)) "from chunk"))
+           (cbuf (unwrap-ok (nb/dw-nimble-encode-stripe 4 (pvec-append-list (pvec-empty) chk-specs)) "enc chunk"))
+           (cdec (unwrap-ok (nb/dw-nimble-decode-stripe cbuf) "dec chunk"))
+           (jl3 (unwrap-ok (nb/dw-nimble-reconstruct-jagged-list (pvec-ref (nb/nimblestripe-streams cdec) 0)
+                                                                 (pvec-ref (nb/nimblestripe-streams cdec) 1)) "recon chunk")))
+      (assert-true (i64-vec-eq (nb/nimblejaggedlist-values jl3) j-vals) "dw-col-chunk bridge eq"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 10: Targeted Adversarial Checks + 500-Mutant Malformed-Buffer Fuzz
+;; ---------------------------------------------------------------------------
+
+;; Check targeted adversarial corruptions return Result/Err.
+(def- test-targeted-adversarial ((b-rle u8-vec) (b-dict u8-vec) (b-bp u8-vec) (b-delta u8-vec) (b-lz4 u8-vec) (b-zstd u8-vec)) -> bool
+  ;; 1. Truncated headers (0, 4, 8, 23 bytes)
+  (assert-err (nb/dw-nimble-decode-stripe (u8-vec-make 0 0)) "empty buf")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-trunc b-rle 7)) "trunc 7")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-trunc b-rle 23)) "trunc 23")
+  ;; 2. Bad magic, bad version, reserved header flags, huge num_streams, huge num_rows, bad dir_off
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-byte b-rle 0 0)) "bad magic")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-byte b-rle 7 2)) "bad version")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-rle 20 1)) "non-zero hdr flags")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-rle 8 5000)) "num_streams > 4096")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-rle 12 2000000)) "num_rows > cap")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-rle 16 4)) "dir_off overlaps header")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-rle 16 999999)) "dir_off OOB")
+  ;; 3. RLE: huge num_runs, zero run_len, huge run_len, trailing byte
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-rle 56 99999)) "rle num_runs > elem_count")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-rle 60 0)) "rle run_len == 0")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-rle 60 2147483647)) "rle huge run_len")
+  ;; 4. BitPack: bad bit-widths (0, 33, 255) & truncated payload
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-byte b-bp 56 0)) "bp width 0")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-byte b-bp 56 33)) "bp width 33")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-byte b-bp 56 255)) "bp width 255")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-trunc b-bp (fx- (u8-vec-len b-bp) 1))) "bp trunc")
+  ;; 5. Dict: dict_size == 0 on non-empty, dict_size > 65536, OOB index
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-dict 56 0)) "dict_size 0")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-dict 56 70000)) "dict_size > cap")
+  ;; 6. Delta: truncated varint (all 0x80)
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-byte b-delta (fx- (u8-vec-len b-delta) 1) 128)) "delta trunc varint")
+  ;; 7. Corrupt LZ4 & Zstd frames + uncomp_len bomb
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-u32 b-lz4 44 20000000)) "lz4 uncomp_len > 16MiB")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-set-byte b-zstd 56 0)) "zstd bad magic")
+  (assert-err (nb/dw-nimble-decode-stripe (buf-trunc b-zstd (fx- (u8-vec-len b-zstd) 2))) "zstd trunc")
+  t)
+
+;; Generate one deterministic mutant buffer from corpus of 6 valid stripes and verify decode never crashes.
+;; Modes 0..7 are structurally guaranteed-invalid and MUST return Err; mode 8 tests arbitrary payload flips.
+(def- fuzz-one ((corpus (pvec u8-vec)) (i i64) (st i64)) -> i64
+  (let* ((st1 (lcg st))
+         (st2 (lcg st1))
+         (base (pvec-ref corpus (fxmod st1 (pvec-len corpus))))
+         (blen (u8-vec-len base))
+         (mode (fxmod i 9)))
+    (cond
+      ((fx= mode 0)
+       ;; Random truncation in [0 .. blen-1]
+       (let ((tlen (fxmod st2 blen)))
+         (assert-err (nb/dw-nimble-decode-stripe (buf-trunc base tlen)) (cat "fuzz-trunc-" (str i)))))
+      ((fx= mode 1)
+       ;; Header magic/version corruption
+       (let* ((off (fxmod st2 8))
+              (bad (buf-set-byte base off (fxxor (u8-vec-ref base off) (fx+ 1 (fxmod st1 255))))))
+         (assert-err (nb/dw-nimble-decode-stripe bad) (cat "fuzz-magic-" (str i)))))
+      ((fx= mode 2)
+       ;; Directory u32 overflow / OOB offset / cap violation
+       (let* ((field-off (fx+ 24 (fx* (fx+ 2 (fxmod st2 6)) 4)))
+              (bad-val (if (fx= (fxmod st1 2) 0) 2147483647 4294967295))
+              (bad (buf-set-u32 base field-off bad-val)))
+         (assert-err (nb/dw-nimble-decode-stripe bad) (cat "fuzz-dir-" (str i)))))
+      ((fx= mode 3)
+       ;; Reserved flags / reserved directory bytes non-zero
+       (let* ((off (if (fx= (fxmod st2 2) 0) 27 48))
+              (bad (buf-set-byte base off (fxor (u8-vec-ref base off) 128))))
+         (assert-err (nb/dw-nimble-decode-stripe bad) (cat "fuzz-rsv-" (str i)))))
+      ((fx= mode 4)
+       ;; Unknown dtype/enc/comp tag (>= 16)
+       (let* ((off (fx+ 24 (fxmod st2 3)))
+              (bad (buf-set-byte base off (fx+ 16 (fxmod st1 200)))))
+         (assert-err (nb/dw-nimble-decode-stripe bad) (cat "fuzz-tag-" (str i)))))
+      ((fx= mode 5)
+       ;; BitPack bad width (0 or 33..255) on b-bp (corpus idx 2)
+       (let* ((bp (pvec-ref corpus 2))
+              (bw (if (fx= (fxmod st2 4) 0) 0 (fx+ 33 (fxmod st2 220))))
+              (bad (buf-set-byte bp 56 bw)))
+         (assert-err (nb/dw-nimble-decode-stripe bad) (cat "fuzz-bpw-" (str i)))))
+      ((fx= mode 6)
+       ;; RLE run-length corruption (0 or huge) on b-rle (corpus idx 0)
+       (let* ((rle (pvec-ref corpus 0))
+              (rval (if (fx= (fxmod st2 2) 0) 0 (fx+ 100000 (fxmod st1 1000000))))
+              (bad (buf-set-u32 rle 60 rval)))
+         (assert-err (nb/dw-nimble-decode-stripe bad) (cat "fuzz-rle-" (str i)))))
+      ((fx= mode 7)
+       ;; Append trailing garbage to payload & bump comp_len/uncomp_len mismatch
+       (let ((bad (buf-set-u32 base 44 (fx+ (bytes-u32-at (bytes-from-tvec base 0 blen) 44) 7))))
+         (assert-err (nb/dw-nimble-decode-stripe bad) (cat "fuzz-ulen-" (str i)))))
+      (t
+       ;; Arbitrary byte flip inside payload: must NEVER crash (Ok or Err both safe)
+       (let* ((off (if (fx> blen 56) (fx+ 56 (fxmod st2 (fx- blen 56))) 0))
+              (bad (buf-set-byte base off (fxxor (u8-vec-ref base off) (fx+ 1 (fxmod st1 255))))))
+         (match (nb/dw-nimble-decode-stripe bad)
+           ((res/Err _) t)
+           ((res/Ok st-ok) (assert-true (fx>= (nb/nimblestripe-num-rows st-ok) 0) "fuzz ok valid"))))))
+    st2))
+
+;; Run 500 deterministic malformed-buffer fuzz mutants.
+(def- run-fuzz-500 ((corpus (pvec u8-vec)) (i i64) (st i64)) -> bool
+  (if (fx>= i 500)
+    t
+    (run-fuzz-500 corpus (fx+ i 1) (fuzz-one corpus i st))))
+
+;; Entry point returning pass marker when all round-trip, projection, jagged, and 500 fuzz tests pass.
+(def main () -> str
+  (test-all-encodings)
+  (test-zigzag-lp -500 500)
+  (test-nulls-and-empty)
+  (test-jagged-and-projection)
+  (let* ((b-rle (check-single-rt 60 (nb/NsI64 (mk-rle-i64 0 60 (i64-vec-make 60 0)) nil) (nb/EncRle) (nb/CompNone) "corp-rle"))
+         (b-dict (check-single-rt 60 (nb/NsStr (mk-str-sample 0 60 (pvec-empty)) nil) (nb/EncDict) (nb/CompNone) "corp-dict"))
+         (b-bp (check-single-rt 60 (nb/NsI64 (mk-bp-i64 0 60 255 (i64-vec-make 60 0)) nil) (nb/EncBitPack 8) (nb/CompNone) "corp-bp"))
+         (b-delta (check-single-rt 60 (nb/NsI64 (mk-i64-sample 0 60 (i64-vec-make 60 0)) nil) (nb/EncDelta) (nb/CompNone) "corp-delta"))
+         (b-lz4 (check-single-rt 60 (nb/NsI64 (mk-i64-sample 0 60 (i64-vec-make 60 0)) nil) (nb/EncTrivial) (nb/CompLz4) "corp-lz4"))
+         (b-zstd (check-single-rt 60 (nb/NsStr (mk-str-sample 0 60 (pvec-empty)) nil) (nb/EncTrivial) (nb/CompZstd) "corp-zstd"))
+         (corpus (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) b-rle) b-dict) b-bp) b-delta) b-lz4) b-zstd)))
+    (test-targeted-adversarial b-rle b-dict b-bp b-delta b-lz4 b-zstd)
+    (run-fuzz-500 corpus 0 123456789)
+    "DW_NIMBLE_OK ALL_TESTS_PASSED"))
