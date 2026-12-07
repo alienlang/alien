@@ -409,6 +409,7 @@
   (def db-err->repo-err ((e dbt/DbErr)) -> core/RepoErr
     (match e
       ((dbt/DbErrNotFound m) (core/RepoErrNotFound m)) ((dbt/DbErrConflict m) (core/RepoErrConflict m))
+      ((dbt/DbErrPrecondFailed m) (core/RepoErrPrecondFailed m))
       ((dbt/DbErrConstraint m) (core/RepoErrValidation m)) ((dbt/DbErrRange m) (core/RepoErrValidation m))
       ((dbt/DbErrUncertainWrite m) (core/RepoErrFenced m)) (_ (core/RepoErrInternal (dbt/db-err-msg e)))))
 
