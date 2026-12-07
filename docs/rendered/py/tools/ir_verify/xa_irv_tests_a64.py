@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 36 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 39 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -45,6 +45,40 @@ def xav_a64_dump2(fname: str, insts: list[Any]) -> list[Any]:
 # local
 def xav_a64_jtbl_dump(fname: str, insts: list[Any], jtbls: list[Any]) -> list[Any]:
     return [sym("xa-air-a64-mir-dump"), "a64-test", None, None, [[fname, 0, 32, True, insts, jtbls]]]
+
+# Drive the shared ACR policy through the AArch64 verifier's direct call path.
+# local
+def xav_a64_acr_call(tgt: str) -> list[Any]:
+    return xav_a64_dump("xfn_a64_acr_policy", append(
+        [[sym("lbl"), "xfn_a64_acr_policy"], [sym("stp-pre"), 29, 30, 31, -2], [sym("mov-rr"), 29, 31]],
+        cons([sym("bl"), tgt], [[sym("mov-rr"), 31, 29], [sym("ldp-post"), 29, 30, 31, 2], [sym("ret")]])
+    ))
+
+# Check AArch64 label admission only. The shared policy test asserts the arity table separately.
+# local
+def xav_a64_acr_pos(specs: list[tuple[str, int]], acc: list[Any]) -> list[Any]:
+    if (specs is None):
+        return acc
+    else:
+        tgt = head(head(specs))
+        return xav_a64_acr_pos(tail(specs), cons([("a64-acr-public-" + tgt), None, xav_a64_acr_call(tgt)], acc))
+
+# Check that AArch64 cannot call the same internal labels rejected on x86-64.
+# local
+def xav_a64_acr_neg(targets: list[str], acc: list[Any]) -> list[Any]:
+    if (targets is None):
+        return acc
+    else:
+        tgt = head(targets)
+        return xav_a64_acr_neg(tail(targets), cons(
+            [
+                ("a64-acr-internal-" + tgt),
+                None,
+                xav_a64_acr_call(tgt),
+                ("non-user-callable runtime routine: " + tgt)
+            ],
+            acc
+        ))
 
 # Positive AArch64 MIR fixtures `(name strict-also-p dump)`.
 # local
@@ -4370,7 +4404,7 @@ def xav_a64_run_ct_simd_loop(cases: list[Any], rt_a: list[Any], cnt: int) -> tup
 # !caps: (!fs !exec !try)
 def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[Any]:
     rt_b = xav_make_rt_tables_opts(True)
-    negs = append(
+    negs = xav_a64_acr_neg(xav_pol_acr_internal(), append(
         xav_a64_neg_priv_cases(),
         append(
             xav_a64_neg_frame_cases(),
@@ -4409,11 +4443,11 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                 )
             )
         )
-    )
-    poss = append(
+    ))
+    poss = xav_a64_acr_pos(xav_pol_acr_public(), append(
         xav_a64_pos_cases(),
         append(xav_a64_b4_pos_cases(), append(xav_a64_w6_pos_cases(), xav_a64_w7_fuel_pos_cases()))
-    )
+    ))
     okp, np, errp = xav_a64_run_pos_loop(poss, rt_a, rt_b, 0)
     if (okp is None):
         return [None, 0, np, None, errp]

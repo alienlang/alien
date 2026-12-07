@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 103 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 102 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_rt_variadic_p/1, xav_amir_check_mask_regs/10, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfi/4, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/8, xav_amir_cfi_call/2, xav_amir_cfi_step/6, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/6, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/5, xav_amir_fuel_tick_err/3]).
 
@@ -406,72 +406,11 @@ xav_amir_rt_core_allow_p(Lbl) ->
             end
     end.
 
-%% Public ACR runtime entrypoints emitted by `src/xa_acr_pass.aln` for `--acr` user MIR: the exact audited
-%% node/recv/tcp names (excluding the internal raw-pointer TCP, node frame, mailbox, scheduler, slab, uring,
-%% reactor, ctx, tc and desc helpers such as rt_acr_tcp_read_core or rt_acr_recv_mbox_impl).
+%% Only names in the public ACR arity table are callable. Family prefixes are dispatch keys, not grants.
 % local
 % -spec xav_amir_rt_acr_allow_p(string()) -> boolean().
 xav_amir_rt_acr_allow_p(Lbl) ->
-    case (al_len(Lbl) < 10) of
-        true -> nil;
-        false ->
-            case al_at(Lbl, 7) of
-                100 -> (Lbl =:= "rt_acr_demonitor");
-                101 -> ((Lbl =:= "rt_acr_exit_signal") orelse (Lbl =:= "rt_acr_epoll_wait_fd"));
-                102 -> ((Lbl =:= "rt_acr_future") orelse (Lbl =:= "rt_acr_force"));
-                105 -> string_eq_at(Lbl, 0, "rt_acr_io_");
-                108 -> (Lbl =:= "rt_acr_link");
-                109 -> ((Lbl =:= "rt_acr_monitor") orelse (Lbl =:= "rt_acr_monotonic_ns"));
-                110 -> ((Lbl =:= "rt_acr_node_connect") orelse (Lbl =:= "rt_acr_node_listen"));
-                112 -> ((Lbl =:= "rt_acr_poll") orelse
-                    (Lbl =:= "rt_acr_pid_alive") orelse
-                    (Lbl =:= "rt_acr_pmap") orelse
-                    (Lbl =:= "rt_acr_pmap_vec") orelse
-                    (Lbl =:= "rt_acr_pfold") orelse
-                    (Lbl =:= "rt_acr_par_run"));
-                114 -> ((Lbl =:= "rt_acr_recv") orelse
-                    (Lbl =:= "rt_acr_recv_timeout") orelse
-                    (Lbl =:= "rt_acr_recv_mbox_raw") orelse
-                    (Lbl =:= "rt_acr_recv_f64_vec") orelse
-                    (Lbl =:= "rt_acr_recv_i64_vec"));
-                115 -> ((Lbl =:= "rt_acr_spawn") orelse
-                    (Lbl =:= "rt_acr_send") orelse
-                    (Lbl =:= "rt_acr_send_move") orelse
-                    (Lbl =:= "rt_acr_self"));
-                116 -> case (Lbl =:= "rt_acr_trap_exit") of
-                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                    _ ->
-                        xav_amir_rt_acr_tcp_allow_p(Lbl)
-                end;
-                117 -> case string_eq_at(Lbl, 0, "rt_acr_udp_") of
-                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                    _ ->
-                        case string_eq_at(Lbl, 0, "rt_acr_unix_") of
-                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                            _ ->
-                                (Lbl =:= "rt_acr_unlink")
-                        end
-                end;
-                _ -> nil
-            end
-    end.
-
-%% Exact public ACR TCP entrypoints (IPv4 and IPv6) emitted by `src/xa_acr_pass.aln`.
-% local
-% -spec xav_amir_rt_acr_tcp_allow_p(string()) -> boolean().
-xav_amir_rt_acr_tcp_allow_p(Lbl) ->
-    ((Lbl =:= "rt_acr_tcp_accept") orelse
-        (Lbl =:= "rt_acr_tcp_close") orelse
-        (Lbl =:= "rt_acr_tcp_connect") orelse
-        (Lbl =:= "rt_acr_tcp_listen") orelse
-        (Lbl =:= "rt_acr_tcp_listen_reuseport") orelse
-        (Lbl =:= "rt_acr_tcp_owner_cas") orelse
-        (Lbl =:= "rt_acr_tcp_read") orelse
-        (Lbl =:= "rt_acr_tcp_sendfile") orelse
-        (Lbl =:= "rt_acr_tcp_write") orelse
-        (Lbl =:= "rt_acr_tcp6_connect") orelse
-        (Lbl =:= "rt_acr_tcp6_listen") orelse
-        (Lbl =:= "rt_acr_tcp6_listen_reuseport")).
+    (xav_amir_rt_arity_acr(Lbl) >= 0).
 
 %% Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/xa_comp_mac.aln,
 %% src/xa_air_lower*.aln, src/xa_be_x64*.aln), dispatched in O(1) on byte 7, so a new internal FFI helper (`*_raw`,
@@ -1643,7 +1582,8 @@ xav_amir_rt_arity_ffi(Nm) ->
             end
     end.
 
-%% Exact SysV GPR arity (`0..5`, or `-1` if unknown) for Tier A `rt_acr_*` helpers.
+%% Public ACR entrypoints emitted by the ACR pass and their exact SysV GPR arities (`0..6`).
+%% Return -1 for everything else, including raw reactor, dirty worker, and UDP buffer helpers.
 % local
 % -spec xav_amir_rt_arity_acr(string()) -> integer().
 xav_amir_rt_arity_acr(Nm) ->
@@ -1661,13 +1601,16 @@ xav_amir_rt_arity_acr(Nm) ->
                     (Nm =:= "rt_acr_io_sys_readdir") orelse
                     (Nm =:= "rt_acr_io_sys_readlink") orelse
                     (Nm =:= "rt_acr_io_sys_stat") orelse
-                    (Nm =:= "rt_acr_io_sys_unlink")) of
+                    (Nm =:= "rt_acr_io_sys_unlink") orelse
+                    (Nm =:= "rt_acr_io_fd_fdatasync") orelse
+                    (Nm =:= "rt_acr_io_fd_fsync_dir")) of
                     true -> 1;
                     false -> case ((Nm =:= "rt_acr_io_append_file") orelse
                         (Nm =:= "rt_acr_io_proc_write") orelse
                         (Nm =:= "rt_acr_io_sys_exec") orelse
                         (Nm =:= "rt_acr_io_sys_rename") orelse
-                        (Nm =:= "rt_acr_io_write_file")) of
+                        (Nm =:= "rt_acr_io_write_file") orelse
+                        (Nm =:= "rt_acr_io_fd_flock")) of
                         true -> 2;
                         false -> case ((Nm =:= "rt_acr_io_bytes_write_file") orelse (Nm =:= "rt_acr_io_shm_ring_call")) of
                             true -> 3;
@@ -1705,7 +1648,7 @@ xav_amir_rt_arity_acr(Nm) ->
                             true -> 2;
                             false -> case ((Nm =:= "rt_acr_udp_recv_from") orelse (Nm =:= "rt_acr_udp_recv_gro")) of
                                 true -> 3;
-                                false -> case ((Nm =:= "rt_acr_udp_recv_batch") orelse (Nm =:= "rt_acr_udp_gro_split")) of
+                                false -> case (Nm =:= "rt_acr_udp_recv_batch") of
                                     true -> 4;
                                     false -> case ((Nm =:= "rt_acr_udp_send_batch") orelse (Nm =:= "rt_acr_udp_send_to")) of
                                         true -> 5;
@@ -1733,11 +1676,15 @@ xav_amir_rt_arity_acr(Nm) ->
                                 end
                             end
                         end;
-                        false -> case ((Nm =:= "rt_acr_poll") orelse (Nm =:= "rt_acr_recv") orelse (Nm =:= "rt_acr_self")) of
+                        false -> case ((Nm =:= "rt_acr_poll") orelse
+                            (Nm =:= "rt_acr_recv") orelse
+                            (Nm =:= "rt_acr_self") orelse
+                            (Nm =:= "rt_acr_sys_time_ns")) of
                             true -> 0;
                             false -> case ((Nm =:= "rt_acr_demonitor") orelse
                                 (Nm =:= "rt_acr_force") orelse
                                 (Nm =:= "rt_acr_future") orelse
+                                (Nm =:= "rt_acr_recv_deadline") orelse
                                 (Nm =:= "rt_acr_link") orelse
                                 (Nm =:= "rt_acr_monitor") orelse
                                 (Nm =:= "rt_acr_monotonic_ns") orelse
@@ -1758,7 +1705,7 @@ xav_amir_rt_arity_acr(Nm) ->
                                     (Nm =:= "rt_acr_send_move") orelse
                                     (Nm =:= "rt_acr_spawn")) of
                                     true -> 2;
-                                    false -> case ((Nm =:= "rt_acr_epoll_wait_fd") orelse (Nm =:= "rt_acr_node_connect")) of
+                                    false -> case (Nm =:= "rt_acr_node_connect") of
                                         true -> 3;
                                         false -> case (Nm =:= "rt_acr_pfold") of
                                             true -> 4;
