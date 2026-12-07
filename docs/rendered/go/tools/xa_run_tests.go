@@ -3021,6 +3021,8 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/quantum/run.aln",
 		"bench/netflow/alien_arm.aln",
 		"bench/netflow/run.aln",
+		"bench/textidx/alien_arm.aln",
+		"bench/textidx/run.aln",
 	}
 }
 
@@ -3382,6 +3384,8 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_nurbs_review_test.aln",
 		"tests/exp_netflow_test.aln",
 		"tests/exp_netflow_edge_test.aln",
+		"tests/exp_textidx_test.aln",
+		"tests/exp_textidx_edge_test.aln",
 	}
 }
 
@@ -4726,6 +4730,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			"exp-netflow-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"netflow"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-textidx-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"textidx"}),
 			envS,
 			wd,
 			nil,
