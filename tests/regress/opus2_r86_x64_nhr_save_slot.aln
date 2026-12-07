@@ -1,0 +1,36 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression for the x86-64 no-heap-regs (NHR) header save slot: csel5 is an allocation-free 11-parameter leaf whose
+;; uncounted frame declares an r12 save slot in its `push-i 0x5A5A5Axy` header. The forward peephole folds the
+;; epilogue reload of the never-written r12, after which dead-slot-store elimination used to drop the prologue save as
+;; well, so the slot kept stale stack bytes. A caught i64 guard trap inside csel5 then made rt_restore_heap_regs load
+;; that garbage into the nursery pointer, and the first allocation after xa-try crashed (SIGSEGV at -O1, -O2 and GC64K).
+
+;; Branch-free select of one word: a when m = 0, b when m = -1.
+(def- sel ((m i64) (a i64) (b i64)) -> i64
+  (fxxor a (fxand m (fxxor a b))))
+
+;; Five-word select with eleven parameters (five passed through the thread-context overflow area) and five results.
+(def- csel5 ((m i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+             (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+  (values (sel m a0 b0) (sel m a1 b1) (sel m a2 b2) (sel m a3 b3) (sel m a4 b4)))
+
+;; First caller: k + 1 overflows the 61-bit i64 range for the largest fixnum, so csel5's i64 guard on a1 traps.
+(def- f1 ((m i64) (k i64)) -> i64
+  (bind (x0 x1 x2 x3 x4) (csel5 m k (+ k 1) (+ k 2) (+ k 3) (+ k 4) 6 7 8 9 10)
+    (+ x0 x1 x2 x3 x4)))
+
+;; Second caller, so csel5 stays an out-of-line call with guarded parameters.
+(def- f2 ((m i64) (k i64)) -> i64
+  (bind (x0 x1 x2 x3 x4) (csel5 m 1 2 3 4 5 k (* k 2) (* k 3) (* k 4) (* k 5))
+    (- x0 (+ x1 x2 x3 x4))))
+
+;; Build a list of n fresh strings so the nursery bump pointer is used (and GC runs under a 64 KiB heap).
+(def- churn ((n i64) (acc list)) -> list
+  (if (fx= n 0) acc (churn (fx- n 1) (cons (cat "s" (str n)) acc))))
+
+;; m comes from the argument count so nothing folds; the f2 pair sums the m and ~m selections, so the result does not
+;; depend on it: (1 - 14) + (4 - 56) = -65.
+(def main () (!io !try)
+  (let* ((m (- 0 (fxand (len (sys-argv)) 1)))
+         (r (xa-try (lambda () (f1 m 1152921504606846975)))))
+    (list (vec-ref r 0) (len (churn 200000 nil)) (+ (f2 m 4) (f2 (fx- -1 m) 4)))))
