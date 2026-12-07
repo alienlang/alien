@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 25 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 26 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7193,6 +7193,248 @@ function xavAirNegGroup46() {
           ],
           ["xfn_lam_8712", 0n, 80n, true, [[0n, "xfn_lam_8712"], [7n, "xfn_lam_8713"]]],
           ["xfn_lam_8713", 0n, 80n, true, [[0n, "xfn_lam_8713"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    )
+  ];
+}
+
+/**
+ * Negative MIR tests 986..997 (R85 / R85b / R85c / R85d): cross-unit exported entries (`xfn:*`), XAO top-level entries
+ * (`xfn_xa_top_*`), and bare whole-program top-level functions (`xfn_*` outside `xfn_lam_*`) may never read r10 on
+ * entry even when grounded locally; mid-function `xfn_*`/`xfn:*` label definitions are forbidden; Tier A `lea-rip`
+ * refuses undefined non-exported code labels; and every `<pfx>xclo_lam_*` static closure record is unit-private.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavAirNegGroup47() {
+  return [
+    cons(
+      "air-mir-neg-r85-ext-xfn-colon-reader",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn:r85g1",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn:r85g1"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lr85x"],
+              [1n, 10n, 7n],
+              [7n, "xfn:r85e1"],
+              [0n, ".Lr85x"],
+              [21n]
+            ]
+          ],
+          ["xfn:r85e1", 0n, 80n, true, [[0n, "xfn:r85e1"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-r85-ext-xfn-colon-fwd",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn:r85g2",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn:r85g2"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lr85x"],
+              [1n, 10n, 7n],
+              [7n, "xfn:r85e2"],
+              [0n, ".Lr85x"],
+              [21n]
+            ]
+          ],
+          ["xfn:r85e2", 0n, 80n, true, [[0n, "xfn:r85e2"], [7n, "xfn_lam_8502"]]],
+          ["xfn_lam_8502", 0n, 80n, true, [[0n, "xfn_lam_8502"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-r85b-lrip-bare-xfn",
+      "xfn_r85b1",
+      0n,
+      true,
+      [0n, "xfn_r85b1"],
+      [4n, 10n, 42n],
+      [15n, 11n, "xfn_evil"],
+      [60n, 11n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-r85b-lrip-lam",
+      "xfn_r85b2",
+      0n,
+      true,
+      [0n, "xfn_r85b2"],
+      [4n, 10n, 42n],
+      [15n, 11n, "xfn_lam_77"],
+      [60n, 11n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-r85b-lrip-pfxlam",
+      "xfn_r85b3",
+      0n,
+      true,
+      [0n, "xfn_r85b3"],
+      [4n, 10n, 42n],
+      [15n, 11n, "o5a1_xfn_lam_77"],
+      [60n, 11n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-r85b-lrip-dash-pfx",
+      "xfn_r85b4",
+      0n,
+      true,
+      [0n, "xfn_r85b4"],
+      [4n, 10n, 42n],
+      [15n, 11n, "o-5_xfn:evil"],
+      [60n, 11n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-r85b-sclo-pfxlam-noncanon",
+      "xfn_r85b5",
+      0n,
+      true,
+      [0n, "xfn_r85b5"],
+      [15n, 0n, "o5a1_xclo_lam_foo"],
+      [11n, 0n, 4n],
+      [21n]
+    ),
+    cons(
+      "air-mir-neg-r85c-mid-xfn-colon-lbl",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn:r85cg",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn:r85cg"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lr85x"],
+              [1n, 10n, 7n],
+              [0n, "xfn:mid"],
+              [2n, 0n, 10n, 36n],
+              [0n, ".Lr85x"],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-r85c-mid-xfn-pfx-lbl",
+      "xfn_r85c2",
+      0n,
+      true,
+      [0n, "xfn_r85c2"],
+      [0n, "o5a1_xfn_mid"],
+      [21n]
+    ),
+    cons(
+      "air-mir-neg-r85c-xaotop-reader",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r85c3",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r85c3"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lr85x"],
+              [1n, 10n, 7n],
+              [7n, "xfn_xa_top_o9c3_"],
+              [0n, ".Lr85x"],
+              [21n]
+            ]
+          ],
+          ["xfn_xa_top_o9c3_", 0n, 80n, true, [[0n, "xfn_xa_top_o9c3_"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-r85d-wp-top-reader",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r85d1",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r85d1"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lr85x"],
+              [1n, 10n, 7n],
+              [7n, "xfn_r85d1e"],
+              [0n, ".Lr85x"],
+              [21n]
+            ]
+          ],
+          ["xfn_r85d1e", 0n, 80n, true, [[0n, "xfn_r85d1e"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-r85d-wp-top-fwd",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r85d2",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r85d2"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lr85x"],
+              [1n, 10n, 7n],
+              [7n, "xfn_r85d2e"],
+              [0n, ".Lr85x"],
+              [21n]
+            ]
+          ],
+          ["xfn_r85d2e", 0n, 80n, true, [[0n, "xfn_r85d2e"], [7n, "xfn_lam_85d2"]]],
+          ["xfn_lam_85d2", 0n, 80n, true, [[0n, "xfn_lam_85d2"], [2n, 0n, 10n, 36n], [21n]]]
         ]
       ]
     )

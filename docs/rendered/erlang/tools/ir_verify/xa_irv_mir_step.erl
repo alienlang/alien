@@ -3826,7 +3826,13 @@ end),
                 true -> {values, Vok, Vmsg, Vn};
                 false -> case is_list(RootV) of
                     true -> {values, nil, (FnName ++ RootV), Vn};
-                    false -> {values, nil, (FnName ++ ": root entrypoint reads r10 as its closure environment on entry, but no verified" ++ " caller in this dump passes it one (no function that does not read r10 itself reaches it" ++ " through direct transfers or entry addresses)"), Vn}
+                    false -> case al_truthy(xav_env_ext_entry_p(FnName)) of
+                        true -> {values, nil, (FnName ++ ": externally callable entry reads r10 as its closure environment on entry;" ++ " another unit can enter it without a verified environment"), Vn};
+                        false -> case (RootV =:= 'wp-top') of
+                            true -> {values, nil, (FnName ++ ": top-level function reads r10 as its closure environment on entry;" ++ " the host enters it through its static closure record"), Vn};
+                            false -> {values, nil, (FnName ++ ": root entrypoint reads r10 as its closure environment on entry, but no verified" ++ " caller in this dump passes it one (no function that does not read r10 itself reaches it" ++ " through direct transfers or entry addresses)"), Vn}
+                        end
+                    end
                 end
             end
     end.

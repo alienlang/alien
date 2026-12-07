@@ -1109,7 +1109,7 @@ fn xav_air_neg_group_22() -> Vec<Val> {
             vec![0, 9],
             vec![70, 2, 0],
             vec![11, 2, 8704],
-            vec![15, 0, "xfn_other"],
+            vec![15, 0, "xfn:other"],
             vec![3, 2, 24, 0],
             vec![71, 208, 2],
             vec![1, 4, 5],
@@ -11241,6 +11241,7 @@ pub fn xav_air_negative_tests() -> Val {
             xav_air_neg_group_44(),
             xav_air_neg_group_45(),
             xav_air_neg_group_46(),
+            xav_air_neg_group_47(),
             xav_air_negative_tests_r67_tc216()
         ],
         None

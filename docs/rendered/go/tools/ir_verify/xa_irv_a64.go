@@ -350,10 +350,21 @@ func xavA64ChkInstG1(ins []any, fnName string, idx int64, op any) string {
 	__xar_case_k := op
 	switch __xar_case_k {
 	case alSym("lbl"):
-		if ((n == 2) && (!(xavI1(ins) == nil))) {
+		l := xavI1(ins)
+		if (!((n == 2) && (!(l == nil)))) {
+			return alCat(fnName, "@", alStr(idx), ": invalid lbl")
+		} else if alTruthy(fixnump(l)) {
+			return ""
+		} else if (!stringp(l)) {
+			return alCat(fnName, "@", alStr(idx), ": invalid lbl")
+		} else if (alEqual(l, fnName) && ((idx == 0) || (idx == 1))) {
+			return ""
+		} else if (alTruthy(xavA64LocalLblP(l)) &&
+			(!alTruthy(xavAmirRtReservedLblP(l))) &&
+			(!(alTruthy(xavStrContainsP(l, "#"))))) {
 			return ""
 		} else {
-			return alCat(fnName, "@", alStr(idx), ": invalid lbl")
+			return alCat(fnName, "@", alStr(idx), ": forbidden AArch64 label definition outside local code namespaces: ", l)
 		}
 	case alSym("movz"), alSym("movk"), alSym("movn"):
 		if ((n == 4) &&
@@ -893,7 +904,8 @@ func xavA64TrapLblP(lbl any) bool {
 			alEqual(lbl, "rt_unwind_return")))
 }
 
-// Check call/tail-branch target `tgt` against Tier A and Tier B (`--strict-unpriv`) runtime/module policies.
+// Check call/tail-branch target `tgt` against Tier A (defined function entries, callable `rt_*`, or externally
+// callable entries xav-env-ext-call-p) and Tier B (`--strict-unpriv`) runtime/module policies.
 func xavA64TargetPolicyErr(tgt any, fnEntries XaiStrSet, strictP bool, fnName string, idx int64) string {
 	if (!stringp(tgt)) {
 		return alCat(fnName, "@", alStr(idx), ": invalid non-string external target: ", alStr(tgt))
@@ -907,15 +919,19 @@ func xavA64TargetPolicyErr(tgt any, fnEntries XaiStrSet, strictP bool, fnName st
 		} else {
 			return ""
 		}
-	} else if (alTruthy(strictP) && (!(alHas(fnEntries, tgt)))) {
+	} else if alHas(fnEntries, tgt) {
+		return ""
+	} else if alTruthy(strictP) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit call/jump under --strict-unpriv: ", tgt)
+	} else if (!alTruthy(xavEnvExtCallP(tgt))) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit call/jump to non-exported label: ", tgt)
 	} else {
 		return ""
 	}
 }
 
-// Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier B `--strict-unpriv` closure and cross-unit policies, and
-// (both tiers) reject runtime data or internal labels other than static closures and user-callable routines (the
+// Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier A/B closure and cross-unit policies, and (both tiers)
+// reject runtime data, trampoline, or internal labels other than static closures and user-callable routines (the
 // address of a runtime cell such as `rt_sa_main_tc` would hand MIR an untracked thread-context alias).
 // local
 func xavA64AdrPolicyErr(lbl any, fnEntries XaiStrSet, localLbls XaiStrSet, strictP bool, fnName string, idx int64) string {
@@ -931,6 +947,8 @@ func xavA64AdrPolicyErr(lbl any, fnEntries XaiStrSet, localLbls XaiStrSet, stric
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": adr-lbl references undefined local label: ", lbl)
 		}
+	} else if (alTruthy(xavAmirRtReservedLblP(lbl)) || alTruthy(xavAmirRtTrampCodeLblP(lbl))) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden adr-lbl of runtime or trampoline label: ", lbl)
 	} else if (alTruthy(xavStrStartsWithP(lbl, "rt_")) &&
 		(!(alTruthy(xavStrStartsWithP(lbl, "rt_clo_")))) &&
 		(!(alTruthy(xavStrStartsWithP(lbl, "rt_acr_clo_")))) &&
@@ -938,10 +956,15 @@ func xavA64AdrPolicyErr(lbl any, fnEntries XaiStrSet, localLbls XaiStrSet, stric
 		return alCat(fnName, "@", alStr(idx), ": forbidden adr-lbl of runtime data or internal label: ", lbl)
 	} else if (alTruthy(strictP) && (!alTruthy(xavAmirCloStrictUnprivP(lbl)))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: ", lbl)
-	} else if (alTruthy(strictP) &&
-		(alTruthy(xavStrStartsWithP(lbl, "xfn_")) || alTruthy(xavStrStartsWithP(lbl, "std_xfn:"))) &&
+	} else if ((alTruthy(xavAmirUserNsP(lbl, "xfn_")) || alTruthy(xavAmirUserNsP(lbl, "xfn:"))) &&
 		(!(alHas(fnEntries, lbl)))) {
-		return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit code address under --strict-unpriv: ", lbl)
+		if alTruthy(strictP) {
+			return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit code address under --strict-unpriv: ", lbl)
+		} else if (!alTruthy(xavEnvExtCallP(lbl))) {
+			return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit adr-lbl of non-exported code label: ", lbl)
+		} else {
+			return ""
+		}
 	} else {
 		return ""
 	}
@@ -956,11 +979,13 @@ func xavA64AdrLdrPolicyErr(lbl any, fnEntries XaiStrSet, fnName string, idx int6
 		return alCat(fnName, "@", alStr(idx), ": forbidden adr-ldr-x of local code label: ", alStr(lbl))
 	} else if (alTruthy(xavA64LocalLblP(lbl)) ||
 		alHas(fnEntries, lbl) ||
-		alTruthy(xavStrStartsWithP(lbl, "xfn_")) ||
-		alTruthy(xavStrStartsWithP(lbl, "std_xfn:")) ||
-		alTruthy(xavStrStartsWithP(lbl, "xjtbl_"))) {
+		alTruthy(xavAmirUserNsP(lbl, "xfn_")) ||
+		alTruthy(xavAmirUserNsP(lbl, "xfn:")) ||
+		alTruthy(xavAmirUserNsP(lbl, "xjtbl_")) ||
+		alTruthy(xavAmirRtTrampCodeLblP(lbl))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden adr-ldr-x of code or jump-table label: ", lbl)
-	} else if (alTruthy(xavStrStartsWithP(lbl, "rt_")) && (!(alTruthy(xavStrStartsWithP(lbl, "rt_val_"))))) {
+	} else if (alTruthy(xavAmirRtReservedLblP(lbl)) ||
+		(alTruthy(xavStrStartsWithP(lbl, "rt_")) && (!(alTruthy(xavStrStartsWithP(lbl, "rt_val_")))))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden adr-ldr-x of runtime cell: ", lbl)
 	} else {
 		return ""
@@ -2886,14 +2911,14 @@ func xavA64StepHpPre(ins []any, hpPre XaiIntIntMap, consts XaiIntIntMap, wmask i
 	}
 }
 
-// True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*`), whose tagged address `+ 4` is
-// a real closure value.
+// True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
+// object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
 // local
 func xavA64CloLblP(lbl any) bool {
 	return (stringp(lbl) &&
 		(alTruthy(xavStrStartsWithP(lbl, "rt_clo_")) ||
 			alTruthy(xavStrStartsWithP(lbl, "rt_acr_clo_")) ||
-			alTruthy(xavStrStartsWithP(lbl, "xclo_"))))
+			alTruthy(xavScloLblP(lbl))))
 }
 
 // Return how runtime routine `lbl` receives the closure it calls after only a tag check (so a forged tag-4 word reaches
@@ -4702,19 +4727,21 @@ func xavA64CollectEntries(fents any, m XaiStrSet) XaiStrSet {
 	}
 }
 
-// Check for duplicate function entry labels in an AArch64 MIR dump.
+// Check for malformed, forbidden-namespace (xav-a64-fn-lbl-ok-p), or duplicate function entry labels in an AArch64 MIR dump.
 // local
-func xavA64DupEntryErr(fents any, seen XaiStrSet) *string {
+func xavA64DupEntryErr(fents any, seen XaiStrSet, sModeP bool) *string {
 	if (!pairp(fents)) {
 		return nil
 	} else {
 		fe := alHead(fents)
 		if (!(pairp(fe) && stringp(alHead(fe)))) {
 			return "malformed AArch64 MIR function entry"
+		} else if (!(alTruthy(xavA64FnLblOkP(alHead(fe), sModeP)))) {
+			return alCat("forbidden AArch64 MIR function label outside the user code namespaces: ", alHead(fe))
 		} else if alHas(seen, alHead(fe)) {
 			return alCat("duplicate AArch64 MIR function label: ", alHead(fe))
 		} else {
-			return xavA64DupEntryErr(alTail(fents), alPut(seen, alHead(fe), true))
+			return xavA64DupEntryErr(alTail(fents), alPut(seen, alHead(fe), true), sModeP)
 		}
 	}
 }
@@ -4802,7 +4829,17 @@ func xavA64VerifyFnsLoop(fents any, fnEntries XaiStrSet, strictP bool, roots map
 		} else if ((alLen(roots) > 0) && stringp(alMapGetOr(roots, nth(0, alHead(fents)), nil))) {
 			return nil, alCat(nth(0, alHead(fents)), alGet(roots, nth(0, alHead(fents)))), nf, ni
 		} else if ((alLen(roots) > 0) && alHas(roots, nth(0, alHead(fents)))) {
-			return nil, alCat(nth(0, alHead(fents)), ": root entrypoint reads x9 as its closure environment on entry, but no", " verified caller in this dump passes it one (no function that does not read x9 itself reaches it", " through direct transfers or entry addresses)"), nf, ni
+			fn := nth(0, alHead(fents))
+			rv := alGet(roots, fn)
+			return nil, func() any {
+				if alTruthy(xavEnvExtEntryP(fn)) {
+					return alCat(fn, ": externally callable entry reads x9 as its closure environment on entry;", " another unit can enter it without a verified environment")
+				} else if alEq(rv, alSym("wp-top")) {
+					return alCat(fn, ": top-level function reads x9 as its closure environment on entry;", " the host enters it through its static closure record")
+				} else {
+					return alCat(fn, ": root entrypoint reads x9 as its closure environment on entry, but no", " verified caller in this dump passes it one (no function that does not read x9 itself reaches it", " through direct transfers or entry addresses)")
+				}
+			}(), nf, ni
 		} else {
 			return xavA64VerifyFnsLoop(
 				alTail(fents),
@@ -4844,7 +4881,11 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 			} else if (mirFns == nil) {
 				return true, "OK", alWrap((nfH + nfL)), 0, 0
 			} else {
-				dup := xavA64DupEntryErr(mirFns, map[any]any{})
+				dup := xavA64DupEntryErr(
+					mirFns,
+					map[any]any{},
+					alAnd(strictP, func() any { return alEqual(mode, "a64-alien-s") }),
+				)
 				if (!(dup == nil)) {
 					return nil, alCat("[", mode, " A64-MIR] ", dup), alWrap((nfH + nfL)), 0, 0
 				} else {

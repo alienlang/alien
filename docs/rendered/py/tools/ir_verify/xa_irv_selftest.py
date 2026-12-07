@@ -1191,7 +1191,28 @@ def xav_air_mir_pos_group_09() -> list[Any]:
                 ]
             ]
         ),
-        xav_amir_pos("air-mir-pos-w87-sclo-cross-unit-export", "xfn_w87p_5", 0, True, [0, "xfn_w87p_5"], [15, 0, "xclo:w87ext"], [11, 0, 4], [21])
+        xav_amir_pos("air-mir-pos-w87-sclo-cross-unit-export", "xfn_w87p_5", 0, True, [0, "xfn_w87p_5"], [15, 0, "xclo:w87ext"], [11, 0, 4], [21]),
+        cons(
+            "air-mir-pos-r85d-objpfx-entries",
+            [
+                sym("xa-air-mir-dump"),
+                "pos",
+                None,
+                None,
+                [
+                    [
+                        "o5a1_xfn:p",
+                        0,
+                        80,
+                        True,
+                        [[0, "o5a1_xfn:p"], [4, 0, 7], [5, "e", ".Lq"], [0, ".Lq"], [0, 12], [21]]
+                    ],
+                    ["std_xfn_3", 0, 80, True, [[0, "std_xfn_3"], [4, 0, 7], [21]]],
+                    ["o12ab_2_xfn:r", 0, 80, True, [[0, "o12ab_2_xfn:r"], [4, 0, 7], [21]]],
+                    ["xfn:q", 0, 80, True, [[0, "xfn:q"], [4, 0, 7], [21]]]
+                ]
+            ]
+        )
     ]
 
 # Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
@@ -4756,6 +4777,54 @@ def xav_air_neg_expected_group_14() -> XaiStrPairList:
         cons(
             "air-mir-neg-w87-tcb-mvcnt-xmm95-movq",
             "xfn_w87t_982@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r85-ext-xfn-colon-reader",
+            "xfn:r85e1: externally callable entry reads r10 as its closure environment on entry; another unit can enter it without a verified environment"
+        ),
+        cons(
+            "air-mir-neg-r85-ext-xfn-colon-fwd",
+            "xfn:r85e2: externally callable entry reads r10 as its closure environment on entry; another unit can enter it without a verified environment"
+        ),
+        cons(
+            "air-mir-neg-r85b-lrip-bare-xfn",
+            "xfn_r85b1@2: forbidden lea-rip of a label outside the user code and static data namespaces: xfn_evil"
+        ),
+        cons(
+            "air-mir-neg-r85b-lrip-lam",
+            "xfn_r85b2@2: forbidden lea-rip of a label outside the user code and static data namespaces: xfn_lam_77"
+        ),
+        cons(
+            "air-mir-neg-r85b-lrip-pfxlam",
+            "xfn_r85b3@2: forbidden lea-rip of a label outside the user code and static data namespaces: o5a1_xfn_lam_77"
+        ),
+        cons(
+            "air-mir-neg-r85b-lrip-dash-pfx",
+            "xfn_r85b4@2: forbidden lea-rip of a label outside the user code and static data namespaces: o-5_xfn:evil"
+        ),
+        cons(
+            "air-mir-neg-r85b-sclo-pfxlam-noncanon",
+            "xfn_r85b5@1: static closure record o5a1_xclo_lam_foo of a function this dump does not define"
+        ),
+        cons(
+            "air-mir-neg-r85c-mid-xfn-colon-lbl",
+            "xfn:r85cg@5: forbidden label definition outside the user code namespaces: xfn:mid"
+        ),
+        cons(
+            "air-mir-neg-r85c-mid-xfn-pfx-lbl",
+            "xfn_r85c2@1: forbidden label definition outside the user code namespaces: o5a1_xfn_mid"
+        ),
+        cons(
+            "air-mir-neg-r85c-xaotop-reader",
+            "xfn_xa_top_o9c3_: root entrypoint reads r10 as its closure environment on entry, but no verified caller in this dump passes it one"
+        ),
+        cons(
+            "air-mir-neg-r85d-wp-top-reader",
+            "xfn_r85d1e: top-level function reads r10 as its closure environment on entry; the host enters it through its static closure record"
+        ),
+        cons(
+            "air-mir-neg-r85d-wp-top-fwd",
+            "xfn_r85d2e: top-level function reads r10 as its closure environment on entry; the host enters it through its static closure record"
         )
     ]
 
@@ -4965,7 +5034,7 @@ def xav_st_shape_errors(rt_tbls: list[Any]) -> str | None:
 # check of xav-st-suite-integrity-err) turns into a self-test failure.
 # local
 def xav_air_mir_pos_count() -> int:
-    return 109
+    return 110
 
 # First string of `xs` already in `seen` (a repeated fixture name), or nil.
 # local

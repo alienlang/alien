@@ -1113,7 +1113,7 @@ function xavAirNegGroup22(): readonly unknown[] {
       [0n, 9n],
       [70n, 2n, 0n],
       [11n, 2n, 8704n],
-      [15n, 0n, "xfn_other"],
+      [15n, 0n, "xfn:other"],
       [3n, 2n, 24n, 0n],
       [71n, 208n, 2n],
       [1n, 4n, 5n],
@@ -11008,6 +11008,7 @@ export function xavAirNegativeTests(): unknown {
       xavAirNegGroup44(),
       xavAirNegGroup45(),
       xavAirNegGroup46(),
+      xavAirNegGroup47(),
       xavAirNegativeTestsR67Tc216()
     ],
     null

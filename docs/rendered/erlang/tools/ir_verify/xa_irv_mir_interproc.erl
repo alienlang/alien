@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 81 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 84 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_amir_top_entry_lbl_p/1, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_a64_env_cfgs/2, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4]).
+-export([xav_amir_top_entry_lbl_p/1, xav_env_ext_entry_p/1, xav_env_ext_call_p/1, xav_a64_fn_lbl_ok_p/2, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_a64_env_cfgs/2, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4]).
 
 %% SysV GPR argument mask for a fixed arity `n` (rdi, rsi, rdx, rcx, r8, r9 in order; 6 or more means all six).
 % local
@@ -1147,7 +1147,7 @@ xav_amir_r10_readers(Fents, Masks, Acc) ->
     end.
 
 %% True when `lbl` names the program's synthetic top-level entry, which the runtime start code calls by name
-%% (`xfn___air_top_init*`, or the XAO `xa_top_*` init of an object module).
+%% (`xfn___air_top_init*`, or the XAO `xa_top_*` / `xfn_xa_top_*` init of an object module).
 % -spec xav_amir_top_entry_lbl_p(any()) -> boolean().
 xav_amir_top_entry_lbl_p(Lbl) ->
     case is_list(Lbl) of
@@ -1155,7 +1155,96 @@ xav_amir_top_entry_lbl_p(Lbl) ->
             case (string_find(Lbl, "__air_top_init", 0) >= 0) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    string_eq_at(Lbl, 0, "xa_top_")
+                    case string_eq_at(Lbl, 0, "xa_top_") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            string_eq_at(Lbl, 0, "xfn_xa_top_")
+                    end
+            end;
+        false -> nil
+    end.
+
+%% True when `lbl` names an externally callable entry (`xfn:*` bare or object-prefixed, non-lambda `<objpfx>xfn_*`,
+%% or C-ABI `alien_*`) whose entry or 0-capture static closure record another unit or C caller may invoke without a
+%% verified closure environment (matching the cross-unit complement of xav-sclo-same-unit-p).
+% -spec xav_env_ext_entry_p(any()) -> boolean().
+xav_env_ext_entry_p(Lbl) ->
+    case is_list(Lbl) of
+        true ->
+            case xav_amir_user_ns_p(Lbl, "xfn:") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case xav_str_starts_with_p(Lbl, "alien_") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (xav_amir_objpfx_len(Lbl) > 0) of
+                                true ->
+                                    case al_truthy(xav_amir_user_ns_p(Lbl, "xfn_")) of
+                                        true ->
+                                            (not al_truthy(xav_amir_user_ns_p(Lbl, "xfn_lam_")));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end
+                    end
+            end;
+        false -> nil
+    end.
+
+%% True when another Tier A unit may branch to, call, or take the entry address of undefined code label `lbl`:
+%% an externally callable Alien entry (xav-env-ext-entry-p), never a C-ABI `alien_*` wrapper, `rt_*`, or a
+%% runtime-reserved namespace. Exact caller-side dual of xav-env-ext-entry-p.
+% -spec xav_env_ext_call_p(any()) -> boolean().
+xav_env_ext_call_p(Lbl) ->
+    case is_list(Lbl) of
+        true ->
+            case (not al_truthy(xav_str_starts_with_p(Lbl, "rt_"))) of
+                true ->
+                    case (not al_truthy(xav_str_starts_with_p(Lbl, "alien_"))) of
+                        true ->
+                            case (not al_truthy(xav_amir_rt_reserved_lbl_p(Lbl))) of
+                                true ->
+                                    xav_env_ext_entry_p(Lbl);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when `lbl` may be defined as a function entry in an AArch64 MIR dump: user code namespaces (`xfn_*` / `xfn:*`,
+%% bare or behind an XAO object prefix), or (only for Tier B `a64-alien-s` Layer-0 leaf modules, `s-mode-p`) non-data,
+%% non-local identifiers; never `rt_*`, runtime-reserved namespaces, or C/M4b trampolines (`main`, `alien_*`).
+% -spec xav_a64_fn_lbl_ok_p(any(), boolean()) -> boolean().
+xav_a64_fn_lbl_ok_p(Lbl, SModeP) ->
+    case is_list(Lbl) of
+        true ->
+            case (al_len(Lbl) > 0) of
+                true ->
+                    case (not al_truthy(xav_str_starts_with_p(Lbl, "rt_"))) of
+                        true ->
+                            case (not al_truthy(xav_amir_rt_reserved_lbl_p(Lbl))) of
+                                true ->
+                                    case (not al_truthy(xav_amir_rt_tramp_code_lbl_p(Lbl))) of
+                                        true ->
+                                            case al_truthy(SModeP) of
+                                                true -> ((not al_truthy(xav_a64_data_lbl_p(Lbl))) andalso (not al_truthy(xav_a64_local_lbl_p(Lbl))));
+                                                false ->
+                                                    case xav_amir_user_ns_p(Lbl, "xfn_") of
+                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                        _ ->
+                                                            xav_amir_user_ns_p(Lbl, "xfn:")
+                                                    end
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
             end;
         false -> nil
     end.
@@ -1252,9 +1341,12 @@ xav_env_ground_tgts(Ts, G, Wl) ->
     end.
 
 %% Environment readers of the reference graph `adjl` (`(fn . targets)` for every function of the dump) with no verified
-%% producer: the set of reader names (`readers`) that are the named program entry (xav-amir-top-entry-lbl-p), or that
-%% no non-reader outside the dead lambdas reaches, unless dead themselves. O(V + E) apart from the dead-lambda fixpoint.
-% -spec xav_env_ungrounded(list(), xai_str_set()) -> xai_str_set().
+%% producer: maps each refused reader name (`readers`) to `t` when it is the named program entry
+%% (xav-amir-top-entry-lbl-p), an externally callable entry (xav-env-ext-entry-p), or ungrounded (no non-reader outside
+%% the dead lambdas reaches it, unless dead itself), and to `'wp-top` when it is a locally grounded bare whole-program
+%% top-level function (`xfn_*` outside `xfn_lam_*`, which the host can enter via its static closure record or C/lib
+%% trampoline). O(V + E) apart from the dead-lambda fixpoint.
+% -spec xav_env_ungrounded(list(), xai_str_set()) -> map().
 xav_env_ungrounded(Adjl, Readers) ->
     Nset = xav_list_fold(fun(Acc, C) -> al_put(Acc, al_car(C), true) end, #{}, Adjl),
     Adj = xav_list_fold(fun(Acc_1, C_1) -> al_put(Acc_1, al_car(C_1), al_cdr(C_1)) end, #{}, Adjl),
@@ -1288,11 +1380,18 @@ xav_env_ungrounded(Adjl, Readers) ->
     ),
     xav_list_fold(
         fun(Acc_6, C_4) -> Fn = al_car(C_4),
-            case (maps:is_key(Fn, Readers) andalso
-                (al_truthy(xav_amir_top_entry_lbl_p(Fn)) orelse
-                    ((not maps:is_key(Fn, G)) andalso (not maps:is_key(Fn, Dead))))) of
-                true -> al_put(Acc_6, Fn, true);
-                false -> Acc_6
+            case (not maps:is_key(Fn, Readers)) of
+                true -> Acc_6;
+                false -> case (al_truthy(xav_amir_top_entry_lbl_p(Fn)) orelse
+                    al_truthy(xav_env_ext_entry_p(Fn)) orelse
+                    ((not maps:is_key(Fn, G)) andalso (not maps:is_key(Fn, Dead)))) of
+                    true -> al_put(Acc_6, Fn, true);
+                    false -> case (al_truthy(xav_amir_user_ns_p(Fn, "xfn_")) andalso
+                        (not al_truthy(xav_amir_user_ns_p(Fn, "xfn_lam_")))) of
+                        true -> al_put(Acc_6, Fn, 'wp-top');
+                        false -> Acc_6
+                    end
+                end
             end end,
         #{},
         Adjl
@@ -1374,23 +1473,28 @@ xav_sclo_first_in(Ls, M) ->
         end
     end.
 
-%% True when static closure record `lbl` must hold a function of the dump itself: a lifted-lambda record (lambdas are
-%% private to their unit, behind any object prefix) or an unprefixed `xclo_*` record. Only the top-level function
-%% records of another unit (an object prefix, or the exported `xclo:` namespace) may name code outside the dump.
+%% True when static closure record `lbl` must hold a function of the dump itself: any lambda record (`<pfx>xclo_lam_*`,
+%% since the entire lambda namespace is private to its unit and never externally callable) or an unprefixed `xclo_*`
+%% record. Exact complement of xav-env-ext-entry-p on user static closure records: only non-lambda `<pfx>xclo_*` or
+%% exported `xclo:` records may name code outside the dump in Tier A.
 % local
 % -spec xav_sclo_same_unit_p(string()) -> boolean().
 xav_sclo_same_unit_p(Lbl) ->
     P = xav_amir_objpfx_len(Lbl),
     case al_truthy(string_eq_at(Lbl, P, "xclo_")) of
         true ->
-            ((P =:= 0) orelse (xav_sclo_lam_idx(Lbl, al_wrap((P + 5)), al_len(Lbl)) >= 0));
+            case (P =:= 0) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    string_eq_at(Lbl, P, "xclo_lam_")
+            end;
         false -> nil
     end.
 
 %% Why the dump may not materialize static closure record `lbl`, or nil: its function (xav-sclo-code-lbls) reads the
 %% closure environment register `env` on entry (`readers`), or it is none of the dump's functions `fns` while the record
 %% is a same-unit one (xav-sclo-same-unit-p) or Tier B (`strict-p`) is on. In Tier A a top-level record of another unit
-%% is that unit's to check (its functions never read the environment unless a verified caller passes one).
+%% names an externally callable entry (xav-env-ext-entry-p), which that unit forbids from reading the environment.
 % -spec xav_sclo_err(any(), any(), xai_str_set(), string(), boolean()) -> string() | nil.
 xav_sclo_err(Lbl, Fns, Readers, Env, StrictP) ->
     Cs = xav_sclo_code_lbls(Lbl),
