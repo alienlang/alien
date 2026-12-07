@@ -7,10 +7,11 @@
   (import exp.spatial_rtree :as sr)
   (export f64-to-dyadic exact-cross-rat rat-to-f64 compute-crossing-exact
           rtree-edge-overlaps rtree-vert-near-pairs sort-ring-indices argsort-f64 merge-raw-segs
-          snap-round-arrangement build-planar-components propagate-and-filter eval-snap-seeds)
+          snap-round-arrangement build-planar-components propagate-and-filter eval-snap-seeds
+          ring-span-records ec-span-records)
 
   ;; Absolute value of a finite f64.
-  (defmacro absf (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64- 0.0 x#) x#)))
+  (defmacro absf (x) `(let* ((x# ,x) (n# (f64- 0.0 x#))) (if (f64> n# x#) n# x#)))
   ;; Minimum of two finite f64 values.
   (defmacro f64-min (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
   ;; Maximum of two finite f64 values.
@@ -24,9 +25,10 @@
   ;; Narrow validated fixnum int to i64.
   (def- to-i64 ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
 
-  ;; Cold exact orientation sign from exp.delaunay_pred.
+  ;; Cold exact orientation sign from exp.delaunay_pred; the exact x * 1.0 copies box only on this cold
+  ;; path, so callers of orient keep their f64 parameters in unboxed registers.
   (def- orient-exact-cold ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> i64
-    (to-i64 (dp/orient-sign ax ay bx by cx cy)))
+    (to-i64 (dp/orient-sign (f64* ax 1.0) (f64* ay 1.0) (f64* bx 1.0) (f64* by 1.0) (f64* cx 1.0) (f64* cy 1.0))))
 
   ;; Exact orientation sign with Shewchuk fast filter and exact dyadic fallback.
   (defmacro orient (ax ay bx by cx cy)
@@ -233,23 +235,24 @@
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst b (f64- x tx))
             (fx+ b 1) (f64- y ty)) (fx+ b 2) (f64+ x tx)) (fx+ b 3) (f64+ y ty))))))
 
+  ;; Self-join packed boxes: the fused build and join under valid limits, else the original build-then-join path,
+  ;; which keeps the bulk-load error ahead of the limits error for these older exports.
+  (def- boxes-self-join ((boxes f64-vec) (lim sr/SpatialLimits)) -> (r/Result sr/SelfJoinResult str)
+    (if (sr/spatial-limits-valid? lim)
+      (sr/rtree-boxes-self-join boxes lim)
+      (match (sr/rtree-build boxes (sr/spatial-default-limits))
+        ((r/Err e) (r/Err e))
+        ((r/Ok tr) (sr/rtree-self-join tr lim)))))
+
   ;; Find all near-coincident vertex pairs within 1e-10 scale in O((V+K) log V) via STR R-Tree self-join.
   (def rtree-vert-near-pairs ((vxy f64-vec) (v-cnt i64) (lim sr/SpatialLimits))
     -> (r/Result sr/SelfJoinResult str)
-    (let* ((boxes (pack-vert-eps-boxes vxy v-cnt 0 (f64-vec-make (fxshl v-cnt 2) 0.0)))
-           (blim (sr/spatial-default-limits)))
-      (match (sr/rtree-build boxes blim)
-        ((r/Err e) (r/Err e))
-        ((r/Ok tr) (sr/rtree-self-join tr lim)))))
+    (boxes-self-join (pack-vert-eps-boxes vxy v-cnt 0 (f64-vec-make (fxshl v-cnt 2) 0.0)) lim))
 
   ;; Find all overlapping edge AABB pairs (i < j) in O((E + K) log E) via flat STR R-Tree self-join.
   (def rtree-edge-overlaps ((ec f64-vec) (e-cnt i64) (lim sr/SpatialLimits))
     -> (r/Result sr/SelfJoinResult str)
-    (let* ((boxes (pack-edge-bboxes ec e-cnt 0 (f64-vec-make (fxshl e-cnt 2) 0.0)))
-           (blim (sr/spatial-default-limits)))
-      (match (sr/rtree-build boxes blim)
-        ((r/Err e) (r/Err e))
-        ((r/Ok tr) (sr/rtree-self-join tr lim)))))
+    (boxes-self-join (pack-edge-bboxes ec e-cnt 0 (f64-vec-make (fxshl e-cnt 2) 0.0)) lim))
 
   ;; ===========================================================================
   ;; Tail-Recursive O(N log N) Introsort for Canonical Output Ring Ordering
@@ -366,91 +369,64 @@
   (def- unshift-perm ((p i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
     (if (fx= i n) dst (unshift-perm p (i32-vec-set dst i (i32-vec-ref p (fx+ i 1))) (fx+ i 1) n)))
 
-  ;; Total-order comparison (keys[ia], ia) < (keys[ib], ib) (inline).
-  (defmacro kless? (keys ia ib)
-    `(let* ((ks# ,keys) (ia# ,ia) (ib# ,ib) (ka# (f64-vec-ref ks# ia#)) (kb# (f64-vec-ref ks# ib#)))
-       (or (f64< ka# kb#) (and (f64= ka# kb#) (fx< ia# ib#)))))
+  ;; Sort indices 0..n-1 ascending by (keys[id], id) in O(N log N) time; n is clamped to [0, len keys].
+  (def argsort-f64 ((keys f64-vec) (n int)) -> i32-vec (sr/argsort-f64 keys n))
 
-  ;; Insertion sort step on perm[lo..hi) indexed into keys.
-  (def- isort-k-step ((keys f64-vec) (p !i32-vec) (lo i64) (j i64) (iv i64) (kv f64)) -> !i32-vec
-    (if (fx<= j lo)
-      (i32-vec-set p j iv)
-      (let* ((pi (i32-vec-ref p (fx- j 1))) (pk (f64-vec-ref keys pi)))
-        (if (or (f64< kv pk) (and (f64= kv pk) (fx< iv pi)))
-          (isort-k-step keys (i32-vec-set p j pi) lo (fx- j 1) iv kv)
-          (i32-vec-set p j iv)))))
+  ;; Sweep span records of ring c in sorted order: lanes 4k..4k+3 hold [min x, min y, max y, 0] of edge ord[k],
+  ;; so candidate scans read sequential lanes instead of gathering both endpoints through ord.
+  (def- ring-spans ((c f64-vec) (n i64) (ord i32-vec) (k i64) (sp !f64-vec)) -> !f64-vec
+    (if (fx= k n)
+      sp
+      (let* ((f (i32-vec-ref ord k))
+             (fnext (if (fx= (fx+ f 1) n) 0 (fx+ f 1)))
+             (cy (f64-vec-ref c (fx+ (fxshl f 1) 1))) (dy (f64-vec-ref c (fx+ (fxshl fnext 1) 1)))
+             (o (fxshl k 2)))
+        (ring-spans c n ord (fx+ k 1)
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set sp
+            o (f64-min (f64-vec-ref c (fxshl f 1)) (f64-vec-ref c (fxshl fnext 1))))
+            (fx+ o 1) (f64-min cy dy)) (fx+ o 2) (f64-max cy dy)) (fx+ o 3) 0.0)))))
 
-  ;; Insertion sort on perm[lo..hi) indexed into keys.
-  (def- isort-k ((keys f64-vec) (p !i32-vec) (lo i64) (i i64) (hi i64)) -> !i32-vec
-    (if (fx>= i hi)
-      p
-      (let ((iv (i32-vec-ref p i)))
-        (isort-k keys (isort-k-step keys p lo i iv (f64-vec-ref keys iv)) lo (fx+ i 1) hi))))
+  ;; Sweep span records of 4-column edges ec in sorted order: lanes 4k..4k+3 hold [min x, min y, max y, ring]
+  ;; of edge ord[k], with ring = rid[f] >> sh.
+  (def- ec-spans ((ec f64-vec) (rid i32-vec) (sh i64) (e-cnt i64) (ord i32-vec) (k i64) (sp !f64-vec)) -> !f64-vec
+    (if (fx= k e-cnt)
+      sp
+      (let* ((f (i32-vec-ref ord k)) (e2 (fxshl e-cnt 1))
+             (cy (f64-vec-ref ec (fx+ f e-cnt))) (dy (f64-vec-ref ec (fx+ f (fx+ e2 e-cnt))))
+             (o (fxshl k 2)))
+        (ec-spans ec rid sh e-cnt ord (fx+ k 1)
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set sp
+            o (f64-min (f64-vec-ref ec f) (f64-vec-ref ec (fx+ f e2))))
+            (fx+ o 1) (f64-min cy dy)) (fx+ o 2) (f64-max cy dy)) (fx+ o 3) (f64 (fxshr (i32-vec-ref rid f) sh)))))))
 
-  ;; Sift down in max-heap over perm[lo..lo+size).
-  (def- hsort-k-sift ((keys f64-vec) (p !i32-vec) (lo i64) (root i64) (size i64)) -> !i32-vec
-    (let ((left (fx+ (fxshl root 1) 1)))
-      (if (fx>= left size)
-        p
-        (let* ((right (fx+ left 1))
-               (li (i32-vec-ref p (fx+ lo left)))
-               (best (if (and (fx< right size) (kless? keys li (i32-vec-ref p (fx+ lo right)))) right left))
-               (ri (i32-vec-ref p (fx+ lo root)))
-               (bi (i32-vec-ref p (fx+ lo best))))
-          (if (kless? keys ri bi)
-            (hsort-k-sift keys (i32-vec-set (i32-vec-set p (fx+ lo root) bi) (fx+ lo best) ri) lo best size)
-            p)))))
+  ;; True when x is a fixnum in [lo, hi].
+  (def- fix-in? ((x int) (lo i64) (hi i64)) -> bool
+    (and (fixnump x) (fx>= (to-i64 x) lo) (fx<= (to-i64 x) hi)))
 
-  ;; Build max-heap over perm[lo..lo+size).
-  (def- hsort-k-build ((keys f64-vec) (p !i32-vec) (lo i64) (i i64) (size i64)) -> !i32-vec
-    (if (fx< i 0) p (hsort-k-build keys (hsort-k-sift keys p lo i size) lo (fx- i 1) size)))
-
-  ;; Drain max-heap over perm[lo..lo+end).
-  (def- hsort-k-drain ((keys f64-vec) (p !i32-vec) (lo i64) (end i64)) -> !i32-vec
-    (if (fx<= end 1)
-      p
-      (let* ((last (fx- end 1)) (a (i32-vec-ref p lo)) (b (i32-vec-ref p (fx+ lo last)))
-             ((p1 !i32-vec) (i32-vec-set (i32-vec-set p lo b) (fx+ lo last) a)))
-        (hsort-k-drain keys (hsort-k-sift keys p1 lo 0 last) lo last))))
-
-  ;; Hoare partition on slot-0-shifted perm[lo..hi) using keys[id]; stores split index in p[0].
-  (def- hoare-k ((keys f64-vec) (p !i32-vec) (i i64) (j i64) (pk f64) (pi i64)) -> !i32-vec
-    (let* ((ii (i32-vec-ref p i)) (ki (f64-vec-ref keys ii)))
-      (if (or (f64< ki pk) (and (f64= ki pk) (fx< ii pi)))
-        (hoare-k keys p (fx+ i 1) j pk pi)
-        (let* ((ij (i32-vec-ref p j)) (kj (f64-vec-ref keys ij)))
-          (cond
-            ((or (f64< pk kj) (and (f64= pk kj) (fx< pi ij)))
-             (hoare-k keys p i (fx- j 1) pk pi))
-            ((fx>= i j) (i32-vec-set p 0 j))
-            (t (hoare-k keys (i32-vec-set (i32-vec-set p i ij) j ii) (fx+ i 1) (fx- j 1) pk pi)))))))
-
-  ;; Introsort on slot-0-shifted perm[lo..hi) by (keys[id], id).
-  (def- sort-k-shifted ((keys f64-vec) (p !i32-vec) (lo i64) (hi i64) (depth i64)) -> !i32-vec
+  ;; True when every ord[k] for k in [k, n) names a slot in [0, n).
+  (def- ord-ok? ((ord i32-vec) (k i64) (n i64)) -> bool
     (cond
-      ((fx<= (fx- hi lo) 24) (isort-k keys p lo (fx+ lo 1) hi))
-      ((fx<= depth 0)
-       (let ((sz (fx- hi lo))) (hsort-k-drain keys (hsort-k-build keys p lo (fx- (fxshr sz 1) 1) sz) lo sz)))
-      (t
-       (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
-              (i0 (i32-vec-ref p lo)) (i1 (i32-vec-ref p mid)) (i2 (i32-vec-ref p (fx- hi 1)))
-              (pi (cond
-                    ((kless? keys i0 i1) (cond ((kless? keys i1 i2) i1) ((kless? keys i0 i2) i2) (t i0)))
-                    ((kless? keys i0 i2) i0)
-                    ((kless? keys i1 i2) i2)
-                    (t i1)))
-              ((p1 !i32-vec) (hoare-k keys p lo (fx- hi 1) (f64-vec-ref keys pi) pi))
-              (sp (fx+ (i32-vec-ref p1 0) 1))
-              ((p2 !i32-vec) (sort-k-shifted keys p1 lo sp (fx- depth 1))))
-         (sort-k-shifted keys p2 sp hi (fx- depth 1))))))
+      ((fx= k n) t)
+      ((let ((f (i32-vec-ref ord k))) (and (fx>= f 0) (fx< f n))) (ord-ok? ord (fx+ k 1) n))
+      (t nil)))
 
-  ;; Sort indices 0..n-1 ascending by (keys[id], id) in O(N log N) time.
-  (def argsort-f64 ((keys f64-vec) (n i64)) -> i32-vec
-    (if (fx<= n 1)
-      (if (fx= n 1) (i32-vec-make 1 0) (i32-vec-make 0 0))
-      (let* (((p0 !i32-vec) (init-shifted-id (i32-vec-make (fx+ n 1) 0) 0 n))
-             (p1 (sort-k-shifted keys p0 1 (fx+ n 1) 48)))
-        (unshift-perm p1 (i32-vec-make n 0) 0 n))))
+  ;; Sorted sweep span records of a ring for exp.spatial_bool's self-intersection sweep. Returns an empty vector
+  ;; unless n is in [0, 8388608], c holds n points, and ord[0..n) is a slot order over [0, n); no input raises.
+  (def ring-span-records ((c f64-vec) (n int) (ord i32-vec)) -> f64-vec
+    (let ((m (to-i64 n)))
+      (if (and (fix-in? n 0 8388608) (fx>= (len c) (fxshl m 1)) (fx>= (len ord) m) (ord-ok? ord 0 m))
+        (ring-spans c m ord 0 (f64-vec-make (fxshl m 2) 0.0))
+        (f64-vec-make 0 0.0))))
+
+  ;; Sorted sweep span records of 4-column edges (ring = rid[f] >> sh) for exp.spatial_bool's crossing sweeps.
+  ;; Returns an empty vector unless e-cnt is in [0, 8388608], sh in [0, 60], ec, rid and ord cover e-cnt edges, and
+  ;; ord[0..e-cnt) is a slot order over [0, e-cnt); no input raises.
+  (def ec-span-records ((ec f64-vec) (rid i32-vec) (sh int) (e-cnt int) (ord i32-vec)) -> f64-vec
+    (let ((m (to-i64 e-cnt)))
+      (if (and (fix-in? e-cnt 0 8388608) (fix-in? sh 0 60) (fx>= (len ec) (fxshl m 2)) (fx>= (len rid) m)
+               (fx>= (len ord) m) (ord-ok? ord 0 m))
+        (ec-spans ec rid (to-i64 sh) m ord 0 (f64-vec-make (fxshl m 2) 0.0))
+        (f64-vec-make 0 0.0))))
 
   ;; Return canonical ring index permutation [0..n-1] sorted in O(N log N) time.
   (def sort-ring-indices ((areas f64-vec) (x0s f64-vec) (y0s f64-vec) (n i64)) -> i32-vec
@@ -1104,43 +1080,42 @@
        (find-all-seeds vxy msegs mcnt head adj (fx+ s 1) seen q seeds nc))
       (t
        (find-comp-one vxy msegs mcnt head adj s
-         (u8-vec-set seen s 1) (i32-vec-set q 0 s) 0 1 s (seg-span vxy msegs s) seeds nc))))
+         (u8-vec-set seen s 1) (i32-vec-set q 0 s) 0 1 s seeds nc))))
 
   ;; Single-component BFS tail-calling directly back into find-all-seeds to preserve !u8-vec / !i32-vec uniqueness.
+  ;; bs is the longest segment seen so far; its span is recomputed (deterministic) rather than carried boxed.
   (def- find-comp-one ((vxy f64-vec) (msegs i32-vec) (mcnt i64) (head i32-vec) (adj i32-vec)
                        (s0 i64) (seen !u8-vec) (q !i32-vec) (qh i64) (qt i64)
-                       (bs i64) (bl f64) (seeds !i32-vec) (nc i64)) -> (values i32-vec i64)
+                       (bs i64) (seeds !i32-vec) (nc i64)) -> (values i32-vec i64)
     (if (fx= qh qt)
       (find-all-seeds vxy msegs mcnt head adj (fx+ s0 1) seen q (i32-vec-set seeds nc bs) (fx+ nc 1))
       (let* ((s (i32-vec-ref q qh))
-             (sp (seg-span vxy msegs s))
-             (bs1 (if (f64> sp bl) s bs))
-             (bl1 (if (f64> sp bl) sp bl))
+             (bs1 (if (f64> (seg-span vxy msegs s) (seg-span vxy msegs bs)) s bs))
              (o (fx+ (fx* 5 s) 1))
              (cu (i32-vec-ref msegs o)) (cv (i32-vec-ref msegs (fx+ o 1))))
-        (find-comp-push vxy msegs mcnt head adj s0 seen q (fx+ qh 1) qt bs1 bl1 seeds nc
+        (find-comp-push vxy msegs mcnt head adj s0 seen q (fx+ qh 1) qt bs1 seeds nc
           (i32-vec-ref head cu) (i32-vec-ref head (fx+ cu 1))
           (i32-vec-ref head cv) (i32-vec-ref head (fx+ cv 1))))))
 
   ;; Enqueue incident unseen segments around cu and cv while preserving affine !seen and !q.
   (def- find-comp-push ((vxy f64-vec) (msegs i32-vec) (mcnt i64) (head i32-vec) (adj i32-vec)
                         (s0 i64) (seen !u8-vec) (q !i32-vec) (qh i64) (qt i64)
-                        (bs i64) (bl f64) (seeds !i32-vec) (nc i64)
+                        (bs i64) (seeds !i32-vec) (nc i64)
                         (lu i64) (hu i64) (lv i64) (hv i64)) -> (values i32-vec i64)
     (cond
       ((fx< lu hu)
        (let ((ns (fxshr (i32-vec-ref adj lu) 1)))
          (if (fx= (u8-vec-ref seen ns) 0)
            (find-comp-push vxy msegs mcnt head adj s0 (u8-vec-set seen ns 1) (i32-vec-set q qt ns)
-             qh (fx+ qt 1) bs bl seeds nc (fx+ lu 1) hu lv hv)
-           (find-comp-push vxy msegs mcnt head adj s0 seen q qh qt bs bl seeds nc (fx+ lu 1) hu lv hv))))
+             qh (fx+ qt 1) bs seeds nc (fx+ lu 1) hu lv hv)
+           (find-comp-push vxy msegs mcnt head adj s0 seen q qh qt bs seeds nc (fx+ lu 1) hu lv hv))))
       ((fx< lv hv)
        (let ((ns (fxshr (i32-vec-ref adj lv) 1)))
          (if (fx= (u8-vec-ref seen ns) 0)
            (find-comp-push vxy msegs mcnt head adj s0 (u8-vec-set seen ns 1) (i32-vec-set q qt ns)
-             qh (fx+ qt 1) bs bl seeds nc lu hu (fx+ lv 1) hv)
-           (find-comp-push vxy msegs mcnt head adj s0 seen q qh qt bs bl seeds nc lu hu (fx+ lv 1) hv))))
-      (t (find-comp-one vxy msegs mcnt head adj s0 seen q qh qt bs bl seeds nc))))
+             qh (fx+ qt 1) bs seeds nc lu hu (fx+ lv 1) hv)
+           (find-comp-push vxy msegs mcnt head adj s0 seen q qh qt bs seeds nc lu hu (fx+ lv 1) hv))))
+      (t (find-comp-one vxy msegs mcnt head adj s0 seen q qh qt bs seeds nc))))
 
   ;; Build balanced CCW half-edge adjacency and discover one longest seed segment per connected component.
   (def build-planar-components ((vxy f64-vec) (v-cnt i64) (msegs i32-vec) (mcnt i64))
@@ -1171,15 +1146,16 @@
       ((2) (and inA (not inB)))
       (else (not (eq inA inB)))))
 
-  ;; Emit directed boundary edges from classified wAR/wBR arrays across all 0..mcnt-1 merged segments.
-  (def- emit-filtered-edges ((msegs i32-vec) (mcnt i64) (wAR i32-vec) (wBR i32-vec) (op i64)
+  ;; Emit directed boundary edges for merged segments 0..mcnt-1 from the right-face windings in propagation
+  ;; state st (lanes 4s+1 and 4s+2).
+  (def- emit-filtered-edges ((msegs i32-vec) (mcnt i64) (st i32-vec) (op i64)
                              (i i64) (out-e !i32-vec) (cap i64)) -> !i32-vec
     (if (or (fx= i mcnt) (fx< (i32-vec-ref out-e 0) 0))
       out-e
       (let* ((o (fx+ (fx* 5 i) 1))
              (cu (i32-vec-ref msegs o)) (cv (i32-vec-ref msegs (fx+ o 1)))
              (dA (i32-vec-ref msegs (fx+ o 2))) (dB (i32-vec-ref msegs (fx+ o 3)))
-             (ra (i32-vec-ref wAR i)) (rb (i32-vec-ref wBR i))
+             (ra (i32-vec-ref st (fx+ (fxshl i 2) 1))) (rb (i32-vec-ref st (fx+ (fxshl i 2) 2)))
              (la (fx+ ra dA)) (lb (fx+ rb dB))
              (outL (eval-op op (not (fx= la 0)) (not (fx= lb 0))))
              (outR (eval-op op (not (fx= ra 0)) (not (fx= rb 0))))
@@ -1188,31 +1164,27 @@
                 ((and outL (not outR)) (ipush2 out-e cu cv cap))
                 ((and (not outL) outR) (ipush2 out-e cv cu cap))
                 (t out-e))))
-        (emit-filtered-edges msegs mcnt wAR wBR op (fx+ i 1) oe1 cap))))
+        (emit-filtered-edges msegs mcnt st op (fx+ i 1) oe1 cap))))
+
+  ;; Read-only inputs of the winding propagation, bundled so the per-step loop carries few parameters.
+  (struct PropCtx (msegs i32-vec) (adj i32-vec) (head i32-vec) (he-pos i32-vec)
+                  (seeds i32-vec) (seed-wa i32-vec) (seed-wb i32-vec) (ncomp i64))
+
+  ;; Mark segment s visited with right-face windings (wa, wb) in propagation state st, whose lanes per segment
+  ;; are [4s] visited, [4s+1] A winding, [4s+2] B winding and [4k+3] BFS queue slot k (inline).
+  (defmacro st-visit (st s wa wb)
+    `(let ((so# (fxshl ,s 2)))
+       (i32-vec-set (i32-vec-set (i32-vec-set ,st so# 1) (fx+ so# 1) ,wa) (fx+ so# 2) ,wb)))
 
   ;; Walk CCW around vertex v starting at p0 propagating (curA, curB) to every incident segment; returns consistent?
-  (def- prop-around-v ((msegs i32-vec) (adj i32-vec) (lo i64) (deg i64) (p0 i64) (step i64)
-                       (curA i64) (curB i64)
-                       (vis !u8-vec) (wAR !i32-vec) (wBR !i32-vec) (q !i32-vec) (qh i64) (qt i64)
-                       (head i32-vec) (he-pos i32-vec)
-                       (seeds i32-vec) (seed-wA i32-vec) (seed-wB i32-vec) (c i64) (ncomp i64)
-                       (side i64) (cur-s i64)) -> (values bool i32-vec i32-vec)
+  (def- prop-around-v ((x PropCtx) (lo i64) (deg i64) (p0 i64) (step i64) (curA i64) (curB i64)
+                       (st !i32-vec) (vw !u8-vec) (qh i64) (qt i64) (c i64) (side i64) (cur-s i64)) -> (values bool i32-vec)
     (if (fx= step deg)
-      (if (fx= side 0)
-        ;; Done propagating around cu of cur-s; now propagate around cv of cur-s from half-edge 2*cur-s + 1.
-        (let* ((o (fx+ (fx* 5 cur-s) 1))
-               (cv (i32-vec-ref msegs (fx+ o 1)))
-               (dA (i32-vec-ref msegs (fx+ o 2))) (dB (i32-vec-ref msegs (fx+ o 3)))
-               (l2 (i32-vec-ref head cv)) (h2 (i32-vec-ref head (fx+ cv 1)))
-               (he1 (fx+ (fxshl cur-s 1) 1)))
-          (prop-around-v msegs adj l2 (fx- h2 l2) (i32-vec-ref he-pos he1) 0
-            (fx+ (i32-vec-ref wAR cur-s) dA) (fx+ (i32-vec-ref wBR cur-s) dB)
-            vis wAR wBR q qh qt head he-pos seeds seed-wA seed-wB c ncomp 1 cur-s))
-        ;; Done propagating around both endpoints of cur-s; pop next BFS segment.
-        (prop-bfs-loop msegs head adj he-pos seeds seed-wA seed-wB c ncomp vis wAR wBR q qh qt))
-      (let* ((rel (fx+ (fx- p0 lo) step))
+      (prop-walk-done x curA curB st vw qh qt c side cur-s)
+      (let* ((msegs (propctx-msegs x))
+             (rel (fx+ (fx- p0 lo) step))
              (idx (fx+ lo (if (fx>= rel deg) (fx- rel deg) rel)))
-             (he (i32-vec-ref adj idx))
+             (he (i32-vec-ref (propctx-adj x) idx))
              (ts (fxshr he 1))
              (fwd (fx= (fxand he 1) 0))
              (o (fx+ (fx* 5 ts) 1))
@@ -1221,39 +1193,73 @@
              (expA (if fwd curA (fx- curA da)))
              (expB (if fwd curB (fx- curB db)))
              (nextA (if fwd (fx+ curA da) (fx- curA da)))
-             (nextB (if fwd (fx+ curB db) (fx- curB db))))
+             (nextB (if fwd (fx+ curB db) (fx- curB db)))
+             (so (fxshl ts 2)))
         (cond
-          ((fx= (u8-vec-ref vis ts) 0)
-           (prop-around-v msegs adj lo deg p0 (fx+ step 1) nextA nextB
-             (u8-vec-set vis ts 1) (i32-vec-set wAR ts expA) (i32-vec-set wBR ts expB)
-             (i32-vec-set q qt ts) qh (fx+ qt 1) head he-pos seeds seed-wA seed-wB c ncomp side cur-s))
-          ((and (fx= (i32-vec-ref wAR ts) expA) (fx= (i32-vec-ref wBR ts) expB))
-           (prop-around-v msegs adj lo deg p0 (fx+ step 1) nextA nextB
-             vis wAR wBR q qh qt head he-pos seeds seed-wA seed-wB c ncomp side cur-s))
-          (t (values nil wAR wBR))))))
+          ((fx= (i32-vec-ref st so) 0)
+           (prop-around-v x lo deg p0 (fx+ step 1) nextA nextB
+             (i32-vec-set (st-visit st ts expA expB) (fx+ (fxshl qt 2) 3) ts) vw qh (fx+ qt 1) c side cur-s))
+          ((and (fx= (i32-vec-ref st (fx+ so 1)) expA) (fx= (i32-vec-ref st (fx+ so 2)) expB))
+           (prop-around-v x lo deg p0 (fx+ step 1) nextA nextB st vw qh qt c side cur-s))
+          (t (values nil st))))))
 
-  ;; BFS loop propagating exact winding numbers through component c, then advancing to c + 1.
-  (def- prop-bfs-loop ((msegs i32-vec) (head i32-vec) (adj i32-vec) (he-pos i32-vec)
-                       (seeds i32-vec) (seed-wA i32-vec) (seed-wB i32-vec) (c i64) (ncomp i64)
-                       (vis !u8-vec) (wAR !i32-vec) (wBR !i32-vec) (q !i32-vec) (qh i64) (qt i64))
-    -> (values bool i32-vec i32-vec)
+  ;; Ends the walk around endpoint side of cur-s at (curA, curB). The vertex is marked walked (vw) only when the
+  ;; walk returned to its start windings (zero net flux): then every incident segment already holds the winding any
+  ;; later walk would expect, so a later walk could neither assign, enqueue nor fail and is skipped. An unbalanced
+  ;; vertex stays unmarked and is walked again, exactly as without the skip.
+  (def- prop-walk-done ((x PropCtx) (curA i64) (curB i64) (st !i32-vec) (vw !u8-vec)
+                        (qh i64) (qt i64) (c i64) (side i64) (cur-s i64)) -> (values bool i32-vec)
+    (let* ((msegs (propctx-msegs x))
+           (o (fx+ (fx* 5 cur-s) 1))
+           (v (i32-vec-ref msegs (fx+ o side)))
+           (so (fxshl cur-s 2))
+           (sa (fx+ (i32-vec-ref st (fx+ so 1)) (if (fx= side 0) 0 (i32-vec-ref msegs (fx+ o 2)))))
+           (sb (fx+ (i32-vec-ref st (fx+ so 2)) (if (fx= side 0) 0 (i32-vec-ref msegs (fx+ o 3)))))
+           ((vw1 !u8-vec) (if (and (fx= curA sa) (fx= curB sb)) (u8-vec-set vw v 1) vw)))
+      (if (fx= side 0)
+        (prop-side1 x st vw1 qh qt c cur-s)
+        (prop-bfs-loop x c st vw1 qh qt))))
+
+  ;; Walks around cv of cur-s from half-edge 2*cur-s + 1 unless cv is already marked walked.
+  (def- prop-side1 ((x PropCtx) (st !i32-vec) (vw !u8-vec) (qh i64) (qt i64) (c i64) (cur-s i64))
+    -> (values bool i32-vec)
+    (let* ((msegs (propctx-msegs x))
+           (o (fx+ (fx* 5 cur-s) 1))
+           (cv (i32-vec-ref msegs (fx+ o 1))))
+      (if (fx= (u8-vec-ref vw cv) 0)
+        (let* ((head (propctx-head x))
+               (l2 (i32-vec-ref head cv)) (h2 (i32-vec-ref head (fx+ cv 1)))
+               (so (fxshl cur-s 2)))
+          (prop-around-v x l2 (fx- h2 l2) (i32-vec-ref (propctx-he-pos x) (fx+ (fxshl cur-s 1) 1)) 0
+            (fx+ (i32-vec-ref st (fx+ so 1)) (i32-vec-ref msegs (fx+ o 2)))
+            (fx+ (i32-vec-ref st (fx+ so 2)) (i32-vec-ref msegs (fx+ o 3)))
+            st vw qh qt c 1 cur-s))
+        (prop-bfs-loop x c st vw qh qt))))
+
+  ;; BFS loop propagating exact winding numbers through component c, then advancing to c + 1. A component seed
+  ;; overwrites its segment's windings (as the original propagation did), so its endpoints are unmarked first:
+  ;; a changed seed winding is then checked against its neighbours exactly as without the vertex skip.
+  (def- prop-bfs-loop ((x PropCtx) (c i64) (st !i32-vec) (vw !u8-vec) (qh i64) (qt i64)) -> (values bool i32-vec)
     (if (fx< qh qt)
-      (let* ((s (i32-vec-ref q qh))
-             (o (fx+ (fx* 5 s) 1))
-             (cu (i32-vec-ref msegs o))
-             (lo (i32-vec-ref head cu)) (hi (i32-vec-ref head (fx+ cu 1)))
-             (he0 (fxshl s 1)))
-        (prop-around-v msegs adj lo (fx- hi lo) (i32-vec-ref he-pos he0) 0
-          (i32-vec-ref wAR s) (i32-vec-ref wBR s)
-          vis wAR wBR q (fx+ qh 1) qt head he-pos seeds seed-wA seed-wB c ncomp 0 s))
+      (let* ((s (i32-vec-ref st (fx+ (fxshl qh 2) 3)))
+             (cu (i32-vec-ref (propctx-msegs x) (fx+ (fx* 5 s) 1))))
+        (if (fx= (u8-vec-ref vw cu) 0)
+          (let* ((head (propctx-head x))
+                 (lo (i32-vec-ref head cu)) (hi (i32-vec-ref head (fx+ cu 1)))
+                 (so (fxshl s 2)))
+            (prop-around-v x lo (fx- hi lo) (i32-vec-ref (propctx-he-pos x) (fxshl s 1)) 0
+              (i32-vec-ref st (fx+ so 1)) (i32-vec-ref st (fx+ so 2)) st vw (fx+ qh 1) qt c 0 s))
+          (prop-side1 x st vw (fx+ qh 1) qt c s)))
       (let ((nc (fx+ c 1)))
-        (if (fx>= nc ncomp)
-          (values t wAR wBR)
-          (let ((s0 (i32-vec-ref seeds nc))
-                (wa0 (i32-vec-ref seed-wA nc)) (wb0 (i32-vec-ref seed-wB nc)))
-            (prop-bfs-loop msegs head adj he-pos seeds seed-wA seed-wB nc ncomp
-              (u8-vec-set vis s0 1) (i32-vec-set wAR s0 wa0) (i32-vec-set wBR s0 wb0)
-              (i32-vec-set q 0 s0) 0 1))))))
+        (if (fx>= nc (propctx-ncomp x))
+          (values t st)
+          (let* ((s0 (i32-vec-ref (propctx-seeds x) nc))
+                 (o0 (fx+ (fx* 5 s0) 1))
+                 (msegs (propctx-msegs x)))
+            (prop-bfs-loop x nc
+              (i32-vec-set (st-visit st s0 (i32-vec-ref (propctx-seed-wa x) nc) (i32-vec-ref (propctx-seed-wb x) nc)) 3 s0)
+              (u8-vec-set (u8-vec-set vw (i32-vec-ref msegs o0) 0) (i32-vec-ref msegs (fx+ o0 1)) 0)
+              0 1))))))
 
   ;; Propagate exact integer winding from component seeds and emit surviving boolean boundary edges.
   (def propagate-and-filter ((msegs i32-vec) (mcnt i64) (head i32-vec) (adj i32-vec) (he-pos i32-vec)
@@ -1261,17 +1267,16 @@
                              (op i64) (out-cap i64)) -> (values bool i32-vec)
     (if (or (fx= mcnt 0) (fx= ncomp 0))
       (values t (i32-vec-make 1 0))
-      (let ((s0 (i32-vec-ref seeds 0))
-            (wa0 (i32-vec-ref seed-wA 0)) (wb0 (i32-vec-ref seed-wB 0)))
-        (bind ((ok bool) (wAR i32-vec) (wBR i32-vec))
-          (prop-bfs-loop msegs head adj he-pos seeds seed-wA seed-wB 0 ncomp
-            (u8-vec-set (u8-vec-make mcnt 0) s0 1)
-            (i32-vec-set (i32-vec-make mcnt 0) s0 wa0)
-            (i32-vec-set (i32-vec-make mcnt 0) s0 wb0)
-            (i32-vec-set (i32-vec-make mcnt 0) 0 s0) 0 1)
+      (let* ((s0 (i32-vec-ref seeds 0))
+             (x (make-propctx msegs adj head he-pos seeds seed-wA seed-wB ncomp))
+             ((st0 !i32-vec) (i32-vec-make (fxshl mcnt 2) 0)))
+        (bind ((ok bool) (st i32-vec))
+          (prop-bfs-loop x 0
+            (i32-vec-set (st-visit st0 s0 (i32-vec-ref seed-wA 0) (i32-vec-ref seed-wB 0)) 3 s0)
+            (u8-vec-make (fx- (len head) 1) 0) 0 1)
           (if (not ok)
             (values nil (i32-vec-make 1 0))
-            (values t (emit-filtered-edges msegs mcnt wAR wBR op 0
+            (values t (emit-filtered-edges msegs mcnt st op 0
                         (i32-vec-make (fx+ (fxshl mcnt 1) 1) 0) out-cap)))))))
 
   ;; Exact winding below non-vertical snapped segment s0 directly over crossing-free snapped msegs.

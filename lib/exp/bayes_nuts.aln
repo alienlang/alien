@@ -13,6 +13,31 @@
   ;; Narrows an erased reader value only after validating its representation.
   (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
 
+  ;; Inline finite test; calling the exported b/finite? would box its f64 argument on every lane (inline).
+  (defmacro fin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+
+  ;; Inline non-strict comparison that is false on NaN, mirroring b/ge? without a boxed call (inline).
+  (defmacro ge? (x y) `(let ((x# ,x) (y# ,y)) (or (f64> x# y#) (f64= x# y#))))
+
+  ;; Inline clamp of a finite value to [lo, hi], mirroring b/clamp without boxing (inline).
+  (defmacro clamp (x lo hi) `(let ((x# ,x) (lo# ,lo) (hi# ,hi)) (cond ((f64< x# lo#) lo#) ((f64> x# hi#) hi#) (t x#))))
+
+  ;; True when every lane of v[i..n) is finite; an unboxed local copy of b/finite-vector? for the integrator.
+  (def- fin-vec? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx= i n) t) ((fin? (f64-vec-ref v i)) (fin-vec? v (fx+ i 1) n)) (t nil)))
+
+  ;; Same reflected uniform as b/uniform, rebuilt from the fixnum b/bits60 so that no f64 crosses a module call.
+  (def- unif ((s rng/PropRng)) -> f64 (f64- 1.0 (f64/ (f64 (fxshr (b/bits60 s) 7)) 9007199254740992.0)))
+
+  ;; exp(d) with exp(+-0.0) = 1.0 taken directly; exp.ml.math_pure returns exactly 1.0 there, so values are unchanged.
+  ;; The exact d * 1.0 copy keeps d itself on the unboxed calling convention.
+  (def- exp0 ((d f64)) -> f64 (if (f64= d 0.0) 1.0 (m/exp (f64* d 1.0))))
+
+  ;; Fresh x + a * y in the exact lane order of b/axpy, without a cross-module call.
+  (def- axpy! ((x f64-vec) (y f64-vec) (a f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (axpy! x y a (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref x i) (f64* a (f64-vec-ref y i)))))))
+
   ;; Constructs a bounded shared inference budget.
   (def bayes-limits ((cells int) (work int)) -> (r/Result BayesLimits str) (b/bayes-limits cells work))
 
@@ -78,29 +103,42 @@
 
   ;; Validates a user gradient before the integrator treats it as a packed increment.
   (def- evaluate ((target b/GaussianTarget) (q f64-vec) (p f64-vec)) -> (r/Option Phase)
-    (if (not (and (b/finite-vector? q) (b/finite-vector? p))) (r/None)
-      (let ((y (funcall target q)))
-        (if (and (b/finite? (car y)) (fx= (len q) (len (cdr y))) (b/finite-vector? (cdr y)))
-          (r/Some (make-Phase q p (car y) (cdr y))) (r/None)))))
+    (if (not (and (fin-vec? q 0 (len q)) (fin-vec? p 0 (len p)))) (r/None)
+      (let* ((y (funcall target q)) (lp (car y)) (g (cdr y)))
+        (if (and (fin? lp) (fx= (len q) (len g)) (fin-vec? g 0 (len g)))
+          (r/Some (make-Phase q p lp g)) (r/None)))))
 
-  ;; Fuses the first half kick and drift while keeping their rounding order explicit.
-  (def- kick-drift! ((q f64-vec) (p f64-vec) (g f64-vec) (metric f64-vec) (eps f64) (half f64)
-                     (i i64) (n i64) (next !f64-vec) (kick !f64-vec)) -> (pair f64-vec f64-vec)
-    (if (fx= i n) (cons next kick)
-      (let* ((v (f64+ (f64-vec-ref p i) (f64* half (f64-vec-ref g i))))
-             (x (f64+ (f64-vec-ref q i) (f64* eps (f64* (f64-vec-ref metric i) v)))))
-        (kick-drift! q p g metric eps half (fx+ i 1) n (f64-vec-set next i x) (f64-vec-set kick i v)))))
+  ;; First half kick p + half * g into a fresh momentum vector, one lane at a time.
+  (def- half-kick! ((p f64-vec) (g f64-vec) (half f64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (len out)) out
+      (half-kick! p g half (fx+ i 1) (f64-vec-set out i (f64+ (f64-vec-ref p i) (f64* half (f64-vec-ref g i)))))))
 
-  ;; Takes a signed, symmetric kick-drift-kick step or rejects a nonfinite trajectory.
+  ;; Drift q + eps * (metric * v) with the integrator's rounding order, reading the lent half-kicked momentum v.
+  (def- drift! ((q f64-vec) (v &f64-vec) (metric f64-vec) (eps f64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (len out)) out
+      (drift! q v metric eps (fx+ i 1)
+        (f64-vec-set out i (f64+ (f64-vec-ref q i) (f64* eps (f64* (f64-vec-ref metric i) (f64-vec-ref v i))))))))
+
+  ;; Second half kick v + half * g, updating the uniquely owned momentum in place. z accumulates x - x for the
+  ;; half-kicked momentum, the gradient and the result, so it stays 0.0 exactly when every lane of all three is finite.
+  (def- kick-in! ((v !f64-vec) (g f64-vec) (half f64) (i i64) (z f64)) -> (values f64-vec f64)
+    (if (fx= i (len v)) (values v z)
+      (let* ((a (f64-vec-ref v i)) (b (f64-vec-ref g i))
+             (x (f64+ a (f64* half b))))
+        (kick-in! (f64-vec-set v i x) g half (fx+ i 1) (f64+ z (f64+ (f64+ (f64- a a) (f64- b b)) (f64- x x)))))))
+
+  ;; Takes a signed, symmetric kick-drift-kick step or rejects a nonfinite trajectory, with the same checks as
+  ;; evaluate; the half-kicked momentum never escapes, so the closing kick updates it in place and folds the
+  ;; momentum and gradient finiteness checks into its pass (a nonfinite half kick already makes next nonfinite).
   (def- integrate ((target b/GaussianTarget) (x Phase) (metric f64-vec) (eps f64)) -> (r/Option Phase)
     (let* ((h (f64* 0.5 eps)) (q (phase-q x)) (n (len q))
-           (drift (kick-drift! q (phase-p x) (phase-grad x) metric eps h 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
-           (next (car drift)) (p (cdr drift)))
-      (match (evaluate target next p)
-        ((r/None) (r/None))
-        ((r/Some y)
-         (let ((v (b/axpy p (phase-grad y) h)))
-           (if (b/finite-vector? v) (r/Some (make-Phase next v (phase-logp y) (phase-grad y))) (r/None)))))))
+           ((v !f64-vec) (half-kick! (phase-p x) (phase-grad x) h 0 (f64-vec-make n 0.0)))
+           (next (drift! q v metric eps 0 (f64-vec-make n 0.0))))
+      (if (not (fin-vec? next 0 n)) (r/None)
+        (let* ((y (funcall target next)) (lp (car y)) (g (cdr y)))
+          (if (not (and (fin? lp) (fx= n (len g)))) (r/None)
+            (bind ((w f64-vec) (z f64)) (kick-in! v g h 0 0.0)
+              (if (f64= z 0.0) (r/Some (make-Phase next w lp g)) (r/None))))))))
 
   ;; Rejects nonpositive inverse masses without taking square roots or reciprocals.
   (def- metric? ((v f64-vec) (i i64) (n i64)) -> bool
@@ -146,23 +184,30 @@
       (metric-dot rho p v (fx+ i 1) n
         (f64+ acc (f64* (f64-vec-ref rho i) (f64* (f64-vec-ref p i) (f64-vec-ref v i)))))))
 
-  ;; Tests both endpoint velocities in one pass, fusing the partial momentum sum when present.
-  (def- forward-dot? ((rho f64-vec) (extra f64-vec) (add bool) (pm f64-vec) (pp f64-vec) (v f64-vec)
-                       (i i64) (n i64) (left f64) (right f64)) -> bool
+  ;; Stan's no-turn test: both endpoint velocity products finite and strictly positive.
+  (defmacro fwd-ok? (l r) `(let ((l# ,l) (r# ,r)) (and (fin? l#) (fin? r#) (f64> l# 0.0) (f64> r# 0.0))))
+
+  ;; All three no-turn tests of a merge in one pass over the lanes: rho against (lm, rp), rho_l + rm against
+  ;; (lm, rm) and lp + rho_r against (lp, rp), each sum accumulated in the same order as a separate pass.
+  (def- turn3? ((rho f64-vec) (rl f64-vec) (rr f64-vec) (lm f64-vec) (lp f64-vec) (rm f64-vec) (rp f64-vec)
+                (v f64-vec) (i i64) (n i64) (a1 f64) (b1 f64) (a2 f64) (b2 f64) (a3 f64) (b3 f64)) -> bool
     (if (fx= i n)
-      (and (b/finite? left) (b/finite? right) (f64> left 0.0) (f64> right 0.0))
-      (let* ((r (f64-vec-ref rho i)) (z (if add (f64+ r (f64-vec-ref extra i)) r)) (a (f64-vec-ref v i)))
-        (forward-dot? rho extra add pm pp v (fx+ i 1) n
-          (f64+ left (f64* z (f64* (f64-vec-ref pm i) a)))
-          (f64+ right (f64* z (f64* (f64-vec-ref pp i) a)))))))
+      (and (fwd-ok? a1 b1) (fwd-ok? a2 b2) (fwd-ok? a3 b3))
+      (let* ((w (f64-vec-ref v i))
+             (vlm (f64* (f64-vec-ref lm i) w)) (vlp (f64* (f64-vec-ref lp i) w))
+             (vrm (f64* (f64-vec-ref rm i) w)) (vrp (f64* (f64-vec-ref rp i) w))
+             (z1 (f64-vec-ref rho i))
+             (z2 (f64+ (f64-vec-ref rl i) (f64-vec-ref rm i)))
+             (z3 (f64+ (f64-vec-ref lp i) (f64-vec-ref rr i))))
+        (turn3? rho rl rr lm lp rm rp v (fx+ i 1) n
+          (f64+ a1 (f64* z1 vlm)) (f64+ b1 (f64* z1 vrp))
+          (f64+ a2 (f64* z2 vlm)) (f64+ b2 (f64* z2 vrm))
+          (f64+ a3 (f64* z3 vlp)) (f64+ b3 (f64* z3 vrp))))))
 
   ;; Applies all three Stan no-turn tests without materializing the two partial sums.
   (def- merge-forward? ((left Tree) (right Tree) (rho f64-vec) (v f64-vec)) -> bool
-    (let ((n (len v)) (lm (phase-p (tree-lo left))) (lp (phase-p (tree-hi left)))
-          (rm (phase-p (tree-lo right))) (rp (phase-p (tree-hi right))))
-      (and (forward-dot? rho rho nil lm rp v 0 n 0.0 0.0)
-           (forward-dot? (tree-rho left) rm t lm rm v 0 n 0.0 0.0)
-           (forward-dot? lp (tree-rho right) t lp rp v 0 n 0.0 0.0))))
+    (turn3? rho (tree-rho left) (tree-rho right) (phase-p (tree-lo left)) (phase-p (tree-hi left))
+      (phase-p (tree-lo right)) (phase-p (tree-hi right)) v 0 (len v) 0.0 0.0 0.0 0.0 0.0 0.0))
 
   ;; Records a divergence once per transition while keeping all visited acceptance contributions.
   (def- invalid-leaf ((x Phase)) -> Tree (make-Tree x x x (phase-p x) 0.0 0.0 0.0 1 t nil))
@@ -175,19 +220,20 @@
        (let* ((p (phase-p y)) (v (orbit-metric o))
               (kin (f64* 0.5 (metric-dot p p v 0 (len v) 0.0)))
               (w (f64+ (f64- (phase-logp y) (orbit-logp o)) (f64- (orbit-kinetic o) kin))))
-         (if (not (b/finite? w)) (invalid-leaf y)
-           (let ((a (if (b/ge? w 0.0) 1.0 (m/exp w))))
-             (make-Tree y y y p w 1.0 a 1 (f64< w -1000.0) (b/ge? w -1000.0))))))))
+         (if (not (fin? w)) (invalid-leaf y)
+           (let ((a (if (ge? w 0.0) 1.0 (m/exp w))))
+             (make-Tree y y y p w 1.0 a 1 (f64< w -1000.0) (ge? w -1000.0))))))))
 
   ;; Combines subtree masses relative to the larger log peak, never exponentiating either raw weight.
   (def- merge-tree ((old Tree) (new Tree) (left Tree) (right Tree) (v f64-vec)
                     (s rng/PropRng) (outer bool)) -> Tree
     (let* ((a (tree-peak old)) (z (tree-peak new)) (peak (if (f64> a z) a z))
-           (u (f64* (tree-mass old) (m/exp (f64- a peak))))
-           (w (f64* (tree-mass new) (m/exp (f64- z peak)))) (mass (f64+ u w))
-           (den (if outer u mass)) (pick (if (or (b/ge? w den) (f64< (f64* (b/uniform s) den) w))
+           (u (f64* (tree-mass old) (exp0 (f64- a peak))))
+           (w (f64* (tree-mass new) (exp0 (f64- z peak)))) (mass (f64+ u w))
+           (den (if outer u mass)) (pick (if (or (ge? w den) (f64< (f64* (unif s) den) w))
                                           (tree-pick new) (tree-pick old)))
-           (rho (b/axpy (tree-rho left) (tree-rho right) 1.0)))
+           (n (len v))
+           (rho (axpy! (tree-rho left) (tree-rho right) 1.0 0 n (f64-vec-make n 0.0))))
       (make-Tree (tree-lo left) (tree-hi right) pick rho peak mass (f64+ (tree-alpha old) (tree-alpha new))
         (fx+ (tree-steps old) (tree-steps new)) nil (merge-forward? left right rho v))))
 
@@ -211,35 +257,34 @@
     (if (or (fx= i cap) (not (tree-valid old)))
       (cons (make-Move (tree-pick old) (f64/ (tree-alpha old) (f64 (tree-steps old)))
               (tree-diverged old) (and (fx= i cap) (tree-valid old))) s)
-      (let* ((back (f64< (b/uniform s) 0.5)) (start (if back (tree-lo old) (tree-hi old)))
+      (let* ((back (f64< (unif s) 0.5)) (start (if back (tree-lo old) (tree-hi old)))
              (b (build-tree start o (if back (f64- 0.0 eps) eps) i (rng/rng-next s) back)) (new (car b)))
         (if (not (tree-valid new)) (double (reject-tree old new) o eps (fx+ i 1) cap (cdr b))
           (double (merge-tree old new (if back new old) (if back old new) (orbit-metric o) (cdr b) t)
             o eps (fx+ i 1) cap (rng/rng-next (cdr b)))))))
 
-  ;; Refreshes each momentum from N(0, M), consuming exactly two RNG words per lane.
-  (def- momentum! ((metric f64-vec) (i i64) (n i64) (s rng/PropRng) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
-    (if (fx= i n) (cons out s)
-      (momentum! metric (fx+ i 1) n (rng/rng-next (rng/rng-next s))
-        (f64-vec-set out i (f64/ (b/normal s) (f64sqrt (f64-vec-ref metric i)))))))
+  ;; Scales standard normals z by the inverse square-root masses: one N(0, M) momentum lane per pair of RNG words.
+  (def- momentum! ((metric f64-vec) (z f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (momentum! metric z (fx+ i 1) n (f64-vec-set out i (f64/ (f64-vec-ref z i) (f64sqrt (f64-vec-ref metric i)))))))
 
   ;; Starts a trajectory at its initial state with unit relative probability mass.
   (def- move ((target b/GaussianTarget) (x Phase) (metric f64-vec) (eps f64) (depth i64) (s rng/PropRng)) -> (pair Move rng/PropRng)
-    (let* ((n (len metric)) (p* (momentum! metric 0 n s (f64-vec-make n 0.0))) (p (car p*))
+    (let* ((n (len metric)) (z* (b/normal-vec s n)) (p (momentum! metric (car z*) 0 n (f64-vec-make n 0.0)))
            (k (f64* 0.5 (metric-dot p p metric 0 n 0.0)))
            (start (make-Phase (phase-q x) p (phase-logp x) (phase-grad x))))
       (double (make-Tree start start start p 0.0 1.0 0.0 0 nil t)
-        (make-Orbit target metric (phase-logp x) k) eps 0 depth (cdr p*))))
+        (make-Orbit target metric (phase-logp x) k) eps 0 depth (cdr z*))))
 
   ;; Restarts dual averaging after an inverse-mass change.
   (def- average-start ((eps f64)) -> Average
-    (let ((v (b/clamp (m/log eps) -20.0 8.0))) (make-Average (f64+ v 2.302585092994046) 0.0 v 0)))
+    (let ((v (clamp (m/log eps) -20.0 8.0))) (make-Average (f64+ v 2.302585092994046) 0.0 v 0)))
 
   ;; Updates log epsilon and its t^-0.75 running average.
   (def- adapt-step ((a Average) (alpha f64) (target f64)) -> (pair Average f64)
     (let* ((i (fx+ 1 (average-n a))) (n (f64 i)) (eta (f64/ 1.0 (f64+ n 10.0)))
            (err (f64+ (f64* (f64- 1.0 eta) (average-error a)) (f64* eta (f64- target alpha))))
-           (v (b/clamp (f64- (average-center a) (f64* (f64/ (f64sqrt n) 0.05) err)) -20.0 8.0))
+           (v (clamp (f64- (average-center a) (f64* (f64/ (f64sqrt n) 0.05) err)) -20.0 8.0))
            (w (f64/ 1.0 (f64sqrt (f64* n (f64sqrt n)))))
            (avg (f64+ (f64* w v) (f64* (f64- 1.0 w) (average-log-step a)))))
       (cons (make-Average (average-center a) err avg i) (m/exp v))))
@@ -272,7 +317,7 @@
              (var (f64/ (f64-vec-ref (window-m2 w) i) (f64- c 1.0)))
              (v (f64+ (f64* (f64/ c den) var) (f64/ 0.005 den))))
         (estimate! w old (fx+ i 1) n (f64-vec-set out i
-          (if (b/positive? v) (b/clamp v 1e-8 1e8) (f64-vec-ref old i)))))))
+          (if (and (fin? v) (f64> v 0.0)) (clamp v 1e-8 1e8) (f64-vec-ref old i)))))))
 
   ;; Doubles successive slow windows like Stan, folding the remainder into this window only when the
   ;; following doubled window would not fit (a remainder of exactly two spans keeps its own window).
