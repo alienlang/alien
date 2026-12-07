@@ -540,7 +540,8 @@
       (let ((v (f64* -2.0 (f64* (f64- (f32-vec-ref queries (fx+ qoff j)) (f64-vec-ref mu j)) scale))))
         (fill-shifted-q! queries qoff mu scale (fx+ j 1) dim (f32-vec-set qbuf j v)))))
 
-  ;; Checks the provable exactness certificate after computing exact f64 distances on kcand candidates.
+  ;; Checks the provable exactness certificate after computing exact f64 distances on kcand candidates; for L2 it
+  ;; also budgets binary64 rounding of lb and of every exact distance (scale |q|^2), so far queries keep f64 ties.
   (def- cert-passes? ((ctx ExactCtx) (qn2-eff f64) (kw f64) (dk f64)) -> bool
     (let ((mc (exactctx-mc ctx))
           (d (exactctx-dim ctx))
@@ -553,8 +554,10 @@
          (let* ((eps (f64* (f64 (fx+ d 16)) 2.384185791015625e-7))
                 (delta (f64* eps (f64+ (f64* rmax rmax) (f64* 2.0 (f64* (f64sqrt qn2-eff) rmax)))))
                 (lb (f64- (f64+ qn2-eff kw) delta))
-                (dk-s (f64* dk (f64* sc sc))))
-           (and (h/ann-finite? lb) (f64> lb dk-s))))
+                (dk-s (f64* dk (f64* sc sc)))
+                (mag (f64+ (f64+ qn2-eff (if (f64< kw 0.0) (f64- 0.0 kw) kw)) (f64+ delta dk-s)))
+                (tau (f64* mag (f64* (f64 (fx+ d 8)) 2.220446049250313e-16))))
+           (and (h/ann-finite? lb) (h/ann-finite? tau) (f64> lb (f64+ dk-s tau)))))
         ((fx= mc 1)
          (let* ((delta (f64* (f64 (fx+ d 24)) 2.384185791015625e-7))
                 (lb (f64- (f64+ 1.0 kw) delta)))
