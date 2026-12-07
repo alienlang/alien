@@ -7174,8 +7174,10 @@ fn xa_acr_upb_zc_write_routines() -> Val {
                                 sym("or"),
                                 vec![sym("=="), sym("rc"), -1000],
                                 vec![sym("=="), sym("rc"), -11],
+                                vec![sym("=="), sym("rc"), -12],
                                 vec![sym("=="), sym("rc"), -22],
-                                vec![sym("=="), sym("rc"), -95]
+                                vec![sym("=="), sym("rc"), -95],
+                                vec![sym("=="), sym("rc"), -105]
                             ],
                             vec![
                                 sym("progn"),

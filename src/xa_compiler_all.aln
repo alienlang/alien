@@ -297326,7 +297326,9 @@ oF U2 ^ !oF0 xA8w
     (xa-sb-put "rt_acr_signal_sleeping_peer" nil)
     (xa-sb-put "rt_acr_wake_batch_on_worker" (list "i64"))
     (xa-sb-put "rt_acr_dio_stat_fd" (list "i64"))
-    (xa-sb-put "rt_acr_dio_detach_cstr" (list "i64" "i64"))))
+    (xa-sb-put "rt_acr_dio_detach_cstr" (list "i64" "i64"))
+    (xa-sb-put "rt_acr_pagesz" (list "i64"))
+    (xa-sb-put "rt_acr_madvise" (list "i64"))))
 
 ;; Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,
 ;; ASM root signatures, AArch64 ASM labels, bclo mappings, and privileged AIR verification.
@@ -306484,7 +306486,8 @@ oF U2 ^ !oF0 xA8w
                         (if (!= (load i64 (i64->ptr w) 200) 0) (set! p 0)))
                       (call-void "rt_spin_unlock" (and sb -2)))))
                 (call-void "rt_acr_upb_stg_put" p)))
-            (if (or (== rc -1000) (== rc -11) (== rc -22) (== rc -95))
+            ;; -ENOMEM (-12) / -ENOBUFS (-105): RLIMIT_MEMLOCK or optmem_max rejected zero-copy pinning with 0 bytes written.
+            (if (or (== rc -1000) (== rc -11) (== rc -12) (== rc -22) (== rc -95) (== rc -105))
               (progn
                 (set! result (call "rt_acr_zc_sync" th fd data off deadline))
                 (break)))

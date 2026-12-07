@@ -6609,8 +6609,10 @@ function xaAcrUpbZcWriteRoutines() {
                 sym("or"),
                 [sym("=="), sym("rc"), -1000n],
                 [sym("=="), sym("rc"), -11n],
+                [sym("=="), sym("rc"), -12n],
                 [sym("=="), sym("rc"), -22n],
-                [sym("=="), sym("rc"), -95n]
+                [sym("=="), sym("rc"), -95n],
+                [sym("=="), sym("rc"), -105n]
               ],
               [
                 sym("progn"),
