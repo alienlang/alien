@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-exp test-web test-mvc test-acr test-acr-a64 verify-acr verify-mvc verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-exp test-web test-mvc test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -917,6 +917,14 @@ verify-wave6: build/alien-compiler build/alien build/alien-run
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/web/AlienWebWave6Safety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebWave6Safety.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave6Safety.lean
+
+# Verify the AlienOS Layer-0 microkernel Lean 4 formal proofs in bench/verify/os/ (Init-only, 0 sorry,
+# 0 custom axioms, 100% #print axioms audited) and the pure-Alien --verify extraction of os_spec_extract.aln.
+# FAILS, exit 1, if lean is missing from PATH.
+verify-os: build/alien-compiler build/alien build/alien-lean build/alien-verify build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tests/run_os_formal_test.aln --require-lean
 
 # Regenerate the checked-in extracted crypto bridge modules (bench/verify/crypto/*Extracted.lean) from their lib/exp
 # sources with alien --expand-macros + alien-lean --roots (the module/source/roots table lives in run_verify.aln).
