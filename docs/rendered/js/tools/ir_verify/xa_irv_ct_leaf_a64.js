@@ -205,6 +205,15 @@ function xclA64Dpi(w) {
     }
   } else if ((k === 3n)) {
     return xclBad(4n, "add/sub immediate with tags");
+  } else if (((k === 6n) &&
+    (xclAb(w, 29n, 3n) === 6n) &&
+    (xclAb(w, 16n, 7n) === 64n) &&
+    (xclAb(w, 10n, 6n) <= 30n))) {
+    return vecSet(
+      xclIns(4n, 16n, xclAz(rd), xclAz(rn), null, -1n, "ubfx lo"),
+      9n,
+      al_wrap((al_wrap((2n << (xclAb(w, 10n, 6n) & 63n))) - 1n))
+    );
   } else if ((k === 6n)) {
     return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), ((xclAb(w, 29n, 2n) === 1n) ? xclAz(rd) : null)), "bitfield");
   } else {
@@ -235,7 +244,13 @@ function xclA64Dpr(w) {
       }
     } else if ((opc === 3n)) {
       return xclA4(cons(80n, xclAz(rd)), xavAppendFast(xclAz(rn), xclAz(rm)), "ands");
-    } else if (((opc === 1n) && (nb === 0n) && (!(rn === rm)) && (!(rn === 31n)) && (!(rm === 31n)))) {
+    } else if (((opc === 1n) &&
+      (nb === 0n) &&
+      al_truthy(sh0) &&
+      (xclAb(w, 31n, 1n) === 1n) &&
+      (!(rn === rm)) &&
+      (!(rn === 31n)) &&
+      (!(rm === 31n)))) {
       return xclVd(xclA4(xclAz(rd), [rn, rm], "orr"));
     } else {
       return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "logic");
@@ -460,7 +475,9 @@ function xclA64Simd(w) {
     return xclA4([rd], [rd, rn, rm], "sha256 3-reg");
   } else if (((w & 4294839296n) === 1579681792n)) {
     return xclA4([rd], [rd, rn], "sha256su0");
-  } else if (((w & 4292915200n) === 3462430720n)) {
+  } else if (((w & 4292934656n) === 3462433792n)) {
+    return xclA4([rd], [rn, rm], "rax1");
+  } else if ((((w & 4292931584n) === 3462430720n) && (xclAb(w, 10n, 2n) <= 2n))) {
     return xclA4([rd], [rd, rn, rm], "sha512 3-reg");
   } else if (((w & 4294963200n) === 3468722176n)) {
     return xclA4([rd], [rd, rn], "sha512su0");
@@ -677,8 +694,71 @@ function xclUnitCases() {
       "",
       "rt_aead_aes128_gcm_hw"
     ],
+    [
+      "aarch64",
+      "010440f9 240040f9 250440f9 8400052a 240000b4 c0035fd6",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_aes128_gcm_hw"
+    ],
+    [
+      "aarch64",
+      "010440f9 240040f9 250440f9 84fc45aa 240000b4 c0035fd6",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_aes128_gcm_hw"
+    ],
+    [
+      "aarch64",
+      "010440f9 240040f9 250440f9 840005aa 24000034 c0035fd6",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_aes128_gcm_hw"
+    ],
+    [
+      "aarch64",
+      "010440f9 240040f9 250440f9 840005aa 24000036 c0035fd6",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_aes128_gcm_hw"
+    ],
+    [
+      "aarch64",
+      "010440f9 240040f9 250440f9 400000b4 840005aa 240000b4 c0035fd6",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_aes128_gcm_hw"
+    ],
     ["aarch64", "0000c03d 2028a14e c0035fd6", null, "secret left in v0"],
     ["aarch64", "0000c03d 2040a14e c0035fd6", null, "secret left in v0"],
+    ["aarch64", "0000c03d 038c65ce 00e4006f c0035fd6", null, "secret left in v3"],
+    ["aarch64", "0000c03d 038c65ce 00e4006f 03e4006f c0035fd6", true, ""],
+    ["aarch64", "0000c03d 808c65ce c0035fd6", true, ""],
+    ["aarch64", "ff831ff8 c0035fd6", null, "outside the allocated frame"],
+    ["aarch64", "e10340f9 c0035fd6", null, "outside the allocated frame"],
+    ["aarch64", "ff4308d1 212040d3 e06ba13c 00e4006f ff430891 c0035fd6", true, ""],
+    [
+      "aarch64",
+      "010040f9 212040d3 410000b4 c0035fd6 c0035fd6",
+      null,
+      "conditional branch on secret data"
+    ],
+    ["aarch64", "0b0040f9 610140b9 c0035fd6", null, "secret left in x1", "rt_aead_aes128_ecb_hw"],
+    ["aarch64", "0b0040f9 610140b9 010080d2 c0035fd6", true, "", "rt_aead_aes128_ecb_hw"],
+    [
+      "aarch64",
+      "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa 280000b4 c0035fd6",
+      true,
+      "",
+      "rt_aead_chacha20_avx2"
+    ],
+    [
+      "aarch64",
+      "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 1f2003d5 080109aa 280000b4 c0035fd6",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_chacha20_avx2"
+    ],
     [
       "aarch64",
       "ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6",
