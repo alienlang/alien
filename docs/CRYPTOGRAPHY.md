@@ -117,7 +117,7 @@ Most real-world AEAD and signature compromises are API misuse, not broken primit
           ((res/Err e) e)))))))
 ```
 
-Run either with `build/alien --strict-types --caps none --lib-dir lib --file <file> --run main`. Evidence: [`tests/crypto/crypto_safe_test.aln`](../tests/crypto/crypto_safe_test.aln) (RFC 8452 Appendix C.2 / C.3 vectors, stream wire-format KATs, reflection / replay / truncation / limit rejection, typed RFC 8032 Ed25519, ML-DSA-65 and X25519MLKEM768 round trips), [`tests/crypto/crypto_safe_static_test.aln`](../tests/crypto/crypto_safe_static_test.aln) (12 compile-time rejection cases with exact diagnostics, and `--ct-check` on the GCM-SIV secret paths for x86-64 and AArch64 with a mutation control) and [`tests/crypto/diff_gcm_siv_openssl.py`](../tests/crypto/diff_gcm_siv_openssl.py) (840 OpenSSL 3.5.9 `AES-256-GCM-SIV` checks).
+Run either with `build/alien --strict-types --caps none --lib-dir lib --file <file> --run main`. Evidence: [`tests/crypto/crypto_safe_test.aln`](../tests/crypto/crypto_safe_test.aln) (RFC 8452 Appendix C.2 / C.3 vectors, stream wire-format KATs, reflection / replay / truncation / limit rejection, typed RFC 8032 Ed25519, ML-DSA-65 and X25519MLKEM768 round trips), [`tests/crypto/crypto_safe_static_test.aln`](../tests/crypto/crypto_safe_static_test.aln) (12 compile-time rejection cases with exact diagnostics via `build/alien --check-only`, and `--ct-check` on the GCM-SIV secret paths for x86-64 and AArch64 with a mutation control) and [`tests/crypto/diff_gcm_siv_openssl.py`](../tests/crypto/diff_gcm_siv_openssl.py) (840 OpenSSL 3.5.9 `AES-256-GCM-SIV` checks).
 
 ### Formal Verification, Differential Fuzzing & CT-Taint Suite (Shipped on `main`)
 

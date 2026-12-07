@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 138 fns, 0 structs | 61 effectful]
+# [Alien pure view (python) | 139 fns, 0 structs | 62 effectful]
 # effects: sys-exec=14
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1445,7 +1445,11 @@ def xac_do_compile_with(opts: XacOpts, compiler: str, self_dir: str, t0: int) ->
                                                                                             lambda run_path:
                                                                                                 (
                                                                                                     lambda rc:
-                                                                                                        ((xac_rm_temp_dir(tmp_dir) if (not (tmp_dir is None)) else ((lambda _: None)(xa_try((lambda : sys_unlink(staged_file)))) if ((not (staged_file is None)) and (not al_num_eq(brc, 0))) else None)), rc)[-1]
+                                                                                                        ((xac_rm_temp_dir(tmp_dir) if (not (tmp_dir is None)) else ((lambda _: None)(xa_try((lambda : sys_unlink(staged_file)))) if ((not (staged_file is None)) and (not al_num_eq(brc, 0))) else None)), (
+                                                                                                            xac_emit_check_ok(opts, t0)
+                                                                                                            if (al_num_eq(rc, 0) and al_truthy(opts.get("check-only")))
+                                                                                                            else rc
+                                                                                                        ))[-1]
                                                                                                 )((
                                                                                                         xac_run_built(opts, run_path, al_bool((destination is None)), used_backend, t0)
                                                                                                         if al_num_eq(brc, 0)
@@ -1464,7 +1468,7 @@ def xac_do_compile_with(opts: XacOpts, compiler: str, self_dir: str, t0: int) ->
                                                                         cons(xac_build_elf_as(opts, compiler, staged, bname, t0, emit_ok), bname)
                                                                 )(("acr-a64" if al_truthy(xac_a64_target_p(opts)) else "acr")) if (al_truthy(opts.get("acr")) and (opts.get("acr-fastpath") is None)) else (cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") if al_truthy(opts.get("xao-cache")) else (cons(xac_build_elf_as(opts, compiler, staged, "aarch64", t0, emit_ok), "aarch64") if al_truthy(xac_a64_target_p(opts)) else (cons(xac_finish_build(opts, fast_staged, "daemon", "", t0, emit_ok), "daemon") if (al_truthy(xac_fast_eligible_p(opts)) and
                                                                     al_truthy(xac_try_build_fast(opts, compiler, fast_staged))) else cons(xac_build_elf(opts, compiler, staged, t0, emit_ok), "x86-64"))))))
-                                                    )((al_bool((not al_truthy(will_run))) if al_truthy(opts.get("json")) else (None if (al_truthy(opts.get("acr")) and (destination is None)) else True)))
+                                                    )((None if al_truthy(opts.get("check-only")) else (al_bool((not al_truthy(will_run))) if al_truthy(opts.get("json")) else (None if (al_truthy(opts.get("acr")) and (destination is None)) else True))))
                                             )((
                                                     True
                                                     if (not (opts.get("run") is None))
@@ -1479,6 +1483,21 @@ def xac_do_compile_with(opts: XacOpts, compiler: str, self_dir: str, t0: int) ->
                     )(al_at(stage, 1))
             )(al_at(stage, 0))
         )
+
+# Report a successful --check-only compile (every front-end and back-end check passed; no artifact kept).
+# local
+# !caps: !io
+def xac_emit_check_ok(opts: XacOpts, t0: int) -> int:
+    src = al_or(
+        opts.get("orig-file"),
+        lambda: al_or(opts.get("file"), lambda: al_or(opts.get("manifest"), lambda: ""))
+    )
+    ms = xac_format_ms((sys_time_ns() - t0))
+    if al_truthy(opts.get("json")):
+        print(("{\"ok\":true,\"stage\":\"check\",\"file\":" + xac_json_str(src) + ",\"ms\":" + ms + "}"))
+    else:
+        print(("Checked " + src + " (no errors, no artifact) in " + ms + " ms"))
+    return 0
 
 # Remove the temporary optimized source file and temp directory produced by alien-opt.
 # !caps: (!fs !exec !try)

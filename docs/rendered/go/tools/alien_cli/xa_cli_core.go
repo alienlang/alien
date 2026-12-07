@@ -1875,6 +1875,7 @@ func xacPrintHelp() int64 {
 	print(alCat("  --assemble [dir]          Assemble ", alStr(alLen(xacCompilerModules())), " compiler .aln modules -> <dir>/xa_compiler_all.aln"))
 	print("  --file <path>             Input .aln source file to compile or extract")
 	print("  --aln-manifest <path>     Manifest file listing .aln sources to compile")
+	print("  --check-only              Run every compile check (types, uniqueness, caps), discard the artifact, never run")
 	print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
 	print("  --no-macro-cache          Bypass the private macro expansion cache")
 	print("  --sandbox                 Run --jit-aln in Tier 1 hardened in-process sandbox")
@@ -2551,6 +2552,8 @@ func xacBoolFlagKey(a string) any {
 		return "json"
 	} else if alEqual(a, "--dry-run") {
 		return "dry-run"
+	} else if alEqual(a, "--check-only") {
+		return "check-only"
 	} else if alEqual(a, "--check-contracts") {
 		return "check-contracts"
 	} else if alEqual(a, "--no-typecheck") {

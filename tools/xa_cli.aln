@@ -239,6 +239,22 @@
        "--auto-xao cannot be combined with --aln-manifest (use --file <path>)")
       (t nil))))
 
+;; Reject --check-only without a source or with any artifact, run, ACR or non-compile mode (it never publishes or runs).
+(def- xac-check-only-conflict-err ((opts xac-Opts)) -> any
+  (let ((nc (xac-active-non-compile-flag opts)))
+    (cond
+      ((not (get opts "check-only")) nil)
+      ((and (null (get opts "file")) (null (get opts "manifest")))
+       "--check-only requires --file <path> or --aln-manifest <path>")
+      ((not (null nc)) (cat "--check-only cannot be combined with " nc))
+      ((fx> (xac-output-mode-count opts) 0)
+       "--check-only cannot be combined with --bin/--out-elf, --out-obj, --link-exe, --link-shared, or --link-staticlib")
+      ((not (null (get opts "run"))) "--check-only cannot be combined with --run")
+      ((get opts "acr") "--check-only cannot be combined with --acr")
+      ((get opts "lib") "--check-only cannot be combined with --lib")
+      ((not (null (get opts "assemble"))) "--check-only cannot be combined with --assemble")
+      (t nil))))
+
 ;; Top-level mode dispatcher with optional cached sys-stat tuple for --file.
 (def- xac-dispatch-st ((opts xac-Opts) (self-dir str) (t0 i64) (file-st any)) -> i64 (!io !fs !net !exec !try)
   (cond
@@ -797,6 +813,8 @@
                    ((and (get opts0 "strict-types") (get opts0 "no-typecheck"))
                     (cons "cli" "--strict-types cannot be combined with --no-typecheck"))
                    (source-output-err (cons "cli" source-output-err))
+                   ((not (null (xac-check-only-conflict-err opts0)))
+                    (cons "cli" (xac-check-only-conflict-err opts0)))
                    ((and (get opts0 "native") (null (get opts0 "verify")) (null (get opts0 "verify-native")))
                     (cons "cli" "--native is only valid with --verify (use --verify --native or --verify-native)"))
                    ((or (get opts0 "verify-native") (and (get opts0 "verify") (get opts0 "native")))

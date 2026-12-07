@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 34 fns, 0 structs | 13 effectful]
+// [Alien pure view (ts) | 35 fns, 0 structs | 13 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -396,6 +396,31 @@ export function xacSourceOutputConflictErr(opts: XacOpts): unknown {
     return "--jit-aln is mutually exclusive with --file and --aln-manifest";
   } else if ((al_truthy(autoXao) && al_truthy(manP))) {
     return "--auto-xao cannot be combined with --aln-manifest (use --file <path>)";
+  } else {
+    return null;
+  }
+}
+
+/** Reject --check-only without a source or with any artifact, run, ACR or non-compile mode (it never publishes or runs). */
+// local
+function xacCheckOnlyConflictErr(opts: XacOpts): unknown {
+  const nc = xacActiveNonCompileFlag(opts);
+  if ((!(al_truthy((opts.get("check-only") ?? null))))) {
+    return null;
+  } else if ((((opts.get("file") ?? null) === null) && ((opts.get("manifest") ?? null) === null))) {
+    return "--check-only requires --file <path> or --aln-manifest <path>";
+  } else if ((!(nc === null))) {
+    return ("--check-only cannot be combined with " + nc);
+  } else if ((xacOutputModeCount(opts) > 0n)) {
+    return "--check-only cannot be combined with --bin/--out-elf, --out-obj, --link-exe, --link-shared, or --link-staticlib";
+  } else if ((!((opts.get("run") ?? null) === null))) {
+    return "--check-only cannot be combined with --run";
+  } else if (al_truthy((opts.get("acr") ?? null))) {
+    return "--check-only cannot be combined with --acr";
+  } else if (al_truthy((opts.get("lib") ?? null))) {
+    return "--check-only cannot be combined with --lib";
+  } else if ((!((opts.get("assemble") ?? null) === null))) {
+    return "--check-only cannot be combined with --assemble";
   } else {
     return null;
   }
@@ -1335,7 +1360,7 @@ export function xaCliMain(): bigint {
         const opts0 = (al_equal(lseEnv, "1") ? mapPut(opts00, "a64-lse", "on") : (al_equal(lseEnv, "0") ? mapPut(opts00, "a64-lse", "off") : opts00));
         const sourceOutputErr = xacSourceOutputConflictErr(opts0);
         const preErr = (al_truthy((opts0.get("help") ?? null)) ? null : ((al_truthy((opts0.get("strict-types") ?? null)) &&
-          al_truthy((opts0.get("no-typecheck") ?? null))) ? cons("cli", "--strict-types cannot be combined with --no-typecheck") : (al_truthy(sourceOutputErr) ? cons("cli", sourceOutputErr) : ((al_truthy((opts0.get("native") ?? null)) &&
+          al_truthy((opts0.get("no-typecheck") ?? null))) ? cons("cli", "--strict-types cannot be combined with --no-typecheck") : (al_truthy(sourceOutputErr) ? cons("cli", sourceOutputErr) : ((!(xacCheckOnlyConflictErr(opts0) === null)) ? cons("cli", xacCheckOnlyConflictErr(opts0)) : ((al_truthy((opts0.get("native") ?? null)) &&
           ((opts0.get("verify") ?? null) === null) &&
           ((opts0.get("verify-native") ?? null) === null)) ? cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") : ((al_truthy((opts0.get("verify-native") ?? null)) ||
           (al_truthy((opts0.get("verify") ?? null)) && al_truthy((opts0.get("native") ?? null)))) ? (() => {
@@ -1366,7 +1391,7 @@ export function xaCliMain(): bigint {
           } else {
             return cons((al_truthy((opts0.get("emit-air-l") ?? null)) ? "emit-air-l" : "emit-air"), ce);
           }
-        })() : ((!(xacMtConflictErr(opts0) === null)) ? xacMtConflictErr(opts0) : null)))))))))))))));
+        })() : ((!(xacMtConflictErr(opts0) === null)) ? xacMtConflictErr(opts0) : null))))))))))))))));
         if ((!(preErr === null))) {
           return xacErrOpts(opts0, head(preErr), tail(preErr), 1n, t0);
         } else {

@@ -5,8 +5,8 @@
 ;;; (or build/alien --strict-types --lib-dir lib --file tests/crypto/crypto_safe_static_test.aln --run xa-cli-main).
 ;;;
 ;;; 1. Compile-time rejection: small snippets written to a private /tmp/w9_1_neg.XXXXXX directory are compiled with
-;;;    `build/alien --strict-types --caps none --lib-dir lib --file <snippet> --bin <tmp>` (the compiler has no
-;;;    check-only flag; nothing is run). Each must exit non-zero with its exact diagnostic: reusing a consumed
+;;;    `build/alien --strict-types --caps none --lib-dir lib --check-only --file <snippet>` (every compile check runs,
+;;;    no artifact is kept and nothing is run). Each must exit non-zero with its exact diagnostic: reusing a consumed
 ;;;    AeadStream (annotated, unannotated, progn and loop-free double use, closure capture), passing an Ed25519SignKey
 ;;;    where an Ed25519VerifyKey is expected, an Aead256Key where a GcmSiv256Key is expected, an Ed25519SignKey as an
 ;;;    AEAD key, a sealing stream to open!, a forged stream record, mixed-type key-ct-eq, and calling the private key
@@ -104,27 +104,31 @@
 (def- compile-snippet ((alien str) (dir str) (name str) (body str) (flags (list str))) -> (pair i64 str) (!fs !exec)
   (let* ((f (cat dir "/" name ".aln"))
          (_w (write-file f (cat (prelude) body "\n"))))
-    (run (append (cons alien flags) (list "--lib-dir" "lib" "--file" f "--bin" (cat dir "/" name ".bin"))))))
+    (run (append (cons alien flags) (list "--lib-dir" "lib" "--file" f)))))
 
 ;; Run every negative case under strict flags, plus the uniqueness cases under --no-typecheck.
 (def- neg-loop ((alien str) (dir str) (cases (list (list str))) (acc Acc)) -> Acc (!fs !exec)
   (if (null cases)
     acc
     (let* ((c (car cases))
-           (r (compile-snippet alien dir (nth 0 c) (nth 1 c) (list "--strict-types" "--caps" "none")))
+           (r (compile-snippet alien dir (nth 0 c) (nth 1 c) (list "--strict-types" "--caps" "none" "--check-only")))
            (acc (note acc (and (not (fx= (car r) 0)) (has (cdr r) (nth 2 c)))
                   (cat "negative " (nth 0 c) ": want non-zero exit with '" (nth 2 c) "', got rc=" (str (car r)) ": "
                        (sub (cdr r) 0 (if (fx< (len (cdr r)) 300) (len (cdr r)) 300)))))
            (acc (if (has (nth 2 c) "Uniqueness error")
-                  (let ((r2 (compile-snippet alien dir (cat (nth 0 c) "-notc") (nth 1 c) (list "--no-typecheck"))))
+                  (let ((r2 (compile-snippet alien dir (cat (nth 0 c) "-notc") (nth 1 c) (list "--no-typecheck" "--check-only"))))
                     (note acc (and (not (fx= (car r2) 0)) (has (cdr r2) (nth 2 c)))
                       (cat "negative " (nth 0 c) " under --no-typecheck: rc=" (str (car r2)))))
                   acc)))
       (neg-loop alien dir (cdr cases) acc))))
 
-;; Positive control: compiles under the same flags and the binary prints count=2.
+;; Positive control: passes --check-only under the same flags, then builds and the binary prints count=2.
 (def- pos-check ((alien str) (dir str) (acc Acc)) -> Acc (!fs !exec)
-  (let* ((r (compile-snippet alien dir "positive-control" (pos-body) (list "--strict-types" "--caps" "none")))
+  (let* ((c (compile-snippet alien dir "positive-check" (pos-body) (list "--strict-types" "--caps" "none" "--check-only")))
+         (acc (note acc (and (fx= (car c) 0) (has (cdr c) "no errors, no artifact"))
+                (cat "positive control failed --check-only: " (cdr c))))
+         (r (compile-snippet alien dir "positive-control" (pos-body)
+              (list "--strict-types" "--caps" "none" "--bin" (cat dir "/positive-control.bin"))))
          (acc (note acc (fx= (car r) 0) (cat "positive control failed to compile: " (cdr r)))))
     (if (fx= (car r) 0)
       (let ((x (run (list (cat dir "/positive-control.bin") "--call" "main"))))
