@@ -522,6 +522,54 @@
          (if (and (xa-be-x64-i32-fits sum) (not (and (fx= base 5) (fx< sum 0))))
            (if (fx= sum 0) (list op1 base (nth 2 ins1) (nth 3 ins1)) (list op1 base (nth 2 ins1) (nth 3 ins1) sum))
            nil)))
+      (t (xa-be-x64-lv-fold-lea-idx r base disp ins1)))))
+
+;; True when the value a `lea r, ...` leaves in `r` is dead after memory op `o0` (`l0` = live after `o0`): `r` is not
+;; live there, or `o0` is a load or `lea-sib` overwriting `r` after forming its address from it.
+(def- xa-be-x64-lv-lea-dies-p (r o0 l0)
+  (or (fx= (fxand l0 (fxshl 1 r)) 0)
+      (and (pairp o0)
+           (case (car o0)
+             ((2 38 135 143 40 42 44 187 120 148) (fx= (nth 1 o0) r))
+             (else nil)))))
+
+;; Index scale (1, 4 or 8) of indexed load or store opcode `op`, or 0 for any other opcode.
+(def- xa-be-x64-lv-idx-scale (op)
+  (case op
+    ((40 41 187 188) 1)
+    ((42 43 120) 4)
+    ((44 45) 8)
+    (else 0)))
+
+;; Fold `(14 r base disp)` into a directly following indexed load, store or `lea-sib` `ins1` that uses `r` only as its
+;; index (the caller proves `r` dead after `ins1`): `[b + (base + disp) * sc + d2]` is `[b + base * sc + (d2 + disp * sc)]`
+;; in wrapping 64-bit address arithmetic. The new index is never rsp, rbp or r11 and the memory base is never rbp, so no
+;; frame-slot access shape changes. Returns the folded instruction or nil.
+(def- xa-be-x64-lv-fold-lea-idx (r base disp ins1)
+  (let* ((op1 (car ins1))
+         (sc (if (fx= op1 148) (fxshl 1 (nth 4 ins1)) (xa-be-x64-lv-idx-scale op1))))
+    (cond
+      ((or (fx= sc 0) (fx= base 4) (fx= base 5) (fx= base 11) (not (numberp disp))) nil)
+      ((and (or (fx= op1 40) (fx= op1 42) (fx= op1 44) (fx= op1 187) (fx= op1 120))
+            (fx= (nth 3 ins1) r) (not (fx= (nth 2 ins1) r)) (not (fx= (nth 2 ins1) 5))
+            (xa-be-x64-sib-regs-ok-p (nth 2 ins1) base))
+       (let ((sum (+ (xa-idx-disp ins1) (* disp sc))))
+         (cond
+           ((not (xa-be-x64-i32-fits sum)) nil)
+           ((fx= sum 0) (list op1 (nth 1 ins1) (nth 2 ins1) base))
+           (t (list op1 (nth 1 ins1) (nth 2 ins1) base sum)))))
+      ((and (or (fx= op1 41) (fx= op1 43) (fx= op1 45) (fx= op1 188))
+            (fx= (nth 2 ins1) r) (not (fx= (nth 1 ins1) r)) (not (fx= (nth 3 ins1) r)) (not (fx= (nth 1 ins1) 5))
+            (xa-be-x64-sib-regs-ok-p (nth 1 ins1) base))
+       (let ((sum (+ (xa-idx-disp ins1) (* disp sc))))
+         (cond
+           ((not (xa-be-x64-i32-fits sum)) nil)
+           ((fx= sum 0) (list op1 (nth 1 ins1) base (nth 3 ins1)))
+           (t (list op1 (nth 1 ins1) base (nth 3 ins1) sum)))))
+      ((and (fx= op1 148) (fx= (nth 3 ins1) r) (not (fx= (nth 2 ins1) r)) (not (fx= (nth 2 ins1) 5))
+            (xa-be-x64-sib-regs-ok-p (nth 2 ins1) base))
+       (let ((sum (+ (nth 5 ins1) (* disp sc))))
+         (if (xa-be-x64-i32-fits sum) (list 148 (nth 1 ins1) (nth 2 ins1) base (nth 4 ins1) sum) nil)))
       (t nil))))
 
 ;; Check whether a flag-free instruction `ins` touches (reads or writes) register `r` (for `setcc+cmovcc` collapse).
@@ -833,6 +881,78 @@
     (cons (nth 1 out) (cdr (cdr (cdr out))))
     out))
 
+;; Live-in mask of local jump target `lbl`, or -1 when it is not a block of this function or liveness is unsolved.
+(def- xa-be-x64-lv-tgt-in (lbl lbl-to-bid live-in-m)
+  (let ((tbid (if (or (null live-in-m) (null lbl-to-bid)) nil (get lbl-to-bid lbl))))
+    (if (null tbid)
+      -1
+      (let ((v (xa-be-x64-lv-get live-in-m tbid))) (if (null v) 0 v)))))
+
+;; True when flags consumer `o0` (jcc, setcc or cmovcc) reads only ZF or SF (`e`, `ne`, `s`, `ns`) and RFLAGS is dead
+;; after it on every path (`l0` = live after `o0`; a jcc needs a local target whose live-in lacks RFLAGS). Signed and
+;; unsigned orderings also read OF or CF, which a zero test clears but arithmetic sets, so they never qualify.
+(def- xa-be-x64-lv-zs-use-p (o0 l0 lbl-to-bid live-in-m)
+  (and (fx= (fxand l0 65536) 0)
+       (let ((cc (nth 1 o0)))
+         (or (equal cc "e") (equal cc "ne") (equal cc "s") (equal cc "ns")))
+       (case (car o0)
+         ((5 6) (fx= (fxand (xa-be-x64-lv-tgt-in (nth 2 o0) lbl-to-bid live-in-m) 65536) 0))
+         ((76 140) t)
+         (else nil))))
+
+;; True when `p` leaves ZF and SF exactly as `test r, r` on its 64-bit result in `r` would: add, sub, and, or, xor, neg,
+;; or a shift by a count that is nonzero mod 64 (a zero count leaves RFLAGS untouched). Immediate forms with a zero
+;; operand are excluded because the assembler peepholes may delete them; `imul` leaves ZF and SF undefined.
+(def- xa-be-x64-lv-zs-src-p (p r)
+  (and (pairp p)
+       (case (car p)
+         ((23 24 25 26 27 61) (fx= (nth 1 p) r))
+         ((11 12 31 32 33) (and (fx= (nth 1 p) r) (numberp (nth 2 p)) (not (equal (nth 2 p) 0))))
+         ((34 35 36) (and (fx= (nth 1 p) r) (numberp (nth 2 p)) (not (fx= (fxand (nth 2 p) 63) 0))))
+         (else nil))))
+
+;; `shr t, 63` (after an optional `mov t, r`) right before `test t, t` whose jcc `o0` reads ZF only: when `t` is dead
+;; after the jcc on both paths, returns `(cons src rest)` (the register whose sign bit the jcc can test directly and the
+;; instructions before the idiom), else nil.
+(def- xa-be-x64-lv-sign-src (tr rem o0 l0 lbl-to-bid live-in-m)
+  (let ((p (car rem)))
+    (if (and (or (fx= (car o0) 5) (fx= (car o0) 6))
+             (or (equal (nth 1 o0) "e") (equal (nth 1 o0) "ne"))
+             (fx= (car p) 35) (fx= (nth 1 p) tr) (equal (nth 2 p) 63)
+             (fx= (fxand l0 (fxshl 1 tr)) 0)
+             (fx= (fxand (xa-be-x64-lv-tgt-in (nth 2 o0) lbl-to-bid live-in-m) (fxshl 1 tr)) 0))
+      (let ((q (if (pairp (cdr rem)) (nth 1 rem) nil)))
+        (if (and (pairp q) (fx= (car q) 1) (fx= (nth 1 q) tr)
+                 (not (fx= (nth 2 q) tr)) (not (fx= (nth 2 q) 4)) (not (fx= (nth 2 q) 5)))
+          (cons (nth 2 q) (cdr (cdr rem)))
+          (cons tr (cdr rem))))
+      nil)))
+
+;; Zero-test elision at `ins` = `test r, r` / `cmp r, 0` feeding only the ZF/SF consumer `o0`: the test vanishes when
+;; the instruction before it already set ZF and SF from `r`, and `mov t, r; shr t, 63; test t, t; jne/je L` with `t`
+;; dead becomes `test r, r; js/jns L`. Returns the rewrite continuation `(rem live out out-lives)` or nil.
+(def- xa-be-x64-lv-rw-test-elide (ins rem live o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+  (let ((r (xa-be-x64-lv-nz-test-reg ins)))
+    (if (or (fx< r 0) (fx= r 4) (fx= r 5) (not (pairp rem)) (not (xa-be-x64-lv-zs-use-p o0 l0 lbl-to-bid live-in-m)))
+      nil
+      (let ((sg (xa-be-x64-lv-sign-src r rem o0 l0 lbl-to-bid live-in-m)))
+        (cond
+          ((not (null sg))
+           (let* ((nt (list 28 (car sg) (car sg)))
+                  (nj (list (car o0) (if (equal (nth 1 o0) "ne") "s" "ns") (nth 2 o0)))
+                  (lj (xa-be-x64-lv-step nj l0 lbl-to-bid live-in-m call-arity-m ret-mask)))
+             (list (cdr sg) (xa-be-x64-lv-step nt lj lbl-to-bid live-in-m call-arity-m ret-mask)
+               (cons nt (cons nj (cdr out))) (cons lj (cons l0 (cdr out-lives))))))
+          ((xa-be-x64-lv-zs-src-p (car rem) r) (list rem live out out-lives))
+          (t nil))))))
+
+;; Zero-test rewrites at `ins` = `test r, r` / `cmp r, 0`: the guarded `bsf`/`bsr` cleanup, else zero-test elision.
+(def- xa-be-x64-lv-rw-test (ins rem live o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+  (let ((h (xa-be-x64-lv-rw-nz-ctz ins rem o0 (car o0) out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)))
+    (if (null h)
+      (xa-be-x64-lv-rw-test-elide ins rem live o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+      h)))
+
 ;; Merge label `lbl`'s incoming non-zero register provenance (`r >= 0` or `-1` for mixed/poisoned) into `m`.
 (def- xa-be-x64-lv-nz-lbl-merge (m lbl r)
   (let ((cur (get m lbl)))
@@ -871,8 +991,9 @@
 
 ;; Rewrite one basic block backwards using exact 17-bit liveness (`out-lives` parallels `out`, holding the exact
 ;; live-after mask of each instruction in `out`): fast-dispatched dead-def deletion, zero-idiom `xor32`, dead-dst
-;; `and->test`, `setcc+movzx+test+jcc/cmovcc` collapse, `lea-rip`/`lea+mem` folding, `movzx+shl 3+cmp`, spill-cache
-;; promotion, commutative RMW-to-copy, `add/sub+mov -> lea`, and 1-op/2-op/commuted producer-to-copy retargeting.
+;; `and->test`, `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision after ZF/SF-setting ALU ops, `lea-rip` and
+;; `lea` base/index folding into memory ops, `movzx+shl 3+cmp`, spill-cache promotion, commutative RMW-to-copy,
+;; `add/sub+mov -> lea`, and 1-op/2-op/commuted producer-to-copy retargeting.
 (def xa-be-x64-lv-rewrite-blk (rev-insts live out out-lives lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r)
   (if (null rev-insts)
     (xa-be-x64-lv-finish-blk nz-r out out-lives)
@@ -942,7 +1063,7 @@
              (let ((op-hit
                      (case op
                        ((10 28)
-                        (xa-be-x64-lv-rw-nz-ctz ins rem o0 o0-op out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
+                        (xa-be-x64-lv-rw-test ins rem live o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
                        (140
                         (xa-be-x64-lv-rw-setcc ins rem o0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
                        ((38 40)
@@ -976,7 +1097,7 @@
                         (let* ((r (nth 1 ins))
                                (base (nth 2 ins))
                                (disp (nth 3 ins))
-                               (f0 (if (fx= (fxand l0 (fxshl 1 r)) 0)
+                               (f0 (if (xa-be-x64-lv-lea-dies-p r o0 l0)
                                      (xa-be-x64-lv-fold-lea-mem r base disp o0)
                                      nil)))
                           (cond
@@ -984,7 +1105,7 @@
                              (let ((nlive (xa-be-x64-lv-step f0 l0 lbl-to-bid live-in-m call-arity-m ret-mask)))
                                (list rem nlive (cons f0 (cdr out)) (cons l0 (cdr out-lives)))))
                             ((and (pairp (cdr out))
-                                  (fx= (fxand (nth 1 out-lives) (fxshl 1 r)) 0)
+                                  (xa-be-x64-lv-lea-dies-p r (nth 1 out) (nth 1 out-lives))
                                   (or (fx= o0-op 1) (fx= o0-op 2) (fx= o0-op 4) (fx= o0-op 14) (fx= o0-op 15) (fx= o0-op 16)
                                       (fx= o0-op 38) (fx= o0-op 135) (fx= o0-op 143))
                                   (not (fx= (nth 1 o0) r)) (not (fx= (nth 1 o0) base))
