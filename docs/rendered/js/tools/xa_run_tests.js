@@ -2720,6 +2720,8 @@ function xrtToolShardFiles(repoRoot) {
 // local
 function xrtFmtCheckBenchFiles() {
   return [
+    "bench/vib_rotor/alien_arm.aln",
+    "bench/vib_rotor/run.aln",
     "bench/plasma_mhd/alien_arm.aln",
     "bench/plasma_mhd/run.aln",
     "bench/echem_battery/alien_arm.aln",
@@ -2962,6 +2964,9 @@ function xrtFmtCheckBenchFiles() {
 // local
 function xrtFmtCheckTestFiles() {
   return [
+    "tests/exp_vib_rotor_test.aln",
+    "tests/exp_vib_rotor_edge_test.aln",
+    "tests/exp_vib_rotor_review_test.aln",
     "tests/exp_plasma_mhd_test.aln",
     "tests/exp_plasma_mhd_edge_test.aln",
     "tests/exp_plasma_mhd_review_test.aln",
@@ -3580,6 +3585,7 @@ function xrtWave1ExpJobsA(repo, envS, wd) {
 // local
 function xrtWave1ExpJobsB(repo, envS, wd) {
   return [
+    xrtCmdJob("exp-vib-rotor-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["vib_rotor"]), envS, wd, null),
     xrtCmdJob("exp-heat-transfer-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["heat_transfer"]), envS, wd, null),
     xrtCmdJob("exp-echem-battery-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["echem_battery"]), envS, wd, null),
     xrtCmdJob("exp-sph-xpbd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sph_xpbd"]), envS, wd, null),

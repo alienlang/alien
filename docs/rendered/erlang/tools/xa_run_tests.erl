@@ -2737,6 +2737,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/vib_rotor/alien_arm.aln",
+        "bench/vib_rotor/run.aln",
         "bench/plasma_mhd/alien_arm.aln",
         "bench/plasma_mhd/run.aln",
         "bench/echem_battery/alien_arm.aln",
@@ -2978,6 +2980,9 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_vib_rotor_test.aln",
+        "tests/exp_vib_rotor_edge_test.aln",
+        "tests/exp_vib_rotor_review_test.aln",
         "tests/exp_plasma_mhd_test.aln",
         "tests/exp_plasma_mhd_edge_test.aln",
         "tests/exp_plasma_mhd_review_test.aln",
@@ -4149,6 +4154,14 @@ xrt_wave1_exp_jobs_a(Repo, EnvS, Wd) ->
 % local
 xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
     [
+        xrt_cmd_job(
+            "exp-vib-rotor-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["vib_rotor"]),
+            EnvS,
+            Wd,
+            nil
+        ),
         xrt_cmd_job(
             "exp-heat-transfer-test",
             "",
