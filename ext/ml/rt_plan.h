@@ -2,6 +2,7 @@
 #define ALIEN_ML_RT_PLAN_H
 
 #include "rt_common.h"
+#include "rt_cuda_optim_guard.h" /* CR11-W3 */
 
 /* -------------------------------------------------------------------------
  * Daemon-Side Pre-Parsed Compiled Plans (PLAN_CREATE / PLAN_RUN / PLAN_FREE)
@@ -66,7 +67,13 @@ typedef enum {
     /* CR3-W1 end */
     POP_QGATHER,
     /* CR10-W1: cuBLASLt / fused mma GEMM + bias + activation (LT_GEMM inside PLAN_BEGIN ... PLAN_END). */
-    POP_LT_GEMM
+    POP_LT_GEMM,
+    /* CR11-W3: device-side NaN/Inf guard and conditional (no-op on non-finite) optimizer steps. */
+    POP_GRAD_FINITE_INIT,
+    POP_GRAD_FINITE_CHECK,
+    POP_ADAMW_GUARDED,
+    POP_ADAGRAD_GUARDED,
+    POP_GUARD_STEP_ADVANCE
 } RtPlanOpKind;
 
 typedef enum {
@@ -158,6 +165,8 @@ typedef struct {
     /* CR10-W1: POP_LT_GEMM route memo, decided by eager runs (the pre-capture warm-up included) and
      * replayed verbatim inside capture: 0 unknown, 1 cuBLASLt / fused mma, 2 cuBLAS + epilogue kernels. */
     int *lt_route;
+    /* CR11-W3: literal hyperparameters of a guarded optimizer op (NULL for every other op). */
+    RtOgCfg *og_cfg;
 } RtPlanOp;
 
 typedef struct {
@@ -606,6 +615,7 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
             /* CR2-W3 begin */
             free(pl->ops[i].dscratch);
             free(pl->ops[i].lt_route); /* CR10-W1 */
+            free(pl->ops[i].og_cfg); /* CR11-W3 */
             /* CR2-W3 end */
         }
         free(pl->ops);
@@ -715,13 +725,34 @@ static bool rt_plan_ref_handles_live(RtState *st, const RtCompiledPlan *pl) {
     return true;
 }
 
-/* True when a run updates caller-visible tensors in place: a TBE_BWD_ADAGRAD whose weights or
- * accumulators are not plan registers, or a KERNEL_LAUNCH writing a non-register buffer. */
+/* CR11-W3: bit mask of the refs an op updates in place (TBE backward weights / accumulators, the
+ * guard flag, guarded optimizer params / moments / accumulators and the step state). */
+static unsigned rt_plan_inplace_mask(RtPlanOpKind k) {
+    switch (k) {
+        case POP_TBE_BWD_ADAGRAD: return 0x3u;
+        case POP_GRAD_FINITE_INIT: return 0x1u;
+        case POP_GRAD_FINITE_CHECK: return 0x2u;
+        case POP_ADAMW_GUARDED: return 0xDu;
+        case POP_ADAGRAD_GUARDED: return 0x5u;
+        case POP_GUARD_STEP_ADVANCE: return 0x2u;
+        default: return 0u;
+    }
+}
+
+/* True when an op updates a non-register (caller-visible) tensor in place. */
+static bool rt_plan_op_mutates_ext(const RtPlanOp *op) {
+    unsigned mask = rt_plan_inplace_mask(op->kind);
+    for (int r = 0; r < 8; ++r)
+        if ((mask & (1u << r)) && op->refs[r].kind != REF_REG) return true;
+    return false;
+}
+
+/* True when a run updates caller-visible tensors in place: a TBE_BWD_ADAGRAD or guard op whose
+ * updated tensors are not plan registers, or a KERNEL_LAUNCH writing a non-register buffer. */
 static bool rt_plan_mutates_ext(const RtCompiledPlan *pl) {
     for (int i = 0; i < pl->n_ops; ++i) {
         const RtPlanOp *op = &pl->ops[i];
-        if (op->kind == POP_TBE_BWD_ADAGRAD && (op->refs[0].kind != REF_REG || op->refs[1].kind != REF_REG))
-            return true;
+        if (rt_plan_op_mutates_ext(op)) return true;
         for (int a = 0; op->kind == POP_KERNEL_LAUNCH && op->klaunch && a < op->klaunch->nargs; ++a)
             if (op->klaunch->args[a].writes_ext) return true;
     }
@@ -745,8 +776,9 @@ static bool rt_plan_input_aliases_update(RtState *st, const RtCompiledPlan *pl,
     if (!pl->cg_mutates_ext) return false;
     for (int i = 0; i < pl->n_ops; ++i) {
         const RtPlanOp *op = &pl->ops[i];
-        if (op->kind != POP_TBE_BWD_ADAGRAD) continue;
-        for (int r = 0; r < 2; ++r) {
+        unsigned mask = rt_plan_inplace_mask(op->kind); /* CR11-W3: guard ops too */
+        for (int r = 0; r < 8; ++r) {
+            if (!(mask & (1u << r))) continue;
             const RtSlot *m = op->refs[r].kind == REF_HANDLE ? rt_lookup_handle(st, op->refs[r].handle) : NULL;
             for (int k = 0; m && k < ni; ++k)
                 if (rt_plan_slots_alias(in_slots[k], m)) return true;
@@ -1216,6 +1248,125 @@ static bool rt_plan_exec_lt_gemm(RtState *st, const RtPlanOp *op, const uint64_t
                                op->dims[3] != 0, op->dims[4] != 0, out_h, errcode, errbuf, errsz);
 }
 /* CR10-W1 end */
+
+/* CR11-W3 begin */
+/* True for the guard plan verbs. */
+static bool rt_plan_is_og_verb(const char *v) {
+    return strcmp(v, "GRAD_FINITE_INIT") == 0 || strcmp(v, "GRAD_FINITE_CHECK") == 0 ||
+           strcmp(v, "ADAMW_STEP_GUARDED") == 0 || strcmp(v, "ROWWISE_ADAGRAD_GUARDED") == 0 ||
+           strcmp(v, "GRAD_GUARD_STEP_ADVANCE") == 0;
+}
+
+/* Parses n operand refs toks[0..n) into op->refs[first..). */
+static bool rt_plan_og_refs(char **toks, int n, int first, int n_inputs, int cur_op, int *last_use, RtPlanOp *op,
+                            char *errbuf, size_t errsz) {
+    for (int i = 0; i < n; ++i)
+        if (!rt_plan_parse_ref(toks[i], n_inputs, cur_op, last_use, &op->refs[first + i], errbuf, errsz)) return false;
+    return true;
+}
+
+/* Parses the optional trailing inv_scale token (ref or literal) of a guarded optimizer line. */
+static bool rt_plan_og_inv(const char *tok, int slot, int n_inputs, int cur_op, int *last_use, RtPlanOp *op,
+                           char *errbuf, size_t errsz) {
+    if (rt_og_is_ref_tok(tok)) return rt_plan_parse_ref(tok, n_inputs, cur_op, last_use, &op->refs[slot], errbuf, errsz);
+    return rt_og_parse_inv_lit(tok, op->og_cfg);
+}
+
+/* ADAMW_STEP_GUARDED p g m v flag lr b1 b2 eps wd step|state [inv] / ROWWISE_ADAGRAD_GUARDED w g sum flag V D lr
+ * wd eps [inv] / GRAD_GUARD_STEP_ADVANCE flag state b1 b2: refs, literals and their range checks. */
+static bool rt_plan_og_parse_opt(char **toks, int ntoks, int n_inputs, int cur_op, int *last_use, RtPlanOp *op,
+                                 char *errbuf, size_t errsz) {
+    RtOgCfg *c = op->og_cfg;
+    if (op->kind == POP_ADAMW_GUARDED) {
+        if ((ntoks != 12 && ntoks != 13) || !rt_plan_og_refs(toks + 1, 5, 0, n_inputs, cur_op, last_use, op, errbuf, errsz) ||
+            !rt_og_parse_adam_scalars(toks + 6, c) ||
+            (rt_og_is_ref_tok(toks[11]) ? !rt_plan_parse_ref(toks[11], n_inputs, cur_op, last_use, &op->refs[5], errbuf, errsz)
+                                       : !rt_parse_i64(toks[11], &c->step)) ||
+            (ntoks == 13 && !rt_plan_og_inv(toks[12], 6, n_inputs, cur_op, last_use, op, errbuf, errsz)))
+            return false;
+        if (!rt_og_adam_cfg_ok(c) || (op->refs[5].kind == REF_NONE && (c->step < 1 || c->step > RT_OG_MAX_STATIC_STEP)))
+            return false;
+        rt_og_prepare_bias(c, op->refs[5].kind != REF_NONE);
+        return rt_og_bias_ok(c);
+    }
+    if (op->kind == POP_ADAGRAD_GUARDED) {
+        if ((ntoks != 10 && ntoks != 11) || !rt_plan_og_refs(toks + 1, 4, 0, n_inputs, cur_op, last_use, op, errbuf, errsz) ||
+            !rt_og_parse_adagrad_scalars(toks + 5, c) ||
+            (ntoks == 11 && !rt_plan_og_inv(toks[10], 4, n_inputs, cur_op, last_use, op, errbuf, errsz)))
+            return false;
+        return rt_og_adagrad_cfg_ok(c) && c->V >= 0 && c->D > 0 && c->D <= INT32_MAX;
+    }
+    if (ntoks != 5 || !rt_plan_og_refs(toks + 1, 2, 0, n_inputs, cur_op, last_use, op, errbuf, errsz) ||
+        !rt_og_f64(toks[3], &c->beta1) || !rt_og_f64(toks[4], &c->beta2))
+        return false;
+    return c->beta1 >= 0.0 && c->beta1 < 1.0 && c->beta2 >= 0.0 && c->beta2 < 1.0;
+}
+
+/* Parses one guard plan line. In-place operands must be resident handles or plan registers: a plan input
+ * is a per-run snapshot (a staged copy under CUDA Graph replay), so an update to it would be lost. */
+static bool rt_plan_parse_og(char **toks, int ntoks, int n_inputs, int cur_op, int *last_use, RtPlanOp *op,
+                             char *errbuf, size_t errsz) {
+    const char *v = toks[0];
+    bool ok;
+    if (strcmp(v, "GRAD_FINITE_INIT") == 0) {
+        op->kind = POP_GRAD_FINITE_INIT;
+        ok = ntoks == 2 && rt_plan_og_refs(toks + 1, 1, 0, n_inputs, cur_op, last_use, op, errbuf, errsz);
+    } else if (strcmp(v, "GRAD_FINITE_CHECK") == 0) {
+        op->kind = POP_GRAD_FINITE_CHECK;
+        ok = ntoks == 3 && rt_plan_og_refs(toks + 1, 2, 0, n_inputs, cur_op, last_use, op, errbuf, errsz);
+    } else {
+        op->kind = strcmp(v, "ADAMW_STEP_GUARDED") == 0      ? POP_ADAMW_GUARDED
+                   : strcmp(v, "ROWWISE_ADAGRAD_GUARDED") == 0 ? POP_ADAGRAD_GUARDED
+                                                                : POP_GUARD_STEP_ADVANCE;
+        if (!(op->og_cfg = (RtOgCfg *)calloc(1, sizeof(RtOgCfg)))) {
+            snprintf(errbuf, errsz, "plan %s state allocation failed", v);
+            return false;
+        }
+        ok = rt_plan_og_parse_opt(toks, ntoks, n_inputs, cur_op, last_use, op, errbuf, errsz);
+    }
+    unsigned mask = rt_plan_inplace_mask(op->kind);
+    for (int r = 0; ok && r < 8; ++r)
+        if ((mask & (1u << r)) && op->refs[r].kind == REF_INPUT) {
+            snprintf(errbuf, errsz, "plan %s: in-place operand %d must be an h: handle or r: register, not p:", v, r);
+            ok = false;
+        }
+    if (!ok && !errbuf[0]) snprintf(errbuf, errsz, "bad plan %s operands or hyperparameters", v);
+    if (!ok) {
+        free(op->og_cfg);
+        op->og_cfg = NULL;
+    }
+    return ok;
+}
+
+/* Runs one guard op; a guarded update of a caller tensor that executed marks the run as mutating. */
+static bool rt_plan_exec_og(RtState *st, const RtPlanOp *op, const uint64_t *reg_h, RtSlot *const *in_slots,
+                            uint64_t *out_h, bool *mutated_ext, char *errcode, char *errbuf, size_t errsz) {
+    RtSlot *s[8] = {0};
+    for (int r = 0; r < 8; ++r) {
+        if (op->refs[r].kind == REF_NONE) continue;
+        if (!(s[r] = rt_plan_resolve_slot(st, &op->refs[r], reg_h, in_slots)))
+            return rt_og_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle");
+    }
+    bool ok;
+    if (op->kind == POP_GRAD_FINITE_INIT) {
+        ok = rt_og_finite_init(st, s[0], out_h, errcode, errbuf, errsz);
+    } else if (op->kind == POP_GRAD_FINITE_CHECK) {
+        ok = rt_og_finite_check(st, s[0], s[1], out_h, errcode, errbuf, errsz);
+    } else if (op->kind == POP_ADAMW_GUARDED) {
+        RtOgAdamArgs a = {s[0], s[1], s[2], s[3], s[4], s[5], s[6]};
+        ok = rt_og_adamw(st, &a, op->og_cfg, out_h, errcode, errbuf, errsz);
+    } else if (op->kind == POP_ADAGRAD_GUARDED) {
+        RtOgAdagradArgs a = {s[0], s[1], s[2], s[3], s[4]};
+        ok = rt_og_adagrad(st, &a, op->og_cfg, out_h, errcode, errbuf, errsz);
+    } else {
+        ok = rt_og_step_advance(st, s[0], s[1], op->og_cfg->beta1, op->og_cfg->beta2, out_h, errcode, errbuf, errsz);
+    }
+    /* Only an executed (not recorded, not warm-up) update mutates caller state. */
+    if (ok && mutated_ext && rt_plan_op_mutates_ext(op) && !(st->is_cuda && (st->cu.is_capturing || st->plan_warmup_dry)))
+        *mutated_ext = true;
+    return ok;
+}
+/* CR11-W3 end */
 
 
 static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
@@ -1742,6 +1893,8 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         strcpy(op->sub_op, toks[1]);
         return true;
     }
+    if (rt_plan_is_og_verb(v)) /* CR11-W3 */
+        return rt_plan_parse_og(toks, ntoks, n_inputs, cur_op, last_use, op, errbuf, errsz);
     if (strcmp(v, "LT_GEMM") == 0) /* CR10-W1 */
         return rt_plan_parse_lt_gemm(st, toks, ntoks, n_inputs, cur_op, last_use, op, errbuf, errsz);
     if (strcmp(v, "GEMM_EPI") == 0) {
@@ -2998,6 +3151,12 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
         }
         case POP_LT_GEMM: /* CR10-W1 */
             return rt_plan_exec_lt_gemm(st, op, reg_h, in_slots, out_h, errcode, errbuf, errsz);
+        case POP_GRAD_FINITE_INIT: /* CR11-W3 */
+        case POP_GRAD_FINITE_CHECK:
+        case POP_ADAMW_GUARDED:
+        case POP_ADAGRAD_GUARDED:
+        case POP_GUARD_STEP_ADVANCE:
+            return rt_plan_exec_og(st, op, reg_h, in_slots, out_h, mutated_ext, errcode, errbuf, errsz);
         case POP_GEMM_EPI: {
             RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
             RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
@@ -3598,6 +3757,16 @@ cg_replay_fail:
             if (!rt_cuda_ensure_plan_ops_mod(st, ec, eb, sizeof(eb))) {
                 pl->cg_disabled = true;
                 do_capture = false;
+            }
+        }
+        /* CR11-W3: the guard PTX module loads outside the capture. */
+        for (int i = 0; do_capture && i < pl->n_ops; ++i) {
+            if (rt_plan_inplace_mask(pl->ops[i].kind) != 0u && pl->ops[i].kind != POP_TBE_BWD_ADAGRAD) {
+                if (!rt_og_prepare_capture(st)) {
+                    pl->cg_disabled = true;
+                    do_capture = false;
+                }
+                break;
             }
         }
         if (do_capture && need_plan_recsys) {
