@@ -2638,6 +2638,8 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/sat/sat_alien.aln",
         "bench/sat/dlx_alien.aln",
         "bench/sat/maxsat_alien.aln",
+        "bench/specfn/alien_arm.aln",
+        "bench/specfn/run.aln",
         "bench/pcloud/alien_arm.aln",
         "bench/pcloud/run.aln",
         "bench/pgm/alien_arm.aln",
@@ -2810,6 +2812,8 @@ fn xrt_fmt_check_bench_files() -> Val {
 // local
 fn xrt_fmt_check_test_files() -> Val {
     vec![
+        "tests/exp_specfn_test.aln",
+        "tests/exp_specfn_edge_test.aln",
         "tests/exp_pcloud_icp_test.aln",
         "tests/exp_pcloud_icp_edge_test.aln",
         "tests/exp_pcloud_scaling_test.aln",
@@ -3371,6 +3375,7 @@ fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
 // local
 fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
+        xrt_cmd_job("exp-specfn-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["specfn"]), env_s, wd, None),
         xrt_cmd_job("exp-interp-rbf-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["interp_rbf"]), env_s, wd, None),
         xrt_cmd_job("exp-tsa-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["tsa"]), env_s, wd, None),
         xrt_cmd_job("exp-sat-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sat"]), env_s, wd, None),
