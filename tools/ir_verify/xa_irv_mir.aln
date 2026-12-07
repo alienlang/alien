@@ -190,7 +190,8 @@
 
 ;; True when lea-rip (op 15) may materialize label `lbl`, the classes AIR MIR takes the address of: a label of the
 ;; current function (local-lbls: a catch handler, jump-table arm or the own entry), a function entry of the dump or, by
-;; name, of another unit (`xfn_*` / `xfn:*`), a jump table (`xjtbl_*`), a static data object
+;; name, an externally callable entry of another unit (xav-env-ext-call-p: `xfn:*`, `<pfx>xfn:*`, non-lambda
+;; `<pfx>xfn_*`; never bare `xfn_*` or any `xfn_lam_*`), a jump table (`xjtbl_*`), a static data object
 ;; (xav-amir-static-obj-lbl-p) and the two dispatchers a ret-guarded `tailcall.rt` hands rt_tail_guard in r11
 ;; (rt_b_apply, rt_b_funcall). Never any other runtime routine or data word (`rt_sa_main_tc`, `rt_val_t`,
 ;; `rt_has_fsgsbase`, `rt_b_cons`, ...), a value slot or counter (`xsym_*`, `xq_*`, `xpc_*`), a runtime-reserved
@@ -204,7 +205,7 @@
     ((or (equal lbl "rt_b_apply") (equal lbl "rt_b_funcall")) t)
     ((xav-amir-static-obj-lbl-p lbl code-lbls) t)
     ((or (xav-str-starts-with-p lbl "rt_") (xav-str-starts-with-p lbl ".") (xav-amir-rt-reserved-lbl-p lbl)) nil)
-    (t (or (xav-amir-user-ns-p lbl "xfn_") (xav-amir-user-ns-p lbl "xfn:") (xav-amir-user-ns-p lbl "xjtbl_")))))
+    (t (or (xav-env-ext-call-p lbl) (xav-amir-user-ns-p lbl "xjtbl_")))))
 
 ;; True when string `s` is an element of the string list `xs`.
 (def- xav-amir-str-in-p ((s str) (xs list)) -> bool
