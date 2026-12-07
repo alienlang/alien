@@ -1094,17 +1094,33 @@ function xaAirOptLSrInsts(insts: readonly unknown[], i: bigint, n: bigint, valtb
     const allocM = nth(1n, ext);
     const fstoreM = nth(2n, ext);
     if ((!stringp(d0))) {
-      const op = iop;
-      const opstr = (stringp(op) ? op : al_str(op));
-      const nalloc = (
-        al_equal(opstr, "h.case")
-          ? mapPut(((allocM === null) ? new Map() : allocM), "__hcase__", true)
-          : allocM
+      return xaAirOptLSrVoidInst(
+        insts,
+        i,
+        n,
+        valtbl,
+        blocks,
+        tag0M,
+        ci64M,
+        cb1M,
+        notB1M,
+        defM,
+        subst,
+        ext,
+        tmpId,
+        acc,
+        chg,
+        iop,
+        iargs,
+        ifacts,
+        isrc,
+        iattrs,
+        ins,
+        subChg,
+        fit61M,
+        allocM,
+        fstoreM
       );
-      const nfstore = (al_equal(opstr, "l.store") ? xaAirOptLUpdateFstore(iargs, valtbl, nalloc) : (((!(fstoreM === null)) && al_truthy(xaAirOptLSrKillsMemP(ins))) ? null : fstoreM));
-      const next = ((al_eq(nfstore, fstoreM) && al_eq(nalloc, allocM)) ? ext : [fit61M, nalloc, nfstore]);
-      const nchg = (al_truthy(chg) ? chg : subChg);
-      return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, next, tmpId, xaAirOptLSrAcc(insts, i, ins, acc, chg, subChg), nchg);
     } else {
       const op = iop;
       const opstr = (stringp(op) ? op : al_str(op));
@@ -1152,6 +1168,9 @@ function xaAirOptLSrInsts(insts: readonly unknown[], i: bigint, n: bigint, valtb
         al_equal(al_str(xaAirVDstType(head(dsts))), "f64") &&
         pairp(args))) {
         return xaAirOptLSrF64Load(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, acc, chg, accKeep, nchgKeep, d0, args, ins_2, fit61M, fstore1);
+      } else if (((c2 === 108n) && al_equal(opstr, "l.loadx") && pairp(args))) {
+        const lxf = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M);
+        return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, ((lxf === null) ? accKeep : xaAirOptLSrAcc(insts, i, lxf, acc, chg, true)), (al_truthy(nchgKeep) ? nchgKeep : al_bool((!(lxf === null)))));
       } else if (((c2 === 117n) &&
         al_equal(al_str(xaAirVDstType(head(dsts))), "i64") &&
         (al_equal(opstr, "l.udiv") || al_equal(opstr, "l.urem")) &&
@@ -3960,8 +3979,7 @@ export function xaAirOptLBuildBlkidx(blocks: unknown, i: unknown, n: unknown, ac
 }
 
 /** Copies `blocks[0..nb)` into a list with `extra` appended. */
-// local
-function xaAirOptLAppendBlks(blocks: unknown, i: unknown, nb: unknown, extra: unknown, acc: unknown): unknown {
+export function xaAirOptLAppendBlks(blocks: unknown, i: unknown, nb: unknown, extra: unknown, acc: unknown): unknown {
   if ((i >= nb)) {
     return xaAirListToVec(xaAppendFast(reverse(acc), extra));
   } else {
@@ -3970,8 +3988,7 @@ function xaAirOptLAppendBlks(blocks: unknown, i: unknown, nb: unknown, extra: un
 }
 
 /** True when operand list `ops` references SSA name `v1` or `v2` (strictly tail-recursive worklist). */
-// local
-function xaAirOptLSbposOpsUse2P(ops: unknown, v1: unknown, v2: unknown): unknown {
+export function xaAirOptLSbposOpsUse2P(ops: unknown, v1: unknown, v2: unknown): unknown {
   if ((ops === null)) {
     return null;
   } else {
@@ -4035,8 +4052,7 @@ function xaAirOptLSbposInstsDefHitP(insts: unknown, i: unknown, n: unknown, pfx:
 }
 
 /** True when any block in `blocks[i..nb)` defines an SSA param/dst colliding with `pfx`/`v1`/`v2`. */
-// local
-function xaAirOptLSbposSsaClashP(blocks: unknown, i: unknown, nb: unknown, pfx: unknown, pn: unknown, v1: unknown, v2: unknown): unknown {
+export function xaAirOptLSbposSsaClashP(blocks: unknown, i: unknown, nb: unknown, pfx: unknown, pn: unknown, v1: unknown, v2: unknown): unknown {
   if ((i >= nb)) {
     return null;
   } else {
@@ -4052,8 +4068,7 @@ function xaAirOptLSbposSsaClashP(blocks: unknown, i: unknown, nb: unknown, pfx: 
 }
 
 /** True when any block other than `skip-b` references `v1` or `v2`. */
-// local
-function xaAirOptLSbposUsedOtherP(blocks: unknown, i: unknown, nb: unknown, skipB: unknown, v1: unknown, v2: unknown): unknown {
+export function xaAirOptLSbposUsedOtherP(blocks: unknown, i: unknown, nb: unknown, skipB: unknown, v1: unknown, v2: unknown): unknown {
   if ((i >= nb)) {
     return null;
   } else if ((i === skipB)) {
@@ -4093,8 +4108,7 @@ function xaAirOptLSbposLeadGatedCallP(insts: unknown, i: unknown, n: unknown): u
 }
 
 /** True when block `lt-idx` unconditionally raises a Tier-1 sandbox capability trap when `sandbox == 2`. */
-// local
-function xaAirOptLSbposIsSbtrapBlkP(blocks: unknown, ltIdx: unknown): unknown {
+export function xaAirOptLSbposIsSbtrapBlkP(blocks: unknown, ltIdx: unknown): unknown {
   if ((ltIdx === null)) {
     return null;
   } else {
@@ -4121,8 +4135,7 @@ function xaAirOptLSbposIsSbtrapBlkP(blocks: unknown, ltIdx: unknown): unknown {
  * Inspects all incoming edges from `ps` into `dst-b`: returns `(cons has-t has-nil)` if every edge is `jump`/`br`
  * with computed exit state, else `nil`.
  */
-// local
-function xaAirOptLSbposPredSbMix(ps: unknown, dstB: unknown, blocks: unknown, outM: unknown, blkidx: unknown, info: unknown, hasT: unknown, hasNil: unknown): unknown {
+export function xaAirOptLSbposPredSbMix(ps: unknown, dstB: unknown, blocks: unknown, outM: unknown, blkidx: unknown, info: unknown, hasT: unknown, hasNil: unknown): unknown {
   if ((ps === null)) {
     if ((al_truthy(hasT) && al_truthy(hasNil))) {
       return cons(hasT, hasNil);
@@ -4182,8 +4195,7 @@ function xaAirOptLSbposPredSbMix(ps: unknown, dstB: unknown, blocks: unknown, ou
 }
 
 /** Builds fresh pre-check block params and forwarding var args mirroring `bparams`. */
-// local
-function xaAirOptLSbposMkPreParams(bparams: unknown, pfx: unknown, k: unknown, pacc: unknown, aacc: unknown): unknown {
+export function xaAirOptLSbposMkPreParams(bparams: unknown, pfx: unknown, k: unknown, pacc: unknown, aacc: unknown): unknown {
   if ((bparams === null)) {
     return cons(reverse(pacc), reverse(aacc));
   } else {
@@ -4197,8 +4209,7 @@ function xaAirOptLSbposMkPreParams(bparams: unknown, pfx: unknown, k: unknown, p
 }
 
 /** Redirects `sb == nil` edges targeting `dst-b` inside predecessor `p` to `pre-name`. */
-// local
-function xaAirOptLSbposRedirPreds(ps: unknown, dstB: unknown, preName: unknown, blocks: unknown, outM: unknown, blkidx: unknown, info: unknown, blksM: unknown): unknown {
+export function xaAirOptLSbposRedirPreds(ps: unknown, dstB: unknown, preName: unknown, blocks: unknown, outM: unknown, blkidx: unknown, info: unknown, blksM: unknown): unknown {
   if ((ps === null)) {
     return blksM;
   } else {
@@ -4410,7 +4421,12 @@ export function xaAirOptLSbPosCore(blocks: unknown, blkidx: unknown, rrOpt: unkn
           if ((al_len(blksM) > 0n)) {
             return cons(xaAirOptHMergeBlks(blocks, 0n, nb, blksM, null), true);
           } else {
-            const sblks = xaAirOptLSbposTrySplitLoop(rpo, blocks, preds, inM, outM, blkidx, info, nb);
+            const s1 = xaAirOptLSbposTrySplitLoop(rpo, blocks, preds, inM, outM, blkidx, info, nb);
+            const sblks = (
+              (s1 === null)
+                ? xaAirOptLSbposTrySplitHdr(rpo, blocks, preds, inM, outM, blkidx, info, nb)
+                : s1
+            );
             if ((sblks === null)) {
               return cons(blocks, null);
             } else {

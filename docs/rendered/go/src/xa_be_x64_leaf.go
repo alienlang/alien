@@ -54,6 +54,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alLen(v any) int64 {
 	switch x := v.(type) {
@@ -1056,7 +1057,25 @@ func xaBeX64LeafEmitInsts(xs any, lm any, conv any, dead any, acc any) any {
 		} else if (!(alTruthy(xaBeX64LeafMinsOkP(ins, lm)))) {
 			return alSym("fail")
 		} else if alEqual(op, 21) {
-			return xaBeX64LeafEmitInsts(alTail(xs), lm, conv, true, alCons(ins, xaRevPrepend(conv, acc)))
+			acc1 := func() any {
+				if (alEqual(conv, []any{[]any{36, 0, 3}}) && pairp(acc)) {
+					prev := alHead(acc)
+					if (alEqual(prev, []any{27, 0, 0}) || alEqual(prev, []any{163, 0, 0})) {
+						return acc
+					} else if (pairp(prev) &&
+						alEqual(alHead(prev), 4) &&
+						alEqual(nth(1, prev), 0) &&
+						numberp(nth(2, prev)) &&
+						((nth(2, prev) & 7) == 0)) {
+						return alCons([]any{4, 0, alDiv(nth(2, prev), 8)}, alTail(acc))
+					} else {
+						return xaRevPrepend(conv, acc)
+					}
+				} else {
+					return xaRevPrepend(conv, acc)
+				}
+			}()
+			return xaBeX64LeafEmitInsts(alTail(xs), lm, conv, true, alCons(ins, acc1))
 		} else if (alEqual(op, 7) || alEqual(op, 8)) {
 			return xaBeX64LeafEmitInsts(alTail(xs), lm, conv, true, alCons([]any{7, alGet(lm, nth(1, ins))}, acc))
 		} else if (alEqual(op, 5) || alEqual(op, 6)) {
