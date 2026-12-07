@@ -2,7 +2,7 @@
 
 (module acr_raft_wire
   (export PackedAppend pack-append packed-from packed-to packed-term packed-ok packed-match packed-round
-          tick-ms max-batch compact-threshold min-election-ticks node-group chaos-hit fill-groups-ids)
+          tick-ms max-batch compact-threshold min-election-ticks min-election-ticks-for election-stagger-for node-group chaos-hit fill-groups-ids)
 
   ;; Two immediate fixnums use ACR's inline pair transport without a wire encode or decode.
   (type PackedAppend (pair i64 i64))
@@ -38,6 +38,11 @@
   (def compact-threshold () -> i64 256)
   ;; Minimum election timeout in ticks (Ongaro §4.2.3 leader-lease guard against disrupted/removed servers).
   (def min-election-ticks () -> i64 6)
+  ;; Disk-backed persistent replicas need wider election timeouts (250 ms) and stagger (100 ms) so
+  ;; multi-fsync meta/WAL writes do not trigger spurious step-downs or even-quorum split-vote livelocks.
+  (def min-election-ticks-for ((has-store bool)) -> i64 (if has-store 10 6))
+  ;; Per-slot election stagger in ticks (100 ms persistent so meta fsync beats the next voter, 50 ms in-memory).
+  (def election-stagger-for ((has-store bool)) -> i64 (if has-store 4 2))
 
   ;; Return the partition label of one node id (default 0).
   (def node-group ((groups (map i64 i64)) (id i64)) -> i64

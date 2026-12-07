@@ -251,7 +251,7 @@
                        (cat "packed->" n)
                        (cat n "-permit-create") (cat n "-permit-update") (cat n "-changeset-create")
                        (cat n "-changeset-update") (cat n "->json") (cat n "s->json") (cat n "->json!")
-                       (cat n "s->json!")))))
+                       (cat n "s->json!") (cat n "-api-name") (cat n "-api-fields") (cat n "-api-secret-names")))))
 
   ;; defschema collision rule ("" when allowed): no symbol of mvc__schema-symbols may repeat (catching, e.g., a
   ;; with-title column next to title, a schema column, or a user row-ver column).
@@ -309,9 +309,9 @@
       (error (cat "defschema: column " cname " has unsupported type " (str ty) " (use i64, str or bool)"))))
 
   ;; Column record: (name-sym name-str type pk auto permit-create permit-update expose validators index default
-  ;; has-default).
-  (def- mk-col (nm s ty pk auto pc pu ex vals idx dflt hasd)
-    (list nm s ty pk auto pc pu ex vals idx dflt hasd))
+  ;; has-default secret).
+  (def- mk-col (nm s ty pk auto pc pu ex vals idx dflt hasd secret)
+    (list nm s ty pk auto pc pu ex vals idx dflt hasd secret))
 
   ;; Column name symbol (struct field and create parameter name).
   (def- col-sym (c) (nth 0 c))
@@ -337,6 +337,8 @@
   (def- col-default (c) (nth 10 c))
   ;; True iff :default was given.
   (def- col-has-default (c) (nth 11 c))
+  ;; True iff the column is forbidden in all API schemas.
+  (def- col-secret (c) (nth 12 c))
 
   ;; Check a :permit list holds only create / update.
   (def- check-permit (ps cname)
@@ -396,9 +398,10 @@
       (let* ((s (check-col-name (nth 1 cl)))
              (ty (check-col-type (nth 2 cl) s))
              (opts (cdr (cdr (cdr cl))))
-             (ok (opt-check-keys opts '(:permit :expose :validate :index :default) s))
+             (ok (opt-check-keys opts '(:permit :expose :secret :validate :index :default) s))
              (pm (opt-find opts ':permit s))
              (ex (opt-find opts ':expose s))
+             (secret (opt-find opts ':secret s))
              (vs (opt-find opts ':validate s))
              (ix (opt-find opts ':index s))
              (df (opt-find opts ':default s)))
@@ -406,12 +409,15 @@
           ((null pm) (error (cat "defschema: column " s " needs an explicit :permit (...) allowlist")))
           ((null ex) (error (cat "defschema: column " s " needs an explicit :expose t or :expose nil")))
           (t
-           (progn
-             (check-permit (cdr pm) s)
-             (mk-col (nth 1 cl) s ty nil nil (not (null (member 'create (cdr pm)))) (not (null (member 'update (cdr pm))))
-               (check-bool-opt (cdr ex) ':expose s)
-               (check-validators (if (null vs) nil (cdr vs)) ty s) (check-index (if (null ix) nil (cdr ix)) s)
-               (if (null df) nil (check-default (cdr df) ty s)) (not (null df)))))))))
+           (let ((expose (check-bool-opt (cdr ex) ':expose s))
+                 (hidden (if (null secret) nil (check-bool-opt (cdr secret) ':secret s))))
+             (if (and expose hidden) (error (cat "defschema: :secret t conflicts with :expose t in " s))
+               (progn
+                 (check-permit (cdr pm) s)
+                 (mk-col (nth 1 cl) s ty nil nil (not (null (member 'create (cdr pm))))
+                   (not (null (member 'update (cdr pm)))) expose
+                   (check-validators (if (null vs) nil (cdr vs)) ty s) (check-index (if (null ix) nil (cdr ix)) s)
+                   (if (null df) nil (check-default (cdr df) ty s)) (not (null df)) hidden)))))))))
 
   ;; Parse (:pk name i64 [:auto t|nil] [:expose t|nil]); :expose defaults to t.
   (def- parse-pk (cl)
@@ -426,7 +432,7 @@
           (error "defschema: the :pk column must be i64")
           (mk-col (nth 1 cl) s 'i64 t (if (null au) nil (check-bool-opt (cdr au) ':auto s)) nil nil
             (if (null ex) t (check-bool-opt (cdr ex) ':expose s))
-            nil nil nil nil)))))
+            nil nil nil nil nil)))))
 
   ;; Append symbols in xs to acc while skipping duplicates.
   (def- add-uniq-syms (xs acc)
@@ -774,13 +780,32 @@
             -> (result/Result exp.mvc.core/PermittedParams exp.mvc.core/ParamErr)
           (exp.mvc.schema/mvc__permit mvc_raw (list ,@(permitted-names cols 'update)))))))
 
+  ;; Collect literal field descriptors and a separate name-only audit list at expansion time.
+  (def- api-projection (cols fields secrets)
+    (if (null cols) (cons (reverse fields) (reverse secrets))
+      (let ((c (car cols)))
+        (cond
+          ((col-secret c) (api-projection (cdr cols) fields (cons (col-str c) secrets)))
+          ((equal (col-str c) "row-ver") (api-projection (cdr cols) fields secrets))
+          (t (api-projection (cdr cols)
+               (cons `(exp.mvc.core/make-apifieldmeta ,(col-str c) (quote ,(col-type c)) ,(col-pk c)
+                        ,(col-expose c) ,(col-pc c) ,(col-pu c) ,(not (null (member '(required) (col-vals c))))) fields)
+               secrets))))))
+
+  ;; Generate pure metadata accessors without emitting defaults or validator literals.
+  (def- gen-api (n cols)
+    (let ((p (api-projection cols nil nil)))
+      `((def ,(mksym n "-api-name") () -> str ,n)
+        (def ,(mksym n "-api-fields") () -> (list exp.mvc.core/ApiFieldMeta) (list ,@(car p)))
+        (def ,(mksym n "-api-secret-names") () -> (list str) (list ,@(cdr p))))))
+
   ;; Full expansion of (defschema Name clauses...).
   (def- expand-schema (name clauses)
     (let* ((parsed (parse-clauses clauses nil nil nil nil nil))
            (tid (nth 0 parsed))
            (pk (nth 2 parsed))
            (n (str name))
-           (rv (mk-col 'row-ver "row-ver" 'i64 nil nil nil nil nil nil nil 1 t))
+           (rv (mk-col 'row-ver "row-ver" 'i64 nil nil nil nil nil nil nil 1 t nil))
            (cols (if (null pk) (error "defschema: missing (:pk name i64 ...) clause") (cons pk (append (nth 3 parsed) (list rv)))))
            (fs (col-strs cols)))
       (cond
@@ -794,6 +819,7 @@
            `(progn
               (struct ,name ,@(gen-fields cols))
               ,@(gen-meta name n tid (nth 1 parsed) cols (nth 4 parsed))
+              ,@(gen-api n cols)
               ,@(gen-changesets name n cols)
               ,@(gen-json name n cols)))))))
 

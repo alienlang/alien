@@ -56,11 +56,6 @@
         (f64* b (if two -30.0 -45.0)) (f64/ (f64* b (if two 40.0 45.0)) h)
         (sphconfig-gravity raw) (sphconfig-box raw))))
 
-  ;; Fill a freshly owned vector without copying previous lanes.
-  (def- fill ((f (fn (i64) f64)) (out !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx= i n) out (fill f (f64-vec-set out i (f i)) (fx+ i 1) n)))
-  ;; The callers have already checked each derived extent before entering this loop.
-  (def- tab ((n i64) (f (fn (i64) f64))) -> f64-vec (fill f (f64-vec-make n 0.0) 0 n))
   ;; Read a component of the packed position or velocity, padding XY with zero.
   (def- component ((p f64-vec) (d i64) (i i64) (a i64)) -> f64
     (if (fx< a d) (f64-vec-ref p (fx+ (fx* i d) a)) 0.0))
@@ -72,70 +67,109 @@
             (,z (if (fx= dim# 3) (f64- (f64-vec-ref p# (fx+ a# 2)) (f64-vec-ref p# (fx+ b# 2))) 0.0))
             (,rr (f64+ (f64+ (f64* ,x ,x) (f64* ,y ,y)) (f64* ,z ,z))))
        ,body))
+  ;; Poly6 weight of a squared distance, with hh = h * h and pc the Poly6 normalization.
+  (defmacro poly-w (rr hh pc)
+    `(let ((s# (f64- 1.0 (f64/ ,rr ,hh)))) (if (f64> s# 0.0) (f64* ,pc (f64* s# (f64* s# s#))) 0.0)))
+  ;; Spiky radial derivative divided by radius; zero at a coincident pair and outside the support.
+  (defmacro spiky-g (rr h sp)
+    `(let ((r# ,rr))
+       (if (f64> r# 0.0)
+         (let* ((d# (f64sqrt r#)) (q# (f64- 1.0 (f64/ d# ,h)))) (if (f64> q# 0.0) (f64/ (f64* ,sp (f64* q# q#)) d#) 0.0))
+         0.0)))
   ;; Poly6 in units of inverse particle volume.
   (def- poly ((c Params) (rr f64)) -> f64
-    (let* ((h (params-h c)) (s (f64- 1.0 (f64/ rr (f64* h h)))))
-      (if (f64> s 0.0) (f64* (params-poly c) (f64* s (f64* s s))) 0.0)))
+    (let ((h (params-h c))) (poly-w rr (f64* h h) (params-poly c))))
   ;; The radial Spiky derivative divided by radius for scaling Cartesian components.
-  (def- slope ((c Params) (rr f64)) -> f64
-    (if (f64> rr 0.0)
-      (let* ((dist (f64sqrt rr)) (q (f64- 1.0 (f64/ dist (params-h c)))))
-        (if (f64> q 0.0) (f64/ (f64* (params-spiky c) (f64* q q)) dist) 0.0)) 0.0))
+  (def- slope ((c Params) (rr f64)) -> f64 (spiky-g rr (params-h c) (params-spiky c)))
 
-  ;; Includes self density and all distinct coincident IDs.
-  (def- density-row ((a Cloud) (i i64) (j i64) (end i64) (sum f64)) -> f64
-    (if (fx= j end) sum
-      (let* ((c (cloud-c a)) (p (cloud-p a)))
-        (with-delta x y z rr p (params-dim c) i (i32-vec-ref (cloud-ids a) j)
-          (density-row a i (fx+ j 1) end (f64+ sum (poly c rr)))))))
+  ;; Sum Poly6 weights over an XY row, self pair included. A 2D square sum gains only an exact +0 from z.
+  (def- rho2 ((p &f64-vec) (ids &i32-vec) (x f64) (y f64) (hh f64) (pc f64) (sum f64) (k i64) (e i64)) -> f64
+    (if (fx>= k e) sum
+      (let* ((b (fx* 2 (i32-vec-ref ids k))) (u (f64- x (f64-vec-ref p b))) (v (f64- y (f64-vec-ref p (fx+ b 1)))))
+        (rho2 p ids x y hh pc (f64+ sum (poly-w (f64+ (f64* u u) (f64* v v)) hh pc)) (fx+ k 1) e))))
+  ;; The XYZ form of rho2.
+  (def- rho3 ((p &f64-vec) (ids &i32-vec) (x f64) (y f64) (z f64) (hh f64) (pc f64) (sum f64) (k i64) (e i64)) -> f64
+    (if (fx>= k e) sum
+      (let* ((b (fx* 3 (i32-vec-ref ids k))) (u (f64- x (f64-vec-ref p b))) (v (f64- y (f64-vec-ref p (fx+ b 1))))
+             (w (f64- z (f64-vec-ref p (fx+ b 2)))))
+        (rho3 p ids x y z hh pc (f64+ sum (poly-w (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w)) hh pc)) (fx+ k 1) e))))
+  ;; Write the mass-scaled density of rows i.. of a checked CSR graph.
+  (def- rho-rows ((p &f64-vec) (off &i32-vec) (ids &i32-vec) (d i64) (hh f64) (pc f64) (m f64) (i i64) (out !f64-vec))
+    -> !f64-vec
+    (if (fx>= i (len out)) out
+      (let* ((a (fx* i d)) (k (i32-vec-ref off i)) (e (i32-vec-ref off (fx+ i 1)))
+             (s (if (fx= d 2) (rho2 p ids (f64-vec-ref p a) (f64-vec-ref p (fx+ a 1)) hh pc 0.0 k e)
+                  (rho3 p ids (f64-vec-ref p a) (f64-vec-ref p (fx+ a 1)) (f64-vec-ref p (fx+ a 2)) hh pc 0.0 k e))))
+        (rho-rows p off ids d hh pc m (fx+ i 1) (f64-vec-set out i (f64* m s))))))
   ;; Evaluate the density field on a checked CSR graph.
   (def- densities ((a Cloud)) -> f64-vec
-    (tab (fx- (len (cloud-off a)) 1)
-      (lambda ((i i64)) -> f64
-        (let ((off (cloud-off a)))
-          (f64* (params-mass (cloud-c a)) (density-row a i (i32-vec-ref off i) (i32-vec-ref off (fx+ i 1)) 0.0))))))
+    (let* ((c (cloud-c a)) (h (params-h c)))
+      (rho-rows (cloud-p a) (cloud-off a) (cloud-ids a) (params-dim c) (f64* h h) (params-poly c) (params-mass c) 0
+        (f64-vec-make (fx- (len (cloud-off a)) 1) 0.0))))
 
-  ;; Weight a Cartesian gradient with the symmetric pressure and central dissipative force.
-  (def- acceleration-scale ((a Cloud) (v f64-vec) (rho f64-vec) (pr f64-vec) (i i64) (j i64)
-                            (x f64) (y f64) (z f64) (rr f64)) -> f64
-    (if (f64= rr 0.0) 0.0
-      (let* ((c (cloud-c a)) (d (params-dim c)) (ri (f64-vec-ref rho i)) (rj (f64-vec-ref rho j))
-             (ps (f64+ (f64/ (f64-vec-ref pr i) (f64* ri ri)) (f64/ (f64-vec-ref pr j) (f64* rj rj))))
-             (dist (f64sqrt rr)) (u (f64- 1.0 (f64/ dist (params-h c))))
-             (dot (f64+ (f64+ (f64* x (f64- (component v d i 0) (component v d j 0)))
-                              (f64* y (f64- (component v d i 1) (component v d j 1))))
-                        (f64* z (f64- (component v d i 2) (component v d j 2))))))
-        (if (f64> u 0.0)
-          (let ((g (f64/ (f64* (params-spiky c) (f64* u u)) dist))
-                (vis (if (or (f64= (params-visc c) 0.0) (f64= dot 0.0)) 0.0
-                       (f64/ (f64/ (f64* (f64* (params-visc c) (params-lap c)) (f64* u dot)) rr)
-                         (f64+ ri rj)))))
-            (f64* (f64- 0.0 (params-mass c)) (f64+ (f64* ps g) vis))) 0.0))))
-
-  ;; Accumulate complete particle vectors together, visiting each neighbor once per row.
-  (def- acceleration-row ((a Cloud) (v f64-vec) (rho f64-vec) (pr f64-vec) (i i64) (k i64) (end i64)
-                          (sx f64) (sy f64) (sz f64)) -> (values f64 f64 f64)
-    (if (fx= k end) (values sx sy sz)
-      (let* ((j (i32-vec-ref (cloud-ids a) k)) (d (params-dim (cloud-c a))))
-        (with-delta x y z rr (cloud-p a) d i j
-          (let ((s (acceleration-scale a v rho pr i j x y z rr)))
-            (acceleration-row a v rho pr i (fx+ k 1) end (f64+ sx (f64* s x)) (f64+ sy (f64* s y)) (f64+ sz (f64* s z))))))))
+  ;; Pressure and central viscosity weight of one pair, with q = pressure / rho^2 per particle, vl = visc * lap
+  ;; and nm = -mass; nv marks zero viscosity.
+  (defmacro pair-force (rr dot ri rj qi qj h sp vl nm nv)
+    `(let ((r# ,rr))
+       (if (f64= r# 0.0) 0.0
+         (let* ((d# (f64sqrt r#)) (t# (f64- 1.0 (f64/ d# ,h))))
+           (if (f64> t# 0.0)
+             (let ((o# ,dot))
+               (f64* ,nm (f64+ (f64* (f64+ ,qi ,qj) (f64/ (f64* ,sp (f64* t# t#)) d#))
+                           (if (or ,nv (f64= o# 0.0)) 0.0 (f64/ (f64/ (f64* ,vl (f64* t# o#)) r#) (f64+ ,ri ,rj))))))
+             0.0)))))
+  ;; Sum an XY row's pair accelerations and kick its velocity; kc holds dt and gravity. The 2D dot product drops
+  ;; z, an added +0 that can only turn -0 into +0, which the zero test treats alike.
+  (def- accel2 ((p &f64-vec) (v &f64-vec) (rho &f64-vec) (q &f64-vec) (ids &i32-vec) (kc &f64-vec)
+                (x f64) (y f64) (h f64) (sp f64) (vl f64) (nm f64) (sx f64) (sy f64)
+                (nv bool) (i i64) (k i64) (e i64) (out !f64-vec)) -> !f64-vec
+    (let ((a (fx* 2 i)))
+      (if (fx>= k e)
+        (let ((dt (f64-vec-ref kc 0)))
+          (f64-vec-set (f64-vec-set out a (f64+ (f64-vec-ref v a) (f64* dt (f64+ sx (f64-vec-ref kc 1)))))
+            (fx+ a 1) (f64+ (f64-vec-ref v (fx+ a 1)) (f64* dt (f64+ sy (f64-vec-ref kc 2))))))
+        (let* ((j (i32-vec-ref ids k)) (b (fx* 2 j)) (u (f64- x (f64-vec-ref p b))) (w (f64- y (f64-vec-ref p (fx+ b 1))))
+               (s (pair-force (f64+ (f64* u u) (f64* w w))
+                    (f64+ (f64* u (f64- (f64-vec-ref v a) (f64-vec-ref v b)))
+                      (f64* w (f64- (f64-vec-ref v (fx+ a 1)) (f64-vec-ref v (fx+ b 1)))))
+                    (f64-vec-ref rho i) (f64-vec-ref rho j) (f64-vec-ref q i) (f64-vec-ref q j) h sp vl nm nv)))
+          (accel2 p v rho q ids kc x y h sp vl nm (f64+ sx (f64* s u)) (f64+ sy (f64* s w)) nv i (fx+ k 1) e out)))))
+  ;; The XYZ form of accel2; kc also holds vl and nm.
+  (def- accel3 ((p &f64-vec) (v &f64-vec) (rho &f64-vec) (q &f64-vec) (ids &i32-vec) (kc &f64-vec)
+                (x f64) (y f64) (z f64) (h f64) (sp f64) (sx f64) (sy f64) (sz f64)
+                (nv bool) (i i64) (k i64) (e i64) (out !f64-vec)) -> !f64-vec
+    (let ((a (fx* 3 i)))
+      (if (fx>= k e)
+        (let ((dt (f64-vec-ref kc 0)))
+          (f64-vec-set (f64-vec-set (f64-vec-set out a (f64+ (f64-vec-ref v a) (f64* dt (f64+ sx (f64-vec-ref kc 1)))))
+                         (fx+ a 1) (f64+ (f64-vec-ref v (fx+ a 1)) (f64* dt (f64+ sy (f64-vec-ref kc 2)))))
+            (fx+ a 2) (f64+ (f64-vec-ref v (fx+ a 2)) (f64* dt (f64+ sz (f64-vec-ref kc 3))))))
+        (let* ((j (i32-vec-ref ids k)) (b (fx* 3 j)) (u (f64- x (f64-vec-ref p b))) (w (f64- y (f64-vec-ref p (fx+ b 1))))
+               (o (f64- z (f64-vec-ref p (fx+ b 2))))
+               (s (pair-force (f64+ (f64+ (f64* u u) (f64* w w)) (f64* o o))
+                    (f64+ (f64+ (f64* u (f64- (f64-vec-ref v a) (f64-vec-ref v b)))
+                            (f64* w (f64- (f64-vec-ref v (fx+ a 1)) (f64-vec-ref v (fx+ b 1)))))
+                      (f64* o (f64- (f64-vec-ref v (fx+ a 2)) (f64-vec-ref v (fx+ b 2)))))
+                    (f64-vec-ref rho i) (f64-vec-ref rho j) (f64-vec-ref q i) (f64-vec-ref q j) h sp
+                    (f64-vec-ref kc 4) (f64-vec-ref kc 5) nv)))
+          (accel3 p v rho q ids kc x y z h sp (f64+ sx (f64* s u)) (f64+ sy (f64* s w)) (f64+ sz (f64* s o)) nv i (fx+ k 1) e
+            out)))))
+  ;; Kick velocities under pair forces and gravity before drifting positions.
+  (def- kicks ((a Cloud) (v &f64-vec) (rho &f64-vec) (q &f64-vec) (kc &f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((c (cloud-c a)) (p (cloud-p a)) (off (cloud-off a)) (d (params-dim c)) (b (fx* i d))
+             (k (i32-vec-ref off i)) (e (i32-vec-ref off (fx+ i 1))) (nv (f64= (params-visc c) 0.0)))
+        (kicks a v rho q kc (fx+ i 1) n
+          (if (fx= d 2)
+            (accel2 p v rho q (cloud-ids a) kc (f64-vec-ref p b) (f64-vec-ref p (fx+ b 1)) (params-h c) (params-spiky c)
+              (f64-vec-ref kc 4) (f64-vec-ref kc 5) 0.0 0.0 nv i k e out)
+            (accel3 p v rho q (cloud-ids a) kc (f64-vec-ref p b) (f64-vec-ref p (fx+ b 1)) (f64-vec-ref p (fx+ b 2))
+              (params-h c) (params-spiky c) 0.0 0.0 0.0 nv i k e out))))))
 
   ;; Store XY/XYZ together while retaining exclusive ownership of the output.
   (def- write-xyz ((out !f64-vec) (d i64) (i i64) (x f64) (y f64) (z f64)) -> !f64-vec
     (let* ((j (fx* i d)) ((xy !f64-vec) (f64-vec-set (f64-vec-set out j x) (fx+ j 1) y)))
       (if (fx= d 3) (f64-vec-set xy (fx+ j 2) z) xy)))
-  ;; Kick velocities under pair forces and gravity before drifting positions.
-  (def- kicks ((a Cloud) (v f64-vec) (rho f64-vec) (pr f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out
-      (let* ((c (cloud-c a)) (d (params-dim c)) (o (cloud-off a)) (g (params-gravity c)) (dt (params-dt c)))
-        (bind (ax ay az) (acceleration-row a v rho pr i (i32-vec-ref o i) (i32-vec-ref o (fx+ i 1)) 0.0 0.0 0.0)
-          (kicks a v rho pr (fx+ i 1) n
-            (write-xyz out d i
-              (f64+ (component v d i 0) (f64* dt (f64+ ax (component g d 0 0))))
-              (f64+ (component v d i 1) (f64* dt (f64+ ay (component g d 0 1))))
-              (f64+ (component v d i 2) (f64* dt (f64+ az (component g d 0 2))))))))))
-
   ;; Clamp positions, preserving unordered values so they cannot bypass the finite output check.
   (def- clip ((c Params) (a i64) (x f64)) -> f64
     (let ((b (params-box c)))
@@ -149,6 +183,18 @@
                (or (and (f64= x (f64-vec-ref b a)) (f64< v 0.0))
                    (and (f64= x (f64-vec-ref b (fx+ a (params-dim c)))) (f64> v 0.0))))
         (f64* (f64- 0.0 (params-bounce c)) v) v)))
+  ;; Drift lanes k.. by dt * u, clipping finite results; ax tracks k mod d without a division.
+  (def- drift ((c Params) (p &f64-vec) (u &f64-vec) (dt f64) (ax i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k (len out)) out
+      (let ((x (f64+ (f64-vec-ref p k) (f64* dt (f64-vec-ref u k)))) (next (fx+ ax 1)))
+        (drift c p u dt (if (fx= next (params-dim c)) 0 next) (fx+ k 1)
+          (f64-vec-set out k (if (f64= (f64- x x) 0.0) (clip c ax x) x))))))
+  ;; Apply wall reflection to lanes k.. of the final velocities.
+  (def- walls ((c Params) (q &f64-vec) (u &f64-vec) (ax i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k (len out)) out
+      (let ((next (fx+ ax 1)))
+        (walls c q u (if (fx= next (params-dim c)) 0 next) (fx+ k 1)
+          (f64-vec-set out k (wall-v c ax (f64-vec-ref q k) (f64-vec-ref u k)))))))
 
   ;; Construct the private cloud from grid-checked data, not a public forged graph.
   (def- (cloud a) ((p f64-vec) (c Params) (lim a)) -> (r/Result Cloud str)
@@ -157,72 +203,112 @@
   ;; Do not expose nonfinite results, even on otherwise legal extreme inputs.
   (def- finish ((p f64-vec) (v f64-vec)) -> (r/Result (pair f64-vec f64-vec) str)
     (if (and (k/sph-finite-buffer? p) (k/sph-finite-buffer? v)) (r/Ok (cons p v)) (r/Err "sph: nonfinite integration")))
+  ;; Tait pressure, then q = pressure / rho^2 per particle for the symmetric pair force.
+  (def- pressures ((c Params) (rho &f64-vec) (i i64) (pr !f64-vec)) -> !f64-vec
+    (if (fx>= i (len pr)) pr
+      (let ((q (f64/ (f64-vec-ref rho i) (params-rho c))))
+        (pressures c rho (fx+ i 1) (f64-vec-set pr i (f64* (params-bulk c) (f64- (math/pow q (params-gamma c)) 1.0)))))))
+  ;; Divide each pressure by its squared density.
+  (def- over-rho2 ((pr &f64-vec) (rho &f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i (len out)) out
+      (let ((r (f64-vec-ref rho i))) (over-rho2 pr rho (fx+ i 1) (f64-vec-set out i (f64/ (f64-vec-ref pr i) (f64* r r)))))))
 
   ;; Tait EOS, central pressure/viscosity, symplectic Euler, then wall reflection.
   (def- (wcsph a) ((p f64-vec) (v f64-vec) (c Params) (lim a)) -> (r/Result (pair f64-vec f64-vec) str)
     (match (cloud p c lim)
       ((r/Err e) (r/Err e))
       ((r/Ok a)
-        (let* ((rho (densities a)) (n (len rho))
-               (pr (tab n (lambda ((i i64)) -> f64
-                      (let ((q (f64/ (f64-vec-ref rho i) (params-rho c))))
-                        (f64* (params-bulk c) (f64- (math/pow q (params-gamma c)) 1.0)))))))
+        (let* ((rho (densities a)) (n (len rho)) (pr (pressures c rho 0 (f64-vec-make n 0.0))))
           (if (not (k/sph-finite-buffer? pr)) (r/Err "sph: pressure overflow")
-            (let* ((u (kicks a v rho pr 0 n (f64-vec-make (len p) 0.0))) (d (params-dim c))
-                   (q (tab (len p) (lambda ((i i64)) -> f64
-                        (let ((x (f64+ (f64-vec-ref p i) (f64* (params-dt c) (f64-vec-ref u i)))))
-                          (if (k/sph-finite? x) (clip c (fxmod i d) x) x))))))
-              (finish q (tab (len p) (lambda ((i i64)) -> f64
-                          (let ((z (wall-v c (fxmod i d) (f64-vec-ref q i) (f64-vec-ref u i)))) z))))))))))
+            (let* ((g (params-gravity c)) (d (params-dim c)) (dt (params-dt c)) (h (params-h c))
+                   (kc (f64-vec-from-list (list dt (f64-vec-ref g 0) (f64-vec-ref g 1) (if (fx= d 3) (f64-vec-ref g 2) 0.0)
+                                            (f64* (params-visc c) (params-lap c)) (f64- 0.0 (params-mass c)))))
+                   (u (kicks a v rho (over-rho2 pr rho 0 (f64-vec-make n 0.0)) kc 0 n (f64-vec-make (len p) 0.0)))
+                   (q (drift c p u dt 0 0 (f64-vec-make (len p) 0.0))))
+              (finish q (walls c q u 0 0 (f64-vec-make (len p) 0.0)))))))))
 
-  ;; Sum neighbor gradient norms and the gradient with respect to the center.
-  (def- lambda-row ((a Cloud) (i i64) (j i64) (end i64) (gain f64) (gx f64) (gy f64) (gz f64) (s f64)) -> f64
-    (if (fx= j end) (f64+ (f64+ (f64+ (f64* gx gx) (f64* gy gy)) (f64* gz gz)) s)
-      (let ((c (cloud-c a)))
-        (with-delta x y z rr (cloud-p a) (params-dim c) i (i32-vec-ref (cloud-ids a) j)
-          (let* ((a0 (f64* gain (slope c rr))) (dx (f64* a0 x)) (dy (f64* a0 y)) (dz (f64* a0 z)))
-            (lambda-row a i (fx+ j 1) end gain (f64+ gx dx) (f64+ gy dy) (f64+ gz dz)
-              (f64+ s (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)))))))))
+  ;; Sum an XY row's lambda gradient norms with kc = (gain); 2D z gradient terms are exact zeros.
+  (def- lam2 ((p &f64-vec) (ids &i32-vec) (x f64) (y f64) (h f64) (sp f64) (gain f64) (gx f64) (gy f64) (s f64)
+              (k i64) (e i64)) -> f64
+    (if (fx>= k e) (f64+ (f64+ (f64* gx gx) (f64* gy gy)) s)
+      (let* ((b (fx* 2 (i32-vec-ref ids k))) (u (f64- x (f64-vec-ref p b))) (v (f64- y (f64-vec-ref p (fx+ b 1))))
+             (a0 (f64* gain (spiky-g (f64+ (f64* u u) (f64* v v)) h sp))) (dx (f64* a0 u)) (dy (f64* a0 v)))
+        (lam2 p ids x y h sp gain (f64+ gx dx) (f64+ gy dy) (f64+ s (f64+ (f64* dx dx) (f64* dy dy))) (fx+ k 1) e))))
+  ;; The XYZ form of lam2; kc holds gain and the Spiky scale.
+  (def- lam3 ((p &f64-vec) (ids &i32-vec) (kc &f64-vec) (x f64) (y f64) (z f64) (h f64) (gx f64) (gy f64) (gz f64) (s f64)
+              (k i64) (e i64)) -> f64
+    (if (fx>= k e) (f64+ (f64+ (f64+ (f64* gx gx) (f64* gy gy)) (f64* gz gz)) s)
+      (let* ((b (fx* 3 (i32-vec-ref ids k))) (u (f64- x (f64-vec-ref p b))) (v (f64- y (f64-vec-ref p (fx+ b 1))))
+             (w (f64- z (f64-vec-ref p (fx+ b 2))))
+             (a0 (f64* (f64-vec-ref kc 0) (spiky-g (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w)) h (f64-vec-ref kc 1))))
+             (dx (f64* a0 u)) (dy (f64* a0 v)) (dz (f64* a0 w)))
+        (lam3 p ids kc x y z h (f64+ gx dx) (f64+ gy dy) (f64+ gz dz) (f64+ s (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)))
+          (fx+ k 1) e))))
   ;; Compression-only density constraints do not try to fill voids at a free surface.
-  (def- lambdas ((a Cloud) (rho f64-vec)) -> f64-vec
-    (let* ((c (cloud-c a)) (o (cloud-off a)) (gain (f64/ (params-mass c) (params-rho c))))
-      (tab (len rho) (lambda ((i i64)) -> f64
-        (let ((err (f64- (f64/ (f64-vec-ref rho i) (params-rho c)) 1.0)))
-          (if (f64> err 0.0)
-            (f64/ (f64- 0.0 err) (f64+ (params-epsilon c)
-              (lambda-row a i (i32-vec-ref o i) (i32-vec-ref o (fx+ i 1)) gain 0.0 0.0 0.0 0.0))) 0.0))))))
-  ;; Pair-symmetric artificial pressure uses W(0.3h) as a dimensionless reference.
-  (def- correction ((a Cloud) (lam f64-vec) (i i64) (k i64) (end i64) (base f64) (gain f64)
-                     (sx f64) (sy f64) (sz f64)) -> (values f64 f64 f64)
-    (if (fx= k end) (values sx sy sz)
-      (let* ((c (cloud-c a)) (j (i32-vec-ref (cloud-ids a) k)))
-        (with-delta x y z rr (cloud-p a) (params-dim c) i j
-          (let* ((w (f64/ (poly c rr) base)) (w2 (f64* w w)) (sc (f64* (params-tensile c) (f64* w2 w2)))
-                 (s (f64* (f64* gain (slope c rr)) (f64- (f64+ (f64-vec-ref lam i) (f64-vec-ref lam j)) sc))))
-            (correction a lam i (fx+ k 1) end base gain (f64+ sx (f64* s x))
-              (f64+ sy (f64* s y)) (f64+ sz (f64* s z))))))))
+  (def- lambdas ((a Cloud) (rho &f64-vec) (kc &f64-vec) (gain f64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i (len out)) out
+      (let* ((c (cloud-c a)) (err (f64- (f64/ (f64-vec-ref rho i) (params-rho c)) 1.0)))
+        (lambdas a rho kc gain (fx+ i 1)
+          (f64-vec-set out i
+            (if (f64> err 0.0)
+              (let* ((p (cloud-p a)) (off (cloud-off a)) (d (params-dim c)) (b (fx* i d))
+                     (k (i32-vec-ref off i)) (e (i32-vec-ref off (fx+ i 1)))
+                     (g (if (fx= d 2)
+                          (lam2 p (cloud-ids a) (f64-vec-ref p b) (f64-vec-ref p (fx+ b 1)) (params-h c) (params-spiky c) gain
+                            0.0 0.0 0.0 k e)
+                          (lam3 p (cloud-ids a) kc (f64-vec-ref p b) (f64-vec-ref p (fx+ b 1)) (f64-vec-ref p (fx+ b 2))
+                            (params-h c) 0.0 0.0 0.0 0.0 k e))))
+                (f64/ (f64- 0.0 err) (f64+ (params-epsilon c) g)))
+              0.0))))))
+
+  ;; Pair-symmetric artificial pressure weight with W(0.3h) as reference; kc = (hh pc sp gain base tensile).
+  (defmacro pair-shift (rr li lj h kc)
+    `(let* ((r# ,rr) (w# (f64/ (poly-w r# (f64-vec-ref ,kc 0) (f64-vec-ref ,kc 1)) (f64-vec-ref ,kc 4))) (w2# (f64* w# w#)))
+       (f64* (f64* (f64-vec-ref ,kc 3) (spiky-g r# ,h (f64-vec-ref ,kc 2)))
+         (f64- (f64+ ,li ,lj) (f64* (f64-vec-ref ,kc 5) (f64* w2# w2#))))))
+  ;; Jacobi correction of an XY row, then clip into the box.
+  (def- cor2 ((p &f64-vec) (ids &i32-vec) (lam &f64-vec) (kc &f64-vec) (c Params) (x f64) (y f64) (li f64) (h f64)
+              (sx f64) (sy f64) (a i64) (k i64) (e i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k e) (f64-vec-set (f64-vec-set out a (clip c 0 (f64+ x sx))) (fx+ a 1) (clip c 1 (f64+ y sy)))
+      (let* ((j (i32-vec-ref ids k)) (b (fx* 2 j)) (u (f64- x (f64-vec-ref p b))) (v (f64- y (f64-vec-ref p (fx+ b 1))))
+             (s (pair-shift (f64+ (f64* u u) (f64* v v)) li (f64-vec-ref lam j) h kc)))
+        (cor2 p ids lam kc c x y li h (f64+ sx (f64* s u)) (f64+ sy (f64* s v)) a (fx+ k 1) e out))))
+  ;; The XYZ form of cor2.
+  (def- cor3 ((p &f64-vec) (ids &i32-vec) (lam &f64-vec) (kc &f64-vec) (c Params) (x f64) (y f64) (z f64) (li f64) (h f64)
+              (sx f64) (sy f64) (sz f64) (a i64) (k i64) (e i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k e)
+      (f64-vec-set (f64-vec-set (f64-vec-set out a (clip c 0 (f64+ x sx))) (fx+ a 1) (clip c 1 (f64+ y sy)))
+        (fx+ a 2) (clip c 2 (f64+ z sz)))
+      (let* ((j (i32-vec-ref ids k)) (b (fx* 3 j)) (u (f64- x (f64-vec-ref p b))) (v (f64- y (f64-vec-ref p (fx+ b 1))))
+             (w (f64- z (f64-vec-ref p (fx+ b 2))))
+             (s (pair-shift (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w)) li (f64-vec-ref lam j) h kc)))
+        (cor3 p ids lam kc c x y z li h (f64+ sx (f64* s u)) (f64+ sy (f64* s v)) (f64+ sz (f64* s w)) a (fx+ k 1) e out))))
   ;; Jacobi projection reads the same predicted positions for every particle.
-  (def- corrections ((a Cloud) (lam f64-vec) (i i64) (n i64) (base f64) (gain f64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out
-      (let* ((p (cloud-p a)) (c (cloud-c a)) (d (params-dim c)) (o (cloud-off a)))
-        (bind (x y z) (correction a lam i (i32-vec-ref o i) (i32-vec-ref o (fx+ i 1)) base gain 0.0 0.0 0.0)
-          (corrections a lam (fx+ i 1) n base gain
-            (write-xyz out d i (clip c 0 (f64+ (component p d i 0) x)) (clip c 1 (f64+ (component p d i 1) y))
-              (if (fx= d 3) (clip c 2 (f64+ (component p d i 2) z)) 0.0)))))))
+  (def- corrections ((a Cloud) (lam &f64-vec) (kc &f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i (len lam)) out
+      (let* ((p (cloud-p a)) (c (cloud-c a)) (d (params-dim c)) (off (cloud-off a)) (b (fx* i d))
+             (k (i32-vec-ref off i)) (e (i32-vec-ref off (fx+ i 1))) (li (f64-vec-ref lam i)))
+        (corrections a lam kc (fx+ i 1)
+          (if (fx= d 2)
+            (cor2 p (cloud-ids a) lam kc c (f64-vec-ref p b) (f64-vec-ref p (fx+ b 1)) li (params-h c) 0.0 0.0 b k e out)
+            (cor3 p (cloud-ids a) lam kc c (f64-vec-ref p b) (f64-vec-ref p (fx+ b 1)) (f64-vec-ref p (fx+ b 2)) li
+              (params-h c) 0.0 0.0 0.0 b k e out))))))
   ;; Neighbor membership is refreshed after each position projection.
   (def- (project a) ((p f64-vec) (c Params) (lim a) (left i64)) -> (r/Result Cloud str)
     (match (cloud p c lim)
       ((r/Err e) (r/Err e))
       ((r/Ok a)
         (if (fx= left 0) (r/Ok a)
-          (let* ((rho (densities a)) (lam (lambdas a rho)) (h (params-h c))
-                 (q (corrections a lam 0 (len rho) (poly c (f64* (f64* h h) 0.09))
-                       (f64/ (params-mass c) (params-rho c)) (f64-vec-make (len p) 0.0))))
+          (let* ((h (params-h c)) (hh (f64* h h)) (gain (f64/ (params-mass c) (params-rho c)))
+                 (kc (f64-vec-from-list (list hh (params-poly c) (params-spiky c) gain (poly c (f64* hh 0.09)) (params-tensile c))))
+                 (rho (densities a)) (n (len rho))
+                 (lam (lambdas a rho (f64-vec-from-list (list gain (params-spiky c))) gain 0 (f64-vec-make n 0.0)))
+                 (q (corrections a lam kc 0 (f64-vec-make (len p) 0.0))))
             (project q c lim (fx- left 1)))))))
 
   ;; Cross-product component, used for curl and its confinement force.
   (def- cross ((a f64) (b f64) (c f64) (d f64)) -> f64 (f64- (f64* a b) (f64* c d)))
-  ;; Shared velocity-pass reducer: symmetric XSPH, curl, or gradient of curl magnitude.
+  ;; Vorticity velocity-pass reducer: curl (mode 1) or gradient of curl magnitude (mode 2).
   (def- velocity-row ((a Cloud) (v f64-vec) (rho f64-vec) (mode i64) (i i64) (k i64) (end i64)
                       (sx f64) (sy f64) (sz f64)) -> (values f64 f64 f64)
     (if (fx= k end) (values sx sy sz)
@@ -232,11 +318,6 @@
              (dvz (f64- (component v d j 2) (component v d i 2))))
         (with-delta x y z rr (cloud-p a) d i j
           (cond
-            ((fx= mode 0)
-              (let ((s (f64/ (f64* (f64* 2.0 (params-mass c)) (poly c rr))
-                         (f64+ (f64-vec-ref rho i) (f64-vec-ref rho j)))))
-                (velocity-row a v rho mode i (fx+ k 1) end
-                  (f64+ sx (f64* s dvx)) (f64+ sy (f64* s dvy)) (f64+ sz (f64* s dvz)))))
             ((fx= mode 1)
               ;; The cross products below use dv x (p_i - p_j); negate the slope to obtain grad W x dv.
               (let ((s (f64/ (f64* (f64- 0.0 (params-mass c)) (slope c rr)) (f64-vec-ref rho j))))
@@ -270,15 +351,54 @@
               (write-xyz out d i (f64+ (component v d i 0) (f64* s (cross y wz z wy)))
                 (f64+ (component v d i 1) (f64* s (cross z wx x wz)))
                 (f64+ (component v d i 2) (f64* s (cross x wy y wx))))))))))
+  ;; Symmetric XSPH smoothing of an XY row velocity, added at the row exit; kc = (hh pc xsph).
+  (def- xsph2 ((p &f64-vec) (v &f64-vec) (rho &f64-vec) (ids &i32-vec) (kc &f64-vec) (x f64) (y f64) (vx f64) (vy f64)
+               (ri f64) (m2 f64) (sx f64) (sy f64) (a i64) (k i64) (e i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k e)
+      (let ((xs (f64-vec-ref kc 2))) (f64-vec-set (f64-vec-set out a (f64+ vx (f64* xs sx))) (fx+ a 1) (f64+ vy (f64* xs sy))))
+      (let* ((j (i32-vec-ref ids k)) (b (fx* 2 j)) (u (f64- x (f64-vec-ref p b))) (w (f64- y (f64-vec-ref p (fx+ b 1))))
+             (s (f64/ (f64* m2 (poly-w (f64+ (f64* u u) (f64* w w)) (f64-vec-ref kc 0) (f64-vec-ref kc 1)))
+                  (f64+ ri (f64-vec-ref rho j)))))
+        (xsph2 p v rho ids kc x y vx vy ri m2 (f64+ sx (f64* s (f64- (f64-vec-ref v b) vx)))
+          (f64+ sy (f64* s (f64- (f64-vec-ref v (fx+ b 1)) vy))) a (fx+ k 1) e out))))
+  ;; The XYZ form of xsph2, reading the row velocity from v.
+  (def- xsph3 ((p &f64-vec) (v &f64-vec) (rho &f64-vec) (ids &i32-vec) (kc &f64-vec) (x f64) (y f64) (z f64)
+               (ri f64) (m2 f64) (sx f64) (sy f64) (sz f64) (a i64) (k i64) (e i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k e)
+      (let ((xs (f64-vec-ref kc 2)))
+        (f64-vec-set (f64-vec-set (f64-vec-set out a (f64+ (f64-vec-ref v a) (f64* xs sx)))
+                       (fx+ a 1) (f64+ (f64-vec-ref v (fx+ a 1)) (f64* xs sy)))
+          (fx+ a 2) (f64+ (f64-vec-ref v (fx+ a 2)) (f64* xs sz))))
+      (let* ((j (i32-vec-ref ids k)) (b (fx* 3 j)) (u (f64- x (f64-vec-ref p b))) (w (f64- y (f64-vec-ref p (fx+ b 1))))
+             (o (f64- z (f64-vec-ref p (fx+ b 2))))
+             (s (f64/ (f64* m2 (poly-w (f64+ (f64+ (f64* u u) (f64* w w)) (f64* o o)) (f64-vec-ref kc 0) (f64-vec-ref kc 1)))
+                  (f64+ ri (f64-vec-ref rho j)))))
+        (xsph3 p v rho ids kc x y z ri m2 (f64+ sx (f64* s (f64- (f64-vec-ref v b) (f64-vec-ref v a))))
+          (f64+ sy (f64* s (f64- (f64-vec-ref v (fx+ b 1)) (f64-vec-ref v (fx+ a 1)))))
+          (f64+ sz (f64* s (f64- (f64-vec-ref v (fx+ b 2)) (f64-vec-ref v (fx+ a 2))))) a (fx+ k 1) e out))))
+  ;; Apply XSPH to every row.
+  (def- smooth ((a Cloud) (v &f64-vec) (rho &f64-vec) (kc &f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i (len rho)) out
+      (let* ((c (cloud-c a)) (p (cloud-p a)) (off (cloud-off a)) (d (params-dim c)) (b (fx* i d))
+             (k (i32-vec-ref off i)) (e (i32-vec-ref off (fx+ i 1))) (m2 (f64* 2.0 (params-mass c))) (ri (f64-vec-ref rho i)))
+        (smooth a v rho kc (fx+ i 1)
+          (if (fx= d 2)
+            (xsph2 p v rho (cloud-ids a) kc (f64-vec-ref p b) (f64-vec-ref p (fx+ b 1)) (f64-vec-ref v b) (f64-vec-ref v (fx+ b 1))
+              ri m2 0.0 0.0 b k e out)
+            (xsph3 p v rho (cloud-ids a) kc (f64-vec-ref p b) (f64-vec-ref p (fx+ b 1)) (f64-vec-ref p (fx+ b 2)) ri m2
+              0.0 0.0 0.0 b k e out))))))
+  ;; Reconstruct velocities from the projected and previous positions.
+  (def- recon ((q &f64-vec) (old &f64-vec) (dt f64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k (len out)) out
+      (recon q old dt (fx+ k 1) (f64-vec-set out k (f64/ (f64- (f64-vec-ref q k) (f64-vec-ref old k)) dt)))))
   ;; XSPH and confinement are independent optional post-projection velocity corrections.
   (def- pbf-velocity ((a Cloud) (old f64-vec)) -> f64-vec
-    (let* ((q (cloud-p a)) (c (cloud-c a)) (d (params-dim c)) (xs (params-xsph c)) (vc (params-vort c))
-           (v (tab (len q) (lambda ((i i64)) -> f64 (f64/ (f64- (f64-vec-ref q i) (f64-vec-ref old i)) (params-dt c))))))
+    (let* ((q (cloud-p a)) (c (cloud-c a)) (xs (params-xsph c)) (vc (params-vort c))
+           (v (recon q old (params-dt c) 0 (f64-vec-make (len q) 0.0))))
       (if (and (f64= xs 0.0) (f64= vc 0.0)) v
-        (let* ((rho (densities a))
+        (let* ((rho (densities a)) (h (params-h c))
                (u (if (f64= xs 0.0) v
-                    (let ((dv (velocity-pass a v rho 0 d 0 (f64-vec-make (len q) 0.0))))
-                      (tab (len q) (lambda ((i i64)) -> f64 (f64+ (f64-vec-ref v i) (f64* xs (f64-vec-ref dv i)))))))))
+                    (smooth a v rho (f64-vec-from-list (list (f64* h h) (params-poly c) xs)) 0 (f64-vec-make (len q) 0.0)))))
           (if (f64= vc 0.0) u
             (let ((curl (velocity-pass a u rho 1 3 0 (f64-vec-make (fx* 3 (len rho)) 0.0))))
               (confine a u rho curl 0 (f64-vec-make (len q) 0.0))))))))
@@ -353,21 +473,23 @@
       (bind (a b c0 d0 e f) (inertia q cq d 0 n 0.0 0.0 0.0 0.0 0.0 0.0)
         (add-rigid q u cq shift (spin a b c0 d0 e f diff) d 0 n (f64-vec-make (len q) 0.0)))))
 
+  ;; Predict positions under gravity, clipping finite results; ax tracks k mod d without a division.
+  (def- predict ((c Params) (p &f64-vec) (v &f64-vec) (dt f64) (ax i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k (len out)) out
+      (let ((x (f64+ (f64-vec-ref p k) (f64* dt (f64+ (f64-vec-ref v k) (f64* dt (f64-vec-ref (params-gravity c) ax))))))
+            (next (fx+ ax 1)))
+        (predict c p v dt (if (fx= next (params-dim c)) 0 next) (fx+ k 1)
+          (f64-vec-set out k (if (f64= (f64- x x) 0.0) (clip c ax x) x))))))
   ;; Predict with gravity, solve density constraints, then reconstruct velocities and handle walls.
   (def- (pbf a) ((p f64-vec) (v f64-vec) (c Params) (lim a)) -> (r/Result (pair f64-vec f64-vec) str)
-    (let* ((d (params-dim c)) (dt (params-dt c)) (g (params-gravity c))
-           (pred (tab (len p) (lambda ((i i64)) -> f64
-                   (let* ((ax (fxmod i d)) (x (f64+ (f64-vec-ref p i)
-                            (f64* dt (f64+ (f64-vec-ref v i) (f64* dt (f64-vec-ref g ax)))))))
-                     (if (k/sph-finite? x) (clip c ax x) x))))))
+    (let ((pred (predict c p v (params-dt c) 0 0 (f64-vec-make (len p) 0.0))))
       (match (project pred c lim (params-iters c))
         ((r/Err e) (r/Err e))
         ((r/Ok a)
           (let* ((q (cloud-p a)) (u (pbf-velocity a p)) (b (params-box c)))
             (if (and (fx= (len b) 0) (f64= (params-vort c) 0.0))
               (finish q (conserve p v q u c))
-              (finish q (tab (len q) (lambda ((i i64)) -> f64
-                          (let ((z (wall-v c (fxmod i d) (f64-vec-ref q i) (f64-vec-ref u i)))) z))))))))))
+              (finish q (walls c q u 0 0 (f64-vec-make (len q) 0.0)))))))))
 
   ;; Validate caller-selected run limits before any scratch allocation or derived indexing.
   (def- (admit a b) ((p f64-vec) (v f64-vec) (raw a) (lim b) (steps int) (mode i64)) -> (r/Result Params str)

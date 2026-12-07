@@ -12,6 +12,35 @@
   ;; Inclusive comparison rejects NaN instead of negating an unordered comparison.
   (defmacro f64>= (a b) `(let ((x# ,a) (y# ,b)) (or (f64> x# y#) (f64= x# y#))))
 
+  ;; Magnitude in the stats_num convention: only a negative lane is negated, so -0.0 and NaN pass unchanged.
+  (defmacro fabs (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; Larger operand in the stats_num convention: the second one wins ties and unordered pairs.
+  (defmacro fmax (x y) `(let ((a# ,x) (b# ,y)) (if (f64> a# b#) a# b#)))
+
+  ;; The maxabs scale of the complex lane pair (re, im).
+  (defmacro cabs (re im) `(fmax (fabs ,re) (fabs ,im)))
+
+  ;; True only for a finite lane: x - x is +0.0 exactly when x is finite.
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Real part of (a+ib)(c+id) in the operation order of times.
+  (defmacro cre (a b c d) `(f64- (f64* ,a ,c) (f64* ,b ,d)))
+
+  ;; Imaginary part of (a+ib)(c+id) in the operation order of times.
+  (defmacro cim (a b c d) `(f64+ (f64* ,a ,d) (f64* ,b ,c)))
+
+  ;; True when eight bound lanes are all finite: each x - x is +0.0 or NaN, so the sum is 0.0 exactly then.
+  (defmacro fin8? (a b c d e f g h)
+    `(f64= (f64+ (f64+ (f64+ (f64- ,a ,a) (f64- ,b ,b)) (f64+ (f64- ,c ,c) (f64- ,d ,d)))
+                 (f64+ (f64+ (f64- ,e ,e) (f64- ,f ,f)) (f64+ (f64- ,g ,g) (f64- ,h ,h))))
+           0.0))
+
+  ;; Stores four packed complex coefficients in the eight lanes of an affine buffer.
+  (defmacro put8 (v a b c d e f g h)
+    `(f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+       ,v 0 ,a) 1 ,b) 2 ,c) 3 ,d) 4 ,e) 5 ,f) 6 ,g) 7 ,h))
+
   ;; The four independent ceilings bound each allocation, dimensions, sample count and kernel work.
   (struct RfLimits (lanes int) (ports int) (points int) (work int))
 
@@ -96,139 +125,182 @@
   (def- refs? ((refs f64-vec) (n i64) (i i64)) -> bool
     (if (fx= i n) t
       (let ((z (f64-vec-ref refs i)))
-        (and (num/finite? z) (f64> z 0.0) (refs? refs n (fx+ i 1))))))
+        (and (fin? z) (f64> z 0.0) (refs? refs n (fx+ i 1))))))
 
-  ;; Builds [denominator^T | numerator^T]. Solving the transposed system computes right division.
-  (def- augment ((src f64-vec) (old f64-vec) (new f64-vec) (n i64) (mode sym) (i i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx= i (fx* n n)) dst
-      (let* ((row (fx/ i n)) (col (fxmod i n)) (idx (fx+ (fx* row (fx* 2 n)) col))
-             (z (z-at src (fx+ (fx* col n) row))) (ident (make-z (if (fx= row col) 1.0 0.0) 0.0)))
-        (cond
-          ((eq mode 'inverse) (augment src old new n mode (fx+ i 1) (z-put (z-put dst idx z) (fx+ idx n) ident)))
-          ((eq mode 'renorm)
-           (let* ((q (f64/ (f64sqrt (f64-vec-ref old col)) (f64sqrt (f64-vec-ref new col))))
-                  (u (f64* 0.5 q)) (v (f64/ 0.5 q)) (c (f64+ u v)) (d (f64- u v)))
-             (augment src old new n mode (fx+ i 1)
-               (z-put (z-put dst idx (plus (scale ident c) (scale z d))) (fx+ idx n) (plus (scale ident d) (scale z c))))))
-          (t
-           (let* ((to-s (or (eq mode 'zs) (eq mode 'ys))) (y (or (eq mode 'sy) (eq mode 'ys)))
-                  (k (f64* (f64sqrt (f64-vec-ref old row)) (f64sqrt (f64-vec-ref old col))))
-                  (a (if to-s
-                       (if y (scale z k) (make-z (f64/ (z-re z) k) (f64/ (z-im z) k))) z))
-                  (m (minus a ident)) (p (plus a ident))
-                  (den (cond (to-s p) (y p) (t (scale m -1.0))))
-                  (nom (cond ((eq mode 'ys) (scale m -1.0)) (to-s m) (y (scale m -1.0)) (t p))))
-             (augment src old new n mode (fx+ i 1) (z-put (z-put dst idx den) (fx+ idx n) nom))))))))
+  ;; Stores two complex values (four lanes) at lane offsets k and k2 of an affine buffer.
+  (defmacro put4 (v k k2 a b c d)
+    `(let ((k# ,k) (k2# ,k2))
+       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,v k# ,a) (fx+ k# 1) ,b) k2# ,c) (fx+ k2# 1) ,d)))
+
+  ;; Per-port factors taken once per conversion: the square root of each reference, or for renorm (mode 1) the two
+  ;; renormalization weights of each column. Square roots are correctly rounded, so every product and quotient
+  ;; formed from them rounds exactly as when the roots were taken again for each element.
+  (def- factors ((old f64-vec) (new f64-vec) (mode i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((fx= mode 1)
+       (let* ((q (f64/ (f64sqrt (f64-vec-ref old i)) (f64sqrt (f64-vec-ref new i)))) (u (f64* 0.5 q)) (v (f64/ 0.5 q))
+              (j (fx* 2 i)))
+         (factors old new mode (fx+ i 1) n (f64-vec-set (f64-vec-set out j (f64+ u v)) (fx+ j 1) (f64- u v)))))
+      (t (factors old new mode (fx+ i 1) n (f64-vec-set out i (f64sqrt (f64-vec-ref old i)))))))
+
+  ;; One augmented element's denominator and numerator lanes for mode 2 (S->Z), 3 (Z->S), 4 (S->Y) or 5 (Y->S),
+  ;; with kk the product of the two port roots, in the operation order of the complex-record formulas.
+  (defmacro wave-put (dst k k2 mode zr zi id kk)
+    `(let* ((md# ,mode) (k0# ,kk) (zr# ,zr) (zi# ,zi) (id# ,id)
+            (ar# (cond ((fx= md# 3) (f64/ zr# k0#)) ((fx= md# 5) (f64* zr# k0#)) (t zr#)))
+            (ai# (cond ((fx= md# 3) (f64/ zi# k0#)) ((fx= md# 5) (f64* zi# k0#)) (t zi#)))
+            (mr# (f64- ar# id#)) (mi# (f64- ai# 0.0)) (pr# (f64+ ar# id#)) (pi# (f64+ ai# 0.0)))
+       (cond
+         ((fx= md# 2) (put4 ,dst ,k ,k2 (f64* mr# -1.0) (f64* mi# -1.0) pr# pi#))
+         ((fx= md# 3) (put4 ,dst ,k ,k2 pr# pi# mr# mi#))
+         (t (put4 ,dst ,k ,k2 pr# pi# (f64* mr# -1.0) (f64* mi# -1.0))))))
+
+  ;; Builds [denominator^T | numerator^T] row by row (solving the transposed system computes right division) for
+  ;; mode 0 (inverse), 1 (renorm) or a wave mode, reading the per-port factors rt instead of new square roots.
+  (def- augment ((src f64-vec) (rt f64-vec) (n i64) (mode i64) (row i64) (col i64) (dst !f64-vec)) -> !f64-vec
+    (cond
+      ((fx= row n) dst)
+      ((fx= col n) (augment src rt n mode (fx+ row 1) 0 dst))
+      (t
+       (let* ((s (fx* 2 (fx+ (fx* col n) row))) (zr (f64-vec-ref src s)) (zi (f64-vec-ref src (fx+ s 1)))
+              (id (if (fx= row col) 1.0 0.0)) (k (fx* 2 (fx+ (fx* row (fx* 2 n)) col))) (k2 (fx+ k (fx* 2 n))))
+         (augment src rt n mode row (fx+ col 1)
+           (cond
+             ((fx= mode 0) (put4 dst k k2 zr zi id 0.0))
+             ((fx= mode 1)
+              (let ((c (f64-vec-ref rt (fx* 2 col))) (d (f64-vec-ref rt (fx+ (fx* 2 col) 1))))
+                (put4 dst k k2 (f64+ (f64* id c) (f64* zr d)) (f64+ (f64* 0.0 c) (f64* zi d))
+                  (f64+ (f64* id d) (f64* zr c)) (f64+ (f64* 0.0 d) (f64* zi c)))))
+             (t (wave-put dst k k2 mode zr zi id (f64* (f64-vec-ref rt row) (f64-vec-ref rt col))))))))))
 
   ;; Chooses the largest remaining pivot without allocating complex records or squaring components.
   (def- pivot ((v &f64-vec) (w i64) (k i64) (i i64) (n i64) (best i64) (m f64)) -> i64
     (if (fx= i n) best
-      (let* ((j (fx* 2 (fx+ (fx* i w) k)))
-             (u (num/max-f (num/abs (f64-vec-ref v j)) (num/abs (f64-vec-ref v (fx+ j 1))))))
+      (let* ((j (fx* 2 (fx+ (fx* i w) k))) (u (cabs (f64-vec-ref v j) (f64-vec-ref v (fx+ j 1)))))
         (if (f64> u m) (pivot v w k (fx+ i 1) n i u) (pivot v w k (fx+ i 1) n best m)))))
 
-  ;; Swaps one packed lane at a time; earlier pivot columns are already dead.
-  (def- swap ((v !f64-vec) (a i64) (b i64) (j i64) (end i64)) -> !f64-vec
-    (if (or (fx= a b) (fx= j end)) v
-      (let* ((p (fx+ a j)) (q (fx+ b j)) (x (f64-vec-ref v p)) (y (f64-vec-ref v q)))
-        (swap (f64-vec-set (f64-vec-set v p y) q x) a b (fx+ j 1) end))))
-
-  ;; Divides the trailing pivot row in-place using the same scaled divisor for every lane pair.
-  (def- normalize ((v !f64-vec) (i i64) (end i64) (m f64) (u f64) (w f64) (q f64)) -> !f64-vec
-    (if (fx= i end) v
-      (let* ((j (fx+ i 1)) (x (f64/ (f64-vec-ref v i) m)) (y (f64/ (f64-vec-ref v j) m))
+  ;; Moves the pivot row (lane offset b) into row a, dividing each trailing lane pair [j, end) by the scaled pivot
+  ;; (m, u, w, q), while row a moves to b unchanged; for a = b each pair is simply normalized in place. This is the
+  ;; former lane swap followed by the in-place normalization, fused into one pass with the same arithmetic.
+  (def- pivot-row ((v !f64-vec) (a i64) (b i64) (j i64) (end i64) (m f64) (u f64) (w f64) (q f64)) -> !f64-vec
+    (if (fx= j end) v
+      (let* ((i (fx+ a j)) (s (fx+ b j)) (ox (f64-vec-ref v i)) (oy (f64-vec-ref v (fx+ i 1)))
+             (x (f64/ (f64-vec-ref v s) m)) (y (f64/ (f64-vec-ref v (fx+ s 1)) m))
              (re (f64/ (f64+ (f64* x u) (f64* y w)) q)) (im (f64/ (f64- (f64* y u) (f64* x w)) q)))
-        (normalize (f64-vec-set (f64-vec-set v i re) j im) (fx+ i 2) end m u w q))))
+        (pivot-row (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v s ox) (fx+ s 1) oy) i re) (fx+ i 1) im)
+          a b (fx+ j 2) end m u w q))))
 
-  ;; Applies one complex elimination update directly to each trailing packed pair.
-  (def- update-row ((v !f64-vec) (i i64) (j i64) (end i64) (u f64) (w f64)) -> !f64-vec
-    (if (fx= i end) v
-      (let* ((q (fx+ i 1)) (a (f64-vec-ref v j)) (b (f64-vec-ref v (fx+ j 1)))
-             (x (f64- (f64-vec-ref v i) (f64- (f64* u a) (f64* w b))))
-             (y (f64- (f64-vec-ref v q) (f64+ (f64* u b) (f64* w a)))))
-        (update-row (f64-vec-set (f64-vec-set v i x) q y) (fx+ i 2) (fx+ j 2) end u w))))
+  ;; Exchanges the two pivot-column lanes of rows a and b ahead of the fused trailing pass (a no-op for a = b).
+  (def- swap-pivot ((v !f64-vec) (a i64) (b i64)) -> !f64-vec
+    (if (fx= a b) v
+      (let ((x0 (f64-vec-ref v a)) (y0 (f64-vec-ref v (fx+ a 1))) (x1 (f64-vec-ref v b)) (y1 (f64-vec-ref v (fx+ b 1))))
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v a x1) (fx+ a 1) y1) b x0) (fx+ b 1) y0))))
 
-  ;; Eliminates a pivot from every other row; preceding columns are dead.
-  (def- eliminate ((v !f64-vec) (k i64) (i i64) (n i64) (w i64)) -> !f64-vec
-    (cond ((fx= i n) v)
-          ((fx= i k) (eliminate v k (fx+ i 1) n w))
-          (t (let* ((row (fx* 2 (fx* i w))) (off (fx* 2 k)) (at0 (fx+ row off))
-                    (x (f64-vec-ref v at0)) (y (f64-vec-ref v (fx+ at0 1))))
-               (eliminate (if (and (f64= x 0.0) (f64= y 0.0)) v
-                            (update-row v (fx+ at0 2) (fx+ (fx* 2 (fx* k w)) (fx+ off 2)) (fx+ row (fx* 2 w)) x y))
-                 k (fx+ i 1) n w)))))
+  ;; Eliminates the pivot column from every row but k in one pass: lanes [j, end) of the row at lane offset r get
+  ;; the complex update by the row's factor (x, y), read from lane c of each row as it starts. A row with a zero
+  ;; factor is skipped and earlier pivot columns are dead, exactly as in the per-row updates.
+  (def- eliminate ((v !f64-vec) (r i64) (j i64) (end i64) (x f64) (y f64) (p i64) (c i64) (lim i64) (stride i64)
+                   (skip i64)) -> !f64-vec
+    (cond
+      ((fx< j end)
+       (let* ((q (fx+ r j)) (a (f64-vec-ref v (fx+ p j))) (b (f64-vec-ref v (fx+ (fx+ p j) 1)))
+              (nx (f64- (f64-vec-ref v q) (f64- (f64* x a) (f64* y b))))
+              (ny (f64- (f64-vec-ref v (fx+ q 1)) (f64+ (f64* x b) (f64* y a)))))
+         (eliminate (f64-vec-set (f64-vec-set v q nx) (fx+ q 1) ny) r (fx+ j 2) end x y p c lim stride skip)))
+      (t
+       (let ((r1 (if (fx= (fx+ r stride) skip) (fx+ r (fx* 2 stride)) (fx+ r stride))))
+         (if (fx>= r1 lim) v
+           (let ((x1 (f64-vec-ref v (fx+ r1 c))) (y1 (f64-vec-ref v (fx+ (fx+ r1 c) 1))))
+             (eliminate v r1 (if (and (f64= x1 0.0) (f64= y1 0.0)) end (fx+ c 2)) end x1 y1 p c lim stride skip)))))))
 
-  ;; Records every original denominator column's scale before elimination changes it.
-  (def- column-scales ((v &f64-vec) (k i64) (n i64) (w i64) (out !f64-vec)) -> f64-vec
-    (if (fx= k n) out
-      (let* ((i (pivot v w k 0 n 0 0.0)) (j (fx* 2 (fx+ (fx* i w) k)))
-             (m (num/max-f (num/abs (f64-vec-ref v j)) (num/abs (f64-vec-ref v (fx+ j 1))))))
-        (column-scales v (fx+ k 1) n w (f64-vec-set out k m)))))
+  ;; Records every original denominator column's scale before elimination changes it, in one pass: the magnitude
+  ;; of the first entry whose magnitude strictly exceeds all before it (the pivot's choice), or of row 0's entry
+  ;; when no magnitude is positive. m is the running maximum and u0 row 0's magnitude.
+  (def- column-scales ((v &f64-vec) (k i64) (i i64) (n i64) (w i64) (m f64) (u0 f64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= k n) out)
+      ((fx= i n) (column-scales v (fx+ k 1) 0 n w 0.0 0.0 (f64-vec-set out k (if (f64> m 0.0) m u0))))
+      (t (let* ((j (fx* 2 (fx+ (fx* i w) k))) (u (cabs (f64-vec-ref v j) (f64-vec-ref v (fx+ j 1)))))
+           (column-scales v k (fx+ i 1) n w (if (f64> u m) u m) (if (fx= i 0) u u0) out)))))
 
   ;; Rejects noise-sized pivots relative to their own original column, not a shared matrix norm.
   (def- solve ((v !f64-vec) (k i64) (n i64) (w i64) (scales f64-vec)) -> (r/Result f64-vec str)
     (if (fx= k n) (r/Ok v)
       (let* ((row (fx* 2 (fx* k w))) (p (fx* 2 (fx* (pivot v w k k n k 0.0) w))) (stride (fx* 2 w))
              (off (fx* 2 k)) (idx (fx+ p off)) (x (f64-vec-ref v idx)) (y (f64-vec-ref v (fx+ idx 1)))
-             (m (num/max-f (num/abs x) (num/abs y))) (scale0 (f64-vec-ref scales k)))
-        (if (and (f64> m (f64* 1e-15 scale0)) (num/finite? x) (num/finite? y))
-          (let* ((u (f64/ x m)) (v0 (f64/ y m)) (q (f64+ (f64* u u) (f64* v0 v0))))
-            (solve (eliminate (normalize (swap v row p off stride) (fx+ row (fx+ off 2)) (fx+ row stride) m u v0 q)
-                     k 0 n w) (fx+ k 1) n w scales))
+             (m (cabs x y)) (scale0 (f64-vec-ref scales k)))
+        (if (and (f64> m (f64* 1e-15 scale0)) (fin? x) (fin? y))
+          (let* ((u (f64/ x m)) (v0 (f64/ y m)) (q (f64+ (f64* u u) (f64* v0 v0)))
+                 ((done !f64-vec) (pivot-row (swap-pivot v (fx+ row off) idx) row p (fx+ off 2) stride m u v0 q)))
+            (solve (eliminate done (fx- 0 stride) stride stride 0.0 0.0 row off (fx* n stride) stride row)
+              (fx+ k 1) n w scales))
           (r/Err "rf: singular or unrepresentable complex pivot")))))
 
-  ;; Transposes the solution back and restores the physical impedance or admittance scales.
-  (def- unaugment ((src f64-vec) (refs f64-vec) (n i64) (mode sym) (i i64) (dst !f64-vec)) -> f64-vec
-    (if (fx= i (fx* n n)) dst
-      (let* ((row (fx/ i n)) (col (fxmod i n)) (a (z-at src (fx+ (fx* col (fx* 2 n)) (fx+ n row))))
-             (z (if (or (eq mode 'sz) (eq mode 'sy))
-                  (let ((k (f64* (f64sqrt (f64-vec-ref refs row)) (f64sqrt (f64-vec-ref refs col)))))
-                    (if (eq mode 'sz) (scale a k) (make-z (f64/ (z-re a) k) (f64/ (z-im a) k)))) a)))
-        (unaugment src refs n mode (fx+ i 1) (z-put dst i z)))))
+  ;; Transposes the solution back row by row and restores the physical impedance (mode 2) or admittance (mode 4)
+  ;; scales from the per-port roots rt.
+  (def- unaugment ((src f64-vec) (rt f64-vec) (n i64) (mode i64) (row i64) (col i64) (dst !f64-vec)) -> f64-vec
+    (cond
+      ((fx= row n) dst)
+      ((fx= col n) (unaugment src rt n mode (fx+ row 1) 0 dst))
+      (t
+       (let* ((s (fx* 2 (fx+ (fx* col (fx* 2 n)) (fx+ n row)))) (ar (f64-vec-ref src s)) (ai (f64-vec-ref src (fx+ s 1)))
+              (o (fx* 2 (fx+ (fx* row n) col))))
+         (unaugment src rt n mode row (fx+ col 1)
+           (cond
+             ((fx= mode 2)
+              (let ((kk (f64* (f64-vec-ref rt row) (f64-vec-ref rt col))))
+                (f64-vec-set (f64-vec-set dst o (f64* ar kk)) (fx+ o 1) (f64* ai kk))))
+             ((fx= mode 4)
+              (let ((kk (f64* (f64-vec-ref rt row) (f64-vec-ref rt col))))
+                (f64-vec-set (f64-vec-set dst o (f64/ ar kk)) (fx+ o 1) (f64/ ai kk))))
+             (t (f64-vec-set (f64-vec-set dst o ar) (fx+ o 1) ai))))))))
 
-  ;; Shares policy validation and the same pivoted solver across all n-port transforms.
-  (def- (convert a) ((v f64-vec) (n int) (old f64-vec) (new f64-vec) (mode sym) (lim a)) -> (r/Result f64-vec str)
+  ;; Shares policy validation and the same pivoted solver across all n-port transforms. Mode 0 inverts, 1 changes
+  ;; references, and 2..5 convert S->Z, Z->S, S->Y and Y->S.
+  (def- (convert a) ((v f64-vec) (n int) (old f64-vec) (new f64-vec) (mode i64) (lim a)) -> (r/Result f64-vec str)
     (match (rf-budget lim)
       ((r/Err msg) (r/Err msg))
       ((r/Ok cap)
        (if (not (and (fixnump n) (dense? n v cap)
-                     (or (eq mode 'inverse) (and (fx= n (len old)) (refs? old n 0)))
-                     (or (not (eq mode 'renorm)) (and (fx= n (len new)) (refs? new n 0)))))
+                     (or (fx= mode 0) (and (fx= n (len old)) (refs? old n 0)))
+                     (or (not (fx= mode 1)) (and (fx= n (len new)) (refs? new n 0)))))
          (r/Err "rf: matrix, references or dense work exceed the valid domain")
-         (let* ((nn (fx* n n)) (w (fx* 2 n))
-                ((aug !f64-vec) (augment v old new n mode 0 (num/fresh-f64 (fx* 4 nn))))
-                (scales (column-scales aug 0 n w (num/fresh-f64 n))))
+         (let* ((nn (fx* n n)) (w (fx* 2 n)) (nf (cond ((fx= mode 0) 0) ((fx= mode 1) w) (t n)))
+                (rt (factors old new mode 0 (if (fx= mode 0) 0 n) (f64-vec-make nf 0.0)))
+                ((aug !f64-vec) (augment v rt n mode 0 0 (f64-vec-make (fx* 4 nn) 0.0)))
+                (scales (column-scales aug 0 0 n w 0.0 0.0 (f64-vec-make n 0.0))))
            (match (solve aug 0 n w scales)
              ((r/Err msg) (r/Err msg))
-             ((r/Ok out) (checked (unaugment out old n mode 0 (num/fresh-f64 (fx* 2 nn)))))))))))
+             ((r/Ok out) (checked (unaugment out rt n mode 0 0 (f64-vec-make (fx* 2 nn) 0.0))))))))))
 
   ;; Converts real-reference power-wave scattering to physical impedance.
   (def (rf-s-to-z a) ((v f64-vec) (n int) (refs f64-vec) (lim a)) -> (r/Result f64-vec str)
-    (convert v n refs refs 'sz lim))
+    (convert v n refs refs 2 lim))
 
   ;; Converts physical impedance to real-reference power-wave scattering.
   (def (rf-z-to-s a) ((v f64-vec) (n int) (refs f64-vec) (lim a)) -> (r/Result f64-vec str)
-    (convert v n refs refs 'zs lim))
+    (convert v n refs refs 3 lim))
 
   ;; Converts scattering directly to physical admittance, including networks with no finite impedance matrix.
   (def (rf-s-to-y a) ((v f64-vec) (n int) (refs f64-vec) (lim a)) -> (r/Result f64-vec str)
-    (convert v n refs refs 'sy lim))
+    (convert v n refs refs 4 lim))
 
   ;; Converts physical admittance directly to scattering.
   (def (rf-y-to-s a) ((v f64-vec) (n int) (refs f64-vec) (lim a)) -> (r/Result f64-vec str)
-    (convert v n refs refs 'ys lim))
+    (convert v n refs refs 5 lim))
 
   ;; Inverts the physical impedance matrix without involving wave references.
   (def (rf-z-to-y a) ((v f64-vec) (n int) (lim a)) -> (r/Result f64-vec str)
-    (convert v n v v 'inverse lim))
+    (convert v n v v 0 lim))
 
   ;; Inverts the physical admittance matrix without involving wave references.
   (def (rf-y-to-z a) ((v f64-vec) (n int) (lim a)) -> (r/Result f64-vec str)
-    (convert v n v v 'inverse lim))
+    (convert v n v v 0 lim))
 
   ;; Changes each reference directly in wave coordinates, even if I-S is singular.
   (def (rf-renorm-s a) ((v f64-vec) (n int) (old f64-vec) (new f64-vec) (lim a)) -> (r/Result f64-vec str)
-    (convert v n old new 'renorm lim))
+    (convert v n old new 1 lim))
 
   ;; Distinguishes validated two-port matrices from arbitrary packed vectors.
   (def- two? ((s f64-vec)) -> bool (and (fx= (len s) 8) (num/finite-vector? s)))
@@ -266,14 +338,26 @@
       (let* ((a (z-at v 0)) (b (z-at v 1)) (c (z-at v 2)) (d (z-at v 3)) (p (div b d)))
         (checked (two p (minus a (times p c)) (div (make-z 1.0 0.0) d) (div (scale c -1.0) d))))))
 
-  ;; Connects equal-reference facing ports. Unlike chain conversions, zero transmission is allowed.
+  ;; Connects equal-reference facing ports. Unlike chain conversions, zero transmission is allowed. Both quotients
+  ;; share one scaled denominator, and every lane repeats the complex formulas in their original operation order.
   (def rf-cascade ((left f64-vec) (right f64-vec)) -> (r/Result f64-vec str)
-    (if (not (and (two? left) (two? right))) (r/Err "rf: invalid cascade matrices")
-      (let* ((a (z-at left 0)) (b (z-at left 1)) (c (z-at left 2)) (d (z-at left 3))
-             (e (z-at right 0)) (f (z-at right 1)) (g (z-at right 2)) (h (z-at right 3))
-             (den (minus (make-z 1.0 0.0) (times d e))) (u (div c den)) (v (div f den)))
-        (checked (two (plus a (times b (times e u))) (times b v) (times g u)
-                   (plus h (times g (times d v))))))))
+    (if (not (and (fx= (len left) 8) (fx= (len right) 8))) (r/Err "rf: invalid cascade matrices")
+      (let ((ar (f64-vec-ref left 0)) (ai (f64-vec-ref left 1)) (br (f64-vec-ref left 2)) (bi (f64-vec-ref left 3))
+            (cr (f64-vec-ref left 4)) (ci (f64-vec-ref left 5)) (dr (f64-vec-ref left 6)) (di (f64-vec-ref left 7))
+            (er (f64-vec-ref right 0)) (ei (f64-vec-ref right 1)) (fr (f64-vec-ref right 2)) (fi (f64-vec-ref right 3))
+            (gr (f64-vec-ref right 4)) (gi (f64-vec-ref right 5)) (hr (f64-vec-ref right 6)) (hi (f64-vec-ref right 7)))
+        (if (not (and (fin8? ar ai br bi cr ci dr di) (fin8? er ei fr fi gr gi hr hi))) (r/Err "rf: invalid cascade matrices")
+          (let* (((out !f64-vec) (f64-vec-make 8 0.0)) (nr (f64- 1.0 (cre dr di er ei))) (ni (f64- 0.0 (cim dr di er ei)))
+                 (m (cabs nr ni)) (u (f64/ nr m)) (v (f64/ ni m)) (q (f64+ (f64* u u) (f64* v v)))
+                 (xc (f64/ cr m)) (yc (f64/ ci m)) (xf (f64/ fr m)) (yf (f64/ fi m))
+                 (ur (f64/ (f64+ (f64* xc u) (f64* yc v)) q)) (ui (f64/ (f64- (f64* yc u) (f64* xc v)) q))
+                 (vr (f64/ (f64+ (f64* xf u) (f64* yf v)) q)) (vi (f64/ (f64- (f64* yf u) (f64* xf v)) q))
+                 (tr (cre er ei ur ui)) (ti (cim er ei ur ui)) (sr (cre dr di vr vi)) (si (cim dr di vr vi))
+                 (o0r (f64+ ar (cre br bi tr ti))) (o0i (f64+ ai (cim br bi tr ti)))
+                 (o1r (cre br bi vr vi)) (o1i (cim br bi vr vi)) (o2r (cre gr gi ur ui)) (o2i (cim gr gi ur ui))
+                 (o3r (f64+ hr (cre gr gi sr si))) (o3i (f64+ hi (cim gr gi sr si))))
+            (if (fin8? o0r o0i o1r o1i o2r o2i o3r o3i) (r/Ok (put8 out o0r o0i o1r o1i o2r o2i o3r o3i))
+              (r/Err "rf: singular or unrepresentable result")))))))
 
   ;; Multiplies two internal chain matrices in cascade order.
   (def- mm2 ((l f64-vec) (v f64-vec)) -> f64-vec

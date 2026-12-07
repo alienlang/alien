@@ -56,7 +56,7 @@
     ((ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
       ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-f64 ffi-write-f64 ffi-find-json-special ffi-skip-json-ws
       ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset ffi-span-eq ffi-memeq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to
-      ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag ffi-write-zigzag-from ffi-write-zigzag-array
+      ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag ffi-write-zigzag-from ffi-write-zigzag-array ffi-write-i64-dec
       ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
       ffi-read-i64-vec ffi-write-i64-vec
       ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
@@ -416,7 +416,7 @@
                  map len at put str sym int cat sub byte xa-try get has del
                  map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp
                  ffi-null-ptr ffi-ptr-null? ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-find-json-special ffi-skip-json-ws
-                 ffi-read-str ffi-read-cstr ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-f64 ffi-write-f64 ffi-span-eq ffi-memeq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag ffi-write-zigzag-from ffi-write-zigzag-array
+                 ffi-read-str ffi-read-cstr ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-f64 ffi-write-f64 ffi-span-eq ffi-memeq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag ffi-write-zigzag-from ffi-write-zigzag-array ffi-write-i64-dec
                  ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec
@@ -444,7 +444,7 @@
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
                  sys-time-ns sys-wall-seconds sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try
                  ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr ffi-find-json-special ffi-skip-json-ws
-                 ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-f64 ffi-write-f64 ffi-span-eq ffi-memeq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag ffi-write-zigzag-from ffi-write-zigzag-array
+                 ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-f64 ffi-write-f64 ffi-span-eq ffi-memeq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag ffi-write-zigzag-from ffi-write-zigzag-array ffi-write-i64-dec
                  ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec
