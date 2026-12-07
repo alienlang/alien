@@ -2430,7 +2430,7 @@
   (let ((ft (xa-ref-foreign-tabs ifm nil nil)))
     (if (and (null (car ft)) (null (cdr ft)) (null (xa-ref-needs-p forms)))
       forms
-      (let* ((bt (xa-ref-build-tabs forms ft))
+      (let* ((bt (xa-ref-build-tabs forms ft (xa-ref-foreign-tnames ifm nil)))
              (top (xa-ref-rw-top forms (nth 0 bt) (nth 1 bt) nil)))
         (xa-mpat-ref-mark (xa-ref-ctr-add-helpers (xa-ref-rw-lams top (nth 2 bt) (nth 3 bt) nil)) (nth 0 bt))))))
 
