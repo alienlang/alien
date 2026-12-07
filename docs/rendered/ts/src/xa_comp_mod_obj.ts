@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 131 fns, 0 structs | 11 effectful]
+// [Alien pure view (ts) | 135 fns, 0 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1380,7 +1380,8 @@ export function xaObjPrepLmod(forms: unknown, td: unknown, libP: unknown, pfx: u
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
-  const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+  const hmod0 = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+  const hmod = (al_truthy(xaObjWasmNoSimdP(td)) ? xaObjNoLoopVecMod(hmod0) : hmod0);
   const modData = xaAirModData(hmod);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmodOpts(null, hmod, null);
@@ -1390,6 +1391,53 @@ export function xaObjPrepLmod(forms: unknown, td: unknown, libP: unknown, pfx: u
   const cmod0b = xaCmodUpd(cmod0, _data, lamDacc);
   const cmod0p = xaAirPreinternDataLoop(modData, cmod0b);
   return [cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts];
+}
+
+/** True when a wasm32 descriptor carries --wasm-no-simd (or the --wasm-embedded preset) in its slot-8 option map. */
+export function xaObjWasmNoSimdP(td: unknown): unknown {
+  const wo = nth(8n, td);
+  return (
+    (!(wo === null))
+      ? (al_truthy(xaTgtWasmP(td)) ? al_bool((!((wo.get("no-simd") ?? null) === null))) : null)
+      : null
+  );
+}
+
+/**
+ * Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer
+ * keeps --wasm-no-simd loops scalar instead of emitting v.* ops the backend would reject.
+ */
+export function xaObjNoLoopVecMod(hmod: unknown): unknown {
+  return xaAirMkMod(
+    xaAirModName(hmod),
+    xaAirModData(hmod),
+    xaObjNoLoopVecFns(xaAirModFuncs(hmod), null),
+    xaAirModAttrs(hmod)
+  );
+}
+
+/** xa-obj-no-loop-vec-mod over a function list, preserving order. */
+export function xaObjNoLoopVecFns(fns: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(fns);
+    return xaObjNoLoopVecFns(tail(fns), cons(
+      xaAirMkFn(
+        xaAirFnName(f),
+        xaAirFnParams(f),
+        xaAirFnRets(f),
+        xaAirFnEffects(f),
+        xaAirFnCaps(f),
+        xaAirFnBlocks(f),
+        xaAirFnValtbl(f),
+        xaAirFnValord(f),
+        xaAirFnBlkidx(f),
+        cons("no-loop-vec", xaAirFnAttrs(f))
+      ),
+      acc
+    ));
+  }
 }
 
 /** Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes. */
@@ -1544,9 +1592,56 @@ export function xaObjCliParse(av: unknown, opts: unknown): unknown {
       return xaObjCliParse(tail(rest), mapPut(opts, "file", head(rest)));
     } else if (al_equal(a, "--aln-manifest")) {
       return xaObjCliParse(tail(rest), mapPut(opts, "manifest", head(rest)));
+    } else if (((al_len(a) > 7n) && al_equal(al_sub(a, 0n, 7n), "--wasm-"))) {
+      return xaObjCliWasmOpt(a, rest, opts);
     } else {
       return xaDwarfObjCliOpt(a, rest, opts);
     }
+  }
+}
+
+/**
+ * Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-compact,
+ * --wasm-strip, --wasm-min-pages <1..4095>, and the --wasm-embedded preset (all four, minimal pages unless set).
+ */
+export function xaObjCliWasmOpt(a: unknown, rest: unknown, opts: unknown): unknown {
+  const wo = (() => {
+    const m = (opts.get("wasm") ?? null);
+    if ((m === null)) {
+      return new Map();
+    } else {
+      return m;
+    }
+  })();
+  const k = al_sub(a, 7n, al_len(a));
+  if (al_equal(k, "min-pages")) {
+    const raw = ((rest === null) ? "" : head(rest));
+    const n = (
+      ((al_len(raw) === 0n) || (al_len(raw) > 4n))
+        ? null
+        : xaParseUintUntil((raw + ":"), 0n, al_wrap((al_len(raw) + 1n)), 58n, 0n, null)
+    );
+    if (((n === null) || (n < 1n) || (n > 4095n))) {
+      throw new Error(("--wasm-min-pages expects a page count from 1 to 4095, got: " + raw));
+    } else {
+      return xaObjCliParse(tail(rest), mapPut(opts, "wasm", mapPut(wo, "min-pages", n)));
+    }
+  } else if (al_equal(k, "embedded")) {
+    return xaObjCliParse(rest, mapPut(opts, "wasm", mapPut(mapPut(mapPut(mapPut(mapPut(wo, "min-pages", (() => {
+      const n = (wo.get("min-pages") ?? null);
+      if ((n === null)) {
+        return 1n;
+      } else {
+        return n;
+      }
+    })()), "no-eh", true), "no-simd", true), "compact", true), "strip", true)));
+  } else if ((al_equal(k, "no-eh") ||
+    al_equal(k, "no-simd") ||
+    al_equal(k, "compact") ||
+    al_equal(k, "strip"))) {
+    return xaObjCliParse(rest, mapPut(opts, "wasm", mapPut(wo, k, true)));
+  } else {
+    throw new Error(("xa-compile-air-obj-cli: unknown option: " + a));
   }
 }
 
@@ -1596,7 +1691,14 @@ export function xaCompileAirObjCli(): unknown {
   const man = (opts.get("manifest") ?? null);
   const fpath = (opts.get("file") ?? null);
   const paths = ((stringp(man) && (al_len(man) > 0n)) ? xaObjSplitLinesLoop(readFile(man), 0n, al_len(readFile(man)), "", null) : ((stringp(fpath) && (al_len(fpath) > 0n)) ? [fpath] : (() => { throw new Error("xa-compile-air-obj-cli: missing --file or --aln-manifest"); })()));
-  const td = xaTgtLookup((opts.get("target") ?? null));
+  const td0 = xaTgtLookup((opts.get("target") ?? null));
+  const wo = (opts.get("wasm") ?? null);
+  const _wchk = (
+    ((wo === null) || (pairp(td0) && al_truthy(xaTgtWasmP(td0))))
+      ? true
+      : (() => { throw new Error(("Target error: --wasm-* flags require a wasm32 target, got " + al_str((opts.get("target") ?? null)))); })()
+  );
+  const td = ((wo === null) ? td0 : xaAppendFast(td0, [wo]));
   const libP = al_bool((!((opts.get("lib") ?? null) === null)));
   const libPfx = (opts.get("lib-prefix") ?? null);
   const hdr = (opts.get("emit-header") ?? null);
@@ -1608,7 +1710,14 @@ export function xaCompileAirObjCli(): unknown {
   const o2 = al_bool((!((opts.get("o2") ?? null) === null)));
   const contracts = al_bool((!((opts.get("contracts") ?? null) === null)));
   const tcMode = (opts.get("tc") ?? null);
-  const nurseryBytes = xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), td);
+  const gcsz = (
+    (((opts.get("gc-size") ?? null) === null) &&
+      (!(wo === null)) &&
+      al_truthy((wo.get("compact") ?? null)))
+      ? "65536"
+      : (opts.get("gc-size") ?? null)
+  );
+  const nurseryBytes = xaObjMainNurseryBytesTd(gcsz, td);
   xaCompileAirObjOptsStash(xaObjReadFormsLoop(paths, null), td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, al_bool((!((opts.get("eval-host") ?? null) === null))));
   return xaDwarfObjCliPost(opts, outObj);
 }

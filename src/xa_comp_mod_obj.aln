@@ -582,7 +582,11 @@
          (u-irs (cdr ur))
          (exp-ir (xa-be-x64-emit-export-c-tramps-td exps lib-pfx tgt-desc fn-lbl-map lib-p (xa-air-mod-funcs lmod) u-irs))
          (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) tgt-desc fn-lbl-map))
-         (link-mode (if uses-jit-p nil (if lib-p 'compact-lib 'compact)))
+         (link-mode
+           (cond
+             (uses-jit-p nil)
+             (lib-p 'compact-lib)
+             (t 'compact)))
          (ir-refs (if (eq link-mode 'compact-lib)
                     (xa-obj-x64-irs-rt-refs (cons exp-ir (cons cb-ir u-irs)) (map) nil)
                     nil))
@@ -707,7 +711,11 @@
          (exp-idx (if (and lib-p (pairp exps)) (xa-be-a64-leaf-index (xa-air-mod-funcs lmod) u-irs (map)) nil))
          (exp-ir (xa-obj-a64-emit-tramps-indexed exps lib-pfx tgt-desc fn-lbl-map lib-p exp-idx (xa-be-a64-use-lse-p cmod0) nil))
          (cb-ir (xa-be-a64-emit-callback-tramps-lse cbs lib-p tgt-desc fn-lbl-map (xa-be-a64-use-lse-p cmod0)))
-         (link-mode (if uses-jit-p nil (if lib-p 'compact-lib 'compact)))
+         (link-mode
+           (cond
+             (uses-jit-p nil)
+             (lib-p 'compact-lib)
+             (t 'compact)))
          (ir-refs (if (eq link-mode 'compact-lib)
                     (xa-obj-a64-irs-rt-refs (cons exp-ir (cons cb-ir u-irs)) (map) nil)
                     nil))
@@ -925,7 +933,8 @@
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
-         (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
+         (hmod0 (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
+         (hmod (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
          (mod-data (xa-air-mod-data hmod))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (lmod (xa-air-opt-compile-hmod-opts nil hmod nil))
@@ -935,6 +944,27 @@
          (cmod0b (xa-cmod-upd cmod0 :data lam-dacc))
          (cmod0p (xa-air-preintern-data-loop mod-data cmod0b)))
     (list cmod0p lmod top-fn fn-lbl-map data-map exps exts)))
+
+;; True when a wasm32 descriptor carries --wasm-no-simd (or the --wasm-embedded preset) in its slot-8 option map.
+(def xa-obj-wasm-no-simd-p (td)
+  (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "no-simd"))))))
+
+;; Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer
+;; keeps --wasm-no-simd loops scalar instead of emitting v.* ops the backend would reject.
+(def xa-obj-no-loop-vec-mod (hmod)
+  (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod)
+    (xa-obj-no-loop-vec-fns (xa-air-mod-funcs hmod) nil) (xa-air-mod-attrs hmod)))
+
+;; xa-obj-no-loop-vec-mod over a function list, preserving order.
+(def xa-obj-no-loop-vec-fns (fns acc)
+  (if (null fns)
+    (reverse acc)
+    (let ((f (car fns)))
+      (xa-obj-no-loop-vec-fns (cdr fns)
+        (cons (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f) (xa-air-fn-effects f)
+                (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f)
+                (cons "no-loop-vec" (xa-air-fn-attrs f)))
+              acc)))))
 
 ;; Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
 (def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes)
@@ -1032,7 +1062,29 @@
         ((or (equal a "--a64-lse") (equal a "--no-a64-lse")) (xa-obj-cli-parse rest (put opts "a64-lse" (equal a "--a64-lse"))))
         ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))
         ((equal a "--aln-manifest") (xa-obj-cli-parse (cdr rest) (put opts "manifest" (car rest))))
+        ((and (fx> (len a) 7) (equal (sub a 0 7) "--wasm-")) (xa-obj-cli-wasm-opt a rest opts))
         (t (xa-dwarf-obj-cli-opt a rest opts))))))
+
+;; Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-compact,
+;; --wasm-strip, --wasm-min-pages <1..4095>, and the --wasm-embedded preset (all four, minimal pages unless set).
+(def xa-obj-cli-wasm-opt (a rest opts)
+  (let* ((wo (let ((m (get opts "wasm"))) (if (null m) (map) m)))
+         (k (sub a 7 (len a))))
+    (cond
+      ((equal k "min-pages")
+       (let* ((raw (if (null rest) "" (car rest)))
+              (n (if (or (fx= (len raw) 0) (fx> (len raw) 4)) nil
+                   (xa-parse-uint-until (cat raw ":") 0 (fx+ (len raw) 1) 58 0 nil))))
+         (if (or (null n) (fx< n 1) (fx> n 4095))
+           (error (cat "--wasm-min-pages expects a page count from 1 to 4095, got: " raw))
+           (xa-obj-cli-parse (cdr rest) (put opts "wasm" (put wo "min-pages" n))))))
+      ((equal k "embedded")
+       (xa-obj-cli-parse rest
+         (put opts "wasm" (put (put (put (put (put wo "min-pages" (let ((n (get wo "min-pages"))) (if (null n) 1 n)))
+                                              "no-eh" t) "no-simd" t) "compact" t) "strip" t))))
+      ((or (equal k "no-eh") (equal k "no-simd") (equal k "compact") (equal k "strip"))
+       (xa-obj-cli-parse rest (put opts "wasm" (put wo k t))))
+      (t (error (cat "xa-compile-air-obj-cli: unknown option: " a))))))
 
 ;; Validate the decimal size and apply the native startup minimum and page rounding.
 (def xa-obj-main-nursery-bytes (raw)
@@ -1072,7 +1124,12 @@
                   ((and (stringp fpath) (fx> (len fpath) 0))
                    (list fpath))
                   (t (error "xa-compile-air-obj-cli: missing --file or --aln-manifest"))))
-         (td (xa-tgt-lookup (get opts "target")))
+         (td0 (xa-tgt-lookup (get opts "target")))
+         (wo (get opts "wasm"))
+         (_wchk (if (or (null wo) (and (pairp td0) (xa-tgt-wasm-p td0))) t
+                  (error (cat "Target error: --wasm-* flags require a wasm32 target, got " (str (get opts "target"))))))
+         ;; Descriptor slot 8 carries the --wasm-* map to the wasm32 backend (xa-be-wasm-o); unset keeps 8 slots.
+         (td (if (null wo) td0 (xa-append-fast td0 (list wo))))
          (lib-p (not (null (get opts "lib"))))
          (lib-pfx (get opts "lib-prefix"))
          (hdr (get opts "emit-header"))
@@ -1084,7 +1141,9 @@
          (o2 (not (null (get opts "o2"))))
          (contracts (not (null (get opts "contracts"))))
          (tc-mode (get opts "tc"))
-         (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") td)))
+         ;; --wasm-compact defaults to the minimum 64 KiB nursery; an explicit --gc-size still wins.
+         (gcsz (if (and (null (get opts "gc-size")) (not (null wo)) (get wo "compact")) "65536" (get opts "gc-size")))
+         (nursery-bytes (xa-obj-main-nursery-bytes-td gcsz td)))
     (xa-compile-air-obj-opts-stash (xa-obj-read-forms-loop paths nil) td out-obj lib-p lib-pfx hdr modmap minos sdk
       caps shk o2 contracts tc-mode nursery-bytes (not (null (get opts "eval-host"))))
     (xa-dwarf-obj-cli-post opts out-obj)))
