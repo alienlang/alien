@@ -739,7 +739,7 @@ func xaAcrCFullManifestR15(r15P any) any {
 	allRoots := xaAppendFast(
 		xaAcrRtAsmRoots(),
 		xaAppendFast(
-			xaAcrReactorAsmRoots(),
+			xaAcrReactorAsmRoots(true),
 			[]any{[]any{"rt_acr_sys_epoll_wait", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}}},
 		),
 	)

@@ -166,7 +166,7 @@
                  (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
                  (asm-roots (if linux-k
                               (xa-append-fast (xa-acr-rt-asm-roots)
-                                (xa-append-fast (xa-acr-reactor-asm-roots)
+                                (xa-append-fast (xa-acr-reactor-asm-roots nil)
                                   (list (list "rt_acr_sys_epoll_wait"
                                           (list "i64" "i64" "i64" "i64") (list "i64")))))
                               (xa-acr-rt-asm-roots))))
