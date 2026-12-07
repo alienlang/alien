@@ -216917,8 +216917,8 @@ lF U2 ^ !lF0 xA8w
     (let ((fnm (string-downcase (str (xa-mac-field-name (car fspecs))))))
       (xa-mod-add-data-var-defs vname (cdr fspecs) (xa-avl-put (cat vname (cat "-" fnm)) t defmap)))))
 
-;; Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
-;; (an improper variant list is left to the post-expansion `data` validator).
+;; Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
+;; rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
 (def xa-mod-add-data-vars (tname vars defmap adtset mname)
   (if (not (pairp vars))
     (cons defmap adtset)
@@ -216930,6 +216930,7 @@ lF U2 ^ !lF0 xA8w
                (t nil)))
            (vn (xa-mod-check-no-slash-sym vsym (cat "variant of " tname)))
            (fspecs (if (symbolp v) nil (cdr v)))
+           (_fchk (xa-mod-chk-no-slash-names fspecs))
            (d1 (xa-avl-put vn t (xa-avl-put (cat vn "-p") t defmap)))
            (d2 (xa-mod-add-data-var-defs vn fspecs d1))
            (a1 (xa-avl-put vn (if (null fspecs) 'nullary 'ctor) adtset)))
@@ -217088,7 +217089,7 @@ lF U2 ^ !lF0 xA8w
     decls))
 
 ;; Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
-;; nested modules.
+;; nested modules and a `/` in a definition, type, trait, variant or field name.
 (def xa-mod-scan-body (body mname exps defmap typmap adtset field-decls mod-exptyps)
   (if (null body)
     (list (reverse exps) defmap typmap adtset)
@@ -217130,6 +217131,7 @@ lF U2 ^ !lF0 xA8w
                       (tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
                       (stbl (xa-mod-put-tdecls (xa-avl-keys-stk (list typmap) nil) typmap field-decls))
                       (fields (xa-mac-struct-fields-in-with f stbl tpset))
+                      (_fchk (xa-mod-chk-no-slash-names fields))
                       (d0 (xa-avl-put sname t (xa-avl-put (cat "make-" sname) t (xa-avl-put (cat sname "-p") t defmap))))
                       (d1 (xa-mod-add-struct-defs sname fields d0)))
                  (xa-mod-scan-body (cdr body) mname exps d1 (xa-avl-put sname (nth 1 hinfo) typmap) adtset field-decls mod-exptyps))))
@@ -219560,8 +219562,8 @@ lF U2 ^ !lF0 xA8w
          (prev (if (null ehit) nil (cdr ehit))))
     (xa-avl-put (cat "exp:" tname) (xa-append-fast gkeys prev) acc)))
 
-;; Tallies every legitimate module-qualified function, macro, struct, and ADT emitted by `xa-expand-modules`
-;; to block forged `/` defs.
+;; Tallies every legitimate module-qualified function, macro, struct, ADT, trait (`trt:<name>`) and impl (`imp:<module>`,
+;; one per impl block a module writes) emitted by `xa-expand-modules` to block forged `/` declarations.
 (def xa-mod-build-authcounts (stbl forms acc)
   (if (null forms)
     acc
@@ -219575,6 +219577,14 @@ lF U2 ^ !lF0 xA8w
                (if (>= (string-find low "/" 0) 0)
                  (xa-mod-build-authcounts stbl (cdr forms) (xa-mod-ac-inc (cat "fn:" low) acc))
                  (xa-mod-build-authcounts stbl (cdr forms) acc))))
+            ((or (equal hn "trait") (equal hn "impl"))
+             (let* ((names (xa-mod-decl-names hn f))
+                    (own (if (null names) nil (xa-tr-name-mod (car names)))))
+               (xa-mod-build-authcounts stbl (cdr forms)
+                 (cond
+                   ((null own) acc)
+                   ((equal hn "trait") (xa-mod-ac-inc (cat "trt:" (car names)) acc))
+                   (t (xa-mod-ac-inc (cat "imp:" own) acc))))))
             ((and (equal hn "defmacro") (symbolp (nth 1 f)))
              (let ((low (string-downcase (str (nth 1 f)))))
                (if (>= (string-find low "/" 0) 0)
@@ -220310,8 +220320,9 @@ lF U2 ^ !lF0 xA8w
         (xa-mod-find-privmeta (cdr forms) hasmeta privmap hasauth authcounts)))))
 
 ;; Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions): the
-;; definition or type name, and the variant and field names a declaration derives definitions from
-;; (`xa-mod-chk-mtop-members`).
+;; definition or type name, the variant and field names a declaration derives definitions from
+;; (`xa-mod-chk-mtop-members`), and every name a trait, impl or `extern-c` binds (module flattening leaves its own
+;; trait and impl declarations unwrapped, so a wrapped one is macro output).
 (def xa-mod-chk-mtop-inner-def (inner)
   (if (and (pairp inner) (symbolp (car inner)) (pairp (cdr inner)))
     (let ((hn (string-downcase (str (car inner)))))
@@ -220336,8 +220347,57 @@ lF U2 ^ !lF0 xA8w
            (if (>= (string-find tname "/" 0) 0)
              (error (cat "Module error: identifier cannot contain '/': " tname))
              (xa-mod-chk-mtop-members hn inner))))
+        ((xa-str-in hn "trait" "impl" "extern-c") (xa-mod-chk-names-own (xa-mod-decl-names hn inner) nil))
         (t t)))
     t))
+
+;; The lowercase names declaration `f` (head `hn`) binds globally, in order: a trait's name (`""` when its header is
+;; malformed) and then its members (`xa-mod-trait-members`), an impl's methods, or an `extern-c` binding.
+(def xa-mod-decl-names (hn f)
+  (let ((a1 (if (pairp (cdr f)) (nth 1 f) nil)))
+    (cond
+      ((equal hn "trait")
+       (cons (if (and (pairp a1) (symbolp (car a1)) (not (null (car a1)))) (string-downcase (str (car a1))) "")
+         (reverse (xa-mod-trait-members (if (pairp (cdr f)) (cdr (cdr f)) nil) nil))))
+      ((equal hn "impl") (reverse (xa-mod-impl-members (cdr f) nil)))
+      ((and (symbolp a1) (not (null a1))) (list (string-downcase (str a1))))
+      (t nil))))
+
+;; The lowercase member names trait body `ms` binds, onto `acc` (reversed): each required method `(m ...)`, default
+;; method `(def m ...)` and associated type `(:type Name ...)`; the `:super` clause names other traits and is skipped.
+(def xa-mod-trait-members (ms acc)
+  (cond
+    ((not (pairp ms)) acc)
+    ((and (xa-tr-super-kw-p (car ms)) (pairp (cdr ms))) (xa-mod-trait-members (cdr (cdr ms)) acc))
+    (t
+     (let* ((m (car ms))
+            (s (cond
+                 ((not (pairp m)) nil)
+                 ((or (xa-trmp-assoc-entry-p m) (xa-mod-trait-def-entry-p m)) (xa-nth-safe 1 m))
+                 (t (car m)))))
+       (xa-mod-trait-members (cdr ms) (if (and (symbolp s) (not (null s))) (cons (string-downcase (str s)) acc) acc))))))
+
+;; The lowercase names of the method definitions among impl entries `xs`, onto `acc` (reversed), each read as
+;; `xa-tr-impl-owner-loop` reads the first (whose module owns the impl).
+(def xa-mod-impl-members (xs acc)
+  (if (not (pairp xs))
+    acc
+    (let ((x (car xs)))
+      (xa-mod-impl-members (cdr xs)
+        (if (and (pairp x) (symbolp (car x)) (not (null (car x)))
+                 (xa-str-in (string-downcase (str (car x))) "def" "defun" "def-" "defun-local")
+                 (pairp (cdr x)) (symbolp (nth 1 x)) (not (null (nth 1 x))))
+          (cons (string-downcase (str (nth 1 x))) acc)
+          acc)))))
+
+;; Rejects the first of `names` (lowercase binder names) that is no member of module `own`: a name carrying `/` must be
+;; `own/<member>`, so a top-level declaration (nil `own`) or one that macro output wraps binds `/`-free names only.
+(def xa-mod-chk-names-own (names own)
+  (cond
+    ((null names) t)
+    ((and (>= (string-find (car names) "/" 0) 0) (or (null own) (not (equal (xa-tr-name-mod (car names)) own))))
+     (error (cat "Module error: identifier cannot contain '/': " (car names))))
+    (t (xa-mod-chk-names-own (cdr names) own))))
 
 ;; The `xa-mod-chk-decl-members` check of a macro-generated declaration `f` (head `hn`, unqualified type) over the
 ;; member names that are names under every struct reading (`xa-mod-gen-sure-fields`); the guard checks the rest.
@@ -220366,16 +220426,6 @@ lF U2 ^ !lF0 xA8w
 ;; Tests whether a name is one of the `__xat_impl_` helpers the trait lowering owns.
 (def xa-tr-impl-helper-p (nm)
   (and (stringp nm) (>= (len nm) 11) (equal (sub nm 0 11) "__xat_impl_")))
-
-;; Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
-;; qualified: a trait declares itself under its module, and an impl defines its methods under the module that
-;; wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
-(def xa-mod-decl-own (f)
-  (let ((hn (string-downcase (str (car f)))))
-    (if (equal hn "trait")
-      (let ((hdr (if (pairp (cdr f)) (nth 1 f) nil)))
-        (if (and (pairp hdr) (symbolp (car hdr))) (xa-tr-name-mod (string-downcase (str (car hdr)))) nil))
-      (xa-tr-impl-owner f))))
 
 ;; Post-expansion module security pass stripping `__xa_mod_*` wrappers, enforcing privacy, and verifying
 ;; authorized `/` defs (`chk-types-p` enables type-annotation privacy checks before type-alias expansion).
@@ -220454,9 +220504,18 @@ lF U2 ^ !lF0 xA8w
             ((equal hn "export")
              (let ((_ok (xa-mod-chk-export-priv (cdr f) privmap)))
                (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p (cons f acc))))
-            ((or (equal hn "trait") (equal hn "impl"))
-             (let ((_ok (xa-mod-chk-priv-loop-ex (list f) privmap (xa-mod-decl-own f) chk-types-p)))
-               (xa-mod-enforce-loop (cdr forms) privmap hasauth authcounts chk-types-p (cons f acc))))
+            ((xa-str-in hn "trait" "impl" "extern-c")
+             ;; A module's own trait or impl (`m/Name`, methods `m/...`) is authorized as module flattening counted it;
+             ;; its module is the privacy owner. An `extern-c` binding is never module-qualified.
+             (let* ((names (xa-mod-decl-names hn f))
+                    (own (if (or (null names) (equal hn "extern-c")) nil (xa-tr-name-mod (car names))))
+                    (_m (xa-mod-chk-names-own names own))
+                    (cr (if (and own hasauth)
+                          (xa-mod-ac-consume (if (equal hn "trait") (cat "trt:" (car names)) (cat "imp:" own)) authcounts)
+                          (cons t authcounts)))
+                    (_auth (if (car cr) t (error (cat "Module error: identifier cannot contain '/': " (car names)))))
+                    (_ok (xa-mod-chk-priv-loop-ex (list f) privmap own chk-types-p)))
+               (xa-mod-enforce-loop (cdr forms) privmap hasauth (cdr cr) chk-types-p (cons f acc))))
             ((or (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
              (if (and hasauth (pairp (cdr f)) (stringp (nth 1 f)) (null (xa-trdyn-name-p (nth 1 f))))
                (let ((tname (nth 1 f)))
@@ -220636,24 +220695,23 @@ lF U2 ^ !lF0 xA8w
     (let* ((f0 (car forms))
            (f (if (and (equal (xa-mod-gen-head f0) "__xa_mod_top") (pairp (cdr (cdr f0)))) (nth 2 f0) f0))
            (decl-p (and (pairp f) (symbolp (car f)) (pairp (cdr f))
-                        (xa-str-in (str (car f)) "struct" "defstruct" "data" "type")))
+                        (xa-str-in (string-downcase (str (car f))) "struct" "defstruct" "data" "type")))
            (nm (if decl-p (xa-mod-gen-hdr-str f) "")))
       (xa-mod-gen-decls (cdr forms) (if (equal nm "") acc (xa-avl-put nm t acc))))))
 
 ;; Rejects a forged `/` in a member name of struct/defstruct/data declaration `f` (head `hn`), whose generated
-;; constructor, predicate or accessor would define another module's qualified function: under an unqualified type every
-;; variant, variant field and struct field (read with `decls`, `xa-mod-gen-sfields`) must be `/`-free; a module's own
-;; flattened `(data m/T m/V ...)` keeps each variant under its type's prefix `m/`.
+;; constructor, predicate or accessor would define another module's qualified function: every struct field (read with
+;; `decls`, `xa-mod-gen-sfields`) and variant field must be `/`-free under any type name, and every variant too under an
+;; unqualified type; a module's own flattened `(data m/T m/V ...)` keeps each variant under its type's prefix `m/`.
 (def xa-mod-chk-decl-members (hn f decls)
   (let* ((nm (xa-mod-gen-hdr-str f))
          (sl (xa-mod-last-slash nm 0 -1)))
-    (cond
-      ((equal hn "data") (xa-mod-chk-variant-members (cdr (cdr f)) (if (< sl 0) "" (sub nm 0 (+ sl 1)))))
-      ((< sl 0) (xa-mod-chk-no-slash-names (xa-mod-gen-sfields (nth 1 f) (cdr (cdr f)) decls)))
-      (t t))))
+    (if (equal hn "data")
+      (xa-mod-chk-variant-members (cdr (cdr f)) (if (< sl 0) "" (sub nm 0 (+ sl 1))))
+      (xa-mod-chk-no-slash-names (xa-mod-gen-sfields (nth 1 f) (cdr (cdr f)) decls)))))
 
 ;; Checks data variants `vars` for `xa-mod-chk-decl-members`: a variant name may carry `/` only inside the prefix `pfx`
-;; of its qualified type (empty for an unqualified type, whose variant fields must be `/`-free as well).
+;; of its qualified type (empty for an unqualified type), and a variant field never.
 (def xa-mod-chk-variant-members (vars pfx)
   (if (not (pairp vars))
     t
@@ -220664,7 +220722,7 @@ lF U2 ^ !lF0 xA8w
            (_vn (if (>= (string-find vn "/" (if own-p (len pfx) 0)) 0)
                   (error (cat "Module error: identifier cannot contain '/': " (str vs)))
                   t))
-           (_vf (if (and (pairp v) (equal pfx "")) (xa-mod-chk-no-slash-names (cdr v)) t)))
+           (_vf (if (pairp v) (xa-mod-chk-no-slash-names (cdr v)) t)))
       (xa-mod-chk-variant-members (cdr vars) pfx))))
 
 ;; Rejects a `/` in the name of any field spec of `specs` (a bare name or `(name T ...)`).
@@ -220765,8 +220823,9 @@ lF U2 ^ !lF0 xA8w
     (t (xa-mod-gen-pin-strs (cdr strs) acc))))
 
 ;; Adds to the set `acc` the lowercase name of every gensym-bearing symbol of the work list `stk` of `(x . data)` items
-;; that sits in a data position (`data` set): under `quote`/`quasiquote`, in a vector literal (a raw vector or its
-;; `__xa_vec_lit` form), among `case` keys, or as the key of a `(record ...)` / `(!record ...)` field (a map key).
+;; that sits in a data position (`data` non-nil): under `quote`, in a vector literal (a raw vector or its `__xa_vec_lit`
+;; form), among `case` keys, as the key of a `(record ...)` / `(!record ...)` field (a map key), or inside a
+;; `quasiquote` template, whose depth `data` counts so an evaluated `,x` / `,@x` hole stays code.
 (def xa-mod-gen-pin-walk (stk acc)
   (if (null stk)
     acc
@@ -220777,7 +220836,11 @@ lF U2 ^ !lF0 xA8w
       (cond
         ((and (symbolp x) (not (null x)))
          (xa-mod-gen-pin-walk rem (if d (xa-mod-gen-pin-strs (list (string-downcase (str x))) acc) acc)))
-        ((xa-str-in hn "quote" "quasiquote" "__xa_vec_lit") (xa-mod-gen-pin-walk (cons (cons (cdr x) t) rem) acc))
+        ((xa-str-in hn "quote" "__xa_vec_lit") (xa-mod-gen-pin-walk (cons (cons (cdr x) t) rem) acc))
+        ((equal hn "quasiquote")
+         (xa-mod-gen-pin-walk (cons (cons (cdr x) (cond ((null d) 1) ((eq d t) t) (t (+ d 1)))) rem) acc))
+        ((and (xa-str-in hn "unquote" "unquote-splicing") (numberp d))
+         (xa-mod-gen-pin-walk (cons (cons (cdr x) (if (> d 1) (- d 1) nil)) rem) acc))
         ((and (equal hn "case") (pairp (cdr x)))
          (xa-mod-gen-pin-walk (cons (cons (nth 1 x) d) (xa-mod-gen-pin-clauses (cdr (cdr x)) d rem)) acc))
         ((xa-str-in hn "record" "!record") (xa-mod-gen-pin-walk (xa-mod-gen-pin-rec (cdr x) d rem) acc))
