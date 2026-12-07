@@ -2492,7 +2492,7 @@ export function xaAcrCompileX64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const saP = xaObjSaAnchorP(libP, exps, cbs);
       const cbEnterIr = (al_truthy(saP) ? xaObjX64StandaloneCbEnterIr(true) : null);
       const mainIr0 = (al_truthy(libP) ? null : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), td1, nurseryBytes));
-      const entryIr = (al_truthy(libP) ? xaAcrLibShutdownGateX64(xaBeX64EmitLibLifecycleWrappersTd(pfx, td1), null) : (al_truthy(saP) ? xaObjX64SaAnchorMain(mainIr0) : mainIr0));
+      const entryIr = (al_truthy(libP) ? xaAcrLibShutdownGateX64(xaBeX64EmitLibLifecycleWrappersTd(pfx, td1), null) : (al_truthy(saP) ? xaObjX64SaAnchorMain(mainIr0, true) : mainIr0));
       const codeAll = xaObjFlattenIrsRev(
         [
           entryIr,

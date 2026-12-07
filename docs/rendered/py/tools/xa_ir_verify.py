@@ -29,10 +29,10 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
-# the AIR regress jobs (each xav-air-reg3-tags source air/m4b/-O2, reg_tailfall air/m4b), AIR negatives (including
-# the 2 extra trailing-form and handler-omit checks), gcd units and stub-hoist pass units.
+# the AIR regress jobs (each xav-air-reg3-tags source air/m4b/-O2, plus reg_gql and reg_tailfall air/m4b), AIR
+# negatives (including the 2 extra trailing-form and handler-omit checks), gcd units and stub-hoist pass units.
 def xav_self_test_usage() -> str:
-    return ("  --self-test         Run AIR/MIR (" + str(xav_list_len(xav_air_self_test_targets())) + "x2+" + str(xav_list_len(xav_air_o2_self_test_targets())) + "xO2 + " + str(al_wrap((al_wrap((3 * xav_list_len(xav_air_reg3_tags()))) + 2))) + " regress + " + str(al_wrap((xav_list_len(xav_air_negative_tests()) + 2))) + " neg), " + str(xav_list_len(xav_gcd_unit_cases())) + " gcd + " + str(xav_list_len(xav_sh_unit_cases())) + " stub-hoist units & encoder cross-check")
+    return ("  --self-test         Run AIR/MIR (" + str(xav_list_len(xav_air_self_test_targets())) + "x2+" + str(xav_list_len(xav_air_o2_self_test_targets())) + "xO2 + " + str(al_wrap((al_wrap((3 * xav_list_len(xav_air_reg3_tags()))) + 4))) + " regress + " + str(al_wrap((xav_list_len(xav_air_negative_tests()) + 2))) + " neg), " + str(xav_list_len(xav_gcd_unit_cases())) + " gcd + " + str(xav_list_len(xav_sh_unit_cases())) + " stub-hoist units & encoder cross-check")
 
 # Print CLI usage and option descriptions for alien-ir-verify.
 # !caps: !io

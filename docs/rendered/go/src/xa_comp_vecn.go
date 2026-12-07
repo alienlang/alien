@@ -846,7 +846,7 @@ func xaGtypEvalPackedVecn(hn any, argc any, args_orig any, arg_vals any, env any
 // (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
 func xaGtypEvalVecMake(args_orig any, arg_vals any, state any, dyn any) any {
 	dyn1 := xaGtypChkBiArgs("vec-make", 2, arg_vals, 0, state, dyn)
-	er := xaGtypEvalVecElems(alTail(arg_vals), dyn1)
+	er := xaGtypEvalVecElems(alTail(arg_vals), dyn1, alVecRef(state, 10))
 	vt := alHead(er)
 	et0 := func() any { if (pairp(vt) && alEqual(alHead(vt), "g")) { return alHead(nth(2, vt)) }; return nil }()
 	et := func() any { if (alEqual(et0, "nil") || alEqual(alHead(args_orig), 0)) { return nil }; return et0 }()

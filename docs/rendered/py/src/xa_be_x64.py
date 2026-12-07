@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2386,6 +2386,13 @@ def xa_be_x64_stage_argv_off(fr, argc):
 # Prepend one x86-64 IR instruction onto the hot code accumulator in codegen state.
 def xa_be_x64_emit(ins, st):
     return cons(cons(ins, head(st)), tail(st))
+
+# Prepend `ins` onto the hot code accumulator only when `p` holds (an optional step of an `->>` emission chain).
+def xa_be_x64_emit_if(p, ins, st):
+    if al_truthy(p):
+        return xa_be_x64_emit(ins, st)
+    else:
+        return st
 
 # Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.
 def xa_be_x64_emit_cold(ins, st):

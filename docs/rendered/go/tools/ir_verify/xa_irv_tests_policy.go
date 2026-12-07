@@ -1089,6 +1089,16 @@ func xavRunRslotsUbndUnitTests(rtA []any) any {
 	f39 := xavRsPut(0, -328, alSym("fx"))
 	c0 := xavRsPut(0, -16, alSym("custom"))
 	c39 := xavRsPut(0, -328, alSym("custom"))
+	d0 := xavRsPut(0, -16, alSym("adr"))
+	d19 := xavRsPut(0, -168, alSym("adr"))
+	d39 := xavRsPut(0, -328, alSym("adr"))
+	cl0 := xavRsPut(0, -16, alSym("clob"))
+	cl19 := xavRsPut(0, -168, alSym("clob"))
+	n0 := xavRsPut(0, -16, alSym("nfx-nil"))
+	n19 := xavRsPut(0, -168, alSym("nfx-nil"))
+	n39 := xavRsPut(0, -328, alSym("nfx-nil"))
+	t0 := xavRsPut(0, -16, true)
+	t19 := xavRsPut(0, -168, true)
 	stPre := xavAmirMkSt(
 		-16,
 		0,
@@ -1130,6 +1140,24 @@ func xavRunRslotsUbndUnitTests(rtA []any) any {
 		alEq(xavRsGet(xavRslotsMerge(a39, f39), -328), true) &&
 		alEq(xavRsGet(xavRslotsMerge(a39, a39), -328), alSym("alloc")))) {
 		return alValues(nil, "rslots unit failed: slot 18/19/39 'alloc merge mismatch")
+	} else if (!(numberp(d0) &&
+		numberp(n0) &&
+		numberp(cl0) &&
+		alEq(xavRsGet(d0, -16), alSym("adr")) &&
+		alEq(xavRsGet(n0, -16), alSym("nfx-nil")) &&
+		alEq(xavRsGet(xavRslotsMerge(d0, t0), -16), alSym("adr")) &&
+		alEq(xavRsGet(xavRslotsMerge(d19, t19), -168), alSym("adr")) &&
+		alEq(xavRsGet(xavRslotsMerge(d0, cl0), -16), alSym("clob")) &&
+		alEq(xavRsGet(xavRslotsMerge(cl19, d19), -168), alSym("clob")) &&
+		alEq(xavRsGet(xavRslotsMerge(a19, d19), -168), alSym("adr")) &&
+		alEq(xavRsGet(xavRslotsMerge(d39, f39), -328), alSym("adr")) &&
+		alEq(xavRsGet(xavRslotsMerge(n0, 0), -16), alSym("nfx-nil")) &&
+		alEq(xavRsGet(xavRslotsMerge(n19, f19), -168), alSym("nfx-nil")) &&
+		alEq(xavRsGet(xavRslotsMerge(n39, f39), -328), alSym("nfx-nil")) &&
+		alTruthy(xavAmirRslotsHasGcP(d0, true, true, 1)) &&
+		alTruthy(xavAmirRslotsHasGcP(cl0, true, true, 1)) &&
+		(!(alTruthy(xavAmirRslotsHasGcP(n0, true, true, 1)))))) {
+		return alValues(nil, "rslots unit failed: packed 'clob/'adr/'nfx-nil lattice or GC-slot check mismatch")
 	} else if (!(alEq(xavRsGet(c0, -16), alSym("custom")) &&
 		alTruthy(xavAmirRslotsHasGcP(c0, true, true, 1)) &&
 		(xavRsGet(xavRslotsMerge(f39, c39), -328) == nil) &&

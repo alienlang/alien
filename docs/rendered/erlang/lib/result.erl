@@ -179,7 +179,8 @@ from_try(R) ->
         true ->
             Tag = al_at(R, 0),
             case (Tag =:= ok) of
-                true -> {ok, al_at(R, 1)};
+                true -> K = 1,
+                {ok, al_at(al_vec([0, al_at(R, 1)]), K)};
                 false -> case (Tag =:= err) of
                     true -> Payload = al_at(R, 1),
                     {err, case is_list(Payload) of
@@ -199,6 +200,8 @@ parse_lisp_result(Src) ->
     from_try(xa_std_parse_lisp_try(Src)).
 
 %% Alien semantics helpers
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->

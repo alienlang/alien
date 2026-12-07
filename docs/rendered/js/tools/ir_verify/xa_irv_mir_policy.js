@@ -1080,7 +1080,10 @@ function xavAmirStagedSlotsBadP(rslots, lo, hi) {
     const v = xavRsGet(rslots, lo);
     return (
       al_bool((!(v === null))) &&
-      (al_bool((!(al_eq(v, sym("nfx"))))) && al_bool((!(al_eq(v, sym("fx"))))))
+      (
+        al_bool((!(al_eq(v, sym("nfx"))))) &&
+        (al_bool((!(al_eq(v, sym("nfx-nil"))))) && al_bool((!(al_eq(v, sym("fx"))))))
+      )
     );
   })())) {
     return true;
@@ -2514,13 +2517,13 @@ function xavAmirClobSpillP(ins, c0, rsp, framed, fpm) {
 }
 
 /**
- * Advance the packed slot-13 word `cd` (xav-amir-mk-st: dead GPR mask, multi-value publication word, sticky
- * `'clob`-spill bit) across one non-call instruction, returning `cd` itself when nothing changed (the common case).
+ * Advance the call-clobber fields of packed slot-13 word `cd` (bits 0..15 dead GPR mask, 16..19 multi-value publication
+ * word, bit 20 sticky `'clob`-spill marker) across one non-call instruction while preserving R2-03 bits 21..55 untouched.
  */
 /** @param {readonly unknown[]} ins @param {bigint} rsp @param {boolean} framed @param {XaiRslotsMap} rslots @param {XaiFpMap} fpm @param {bigint} cd @param {XaiIntIntMap} ubnds @param {bigint} um @param {bigint} rmask @param {bigint} wmask @returns {bigint} */
 function xavAmirClobDeadStep(ins, prevIns, rsp, framed, rslots, fpm, cd, ubnds, um, rmask, wmask) {
   const op = head(ins);
-  if (((cd === 0n) && (!((op === 71n) || (op === 150n))))) {
+  if ((((cd & 2097151n) === 0n) && (!((op === 71n) || (op === 150n))))) {
     return cd;
   } else {
     const c0 = xavCdDead(cd);
@@ -2545,7 +2548,7 @@ function xavAmirClobDeadStep(ins, prevIns, rsp, framed, rslots, fpm, cd, ubnds, 
     if (((c1 === c0) && (mv1 === mv0) && (sp1 === (cd & 1048576n)))) {
       return cd;
     } else {
-      return xavCdPack(c1, mv1, sp1);
+      return xavCdPack(c1, mv1, (sp1 | (cd & 144115188073758720n)));
     }
   }
 }

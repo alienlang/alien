@@ -2949,7 +2949,7 @@ pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
             } else {
                 xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), td1, nursery_bytes)
             };
-            let entry_ir = (if al_truthy(&(lib_p)) { xa_acr_lib_shutdown_gate_x64(xa_be_x64_emit_lib_lifecycle_wrappers_td(pfx, td1), None) } else { (if al_truthy(&(sa_p)) { xa_obj_x64_sa_anchor_main(main_ir0) } else { main_ir0 }) });
+            let entry_ir = (if al_truthy(&(lib_p)) { xa_acr_lib_shutdown_gate_x64(xa_be_x64_emit_lib_lifecycle_wrappers_td(pfx, td1), None) } else { (if al_truthy(&(sa_p)) { xa_obj_x64_sa_anchor_main(main_ir0, true) } else { main_ir0 }) });
             let code_all = xa_obj_flatten_irs_rev(
                 vec![
                     entry_ir,

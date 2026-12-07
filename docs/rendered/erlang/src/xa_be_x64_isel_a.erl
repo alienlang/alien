@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 127 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 129 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_push_nil_slots/2, xa_be_x64_push_roots/2, xa_be_x64_save_raw_roots/2, xa_be_x64_restore_roots_counted/3, xa_be_x64_restore_roots_raw/2, xa_be_x64_emit_prof_entry/2, xa_be_x64_emit_prof_exit/2, xa_be_x64_collect_entry_names/2, xa_be_x64_fn_entry_aliases/2, xa_be_x64_emit_entry_aliases/2, xa_be_x64_emit_sb_fuel/1, xa_be_x64_emit_sb_fuel_loop/2, xa_be_x64_emit_stack_guard/2, xa_be_x64_emit_prologue_opts/5, xa_be_x64_emit_prologue/3, xa_be_x64_emit_epilogue/2, xa_be_x64_live_vids_map/2, xa_be_x64_live_vids_cap/0, xa_be_x64_live_vids/2, xa_be_x64_live_vid_p/2, xa_be_x64_extra_arg_slot_ok_p/2, xa_be_x64_entry_param_split/10, xa_be_x64_load_extra_params/4, xa_be_x64_load_extra_params_loop/3, xa_be_x64_clo_self_pairs/4, xa_be_x64_emit_entry_params/8, xa_be_x64_mul_lea_sc/1, xa_be_x64_pow2_shift_loop/2, xa_be_x64_pow2_shift/1, xa_be_x64_w64_p/1, xa_be_x64_emit_alu_gpr/11, xa_be_x64_emit_alu_ovf_core/12, xa_be_x64_emit_alu_ovf/11, xa_be_x64_test0_cc/1, xa_be_x64_swap_cc/1, xa_be_x64_emit_cmp_flags_cc/9, xa_be_x64_emit_cmp_flags/8, xa_be_x64_emit_cmp_b1/9, xa_be_x64_emit_shift/12, xa_be_x64_wrap_reg_width/4, xa_be_x64_emit_divrem/10, xa_be_x64_emit_addr_add/8, xa_be_x64_load_from_mem/6, xa_be_x64_load_i16_safe/5, xa_be_x64_load_i16_atomic/8, xa_be_x64_emit_load_ex/10, xa_be_x64_emit_load/9, xa_be_x64_emit_sc_fence/2, xa_be_x64_emit_fence/4, xa_be_x64_store_to_mem/10, xa_be_x64_emit_store/7, xa_be_x64_emit_idx_addr_clean/10, xa_be_x64_sib_disp_val/1, xa_be_x64_imm_scale/1, xa_be_x64_sib_regs_ok_p/2, xa_be_x64_lea_scale_p/1, xa_be_x64_emit_lea_scaled/4, xa_be_x64_emit_loadx_ex/9, xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_save_plan_map/2, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_in/3, xa_be_x64_emit_csp_saves_in/4, xa_be_x64_emit_csp_restores_in/4, xa_be_x64_lower_inst_op_c/19, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_raw/8, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8, xa_be_x64_emit_fminmax/8]).
 
@@ -4617,8 +4617,63 @@ xa_be_x64_emit_call_ext_raw_td(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, Td
 xa_be_x64_emit_call_ext_raw(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
     xa_be_x64_emit_call_ext_raw_td(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, nil, St).
 
+%% Emit pre-call host gs: swap for SysV call.ext (saving Alien TC at [rsp+fp-off+16] and skipping when host gs is 0
+%% under standalone --out-obj via [rsp+fp-off+24]); uses wrgsbase when available or clobber-safe arch_prctl otherwise.
+% local
+xa_be_x64_emit_ext_gs_pre(FpOff, ZeroSkipP, Lpre, Lcall, St) ->
+    _Th1 = St,
+    _Th2 = xa_be_x64_emit([70, 11, 0], _Th1),
+    _Th3 = xa_be_x64_emit([3, 4, al_wrap((FpOff + 16)), 11], _Th2),
+    _Th4 = xa_be_x64_emit([70, 10, 70032], _Th3),
+    _Th5 = xa_be_x64_emit_if(ZeroSkipP, [3, 4, al_wrap((FpOff + 24)), 10], _Th4),
+    _Th6 = xa_be_x64_emit_if(ZeroSkipP, [28, 10, 10], _Th5),
+    _Th7 = xa_be_x64_emit_if(ZeroSkipP, [5, "e", Lcall], _Th6),
+    _Th8 = xa_be_x64_emit([16, 11, "rt_has_fsgsbase"], _Th7),
+    _Th9 = xa_be_x64_emit([10, 11, 0], _Th8),
+    _Th10 = xa_be_x64_emit([5, "e", Lpre], _Th9),
+    _Th11 = xa_be_x64_emit([178, 10], _Th10),
+    _Th12 = xa_be_x64_emit([7, Lcall], _Th11),
+    _Th13 = xa_be_x64_emit([0, Lpre], _Th12),
+    _Th14 = xa_be_x64_emit([18, 7], _Th13),
+    _Th15 = xa_be_x64_emit([18, 6], _Th14),
+    _Th16 = xa_be_x64_emit([18, 1], _Th15),
+    _Th17 = xa_be_x64_emit([18, 2], _Th16),
+    _Th18 = xa_be_x64_emit([4, 0, 158], _Th17),
+    _Th19 = xa_be_x64_emit([4, 7, 4097], _Th18),
+    _Th20 = xa_be_x64_emit([1, 6, 10], _Th19),
+    _Th21 = xa_be_x64_emit([53], _Th20),
+    _Th22 = xa_be_x64_emit([19, 2], _Th21),
+    _Th23 = xa_be_x64_emit([19, 1], _Th22),
+    _Th24 = xa_be_x64_emit([19, 6], _Th23),
+    _Th25 = xa_be_x64_emit([19, 7], _Th24),
+    xa_be_x64_emit([0, Lcall], _Th25).
+
+%% Emit post-call Alien gs: restore from [rsp+fp-off+16] (skipping when [rsp+fp-off+24] is 0 under standalone --out-obj),
+%% preserving return rax and xmm0 across wrgsbase or arch_prctl.
+% local
+xa_be_x64_emit_ext_gs_post(FpOff, ZeroSkipP, Lpost, Ldone, St) ->
+    _Th1 = St,
+    _Th2 = xa_be_x64_emit_if(ZeroSkipP, [2, 10, 4, al_wrap((FpOff + 24))], _Th1),
+    _Th3 = xa_be_x64_emit_if(ZeroSkipP, [28, 10, 10], _Th2),
+    _Th4 = xa_be_x64_emit_if(ZeroSkipP, [5, "e", Ldone], _Th3),
+    _Th5 = xa_be_x64_emit([2, 10, 4, al_wrap((FpOff + 16))], _Th4),
+    _Th6 = xa_be_x64_emit([16, 11, "rt_has_fsgsbase"], _Th5),
+    _Th7 = xa_be_x64_emit([10, 11, 0], _Th6),
+    _Th8 = xa_be_x64_emit([5, "e", Lpost], _Th7),
+    _Th9 = xa_be_x64_emit([178, 10], _Th8),
+    _Th10 = xa_be_x64_emit([7, Ldone], _Th9),
+    _Th11 = xa_be_x64_emit([0, Lpost], _Th10),
+    _Th12 = xa_be_x64_emit([3, 4, al_wrap((FpOff + 24)), 0], _Th11),
+    _Th13 = xa_be_x64_emit([4, 0, 158], _Th12),
+    _Th14 = xa_be_x64_emit([4, 7, 4097], _Th13),
+    _Th15 = xa_be_x64_emit([1, 6, 10], _Th14),
+    _Th16 = xa_be_x64_emit([53], _Th15),
+    _Th17 = xa_be_x64_emit([2, 0, 4, al_wrap((FpOff + 24))], _Th16),
+    xa_be_x64_emit([0, Ldone], _Th17).
+
 %% Lower call.ext for target descriptor td: combined 16B frame (shadow + stack args + FP-segment node),
-%% bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64).
+%% bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64). Standalone --out-obj SysV skips both swaps
+%% while the startup host gs: (TC[70032]) is 0 and swaps whenever it is non-zero, matching xa-be-x64-emit-call-ext.
 xa_be_x64_emit_call_ext_td(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, Td, St) ->
     CName = xa_air_v_callee_name(Args),
     Nfixed = xa_air_v_op_arg1(al_nth(1, Args)),
@@ -4636,7 +4691,17 @@ xa_be_x64_emit_call_ext_td(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, Td, St
             xa_cmod_lib_mode_p(Cmod);
         false -> nil
     end,
-    SwapGsP = case al_truthy(LibP) of true -> (not al_truthy(TcR15P)); false -> nil end,
+    OutObjP = case (not (Cmod =:= nil orelse Cmod =:= [])) of
+        true ->
+            xa_cmod_out_obj_p(Cmod);
+        false -> nil
+    end,
+    SwapGsP = case (al_truthy(LibP) orelse al_truthy(OutObjP)) of
+        true ->
+            (not al_truthy(TcR15P));
+        false -> nil
+    end,
+    ZeroSkipP = case al_truthy(SwapGsP) of true -> (not al_truthy(LibP)); false -> nil end,
     case (xa_list_len(Cargs) > 16) of
         true -> error(("x64 call.ext exceeds 16-parameter FFI v2 limit: " ++ CName));
         false -> case ((not al_truthy(Win64P)) andalso (not al_truthy(TcR15P)) andalso (SpillBytes =:= 0)) of
@@ -4677,28 +4742,7 @@ xa_be_x64_emit_call_ext_td(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, Td, St
                         _Th6 = xa_be_x64_emit([71, 70056, 11], _Th5),
                         _Th7 = xa_be_x64_emit([71, 70016, 12], _Th6),
                         _Th8 = xa_be_x64_emit([71, 70024, 13], _Th7),
-                        _Th9 = xa_be_x64_emit([70, 11, 0], _Th8),
-                        _Th10 = xa_be_x64_emit([3, 4, al_wrap((FpOff + 16)), 11], _Th9),
-                        _Th11 = xa_be_x64_emit([70, 10, 70032], _Th10),
-                        _Th12 = xa_be_x64_emit([16, 11, "rt_has_fsgsbase"], _Th11),
-                        _Th13 = xa_be_x64_emit([10, 11, 0], _Th12),
-                        _Th14 = xa_be_x64_emit([5, "e", Lpre], _Th13),
-                        _Th15 = xa_be_x64_emit([178, 10], _Th14),
-                        _Th16 = xa_be_x64_emit([7, Lcall], _Th15),
-                        _Th17 = xa_be_x64_emit([0, Lpre], _Th16),
-                        _Th18 = xa_be_x64_emit([18, 7], _Th17),
-                        _Th19 = xa_be_x64_emit([18, 6], _Th18),
-                        _Th20 = xa_be_x64_emit([18, 1], _Th19),
-                        _Th21 = xa_be_x64_emit([18, 2], _Th20),
-                        _Th22 = xa_be_x64_emit([4, 0, 158], _Th21),
-                        _Th23 = xa_be_x64_emit([4, 7, 4097], _Th22),
-                        _Th24 = xa_be_x64_emit([1, 6, 10], _Th23),
-                        _Th25 = xa_be_x64_emit([53], _Th24),
-                        _Th26 = xa_be_x64_emit([19, 2], _Th25),
-                        _Th27 = xa_be_x64_emit([19, 1], _Th26),
-                        _Th28 = xa_be_x64_emit([19, 6], _Th27),
-                        _Th29 = xa_be_x64_emit([19, 7], _Th28),
-                        xa_be_x64_emit([0, Lcall], _Th29)
+                        xa_be_x64_emit_ext_gs_pre(FpOff, ZeroSkipP, Lpre, Lcall, _Th8)
                     end,
                     St5 = case (Nfixed > 0) of
                         true -> xa_be_x64_emit([4, 0, Nf], St4);
@@ -4707,25 +4751,12 @@ xa_be_x64_emit_call_ext_td(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, Td, St
                     St6 = begin
                         _Th1_1 = St5,
                         _Th2_1 = xa_be_x64_emit([9, CName], _Th1_1),
-                        _Th3_1 = xa_be_x64_emit([2, 10, 4, al_wrap((FpOff + 16))], _Th2_1),
-                        _Th4_1 = xa_be_x64_emit([16, 11, "rt_has_fsgsbase"], _Th3_1),
-                        _Th5_1 = xa_be_x64_emit([10, 11, 0], _Th4_1),
-                        _Th6_1 = xa_be_x64_emit([5, "e", Lpost], _Th5_1),
-                        _Th7_1 = xa_be_x64_emit([178, 10], _Th6_1),
-                        _Th8_1 = xa_be_x64_emit([7, Ldone], _Th7_1),
-                        _Th9_1 = xa_be_x64_emit([0, Lpost], _Th8_1),
-                        _Th10_1 = xa_be_x64_emit([3, 4, al_wrap((FpOff + 24)), 0], _Th9_1),
-                        _Th11_1 = xa_be_x64_emit([4, 0, 158], _Th10_1),
-                        _Th12_1 = xa_be_x64_emit([4, 7, 4097], _Th11_1),
-                        _Th13_1 = xa_be_x64_emit([1, 6, 10], _Th12_1),
-                        _Th14_1 = xa_be_x64_emit([53], _Th13_1),
-                        _Th15_1 = xa_be_x64_emit([2, 0, 4, al_wrap((FpOff + 24))], _Th14_1),
-                        _Th16_1 = xa_be_x64_emit([0, Ldone], _Th15_1),
-                        _Th17_1 = xa_be_x64_emit([70, 12, 70016], _Th16_1),
-                        _Th18_1 = xa_be_x64_emit([70, 13, 70024], _Th17_1),
-                        _Th19_1 = xa_be_x64_emit([2, 11, 4, FpOff], _Th18_1),
-                        _Th20_1 = xa_be_x64_emit([71, 70056, 11], _Th19_1),
-                        xa_be_x64_emit([11, 4, Tot], _Th20_1)
+                        _Th3_1 = xa_be_x64_emit_ext_gs_post(FpOff, ZeroSkipP, Lpost, Ldone, _Th2_1),
+                        _Th4_1 = xa_be_x64_emit([70, 12, 70016], _Th3_1),
+                        _Th5_1 = xa_be_x64_emit([70, 13, 70024], _Th4_1),
+                        _Th6_1 = xa_be_x64_emit([2, 11, 4, FpOff], _Th5_1),
+                        _Th7_1 = xa_be_x64_emit([71, 70056, 11], _Th6_1),
+                        xa_be_x64_emit([11, 4, Tot], _Th7_1)
                     end,
                     xa_be_x64_emit_recv_c_ret(Dsts, LocMap, Vmap, Fr, St6);
                 false ->
@@ -4757,8 +4788,10 @@ xa_be_x64_emit_call_ext_td(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, Td, St
         end
     end.
 
-%% Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --lib mode,
-%% call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056].
+%% Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --out-obj/--lib mode,
+%% call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056]. A standalone --out-obj
+%% skips both swaps while the host gs saved at startup (TC[70032]) is 0, the glibc default: C code that never set gs
+%% does not read it, and the two wrgsbase (or arch_prctl syscalls) would otherwise cost every call 35 to 500 ns.
 xa_be_x64_emit_call_ext(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
     CName = xa_air_v_callee_name(Args),
     Nfixed = xa_air_v_op_arg1(al_nth(1, Args)),
@@ -4772,11 +4805,21 @@ xa_be_x64_emit_call_ext(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
             xa_cmod_lib_mode_p(Cmod);
         false -> nil
     end,
+    SwapGsP = case LibP of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (not (Cmod =:= nil orelse Cmod =:= [])) of
+                true ->
+                    xa_cmod_out_obj_p(Cmod);
+                false -> nil
+            end
+    end,
+    ZeroSkipP = case al_truthy(SwapGsP) of true -> (not al_truthy(LibP)); false -> nil end,
     case ((Ng > 6) orelse (Nf > 8)) of
         true -> error(("x64 call.ext exceeds v1 register-only C-ABI limit (max 6 GPR, 8 FPR): " ++ CName));
         false ->
             St1 = xa_be_x64_emit_fixed_args_setup(Cargs, nil, Valtbl, LocMap, Vmap, Fr, DataMap, St),
-            case al_truthy(LibP) of
+            case al_truthy(SwapGsP) of
                 true ->
                     LpreR = xa_be_x64_new_lbl(".Lext_prctl_pre_", St1),
                     Lpre = al_car(LpreR),
@@ -4795,28 +4838,7 @@ xa_be_x64_emit_call_ext(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
                         _Th6 = xa_be_x64_emit([71, 70056, 4], _Th5),
                         _Th7 = xa_be_x64_emit([71, 70016, 12], _Th6),
                         _Th8 = xa_be_x64_emit([71, 70024, 13], _Th7),
-                        _Th9 = xa_be_x64_emit([70, 11, 0], _Th8),
-                        _Th10 = xa_be_x64_emit([3, 4, 16, 11], _Th9),
-                        _Th11 = xa_be_x64_emit([70, 10, 70032], _Th10),
-                        _Th12 = xa_be_x64_emit([16, 11, "rt_has_fsgsbase"], _Th11),
-                        _Th13 = xa_be_x64_emit([10, 11, 0], _Th12),
-                        _Th14 = xa_be_x64_emit([5, "e", Lpre], _Th13),
-                        _Th15 = xa_be_x64_emit([178, 10], _Th14),
-                        _Th16 = xa_be_x64_emit([7, Lcall], _Th15),
-                        _Th17 = xa_be_x64_emit([0, Lpre], _Th16),
-                        _Th18 = xa_be_x64_emit([18, 7], _Th17),
-                        _Th19 = xa_be_x64_emit([18, 6], _Th18),
-                        _Th20 = xa_be_x64_emit([18, 1], _Th19),
-                        _Th21 = xa_be_x64_emit([18, 2], _Th20),
-                        _Th22 = xa_be_x64_emit([4, 0, 158], _Th21),
-                        _Th23 = xa_be_x64_emit([4, 7, 4097], _Th22),
-                        _Th24 = xa_be_x64_emit([1, 6, 10], _Th23),
-                        _Th25 = xa_be_x64_emit([53], _Th24),
-                        _Th26 = xa_be_x64_emit([19, 2], _Th25),
-                        _Th27 = xa_be_x64_emit([19, 1], _Th26),
-                        _Th28 = xa_be_x64_emit([19, 6], _Th27),
-                        _Th29 = xa_be_x64_emit([19, 7], _Th28),
-                        xa_be_x64_emit([0, Lcall], _Th29)
+                        xa_be_x64_emit_ext_gs_pre(0, ZeroSkipP, Lpre, Lcall, _Th8)
                     end,
                     St3 = case (Nfixed > 0) of
                         true -> xa_be_x64_emit([4, 0, Nf], St2);
@@ -4825,25 +4847,12 @@ xa_be_x64_emit_call_ext(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
                     St4 = begin
                         _Th1_1 = St3,
                         _Th2_1 = xa_be_x64_emit([9, CName], _Th1_1),
-                        _Th3_1 = xa_be_x64_emit([2, 10, 4, 16], _Th2_1),
-                        _Th4_1 = xa_be_x64_emit([16, 11, "rt_has_fsgsbase"], _Th3_1),
-                        _Th5_1 = xa_be_x64_emit([10, 11, 0], _Th4_1),
-                        _Th6_1 = xa_be_x64_emit([5, "e", Lpost], _Th5_1),
-                        _Th7_1 = xa_be_x64_emit([178, 10], _Th6_1),
-                        _Th8_1 = xa_be_x64_emit([7, Ldone], _Th7_1),
-                        _Th9_1 = xa_be_x64_emit([0, Lpost], _Th8_1),
-                        _Th10_1 = xa_be_x64_emit([3, 4, 24, 0], _Th9_1),
-                        _Th11_1 = xa_be_x64_emit([4, 0, 158], _Th10_1),
-                        _Th12_1 = xa_be_x64_emit([4, 7, 4097], _Th11_1),
-                        _Th13_1 = xa_be_x64_emit([1, 6, 10], _Th12_1),
-                        _Th14_1 = xa_be_x64_emit([53], _Th13_1),
-                        _Th15_1 = xa_be_x64_emit([2, 0, 4, 24], _Th14_1),
-                        _Th16_1 = xa_be_x64_emit([0, Ldone], _Th15_1),
-                        _Th17_1 = xa_be_x64_emit([70, 12, 70016], _Th16_1),
-                        _Th18_1 = xa_be_x64_emit([70, 13, 70024], _Th17_1),
-                        _Th19_1 = xa_be_x64_emit([2, 11, 4, 0], _Th18_1),
-                        _Th20_1 = xa_be_x64_emit([71, 70056, 11], _Th19_1),
-                        xa_be_x64_emit([11, 4, 32], _Th20_1)
+                        _Th3_1 = xa_be_x64_emit_ext_gs_post(0, ZeroSkipP, Lpost, Ldone, _Th2_1),
+                        _Th4_1 = xa_be_x64_emit([70, 12, 70016], _Th3_1),
+                        _Th5_1 = xa_be_x64_emit([70, 13, 70024], _Th4_1),
+                        _Th6_1 = xa_be_x64_emit([2, 11, 4, 0], _Th5_1),
+                        _Th7_1 = xa_be_x64_emit([71, 70056, 11], _Th6_1),
+                        xa_be_x64_emit([11, 4, 32], _Th7_1)
                     end,
                     xa_be_x64_emit_recv_c_ret(Dsts, LocMap, Vmap, Fr, St4);
                 false ->

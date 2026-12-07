@@ -754,7 +754,10 @@ xav_amir_staged_slots_bad_p(Rslots, Lo, Hi) ->
         true -> nil;
         false -> case al_truthy(begin
             V = xav_rs_get(Rslots, Lo),
-            ((not (V =:= nil orelse V =:= [])) andalso (not (V =:= nfx)) andalso (not (V =:= fx)))
+            ((not (V =:= nil orelse V =:= [])) andalso
+                (not (V =:= nfx)) andalso
+                (not (V =:= 'nfx-nil')) andalso
+                (not (V =:= fx)))
         end) of
             true -> true;
             false -> xav_amir_staged_slots_bad_p(Rslots, al_wrap((Lo + 8)), Hi)
@@ -2214,12 +2217,12 @@ xav_amir_clob_spill_p(Ins, C0, Rsp, Framed, Fpm) ->
         false -> nil
     end.
 
-%% Advance the packed slot-13 word `cd` (xav-amir-mk-st: dead GPR mask, multi-value publication word, sticky
-%% `'clob`-spill bit) across one non-call instruction, returning `cd` itself when nothing changed (the common case).
+%% Advance the call-clobber fields of packed slot-13 word `cd` (bits 0..15 dead GPR mask, 16..19 multi-value publication
+%% word, bit 20 sticky `'clob`-spill marker) across one non-call instruction while preserving R2-03 bits 21..55 untouched.
 % -spec xav_amir_clob_dead_step(list(), any(), integer(), boolean(), xai_rslots_map(), xai_fp_map(), integer(), xai_int_int_map(), integer(), integer(), integer()) -> integer().
 xav_amir_clob_dead_step(Ins, PrevIns, Rsp, Framed, Rslots, Fpm, Cd, Ubnds, Um, Rmask, Wmask) ->
     Op = al_car(Ins),
-    case ((Cd =:= 0) andalso (not ((Op =:= 71) orelse (Op =:= 150)))) of
+    case (((Cd band 2097151) =:= 0) andalso (not ((Op =:= 71) orelse (Op =:= 150)))) of
         true -> Cd;
         false ->
             C0 = xav_cd_dead(Cd),
@@ -2240,7 +2243,7 @@ xav_amir_clob_dead_step(Ins, PrevIns, Rsp, Framed, Rslots, Fpm, Cd, Ubnds, Um, R
             end,
             case ((C1 =:= C0) andalso (Mv1 =:= Mv0) andalso (Sp1 =:= (Cd band 1048576))) of
                 true -> Cd;
-                false -> xav_cd_pack(C1, Mv1, Sp1)
+                false -> xav_cd_pack(C1, Mv1, (Sp1 bor (Cd band 144115188073758720)))
             end
     end.
 

@@ -802,6 +802,16 @@ fn xav_run_rslots_ubnd_unit_tests(rt_a: Vec<Val>) -> Val {
     let f39 = xav_rs_put(0, -328, sym("fx"));
     let c0 = xav_rs_put(0, -16, sym("custom"));
     let c39 = xav_rs_put(0, -328, sym("custom"));
+    let d0 = xav_rs_put(0, -16, sym("adr"));
+    let d19 = xav_rs_put(0, -168, sym("adr"));
+    let d39 = xav_rs_put(0, -328, sym("adr"));
+    let cl0 = xav_rs_put(0, -16, sym("clob"));
+    let cl19 = xav_rs_put(0, -168, sym("clob"));
+    let n0 = xav_rs_put(0, -16, sym("nfx-nil"));
+    let n19 = xav_rs_put(0, -168, sym("nfx-nil"));
+    let n39 = xav_rs_put(0, -328, sym("nfx-nil"));
+    let t0 = xav_rs_put(0, -16, true);
+    let t19 = xav_rs_put(0, -168, true);
     let st_pre = xav_amir_mk_st(
         -16,
         0,
@@ -843,6 +853,24 @@ fn xav_run_rslots_ubnd_unit_tests(rt_a: Vec<Val>) -> Val {
         al_eq(xav_rs_get(xav_rslots_merge(a39, f39), -328), true) &&
         al_eq(xav_rs_get(xav_rslots_merge(a39, a39), -328), sym("alloc")))) {
         (None, "rslots unit failed: slot 18/19/39 'alloc merge mismatch")
+    } else if (!(numberp(d0) &&
+        numberp(n0) &&
+        numberp(cl0) &&
+        al_eq(xav_rs_get(d0, -16), sym("adr")) &&
+        al_eq(xav_rs_get(n0, -16), sym("nfx-nil")) &&
+        al_eq(xav_rs_get(xav_rslots_merge(d0, t0), -16), sym("adr")) &&
+        al_eq(xav_rs_get(xav_rslots_merge(d19, t19), -168), sym("adr")) &&
+        al_eq(xav_rs_get(xav_rslots_merge(d0, cl0), -16), sym("clob")) &&
+        al_eq(xav_rs_get(xav_rslots_merge(cl19, d19), -168), sym("clob")) &&
+        al_eq(xav_rs_get(xav_rslots_merge(a19, d19), -168), sym("adr")) &&
+        al_eq(xav_rs_get(xav_rslots_merge(d39, f39), -328), sym("adr")) &&
+        al_eq(xav_rs_get(xav_rslots_merge(n0, 0), -16), sym("nfx-nil")) &&
+        al_eq(xav_rs_get(xav_rslots_merge(n19, f19), -168), sym("nfx-nil")) &&
+        al_eq(xav_rs_get(xav_rslots_merge(n39, f39), -328), sym("nfx-nil")) &&
+        al_truthy(&(xav_amir_rslots_has_gc_p(d0, true, true, 1))) &&
+        al_truthy(&(xav_amir_rslots_has_gc_p(cl0, true, true, 1))) &&
+        (!(al_truthy(&(xav_amir_rslots_has_gc_p(n0, true, true, 1))))))) {
+        (None, "rslots unit failed: packed 'clob/'adr/'nfx-nil lattice or GC-slot check mismatch")
     } else if (!(al_eq(xav_rs_get(c0, -16), sym("custom")) &&
         al_truthy(&(xav_amir_rslots_has_gc_p(c0, true, true, 1))) &&
         (xav_rs_get(xav_rslots_merge(f39, c39), -328)).is_none() &&

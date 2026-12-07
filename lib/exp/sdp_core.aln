@@ -104,7 +104,7 @@
 
   ;; Restores a static type only after runtime predicates confirm the representation.
   (def- (unsafe-cast a b) ((x a)) -> b
-    (at (vec 0 x) 1))
+    (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Validates capacity bounds for SdpLimits fields against Alien's hard runtime ceilings.
   (def- limits-ok? ((mn i64) (mm i64) (ml i64) (mi i64)) -> bool

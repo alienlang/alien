@@ -236,11 +236,9 @@ func xaGtypApplyMapFold(hn any, args_orig any, arg_vals any, env any, state any,
 	}
 }
 
-// Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
-// `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
-// `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
-// effectful callback extracted from a container still demands its capability instead of escaping unchecked;
-// its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
+// Type inference and checking for higher-order builtins (`funcall`, `apply`, strict `spawn`, `pmap-vec`,
+// `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and strict `spawn` route through
+// `xa-gtyp-eval-apply-like`.
 func xaGtypEvalHoBiCore(hn any, argc any, args_orig any, arg_vals any, env any, state any, dyn any) any {
 	if (alEqual(hn, "map-fold") && alEqual(argc, 3)) {
 		return xaGtypApplyMapFold(hn, args_orig, arg_vals, env, state, dyn)
@@ -263,23 +261,10 @@ func xaGtypEvalHoBiCore(hn any, argc any, args_orig any, arg_vals any, env any, 
 			"vec",
 			[]any{alHead(xaGtypApplyVecElem(args_orig, arg_vals, env, state, alHead(dyn)))},
 		}, dyn)
-	} else if (alEqual(hn, "apply") &&
-		pairp(arg_vals) &&
-		alTruthy(func() any {
-			ft0 := xaGtypDeref(alHead(arg_vals), alHead(dyn))
-			return (pairp(ft0) && alEqual(alHead(ft0), "fn"))
-		}())) {
-		ft := xaGtypDeref(alHead(arg_vals), alHead(dyn))
-		_sl0 := func() any { if pairp(args_orig) { return xaGtypChkStrictLamArgs([]any{alHead(args_orig)}, nil, state, dyn) }; return true }()
-		dyn1 := xaGtypChkApplyClaims(
-			alTail(arg_vals),
-			func() any { if pairp(args_orig) { return alTail(args_orig) }; return nil }(),
-			nth(1, ft),
-			env,
-			state,
-			dyn,
-		)
-		return xaGtypCallFnType("apply", ft, nth(1, ft), nil, env, state, dyn1)
+	} else if (alEqual(hn, "apply") && pairp(arg_vals)) {
+		return xaGtypEvalApplyLike("apply", args_orig, arg_vals, env, state, dyn)
+	} else if (alEqual(hn, "spawn") && alEqual(argc, 2) && alTruthy(alVecRef(state, 10)) && pairp(arg_vals)) {
+		return xaGtypEvalApplyLike("spawn", args_orig, arg_vals, env, state, dyn)
 	} else if ((alEqual(hn, "pmap-vec") || alEqual(hn, "pmap")) && alEqual(argc, 2)) {
 		ctor := func() any { if alEqual(hn, "pmap-vec") { return "vec" }; return "list" }()
 		gid := alTail(dyn)
@@ -289,6 +274,7 @@ func xaGtypEvalHoBiCore(hn any, argc any, args_orig any, arg_vals any, env any, 
 		cexp := []any{"g", ctor, []any{ua}}
 		dyn1 := xaGtypHoHetChk(hn, nth(1, arg_vals), state, alCons(alHead(dyn), (gid + 2)))
 		dyn2 := xaGtypChkArgPairs(hn, arg_vals, []any{fexp, cexp}, state, dyn1)
+		_pe := xaGtypStrictPidChkErasure(hn, arg_vals, []any{fexp, cexp}, state, dyn2)
 		_sl := xaGtypChkStrictLamArgs(args_orig, []any{fexp, cexp}, state, dyn2)
 		dyn3 := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, []any{fexp, cexp}, env, state, dyn2)
 		_wp := xaGtypChkWorkerPure(hn, alHead(arg_vals), state, dyn3)
@@ -345,6 +331,7 @@ func xaGtypEvalHoBiCore(hn any, argc any, args_orig any, arg_vals any, env any, 
 		}()
 		exps := []any{fexp, cexp, uacc, xexp}
 		dyn2 := xaGtypChkArgPairs(hn, arg_vals, exps, state, dyn1)
+		_pe := xaGtypStrictPidChkErasure(hn, arg_vals, exps, state, dyn2)
 		_sl := xaGtypChkStrictLamArgs(args_orig, exps, state, dyn2)
 		dyn3 := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, exps, env, state, dyn2)
 		_wp := xaGtypChkWorkersPure(hn, []any{nth(0, arg_vals), nth(1, arg_vals)}, state, dyn3)
@@ -1064,7 +1051,8 @@ func xaGtypGenUnionEval(ms any, spec any, state any, dyn any, acc any) any {
 		dyn1 := alCons(alHead(dyn), alTail(fr))
 		iptypes0 := xaGtypRawList(rawps, tmap1, st0, nil)
 		iptypes := func() any { if (fneff == nil) { return iptypes0 }; return xaGtypInstEffPtypes(iptypes0, fneff, nil) }()
-		dyn2a := alTail(xaGtypArgPairsFit(av, iptypes, dyn1, 0))
+		dyn2a := xaGtypStrictPidFix(hn, av, iptypes, state, alTail(xaGtypArgPairsFit(av, iptypes, dyn1, 0)))
+		_pe := xaGtypStrictPidChkErasure(hn, av, iptypes, state, dyn2a)
 		dyn2 := xaGtypEffTpNoteRef(hn, xaGtypTmapNames(tmap1), tmap1, state, dyn2a)
 		emap := func() any {
 			if (fneff == nil) {
@@ -1334,6 +1322,7 @@ func xaGtypApcvMono(hn any, args_orig any, arg_vals any, env any, state any, dyn
 				hasc := alAt(mono, 4)
 				la := func() any { if alTruthy(hasc) { return xaGtypLitArgs(args_orig, arg_vals, iptypes, env, state, dyn, nil) }; return alCons(arg_vals, dyn) }()
 				dyn2a := xaGtypChkArgPairs(hn, alHead(la), iptypes, state, alTail(la))
+				_pe := xaGtypStrictPidChkErasure(hn, alHead(la), iptypes, state, dyn2a)
 				_sl := func() any { if alTruthy(alVecRef(state, 10)) { return xaGtypChkStrictLamArgs(args_orig, iptypes, state, dyn2a) }; return true }()
 				if alTruthy(hasc) {
 					return xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, iptypes, env, state, dyn2a)
@@ -1387,7 +1376,9 @@ func xaGtypApcvPlain(hn any, args_orig any, arg_vals any, env any, state any, dy
 			return dyn
 		} else if (alTruthy(hasf) && (argc == par) && ((fnent == nil) || (alAt(fnent, 4) == nil))) {
 			la := func() any { if ((fnent == nil) || alTruthy(alAt(fnent, 3))) { return xaGtypLitArgs(args_orig, arg_vals, ptypes, env, state, dyn, nil) }; return alCons(arg_vals, dyn) }()
-			return xaGtypChkArgPairs(hn, alHead(la), ptypes, state, alTail(la))
+			dn := xaGtypChkArgPairs(hn, alHead(la), ptypes, state, alTail(la))
+			_pe := xaGtypStrictPidChkErasure(hn, alHead(la), ptypes, state, dn)
+			return dn
 		} else if ((hasf == nil) || (argc == par)) {
 			return xaGtypChkAnyArgs(hn, arg_vals, state, dyn)
 		} else {
@@ -1486,6 +1477,7 @@ func xaGtypApcvGen(hn any, args_orig any, arg_vals any, env any, state any, dyn 
 // local
 func xaGtypApcvGenCheck(hn any, args_orig any, arg_vals any, env any, state any, dyn any, argc any, rawps any, rawret any, fhit any, fneff any, tmap1 any, iptypes0 any, iptypes any, la any, grhit any, curfn any, ft2 any, st0 any, isinf any, grtbl any) any {
 	dyn2a := xaGtypChkArgPairs(hn, alHead(la), iptypes, state, alTail(la))
+	_pe := xaGtypStrictPidChkErasure(hn, alHead(la), iptypes, state, dyn2a)
 	_sl := xaGtypChkStrictLamArgs(args_orig, iptypes, state, dyn2a)
 	dyn2b := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, iptypes, env, state, dyn2a)
 	dyn2 := xaGtypEffTpNoteRef(hn, xaGtypTmapNames(tmap1), tmap1, state, dyn2b)
@@ -2061,7 +2053,9 @@ func xaGtypMfldSpec(args any) any {
 // Types an ADT `match` field binder exactly as the generated accessor call `(acc v)` would be typed, so the binder
 // carries the variant's declared (instantiated, effect-parameterized) field type with zero runtime cost. A matched
 // value whose static type is not the variant's ADT (`struct:T` / `("g" T ...)`) is passed as `any`, the accessor's
-// own erased typing (an unknown effect charges `!dyn`); a locally shadowed accessor name leaves the binder `any`.
+// own erased typing (an unknown effect charges `!dyn`); under `--strict-types`, rigid type parameters evaluate `rhs`
+// directly (preserving opaque `<a#e>`) and non-ADT or shadowed-accessor scrutinees carrying typed `(pid M)` or rigid
+// parameters bind a fresh opaque rigid type instead of `any`.
 func xaGtypEvalMfld(rhs any, spec any, env any, kstk any, state any, dyn any) any {
 	vs := func() any { if (pairp(rhs) && pairp(alTail(rhs)) && symbolp(nth(1, rhs)) && (!(nth(1, rhs) == nil))) { return nth(1, rhs) }; return nil }()
 	acc := alStr(alHead(spec))
@@ -2071,7 +2065,23 @@ func xaGtypEvalMfld(rhs any, spec any, env any, kstk any, state any, dyn any) an
 	adtP := ((stringp(vt) && alEqual(vt, alCat("struct:", tname))) ||
 		(pairp(vt) && alEqual(alHead(vt), "g") && alEqual(nth(1, vt), tname)))
 	shad := (!(xaAvlGet(acc, alHead(env)) == nil))
-	if (alTruthy(shad) || (vs == nil)) {
+	strictP := alVecRef(state, 10)
+	if (alTruthy(strictP) && pairp(vt) && alEqual(alHead(vt), "tp")) {
+		return xaGtypEval(rhs, env, kstk, state, dyn)
+	} else if (alTruthy(strictP) &&
+		(!(vt == nil)) &&
+		((!alTruthy(adtP)) || alTruthy(shad)) &&
+		(alTruthy(xaGtypTypeHasTypedPidP(vt, alHead(dyn))) ||
+			alTruthy(xaGtypTypeHasTpP(vt, alHead(dyn))))) {
+		gid := alTail(dyn)
+		return xaGtypCont(
+			[]any{"tp", alCons(nil, alCat("#mf:", alStr(gid)))},
+			env,
+			kstk,
+			state,
+			alCons(alHead(dyn), (gid + 1)),
+		)
+	} else if (alTruthy(shad) || (vs == nil)) {
 		return xaGtypCont(nil, env, kstk, state, dyn)
 	} else {
 		return xaGtypApplyCall(

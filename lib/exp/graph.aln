@@ -83,7 +83,7 @@
   ;; Checks one edge tuple/list row directly without allocating an Edge struct; returns:
   ;; (values err u v neg-or-wide) where err is 0 ok, 1 malformed, 2 vertex OOB, 3 weight/cap OOB.
   (def- (check-row a) ((row a) (nl i64) (nr i64) (kind sym)) -> (values i64 i64 i64 bool)
-    (let ((row (vec-ref (vec "edge" row) 1)) (k (if (eq kind 'matching) 2 3)))
+    (let ((row (let ((k__ 1)) (vec-ref (vec "edge" row) k__))) (k (if (eq kind 'matching) 2 3)))
       (cond
         ((and (vecp row) (fx= (len row) k))
          (check-vals (at row 0) (at row 1) (if (fx= k 2) 0 (at row 2)) nl nr kind))
@@ -133,7 +133,7 @@
   ;; Pass 1 over a list: validates every row and accumulates degrees in off[0..nl), zero heap allocation.
   ;; Meta slots off[nl+1..nl+3] return (err-code, count, flag).
   (def- (scan-list a) ((input a) (nl i64) (nr i64) (kind sym) (both bool) (off !i64-vec) (k i64) (flag bool)) -> !i64-vec
-    (let ((xs (vec-ref (vec "edges" input) 1)))
+    (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
       (cond
         ((null xs) (put (put (put off (fx+ nl 1) 0) (fx+ nl 2) k) (fx+ nl 3) (if flag 1 0)))
         ((not (pairp xs)) (put off (fx+ nl 1) 4))
@@ -159,7 +159,7 @@
 
   ;; Dispatches Pass 1 validation and degree counting on a list or vector container.
   (def- (scan-input a) ((input a) (nl i64) (nr i64) (kind sym) (both bool)) -> !i64-vec
-    (let ((xs (vec-ref (vec "edges" input) 1))
+    (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__)))
           ((off !i64-vec) (i64-vec-make (fx+ nl 4) 0)))
       (if (vecp xs)
         (if (fx> (len xs) 1000000) (put off (fx+ nl 1) 5)
@@ -183,7 +183,7 @@
 
   ;; Reads a validated row's (u, v, w) without allocating.
   (def- (read-row-fix a) ((raw a) (matching bool)) -> (values i64 i64 i64)
-    (let ((row (vec-ref (vec "edge" raw) 1)))
+    (let ((row (let ((k__ 1)) (vec-ref (vec "edge" raw) k__))))
       (if (vecp row)
         (values (int (at row 0)) (int (at row 1)) (if matching 0 (int (at row 2))))
         (let ((tail (cdr row)))
@@ -192,7 +192,7 @@
   ;; Forward scatter from a validated list directly into CSR arrays, preserving exact input order per row.
   (def- (scatter-list a) ((input a) (n i64) (both bool) (neg bool) (matching bool)
                           (off !i64-vec) (to !i64-vec) (weights !i64-vec)) -> Graph
-    (let ((xs (vec-ref (vec "edges" input) 1)))
+    (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
       (if (null xs)
         (let (((off !i64-vec) (shift-starts off n)))
           (make-graph n (trim-offsets off (i64-vec-make (fx+ n 1) 0) 0 (fx+ n 1)) to weights both neg))
@@ -224,7 +224,7 @@
 
   ;; Builds CSR directly in two zero-box passes after validating input edges.
   (def- (build-csr-direct a) ((input a) (nl i64) (nr i64) (kind sym) (both bool)) -> (res/Result Graph str)
-    (let* ((xs (vec-ref (vec "edges" input) 1))
+    (let* ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__)))
            ((off !i64-vec) (scan-input xs nl nr kind both))
            (err (i64-vec-ref off (fx+ nl 1))))
       (if (fx> err 0) (res/Err (input-err err kind))
@@ -803,7 +803,7 @@
 
   ;; Reads a validated edge's (u, v, cap) for 32-bit Dinic.
   (def- (read-row-cap32 a) ((raw a)) -> (values i64 i64 i64)
-    (let ((row (vec-ref (vec "edge" raw) 1)))
+    (let ((row (let ((k__ 1)) (vec-ref (vec "edge" raw) k__))))
       (if (vecp row)
         (values (int (at row 0)) (int (at row 1)) (int (at row 2)))
         (let ((tail (cdr row))) (values (int (car row)) (int (car tail)) (int (car (cdr tail))))))))
@@ -811,7 +811,7 @@
   ;; Scatters forward/reverse arcs into contiguous CSR order from a validated list into st[base..].
   (def- (scatter-flow32-list a) ((input a) (e i64) (cur !i32-vec) (st !i32-vec) (rev !i32-vec) (re !i32-vec)
                                  (n i64) (base i64) (off i32-vec) (src i64) (sink i64)) -> (res/Result Flow str)
-    (let ((xs (vec-ref (vec "edges" input) 1)))
+    (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
       (if (null xs)
         (flow32-phase (make-res32 n base off rev re) st src sink 0 0)
         (bind ((u i64) (v i64) (w i64)) (read-row-cap32 (car xs))
@@ -1041,7 +1041,7 @@
 
   ;; Reads one validated 64-bit capacity edge row as (u, v, lo32, hi32).
   (def- (read-row-cap64 a) ((raw a)) -> (values i64 i64 i64 i64)
-    (let* ((row (vec-ref (vec "edge" raw) 1))
+    (let* ((row (let ((k__ 1)) (vec-ref (vec "edge" raw) k__)))
            (u (if (vecp row) (int (at row 0)) (int (car row))))
            (v (if (vecp row) (int (at row 1)) (int (car (cdr row)))))
            (w (if (vecp row) (int (at row 2)) (int (car (cdr (cdr row))))))
@@ -1051,7 +1051,7 @@
   ;; Forward scatter for 64-bit capacity Dinic from a validated list.
   (def- (residual-fill-list a) ((input a) (n i64) (src i64) (sink i64) (a i64) (off !i64-vec)
                                 (arcs !i64-vec) (to !i64-vec) (m !i64-vec)) -> (res/Result Flow str)
-    (let ((xs (vec-ref (vec "edges" input) 1)))
+    (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
       (if (null xs)
         (let (((off !i64-vec) (shift-starts off n)))
           (flow-phase (make-residual n (trim-offsets off (i64-vec-make (fx+ n 1) 0) 0 (fx+ n 1)) arcs to) m src sink 0 0))
@@ -1082,7 +1082,7 @@
       ((not (valid-vertex source (int n))) (res/Err "graph: source vertex out of range"))
       ((not (valid-vertex sink (int n))) (res/Err "graph: sink vertex out of range"))
       ((fx= (int source) (int sink)) (res/Err "graph: source and sink must differ"))
-      (t (let* ((n (int n)) (src (int source)) (snk (int sink)) (xs (vec-ref (vec "edges" edges) 1))
+      (t (let* ((n (int n)) (src (int source)) (snk (int sink)) (xs (let ((k__ 1)) (vec-ref (vec "edges" edges) k__)))
                 ((off !i64-vec) (scan-input xs n n 'capacity t))
                 (err (i64-vec-ref off (fx+ n 1))))
            (if (fx> err 0) (res/Err (input-err err 'capacity))
