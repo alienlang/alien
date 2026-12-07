@@ -175,11 +175,24 @@
                   (+ (check (equal (op-h "\\ude00") "<invalid>") "SSE h rejects a lone low surrogate")
                     (check (equal (op-h "\\u12g4") "<invalid>") "SSE h rejects malformed \\u hex")))))))))))
 
+;; Repeats s n times.
+(def- rep-str ((s str) (n i64) (acc (list str))) -> str
+  (if (= n 0) (bytes-concat acc) (rep-str s (- n 1) (cons s acc))))
+
+;; R104: exp.mvc.stream emits mvc-op frames for SafeHtml fragments up to 256 KiB (about 1.5 MiB once JSON-escaped),
+;; so frames above the old 64 KiB cap must parse while a 2 MiB frame is still refused.
+(def- test-sse-large-frames () -> i64 !io
+  (let ((big (rep-str "abcdefghij" 10000 nil)) (ctl (rep-str "\\u0001" 200000 nil)))
+    (+ (check (equal (op-h big) big) "SSE accepts a 100 KB producer fragment")
+      (+ (check (= (len (op-h ctl)) 200000) "SSE accepts a 1.2 MB escaped producer fragment")
+        (check (match (mvc/parse-mvc-sse-frame (op-frame (rep-str "a" 2097152 nil))) ((mvc/SyncInvalid _) t) (_ nil))
+               "SSE refuses a 2 MiB frame")))))
+
 ;; Entry point invoked by run_touch_tests.aln --call main.
 (def main () -> i64 !io
   (let ((fails (+ (test-shared-schema-and-changeset)
                  (+ (test-before-actions)
-                   (+ (test-routes) (+ (test-view-macro) (test-sse-json-escapes)))))))
+                   (+ (test-routes) (+ (test-view-macro) (+ (test-sse-json-escapes) (test-sse-large-frames))))))))
     (if (= fails 0)
       (progn (print "[PASS] test_touch_mvc: unified exp.mvc.{core,changeset,schema} + routes + view DSL verified") 0)
       (error (cat "[FAIL] test_touch_mvc: " (cat (str fails) " failure(s)"))))))
