@@ -3,10 +3,11 @@
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [section] (default: all; see --help)
 ;;;   m0..m12  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
 ;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8/M9 suites -> JSON cert)
-;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu, + GPU plan perf physical gate)
-;;;   m13     Static-plan, scale smoke, PyTorch/FX import, FFI, GPU plan perf, Lean 4 proofs, T12 types, and A100 parity
-;;;   m14     GAP-1..6 suites (quant MMA, BSHD/cuBLASLt, decode GEMV, CPU BF16 packs, A100 train, multi-GPU/DLPack)
-;;;           and GGUF Q8_0 / Q4_0 block-quantized decode (kernels, tiers, GGUF loading, ISA-subset builds)
+;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu, + GPU plan perf & M14/M11 CUDA parity gates)
+;;;   multigpu Multi-GPU physical CUDA certification (m14_gap6_multigpu_dlpack_test --require-gpu, m11_llama3_70b_tp4_test)
+;;;   m13     Static-plan, scale smoke, PyTorch/FX import, FFI, GPU plan perf, hybrid TBE, Metal/Vulkan/NEON, Lean 4 proofs, T12 types, and A100 parity
+;;;   m14     GAP-1..6 suites (quant MMA, BSHD/cuBLASLt, decode GEMV, CPU BF16 packs, A100 train, multi-GPU/DLPack),
+;;;           ViT-B/16 & OSS framework parity, W34 safety/safetensors, W5 vec4 TBE, and GGUF Q8_0 / Q4_0 decode
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -1459,7 +1460,7 @@
                      (map "status" ph-layer-status
                           "hygiene_status" ph-status
                           "suite" "m10_ptx_hygiene_test"
-                          "scope" "Zero !dyn/em-dash across lib/exp/ml, Wave-T9A --strict-types --caps none on 13 pure ML modules, and ptxas sm_80/sm_90 0-spill on all built-in RT_CUDA_*_PTX"))
+                          "scope" "Zero !dyn/em-dash across lib/exp/ml, Wave-T9A --strict-types --caps none on 13 pure ML modules, and ptxas sm_80/sm_89/sm_90 0-spill/0-stack on all built-in and generated PTX modules"))
                 "suites" (vec fp-rec dv-rec rt-rec fi-rec qp-rec ss-rec se-rec rl-rec fg-rec ph-rec)
                 "summary"
                 (map "passed" p-cnt
@@ -1621,9 +1622,9 @@
                                     "M13_GPU_PLAN_PERF_PASSED (exit " (str (at res 0)) ")\n" (s/rstrip-nl out)))))
                 (tally-fail tally)))))))))
 
-;; Compile an xa-cli-main test at -O1 and run it, forwarding --rt when a shared daemon path is provided.
-(def- run-rt-cli-test ((repo-dir str) (alien str) (tmp-dir str) (label str) (file str) (rt-bin (? str))
-                       (marker str) (tally (list i64))) -> (list i64) (!io !exec)
+;; Compile an xa-cli-main test at -O1 and run it with env-pairs, forwarding --rt when rt-bin is non-empty.
+(def- run-rt-cli-test-env ((repo-dir str) (alien str) (tmp-dir str) (label str) (file str) (rt-bin (? str))
+                           (env-pairs (list any)) (marker str) (tally (list i64))) -> (list i64) (!io !exec)
   (let* ((bin-path (sh/path-join tmp-dir (cat label "_bin")))
          (comp (sh/exec-in-dir repo-dir nil
                  (list alien "-O1" "--lib-dir" "lib" "--file" file "--out-elf" bin-path) ""))
@@ -1636,10 +1637,29 @@
       (let ((argv (if (and (stringp rt-bin) (fx> (len rt-bin) 0))
                     (list bin-path "--rt" rt-bin)
                     (list bin-path))))
-        (run-marker-check repo-dir (cat label " -O1") argv nil marker tally)))))
+        (run-marker-check repo-dir (cat label " -O1") argv env-pairs marker tally)))))
 
-;; Runs the M13 suite: static-plan, scale smoke, PyTorch/FX import, in-process FFI drivers, GPU plan perf,
-;; A100 parity, Lean 4 ML proof checks, and T12 gradual-typing regressions.
+;; Compile an xa-cli-main test at -O1 and run it, forwarding --rt when a shared daemon path is provided.
+(def- run-rt-cli-test ((repo-dir str) (alien str) (tmp-dir str) (label str) (file str) (rt-bin (? str))
+                       (marker str) (tally (list i64))) -> (list i64) (!io !exec)
+  (run-rt-cli-test-env repo-dir alien tmp-dir label file rt-bin nil marker tally))
+
+;; Compile a main-entry test at -O1 and run it with explicit CLI args and env-pairs.
+(def- run-main-cli-test-env ((repo-dir str) (alien str) (tmp-dir str) (label str) (file str) (cli-args (list str))
+                             (env-pairs (list any)) (marker str) (tally (list i64))) -> (list i64) (!io !exec)
+  (let* ((bin-path (sh/path-join tmp-dir (cat label "_bin")))
+         (comp (sh/exec-in-dir repo-dir nil
+                 (list alien "-O1" "--lib-dir" "lib" "--file" file "--out-elf" bin-path) ""))
+         (crc (at comp 0)))
+    (if (not (fx= crc 0))
+      (let ((cout (cat (at comp 1) (at comp 2))))
+        (print (cat "[FAIL] " label " -O1 build: exited non-zero (" (str crc) ")"))
+        (if (fx> (len cout) 0) (print (s/rstrip-nl cout)) nil)
+        (tally-fail tally))
+      (let ((argv (if (null cli-args)
+                    (list bin-path "--call" "main")
+                    (append (list bin-path "--call" "main" "--") cli-args))))
+        (run-marker-check repo-dir (cat label " -O1") argv env-pairs marker tally)))))
 
 ;; Runs m13_serve_gpu_test (CPU, mock CUDA and live HTTP gates) in every mode of modes with $M13_SG_ARGS = args; the
 ;; physical GPU gate is left to the cuda section (--no-gpu), so the m13 / all sections never touch a shared device.
@@ -1673,6 +1693,28 @@
         (run-fp8-recsys repo-dir alien "M13_FP8_RECSYS_PASSED" (ml-modes) nil fresh))
       fresh)))
 
+;; Runs additional M13 CPU/cross-backend suites: hybrid TBE, Metal/MSL/NEON/Vulkan, and BugSwarm R45/R75 regressions.
+(def- run-m13-extra ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec)
+  (let* ((rt-env (env-nonempty-nil "ALIEN_ML_RT_BIN"))
+         (env-rt (if (stringp rt-env) (list (cons "ALIEN_ML_RT_BIN" rt-env)) nil)))
+    (->> tally
+      (run-modes-entry-env repo-dir alien "m13_hybrid_tbe_test" "tests/ml/m13_hybrid_tbe_test.aln"
+        nil "xa-cli-main" "M13_HYBRID_TBE_ALL_PASSED" (list 'o1) env-rt)
+      (run-modes-entry repo-dir alien "m13_aarch64_neon_metal_test" "tests/ml/m13_aarch64_neon_metal_test.aln"
+        nil "xa-cli-main" "M13_AARCH64_NEON_METAL_PASSED" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_metal_ml_rt_test" "tests/ml/m13_metal_ml_rt_test.aln"
+        nil "xa-cli-main" "M13_METAL_ML_RT_PASSED" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_metal_msl_emu_test" "tests/ml/m13_metal_msl_emu_test.aln"
+        nil "xa-cli-main" "M13_METAL_MSL_EMU_PASSED" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_vulkan_ml_test" "tests/ml/m13_vulkan_ml_test.aln"
+        nil "xa-cli-main" "M13_VULKAN_ML_PASSED" (list 'o1))
+      (run-modes repo-dir alien "m13_bug_swarm_opus2_r45_test" "tests/ml/m13_bug_swarm_opus2_r45_test.aln"
+        nil "M13_BUG_SWARM_OPUS2_R45_ALL_PASSED" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_bug_swarm_opus_rev2_r75_test" "tests/ml/m13_bug_swarm_opus_rev2_r75_test.aln"
+        nil "xa-cli-main" "M13_BUG_SWARM_OPUS_REV2_R75_PASSED" (list 'o1)))))
+
+;; Runs the M13 suite: static-plan, scale smoke, PyTorch/FX import, in-process FFI drivers, GPU plan perf,
+;; A100 parity, Lean 4 ML proof checks, T12 gradual-typing regressions, and cross-backend / hybrid TBE suites.
 (def- run-m13 ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
   -> (list i64) (!io !fs !fs-ro !exec !try)
   (let ((venv (verify-env-pairs)))
@@ -1696,7 +1738,6 @@
       (run-marker-check repo-dir "m13_bug_swarm_opus_rev2_r67_test (in-process lifecycle, runtime_ffi --link-exe driver)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_bug_swarm_opus_rev2_r67_test.aln") nil
         "[PASS] m13_bug_swarm_opus_rev2_r67_test")
-      (run-gpu-plan-perf repo-dir alien (list (cons "ALIEN_ML_SKIP_GPU" "1")) (ml-modes))
       (run-gpu-plan-perf repo-dir alien
         (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0"))
         (ml-modes))
@@ -1754,10 +1795,37 @@
         nil "main" "T12_ML_TYPES_ALL_PASSED" (list 'o1) venv)
       (run-marker-check repo-dir "m13_metal_rt_r53_regress_test (metal_rt load validation and failure cleanup)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_metal_rt_r53_regress_test.aln") nil
-        "M13_METAL_RT_R53_REGRESS_PASSED"))))
+        "M13_METAL_RT_R53_REGRESS_PASSED")
+      (run-m13-extra repo-dir alien))))
+
+;; Runs the M14 parity, safety, and vec4 TBE suites sharing rt-bin (GPU-only subchecks skip cleanly on CPU hosts).
+(def- run-m14-parity ((repo-dir str) (alien str) (tmp-dir str) (rt-bin (? str)) (miss-cc any) (tally (list i64)))
+  -> (list i64) (!io !exec)
+  (let* ((has-rt (and (stringp rt-bin) (fx> (len rt-bin) 0)))
+         (env-rt (if has-rt (list (cons "ALIEN_ML_RT" rt-bin)) nil))
+         (env-rt-bin (if has-rt (list (cons "ALIEN_ML_RT_BIN" rt-bin)) nil))
+         (t1 (run-rt-cli-test repo-dir alien tmp-dir "m14_vit_parity_test"
+               "tests/ml/m14_vit_parity_test.aln" rt-bin "M14_VIT_PARITY_OK" tally))
+         (t2 (run-main-cli-test-env repo-dir alien tmp-dir "m14_oss_frameworks_parity_test"
+               "tests/ml/m14_oss_frameworks_parity_test.aln"
+               (if (and (stringp rt-bin) (fx> (len rt-bin) 0)) (list "--rt" rt-bin) nil)
+               nil "M14_OSS_FRAMEWORKS_PARITY_OK" t1))
+         (t3 (if (not (null miss-cc))
+               (skip-modes "m14_oss_cpu_frameworks_parity_test" miss-cc (list 'o1) t2)
+               (run-modes-entry-env repo-dir alien "m14_oss_cpu_frameworks_parity_test"
+                 "tests/ml/m14_oss_cpu_frameworks_parity_test.aln" nil "main"
+                 "M14_OSS_CPU_FRAMEWORKS_PARITY_OK" (list 'o1) env-rt-bin t2)))
+         (t4 (if (not (null miss-cc))
+               (skip-modes "m14_w34_safety_safetensors_test" miss-cc (list 'o1) t3)
+               (run-modes-entry repo-dir alien "m14_w34_safety_safetensors_test"
+                 "tests/ml/m14_w34_safety_safetensors_test.aln" nil "xa-cli-main"
+                 "[PASS] m14_w34_safety_safetensors_test" (list 'o1) t3))))
+    (run-modes-entry-env repo-dir alien "m14_w5_tbe_vec4_test"
+      "tests/ml/m14_w5_tbe_vec4_test.aln" nil "xa-cli-main"
+      "M14_W5_TBE_VEC4_PASSED" (list 'o1) env-rt t4)))
 
 ;; Runs the M14 GAP-1..6 suites at -O1, sharing one alien-ml-rt daemon and skipping GPU-only suites on CPU hosts,
-;; then the GGUF block-quantized decode suites (run-m14-qdecode).
+;; followed by ViT/OSS/W34/W5 parity suites (run-m14-parity) and GGUF block-quantized decode (run-m14-qdecode).
 (def- run-m14 ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
   -> (list i64) (!io !fs !fs-ro !exec !try)
   (let* ((rt-bin (m12-rt-bin repo-dir alien tmp-dir))
@@ -1788,11 +1856,12 @@
                (skip-modes "m14_gap6_multigpu_dlpack_test" miss-cc (list 'o1) t5)
                (run-modes-entry-env repo-dir alien "m14_gap6_multigpu_dlpack_test"
                  "tests/ml/m14_gap6_multigpu_dlpack_test.aln" nil "main"
-                 "M14_GAP6_MULTIGPU_DLPACK_PASSED" (list 'o1) env-rt-bin t5))))
+                 "M14_GAP6_MULTIGPU_DLPACK_PASSED" (list 'o1) env-rt-bin t5)))
+         (t7 (run-marker-check repo-dir "m14_r62_wpack_release_test (CPU_WPACK registry released on session teardown and fork)"
+               (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m14_r62_wpack_release_test.aln") nil
+               "[PASS] m14_r62_wpack_release_test" t6)))
     (run-m14-qdecode repo-dir alien miss-cc
-      (run-marker-check repo-dir "m14_r62_wpack_release_test (CPU_WPACK registry released on session teardown and fork)"
-        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m14_r62_wpack_release_test.aln") nil
-        "[PASS] m14_r62_wpack_release_test" t6))))
+      (run-m14-parity repo-dir alien tmp-dir rt-bin miss-cc t7))))
 
 ;; Runs the GGUF Q8_0 / Q4_0 decode suites: the kernel / GGUF suite and the hostile-input hardening suite
 ;; in every ML mode, then the ISA-subset daemon builds once. All compile alien-ml-rt themselves, so a host
@@ -1810,20 +1879,26 @@
       (run-modes repo-dir alien "m14_qdecode_isa_subset_test" "tests/ml/m14_qdecode_isa_subset_test.aln" nil
         "M14_QDECODE_ISA_SUBSET_PASSED" (list 'o2)))))
 
-;; Dispatches section to run-section plus the M13 and M14 suites when selected directly or via all.
+;; Dispatches section to run-section plus the M13, M14, and M14 parity suites when selected directly or via all.
 (def- run-selected-section ((repo-dir str) (alien str) (tmp-dir str) (section str))
   -> (list i64) (!io !fs !fs-ro !exec !try)
-  (if (equal section "fp8")
-    (run-fp8 repo-dir alien (tally-init))
-    (let* ((t0 (if (or (equal section "m13") (equal section "m14"))
-                 (tally-init)
-                 (run-section repo-dir alien tmp-dir section)))
-           (t1 (if (or (equal section "m13") (equal section "all"))
-                 (run-m13 repo-dir alien tmp-dir t0)
-                 t0)))
-      (if (or (equal section "m14") (equal section "all"))
-        (run-m14 repo-dir alien tmp-dir t1)
-        t1))))
+  (cond
+    ((equal section "fp8") (run-fp8 repo-dir alien (tally-init)))
+    ((equal section "m14_parity")
+     (let* ((rt-bin (m12-rt-bin repo-dir alien tmp-dir))
+            (has-rt (and (stringp rt-bin) (fx> (len rt-bin) 0)))
+            (miss-cc (if has-rt nil (missing-tool (list (list "gcc" "cc" "clang"))))))
+       (run-m14-parity repo-dir alien tmp-dir rt-bin miss-cc (tally-init))))
+    (t
+     (let* ((t0 (if (or (equal section "m13") (equal section "m14"))
+                  (tally-init)
+                  (run-section repo-dir alien tmp-dir section)))
+            (t1 (if (or (equal section "m13") (equal section "all"))
+                  (run-m13 repo-dir alien tmp-dir t0)
+                  t0)))
+       (if (or (equal section "m14") (equal section "all"))
+         (run-m14 repo-dir alien tmp-dir t1)
+         t1)))))
 
 ;; RecSys serving, out-of-core TBE, columnar streaming and bug/perf-hunt regression suites, run like m12-cpu-tests
 ;; (name entry marker needs flags; run-m12-tests): every one builds or reuses alien-ml-rt, so a host without a C compiler
@@ -1842,6 +1917,57 @@
           (list "m12_recsys_perf_c2_test" "main" "M12_RECSYS_PERF_C2_ALL_PASSED" any-cc nil)
           (list "m12_recsys_perf_c3_test" "main" "M12_RECSYS_PERF_C3_ALL_PASSED" (list (list "gcc")) nil))))
 
+;; Runs live physical-GPU M14/M11 parity suites under physical-gpu-env, sharing one alien-ml-rt daemon.
+(def- run-cuda-parity ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
+  -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((rt-bin (m12-rt-bin repo-dir alien tmp-dir))
+         (has-rt (and (stringp rt-bin) (fx> (len rt-bin) 0)))
+         (penv (physical-gpu-env))
+         (env-rt (if has-rt (cons (cons "ALIEN_ML_RT" rt-bin) penv) penv))
+         (env-req (cons (cons "ALIEN_ML_REQUIRE_GPU" "1") env-rt))
+         (env-w5 (cons (cons "W5_TBE_REQUIRE_CUDA" "1") env-rt)))
+    (->> tally
+      (run-rt-cli-test-env repo-dir alien tmp-dir "m14_vit_parity_cuda"
+        "tests/ml/m14_vit_parity_test.aln" rt-bin penv "M14_VIT_PARITY_OK")
+      (run-main-cli-test-env repo-dir alien tmp-dir "m14_oss_frameworks_parity_cuda"
+        "tests/ml/m14_oss_frameworks_parity_test.aln"
+        (if (and (stringp rt-bin) (fx> (len rt-bin) 0)) (list "--rt" rt-bin) nil)
+        penv "M14_OSS_FRAMEWORKS_PARITY_OK")
+      (run-modes-entry-env repo-dir alien "m14_gap5_a100_train_parity_cuda"
+        "tests/ml/m14_gap5_a100_train_parity_test.aln" nil "xa-cli-main"
+        "M14_GAP5_A100_TRAIN_PARITY_PASSED" (list 'o1) env-req)
+      (run-modes-entry-env repo-dir alien "m14_w5_tbe_vec4_cuda"
+        "tests/ml/m14_w5_tbe_vec4_test.aln" nil "xa-cli-main"
+        "M14_W5_TBE_VEC4_PASSED" (list 'o1) env-w5)
+      (run-main-cli-test-env repo-dir alien tmp-dir "m11_serve_runtime_cuda"
+        "tests/ml/m11_serve_runtime_test.aln" (list "--require-gpu") env-rt "M11_SERVE_RUNTIME_PASSED"))))
+
+;; Runs the multi-GPU physical CUDA suites: GAP-6 2/4-GPU P2P/NCCL/FSDP/DLPack and Llama-3 70B TP=4 parity.
+(def- run-multigpu ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
+  -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((rt-bin (m12-rt-bin repo-dir alien tmp-dir))
+         (has-rt (and (stringp rt-bin) (fx> (len rt-bin) 0)))
+         (penv (physical-gpu-env))
+         (env-rt-bin (if has-rt (cons (cons "ALIEN_ML_RT_BIN" rt-bin) penv) penv)))
+    (->> tally
+      (run-main-cli-test-env repo-dir alien tmp-dir "m14_gap6_multigpu_dlpack_multigpu"
+        "tests/ml/m14_gap6_multigpu_dlpack_test.aln" (list "--require-gpu") env-rt-bin
+        "M14_GAP6_MULTIGPU_DLPACK_PASSED")
+      (run-main-cli-test-env repo-dir alien tmp-dir "m11_llama3_70b_tp4_multigpu"
+        "tests/ml/m11_llama3_70b_tp4_test.aln"
+        (if (and (stringp rt-bin) (fx> (len rt-bin) 0)) (list "--runtime" rt-bin) nil)
+        penv "M11_LLAMA3_70B_TP4_PASS"))))
+
+;; Runs additional M11 CPU-safe suites: fast CPU HSTU plus serving/Llama-3 8B suites (skipping GPU sections on CPU).
+(def- run-m11-extra ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
+  (->> tally
+    (run-modes repo-dir alien "m11_hstu_fast_test" "tests/ml/m11_hstu_fast_test.aln"
+      nil "M11_HSTU_FAST_ALL_PASSED" (list 'o1))
+    (run-modes repo-dir alien "m11_serve_runtime_test" "tests/ml/m11_serve_runtime_test.aln"
+      nil "M11_SERVE_RUNTIME_PASSED" (list 'o1))
+    (run-modes repo-dir alien "m11_llama3_8b_serve_test" "tests/ml/m11_llama3_8b_serve_test.aln"
+      nil "M11_ALL_TESTS_PASSED" (list 'o1))))
+
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)
   (cond
@@ -1856,7 +1982,10 @@
            (list 'o1))
          (run-serve-gpu-modes repo-dir alien "--require-gpu --skip-mock" (list 'o1))
          (run-fp8-recsys repo-dir alien "M13_FP8_CUDA_GRAPH_PASSED" (list 'o1)
-           (cons (cons "ALIEN_ML_FP8_GPU" "1") (physical-gpu-env))))))
+           (cons (cons "ALIEN_ML_FP8_GPU" "1") (physical-gpu-env)))
+         (run-cuda-parity repo-dir alien tmp-dir))))
+    ((equal section "multigpu")
+     (run-multigpu repo-dir alien tmp-dir (tally-init)))
     ((equal section "m8_llama")
      (run-modes-entry repo-dir alien "m8_llama_test" "tests/ml/m8_llama_test.aln"
        nil "xa-cli-main" "M8_LLAMA_ALL_PASSED" (ml-modes) (tally-init)))
@@ -1931,8 +2060,9 @@
                      nil "xa-cli-main" "M12_GPU_PLAN_TBE_SCRATCH_PASSED" (ml-modes) t23)
                    t23))
             (t25 (if (or all-p (equal section "m11"))
-                   (run-modes repo-dir alien "m11_serve_v2_test" "tests/ml/m11_serve_v2_test.aln"
-                     nil "M11_SERVE_V2_ALL_PASSED" (ml-modes) t24)
+                   (run-m11-extra repo-dir alien
+                     (run-modes repo-dir alien "m11_serve_v2_test" "tests/ml/m11_serve_v2_test.aln"
+                       nil "M11_SERVE_V2_ALL_PASSED" (ml-modes) t24))
                    t24))
             (t26 (if (or all-p (equal section "m12"))
                    (run-m12-tests repo-dir alien nil (m12-recsys-suites)
@@ -1958,11 +2088,11 @@
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|fp8|cli|verify [--cert <path>]|cuda]")
+  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|multigpu]")
 
 ;; Parse CLI arguments into (vec kind section cert-path), where kind is 'help, 'run, or 'err.
 (def parse-cli-args (args)
-  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "fp8" "cli" "cuda")))
+  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "multigpu")))
     (cond
       ((null args) (vec 'run "all" ""))
       ((or (equal (car args) "-h") (equal (car args) "--help")) (vec 'help "" ""))
@@ -1993,10 +2123,12 @@
          (print "  m0..m12   Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
          (print "  m8_llama  Llama-3/Qwen architecture & LoRA suite (--run xa-cli-main across -O1, -O2, GC64K)")
          (print "  verify    Turnkey Full-Stack Verification Certificate [--cert <path>] (7 formal modules, M8+M9 suites)")
-         (print "  cuda      Live physical NVIDIA GPU silicon certification (--require-gpu)")
-         (print "  m13       Static-plan, scale smoke, PyTorch/FX import, FFI, Lean 4 proofs, T12 types, A100 parity")
+         (print "  cuda      Live physical NVIDIA GPU silicon certification (--require-gpu, + M14/M11 CUDA parity)")
+         (print "  multigpu  Multi-GPU physical CUDA certification (GAP-6 P2P/NCCL/FSDP/DLPack + Llama-3 70B TP=4)")
+         (print "  m13       Static-plan, scale smoke, PyTorch/FX import, FFI, hybrid TBE, Metal/Vulkan/NEON, Lean 4 proofs, T12 types, A100 parity")
          (print "  m14       GAP-1..6 (quant MMA, BSHD/cuBLASLt, decode GEMV, CPU BF16 packs, A100 train, multi-GPU/DLPack)")
-         (print "            + GGUF Q8_0 / Q4_0 decode (qdecode kernels, GGUF loading, ISA-subset builds)")
+         (print "            + ViT-B/16 & OSS framework parity, W34 safety/safetensors, W5 vec4 TBE, GGUF Q8_0 / Q4_0 decode")
+         (print "  m14_parity ViT-B/16, OSS GPU/CPU framework parity, W34 safety/safetensors, and W5 vec4 TBE suites")
          (print "  fp8       E4M3FN codec, PTX certification, and RecSys runtime tests (CUDA opt-in)")
          0))
       ((eq kind 'err)
