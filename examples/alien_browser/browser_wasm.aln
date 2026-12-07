@@ -26,6 +26,9 @@
 (import exp.browser.glyph_atlas :as ga)
 (import exp.browser.pdf_view :as pv)
 (import exp.browser.aml_vm :as vm)
+(import exp.browser.a11y :as a11y)
+(import exp.browser.reader :as rdr)
+(import exp.browser.csp :as csp)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -151,7 +154,7 @@
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
             (write-out (cat "{\"ok\":true,\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
-                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":102}")
+                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":132}")
                        out-buf out-cap))))))))
 
 ;; Compute bitmask of dirty 256x256 tiles between prev and next hash vectors (bit i = 1 iff tile i changed).
@@ -288,5 +291,71 @@
   ((in-ptr c-ptr) (in-len i64) (state-n i64) (scroll-y i64) (dark-mode i64) (dirty-mask i64)
    (out-buf c-ptr) (out-cap i64)) -> i64)
 
+;; Build verified ARIA Accessibility Tree JSON + WCAG dark-theme contrast ratio for an `.aml` document.
+(def browser-a11y-tree-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (let* ((src (ffi-read-str in-ptr in-len))
+              (lims (lim/browser-default-limits)))
+         (match (ap/aml-parse-opts src lims)
+           ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok doc)
+            (let* ((env (lay/make-layoutenv (* 640 16) (* 360 16) t 0 nil nil lims))
+                   (lb (lay/layout-aml-doc doc env))
+                   (tree (a11y/a11y-build-tree doc lb lims))
+                   (pal (ga/theme-dark))
+                   (cr (a11y/a11y-contrast-ratio-x100 (ga/themepalette-fg pal) (ga/themepalette-bg pal))))
+              (write-out (cat "{\"ok\":true,\"contrast_x100\":" (str cr)
+                              ",\"wcag_aaa\":" (if (a11y/a11y-wcag-aaa? (ga/themepalette-fg pal) (ga/themepalette-bg pal)) "true" "false")
+                              ",\"tree\":" (a11y/a11y-tree-to-json tree) "}")
+                         out-buf out-cap)))))))))
+
+;; Run O(N) bounded Find-in-Page over an `.aml` document and return match count + first snippet JSON.
+(def browser-find-in-page-json ((in-ptr any) (in-len i64) (q-ptr any) (q-len i64)
+                                (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< q-len 0) (fx< out-cap 0) (fx> in-len 2097152) (fx> q-len 256)
+         (ffi-ptr-null? in-ptr) (ffi-ptr-null? q-ptr)) -1)
+    (t
+     (with-arena
+       (let* ((src (ffi-read-str in-ptr in-len))
+              (q (ffi-read-str q-ptr q-len))
+              (lims (lim/browser-default-limits)))
+         (match (ap/aml-parse-opts src lims)
+           ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok doc)
+            (let* ((env (lay/make-layoutenv (* 640 16) (* 360 16) t 0 nil nil lims))
+                   (lb (lay/layout-aml-doc doc env))
+                   (fr (rdr/find-in-page lb q nil nil 128))
+                   (ms (rdr/findresult-matches fr))
+                   (cnt (len ms))
+                   (snip (if (fx> cnt 0) (rdr/findmatch-snippet (at ms 0)) "")))
+              (write-out (cat "{\"ok\":true,\"query\":" (json/quote-str q)
+                              ",\"match_count\":" (str cnt)
+                              ",\"truncated\":" (if (rdr/findresult-truncated fr) "true" "false")
+                              ",\"first_snippet\":" (json/quote-str snip) "}")
+                         out-buf out-cap)))))))))
+
+;; Parse & strictly intersect a `Content-Security-Policy` header against baseline fail-closed CSP3.
+(def browser-audit-csp-json ((hdr-ptr any) (hdr-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< hdr-len 0) (fx< out-cap 0) (fx> hdr-len 8192) (ffi-ptr-null? hdr-ptr)) -1)
+    (t
+     (with-arena
+       (let* ((hdr (ffi-read-str hdr-ptr hdr-len))
+              (pol (csp/csp-intersect (csp/csp-default-strict) (csp/csp-parse-header hdr))))
+         (write-out (cat "{\"ok\":true,\"policy\":" (csp/csp-summary-json pol) "}") out-buf out-cap))))))
+
 (export-c "browser_render_pdf_png" browser-render-pdf-png
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_a11y_tree_json" browser-a11y-tree-json
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_find_in_page_json" browser-find-in-page-json
+  ((in-ptr c-ptr) (in-len i64) (q-ptr c-ptr) (q-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_audit_csp_json" browser-audit-csp-json
+  ((hdr-ptr c-ptr) (hdr-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)

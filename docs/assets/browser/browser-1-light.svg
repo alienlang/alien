@@ -1,32 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 337" width="390" height="337" role="img" aria-label="AlienBrowser: 720p Full-Fidelity Paint">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 239" width="390" height="239" role="img" aria-label="AlienBrowser: 720p Full-Fidelity Paint">
   <title>AlienBrowser: 720p Full-Fidelity Paint</title>
   <desc>200-card 1280x720 RGBA paint across AlienBrowser, C11, Rust, Bun, and Node.js.</desc>
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
-  <rect x="2.0" y="2.0" width="382.0" height="333.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
-  <text x="16.0" y="29.0" font-size="15.5" font-weight="700" fill="#1f2328">AlienBrowser: 720p Full-Fidelity Paint</text>
-  <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Linear scale · Lower is better</text>
-  <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">Rounded + glyphs</text>
-  <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#1f2328">AlienBrowser (-O2)</text>
-  <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">268 us</text>
-  <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="96.0" width="78.3" height="11.0" rx="4" fill="#0f766e"/>
-  <text x="16.0" y="127.0" font-size="14.5" font-weight="600" fill="#57606a">C11 (-O3)</text>
-  <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">224 us</text>
-  <rect x="16.0" y="134.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="134.0" width="65.4" height="11.0" rx="4" fill="#475569"/>
-  <text x="16.0" y="165.0" font-size="14.5" font-weight="600" fill="#57606a">Rust (-O3)</text>
-  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">276 us</text>
-  <rect x="16.0" y="172.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="172.0" width="80.6" height="11.0" rx="4" fill="#b45309"/>
-  <text x="16.0" y="203.0" font-size="14.5" font-weight="600" fill="#57606a">Bun (JSC)</text>
-  <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">922 us</text>
-  <rect x="16.0" y="210.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="210.0" width="269.3" height="11.0" rx="4" fill="#0284c7"/>
-  <text x="16.0" y="241.0" font-size="14.5" font-weight="600" fill="#57606a">Node.js (V8)</text>
-  <text x="370.0" y="241.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1212 us</text>
-  <rect x="16.0" y="248.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="248.0" width="354.0" height="11.0" rx="4" fill="#4f46e5"/>
-  <rect x="16.0" y="273.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="292.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Beats Rust · 4.5x V8</text>
-  <text x="193.0" y="310.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">3.4x JSC · 1/15 tile: 24 us</text>
+  <rect x="2.0" y="2.0" width="382.0" height="235.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="24.0" font-size="13.5" font-weight="700" fill="#1f2328">AlienBrowser: 720p Full-Fidelity Paint</text>
+  <text x="16.0" y="39.0" font-size="11" fill="#57606a">Linear scale | Lower is better | Rounded + glyphs</text>
+  <text x="16.0" y="58.0" font-size="11" font-weight="700" fill="#1f2328">AlienBrowser (-O2)</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="11" font-weight="700" fill="#0f766e">165 us</text>
+  <rect x="16.0" y="63.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="63.5" width="42.2" height="9.5" rx="3" fill="#0f766e"/>
+  <text x="16.0" y="87.0" font-size="11" font-weight="600" fill="#57606a">C11 (-O3)</text>
+  <text x="370.0" y="87.0" text-anchor="end" font-size="11" font-weight="700" fill="#1f2328">214 us</text>
+  <rect x="16.0" y="92.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="92.5" width="54.7" height="9.5" rx="3" fill="#475569"/>
+  <text x="16.0" y="116.0" font-size="11" font-weight="600" fill="#57606a">Rust (-O3)</text>
+  <text x="370.0" y="116.0" text-anchor="end" font-size="11" font-weight="700" fill="#1f2328">264 us</text>
+  <rect x="16.0" y="121.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="121.5" width="67.5" height="9.5" rx="3" fill="#b45309"/>
+  <text x="16.0" y="145.0" font-size="11" font-weight="600" fill="#57606a">Bun (JSC)</text>
+  <text x="370.0" y="145.0" text-anchor="end" font-size="11" font-weight="700" fill="#1f2328">938 us</text>
+  <rect x="16.0" y="150.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="150.5" width="239.9" height="9.5" rx="3" fill="#0284c7"/>
+  <text x="16.0" y="174.0" font-size="11" font-weight="600" fill="#57606a">Node.js (V8)</text>
+  <text x="370.0" y="174.0" text-anchor="end" font-size="11" font-weight="700" fill="#1f2328">1384 us</text>
+  <rect x="16.0" y="179.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="179.5" width="354.0" height="9.5" rx="3" fill="#4f46e5"/>
+  <rect x="16.0" y="205.0" width="354.0" height="22" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="193.0" y="220.0" text-anchor="middle" font-size="11" font-weight="700" fill="#0f766e">#1: 1.3x C11 | 1.6x Rust | 8.4x V8 | Tile 13 us</text>
 </svg>
