@@ -798,19 +798,19 @@ See [all AlienOS benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-ali
 
 ## 8. Browser (AlienBrowser)
 
-**AlienBrowser (`lib/exp/browser/`)** is an early-stage, pure-Alien, capability-isolated web and **AML (Alien Markup Language)** browser engine aiming to become the world's fastest, most secure browser.
-It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI (`touch_bridge.aln`), and zero-server `wasm32-web` embedding, with **35** core browser modules compiling under `--caps none` (**34** under `--caps none --strict-types`, plus `os_browser.aln` over `exp.os_ref`) with zero `!dyn` closures and zero ambient authority.
+**AlienBrowser (`lib/exp/browser/`)** is an early-stage, pure-Alien, capability-isolated web and **AML (Alien Markup Language)** browser platform aiming to become the world's fastest, most secure browser.
+It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI (`touch_bridge.aln`), and zero-server `wasm32-web` embedding, with **39** core browser modules compiling under `--caps none` (**38** under `--caps none --strict-types`, plus `os_browser.aln` over `exp.os_ref`) with zero `!dyn` closures and zero ambient authority.
 
-- **AML-Native (`.amlb`) + Bounded Legacy Web over One Verified Core:**
-  - **Dual document tiers:** Renders S-expression `.aml` text and compact canonical CRC-32 `.amlb` binary slabs (`5.7 KB` raw: **3.5x** smaller than HTML+CSS) alongside fail-closed WHATWG HTML5 (`exp.html5`) and CSS Selectors Level 4 (`exp.css_selector`).
-  - **Compiled Legacy JS & dual-serve:** Fuel-metered flat-register `JBC` JS compiler with verified `OP-LOOP-ADD1` loop fusion (`js_compile.aln`, **154x** faster than AST walk) and `js_vm` fallback; dual-serve via `lib/exp/web/aml.aln` (`Accept` + `Vary: Accept`).
-- **Zero-Overdraw Band Compositor, Accessibility, CSP3, Transport & Quarantined Downloads:**
-  - **Zero ambient authority & CSP3:** Explicit manifests (`(caps none)` = zero network, cookies, or storage), monotonic CSP Level 3 + `nosniff` + downgrade-safe `Referrer-Policy`, ledger-enforced one-shot `CAP_DOWNLOAD` quarantine (`csp.aln`), DNS-rebind IP pinning, first-party-only cookies (`__Host-`/`__Secure-`), and origin-partitioned HTTP cache (`ETag`/`304`).
-  - **Transport, rendering & A11y:** Site-partitioned HTTP/2 (`acr_h2`) + HTTP/3 QUIC (`acr_h3`) pool (`acr_http_pool`), O(N) SSE + fail-closed WS, single-pass zero-overdraw band compositor (`paint_band.aln`) + spatial `TileGrid`, ARIA Accessibility Tree + WCAG 2.1 contrast (`a11y.aln`), Find-in-Page + Reader Mode (`reader.aln`), TrueType `GlyphAtlas`, inline `<svg>`, `Canvas2D`, and tables/z-index (`render_rich.aln`).
-  - **Safe widgets & sandboxed plugins:** Native form widgets + one-shot `CAP_CLIPBOARD_W`, zero-cap PDF viewing (`exp.pdf`), and `CAP_WASM` zero-import in-tab Wasm (`exp.wasm`).
+- **Multi-Tab Browser Shell, Partitioned Storage & `AMLP1` Streaming Live Patches:**
+  - **Composable Multi-Tab Shell (`browser_shell.aln`):** Pure multi-tab state machine uniting an 8-slot AlienOS pool free-list with monotonic per-slot generation counters (`DRAIN_SLOT` on close/crash/cross-origin navigation), hard-clipped chrome/omnibox anti-spoofing, A11y focus, Find-in-Page, toggleable Reader Mode, CSP3, and `DownloadLedger`.
+  - **Origin-Partitioned Persistence (`storage.aln`):** Strict `(top-site, frame-origin)`-partitioned KV store (`CAP_STORAGE` + frame-site PSL quotas), URL-validated bookmarks & omnibox history, and `ALST1` CRC-32 snapshots persisted via chrome-only `exp.os_vfs` under `/browser/profiles/`.
+  - **`AMLP1` Live Patches & Incremental Layout (`aml_patch.aln`, `layout.aln`):** Compact `30 B` CRC-32 binary live DOM/state diffs over WS/H3/SSE with strict capability non-escalation, post-apply whole-tree CSP3 enforcement, and O(1) pointer-eq incremental subtree relayout (`6 us` patch+relayout, `19 us` E2E w/ dirty tile).
+- **AML-Native (`.amlb` v2), Unicode Text Engine & Bounded Legacy Web:**
+  - **Dual document tiers & rich layout:** Renders S-expression `.aml`, fused single-pass `.amlb` v2 (`5.7 KB` raw, `74 us` parse+audit), and fail-closed WHATWG HTML5 + CSS Selectors Level 4 (`flex-wrap`, `sticky`, nested scroll, `@media`, mixed-content-safe GET/POST forms) with Unicode 16.0.0 UAX #14 line breaking, UAX #29 grapheme caret/word selection, and UAX #9 BiDi runs (`text_engine.aln`).
+  - **Compiled Legacy JS & zero-overdraw paint:** Fuel-metered `JBC` JS compiler with verified `OP-LOOP-ADD1` loop fusion (`js_compile.aln`), bounded JS Array methods + `CAP_STORAGE`-mediated `localStorage` (`js_vm.aln`), zero-overdraw band compositor (`paint_band.aln`) + ink-bounds viewport-culled `DisplayList` + `TileGrid`, CSP3, live HTTP/2 + HTTP/3 QUIC + WS, and `lib/exp/web/aml.aln` dual-serve.
 - **Formally Verified & Fuzz-Hardened:**
-  - **Machine-checked proofs:** **132 public Lean 4.36.0 `0 sorry` theorems** (**12** extracted from `verify_sec.aln` + **120** in [`verify_sec_theorems.lean`](lib/exp/browser/verify_sec_theorems.lean)).
-  - **Adversarial & E2E gates:** **240+** security assertions, **1,500,000** fuzz trials, **10-page** offline corpus, loopback H2 + H3 QUIC + WS + AlienMVC + AlienTouch E2E suite, and a **12-export** `wasm32-web` playground ([`examples/alien_browser/`](examples/alien_browser/README.md)).
+  - **Machine-checked proofs:** **167 public Lean 4.36.0 `0 sorry` theorems** (**12** extracted from `verify_sec.aln` + **155** in [`verify_sec_theorems.lean`](lib/exp/browser/verify_sec_theorems.lean)).
+  - **Adversarial & E2E gates:** **247/247** security assertions, **2,000,000** fuzz trials, **20-page** offline corpus, loopback H2 + H3 QUIC + WS `AMLP1` + Multi-Tab Shell/VFS + AlienMVC + AlienTouch E2E suite (`14/14` gates), plus **15-export** Full and **1.04 MB (`410 KB` gz)** Slim `wasm32-web` profiles ([`examples/alien_browser/`](examples/alien_browser/README.md)).
 
 **AML Page** (zero ambient authority, from [`examples/alien_browser/os_shell_browser_demo.aln`](examples/alien_browser/os_shell_browser_demo.aln)):
 
@@ -835,18 +835,17 @@ Dual-serve `.amlb` / `.aml` / safe HTML5 from one **AlienWeb** or **AlienMVC** h
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-4-light.svg"><img src="docs/assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactive Update" width="390"></picture>
 </p>
 
-**200-Card 720p Pipeline (3-round median, 192-vCPU EPYC, AlienBrowser `-O2`):**
+**200-Card 720p Pipeline (3-round pinned median, 192-vCPU EPYC, AlienBrowser `-O2`):**
 
-- **Full-Fidelity 720p Paint** *(rounded + 4-side borders + 3x5 glyphs)*: **165 us** (**6,061 FPS**)
-  - **1.30x** faster than C11 `-O3` (`214 us`), **1.60x** Rust `-O3` (`264 us`), **5.68x** Bun JSC (`938 us`), and **8.39x** Node V8 (`1,384 us`).
+- **Full-Fidelity 720p Paint** *(rounded + 4-side borders + 3x5 glyphs)*: **168 us** (**5,952 FPS**)
+  - **1.36x** faster than C11 `-O3` (`229 us`), **1.73x** Rust `-O3` (`290 us`), **8.17x** Bun JSC (`1,372 us`), and **10.0x** Node V8 (`1,684 us`).
 - **Dirty-Tile Repaint** *(single 256x256 tile, like-for-like full fidelity)*: **13 us** (**76,923 FPS**)
-  - **2.23x** faster than C11 `-O3` (`29 us`), **2.62x** Rust `-O3` (`34 us`), **7.92x** Bun (`103 us`), and **12.8x** Node (`167 us`).
-- **Tab Isolation Recycle** *(20-domain AlienOS `DRAIN_SLOT`)*: **33 us** (**3.45x-17.8x** faster)
-  - Beats Bun (`114 us`), C `fork` (`267 us`), Node (`386 us`), and Rust (`589 us`).
-- **Sandboxed Reactive Update** *(`AMLV1` vs JS VMs / JBC)*: **151 ns**
-  - **1.46x** faster than Node V8 (`220 ns`) and **1.88x** faster than Bun JSC (`284 ns`); fused Legacy JBC hits **377 ns** (**154x** over AST).
-- **AML (`.amlb`) vs Legacy Cold First Frame** *(Parse+Audit+Layout+720p)*: **377 us** (`.amlb` `5.7 KB`, parse **85 us**)
-  - **3.00x** faster cold load, **3.49x** smaller raw wire size, & **10.6x** faster parse than Legacy HTML5+CSS4 (`1,130 us`, `20.0 KB`, parse `902 us`).
+  - **2.23x** faster than C11 `-O3` (`29 us`), **2.85x** Rust `-O3` (`37 us`), **8.15x** Bun (`106 us`), and **16.2x** Node (`211 us`).
+- **Tab Isolation Recycle** *(20-domain AlienOS `DRAIN_SLOT`)*: **33 us** (**3.64x-15.9x** faster)
+  - Beats Bun (`120 us`), C `fork` (`122 us`), Rust (`456 us`), and Node (`526 us`).
+- **Sandboxed Reactive Update** *(`AMLV1` vs JS VMs / JBC)*: **155 ns**
+  - **1.87x** faster than Node V8 (`290 ns`) and **2.01x** faster than Bun JSC (`311 ns`); fused Legacy JBC hits **446 ns** (**128x** over AST).
+- **AML (`.amlb` v2 & `AMLP1`) vs Legacy Cold/Live Load**: **354 us** cold 720p (`.amlb` v2 `5.7 KB`, fused parse+audit **74 us**; **3.32x** faster cold load & **12.4x** faster parse than Legacy `1,177 us` / `916 us`), and **`30 B` `AMLP1` live patch -> `6 us` incremental relayout / `19 us` E2E**.
 
 **Deep links:** [AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Architecture Spec](docs/ALIEN-BROWSER-DESIGN.md) · [AML vs Legacy & 5-Engine Benchmarks](bench/browser/README.md) ·
 [Interactive Wasm32 & AlienMVC Demos](examples/alien_browser/README.md) · [Lean 4 Security Proofs](lib/exp/browser/verify_sec_theorems.lean)
@@ -883,7 +882,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/exp/mvc/`, 40 modules) across Web, AlienTouch, Desktop, and AlienOS with 143 public Lean proofs.
 - **[AlienTouch Guide](docs/EXP-TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI engine (`lib/exp/touch/`), `AMBC v1` hot reload, AOT C11/ARM64, and [`AlienPic`](examples/alienpic/README.md).
-- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Early-stage capability-isolated AML & Legacy browser (`lib/exp/browser/`, 36 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with 165 us 720p paint (**1.30x** C11, **1.60x** Rust), 13 us dirty-tile, `.amlb`, A11y/Find/Reader, CSP3, live H2/H3/WS, AlienTouch bridge, and 132 public Lean proofs.
+- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Early-stage capability-isolated AML & Legacy browser platform (`lib/exp/browser/`, 40 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with 168 us 720p paint (**1.36x** C11, **1.73x** Rust), 13 us dirty-tile, `30 B / 19 us` `AMLP1` live patches, multi-tab shell, partitioned storage, Unicode/BiDi text, 1.04 MB slim Wasm32, and 167 public Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL columnar lakehouse (`lib/exp/dw/`, 47 modules), direct-on-disk `io_uring` Parquet (**0.227 ms** metadata), **101.8 KiB** `AlienDW-Lite` wasm32 (**344x** smaller than DuckDB-Wasm), 22 PTX kernels (600M SF100 & 10B OOV GPU OLAP + DDP MLP), 2,500 4-oracle fuzz trials, and 112 audited (114 public) Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Zero-ambient-authority capability OS SDK (`--caps none`), [x86-64 KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [194 Lean 4 proofs](docs/ALIEN-OS-FORMAL.md), and [three-layer design](docs/ALIEN-OS-DESIGN.md).
