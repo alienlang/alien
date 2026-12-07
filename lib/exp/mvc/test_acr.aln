@@ -2,7 +2,7 @@
 (module exp.mvc.test_acr
   (export MvcHttpClient http-client mvchttpclient-csrf mvchttpclient-cookies
     HttpReply httpreply-client httpreply-status httpreply-body http-header
-    http-request http-post-form http-open http-read-until
+    http-request http-post-form http-open http-read-until assert-openapi
     MvcAcrTestEnv mvcacrtestenv-app mvcacrtestenv-client test-env-start
     test-app-cfg test-app-start test-app-stop test-dispatch test-local-request test-local-post-form test-inject-fence! test-revoke-sid!
     test-job-pool-start test-job-repo-start test-inject-job-crash test-expire-job-lease!)
@@ -15,6 +15,8 @@
   (import exp.mvc.job :as job)
   (import exp.mvc.migrate :as mig)
   (import exp.mvc.model :as mdl)
+  (import exp.mvc.openapi :as api)
+  (import exp.web.openapi :as oa)
   (import exp.mvc.router :as routes)
   (import exp.mvc.types :as mvc)
   (import exp.web.html :as html)
@@ -37,6 +39,16 @@
   (def http-header ((reply HttpReply) (name str)) -> (? str)
     (let ((values (get-or (httpreply-headers reply) (wt/ascii-lower name) nil)))
       (if (null values) nil (car values))))
+
+  ;; Preserve repeated wire media declarations so conformance rejects ambiguous response headers.
+  (def- media-headers ((types (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null types) (reverse acc) (media-headers (cdr types) (cons (cons "content-type" (car types)) acc))))
+
+  ;; Check a live HTTP response against the same metadata used to generate the artifact.
+  (def assert-openapi ((spec oa/OpenApiSpec) (opts oa/OaEmitOpts) (op-id str) (reply HttpReply)) -> bool
+    (let* ((hs (media-headers (get-or (httpreply-headers reply) "content-type" nil) nil))
+           (r (wt/make-webresp (httpreply-status reply) hs nil (wt/RespBytes (httpreply-body reply)) nil)))
+      (res/ok-p (api/mvc-openapi-conformance spec opts op-id r))))
 
   ;; Render the host-local jar as one Cookie field.
   (def- cookie-line ((jar (map str str)) (ks (list str)) (acc str)) -> str
