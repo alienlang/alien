@@ -4467,6 +4467,21 @@ xa_air_rt_w1d_vecx_part_01() ->
             '->',
             nil,
             [
+                'let*',
+                [[p, i64, ['-', ['val->i64', res], 5]], [ns, i64, ['tc-load', 'nursery-start']]],
+                ['if', ['==', ['tc-load', 'arena-depth'], 0], [ret]],
+                [
+                    'if',
+                    [
+                        'and',
+                        ['u<', ['-', p, ns], ['-', ['tc-load', 'nursery-end'], ns]],
+                        ['u>=', p, ['tc-load', 'arena-base']],
+                        ['u<=', ['+', ['+', p, 16], [shl, n, 3]], ['hp-get']]
+                    ],
+                    [ret]
+                ]
+            ],
+            [
                 'let',
                 [[i, i64, 0]],
                 [
@@ -4478,11 +4493,112 @@ xa_air_rt_w1d_vecx_part_01() ->
                             [slot, i64, ['+', ['+', ['-', ['val->i64', res], 5], 16], [shl, i, 3]]],
                             [vw, i64, [load, i64, ['i64->ptr', slot], 0]]
                         ],
-                        ['call-void', "rt_rem_slot", slot, vw]
+                        ['if', ['u<', ['-', ['and', vw, 7], 1], 6], ['call-void', "rt_rem_slot", slot, vw]]
                     ],
                     ['set!', i, ['+', i, 1]]
                 ]
             ]
+        ],
+        [
+            routine,
+            "rt_w1d_vecx_fin",
+            [[res, val], [s1, i64], [n1, i64], [s2, i64], [n2, i64]],
+            '->',
+            [val],
+            [
+                'let',
+                [[dd, i64, ['+', ['val->i64', res], 11]], [ss, i64, s1], [nb, i64, n1], [seg, i64, 2]],
+                [
+                    while,
+                    ['>', seg, 0],
+                    [
+                        'if',
+                        ['u<', ['-', nb, 256], 192],
+                        [
+                            'let',
+                            [[dp, ptr, ['i64->ptr', dd]], [sp, ptr, ['i64->ptr', ss]], [k, i64, [shr, nb, 5]]],
+                            [
+                                while,
+                                ['>', k, 0],
+                                [vstore, [vec, i8, 16], dp, 0, [vload, [vec, i8, 16], sp, 0]],
+                                [vstore, [vec, i8, 16], dp, 16, [vload, [vec, i8, 16], sp, 16]],
+                                ['set!', dp, ['ptr+', dp, 32]],
+                                ['set!', sp, ['ptr+', sp, 32]],
+                                ['set!', k, ['-', k, 1]]
+                            ],
+                            [
+                                'if',
+                                ['!=', ['and', nb, 16], 0],
+                                [
+                                    progn,
+                                    [vstore, [vec, i8, 16], dp, 0, [vload, [vec, i8, 16], sp, 0]],
+                                    ['set!', dp, ['ptr+', dp, 16]],
+                                    ['set!', sp, ['ptr+', sp, 16]]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['!=', ['and', nb, 8], 0],
+                                [
+                                    progn,
+                                    [store, i64, dp, 0, [load, i64, sp, 0]],
+                                    ['set!', dp, ['ptr+', dp, 8]],
+                                    ['set!', sp, ['ptr+', sp, 8]]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['!=', ['and', nb, 4], 0],
+                                [
+                                    progn,
+                                    [store, i32, dp, 0, [load, i32, sp, 0]],
+                                    ['set!', dp, ['ptr+', dp, 4]],
+                                    ['set!', sp, ['ptr+', sp, 4]]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['!=', ['and', nb, 2], 0],
+                                [
+                                    progn,
+                                    [store, i16, dp, 0, [load, i16, sp, 0]],
+                                    ['set!', dp, ['ptr+', dp, 2]],
+                                    ['set!', sp, ['ptr+', sp, 2]]
+                                ]
+                            ],
+                            ['if', ['!=', ['and', nb, 1], 0], [store, i8, dp, 0, [load, i8, sp, 0]]]
+                        ],
+                        ['if', ['>', nb, 0], [memcpy, ['i64->ptr', dd], ['i64->ptr', ss], nb]]
+                    ],
+                    ['set!', dd, ['+', dd, nb]],
+                    ['set!', ss, s2],
+                    ['set!', nb, n2],
+                    ['set!', seg, ['-', seg, 1]]
+                ]
+            ],
+            [
+                'let*',
+                [
+                    [p, i64, ['-', ['val->i64', res], 5]],
+                    [n, i64, [load, i64, ['i64->ptr', p], 8]],
+                    [ns, i64, ['tc-load', 'nursery-start']]
+                ],
+                [
+                    'if',
+                    [
+                        'and',
+                        ['==', ['and', [load, i64, ['i64->ptr', p], 0], 248], 104],
+                        ['>', n, 0],
+                        [
+                            'or',
+                            ['!=', ['tc-load', 'arena-depth'], 0],
+                            ['u>=', ['-', p, ns], ['-', ['tc-load', 'nursery-end'], ns]]
+                        ]
+                    ],
+                    ['call-void', "rt_w1d_vecx_wb_slots", res, n]
+                ]
+            ],
+            [ret, res]
         ],
         [
             routine,
@@ -4526,11 +4642,19 @@ xa_air_rt_w1d_vecx_part_01() ->
                             [store, i64, pp, 0, ['or', [shl, totb, 8], sub]],
                             [store, i64, pp, 8, n],
                             ['if', ['and', ['!=', sub, 104], ['>', n, 0]], [store, i64, pp, ['-', totb, 8], 0]],
-                            ['if', ['>', ba, 0], [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', ['+', oa, 16]], ba]],
                             [
                                 'if',
-                                ['>', bb, 0],
-                                [memcpy, ['i64->ptr', ['+', ['+', p, 16], ba]], ['i64->ptr', ['+', ob, 16]], bb]
+                                ['or', ['u<', ['-', ba, 256], 192], ['u<', ['-', bb, 256], 192]],
+                                [tailcall, "rt_w1d_vecx_fin", ['i64->val', ['or', p, 5]], ['+', oa, 16], ba, ['+', ob, 16], bb],
+                                [
+                                    progn,
+                                    ['if', ['>', ba, 0], [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', ['+', oa, 16]], ba]],
+                                    [
+                                        'if',
+                                        ['>', bb, 0],
+                                        [memcpy, ['i64->ptr', ['+', ['+', p, 16], ba]], ['i64->ptr', ['+', ob, 16]], bb]
+                                    ]
+                                ]
                             ],
                             [
                                 'let',
@@ -4612,7 +4736,6 @@ xa_air_rt_w1d_vecx_part_02() ->
                             [store, i64, pp, 0, ['or', [shl, totb, 8], sub]],
                             [store, i64, pp, 8, n],
                             ['if', ['!=', sub, 104], [store, i64, pp, ['-', totb, 8], 0]],
-                            ['if', ['>', bv, 0], [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', ['+', ov, 16]], bv]],
                             [
                                 'if',
                                 ['==', sub, 104],
@@ -4627,6 +4750,17 @@ xa_air_rt_w1d_vecx_part_02() ->
                                         [storex, i32, pp, nv, 4, 16, [trunc, i32, lane]],
                                         [storex, i8, pp, nv, 1, 16, [trunc, i8, lane]]
                                     ]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['u<', ['-', bv, 1], 255],
+                                [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', ['+', ov, 16]], bv],
+                                [
+                                    'if',
+                                    ['u<', ['-', bv, 256], 192],
+                                    [tailcall, "rt_w1d_vecx_fin", ['i64->val', ['or', p, 5]], ['+', ov, 16], bv, 0, 0],
+                                    ['if', ['>', bv, 0], [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', ['+', ov, 16]], bv]]
                                 ]
                             ],
                             [
@@ -4707,8 +4841,26 @@ xa_air_rt_w1d_vecx_part_03() ->
                                 ['if', ['and', ['!=', sub, 104], ['>', n, 0]], [store, i64, pp, ['-', totb, 8], 0]],
                                 [
                                     'if',
-                                    ['>', nb, 0],
-                                    [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', ['+', ['+', ov, 16], [shl, lo, sh]]], nb]
+                                    ['u<', ['-', nb, 1], 255],
+                                    [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', ['+', ['+', ov, 16], [shl, lo, sh]]], nb],
+                                    [
+                                        'if',
+                                        ['u<', ['-', nb, 256], 192],
+                                        [
+                                            tailcall,
+                                            "rt_w1d_vecx_fin",
+                                            ['i64->val', ['or', p, 5]],
+                                            ['+', ['+', ov, 16], [shl, lo, sh]],
+                                            nb,
+                                            0,
+                                            0
+                                        ],
+                                        [
+                                            'if',
+                                            ['>', nb, 0],
+                                            [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', ['+', ['+', ov, 16], [shl, lo, sh]]], nb]
+                                        ]
+                                    ]
                                 ],
                                 [
                                     'let',

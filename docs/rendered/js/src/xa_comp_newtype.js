@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 139 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -118,7 +118,7 @@ function xaNtImportAliases(forms, acc) {
 function xaNtAnyTopP(forms) {
   if ((pairp(forms) === null)) {
     return null;
-  } else if (al_truthy(xaNtHeadAnyP(xaNtHeadName(head(forms))))) {
+  } else if (al_truthy(xaNtHeadAnyP(xaNtHeadCand(head(forms))))) {
     return true;
   } else {
     return xaNtAnyTopP(tail(forms));
@@ -129,9 +129,9 @@ function xaNtAnyTopP(forms) {
 function xaNtAnyP(forms) {
   if ((pairp(forms) === null)) {
     return null;
-  } else if (al_truthy(xaNtHeadAnyP(xaNtHeadName(head(forms))))) {
+  } else if (al_truthy(xaNtHeadAnyP(xaNtHeadCand(head(forms))))) {
     return true;
-  } else if ((al_equal(xaNtHeadName(head(forms)), "module") &&
+  } else if ((al_equal(xaNtHeadCand(head(forms)), "module") &&
     pairp(tail(head(forms))) &&
     al_truthy(xaNtAnyTopP(tail(tail(head(forms))))))) {
     return true;
@@ -145,7 +145,7 @@ function xaNtAnyP(forms) {
  * A declaration nested anywhere else raises message 9.
  */
 function xaNtDesugarForms(forms) {
-  const _n = xaNtChkNested(xaNtNestedRoots(forms, null));
+  const _n = xaNtChkNested(xaNtNestedRoots(forms, null), null);
   if ((xaNtAnyP(forms) === null)) {
     return forms;
   } else {
@@ -157,11 +157,11 @@ function xaNtDesugarForms(forms) {
 function xaNtNestedRoots(forms, acc) {
   if ((pairp(forms) === null)) {
     return acc;
-  } else if ((al_equal(xaNtHeadName(head(forms)), "module") &&
+  } else if ((al_equal(xaNtHeadCand(head(forms)), "module") &&
     pairp(tail(head(forms))) &&
     al_truthy(xaProperListP(head(forms))))) {
     return xaNtNestedRoots(xaRevPrepend(tail(tail(head(forms))), tail(forms)), acc);
-  } else if (al_truthy(xaNtHeadAnyP(xaNtHeadName(head(forms))))) {
+  } else if (al_truthy(xaNtHeadAnyP(xaNtHeadCand(head(forms))))) {
     return xaNtNestedRoots(tail(forms), acc);
   } else if ((pairp(head(forms)) && al_truthy(xaProperListP(head(forms))))) {
     return xaNtNestedRoots(tail(forms), xaRevPrepend(tail(head(forms)), acc));
@@ -181,26 +181,54 @@ function xaNtCaseBodies(cls, stk) {
   }
 }
 
-/** Explicit-stack walk raising message 9 on a `newtype`-headed form below declaration position (quoted data skipped). */
-function xaNtChkNested(stk) {
-  if ((stk === null)) {
-    return true;
-  } else if ((pairp(head(stk)) === null)) {
-    return xaNtChkNested(tail(stk));
-  } else if (al_truthy(xaStrIn(xaNtHeadName(head(stk)), "quote", "quasiquote"))) {
-    return xaNtChkNested(tail(stk));
-  } else if ((al_equal(xaNtHeadName(head(stk)), "case") &&
-    pairp(tail(head(stk))) &&
-    al_truthy(xaProperListP(head(stk))))) {
-    return xaNtChkNested(cons(nth(1n, head(stk)), xaNtCaseBodies(tail(tail(head(stk))), tail(stk))));
-  } else if ((al_truthy(xaNtHeadAnyP(xaNtHeadName(head(stk)))) &&
-    pairp(tail(head(stk))) &&
-    pairp(tail(tail(head(stk)))))) {
-    return xaNtNestedErr();
-  } else if (al_truthy(xaProperListP(head(stk)))) {
-    return xaNtChkNested(xaRevPrepend(head(stk), tail(stk)));
+/**
+ * Downcased head name of a symbol-headed form when its byte length could spell a head the declaration walks test
+ * (`case`, `quote`, `module`, `newtype`, `quasiquote` or `<alias>/newtype`), else nil, so most forms skip the downcase.
+ */
+function xaNtHeadCand(f) {
+  if ((pairp(f) && symbolp(head(f)) && (!(head(f) === null)))) {
+    const s = al_str(head(f));
+    const n = al_len(s);
+    if ((((n >= 4n) && (n <= 7n)) ||
+      al_equal(n, 10n) ||
+      ((n > 8n) && al_equal(al_at(s, (n - 8n)), 47n)))) {
+      return stringDowncase(s);
+    } else {
+      return null;
+    }
   } else {
-    return xaNtChkNested(tail(stk));
+    return null;
+  }
+}
+
+/**
+ * Raises message 9 on a `newtype`-headed form below declaration position (quoted data skipped), walking proper-list
+ * tails `cur` with a stack of pending tails so a nested list costs one cons instead of one per element.
+ */
+function xaNtChkNested(cur, stk) {
+  if ((!pairp(cur))) {
+    if ((stk === null)) {
+      return true;
+    } else {
+      return xaNtChkNested(head(stk), tail(stk));
+    }
+  } else if ((!pairp(head(cur)))) {
+    return xaNtChkNested(tail(cur), stk);
+  } else {
+    const e = head(cur);
+    const hn = xaNtHeadCand(e);
+    const stk2 = ((tail(cur) === null) ? stk : cons(tail(cur), stk));
+    if (al_truthy(xaStrIn(hn, "quote", "quasiquote"))) {
+      return xaNtChkNested(tail(cur), stk);
+    } else if ((al_equal(hn, "case") && pairp(tail(e)) && al_truthy(xaProperListP(e)))) {
+      return xaNtChkNested(cons(nth(1n, e), xaNtCaseBodies(tail(tail(e)), null)), stk2);
+    } else if ((al_truthy(xaNtHeadAnyP(hn)) && pairp(tail(e)) && pairp(tail(tail(e))))) {
+      return xaNtNestedErr();
+    } else if (al_truthy(xaProperListP(e))) {
+      return xaNtChkNested(e, stk2);
+    } else {
+      return xaNtChkNested(tail(cur), stk);
+    }
   }
 }
 

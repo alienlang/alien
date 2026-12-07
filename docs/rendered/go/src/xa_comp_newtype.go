@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -218,7 +218,7 @@ func xaNtImportAliases(forms any, acc any) any {
 func xaNtAnyTopP(forms any) any {
 	if (pairp(forms) == nil) {
 		return nil
-	} else if alTruthy(xaNtHeadAnyP(xaNtHeadName(alHead(forms)))) {
+	} else if alTruthy(xaNtHeadAnyP(xaNtHeadCand(alHead(forms)))) {
 		return true
 	} else {
 		return xaNtAnyTopP(alTail(forms))
@@ -229,9 +229,9 @@ func xaNtAnyTopP(forms any) any {
 func xaNtAnyP(forms any) any {
 	if (pairp(forms) == nil) {
 		return nil
-	} else if alTruthy(xaNtHeadAnyP(xaNtHeadName(alHead(forms)))) {
+	} else if alTruthy(xaNtHeadAnyP(xaNtHeadCand(alHead(forms)))) {
 		return true
-	} else if (alEqual(xaNtHeadName(alHead(forms)), "module") &&
+	} else if (alEqual(xaNtHeadCand(alHead(forms)), "module") &&
 		pairp(alTail(alHead(forms))) &&
 		alTruthy(xaNtAnyTopP(alTail(alTail(alHead(forms)))))) {
 		return true
@@ -243,7 +243,7 @@ func xaNtAnyP(forms any) any {
 // Desugars every newtype declaration at top level and in module bodies; returns `forms` itself when none occurs.
 // A declaration nested anywhere else raises message 9.
 func xaNtDesugarForms(forms any) any {
-	_n := xaNtChkNested(xaNtNestedRoots(forms, nil))
+	_n := xaNtChkNested(xaNtNestedRoots(forms, nil), nil)
 	if (xaNtAnyP(forms) == nil) {
 		return forms
 	} else {
@@ -255,11 +255,11 @@ func xaNtDesugarForms(forms any) any {
 func xaNtNestedRoots(forms any, acc any) any {
 	if (pairp(forms) == nil) {
 		return acc
-	} else if (alEqual(xaNtHeadName(alHead(forms)), "module") &&
+	} else if (alEqual(xaNtHeadCand(alHead(forms)), "module") &&
 		pairp(alTail(alHead(forms))) &&
 		alTruthy(xaProperListP(alHead(forms)))) {
 		return xaNtNestedRoots(xaRevPrepend(alTail(alTail(alHead(forms))), alTail(forms)), acc)
-	} else if alTruthy(xaNtHeadAnyP(xaNtHeadName(alHead(forms)))) {
+	} else if alTruthy(xaNtHeadAnyP(xaNtHeadCand(alHead(forms)))) {
 		return xaNtNestedRoots(alTail(forms), acc)
 	} else if (pairp(alHead(forms)) && alTruthy(xaProperListP(alHead(forms)))) {
 		return xaNtNestedRoots(alTail(forms), xaRevPrepend(alTail(alHead(forms)), acc))
@@ -279,26 +279,48 @@ func xaNtCaseBodies(cls any, stk any) any {
 	}
 }
 
-// Explicit-stack walk raising message 9 on a `newtype`-headed form below declaration position (quoted data skipped).
-func xaNtChkNested(stk any) any {
-	if (stk == nil) {
-		return true
-	} else if (pairp(alHead(stk)) == nil) {
-		return xaNtChkNested(alTail(stk))
-	} else if alTruthy(xaStrIn(xaNtHeadName(alHead(stk)), "quote", "quasiquote")) {
-		return xaNtChkNested(alTail(stk))
-	} else if (alEqual(xaNtHeadName(alHead(stk)), "case") &&
-		pairp(alTail(alHead(stk))) &&
-		alTruthy(xaProperListP(alHead(stk)))) {
-		return xaNtChkNested(alCons(nth(1, alHead(stk)), xaNtCaseBodies(alTail(alTail(alHead(stk))), alTail(stk))))
-	} else if (alTruthy(xaNtHeadAnyP(xaNtHeadName(alHead(stk)))) &&
-		pairp(alTail(alHead(stk))) &&
-		pairp(alTail(alTail(alHead(stk))))) {
-		return xaNtNestedErr()
-	} else if alTruthy(xaProperListP(alHead(stk))) {
-		return xaNtChkNested(xaRevPrepend(alHead(stk), alTail(stk)))
+// Downcased head name of a symbol-headed form when its byte length could spell a head the declaration walks test
+// (`case`, `quote`, `module`, `newtype`, `quasiquote` or `<alias>/newtype`), else nil, so most forms skip the downcase.
+func xaNtHeadCand(f any) any {
+	if (pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil))) {
+		s := alStr(alHead(f))
+		n := alLen(s)
+		if (((n >= 4) && (n <= 7)) || alEqual(n, 10) || ((n > 8) && alEqual(alAt(s, (n - 8)), 47))) {
+			return stringDowncase(s)
+		} else {
+			return nil
+		}
 	} else {
-		return xaNtChkNested(alTail(stk))
+		return nil
+	}
+}
+
+// Raises message 9 on a `newtype`-headed form below declaration position (quoted data skipped), walking proper-list
+// tails `cur` with a stack of pending tails so a nested list costs one cons instead of one per element.
+func xaNtChkNested(cur any, stk any) any {
+	if (!pairp(cur)) {
+		if (stk == nil) {
+			return true
+		} else {
+			return xaNtChkNested(alHead(stk), alTail(stk))
+		}
+	} else if (!pairp(alHead(cur))) {
+		return xaNtChkNested(alTail(cur), stk)
+	} else {
+		e := alHead(cur)
+		hn := xaNtHeadCand(e)
+		stk2 := func() any { if (alTail(cur) == nil) { return stk }; return alCons(alTail(cur), stk) }()
+		if alTruthy(xaStrIn(hn, "quote", "quasiquote")) {
+			return xaNtChkNested(alTail(cur), stk)
+		} else if (alEqual(hn, "case") && pairp(alTail(e)) && alTruthy(xaProperListP(e))) {
+			return xaNtChkNested(alCons(nth(1, e), xaNtCaseBodies(alTail(alTail(e)), nil)), stk2)
+		} else if (alTruthy(xaNtHeadAnyP(hn)) && pairp(alTail(e)) && pairp(alTail(alTail(e)))) {
+			return xaNtNestedErr()
+		} else if alTruthy(xaProperListP(e)) {
+			return xaNtChkNested(e, stk2)
+		} else {
+			return xaNtChkNested(alTail(cur), stk)
+		}
 	}
 }
 

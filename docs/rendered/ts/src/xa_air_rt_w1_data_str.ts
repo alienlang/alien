@@ -7313,6 +7313,28 @@ function xaAirRtW1dVecxPart01(): unknown {
       sym("->"),
       null,
       [
+        sym("let*"),
+        [
+          [sym("p"), sym("i64"), [sym("-"), [sym("val->i64"), sym("res")], 5n]],
+          [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]]
+        ],
+        [sym("if"), [sym("=="), [sym("tc-load"), sym("arena-depth")], 0n], [sym("ret")]],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [
+              sym("u<"),
+              [sym("-"), sym("p"), sym("ns")],
+              [sym("-"), [sym("tc-load"), sym("nursery-end")], sym("ns")]
+            ],
+            [sym("u>="), sym("p"), [sym("tc-load"), sym("arena-base")]],
+            [sym("u<="), [sym("+"), [sym("+"), sym("p"), 16n], [sym("shl"), sym("n"), 3n]], [sym("hp-get")]]
+          ],
+          [sym("ret")]
+        ]
+      ],
+      [
         sym("let"),
         [[sym("i"), sym("i64"), 0n]],
         [
@@ -7332,11 +7354,161 @@ function xaAirRtW1dVecxPart01(): unknown {
               ],
               [sym("vw"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0n]]
             ],
-            [sym("call-void"), "rt_rem_slot", sym("slot"), sym("vw")]
+            [
+              sym("if"),
+              [sym("u<"), [sym("-"), [sym("and"), sym("vw"), 7n], 1n], 6n],
+              [sym("call-void"), "rt_rem_slot", sym("slot"), sym("vw")]
+            ]
           ],
           [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
         ]
       ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1d_vecx_fin",
+      [
+        [sym("res"), sym("val")],
+        [sym("s1"), sym("i64")],
+        [sym("n1"), sym("i64")],
+        [sym("s2"), sym("i64")],
+        [sym("n2"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("let"),
+        [
+          [sym("dd"), sym("i64"), [sym("+"), [sym("val->i64"), sym("res")], 11n]],
+          [sym("ss"), sym("i64"), sym("s1")],
+          [sym("nb"), sym("i64"), sym("n1")],
+          [sym("seg"), sym("i64"), 2n]
+        ],
+        [
+          sym("while"),
+          [sym(">"), sym("seg"), 0n],
+          [
+            sym("if"),
+            [sym("u<"), [sym("-"), sym("nb"), 256n], 192n],
+            [
+              sym("let"),
+              [
+                [sym("dp"), sym("ptr"), [sym("i64->ptr"), sym("dd")]],
+                [sym("sp"), sym("ptr"), [sym("i64->ptr"), sym("ss")]],
+                [sym("k"), sym("i64"), [sym("shr"), sym("nb"), 5n]]
+              ],
+              [
+                sym("while"),
+                [sym(">"), sym("k"), 0n],
+                [
+                  sym("vstore"),
+                  [sym("vec"), sym("i8"), 16n],
+                  sym("dp"),
+                  0n,
+                  [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 0n]
+                ],
+                [
+                  sym("vstore"),
+                  [sym("vec"), sym("i8"), 16n],
+                  sym("dp"),
+                  16n,
+                  [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 16n]
+                ],
+                [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 32n]],
+                [sym("set!"), sym("sp"), [sym("ptr+"), sym("sp"), 32n]],
+                [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
+              ],
+              [
+                sym("if"),
+                [sym("!="), [sym("and"), sym("nb"), 16n], 0n],
+                [
+                  sym("progn"),
+                  [
+                    sym("vstore"),
+                    [sym("vec"), sym("i8"), 16n],
+                    sym("dp"),
+                    0n,
+                    [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 0n]
+                  ],
+                  [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 16n]],
+                  [sym("set!"), sym("sp"), [sym("ptr+"), sym("sp"), 16n]]
+                ]
+              ],
+              [
+                sym("if"),
+                [sym("!="), [sym("and"), sym("nb"), 8n], 0n],
+                [
+                  sym("progn"),
+                  [sym("store"), sym("i64"), sym("dp"), 0n, [sym("load"), sym("i64"), sym("sp"), 0n]],
+                  [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 8n]],
+                  [sym("set!"), sym("sp"), [sym("ptr+"), sym("sp"), 8n]]
+                ]
+              ],
+              [
+                sym("if"),
+                [sym("!="), [sym("and"), sym("nb"), 4n], 0n],
+                [
+                  sym("progn"),
+                  [sym("store"), sym("i32"), sym("dp"), 0n, [sym("load"), sym("i32"), sym("sp"), 0n]],
+                  [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 4n]],
+                  [sym("set!"), sym("sp"), [sym("ptr+"), sym("sp"), 4n]]
+                ]
+              ],
+              [
+                sym("if"),
+                [sym("!="), [sym("and"), sym("nb"), 2n], 0n],
+                [
+                  sym("progn"),
+                  [sym("store"), sym("i16"), sym("dp"), 0n, [sym("load"), sym("i16"), sym("sp"), 0n]],
+                  [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 2n]],
+                  [sym("set!"), sym("sp"), [sym("ptr+"), sym("sp"), 2n]]
+                ]
+              ],
+              [
+                sym("if"),
+                [sym("!="), [sym("and"), sym("nb"), 1n], 0n],
+                [sym("store"), sym("i8"), sym("dp"), 0n, [sym("load"), sym("i8"), sym("sp"), 0n]]
+              ]
+            ],
+            [
+              sym("if"),
+              [sym(">"), sym("nb"), 0n],
+              [sym("memcpy"), [sym("i64->ptr"), sym("dd")], [sym("i64->ptr"), sym("ss")], sym("nb")]
+            ]
+          ],
+          [sym("set!"), sym("dd"), [sym("+"), sym("dd"), sym("nb")]],
+          [sym("set!"), sym("ss"), sym("s2")],
+          [sym("set!"), sym("nb"), sym("n2")],
+          [sym("set!"), sym("seg"), [sym("-"), sym("seg"), 1n]]
+        ]
+      ],
+      [
+        sym("let*"),
+        [
+          [sym("p"), sym("i64"), [sym("-"), [sym("val->i64"), sym("res")], 5n]],
+          [sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 8n]],
+          [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]]
+        ],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [sym("=="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n], 248n], 104n],
+            [sym(">"), sym("n"), 0n],
+            [
+              sym("or"),
+              [sym("!="), [sym("tc-load"), sym("arena-depth")], 0n],
+              [
+                sym("u>="),
+                [sym("-"), sym("p"), sym("ns")],
+                [sym("-"), [sym("tc-load"), sym("nursery-end")], sym("ns")]
+              ]
+            ]
+          ],
+          [sym("call-void"), "rt_w1d_vecx_wb_slots", sym("res"), sym("n")]
+        ]
+      ],
+      [sym("ret"), sym("res")]
     ],
     [
       sym("routine"),
@@ -7416,22 +7588,42 @@ function xaAirRtW1dVecxPart01(): unknown {
               ],
               [
                 sym("if"),
-                [sym(">"), sym("ba"), 0n],
                 [
-                  sym("memcpy"),
-                  [sym("i64->ptr"), [sym("+"), sym("p"), 16n]],
-                  [sym("i64->ptr"), [sym("+"), sym("oa"), 16n]],
-                  sym("ba")
-                ]
-              ],
-              [
-                sym("if"),
-                [sym(">"), sym("bb"), 0n],
+                  sym("or"),
+                  [sym("u<"), [sym("-"), sym("ba"), 256n], 192n],
+                  [sym("u<"), [sym("-"), sym("bb"), 256n], 192n]
+                ],
                 [
-                  sym("memcpy"),
-                  [sym("i64->ptr"), [sym("+"), [sym("+"), sym("p"), 16n], sym("ba")]],
-                  [sym("i64->ptr"), [sym("+"), sym("ob"), 16n]],
+                  sym("tailcall"),
+                  "rt_w1d_vecx_fin",
+                  [sym("i64->val"), [sym("or"), sym("p"), 5n]],
+                  [sym("+"), sym("oa"), 16n],
+                  sym("ba"),
+                  [sym("+"), sym("ob"), 16n],
                   sym("bb")
+                ],
+                [
+                  sym("progn"),
+                  [
+                    sym("if"),
+                    [sym(">"), sym("ba"), 0n],
+                    [
+                      sym("memcpy"),
+                      [sym("i64->ptr"), [sym("+"), sym("p"), 16n]],
+                      [sym("i64->ptr"), [sym("+"), sym("oa"), 16n]],
+                      sym("ba")
+                    ]
+                  ],
+                  [
+                    sym("if"),
+                    [sym(">"), sym("bb"), 0n],
+                    [
+                      sym("memcpy"),
+                      [sym("i64->ptr"), [sym("+"), [sym("+"), sym("p"), 16n], sym("ba")]],
+                      [sym("i64->ptr"), [sym("+"), sym("ob"), 16n]],
+                      sym("bb")
+                    ]
+                  ]
                 ]
               ],
               [
@@ -7555,16 +7747,6 @@ function xaAirRtW1dVecxPart02(): unknown {
               ],
               [
                 sym("if"),
-                [sym(">"), sym("bv"), 0n],
-                [
-                  sym("memcpy"),
-                  [sym("i64->ptr"), [sym("+"), sym("p"), 16n]],
-                  [sym("i64->ptr"), [sym("+"), sym("ov"), 16n]],
-                  sym("bv")
-                ]
-              ],
-              [
-                sym("if"),
                 [sym("=="), sym("sub"), 104n],
                 [sym("storex"), sym("val"), sym("pp"), sym("nv"), 8n, 16n, sym("x")],
                 [
@@ -7576,6 +7758,39 @@ function xaAirRtW1dVecxPart02(): unknown {
                     [sym("=="), sym("sh"), 2n],
                     [sym("storex"), sym("i32"), sym("pp"), sym("nv"), 4n, 16n, [sym("trunc"), sym("i32"), sym("lane")]],
                     [sym("storex"), sym("i8"), sym("pp"), sym("nv"), 1n, 16n, [sym("trunc"), sym("i8"), sym("lane")]]
+                  ]
+                ]
+              ],
+              [
+                sym("if"),
+                [sym("u<"), [sym("-"), sym("bv"), 1n], 255n],
+                [
+                  sym("memcpy"),
+                  [sym("i64->ptr"), [sym("+"), sym("p"), 16n]],
+                  [sym("i64->ptr"), [sym("+"), sym("ov"), 16n]],
+                  sym("bv")
+                ],
+                [
+                  sym("if"),
+                  [sym("u<"), [sym("-"), sym("bv"), 256n], 192n],
+                  [
+                    sym("tailcall"),
+                    "rt_w1d_vecx_fin",
+                    [sym("i64->val"), [sym("or"), sym("p"), 5n]],
+                    [sym("+"), sym("ov"), 16n],
+                    sym("bv"),
+                    0n,
+                    0n
+                  ],
+                  [
+                    sym("if"),
+                    [sym(">"), sym("bv"), 0n],
+                    [
+                      sym("memcpy"),
+                      [sym("i64->ptr"), [sym("+"), sym("p"), 16n]],
+                      [sym("i64->ptr"), [sym("+"), sym("ov"), 16n]],
+                      sym("bv")
+                    ]
                   ]
                 ]
               ],
@@ -7697,12 +7912,35 @@ function xaAirRtW1dVecxPart03(): unknown {
                 ],
                 [
                   sym("if"),
-                  [sym(">"), sym("nb"), 0n],
+                  [sym("u<"), [sym("-"), sym("nb"), 1n], 255n],
                   [
                     sym("memcpy"),
                     [sym("i64->ptr"), [sym("+"), sym("p"), 16n]],
                     [sym("i64->ptr"), [sym("+"), [sym("+"), sym("ov"), 16n], [sym("shl"), sym("lo"), sym("sh")]]],
                     sym("nb")
+                  ],
+                  [
+                    sym("if"),
+                    [sym("u<"), [sym("-"), sym("nb"), 256n], 192n],
+                    [
+                      sym("tailcall"),
+                      "rt_w1d_vecx_fin",
+                      [sym("i64->val"), [sym("or"), sym("p"), 5n]],
+                      [sym("+"), [sym("+"), sym("ov"), 16n], [sym("shl"), sym("lo"), sym("sh")]],
+                      sym("nb"),
+                      0n,
+                      0n
+                    ],
+                    [
+                      sym("if"),
+                      [sym(">"), sym("nb"), 0n],
+                      [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), [sym("+"), sym("p"), 16n]],
+                        [sym("i64->ptr"), [sym("+"), [sym("+"), sym("ov"), 16n], [sym("shl"), sym("lo"), sym("sh")]]],
+                        sym("nb")
+                      ]
+                    ]
                   ]
                 ],
                 [
