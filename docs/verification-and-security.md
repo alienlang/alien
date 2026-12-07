@@ -305,20 +305,24 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across the repository (`bench/verify/**/*.lean`), **50** Lean 4 files prove **3,565 public / 4,091 total theorems** with **`0 sorry`** and **`0 axiom`**. `make verify` runs the core suites and live compiler gates together with `make verify-acr`, `make verify-ml`, and `make verify-crypto`:
+Across `bench/verify/**/*.lean` (excluding negative compiler-refutation fixtures `*_neg_*.lean`), **63** Lean 4 proof files prove **4,475 public / 5,190 total theorems** with **`0 sorry`** and **`0 axiom`**. `make verify` runs the core suites and live compiler gates together with `make verify-acr`, `make verify-ml`, `make verify-crypto-lean`, `make verify-crypto`, `make verify-mvc`, and `make verify-wave6`:
 
 | Subsystem | Directory / Files | Files | Public Theorems | Total Theorems | Make Target / Notes |
 |---|---|---:|---:|---:|---|
-| **Core Security, Opt, Macro, Compiler, GC & Actor Suites** | [`bench/verify/`](../bench/verify/) (`alien_{security_invariants,opt_rules,macro_proofs,compiler_proofs,actor_sandbox_proofs,gc_hamt_proofs}.lean`) | 6 | 482 | 802 | `make verify` (core suites) |
+| **Core Security, Opt, Macro, Compiler, GC & Actor Suites** | [`bench/verify/`](../bench/verify/) (`alien_{security_invariants,opt_rules,macro_proofs,compiler_proofs,actor_sandbox_proofs,gc_hamt_proofs}.lean`) | 6 | 512 | 844 | `make verify` (core suites) |
 | **Core Extracted Targets & C Model** | [`bench/verify/`](../bench/verify/) (`contracts_demo.lean`, `c_model_proofs.lean`, `alien_extracted.lean`, `alien_proofs.lean`) | 4 | 64 | 64 | `make verify` (Workload 5 & contract demo) |
-| **ACR Green-Actor Runtime** | [`bench/verify/acr/`](../bench/verify/acr/) (`A64PreemptSafe`, `AcrProtocols`, `CrdtSec`, `DirectHandoff`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `SessionSafety`, `SlabDetachment`, `UringPbufSafety`, `UringSendZcSafety`) | 12 | 781 | 863 | `make verify-acr` (also run by `make verify`) |
-| **Cryptography & TLS/ASN.1** | [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhashAesProofs`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `P256*`, `Poly1305*`, `Scalar25519*`, `TlsAndAsn1Proofs`) | 21 | [Inventory](CRYPTO-AUDIT-SCOPE.md#4-lean-4-proof-inventory-extraction-vs-reference-model) | [Inventory](CRYPTO-AUDIT-SCOPE.md#4-lean-4-proof-inventory-extraction-vs-reference-model) | `make verify-crypto` (also run by `make verify`; details in [Cryptography](CRYPTOGRAPHY.md)) |
-| **AlienWeb Safety** | [`bench/verify/web/AlienWebSafety.lean`](../bench/verify/web/AlienWebSafety.lean) | 1 | 153 | 163 | `make test-web` / `run_verify.aln --verify-acr-file` |
+| **ACR Green-Actor Runtime** | [`bench/verify/acr/`](../bench/verify/acr/) (`A64PreemptSafe`, `AcrProtocols`, `CrdtSec`, `DirectHandoff`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `SessionSafety`, `SlabDetachment`, `UringPbufSafety`, `UringSendZcSafety`) | 12 | 781 | 873 | `make verify-acr` (also run by `make verify`) |
+| **Cryptography & TLS/ASN.1** | [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `P256*`, `Poly1305*`, `QuicTlsStateProofs`, `Scalar25519*`, `TlsAndAsn1Proofs`) | 24 | 1,870 | 2,000 | `make verify-crypto` (also run by `make verify`; breakdown in [Crypto Audit Scope](CRYPTO-AUDIT-SCOPE.md#4-lean-4-proof-inventory-extraction-vs-reference-model) and [Cryptography](CRYPTOGRAPHY.md)) |
+| **AlienWeb Safety** | [`bench/verify/web/`](../bench/verify/web/) (`AlienWebSafety.lean`, `AlienWebWave6Safety.lean`) | 2 | 347 | 357 | `make test-web` / `make verify-wave6` (also run by `make verify`) |
 | **Alien-ML** | [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`) | 3 | 143 | 143 | `make verify-ml` (also run by `make verify`) |
-| **AlienMVC Safety** | [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean) | 1 | 128 | 128 | `run_verify.aln --verify-acr-file` |
-| **AlienDB Safety** | [`bench/verify/db/AlienDbSafety.lean`](../bench/verify/db/AlienDbSafety.lean) | 1 | 107 | 129 | `run_verify.aln --verify-acr-file` |
-| **AlienDW Optimizer** | [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) | 1 | 60 | 64 | `run_verify.aln --verify-acr-file` |
-| **Total** | `bench/verify/**/*.lean` | **50** | **3,565** | **4,091** | **`0 sorry`, `0 axiom`** |
+| **AlienMVC Safety** | [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean) | 1 | 143 | 143 | `make verify-mvc` (also run by `make verify`) |
+| **AlienDB Safety** | [`bench/verify/db/AlienDbSafety.lean`](../bench/verify/db/AlienDbSafety.lean) | 1 | 212 | 298 | `run_verify.aln --verify-acr-file` (+ 10 extracted contracts via `--verify`) |
+| **AlienDW Optimizer** | [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) | 1 | 86 | 90 | `run_verify.aln --verify-acr-file` |
+| **AlienOS Layer-0 Microkernel** | [`bench/verify/os/`](../bench/verify/os/) (`AlienOSModel`, `CapProofs`, `FrameProofs`, `IpcProofs`, `KernelInvariants`, `MovePageProofs`) | 6 | 164 | 199 | `make verify-os` (see [AlienOS Formal Verification](ALIEN-OS-FORMAL.md)) |
+| **AlienPrivacy** | [`bench/verify/privacy/`](../bench/verify/privacy/) (`AlienPicPrivacyCert`, `PrivacyPolicyExtracted`, `PrivacySafety`) | 3 | 153 | 179 | `run_verify.aln --verify-acr-file` (see [Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)) |
+| **Total** | `bench/verify/**/*.lean` | **63** | **4,475** | **5,190** | **`0 sorry`, `0 axiom`** |
+
+Library-local Lean 4 proofs also live alongside their modules in [`lib/exp/browser/`](../lib/exp/browser/) and [`lib/exp/touch/`](../lib/exp/touch/).
 
 ---
 
