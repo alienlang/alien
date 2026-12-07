@@ -2734,6 +2734,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/pgm/alien_arm.aln",
+        "bench/pgm/run.aln",
         "bench/ssm/alien_arm.aln",
         "bench/ssm/run.aln",
         "bench/ecc/alien_arm.aln",
@@ -2889,6 +2891,8 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_pgm_hmm_crf_test.aln",
+        "tests/exp_pgm_hmm_crf_edge_test.aln",
         "tests/exp_ssm_kalman_test.aln",
         "tests/exp_ssm_kalman_edge_test.aln",
         "tests/exp_ssm_kalman_review_test.aln",
@@ -4116,6 +4120,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-orbital-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["orbital"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-pgm-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["pgm"]),
             EnvS,
             Wd,
             nil
