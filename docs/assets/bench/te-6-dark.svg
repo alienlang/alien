@@ -6,25 +6,25 @@
   <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#f0f6fc">TechEmpower: /json p50 Latency</text>
   <text x="16.0" y="39.0" font-size="10" fill="#94a3b8">Median latency (us) · Lower is better</text>
   <text x="16.0" y="58.0" font-size="10.6" font-weight="700" fill="#f0f6fc">AlienWeb</text>
-  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#2dd4bf">116 us</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#2dd4bf">169 us</text>
   <rect x="16.0" y="63.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="63.5" width="34.3" height="9.5" rx="3" fill="#2dd4bf"/>
+  <rect x="16.0" y="63.5" width="52.6" height="9.5" rx="3" fill="#2dd4bf"/>
   <text x="16.0" y="86.0" font-size="10.6" font-weight="600" fill="#94a3b8">Bun</text>
-  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">158 us</text>
+  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">177 us</text>
   <rect x="16.0" y="91.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="91.5" width="46.7" height="9.5" rx="3" fill="#f59e0b"/>
+  <rect x="16.0" y="91.5" width="55.0" height="9.5" rx="3" fill="#f59e0b"/>
   <text x="16.0" y="114.0" font-size="10.6" font-weight="600" fill="#94a3b8">Go</text>
-  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">292 us</text>
+  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">355 us</text>
   <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="119.5" width="86.1" height="9.5" rx="3" fill="#38bdf8"/>
+  <rect x="16.0" y="119.5" width="110.2" height="9.5" rx="3" fill="#38bdf8"/>
   <text x="16.0" y="142.0" font-size="10.6" font-weight="600" fill="#94a3b8">Node.js</text>
-  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">277 us</text>
+  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">368 us</text>
   <rect x="16.0" y="147.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="147.5" width="81.8" height="9.5" rx="3" fill="#4ade80"/>
+  <rect x="16.0" y="147.5" width="114.2" height="9.5" rx="3" fill="#4ade80"/>
   <text x="16.0" y="170.0" font-size="10.6" font-weight="600" fill="#94a3b8">Python (SQLite)</text>
-  <text x="370.0" y="170.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">1.20 ms</text>
+  <text x="370.0" y="170.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">1.14 ms</text>
   <rect x="16.0" y="175.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
   <rect x="16.0" y="175.5" width="354.0" height="9.5" rx="3" fill="#818cf8"/>
   <rect x="16.0" y="208.0" width="354.0" height="21" rx="4" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.8"/>
-  <text x="193.0" y="222.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">AlienWeb p50: 1.36x lower vs Bun · 2.51x vs Go</text>
+  <text x="193.0" y="222.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">AlienWeb p50: 1.05x lower vs Bun · 2.10x vs Go</text>
 </svg>
