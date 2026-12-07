@@ -51,7 +51,10 @@
 ;; `pred` (`xa-ref-ret-pred-form-p`) is a refinement whose head keeps the parameters and `result` in scope too
 ;; (`xa-mod-rw-type-lex`): qualified with an empty scope, a parameter `lim` read by
 ;; `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`. A one-field `(record (:a Foo))` is no
-;; `(T pred)` either: its field rewritten as a predicate expression, a parameter `Foo` hid the module type `m/Foo`.
+;; `(T pred)` either: its field rewritten as a predicate expression, a parameter `Foo` hid the module type `m/Foo`. A type
+;; application keeps that scope as well, so a container's element spec still reads a parameter `lim` in `-> (vec (i64 p
+;; (funcall lim p)))`, and a container whose element types reach a spec (`xa-mod-ctr-spec-p`) is that type even when the
+;; spec reads `result`: as a predicate, `(i64 p (> p (len result)))` had its binder `p` qualified like a module helper.
 (def xa-mod-rw-ret-sig (rawret lex env)
   (let ((typmap (xa-mod-all-types-env env))
         (fntps (xa-nth-safe 11 env)))
@@ -75,13 +78,12 @@
                (xa-mod-rw-type-lex rawret fntps env (if (xa-str-in ts "values" "?" "record" "!record") rlex nil))
                (let ((ar (xa-mod-type-arity t0 env)))
                  (if (or
-                       (and (not (null ar))
-                         (equal ar 1)
-                         (null ment-res))
-                       (and (or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec") (equal ts "future") (equal ts "pid"))
+                       (and (not (null ar)) (equal ar 1) (null ment-res))
+                       (and (xa-str-in ts "list" "vec" "pvec" "!vec" "future" "pid")
                          (null ment-res)
-                         (null (xa-ret-pred-head-ctx-p p0 (list 'env env)))))
-                   (xa-mod-rw-type rawret fntps env)
+                         (null (xa-ret-pred-head-ctx-p p0 (list 'env env))))
+                       (xa-mod-ctr-spec-p rawret fntps env))
+                   (xa-mod-rw-type-lex rawret fntps env rlex)
                    (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))))))
           (t
            (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))))
