@@ -17,6 +17,7 @@
       "bench/physio_pk/alien_arm.aln" "bench/physio_pk/run.aln"
       "bench/cosmo_star/alien_arm.aln" "bench/cosmo_star/run.aln"
       "bench/gnss_nav/alien_arm.aln" "bench/gnss_nav/run.aln"
+      "bench/pelec_motor/alien_arm.aln" "bench/pelec_motor/run.aln"
       "bench/flight_dyn/alien_arm.aln" "bench/flight_dyn/run.aln"
       "bench/mat_constit/alien_arm.aln" "bench/mat_constit/run.aln"
       "bench/vib_rotor/alien_arm.aln" "bench/vib_rotor/run.aln"
@@ -360,6 +361,7 @@
       "tests/physio_pk_test.aln" "tests/physio_pk_edge_test.aln" "tests/physio_pk_scale_test.aln"
       "tests/cosmo_star_test.aln" "tests/cosmo_star_edge_test.aln"
       "tests/gnss_nav_test.aln" "tests/gnss_nav_edge_test.aln" "tests/gnss_nav_review_test.aln"
+      "tests/pelec_motor_test.aln" "tests/pelec_motor_edge_test.aln" "tests/pelec_motor_review_test.aln"
       "tests/geotech_test.aln" "tests/geotech_edge_test.aln" "tests/geotech_review_test.aln"
       "tests/quant_test.aln" "tests/quant_hostile_test.aln" "tests/quant_regress_test.aln"))
 
@@ -554,6 +556,7 @@
       (pkg-job "lib-physio-pk-test" (list "physio_pk"))
       (pkg-job "lib-cosmo-star-test" (list "cosmo_star"))
       (pkg-job "lib-gnss-nav-test" (list "gnss_nav"))
+      (pkg-job "lib-pelec-motor-test" (list "pelec_motor"))
       (pkg-job "lib-geotech-test" (list "geotech"))
       (pkg-job "lib-prob-test" (list "prob"))
       (pkg-job "lib-bayes-nuts-test" (list "bayes_nuts"))
