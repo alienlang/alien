@@ -201,6 +201,29 @@ function xaireCallRt(rname, vals, st) {
           xaireOkStar((fv(xaireRtUnboxF64(head(rs), dgen, mem)))(), [true, [xaireMkF64(fv)]])
         );
       }
+      case "rt_b_f64_vec_axpy_u":
+      case "rt_fbip_f64_vec_axpy_u":
+      case "rt_b_f64_vec_scale_u":
+      {
+        const scaleP = al_equal(rname, "rt_b_f64_vec_scale_u");
+        const bname = (al_truthy(scaleP) ? "rt_b_f64_vec_scale" : "rt_b_f64_vec_axpy");
+        const fv = (
+          (xaireListLen(vals) === (al_truthy(scaleP) ? 2n : 3n))
+            ? xaireUnwrapF64(nth((al_truthy(scaleP) ? 1n : 0n), vals))
+            : null
+        );
+        if ((!f64p(fv))) {
+          return xaireTrap("type", (rname + " expects its operands and an f64 scalar"));
+        } else {
+          const bv = xaireWrapArena(fv, astk);
+          return xaireCallPackedRt(
+            bname,
+            xairePackedRtSpec(bname),
+            (al_truthy(scaleP) ? [head(vals), bv] : cons(bv, tail(vals))),
+            st
+          );
+        }
+      }
       case "rt_val_to_i64":
       case "rt_val_to_raw_i64":
       {
