@@ -104,6 +104,8 @@ typedef struct {
     CUstream done_stream;
     CUevent pipe_ev[2]; /* completion of the staged upload/download piece in each half */
     int arena_pin;      /* ALIEN_ML_BULK_PIN_ARENA: 0 unread, 1 register, 2 stage, 3 pageable */
+    int arena_prealloc; /* ALIEN_ML_BULK_PREALLOC: 0 unread, 1 fallocate 2 MiB THP, 2 off */
+    int direct_cg;      /* ALIEN_ML_BULK_DIRECT_CG: 0 unread, 1 direct cg_out_bufs D2H, 2 off */
     bool d2h_pending;   /* an async DOWNLOAD_MULTI_ARENA_ASYNC is in flight on d2h_stream */
     size_t d2h_pending_size;
     uint64_t d2h_pending_token;
@@ -118,6 +120,7 @@ typedef struct {
     uint8_t *base;
     int fd;
     size_t registered;
+    size_t prealloc;
     uint64_t last_ticket;
 } RtBulkArena;
 
@@ -139,7 +142,9 @@ static uint64_t rt_bulk_ulbuf_seq;
 static uint64_t rt_bulk_ulbuf_lru;
 static uint64_t rt_bulk_ring_ticket;
 static uint64_t rt_bulk_dl_seq; /* last download stamp; monotonic for the daemon's lifetime */
-#define RT_BULK_ARENA_SIZE (RT_BULK_CAP + 65536u) /* room for a ticket and page alignment */
+#define RT_BULK_HUGE_ALIGN (2u * 1024u * 1024u)
+#define RT_BULK_PREALLOC_INIT (16u * 1024u * 1024u)
+#define RT_BULK_ARENA_SIZE (RT_BULK_CAP + RT_BULK_HUGE_ALIGN) /* 2 MiB-aligned room for ticket + 64 MiB */
 #define RT_BULK_TABLE (8u + RT_BULK_COUNT * RT_BULK_DESC)
 
 /* The RPC daemon serves one RtState on one thread. Never used by the multi-session FFI library. */
@@ -294,25 +299,77 @@ static uint8_t *rt_bulk_pin(RtState *st, size_t want, bool upload) {
     return p->ptr;
 }
 
-/* A sealed memfd acts like tmpfs but cannot be resized through the peer's descriptor. No pages
- * are committed by the size negotiation. Publish the daemon's live fd under the private session dir. */
-static bool rt_bulk_arena_open(RtState *st, bool upload) {
+/* Pre-allocate 2 MiB tmpfs THP hugepages via fallocate BEFORE any 4 KiB fault or pwrite can split
+ * them, so cuMemHostRegister pins contiguous 2 MiB DMA segments (PCIe line-rate H2D/D2H). Best-effort:
+ * falls back cleanly to standard 4 KiB memfd pages on ENOSYS/EOPNOTSUPP/ENOSPC or CPU-only daemons. */
+static void rt_bulk_arena_prealloc(const RtState *st, int fd, size_t *prealloc, size_t want) {
+#if defined(__linux__) && defined(SYS_fallocate)
+    if (!st->is_cuda || fd < 0 || want <= *prealloc) return;
+    RtBulkStage *p = &rt_bulk_stage;
+    if (!p->arena_prealloc) {
+        const char *e = getenv("ALIEN_ML_BULK_PREALLOC");
+        p->arena_prealloc = (e && strcmp(e, "0") == 0) ? 2 : 1;
+    }
+    if (p->arena_prealloc >= 2) return;
+    if (want > RT_BULK_ARENA_SIZE) want = RT_BULK_ARENA_SIZE;
+    size_t target = (want + RT_BULK_HUGE_ALIGN - 1u) & ~(size_t)(RT_BULK_HUGE_ALIGN - 1u);
+    if (target > RT_BULK_ARENA_SIZE) target = RT_BULK_ARENA_SIZE;
+    if (target <= *prealloc) return;
+    if (syscall(SYS_fallocate, fd, 0, (off_t)*prealloc, (off_t)(target - *prealloc)) == 0) {
+        *prealloc = target;
+    }
+#else
+    (void)st;
+    (void)fd;
+    (void)prealloc;
+    (void)want;
+#endif
+}
+
+/* Best-effort THP hugepage hint for hosts with shmem_enabled=advise. */
+static void rt_bulk_arena_advise(const RtState *st, void *base) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (!st->is_cuda || !base) return;
+    RtBulkStage *p = &rt_bulk_stage;
+    if (!p->arena_prealloc) {
+        const char *e = getenv("ALIEN_ML_BULK_PREALLOC");
+        p->arena_prealloc = (e && strcmp(e, "0") == 0) ? 2 : 1;
+    }
+    if (p->arena_prealloc == 1) (void)madvise(base, RT_BULK_ARENA_SIZE, MADV_HUGEPAGE);
+#else
+    (void)st;
+    (void)base;
+#endif
+}
+
+/* A sealed memfd acts like tmpfs but cannot be resized through the peer's descriptor. On CUDA
+ * daemons, pre-allocate 2 MiB tmpfs THP pages before sealing so DMA runs at PCIe line rate. */
+static bool rt_bulk_arena_open(RtState *st, bool upload, size_t hint_cap) {
 #if defined(__linux__) && defined(MFD_ALLOW_SEALING) && defined(F_ADD_SEALS)
     RtBulkArena *a = upload ? &rt_bulk_arena_in : &rt_bulk_arena_out;
     const char *name = upload ? RT_BULK_ARENA_IN : RT_BULK_ARENA_OUT;
-    if (a->base) return true;
+    if (a->base) {
+        if (hint_cap > 0) rt_bulk_arena_prealloc(st, a->fd, &a->prealloc, hint_cap + RT_BULK_TICKET);
+        return true;
+    }
     int fd = memfd_create("alien-ml-bulk", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) return false;
     void *base = MAP_FAILED;
+    size_t pre = 0;
     char target[64];
     snprintf(target, sizeof(target), "/proc/%ld/fd/%d", (long)getpid(), fd);
-    if (fchmod(fd, 0600) == 0 && ftruncate(fd, RT_BULK_ARENA_SIZE) == 0 &&
-        fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0) {
-        base = mmap(NULL, RT_BULK_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (base != MAP_FAILED && symlinkat(target, st->dir_fd, name) == 0) {
-            a->fd = fd;
-            a->base = base;
-            return true;
+    if (fchmod(fd, 0600) == 0 && ftruncate(fd, RT_BULK_ARENA_SIZE) == 0) {
+        size_t init_pre = hint_cap > 0 ? hint_cap + RT_BULK_TICKET : RT_BULK_PREALLOC_INIT;
+        rt_bulk_arena_prealloc(st, fd, &pre, init_pre);
+        if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0) {
+            base = mmap(NULL, RT_BULK_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (base != MAP_FAILED) rt_bulk_arena_advise(st, base);
+            if (base != MAP_FAILED && symlinkat(target, st->dir_fd, name) == 0) {
+                a->fd = fd;
+                a->base = base;
+                a->prealloc = pre;
+                return true;
+            }
         }
     }
     if (base != MAP_FAILED) (void)munmap(base, RT_BULK_ARENA_SIZE);
@@ -320,6 +377,7 @@ static bool rt_bulk_arena_open(RtState *st, bool upload) {
 #else
     (void)st;
     (void)upload;
+    (void)hint_cap;
 #endif
     return false;
 }
@@ -345,7 +403,7 @@ static void rt_bulk_ulbuf_reap(RtState *st) {
 }
 
 /* Allocate a fresh caller-owned sealed memfd for one UlBuf, completely isolated from other UlBufs. */
-static bool rt_bulk_ulbuf_open(RtState *st, uint64_t *out_id) {
+static bool rt_bulk_ulbuf_open(RtState *st, uint64_t *out_id, size_t hint_cap) {
 #if defined(__linux__) && defined(MFD_ALLOW_SEALING) && defined(F_ADD_SEALS)
     rt_bulk_ulbuf_reap(st);
     RtBulkUlBuf *slot = NULL;
@@ -364,19 +422,25 @@ static bool rt_bulk_ulbuf_open(RtState *st, uint64_t *out_id) {
     char target[64];
     snprintf(target, sizeof(target), "/proc/%ld/fd/%d", (long)getpid(), fd);
     void *base = MAP_FAILED;
-    if (fchmod(fd, 0600) == 0 && ftruncate(fd, RT_BULK_ARENA_SIZE) == 0 &&
-        fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0) {
-        base = mmap(NULL, RT_BULK_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (base != MAP_FAILED && symlinkat(target, st->dir_fd, name) == 0) {
-            memset(slot, 0, sizeof(*slot));
-            slot->arena.fd = fd;
-            slot->arena.base = base;
-            slot->id = uid;
-            slot->lru_tick = ++rt_bulk_ulbuf_lru;
-            memcpy(slot->name, name, sizeof(slot->name));
-            slot->active = true;
-            *out_id = uid;
-            return true;
+    size_t pre = 0;
+    if (fchmod(fd, 0600) == 0 && ftruncate(fd, RT_BULK_ARENA_SIZE) == 0) {
+        size_t init_pre = hint_cap > 0 ? hint_cap + RT_BULK_TICKET : RT_BULK_PREALLOC_INIT;
+        rt_bulk_arena_prealloc(st, fd, &pre, init_pre);
+        if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0) {
+            base = mmap(NULL, RT_BULK_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (base != MAP_FAILED) rt_bulk_arena_advise(st, base);
+            if (base != MAP_FAILED && symlinkat(target, st->dir_fd, name) == 0) {
+                memset(slot, 0, sizeof(*slot));
+                slot->arena.fd = fd;
+                slot->arena.base = base;
+                slot->arena.prealloc = pre;
+                slot->id = uid;
+                slot->lru_tick = ++rt_bulk_ulbuf_lru;
+                memcpy(slot->name, name, sizeof(slot->name));
+                slot->active = true;
+                *out_id = uid;
+                return true;
+            }
         }
     }
     if (base != MAP_FAILED) (void)munmap(base, RT_BULK_ARENA_SIZE);
@@ -384,6 +448,7 @@ static bool rt_bulk_ulbuf_open(RtState *st, uint64_t *out_id) {
 #else
     (void)st;
     (void)out_id;
+    (void)hint_cap;
 #endif
     return false;
 }
@@ -432,6 +497,7 @@ static bool rt_bulk_arena_pin_one(RtState *st, RtBulkArena *a, size_t want, bool
     size_t cap = 16u * 1024u * 1024u;
     while (cap < want && cap < RT_BULK_CAP) cap *= 2u;
     if (cap < want) cap = RT_BULK_ARENA_SIZE;
+    rt_bulk_arena_prealloc(st, a->fd, &a->prealloc, cap);
     if (a->registered && p->unreg(a->base) != CUDA_SUCCESS) return false;
     a->registered = 0;
     if (p->reg(a->base, cap, RT_PIN_PORTABLE) != CUDA_SUCCESS) return false;
@@ -1344,9 +1410,13 @@ static bool rt_bulk_ul_pipe_ok(const RtState *st, const RtBulkBatch *b) {
 
 /* Submit a large pinned H2D on the dedicated h2d_stream, fencing against st->cu.stream / d2h_stream
  * whenever any target slot may still be in use by in-flight compute or async D2H (zero WAR race),
- * while overlapping freely on idle double-buffered slots. Hands off to st->cu.stream via h2d_done_ev
- * and joins only h2d_done_ev so the upload arena is reusable on return. */
-static const char *rt_bulk_copy_h2d_overlap(RtState *st, const RtBulkBatch *b, const uint8_t *buf, bool into) {
+ * while overlapping freely on idle double-buffered slots. Hands off to st->cu.stream via h2d_done_ev.
+ * When defer_join is false, joins h2d_done_ev before returning; when true, returns *out_ev so the
+ * caller can launch compute on st->cu.stream first and join h2d_done_ev before replying. */
+static const char *rt_bulk_copy_h2d_overlap_ex(RtState *st, const RtBulkBatch *b, const uint8_t *buf, bool into,
+                                               bool defer_join, CUevent *out_ev, uint64_t *out_wait_epoch) {
+    if (out_ev) *out_ev = NULL;
+    if (out_wait_epoch) *out_wait_epoch = 0;
     if (st->has_user_streams) return RT_BULK_PIPE_NA;
     CUstream h2d_s = NULL;
     CUevent h2d_ev = NULL, d2h_done_ev = NULL, comp_ev = NULL;
@@ -1405,12 +1475,18 @@ static const char *rt_bulk_copy_h2d_overlap(RtState *st, const RtBulkBatch *b, c
     if (rc == CUDA_SUCCESS) rc = st->cu.cuEventRecord(h2d_ev, h2d_s);
     if (rc == CUDA_SUCCESS) rc = rt_streams_wait_event(st, st->cu.stream, h2d_ev);
     if (rc == CUDA_SUCCESS) {
+        if (defer_join) {
+            if (need_comp_wait) st->comp_epoch = wait_epoch + 1u;
+            if (out_ev) *out_ev = h2d_ev;
+            if (out_wait_epoch) *out_wait_epoch = need_comp_wait ? wait_epoch : 0;
+            return NULL;
+        }
         rc = st->cu.cuEventSynchronize(h2d_ev);
         if (rc == CUDA_SUCCESS) {
             st->cuda_syncs++;
             if (need_comp_wait && wait_epoch > st->comp_completed_epoch) {
                 st->comp_completed_epoch = wait_epoch;
-                st->comp_epoch = wait_epoch + 1u;
+                if (st->comp_epoch <= wait_epoch) st->comp_epoch = wait_epoch + 1u;
             }
             return NULL;
         }
@@ -1418,6 +1494,11 @@ static const char *rt_bulk_copy_h2d_overlap(RtState *st, const RtBulkBatch *b, c
     if (st->cu.cuStreamSynchronize(h2d_s) != CUDA_SUCCESS || (into && queued) || !rt_bulk_cuda_rejected(rc))
         st->poisoned = true;
     return st->poisoned ? "ERR_SESSION_POISONED bulk overlap upload failed" : "ERR_CUDA bulk overlap upload rejected";
+}
+
+/* Synchronous wrapper for UPLOAD_MULTI_INTO_ARENA_OVERLAP. */
+static const char *rt_bulk_copy_h2d_overlap(RtState *st, const RtBulkBatch *b, const uint8_t *buf, bool into) {
+    return rt_bulk_copy_h2d_overlap_ex(st, b, buf, into, false, NULL, NULL);
 }
 
 /* Prepare all new slots before copying and unwind only slots this request actually allocated. */
@@ -2106,12 +2187,16 @@ static bool rt_bulk_pipe_dl_finish(RtState *st, bool async) {
 }
 
 /* Copy this step's in-place upload. sync and small frames go in order on st->cu.stream (no join for a
- * registered UlBuf in sync mode: the final join covers it); a large pipe frame overlaps on h2d_stream. */
-static const char *rt_bulk_fused_upload(RtState *st, RtBulkBatch *b, uint8_t *buf, bool pinned, bool pipe) {
+ * registered UlBuf in sync mode: the final join covers it); a large pipe frame overlaps on h2d_stream
+ * and defers its h2d_ev join until after the plan launch so compute starts with zero CPU wakeup lag. */
+static const char *rt_bulk_fused_upload_ex(RtState *st, RtBulkBatch *b, uint8_t *buf, bool pinned, bool pipe,
+                                           CUevent *h2d_ev, uint64_t *h2d_wait_epoch) {
+    if (h2d_ev) *h2d_ev = NULL;
+    if (h2d_wait_epoch) *h2d_wait_epoch = 0;
     const char *err = RT_BULK_PIPE_NA;
     bool dev = rt_bulk_device_only(st, b);
     if (pipe && pinned && dev && b->size > RT_BULK_INLINE) {
-        err = rt_bulk_copy_h2d_overlap(st, b, buf, true);
+        err = rt_bulk_copy_h2d_overlap_ex(st, b, buf, true, h2d_ev != NULL, h2d_ev, h2d_wait_epoch);
     } else if (!pipe && pinned && dev && st->cu.stream) {
         bool queued = false;
         CUresult rc = rt_bulk_dma_enqueue(st, b, buf, true, st->cu.stream, &queued);
@@ -2125,6 +2210,10 @@ static const char *rt_bulk_fused_upload(RtState *st, RtBulkBatch *b, uint8_t *bu
     }
     if (err == RT_BULK_PIPE_NA) err = rt_bulk_copy(st, b, buf, true, pinned, true);
     return err;
+}
+
+static const char *rt_bulk_fused_upload(RtState *st, RtBulkBatch *b, uint8_t *buf, bool pinned, bool pipe) {
+    return rt_bulk_fused_upload_ex(st, b, buf, pinned, pipe, NULL, NULL);
 }
 
 /* Run the plan through PLAN_RUN ASYNC with the result sink armed; on success *n_out output handles
@@ -2225,13 +2314,143 @@ static void rt_bulk_fused_fail_str(RtState *st, int fd, uint64_t id, const char 
     rt_bulk_fused_fail(st, fd, id, 0, code, sp ? sp + 1 : "bulk error");
 }
 
+/* Enqueue D2H directly from explicit device pointers (e.g. pl->cg_out_bufs) into a pinned arena. */
+static CUresult rt_bulk_dma_d2h_ptrs(RtState *st, const RtBulkBatch *b, const CUdeviceptr *src_ptrs,
+                                     uint8_t *buf, CUstream s, bool *queued) {
+    CUdeviceptr srcs[RT_BULK_COUNT], dsts[RT_BULK_COUNT];
+    size_t sizes[RT_BULK_COUNT], n = 0;
+    for (size_t i = 0; i < b->count; ++i) {
+        const RtBulkEntry *e = &b->entries[i];
+        if (!e->bytes) continue;
+        srcs[n] = src_ptrs[i];
+        dsts[n] = (CUdeviceptr)(uintptr_t)(buf + e->off);
+        sizes[n++] = e->bytes;
+    }
+    *queued = false;
+    if (!n) return CUDA_SUCCESS;
+    if (n > 1u && rt_bulk_stage.copy_batch) {
+        RtBulkCopyAttrs attr = {.order = 1};
+        size_t first = 0;
+        CUresult rc = rt_bulk_stage.copy_batch(dsts, srcs, sizes, n, &attr, &first, 1, s);
+        if (rc == CUDA_SUCCESS || !rt_bulk_cuda_rejected(rc)) {
+            *queued = true;
+            return rc;
+        }
+        rt_bulk_stage.copy_batch = NULL;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        CUresult rc = st->cu.cuMemcpyDtoHAsync_v2((void *)(uintptr_t)dsts[i], srcs[i], sizes[i], s);
+        if (rc != CUDA_SUCCESS) return rc;
+        *queued = true;
+    }
+    return CUDA_SUCCESS;
+}
+
+/* CR10-W4 direct zero-copy sync fast path: when the plan already has a matching live CUDA Graph,
+ * enqueue H2D -> stage_inputs (0-op when bound) -> cuGraphLaunch -> D2H directly from pl->cg_out_bufs
+ * into the pinned DlBuf on st->cu.stream and join once. Eliminates rt_alloc_slot, the D2D output copy
+ * (e.g. 13.6 MB at TBE26 B=2048), rt_free_slot_idx, and PLAN_RUN token re-parsing. Returns false with
+ * zero state mutation whenever any precondition misses, falling back to handle_plan_run cleanly. */
+static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBulkBatch *b, uint8_t *buf,
+                                         bool pinned, char **ptoks, int nptoks) {
+    RtBulkStage *g = &rt_bulk_stage;
+    if (!g->direct_cg) {
+        const char *e = getenv("ALIEN_ML_BULK_DIRECT_CG");
+        g->direct_cg = (e && strcmp(e, "0") == 0) ? 2 : 1;
+    }
+    if (g->direct_cg >= 2 || !st->is_cuda || !st->cu.loaded || st->cu.is_capturing || !st->cu.stream ||
+        !rt_plan_async_allowed(st) || !pinned || !rt_bulk_device_only(st, b) || nptoks < 2)
+        return false;
+    int plan_id = 0;
+    uint64_t ni = 0;
+    RtCompiledPlan *pl = NULL;
+    if (!rt_parse_int(ptoks[0], &plan_id) || !(pl = rt_plan_lookup(st, plan_id))) return false;
+    if (!rt_parse_u64(ptoks[1], &ni) || ni > RT_PLAN_MAX_IO || ni != (uint64_t)pl->n_inputs ||
+        nptoks != 2 + (int)ni)
+        return false;
+    if (pl->has_paged_append || !pl->cgraph_enable || pl->cg_disabled || !pl->cg_captured ||
+        pl->cg_bind_pending || pl->cg_n_out <= 0 || (unsigned)pl->cg_n_out > RT_BULK_COUNT)
+        return false;
+    static RtSlot *in_slots[RT_PLAN_MAX_IO];
+    for (uint64_t i = 0; i < ni; ++i) {
+        uint64_t h = 0;
+        if (!rt_parse_u64(ptoks[2 + i], &h) || !(in_slots[i] = rt_lookup_handle_peek(st, h))) return false;
+        if (!in_slots[i]->is_cuda || in_slots[i]->is_mmap) return false;
+        if (pl->cg_in_bound[i] && in_slots[i]->dev_ptr != pl->cg_in_ptrs[i]) return false;
+    }
+    if (!rt_plan_cg_sig_match(pl, in_slots, (int)ni) || !rt_plan_ref_handles_live(st, pl) ||
+        rt_plan_input_aliases_update(st, pl, in_slots, (int)ni))
+        return false;
+    static RtBulkBatch ob;
+    CUdeviceptr src_ptrs[RT_BULK_COUNT];
+    ob.count = (size_t)pl->cg_n_out;
+    ob.size = 8u + ob.count * RT_BULK_DESC;
+    for (size_t j = 0; j < ob.count; ++j) {
+        RtBulkEntry *e = &ob.entries[j];
+        /* Synthetic slot-0 handle: positive, distinct, and guaranteed ERR_STALE_HANDLE if passed back. */
+        e->handle = ((uint64_t)(1u + j) << RT_HANDLE_SLOT_BITS);
+        e->slot = NULL;
+        e->dt = pl->cg_out_dtype[j];
+        e->numel = pl->cg_out_numel[j];
+        e->bytes = pl->cg_out_nbytes[j];
+        src_ptrs[j] = e->bytes ? rt_plan_cg_out_src(pl, (int)j) : 0;
+        if ((e->bytes && !src_ptrs[j]) || !rt_bulk_extent(&ob.size, e->bytes, &e->off, RT_BULK_CAP)) return false;
+    }
+    if (!rt_bulk_arena_pin(st, ob.size, false)) return false;
+
+    /* Committed to the direct zero-copy path. Stamp input use epochs to match handle_plan_run. */
+    uint64_t ep = st->comp_epoch ? st->comp_epoch : 1u;
+    for (uint64_t i = 0; i < ni; ++i) in_slots[i]->last_use_epoch = ep;
+    if (pl->cg_async_pending && pl->cg_async_stream != st->cu.stream && !rt_plan_async_join(st, pl)) {
+        rt_bulk_fused_fail(st, fd, id, 0, "ERR_SESSION_POISONED", "join of the plan's async replay failed");
+        return true;
+    }
+    bool h2d_q = false;
+    CUresult rc = rt_bulk_dma_enqueue(st, b, buf, true, st->cu.stream, &h2d_q);
+    if (rc != CUDA_SUCCESS) {
+        if (!h2d_q && rt_bulk_cuda_rejected(rc) && rt_cuda_sync(st) == CUDA_SUCCESS) return false;
+        st->poisoned = true;
+        rt_bulk_fused_fail(st, fd, id, 0, "ERR_SESSION_POISONED", "fused direct upload failed");
+        return true;
+    }
+    bool staged = rt_plan_cg_stage_inputs(st, pl, in_slots);
+    bool launched = staged && st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) == CUDA_SUCCESS;
+    uint8_t *dst = launched ? rt_bulk_dl_begin(&ob) : NULL;
+    bool d2h_q = false;
+    CUresult drc = launched ? rt_bulk_dma_d2h_ptrs(st, &ob, src_ptrs, dst, st->cu.stream, &d2h_q) : CUDA_SUCCESS;
+    if (launched && drc == CUDA_SUCCESS && rt_cuda_sync(st) == CUDA_SUCCESS) {
+        if (pl->cg_async_pending && pl->cg_async_stream == st->cu.stream) pl->cg_async_pending = false;
+        pl->cg_replays++;
+        rt_plan_cg_track_ptrs(pl, in_slots, (int)ni);
+        rt_bulk_fused_reply(fd, id, &ob);
+        return true;
+    }
+    bool synced = rt_cuda_sync(st) == CUDA_SUCCESS;
+    rt_plan_cg_destroy(st, pl);
+    pl->cg_disabled = true;
+    rt_plan_scratch_mark_dirty(pl);
+    bool d2h_fatal = launched && (drc == CUDA_SUCCESS || d2h_q || !rt_bulk_cuda_rejected(drc));
+    if (!synced || st->poisoned || (launched && pl->cg_mutates_ext) || d2h_fatal) {
+        st->poisoned = true;
+        rt_bulk_fused_fail(st, fd, id, pl->n_ops, "ERR_SESSION_POISONED",
+                           "fused direct CUDA Graph replay or download failed");
+        return true;
+    }
+    return false;
+}
+
 /* sync: H2D, plan and D2H all queued on st->cu.stream, one join, outputs released, one reply. */
 static void rt_bulk_fused_sync(RtState *st, int fd, uint64_t id, char **toks, int ntoks) {
     static RtBulkBatch b, ob;
     uint8_t *buf = NULL;
     bool pinned = false;
     const char *err = rt_bulk_fused_input(st, toks, &b, &buf, &pinned);
-    if (!err) err = rt_bulk_fused_upload(st, &b, buf, pinned, false);
+    if (err) {
+        rt_bulk_fused_fail_str(st, fd, id, err);
+        return;
+    }
+    if (rt_bulk_fused_sync_cg_direct(st, fd, id, &b, buf, pinned, toks + 3, ntoks - 3)) return;
+    err = rt_bulk_fused_upload(st, &b, buf, pinned, false);
     if (err) {
         rt_bulk_fused_fail_str(st, fd, id, err);
         return;
@@ -2260,7 +2479,7 @@ static void rt_bulk_fused_sync(RtState *st, int fd, uint64_t id, char **toks, in
     else rt_bulk_fused_reply(fd, id, &ob);
 }
 
-/* pipe / drain: D2H(previous) on d2h_stream || H2D(this) || compute(this); joins only the D2H. */
+/* pipe / drain: D2H(previous) on d2h_stream || H2D(this) || compute(this); joins only the D2H (+ deferred H2D). */
 static void rt_bulk_fused_pipe(RtState *st, int fd, uint64_t id, char **toks, int ntoks, bool drain) {
     static RtBulkBatch b, pb;
     RtBulkPipe *q = &rt_bulk_pipe;
@@ -2268,18 +2487,30 @@ static void rt_bulk_fused_pipe(RtState *st, int fd, uint64_t id, char **toks, in
     const char *err = NULL;
     uint8_t *buf = NULL;
     bool pinned = false;
+    CUevent h2d_ev = NULL;
+    uint64_t h2d_wait_epoch = 0;
     if (!drain) err = rt_bulk_fused_input(st, toks, &b, &buf, &pinned);
     if (err) {
         rt_bulk_fused_fail_str(st, fd, id, err);
         return;
     }
     if (had_prev) err = rt_bulk_pipe_dl_start(st, &pb, &dl_async);
-    if (!err && !drain) err = rt_bulk_fused_upload(st, &b, buf, pinned, true);
+    if (!err && !drain) err = rt_bulk_fused_upload_ex(st, &b, buf, pinned, true, &h2d_ev, &h2d_wait_epoch);
     const char *code = NULL, *msg = NULL;
     int at = 0;
     bool ran = !err && !drain && rt_bulk_fused_plan(st, id, toks + 3, ntoks - 3, &code, &msg, &at);
+    bool h2d_ok = true;
+    if (h2d_ev) {
+        h2d_ok = st->cu.cuEventSynchronize(h2d_ev) == CUDA_SUCCESS;
+        if (!h2d_ok) st->poisoned = true;
+        else {
+            st->cuda_syncs++;
+            if (h2d_wait_epoch > st->comp_completed_epoch) st->comp_completed_epoch = h2d_wait_epoch;
+        }
+    }
     bool joined = rt_bulk_pipe_dl_finish(st, dl_async);
     if (!err && !drain && !ran) err = "";
+    if (!h2d_ok && !err) err = "ERR_SESSION_POISONED pipelined upload join failed";
     if (!joined && !err) err = "ERR_SESSION_POISONED pipelined download join failed";
     if (ran && !err) {
         q->n = (size_t)rt_plan_sink.n_out;
@@ -2366,14 +2597,16 @@ static bool rt_bulk_dispatch(RtState *st, int fd, uint64_t id, const char *verb,
             rt_bulk_profile_rpc(fd, id, toks, ntoks);
         }
         else if (reserve) {
-            if (ntoks == 1 && strcmp(toks[0], "ulbuf") == 0) {
+            uint64_t hint_cap = 0;
+            bool hint_ok = ntoks == 1 || (ntoks == 2 && rt_parse_u64(toks[1], &hint_cap) && hint_cap <= RT_BULK_CAP);
+            if (hint_ok && strcmp(toks[0], "ulbuf") == 0) {
                 uint64_t uid = 0;
-                if (!rt_bulk_ulbuf_open(st, &uid))
+                if (!rt_bulk_ulbuf_open(st, &uid, (size_t)hint_cap))
                     rt_bulk_error(fd, id, "ERR_UNSUPPORTED bulk upload buffer unavailable");
                 else send_ok_u64(fd, id, uid);
-            } else if (ntoks != 1 || (strcmp(toks[0], "in") != 0 && strcmp(toks[0], "out") != 0))
-                rt_bulk_error(fd, id, "ERR_PARSE expected UPLOAD_MULTI_RESERVE in|out|ulbuf");
-            else if (!rt_bulk_arena_open(st, strcmp(toks[0], "in") == 0))
+            } else if (!hint_ok || (strcmp(toks[0], "in") != 0 && strcmp(toks[0], "out") != 0))
+                rt_bulk_error(fd, id, "ERR_PARSE expected UPLOAD_MULTI_RESERVE in|out|ulbuf [cap]");
+            else if (!rt_bulk_arena_open(st, strcmp(toks[0], "in") == 0, (size_t)hint_cap))
                 rt_bulk_error(fd, id, "ERR_UNSUPPORTED bulk arena unavailable");
             else send_ok(fd, id, NULL);
         } else if (fused) rt_bulk_run_ul_dl(st, fd, id, toks, ntoks);
