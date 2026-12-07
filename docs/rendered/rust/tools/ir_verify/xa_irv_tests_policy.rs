@@ -841,7 +841,8 @@ fn xav_run_rslots_ubnd_unit_tests(rt_a: Vec<Val>) -> Val {
     None,
     HashMap::new(),
     rt_a,
-    HashMap::new()
+    HashMap::new(),
+    0
 );
     if (!(al_eq(xav_rs_get(xav_rslots_merge(a18, 0), -160), true) &&
         al_eq(xav_rs_get(xav_rslots_merge(a19, 0), -168), true) &&
@@ -2878,7 +2879,8 @@ fn xav_fuzz_gen_prov_neg(i: i64, s: i64) -> Vec<Val> {
     }
 }
 
-/// Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv).
+/// Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv);
+/// its input register is never r10, which a root entrypoint may not read (xav-env-ungrounded).
 // local
 fn xav_fuzz_gen_valid_pos(i: i64, s: i64) -> Vec<Val> {
     let s1 = xav_fuzz_next(s);
@@ -2886,7 +2888,7 @@ fn xav_fuzz_gen_valid_pos(i: i64, s: i64) -> Vec<Val> {
     let tlbl = concat("xjtbl_fze_", i.to_string());
     let albl = concat("xjta_fze_", i.to_string());
     let dlbl = concat("xjtd_fze_", i.to_string());
-    let ireg = xav_fuzz_pick(vec![0, 1, 2, 6, 7, 8, 9, 10], s);
+    let ireg = xav_fuzz_pick(vec![0, 1, 2, 6, 7, 8, 9], s);
     let mode = al_mod(s1, 4);
     match mode {
         0 => {

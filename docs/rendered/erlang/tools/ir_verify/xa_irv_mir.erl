@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 125 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_amir_check_inst_bounds/7, xav_amir_check_bounds_loop/7, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_compute_nhr_set/2, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
 
@@ -1100,9 +1100,10 @@ xav_amir_mem_info(Ins) ->
 %%                     bits 37..52 known non-nil non-fixnum GPR mask (`ptr60`), bit 53 sticky XMM taint (`k57`),
 %%                     bit 54 sticky `xpc_*` counter taint (`k58`), bit 55 sticky writable-TC-word taint (`k59`),
 %%                     bit 56 function-constant `need-ptr60` gate enabling `ptr60` / `'nfx-nil` refinement)
-%%  14..16: cfa, cfb, cfm (closure CFI provenance and sandbox fuel facts, Section 9d in xa_irv_mir_policy.aln): built
-%%                     fail-closed here (every GPR forged and static-derived, no guard, code-word, entry or fuel proof,
-%%                     every frame and TC word forged) and set exactly by xav-amir-st-cfi after each instruction.
+%%  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, closure-environment identity and sandbox fuel facts, Section
+%%                     9d in xa_irv_mir_policy.aln): built fail-closed here (every GPR forged and static-derived, no guard,
+%%                     code-word, entry, environment or fuel proof, every frame and TC word forged) and set exactly by
+%%                     xav-amir-mk-stf after each instruction.
 % -spec xav_amir_mk_st(integer(), integer(), integer(), integer(), integer(), integer(), xai_rslots_map(), any(), integer(), integer(), xai_fp_map(), xai_int_int_map(), integer(), integer()) -> xai_amir_st().
 xav_amir_mk_st(Rsp, Nslots, Flags, Amask, R12b, Vk, Rslots, Soffs, Aux, Nfx, Fpm, Ubnds, Um, Cd) ->
     al_vec([
@@ -1122,7 +1123,8 @@ xav_amir_mk_st(Rsp, Nslots, Flags, Amask, R12b, Vk, Rslots, Soffs, Aux, Nfx, Fpm
         Cd,
         4294967295,
         0,
-        all
+        all,
+        0
     ]).
 
 %% Call-clobbered dead GPR mask (bits 0..15) of a packed state slot-13 word (xav-amir-mk-st).
@@ -1954,7 +1956,7 @@ xav_amir_soffs_eq_p(A, B) ->
         end
     end.
 
-%% Check structural equality of two 17-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
+%% Check structural equality of two 18-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
 % -spec xav_amir_st_eq_p(xai_amir_st(), xai_amir_st()) -> boolean().
 xav_amir_st_eq_p(S1, S2) ->
     case (S1 =:= S2) of
@@ -1966,33 +1968,37 @@ xav_amir_st_eq_p(S1, S2) ->
                         true ->
                             case (al_at(S1, 15) =:= al_at(S2, 15)) of
                                 true ->
-                                    case al_truthy(xav_cfm_eq_p(al_at(S1, 16), al_at(S2, 16))) of
+                                    case (al_at(S1, 17) =:= al_at(S2, 17)) of
                                         true ->
-                                            case (al_at(S1, 1) =:= al_at(S2, 1)) of
+                                            case al_truthy(xav_cfm_eq_p(al_at(S1, 16), al_at(S2, 16))) of
                                                 true ->
-                                                    case (al_at(S1, 2) =:= al_at(S2, 2)) of
+                                                    case (al_at(S1, 1) =:= al_at(S2, 1)) of
                                                         true ->
-                                                            case (al_at(S1, 3) =:= al_at(S2, 3)) of
+                                                            case (al_at(S1, 2) =:= al_at(S2, 2)) of
                                                                 true ->
-                                                                    case (al_at(S1, 4) =:= al_at(S2, 4)) of
+                                                                    case (al_at(S1, 3) =:= al_at(S2, 3)) of
                                                                         true ->
-                                                                            case (al_at(S1, 5) =:= al_at(S2, 5)) of
+                                                                            case (al_at(S1, 4) =:= al_at(S2, 4)) of
                                                                                 true ->
-                                                                                    case (al_at(S1, 8) =:= al_at(S2, 8)) of
+                                                                                    case (al_at(S1, 5) =:= al_at(S2, 5)) of
                                                                                         true ->
-                                                                                            case (al_at(S1, 9) =:= al_at(S2, 9)) of
+                                                                                            case (al_at(S1, 8) =:= al_at(S2, 8)) of
                                                                                                 true ->
-                                                                                                    case (al_at(S1, 12) =:= al_at(S2, 12)) of
+                                                                                                    case (al_at(S1, 9) =:= al_at(S2, 9)) of
                                                                                                         true ->
-                                                                                                            case (al_at(S1, 13) =:= al_at(S2, 13)) of
+                                                                                                            case (al_at(S1, 12) =:= al_at(S2, 12)) of
                                                                                                                 true ->
-                                                                                                                    case al_truthy(xav_amir_soffs_eq_p(al_at(S1, 7), al_at(S2, 7))) of
+                                                                                                                    case (al_at(S1, 13) =:= al_at(S2, 13)) of
                                                                                                                         true ->
-                                                                                                                            case al_truthy(xav_rslots_eq_p(al_at(S1, 6), al_at(S2, 6))) of
+                                                                                                                            case al_truthy(xav_amir_soffs_eq_p(al_at(S1, 7), al_at(S2, 7))) of
                                                                                                                                 true ->
-                                                                                                                                    case al_truthy(xav_fpm_eq_p(al_at(S1, 10), al_at(S2, 10))) of
+                                                                                                                                    case al_truthy(xav_rslots_eq_p(al_at(S1, 6), al_at(S2, 6))) of
                                                                                                                                         true ->
-                                                                                                                                            xav_ubnd_eq_p(al_at(S1, 11), al_at(S1, 12), al_at(S2, 11), al_at(S2, 12));
+                                                                                                                                            case al_truthy(xav_fpm_eq_p(al_at(S1, 10), al_at(S2, 10))) of
+                                                                                                                                                true ->
+                                                                                                                                                    xav_ubnd_eq_p(al_at(S1, 11), al_at(S1, 12), al_at(S2, 11), al_at(S2, 12));
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
                                                                                                                                         false -> nil
                                                                                                                                     end;
                                                                                                                                 false -> nil
@@ -2081,7 +2087,7 @@ end bsl 16))),
                                 Mfpm = xav_fpm_merge(Fpm1, Fpm2),
                                 Mcd = xav_cd_join(al_at(Old, 13), al_at(New, 13)),
                                 {values, Mub, Mum} = xav_ubnd_merge(al_at(Old, 11), al_at(Old, 12), al_at(New, 11), al_at(New, 12)),
-                                {values, Mca, Mcb, Mcm} = xav_amir_cfi_join(Old, New),
+                                {values, Mca, Mcb, Mcm, Mce} = xav_amir_cfi_join(Old, New),
                                 case ((Mns =:= Ns1) andalso
                                     (Mfl =:= Fl1) andalso
                                     (Mam =:= al_at(Old, 3)) andalso
@@ -2096,15 +2102,30 @@ end bsl 16))),
                                     (Mub =:= al_at(Old, 11)) andalso
                                     (Mca =:= al_at(Old, 14)) andalso
                                     (Mcb =:= al_at(Old, 15)) andalso
-                                    (Mcm =:= al_at(Old, 16))) of
+                                    (Mcm =:= al_at(Old, 16)) andalso
+                                    (Mce =:= al_at(Old, 17))) of
                                     true -> {values, true, Old};
                                     false ->
-                                        {values, true, xav_amir_st_cfi(
-    xav_amir_mk_st(Rsp1, Mns, Mfl, Mam, Mb1, Mvk, Mrs, al_at(Old, 7), Maux, Mnfx, Mfpm, Mub, Mum, Mcd),
+                                        {values, true, al_vec([
+    Rsp1,
+    Mns,
+    Mfl,
+    Mam,
+    Mb1,
+    Mvk,
+    Mrs,
+    al_at(Old, 7),
+    Maux,
+    Mnfx,
+    Mfpm,
+    Mub,
+    Mum,
+    Mcd,
     Mca,
     Mcb,
-    Mcm
-)}
+    Mcm,
+    Mce
+])}
                                 end
                             end
                         end
@@ -3602,42 +3623,6 @@ xav_amir_elbl_reg_p(Fpm, R) ->
         (R >= 0) andalso
         (R < 16) andalso
         (not ((al_map_get_or(Fpm, 37, 0) band xav_bitm(R)) =:= 0))).
-
-%% State `st` with every GPR that holds a local code label or exact label address (fpm keys 36, 37) raw: value kind 2
-%% and no non-fixnum, header, fixnum or untag proof. A code or label address is never an Alien value, so no fixnum
-%% guard, GC root slot or callee-saved root, header untag or catch-return delivery may treat it as one (a jump-table
-%% word or a syscall's rcx would otherwise keep the kind its register had before).
-% local
-% -spec xav_amir_llbl_raw_st(xai_amir_st()) -> xai_amir_st().
-xav_amir_llbl_raw_st(St) ->
-    Fpm = al_at(St, 10),
-    case (al_len(Fpm) =:= 0) of
-        true -> St;
-        false ->
-            M = (al_map_get_or(Fpm, 36, 0) bor al_map_get_or(Fpm, 37, 0)),
-            case (M =:= 0) of
-                true -> St;
-                false ->
-                    Keep = ((M bxor 65535) band 65535),
-                    Aux = al_at(St, 8),
-                    xav_amir_mk_st(
-                        al_at(St, 0),
-                        al_at(St, 1),
-                        al_at(St, 2),
-                        al_at(St, 3),
-                        al_at(St, 4),
-                        xav_vk_clobber_mask_loop(al_at(St, 5), M, 0),
-                        al_at(St, 6),
-                        al_at(St, 7),
-                        xav_amir_pack_aux((Aux band Keep), ((Aux bsr 16) band Keep), ((Aux bsr 32) band Keep)),
-                        (al_at(St, 9) band Keep),
-                        Fpm,
-                        al_at(St, 11),
-                        al_at(St, 12),
-                        xav_cd_clr_ptr60(al_at(St, 13), M)
-                    )
-            end
-    end.
 
 %% True when the rip-relative label `lbl` names a non-entry local block label (`l2b[lbl] > 0`, e.g. a catch handler)
 %% or a jump table (`xjtbl_*`, bare or behind an XAO object prefix such as `std_xjtbl_1` (xav-amir-user-ns-p), whose

@@ -342,7 +342,7 @@
          (t19 (xav-rs-put 0 -168 t))
          (st-pre (xav-amir-mk-st -16 0 3 4096 0 1515543125 0 nil 0 0 (map) (put (map) 0 2) 1 0)))
     (bind (okc st-post _errc)
-      (xav-amir-step-inst (list 9 "rt_b_car") nil 1515543125 0 0 st-pre "u_call" 0 0 nil (map) rt-a (map))
+      (xav-amir-step-inst (list 9 "rt_b_car") nil 1515543125 0 0 st-pre "u_call" 0 0 nil (map) rt-a (map) 0)
       (cond
         ((not (and (eq (xav-rs-get (xav-rslots-merge a18 0) -160) t)
                    (eq (xav-rs-get (xav-rslots-merge a19 0) -168) t)
@@ -1048,14 +1048,15 @@
                (list fb 0 80 t
                  (list (list 0 fb) (list 70 areg 0) (list 4 0 7) (list 21)))))))))
 
-;; Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv).
+;; Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv);
+;; its input register is never r10, which a root entrypoint may not read (xav-env-ungrounded).
 (def- xav-fuzz-gen-valid-pos ((i i64) (s i64)) -> list
   (let* ((s1 (xav-fuzz-next s))
          (fname (cat "xfn_fze_" (str i)))
          (tlbl (cat "xjtbl_fze_" (str i)))
          (albl (cat "xjta_fze_" (str i)))
          (dlbl (cat "xjtd_fze_" (str i)))
-         (ireg (xav-fuzz-pick (list 0 1 2 6 7 8 9 10) s))
+         (ireg (xav-fuzz-pick (list 0 1 2 6 7 8 9) s))
          (mode (fxmod s1 4)))
     (case mode
       (0

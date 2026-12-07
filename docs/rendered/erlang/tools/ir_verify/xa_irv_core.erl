@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 104 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 103 fns, 0 structs | 13 effectful]
 % effects: sys-exec=4
 -module(alien_mod).
--export([xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_set_eq_p/2, xav_rs_get/2, xav_rs_put/3, xav_rs_del/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/4, xav_rslots_eq_p/2, xav_rslots_merge/2, xav_rs_word_bad_p/5, xav_rs_word_drop_fx/3, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_amir_collect_code_lbls/2, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_rt_variadic_name_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_amir_nhr_hdr_meta/1, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_mv_user_call_p/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_collect_labels_loop/2, xav_is_term_inst_p/1, xav_index_fn_loop/9, xav_index_fn/1, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7]).
+-export([xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_set_eq_p/2, xav_rs_get/2, xav_rs_put/3, xav_rs_del/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/4, xav_rslots_eq_p/2, xav_rslots_merge/2, xav_rs_word_bad_p/5, xav_rs_word_drop_fx/3, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_rt_variadic_name_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_amir_nhr_hdr_meta/1, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_rt_tbl/3, xav_bit/1, xav_norm_callee_fn/1, xav_mv_user_call_p/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_is_term_inst_p/1, xav_index_fn_loop/10, xav_index_fn/1, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7]).
 -export_type([xai_str_list/0, xai_int_list/0, xai_str_set/0, xai_int_set/0, xai_str_int_map/0, xai_blk_meta_map/0, xai_int_int_map/0, xai_int_list_map/0, xai_jtbl_map/0, xai_fp_map/0, xai_dom_map/0, xai_str_str_map/0, xai_str_pair/0, xai_str_pair_list/0, xai_int_pair/0, xai_int_pair_list/0, xai_rslots_map/0, xai_rslots_ov/0, xai_blk_vec/0, xai_inst_map/0, xai_inst_vec/0, xai_amir_st/0, xai_state_map/0, xai_cfg_map/0, xai_sym_cache/0, xai_p1_state/0, xai_p1_state_map/0, xai_rpo_frame/0, xai_edge/0, xai_edge_list/0, xai_pred/1, xai_neg_checker/0, xai_neg_case_list/0]).
 
 %% Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
@@ -1204,42 +1204,6 @@ xav_nfx_put(Nfx, R, Flag) ->
         false -> xav_nfx_clr(Nfx, R)
     end.
 
-%% Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
-% -spec xav_collect_code_lbls_insts(any(), xai_str_set()) -> xai_str_set().
-xav_collect_code_lbls_insts(Insts, M) ->
-    case (not (is_list(Insts) andalso Insts =/= [])) of
-        true -> M;
-        false ->
-            Ins = al_car(Insts),
-            xav_collect_code_lbls_insts(
-                al_cdr(Insts),
-                case ((is_list(Ins) andalso Ins =/= []) andalso (al_car(Ins) =:= 0) andalso al_pairp(al_cdr(Ins))) of
-                    true -> al_put(M, xav_lbl_key(al_nth(1, Ins)), true);
-                    false -> M
-                end
-            )
-    end.
-
-%% Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts [jtbls])`: every
-%% function label and every label defined in any function's instruction stream, with or without jump-table metadata.
-% -spec xav_amir_collect_code_lbls(any(), xai_str_set()) -> xai_str_set().
-xav_amir_collect_code_lbls(Fents, M) ->
-    case (not (is_list(Fents) andalso Fents =/= [])) of
-        true -> M;
-        false ->
-            Fe = al_car(Fents),
-            M1 = case ((is_list(Fe) andalso Fe =/= []) andalso (not al_null(al_nth(0, Fe)))) of
-                true -> al_put(M, xav_lbl_key(al_str(al_nth(0, Fe))), true);
-                false -> M
-            end,
-            M2 = case ((is_list(Fe) andalso Fe =/= []) andalso
-                ((xav_list_len(Fe) =:= 5) orelse (xav_list_len(Fe) =:= 6))) of
-                true -> xav_collect_code_lbls_insts(al_nth(4, Fe), M1);
-                false -> M1
-            end,
-            xav_amir_collect_code_lbls(al_cdr(Fents), M2)
-    end.
-
 %% Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics.
 % -spec xav_reg_name(integer()) -> string().
 xav_reg_name(R) ->
@@ -1853,6 +1817,19 @@ xav_make_rt_tables() ->
         xav_rt_xmm_partial_map()
     ].
 
+%% Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
+%% MIR summaries in slots 5..11), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
+%% list on every call or jump the step verifies.
+% -spec xav_rt_tbl(list(), integer(), any()) -> any().
+xav_rt_tbl(RtTbls, K, Dflt) ->
+    case (not (is_list(RtTbls) andalso RtTbls =/= [])) of
+        true -> Dflt;
+        false -> case (K =< 0) of
+            true -> al_car(RtTbls);
+            false -> xav_rt_tbl(al_cdr(RtTbls), al_wrap((K - 1)), Dflt)
+        end
+    end.
+
 %% Convert a register index 0..15 into its single-bit 16-bit mask.
 % -spec xav_bit(integer()) -> integer().
 xav_bit(R) ->
@@ -2201,23 +2178,6 @@ xav_is_tg_sublabel_p(Lbl) ->
             case (After < N) of true -> xav_all_digits_p(Lbl, After, N); false -> nil end
     end.
 
-%% Collect valid local label definitions `(0 lbl)` in an instruction stream into a map.
-% -spec xav_collect_labels_loop(list(), xai_str_set()) -> xai_str_set().
-xav_collect_labels_loop(Insts, M) ->
-    case (Insts =:= nil orelse Insts =:= []) of
-        true -> M;
-        false ->
-            Ins = al_car(Insts),
-            case ((is_list(Ins) andalso Ins =/= []) andalso
-                is_number(al_car(Ins)) andalso
-                (al_car(Ins) =:= 0) andalso
-                (xav_list_len(Ins) =:= 2) andalso
-                al_truthy(xav_lbl_operand_ok_p(xav_i1(Ins)))) of
-                true -> xav_collect_labels_loop(al_cdr(Insts), al_put(M, xav_lbl_key(xav_i1(Ins)), true));
-                false -> xav_collect_labels_loop(al_cdr(Insts), M)
-            end
-    end.
-
 %% Index function instructions into map (idx -> ins), lbl-to-idx map, local-lbls list, block-starts set
 %% Return true if an instruction terminates a basic block (branch, jump, ret, jmp-r, or trap call).
 % -spec xav_is_term_inst_p(list()) -> boolean().
@@ -2333,10 +2293,29 @@ xav_inst_needs_ptr60_p(Ins, Op) ->
         _ -> nil
     end.
 
-%% Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and
-%% packed need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`) without intermediate `bstarts`/`l2i`/`i2b` sorting.
-% -spec xav_index_fn_loop(list(), integer(), integer(), integer(), boolean(), list(), xai_str_int_map(), list(), integer()) -> list().
-xav_index_fn_loop(Insts, Idx, CurStart, Nb, PrevTerm, Bacc, L2b, Llist, NfBits) ->
+%% True when MIR instruction `ins` (opcode `op`) reads the closure CFI or fuel state of Section 9d (a static CFI sink):
+%% an indirect call or jump, a sandbox fuel store, or a direct transfer to a closure-taking runtime routine
+%% (xav-amir-cfi-rt-kind). A function with no such sink and no direct transfer into an r10-reading closure body is
+%% verified with fail-closed constant CFI slots (xav-amir-verify-fn), so no CFI word is computed for it.
+% local
+% -spec xav_inst_needs_cfi_p(list(), integer()) -> boolean().
+xav_inst_needs_cfi_p(Ins, Op) ->
+    case Op of
+        AlCase_1 when AlCase_1 =:= 59; AlCase_1 =:= 60 -> true;
+        71 -> (al_pairp(al_cdr(Ins)) andalso (xav_i1(Ins) =:= 328));
+        AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6 -> (al_pairp(al_cdr(Ins)) andalso
+            al_pairp(al_cdr(al_cdr(Ins))) andalso
+            (xav_amir_cfi_rt_kind(xav_i2(Ins)) > 0));
+        AlCase_3 when AlCase_3 =:= 7; AlCase_3 =:= 8; AlCase_3 =:= 9 -> (al_pairp(al_cdr(Ins)) andalso (xav_amir_cfi_rt_kind(xav_i1(Ins)) > 0));
+        _ -> nil
+    end.
+
+%% Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, packed
+%% need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`, bit 2 = the static CFI sink flag `need-cfi`,
+%% xav-inst-needs-cfi-p) and the user function entries whose exact address a lea-rip takes (`erefs`), without
+%% intermediate `bstarts`/`l2i`/`i2b` sorting.
+% -spec xav_index_fn_loop(list(), integer(), integer(), integer(), boolean(), list(), xai_str_int_map(), list(), integer(), list()) -> list().
+xav_index_fn_loop(Insts, Idx, CurStart, Nb, PrevTerm, Bacc, L2b, Llist, NfBits, Erefs) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true ->
             HasTail = (CurStart < Idx),
@@ -2355,7 +2334,9 @@ xav_index_fn_loop(Insts, Idx, CurStart, Nb, PrevTerm, Bacc, L2b, Llist, NfBits) 
                 L2b,
                 lists:reverse(Llist),
                 (not ((NfBits band 1) =:= 0)),
-                (not ((NfBits band 2) =:= 0))
+                (not ((NfBits band 2) =:= 0)),
+                (not ((NfBits band 4) =:= 0)),
+                Erefs
             ];
         false ->
             Ins = al_car(Insts),
@@ -2395,13 +2376,29 @@ xav_index_fn_loop(Insts, Idx, CurStart, Nb, PrevTerm, Bacc, L2b, Llist, NfBits) 
                 true -> (Nf1 bor 2);
                 false -> Nf1
             end,
-            xav_index_fn_loop(al_cdr(Insts), al_wrap((Idx + 1)), Cs1, Nb1, TermP, Bacc1, L2b1, Llist1, Nf2)
+            Nf3 = case (((Nf2 band 4) =:= 0) andalso al_truthy(xav_inst_needs_cfi_p(Ins, Op))) of
+                true -> (Nf2 bor 4);
+                false -> Nf2
+            end,
+            Er1 = case ((Op =:= 15) andalso
+                al_pairp(al_cdr(Ins)) andalso
+                al_pairp(al_cdr(al_cdr(Ins))) andalso
+                is_list(xav_i2(Ins)) andalso
+                (string_find(xav_i2(Ins), "xfn", 0) >= 0) andalso
+                (al_truthy(xav_amir_user_ns_p(xav_i2(Ins), "xfn_")) orelse
+                    al_truthy(xav_amir_user_ns_p(xav_i2(Ins), "xfn:")))) of
+                true -> al_cons(xav_i2(Ins), Erefs);
+                false -> Erefs
+            end,
+            xav_index_fn_loop(al_cdr(Insts), al_wrap((Idx + 1)), Cs1, Nb1, TermP, Bacc1, L2b1, Llist1, Nf3, Er1)
     end.
 
-%% Build O(1) instruction vector, flat block vector, block count, `l2b`, label list, `need-ubnd`, and `need-ptr60` in one pass.
+%% Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, `need-ubnd`, `need-ptr60`, the
+%% static CFI sink flag and the lea-rip user entry references (xav-index-fn-loop) in one pass:
+%% (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs).
 % -spec xav_index_fn(list()) -> list().
 xav_index_fn(Insts) ->
-    Res = xav_index_fn_loop(Insts, 0, 0, 0, nil, nil, #{}, nil, 0),
+    Res = xav_index_fn_loop(Insts, 0, 0, 0, nil, nil, #{}, nil, 0, nil),
     [
         al_nth(0, Res),
         al_apply(vec, Insts),
@@ -2410,7 +2407,9 @@ xav_index_fn(Insts) ->
         al_nth(3, Res),
         al_nth(4, Res),
         al_nth(5, Res),
-        al_nth(6, Res)
+        al_nth(6, Res),
+        al_nth(7, Res),
+        al_nth(8, Res)
     ].
 
 %% Check if jmp-r at last-idx is a case jump-table dispatch:
