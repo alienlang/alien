@@ -3391,6 +3391,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
             "air-m6-selfhost",
             "",
             al_vec([Repo, NeedCd, "air-m6s", xrt_aln_script(Repo, "tests/air_m6_selfhost.aln", nil), EnvS])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p10-autovec-v3",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p10-autovec-v3",
+                xrt_aln_script(Repo, "tests/compiler/p10_autovec_v3_test.aln", nil),
+                EnvS
+            ])
         )
     ].
 

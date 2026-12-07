@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 73 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_sig_ok_p/3, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_mins_ok_p/2, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_any_reads_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/5, xa_be_x64_leaf_emit_blks/5, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir/6, xa_be_x64_emit_export_c_tramp_leaf/5, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_index/3, xa_be_x64_leaf_tramp_try/3, xa_be_x64_emit_export_c_tramps_loop/6, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_leaf_st_clone/3, xa_be_x64_leaf_st_air/3, xa_be_x64_leaf_st_ir/1, xa_be_x64_leaf_st_loop_src/2, xa_be_x64_leaf_st_redef_fn/0, xa_be_x64_leaf_st_dup_blk_fn/0, xa_be_x64_leaf_st_loop/2, xa_be_x64_leaf_selftest/0, xa_be_x64_leaf_selftest_cases_m/4, xa_be_x64_leaf_selftest_cases_a/6, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_tc_r15_lib_helpers/0, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3]).
+-export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_sig_ok_p/3, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_mins_ok_p/2, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_any_reads_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/5, xa_be_x64_leaf_emit_blks/5, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir/6, xa_be_x64_emit_export_c_tramp_leaf/5, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_index/3, xa_be_x64_leaf_tramp_try/3, xa_be_x64_emit_export_c_tramps_loop/6, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_leaf_st_clone/3, xa_be_x64_leaf_st_air/3, xa_be_x64_leaf_st_ir/1, xa_be_x64_leaf_st_loop_src/2, xa_be_x64_leaf_st_redef_fn/0, xa_be_x64_leaf_st_dup_blk_fn/0, xa_be_x64_leaf_st_loop/2, xa_be_x64_leaf_selftest/0, xa_be_x64_leaf_selftest_cases_m/4, xa_be_x64_leaf_selftest_cases_a/6, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_tc_r15_lib_helpers/0, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3]).
 
 %% Report whether an FFI scalar type is one the leaf entry tags in place: i64/int and u64/c-ptr after a 61-bit range
 %% check, i32/u32 always.
@@ -2123,6 +2123,258 @@ xa_be_x64_emit_callback_tramps(Cbs, TgtDesc, FnLblMap) ->
         true -> nil;
         false -> xa_be_x64_emit_callback_tramps_loop(Cbs, TgtDesc, FnLblMap, nil)
     end.
+
+%% Opcode of a 16-byte baseline SSE/SSE2 register-register vector binop, or nil when handled by a multi-op helper.
+xa_be_x64_v_binop_opc_16(Opstr, Ety) ->
+    case (Opstr =:= "v.add") of
+        true -> case (Ety =:= "f64") of
+            true -> 99;
+            false -> case (Ety =:= "f32") of
+                true -> 169;
+                false -> case (Ety =:= "i32") of
+                    true -> 154;
+                    false -> case (Ety =:= "i64") of
+                        true -> 192;
+                        false -> case (Ety =:= "i8") of
+                            true -> 179;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end;
+        false -> case (Opstr =:= "v.sub") of
+            true -> case (Ety =:= "f64") of
+                true -> 194;
+                false -> case (Ety =:= "f32") of
+                    true -> 198;
+                    false -> case (Ety =:= "i32") of
+                        true -> 199;
+                        false -> case (Ety =:= "i64") of
+                            true -> 193;
+                            false -> nil
+                        end
+                    end
+                end
+            end;
+            false -> case (Opstr =:= "v.mul") of
+                true -> case (Ety =:= "f64") of
+                    true -> 100;
+                    false -> case (Ety =:= "f32") of
+                        true -> 170;
+                        false -> nil
+                    end
+                end;
+                false -> case (Opstr =:= "v.min") of
+                    true -> case (Ety =:= "f32") of
+                        true -> 200;
+                        false -> case (Ety =:= "f64") of
+                            true -> 201;
+                            false -> nil
+                        end
+                    end;
+                    false -> case (Opstr =:= "v.max") of
+                        true -> case (Ety =:= "f32") of
+                            true -> 202;
+                            false -> case (Ety =:= "f64") of
+                                true -> 203;
+                                false -> nil
+                            end
+                        end;
+                        false -> case (Opstr =:= "v.cmpeq") of
+                            true -> case (Ety =:= "i8") of
+                                true -> 82;
+                                false -> nil
+                            end;
+                            false -> case (Opstr =:= "v.cmpgt") of
+                                true -> case (Ety =:= "i8") of
+                                    true -> 181;
+                                    false -> case (Ety =:= "i32") of
+                                        true -> 204;
+                                        false -> nil
+                                    end
+                                end;
+                                false -> case (Opstr =:= "v.or") of
+                                    true -> 83;
+                                    false -> case (Opstr =:= "v.and") of
+                                        true -> 195;
+                                        false -> case (Opstr =:= "v.xor") of
+                                            true -> 168;
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
+%% Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.
+xa_be_x64_v_fast_i32_mul(Dx, Ax, Bx, Fr, St) ->
+    ReuseDx = ((not (Dx =:= Ax)) andalso (not (Dx =:= Bx))),
+    T0 = xa_be_x64_pick_xmm_temp([Dx, Ax, Bx]),
+    T1 = case al_truthy(ReuseDx) of
+        true -> Dx;
+        false -> xa_be_x64_pick_xmm_temp([Dx, Ax, Bx, T0])
+    end,
+    Tmp0 = xa_be_x64_fr_tmp0(Fr),
+    Tmp1 = xa_be_x64_fr_tmp1(Fr),
+    S0 = xa_be_x64_emit_xmm_tmp_save(Fr, 5, Tmp0, T0, St),
+    S1 = case al_truthy(ReuseDx) of
+        true -> S0;
+        false -> xa_be_x64_emit_xmm_tmp_save(Fr, 5, Tmp1, T1, S0)
+    end,
+    S2 = begin
+        _Th1 = S1,
+        _Th2 = xa_be_x64_emit([155, T0, Ax, 245], _Th1),
+        _Th3 = xa_be_x64_emit([155, T1, Bx, 245], _Th2),
+        _Th4 = xa_be_x64_emit([205, T0, T1], _Th3),
+        _Th5 = xa_be_x64_emit([152, T1, Ax], _Th4),
+        _Th6 = xa_be_x64_emit([205, T1, Bx], _Th5),
+        _Th7 = xa_be_x64_emit([155, T1, T1, 8], _Th6),
+        _Th8 = xa_be_x64_emit([155, T0, T0, 8], _Th7),
+        xa_be_x64_emit([206, T1, T0], _Th8)
+    end,
+    S3 = case al_truthy(ReuseDx) of
+        true -> S2;
+        false ->
+            _Th1_1 = S2,
+            _Th2_1 = xa_be_x64_emit([152, Dx, T1], _Th1_1),
+            xa_be_x64_emit_xmm_tmp_rest(Fr, T1, 5, Tmp1, _Th2_1)
+    end,
+    xa_be_x64_emit_xmm_tmp_rest(Fr, T0, 5, Tmp0, S3).
+
+%% Baseline SSE2 4-wide signed `i32` min (`min-p = t`) or max (`min-p = nil`) via pcmpgtd + pxor + pand (zero SSE4.1).
+%% Commutes operands when `dx == bx` so only a single scratch register (`xmm15`, free) is needed with zero spills.
+xa_be_x64_v_fast_i32_minmax(MinP, Dx, Ax, Bx, Fr, St) ->
+    case (Ax =:= Bx) of
+        true ->
+            case (Dx =:= Ax) of
+                true -> St;
+                false -> xa_be_x64_emit([152, Dx, Ax], St)
+            end;
+        false ->
+            A = case (Dx =:= Bx) of
+                true -> Bx;
+                false -> Ax
+            end,
+            B = case (Dx =:= Bx) of
+                true -> Ax;
+                false -> Bx
+            end,
+            T0 = xa_be_x64_pick_xmm_temp([Dx, A, B]),
+            Tmp0 = xa_be_x64_fr_tmp0(Fr),
+            S0 = xa_be_x64_emit_xmm_tmp_save(Fr, 5, Tmp0, T0, St),
+            S1 = case al_truthy(MinP) of
+                true ->
+                    _Th1 = S0,
+                    _Th2 = xa_be_x64_emit([152, T0, B], _Th1),
+                    xa_be_x64_emit([204, T0, A], _Th2);
+                false ->
+                    _Th1_1 = S0,
+                    _Th2_1 = xa_be_x64_emit([152, T0, A], _Th1_1),
+                    xa_be_x64_emit([204, T0, B], _Th2_1)
+            end,
+            S2 = case (Dx =:= A) of
+                true -> S1;
+                false -> xa_be_x64_emit([152, Dx, A], S1)
+            end,
+            S3 = begin
+                _Th1_2 = S2,
+                _Th2_2 = xa_be_x64_emit([168, Dx, B], _Th1_2),
+                _Th3 = xa_be_x64_emit([195, Dx, T0], _Th2_2),
+                xa_be_x64_emit([168, Dx, B], _Th3)
+            end,
+            xa_be_x64_emit_xmm_tmp_rest(Fr, T0, 5, Tmp0, S3)
+    end.
+
+%% Register-resident 16-byte `v.broadcast` for i8, i32, i64, f32, and f64 using baseline SSE2 instructions.
+xa_be_x64_v_fast_broadcast_16(Ety, SrcOp, Dx, LocMap, Vmap, Fr, St) ->
+    Tag = xa_air_v_op_tag(SrcOp),
+    case (Ety =:= "i8") of
+        true -> Sg = xa_be_x64_sel_op_gpr(SrcOp, LocMap, Vmap, Fr),
+        case (Sg < 0) of
+            true -> nil;
+            false ->
+                _Th1 = St,
+                _Th2 = xa_be_x64_emit([1, 11, Sg], _Th1),
+                _Th3 = xa_be_x64_emit([31, 11, 255], _Th2),
+                _Th4 = xa_be_x64_emit([77, 11, 11, 16843009], _Th3),
+                _Th5 = xa_be_x64_emit([79, Dx, 11], _Th4),
+                xa_be_x64_emit([155, Dx, Dx, 0], _Th5)
+        end;
+        false -> case ((Ety =:= "i32") orelse (Ety =:= "i64")) of
+            true -> Sg_1 = xa_be_x64_sel_op_gpr(SrcOp, LocMap, Vmap, Fr),
+            Shuf = case (Ety =:= "i32") of
+                true -> 0;
+                false -> 68
+            end,
+            case (Sg_1 >= 0) of
+                true -> _Th1_1 = St,
+                _Th2_1 = xa_be_x64_emit([79, Dx, Sg_1], _Th1_1),
+                xa_be_x64_emit([155, Dx, Dx, Shuf], _Th2_1);
+                false -> case ((Tag =:= var) orelse (Tag =:= 'imm-i')) of
+                    true -> _Th1_2 = St,
+                    _Th2_2 = xa_be_x64_load_op_gpr(SrcOp, 11, LocMap, Vmap, Fr, nil, nil, _Th1_2),
+                    _Th3_1 = xa_be_x64_emit([79, Dx, 11], _Th2_2),
+                    xa_be_x64_emit([155, Dx, Dx, Shuf], _Th3_1);
+                    false -> nil
+                end
+            end;
+            false -> case (Ety =:= "f64") of
+                true -> Sx = xa_be_x64_v_op_xid(SrcOp, LocMap, Vmap, Fr),
+                case (Sx >= 0) of
+                    true -> case (Sx =:= Dx) of
+                        true -> xa_be_x64_emit([101, Dx, Dx], St);
+                        false ->
+                            _Th1_3 = St,
+                            _Th2_3 = xa_be_x64_emit([152, Dx, Sx], _Th1_3),
+                            xa_be_x64_emit([101, Dx, Dx], _Th2_3)
+                    end;
+                    false -> case (Tag =:= var) of
+                        true -> _Th1_4 = St,
+                        _Th2_4 = xa_be_x64_load_op_xmm(SrcOp, Dx, LocMap, Vmap, Fr, nil, _Th1_4),
+                        xa_be_x64_emit([101, Dx, Dx], _Th2_4);
+                        false -> nil
+                    end
+                end;
+                false -> case (Ety =:= "f32") of
+                    true -> Sx_1 = xa_be_x64_v_op_xid(SrcOp, LocMap, Vmap, Fr),
+                    case (Sx_1 >= 0) of
+                        true -> xa_be_x64_emit([155, Dx, Sx_1, 0], St);
+                        false -> case (Tag =:= var) of
+                            true -> _Th1_5 = St,
+                            _Th2_5 = xa_be_x64_load_op_xmm_typed(SrcOp, "f32", Dx, LocMap, Vmap, Fr, nil, _Th1_5),
+                            xa_be_x64_emit([155, Dx, Dx, 0], _Th2_5);
+                            false -> nil
+                        end
+                    end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled or 64-bit.
+xa_be_x64_simd_int_minmax(Opstr, Ety, St) ->
+    S0 = case (Ety =:= "i32") of
+        true ->
+            _Th1 = St,
+            _Th2 = xa_be_x64_emit([145, 32, 0, 0], _Th1),
+            xa_be_x64_emit([145, 32, 11, 11], _Th2);
+        false -> St
+    end,
+    Cc = case (Opstr =:= "v.min") of
+        true -> "g";
+        false -> "l"
+    end,
+    _Th1_1 = S0,
+    _Th2_1 = xa_be_x64_emit([22, 0, 11], _Th1_1),
+    xa_be_x64_emit([76, Cc, 0, 11], _Th2_1).
 
 %% Alien semantics helpers
 

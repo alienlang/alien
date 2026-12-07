@@ -2597,6 +2597,8 @@ func xaAirVTypingVecAOpP(opstr any) bool {
 		alEqual(opstr, "v.add") ||
 		alEqual(opstr, "v.sub") ||
 		alEqual(opstr, "v.mul") ||
+		alEqual(opstr, "v.min") ||
+		alEqual(opstr, "v.max") ||
 		alEqual(opstr, "v.fma") ||
 		alEqual(opstr, "v.cmpeq") ||
 		alEqual(opstr, "v.cmpgt") ||
@@ -2661,6 +2663,8 @@ func xaAirVCheckInstTypingVecA(inst any, valtbl any, blocks any, dataMap any, fn
 	} else if (alEqual(opstr, "v.add") ||
 		alEqual(opstr, "v.sub") ||
 		alEqual(opstr, "v.mul") ||
+		alEqual(opstr, "v.min") ||
+		alEqual(opstr, "v.max") ||
 		alEqual(opstr, "v.fma") ||
 		alEqual(opstr, "v.cmpeq") ||
 		alEqual(opstr, "v.cmpgt") ||
