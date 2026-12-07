@@ -320,6 +320,8 @@ pub fn xao_special_opaque_head_p(sym_2: Val) -> Val {
         true
     } else if __xar_case_k == sym("->>") {
         true
+    } else if __xar_case_k == sym("pack-dyn") {
+        true
     } else if __xar_case_k == sym("future") {
         true
     } else if __xar_case_k == sym("lambda") {

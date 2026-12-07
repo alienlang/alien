@@ -1864,6 +1864,8 @@ func xaeModRwExpr(expr any, lex any, env any) any {
 				pairp(alTail(args)) &&
 				pairp(alTail(alTail(args)))) {
 				return xaeT18ModRwIfmatch(hd, hn, args, lex, env)
+			} else if alEqual(hn, "pack-dyn") {
+				return xaeT18bModRwPackDyn(hd, args, lex, env)
 			} else if (alEqual(hn, "if") ||
 				alEqual(hn, "and") ||
 				alEqual(hn, "or") ||
@@ -2014,6 +2016,8 @@ func xaeModTypeExprP(expr any, typs any, aliases any, modmap any, tpset any) any
 		n := xaeProperListLenLoop(args, 0)
 		if alTruthy(xaeT15RecordHeadP(s)) {
 			return true
+		} else if alEqual(s, "dyn") {
+			return (n == 1)
 		} else if (alTruthy(isBang) && alEqual(s, "vec")) {
 			return alAnd(
 				(n == 1),
@@ -2114,6 +2118,7 @@ func xaeModRwRetSig(rawret any, lex any, env any) any {
 								alEqual(ts, "fn") ||
 								alEqual(ts, "function") ||
 								alEqual(ts, "struct") ||
+								alEqual(ts, "dyn") ||
 								alEqual(ts, "?") ||
 								alEqual(ts, "tuple"))
 						}()
@@ -2135,6 +2140,7 @@ func xaeModRwRetSig(rawret any, lex any, env any) any {
 				alEqual(ts, "fn") ||
 				alEqual(ts, "function") ||
 				alEqual(ts, "struct") ||
+				alEqual(ts, "dyn") ||
 				alEqual(ts, "?") ||
 				alEqual(ts, "tuple")) {
 				return xaeModRwType(rawret, tpset, env)
@@ -2627,6 +2633,10 @@ func xaeModRwImplForm(f any, env any) any {
 // Type-parameter names of a parameterized impl's `(a (b Ord) ...)` list.
 func xaeModCsTpSet(cs any, acc XaeStrSet) XaeStrSet {
 	if (!pairp(cs)) {
+		return acc
+	} else if (symbolp(alHead(cs)) &&
+		(!(alHead(cs) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(cs))), ":where")) {
 		return acc
 	} else {
 		return xaeModCsTpSet(

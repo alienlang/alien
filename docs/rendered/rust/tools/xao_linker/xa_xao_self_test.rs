@@ -424,7 +424,10 @@ pub fn xal_run_self_test_sigs() -> Option<String> {
                                     xal_st_sigs_effects(),
                                     || al_or(
                                         xal_run_self_test_t14_tgen(),
-                                        || al_or(xal_run_self_test_t15(), || al_or(xal_st_ref_marks(), || xal_run_self_test_xu()))
+                                        || al_or(
+                                            xal_run_self_test_t15(),
+                                            || al_or(xal_st_ref_marks(), || al_or(xal_run_self_test_xu(), || xal_run_self_test_t18()))
+                                        )
                                     )
                                 )
                             )
@@ -573,6 +576,8 @@ pub fn xal_run_self_test_t15_records() -> Val {
         "Self-test failed: xal-xif-valid-stub-p accepted a malformed nested record"
     } else if (!(al_truthy(&(xal_xif_valid_meta_p("(__xa_xif_feat \"t15\")"))))) {
         "Self-test failed: xal-xif-valid-meta-p rejected the t15 feature marker"
+    } else if (!(al_truthy(&(xal_xif_valid_meta_p("(__xa_xif_feat \"t18\")"))))) {
+        "Self-test failed: xal-xif-valid-meta-p rejected the t18 feature marker"
     } else if al_truthy(&(xal_xif_valid_meta_p("(__xa_xif_feat \"t99\")"))) {
         "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker"
     } else if (!(xal_xif_meta_dup_key("(__xa_xif_feat \"t15\")")).is_none()) {

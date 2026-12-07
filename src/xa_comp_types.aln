@@ -768,6 +768,7 @@
              ((equal hn "__xa_uniq")
               (cond
                 ((xa-mty-marker-spec args) (xa-typ-eval-mty-marker args env kstk state))
+                ((xa-trdyn-mspec args) (xa-typ-cont 0 kstk state))
                 ((xa-typ-mfld-hint args env state) (xa-typ-cont (xa-typ-mfld-hint args env state) kstk state))
                 ((xa-typ-mfld-call args env) (xa-typ-eval (xa-typ-mfld-call args env) env kstk state))
                 ((and (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-cc-copy-tag-p (nth 2 args)))
@@ -1625,6 +1626,7 @@
                          (if (xa-mty-legacy-inner-p args)
                            (xa-typ-chk-loop (cons (list (nth 1 args) env exp) rem) state)
                            (xa-typ-chk-loop rem state)))
+                        ((xa-trdyn-mspec args) (xa-typ-chk-loop rem state))
                         ((not (null (xa-gtyp-mfld-spec args)))
                          (if (xa-typ-chk-ret expr env exp state) (xa-typ-chk-loop rem state) nil))
                         ((and (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-cc-copy-tag-p (nth 2 args)))

@@ -933,6 +933,7 @@
   (let* ((_shape (if (or (null extforms) (and (pairp extforms) (null (cdr extforms)))) t (error "Malformed XAO extforms")))
          (items (if (pairp extforms) (car extforms) nil))
          (_ok (xa-xao-chk-ifitems items))
+         (_t18 (xa-tref-chk-items-t18 items nil nil))
          (ifm (xa-xif-pick-item-metas items nil)))
     (xa-xao-iface-core forms0 ifm (xa-xif-pick-dbase-pins items nil) (null ifm) nil)))
 
@@ -1025,13 +1026,16 @@
          ;; Wave-T15: an interface with meta2 trait records or record-typed signatures carries ONE
          ;; `(__xa_xif_feat "t15")` marker (Feature A and Feature B share it), placed before the trait records,
          ;; so a linker that predates Wave-T15 rejects the interface as unknown metadata instead of misreading it.
-         (feat (if (or (xa-trmp-has-meta2-p trmetas) (xa-rec-forms-use-p (list udefs gdefs metas0)))
-                 (list (list '__xa_xif_feat "t15"))
+         (dynp (xa-trdyn-forms-use-p (list udefs gdefs)))
+         (feat (if (or (xa-trmp-has-meta2-p trmetas) (xa-rec-forms-use-p (list udefs gdefs metas0)) dynp)
+                 (if (or dynp (xa-tref-xif-t18-p trmetas))
+                   (list (list '__xa_xif_feat "t15") (list '__xa_xif_feat "t18"))
+                   (list (list '__xa_xif_feat "t15")))
                  nil))
          (metas (xa-append-fast mod-metas (xa-append-fast pub-metas (xa-append-fast (xa-append-fast feat trmetas) tgen))))
          (atset (xa-trat-iface-names (xa-append-fast mforms ifm) nil))
-         (r1 (xa-xif-sig-lines (reverse (xa-trat-iface-strip udefs atset nil)) stypes nil nil nil))
-         (r2 (xa-xif-sig-lines (reverse (xa-trat-iface-strip gdefs atset nil)) stypes t (cdr r1) (car r1)))
+         (r1 (xa-xif-sig-lines (reverse (xa-trdyn-canon (xa-trat-iface-strip udefs atset nil))) stypes nil nil nil))
+         (r2 (xa-xif-sig-lines (reverse (xa-trdyn-canon (xa-trat-iface-strip gdefs atset nil))) stypes t (cdr r1) (car r1)))
          ;; Trait names, trait method names and impl trait/type names are triggers too: mentioning any of them in
          ;; a sibling unit requires this module's interface (top-level forms only, as module blocks are expanded).
          (trigs0 (xa-tgx-trigger-names tgen
@@ -1238,7 +1242,8 @@
     (let ((it (car items)))
       (cond
         ((xa-xif-item-kind-p it "xif-sig")
-         (xa-xif-apply-sigs-loop (cdr items) ifm (xa-xif-apply-sig-if (nth 1 it) (nth 3 it) ifm mod)))
+         (let ((fx (xa-trdyn-stub-fix (nth 3 it) ifm mod)))
+           (xa-xif-apply-sigs-loop (cdr items) ifm (xa-xif-apply-sig-if (nth 1 it) (car fx) ifm (cdr fx)))))
         ((xa-xif-item-kind-p it "xif-ustd")
          (xa-xif-apply-sigs-loop (cdr items) ifm (xa-scan-pre-mark-user-std (nth 1 it) mod)))
         (t (xa-xif-apply-sigs-loop (cdr items) ifm mod))))))

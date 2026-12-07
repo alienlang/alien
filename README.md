@@ -65,7 +65,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** across 6 languages (**61.4 ns/hop** ping-pong, **469.6k req/s** HTTP/1.1; beats Go **1.2x–2.8x**, Erlang **2.5x–6.5x**, and Node **1.3x–5.3x**).
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
 - **Machine-Checked Safety & Self-Hosting:** Zero static hazards (vs 146 in Rust, 968 in C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
-  - Targets [10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant) with a 175-module compiler (`155` core + `20` ACR) certified at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
+  - Targets [10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant) with a 177-module compiler (`157` core + `20` ACR) certified at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
 
 The headline ACR win count covers the four actor workloads and repeated-request HTTP/1.1. Across all six workloads, Alien led five; C led the unique-request-ID variant.
 
@@ -904,13 +904,13 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[Multi-Target & C-ABI](docs/MULTI-TARGET.md):** All 10 native & Wasm targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and AARs.
 - **[Benchmarks & Charts](docs/benchmarks.md):** Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint benchmarks.
 - **[Debug Info (`-g`)](docs/DEBUG-INFO.md):** DWARF 4 line tables, statement lines, CFI unwind tables, formal parameters, and `.symtab` for `gdb`/`perf`.
-- **[Compiler Internals](docs/internals.md):** 175-module compiler (`155` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
+- **[Compiler Internals](docs/internals.md):** 177-module compiler (`157` core + `20` ACR), [AIR Spec](docs/AIR.md), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues.
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 175 Stage-0 compiler sources (`155` core + `20` ACR `xa_acr_*.aln`: frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, stdlib) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`src/`](src/): 177 Stage-0 compiler sources (`157` core + `20` ACR `xa_acr_*.aln`: frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, stdlib) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
 - [`tools/`](tools/): 15 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`, `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`).
   - Also holds [`tools/scripts/`](tools/scripts/), sharded tool sources, CI workflows ([`tools/ci/`](tools/ci/)), and the one-time C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)), 51 ACR modules (`lib/acr_*.aln`), and [`lib/exp/`](lib/exp/README.md) (`580+` utilities).

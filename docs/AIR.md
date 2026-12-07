@@ -269,7 +269,7 @@ Data (each has a defined trap set):
 | `h.vec.set` | copy |
 | `h.str.len/byte/cat` | byte strings |
 | `h.map.get` `h.map.put` | HAMT (inline root probe) |
-| `h.struct.new/get` | including raw `f64`/`i64` fields |
+| `h.struct.new/get` | including raw `f64`/`i64` fields; a `(dyn Trait)` pack is an ordinary plain vector and its method thunks ordinary function entries (no new kind) |
 | `h.clo.new` | closure plus captures |
 | `h.equal` | structural equality |
 | `h.arena.enter` `h.arena.exit` | [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena) region (§6.1) |

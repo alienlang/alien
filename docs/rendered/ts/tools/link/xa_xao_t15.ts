@@ -108,7 +108,7 @@ export function xalT15IdxsP(xs: unknown, n: bigint): boolean {
 }
 
 /** Validates the method tuples of a meta2 trait record: name, parameter pairs, return type, effects, contracts. */
-export function xalT15MethodsP(ms: unknown): boolean {
+export function xalT15MethodsP(ms: unknown, eparams: XalStrlist): boolean {
   if ((ms === null)) {
     return true;
   } else if ((!pairp(ms))) {
@@ -128,10 +128,10 @@ export function xalT15MethodsP(ms: unknown): boolean {
                         ? (
                           (!(nth(2n, m) === null))
                             ? (
-                              al_truthy(xalXifStrListP(nth(3n, m)))
+                              al_truthy(xalT18MethodEffsP(nth(3n, m), eparams))
                                 ? (
                                   al_truthy(((nth(4n, m) === null) ? true : xalXifTraitCtrsP(nth(4n, m))))
-                                    ? xalT15MethodsP(tail(ms))
+                                    ? xalT15MethodsP(tail(ms), eparams)
                                     : null
                                 )
                                 : null
@@ -207,45 +207,53 @@ export function xalT15AssocsP(as: unknown): boolean {
   }
 }
 
-/** Validates a parsed `__xa_trait_meta2` record (mirrors `xa-trmp-valid-trait2-p` in the compiler). */
+/** Validates a parsed `__xa_trait_meta2` record (mirrors `xa-trmp-valid-trait2-p` in the compiler; length 8 or 9). */
 export function xalT15Trait2P(f: unknown): boolean {
+  const n = xalListLen(f);
   return (
-    (xalListLen(f) === 8n)
+    ((n === 8n) || (n === 9n))
       ? (
-        al_truthy(xalT15NameP(nth(1n, f)))
-          ? (
-            al_truthy(xalT15StrP(nth(2n, f)))
-              ? (
-                pairp(nth(3n, f))
-                  ? (
-                    al_truthy(xalT15StrsP(nth(3n, f)))
-                      ? (
-                        al_truthy(xalT15DistinctP(nth(3n, f), new Map()))
-                          ? (
-                            pairp(nth(4n, f))
-                              ? (
-                                al_truthy(xalT15MethodsP(nth(4n, f)))
-                                  ? (
-                                    al_truthy(xalT15SupersP(nth(5n, f), xalListLen(nth(3n, f))))
-                                      ? (
-                                        (!(al_truthy(xalT15SelfSuperP(nth(5n, f), nth(1n, f)))))
-                                          ? (al_truthy(xalT15AssocsP(nth(6n, f))) ? xalT15StrsP(nth(7n, f)) : null)
-                                          : null
-                                      )
-                                      : null
-                                  )
-                                  : null
-                              )
-                              : null
-                          )
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
+        al_truthy(((n === 8n) ? true : xalT18TraitEffP(nth(8n, f))))
+          ? (() => {
+            const eps = ((n === 9n) ? nth(1n, nth(8n, f)) : null);
+            return (
+              al_truthy(xalT15NameP(nth(1n, f)))
+                ? (
+                  al_truthy(xalT15StrP(nth(2n, f)))
+                    ? (
+                      pairp(nth(3n, f))
+                        ? (
+                          al_truthy(xalT15StrsP(nth(3n, f)))
+                            ? (
+                              al_truthy(xalT15DistinctP(nth(3n, f), new Map()))
+                                ? (
+                                  pairp(nth(4n, f))
+                                    ? (
+                                      al_truthy(xalT15MethodsP(nth(4n, f), eps))
+                                        ? (
+                                          al_truthy(xalT15SupersP(nth(5n, f), al_wrap((xalListLen(nth(3n, f)) + xalListLen(eps)))))
+                                            ? (
+                                              (!(al_truthy(xalT15SelfSuperP(nth(5n, f), nth(1n, f)))))
+                                                ? (al_truthy(xalT15AssocsP(nth(6n, f))) ? xalT15StrsP(nth(7n, f)) : null)
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            );
+          })()
           : null
       )
       : null
@@ -320,13 +328,13 @@ export function xalT15IvarNames(es: unknown, acc: XalStrlist): XalStrlist {
   }
 }
 
-/** Validates the variable slot: each entry a non-empty proper list of strings. */
+/** Validates the variable slot: each entry a non-empty proper list of non-effect, non-keyword strings. */
 export function xalT15IvarsP(es: unknown): boolean {
   if ((es === null)) {
     return true;
   } else if ((!pairp(es))) {
     return null;
-  } else if ((pairp(head(es)) && al_truthy(xalT15StrsP(head(es))))) {
+  } else if ((pairp(head(es)) && al_truthy(xalT18IvarEntryP(head(es))))) {
     return xalT15IvarsP(tail(es));
   } else {
     return null;
@@ -420,10 +428,11 @@ export function xalT15BindsP(bs: unknown): boolean {
   }
 }
 
-/** Validates a parsed `__xa_impl_meta2` record (mirrors `xa-trmp-valid-impl2-p` in the compiler). */
+/** Validates a parsed `__xa_impl_meta2` record (mirrors `xa-trmp-valid-impl2-p` in the compiler; length 6 or 7). */
 export function xalT15Impl2P(f: unknown): boolean {
+  const n = xalListLen(f);
   return (
-    (xalListLen(f) === 6n)
+    ((n === 6n) || (n === 7n))
       ? (
         al_truthy(xalT15NameP(nth(1n, f)))
           ? (
@@ -434,23 +443,34 @@ export function xalT15Impl2P(f: unknown): boolean {
                     al_truthy(xalXifProperListP(nth(4n, f)))
                       ? (
                         al_truthy(xalT15IvarsP(nth(4n, f)))
-                          ? (
-                            al_truthy(xalT15PatsP(nth(2n, f), xalT15IvarNames(nth(4n, f), null), new Map(), null))
-                              ? (
-                                al_truthy(xalT15IvarsUsedP(xalT15IvarNames(nth(4n, f), null), nth(2n, f)))
-                                  ? (
-                                    al_truthy(xalXifProperListP(nth(3n, f)))
-                                      ? (
-                                        al_truthy(xalXifImplMethodsP(nth(3n, f)))
-                                          ? (al_truthy(xalXifProperListP(nth(5n, f))) ? xalT15BindsP(nth(5n, f)) : null)
-                                          : null
-                                      )
-                                      : null
-                                  )
-                                  : null
-                              )
-                              : null
-                          )
+                          ? (() => {
+                            const ivs = xalT15IvarNames(nth(4n, f), null);
+                            return (
+                              al_truthy(xalT15PatsP(nth(2n, f), ivs, new Map(), null))
+                                ? (
+                                  al_truthy(xalT15IvarsUsedP(ivs, nth(2n, f)))
+                                    ? (
+                                      al_truthy(xalXifProperListP(nth(3n, f)))
+                                        ? (
+                                          al_truthy(xalXifImplMethodsP(nth(3n, f)))
+                                            ? (
+                                              al_truthy(xalXifProperListP(nth(5n, f)))
+                                                ? (
+                                                  al_truthy(xalT15BindsP(nth(5n, f)))
+                                                    ? ((n === 6n) ? true : xalT18ImplEffP(nth(6n, f), ivs))
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            );
+                          })()
                           : null
                       )
                       : null
@@ -465,14 +485,14 @@ export function xalT15Impl2P(f: unknown): boolean {
   );
 }
 
-/** `xal-xif-valid-meta-p` arm for the Wave-T15 heads: the two meta2 records and the feature marker. */
+/** `xal-xif-valid-meta-p` arm for the Wave-T15/T18 heads: the two meta2 records and the feature marker. */
 export function xalXifValidMeta2P(h: string, m: string, f: unknown): boolean {
   if (al_equal(h, "__xa_trait_meta2")) {
     return (al_truthy(stringEqAt(m, 0n, "(__xa_trait_meta2 ")) ? xalT15Trait2P(f) : null);
   } else if (al_equal(h, "__xa_impl_meta2")) {
     return (al_truthy(stringEqAt(m, 0n, "(__xa_impl_meta2 ")) ? xalT15Impl2P(f) : null);
   } else if (al_equal(h, "__xa_xif_feat")) {
-    return al_equal(m, "(__xa_xif_feat \"t15\")");
+    return xalT18FeatMarkerP(m);
   } else {
     return null;
   }
@@ -483,7 +503,8 @@ export function xalXifValidMeta2P(h: string, m: string, f: unknown): boolean {
  * share one program-wide namespace, so a collision across units is caught like a method collision.
  */
 export function xalT15Trait2Members(f: unknown, acc: readonly unknown[]): readonly unknown[] {
-  if ((pairp(f) && (xalListLen(f) === 8n) && stringp(nth(1n, f)))) {
+  const n = (pairp(f) ? xalListLen(f) : 0n);
+  if ((((n === 8n) || (n === 9n)) && stringp(nth(1n, f)))) {
     return xalT15AssocNames(nth(6n, f), nth(1n, f), xalXifTraitMethNames(nth(4n, f), nth(1n, f), acc));
   } else {
     return acc;

@@ -224,8 +224,10 @@ pub fn xar_ts_ext_fwd_decls(mlows: Val, tkey: String, stbl: Val, kw: Val, acc: X
 /// Render a Wave-T9C `(trait (Ord a) ...)` declaration as a Python `Protocol`, a JSDoc typedef, a
 /// TypeScript interface or a Rust trait, carrying Wave-T11 `:super` supertraits and default methods.
 pub fn xar_render_trait_env(f: Val, env: Val, stbl: Val, lang: Val) -> Val {
-    if al_truthy(&(xar_t15_trait_p(f))) {
-        xar_t15_pjtr_trait(f, env, stbl, lang)
+    if ((lang == "rust") && al_truthy(&(xar_t18b_trait_is_dyn_p(f)))) {
+        xar_t18b_rust_dyn_trait(f, env, stbl)
+    } else if al_truthy(&(xar_t15_trait_p(f))) {
+        concat(xar_t18b_trait_eff_comment(f, (if (lang == "py") { "# " } else { "// " })), xar_t15_pjtr_trait(f, env, stbl, lang), (if (lang == "ts") { xar_t18b_ts_dyn_iface(f, env, stbl) } else { "" }))
     } else {
         let (traw, tyvar) = xar_trait_hdr(f);
         let kw = xar_env_kw(env);
@@ -252,9 +254,9 @@ pub fn xar_render_trait_env(f: Val, env: Val, stbl: Val, lang: Val) -> Val {
         });
         let dcomp = xar_trait_defaults_companion(f, tname, env, stbl, lang, kw);
         if (lang == "py") {
-            concat("# ", note, "\n", "class ", tname, (if (tv == "") { "" } else { concat("[", tv, "]") }), "(", (if sups.is_none() { "" } else { concat(string_join(xar_map_list(sups, sup_app), ", "), ", ") }), "Protocol):\n", (if (body.len() == 0) { "    pass\n" } else { body }), "\n")
+            concat("# ", note, "\n", xar_t18b_trait_eff_comment(f, "# "), "class ", tname, (if (tv == "") { "" } else { concat("[", tv, "]") }), "(", (if sups.is_none() { "" } else { concat(string_join(xar_map_list(sups, sup_app), ", "), ", ") }), "Protocol):\n", (if (body.len() == 0) { "    pass\n" } else { body }), "\n")
         } else if (lang == "js") {
-            concat("/**\n * ", note, "\n", (if (tv == "") { "" } else { concat(" * @template ", tv, "\n") }), " * @typedef {Object} ", tname, "\n", bytes_concat(
+            concat("/**\n * ", note, "\n", xar_t18b_trait_eff_comment(f, " * "), (if (tv == "") { "" } else { concat(" * @template ", tv, "\n") }), " * @typedef {Object} ", tname, "\n", bytes_concat(
                 xar_map_list(
                     sups,
                     (|s| {
@@ -270,11 +272,11 @@ pub fn xar_render_trait_env(f: Val, env: Val, stbl: Val, lang: Val) -> Val {
             } else {
                 ""
             };
-            concat("/** ", note, " */\n", "export interface ", tname, (if (tv == "") { "" } else { concat("<", tv, " = unknown>") }), if sups.is_none() {
+            concat("/** ", note, " */\n", xar_t18b_trait_eff_comment(f, "// "), "export interface ", tname, (if (tv == "") { "" } else { concat("<", tv, " = unknown>") }), if sups.is_none() {
                 ""
             } else {
                 concat(" extends ", string_join(xar_map_list(sups, sup_app), ", "))
-            }, " {\n", body, "}\n\n", dcomp, (if (ext_decls.len() == 0) { "" } else { concat(ext_decls, "\n") }))
+            }, " {\n", body, "}\n\n", xar_t18b_ts_dyn_iface(f, env, stbl), dcomp, (if (ext_decls.len() == 0) { "" } else { concat(ext_decls, "\n") }))
         } else {
             let recs = xar_trait_impl_recs(tkey, stbl);
             let fwd = if ((!recs.is_none()) && (!(al_truthy(&(xar_trait_has_impl_in_mod_p(cm, recs)))))) {
@@ -282,7 +284,7 @@ pub fn xar_render_trait_env(f: Val, env: Val, stbl: Val, lang: Val) -> Val {
             } else {
                 ""
             };
-            concat("// ", note, "\n", "pub trait ", tname, (if sups.is_none() { "" } else { concat(": ", string_join(sups, " + ")) }), " {\n", body, "}\n\n", fwd)
+            concat("// ", note, "\n", xar_t18b_trait_eff_comment(f, "// "), "pub trait ", tname, (if sups.is_none() { "" } else { concat(": ", string_join(sups, " + ")) }), " {\n", body, "}\n\n", fwd)
         }
     }
 }
@@ -1463,7 +1465,7 @@ pub fn xar_rust_generic_forwarder(mlow: String, decl: Val, tf: Val, tkey: String
         " + Clone"
     } else {
         ""
-    }, ">(", xar_pjtr_m_fmt_fields(pn, pt, "Val", "", "", ", ", None), ") -> ", (if al_truthy(&(has_ret)) { xar_render_type_in(ret, "rust", kw, env, stbl_tp) } else { "Val" }), " {\n    ", tv, "::", nm, "(", string_join(pn, ", "), ")\n}\n\n")
+    }, ">(", xar_pjtr_m_fmt_fields(pn, pt, "Val", "", "", ", ", None), ") -> ", (if al_truthy(&(has_ret)) { xar_render_type_in(ret, "rust", kw, env, stbl_tp) } else { "Val" }), " {\n    ", xar_t18b_rust_fwd_call(tf, tv, nm, pn), "\n}\n\n")
 }
 
 /// Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
@@ -1520,7 +1522,13 @@ pub fn xar_trim_trailing_blank(s: String) -> String {
 /// `impl` block and TypeScript omits the undeclared interface annotation. Parameterized impls become
 /// constrained generic classes, factories or `impl<...>` blocks.
 pub fn xar_render_impl_env(f: Val, env: Val, stbl: Val, lang: Val) -> Val {
-    if al_truthy(&(xar_t15_impl_p(f, env, stbl))) {
+    if ((lang == "rust") &&
+        al_truthy(&(xar_t18b_tkey_is_dyn_p(
+            xar_resolve_trait_key_env(xar_t15_impl_trait(f).to_string(), env, stbl),
+            stbl
+        )))) {
+        xar_t18b_rust_dyn_impl(f, env, stbl)
+    } else if al_truthy(&(xar_t15_impl_p(f, env, stbl))) {
         xar_t15_pjtr_impl(f, env, stbl, lang)
     } else {
         let (traw, ty) = xar_impl_hdr(f);

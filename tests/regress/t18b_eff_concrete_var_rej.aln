@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B1 rule 7: a concrete impl cannot bind an effect parameter to an effect variable.
+(trait (Show a !e) (shw ((v a)) -> str !e))
+(impl (Show i64 !f) (def shw ((v i64)) -> str !f (number-to-string v)))
+(def main () -> i64 0)

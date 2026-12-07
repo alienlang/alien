@@ -1,0 +1,52 @@
+;; regress: modes=o1,noa64
+;; Wave-T18 B review (CLI and multi-unit): --strict-types accepts dyn programs; the compiler refuses forged sibling
+;; meta2 records exactly like the linker (no t18 marker, uppercase effect names, an empty effect record, a
+;; constraint with no type argument); a unit packing a sibling's trait builds; a parameterized impl whose :where
+;; constraint has a compound type argument publishes a well-formed interface.
+
+;; Runs a command, returning stdout + stderr.
+(def- rc-run ((argv (list str))) -> str !exec
+  (let ((r (sys-exec argv ""))) (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- rc-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- rc-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Compiles the forged-caller fixture against one forged interface item file.
+(def- rc-forged ((dir str) (tag str) (ext str)) -> str (!fs !exec)
+  (let ((ep (cat dir (cat "/ext_" (cat tag ".aln")))))
+    (progn (write-file ep ext)
+      (rc-run (list "./build/alien-compiler" "--call" "xa-compile-xao-air-x64" "--aln-file-arg" (cat dir "/caller.aln") "--arg" "u0"
+                "--aln-file-arg" ep)))))
+
+;; All checks.
+(def main () -> (list bool) (!io !fs !exec)
+  (let* ((dir (cat "/tmp/alien_t18b_rc_" (str (sys-time-ns))))
+         (_md (rc-mkpriv dir))
+         (strict (rc-run (list "./build/alien" "--strict-types" "--file" "tests/regress/t18b_dyn_list_ok.aln" "--run" "main")))
+         (_c (write-file (cat dir "/caller.aln") "(def (use-pure a :where (Store a !pure)) ((x a)) -> i64 (store-get x))\n(def main () -> i64 (use-pure (make-Disk 1)))\n"))
+         (f0 (rc-forged dir "no-t18" "((\"make-disk\" . 1) (\"__xat_impl_store_disk_storez2dget\" 1 0 . 0))\n((xif-meta (__xa_struct_meta \"disk\" 1 (1) 0 (i64) nil))\n (xif-meta (__xa_xif_feat \"t15\"))\n (xif-meta (__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) i64 (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\"))))\n (xif-meta (__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil (:eff nil (nil) nil)))\n (xif-sig \"make-disk\" 1 (def make-disk ((n i64)) -> disk nil))\n (xif-sig \"__xat_impl_store_disk_storez2dget\" 1 (def __xat_impl_store_disk_storez2dget ((x disk)) -> i64 nil)))\n"))
+         (f1 (rc-forged dir "upper" "((\"make-disk\" . 1) (\"__xat_impl_store_disk_storez2dget\" 1 0 . 0))\n((xif-meta (__xa_struct_meta \"disk\" 1 (1) 0 (i64) nil))\n (xif-meta (__xa_xif_feat \"t15\"))\n (xif-meta (__xa_xif_feat \"t18\"))\n (xif-meta (__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) i64 (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\"))))\n (xif-meta (__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil (:eff nil ((\"!PURE\")) nil)))\n (xif-sig \"make-disk\" 1 (def make-disk ((n i64)) -> disk nil))\n (xif-sig \"__xat_impl_store_disk_storez2dget\" 1 (def __xat_impl_store_disk_storez2dget ((x disk)) -> i64 nil)))\n"))
+         (f2 (rc-forged dir "empty" "((\"make-disk\" . 1) (\"__xat_impl_store_disk_storez2dget\" 1 0 . 0))\n((xif-meta (__xa_struct_meta \"disk\" 1 (1) 0 (i64) nil))\n (xif-meta (__xa_xif_feat \"t15\"))\n (xif-meta (__xa_xif_feat \"t18\"))\n (xif-meta (__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) i64 (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\"))))\n (xif-meta (__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil (:eff nil nil nil)))\n (xif-sig \"make-disk\" 1 (def make-disk ((n i64)) -> disk nil))\n (xif-sig \"__xat_impl_store_disk_storez2dget\" 1 (def __xat_impl_store_disk_storez2dget ((x disk)) -> i64 nil)))\n"))
+         (f3 (rc-forged dir "zero-tyarg" "((\"make-disk\" . 1) (\"__xat_impl_store_disk_storez2dget\" 1 0 . 0))\n((xif-meta (__xa_struct_meta \"disk\" 1 (1) 0 (i64) nil))\n (xif-meta (__xa_xif_feat \"t15\"))\n (xif-meta (__xa_xif_feat \"t18\"))\n (xif-meta (__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) i64 (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\"))))\n (xif-meta (__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil (:eff (\"!e\") ((\"!e\")) ((\"store\" (\"!e\"))))))\n (xif-sig \"make-disk\" 1 (def make-disk ((n i64)) -> disk nil))\n (xif-sig \"__xat_impl_store_disk_storez2dget\" 1 (def __xat_impl_store_disk_storez2dget ((x disk)) -> i64 nil)))\n"))
+         (ua (cat dir "/pa.aln"))
+         (ub (cat dir "/pb.aln"))
+         (_w1 (write-file ua "(trait (Source s !e) (read-v ((x s)) -> i64 !e))\n(struct Mem (v i64))\n(impl (Source Mem) (def read-v ((x Mem)) -> i64 (Mem-v x)))\n"))
+         (_w2 (write-file ub "(def main () -> i64 (read-v (pack-dyn Source (make-Mem 42))))\n"))
+         (man (cat dir "/man.txt"))
+         (_m (write-file man (cat ua (cat "\n" (cat ub "\n")))))
+         (_cd (rc-mkpriv (cat dir "/c")))
+         (two (rc-run (list "./build/alien" "--aln-manifest" man "--xao-cache" (cat dir "/c") "--run" "main")))
+         (cw (cat dir "/cw.aln"))
+         (_w3 (write-file cw "(trait (Store s !e) (store-get ((x s)) -> i64 !e))\n(struct (Box a) (v a))\n(struct (Wrap a) (b (Box a)))\n(struct Disk (n i64))\n(impl (Store (Box Disk) !fs) (def store-get ((x (Box Disk))) -> i64 !fs (Disk-n (Box-v x))))\n(impl (s !e :where (Store (Box s) !e)) (Store (Wrap s) !e) (def store-get ((x (Wrap s))) -> i64 !e (store-get (Wrap-b x))))\n"))
+         (xif (cat dir "/cw.xif"))
+         (_x (rc-run (list "./build/alien-compiler" "--call" "xa-xao-iface" "--aln-file-arg" cw "--raw" "--out" xif)))
+         (xs (or (read-file xif) "")))
+    (list (rc-has strict "sqrectsq:20")
+      (rc-has f0 "Malformed XAO interface meta item") (rc-has f1 "Malformed XAO interface meta item")
+      (rc-has f2 "Malformed XAO interface meta item") (rc-has f3 "Malformed XAO interface meta item")
+      (rc-has two "42") (rc-has xs "(\"store\" \"(box s)\" (\"!e\"))"))))

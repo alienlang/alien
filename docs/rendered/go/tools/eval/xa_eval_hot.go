@@ -532,11 +532,7 @@ func xaeXatAuditTopForm(f any, smap any) any {
 			alEqual(hn, "def-")) {
 			return xaeXatAuditTopDef(f, smap)
 		} else if alEqual(hn, "impl") {
-			if pairp(alTail(f)) {
-				return xaeXatAuditTopImpl(alTail(alTail(f)), smap)
-			} else {
-				return true
-			}
+			return xaeT18bAuditTopImpl(alTail(f), smap)
 		} else if alEqual(hn, "progn") {
 			return xaeXatAuditProgram(alTail(f), smap)
 		} else if alEqual(hn, "__xa_mod_top") {
@@ -985,8 +981,9 @@ func xaeEvalDefForm(args any, lenv any, genv any) (any, any) {
 		_trm := xaeChkNotTraitMethod(fname, smap)
 		cns := alAt(hinfo, 5)
 		wcons := alVecGetOr(hinfo, 6, nil)
+		_sh := xaeT18bChkHdrShorthand(alHead(args), alStr(fname), smap)
 		_cns := xaeValidateConstraints(cns, alStr(fname), smap)
-		_wcns := xaeT15ValidateWhereCons(wcons, alStr(fname), alAt(hinfo, 2), smap)
+		_wcns := xaeT18bValidateWhereCons(wcons, alStr(fname), alAt(hinfo, 2), alAt(hinfo, 4), smap)
 		tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }()
 		effset := alAt(hinfo, 4)
 		pinfo := xaeParseParamsWithReqs(alHead(alTail(args)), "defun", smap, tpset, effset)
@@ -1048,6 +1045,7 @@ func xaeEvalDefForm(args any, lenv any, genv any) (any, any) {
 				alAt(hinfo, 3),
 				alOr(hasRet, func() any { return xaeCapsTypedParamsP(alHead(alTail(args))) }),
 				alHead(alTail(args)),
+				wcons,
 			),
 		)
 		ng0 := xaeEnvDefineGlobal(fname, clo, genv)
@@ -1664,6 +1662,8 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeEvalTrait(args, genv)
 	case alSym("impl"):
 		return xaeEvalImpl(args, genv)
+	case alSym("pack-dyn"):
+		return xaeT18bEvalPackDynD(args, lenv, genv, d)
 	case alSym("__xae_b_tcon_chk"):
 		return xaeEvalTraitCheckForm(args, lenv, genv)
 	case alSym("match"):
@@ -1957,6 +1957,7 @@ func xaeThreadBadHeadP(hn any) any {
 		alEqual(hn, "module") ||
 		alEqual(hn, "trait") ||
 		alEqual(hn, "impl") ||
+		alEqual(hn, "pack-dyn") ||
 		alEqual(hn, "import") ||
 		alEqual(hn, "export") ||
 		alEqual(hn, "setq") ||

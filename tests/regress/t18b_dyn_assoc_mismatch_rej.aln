@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B2: a pack's associated-type bindings must equal the impl's own.
+(trait (Seq c) (:type Elem) (first ((x c)) -> (Elem c)))
+(struct Nums (xs (list i64)))
+(impl (Seq Nums) (:type Elem i64) (def first ((x Nums)) -> i64 (car (Nums-xs x))))
+(def main () -> str (first (pack-dyn (Seq (= (Elem) str)) (make-Nums (list 1)))))

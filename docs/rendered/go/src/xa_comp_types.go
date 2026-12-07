@@ -1353,6 +1353,8 @@ func xaTypEval(expr any, env any, kstk any, state any) any {
 			} else if alEqual(hn, "__xa_uniq") {
 				if alTruthy(xaMtyMarkerSpec(args)) {
 					return xaTypEvalMtyMarker(args, env, kstk, state)
+				} else if alTruthy(xaTrdynMspec(args)) {
+					return xaTypCont(0, kstk, state)
 				} else if alTruthy(xaTypMfldHint(args, env, state)) {
 					return xaTypCont(xaTypMfldHint(args, env, state), kstk, state)
 				} else if alTruthy(xaTypMfldCall(args, env)) {
@@ -2675,6 +2677,8 @@ func xaTypChkLoop(stk any, state any) any {
 								} else {
 									return xaTypChkLoop(rem, state)
 								}
+							} else if alTruthy(xaTrdynMspec(args)) {
+								return xaTypChkLoop(rem, state)
 							} else if (!(xaGtypMfldSpec(args) == nil)) {
 								if alTruthy(xaTypChkRet(expr, env, exp, state)) {
 									return xaTypChkLoop(rem, state)

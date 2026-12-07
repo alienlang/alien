@@ -230,7 +230,7 @@ function xaTrmpChkTparams(xs, disp, seen, acc) {
     if (al_truthy(xaTrmpKwP(p))) {
       throw new Error(("Type error: keyword " + (raw + " is not a type parameter")));
     } else if (al_truthy(xaSymBangP(p))) {
-      throw new Error(("Trait error: effect parameters are not supported in the header of trait " + disp));
+      throw new Error(("Trait error: invalid effect parameter " + (raw + (" in the header of trait " + disp))));
     } else if ((al_equal(raw, "") ||
       al_truthy(xaPrimTypeNameP(low)) ||
       (stringFind(raw, "/", 0n) >= 0n) ||
@@ -318,8 +318,9 @@ function xaTrmpNonidentLoop(es, tp) {
 }
 
 /**
- * Validates one `(Super tpi ...)` supertrait entry of a Wave-T15 trait into `(super-low index ...)`: the
- * supertrait must be declared, applied at its own arity, to parameters of the declaring trait.
+ * Validates one `(Super tpi ... [E ...])` supertrait entry of a Wave-T15 trait into `(super-low index ...)`: the
+ * supertrait must be declared, applied at its own arity, to parameters of the declaring trait (trailing effect
+ * arguments, Wave-T18 rule 15, are validated and recorded by `xa-tref-super-effs`).
  */
 function xaTrmpSuperEntry(e, disp, low, tps, ctx) {
   const _sh = (
@@ -345,8 +346,9 @@ function xaTrmpSuperEntry(e, disp, low, tps, ctx) {
       ? (() => { throw new Error(("Trait error: unknown supertrait " + (sdisp + (" of trait " + disp)))); })()
       : true
   );
-  const _ar = (al_truthy(prov) ? true : xaTrmpChkArity(sdisp, xaTrmpTrecN(srec), xaListLen(tail(e))));
-  const idx = xaTrmpSuperIdxs(tail(e), tps, sdisp, disp, null);
+  const targs = tail(xaTrefStripApp(e));
+  const _ar = (al_truthy(prov) ? true : xaTrmpChkArity(sdisp, xaTrmpTrecN(srec), xaListLen(targs)));
+  const idx = xaTrmpSuperIdxs(targs, tps, sdisp, disp, null);
   const _cy = (
     al_truthy(xaTrEffMemberP(low, xaTrmpSuperNamesClose([slow], ctx)))
       ? (() => { throw new Error(("Trait error: supertrait cycle between " + (disp + (" and " + sdisp)))); })()
@@ -473,12 +475,14 @@ function xaTrmpAddTrait(f, ctx) {
       ? (() => { throw new Error(("Trait error: invalid trait name " + disp)); })()
       : true
   );
+  const eps = xaTrefHdrEps(tail(hdr), disp, null, null);
+  const thdr = xaTrefHdrTypes(tail(hdr), null);
   const _np = (
-    pairp(tail(hdr))
+    pairp(thdr)
       ? true
       : (() => { throw new Error(("Trait error: trait " + (disp + " expects at least 1 type parameter"))); })()
   );
-  const tps = xaTrmpChkTparams(tail(hdr), disp, null, null);
+  const tps = xaTrmpChkTparams(thdr, disp, null, null);
   const _dup = (
     al_truthy(xaSbHasP(("t:" + low), ctx))
       ? (() => { throw new Error(("Trait error: duplicate trait " + disp)); })()
@@ -500,7 +504,14 @@ function xaTrmpAddTrait(f, ctx) {
   const recs0 = xaTrExpRecs(xaTrParseMethods(ms2, disp, tp1, actx, null, null), tps, actx, null);
   const recs = xaTrmpMethodDets(recs0, tps, disp, actx, null);
   const _mm = xaTrChkMethodMods(recs, xaTrNameMod(low), disp);
-  const rec = [disp, head(tps), recs, xaTrmpIdentNames(smaps, xaListLen(tps), null), tps, smaps, assocs];
+  const eff = xaTrefWithSuperEffs(
+    xaTrefChkTrait(recs, eps, disp),
+    xaTrefSuperEffs(head(sp), eps, disp, ctx, null)
+  );
+  const rec = xaTrefTrecWithEff(
+    [disp, head(tps), recs, xaTrmpIdentNames(smaps, xaListLen(tps), null), tps, smaps, assocs],
+    eff
+  );
   const ctx1 = xaAvlPut(("t:" + low), rec, actx);
   return xaTrAddMethods(recs, low, ctx1);
 }
@@ -660,9 +671,9 @@ function xaTrmpPimplFormP(f) {
 /** Trait application header of an impl form (`(Trait T ...)`), whichever of the two shapes it takes. */
 function xaTrmpImplHdr(f) {
   if (al_truthy(xaTrmpPimplFormP(f))) {
-    return nth(2n, f);
+    return xaTrefStripApp(nth(2n, f));
   } else if (pairp(tail(f))) {
-    return nth(1n, f);
+    return xaTrefStripApp(nth(1n, f));
   } else {
     return null;
   }
@@ -953,10 +964,15 @@ function xaTrmpLowerImpl(f, ctx) {
   );
   const targets = tail(hdr);
   const _ar = xaTrmpChkArity(tdisp, xaTrmpTrecN(trec), xaListLen(targets));
-  const ivars = (al_truthy(pimpl) ? xaTrPimplTps(nth(1n, f), tdisp, null, null) : null);
-  const _ct = xaTrChkPimplTps(ivars, tdisp, ctx);
-  const ivs = xaTrmpCars(ivars, null);
+  const psplit = (al_truthy(pimpl) ? xaTrefPimplSplit(nth(1n, f), tdisp, null, null, null) : null);
+  const ivars0 = (al_truthy(pimpl) ? xaTrPimplTps(head(psplit), tdisp, null, null) : null);
+  const _ct = xaTrChkPimplTps(ivars0, tdisp, ctx);
+  const _cs = xaTrefChkShorthand(ivars0, ("impl of trait " + tdisp), ctx);
+  const ivs = xaTrmpCars(ivars0, null);
   const tydisp = ((tail(targets) === null) ? xaTrTyShow(head(targets)) : xaTrmpTupleShow(targets));
+  const ie = xaTrefImplEff(f, trec, tdisp, tydisp, pimpl, nth(1n, psplit), nth(2n, psplit), ctx);
+  const ivars = xaTrefMergeIvars(ivars0, nth(3n, ie), null);
+  const srecs = ((nth(0n, ie) === null) ? nth(2n, trec) : xaTrefSigmaRecs(nth(2n, trec), nth(0n, ie), null));
   const pats = xaTrmpParsePatterns(targets, ivs, tdisp, tydisp, ctx, null);
   const pvs = xaTrmpPatternVars(pats, null);
   const _ln = xaTrmpChkLinear(pvs, null, tdisp);
@@ -968,26 +984,22 @@ function xaTrmpLowerImpl(f, ctx) {
   const ds = xaTratExpandBareMs(tail(sa), xaTrmpTrecAssocs(trec), null, binds);
   const env = xaTrmpImplEnv(xaTrmpTrecTps(trec), targets, tlow, pats, binds, ctx);
   const tycomp = (al_truthy(pimpl) ? xaTrmpPatternsComp(pats, null) : xaTrmpTupleComp(targets, null));
-  const hps = (al_truthy(pimpl) ? xaTrPimplHps(ivars, null) : null);
-  const lr = xaTrLowerMethods(
-    ds,
-    [tdisp, null, nth(2n, trec)],
-    tlow,
-    tdisp,
-    tycomp,
-    tydisp,
-    env,
-    hps,
-    null,
-    null,
-    ctx
+  const hps = (
+    al_truthy(pimpl)
+      ? xaTrefPimplHps(xaTrPimplHps(ivars0, null), nth(1n, psplit), nth(2n, psplit))
+      : null
   );
+  const lr = xaTrLowerMethods(ds, [tdisp, null, srecs], tlow, tdisp, tycomp, tydisp, env, hps, null, null, ctx);
   const _sdf = xaTrmpChkSeededDefaults(xaNthSafe(7n, trec), tail(lr), tdisp, tlow, ctx);
-  const inh = xaTrInheritMethods(nth(2n, trec), tail(lr), tlow, null, tdisp, tycomp, tydisp, env, hps, ctx, null);
+  const inh = xaTrInheritMethods(srecs, tail(lr), tlow, null, tdisp, tycomp, tydisp, env, hps, ctx, null);
   const info = [tlow, tdisp, pats, targets, tydisp, ivars, binds, tycomp];
   return cons(
     xaAppendFast(head(lr), inh),
-    xaTrmpNoteDc(inh, xaTrmpConsOf(cons(tlow, targets), ivars, ctx), xaTrNoteInherited(inh, xaTrNameMod(tlow), xaTrmpRegImpl(info, trec, ctx)))
+    xaTrmpNoteDc(inh, xaTrmpConsOf(cons(tlow, targets), ivars, ctx), xaTrNoteInherited(
+      inh,
+      xaTrNameMod(tlow),
+      xaTrefReg(tlow, trec, pimpl, xaTrmpTupleIdent(targets), tycomp, ie, xaTrmpRegImpl(info, trec, ctx))
+    ))
   );
 }
 
@@ -1721,6 +1733,8 @@ function xaTrmpMatchLoop(stk, tpset, env, ctx) {
       return xaTrmpMatchLoop(rem, tpset, env, ctx);
     } else if ((pairp(pat) && al_truthy(xaTratProjP(pat, ctx)))) {
       return xaTrmpMatchLoop(rem, tpset, env, ctx);
+    } else if (al_truthy(xaTrefEffargP(pat))) {
+      return xaTrmpMatchLoop(rem, tpset, env, ctx);
     } else if (symbolp(pat)) {
       return xaTrmpMatchSym(pat, ty, rem, tpset, env, ctx);
     } else if (al_truthy(xaTrStructRefP(pat))) {
@@ -2111,7 +2125,18 @@ function xaTrmpRwMethod(hn, args, tys, tps, ctx, st) {
     return xaTrmpRwConc(hn, args, tlow, tdisp, trec, tuple_2, rty, ctx, st);
   } else if (al_truthy(xaTrAbsP(tps))) {
     const _e = xaTrmpChkEntailed(tlow, tdisp, tuple_2, tps, ctx);
-    return [xaTrmpStubCall(mrec, xaTrmpInstPtys(ps, env2, tps, ctx, null), rty, args), rty, st];
+    return xaTrefStub(
+      tlow,
+      trec,
+      mrec,
+      xaTrmpInstPtys(ps, env2, tps, ctx, null),
+      rty,
+      args,
+      tuple_2,
+      tps,
+      ctx,
+      st
+    );
   } else {
     return xaTrmpRwOpenLive(hn, args, tlow, tdisp, trec, tuple_2, rty, tps, ctx, st, mdisp);
   }
@@ -2347,7 +2372,8 @@ function xaTrmpWhereCons(cs, fname, alltp, ctx, un, mu, eqs) {
     ) === null)) {
       throw new Error(("Type error: invalid constraint " + (formatSexp(c) + (" in " + fname))));
     } else {
-      const tdisp = al_str(head(c));
+      const c_2 = cons(head(c), head(xaTrefSplitArgs(tail(c))));
+      const tdisp = al_str(head(c_2));
       const tlow = stringDowncase(tdisp);
       const trec = xaTrmpTrec(tlow, ctx);
       const _k = (
@@ -2355,10 +2381,10 @@ function xaTrmpWhereCons(cs, fname, alltp, ctx, un, mu, eqs) {
           ? (() => { throw new Error(("Type error: unknown trait " + (tdisp + (" in constraint of " + fname)))); })()
           : true
       );
-      const _a = xaTrmpChkArity(tdisp, xaTrmpTrecN(trec), xaListLen(tail(c)));
-      const a1 = nth(1n, c);
+      const _a = xaTrmpChkArity(tdisp, xaTrmpTrecN(trec), xaListLen(tail(c_2)));
+      const a1 = nth(1n, c_2);
       const unary = (
-        (tail(tail(c)) === null)
+        (tail(tail(c_2)) === null)
           ? (
             symbolp(a1)
               ? ((!(a1 === null)) ? xaStrInListP(stringDowncase(al_str(a1)), alltp) : null)
@@ -2369,7 +2395,7 @@ function xaTrmpWhereCons(cs, fname, alltp, ctx, un, mu, eqs) {
       if (al_truthy(unary)) {
         return xaTrmpWhereCons(tail(cs), fname, alltp, ctx, cons([stringDowncase(al_str(a1)), tdisp], un), mu, eqs);
       } else {
-        return xaTrmpWhereCons(tail(cs), fname, alltp, ctx, un, cons(cons(tlow, tail(c)), mu), eqs);
+        return xaTrmpWhereCons(tail(cs), fname, alltp, ctx, un, cons(cons(tlow, tail(c_2)), mu), eqs);
       }
     }
   }
@@ -2701,7 +2727,7 @@ function xaTrmpRwGeneric(hn, args, tys, tps, ctx, st) {
   if (al_truthy(xaTrAbsP(tps))) {
     const _en = xaTrChkEntail(cps, tyargs, tps, ctx, hn);
     const _mu = xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn);
-    const call = cons(stringToSymbol(xaTrChkName(hn)), args);
+    const call = xaTrefWrapCharge(xaTrefGenCharge(g, benv, tps, ctx), cons(stringToSymbol(xaTrChkName(hn)), args));
     const needTy = (
       al_truthy(rty)
         ? (
@@ -2982,16 +3008,19 @@ function xaTrmpSubstAll(tys, env, acc) {
 
 /** Metadata record of a Wave-T15 trait the unit declares, from its validated trait table record. */
 function xaTrmpMeta2Trait(tlow, trec) {
-  return [
-    sym("__xa_trait_meta2"),
-    tlow,
-    nth(0n, trec),
-    xaTrmpTrecTps(trec),
-    xaTrmpMeta2Methods(nth(2n, trec), null),
-    xaTrmpTrecSmaps(trec),
-    xaTrmpMeta2Assocs(xaTrmpTrecAssocs(trec), null),
-    xaTrmpDefaulted(nth(2n, trec), null)
-  ];
+  return xaAppendFast(
+    [
+      sym("__xa_trait_meta2"),
+      tlow,
+      nth(0n, trec),
+      xaTrmpTrecTps(trec),
+      xaTrmpMeta2Methods(nth(2n, trec), null),
+      xaTrmpTrecSmaps(trec),
+      xaTrmpMeta2Assocs(xaTrmpTrecAssocs(trec), null),
+      xaTrmpDefaulted(nth(2n, trec), null)
+    ],
+    xaTrefMeta2TraitSlot(trec)
+  );
 }
 
 /** Method tuples of a meta2 trait record (the contract slot always present). */
@@ -3065,7 +3094,7 @@ function xaTrmpMeta2Impl(f, ctx) {
   const pimpl = xaTrmpPimplFormP(f);
   const h = xaTrmpImplHdr(f);
   const tlow = stringDowncase(al_str(head(h)));
-  const ivars = (al_truthy(pimpl) ? xaTrmpIfaceIvars(nth(1n, f), null) : null);
+  const ivars = (al_truthy(pimpl) ? xaTrmpIfaceIvars(xaTrefPimplTparams(nth(1n, f)), null) : null);
   const ivs = xaTrmpCars(ivars, null);
   const pats = xaTrmpIfacePats(tail(h), ivs, null);
   const comp = (al_truthy(pimpl) ? xaTrmpIfacePcomp(pats, null) : xaTrmpTupleComp(tail(h), null));
@@ -3074,14 +3103,17 @@ function xaTrmpMeta2Impl(f, ctx) {
   if ((comp === null)) {
     return null;
   } else {
-    return [
-      sym("__xa_impl_meta2"),
-      tlow,
-      pats,
-      xaTrmpIfaceInhMethods(xaTrmpIfaceMethods(tail(sa), tlow, comp, pimpl, null), tlow, comp, pimpl, ctx),
-      ivars,
-      xaTrmpIfaceBinds(head(sa), null)
-    ];
+    return xaAppendFast(
+      [
+        sym("__xa_impl_meta2"),
+        tlow,
+        pats,
+        xaTrmpIfaceInhMethods(xaTrmpIfaceMethods(tail(sa), tlow, comp, pimpl, null), tlow, comp, pimpl, ctx),
+        ivars,
+        xaTrmpIfaceBinds(head(sa), null)
+      ],
+      xaTrefMeta2ImplSlot(f)
+    );
   }
 }
 
@@ -3344,16 +3376,19 @@ function xaTrmpSeedTrait2(f, ctx) {
   const recs = xaTrmpSeedMethods2(nth(4n, f), tps, null);
   const smaps = nth(5n, f);
   const assocs = xaTrmpSeedAssocs(nth(6n, f), null);
-  const rec = [
-    nth(2n, f),
-    head(tps),
-    recs,
-    xaTrmpIdentNames(smaps, xaListLen(tps), null),
-    tps,
-    smaps,
-    assocs,
-    nth(7n, f)
-  ];
+  const rec = xaTrefTrecWithEff(
+    [
+      nth(2n, f),
+      head(tps),
+      recs,
+      xaTrmpIdentNames(smaps, xaListLen(tps), null),
+      tps,
+      smaps,
+      assocs,
+      nth(7n, f)
+    ],
+    (pairp(xaNthSafe(8n, f)) ? tail(nth(8n, f)) : null)
+  );
   return xaTratAddNames(assocs, tlow, xaTrAddMethods(recs, tlow, xaAvlPut(("t:" + tlow), rec, ctx)));
 }
 
@@ -3442,7 +3477,7 @@ function xaTrmpSeedImpl2(f, ctx) {
   const tys = xaTrmpPatTypes(nth(2n, f), null);
   const tydisp = ((tail(tys) === null) ? xaTrTyShow(head(tys)) : xaTrmpTupleShow(tys));
   const binds = xaTrmpSeedBinds(nth(5n, f), null);
-  const ctx1 = xaTrmpNoteIp(tlow, pats, tydisp, ctx);
+  const ctx1 = xaTrefSeedImpl(f, tlow, trec, pats, tys, xaTrmpNoteIp(tlow, pats, tydisp, ctx));
   if ((trec === null)) {
     return ctx1;
   } else if (pairp(nth(4n, f))) {

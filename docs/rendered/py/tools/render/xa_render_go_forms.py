@@ -820,7 +820,9 @@ def xar_go_trait_methods(ms, env, stbl, kw, tpset, acc: XarStrlist) -> str:
 # struct its impls embed.
 def xar_go_render_trait_env(f, env, stbl):
     if al_truthy(xar_t15_trait_p(f)):
-        return xar_t15_go_render_trait(f, env, stbl)
+        return (xar_t18b_trait_eff_comment(f, "// ") + xar_t15_go_render_trait(f, env, stbl) + xar_t18b_go_t15_dyn_iface(f, env, stbl))
+    elif al_truthy(xar_t18b_trait_is_dyn_p(f)):
+        return xar_t18b_go_dyn_trait(f, env, stbl)
     else:
         traw, tyvar = xar_trait_hdr(f)
         kw = xar_env_kw(env)
@@ -833,7 +835,7 @@ def xar_go_render_trait_env(f, env, stbl):
             xar_trait_super_raws(f),
             (lambda r: ("\t" + xar_go_trait_name_in(r, env, stbl, kw) + ("" if al_equal(tv, "") else ("[" + tv + "]")) + "\n"))
         )
-        return ("// " + xar_sanitize_comment(xar_trait_note(tname), None) + "\n" + "type " + tname + ("" if al_equal(tv, "") else ("[" + tv + " any]")) + " interface {\n" + bytes_concat(sups) + body + "}\n\n" + xar_go_trait_defaults(f, tname, tv, env, stbl_tp, kw, tpset))
+        return ("// " + xar_sanitize_comment(xar_trait_note(tname), None) + "\n" + xar_t18b_trait_eff_comment(f, "// ") + "type " + tname + ("" if al_equal(tv, "") else ("[" + tv + " any]")) + " interface {\n" + bytes_concat(sups) + body + "}\n\n" + xar_go_trait_defaults(f, tname, tv, env, stbl_tp, kw, tpset))
 
 # Go spelling of the reference a trait's defaults struct makes to one default's shared function,
 # resolved through the scope like any call so a module-homed function gets its flattened name.
@@ -938,13 +940,10 @@ def xar_go_forwarder_clauses(recs, tkey: str, mlow: str, fnames: XarStrlist, vn:
         vlen = xar_ty_sized_len(ty)
         lchk = ((" && len(" + vn + ".(" + gty + ")) == " + str(vlen)) if (vlen >= 0) else "")
         params, _hr, _rt = xar_def_sig_parts(d)
+        pclause = xar_t18b_go_pstruct_fwd_clause(f, d, tkey, mlow, fnames, vn, last, ienv, stbl, kw)
         call = (fn + "(" + xar_go_assert_args(fnames, params, ienv, stbl_a, kw, None) + ")")
         return xar_go_forwarder_clauses(tail(recs), tkey, mlow, fnames, vn, env, stbl, kw, cons(
-            (
-                ("\treturn " + call + "\n")
-                if al_truthy(last)
-                else ("\tif _, ok := " + vn + ".(" + gty + "); ok" + lchk + " {\n" + "\t\treturn " + call + "\n\t}\n")
-            ),
+            (pclause if (not (pclause is None)) else (("\treturn " + call + "\n") if al_truthy(last) else ("\tif _, ok := " + vn + ".(" + gty + "); ok" + lchk + " {\n" + "\t\treturn " + call + "\n\t}\n"))),
             acc
         ))
 
@@ -1066,7 +1065,7 @@ def xar_go_impl_ty_label(ty, env, stbl) -> str:
 # impls of declared traits), and the monomorphic forwarders.
 def xar_go_render_impl_env(f, env, stbl):
     if al_truthy(xar_t15_impl_p(f, env, stbl)):
-        return xar_t15_go_render_impl(f, env, stbl)
+        return (xar_t15_go_render_impl(f, env, stbl) + xar_t18b_go_dyn_impl_extra(f, env, stbl))
     else:
         traw, ty = xar_impl_hdr(f)
         kw = xar_env_kw(env)
@@ -1090,6 +1089,7 @@ def xar_go_render_impl_env(f, env, stbl):
         )
         bodies = xar_go_render_impl_bodies(xar_impl_renamed_members_in(f, tkey, cm), env, stbl, None)
         tf = xar_trait_form_of(tkey, stbl)
+        is_dyn = (xar_t18b_trait_is_dyn_p(tf) if (not (tf is None)) else None)
         recs = xar_trait_impl_recs(tkey, stbl)
         gen = (
             None
@@ -1100,23 +1100,29 @@ def xar_go_render_impl_env(f, env, stbl):
         embeds = (None if (tf is None) else xar_go_impl_embeds(f, tf, ty, tystr, gen, tpset, env, stbl, kw))
         conf = (
             ""
-            if ((tf is None) or (not (cs is None)))
+            if ((tf is None) or (not (cs is None)) or al_truthy(is_dyn))
             else ("var _ " + tname + (("[" + tystr + "]") if al_truthy(gen) else "") + " = " + recv0 + "{}\n\n")
         )
+        dyn_extra = (xar_t18b_go_dyn_impl_extra(f, env, stbl) if al_truthy(is_dyn) else "")
+        pstruct_extra = xar_t18b_go_pstruct_methods(f, tkey, base, tvars, stbl_ip, env, stbl, kw)
         fwd = (
             xar_go_trait_forwarders(xar_trait_method_lows(tf, xar_trait_impls(tkey, stbl)), tkey, tf, recs, env, stbl, kw, None)
             if al_truthy(xar_impl_is_last_rec_p(f, cm, recs))
             else ""
         )
-        return (bodies + "// " + xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + "type " + recv0 + (
+        return (bodies + pstruct_extra + "// " + xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + (
             ""
-            if (tvars is None)
-            else ("[" + string_join(xar_map_list(tvars, (lambda v: (v + " any"))), ", ") + "]")
-        ) + (
-            " struct{}\n\n"
-            if (embeds is None)
-            else (" struct {\n" + bytes_concat(xar_map_list(embeds, (lambda e: ("\t" + e + "\n")))) + "}\n\n")
-        ) + xar_go_impl_methods(ds, recv, base, env, stbl_ip, kw, None) + conf + fwd)
+            if al_truthy(is_dyn)
+            else ("type " + recv0 + (
+                ""
+                if (tvars is None)
+                else ("[" + string_join(xar_map_list(tvars, (lambda v: (v + " any"))), ", ") + "]")
+            ) + (
+                " struct{}\n\n"
+                if (embeds is None)
+                else (" struct {\n" + bytes_concat(xar_map_list(embeds, (lambda e: ("\t" + e + "\n")))) + "}\n\n")
+            ) + xar_go_impl_methods(ds, recv, base, env, stbl_ip, kw, None))
+        ) + conf + dyn_extra + fwd)
 
 # Map each lowercased parameterized-impl type parameter to its Go name.
 # local

@@ -476,6 +476,8 @@ func xaoSpecialOpaqueHeadP(sym any) any {
 		return true
 	case alSym("->>"):
 		return true
+	case alSym("pack-dyn"):
+		return true
 	case alSym("future"):
 		return true
 	case alSym("lambda"):

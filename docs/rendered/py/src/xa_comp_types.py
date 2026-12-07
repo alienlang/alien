@@ -1010,6 +1010,8 @@ def xa_typ_eval(expr, env, kstk, state):
             elif al_equal(hn, "__xa_uniq"):
                 if al_truthy(xa_mty_marker_spec(args)):
                     return xa_typ_eval_mty_marker(args, env, kstk, state)
+                elif al_truthy(xa_trdyn_mspec(args)):
+                    return xa_typ_cont(0, kstk, state)
                 elif al_truthy(xa_typ_mfld_hint(args, env, state)):
                     return xa_typ_cont(xa_typ_mfld_hint(args, env, state), kstk, state)
                 elif al_truthy(xa_typ_mfld_call(args, env)):
@@ -2069,6 +2071,8 @@ def xa_typ_chk_loop(stk, state):
                                     return xa_typ_chk_loop(cons([nth(1, args), env, exp], rem), state)
                                 else:
                                     return xa_typ_chk_loop(rem, state)
+                            elif al_truthy(xa_trdyn_mspec(args)):
+                                return xa_typ_chk_loop(rem, state)
                             elif (not (xa_gtyp_mfld_spec(args) is None)):
                                 if al_truthy(xa_typ_chk_ret(expr, env, exp, state)):
                                     return xa_typ_chk_loop(rem, state)

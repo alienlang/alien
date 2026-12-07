@@ -3581,14 +3581,15 @@ xa_strict_check_data_vars(Vars, St0, Ctx) ->
             xa_strict_check_data_vars(al_cdr(Vars), St0, Ctx)
     end.
 
-%% Checks all user `struct` and `data` definitions recorded under `" ?user_types"` for `--strict-types`.
+%% Checks all user `struct` and `data` definitions recorded under `" ?user_types"` for `--strict-types` (the
+%% compiler's metadata-only dyn structs, whose internal receiver slot is unnameable, are exempt).
 xa_strict_check_user_types(Names, St0) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> true;
         false ->
             Nm = al_car(Names),
             Tm = xa_sb_get_val((" ?typmeta:" ++ Nm), St0),
-            case (Tm =:= nil orelse Tm =:= []) of
+            case ((Tm =:= nil orelse Tm =:= []) orelse al_truthy(xa_trdyn_name_p(Nm))) of
                 true -> xa_strict_check_user_types(al_cdr(Names), St0);
                 false ->
                     _Ok = case al_truthy(al_nth(3, Tm)) of

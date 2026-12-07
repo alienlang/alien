@@ -1207,6 +1207,8 @@ func xarErlRenderType(ty0 any, env any, stbl any, tpset any) any {
 		return xarErlRenderType(xarT12RefineBase(ty), env, stbl, tpset)
 	} else if alTruthy(xarT15RecordP(ty)) {
 		return xarT15RenderRecord(ty, "erl", kw, env, stbl, effTp)
+	} else if alTruthy(xarT18bDynTypeP(ty)) {
+		return xarT18bRenderDynType(ty, "erl", kw, env, stbl, effTp)
 	} else if alTruthy(xarT15ProjectionTrait(ty, stbl)) {
 		return "term()"
 	} else if symbolp(ty) {
@@ -3468,6 +3470,8 @@ func xarErlCallExpr(expr any, env any, stbl any, inSeq any, lvl any) any {
 		xarErlMCall(args, env, stbl),
 		(alEqual(hn, "__xar_t15_call"))(xarT15ErlRenderCall(args, env, stbl, lvl)),
 		(alEqual(hn, "__xar_t15_generic"))(xarT15ErlRenderGeneric(args, env, stbl, lvl)),
+		(alEqual(hn, "__xar_t18b_dyn_pack"))(xarT18bErlDynPack(args, env, stbl)),
+		(alEqual(hn, "__xar_t18b_dyn_call"))(xarT18bErlDynCall(args, env, stbl)),
 		((!alTruthy(xarSpecialHeadP(hn))) && (!(lhit == nil)))(
 			func() any {
 				avals0, u1 := xarErlExprList(args, env, stbl, nil)

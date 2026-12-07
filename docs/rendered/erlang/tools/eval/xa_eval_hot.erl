@@ -354,10 +354,7 @@ xae_xat_audit_top_form(F, Smap) ->
             case ((Hn =:= "defun") orelse (Hn =:= "defun-local") orelse (Hn =:= "def") orelse (Hn =:= "def-")) of
                 true -> xae_xat_audit_top_def(F, Smap);
                 false -> case (Hn =:= "impl") of
-                    true -> case al_pairp(al_cdr(F)) of
-                        true -> xae_xat_audit_top_impl(al_cdr(al_cdr(F)), Smap);
-                        false -> true
-                    end;
+                    true -> xae_t18b_audit_top_impl(al_cdr(F), Smap);
                     false -> case (Hn =:= "progn") of
                         true -> xae_xat_audit_program(al_cdr(F), Smap);
                         false -> case (Hn =:= "__xa_mod_top") of
@@ -845,8 +842,9 @@ xae_eval_def_form(Args, Lenv, Genv) ->
             _Trm = xae_chk_not_trait_method(Fname, Smap),
             Cns = al_at(Hinfo, 5),
             Wcons = al_vec_get_or(Hinfo, 6, nil),
+            _Sh = xae_t18b_chk_hdr_shorthand(al_car(Args), al_str(Fname), Smap),
             _Cns = xae_validate_constraints(Cns, al_str(Fname), Smap),
-            _Wcns = xae_t15_validate_where_cons(Wcons, al_str(Fname), al_at(Hinfo, 2), Smap),
+            _Wcns = xae_t18b_validate_where_cons(Wcons, al_str(Fname), al_at(Hinfo, 2), al_at(Hinfo, 4), Smap),
             Tpset = case al_pairp(al_car(Args)) of
                 true -> al_at(Hinfo, 2);
                 false -> al_map_get_or(Smap, '__all_tparams', #{})
@@ -933,7 +931,8 @@ xae_eval_def_form(Args, Lenv, Genv) ->
                         _ ->
                             xae_caps_typed_params_p(al_car(al_cdr(Args)))
                     end,
-                    al_car(al_cdr(Args))
+                    al_car(al_cdr(Args)),
+                    Wcons
                 )
             ),
             Ng0 = xae_env_define_global(Fname, Clo, Genv),
@@ -1516,6 +1515,7 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
         data -> xae_eval_data(Args, Genv);
         trait -> xae_eval_trait(Args, Genv);
         impl -> xae_eval_impl(Args, Genv);
+        'pack-dyn' -> xae_t18b_eval_pack_dyn_d(Args, Lenv, Genv, D);
         '__xae_b_tcon_chk' -> xae_eval_trait_check_form(Args, Lenv, Genv);
         match -> xae_eval_match_d(Args, Lenv, Genv, D);
         'recv-match' -> xae_eval_recv_match_d(Args, Lenv, Genv, D);
@@ -1802,6 +1802,7 @@ xae_thread_bad_head_p(Hn) ->
         (Hn =:= "module") orelse
         (Hn =:= "trait") orelse
         (Hn =:= "impl") orelse
+        (Hn =:= "pack-dyn") orelse
         (Hn =:= "import") orelse
         (Hn =:= "export") orelse
         (Hn =:= "setq") orelse

@@ -795,7 +795,9 @@ def xae_apply_desc_other_d(kind, desc, arg_vals, genv, d: int):
         else:
             smap = xae_genv_structs(genv)
             trec = xae_lookup_trait(tr, smap)
-            if ((not (trec is None)) and al_truthy(xae_t15_mp_trait_p(trec))):
+            if (al_num_eq(self, 0) and pairp(arg_vals) and al_truthy(xae_t18b_dyn_val_p(head(arg_vals)))):
+                return xae_t18b_disp_dyn(head(arg_vals), tr, m, arg_vals, smap, genv, d)
+            elif ((not (trec is None)) and al_truthy(xae_t15_mp_trait_p(trec))):
                 return xae_t15_disp_mp(trec, tr, m, arg_vals, smap, genv, d)
             else:
                 sv = nth(self, arg_vals)
@@ -1444,8 +1446,11 @@ def xae_known_type_sym_p(sym_2):
                                                                                                                                                                 (
                                                                                                                                                                     al_equal(s, "struct") or
                                                                                                                                                                     (
-                                                                                                                                                                        al_equal(s, "data") or
-                                                                                                                                                                        (al_equal(s, "type") or (al_equal(s, "module") or al_equal(s, "import")))
+                                                                                                                                                                        al_equal(s, "dyn") or
+                                                                                                                                                                        (
+                                                                                                                                                                            al_equal(s, "data") or
+                                                                                                                                                                            (al_equal(s, "type") or (al_equal(s, "module") or al_equal(s, "import")))
+                                                                                                                                                                        )
                                                                                                                                                                     )
                                                                                                                                                                 )
                                                                                                                                                             )
@@ -1742,7 +1747,7 @@ def xae_validate_type_expr_bangs_in(texpr, allow_bang, allow_val):
                 return True
             else:
                 return xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
-        elif (al_equal(s, "?") or al_equal(s, "tuple")):
+        elif (al_equal(s, "?") or al_equal(s, "tuple") or al_equal(s, "dyn")):
             return xae_raise(("Type error: invalid type expression " + s))
         elif (not al_eq(allow_bang, True)):
             if (al_equal(s, "values") or
@@ -1845,6 +1850,8 @@ def xae_validate_type_expr_bangs_in(texpr, allow_bang, allow_val):
                     return xae_raise("Type error: invalid struct type specifier")
                 else:
                     return True
+            elif al_equal(s, "dyn"):
+                return xae_t18b_validate_dyn_bangs(texpr, args)
             elif (al_equal(s, "fn") or al_equal(s, "function")):
                 if (((not al_num_eq(n, 2)) and (not al_num_eq(n, 3))) or
                     (xae_proper_list_len_loop(head(args), 0) < 0)):
@@ -1891,8 +1898,11 @@ def xae_builtin_type_ctor_p(s):
                                     (
                                         al_equal(s, "struct") or
                                         (
-                                            al_equal(s, "?") or
-                                            (al_equal(s, "tuple") or (al_equal(s, "future") or (al_equal(s, "pid") or al_equal(s, "or"))))
+                                            al_equal(s, "dyn") or
+                                            (
+                                                al_equal(s, "?") or
+                                                (al_equal(s, "tuple") or (al_equal(s, "future") or (al_equal(s, "pid") or al_equal(s, "or"))))
+                                            )
                                         )
                                     )
                                 )

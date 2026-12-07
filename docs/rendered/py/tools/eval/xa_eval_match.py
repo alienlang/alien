@@ -1258,6 +1258,11 @@ def xae_smv_walk(e, ctx):
             hn = string_downcase(str(head(e)))
             if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                 return True
+            elif al_equal(hn, "pack-dyn"):
+                if (pairp(args) and pairp(tail(args))):
+                    return xae_smv_walk(head(tail(args)), ctx)
+                else:
+                    return True
             elif (al_equal(hn, "let") or al_equal(hn, "let*")):
                 if pairp(args):
                     xae_smv_walk_bnds(head(args), ctx)
@@ -2089,6 +2094,7 @@ def xae_eval_program(forms0, genv):
         xae_xat_audit_program(expanded_t15, smap2)
     else:
         True
+    xae_t18b_audit_program(expanded_t15, smap2)
     return (v, ng)
 
 # Builtin handler for xa-jit-call evaluating forms in a fresh isolated env and invoking only a newly defined user closure.

@@ -1513,6 +1513,8 @@ def xrt_compiler_modules():
         "src/xa_comp_traits_mp.aln",
         "src/xa_comp_traits_at.aln",
         "src/xa_comp_traits_xu.aln",
+        "src/xa_comp_tref.aln",
+        "src/xa_comp_trdyn.aln",
         "src/xa_comp_types.aln",
         "src/xa_comp_types_unify.aln",
         "src/xa_comp_types_join.aln",

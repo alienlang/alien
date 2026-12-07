@@ -314,7 +314,7 @@ fn xaf_emit_trait_hdr_rest(src: String, items: Vec<Vec<Val>>, col: i64, cur_col:
         } else {
             " "
         };
-        let bs = xaf_emit_item_body(src, it, icol);
+        let bs = xaf_t18b_emit_trait_hdr_item(src, it, icol);
         let next_col = if ((eol.len() > 0) || al_truthy(&(xaf_has_nl(bs)))) {
             -1
         } else {
@@ -332,7 +332,7 @@ pub fn xaf_emit_trait_impl(src: Val, hn: Val, args: Val, hd_s: Val, trail: Val, 
     let hdr_s = if xaf_item_triv(a0).is_none() {
         {
             let a0_col = (col + hn.len() + 2);
-            let a0_s = xaf_emit_item_body(src, a0, a0_col);
+            let a0_s = xaf_t18b_emit_trait_hdr_item(src, a0, a0_col);
             let end_col = if ((xaf_item_eol(a0).len() > 0) || al_truthy(&(xaf_has_nl(a0_s)))) {
                 -1
             } else {

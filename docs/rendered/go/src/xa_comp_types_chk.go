@@ -3465,14 +3465,15 @@ func xaStrictCheckDataVars(vars any, st0 any, ctx any) any {
 	}
 }
 
-// Checks all user `struct` and `data` definitions recorded under `" ?user_types"` for `--strict-types`.
+// Checks all user `struct` and `data` definitions recorded under `" ?user_types"` for `--strict-types` (the
+// compiler's metadata-only dyn structs, whose internal receiver slot is unnameable, are exempt).
 func xaStrictCheckUserTypes(names any, st0 any) any {
 	if (names == nil) {
 		return true
 	} else {
 		nm := alHead(names)
 		tm := xaSbGetVal(alCat(" ?typmeta:", nm), st0)
-		if (tm == nil) {
+		if ((tm == nil) || alTruthy(xaTrdynNameP(nm))) {
 			return xaStrictCheckUserTypes(alTail(names), st0)
 		} else {
 			_ok := func() any { if alTruthy(nth(3, tm)) { return xaStrictCheckDataVars(nth(2, tm), st0, alCat("data ", nm)) }; return xaStrictCheckFields(nth(2, tm), st0, alCat("struct ", nm)) }()

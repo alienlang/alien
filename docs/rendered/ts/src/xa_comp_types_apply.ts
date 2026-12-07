@@ -1330,6 +1330,7 @@ function xaGtypApcvGenCheck(hn: unknown, args_orig: unknown, arg_vals: unknown, 
 // local
 function xaGtypApcvBi(hn: unknown, args_orig: unknown, arg_vals: unknown, env: unknown, state: unknown, dyn: unknown, argc: unknown): unknown {
   const hn_2 = xaBiName(hn);
+  const _dop = xaTrdynBiOpaque(hn_2, arg_vals, state, dyn);
   const fastBi = xaGtypApcvFastBi(hn_2, argc, arg_vals, state);
   if ((!(al_eq(fastBi, sym("slow"))))) {
     return cons(fastBi, dyn);
@@ -1420,7 +1421,7 @@ function xaGtypApcvFastBi(hn: unknown, argc: unknown, arg_vals: unknown, state: 
       case 101n:
       {
         if ((al_equal(argc, 2n) && (al_equal(hn, "eq") || al_equal(hn, "equal")))) {
-          return "bool";
+          return xaTrdynEqChk(arg_vals, state, "bool");
         } else {
           return sym("slow");
         }
@@ -1823,7 +1824,8 @@ export function xaGtypMfldSpec(args: unknown): unknown {
       pairp(nth(1n, q)) &&
       symbolp(head(nth(1n, q))) &&
       pairp(tail(nth(1n, q))) &&
-      stringp(nth(1n, nth(1n, q))))) {
+      stringp(nth(1n, nth(1n, q))) &&
+      (xaTrdynMspec(args) === null))) {
       return nth(1n, q);
     } else {
       return null;
@@ -1868,6 +1870,8 @@ export function xaGtypEvalMfld(rhs: unknown, spec: unknown, env: unknown, kstk: 
 export function xaGtypEvalUniq(args: unknown, env: unknown, kstk: unknown, state: unknown, dyn: unknown): unknown {
   if (al_truthy(xaMtyMarkerSpec(args))) {
     return xaMtyEval(xaMtyMarkerSpec(args), args, env, kstk, state, dyn);
+  } else if (al_truthy(xaTrdynMspec(args))) {
+    return xaTrdynEvalMarker(args, env, kstk, state, dyn);
   } else if (al_truthy(xaGtypMfldSpec(args))) {
     return xaGtypEvalMfld(nth(1n, args), xaGtypMfldSpec(args), env, kstk, state, dyn);
   } else if ((pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(xaCcCopyTagP(nth(2n, args))))) {

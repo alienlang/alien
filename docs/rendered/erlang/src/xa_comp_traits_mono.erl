@@ -1409,9 +1409,12 @@ xa_tr_impl_hit(Tlow, Dty, Hn, Ctx) ->
 %% among that variable's declared bounds; it becomes a typed stub there (`xa-tr-stub-call`). A structured
 %% receiver with no impl of its own shape goes to the parameterized impl of its constructor.
 xa_tr_rw_method(Hn, Args, Tys, Tps, Ctx, St) ->
-    case al_truthy(xa_trmp_mp_trec_p(xa_trmp_trec(al_cdr(xa_avl_get(("m:" ++ Hn), Ctx)), Ctx))) of
-        true -> xa_trmp_rw_method(Hn, Args, Tys, Tps, Ctx, St);
-        false -> xa_tr_rw_method_1(Hn, Args, Tys, Tps, Ctx, St)
+    case al_truthy(xa_trdyn_recv_p(Tys)) of
+        true -> xa_trdyn_rw_call(Hn, Args, Tys, Ctx, St);
+        false -> case al_truthy(xa_trmp_mp_trec_p(xa_trmp_trec(al_cdr(xa_avl_get(("m:" ++ Hn), Ctx)), Ctx))) of
+            true -> xa_trmp_rw_method(Hn, Args, Tys, Tps, Ctx, St);
+            false -> xa_tr_rw_method_1(Hn, Args, Tys, Tps, Ctx, St)
+        end
     end.
 
 %% The Wave-T11 receiver-dispatch path of `xa-tr-rw-method`.
@@ -1916,9 +1919,15 @@ xa_tr_rw_form(Hd, Hn, Args, E, Env, Tps, Ctx, St) ->
                                         false -> case al_truthy(xa_str_in(Hn, "progn", "with-arena", "catch-return")) of
                                             true -> R_6 = xa_tr_rw_body(Args, Env, Tps, Ctx, St, nil),
                                             [al_cons(Hd, al_nth(0, R_6)), al_nth(1, R_6), al_nth(2, R_6)];
-                                            false -> case (Hn =:= "__xa_uniq") of
-                                                true -> xa_tr_rw_uniq(Hd, Args, Env, Tps, Ctx, St);
-                                                false -> xa_tr_rw_call(Hn, E, Env, Tps, Ctx, St)
+                                            false -> case ((Hn =:= "__xa_uniq") andalso al_truthy(xa_trdyn_mspec(Args))) of
+                                                true -> xa_trdyn_rw_marker(Hd, Args, St);
+                                                false -> case (Hn =:= "__xa_uniq") of
+                                                    true -> xa_tr_rw_uniq(Hd, Args, Env, Tps, Ctx, St);
+                                                    false -> case ((Hn =:= "pack-dyn") andalso al_truthy(xa_trdyn_pack_form_p(al_cons(Hd, Args)))) of
+                                                        true -> xa_trdyn_rw_pack(Args, Env, Tps, Ctx, St);
+                                                        false -> xa_tr_rw_call(Hn, E, Env, Tps, Ctx, St)
+                                                    end
+                                                end
                                             end
                                         end
                                     end
@@ -2095,7 +2104,13 @@ xa_tr_add_sig(F, Ctx) ->
         false -> nil
     end,
     _C = xa_tr_chk_cparams(Cps0, Fname, Ctx),
-    Gc = case al_truthy(xa_tr_bimpl_name_p(Fname)) of
+    _Sh = xa_tref_chk_shorthand(Cps0, Fname, Ctx),
+    Gc = case (al_truthy(xa_tr_bimpl_name_p(Fname)) andalso
+        al_null(case (is_list(Hdr) andalso Hdr =/= []) of
+            true ->
+                xa_trmp_split_where(al_cdr(Hdr));
+            false -> nil
+        end)) of
         true -> [Cps0, nil, nil];
         false -> xa_trmp_generic_cons(Hdr, Fname, Alltp, Cps0, al_nth(2, F), Ret, Ctx)
     end,
@@ -2132,7 +2147,8 @@ xa_tr_add_sig(F, Ctx) ->
                     Alltp,
                     Eps,
                     al_nth(1, Gc),
-                    al_nth(2, Gc)
+                    al_nth(2, Gc),
+                    xa_tref_hdr_econs(Hdr, Eps, Fname, Ctx)
                 ],
                 Ctx
             )
@@ -2474,20 +2490,25 @@ xa_tr_make_spec(It, Ctx, St) ->
         true -> xa_tr_free_tps(al_nth(10, G), Cps, nil);
         false -> nil
     end,
-    Hps = xa_append_fast(xa_tr_syms(Rest, nil), xa_tr_eff_syms(al_nth(11, G), nil)),
-    Nps = xa_tr_subst_params(al_nth(2, G), Tyenv, nil),
+    Effenv = xa_tref_spec_effenv(xa_nth_safe(14, G), xa_tref_bang_names(al_nth(11, G), nil), Tyenv, Fnlow, Ctx),
+    Gp = xa_tref_spec_parts(G, Effenv),
+    Hps = xa_append_fast(
+        xa_tr_syms(Rest, nil),
+        xa_tr_eff_syms(xa_tref_undet(al_nth(11, G), Effenv, nil), nil)
+    ),
+    Nps = xa_tr_subst_params(al_nth(0, Gp), Tyenv, nil),
     Nhdr = case (Hps =:= nil orelse Hps =:= []) of
         true -> al_sym(al_nth(1, It));
         false -> al_cons(al_sym(al_nth(1, It)), Hps)
     end,
     Spl = case al_truthy(al_nth(3, G)) of
-        true -> xa_tr_split_ret(al_nth(4, G));
+        true -> xa_tr_split_ret(al_nth(1, Gp));
         false -> [nil]
     end,
     Rty = xa_trat_subst_sub(al_car(Spl), Tyenv),
     R = xa_tr_rw_sig_body(
         Nps,
-        al_nth(7, G),
+        al_nth(3, Gp),
         xa_tr_params_env(Nps, nil),
         Rty,
         al_cdr(Spl),
@@ -2499,8 +2520,8 @@ xa_tr_make_spec(It, Ctx, St) ->
         true -> Rty;
         false -> [Rty, al_nth(1, R)]
     end,
-    Tail = case al_truthy(al_nth(5, G)) of
-        true -> al_cons(al_nth(6, G), al_nth(2, R));
+    Tail = case (al_truthy(al_nth(5, G)) andalso al_null(xa_tref_pure_sym_p(al_nth(2, Gp)))) of
+        true -> al_cons(al_nth(2, Gp), al_nth(2, R));
         false -> al_nth(2, R)
     end,
     Full = case al_truthy(al_nth(3, G)) of
@@ -2824,7 +2845,7 @@ xa_tr_pass_b_x(Forms00, Extra, Ctx0) ->
     R = xa_tr_rw_top(Forms, Ctx, [nil, nil, 0], nil),
     D = xa_tr_drain(al_nth(1, R), Ctx, nil),
     Seen = al_nth(0, al_cdr(D)),
-    Out = xa_append_fast(al_nth(0, R), al_car(D)),
+    Out = xa_append_fast(al_nth(0, R), xa_append_fast(al_car(D), xa_trdyn_thunk_forms(Seen))),
     xa_tr_auth_mod(
         case (Extra =:= nil orelse Extra =:= []) of
             true -> Out;
@@ -3088,12 +3109,18 @@ xa_expand_seeded_pre_b(Forms0, Ifm, Force) ->
         true -> xa_tr_pass_a(Forms0, xa_trat_refined_seed_into(Forms0, xa_tr_seed_ctx(Ifm, nil)));
         false -> nil
     end,
-    Forms = xa_expand_type_aliases_if(
+    Forms = xa_trdyn_post_alias(
+        xa_expand_type_aliases_if(
+            case al_truthy(Need) of
+                true -> al_car(Pa);
+                false -> Forms0
+            end,
+            Ifm
+        ),
         case al_truthy(Need) of
-            true -> al_car(Pa);
-            false -> Forms0
-        end,
-        Ifm
+            true -> al_cdr(Pa);
+            false -> nil
+        end
     ),
     Seed = xa_mac_seed_metas(Ifm, nil, nil),
     Alltp = begin

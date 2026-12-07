@@ -675,7 +675,12 @@ func xalRunSelfTestSigs() *string {
 																			return alOr(
 																				xalRunSelfTestT15(),
 																				func() any {
-																					return alOr(xalStRefMarks(), func() any { return xalRunSelfTestXu() })
+																					return alOr(
+																						xalStRefMarks(),
+																						func() any {
+																							return alOr(xalRunSelfTestXu(), func() any { return xalRunSelfTestT18() })
+																						},
+																					)
 																				},
 																			)
 																		},
@@ -849,6 +854,8 @@ func xalRunSelfTestT15Records() any {
 		return "Self-test failed: xal-xif-valid-stub-p accepted a malformed nested record"
 	} else if (!(alTruthy(xalXifValidMetaP("(__xa_xif_feat \"t15\")")))) {
 		return "Self-test failed: xal-xif-valid-meta-p rejected the t15 feature marker"
+	} else if (!(alTruthy(xalXifValidMetaP("(__xa_xif_feat \"t18\")")))) {
+		return "Self-test failed: xal-xif-valid-meta-p rejected the t18 feature marker"
 	} else if alTruthy(xalXifValidMetaP("(__xa_xif_feat \"t99\")")) {
 		return "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker"
 	} else if (!(xalXifMetaDupKey("(__xa_xif_feat \"t15\")") == nil)) {

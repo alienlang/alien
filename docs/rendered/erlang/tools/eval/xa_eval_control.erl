@@ -848,10 +848,13 @@ xae_apply_desc_other_d(Kind, Desc, ArgVals, Genv, D) ->
                     false ->
                         Smap_1 = xae_genv_structs(Genv),
                         Trec = xae_lookup_trait(Tr, Smap_1),
-                        case ((not (Trec =:= nil orelse Trec =:= [])) andalso al_truthy(xae_t15_mp_trait_p(Trec))) of
-                            true -> xae_t15_disp_mp(Trec, Tr, M, ArgVals, Smap_1, Genv, D);
-                            false ->
-                                Sv = al_nth(Self, ArgVals),
+                        case ((Self =:= 0) andalso
+                            (is_list(ArgVals) andalso ArgVals =/= []) andalso
+                            al_truthy(xae_t18b_dyn_val_p(al_car(ArgVals)))) of
+                            true -> xae_t18b_disp_dyn(al_car(ArgVals), Tr, M, ArgVals, Smap_1, Genv, D);
+                            false -> case ((not (Trec =:= nil orelse Trec =:= [])) andalso al_truthy(xae_t15_mp_trait_p(Trec))) of
+                                true -> xae_t15_disp_mp(Trec, Tr, M, ArgVals, Smap_1, Genv, D);
+                                false -> Sv = al_nth(Self, ArgVals),
                                 Rty = xae_trait_disp_key(Tr, M, Self, ArgVals, Smap_1),
                                 Ty = case (Rty =:= nil orelse Rty =:= []) of
                                     true -> xae_trait_val_tyname(Sv, Smap_1);
@@ -875,6 +878,7 @@ xae_apply_desc_other_d(Kind, Desc, ArgVals, Genv, D) ->
                                                 xae_apply_tail_d(Fn, ArgVals, Genv, D)
                                         end
                                 end
+                            end
                         end
                 end;
                 false -> xae_raise("Not callable")
@@ -1588,6 +1592,7 @@ xae_known_type_sym_p(Sym) ->
                 (S =:= "tuple") orelse
                 (S =:= "?") orelse
                 (S =:= "struct") orelse
+                (S =:= "dyn") orelse
                 (S =:= "data") orelse
                 (S =:= "type") orelse
                 (S =:= "module") orelse
@@ -1815,7 +1820,7 @@ xae_validate_type_expr_bangs_in(Texpr, AllowBang, AllowVal) ->
                         true;
                     false -> xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
                 end;
-                false -> case ((S =:= "?") orelse (S =:= "tuple")) of
+                false -> case ((S =:= "?") orelse (S =:= "tuple") orelse (S =:= "dyn")) of
                     true -> xae_raise(("Type error: invalid type expression " ++ S));
                     false -> case (not (AllowBang =:= true)) of
                         true -> case ((S =:= "values") orelse
@@ -1928,19 +1933,22 @@ xae_validate_type_expr_bangs_in(Texpr, AllowBang, AllowVal) ->
                                                                                             true -> xae_raise("Type error: invalid struct type specifier");
                                                                                             false -> true
                                                                                         end;
-                                                                                        false -> case ((S_1 =:= "fn") orelse (S_1 =:= "function")) of
-                                                                                            true -> case (((not (N =:= 2)) andalso (not (N =:= 3))) orelse
-                                                                                                (xae_proper_list_len_loop(al_car(Args), 0) < 0)) of
-                                                                                                true -> xae_raise(("Type error: invalid " ++ S_1 ++ " type specifier"));
-                                                                                                false ->
-                                                                                                    xae_validate_type_expr_list(al_car(Args), nil),
-                                                                                                    xae_validate_type_expr_bangs_in(al_car(al_cdr(Args)), nil, true),
-                                                                                                    case (N =:= 3) of
-                                                                                                        true -> xae_validate_fn_eff_shape(al_nth(2, Args));
-                                                                                                        false -> true
-                                                                                                    end
-                                                                                            end;
-                                                                                            false -> xae_validate_targ_list_shape(Args)
+                                                                                        false -> case (S_1 =:= "dyn") of
+                                                                                            true -> xae_t18b_validate_dyn_bangs(Texpr, Args);
+                                                                                            false -> case ((S_1 =:= "fn") orelse (S_1 =:= "function")) of
+                                                                                                true -> case (((not (N =:= 2)) andalso (not (N =:= 3))) orelse
+                                                                                                    (xae_proper_list_len_loop(al_car(Args), 0) < 0)) of
+                                                                                                    true -> xae_raise(("Type error: invalid " ++ S_1 ++ " type specifier"));
+                                                                                                    false ->
+                                                                                                        xae_validate_type_expr_list(al_car(Args), nil),
+                                                                                                        xae_validate_type_expr_bangs_in(al_car(al_cdr(Args)), nil, true),
+                                                                                                        case (N =:= 3) of
+                                                                                                            true -> xae_validate_fn_eff_shape(al_nth(2, Args));
+                                                                                                            false -> true
+                                                                                                        end
+                                                                                                end;
+                                                                                                false -> xae_validate_targ_list_shape(Args)
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end
@@ -1983,6 +1991,7 @@ xae_builtin_type_ctor_p(S) ->
         (S =:= "fn") orelse
         (S =:= "function") orelse
         (S =:= "struct") orelse
+        (S =:= "dyn") orelse
         (S =:= "?") orelse
         (S =:= "tuple") orelse
         (S =:= "future") orelse

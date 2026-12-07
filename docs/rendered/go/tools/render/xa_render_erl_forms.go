@@ -616,6 +616,8 @@ func xarErlTvarUsedListP(tp any, xs any) any {
 func xarErlTvarUsedP(tp any, ty any) any {
 	if alTruthy(xarT15RecordP(ty)) {
 		return xarT15ErlRecordTvarUsedP(tp, ty)
+	} else if alTruthy(xarT18bDynTypeP(ty)) {
+		return nil
 	} else if symbolp(ty) {
 		_, nm := xarStripBang(stringDowncase(alStr(ty)))
 		return alEqual(nm, tp)
@@ -707,6 +709,8 @@ func xarErlTypeSafeListP(xs any, env any, stbl any, tpset any, safeSet any) any 
 func xarErlTypeSafeP(ty any, env any, stbl any, tpset any, safeSet any) any {
 	if alTruthy(xarT15RecordP(ty)) {
 		return xarT15ErlRecordSafeP(ty, env, stbl, tpset, safeSet)
+	} else if alTruthy(xarT18bDynTypeP(ty)) {
+		return true
 	} else if alTruthy(xarT15ProjectionTrait(ty, stbl)) {
 		return true
 	} else if symbolp(ty) {
@@ -1501,7 +1505,7 @@ func xarErlRenderTrait(f any, env any, stbl any, doc any, annotate any) any {
 		tpset := func() any { if alEqual(tyvar, "") { return nil }; return xarTparamStrsToSet([]any{tyvar}, map[any]any{}) }()
 		stblTp := xarStblWithTpset(stbl, tpset)
 		ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(f) }; return "" }()
-		return alCat(doc, ann, "% ", xarSanitizeComment(xarTraitNote(tname), nil), "\n", xarErlTraitSupersNote(f, tname, stbl), xarErlTraitCallbacks(xarTraitMethods(f), env, stblTp, kw, tpset, nil), xarErlTraitDefaultsNote(f, kw, stbl), "\n")
+		return alCat(doc, ann, "% ", xarSanitizeComment(xarTraitNote(tname), nil), "\n", xarT18bTraitEffComment(f, "% "), xarErlTraitSupersNote(f, tname, stbl), xarErlTraitCallbacks(xarTraitMethods(f), env, stblTp, kw, tpset, nil), xarErlTraitDefaultsNote(f, kw, stbl), "\n")
 	}
 }
 
@@ -1839,7 +1843,17 @@ func xarErlStubDefP(d any, stbl any) bool {
 // last impl, the monomorphic forwarders under the trait's declaring module.
 func xarErlRenderImpl(f any, env any, stbl any, doc any, annotate any) any {
 	if alTruthy(xarT15ImplP(f, env, stbl)) {
-		return xarT15ErlRenderImpl(f, env, stbl, doc, annotate)
+		cm := xarErlEnvCurmod(env)
+		tkey := xarResolveTraitKeyRaw(
+			alStr(xarT15ImplTrait(f)),
+			cm,
+			xarErlEnvAliases(env),
+			xarErlEnvUnqual(env),
+			stbl,
+		)
+		recs := xarTraitImplRecs(tkey, stbl)
+		ddisp := func() any { if alTruthy(xarImplIsLastRecP(f, cm, recs)) { return xarT18bErlDynDispatchers(tkey, recs, env, stbl) }; return "" }()
+		return alCat(xarT15ErlRenderImpl(f, env, stbl, doc, annotate), ddisp)
 	} else {
 		traw, ty := xarImplHdr(f)
 		cm := xarErlEnvCurmod(env)
@@ -1869,7 +1883,8 @@ func xarErlRenderImpl(f any, env any, stbl any, doc any, annotate any) any {
 				return ""
 			}
 		}()
-		return alCat(doc, ann, "% ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", xarErlRenderImplDefs(mems, env, stbl, annotate, nil), xarErlRenderImplDefs(fwds, fwdEnv, stbl, annotate, nil), disp)
+		ddisp := func() any { if alTruthy(isLast) { return xarT18bErlDynDispatchers(tkey, recs, env, stbl) }; return "" }()
+		return alCat(doc, ann, "% ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", xarErlRenderImplDefs(mems, env, stbl, annotate, nil), xarErlRenderImplDefs(fwds, fwdEnv, stbl, annotate, nil), disp, ddisp)
 	}
 }
 

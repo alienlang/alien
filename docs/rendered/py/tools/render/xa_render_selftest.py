@@ -3139,7 +3139,13 @@ def xar_st_containers_and_helpers(td):
                                                                                                                                                             lambda ok:
                                                                                                                                                                 (
                                                                                                                                                                     lambda ok_orig:
-                                                                                                                                                                        (lambda ok_t15: (ok_t15 if al_truthy(ok_orig) else None))(xar_t15_test_run(td))
+                                                                                                                                                                        (
+                                                                                                                                                                            lambda ok_t15:
+                                                                                                                                                                                (
+                                                                                                                                                                                    lambda ok_t18b:
+                                                                                                                                                                                        ((ok_t18b if al_truthy(ok_t15) else None) if al_truthy(ok_orig) else None)
+                                                                                                                                                                                )(xar_t18b_test_run(td))
+                                                                                                                                                                        )(xar_t15_test_run(td))
                                                                                                                                                                 )(xar_st_report("containers-and-helpers", ok, (
                                                                                                                                                                         "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
                                                                                                                                                                         if al_truthy(ok)

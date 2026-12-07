@@ -2052,7 +2052,7 @@ func xarRenderDefstructEnv(form any, env any, stbl any, lang any) any {
 		return alCat("export interface ", cname, tgenBr, " {\n", flines, "}\n\n")
 	} else {
 		flines := xarPjtrMFmtFields(fnames, ftypes, "Val", "    pub ", ",\n", "", nil)
-		return alCat("pub struct ", cname, tgenBr, " {\n", flines, "}\n\n", xarRustStructCtor(snameRaw, cname, tgenBr, fnames, ftypes, env, kw))
+		return alCat(xarT18bRustStructDerive(form, env, stbl), "pub struct ", cname, tgenBr, " {\n", flines, "}\n\n", xarRustStructCtor(snameRaw, cname, tgenBr, fnames, ftypes, env, kw))
 	}
 }
 

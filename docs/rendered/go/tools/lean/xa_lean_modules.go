@@ -2844,7 +2844,7 @@ func xalModRwTypeEval(texpr any, tpset any, env any, kstk any) any {
 			return xalModRwTypeCont(alCons(true, texpr), tpset, env, kstk)
 		} else {
 			s := alStr(texpr)
-			if ((alLen(s) > 0) && (alAt(s, 0) == 33)) {
+			if (((alLen(s) > 0) && (alAt(s, 0) == 33)) || alEqual(stringDowncase(s), "dyn") || alEqual(s, "=")) {
 				return xalModRwTypeCont(alCons(true, texpr), tpset, env, kstk)
 			} else {
 				return xalModRwTypeCont(xalModRwSym(texpr, tpset, true, env), tpset, env, kstk)
@@ -3253,6 +3253,11 @@ func xalModRwExprEval(expr any, lex any, env any, kstk any) any {
 				} else {
 					return xalModRwExprEval(alHead(args), lex, env, alCons([]any{6, hd, alTail(args), lex}, kstk))
 				}
+			} else if (alEqual(hn, "pack-dyn") && (xalProperListLen(args) == 2)) {
+				return xalLetOk(
+					(sp(xalModRwType(alHead(args), nil, env)))(),
+					xalModRwExprList(alTail(args), lex, env, alCons([]any{1, []any{hd, sp}}, kstk)),
+				)
 			} else if (alEqual(hn, "if") ||
 				alEqual(hn, "and") ||
 				alEqual(hn, "or") ||
@@ -3769,9 +3774,25 @@ func xalModRwTraitSpec(m any, curmod any, env2 any) any {
 			),
 			func() any {
 				lex0 := alTail(pr)
+				tail0 := alTail(alTail(alTail(alTail(m))))
+				hasCap := alAnd(
+					pairp(tail0),
+					func() any {
+						return alOr(
+							xalSymBangP(alHead(tail0)),
+							func() any {
+								return alAnd(pairp(alHead(tail0)), func() any { return xalSymBangP(alHead(alHead(tail0))) })
+							},
+						)
+					},
+				)
+				tail1 := func() any { if alTruthy(hasCap) { return alTail(tail0) }; return tail0 }()
 				return xalLetOk(
-					(rr(xalModRwRetSig(nth(3, m), lex0, env2)))(cr(xalModRwContractsBody(alTail(alTail(alTail(alTail(m)))), lex0, env2, nil))),
-					alCons(true, alCons(nnm, alCons(alHead(pr), alCons(alSym("->"), alCons(rr, cr))))),
+					(rr(xalModRwRetSig(nth(3, m), lex0, env2)))(cr(xalModRwContractsBody(tail1, lex0, env2, nil))),
+					func() any {
+						tail2 := func() any { if alTruthy(hasCap) { return alCons(alHead(tail0), cr) }; return cr }()
+						return alCons(true, alCons(nnm, alCons(alHead(pr), alCons(alSym("->"), alCons(rr, tail2)))))
+					}(),
 				)
 			}(),
 		)
@@ -3991,9 +4012,11 @@ func xalModRwTypeAll(ts any, tpset any, env any, acc any) any {
 	}
 }
 
-// Collects the type variables of a parameterized impl's `((a Ord) b)` parameter list, bare or constrained.
+// Collects the type variables of a parameterized impl's `((a Ord) b !e :where ...)` parameter list.
 func xalModImplCstrTvs(cs any, acc any) any {
 	if (!pairp(cs)) {
+		return acc
+	} else if alEq(alHead(cs), alSym(":where")) {
 		return acc
 	} else {
 		return xalModImplCstrTvs(
@@ -4001,7 +4024,7 @@ func xalModImplCstrTvs(cs any, acc any) any {
 			func() any {
 				if (pairp(alHead(cs)) && symbolp(alHead(alHead(cs)))) {
 					return alPut(acc, stringDowncase(alStr(alHead(alHead(cs)))), true)
-				} else if (symbolp(alHead(cs)) && (!(alHead(cs) == nil))) {
+				} else if (symbolp(alHead(cs)) && (!(alHead(cs) == nil)) && (!alTruthy(xalSymBangP(alHead(cs))))) {
 					return alPut(acc, stringDowncase(alStr(alHead(cs))), true)
 				} else {
 					return acc
@@ -4011,12 +4034,17 @@ func xalModImplCstrTvs(cs any, acc any) any {
 	}
 }
 
-// Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b)`; a bare `b` is kept.
+// Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b !e :where ...)`.
 func xalModRwImplCstrs(cs any, env any, acc any) any {
 	if (cs == nil) {
 		return alCons(true, reverse(acc))
 	} else if (!pairp(cs)) {
 		return alCons(nil, "Trait error: malformed impl constraint list")
+	} else if alEq(alHead(cs), alSym(":where")) {
+		return xalLetOk(
+			(wr(xalModRwWhereCons(alTail(cs), env, nil)))(),
+			alCons(true, xalModRevOnto(acc, alCons(alHead(cs), wr))),
+		)
 	} else if (symbolp(alHead(cs)) && (!(alHead(cs) == nil)) && (!(alEq(alHead(cs), true)))) {
 		return xalModRwImplCstrs(alTail(cs), env, alCons(alHead(cs), acc))
 	} else if (!(pairp(alHead(cs)) &&

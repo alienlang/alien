@@ -65,6 +65,7 @@
   (cond
     ((null ts) (fx>= n 1))
     ((not (pairp ts)) nil)
+    ((xao-t18b-eff-arg-p (car ts)) (and (fx>= n 1) (xao-t18b-eff-tail-p ts)))
     ((xao-t15-impl-target-ok-p (car ts)) (xao-t15-impl-targets-ok-p (cdr ts) (fx+ n 1)))
     (t nil)))
 
@@ -90,7 +91,7 @@
 ;; Wave-T15 parameterized impl `(impl (tpdecl ...) (Trait P1 ... Pn) member ...)`.
 (def xao-t15-pimpl-form-p (f) -> bool
   (and (pairp f) (eq (car f) 'impl) (xao-t15-pimpl-shape-p f)
-       (xao-t15-pimpl-decls-ok-p (cadr f) (map) 0)
+       (or (xao-t15-pimpl-decls-ok-p (cadr f) (map) 0) (xao-fn-hdr-valid-p (cons 'impl (cadr f))))
        (xao-t15-impl-head-ok-p (nth 2 f))))
 
 ;; Wave-T15 concrete impl `(impl (Trait T1 ... Tn) member ...)`, N >= 1, never the parameterized shape.
@@ -121,7 +122,7 @@
   (and (pairp f) (eq (car f) 'trait) (xao-proper-list-p f) (fx>= (xao-proper-list-len f) 2)
        (pairp (cadr f)) (xao-proper-list-p (cadr f))
        (xao-t15-tvar-p (car (cadr f)))
-       (xao-t15-tvars-ok-p (cdr (cadr f)) (map) 0 1)
+       (xao-t18b-trait-params-ok-p (cdr (cadr f)) (map) nil)
        (xao-t15-trait-body-ok-p (cddr f))))
 
 ;;; ============================================================================
@@ -180,7 +181,7 @@
               (pairp (cadr c)) (xao-proper-list-p (cadr c)) (xao-t15-chead-p (car (cadr c)))
               (xao-t15-ctypes-ok-p (cdr (cadr c)) 0)
               (xao-t15-ctype-ok-p (nth 2 c)))
-         (and (xao-t15-chead-p (car c)) (xao-t15-ctypes-ok-p (cdr c) 0)))))
+         (and (xao-t15-chead-p (car c)) (xao-t18b-trait-args-ok-p (cdr c) xao-t15-ctype-ok-p nil)))))
 
 ;; Validate a non-empty `:where` tail (an empty one, or any non-constraint entry, is rejected).
 (def- xao-t15-constraints-ok-p (cs (n i64)) -> bool
@@ -583,6 +584,7 @@
   (cond
     ((not (and (pairp e) (xao-proper-list-p e))) (cons e 0))
     ((not (symbolp (car e))) (xao-t15-lg-list e shadow int-vars impure-fns))
+    ((eq (car e) 'pack-dyn) (xao-t18b-litget-pack e shadow int-vars impure-fns))
     ((xao-t15-lg-opaque-head-p (car e)) (cons e 0))
     ((member (car e) '(let let* par-let))
      (if (pairp (cdr e)) (xao-t15-lg-binding e 2 (xao-t15-let-binders (cadr e) shadow) shadow (xao-t15-form-iv e int-vars) impure-fns) (cons e 0)))

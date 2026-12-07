@@ -1513,8 +1513,10 @@ function xarKtTraitMethods(ms: unknown, lvl: bigint, env: unknown, stbl: unknown
 /** Render a `(trait ...)` declaration as a Kotlin `interface` (dispatching Wave-T15 traits to multi-param/assoc interfaces). */
 // local
 function xarKtRenderTraitEnv(f: unknown, lvl: bigint, env: unknown, stbl: unknown): string {
-  if (al_truthy(xarT15TraitP(f))) {
-    return xarT15KtRenderTrait(f, lvl, env, stbl);
+  if (al_truthy(xarT18bTraitIsDynP(f))) {
+    return xarT18bKtDynTrait(f, lvl, env, stbl);
+  } else if (al_truthy(xarT15TraitP(f))) {
+    return (xarT18bTraitEffComment(f, (xarKtIndent(lvl) + "// ")) + xarT15KtRenderTrait(f, lvl, env, stbl));
   } else {
     const [traw, tyvar] = xarTraitHdr(f);
     const kw = xarEnvKw(env);
@@ -1523,7 +1525,7 @@ function xarKtRenderTraitEnv(f: unknown, lvl: bigint, env: unknown, stbl: unknow
     const tv = (al_equal(tyvar, "") ? "" : xarKtPascalIdent(tyvar, kw));
     const tpset = (al_equal(tyvar, "") ? null : mapPut(new Map(), tyvar, tv));
     const stblTp = xarStblWithTpset(stbl, tpset);
-    return (pad + "interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + ">")) + " {\n" + xarKtTraitMethods(xarTraitMethods(f), al_wrap((lvl + 1n)), env, stblTp, kw, tpset, null) + pad + "}\n\n");
+    return (xarT18bTraitEffComment(f, (pad + "// ")) + pad + "interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + ">")) + " {\n" + xarKtTraitMethods(xarTraitMethods(f), al_wrap((lvl + 1n)), env, stblTp, kw, tpset, null) + pad + "}\n\n");
   }
 }
 

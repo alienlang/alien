@@ -1687,7 +1687,7 @@ def xa_xao_chk_ifitems(xs):
                                                                         (xa_tgx_valid_none_p(m) if al_equal(mh, "__xa_tgen_none") else None),
                                                                         lambda: al_or(
                                                                             (xa_trxu_valid_meta_p(m) if al_truthy(xa_trxu_meta_p(m)) else None),
-                                                                            lambda: (al_equal(mh, "__xa_xif_feat") and al_equal(tail(m), ["t15"]))
+                                                                            lambda: (al_equal(mh, "__xa_xif_feat") and (al_equal(tail(m), ["t15"]) or al_equal(tail(m), ["t18"])))
                                                                         )
                                                                     )
                                                                 )
@@ -1768,6 +1768,7 @@ def xa_xao_unpack_extforms(extforms):
     elif (pairp(tail(extforms)) and (tail(tail(extforms)) is None)):
         _ok1 = xa_xao_chk_extalist(head(extforms))
         _ok2 = xa_xao_chk_ifitems(head(tail(extforms)))
+        _t18 = xa_tref_chk_items_t18(head(tail(extforms)), None, None)
         return cons(head(extforms), head(tail(extforms)))
     else:
         raise RuntimeError("Malformed XAO extforms: unexpected trailing forms")

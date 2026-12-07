@@ -990,6 +990,8 @@ def xar_go_render_type_tp(ty0, kw, env, stbl, tpset):
         )
     elif al_truthy(xar_t15_record_p(ty)):
         return xar_t15_render_record(ty, "go", kw, env, stbl, eff_tp)
+    elif al_truthy(xar_t18b_dyn_type_p(ty)):
+        return xar_t18b_render_dyn_type(ty, "go", kw, env, stbl, eff_tp)
     elif al_truthy(xar_t15_projection_trait(ty, stbl)):
         return xar_t15_go_proj_type(ty, kw, env, stbl, eff_tp)
     elif symbolp(ty):
@@ -1765,7 +1767,7 @@ def xar_go_render_builtin_expr(expr, env, stbl):
     args = tail(expr)
     hn = str(hd)
     n = xar_proper_list_len(args)
-    return xar_cge_m_cond(hn, n, xar_go_m_call(args, env, stbl), (al_equal(hn, "__xar_t15_call"))(xar_t15_go_render_call(args, env, stbl)), (al_equal(hn, "__xar_t15_generic"))(xar_t15_go_render_generic(args, env, stbl)), (
+    return xar_cge_m_cond(hn, n, xar_go_m_call(args, env, stbl), (al_equal(hn, "__xar_t15_call"))(xar_t15_go_render_call(args, env, stbl)), (al_equal(hn, "__xar_t15_generic"))(xar_t15_go_render_generic(args, env, stbl)), (al_equal(hn, "__xar_t18b_dyn_pack"))(xar_t18b_go_dyn_pack(args, env, stbl)), (al_equal(hn, "__xar_t18b_dyn_call"))(xar_t18b_go_dyn_call(args, env, stbl)), (
         al_bool((not al_truthy(xar_go_special_head_p(hn)))) and
         al_bool((not (xar_env_rmap(env).get(hn) is None)))
     )(xar_go_render_user_call(hn, args, env, stbl)), (al_equal(hn, "quote"))((xar_go_render_quote(head(args)) if pairp(args) else "nil")), (al_equal(hn, "quasiquote"))((("alQuasiquote(" + xar_go_render_qq(head(args), env, stbl, 1) + ")") if pairp(args) else "nil")), "alUnquote"(1, "unquote"), "alUnquoteSplice"(1, "unquote-splicing"), (al_equal(hn, "->>"))(xar_go_render_expr(xar_desugar_thread(args, env), env, stbl)), (al_equal(hn, "__xa_vec_lit"))(xar_fmt_delim("[]any{", "}", xar_go_render_expr_list(args, env, stbl, None), "\t", True, 96)), (xar_str_eq2(hn, "and", "or"))(xar_go_render_andor(hn, args, env, stbl)), "alEq"(2, "eq"), "alEqual"(2, "equal"), (al_bool((n >= 2)) if al_truthy(xar_str_eq2(hn, "/", "fx/")) else None)(
@@ -1835,7 +1837,19 @@ def xar_go_render_builtin_expr(expr, env, stbl):
                     else ("alTail(" + xar_go_render_expr(head(args), env, stbl) + ")")
                 )
         )(xar_t15_go_pair_field_access(hn, head(args), env, stbl))
-    ), "alHead(alTail("("))")(1, "cadr"), "alTail(alTail("("))")(1, "cddr"), (al_equal(hn, "list") and al_bool(al_num_eq(n, 0)))("nil"), (xar_str_eq2(hn, "list", "vec"))(xar_fmt_delim("[]any{", "}", xar_go_render_expr_list(args, env, stbl, None), "\t", True, 96)), (al_equal(hn, "make-map") and al_bool(al_num_eq(n, 0)))("map[any]any{}"), (al_equal(hn, "map"))(xar_go_render_map_expr(args, env, stbl)), (al_equal(hn, "funcall") and al_bool((n >= 1)))(
+    ), "alHead(alTail("("))")(1, "cadr"), "alTail(alTail("("))")(1, "cddr"), (al_equal(hn, "list") and al_bool(al_num_eq(n, 0)))("nil"), (xar_str_eq2(hn, "list", "vec"))(
+        (
+            lambda de:
+                xar_fmt_delim(
+                    ("[]" + ("any" if (de is None) else de) + "{"),
+                    "}",
+                    xar_go_render_expr_list(args, env, stbl, None),
+                    "\t",
+                    True,
+                    96
+                )
+        )(xar_t18b_go_dyn_list_elem(args, env, stbl))
+    ), (al_equal(hn, "make-map") and al_bool(al_num_eq(n, 0)))("map[any]any{}"), (al_equal(hn, "map"))(xar_go_render_map_expr(args, env, stbl)), (al_equal(hn, "funcall") and al_bool((n >= 1)))(
         (
             lambda f, rest_vals:
                 (f + "(" + string_join(rest_vals, ", ") + ")")

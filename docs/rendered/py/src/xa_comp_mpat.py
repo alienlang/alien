@@ -650,6 +650,10 @@ def xa_mpat_count_expr(nreq, hs):
 def xa_mpat_tt_eval(rt, v, stbl, gid, kstk):
     if (rt is None):
         return xa_mpat_tt_cont([sym("__xa_b_null"), v], stbl, gid, kstk)
+    elif (symbolp(rt) and al_truthy(xa_trdyn_name_p(string_downcase(str(rt))))):
+        return xa_trdyn_pat_untestable(string_downcase(str(rt)))
+    elif (pairp(rt) and symbolp(head(rt)) and al_truthy(xa_trdyn_name_p(string_downcase(str(head(rt)))))):
+        return xa_trdyn_pat_untestable(string_downcase(str(head(rt))))
     elif symbolp(rt):
         r = xa_mpat_tt_name(rt, v, stbl, gid)
         return xa_mpat_tt_cont(head(r), stbl, tail(r), kstk)

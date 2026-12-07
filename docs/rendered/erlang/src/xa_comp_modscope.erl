@@ -1227,6 +1227,7 @@ xa_xao_iface_with_xme(Forms0, Extforms) ->
         false -> nil
     end,
     _Ok = xa_xao_chk_ifitems(Items),
+    _T18 = xa_tref_chk_items_t18(Items, nil, nil),
     Ifm = xa_xif_pick_item_metas(Items, nil),
     xa_xao_iface_core(
         Forms0,

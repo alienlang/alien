@@ -1417,36 +1417,41 @@ func xaTrmpValidTrait2P(m any) any {
 		xaProperListP(m),
 		func() any {
 			return alAnd(
-				alEqual(xaListLen(m), 8),
+				xaStrIn(alStr(xaListLen(m)), "8", "9"),
 				func() any {
 					return alAnd(
-						xaTrmpMetaNameP(nth(1, m)),
+						xaTrefValidTraitSlotP(m),
 						func() any {
 							return alAnd(
-								xaTrMetaStrP(nth(2, m)),
+								xaTrmpMetaNameP(nth(1, m)),
 								func() any {
 									return alAnd(
-										pairp(nth(3, m)),
+										xaTrMetaStrP(nth(2, m)),
 										func() any {
 											return alAnd(
-												xaTrmpStrsP(nth(3, m)),
+												pairp(nth(3, m)),
 												func() any {
 													return alAnd(
-														xaTrmpFreshP(xaTrmpLowsOf(nth(3, m), nil), nil),
+														xaTrmpStrsP(nth(3, m)),
 														func() any {
 															return alAnd(
-																pairp(nth(4, m)),
+																xaTrmpFreshP(xaTrmpLowsOf(nth(3, m), nil), nil),
 																func() any {
 																	return alAnd(
-																		xaTrmpValidMethods2P(nth(4, m)),
+																		pairp(nth(4, m)),
 																		func() any {
 																			return alAnd(
-																				xaTrmpValidSmapsP(nth(5, m), xaListLen(nth(3, m))),
+																				xaTrmpValidMethods2P(nth(4, m)),
 																				func() any {
 																					return alAnd(
-																						(xaTrmpSelfSuperP(nth(5, m), nth(1, m)) == nil),
+																						xaTrmpValidSmapsP(nth(5, m), xaListLen(nth(3, m))),
 																						func() any {
-																							return alAnd(xaTrmpValidAssocsP(nth(6, m)), func() any { return xaTrmpStrsP(nth(7, m)) })
+																							return alAnd(
+																								(xaTrmpSelfSuperP(nth(5, m), nth(1, m)) == nil),
+																								func() any {
+																									return alAnd(xaTrmpValidAssocsP(nth(6, m)), func() any { return xaTrmpStrsP(nth(7, m)) })
+																								},
+																							)
 																						},
 																					)
 																				},
@@ -1623,7 +1628,7 @@ func xaTrmpValidImpl2P(m any) any {
 		xaProperListP(m),
 		func() any {
 			return alAnd(
-				alEqual(xaListLen(m), 6),
+				xaStrIn(alStr(xaListLen(m)), "6", "7"),
 				func() any {
 					return alAnd(
 						xaTrmpMetaNameP(nth(1, m)),
@@ -1641,15 +1646,25 @@ func xaTrmpValidImpl2P(m any) any {
 														xaTrmpValidIvarsP(nth(4, m)),
 														func() any {
 															return alAnd(
-																xaTrmpValidPatsP(nth(2, m), xaTrmpIvarNames(nth(4, m), nil), nil, nil),
+																xaTrefIvarsCleanP(nth(4, m)),
 																func() any {
 																	return alAnd(
-																		xaTrmpIvarsUsedP(xaTrmpIvarNames(nth(4, m), nil), nth(2, m)),
+																		xaTrefValidImplSlotP(m, xaTrmpIvarNames(nth(4, m), nil)),
 																		func() any {
 																			return alAnd(
-																				xaProperListP(nth(3, m)),
+																				xaTrmpValidPatsP(nth(2, m), xaTrmpIvarNames(nth(4, m), nil), nil, nil),
 																				func() any {
-																					return alAnd(xaTrValidImplMethodsP(nth(3, m)), func() any { return xaTrmpValidBindsP(nth(5, m)) })
+																					return alAnd(
+																						xaTrmpIvarsUsedP(xaTrmpIvarNames(nth(4, m), nil), nth(2, m)),
+																						func() any {
+																							return alAnd(
+																								xaProperListP(nth(3, m)),
+																								func() any {
+																									return alAnd(xaTrValidImplMethodsP(nth(3, m)), func() any { return xaTrmpValidBindsP(nth(5, m)) })
+																								},
+																							)
+																						},
+																					)
 																				},
 																			)
 																		},
@@ -1720,7 +1735,7 @@ func xaTrmpValidMetaP(m any) any {
 		return alAnd(
 			xaProperListP(m),
 			func() any {
-				return (alEqual(xaListLen(m), 2) && alEqual(nth(1, m), "t15"))
+				return alAnd(alEqual(xaListLen(m), 2), func() any { return xaStrIn(nth(1, m), "t15", "t18") })
 			},
 		)
 	} else {

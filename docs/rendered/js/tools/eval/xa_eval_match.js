@@ -1544,6 +1544,12 @@ function xaeSmvWalk(e, ctx) {
       const hn = stringDowncase(al_str(head(e)));
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return true;
+      } else if (al_equal(hn, "pack-dyn")) {
+        if ((pairp(args) && pairp(tail(args)))) {
+          return xaeSmvWalk(head(tail(args)), ctx);
+        } else {
+          return true;
+        }
       } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
         if (pairp(args)) {
           xaeSmvWalkBnds(head(args), ctx);
@@ -2581,6 +2587,7 @@ function xaeEvalProgram(forms0, genv) {
   } else {
     true;
   }
+  xaeT18bAuditProgram(expandedT15, smap2);
   return [v, ng];
 }
 

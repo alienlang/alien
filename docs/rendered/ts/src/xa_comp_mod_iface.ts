@@ -1431,6 +1431,7 @@ export function xaXaoIfaceWith(forms0: unknown, extforms: unknown): unknown {
   );
   const items = (pairp(extforms) ? head(extforms) : null);
   const _ok = xaXaoChkIfitems(items);
+  const _t18 = xaTrefChkItemsT18(items, null, null);
   const ifm = xaXifPickItemMetas(items, null);
   return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, null), al_bool((ifm === null)), null);
 }
@@ -1525,15 +1526,22 @@ export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, par
   const pubMetas = xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, null);
   const trmetas = xaXifPubTraitMetas(xaTrxuMetasInh(xaTrMetas(mforms), mforms, ifm, null), privmap, sigTypes, null);
   const metas0 = xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(trmetas, tgen)));
+  const dynp = xaTrdynFormsUseP([udefs, gdefs]);
   const feat = (
-    (al_truthy(xaTrmpHasMeta2P(trmetas)) || al_truthy(xaRecFormsUseP([udefs, gdefs, metas0])))
-      ? [[sym("__xa_xif_feat"), "t15"]]
+    (al_truthy(xaTrmpHasMeta2P(trmetas)) ||
+      al_truthy(xaRecFormsUseP([udefs, gdefs, metas0])) ||
+      al_truthy(dynp))
+      ? (
+        (al_truthy(dynp) || al_truthy(xaTrefXifT18P(trmetas)))
+          ? [[sym("__xa_xif_feat"), "t15"], [sym("__xa_xif_feat"), "t18"]]
+          : [[sym("__xa_xif_feat"), "t15"]]
+      )
       : null
   );
   const metas = xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(xaAppendFast(feat, trmetas), tgen)));
   const atset = xaTratIfaceNames(xaAppendFast(mforms, ifm), null);
-  const r1 = xaXifSigLines(reverse(xaTratIfaceStrip(udefs, atset, null)), stypes, null, null, null);
-  const r2 = xaXifSigLines(reverse(xaTratIfaceStrip(gdefs, atset, null)), stypes, true, tail(r1), head(r1));
+  const r1 = xaXifSigLines(reverse(xaTrdynCanon(xaTratIfaceStrip(udefs, atset, null))), stypes, null, null, null);
+  const r2 = xaXifSigLines(reverse(xaTrdynCanon(xaTratIfaceStrip(gdefs, atset, null))), stypes, true, tail(r1), head(r1));
   const trigs0 = xaTgxTriggerNames(
     tgen,
     xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, null)))
@@ -1853,7 +1861,8 @@ export function xaXifApplySigsLoop(items: unknown, ifm: unknown, mod: unknown): 
   } else {
     const it = head(items);
     if (al_truthy(xaXifItemKindP(it, "xif-sig"))) {
-      return xaXifApplySigsLoop(tail(items), ifm, xaXifApplySigIf(nth(1n, it), nth(3n, it), ifm, mod));
+      const fx = xaTrdynStubFix(nth(3n, it), ifm, mod);
+      return xaXifApplySigsLoop(tail(items), ifm, xaXifApplySigIf(nth(1n, it), head(fx), ifm, tail(fx)));
     } else if (al_truthy(xaXifItemKindP(it, "xif-ustd"))) {
       return xaXifApplySigsLoop(tail(items), ifm, xaScanPreMarkUserStd(nth(1n, it), mod));
     } else {

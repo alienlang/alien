@@ -664,7 +664,9 @@ func xaMtySingClashP(as any, bs any, subst any) any {
 
 // Predicate inclusion for one member `tm` of a pattern type against atom `(m . cls)`.
 func xaMtyTmMayP(tm any, m any, cls any, cx any) any {
-	if (tm == nil) {
+	if alTruthy(xaTrdynMtyOpaqueP(tm, m)) {
+		return xaMtyErr(cx, alCat("dyn values are opaque; call a trait method of ", xaTrdynMtyTrait(m)))
+	} else if (tm == nil) {
 		return true
 	} else if alEqual(cls, "ANY") {
 		return true

@@ -2152,8 +2152,11 @@ function xafT2BadTmplHeadP(hd) {
                                                                       : al_or(
                                                                         xafTraitImplHeadP(hn),
                                                                         () => (
-                                                                          al_equal(hn, "quote") ||
-                                                                          (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing")))
+                                                                          al_equal(hn, "pack-dyn") ||
+                                                                          (
+                                                                            al_equal(hn, "quote") ||
+                                                                            (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing")))
+                                                                          )
                                                                         )
                                                                       )
                                                                   )
@@ -4111,7 +4114,12 @@ function xafXformTraitImplForm(nd, hn, items, bound, flags) {
     al_eq(al_at(h0, 0n), sym("list")) &&
     pairp(al_at(h0, 1n))) ? mapPut(bound, "__xaf_fn_tparams__", xafBindTparamsMap(al_at(h0, 1n), al_map_get_or(bound, "__xaf_fn_tparams__", new Map()))) : bound));
   const [chg, ms] = xafXformTraitMembers(members, al_equal(hn, "trait"), b0, (al_truthy(xafT15NoFoldTraitImplP(hn, hdr, members)) ? xafT15FlagsNoFold(flags) : flags), null, null);
-  return xafRetListIf(chg, cons(head(items), xafAppend(hdr, ms)), al_at(nd, 2n), nd);
+  return xafRetListIf(
+    (al_truthy(chg) ? chg : xafT18bTraitHdrChangeP(hdr, bound)),
+    cons(head(items), xafAppend(hdr, ms)),
+    al_at(nd, 2n),
+    nd
+  );
 }
 
 /** Top-level CST node transformer; folds discovered templates in preorder before descending. */
@@ -4413,7 +4421,9 @@ function xafXformNodeInner(nd, bound, flags) {
             }
             case 112n:
             {
-              if ((al_equal(hn, "par-let") && (xafListLen(items) >= 3n))) {
+              if (al_equal(hn, "pack-dyn")) {
+                return xafT18bXformPack(nd, items, bound, flags);
+              } else if ((al_equal(hn, "par-let") && (xafListLen(items) >= 3n))) {
                 return xafXformLetForm(nd, hn, bound, flags);
               } else {
                 return xafXformCallDefault(nd, items, bound, flags);

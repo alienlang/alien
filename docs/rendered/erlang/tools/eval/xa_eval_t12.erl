@@ -1318,46 +1318,52 @@ xae_t12_walk(E, Env, Noms, Smap, Fsigs) ->
             Args = al_cdr(E),
             case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit") orelse (Hn =:= "quasiquote")) of
                 true -> true;
-                false -> case ((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")) of
-                    true -> xae_t12_walk_def(Args, Env, Noms, Smap, Fsigs);
-                    false -> case (Hn =:= "lambda") of
-                        true -> xae_t12_walk_lambda(Args, Env, Noms, Smap, Fsigs);
-                        false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
-                            true -> xae_t12_walk_let(Hn, Args, Env, Noms, Smap, Fsigs);
-                            false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
-                                true -> xae_t12_walk_bind(Args, Env, Noms, Smap, Fsigs);
-                                false -> case (Hn =:= "if") of
-                                    true -> xae_t12_walk_if(Args, Env, Noms, Smap, Fsigs);
-                                    false -> case (Hn =:= "cond") of
-                                        true -> xae_t12_walk_cond(Args, Env, Noms, Smap, Fsigs);
-                                        false -> case ((Hn =:= "and") andalso (not maps:is_key("and", Env))) of
-                                            true -> xae_t12_walk_sc(Args, true, Env, Noms, Smap, Fsigs);
-                                            false -> case ((Hn =:= "or") andalso (not maps:is_key("or", Env))) of
-                                                true -> xae_t12_walk_sc(Args, nil, Env, Noms, Smap, Fsigs);
-                                                false -> case (Hn =:= "case") of
-                                                    true -> xae_t12_walk_case(Args, Env, Noms, Smap, Fsigs);
-                                                    false -> case (Hn =:= "vec-set") of
-                                                        true -> xae_t12_walk_store("vec-set", Args, Env, Noms, Smap, Fsigs);
-                                                        false -> case (Hn =:= "put") of
-                                                            true -> xae_t12_walk_store("put", Args, Env, Noms, Smap, Fsigs);
-                                                            false -> case (Hn =:= "match") of
-                                                                true -> case (is_list(Args) andalso Args =/= []) of
-                                                                    true -> xae_t12_walk(al_car(Args), Env, Noms, Smap, Fsigs);
-                                                                    false -> true
-                                                                end,
-                                                                xae_t12_walk_cl_bodies(al_cdr(Args), Env, Noms, Smap, Fsigs, true);
-                                                                false -> case (Hn =:= "recv-match") of
-                                                                    true -> xae_t12_walk_cl_bodies(Args, Env, Noms, Smap, Fsigs, true);
-                                                                    false -> case ((Hn =:= "struct") orelse
-                                                                        (Hn =:= "defstruct") orelse
-                                                                        (Hn =:= "data") orelse
-                                                                        (Hn =:= "type") orelse
-                                                                        (Hn =:= "trait") orelse
-                                                                        (Hn =:= "export") orelse
-                                                                        (Hn =:= "import") orelse
-                                                                        (Hn =:= "defmacro")) of
-                                                                        true -> true;
-                                                                        false -> xae_t12_walk_list(Args, Env, Noms, Smap, Fsigs)
+                false -> case (Hn =:= "pack-dyn") of
+                    true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                        true -> xae_t12_walk(al_car(al_cdr(Args)), Env, Noms, Smap, Fsigs);
+                        false -> true
+                    end;
+                    false -> case ((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")) of
+                        true -> xae_t12_walk_def(Args, Env, Noms, Smap, Fsigs);
+                        false -> case (Hn =:= "lambda") of
+                            true -> xae_t12_walk_lambda(Args, Env, Noms, Smap, Fsigs);
+                            false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
+                                true -> xae_t12_walk_let(Hn, Args, Env, Noms, Smap, Fsigs);
+                                false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
+                                    true -> xae_t12_walk_bind(Args, Env, Noms, Smap, Fsigs);
+                                    false -> case (Hn =:= "if") of
+                                        true -> xae_t12_walk_if(Args, Env, Noms, Smap, Fsigs);
+                                        false -> case (Hn =:= "cond") of
+                                            true -> xae_t12_walk_cond(Args, Env, Noms, Smap, Fsigs);
+                                            false -> case ((Hn =:= "and") andalso (not maps:is_key("and", Env))) of
+                                                true -> xae_t12_walk_sc(Args, true, Env, Noms, Smap, Fsigs);
+                                                false -> case ((Hn =:= "or") andalso (not maps:is_key("or", Env))) of
+                                                    true -> xae_t12_walk_sc(Args, nil, Env, Noms, Smap, Fsigs);
+                                                    false -> case (Hn =:= "case") of
+                                                        true -> xae_t12_walk_case(Args, Env, Noms, Smap, Fsigs);
+                                                        false -> case (Hn =:= "vec-set") of
+                                                            true -> xae_t12_walk_store("vec-set", Args, Env, Noms, Smap, Fsigs);
+                                                            false -> case (Hn =:= "put") of
+                                                                true -> xae_t12_walk_store("put", Args, Env, Noms, Smap, Fsigs);
+                                                                false -> case (Hn =:= "match") of
+                                                                    true -> case (is_list(Args) andalso Args =/= []) of
+                                                                        true -> xae_t12_walk(al_car(Args), Env, Noms, Smap, Fsigs);
+                                                                        false -> true
+                                                                    end,
+                                                                    xae_t12_walk_cl_bodies(al_cdr(Args), Env, Noms, Smap, Fsigs, true);
+                                                                    false -> case (Hn =:= "recv-match") of
+                                                                        true -> xae_t12_walk_cl_bodies(Args, Env, Noms, Smap, Fsigs, true);
+                                                                        false -> case ((Hn =:= "struct") orelse
+                                                                            (Hn =:= "defstruct") orelse
+                                                                            (Hn =:= "data") orelse
+                                                                            (Hn =:= "type") orelse
+                                                                            (Hn =:= "trait") orelse
+                                                                            (Hn =:= "export") orelse
+                                                                            (Hn =:= "import") orelse
+                                                                            (Hn =:= "defmacro")) of
+                                                                            true -> true;
+                                                                            false -> xae_t12_walk_list(Args, Env, Noms, Smap, Fsigs)
+                                                                        end
                                                                     end
                                                                 end
                                                             end

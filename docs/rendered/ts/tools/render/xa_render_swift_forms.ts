@@ -1530,8 +1530,10 @@ function xarSwTraitMethods(ms: unknown, lvl: bigint, env: unknown, stbl: unknown
 /** Render a `(trait ...)` declaration as a Swift `protocol` (dispatching Wave-T15 traits to witness protocols). */
 // local
 function xarSwRenderTraitEnv(f: unknown, lvl: bigint, env: unknown, stbl: unknown): string {
-  if (al_truthy(xarT15TraitP(f))) {
-    return xarT15SwRenderTrait(f, lvl, env, stbl);
+  if (al_truthy(xarT18bTraitIsDynP(f))) {
+    return xarT18bSwDynTrait(f, lvl, env, stbl);
+  } else if (al_truthy(xarT15TraitP(f))) {
+    return (xarT18bTraitEffComment(f, (xarSwIndent(lvl) + "// ")) + xarT15SwRenderTrait(f, lvl, env, stbl));
   } else {
     const [traw, tyvar] = xarTraitHdr(f);
     const kw = xarEnvKw(env);
@@ -1539,7 +1541,7 @@ function xarSwRenderTraitEnv(f: unknown, lvl: bigint, env: unknown, stbl: unknow
     const tname = xarSwLookupPascal(traw, env, stbl, kw);
     const tpset = (al_equal(tyvar, "") ? null : mapPut(new Map(), tyvar, "Self"));
     const stblTp = xarStblWithTpset(stbl, tpset);
-    return (pad + "protocol " + tname + " {\n" + xarSwTraitMethods(xarTraitMethods(f), al_wrap((lvl + 1n)), env, stblTp, kw, tpset, null) + pad + "}\n\n");
+    return (xarT18bTraitEffComment(f, (pad + "// ")) + pad + "protocol " + tname + " {\n" + xarSwTraitMethods(xarTraitMethods(f), al_wrap((lvl + 1n)), env, stblTp, kw, tpset, null) + pad + "}\n\n");
   }
 }
 

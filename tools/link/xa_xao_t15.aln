@@ -42,16 +42,16 @@
     (t nil)))
 
 ;; Validates the method tuples of a meta2 trait record: name, parameter pairs, return type, effects, contracts.
-(def xal-t15-methods-p (ms) -> bool
+(def xal-t15-methods-p (ms (eparams xal-StrList)) -> bool
   (cond
     ((null ms) t)
     ((not (pairp ms)) nil)
     (t
      (let ((m (car ms)))
        (and (pairp m) (xal-xif-proper-list-p m) (fx= (xal-list-len m) 5) (xal-t15-str-p (nth 0 m))
-            (xal-xif-trait-params-p (nth 1 m)) (not (null (nth 2 m))) (xal-xif-str-list-p (nth 3 m))
+            (xal-xif-trait-params-p (nth 1 m)) (not (null (nth 2 m))) (xal-t18-method-effs-p (nth 3 m) eparams)
             (or (null (nth 4 m)) (xal-xif-trait-ctrs-p (nth 4 m)))
-            (xal-t15-methods-p (cdr ms)))))))
+            (xal-t15-methods-p (cdr ms) eparams))))))
 
 ;; Validates the supertrait slot: `("<super>" idx ...)` entries indexing the trait's own parameters.
 (def xal-t15-supers-p (ss (n i64)) -> bool
@@ -73,12 +73,18 @@
        (and (pairp a) (xal-xif-proper-list-p a) (fx= (xal-list-len a) 2) (xal-t15-str-p (car a)) (xal-t15-strs-p (nth 1 a))
             (xal-t15-assocs-p (cdr as)))))))
 
-;; Validates a parsed `__xa_trait_meta2` record (mirrors `xa-trmp-valid-trait2-p` in the compiler).
+;; Validates a parsed `__xa_trait_meta2` record (mirrors `xa-trmp-valid-trait2-p` in the compiler; length 8 or 9).
 (def xal-t15-trait2-p (f) -> bool
-  (and (fx= (xal-list-len f) 8) (xal-t15-name-p (nth 1 f)) (xal-t15-str-p (nth 2 f))
-       (pairp (nth 3 f)) (xal-t15-strs-p (nth 3 f)) (xal-t15-distinct-p (nth 3 f) (map)) (pairp (nth 4 f)) (xal-t15-methods-p (nth 4 f))
-       (xal-t15-supers-p (nth 5 f) (xal-list-len (nth 3 f))) (not (xal-t15-self-super-p (nth 5 f) (nth 1 f)))
-       (xal-t15-assocs-p (nth 6 f)) (xal-t15-strs-p (nth 7 f))))
+  (let ((n (xal-list-len f)))
+    (and (or (fx= n 8) (fx= n 9))
+         (or (fx= n 8) (xal-t18-trait-eff-p (nth 8 f)))
+         (let ((eps (if (fx= n 9) (nth 1 (nth 8 f)) nil)))
+           (and (xal-t15-name-p (nth 1 f)) (xal-t15-str-p (nth 2 f))
+                (pairp (nth 3 f)) (xal-t15-strs-p (nth 3 f)) (xal-t15-distinct-p (nth 3 f) (map))
+                (pairp (nth 4 f)) (xal-t15-methods-p (nth 4 f) eps)
+                (xal-t15-supers-p (nth 5 f) (fx+ (xal-list-len (nth 3 f)) (xal-list-len eps)))
+                (not (xal-t15-self-super-p (nth 5 f) (nth 1 f)))
+                (xal-t15-assocs-p (nth 6 f)) (xal-t15-strs-p (nth 7 f)))))))
 
 ;; A published trait name: a non-empty string that is neither space-led (reserved) nor a keyword.
 (def xal-t15-name-p (s) -> bool
@@ -118,12 +124,12 @@
 (def xal-t15-ivar-names (es (acc xal-StrList)) -> xal-StrList
   (if (null es) (reverse acc) (xal-t15-ivar-names (cdr es) (cons (string-downcase (car (car es))) acc))))
 
-;; Validates the variable slot: each entry a non-empty proper list of strings.
+;; Validates the variable slot: each entry a non-empty proper list of non-effect, non-keyword strings.
 (def xal-t15-ivars-p (es) -> bool
   (cond
     ((null es) t)
     ((not (pairp es)) nil)
-    ((and (pairp (car es)) (xal-t15-strs-p (car es))) (xal-t15-ivars-p (cdr es)))
+    ((and (pairp (car es)) (xal-t18-ivar-entry-p (car es))) (xal-t15-ivars-p (cdr es)))
     (t nil)))
 
 ;; Validates the patterns of an impl record: linear (each variable once), every variable declared, anchored (some
@@ -168,29 +174,33 @@
        (and (pairp b) (xal-xif-proper-list-p b) (fx= (xal-list-len b) 2) (xal-t15-str-p (car b)) (not (null (nth 1 b)))
             (xal-t15-binds-p (cdr bs)))))))
 
-;; Validates a parsed `__xa_impl_meta2` record (mirrors `xa-trmp-valid-impl2-p` in the compiler).
+;; Validates a parsed `__xa_impl_meta2` record (mirrors `xa-trmp-valid-impl2-p` in the compiler; length 6 or 7).
 (def xal-t15-impl2-p (f) -> bool
-  (and (fx= (xal-list-len f) 6) (xal-t15-name-p (nth 1 f)) (pairp (nth 2 f)) (xal-xif-proper-list-p (nth 2 f))
-       (xal-xif-proper-list-p (nth 4 f)) (xal-t15-ivars-p (nth 4 f))
-       (xal-t15-pats-p (nth 2 f) (xal-t15-ivar-names (nth 4 f) nil) (map) nil)
-       (xal-t15-ivars-used-p (xal-t15-ivar-names (nth 4 f) nil) (nth 2 f))
-       (xal-xif-proper-list-p (nth 3 f)) (xal-xif-impl-methods-p (nth 3 f))
-       (xal-xif-proper-list-p (nth 5 f)) (xal-t15-binds-p (nth 5 f))))
+  (let ((n (xal-list-len f)))
+    (and (or (fx= n 6) (fx= n 7)) (xal-t15-name-p (nth 1 f)) (pairp (nth 2 f)) (xal-xif-proper-list-p (nth 2 f))
+         (xal-xif-proper-list-p (nth 4 f)) (xal-t15-ivars-p (nth 4 f))
+         (let ((ivs (xal-t15-ivar-names (nth 4 f) nil)))
+           (and (xal-t15-pats-p (nth 2 f) ivs (map) nil)
+                (xal-t15-ivars-used-p ivs (nth 2 f))
+                (xal-xif-proper-list-p (nth 3 f)) (xal-xif-impl-methods-p (nth 3 f))
+                (xal-xif-proper-list-p (nth 5 f)) (xal-t15-binds-p (nth 5 f))
+                (or (fx= n 6) (xal-t18-impl-eff-p (nth 6 f) ivs)))))))
 
-;; `xal-xif-valid-meta-p` arm for the Wave-T15 heads: the two meta2 records and the feature marker.
+;; `xal-xif-valid-meta-p` arm for the Wave-T15/T18 heads: the two meta2 records and the feature marker.
 (def xal-xif-valid-meta2-p ((h str) (m str) f) -> bool
   (cond
     ((equal h "__xa_trait_meta2") (and (string-eq-at m 0 "(__xa_trait_meta2 ") (xal-t15-trait2-p f)))
     ((equal h "__xa_impl_meta2") (and (string-eq-at m 0 "(__xa_impl_meta2 ") (xal-t15-impl2-p f)))
-    ((equal h "__xa_xif_feat") (equal m "(__xa_xif_feat \"t15\")"))
+    ((equal h "__xa_xif_feat") (xal-t18-feat-marker-p m))
     (t nil)))
 
 ;; Member names (`(name . trait)`) one meta2 trait record declares: its methods and its associated types, which
 ;; share one program-wide namespace, so a collision across units is caught like a method collision.
 (def xal-t15-trait2-members (f (acc (list any))) -> (list any)
-  (if (and (pairp f) (fx= (xal-list-len f) 8) (stringp (nth 1 f)))
-    (xal-t15-assoc-names (nth 6 f) (nth 1 f) (xal-xif-trait-meth-names (nth 4 f) (nth 1 f) acc))
-    acc))
+  (let ((n (if (pairp f) (xal-list-len f) 0)))
+    (if (and (or (fx= n 8) (fx= n 9)) (stringp (nth 1 f)))
+      (xal-t15-assoc-names (nth 6 f) (nth 1 f) (xal-xif-trait-meth-names (nth 4 f) (nth 1 f) acc))
+      acc)))
 
 ;; Pairs each associated type name of a record with its trait.
 (def xal-t15-assoc-names (as (tname str) (acc (list any))) -> (list any)
