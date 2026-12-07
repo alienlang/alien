@@ -106,9 +106,38 @@
                        ((r/Ok c) (and (close? (p/geoprojected-x c) (p/geoprojected-x a) 2.0e-8)
                                    (close? (p/geoprojected-y c) (p/geoprojected-y a) 2.0e-8)))))))))))
 
+;; Private instances of the exported exp.geo_ellipsoid kernel templates, built the way sibling modules build them.
+(def- atan-poly-r ((x f64)) -> f64 (e/geo-atan-poly-m x))
+
+;; atan of a nonnegative argument from the template.
+(def- atan-pos-r ((x f64)) -> f64 (e/geo-atan-pos-m x atan-poly-r))
+
+;; An integer selector outside the fixnum range (2^60).
+(def- wide-selector () -> int 1152921504606846976)
+
+;; The sincosd template picks the cosine lane for any selector but fixnum 0, wide integers included, without raising.
+(def template-selector () -> bool
+  (bind ((s f64) (c f64)) (e/geo-sincosd 30.0)
+    (and (f64= (e/geo-sincosd-m 30.0 (wide-selector)) c) (f64= (e/geo-sincosd-m 30.0 0) s)
+      (f64= (e/geo-sincosd-m 30.0 1) c))))
+
+;; The atan-pos template keeps NaN as NaN (it used to return pi/2) and still maps +inf to pi/2.
+(def template-nan () -> bool
+  (let* ((nan (f64/ 0.0 0.0)) (r (atan-pos-r nan)))
+    (and (not (f64= r r)) (f64= (atan-pos-r (f64/ 1.0 0.0)) 1.5707963267948966))))
+
+;; Expression arguments of the atan2 and arc-ratio templates are evaluated exactly once: each consumes a unique
+;; lane, which the uniqueness checker rejects if the expansion duplicates the argument.
+(def template-single-eval () -> bool
+  (let* (((v !f64-vec) (f64-vec-make 1 0.0)) ((w !f64-vec) (f64-vec-make 1 0.0))
+         (a (e/geo-atan2-m (f64-vec-ref (f64-vec-set v 0 1.0) 0) 2.0 atan-pos-r))
+         (b (e/geo-arc-ratio-m (f64-vec-ref (f64-vec-set w 0 0.5) 0) 0.0066943799901413165))
+         (s 0.5) (e2 0.0066943799901413165))
+    (and (f64= a (e/geo-atan2 1.0 2.0)) (f64= b (e/geo-arc-ratio-m s e2)))))
+
 ;; Require every regression and expose each check separately for baseline replay.
 (def main () -> str
   (if (and (oblate-astroid) (legacy-bracket) (prolate-astroid) (prolate-poles) (prolate-near-symmetric) (webmerc-corners)
-           (polar-tm-strip))
+           (polar-tm-strip) (template-selector) (template-nan) (template-single-eval))
     "GEODESY_REVIEW_OK ALL_TESTS_PASSED"
     (error "geodesy review regression failed")))
