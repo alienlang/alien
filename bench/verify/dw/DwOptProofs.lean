@@ -2039,6 +2039,107 @@ theorem sql_render_quote_injective (a b : List Char)
     rw [← last]
     exact csr_offsets_monotone offset rows (i + 1) rows step (by omega) (Nat.le_refl _)
 
+  -- ==========================================================================
+  -- Nimble-Compatible Columnar & Jagged Stream Codec Proofs (ALNNMB1)
+  -- ==========================================================================
+
+  def nimbleRleDecode {α : Type} : List (α × Nat) → List α
+    | [] => []
+    | (v, k) :: rest => List.replicate k v ++ nimbleRleDecode rest
+
+  def nimbleRleTotalLen {α : Type} : List (α × Nat) → Nat
+    | [] => 0
+    | (_, k) :: rest => k + nimbleRleTotalLen rest
+
+  -- RLE total-length conservation: decoding (val, runLen) pairs yields exact sum of run lengths.
+  theorem nimble_rle_length_conservation {α : Type} (runs : List (α × Nat)) :
+      (nimbleRleDecode runs).length = nimbleRleTotalLen runs := by
+    induction runs with
+    | nil => rfl
+    | cons hd tl ih =>
+      rcases hd with ⟨v, k⟩
+      simp [nimbleRleDecode, nimbleRleTotalLen, List.length_append, List.length_replicate, ih]
+
+  def nimbleBitpackPack (lo val hi shift w : Nat) : Nat :=
+    lo + val * 2 ^ shift + hi * 2 ^ (shift + w)
+
+  def nimbleBitpackUnpack (packed shift w : Nat) : Nat :=
+    (packed / 2 ^ shift) % 2 ^ w
+
+  -- Bit-pack width/mask roundtrip: any val < 2^w packed at offset shift with arbitrary lo < 2^shift
+  -- and hi unpacks identically to val.
+  theorem nimble_bitpack_width_mask_roundtrip (lo val hi shift w : Nat)
+      (hlo : lo < 2 ^ shift) (hval : val < 2 ^ w) :
+      nimbleBitpackUnpack (nimbleBitpackPack lo val hi shift w) shift w = val := by
+    unfold nimbleBitpackUnpack nimbleBitpackPack
+    have hs : 0 < 2 ^ shift := Nat.pow_pos (by decide : 0 < 2)
+    have hpow : 2 ^ (shift + w) = 2 ^ w * 2 ^ shift := by
+      rw [Nat.pow_add, Nat.mul_comm]
+    rw [hpow, ← Nat.mul_assoc, Nat.add_assoc, ← Nat.add_mul]
+    rw [Nat.add_mul_div_right _ _ hs]
+    rw [Nat.div_eq_of_lt hlo, Nat.zero_add]
+    rw [Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hval]
+
+  def nimbleZigzagEncode (x : Int) : Nat :=
+    if x ≥ 0 then 2 * x.toNat else 2 * (-x).toNat - 1
+
+  def nimbleZigzagDecode (u : Nat) : Int :=
+    if u % 2 = 0 then (u / 2 : Nat) else -((u / 2 : Nat) : Int) - 1
+
+  -- ZigZag bijection (left inverse): zigzagDecode (zigzagEncode x) = x for all integers x.
+  theorem nimble_zigzag_decode_encode (x : Int) :
+      nimbleZigzagDecode (nimbleZigzagEncode x) = x := by
+    unfold nimbleZigzagDecode nimbleZigzagEncode
+    by_cases hx : x ≥ 0
+    · simp only [hx, ite_true]
+      have heven : (2 * x.toNat) % 2 = 0 := by omega
+      simp only [heven, ite_true]
+      omega
+    · simp only [hx, ite_false]
+      have hpos : (-x).toNat ≥ 1 := by omega
+      have hodd : (2 * (-x).toNat - 1) % 2 ≠ 0 := by omega
+      simp only [hodd, ite_false]
+      omega
+
+  -- ZigZag bijection (right inverse): zigzagEncode (zigzagDecode u) = u for all naturals u.
+  theorem nimble_zigzag_encode_decode (u : Nat) :
+      nimbleZigzagEncode (nimbleZigzagDecode u) = u := by
+    unfold nimbleZigzagEncode nimbleZigzagDecode
+    by_cases he : u % 2 = 0
+    · simp only [he, ite_true]
+      have hge : ((u / 2 : Nat) : Int) ≥ 0 := Int.natCast_nonneg _
+      simp only [hge, ite_true, Int.toNat_natCast]
+      omega
+    · simp only [he, ite_false]
+      have hneg : ¬ (-((u / 2 : Nat) : Int) - 1 ≥ 0) := by omega
+      simp only [hneg, ite_false]
+      omega
+
+  def nimbleDeltaEncAux (prev : Int) : List Int → List Int
+    | [] => []
+    | x :: xs => (x - prev) :: nimbleDeltaEncAux x xs
+
+  def nimbleDeltaDecAux (prev : Int) : List Int → List Int
+    | [] => []
+    | d :: ds => let v := prev + d; v :: nimbleDeltaDecAux v ds
+
+  def nimbleDeltaEncode (xs : List Int) : List Int := nimbleDeltaEncAux 0 xs
+  def nimbleDeltaDecode (ds : List Int) : List Int := nimbleDeltaDecAux 0 ds
+
+  private theorem nimble_delta_aux_roundtrip (prev : Int) (xs : List Int) :
+      nimbleDeltaDecAux prev (nimbleDeltaEncAux prev xs) = xs := by
+    induction xs generalizing prev with
+    | nil => rfl
+    | cons x tl ih =>
+      simp only [nimbleDeltaEncAux, nimbleDeltaDecAux]
+      have hv : prev + (x - prev) = x := by omega
+      rw [hv, ih x]
+
+  -- Delta prefix-sum roundtrip: decoding delta-encoded integer sequences recovers exact input.
+  theorem nimble_delta_roundtrip (xs : List Int) :
+      nimbleDeltaDecode (nimbleDeltaEncode xs) = xs :=
+    nimble_delta_aux_roundtrip 0 xs
+
 end AlienDwProofs
 
 -- Strict axiom audit (allowed axioms: propext, Quot.sound, Classical.choice; no sorryAx).
@@ -2185,3 +2286,8 @@ end AlienDwProofs
 #print axioms AlienDwProofs.topn_non_nan_cutoff_pruning_sound
 #print axioms AlienDwProofs.sumCaseInt_fold_shift
 #print axioms AlienDwProofs.sumFilteredInt_fold_shift
+#print axioms AlienDwProofs.nimble_rle_length_conservation
+#print axioms AlienDwProofs.nimble_bitpack_width_mask_roundtrip
+#print axioms AlienDwProofs.nimble_zigzag_decode_encode
+#print axioms AlienDwProofs.nimble_zigzag_encode_decode
+#print axioms AlienDwProofs.nimble_delta_roundtrip
