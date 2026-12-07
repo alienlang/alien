@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -118,16 +118,19 @@ pub fn xa_trxu_tdef_methods(recs: Val, tlow: Val, trec: Val, defs: Val, infos: V
 }
 
 /// The default-method template of one method record: a constrained generic over the trait's own parameters (`(a T)`
-/// for one parameter, `a b :where (T a b)` for several), with the method's parameters, return type, capability
-/// clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
+/// for one parameter, `a b :where (T a b)` for several or when the trait declares effect parameters, which then
+/// follow its type parameters, `a !e :where (T a !e)`, as rule 10 requires), with the method's parameters, return
+/// type, capability clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
 pub fn xa_trxu_tdef_def(nm: Val, tlow: Val, trec: Val, mrec: Val) -> Val {
     let tps = xa_trmp_trec_tps(trec);
-    let hdr = if tail(tps).is_none() {
+    let eps = xa_tref_trec_eps(trec);
+    let vs = xa_append_fast(xa_tr_syms(tps, None), xa_tref_sym_list(eps, None));
+    let hdr = if (tail(tps).is_none() && eps.is_none()) {
         vec![string_to_symbol(nm), vec![string_to_symbol(head(tps)), string_to_symbol(tlow)]]
     } else {
         xa_append_fast(
-            cons(string_to_symbol(nm), xa_tr_syms(tps, None)),
-            vec![string_to_symbol(":where"), cons(string_to_symbol(tlow), xa_tr_syms(tps, None))]
+            cons(string_to_symbol(nm), vs),
+            vec![string_to_symbol(":where"), cons(string_to_symbol(tlow), vs)]
         )
     };
     let ps = xa_tr_default_params(nth(2, mrec), None, None, None);
@@ -535,7 +538,7 @@ pub fn xa_trxu_seed_pimpl(r: Val, ctx: Val) -> Val {
     if trec.is_none() {
         ctx
     } else if al_truthy(&(xa_trmp_mp_trec_p(trec))) {
-        xa_trxu_seed_pp(tlow, nth(2, r), ctx)
+        xa_trxu_seed_pp(tlow, r, ctx)
     } else {
         xa_trxu_seed_p1(tlow, nth(3, r), nth(4, r), ctx)
     }
@@ -569,17 +572,22 @@ pub fn xa_trxu_sym_list_p(xs: Val) -> Val {
     }
 }
 
-/// Wave-T15 path: gives the seeded `pp:` record whose patterns mangle to `comp` its component (making it
-/// instantiable), re-registering it through `xa-trmp-reg-pimpl` so a single-parameter trait gets its `p:` twin. A
-/// trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
-/// transport is left unused there; for a sibling trait a transport without its impl record is malformed.
-pub fn xa_trxu_seed_pp(tlow: Val, comp: Val, ctx: Val) -> Val {
+/// Wave-T15 path: the seeded `pp:` record whose patterns mangle to the transport's component gets that component
+/// (making it instantiable) and is re-registered through `xa-trmp-reg-pimpl`, so a single-parameter trait gets its `p:`
+/// twin. A trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
+/// transport is left unused there. For a sibling trait, a pure impl its unit published as the 5-slot Wave-T11 record
+/// seeds its record from the transport (`xa-trxu-seed-pp-old`); a transport without any impl record is malformed.
+pub fn xa_trxu_seed_pp(tlow: Val, r: Val, ctx: Val) -> Val {
+    let comp = nth(2, r);
     let old = xa_avl_get(concat("pp:", tlow), ctx);
     let sp = xa_trxu_split_pp((if old.is_none() { None } else { tail(old) }), comp, None, None);
     let ifm = xa_avl_get(" ?ifm", ctx);
-    if (head(sp).is_none() &&
-        (xa_trxu_find_trait_meta(tlow, (if ifm.is_none() { None } else { tail(ifm) }))).is_none()) {
+    let ms = (if ifm.is_none() { None } else { tail(ifm) });
+    if (head(sp).is_none() && (xa_trxu_find_trait_meta(tlow, ms)).is_none()) {
         ctx
+    } else if (head(sp).is_none() &&
+        al_truthy(&(xa_trxu_find_old_pimpl(tlow, xa_tr_bimpl_chead(head(nth(3, r))), ms)))) {
+        xa_trxu_seed_pp_old(tlow, r, ctx)
     } else if head(sp).is_none() {
         panic!("{}", concat("Impl error: parameterized impl record of trait ", concat(tlow, " has no matching impl record")));
     } else {
@@ -587,6 +595,49 @@ pub fn xa_trxu_seed_pp(tlow: Val, comp: Val, ctx: Val) -> Val {
         xa_trmp_reg_pimpl(
             vec![tlow, tlow, nth(0, rec), nth(5, rec), nth(2, rec), nth(1, rec), nth(3, rec), comp],
             xa_avl_put(concat("pp:", tlow), tail(sp), ctx)
+        )
+    }
+}
+
+/// The 5-slot Wave-T11 `__xa_impl_meta` record a sibling published for a parameterized impl of `tlow` at the
+/// constructor `chead`, among interface metas, or nil.
+pub fn xa_trxu_find_old_pimpl(tlow: Val, chead: Val, ifm: Val) -> Val {
+    if (chead.is_none() || pairp(ifm).is_none()) {
+        None
+    } else if ((xa_trxu_head(head(ifm)) == "__xa_impl_meta") &&
+        (xa_list_len(head(ifm)) == 5) &&
+        (nth(1, head(ifm)) == tlow) &&
+        (nth(2, head(ifm)) == chead)) {
+        head(ifm)
+    } else {
+        xa_trxu_find_old_pimpl(tlow, chead, tail(ifm))
+    }
+}
+
+/// Seeds the `pp:` record of a sibling's pure parameterized impl of a Wave-T15 trait, which its unit, not seeing the
+/// trait, published as the effect-free 5-slot Wave-T11 record that `xa-tr-seed-impl` skips (`xa-trmp-seed-note-old`
+/// covers the concrete case): the transport's one target `(C v ...)`, whose arguments must be exactly its impl
+/// variables, becomes the `(k c v ...)` pattern a local impl yields, instantiable at the transport's component and
+/// joined to the overlap check. No `pe:` record is written, so `xa-tref-inst-effs` reads every instance as pure.
+pub fn xa_trxu_seed_pp_old(tlow: Val, r: Val, ctx: Val) -> Val {
+    let targets = nth(3, r);
+    let ty = head(targets);
+    let ivars = nth(4, r);
+    let vs = (if pairp(ty) { xa_tr_lows(tail(ty), None) } else { None });
+    let pats = vec![cons(sym("k"), cons(xa_tr_bimpl_chead(ty), vs))];
+    let tydisp = xa_tr_ty_show(ty);
+    if (pairp(tail(targets)) ||
+        vs.is_none() ||
+        xa_trxu_sym_list_p(tail(ty)).is_none() ||
+        (xa_list_len(vs) == xa_list_len(ivars)).is_none() ||
+        (xa_trmp_all_in_p(xa_trxu_ivar_names(ivars, None), vs)).is_none() ||
+        (xa_trmp_patterns_comp(pats, None) == nth(2, r)).is_none()) {
+        panic!("{}", concat("Impl error: malformed parameterized impl record of trait ", tlow));
+    } else {
+        let _ov = xa_trmp_chk_overlap(pats, tydisp, tlow, xa_trmp_ip_of(tlow, ctx));
+        xa_trmp_reg_pimpl(
+            vec![tlow, tlow, pats, targets, tydisp, ivars, None, nth(2, r)],
+            xa_trmp_note_ip(tlow, pats, tydisp, ctx)
         )
     }
 }
@@ -1023,45 +1074,81 @@ pub fn xa_trxu_xinh_stubs(f: Val, h: Val, tlow: Val, ifm: Val) -> Val {
             xa_tr_zenc(xa_tr_tyname(nth(1, h)))
         };
         let have = xa_trmp_iface_methods(body, tlow, comp, None, None);
+        let sg = xa_trxu_xinh_sigma(f, (if al_truthy(&(mp)) { xa_nth_safe(8, tm) } else { None }));
         if comp.is_none() {
             None
         } else {
-            xa_trxu_xinh_loop(nth(4, tm), dms, have, tlow, comp, env, bm, None)
+            xa_trxu_xinh_loop(nth(4, tm), dms, have, tlow, comp, env, bm, sg, None)
         }
     }
 }
 
+/// Effect substitution of the inherited stubs of a concrete impl: each effect parameter of the trait's meta2 `:eff`
+/// slot `s` bound to the impl's effect argument (pure when omitted), or nil for a trait without effect parameters.
+pub fn xa_trxu_xinh_sigma(f: Val, s: Val) -> Val {
+    xa_trxu_impl_sigma(f, (if pairp(s) { nth(1, s) } else { None }))
+}
+
+/// Effect substitution of a concrete impl `f` of a trait with the effect parameters `eps` (`"!e"` strings in header
+/// order), read from the impl form alone: the substitution `xa-tref-impl-eff` builds in Pass A, nil without any.
+pub fn xa_trxu_impl_sigma(f: Val, eps: Val) -> Val {
+    if pairp(eps) {
+        xa_tref_mk_sigma(
+            eps,
+            xa_tref_pad(xa_tref_meta_sets(xa_tref_impl_effargs(f), None), xa_list_len(eps), None),
+            None
+        )
+    } else {
+        None
+    }
+}
+
 /// One stub per published default method the impl does not define.
-pub fn xa_trxu_xinh_loop(ms: Val, dms: Val, have: Val, tlow: Val, comp: Val, env: Val, bm: Val, acc: Val) -> Val {
+pub fn xa_trxu_xinh_loop(ms: Val, dms: Val, have: Val, tlow: Val, comp: Val, env: Val, bm: Val, sg: Val, acc: Val) -> Val {
     if pairp(ms).is_none() {
         reverse(acc)
     } else {
         let nm = xa_tr_base_name(string_downcase(nth(0, head(ms))));
-        xa_trxu_xinh_loop(tail(ms), dms, have, tlow, comp, env, bm, if ((xa_str_in_list_p(nm, dms)).is_none() || al_truthy(&(xa_trmp_ms_has_p(nm, have)))) {
+        xa_trxu_xinh_loop(tail(ms), dms, have, tlow, comp, env, bm, sg, if ((xa_str_in_list_p(nm, dms)).is_none() || al_truthy(&(xa_trmp_ms_has_p(nm, have)))) {
             acc
         } else {
-            cons(xa_trxu_xinh_stub(head(ms), string_to_symbol(xa_tr_impl_name_c(tlow, comp, nm)), env, bm), acc)
+            cons(
+                xa_trxu_xinh_stub(head(ms), string_to_symbol(xa_tr_impl_name_c(tlow, comp, nm)), env, bm, sg),
+                acc
+            )
         })
     }
 }
 
-/// Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`.
-pub fn xa_trxu_xinh_stub(mt: Val, nm: Val, env: Val, bm: Val) -> Val {
-    let ps = xa_trxu_stub_params(nth(1, mt), env, bm, None);
-    let cap = xa_tr_default_caps(nth(3, mt));
+/// Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`,
+/// the trait's effect parameters instantiated at the impl's effect arguments (`sg`) in its clause and in its parameter
+/// and return types (a callback's `fn` effects, a `dyn` effect argument), as `xa-tref-sigma-recs` instantiates the
+/// helper the impl's unit compiles.
+pub fn xa_trxu_xinh_stub(mt: Val, nm: Val, env: Val, bm: Val, sg: Val) -> Val {
+    let ps = xa_trxu_stub_params(nth(1, mt), env, bm, sg, None);
+    let cap = xa_tr_default_caps((if sg.is_none() { nth(3, mt) } else { xa_tref_norm(nth(3, mt), sg) }));
     let tail_2 = (if cap.is_none() { vec![None] } else { vec![cap, None] });
     cons(
         sym("def"),
-        cons(nm, cons(ps, cons(sym("->"), cons(xa_trxu_subst(nth(2, mt), env, bm), tail_2))))
+        cons(
+            nm,
+            cons(ps, cons(sym("->"), cons(xa_tref_subst(xa_trxu_subst(nth(2, mt), env, bm), sg), tail_2)))
+        )
     )
 }
 
 /// Typed parameters `((x T) ...)` of a stub.
-pub fn xa_trxu_stub_params(ps: Val, env: Val, bm: Val, acc: Val) -> Val {
+pub fn xa_trxu_stub_params(ps: Val, env: Val, bm: Val, sg: Val, acc: Val) -> Val {
     if pairp(ps).is_none() {
         reverse(acc)
     } else {
-        xa_trxu_stub_params(tail(ps), env, bm, cons(vec![string_to_symbol(nth(0, head(ps))), xa_trxu_subst(nth(1, head(ps)), env, bm)], acc))
+        xa_trxu_stub_params(tail(ps), env, bm, sg, cons(
+            vec![
+                string_to_symbol(nth(0, head(ps))),
+                xa_tref_subst(xa_trxu_subst(nth(1, head(ps)), env, bm), sg)
+            ],
+            acc
+        ))
     }
 }
 

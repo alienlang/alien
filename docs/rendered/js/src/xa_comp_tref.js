@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 156 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -315,6 +315,20 @@ function xaTrefHdrTypes(xs, acc) {
     return xaTrefHdrTypes(tail(xs), acc);
   } else {
     return xaTrefHdrTypes(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/**
+ * Effect parameters `("!e" ...)` of a trait header read from the form alone (declaration-only: Pass A validates
+ * them with `xa-tref-hdr-eps`), so a unit's interface instantiates them without the trait record.
+ */
+function xaTrefHdrEvars(xs, acc) {
+  if ((pairp(xs) === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaTrefEvarName(head(xs)))) {
+    return xaTrefHdrEvars(tail(xs), cons(stringDowncase(al_str(head(xs))), acc));
+  } else {
+    return xaTrefHdrEvars(tail(xs), acc);
   }
 }
 
@@ -686,6 +700,25 @@ function xaTrefSigmaRecs(recs, sigma, acc) {
     const r4 = xaTrefPutNth(r3, 4n, xaTrefNorm(nth(4n, r), sigma), null);
     const r7 = ((xaNthSafe(7n, r) === null) ? r4 : xaTrefPutNth(r4, 7n, xaTrefSubst(nth(7n, r), sigma), null));
     return xaTrefSigmaRecs(tail(recs), sigma, cons(r7, acc));
+  }
+}
+
+/**
+ * A `def` tail `(params [-> R] [clause] body ...)` instantiated at `sigma` as `xa-tref-sigma-recs` instantiates a
+ * method record: parameter and result types substituted, the clause in normal form (a pure one dropped, as a `def`
+ * may not spell `!pure`) and the body kept as written. A nil `sigma` keeps the tail unchanged.
+ */
+function xaTrefSigTail(tl, sigma) {
+  if (((sigma === null) || (pairp(tl) === null))) {
+    return tl;
+  } else {
+    const sig = xaSplitDefunSig(tail(tl));
+    const set_2 = (al_truthy(nth(2n, sig)) ? xaTrefNorm(nth(3n, sig), sigma) : null);
+    const rest = ((set_2 === null) ? nth(4n, sig) : cons(xaTrefRender(set_2), nth(4n, sig)));
+    return cons(
+      xaTrefSubst(head(tl), sigma),
+      (al_truthy(head(sig)) ? cons(sym("->"), cons(xaTrefSubst(nth(1n, sig), sigma), rest)) : rest)
+    );
   }
 }
 

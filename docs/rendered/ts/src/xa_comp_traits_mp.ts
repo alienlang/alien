@@ -3055,7 +3055,9 @@ export function xaTrmpDefaulted(recs: unknown, acc: unknown): unknown {
 
 /**
  * Tests whether an impl form publishes a meta2 record: several target positions, an associated type binding, a
- * bare-variable position, or a Wave-T15 trait known to this unit.
+ * bare-variable position, a Wave-T15 trait known to this unit, or a Wave-T18 effect slot. The last test reads the
+ * impl form alone, so an effectful impl of a trait a sibling unit declares keeps its effects in the interface
+ * instead of the effect-free Wave-T11 record, which importers would read as pure.
  */
 export function xaTrmpMeta2ImplP(f: unknown, ctx: unknown): unknown {
   const h = xaTrmpImplHdr(f);
@@ -3075,7 +3077,10 @@ export function xaTrmpMeta2ImplP(f: unknown, ctx: unknown): unknown {
                 (al_truthy(trec) ? xaTrmpMpTrecP(trec) : null),
                 () => al_or(
                   xaTrmpHasAssocP((al_truthy(xaTrmpPimplFormP(f)) ? tail(tail(tail(f))) : tail(tail(f)))),
-                  () => (al_truthy(xaTrmpPimplFormP(f)) ? symbolp(nth(1n, h)) : null)
+                  () => al_or(
+                    (al_truthy(xaTrmpPimplFormP(f)) ? symbolp(nth(1n, h)) : null),
+                    () => pairp(xaTrefMeta2ImplSlot(f))
+                  )
                 )
               )
           )
@@ -3201,18 +3206,20 @@ export function xaTrmpFindTraitForm(tlow: unknown, fs: unknown): unknown {
 
 /**
  * Inherited-method `def`s of one concrete impl `f` (header `h`) of the trait form `tf`: the trait's parameters and
- * the impl's `(:type Assoc T)` bindings are both substituted, so a stub never names an associated type.
+ * the impl's `(:type Assoc T)` bindings are both substituted, so a stub never names an associated type, and the
+ * trait's effect parameters are instantiated at the impl's effect arguments (`xa-tref-sig-tail`).
  */
 export function xaTrmpInhStubs(f: unknown, h: unknown, tf: unknown): unknown {
   const tlow = stringDowncase(al_str(head(h)));
   const comp = xaTrmpTupleComp(tail(h), null);
-  const env0 = xaTrmpZipAvl(xaTrLows(tail(nth(1n, tf)), null), tail(h), null);
+  const env0 = xaTrmpZipAvl(xaTrLows(xaTrefHdrTypes(tail(nth(1n, tf)), null), null), tail(h), null);
   const env = xaTrmpBindEnv(xaTrmpIfaceBinds(head(xaTrmpSplitAssocs(tail(tail(f)), null, null)), null), env0);
   const have = xaTrmpIfaceMethods(tail(tail(f)), tlow, comp, null, null);
+  const sg = xaTrxuImplSigma(f, xaTrefHdrEvars(tail(nth(1n, tf)), null));
   if ((comp === null)) {
     return null;
   } else {
-    return xaTrmpInhStubLoop(tail(tail(tf)), have, tlow, comp, env, null);
+    return xaTrmpInhStubLoop(tail(tail(tf)), have, tlow, comp, env, sg, null);
   }
 }
 
@@ -3230,7 +3237,7 @@ export function xaTrmpBindEnv(bs: unknown, env: unknown): unknown {
 }
 
 /** One `def` per default member of a trait body the impl does not define. */
-export function xaTrmpInhStubLoop(ms: unknown, have: unknown, tlow: unknown, comp: unknown, env: unknown, acc: unknown): unknown {
+export function xaTrmpInhStubLoop(ms: unknown, have: unknown, tlow: unknown, comp: unknown, env: unknown, sg: unknown, acc: unknown): unknown {
   if ((pairp(ms) === null)) {
     return reverse(acc);
   } else {
@@ -3245,13 +3252,16 @@ export function xaTrmpInhStubLoop(ms: unknown, have: unknown, tlow: unknown, com
         ? xaTrBaseName(stringDowncase(al_str(xaDefHdrName(nth(1n, d)))))
         : null
     );
-    return xaTrmpInhStubLoop(tail(ms), have, tlow, comp, env, (
+    return xaTrmpInhStubLoop(tail(ms), have, tlow, comp, env, sg, (
       ((nm === null) || al_truthy(xaTrmpMsHasP(nm, have)))
         ? acc
         : cons(
           cons(
             sym("def"),
-            cons(stringToSymbol(xaTrImplNameC(tlow, comp, nm)), xaTrSubstEnv(tail(tail(d)), env))
+            cons(
+              stringToSymbol(xaTrImplNameC(tlow, comp, nm)),
+              xaTrefSigTail(xaTrSubstEnv(tail(tail(d)), env), sg)
+            )
           ),
           acc
         )

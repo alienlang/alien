@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 116 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -149,17 +149,20 @@ function xaTrxuTdefMethods(recs, tlow, trec, defs, infos) {
 
 /**
  * The default-method template of one method record: a constrained generic over the trait's own parameters (`(a T)`
- * for one parameter, `a b :where (T a b)` for several), with the method's parameters, return type, capability
- * clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
+ * for one parameter, `a b :where (T a b)` for several or when the trait declares effect parameters, which then
+ * follow its type parameters, `a !e :where (T a !e)`, as rule 10 requires), with the method's parameters, return
+ * type, capability clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
  */
 function xaTrxuTdefDef(nm, tlow, trec, mrec) {
   const tps = xaTrmpTrecTps(trec);
+  const eps = xaTrefTrecEps(trec);
+  const vs = xaAppendFast(xaTrSyms(tps, null), xaTrefSymList(eps, null));
   const hdr = (
-    (tail(tps) === null)
+    ((tail(tps) === null) && (eps === null))
       ? [stringToSymbol(nm), [stringToSymbol(head(tps)), stringToSymbol(tlow)]]
       : xaAppendFast(
-        cons(stringToSymbol(nm), xaTrSyms(tps, null)),
-        [stringToSymbol(":where"), cons(stringToSymbol(tlow), xaTrSyms(tps, null))]
+        cons(stringToSymbol(nm), vs),
+        [stringToSymbol(":where"), cons(stringToSymbol(tlow), vs)]
       )
   );
   const ps = xaTrDefaultParams(nth(2n, mrec), null, null, null);
@@ -562,7 +565,7 @@ function xaTrxuSeedPimpl(r, ctx) {
   if ((trec === null)) {
     return ctx;
   } else if (al_truthy(xaTrmpMpTrecP(trec))) {
-    return xaTrxuSeedPp(tlow, nth(2n, r), ctx);
+    return xaTrxuSeedPp(tlow, r, ctx);
   } else {
     return xaTrxuSeedP1(tlow, nth(3n, r), nth(4n, r), ctx);
   }
@@ -597,18 +600,23 @@ function xaTrxuSymListP(xs) {
 }
 
 /**
- * Wave-T15 path: gives the seeded `pp:` record whose patterns mangle to `comp` its component (making it
- * instantiable), re-registering it through `xa-trmp-reg-pimpl` so a single-parameter trait gets its `p:` twin. A
- * trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
- * transport is left unused there; for a sibling trait a transport without its impl record is malformed.
+ * Wave-T15 path: the seeded `pp:` record whose patterns mangle to the transport's component gets that component
+ * (making it instantiable) and is re-registered through `xa-trmp-reg-pimpl`, so a single-parameter trait gets its `p:`
+ * twin. A trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
+ * transport is left unused there. For a sibling trait, a pure impl its unit published as the 5-slot Wave-T11 record
+ * seeds its record from the transport (`xa-trxu-seed-pp-old`); a transport without any impl record is malformed.
  */
-function xaTrxuSeedPp(tlow, comp, ctx) {
+function xaTrxuSeedPp(tlow, r, ctx) {
+  const comp = nth(2n, r);
   const old = xaAvlGet(("pp:" + tlow), ctx);
   const sp = xaTrxuSplitPp(((old === null) ? null : tail(old)), comp, null, null);
   const ifm = xaAvlGet(" ?ifm", ctx);
-  if (((head(sp) === null) &&
-    (xaTrxuFindTraitMeta(tlow, ((ifm === null) ? null : tail(ifm))) === null))) {
+  const ms = ((ifm === null) ? null : tail(ifm));
+  if (((head(sp) === null) && (xaTrxuFindTraitMeta(tlow, ms) === null))) {
     return ctx;
+  } else if (((head(sp) === null) &&
+    al_truthy(xaTrxuFindOldPimpl(tlow, xaTrBimplChead(head(nth(3n, r))), ms)))) {
+    return xaTrxuSeedPpOld(tlow, r, ctx);
   } else if ((head(sp) === null)) {
     throw new Error(("Impl error: parameterized impl record of trait " + (tlow + " has no matching impl record")));
   } else {
@@ -616,6 +624,53 @@ function xaTrxuSeedPp(tlow, comp, ctx) {
     return xaTrmpRegPimpl(
       [tlow, tlow, nth(0n, rec), nth(5n, rec), nth(2n, rec), nth(1n, rec), nth(3n, rec), comp],
       xaAvlPut(("pp:" + tlow), tail(sp), ctx)
+    );
+  }
+}
+
+/**
+ * The 5-slot Wave-T11 `__xa_impl_meta` record a sibling published for a parameterized impl of `tlow` at the
+ * constructor `chead`, among interface metas, or nil.
+ */
+function xaTrxuFindOldPimpl(tlow, chead, ifm) {
+  if (((chead === null) || (pairp(ifm) === null))) {
+    return null;
+  } else if ((al_equal(xaTrxuHead(head(ifm)), "__xa_impl_meta") &&
+    al_equal(xaListLen(head(ifm)), 5n) &&
+    al_equal(nth(1n, head(ifm)), tlow) &&
+    al_equal(nth(2n, head(ifm)), chead))) {
+    return head(ifm);
+  } else {
+    return xaTrxuFindOldPimpl(tlow, chead, tail(ifm));
+  }
+}
+
+/**
+ * Seeds the `pp:` record of a sibling's pure parameterized impl of a Wave-T15 trait, which its unit, not seeing the
+ * trait, published as the effect-free 5-slot Wave-T11 record that `xa-tr-seed-impl` skips (`xa-trmp-seed-note-old`
+ * covers the concrete case): the transport's one target `(C v ...)`, whose arguments must be exactly its impl
+ * variables, becomes the `(k c v ...)` pattern a local impl yields, instantiable at the transport's component and
+ * joined to the overlap check. No `pe:` record is written, so `xa-tref-inst-effs` reads every instance as pure.
+ */
+function xaTrxuSeedPpOld(tlow, r, ctx) {
+  const targets = nth(3n, r);
+  const ty = head(targets);
+  const ivars = nth(4n, r);
+  const vs = (pairp(ty) ? xaTrLows(tail(ty), null) : null);
+  const pats = [cons(sym("k"), cons(xaTrBimplChead(ty), vs))];
+  const tydisp = xaTrTyShow(ty);
+  if ((pairp(tail(targets)) ||
+    (vs === null) ||
+    (xaTrxuSymListP(tail(ty)) === null) ||
+    (al_equal(xaListLen(vs), xaListLen(ivars)) === null) ||
+    (xaTrmpAllInP(xaTrxuIvarNames(ivars, null), vs) === null) ||
+    (al_equal(xaTrmpPatternsComp(pats, null), nth(2n, r)) === null))) {
+    throw new Error(("Impl error: malformed parameterized impl record of trait " + tlow));
+  } else {
+    const _ov = xaTrmpChkOverlap(pats, tydisp, tlow, xaTrmpIpOf(tlow, ctx));
+    return xaTrmpRegPimpl(
+      [tlow, tlow, pats, targets, tydisp, ivars, null, nth(2n, r)],
+      xaTrmpNoteIp(tlow, pats, tydisp, ctx)
     );
   }
 }
@@ -1032,45 +1087,81 @@ function xaTrxuXinhStubs(f, h, tlow, ifm) {
     const bm = xaTrmpIfaceBinds(head(xaTrmpSplitAssocs(body, null, null)), null);
     const comp = (al_truthy(mp) ? xaTrmpTupleComp(tail(h), null) : xaTrZenc(xaTrTyname(nth(1n, h))));
     const have = xaTrmpIfaceMethods(body, tlow, comp, null, null);
+    const sg = xaTrxuXinhSigma(f, (al_truthy(mp) ? xaNthSafe(8n, tm) : null));
     if ((comp === null)) {
       return null;
     } else {
-      return xaTrxuXinhLoop(nth(4n, tm), dms, have, tlow, comp, env, bm, null);
+      return xaTrxuXinhLoop(nth(4n, tm), dms, have, tlow, comp, env, bm, sg, null);
     }
   }
 }
 
+/**
+ * Effect substitution of the inherited stubs of a concrete impl: each effect parameter of the trait's meta2 `:eff`
+ * slot `s` bound to the impl's effect argument (pure when omitted), or nil for a trait without effect parameters.
+ */
+function xaTrxuXinhSigma(f, s) {
+  return xaTrxuImplSigma(f, (pairp(s) ? nth(1n, s) : null));
+}
+
+/**
+ * Effect substitution of a concrete impl `f` of a trait with the effect parameters `eps` (`"!e"` strings in header
+ * order), read from the impl form alone: the substitution `xa-tref-impl-eff` builds in Pass A, nil without any.
+ */
+function xaTrxuImplSigma(f, eps) {
+  if (pairp(eps)) {
+    return xaTrefMkSigma(
+      eps,
+      xaTrefPad(xaTrefMetaSets(xaTrefImplEffargs(f), null), xaListLen(eps), null),
+      null
+    );
+  } else {
+    return null;
+  }
+}
+
 /** One stub per published default method the impl does not define. */
-function xaTrxuXinhLoop(ms, dms, have, tlow, comp, env, bm, acc) {
+function xaTrxuXinhLoop(ms, dms, have, tlow, comp, env, bm, sg, acc) {
   if ((pairp(ms) === null)) {
     return reverse(acc);
   } else {
     const nm = xaTrBaseName(stringDowncase(nth(0n, head(ms))));
-    return xaTrxuXinhLoop(tail(ms), dms, have, tlow, comp, env, bm, (
+    return xaTrxuXinhLoop(tail(ms), dms, have, tlow, comp, env, bm, sg, (
       ((xaStrInListP(nm, dms) === null) || al_truthy(xaTrmpMsHasP(nm, have)))
         ? acc
-        : cons(xaTrxuXinhStub(head(ms), stringToSymbol(xaTrImplNameC(tlow, comp, nm)), env, bm), acc)
+        : cons(xaTrxuXinhStub(head(ms), stringToSymbol(xaTrImplNameC(tlow, comp, nm)), env, bm, sg), acc)
     ));
   }
 }
 
-/** Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`. */
-function xaTrxuXinhStub(mt, nm, env, bm) {
-  const ps = xaTrxuStubParams(nth(1n, mt), env, bm, null);
-  const cap = xaTrDefaultCaps(nth(3n, mt));
+/**
+ * Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`,
+ * the trait's effect parameters instantiated at the impl's effect arguments (`sg`) in its clause and in its parameter
+ * and return types (a callback's `fn` effects, a `dyn` effect argument), as `xa-tref-sigma-recs` instantiates the
+ * helper the impl's unit compiles.
+ */
+function xaTrxuXinhStub(mt, nm, env, bm, sg) {
+  const ps = xaTrxuStubParams(nth(1n, mt), env, bm, sg, null);
+  const cap = xaTrDefaultCaps(((sg === null) ? nth(3n, mt) : xaTrefNorm(nth(3n, mt), sg)));
   const tail_2 = ((cap === null) ? [null] : [cap, null]);
   return cons(
     sym("def"),
-    cons(nm, cons(ps, cons(sym("->"), cons(xaTrxuSubst(nth(2n, mt), env, bm), tail_2))))
+    cons(
+      nm,
+      cons(ps, cons(sym("->"), cons(xaTrefSubst(xaTrxuSubst(nth(2n, mt), env, bm), sg), tail_2)))
+    )
   );
 }
 
 /** Typed parameters `((x T) ...)` of a stub. */
-function xaTrxuStubParams(ps, env, bm, acc) {
+function xaTrxuStubParams(ps, env, bm, sg, acc) {
   if ((pairp(ps) === null)) {
     return reverse(acc);
   } else {
-    return xaTrxuStubParams(tail(ps), env, bm, cons([stringToSymbol(nth(0n, head(ps))), xaTrxuSubst(nth(1n, head(ps)), env, bm)], acc));
+    return xaTrxuStubParams(tail(ps), env, bm, sg, cons(
+      [stringToSymbol(nth(0n, head(ps))), xaTrefSubst(xaTrxuSubst(nth(1n, head(ps)), env, bm), sg)],
+      acc
+    ));
   }
 }
 

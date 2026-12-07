@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 112 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 116 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -114,16 +114,19 @@ def xa_trxu_tdef_methods(recs, tlow, trec, defs, infos):
         return xa_trxu_tdef_methods(tail(recs), tlow, trec, cons(xa_trxu_tdef_def(nm, tlow, trec, head(recs)), defs), cons([tlow, m, nm], infos))
 
 # The default-method template of one method record: a constrained generic over the trait's own parameters (`(a T)`
-# for one parameter, `a b :where (T a b)` for several), with the method's parameters, return type, capability
-# clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
+# for one parameter, `a b :where (T a b)` for several or when the trait declares effect parameters, which then
+# follow its type parameters, `a !e :where (T a !e)`, as rule 10 requires), with the method's parameters, return
+# type, capability clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
 def xa_trxu_tdef_def(nm, tlow, trec, mrec):
     tps = xa_trmp_trec_tps(trec)
+    eps = xa_tref_trec_eps(trec)
+    vs = xa_append_fast(xa_tr_syms(tps, None), xa_tref_sym_list(eps, None))
     hdr = (
         [string_to_symbol(nm), [string_to_symbol(head(tps)), string_to_symbol(tlow)]]
-        if (tail(tps) is None)
+        if ((tail(tps) is None) and (eps is None))
         else xa_append_fast(
-            cons(string_to_symbol(nm), xa_tr_syms(tps, None)),
-            [string_to_symbol(":where"), cons(string_to_symbol(tlow), xa_tr_syms(tps, None))]
+            cons(string_to_symbol(nm), vs),
+            [string_to_symbol(":where"), cons(string_to_symbol(tlow), vs)]
         )
     )
     ps = xa_tr_default_params(nth(2, mrec), None, None, None)
@@ -451,7 +454,7 @@ def xa_trxu_seed_pimpl(r, ctx):
     if (trec is None):
         return ctx
     elif al_truthy(xa_trmp_mp_trec_p(trec)):
-        return xa_trxu_seed_pp(tlow, nth(2, r), ctx)
+        return xa_trxu_seed_pp(tlow, r, ctx)
     else:
         return xa_trxu_seed_p1(tlow, nth(3, r), nth(4, r), ctx)
 
@@ -479,17 +482,22 @@ def xa_trxu_sym_list_p(xs):
     else:
         return None
 
-# Wave-T15 path: gives the seeded `pp:` record whose patterns mangle to `comp` its component (making it
-# instantiable), re-registering it through `xa-trmp-reg-pimpl` so a single-parameter trait gets its `p:` twin. A
-# trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
-# transport is left unused there; for a sibling trait a transport without its impl record is malformed.
-def xa_trxu_seed_pp(tlow, comp, ctx):
+# Wave-T15 path: the seeded `pp:` record whose patterns mangle to the transport's component gets that component
+# (making it instantiable) and is re-registered through `xa-trmp-reg-pimpl`, so a single-parameter trait gets its `p:`
+# twin. A trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
+# transport is left unused there. For a sibling trait, a pure impl its unit published as the 5-slot Wave-T11 record
+# seeds its record from the transport (`xa-trxu-seed-pp-old`); a transport without any impl record is malformed.
+def xa_trxu_seed_pp(tlow, r, ctx):
+    comp = nth(2, r)
     old = xa_avl_get(("pp:" + tlow), ctx)
     sp = xa_trxu_split_pp((None if (old is None) else tail(old)), comp, None, None)
     ifm = xa_avl_get(" ?ifm", ctx)
-    if ((head(sp) is None) and
-        (xa_trxu_find_trait_meta(tlow, (None if (ifm is None) else tail(ifm))) is None)):
+    ms = (None if (ifm is None) else tail(ifm))
+    if ((head(sp) is None) and (xa_trxu_find_trait_meta(tlow, ms) is None)):
         return ctx
+    elif ((head(sp) is None) and
+        al_truthy(xa_trxu_find_old_pimpl(tlow, xa_tr_bimpl_chead(head(nth(3, r))), ms))):
+        return xa_trxu_seed_pp_old(tlow, r, ctx)
     elif (head(sp) is None):
         raise RuntimeError(("Impl error: parameterized impl record of trait " + (tlow + " has no matching impl record")))
     else:
@@ -497,6 +505,45 @@ def xa_trxu_seed_pp(tlow, comp, ctx):
         return xa_trmp_reg_pimpl(
             [tlow, tlow, nth(0, rec), nth(5, rec), nth(2, rec), nth(1, rec), nth(3, rec), comp],
             xa_avl_put(("pp:" + tlow), tail(sp), ctx)
+        )
+
+# The 5-slot Wave-T11 `__xa_impl_meta` record a sibling published for a parameterized impl of `tlow` at the
+# constructor `chead`, among interface metas, or nil.
+def xa_trxu_find_old_pimpl(tlow, chead, ifm):
+    if ((chead is None) or (pairp(ifm) is None)):
+        return None
+    elif (al_equal(xa_trxu_head(head(ifm)), "__xa_impl_meta") and
+        al_equal(xa_list_len(head(ifm)), 5) and
+        al_equal(nth(1, head(ifm)), tlow) and
+        al_equal(nth(2, head(ifm)), chead)):
+        return head(ifm)
+    else:
+        return xa_trxu_find_old_pimpl(tlow, chead, tail(ifm))
+
+# Seeds the `pp:` record of a sibling's pure parameterized impl of a Wave-T15 trait, which its unit, not seeing the
+# trait, published as the effect-free 5-slot Wave-T11 record that `xa-tr-seed-impl` skips (`xa-trmp-seed-note-old`
+# covers the concrete case): the transport's one target `(C v ...)`, whose arguments must be exactly its impl
+# variables, becomes the `(k c v ...)` pattern a local impl yields, instantiable at the transport's component and
+# joined to the overlap check. No `pe:` record is written, so `xa-tref-inst-effs` reads every instance as pure.
+def xa_trxu_seed_pp_old(tlow, r, ctx):
+    targets = nth(3, r)
+    ty = head(targets)
+    ivars = nth(4, r)
+    vs = (xa_tr_lows(tail(ty), None) if pairp(ty) else None)
+    pats = [cons(sym("k"), cons(xa_tr_bimpl_chead(ty), vs))]
+    tydisp = xa_tr_ty_show(ty)
+    if (pairp(tail(targets)) or
+        (vs is None) or
+        (xa_trxu_sym_list_p(tail(ty)) is None) or
+        (al_equal(xa_list_len(vs), xa_list_len(ivars)) is None) or
+        (xa_trmp_all_in_p(xa_trxu_ivar_names(ivars, None), vs) is None) or
+        (al_equal(xa_trmp_patterns_comp(pats, None), nth(2, r)) is None)):
+        raise RuntimeError(("Impl error: malformed parameterized impl record of trait " + tlow))
+    else:
+        _ov = xa_trmp_chk_overlap(pats, tydisp, tlow, xa_trmp_ip_of(tlow, ctx))
+        return xa_trmp_reg_pimpl(
+            [tlow, tlow, pats, targets, tydisp, ivars, None, nth(2, r)],
+            xa_trmp_note_ip(tlow, pats, tydisp, ctx)
         )
 
 # Splits a `pp:` list into `(matching-seeded-record . others)`.
@@ -865,39 +912,69 @@ def xa_trxu_xinh_stubs(f, h, tlow, ifm):
         bm = xa_trmp_iface_binds(head(xa_trmp_split_assocs(body, None, None)), None)
         comp = (xa_trmp_tuple_comp(tail(h), None) if al_truthy(mp) else xa_tr_zenc(xa_tr_tyname(nth(1, h))))
         have = xa_trmp_iface_methods(body, tlow, comp, None, None)
+        sg = xa_trxu_xinh_sigma(f, (xa_nth_safe(8, tm) if al_truthy(mp) else None))
         if (comp is None):
             return None
         else:
-            return xa_trxu_xinh_loop(nth(4, tm), dms, have, tlow, comp, env, bm, None)
+            return xa_trxu_xinh_loop(nth(4, tm), dms, have, tlow, comp, env, bm, sg, None)
+
+# Effect substitution of the inherited stubs of a concrete impl: each effect parameter of the trait's meta2 `:eff`
+# slot `s` bound to the impl's effect argument (pure when omitted), or nil for a trait without effect parameters.
+def xa_trxu_xinh_sigma(f, s):
+    return xa_trxu_impl_sigma(f, (nth(1, s) if pairp(s) else None))
+
+# Effect substitution of a concrete impl `f` of a trait with the effect parameters `eps` (`"!e"` strings in header
+# order), read from the impl form alone: the substitution `xa-tref-impl-eff` builds in Pass A, nil without any.
+def xa_trxu_impl_sigma(f, eps):
+    if pairp(eps):
+        return xa_tref_mk_sigma(
+            eps,
+            xa_tref_pad(xa_tref_meta_sets(xa_tref_impl_effargs(f), None), xa_list_len(eps), None),
+            None
+        )
+    else:
+        return None
 
 # One stub per published default method the impl does not define.
-def xa_trxu_xinh_loop(ms, dms, have, tlow, comp, env, bm, acc):
+def xa_trxu_xinh_loop(ms, dms, have, tlow, comp, env, bm, sg, acc):
     if (pairp(ms) is None):
         return reverse(acc)
     else:
         nm = xa_tr_base_name(string_downcase(nth(0, head(ms))))
-        return xa_trxu_xinh_loop(tail(ms), dms, have, tlow, comp, env, bm, (
+        return xa_trxu_xinh_loop(tail(ms), dms, have, tlow, comp, env, bm, sg, (
             acc
             if ((xa_str_in_list_p(nm, dms) is None) or al_truthy(xa_trmp_ms_has_p(nm, have)))
-            else cons(xa_trxu_xinh_stub(head(ms), string_to_symbol(xa_tr_impl_name_c(tlow, comp, nm)), env, bm), acc)
+            else cons(
+                xa_trxu_xinh_stub(head(ms), string_to_symbol(xa_tr_impl_name_c(tlow, comp, nm)), env, bm, sg),
+                acc
+            )
         ))
 
-# Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`.
-def xa_trxu_xinh_stub(mt, nm, env, bm):
-    ps = xa_trxu_stub_params(nth(1, mt), env, bm, None)
-    cap = xa_tr_default_caps(nth(3, mt))
+# Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`,
+# the trait's effect parameters instantiated at the impl's effect arguments (`sg`) in its clause and in its parameter
+# and return types (a callback's `fn` effects, a `dyn` effect argument), as `xa-tref-sigma-recs` instantiates the
+# helper the impl's unit compiles.
+def xa_trxu_xinh_stub(mt, nm, env, bm, sg):
+    ps = xa_trxu_stub_params(nth(1, mt), env, bm, sg, None)
+    cap = xa_tr_default_caps((nth(3, mt) if (sg is None) else xa_tref_norm(nth(3, mt), sg)))
     tail_2 = ([None] if (cap is None) else [cap, None])
     return cons(
         sym("def"),
-        cons(nm, cons(ps, cons(sym("->"), cons(xa_trxu_subst(nth(2, mt), env, bm), tail_2))))
+        cons(
+            nm,
+            cons(ps, cons(sym("->"), cons(xa_tref_subst(xa_trxu_subst(nth(2, mt), env, bm), sg), tail_2)))
+        )
     )
 
 # Typed parameters `((x T) ...)` of a stub.
-def xa_trxu_stub_params(ps, env, bm, acc):
+def xa_trxu_stub_params(ps, env, bm, sg, acc):
     if (pairp(ps) is None):
         return reverse(acc)
     else:
-        return xa_trxu_stub_params(tail(ps), env, bm, cons([string_to_symbol(nth(0, head(ps))), xa_trxu_subst(nth(1, head(ps)), env, bm)], acc))
+        return xa_trxu_stub_params(tail(ps), env, bm, sg, cons(
+            [string_to_symbol(nth(0, head(ps))), xa_tref_subst(xa_trxu_subst(nth(1, head(ps)), env, bm), sg)],
+            acc
+        ))
 
 # Substitutes trait parameters (`env`) and associated type projections (`bm`, `(("<assoc>" T) ...)` matched by
 # base name) inside a published type expression.
