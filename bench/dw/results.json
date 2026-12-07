@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "meta": {
-    "source": "bench/dw/ (commit 7603543f3)",
+    "source": "bench/dw/ (commit e76f3ea18)",
     "platform": "Linux x86-64 (AMD EPYC Genoa, cores 0-7)",
     "rows": 1000000,
     "metric": "p50_ms",
     "checksum_parity_verified": true,
-    "lean4_optimizer_proofs": 132,
-    "lean4_proofs_commit": "b7e096207"
+    "lean4_optimizer_proofs": 143,
+    "lean4_proofs_commit": "e76f3ea18"
   },
   "parquet_lake": {
     "source": "bench/dw/bench_w8b_parquet_lake.aln",
