@@ -268,12 +268,12 @@ The [six-language concurrency results](../bench/acr/conc_bench/results.json) on 
 
 The [protocol scorecard](../bench/acr/proto_bench/README.md) has **155 checksum-verified samples** across ten default workloads and 31 implemented cells, with zero failures or skips. Alien used the default epoll backend.
 
-- **HTTPS:** Alien measured **235,152.49 req/s** on keep-alive (+7.11% compared with the previous scorecard) and **3,756.73 req/s** on fresh TLS 1.3 handshakes (+47.50%).
-- **TLS 1.3 resumption:** `https-psk` measured **5,025.64 req/s** for Alien, **4,396.74** for Go, and **1,111.34** for Node.js. The native clients restrict key exchange to X25519. Every sample reports **256** resumed connections, checksum **32896**, and suite **4865** (`TLS_AES_128_GCM_SHA256`). Rates include the native client overhead.
-- **gRPC:** Alien measured **136,462.53 calls/s** over TLS and **143,213.70 calls/s** over h2c. TLS p99 was **731.19 µs** for Alien vs **2,105.90 µs** for Go.
-- **Raft:** Alien reached **94,171.29 commits/s**, Go **73,465.94**, and Erlang **63,369.90** in the in-process benchmark.
-- **Scale:** Alien used **0.78**, **0.75**, and **0.66 KiB/actor** in peak memory at 100k, 250k, and 500k.
-- **HTTP/3:** The Alien-only loopback showcase measured **24,686.71 GETs/s** and **6,700.86 8 KiB echoes/s**.
+- **HTTPS:** Alien measured **240,470.71 req/s** on keep-alive (+2.26% compared with the previous scorecard) with peak server RSS of **14,628 KiB** (-41.71%, below Go's **15,924 KiB**), and **3,741.52 req/s** on fresh TLS 1.3 handshakes (-0.40%).
+- **TLS 1.3 resumption:** `https-psk` measured **5,353.94 req/s** for Alien, **4,293.03** for Go, and **1,056.03** for Node.js. The native clients restrict key exchange to X25519. Every sample reports **256** resumed connections, checksum **32896**, and suite **4865** (`TLS_AES_128_GCM_SHA256`). Rates include the native client overhead.
+- **gRPC:** Alien measured **138,348.28 calls/s** over TLS and **162,741.44 calls/s** over h2c, with peak server RSS down **21.39%** and **12.58%**. TLS p99 was **737.11 µs** for Alien vs **2,244.21 µs** for Go.
+- **Raft:** Alien reached **95,010.15 commits/s**, Go **81,217.00**, and Erlang **69,605.12** in the in-process benchmark.
+- **Scale:** Alien used **0.83**, **0.73**, and **0.65 KiB/actor** in peak memory at 100k, 250k, and 500k.
+- **QUIC:** SentTree construction plus ACK ran **2.0x-4.2x** faster at all four depths. The Alien-only HTTP/3 loopback showcase measured **13,153.26 GETs/s** and **5,133.91 8 KiB echoes/s**; these rates track host conditions, and a same-window control run of the previous toolchain measured **12,581.06** and **4,002.07**.
 
 The shared client for the other TLS workloads offers hybrid `X25519MLKEM768` and `X25519` key shares, but the report does not record the negotiated group. HTTPS probes and the first gRPC/TLS connection recorded ChaCha20-Poly1305 for Alien and Go and AES-256-GCM for Node.js. These are stack-default results, not a cipher-matched comparison or an isolation of the cost of hybrid key exchange.
 
