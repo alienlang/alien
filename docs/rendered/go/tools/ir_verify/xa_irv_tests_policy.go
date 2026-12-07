@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 25 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3433,16 +3433,240 @@ func xavPolFuzzLoop(i int64, s int64, rtA []any, rtB []any) (bool, int64, *strin
 	}
 }
 
+// Positive regressions for exact arity-1 runtime routines previously over-checked (f64_to_bits, bits_to_f64,
+// sys_random_bytes).
+// local
+func xavPolPosArityCases() []any {
+	return []any{
+		[]any{
+			"arity-pos-f64-to-bits-1",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_artp1",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_artp1"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_artp1h"},
+							[]any{4, 7, 7},
+							[]any{9, "rt_b_f64_to_bits"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_artp1h",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_artp1h"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+		},
+		[]any{
+			"arity-pos-bits-to-f64-1",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_artp2",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_artp2"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_artp2h"},
+							[]any{4, 7, 7},
+							[]any{9, "rt_b_bits_to_f64"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_artp2h",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_artp2h"}, []any{70, 6, 0}, []any{70, 8, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+		},
+		[]any{
+			"arity-pos-sys-random-bytes-1",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_artp3",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_artp3"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_artp3h"},
+							[]any{4, 7, 7},
+							[]any{9, "rt_b_sys_random_bytes"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_artp3h",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_artp3h"}, []any{70, 1, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+		},
+	}
+}
+
+// Negative regressions for multi-arg runtime routines previously under-checked at arity 2 by broad prefix wildcards.
+// local
+func xavPolNegArityCases() []any {
+	return []any{
+		[]any{
+			"arity-neg-strbuf-push-slice-arg4-frame",
+			true,
+			xavPolDump(
+				"xfn_artn1",
+				0,
+				[]any{
+					[]any{0, "xfn_artn1"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{14, 1, 5, -16},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{4, 2, 7},
+					[]any{9, "rt_b_strbuf_push_slice"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"frame pointer passed in rcx to rt_b_strbuf_push_slice",
+		},
+		[]any{
+			"arity-neg-f64-vec-dot-sel-arg3-dead",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_artn2",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_artn2"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_artn2h"},
+							[]any{4, 7, 7},
+							[]any{4, 6, 7},
+							[]any{9, "rt_b_f64_vec_dot_sel"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_artn2h",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_artn2h"}, []any{70, 2, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"call-clobbered register passed in rdx to rt_b_f64_vec_dot_sel",
+		},
+		[]any{
+			"arity-neg-i64-vec-hash-sum-arg4-dead",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_artn3",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_artn3"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_artn3h"},
+							[]any{4, 7, 7},
+							[]any{4, 6, 7},
+							[]any{4, 2, 7},
+							[]any{9, "rt_b_i64_vec_hash_sum"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_artn3h",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_artn3h"}, []any{70, 1, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"call-clobbered register passed in rcx to rt_b_i64_vec_hash_sum",
+		},
+	}
+}
+
 // Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 // the 160-seed adversarial fuzzer).
 func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 	rtB := xavMakeRtTablesOpts(true)
-	poss := append(xavPolPosCases(), append(xavPolPosV2Cases(), xavPolPosV3Cases()))
+	poss := append(
+		xavPolPosCases(),
+		append(xavPolPosV2Cases(), append(xavPolPosV3Cases(), xavPolPosArityCases())),
+	)
 	negs := append(
 		xavPolNegJtblCases(),
 		append(
 			xavPolNegCallCases(),
-			append(xavPolNegV2JtblCases(), append(xavPolNegV2PolicyCases(), xavPolNegV3Cases())),
+			append(
+				xavPolNegV2JtblCases(),
+				append(xavPolNegV2PolicyCases(), append(xavPolNegV3Cases(), xavPolNegArityCases())),
+			),
 		),
 	)
 	oku, erru := xavRunRslotsUbndUnitTests(rtA)

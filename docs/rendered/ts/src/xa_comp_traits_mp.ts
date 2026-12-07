@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 237 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2637,10 +2637,36 @@ export function xaTrmpChkGconsEq(eqs: unknown, benv: unknown, tps: unknown, ctx:
   }
 }
 
+/** True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`. */
+export function xaTrmpSkolemsBoundP(stk: unknown, tps: unknown): unknown {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((x === null)) {
+      return xaTrmpSkolemsBoundP(rem, tps);
+    } else if (symbolp(x)) {
+      const nm = stringDowncase(al_str(x));
+      if ((al_truthy(stringEqAt(nm, 0n, xaTratSkolemPfx())) && (xaSbHasP(nm, tps) === null))) {
+        return null;
+      } else {
+        return xaTrmpSkolemsBoundP(rem, tps);
+      }
+    } else if (pairp(x)) {
+      return xaTrmpSkolemsBoundP(cons(head(x), cons(tail(x), rem)), tps);
+    } else {
+      return xaTrmpSkolemsBoundP(rem, tps);
+    }
+  }
+}
+
 /**
  * Resolves a call of a constrained generic to its monomorphized instance (or, inside a check copy, to the
  * callee's check copy): Wave-T11 unification, or checked matching when the generic carries `:where`
  * multi-parameter or equality constraints; then the expected type fixes still-unbound (return-only) parameters.
+ * In abstract mode (`__xat__chk`), preserves associated-type and return-only return types via `__xa_uniq` so `gtyp`
+ * never erases unbound callee Skolem or return-only parameters to gradual `any`.
  */
 export function xaTrmpRwGeneric(hn: unknown, args: unknown, tys: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
   const g = tail(xaAvlGet(("g:" + hn), ctx));
@@ -2675,7 +2701,28 @@ export function xaTrmpRwGeneric(hn: unknown, args: unknown, tys: unknown, tps: u
   if (al_truthy(xaTrAbsP(tps))) {
     const _en = xaTrChkEntail(cps, tyargs, tps, ctx, hn);
     const _mu = xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn);
-    return [cons(stringToSymbol(xaTrChkName(hn)), args), rty, st];
+    const call = cons(stringToSymbol(xaTrChkName(hn)), args);
+    const needTy = (
+      al_truthy(rty)
+        ? (
+          al_truthy(nth(3n, g))
+            ? (
+              (!(pairp(rty) && symbolp(head(rty)) && al_equal(stringDowncase(al_str(head(rty))), "values")))
+                ? (
+                  al_truthy(xaTrmpSkolemsBoundP([rty], tps))
+                    ? al_or(
+                      xaTratHasProjP(nth(4n, g), ctx),
+                      () => al_bool((!(xaTrmpRetOnlySet(nth(10n, g), xaTrmpPtys(ps, null), ctx, null) === null)))
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return [(al_truthy(needTy) ? [sym("__xa_uniq"), null, call, [sym("quote"), rty]] : call), rty, st];
   } else {
     const idents = xaTrCpIdents(tyargs, cps, hn, null);
     const _im = xaTrChkImpls(cps, tyargs, ctx);
