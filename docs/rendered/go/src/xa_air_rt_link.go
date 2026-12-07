@@ -1541,7 +1541,11 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 				alEqual(hd, "xa-s-load-u64") ||
 				alEqual(hd, "xa-s-byte-put") ||
 				alEqual(hd, "xa-s-mmio-load") ||
-				alEqual(hd, "xa-s-mmio-put")) {
+				alEqual(hd, "xa-s-mmio-put") ||
+				alEqual(hd, "xa-s-atomic-load") ||
+				alEqual(hd, "xa-s-atomic-store") ||
+				alEqual(hd, "xa-s-atomic-cas") ||
+				alEqual(hd, "xa-s-atomic-xadd")) {
 				return xaAirRtRawScanBody(
 					xaAirRtRawPushList(alTail(alTail(form)), rem),
 					target,

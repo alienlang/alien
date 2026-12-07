@@ -3115,13 +3115,30 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
             else em0
         )
         safe_slot_min = (0 if al_truthy(has_fp) else (xa_be_a64_fr_tmp3(fr) if (xa_be_a64_fr_alloca_base(fr) < 0) else -1000000000))
-        ir_peep = xa_be_a64_peephole_core_sv(xa_be_a64_peep_pre(head(em)), safe_slot_min, has_sw, call_use_m, sv_m)
-        ir_tco = xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m)
-        ir_rcs = xa_be_a64_remap_callee_saved(ir_tco, fr, clo_self_vids, has_fp, call_use_m)
-        ir_dss = xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp)
+        isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr")
+        ir_peep = (
+            head(em)
+            if al_truthy(isr_p)
+            else xa_be_a64_peephole_core_sv(xa_be_a64_peep_pre(head(em)), safe_slot_min, has_sw, call_use_m, sv_m)
+        )
+        ir_tco = (ir_peep if al_truthy(isr_p) else xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m))
+        ir_rcs = (
+            ir_tco
+            if al_truthy(isr_p)
+            else xa_be_a64_remap_callee_saved(ir_tco, fr, clo_self_vids, has_fp, call_use_m)
+        )
+        ir_dss = (ir_rcs if al_truthy(isr_p) else xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp))
         ir_trim = xa_be_a64_trim_frame(ir_dss, fr)
-        ir_ccsw = xa_be_a64_cold_call_sw(ir_trim, fr, clo_self_vids, has_fp, call_use_m, tail(em))
-        sw_res = xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em))
+        ir_ccsw = (
+            ir_trim
+            if al_truthy(isr_p)
+            else xa_be_a64_cold_call_sw(ir_trim, fr, clo_self_vids, has_fp, call_use_m, tail(em))
+        )
+        sw_res = (
+            cons(ir_ccsw, tail(em))
+            if al_truthy(isr_p)
+            else xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em))
+        )
         ir_scm = xa_be_a64_peep_sink_cold_mov(head(sw_res))
         ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm)
         has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks)
@@ -3137,11 +3154,15 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
             if al_truthy(no_tc_p)
             else None
         )
-        ir_pp = xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p)
+        ir_pp = (ir_relo if al_truthy(isr_p) else xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p))
         new_cmod = tail(sw_res)
         n_gc_slots = xa_be_a64_fr_n_tot(fr)
         tot_bytes = xa_be_a64_fr_tot_below(fr)
-        ir_list = xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, xa_be_a64_fr_counted_p(fr), has_fp, ipra_lbl_m)
+        ir_list = (
+            ir_pp
+            if al_truthy(isr_p)
+            else xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, xa_be_a64_fr_counted_p(fr), has_fp, ipra_lbl_m)
+        )
         min_guard = (0 if al_truthy(xa_be_a64_fr_frameless_p(fr)) else al_wrap((tot_bytes + 16)))
         chk = (
             xa_be_a64_check_ir_full(ir_list, xa_be_a64_fr_counted_p(fr), n_gc_slots, noguard_p, min_guard)

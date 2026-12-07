@@ -1681,21 +1681,25 @@ pub fn xa_be_a64_build_frame_with_scan(air_fn: Val, mfn: Val, ra_res: Val, vrep_
     let total_alloca_bytes = head(alloca_scan);
     let alloca_offs_map = tail(alloca_scan);
     let has_alloca = (total_alloca_bytes > 0);
+    let isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "isr");
     let can_frameless_base = (
         (!al_truthy(&(force_frame_p))) &&
         (
             (!al_truthy(&(eff_counted))) &&
             (
-                (!al_truthy(&(has_call))) &&
+                (!al_truthy(&(isr_p))) &&
                 (
-                    (!al_truthy(&(has_simd))) &&
+                    (!al_truthy(&(has_call))) &&
                     (
-                        saved_roots.is_none() &&
+                        (!al_truthy(&(has_simd))) &&
                         (
-                            saved_rawsave.is_none() &&
+                            saved_roots.is_none() &&
                             (
-                                saved_fpsave.is_none() &&
-                                ((!al_truthy(&(has_raw))) && (prof_fid.is_none() && (!al_truthy(&(has_alloca)))))
+                                saved_rawsave.is_none() &&
+                                (
+                                    saved_fpsave.is_none() &&
+                                    ((!al_truthy(&(has_raw))) && (prof_fid.is_none() && (!al_truthy(&(has_alloca)))))
+                                )
                             )
                         )
                     )
@@ -1734,7 +1738,28 @@ pub fn xa_be_a64_build_frame_with_scan(air_fn: Val, mfn: Val, ra_res: Val, vrep_
     } else {
         HashMap::new()
     };
-    let saved_raw_regs = (if al_truthy(&(eff_counted)) { None } else { saved_roots });
+    let saved_raw_regs = (if al_truthy(&(eff_counted)) { None } else { (if al_truthy(&(isr_p)) { xa_append_fast(
+        saved_roots,
+        vec![
+            "x16",
+            "x17",
+            "x1",
+            "x2",
+            "x3",
+            "x4",
+            "x5",
+            "x6",
+            "x7",
+            "x8",
+            "x9",
+            "x10",
+            "x11",
+            "x12",
+            "x13",
+            "x14",
+            "x15"
+        ]
+    ) } else { saved_roots }) });
     let saved_raw_offs = xa_be_a64_map_saved_regs(saved_raw_regs, pos_after_16, None);
     let pos_after_rr = al_wrap((pos_after_16 + al_wrap((8 * xa_list_len(saved_raw_regs)))));
     let saved_rawsave_offs = xa_be_a64_map_saved_regs(saved_rawsave, pos_after_rr, None);
