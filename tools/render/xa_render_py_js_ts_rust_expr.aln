@@ -1081,7 +1081,8 @@
          (args (cdr expr))
          (hn (str hd)))
     (cond
-      ((xar-pjtr-m-str-in hn "let" "par-let" "let*" "mv-let" "bind" "case" "match" "recv-match")
+      ((or (xar-pjtr-m-str-in hn "let" "par-let" "let*" "mv-let" "bind" "case" "match" "recv-match")
+           (xar-monadic-form-p expr))
        (cond
          ((xar-str-eq2 lang "js" "ts")
           (let ((bstr (xar-render-stmts (list expr) "ret" 1 env stbl lang nil)))
@@ -1089,6 +1090,8 @@
          ((equal lang "rust")
           (let ((bstr (xar-render-stmts (list expr) "ret" 1 env stbl lang nil)))
             (cat "{\n" bstr "}")))
+         ((xar-monadic-form-p expr)
+          (xar-py-monadic-expr expr env stbl))
          ((xar-str-eq2 hn "let" "par-let")
           (xar-py-let-expr (car args) (cdr args) env stbl))
          ((equal hn "let*")
@@ -1404,8 +1407,9 @@
          ((fx= (xar-proper-list-len vals) 1) (car vals))
          ((xar-str-eq2 lang "js" "ts") (cat "[" (string-join vals ", ") "]"))
          (t (cat "(" (string-join vals ", ") ")")))))
-    ((xar-pjtr-m-str-in hn "let" "par-let" "let*" "mv-let" "bind" "progn" "with-arena"
-       "cond" "case" "match" "recv-match" "lambda" "error" "catch-return" "return-val")
+    ((or (xar-pjtr-m-str-in hn "let" "par-let" "let*" "mv-let" "bind" "progn" "with-arena"
+           "cond" "case" "match" "recv-match" "lambda" "error" "catch-return" "return-val")
+         (xar-monadic-form-p expr))
      (xar-render-compound-expr expr env stbl lang))
     ((xar-pjtr-m-str-in hn "mmap-file" "f64-vec-axpy" "f64-vec-set"
        "f32-vec-set" "f32-vec-dot" "f32-vec-add" "f32-vec-scale"
