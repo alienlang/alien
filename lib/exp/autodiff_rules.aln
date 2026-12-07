@@ -154,12 +154,17 @@
   ;; Evaluates unary elementary rules and validates their real-valued domains.
   (def unary ((op sym) (x f64)) -> Rule (unary-i op x))
 
-  ;; A variable exponent needs a strictly positive base for real partial derivatives.
+  ;; A variable exponent needs a strictly positive base for real partial derivatives. When dx = y x^(y-1) is subnormal
+  ;; or zero, dxx is formed directly as y ((y-1) x^(y-2)), which can still be a normal number (that order keeps an
+  ;; overflowing y (y-1) from meeting an underflowed power).
   (def- power ((x f64) (y f64)) -> Rule
     (if (not (f64> x 0.0)) (invalid)
       (let* ((v (math/pow x y)) (lx (math/log x)) (dy (f64* v lx))
              (dx (prod-i (math/pow x (f64- y 1.0)) y))
-             (dxx (if (or (f64= y 0.0) (f64= y 1.0)) 0.0 (f64/ (f64* dx (f64- y 1.0)) x)))
+             (dxx (cond ((or (f64= y 0.0) (f64= y 1.0)) 0.0)
+                        ((and (f64< dx 2.2250738585072014e-308) (f64> dx -2.2250738585072014e-308))
+                         (f64* y (f64* (f64- y 1.0) (math/pow x (f64- y 2.0)))))
+                        (t (f64/ (f64* dx (f64- y 1.0)) x))))
              (dxy (f64+ (math/pow x (f64- y 1.0)) (f64* dx lx))))
         (make-rule v dx dy dxx dxy (f64* dy lx)))))
 
@@ -187,12 +192,24 @@
           (make-rule (atan2-value y x) (f64/ a s) (f64/ (f64- 0.0 b) s)
             uu uv (f64- 0.0 uu))))))
 
-  ;; The norm gradient is a unit vector, including for extremely scaled inputs.
+  ;; The norm gradient is a unit vector, including for extremely scaled inputs. A subnormal norm is formed from the pair
+  ;; scaled by 2^54 first, since x / v and y / v of a rounded subnormal norm are not unit (1 and 1 at (5e-324, 5e-324)),
+  ;; and b^2 / v becomes (b / v) b when b^2 leaves the normal range, so a representable second partial never underflows.
   (def- norm2 ((x f64) (y f64)) -> Rule
     (let ((v (rm/f64-hypot x y)))
-      (if (f64= v 0.0) (one 0.0 0.0 0.0)
-        (let ((a (f64/ x v)) (b (f64/ y v)))
-          (make-rule v a b (f64/ (f64* b b) v) (f64/ (f64* (f64- 0.0 a) b) v) (f64/ (f64* a a) v))))))
+      (cond
+        ((f64= v 0.0) (one 0.0 0.0 0.0))
+        ((f64< v 2.2250738585072014e-308) (norm2-tiny x y v))
+        (t (let* ((a (f64/ x v)) (b (f64/ y v)) (aa (f64* a a)) (bb (f64* b b)))
+             (make-rule v a b (if (f64< bb 2.2250738585072014e-308) (f64* (f64/ b v) b) (f64/ bb v)) (f64/ (f64* (f64- 0.0 a) b) v)
+               (if (f64< aa 2.2250738585072014e-308) (f64* (f64/ a v) a) (f64/ aa v))))))))
+
+  ;; Partials of a subnormal pair from the exactly scaled pair (2^54 x, 2^54 y), whose norm w is normal; second partials
+  ;; scale back by 2^54 exactly unless they overflow. v is the unscaled norm. Both direction cosines are at least 2^-52
+  ;; or zero here, so their squares stay normal.
+  (def- norm2-tiny ((x f64) (y f64) (v f64)) -> Rule
+    (let* ((k 18014398509481984.0) (xs (f64* x k)) (ys (f64* y k)) (w (rm/f64-hypot xs ys)) (a (f64/ xs w)) (b (f64/ ys w)))
+      (make-rule v a b (f64* (f64/ (f64* b b) w) k) (f64* (f64/ (f64* (f64- 0.0 a) b) w) k) (f64* (f64/ (f64* a a) w) k))))
 
   ;; Uses the left branch at ties, giving a consistent subgradient in all modes.
   (def- extreme ((op sym) (x f64) (y f64)) -> Rule
