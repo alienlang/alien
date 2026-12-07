@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 245 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 247 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1266,17 +1266,14 @@ def xa_air_opt_loop_prop_hdrs(rpo, fx, rm, fm, changed):
             else:
                 return xa_air_opt_loop_prop_hdrs(tail(rpo), fx, rm, (fm if (res is None) else nth(1, res)), changed)
 
-# Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across nested loop headers.
-def xa_air_opt_loop_prop_facts(fn):
-    fx = xa_air_opt_loop_fcx(fn)
-    if (fx is None):
+# Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across the nested loop headers of
+# `fn`, given its already built (non-nil) function context `fx`.
+def xa_air_opt_loop_prop_facts_fx(fn, fx):
+    r = xa_air_opt_loop_prop_hdrs(fx[4], fx, {}, {}, None)
+    if (not al_truthy(tail(r))):
         return fn
     else:
-        r = xa_air_opt_loop_prop_hdrs(fx[4], fx, {}, {}, None)
-        if (not al_truthy(tail(r))):
-            return fn
-        else:
-            return xa_air_opt_opt_rebuild_or_noop(fn, fx, head(r))
+        return xa_air_opt_opt_rebuild_or_noop(fn, fx, head(r))
 
 # Rebuilds `fn` from `fx` with replaced blocks `rm`.
 def xa_air_opt_opt_rebuild_or_noop(fn, fx, rm):
@@ -3244,22 +3241,43 @@ def xa_air_opt_loop_took(kind, r, hdrs, fn, fx, done, key):
 
 # Runs `kind` until no loop is left, the budget is spent or the function has grown past 600 blocks: (fn done count).
 def xa_air_opt_loop_phase(kind, fn, done, cnt: int, left: int):
-    fx = (None if ((left <= 0) or (al_len(xa_air_fn_blocks(fn)) > 600)) else xa_air_opt_loop_fcx(fn))
+    r = xa_air_opt_loop_phase_c(kind, fn, done, cnt, left, None)
+    return [nth(0, r), nth(1, r), nth(2, r)]
+
+# Function context of `fn` (xa-air-opt-loop-fcx), reusing `cache` `(fn0 . fx0)` when `fn` is still the very function
+# `fx0` was built for: a phase that rewrites nothing hands its context on, so a loop-carrying function whose loops no
+# phase transforms builds its CFG, RPO and dominator tables once instead of once per phase.
+def xa_air_opt_loop_fcx_c(fn, cache):
+    if (pairp(cache) and al_eq(head(cache), fn)):
+        return tail(cache)
+    else:
+        return xa_air_opt_loop_fcx(fn)
+
+# xa-air-opt-loop-phase threading the context cache `cache` (or nil): (fn done count cache), the returned cache
+# holding the context of the returned function when one was built for it.
+def xa_air_opt_loop_phase_c(kind, fn, done, cnt: int, left: int, cache):
+    fx = (
+        None
+        if ((left <= 0) or (al_len(xa_air_fn_blocks(fn)) > 600))
+        else xa_air_opt_loop_fcx_c(fn, cache)
+    )
     if (fx is None):
-        return [fn, done, cnt]
+        return [fn, done, cnt, (cache if (pairp(cache) and al_eq(head(cache), fn)) else None)]
     else:
         r = xa_air_opt_loop_try(kind, xa_air_opt_licm_headers(fx[4], fx[6], None), fn, fx, done)
         if (r is None):
-            return [fn, done, cnt]
+            return [fn, done, cnt, cons(fn, fx)]
         else:
-            return xa_air_opt_loop_phase(kind, nth(0, r), nth(1, r), (al_wrap((cnt + 1)) if al_truthy(nth(2, r)) else cnt), al_wrap((left - 1)))
+            return xa_air_opt_loop_phase_c(kind, nth(0, r), nth(1, r), (al_wrap((cnt + 1)) if al_truthy(nth(2, r)) else cnt), al_wrap((left - 1)), None)
 
 # Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped for functions marked `no-loop-vec`; every
 # target, wasm32 SIMD128 included, lowers the vector ops), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
-# serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count).
+# serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count). Phases share
+# one function context while none of them rewrites the function (xa-air-opt-loop-fcx-c).
 def xa_air_opt_loop_phases(fn):
-    f0 = xa_air_opt_loop_prop_facts(fn)
-    p1 = xa_air_opt_loop_phase(sym("bce"), f0, {}, 0, 6)
+    fx0 = xa_air_opt_loop_fcx(fn)
+    f0 = (fn if (fx0 is None) else xa_air_opt_loop_prop_facts_fx(fn, fx0))
+    p1 = xa_air_opt_loop_phase_c(sym("bce"), f0, {}, 0, 6, (cons(fn, fx0) if al_eq(f0, fn) else None))
     f1 = (xa_air_opt_l_fn_core(nth(0, p1)) if (nth(2, p1) > 0) else nth(0, p1))
     no_vec = xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec")
     pv = (
@@ -3270,13 +3288,13 @@ def xa_air_opt_loop_phases(fn):
     vd = al_bool((nth(2, pv) > nth(2, p1)))
     f2 = (xa_air_opt_l_fn_core(nth(0, pv)) if al_truthy(vd) else nth(0, pv))
     pm = (
-        [f2, nth(1, pv), nth(2, pv)]
+        [f2, nth(1, pv), nth(2, pv), None]
         if al_truthy(vd)
-        else xa_air_opt_loop_phase(sym("mbce"), f2, nth(1, pv), nth(2, pv), 6)
+        else xa_air_opt_loop_phase_c(sym("mbce"), f2, nth(1, pv), nth(2, pv), 6, nth(3, p1))
     )
     f3 = (xa_air_opt_l_fn_core(nth(0, pm)) if (nth(2, pm) > nth(2, pv)) else nth(0, pm))
-    p2 = xa_air_opt_loop_phase(sym("lsr"), f3, nth(1, pm), nth(2, pm), 6)
-    p3 = xa_air_opt_loop_phase(sym("unroll"), nth(0, p2), nth(1, p2), nth(2, p2), 6)
+    p2 = xa_air_opt_loop_phase_c(sym("lsr"), f3, nth(1, pm), nth(2, pm), 6, nth(3, pm))
+    p3 = xa_air_opt_loop_phase_c(sym("unroll"), nth(0, p2), nth(1, p2), nth(2, p2), 6, nth(3, p2))
     return [nth(0, p3), nth(2, p3)]
 
 # Public AIR-L loop pass: loop BCE versioning, IV strength reduction and selective unrolling on `loop-opt`

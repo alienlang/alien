@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 84 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1440,9 +1440,37 @@ func xaAirIpaTopInitP(fn any) any {
 	)
 }
 
+// True when a block of `blocks` from `b` makes a closure (`h.clo.new`): every HOF specialization needs a known local
+// closure argument (xa-air-ipa-clo-origin), so a caller without one is skipped before any call site is screened.
+func xaAirIpaBlksCloNewP(blocks any, b int64, nb int64) any {
+	if (b >= nb) {
+		return nil
+	} else if alTruthy(func() any {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirIpaInstsCloNewP(insts, 0, alLen(insts))
+	}()) {
+		return true
+	} else {
+		return xaAirIpaBlksCloNewP(blocks, alWrap((b + 1)), nb)
+	}
+}
+
+// True when an instruction of `insts` from `i` is an `h.clo.new`.
+func xaAirIpaInstsCloNewP(insts any, i int64, n int64) any {
+	if (i >= n) {
+		return nil
+	} else if alEqual(alStr(xaAirInstOp(alVecRef(insts, i))), "h.clo.new") {
+		return true
+	} else {
+		return xaAirIpaInstsCloNewP(insts, alWrap((i + 1)), n)
+	}
+}
+
 // Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
 func xaAirIpaHofCaller(fn any, st any) any {
-	if ((!alTruthy(xaAirIpaLoopOptP(fn))) || alTruthy(xaAirIpaTopInitP(fn))) {
+	if ((!alTruthy(xaAirIpaLoopOptP(fn))) ||
+		alTruthy(xaAirIpaTopInitP(fn)) ||
+		(!(alTruthy(xaAirIpaBlksCloNewP(xaAirFnBlocks(fn), 0, alLen(xaAirFnBlocks(fn))))))) {
 		return alCons(fn, st)
 	} else {
 		blocks := xaAirFnBlocks(fn)
@@ -1750,9 +1778,39 @@ func xaAirIpaRetScanBlks(blocks any, b int64, nb int64, fn any, useCnt any, shap
 	}
 }
 
+// True when every terminator of `blocks` from `b` is a `jump` / `br` / `switch` / `trap`, or a `ret` of one variable
+// its own block defines by `h.cons`, `h.vec.new` or `l.tag`: the use-count-free shape test xa-air-ipa-ret-scan-blks
+// needs to pass, so the whole-function use count is only taken for a function that can still match.
+func xaAirIpaRetShapeP(blocks any, b int64, nb int64) any {
+	if (b >= nb) {
+		return true
+	} else {
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		op := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
+		if (alEqual(op, "jump") || alEqual(op, "br") || alEqual(op, "switch") || alEqual(op, "trap")) {
+			return xaAirIpaRetShapeP(blocks, alWrap((b + 1)), nb)
+		} else if (!(alEqual(op, "ret"))) {
+			return nil
+		} else {
+			targs := xaAirTermArgs(term)
+			insts := xaAirBlkInsts(blk)
+			di := func() any { if (pairp(targs) && (alTail(targs) == nil) && alEq(xaAirVOpTag(alHead(targs)), alSym("var"))) { return xaAirIpaFindDefIdx(insts, 0, alLen(insts), xaAirVOpArg1(alHead(targs))) }; return -1 }()
+			dop := func() any { if (di < 0) { return "" }; return alStr(xaAirInstOp(alVecRef(insts, di))) }()
+			if (alEqual(dop, "h.cons") || alEqual(dop, "h.vec.new") || alEqual(dop, "l.tag")) {
+				return xaAirIpaRetShapeP(blocks, alWrap((b + 1)), nb)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
 // Analyzes `fn` as a single-shape fresh-aggregate returner; returns `(shape ftys rmap)` or nil.
 func xaAirIpaRetAnalyze(fn any) any {
-	if ((!(alTruthy(xaAirIpaCalleeOkP(fn, 600)))) || (!(alEqual(xaAirFnRets(fn), []any{"val"})))) {
+	if ((!(alEqual(xaAirFnRets(fn), []any{"val"}))) ||
+		(!(alTruthy(xaAirIpaRetShapeP(xaAirFnBlocks(fn), 0, alLen(xaAirFnBlocks(fn)))))) ||
+		(!(alTruthy(xaAirIpaCalleeOkP(fn, 600))))) {
 		return nil
 	} else {
 		blocks := xaAirFnBlocks(fn)
@@ -2263,6 +2321,68 @@ func xaAirIpaRetSroa(funcs any, dataKinds any) any {
 		fm := xaAirSroaFnMap(funcs, map[any]any{})
 		st := []any{fm, rinfo, map[any]any{}, 0, 0, nil}
 		return xaAirIpaRetSroaLoop(funcs, funcs, st, nil, nil)
+	}
+}
+
+// The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
+// same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
+// `data-kinds`, and no pass changes a signature, so the return map is the same), so only rewritten functions are
+// screened again. Returns `cands` itself when no function changed.
+func xaAirOptHInlineUpdateCands(old any, new_2 any, dataKinds any, retsMap any, cands any) any {
+	if ((old == nil) || (new_2 == nil)) {
+		return cands
+	} else if alEq(alHead(old), alHead(new_2)) {
+		return xaAirOptHInlineUpdateCands(alTail(old), alTail(new_2), dataKinds, retsMap, cands)
+	} else {
+		fn := alHead(new_2)
+		nm := xaAirFnName(fn)
+		r := xaAirOptHInlineBuildCandsLoop([]any{fn}, dataKinds, retsMap, map[any]any{})
+		nc := func() any {
+			if alHas(r, nm) {
+				return alPut(cands, nm, alGet(r, nm))
+			} else if alHas(cands, nm) {
+				return alDel(cands, nm)
+			} else {
+				return cands
+			}
+		}()
+		return xaAirOptHInlineUpdateCands(alTail(old), alTail(new_2), dataKinds, retsMap, nc)
+	}
+}
+
+// True when a block of `blocks` from `b` holds a direct `call` to a `cand-map` name other than `self`: the only sites
+// xa-air-opt-h-inline-insts can splice, so a caller without one skips the RPO walk and name seeding.
+func xaAirOptHInlineHasSiteP(blocks any, b int64, nb int64, candMap any, self any) any {
+	if (b >= nb) {
+		return nil
+	} else if alTruthy(func() any {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirOptHInlineInstsSiteP(insts, 0, alLen(insts), candMap, self)
+	}()) {
+		return true
+	} else {
+		return xaAirOptHInlineHasSiteP(blocks, alWrap((b + 1)), nb, candMap, self)
+	}
+}
+
+// True when an instruction of `insts` from `i` is a direct `call` to a `cand-map` name other than `self`.
+func xaAirOptHInlineInstsSiteP(insts any, i int64, n int64, candMap any, self any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(insts, i)
+		args := xaAirInstArgs(ins)
+		if (alEqual(alStr(xaAirInstOp(ins)), "call") &&
+			pairp(args) &&
+			alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
+			alTruthy(func() any {
+				cn := alStr(xaAirVOpArg1(alHead(args)))
+				return (alHas(candMap, cn) && (!(alEqual(cn, self))))
+			}())) {
+			return true
+		} else {
+			return xaAirOptHInlineInstsSiteP(insts, alWrap((i + 1)), n, candMap, self)
+		}
 	}
 }
 

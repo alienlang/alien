@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 245 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 247 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1476,18 +1476,14 @@ pub fn xa_air_opt_loop_prop_hdrs(rpo: Val, fx: Val, rm: Val, fm: Val, changed: V
     }
 }
 
-/// Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across nested loop headers.
-pub fn xa_air_opt_loop_prop_facts(fn_: Val) -> Val {
-    let fx = xa_air_opt_loop_fcx(fn_);
-    if fx.is_none() {
+/// Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across the nested loop headers of
+/// `fn`, given its already built (non-nil) function context `fx`.
+pub fn xa_air_opt_loop_prop_facts_fx(fn_: Val, fx: Val) -> Val {
+    let r = xa_air_opt_loop_prop_hdrs(fx[4], fx, HashMap::new(), HashMap::new(), None);
+    if (!al_truthy(&(tail(r)))) {
         fn_
     } else {
-        let r = xa_air_opt_loop_prop_hdrs(fx[4], fx, HashMap::new(), HashMap::new(), None);
-        if (!al_truthy(&(tail(r)))) {
-            fn_
-        } else {
-            xa_air_opt_opt_rebuild_or_noop(fn_, fx, head(r))
-        }
+        xa_air_opt_opt_rebuild_or_noop(fn_, fx, head(r))
     }
 }
 
@@ -3777,29 +3773,49 @@ pub fn xa_air_opt_loop_took(kind: Val, r: Val, hdrs: Val, fn_: Val, fx: Val, don
 
 /// Runs `kind` until no loop is left, the budget is spent or the function has grown past 600 blocks: (fn done count).
 pub fn xa_air_opt_loop_phase(kind: Val, fn_: Val, done: Val, cnt: i64, left: i64) -> Val {
+    let r = xa_air_opt_loop_phase_c(kind, fn_, done, cnt, left, None);
+    vec![nth(0, r), nth(1, r), nth(2, r)]
+}
+
+/// Function context of `fn` (xa-air-opt-loop-fcx), reusing `cache` `(fn0 . fx0)` when `fn` is still the very function
+/// `fx0` was built for: a phase that rewrites nothing hands its context on, so a loop-carrying function whose loops no
+/// phase transforms builds its CFG, RPO and dominator tables once instead of once per phase.
+pub fn xa_air_opt_loop_fcx_c(fn_: Val, cache: Val) -> Val {
+    if (pairp(cache) && al_eq(head(cache), fn_)) {
+        tail(cache)
+    } else {
+        xa_air_opt_loop_fcx(fn_)
+    }
+}
+
+/// xa-air-opt-loop-phase threading the context cache `cache` (or nil): (fn done count cache), the returned cache
+/// holding the context of the returned function when one was built for it.
+pub fn xa_air_opt_loop_phase_c(kind: Val, fn_: Val, done: Val, cnt: i64, left: i64, cache: Val) -> Val {
     let fx = if ((left <= 0) || (xa_air_fn_blocks(fn_).len() > 600)) {
         None
     } else {
-        xa_air_opt_loop_fcx(fn_)
+        xa_air_opt_loop_fcx_c(fn_, cache)
     };
     if fx.is_none() {
-        vec![fn_, done, cnt]
+        vec![fn_, done, cnt, (if (pairp(cache) && al_eq(head(cache), fn_)) { cache } else { None })]
     } else {
         let r = xa_air_opt_loop_try(kind, xa_air_opt_licm_headers(fx[4], fx[6], None), fn_, fx, done);
         if r.is_none() {
-            vec![fn_, done, cnt]
+            vec![fn_, done, cnt, cons(fn_, fx)]
         } else {
-            xa_air_opt_loop_phase(kind, nth(0, r), nth(1, r), (if al_truthy(&(nth(2, r))) { al_wrap((cnt + 1)) } else { cnt }), al_wrap((left - 1)))
+            xa_air_opt_loop_phase_c(kind, nth(0, r), nth(1, r), (if al_truthy(&(nth(2, r))) { al_wrap((cnt + 1)) } else { cnt }), al_wrap((left - 1)), None)
         }
     }
 }
 
 /// Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped for functions marked `no-loop-vec`; every
 /// target, wasm32 SIMD128 included, lowers the vector ops), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
-/// serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count).
+/// serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count). Phases share
+/// one function context while none of them rewrites the function (xa-air-opt-loop-fcx-c).
 pub fn xa_air_opt_loop_phases(fn_: Val) -> Val {
-    let f0 = xa_air_opt_loop_prop_facts(fn_);
-    let p1 = xa_air_opt_loop_phase(sym("bce"), f0, HashMap::new(), 0, 6);
+    let fx0 = xa_air_opt_loop_fcx(fn_);
+    let f0 = (if fx0.is_none() { fn_ } else { xa_air_opt_loop_prop_facts_fx(fn_, fx0) });
+    let p1 = xa_air_opt_loop_phase_c(sym("bce"), f0, HashMap::new(), 0, 6, (if al_eq(f0, fn_) { cons(fn_, fx0) } else { None }));
     let f1 = (if (nth(2, p1) > 0) { xa_air_opt_l_fn_core(nth(0, p1)) } else { nth(0, p1) });
     let no_vec = xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec");
     let pv = if al_truthy(&(no_vec)) {
@@ -3810,13 +3826,13 @@ pub fn xa_air_opt_loop_phases(fn_: Val) -> Val {
     let vd = (nth(2, pv) > nth(2, p1));
     let f2 = (if al_truthy(&(vd)) { xa_air_opt_l_fn_core(nth(0, pv)) } else { nth(0, pv) });
     let pm = if al_truthy(&(vd)) {
-        vec![f2, nth(1, pv), nth(2, pv)]
+        vec![f2, nth(1, pv), nth(2, pv), None]
     } else {
-        xa_air_opt_loop_phase(sym("mbce"), f2, nth(1, pv), nth(2, pv), 6)
+        xa_air_opt_loop_phase_c(sym("mbce"), f2, nth(1, pv), nth(2, pv), 6, nth(3, p1))
     };
     let f3 = (if (nth(2, pm) > nth(2, pv)) { xa_air_opt_l_fn_core(nth(0, pm)) } else { nth(0, pm) });
-    let p2 = xa_air_opt_loop_phase(sym("lsr"), f3, nth(1, pm), nth(2, pm), 6);
-    let p3 = xa_air_opt_loop_phase(sym("unroll"), nth(0, p2), nth(1, p2), nth(2, p2), 6);
+    let p2 = xa_air_opt_loop_phase_c(sym("lsr"), f3, nth(1, pm), nth(2, pm), 6, nth(3, pm));
+    let p3 = xa_air_opt_loop_phase_c(sym("unroll"), nth(0, p2), nth(1, p2), nth(2, p2), 6, nth(3, p2));
     vec![nth(0, p3), nth(2, p3)]
 }
 

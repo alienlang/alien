@@ -2851,8 +2851,7 @@ fn xa_air_opt_h_inline_tc_rets_match_p(blocks: Val, b: Val, nb: Val, fn_rets: Va
 }
 
 /// Accumulates inline-eligible module callees whose tailcalls match their own return signature.
-// local
-fn xa_air_opt_h_inline_build_cands_loop(fns: Val, data_kinds: Val, rets_map: Val, acc: Val) -> Val {
+pub fn xa_air_opt_h_inline_build_cands_loop(fns: Val, data_kinds: Val, rets_map: Val, acc: Val) -> Val {
     if fns.is_none() {
         acc
     } else {
@@ -3732,7 +3731,8 @@ pub fn xa_air_opt_h_inline_append_extra(b: Val, end_b: Val, extra_blks_m: Val, a
 pub fn xa_air_opt_h_inline_fn(fn_: Val, cand_map: Val, fn_fix_m: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
-    if (nb <= 0) {
+    if ((nb <= 0) ||
+        (!(al_truthy(&(xa_air_opt_h_inline_has_site_p(blocks, 0, nb, cand_map, xa_air_fn_name(fn_))))))) {
         fn_
     } else {
         let valtbl = {
@@ -3984,7 +3984,8 @@ pub fn xa_air_opt_h_tc_devirt_fns_loop(fns: Val, orig: Val, cand_map: Val, acc: 
 /// become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
 /// actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
 pub fn xa_air_opt_h_inline_local_fns(funcs: Val, data_kinds: Val) -> Val {
-    let cand_map = xa_air_opt_h_inline_build_cands(funcs, data_kinds, HashMap::new());
+    let rets_map = xa_air_opt_h_inline_build_rets_map(funcs, HashMap::new());
+    let cand_map = xa_air_opt_h_inline_build_cands_loop(funcs, data_kinds, rets_map, HashMap::new());
     if (cand_map.len() == 0) {
         funcs
     } else {
@@ -3992,14 +3993,14 @@ pub fn xa_air_opt_h_inline_local_fns(funcs: Val, data_kinds: Val) -> Val {
         let cand_map2 = if al_eq(devirt_fns, funcs) {
             cand_map
         } else {
-            xa_air_opt_h_inline_build_cands(devirt_fns, data_kinds, HashMap::new())
+            xa_air_opt_h_inline_update_cands(funcs, devirt_fns, data_kinds, rets_map, cand_map)
         };
         let fix_m1 = xa_air_opt_h_fn_slot_fix_build(devirt_fns);
         let pass1 = xa_air_opt_h_inline_fns_loop(devirt_fns, devirt_fns, cand_map2, fix_m1, None, None);
         if al_eq(pass1, devirt_fns) {
             pass1
         } else {
-            let cand_p1 = xa_air_opt_h_inline_build_cands(pass1, data_kinds, HashMap::new());
+            let cand_p1 = xa_air_opt_h_inline_update_cands(devirt_fns, pass1, data_kinds, rets_map, cand_map2);
             let devirt2 = if (cand_p1.len() == 0) {
                 pass1
             } else {
@@ -4008,7 +4009,7 @@ pub fn xa_air_opt_h_inline_local_fns(funcs: Val, data_kinds: Val) -> Val {
             let cand_map3 = if al_eq(devirt2, pass1) {
                 cand_p1
             } else {
-                xa_air_opt_h_inline_build_cands(devirt2, data_kinds, HashMap::new())
+                xa_air_opt_h_inline_update_cands(pass1, devirt2, data_kinds, rets_map, cand_p1)
             };
             let fix_m2 = xa_air_opt_h_fn_slot_fix_build(devirt2);
             if (cand_map3.len() == 0) {
