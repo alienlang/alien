@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 70 fns, 6 structs | 17 effectful]
-// effects: spawn=1
+// [Alien pure view (go) | 74 fns, 6 structs | 21 effectful]
+// effects: spawn=3
 package acr_raft_store
 
 // Alien semantics helpers used below
@@ -147,6 +147,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -176,6 +177,29 @@ func alDel(m any, k any) map[any]any {
 	return out
 }
 func alRecv() any { return nil }
+func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // module acr_raft_store
 
@@ -1690,10 +1714,216 @@ func storeActorLoop(dataDir string, h StoreHandles) AlSym {
 	panic("non-exhaustive")
 }
 
+// Forward msg to the dedicated storage worker actor for nid, spawning it lazily on first use.
+// local
+// !caps: (!fs !actors !try)
+func dispatchToNode(dataDir string, workers map[int64]AlPid[RaftStoreMsg], nid int64, msg RaftStoreMsg) map[int64]AlPid[RaftStoreMsg] {
+	if alHas(workers, nid) {
+		send(workers[nid], msg)
+		return workers
+	} else {
+		w := spawn(storeActorLoop, []any{dataDir, makeStorehandles(map[any]any{}, map[any]any{})})
+		send(w, msg)
+		return alNarrow[map[int64]AlPid[RaftStoreMsg]](alPut(workers, nid, w))
+	}
+}
+
+// Monitor and send StoreShutdown to every worker in keys in parallel, returning the set of monitored PIDs.
+// local
+// !caps: !actors
+func sendShutdownAll(workers map[int64]AlPid[RaftStoreMsg], keys []int64, pend map[AlPid[RaftStoreMsg]]bool) map[AlPid[RaftStoreMsg]]bool {
+	if (keys == nil) {
+		return pend
+	} else {
+		w := workers[alHead(keys)]
+		monitor(w)
+		send(w, StoreShutdown{ReplyTo: self()})
+		return sendShutdownAll(workers, alTail(keys), alPut(pend, w, true))
+	}
+}
+
+// Wait until every monitored worker in pend exits (so every WAL fd is closed) and verify all total
+// workers reported StoreAck ok before exiting. Each worker sends StoreAck before returning so FIFO
+// per-sender ordering guarantees StoreAck arrives before its 3-tuple (list 'down p reason) notice.
+// local
+// !caps: !actors
+func awaitShutdownAll(pend map[AlPid[RaftStoreMsg]]bool, total int64, acks int64, ok bool) bool {
+	if (alLen(pend) == 0) {
+		return (alTruthy(ok) && (acks == total))
+	} else {
+		__xar_msg := alRecvTimeout(5000) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(StoreAck); ok {
+				b := __xar_v.Ok
+				_ = b
+				return awaitShutdownAll(pend, total, alWrap((acks + 1)), alAnd(ok, func() any { return b }))
+			}
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("down")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alHas(pend, p) {
+					return awaitShutdownAll(alDel(pend, p), total, acks, ok)
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Dispatcher actor routing each replica's disk operations to its own per-node storage worker so
+// independent replicas execute WAL/meta/snapshot fsyncs concurrently without cross-node serialization.
+// local
+// !caps: (!fs !actors !try)
+func storeDispatchLoop(dataDir string, workers map[int64]AlPid[RaftStoreMsg]) AlSym {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(StoreInitNode); ok {
+		nid := __xar_v.NodeId
+		_ = nid
+		dflt := __xar_v.DefaultVoters
+		_ = dflt
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		return storeDispatchLoop(
+			dataDir,
+			dispatchToNode(
+				dataDir,
+				workers,
+				nid,
+				StoreInitNode{NodeId: nid, DefaultVoters: dflt, ReplyTo: replyTo},
+			),
+		)
+	}
+	if __xar_v, ok := __xar_msg.(StoreSaveMeta); ok {
+		nid := __xar_v.NodeId
+		_ = nid
+		term := __xar_v.Term
+		_ = term
+		vf := __xar_v.VotedFor
+		_ = vf
+		voters := __xar_v.Voters
+		_ = voters
+		baseVoters := __xar_v.BaseVoters
+		_ = baseVoters
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		return storeDispatchLoop(
+			dataDir,
+			dispatchToNode(
+				dataDir,
+				workers,
+				nid,
+				StoreSaveMeta{NodeId: nid, Term: term, VotedFor: vf, Voters: voters, BaseVoters: baseVoters, ReplyTo: replyTo},
+			),
+		)
+	}
+	if __xar_v, ok := __xar_msg.(StoreAppend); ok {
+		nid := __xar_v.NodeId
+		_ = nid
+		entries := __xar_v.Entries
+		_ = entries
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		return storeDispatchLoop(
+			dataDir,
+			dispatchToNode(
+				dataDir,
+				workers,
+				nid,
+				StoreAppend{NodeId: nid, Entries: entries, ReplyTo: replyTo},
+			),
+		)
+	}
+	if __xar_v, ok := __xar_msg.(StoreTruncate); ok {
+		nid := __xar_v.NodeId
+		_ = nid
+		keepIdx := __xar_v.KeepIndex
+		_ = keepIdx
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		return storeDispatchLoop(
+			dataDir,
+			dispatchToNode(
+				dataDir,
+				workers,
+				nid,
+				StoreTruncate{NodeId: nid, KeepIndex: keepIdx, ReplyTo: replyTo},
+			),
+		)
+	}
+	if __xar_v, ok := __xar_msg.(StoreSaveSnap); ok {
+		nid := __xar_v.NodeId
+		_ = nid
+		term := __xar_v.Term
+		_ = term
+		vf := __xar_v.VotedFor
+		_ = vf
+		voters := __xar_v.Voters
+		_ = voters
+		sidx := __xar_v.SnapIndex
+		_ = sidx
+		sterm := __xar_v.SnapTerm
+		_ = sterm
+		svoters := __xar_v.SnapVoters
+		_ = svoters
+		skv := __xar_v.SnapKv
+		_ = skv
+		rem := __xar_v.RemEntries
+		_ = rem
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		return storeDispatchLoop(
+			dataDir,
+			dispatchToNode(
+				dataDir,
+				workers,
+				nid,
+				StoreSaveSnap{NodeId: nid, Term: term, VotedFor: vf, Voters: voters, SnapIndex: sidx, SnapTerm: sterm, SnapVoters: svoters, SnapKv: skv, RemEntries: rem, ReplyTo: replyTo},
+			),
+		)
+	}
+	if __xar_v, ok := __xar_msg.(StoreCloseNode); ok {
+		nid := __xar_v.NodeId
+		_ = nid
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		if alHas(workers, nid) {
+			send(workers[nid], StoreCloseNode{NodeId: nid, ReplyTo: replyTo})
+			return storeDispatchLoop(dataDir, workers)
+		} else {
+			send(replyTo, StoreAck{Ok: true, Err: ""})
+			return storeDispatchLoop(dataDir, workers)
+		}
+	}
+	if __xar_v, ok := __xar_msg.(StoreShutdown); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		spawn(
+			func() any {
+				pend := sendShutdownAll(workers, mapKeys(workers), map[any]any{})
+				ok := awaitShutdownAll(pend, alLen(pend), 0, true)
+				send(
+					replyTo,
+					StoreAck{Ok: ok, Err: func() any { if alTruthy(ok) { return "" }; return "store worker shutdown failed" }()},
+				)
+				return alSym("stopped")
+			},
+			nil,
+		)
+		return alSym("stopped")
+	}
+	panic("non-exhaustive")
+}
+
 // Spawn the per-cluster durable storage actor rooted at data-dir.
 // !caps: (!fs !actors !try)
 func raftStoreActorStart(dataDir string) AlPid[RaftStoreMsg] {
 	ensureDir(dataDir)
-	return spawn(storeActorLoop, []any{dataDir, makeStorehandles(map[any]any{}, map[any]any{})})
+	return spawn(storeDispatchLoop, []any{dataDir, map[any]any{}})
 }
 

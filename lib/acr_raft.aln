@@ -683,11 +683,22 @@
       (send back (RouterStoreDone tok ok))
       'done))
 
+  ;; Discard stale NodeTick messages queued while a replica was blocked on synchronous disk I/O
+  ;; so a slow fsync cannot trigger an immediate burst of election ticks right after returning.
+  (def- drain-stale-ticks ((rem i64)) -> bool !actors
+    (if (fx<= rem 0)
+      t
+      (recv-match
+        ((NodeTick) (drain-stale-ticks (fx- rem 1)))
+        ((:after 0) t))))
+
   ;; Selectively await the NodeStoreDone reply matching tok without disturbing other mailbox messages.
   (def- await-node-store ((tok i64)) -> rs/RaftStoreReply !actors
-    (recv-match
-      ((NodeStoreDone t0 rep) :when (fx= t0 tok) rep)
-      ((:after 10000) (rs/StoreAck nil "store reply timeout"))))
+    (let ((rep (recv-match
+                 ((NodeStoreDone t0 rep) :when (fx= t0 tok) rep)
+                 ((:after 10000) (rs/StoreAck nil "store reply timeout")))))
+      (drain-stale-ticks 256)
+      rep))
 
   ;; Extract boolean acknowledgement from a RaftStoreReply (nil on failure or timeout).
   (def- store-ack-ok ((rep rs/RaftStoreReply)) -> bool

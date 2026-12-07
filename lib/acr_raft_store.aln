@@ -870,7 +870,76 @@
        (send reply-to (StoreAck t ""))
        'stopped)))
 
+  ;; Forward msg to the dedicated storage worker actor for nid, spawning it lazily on first use.
+  (def- dispatch-to-node ((data-dir str) (workers (map i64 (pid RaftStoreMsg)))
+                          (nid i64) (msg RaftStoreMsg)) -> (map i64 (pid RaftStoreMsg)) (!fs !actors !try)
+    (if (has workers nid)
+      (progn
+        (send (get workers nid) msg)
+        workers)
+      (let ((w (spawn store-actor-loop (list data-dir (make-storehandles (map) (map))))))
+        (send w msg)
+        (put workers nid w))))
+
+  ;; Monitor and send StoreShutdown to every worker in keys in parallel, returning the set of monitored PIDs.
+  (def- send-shutdown-all ((workers (map i64 (pid RaftStoreMsg))) (keys (list i64))
+                           (pend (map (pid RaftStoreMsg) bool))) -> (map (pid RaftStoreMsg) bool) !actors
+    (if (null keys)
+      pend
+      (let ((w (get workers (car keys))))
+        (monitor w)
+        (send w (StoreShutdown (self)))
+        (send-shutdown-all workers (cdr keys) (put pend w t)))))
+
+  ;; Wait until every monitored worker in pend exits (so every WAL fd is closed) and verify all total
+  ;; workers reported StoreAck ok before exiting. Each worker sends StoreAck before returning so FIFO
+  ;; per-sender ordering guarantees StoreAck arrives before its 3-tuple (list 'down p reason) notice.
+  (def- await-shutdown-all ((pend (map (pid RaftStoreMsg) bool)) (total i64) (acks i64) (ok bool)) -> bool !actors
+    (if (fx= (len pend) 0)
+      (and ok (fx= acks total))
+      (recv-match
+        ((StoreAck b _) (await-shutdown-all pend total (fx+ acks 1) (and ok b)))
+        ((list 'down p _) :when (has pend p) (await-shutdown-all (del pend p) total acks ok))
+        ((:after 5000) nil))))
+
+  ;; Dispatcher actor routing each replica's disk operations to its own per-node storage worker so
+  ;; independent replicas execute WAL/meta/snapshot fsyncs concurrently without cross-node serialization.
+  (def- store-dispatch-loop ((data-dir str) (workers (map i64 (pid RaftStoreMsg)))) -> sym (!fs !actors !try)
+    (recv-match
+      ((StoreInitNode nid dflt reply-to)
+       (store-dispatch-loop data-dir
+         (dispatch-to-node data-dir workers nid (StoreInitNode nid dflt reply-to))))
+      ((StoreSaveMeta nid term vf voters base-voters reply-to)
+       (store-dispatch-loop data-dir
+         (dispatch-to-node data-dir workers nid (StoreSaveMeta nid term vf voters base-voters reply-to))))
+      ((StoreAppend nid entries reply-to)
+       (store-dispatch-loop data-dir
+         (dispatch-to-node data-dir workers nid (StoreAppend nid entries reply-to))))
+      ((StoreTruncate nid keep-idx reply-to)
+       (store-dispatch-loop data-dir
+         (dispatch-to-node data-dir workers nid (StoreTruncate nid keep-idx reply-to))))
+      ((StoreSaveSnap nid term vf voters sidx sterm svoters skv rem reply-to)
+       (store-dispatch-loop data-dir
+         (dispatch-to-node data-dir workers nid
+           (StoreSaveSnap nid term vf voters sidx sterm svoters skv rem reply-to))))
+      ((StoreCloseNode nid reply-to)
+       (if (has workers nid)
+         (progn
+           (send (get workers nid) (StoreCloseNode nid reply-to))
+           (store-dispatch-loop data-dir workers))
+         (progn
+           (send reply-to (StoreAck t ""))
+           (store-dispatch-loop data-dir workers))))
+      ((StoreShutdown reply-to)
+       (spawn (lambda ()
+                (let* ((pend (send-shutdown-all workers (map-keys workers) (make-map)))
+                       (ok (await-shutdown-all pend (len pend) 0 t)))
+                  (send reply-to (StoreAck ok (if ok "" "store worker shutdown failed")))
+                  'stopped))
+         nil)
+       'stopped)))
+
   ;; Spawn the per-cluster durable storage actor rooted at data-dir.
   (def raft-store-actor-start ((data-dir str)) -> (pid RaftStoreMsg) (!fs !actors !try)
     (ensure-dir data-dir)
-    (spawn store-actor-loop (list data-dir (make-storehandles (map) (map))))))
+    (spawn store-dispatch-loop (list data-dir (make-map)))))

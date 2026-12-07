@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 70 fns, 6 structs | 17 effectful]
-// effects: spawn=1
+// [Alien pure view (rust) | 74 fns, 6 structs | 21 effectful]
+// effects: spawn=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1401,11 +1401,132 @@ pub mod acr_raft_store {
         }
     }
 
+    /// Forward msg to the dedicated storage worker actor for nid, spawning it lazily on first use.
+    // local
+    // !caps: (!fs !actors !try)
+    fn dispatch_to_node(data_dir: String, workers: HashMap<i64, Pid<RaftStoreMsg>>, nid: i64, msg: RaftStoreMsg) -> HashMap<i64, Pid<RaftStoreMsg>> {
+        if workers.contains_key(nid) {
+            send(workers.get(nid), msg);
+            workers
+        } else {
+            let w = spawn(store_actor_loop, vec![data_dir, make_storehandles(HashMap::new(), HashMap::new())]);
+            send(w, msg);
+            map_put(workers, nid, w)
+        }
+    }
+
+    /// Monitor and send StoreShutdown to every worker in keys in parallel, returning the set of monitored PIDs.
+    // local
+    // !caps: !actors
+    fn send_shutdown_all(workers: HashMap<i64, Pid<RaftStoreMsg>>, keys: Vec<i64>, pend: HashMap<Pid<RaftStoreMsg>, bool>) -> HashMap<Pid<RaftStoreMsg>, bool> {
+        if keys.is_none() {
+            pend
+        } else {
+            let w = workers.get(head(keys));
+            monitor(w);
+            send(w, acr_raft_store::RaftStoreMsg::StoreShutdown(self_()));
+            send_shutdown_all(workers, tail(keys), map_put(pend, w, true))
+        }
+    }
+
+    /// Wait until every monitored worker in pend exits (so every WAL fd is closed) and verify all total
+    /// workers reported StoreAck ok before exiting. Each worker sends StoreAck before returning so FIFO
+    /// per-sender ordering guarantees StoreAck arrives before its 3-tuple (list 'down p reason) notice.
+    // local
+    // !caps: !actors
+    fn await_shutdown_all(pend: HashMap<Pid<RaftStoreMsg>, bool>, total: i64, acks: i64, ok: bool) -> bool {
+        if (pend.len() == 0) {
+            (if al_truthy(&(ok)) { (acks == total) } else { None })
+        } else {
+            let __xar_msg = recv_timeout(5000); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    if matches!(__xar_m, acr_raft_store::RaftStoreReply::StoreAck(..)) {
+                        let b = __xar_m.ok;
+                        await_shutdown_all(pend, total, al_wrap((acks + 1)), (if al_truthy(&(ok)) { b } else { None }))
+                    } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                        (|p| pend.contains_key(p))(head(tail(__xar_m)))) {
+                        let p = head(tail(__xar_m));
+                        await_shutdown_all(map_del(pend, p), total, acks, ok)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Dispatcher actor routing each replica's disk operations to its own per-node storage worker so
+    /// independent replicas execute WAL/meta/snapshot fsyncs concurrently without cross-node serialization.
+    // local
+    // !caps: (!fs !actors !try)
+    fn store_dispatch_loop(data_dir: String, workers: HashMap<i64, Pid<RaftStoreMsg>>) -> Symbol {
+        let __xar_msg = recv(); // recv-match
+        match __xar_msg {
+            acr_raft_store::RaftStoreMsg::StoreInitNode(nid, dflt, reply_to) => {
+                store_dispatch_loop(data_dir, dispatch_to_node(data_dir, workers, nid, acr_raft_store::RaftStoreMsg::StoreInitNode(nid, dflt, reply_to)))
+            }
+            acr_raft_store::RaftStoreMsg::StoreSaveMeta(nid, term, vf, voters, base_voters, reply_to) => {
+                store_dispatch_loop(data_dir, dispatch_to_node(data_dir, workers, nid, acr_raft_store::RaftStoreMsg::StoreSaveMeta(nid, term, vf, voters, base_voters, reply_to)))
+            }
+            acr_raft_store::RaftStoreMsg::StoreAppend(nid, entries, reply_to) => {
+                store_dispatch_loop(data_dir, dispatch_to_node(data_dir, workers, nid, acr_raft_store::RaftStoreMsg::StoreAppend(nid, entries, reply_to)))
+            }
+            acr_raft_store::RaftStoreMsg::StoreTruncate(nid, keep_idx, reply_to) => {
+                store_dispatch_loop(data_dir, dispatch_to_node(data_dir, workers, nid, acr_raft_store::RaftStoreMsg::StoreTruncate(nid, keep_idx, reply_to)))
+            }
+            acr_raft_store::RaftStoreMsg::StoreSaveSnap(nid, term, vf, voters, sidx, sterm, svoters, skv, rem, reply_to) => {
+                store_dispatch_loop(data_dir, dispatch_to_node(data_dir, workers, nid, acr_raft_store::RaftStoreMsg::StoreSaveSnap(
+                    nid,
+                    term,
+                    vf,
+                    voters,
+                    sidx,
+                    sterm,
+                    svoters,
+                    skv,
+                    rem,
+                    reply_to
+                )))
+            }
+            acr_raft_store::RaftStoreMsg::StoreCloseNode(nid, reply_to) => {
+                if workers.contains_key(nid) {
+                    send(workers.get(nid), acr_raft_store::RaftStoreMsg::StoreCloseNode(nid, reply_to));
+                    store_dispatch_loop(data_dir, workers)
+                } else {
+                    send(reply_to, acr_raft_store::RaftStoreReply::StoreAck(true, ""));
+                    store_dispatch_loop(data_dir, workers)
+                }
+            }
+            acr_raft_store::RaftStoreMsg::StoreShutdown(reply_to) => {
+                spawn(
+                    (|| {
+                        let pend = send_shutdown_all(workers, map_keys(workers), Map::new());
+                        let ok = await_shutdown_all(pend, pend.len(), 0, true);
+                        send(
+                            reply_to,
+                            acr_raft_store::RaftStoreReply::StoreAck(
+                                ok,
+                                (if al_truthy(&(ok)) { "" } else { "store worker shutdown failed" })
+                            )
+                        );
+                        sym("stopped")
+                    }),
+                    None
+                );
+                sym("stopped")
+            }
+        }
+    }
+
     /// Spawn the per-cluster durable storage actor rooted at data-dir.
     // !caps: (!fs !actors !try)
     pub fn raft_store_actor_start(data_dir: String) -> Pid<RaftStoreMsg> {
         ensure_dir(data_dir);
-        spawn(store_actor_loop, vec![data_dir, make_storehandles(HashMap::new(), HashMap::new())])
+        spawn(store_dispatch_loop, vec![data_dir, Map::new()])
     }
 
 }
