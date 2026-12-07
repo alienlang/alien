@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 161 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 167 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -431,6 +431,99 @@ pub fn xar_fmt_delim(open: String, close: String, items: XarStrList, unit: Strin
         concat(open, "\n", xar_fmt_delim_items_loop(items, unit, trail, None), close)
     } else {
         concat(open, string_join(items, ", "), close)
+    }
+}
+
+/// Scan bytes of a rendered token to reject whitespace, commas, semicolons, and bracket delimiters.
+// local
+fn xar_simple_scalar_atom_loop(s: String, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        true
+    } else {
+        let cc = al_at(s, i);
+        if ((cc == 10) ||
+            (cc == 13) ||
+            (cc == 9) ||
+            (cc == 32) ||
+            (cc == 40) ||
+            (cc == 41) ||
+            (cc == 44) ||
+            (cc == 59) ||
+            (cc == 91) ||
+            (cc == 93) ||
+            (cc == 123) ||
+            (cc == 125)) {
+            None
+        } else {
+            xar_simple_scalar_atom_loop(s, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// True when S is a short (1..24 byte), single-line scalar token free of delimiters and whitespace.
+pub fn xar_simple_scalar_atom_p(s: String) -> bool {
+    let n = s.len();
+    if (n > 0) {
+        (if (n <= 24) { xar_simple_scalar_atom_loop(s, 0, n) } else { None })
+    } else {
+        None
+    }
+}
+
+/// True when every rendered item in ITEMS satisfies `xar-simple-scalar-atom-p`.
+// local
+fn xar_all_simple_scalar_atoms_p(items: XarStrList) -> bool {
+    if items.is_none() {
+        true
+    } else if al_truthy(&(xar_simple_scalar_atom_p(head(items)))) {
+        xar_all_simple_scalar_atoms_p(tail(items))
+    } else {
+        None
+    }
+}
+
+/// Pack short scalar items onto indented lines up to PLIM columns per line, preserving commas and trailing-comma policy.
+// local
+fn xar_fmt_delim_packed_loop(items: XarStrList, unit: String, trail: bool, plim: i64, ulen: i64, cur: XarStrList, cur_len: i64, lines: XarStrList) -> String {
+    if items.is_none() {
+        if cur.is_none() {
+            bytes_concat(reverse(lines))
+        } else {
+            let last_line = concat(unit, string_join(reverse(cur), ", "), (if al_truthy(&(trail)) { ",\n" } else { "\n" }));
+            bytes_concat(reverse(cons(last_line, lines)))
+        }
+    } else {
+        let it = head(items);
+        let rem = tail(items);
+        let ilen = it.len();
+        let comma_len = (if ((!rem.is_none()) || al_truthy(&(trail))) { 1 } else { 0 });
+        if cur.is_none() {
+            xar_fmt_delim_packed_loop(rem, unit, trail, plim, ulen, cons(it, None), al_wrap((ulen + ilen)), lines)
+        } else {
+            let cand_len = al_wrap((cur_len + al_wrap((2 + ilen))));
+            if (al_wrap((cand_len + comma_len)) <= plim) {
+                xar_fmt_delim_packed_loop(rem, unit, trail, plim, ulen, cons(it, cur), cand_len, lines)
+            } else {
+                let line = concat(unit, string_join(reverse(cur), ", "), ",\n");
+                xar_fmt_delim_packed_loop(rem, unit, trail, plim, ulen, cons(it, None), al_wrap((ulen + ilen)), cons(line, lines))
+            }
+        }
+    }
+}
+
+/// Format OPEN + ITEMS + CLOSE like `xar-fmt-delim`, packing 4+ short scalar items onto compact wrapped lines.
+pub fn xar_fmt_delim_packed(open: String, close: String, items: XarStrList, unit: String, trail: bool, limit: i64) -> String {
+    if items.is_none() {
+        concat(open, close)
+    } else if (tail(items).is_none() && (string_find(head(items), "\n", 0) < 0)) {
+        concat(open, head(items), close)
+    } else if (!(al_truthy(&(xar_list_needs_wrap_p(items, al_wrap((open.len() + close.len())), limit))))) {
+        concat(open, string_join(items, ", "), close)
+    } else if ((xar_proper_list_len(items) >= 4) && al_truthy(&(xar_all_simple_scalar_atoms_p(items)))) {
+        let plim = (if (limit > 80) { 80 } else { limit });
+        concat(open, "\n", xar_fmt_delim_packed_loop(items, unit, trail, plim, unit.len(), None, 0, None), close)
+    } else {
+        concat(open, "\n", xar_fmt_delim_items_loop(items, unit, trail, None), close)
     }
 }
 
@@ -1469,6 +1562,17 @@ fn xar_core_m_sym_slash(raw: Val, n: Val) -> Val {
         -1
     } else {
         xar_last_slash_loop(raw, 0, n, -1)
+    }
+}
+
+/// Split an optional `alias/` qualifier from head symbol HN, returning `(values prefix bare)` with `""` when unqualified.
+pub fn xar_bare_head(hn: String) -> Val {
+    let n = hn.len();
+    let sl = xar_core_m_sym_slash(hn, n);
+    if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
+        ((&hn[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&hn[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else {
+        ("", hn)
     }
 }
 

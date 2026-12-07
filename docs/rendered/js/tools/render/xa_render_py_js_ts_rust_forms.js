@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 90 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1015,6 +1015,246 @@ function xarStmtsAnyNeedBlockP(xs, wrapArena) {
   }
 }
 
+/** Return true when B is a valid 2-element `(var expr)` binding pair with a binder symbol. */
+// local
+/** @returns {boolean} */
+function xarMonadicPairBndP(b) {
+  return (
+    pairp(b) &&
+    (
+      pairp(tail(b)) &&
+      (
+        al_bool((tail(tail(b)) === null)) &&
+        (symbolp(head(b)) && (al_bool((!(head(b) === null))) && al_bool((!(al_eq(head(b), true))))))
+      )
+    )
+  );
+}
+
+/** Return true when BNDS is a proper list of valid `(var expr)` binding pairs. */
+// local
+/** @returns {boolean} */
+function xarMonadicPairBndsP(bnds) {
+  if ((bnds === null)) {
+    return true;
+  } else if ((pairp(bnds) && al_truthy(xarMonadicPairBndP(head(bnds))))) {
+    return xarMonadicPairBndsP(tail(bnds));
+  } else {
+    return null;
+  }
+}
+
+/** Parse `(let-result|let-some [(C1 C2)] ((v e) ...) body...)`, returning `(values ok bnds body)`. */
+// local
+function xarMonadicParseAdtLet(args) {
+  if ((!pairp(args))) {
+    return [null, null, null];
+  } else {
+    const a0 = head(args);
+    const rem = tail(args);
+    const hasCtors = (
+      pairp(a0) &&
+      (
+        pairp(tail(a0)) &&
+        (
+          al_bool((tail(tail(a0)) === null)) &&
+          (
+            symbolp(head(a0)) &&
+            (
+              al_bool((!(head(a0) === null))) &&
+              (
+                al_bool((!(al_eq(head(a0), true)))) &&
+                (
+                  symbolp(head(tail(a0))) &&
+                  (al_bool((!(head(tail(a0)) === null))) && al_bool((!(al_eq(head(tail(a0)), true)))))
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+    if (al_truthy(hasCtors)) {
+      if ((pairp(rem) && pairp(tail(rem)) && al_truthy(xarMonadicPairBndsP(head(rem))))) {
+        return [true, head(rem), tail(rem)];
+      } else {
+        return [null, null, null];
+      }
+    } else if ((pairp(rem) && al_truthy(xarMonadicPairBndsP(a0)))) {
+      return [true, a0, rem];
+    } else {
+      return [null, null, null];
+    }
+  }
+}
+
+/** Parse bare or module-qualified `os-let`, `os-try`, `let-result`, or `let-some` forms into `(values kind pfx bnds body)`. */
+// local
+function xarMonadicParse(expr) {
+  if ((!(pairp(expr) && symbolp(head(expr))))) {
+    return ["", "", null, null];
+  } else {
+    const [pfx, bare] = xarBareHead(al_str(head(expr)));
+    const args = tail(expr);
+    if (al_equal(bare, "os-let")) {
+      if ((pairp(args) && pairp(tail(args)) && al_truthy(xarMonadicPairBndsP(head(args))))) {
+        return ["os-let", pfx, head(args), tail(args)];
+      } else {
+        return ["", "", null, null];
+      }
+    } else if (al_equal(bare, "os-try")) {
+      if ((pairp(args) && pairp(tail(args)) && al_truthy(xarMonadicPairBndP(head(args))))) {
+        return ["os-try", pfx, [head(args)], tail(args)];
+      } else {
+        return ["", "", null, null];
+      }
+    } else if (al_truthy(xarStrEq2(bare, "let-result", "let-some"))) {
+      const [ok, bnds, body] = xarMonadicParseAdtLet(args);
+      if (al_truthy(ok)) {
+        return [bare, pfx, bnds, body];
+      } else {
+        return ["", "", null, null];
+      }
+    } else {
+      return ["", "", null, null];
+    }
+  }
+}
+
+/** Return true when EXPR is a structurally valid bare or qualified `os-let`/`os-try`/`let-result`/`let-some` form. */
+/** @returns {boolean} */
+function xarMonadicFormP(expr) {
+  const [kind, _pfx, _bnds, _body] = xarMonadicParse(expr);
+  return al_bool((al_len(kind) > 0n));
+}
+
+/** Format the optional module qualifier prefix (`os::` in Rust, `os.` in Py/JS/TS, or `""` if bare). */
+// local
+/** @param {string} pfx @param {string} lang @returns {string} */
+function xarMonadicQual(pfx, env, lang) {
+  if ((al_len(pfx) === 0n)) {
+    return "";
+  } else {
+    const al = ((env === null) ? null : xarEnvAliases(env));
+    const tsAl = (
+      (al_equal(lang, "ts") && (!(al === null)))
+        ? (al.get(("__ts_alias_" + stringDowncase(pfx))) ?? null)
+        : null
+    );
+    const q = ((!(tsAl === null)) ? tsAl : xarFmtModPath(pfx, lang, xarEnvKw(env)));
+    return (q + (al_equal(lang, "rust") ? "::" : "."));
+  }
+}
+
+/** Wrap one rendered monadic RHS expression for `os-let`, `os-try`, `let-result`, or `let-some`. */
+// local
+/** @param {string} kind @param {string} qual @param {string} rstr @param {string} lang @returns {string} */
+function xarMonadicWrapRhs(kind, qual, rstr, lang) {
+  if (al_equal(kind, "os-let")) {
+    return (qual + (al_truthy(xarIsCamel(lang)) ? "osStep(" : "os_step(") + rstr + ")");
+  } else if (al_equal(kind, "os-try")) {
+    return (qual + (al_truthy(xarIsCamel(lang)) ? "osTry(" : "os_try(") + rstr + ")");
+  } else if (al_equal(lang, "rust")) {
+    const needsP = al_or(
+      ((al_len(rstr) >= 3n) ? stringEqAt(rstr, 0n, "if ") : null),
+      () => (al_bool((al_len(rstr) > 0n)) && al_bool((al_at(rstr, 0n) === 45n)))
+    );
+    if (al_truthy(needsP)) {
+      return ("(" + rstr + ")?");
+    } else {
+      return (rstr + "?");
+    }
+  } else if (al_equal(kind, "let-result")) {
+    return ((al_truthy(xarIsCamel(lang)) ? "unwrapOk(" : "unwrap_ok(") + rstr + ")");
+  } else {
+    return ((al_truthy(xarIsCamel(lang)) ? "unwrapSome(" : "unwrap_some(") + rstr + ")");
+  }
+}
+
+/** Allocate a sequential monadic binder, keeping `_` unrenamed in Python/Rust while deduplicating in JS/TS. */
+// local
+/** @param {string} lang */
+function xarMonadicAllocVar(vsym, env, lang) {
+  const dedup = (
+    (symbolp(vsym) && al_equal(al_str(vsym), "_") && (!(al_truthy(xarStrEq2(lang, "js", "ts")))))
+      ? null
+      : true
+  );
+  return xarEnvAllocWild(vsym, env, lang, dedup);
+}
+
+/** Emit the one-line explanatory comment heading a flattened monadic binding block. */
+// local
+/** @param {string} kind @param {string} pad @param {string} lang @returns {string} */
+function xarMonadicComment(kind, pad, lang) {
+  const pfx = (al_equal(lang, "py") ? "# " : "// ");
+  if (al_equal(kind, "os-let")) {
+    return (pad + pfx + "os-let: sequential kernel requests (exits 1 on capability denial)\n");
+  } else if (al_equal(kind, "let-result")) {
+    return (pad + pfx + "let-result: short-circuits on Err\n");
+  } else if (al_equal(kind, "let-some")) {
+    return (pad + pfx + "let-some: short-circuits on None\n");
+  } else {
+    return "";
+  }
+}
+
+/** Sequentially bind monadic `(var rhs)` pairs in `env` at indentation level `lvl`. */
+// local
+/** @param {string} kind @param {string} qual @param {bigint} lvl @param {string} lang */
+function xarMonadicEmitLoop(bnds, kind, qual, lvl, env, stbl, lang, acc) {
+  if ((bnds === null)) {
+    return [env, bytesConcat(reverse(acc))];
+  } else {
+    const b = head(bnds);
+    const vsym = head(b);
+    const rhs = head(tail(b));
+    const rstr = xarRenderExpr(rhs, env, stbl, lang);
+    const wrapped = xarMonadicWrapRhs(kind, qual, rstr, lang);
+    const [nm, env2] = xarMonadicAllocVar(vsym, env, lang);
+    const pad = xarLangIndent(lang, lvl);
+    const line = xarEmitLetLine(nm, wrapped, null, null, pad, lang);
+    return xarMonadicEmitLoop(tail(bnds), kind, qual, lvl, env2, stbl, lang, cons(line, acc));
+  }
+}
+
+/** Flatten `os-let`, `os-try`, `let-result`, or `let-some` into sequential statements at level `lvl`. */
+// local
+/** @param {bigint} lvl @param {string} lang */
+function xarRenderMonadicStmt(expr, mode, lvl, env, stbl, lang, acc) {
+  const [kind, pfx, bnds, body] = xarMonadicParse(expr);
+  const qual = xarMonadicQual(pfx, env, lang);
+  const pad = xarLangIndent(lang, lvl);
+  const cmt = ((bnds === null) ? "" : xarMonadicComment(kind, pad, lang));
+  const [env2, bstr] = xarMonadicEmitLoop(bnds, kind, qual, lvl, env, stbl, lang, null);
+  const hdr = (cmt + bstr);
+  return xarRenderStmts(body, mode, lvl, env2, stbl, lang, ((al_len(hdr) === 0n) ? acc : cons(hdr, acc)));
+}
+
+/** Lower expression-position monadic bindings in Python into nested immediately invoked lambdas. */
+// local
+/** @param {string} kind @param {string} qual */
+function xarPyMonadicExprLoop(bnds, kind, qual, body, env, stbl) {
+  if ((bnds === null)) {
+    return xarRenderPrognExpr(body, env, stbl, "py");
+  } else {
+    const b = head(bnds);
+    const vsym = head(b);
+    const rhs = head(tail(b));
+    const rstr = xarRenderExpr(rhs, env, stbl, "py");
+    const wrapped = xarMonadicWrapRhs(kind, qual, rstr, "py");
+    const [nm, env2] = xarEnvAllocWild(vsym, env, "py", true);
+    const inner = xarPyMonadicExprLoop(tail(bnds), kind, qual, body, env2, stbl);
+    return xarPyFmtIifeLambda(nm, inner, wrapped);
+  }
+}
+
+/** Lower expression-position `os-let`/`os-try`/`let-result`/`let-some` in Python via nested lambdas. */
+function xarPyMonadicExpr(expr, env, stbl) {
+  const [kind, pfx, bnds, body] = xarMonadicParse(expr);
+  return xarPyMonadicExprLoop(bnds, kind, xarMonadicQual(pfx, env, "py"), body, env, stbl);
+}
+
 /**
  * Return true when a non-tail statement emits block-level local declarations that need `{ ... }`
  * scoping in brace-delimited targets (JS/TS/Rust/Go) to avoid duplicate bindings across siblings.
@@ -1030,7 +1270,8 @@ function xarStmtNeedsBlockP(expr, wrapArena) {
       al_equal(hn, "->>") ||
       al_equal(hn, "match") ||
       al_equal(hn, "case") ||
-      al_equal(hn, "recv-match"))) {
+      al_equal(hn, "recv-match") ||
+      al_truthy(xarMonadicFormP(expr)))) {
       return true;
     } else if (al_equal(hn, "progn")) {
       return xarStmtsAnyNeedBlockP(tail(expr), wrapArena);
@@ -1178,6 +1419,8 @@ function xarRenderStmts(stmts, mode, lvl, env, stbl, lang, acc) {
         const vals = xarRenderExprList(args, env, stbl, lang, null);
         const vstr = ((xarProperListLen(vals) === 1n) ? head(vals) : (al_truthy(xarStrEq2(lang, "js", "ts")) ? ("[" + stringJoin(vals, ", ") + "]") : ((xarProperListLen(vals) === 0n) ? "()" : ("(" + stringJoin(vals, ", ") + ")"))));
         return bytesConcat(reverse(cons(xarEmitRetStr(vstr, mode, lvl, lang), acc)));
+      } else if ((((xarEnvRmap(env).get(hn) ?? null) === null) && al_truthy(xarMonadicFormP(cur)))) {
+        return xarRenderMonadicStmt(cur, mode, lvl, env, stbl, lang, acc);
       } else {
         const estr = xarRenderExpr(cur, env, stbl, lang);
         return bytesConcat(reverse(cons(xarEmitRetStr(estr, mode, lvl, lang), acc)));

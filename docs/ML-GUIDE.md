@@ -1562,9 +1562,9 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-- **Graph compile (`AMD EPYC-Genoa Processor`, `8` threads, `0` leaked handles):** Compiles graph plans **651x–17,485x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.093 ms` vs `56.0`–`1,620 ms`).
-- **GEMM & fused blocks:** Runs `256x256` GEMM **2.53x faster** (`1041` vs `411 GF/s`) and fused RMSNorm+GELU **2.36x faster** (`0.014` vs `0.033 ms`).
-- **Training & KV decode:** Runs MiniGPT training step **2.89x faster** (`1.52` vs `4.39 ms`) and GPT-2 KV decode **2.68x faster** (`0.104` vs `0.278 ms/tok`).
+- **Graph compile (AMD EPYC-Genoa Processor, 8 threads, 0 leaked handles):** Compiles graph plans **651x–17,485x faster** than PyTorch `2.15.0+cpu` (**0.027–0.093 ms** vs 56.0–1,620 ms).
+- **GEMM & fused blocks:** Runs `256x256` GEMM **2.53x faster** (**1,041 GF/s** vs 411 GF/s) and fused RMSNorm+GELU **2.36x faster** (**0.014 ms** vs 0.033 ms).
+- **Training & KV decode:** Runs MiniGPT training step **2.89x faster** (**1.52 ms** vs 4.39 ms) and GPT-2 KV decode **2.68x faster** (**0.104 ms/tok** vs 0.278 ms/tok).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 <details>

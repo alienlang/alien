@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 61 fns, 0 structs | 23 effectful]
+// [Alien pure view (js) | 62 fns, 0 structs | 24 effectful]
 // effects: sys-exec=16
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1772,20 +1772,100 @@ function xarStNeonAdvExtra(td) {
   }
 }
 
+/** Verify flat statement-level and expression-position rendering for `os-let`, `os-try`, `let-result`, and `let-some`. */
+// local
+/** @caps (!io !fs !exec !try) */
+function xarStMonadicMacros(td) {
+  const sMotd = ("(import exp.os :as os)\n" + "(import macros :as mac)\n" + "(import result :as r)\n" + "(def read-motd ((ctx os/AppCtx)) -> os/OsProg\n" + "  (let ((root (os/os-bag-dir ctx \"root\"))\n" + "        (con (os/os-bag-console ctx \"console\")))\n" + "    (cond\n" + "      ((null root) (os/os-exit 1 \"missing root DirCap\"))\n" + "      ((null con) (os/os-exit 1 \"missing ConsoleCap\"))\n" + "      (t (os/os-let ((ro (os/os-attenuate-ro root))\n" + "                     (f (os/os-open-at ro \"etc/motd\" 1))\n" + "                     (txt (os/os-read f))\n" + "                     (_ (os/os-println con txt)))\n" + "           (os/os-try (w (os/os-write f \"tamper\"))\n" + "             (if (os/osres-ok w)\n" + "               (os/os-exit 2 \"unexpected write on RO handle\")\n" + "               (os/os-exit 0 (cat \"RO write denied: \" (os/osres-err w))))))))))\n" + "(def monadic-more ((a any) (b any) (x i64))\n" + "  (progn\n" + "    (mac/let-result (r/Ok r/Err) ((u a) (v b)) (r/Ok (+ u v)))\n" + "    (let-some ((u a) (_ b)) (r/Some (+ u 1)))\n" + "    (let ((e (let-result ((z a)) (+ z 1))))\n" + "      (list e (os/os-let x) (os/os-try x) (let-result x) (let-some x)))))\n");
+  const pm = xarParseLisp(sMotd);
+  if ((head(pm) === null)) {
+    return [null, "parse error in monadic macros fixture"];
+  } else {
+    return xarStMRenderSrc(
+      sMotd,
+      tail(pm),
+      rs("rust")(py("py"), js("js"), ts("ts")),
+      xarWithPyJsCheck(
+        td,
+        "monadic",
+        py,
+        js,
+        pyOk,
+        pyErr,
+        jsOk,
+        jsErr,
+        (() => {
+          const fTs = xarPathJoin(td, "monadic.ts");
+          writeFile(fTs, ts);
+          const [tsOk, tsErr] = xarValidateTs(fTs);
+          xarSafeUnlink(fTs);
+          const rsOk = xarStMChk(
+            rs,
+            _has(
+              "// os-let: sequential kernel requests (exits 1 on capability denial)",
+              "let ro = os::os_step(os::os_attenuate_ro(root));",
+              "let f = os::os_step(os::os_open_at(ro, \"etc/motd\", 1));",
+              "let txt = os::os_step(os::os_read(f));",
+              "let _ = os::os_step(os::os_println(con, txt));",
+              "let w = os::os_try(os::os_write(f, \"tamper\"));",
+              "// let-result: short-circuits on Err",
+              "let u = a?;",
+              "// let-some: short-circuits on None",
+              "let _ = b?;",
+              "vec![e, os::os_let(x), os::os_try(x), let_result(x), let_some(x)]"
+            ),
+            _no("os::os_let(ro(", "(|ro|")
+          );
+          const pyTxt = xarHasAll(
+            py,
+            "# os-let: sequential kernel requests (exits 1 on capability denial)",
+            "ro = os.os_step(os.os_attenuate_ro(root))",
+            "w = os.os_try(os.os_write(f, \"tamper\"))",
+            "u = unwrap_ok(a)",
+            "_ = unwrap_some(b)"
+          );
+          const jsTxt = xarHasAll(
+            js,
+            "const ro = os.osStep(os.osAttenuateRo(root));",
+            "const w = os.osTry(os.osWrite(f, \"tamper\"));",
+            "const u = unwrapOk(a);",
+            "const _ = unwrapSome(b);"
+          );
+          const allOk = (
+            al_truthy(pyOk)
+              ? (
+                al_truthy(jsOk)
+                  ? (al_truthy(tsOk) ? (al_truthy(rsOk) ? (al_truthy(pyTxt) ? jsTxt : null) : null) : null)
+                  : null
+              )
+              : null
+          );
+          return [allOk, (
+            al_truthy(allOk)
+              ? ""
+              : ("monadic[py=" + xarOkstr(pyOk, pyErr) + " js=" + xarOkstr(jsOk, jsErr) + " ts=" + xarOkstr(tsOk, tsErr) + xarStMFlags("rs"(rsOk), "pyt"(pyTxt), "jst"(jsTxt)) + "]")
+          )];
+        })()
+      )
+    );
+  }
+}
+
 /** Regression suite covering all adversarial review findings (H1-H6, M1-M4, L1-L2, plus rebase/extra fixes). */
 /** @caps (!io !fs !exec !try) */
 function xarStNeonAdv12(td) {
   const [ok1, err1] = xarStNeonAdvH1H6(td);
   const [ok2, err2] = xarStNeonAdvM1L2(td);
   const [ok3, err3] = xarStNeonAdvExtra(td);
-  const ok = (al_truthy(ok1) ? (al_truthy(ok2) ? ok3 : null) : null);
+  const [ok4, err4] = xarStMonadicMacros(td);
+  const ok = (al_truthy(ok1) ? (al_truthy(ok2) ? (al_truthy(ok3) ? ok4 : null) : null) : null);
   return xarStReport(
     "neon-adv-12",
     ok,
     (
       al_truthy(ok)
-        ? "H1-H6/M1-M4/L1-L2 + TS :only/inline-alias + Go ret-typed if/ADT + Py top-let annotations ok"
-        : (err1 + " " + err2 + " " + err3)
+        ? "H1-H6/M1-M4/L1-L2 + TS :only/inline-alias + Go ret-typed if/ADT + Py top-let + monadic macros ok"
+        : (err1 + " " + err2 + " " + err3 + " " + err4)
     )
   );
 }

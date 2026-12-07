@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 161 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 167 fns, 0 structs | 6 effectful]
 -module(alien_mod).
--export([xar_write_stdout/1, xar_write_stderr/1, xar_err/1, xar_rev_append/2, xar_append_fast/2, xar_map_list_loop/3, xar_map_list/2, xar_all_p/2, xar_filter_loop/3, xar_filter/2, xar_proper_list_len_loop/2, xar_proper_list_len/1, xar_proper_list_p/1, xar_ms_since/1, xar_format_ms/1, xar_regular_file_p/1, xar_safe_unlink/1, xar_path_join/2, xar_count_lines_loop/4, xar_count_lines/1, xar_str_contains_p/2, xar_spaces_loop/2, xar_indent/1, xar_indent2/1, xar_lang_indent/2, xar_lang_unit/1, xar_indent_cont_loop/6, xar_indent_cont/2, xar_list_needs_wrap_p/3, xar_fmt_delim_items_loop/4, xar_fmt_delim/6, xar_fmt_bin_chain_loop/5, xar_fmt_bin_chain/4, xar_has_depth0_nl_loop/6, xar_wrap_py_cond/1, xar_hex_nibble/1, xar_escape_ctrl/1, xar_escape_str_loop/5, xar_escape_str/1, xar_cont_p/5, xar_utf8_seq_len/3, xar_bad_byte_esc/2, xar_ascii_scan4/3, xar_find_non_ascii/3, xar_find_non_ascii_tail/3, xar_fix_bytes/2, xar_list_to_set_loop/2, xar_list_to_set/1, xar_vec_to_list_loop/3, xar_vec_to_list/1, xar_compact_str_loop/6, xar_sanitize_comment_loop/6, xar_sanitize_comment/2, xar_annotate_line/2, xar_t11_synth_def_p/1, xar_t11_src_view/1, xar_skip_shebang/2, xar_skip_ws/3, xar_find_bs_before/3, xar_bar_end/3, xar_atom_end/4, xar_vl_list/2, xar_vl_vec/3, xar_vl/1, xar_lc_first/1, xar_has_vec_loop/1, xar_parse_lisp/1, xar_kw_py/0, xar_kw_js/0, xar_kw_rust/0, xar_kw_map/1, xar_is_alnum_or_under/1, xar_cap_cc/1, xar_is_camel/1, xar_san_special/3, xar_san_loop/7, xar_fix_ident_head/2, xar_last_slash_loop/4, xar_split_dot_loop/5, xar_fmt_mod_segs/4, xar_fmt_mod_path/3, xar_kw_lang_from_map/1, xar_sanitize_ident/3, xar_qual_prefix_ok/3, xar_top_slash_sym_p/2, xar_sanitize_ident_base/3, xar_pascal_loop/5, xar_pascal_ident/2, xar_mod_flat_segs_loop/4, xar_mod_pascal_segs_loop/3, xar_mod_flat_pfx/3, xar_mod_pascal_pfx/2, xar_inline_mod_p/2, xar_inline_mod_root_p/2, xar_ts_resolve_alias_pfx/3, xar_mod_has_def_p/3, xar_mod_has_type_p/3, xar_top_type_p/2, xar_resolve_mod_sym/4, xar_lookup_pascal_in/5, xar_lookup_pascal/3, xar_env_empty/1, xar_env_empty_s/2, xar_env_rmap/1, xar_env_used/1, xar_env_kw/1, xar_env_curmod/1, xar_env_aliases/1, xar_env_unqual/1, xar_env_with_mod/4, xar_env_with_used/2, xar_merge_used_loop/2, xar_env_fresh_loop/4, xar_env_alloc/4, xar_env_loc_marks_loop/2, xar_env_loc_marks/1, xar_env_alloc_wild/4, xar_env_lookup_in_opt/5, xar_env_lookup_in/4, xar_env_lookup/3, xar_env_lookup_str/3, xar_mangle_fresh/4, xar_mangle_reserved/1, xar_internal_names/0, xar_mangle_marks/2, xar_user_defs_loop/2, xar_qual_mods_loop/2, xar_mangle_marks_pfx/3, xar_mangle_bases_and_map/5, xar_mangle_assign2/10, xar_mark_internal/2, xar_top_slash_mark_one/3, xar_top_slash_field_marks/4, xar_top_slash_marks_loop/3, xar_top_slash_marks/2, xar_synth_ctor_names/3, xar_name_set/2, xar_build_mangle/3, xar_merge_map/2, xar_merge_keys/3, xar_stbl_kw/2, xar_pascal_key_p/1, xar_pascal_ulow/2, xar_pascal_collect/4, xar_pascal_fresh/4, xar_pascal_assign/4, xar_pascal_apply/3, xar_fix_pascal_collisions/1, xar_strip_bang/1, xar_t18c_bor_head_p/1]).
+-export([xar_write_stdout/1, xar_write_stderr/1, xar_err/1, xar_rev_append/2, xar_append_fast/2, xar_map_list_loop/3, xar_map_list/2, xar_all_p/2, xar_filter_loop/3, xar_filter/2, xar_proper_list_len_loop/2, xar_proper_list_len/1, xar_proper_list_p/1, xar_ms_since/1, xar_format_ms/1, xar_regular_file_p/1, xar_safe_unlink/1, xar_path_join/2, xar_count_lines_loop/4, xar_count_lines/1, xar_str_contains_p/2, xar_spaces_loop/2, xar_indent/1, xar_indent2/1, xar_lang_indent/2, xar_lang_unit/1, xar_indent_cont_loop/6, xar_indent_cont/2, xar_list_needs_wrap_p/3, xar_fmt_delim_items_loop/4, xar_fmt_delim/6, xar_simple_scalar_atom_p/1, xar_fmt_delim_packed/6, xar_fmt_bin_chain_loop/5, xar_fmt_bin_chain/4, xar_has_depth0_nl_loop/6, xar_wrap_py_cond/1, xar_hex_nibble/1, xar_escape_ctrl/1, xar_escape_str_loop/5, xar_escape_str/1, xar_cont_p/5, xar_utf8_seq_len/3, xar_bad_byte_esc/2, xar_ascii_scan4/3, xar_find_non_ascii/3, xar_find_non_ascii_tail/3, xar_fix_bytes/2, xar_list_to_set_loop/2, xar_list_to_set/1, xar_vec_to_list_loop/3, xar_vec_to_list/1, xar_compact_str_loop/6, xar_sanitize_comment_loop/6, xar_sanitize_comment/2, xar_annotate_line/2, xar_t11_synth_def_p/1, xar_t11_src_view/1, xar_skip_shebang/2, xar_skip_ws/3, xar_find_bs_before/3, xar_bar_end/3, xar_atom_end/4, xar_vl_list/2, xar_vl_vec/3, xar_vl/1, xar_lc_first/1, xar_has_vec_loop/1, xar_parse_lisp/1, xar_kw_py/0, xar_kw_js/0, xar_kw_rust/0, xar_kw_map/1, xar_is_alnum_or_under/1, xar_cap_cc/1, xar_is_camel/1, xar_san_special/3, xar_san_loop/7, xar_fix_ident_head/2, xar_last_slash_loop/4, xar_bare_head/1, xar_split_dot_loop/5, xar_fmt_mod_segs/4, xar_fmt_mod_path/3, xar_kw_lang_from_map/1, xar_sanitize_ident/3, xar_qual_prefix_ok/3, xar_top_slash_sym_p/2, xar_sanitize_ident_base/3, xar_pascal_loop/5, xar_pascal_ident/2, xar_mod_flat_segs_loop/4, xar_mod_pascal_segs_loop/3, xar_mod_flat_pfx/3, xar_mod_pascal_pfx/2, xar_inline_mod_p/2, xar_inline_mod_root_p/2, xar_ts_resolve_alias_pfx/3, xar_mod_has_def_p/3, xar_mod_has_type_p/3, xar_top_type_p/2, xar_resolve_mod_sym/4, xar_lookup_pascal_in/5, xar_lookup_pascal/3, xar_env_empty/1, xar_env_empty_s/2, xar_env_rmap/1, xar_env_used/1, xar_env_kw/1, xar_env_curmod/1, xar_env_aliases/1, xar_env_unqual/1, xar_env_with_mod/4, xar_env_with_used/2, xar_merge_used_loop/2, xar_env_fresh_loop/4, xar_env_alloc/4, xar_env_loc_marks_loop/2, xar_env_loc_marks/1, xar_env_alloc_wild/4, xar_env_lookup_in_opt/5, xar_env_lookup_in/4, xar_env_lookup/3, xar_env_lookup_str/3, xar_mangle_fresh/4, xar_mangle_reserved/1, xar_internal_names/0, xar_mangle_marks/2, xar_user_defs_loop/2, xar_qual_mods_loop/2, xar_mangle_marks_pfx/3, xar_mangle_bases_and_map/5, xar_mangle_assign2/10, xar_mark_internal/2, xar_top_slash_mark_one/3, xar_top_slash_field_marks/4, xar_top_slash_marks_loop/3, xar_top_slash_marks/2, xar_synth_ctor_names/3, xar_name_set/2, xar_build_mangle/3, xar_merge_map/2, xar_merge_keys/3, xar_stbl_kw/2, xar_pascal_key_p/1, xar_pascal_ulow/2, xar_pascal_collect/4, xar_pascal_fresh/4, xar_pascal_assign/4, xar_pascal_apply/3, xar_fix_pascal_collisions/1, xar_strip_bang/1, xar_t18c_bor_head_p/1]).
 -export_type([xar_strlist/0, xar_strset/0, xar_strmap/0, xar_parseres/0, xar_mapfn/2, xar_pred/1]).
 
 %% Shared type aliases for common renderer containers and pure higher-order callbacks.
@@ -381,6 +381,119 @@ xar_fmt_delim(Open, Close, Items, Unit, Trail, Limit) ->
             false -> case al_truthy(xar_list_needs_wrap_p(Items, al_wrap((al_len(Open) + al_len(Close))), Limit)) of
                 true -> (Open ++ "\n" ++ xar_fmt_delim_items_loop(Items, Unit, Trail, nil) ++ Close);
                 false -> (Open ++ string_join(Items, ", ") ++ Close)
+            end
+        end
+    end.
+
+%% Scan bytes of a rendered token to reject whitespace, commas, semicolons, and bracket delimiters.
+% local
+% -spec xar_simple_scalar_atom_loop(string(), integer(), integer()) -> boolean().
+xar_simple_scalar_atom_loop(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            Cc = al_at(S, I),
+            case ((Cc =:= 10) orelse
+                (Cc =:= 13) orelse
+                (Cc =:= 9) orelse
+                (Cc =:= 32) orelse
+                (Cc =:= 40) orelse
+                (Cc =:= 41) orelse
+                (Cc =:= 44) orelse
+                (Cc =:= 59) orelse
+                (Cc =:= 91) orelse
+                (Cc =:= 93) orelse
+                (Cc =:= 123) orelse
+                (Cc =:= 125)) of
+                true -> nil;
+                false -> xar_simple_scalar_atom_loop(S, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% True when S is a short (1..24 byte), single-line scalar token free of delimiters and whitespace.
+% -spec xar_simple_scalar_atom_p(string()) -> boolean().
+xar_simple_scalar_atom_p(S) ->
+    N = al_len(S),
+    case (N > 0) of
+        true ->
+            case (N =< 24) of true -> xar_simple_scalar_atom_loop(S, 0, N); false -> nil end;
+        false -> nil
+    end.
+
+%% True when every rendered item in ITEMS satisfies `xar-simple-scalar-atom-p`.
+% local
+% -spec xar_all_simple_scalar_atoms_p(xar_strlist()) -> boolean().
+xar_all_simple_scalar_atoms_p(Items) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> true;
+        false -> case al_truthy(xar_simple_scalar_atom_p(al_car(Items))) of
+            true -> xar_all_simple_scalar_atoms_p(al_cdr(Items));
+            false -> nil
+        end
+    end.
+
+%% Pack short scalar items onto indented lines up to PLIM columns per line, preserving commas and trailing-comma policy.
+% local
+% -spec xar_fmt_delim_packed_loop(xar_strlist(), string(), boolean(), integer(), integer(), xar_strlist(), integer(), xar_strlist()) -> string().
+xar_fmt_delim_packed_loop(Items, Unit, Trail, Plim, Ulen, Cur, CurLen, Lines) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true ->
+            case (Cur =:= nil orelse Cur =:= []) of
+                true -> bytes_concat(lists:reverse(Lines));
+                false ->
+                    LastLine = (Unit ++ string_join(lists:reverse(Cur), ", ") ++ case al_truthy(Trail) of
+    true -> ",\n";
+    false -> "\n"
+end),
+                    bytes_concat(lists:reverse(al_cons(LastLine, Lines)))
+            end;
+        false ->
+            It = al_car(Items),
+            Rem = al_cdr(Items),
+            Ilen = al_len(It),
+            CommaLen = case ((not (Rem =:= nil orelse Rem =:= [])) orelse al_truthy(Trail)) of
+                true -> 1;
+                false -> 0
+            end,
+            case (Cur =:= nil orelse Cur =:= []) of
+                true -> xar_fmt_delim_packed_loop(Rem, Unit, Trail, Plim, Ulen, [It], al_wrap((Ulen + Ilen)), Lines);
+                false ->
+                    CandLen = al_wrap((CurLen + al_wrap((2 + Ilen)))),
+                    case (al_wrap((CandLen + CommaLen)) =< Plim) of
+                        true -> xar_fmt_delim_packed_loop(Rem, Unit, Trail, Plim, Ulen, al_cons(It, Cur), CandLen, Lines);
+                        false ->
+                            Line = (Unit ++ string_join(lists:reverse(Cur), ", ") ++ ",\n"),
+                            xar_fmt_delim_packed_loop(
+                                Rem,
+                                Unit,
+                                Trail,
+                                Plim,
+                                Ulen,
+                                [It],
+                                al_wrap((Ulen + Ilen)),
+                                al_cons(Line, Lines)
+                            )
+                    end
+            end
+    end.
+
+%% Format OPEN + ITEMS + CLOSE like `xar-fmt-delim`, packing 4+ short scalar items onto compact wrapped lines.
+% -spec xar_fmt_delim_packed(string(), string(), xar_strlist(), string(), boolean(), integer()) -> string().
+xar_fmt_delim_packed(Open, Close, Items, Unit, Trail, Limit) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> (Open ++ Close);
+        false -> case (al_null(al_cdr(Items)) andalso (string_find(al_car(Items), "\n", 0) < 0)) of
+            true -> (Open ++ al_car(Items) ++ Close);
+            false -> case (not al_truthy(xar_list_needs_wrap_p(Items, al_wrap((al_len(Open) + al_len(Close))), Limit))) of
+                true -> (Open ++ string_join(Items, ", ") ++ Close);
+                false -> case ((xar_proper_list_len(Items) >= 4) andalso al_truthy(xar_all_simple_scalar_atoms_p(Items))) of
+                    true -> Plim = case (Limit > 80) of
+                        true -> 80;
+                        false -> Limit
+                    end,
+                    (Open ++ "\n" ++ xar_fmt_delim_packed_loop(Items, Unit, Trail, Plim, al_len(Unit), nil, 0, nil) ++ Close);
+                    false -> (Open ++ "\n" ++ xar_fmt_delim_items_loop(Items, Unit, Trail, nil) ++ Close)
+                end
             end
         end
     end.
@@ -1471,6 +1584,16 @@ xar_core_m_sym_slash(Raw, N) ->
         (bytes_find_byte(Raw, 0, 47) < 0)) of
         true -> -1;
         false -> xar_last_slash_loop(Raw, 0, N, -1)
+    end.
+
+%% Split an optional `alias/` qualifier from head symbol HN, returning `(values prefix bare)` with `""` when unqualified.
+% -spec xar_bare_head(string()) -> any().
+xar_bare_head(Hn) ->
+    N = al_len(Hn),
+    Sl = xar_core_m_sym_slash(Hn, N),
+    case ((Sl > 0) andalso (al_wrap((Sl + 1)) < N)) of
+        true -> {values, al_sub(Hn, 0, Sl), al_sub(Hn, al_wrap((Sl + 1)), N)};
+        false -> {values, "", Hn}
     end.
 
 %% Split a dotted module path (e.g. `a.b.c`) into its component segment strings.
