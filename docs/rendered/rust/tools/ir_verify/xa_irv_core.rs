@@ -621,17 +621,14 @@ pub fn xav_split_lines(s: String) -> XaiStrList {
     xav_split_lines_loop(s, 0, s.len(), None)
 }
 
-/// Insert the entries of set `src` missing from set `dst` into `dst` (an unordered zero-allocation map-fold: the
-/// union does not depend on the visiting order, so no sorted key list is built).
-// local
-fn xav_map_union_into(src: XaiStrSet, dst: XaiStrSet) -> XaiStrSet {
-    al_map_fold((|acc: XaiStrSet, k, v| -> XaiStrSet {
-        if acc.contains_key(k) {
-            acc
-        } else {
-            map_put(acc, k, v)
-        }
-    }), dst, src)
+/// Insert keys from a source map into a destination map when not already present.
+pub fn xav_map_union_keys<K, V>(ks: Vec<K>, src: HashMap<K, V>, dst: HashMap<K, V>) -> HashMap<K, V> {
+    if ks.is_none() {
+        dst
+    } else {
+        let key = head(ks);
+        xav_map_union_keys(tail(ks), src, (if dst.contains_key(key) { dst } else { map_put(dst, key, src.get(key)) }))
+    }
 }
 
 /// Union the P1 sets, retaining either input unchanged when they already agree.
@@ -643,9 +640,9 @@ pub fn xav_map_union(a: XaiStrSet, b: XaiStrSet) -> XaiStrSet {
     } else if (b.len() == 0) {
         a
     } else if (a.len() < b.len()) {
-        xav_map_union_into(a, b)
+        xav_map_union_keys(map_keys(a), a, b)
     } else {
-        xav_map_union_into(b, a)
+        xav_map_union_keys(map_keys(b), b, a)
     }
 }
 
@@ -1527,6 +1524,7 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_ffi_read_leb128_to",
         "rt_ffi_read_zigzag_to",
         "rt_ffi_read_zigzag_array",
+        "rt_ffi_write_i64_dec",
         "rt_ffi_write_leb128",
         "rt_ffi_write_zigzag",
         "rt_ffi_write_zigzag_from",
@@ -1860,7 +1858,7 @@ pub fn xav_make_rt_tables() -> Vec<Val> {
 }
 
 /// Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
-/// MIR summaries in slots 5..12), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
+/// MIR summaries in slots 5..11), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
 /// list on every call or jump the step verifies.
 pub fn xav_rt_tbl(rt_tbls: Vec<Val>, k: i64, dflt: Val) -> Val {
     if (!pairp(rt_tbls)) {

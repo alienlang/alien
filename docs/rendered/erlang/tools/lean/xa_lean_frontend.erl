@@ -712,6 +712,7 @@ xal_impure_op_p(Sym) ->
                 (S =:= "ffi-read-leb128-to") orelse
                 (S =:= "ffi-read-zigzag-to") orelse
                 (S =:= "ffi-read-zigzag-array") orelse
+                (S =:= "ffi-write-i64-dec") orelse
                 (S =:= "ffi-write-leb128") orelse
                 (S =:= "ffi-write-zigzag") orelse
                 (S =:= "ffi-write-zigzag-from") orelse
