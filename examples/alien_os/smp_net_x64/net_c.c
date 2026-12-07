@@ -1,6 +1,10 @@
 /* Bare-metal C (-O3) twin of the Typed Alien-S leaves in net_emit.aln. Same exported names, layouts,
  * checks and results; every slice access is checked like the Alien-S expander does, and a failed check
- * traps with ud2. The guest kernel links either this object or the emitted Alien-S blob. */
+ * traps with ud2. The guest kernel links either this object or the emitted Alien-S blob. Cursor, counter
+ * and sequence arithmetic is unsigned, so it wraps modulo 2^64 exactly like Alien-S i64 arithmetic instead
+ * of being signed-overflow undefined behavior that -O3 may assume away. The S1 capability leaves mirror the
+ * hardened tests/alien_s_os_selftest.aln leaves (and bench/alien_os/kvm/kvm_c_kernel.h): retired objects never
+ * resurrect, epochs saturate to -1 instead of wrapping, and non-positive epochs never carry authority. */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -89,32 +93,48 @@ static inline u64 ldbe16(const u8 *p, i64 n, i64 i) { return (ld8(p, n, i) << 8)
 i64 pte_encode(i64 phys, i64 flags, i64 nx) {
     return (i64)(((u64)phys & 0xffffffffff000ull) | ((u64)flags & 4095) | (nx ? 1ull << 63 : 0));
 }
+/* ObjectTable[id] epoch, or -1 for an id outside the whole 16-byte entries (checked before scaling). */
 static i64 obj_get_epoch(const u8 *objs, i64 on, i64 id) {
     if (id < 0 || id >= (on >> 4)) return -1;
     return (i64)ld64(objs, on, id * 16);
 }
+/* Monotonic (re)initialization: a zeroed entry starts at epoch 1 and a live one advances to epoch + 1,
+ * invalidating every earlier capability. A retired (< 0) or saturated (INT64_MAX) entry is never resurrected:
+ * it is pinned to epoch -1 with state 0 and the call returns -2. */
 i64 obj_init(u8 *objs, i64 on, i64 id, i64 owner, i64 kind) {
     if (id < 0 || id >= (on >> 4)) return -1;
-    st64(objs, on, id * 16, 1);
-    st32(objs, on, id * 16 + 8, (u64)owner);
-    st16(objs, on, id * 16 + 12, (u64)kind);
-    st16(objs, on, id * 16 + 14, 1);
-    return 0;
-}
-i64 obj_revoke_all(u8 *objs, i64 on, i64 id) {
-    if (id < 0 || id >= (on >> 4)) return -1;
-    i64 ep = (i64)ld64(objs, on, id * 16);
-    if (ep == -1) {
-        st16(objs, on, id * 16 + 14, 0);
+    i64 off = id * 16, old = (i64)ld64(objs, on, off);
+    if (old < 0 || old == INT64_MAX) {
+        st64(objs, on, off, (u64)-1);
+        st16(objs, on, off + 14, 0);
         return -2;
     }
-    st64(objs, on, id * 16, (u64)(ep + 1));
+    st64(objs, on, off, (u64)old + 1);
+    st32(objs, on, off + 8, (u64)owner);
+    st16(objs, on, off + 12, (u64)kind);
+    st16(objs, on, off + 14, 1);
+    return 0;
+}
+/* O(1) revoke-all: bumps a positive epoch below INT64_MAX and returns it; an uninitialized (0), retired (< 0)
+ * or saturated (INT64_MAX) entry retires permanently to epoch -1 with state 0 (-2) instead of wrapping. */
+i64 obj_revoke_all(u8 *objs, i64 on, i64 id) {
+    if (id < 0 || id >= (on >> 4)) return -1;
+    i64 off = id * 16, ep = (i64)ld64(objs, on, off);
+    if (ep <= 0 || ep == INT64_MAX) {
+        st64(objs, on, off, (u64)-1);
+        st16(objs, on, off + 14, 0);
+        return -2;
+    }
+    st64(objs, on, off, (u64)ep + 1);
     return ep + 1;
 }
+/* `slot_obj` packs the slot in its low 32 bits and the object id in its high 32 bits. The masked slot is
+ * checked against the whole 32-byte entries before it is scaled; only a positive authoritative epoch mints. */
 i64 cap_mint(u8 *caps, i64 cn, const u8 *objs, i64 on, i64 slot_obj, i64 rights) {
-    i64 slot = slot_obj & 0xffffffff, oid = (i64)((u64)slot_obj >> 32), off = slot * 32;
-    i64 ep = obj_get_epoch(objs, on, oid);
-    if (ep < 0 || slot < 0 || cn < 32 || off > cn - 32) return -1;
+    i64 slot = slot_obj & 0xffffffff, oid = (i64)((u64)slot_obj >> 32);
+    if (slot >= (cn >> 5)) return -1;
+    i64 off = slot * 32, ep = obj_get_epoch(objs, on, oid);
+    if (ep <= 0) return -1;
     st64(caps, cn, off, (u64)oid);
     st64(caps, cn, off + 8, (u64)ep);
     st32(caps, cn, off + 16, (u64)rights);
@@ -123,15 +143,16 @@ i64 cap_mint(u8 *caps, i64 cn, const u8 *objs, i64 on, i64 slot_obj, i64 rights)
     st16(caps, cn, off + 26, 1);
     return 0;
 }
+/* A live slot authorizes `req` only with every required right and a positive epoch equal to the object's
+ * authoritative one; both rejections happen before the lookup, so a forged -1, 0 or negative epoch can never
+ * match obj_get_epoch's -1 sentinel, an uninitialized object or a retired one. */
 i64 cap_check(const u8 *caps, i64 cn, const u8 *objs, i64 on, i64 slot, i64 req) {
     if (slot < 0 || slot >= (cn >> 5)) return 0;
     i64 off = slot * 32;
     if (ld16(caps, cn, off + 26) == 0) return 0;
-    i64 oid = (i64)ld64(caps, cn, off), cep = (i64)ld64(caps, cn, off + 8);
-    i64 cur = obj_get_epoch(objs, on, oid), r = (i64)ld32(caps, cn, off + 16);
-    if (cep != cur) return 0;
-    if ((r & req) != req) return 0;
-    return 1;
+    i64 cep = (i64)ld64(caps, cn, off + 8);
+    if (cep <= 0 || (ld32(caps, cn, off + 16) & (u64)req) != (u64)req) return 0;
+    return cep == obj_get_epoch(objs, on, (i64)ld64(caps, cn, off)) ? 1 : 0;
 }
 i64 cap_revoke_slot(u8 *caps, i64 cn, i64 slot) {
     if (slot < 0 || slot >= (cn >> 5)) return -1;
@@ -160,9 +181,10 @@ static i64 vnet_queue(u8 *m, i64 mn, i64 q, i64 base, i64 ring) {
     fence_rw();
     if (mld32(m, mn, VM_QUEUE_NUM_MAX) < NET_Q || mld32(m, mn, VM_QUEUE_READY) != 0) return -1;
     mst32(m, mn, VM_QUEUE_NUM, NET_Q);
-    i64 a = vnet_addr(m, mn, VM_QUEUE_DESC, base + ring);
-    i64 b = vnet_addr(m, mn, VM_QUEUE_DRIVER, base + ring + 1024);
-    i64 c = vnet_addr(m, mn, VM_QUEUE_DEVICE, base + ring + 2048);
+    u64 ra = (u64)base + (u64)ring;
+    i64 a = vnet_addr(m, mn, VM_QUEUE_DESC, (i64)ra);
+    i64 b = vnet_addr(m, mn, VM_QUEUE_DRIVER, (i64)(ra + 1024));
+    i64 c = vnet_addr(m, mn, VM_QUEUE_DEVICE, (i64)(ra + 2048));
     fence_rw();
     mst32(m, mn, VM_QUEUE_READY, (u64)(1 + a + b + c));
     return mld32(m, mn, VM_QUEUE_READY) == 1 ? 0 : -1;
@@ -390,8 +412,8 @@ static i64 http_reply(NET, i64 p, i64 pl, i64 out) {
     NETLEN_OK();
     WIN(p, 8);
     WIN(out, 64);
+    CHECK(pl >= 0 && pl <= 4096 && p + pl <= NET_LEN);
     i64 end = p + pl;
-    CHECK(pl >= 0 && pl <= 4096 && end <= NET_LEN);
     if (pl < 14 || ld32(net, nl, p) != 0x20544547u || ld8(net, nl, p + 4) != '/') return http_bad(net, nl, out);
     i64 e = p + 4;
     while (e < end && ld8(net, nl, e) != ' ' && ld8(net, nl, e) != '\r' && ld8(net, nl, e) != '\n') ++e;
@@ -553,12 +575,13 @@ static i64 net_kick(u8 *m, i64 mn, const u8 *net, i64 nl, i64 q, i64 used) {
     mst32(m, mn, VM_QUEUE_NOTIFY, (u64)q);
     return 1;
 }
-static i64 net_one(NET, i64 id, i64 ln, i64 txav) {
+static i64 net_one(NET, i64 id, i64 ln, u64 txav) {
     NETLEN_OK();
     CHECK((u64)id < NET_Q);
-    i64 slot = txav & (NET_Q - 1), tb = NET_TXB + (slot << 11);
+    i64 slot = (i64)(txav & (NET_Q - 1)), tb = NET_TXB + (slot << 11);
     i64 rl = net_frame(net, nl, NET_RXB + (id << 11) + 12, ln - 12, tb + 12);
-    if (rl <= 0) return 0;
+    /* Like the Alien-S net_poll, only a reply of 1..NET_FRAME_MAX bytes is queued. */
+    if (rl <= 0 || rl > NET_FRAME_MAX) return 0;
     st64(net, nl, tb, 0);
     st32(net, nl, tb + 8, 0);
     st32(net, nl, NET_TXD + (slot << 4) + 8, (u64)(rl + 12));
@@ -569,39 +592,40 @@ static i64 net_one(NET, i64 id, i64 ln, i64 txav) {
 i64 net_poll(u8 *m, i64 mn, NET, i64 budget) {
     NETLEN_OK();
     if (budget <= 0) return 0;
-    i64 last = (i64)ld64(net, nl, H_RXLAST);
-    i64 n = (i64)(((mld32(net, nl, NET_RXU) >> 16) - (u64)last) & 0xffff);
+    u64 last = ld64(net, nl, H_RXLAST);
+    i64 n = (i64)(((mld32(net, nl, NET_RXU) >> 16) - last) & 0xffff);
     if (n == 0) return 0;
     u64 tused = mld32(net, nl, NET_TXU) >> 16;
     fence_acq();
     if (n > NET_Q) return -2;
     if (n > budget) n = budget;
-    i64 sent = 0, rxav = (i64)ld64(net, nl, H_RXAV), txav = (i64)ld64(net, nl, H_TXAV);
+    i64 sent = 0;
+    u64 rxav = ld64(net, nl, H_RXAV), txav = ld64(net, nl, H_TXAV);
     for (i64 k = 0; k < n; ++k) {
-        i64 e = NET_RXU + 4 + (((last + k) & (NET_Q - 1)) << 3);
+        i64 e = NET_RXU + 4 + (i64)(((last + (u64)k) & (NET_Q - 1)) << 3);
         u64 id = ld32(net, nl, e), ln = ld32(net, nl, e + 4);
         if (id >= NET_Q || ln < 12 || ln > NET_RX_MAX) return -3;
-        if ((((u64)txav - tused) & 0xffff) >= NET_Q) {
+        if (((txav - tused) & 0xffff) >= NET_Q) {
             tused = mld32(net, nl, NET_TXU) >> 16;
             fence_acq();
         }
-        if ((((u64)txav - tused) & 0xffff) >= NET_Q) {
+        if (((txav - tused) & 0xffff) >= NET_Q) {
             CNT(net, nl, C_TXFULL);
         } else {
             i64 q = net_one(net, nl, (i64)id, (i64)ln, txav);
             if (q < 0) return q;
-            txav += q;
+            txav += (u64)q;
             sent += q;
         }
-        st16(net, nl, NET_RXA + 4 + ((rxav & (NET_Q - 1)) << 1), id);
+        st16(net, nl, NET_RXA + 4 + (i64)((rxav & (NET_Q - 1)) << 1), id);
         ++rxav;
     }
-    st64(net, nl, H_RXLAST, (u64)(last + n) & 0xffff);
-    st64(net, nl, H_RXAV, (u64)rxav);
-    st64(net, nl, H_TXAV, (u64)txav);
+    st64(net, nl, H_RXLAST, (last + (u64)n) & 0xffff);
+    st64(net, nl, H_RXAV, rxav);
+    st64(net, nl, H_TXAV, txav);
     fence_rel();
-    mst32(net, nl, NET_RXA, 1 | (((u64)rxav & 0xffff) << 16));
-    if (sent > 0) mst32(net, nl, NET_TXA, 1 | (((u64)txav & 0xffff) << 16));
+    mst32(net, nl, NET_RXA, 1 | ((rxav & 0xffff) << 16));
+    if (sent > 0) mst32(net, nl, NET_TXA, 1 | ((txav & 0xffff) << 16));
     fence_rw();
     if (sent > 0) {
         if (net_kick(m, mn, net, nl, 1, NET_TXU) == 1) CNT(net, nl, C_KICK);
@@ -624,11 +648,12 @@ static i64 ctx_load(const u8 *st, i64 sn, u8 *f, i64 fn, i64 off) {
 }
 static i64 sched_pick(const u8 *st, i64 sn, i64 cpu) {
     if (sn < ST_LEN || (u64)cpu > 3) return -1;
-    i64 pc = ST_CPU(cpu), last = (i64)ld64(st, sn, pc + P_LAST);
-    for (i64 k = 1; k <= ST_ND; ++k) {
-        i64 d = ((last + k) & (ST_ND - 1)) << 8;
+    i64 pc = ST_CPU(cpu);
+    u64 last = ld64(st, sn, pc + P_LAST);
+    for (u64 k = 1; k <= ST_ND; ++k) {
+        i64 d = (i64)(((last + k) & (ST_ND - 1)) << 8);
         if (ld32(st, sn, d) == DS_RUNNABLE && (ld32(st, sn, d + D_AFF) & (1ull << cpu)) != 0)
-            return (last + k) & (ST_ND - 1);
+            return (i64)((last + k) & (ST_ND - 1));
     }
     return -1;
 }
@@ -646,7 +671,8 @@ static i64 sched_enter(u8 *st, i64 sn, u8 *f, i64 fn, i64 cpu, i64 prev) {
     if (next != prev) {
         CNT(st, sn, pc + P_SWITCH);
         if (prev >= 0) CNT(st, sn, ((prev & (ST_ND - 1)) << 8) + D_PREEMPT);
-        if (ld64(st, sn, d + D_RUNS) > 0 && (i64)ld32(st, sn, d + D_CPU) != cpu) CNT(st, sn, d + D_MIGR);
+        /* Signed, like the Alien-S (> runs 0): a run count with bit 63 set is not a prior run. */
+        if ((i64)ld64(st, sn, d + D_RUNS) > 0 && (i64)ld32(st, sn, d + D_CPU) != cpu) CNT(st, sn, d + D_MIGR);
         CNT(st, sn, d + D_RUNS);
     }
     st32(st, sn, d + D_CPU, (u64)cpu);
@@ -722,7 +748,7 @@ i64 tlb_shoot(u8 *mb, i64 mn, u8 *l, i64 ln, i64 mask, i64 va) {
     fence_rel();
     mst64(mb, mn, MB_SEQ, seq);
     fence_rw();
-    if ((u64)mask == ld64(mb, mn, MB_OTHERS) && (mask & (mask - 1)) != 0)
+    if ((u64)mask == ld64(mb, mn, MB_OTHERS) && ((u64)mask & ((u64)mask - 1)) != 0)
         return ipi_send(l, ln, 0, 0x4040 | 0xc0000) != 0 ? -2 : (i64)seq;
     for (i64 c = 0; c < 4; ++c)
         if ((mask & (1ll << c)) != 0 && ipi_send(l, ln, (i64)ld8(mb, mn, MB_APIC + c), 0x4040) != 0) return -2;
