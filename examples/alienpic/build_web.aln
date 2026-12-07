@@ -7,7 +7,7 @@
 
 (import sh :as sh)
 (import str :as s)
-(import touch.bc_emit :as bc)
+(import touch.aot_wasm32 :as aw)
 
 ;; Abort build with diagnostic message if an invariant or budget fails.
 (def- need ((ok bool) (msg str)) -> bool
@@ -69,8 +69,8 @@
          "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n"
          "<meta name=\"theme-color\" content=\"#0b1120\">\n"
          "<meta name=\"alien-gen\" content=\"" gen "\">\n"
-         "<meta name=\"alienpic-wasm\" content=\"" base "alien_touch_vm.wasm\">\n"
-         "<meta name=\"alienpic-ambc\" content=\"" base "alienpic.ambc\">\n"
+         "<meta name=\"alienpic-core-wasm\" content=\"" base "alien_touch_core.wasm\">\n"
+         "<meta name=\"alienpic-app-wasm\" content=\"" base "alienpic.aot.wasm\">\n"
          "<meta name=\"alienpic-assets\" content=\"./media/" mgen "/\">\n"
          "<title>AlienPic</title>\n"
          "<link rel=\"manifest\" href=\"./manifest.webmanifest\">\n"
@@ -85,19 +85,9 @@
 
 ;; Build relative-scope manifest.webmanifest referencing content-addressed icon.
 (def- render-manifest ((gen str)) -> str
-  (cat "{\n"
-       "  \"name\": \"AlienPic\",\n"
-       "  \"short_name\": \"AlienPic\",\n"
-       "  \"start_url\": \"./\",\n"
-       "  \"scope\": \"./\",\n"
-       "  \"display\": \"standalone\",\n"
-       "  \"background_color\": \"#0b1120\",\n"
-       "  \"theme_color\": \"#0b1120\",\n"
-       "  \"icons\": [\n"
-       "    {\"src\": \"./v/" gen "/assets/icon-192.png\", \"sizes\": \"192x192\", \"type\": \"image/png\", \"purpose\": \"any maskable\"},\n"
-       "    {\"src\": \"./v/" gen "/assets/icon-512.png\", \"sizes\": \"512x512\", \"type\": \"image/png\", \"purpose\": \"any maskable\"}\n"
-       "  ]\n"
-       "}\n"))
+  (cat "{\"name\":\"AlienPic\",\"short_name\":\"AlienPic\",\"start_url\":\"./\",\"scope\":\"./\",\"display\":\"standalone\",\"background_color\":\"#0b1120\",\"theme_color\":\"#0b1120\",\"icons\":["
+       "{\"src\":\"./v/" gen "/assets/icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\",\"purpose\":\"any maskable\"},"
+       "{\"src\":\"./v/" gen "/assets/icon-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"any maskable\"}]}\n"))
 
 ;; Inject concrete RELEASE_MANIFEST into ext/touch/web/sw.js template.
 (def- render-sw-js ((template str) (gen str) (entries (list (pair str str)))) -> str
@@ -136,16 +126,16 @@
     (need
       (and (sh/mkdir-p stage) (sh/mkdir-p icons-tmp) (sh/mkdir-p media-tmp))
       "mkdir staging failed")
-    ;; 1. Build audited Release alien_touch_vm.wasm
+    ;; 1. Build dead-stripped AOT-only alien_touch_core.wasm (zero AMBC bytecode VM)
     (let* ((alien-run (let ((b (cat root "/build/alien-run")))
                         (if (sh/file-p b) b "alien-run"))))
       (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
-                     (cat web-core "/build_wasm.aln") "--release" "--out-dir" stage)))
-    ;; 2. Compile examples/alienpic/alienpic.aln -> alienpic.ambc
-    (let ((ambc (match (bc/bc-compile-src (read-file (cat app-dir "/alienpic.aln")))
-                  ((bc/BcErr code msg) (error (cat "alienpic compile failed (" (str code) "): " msg)))
-                  ((bc/BcOk bytes) bytes))))
-      (need (sh/write-atomic (cat stage "/alienpic.ambc") ambc 420) "write ambc failed"))
+                     (cat web-core "/build_wasm.aln") "--aot-core" "--out-dir" stage)))
+    ;; 2. Compile examples/alienpic/alienpic.aln -> alienpic.aot.wasm via Direct Wasm32 AOT (zero clang)
+    (let ((aot-wasm (match (aw/aot-wasm32-compile-src (read-file (cat app-dir "/alienpic.aln")))
+                      ((aw/WasmAotErr code msg) (error (cat "alienpic aot_wasm32 failed (" (str code) "): " msg)))
+                      ((aw/WasmAotOk bytes) bytes))))
+      (need (sh/write-atomic (cat stage "/alienpic.aot.wasm") aot-wasm 420) "write aot wasm failed"))
     ;; 3. Generate square PWA icons
     (let ((icon-bin (cat tmp "/gen_icons")))
       (run-cmd (list "cc" "-O2" (cat app-dir "/gen_icons.c")
@@ -155,10 +145,10 @@
     (let* ((js-entries (copy-files web-core stage "" host-js nil))
            (app-entries (copy-files (cat app-dir "/web") stage ""
                                     (list "alienpic_web.mjs" "styles.css") nil))
-           (wasm-raw (read-file (cat stage "/alien_touch_vm.wasm")))
-           (ambc-raw (read-file (cat stage "/alienpic.ambc")))
-           (core-list (append (list (cons "alien_touch_vm.wasm" wasm-raw)
-                                    (cons "alienpic.ambc" ambc-raw))
+           (core-raw (read-file (cat stage "/alien_touch_core.wasm")))
+           (app-raw (read-file (cat stage "/alienpic.aot.wasm")))
+           (core-list (append (list (cons "alien_touch_core.wasm" core-raw)
+                                    (cons "alienpic.aot.wasm" app-raw))
                               (append js-entries app-entries)))
            (icon-entries (append (copy-files icons-tmp stage "assets/" icons nil)
                                  (copy-files (cat app-dir "/assets") stage "assets/" svg-icons nil)))
@@ -179,25 +169,25 @@
            (sw-src (render-sw-js (read-file (cat web-core "/sw.js")) gen sw-entries)))
       (need (sh/write-atomic (cat stage "/index.html") idx-html 420) "stage index.html")
       (need (sh/write-atomic (cat stage "/manifest.webmanifest") man-json 420) "stage manifest")
-      (let* ((wasm-gz (gz-bytes (cat stage "/alien_touch_vm.wasm")))
-             (ambc-gz (gz-bytes (cat stage "/alienpic.ambc")))
+      (let* ((core-gz (gz-bytes (cat stage "/alien_touch_core.wasm")))
+             (app-gz (gz-bytes (cat stage "/alienpic.aot.wasm")))
+             (wasm-gz (+ core-gz app-gz))
              (js-gz (sum-gz stage host-js 0))
              (glue-gz (+ (gz-bytes (cat stage "/index.html"))
                          (+ (gz-bytes (cat stage "/manifest.webmanifest"))
                             (+ (gz-bytes (cat stage "/styles.css"))
                                (gz-bytes (cat stage "/alienpic_web.mjs"))))))
-             (total-gz (+ wasm-gz (+ ambc-gz (+ js-gz glue-gz)))))
+             (total-gz (+ wasm-gz (+ js-gz glue-gz))))
         (need (not (sh/file-p (cat stage "/am_web_dev_client.mjs"))) "dev client leaked")
-        (need (<= wasm-gz 49152) (cat "wasm gzip > 48 KiB: " (str wasm-gz)))
+        (need (<= wasm-gz 51200) (cat "core+app AOT wasm gzip > 50 KiB: " (str wasm-gz)))
         (need (<= js-gz 25088) (cat "core JS gzip > 24.5 KiB: " (str js-gz)))
-        (need (<= ambc-gz 12288) (cat "ambc gzip > 12 KiB: " (str ambc-gz)))
         (need (<= glue-gz 6144) (cat "shell glue gzip > 6 KiB: " (str glue-gz)))
         (need (<= total-gz 87040) (cat "cold shell gzip > 85 KiB: " (str total-gz)))
         ;; 6. All gates passed: materialize ./v/<gen>/..., ./media/<mgen>/, and root files into out-dir
         (need
           (and (sh/mkdir-p v-dir) (sh/mkdir-p v-assets) (sh/mkdir-p out-media))
           "mkdir out-dir failed")
-        (copy-files stage v-dir "" (append (list "alien_touch_vm.wasm" "alienpic.ambc"
+        (copy-files stage v-dir "" (append (list "alien_touch_core.wasm" "alienpic.aot.wasm"
                                                  "alienpic_web.mjs" "styles.css") host-js) nil)
         (copy-files icons-tmp v-assets "" icons nil)
         (copy-files (cat app-dir "/assets") v-assets "" svg-icons nil)
@@ -206,9 +196,9 @@
         (need (sh/write-atomic (cat out-dir "/manifest.webmanifest") man-json 420) "write manifest")
         (need (sh/write-atomic (cat out-dir "/sw.js") sw-src 420) "write sw.js")
         (need (sh/write-atomic (cat out-dir "/.nojekyll") "" 420) "write .nojekyll")
-        (print (cat "AlienPic Web bundle built: gen=" gen " out=" out-dir))
-        (print (cat "  wasm=" (str wasm-gz) "B  core-js=" (str js-gz)
-                    "B  ambc=" (str ambc-gz) "B  glue=" (str glue-gz)
+        (print (cat "AlienPic Direct-Wasm32-AOT Web bundle built: gen=" gen " out=" out-dir))
+        (print (cat "  core-wasm=" (str core-gz) "B  app-wasm=" (str app-gz)
+                    "B  core-js=" (str js-gz) "B  glue=" (str glue-gz)
                     "B  total-cold-shell=" (str total-gz) "B (<= 87040 B PASS)"))
         0))))
 
