@@ -583,15 +583,32 @@
     (t (let ((p (xat21-param (car ps))))
          (xat21-param-env (cdr ps) (xat21-env-bind env (car p) (xat21-decl-ty (cdr p) tvs)) tvs)))))
 
-;; Forget every symbol a pattern binds, typing `(: v T)` binders with `T`.
-(def xat21-pat-env (pat env tvs)
+;; Forget every variable a `match` pattern binds, typing `(: v T)` binders with `T` and skipping constructor heads.
+(def xat21-pat-env (pat env tvs st)
   (cond
     ((and (pairp pat) (xat21-is (car pat) ":") (fx= (xat21-plen pat) 3) (xat21-name-p (nth 1 pat)))
      (xat21-env-bind env (nth 1 pat) (xat21-decl-ty (nth 2 pat) tvs)))
     ((and (pairp pat) (xat21-is (car pat) "quote")) env)
-    ((pairp pat) (xat21-pat-env (cdr pat) (xat21-pat-env (car pat) env tvs) tvs))
-    ((xat21-name-p pat) (xat21-env-bind env pat nil))
+    ((and (pairp pat) (xat21-name-p (car pat))) (xat21-pat-list-env (cdr pat) env tvs st))
+    ((pairp pat) (xat21-pat-env (cdr pat) (xat21-pat-env (car pat) env tvs st) tvs st))
+    ((and (xat21-name-p pat) (not (equal (xat21-lc pat) "_")) (not (has (at st 7) (xat21-lc pat))))
+     (xat21-env-bind env pat nil))
     (t env)))
+
+;; Bind variables across sub-patterns of a compound `match` pattern.
+(def xat21-pat-list-env (ps env tvs st)
+  (if (not (pairp ps)) env (xat21-pat-list-env (cdr ps) (xat21-pat-env (car ps) env tvs st) tvs st)))
+
+;; Bind every name of an `mv-let` / `bind` binder list (with optional `(: v T)` or `(v T)` annotations).
+(def xat21-vars-env (vs env tvs)
+  (cond
+    ((not (pairp vs)) env)
+    ((and (pairp (car vs)) (xat21-is (car (car vs)) ":") (fx= (xat21-plen (car vs)) 3) (xat21-name-p (nth 1 (car vs))))
+     (xat21-vars-env (cdr vs) (xat21-env-bind env (nth 1 (car vs)) (xat21-decl-ty (nth 2 (car vs)) tvs)) tvs))
+    ((and (pairp (car vs)) (xat21-name-p (car (car vs))) (pairp (cdr (car vs))))
+     (xat21-vars-env (cdr vs) (xat21-env-bind env (car (car vs)) (xat21-decl-ty (cadr (car vs)) tvs)) tvs))
+    ((xat21-name-p (car vs)) (xat21-vars-env (cdr vs) (xat21-env-bind env (car vs) nil) tvs))
+    (t (xat21-vars-env (cdr vs) env tvs))))
 
 ;; Element type of a `(list T)`, `(vec T)` or `(pvec T)` type, or nil.
 (def xat21-elem-ty (ty)
@@ -728,7 +745,7 @@
 ;; Walk `mv-let` / `bind`: `(head (vars) init body...)`, vars unknown-typed in the body.
 (def xat21-walk-mv (e env cx acc)
   (let* ((ri (xat21-walk (nth 2 e) env cx acc))
-         (env2 (xat21-pat-env (nth 1 e) env (at cx 2)))
+         (env2 (xat21-vars-env (nth 1 e) env (at cx 2)))
          (rb (xat21-walk-list (cdr (cddr e)) env2 cx (cdr ri) nil)))
     (cons (cons (car e) (cons (nth 1 e) (cons (car ri) (car rb)))) (cdr rb))))
 
@@ -754,7 +771,7 @@
   (cond
     ((not (pairp cs)) (cons (reverse out) acc))
     ((not (and (pairp (car cs)) (xat21-plist-p (car cs)))) (xat21-walk-clauses (cdr cs) env cx acc (cons (car cs) out)))
-    (t (let ((rb (xat21-walk-list (cdr (car cs)) (xat21-pat-env (car (car cs)) env (at cx 2)) cx acc nil)))
+    (t (let ((rb (xat21-walk-list (cdr (car cs)) (xat21-pat-env (car (car cs)) env (at cx 2) (at cx 0)) cx acc nil)))
          (xat21-walk-clauses (cdr cs) env cx (cdr rb) (cons (cons (car (car cs)) (car rb)) out))))))
 
 ;; Walk `case` clauses: keys are data, bodies are code.
@@ -784,7 +801,7 @@
   (let ((s (xat21-lc h)))
     (or (equal s "quote") (equal s "pack-dyn") (equal s "let") (equal s "let*") (equal s "par-let") (equal s "mv-let")
         (equal s "bind") (equal s "lambda") (equal s "match") (equal s "recv-match") (equal s "case") (equal s "progn")
-        (equal s "if"))))
+        (equal s "if") (equal s "cond") (equal s "and") (equal s "or"))))
 
 ;; Walk a form headed by a symbol that is not a local binder.
 (def xat21-walk-form (e env cx acc)
@@ -1614,7 +1631,8 @@
 ;; Closed-set size a dispatch factor may split on: its own group, or the largest group whose closure holds the
 ;; method's trait when the receiver type is unknown; 0 for a statically known non-dyn receiver.
 (def xat21-factor-size (f table st)
-  (let ((ty (at f 2)))
+  (let* ((raw (if (or (null (at f 2)) (vecp (at f 2))) (at f 2) (xat21-norm-ty (at f 2) st 16)))
+         (ty (let ((uq (xat21-unq raw))) (if (null uq) raw uq))))
     (cond
       ((and (pairp ty) (xat21-is (car ty) "dyn"))
        (let ((g (get-or table (xat21-gkey (xat21-spec (cadr ty)) st) nil))) (if (null g) 0 (at g 3))))
@@ -1677,7 +1695,7 @@
           (let* ((w2 (xat21-walk-all forms st reach (at tab 0) (vec nil nil) nil nil nil))
                  (body (xat21-finish-forms (at w2 0) (at w2 2) st (at tab 0) (at tab 2) nil))
                  (gf (xat21-gen-forms (at tab 1) nil nil))
-                 (out (xat21-app (car gf) (xat21-app body (cdr gf))))
+                 (out (xat21-app (car gf) (xat21-app body (xat21-rw-dyn-list (cdr gf) st (at tab 0) nil))))
                  (idx (xat21-cg-index out (xat21-collect out) (map) (map))))
             (xat21-let-ok ((_d8 (xat21-chk-d8 (map-keys (car idx)) idx)))
               (cons t out))))))))
@@ -1716,6 +1734,10 @@
 
 ;; Reserved binder spelling.
 (def xat21-msg-reserved (b) -> str (cat "Invalid binder " (xat21-lc b) ": the __xa_ prefix is reserved"))
+
+;; Duplicate binder in a predicate `let` or `lambda`.
+(def xat21-msg-dup ((what str) nm (form str) (ctx str)) -> str
+  (cat "Duplicate " what " " (xat21-lc nm) " in " form " in " ctx))
 
 ;; True for a user binder spelled with the reserved `__xa_` prefix.
 (def xat21-reserved-p (b) -> bool (and (xat21-name-p b) (string-eq-at (xat21-lc b) 0 "__xa_")))
@@ -1805,8 +1827,12 @@
     ((or (xat21-is (car e) "par-let") (xat21-is (car e) "mv-let") (xat21-is (car e) "bind") (xat21-is (car e) "match")
          (xat21-is (car e) "case"))
      (cons nil (xat21-msg-r3 ctx (car e))))
+    ((xat21-is (car e) "cond") (xat21-rp-cond (cdr e) ren rs ctx nil))
     (t (xat21-let-ok ((r (xat21-rp-list (cdr e) ren rs ctx nil)))
-         (cons t (cons (cons (car e) (car r)) (cdr r)))))))
+         (let ((hd (if (and (xat21-name-p (car e)) (not (xat21-special-head-p (car e))))
+                     (get-or ren (xat21-lc (car e)) (car e))
+                     (car e))))
+           (cons t (cons (cons hd (car r)) (cdr r))))))))
 
 ;; `xat21-rp` over a list.
 (def xat21-rp-list (es ren rs (ctx str) acc)
@@ -1815,15 +1841,23 @@
     (xat21-let-ok ((r (xat21-rp (car es) ren rs ctx)))
       (xat21-rp-list (cdr es) ren (cdr r) ctx (cons (car r) acc)))))
 
+;; `cond` clauses: every clause element, its test included, is a value position (renamed like any other).
+(def xat21-rp-cond (cs ren rs (ctx str) acc)
+  (cond
+    ((null cs) (cons t (cons (cons 'cond (reverse acc)) rs)))
+    ((and (pairp (car cs)) (xat21-plist-p (car cs)))
+     (xat21-let-ok ((r (xat21-rp-list (car cs) ren rs ctx nil))) (xat21-rp-cond (cdr cs) ren (cdr r) ctx (cons (car r) acc))))
+    (t (cons nil (xat21-msg-r3 ctx 'cond)))))
+
 ;; Rename `let` / `let*` binders: initializers under the outer (let) or growing (let*) map, bodies under the new one.
 (def xat21-rp-let (e ren rs (ctx str))
-  (xat21-let-ok ((bs (xat21-rp-binds (cadr e) ren ren rs ctx (xat21-is (car e) "let*") nil)))
+  (xat21-let-ok ((bs (xat21-rp-binds (cadr e) ren ren rs ctx (xat21-is (car e) "let*") (map) nil)))
     (let ((ren2 (at bs 1)) (rs2 (at bs 2)))
       (xat21-let-ok ((body (xat21-rp-list (cddr e) ren2 rs2 ctx nil)))
         (cons t (cons (cons (car e) (cons (at bs 0) (car body))) (cdr body)))))))
 
 ;; Binding list renaming: `(cons t (vec binds new-map state))`.
-(def xat21-rp-binds (bs ren0 ren rs (ctx str) seq acc)
+(def xat21-rp-binds (bs ren0 ren rs (ctx str) seq seen acc)
   (if (null bs)
     (cons t (vec (reverse acc) ren rs))
     (let* ((b (car bs))
@@ -1835,12 +1869,14 @@
       (cond
         ((not (and (pairp b) (xat21-name-p nm) (pairp (cdr b)))) (cons nil (xat21-msg-r3 ctx 'let)))
         ((xat21-reserved-p nm) (cons nil (xat21-msg-reserved nm)))
+        ((and (not seq) (has seen (xat21-lc nm))) (cons nil (xat21-msg-dup "binding" nm "let" ctx)))
         ((and (pairp (car b)) (pairp (cdr (car b))) (xat21-refine-shape-p (cadr (car b)) (map)))
          (cons nil (xat21-msg-r1 (cadr (car b)) ctx)))
         (t (xat21-let-ok ((iv (xat21-rp (nth 1 b) (if seq ren ren0) rs ctx)))
              (let* ((fr (xat21-fresh-sym (cdr iv)))
                     (nb (if (pairp (car b)) (list (cons (car fr) (cdr (car b))) (car iv)) (list (car fr) (car iv)))))
-               (xat21-rp-binds (cdr bs) ren0 (put ren (xat21-lc nm) (car fr)) (cdr fr) ctx seq (cons nb acc)))))))))
+               (xat21-rp-binds (cdr bs) ren0 (put ren (xat21-lc nm) (car fr)) (cdr fr) ctx seq
+                               (put seen (xat21-lc nm) t) (cons nb acc)))))))))
 
 ;; Reduce `(funcall (lambda (p ...) body...) a ...)` to `let`, typed parameters keeping their kind test (R2 for
 ;; arity mismatch, `&rest`, a return annotation, a refined or unsupported parameter type).
@@ -1851,7 +1887,7 @@
            (and (pairp body) (xat21-is (car body) "->")))
        (cons nil (xat21-msg-r2 ctx)))
       (t (xat21-let-ok ((ra (xat21-rp-list args ren rs ctx nil))
-                        (bs (xat21-beta-binds ps (car ra) nil nil ctx (at (cdr ra) 2))))
+                        (bs (xat21-beta-binds ps (car ra) nil nil ctx (at (cdr ra) 2) (map))))
            (xat21-rp-beta-bind (car bs) (xat21-and-tests (cdr bs) (if (null (cdr body)) (car body) (cons 'progn body)))
                                ren (cdr ra) ctx nil))))))
 
@@ -1866,19 +1902,23 @@
                           (cons (list (car fr) (cadr (car binds))) acc)))))
 
 ;; Let bindings and kind tests of a reduced lambda: `(cons t (cons binds tests))`.
-(def xat21-beta-binds (ps args bs ts (ctx str) pts)
+(def xat21-beta-binds (ps args bs ts (ctx str) pts seen)
   (if (null ps)
     (cons t (cons (reverse bs) (reverse ts)))
-    (let ((p (car ps)))
+    (let* ((p (car ps))
+           (nm (if (and (pairp p) (fx= (xat21-plen p) 2)) (car p) p))
+           (ty (if (and (pairp p) (fx= (xat21-plen p) 2)) (cadr p) nil)))
       (cond
-        ((and (xat21-name-p p) (not (xat21-is p "&rest")) (not (xat21-reserved-p p)))
-         (xat21-beta-binds (cdr ps) (cdr args) (cons (list p (car args)) bs) ts ctx pts))
-        ((and (pairp p) (fx= (xat21-plen p) 2) (xat21-name-p (car p)) (not (xat21-reserved-p (car p)))
-              (not (null (xat21-kind-test (cadr p) (car p)))))
-         (xat21-beta-binds (cdr ps) (cdr args) (cons (list (car p) (car args)) bs)
-                           (let ((k (xat21-kind-test (cadr p) (car p))))
-                             (if (or (eq k t) (xat21-guarded-p (car args) (cadr p) pts)) ts (cons k ts)))
-                           ctx pts))
+        ((or (not (xat21-name-p nm)) (xat21-is nm "&rest")) (cons nil (xat21-msg-r2 ctx)))
+        ((xat21-reserved-p nm) (cons nil (xat21-msg-reserved nm)))
+        ((has seen (xat21-lc nm)) (cons nil (xat21-msg-dup "parameter" nm "lambda" ctx)))
+        ((not (pairp p))
+         (xat21-beta-binds (cdr ps) (cdr args) (cons (list nm (car args)) bs) ts ctx pts (put seen (xat21-lc nm) t)))
+        ((not (null (xat21-kind-test ty nm)))
+         (xat21-beta-binds (cdr ps) (cdr args) (cons (list nm (car args)) bs)
+                           (let ((k (xat21-kind-test ty nm)))
+                             (if (or (eq k t) (xat21-guarded-p (car args) ty pts)) ts (cons k ts)))
+                           ctx pts (put seen (xat21-lc nm) t)))
         (t (cons nil (xat21-msg-r2 ctx)))))))
 
 ;; `(and tests... body)` or `body` alone.
@@ -1895,6 +1935,7 @@
     ((xat21-is (car e) "quote") nil)
     ((and (or (xat21-is (car e) "let") (xat21-is (car e) "let*")) (fx>= (xat21-plen e) 3) (xat21-plist-p (cadr e)))
      (xat21-pred-free-let (cadr e) (cddr e) bound bound (xat21-is (car e) "let*")))
+    ((xat21-is (car e) "cond") (xat21-pred-free-cond (cdr e) bound))
     ((pairp (car e)) (xat21-pred-free-list e bound))
     (t (xat21-pred-free-list (cdr e) bound))))
 
@@ -1903,6 +1944,14 @@
   (cond
     ((not (pairp xs)) nil)
     (t (let ((a (xat21-pred-free (car xs) bound))) (if (null a) (xat21-pred-free-list (cdr xs) bound) a)))))
+
+;; Free-name scan over `cond` clauses: clause tests and bodies are all value positions.
+(def xat21-pred-free-cond (cs bound)
+  (cond
+    ((not (pairp cs)) nil)
+    ((and (pairp (car cs)) (xat21-plist-p (car cs)))
+     (let ((a (xat21-pred-free-list (car cs) bound))) (if (null a) (xat21-pred-free-cond (cdr cs) bound) a)))
+    (t (let ((a (xat21-pred-free (car cs) bound))) (if (null a) (xat21-pred-free-cond (cdr cs) bound) a)))))
 
 ;; Free-name scan of a `let` / `let*`.
 (def xat21-pred-free-let (bs body outer bound seq)
@@ -1925,18 +1974,46 @@
 (def xat21-pred-free-bad (preds binders) (xat21-pred-free-list preds (xat21-names-set binders (map))))
 (def xat21-names-set (xs acc) (if (null xs) acc (xat21-names-set (cdr xs) (xat21-env-bind-set acc (car xs)))))
 
-;; Substitute a symbol in an expression, never inside quoted data.
+;; Substitute a symbol in value positions of an expression, preserving special-form heads, quotes, and let binders/types.
 (def xat21-subst-sym (e from to)
   (cond
     ((and (xat21-name-p e) (equal (xat21-lc e) (xat21-lc from))) to)
-    ((not (pairp e)) e)
+    ((not (and (pairp e) (xat21-plist-p e))) e)
     ((xat21-is (car e) "quote") e)
-    (t (cons (xat21-subst-sym (car e) from to) (xat21-subst-sym (cdr e) from to)))))
+    ((and (or (xat21-is (car e) "let") (xat21-is (car e) "let*")) (fx>= (xat21-plen e) 3) (xat21-plist-p (cadr e)))
+     (cons (car e) (cons (xat21-subst-binds (cadr e) from to nil) (xat21-subst-list (cddr e) from to nil))))
+    ((xat21-is (car e) "cond") (cons (car e) (xat21-subst-cond (cdr e) from to nil)))
+    ((and (xat21-name-p (car e)) (xat21-special-head-p (car e)))
+     (cons (car e) (xat21-subst-list (cdr e) from to nil)))
+    (t (xat21-subst-list e from to nil))))
+
+;; Value-position substitution over `cond` clauses: every clause element (test included) is a value expression.
+(def xat21-subst-cond (cs from to acc)
+  (cond
+    ((null cs) (reverse acc))
+    ((and (pairp (car cs)) (xat21-plist-p (car cs)))
+     (xat21-subst-cond (cdr cs) from to (cons (xat21-subst-list (car cs) from to nil) acc)))
+    (t (xat21-subst-cond (cdr cs) from to (cons (xat21-subst-sym (car cs) from to) acc)))))
+
+;; Value-position substitution over a list of expressions.
+(def xat21-subst-list (xs from to acc)
+  (if (null xs) (reverse acc) (xat21-subst-list (cdr xs) from to (cons (xat21-subst-sym (car xs) from to) acc))))
+
+;; Value-position substitution over `let` / `let*` binding initializers (binder names and types stay untouched).
+(def xat21-subst-binds (bs from to acc)
+  (if (null bs)
+    (reverse acc)
+    (let ((b (car bs)))
+      (xat21-subst-binds (cdr bs) from to
+        (cons (if (and (pairp b) (pairp (cdr b)))
+                (cons (car b) (cons (xat21-subst-sym (nth 1 b) from to) (cddr b)))
+                b)
+              acc)))))
 
 ;; Rename, reduce and substitute an inline refinement's predicates into one conjunction: `(cons t (cons q rs))`.
 (def xat21-rf-conj (preds binder subj base rs (ctx str))
   (xat21-let-ok ((r (xat21-rp-list preds (map) (xat21-rs-with rs (xat21-lc binder) base) ctx nil)))
-    (let ((ps (xat21-subst-sym (car r) binder subj)))
+    (let ((ps (xat21-subst-list (car r) binder subj nil)))
       (cons t (cons (if (null (cdr ps)) (car ps) (cons 'and ps)) (vec (at (cdr r) 0) (at (cdr r) 1) (at rs 2)))))))
 
 ;; State with one name's static type (lowercased) set in the parameter-type map, or removed when the type is not a
@@ -1964,13 +2041,15 @@
          (cons t (cons (cons (car p) (cons (cadr p) (car r))) (cdr r)))))
       (t (cons t (cons p rs))))))
 
-;; Build `(x T q)` (or the nullable form), checking the predicate's scope.
+;; Build `(x T q)` (or the nullable form), checking reserved binders and predicate scope.
 (def xat21-rf-checked (nm base preds binder nullable ptys bound rs (ctx str))
-  (xat21-let-ok ((c (xat21-rf-conj preds binder nm (if (pairp base) nil base) rs ctx)))
-    (let ((free (xat21-pred-free (car c) bound)))
-      (if (not (null free))
-        (cons nil (xat21-msg-free ctx free))
-        (cons t (cons (list nm base (if nullable (list 'or (list 'null nm) (car c)) (car c))) (cdr c)))))))
+  (if (xat21-reserved-p binder)
+    (cons nil (xat21-msg-reserved binder))
+    (xat21-let-ok ((c (xat21-rf-conj preds binder nm (if (pairp base) nil base) rs ctx)))
+      (let ((free (xat21-pred-free (car c) bound)))
+        (if (not (null free))
+          (cons nil (xat21-msg-free ctx free))
+          (cons t (cons (list nm base (if nullable (list 'or (list 'null nm) (car c)) (car c))) (cdr c))))))))
 
 ;; Rewrite a parameter list.
 (def xat21-rf-params (ps ptys bound rs (ctx str) acc)
@@ -1983,9 +2062,11 @@
 (def xat21-rf-ret (rt ptys bound rs (ctx str))
   (cond
     ((xat21-refine-shape-p rt ptys)
-     (xat21-let-ok ((c (xat21-rf-conj (cddr rt) (cadr rt) 'result (car rt) rs ctx)))
-       (let ((free (xat21-pred-free (car c) (put bound "result" t))))
-         (if (not (null free)) (cons nil (xat21-msg-free ctx free)) (cons t (cons (list (car rt) (car c)) (cdr c)))))))
+     (if (xat21-reserved-p (cadr rt))
+       (cons nil (xat21-msg-reserved (cadr rt)))
+       (xat21-let-ok ((c (xat21-rf-conj (cddr rt) (cadr rt) 'result (car rt) rs ctx)))
+         (let ((free (xat21-pred-free (car c) (put bound "result" t))))
+           (if (not (null free)) (cons nil (xat21-msg-free ctx free)) (cons t (cons (list (car rt) (car c)) (cdr c))))))))
     ((and (pairp rt) (fx= (xat21-plen rt) 2) (xat21-name-p (car rt)) (not (xat21-type-head-p (car rt))) (not (has ptys (xat21-lc (car rt))))
           (pairp (cadr rt)) (xat21-name-p (car (cadr rt))) (not (xat21-type-head-p (car (cadr rt)))))
      (xat21-let-ok ((r (xat21-rp (cadr rt) (map) rs ctx))) (cons t (cons (list (car rt) (car r)) (cdr r)))))
@@ -1996,7 +2077,7 @@
 ;; Inner type of a nullable `(? T)`, else nil.
 (def xat21-unq (ty) (if (and (pairp ty) (xat21-is (car ty) "?") (fx= (xat21-plen ty) 2)) (cadr ty) nil))
 
-;; Body scan: reserved binders, refined `let` / `lambda` annotations (R1).
+;; Body scan: reserved binders, refined `let` / `lambda` / `match` annotations (R1).
 (def xat21-rf-scan (stk ptys (ctx str))
   (cond
     ((null stk) nil)
@@ -2011,8 +2092,40 @@
                       (xat21-params-bad (cadr e) ptys ctx))
                      ((and (or (xat21-is (car e) "mv-let") (xat21-is (car e) "bind")) (pairp (cdr e)) (xat21-plist-p (cadr e)))
                       (xat21-params-bad (cadr e) ptys ctx))
+                     ((and (or (xat21-is (car e) "match") (xat21-is (car e) "recv-match")) (fx>= (xat21-plen e) 2))
+                      (xat21-clauses-bad (cddr e) ptys ctx))
                      (t nil))))
          (if (not (null bad)) bad (xat21-rf-scan (xat21-app e (cdr stk)) ptys ctx))))))
+
+;; Reserved or refined binders in `match` / `recv-match` clause patterns.
+(def xat21-clauses-bad (cs ptys (ctx str))
+  (cond
+    ((not (pairp cs)) nil)
+    ((and (pairp (car cs)) (xat21-plist-p (car cs)))
+     (let ((b (xat21-pat-bad (car (car cs)) ptys ctx)))
+       (if (not (null b)) b (xat21-clauses-bad (cdr cs) ptys ctx))))
+    (t (xat21-clauses-bad (cdr cs) ptys ctx))))
+
+;; Reserved or refined binders in one `match` pattern.
+(def xat21-pat-bad (pat ptys (ctx str))
+  (cond
+    ((and (pairp pat) (xat21-is (car pat) ":") (fx= (xat21-plen pat) 3) (xat21-name-p (nth 1 pat)))
+     (let ((ty (nth 2 pat)))
+       (cond
+         ((xat21-reserved-p (nth 1 pat)) (xat21-msg-reserved (nth 1 pat)))
+         ((or (xat21-refine-shape-p ty ptys) (not (null (xat21-nested-refine ty ptys)))) (xat21-msg-r1 ty ctx))
+         (t nil))))
+    ((and (pairp pat) (xat21-is (car pat) "quote")) nil)
+    ((and (pairp pat) (xat21-name-p (car pat))) (xat21-pat-list-bad (cdr pat) ptys ctx))
+    ((pairp pat) (let ((a (xat21-pat-bad (car pat) ptys ctx))) (if (not (null a)) a (xat21-pat-bad (cdr pat) ptys ctx))))
+    ((xat21-reserved-p pat) (xat21-msg-reserved pat))
+    (t nil)))
+
+;; Scan sub-patterns of a compound `match` pattern.
+(def xat21-pat-list-bad (ps ptys (ctx str))
+  (if (not (pairp ps))
+    nil
+    (let ((a (xat21-pat-bad (car ps) ptys ctx))) (if (not (null a)) a (xat21-pat-list-bad (cdr ps) ptys ctx)))))
 
 ;; Reserved or refined `let` binders.
 (def xat21-binds-bad (bs ptys (ctx str))
@@ -2071,10 +2184,11 @@
 
 ;; Rename the predicates of a refinement-shaped type in a declaration (aliases, fields), keeping its binder.
 (def xat21-rf-decl-ty (ty ptys rs (ctx str))
-  (if (not (xat21-refine-shape-p ty ptys))
-    (cons t (cons ty rs))
-    (xat21-let-ok ((r (xat21-rp-list (cddr ty) (map) rs ctx nil)))
-      (cons t (cons (cons (car ty) (cons (cadr ty) (car r))) (cdr r))))))
+  (cond
+    ((not (xat21-refine-shape-p ty ptys)) (cons t (cons ty rs)))
+    ((xat21-reserved-p (cadr ty)) (cons nil (xat21-msg-reserved (cadr ty))))
+    (t (xat21-let-ok ((r (xat21-rp-list (cddr ty) (map) rs ctx nil)))
+         (cons t (cons (cons (car ty) (cons (cadr ty) (car r))) (cdr r)))))))
 
 ;; Rename field refinements of a struct field list or a data variant's fields.
 (def xat21-rf-fields (fs ptys rs (ctx str) acc)
@@ -2197,6 +2311,14 @@
          "(module m (export MyPair make-MyPair MyPair-a) (struct (MyPair a b) (a a) (b b))) (import m) (struct Foo (v i64)) (def f ((p (m/MyPair Foo (list i64)))) -> (i64 (>= result 0)) 1)")
     (vec "t21_rf_pos_params"
          "(def sub2 ((a (i64 q (and (> q 0) (< q 1000)))) (b (i64 p (and (< p a) (> p 0))))) -> (i64 r (> r 0)) (- a b))")
+    (vec "t21_pos_cross_dyn"
+         "(trait (Get a) (get-val ((x a)) -> i64 (ensures (>= result 1)))) (trait (Use a) (use-it ((x a) (g (dyn Get))) -> i64 (ensures (>= result 1)))) (struct One (v i64)) (struct U1 (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Use U1) (def use-it ((x U1) (g (dyn Get))) -> i64 (get-val g))) (def run ((u (dyn Use)) (g (dyn Get))) -> (i64 (>= result 1)) (use-it u g)) (def main () -> i64 (run (pack-dyn Use (make-U1 0)) (pack-dyn Get (make-One 1))))")
+    (vec "t21_pos_match_ctor_pack"
+         "(trait (Get a) (get-val ((x a)) -> i64)) (data Opt (Non) (Som (v i64))) (impl (Get Opt) (def get-val ((x Opt)) -> i64 (match x ((Som v) 1) (Non 0)))) (def run ((d (dyn Get))) -> (i64 (>= result 0)) (get-val d)) (def f ((o Opt)) -> i64 (match o ((Som v) (run (pack-dyn Get (Som 1)))) (Non 0))) (def main () -> i64 (f (Som 1)))")
+    (vec "t21_rf_pos_callhead_let"
+         "(def f ((x (i64 let (let ((y let)) (> y 0))))) -> (i64 (> result 0)) x)")
+    (vec "t21_rf_pos_callhead_if"
+         "(def f ((x (i64 if (if (> if 0) t nil)))) -> (i64 (> result 0)) x)")
     ))
 
 ;; Kernel negatives `(vec name source spec witness)`: the false contract must be refuted at theorem `spec`; a
@@ -2263,6 +2385,12 @@
     (vec "t21_rf_neg_let_alias"
          "(type Pos (i64 x (let ((y (- x 1))) (>= y 0)))) (def f ((a Pos)) -> (i64 (> result 1)) a)"
          "f_spec" "¬ (f_typed 1 (by decide) > 1)")
+    (vec "t21_neg_default_self_dyn"
+         "(trait (Get a) (get-val ((x a)) -> i64) (def as-dyn ((x a)) -> (dyn Get) (pack-dyn Get x))) (struct One (v i64)) (struct Two (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Get Two) (def get-val ((x Two)) -> i64 2)) (def run ((d (dyn Get))) -> (i64 (= result 1)) (get-val d)) (def main () -> i64 (run (as-dyn (make-One 1))))"
+         "run_spec" "¬ (run_typed (XaDynGet.__xa_dync_get__two (Two.mk 0)) = 1)")
+    (vec "t21_neg_bind_typed_shadow"
+         "(trait (Get a) (get-val ((x a)) -> i64)) (struct One (v i64)) (struct Two (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Get Two) (def get-val ((x Two)) -> i64 2)) (def run ((d (dyn Get))) -> (i64 (= result 1)) (get-val d)) (def f ((a One)) -> i64 (bind ((a Two) (n i64)) (values (make-Two 0) 0) (run (pack-dyn Get a)))) (def main () -> i64 (+ (run (pack-dyn Get (make-One 1))) (f (make-One 1))))"
+         "run_spec" "¬ (run_typed (XaDynGet.__xa_dync_get__two (Two.mk 0)) = 1)")
     ))
 
 ;; Fail-closed programs `(vec name source expected-substring)` (D1 to D9, R1 to R3, reserved binders, free names).
@@ -2328,4 +2456,22 @@
     (vec "t21_rf_reserved"
          "(def f ((x i64)) -> i64 (let ((__xa_q x)) __xa_q))"
          "Invalid binder __xa_q: the __xa_ prefix is reserved")
+    (vec "t21_rf_reserved_inline"
+         "(def f ((x (i64 __xa_p (> __xa_p 0)))) -> i64 x)"
+         "Invalid binder __xa_p: the __xa_ prefix is reserved")
+    (vec "t21_rf_reserved_type"
+         "(type Bad (i64 __xa_v (> __xa_v 0))) (def f ((x Bad)) -> i64 x)"
+         "Invalid binder __xa_v: the __xa_ prefix is reserved")
+    (vec "t21_rf_reserved_match"
+         "(data Opt (Non) (Som (v i64))) (def f ((o Opt)) -> i64 (match o ((Som __xa_v) __xa_v) (_ 0)))"
+         "Invalid binder __xa_v: the __xa_ prefix is reserved")
+    (vec "t21_rf_dup_let"
+         "(def f ((x i64 (let ((y x) (y 5)) (> y 0)))) -> i64 x)"
+         "Duplicate binding y in let")
+    (vec "t21_rf_dup_lambda"
+         "(def f ((x i64 (funcall (lambda (q q) (> q 0)) x 5))) -> i64 x)"
+         "Duplicate parameter q in lambda")
+    (vec "t21_rf_free_cond"
+         "(def f ((x (i64 p (cond (z (> p 0)) (t (> p 1)))))) -> i64 x)"
+         "uses the free name 'z'")
     ))
