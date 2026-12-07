@@ -334,6 +334,19 @@
                    (ekf-correct x p h noise (state-add z y obs-angle t) state-angle)
                    (r/Err "slam: invalid EKF observation")))))))
 
+  ;; Recomputes the RTS posterior covariance in Joseph-decomposed form when P_s - P_m loses small P_s to rounding.
+  ;; Recovers Q = Pm - F P F^T from the stored link, so accuracy is O(eps ||P||) when |Q| <= eps ||F P F^T||.
+  (def- rts-joseph-cov ((p f64-vec) (pm f64-vec) (pnext f64-vec) (f f64-vec) (g f64-vec) (n i64)) -> f64-vec
+    (let* ((nn (fx* n n))
+           (a (complement-from (mul g f n n n nil) n nn 0 0 (f64-vec-make nn 0.0)))
+           (ap (mul a p n n n nil))
+           (t1 (mul ap a n n n t))
+           (fp (mul f p n n n nil))
+           (qest (sym-add pm (mul fp f n n n t) -1.0 n))
+           (t2 (mul (mul g qest n n n nil) g n n n t))
+           (t3 (mul (mul g pnext n n n nil) g n n n t)))
+      (sym-add (sym-add t1 t2 1.0 n) t3 1.0 n)))
+
   ;; Takes one backward smoothing step using the predicted covariance at k+1.
   (def- smooth-one ((filt EkfState) (link RtsLink) (next EkfState) (n i64) (angle int)) -> (r/Result EkfState str)
     (let* ((xp (rtslink-prediction link)) (f (rtslink-jacobian link)) (p (ekfstate-cov filt))
@@ -346,7 +359,10 @@
                (x (state-add (ekfstate-mean filt) (mul g err n n 1 nil) angle nil))
                (diff (sym-add (ekfstate-cov next) pm -1.0 n))
                (ps (sym-add p (mul (mul g diff n n n nil) g n n n t) 1.0 n)))
-          (if (gaussian? x ps n) (r/Ok (make-ekfstate x ps)) (r/Err "slam: invalid RTS posterior"))))))
+          (if (gaussian? x ps n)
+            (r/Ok (make-ekfstate x ps))
+            (let ((ps2 (rts-joseph-cov p pm (ekfstate-cov next) f g n)))
+              (if (gaussian? x ps2 n) (r/Ok (make-ekfstate x ps2)) (r/Err "slam: invalid RTS posterior"))))))))
 
   ;; Walks backward in constant stack space, emitting results in chronological order.
   (def- smooth-from ((xs (vec EkfState)) (links (vec RtsLink)) (i i64) (n i64) (angle int)
@@ -740,12 +756,97 @@
     (if (not (pf-layout? o s)) (r/Err "slam: invalid particle layout")
       (match (normalize (pfstate-weights s)) ((r/Ok w) (r/Ok (ess w))) ((r/Err e) (r/Err e)))))
 
-  ;; Computes one weighted covariance lane while ignoring zero-weight outliers.
+  ;; Scalar absolute value for exact power-of-two moment scaling.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Computes an exact integer base-2 exponent e such that v * 2^e lies in [0.5, 2.0].
+  (def- pow2-exp ((v f64) (e i64)) -> i64
+    (cond
+      ((not (and (f64> v 0.0) (finite-m v))) 0)
+      ((f64> v 1.8446744073709552e19) (pow2-exp (f64* v 5.421010862427522e-20) (fx- e 64)))
+      ((f64< v 5.421010862427522e-20) (pow2-exp (f64* v 1.8446744073709552e19) (fx+ e 64)))
+      ((f64> v 2.0) (pow2-exp (f64* v 0.5) (fx- e 1)))
+      ((f64< v 0.5) (pow2-exp (f64* v 2.0) (fx+ e 1)))
+      (t e)))
+
+  ;; Multiplies x by 2^e in bounded power-of-two steps without overflowing intermediate factors.
+  (def- mul-pow2 ((x f64) (e i64)) -> f64
+    (cond
+      ((fx= e 0) x)
+      ((fx>= e 512) (mul-pow2 (f64* x 1.3407807929942597e154) (fx- e 512)))
+      ((fx<= e -512) (mul-pow2 (f64* x 7.458340731200207e-155) (fx+ e 512)))
+      ((fx>= e 64) (mul-pow2 (f64* x 1.8446744073709552e19) (fx- e 64)))
+      ((fx<= e -64) (mul-pow2 (f64* x 5.421010862427522e-20) (fx+ e 64)))
+      ((fx> e 0) (mul-pow2 (f64* x 2.0) (fx- e 1)))
+      (t (mul-pow2 (f64* x 0.5) (fx+ e 1)))))
+
+  ;; Evaluates (rk / W) * dx * dy without intermediate overflow or weight underflow where W = ws * 2^(-em).
+  (def- pf-term-scaled ((rk f64) (dx f64) (dy f64) (ws f64) (em i64)) -> f64
+    (cond
+      ((not (and (finite-m dx) (finite-m dy))) (f64/ 0.0 0.0))
+      ((or (f64= rk 0.0) (f64= dx 0.0) (f64= dy 0.0)) 0.0)
+      (t
+       (let* ((er (pow2-exp rk 0)) (rs (mul-pow2 rk er))
+              (ex (pow2-exp (absf dx) 0)) (dxs (mul-pow2 dx ex))
+              (ey (pow2-exp (absf dy) 0)) (dys (mul-pow2 dy ey)))
+         (mul-pow2 (f64/ (f64* rs (f64* dxs dys)) ws) (fx- em (fx+ er (fx+ ex ey))))))))
+
+  ;; Detects positive raw weights that became subnormal or zero after max-weight normalization.
+  (def- has-crushed-weight? ((raw f64-vec) (w f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((and (f64> (f64-vec-ref raw i) 0.0) (f64< (f64-vec-ref w i) 1.0e-290))
+       t)
+      (t (has-crushed-weight? raw w (fx+ i 1) n))))
+
+  ;; Sums raw_k / mx to recover the scaled total weight denominator for extreme weight spreads.
+  (def- sum-scaled-raw ((raw f64-vec) (mx f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (sum-scaled-raw raw mx (fx+ i 1) n (f64+ acc (f64/ (f64-vec-ref raw i) mx)))))
+
+  ;; Computes one mean coordinate from unnormalized weights without crushing tiny positive outliers.
+  (def- pf-mean-lane-scaled ((x f64-vec) (raw f64-vec) (d i64) (n i64) (i i64) (ws f64) (em i64) (k i64) (sum f64)) -> f64
+    (if (fx>= k n) sum
+      (let* ((rk (f64-vec-ref raw k)) (xk (f64-vec-ref x (fx+ (fx* k d) i)))
+             (v (if (or (f64= rk 0.0) (f64= xk 0.0)) 0.0
+                  (let* ((er (pow2-exp rk 0)) (rs (mul-pow2 rk er))
+                         (ex (pow2-exp (absf xk) 0)) (xs (mul-pow2 xk ex)))
+                    (mul-pow2 (f64/ (f64* rs xs) ws) (fx- em (fx+ er ex)))))))
+        (pf-mean-lane-scaled x raw d n i ws em (fx+ k 1) (f64+ sum v)))))
+
+  ;; Forms the weighted mean using exact power-of-two scaling on extreme-spread particle weights.
+  (def- pf-mean-scaled ((x f64-vec) (raw f64-vec) (d i64) (n i64) (ws f64) (em i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i d) out
+      (pf-mean-scaled x raw d n ws em (fx+ i 1)
+                      (f64-vec-set out i (pf-mean-lane-scaled x raw d n i ws em 0 0.0)))))
+
+  ;; Computes one covariance lane from unnormalized weights without crushing tiny weights or overflowing dx*dy.
+  (def- pf-cov-lane-scaled ((x f64-vec) (raw f64-vec) (d i64) (n i64) (i i64) (j i64)
+                            (mi f64) (mj f64) (ws f64) (em i64) (k i64) (sum f64)) -> f64
+    (if (fx>= k n) sum
+      (let* ((base (fx* k d)) (rk (f64-vec-ref raw k))
+             (v (if (f64= rk 0.0) 0.0
+                  (pf-term-scaled rk (f64- (f64-vec-ref x (fx+ base i)) mi)
+                                  (f64- (f64-vec-ref x (fx+ base j)) mj) ws em))))
+        (pf-cov-lane-scaled x raw d n i j mi mj ws em (fx+ k 1) (f64+ sum v)))))
+
+  ;; Mirrors each lower-triangular covariance entry computed from unnormalized scaled weights.
+  (def- pf-cov-scaled ((x f64-vec) (raw f64-vec) (mu f64-vec) (d i64) (n i64) (ws f64) (em i64)
+                       (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx>= i d) out)
+          ((fx> j i) (pf-cov-scaled x raw mu d n ws em (fx+ i 1) 0 out))
+          (t (let* ((v (pf-cov-lane-scaled x raw d n i j (f64-vec-ref mu i) (f64-vec-ref mu j) ws em 0 0.0))
+                    ((a !f64-vec) (f64-vec-set out (fx+ (fx* i d) j) v)))
+               (pf-cov-scaled x raw mu d n ws em i (fx+ j 1) (f64-vec-set a (fx+ (fx* j d) i) v))))))
+
+  ;; Computes one weighted covariance lane while ignoring zero-weight outliers and intermediate dx*dy overflow.
   (def- pf-cov-lane ((x f64-vec) (w f64-vec) (d i64) (n i64) (i i64) (j i64) (mi f64) (mj f64) (k i64) (sum f64)) -> f64
     (if (fx>= k n) sum
       (let* ((base (fx* k d)) (p (f64-vec-ref w k))
              (v (if (f64= p 0.0) 0.0
-                  (f64* p (f64* (f64- (f64-vec-ref x (fx+ base i)) mi) (f64- (f64-vec-ref x (fx+ base j)) mj))))))
+                  (let* ((dx (f64- (f64-vec-ref x (fx+ base i)) mi))
+                         (dy (f64- (f64-vec-ref x (fx+ base j)) mj))
+                         (prod (f64* p (f64* dx dy))))
+                    (if (finite-m prod) prod (pf-term-scaled p dx dy 1.0 0))))))
         (pf-cov-lane x w d n i j mi mj (fx+ k 1) (f64+ sum v)))))
 
   ;; Mirrors each lower-triangular weighted covariance entry exactly.
@@ -767,14 +868,23 @@
                   (let ((d (narrow (pfstate-dim s))))
                     (fx<= (f64-vec-len (pfstate-weights s)) (fx/ (narrow (slamlimits-max-lanes o)) (fx* d d))))))
       (r/Err "slam: invalid particle layout or moment work limit")
-      (match (normalize (pfstate-weights s))
-        ((r/Err e) (r/Err e))
-        ((r/Ok w)
-         (let* ((x (pfstate-particles s)) (d (narrow (pfstate-dim s))) (n (f64-vec-len w))
-                (mu (pf-mean-from x w d n 0 (f64-vec-make d 0.0)))
-                (cov (pf-cov-from x w mu d n 0 0 (f64-vec-make (fx* d d) 0.0))))
-           (if (and (lanes-finite? mu) (lanes-finite? cov)) (r/Ok (make-pfstats mu cov (ess w)))
-             (r/Err "slam: non-finite particle moments")))))))
+      (let ((raw (pfstate-weights s)))
+        (match (normalize raw)
+          ((r/Err e) (r/Err e))
+          ((r/Ok w)
+           (let* ((x (pfstate-particles s)) (d (narrow (pfstate-dim s))) (n (f64-vec-len w))
+                  (crushed (has-crushed-weight? raw w 0 n)))
+             (if (not crushed)
+               (let* ((mu (pf-mean-from x w d n 0 (f64-vec-make d 0.0)))
+                      (cov (pf-cov-from x w mu d n 0 0 (f64-vec-make (fx* d d) 0.0))))
+                 (if (and (lanes-finite? mu) (lanes-finite? cov)) (r/Ok (make-pfstats mu cov (ess w)))
+                   (r/Err "slam: non-finite particle moments")))
+               (let* ((mx (weight-max raw 0 n 0.0)) (em (pow2-exp mx 0))
+                      (ws (f64* (sum-scaled-raw raw mx 0 n 0.0) (mul-pow2 mx em)))
+                      (mu (pf-mean-scaled x raw d n ws em 0 (f64-vec-make d 0.0)))
+                      (cov (pf-cov-scaled x raw mu d n ws em 0 0 (f64-vec-make (fx* d d) 0.0))))
+                 (if (and (lanes-finite? mu) (lanes-finite? cov)) (r/Ok (make-pfstats mu cov (ess w)))
+                   (r/Err "slam: non-finite particle moments"))))))))))
 
   ;; Locates the last positive lane, ensuring roundoff never selects a trailing zero weight.
   (def- last-positive ((w f64-vec) (i i64)) -> i64
