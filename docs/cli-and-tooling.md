@@ -50,7 +50,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make compiler` | Builds `build/alien-compiler` from [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), verifying exact byte-for-byte **Stage-2 == Stage-3**. Uses a SHA-256-checked `.build_cache` entry when present; pass `NO_CACHE=1` to bypass the cache and re-verify the fixed point. |
 | `make compiler-fast` | Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch. |
 | `make tools` | Builds all 15 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`. |
-| `make assemble` | Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 178 modules in `COMPILER_MODULES` (`157` core + `20` ACR; `~14 ms`). Run after editing any compiler module. |
+| `make assemble` | Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 179 modules in `COMPILER_MODULES` (`159` core + `20` ACR; `~14 ms`). Run after editing any compiler module. |
 | `make test` | Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-exp` ([`lib/exp/`](../lib/exp/)), `alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`, and the AIR, runtime, and backend self-tests via `build/alien-runner`. Auto-generates a random `ALIEN_NODE_COOKIE` for TCP actor phases. |
 | `make test-mt` | Runs multi-target smoke checks (swarm selftest, seeded multi-target differential oracle, Win64 SIMD spill, and native macOS host/SDK checks on Darwin). |
 | `make test-darwin-full` | On Apple Silicon macOS hosts, runs a cold bootstrap verifying byte-exact Stage-2 == Stage-3 Mach-O objects, Phase 0, `make render-src`, and portable `build/alien-test` phases. |
@@ -58,6 +58,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make test-web` | Runs the AlienWeb test suite (`tests/web/run_web_tests.aln $(WEB_TEST_ARGS)`). |
 | `make test-mvc` | Runs the AlienMVC core, full-stack, and `alien-mvc` CLI test suites (`tests/mvc/`). |
 | `make ml-runtime` | Builds the native Alien-ML host-device runtime (`alien-ml-rt` and `libalien_ml_rt.so`). |
+| `make alien-serve` | Builds the standalone ACR OpenAI-compatible ML serving binary (`build/alien-serve` from `tools/ml/alien_serve.aln`). |
+| `make ptx-check` | Runs the optional CUDA PTX reproducibility and SASS register-spill audit (`verify_ptx_repro.py` and `audit_all_ptx_sass.py --fail-on-spill`). |
 | `make test-ml-vulkan` | Runs the Alien-ML Vulkan compute and runtime tests (`m13_vulkan_ml_test.aln`, `p8_vulkan_rt_test.aln`). |
 | `make test-acr` | Runs the [656-check strict x86-64 ACR suite](../tests/acr/run-acr-tests.aln), including green-actor scheduling, supervision, structured parallelism, HTTP/SSE, UDP/IPv6/DNS, non-blocking I/O, distributed nodes, TLS 1.3/HTTPS, WebSockets, gRPC/H2/QUIC, QoS, hot reload, stock parity, fail-closed CLI rejections, and scale. |
 | `make test-acr-a64` | Runs the [169-check AArch64 ACR suite](../tests/acr/run-acr-a64-tests.aln). The runner finds `qemu-aarch64` in `/usr/bin`, `/bin`, `/usr/local/bin`, then `PATH`; override with `make test-acr-a64 QEMU_AARCH64=<path>` (or `--qemu <path>`). |
@@ -97,7 +99,7 @@ make check        # full gate: test + examples + verify
 `make` itself ([`Makefile`](../Makefile)) is optional. Once `build/alien-compiler` exists, build each native tool with the command its Makefile rule runs: `build/alien-compiler --call <entry> --aln-file-arg tools/<source>.aln --out-elf build/<tool>`, where `<entry>` is the packed-ELF compiler entry named in that rule (`build/alien-eval` uses its own evaluator entry). `build/alien-runner` ([`tools/xa_run_tests.aln`](../tools/xa_run_tests.aln), which imports `lib/exp/*`) is compiled through the CLI, and every gate runs through `build/alien-runner` (or [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) via `build/alien-run`):
 
 ```sh
-# Build the 14th tool (alien-runner, importing lib/exp/*)
+# Build alien-runner (importing lib/exp/*)
 build/alien --lib-dir lib --file tools/xa_run_tests.aln --bin build/alien-runner
 
 # Run gates without make (pure Alien, zero Python)
