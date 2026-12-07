@@ -1386,7 +1386,7 @@ export namespace acr_quic {
         if ((acked === null)) {
           return c;
         } else {
-          const af = qtx.ackFold(sent, qconnCc(c), acked, now);
+          const af = qtx.ackFold(sent, qconnCc(c), acked, rs, now);
           const lp = snGet(sent, largest);
           const cc1 = ((lp === null) ? tail(af) : qcc.cubicRttUpdate(tail(af), al_wrap((now - qsentTime(lp)))));
           const sp2 = qspaceWithLargestAcked(qspaceWithSent(sp, head(af)), imax(largest, qspaceLargestAcked(sp)));
@@ -1580,7 +1580,7 @@ export namespace acr_quic {
       if ((al_truthy(qstreamTxReset(st)) || (al_truthy(uniSid(sid)) && (!(al_truthy(localSid(c, sid))))))) {
         return c;
       } else {
-        return maybeGc(queueFrame(putStream(c, qstreamWithTxPos(qstreamWithTxBuf(qstreamWithTxReset(st, true), ""), 0n)), 2n, FResetStream(sid, code, qstreamTxOff(st))), sid);
+        return maybeGc(queueFrame(putStream(c, qtx.streamResetTx(st)), 2n, FResetStream(sid, code, qstreamTxOff(st))), sid);
       }
     }
   }
@@ -1599,7 +1599,7 @@ export namespace acr_quic {
           ? c
           : queueFrame(putStream(c, qstreamWithRxReset(st, -2n)), 2n, FStopSending(sid, code))
       );
-      if ((al_truthy(qstreamTxFinSent(st)) && (qstreamTxPos(st) >= al_len(qstreamTxBuf(st))))) {
+      if (al_truthy(streamTxDone(st))) {
         return c1;
       } else {
         return resetLocal(c1, sid, code);
@@ -2248,7 +2248,7 @@ export namespace acr_quic {
     const c0 = putStream(qconnWithState(debugConn(true, "", 0n, cfg, sha256("acr_quic debug")), 1n), (
       al_truthy(sent)
         ? qstreamWithTxFinSent(qstreamWithTxOff(st, 3n), true)
-        : qstreamWithTxBuf(st, "GET")
+        : qtx.streamAppendTx(st, "GET", true)
     ));
     const c1 = (
       al_truthy(abort)

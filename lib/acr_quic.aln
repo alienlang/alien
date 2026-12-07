@@ -638,7 +638,7 @@
         (if (fx>= largest (qspace-next-pn sp)) (fail c 10 "ACK of unsent packet")
           (let* ((sent (qspace-sent sp)) (acked (acked-packets sent rs)))
             (if (null acked) c
-              (let* ((af (qtx/ack-fold sent (qconn-cc c) acked now))
+              (let* ((af (qtx/ack-fold sent (qconn-cc c) acked rs now))
                      (lp (sn-get sent largest))
                      (cc1 (if (null lp) (cdr af) (qcc/cubic-rtt-update (cdr af) (fx- now (qsent-time lp)))))
                      (sp2 (qspace-with-largest-acked (qspace-with-sent sp (car af)) (imax largest (qspace-largest-acked sp))))
@@ -741,7 +741,7 @@
     (if (not (has (qconn-streams c) sid)) c
       (let ((st (get (qconn-streams c) sid)))
         (if (or (qstream-tx-reset st) (and (uni-sid sid) (not (local-sid c sid)))) c
-          (maybe-gc (queue-frame (put-stream c (qstream-with-tx-pos (qstream-with-tx-buf (qstream-with-tx-reset st t) "") 0)) 2
+          (maybe-gc (queue-frame (put-stream c (qtx/stream-reset-tx st)) 2
                       (FResetStream sid code (qstream-tx-off st))) sid)))))
 
   ;; Abandon sid (RFC 9000 Section 3.5): STOP_SENDING once (rx-reset -2 marks it), RESET_STREAM only while bytes or FIN are unsent.
@@ -750,7 +750,7 @@
       (let* ((st (get (qconn-streams c) sid))
              (c1 (if (or (fx>= (qstream-rx-fin st) 0) (not (fx= (qstream-rx-reset st) -1)) (and (uni-sid sid) (local-sid c sid))) c
                    (queue-frame (put-stream c (qstream-with-rx-reset st -2)) 2 (FStopSending sid code)))))
-        (if (and (qstream-tx-fin-sent st) (fx>= (qstream-tx-pos st) (len (qstream-tx-buf st)))) c1 (reset-local c1 sid code)))))
+        (if (stream-tx-done st) c1 (reset-local c1 sid code)))))
 
   ;; Apply a MAX_STREAM_DATA credit and wake the stream's sender.
   (def- on-max-stream-data ((c QConn) (sid i64) (n i64)) -> QConn
@@ -1029,7 +1029,7 @@
   (def quic-debug-abort ((cfg QuicConfig) (sent bool) (abort bool) (n i64)) -> (list QFrame)
     (let* ((st (qstream-with-tx-fin (new-stream 0 65536 65536) t))
            (c0 (put-stream (qconn-with-state (debug-conn t "" 0 cfg (sha256 "acr_quic debug")) 1)
-                 (if sent (qstream-with-tx-fin-sent (qstream-with-tx-off st 3) t) (qstream-with-tx-buf st "GET"))))
+                 (if sent (qstream-with-tx-fin-sent (qstream-with-tx-off st 3) t) (qtx/stream-append-tx st "GET" t))))
            (c1 (if abort (abort-stream (stream-rx (stream-rx (abort-stream c0 0 268) 0 0 "ab" nil) 0 10 "xy" nil) 0 268) c0)))
       (qspace-pending (qconn-sp2 (if (has (qconn-streams c1) 0) (consume-credit c1 (get (qconn-streams c1) 0) n) c1)))))
 

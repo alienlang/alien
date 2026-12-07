@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 50 fns, 7 structs | 9 effectful]
+// [Alien pure view (go) | 55 fns, 8 structs | 9 effectful]
 package acr_quic_tx
 
 // Alien semantics helpers used below
@@ -137,7 +137,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_quic_tx
 
-// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
 // import acr_net as net
 
@@ -756,14 +756,20 @@ func migBuildProbe(cipher int64, phase int64, dcid string, pn int64, la int64, r
 	return qc.protectShortCipher(cipher, phase, dcid, pn, la, pl, key, iv, hp)
 }
 
-// Fold newly acknowledged packets out of SentTree and through CUBIC in one pass without copying QConn.
-func ackFold[F any](sent w.Senttree[F], cc w.Qcong, ps []w.Qsent[F], now int64) struct{ Head w.Senttree[F]; Tail w.Qcong } {
+// Fold newly acknowledged packets ps (in order) through CUBIC.
+// local
+func ackCcFold[F any](cc w.Qcong, ps []w.Qsent[F], now int64) w.Qcong {
 	if (ps == nil) {
-		return struct{ Head w.Senttree[F]; Tail w.Qcong }{Head: sent, Tail: cc}
+		return cc
 	} else {
-		p := alHead(ps)
-		return ackFold(w.snDel(sent, w.qsentPn(p)), qcc.cubicOnAck(cc, p, now), alTail(ps), now)
+		return ackCcFold(qcc.cubicOnAck(cc, alHead(ps), now), alTail(ps), now)
 	}
+}
+
+// Retire the packets ps that the ACK ranges rs cover from SentTree (one O(log n) range cut per ACK range,
+// not one delete per packet) and fold them through CUBIC, without copying QConn.
+func ackFold[F any](sent w.Senttree[F], cc w.Qcong, ps []w.Qsent[F], rs []struct{ Head int64; Tail int64 }, now int64) struct{ Head w.Senttree[F]; Tail w.Qcong } {
+	return struct{ Head w.Senttree[F]; Tail w.Qcong }{Head: w.snDelAcked(sent, rs), Tail: ackCcFold(cc, ps, now)}
 }
 
 // True when both receive and transmit directions of stream st are finished so it can be garbage collected.
@@ -773,7 +779,7 @@ func streamGcReady(st w.Qstream, local bool, uni bool) bool {
 			(w.qstreamRxReset(st) >= 0)) &&
 		((alTruthy(uni) && (!alTruthy(local))) ||
 			alTruthy(w.qstreamTxReset(st)) ||
-			(alTruthy(w.qstreamTxFinSent(st)) && (w.qstreamTxPos(st) >= alLen(w.qstreamTxBuf(st))))))
+			alTruthy(w.streamTxDone(st))))
 }
 
 // Result of pulling up to max-bytes of ready stream chunks (fitting within the 4 KiB actor message slab).
@@ -824,12 +830,117 @@ func pullRxChunks(rq []string, rlen int64, finAll bool, maxB int64) RxPull {
 	}
 }
 
-// Append outbound data (and FIN) onto stream st, compacting only if a partial tx-pos prefix exists.
+// Stream st with its whole send side replaced in one record copy: head chunk, read position in it, forward
+// (q) and reversed (rq) tail chunks, unsent byte total, next send offset, FIN requested and FIN sent.
+// local
+func withTx(st w.Qstream, head string, pos int64, q []string, rq []string, unsent int64, off int64, fin bool, finSent bool) w.Qstream {
+	return w.makeQstream(
+		w.qstreamId(st),
+		head,
+		pos,
+		q,
+		rq,
+		unsent,
+		off,
+		fin,
+		finSent,
+		w.qstreamTxMax(st),
+		w.qstreamTxReset(st),
+		w.qstreamRxChunks(st),
+		w.qstreamRxOff(st),
+		w.qstreamRxReady(st),
+		w.qstreamRxReadyLen(st),
+		w.qstreamRxFin(st),
+		w.qstreamRxHigh(st),
+		w.qstreamRxMax(st),
+		w.qstreamRxRead(st),
+		w.qstreamRxReset(st),
+		w.qstreamFinDelivered(st),
+	)
+}
+
+// Append outbound data (and FIN) onto stream st in O(1): an empty queue takes data as its head chunk, a busy
+// one conses it onto the reversed tail, and an empty write stores no chunk (so a queued chunk is never empty).
 func streamAppendTx(st w.Qstream, data string, fin bool) w.Qstream {
-	buf := w.qstreamTxBuf(st)
-	pos := w.qstreamTxPos(st)
-	nbuf := func() any { if (pos == 0) { return func() any { if (alLen(buf) == 0) { return data }; return alCat(buf, data) }() }; return alCat(alSub(buf, pos, alLen(buf)), data) }()
-	return w.qstreamWithTxFin(w.qstreamWithTxPos(w.qstreamWithTxBuf(st, nbuf), 0), fin)
+	n := alLen(data)
+	u := w.qstreamTxUnsent(st)
+	if (n == 0) {
+		return w.qstreamWithTxFin(st, fin)
+	} else if (u == 0) {
+		return withTx(st, data, 0, nil, nil, n, w.qstreamTxOff(st), fin, w.qstreamTxFinSent(st))
+	} else {
+		return withTx(
+			st,
+			w.qstreamTxHead(st),
+			w.qstreamTxPos(st),
+			w.qstreamTxQ(st),
+			alCons(data, w.qstreamTxRq(st)),
+			alWrap((u + n)),
+			w.qstreamTxOff(st),
+			fin,
+			w.qstreamTxFinSent(st),
+		)
+	}
+}
+
+// Abandon the send side (RFC 9000 Section 3.1 "Reset Sent"): mark st reset and drop every queued chunk.
+func streamResetTx(st w.Qstream) w.Qstream {
+	return w.qstreamWithTxReset(
+		withTx(st, "", 0, nil, nil, 0, w.qstreamTxOff(st), w.qstreamTxFin(st), w.qstreamTxFinSent(st)),
+		true,
+	)
+}
+
+// Bytes taken off the front of a send queue and the queue (head, pos, q, rq) left behind.
+type TxTake struct {
+	Data string
+	Head string
+	Pos int64
+	Q []string
+	Rq []string
+}
+
+func makeTxtake(data string, head string, pos int64, q []string, rq []string) TxTake {
+	return TxTake{Data: data, Head: head, Pos: pos, Q: q, Rq: rq}
+}
+
+// One frame payload from the reversed pieces ps (zero-copy when a single piece).
+// local
+func txqJoin(ps []string) string {
+	if (alTail(ps) == nil) {
+		return alHead(ps)
+	} else {
+		return bytesConcat(reverse(ps))
+	}
+}
+
+// Take n > 0 bytes from position pos of head onwards, continuing into q and then into the reversed tail rq
+// (reversed once per refill, so amortized O(1) per chunk); pieces holds earlier parts, newest first. A whole
+// unread head chunk is passed through without a copy; an emptied queue leaves head "" and pos 0.
+// local
+func txqTake(head string, pos int64, q []string, rq []string, n int64, pieces []string) TxTake {
+	hl := alLen(head)
+	r := alWrap((hl - pos))
+	if (n < r) {
+		return makeTxtake(
+			txqJoin(alCons(alSub(head, pos, alWrap((pos + n))), pieces)),
+			head,
+			alWrap((pos + n)),
+			q,
+			rq,
+		)
+	} else {
+		ps := alCons(func() any { if (pos == 0) { return head }; return alSub(head, pos, hl) }(), pieces)
+		fq := func() any { if (q == nil) { return reverse(rq) }; return q }()
+		frq := func() any { if (q == nil) { return nil }; return rq }()
+		if (fq == nil) {
+			return makeTxtake(txqJoin(ps), "", 0, nil, nil)
+		} else if (n == r) {
+			return makeTxtake(txqJoin(ps), alHead(fq), 0, alTail(fq), frq)
+		} else {
+			return txqTake(alHead(fq), 0, alTail(fq), frq, alWrap((n - r)), ps)
+		}
+	}
 }
 
 // Result of carving one STREAM frame payload out of a stream within room and flow credit.
@@ -848,12 +959,10 @@ func makeFillstep(ok bool, st w.Qstream, fl w.Qflow, off int64, data string, fin
 	return FillStep{Ok: ok, St: st, Fl: fl, Off: off, Data: data, Fin: fin, Used: used, More: more}
 }
 
-// Carve one STREAM frame out of st within room bytes and flow credit.
+// Carve one STREAM frame out of st within room bytes and stream/connection flow credit, coalescing across
+// queued chunk boundaries; FIN rides on the frame that drains the queue (or alone once it is empty).
 func fillOneStream(st w.Qstream, fl w.Qflow, sid int64, room int64) FillStep {
-	buf := w.qstreamTxBuf(st)
-	pos := w.qstreamTxPos(st)
-	blen := alLen(buf)
-	rem := alWrap((blen - pos))
+	rem := w.qstreamTxUnsent(st)
 	off := w.qstreamTxOff(st)
 	hdr := alWrap((3 + alWrap((w.vlqLen(sid) + func() any { if (off > 0) { return w.vlqLen(off) }; return 0 }()))))
 	credit := w.imin(alWrap((w.qstreamTxMax(st) - off)), alWrap((w.qflowPeerMaxData(fl) - w.qflowTxData(fl))))
@@ -867,23 +976,22 @@ func fillOneStream(st w.Qstream, fl w.Qflow, sid int64, room int64) FillStep {
 	if (alTruthy(w.qstreamTxReset(st)) || ((n == 0) && (!alTruthy(finNow)))) {
 		return makeFillstep(nil, st, fl, off, "", nil, 0, nil)
 	} else {
-		npos := alWrap((pos + n))
-		st1 := func() any { if (npos == blen) { return w.qstreamWithTxPos(w.qstreamWithTxBuf(st, ""), 0) }; return w.qstreamWithTxPos(st, npos) }()
-		st2 := w.qstreamWithTxFinSent(
-			w.qstreamWithTxOff(st1, alWrap((off + n))),
+		tk := func() any { if (n > 0) { return txqTake(w.qstreamTxHead(st), w.qstreamTxPos(st), w.qstreamTxQ(st), w.qstreamTxRq(st), n, nil) }; return makeTxtake("", "", 0, nil, nil) }()
+		d := txtakeData(tk)
+		m := alLen(d)
+		st2 := withTx(
+			st,
+			txtakeHead(tk),
+			txtakePos(tk),
+			txtakeQ(tk),
+			txtakeRq(tk),
+			alWrap((rem - m)),
+			alWrap((off + m)),
+			w.qstreamTxFin(st),
 			alOr(w.qstreamTxFinSent(st), func() any { return finNow }),
 		)
-		fl2 := w.qflowWithTxData(fl, alWrap((w.qflowTxData(fl) + n)))
-		return makeFillstep(
-			true,
-			st2,
-			fl2,
-			off,
-			alSub(buf, pos, npos),
-			finNow,
-			alWrap((hdr + n)),
-			w.streamSendable(st2),
-		)
+		fl2 := w.qflowWithTxData(fl, alWrap((w.qflowTxData(fl) + m)))
+		return makeFillstep(true, st2, fl2, off, d, finNow, alWrap((hdr + m)), w.streamSendable(st2))
 	}
 }
 
