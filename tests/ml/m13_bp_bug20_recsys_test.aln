@@ -1,11 +1,11 @@
 ;;; tests/ml/m13_bp_bug20_recsys_test.aln -- BP-Bug20 ML/RecSys regressions (each gate fails pre-fix):
-;;;   1. ext/ml/rt_common.h: g_rt_l3_sem_slot and g_rt_l3_sem_dirty must compile cleanly under GCC
-;;;      -std=c11 -Wall -Wextra -Werror in standalone C harnesses (fixes m12_featprep_and_mmap_sigbus_r16_test
-;;;      and m10_infer_qgemm_r16_test).
+;;;   1. ext/ml/rt_common.h: g_rt_l3_sem_slot, g_rt_l3_sem_dirty, and g_rt_dist_sync_comm_fn must
+;;;      compile cleanly under GCC -std=c11 -Wall -Wextra -Werror in standalone C harnesses (fixes
+;;;      m12_featprep_and_mmap_sigbus_r16_test and m10_infer_qgemm_r16_test).
 ;;;   2. ext/ml/rt_cuda_sampling.h: SMP_MAX_H must be INT32_MAX - 255 so H = INT32_MAX - 255 reaches
 ;;;      launch while H = INT32_MAX - 254 is rejected as ERR_INVALID_ARG (fixes m12_bh5_cuda_static_test).
-;;;   3. ext/ml/rt_bulk_io.h: rt_bulk_shm_append_output must reject n > cap without (size_t)cap - n
-;;;      underflow / buffer overflow and guard resp[i] with i >= n.
+;;;   3. ext/ml/rt_bulk_io.h: rt_bulk_shm_append_output must reject n > cap (returning clamped cap)
+;;;      without (size_t)cap - n underflow / buffer overflow.
 ;;;   4. ext/ml/rt_cublaslt.h: rt_cublaslt_try_dispatch must call rt_cgraph_mark_failed(st) when
 ;;;      rt_cr8_silu_inplace, cublasLtMatmul, or cublasLtMatrixTransform fails during CUDA Graph capture.
 ;;;
@@ -14,6 +14,7 @@
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 
 ;; Reports a failing assertion and aborts the test run.
 (def- check ((label str) (ok bool)) -> bool
@@ -40,11 +41,18 @@
              (and (fx= (at run 0) 0) (s/contains (at run 1) marker)))
       t)))
 
-;; Gate 1: standalone C11 harness including ext/ml/rt_common.h compiles under GCC -Werror=unused-variable.
+;; Gate 1: standalone C11 harness including ext/ml/rt_common.h compiles under GCC -Wall -Wextra -Werror.
 (def- gate1-rt-common-unused! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec)
   (let ((src (cat "#include \"ext/ml/rt_common.h\"\n"
+                  "#include <assert.h>\n"
                   "#include <stdio.h>\n"
+                  "#include <stdlib.h>\n"
                   "int main(void) {\n"
+                  "    RtState *st = (RtState *)calloc(1, sizeof(*st));\n"
+                  "    assert(st != NULL);\n"
+                  "    st->cu.is_capturing = true;\n"
+                  "    assert(rt_cuda_sync(st) == CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);\n"
+                  "    free(st);\n"
                   "    printf(\"GATE1_RT_COMMON_OK\\n\");\n"
                   "    return 0;\n"
                   "}\n")))
@@ -110,7 +118,9 @@
        "    uint32_t n = (uint32_t)n_i;\n"
        "    buf[n] = 0x5A;\n"
        "    uint32_t r_over = rt_bulk_shm_append_output(st, buf, n, n - 1u);\n"
-       "    assert(r_over == n && buf[n] == 0x5A && buf[n + 15] == 0x5A);\n"
+       "    assert(r_over == n - 1u && buf[n] == 0x5A && buf[n + 15] == 0x5A);\n"
+       "    uint8_t bad[16] = \"OK 1 \\n\";\n"
+       "    assert(rt_bulk_shm_append_output(st, bad, 6u, 16u) == 6u);\n"
        "    uint32_t r_ok = rt_bulk_shm_append_output(st, buf, n, (uint32_t)sizeof(buf));\n"
        "    assert(r_ok == n + 16u && memcmp(buf + n, vals, 16u) == 0);\n"
        "    free(st);\n"
@@ -156,26 +166,24 @@
 
 ;; Gates 2-4: verifies SMP_MAX_H, rt_bulk_shm_append_output guards, and rt_cublaslt_try_dispatch capture failure.
 (def- gates234-runtime! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((hdr (read-file "ext/ml/rt_bulk_io.h")))
-    (check "rt_bulk_io.h missing i >= n guard"
-           (s/contains hdr "if (i == d || i >= n || (resp[i] != ' ' && resp[i] != '\\n')) return n;")))
   (run-c-probe! tmp cc "g234_runtime" (runtime-gates-c-src) (list "-pthread" "-ldl" "-lm") "GATES_2_3_4_OK")
   (print "[PASS] Gate 2: SMP_MAX_H == INT32_MAX - 255 exact rep-penalty history bound")
-  (print "[PASS] Gate 3: rt_bulk_shm_append_output guards n > cap underflow and i >= n")
+  (print "[PASS] Gate 3: rt_bulk_shm_append_output clamps n > cap and guards malformed replies")
   (print "[PASS] Gate 4: rt_cublaslt_try_dispatch marks CUDA Graph capture failed on SiLU failure")
   t)
 
 ;; Main entrypoint executing all four BP-Bug20 regression gates.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((cc (find-gcc)))
-    (check "GCC C11 compiler required" (not (null cc)))
-    (let* ((tmp (sh/mktemp-dir "m13-bp-bug20"))
-           (res (xa-try
-                  (lambda ()
-                    (gate1-rt-common-unused! tmp (str cc))
-                    (gates234-runtime! tmp (str cc))
-                    t))))
-      (sh/rm-rf tmp)
-      (if (and (vecp res) (eq (at res 0) 'ok))
-        (progn (print "[PASS] m13_bp_bug20_recsys_test") 0)
-        (error (cat "m13_bp_bug20_recsys_test FAILED: " (format-sexp res)))))))
+    (if (null cc)
+      (progn (tk/skip-suite! "m13_bp_bug20_recsys_test" "gcc/cc not found") 0)
+      (let* ((tmp (sh/mktemp-dir "m13-bp-bug20"))
+             (res (xa-try
+                    (lambda ()
+                      (gate1-rt-common-unused! tmp (str cc))
+                      (gates234-runtime! tmp (str cc))
+                      t))))
+        (sh/rm-rf tmp)
+        (if (and (vecp res) (eq (at res 0) 'ok))
+          (progn (print "[PASS] m13_bp_bug20_recsys_test") 0)
+          (error (cat "m13_bp_bug20_recsys_test FAILED: " (format-sexp res))))))))
