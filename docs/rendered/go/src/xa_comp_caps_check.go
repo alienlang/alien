@@ -1754,6 +1754,7 @@ func xaUqEvalSetq(args any, env any, dead any, uid any, kstk any, state any) any
 		if symbolp(v) {
 			vn := alStr(v)
 			hit := xaAvlGet(vn, xaUqEnvVars(env))
+			_pchk := xaBorpChkSetq(vn, hit, kstk)
 			if ((xaUqEnvAdepth(env) > 0) && ((hit == nil) || (nth(2, alTail(hit)) < xaUqEnvAdepth(env)))) {
 				panic("with-arena forbids mutating outer/global state")
 			} else if ((!(hit == nil)) && alTruthy(xaBorSlotP(nth(0, alTail(hit))))) {
@@ -1905,6 +1906,8 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 				state,
 			)
 		}
+	} else if (alEqual(hn, "__xa_par_run") && alTruthy(xaBorpShapeP(args))) {
+		return xaBorpEval(args, env, dead, uid, kstk, state)
 	} else if (alEqual(hn, "__xa_par_run") || alEqual(hn, "__xa_future")) {
 		return xaUqEvalFnArgs(
 			args,
@@ -2326,6 +2329,8 @@ func xaUqCont(val any, dead any, uid any, kstk any, state any) any {
 				alCons([]any{alSym("drop-shared"), wenv}, rem),
 				state,
 			)
+		} else if alEq(kind, alSym("par-branch")) {
+			return xaBorpCont(fr, val, dead, uid, rem, state)
 		} else if alEq(kind, alSym("drop-shared")) {
 			c := xaUqConsumeAny(val, nth(1, fr), dead, nth(3, state))
 			return xaUqCont(xaBorDrop(val, xaNthSafe(2, fr)), alTail(c), uid, rem, state)

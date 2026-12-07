@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar B: outer !map read-borrowed inside par-let, then updated in place after the join.
+
+;; Helper reading a key from a borrowed (&map str i64).
+(def- lookup-m ((m (&map str i64)) (k str)) -> i64 (map-get-or m k -1))
+
+;; Reads a !map across par-let branches and updates it in place afterwards.
+(def main ()
+  (let* (((m0 (!map str i64)) (map-put (make-map) "a" 10))
+         ((m1 (!map str i64)) (map-put m0 "b" 20))
+         (s (par-let ((va (lookup-m m1 "a"))
+                      (vb (map-get-or m1 "b" 0))
+                      (sz (map-len m1)))
+              (fx+ (fx+ va vb) sz)))
+         ((m2 (!map str i64)) (map-put m1 "c" s)))
+    (list s (map-get-or m2 "c" 0) (map-len m2))))

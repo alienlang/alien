@@ -364,7 +364,10 @@ func xarT15WitnessRaw(trait any, patterns any) string {
 
 // Identify record type syntax before generic application handling or uniqueness erasure.
 func xarT15RecordP(ty any) bool {
-	return (pairp(ty) && (alEq(alHead(ty), alSym("record")) || alEq(alHead(ty), alSym("!record"))))
+	return (pairp(ty) &&
+		(alEq(alHead(ty), alSym("record")) ||
+			alEq(alHead(ty), alSym("!record")) ||
+			alEq(alHead(ty), alSym("&record"))))
 }
 
 // Distinguish an optional field from a required field whose value can be nil.

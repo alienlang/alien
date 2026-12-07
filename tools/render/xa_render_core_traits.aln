@@ -307,19 +307,21 @@
 ;; Return an updated `stbl` carrying `let`/`par-let`/`let*` binding types when Rust trait bounds or
 ;; trait declarations are active, leaving `stbl` untouched otherwise.
 (def xar-stbl-let-tys (stbl bnds (is-star bool) (lang str))
-  (if (and (equal lang "rust") (not (null stbl))
-           (or (has stbl "__cur_bounds") (has stbl "__has_traits") (has stbl "__xar_t18_rust_scope")))
-    (if is-star
-      (xar-stbl-letstar-tys-loop bnds stbl)
-      (let ((vt (map-get-or stbl "__cur_var_tys" (map))))
-        (put stbl "__cur_var_tys" (xar-stbl-let-tys-loop bnds stbl vt))))
-    stbl))
+  (let ((st1 (if (and (equal lang "rust") (not (null stbl))
+                      (or (has stbl "__cur_bounds") (has stbl "__has_traits") (has stbl "__xar_t18_rust_scope")))
+               (if is-star
+                 (xar-stbl-letstar-tys-loop bnds stbl)
+                 (let ((vt (map-get-or stbl "__cur_var_tys" (map))))
+                   (put stbl "__cur_var_tys" (xar-stbl-let-tys-loop bnds stbl vt))))
+               stbl)))
+    (if (equal lang "rust") (xar-t21-rust-bor-let-vars st1 bnds is-star) st1)))
 
 ;; Return an updated `stbl` recording lambda parameter types when Rust trait bounds or traits are active.
 (def xar-stbl-lambda-tys (stbl params (lang str))
-  (if (and (equal lang "rust") (not (null stbl)) (or (has stbl "__cur_bounds") (has stbl "__has_traits")))
-    (xar-stbl-with-param-tys stbl params)
-    stbl))
+  (let ((st1 (if (and (equal lang "rust") (not (null stbl)) (or (has stbl "__cur_bounds") (has stbl "__has_traits")))
+               (xar-stbl-with-param-tys stbl params)
+               stbl)))
+    (if (equal lang "rust") (xar-t21-rust-bor-shadow st1 params) st1)))
 
 ;; Update `__cur_var_tys` for `mv-let`/`bind` binders: declared binder types win, then element types
 ;; inferred from a direct `(values ...)` (or single-value) producer, else `nil` to clear shadowed outer types.
@@ -339,17 +341,18 @@
 
 ;; Return an updated `stbl` recording `mv-let`/`bind` binder types when Rust trait bounds or traits are active.
 (def xar-stbl-mvlet-tys (stbl vars prod (lang str))
-  (if (and (equal lang "rust") (not (null stbl))
-           (or (has stbl "__cur_bounds") (has stbl "__has_traits"))
-           (xar-proper-list-p vars))
-    (let* ((vals (cond
-                   ((and (pairp prod) (symbolp (car prod)) (equal (string-downcase (str (car prod))) "values"))
-                    (cdr prod))
-                   ((and (pairp vars) (null (cdr vars))) (list prod))
-                   (t nil)))
-           (vt (map-get-or stbl "__cur_var_tys" (map))))
-      (put stbl "__cur_var_tys" (xar-stbl-mvlet-tys-loop vars vals stbl vt)))
-    stbl))
+  (let ((st1 (if (and (equal lang "rust") (not (null stbl))
+                      (or (has stbl "__cur_bounds") (has stbl "__has_traits"))
+                      (xar-proper-list-p vars))
+               (let* ((vals (cond
+                              ((and (pairp prod) (symbolp (car prod)) (equal (string-downcase (str (car prod))) "values"))
+                               (cdr prod))
+                              ((and (pairp vars) (null (cdr vars))) (list prod))
+                              (t nil)))
+                      (vt (map-get-or stbl "__cur_var_tys" (map))))
+                 (put stbl "__cur_var_tys" (xar-stbl-mvlet-tys-loop vars vals stbl vt)))
+               stbl)))
+    (if (and (equal lang "rust") (xar-proper-list-p vars)) (xar-t21-rust-bor-shadow st1 vars) st1)))
 
 ;; Propagate struct/ADT field types into constructor sub-patterns and clear/retype shadowed match binders.
 (def xar-stbl-pat-tys-fields (args ftys env stbl vt)
@@ -395,16 +398,17 @@
     (put stbl "__cur_match_scrut_ty" nil)
     stbl))
 
-;; Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm when Rust trait
-;; bounds or traits are active.
+;; Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm and clearing
+;; shadowed Rust borrow-variable markers from `__cur_bor_vars`.
 (def xar-stbl-pat-tys (stbl pat env (lang str))
-  (if (and (equal lang "rust") (not (null stbl)) (or (has stbl "__cur_bounds") (has stbl "__has_traits")))
-    (let ((hint (get stbl "__cur_match_scrut_ty")))
-      (->> (map-get-or stbl "__cur_var_tys" (map))
-        (xar-stbl-pat-tys-loop pat hint env stbl)
-        (put stbl "__cur_var_tys")
-        xar-stbl-clear-match-scrut))
-    stbl))
+  (let ((st1 (if (and (equal lang "rust") (not (null stbl)) (or (has stbl "__cur_bounds") (has stbl "__has_traits")))
+               (let ((hint (get stbl "__cur_match_scrut_ty")))
+                 (->> (map-get-or stbl "__cur_var_tys" (map))
+                   (xar-stbl-pat-tys-loop pat hint env stbl)
+                   (put stbl "__cur_var_tys")
+                   xar-stbl-clear-match-scrut))
+               stbl)))
+    (if (equal lang "rust") (xar-t21-rust-bor-shadow st1 (xar-t21-pat-binders pat nil)) st1)))
 
 ;; Collect all parameter indices of a trait method whose declared type is the trait's type variable.
 (def xar-trait-dispatch-idxs-loop (params (tyvar str) (i i64) acc)

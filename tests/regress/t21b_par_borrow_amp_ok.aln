@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar B: &i64-vec and (&vec i64) parameters read-borrowed inside par-let, with caller FBIP update after return.
+
+;; Sums a borrowed &i64-vec parameter.
+(def- sum-v ((v &i64-vec)) -> i64 (i64-vec-sum v))
+
+;; Reads both borrowed parameters inside par-let.
+(def- par-read-amp ((a &i64-vec) (b (&vec i64))) -> i64
+  (par-let ((s (sum-v a)) (n (len b)) (h (vec-ref b 0)))
+    (fx+ s (fx+ n h))))
+
+;; Lends both unique containers, then updates both in place after the helper returns.
+(def main ()
+  (let* (((a !i64-vec) (i64-vec-from-list '(2 4 6 8)))
+         ((b (!vec i64)) (vec 100 200))
+         (r (par-read-amp a b))
+         ((a2 !i64-vec) (i64-vec-set a 0 r))
+         ((b2 (!vec i64)) (vec-set b 1 (fx+ r 1))))
+    (list r (i64-vec-ref a2 0) (vec-ref b2 1))))

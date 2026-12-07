@@ -1955,12 +1955,16 @@ func xarTyMentionsTpsetP(ty any, tpset any) bool {
 // Render a C++20 parameter type, wrapping `std::function<...>` in `std::type_identity_t<...>` when
 // it references an enclosing template parameter so callers can pass lambdas directly.
 func xarCppRenderParamType(ty any, kw any, env any, stbl any) string {
-	base := xarCppRenderType(ty, kw, env, stbl)
-	tpset := xarEffTpset(nil, stbl)
-	if (alTruthy(xarTyIsFnP(ty)) && (!(tpset == nil)) && alTruthy(xarTyMentionsTpsetP(ty, tpset))) {
-		return alCat("std::type_identity_t<", base, ">")
+	if alTruthy(xarT21BorTypeP(ty)) {
+		return xarT21BorViewCpp(ty, kw, env, stbl)
 	} else {
-		return base
+		base := xarCppRenderType(ty, kw, env, stbl)
+		tpset := xarEffTpset(nil, stbl)
+		if (alTruthy(xarTyIsFnP(ty)) && (!(tpset == nil)) && alTruthy(xarTyMentionsTpsetP(ty, tpset))) {
+			return alCat("std::type_identity_t<", base, ">")
+		} else {
+			return base
+		}
 	}
 }
 

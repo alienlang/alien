@@ -1,0 +1,1 @@
+COMPILE-ERROR: pmap worker function must be pure

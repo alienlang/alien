@@ -184,13 +184,14 @@ export function xarErlRenderDefun(form: unknown, isLocal: unknown, isMacro: unkn
       ? ""
       : ("% !unique: " + xarSanitizeComment(stringJoin(uniqAll, ", "), null) + "\n")
   );
+  const borCmt = xarT21BorComment(params, pnames, "% &borrow: ");
   const decS = xarErlRenderDecreases(decs, env1, stblTp, null);
   const [reqLines, u1] = xarErlRenderAsserts(reqs, "requires", env1, stblTp, null);
   const env2 = xarErlEnvWithUsed(env1, u1);
   const reqPfx = ((reqLines === null) ? "" : (stringJoin(reqLines, ",\n") + ",\n"));
   if ((ens === null)) {
     const [bstr, _u2] = xarErlRenderBody(body, env2, stblTp, true, 1n);
-    return (ann + doc + locCmt + capCmt + uniqCmt + reqCmt + specCmt + fnName + "(" + stringJoin(pnames, ", ") + ") ->\n" + decS + reqPfx + "    " + bstr + ".\n\n");
+    return (ann + doc + locCmt + capCmt + uniqCmt + borCmt + reqCmt + specCmt + fnName + "(" + stringJoin(pnames, ", ") + ") ->\n" + decS + reqPfx + "    " + bstr + ".\n\n");
   } else {
     const [rvar, env3] = xarErlFreshTmp("Result", env2);
     const [bstr, u2] = xarErlRenderBody(body, env3, stblTp, null, 1n);
@@ -205,7 +206,7 @@ export function xarErlRenderDefun(form: unknown, isLocal: unknown, isMacro: unkn
       xarErlEnvVars(env3)
     );
     const [ensLines, _u3] = xarErlRenderAsserts(ens, "ensures", ensEnv, stblTp, null);
-    return (ann + doc + locCmt + capCmt + uniqCmt + reqCmt + specCmt + fnName + "(" + stringJoin(pnames, ", ") + ") ->\n" + decS + reqPfx + "    " + rvar + " = " + bstr + ",\n" + stringJoin(ensLines, ",\n") + ",\n" + "    " + rvar + ".\n\n");
+    return (ann + doc + locCmt + capCmt + uniqCmt + borCmt + reqCmt + specCmt + fnName + "(" + stringJoin(pnames, ", ") + ") ->\n" + decS + reqPfx + "    " + rvar + " = " + bstr + ",\n" + stringJoin(ensLines, ",\n") + ",\n" + "    " + rvar + ".\n\n");
   }
 }
 

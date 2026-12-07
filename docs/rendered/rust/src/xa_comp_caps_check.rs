@@ -11,6 +11,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -1323,6 +1324,7 @@ pub fn xa_uq_eval_setq(args: Val, env: Val, dead: Val, uid: Val, kstk: Val, stat
         if symbolp(v) {
             let vn = v.to_string();
             let hit = xa_avl_get(vn, xa_uq_env_vars(env));
+            let _pchk = xa_borp_chk_setq(vn, hit, kstk);
             if ((xa_uq_env_adepth(env) > 0) && (hit.is_none() || (nth(2, tail(hit)) < xa_uq_env_adepth(env)))) {
                 panic!("{}", "with-arena forbids mutating outer/global state");
             } else if ((!hit.is_none()) && al_truthy(&(xa_bor_slot_p(nth(0, tail(hit)))))) {
@@ -1415,6 +1417,8 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
         } else {
             xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons(vec![sym("ret-shared")], kstk), state)
         }
+    } else if ((hn == "__xa_par_run") && al_truthy(&(xa_borp_shape_p(args)))) {
+        xa_borp_eval(args, env, dead, uid, kstk, state)
     } else if ((hn == "__xa_par_run") || (hn == "__xa_future")) {
         xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons(vec![sym("ret-shared")], kstk), state)
     } else {
@@ -1710,6 +1714,8 @@ pub fn xa_uq_cont(val: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
             let wenv = nth(2, fr);
             let c = xa_uq_consume_any(val, wenv, dead, nth(3, state));
             xa_uq_eval_seq(nth(1, fr), wenv, tail(c), uid, cons(vec![sym("drop-shared"), wenv], rem), state)
+        } else if al_eq(kind, sym("par-branch")) {
+            xa_borp_cont(fr, val, dead, uid, rem, state)
         } else if al_eq(kind, sym("drop-shared")) {
             let c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state));
             xa_uq_cont(xa_bor_drop(val, xa_nth_safe(2, fr)), tail(c), uid, rem, state)

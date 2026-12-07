@@ -579,7 +579,7 @@ xar_stbl_letstar_tys_loop(Bnds, Stbl) ->
 %% trait declarations are active, leaving `stbl` untouched otherwise.
 % -spec xar_stbl_let_tys(any(), any(), boolean(), string()) -> any().
 xar_stbl_let_tys(Stbl, Bnds, IsStar, Lang) ->
-    case ((Lang =:= "rust") andalso
+    St1 = case ((Lang =:= "rust") andalso
         (not (Stbl =:= nil orelse Stbl =:= [])) andalso
         (maps:is_key("__cur_bounds", Stbl) orelse
             maps:is_key("__has_traits", Stbl) orelse
@@ -592,16 +592,24 @@ xar_stbl_let_tys(Stbl, Bnds, IsStar, Lang) ->
                     al_put(Stbl, "__cur_var_tys", xar_stbl_let_tys_loop(Bnds, Stbl, Vt))
             end;
         false -> Stbl
+    end,
+    case (Lang =:= "rust") of
+        true -> xar_t21_rust_bor_let_vars(St1, Bnds, IsStar);
+        false -> St1
     end.
 
 %% Return an updated `stbl` recording lambda parameter types when Rust trait bounds or traits are active.
 % -spec xar_stbl_lambda_tys(any(), any(), string()) -> any().
 xar_stbl_lambda_tys(Stbl, Params, Lang) ->
-    case ((Lang =:= "rust") andalso
+    St1 = case ((Lang =:= "rust") andalso
         (not (Stbl =:= nil orelse Stbl =:= [])) andalso
         (maps:is_key("__cur_bounds", Stbl) orelse maps:is_key("__has_traits", Stbl))) of
         true -> xar_stbl_with_param_tys(Stbl, Params);
         false -> Stbl
+    end,
+    case (Lang =:= "rust") of
+        true -> xar_t21_rust_bor_shadow(St1, Params);
+        false -> St1
     end.
 
 %% Update `__cur_var_tys` for `mv-let`/`bind` binders: declared binder types win, then element types
@@ -637,7 +645,7 @@ xar_stbl_mvlet_tys_loop(Vars, Vals, OuterStbl, Acc) ->
 %% Return an updated `stbl` recording `mv-let`/`bind` binder types when Rust trait bounds or traits are active.
 % -spec xar_stbl_mvlet_tys(any(), any(), any(), string()) -> any().
 xar_stbl_mvlet_tys(Stbl, Vars, Prod, Lang) ->
-    case ((Lang =:= "rust") andalso
+    St1 = case ((Lang =:= "rust") andalso
         (not (Stbl =:= nil orelse Stbl =:= [])) andalso
         (maps:is_key("__cur_bounds", Stbl) orelse maps:is_key("__has_traits", Stbl)) andalso
         al_truthy(xar_proper_list_p(Vars))) of
@@ -654,6 +662,10 @@ xar_stbl_mvlet_tys(Stbl, Vars, Prod, Lang) ->
             Vt = al_map_get_or(Stbl, "__cur_var_tys", #{}),
             al_put(Stbl, "__cur_var_tys", xar_stbl_mvlet_tys_loop(Vars, Vals, Stbl, Vt));
         false -> Stbl
+    end,
+    case ((Lang =:= "rust") andalso al_truthy(xar_proper_list_p(Vars))) of
+        true -> xar_t21_rust_bor_shadow(St1, Vars);
+        false -> St1
     end.
 
 %% Propagate struct/ADT field types into constructor sub-patterns and clear/retype shadowed match binders.
@@ -737,11 +749,11 @@ xar_stbl_clear_match_scrut(Stbl) ->
         false -> Stbl
     end.
 
-%% Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm when Rust trait
-%% bounds or traits are active.
+%% Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm and clearing
+%% shadowed Rust borrow-variable markers from `__cur_bor_vars`.
 % -spec xar_stbl_pat_tys(any(), any(), any(), string()) -> any().
 xar_stbl_pat_tys(Stbl, Pat, Env, Lang) ->
-    case ((Lang =:= "rust") andalso
+    St1 = case ((Lang =:= "rust") andalso
         (not (Stbl =:= nil orelse Stbl =:= [])) andalso
         (maps:is_key("__cur_bounds", Stbl) orelse maps:is_key("__has_traits", Stbl))) of
         true ->
@@ -751,6 +763,10 @@ xar_stbl_pat_tys(Stbl, Pat, Env, Lang) ->
             _Th3 = al_put(Stbl, "__cur_var_tys", _Th2),
             xar_stbl_clear_match_scrut(_Th3);
         false -> Stbl
+    end,
+    case (Lang =:= "rust") of
+        true -> xar_t21_rust_bor_shadow(St1, xar_t21_pat_binders(Pat, nil));
+        false -> St1
     end.
 
 %% Collect all parameter indices of a trait method whose declared type is the trait's type variable.

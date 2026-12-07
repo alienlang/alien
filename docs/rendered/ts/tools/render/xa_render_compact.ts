@@ -2390,7 +2390,8 @@ export function xarRenderProgramDispatch(forms: unknown, lang: unknown, annotate
       const stats = xarPrescanWithCases(forms_2, cases);
       const stbl00 = xarFixPascalCollisions(mapPut(al_at(stats, 7n), ("__kw_" + lang), xarBuildMangle(forms_2, lang, al_at(stats, 7n))));
       const stbl0 = xarT11Stbl(stbl00, info, lang);
-      const stbl = (al_equal(lang, "ts") ? xarTsPrescanImports(forms_2, stbl0) : stbl0);
+      const stbl1 = (al_equal(lang, "ts") ? xarTsPrescanImports(forms_2, stbl0) : stbl0);
+      const stbl = (al_equal(lang, "rust") ? xarT21PrescanBorfns(forms_2, stbl1, null) : stbl1);
       const banner0 = xarRenderBanner(stats, lang);
       const body = xarRenderTopLoopEnv(
         forms_2,
@@ -2403,13 +2404,14 @@ export function xarRenderProgramDispatch(forms: unknown, lang: unknown, annotate
         0n,
         null
       );
-      const banner = (
+      const banner1 = (
         (al_equal(lang, "py") &&
           (!(al_truthy(xarStrContainsP(banner0, "from __future__ import annotations")))) &&
           al_truthy(xarPyNeedsFutureAnnP(body, stbl)))
           ? (banner0 + "from __future__ import annotations\n")
           : banner0
       );
+      const banner = (al_equal(lang, "py") ? (banner1 + xarT21PyBorImports(body)) : banner1);
       const prelude = (xarT11NumPrelude(lang, stbl) + xarRenderPrelude(body, lang));
       const out = xarFixBytes(((al_len(body) === 0n) ? banner : (banner + prelude + "\n" + body)), lang);
       return [out, al_at(stats, 0n), al_at(stats, 1n), al_at(stats, 2n), xarCountLines(out)];
