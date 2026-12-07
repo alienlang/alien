@@ -4217,7 +4217,7 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
             true -> Errs;
             false -> al_cons(("invalid svc/brk imm at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_9 when AlCase_9 =:= 'v-add'; AlCase_9 =:= 'v-sub'; AlCase_9 =:= 'v-mul'; AlCase_9 =:= 'v-mla'; AlCase_9 =:= 'v-smin'; AlCase_9 =:= 'v-smax'; AlCase_9 =:= 'v-cmeq'; AlCase_9 =:= 'v-cmgt'; AlCase_9 =:= 'v-fadd'; AlCase_9 =:= 'v-fsub'; AlCase_9 =:= 'v-fmul'; AlCase_9 =:= 'v-fmla'; AlCase_9 =:= 'v-fcmeq'; AlCase_9 =:= 'v-fcmgt'; AlCase_9 =:= 'v-orr'; AlCase_9 =:= 'v-and'; AlCase_9 =:= 'v-eor'; AlCase_9 =:= 'v-bsl' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
+        AlCase_9 when AlCase_9 =:= 'v-add'; AlCase_9 =:= 'v-sub'; AlCase_9 =:= 'v-mul'; AlCase_9 =:= 'v-mla'; AlCase_9 =:= 'v-smin'; AlCase_9 =:= 'v-smax'; AlCase_9 =:= 'v-cmeq'; AlCase_9 =:= 'v-cmgt'; AlCase_9 =:= 'v-fadd'; AlCase_9 =:= 'v-fsub'; AlCase_9 =:= 'v-fmul'; AlCase_9 =:= 'v-fdiv'; AlCase_9 =:= 'v-fmla'; AlCase_9 =:= 'v-fcmeq'; AlCase_9 =:= 'v-fcmgt'; AlCase_9 =:= 'v-orr'; AlCase_9 =:= 'v-and'; AlCase_9 =:= 'v-eor'; AlCase_9 =:= 'v-bsl' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(4, Ins)))) of
@@ -4229,7 +4229,7 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
             true -> Errs;
             false -> al_cons(("invalid NEON 2-reg operand at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_11 when AlCase_11 =:= 'v-addv'; AlCase_11 =:= 'v-sminv'; AlCase_11 =:= 'v-smaxv'; AlCase_11 =:= 'v-dup-gpr' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
+        AlCase_11 when AlCase_11 =:= 'v-addv'; AlCase_11 =:= 'v-sminv'; AlCase_11 =:= 'v-smaxv'; AlCase_11 =:= 'v-dup-gpr'; AlCase_11 =:= 'v-fsqrt' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins)))) of
             true -> Errs;
@@ -4283,7 +4283,7 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
 %% xa-be-a64-inst-word: FP ops s2/s4/d2, MUL/MLA no d2, across-lanes no s2/d2, ORR b8/b16).
 xa_be_a64_chk_v_arr_p(Op, Arr) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fsub'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt' -> ((Arr =:= s2) orelse (Arr =:= s4) orelse (Arr =:= d2));
+        AlCase_1 when AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fsub'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fdiv'; AlCase_1 =:= 'v-fsqrt'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt' -> ((Arr =:= s2) orelse (Arr =:= s4) orelse (Arr =:= d2));
         AlCase_2 when AlCase_2 =:= 'v-mul'; AlCase_2 =:= 'v-mla'; AlCase_2 =:= 'v-smin'; AlCase_2 =:= 'v-smax' -> ((Arr =:= b8) orelse
             (Arr =:= b16) orelse
             (Arr =:= h4) orelse

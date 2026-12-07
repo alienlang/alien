@@ -1725,6 +1725,8 @@ xa_be_x64_inst_may_use_tmp_p(Ins) ->
         (Op =:= "v.mul") orelse
         (Op =:= "v.min") orelse
         (Op =:= "v.max") orelse
+        (Op =:= "v.div") orelse
+        (Op =:= "v.sqrt") orelse
         (Op =:= "v.fma") orelse
         (Op =:= "v.cmpeq") orelse
         (Op =:= "v.cmpgt") orelse
@@ -3440,8 +3442,8 @@ end, Vid, true);
     end.
 
 %% Use index the destination of a SIMD op prefers to share (RA `tied` hint), or nil: `v.fma` accumulates into its
-%% addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.cmpeq` are 2-address SSE (dst op= src), and a
-%% `v.extract`/`v.widen` reusing its dying source register needs no copy.
+%% addend (vfmadd231 dst = a*b + dst), 128-bit `v.add`/`v.mul`/`v.div`/`v.cmpeq` are 2-address SSE (dst op= src),
+%% and a `v.extract`/`v.widen`/`v.sqrt` reusing its dying source register needs no copy.
 xa_be_x64_mir_v_tie_idx(Opstr, RawArgs, Dsts) ->
     case (Opstr =:= "v.fma") of
         true -> case ((xa_list_len(RawArgs) =:= 3) andalso
@@ -3460,7 +3462,8 @@ xa_be_x64_mir_v_tie_idx(Opstr, RawArgs, Dsts) ->
             (Opstr =:= "v.cmpgt") orelse
             (Opstr =:= "v.or") orelse
             (Opstr =:= "v.and") orelse
-            (Opstr =:= "v.xor")) of
+            (Opstr =:= "v.xor") orelse
+            (Opstr =:= "v.div")) of
             true -> case ((is_list(RawArgs) andalso RawArgs =/= []) andalso
                 (xa_air_v_op_tag(al_car(RawArgs)) =:= var) andalso
                 (is_list(Dsts) andalso Dsts =/= []) andalso
@@ -3468,7 +3471,7 @@ xa_be_x64_mir_v_tie_idx(Opstr, RawArgs, Dsts) ->
                 true -> 0;
                 false -> nil
             end;
-            false -> case ((Opstr =:= "v.extract") orelse (Opstr =:= "v.widen")) of
+            false -> case ((Opstr =:= "v.extract") orelse (Opstr =:= "v.widen") orelse (Opstr =:= "v.sqrt")) of
                 true -> Src = case ((is_list(RawArgs) andalso RawArgs =/= []) andalso
                     (xa_air_v_op_tag(al_car(RawArgs)) =:= 'imm-type')) of
                     true -> al_cdr(RawArgs);

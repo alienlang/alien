@@ -582,6 +582,8 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 			204,
 			205,
 			206,
+			208,
+			209,
 		},
 		[]any{alCons(0, 1), alCons(0, 7), alCons(7, 8), alCons(8, 12), alCons(12, 15), alCons(15, 0)},
 		__th_22,

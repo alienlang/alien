@@ -8,7 +8,7 @@
 ;;;   1. Byte-equal-count reduction (`u8-vec` / `string`, 16-wide `v16i8`: `v.load` + `v.cmpeq` + `v.movemask` + `l.popcnt`).
 ;;;   2. `i64-vec` integer reductions (`+`, `xor`, `and`, `or`, 2-wide `v2i64`), supporting both direct unboxed `i64`
 ;;;      loops and user-level `i64-vec-ref` loops with branchless 61-bit fixnum range tracking (`v_ovf`) for exact trap parity.
-;;;   3. Elementwise contiguous maps (`f64-vec` add/sub/mul/axpy 2-wide `v2f64`, `u8-vec` xor/and/or 16-wide `v16i8`,
+;;;   3. Elementwise contiguous maps (`f64-vec` add/sub/mul/div/sqrt/axpy 2-wide `v2f64`, `u8-vec` xor/and/or 16-wide `v16i8`,
 ;;;      `i64-vec` add/sub/xor/and/or 2-wide `v2i64`) whose single store runs on every iteration (a store under an
 ;;;      in-loop condition stays scalar) and whose other blocks make no call (only the stored container's own setter
 ;;;      slow path behind guards the vector loop proves is exempt), guarded in the preheader by runtime writability
@@ -734,9 +734,12 @@
 ;;; 3. Family 3: Elementwise & Scalar-Broadcast Maps (`f64`, `f32`, `i64`, `i32`, `u8`)
 ;;; ============================================================================
 
-;; Maps scalar elementwise op to SIMD op for element type `ety`, or nil.
+;; Maps scalar elementwise op to SIMD op for element type `ety`, or nil. `f64` lanes also map `l.fdiv` / `l.fsqrt` to
+;; `v.div` / `v.sqrt` (`divpd`/`sqrtpd`, `fdiv`/`fsqrt` .2d, `f64x2.div`/`.sqrt`), each lane exactly the scalar op.
 (def xa-air-opt-lv-map-vop (op ety)
   (cond
+    ((and (equal ety "f64") (equal op "l.fdiv")) "v.div")
+    ((and (equal ety "f64") (equal op "l.fsqrt")) "v.sqrt")
     ((or (equal ety "f64") (equal ety "f32"))
      (cond ((equal op "l.fadd") "v.add") ((equal op "l.fsub") "v.sub") ((equal op "l.fmul") "v.mul")
            ((equal op "l.fmin") "v.min") ((equal op "l.fmax") "v.max") (t nil)))

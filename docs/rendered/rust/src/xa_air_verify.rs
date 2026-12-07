@@ -2966,7 +2966,13 @@ pub fn xa_air_v_typing_vec_a_op_p(opstr: Val) -> bool {
                                                 (opstr == "v.or") ||
                                                 (
                                                     (opstr == "v.and") ||
-                                                    ((opstr == "v.xor") || ((opstr == "v.broadcast") || (opstr == "v.widen")))
+                                                    (
+                                                        (opstr == "v.xor") ||
+                                                        (
+                                                            (opstr == "v.broadcast") ||
+                                                            ((opstr == "v.widen") || ((opstr == "v.div") || (opstr == "v.sqrt")))
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )
@@ -3064,6 +3070,16 @@ pub fn xa_air_v_check_inst_typing_vec_a(inst: Val, valtbl: Val, blocks: Val, dat
             errs
         } else {
             xa_air_v_push_err(errs, fn_name, blk_name, src, concat(opstr, " must produce vec dst"))
+        };
+        xa_air_v_check_all_args_type(args, d0ty, valtbl, fn_name, blk_name, src, opstr, e1)
+    } else if ((opstr == "v.div") || (opstr == "v.sqrt")) {
+        let e1 = if ((ndsts == 1) &&
+                al_truthy(&(xa_air_v_vec_type_p(d0ty))) &&
+                ((nth(1, d0ty)).to_string() == "f64") &&
+                (nth(2, d0ty) == 2)) {
+            errs
+        } else {
+            xa_air_v_push_err(errs, fn_name, blk_name, src, concat(opstr, " must produce one (vec f64 2) dst"))
         };
         xa_air_v_check_all_args_type(args, d0ty, valtbl, fn_name, blk_name, src, opstr, e1)
     } else if (opstr == "v.broadcast") {

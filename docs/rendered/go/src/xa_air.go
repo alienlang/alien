@@ -2010,7 +2010,8 @@ func xaAirOpInfoL(op any) any {
 
 // Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
 // double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
-// `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+// `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` quotient and square root (each lane exactly `l.fdiv` /
+// `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
 func xaAirOpInfoV(op any) any {
 	if alEqual(op, "v.load") {
 		return []any{"l", "op", 3, 3, 1, 16}
@@ -2022,6 +2023,10 @@ func xaAirOpInfoV(op any) any {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.mul") {
 		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.div") {
+		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.sqrt") {
+		return []any{"l", "op", 1, 1, 0, 0}
 	} else if alEqual(op, "v.min") {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.max") {

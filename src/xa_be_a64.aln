@@ -918,6 +918,9 @@
     (v-fcmeq (xa-be-a64-dproc2-word (fxor 237036544 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-cmgt (xa-be-a64-dproc2-word (fxor 236991488 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
     (v-fcmgt (xa-be-a64-dproc2-word (fxor 782296064 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
+    ;; (v-fdiv arr vd vn vm) / (v-fsqrt arr vd vn): lane-wise IEEE-754 FDIV / FSQRT (vector) on s2, s4 or d2 lanes.
+    (v-fdiv (xa-be-a64-dproc2-word (fxor 773913600 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
+    (v-fsqrt (xa-be-a64-dproc2-word (fxor 782366720 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 0))
     (v-orr
      (xa-be-a64-dproc2-word
        (fxor 245373952 (case a1 (b8 0) (b16 1073741824) (else (error "Invalid AArch64 NEON orr arrangement"))))
