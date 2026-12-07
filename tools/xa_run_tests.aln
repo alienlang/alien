@@ -1730,7 +1730,8 @@
 
 ;; Static benchmark source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-bench-files ()
-  (list "bench/bvp_colloc/alien_arm.aln" "bench/bvp_colloc/run.aln"
+  (list "bench/gopt/alien_arm.aln" "bench/gopt/run.aln"
+        "bench/bvp_colloc/alien_arm.aln" "bench/bvp_colloc/run.aln"
         "bench/sat/run.aln" "bench/sat/sat_alien.aln" "bench/sat/dlx_alien.aln" "bench/sat/maxsat_alien.aln"
         "bench/specfn/alien_arm.aln" "bench/specfn/run.aln"
         "bench/quad_nd/alien_arm.aln" "bench/quad_nd/run.aln"
@@ -1828,7 +1829,7 @@
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
-  (list "tests/exp_specfn_test.aln" "tests/exp_specfn_edge_test.aln"
+  (list "tests/exp_gopt_cmaes_test.aln" "tests/exp_gopt_cmaes_edge_test.aln"
         "tests/exp_quad_cubature_test.aln" "tests/exp_quad_cubature_edge_test.aln"
         "tests/exp_bvp_colloc_test.aln" "tests/exp_bvp_colloc_edge_test.aln"
         "tests/exp_specfn_test.aln" "tests/exp_specfn_edge_test.aln"
@@ -2216,6 +2217,7 @@
     (xrt-cmd-job "exp-ssm-kalman-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ssm")) env-s wd nil)
     (xrt-cmd-job "exp-ecc-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ecc")) env-s wd nil)
     (xrt-cmd-job "exp-geodesy-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geodesy")) env-s wd nil)
+    (xrt-cmd-job "exp-gopt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "gopt")) env-s wd nil)
     (xrt-cmd-job "exp-prox-opt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prox_opt")) env-s wd nil)
     (xrt-cmd-job "exp-survival-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "survival")) env-s wd nil)

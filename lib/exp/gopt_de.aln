@@ -1,0 +1,279 @@
+;;; Differential evolution with synchronous generations and bounded success-history adaptation.
+(module exp.gopt_de
+  (export gopt-de-solve gopt-nelder-mead gopt-powell)
+  (import result :as r)
+  (import exp.gopt_core :as g)
+  (import exp.gopt_local :as local)
+  (import exp.ml.math_pure :as m)
+  (import exp.prop :as p)
+
+  ;; Individuals hold feasible unit-box coordinates and a sanitized objective.
+  (type Member (pair f64-vec f64))
+
+  ;; A generation observes the old population and rank order through completion.
+  (struct Config (obj g/GoptObjective) (lo f64-vec) (hi f64-vec) (n i64) (size i64)
+                 (strategy sym) (repair sym) (f f64) (cr f64) (history i64))
+
+  ;; Archive entries are displaced parents; once full, replace a uniformly drawn slot.
+  (struct Archive (points (vec f64-vec)) (size i64))
+
+  ;; Each slot holds a location for Cauchy F and normal CR draws.
+  (struct History (fs f64-vec) (cs f64-vec) (slot i64))
+
+  ;; Successful control parameters are weighted by finite objective reduction.
+  (struct Success (old f64) (new f64) (f f64) (cr f64))
+
+  ;; Batch state retains the global incumbent independently of the selected parents.
+  (struct Batch (next (vec Member)) (best Member) (archive Archive) (changes (list Success)) (rng p/PropRng))
+
+  ;; Score only feasible physical coordinates, preserving the normalized member.
+  (def- score ((c Config) (u f64-vec)) -> Member
+    (cons u (g/gopt-score (config-obj c) (g/gopt-unbox (config-lo c) (config-hi c) u))))
+
+  ;; A bounded word draw uses multiply-free rejection and passes back its consumed state.
+  (def- below ((rng p/PropRng) (n i64) (tries i64)) -> (pair i64 p/PropRng)
+    (let* ((v (p/rng-bits60 rng)) (k (fxmod v n)) (next (p/rng-next rng)))
+      (if (or (fx>= tries 7) (fx<= (fx- v k) (fx- 1152921504606846975 (fx- n 1)))) (cons k next)
+        (below next n (fx+ tries 1)))))
+
+  ;; Fill an identity permutation for one new Latin-hypercube axis.
+  (def- identity ((i i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= i (len out)) out (identity (fx+ i 1) (put out i i))))
+
+  ;; Fisher-Yates consumes one bounded draw for each nontrivial suffix.
+  (def- shuffle ((rng p/PropRng) (i i64) (a !i32-vec)) -> (pair i32-vec p/PropRng)
+    (if (fx<= i 0) (cons a rng)
+      (let* ((draw (below rng (fx+ i 1) 0)) (j (car draw)) (v (at a i)) (w (at a j)))
+        (shuffle (cdr draw) (fx- i 1) (put (put a i w) j v)))))
+
+  ;; Sample each stratum while transferring the packed workspace to the next axis.
+  (def- stripe ((rng p/PropRng) (a i32-vec) (axis i64) (i i64) (n i64) (off i64) (lhs bool) (x !f64-vec))
+    -> (pair f64-vec p/PropRng)
+    (if (fx= i (len a)) (fill rng (fx+ axis 1) n (len a) lhs x)
+      (let* ((v (p/rng-unit-f64 rng)) (u (if lhs (f64/ (f64+ (f64 (at a i)) v) (f64 (len a))) v)))
+        (stripe (p/rng-next rng) a axis (fx+ i 1) n (fx+ off n) lhs (put x off u)))))
+
+  ;; Pack all axes in a single bounded population workspace before scoring rows.
+  (def- fill ((rng p/PropRng) (i i64) (n i64) (size i64) (lhs bool) (x !f64-vec)) -> (pair f64-vec p/PropRng)
+    (if (fx= i n) (cons x rng)
+      (let ((a (if lhs (shuffle rng (fx- size 1) (identity 0 (i32-vec-make size 0))) (cons (i32-vec-make size 0) rng))))
+        (stripe (cdr a) (car a) i 0 n i lhs x))))
+
+  ;; Extract one row without keeping a view of the population initialization buffer.
+  (def- row ((x f64-vec) (off i64) (i i64) (u !f64-vec)) -> f64-vec
+    (if (fx= i (len u)) u (row x (fx+ off 1) (fx+ i 1) (put u i (at x off)))))
+
+  ;; Keep the older evaluation on equal objective values.
+  (def- best-of ((a Member) (b Member)) -> Member (if (f64< (cdr b) (cdr a)) b a))
+
+  ;; Score the initial population once, with a strict size and call count.
+  (def- initialize ((c Config) (u f64-vec) (i i64) (ps (!vec Member)) (best Member)) -> (pair (vec Member) Member)
+    (if (fx= i (len ps)) (cons ps best)
+      (let* ((n (config-n c)) (x (score c (row u (fx* n i) 0 (f64-vec-make n 0.0)))))
+        (initialize c u (fx+ i 1) (put ps i x) (best-of best x)))))
+
+  ;; Stable merge compares only previously evaluated scores.
+  (def- merge-ranks ((ps (vec Member)) (a (list i64)) (b (list i64)) (rev (list i64))) -> (list i64)
+    (cond ((null a) (attach rev b)) ((null b) (attach rev a))
+          ((g/gopt-le? (cdr (at ps (car a))) (cdr (at ps (car b)))) (merge-ranks ps (cdr a) b (cons (car a) rev)))
+          (t (merge-ranks ps a (cdr b) (cons (car b) rev)))))
+
+  ;; Reverse the merge accumulator onto its remaining sorted tail.
+  (def- attach ((rev (list i64)) (xs (list i64))) -> (list i64)
+    (if (null rev) xs (attach (cdr rev) (cons (car rev) xs))))
+
+  ;; The index mergesort has logarithmic recursion and bounded work per generation.
+  (def- rank-range ((ps (vec Member)) (a i64) (b i64)) -> (list i64)
+    (if (fx= (fx+ a 1) b) (list a)
+      (let ((m (fx/ (fx+ a b) 2))) (merge-ranks ps (rank-range ps a m) (rank-range ps m b) nil))))
+
+  ;; Store sorted indices for O(1) p-best sampling.
+  (def- ranks ((xs (list i64)) (i i64) (out !i32-vec)) -> i32-vec
+    (if (null xs) out (ranks (cdr xs) (fx+ i 1) (put out i (car xs)))))
+
+  ;; Sort and deduplicate the at most three forbidden donor positions.
+  (def- exclusion ((i i64) (xs (list i64))) -> (list i64)
+    (cond ((or (null xs) (fx< i (car xs))) (cons i xs)) ((fx= i (car xs)) xs)
+          (t (cons (car xs) (exclusion i (cdr xs))))))
+
+  ;; Map a rank in the allowed set back to an actual population or archive index.
+  (def- unskip ((i i64) (xs (list i64))) -> i64
+    (if (or (null xs) (fx< i (car xs))) i (unskip (fx+ i 1) (cdr xs))))
+
+  ;; Draw distinct donors without an unbounded search on the minimal population.
+  (def- choose ((rng p/PropRng) (n i64) (skip (list i64))) -> (pair i64 p/PropRng)
+    (let ((q (below rng (fx- n (len skip)) 0))) (cons (unskip (car q) skip) (cdr q))))
+
+  ;; Draw positive Cauchy F with a hard bound on rejected draws.
+  (def- cauchy ((rng p/PropRng) (f f64) (k i64)) -> (pair f64 p/PropRng)
+    (let* ((a (f64* 3.141592653589793 (f64- (p/rng-unit-f64 rng) 0.5)))
+           (v (f64+ f (f64* 0.1 (f64/ (m/sin a) (m/cos a))))) (next (p/rng-next rng)))
+      (cond ((f64> v 0.0) (cons (g/gopt-min v 1.0) next)) ((fx= k 15) (cons f next))
+            (t (cauchy next f (fx+ k 1))))))
+
+  ;; Draw a Box-Muller normal and clip CR to its probability domain.
+  (def- normal-cr ((rng p/PropRng) (c0 f64)) -> (pair f64 p/PropRng)
+    (let* ((next (p/rng-next rng))
+           (rad (f64sqrt (f64* -2.0 (m/log (f64- 1.0 (p/rng-unit-f64 rng))))))
+           (phase (f64* 6.283185307179586 (p/rng-unit-f64 next))))
+      (cons (g/gopt-clip (f64+ c0 (f64* 0.1 (f64* rad (m/cos phase)))) 0.0 1.0) (p/rng-next next))))
+
+  ;; Sample an archive member or an old population row in the combined donor domain.
+  (def- donor ((ps (vec Member)) (ar Archive) (j i64)) -> f64-vec
+    (if (fx< j (len ps)) (car (at ps j)) (at (archive-points ar) (fx- j (len ps)))))
+
+  ;; Binomial crossover always selects at least one mutant lane.
+  (def- crossover ((c Config) (rng p/PropRng) (x f64-vec) (base f64-vec) (pb f64-vec) (u f64-vec) (v f64-vec)
+                    (f f64) (cr f64) (forced i64) (i i64) (out !f64-vec)) -> (pair f64-vec p/PropRng)
+    (if (fx= i (len out)) (cons out rng)
+      (let* ((chrome (p/rng-unit-f64 rng)) (w (at x i))
+             (q (if (or (fx= i forced) (f64< chrome cr))
+                  (let* ((b (at base i)) (d (f64* f (f64- (at u i) (at v i))))
+                         (y (if (eq (config-strategy c) 'shade) (f64+ (f64+ w (f64* f (f64- (at pb i) w))) d) (f64+ b d))))
+                    (if (eq (config-repair c) 'reflect) (g/gopt-reflect y) (g/gopt-clip y 0.0 1.0))) w)))
+        (crossover c (p/rng-next rng) x base pb u v f cr forced (fx+ i 1) (put out i q)))))
+
+  ;; Create SHADE's current-to-pbest/1 mutant and sample success-history parameters.
+  (def- shade ((c Config) (ps (vec Member)) (rs i32-vec) (ar Archive) (h History) (i i64) (rng p/PropRng))
+    -> (tuple f64-vec f64 f64 p/PropRng)
+    (let* ((n (config-n c)) (size (config-size c)) (x (car (at ps i)))
+           (mem (below rng (config-history c) 0)) (j (car mem))
+           (f (cauchy (cdr mem) (at (history-fs h) j) 0)) (cr (normal-cr (cdr f) (at (history-cs h) j)))
+           (r0 (cdr cr)) (upper (g/gopt-max 2.0 (f64* 0.2 (f64 size))))
+           (top (int (f64+ 2.0 (f64* (f64- upper 2.0) (p/rng-unit-f64 r0)))))
+           (pb (below (p/rng-next r0) (if (fixnump top) top 2) 0))
+           (r1 (choose (cdr pb) size (list i)))
+           (r2 (choose (cdr r1) (fx+ size (archive-size ar)) (exclusion (car r1) (list i))))
+           (forced (below (cdr r2) n 0))
+           (trial (crossover c (cdr forced) x x (car (at ps (at rs (car pb)))) (car (at ps (car r1)))
+                    (donor ps ar (car r2)) (car f) (car cr) (car forced) 0 (f64-vec-make n 0.0))))
+      (vec (car trial) (car f) (car cr) (cdr trial))))
+
+  ;; Classic rand/1 and best/1 both select mutually distinct population donors.
+  (def- classical ((c Config) (ps (vec Member)) (rs i32-vec) (i i64) (rng p/PropRng))
+    -> (tuple f64-vec f64 f64 p/PropRng)
+    (let* ((n (config-n c)) (size (config-size c)) (x (car (at ps i)))
+           (base (if (eq (config-strategy c) 'best1bin) (cons (at rs 0) rng) (choose rng size (list i))))
+           (skip (exclusion (car base) (list i)))
+           (r1 (choose (cdr base) size skip)) (r2 (choose (cdr r1) size (exclusion (car r1) skip)))
+           (forced (below (cdr r2) n 0)) (f (config-f c)) (cr (config-cr c))
+           (trial (crossover c (cdr forced) x (car (at ps (car base))) x (car (at ps (car r1)))
+                    (car (at ps (car r2))) f cr (car forced) 0 (f64-vec-make n 0.0))))
+      (vec (car trial) f cr (cdr trial))))
+
+  ;; Archive strictly improved parents only. Invalid predecessor scores need no archive entry.
+  (def- archive-add ((ar Archive) (rng p/PropRng) (x f64-vec)) -> (pair Archive p/PropRng)
+    (let ((n (archive-size ar)) (a (archive-points ar)))
+      (if (fx< n (len a)) (cons (make-archive (put a n x) (fx+ n 1)) rng)
+        (let ((q (below rng n 0))) (cons (make-archive (put a (car q) x) n) (cdr q))))))
+
+  ;; Trial selection is synchronous. The external archive is frozen during the generation.
+  (def- batch ((c Config) (ps (vec Member)) (rs i32-vec) (frozen Archive) (h History) (i i64) (count i64)
+                (next (!vec Member)) (best Member) (ar Archive) (xs (list Success)) (rng p/PropRng)) -> Batch
+    (if (fx= i count) (make-batch next best ar xs rng)
+      (let* ((ad (eq (config-strategy c) 'shade)) (old (at ps i))
+             (q (if ad (shade c ps rs frozen h i rng) (classical c ps rs i rng)))
+             (trial (score c (at q 0))) (ok (f64< (cdr trial) (cdr old))) (state (at q 3))
+             (logged (if (and ad ok (g/gopt-finite? (cdr old))) (archive-add ar state (car old)) (cons ar state))))
+        (batch c ps rs frozen h (fx+ i 1) count
+          (put next i (if (g/gopt-le? (cdr trial) (cdr old)) trial old)) (best-of best trial) (car logged)
+          (if (and ad ok) (cons (make-success (cdr old) (cdr trial) (at q 1) (at q 2)) xs) xs) (cdr logged)))))
+
+  ;; Use one scale for all gains so both squared means remain defined near DBL_MAX.
+  (def- gain-scale ((xs (list Success)) (a f64)) -> f64
+    (if (null xs) a
+      (let* ((s (car xs)) (u (success-old s)) (v (success-new s)))
+        (gain-scale (cdr xs) (g/gopt-max (g/gopt-max a (g/gopt-abs v)) (if (g/gopt-finite? u) (g/gopt-abs u) 0.0))))))
+
+  ;; Improvement-weighted Lehmer numerators and denominators for F and CR separately.
+  (def- lehmer ((xs (list Success)) (scale f64) (sf f64) (sf2 f64) (sc f64) (sc2 f64)) -> (tuple f64 f64 f64 f64)
+    (if (null xs)
+      (vec sf sf2 sc sc2)
+      (let* ((s (car xs))
+             (a (success-old s))
+             (b (success-new s))
+             (f (success-f s))
+             (cr (success-cr s))
+             (w
+               (cond
+                 ((not (g/gopt-finite? a)) 2.0)
+                 ((g/gopt-finite? (f64- a b)) (f64/ (f64- a b) scale))
+                 (t (f64- (f64/ a scale) (f64/ b scale)))))
+             (wf (f64* w f))
+             (wc (f64* w cr)))
+        (lehmer (cdr xs) scale (f64+ sf wf) (f64+ sf2 (f64* wf f)) (f64+ sc wc) (f64+ sc2 (f64* wc cr))))))
+
+  ;; Advance the history index only on successful generations.
+  (def- learn ((h History) (xs (list Success))) -> History
+    (if (null xs) h
+      (let* ((k (history-slot h)) (fs (history-fs h)) (cs (history-cs h))
+             (z (lehmer xs (gain-scale xs 1.0e-300) 0.0 0.0 0.0 0.0))
+             (a (at z 0)) (b (at z 2)))
+        (make-history (put fs k (if (f64> a 0.0) (g/gopt-clip (f64/ (at z 1) a) 1.0e-12 1.0) (at fs k)))
+          (put cs k (if (f64> b 0.0) (g/gopt-clip (f64/ (at z 3) b) 0.0 1.0) 0.0)) (fxmod (fx+ k 1) (len fs))))))
+
+  ;; Evaluate the exact budget, allowing a partial last generation without extra callbacks.
+  (def- evolve ((c Config) (ps (vec Member)) (best Member) (ar Archive) (h History) (rng p/PropRng)
+                 (used i64) (left i64)) -> (pair Member i64)
+    (if (fx= left 0) (cons best used)
+      (let* ((size (config-size c)) (k (if (fx< left size) left size))
+             (rs (ranks (rank-range ps 0 size) 0 (i32-vec-make size 0)))
+             (b (batch c ps rs ar h 0 k (vec-make size best) best ar nil rng)))
+        (evolve c (batch-next b) (batch-best b) (batch-archive b) (learn h (batch-changes b)) (batch-rng b)
+          (fx+ used k) (fx- left k)))))
+
+  ;; Optional local search uses its own reserved calls and cannot worsen the incumbent.
+  (def- (finish policy) ((c Config) (w (pair Member i64)) (polish sym) (budget i64) (tol f64) (lim policy))
+    -> (r/Result g/GoptAnswer str)
+    (let ((best (car w)) (used (cdr w)))
+      (if (not (g/gopt-finite? (cdr best))) (r/Err "gopt: DE found no finite objective")
+        (let* ((lo (config-lo c)) (hi (config-hi c)) (x (g/gopt-unbox lo hi (car best))) (obj (config-obj c))
+               (base (vec x (cdr best) used 'budget)))
+          (if (eq polish 'none) (r/Ok base)
+            (match (local/gopt-polish-unit obj (car best) lo hi tol budget lim (eq polish 'nelder-mead))
+              ((r/Err why) (r/Err why))
+              ((r/Ok q)
+               (let ((k (at q 2)))
+                 (if (fixnump k)
+                   (r/Ok (if (f64< (at q 1) (cdr best)) (vec (at q 0) (at q 1) (fx+ used k) (at q 3))
+                           (vec x (cdr best) (fx+ used k) (at q 3)))) (r/Ok base))))))))))
+
+  ;; Validate scalar choices and each workspace before allocating any population or history.
+  (def (gopt-de-solve policy) ((obj g/GoptObjective) (lo f64-vec) (hi f64-vec) (seed int) (pop int) (max-evals int)
+                              (strategy sym) (init sym) (repair sym) (f f64) (cr f64) (history int)
+                              (polish sym) (polish-evals int) (tol f64) (lim policy)) -> (r/Result g/GoptAnswer str)
+    (match (g/gopt-check-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok caps)
+       (let ((n (len lo)) (cap (car caps)))
+         (if (not (and (g/gopt-box? lo hi cap) (fx<= n 256) (fixnump seed)
+                       (fixnump pop) (g/gopt-bounded? pop 4 4096) (fx<= pop (fx/ cap n))
+                       (fixnump max-evals) (g/gopt-bounded? max-evals pop (cdr caps))
+                       (fixnump history) (g/gopt-bounded? history 1 cap)
+                       (fixnump polish-evals) (g/gopt-bounded? polish-evals 0 (fx- max-evals pop))
+                       (or (and (eq polish 'none) (fx= polish-evals 0))
+                           (and (or (eq polish 'powell) (eq polish 'nelder-mead)) (fx>= polish-evals (fx+ n 1))
+                                (fx<= (fx+ n 1) (fx/ cap n))))
+                       (or (eq strategy 'shade) (eq strategy 'best1bin) (eq strategy 'rand1bin))
+                       (or (eq init 'lhs) (eq init 'uniform)) (or (eq repair 'reflect) (eq repair 'clip))
+                       (f64> f 0.0) (g/gopt-le? f 1.0) (g/gopt-le? 0.0 cr) (g/gopt-le? cr 1.0)
+                       (g/gopt-finite? tol) (g/gopt-ge? tol 0.0)))
+           (r/Err "gopt: invalid DE input")
+           (let* ((c (make-config obj lo hi n pop strategy repair f cr history)) (rng (p/rng-from-seed seed))
+                  (temp (fill rng 0 n pop (eq init 'lhs) (f64-vec-make (fx* n pop) 0.0)))
+                  (zero (f64-vec-make n 0.0)) (base (cons zero (f64/ 1.0 0.0)))
+                  (ps (initialize c (car temp) 0 (vec-make pop base) base))
+                  (mem (make-history (f64-vec-make history f) (f64-vec-make history cr) 0))
+                  (ar (make-archive (vec-make pop zero) 0))
+                  (w (evolve c (car ps) (cdr ps) ar mem (cdr temp) pop (fx- (fx- max-evals polish-evals) pop))))
+             (finish c w polish polish-evals tol lim)))))))
+
+  ;; Standalone adaptive simplex shares the same bounded local-polish kernel.
+  (def (gopt-nelder-mead policy) ((obj g/GoptObjective) (x f64-vec) (lo f64-vec) (hi f64-vec) (step f64)
+                                 (tol f64) (max-evals int) (lim policy)) -> (r/Result g/GoptAnswer str)
+    (local/gopt-nelder-mead obj x lo hi step tol max-evals lim))
+
+  ;; Standalone Powell search shares the same bounded Brent line minimizer.
+  (def (gopt-powell policy) ((obj g/GoptObjective) (x f64-vec) (lo f64-vec) (hi f64-vec) (tol f64)
+                            (max-evals int) (lim policy)) -> (r/Result g/GoptAnswer str)
+    (local/gopt-powell obj x lo hi tol max-evals lim)))
