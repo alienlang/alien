@@ -1,7 +1,8 @@
-;;; Regressions for Black-Scholes values whose discounted legs overflow binary64 or whose far-tail terms underflow:
-;;; before the fix an indeterminate inf * 0 leg was clamped into a price of 0 and a subnormal Phi(z) times a huge
-;;; leg lost every digit, so each check below returned 0, a 4x error or a wrong implied volatility. Every expected
-;;; value comes from a 400-digit reference evaluation of the same closed form.
+;;; Regressions for Black-Scholes values whose discounted legs overflow or underflow binary64 or whose far-tail terms
+;;; underflow: an indeterminate inf * 0 leg was clamped into a price of 0, a subnormal Phi(z) times a huge leg lost
+;;; every digit, two overflowed legs gave inf - inf or cancelled to 0, and an Asian discount met its forward as
+;;; 0 * inf, so each check below returned 0, an Err, a 4x error or a wrong implied volatility. Every expected value
+;;; comes from a 400-digit reference evaluation of the same closed form.
 (import result :as res)
 (import quant :as qt)
 (import quant_bs :as bs)
@@ -95,8 +96,81 @@
           "BBSR put with overflowing lattice nodes")
     "lattice-node"))
 
+;; A discounted leg that underflowed to 0 from a finite log (S e^-qT with e^-qT below the subnormal range) is
+;; priced from its log by the cold path instead of as a zero leg.
+(def check-underflow-leg () -> str
+  (progn
+    (want (rel? (okv (qt/bs-price 'call 1.0e308 1.0e-20 1.0 0.0 746.0 0.2) "call") 1.0381848095158282508e-16 1.0e-12)
+          "call whose S e^(-qT) underflows in the product is S e^(-qT) - K, not 0")
+    "underflow-leg"))
+
+;; Both legs overflow: degree-1 homogeneity prices the unit-scaled legs, so a finite price is neither an Err
+;; (inf - inf) nor cancelled to 0 for a tiny sigma.
+(def check-both-legs-scaled () -> str
+  (progn
+    (want (rel? (okv (qt/bs-price 'call 1.0e308 1.0e308 1.0 -10.0 -10.0 1.0e-10) "call") 8.7872884933643472128e301 1.0e-12)
+          "at-the-money call with both legs overflowing")
+    (want (rel? (okv (qt/bs-price 'put 1.0e308 1.0e308 1.0 -10.0 -10.0 1.0e-10) "put") 8.7872884933643472128e301 1.0e-12)
+          "at-the-money put with both legs overflowing")
+    (want (rel? (okv (qt/bs-barrier-price 'call 'down-in 1.0e308 1.0e308 1.0e308 1.0 -10.0 -10.0 1.0e-10) "barrier")
+                8.7872884933643472128e301 1.0e-12)
+          "knocked-in barrier with both legs overflowing")
+    ;; Near the money with a tiny sigma the rounded S / K bounds the error at about 1e-11, as it does for finite legs.
+    (want (rel? (okv (qt/bs-price 'put 1.0e308 0.999999e308 1.0 -10.0 -10.0 1.0e-5) "put 2") 7.7298606972063490934e306 2.0e-11)
+          "near-the-money put with both legs overflowing")
+    (want (rel? (okv (qt/bs-price 'put 1.0e308 0.999e308 1.0 -5.0 -5.0 1.0e-3) "put 3") 1.234715637521428032e306 2.0e-12)
+          "out-of-the-money put with both legs overflowing")
+    ;; S / K = 1 + 1e-12 with sigma sqrt(T) = 1e-12 is conditioned like the finite-leg case (5e-5 there too).
+    (want (rel? (okv (qt/bs-price 'call (f64* 1.0e-200 (f64+ 1.0 1.0e-12)) 1.0e-200 1.0 -1190.0 -1190.0 1.0e-12) "call 4")
+                7.0017995649419159906e304 2.0e-4)
+          "call with S / K = 1 + 1e-12 and both legs overflowing")
+    (want (rel? (okv (qt/bs-price 'call 1.0e308 1.0e308 1.0 -1.0 -1.0 1.0e-10) "call 5") 1.084437551419227598e298 1.0e-12)
+          "sigma 1e-10 call is not cancelled")
+    (want (rel? (okv (qt/bs-price 'call 1.0e308 1.0e308 1.0 -1.0 -1.0 1.0e-13) "call 6") 1.0844375514192275915e295 1.0e-12)
+          "sigma 1e-13 call is not cancelled")
+    (want (rel? (okv (qt/bs-price 'call 1.0e308 1.0e308 1.0 -1.0 -1.0 1.0e-16) "call 7") 1.0844375514192275359e292 1.0e-12)
+          "sigma 1e-16 call is not 0")
+    "both-legs-scaled"))
+
+;; Far tails of overflowed legs keep their log gap free of the huge logs and d1, d2 (log Mills ratios).
+(def check-both-legs-far () -> str
+  (progn
+    (want (rel? (okv (qt/bs-price 'put 7.0e150 3.5e150 1.0e300 1.0e-300 -50.0 10.0) "put") 6.4378902205002398381e149 1.0e-12)
+          "put with an overflowed leg and sigma sqrt(T) = 1e151")
+    (want (rel? (okv (qt/bs-price 'put 1.0e300 1.0e250 1.0 -100.0 -100.0 3.0) "put 2") 1.1144549028172349771e-5 1.0e-12)
+          "deep out-of-the-money put with both legs overflowing")
+    "both-legs-far"))
+
+;; The geometric Asian discounts inside the log legs, so an overflowing forward meeting an underflowing discount
+;; (or the reverse) is priced instead of 0 * inf.
+(def check-asian-discount () -> str
+  (progn
+    (want (rel? (okv (qt/bs-asian-geometric-price 'call 100.0 100.0 2.0 500.0 0.0 0.2 1) "asian") 100.0 1.0e-12)
+          "one-fixing Asian call equals the European call at r = 500")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'call 100.0 100.0 2.0 700.0 0.0 0.2 12) "asian 2") 2.112672868833605582e-277
+                1.0e-12)
+          "Asian call with an overflowing forward and an underflowing discount")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'call 1.0e-300 1.0e-300 2.0 -400.0 -400.0 0.2 12) "asian 3")
+                1.7896318240751006999e46 1.0e-12)
+          "Asian call with an overflowing discount")
+    (want (rel? (okv (qt/bs-asian-geometric-price 'put 1.0e-300 1.0e-300 2.0 -400.0 -400.0 0.2 12) "asian 4")
+                1.9695317592586958445e46 1.0e-12)
+          "Asian put with an overflowing discount")
+    (want (err? (qt/bs-asian-geometric-price 'call 1.7976931348623157e308 1.7976931348623157e308 1.0e6 -0.3 -0.3 1.0e-300 2))
+          "an Asian price beyond binary64 is an Err even when its variance underflows")
+    "asian-discount"))
+
+;; A leg whose log is not finite meeting an infinite sd takes the infinite-volatility limit, not inf * 0 = 0.
+(def check-infinite-sd-logs () -> str
+  (progn
+    (want (rel? (okv (qt/bs-price 'put 100.0 100.0 10.0 0.0 -1.0e308 1.0e308) "put") 100.0 1.0e-14) "put limit is K e^(-rT)")
+    (want (rel? (okv (qt/bs-price 'call 100.0 100.0 10.0 -1.0e308 0.0 1.0e308) "call") 100.0 1.0e-14) "call limit is S e^(-qT)")
+    (want (err? (qt/bs-price 'call 100.0 100.0 10.0 0.0 -1.0e308 1.0e308)) "an infinite call limit is an Err")
+    "infinite-sd-logs"))
+
 ;; Runs every check.
 (def main () -> str
   (let ((ids (list (check-overflow-leg) (check-overflow-both) (check-infinite-sd) (check-deep-tail) (check-deep-tail-iv)
-                   (check-asian-barrier) (check-lattice-node))))
+                   (check-asian-barrier) (check-lattice-node) (check-underflow-leg) (check-both-legs-scaled)
+                   (check-both-legs-far) (check-asian-discount) (check-infinite-sd-logs))))
     (cat "QUANT_R111_OK checks=" (str (length ids)) " ALL_TESTS_PASSED")))
