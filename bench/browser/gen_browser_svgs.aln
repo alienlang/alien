@@ -12,14 +12,35 @@
 (def- mget (m k)
   (if (and (mapp m) (has m k)) (get m k) nil))
 
-;; Reads a numeric JSON field as f64, defaulting to 0.0 when absent or non-numeric.
+;; Tests whether v is a finite strictly positive f64 (rejecting nil, non-f64, NaN, Inf, and <= 0.0).
+(def- pos-finite-f64-p (v)
+  (and (f64p v) (f64> v 0.0) (f64= (f64- v v) 0.0)))
+
+;; Reads a strictly positive finite numeric JSON field as f64, returning nil for absent, BigInt, non-positive, or non-finite values.
 (def- jnum (m k)
   (let ((v (mget m k)))
     (cond
-      ((null v) 0.0)
-      ((f64p v) v)
-      ((fixnump v) (f64 v))
-      (t 0.0))))
+      ((null v) nil)
+      ((f64p v) (if (pos-finite-f64-p v) v nil))
+      ((fixnump v) (if (fx> v 0) (f64 v) nil))
+      (t nil))))
+
+;; Returns the strictly positive finite quotient num/den, or nil when either operand or the ratio is invalid.
+(def- ratio-opt (num den)
+  (if (and (pos-finite-f64-p num) (pos-finite-f64-p den))
+    (let ((r (f64/ num den)))
+      (if (pos-finite-f64-p r) r nil))
+    nil))
+
+;; Tail-recursively filters nil entries out of xs while preserving element order.
+(def- keep-some-go (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (keep-some-go (cdr xs) (if (null (car xs)) acc (cons (car xs) acc)))))
+
+;; Returns a new list containing only the non-nil elements of xs in order.
+(def- keep-some (xs)
+  (keep-some-go xs nil))
 
 ;; Returns the UTF-8 middle dot character (U+00B7) used as a compact card separator.
 (def- u-mdot ()
@@ -35,39 +56,56 @@
                   ((fx= c 60) "&lt;")
                   ((fx= c 62) "&gt;")
                   ((fx= c 34) "&quot;")
+                  ((fx= c 39) "&#39;")
                   (t (sub s i (fx+ i 1))))))
       (xesc-go s (fx+ i 1) n (cons rep acc)))))
 
-;; Escapes &, <, >, and " for safe SVG text and attribute interpolation.
+;; Escapes &, <, >, ", and ' for safe SVG text and attribute interpolation.
 (def- xesc (s)
   (xesc-go s 0 (len s) nil))
 
-;; Formats a non-negative f64 with one decimal place rounded to nearest tenth.
+;; Formats a non-negative finite f64 with one decimal place rounded to nearest tenth.
 (def- fmt-f1 (v)
   (let* ((t10 (f64->int (f64+ (f64* v 10.0) 0.5)))
-         (q (fx/ t10 10))
+         (q (/ t10 10))
          (r (mod t10 10)))
     (cat (str q) "." (str r))))
 
-;; Formats a microsecond timing rounded to the nearest integer with " us" suffix.
+;; Formats a microsecond timing rounded to the nearest integer with " us" suffix, or "n/a" when invalid.
 (def- fmt-us (v)
-  (cat (str (f64->int (f64+ v 0.5))) " us"))
+  (if (not (pos-finite-f64-p v))
+    "n/a"
+    (cat (str (f64->int (f64+ v 0.5))) " us")))
 
-;; Formats a nanosecond timing, promoting values >= 1,000 ns into microseconds.
+;; Formats a nanosecond timing, promoting values >= 1,000 ns into microseconds, or "n/a" when invalid.
 (def- fmt-ns (v)
-  (if (not (f64< v 1000.0))
-    (let* ((us (f64/ v 1000.0)))
-      (if (not (f64< us 10.0))
-        (cat (str (f64->int (f64+ us 0.5))) " us")
-        (cat (fmt-f1 us) " us")))
-    (cat (str (f64->int (f64+ v 0.5))) " ns")))
+  (cond
+    ((not (pos-finite-f64-p v)) "n/a")
+    ((not (f64< v 1000.0))
+     (let* ((us (f64/ v 1000.0)))
+       (if (not (f64< us 10.0))
+         (cat (str (f64->int (f64+ us 0.5))) " us")
+         (cat (fmt-f1 us) " us"))))
+    (t (cat (str (f64->int (f64+ v 0.5))) " ns"))))
 
-;; Computes the maximum bar value across non-outlier rows for linear scaling.
+;; Computes the maximum valid bar value across non-outlier rows for linear scaling.
 (def- max-bar-val (rows cur)
   (if (null rows)
     cur
     (let* ((r (car rows)) (v (at r 1)) (note-only (at r 4)))
-      (max-bar-val (cdr rows) (if (and (not note-only) (f64> v cur)) v cur)))))
+      (max-bar-val (cdr rows)
+        (if (and (not note-only) (pos-finite-f64-p v) (f64> v cur)) v cur)))))
+
+;; Computes exact proportional bar width clamped to [0.0, 354.0], or nil when val or max-v is missing.
+(def- exact-bar-w (val max-v)
+  (if (and (pos-finite-f64-p val) (pos-finite-f64-p max-v))
+    (let ((raw (f64* 354.0 (f64/ val max-v))))
+      (cond
+        ((not (and (f64p raw) (f64= (f64- raw raw) 0.0))) nil)
+        ((f64< raw 0.0) 0.0)
+        ((f64> raw 354.0) 354.0)
+        (t raw)))
+    nil))
 
 ;; Emits mobile-first 14.5px bar rows (11px rx=4 bars) and 13px italic outlier rows matching bench_docs_resp_svg.
 (def- emit-rows (rows y stride max-v fmt-fn dark? acc)
@@ -90,11 +128,7 @@
            (val-col (if is-al (if dark? "#2dd4bf" "#0f766e") fg))
            (ys (fmt-f1 y))
            (by (fmt-f1 (f64+ y 7.0)))
-           (bw (let ((raw (if (f64> max-v 0.0) (f64* 354.0 (f64/ val max-v)) 0.0)))
-                 (cond
-                   ((f64< raw 6.0) 6.0)
-                   ((f64> raw 354.0) 354.0)
-                   (t raw))))
+           (bw (exact-bar-w val max-v))
            (a1 (cons (cat "  <text x=\"16.0\" y=\"" ys "\" font-size=\"14.5\" font-weight=\"" lbl-wt
                           "\" fill=\"" lbl-col "\">" (xesc lbl) "</text>")
                      acc))
@@ -107,11 +141,14 @@
                             "\" font-size=\"13.0\" font-style=\"italic\" fill=\""
                             (if dark? "#8b949e" "#6e7781") "\">" (xesc note-txt) "</text>")
                        a2)
-                 (cons (cat "  <rect x=\"16.0\" y=\"" by "\" width=\"" (fmt-f1 bw)
-                            "\" height=\"11.0\" rx=\"4\" fill=\"" col "\"/>")
-                       (cons (cat "  <rect x=\"16.0\" y=\"" by
-                                  "\" width=\"354.0\" height=\"11.0\" rx=\"4\" fill=\"" track "\"/>")
-                             a2)))))
+                 (let ((tr-acc (cons (cat "  <rect x=\"16.0\" y=\"" by
+                                          "\" width=\"354.0\" height=\"11.0\" rx=\"4\" fill=\"" track "\"/>")
+                                     a2)))
+                   (if (and (not (null bw)) (f64> bw 0.0))
+                     (cons (cat "  <rect x=\"16.0\" y=\"" by "\" width=\"" (fmt-f1 bw)
+                                "\" height=\"11.0\" rx=\"4\" fill=\"" col "\"/>")
+                           tr-acc)
+                     tr-acc)))))
       (emit-rows (cdr rows) (f64+ y stride) stride max-v fmt-fn dark? a3))))
 
 ;; Renders one 386px responsive Light or Dark card matching the shared bench_docs_resp_svg design system.
@@ -126,9 +163,6 @@
          (brd (if dark? "#30363d" "#d0d7de"))
          (fg (if dark? "#f0f6fc" "#1f2328"))
          (muted (if dark? "#94a3b8" "#57606a"))
-         (bbg (if dark? "#0f3d3b" "#ccfbf1"))
-         (bstr (if dark? "#14b8a6" "#5eead4"))
-         (bfg (if dark? "#2dd4bf" "#0f766e"))
          (max-v (max-bar-val rows 0.0))
          (head (list
                  (cat "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\"" muted "\">" (xesc sub) "</text>")
@@ -142,14 +176,34 @@
                  (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " (str h-int)
                       "\" width=\"390\" height=\"" (str h-int) "\" role=\"img\" aria-label=\"" (xesc title) "\">")))
          (body (emit-rows rows y0 stride max-v fmt-fn dark? head))
-         (foot (cons "</svg>\n"
-                     (cons (cat "  <text x=\"193.0\" y=\"" (fmt-f1 (f64+ badge-y 19.5))
-                                "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
-                                bfg "\">" (xesc badge) "</text>")
-                           (cons (cat "  <rect x=\"16.0\" y=\"" (fmt-f1 badge-y)
-                                      "\" width=\"354.0\" height=\"30.0\" rx=\"6\" fill=\"" bbg
-                                      "\" stroke=\"" bstr "\" stroke-width=\"0.9\"/>")
-                                 body)))))
+         (body2
+           (if (null badge)
+             body
+             (let* ((pos? (car badge))
+                    (btxt (cdr badge))
+                    (bbg
+                      (cond
+                        (pos? (if dark? "#0f3d3b" "#ccfbf1"))
+                        (dark? "#21262d")
+                        (t "#eaeef2")))
+                    (bstr
+                      (cond
+                        (pos? (if dark? "#14b8a6" "#5eead4"))
+                        (dark? "#30363d")
+                        (t "#d0d7de")))
+                    (bfg
+                      (cond
+                        (pos? (if dark? "#2dd4bf" "#0f766e"))
+                        (dark? "#94a3b8")
+                        (t "#57606a"))))
+               (cons (cat "  <text x=\"193.0\" y=\"" (fmt-f1 (f64+ badge-y 19.5))
+                          "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
+                          bfg "\">" (xesc btxt) "</text>")
+                     (cons (cat "  <rect x=\"16.0\" y=\"" (fmt-f1 badge-y)
+                                "\" width=\"354.0\" height=\"30.0\" rx=\"6\" fill=\"" bbg
+                                "\" stroke=\"" bstr "\" stroke-width=\"0.9\"/>")
+                           body)))))
+         (foot (cons "</svg>\n" body2)))
     (string-join (reverse foot) "\n")))
 
 ;; Produces the (light . dark) output path/content pair for one AlienBrowser chart stem.
@@ -157,6 +211,96 @@
   (list
     (cons (sh/path-join out-dir (cat stem "-light.svg")) (render-card title sub desc rows fmt-fn badge nil))
     (cons (sh/path-join out-dir (cat stem "-dark.svg")) (render-card title sub desc rows fmt-fn badge t))))
+
+;; Tail-recursively verifies latency al is strictly lower than every positive rival in rivals (requiring >= 1 rival).
+(def- beats-all-go (al rivals seen)
+  (if (null rivals)
+    seen
+    (let ((rv (car rivals)))
+      (cond
+        ((not (pos-finite-f64-p rv)) (beats-all-go al (cdr rivals) seen))
+        ((f64< al rv) (beats-all-go al (cdr rivals) t))
+        (t nil)))))
+
+;; Returns true iff al is a valid positive latency strictly faster than every present rival in rivals.
+(def- beats-all-p (al rivals)
+  (if (not (pos-finite-f64-p al)) nil (beats-all-go al rivals nil)))
+
+;; Formats a truthful non-#1 comparison ratio between Alien latency al and rival rv, or nil if invalid.
+(def- cmp-ratio-text (al rv lbl)
+  (let ((r-win (ratio-opt rv al))
+        (r-loss (ratio-opt al rv)))
+    (cond
+      ((or (null r-win) (null r-loss)) nil)
+      ((f64< al rv) (cat (fmt-f1 r-win) "x faster vs " lbl))
+      ((f64> al rv) (cat (fmt-f1 r-loss) "x slower vs " lbl))
+      (t (cat "1.0x vs " lbl)))))
+
+;; Builds the gated (positive? . text) badge for browser-1 (720p Full-Fidelity Paint), or nil when missing data.
+(def- badge-paint (v-al v-c v-rs v-bn v-nd v-dt sep)
+  (if (beats-all-p v-al (list v-c v-rs v-bn v-nd))
+    (let* ((p1 (let ((r (ratio-opt v-c v-al))) (if (null r) nil (cat (fmt-f1 r) "x C11"))))
+           (p2 (let ((r (ratio-opt v-rs v-al))) (if (null r) nil (cat (fmt-f1 r) "x Rust"))))
+           (p3 (if (pos-finite-f64-p v-dt) (cat "Tile " (fmt-us v-dt)) nil))
+           (parts (keep-some (list p1 p2 p3))))
+      (cons t (if (null parts) (cat "#1 (" (fmt-us v-al) ")") (cat "#1: " (string-join parts sep)))))
+    (let* ((p1 (cmp-ratio-text v-al v-c "C11"))
+           (p2 (cmp-ratio-text v-al v-rs "Rust"))
+           (p3 (if (and (null p1) (null p2)) (cmp-ratio-text v-al v-bn "Bun") nil))
+           (p4 (if (and (null p1) (null p2) (null p3)) (cmp-ratio-text v-al v-nd "Node") nil))
+           (parts (keep-some (list p1 p2 p3 p4))))
+      (if (null parts) nil (cons nil (string-join parts sep))))))
+
+;; Builds the gated (positive? . text) badge for browser-2 (AML vs Legacy Pipeline), or nil when missing data.
+(def- badge-pipeline (v-amlb-pa v-leg-pa v-amlb-cf v-leg-cf sep)
+  (let* ((pa-ok (and (pos-finite-f64-p v-amlb-pa) (pos-finite-f64-p v-leg-pa)))
+         (cf-ok (and (pos-finite-f64-p v-amlb-cf) (pos-finite-f64-p v-leg-cf)))
+         (pa-win (and pa-ok (f64< v-amlb-pa v-leg-pa)))
+         (cf-win (and cf-ok (f64< v-amlb-cf v-leg-cf)))
+         (win? (and (or pa-ok cf-ok) (or (not pa-ok) pa-win) (or (not cf-ok) cf-win))))
+    (if win?
+      (let* ((p1 (let ((r (ratio-opt v-leg-pa v-amlb-pa))) (if (null r) nil (cat (fmt-f1 r) "x parse"))))
+             (p2 (let ((r (ratio-opt v-leg-cf v-amlb-cf))) (if (null r) nil (cat (fmt-f1 r) "x cold 720p"))))
+             (parts (keep-some (list p1 p2))))
+        (if (null parts) nil (cons t (cat ".amlb v2: " (string-join parts sep)))))
+      (let* ((p1 (cmp-ratio-text v-amlb-pa v-leg-pa "parse"))
+             (p2 (cmp-ratio-text v-amlb-cf v-leg-cf "cold 720p"))
+             (parts (keep-some (list p1 p2))))
+        (if (null parts) nil (cons nil (cat ".amlb v2: " (string-join parts sep))))))))
+
+;; Builds the gated (positive? . text) badge for browser-3 (Tab Isolation Recycle), or nil when missing data.
+(def- badge-recycle (v-al v-bn v-c v-nd v-rs sep)
+  (if (beats-all-p v-al (list v-bn v-c v-nd v-rs))
+    (let* ((p1 (let ((r (ratio-opt v-bn v-al))) (if (null r) nil (cat (fmt-f1 r) "x Bun"))))
+           (p2 (let ((r (ratio-opt v-rs v-al))) (if (null r) nil (cat (fmt-f1 r) "x Rust"))))
+           (p3 (if (and (null p1) (null p2))
+                 (let ((r (ratio-opt v-c v-al))) (if (null r) nil (cat (fmt-f1 r) "x C11")))
+                 nil))
+           (parts (keep-some (list p1 p2 p3))))
+      (cons t (if (null parts) (cat "#1 (" (fmt-us v-al) ")") (cat "#1: " (string-join parts sep)))))
+    (let* ((p1 (cmp-ratio-text v-al v-bn "Bun"))
+           (p2 (cmp-ratio-text v-al v-rs "Rust"))
+           (p3 (if (and (null p1) (null p2)) (cmp-ratio-text v-al v-c "C11") nil))
+           (p4 (if (and (null p1) (null p2) (null p3)) (cmp-ratio-text v-al v-nd "Node") nil))
+           (parts (keep-some (list p1 p2 p3 p4))))
+      (if (null parts) nil (cons nil (string-join parts sep))))))
+
+;; Builds the gated (positive? . text) badge for browser-4 (Sandboxed Reactivity), or nil when missing data.
+(def- badge-reactive (v-amlv1 v-nd v-bn v-jbc v-ast sep)
+  (let* ((r-jbc (ratio-opt v-ast v-jbc))
+         (jbc-p (cond
+                  ((null r-jbc) nil)
+                  ((f64< v-jbc v-ast) (cat "JBC " (fmt-f1 r-jbc) "x over AST"))
+                  ((f64> v-jbc v-ast)
+                   (let ((r-rev (ratio-opt v-jbc v-ast)))
+                     (if (null r-rev) nil (cat "AST " (fmt-f1 r-rev) "x over JBC"))))
+                  (t "JBC 1.0x vs AST"))))
+    (if (beats-all-p v-amlv1 (list v-nd v-bn v-jbc v-ast))
+      (cons t (string-join (keep-some (list (cat "#1 vs VMs (" (fmt-ns v-amlv1) ")") jbc-p)) sep))
+      (let* ((p1 (cmp-ratio-text v-amlv1 v-nd "Node"))
+             (p2 (if (null p1) (cmp-ratio-text v-amlv1 v-bn "Bun") nil))
+             (parts (keep-some (list p1 p2 jbc-p))))
+        (if (null parts) nil (cons nil (string-join parts sep)))))))
 
 ;; Builds all 8 equal-height AlienBrowser responsive Light/Dark SVGs from parsed bench/browser/results.json.
 (def- build-all (out-dir data)
@@ -169,47 +313,52 @@
          (pa (mget avl "parse_audit_us"))
          (cf (mget avl "cold_first_frame_us"))
          (dt (mget eng "dirty_tile_us"))
-         (rows1 (list
-                  (vec "AlienBrowser (-O2)" (jnum pf "alien") "#0f766e" "#2dd4bf" nil t "")
-                  (vec "C11 (-O3)" (jnum pf "c_o3") "#475569" "#94a3b8" nil nil "")
-                  (vec "Rust (-O3)" (jnum pf "rust_o3") "#b45309" "#f59e0b" nil nil "")
-                  (vec "Bun (JSC)" (jnum pf "bun_jsc") "#0284c7" "#38bdf8" nil nil "")
-                  (vec "Node.js (V8)" (jnum pf "node_v8") "#4f46e5" "#818cf8" nil nil "")))
-         (rows2 (list
-                  (vec ".amlb Parse+Audit" (jnum pa "amlb") "#0f766e" "#2dd4bf" nil t "")
-                  (vec ".aml Parse+Audit" (jnum pa "aml") "#14b8a6" "#5eead4" nil t "")
-                  (vec "HTML5+CSS4 Parse" (jnum pa "legacy_html5_css4") "#4f46e5" "#818cf8" nil nil "")
-                  (vec ".amlb Cold 720p" (jnum cf "amlb") "#0f766e" "#2dd4bf" nil t "")
-                  (vec "Legacy Cold 720p" (jnum cf "legacy_html5_css4") "#b45309" "#f59e0b" nil nil "")))
-         (rows3 (list
-                  (vec "AlienOS (20-domain)" (jnum tr "alien") "#0f766e" "#2dd4bf" nil t "")
-                  (vec "Bun (vm ctx)" (jnum tr "bun_jsc") "#0284c7" "#38bdf8" nil nil "")
-                  (vec "C11 (fork/wait)" (jnum tr "c_o3") "#475569" "#94a3b8" nil nil "")
-                  (vec "Node.js (vm ctx)" (jnum tr "node_v8") "#4f46e5" "#818cf8" nil nil "")
-                  (vec "Rust (process)" (jnum tr "rust_o3") "#b45309" "#f59e0b" nil nil "")))
          (v-al-p (jnum pf "alien"))
          (v-c-p (jnum pf "c_o3"))
          (v-rs-p (jnum pf "rust_o3"))
+         (v-bn-p (jnum pf "bun_jsc"))
+         (v-nd-p (jnum pf "node_v8"))
          (v-amlb-pa (jnum pa "amlb"))
+         (v-aml-pa (jnum pa "aml"))
          (v-leg-pa (jnum pa "legacy_html5_css4"))
          (v-amlb-cf (jnum cf "amlb"))
          (v-leg-cf (jnum cf "legacy_html5_css4"))
          (v-al-tr (jnum tr "alien"))
          (v-bn-tr (jnum tr "bun_jsc"))
+         (v-c-tr (jnum tr "c_o3"))
+         (v-nd-tr (jnum tr "node_v8"))
          (v-rs-tr (jnum tr "rust_o3"))
          (v-amlv1 (jnum rx "alien_amlv1"))
+         (v-nd-rx (jnum rx "node_v8"))
+         (v-bn-rx (jnum rx "bun_jsc"))
          (v-jbc (jnum rx "alien_js_jbc"))
          (v-ast (jnum rx "alien_js_ast"))
-         (b1 (cat "#1: " (fmt-f1 (f64/ v-c-p v-al-p)) "x C11" sep (fmt-f1 (f64/ v-rs-p v-al-p))
-                  "x Rust" sep "Tile " (fmt-us (jnum dt "alien"))))
-         (b2 (cat ".amlb v2: " (fmt-f1 (f64/ v-leg-pa v-amlb-pa)) "x parse" sep
-                  (fmt-f1 (f64/ v-leg-cf v-amlb-cf)) "x cold 720p"))
-         (b3 (cat "#1: " (fmt-f1 (f64/ v-bn-tr v-al-tr)) "x Bun" sep
-                  (fmt-f1 (f64/ v-rs-tr v-al-tr)) "x Rust"))
-         (b4 (cat "#1 vs VMs (" (fmt-ns v-amlv1) ")" sep "JBC "
-                  (fmt-f1 (f64/ v-ast v-jbc)) "x over AST"))
-         (ast-note (cat (str (f64->int (f64+ (f64/ v-ast v-amlv1) 0.5)))
-                        "x slower than AMLV1 (outlier)")))
+         (rows1 (list
+                  (vec "AlienBrowser (-O2)" v-al-p "#0f766e" "#2dd4bf" nil t "")
+                  (vec "C11 (-O3)" v-c-p "#475569" "#94a3b8" nil nil "")
+                  (vec "Rust (-O3)" v-rs-p "#b45309" "#f59e0b" nil nil "")
+                  (vec "Bun (JSC)" v-bn-p "#0284c7" "#38bdf8" nil nil "")
+                  (vec "Node.js (V8)" v-nd-p "#4f46e5" "#818cf8" nil nil "")))
+         (rows2 (list
+                  (vec ".amlb Parse+Audit" v-amlb-pa "#0f766e" "#2dd4bf" nil t "")
+                  (vec ".aml Parse+Audit" v-aml-pa "#14b8a6" "#5eead4" nil t "")
+                  (vec "HTML5+CSS4 Parse" v-leg-pa "#4f46e5" "#818cf8" nil nil "")
+                  (vec ".amlb Cold 720p" v-amlb-cf "#0f766e" "#2dd4bf" nil t "")
+                  (vec "Legacy Cold 720p" v-leg-cf "#b45309" "#f59e0b" nil nil "")))
+         (rows3 (list
+                  (vec "AlienOS (20-domain)" v-al-tr "#0f766e" "#2dd4bf" nil t "")
+                  (vec "Bun (vm ctx)" v-bn-tr "#0284c7" "#38bdf8" nil nil "")
+                  (vec "C11 (fork/wait)" v-c-tr "#475569" "#94a3b8" nil nil "")
+                  (vec "Node.js (vm ctx)" v-nd-tr "#4f46e5" "#818cf8" nil nil "")
+                  (vec "Rust (process)" v-rs-tr "#b45309" "#f59e0b" nil nil "")))
+         (b1 (badge-paint v-al-p v-c-p v-rs-p v-bn-p v-nd-p (jnum dt "alien") sep))
+         (b2 (badge-pipeline v-amlb-pa v-leg-pa v-amlb-cf v-leg-cf sep))
+         (b3 (badge-recycle v-al-tr v-bn-tr v-c-tr v-nd-tr v-rs-tr sep))
+         (b4 (badge-reactive v-amlv1 v-nd-rx v-bn-rx v-jbc v-ast sep))
+         (r-ast (ratio-opt v-ast v-amlv1))
+         (ast-note (if (null r-ast)
+                     "outlier (ratio unavailable)"
+                     (cat (str (f64->int (f64+ r-ast 0.5))) "x slower than AMLV1 (outlier)"))))
     (append
       (pair-entry out-dir "browser-1"
         "AlienBrowser: 720p Full-Fidelity Paint"
@@ -234,8 +383,8 @@
             "Transactional AMLV1 click vs Node V8, Bun JSC, and Alien Legacy JS JBC vs AST."
             (list
               (vec "Alien AML (AMLV1)" v-amlv1 "#0f766e" "#2dd4bf" nil t "")
-              (vec "Node.js (V8)" (jnum rx "node_v8") "#4f46e5" "#818cf8" nil nil "")
-              (vec "Bun (JSC)" (jnum rx "bun_jsc") "#0284c7" "#38bdf8" nil nil "")
+              (vec "Node.js (V8)" v-nd-rx "#4f46e5" "#818cf8" nil nil "")
+              (vec "Bun (JSC)" v-bn-rx "#0284c7" "#38bdf8" nil nil "")
               (vec "Legacy JS (JBC)" v-jbc "#14b8a6" "#5eead4" nil t "")
               (vec "Legacy JS (AST)" v-ast "#be185d" "#f472b6" t nil ast-note))
             fmt-ns b4))))))
