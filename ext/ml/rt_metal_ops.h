@@ -1168,7 +1168,16 @@ RtMetalStatus rt_metal_pool_trim(RtMetalCtx *ctx);
  *   cast:   f32 -> f16 (RNE, overflow to Inf) and f16 -> f32 (exact).
  *   gemm uses the simdgroup_matrix kernels when M, N, K >= 16 and they are available and enabled
  *   (rt_metal_set_simdgroup, ALIEN_METAL_NO_SIMDGROUP=1 disables at init), else the 16x16 kernels.
- * Every extent must be <= RT_METAL_MAX_DIM (RT_METAL_ERR_OVERFLOW otherwise). */
+ * Every extent must be <= RT_METAL_MAX_DIM (RT_METAL_ERR_OVERFLOW otherwise).
+ *
+ * Vulkan parity (rt_vulkan_ops.h): rt_vulkan_embed_f32 / rt_vulkan_q4_g32_gemv / rt_vulkan_sdpa_f32 use the
+ * same layouts, id kinds (RtVulkanIdKind == RtMetalIdKind), mask, empty-row and NaN rules and the same
+ * status order (bad handle, then no-op dims, then shape checks), with two documented differences:
+ *   - Vulkan q4_g32 / sdpa reject an output aliasing an input at the op level (INVALID_ARG, even for
+ *     no-op dims); Metal leaves that to the MTL_* verb layer (rt_mtl_distinct). Both embed ops reject
+ *     out == table / ids after the T == 0 / D == 0 no-op.
+ *   - Vulkan caps every shader-indexed extent at 2^31 - 1 elements (V * D, N * K / 2, B * H * Sq * D,
+ *     B * H_kv * Sk_cap * D); Metal caps each dimension at RT_METAL_MAX_DIM with 64-bit byte sizes. */
 RtMetalStatus rt_metal_gemm_f32(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c,
                                 uint32_t M, uint32_t N, uint32_t K, bool trans_a, bool trans_b);
 RtMetalStatus rt_metal_gemm_f16(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c,
