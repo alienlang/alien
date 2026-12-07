@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 156 fns, 0 structs | 27 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 28 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2550,11 +2550,7 @@ pub fn xa_air_reg_lifted_lams_pfx_loop(funcs: Val, fn_lbl_map: Val, objpfx: Val,
             let a = xa_air_v_get_attr(xa_air_fn_attrs(afn), "ipa-owner");
             let io = (if (pairp(a) && stringp(tail(a))) { tail(a) } else { None });
             let ofid0 = (if stringp(io) { xa_air_lbl_user_fid(io, fn_lbl_map) } else { None });
-            let owner = if (!ofid0.is_none()) {
-                io
-            } else {
-                (if stringp(io) { xa_air_lam_owner(io) } else { xa_air_lam_owner(fname) })
-            };
+            let owner = (if (!ofid0.is_none()) { io } else { (if stringp(io) { xa_air_lam_owner(io) } else { xa_air_lam_owner(fname) }) });
             let ofid = (if (!ofid0.is_none()) { ofid0 } else { xa_air_lbl_user_fid(owner, fn_lbl_map) });
             let flbl = xa_cat3(objpfx, "xfn_lam_", idx.to_string());
             let clbl = if ofid.is_none() {
@@ -2827,13 +2823,29 @@ pub fn xa_dump_air_mir_jtbls_sexp(jtbls: Val) -> Val {
 /// Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --file).
 /// Format:
 ///   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
-pub fn xa_dump_air_mir_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, acc: Val) -> Val {
+pub fn xa_dump_air_mir_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, facts: Val, ipra: Val, acc: Val) -> Val {
     if funcs.is_none() {
         xa_join_rev(cons(")", acc))
     } else {
         let afn = head(funcs);
         let old_data = xa_cmod_xcmdata(cmod);
-        let res = xa_be_x64_compile_fn_opts(afn, fn_lbl_map, data_map, cmod, None, true);
+        let res = if facts.is_none() {
+            xa_be_x64_compile_fn_opts(afn, fn_lbl_map, data_map, cmod, None, true)
+        } else {
+            xa_be_x64_compile_fn_with_facts_ipra(
+                afn,
+                fn_lbl_map,
+                data_map,
+                cmod,
+                None,
+                true,
+                nth(0, facts),
+                nth(1, facts),
+                nth(2, facts),
+                nth(3, facts),
+                (if ipra.is_none() { None } else { al_at(ipra, 1) })
+            )
+        };
         if al_truthy(&(xa_air_err_p(res))) {
             panic!("{}", tail(res));
         } else {
@@ -2844,7 +2856,7 @@ pub fn xa_dump_air_mir_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
             let n_gc_slots = nth(1, meta);
             let tot_bytes = nth(2, meta);
             let noguard_p = xa_air_v_has_attr_p(xa_air_fn_attrs(afn), "noguard");
-            let opt = xa_peephole_for_mod(ir_list, new_cmod);
+            let opt = xa_peephole_for_mod(xa_be_x64_ipra_align(ipra, afn, ir_list), new_cmod);
             let ninsts = xa_norm_insts(opt);
             let flbl = xa_be_x64_fn_lbl(xa_air_fn_name(afn), fn_lbl_map);
             let jtbls = xa_dump_air_mir_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, HashMap::new(), None);
@@ -2855,7 +2867,7 @@ pub fn xa_dump_air_mir_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
                 xa_ir_sexp_list(ninsts),
                 xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jtbls), ")\n")
             );
-            xa_dump_air_mir_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, cons(entry, acc))
+            xa_dump_air_mir_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, facts, xa_be_x64_ipra_record(ipra, afn, ir_list), cons(entry, acc))
         }
     }
 }
@@ -2881,7 +2893,15 @@ pub fn xa_dump_air_mir_sexp_core(forms: Val, m4b_p: Val, o2: Val) -> Val {
     let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
     let sh = xa_air_print_mod(hmod);
     let sl = xa_air_print_mod(lmod);
-    let smir = xa_dump_air_mir_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, cons("(\n", None));
+    let production_p = (if al_truthy(&(m4b_p)) { o2 } else { None });
+    let target = xa_air_ra_target_x64();
+    let nhr = (if al_truthy(&(production_p)) { xa_be_x64_mk_nhr_ctx(lfuncs, target) } else { None });
+    let facts = if al_truthy(&(production_p)) {
+        vec![target, xa_be_x64_compute_sv_lbls(lfuncs, fn_lbl_map), xa_be_x64_compute_nogc_fns(lfuncs), nhr]
+    } else {
+        None
+    };
+    let smir = xa_dump_air_mir_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, facts, (if al_truthy(&(production_p)) { xa_be_x64_ipra_init(lfuncs, nhr) } else { None }), cons("(\n", None));
     let mode_str = (if al_truthy(&(m4b_p)) { (if al_truthy(&(o2)) { "\"air-m4b-o2\"" } else { "\"air-m4b\"" }) } else { (if al_truthy(&(o2)) { "\"air-o2\"" } else { "\"air\"" }) });
     xa_cat5(xa_cat4("(xa-air-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", concat(smir, ")\n"))
 }
@@ -2907,6 +2927,13 @@ pub fn xa_dump_air_mir_o2_to(forms: Val, out_path: Val) -> Val {
 pub fn xa_dump_air_m4b_mir_to(forms: Val, out_path: Val) -> Val {
     let src = xa_dump_air_mir_sexp_core(forms, true, None);
     let _ = write_file(out_path, src);
+    "OK"
+}
+
+/// Dump the shaken M4b -O2 path for independent production AIR/MIR checks.
+// !caps: (!fs-rw !jit !io !try)
+pub fn xa_dump_air_m4b_mir_o2_to(forms: Val, out_path: Val) -> Val {
+    let _ = write_file(out_path, xa_dump_air_mir_sexp_core(forms, true, true));
     "OK"
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 177 fns, 0 structs | 16 effectful]
+# [Alien pure view (python) | 183 fns, 0 structs | 18 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2282,7 +2282,7 @@ def xa_air_m4b_stage1_user(forms, caps_str, shk, pure, o2):
 def xa_air_m4b_stage1_user_mt(forms, caps_str, shk, pure, o2, mt_opts):
     return xa_air_m4b_stage1_user_mt_opts(forms, caps_str, shk, pure, o2, mt_opts, None)
 
-# `xa-air-m4b-stage1-user-mt` with optional ACR preemption flag (disables loop-invariant FBIP map vectorization).
+# Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
 # !caps: (!jit !io !try)
 def xa_air_m4b_stage1_user_mt_opts(forms, caps_str, shk, pure, o2, mt_opts, preempt_p):
     cmod00 = (
@@ -2413,9 +2413,21 @@ def xa_air_m4b_stage1_user_mt_opts(forms, caps_str, shk, pure, o2, mt_opts, pree
     cmod0b = nth(1, res_pr)
     data_map = nth(2, res_pr)
     lmod = nth(3, res_pr)
+    _verify = (xa_air_m4b_verify_user(lmod) if al_truthy(verify_p) else True)
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b)
     uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0)
     return [top_fn, fn_lbl_map, cmod0b, data_map, lmod, uses_jit_p, bclo_refs0]
+
+# Abort before emission if user AIR violates the module verifier's unprivileged rules.
+def xa_air_m4b_verify_user(lmod):
+    return xa_air_m4b_require_verified(xa_air_verify_mod_opts(lmod, None))
+
+# Convert a verifier failure into a compiler diagnostic before any user code emission.
+def xa_air_m4b_require_verified(res):
+    if al_truthy(head(res)):
+        return True
+    else:
+        raise RuntimeError(xa_air_drv_join_errs(nth(1, res), ""))
 
 # M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
 # compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
@@ -2485,13 +2497,24 @@ def xa_compile_air_m4b_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contr
         None,
         None
     )
-    mod1c = al_at(hd, 0)
-    mres0 = al_at(hd, 1)
-    r = xa_try((lambda : xa_air_m4b_overlap_elf(mod1c, mres0, o2, prof)))
-    if al_equal(al_at(r, 0), sym("ok")):
-        return al_at(r, 1)
+    return xa_air_m4b_elf_from_prep(al_at(hd, 0), al_at(hd, 1), o2, prof)
+
+# Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
+# !caps: (!jit !io !try)
+def xa_air_m4b_elf_from_prep(mod1c, mres0, o2, prof):
+    if al_truthy(xa_cli_verify_ir_p()):
+        cmod = xa_air_prep_cmod_canon_tail(mod1c, mres0, o2)
+        top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0)
+        lr = xa_air_l_lower_mod_cmod_opts(cmod, top_fn, ["module", True, None])
+        hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
+        no_inl = xa_air_m4b_no_inline_p(cmod, prof)
+        return xa_air_m4b_finish_hmod_ir(cmod, top_fn, prof, (al_bool((no_inl is None)) if al_truthy(o2) else None), no_inl, hmod, True)
     else:
-        return xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
+        r = xa_try((lambda : xa_air_m4b_overlap_elf(mod1c, mres0, o2, prof)))
+        if al_equal(al_at(r, 0), sym("ok")):
+            return al_at(r, 1)
+        else:
+            return xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
 
 # Overlapped back half of `xa-compile-air-m4b-elf-full-prof`: the pure validating type check (the `-O2` declared-type
 # precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
@@ -3612,6 +3635,10 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
 
 # Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
 def xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod):
+    return xa_air_m4b_finish_hmod_ir(cmod0, top_fn, prof, inline_p, no_inl, hmod, None)
+
+# Verify the fully optimized module before emission and request post-RA checks for every user function.
+def xa_air_m4b_finish_hmod_ir(cmod0, top_fn, prof, inline_p, no_inl, hmod, verify_ir):
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     hfuncs0 = xa_air_mod_funcs(hmod)
     mod_data = xa_air_mod_data(hmod)
@@ -3640,6 +3667,7 @@ def xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod):
             xa_air_mod_attrs(lmod0)
         )
     )
+    _verify = (xa_air_m4b_verify_user(lmod) if al_truthy(verify_ir) else True)
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b)
     uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0)
     jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b)
@@ -3648,7 +3676,11 @@ def xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod):
     sst2 = nth(1, s2)
     bclo_refs = nth(2, s2)
     jit_syms = nth(3, s2)
-    ipr = xa_air_m4b_stage3_compile(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0d, top_fn, sst2)
+    ipr = (
+        xa_air_m4b_stage3_verified(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0d, top_fn, sst2)
+        if al_truthy(verify_ir)
+        else xa_air_m4b_stage3_compile(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0d, top_fn, sst2)
+    )
     modf = head(ipr)
     sstf = tail(ipr)
     bclo_refs_f = (
@@ -3665,6 +3697,30 @@ def xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod):
         udata,
         (("M4B_X64_" + "JIT_V01") if al_truthy(jit_note_p) else None)
     )
+
+# Emit checked functions and top-level initialization in the same order as the stock ELF path.
+# local
+def xa_air_m4b_stage3_verified(funcs, fn_lbl_map, data_map, cmod, top_fn, sst):
+    split = xa_air_split_top_fn(funcs, top_fn, xa_cmod_xcmfuns(cmod), None, None)
+    tgt = xa_air_ra_target_x64()
+    user = xa_obj_x64_compile_fns_td_ir(head(split), fn_lbl_map, data_map, cmod, tgt, None, True, None)
+    top = xa_obj_x64_compile_fns_td_ir(tail(split), fn_lbl_map, data_map, head(user), tgt, None, True, None)
+    init = xa_air_m4b_compile_init_program(head(top), top_fn, xa_air_stream_irs(tail(user), sst))
+    return cons(head(init), xa_air_stream_irs(tail(top), tail(init)))
+
+# A distinct native ELF entry prevents older compilers from silently accepting a verified build request.
+# !caps: (!jit !io !fs-ro !try)
+def xa_compile_air_elf_verified(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, a64, dbg):
+    if (xa_cli_verify_ir_p() is None):
+        raise RuntimeError("Missing --verify-ir for the verified ELF entry")
+    elif (al_truthy(a64) and al_truthy(dbg)):
+        return xa_compile_air_a64_elf_dbg(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, dbg)
+    elif al_truthy(a64):
+        return xa_be_a64_build_elf_from_air_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn)
+    elif al_truthy(dbg):
+        return xa_compile_air_m4b_elf_dbg(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, dbg)
+    else:
+        return xa_compile_air_m4b_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn)
 
 # Default-option M4b build (no profiling, contracts, or tracing).
 # !caps: (!jit !io !try)

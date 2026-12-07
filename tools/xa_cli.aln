@@ -704,6 +704,17 @@
     ((get opts "reader-self-test") "--reader-self-test")
     (t nil)))
 
+;; Reject modes that do not compile user code through a verified native backend.
+(def- xac-verify-ir-conflict-err ((opts xac-Opts)) -> any
+  (if (get opts "verify-ir")
+    (let ((other (or (xac-active-non-compile-flag opts)
+                     (if (get opts "check-only") "--check-only" nil)
+                     (if (get opts "assemble") "--assemble" nil)
+                     (if (get opts "acr") "--acr" nil)
+                     (if (xac-wasm-target-p opts) "--target wasm32" nil))))
+      (if other (cons "cli" (cat "--verify-ir cannot be combined with " other)) nil))
+    nil))
+
 ;; Validate multi-target, --out-obj, --lib, Apple version, and --link-* flag combinations fail-closed.
 (def xac-mt-conflict-err ((opts xac-Opts)) -> any !exec
   (let* ((apple (xac-apple-target-p opts))
@@ -807,12 +818,14 @@
                          ((equal lse-env "0") (put opts00 "a64-lse" "off"))
                          (t opts00)))
                 (source-output-err (xac-source-output-conflict-err opts0))
+                (ir-err (xac-verify-ir-conflict-err opts0))
                 (pre-err
                  (cond
                    ((get opts0 "help") nil)
                    ((and (get opts0 "strict-types") (get opts0 "no-typecheck"))
                     (cons "cli" "--strict-types cannot be combined with --no-typecheck"))
                    (source-output-err (cons "cli" source-output-err))
+                   (ir-err ir-err)
                    ((not (null (xac-check-only-conflict-err opts0)))
                     (cons "cli" (xac-check-only-conflict-err opts0)))
                    ((and (get opts0 "native") (null (get opts0 "verify")) (null (get opts0 "verify-native")))

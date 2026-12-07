@@ -46,7 +46,7 @@ function al_list_head_or(xs, d) { // head of list or default
 /** Return the single-line CLI usage string for alien-link. */
 /** @returns {string} */
 function xalUsageLine() {
-  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--json] | --self-test | --help";
+  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--json] | --self-test | --help";
 }
 
 /** Check whether the leading CLI argument requests help (--help or -h). */
@@ -72,6 +72,9 @@ function xaCliMain() {
     } else if (al_eq(opts, sym("help"))) {
       print(xalUsageLine());
       return 0n;
+    } else if ((al_truthy(al_at(opts, 7n)) && al_truthy(al_at(opts, 10n)))) {
+      print("ERROR: --verify-ir cannot be combined with --self-test");
+      return 1n;
     } else if (al_truthy(al_at(opts, 7n))) {
       const [stats, serr] = xalRunSelfTestAll(al_at(opts, 2n));
       if (al_truthy(serr)) {
@@ -107,14 +110,14 @@ function xaCliMain() {
       const workers = al_at(opts, 4n);
       const bssSz = al_at(opts, 5n);
       const asJson = al_at(opts, 6n);
-      const tcMode = al_at(opts, 9n);
+      const mode = xalCompilerBuildMode(al_at(opts, 9n), al_at(opts, 10n));
       const target = al_at(opts, 8n);
       if ((al_equal(man, "") || al_equal(outElf, "") || al_equal(comp, ""))) {
         print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set");
         return 1n;
       } else {
         const cdir = (al_equal(cdir0, "") ? xalPathJoin(xalPathDirname(outElf), ".xao_cache") : cdir0);
-        const [st, berr] = xalBuildManifestTargetTc(man, outElf, comp, cdir, cons(workers, bssSz), target, tcMode);
+        const [st, berr] = xalBuildManifestTargetTc(man, outElf, comp, cdir, cons(workers, bssSz), target, mode);
         if (al_truthy(berr)) {
           print(("ERROR: " + berr));
           return 1n;

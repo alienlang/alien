@@ -272,24 +272,29 @@
       (fx>= (string-find out-s "Unknown --call function" 0) 0)))
 
 ;; Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
-(def xal-compile-one-xao-exec ((cmd xal-StrList) (tmp-xao1 str)) (!io !fs !exec)
-  (let ((x6-cmd (xal-xao6-cmd cmd)))
+(def xal-compile-one-xao-exec ((cmd xal-StrList) (tmp-xao1 str) (verify-ir bool)) (!io !fs !exec)
+  (let* ((tail (append (list "--raw" "--out" tmp-xao1) (if verify-ir (list "--" "--verify-ir") nil)))
+         (x6-cmd (xal-xao6-cmd cmd)))
     (if (null x6-cmd)
-      (sys-exec (append cmd (list "--raw" "--out" tmp-xao1)) "")
-      (let* ((r6 (sys-exec (append x6-cmd (list "--raw" "--out" tmp-xao1)) ""))
+      (sys-exec (append cmd tail) "")
+      (let* ((r6 (sys-exec (append x6-cmd tail) ""))
              (rc6 (car r6)))
         (cond
           ((fx= rc6 0) r6)
           ((xal-xao6-missing-err-p (cadr r6) (nth 2 r6))
            (progn
              (sys-unlink tmp-xao1)
-             (sys-exec (append cmd (list "--raw" "--out" tmp-xao1)) "")))
+             (sys-exec (append cmd tail) "")))
           (t r6))))))
 
 ;; Invoke the compiler into a temp file, convert XAO1 to XAO7 if needed, and atomically write an HMAC-signed .xao2.
 (def xal-compile-one-xao-nt ((cmd xal-StrList) (out-xao2 str) (label str) (cache-dir str) (tag str) (key str) (ts str)) (!io !fs !exec)
+  (xal-compile-one-xao-mode cmd out-xao2 label cache-dir tag key ts nil))
+
+;; Compile and authenticate a cache object under the job's explicit verification mode.
+(def- xal-compile-one-xao-mode ((cmd xal-StrList) (out-xao2 str) (label str) (cache-dir str) (tag str) (key str) (ts str) (verify-ir bool)) (!io !fs !exec)
   (let* ((tmp-xao1 (xal-path-join cache-dir (cat ".tmp_x1_" tag "_" ts ".xao")))
-         (res (xal-compile-one-xao-exec cmd tmp-xao1))
+         (res (xal-compile-one-xao-exec cmd tmp-xao1 verify-ir))
          (rc (car res))
          (out-s (cadr res))
          (err-s (nth 2 res)))
@@ -430,6 +435,19 @@
                      ((xal-atomic-write-auth-ts secret txt out 420 (cat "xme" (str idx)) ts) nil)
                      (t (cat "Failed writing macro expansion for " src-path)))))))))))))
 
+;; Encode verification in the compiler build mode used by both cache keys and worker jobs.
+(def xal-compiler-build-mode ((tc-mode str) (verify-ir bool)) -> str
+  (if verify-ir (cat tc-mode "+verify-ir") tc-mode))
+
+;; Detect the verification suffix in an internally constructed compiler build mode.
+(def xal-verify-ir-mode-p ((mode str)) -> bool
+  (fx>= (string-find mode "+verify-ir" 0) 0))
+
+;; Recover the typecheck mode from an internally constructed compiler build mode.
+(def- xal-build-tc-mode ((mode str)) -> str
+  (let ((i (string-find mode "+verify-ir" 0)))
+    (if (fx< i 0) mode (sub mode 0 i))))
+
 ;; Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 (def xal-exec-compile-job-xao-nt ((job vec) (ts str)) (!io !fs !exec)
   (let ((kind (at job 0))
@@ -439,7 +457,8 @@
       (let ((call-fn (at job 2))
             (label (at job 3))
             (cdir (at job 4)))
-        (xal-compile-one-xao-nt (list comp "--call" call-fn) out-xao2 label cdir label (at job 7) ts))
+        (xal-compile-one-xao-mode (list comp "--call" call-fn) out-xao2 label cdir label (at job 7) ts
+          (vec-get-or job 8 nil)))
       (let* ((src-path (at job 2))
              (obj-id (at job 3))
              (meta (at job 4))
@@ -449,7 +468,8 @@
              (idx (at meta 3))
              (orig-path (vec-get-or meta 5 src-path))
              (mode-tag (vec-get-or meta 6 nil))
-             (tc-mode (vec-get-or meta 7 ""))
+             (mode (vec-get-or meta 7 ""))
+             (tc-mode (xal-build-tc-mode mode))
              (call-fn (xal-xme-call-fn
                         (cond
                           ((or (eq mode-tag t) (equal mode-tag "aarch64-linux")) "xa-compile-xao-a64")
@@ -469,14 +489,14 @@
           (progn
             (bytes-write-file ext-b ext-tmp 420)
             (bytes-write-file source src-tmp 420)
-            (let ((err (xal-compile-one-xao-nt
+            (let ((err (xal-compile-one-xao-mode
                      tc-argv
                      out-xao2
                      (cat stem " (" orig-path ")")
                      cdir
                      tag
                      (at job 7)
-                     ts)))
+                     ts (xal-verify-ir-mode-p mode))))
               (sys-unlink ext-tmp)
               (sys-unlink src-tmp)
               err)))))))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 0 structs | 64 effectful]
+// [Alien pure view (rust) | 154 fns, 0 structs | 64 effectful]
 // effects: sys-exec=14
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -217,7 +217,7 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                             } else {
                                 r1
                             };
-                            let cmd = reverse(r2);
+                            let cmd = reverse(xac_push_opt_flag(r2, "--verify-ir", opts.get("verify-ir")));
                             let ex = sys_exec(cmd, "");
                             let rc = nth(0, ex);
                             let out = nth(1, ex);
@@ -556,8 +556,14 @@ pub fn xac_acr_opts_args(opts: XacOpts) -> String {
     concat("(", (if al_truthy(&(opts.get("o2"))) { "t " } else { "nil " }), (if al_truthy(&(opts.get("acr-coop"))) { "nil " } else { "t " }), (if al_truthy(&(opts.get("acr-rt-qos"))) { "t " } else { "nil " }), xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (if al_truthy(&(opts.get("check-contracts"))) { "t " } else { "nil " }), (if spec.is_none() { "nil" } else { spec }), ")")
 }
 
-/// Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
-/// the `*-full-prof` entry with the flag argument list.
+/// Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
+// local
+fn xac_air_verified_args(opts: XacOpts, is_a64: bool) -> String {
+    let full = xac_air_full_prof_args(opts);
+    concat((&full[0..al_wrap((full.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (if al_truthy(&(is_a64)) { " t " } else { " nil " }), al_or(opts.get("debug-spec"), || "nil"), ")")
+}
+
+/// Dispatch ELF compilation to the native backend, requiring a verified-only entry for --verify-ir.
 // !caps: !exec
 pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) -> Vec<Val> {
     if (al_truthy(&(xac_has_bad_ctrl_p(opts.get("caps")))) ||
@@ -581,7 +587,12 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
         let tail0 = vec!["--out-elf", bin_path];
         let tail1 = (if al_truthy(&(opts.get("no-typecheck"))) { append(tail0, vec!["--no-typecheck"]) } else { (if al_truthy(&(opts.get("strict-types"))) { append(tail0, vec!["--strict-types"]) } else { tail0 }) });
         let lse_f = (if al_truthy(&(is_a64)) { xac_a64_lse_flag(opts) } else { None });
-        let tail_2 = (if (!lse_f.is_none()) { append(tail1, vec!["--", lse_f]) } else { tail1 });
+        let verify_ir = opts.get("verify-ir");
+        let extra = append(
+            (if al_truthy(&(verify_ir)) { vec!["--verify-ir"] } else { None }),
+            (if al_truthy(&(lse_f)) { vec![lse_f] } else { None })
+        );
+        let tail_2 = (if al_truthy(&(extra)) { append(tail1, cons("--", extra)) } else { tail1 });
         let cmd = (if (al_truthy(&(opts.get("acr"))) && opts.get("acr-fastpath").is_none()) { {
             let coop = opts.get("acr-coop");
             let o2 = opts.get("o2");
@@ -601,7 +612,12 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
             } else {
                 append(vec![compiler, "--call", entry], in_flags, tail_2)
             }
-        } } else { (if al_truthy(&(opts.get("debug-spec"))) { append(
+        } } else { (if al_truthy(&(verify_ir)) { append(
+            vec![compiler, "--call", "xa-compile-air-elf-verified"],
+            in_flags,
+            vec!["--args", xac_air_verified_args(opts, is_a64)],
+            tail_2
+        ) } else { (if al_truthy(&(opts.get("debug-spec"))) { append(
             vec![
                 compiler,
                 "--call",
@@ -647,7 +663,7 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
             ],
             in_flags,
             tail_2
-        ) }) }) }) });
+        ) }) }) }) }) });
         sys_exec(cmd, "")
     }
 }
@@ -970,7 +986,10 @@ pub fn xac_fast_eligible_p(opts: XacOpts) -> bool {
                             opts.get("xao-cache").is_none() &&
                             (
                                 opts.get("gc-size").is_none() &&
-                                (opts.get("profile").is_none() && opts.get("debug-info").is_none())
+                                (
+                                    opts.get("verify-ir").is_none() &&
+                                    (opts.get("profile").is_none() && opts.get("debug-info").is_none())
+                                )
                             )
                         )
                     )
@@ -1265,7 +1284,11 @@ pub fn xac_stock_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: Str
     let r7 = xac_push_opt_kv(r6, "--caps", opts.get("caps"));
     let r8 = (if al_truthy(&(opts.get("no-typecheck"))) { cons("--no-typecheck", r7) } else { (if al_truthy(&(opts.get("strict-types"))) { cons("--strict-types", r7) } else { r7 }) });
     let r9 = cons((if al_truthy(&(opts.get("no-shake"))) { "--no-shake" } else { "--shake" }), r8);
-    let r10 = xac_push_opt_flag(r9, "--check-contracts", opts.get("check-contracts"));
+    let r10 = xac_push_opt_flag(
+        xac_push_opt_flag(r9, "--check-contracts", opts.get("check-contracts")),
+        "--verify-ir",
+        opts.get("verify-ir")
+    );
     let lse_f = xac_a64_lse_flag(opts);
     let r10a = xac_push_wasm_flags(opts, (if (!lse_f.is_none()) { cons(lse_f, r10) } else { r10 }));
     let man = opts.get("manifest");

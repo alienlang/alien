@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 136 fns, 0 structs | 12 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 14 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -366,7 +366,7 @@ def xa_obj_pick_entry_lbl(fn_lbl_map):
 
 # Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
 # local
-def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, nogc, nhr_ctx, acc):
+def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, nogc, nhr_ctx, acc):
     if (funcs is None):
         return cons(cmod, reverse(acc))
     else:
@@ -376,7 +376,7 @@ def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td
             data_map,
             cmod,
             None,
-            None,
+            check_p,
             ra_tgt,
             td,
             nogc,
@@ -386,11 +386,15 @@ def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td
             raise RuntimeError(tail(res))
         else:
             pl = tail(res)
-            return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, nogc, nhr_ctx, cons(xa_peephole_for_mod(nth(0, pl), nth(1, pl)), acc))
+            return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, check_p, nogc, nhr_ctx, cons(xa_peephole_for_mod(nth(0, pl), nth(1, pl)), acc))
 
 # Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc):
-    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), acc)
+    return xa_obj_x64_compile_fns_td_ir(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, None, acc)
+
+# Compile x86-64 user functions with optional backend IR checks.
+def xa_obj_x64_compile_fns_td_ir(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, acc):
+    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), acc)
 
 # Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
 def xa_obj_x64_compile_fns(funcs, fn_lbl_map, data_map, cmod, acc):
@@ -490,10 +494,10 @@ def xa_obj_x64_collect_exts(insts, def_m, seen, acc):
 
 # Compile a list of AIR-L functions to AArch64 IR lists for tgt-desc, threading cmod.
 def xa_obj_a64_compile_fns(funcs, fn_lbl_map, data_map, cmod, ra_tgt, acc):
-    return xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, None, acc)
+    return xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, None, None, acc)
 
 # `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
-def xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, nhr, acc):
+def xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, nhr, check_p, acc):
     if (funcs is None):
         return cons(cmod, reverse(acc))
     else:
@@ -503,7 +507,7 @@ def xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, nhr, a
             data_map,
             cmod,
             None,
-            None,
+            check_p,
             ra_tgt,
             None,
             nhr
@@ -514,7 +518,7 @@ def xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, nhr, a
             pl = tail(res)
             ir = nth(0, pl)
             ncmod = xa_be_a64_cmod_reset_code(nth(1, pl))
-            return xa_obj_a64_compile_fns_nhr(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, nhr, cons(ir, acc))
+            return xa_obj_a64_compile_fns_nhr(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, nhr, check_p, cons(ir, acc))
 
 # Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf.
 def xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, acc):
@@ -767,7 +771,7 @@ def xa_obj_a64_compact_stubs(alts, rt_fns, acc):
         return xa_obj_a64_compact_stubs(tail(alts), rt_fns, next)
 
 # Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
-def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes):
+def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, check_p):
     tc_r15_p = (xa_tgt_tc_r15_p(tgt_desc) if (not (tgt_desc is None)) else None)
     win64_p = (xa_tgt_win64_abi_p(tgt_desc) if (not (tgt_desc is None)) else None)
     ra_tgt = xa_air_ra_target_for_x64_td(tgt_desc)
@@ -781,7 +785,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     )
     uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0)
     cmod1 = cmod0
-    ur = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, tgt_desc, None)
+    ur = xa_obj_x64_compile_fns_td_ir(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, tgt_desc, check_p, None)
     cmod2 = head(ur)
     u_irs = tail(ur)
     exp_ir = xa_be_x64_emit_export_c_tramps_td(
@@ -957,7 +961,7 @@ def xa_obj_a64_jit_syms(uses_jit_p, rt_lbl_map, tramp_ir, rt_irs, rt_data0):
 
 # Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
 # so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
-def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, exps, exts, tgt_desc, nursery_bytes):
+def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, exps, exts, tgt_desc, nursery_bytes, check_p):
     apple_p = xa_tgt_apple_p(tgt_desc)
     bclo_tbl = xa_air_rt_bclo_table()
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0)
@@ -970,7 +974,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
     uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0)
     cmod1 = cmod0
     ra_tgt = xa_air_ra_target_a64()
-    ur = xa_obj_a64_compile_fns_nhr(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, xa_be_a64_user_nhr_fns(xa_air_mod_funcs(lmod), cmod1), None)
+    ur = xa_obj_a64_compile_fns_nhr(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, xa_be_a64_user_nhr_fns(xa_air_mod_funcs(lmod), cmod1), check_p, None)
     cmod2 = head(ur)
     u_irs = tail(ur)
     exp_idx = (
@@ -1062,8 +1066,8 @@ def xa_obj_a64_build_bundle(ir, lib_p, lib_pfx, minos, sdk, exts, tgt_desc):
     return bundle
 
 # Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
-def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, sdk, exps, exts, tgt_desc, nursery_bytes):
-    bundle = xa_obj_a64_build_bundle(xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, exps, exts, tgt_desc, nursery_bytes), lib_p, lib_pfx, minos, sdk, exts, tgt_desc)
+def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, sdk, exps, exts, tgt_desc, nursery_bytes, check_p):
+    bundle = xa_obj_a64_build_bundle(xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, exps, exts, tgt_desc, nursery_bytes, check_p), lib_p, lib_pfx, minos, sdk, exts, tgt_desc)
     if al_truthy(xa_tgt_apple_p(tgt_desc)):
         return xa_obj_macho_emit(bundle)
     else:
@@ -1213,27 +1217,13 @@ def xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_p
 
 # Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
 # `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
-# !caps: (!io !fs !try !jit)
-def xa_obj_prep_lmod(forms, td, lib_p, pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash):
-    has_hdr = (stringp(hdr_path) and al_bool((al_len(hdr_path) > 0)))
-    has_mm = (stringp(modmap_path) and al_bool((al_len(modmap_path) > 0)))
+# !caps: (!io !try !jit)
+def xa_obj_prep_lmod(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash):
     mt_opts = xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td, True, lib_p, pfx, minos, sdk), xa_be_a64_cli_lse_p())
     cmod0 = xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash)
     ffi = xa_cmod_ffi(cmod0)
     exts = (head(ffi) if pairp(ffi) else None)
     exps = (tail(ffi) if pairp(ffi) else None)
-    _hdr = (write_file(hdr_path, xa_ffi_emit_header_ext(exps, exts, pfx)) if al_truthy(has_hdr) else None)
-    _mm = (
-        write_file(
-            modmap_path,
-            xa_ffi_emit_modulemap(
-                xa_obj_modmap_name(pfx, hdr_path),
-                xa_obj_modmap_hdr_ref(modmap_path, hdr_path, xa_obj_safe_cwd())
-            )
-        )
-        if al_truthy(has_mm)
-        else None
-    )
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
@@ -1308,12 +1298,12 @@ def xa_obj_wasm_nosimd_check_cli():
     return 0
 
 # Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-def xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes):
+def xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes, check_p):
     isa = xa_tgt_isa(td)
     if al_equal(isa, "x86-64"):
-        return xa_obj_finish_x64(nth(0, prep), nth(1, prep), nth(2, prep), nth(3, prep), nth(4, prep), lib_p, pfx, nth(5, prep), nth(6, prep), td, nursery_bytes)
+        return xa_obj_finish_x64(nth(0, prep), nth(1, prep), nth(2, prep), nth(3, prep), nth(4, prep), lib_p, pfx, nth(5, prep), nth(6, prep), td, nursery_bytes, check_p)
     elif al_equal(isa, "aarch64"):
-        return xa_obj_finish_a64(nth(0, prep), nth(1, prep), nth(2, prep), nth(3, prep), nth(4, prep), lib_p, pfx, minos, sdk, nth(5, prep), nth(6, prep), td, nursery_bytes)
+        return xa_obj_finish_a64(nth(0, prep), nth(1, prep), nth(2, prep), nth(3, prep), nth(4, prep), lib_p, pfx, minos, sdk, nth(5, prep), nth(6, prep), td, nursery_bytes, check_p)
     elif al_equal(isa, "wasm32"):
         return xa_be_wasm_compile_mod(
             nth(0, prep),
@@ -1335,6 +1325,11 @@ def xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes):
 # evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
 # !caps: (!io !fs !try !jit)
 def xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash):
+    return xa_compile_air_obj_opts_ir(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash, None)
+
+# Materialize and verify user AIR before dispatching to the checked native object backend.
+# !caps: (!io !fs !try !jit)
+def xa_compile_air_obj_opts_ir(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash, check_p):
     td = (xa_tgt_lookup(tgt_desc) if stringp(tgt_desc) else tgt_desc)
     _tchk = (raise_err(("Target error: unknown target: " + str(tgt_desc))) if (td is None) else True)
     _ichk = (
@@ -1350,7 +1345,25 @@ def xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx,
         else True
     )
     pfx = (lib_pfx if stringp(lib_pfx) else "")
-    obj_bytes = xa_obj_finish_isa(xa_obj_prep_lmod(forms, td, lib_p, pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash), td, lib_p, pfx, minos, sdk, nursery_bytes)
+    _vchk = (
+        raise_err("--verify-ir is not supported for Wasm")
+        if (al_truthy(check_p) and al_truthy(xa_tgt_wasm_p(td)))
+        else True
+    )
+    prep = xa_obj_prep_lmod(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash)
+    ffi = (cons(nth(5, prep), nth(6, prep)) if al_truthy(has_hdr) else None)
+    _verify = (xa_air_m4b_verify_user(nth(1, prep)) if al_truthy(check_p) else True)
+    obj_bytes = xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes, check_p)
+    if al_truthy(has_hdr):
+        write_file(hdr_path, xa_ffi_emit_header_ext(head(ffi), tail(ffi), pfx))
+    if al_truthy(has_mm):
+        write_file(
+            modmap_path,
+            xa_ffi_emit_modulemap(
+                xa_obj_modmap_name(pfx, hdr_path),
+                xa_obj_modmap_hdr_ref(modmap_path, hdr_path, xa_obj_safe_cwd())
+            )
+        )
     xa_obj_write_file(out_obj_path, obj_bytes)
     return out_obj_path
 
@@ -1367,6 +1380,34 @@ def xa_obj_cli_after_dd(av):
         return tail(av)
     else:
         return xa_obj_cli_after_dd(tail(av))
+
+# Match the ELF/XAO verification flag only in the first slot after the real option delimiter.
+# local
+def xa_cli_verify_ir_loop(av):
+    if (av is None):
+        return None
+    else:
+        a = head(av)
+        rest = tail(av)
+        if al_equal(a, "--"):
+            return (pairp(rest) and al_equal(head(rest), "--verify-ir"))
+        elif al_truthy(xa_cli_val_flag_p(a)):
+            if pairp(rest):
+                return xa_cli_verify_ir_loop(tail(rest))
+            else:
+                return None
+        else:
+            return xa_cli_verify_ir_loop(rest)
+
+# Read the opt-in driver flag, returning nil in Stage-0 where sys-argv is unavailable.
+# Also serves as the CLI capability probe, so older compilers cannot silently skip verification.
+# !caps: (!io !try)
+def xa_cli_verify_ir_p():
+    r = xa_try((lambda : sys_argv()))
+    if (al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1))):
+        return xa_cli_verify_ir_loop(tail(al_at(r, 1)))
+    else:
+        return None
 
 # Split a newline-delimited manifest string into trimmed non-empty file path lines.
 def xa_obj_split_lines_loop(s, i, n, cur, acc):
@@ -1433,6 +1474,8 @@ def xa_obj_cli_parse(av, opts):
             return xa_obj_cli_parse(rest, map_put(opts, "shake", None))
         elif al_equal(a, "--check-contracts"):
             return xa_obj_cli_parse(rest, map_put(opts, "contracts", True))
+        elif al_equal(a, "--verify-ir"):
+            return xa_obj_cli_parse(rest, map_put(opts, "verify-ir", True))
         elif al_equal(a, "--eval-host"):
             return xa_obj_cli_parse(rest, map_put(opts, "eval-host", True))
         elif (al_equal(a, "--a64-lse") or al_equal(a, "--no-a64-lse")):
@@ -1538,7 +1581,7 @@ def xa_compile_air_obj_cli():
         else opts.get("gc-size")
     )
     nursery_bytes = xa_obj_main_nursery_bytes_td(gcsz, td)
-    xa_compile_air_obj_opts_stash(xa_obj_read_forms_loop(paths, None), td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, al_bool((not (opts.get("eval-host") is None))))
+    xa_compile_air_obj_opts_ir(xa_obj_read_forms_loop(paths, None), td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, opts.get("eval-host"), opts.get("verify-ir"))
     return xa_dwarf_obj_cli_post(opts, out_obj)
 
 # Lowercase names of the functions an embedded-stdlib form list defines (the `(__xa_std_begin)` region that

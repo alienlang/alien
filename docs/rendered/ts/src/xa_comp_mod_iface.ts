@@ -236,14 +236,11 @@ export function xaAirXaoX64ParMerge(resVec: unknown, idx: unknown, nchunks: unkn
   }
 }
 
-/**
- * Compile AIR-L functions to per-function x86-64 IR lists for an XAO object: sequentially below 32 functions,
- * else in 8 `pmap-vec` workers over a pre-interned module (label ids stay disjoint per worker).
- */
-export function xaAirXaoX64CompilePar(funcs: unknown, modData: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown): unknown {
+/** Compile XAO functions sequentially for checked builds or below 32 functions, otherwise use pre-interned workers. */
+export function xaAirXaoX64CompilePar(funcs: unknown, modData: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, checkP: unknown): unknown {
   const nfuncs = xaListLen(funcs);
-  if ((nfuncs < 32n)) {
-    return xaBeX64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, null, null, null);
+  if ((al_truthy(checkP) || (nfuncs < 32n))) {
+    return xaBeX64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, null, checkP, null);
   } else {
     const cmodp = ((modData === null) ? cmod : xaAirPreinternDataLoop(modData, cmod));
     const nworkers = 8n;
@@ -293,6 +290,7 @@ export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extal
   const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e);
+  const _ffi = xaFfiValidateMod(mod1a);
   const genRefs = xaXaoGenStdRefs(xaCmodXcmfuns(mod1a));
   const mod1 = xaRstlLowerCmod(xaXaoSeedGenRefs(genRefs, mod1a));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
@@ -318,18 +316,24 @@ export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extal
   const fnLblMap0 = xaXaoA64OverlayMap(mapKeys(fnLblMapLoc), fnLblMapLoc, fnLblMapExt);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmod(null, hmod);
+  const verifyIr = xaCliVerifyIrP();
+  const _verify = (
+    al_truthy(verifyIr)
+      ? xaAirM4bRequireVerified(xaAirVerifyModExtOpts(lmod, null, extSigs))
+      : true
+  );
   const lfuncs = xaAirModFuncs(lmod);
   const fnLblMap = xaAirRegLiftedLamsPfxLoop(lfuncs, fnLblMap0, objid, 0n);
   const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, mod1ty);
   const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), null, null);
-  const uRes = xaAirXaoX64CompilePar(head(fSp), modData, fnLblMap, dataMap, cmod0b);
+  const uRes = xaAirXaoX64CompilePar(head(fSp), modData, fnLblMap, dataMap, cmod0b, verifyIr);
   const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));
   const uIrs = nth(0n, uPl);
   const cmod0c1 = xaCmodUpd(nth(1n, uPl), _code, null);
   const tRes = (
     (tail(fSp) === null)
       ? xaAirOk([null, cmod0c1])
-      : xaAirXaoX64CompilePar(tail(fSp), modData, fnLblMap, dataMap, cmod0c1)
+      : xaAirXaoX64CompilePar(tail(fSp), modData, fnLblMap, dataMap, cmod0c1, verifyIr)
   );
   const tPl = (al_truthy(xaAirErrP(tRes)) ? (() => { throw new Error(tail(tRes)); })() : tail(tRes));
   const tIrs = nth(0n, tPl);
@@ -395,7 +399,7 @@ export function xaCompileRtXaoAirX64Fmt(xao7P: unknown): unknown {
   const rtFnLblMap = tail(rtPr);
   const cmod0 = xaCmodUpd(xaCmodNew(), _objpfx, "_rt_");
   const rtDm = xaBeX64BuildDataMapLoop(xaAirModData(rtMod), new Map());
-  const rtRes = xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), rtFnLblMap, rtDm, cmod0);
+  const rtRes = xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), rtFnLblMap, rtDm, cmod0, null);
   const rtPl = (al_truthy(xaAirErrP(rtRes)) ? (() => { throw new Error(tail(rtRes)); })() : tail(rtRes));
   const rtIrs = nth(0n, rtPl);
   const cmod1 = xaCmodUpd(nth(1n, rtPl), _code, null);

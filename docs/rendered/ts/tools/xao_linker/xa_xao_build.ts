@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 136 fns, 0 structs | 52 effectful]
-// effects: sys-exec=7, spawn=2
+// [Alien pure view (ts) | 138 fns, 0 structs | 54 effectful]
+// effects: sys-exec=8, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1941,7 +1941,15 @@ function xalPreflightAndKey(cacheDir: string, outElf: string, target: string, tc
   }
 }
 
-/** Top-level incremental manifest builder with explicit typecheck mode (`""`, `"strict"`, or `"notc"`). */
+/** Probe before using the post-delimiter flag that older compilers would silently ignore. */
+// local
+/** @caps !exec */
+function xalCompilerVerifyIrP(compiler: string): boolean {
+  const r = sysExec([compiler, "--call", "xa-cli-verify-ir-p", "--", "--verify-ir"], "");
+  return (al_bool((head(r) === 0n)) && al_equal(nth(1n, r), "t\n"));
+}
+
+/** Build with a compiler mode that encodes typechecking and optional IR verification for the cache. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalBuildManifestTargetTc(manifestPath: unknown, outElf: unknown, compilerBin: unknown, cacheDir: unknown, wbPair: unknown, target: unknown, tcMode: unknown): unknown {
   const ntgt = xalNormTarget((((target === null) || al_equal(target, "")) ? "x86_64-linux" : target));
@@ -2072,7 +2080,19 @@ export function xalIncrPipeline(userPaths: unknown, fstats: unknown, srcMap: unk
       bj0(
         (
           (al_truthy(includeStdlib) && (!al_truthy(stdHit)))
-            ? [[sym("base"), compilerBin, stdEntry, "_stdlib", cacheDir, stdX2, 500000n, secret]]
+            ? [
+              [
+                sym("base"),
+                compilerBin,
+                stdEntry,
+                "_stdlib",
+                cacheDir,
+                stdX2,
+                500000n,
+                secret,
+                xalVerifyIrModeP(tcMode)
+              ]
+            ]
             : null
         )
       ),
@@ -2221,9 +2241,20 @@ function xalPipeFail(err: unknown): readonly unknown[] {
   return [null, null, 0n, 0n, err, null];
 }
 
-/** Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan. */
+/** Probe the exact compiler snapshot used for the cache key before enabling verified jobs. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalRunMissBuild(userPaths: unknown, fstats: unknown, srcMap: unknown, mkey: unknown, planPath: unknown, manifestPath: unknown, outElf: unknown, compilerBin: unknown, compKey: unknown, compilerLabel: unknown, secret: unknown, target: unknown, isA64: unknown, cacheDir: unknown, nw: unknown, bssSize: unknown, tTot0: unknown, tScan0: unknown, stageInfo: unknown, tcMode: unknown): unknown {
+  if ((al_truthy(xalVerifyIrModeP(tcMode)) && (!al_truthy(xalCompilerVerifyIrP(compilerBin))))) {
+    return xalFailStaged(stageInfo, "Compiler does not support --verify-ir");
+  } else {
+    return xalRunMissBuildChecked(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode);
+  }
+}
+
+/** Execute the object pipeline with the accepted compiler and save the authenticated plan. */
+// local
+/** @caps (!io !fs !exec !actors !try) */
+function xalRunMissBuildChecked(userPaths: unknown, fstats: unknown, srcMap: unknown, mkey: unknown, planPath: unknown, manifestPath: unknown, outElf: unknown, compilerBin: unknown, compKey: unknown, compilerLabel: unknown, secret: unknown, target: unknown, isA64: unknown, cacheDir: unknown, nw: unknown, bssSize: unknown, tTot0: unknown, tScan0: unknown, stageInfo: unknown, tcMode: unknown): unknown {
   const rtX2 = xalPathJoin(cacheDir, ("_runtime_" + compKey + ".xao2"));
   const rtRaw = xalReadAuthentic(secret, rtX2);
   const rtHit = al_bool((!(rtRaw === null)));

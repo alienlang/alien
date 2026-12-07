@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 136 fns, 0 structs | 52 effectful]
-// effects: sys-exec=7, spawn=2
+// [Alien pure view (rust) | 138 fns, 0 structs | 54 effectful]
+// effects: sys-exec=8, spawn=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1895,7 +1895,15 @@ fn xal_preflight_and_key(cache_dir: String, out_elf: String, target: String, tc_
     }
 }
 
-/// Top-level incremental manifest builder with explicit typecheck mode (`""`, `"strict"`, or `"notc"`).
+/// Probe before using the post-delimiter flag that older compilers would silently ignore.
+// local
+// !caps: !exec
+fn xal_compiler_verify_ir_p(compiler: String) -> bool {
+    let r = sys_exec(vec![compiler, "--call", "xa-cli-verify-ir-p", "--", "--verify-ir"], "");
+    ((head(r) == 0) && (nth(1, r) == "t\n"))
+}
+
+/// Build with a compiler mode that encodes typechecking and optional IR verification for the cache.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_build_manifest_target_tc(manifest_path: Val, out_elf: Val, compiler_bin: Val, cache_dir: Val, wb_pair: Val, target: Val, tc_mode: Val) -> Val {
     let ntgt = xal_norm_target((if (target.is_none() || (target == "")) { "x86_64-linux" } else { target }));
@@ -2039,7 +2047,19 @@ pub fn xal_incr_pipeline(user_paths: Val, fstats: Val, src_map: Val, rt_x2: Val,
             std_entry((if (target == "aarch64-linux") { "xa-compile-stdlib-xao-a64" } else { "xa-compile-stdlib-xao-air-x64" })),
             bj0(
                 if (al_truthy(&(include_stdlib)) && (!al_truthy(&(std_hit)))) {
-                    vec![vec![sym("base"), compiler_bin, std_entry, "_stdlib", cache_dir, std_x2, 500000, secret]]
+                    vec![
+                        vec![
+                            sym("base"),
+                            compiler_bin,
+                            std_entry,
+                            "_stdlib",
+                            cache_dir,
+                            std_x2,
+                            500000,
+                            secret,
+                            xal_verify_ir_mode_p(tc_mode)
+                        ]
+                    ]
                 } else {
                     None
                 }
@@ -2207,9 +2227,21 @@ fn xal_pipe_fail(err: Val) -> Vec<Val> {
     vec![None, None, 0, 0, err, None]
 }
 
-/// Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan.
+/// Probe the exact compiler snapshot used for the cache key before enabling verified jobs.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_run_miss_build(user_paths: Val, fstats: Val, src_map: Val, mkey: Val, plan_path: Val, manifest_path: Val, out_elf: Val, compiler_bin: Val, comp_key: Val, compiler_label: Val, secret: Val, target: Val, is_a64: Val, cache_dir: Val, nw: Val, bss_size: Val, t_tot0: Val, t_scan0: Val, stage_info: Val, tc_mode: Val) -> Val {
+    if (al_truthy(&(xal_verify_ir_mode_p(tc_mode))) &&
+        (!al_truthy(&(xal_compiler_verify_ir_p(compiler_bin))))) {
+        xal_fail_staged(stage_info, "Compiler does not support --verify-ir")
+    } else {
+        xal_run_miss_build_checked(user_paths, fstats, src_map, mkey, plan_path, manifest_path, out_elf, compiler_bin, comp_key, compiler_label, secret, target, is_a64, cache_dir, nw, bss_size, t_tot0, t_scan0, stage_info, tc_mode)
+    }
+}
+
+/// Execute the object pipeline with the accepted compiler and save the authenticated plan.
+// local
+// !caps: (!io !fs !exec !actors !try)
+fn xal_run_miss_build_checked(user_paths: Val, fstats: Val, src_map: Val, mkey: Val, plan_path: Val, manifest_path: Val, out_elf: Val, compiler_bin: Val, comp_key: Val, compiler_label: Val, secret: Val, target: Val, is_a64: Val, cache_dir: Val, nw: Val, bss_size: Val, t_tot0: Val, t_scan0: Val, stage_info: Val, tc_mode: Val) -> Val {
     let rt_x2 = xal_path_join(cache_dir, concat("_runtime_", comp_key, ".xao2"));
     let rt_raw = xal_read_authentic(secret, rt_x2);
     let rt_hit = (!rt_raw.is_none());

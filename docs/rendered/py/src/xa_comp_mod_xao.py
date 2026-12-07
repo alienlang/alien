@@ -2234,7 +2234,8 @@ def xa_xao_a64_ext_sigs_loop(extlist, local_set, mv_ret_map, acc):
         raw = tail(ent)
         ar = (head(raw) if pairp(raw) else raw)
         rest = (tail(raw) if pairp(raw) else 0)
-        cmask0 = (tail(rest) if pairp(rest) else 0)
+        crest = (tail(rest) if pairp(rest) else 0)
+        cmask0 = (head(crest) if pairp(crest) else crest)
         cmask = (cmask0 if numberp(cmask0) else 0)
         nm = xa_xao_ext_name(sym_2)
         if (not (xa_sb_get(nm, local_set) is None)):
@@ -2305,6 +2306,7 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
     mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e)
+    _ffi = xa_ffi_validate_mod(mod1a)
     gen_refs = xa_xao_gen_std_refs(xa_cmod_xcmfuns(mod1a))
     mod1 = xa_rstl_lower_cmod(xa_xao_seed_gen_refs(gen_refs, mod1a))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None))
@@ -2330,6 +2332,12 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     fn_lbl_map0 = xa_xao_a64_overlay_map(map_keys(fn_lbl_map_loc), fn_lbl_map_loc, fn_lbl_map_ext)
     data_map = xa_be_a64_build_data_map_loop(mod_data, {})
     lmod = xa_air_opt_compile_hmod(None, hmod)
+    verify_ir = xa_cli_verify_ir_p()
+    _verify = (
+        xa_air_m4b_require_verified(xa_air_verify_mod_ext_opts(lmod, None, ext_sigs))
+        if al_truthy(verify_ir)
+        else True
+    )
     lfuncs = xa_air_mod_funcs(lmod)
     fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(lfuncs, fn_lbl_map0, objid, 0)
     lam_dacc = xa_air_emit_lam_clos_loop(
@@ -2341,14 +2349,14 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     )
     cmod0b = xa_be_a64_cmod_set_data(mod1ty, lam_dacc)
     f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None)
-    u_res = xa_be_a64_compile_mod_loop_opts(head(f_sp), fn_lbl_map, data_map, cmod0b, None, None, None)
+    u_res = xa_be_a64_compile_mod_loop_opts(head(f_sp), fn_lbl_map, data_map, cmod0b, None, verify_ir, None)
     u_pl = (raise_err(tail(u_res)) if al_truthy(xa_air_err_p(u_res)) else tail(u_res))
     u_irs = nth(0, u_pl)
     cmod0c1 = xa_be_a64_cmod_reset_code(nth(1, u_pl))
     t_res = (
         xa_air_ok([None, cmod0c1])
         if (tail(f_sp) is None)
-        else xa_be_a64_compile_mod_loop_opts(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None, None)
+        else xa_be_a64_compile_mod_loop_opts(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, verify_ir, None)
     )
     t_pl = (raise_err(tail(t_res)) if al_truthy(xa_air_err_p(t_res)) else tail(t_res))
     t_irs = nth(0, t_pl)

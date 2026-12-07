@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 122 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -959,7 +959,8 @@ pub fn xa_air_v_check_tc_op(opstr: Val, args: Val, dsts: Val, valtbl: Val, priv_
                 let e2 = if pairp(dsts) {
                     {
                         let dty = xa_air_v_dst_type(head(dsts));
-                        let ea = if (mty.is_none() || al_truthy(&(xa_air_type_eq_p(dty, mty)))) {
+                        let ea = if ((!(al_truthy(&(xa_air_v_type_is_p(dty, "ptr"))))) &&
+                                (mty.is_none() || al_truthy(&(xa_air_type_eq_p(dty, mty))))) {
                             e1
                         } else {
                             xa_air_v_push_err(e1, fn_name, blk_name, src, "l.tc.load dst type mismatches imm-type")
@@ -995,7 +996,9 @@ pub fn xa_air_v_check_tc_op(opstr: Val, args: Val, dsts: Val, valtbl: Val, priv_
                 if (nrem == 2) {
                     let val_op = nth(1, rem);
                     let vty = xa_air_v_op_type(val_op, valtbl);
-                    let e1 = if (mty.is_none() || ((!vty.is_none()) && al_truthy(&(xa_air_type_eq_p(vty, mty))))) {
+                    let e1 = if ((!vty.is_none()) &&
+                            (!(al_truthy(&(xa_air_v_type_is_p(vty, "ptr"))))) &&
+                            (mty.is_none() || al_truthy(&(xa_air_type_eq_p(vty, mty))))) {
                         e0
                     } else {
                         xa_air_v_push_err(e0, fn_name, blk_name, src, "l.tc.store value type mismatches imm-type")
@@ -1016,7 +1019,9 @@ pub fn xa_air_v_check_tc_op(opstr: Val, args: Val, dsts: Val, valtbl: Val, priv_
                     let val_op = nth(2, rem);
                     let vty = xa_air_v_op_type(val_op, valtbl);
                     let e1 = xa_air_v_check_tc_idx(idx_op, opstr, sname, qwords, priv_p, valtbl, fn_name, blk_name, src, e0);
-                    let e2 = if (mty.is_none() || ((!vty.is_none()) && al_truthy(&(xa_air_type_eq_p(vty, mty))))) {
+                    let e2 = if ((!vty.is_none()) &&
+                            (!(al_truthy(&(xa_air_v_type_is_p(vty, "ptr"))))) &&
+                            (mty.is_none() || al_truthy(&(xa_air_type_eq_p(vty, mty))))) {
                         e1
                     } else {
                         xa_air_v_push_err(e1, fn_name, blk_name, src, "l.tc.store value type mismatches imm-type")
@@ -3642,7 +3647,283 @@ pub fn xa_air_v_check_inst_typing_sys(inst: Val, valtbl: Val, blocks: Val, data_
     }
 }
 
-/// Dispatches operand, result, and call-signature checks, preserving diagnostics for unhandled opcodes.
+/// Check that a uniform-result operation defines only values of the requested type.
+pub fn xa_air_v_uniform_dsts_p(dsts: Val, ty: Val) -> Val {
+    if dsts.is_none() {
+        true
+    } else if al_truthy(&(xa_air_v_type_is_p(xa_air_v_dst_type(head(dsts)), ty))) {
+        xa_air_v_uniform_dsts_p(tail(dsts), ty)
+    } else {
+        None
+    }
+}
+
+/// Validate operands before they cross a boxed ABI, including the kind of static-data references.
+pub fn xa_air_v_operands_typed_p(args: Val, ty: Val, valtbl: Val, data_map: Val) -> Val {
+    if args.is_none() {
+        true
+    } else if al_truthy(&(if (ty == "val") {
+        xa_air_v_op_is_val_p(head(args), valtbl, data_map)
+    } else {
+        xa_air_v_type_is_p(xa_air_v_op_type(head(args), valtbl), ty)
+    })) {
+        xa_air_v_operands_typed_p(tail(args), ty, valtbl, data_map)
+    } else {
+        None
+    }
+}
+
+/// Look up a validated sibling signature supplied by the incremental compiler, not by textual AIR.
+// local
+fn xa_air_v_extern_clo_sig(name: Val, fn_map: Val) -> Val {
+    xa_sb_get_val(name, xa_sb_get_val(sym("xa-verify-extern-sigs"), fn_map))
+}
+
+/// Require a known local target, or a capture-free registered builtin or XAO sibling.
+pub fn xa_air_v_boxed_clo_target_p(args: Val, fn_map: Val) -> Val {
+    let name = xa_air_v_op_arg1(head(args));
+    if (!stringp(name)) {
+        None
+    } else {
+        let alias = string_eq_at(name, 0, "__xa_b_");
+        let fn_ = (if al_truthy(&(alias)) { None } else { xa_sb_get_val(name, fn_map) });
+        if fn_.is_none() {
+            if tail(args).is_none() {
+                if (alias.is_none() && (!(xa_air_v_extern_clo_sig(name, fn_map)).is_none())) {
+                    true
+                } else {
+                    {
+                        let bi = xa_builtin_info(
+                            if al_truthy(&(alias)) {
+                                (&name[7..name.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                            } else {
+                                name
+                            }
+                        );
+                        (pairp(bi) && (!(nth(2, bi)).is_none()))
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            true
+        }
+    }
+}
+
+/// Resolve an explicit struct layout to the ABI type of its fields.
+pub fn xa_air_v_struct_field_type(op: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(op), sym("imm-kind")) {
+        let k = xa_air_v_op_arg1(op);
+        if (k == "raw-i64-struct") {
+            "i64"
+        } else if (k == "raw-f64-struct") {
+            "f64"
+        } else if ((k == "struct") || (k == "vec")) {
+            "val"
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Match construction and field access to the tagged or raw struct layout.
+pub fn xa_air_v_struct_typing_p(op: Val, args: Val, dsts: Val, valtbl: Val, data_map: Val) -> Val {
+    let new_p = (op == "h.struct.new");
+    let kind_p = if al_truthy(&(new_p)) {
+        al_eq(xa_air_v_op_tag(head(args)), sym("imm-kind"))
+    } else {
+        (xa_list_len(args) == 3)
+    };
+    let field = (if al_truthy(&(kind_p)) { xa_air_v_struct_field_type(head(args)) } else { "val" });
+    let rem = (if al_truthy(&(kind_p)) { tail(args) } else { args });
+    if (!field.is_none()) {
+        if pairp(dsts) {
+            if tail(dsts).is_none() {
+                if al_truthy(&(xa_air_v_uniform_dsts_p(dsts, (if al_truthy(&(new_p)) { "val" } else { field })))) {
+                    if al_truthy(&(new_p)) {
+                        xa_air_v_operands_typed_p(rem, field, valtbl, data_map)
+                    } else {
+                        if pairp(rem) {
+                            if pairp(tail(rem)) {
+                                if tail(tail(rem)).is_none() {
+                                    if al_truthy(&(xa_air_v_op_is_val_p(head(rem), valtbl, data_map))) {
+                                        {
+                                            let idx = xa_air_v_op_type(nth(1, rem), valtbl);
+                                            al_or(xa_air_v_type_is_p(idx, "val"), || xa_air_v_type_is_p(idx, "i64"))
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Match boxed closure ABI, structured control results, and machine intrinsic types.
+/// Generic instruction validation also checks opcode arity and operand shape.
+pub fn xa_air_v_extra_typing_p(op: Val, args: Val, dsts: Val, valtbl: Val, data_map: Val, fn_map: Val) -> Val {
+    if ((op == "call.clo") || (op == "h.mv.call")) {
+        if pairp(args) {
+            if al_truthy(&(xa_air_v_uniform_dsts_p(dsts, "val"))) {
+                xa_air_v_operands_typed_p(args, "val", valtbl, data_map)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if (op == "h.clo.new") {
+        if pairp(args) {
+            if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
+                if pairp(dsts) {
+                    if tail(dsts).is_none() {
+                        if al_truthy(&(xa_air_v_uniform_dsts_p(dsts, "val"))) {
+                            if al_truthy(&(xa_air_v_operands_typed_p(tail(args), "val", valtbl, data_map))) {
+                                xa_air_v_boxed_clo_target_p(args, fn_map)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if ((op == "h.struct.new") || (op == "h.struct.get")) {
+        xa_air_v_struct_typing_p(op, args, dsts, valtbl, data_map)
+    } else if (op == "h.case") {
+        if pairp(args) {
+            if al_truthy(&(xa_air_v_op_is_val_p(head(args), valtbl, data_map))) {
+                xa_air_v_uniform_dsts_p(dsts, "val")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if (op == "h.catch.enter") {
+        (
+            dsts.is_none() &&
+            (pairp(args) && (tail(args).is_none() && al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref"))))
+        )
+    } else if (op == "h.catch.exit") {
+        (if dsts.is_none() { xa_air_v_operands_typed_p(args, "val", valtbl, data_map) } else { None })
+    } else if (op == "h.fuel") {
+        if dsts.is_none() {
+            if args.is_none() {
+                true
+            } else {
+                xa_air_v_type_is_p(xa_air_v_op_type(head(args), valtbl), "i64")
+            }
+        } else {
+            None
+        }
+    } else if ((op == "h.arena.enter") || (op == "l.spin-hint")) {
+        (dsts.is_none() && args.is_none())
+    } else if (op == "l.cycles") {
+        if args.is_none() {
+            if pairp(dsts) {
+                (if tail(dsts).is_none() { xa_air_v_uniform_dsts_p(dsts, "i64") } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if (op == "l.cpu.has") {
+        if pairp(args) {
+            if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
+                if pairp(dsts) {
+                    if tail(dsts).is_none() {
+                        {
+                            let ty = xa_air_v_dst_type(head(dsts));
+                            al_or(xa_air_v_type_is_p(ty, "b1"), || xa_air_v_raw_int_type_p(ty))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Identify the boxed control and machine operations checked by the extra typing rules.
+pub fn xa_air_v_extra_typing_op_p(op: Val) -> Val {
+    (
+        (op == "call.clo") ||
+        (
+            (op == "h.mv.call") ||
+            (
+                (op == "h.clo.new") ||
+                (
+                    (op == "h.struct.new") ||
+                    (
+                        (op == "h.struct.get") ||
+                        (
+                            (op == "h.case") ||
+                            (
+                                (op == "h.catch.enter") ||
+                                (
+                                    (op == "h.catch.exit") ||
+                                    (
+                                        (op == "h.fuel") ||
+                                        (
+                                            (op == "h.arena.enter") ||
+                                            ((op == "l.spin-hint") || ((op == "l.cycles") || (op == "l.cpu.has")))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Dispatch operand, result and call-signature checks, rejecting operations without a typing rule.
 pub fn xa_air_v_check_inst_typing(inst: Val, valtbl: Val, blocks: Val, data_map: Val, fn_map: Val, priv_p: Val, fn_name: Val, blk_name: Val, errs: Val) -> Val {
     let opstr = xa_air_inst_op(inst).to_string();
     if (opstr == "l.fence") {
@@ -3665,10 +3946,34 @@ pub fn xa_air_v_check_inst_typing(inst: Val, valtbl: Val, blocks: Val, data_map:
         xa_air_v_check_inst_typing_vec_b(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
     } else if al_truthy(&(xa_air_v_typing_misc_op_p(opstr))) {
         xa_air_v_check_inst_typing_misc(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
+    } else if ((opstr == "l.tc.load") || (opstr == "l.tc.store")) {
+        xa_air_v_check_tc_op(opstr, xa_air_inst_args(inst), xa_air_inst_dsts(inst), valtbl, priv_p, fn_name, blk_name, xa_air_inst_src(inst), errs)
+    } else if al_truthy(&(xa_air_v_extra_typing_op_p(opstr))) {
+        if al_truthy(&(xa_air_v_extra_typing_p(opstr, xa_air_inst_args(inst), xa_air_inst_dsts(inst), valtbl, data_map, fn_map))) {
+            if al_truthy(&(xa_air_v_any_call_op_p(opstr))) {
+                xa_air_v_check_inst_typing_sys(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
+            } else {
+                errs
+            }
+        } else {
+            xa_air_v_push_err(
+                errs,
+                fn_name,
+                blk_name,
+                xa_air_inst_src(inst),
+                concat("Invalid operands or destinations for ", opstr)
+            )
+        }
     } else if al_truthy(&(xa_air_v_typing_sys_op_p(opstr))) {
         xa_air_v_check_inst_typing_sys(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
     } else {
-        errs
+        xa_air_v_push_err(
+            errs,
+            fn_name,
+            blk_name,
+            xa_air_inst_src(inst),
+            concat("No typing rule for AIR opcode ", opstr)
+        )
     }
 }
 
@@ -4257,12 +4562,11 @@ pub fn xa_air_v_check_insts_struct(insts: Val, i: Val, n: Val, b: Val, seen_non_
         } else {
             e6
         };
-        let __th_2 = xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, __th_1);
-        let __th_3 = xa_air_v_check_ptr_mem(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, __th_2);
-        let __th_4 = xa_air_v_check_const_offset(opstr, args, valtbl, blocks, fn_name, blk_name, src, __th_3);
-        let __th_5 = xa_air_v_check_atomic(opstr, flags, args, attrs, valtbl, blocks, fn_name, blk_name, src, __th_4);
-        let __th_6 = xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, __th_5);
-        xa_air_v_check_insts_struct(insts, al_wrap((i + 1)), n, b, next_non_refine, blocks, blkidx, valtbl, data_map, fn_map, ns, nmask, fn_name, blk_name, priv_p, __th_6)
+        let __th_2 = xa_air_v_check_ptr_mem(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, __th_1);
+        let __th_3 = xa_air_v_check_const_offset(opstr, args, valtbl, blocks, fn_name, blk_name, src, __th_2);
+        let __th_4 = xa_air_v_check_atomic(opstr, flags, args, attrs, valtbl, blocks, fn_name, blk_name, src, __th_3);
+        let __th_5 = xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, __th_4);
+        xa_air_v_check_insts_struct(insts, al_wrap((i + 1)), n, b, next_non_refine, blocks, blkidx, valtbl, data_map, fn_map, ns, nmask, fn_name, blk_name, priv_p, __th_5)
     }
 }
 
@@ -4830,6 +5134,18 @@ pub fn xa_air_v_check_attr_caps(attrs: Val, allowed: Val, fn_name: Val, blk_name
     }
 }
 
+/// True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+/// and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+pub fn xa_air_v_dyn_thunk_p(nm: Val) -> Val {
+    (
+        stringp(nm) &&
+        (
+            (nm.len() > 10) &&
+            ((&nm[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xat_dyn_")
+        )
+    )
+}
+
 /// Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask.
 pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv_p: Val, fn_caps: Val, fn_map: Val, fn_name: Val, blk_name: Val, used_eff: Val, errs: Val) -> Val {
     let opstr = op.to_string();
@@ -4887,11 +5203,16 @@ pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv
                 }
             } else if (opstr == "h.clo.new") {
                 let cname = xa_air_v_callee_name(args);
-                let ch = (if cname.is_none() { None } else { xa_sb_has_p(cname, fn_map) });
-                if ch.is_none() {
-                    ec
+                let local = (if al_truthy(&(cname)) { xa_sb_get_val(cname, fn_map) } else { None });
+                let ext = if (al_truthy(&(cname)) && local.is_none()) {
+                    xa_air_v_extern_clo_sig(cname, fn_map)
                 } else {
-                    xa_air_v_check_cap_allowed(xa_air_fn_caps(xa_sb_get_val(cname, fn_map)), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), ec)
+                    None
+                };
+                if ((al_truthy(&(local)) || al_truthy(&(ext))) && (!al_truthy(&(xa_air_v_dyn_thunk_p(cname))))) {
+                    xa_air_v_check_cap_allowed((if al_truthy(&(local)) { xa_air_fn_caps(local) } else { nth(2, ext) }), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), ec)
+                } else {
+                    ec
                 }
             } else {
                 ec
@@ -5337,6 +5658,11 @@ pub fn xa_air_v_verify_funcs_loop(funcs: Val, mod_attrs: Val, fn_map: Val, data_
 
 /// Verifies an AIR module's attributes, static data, entry aliases, and functions with optional privilege allowance.
 pub fn xa_air_verify_mod_opts(mod_: Val, allow_priv_p: Val) -> Val {
+    xa_air_verify_mod_ext_opts(mod_, allow_priv_p, None)
+}
+
+/// Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys.
+pub fn xa_air_verify_mod_ext_opts(mod_: Val, allow_priv_p: Val, ext_sigs: Val) -> Val {
     let funcs = xa_air_mod_funcs(mod_);
     let mod_attrs = xa_air_mod_attrs(mod_);
     let data_list = xa_air_mod_data(mod_);
@@ -5350,7 +5676,11 @@ pub fn xa_air_verify_mod_opts(mod_: Val, allow_priv_p: Val) -> Val {
     let data_map = head(dm_res);
     let e0 = tail(dm_res);
     let fm_res = xa_air_v_build_fn_map(funcs, HashMap::new(), e0);
-    let fn_map = head(fm_res);
+    let fn_map = if al_truthy(&(ext_sigs)) {
+        map_put(head(fm_res), sym("xa-verify-extern-sigs"), ext_sigs)
+    } else {
+        head(fm_res)
+    };
     let e1 = tail(fm_res);
     let e1b = xa_air_v_check_all_entry_aliases(funcs, fn_map, HashMap::new(), e1);
     let e2 = xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b);

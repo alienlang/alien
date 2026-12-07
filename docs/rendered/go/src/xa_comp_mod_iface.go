@@ -343,12 +343,11 @@ func xaAirXaoX64ParMerge(resVec any, idx any, nchunks any, cmod any, newId any, 
 	}
 }
 
-// Compile AIR-L functions to per-function x86-64 IR lists for an XAO object: sequentially below 32 functions,
-// else in 8 `pmap-vec` workers over a pre-interned module (label ids stay disjoint per worker).
-func xaAirXaoX64CompilePar(funcs any, modData any, fnLblMap any, dataMap any, cmod any) any {
+// Compile XAO functions sequentially for checked builds or below 32 functions, otherwise use pre-interned workers.
+func xaAirXaoX64CompilePar(funcs any, modData any, fnLblMap any, dataMap any, cmod any, checkP any) any {
 	nfuncs := xaListLen(funcs)
-	if (nfuncs < 32) {
-		return xaBeX64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, nil, nil, nil)
+	if (alTruthy(checkP) || (nfuncs < 32)) {
+		return xaBeX64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, nil, checkP, nil)
 	} else {
 		cmodp := func() any { if (modData == nil) { return cmod }; return xaAirPreinternDataLoop(modData, cmod) }()
 		nworkers := 8
@@ -407,6 +406,7 @@ func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks a
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	mod1a := xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e)
+	_ffi := xaFfiValidateMod(mod1a)
 	genRefs := xaXaoGenStdRefs(xaCmodXcmfuns(mod1a))
 	mod1 := xaRstlLowerCmod(xaXaoSeedGenRefs(genRefs, mod1a))
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
@@ -428,15 +428,17 @@ func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks a
 	fnLblMap0 := xaXaoA64OverlayMap(mapKeys(fnLblMapLoc), fnLblMapLoc, fnLblMapExt)
 	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 	lmod := xaAirOptCompileHmod(nil, hmod)
+	verifyIr := xaCliVerifyIrP()
+	_verify := func() any { if alTruthy(verifyIr) { return xaAirM4bRequireVerified(xaAirVerifyModExtOpts(lmod, nil, extSigs)) }; return true }()
 	lfuncs := xaAirModFuncs(lmod)
 	fnLblMap := xaAirRegLiftedLamsPfxLoop(lfuncs, fnLblMap0, objid, 0)
 	cmod0b := xaAirEmitLamClos(lfuncs, fnLblMap, topFn, mod1ty)
 	fSp := xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), nil, nil)
-	uRes := xaAirXaoX64CompilePar(alHead(fSp), modData, fnLblMap, dataMap, cmod0b)
+	uRes := xaAirXaoX64CompilePar(alHead(fSp), modData, fnLblMap, dataMap, cmod0b, verifyIr)
 	uPl := func() any { if alTruthy(xaAirErrP(uRes)) { return func() any { panic(alTail(uRes)) }() }; return alTail(uRes) }()
 	uIrs := nth(0, uPl)
 	cmod0c1 := xaCmodUpd(nth(1, uPl), _code, nil)
-	tRes := func() any { if (alTail(fSp) == nil) { return xaAirOk([]any{nil, cmod0c1}) }; return xaAirXaoX64CompilePar(alTail(fSp), modData, fnLblMap, dataMap, cmod0c1) }()
+	tRes := func() any { if (alTail(fSp) == nil) { return xaAirOk([]any{nil, cmod0c1}) }; return xaAirXaoX64CompilePar(alTail(fSp), modData, fnLblMap, dataMap, cmod0c1, verifyIr) }()
 	tPl := func() any { if alTruthy(xaAirErrP(tRes)) { return func() any { panic(alTail(tRes)) }() }; return alTail(tRes) }()
 	tIrs := nth(0, tPl)
 	cmod0c := xaCmodUpd(nth(1, tPl), _code, nil)
@@ -503,7 +505,7 @@ func xaCompileRtXaoAirX64Fmt(xao7P any) any {
 	rtFnLblMap := alTail(rtPr)
 	cmod0 := xaCmodUpd(xaCmodNew(), _objpfx, "_rt_")
 	rtDm := xaBeX64BuildDataMapLoop(xaAirModData(rtMod), map[any]any{})
-	rtRes := xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), rtFnLblMap, rtDm, cmod0)
+	rtRes := xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), rtFnLblMap, rtDm, cmod0, nil)
 	rtPl := func() any { if alTruthy(xaAirErrP(rtRes)) { return func() any { panic(alTail(rtRes)) }() }; return alTail(rtRes) }()
 	rtIrs := nth(0, rtPl)
 	cmod1 := xaCmodUpd(nth(1, rtPl), _code, nil)

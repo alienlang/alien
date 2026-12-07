@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 86 fns, 0 structs | 23 effectful]
-% effects: spawn=1
+% [Alien pure view (erlang) | 89 fns, 0 structs | 26 effectful]
+% effects: sys-exec=1, spawn=1
 -module(alien_mod).
--export([xav_air_trailing_form_case/0, xav_air_mir_positive_tests/0, xav_run_air_pos_rt_loop/4, xav_air_neg_expected/0, xav_alist_str_get/2, xav_air_neg_judge/3, xav_run_air_neg_rt_loop/5, xav_air_extra_neg_results/1, xav_run_air_extra_negs/4, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_mulfx_path/0, xav_air_wordfx_path/0, xav_air_tri_path/0, xav_air_bits_path/0, xav_air_cr_loop_path/0, xav_air_arena_hnd_path/0, xav_air_tcclo_path/0, xav_air_slowfx_path/0, xav_air_c64_path/0, xav_air_hof_path/0, xav_air_jtcopy_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/4, xav_collect_air_reg/6, xav_collect_air_reg_2mode/6, xav_air_reg3_tags/0, xav_collect_air_regs/5, xav_collect_air_regs_loop/6, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_sh_pro2/0, xav_sh_unit_cases/0, xav_sh_dump/2, xav_sh_unit_err/3, xav_run_sh_units_rt_loop/6, xav_run_self_test/4]).
+-export([xav_air_trailing_form_case/0, xav_air_mir_positive_tests/0, xav_run_air_pos_rt_loop/4, xav_air_neg_expected/0, xav_alist_str_get/2, xav_air_neg_judge/3, xav_run_air_neg_rt_loop/5, xav_air_extra_neg_results/1, xav_run_air_extra_negs/4, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_mulfx_path/0, xav_air_wordfx_path/0, xav_air_tri_path/0, xav_air_bits_path/0, xav_air_cr_loop_path/0, xav_air_arena_hnd_path/0, xav_air_tcclo_path/0, xav_air_slowfx_path/0, xav_air_c64_path/0, xav_air_hof_path/0, xav_air_jtcopy_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_verify_lisp_air_m4b_o2_rt/5, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/4, xav_collect_air_reg/6, xav_collect_air_reg_2mode/6, xav_air_reg3_tags/0, xav_collect_air_regs/5, xav_collect_air_regs_loop/6, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_sh_pro2/0, xav_sh_unit_cases/0, xav_sh_dump/2, xav_sh_unit_err/3, xav_run_sh_units_rt_loop/6, xav_run_self_test/4]).
 
 %% Two dump forms in one file: the first verifies, the second (never checked before) violates Rule P1.
 % -spec xav_air_trailing_form_case() -> list().
@@ -3280,8 +3280,83 @@ xav_st_suite_integrity_err(Negs, Extras, Poss) ->
         end
     end.
 
-%% Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
-%% injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
+%% Compile and audit the shaken -O2 path without changing the legacy unshaken dump entry used by CT checks.
+% !caps: (!fs-ro !exec !try)
+% -spec xav_verify_lisp_air_m4b_o2_rt(string(), string(), string(), string(), list()) -> any().
+xav_verify_lisp_air_m4b_o2_rt(Comp, Path, Td, Tag, RtTbls) ->
+    Ap = xav_path_join(Td, (Tag ++ ".airdump")),
+    {values, Ok, Msg} = xav_run_cmd(
+        [Comp, "--call", "xa-dump-air-m4b-mir-o2-to", "--aln-file-arg", Path, "--arg", Ap],
+        ("dump-air-m4b-o2 " ++ Tag)
+    ),
+    case al_truthy(Ok) of
+        true -> xav_verify_air_file_rt(Ap, RtTbls);
+        false -> {values, nil, Msg, 0, 0, 0}
+    end.
+
+%% Require the native compiler verifier to reject a malformed instruction record for the expected reason.
+% local
+% !caps: !exec
+% -spec xav_st_native_typing_case(string(), any(), string()) -> boolean().
+xav_st_native_typing_case(Comp, Inst, Reason) ->
+    Blk = ['air-blk', 0, "entry", nil, [Inst], ['air-term', "ret", [['imm-nil']], nil, nil], nil],
+    Fn = ['air-fn', "typing", nil, ["val"], 0, nil, [Blk], nil, nil, nil, nil],
+    Src = format_sexp([['air-mod', "typing", nil, [Fn], nil], nil]),
+    Ex = sys_exec([Comp, "--call", "xa-air-verify-mod-opts", "--args", Src], ""),
+    Out = al_nth(1, Ex),
+    case (al_car(Ex) =:= 0) of
+        true ->
+            case al_truthy(string_eq_at(Out, 0, "(nil ")) of
+                true ->
+                    (string_find(Out, Reason, 0) >= 0);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Test compiler AIR typing directly, including unknown opcodes that the text parser may discard before verification.
+% local
+% !caps: !exec
+% -spec xav_st_native_typing(string()) -> list().
+xav_st_native_typing(Comp) ->
+    Ok = case al_truthy(xav_st_native_typing_case(
+        Comp,
+        [
+            'air-inst',
+            [["r", "val"]],
+            "l.tc.load",
+            [['imm-type', "i64"], ['imm-sym', "sandbox"]],
+            nil,
+            nil,
+            nil
+        ],
+        "l.tc.load dst type mismatches imm-type"
+    )) of
+        true ->
+            case al_truthy(xav_st_native_typing_case(
+                Comp,
+                ['air-inst', [["r", "val"]], "h.struct.get", [['imm-i', 1], ['imm-i', 0]], nil, nil, nil],
+                "Invalid operands or destinations for h.struct.get"
+            )) of
+                true ->
+                    xav_st_native_typing_case(
+                        Comp,
+                        ['air-inst', nil, "invalid.air", nil, nil, nil, nil],
+                        "No typing rule for AIR opcode invalid.air"
+                    );
+                false -> nil
+            end;
+        false -> nil
+    end,
+    al_vec([
+        Ok,
+        case al_truthy(Ok) of
+            true -> "";
+            false -> "native verifier accepted malformed AIR or gave the wrong diagnostic"
+        end
+    ]).
+
+%% Run one isolated verifier job using shared read-only runtime tables.
 % !caps: (!fs !exec !try)
 % -spec xav_st_run_one_raw(any(), string(), string(), list(), any()) -> any().
 xav_st_run_one_raw(Job, Comp, Td, RtTbls, Verbose) ->
@@ -3296,53 +3371,63 @@ xav_st_run_one_raw(Job, Comp, Td, RtTbls, Verbose) ->
                 {values, Ok, Msg, Af, Mf, Mi} = xav_verify_lisp_air_rt(Comp, Path, Td, Tag, M4bP, RtTbls),
                 al_vec([Ok, Msg, Af, Mf, Mi])
         end;
-        false -> case (Kind =:= 'air-o2') of
+        false -> case ((Kind =:= 'air-o2') orelse (Kind =:= 'm4b-o2')) of
             true -> Path_1 = al_at(Job, 2),
             Tag_1 = al_at(Job, 3),
             case (not al_truthy(xav_file_exists_p(Path_1))) of
                 true -> al_vec([nil, ("AIR -O2 self-test target missing: " ++ Path_1), 0, 0, 0]);
                 false ->
-                    {values, Ok_1, Msg_1, Af_1, Mf_1, Mi_1} = xav_verify_lisp_air_o2_rt(Comp, Path_1, Td, Tag_1, RtTbls),
+                    {values, Ok_1, Msg_1, Af_1, Mf_1, Mi_1} = case (Kind =:= 'm4b-o2') of
+                        true -> xav_verify_lisp_air_m4b_o2_rt(Comp, Path_1, Td, Tag_1, RtTbls);
+                        false -> xav_verify_lisp_air_o2_rt(Comp, Path_1, Td, Tag_1, RtTbls)
+                    end,
                     al_vec([Ok_1, Msg_1, Af_1, Mf_1, Mi_1])
             end;
-            false -> case (Kind =:= gcd) of
-                true -> Cases = xav_gcd_unit_cases(),
-                {values, Ok_2, Ncnt, Logs, Err} = xav_run_gcd_units_rt_loop(Cases, Comp, 0, Verbose, nil),
-                al_vec([Ok_2, Ncnt, xav_list_len(Cases), Logs, Err]);
-                false -> case (Kind =:= sh) of
-                    true -> Cases_1 = xav_sh_unit_cases(),
-                    {values, Ok_3, Ncnt_1, Logs_1, Err_1} = xav_run_sh_units_rt_loop(Cases_1, Comp, RtTbls, 0, Verbose, nil),
-                    al_vec([Ok_3, Ncnt_1, xav_list_len(Cases_1), Logs_1, Err_1]);
-                    false -> case (Kind =:= enc) of
-                        true -> {values, Ok_4, Msg_2, SkipMsg} = xav_run_check_encoder_quiet(Comp, Td),
-                        al_vec([Ok_4, Msg_2, SkipMsg]);
-                        false -> case (Kind =:= a64) of
-                            true -> xav_run_a64_selftest(Comp, Td, RtTbls, Verbose);
-                            false -> case (Kind =:= 'neg-air') of
-                                true -> Negs = xav_air_negative_tests(),
-                                Extras = xav_air_extra_neg_results(RtTbls),
-                                Total = al_wrap((xav_list_len(Negs) + xav_list_len(Extras))),
-                                {values, Ok_5, Ncnt_2, Logs_2, Err_2} = xav_run_air_neg_rt_loop(Negs, RtTbls, 0, Verbose, nil),
-                                case (Ok_5 =:= nil orelse Ok_5 =:= []) of
-                                    true -> al_vec([nil, Ncnt_2, Total, Logs_2, Err_2]);
-                                    false ->
-                                        {values, Ok2, Ncnt2, Logs2, Err2} = xav_run_air_extra_negs(Extras, Ncnt_2, Verbose, lists:reverse(Logs_2)),
-                                        case (Ok2 =:= nil orelse Ok2 =:= []) of
-                                            true -> al_vec([nil, Ncnt2, Total, Logs2, Err2]);
+            false -> case (Kind =:= 'native-typing') of
+                true -> xav_st_native_typing(Comp);
+                false -> case (Kind =:= gcd) of
+                    true -> Cases = xav_gcd_unit_cases(),
+                    {values, Ok_2, Ncnt, Logs, Err} = xav_run_gcd_units_rt_loop(Cases, Comp, 0, Verbose, nil),
+                    al_vec([Ok_2, Ncnt, xav_list_len(Cases), Logs, Err]);
+                    false -> case (Kind =:= sh) of
+                        true -> Cases_1 = xav_sh_unit_cases(),
+                        {values, Ok_3, Ncnt_1, Logs_1, Err_1} = xav_run_sh_units_rt_loop(Cases_1, Comp, RtTbls, 0, Verbose, nil),
+                        al_vec([Ok_3, Ncnt_1, xav_list_len(Cases_1), Logs_1, Err_1]);
+                        false -> case (Kind =:= sip) of
+                            true -> Msg_2 = xav_sip_selftest(Comp, Td),
+                            al_vec([(Msg_2 =:= ""), Msg_2]);
+                            false -> case (Kind =:= enc) of
+                                true -> {values, Ok_4, Msg_3, SkipMsg} = xav_run_check_encoder_quiet(Comp, Td),
+                                al_vec([Ok_4, Msg_3, SkipMsg]);
+                                false -> case (Kind =:= a64) of
+                                    true -> xav_run_a64_selftest(Comp, Td, RtTbls, Verbose);
+                                    false -> case (Kind =:= 'neg-air') of
+                                        true -> Negs = xav_air_negative_tests(),
+                                        Extras = xav_air_extra_neg_results(RtTbls),
+                                        Total = al_wrap((xav_list_len(Negs) + xav_list_len(Extras))),
+                                        {values, Ok_5, Ncnt_2, Logs_2, Err_2} = xav_run_air_neg_rt_loop(Negs, RtTbls, 0, Verbose, nil),
+                                        case (Ok_5 =:= nil orelse Ok_5 =:= []) of
+                                            true -> al_vec([nil, Ncnt_2, Total, Logs_2, Err_2]);
                                             false ->
-                                                ShapeError = xav_st_shape_errors(RtTbls),
-                                                Poss = xav_air_mir_positive_tests(),
-                                                case (not (ShapeError =:= nil orelse ShapeError =:= [])) of
-                                                    true -> al_vec([nil, Ncnt2, Total, Logs2, ShapeError]);
-                                                    false -> case (not (xav_st_suite_integrity_err(Negs, Extras, Poss) =:= "")) of
-                                                        true -> al_vec([nil, Ncnt2, Total, Logs2, xav_st_suite_integrity_err(Negs, Extras, Poss)]);
-                                                        false -> {values, Pok, Plogs, Perr} = xav_run_air_pos_rt_loop(Poss, RtTbls, Verbose, nil),
-                                                        al_vec([Pok, Ncnt2, Total, xav_append_fast(Logs2, Plogs), Perr])
-                                                    end
+                                                {values, Ok2, Ncnt2, Logs2, Err2} = xav_run_air_extra_negs(Extras, Ncnt_2, Verbose, lists:reverse(Logs_2)),
+                                                case (Ok2 =:= nil orelse Ok2 =:= []) of
+                                                    true -> al_vec([nil, Ncnt2, Total, Logs2, Err2]);
+                                                    false ->
+                                                        ShapeError = xav_st_shape_errors(RtTbls),
+                                                        Poss = xav_air_mir_positive_tests(),
+                                                        case (not (ShapeError =:= nil orelse ShapeError =:= [])) of
+                                                            true -> al_vec([nil, Ncnt2, Total, Logs2, ShapeError]);
+                                                            false -> case (not (xav_st_suite_integrity_err(Negs, Extras, Poss) =:= "")) of
+                                                                true -> al_vec([nil, Ncnt2, Total, Logs2, xav_st_suite_integrity_err(Negs, Extras, Poss)]);
+                                                                false -> {values, Pok, Plogs, Perr} = xav_run_air_pos_rt_loop(Poss, RtTbls, Verbose, nil),
+                                                                al_vec([Pok, Ncnt2, Total, xav_append_fast(Logs2, Plogs), Perr])
+                                                            end
+                                                        end
                                                 end
-                                        end
-                                end;
-                                false -> al_vec([nil, ("unknown self-test job kind: " ++ al_str(Kind))])
+                                        end;
+                                        false -> al_vec([nil, ("unknown self-test job kind: " ++ al_str(Kind))])
+                                    end
+                                end
                             end
                         end
                     end
@@ -4225,9 +4310,7 @@ xav_run_sh_units_rt_loop(Cases, Comp, RtTbls, Cnt, Verbose, LogsRev) ->
             end
     end.
 
-%% Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tail-clo/
-%% tailfall regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units,
-%% and the encoder cross-check in parallel LPT order.
+%% Run compiler fixtures, rejection tests, encoder and ELF-binding checks with the heaviest jobs first.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xav_run_self_test(string(), string(), any(), integer()) -> any().
 xav_run_self_test(Comp, Td, Verbose, Jobs) ->
@@ -4237,6 +4320,11 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
     TfLp = xav_write_tailfall_reg(Td),
     GqlLp = xav_write_gql_reg(Comp, Td),
     AllJobs = [
+        al_vec(['neg-air', "neg:air"]),
+        al_vec([a64, "a64"]),
+        al_vec([sip, "sip"]),
+        al_vec(['m4b-o2', "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"]),
+        al_vec(['native-typing', "native-typing"]),
         al_vec([air, "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil]),
         al_vec([air, "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true]),
         al_vec([air, "air:reg_gql:air", GqlLp, "reg_gql_air", nil]),
@@ -4315,9 +4403,7 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
         al_vec(['air-o2', "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"]),
         al_vec(['air-o2', "air:vecn_bce:o2", "tests/regress/t14_vecn_bce_dot_ok.aln", "vecn_bce_air_o2"]),
         al_vec([gcd, "gcd"]),
-        al_vec([sh, "sh"]),
-        al_vec([a64, "a64"]),
-        al_vec(['neg-air', "neg:air"])
+        al_vec([sh, "sh"])
     ],
     Rmap = xav_st_run_pool(AllJobs, Comp, Td, RtTbls, Verbose, Jobs),
     {values, OkAp0, Af0, Mf0, Mi0, ErrAp0} = xav_collect_air_o2(xav_air_o2_self_test_targets(), Rmap, 0, 0, 0, Verbose),
@@ -4362,12 +4448,24 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
                                                             true -> {values, nil, ("AArch64 MIR verification failed: " ++ al_str(al_at(Ra64, 4)))};
                                                             false -> case al_null(al_car(Cl)) of
                                                                 true -> {values, nil, ("CT leaf auditor unit failed: " ++ al_cdr(Cl))};
-                                                                false -> xav_st_gcd_summary(
-                                                                    maps:get("gcd", Rmap, nil),
-                                                                    maps:get("sh", Rmap, nil),
-                                                                    ("targets=5x2+6xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " a64_neg=" ++ al_str(al_at(Ra64, 1)) ++ " " ++ al_str(al_at(Ra64, 4)) ++ " ct_leaf_units=" ++ al_cdr(Cl)),
-                                                                    al_at(Renc, 1)
-                                                                )
+                                                                false -> case (not al_truthy(al_at(al_map_get_or(Rmap, "m4b-o2", al_vec([nil, "missing worker result"])), 0))) of
+                                                                    true -> {values, nil, ("Shaken -O2 self-test: " ++ al_at(al_map_get_or(Rmap, "m4b-o2", al_vec([nil, "missing worker result"])), 1))};
+                                                                    false -> case (not al_truthy(al_at(al_map_get_or(Rmap, "native-typing", al_vec([nil, "missing worker result"])), 0))) of
+                                                                        true -> {values, nil, ("Compiler AIR typing self-test: " ++ al_at(al_map_get_or(Rmap, "native-typing", al_vec([nil, "missing worker result"])), 1))};
+                                                                        false -> case (not al_truthy(maps:get("sip", Rmap, nil))) of
+                                                                            true -> {values, nil, "ELF/MIR binding self-test: missing worker result"};
+                                                                            false -> case (not al_truthy(al_at(maps:get("sip", Rmap, nil), 0))) of
+                                                                                true -> {values, nil, ("ELF/MIR binding self-test: " ++ al_at(maps:get("sip", Rmap, nil), 1))};
+                                                                                false -> xav_st_gcd_summary(
+                                                                                    maps:get("gcd", Rmap, nil),
+                                                                                    maps:get("sh", Rmap, nil),
+                                                                                    ("targets=5x2+6xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " a64_neg=" ++ al_str(al_at(Ra64, 1)) ++ " " ++ al_str(al_at(Ra64, 4)) ++ " ct_leaf_units=" ++ al_cdr(Cl)),
+                                                                                    (al_at(Renc, 1) ++ " elf_mir_binding=OK")
+                                                                                )
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -4398,6 +4496,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->
