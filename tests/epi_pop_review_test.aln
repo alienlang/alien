@@ -1,0 +1,93 @@
+;;; Review regressions for scaled and reducible Perron solves and range-safe population arithmetic.
+(import result :as r)
+(import epi_comp :as c)
+(import epi_pop :as p)
+
+;; Absolute comparison also rejects a nonfinite result.
+(def- close? ((x f64) (y f64) (tol f64)) -> bool
+  (let ((d (f64- x y))) (and (f64< d tol) (f64> d (f64- 0.0 tol)))))
+
+;; A strongly unbalanced period-three component needs a scale-appropriate positive shift.
+(def- skew-cycle? ((lim c/EpiLimits)) -> bool
+  (let ((k (f64-vec-from-list (list 0.0 0.001 0.0 0.0 0.0 0.001 1e6 0.0 0.0))))
+    (match (c/epi-ngm-r0 k 3 lim)
+      ((r/Err _) nil)
+      ((r/Ok x)
+       (let* ((v (c/epiperron-vector x)) (n (f64/ 1.0 1.001001)))
+         (and (close? (c/epiperron-radius x) 1.0 1e-14) (close? (f64-vec-ref v 2) n 1e-14)
+              (close? (f64-vec-ref v 1) (f64* n 0.001) 1e-14) (close? (f64-vec-ref v 0) (f64* n 0.000001) 1e-14)))))))
+
+;; With 10,000:1 populations, count-space scaling strongly obscures even a simple fraction-space root.
+(def- unequal-populations? ((lim c/EpiLimits)) -> bool
+  (let* ((n (f64-vec-from-list (list 10000.0 1.0 1.0 1.0))) (g (f64-vec-make 4 1.0)))
+    (match (c/epi-next-generation 1.0 (f64-vec-make 16 0.5) n g lim)
+      ((r/Err _) nil)
+      ((r/Ok k)
+       (match (c/epi-ngm-r0 k 4 lim)
+         ((r/Err _) nil)
+         ((r/Ok x) (and (close? (c/epiperron-radius x) 2.0 1e-14)
+                        (close? (f64-vec-ref (c/epiperron-vector x) 0) (f64/ 10000.0 10003.0) 1e-14))))))))
+
+;; Padding a reciprocal pair must not scale its smaller positive edge to zero.
+(def- padded-cycle? ((lim c/EpiLimits)) -> bool
+  (let ((k (f64-vec-from-list (list 0.0 1e300 0.0 1e-300 0.0 0.0 0.0 0.0 0.0))))
+    (match (c/epi-ngm-r0 k 3 lim)
+      ((r/Err _) nil)
+      ((r/Ok x) (and (close? (c/epiperron-radius x) 1.0 1e-14)
+                     (close? (f64-vec-ref (c/epiperron-vector x) 0) 1.0 1e-14))))))
+
+;; A permuted acyclic transmission graph has an exact zero radius and a sink eigenvector.
+(def- nilpotent? ((lim c/EpiLimits)) -> bool
+  (let ((k (f64-vec-from-list (list 0.0 0.0 1.0 1.0 0.0 0.0 0.0 0.0 0.0))))
+    (match (c/epi-ngm-r0 k 3 lim)
+      ((r/Err _) nil)
+      ((r/Ok x) (and (f64= (c/epiperron-radius x) 0.0)
+                     (f64= (f64-vec-ref (c/epiperron-vector x) 1) 1.0))))))
+
+;; A critical period-two block forces both lanes of a subcritical irreducible block.
+(def- downstream? ((lim c/EpiLimits)) -> bool
+  (let ((k (f64-vec-from-list (list 0.0 0.0 4.0 0.0 1.0 0.5 0.0 0.5 1.0 0.0 0.0 0.0 0.0 0.5 0.0 0.5))))
+    (match (c/epi-ngm-r0 k 4 lim)
+      ((r/Err _) nil)
+      ((r/Ok x)
+       (let ((v (c/epiperron-vector x)))
+         (and (close? (c/epiperron-radius x) 2.0 1e-14) (close? (f64-vec-ref v 0) 0.4 1e-14)
+              (close? (f64-vec-ref v 1) 0.3 1e-14) (close? (f64-vec-ref v 2) 0.2 1e-14)
+              (close? (f64-vec-ref v 3) 0.1 1e-14)))))))
+
+;; A terminal critical SCC must carry the eigenvector when critical blocks are coupled.
+(def- equal-blocks? ((lim c/EpiLimits)) -> bool
+  (let ((k (f64-vec-from-list (list 0.0 0.0 4.0 0.0 1.0 0.0 0.0 4.0 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0))))
+    (match (c/epi-ngm-r0 k 4 lim)
+      ((r/Err _) nil)
+      ((r/Ok x)
+       (let ((v (c/epiperron-vector x)))
+         (and (close? (c/epiperron-radius x) 2.0 1e-14) (f64= (f64-vec-ref v 0) 0.0)
+              (close? (f64-vec-ref v 1) (f64/ 2.0 3.0) 1e-14) (f64= (f64-vec-ref v 2) 0.0)
+              (close? (f64-vec-ref v 3) (f64/ 1.0 3.0) 1e-14)))))))
+
+;; Predator-free logistic growth can reach a huge carrying capacity from tiny nonzero prey.
+(def- prey-axis? ((lim c/EpiLimits)) -> bool
+  (match (p/epi-rosenzweig 1.0 1e200 1.0 1.0 0.8 0.25 1e-200 0.0 (f64-vec-from-list (list 0.0 1.0 1000.0)) lim)
+    ((r/Err _) nil)
+    ((r/Ok x) (and (f64= (f64-vec-ref x 0) 1e-200)
+                   (close? (f64/ (f64-vec-ref x 2) 1e-200) 2.718281828459045 1e-12)
+                   (f64= (f64-vec-ref x 4) 1e200) (f64= (f64-vec-ref x 5) 0.0)))))
+
+;; A subnormal beta*C/gamma can still give a normal next-generation entry after population scaling.
+(def- entry-range? ((lim c/EpiLimits)) -> bool
+  (let* ((contacts (f64-vec-from-list (list 0.0 1.0 0.0 0.0)))
+         (p0 (f64-vec-from-list (list 1e200 1.0))) (g (f64-vec-from-list (list 1.0 1e120))))
+    (match (c/epi-next-generation 1e-200 contacts p0 g lim)
+      ((r/Err _) nil)
+      ((r/Ok k) (close? (f64/ (f64-vec-ref k 1) 1e-120) 1.0 1e-12)))))
+
+;; Preserve each independent verdict so the failing baseline can be reproduced exactly.
+(def main () -> str
+  (let* ((lim (c/epi-default-limits))
+         (tight (r/result-unwrap-or (c/epi-limits 1024 16 128 1048576) lim))
+         (a (and (skew-cycle? lim) (unequal-populations? tight) (padded-cycle? lim)))
+         (b (and (nilpotent? lim) (downstream? lim) (equal-blocks? lim)))
+         (d (prey-axis? lim)) (e (entry-range? lim)))
+    (cat "NGM_BALANCE=" (str a) " SCC=" (str b) " AXIS=" (str d) " ENTRY=" (str e)
+         (if (and a b d e) " ALL_TESTS_PASSED" ""))))
