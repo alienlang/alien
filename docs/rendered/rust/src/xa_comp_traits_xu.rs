@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 112 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1537,6 +1537,110 @@ pub fn xa_trxu_chk_pub_link(nm: Val, pub_: Val, mods: Val) -> Val {
         true
     } else {
         panic!("{}", concat("Module error: ", concat(nm, " is linked as a public function by a template of a separately compiled unit, but its module does not export it")));
+    }
+}
+
+/// Pass B call-result types of sibling functions (Wave-T20): each plain `xif-sig` stub, its aliases expanded and its
+/// dyn types rewritten to this unit's nominals, is recorded as `xf:<name>`, a fallback `xa-tr-call-ty` reads only
+/// when no local definition answers, so `(read-key (mk-mem) "k")` dispatches on a sibling's `(dyn Source)` result.
+pub fn xa_trxu_seed_sigs(items: Val, ifm: Val, ctx: Val) -> Val {
+    if items.is_none() {
+        ctx
+    } else {
+        let it = head(items);
+        xa_trxu_seed_sigs(tail(items), ifm, if (al_truthy(&(xa_xif_item_kind_p(it, "xif-sig"))) &&
+                stringp(nth(1, it)) &&
+                pairp(tail(tail(tail(it))))) {
+            xa_trxu_seed_sig(nth(1, it), nth(3, it), ifm, ctx)
+        } else {
+            ctx
+        })
+    }
+}
+
+/// Records one sibling stub `(def hdr params -> ret ...)` under its interface name and its header name.
+pub fn xa_trxu_seed_sig(nm: Val, stub0: Val, ifm: Val, ctx: Val) -> Val {
+    let stub1 = if ifm.is_none() {
+        stub0
+    } else {
+        {
+            let ex = xa_expand_type_aliases_if(vec![stub0], ifm);
+            if pairp(ex) {
+                head(ex)
+            } else {
+                stub0
+            }
+        }
+    };
+    let specs = xa_trdyn_collect(vec![stub1], None, sym("all"));
+    let ctx0 = if specs.is_none() {
+        ctx
+    } else {
+        xa_trdyn_note_noms(xa_trdyn_collect(vec![stub1], None, ctx), ctx)
+    };
+    let stub = (if specs.is_none() { stub1 } else { xa_trdyn_rw(stub1, ctx0) });
+    let hdr = (if (pairp(stub) && pairp(tail(stub))) { nth(1, stub) } else { None });
+    let sig = if (pairp(hdr) && xa_trxu_plain_hdr_p(tail(hdr)).is_none()) {
+        None
+    } else {
+        xa_trxu_stub_sig(stub, hdr)
+    };
+    if sig.is_none() {
+        ctx0
+    } else {
+        let c1 = xa_avl_put(concat("xf:", string_downcase(nm)), sig, ctx0);
+        let hn = xa_def_hdr_name(hdr);
+        if (symbolp(hn) && (!hn.is_none())) {
+            xa_avl_put(concat("xf:", string_downcase(hn.to_string())), sig, c1)
+        } else {
+            c1
+        }
+    }
+}
+
+/// `(params ret-or-nil tpset ret)` of a stub with a declared return, the `f:` record shape; nil otherwise.
+pub fn xa_trxu_stub_sig(stub: Val, hdr: Val) -> Val {
+    let sig = (if pairp(tail(tail(stub))) { xa_split_defun_sig(tail(tail(tail(stub)))) } else { None });
+    let tpset = (if pairp(hdr) { xa_str_list_to_avl(xa_trxu_hdr_names(tail(hdr), None), None) } else { None });
+    let ret = (if (al_truthy(&(sig)) && al_truthy(&(nth(0, sig)))) { nth(1, sig) } else { None });
+    if ret.is_none() {
+        None
+    } else {
+        vec![nth(2, stub), (if al_truthy(&(xa_tr_ty_open_p(ret, tpset))) { None } else { ret }), tpset, ret]
+    }
+}
+
+/// True when a generic stub header lists only type and effect parameter names (no constraint, no keyword).
+pub fn xa_trxu_plain_hdr_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (symbolp(head(xs)) && (!head(xs).is_none()) && (!(al_at(head(xs).to_string(), 0) == 58))) {
+        xa_trxu_plain_hdr_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Lowercase names of a plain header's type and effect parameters: a result mentioning either stays open, so it is
+/// instantiated from the call's argument types or left unknown, never recorded with a free `!e`.
+pub fn xa_trxu_hdr_names(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xa_trxu_hdr_names(tail(xs), cons(string_downcase(head(xs).to_string()), acc))
+    }
+}
+
+/// `xa-tr-call-ty` fallback for a name no local definition, constructor or accessor answers: a sibling function's
+/// recorded result (instantiated at the call's argument types when generic), else the builtin's type.
+pub fn xa_trxu_xf_ty(hn0: Val, hn: Val, tys: Val, ctx: Val) -> Val {
+    let xf = xa_avl_get(concat("xf:", hn0), ctx);
+    if xf.is_none() {
+        xa_tr_builtin_ty(hn, tys)
+    } else if (nth(2, tail(xf))).is_none() {
+        nth(1, tail(xf))
+    } else {
+        xa_tr_inst_ret(nth(3, tail(xf)), nth(0, tail(xf)), tys, nth(2, tail(xf)))
     }
 }
 

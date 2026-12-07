@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 106 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 112 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1300,4 +1300,84 @@ def xa_trxu_chk_pub_link(nm, pub, mods):
         return True
     else:
         raise RuntimeError(("Module error: " + (nm + " is linked as a public function by a template of a separately compiled unit, but its module does not export it")))
+
+# Pass B call-result types of sibling functions (Wave-T20): each plain `xif-sig` stub, its aliases expanded and its
+# dyn types rewritten to this unit's nominals, is recorded as `xf:<name>`, a fallback `xa-tr-call-ty` reads only
+# when no local definition answers, so `(read-key (mk-mem) "k")` dispatches on a sibling's `(dyn Source)` result.
+def xa_trxu_seed_sigs(items, ifm, ctx):
+    if (items is None):
+        return ctx
+    else:
+        it = head(items)
+        return xa_trxu_seed_sigs(tail(items), ifm, (
+            xa_trxu_seed_sig(nth(1, it), nth(3, it), ifm, ctx)
+            if (al_truthy(xa_xif_item_kind_p(it, "xif-sig")) and
+                stringp(nth(1, it)) and
+                pairp(tail(tail(tail(it)))))
+            else ctx
+        ))
+
+# Records one sibling stub `(def hdr params -> ret ...)` under its interface name and its header name.
+def xa_trxu_seed_sig(nm, stub0, ifm, ctx):
+    stub1 = (
+        stub0
+        if (ifm is None)
+        else (lambda ex: (head(ex) if pairp(ex) else stub0))(xa_expand_type_aliases_if([stub0], ifm))
+    )
+    specs = xa_trdyn_collect([stub1], None, sym("all"))
+    ctx0 = (ctx if (specs is None) else xa_trdyn_note_noms(xa_trdyn_collect([stub1], None, ctx), ctx))
+    stub = (stub1 if (specs is None) else xa_trdyn_rw(stub1, ctx0))
+    hdr = (nth(1, stub) if (pairp(stub) and pairp(tail(stub))) else None)
+    sig = (
+        None
+        if (pairp(hdr) and (xa_trxu_plain_hdr_p(tail(hdr)) is None))
+        else xa_trxu_stub_sig(stub, hdr)
+    )
+    if (sig is None):
+        return ctx0
+    else:
+        c1 = xa_avl_put(("xf:" + string_downcase(nm)), sig, ctx0)
+        hn = xa_def_hdr_name(hdr)
+        if (symbolp(hn) and (not (hn is None))):
+            return xa_avl_put(("xf:" + string_downcase(str(hn))), sig, c1)
+        else:
+            return c1
+
+# `(params ret-or-nil tpset ret)` of a stub with a declared return, the `f:` record shape; nil otherwise.
+def xa_trxu_stub_sig(stub, hdr):
+    sig = (xa_split_defun_sig(tail(tail(tail(stub)))) if pairp(tail(tail(stub))) else None)
+    tpset = (xa_str_list_to_avl(xa_trxu_hdr_names(tail(hdr), None), None) if pairp(hdr) else None)
+    ret = (nth(1, sig) if (al_truthy(sig) and al_truthy(nth(0, sig))) else None)
+    if (ret is None):
+        return None
+    else:
+        return [nth(2, stub), (None if al_truthy(xa_tr_ty_open_p(ret, tpset)) else ret), tpset, ret]
+
+# True when a generic stub header lists only type and effect parameter names (no constraint, no keyword).
+def xa_trxu_plain_hdr_p(xs):
+    if (xs is None):
+        return True
+    elif (symbolp(head(xs)) and (not (head(xs) is None)) and (not al_equal(al_at(str(head(xs)), 0), 58))):
+        return xa_trxu_plain_hdr_p(tail(xs))
+    else:
+        return None
+
+# Lowercase names of a plain header's type and effect parameters: a result mentioning either stays open, so it is
+# instantiated from the call's argument types or left unknown, never recorded with a free `!e`.
+def xa_trxu_hdr_names(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_trxu_hdr_names(tail(xs), cons(string_downcase(str(head(xs))), acc))
+
+# `xa-tr-call-ty` fallback for a name no local definition, constructor or accessor answers: a sibling function's
+# recorded result (instantiated at the call's argument types when generic), else the builtin's type.
+def xa_trxu_xf_ty(hn0, hn, tys, ctx):
+    xf = xa_avl_get(("xf:" + hn0), ctx)
+    if (xf is None):
+        return xa_tr_builtin_ty(hn, tys)
+    elif (nth(2, tail(xf)) is None):
+        return nth(1, tail(xf))
+    else:
+        return xa_tr_inst_ret(nth(3, tail(xf)), nth(0, tail(xf)), tys, nth(2, tail(xf)))
 
