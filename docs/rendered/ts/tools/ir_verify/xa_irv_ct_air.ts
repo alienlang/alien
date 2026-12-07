@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 214 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -827,19 +827,23 @@ export function xctBaseIds(base: unknown): XaiStrList {
   }
 }
 
-/** Read through base: returns (values s fx). Unattributed regions read as secret. */
+/**
+ * Read through base: returns (values s fx). Unattributed regions read as secret. A region-wide read of an inline
+ * bump object ("hp@...") also reads the shared "hp" region, which absorbs stores made through the heap pointer.
+ */
 export function xctRgReadLoop(c: XaiCfgMap, ids: XaiStrList, objrel: unknown, s: unknown, fx: unknown): unknown {
   if ((ids === null)) {
     return [s, fx];
   } else {
     const r = xctRgGet(c, head(ids));
     const k = xctCls(al_at(r, 3n), objrel);
+    const ids_2 = (al_truthy(xavStrStartsWithP(head(ids), "hp@")) ? cons(head(ids), cons("hp", tail(ids))) : ids);
     if ((k === 0n)) {
-      return xctRgReadLoop(c, tail(ids), objrel, (al_truthy(s) ? s : al_at(r, 0n)), fx);
+      return xctRgReadLoop(c, tail(ids_2), objrel, (al_truthy(s) ? s : al_at(r, 0n)), fx);
     } else if ((k === 1n)) {
-      return xctRgReadLoop(c, tail(ids), objrel, (al_truthy(s) ? s : al_at(r, 1n)), (al_truthy(fx) ? al_at(r, 2n) : null));
+      return xctRgReadLoop(c, tail(ids_2), objrel, (al_truthy(s) ? s : al_at(r, 1n)), (al_truthy(fx) ? al_at(r, 2n) : null));
     } else {
-      return xctRgReadLoop(c, tail(ids), objrel, (al_truthy(s) ? s : al_or(al_at(r, 0n), () => al_at(r, 1n))), (al_truthy(fx) ? al_at(r, 2n) : null));
+      return xctRgReadLoop(c, tail(ids_2), objrel, (al_truthy(s) ? s : al_or(al_at(r, 0n), () => al_at(r, 1n))), (al_truthy(fx) ? al_at(r, 2n) : null));
     }
   }
 }
@@ -885,7 +889,8 @@ export function xctRgWriteLoop(c: XaiCfgMap, ids: XaiStrList, objrel: unknown, s
 
 /**
  * Region-wide weak join of a store into every region of ids (field slots untouched). A store into an inline-bump
- * object ("hp@...") also joins into the shared "hp" region, so reads through the heap pointer itself stay sound.
+ * object ("hp@...") also joins into the shared "hp" region, so reads through the heap pointer itself stay sound;
+ * a store through the heap pointer itself ("hp") may reach any bump object, so it kills and joins into every one.
  */
 export function xctRgJoinLoop(c: XaiCfgMap, ids: XaiStrList, objrel: unknown, s: unknown, fx: unknown): XaiCfgMap {
   if ((ids === null)) {
@@ -894,10 +899,25 @@ export function xctRgJoinLoop(c: XaiCfgMap, ids: XaiStrList, objrel: unknown, s:
     const id = head(ids);
     const r = xctRgGet(c, id);
     const k = xctCls(al_at(r, 3n), objrel);
-    const c1 = (al_truthy(xavStrStartsWithP(id, "hp@")) ? xctRgPut(c, "hp", s, s, fx, "obj") : c);
+    const c1 = (al_truthy(xavStrStartsWithP(id, "hp@")) ? xctRgPut(c, "hp", s, s, fx, "obj") : (al_equal(id, "hp") ? xctHpJoinAll(c, s, fx) : c));
     const c2 = (al_equal(id, "unk") ? xctRgWriteAll(c1, mapKeys((c1.get("store") ?? null)), s, fx) : ((k === 0n) ? xctRgPut(c1, id, s, null, true, al_at(r, 3n)) : ((k === 1n) ? xctRgPut(c1, id, null, s, fx, al_at(r, 3n)) : xctRgPut(c1, id, s, s, fx, al_at(r, 3n)))));
     return xctRgJoinLoop(c2, tail(ids), objrel, s, fx);
   }
+}
+
+/** Join a store through the heap pointer into every inline bump object region, dropping their field slots. */
+export function xctHpJoinAll(c: XaiCfgMap, s: unknown, fx: unknown): XaiCfgMap {
+  return xavListFold(
+    ((acc: XaiCfgMap, id: string): XaiCfgMap => {
+      if (al_truthy(xavStrStartsWithP(id, "hp@"))) {
+        return xctRgPut(xctFldKill(acc, id), id, s, s, fx, "obj");
+      } else {
+        return acc;
+      }
+    }),
+    c,
+    mapKeys((c.get("store") ?? null))
+  );
 }
 
 /** A store through an unattributed pointer may alias every region: join into all of them and drop all field slots. */
@@ -1944,6 +1964,8 @@ export function xctParseBlocksLoop(bs: readonly unknown[], acc: readonly unknown
   if ((bs === null)) {
     if ((acc === null)) {
       return (name + ": function has no blocks");
+    } else if (al_truthy(xctSsaErr(reverse(acc)))) {
+      return (name + ": " + xctSsaErr(reverse(acc)));
     } else {
       return [name, params, reverse(acc), bm];
     }
@@ -1953,6 +1975,43 @@ export function xctParseBlocksLoop(bs: readonly unknown[], acc: readonly unknown
       return (name + ": " + b);
     } else {
       return xctParseBlocksLoop(tail(bs), cons(b, acc), mapPut(bm, al_at(b, 0n), b), name, params);
+    }
+  }
+}
+
+/**
+ * SSA precondition of the persistent identity map: every block parameter and instruction destination is defined
+ * once, and no name contains "@" or ":" (reserved for synthesized "root@+k" identities and map key prefixes).
+ * Returns the first error string, or nil.
+ */
+export function xctSsaErr(blocks: readonly unknown[]): unknown {
+  return xctSsaNamesErr(xavListFold(
+    ((acc: readonly unknown[], b: any): readonly unknown[] => {
+      return xavListFold(
+        ((l: readonly unknown[], ins: any): readonly unknown[] => {
+          return append(xctCars(nth(0n, ins), null), l);
+        }),
+        append(al_at(b, 1n), acc),
+        al_at(b, 2n)
+      );
+    }),
+    null,
+    blocks
+  ), new Map());
+}
+
+/** First duplicate or reserved-character name of names (seen holds the names already defined), or nil. */
+export function xctSsaNamesErr(names: readonly unknown[], seen: XctAmap): unknown {
+  if ((names === null)) {
+    return null;
+  } else {
+    const nm = al_str(head(names));
+    if (seen.has(nm)) {
+      return ("duplicate SSA definition of '" + nm + "' (CT check needs SSA)");
+    } else if (((stringFind(nm, "@", 0n) >= 0n) || (stringFind(nm, ":", 0n) >= 0n))) {
+      return ("value name '" + nm + "' contains a reserved character (@ or :)");
+    } else {
+      return xctSsaNamesErr(tail(names), mapPut(seen, nm, true));
     }
   }
 }
@@ -2043,13 +2102,24 @@ export function xctTag0Refine(c: XaiCfgMap, n: string, v: unknown): unknown {
   }
 }
 
-/** Identity of an operand within the current block: aliases recorded by xct-loc-alias, else its own name. */
+/**
+ * Identity of an operand: its block-local alias (an "al:" cdefs entry valid only under this block's abstract state),
+ * else its SSA-wide alias recorded by xct-loc-alias, else its own name.
+ */
 export function xctVn(c: XaiCfgMap, x: unknown): unknown {
   if ((symbolp(x) && (!(x === null)) && (!(al_eq(x, true))))) {
-    return al_map_get_or((c.get("loc") ?? null), al_str(x), al_str(x));
+    return al_map_get_or((c.get("cdefs") ?? null), ("al:" + al_str(x)), al_map_get_or((c.get("loc") ?? null), al_str(x), al_str(x)));
   } else {
     return null;
   }
+}
+
+/** True when operand x's identity is block-local (derived from the current abstract state, not from SSA structure). */
+export function xctVnLocalP(c: XaiCfgMap, x: unknown): boolean {
+  return (
+    symbolp(x) &&
+    (al_bool((!(x === null))) && al_bool((c.get("cdefs") ?? null).has(("al:" + al_str(x)))))
+  );
 }
 
 /** Join av into SSA value name, flagging a change. */
@@ -2072,10 +2142,15 @@ export function xctDefDsts(c: XaiCfgMap, dsts: readonly unknown[], av: unknown):
   }
 }
 
-/** Record a block-local identity fact: name is the same dynamic value as vn. */
-export function xctLocAlias(c: XaiCfgMap, name: string, vn: unknown): XaiCfgMap {
+/**
+ * Record an identity fact name == vn: SSA-wide in "loc" (it persists across blocks and fixpoint passes, so it may
+ * only follow from SSA structure), or block-local in "cdefs" when local-p (it depends on the current abstract state).
+ */
+export function xctLocAlias(c: XaiCfgMap, name: string, vn: unknown, localP: boolean): XaiCfgMap {
   if ((vn === null)) {
     return c;
+  } else if (al_truthy(localP)) {
+    return mapPut(c, "cdefs", mapPut((c.get("cdefs") ?? null), ("al:" + name), vn));
   } else {
     return mapPut(c, "loc", mapPut((c.get("loc") ?? null), name, vn));
   }
@@ -2293,7 +2368,10 @@ export function xctStoreTaint(c: XaiCfgMap, v: unknown): boolean {
   return ((!(xctS(v) === null)) ? true : ((!(xctRs(v) === null)) ? xctReachSecretP(c, v) : null));
 }
 
-/** Shift transfer: constant counts keep known bits and the shl/sar fixnum identity; secret variable counts are sinks. */
+/**
+ * Shift transfer: constant counts keep known bits and the shl/sar fixnum identity (block-local: it holds only while
+ * the operand is currently a fixnum, which a later pass may widen); secret variable counts are sinks.
+ */
 export function xctEvalShift(c: XaiCfgMap, op: string, dst: string, args: readonly unknown[]): unknown {
   const a = xctOpnd(c, nth(0n, args));
   const k = xctImm(nth(1n, args));
@@ -2309,7 +2387,7 @@ export function xctEvalShift(c: XaiCfgMap, op: string, dst: string, args: readon
   } else if (al_equal(op, "l.shl")) {
     const c1 = (
       al_truthy(xctFx(a))
-        ? mapPut(c, "loc", mapPut((c.get("loc") ?? null), ("sh3:" + dst), xctVn(c, nth(0n, args))))
+        ? mapPut(c, "cdefs", mapPut((c.get("cdefs") ?? null), ("sh3:" + dst), xctVn(c, nth(0n, args))))
         : c
     );
     return xctDef(((k === 3n) ? c1 : c), dst, xctShlK(a, k));
@@ -2317,10 +2395,10 @@ export function xctEvalShift(c: XaiCfgMap, op: string, dst: string, args: readon
     const src = xctVn(c, nth(0n, args));
     const orig = (
       (al_equal(op, "l.sar") && (k === 3n) && (!(src === null)))
-        ? ((c.get("loc") ?? null).get(("sh3:" + src)) ?? null)
+        ? ((c.get("cdefs") ?? null).get(("sh3:" + src)) ?? null)
         : null
     );
-    const c1 = ((orig === null) ? c : xctLocAlias(c, dst, orig));
+    const c1 = ((orig === null) ? c : xctLocAlias(c, dst, orig, true));
     return xctDef(c1, dst, xctShrK(a, k, al_equal(op, "l.sar")));
   }
 }
@@ -2369,11 +2447,11 @@ export function xctOffAlias(c: XaiCfgMap, dst: string, x: unknown, y: unknown, s
   if (((k === null) || (vn === null) || (k2 > 4294967296n) || (k2 < -4294967296n))) {
     return c;
   } else if ((k2 === 0n)) {
-    return xctLocAlias(c, dst, ((o === null) ? vn : head(o)));
+    return xctLocAlias(c, dst, ((o === null) ? vn : head(o)), xctVnLocalP(c, x));
   } else {
     const root = ((o === null) ? vn : head(o));
     const nv = (root + "@+" + al_str(k2));
-    const c1 = xctLocAlias(c, dst, nv);
+    const c1 = xctLocAlias(c, dst, nv, xctVnLocalP(c, x));
     return mapPut(c1, "loc", mapPut((c1.get("loc") ?? null), ("o:" + nv), cons(root, k2)));
   }
 }
@@ -2478,7 +2556,7 @@ export function xctEvalUnop(c: XaiCfgMap, op: string, dst: string, args: readonl
     al_equal(op, "h.refine") ||
     al_equal(op, "l.addr") ||
     al_equal(op, "l.bitcast"))) {
-    return xctDef(xctLocAlias(c, dst, xctVn(c, head(args))), dst, a);
+    return xctDef(xctLocAlias(c, dst, xctVn(c, head(args)), xctVnLocalP(c, head(args))), dst, a);
   } else if (al_equal(op, "l.tag")) {
     const tg = (((xctImm(nth(1n, args)) === null) ? 0n : xctImm(nth(1n, args))) & 7n);
     return xctDef(c, dst, xctWithPo(xctMk(xctS(a), ((xctKz(a) & 65528n) | (tg ^ 7n)), ((xctKo(a) & 65528n) | tg), xctHz(a), null, xctRs(a), null), xctPoAdd(xctPo(a), tg)));

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1061,19 +1061,21 @@ func xctBaseIds(base any) XaiStrList {
 	}
 }
 
-// Read through base: returns (values s fx). Unattributed regions read as secret.
+// Read through base: returns (values s fx). Unattributed regions read as secret. A region-wide read of an inline
+// bump object ("hp@...") also reads the shared "hp" region, which absorbs stores made through the heap pointer.
 func xctRgReadLoop(c XaiCfgMap, ids XaiStrList, objrel any, s any, fx any) (any, any) {
 	if (ids == nil) {
 		return s, fx
 	} else {
 		r := xctRgGet(c, alHead(ids))
 		k := xctCls(alAt(r, 3), objrel)
+		ids_2 := func() any { if alTruthy(xavStrStartsWithP(alHead(ids), "hp@")) { return alCons(alHead(ids), alCons("hp", alTail(ids))) }; return ids }()
 		if (k == 0) {
-			return xctRgReadLoop(c, alTail(ids), objrel, alOr(s, func() any { return alAt(r, 0) }), fx)
+			return xctRgReadLoop(c, alTail(ids_2), objrel, alOr(s, func() any { return alAt(r, 0) }), fx)
 		} else if (k == 1) {
 			return xctRgReadLoop(
 				c,
-				alTail(ids),
+				alTail(ids_2),
 				objrel,
 				alOr(s, func() any { return alAt(r, 1) }),
 				alAnd(fx, func() any { return alAt(r, 2) }),
@@ -1081,7 +1083,7 @@ func xctRgReadLoop(c XaiCfgMap, ids XaiStrList, objrel any, s any, fx any) (any,
 		} else {
 			return xctRgReadLoop(
 				c,
-				alTail(ids),
+				alTail(ids_2),
 				objrel,
 				alOr(s, func() any { return alOr(alAt(r, 0), func() any { return alAt(r, 1) }) }),
 				alAnd(fx, func() any { return alAt(r, 2) }),
@@ -1130,7 +1132,8 @@ func xctRgWriteLoop(c XaiCfgMap, ids XaiStrList, objrel any, s any, fx any) XaiC
 }
 
 // Region-wide weak join of a store into every region of ids (field slots untouched). A store into an inline-bump
-// object ("hp@...") also joins into the shared "hp" region, so reads through the heap pointer itself stay sound.
+// object ("hp@...") also joins into the shared "hp" region, so reads through the heap pointer itself stay sound;
+// a store through the heap pointer itself ("hp") may reach any bump object, so it kills and joins into every one.
 func xctRgJoinLoop(c XaiCfgMap, ids XaiStrList, objrel any, s any, fx any) XaiCfgMap {
 	if (ids == nil) {
 		return c
@@ -1138,7 +1141,15 @@ func xctRgJoinLoop(c XaiCfgMap, ids XaiStrList, objrel any, s any, fx any) XaiCf
 		id := alHead(ids)
 		r := xctRgGet(c, id)
 		k := xctCls(alAt(r, 3), objrel)
-		c1 := func() any { if alTruthy(xavStrStartsWithP(id, "hp@")) { return xctRgPut(c, "hp", s, s, fx, "obj") }; return c }()
+		c1 := func() any {
+			if alTruthy(xavStrStartsWithP(id, "hp@")) {
+				return xctRgPut(c, "hp", s, s, fx, "obj")
+			} else if alEqual(id, "hp") {
+				return xctHpJoinAll(c, s, fx)
+			} else {
+				return c
+			}
+		}()
 		c2 := func() any {
 			if alEqual(id, "unk") {
 				return xctRgWriteAll(c1, mapKeys(alGet(c1, "store")), s, fx)
@@ -1152,6 +1163,21 @@ func xctRgJoinLoop(c XaiCfgMap, ids XaiStrList, objrel any, s any, fx any) XaiCf
 		}()
 		return xctRgJoinLoop(c2, alTail(ids), objrel, s, fx)
 	}
+}
+
+// Join a store through the heap pointer into every inline bump object region, dropping their field slots.
+func xctHpJoinAll(c XaiCfgMap, s any, fx any) XaiCfgMap {
+	return xavListFold(
+		func(acc XaiCfgMap, id string) XaiCfgMap {
+			if alTruthy(xavStrStartsWithP(id, "hp@")) {
+				return xctRgPut(xctFldKill(acc, id), id, s, s, fx, "obj")
+			} else {
+				return acc
+			}
+		},
+		c,
+		mapKeys(alGet(c, "store")),
+	)
 }
 
 // A store through an unattributed pointer may alias every region: join into all of them and drop all field slots.
@@ -2256,6 +2282,8 @@ func xctParseBlocksLoop(bs []any, acc []any, bm XaiCfgMap, name string, params a
 	if (bs == nil) {
 		if (acc == nil) {
 			return alCat(name, ": function has no blocks")
+		} else if alTruthy(xctSsaErr(reverse(acc))) {
+			return alCat(name, ": ", xctSsaErr(reverse(acc)))
 		} else {
 			return []any{name, params, reverse(acc), bm}
 		}
@@ -2265,6 +2293,44 @@ func xctParseBlocksLoop(bs []any, acc []any, bm XaiCfgMap, name string, params a
 			return alCat(name, ": ", b)
 		} else {
 			return xctParseBlocksLoop(alTail(bs), alCons(b, acc), alPut(bm, alAt(b, 0), b), name, params)
+		}
+	}
+}
+
+// SSA precondition of the persistent identity map: every block parameter and instruction destination is defined
+// once, and no name contains "@" or ":" (reserved for synthesized "root@+k" identities and map key prefixes).
+// Returns the first error string, or nil.
+func xctSsaErr(blocks []any) any {
+	return xctSsaNamesErr(
+		xavListFold(
+			func(acc []any, b any) []any {
+				return xavListFold(
+					func(l []any, ins any) []any {
+						return append(xctCars(nth(0, ins), nil), l)
+					},
+					append(alAt(b, 1), acc),
+					alAt(b, 2),
+				)
+			},
+			nil,
+			blocks,
+		),
+		map[any]any{},
+	)
+}
+
+// First duplicate or reserved-character name of names (seen holds the names already defined), or nil.
+func xctSsaNamesErr(names []any, seen XctAmap) any {
+	if (names == nil) {
+		return nil
+	} else {
+		nm := alStr(alHead(names))
+		if alHas(seen, nm) {
+			return alCat("duplicate SSA definition of '", nm, "' (CT check needs SSA)")
+		} else if ((stringFind(nm, "@", 0) >= 0) || (stringFind(nm, ":", 0) >= 0)) {
+			return alCat("value name '", nm, "' contains a reserved character (@ or :)")
+		} else {
+			return xctSsaNamesErr(alTail(names), alPut(seen, nm, true))
 		}
 	}
 }
@@ -2355,13 +2421,19 @@ func xctTag0Refine(c XaiCfgMap, n string, v any) any {
 	}
 }
 
-// Identity of an operand within the current block: aliases recorded by xct-loc-alias, else its own name.
+// Identity of an operand: its block-local alias (an "al:" cdefs entry valid only under this block's abstract state),
+// else its SSA-wide alias recorded by xct-loc-alias, else its own name.
 func xctVn(c XaiCfgMap, x any) any {
 	if (symbolp(x) && (!(x == nil)) && (!(alEq(x, true)))) {
-		return alMapGetOr(alGet(c, "loc"), alStr(x), alStr(x))
+		return alMapGetOr(alGet(c, "cdefs"), alCat("al:", alStr(x)), alMapGetOr(alGet(c, "loc"), alStr(x), alStr(x)))
 	} else {
 		return nil
 	}
+}
+
+// True when operand x's identity is block-local (derived from the current abstract state, not from SSA structure).
+func xctVnLocalP(c XaiCfgMap, x any) bool {
+	return (symbolp(x) && (!(x == nil)) && alHas(alGet(c, "cdefs"), alCat("al:", alStr(x))))
 }
 
 // Join av into SSA value name, flagging a change.
@@ -2384,10 +2456,13 @@ func xctDefDsts(c XaiCfgMap, dsts []any, av any) XaiCfgMap {
 	}
 }
 
-// Record a block-local identity fact: name is the same dynamic value as vn.
-func xctLocAlias(c XaiCfgMap, name string, vn any) XaiCfgMap {
+// Record an identity fact name == vn: SSA-wide in "loc" (it persists across blocks and fixpoint passes, so it may
+// only follow from SSA structure), or block-local in "cdefs" when local-p (it depends on the current abstract state).
+func xctLocAlias(c XaiCfgMap, name string, vn any, localP bool) XaiCfgMap {
 	if (vn == nil) {
 		return c
+	} else if alTruthy(localP) {
+		return alNarrow[XaiCfgMap](alPut(c, "cdefs", alPut(alGet(c, "cdefs"), alCat("al:", name), vn)))
 	} else {
 		return alNarrow[XaiCfgMap](alPut(c, "loc", alPut(alGet(c, "loc"), name, vn)))
 	}
@@ -2624,7 +2699,8 @@ func xctStoreTaint(c XaiCfgMap, v any) bool {
 	return ((!(xctS(v) == nil)) || ((!(xctRs(v) == nil)) && alTruthy(xctReachSecretP(c, v))))
 }
 
-// Shift transfer: constant counts keep known bits and the shl/sar fixnum identity; secret variable counts are sinks.
+// Shift transfer: constant counts keep known bits and the shl/sar fixnum identity (block-local: it holds only while
+// the operand is currently a fixnum, which a later pass may widen); secret variable counts are sinks.
 func xctEvalShift(c XaiCfgMap, op string, dst string, args []any) any {
 	a := xctOpnd(c, nth(0, args))
 	k := xctImm(nth(1, args))
@@ -2638,12 +2714,12 @@ func xctEvalShift(c XaiCfgMap, op string, dst string, args []any) any {
 			xctData([]any{a, cnt}),
 		)
 	} else if alEqual(op, "l.shl") {
-		c1 := func() any { if alTruthy(xctFx(a)) { return alPut(c, "loc", alPut(alGet(c, "loc"), alCat("sh3:", dst), xctVn(c, nth(0, args)))) }; return c }()
+		c1 := func() any { if alTruthy(xctFx(a)) { return alPut(c, "cdefs", alPut(alGet(c, "cdefs"), alCat("sh3:", dst), xctVn(c, nth(0, args)))) }; return c }()
 		return xctDef(func() any { if (k == 3) { return c1 }; return c }(), dst, xctShlK(a, k))
 	} else {
 		src := xctVn(c, nth(0, args))
-		orig := func() any { if (alEqual(op, "l.sar") && (k == 3) && (!(src == nil))) { return alGet(alGet(c, "loc"), alCat("sh3:", src)) }; return nil }()
-		c1 := func() any { if (orig == nil) { return c }; return xctLocAlias(c, dst, orig) }()
+		orig := func() any { if (alEqual(op, "l.sar") && (k == 3) && (!(src == nil))) { return alGet(alGet(c, "cdefs"), alCat("sh3:", src)) }; return nil }()
+		c1 := func() any { if (orig == nil) { return c }; return xctLocAlias(c, dst, orig, true) }()
 		return xctDef(c1, dst, xctShrK(a, k, alEqual(op, "l.sar")))
 	}
 }
@@ -2676,11 +2752,16 @@ func xctOffAlias(c XaiCfgMap, dst string, x any, y any, subP bool) XaiCfgMap {
 	if ((k == nil) || (vn == nil) || (k2 > 4294967296) || (k2 < -4294967296)) {
 		return c
 	} else if (k2 == 0) {
-		return xctLocAlias(c, dst, func() any { if (o == nil) { return vn }; return alHead(o) }())
+		return xctLocAlias(
+			c,
+			dst,
+			func() any { if (o == nil) { return vn }; return alHead(o) }(),
+			xctVnLocalP(c, x),
+		)
 	} else {
 		root := func() any { if (o == nil) { return vn }; return alHead(o) }()
 		nv := alCat(root, "@+", alStr(k2))
-		c1 := xctLocAlias(c, dst, nv)
+		c1 := xctLocAlias(c, dst, nv, xctVnLocalP(c, x))
 		return alNarrow[XaiCfgMap](alPut(c1, "loc", alPut(alGet(c1, "loc"), alCat("o:", nv), alCons(root, k2))))
 	}
 }
@@ -2798,7 +2879,7 @@ func xctEvalUnop(c XaiCfgMap, op string, dst string, args []any) any {
 		alEqual(op, "h.refine") ||
 		alEqual(op, "l.addr") ||
 		alEqual(op, "l.bitcast")) {
-		return xctDef(xctLocAlias(c, dst, xctVn(c, alHead(args))), dst, a)
+		return xctDef(xctLocAlias(c, dst, xctVn(c, alHead(args)), xctVnLocalP(c, alHead(args))), dst, a)
 	} else if alEqual(op, "l.tag") {
 		tg := (func() any { if (xctImm(nth(1, args)) == nil) { return 0 }; return xctImm(nth(1, args)) }() & 7)
 		return xctDef(
