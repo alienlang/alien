@@ -1,6 +1,6 @@
 # Alien Opt-In Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in package tier** (181 documented package entries: 174 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, electromagnetic and acoustic FDTD wave simulation, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, nonlinear programming, exact network flows and general matching, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in package tier** (184 documented package entries: 177 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, electromagnetic and acoustic FDTD wave simulation, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, nonlinear programming, exact network flows and general matching, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
 
 ## Core Invariants
 
@@ -663,7 +663,7 @@ removal, separate binary implication lists, an integer EVSIDS heap with phase sa
 recursive minimization, Luby restarts, and LBD-based reduction with in-place arena compaction. The search is the
 one specified in [`bench/sat/README.md`](../../bench/sat/README.md#the-search-specification): it makes exactly the
 decisions of the C, Go, Node.js and Python comparators there. Import with `(import exp.sat :as sat-res)`; the
-internal modules are [`sat_arena`](sat_arena.aln) (layout and storage), [`sat_cdcl`](sat_cdcl.aln) (search),
+internal modules are [`sat_arena`](sat_arena.aln) (layout and storage), [`sat_cdcl_kernel`](sat_cdcl_kernel.aln) (search),
 [`sat_check`](sat_check.aln) (RUP replay), [`sat_dimacs`](sat_dimacs.aln) (flat DIMACS and DRAT parsing), and
 [`sat_gen`](sat_gen.aln) (seeded benchmark families and the differential corpus).
 
@@ -675,6 +675,42 @@ internal modules are [`sat_arena`](sat_arena.aln) (layout and storage), [`sat_cd
 - **DRAT**: `(sat-res/sat-check-drat cnf text)` checks DRAT/DRUP proof text with the same RUP checker; `d` lines delete binary and long clauses from propagation (unit, empty and absent deletions are ignored), which never makes the check accept more; `exp.sat_dimacs/drat-parse-flat` parses it.
 - **Encoders**: `sat-at-most-one` (Sinz) and `sat-exactly-one` take a literal list and the first unused auxiliary variable, above all existing variables. Their `Result` payload has `satencoding-clauses` and `satencoding-next-aux`. `sat-implies`, `sat-iff`, and `sat-xor` take two valid literals and return clauses directly.
 - **Tests**: `./tests/run_exp_pkg_test.aln sat` covers certificates, malformed input, the flat API, budgets, DRAT checking, and search counters pinned to the C comparator on x86-64 and under `qemu-aarch64`. [`bench/sat/differential.aln`](../../bench/sat/differential.aln) cross-checks every compiler configuration, the C comparator and a baseline revision on 1,013 instances and fuzzes both parsers; [`bench/sat/run.aln`](../../bench/sat/run.aln) benchmarks the engine against C, Go, Node.js and Python.
+
+### `exp.sat_cdcl` ([`sat_cdcl.aln`](sat_cdcl.aln))
+
+Checked packed CNF in `(vec i64-vec)` with signed DIMACS literals and a total `i32-vec` model in variable order.
+`(sat-solve n rows limits)` returns `Ok` with `CdclSat model` or `CdclUnsat`; resource exhaustion and invalid input
+return `Err`. `sat-solve-proof` adds a zero-terminated DIMACS proof stream to the UNSAT outcome and checks it
+before returning. `sat-verify-model` evaluates the original formula; `sat-verify-rup` runs separate fixed-point
+unit propagation from the original formula and earlier verified lemmas, without the CDCL arena or normalizer.
+`(sat-prepare n rows limits)` validates an immutable query template. `sat-assumption-core` deletion-minimizes a failing prefix with an incremental arena.
+`sat-solve-assumptions-batch` retains learned
+base clauses and phase state across queries in one call, while retracting assumptions; separate calls do not retain
+learning. `(sat-limits words nodes solutions)` constructs the shared resource policy. `words` is a per-buffer
+cap (including headers and auxiliary storage), no larger than 33,554,432; `nodes` limits search work and
+`solutions` caps exact-cover results. A proof exceeding the replay budget is rejected, not accepted unchecked.
+
+### `exp.sat_maxsat` ([`sat_maxsat.aln`](sat_maxsat.aln))
+
+`(sat-maxsat-solve n hard soft weights limits)` returns `Ok` with `('optimal . (cost . model))`, or `'unsat`
+when the hard clauses alone are inconsistent. Weights are positive packed integers and their sum must fit a
+fixnum. Each soft clause gets one relaxation variable. Deletion-minimal assumption cores are independently
+RUP-checked and add at-least-one constraints to an exact weighted branch-and-bound hitting-set master. The
+master's lower bound equals the independently re-evaluated incumbent cost at termination. `sat-verify-maxsat`
+checks feasibility and the reported objective, not global optimality of arbitrary caller-supplied assignments.
+
+### `exp.sat_dlx` ([`sat_dlx.aln`](sat_dlx.aln))
+
+Algorithm X uses the smallest remaining primary column and flat circular dancing links. `sat-dlx-first`,
+`sat-dlx-count` and `sat-dlx-enumerate` take primary count, total column count, a vector of packed zero-based
+column lists, and limits (enumeration also takes `take` before limits). Each row must contain at least one primary;
+duplicate columns are rejected. Secondary columns may be used at most once. `sat-verify-exact-cover` checks
+zero-based row IDs against the original matrix. `sat-encode-nqueens-dlx` builds optional diagonal constraints,
+`sat-encode-sudoku` returns 324 primary constraints and a row-to-candidate map, and `sat-encode-graph-coloring`
+returns a signed CNF for a zero-based undirected edge list.
+
+`./tests/run_exp_pkg_test.aln sat` exercises truth tables, weighted optima, exact cover counts, refutations,
+cross-target transcript parity and wide-input rejection.
 
 ### `exp.smt` ([`smt.aln`](smt.aln))
 

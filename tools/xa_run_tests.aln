@@ -1730,7 +1730,8 @@
 
 ;; Static benchmark source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-bench-files ()
-  (list "bench/pcloud/alien_arm.aln" "bench/pcloud/run.aln"
+  (list "bench/sat/run.aln" "bench/sat/sat_alien.aln" "bench/sat/dlx_alien.aln" "bench/sat/maxsat_alien.aln"
+        "bench/pcloud/alien_arm.aln" "bench/pcloud/run.aln"
         "bench/pgm/alien_arm.aln" "bench/pgm/run.aln"
         "bench/interp_rbf/alien_arm.aln" "bench/interp_rbf/run.aln"
         "bench/tsa/alien_arm.aln" "bench/tsa/run.aln"
@@ -2115,8 +2116,6 @@
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "wasm")) env-s wd nil)
     (xrt-cmd-job "exp-archive-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "archive")) env-s wd nil)
-    (xrt-cmd-job "exp-sat-test" ""
-      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sat")) env-s wd nil)
     (xrt-cmd-job "exp-sql-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sql")) env-s wd nil)
     (xrt-cmd-job "exp-toml-test" ""
@@ -2186,6 +2185,8 @@
   (list
     (xrt-cmd-job "exp-interp-rbf-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "interp_rbf")) env-s wd nil)
     (xrt-cmd-job "exp-tsa-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "tsa")) env-s wd nil)
+    (xrt-cmd-job "exp-sat-test" ""
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sat")) env-s wd nil)
     (xrt-cmd-job "exp-ssm-kalman-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ssm")) env-s wd nil)
     (xrt-cmd-job "exp-ecc-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ecc")) env-s wd nil)
     (xrt-cmd-job "exp-geodesy-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geodesy")) env-s wd nil)
