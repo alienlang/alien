@@ -2495,15 +2495,19 @@ pub fn xa_be_x64_build_frame_opts(air_fn: Val, mfn: Val, ra_res: Val, vrep_m: Va
     let alloca_offs_map = tail(alloca_scan);
     let has_alloca = (total_alloca_bytes > 0);
     let has_mv_extras = (xa_list_len(xa_air_fn_rets(air_fn)) > 4);
+    let isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "isr");
     let can_frameless_base = (
         (!al_truthy(&(eff_counted))) &&
         (
-            (!al_truthy(&(has_call))) &&
+            (!al_truthy(&(isr_p))) &&
             (
-                saved_roots.is_none() &&
+                (!al_truthy(&(has_call))) &&
                 (
-                    (!al_truthy(&(has_raw))) &&
-                    (prof_fid.is_none() && ((!al_truthy(&(has_alloca))) && (!al_truthy(&(has_mv_extras)))))
+                    saved_roots.is_none() &&
+                    (
+                        (!al_truthy(&(has_raw))) &&
+                        (prof_fid.is_none() && ((!al_truthy(&(has_alloca))) && (!al_truthy(&(has_mv_extras)))))
+                    )
                 )
             )
         )
@@ -2538,7 +2542,7 @@ pub fn xa_be_x64_build_frame_opts(air_fn: Val, mfn: Val, ra_res: Val, vrep_m: Va
     let n16 = xa_list_len(s16);
     let n8 = xa_list_len(s8);
     let top_used = al_wrap((8 * al_wrap((1 + n_tot))));
-    let saved_raw_regs = (if al_truthy(&(eff_counted)) { None } else { saved_roots });
+    let saved_raw_regs = (if al_truthy(&(eff_counted)) { None } else { (if al_truthy(&(isr_p)) { xa_append_fast(saved_roots, vec!["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"]) } else { saved_roots }) });
     let n_saved_raw = xa_list_len(saved_raw_regs);
     let saved_raw_offs = xa_be_x64_map_saved_regs(saved_raw_regs, top_used, None);
     let pos_after_saved = al_wrap((top_used + al_wrap((8 * n_saved_raw))));

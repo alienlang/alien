@@ -1525,23 +1525,27 @@ def xa_be_a64_build_frame_with_scan(air_fn, mfn, ra_res, vrep_m, fscan, force_fr
     total_alloca_bytes = head(alloca_scan)
     alloca_offs_map = tail(alloca_scan)
     has_alloca = al_bool((total_alloca_bytes > 0))
+    isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "isr")
     can_frameless_base = (
         al_bool((not al_truthy(force_frame_p))) and
         (
             al_bool((not al_truthy(eff_counted))) and
             (
-                al_bool((not al_truthy(has_call))) and
+                al_bool((not al_truthy(isr_p))) and
                 (
-                    al_bool((not al_truthy(has_simd))) and
+                    al_bool((not al_truthy(has_call))) and
                     (
-                        al_bool((saved_roots is None)) and
+                        al_bool((not al_truthy(has_simd))) and
                         (
-                            al_bool((saved_rawsave is None)) and
+                            al_bool((saved_roots is None)) and
                             (
-                                al_bool((saved_fpsave is None)) and
+                                al_bool((saved_rawsave is None)) and
                                 (
-                                    al_bool((not al_truthy(has_raw))) and
-                                    (al_bool((prof_fid is None)) and al_bool((not al_truthy(has_alloca))))
+                                    al_bool((saved_fpsave is None)) and
+                                    (
+                                        al_bool((not al_truthy(has_raw))) and
+                                        (al_bool((prof_fid is None)) and al_bool((not al_truthy(has_alloca))))
+                                    )
                                 )
                             )
                         )
@@ -1574,7 +1578,28 @@ def xa_be_a64_build_frame_with_scan(air_fn, mfn, ra_res, vrep_m, fscan, force_fr
         else top_used
     )
     rmap0 = (xa_be_a64_map_16b_slots(s16, xa_be_a64_align_up(top_used, 16), {}) if (n16 > 0) else {})
-    saved_raw_regs = (None if al_truthy(eff_counted) else saved_roots)
+    saved_raw_regs = (None if al_truthy(eff_counted) else (xa_append_fast(
+        saved_roots,
+        [
+            "x16",
+            "x17",
+            "x1",
+            "x2",
+            "x3",
+            "x4",
+            "x5",
+            "x6",
+            "x7",
+            "x8",
+            "x9",
+            "x10",
+            "x11",
+            "x12",
+            "x13",
+            "x14",
+            "x15"
+        ]
+    ) if al_truthy(isr_p) else saved_roots))
     saved_raw_offs = xa_be_a64_map_saved_regs(saved_raw_regs, pos_after_16, None)
     pos_after_rr = al_wrap((pos_after_16 + al_wrap((8 * xa_list_len(saved_raw_regs)))))
     saved_rawsave_offs = xa_be_a64_map_saved_regs(saved_rawsave, pos_after_rr, None)

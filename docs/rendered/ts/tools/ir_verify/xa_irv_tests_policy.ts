@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 51 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 54 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4705,6 +4705,350 @@ function xavPolNegS1R2Cases(): readonly unknown[] {
 }
 
 /**
+ * Positive ISR callee-save exemption regressions: saving/reloading caller-saved GPRs (never rax, zero gs: ops) in
+ * entry block / epilogue tail does not mark those registers live-on-entry for callers.
+ */
+// local
+function xavPolPosIsrCases(): readonly unknown[] {
+  return [
+    [
+      "isr-pos-save-reload-caller-saved",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_isrp1a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_isrp1a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 7n, 7n],
+            [4n, 6n, 7n],
+            [9n, "rt_b_cons"],
+            [4n, 7n, 8n],
+            [9n, "xfn_isrp1b"],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_isrp1b",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_isrp1b"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 24n],
+            [3n, 5n, -16n, 1n],
+            [3n, 5n, -24n, 2n],
+            [3n, 5n, -32n, 10n],
+            [1n, 0n, 7n],
+            [2n, 1n, 5n, -16n],
+            [2n, 2n, 5n, -24n],
+            [2n, 10n, 5n, -32n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ]
+      ])
+    ]
+  ];
+}
+
+/**
+ * Build one x86-64 negative case where caller passes `rsp` in exempt GPR `(reg . rname)` and callee tries to launder
+ * the saved slot via `pop rcx` before epilogue reload.
+ */
+// local
+function xavPolNegIsrPopFpCases(regs: readonly unknown[]): readonly unknown[] {
+  if ((regs === null)) {
+    return null;
+  } else {
+    const r = head(head(regs));
+    const rn = tail(head(regs));
+    const fa = ("xfn_isrfpa_" + rn);
+    const fb = ("xfn_isrfpb_" + rn);
+    const popR = ((r === 1n) ? 2n : 1n);
+    return cons(
+      [
+        ("isr-neg-pop-fp-" + rn),
+        true,
+        xavPolFnsDump([
+          [
+            fa,
+            0n,
+            80n,
+            true,
+            [
+              [0n, fa],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [1n, r, 4n],
+              [9n, fb],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            fb,
+            0n,
+            80n,
+            true,
+            [
+              [0n, fb],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 16n],
+              [3n, 5n, -16n, r],
+              [19n, popR],
+              [4n, 6n, 4919n],
+              [3n, popR, 16n, 6n],
+              [4n, 0n, 7n],
+              [2n, r, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]),
+        (
+          (r === 10n)
+            ? ("function " + fb + " reads r10 as its closure environment")
+            : ("frame pointer passed in " + rn + " to " + fb)
+        )
+      ],
+      xavPolNegIsrPopFpCases(tail(regs))
+    );
+  }
+}
+
+/**
+ * Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), pop laundering of r10 and frame
+ * pointers across all 8 exempt GPRs, and post-save stack adjustments must never bypass liveness checks.
+ */
+// local
+function xavPolNegIsrCases(): readonly unknown[] {
+  return append(
+    [
+      [
+        "isr-neg-save-reload-rax",
+        true,
+        xavPolFnsDump([
+          [
+            "xfn_isrn1a",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_isrn1a"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [1n, 0n, 4n],
+              [9n, "xfn_isrn1b"],
+              [1n, 7n, 0n],
+              [1n, 6n, 0n],
+              [9n, "rt_b_cons"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_isrn1b",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_isrn1b"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [3n, 5n, -16n, 0n],
+              [2n, 0n, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]),
+        "frame pointer passed in rax to xfn_isrn1b"
+      ],
+      [
+        "isr-neg-save-reload-mv-rdx",
+        true,
+        xavPolFnsDump([
+          [
+            "xfn_isrn2a",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_isrn2a"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [1n, 2n, 4n],
+              [9n, "xfn_isrn2b"],
+              [1n, 7n, 0n],
+              [1n, 6n, 2n],
+              [9n, "rt_b_cons"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_isrn2b",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_isrn2b"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [3n, 5n, -16n, 2n],
+              [4n, 2n, 8n],
+              [4n, 0n, 8n],
+              [4n, 11n, 2n],
+              [71n, 216n, 11n],
+              [14n, 11n, 5n, 16n],
+              [71n, 224n, 11n],
+              [2n, 2n, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]),
+        "frame pointer passed in rdx to xfn_isrn2b"
+      ],
+      [
+        "isr-neg-pop-r10-clo",
+        true,
+        xavPolFnsDump([
+          [
+            "xfn_isrn3a",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_isrn3a"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [4n, 10n, 4096n],
+              [9n, "xfn_isrn3b"],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_isrn3b",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_isrn3b"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 16n],
+              [3n, 5n, -16n, 10n],
+              [19n, 1n],
+              [2n, 2n, 1n, 36n],
+              [4n, 0n, 7n],
+              [2n, 10n, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]),
+        "reads r10"
+      ],
+      [
+        "isr-neg-post-save-sub-rsp",
+        true,
+        xavPolFnsDump([
+          [
+            "xfn_isrn4a",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_isrn4a"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [1n, 2n, 4n],
+              [9n, "xfn_isrn4b"],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_isrn4b",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_isrn4b"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 16n],
+              [3n, 5n, -16n, 2n],
+              [12n, 4n, 8n],
+              [4n, 0n, 7n],
+              [2n, 2n, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]),
+        "frame pointer passed in rdx to xfn_isrn4b"
+      ]
+    ],
+    xavPolNegIsrPopFpCases([
+      cons(1n, "rcx"),
+      cons(2n, "rdx"),
+      cons(6n, "rsi"),
+      cons(7n, "rdi"),
+      cons(8n, "r8"),
+      cons(9n, "r9"),
+      cons(10n, "r10"),
+      cons(11n, "r11")
+    ])
+  );
+}
+
+/**
  * Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
  * the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
  */
@@ -4718,7 +5062,10 @@ export function xavRunV1PolicyTests(rtA: readonly unknown[]): unknown {
         xavPolPosV3Cases(),
         append(
           xavPolPosArityCases(),
-          append(xavPolPosCloCases(), append(xavPolPosS1Cases(), xavPolPosJtblCopyCases()))
+          append(
+            xavPolPosCloCases(),
+            append(xavPolPosS1Cases(), append(xavPolPosJtblCopyCases(), xavPolPosIsrCases()))
+          )
         )
       )
     )
@@ -4739,7 +5086,10 @@ export function xavRunV1PolicyTests(rtA: readonly unknown[]): unknown {
                 xavPolNegCloCases(),
                 append(
                   xavPolNegS1FrameCases(),
-                  append(xavPolNegS1NhrCases(), append(xavPolNegS1IpraCases(), xavPolNegS1R2Cases()))
+                  append(
+                    xavPolNegS1NhrCases(),
+                    append(xavPolNegS1IpraCases(), append(xavPolNegS1R2Cases(), xavPolNegIsrCases()))
+                  )
                 )
               )
             )

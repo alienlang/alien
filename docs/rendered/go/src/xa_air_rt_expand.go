@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 201 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -882,6 +882,10 @@ func xaAirRtSRelPass(stk any, rel any, changed any) any {
 							alSym("put-u16!"),
 							alSym("put-u32!"),
 							alSym("put-u64!"),
+							alSym("atomic-load-acq-u64"),
+							alSym("atomic-store-rel-u64!"),
+							alSym("atomic-cas-u64!"),
+							alSym("atomic-xadd-u64!"),
 						},
 					)) &&
 					(n >= 3)) {
@@ -1763,6 +1767,10 @@ func xaAirRtSExprType(x any, env any, fs any) any {
 		} else if ((alEq(op, alSym("mmio-load-u32")) || alEq(op, alSym("mmio-load-u64"))) &&
 			alTruthy(xaAirRtSFormP(x, 3))) {
 			return alCons(alSym("i64"), xaAirRtSMmioForm(x, env, fs, nil))
+		} else if ((alEq(op, alSym("atomic-load-acq-u64")) && alTruthy(xaAirRtSFormP(x, 3))) ||
+			(alEq(op, alSym("atomic-xadd-u64!")) && alTruthy(xaAirRtSFormP(x, 4))) ||
+			(alEq(op, alSym("atomic-cas-u64!")) && alTruthy(xaAirRtSFormP(x, 5)))) {
+			return alCons(alSym("i64"), xaAirRtSAtomicForm(x, env, fs))
 		} else if (alEq(op, alSym("sizeof")) && alTruthy(xaAirRtSFormP(x, 2))) {
 			return alCons(alSym("i64"), nth(0, xaAirRtSLookupStruct(nth(1, x), env)))
 		} else if (alEq(op, alSym("offsetof")) && alTruthy(xaAirRtSFormP(x, 3))) {
@@ -1778,6 +1786,7 @@ func xaAirRtSExprType(x any, env any, fs any) any {
 		} else if (alEq(op, alSym("call-leaf")) && (xaListLen(x) >= 2)) {
 			return alCons(alSym("i64"), xaAirRtSExpandCallLeaf(nth(1, x), alTail(alTail(x)), env, fs))
 		} else if (alTruthy(xaAirRtSUnopP(op)) && alTruthy(xaAirRtSFormP(x, 2))) {
+			_isr := func() any { if (alEq(op, alSym("popcnt")) && alTruthy(xaSbGetVal("xa-s-isr", env))) { return func() any { panic("Alien-S: popcnt is not ISR-safe; use popcnt-swar in (attrs isr) leaves") }() }; return true }()
 			e := xaAirRtSExpr(nth(1, x), alSym("i64"), env, fs)
 			return alCons(alSym("i64"), func() any { if alEq(op, alSym("bit-not")) { return []any{alSym("xor"), e, -1} }; return []any{op, e} }())
 		} else if (alEq(op, alSym("if")) &&
@@ -1830,6 +1839,7 @@ func xaAirRtSUnopP(op any) any {
 			alSym("ctz"),
 			alSym("clz"),
 			alSym("popcnt"),
+			alSym("popcnt-swar"),
 			alSym("bswap64"),
 			alSym("neg"),
 			alSym("bit-not"),
@@ -2225,9 +2235,15 @@ func xaAirRtSReadSpan(e any, env any) any {
 			return []any{nth(1, e), nth(2, e), 4, 4}
 		} else if alEq(op, alSym("mmio-load-u64")) {
 			return []any{nth(1, e), nth(2, e), 8, 8}
+		} else if alEq(op, alSym("atomic-load-acq-u64")) {
+			return []any{nth(1, e), nth(2, e), 8, 8}
 		} else {
 			return nil
 		}
+	} else if (alEq(alHead(e), alSym("atomic-xadd-u64!")) && alTruthy(xaAirRtSFormP(e, 4))) {
+		return []any{nth(1, e), nth(2, e), 8, 8}
+	} else if (alEq(alHead(e), alSym("atomic-cas-u64!")) && alTruthy(xaAirRtSFormP(e, 5))) {
+		return []any{nth(1, e), nth(2, e), 8, 8}
 	} else if (alEq(alHead(e), alSym("field-get")) && alTruthy(xaAirRtSFormP(e, 5))) {
 		fld := xaAirRtSLookupField(nth(1, e), nth(2, e), env)
 		return []any{nth(3, e), nth(4, e), (nth(0, fld) + nth(1, fld)), nth(1, fld)}
@@ -2270,7 +2286,10 @@ func xaAirRtSAfterReadLoop(stk any, env any, entry any, fs any) any {
 			fs2 := func() any {
 				if alEq(op, alSym("mmio-load-u32")) {
 					return xaAirRtSAddMmioAlign(sl, nth(1, span), 4, fs1)
-				} else if alEq(op, alSym("mmio-load-u64")) {
+				} else if (alEq(op, alSym("mmio-load-u64")) ||
+					alEq(op, alSym("atomic-load-acq-u64")) ||
+					alEq(op, alSym("atomic-xadd-u64!")) ||
+					alEq(op, alSym("atomic-cas-u64!"))) {
 					return xaAirRtSAddMmioAlign(sl, nth(1, span), 8, fs1)
 				} else {
 					return fs1
@@ -2416,6 +2435,44 @@ func xaAirRtSWhileFix(x any, env any, base any, cands any, brk any) any {
 	}
 }
 
+// Expands a checked aligned 64-bit atomic slice op (`atomic-load-acq-u64`, `atomic-store-rel-u64!`,
+// `atomic-cas-u64!`, `atomic-xadd-u64!`), reusing BCE bounds mode and proven 8-byte alignment facts from `fs`.
+func xaAirRtSAtomicForm(x any, env any, fs any) any {
+	op := alHead(x)
+	isLd := alEq(op, alSym("atomic-load-acq-u64"))
+	sl := func() any { if alTruthy(isLd) { return xaAirRtSSlice(nth(1, x), env) }; return xaAirRtSMutSlice(nth(1, x), env) }()
+	mode := xaAirRtSCheckMode(nth(2, x), sl, 8, env, fs)
+	idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
+	alP := xaAirRtSMmioAlignedP(sl, idx, 8, fs)
+	tag := alCons(alP, mode)
+	baseArgs := []any{tag, alHead(sl), nth(1, sl), nth(3, sl), idx}
+	if alTruthy(isLd) {
+		if (alTruthy(alP) && alEq(mode, alSym("none"))) {
+			return []any{alSym("load-acq"), alSym("i64"), alHead(sl), idx}
+		} else {
+			return alCons(alSym("xa-s-atomic-load"), baseArgs)
+		}
+	} else if alEq(op, alSym("atomic-store-rel-u64!")) {
+		val := xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs)
+		if (alTruthy(alP) && alEq(mode, alSym("none"))) {
+			return []any{alSym("store-rel"), alSym("i64"), alHead(sl), idx, val}
+		} else {
+			return alCons(alSym("xa-s-atomic-store"), append(baseArgs, []any{val}))
+		}
+	} else if alEq(op, alSym("atomic-xadd-u64!")) {
+		delta := xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs)
+		if (alTruthy(alP) && alEq(mode, alSym("none"))) {
+			return []any{alSym("xadd"), alSym("i64"), alHead(sl), idx, delta}
+		} else {
+			return alCons(alSym("xa-s-atomic-xadd"), append(baseArgs, []any{delta}))
+		}
+	} else {
+		exp := xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs)
+		des := xaAirRtSExpr(nth(4, x), alSym("i64"), env, fs)
+		return alCons(alSym("xa-s-atomic-cas"), append(baseArgs, []any{exp, des}))
+	}
+}
+
 // Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
 // Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
 func xaAirRtSMmioForm(x any, env any, fs any, writeP any) any {
@@ -2502,6 +2559,15 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 			return []any{
 				xaAirRtSMmioForm(x, env, fs, true),
 				xaAirRtSAddMmioAlign(sl, nth(2, x), w, xaAirRtSAfterAccess(sl, nth(2, x), w, env, fs, fs)),
+				nil,
+				brk,
+			}
+		} else if (((alEq(op, alSym("atomic-store-rel-u64!")) || alEq(op, alSym("atomic-xadd-u64!"))) && (n == 4)) ||
+			(alEq(op, alSym("atomic-cas-u64!")) && (n == 5))) {
+			sl := xaAirRtSMutSlice(nth(1, x), env)
+			return []any{
+				xaAirRtSAtomicForm(x, env, fs),
+				xaAirRtSAddMmioAlign(sl, nth(2, x), 8, xaAirRtSAfterAccess(sl, nth(2, x), 8, env, fs, fs)),
 				nil,
 				brk,
 			}
@@ -2861,7 +2927,17 @@ func xaAirRtSGuardCount(stk any, k any) any {
 			} else if (alTruthy(xaAirRtInListP(hd, []any{alSym("xa-s-load-w"), alSym("xa-s-put-w")})) &&
 				(xaListLen(f) >= 4)) {
 				return nth(3, f)
-			} else if (alTruthy(xaAirRtInListP(hd, []any{alSym("xa-s-mmio-load"), alSym("xa-s-mmio-put")})) &&
+			} else if (alTruthy(xaAirRtInListP(
+					hd,
+					[]any{
+						alSym("xa-s-mmio-load"),
+						alSym("xa-s-mmio-put"),
+						alSym("xa-s-atomic-load"),
+						alSym("xa-s-atomic-store"),
+						alSym("xa-s-atomic-cas"),
+						alSym("xa-s-atomic-xadd"),
+					},
+				)) &&
 				pairp(alTail(f)) &&
 				pairp(nth(1, f))) {
 				return alTail(nth(1, f))
@@ -3602,7 +3678,37 @@ func xaAirRtSCallArgs(args any, kinds any, env any, fs any, seenSl any, acc any)
 	}
 }
 
+// Parses optional `(attrs isr)` immediately after `-> i64` on a Typed Alien-S `def`, returning `(isr-p . body-stmts)`.
+func xaAirRtSParseDefAttrs(tail any) any {
+	if (pairp(tail) &&
+		pairp(alHead(tail)) &&
+		alTruthy(xaAirProperListP(alHead(tail))) &&
+		alEq(alHead(alHead(tail)), alSym("attrs"))) {
+		as := alTail(alHead(tail))
+		body := alTail(tail)
+		_body := func() any { if pairp(body) { return true }; return func() any { panic("Alien-S: missing body statements after (attrs ...)") }() }()
+		return alCons(xaAirRtSCheckDefAttrs(as, nil), body)
+	} else {
+		return alCons(nil, tail)
+	}
+}
+
+// Validates Typed Alien-S leaf attributes (currently only `isr`) and returns true when `isr` is present.
+func xaAirRtSCheckDefAttrs(as any, isrP any) any {
+	if (as == nil) {
+		return isrP
+	} else {
+		a := alHead(as)
+		if alEq(a, alSym("isr")) {
+			return xaAirRtSCheckDefAttrs(alTail(as), true)
+		} else {
+			panic(alCat("Alien-S: unsupported leaf attribute ", formatSexp(a)))
+		}
+	}
+}
+
 // Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
+// Enforces that `(attrs isr)` leaves may only call other `(attrs isr)` leaves.
 func xaAirRtSExpandCallLeaf(callee any, args any, env any, fs any) any {
 	cnm := xaAirRtSName(callee)
 	ftbl := xaSbGetVal("xa-s-fns", env)
@@ -3610,13 +3716,17 @@ func xaAirRtSExpandCallLeaf(callee any, args any, env any, fs any) any {
 	if (e == nil) {
 		panic(alCat("Alien-S: unknown call-leaf callee ", cnm))
 	} else {
+		info := alTail(e)
+		calleeIsr := alHead(info)
+		kinds := alTail(info)
+		_isr := func() any { if (alTruthy(xaSbGetVal("xa-s-isr", env)) && (!alTruthy(calleeIsr))) { return func() any { panic(alCat("Alien-S: ISR leaf cannot call non-ISR leaf ", cnm)) }() }; return true }()
 		syncs := xaSbGetVal("xa-s-syncs", env)
 		op := func() any { if alEq(xaSbGetVal(cnm, syncs), alSym("sync")) { return alSym("xa-s-call-leaf-sync") }; return alSym("xa-s-call-leaf") }()
-		return alCons(op, alCons(cnm, xaAirRtSCallArgs(args, alTail(e), env, fs, map[any]any{}, nil)))
+		return alCons(op, alCons(cnm, xaAirRtSCallArgs(args, kinds, env, fs, map[any]any{}, nil)))
 	}
 }
 
-// Identifies the Typed Alien-S operations that introduce hardware I/O synchronization.
+// Identifies the Typed Alien-S operations that introduce hardware I/O or atomic synchronization.
 func xaAirRtSIoOpP(op any) any {
 	return (alEq(op, alSym("fence-acq")) ||
 		alEq(op, alSym("fence-rel")) ||
@@ -3624,7 +3734,11 @@ func xaAirRtSIoOpP(op any) any {
 		alEq(op, alSym("mmio-load-u32")) ||
 		alEq(op, alSym("mmio-load-u64")) ||
 		alEq(op, alSym("mmio-put-u32!")) ||
-		alEq(op, alSym("mmio-put-u64!")))
+		alEq(op, alSym("mmio-put-u64!")) ||
+		alEq(op, alSym("atomic-load-acq-u64")) ||
+		alEq(op, alSym("atomic-store-rel-u64!")) ||
+		alEq(op, alSym("atomic-cas-u64!")) ||
+		alEq(op, alSym("atomic-xadd-u64!")))
 }
 
 // Pushes let initializers, not bindings themselves: a variable name is not an operator.
@@ -3766,12 +3880,14 @@ func xaAirRtSScanMod(forms any, stbl any, ftbl any, edges any, defs any, names a
 			nm := xaAirRtSModFnName(nth(1, f))
 			dup := func() any { if (xaSbGet(nm, ftbl) == nil) { return true }; return func() any { panic(alCat("Alien-S: duplicate leaf def ", nm)) }() }()
 			kinds := xaAirRtSParamKinds(nth(2, f), nil, 0)
-			src := alTail(alTail(alTail(alTail(alTail(f)))))
+			ap := xaAirRtSParseDefAttrs(alTail(alTail(alTail(alTail(alTail(f))))))
+			isrP := alHead(ap)
+			src := alTail(ap)
 			dep := xaAirRtSCollectDeps(src, nil, nil)
 			return xaAirRtSScanMod(
 				alTail(forms),
 				stbl,
-				xaSbPut(nm, kinds, ftbl),
+				xaSbPut(nm, alCons(isrP, kinds), ftbl),
 				xaSbPut(nm, dep, edges),
 				alCons(f, defs),
 				alCons(nm, names),
@@ -3795,22 +3911,27 @@ func xaAirRtSExpandIn(form any, stbl any, ftbl any, syncs any) any {
 	} else {
 		name := xaAirRtSName(nth(1, form))
 		p := xaAirRtSParams(nth(2, form), map[any]any{}, nil, nil)
-		src := alTail(alTail(alTail(alTail(alTail(form)))))
+		ap := xaAirRtSParseDefAttrs(alTail(alTail(alTail(alTail(alTail(form))))))
+		isrP := alHead(ap)
+		src := alTail(ap)
 		env0 := xaSbPut("xa-s-rel", xaAirRtSRelevant(src, xaAirRtSSliceSyms(nth(2, form), nil)), nth(0, p))
 		env1 := func() any { if (stbl == nil) { return env0 }; return xaSbPut("xa-s-structs", stbl, env0) }()
-		env := func() any { if (ftbl == nil) { return env1 }; return xaSbPut("xa-s-syncs", syncs, xaSbPut("xa-s-fns", ftbl, env1)) }()
+		env2 := func() any { if (ftbl == nil) { return env1 }; return xaSbPut("xa-s-syncs", syncs, xaSbPut("xa-s-fns", ftbl, env1)) }()
+		env := func() any { if alTruthy(isrP) { return xaSbPut("xa-s-isr", true, env2) }; return env2 }()
 		body := nth(0, xaAirRtSStmts(src, env, nil, alSym("none"), nil, nil))
 		ptrs := nth(2, p)
 		stmts := func() any { if (ptrs == nil) { return body }; return []any{alCons(alSym("let"), alCons(ptrs, body))} }()
+		rattrs := func() any {
+			if alTruthy(isrP) {
+				return []any{alSym("attrs"), alSym("noguard"), alSym("no-tc"), alSym("isr")}
+			} else if (ftbl == nil) {
+				return []any{alSym("attrs"), alSym("noguard")}
+			} else {
+				return []any{alSym("attrs"), alSym("noguard"), alSym("no-tc")}
+			}
+		}()
 		return append(
-			[]any{
-				alSym("routine"),
-				name,
-				nth(1, p),
-				alSym("->"),
-				[]any{alSym("i64")},
-				func() any { if (ftbl == nil) { return []any{alSym("attrs"), alSym("noguard")} }; return []any{alSym("attrs"), alSym("noguard"), alSym("no-tc")} }(),
-			},
+			[]any{alSym("routine"), name, nth(1, p), alSym("->"), []any{alSym("i64")}, rattrs},
 			stmts,
 		)
 	}

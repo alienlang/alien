@@ -2255,6 +2255,75 @@
                                    (sub-ext 31 31 1) (movz 2 7 0) (stur-x 2 31 0) (add-ext 31 31 1) (mov-rr 31 29)
                                    (ldp-post 29 30 31 2) (ret))))))
 
+;; Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
+;; x9 closure-environment read.
+(def- xav-a64-isr-x9-pos-cases () -> list
+  (list
+    (list "a64-pos-isr-x9-save-reload" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64p1a" 0 32 t
+                '((lbl "xfn_isr_a64p1a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 9 4096 0)
+                  (bl "xfn_isr_a64p1b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_isr_a64p1b" 0 32 t
+                '((lbl "xfn_isr_a64p1b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stur-x 9 29 -16) (movz 9 0 0) (movz 0 7 0)
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))))
+
+;; Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
+;; and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+(def- xav-a64-isr-x9-neg-cases () -> list
+  (list
+    (list "a64-neg-isr-x9-mid-reload" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64n1a" 0 32 t
+                '((lbl "xfn_isr_a64n1a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 9 4096 0)
+                  (bl "xfn_isr_a64n1b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_isr_a64n1b" 0 32 t
+                '((lbl "xfn_isr_a64n1b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stur-x 9 29 -16) (ldur-x 0 29 -16)
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "reads x9 as its closure environment")
+    (list "a64-neg-isr-x9-sp-ldpoff" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64n2a" 0 32 t
+                '((lbl "xfn_isr_a64n2a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 9 4096 0)
+                  (bl "xfn_isr_a64n2b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_isr_a64n2b" 0 32 t
+                '((lbl "xfn_isr_a64n2b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stur-x 9 29 -16) (ldp-off 0 1 31 0) (ldur-x 2 0 36)
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "reads x9 as its closure environment")
+    (list "a64-neg-isr-x9-sp-ldrw" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64n3a" 0 32 t
+                '((lbl "xfn_isr_a64n3a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 9 4096 0)
+                  (bl "xfn_isr_a64n3b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_isr_a64n3b" 0 32 t
+                '((lbl "xfn_isr_a64n3b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stur-x 9 29 -16) (ldr-w 0 31 0)
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "reads x9 as its closure environment")
+    (list "a64-neg-isr-x9-add-ext-sp" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64n4a" 0 32 t
+                '((lbl "xfn_isr_a64n4a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 9 4096 0)
+                  (bl "xfn_isr_a64n4b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_isr_a64n4b" 0 32 t
+                '((lbl "xfn_isr_a64n4b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stur-x 9 29 -16) (movz 1 0 0) (add-ext 0 31 1) (ldur-x 2 0 0)
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "reads x9 as its closure environment")
+    (list "a64-neg-isr-x9-ldp-post-sp" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64n5a" 0 32 t
+                '((lbl "xfn_isr_a64n5a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 9 4096 0)
+                  (bl "xfn_isr_a64n5b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_isr_a64n5b" 0 32 t
+                '((lbl "xfn_isr_a64n5b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stur-x 9 29 -16) (ldp-post 0 1 31 2)
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "reads x9 as its closure environment")))
+
 ;; Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 (def- xav-a64-run-pos-loop ((cases list) (rt-a list) (rt-b list) (cnt i64)) -> (values bool i64 (? str))
   (if (null cases)
@@ -2414,13 +2483,15 @@
                                                 (append (xav-a64-neg-w8r2-cases)
                                                   (append (xav-a64-neg-w87-cases)
                                                     (append (xav-a64-neg-r85b-cases)
-                                                      (append (xav-a64-neg-w93-entry-cases) (xav-a64-neg-w93-alloc-cases))))))))))))))))))))))))
+                                                      (append (xav-a64-neg-w93-entry-cases)
+                                                        (append (xav-a64-neg-w93-alloc-cases) (xav-a64-isr-x9-neg-cases)))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
                     (append (xav-a64-w6-pos-cases)
                       (append (xav-a64-w7-fuel-pos-cases)
-                        (append (xav-a64-w8-pos-cases) (append (xav-a64-w87-pos-cases) (xav-a64-w93-pos-cases))))))))))
+                        (append (xav-a64-w8-pos-cases)
+                          (append (xav-a64-w87-pos-cases) (append (xav-a64-w93-pos-cases) (xav-a64-isr-x9-pos-cases)))))))))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss rt-a rt-b 0)
       (if (null okp)
         (vec nil 0 np nil errp)

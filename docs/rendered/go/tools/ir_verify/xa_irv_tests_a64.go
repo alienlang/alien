@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 54 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 56 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7875,6 +7875,307 @@ func xavA64W93PosCases() []any {
 	}
 }
 
+// Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
+// x9 closure-environment read.
+// local
+func xavA64IsrX9PosCases() []any {
+	return []any{
+		[]any{
+			"a64-pos-isr-x9-save-reload",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_isr_a64p1a",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64p1a"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("bl"), "xfn_isr_a64p1b"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_isr_a64p1b",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64p1b"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 16},
+							[]any{alSym("stur-x"), 9, 29, -16},
+							[]any{alSym("movz"), 9, 0, 0},
+							[]any{alSym("movz"), 0, 7, 0},
+							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
+// and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+// local
+func xavA64IsrX9NegCases() []any {
+	return []any{
+		[]any{
+			"a64-neg-isr-x9-mid-reload",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_isr_a64n1a",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64n1a"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("bl"), "xfn_isr_a64n1b"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_isr_a64n1b",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64n1b"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 16},
+							[]any{alSym("stur-x"), 9, 29, -16},
+							[]any{alSym("ldur-x"), 0, 29, -16},
+							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-isr-x9-sp-ldpoff",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_isr_a64n2a",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64n2a"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("bl"), "xfn_isr_a64n2b"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_isr_a64n2b",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64n2b"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 16},
+							[]any{alSym("stur-x"), 9, 29, -16},
+							[]any{alSym("ldp-off"), 0, 1, 31, 0},
+							[]any{alSym("ldur-x"), 2, 0, 36},
+							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-isr-x9-sp-ldrw",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_isr_a64n3a",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64n3a"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("bl"), "xfn_isr_a64n3b"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_isr_a64n3b",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64n3b"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 16},
+							[]any{alSym("stur-x"), 9, 29, -16},
+							[]any{alSym("ldr-w"), 0, 31, 0},
+							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-isr-x9-add-ext-sp",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_isr_a64n4a",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64n4a"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("bl"), "xfn_isr_a64n4b"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_isr_a64n4b",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64n4b"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 16},
+							[]any{alSym("stur-x"), 9, 29, -16},
+							[]any{alSym("movz"), 1, 0, 0},
+							[]any{alSym("add-ext"), 0, 31, 1},
+							[]any{alSym("ldur-x"), 2, 0, 0},
+							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-isr-x9-ldp-post-sp",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_isr_a64n5a",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64n5a"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("bl"), "xfn_isr_a64n5b"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_isr_a64n5b",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_isr_a64n5b"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 16},
+							[]any{alSym("stur-x"), 9, 29, -16},
+							[]any{alSym("ldp-post"), 0, 1, 31, 2},
+							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"reads x9 as its closure environment",
+		},
+	}
+}
+
 // Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 // local
 func xavA64RunPosLoop(cases []any, rtA []any, rtB []any, cnt int64) (bool, int64, *string) {
@@ -8261,7 +8562,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 																				xavA64NegW8r2Cases(),
 																				append(
 																					xavA64NegW87Cases(),
-																					append(xavA64NegR85bCases(), append(xavA64NegW93EntryCases(), xavA64NegW93AllocCases())),
+																					append(
+																						xavA64NegR85bCases(),
+																						append(xavA64NegW93EntryCases(), append(xavA64NegW93AllocCases(), xavA64IsrX9NegCases())),
+																					),
 																				),
 																			),
 																		),
@@ -8292,7 +8596,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 					xavA64W6PosCases(),
 					append(
 						xavA64W7FuelPosCases(),
-						append(xavA64W8PosCases(), append(xavA64W87PosCases(), xavA64W93PosCases())),
+						append(
+							xavA64W8PosCases(),
+							append(xavA64W87PosCases(), append(xavA64W93PosCases(), xavA64IsrX9PosCases())),
+						),
 					),
 				),
 			),

@@ -1806,23 +1806,27 @@ function xaBeA64BuildFrameWithScan(airFn, mfn, raRes, vrepM, fscan, forceFrameP)
   const totalAllocaBytes = head(allocaScan);
   const allocaOffsMap = tail(allocaScan);
   const hasAlloca = al_bool((totalAllocaBytes > 0n));
+  const isrP = xaAirVHasAttrP(xaAirFnAttrs(airFn), "isr");
   const canFramelessBase = (
     al_bool((!al_truthy(forceFrameP))) &&
     (
       al_bool((!al_truthy(effCounted))) &&
       (
-        al_bool((!al_truthy(hasCall))) &&
+        al_bool((!al_truthy(isrP))) &&
         (
-          al_bool((!al_truthy(hasSimd))) &&
+          al_bool((!al_truthy(hasCall))) &&
           (
-            al_bool((savedRoots === null)) &&
+            al_bool((!al_truthy(hasSimd))) &&
             (
-              al_bool((savedRawsave === null)) &&
+              al_bool((savedRoots === null)) &&
               (
-                al_bool((savedFpsave === null)) &&
+                al_bool((savedRawsave === null)) &&
                 (
-                  al_bool((!al_truthy(hasRaw))) &&
-                  (al_bool((profFid === null)) && al_bool((!al_truthy(hasAlloca))))
+                  al_bool((savedFpsave === null)) &&
+                  (
+                    al_bool((!al_truthy(hasRaw))) &&
+                    (al_bool((profFid === null)) && al_bool((!al_truthy(hasAlloca))))
+                  )
                 )
               )
             )
@@ -1854,7 +1858,28 @@ function xaBeA64BuildFrameWithScan(airFn, mfn, raRes, vrepM, fscan, forceFrameP)
       : topUsed
   );
   const rmap0 = ((n16 > 0n) ? xaBeA64Map16bSlots(s16, xaBeA64AlignUp(topUsed, 16n), new Map()) : new Map());
-  const savedRawRegs = (al_truthy(effCounted) ? null : savedRoots);
+  const savedRawRegs = (al_truthy(effCounted) ? null : (al_truthy(isrP) ? xaAppendFast(
+    savedRoots,
+    [
+      "x16",
+      "x17",
+      "x1",
+      "x2",
+      "x3",
+      "x4",
+      "x5",
+      "x6",
+      "x7",
+      "x8",
+      "x9",
+      "x10",
+      "x11",
+      "x12",
+      "x13",
+      "x14",
+      "x15"
+    ]
+  ) : savedRoots));
   const savedRawOffs = xaBeA64MapSavedRegs(savedRawRegs, posAfter16, null);
   const posAfterRr = al_wrap((posAfter16 + al_wrap((8n * xaListLen(savedRawRegs)))));
   const savedRawsaveOffs = xaBeA64MapSavedRegs(savedRawsave, posAfterRr, null);
