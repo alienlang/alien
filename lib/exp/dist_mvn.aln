@@ -1,0 +1,691 @@
+;;; Multivariate normal and Student-t densities, box probabilities, and Sobol points.
+(module exp.dist_mvn
+  (import result :as r)
+  (import exp.quant_math :as q)
+  (import exp.ml.math_pure :as m)
+  (import exp.sobol :as s)
+  (import exp.stats_dist :as st)
+  (export DistLimits DistEstimate dist-limits dist-default-limits dist-limits-valid? dist-size-ok?
+    dist-estimate-data dist-sobol-points dist-mvn-logpdf dist-mvn-pdf
+    dist-mvt-logpdf dist-mvt-pdf dist-mvn-cdf dist-mvt-cdf dist-elliptical-cdf2)
+
+  ;; Runtime ceilings complement the caller's smaller allocation and integration budgets.
+  (struct DistLimits (max-values int) (max-work int))
+
+  ;; Reports the randomized-shift mean and its estimated standard error.
+  (struct DistEstimate (value f64) (std-err f64))
+
+  ;; Internal coordinates are standardized and factor columns follow integration order.
+  (struct Factor (l f64-vec) (order i64-vec) (independent bool))
+
+  ;; Erases a type only for explicit runtime shape checks before accessing fields.
+  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+
+  ;; Extracts (probability . standard-error) only after checking the opaque result's full layout.
+  (def (dist-estimate-data a) ((raw a)) -> (r/Result (pair f64 f64) str)
+    (if (and (distestimate-p raw)
+             (let (((v (vec a)) (narrow raw)))
+               (and (fx= (len v) 3) (f64p (at v 1)) (f64p (at v 2)))))
+      (let* (((d DistEstimate) (narrow raw)) (p (distestimate-value d)) (se (distestimate-std-err d)))
+        (if (and (q/finite? p) (q/finite? se) (not (f64< p 0.0)) (not (f64> p 1.0)) (not (f64< se 0.0)))
+          (r/Ok (cons p se)) (r/Err "dist: invalid estimate values")))
+      (r/Err "dist: malformed estimate")))
+
+  ;; Bounds one integer budget without applying fixnum operations to wide integers.
+  (def- bounded? ((x int) (lo i64) (hi i64)) -> bool
+    (and (fixnump x) (fx>= x lo) (fx<= x hi)))
+
+  ;; Validates the tag, arity, types and values even for values from parse-lisp.
+  (def (dist-limits-valid? a) ((raw a)) -> bool
+    (and (distlimits-p raw)
+      (let (((v (vec a)) (narrow raw)))
+        (and (fx= (len v) 3)
+          (fixnump (at v 1)) (fixnump (at v 2))
+          (let (((lim DistLimits) (narrow raw)))
+            (and (bounded? (distlimits-max-values lim) 1 33554432)
+              (bounded? (distlimits-max-work lim) 1 33554432)))))))
+
+  ;; Creates a checked allocation/work policy, with no raw constructor exported.
+  (def dist-limits ((max-values int) (max-work int)) -> (r/Result DistLimits str)
+    (if (and (bounded? max-values 1 33554432) (bounded? max-work 1 33554432))
+      (r/Ok (make-distlimits max-values max-work))
+      (r/Err "dist: invalid allocation or work limit")))
+
+  ;; Defaults to one million packed values and sixteen million integration coordinates.
+  (def dist-default-limits () -> DistLimits (make-distlimits 1048576 16777216))
+
+  ;; Narrows an already validated budget without exposing a wide runtime guard.
+  (def- small ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; Checks both budgets; used before allocating or processing input-sized work in sibling modules.
+  (def (dist-size-ok? a) ((lim a) (values int) (work int)) -> bool
+    (and (dist-limits-valid? lim)
+      (let (((v DistLimits) (narrow lim)))
+        (and (bounded? values 0 (small (distlimits-max-values v)))
+          (bounded? work 0 (small (distlimits-max-work v)))))))
+
+  ;; Joe and Kuo (2008), new-joe-kuo-6.21201, dimensions 2 through 64.
+  ;; Each row gives degree, interior polynomial bits, then the odd initial direction numerators.
+  (def- directions-data () -> (list (list i64))
+    '((1 0 1)
+      (2 1 1 3)
+      (3 1 1 3 1)
+      (3 2 1 1 1)
+      (4 1 1 1 3 3)
+      (4 4 1 3 5 13)
+      (5 2 1 1 5 5 17)
+      (5 4 1 1 5 5 5)
+      (5 7 1 1 7 11 19)
+      (5 11 1 1 5 1 1)
+      (5 13 1 1 1 3 11)
+      (5 14 1 3 5 5 31)
+      (6 1 1 3 3 9 7 49)
+      (6 13 1 1 1 15 21 21)
+      (6 16 1 3 1 13 27 49)
+      (6 19 1 1 1 15 7 5)
+      (6 22 1 3 1 15 13 25)
+      (6 25 1 1 5 5 19 61)
+      (7 1 1 3 7 11 23 15 103)
+      (7 4 1 3 7 13 13 15 69)
+      (7 7 1 1 3 13 7 35 63)
+      (7 8 1 3 5 9 1 25 53)
+      (7 14 1 3 1 13 9 35 107)
+      (7 19 1 3 1 5 27 61 31)
+      (7 21 1 1 5 11 19 41 61)
+      (7 28 1 3 5 3 3 13 69)
+      (7 31 1 1 7 13 1 19 1)
+      (7 32 1 3 7 5 13 19 59)
+      (7 37 1 1 3 9 25 29 41)
+      (7 41 1 3 5 13 23 1 55)
+      (7 42 1 3 7 3 13 59 17)
+      (7 50 1 3 1 3 5 53 69)
+      (7 55 1 1 5 5 23 33 13)
+      (7 56 1 1 7 7 1 61 123)
+      (7 59 1 1 7 9 13 61 49)
+      (7 62 1 3 3 5 3 55 33)
+      (8 14 1 3 1 15 31 13 49 245)
+      (8 21 1 3 5 15 31 59 63 97)
+      (8 22 1 3 1 11 11 11 77 249)
+      (8 38 1 3 1 11 27 43 71 9)
+      (8 47 1 1 7 15 21 11 81 45)
+      (8 49 1 3 7 3 25 31 65 79)
+      (8 50 1 3 1 1 19 11 3 205)
+      (8 52 1 1 5 9 19 21 29 157)
+      (8 56 1 3 7 11 1 33 89 185)
+      (8 67 1 3 3 3 15 9 79 71)
+      (8 70 1 3 7 11 15 39 119 27)
+      (8 84 1 1 3 1 11 31 97 225)
+      (8 97 1 1 1 3 23 43 57 177)
+      (8 103 1 3 7 7 17 17 37 71)
+      (8 115 1 3 1 5 27 63 123 213)
+      (8 122 1 1 3 5 11 43 53 133)
+      (9 8 1 3 5 5 29 17 47 173 479)
+      (9 13 1 3 3 11 3 1 109 9 69)
+      (9 16 1 1 1 5 17 39 23 5 343)
+      (9 22 1 3 1 5 25 15 31 103 499)
+      (9 25 1 1 1 11 11 17 63 105 183)
+      (9 44 1 1 5 11 9 29 97 231 363)
+      (9 47 1 1 5 15 19 45 41 7 383)
+      (9 52 1 3 7 7 31 19 83 137 221)
+      (9 55 1 1 1 3 23 15 111 223 83)
+      (9 59 1 1 5 13 31 15 55 25 161)
+      (9 62 1 1 3 13 25 47 39 87 257)))
+
+  ;; Reads an integer lane known to be bounded by construction, guarding the packed-to-fixnum conversion.
+  (def- lane ((v &i64-vec) (i i64)) -> i64
+    (let ((x (at v i))) (if (fixnump x) (fx+ x 0) 0)))
+
+  ;; Fills the base-2 van der Corput coordinate.
+  (def- first-directions ((v !i64-vec) (k i64)) -> !i64-vec
+    (if (fx= k 32) v (first-directions (put v k (fxshl 1 (fx- 31 k))) (fx+ k 1))))
+
+  ;; Accumulates the polynomial-selected terms for one direction number.
+  (def- direction-xor ((v &i64-vec) (j i64) (i i64) (bits i64) (x i64)) -> i64
+    (if (fx= bits 0) x
+      (direction-xor v j (fx- i 1) (fxshr bits 1)
+        (if (fx= (fxand bits 1) 0) x (fxxor x (lane v (fx- j i)))))))
+
+  ;; Expands one Joe-Kuo row using its primitive polynomial recurrence.
+  (def- direction-row ((v !i64-vec) (base i64) (k i64) (degree i64) (bits i64) (init (list i64))) -> !i64-vec
+    (if (fx= k 32) v
+      (let* ((j (fx+ base k))
+             (x (if (fx< k degree) (fxshl (car init) (fx- 31 k))
+                   (let ((prev (lane v (fx- j degree))))
+                     (direction-xor v j (fx- degree 1) bits (fxxor prev (fxshr prev degree)))))))
+        (direction-row (put v j x) base (fx+ k 1) degree bits (if (null init) nil (cdr init))))))
+
+  ;; Builds only the direction columns required by the request.
+  (def- direction-rows ((v !i64-vec) (j i64) (dim i64) (rows (list (list i64)))) -> i64-vec
+    (if (fx= j dim) v
+      (let ((row (car rows)))
+        (direction-rows (direction-row v (fx* 32 j) 0 (car row) (car (cdr row)) (cdr (cdr row)))
+          (fx+ j 1) dim (cdr rows)))))
+
+  ;; Returns the dimension-major 32-bit direction table.
+  (def- directions ((dim i64)) -> i64-vec
+    (direction-rows (first-directions (i64-vec-make (fx* dim 32) 0) 0) 1 dim (directions-data)))
+
+  ;; Computes one coordinate directly from the binary Gray code of the starting index.
+  (def- gray-xor ((dirs i64-vec) (base i64) (g i64) (x i64)) -> i64
+    (if (fx= g 0) x
+      (gray-xor dirs (fx+ base 1) (fxshr g 1) (if (fx= (fxand g 1) 0) x (fxxor x (lane dirs base))))))
+
+  ;; Initializes the Sobol state for an arbitrary slice origin.
+  (def- gray-state ((v !i64-vec) (dirs i64-vec) (g i64) (j i64) (dim i64)) -> !i64-vec
+    (if (fx= j dim) v
+      (gray-state (put v j (gray-xor dirs (fx* j 32) g 0)) dirs g (fx+ j 1) dim)))
+
+  ;; Updates all coordinates with the Gray-code flip for the next row.
+  (def- next-state ((v !i64-vec) (dirs i64-vec) (c i64) (j i64) (dim i64)) -> !i64-vec
+    (if (fx= j dim) v
+      (next-state (put v j (fxxor (lane v j) (lane dirs (fx+ (fx* j 32) c)))) dirs c (fx+ j 1) dim)))
+
+  ;; Emits contiguous rows without rebuilding or copying the current point.
+  (def- points-loop ((out !f64-vec) (v !i64-vec) (dirs i64-vec) (index i64) (dim i64)
+                    (p i64) (j i64) (size i64)) -> f64-vec
+    (cond ((fx= p size) out)
+      ((fx= j dim) (points-loop out (next-state v dirs (s/sobol-gray-bit index) 0 dim) dirs (fx+ index 1) dim p 0 size))
+      (t (points-loop (put out p (f64* (f64 (lane v j)) 2.3283064365386963e-10)) v dirs index dim
+           (fx+ p 1) (fx+ j 1) size))))
+
+  ;; Returns a row-major Sobol slice on [0,1), including index zero's origin.
+  (def (dist-sobol-points a) ((dim int) (start int) (count int) (lim a)) -> (r/Result f64-vec str)
+    (if (and (fixnump dim) (fixnump start) (fixnump count) (bounded? dim 1 64) (bounded? start 0 4294967295)
+             (bounded? count 0 (fx/ 33554432 dim)) (fx<= count (fx- 4294967296 start))
+             (dist-size-ok? lim (if (fx= count 0) 0 (fx* dim (if (fx> count 32) count 32))) (fx* dim count)))
+      (if (fx= count 0) (r/Ok (f64-vec-make 0 0.0))
+        (let* ((d (fx+ dim 0)) (i (fx+ start 0)) (size (fx* dim count)) (dirs (directions d)))
+          (r/Ok (points-loop (f64-vec-make size 0.0)
+                  (gray-state (i64-vec-make d 0) dirs (fxxor i (fxshr i 1)) 0 d) dirs i d 0 0 size))))
+      (r/Err "sobol: invalid slice or limit")))
+
+  ;; Tests a covariance shape before any n*n work, using a portable dimensional ceiling.
+  (def- (matrix-ok? a) ((n i64) (cov f64-vec) (lim a)) -> bool
+    (and (fx>= n 1) (fx<= n 64) (fx= (len cov) (fx* n n))
+      (dist-size-ok? lim (fx* n n) (fx* n (fx* n n)))))
+
+  ;; Square roots of the covariance diagonal; zero flags an invalid diagonal.
+  (def- scales ((out !f64-vec) (cov f64-vec) (n i64) (i i64)) -> f64-vec
+    (if (fx= i n) out
+      (let ((x (at cov (fx* i (fx+ n 1)))))
+        (if (and (f64> x 0.0) (q/finite? x))
+          (scales (put out i (f64sqrt x)) cov n (fx+ i 1))
+          (f64-vec-make 0 0.0)))))
+
+  ;; Standardizes without multiplying the two scales (which can overflow or underflow).
+  (def- correlation ((x f64) (a f64) (b f64)) -> f64
+    (f64/ (f64/ x (q/max-f a b)) (q/min-f a b)))
+
+  ;; Reads a symmetric lower triangle, rejecting invalid off-diagonals before Cholesky.
+  (def- correlations ((out !f64-vec) (cov f64-vec) (sd f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((fx= i j) (correlations (put out (fx* i (fx+ n 1)) 1.0) cov sd n (fx+ i 1) 0))
+      (t
+       (let* ((ij (fx+ (fx* i n) j))
+              (ji (fx+ (fx* j n) i))
+              (a (at cov ij))
+              (b (at cov ji))
+              (x (correlation a (at sd i) (at sd j)))
+              (y (correlation b (at sd i) (at sd j))))
+         (cond
+           ((and (f64= a b) (f64< (q/abs-f x) 1.0))
+            (correlations (put (put out ij x) ji x) cov sd n i (fx+ j 1)))
+           ((and (q/finite? a) (q/finite? b) (f64< (q/abs-f x) 1.0) (f64< (q/abs-f y) 1.0)
+                 (f64< (q/abs-f (f64- a b)) (f64* 3.552713678800501e-15 (q/max-f (q/abs-f a) (q/abs-f b)))))
+            (let ((z (f64* 0.5 (f64+ x y))))
+              (correlations (put (put out ij z) ji z) cov sd n i (fx+ j 1))))
+           (t (f64-vec-make 0 0.0)))))))
+
+  ;; Centers before scaling, with a fallback when the finite subtraction overflows.
+  (def- centered ((x f64) (mu f64) (sd f64)) -> f64
+    (let ((d (f64- x mu)))
+      (if (or (q/finite? d) (not (q/finite? x))) (f64/ d sd) (f64- (f64/ x sd) (f64/ mu sd)))))
+
+  ;; Validates a vector of finite location parameters or observations.
+  (def- finite-vector? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v)) (and (q/finite? (at v i)) (finite-vector? v (fx+ i 1)))))
+
+  ;; Standardizes a validated vector in original coordinate order.
+  (def- standardize ((out !f64-vec) (x f64-vec) (mu f64-vec) (sd f64-vec) (i i64)) -> f64-vec
+    (if (fx= i (len sd)) out
+      (standardize (put out i (centered (at x i) (at mu i) (at sd i))) x mu sd (fx+ i 1))))
+
+  ;; Computes a product sum of factor entries and scores (or two factor rows).
+  (def- dot ((a &f64-vec) (b &f64-vec) (p i64) (q0 i64) (j i64) (k i64) (sum f64)) -> f64
+    (if (fx= j k) sum
+      (dot a b p q0 (fx+ j 1) k (f64+ sum (f64* (at a (fx+ p j)) (at b (fx+ q0 j)))))))
+
+  ;; Tail-aware normal interval mass. Near equal endpoints, the midpoint density retains small widths.
+  (def- normal-mass ((a f64) (b f64)) -> f64
+    (cond ((not (f64< a b)) 0.0)
+      ((f64< (f64* (f64- b a) (f64+ 1.0 (q/max-f (q/abs-f a) (q/abs-f b)))) 1e-6)
+       (f64* (f64- b a) (s/norm-pdf (f64+ a (f64* 0.5 (f64- b a))))))
+      ((f64> a 0.0) (f64- (s/norm-sf a) (s/norm-sf b)))
+      (t (f64- (s/norm-cdf b) (s/norm-cdf a)))))
+
+  ;; Inverts an interior interpolated probability without subtracting a tiny positive tail from one.
+  (def- truncated-score ((a f64) (b f64) (mass f64) (u f64)) -> f64
+    (let* ((right (f64> a 0.0))
+           (p (if right (f64+ (s/norm-sf b) (f64* (f64- 1.0 u) mass))
+                 (f64+ (s/norm-cdf a) (f64* u mass))))
+           (z (s/norm-inv-cdf (q/clamp-f p 4.9406564584124654e-324 0.9999999999999999))))
+      (if right (f64- 0.0 z) z)))
+
+  ;; Picks the remaining row with least conditional mass. Nonpositive pivots reject non-SPD input.
+  (def- pivot ((l &f64-vec) (used &i64-vec) (z &f64-vec) (lo f64-vec) (hi f64-vec) (n i64)
+               (k i64) (i i64) (best i64) (mass f64) (reorder bool)) -> i64
+    (cond ((fx= i n) best)
+      ((fx= (lane used i) 1) (pivot l used z lo hi n k (fx+ i 1) best mass reorder))
+      (t (let* ((base (fx* i n)) (v (f64- 1.0 (dot l l base base 0 k 0.0))))
+           (cond ((not (f64> v 0.0)) -1)
+             ((not reorder) i)
+             (t (let* ((sd (f64sqrt v)) (shift (dot l z base 0 0 k 0.0))
+                       (w (normal-mass (f64/ (f64- (at lo i) shift) sd) (f64/ (f64- (at hi i) shift) sd))))
+                  (if (f64< w mass) (pivot l used z lo hi n k (fx+ i 1) i w reorder)
+                    (pivot l used z lo hi n k (fx+ i 1) best mass reorder)))))))))
+
+  ;; Writes a Cholesky column in original row order without copying the working matrix.
+  (def- factor-column ((l !f64-vec) (cov f64-vec) (used &i64-vec) (n i64) (k i64)
+                       (p i64) (i i64) (sd f64)) -> !f64-vec
+    (if (fx= i n) l
+      (let* ((base (fx* i n))
+             (v (cond ((fx= i p) sd) ((fx= (lane used i) 1) 0.0)
+                  (t (f64/ (f64- (at cov (fx+ base p)) (dot l l base (fx* p n) 0 k 0.0)) sd)))))
+        (factor-column (put l (fx+ base k) v) cov used n k p (fx+ i 1) sd))))
+
+  ;; Greedy Genz ordering uses the median truncated score to plan subsequent pivots.
+  (def- factor-loop ((l !f64-vec) (cov f64-vec) (used !i64-vec) (ord !i64-vec) (z !f64-vec)
+                     (lo f64-vec) (hi f64-vec) (n i64) (k i64) (reorder bool) (independent bool)) -> (r/Result Factor str)
+    (if (fx= k n) (r/Ok (make-factor l ord independent))
+      (let ((p (pivot l used z lo hi n k 0 -1 2.0 reorder)))
+        (if (fx< p 0) (r/Err "dist: covariance is not positive definite")
+          (let* ((base (fx* p n)) (v (f64- 1.0 (dot l l base base 0 k 0.0))) (sd (f64sqrt v))
+                 (shift (if reorder (dot l z base 0 0 k 0.0) 0.0))
+                 (a (if reorder (f64/ (f64- (at lo p) shift) sd) 0.0))
+                 (b (if reorder (f64/ (f64- (at hi p) shift) sd) 0.0))
+                 (w (if reorder (normal-mass a b) 0.0))
+                 (score (if (f64> w 0.0) (truncated-score a b w 0.5) 0.0))
+                 ((next !f64-vec) (factor-column l cov used n k p 0 sd)))
+            (factor-loop next cov (put used p 1) (put ord k p) (put z k score)
+              lo hi n (fx+ k 1) reorder (and independent (f64= v 1.0))))))))
+
+  ;; Detects exact diagonal input, not a rounded-away Cholesky update of a tiny correlation.
+  (def- diagonal? ((cov f64-vec) (n i64) (i i64) (j i64)) -> bool
+    (cond ((fx= i n) t)
+      ((fx= j i) (diagonal? cov n (fx+ i 1) 0))
+      (t (and (f64= (at cov (fx+ (fx* i n) j)) 0.0) (diagonal? cov n i (fx+ j 1))))))
+
+  ;; Scales and factorizes a validated covariance; optionally optimizes the integration order.
+  (def- factorize ((cov f64-vec) (sd f64-vec) (lo f64-vec) (hi f64-vec) (n i64) (reorder bool)) -> (r/Result Factor str)
+    (let ((c (correlations (f64-vec-make (fx* n n) 0.0) cov sd n 0 0)))
+      (if (fx= (len c) 0) (r/Err "dist: covariance must be finite and symmetric positive definite")
+        (factor-loop (f64-vec-make (fx* n n) 0.0) c (i64-vec-make n 0) (i64-vec-make n 0)
+          (f64-vec-make n 0.0) lo hi n 0 reorder (diagonal? c n 0 0)))))
+
+  ;; Computes the next whitened residual for a log-density triangular solve.
+  (def- whiten ((z !f64-vec) (x f64-vec) (l f64-vec) (n i64) (i i64)) -> f64-vec
+    (if (fx= i n) z
+      (let* ((base (fx* i n)) (v (f64/ (f64- (at x i) (dot l z base 0 0 i 0.0)) (at l (fx+ base i)))))
+        (whiten (put z i v) x l n (fx+ i 1)))))
+
+  ;; Computes the log of the triangular determinant without multiplying scales.
+  (def- log-det-root ((l f64-vec) (sd f64-vec) (n i64) (i i64) (sum f64)) -> f64
+    (if (fx= n i) sum
+      (log-det-root l sd n (fx+ i 1) (f64+ sum (f64+ (m/log (at sd i)) (m/log (at l (fx* i (fx+ n 1)))))))))
+
+  ;; Recurs the gamma ratio in half-integer increments, avoiding subtraction at large df.
+  (def- log-gamma-steps ((df f64) (j i64) (n i64) (x f64)) -> f64
+    (if (fx>= j n) x
+      (let* ((k (f64 j)) (ratio (f64/ k df))
+             (v (if (q/finite? ratio) (q/log1p ratio) (f64- (m/log k) (m/log df)))))
+        (log-gamma-steps df (fx+ j 2) n (f64+ x v)))))
+
+  ;; Computes log Γ((df+n)/2) - log Γ(df/2) - (n/2) log(df/2).
+  (def- log-gamma-ratio ((df f64) (n i64)) -> f64
+    (if (fx= (fxand n 1) 0) (log-gamma-steps df 0 n 0.0)
+      (let* ((a (f64* 0.5 df))
+             (half (if (f64> df 512.0)
+                     (let ((u (f64/ 1.0 df))) (f64* u (f64+ -0.25 (f64* (f64* u u) (f64/ 1.0 24.0)))))
+                     (match (st/lgamma (f64+ a 0.5))
+                       ((r/Err _) (q/nan))
+                       ((r/Ok b) (match (st/lgamma a)
+                         ((r/Err _) (q/nan)) ((r/Ok c) (f64- (f64- b c) (f64* 0.5 (m/log a))))))))))
+        (log-gamma-steps df 1 n half))))
+
+  ;; Largest whitened magnitude, used for a norm that stays finite in log space.
+  (def- max-abs ((v f64-vec) (i i64) (acc f64)) -> f64
+    (if (fx= i (len v)) acc
+      (let ((x (at v i)))
+        (if (f64= x x) (max-abs v (fx+ i 1) (q/max-f acc (q/abs-f x))) (q/nan)))))
+
+  ;; Computes the squared norm after rescaling its largest entry to unity.
+  (def- norm-scaled ((v f64-vec) (a f64) (i i64) (sum f64)) -> f64
+    (if (fx= i (len v)) sum
+      (let ((u (f64/ (at v i) a))) (norm-scaled v a (fx+ i 1) (f64+ sum (f64* u u))))))
+
+  ;; Computes the t radial penalty without squaring huge residuals or canceling at large df.
+  (def- t-penalty ((z f64-vec) (df f64) (n i64)) -> f64
+    (let ((a (max-abs z 0 0.0)))
+      (cond ((f64= a 0.0) 0.0)
+        ((not (q/finite? a)) a)
+        (t (let* ((sum (norm-scaled z a 0 0.0)) (b (f64/ a (f64sqrt df))) (v (f64* (f64* b b) sum))
+                  (d (f64+ (f64* 0.5 df) (f64* 0.5 (f64 n)))))
+             (cond ((not (q/finite? v)) (f64* d (f64+ (f64* 2.0 (f64- (m/log a) (f64* 0.5 (m/log df)))) (m/log sum))))
+               ((f64= v 0.0) (f64* (f64* a a) (f64* sum (f64+ 0.5 (f64/ (f64* 0.5 (f64 n)) df)))))
+               (t (f64* d (q/log1p v)))))))))
+
+  ;; Allows legitimate underflow to a zero density, but never reports a NaN as Ok.
+  (def- log-density ((x f64-vec) (sd f64-vec) (l f64-vec) (df f64)) -> (r/Result f64 str)
+    (let* ((n (len sd)) (z (whiten (f64-vec-make n 0.0) x l n 0))
+           (base (f64+ (f64* (f64 n) 0.91893853320467274178) (log-det-root l sd n 0 0.0)))
+           (v (if (f64= df 0.0) (f64- (f64* -0.5 (dot z z 0 0 0 n 0.0)) base)
+                 (f64- (f64- (log-gamma-ratio df n) base) (t-penalty z df n)))))
+      (if (and (f64= v v) (not (f64= v (q/inf)))) (r/Ok v) (r/Err "dist: log-density is not representable"))))
+
+  ;; Positive df with a representable half shape for the univariate gamma kernel.
+  (def- df-ok? ((df f64)) -> bool (and (q/finite? df) (f64> (f64* 0.5 df) 0.0)))
+
+  ;; Shared density dispatch before the Cholesky solve.
+  (def- (logpdf a) ((x f64-vec) (mu f64-vec) (cov f64-vec) (df f64) (lim a)) -> (r/Result f64 str)
+    (let ((n (len mu)))
+      (if (not (and (matrix-ok? n cov lim) (fx= (len x) n) (finite-vector? x 0) (finite-vector? mu 0)))
+        (r/Err "dist: invalid location, observation, covariance shape, or limits")
+        (let ((sd (scales (f64-vec-make n 0.0) cov n 0)))
+          (if (fx= (len sd) 0) (r/Err "dist: invalid covariance diagonal")
+            (match (factorize cov sd x x n nil)
+              ((r/Err e) (r/Err e))
+              ((r/Ok f) (log-density (standardize (f64-vec-make n 0.0) x mu sd 0) sd (factor-l f) df))))))))
+
+  ;; Multivariate normal log-density for a row-major SPD covariance.
+  (def (dist-mvn-logpdf a) ((x f64-vec) (mu f64-vec) (cov f64-vec) (lim a)) -> (r/Result f64 str)
+    (logpdf x mu cov 0.0 lim))
+
+  ;; Converts a checked log-density to a representable density.
+  (def- pdf-value ((logp (r/Result f64 str))) -> (r/Result f64 str)
+    (match logp ((r/Err e) (r/Err e))
+      ((r/Ok x) (let ((v (m/exp x))) (if (q/finite? v) (r/Ok v) (r/Err "dist: density overflow"))))))
+
+  ;; Multivariate normal density, with underflow rounded to zero.
+  (def (dist-mvn-pdf a) ((x f64-vec) (mu f64-vec) (cov f64-vec) (lim a)) -> (r/Result f64 str)
+    (pdf-value (dist-mvn-logpdf x mu cov lim)))
+
+  ;; Multivariate t log-density; the matrix is the scale, not the covariance.
+  (def (dist-mvt-logpdf a) ((x f64-vec) (mu f64-vec) (scale f64-vec) (df f64) (lim a)) -> (r/Result f64 str)
+    (if (df-ok? df) (logpdf x mu scale df lim) (r/Err "dist: invalid degrees of freedom")))
+
+  ;; Multivariate t density, with underflow rounded to zero.
+  (def (dist-mvt-pdf a) ((x f64-vec) (mu f64-vec) (scale f64-vec) (df f64) (lim a)) -> (r/Result f64 str)
+    (pdf-value (dist-mvt-logpdf x mu scale df lim)))
+
+  ;; Atan series on [-sqrt(2)+1,sqrt(2)-1], evaluated backwards to avoid alternating-sum error.
+  (def- atan-series ((z f64) (k i64) (sum f64)) -> f64
+    (if (fx< k 0) sum
+      (atan-series z (fx- k 1) (f64- (f64/ 1.0 (f64 (fx+ 1 (fx* 2 k)))) (f64* z sum)))))
+
+  ;; Arcsine uses a bounded atan argument and a complementary angle near unity.
+  (def- angle ((rho f64)) -> f64
+    (let* ((x (q/abs-f rho)) (a (f64/ x (f64+ 1.0 (f64sqrt (f64* (f64- 1.0 x) (f64+ 1.0 x))))))
+           (rotate (f64> a 0.41421356237309503)) (z (if rotate (f64/ (f64- a 1.0) (f64+ a 1.0)) a))
+           (v (f64* 2.0 (f64+ (if rotate 0.78539816339744830962 0.0) (f64* z (atan-series (f64* z z) 22 0.0))))))
+      (if (f64< rho 0.0) (f64- 0.0 v) v)))
+
+  ;; Student-t one-sided probability, including an exactly infinite box endpoint.
+  (def- student-tail ((x f64) (df f64)) -> f64
+    (if (f64= x (q/inf)) 0.0 (st/student-tail x df)))
+
+  ;; Student-t marginal interval with direct tails on the side of smaller mass.
+  (def- student-mass ((a f64) (b f64) (df f64)) -> f64
+    (cond ((not (f64< a b)) 0.0)
+      ((not (f64< a 0.0)) (f64- (student-tail a df) (student-tail b df)))
+      ((not (f64> b 0.0)) (f64- (student-tail (f64- 0.0 b) df) (student-tail (f64- 0.0 a) df)))
+      (t (f64- 1.0 (f64+ (student-tail (f64- 0.0 a) df) (student-tail b df))))))
+
+  ;; Angular form of Plackett's correlation derivative. Half angles remove cancellation at |rho|=1.
+  (def- angular-kernel ((x f64) (y f64) (df f64) (theta f64)) -> f64
+    (let* ((a (f64+ 0.78539816339744830962 (f64* 0.5 theta)))
+           (b (f64- 0.78539816339744830962 (f64* 0.5 theta)))
+           (plus (f64* 0.5 (f64+ x y))) (minus (f64* 0.5 (f64- x y)))
+           (w (if (f64= plus 0.0) 0.0 (f64/ plus (m/sin a))))
+           (z (if (f64= minus 0.0) 0.0 (f64/ minus (m/sin b))))
+           (v (f64+ (f64* w w) (f64* z z))))
+      (if (f64= df 0.0) (m/exp (f64* -0.5 v))
+        (m/exp (f64* (f64* -0.5 df) (q/log1p (f64/ v df)))))))
+
+  ;; One Simpson segment; recursive refinement always shrinks the interval and has a hard depth budget.
+  (def- simpson ((a f64) (b f64) (fa f64) (fm f64) (fb f64)) -> f64
+    (f64* (f64/ (f64- b a) 6.0) (f64+ (f64+ fa fb) (f64* 4.0 fm))))
+
+  ;; Integrates the smooth angular kernel with Richardson correction.
+  (def- refine ((f (fn (f64) f64)) (a f64) (b f64) (fa f64) (fm f64) (fb f64) (old f64) (tol f64) (depth i64)) -> f64
+    (let* ((c (f64* 0.5 (f64+ a b))) (fl (f (f64* 0.5 (f64+ a c)))) (fr (f (f64* 0.5 (f64+ c b))))
+           (left (simpson a c fa fl fm)) (right (simpson c b fm fr fb)) (sum (f64+ left right)) (err (f64- sum old)))
+      (if (or (fx= depth 0) (f64< (q/abs-f err) (f64* 15.0 tol))) (f64+ sum (f64/ err 15.0))
+        (f64+ (refine f a c fa fl fm left (f64* 0.5 tol) (fx- depth 1))
+          (refine f c b fm fr fb right (f64* 0.5 tol) (fx- depth 1))))))
+
+  ;; Evaluates a smooth quadrature segment with a fixed absolute error budget.
+  (def- integrate-segment ((f (fn (f64) f64)) (a f64) (b f64) (tol f64)) -> f64
+    (if (f64= a b) 0.0
+      (let* ((fa (f a)) (fb (f b)) (fm (f (f64* 0.5 (f64+ a b)))))
+        (refine f a b fa fm fb (simpson a b fa fm fb) tol 20))))
+
+  ;; Normal quadrature anchors at independence; it never integrates through a singular endpoint.
+  (def- integrate-normal-angle ((x f64) (y f64) (rho f64)) -> f64
+    (let ((f (lambda ((theta f64)) -> f64 (angular-kernel x y 0.0 theta))))
+      (f64* 0.15915494309189533577 (integrate-segment f 0.0 (angle rho) 2e-14))))
+
+  ;; In the angle measured from a degenerate t endpoint, only one score is singular.
+  (def- student-beta ((d f64) (regular f64) (df f64) (beta f64)) -> f64
+    (if (and (not (f64= d 0.0)) (f64= beta 0.0)) 0.0
+      (let* ((scale (f64sqrt df))
+             (z (if (f64= d 0.0) 0.0 (f64/ (f64/ d (m/sin beta)) scale)))
+             (u (f64/ (f64/ regular (m/cos beta)) scale)) (v (f64+ (f64* u u) (f64* z z))))
+        (m/exp (f64* (f64* -0.5 df) (q/log1p v))))))
+
+  ;; Resolve beta ~ |d| before geometric widening. Each later interval has hi/lo <= 2,
+  ;; so Simpson cannot step over the shrinking layer. The 1e-15 floor bounds lost area by 1e-15.
+  (def- beta-segments ((f (fn (f64) f64)) (lo f64) (hi f64) (width f64) (sum f64)) -> f64
+    (let ((v (f64+ sum (integrate-segment f lo hi 2e-16))))
+      (if (f64= hi width) v
+        (beta-segments f hi (q/min-f width (f64* 2.0 hi)) width v))))
+
+  ;; Plackett's t derivative integrates from the nearest exact degenerate copula.
+  (def- integrate-student-angle ((x f64) (y f64) (rho f64) (df f64) (positive bool)) -> f64
+    (let* ((a (f64* 0.5 x)) (b (f64* 0.5 y)) (sum (f64+ a b)) (diff (f64- a b))
+           (d (if positive diff sum)) (regular (if positive sum diff))
+           (width (f64- 0.78539816339744830962 (f64* 0.5 (angle (q/abs-f rho)))))
+           (f (lambda ((beta f64)) -> f64 (student-beta d regular df beta)))
+           (v (if (f64= d 0.0) (integrate-segment f 0.0 width 2e-14)
+                (beta-segments f 0.0 (q/min-f width (q/max-f 1e-15 (q/abs-f d))) width 0.0))))
+      (f64* (if positive -0.31830988618379067154 0.31830988618379067154) v)))
+
+  ;; Bivariate standard lower quadrant, including t's non-independent zero-correlation case.
+  ;; For t, anchor at the nearest exact degenerate correlation and integrate Plackett's derivative.
+  (def dist-elliptical-cdf2 ((x f64) (y f64) (rho f64) (df f64)) -> (r/Result f64 str)
+    (cond ((not (and (q/finite? x) (q/finite? y) (f64< (q/abs-f rho) 1.0) (or (f64= df 0.0) (df-ok? df))))
+           (r/Err "dist: invalid bivariate parameters"))
+      ((and (f64= x 0.0) (f64= y 0.0)) (r/Ok (f64+ 0.25 (f64* (angle rho) 0.15915494309189533577))))
+      (t (let* ((normal (f64= df 0.0)) (minus (q/inf)) (lo (f64- 0.0 minus))
+                (u (if normal (s/norm-cdf x) (student-mass lo x df)))
+                (v (if normal (s/norm-cdf y) (student-mass lo y df)))
+                (low (q/max-f 0.0 (f64- (f64+ u v) 1.0))) (high (q/min-f u v))
+                (positive (f64> rho 0.0))
+                (baseline (cond (normal (f64* u v)) (positive high) (t low)))
+                (correction (if normal (integrate-normal-angle x y rho) (integrate-student-angle x y rho df positive)))
+                (p (f64+ baseline correction)))
+           (if (and (q/finite? p) (q/finite? u) (q/finite? v)) (r/Ok (q/clamp-f p low high))
+             (r/Err "dist: bivariate probability is not representable"))))))
+
+  ;; Rejects NaNs and reversed raw bounds; equal bounds are tracked separately.
+  (def- bounds-ok? ((lo f64-vec) (hi f64-vec) (i i64)) -> bool
+    (or (fx= i (len lo))
+      (let ((a (at lo i)) (b (at hi i)))
+        (and (or (f64< a b) (f64= a b)) (bounds-ok? lo hi (fx+ i 1))))))
+
+  ;; Detects boxes with no volume, including rounded standardized bounds.
+  (def- empty? ((lo f64-vec) (hi f64-vec) (i i64)) -> bool
+    (and (fx< i (len lo))
+      (or (f64= (at lo i) (at hi i)) (empty? lo hi (fx+ i 1)))))
+
+  ;; Infinite endpoints need no scaling even when a mixture quantile rounds to zero.
+  (def- scale-bound ((x f64) (scale f64)) -> f64
+    (if (q/finite? x) (f64* x scale) x))
+
+  ;; Exact product for independent normals, or a conditional product for diagonal Student-t scale.
+  (def- product-mass ((lo f64-vec) (hi f64-vec) (scale f64) (j i64) (w f64)) -> f64
+    (if (fx= j (len lo)) w
+      (product-mass lo hi scale (fx+ j 1) (f64* w (normal-mass (scale-bound (at lo j) scale) (scale-bound (at hi j) scale))))))
+
+  ;; Maps shifted 32-bit integers to cell midpoints, excluding inverse-CDF endpoints.
+  (def- coordinate ((state &i64-vec) (shift &i64-vec) (j i64)) -> f64
+    (f64* 2.3283064365386963e-10 (f64+ 0.5 (f64 (fxxor (lane state j) (lane shift j))))))
+
+  ;; Genz separation of variables: accumulate interval widths and draw truncated conditional scores.
+  (def- sov ((l f64-vec) (order i64-vec) (lo f64-vec) (hi f64-vec) (state &i64-vec) (shift &i64-vec)
+             (z !f64-vec) (n i64) (k i64) (scale f64) (w f64)) -> !f64-vec
+    (let* ((p (lane order k)) (base (fx* p n)) (mu (dot l z base 0 0 k 0.0))
+           (s0 (at l (fx+ base k))) (a (f64/ (f64- (scale-bound (at lo p) scale) mu) s0))
+           (b (f64/ (f64- (scale-bound (at hi p) scale) mu) s0)) (mass (normal-mass a b)) (next (f64* w mass)))
+      (if (or (fx= (fx+ k 1) n) (f64= next 0.0)) (put z n next)
+        (sov l order lo hi state shift (put z k (truncated-score a b mass (coordinate state shift k))) n (fx+ k 1) scale next))))
+
+  ;; Inverts the unsaturated chi-squared tail by Newton updates with a relative step safeguard.
+  (def- chi-newton ((u f64) (df f64) (a f64) (norm f64) (x f64) (left i64)) -> f64
+    (if (or (fx= left 0) (not (f64> x 0.0)) (not (q/finite? x))) (q/nan)
+      (let* ((upper (f64> u 0.5)) (v (f64* 2.0 x))
+             (p (if upper (st/chi2-tail v df) (match (st/chi2-cdf v df) ((r/Ok w) w) ((r/Err _) (q/nan)))))
+             (res (if upper (f64- (f64- 1.0 u) p) (f64- p u)))
+             (deriv (m/exp (f64- (f64- (f64* (f64- a 1.0) (m/log x)) x) norm)))
+             (delta (f64/ res deriv))
+             (next (f64- x (q/clamp-f delta (f64* -3.0 x) (f64* 0.75 x)))))
+        (cond ((not (q/finite? delta)) (q/nan))
+          ((f64< (q/abs-f delta) (f64* 4e-14 x)) (f64sqrt (f64/ next a)))
+          (t (chi-newton u df a norm next (fx- left 1)))))))
+
+  ;; Initializes the chi-square Newton solve with Wilson-Hilferty, or a small-tail power law.
+  (def- chi-start ((u f64) (df f64) (norm f64)) -> f64
+    (let* ((a (f64* 0.5 df)) (s0 (f64/ 1.0 (f64* 3.0 (f64sqrt a))))
+           (w (f64+ (f64- 1.0 (f64* s0 s0)) (f64* s0 (s/norm-inv-cdf u))))
+           (x (if (f64> w 0.0) (f64* a (f64* w (f64* w w)))
+                (m/exp (f64/ (f64+ (f64+ (m/log u) norm) (m/log a)) a)))))
+      (chi-newton u df a norm x 14)))
+
+  ;; The last QMC coordinate controls the common chi-squared radial scale for Student-t.
+  (def- mixture-scale ((df f64) (norm f64) (u f64)) -> f64
+    (cond ((f64= df 0.0) 1.0)
+      ((f64= df 2.0) (f64sqrt (f64- 0.0 (q/log1p (f64- 0.0 u)))))
+      ((f64> df 1e9)
+       (let* ((z (s/norm-inv-cdf u)) (h (f64/ 0.4714045207910317 (f64sqrt df)))
+              (v (f64+ (f64- 1.0 (f64* h h)) (f64* h z))))
+         (f64* v (f64sqrt v))))
+      (t (let ((x (chi-start u df norm)))
+           (if (q/finite? x) x
+             (match (st/chi2-ppf u df) ((r/Ok z) (f64sqrt (f64/ z df))) ((r/Err _) (q/nan))))))))
+
+  ;; Hoists the gamma normalizer outside all randomized integration loops.
+  (def- gamma-norm ((df f64)) -> f64
+    (if (and (f64> df 0.0) (not (f64> df 1e9)))
+      (match (st/lgamma (f64* 0.5 df)) ((r/Ok v) v) ((r/Err _) (q/nan))) 0.0))
+
+  ;; A nonzero xorshift32 stream yields reproducible digital shift masks.
+  (def- next-mask ((seed i64)) -> i64
+    (let* ((a (fxand 4294967295 (fxxor seed (fxshl seed 13)))) (b (fxxor a (fxshr a 17))))
+      (fxand 4294967295 (fxxor b (fxshl b 5)))))
+
+  ;; Fills one independent shift vector and returns the PRNG state for the next replicate.
+  (def- make-shift ((v !i64-vec) (d i64) (j i64) (seed i64)) -> (values i64-vec i64)
+    (if (fx= j d) (values v seed)
+      (let ((x (next-mask seed))) (make-shift (put v j x) d (fx+ j 1) x))))
+
+  ;; Processes one shift sequentially with reusable state and score buffers.
+  (def- integrate-rows ((f Factor) (lo f64-vec) (hi f64-vec) (df f64) (norm f64) (dirs i64-vec) (shift i64-vec)
+                       (state !i64-vec) (z !f64-vec) (n i64) (d i64) (j i64) (count i64) (sum f64)) -> f64
+    (let ((scale (mixture-scale df norm (coordinate state shift (fx- d 1)))))
+      (if (not (q/finite? scale)) (q/nan)
+        (let* (((scratch !f64-vec) (if (factor-independent f) (put z n (product-mass lo hi scale 0 1.0))
+                                     (sov (factor-l f) (factor-order f) lo hi state shift z n 0 scale 1.0)))
+               (next (f64+ sum (at scratch n))))
+          (cond ((not (q/finite? next)) next)
+            ((fx= (fx+ j 1) count) (f64/ next (f64 count)))
+            (t (integrate-rows f lo hi df norm dirs shift (next-state state dirs (s/sobol-gray-bit j) 0 d) scratch
+                 n d (fx+ j 1) count next)))))))
+
+  ;; Combines shift replicates with online mean and unbiased variance of their mean.
+  (def- integrate-shifts ((f Factor) (lo f64-vec) (hi f64-vec) (df f64) (norm f64) (dirs i64-vec) (n i64) (d i64)
+                         (count i64) (shifts i64) (k i64) (seed i64) (mean f64) (m2 f64)) -> (r/Result DistEstimate str)
+    (if (fx> k shifts)
+      (r/Ok (make-distestimate (q/clamp-f mean 0.0 1.0) (f64sqrt (f64/ (q/max-f 0.0 m2) (f64 (fx* shifts (fx- shifts 1)))))))
+      (bind ((shift i64-vec) (next i64)) (make-shift (i64-vec-make d 0) d 0 seed)
+        (let* ((p (integrate-rows f lo hi df norm dirs shift (i64-vec-make d 0) (f64-vec-make (fx+ n 1) 0.0) n d 0 count 0.0))
+               (delta (f64- p mean)) (center (f64+ mean (f64/ delta (f64 k)))))
+          (if (q/finite? p) (integrate-shifts f lo hi df norm dirs n d count shifts (fx+ k 1) next center (f64+ m2 (f64* delta (f64- p center))))
+            (r/Err "dist: integration is not representable"))))))
+
+  ;; Exact two-dimensional orthant sign (zero for any non-orthant bound).
+  (def- orthant ((a f64) (b f64)) -> f64
+    (cond ((and (f64= b 0.0) (f64= a (f64- 0.0 (q/inf)))) 1.0)
+      ((and (f64= a 0.0) (f64= b (q/inf))) -1.0)
+      (t 0.0)))
+
+  ;; Evaluates lower-dimensional and independent special cases before randomized integration.
+  (def- (box-probability a) ((f Factor) (cov f64-vec) (sd f64-vec) (lo f64-vec) (hi f64-vec) (df f64)
+                            (n i64) (count i64) (shifts i64) (seed i64) (lim a)) -> (r/Result DistEstimate str)
+    (cond
+      ((empty? lo hi 0) (r/Ok (make-distestimate 0.0 0.0)))
+      ((fx= n 1) (let ((p (if (f64= df 0.0) (normal-mass (at lo 0) (at hi 0)) (student-mass (at lo 0) (at hi 0) df))))
+                   (if (q/finite? p) (r/Ok (make-distestimate (q/clamp-f p 0.0 1.0) 0.0)) (r/Err "dist: marginal probability is not representable"))))
+      ((and (f64= df 0.0) (factor-independent f)) (r/Ok (make-distestimate (product-mass lo hi 1.0 0 1.0) 0.0)))
+      (t
+       (let* ((sign (if (fx= n 2) (f64* (orthant (at lo 0) (at hi 0)) (orthant (at lo 1) (at hi 1))) 0.0))
+              (d
+                (cond
+                  ((f64= df 0.0) (fx- n 1))
+                  ((factor-independent f) 1)
+                  (t n))))
+         (cond ((not (f64= sign 0.0))
+                (r/Ok (make-distestimate (f64+ 0.25 (f64* 0.15915494309189533577 (angle (f64* sign (correlation (at cov n) (at sd 0) (at sd 1)))))) 0.0)))
+           ((not (dist-size-ok? lim (fx* d 32) (fx+ (fx* n (fx* n n)) (fx* n (fx* count shifts))))) (r/Err "dist: integration exceeds resource budget"))
+           (t (integrate-shifts f lo hi df (gamma-norm df) (directions d) n d count shifts 1 seed 0.0 0.0)))))))
+
+  ;; Picks the lexicographically smaller of a centered box and its reflection.
+  (def- reflect? ((lo f64-vec) (hi f64-vec) (j i64)) -> bool
+    (if (fx= j (len lo)) nil
+      (let ((a (at lo j)) (b (f64- 0.0 (at hi j))))
+        (cond ((f64> a b) t) ((f64< a b) nil) (t (reflect? lo hi (fx+ j 1)))))))
+
+  ;; Flips bound signs, canonicalizing both IEEE zeros for reproducible arithmetic.
+  (def- negate-bounds ((out !f64-vec) (v f64-vec) (j i64)) -> f64-vec
+    (if (fx= j (len v)) out
+      (negate-bounds (put out j (f64- 0.0 (at v j))) v (fx+ j 1))))
+
+  ;; Factors a box in canonical orientation, which makes reflected QMC estimates identical.
+  (def- (canonical-box a) ((lo f64-vec) (hi f64-vec) (cov f64-vec) (sd f64-vec) (df f64)
+                           (n i64) (count i64) (shifts i64) (seed i64) (lim a)) -> (r/Result DistEstimate str)
+    (let* ((flip (reflect? lo hi 0))
+           (l (if flip (negate-bounds (f64-vec-make n 0.0) hi 0) lo))
+           (h (if flip (negate-bounds (f64-vec-make n 0.0) lo 0) hi)))
+      (match (factorize cov sd l h n (not (empty? l h 0)))
+        ((r/Err e) (r/Err e))
+        ((r/Ok f) (box-probability f cov sd l h df n count shifts seed lim)))))
+
+  ;; Validates raw bounds, parameters and integer work controls before entering the CDF core.
+  (def- (box-cdf a) ((lo f64-vec) (hi f64-vec) (mu f64-vec) (cov f64-vec) (df f64)
+                     (count int) (shifts int) (seed int) (lim a)) -> (r/Result DistEstimate str)
+    (let ((n (len mu)))
+      (if (not (and (matrix-ok? n cov lim) (fx= n (len lo)) (fx= n (len hi)) (finite-vector? mu 0) (bounds-ok? lo hi 0)
+                    (fixnump count) (fixnump shifts) (bounded? count 1 1048576) (fx= (fxand count (fx- count 1)) 0) (bounded? shifts 2 64) (fixnump seed)))
+        (r/Err "dist: invalid box, power-of-two point count, shift count, seed, or limits")
+        (let* ((sd (scales (f64-vec-make n 0.0) cov n 0)) (mask (fxand (fxxor seed (fxshr seed 32)) 4294967295)))
+          (if (fx= (len sd) 0) (r/Err "dist: invalid covariance diagonal")
+            (let* ((a (standardize (f64-vec-make n 0.0) lo mu sd 0)) (b (standardize (f64-vec-make n 0.0) hi mu sd 0)))
+              (canonical-box a b cov sd df n (fx+ count 0) (fx+ shifts 0) (if (fx= mask 0) 2654435769 mask) lim)))))))
+
+  ;; Normal box probability and between-shift standard error (zero for analytic cases).
+  (def (dist-mvn-cdf a) ((lo f64-vec) (hi f64-vec) (mu f64-vec) (cov f64-vec) (count int) (shifts int) (seed int) (lim a)) -> (r/Result DistEstimate str)
+    (box-cdf lo hi mu cov 0.0 count shifts seed lim))
+
+  ;; Student-t box probability; its scale matrix, not covariance, defines the elliptical shape.
+  (def (dist-mvt-cdf a) ((lo f64-vec) (hi f64-vec) (mu f64-vec) (scale f64-vec) (df f64)
+                        (count int) (shifts int) (seed int) (lim a)) -> (r/Result DistEstimate str)
+    (if (df-ok? df) (box-cdf lo hi mu scale df count shifts seed lim) (r/Err "dist: invalid degrees of freedom"))))

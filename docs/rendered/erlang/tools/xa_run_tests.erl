@@ -2737,6 +2737,8 @@ xrt_fmt_check_bench_files() ->
         "bench/orbital/run.aln",
         "bench/geodesy/alien_arm.aln",
         "bench/geodesy/run.aln",
+        "bench/dist_copula/run.aln",
+        "bench/dist_copula/alien_arm.aln",
         "bench/prox_opt/alien_arm.aln",
         "bench/prox_opt/run.aln",
         "bench/mini_alien.aln",
@@ -2884,6 +2886,8 @@ xrt_fmt_check_test_files() ->
         "tests/exp_geodesy_test.aln",
         "tests/exp_geodesy_edge_test.aln",
         "tests/exp_geodesy_regress_test.aln",
+        "tests/exp_dist_copula_test.aln",
+        "tests/exp_dist_copula_edge_test.aln",
         "tests/exp_prox_opt_test.aln",
         "tests/exp_prox_opt_edge_test.aln",
         "tests/compiler/p10_phi_clo_sroa_test.aln",
@@ -3926,6 +3930,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-milp-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["milp"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-dist-copula-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["dist_copula"]),
             EnvS,
             Wd,
             nil
