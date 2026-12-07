@@ -485,7 +485,9 @@
 ;; `m/result`. Behind a hole head `(,ty p0)`, a call form `p0` is a predicate only as the compiler's
 ;; `xa-mtp-ret-refined-p` reads one (`xae-mtp-pred-call-p`), whether or not it mentions `result`, else a type argument
 ;; read with `xae-mtp-rw-rtype`: rewritten as code, `(Box i64)` met a parameter `Box`, `(list i64)` a private `i64`, and
-;; `(Box Result)` or `(i64 result (pos-p result))` crashed. A record is no `(T pred)`.
+;; `(Box Result)` or `(i64 result (pos-p result))` crashed. A record is no `(T pred)`. A container return that is no
+;; `(T pred)`, including one whose element types reach a spec reading `result` (`xae-t12-mod-ctr-spec-p`), goes through
+;; `xae-mtp-rw-rtype` too: read as a plain type, `-> (vec (i64 p (pos-p p)))` left the module helper bare.
 (def xae-mtp-rw-ret (rawret sc mlex env)
   (if (xae-mtp-hole-p rawret)
     (xae-mtp-hole rawret mlex env)
@@ -527,9 +529,9 @@
                   (xae-mtp-rw-type rawret mlex env))
                  ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
                       (equal ts "map") (equal ts "!map") (equal ts "pair") (equal ts "future"))
-                  (if (or has-res (xae-ret-pred-head-p p0))
+                  (if (and (or has-res (xae-ret-pred-head-p p0)) (not (xae-t12-mod-ctr-spec-p rawret tpset env)))
                     (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 rsc mlex env))
-                    (xae-mtp-rw-type rawret mlex env)))
+                    (xae-mtp-rw-rtype rawret mlex env rsc)))
                  (t
                   (let ((ar (xae-mod-lookup-type-arity ts typs aliases modmap)))
                     (cond
@@ -1150,7 +1152,10 @@
 ;; form, never a quoted datum, or a `result` that no type parameter or 0-arity type hides) is a refinement whose head
 ;; keeps the parameters and `result` in scope too, as the compiler's `xa-mod-rw-ret-sig` reads it: qualified with an
 ;; empty scope, a parameter `lim` read by `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`.
-;; A record return keeps that scope for its field specs (`xae-mod-rw-type-lex`).
+;; A record return keeps that scope for its field specs (`xae-mod-rw-type-lex`), and so does a container return, whose
+;; element specs read `lim` in `-> (vec (i64 p (funcall lim p)))`; a container whose element types reach a spec
+;; (`xae-t12-mod-ctr-spec-p`) is that type even when the spec reads `result`: as a predicate, `(i64 p (> p (len result)))`
+;; had its binder `p` qualified like a module helper.
 (def xae-mod-rw-ret-sig (rawret lex env)
   (let* ((typs (xae-mod-all-types-map env))
          (aliases (at env 5))
@@ -1186,9 +1191,9 @@
                 (xae-mod-rw-type rawret tpset env))
                ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
                     (equal ts "map") (equal ts "!map") (equal ts "pair") (equal ts "future"))
-                (if (or has-res (xae-ret-pred-head-p p0))
+                (if (and (or has-res (xae-ret-pred-head-p p0)) (not (xae-t12-mod-ctr-spec-p rawret tpset env)))
                   (list (xae-mod-rw-type t0 tpset env) (xae-mod-rw-expr p0 (put lex "result" t) env))
-                  (xae-mod-rw-type rawret tpset env)))
+                  (xae-mod-rw-type-lex rawret tpset env (put lex "result" t))))
                (t
                 (let ((ar (xae-mod-lookup-type-arity ts typs aliases modmap)))
                   (cond
