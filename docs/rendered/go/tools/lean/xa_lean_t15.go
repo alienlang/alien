@@ -4072,6 +4072,7 @@ func xalT15Rounds(forms any, gt any, n int64) any {
 		(_o(xalT15ChkOverlap(mapKeys(alAt(gt, 0)), gt)))(
 			_i(xalT15ChkAllInsts(mapKeys(alAt(gt, 2)), gt)),
 			gens(xalT15CollectGens(forms, gt, map[any]any{})),
+			_a(func() any { if (n == 0) { return xat9AuditT15Gens(forms, gens) }; return alCons(true, nil) }()),
 		),
 		func() any {
 			gt2 := xalT15Gt(

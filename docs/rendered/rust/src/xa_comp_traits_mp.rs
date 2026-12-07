@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 237 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2575,9 +2575,35 @@ pub fn xa_trmp_chk_gcons_eq(eqs: Val, benv: Val, tps: Val, ctx: Val, fname: Val)
     }
 }
 
+/// True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`.
+pub fn xa_trmp_skolems_bound_p(stk: Val, tps: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if x.is_none() {
+            xa_trmp_skolems_bound_p(rem, tps)
+        } else if symbolp(x) {
+            let nm = string_downcase(x.to_string());
+            if (al_truthy(&(string_eq_at(nm, 0, xa_trat_skolem_pfx()))) && (xa_sb_has_p(nm, tps)).is_none()) {
+                None
+            } else {
+                xa_trmp_skolems_bound_p(rem, tps)
+            }
+        } else if pairp(x) {
+            xa_trmp_skolems_bound_p(cons(head(x), cons(tail(x), rem)), tps)
+        } else {
+            xa_trmp_skolems_bound_p(rem, tps)
+        }
+    }
+}
+
 /// Resolves a call of a constrained generic to its monomorphized instance (or, inside a check copy, to the
 /// callee's check copy): Wave-T11 unification, or checked matching when the generic carries `:where`
 /// multi-parameter or equality constraints; then the expected type fixes still-unbound (return-only) parameters.
+/// In abstract mode (`__xat__chk`), preserves associated-type and return-only return types via `__xa_uniq` so `gtyp`
+/// never erases unbound callee Skolem or return-only parameters to gradual `any`.
 pub fn xa_trmp_rw_generic(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: Val) -> Val {
     let g = tail(xa_avl_get(concat("g:", hn), ctx));
     let ps = nth(2, g);
@@ -2615,7 +2641,36 @@ pub fn xa_trmp_rw_generic(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: 
     if al_truthy(&(xa_tr_abs_p(tps))) {
         let _en = xa_tr_chk_entail(cps, tyargs, tps, ctx, hn);
         let _mu = xa_trmp_chk_gcons(mu, eqs, benv, tps, ctx, hn);
-        vec![cons(string_to_symbol(xa_tr_chk_name(hn)), args), rty, st]
+        let call = cons(string_to_symbol(xa_tr_chk_name(hn)), args);
+        let need_ty = if al_truthy(&(rty)) {
+            if al_truthy(&(nth(3, g))) {
+                if (!(pairp(rty) && symbolp(head(rty)) && (string_downcase(head(rty).to_string()) == "values"))) {
+                    if al_truthy(&(xa_trmp_skolems_bound_p(vec![rty], tps))) {
+                        al_or(
+                            xa_trat_has_proj_p(nth(4, g), ctx),
+                            || (!(xa_trmp_ret_only_set(nth(10, g), xa_trmp_ptys(ps, None), ctx, None)).is_none())
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        vec![
+            if al_truthy(&(need_ty)) {
+                vec![sym("__xa_uniq"), None, call, vec![sym("quote"), rty]]
+            } else {
+                call
+            },
+            rty,
+            st
+        ]
     } else {
         let idents = xa_tr_cp_idents(tyargs, cps, hn, None);
         let _im = xa_tr_chk_impls(cps, tyargs, ctx);
