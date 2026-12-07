@@ -1730,7 +1730,8 @@
 
 ;; Static benchmark source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-bench-files ()
-  (list "bench/ssm/alien_arm.aln" "bench/ssm/run.aln"
+  (list "bench/pgm/alien_arm.aln" "bench/pgm/run.aln"
+        "bench/ssm/alien_arm.aln" "bench/ssm/run.aln"
         "bench/ecc/alien_arm.aln" "bench/ecc/run.aln"
         "bench/orbital/alien_arm.aln" "bench/orbital/run.aln"
         "bench/cas_poly/alien_arm.aln" "bench/cas_poly/run.aln"
@@ -1811,7 +1812,8 @@
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
-  (list "tests/exp_ssm_kalman_test.aln" "tests/exp_ssm_kalman_edge_test.aln" "tests/exp_ssm_kalman_review_test.aln"
+  (list "tests/exp_pgm_hmm_crf_test.aln" "tests/exp_pgm_hmm_crf_edge_test.aln"
+        "tests/exp_ssm_kalman_test.aln" "tests/exp_ssm_kalman_edge_test.aln" "tests/exp_ssm_kalman_review_test.aln"
         "tests/exp_orbital_test.aln" "tests/exp_orbital_edge_test.aln" "tests/exp_orbital_review_test.aln"
         "tests/exp_geodesy_test.aln" "tests/exp_geodesy_edge_test.aln" "tests/exp_geodesy_regress_test.aln"
         "tests/exp_dist_copula_test.aln" "tests/exp_dist_copula_edge_test.aln"
@@ -2197,6 +2199,7 @@
     (xrt-cmd-job "exp-geom3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geom3d")) env-s wd nil)
     (xrt-cmd-job "exp-delaunay-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "delaunay")) env-s wd nil)
     (xrt-cmd-job "exp-orbital-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "orbital")) env-s wd nil)
+    (xrt-cmd-job "exp-pgm-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pgm")) env-s wd nil)
     (xrt-cmd-job "exp-spatial-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "spatial")) env-s wd nil)
     (xrt-cmd-job "exp-nbody-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "nbody")) env-s wd nil)
     (xrt-cmd-job "exp-cone-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cone")) env-s wd nil)
