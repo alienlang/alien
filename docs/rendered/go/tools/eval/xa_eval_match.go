@@ -2834,7 +2834,7 @@ func xaeSymSetLoop(stk []any, acc XaeStrSet) XaeStrSet {
 // compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalProgram(forms0 any, genv any) (any, any) {
-	forms := xaeNormF64Lits(forms0)
+	forms := xaeT18cEraseForms(xaeNormF64Lits(forms0), nil)
 	_pgdm := xaeMacChkPrognDefmacro(xaeMacTagForms(forms, nil, nil))
 	_nxam := func() any { if alTruthy(xaeHasDefmacroP(forms)) { return xaeMacChkNoXam(forms) }; return true }()
 	hasmac := xaeHasDefmacroP(forms)

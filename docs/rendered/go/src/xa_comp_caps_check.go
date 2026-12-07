@@ -1007,9 +1007,13 @@ func xaUqConsumeToUniq(val any, want any, msg any, env any, dead any) any {
 }
 
 // Joins uniqueness ownership results across control-flow branches: preserves `'ufresh` only when both
-// reachable branches yield the same `!T`.
+// reachable branches yield the same `!T`; a borrowed (`ubor`) arm makes the whole join borrowed.
 func xaUqJoinVals(v1 any, v2 any) any {
-	if alEq(v1, alSym("err")) {
+	if alTruthy(xaBorValP(v1)) {
+		return v1
+	} else if alTruthy(xaBorValP(v2)) {
+		return v2
+	} else if alEq(v1, alSym("err")) {
 		return v2
 	} else if alEq(v2, alSym("err")) {
 		return v1
@@ -1189,7 +1193,7 @@ func xaUqEvalRoUpd(hn any, args any, tidx any, env any, dead any, uid any, kstk 
 	targ := nth(tidx, args)
 	bs := xaUqCollectRoBorrows(ro, env, nil)
 	k3 := func() any { if (bs == nil) { return kstk }; return alCons([]any{alSym("chk-borrows"), bs}, kstk) }()
-	k2 := alCons([]any{alSym("ro-upd-done"), env, xaAirLRoUpdBase(hn)}, k3)
+	k2 := alCons([]any{alSym("ro-upd-done"), env, xaAirLRoUpdBase(hn), hn}, k3)
 	return xaUqEvalRoArgsLoop(
 		ro,
 		env,
@@ -1258,8 +1262,12 @@ func xaUqSymReadableEnt(nm any, borrowP any, env any, dead any) any {
 	} else {
 		ent := alTail(hit)
 		ubase := nth(0, ent)
-		if (ubase == nil) {
-			return alSym("shared")
+		if ((ubase == nil) || alTruthy(xaBorSlotP(ubase))) {
+			if (ubase == nil) {
+				return alSym("shared")
+			} else {
+				return xaBorRead(nm, ubase, nth(3, ent), borrowP, env)
+			}
 		} else {
 			vbld := nth(1, ent)
 			vbad := nth(2, ent)
@@ -1277,11 +1285,12 @@ func xaUqSymReadableEnt(nm any, borrowP any, env any, dead any) any {
 	}
 }
 
-// Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter.
+// Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter (a base string; a
+// `(bor . base)` borrow slot never counts, so a borrowing function stays first-class and host-callable).
 func xaUqAnyNonnullP(xs any) any {
 	if (xs == nil) {
 		return nil
-	} else if ((alHead(xs) == nil) == nil) {
+	} else if stringp(alHead(xs)) {
 		return true
 	} else {
 		return xaUqAnyNonnullP(alTail(xs))
@@ -1507,13 +1516,13 @@ func xaUqEvalForm(hn any, args any, borrowP any, env any, dead any, uid any, kst
 		return xaUqCont(alSym("shared"), dead, uid, kstk, state)
 	} else if (alEqual(hn, "catch-return") || alEqual(hn, "return-val") || alEqual(hn, "values")) {
 		if alEqual(hn, "return-val") {
-			return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("ret-err")}, kstk), state)
+			return xaUqEvalFnArgs(args, 0, nil, hn, env, dead, uid, alCons([]any{alSym("ret-err")}, kstk), state)
 		} else {
 			return xaUqEvalFnArgs(
 				args,
 				0,
 				nil,
-				nil,
+				hn,
 				env,
 				dead,
 				uid,
@@ -1747,6 +1756,8 @@ func xaUqEvalSetq(args any, env any, dead any, uid any, kstk any, state any) any
 			hit := xaAvlGet(vn, xaUqEnvVars(env))
 			if ((xaUqEnvAdepth(env) > 0) && ((hit == nil) || (nth(2, alTail(hit)) < xaUqEnvAdepth(env)))) {
 				panic("with-arena forbids mutating outer/global state")
+			} else if ((!(hit == nil)) && alTruthy(xaBorSlotP(nth(0, alTail(hit))))) {
+				return xaBorErrSlot(vn, nth(0, alTail(hit)), "be assigned")
 			} else if ((!(hit == nil)) && (!(nth(0, alTail(hit)) == nil))) {
 				panic(alCat("Uniqueness error: cannot assign to unique variable ", vn))
 			} else if pairp(alTail(args)) {
@@ -1756,7 +1767,7 @@ func xaUqEvalSetq(args any, env any, dead any, uid any, kstk any, state any) any
 					env,
 					dead,
 					uid,
-					alCons([]any{alSym("drop-shared"), env}, kstk),
+					alCons([]any{alSym("drop-shared"), env, alSym("setq")}, kstk),
 					state,
 				)
 			} else {
@@ -1769,7 +1780,7 @@ func xaUqEvalSetq(args any, env any, dead any, uid any, kstk any, state any) any
 				env,
 				dead,
 				uid,
-				alCons([]any{alSym("drop-shared"), env}, kstk),
+				alCons([]any{alSym("drop-shared"), env, alSym("setq")}, kstk),
 				state,
 			)
 		} else {
@@ -1778,7 +1789,8 @@ func xaUqEvalSetq(args any, env any, dead any, uid any, kstk any, state any) any
 	}
 }
 
-// Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`.
+// Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`;
+// a bare symbol lent to a `&` borrow slot is read in borrow mode, so a lent `!T` variable stays owned.
 func xaUqEvalFnArgs(args any, idx any, pu any, fname any, env any, dead any, uid any, kstk any, state any) any {
 	if (args == nil) {
 		return xaUqCont(alSym("shared"), dead, uid, kstk, state)
@@ -1787,7 +1799,7 @@ func xaUqEvalFnArgs(args any, idx any, pu any, fname any, env any, dead any, uid
 		rpu := func() any { if (pu == nil) { return nil }; return alTail(pu) }()
 		return xaUqEval(
 			alHead(args),
-			nil,
+			alAnd(xaBorSlotP(pt), func() any { return symbolp(alHead(args)) }),
 			env,
 			dead,
 			uid,
@@ -1870,7 +1882,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 			args,
 			0,
 			nil,
-			nil,
+			hn,
 			env,
 			dead,
 			uid,
@@ -1885,7 +1897,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 				args,
 				0,
 				nil,
-				nil,
+				hn,
 				env,
 				dead,
 				uid,
@@ -1898,7 +1910,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 			args,
 			0,
 			nil,
-			nil,
+			hn,
 			env,
 			dead,
 			uid,
@@ -1916,7 +1928,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 				args,
 				0,
 				nil,
-				nil,
+				bhn,
 				env,
 				dead,
 				uid,
@@ -1958,17 +1970,29 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 					uhit := xaUqUtblGet(hn, utbl)
 					pu := func() any { if ((uhit == nil) || (alTail(uhit) == nil)) { return nil }; return alHead(alTail(uhit)) }()
 					ru := func() any { if ((uhit == nil) || (alTail(uhit) == nil)) { return nil }; return alTail(alTail(uhit)) }()
-					return xaUqEvalFnArgs(args, 0, pu, hn, env, dead, uid, alCons([]any{alSym("ret-fn"), ru}, kstk), state)
+					bs := xaBorCollectLent(args, pu, env, nil)
+					k1 := alCons([]any{alSym("ret-fn"), ru}, kstk)
+					return xaUqEvalFnArgs(
+						args,
+						0,
+						pu,
+						hn,
+						env,
+						dead,
+						uid,
+						func() any { if (bs == nil) { return k1 }; return alCons([]any{alSym("chk-borrows"), bs}, k1) }(),
+						state,
+					)
 				} else {
 					argc := xaListLen(args)
 					if (alEqual(bhn, "error") || alEqual(bhn, "__xa_contract_fail")) {
-						return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("ret-err")}, kstk), state)
+						return xaUqEvalFnArgs(args, 0, nil, bhn, env, dead, uid, alCons([]any{alSym("ret-err")}, kstk), state)
 					} else if (alEqual(argc, 2) && alEqual(bhn, "vec-make")) {
 						return xaUqEvalFnArgs(
 							[]any{alHead(args)},
 							0,
 							nil,
-							nil,
+							bhn,
 							env,
 							dead,
 							uid,
@@ -1980,7 +2004,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 							args,
 							0,
 							nil,
-							nil,
+							bhn,
 							env,
 							dead,
 							uid,
@@ -2011,7 +2035,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 										args,
 										0,
 										nil,
-										nil,
+										bhn,
 										env,
 										dead,
 										uid,
@@ -2025,7 +2049,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 									args,
 									0,
 									nil,
-									nil,
+									bhn,
 									env,
 									dead,
 									uid,
@@ -2139,6 +2163,8 @@ func xaUqContVmk(kind any, fr any, val any, dead any, uid any, rem any, state an
 			alCons([]any{alSym("vmk-chk"), nth(2, fr), plain}, rem),
 			state,
 		)
+	} else if alTruthy(xaBorValP(val)) {
+		return xaBorErr(val, "be stored in vec-make")
 	} else if (pairp(val) &&
 		(alEq(alHead(val), alSym("uvar")) ||
 			(alEq(alHead(val), alSym("ufresh")) && (nth(2, fr) == nil)))) {
@@ -2156,6 +2182,7 @@ func xaUqEvalUpd(hn any, args any, argc any, tidx any, env any, dead any, uid an
 	if symbolp(targ) {
 		_fchk := xaUqChkFnVal(targ, env, state)
 		_alive := xaUqSymReadableEnt(alStr(targ), nil, env, dead)
+		_bchk := func() any { if alTruthy(xaBorValP(_alive)) { return xaBorErr(_alive, alCat("be updated by ", hn)) }; return true }()
 		if alEqual(hn, "f64-vec-axpy") {
 			return xaUqEval(
 				nth(0, args),
@@ -2171,7 +2198,7 @@ func xaUqEvalUpd(hn any, args any, argc any, tidx any, env any, dead any, uid an
 				alTail(args),
 				0,
 				nil,
-				nil,
+				hn,
 				env,
 				dead,
 				uid,
@@ -2217,6 +2244,7 @@ func xaUqCont(val any, dead any, uid any, kstk any, state any) any {
 		} else if alEq(kind, alSym("uniq-cast")) {
 			ubase := nth(1, fr)
 			msg := alCat("Uniqueness error: non-unique value bound to !", ubase)
+			_bchk := func() any { if alTruthy(xaBorValP(val)) { return xaBorErr(val, alCat("be bound to the unique binder ", xaBorCastBinder(rem))) }; return true }()
 			c := xaUqConsumeToUniq(val, ubase, msg, nth(2, fr), dead)
 			return xaUqCont(alHead(c), alTail(c), uid, rem, state)
 		} else if alEq(kind, alSym("let-bnd")) {
@@ -2230,7 +2258,10 @@ func xaUqCont(val any, dead any, uid any, kstk any, state any) any {
 			rhs := nth(1, b0)
 			isuniq := (pairp(rhs) && symbolp(alHead(rhs)) && alEqual(alStr(alHead(rhs)), "__xa_uniq"))
 			ubase := func() any { if alTruthy(isuniq) { return alHead(alTail(rhs)) }; return nil }()
-			ndone := alCons([]any{vn, ubase}, done)
+			ndone := alCons([]any{
+				vn,
+				func() any { if alTruthy(xaBorValP(val)) { return xaBorAliasSlot(val) }; return ubase }(),
+			}, done)
 			if (btodo == nil) {
 				pr := xaUqBindLetList(reverse(ndone), xaUqEnvVars(env), xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid)
 				return xaUqEvalSeq(body, xaUqEnvSetVars(env, alHead(pr)), alTail(c), alTail(pr), rem, state)
@@ -2255,14 +2286,32 @@ func xaUqCont(val any, dead any, uid any, kstk any, state any) any {
 			vn := alStr(xaMacBndVar(b0))
 			rhs := nth(1, b0)
 			ubase := func() any { if (pairp(rhs) && symbolp(alHead(rhs)) && alEqual(alStr(alHead(rhs)), "__xa_uniq")) { return alHead(alTail(rhs)) }; return nil }()
-			ent := []any{ubase, xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid}
+			ent := []any{
+				func() any { if alTruthy(xaBorValP(val)) { return xaBorAliasSlot(val) }; return ubase }(),
+				xaUqEnvLdepth(env),
+				xaUqEnvAdepth(env),
+				uid,
+			}
 			nenv := xaUqEnvSetVars(env, xaAvlPut(vn, ent, xaUqEnvVars(env)))
 			return xaUqEvalLetstar(btodo, body, nenv, alTail(c), (uid + 1), rem, state)
 		} else if alEq(kind, alSym("mvlet")) {
 			env := nth(3, fr)
 			c := xaUqConsumeAny(val, env, dead, nth(3, state))
 			pnames := xaPureParamNames(nth(1, fr), nil)
-			pr := xaUqBindSharedList(pnames, xaUqEnvVars(env), xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid)
+			pr := func() any {
+				if alTruthy(xaBorValP(val)) {
+					return xaBorBindAliasList(
+						pnames,
+						xaUqEnvVars(env),
+						xaUqEnvLdepth(env),
+						xaUqEnvAdepth(env),
+						uid,
+						xaBorAliasSlot(val),
+					)
+				} else {
+					return xaUqBindSharedList(pnames, xaUqEnvVars(env), xaUqEnvLdepth(env), xaUqEnvAdepth(env), uid)
+				}
+			}()
 			return xaUqEvalSeq(nth(2, fr), xaUqEnvSetVars(env, alHead(pr)), alTail(c), alTail(pr), rem, state)
 		} else if alEq(kind, alSym("lambda-done")) {
 			return xaUqCont(alSym("shared"), dead, uid, rem, state)
@@ -2279,7 +2328,7 @@ func xaUqCont(val any, dead any, uid any, kstk any, state any) any {
 			)
 		} else if alEq(kind, alSym("drop-shared")) {
 			c := xaUqConsumeAny(val, nth(1, fr), dead, nth(3, state))
-			return xaUqCont(alSym("shared"), alTail(c), uid, rem, state)
+			return xaUqCont(xaBorDrop(val, xaNthSafe(2, fr)), alTail(c), uid, rem, state)
 		} else {
 			return xaUqCont2(kind, fr, val, dead, uid, rem, state)
 		}
@@ -2347,7 +2396,7 @@ func xaUqCont2(kind any, fr any, val any, dead any, uid any, rem any, state any)
 			)
 		} else {
 			naccdead := func() any { if (accdead == nil) { return ntdead }; return xaUqDeadJoin(alTail(ntdead), rootuids, accdead) }()
-			naccval := func() any { if (accdead == nil) { return alSym("shared") }; return xaUqJoinVals(accval, alSym("shared")) }()
+			naccval := func() any { if (accdead == nil) { return xaBorTv(val) }; return xaUqJoinVals(accval, xaBorTv(val)) }()
 			return xaUqEvalCond(rest, env, ntdead, rootuids, naccdead, naccval, uid, rem, state)
 		}
 	} else if alEq(kind, alSym("cond-arm")) {
@@ -2394,6 +2443,7 @@ func xaUqCont3(kind any, fr any, val any, dead any, uid any, rem any, state any)
 		borrowP := nth(3, fr)
 		env := nth(4, fr)
 		c := func() any { if alTruthy(isand) { return alCons(val, dead) }; return xaUqConsumeAny(val, env, dead, nth(3, state)) }()
+		rem2 := func() any { if ((isand == nil) && alTruthy(xaBorValP(val))) { return alCons([]any{alSym("bor-join"), val}, rem) }; return rem }()
 		if (alTail(rest) == nil) {
 			return xaUqEval(
 				alHead(rest),
@@ -2401,11 +2451,11 @@ func xaUqCont3(kind any, fr any, val any, dead any, uid any, rem any, state any)
 				env,
 				alTail(c),
 				uid,
-				func() any { if alTruthy(borrowP) { return rem }; return alCons([]any{alSym("drop-shared"), env}, rem) }(),
+				func() any { if alTruthy(borrowP) { return rem2 }; return alCons([]any{alSym("drop-shared"), env, alSym("andor")}, rem2) }(),
 				state,
 			)
 		} else {
-			return xaUqEvalAndor(isand, rest, borrowP, env, alTail(c), uid, rem, state)
+			return xaUqEvalAndor(isand, rest, borrowP, env, alTail(c), uid, rem2, state)
 		}
 	} else if alEq(kind, alSym("call-arg")) {
 		pt := nth(1, fr)
@@ -2414,8 +2464,9 @@ func xaUqCont3(kind any, fr any, val any, dead any, uid any, rem any, state any)
 		rpu := nth(4, fr)
 		fname := nth(5, fr)
 		env := nth(6, fr)
+		_bchk := func() any { if alTruthy(xaBorValP(val)) { return xaBorCallArg(val, pt, idx, fname) }; return true }()
 		c := func() any {
-			if (pt == nil) {
+			if ((pt == nil) || alTruthy(xaBorSlotP(pt))) {
 				return xaUqConsumeAny(val, env, dead, nth(3, state))
 			} else {
 				emsg := func() any { if alEqual(pt, "!any") { return alCat("Uniqueness error: non-unique value passed to !T param of ", fname) }; return alCat("Uniqueness error: non-unique value passed to !param of ", alCat(fname, alCat(" (expected !", alCat(pt, ")")))) }()
@@ -2434,6 +2485,7 @@ func xaUqCont3(kind any, fr any, val any, dead any, uid any, rem any, state any)
 	} else if alEq(kind, alSym("ro-upd-target")) {
 		return xaUqEval(nth(1, fr), nil, nth(2, fr), dead, uid, rem, state)
 	} else if alEq(kind, alSym("ro-upd-done")) {
+		_bchk := func() any { if alTruthy(xaBorValP(val)) { return xaBorErr(val, alCat("be updated by ", nth(3, fr))) }; return true }()
 		c := xaUqConsumeAny(val, nth(1, fr), dead, nth(3, state))
 		wasu := (pairp(alHead(c)) && alEq(alHead(alHead(c)), alSym("ufresh")))
 		return xaUqCont(
@@ -2445,6 +2497,8 @@ func xaUqCont3(kind any, fr any, val any, dead any, uid any, rem any, state any)
 		)
 	} else if alEq(kind, alSym("ret-shared")) {
 		return xaUqCont(alSym("shared"), dead, uid, rem, state)
+	} else if alEq(kind, alSym("bor-join")) {
+		return xaUqCont(xaUqJoinVals(nth(1, fr), val), dead, uid, rem, state)
 	} else if alEq(kind, alSym("ret-err")) {
 		return xaUqCont(alSym("err"), dead, uid, rem, state)
 	} else if alEq(kind, alSym("ret-fresh")) {
@@ -2527,11 +2581,13 @@ func xaUqCont4(kind any, fr any, val any, dead any, uid any, rem any, state any)
 		)
 	} else if alEq(kind, alSym("upd-cmpd-axpy3")) {
 		c := xaUqConsumeAny(val, nth(1, fr), dead, nth(3, state))
+		_bchk := func() any { if alTruthy(xaBorValP(val)) { return xaBorErr(val, "be updated by f64-vec-axpy") }; return true }()
 		return xaUqCont([]any{alSym("ufresh"), "f64-vec"}, alTail(c), uid, rem, state)
 	} else if alEq(kind, alSym("upd-cmpd-target")) {
 		hn := nth(1, fr)
 		rest := nth(2, fr)
 		env := nth(3, fr)
+		_bchk := func() any { if alTruthy(xaBorValP(val)) { return xaBorErr(val, alCat("be updated by ", hn)) }; return true }()
 		c := xaUqConsumeAny(val, env, dead, nth(3, state))
 		v0 := alHead(c)
 		resbase := func() any { if (pairp(v0) && alEq(alHead(v0), alSym("ufresh"))) { return xaUqUpdResultBase(hn, nth(1, v0)) }; return nil }()
@@ -2539,7 +2595,7 @@ func xaUqCont4(kind any, fr any, val any, dead any, uid any, rem any, state any)
 			rest,
 			0,
 			nil,
-			nil,
+			hn,
 			env,
 			alTail(c),
 			uid,
@@ -2744,9 +2800,10 @@ func xaUqCheckFunsFast(names any, funs any, utbl any, globs any, stypes any, saw
 			if (need == nil) {
 				return xaUqCheckFunsFast(alTail(names), funs, utbl, globs, stypes, sawHasu, hasuMap, upset)
 			} else {
-				bp := xaUqBindParams(params, pu, nil, 1)
+				bp := xaUqBindParams(params, xaBorEnvPu(pu, fn, nil), nil, 1)
 				env0 := []any{alHead(bp), 0, 0, 0}
 				res := xaUqEvalSeq(body, env0, alCons(nil, nil), alTail(bp), nil, []any{funs, utbl, globs, fn, stypes})
+				_bret := func() any { if alTruthy(xaBorValP(nth(0, res))) { return xaBorErr(nth(0, res), "be returned") }; return true }()
 				_rchk := func() any {
 					if (ru == nil) {
 						return true
@@ -2899,7 +2956,8 @@ func xaUqBuildTbl(funs any, utbl any, globs any) any {
 	if ((globs == nil) || alTruthy(xaSbHasP(" ?no_xu", utbl))) {
 		return utbl
 	} else {
-		return xaUqBuildTblLoop(mapKeys(globs), globs, funs, utbl)
+		ks := mapKeys(globs)
+		return xaBorBuildExt(ks, globs, funs, utbl, xaUqBuildTblLoop(ks, globs, funs, utbl))
 	}
 }
 

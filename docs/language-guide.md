@@ -1445,8 +1445,38 @@ Enforcement rules:
 - **Top-level only**: `!` is allowed only on the outermost container (`(!vec T)`, `(!map K V)`). Nested uniqueness such as `(!vec (!map str i64))` or `(vec !vec)` is rejected statically.
 - **Read-only borrows**: Read-only queries (`len`, `at`, `vec-ref`, `map-get`, `map-has`, `vec-get-or`, `map-get-or`, `get-or`, predicates, sums, dots) borrow a `!T` argument without consuming ownership (for `*-get-or`, only arg 0 is borrowed; arg 2 `default` is consumed since it may be returned).
 - Works inside `let`/`let*`, recursive loops, and `par-let` branches.
-- **Conditional containers**: an update whose container argument is an `if`, `cond`, `case`, `progn`, `let` or `let*` expression also writes in place when every arm that returns yields a uniquely owned container of the same kind (a `!T` variable or binder, a fresh container, a `!T`-returning call, or an update chain on one; `error` and `return-val` arms never return), as in `(strbuf-push-str! (if first out (strbuf-push-byte! out 44)) item)`. A `cond` needs a final `t`/`else`/`otherwise` clause and a `case` a final `t`/`else` clause; a shared arm, a plain (non-`!T`) binding of the joined value, or an owner bound outside an enclosing `with-arena` keeps the copying update.
+- **Conditional containers**: an update whose container argument is an `if`, `cond`, `case`, `progn`, `let`, `let*` or `mv-let` expression (or an ADT `match`, whose expansion is such a join with a diverging `Match failure` fallthrough) also writes in place when every arm that returns yields a uniquely owned container of the same kind (a `!T` variable or binder, a fresh container including any `map` literal, a `!T`-returning call, or an update chain on one; `error` and `return-val` arms never return), as in `(strbuf-push-str! (if first out (strbuf-push-byte! out 44)) item)` or `(put (if c (map ':a 1) (map ':z 2)) ':b i)`. A `cond` needs a final `t`/`else`/`otherwise` clause and a `case` a final `t`/`else` clause; a two-armed `if` or `when` (a `nil` fallthrough), a shared arm, a plain (non-`!T`) binding of the joined value (an `mv-let` binder included), or an owner bound outside an enclosing `with-arena` keeps the copying update. At `-O2` the linear-ownership inference also accepts such a join of an unannotated `map-put` / `cons` accumulator passed to a self-recursive call, as long as no test, key, value or binder right-hand side mentions it.
 - **JIT / Sandbox entry restriction**: Host-callable JIT and sandbox entry functions (`xa-jit-call`, `xa-jit-sandbox*`) **reject** unique (`!`) parameters, because the host caller cannot statically prove uniqueness of runtime-supplied arguments.
+
+### Read-Only Borrows (`&T`)
+
+A `def` / `def-` parameter typed with `&` instead of `!` takes a **read-only borrow** of a container: the caller lends its `!T` value without giving up ownership, so it can keep updating it in place after the call.
+
+```text
+&vec   (&vec T)   (&vec T N)   &map   (&map K V)   (&record ...)   &strbuf   &i64-vec   &f64-vec   (&f64-vec N)   &f32-vec   &i32-vec   &u8-vec
+```
+
+```lisp
+;; Sums a lent vector by tail recursion.
+(def- vsum ((v (&vec i64)) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len v)) acc (vsum v (fx+ i 1) (fx+ acc (at v i)))))
+
+;; Lends a unique vector, then updates it in place and lends it again.
+(def borrow-demo () -> (list i64)
+  (let* (((v (!vec i64)) (vec 1 2 3))
+         (s1 (vsum v 0 0))
+         ((w (!vec i64)) (vec-set v 0 10)))
+    (list s1 (vsum w 0 0))))
+; => (6 15)
+```
+
+The qualifier is static and erased before lowering: it costs nothing at run time and adds no runtime tag. Rules:
+- **Position**: only the top-level type of a top-level or module `def` / `def-` parameter. Returns, `let` binders, struct, ADT and record fields, container elements, unions and `&rest` parameters are rejected (`Type error: borrow annotation & is only allowed at the top level of a def parameter`), as are `lambda` / `bind` parameters and trait method signatures. Type names may not begin with `&`.
+- **Callee**: a borrowed parameter may be read by the read-only builtins that already borrow a `!T` argument (`len`, `at`, `get`, `has`, `map-get-or`, `vec-get-or`, `map-keys`, `strbuf-to-str`, sums, dots, predicates and the fresh-allocating SIMD readers), re-lent to another `&` parameter, or read as a statement. It may not be returned (directly, through a join, `and` / `or`, `return-val` or `values`), stored in a constructor, captured by a closure (even for a read inside the closure), updated, bound to a `!` binder or passed to any other parameter: `Borrow error: borrowed parameter <b> of <fn> cannot <verb>`. A `let` or `mv-let` binder of a borrowed value is a borrowed alias under the same rules. Element reads are unrestricted. Zero-copy views such as `slice` are not borrow reads.
+- **Caller**: a `!T` variable passed to a `&` slot stays owned and live (also inside a loop); a sibling argument of the same call may not consume, update or pass it to a `!` slot (`Uniqueness error: cannot consume borrowed unique variable <v> in sibling argument`). Two `&` slots may lend the same variable, a shared value of the base type passes as is, and a fresh expression in a `&` slot is a temporary.
+- **First-class and host use**: a function with `&` parameters stays first-class and host-callable (an unknown caller consumes its argument, which is sound because the callee never retains it).
+- **Separate compilation**: XIF1 stubs carry the `&` types, objects publish `UNIQ_BORROW` / `UNIQ_BORROW_CHECKED` masks (binary `XAO8`), and the linker rejects a caller that relied on a borrow its callee no longer publishes (`Link error: cross-unit &borrow contract mismatch for <fn>`). A `&` parameter at index 60 or above is checked in its unit but not published, so a cross-unit caller consumes its argument.
+- **Tools**: `alien-eval`, `alien-verify`, `alien-lean` and the nine non-compact `alien-render` views treat `(&T)` as its base type `T` (exact for value semantics); the compact view and `alien-fmt` keep the `&` spelling.
 
 ### Scoped Pure Bump Arenas (`with-arena`)
 
@@ -1973,6 +2003,6 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
 - **Bounded key hashing**: A key's structural hash reads at most 32 slots per vector and 16 levels, and every lookup or update charges a per-call work budget of 262,144 units (1 per node plus its hashed slots, 1 per 512 bytes of string/slice payload), so a key that is a heavily shared DAG (32 references to the same vector, 8 levels deep) hashes in bounded time. Equal keys always hash alike: when the budget runs out inside a map key, that map contributes only its size.
-- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod_xao.aln#L1521)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
+- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod_xao.aln#L1538)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
 - **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

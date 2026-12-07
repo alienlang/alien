@@ -3415,6 +3415,7 @@ xar_run_self_test() ->
         false ->
             _Pf = xar_preflight_td(Td),
             T0 = sys_time_ns(),
+            T18cOk = xar_st_t18c_borrows(),
             Argv0 = al_car(sys_argv()),
             SelfExe = case (is_list(Argv0) andalso (string_find(Argv0, "/", 0) >= 0)) of
                 true -> Argv0;
@@ -3477,8 +3478,9 @@ xar_run_self_test() ->
             Pids = xar_st_spawn_workers(self(), SelfExe, Td, 6, nil),
             {values, Rem, Pend, Active} = xar_st_dispatch_init(Pids, Order, 0, #{}),
             Rmap = xar_st_pool_loop(Rem, Pend, 6, #{}, Active),
-            {values, AllOk, Nskip} = xar_st_collect(1, 52, Td, Rmap, true, 0),
+            {values, AllOk0, Nskip} = xar_st_collect(1, 52, Td, Rmap, true, 0),
             Ms = xar_format_ms((sys_time_ns() - T0)),
+            AllOk = case al_truthy(AllOk0) of true -> T18cOk; false -> nil end,
             print(
                 ("SUMMARY: " ++ case al_truthy(AllOk) of
                     true -> "all checks PASS";

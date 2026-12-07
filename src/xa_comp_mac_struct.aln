@@ -554,7 +554,7 @@
 (def xa-cc-mut-mark-call (pvals pu mut)
   (if (or (null pvals) (null pu))
     mut
-    (let ((mut1 (if (car pu) (xa-cc-mut-mark (car pvals) mut) mut)))
+    (let ((mut1 (if (stringp (car pu)) (xa-cc-mut-mark (car pvals) mut) mut)))
       (xa-cc-mut-mark-call (cdr pvals) (cdr pu) mut1))))
 
 ;; Evaluates a sequence of forms in the contract mutation-provenance scan, forwarding only the final provenance.
@@ -803,7 +803,13 @@
 
 ;; Reuse the affine checker (including lexical shadowing and callee ownership) to detect moves and
 ;; potential in-place mutations in the body.
-(def xa-cc-copy-binds (fname params pu enss body results state)
+(def xa-cc-copy-binds (fname params pu0 enss body results state)
+  (let ((pu (xa-bor-uniq-only pu0)))
+    (xa-cc-copy-binds-u fname params pu enss body results state)))
+
+;; Worker of `xa-cc-copy-binds` over the owned (`!T`) slots only: a `&` borrow parameter is never mutated by its
+;; callee, so a postcondition reading it needs no pre-state copy.
+(def xa-cc-copy-binds-u (fname params pu enss body results state)
   (if (null pu)
     nil
     (let* ((pset (xa-o2-uniq-param-names params pu nil))
@@ -1018,7 +1024,8 @@
                          (pairp (cdr sp))
                          (xa-ref-field-tail-ok-p (cdr (cdr sp))))))
          (error (cat pfx (cat ": invalid field specification in " ctx)))
-         (let ((fnm (string-downcase (str (if (pairp sp) (car sp) sp)))))
+         (let ((fnm (string-downcase (str (if (pairp sp) (car sp) sp))))
+               (_b (if (pairp sp) (xa-bor-chk-not-here (nth 1 sp)) t)))
            (if (not (null (xa-sb-has-p fnm seen)))
              (error (cat pfx (cat ": duplicate field name " (cat fnm (cat " in " ctx)))))
              (xa-mac-validate-fields (cdr fields) pfx ctx (xa-sb-put fnm t seen)))))))))
@@ -1067,7 +1074,7 @@
   (cond
     ((or (equal (len nm) 0) (equal (at nm 0) 33) (xa-builtin-type-name-p nm))
      (error (cat pfx (cat ": cannot redefine builtin type " nm))))
-    (t (xa-rec-chk-decl-name nm))))
+    (t (let ((_b (xa-bor-chk-type-name nm))) (xa-rec-chk-decl-name nm)))))
 
 ;; Recognizes builtin names used in compiler-generated struct/ADT helpers that must switch to `__xa_b_*` if shadowed.
 (def xa-mac-shad-bi-p (nm)

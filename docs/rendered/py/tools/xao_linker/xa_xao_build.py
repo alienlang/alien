@@ -2546,12 +2546,16 @@ def xal_comdat_sym_p(sym_2: str) -> bool:
 def xal_dup_sym_fn(sym_2: str) -> str:
     return string_downcase(al_sub(sym_2, (4 if al_truthy(string_eq_at(sym_2, 0, "xfn:")) else 5), al_len(sym_2)))
 
-# Two definers of one COMDAT symbol must export the same capability and uniqueness masks for it.
+# Two definers of one COMDAT symbol must export the same capability, uniqueness and (Wave-T18) borrow masks for it.
 def xal_comdat_agree_p(sym_2: str, a: list[Any], b: list[Any]) -> bool:
     fn = xal_dup_sym_fn(sym_2)
     return (
-        al_equal((xal_unpack_u64_map(al_at(a, 18))).get(fn), (xal_unpack_u64_map(al_at(b, 18))).get(fn)) and
-        al_equal((xal_unpack_u64_map(al_at(a, 16))).get(fn), (xal_unpack_u64_map(al_at(b, 16))).get(fn))
+        (
+            al_equal((xal_unpack_u64_map(al_at(a, 18))).get(fn), (xal_unpack_u64_map(al_at(b, 18))).get(fn)) and
+            al_equal((xal_unpack_u64_map(al_at(a, 16))).get(fn), (xal_unpack_u64_map(al_at(b, 16))).get(fn))
+        )
+        if al_truthy(xal_t18c_comdat_bor_agree_p(fn, a, b))
+        else None
     )
 
 # Wave-T15 (Section 3.6): two definers of one COMDAT symbol fold only when both record a generated-body identity

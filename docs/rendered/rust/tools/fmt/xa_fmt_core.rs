@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2483,7 +2483,8 @@ pub fn xaf_lhs_is_uniq_p(lhs_nd: Val, bmap: Val) -> Val {
     }
 }
 
-/// Record function/lambda/bind parameter names (tagging unique `!Type` params and skipping `&rest`) in the lexical scope map.
+/// Record function/lambda/bind parameter names (tagging unique `!Type` and Wave-T18 `&` borrow params like unique ones,
+/// so no `->>` fold threads through them, and skipping `&rest`) in the lexical scope map.
 pub fn xaf_bind_params_map(pitems: Val, bmap: Val) -> Val {
     if pitems.is_none() {
         bmap
@@ -2499,7 +2500,11 @@ pub fn xaf_bind_params_map(pitems: Val, bmap: Val) -> Val {
             if (nm == "&rest") {
                 xaf_bind_params_map(tail(pitems), bmap)
             } else {
-                let tag = (if al_truthy(&(xaf_lhs_is_uniq_p(pn, bmap))) { sym("uniq") } else { true });
+                let tag = if (al_truthy(&(xaf_lhs_is_uniq_p(pn, bmap))) || al_truthy(&(xaf_t18c_bor_param_p(pn)))) {
+                    sym("uniq")
+                } else {
+                    true
+                };
                 xaf_bind_params_map(tail(pitems), map_put(bmap, nm, tag))
             }
         } else {
@@ -3205,6 +3210,61 @@ pub fn xaf_try_then_guard(nd: Val, bound: Val) -> Val {
                 (None, nd)
             }
         }
+    }
+}
+
+/// True for an exact Wave-T18 borrow head name, never a prefix (`&rest` is not a borrow).
+pub fn xaf_t18c_bor_name_p(s: Val) -> bool {
+    if stringp(s) {
+        {
+            let l = string_downcase(s);
+            (
+                (l == "&vec") ||
+                (
+                    (l == "&map") ||
+                    (
+                        (l == "&record") ||
+                        (
+                            (l == "&strbuf") ||
+                            (
+                                (l == "&i64-vec") ||
+                                ((l == "&f64-vec") || ((l == "&f32-vec") || ((l == "&i32-vec") || (l == "&u8-vec"))))
+                            )
+                        )
+                    )
+                )
+            )
+        }
+    } else {
+        None
+    }
+}
+
+/// True when a `(name Type ...)` parameter node's type is a borrow type (`&strbuf` or `(&vec T)`).
+pub fn xaf_t18c_bor_param_p(pn: Val) -> bool {
+    if al_eq(al_at(pn, 0), sym("list")) {
+        if pairp(al_at(pn, 1)) {
+            if pairp(tail(al_at(pn, 1))) {
+                {
+                    let tn = xaf_item_node(head(tail(al_at(pn, 1))));
+                    if al_truthy(&(xaf_is_sym_node(tn))) {
+                        xaf_t18c_bor_name_p(al_at(tn, 2))
+                    } else if (al_eq(al_at(tn, 0), sym("list")) &&
+                        pairp(al_at(tn, 1)) &&
+                        al_truthy(&(xaf_is_sym_node(xaf_item_node(head(al_at(tn, 1))))))) {
+                        xaf_t18c_bor_name_p(al_at(xaf_item_node(head(al_at(tn, 1))), 2))
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 

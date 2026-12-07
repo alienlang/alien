@@ -2714,6 +2714,8 @@ export function xaStrictCheckRawTypeLoop(stk: unknown, st0: unknown, ctx: unknow
     const rem = tail(stk);
     if ((t0 === null)) {
       return xaStrictCheckRawTypeLoop(rem, st0, ctx, what);
+    } else if (al_truthy(xaBorTypeP(t0))) {
+      return xaStrictCheckRawTypeLoop(cons(xaBorErase(t0), rem), st0, ctx, what);
     } else if ((!(xaEffTokenName(t0) === null))) {
       return xaStrictCheckRawTypeLoop(rem, st0, ctx, what);
     } else if (symbolp(t0)) {

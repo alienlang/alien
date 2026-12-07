@@ -2744,6 +2744,7 @@ xa_mac_rw_bnd_type_in(B, Stbl) ->
                             end
                     end,
                     _Chk = xa_norm_type_val_in(Rawt, Stbl, nil, Fntp, true),
+                    _Bchk = xa_bor_chk_not_here(Rawt),
                     Utyp = case al_truthy(xa_type_is_unique_p(Rawt)) of
                         true -> xa_type_unique_base(Rawt);
                         false -> nil

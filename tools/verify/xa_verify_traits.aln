@@ -2586,4 +2586,4 @@
 ;; Parse an Alien source string with pure try-parse-lisp (failing closed on floats) and run full verification.
 (def xan-verify-source ((src str)) -> xan-ResPair
   (xan-let-ok ((forms (xan-parse-lisp src)))
-    (xan-verify-forms forms)))
+    (xan-verify-forms (xan-t18c-erase-forms forms nil))))

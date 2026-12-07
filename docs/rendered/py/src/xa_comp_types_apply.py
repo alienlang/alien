@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 64 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 65 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -179,7 +179,7 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
         ub = ["uv", (gid + 1)]
         fexp = ["fn", [ua], ub]
         cexp = ["g", ctor, [ua]]
-        dyn1 = cons(head(dyn), (gid + 2))
+        dyn1 = xa_gtyp_ho_het_chk(hn, nth(1, arg_vals), state, cons(head(dyn), (gid + 2)))
         dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, [fexp, cexp], state, dyn1)
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, [fexp, cexp], state, dyn2)
         dyn3 = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, [fexp, cexp], env, state, dyn2)
@@ -197,7 +197,7 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
         uret = ["uv", (gid + 3)]
         fexp = ["fn", [ua], ub]
         cexp = ["fn", [uacc, ub], uret]
-        dyn0 = cons(head(dyn), (gid + 4))
+        dyn0 = xa_gtyp_ho_het_chk(hn, nth(3, arg_vals), state, cons(head(dyn), (gid + 4)))
         txs = xa_gtyp_vn_unindex(xa_gtyp_deref(nth(3, arg_vals), head(dyn0)))
         dyn1 = (xa_gtyp_chk_arg_pairs(hn, ["i64"], [ua], state, dyn0) if (al_equal(txs, "i64-vec") or al_equal(txs, "i32-vec") or al_equal(txs, "u8-vec")) else (xa_gtyp_chk_arg_pairs(hn, ["f64"], [ua], state, dyn0) if (al_equal(txs, "f64-vec") or al_equal(txs, "f32-vec")) else (cons(xa_gtyp_absorb_unk_deep(ua, head(dyn0)), tail(dyn0)) if ((txs is None) or (pairp(txs) and al_equal(head(txs), "uv"))) else dyn0)))
         xexp = (["g", "vec", [ua]] if (al_equal(txs, "vec") or
@@ -269,6 +269,15 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
                     return cons(["u", tinit, tret], dyn4)
     else:
         return None
+
+# Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3) as the collection of a
+# higher-order builtin, whose callback would receive its elements as `any` (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
+def xa_gtyp_ho_het_chk(hn, tc, state, dyn):
+    d = xa_gtyp_deref(tc, head(dyn))
+    if (pairp(d) and al_equal(head(d), "h") and (xa_gtyp_het_elems(d) is None)):
+        return tail(xa_gtyp_vecref_neg_chk(hn, d, None, state, cons(None, dyn)))
+    else:
+        return dyn
 
 # Evaluates a call site in the generic typechecker and forwards its result to the same charged continuation.
 def xa_gtyp_apply_call(hn, args_orig, arg_vals, env, kstk, state, dyn):

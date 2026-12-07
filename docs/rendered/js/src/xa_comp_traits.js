@@ -921,6 +921,7 @@ function xaTrParseMethod(m, tdisp, tp) {
   const ctrs = (al_truthy(has) ? tail(tail_2) : tail_2);
   const _eok = xaTrChkContracts(ctrs, mdisp, tdisp);
   const effs = xaTrNormEffs(has, (al_truthy(has) ? head(tail_2) : null));
+  const _bor = xaBorChkTraitSig(ps, ret, mdisp, tdisp);
   const _bang = (
     (al_truthy(xaTrHasBangP(ps)) || al_truthy(xaTrHasBangP(ret)))
       ? (() => { throw new Error(("Trait error: uniqueness annotation ! is not supported in the signature of method " + (mdisp + (" of trait " + tdisp)))); })()
@@ -1054,6 +1055,7 @@ function xaTrParseMethods(ms, tdisp, tp, ctx, seen, acc) {
         : xaTrParseMethod(head(ms), tdisp, tp)
     );
     const mlow = nth(0n, rec);
+    const _bal = xaBorChkTraitRec(rec, tdisp, ctx);
     const _dup = (
       al_truthy(xaSbHasP(mlow, seen))
         ? (() => { throw new Error(("Trait error: duplicate method " + (nth(1n, rec) + (" in trait " + tdisp)))); })()

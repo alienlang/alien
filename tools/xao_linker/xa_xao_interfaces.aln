@@ -1,4 +1,3 @@
-
 ;;; ============================================================================
 ;;; 8. Multicore Spawn Worker Pools (Parallel Scan & Parallel Compile)
 ;;; ============================================================================
@@ -306,7 +305,7 @@
             (sys-unlink tmp-xao1)
             (cat "Compiler produced empty .xao for " label))
           (let ((raw (read-file tmp-xao1)))
-            (if (and (fx>= (len raw) 92) (string-eq-at raw 0 "XAO7"))
+            (if (or (and (fx>= (len raw) 92) (string-eq-at raw 0 "XAO7")) (xal-t18c-xao8-p raw))
               ;; Validate before authenticating: a malformed object must never be HMAC-signed into the cache,
               ;; where every later build would load it as a hit and fail (the raise unwinds to the job's xa-try).
               (progn
@@ -875,9 +874,11 @@
           tbin (fx+ p1 4) n
           (put gmap nm ar)
           (if (has umap nm) (del umap nm) umap)
-          (if (has cmap nm) (del cmap nm) cmap))))))
+          (xal-t18c-del-bor (if (has cmap nm) (del cmap nm) cmap) nm))))))
 
-;; Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps.
+;; Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps. A
+;; unit's Wave-T18 borrow masks ride in the capability map under the reserved `" ?b <name>"` keys (no symbol starts
+;; with a space), so the extern channel needs no fourth map.
 (def xal-merge-all-sigs-loop ((sums xal-VecList) (gmap xal-IntMap) (umap xal-IntMap) (cmap xal-IntMap))
   (if (null sums)
     (values gmap umap cmap)
@@ -886,19 +887,23 @@
            (ubin (at sum 8))
            (cpbin (at sum 9)))
       (bind (gm1 um1 cm1) (xal-merge-top-ord-bin tbin 0 (len tbin) gmap umap cmap)
-        (let* ((um2 (if (fx= (len ubin) 0) um1 (xal-unpack-u64-map-loop ubin 0 (len ubin) um1)))
-               (cm2 (if (fx= (len cpbin) 0) cm1 (xal-unpack-u64-map-loop cpbin 0 (len cpbin) cm1))))
-          (xal-merge-all-sigs-loop (cdr sums) gm1 um2 cm2))))))
+        (let ((um2 (if (fx= (len ubin) 0) um1 (xal-unpack-u64-map-loop ubin 0 (len ubin) um1))))
+          (->> (if (fx= (len cpbin) 0) cm1 (xal-unpack-u64-map-loop cpbin 0 (len cpbin) cm1))
+            (xal-t18c-merge-bor (xal-t18c-sum-bor sum))
+            (xal-merge-all-sigs-loop (cdr sums) gm1 um2)))))))
 
 ;; Build the merged cross-unit global arity, uniqueness, and capability maps from all unit summaries.
 (def xal-merge-all-sigs ((sums xal-VecList) (gmap xal-IntMap) (umap xal-IntMap) (cmap xal-IntMap))
   (xal-merge-all-sigs-loop sums gmap umap cmap))
 
-;; Encode an extern signature entry as arity, (arity . umask), or (arity umask . cmask) depending on nonzero masks.
+;; Encode an extern signature entry as arity, (arity . umask), (arity umask . cmask) or, with a Wave-T18 borrow mask,
+;; (arity umask cmask . bmask) depending on nonzero masks.
 (def xal-ext-sig-val ((sym str) (ar i64) (umap xal-IntMap) (cmap xal-IntMap))
   (let ((um (let ((u (map-get-or umap sym 0))) (if (fx> u 0) u 0)))
-        (cm (let ((c (map-get-or cmap sym 0))) (if (fx> c 0) c 0))))
+        (cm (let ((c (map-get-or cmap sym 0))) (if (fx> c 0) c 0)))
+        (bm (xal-t18c-bor-of cmap sym)))
     (cond
+      ((fx> bm 0) (cons ar (cons um (cons cm bm))))
       ((fx> cm 0) (cons ar (cons um cm)))
       ((fx> um 0) (cons ar um))
       (t ar))))
