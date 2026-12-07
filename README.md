@@ -30,9 +30,9 @@ For updates follow [@yarivs](http://x.com/yarivs).
 - **[6. Data Warehouse (AlienDW)](#6-data-warehouse-aliendw)** ([Guide](docs/ALIEN-DW-GUIDE.md))
   - **Replaces:** DuckDB, ClickHouse, Polars, DataFusion
   - **Highlights:** AlienQL-only lakehouse beating DuckDB/ClickHouse/Polars/DataFusion across Core, ClickBench & 22/22 TPC-H SF1; 1B-row 8xA100 Q6 in 1.86 ms & 10B-row (480 GB) in 1.98 s; 11.7x GPU OLAP->ML; 86 Lean proofs.
-- **[7. Operating System (AlienOS)](#7-operating-system-alienos)** ([API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Design](docs/ALIEN-OS-DESIGN.md))
+- **[7. Operating System (AlienOS)](#7-operating-system-alienos)** ([API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Formal](docs/ALIEN-OS-FORMAL.md) · [Design](docs/ALIEN-OS-DESIGN.md))
   - **Replaces:** C microkernels, Go/Node IPC glue, POSIX ambient authority
-  - **Highlights:** Four of five `/dev/kvm` Ring-0 workloads beat C `-O3` in the recorded run; `cap_check` is near parity; CR3+PCID IPC is 10.1x Linux; 1,000 KVM domains are ready in 24 ms; 865 us warm KVM boot.
+  - **Highlights:** 4/5 `/dev/kvm` Ring-0 workloads beat C `-O3` (`cap_check` near parity); CR3+PCID IPC 10.1x Linux; 1,000 KVM domains ready in 24 ms; **203.5 us** dirty-page warm KVM reset; **164** Lean 4 microkernel proofs.
 
 > **Try the Full Alien Stack in Your Browser (Zero Server):** Launch the **[AlienPic Wasm Playground](https://yariv.github.io/alien/playground/)** ([README](examples/alienpic/playground/README.md) · [Design](docs/ALIENPIC-PLAYGROUND-DESIGN.md)).
 > Runs real Alien-UI, AlienWeb, AlienDB, AlienDW, live Alien-ML training, and quantized Mini-GPT 100% client-side in WebAssembly.
@@ -715,10 +715,10 @@ It integrates natively with direct-on-disk `io_uring` Parquet pushdown, Arrow/Ic
   - **1,000-domain density ([method and results](bench/alien_os/density/README.md)):** Hardware-isolated KVM domains are ready in **24 ms** vs **146 ms** for Linux processes. ACR beats Go on matched mailbox **sweep time only** at one and four workers. Go launches faster, uses lower PSS, and wins the separate full-batch sweep. The matched ACR runs set `ALIEN_ACR_BUDGET=200` and `ALIEN_ACR_TC_CACHE=1024`, plus `ALIEN_ACR_WORK_STEAL=0` at four workers. Go uses default `GOGC` and scheduler settings apart from the matched `GOMAXPROCS`.
 - **Zero ambient authority by construction:** Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, `TxCap`/`RxCap`, `FrameCap`, `ClockCap`, `ConsoleCap`), rights attenuation, and linear IPC frames (`ERR_MOVED`).
   - Identical app code runs across the pure reference kernel (`exp.os_ref`), zero-import Wasm32 kernel, and scoped POSIX adapter (`exp.os_host`).
-- **Bootable x86-64 & Wasm32 kernels:** PVH/Multiboot2 ELF with `virtio-mmio` boots in **865 us** warm / **2.57 ms** cold KVM ([Boot Guide](docs/ALIEN-OS-BOOT.md)); `745 KB` Wasm32 kernel runs 10 domains in the [Playground](examples/alienpic/playground/README.md).
-  - Hardened with 960 negative MIR exploit tests (714 x86-64 + 246 AArch64), 16/16 bounds trap probes, and a 200k-step differential syscall fuzzer.
+- **Bootable x86-64 SMP + `virtio-net` & Wasm32 kernels:** Ring-3 ELF64 + CRC32 `AlienFS` PVH/Multiboot2 guest restores in **203.5 us** selective dirty-page warm KVM (`761.5 us` full warm / `1.67 ms` cold; [Boot Guide](docs/ALIEN-OS-BOOT.md), [SMP + Net](docs/ALIEN-OS-SMP-NET.md)); `464 KB` zero-import Wasm32 kernel runs 10 domains in the [Playground](examples/alienpic/playground/README.md).
+  - **Formally verified & hardened:** **164 public (199 total)** Init-only Lean 4.36.0 microkernel proofs + **22** pure contracts / **93** extracted theorems (`0 sorry`; [Formal Proofs](docs/ALIEN-OS-FORMAL.md)), **1,068** negative MIR exploit tests (`776` x86-64 + `292` AArch64), 16/16 bounds trap probes, and a 200k-step differential fuzzer.
 
-**Start here:** **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** · **[Bare-Metal x86-64 Boot Guide](docs/ALIEN-OS-BOOT.md)** · **[Three-Layer Architecture Design](docs/ALIEN-OS-DESIGN.md)** · **[Runnable Prototype & Wasm32 Demo](examples/alien_os/README.md)**
+**Start here:** **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** · **[x86-64 KVM Boot](docs/ALIEN-OS-BOOT.md)** · **[SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md)** · **[Lean 4 Proofs](docs/ALIEN-OS-FORMAL.md)** · **[Design](docs/ALIEN-OS-DESIGN.md)**
 
 <p align="center">
   <picture>
@@ -832,7 +832,7 @@ See the [Ring-0 benchmark method](bench/alien_os/kvm/README.md) and [per-arm sam
 
 **Deep links:** [AlienOS App API & SDK](docs/ALIEN-OS-API.md) · [Bare-Metal x86-64 Boot](docs/ALIEN-OS-BOOT.md) · [Three-Layer Architecture](docs/ALIEN-OS-DESIGN.md#2-three-layer-alienos-architecture) ·
 [Typed Alien-S Layer-0 Primitives](docs/ALIEN-S.md) · [Stateful Wasm32 Kernel](examples/alien_os/os_wasm_live.aln) · [IPC & Scheduler Benchmarks](bench/alien_os/README.md) ·
-[Ring-0 `/dev/kvm`](bench/alien_os/kvm/README.md) · [Multi-Domain MMU `/dev/kvm`](bench/alien_os/kvm_md/README.md) · [1,000-Domain Density Benchmarks](bench/alien_os/density/README.md)
+[Ring-0 `/dev/kvm`](bench/alien_os/kvm/README.md) · [Multi-Domain MMU `/dev/kvm`](bench/alien_os/kvm_md/README.md) · [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md) · [Lean 4 Proofs](docs/ALIEN-OS-FORMAL.md) · [1,000-Domain Density Benchmarks](bench/alien_os/density/README.md)
 
 ---
 
@@ -896,7 +896,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/exp/browser/`, 32 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with 268 us 720p paint, 24 us dirty-tile, JBC JS, H2/H3 SitePool, inline SVG/Canvas2D, AlienTouch bridge, PDF/Wasm, and 102 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL columnar lakehouse (`lib/exp/dw/`, 43 modules), Parquet/Arrow/Iceberg v2, 10B-row GPU OLAP, and 86 public Lean proofs.
-- **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Zero-ambient-authority capability OS SDK (`--caps none`), [x86-64 KVM boot](docs/ALIEN-OS-BOOT.md), Wasm32 kernel, and [three-layer design](docs/ALIEN-OS-DESIGN.md).
+- **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Zero-ambient-authority capability OS SDK (`--caps none`), [x86-64 KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [164 Lean 4 proofs](docs/ALIEN-OS-FORMAL.md), and [three-layer design](docs/ALIEN-OS-DESIGN.md).
 
 **Verification, Security & Internals**
 - **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md):** Progressive L0-L4 privacy policies, durable erasure, consent withdrawal, and free extracted Lean 4 certificates.
