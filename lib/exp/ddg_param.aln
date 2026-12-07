@@ -10,6 +10,27 @@
   ;; Inline IEEE-754 finiteness check without a public call.
   (defmacro finite-m (x) `(let ((_fx ,x)) (f64= (f64- _fx _fx) 0.0)))
 
+  ;; Computes an exact integer base-2 exponent e such that v * 2^e lies in [0.5, 2.0].
+  (def- pow2-exp ((v f64) (e i64)) -> i64
+    (cond
+      ((not (and (f64> v 0.0) (finite-m v))) 0)
+      ((f64> v 1.8446744073709552e19) (pow2-exp (f64* v 5.421010862427522e-20) (fx- e 64)))
+      ((f64< v 5.421010862427522e-20) (pow2-exp (f64* v 1.8446744073709552e19) (fx+ e 64)))
+      ((f64> v 2.0) (pow2-exp (f64* v 0.5) (fx- e 1)))
+      ((f64< v 0.5) (pow2-exp (f64* v 2.0) (fx+ e 1)))
+      (t e)))
+
+  ;; Multiplies x by 2^e in bounded power-of-two steps without overflowing intermediate factors.
+  (def- mul-pow2 ((x f64) (e i64)) -> f64
+    (cond
+      ((or (fx= e 0) (f64= x 0.0)) x)
+      ((fx>= e 512) (mul-pow2 (f64* x 1.3407807929942597e154) (fx- e 512)))
+      ((fx<= e -512) (mul-pow2 (f64* x 7.458340731200207e-155) (fx+ e 512)))
+      ((fx>= e 64) (mul-pow2 (f64* x 1.8446744073709552e19) (fx- e 64)))
+      ((fx<= e -64) (mul-pow2 (f64* x 5.421010862427522e-20) (fx+ e 64)))
+      ((fx> e 0) (mul-pow2 (f64* x 2.0) (fx- e 1)))
+      (t (mul-pow2 (f64* x 0.5) (fx+ e 1)))))
+
   ;; Vertex at the far end of a boundary edge, excluding the previous vertex on the loop.
   (def- boundary-next ((b i32-vec) (current i64) (prev i64)) -> i64
     (let* ((o (fx* current 2)) (a (i32-vec-ref b o)))
@@ -67,6 +88,32 @@
            ((res/Err err) (res/Err err))
            ((res/Ok y) (res/Ok (pack-uv x y 0 n (f64-vec-make (fx* 2 n) 0.0)))))))))
 
+  ;; Finds the largest boundary chord length to normalize extreme-scale UV boundary loops.
+  (def- boundary-max-edge ((b i32-vec) (p f64-vec) (start i64) (curr i64) (next i64) (left i64) (best f64)) -> f64
+    (let* ((d (distance p curr next)) (mx (if (f64> d best) d best)))
+      (cond ((fx<= left 0) 0.0)
+            ((fx= next start) mx)
+            (t (boundary-max-edge b p start next (boundary-next b next curr) (fx- left 1) mx)))))
+
+  ;; Accumulates scaled boundary arc length when raw chord sums overflow or underflow.
+  (def- boundary-length-scaled ((b i32-vec) (p f64-vec) (start i64) (curr i64) (next i64)
+                                (left i64) (exp i64) (len f64)) -> f64
+    (let ((d (mul-pow2 (distance p curr next) exp)))
+      (cond ((fx<= left 0) 0.0)
+            ((fx= next start) (f64+ len d))
+            (t (boundary-length-scaled b p start next (boundary-next b next curr) (fx- left 1) exp (f64+ len d))))))
+
+  ;; Places the boundary on the unit circle using scaled arc lengths so extreme meshes keep full precision.
+  (def- uv-boundary-scaled ((b i32-vec) (p f64-vec) (start i64) (curr i64) (next i64) (len f64) (arc f64)
+                            (exp i64) (u !f64-vec) (v !f64-vec) (pins !i32-vec)) -> (tuple f64-vec f64-vec i32-vec)
+    (let* ((theta (f64* 6.283185307179586 (f64/ arc len)))
+           ((u1 !f64-vec) (f64-vec-set u curr (trig/geo-cos theta)))
+           ((v1 !f64-vec) (f64-vec-set v curr (trig/geo-sin theta)))
+           ((p1 !i32-vec) (i32-vec-set pins curr 1)))
+      (if (fx= next start) (vec u1 v1 p1)
+        (uv-boundary-scaled b p start next (boundary-next b next curr) len
+                            (f64+ arc (mul-pow2 (distance p curr next) exp)) exp u1 v1 p1))))
+
   ;; Classifies the already validated connected manifold by boundary and Euler characteristic.
   (def- disk-uv ((m mesh/Mesh) (ops lap/DdgOperators) (lim lap/DdgLimits)) -> (res/Result f64-vec str)
     (let* ((b (lap/ddgoperators-boundary ops)) (n (mesh/mesh-vertex-count m)) (start (first-boundary b 0 n)))
@@ -76,10 +123,20 @@
         (let* ((o (fx* 2 start)) (tr (mesh/mesh-tris m)) (p (mesh/mesh-positions m))
                (next (first-directed tr start (i32-vec-ref b o) (i32-vec-ref b (fx+ o 1)) 0))
                (arc (boundary-length b p start start next n 0.0)))
-          (if (not (and (finite-m arc) (f64> arc 0.0))) (res/Err "ddg: invalid boundary arc length")
+          (if (and (finite-m arc) (f64> arc 1.0e-300))
             (let ((uv (uv-boundary b p start start next arc 0.0 (f64-vec-make n 0.0) (f64-vec-make n 0.0)
                                    (i32-vec-make n 0))))
-              (solve-uv (lap/ddgoperators-stiffness ops) (vec-ref uv 0) (vec-ref uv 1) (vec-ref uv 2) lim)))))))
+              (solve-uv (lap/ddgoperators-stiffness ops) (vec-ref uv 0) (vec-ref uv 1) (vec-ref uv 2) lim))
+            (let ((mx (boundary-max-edge b p start start next n 0.0)))
+              (if (not (and (finite-m mx) (f64> mx 0.0)))
+                (res/Err "ddg: invalid boundary arc length")
+                (let* ((e (pow2-exp mx 0))
+                       (sarc (boundary-length-scaled b p start start next n e 0.0)))
+                  (if (not (and (finite-m sarc) (f64> sarc 0.0)))
+                    (res/Err "ddg: invalid boundary arc length")
+                    (let ((uv (uv-boundary-scaled b p start start next sarc 0.0 e
+                                                  (f64-vec-make n 0.0) (f64-vec-make n 0.0) (i32-vec-make n 0))))
+                      (solve-uv (lap/ddgoperators-stiffness ops) (vec-ref uv 0) (vec-ref uv 1) (vec-ref uv 2) lim)))))))))))
 
   ;; Rejects rounded degeneracies and inconsistent face winding in a positive-weight embedding.
   (def- strictly-oriented? ((uv f64-vec) (tris i32-vec) (h i64) (nt i64)) -> bool
@@ -96,7 +153,7 @@
   ;; Parameterizes a disk; Tutte's exact convex embedding is additionally checked for orientation in f64.
   (def ddg-harmonic-uv ((m mesh/Mesh) (weights sym) (lim lap/DdgLimits)) -> (res/Result f64-vec str)
     (if (not (or (eq weights 'tutte) (eq weights 'cotan))) (res/Err "ddg: UV weights must be tutte or cotan")
-      (match (if (eq weights 'tutte) (lap/ddg-uniform-laplacian m lim) (lap/ddg-cotan-stiffness m lim))
+      (match (lap/ddg-uv-operators m lim (eq weights 'tutte))
         ((res/Err err) (res/Err err))
         ((res/Ok ops)
          (match (disk-uv m ops lim)
@@ -185,9 +242,9 @@
           (res/Err "ddg: non-finite translated flow")))))
 
   ;; Solves the three coordinate loads sharing one dinv vector, then packs translated positions in one pass.
-  (def- smooth-xyz ((m mesh/Mesh) (mass f64-vec) (a sp/CsrMatrix) (dinv f64-vec) (beta f64) (lim lap/DdgLimits))
+  (def- smooth-xyz ((m mesh/Mesh) (mass f64-vec) (scale f64) (a sp/CsrMatrix) (dinv f64-vec) (beta f64) (lim lap/DdgLimits))
       -> (res/Result mesh/Mesh str)
-    (let* ((p (mesh/mesh-positions m)) (n (f64-vec-len mass)) (scale (max-mass mass 0 n 0.0)))
+    (let* ((p (mesh/mesh-positions m)) (n (f64-vec-len mass)))
       (match (flow-axis a dinv p mass 0 n scale beta lim)
         ((res/Err err) (res/Err err))
         ((res/Ok x)
@@ -204,18 +261,128 @@
                   (res/Ok (mesh/make-mesh np (f64-vec-make 0 0.0) (mesh/mesh-uvs m) (mesh/mesh-tris m)
                             (i32-vec-make 0 0) (mesh/mesh-tri-uvs m) (mesh/mesh-mats m)))))))))))))
 
-  ;; Rescales large time steps to avoid overflow in the shifted stiffness and computes dinv once for all 3 axes.
+  ;; Scales every mass entry by an exact power of two so implicit flow systems stay O(1) at extreme mesh scales.
+  (def- scale-mass-pow2 ((m f64-vec) (e i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (scale-mass-pow2 m e (fx+ i 1) n (f64-vec-set out i (mul-pow2 (f64-vec-ref m i) e)))))
+
+  ;; Returns the mesh with unchanged positions and dropped normals when an infinitesimal step is below 1e-324 ulp.
+  (def- identity-flow ((m mesh/Mesh)) -> mesh/Mesh
+    (mesh/make-mesh (mesh/mesh-positions m) (f64-vec-make 0 0.0) (mesh/mesh-uvs m) (mesh/mesh-tris m)
+                    (i32-vec-make 0 0) (mesh/mesh-tri-uvs m) (mesh/mesh-mats m)))
+
+  ;; Finds the largest coordinate magnitude, returning early on any non-finite lane.
+  (def- vec-max-abs ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let* ((x (f64-vec-ref v i)) (a (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (if (not (finite-m a)) a (vec-max-abs v (fx+ i 1) n (if (f64> a best) a best))))))
+
+  ;; Finds the largest mass weight inside one connected component vertex list.
+  (def- comp-max-mass ((xs (list i64)) (mass f64-vec) (best f64)) -> f64
+    (if (null xs) best
+      (let ((w (f64-vec-ref mass (car xs))))
+        (comp-max-mass (cdr xs) mass (if (f64> w best) w best)))))
+
+  ;; Computes one component's compensated centroid offset relative to its anchor vertex.
+  (def- comp-centroid ((p f64-vec) (mass f64-vec) (xs (list i64)) (axis i64) (anchor f64) (scale f64)
+                       (ws f64) (wc f64) (xs-sum f64) (xc f64)) -> f64
+    (if (null xs) (f64/ xs-sum ws)
+      (let* ((u (car xs)) (w (f64/ (f64-vec-ref mass u) scale))
+             (dx (f64- (f64-vec-ref p (fx+ (fx* 3 u) axis)) anchor))
+             (wd (f64- w wc)) (xd (f64- (f64* w dx) xc))
+             (wn (f64+ ws wd)) (xn (f64+ xs-sum xd)))
+        (comp-centroid p mass (cdr xs) axis anchor scale wn (f64- (f64- wn ws) wd) xn (f64- (f64- xn xs-sum) xd)))))
+
+  ;; Writes one component's mass-weighted centroid into every vertex of that component.
+  (def- comp-fill ((xs (list i64)) (cx f64) (cy f64) (cz f64) (out !f64-vec)) -> !f64-vec
+    (if (null xs) out
+      (let ((o (fx* 3 (car xs))))
+        (comp-fill (cdr xs) cx cy cz
+                   (f64-vec-set (f64-vec-set (f64-vec-set out o cx) (fx+ o 1) cy) (fx+ o 2) cz)))))
+
+  ;; Collects one connected component via BFS, fills its mass-weighted centroid, and resumes collapse-loop.
+  (def- comp-bfs ((ptr i32-vec) (col i32-vec) (p f64-vec) (mass f64-vec) (n i64) (v i64) (front i64) (tail i64)
+                  (k i64) (end i64) (comp (list i64)) (vis !i32-vec) (q !i32-vec) (out !f64-vec))
+      -> (res/Result f64-vec str)
+    (cond
+      ((fx< k end)
+       (let ((c (i32-vec-ref col k)))
+         (if (fx= (i32-vec-ref vis c) 0)
+           (comp-bfs ptr col p mass n v front (fx+ tail 1) (fx+ k 1) end (cons c comp)
+                     (i32-vec-set vis c 1) (i32-vec-set q tail c) out)
+           (comp-bfs ptr col p mass n v front tail (fx+ k 1) end comp vis q out))))
+      ((fx< (fx+ front 1) tail)
+       (let* ((nf (fx+ front 1)) (row (i32-vec-ref q nf)))
+         (comp-bfs ptr col p mass n v nf tail (i32-vec-ref ptr row) (i32-vec-ref ptr (fx+ row 1)) comp vis q out)))
+      (t
+       (let* ((cm (comp-max-mass comp mass 0.0)) (o (fx* 3 v))
+              (ax (f64-vec-ref p o)) (ay (f64-vec-ref p (fx+ o 1))) (az (f64-vec-ref p (fx+ o 2)))
+              (cx (f64+ ax (comp-centroid p mass comp 0 ax cm 0.0 0.0 0.0 0.0)))
+              (cy (f64+ ay (comp-centroid p mass comp 1 ay cm 0.0 0.0 0.0 0.0)))
+              (cz (f64+ az (comp-centroid p mass comp 2 az cm 0.0 0.0 0.0 0.0))))
+         (if (and (finite-m cx) (finite-m cy) (finite-m cz))
+           (collapse-loop ptr col p mass n (fx+ v 1) vis q (comp-fill comp cx cy cz out))
+           (res/Err "ddg: non-finite flow centroid"))))))
+
+  ;; Iterates over all connected components of a mesh, collapsing each independently to its own centroid.
+  (def- collapse-loop ((ptr i32-vec) (col i32-vec) (p f64-vec) (mass f64-vec) (n i64) (v i64)
+                       (vis !i32-vec) (q !i32-vec) (out !f64-vec)) -> (res/Result f64-vec str)
+    (cond
+      ((fx>= v n) (res/Ok out))
+      ((not (fx= (i32-vec-ref vis v) 0)) (collapse-loop ptr col p mass n (fx+ v 1) vis q out))
+      (t
+       (let (((v1 !i32-vec) (i32-vec-set vis v 1)) ((q1 !i32-vec) (i32-vec-set q 0 v)))
+         (comp-bfs ptr col p mass n v 0 1 (i32-vec-ref ptr v) (i32-vec-ref ptr (fx+ v 1)) (list v) v1 q1 out)))))
+
+  ;; Returns the exact per-component centroid collapse limit when beta underflows to zero on tiny meshes with huge steps.
+  (def- centroid-collapse ((m mesh/Mesh) (a sp/CsrMatrix) (mass f64-vec) (bi bool)) -> (res/Result mesh/Mesh str)
+    (let* ((p (mesh/mesh-positions m)) (n (f64-vec-len mass)) (ptr (sp/csrmatrix-indptr a)))
+      (if (and bi (not (gram-fits? ptr 0 n 33554432)))
+        (res/Err "ddg: biharmonic product exceeds work limit")
+        (match (collapse-loop ptr (sp/csrmatrix-indices a) p mass n 0
+                              (i32-vec-make n 0) (i32-vec-make n 0) (f64-vec-make (f64-vec-len p) 0.0))
+          ((res/Err err) (res/Err err))
+          ((res/Ok np)
+           (res/Ok (mesh/make-mesh np (f64-vec-make 0 0.0) (mesh/mesh-uvs m) (mesh/mesh-tris m)
+                                   (i32-vec-make 0 0) (mesh/mesh-tri-uvs m) (mesh/mesh-mats m))))))))
+
+  ;; Runs one implicit flow step with mass normalized to [0.5, 2.0] by an exact power of two.
+  (def- smooth-step-scaled ((m mesh/Mesh) (a sp/CsrMatrix) (mass f64-vec) (mmax f64) (lambda-step f64)
+                            (bi bool) (lim lap/DdgLimits)) -> (res/Result mesh/Mesh str)
+    (let* ((n (f64-vec-len mass)) (e (pow2-exp mmax 0)) (es (pow2-exp lambda-step 0))
+           (sm (mul-pow2 lambda-step es))
+           (ed (if bi (fx- (fx* 2 e) es) (fx- e es)))
+           (alpha-n (if (fx<= ed 0) (mul-pow2 sm ed) 1.0))
+           (beta-n (if (fx<= ed 0) 1.0 (mul-pow2 (f64/ 1.0 sm) (fx- 0 ed)))))
+      (cond
+        ((f64= alpha-n 0.0) (res/Ok (identity-flow m)))
+        ((f64= beta-n 0.0) (centroid-collapse m a mass bi))
+        (t
+         (let ((mass-n (scale-mass-pow2 mass e 0 n (f64-vec-make n 0.0))))
+           (match (if bi (biharmonic a mass-n) (res/Ok a))
+             ((res/Err err) (res/Err err))
+             ((res/Ok l)
+              (match (if bi (lap/ddg-mass-shift-dinv l mass-n alpha-n beta-n)
+                       (lap/ddg-mass-shift-trusted l mass-n alpha-n beta-n))
+                ((res/Err err) (res/Err err))
+                ((res/Ok sd) (smooth-xyz m mass-n (mul-pow2 mmax e) (car sd) (cdr sd) beta-n lim))))))))))
+
+  ;; Rescales large time steps or extreme mesh masses to avoid overflow and rhs underflow in the shifted system.
   (def- smooth-step ((m mesh/Mesh) (ops lap/DdgOperators) (lambda-step f64) (bi bool) (lim lap/DdgLimits))
       -> (res/Result mesh/Mesh str)
     (let* ((a (lap/ddgoperators-stiffness ops)) (mass (lap/ddgoperators-mass ops))
+           (mmax (max-mass mass 0 (f64-vec-len mass) 0.0))
            (large (f64> lambda-step 1.0)) (alpha (if large 1.0 lambda-step))
-           (beta (if large (f64/ 1.0 lambda-step) 1.0)))
-      (match (if bi (biharmonic a mass) (res/Ok a))
-        ((res/Err err) (res/Err err))
-        ((res/Ok l)
-         (match (if bi (lap/ddg-mass-shift-dinv l mass alpha beta) (lap/ddg-mass-shift-trusted l mass alpha beta))
-           ((res/Err err) (res/Err err))
-           ((res/Ok sd) (smooth-xyz m mass (car sd) (cdr sd) beta lim)))))))
+           (beta (if large (f64/ 1.0 lambda-step) 1.0))
+           (bm (f64* beta mmax)))
+      (if (and (f64> mmax 1.0e-50) (f64< mmax 1.0e50) (f64> bm 1.0e-50) (f64< bm 1.0e50))
+        (match (if bi (biharmonic a mass) (res/Ok a))
+          ((res/Err err) (res/Err err))
+          ((res/Ok l)
+           (match (if bi (lap/ddg-mass-shift-dinv l mass alpha beta) (lap/ddg-mass-shift-trusted l mass alpha beta))
+             ((res/Err err) (res/Err err))
+             ((res/Ok sd) (smooth-xyz m mass mmax (car sd) (cdr sd) beta lim)))))
+        (smooth-step-scaled m a mass mmax lambda-step bi lim))))
 
   ;; Reassembles the metric after each step using cached topology and CSR slots across all steps.
   (def- flow-loop ((m mesh/Mesh) (cache lap/DdgMeshCache) (step f64) (left i64) (bi bool) (lim lap/DdgLimits))
@@ -227,13 +394,32 @@
          ((res/Err err) (res/Err err))
          ((res/Ok out) (if (fx= left 1) (res/Ok out) (flow-loop out cache step (fx- left 1) bi lim)))))))
 
-  ;; Rejects wide integer step counts before narrowing, builds topology cache once, and runs flow-loop.
+  ;; Builds topology cache once and runs the validated flow loop.
+  (def- flow-run ((m mesh/Mesh) (step f64) (steps i64) (bi bool) (lim lap/DdgLimits)) -> (res/Result mesh/Mesh str)
+    (match (lap/ddg-build-cache m lim)
+      ((res/Err err) (res/Err err))
+      ((res/Ok cache) (flow-loop m cache step steps bi lim))))
+
+  ;; Rejects wide integer step counts before narrowing and prescales tiny meshes by an exact power of two.
   (def- flow-checked ((m mesh/Mesh) (step f64) (steps int) (bi bool) (lim lap/DdgLimits)) -> (res/Result mesh/Mesh str)
     (if (and (fixnump steps) (fx> steps 0) (lap/ddg-limits-valid? lim) (<= steps (lap/ddglimits-max-iterations lim))
              (f64> step 0.0) (finite-m step))
-      (match (lap/ddg-build-cache m lim)
-        ((res/Err err) (res/Err err))
-        ((res/Ok cache) (flow-loop m cache step steps bi lim)))
+      (let* ((p (mesh/mesh-positions m)) (np (f64-vec-len p)) (pm (vec-max-abs p 0 np 0.0)))
+        (if (and (fx> np 0) (fx= (fxmod np 3) 0) (<= (fx/ np 3) (lap/ddglimits-max-vertices lim))
+                 (f64> pm 0.0) (f64< pm 1.0e-100) (finite-m pm))
+          (let* ((e (pow2-exp pm 0)) (ts (mul-pow2 step (if bi (fx* 4 e) (fx* 2 e)))))
+            (if (and (f64> ts 0.0) (finite-m ts))
+              (let ((ms (mesh/make-mesh (scale-mass-pow2 p e 0 np (f64-vec-make np 0.0)) (f64-vec-make 0 0.0)
+                                        (mesh/mesh-uvs m) (mesh/mesh-tris m) (i32-vec-make 0 0)
+                                        (mesh/mesh-tri-uvs m) (mesh/mesh-mats m))))
+                (match (flow-run ms ts steps bi lim)
+                  ((res/Err err) (res/Err err))
+                  ((res/Ok out)
+                   (let ((po (scale-mass-pow2 (mesh/mesh-positions out) (fx- 0 e) 0 np (f64-vec-make np 0.0))))
+                     (res/Ok (mesh/make-mesh po (f64-vec-make 0 0.0) (mesh/mesh-uvs out) (mesh/mesh-tris out)
+                                             (i32-vec-make 0 0) (mesh/mesh-tri-uvs out) (mesh/mesh-mats out)))))))
+              (flow-run m step steps bi lim)))
+          (flow-run m step steps bi lim)))
       (res/Err "ddg: invalid flow step or limits")))
 
   ;; Advances unnormalized implicit mean-curvature flow. It dissipates the frozen Dirichlet energy, not volume.
