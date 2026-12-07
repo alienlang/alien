@@ -76,6 +76,16 @@
              (case q# ((0) (m/cos r#)) ((1) (f64- 0.0 (m/sin r#))) (else (f64- 0.0 (m/cos r#)))))))))
   ;; One component (sel 0: sine, 1: cosine) of geo-sincosd, so each caller computes only the lane it needs.
   (def- sincosd-k ((d f64) (sel i64)) -> f64 (geo-sincosd-m d sel))
+  ;; Both components of geo-sincosd from one reduction, bound to the two names of outs around body: bit for bit
+  ;; sincosd-k at selectors 0 and 1, which use the same reduced angle (d is a plain symbol).
+  (defmacro with-sincosd (d outs &rest body)
+    `(let* ((ok# (and (le -360.0 ,d) (le ,d 360.0))) (w# (if ok# (wrap ,d) 0.0)) (a# (if (f64< w# 0.0) (f64- 0.0 w#) w#))
+            (q# (cond ((f64< a# 45.0) 0) ((f64< a# 135.0) 1) (t 2)))
+            (r# (rad (f64- a# (f64* 90.0 (f64 q#))))) (sr# (m/sin r#)) (cr# (m/cos r#))
+            (ss# (case q# ((0) sr#) ((1) cr#) (else (f64- 0.0 sr#))))
+            (,(nth 0 outs) (if ok# (if (f64< w# 0.0) (f64- 0.0 ss#) ss#) (f64/ 0.0 0.0)))
+            (,(nth 1 outs) (if ok# (case q# ((0) cr#) ((1) (f64- 0.0 sr#)) (else (f64- 0.0 cr#))) (f64/ 0.0 0.0))))
+       ,@body))
   ;; Trig at coordinates uses exact cardinal zeros rather than sin(pi) or cos(pi/2).
   (def geo-sincosd ((d f64)) -> (values f64 f64)
     (values (sincosd-k d 0) (sincosd-k d 1)))
@@ -113,10 +123,10 @@
                                             (f64- 1.57079632679489655800e+00 (f64- (f64- (,poly t#) 6.12323399573676603587e-17) t#))))
          ((f64= x# x#) 1.5707963267948966)
          (t (f64/ 0.0 0.0)))))
-  ;; atan polynomial kernel.
-  (def- atan-poly ((x f64)) -> f64 (geo-atan-poly-m x))
-  ;; atan of a nonnegative argument.
-  (def- atan-pos ((x f64)) -> f64 (geo-atan-pos-m x atan-poly))
+  ;; atan polynomial kernel, inline.
+  (defmacro atan-poly (x) `(geo-atan-poly-m ,x))
+  ;; atan of a nonnegative argument, inline (x evaluated once), so every arctangent is a single call.
+  (defmacro atan-pos (x) `(geo-atan-pos-m ,x atan-poly))
 
   ;; Arctangent in radians (NaN stays NaN).
   (def geo-atan ((x f64)) -> f64
@@ -265,11 +275,14 @@
            (n (f64/ a (f64sqrt (f64- 1.0 (f64* e2 (f64* s s))))))
            (rho (f64* (f64+ n h) c)))
       (make-geocartesian (f64* rho cl) (f64* rho sl) (f64* (f64+ (f64* (f64* f1 f1) n) h) s))))
+  ;; Cartesian position on a validated ellipsoid; the typed record makes both axis reads direct field loads.
+  (def- ecef-at ((e Ellipsoid) (lat f64) (lon f64) (h f64)) -> GeoCartesian
+    (with-sincosd lat (s c) (with-sincosd lon (sl cl) (ecef (ellipsoid-a e) (ellipsoid-f e) h s c sl cl))))
   ;; ECEF axes are x at Greenwich, y at 90E and z at the north pole.
   (def (geo-geodetic-to-ecef g) ((e g) (lat f64) (lon f64) (h f64)) -> (r/Result GeoCartesian str)
     (if (not (and (geo-ellipsoid-valid? e) (latlon? lat lon) (metric? h)))
       (r/Err "geodesy: invalid ellipsoid or geodetic position")
-      (r/Ok (ecef (raw (axis e)) (raw (flat e)) h (sincosd-k lat 0) (sincosd-k lat 1) (sincosd-k lon 0) (sincosd-k lon 1)))))
+      (r/Ok (ecef-at (narrow e) lat lon h))))
 
   ;; Real cube root with a scale-independent binary64 seed and two Newton refinements.
   (def- cube-root ((x f64)) -> f64
@@ -290,10 +303,12 @@
   (def- position ((lat f64) (lon f64) (h f64)) -> (r/Result GeoPosition str)
     (if (and (finite? lat) (finite? lon) (finite? h)) (r/Ok (make-geoposition lat lon h))
       (r/Err "geodesy: unrepresentable Cartesian inverse")))
-  ;; Normal solution of the geocentric inverse on either side of the evolute, published with its longitude.
-  (def- reverse-normal ((rho f64) (z f64) (e2 f64) (e2m f64) (p f64) (eq4 f64) (r f64) (q f64) (lon f64))
+  ;; Normal solution of the geocentric inverse on either side of the evolute, published with its longitude. eq4 is
+  ;; rebuilt exactly as reverse-position forms it, keeping every parameter, lon included, in an unboxed register.
+  (def- reverse-normal ((rho f64) (z f64) (e2 f64) (e2m f64) (p f64) (r f64) (q f64) (lon f64))
       -> (r/Result GeoPosition str)
-    (let* ((u (reverse-u r (f64* (f64* 0.25 p) eq4)))
+    (let* ((eq4 (f64* (f64* e2 e2) q))
+           (u (reverse-u r (f64* (f64* 0.25 p) eq4)))
            (v (f64sqrt (f64+ (f64* u u) eq4)))
            (uv (if (f64< u 0.0) (f64/ eq4 (f64- v u)) (f64+ u v)))
            (w0 (f64/ (f64* (absm e2) (f64- uv q)) (f64* 2.0 v)))
@@ -321,13 +336,16 @@
                   (r (f64/ (f64- (f64+ p0 q0) e4) 6.0)) (pro (f64< e2 0.0))
                   (p (if pro q0 p0)) (q (if pro p0 q0)) (eq4 (f64* e4 q)))
              (if (and (f64< eq4 1.0e-300) (le r 0.0)) (reverse-limit a z e2 e2m e4 p lon)
-               (reverse-normal rho z e2 e2m p eq4 r q lon)))))))
+               (reverse-normal rho z e2 e2m p r q lon)))))))
+  ;; Geodetic position on a validated ellipsoid; on the axis longitude is 0 (typed record, direct field loads).
+  (def- geodetic-at ((e Ellipsoid) (x f64) (y f64) (z f64)) -> (r/Result GeoPosition str)
+    (let* ((rho (hypot-k x y)) (lon (if (f64= rho 0.0) 0.0 (deg (atan2-k y x)))))
+      (reverse-position (ellipsoid-a e) (ellipsoid-f e) rho z lon)))
   ;; Selects the closest normal; on the axis longitude is 0, and ties use the northward normal.
   (def (geo-ecef-to-geodetic g) ((e g) (x f64) (y f64) (z f64)) -> (r/Result GeoPosition str)
     (if (not (and (geo-ellipsoid-valid? e) (metric? x) (metric? y) (metric? z)))
       (r/Err "geodesy: invalid ellipsoid or Cartesian position")
-      (let* ((rho (hypot-k x y)) (lon (if (f64= rho 0.0) 0.0 (deg (atan2-k y x)))))
-        (reverse-position (raw (axis e)) (raw (flat e)) rho z lon))))
+      (geodetic-at (narrow e) x y z)))
 
   ;; Factor the frame rotation into longitude and latitude 2x2 rotations.
   (def- local ((a f64) (f f64) (lat f64) (lon f64) (h f64) (x f64) (y f64) (z f64) (inv bool)) -> GeoCartesian
