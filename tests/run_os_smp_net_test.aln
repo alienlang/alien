@@ -11,9 +11,9 @@
 ;;; wraparound, forged -1/0/negative epochs, missing rights, short and negative slices, corrupted rings and cursors,
 ;;; trap parity and a seeded differential fuzz), scripted COM1 >511-char line flushing (and a "net: ready" split by
 ;;; the flush), an Alien-S bounds trap in Ring 0, RFLAGS.AC/DF never leaking from Ring-3 domains into Ring-0 C code,
-;;; fail-closed KVM_EXIT_IO port policy and strict VMM argument parsing, 26 malformed-ELF64 rejections, the build's
-;;; MIR gate (alien-ir-verify --strict-unpriv over all 45 AArch64 and 45 x86-64 leaf MIRs plus exact `.globl` export
-;;; parity, with 7 tampered-artifact rejections) and C-twin symbol parity.
+;;; fail-closed KVM_EXIT_IO port policy and strict VMM argument parsing, 27 malformed-ELF64 rejections (one a FIFO),
+;;; the build's MIR gate (alien-ir-verify --strict-unpriv over all 45 AArch64 and 45 x86-64 leaf MIRs plus exact
+;;; `.globl` export parity, with 7 tampered-artifact rejections) and C-twin symbol parity.
 
 (import exp.sh :as sh)
 (import exp.str :as s)
@@ -390,8 +390,26 @@
 (def- apply-cases ((raw str) (cases (list pair))) -> (list pair)
   (if (null cases) nil (cons (cons (patch-all raw (car (car cases))) (cdr (car cases))) (apply-cases raw (cdr cases)))))
 
+;; A FIFO named as the kernel must reach the loader's regular-file check (exit 1) instead of blocking open() until a
+;; writer appears: "" when it is rejected, "skip" without mkfifo, otherwise what happened instead.
+(def- reject-fifo-kernel ((work str)) -> str (!fs-ro !fs !exec)
+  (let ((mk (sh/which "mkfifo"))
+        (path (cat work "/bad-smp-fifo.elf")))
+    (cond
+      ((null mk) "skip")
+      ((and (sh/exists-p path) (not (sys-unlink path))) (cat "cannot remove a stale " path))
+      (t
+       (let ((m (sh/exec-cmd (list mk path) "")))
+         (if (not (fx= (at m 0) 0)) (cat "mkfifo failed: " (s/trim (at m 2)))
+           (let* ((r (sh/exec-timeout 15 nil
+                       (list (cat work "/kvm_smp_net") "--kernel" path "--cpus" "1" "--script-text" "halt\n") nil))
+                  (err (at r 2)))
+             (sys-unlink path)
+             (if (and (fx= (at r 0) 1) (fx>= (string-find err "not a regular file" 0) 0)) ""
+               (cat "FIFO kernel image (want \"not a regular file\"): rc=" (str (at r 0)) " " (s/trim err))))))))))
+
 ;; kvm_smp_net's ELF64 loader rejects every malformed image (header, program headers, notes, segment placement,
-;; alignment, flags, identity, 4 KiB-page W^X, PVH/DMA/domain-pool overlap, entry) before any vCPU or KVM use.
+;; alignment, flags, identity, 4 KiB-page W^X, PVH/DMA/domain-pool overlap, entry, a FIFO) before any vCPU or KVM use.
 (def- check-vmm-elf ((work str)) -> sym (!fs-ro !fs !exec !io)
   (let* ((raw (read-file (cat work "/smpnet-aos.elf")))
          (phoff (u32-le raw 32))
@@ -403,10 +421,16 @@
     (if (or (fx< p0 0) (fx< p1 0) (fx< p2 0) (fx< pn 0) (not (fx= (u32-le raw (fx+ p2 4)) 6)))
       (report nil "kvm_smp_net ELF64 loader guards" "missing PT_LOAD/PT_NOTE headers or an unexpected segment order")
       (let* ((cases (append (apply-cases raw (elf-phdr-cases p0 p1 p2 pn raw)) (elf-file-cases raw pn p2)))
-             (why (run-elf-cases work cases 0)))
-        (report (fx= (len why) 0) "kvm_smp_net ELF64 loader guards"
-                (if (fx= (len why) 0) (cat (str (length cases)) "/" (str (length cases)) " malformed images rejected")
-                  why))))))
+             (why (run-elf-cases work cases 0))
+             (fifo (if (fx= (len why) 0) (reject-fifo-kernel work) ""))
+             (n (fx+ (length cases) (if (fx= (len fifo) 0) 1 0))))
+        (progn
+          (if (equal fifo "skip") (skip "kvm_smp_net FIFO kernel image" "mkfifo not found") 'pass)
+          (report (and (fx= (len why) 0) (or (fx= (len fifo) 0) (equal fifo "skip"))) "kvm_smp_net ELF64 loader guards"
+                  (cond
+                    ((fx> (len why) 0) why)
+                    ((and (fx> (len fifo) 0) (not (equal fifo "skip"))) fifo)
+                    (t (cat (str n) "/" (str n) " malformed images rejected")))))))))
 
 ;; kvm_smp_net refuses malformed or out-of-range command-line values with its usage exit (2).
 (def- check-vmm-args ((work str)) -> sym (!fs-ro !exec !io)
