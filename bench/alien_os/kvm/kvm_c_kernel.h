@@ -45,25 +45,27 @@ static void CK(put16)(uint8_t *p, size_t off, uint64_t v) {
     __builtin_memcpy(p + off, &narrow, sizeof narrow);
 }
 
+/* GNU C on x86-64 uses an arithmetic shift for signed lengths, as in the Alien-S leaves. */
 CK_LEAF int64_t CK(phys_alloc_frame)(uint8_t *bm, int64_t len) {
-    if (len < 8) return -1;
-    for (int64_t off = 0; off <= len - 8; off = (int64_t)((uint64_t)off + 8)) {
-        uint64_t w = CK(get64)(bm, CK(checked)(len, off, 8));
+    int64_t words = len >> 3;
+    for (int64_t i = 0; i < words; ++i) {
+        size_t o = (size_t)i * 8;
+        uint64_t w = CK(get64)(bm, o);
         if (w != UINT64_MAX) {
             unsigned bit = (unsigned)__builtin_ctzll(~w);
-            CK(put64)(bm, (size_t)off, w | (UINT64_C(1) << bit));
-            return off * 8 + bit;
+            CK(put64)(bm, o, w | (UINT64_C(1) << bit));
+            return (int64_t)((uint64_t)i * 64 + bit);
         }
-        if (off > INT64_MAX - 8) break;
     }
     return -1;
 }
 
+/* A valid free is idempotent, including a second free of the same frame. */
 CK_LEAF int64_t CK(phys_free_frame)(uint8_t *bm, int64_t len, int64_t frame) {
     if (frame < 0) return -1;
-    int64_t off = (frame >> 6) * 8;
-    if (len < 8 || off > len - 8) return -1;
-    size_t o = CK(checked)(len, off, 8);
+    int64_t word = frame >> 6;
+    if (word >= (len >> 3)) return -1;
+    size_t o = (size_t)word * 8;
     CK(put64)(bm, o, CK(get64)(bm, o) & ~(UINT64_C(1) << (frame & 63)));
     return 0;
 }
@@ -119,10 +121,10 @@ CK_LEAF int64_t CK(cap_mint)(uint8_t *caps, int64_t len, const uint8_t *objs, in
                              uint64_t both, uint64_t rights) {
     int64_t slot = (int64_t)(both & 0xffffffffu);
     int64_t obj = (int64_t)(both >> 32);
-    int64_t off = slot * 32;
+    if (slot >= (len >> 5)) return -1;
+    size_t o = (size_t)slot * 32;
     int64_t ep = CK(obj_get_epoch)(objs, olen, obj);
-    if (ep <= 0 || len < 32 || off > len - 32) return -1;
-    size_t o = CK(checked)(len, off, 32);
+    if (ep <= 0) return -1;
     CK(put64)(caps, o, (uint64_t)obj);
     CK(put64)(caps, o + 8, (uint64_t)ep);
     CK(put32)(caps, o + 16, rights);
@@ -138,14 +140,12 @@ CK_LEAF int64_t CK(cap_check)(const uint8_t *caps, int64_t len, const uint8_t *o
     int64_t off = slot * 32;
     size_t o = CK(checked)(len, off, 32);
     if (CK(get16)(caps, o + 26) == 0) return 0;
-    int64_t id = (int64_t)CK(get64)(caps, o);
     int64_t epoch = (int64_t)CK(get64)(caps, o + 8);
-    if (epoch <= 0) return 0;
-    int64_t cur = CK(obj_get_epoch)(objs, olen, id);
     uint64_t rights = CK(get32)(caps, o + 16);
-    if (epoch != cur) return 0;
-    if ((rights & req) != req) return 0;
-    return 1;
+    int64_t checked = (rights & req) == req ? epoch : 0;
+    if (checked <= 0) return 0;
+    int64_t id = (int64_t)CK(get64)(caps, o);
+    return checked == CK(obj_get_epoch)(objs, olen, id);
 }
 
 CK_LEAF int64_t CK(cap_revoke_slot)(uint8_t *caps, int64_t len, int64_t slot) {
