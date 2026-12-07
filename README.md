@@ -10,20 +10,6 @@
 
 **One pure, native, formally verifiable language across systems, databases, web, mobile, browser, ML, analytics, and operating systems, with automatic rendering into TypeScript, Python, Swift, Kotlin, SQL, Rust, Go, C++20, and Erlang so humans never have to read Lisp.**
 
-<p align="center">
-  <a href="#1-language"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack/tile-core-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/stack/tile-core-light.svg"><img src="docs/assets/stack/tile-core-light.svg" alt="Alien Language: AIR and Proofs" width="168"></picture></a>
-  <a href="#2-database-aliendb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack/tile-db-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/stack/tile-db-light.svg"><img src="docs/assets/stack/tile-db-light.svg" alt="AlienDB: AQL and Vector" width="168"></picture></a>
-  <a href="#3-web-alienweb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack/tile-web-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/stack/tile-web-light.svg"><img src="docs/assets/stack/tile-web-light.svg" alt="AlienWeb: HTTP and RPC" width="168"></picture></a>
-  <a href="#4-mobile-alientouch"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack/tile-touch-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/stack/tile-touch-light.svg"><img src="docs/assets/stack/tile-touch-light.svg" alt="AlienTouch: iOS and Android" width="168"></picture></a>
-  <br>
-  <a href="docs/ALIEN-BROWSER-DESIGN.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack/tile-browser-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/stack/tile-browser-light.svg"><img src="docs/assets/stack/tile-browser-light.svg" alt="AlienBrowser: AML and Sandbox" width="168"></picture></a>
-  <a href="#5-machine-learning-alien-ml"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack/tile-ml-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/stack/tile-ml-light.svg"><img src="docs/assets/stack/tile-ml-light.svg" alt="Alien-ML: PTX and LLMs" width="168"></picture></a>
-  <a href="#6-data-warehouse-aliendw"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack/tile-dw-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/stack/tile-dw-light.svg"><img src="docs/assets/stack/tile-dw-light.svg" alt="AlienDW: OLAP and GPU" width="168"></picture></a>
-  <a href="#7-operating-system-alienos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack/tile-os-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/stack/tile-os-light.svg"><img src="docs/assets/stack/tile-os-light.svg" alt="AlienOS: Microkernel" width="168"></picture></a>
-  <br>
-  <a href="#1-language"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack/foundation-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/stack/foundation-light.svg"><img src="docs/assets/stack/foundation-light.svg" alt="10 Native and Wasm Targets, Direct PTX, Zero libc, Lean 4 Proofs, 9-Language Views" width="684"></picture></a>
-</p>
-
 For updates follow [@yarivs](http://x.com/yarivs).
 
 | Pillar | What it replaces | Headline performance | Intro & Docs |
