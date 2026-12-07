@@ -273,7 +273,11 @@
                        "x-content-type-options" "content-security-policy" "strict-transport-security"
                        "x-frame-options" "referrer-policy")))))
 
-  ;; Filter headers for AWC1 storage while checking <= 64 headers and <= 8192 total header bytes.
+  ;; True iff lowercased header name is forbidden in AWC1 envelopes (stripped framing/security or cookie headers).
+  (def- forbidden-env-hdr-p ((lk str)) -> bool
+    (or (strip-envelope-hdr-p lk) (equal lk "set-cookie") (equal lk "set-cookie2")))
+
+  ;; Filter and validate headers for AWC1 storage using the exact decode rules (<= 64 headers, <= 8192 bytes).
   (def- collect-env-hdrs ((hs (list (pair str str))) (cnt i64) (nb i64) (acc (list (pair str str))))
       -> (? (list (pair str str)))
     (if (null hs)
@@ -282,13 +286,16 @@
              (k (car h))
              (v (cdr h))
              (lk (wt/ascii-lower k)))
-        (if (strip-envelope-hdr-p lk)
-          (collect-env-hdrs (cdr hs) cnt nb acc)
-          (let ((ncnt (fx+ cnt 1))
-                (nnb (fx+ nb (fx+ (len k) (len v)))))
-            (if (or (fx> ncnt 64) (fx> nnb 8192) (fx> (len k) 65535) (fx> (len v) 65535))
-              nil
-              (collect-env-hdrs (cdr hs) ncnt nnb (cons h acc))))))))
+        (cond
+          ((or (not (wt/valid-header-name-p k)) (not (wt/valid-header-val-p v))) nil)
+          ((strip-envelope-hdr-p lk) (collect-env-hdrs (cdr hs) cnt nb acc))
+          ((or (equal lk "set-cookie") (equal lk "set-cookie2")) nil)
+          (t
+           (let ((ncnt (fx+ cnt 1))
+                 (nnb (fx+ nb (fx+ (len k) (len v)))))
+             (if (or (fx> ncnt 64) (fx> nnb 8192))
+               nil
+               (collect-env-hdrs (cdr hs) ncnt nnb (cons h acc)))))))))
 
   ;; Push unsigned 16-bit big-endian integer onto sb.
   (def- push-u16-be! ((sb !strbuf) (v i64)) -> !strbuf
@@ -337,7 +344,7 @@
                    ((sb3 !strbuf) (strbuf-push-str! (push-u32-be! sb2 (len body)) body)))
               (strbuf-to-str sb3)))))))
 
-  ;; Decode rem length-prefixed headers from s starting at p, verifying <= 8192 total header bytes.
+  ;; Decode rem length-prefixed headers from s starting at p, verifying <= 8192 bytes, RFC 9110 syntax, and no forbidden headers.
   (def- decode-env-hdrs ((s str) (p i64) (n i64) (rem i64) (nb i64) (acc (list (pair str str)))) -> (? (pair (list (pair str str)) i64))
     (cond
       ((fx<= rem 0) (cons (reverse acc) p))
@@ -346,7 +353,7 @@
        (let* ((kl (read-u16-be s p))
               (p1 (fx+ p 2))
               (p2 (fx+ p1 kl)))
-         (if (fx> (fx+ p2 2) n)
+         (if (or (fx= kl 0) (fx> kl 256) (fx> (fx+ p2 2) n))
            nil
            (let* ((vl (read-u16-be s p2))
                   (p3 (fx+ p2 2))
@@ -354,7 +361,12 @@
                   (nnb (fx+ nb (fx+ kl vl))))
              (if (or (fx> p4 n) (fx> nnb 8192))
                nil
-               (decode-env-hdrs s p4 n (fx- rem 1) nnb (cons (cons (sub s p1 p2) (sub s p3 p4)) acc)))))))))
+               (let ((k (sub s p1 p2)) (v (sub s p3 p4)))
+                 (if (or (not (wt/valid-header-name-p k))
+                         (not (wt/valid-header-val-p v))
+                         (forbidden-env-hdr-p (wt/ascii-lower k)))
+                   nil
+                   (decode-env-hdrs s p4 n (fx- rem 1) nnb (cons (cons k v) acc)))))))))))
 
   ;; Decode an AWC1 binary envelope back into a WebResp (preserving SafeHtml provenance via raw-html-unsafe), or nil.
   (def resp-envelope-decode ((raw str)) -> (? wt/WebResp)

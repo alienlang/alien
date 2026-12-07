@@ -104,6 +104,8 @@
         (acr-job root "r103_cdc_evict_regress_test" "main" "42")
         (acr-job root "fuzz_ws_html_builder_test" "main" "PASS: WebSocket, SSE, HTML and socket lifecycle")
         (acr-job root "fuzz_wave5_adversarial_test" "main" "PASS fuzz_wave5_adversarial_test")
+        (acr-job root "fuzz_w7_adversarial_test" "main" "PASS fuzz_w7_adversarial_test")
+        (aln-job-opt root "fuzz_w7_adversarial_test" "-O1" (list "--acr") "main" "PASS fuzz_w7_adversarial_test" nil 120)
         (aln-job root "fuzz_webhook_adversarial_test" (list "--acr") "main" "PASS fuzz_webhook_adversarial_test"
           (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) 120)
         (aln-job root "dst_chaos_test" (list "--acr") "main" "42" (list (cons "ALIEN_ACR_SIM_SEED" "1")) 120)))
