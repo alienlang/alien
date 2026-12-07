@@ -637,7 +637,10 @@
   ;; O(N+M) equi hash join on lkeys = rkeys; rwidth is the right row width used for LEFT padding.
   (def aql-hash-join ((kind AqlJoinKind) (left (list (vec dbt/DbVal))) (right (list (vec dbt/DbVal)))
                       (lkeys (list i64)) (rkeys (list i64)) (rwidth i64)) -> (list (vec dbt/DbVal))
-    (hj-probe left lkeys (hj-build right rkeys (map)) (left-p kind) (nulls rwidth nil) nil))
+    (let ((pad (nulls rwidth nil)) (outer (left-p kind)))
+      (if (not (fx= (len lkeys) (len rkeys)))
+        (if outer (reverse (pad-all left pad nil)) nil)
+        (hj-probe left lkeys (hj-build right rkeys (map)) outer pad nil))))
 
   ;; Compare the join keys of l (columns lk) and r (columns rk).
   (def- jk-cmp ((l (vec dbt/DbVal)) (lk (list i64)) (r (vec dbt/DbVal)) (rk (list i64))) -> i64
@@ -688,13 +691,14 @@
   ;; O(N log N + M log M) sort-merge equi join, output in key order then unmatched NULL-key LEFT rows.
   (def aql-sort-merge-join ((kind AqlJoinKind) (left (list (vec dbt/DbVal))) (right (list (vec dbt/DbVal)))
                             (lkeys (list i64)) (rkeys (list i64)) (rwidth i64)) -> (list (vec dbt/DbVal))
-    (let* ((lp (split-joinable left lkeys nil nil))
-           (rp (split-joinable right rkeys nil nil))
-           (pad (nulls rwidth nil))
-           (outer (left-p kind))
-           (merged (smj-loop (aql-order-by (car lp) (asc-keys lkeys nil)) (aql-order-by (car rp) (asc-keys rkeys nil))
-                             lkeys rkeys outer pad nil)))
-      (if outer (append merged (reverse (pad-all (cdr lp) pad nil))) merged)))
+    (let ((pad (nulls rwidth nil)) (outer (left-p kind)))
+      (if (not (fx= (len lkeys) (len rkeys)))
+        (if outer (reverse (pad-all left pad nil)) nil)
+        (let* ((lp (split-joinable left lkeys nil nil))
+               (rp (split-joinable right rkeys nil nil))
+               (merged (smj-loop (aql-order-by (car lp) (asc-keys lkeys nil)) (aql-order-by (car rp) (asc-keys rkeys nil))
+                                 lkeys rkeys outer pad nil)))
+          (if outer (append merged (reverse (pad-all (cdr lp) pad nil))) merged)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Data-Defined Plans & Materialized Views
@@ -742,8 +746,10 @@
   (def aql-run ((snap st/DbSnap) (p AqlPlan)) -> (res/Result (list (vec dbt/DbVal)) dbt/DbErr)
     (match p
       ((AqlPScan tid) (match (st/db-table-by-id snap tid) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok (aql-scan snap tid)))))
-      ((AqlPPkRange tid lo hi) (res/Ok (aql-pk-range snap tid lo hi -1)))
-      ((AqlPIdxEq tid ix v) (res/Ok (aql-idx-eq snap tid ix v)))
+      ((AqlPPkRange tid lo hi)
+       (match (st/db-table-by-id snap tid) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok (aql-pk-range snap tid lo hi -1)))))
+      ((AqlPIdxEq tid ix v)
+       (match (st/db-table-by-id snap tid) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok (aql-idx-eq snap tid ix v)))))
       ((AqlPFilter src _) (run-then snap src p))
       ((AqlPProject src _) (run-then snap src p))
       ((AqlPOrder src _) (run-then snap src p))
@@ -863,13 +869,18 @@
 
   ;; Reciprocal Rank Fusion of any ranked (pk . score) lists: top k by fused score desc, pk asc on ties.
   (def aql-rrf ((lists (list (list (pair i64 f64)))) (k i64) (rrf-k f64)) -> (list (pair i64 f64))
-    (let ((m (rrf-all lists rrf-k (map))))
-      (rows->scores (aql-top-k (score-rows m (map-keys m) nil) (list (cons 0 t) (cons 1 nil)) k) nil)))
+    (if (or (fx<= k 0) (not (dbt/db-f64-finite-p rrf-k)) (f64< rrf-k 0.0))
+      nil
+      (let ((m (rrf-all lists rrf-k (map))))
+        (rows->scores (aql-top-k (score-rows m (map-keys m) nil) (list (cons 0 t) (cons 1 nil)) k) nil))))
 
   ;; Hybrid search: RRF (k = 60) of vector k-NN and BM25 candidates (4k each), returning the fused top k.
   (def aql-hybrid ((ix vec/HnswIndex) (vids i64-vec) (fidx fts/FtsIndex) (fids i64-vec) (q-text str) (q-vec f32-vec)
                    (k i64) (ef i64)) -> (list (pair i64 f64))
-    (aql-rrf (list (aql-vec-knn ix vids q-vec (fx* k 4) ef) (aql-fts fidx fids q-text (fx* k 4))) k 60.0))
+    (if (fx<= k 0)
+      nil
+      (let ((cand (if (fx> k 268435456) 1073741824 (fx* k 4))))
+        (aql-rrf (list (aql-vec-knn ix vids q-vec cand ef) (aql-fts fidx fids q-text cand)) k 60.0))))
 
   ;; Parsed JSONB document held as text in column col of row, or nil.
   (def- jsonb-at ((row (vec dbt/DbVal)) (col i64)) -> (? jb/Jsonb)
@@ -942,7 +953,9 @@
   ;; Breadth-first traversal from root over atype up to max-depth hops, visiting at most limit nodes;
   ;; returns (id . depth) in visit order with root at depth 0.
   (def aql-graph-bfs ((g gr/GraphStore) (root i64) (atype sym) (max-depth i64) (limit i64)) -> (list (pair i64 i64))
-    (bfs-loop g atype max-depth limit (list (cons root 0)) nil (put (map) root t) (list (cons root 0)) 1))
+    (if (or (fx<= limit 0) (fx< max-depth 0))
+      nil
+      (bfs-loop g atype max-depth limit (list (cons root 0)) nil (put (map) root t) (list (cons root 0)) 1)))
 
   ;; FIFO frontier as (front . back) lists; out accumulates visits in reverse.
   (def- bfs-loop ((g gr/GraphStore) (atype sym) (max-depth i64) (limit i64) (front (list (pair i64 i64)))

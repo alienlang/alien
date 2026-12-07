@@ -28,7 +28,7 @@
     (safe-links (list str))
     (blocked-links (list str)))
 
-  ;; Split extracted page text into bounded lines of at most `max-cols` chars (max `max-lines` lines).
+  ;; Split extracted page text into bounded lines of at most `max-cols` chars (max `max-lines` lines; CRLF-aware).
   (def- split-pdf-lines ((s str) (pos i64) (n i64) (max-cols i64) (max-lines i64)
                           (acc (list str))) -> (list str)
     (if (or (fx>= pos n) (fx>= (len acc) max-lines))
@@ -36,8 +36,18 @@
       (let* ((lim-end (let ((e (fx+ pos max-cols))) (if (fx< e n) e n)))
              (nl (find-nl s pos lim-end)))
         (if (fx>= nl 0)
-          (split-pdf-lines s (fx+ nl 1) n max-cols max-lines (cons (sub s pos nl) acc))
-          (split-pdf-lines s lim-end n max-cols max-lines (cons (sub s pos lim-end) acc))))))
+          (let ((nxt (if (and (fx= (byte s nl) 13) (fx< (fx+ nl 1) n) (fx= (byte s (fx+ nl 1)) 10))
+                       (fx+ nl 2) (fx+ nl 1))))
+            (split-pdf-lines s nxt n max-cols max-lines (cons (sub s pos nl) acc)))
+          ;; Consume a single line break immediately after an exact `max-cols` line so it never emits a phantom blank line.
+          (let ((nxt (cond
+                       ((and (fx< lim-end n) (fx= (byte s lim-end) 13)
+                             (fx< (fx+ lim-end 1) n) (fx= (byte s (fx+ lim-end 1)) 10))
+                        (fx+ lim-end 2))
+                       ((and (fx< lim-end n) (or (fx= (byte s lim-end) 10) (fx= (byte s lim-end) 13)))
+                        (fx+ lim-end 1))
+                       (t lim-end))))
+            (split-pdf-lines s nxt n max-cols max-lines (cons (sub s pos lim-end) acc)))))))
 
   (def- find-nl ((s str) (i i64) (end i64)) -> i64
     (cond
@@ -86,9 +96,10 @@
         ((fx< (len raw-bytes) 8) (res/Err "ERR_PDF: truncated PDF bytes"))
         ((fx> (len raw-bytes) (lim/browserlimits-max-doc-bytes l)) (res/Err "ERR_LIMIT: PDF exceeds max_doc_bytes"))
         ((not (equal (sub raw-bytes 0 5) "%PDF-")) (res/Err "ERR_PDF: invalid PDF magic header"))
-        ;; Cap per-page Flate/decode budget to max-response-bytes / 32 (max 512 KiB/page) to prevent 32x bomb inflation (Opus M5 fix).
+        ;; Cap per-page Flate/decode budget to min(max-response-bytes, max(65536, max-response-bytes / 32)).
         (t
-         (let* ((per-page (let ((v (fx/ (lim/browserlimits-max-response-bytes l) 32))) (if (fx< v 65536) 65536 v)))
+         (let* ((mr (lim/browserlimits-max-response-bytes l))
+                (per-page (let* ((v0 (fx/ mr 32)) (v1 (if (fx< v0 65536) 65536 v0))) (if (fx> v1 mr) mr v1)))
                 (plim (pdf/make-limits 32768 32 per-page 32768 64 per-page per-page 16384)))
            (match (pdf/open-strict raw-bytes plim)
              ((res/Err e) (res/Err (cat "ERR_PDF: " e)))
@@ -131,16 +142,18 @@
   ;; Build compositor-validated DisplayList frame for a PdfViewDoc inside a zero-cap tab viewport.
   (def pdf-render-frame ((pdoc PdfViewDoc) (w-px i64) (h-px i64) (dark-mode bool)
                          (limits lim/BrowserLimits)) -> (res/Result pt/ValidatedFrame str)
-    (let* ((pal (if dark-mode (ga/theme-dark) (ga/theme-light)))
-           (vp (lay/make-rectq4 0 0 (fxshl w-px 4) (fxshl h-px 4)))
-           (hdr (list (pt/DFillRect vp (ga/themepalette-bg pal))
-                      (pt/DFillRect (lay/make-rectq4 0 0 (fxshl w-px 4) 640) (ga/themepalette-surface pal))
-                      (pt/DDrawText 256 448 288 (ga/themepalette-fg pal)
-                        (cat "PDF [zero-cap]: " (pdfviewdoc-title pdoc) " ("
-                             (str (pdfviewdoc-page-count pdoc)) "p)"))))
-           (body (reverse (emit-pdf-pages (pdfviewdoc-page-texts pdoc) 0 832 (fxshl w-px 4) pal nil)))
-           (cmds (append hdr body)))
-      (pt/compositor-validate-display-list "tab-pdf" 1 1 vp cmds (map) 0 limits)))
+    (if (or (fx<= w-px 0) (fx<= h-px 0))
+      (res/Err "ERR_PDF_VIEWPORT: viewport dimensions must be positive")
+      (let* ((pal (if dark-mode (ga/theme-dark) (ga/theme-light)))
+             (vp (lay/make-rectq4 0 0 (fxshl w-px 4) (fxshl h-px 4)))
+             (hdr (list (pt/DFillRect vp (ga/themepalette-bg pal))
+                        (pt/DFillRect (lay/make-rectq4 0 0 (fxshl w-px 4) 640) (ga/themepalette-surface pal))
+                        (pt/DDrawText 256 448 288 (ga/themepalette-fg pal)
+                          (cat "PDF [zero-cap]: " (pdfviewdoc-title pdoc) " ("
+                               (str (pdfviewdoc-page-count pdoc)) "p)"))))
+             (body (reverse (emit-pdf-pages (pdfviewdoc-page-texts pdoc) 0 832 (fxshl w-px 4) pal nil)))
+             (cmds (append hdr body)))
+        (pt/compositor-validate-display-list "tab-pdf" 1 1 vp cmds (map) 0 limits))))
 
   ;; One-shot zero-cap PDF -> PNG rendering pipeline under BrowserLimits.
   (def pdf-render-png ((raw-bytes str) (w-px i64) (h-px i64) (dark-mode bool)
