@@ -2733,6 +2733,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/orbital/alien_arm.aln",
+        "bench/orbital/run.aln",
         "bench/geodesy/alien_arm.aln",
         "bench/geodesy/run.aln",
         "bench/prox_opt/alien_arm.aln",
@@ -2876,6 +2878,9 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_orbital_test.aln",
+        "tests/exp_orbital_edge_test.aln",
+        "tests/exp_orbital_review_test.aln",
         "tests/exp_geodesy_test.aln",
         "tests/exp_geodesy_edge_test.aln",
         "tests/exp_geodesy_regress_test.aln",
@@ -4049,6 +4054,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-delaunay-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["delaunay"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-orbital-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["orbital"]),
             EnvS,
             Wd,
             nil
