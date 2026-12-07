@@ -294,6 +294,10 @@ pd_mmio:    .skip 4096
 user_pt:    .skip 4096
 stack:      .skip 16384
 stack_top:
+probe_resume_sp: .skip 8
+
+.section .bss.cold,"aw",@nobits
+.balign 4096
 exception_stack: .skip 16384
 .global exception_stack_top
 exception_stack_top:
@@ -312,5 +316,4 @@ nmi_ist_top:
 mc_ist_stack: .skip 4096
 .global mc_ist_top
 mc_ist_top:
-probe_resume_sp: .skip 8
 .section .note.GNU-stack,"",@progbits
