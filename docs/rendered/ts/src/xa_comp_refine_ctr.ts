@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 87 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1307,6 +1307,25 @@ export function xaRefForeignTabs(ifm: unknown, lt: unknown, ct: unknown): unknow
   return cons(((at === null) ? lt : xaRefForeignLevels(xaAvlKeysStk([at], null), at, lt)), tail(raw));
 }
 
+/**
+ * Type names (with arities) the sibling metas `ifm` declare, so the pass reads a foreign `Score` as a whole-program
+ * compile would: unseen, `(struct Wrap (x Score))` was spliced as two bare fields ("make-wrap expects 2 arguments").
+ */
+export function xaRefForeignTnames(ifm: unknown, acc: unknown): unknown {
+  if ((pairp(ifm) === null)) {
+    return acc;
+  } else {
+    const m = head(ifm);
+    const hd = (
+      (pairp(m) && symbolp(head(m)) && pairp(tail(m)) && stringp(nth(1n, m)))
+        ? xaRefLow(head(m))
+        : ""
+    );
+    const ar = (al_equal(hd, "__xa_type_meta") ? xaNthSafe(2n, m) : (al_truthy(xaStrIn(hd, "__xa_struct_meta", "__xa_data_meta")) ? (numberp(xaNthSafe(4n, m)) ? nth(4n, m) : 0n) : null));
+    return xaRefForeignTnames(tail(ifm), (numberp(ar) ? xaAvlPut(stringDowncase(nth(1n, m)), ar, acc) : acc));
+  }
+}
+
 /** Copies every foreign alias's levels into the resolved table unless the unit resolved that name itself. */
 export function xaRefAddForeign(names: unknown, lt: unknown, rtab: unknown): unknown {
   if ((names === null)) {
@@ -1363,10 +1382,10 @@ export function xaRefForeignSplit(names: unknown, ct: unknown, recP: unknown, tn
  * every nested refined `let`, `bind` and `lambda` already lowered for the lambda pass, which never walks the checks it
  * synthesizes. `tnr` is the type names carrying the raw record and container alias tables for the use-site hygiene walk
  * (`xa-ref-hy-push-recal`), and `raw` the table with every predicate as written, which the unit's interface marks
- * publish (`xa-ref-export-marks`).
+ * publish (`xa-ref-export-marks`). `ftn` seeds the type names with the sibling units' (`xa-ref-foreign-tnames`).
  */
-export function xaRefBuildTabs(forms: unknown, ft: unknown): unknown {
-  const tnames = xaRefCollectVars(forms, xaRefCollectTnames(forms, null));
+export function xaRefBuildTabs(forms: unknown, ft: unknown, ftn: unknown): unknown {
+  const tnames = xaRefCollectVars(forms, xaRefCollectTnames(forms, ftn));
   const col = xaRefCollectRefs(forms, tnames, null, null, null);
   const lt = head(ft);
   const tab = ((lt === null) ? nth(0n, col) : xaAvlPut(" ?foreign", lt, nth(0n, col)));
@@ -1615,7 +1634,7 @@ export function xaRefExportMarks(forms0: unknown, ifm: unknown): unknown {
     (xaRefCollectCtrAliases(forms0, null, null) === null))) {
     return null;
   } else {
-    const bt = xaRefBuildTabs(forms0, ft);
+    const bt = xaRefBuildTabs(forms0, ft, xaRefForeignTnames(ifm, null));
     return xaRefExportLoop(forms0, nth(4n, bt), nth(1n, bt), null);
   }
 }

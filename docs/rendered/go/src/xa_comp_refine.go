@@ -4391,7 +4391,7 @@ func xaRefDesugarIf(forms any, ifm any) any {
 	if ((alHead(ft) == nil) && (alTail(ft) == nil) && (xaRefNeedsP(forms) == nil)) {
 		return forms
 	} else {
-		bt := xaRefBuildTabs(forms, ft)
+		bt := xaRefBuildTabs(forms, ft, xaRefForeignTnames(ifm, nil))
 		top := xaRefRwTop(forms, nth(0, bt), nth(1, bt), nil)
 		return xaMpatRefMark(xaRefCtrAddHelpers(xaRefRwLams(top, nth(2, bt), nth(3, bt), nil)), nth(0, bt))
 	}

@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 47 fns, 0 structs | 26 effectful]
+% [Alien pure view (erlang) | 48 fns, 0 structs | 27 effectful]
 % effects: sys-exec=6
 -module(alien_mod).
--export([xat_run_env_stats/3, xat_p15a_src/0, xat_p15a_exp/0, xat_p15b_src/0, xat_p15c_src/0, xat_p15d_src/0, xat_check_p15a/2, xat_check_p15b/2, xat_check_p15d_tcp/2, xat_p15e_f5_src/0, xat_p15e_src/0, xat_p15e_exp/0, xat_check_p15e/3, xat_run_phase16/2, xat_p16a_pos_src/0, xat_check_p16a/3, xat_p16a_mac_src/0, xat_check_p16a_mac/3, xat_p16b_pure_src/0, xat_p16b_jit_src/0, xat_p16b_grow_chk/2, xat_check_p16b/2, xat_check_p16c_xao/3, xat_check_p16c_xao_targ/3, xat_check_p16c/4, xat_check_p16d/3, xat_check_p16a_xao/3, xat_p17ovr_write/3, xat_p17ovr_case/7, xat_o4r9_cli_xao_case/8, xat_check_o4r9_xao/4, xat_check_p17a_xao_ovr/3, xat_check_p17a_xao_xif2/3, xat_check_p17_macro_validation/4, xat_check_p17_result_io_hygiene/4, xat_check_p17_neon_lib/4, xat_p16e_src/0, xat_p16e_jit_src/0, xat_p16e_mk_180_defuns/3, xat_p16e_reject_cases_at/2, xat_check_p16e/3, xat_run_phase17/2, xat_p17a_src/0]).
+-export([xat_run_env_stats/3, xat_p15a_src/0, xat_p15a_exp/0, xat_p15b_src/0, xat_p15c_src/0, xat_p15d_src/0, xat_check_p15a/2, xat_check_p15b/2, xat_check_p15d_tcp/2, xat_p15e_f5_src/0, xat_p15e_src/0, xat_p15e_exp/0, xat_check_p15e/3, xat_run_phase16/2, xat_p16a_pos_src/0, xat_check_p16a/3, xat_p16a_mac_src/0, xat_check_p16a_mac/3, xat_p16b_pure_src/0, xat_p16b_jit_src/0, xat_p16b_grow_chk/2, xat_check_p16b/2, xat_check_p16c_xao/3, xat_check_p16c_xao_targ/3, xat_check_p16c/4, xat_check_p16d/3, xat_check_p16a_xao/3, xat_p17ovr_write/3, xat_p17ovr_case/7, xat_o4r9_cli_xao_case/8, xat_check_o4r9_xao/4, xat_check_p17a_xao_ovr/3, xat_check_p17a_xao_xif2/3, xat_check_p17a_xao_ref_fields/3, xat_check_p17_macro_validation/4, xat_check_p17_result_io_hygiene/4, xat_check_p17_neon_lib/4, xat_p16e_src/0, xat_p16e_jit_src/0, xat_p16e_mk_180_defuns/3, xat_p16e_reject_cases_at/2, xat_check_p16e/3, xat_run_phase17/2, xat_p17a_src/0]).
 
 %% Execute a compiled binary with `ALIEN_GC_STATS=1 ALIEN_PROFILE_JSON=1` and parse `GC_COLLECTIONS=` and `ALLOC_BYTES=`.
 % !caps: !exec
@@ -2678,6 +2678,78 @@ xat_check_p17a_xao_xif2(LinkerBin, Comp, Td) ->
         ]
     ).
 
+%% Phase 17A XAO single-field checks for units the refinement pass rewrites (a sibling alias, a sibling refined alias,
+%% the unit's own refinement): a sibling-typed field stays one field and grouped `defstruct` lists are still unwrapped.
+% !caps: (!fs !exec)
+xat_check_p17a_xao_ref_fields(LinkerBin, Comp, Td) ->
+    Xd = xat_path_join(Td, "p17a_xao_ref_fields"),
+    U2 = xat_put_file(Td, "p17a_ref_iface_u2.aln", "(struct Wrap (x Score))\n"),
+    Its = xat_put_file(Td, "p17a_ref_iface_items.aln", "((xif-meta (__xa_type_meta \"score\" 0 nil i64)))\n"),
+    sys_mkdir(Xd),
+    xat_first_err(
+        [
+            xat_checks(
+                a__ok(
+                    Comp("--call", "xa-xao-iface-with", "--aln-file-arg", U2, "--aln-file-arg", Its, "--raw"),
+                    ("(__xa_struct_meta \"wrap\" 1 (1) 0 (i64) nil)")("S make-wrap 1 (def make-wrap ((x i64)) -> wrap nil)"),
+                    "Phase17A-xao-ref-iface-one-field"
+                )
+            ),
+            xat_p17ovr_case(
+                LinkerBin,
+                Comp,
+                Xd,
+                "ref-foreign-fields",
+                [
+                    al_cons("u1.aln", "(type Score i64)\n(struct Pt (x f64) (y f64))\n(data Sh (Circ (r i64)) (Sq (s i64)))\n(type Scs (vec i64))\n"),
+                    al_cons("u2.aln", ("(struct H1 (p Pt))\n(struct H2 (s Sh))\n(defstruct H3 (x Score))\n(struct (H4 a) (x Score))\n(struct H5 (xs Scs))\n" ++ "(def mk1 () -> H1 (make-h1 (make-pt 1.5 2.5)))\n(def mk2 () -> H2 (make-h2 (Circ 3)))\n(def mk3 () -> H3 (make-h3 4))\n" ++ "(def mk4 () -> (H4 i64) (make-h4 5))\n(def mk5 () -> H5 (make-h5 (vec 1 2)))\n")),
+                    al_cons("u3.aln", "(def main () (list (pt-y (h1-p (mk1))) (match (h2-s (mk2)) ((Circ r) r) ((Sq s) s)) (h3-x (mk3)) (h4-x (mk4)) (len (h5-xs (mk5)))))\n")
+                ],
+                nil,
+                "(2.5 3 4 5 2)"
+            ),
+            xat_p17ovr_case(
+                LinkerBin,
+                Comp,
+                Xd,
+                "ref-foreign-refined",
+                [
+                    al_cons("u1.aln", "(type Pos (i64 p (> p 0)))\n(type Ps (vec (i64 p (> p 0))))\n"),
+                    al_cons("u2.aln", "(struct W (x Pos))\n(struct H (xs Ps))\n(def mk-w () -> W (make-w 5))\n(def mk-h () -> H (make-h (vec 1 2)))\n"),
+                    al_cons("u3.aln", "(def main () (list (w-x (mk-w)) (len (h-xs (mk-h)))))\n")
+                ],
+                nil,
+                "(5 2)"
+            ),
+            xat_p17ovr_case(
+                LinkerBin,
+                Comp,
+                Xd,
+                "ref-local-foreign-struct",
+                [
+                    al_cons("u1.aln", "(struct Pt (x f64) (y f64))\n"),
+                    al_cons("u2.aln", "(struct Hold (p Pt))\n(def pos ((x (i64 q (> q 0)))) -> i64 x)\n(def mk-h () -> Hold (make-hold (make-pt 1.5 2.5)))\n"),
+                    al_cons("u3.aln", "(def main () (pt-y (hold-p (mk-h))))\n")
+                ],
+                nil,
+                "2.5"
+            ),
+            xat_p17ovr_case(
+                LinkerBin,
+                Comp,
+                Xd,
+                "ref-grouped",
+                [
+                    al_cons("u1.aln", "(type Score i64)\n"),
+                    al_cons("u2.aln", "(defstruct R ((a Score) (b Score)))\n(defstruct P (x y))\n(def mk-r () -> R (make-r 1 2))\n(def mk-p () -> P (make-p 3 4))\n"),
+                    al_cons("u3.aln", "(def main () (list (r-a (mk-r)) (r-b (mk-r)) (p-x (mk-p)) (p-y (mk-p))))\n")
+                ],
+                nil,
+                "(1 2 3 4)"
+            )
+        ]
+    ).
+
 %% Check the installed macro definitions without embedding copies or relying on a later type error.
 % !caps: (!fs !exec)
 xat_check_p17_macro_validation(CliBin, Comp, Libd, Td) ->
@@ -3285,6 +3357,7 @@ xat_run_phase17(Cfg, Td) ->
             xat_check_p16a_xao(LinkerBin, Comp, Td),
             xat_check_p17a_xao_ovr(LinkerBin, Comp, Td),
             xat_check_p17a_xao_xif2(LinkerBin, Comp, Td),
+            xat_check_p17a_xao_ref_fields(LinkerBin, Comp, Td),
             xat_check_p17_neon_lib(Cfg, CliBin, Comp, Td),
             xat_check_p16b(Comp, Td),
             xat_check_o4r9_xao(CliBin, Comp, LinkerBin, Td),
@@ -3298,7 +3371,7 @@ xat_run_phase17(Cfg, Td) ->
             xat_pass(
                 T0,
                 "Phase 17",
-                ("!unique(7 types+FBIP+10 rejects+macro-gen FBIP/reject+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+" ++ "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+" ++ "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK")
+                ("!unique(7 types+FBIP+10 rejects+macro-gen FBIP/reject+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02, refined-unit sibling-typed fields)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+" ++ "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+" ++ "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK")
             )
     end.
 
