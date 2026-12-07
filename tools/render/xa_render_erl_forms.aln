@@ -76,13 +76,14 @@
                                 (t nil)))
                        (cap-cmt (if (null cap-s) "" (cat "% !caps: " (xar-sanitize-comment cap-s nil) "\n")))
                        (uniq-cmt (if (null uniq-all) "" (cat "% !unique: " (xar-sanitize-comment (string-join uniq-all ", ") nil) "\n")))
+                       (bor-cmt (xar-t21-bor-comment params pnames "% &borrow: "))
                        (dec-s (xar-erl-render-decreases decs env1 stbl-tp nil)))
                   (bind (req-lines u1) (xar-erl-render-asserts reqs "requires" env1 stbl-tp nil)
                     (let ((env2 (xar-erl-env-with-used env1 u1))
                           (req-pfx (if (null req-lines) "" (cat (string-join req-lines ",\n") ",\n"))))
                       (if (null ens)
                         (bind (bstr _u2) (xar-erl-render-body body env2 stbl-tp t 1)
-                          (cat ann doc loc-cmt cap-cmt uniq-cmt req-cmt spec-cmt
+                          (cat ann doc loc-cmt cap-cmt uniq-cmt bor-cmt req-cmt spec-cmt
                                fn-name "(" (string-join pnames ", ") ") ->\n"
                                dec-s req-pfx "    " bstr ".\n\n"))
                         (bind (rvar env3) (xar-erl-fresh-tmp "Result" env2)
@@ -92,7 +93,7 @@
                                              u2 kw cm (xar-erl-env-aliases env3) (xar-erl-env-unqual env3)
                                              (xar-erl-env-funs env3) (xar-erl-env-vars env3))))
                               (bind (ens-lines _u3) (xar-erl-render-asserts ens "ensures" ens-env stbl-tp nil)
-                                (cat ann doc loc-cmt cap-cmt uniq-cmt req-cmt spec-cmt
+                                (cat ann doc loc-cmt cap-cmt uniq-cmt bor-cmt req-cmt spec-cmt
                                      fn-name "(" (string-join pnames ", ") ") ->\n"
                                      dec-s req-pfx
                                      "    " rvar " = " bstr ",\n"

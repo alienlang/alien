@@ -137,6 +137,7 @@ end ++ xar_t15_erl_where_comment(al_car(al_cdr(Form)), Env1, StblTp)),
         true -> "";
         false -> ("% !unique: " ++ xar_sanitize_comment(string_join(UniqAll, ", "), nil) ++ "\n")
     end,
+    BorCmt = xar_t21_bor_comment(Params, Pnames, "% &borrow: "),
     DecS = xar_erl_render_decreases(Decs, Env1, StblTp, nil),
     {values, ReqLines, U1} = xar_erl_render_asserts(Reqs, "requires", Env1, StblTp, nil),
     Env2 = xar_erl_env_with_used(Env1, U1),
@@ -147,7 +148,7 @@ end ++ xar_t15_erl_where_comment(al_car(al_cdr(Form)), Env1, StblTp)),
     case (Ens =:= nil orelse Ens =:= []) of
         true ->
             {values, Bstr, _U2} = xar_erl_render_body(Body, Env2, StblTp, true, 1),
-            (Ann ++ Doc ++ LocCmt ++ CapCmt ++ UniqCmt ++ ReqCmt ++ SpecCmt ++ FnName ++ "(" ++ string_join(Pnames, ", ") ++ ") ->\n" ++ DecS ++ ReqPfx ++ "    " ++ Bstr ++ ".\n\n");
+            (Ann ++ Doc ++ LocCmt ++ CapCmt ++ UniqCmt ++ BorCmt ++ ReqCmt ++ SpecCmt ++ FnName ++ "(" ++ string_join(Pnames, ", ") ++ ") ->\n" ++ DecS ++ ReqPfx ++ "    " ++ Bstr ++ ".\n\n");
         false ->
             {values, Rvar, Env3} = xar_erl_fresh_tmp("Result", Env2),
             {values, Bstr_1, U2} = xar_erl_render_body(Body, Env3, StblTp, nil, 1),
@@ -162,7 +163,7 @@ end ++ xar_t15_erl_where_comment(al_car(al_cdr(Form)), Env1, StblTp)),
                 xar_erl_env_vars(Env3)
             ),
             {values, EnsLines, _U3} = xar_erl_render_asserts(Ens, "ensures", EnsEnv, StblTp, nil),
-            (Ann ++ Doc ++ LocCmt ++ CapCmt ++ UniqCmt ++ ReqCmt ++ SpecCmt ++ FnName ++ "(" ++ string_join(Pnames, ", ") ++ ") ->\n" ++ DecS ++ ReqPfx ++ "    " ++ Rvar ++ " = " ++ Bstr_1 ++ ",\n" ++ string_join(EnsLines, ",\n") ++ ",\n" ++ "    " ++ Rvar ++ ".\n\n")
+            (Ann ++ Doc ++ LocCmt ++ CapCmt ++ UniqCmt ++ BorCmt ++ ReqCmt ++ SpecCmt ++ FnName ++ "(" ++ string_join(Pnames, ", ") ++ ") ->\n" ++ DecS ++ ReqPfx ++ "    " ++ Rvar ++ " = " ++ Bstr_1 ++ ",\n" ++ string_join(EnsLines, ",\n") ++ ",\n" ++ "    " ++ Rvar ++ ".\n\n")
     end.
 
 %% Struct -> -record(name, {f1, f2}). + non-colliding make_/p/getter/with_ helpers

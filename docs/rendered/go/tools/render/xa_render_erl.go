@@ -1108,7 +1108,7 @@ func xarErlBindParamsEx(ps any, isMacro any, env any, stbl any, accN any, accT a
 		} else {
 			sym, hasTy, ty, hasPred, pred := xarSplitTypedParam(alHead(ps))
 			nm, env2 := xarErlAllocVar(sym, env)
-			tys := func() any { if alTruthy(hasTy) { return xarErlRenderType(ty, env, stbl, nil) }; return nil }()
+			tys := func() any { if alTruthy(hasTy) { return xarErlRenderType(xarT21BorErase(ty), env, stbl, nil) }; return nil }()
 			naccP := func() any { if alTruthy(hasPred) { return alCons(pred, accP) }; return accP }()
 			naccU := func() any { if (alTruthy(hasTy) && alTruthy(xarTyIsUniqueP(ty))) { return alCons(alCat(nm, ": ", alStr(ty)), accU) }; return accU }()
 			return xarErlBindParamsEx(

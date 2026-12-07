@@ -3954,22 +3954,15 @@ func xaAirOptLFminmaxFn(fn any) any {
 	}
 }
 
-// Increments predecessor counts in `pm` for every `blk-ref` or `sw-arm` operand in `args`.
+// Counts incoming edges into `pm` for every `blk-ref` operand in `args`, including the target each `sw-arm` wraps.
 func xaAirOptLDpCountOps(args any, blkidx any, pm any) any {
 	if (!pairp(args)) {
 		return pm
 	} else {
 		o := alHead(args)
 		tag := xaAirVOpTag(o)
-		tname := func() any {
-			if alEq(tag, alSym("blk-ref")) {
-				return xaAirVOpArg1(o)
-			} else if alEq(tag, alSym("sw-arm")) {
-				return xaAirVOpArg2(o)
-			} else {
-				return nil
-			}
-		}()
+		bref := func() any { if alEq(tag, alSym("sw-arm")) { return xaAirVOpArg2(o) }; return o }()
+		tname := func() any { if (pairp(bref) && alEq(xaAirVOpTag(bref), alSym("blk-ref"))) { return xaAirVOpArg1(bref) }; return nil }()
 		tid := func() any { if (tname == nil) { return nil }; return alGet(blkidx, tname) }()
 		return xaAirOptLDpCountOps(
 			alTail(args),

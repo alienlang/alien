@@ -8,6 +8,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -2279,7 +2280,8 @@ pub fn xar_render_program_dispatch(forms: Val, lang: Val, annotate: Val, cases: 
             let stats = xar_prescan_with_cases(forms_2, cases);
             let stbl00 = xar_fix_pascal_collisions(map_put(al_at(stats, 7), concat("__kw_", lang), xar_build_mangle(forms_2, lang, al_at(stats, 7))));
             let stbl0 = xar_t11_stbl(stbl00, info, lang);
-            let stbl = (if (lang == "ts") { xar_ts_prescan_imports(forms_2, stbl0) } else { stbl0 });
+            let stbl1 = (if (lang == "ts") { xar_ts_prescan_imports(forms_2, stbl0) } else { stbl0 });
+            let stbl = (if (lang == "rust") { xar_t21_prescan_borfns(forms_2, stbl1, None) } else { stbl1 });
             let banner0 = xar_render_banner(stats, lang);
             let body = xar_render_top_loop_env(
                 forms_2,
@@ -2292,13 +2294,14 @@ pub fn xar_render_program_dispatch(forms: Val, lang: Val, annotate: Val, cases: 
                 0,
                 None
             );
-            let banner = if ((lang == "py") &&
+            let banner1 = if ((lang == "py") &&
                     (!(al_truthy(&(xar_str_contains_p(banner0, "from __future__ import annotations"))))) &&
                     al_truthy(&(xar_py_needs_future_ann_p(body, stbl)))) {
                 concat(banner0, "from __future__ import annotations\n")
             } else {
                 banner0
             };
+            let banner = (if (lang == "py") { concat(banner1, xar_t21_py_bor_imports(body)) } else { banner1 });
             let prelude = concat(xar_t11_num_prelude(lang, stbl), xar_render_prelude(body, lang));
             let out = xar_fix_bytes((if (body.len() == 0) { banner } else { concat(banner, prelude, "\n", body) }), lang);
             vec![out, al_at(stats, 0), al_at(stats, 1), al_at(stats, 2), xar_count_lines(out)]

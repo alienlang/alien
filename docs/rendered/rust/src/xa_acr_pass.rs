@@ -8,6 +8,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -1567,6 +1568,7 @@ pub fn xa_acr_verify_mod_par(mod_: Val, allow_priv_p: Val) -> Val {
 /// insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
 /// Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
 pub fn xa_acr_audit_and_rewrite_mod(lmod: Val, cmod0b: Val, bclo_refs0: Val, preempt_p: Val) -> Val {
+    let _bchk = (if cmod0b.is_none() { true } else { xa_borp_acr_reject(cmod0b) });
     let _d0 = xa_acr_p_audit_sexp_stk(vec![xa_air_mod_data(lmod)], "lmod-data");
     let _d1 = if cmod0b.is_none() {
         true
@@ -1909,6 +1911,7 @@ fn xa_acr_fr_seq(cmod0: Val, top_fn: Val, fn_lbl_map0: Val, par_p: Val, preempt_
 // !caps: (!jit !io !try)
 pub fn xa_acr_front(forms: Val, o2_p: Val, preempt_p: Val, jit_msg: Val) -> Val {
     let cmod00 = xa_air_prep_cmod_opts(forms, "all", true, None, true, o2_p, None, None, true);
+    let _bchk = xa_borp_acr_reject(cmod00);
     let cmod0 = (if al_truthy(&(preempt_p)) { xa_cmod_with_acr_preempt(cmod00) } else { cmod00 });
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));

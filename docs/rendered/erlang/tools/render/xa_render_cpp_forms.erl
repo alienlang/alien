@@ -2160,13 +2160,17 @@ xar_ty_mentions_tpset_p(Ty, Tpset) ->
 %% it references an enclosing template parameter so callers can pass lambdas directly.
 % -spec xar_cpp_render_param_type(any(), any(), any(), any()) -> string().
 xar_cpp_render_param_type(Ty, Kw, Env, Stbl) ->
-    Base = xar_cpp_render_type(Ty, Kw, Env, Stbl),
-    Tpset = xar_eff_tpset(nil, Stbl),
-    case (al_truthy(xar_ty_is_fn_p(Ty)) andalso
-        (not (Tpset =:= nil orelse Tpset =:= [])) andalso
-        al_truthy(xar_ty_mentions_tpset_p(Ty, Tpset))) of
-        true -> ("std::type_identity_t<" ++ Base ++ ">");
-        false -> Base
+    case al_truthy(xar_t21_bor_type_p(Ty)) of
+        true -> xar_t21_bor_view_cpp(Ty, Kw, Env, Stbl);
+        false ->
+            Base = xar_cpp_render_type(Ty, Kw, Env, Stbl),
+            Tpset = xar_eff_tpset(nil, Stbl),
+            case (al_truthy(xar_ty_is_fn_p(Ty)) andalso
+                (not (Tpset =:= nil orelse Tpset =:= [])) andalso
+                al_truthy(xar_ty_mentions_tpset_p(Ty, Tpset))) of
+                true -> ("std::type_identity_t<" ++ Base ++ ">");
+                false -> Base
+            end
     end.
 
 %% Record rendered C++20 parameter types in `stbl` so `match` knows static `std::variant` and struct scrutinees.

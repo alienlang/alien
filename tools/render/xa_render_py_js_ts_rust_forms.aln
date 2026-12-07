@@ -1143,7 +1143,7 @@
       ((pairp ps)
        (bind (sym has-ty ty has-pred pred) (xar-split-typed-param (car ps))
          (bind (nm env2) (xar-env-alloc-wild sym env lang t)
-           (let* ((tys (if has-ty (xar-render-type-in ty lang kw env stbl) nil))
+           (let* ((tys (if has-ty (xar-t21-bor-view ty lang kw env stbl) nil))
                   (nacc-p (if has-pred (cons pred acc-p) acc-p))
                   (nacc-u (if (and has-ty (xar-ty-is-unique-p ty))
                             (cons (cat nm ": " (str ty)) acc-u)
@@ -1549,22 +1549,23 @@
                                   (bstr (xar-render-stmts body "ret" 1 env1 stbl-tp lang nil)))
                              (cat loc-cmt jsdoc exp2 "function " fn-name tgen-br "(" pstr "): " ret-ann " {\n" dec-s bstr "}\n\n")))
                           (t
-                           (let* ((cap-cmt (xar-render-cap-comment cap-s "rust"))
+                           (let* ((stbl-rs (xar-t21-rust-bor-vars params stbl-tp))
+                                  (cap-cmt (xar-render-cap-comment cap-s "rust"))
                                   (uniq-cmt (xar-render-uniq-comment uniq-all "rust"))
                                   (pub (if (or is-local in-trait-impl) "" "pub "))
                                   (ret-ann (if has-ret ret-ty "Val"))
-                                  (req-s (xar-render-contract-asserts reqs "requires" env1 stbl-tp "rust" nil))
+                                  (req-s (xar-render-contract-asserts reqs "requires" env1 stbl-rs "rust" nil))
                                   (bstr (if (null ens)
-                                          (xar-render-stmts body "ret" 1 env1 stbl-tp "rust" nil)
+                                          (xar-render-stmts body "ret" 1 env1 stbl-rs "rust" nil)
                                           (let ((res-bind (if (null (cdr body))
                                                             (cat "    let result = "
-                                                                 (xar-indent-cont (xar-render-expr (car body) env1 stbl-tp "rust") "    ")
+                                                                 (xar-indent-cont (xar-render-expr (car body) env1 stbl-rs "rust") "    ")
                                                                  ";\n")
                                                             (cat "    let result = {\n"
-                                                                 (xar-render-stmts body "ret" 2 env1 stbl-tp "rust" nil)
+                                                                 (xar-render-stmts body "ret" 2 env1 stbl-rs "rust" nil)
                                                                  "    };\n"))))
                                             (cat res-bind
-                                                 (xar-render-contract-asserts ens "ensures" ens-env stbl-tp "rust" nil)
+                                                 (xar-render-contract-asserts ens "ensures" ens-env stbl-rs "rust" nil)
                                                  "    result\n")))))
                              (cat loc-cmt req-cmt cap-cmt uniq-cmt pub "fn " fn-name tgen-br "(" pstr ") -> " ret-ann rs-where " {\n" dec-s req-s bstr "}\n\n"))))))))))))))))
 

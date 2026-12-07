@@ -1712,6 +1712,10 @@ xa_acr_verify_mod_par(Mod, AllowPrivP) ->
 %% insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
 %% Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
 xa_acr_audit_and_rewrite_mod(Lmod, Cmod0b, BcloRefs0, PreemptP) ->
+    _Bchk = case (Cmod0b =:= nil orelse Cmod0b =:= []) of
+        true -> true;
+        false -> xa_borp_acr_reject(Cmod0b)
+    end,
     _D0 = xa_acr_p_audit_sexp_stk([xa_air_mod_data(Lmod)], "lmod-data"),
     _D1 = case (Cmod0b =:= nil orelse Cmod0b =:= []) of
         true -> true;
@@ -2077,6 +2081,7 @@ xa_acr_fr_seq(Cmod0, TopFn, FnLblMap0, ParP, PreemptP, JitMsg) ->
 % !caps: (!jit !io !try)
 xa_acr_front(Forms, O2P, PreemptP, JitMsg) ->
     Cmod00 = xa_air_prep_cmod_opts(Forms, "all", true, nil, true, O2P, nil, nil, true),
+    _Bchk = xa_borp_acr_reject(Cmod00),
     Cmod0 = case al_truthy(PreemptP) of
         true -> xa_cmod_with_acr_preempt(Cmod00);
         false -> Cmod00

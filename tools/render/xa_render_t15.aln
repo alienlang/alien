@@ -56,7 +56,7 @@
 (def xar-t15-witness-raw (trait patterns) -> str (cat (xar-label-ident (str trait)) "_"
        (string-join (xar-map-list patterns xar-t15-pattern-label) "_")))
 ;; Identify record type syntax before generic application handling or uniqueness erasure.
-(def xar-t15-record-p (ty) -> bool (and (pairp ty) (or (eq (car ty) 'record) (eq (car ty) '!record))))
+(def xar-t15-record-p (ty) -> bool (and (pairp ty) (or (eq (car ty) 'record) (eq (car ty) '!record) (eq (car ty) '&record))))
 ;; Distinguish an optional field from a required field whose value can be nil.
 (def xar-t15-record-optional-p (f) -> bool (eq (cadr f) ':opt))
 ;; Return the field's value type without interpreting an optional marker as a type.

@@ -803,7 +803,7 @@
       ((pairp ps)
        (bind (sym has-ty ty has-pred pred) (xar-split-typed-param (car ps))
          (bind (nm env2) (xar-sw-env-alloc-wild sym env)
-           (let ((tys (if has-ty (xar-sw-render-type ty kw env stbl) "Any?"))
+           (let ((tys (if has-ty (xar-sw-render-type (xar-t21-bor-erase ty) kw env stbl) "Any?"))
                  (np (if has-pred (cons pred acc-p) acc-p))
                  (nu (if (and has-ty (xar-ty-is-unique-p ty)) (cons (cat nm ": " (str ty)) acc-u) acc-u)))
              (xar-sw-bind-params-loop (cdr ps) is-macro env2 stbl (cons nm acc-n) (cons tys acc-t) np nu)))))

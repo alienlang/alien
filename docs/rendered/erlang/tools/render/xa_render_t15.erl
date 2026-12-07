@@ -211,7 +211,7 @@ xar_t15_witness_raw(Trait, Patterns) ->
 % -spec xar_t15_record_p(any()) -> boolean().
 xar_t15_record_p(Ty) ->
     ((is_list(Ty) andalso Ty =/= []) andalso
-        ((al_car(Ty) =:= record) orelse (al_car(Ty) =:= '!record'))).
+        ((al_car(Ty) =:= record) orelse (al_car(Ty) =:= '!record') orelse (al_car(Ty) =:= '&record'))).
 
 %% Distinguish an optional field from a required field whose value can be nil.
 % -spec xar_t15_record_optional_p(any()) -> boolean().

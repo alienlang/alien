@@ -482,25 +482,38 @@ def xar_stbl_letstar_tys_loop(bnds, stbl):
 # Return an updated `stbl` carrying `let`/`par-let`/`let*` binding types when Rust trait bounds or
 # trait declarations are active, leaving `stbl` untouched otherwise.
 def xar_stbl_let_tys(stbl, bnds, is_star: bool, lang: str):
-    if (al_equal(lang, "rust") and
-        (not (stbl is None)) and
-        (("__cur_bounds" in stbl) or ("__has_traits" in stbl) or ("__xar_t18_rust_scope" in stbl))):
-        if al_truthy(is_star):
-            return xar_stbl_letstar_tys_loop(bnds, stbl)
-        else:
-            vt = al_map_get_or(stbl, "__cur_var_tys", {})
-            return map_put(stbl, "__cur_var_tys", xar_stbl_let_tys_loop(bnds, stbl, vt))
+    st1 = (
+        (
+            xar_stbl_letstar_tys_loop(bnds, stbl)
+            if al_truthy(is_star)
+            else (
+                lambda vt:
+                    map_put(stbl, "__cur_var_tys", xar_stbl_let_tys_loop(bnds, stbl, vt))
+            )(al_map_get_or(stbl, "__cur_var_tys", {}))
+        )
+        if (al_equal(lang, "rust") and
+            (not (stbl is None)) and
+            (("__cur_bounds" in stbl) or ("__has_traits" in stbl) or ("__xar_t18_rust_scope" in stbl)))
+        else stbl
+    )
+    if al_equal(lang, "rust"):
+        return xar_t21_rust_bor_let_vars(st1, bnds, is_star)
     else:
-        return stbl
+        return st1
 
 # Return an updated `stbl` recording lambda parameter types when Rust trait bounds or traits are active.
 def xar_stbl_lambda_tys(stbl, params, lang: str):
-    if (al_equal(lang, "rust") and
-        (not (stbl is None)) and
-        (("__cur_bounds" in stbl) or ("__has_traits" in stbl))):
-        return xar_stbl_with_param_tys(stbl, params)
+    st1 = (
+        xar_stbl_with_param_tys(stbl, params)
+        if (al_equal(lang, "rust") and
+            (not (stbl is None)) and
+            (("__cur_bounds" in stbl) or ("__has_traits" in stbl)))
+        else stbl
+    )
+    if al_equal(lang, "rust"):
+        return xar_t21_rust_bor_shadow(st1, params)
     else:
-        return stbl
+        return st1
 
 # Update `__cur_var_tys` for `mv-let`/`bind` binders: declared binder types win, then element types
 # inferred from a direct `(values ...)` (or single-value) producer, else `nil` to clear shadowed outer types.
@@ -520,15 +533,24 @@ def xar_stbl_mvlet_tys_loop(vars, vals, outer_stbl, acc):
 
 # Return an updated `stbl` recording `mv-let`/`bind` binder types when Rust trait bounds or traits are active.
 def xar_stbl_mvlet_tys(stbl, vars, prod, lang: str):
-    if (al_equal(lang, "rust") and
-        (not (stbl is None)) and
-        (("__cur_bounds" in stbl) or ("__has_traits" in stbl)) and
-        al_truthy(xar_proper_list_p(vars))):
-        vals = (tail(prod) if (pairp(prod) and symbolp(head(prod)) and al_equal(string_downcase(str(head(prod))), "values")) else ([prod] if (pairp(vars) and (tail(vars) is None)) else None))
-        vt = al_map_get_or(stbl, "__cur_var_tys", {})
-        return map_put(stbl, "__cur_var_tys", xar_stbl_mvlet_tys_loop(vars, vals, stbl, vt))
+    st1 = (
+        (
+            lambda vals:
+                (
+                    lambda vt:
+                        map_put(stbl, "__cur_var_tys", xar_stbl_mvlet_tys_loop(vars, vals, stbl, vt))
+                )(al_map_get_or(stbl, "__cur_var_tys", {}))
+        )((tail(prod) if (pairp(prod) and symbolp(head(prod)) and al_equal(string_downcase(str(head(prod))), "values")) else ([prod] if (pairp(vars) and (tail(vars) is None)) else None)))
+        if (al_equal(lang, "rust") and
+            (not (stbl is None)) and
+            (("__cur_bounds" in stbl) or ("__has_traits" in stbl)) and
+            al_truthy(xar_proper_list_p(vars)))
+        else stbl
+    )
+    if (al_equal(lang, "rust") and al_truthy(xar_proper_list_p(vars))):
+        return xar_t21_rust_bor_shadow(st1, vars)
     else:
-        return stbl
+        return st1
 
 # Propagate struct/ADT field types into constructor sub-patterns and clear/retype shadowed match binders.
 def xar_stbl_pat_tys_fields(args, ftys, env, stbl, vt):
@@ -583,19 +605,29 @@ def xar_stbl_clear_match_scrut(stbl):
     else:
         return stbl
 
-# Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm when Rust trait
-# bounds or traits are active.
+# Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm and clearing
+# shadowed Rust borrow-variable markers from `__cur_bor_vars`.
 def xar_stbl_pat_tys(stbl, pat, env, lang: str):
-    if (al_equal(lang, "rust") and
-        (not (stbl is None)) and
-        (("__cur_bounds" in stbl) or ("__has_traits" in stbl))):
-        hint = stbl.get("__cur_match_scrut_ty")
-        __th_1 = al_map_get_or(stbl, "__cur_var_tys", {})
-        __th_2 = xar_stbl_pat_tys_loop(pat, hint, env, stbl, __th_1)
-        __th_3 = map_put(stbl, "__cur_var_tys", __th_2)
-        return xar_stbl_clear_match_scrut(__th_3)
+    st1 = (
+        (
+            lambda hint:
+                (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                (lambda __th_3: xar_stbl_clear_match_scrut(__th_3))(map_put(stbl, "__cur_var_tys", __th_2))
+                        )(xar_stbl_pat_tys_loop(pat, hint, env, stbl, __th_1))
+                )(al_map_get_or(stbl, "__cur_var_tys", {}))
+        )(stbl.get("__cur_match_scrut_ty"))
+        if (al_equal(lang, "rust") and
+            (not (stbl is None)) and
+            (("__cur_bounds" in stbl) or ("__has_traits" in stbl)))
+        else stbl
+    )
+    if al_equal(lang, "rust"):
+        return xar_t21_rust_bor_shadow(st1, xar_t21_pat_binders(pat, None))
     else:
-        return stbl
+        return st1
 
 # Collect all parameter indices of a trait method whose declared type is the trait's type variable.
 def xar_trait_dispatch_idxs_loop(params, tyvar: str, i: int, acc):
