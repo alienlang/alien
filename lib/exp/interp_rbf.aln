@@ -13,11 +13,11 @@
   (def- (slot shape field) ((v shape) (i i64)) -> field
     (let ((j 1)) (vec-ref (vec-ref (vec 0 v) j) i)))
 
-  ;; Reports nonfinite operands and arithmetic results without raising.
-  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; Reports nonfinite operands and arithmetic results without raising; inlined at every hot call site.
+  (defmacro finite? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
 
   ;; Magnitude for pivot selection and row equilibration.
-  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  (defmacro absf (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
 
   ;; Uses a precise lane scan when the packed reduction cannot certify finiteness.
   (def- finite-tail? ((v f64-vec) (i i64) (n i64)) -> bool
@@ -169,13 +169,18 @@
       ((fx< j n) (monomial x (fx* j d) frame powers (fx* (fx- i n) d) d 0 1.0))
       (t 0.0)))
 
-  ;; Stops on overflow or duplicate unsmoothed centers before entering the factorization.
+  ;; Stops on overflow or duplicate unsmoothed centers before entering the factorization. Cell k is row i,
+  ;; column j of the m + 1 wide slab; the column wraps without a per-cell division.
   (def- system-matrix ((x f64-vec) (frame f64-vec) (powers u8-vec) (y f64-vec) (d i64) (n i64)
-                       (m i64) (code i64) (eps f64) (ridge f64) (k i64) (total i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= k total) out
-      (let* ((w (fx+ m 1)) (v (system-cell x frame powers y d n m code eps ridge (fx/ k w) (fxmod k w))))
-        (if (finite? v) (system-matrix x frame powers y d n m code eps ridge (fx+ k 1) total (f64-vec-set out k v))
-          (f64-vec-make 0 0.0)))))
+                       (m i64) (code i64) (eps f64) (ridge f64) (i i64) (j i64) (k i64) (total i64)
+                       (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx= k total) out)
+      ((fx> j m) (system-matrix x frame powers y d n m code eps ridge (fx+ i 1) 0 k total out))
+      (t (let ((v (system-cell x frame powers y d n m code eps ridge i j)))
+           (if (finite? v)
+             (system-matrix x frame powers y d n m code eps ridge i (fx+ j 1) (fx+ k 1) total (f64-vec-set out k v))
+             (f64-vec-make 0 0.0))))))
 
   ;; Computes the maximum coefficient magnitude, excluding the RHS.
   (def- row-max ((a &f64-vec) (k i64) (end i64) (best f64)) -> f64
@@ -217,27 +222,42 @@
       (let ((p (f64-vec-ref a i)) (q (f64-vec-ref a j)))
         (swap-row (f64-vec-set (f64-vec-set a i q) j p) (fx+ i 1) (fx+ j 1) end))))
 
-  ;; Contiguous inner update of one active matrix row and its right-hand side.
-  (def- eliminate-row ((a !f64-vec) (i i64) (j i64) (end i64) (f f64)) -> !f64-vec
-    (if (fx= i end) a
-      (let ((x (f64- (f64-vec-ref a i) (f64* f (f64-vec-ref a j)))))
-        (eliminate-row (f64-vec-set a i x) (fx+ i 1) (fx+ j 1) end f))))
+  ;; Contiguous inner update of one active matrix row and its right-hand side against a private copy of
+  ;; the pivot row segment, two lanes per step: source and destination never alias, so each pair of
+  ;; independent lane updates can run as one two-lane vector operation.
+  (def- eliminate-row ((a !f64-vec) (piv &f64-vec) (base i64) (j i64) (cnt i64) (f f64)) -> !f64-vec
+    (cond
+      ((fx< (fx+ j 1) cnt)
+       (let* ((k (fx+ base j)) (k1 (fx+ k 1))
+              (x0 (f64- (f64-vec-ref a k) (f64* f (f64-vec-ref piv j))))
+              (x1 (f64- (f64-vec-ref a k1) (f64* f (f64-vec-ref piv (fx+ j 1))))))
+         (eliminate-row (f64-vec-set (f64-vec-set a k x0) k1 x1) piv base (fx+ j 2) cnt f)))
+      ((fx< j cnt)
+       (let* ((k (fx+ base j)) (x (f64- (f64-vec-ref a k) (f64* f (f64-vec-ref piv j)))))
+         (f64-vec-set a k x)))
+      (t a)))
 
   ;; Eliminates rows below one pivot, storing only the upper factor and transformed RHS.
-  (def- eliminate ((a !f64-vec) (j i64) (i i64) (m i64) (w i64) (p i64) (v f64)) -> !f64-vec
+  (def- eliminate ((a !f64-vec) (piv &f64-vec) (j i64) (i i64) (m i64) (w i64) (cnt i64) (v f64)) -> !f64-vec
     (if (fx= i m) a
       (let* ((base (fx* i w)) (f (f64/ (f64-vec-ref a (fx+ base j)) v)))
-        (eliminate (if (f64= f 0.0) a (eliminate-row a (fx+ base (fx+ j 1)) (fx+ p 1) (fx+ base w) f))
-                   j (fx+ i 1) m w p v))))
+        (eliminate (if (f64= f 0.0) a (eliminate-row a piv (fx+ base (fx+ j 1)) 0 cnt f))
+                   piv j (fx+ i 1) m w cnt v))))
+
+  ;; Copies the active pivot row segment, which no later update of this column reads back from the slab.
+  (def- pivot-copy ((a &f64-vec) (src i64) (j i64) (cnt i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= j cnt) out (pivot-copy a src (fx+ j 1) cnt (f64-vec-set out j (f64-vec-ref a (fx+ src j))))))
 
   ;; Row-pivoted LU handles the indefinite augmented system, unlike Cholesky of its kernel block.
-  (def- factor ((a !f64-vec) (j i64) (m i64) (w i64)) -> f64-vec
+  ;; One m + 1 lane scratch row holds each pivot segment in turn.
+  (def- factor ((a !f64-vec) (piv !f64-vec) (j i64) (m i64) (w i64)) -> f64-vec
     (if (fx= j m) a
       (let* ((row (pivot a j w j m -1 0.0)) (b (fx* j w)))
         (if (fx< row 0) (f64-vec-make 0 0.0)
           (let* ((k (fx+ b j)) ((u !f64-vec) (if (fx= row j) a (swap-row a k (fx+ (fx* row w) j) (fx+ b w))))
-                 (v (f64-vec-ref u k)))
-            (factor (eliminate u j (fx+ j 1) m w k v) (fx+ j 1) m w))))))
+                 (v (f64-vec-ref u k)) (cnt (fx- (fx- w j) 1))
+                 ((seg !f64-vec) (pivot-copy u (fx+ k 1) 0 cnt piv)))
+            (factor (eliminate u seg j (fx+ j 1) m w cnt v) seg (fx+ j 1) m w))))))
 
   ;; Reduces the solved part of one upper-triangular equation in a fixed order.
   (def- back-dot ((u f64-vec) (x &f64-vec) (base i64) (j i64) (m i64) (v f64)) -> f64
@@ -268,7 +288,7 @@
         (r/Err "interp: invalid RBF data, epsilon, smoothing or extent")
         (let* ((frame (polynomial-frame x d 0 (f64-vec-make (fx* 2 d) 0.0))) (pow (power-table d degree p))
                (total (fx* m (fx+ m 1)))
-               ((a !f64-vec) (system-matrix x frame pow y d n m code eps ridge 0 total (f64-vec-make total 0.0))))
+               ((a !f64-vec) (system-matrix x frame pow y d n m code eps ridge 0 0 0 total (f64-vec-make total 0.0))))
           (if (fx= (f64-vec-len a) 0) (r/Err "interp: duplicate unsmoothed centers or kernel overflow")
             (let ((c (solve-system a n p m)))
               (if (fx= (f64-vec-len c) m)
@@ -281,7 +301,7 @@
            (scale (if (f64= mx 0.0) 1.0 mx))
            ((balanced !f64-vec) (if (f64= scale 1.0) a (scale-radial a 0 n w scale)))
            ((eqs !f64-vec) (equilibrate balanced 0 m w))
-           (u (if (fx= (f64-vec-len eqs) 0) eqs (factor eqs 0 m w)))
+           (u (if (fx= (f64-vec-len eqs) 0) eqs (factor eqs (f64-vec-make w 0.0) 0 m w)))
            ((c !f64-vec) (if (fx= (f64-vec-len u) 0) (f64-vec-make 0 0.0)
                            (backsolve u (f64-vec-make m 0.0) (fx- m 1) m)))
            (weights (if (or (fx= (f64-vec-len c) 0) (f64= scale 1.0)) c (scale-row c 0 n scale))))
@@ -349,10 +369,60 @@
       (let ((v (monomial q off f p (fx* i d) d 0 1.0)))
         (polynomial-dot q off f p c d (fx+ i 1) (fx+ j 1) (f64+ sum (f64* v (f64-vec-ref c j)))))))
 
+  ;; Squared scaled distance from 3D center row a to a query held in registers, as distance2 computes it.
+  (defmacro dd3 (x a qx qy qz eps)
+    `(let* ((u# (f64* (f64- (f64-vec-ref ,x ,a) ,qx) ,eps))
+            (v# (f64* (f64- (f64-vec-ref ,x (fx+ ,a 1)) ,qy) ,eps))
+            (w# (f64* (f64- (f64-vec-ref ,x (fx+ ,a 2)) ,qz) ,eps)))
+       (f64+ (f64+ (f64* u# u#) (f64* v# v#)) (f64* w# w#))))
+
+  ;; Kernel weight of one 3D center whose fast squared distance overflowed: the scalar fallbacks of radial-dot.
+  (def- far-term ((code i64) (x f64-vec) (a i64) (q f64-vec) (off i64) (eps f64)) -> f64
+    (let ((dd (distance-tail x a q off eps 0 3 0.0)))
+      (if (finite? dd) (kernel code dd) (kernel-far code x a q off eps 3))))
+
+  ;; Cubic radial sum over 3D centers with the kernel inlined; the loop body makes no call.
+  (def- cubic3 ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
+                (i i64) (n i64) (sum f64)) -> f64
+    (if (fx= i n) sum
+      (let ((dd (dd3 x (fx* i 3) qx qy qz eps)))
+        (if (finite? dd)
+          (cubic3 x c q off qx qy qz eps (fx+ i 1) n
+                  (f64+ sum (f64* (if (f64= dd 0.0) 0.0 (f64* dd (f64sqrt dd))) (f64-vec-ref c i))))
+          (cubic3-far x c q off qx qy qz eps i n sum)))))
+
+  ;; Adds one overflowed cubic term and resumes the register loop with a tail call.
+  (def- cubic3-far ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
+                    (i i64) (n i64) (sum f64)) -> f64
+    (cubic3 x c q off qx qy qz eps (fx+ i 1) n (f64+ sum (f64* (far-term 3 x (fx* i 3) q off eps) (f64-vec-ref c i)))))
+
+  ;; Thin-plate radial sum over 3D centers with the distance inlined around the logarithm call.
+  (def- tps3 ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
+              (i i64) (n i64) (sum f64)) -> f64
+    (if (fx= i n) sum
+      (let ((dd (dd3 x (fx* i 3) qx qy qz eps)))
+        (if (finite? dd)
+          (tps3 x c q off qx qy qz eps (fx+ i 1) n
+                (f64+ sum (f64* (if (f64= dd 0.0) 0.0 (f64* (f64* 0.5 dd) (math/log dd))) (f64-vec-ref c i))))
+          (tps3-far x c q off qx qy qz eps i n sum)))))
+
+  ;; Adds one overflowed thin-plate term and resumes the loop with a tail call.
+  (def- tps3-far ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
+                  (i i64) (n i64) (sum f64)) -> f64
+    (tps3 x c q off qx qy qz eps (fx+ i 1) n (f64+ sum (f64* (far-term 2 x (fx* i 3) q off eps) (f64-vec-ref c i)))))
+
+  ;; Chooses the radial loop once per query; other kernels and dimensions use the general accumulation.
+  (def- radial-sum ((x f64-vec) (q f64-vec) (off i64) (c f64-vec) (d i64) (k i64) (eps f64) (n i64)) -> f64
+    (cond
+      ((not (fx= d 3)) (radial-dot x q off c d k eps 0 n 0.0))
+      ((fx= k 3) (cubic3 x c q off (f64-vec-ref q off) (f64-vec-ref q (fx+ off 1)) (f64-vec-ref q (fx+ off 2)) eps 0 n 0.0))
+      ((fx= k 2) (tps3 x c q off (f64-vec-ref q off) (f64-vec-ref q (fx+ off 1)) (f64-vec-ref q (fx+ off 2)) eps 0 n 0.0))
+      (t (radial-dot x q off c d k eps 0 n 0.0))))
+
   ;; Evaluates an already validated model on a contiguous query row.
   (def- predict ((g InterpRBF) (q f64-vec) (off i64) (d i64) (k i64) (n i64)) -> f64
     (if (not (finite-row? q off (fx+ off d))) (f64/ 0.0 0.0)
-      (let* ((c (interprbf-weights g)) (sum (radial-dot (interprbf-centers g) q off c d k (interprbf-eps g) 0 n 0.0)))
+      (let* ((c (interprbf-weights g)) (sum (radial-sum (interprbf-centers g) q off c d k (interprbf-eps g) n)))
         (polynomial-dot q off (interprbf-frame g) (interprbf-powers g) c d 0 n sum))))
 
   ;; A single scattered query, with malformed records and nonfinite results reported as Err.
