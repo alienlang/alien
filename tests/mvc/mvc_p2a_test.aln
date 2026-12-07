@@ -16,6 +16,7 @@
 (import exp.mvc.schema :as schema)
 (import exp.mvc.migrate :as mig)
 (import exp.mvc.model :as mdl)
+(import exp.mvc.rowpack :as rpk)
 (import exp.mvc.job :as job)
 (import exp.mvc.app :as app)
 (import exp.mvc.router :as router)
@@ -901,6 +902,73 @@
       (chk "r2-stop-clean" _stop))))
 
 ;; ---------------------------------------------------------------------------
+;; 6b. Audit: hostile packed read replies (exp.mvc.rowpack and the packed typed decoders)
+;; ---------------------------------------------------------------------------
+
+;; True iff e is RepoErrInternal (the packed decoders' verdict on malformed reply framing).
+(def- is-internal-p ((e core/RepoErr)) -> bool (match e ((core/RepoErrInternal _) t) (_ nil)))
+;; True iff a row-level decode returned a diagnostic instead of a value (it must never trap).
+(def- (err-p a) ((r (res/Result a str))) -> bool (match r ((res/Err _) t) ((res/Ok _) nil)))
+;; True iff a typed reply decode failed with RepoErrInternal.
+(def- (internal-p a) ((r (res/Result a core/RepoErr))) -> bool (match r ((res/Err e) (is-internal-p e)) ((res/Ok _) nil)))
+;; Little-endian u32 bytes of v.
+(def- u32s ((v i64)) -> str (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) v)))
+;; s with the bytes at offset o overwritten by b.
+(def- patch ((s str) (o i64) (b str)) -> str (cat (sub s 0 o) b (sub s (fx+ o (len b)) (len s))))
+;; One packed row r at offset 0.
+(def- pack-one ((r dbt/DbRow)) -> str (strbuf-to-str (rpk/rowpack-push-row! (strbuf-new 128) r)))
+;; A packed one-ReadSubVal reply of kind 2 holding rs (its first row starts at offset 9).
+(def- pack-list-reply ((rs (list dbt/DbRow))) -> str
+  (strbuf-to-str (rpk/rowpack-push-rows! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 256) 1) 2) rs)))
+
+;; Truncated, corrupt or hostile packed bytes yield a diagnostic: never a trap, over-read, stalled walk or huge
+;; allocation. Post row layout: header [0,16), offsets [16,40), id [40,49), title [49,65) with its u32 length at 50, body
+;; [65,71), user-id [71,80), created-at [80,89), row-ver [89,98) (high u32 at 94).
+(def- test-audit-rowpack-hostile-bytes () -> bool
+  (let* ((row (post->dbrow (make-post 7 "hello world" "B" 1 100 1)))
+         (s (pack-one row))
+         (big (u32s 2147483647))
+         (wide (cat (u32s 1) (u32s 0) (u32s 1000000) (u32s 16)))
+         (bool-row (pack-one (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbBool t)))))
+         (lst (pack-list-reply (list row row)))
+         (stall (patch lst 21 (u32s 9))))
+    (and
+      (chk "rp-valid-row-decodes" (match (packed->post s 0) ((res/Ok p) (equal (post-title p) "hello world")) ((res/Err _) nil)))
+      (chk "rp-valid-generic-row" (not (err-p (rpk/rowpack-read-row s 0))))
+      (chk "rp-text-len-9999-rejected" (err-p (packed->post (patch s 50 (u32s 9999)) 0)))
+      (chk "rp-text-len-9999-generic-rejected" (err-p (rpk/rowpack-read-row (patch s 50 (u32s 9999)) 0)))
+      (chk "rp-empty-and-tiny-rejected" (and (err-p (packed->post "" 0)) (err-p (packed->post "ab" 0))
+                                             (err-p (rpk/rowpack-read-row "" 0)) (err-p (rpk/rowpack-read-rows "ab" 0))))
+      (chk "rp-negative-offset-rejected" (and (err-p (packed->post s -4)) (err-p (rpk/rowpack-read-row s -4))))
+      (chk "rp-truncated-header-rejected" (err-p (packed->post (sub s 0 10) 0)))
+      (chk "rp-truncated-col-offsets-rejected" (err-p (packed->post (sub s 0 30) 0)))
+      (chk "rp-truncated-payload-rejected" (and (err-p (packed->post (sub s 0 60) 0)) (err-p (packed->post (sub s 0 97) 0))))
+      (chk "rp-payload-past-row-end-rejected" (err-p (packed->post (patch s 12 (u32s 60)) 0)))
+      (chk "rp-col-offset-oob-rejected"
+        (and (err-p (packed->post (patch s 24 (u32s 5000)) 0)) (err-p (packed->post (patch s 24 (u32s 8)) 0))))
+      (chk "rp-61-bit-overflow-col-rejected" (err-p (packed->post (patch s 94 big) 0)))
+      (chk "rp-61-bit-overflow-pk-rejected"
+        (and (err-p (packed->post (patch s 4 big) 0)) (err-p (rpk/rowpack-read-row (patch s 4 big) 0))))
+      (chk "rp-ncols-1000000-rejected" (and (err-p (packed->post wide 0)) (err-p (rpk/rowpack-read-row wide 0))))
+      (chk "rp-bool-byte-2-rejected"
+        (and (not (err-p (rpk/rowpack-read-row bool-row 0))) (err-p (rpk/rowpack-read-row (patch bool-row 34 (bytes-byte 2)) 0))))
+      (chk "rp-list-decodes" (match (mdl/mvc__decode-packed-list (res/Ok lst) packed->post) ((res/Ok ps) (fx= (len ps) 2)) ((res/Err _) nil)))
+      (chk "rp-zero-progress-row-end-rejected"
+        (and (internal-p (mdl/mvc__decode-packed-list (res/Ok stall) packed->post))
+             (internal-p (mdl/mvc__decode-packed-map (res/Ok stall) packed->post))
+             (internal-p (mdl/mvc__decode-packed-list (res/Ok (patch (patch lst 5 (u32s 4294967295)) 21 (u32s 9))) packed->post))))
+      (chk "rp-list-count-past-rows-rejected" (internal-p (mdl/mvc__decode-packed-list (res/Ok (patch lst 5 (u32s 3))) packed->post)))
+      (chk "rp-list-truncated-count-rejected" (internal-p (mdl/mvc__decode-packed-list (res/Ok (sub lst 0 7)) packed->post)))
+      (chk "rp-groups-ab-internal" (internal-p (mdl/mvc__decode-packed-groups (res/Ok "ab") packed->post)))
+      (chk "rp-groups-empty-reply-ok"
+        (match (mdl/mvc__decode-packed-groups (res/Ok (u32s 0)) packed->post) ((res/Ok m) (fx= (len m) 0)) ((res/Err _) nil)))
+      (chk "rp-groups-truncated-internal"
+        (and (internal-p (mdl/mvc__decode-packed-groups (res/Ok (u32s 1)) packed->post))
+             (internal-p (mdl/mvc__decode-packed-groups (res/Ok (cat (u32s 0) "x")) packed->post))
+             (internal-p (mdl/mvc__decode-packed-groups (res/Ok (cat (u32s 1) (bytes-byte 4) "ab")) packed->post))
+             (internal-p (mdl/mvc__decode-packed-groups (res/Ok (cat (u32s 1) (bytes-byte 4) (u32s 1) "abc")) packed->post)))))))
+
+;; ---------------------------------------------------------------------------
 ;; 7. Entrypoint
 ;; ---------------------------------------------------------------------------
 
@@ -1238,6 +1306,7 @@
            (test-r66-immediate-backlog-test-clock)
            (test-r66-immediate-backlog-real-clock)
            (test-r66-lease-and-clock-bounds)
-           (test-r66-pool-config))
+           (test-r66-pool-config)
+           (test-audit-rowpack-hostile-bytes))
     42
     1))
