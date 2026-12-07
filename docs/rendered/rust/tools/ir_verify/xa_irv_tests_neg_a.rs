@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 30 fns, 0 structs | 0 effectful]
 
 /// Helper for AIR negative MIR cases carrying explicit 6th-element jump-table target metadata.
 // macro
@@ -6978,7 +6978,8 @@ fn xav_air_neg_group_46() -> Vec<Val> {
                             vec![13, 11, 7],
                             vec![5, "ne", ".Lw87x"],
                             vec![1, 10, 7],
-                            vec![7, "xfn_lam_8705"],
+                            vec![2, 11, 10, 4],
+                            vec![60, 11],
                             vec![0, ".Lw87x"],
                             vec![21]
                         ]
@@ -7261,22 +7262,7 @@ fn xav_air_neg_group_47() -> Vec<Val> {
                 None,
                 None,
                 vec![
-                    vec![
-                        "xfn:r85g1",
-                        0,
-                        80,
-                        true,
-                        vec![
-                            vec![0, "xfn:r85g1"],
-                            vec![14, 11, 7, -4],
-                            vec![13, 11, 7],
-                            vec![5, "ne", ".Lr85x"],
-                            vec![1, 10, 7],
-                            vec![7, "xfn:r85e1"],
-                            vec![0, ".Lr85x"],
-                            vec![21]
-                        ]
-                    ],
+                    vec!["xfn:r85g1", 0, 80, true, vec![vec![0, "xfn:r85g1"], vec![15, 11, "xfn:r85e1"], vec![21]]],
                     vec!["xfn:r85e1", 0, 80, true, vec![vec![0, "xfn:r85e1"], vec![2, 0, 10, 36], vec![21]]]
                 ]
             ]
@@ -7289,22 +7275,7 @@ fn xav_air_neg_group_47() -> Vec<Val> {
                 None,
                 None,
                 vec![
-                    vec![
-                        "xfn:r85g2",
-                        0,
-                        80,
-                        true,
-                        vec![
-                            vec![0, "xfn:r85g2"],
-                            vec![14, 11, 7, -4],
-                            vec![13, 11, 7],
-                            vec![5, "ne", ".Lr85x"],
-                            vec![1, 10, 7],
-                            vec![7, "xfn:r85e2"],
-                            vec![0, ".Lr85x"],
-                            vec![21]
-                        ]
-                    ],
+                    vec!["xfn:r85g2", 0, 80, true, vec![vec![0, "xfn:r85g2"], vec![15, 11, "xfn:r85e2"], vec![21]]],
                     vec!["xfn:r85e2", 0, 80, true, vec![vec![0, "xfn:r85e2"], vec![7, "xfn_lam_8502"]]],
                     vec!["xfn_lam_8502", 0, 80, true, vec![vec![0, "xfn_lam_8502"], vec![2, 0, 10, 36], vec![21]]]
                 ]
@@ -7410,16 +7381,7 @@ fn xav_air_neg_group_47() -> Vec<Val> {
                         0,
                         80,
                         true,
-                        vec![
-                            vec![0, "xfn_r85c3"],
-                            vec![14, 11, 7, -4],
-                            vec![13, 11, 7],
-                            vec![5, "ne", ".Lr85x"],
-                            vec![1, 10, 7],
-                            vec![7, "xfn_xa_top_o9c3_"],
-                            vec![0, ".Lr85x"],
-                            vec![21]
-                        ]
+                        vec![vec![0, "xfn_r85c3"], vec![15, 11, "xfn_xa_top_o9c3_"], vec![21]]
                     ],
                     vec![
                         "xfn_xa_top_o9c3_",
@@ -7439,22 +7401,7 @@ fn xav_air_neg_group_47() -> Vec<Val> {
                 None,
                 None,
                 vec![
-                    vec![
-                        "xfn_r85d1",
-                        0,
-                        80,
-                        true,
-                        vec![
-                            vec![0, "xfn_r85d1"],
-                            vec![14, 11, 7, -4],
-                            vec![13, 11, 7],
-                            vec![5, "ne", ".Lr85x"],
-                            vec![1, 10, 7],
-                            vec![7, "xfn_r85d1e"],
-                            vec![0, ".Lr85x"],
-                            vec![21]
-                        ]
-                    ],
+                    vec!["xfn_r85d1", 0, 80, true, vec![vec![0, "xfn_r85d1"], vec![15, 11, "xfn_r85d1e"], vec![21]]],
                     vec!["xfn_r85d1e", 0, 80, true, vec![vec![0, "xfn_r85d1e"], vec![2, 0, 10, 36], vec![21]]]
                 ]
             ]
@@ -7467,27 +7414,411 @@ fn xav_air_neg_group_47() -> Vec<Val> {
                 None,
                 None,
                 vec![
-                    vec![
-                        "xfn_r85d2",
-                        0,
-                        80,
-                        true,
-                        vec![
-                            vec![0, "xfn_r85d2"],
-                            vec![14, 11, 7, -4],
-                            vec![13, 11, 7],
-                            vec![5, "ne", ".Lr85x"],
-                            vec![1, 10, 7],
-                            vec![7, "xfn_r85d2e"],
-                            vec![0, ".Lr85x"],
-                            vec![21]
-                        ]
-                    ],
+                    vec!["xfn_r85d2", 0, 80, true, vec![vec![0, "xfn_r85d2"], vec![15, 11, "xfn_r85d2e"], vec![21]]],
                     vec!["xfn_r85d2e", 0, 80, true, vec![vec![0, "xfn_r85d2e"], vec![7, "xfn_lam_85d2"]]],
                     vec!["xfn_lam_85d2", 0, 80, true, vec![vec![0, "xfn_lam_85d2"], vec![2, 0, 10, 36], vec![21]]]
                 ]
             ]
         )
+    ]
+}
+
+/// W9-3 negative case `name`: a framed function `fname` that allocates a heap closure for `code` with `nenv` captured
+/// slots (rt_alloc_clo), guards it, makes it the environment r10 (rdi no longer the code address) and then runs
+/// `tail` (the transfer under test, from instruction 15), plus the extra function entries `more`.
+// local
+fn xav_w93_heap(name: String, fname: String, code: String, nenv: i64, tail_2: Vec<Val>, more: Vec<Val>) -> Vec<Val> {
+    cons(
+        name,
+        vec![
+            sym("xa-air-mir-dump"),
+            "neg",
+            None,
+            None,
+            cons(
+                vec![
+                    fname,
+                    0,
+                    80,
+                    true,
+                    append(
+                        vec![
+                            vec![0, fname],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
+                            vec![15, 7, code],
+                            vec![4, 6, 8],
+                            vec![4, 2, nenv],
+                            vec![4, 1, 7],
+                            vec![9, "rt_alloc_clo"],
+                            vec![14, 11, 0, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw93x"],
+                            vec![1, 10, 0],
+                            vec![4, 7, 8]
+                        ],
+                        append(tail_2, vec![vec![0, ".Lw93x"], vec![1, 4, 5], vec![19, 5], vec![21]])
+                    )
+                ],
+                more
+            )
+        ]
+    )
+}
+
+/// W9-3 fixture: the unframed function entry `fname` whose body is `insts` after its entry label.
+// local
+fn xav_w93_fn(fname: String, insts: Vec<Val>) -> Vec<Val> {
+    vec![fname, 0, 80, true, cons(vec![0, fname], insts)]
+}
+
+/// W9-3 closure body `fname` that copies its environment r10 into rsi (as compiled lambdas do), loads its first
+/// captured slot as a closure, calls it after an arity-`k` guard and dereferences the call result: rsi is an argument
+/// of that call (and the result may be the environment) only when `k` is at least 2 (xav-amir-clo-arity-mask).
+// local
+fn xav_w93_clo_reader(fname: String, k: i64) -> Vec<Val> {
+    xav_w93_fn(fname, vec![
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 0],
+        vec![12, 4, 8],
+        vec![1, 6, 10],
+        vec![2, 0, 10, 36],
+        vec![14, 11, 0, -4],
+        vec![13, 11, 7],
+        vec![5, "ne", ".Lw93q"],
+        vec![2, 11, 0, 12],
+        vec![10, 11, k],
+        vec![5, "ne", ".Lw93q"],
+        vec![1, 10, 0],
+        vec![1, 7, 0],
+        vec![2, 11, 0, 4],
+        vec![59, 11],
+        vec![2, 1, 0, 7],
+        vec![0, ".Lw93q"],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ])
+}
+
+/// Negative suite group 48 (W9-3): a closure body that reads r10 on entry is entered only through the code word of its
+/// own closure (or by itself with its unmodified entry r10): another function's guarded heap closure, a static record
+/// laundered through a call return or the heap, and a jump back with another closure are refused.
+// local
+fn xav_air_neg_group_48() -> Vec<Val> {
+    vec![
+        xav_w93_heap("air-mir-neg-w93-heap-other-direct-jmp", "xfn_w93c_1", "xfn_lam_9301o", 0, vec![vec![1, 4, 5], vec![19, 5], vec![7, "xfn_lam_9301"]], vec![
+            xav_w93_fn("xfn_lam_9301o", vec![vec![4, 0, 7], vec![21]]),
+            xav_w93_fn("xfn_lam_9301", vec![vec![2, 0, 10, 36], vec![21]])
+        ]),
+        xav_w93_heap("air-mir-neg-w93-heap-other-direct-call", "xfn_w93c_2", "xfn_lam_9302o", 0, vec![vec![9, "xfn_lam_9302"]], vec![
+            xav_w93_fn("xfn_lam_9302o", vec![vec![4, 0, 7], vec![21]]),
+            xav_w93_fn("xfn_lam_9302", vec![vec![2, 0, 10, 36], vec![21]])
+        ]),
+        xav_w93_heap("air-mir-neg-w93-heap-other-tailguard-entry", "xfn_w93c_3", "xfn_lam_9303o", 0, vec![
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![15, 11, "xfn_lam_9303"],
+            vec![4, 0, 1],
+            vec![7, "rt_tail_guard"]
+        ], vec![
+            xav_w93_fn("xfn_lam_9303o", vec![vec![4, 0, 7], vec![21]]),
+            xav_w93_fn("xfn_lam_9303", vec![vec![2, 0, 10, 36], vec![21]])
+        ]),
+        xav_w93_heap("air-mir-neg-w93-heap-other-callr-entry", "xfn_w93c_4", "xfn_lam_9304o", 0, vec![vec![15, 11, "xfn_lam_9304"], vec![59, 11]], vec![
+            xav_w93_fn("xfn_lam_9304o", vec![vec![4, 0, 7], vec![21]]),
+            xav_w93_fn("xfn_lam_9304", vec![vec![2, 0, 10, 36], vec![21]])
+        ]),
+        xav_w93_heap("air-mir-neg-w93-heap-other-jcc", "xfn_w93c_5", "xfn_lam_9305o", 0, vec![vec![1, 4, 5], vec![19, 5], vec![10, 7, 0], vec![5, "e", "xfn_lam_9305"], vec![21]], vec![
+            xav_w93_fn("xfn_lam_9305o", vec![vec![4, 0, 7], vec![21]]),
+            xav_w93_fn("xfn_lam_9305", vec![vec![2, 0, 10, 36], vec![21]])
+        ]),
+        cons(
+            "air-mir-neg-w93-param-direct-jmp",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    xav_w93_fn("xfn_w93c_6", vec![
+                        vec![14, 11, 7, -4],
+                        vec![13, 11, 7],
+                        vec![5, "ne", ".Lw93x"],
+                        vec![1, 10, 7],
+                        vec![7, "xfn_lam_9306"],
+                        vec![0, ".Lw93x"],
+                        vec![21]
+                    ]),
+                    xav_w93_fn("xfn_lam_9306", vec![vec![2, 0, 10, 36], vec![21]])
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w93-launder-call-return",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    xav_w93_fn("xfn_w93c_7", vec![
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![9, "xfn_w93c_7r"],
+                        vec![14, 11, 0, -4],
+                        vec![13, 11, 7],
+                        vec![5, "ne", ".Lw93x"],
+                        vec![1, 10, 0],
+                        vec![9, "xfn_lam_9307"],
+                        vec![0, ".Lw93x"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]),
+                    xav_w93_fn("xfn_w93c_7r", vec![vec![15, 0, "xclo_w93c_7r"], vec![11, 0, 4], vec![21]]),
+                    xav_w93_fn("xfn_lam_9307", vec![vec![2, 0, 10, 36], vec![21]])
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w93-launder-heap-store",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    xav_w93_fn("xfn_w93c_8", vec![
+                        vec![15, 0, "xclo_w93c_8"],
+                        vec![11, 0, 4],
+                        vec![3, 7, 7, 0],
+                        vec![2, 1, 7, 7],
+                        vec![14, 11, 1, -4],
+                        vec![13, 11, 7],
+                        vec![5, "ne", ".Lw93x"],
+                        vec![1, 10, 1],
+                        vec![7, "xfn_lam_9308"],
+                        vec![0, ".Lw93x"],
+                        vec![21]
+                    ]),
+                    xav_w93_fn("xfn_lam_9308", vec![vec![2, 0, 10, 36], vec![21]])
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w93-back-edge-other-closure",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    xav_w93_fn("xfn_lam_9309", vec![
+                        vec![2, 0, 10, 36],
+                        vec![14, 11, 6, -4],
+                        vec![13, 11, 7],
+                        vec![5, "ne", ".Lw93q"],
+                        vec![1, 10, 6],
+                        vec![7, "xfn_lam_9309"],
+                        vec![0, ".Lw93q"],
+                        vec![21]
+                    ])
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w93-self-call-other-closure",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    xav_w93_fn("xfn_lam_9310", vec![
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![2, 0, 10, 36],
+                        vec![14, 11, 6, -4],
+                        vec![13, 11, 7],
+                        vec![5, "ne", ".Lw93q"],
+                        vec![1, 10, 6],
+                        vec![9, "xfn_lam_9310"],
+                        vec![0, ".Lw93q"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ])
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w93-self-tailguard-other-closure",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    xav_w93_fn("xfn_lam_9311", vec![
+                        vec![2, 0, 10, 36],
+                        vec![14, 11, 6, -4],
+                        vec![13, 11, 7],
+                        vec![5, "ne", ".Lw93q"],
+                        vec![1, 10, 6],
+                        vec![15, 11, "xfn_lam_9311"],
+                        vec![4, 0, 1],
+                        vec![7, "rt_tail_guard"],
+                        vec![0, ".Lw93q"],
+                        vec![21]
+                    ])
+                ]
+            ]
+        ),
+        xav_w93_heap("air-mir-neg-w93-alloc-short", "xfn_w93c_12", "xfn_lam_9312", 1, vec![vec![2, 11, 10, 4], vec![59, 11]], vec![xav_w93_fn("xfn_lam_9312", vec![vec![2, 0, 10, 44], vec![21]])]),
+        xav_w93_heap("air-mir-neg-w93-alloc-zero", "xfn_w93c_13", "xfn_lam_9313", 0, vec![vec![2, 11, 10, 4], vec![59, 11]], vec![xav_w93_fn("xfn_lam_9313", vec![vec![2, 0, 10, 36], vec![21]])]),
+        cons(
+            "air-mir-neg-w93-alloc-nonconst-nenv",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    xav_w93_fn("xfn_w93c_14", vec![
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![15, 7, "xfn_lam_9314"],
+                        vec![1, 2, 6],
+                        vec![4, 6, 8],
+                        vec![4, 1, 7],
+                        vec![9, "rt_alloc_clo"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]),
+                    xav_w93_fn("xfn_lam_9314", vec![vec![2, 0, 10, 36], vec![21]])
+                ]
+            ]
+        ),
+        xav_w93_heap("air-mir-neg-w93-alloc-indexed-env", "xfn_w93c_15", "xfn_lam_9315", 8, vec![vec![2, 11, 10, 4], vec![59, 11]], vec![xav_w93_fn("xfn_lam_9315", vec![vec![4, 1, 0], vec![44, 0, 10, 1], vec![21]])]),
+        xav_w93_heap("air-mir-neg-w93-alloc-env-escape", "xfn_w93c_16", "xfn_lam_9316", 8, vec![vec![2, 11, 10, 4], vec![59, 11]], vec![xav_w93_fn("xfn_lam_9316", vec![vec![3, 7, 7, 10], vec![2, 0, 10, 36], vec![21]])]),
+        xav_w93_heap("air-mir-neg-w93-alloc-env-launder-call", "xfn_w93c_17", "xfn_lam_9317", 8, vec![vec![2, 11, 10, 4], vec![59, 11]], vec![
+            xav_w93_fn("xfn_lam_9317", vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![1, 7, 10],
+                vec![9, "xfn_w93c_17i"],
+                vec![2, 0, 0, 44],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            xav_w93_fn("xfn_w93c_17i", vec![vec![1, 0, 7], vec![21]])
+        ]),
+        xav_w93_heap("air-mir-neg-w93-alloc-derived-offset", "xfn_w93c_18", "xfn_lam_9318", 1, vec![vec![2, 11, 10, 4], vec![59, 11]], vec![xav_w93_fn("xfn_lam_9318", vec![vec![14, 0, 10, 8], vec![2, 1, 0, 36], vec![21]])]),
+        xav_w93_heap("air-mir-neg-w93-alloc-copy-read", "xfn_w93c_19", "xfn_lam_9319", 2, vec![vec![2, 11, 10, 4], vec![59, 11]], vec![xav_w93_fn("xfn_lam_9319", vec![vec![1, 1, 10], vec![2, 0, 1, 52], vec![21]])]),
+        xav_w93_heap("air-mir-neg-w93-alloc-loop-pointer", "xfn_w93c_20", "xfn_lam_9320", 8, vec![vec![2, 11, 10, 4], vec![59, 11]], vec![
+            xav_w93_fn("xfn_lam_9320", vec![
+                vec![14, 0, 10, 36],
+                vec![0, ".Lw93l"],
+                vec![2, 1, 0, 0],
+                vec![11, 0, 8],
+                vec![10, 1, 7],
+                vec![5, "ne", ".Lw93l"],
+                vec![21]
+            ])
+        ]),
+        xav_w93_heap("air-mir-neg-w93-alloc-undefined", "xfn_w93c_21", "xfn_lam_9321", 8, vec![vec![2, 11, 10, 4], vec![59, 11]], None),
+        cons(
+            "air-mir-neg-w93-alloc-tail-short",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    xav_w93_fn("xfn_w93c_22", vec![
+                        vec![15, 7, "xfn_lam_9322"],
+                        vec![4, 6, 8],
+                        vec![4, 2, 0],
+                        vec![4, 1, 7],
+                        vec![7, "rt_alloc_clo"]
+                    ]),
+                    xav_w93_fn("xfn_lam_9322", vec![vec![2, 0, 10, 36], vec![21]])
+                ]
+            ]
+        ),
+        xav_w93_heap("air-mir-neg-w93-alloc-env-closure-arg", "xfn_w93c_23", "xfn_lam_9323", 8, vec![vec![2, 11, 10, 4], vec![59, 11]], vec![xav_w93_clo_reader("xfn_lam_9323", 2)]),
+        xav_w93_heap("air-mir-neg-w93-alloc-env-self-store", "xfn_w93c_24", "xfn_lam_9324", 1, vec![vec![2, 11, 10, 4], vec![59, 11]], vec![xav_w93_fn("xfn_lam_9324", vec![vec![3, 10, 36, 10], vec![2, 1, 10, 36], vec![2, 0, 1, 44], vec![21]])]),
+        xav_w93_heap("air-mir-neg-w93-alloc-env-copy-self-store", "xfn_w93c_25", "xfn_lam_9325", 1, vec![vec![2, 11, 10, 4], vec![59, 11]], vec![xav_w93_fn("xfn_lam_9325", vec![vec![1, 0, 10], vec![3, 0, 36, 0], vec![2, 1, 10, 36], vec![2, 0, 1, 44], vec![21]])]),
+        cons(
+            "air-mir-neg-w93-alloc-arity-short",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    xav_w93_fn("xfn_w93c_26", vec![
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![15, 7, "xfn_lam_9326"],
+                        vec![4, 6, 1],
+                        vec![4, 2, 0],
+                        vec![4, 1, 7],
+                        vec![9, "rt_alloc_clo"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]),
+                    xav_w93_fn("xfn_lam_9326", vec![vec![1, 0, 6], vec![21]])
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w93-alloc-arity-nonconst",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    xav_w93_fn("xfn_w93c_27", vec![
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![15, 7, "xfn_lam_9327"],
+                        vec![1, 6, 2],
+                        vec![4, 2, 0],
+                        vec![4, 1, 7],
+                        vec![9, "rt_alloc_clo"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]),
+                    xav_w93_fn("xfn_lam_9327", vec![vec![1, 0, 7], vec![21]])
+                ]
+            ]
+        ),
+        xav_w93_heap("air-mir-neg-w93-head-only-reader-callr-entry", "xfn_w93c_28", "xfn_lam_9328o", 0, vec![vec![15, 11, "xfn_lam_9328"], vec![59, 11]], vec![
+            xav_w93_fn("xfn_lam_9328o", vec![vec![4, 0, 7], vec![21]]),
+            xav_w93_fn("xfn_lam_9328", vec![vec![2, 0, 10, 4], vec![21]])
+        ])
     ]
 }
 

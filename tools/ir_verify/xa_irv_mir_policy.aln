@@ -1185,8 +1185,9 @@
 ;;;      to the F (1) and S (2) bits of the word last stored there;
 ;;;   17 `cfe`: bits 0..15 Q (GPRs other than r10 known bit-identical to r10: copies made since r10 last changed),
 ;;;      bits 16..31 WR (W registers holding the code word of a guarded closure bit-identical to the current r10, the
-;;;      closure environment an indirect closure transfer passes; xav-amir-cfi-env-step).
-;;; F and S join by union and E, G, W, FL, FD, Q and WR by intersection. xav-amir-mk-st builds every state fail-closed
+;;;      closure environment an indirect closure transfer passes; xav-amir-cfi-env-step), bit 32 EN (r10 still holds
+;;;      the closure this function was entered with: set at the entry of a CFI-tracked function, xav-cfe-en-p).
+;;; F and S join by union and E, G, W, FL, FD, Q, WR and EN by intersection. xav-amir-mk-st builds every state fail-closed
 ;;; (all F and S, no proof, every memory word forged) and xav-amir-mk-stf sets the exact words after each instruction,
 ;;; in functions with a CFI sink only (xav-amir-verify-fn: any other function keeps the fail-closed constants).
 ;;; Open (the memory-trust boundary, as on AArch64): a word stored to the heap or other untracked memory and loaded back
@@ -1289,7 +1290,11 @@
 ;; State `st` with CFI words `a`, `b` and memory map `m` (slots 14..16) and its environment word kept, minus every WR
 ;; code word `b` no longer marks W (WR is a subset of W).
 (def xav-amir-st-cfi ((st xai-amir-st) (a i64) (b i64) m) -> xai-amir-st
-  (xav-amir-st-cfie st a b m (fxand (at st 17) (fxor 65535 (fxand b 4294901760)))))
+  (xav-amir-st-cfie st a b m (fxand (at st 17) (fxor 4294967296 (fxor 65535 (fxand b 4294901760))))))
+
+;; True when environment word `e` (slot 17) carries EN: r10 is still the very closure the function was entered with.
+(def xav-cfe-en-p ((e i64)) -> bool
+  (not (fx= (fxand e 4294967296) 0)))
 
 ;; State `dst` carrying the CFI slots of `src`.
 (def xav-amir-st-cfi-of ((dst xai-amir-st) (src xai-amir-st)) -> xai-amir-st
@@ -1546,12 +1551,13 @@
 ;; as {s}; a copy from r10 or a Q register, or a cmov between two of them, keeps r10's value); a copy of r10 or a Q
 ;; register joins Q, any other write leaves it; a copy keeps the WR mark of its source, a cmov only when both sides
 ;; carry it, and `mov d, [c+4]` of a guarded closure `c` (a W code word, xav-amir-cfi-load-dst) is WR when `c` is
-;; r10 or in Q. WR stays a subset of the post-step W marks.
+;; r10 or in Q. WR stays a subset of the post-step W marks, and EN survives only while r10 keeps its value.
 (def xav-amir-cfi-env-step ((ins list) (st xai-amir-st) (wmask i64) (nb i64)) -> i64
   (let ((ew (at st 17)))
     (if (fx= wmask 0)
-      ew
+      (if (or (fx< ew 4294967296) (fx= (fxand (xav-gpr-write-superset ins) 1024) 0)) ew (fxand ew 4294967295))
       (let* ((op (car ins))
+             (en (fxand ew 4294967296))
              (e (fxand ew 65535))
              (wr (fxand (fxshr ew 16) 65535))
              (cp (or (fx= op 1) (and (fx= op 14) (equal (xav-i3 ins) 0))))
@@ -1564,25 +1570,27 @@
         (cond
           ((not (fx= (fxand wmask 1024) 0))
            (cond
-             ((and (or cp (fx= op 76)) (equal d 10) s-r10) (fxand ew (fxor 65535 (fxand nb 4294901760))))
+             ((and (or cp (fx= op 76)) (equal d 10) s-r10) (fxand ew (fxor 4294967296 (fxor 65535 (fxand nb 4294901760)))))
              ((and cp (equal d 10) (fixnump s) (fx>= s 0) (fx< s 16)) (xav-bitm s))
              (t 0)))
           ((and cp (fixnump d) (fx>= d 0) (fx< d 16))
-           (fxor (if s-r10 (fxor e1 (xav-bitm d)) e1)
-                 (fxshl (fxand (fxor wr1 (if (and (fixnump s) (fx>= s 0) (fx< s 16) (not (fx= (fxand wr (xav-bitm s)) 0)))
-                                           (xav-bitm d) 0))
-                               (fxshr nb 16))
-                        16)))
+           (fxor en
+             (fxor (if s-r10 (fxor e1 (xav-bitm d)) e1)
+                   (fxshl (fxand (fxor wr1 (if (and (fixnump s) (fx>= s 0) (fx< s 16) (not (fx= (fxand wr (xav-bitm s)) 0)))
+                                             (xav-bitm d) 0))
+                                 (fxshr nb 16))
+                          16))))
           ((and (fx= op 76) (fixnump d) (fx>= d 0) (fx< d 16))
-           (fxor (if (and s-r10 (not (fx= (fxand e (xav-bitm d)) 0))) (fxor e1 (xav-bitm d)) e1)
-                 (fxshl (fxand (fxor wr1 (if (and (fixnump s) (fx>= s 0) (fx< s 16) (not (fx= (fxand wr (xav-bitm s)) 0))
-                                                  (not (fx= (fxand wr (xav-bitm d)) 0)))
-                                           (xav-bitm d) 0))
-                               (fxshr nb 16))
-                        16)))
+           (fxor en
+             (fxor (if (and s-r10 (not (fx= (fxand e (xav-bitm d)) 0))) (fxor e1 (xav-bitm d)) e1)
+                   (fxshl (fxand (fxor wr1 (if (and (fixnump s) (fx>= s 0) (fx< s 16) (not (fx= (fxand wr (xav-bitm s)) 0))
+                                                    (not (fx= (fxand wr (xav-bitm d)) 0)))
+                                             (xav-bitm d) 0))
+                                 (fxshr nb 16))
+                          16))))
           ((and (fx= op 2) (equal (xav-i3 ins) 4) s-r10 (fixnump d) (fx>= d 0) (fx< d 16))
-           (fxor e1 (fxshl (fxand (fxor wr1 (xav-bitm d)) (fxshr nb 16)) 16)))
-          (t (fxor e1 (fxshl (fxand wr1 (fxshr nb 16)) 16))))))))
+           (fxor en (fxor e1 (fxshl (fxand (fxor wr1 (xav-bitm d)) (fxshr nb 16)) 16))))
+          (t (fxor en (fxor e1 (fxshl (fxand wr1 (fxshr nb 16)) 16)))))))))
 
 ;; Indirect transfer check of target GPR `tr` (`what` names the transfer) under `cfa`/`cfb`/`cfe` words `a`/`b`/`e`:
 ;; "" when it holds the exact address of a user function entry, or the code word of a guarded closure that is
@@ -1784,32 +1792,97 @@
          (xav-amir-lrip-src imap (fx- i 1) (xav-i2 ins) (fx- rem 1)))
         (t nil)))))
 
-;; Closure-environment check of transfer `ins` at `idx` in state `st`: a user function that reads r10 on entry
-;; (xav-amir-env-reader-p) takes its captured values from the closure in r10, so r10 must be a guarded closure there
-;; (an entry's own r10 counts, xav-amir-entry-st) and no static closure record (S: its 40 bytes hold no captured slot,
-;; xav-sclo-err). A direct call or jump names its callee; an indirect transfer through an exact entry address (E) is
-;; resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
-(def xav-amir-cfi-env-err ((ins list) (st xai-amir-st) (imap xai-inst-vec) (rt-tbls list) (idx i64)) -> str
+;; Closure-environment check of transfer `ins` at `idx` of function `fn-name` in state `st`: a user function that reads
+;; r10 on entry (xav-amir-env-reader-p) takes its captured values from the closure in r10, which holds them only when it
+;; is the closure the body was allocated for, the one whose code word an indirect closure transfer jumps through
+;; (xav-amir-cfi-tgt-err). Any other entry is refused: a direct call or jump naming the reader, and an indirect
+;; transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
+;; while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
+(def xav-amir-cfi-env-err ((ins list) (st xai-amir-st) (imap xai-inst-vec) (rt-tbls list) (idx i64) (fn-name str)) -> str
   (let* ((op (car ins))
-         (g (xav-cfi-has-p (at st 15) 0 10))
-         (s (xav-cfi-has-p (at st 14) 16 10))
          (tgt (cond ((or (fx= op 7) (fx= op 8) (fx= op 9)) (xav-i1 ins)) ((or (fx= op 5) (fx= op 6)) (xav-i2 ins)) (t nil)))
          (ireg (cond ((or (fx= op 59) (fx= op 60)) (xav-i1 ins)) ((equal tgt "rt_tail_guard") 11) (t -1)))
          (lbl (cond
-                ((and g (not s)) nil)
                 ((and (stringp tgt) (not (string-eq-at tgt 0 "rt_"))) tgt)
-                ((and (fixnump ireg) (fx>= ireg 0) (xav-cfi-has-p (at st 14) 32 ireg))
+                ((and (fixnump ireg) (fx>= ireg 0) (xav-cfi-has-p (at st 14) 32 ireg)
+                      (fx> (map-len (xav-rt-tbl rt-tbls 12 (map))) 0))
                  (let ((l (xav-amir-lrip-src imap (fx- idx 1) ireg 24))) (if (null l) 'unknown l)))
                 (t nil))))
     (cond
       ((not (or (eq lbl 'unknown) (and (stringp lbl) (xav-amir-env-reader-p lbl rt-tbls)))) "")
-      ((not g)
-       (cat "function " (if (stringp lbl) lbl "<indirect entry>")
-            " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure"))
-      (t
-       (cat "function " (if (stringp lbl) lbl "<indirect entry>")
-            " reads r10 as its closure environment but is entered with a static closure record in r10"
-            " (no captured slots)")))))
+      ((and (equal lbl fn-name) (xav-cfe-en-p (at st 17))) "")
+      (t (cat "function " (if (stringp lbl) lbl "<indirect entry>") " reads r10 as its closure environment but is entered "
+              (xav-amir-env-entry-why st (equal lbl fn-name)))))))
+
+;; Why state `st` may not enter a function that reads r10 on entry (xav-amir-cfi-env-err; `self-p` a self transfer,
+;; the edge back into its entry block included): the existing guard and static-record reasons first, then the
+;; identity reason (another closure, even a guarded one, may hold fewer captured slots than the body reads).
+(def- xav-amir-env-entry-why ((st xai-amir-st) (self-p bool)) -> str
+  (cond
+    ((not (xav-cfi-has-p (at st 15) 0 10)) "with an r10 that is not a guarded closure")
+    ((xav-cfi-has-p (at st 14) 16 10) "with a static closure record in r10 (no captured slots)")
+    (self-p "again with an r10 other than its unmodified entry closure")
+    (t "directly, not through the code word of its own closure (another closure may hold fewer captured slots)")))
+
+;; Immediate the last same-block write of GPR `r` before `imap[i]` stored (`mov r, imm`, or a zeroing `xor` / `sub r,
+;; r`; scanning back at most `rem` instructions), or nil when a label, call, any other write or the limit comes first.
+(def- xav-amir-const-src ((imap xai-inst-vec) (i i64) (r i64) (rem i64))
+  (if (or (fx< i 0) (fx< rem 0))
+    nil
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((or (fx= op 0) (fx= op 9) (fx= op 59)) nil)
+        ((fx= (fxand (xav-gpr-write-superset ins) (xav-bit r)) 0) (xav-amir-const-src imap (fx- i 1) r (fx- rem 1)))
+        ((and (fx= op 4) (equal (xav-i1 ins) r) (fixnump (xav-i2 ins))) (xav-i2 ins))
+        ((and (or (fx= op 24) (fx= op 27) (fx= op 163)) (equal (xav-i1 ins) r) (equal (xav-i2 ins) r)) 0)
+        (t nil)))))
+
+;; Number of SysV argument registers (rdi, rsi, rdx, rcx, r8, r9 in order) up to the last one GPR mask `m` holds: the
+;; arity a closure body with live-on-entry mask `m` must declare.
+(def xav-amir-arity-need ((m i64)) -> i64
+  (cond
+    ((not (fx= (fxand m 512) 0)) 6)
+    ((not (fx= (fxand m 256) 0)) 5)
+    ((not (fx= (fxand m 2) 0)) 4)
+    ((not (fx= (fxand m 4) 0)) 3)
+    ((not (fx= (fxand m 64) 0)) 2)
+    ((not (fx= (fxand m 128) 0)) 1)
+    (t 0)))
+
+;; Capture-count and arity check of a transfer to rt_alloc_clo at `idx` of `imap` from state `st`: the closure body it
+;; allocates for (the same-block lea-rip of rdi, xav-amir-lrip-src) reads `k` captured slots of its environment (rt-tbls
+;; slot 12, xav-amir-env-extents; 0 when it reads none), so `nenv` in rdx must be a same-block constant of at least `k`
+;; (xav-amir-const-src); and it reads the argument registers of its live-on-entry mask (rt-tbls slot 7), so the arity
+;; in rsi must be a same-block constant covering them (a negative one never passes an arity guard): a guarded closure
+;; call trusts the arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry
+;; address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
+;; define (but in Tier A another unit's export) fail closed.
+(def- xav-amir-alloc-clo-err ((st xai-amir-st) (imap xai-inst-vec) (idx i64) (rt-tbls list)) -> str
+  (if (not (xav-cfi-has-p (at st 14) 32 7))
+    ""
+    (let* ((lbl (xav-amir-lrip-src imap (fx- idx 1) 7 64))
+           (ext (xav-rt-tbl rt-tbls 12 (map)))
+           (amap (xav-rt-tbl rt-tbls 7 (map)))
+           (k (cond ((not (stringp lbl)) 0) ((has ext lbl) (get ext lbl)) (t 0)))
+           (need (if (and (stringp lbl) (has amap lbl)) (xav-amir-arity-need (get amap lbl)) 0))
+           (arity (if (fx> need 0) (xav-amir-const-src imap (fx- idx 1) 6 64) 0))
+           (nenv (if (fx> k 0) (xav-amir-const-src imap (fx- idx 1) 2 64) 0)))
+      (cond
+        ((not (stringp lbl)) "rt_alloc_clo code pointer rdi is not a same-block lea-rip of a function entry")
+        ((and (not (has amap lbl)) (or (xav-rt-strict-unpriv-p rt-tbls) (xav-amir-fn-same-unit-p lbl)))
+         (cat "rt_alloc_clo of " lbl ", a closure body this dump does not define (its captured slots are unknown)"))
+        ((and (fx> need 0) (or (not (fixnump arity)) (and (fx>= arity 0) (fx< arity need))))
+         (cat "rt_alloc_clo of " lbl " declares arity " (if (fixnump arity) (str arity) "<no same-block constant>")
+              " in rsi, but its body reads " (str need) " argument registers"))
+        ((fx= k 0) "")
+        ((fx>= k (xav-env-unbounded))
+         (cat "rt_alloc_clo of " lbl ", whose closure environment escapes or is read at an unknown offset"))
+        ((not (fixnump nenv))
+         (cat "rt_alloc_clo of " lbl " (its body reads " (str k) " captured slots) with no same-block constant nenv in rdx"))
+        ((fx< nenv k)
+         (cat "rt_alloc_clo of " lbl " allocates " (str nenv) " captured slots, but its body reads " (str k)))
+        (t "")))))
 
 ;; True when local label `lbl` of `imap` starts a block whose first instruction calls or jumps to rt_sandbox_fuel_err:
 ;; the cold fuel-exhaustion stub of a framed loop-header tick (xa-be-x64-emit-sb-fuel-loop).
@@ -1846,13 +1919,16 @@
        "sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick")
       (t ""))))
 
-;; True when every edge of `edges` into the entry block 0 carries a guarded closure in r10 that is no static closure
-;; record (xav-amir-cfi-env-err): a jump back to the entry of a function that reads r10 on entry re-enters its body
-;; with that environment (`need` bit 2, xav-amir-verify-fn).
-(def- xav-amir-entry-edges-ok-p ((edges xai-edge-list)) -> bool
+;; Why some edge of `edges` into the entry block 0 of a function that reads r10 on entry may not re-enter its body
+;; (`need` bit 2, xav-amir-verify-fn), or "": every such edge must still carry the unmodified entry closure in r10
+;; (EN, xav-cfe-en-p), since a jump back re-enters the body with that environment (xav-amir-cfi-env-err).
+(def xav-amir-entry-edges-err ((edges xai-edge-list)) -> str
   (cond
-    ((null edges) t)
-    ((and (fx= (car (car edges)) 0)
-          (or (not (xav-cfi-has-p (at (cdr (car edges)) 15) 0 10)) (xav-cfi-has-p (at (cdr (car edges)) 14) 16 10)))
-     nil)
-    (t (xav-amir-entry-edges-ok-p (cdr edges)))))
+    ((null edges) "")
+    ((and (fx= (car (car edges)) 0) (not (xav-cfe-en-p (at (cdr (car edges)) 17))))
+     (let ((st (cdr (car edges))))
+       (cat "jump back to the entry of a function that reads r10 as its closure environment with an r10 "
+            (if (or (not (xav-cfi-has-p (at st 15) 0 10)) (xav-cfi-has-p (at st 14) 16 10))
+              "that is not a guarded closure (or is a static closure record)"
+              "other than its unmodified entry closure"))))
+    (t (xav-amir-entry-edges-err (cdr edges)))))
