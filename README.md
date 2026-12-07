@@ -205,18 +205,21 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Database (AlienDB)
 
-**AlienDB (`lib/exp/db/`, 47 modules)** scales from a zero-runtime embedded library (**214 KiB** arm64 `.o` or **115 KiB** lite / **187 KiB** full gzip `wasm32`, zero JS glue) to multi-process `ALNR` TCP clusters with 2PC, quorum replication and HA Raft.
+**AlienDB (`lib/exp/db/`, 62 modules)** scales from a zero-runtime embedded library (**115.4 KiB** gzip lite `wasm32` with zero JS glue, or a **198.8 KiB** gzip arm64 lite C-ABI object) to multi-process `ALNR` TCP clusters with 2PC, quorum replication and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
-- **Wave 11 head-to-head wins** ([full benchmarks](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):
-  - **RPC:** `ALNR` v1 beats PostgreSQL 17.2 in **8/8** TPCB configs against both 1-RTT PL/pgSQL and 6-RTT SQL (**14,323 TPS** vs `8,992` / `8,358` TPS at 16 clients with `fsync`, **1.59x-1.71x** faster), with `OP_PIPELINE` batching and mTLS.
-  - **Storage:** **10M** rows in a **16 MiB** pool sweep RocksDB 9.7.3 **5/5**; the **1M** pager sweeps RocksDB, LMDB and SQLite3 **4/4**; opt-in `pager_mmap` beats LMDB 0.9.33 on **4/5** at **1M** and **3/5** at **10M**.
-  - **Edge & streams:** `wasm32` AQL wins every like-for-like row against `sql.js` on Node 24 and Bun (**80.6x** faster on **50k** PKs); live push streams deliver in **348 us** (**1.53x** faster than PostgreSQL 17.2 `531 us` `LISTEN/NOTIFY` + re-query).
-  - **Earlier waves:** **1M-row** columnar agg in **1.03 ms** (**7.7x** faster than DuckDB), HNSW **1.2x-1.4x** C++ `hnswlib`, BM25 **12.9x-55.0x** SQLite FTS5, JSONB path index **2.22x** SQLite 3.54.1, native on Apple M4 Pro and Android 15.
-- **Machine-checked safety & crash resilience:** **222 public proofs** (**10** extracted + **212** sealed in [`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean), **0 `sorry`**) covering MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer plans and branch merges.
-  - Backed by the **2,000/2,000** Cycle 7 chaos swarm (including a live 6-process TCP cluster), **1,600/1,600** Cycle 6 AQL trials, **4,700+** fuzz seeds, **100** `ChaosDisk` crash seeds, and live `kill -9` Raft, 2PC and Jepsen tests.
-- **Distributed AlienQL & streams:** Multi-process `acr_dist_alnr` shards (up to **208,119 ops/s** on **8** nodes), in-process `acr_dist_aql` with pushdown and cross-shard Cahill SSI, `acr_aql_stream` push subscriptions, PITR, Tier 2.5 spill, and Zero-ETL AlienDW HTAP.
-- **Engine & scale:** Cost-based `aql_opt` optimizer (**515.6x** over a bad join order), **7.36 ns** O(1) copy-on-write `branch` forks (at **100k** rows) with time travel and 3-way merge, hash/sort-merge joins, composite indexes, **1M-vector** SQ8, 5-target `--lib`, and all **47** modules under `--strict-types -O2`.
+- **Pay for what you use (Wave 12):** a **25-module** core / lite profile (enforced by an import-graph gate with 0 disallowed imports) plus **37** opt-in extensions such as `ai_memory`, `dw_live_bridge`, `jsonb_gin`, `aql_multi` and `acr_alnr_client`; all **62/62** modules build under `--strict-types -O2`.
+  - Lite builds shrink gzip size: `embed_lite_wasm` is **38.2%** smaller than the full `embed_wasm`, and the `aql` core ELF is **47.6%** smaller than `aql_multi`.
+- **Wave 12 head-to-head wins** ([full benchmarks](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):
+  - **WAL:** opt-in `wal_fast` beats LevelDB 1.23 like-for-like: `SIGKILL`-safe **2.021 ms** vs `2.561 ms` (**1.27x**) and `fdatasync` **556.2 ms** vs `615.8 ms` (**1.11x**) for 2,000 commits.
+  - **Storage:** **10M** rows in a **16 MiB** pool sweep RocksDB 9.7.3 **5/5** (load **4,132 ms** vs `10,323 ms`); opt-in inline `mmap` beats LMDB 0.9.33 **4/5** at 10M; the 1M batched pager sweeps RocksDB, LMDB and SQLite3 **4/4**.
+  - **JSONB:** opt-in `jsonb_gin` beats SQLite 3.54.1 **3/3** (nested `@>` **734 ns** vs `1,636 ns`, array `@>` **1,349 ns** vs `3,150 ns`, covering tuple **341 ns** vs `508 ns`).
+  - **RPC & distribution:** `ALNR` v1 beats PostgreSQL 17.2 in **8/8** TPCB configs against both PL/pgSQL and SQL (**14,323 TPS** vs `8,992` / `8,358` at 16 clients with `fsync`); pipelined shard group commit lifts `fsync` 2PC **2.4x-9.9x** over Wave 11, and a keep-alive mTLS pool reaches **9,018 TPS** `fsync` at 8 clients.
+  - **Edge & AI:** `wasm32` AQL runs 50k PK lookups **47.95x** faster than `sql.js` on Node and **55.26x** on Bun; `ai_memory` hits **100%** Recall@10 at **3,294 QPS**; `dw_live_bridge` applies 1,000 OLTP mutations to AlienDW in **0.675 ms** (**239x** faster than a full rebuild).
+- **Machine-checked safety & crash resilience:** **266 public proofs** (**10** extracted + **256** sealed Lean 4.36.0 theorems in [`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean), **0 `sorry`**) covering MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer plans, branch merges, `wal_fast`, `jsonb_gin` and the lite import gate.
+  - Backed by the **2,500/2,500** Cycle 8 chaos swarm (including a live multi-process TCP cluster), **2,000/2,000** Cycle 7 trials, **4,700+** fuzz seeds, **100** `ChaosDisk` crash seeds, and live `kill -9` Raft, 2PC and Jepsen tests.
+- **Distributed AlienQL & streams:** Multi-process `acr_dist_alnr` shards with cursor-paginated online split / merge, automatic follower rejoin and an online 2PC reaper; in-process `acr_dist_aql` with cross-shard Cahill SSI; `acr_aql_stream` push subscriptions (**1.53x-2.40x** faster than PostgreSQL 17.2 `LISTEN/NOTIFY`); PITR, Tier 2.5 spill, and Zero-ETL AlienDW HTAP.
+- **Engine & scale:** Cost-based `aql_opt` optimizer (**515.6x** over a bad join order), **7.36 ns** O(1) copy-on-write `branch` forks (at **100k** rows) with time travel and 3-way merge, hash/sort-merge joins, composite indexes, **1M-vector** SQ8, and 5-target `--lib`.
 
 **Start here:** **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md)**
 
@@ -268,8 +271,8 @@ SELECT SUM(balance) FROM account WHERE balance >= $1;
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db-4-light.svg"><img src="docs/assets/bench/db-4-light.svg" alt="AlienDB: 50k Bulk Load (ms)" width="390"></picture>
 </p>
 
-- **Wins 10/12 workloads** against SQLite3, LMDB, RocksDB, Valkey, DuckDB, `hnswlib`, FTS5, PostgreSQL 17.2, and `sql.js` (verified checksums; [full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)).
-- **Two honest losses in the 12-row suite:** SQLite3's path-specific expression index leads JSONB `@>` (**7.57 ms** vs `25.29 ms`), and LMDB's whole-file mmap leads the 10M-row load (**2,642 ms** vs `5,756 ms`) against AlienDB's fixed 16 MiB pool.
+- **Wins 11/12 workloads** against SQLite3, LMDB, RocksDB, Valkey, DuckDB, `hnswlib`, FTS5, PostgreSQL 17.2, and `sql.js` (verified checksums; [full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)).
+- **One honest loss in the 12-row suite:** LMDB's whole-file mmap (no WAL) leads the 10M-row load (**2,666 ms** vs `4,132 ms` in AlienDB's fixed 16 MiB pool).
 
 <details>
 <summary>Full 12-workload AlienQL vs open-source engines breakdown</summary>
@@ -279,19 +282,19 @@ SELECT SUM(balance) FROM account WHERE balance >= $1;
   - **W2 (50k secondary lookups):** AlienDB **5.55 ms** vs LMDB `31.86 ms`, SQLite3 `43.18 ms`, LevelDB `55.59 ms`, RocksDB `70.88 ms`
   - **W3 (1M-row filtered aggregation):** AlienDB **1.03 ms** vs LMDB `5.53 ms`, DuckDB `7.96 ms`, SQLite3 `32.07 ms`, RocksDB `54.78 ms`
 - **Bounded 16 MiB Pager (1M & 10M Rows)**
-  - **Pager 1M rows / 16 MiB (1M gets):** AlienDB **439.4 ms** vs LMDB `699.2 ms`, SQLite3 `1,509.2 ms`, RocksDB `3,345.4 ms`
-  - **Pager 1M (200k random updates):** AlienDB **133.9 ms** vs RocksDB `174.4 ms`, LMDB `557.0 ms`, SQLite3 `1,074.6 ms`
-  - **Pager 10M rows / 16 MiB (load):** AlienDB `5,756 ms` vs LMDB **2,642 ms** (whole-file mmap), RocksDB `10,213 ms`
+  - **Pager 1M rows / 16 MiB (1M gets):** AlienDB **428.3 ms** vs LMDB `699.1 ms`, SQLite3 `1,435.0 ms`, RocksDB `3,346.1 ms`
+  - **Pager 1M (200k random updates):** AlienDB **127.3 ms** vs RocksDB `164.8 ms`, LMDB `536.9 ms`, SQLite3 `1,062.8 ms`
+  - **Pager 10M rows / 16 MiB (load):** AlienDB `4,132 ms` vs LMDB **2,666 ms** (whole-file mmap, no WAL), RocksDB `10,323 ms`
 - **Vector, Full-Text & JSONB**
   - **HNSW (10k x 128-d top-10):** AlienDB **23,528 QPS** vs `hnswlib` `16,866 QPS`
   - **BM25 (1-term top-10, 20k docs):** AlienDB **312,379 QPS** vs SQLite3 FTS5 `5,682 QPS`
-  - **JSONB GIN `@>` (1,000 q):** AlienDB `25.29 ms` vs SQLite3 **7.57 ms** (expr idx) / `4,105 ms`
+  - **JSONB GIN `@>` & composite (10k docs):** AlienDB **734 ns** general GIN vs SQLite3 `1,636 ns` (`json_tree`), **341 ns** composite vs SQLite3 `508 ns` (covering expr idx)
   - **JSONB path-expression equality (10k docs):** AlienDB **317 ns** vs SQLite3 3.54.1 `705 ns`
 - **Distributed RPC & Edge `wasm32`**
   - **`ALNR` RPC TPCB (16 clients, `fdatasync`):** AlienDB **14,323 TPS** vs PostgreSQL 17.2 `8,992` (PL/pgSQL) / `8,358` (SQL)
-  - **`wasm32` 50k PK lookups (Node 24):** AlienDB **6.37 ms** vs `sql.js` `513.62 ms`
+  - **`wasm32` 50k PK lookups (Node 24):** AlienDB **9.87 ms** vs `sql.js` `473.24 ms`
 
-*AlienQL wins **10/12** rows (identical datasets, 3- or 5-run medians). Other honest gaps: a single-row 1M pager load trails RocksDB (`839.3` vs `810.2 ms`), LevelDB's `SIGKILL`-safe WAL commit leads (`2.580` vs `3.712 ms`), and one-call-per-row `wasm32` inserts trail `sql.js` (see the User Guide).*
+*AlienQL wins **11/12** rows (identical datasets, 3- or 5-run medians). Other honest gaps in the Wave 12 reruns: a single-row 1M `pager-put` load trails RocksDB (`991` vs `808 ms`), LMDB still wins the 10M load (`2,666` vs `5,839 ms`), and per-row `wasm32` staging trails `sql.js` on Node (`13.51` vs `12.82 ms`) while winning on Bun (see the User Guide).*
 
 </details>
 
