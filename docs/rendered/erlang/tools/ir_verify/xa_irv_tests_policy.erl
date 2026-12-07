@@ -908,7 +908,8 @@ xav_run_rslots_ubnd_unit_tests(RtA) ->
         nil,
         #{},
         RtA,
-        #{}
+        #{},
+        0
     ),
     case (not ((xav_rs_get(xav_rslots_merge(A18, 0), -160) =:= true) andalso
         (xav_rs_get(xav_rslots_merge(A19, 0), -168) =:= true) andalso
@@ -2944,7 +2945,8 @@ xav_fuzz_gen_prov_neg(I, S) ->
         )
     end.
 
-%% Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv).
+%% Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv);
+%% its input register is never r10, which a root entrypoint may not read (xav-env-ungrounded).
 % local
 % -spec xav_fuzz_gen_valid_pos(integer(), integer()) -> list().
 xav_fuzz_gen_valid_pos(I, S) ->
@@ -2953,7 +2955,7 @@ xav_fuzz_gen_valid_pos(I, S) ->
     Tlbl = ("xjtbl_fze_" ++ al_str(I)),
     Albl = ("xjta_fze_" ++ al_str(I)),
     Dlbl = ("xjtd_fze_" ++ al_str(I)),
-    Ireg = xav_fuzz_pick([0, 1, 2, 6, 7, 8, 9, 10], S),
+    Ireg = xav_fuzz_pick([0, 1, 2, 6, 7, 8, 9], S),
     Mode = al_mod(S1, 4),
     case Mode of
         0 -> Span = al_wrap((2 + al_mod(S, 5))),

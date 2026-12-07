@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 102 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 108 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -44,7 +44,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
 def xav_rt_strict_unpriv_p(rt_tbls: list[Any]) -> bool:
-    return (al_bool((xav_list_len(rt_tbls) >= 7)) and al_bool((not (nth(6, rt_tbls) is None))))
+    return al_bool((not (xav_rt_tbl(rt_tbls, 6, None) is None)))
 
 # Construct `rt-tbls` with optional Tier B `--strict-unpriv` capability-free policy enabled (slot 5 = placeholder mir-nhr).
 def xav_make_rt_tables_opts(strict_unpriv: bool) -> list[Any]:
@@ -1802,7 +1802,7 @@ def xav_amir_staged_cnt_pos_p(st: XaiAmirSt, r: int) -> bool:
 # rsp/rbp/r12/r13 (53199, fail closed).
 # local
 def xav_amir_user_callee_mask(tgt, rt_tbls: list[Any]) -> int:
-    amap = (nth(7, rt_tbls) if (xav_list_len(rt_tbls) >= 8) else None)
+    amap = xav_rt_tbl(rt_tbls, 7, None)
     if ((not (amap is None)) and (tgt in amap)):
         return amap.get(tgt)
     else:
@@ -2300,9 +2300,13 @@ def xav_cfm_eq_loop(ks: list[Any], a, b) -> bool:
     else:
         return xav_cfm_eq_loop(tail(ks), a, b)
 
-# State `st` with CFI words `a`, `b` and memory map `m` (slots 14..16), `st` itself when they are unchanged.
-def xav_amir_st_cfi(st: XaiAmirSt, a: int, b: int, m) -> XaiAmirSt:
-    if (al_num_eq(al_at(st, 14), a) and al_num_eq(al_at(st, 15), b) and al_eq(al_at(st, 16), m)):
+# State `st` with CFI words `a`, `b`, memory map `m` and environment word `e` (slots 14..17), `st` itself when they
+# are unchanged.
+def xav_amir_st_cfie(st: XaiAmirSt, a: int, b: int, m, e: int) -> XaiAmirSt:
+    if (al_num_eq(al_at(st, 14), a) and
+        al_num_eq(al_at(st, 15), b) and
+        al_eq(al_at(st, 16), m) and
+        al_num_eq(al_at(st, 17), e)):
         return st
     else:
         return [
@@ -2322,18 +2326,25 @@ def xav_amir_st_cfi(st: XaiAmirSt, a: int, b: int, m) -> XaiAmirSt:
             al_at(st, 13),
             a,
             b,
-            m
+            m,
+            e
         ]
+
+# State `st` with CFI words `a`, `b` and memory map `m` (slots 14..16) and its environment word kept, minus every WR
+# code word `b` no longer marks W (WR is a subset of W).
+def xav_amir_st_cfi(st: XaiAmirSt, a: int, b: int, m) -> XaiAmirSt:
+    return xav_amir_st_cfie(st, a, b, m, (al_at(st, 17) & (65535 | (b & 4294901760))))
 
 # State `dst` carrying the CFI slots of `src`.
 def xav_amir_st_cfi_of(dst: XaiAmirSt, src: XaiAmirSt) -> XaiAmirSt:
-    return xav_amir_st_cfi(dst, al_at(src, 14), al_at(src, 15), al_at(src, 16))
+    return xav_amir_st_cfie(dst, al_at(src, 14), al_at(src, 15), al_at(src, 16), al_at(src, 17))
 
-# CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm), F and S by union, the rest by intersection.
+# CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm cfe), F and S by union, the rest by
+# intersection.
 def xav_amir_cfi_join(old: XaiAmirSt, new: XaiAmirSt):
     a1 = al_at(old, 14)
     a2 = al_at(new, 14)
-    return ((((a1 | a2) & 4294967295) | ((a1 & a2) & al_wrap((65535 << 32)))), (al_at(old, 15) & al_at(new, 15)), xav_cfm_merge(al_at(old, 16), al_at(new, 16)))
+    return ((((a1 | a2) & 4294967295) | ((a1 & a2) & al_wrap((65535 << 32)))), (al_at(old, 15) & al_at(new, 15)), xav_cfm_merge(al_at(old, 16), al_at(new, 16)), (al_at(old, 17) & al_at(new, 17)))
 
 # True when GPR `r` of state `st` may hold a real closure if its low 3 bits are the tag 4: not forged, a value kind
 # (tagged or any), no fresh allocation and no frame, thread-context, local code label or label address provenance.
@@ -2543,22 +2554,28 @@ def xav_amir_cfi_load_dst(st: XaiAmirSt, a0: int, b0: int, d: int, base: int, di
         else (al_bool((not al_truthy(fx))) and al_bool((not al_num_eq((bits & 1), 0))))
     ), al_bool((not al_num_eq((bits & 2), 0))), None), xav_cfb_put(b0, d, g, cw, None, None))
 
-# `(values cfa cfb)` after non-call `ins` (state `st` before it, `nst` after the step, `rmask`/`wmask` its GPR read
-# and write masks): every written GPR loses its G/W/E/FL/FD marks and becomes forged unless `nst` proves it a fixnum,
-# and static-derived when it read a static-derived GPR; copies, cmov, loads, constants (static-derived when they may
-# be an absolute address, xav-cfi-abs-imm-p), lea-sib (static-derived through its base only), rip-relative value loads, static-object and allocation
-# tags and the fuel tick refine that (Section 9d).
-def xav_amir_cfi_regs(ins: list[Any], prev_ins, st: XaiAmirSt, nst: XaiAmirSt, rmask: int, wmask: int, l2b: XaiStrIntMap, code_lbls: XaiStrSet):
+# `(values cfa cfb)` after non-call `ins` (state `st` before it; `fxp` and `nvk` the fixnum mask and value kinds after
+# the step, `rmask`/`wmask` its GPR read and write masks): every written GPR loses its G/W/E/FL/FD marks and becomes
+# forged unless `fxp` proves it a fixnum, and static-derived when it read a static-derived GPR; copies, cmov, loads,
+# constants (static-derived when they may be an absolute address, xav-cfi-abs-imm-p), lea-sib (static-derived through
+# its base only), rip-relative value loads, static-object and allocation tags and the fuel tick refine that.
+def xav_amir_cfi_regs(ins: list[Any], prev_ins, st: XaiAmirSt, fxp: int, nvk: int, rmask: int, wmask: int, l2b: XaiStrIntMap, code_lbls: XaiStrSet):
     op = head(ins)
     a = al_at(st, 14)
     b = al_at(st, 15)
     wm3 = (wmask | (al_wrap((wmask << 16)) | al_wrap((wmask << 32))))
-    fxp = ((al_at(nst, 8) >> 16) & 65535)
     sdef = (0 if al_num_eq(((a >> 16) & rmask), 0) else wmask)
     a0 = ((a & (wm3 ^ -1)) | ((wmask & (fxp ^ -1)) | al_wrap((sdef << 16))))
     b0 = (b & ((wm3 | al_wrap(((wmask & 4095) << 48))) ^ -1))
     d = (xav_i2(ins) if (al_num_eq(op, 76) or al_num_eq(op, 140)) else xav_i1(ins))
-    dfx = (xav_cfi_has_p(fxp, 0, d) if numberp(d) else None)
+    dfx = (
+        (
+            al_bool((d >= 0)) and
+            (al_bool((d < 16)) and al_bool((not al_num_eq((fxp & al_wrap((1 << (d & 63)))), 0))))
+        )
+        if al_truthy(fixnump(d))
+        else None
+    )
     __xar_case_k = op
     if al_equal(__xar_case_k, 1):
         s = xav_i2(ins)
@@ -2567,7 +2584,7 @@ def xav_amir_cfi_regs(ins: list[Any], prev_ins, st: XaiAmirSt, nst: XaiAmirSt, r
         s = xav_i3(ins)
         return (xav_cfa_put(a0, d, al_or(xav_cfi_has_p(a, 0, d), lambda: xav_cfi_has_p(a, 0, s)), al_or(xav_cfi_has_p(a, 16, d), lambda: xav_cfi_has_p(a, 16, s)), (xav_cfi_has_p(a, 32, s) if al_truthy(xav_cfi_has_p(a, 32, d)) else None)), xav_cfb_put(b0, d, (xav_cfi_has_p(b, 0, s) if al_truthy(xav_cfi_has_p(b, 0, d)) else None), (xav_cfi_has_p(b, 16, s) if al_truthy(xav_cfi_has_p(b, 16, d)) else None), (xav_cfi_has_p(b, 32, s) if al_truthy(xav_cfi_has_p(b, 32, d)) else None), (xav_cfi_has_p(b, 48, s) if al_truthy(xav_cfi_has_p(b, 48, d)) else None)))
     elif al_equal(__xar_case_k, 2):
-        return xav_amir_cfi_load_dst(st, a0, b0, d, xav_i2(ins), xav_i3(ins), dfx, -1, xav_vk_get(al_at(nst, 5), d))
+        return xav_amir_cfi_load_dst(st, a0, b0, d, xav_i2(ins), xav_i3(ins), dfx, -1, xav_vk_get(nvk, d))
     elif al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187):
         return (xav_cfa_put(a0, d, (xav_amir_cfi_sib_forged_p(st, xav_i2(ins), xav_i3(ins)) if (not al_truthy(dfx)) else None), None, None), b0)
     elif al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73):
@@ -2663,27 +2680,117 @@ def xav_amir_cfi_call(ins: list[Any], st: XaiAmirSt):
     c3 = (c | (al_wrap((c << 16)) | al_wrap((c << 32))))
     return (((a & (c3 ^ -1)) | (c & (res ^ -1))), ((al_at(st, 15) & 4294967295) & ((c | al_wrap((c << 16))) ^ -1)))
 
-# State after `ins` stepped from `st` to `nst` (xav-amir-step-inst builds `nst` with fail-closed CFI slots): `nst`
-# with slots 14..16 computed from `st` (xav-amir-cfi-regs, xav-amir-cfi-call, xav-amir-cfi-store-map).
-def xav_amir_cfi_step(ins: list[Any], prev_ins, st: XaiAmirSt, nst: XaiAmirSt, l2b: XaiStrIntMap, code_lbls: XaiStrSet) -> XaiAmirSt:
+# `(values cfa cfb cfm cfe)` (slots 14..17) after `ins` stepped from `st`, folded into the step's single post-state
+# allocation (xav-amir-mk-stf): `sw` packs the GPR read (bits 0..15) and write (bits 16..31) masks of `ins`, and
+# `fxp` / `nvk` are the post-step fixnum mask and value kinds (xav-amir-cfi-regs, xav-amir-cfi-call,
+# xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it.
+def xav_amir_cfi_words(ins: list[Any], prev_ins, st: XaiAmirSt, sw: int, fxp: int, nvk: int, l2b: XaiStrIntMap, code_lbls: XaiStrSet):
     op = head(ins)
     if (al_num_eq(op, 9) or al_num_eq(op, 59)):
         a, b = xav_amir_cfi_call(ins, st)
-        return xav_amir_st_cfi(nst, a, b, al_at(st, 16))
+        return (a, b, al_at(st, 16), 0)
     else:
-        rmask, wmask, _xr, _xw = xav_amir_rw_masks(ins)
-        a, b = xav_amir_cfi_regs(ins, prev_ins, st, nst, rmask, wmask, l2b, code_lbls)
-        return xav_amir_st_cfi(nst, a, b, xav_amir_cfi_store_map(ins, st, al_at(st, 14)))
+        wmask = ((sw >> 16) & 65535)
+        a, b = (
+    (al_at(st, 14), al_at(st, 15))
+    if (al_num_eq(wmask, 0) and (not al_truthy(xav_amir_cfi_regs_op_p(op))))
+    else xav_amir_cfi_regs(ins, prev_ins, st, fxp, nvk, (sw & 65535), wmask, l2b, code_lbls)
+)
+        return (a, b, xav_amir_cfi_store_map(ins, st, al_at(st, 14)), xav_amir_cfi_env_step(ins, st, wmask, b))
 
-# Indirect transfer check of target GPR `tr` (`what` names the transfer) under `cfa`/`cfb` words `a`/`b`: "" when it
-# holds the exact address of a user function entry, or the code word of a guarded closure while r10 (the closure
-# environment the callee reads) is a guarded closure too; else why not.
+# True when xav-amir-cfi-regs gives opcode `op` its own transfer arm; any other instruction that writes no GPR leaves
+# the `cfa` and `cfb` words unchanged, so xav-amir-cfi-words skips the call for it.
 # local
-def xav_amir_cfi_tgt_err(tr: int, a: int, b: int, what: str) -> str:
+def xav_amir_cfi_regs_op_p(op: int) -> bool:
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 71):
+        return True
+    else:
+        return None
+
+# True when GPR `s` holds the value of r10 in environment word `e` (r10 itself or a Q copy).
+# local
+def xav_cfe_r10_p(e: int, s) -> bool:
+    return (
+        (
+            al_bool((s >= 0)) and
+            (
+                al_bool((s < 16)) and
+                (al_bool(al_num_eq(s, 10)) or al_bool((not al_num_eq((e & xav_bitm(s)), 0))))
+            )
+        )
+        if al_truthy(fixnump(s))
+        else None
+    )
+
+# Environment word (slot 17) after non-call `ins` from `st` (`wmask` its GPR write mask, `nb` the post-step `cfb`):
+# a write that may change r10 empties Q and WR (`mov r10, s` / `lea r10, [s+0]` of a register outside Q restarts Q
+# as {s}; a copy from r10 or a Q register, or a cmov between two of them, keeps r10's value); a copy of r10 or a Q
+# register joins Q, any other write leaves it; a copy keeps the WR mark of its source, a cmov only when both sides
+# carry it, and `mov d, [c+4]` of a guarded closure `c` (a W code word, xav-amir-cfi-load-dst) is WR when `c` is
+# r10 or in Q. WR stays a subset of the post-step W marks.
+def xav_amir_cfi_env_step(ins: list[Any], st: XaiAmirSt, wmask: int, nb: int) -> int:
+    ew = al_at(st, 17)
+    if al_num_eq(wmask, 0):
+        return ew
+    else:
+        op = head(ins)
+        e = (ew & 65535)
+        wr = ((ew >> 16) & 65535)
+        cp = (al_bool(al_num_eq(op, 1)) or (al_bool(al_num_eq(op, 14)) and al_equal(xav_i3(ins), 0)))
+        d = (xav_i1(ins) if al_truthy(cp) else (xav_i2(ins) if al_num_eq(op, 76) else (xav_i1(ins) if al_num_eq(op, 2) else -1)))
+        s = (xav_i2(ins) if al_truthy(cp) else (xav_i3(ins) if al_num_eq(op, 76) else (xav_i2(ins) if al_num_eq(op, 2) else -1)))
+        s_r10 = xav_cfe_r10_p(e, s)
+        keep = ((wmask ^ -1) & 65535)
+        e1 = (e & keep)
+        wr1 = (wr & keep)
+        if (not al_num_eq((wmask & 1024), 0)):
+            if ((al_truthy(cp) or al_num_eq(op, 76)) and al_equal(d, 10) and al_truthy(s_r10)):
+                return (ew & (65535 | (nb & 4294901760)))
+            elif (al_truthy(cp) and al_equal(d, 10) and al_truthy(fixnump(s)) and (s >= 0) and (s < 16)):
+                return xav_bitm(s)
+            else:
+                return 0
+        elif (al_truthy(cp) and al_truthy(fixnump(d)) and (d >= 0) and (d < 16)):
+            return (((e1 | xav_bitm(d)) if al_truthy(s_r10) else e1) | al_wrap((((wr1 | (
+                xav_bitm(d)
+                if (al_truthy(fixnump(s)) and (s >= 0) and (s < 16) and (not al_num_eq((wr & xav_bitm(s)), 0)))
+                else 0
+            )) & (nb >> 16)) << 16)))
+        elif (al_num_eq(op, 76) and al_truthy(fixnump(d)) and (d >= 0) and (d < 16)):
+            return (((e1 | xav_bitm(d)) if (al_truthy(s_r10) and (not al_num_eq((e & xav_bitm(d)), 0))) else e1) | al_wrap((((wr1 | (
+                xav_bitm(d)
+                if (al_truthy(fixnump(s)) and
+                    (s >= 0) and
+                    (s < 16) and
+                    (not al_num_eq((wr & xav_bitm(s)), 0)) and
+                    (not al_num_eq((wr & xav_bitm(d)), 0)))
+                else 0
+            )) & (nb >> 16)) << 16)))
+        elif (al_num_eq(op, 2) and
+            al_equal(xav_i3(ins), 4) and
+            al_truthy(s_r10) and
+            al_truthy(fixnump(d)) and
+            (d >= 0) and
+            (d < 16)):
+            return (e1 | al_wrap((((wr1 | xav_bitm(d)) & (nb >> 16)) << 16)))
+        else:
+            return (e1 | al_wrap(((wr1 & (nb >> 16)) << 16)))
+
+# Indirect transfer check of target GPR `tr` (`what` names the transfer) under `cfa`/`cfb`/`cfe` words `a`/`b`/`e`:
+# "" when it holds the exact address of a user function entry, or the code word of a guarded closure that is
+# bit-identical to r10 (WR: the callee reads its captured values from the closure in r10, so the environment must be
+# the very closure the code word came from, not another guarded closure) while r10 is a guarded closure; else why not.
+# local
+def xav_amir_cfi_tgt_err(tr: int, a: int, b: int, e: int, what: str) -> str:
     if al_truthy(xav_cfi_has_p(a, 32, tr)):
         return ""
-    elif (al_truthy(xav_cfi_has_p(b, 16, tr)) and al_truthy(xav_cfi_has_p(b, 0, 10))):
+    elif (al_truthy(xav_cfi_has_p(b, 16, tr)) and
+        al_truthy(xav_cfi_has_p(b, 0, 10)) and
+        al_truthy(xav_cfi_has_p(e, 16, tr))):
         return ""
+    elif (al_truthy(xav_cfi_has_p(b, 16, tr)) and al_truthy(xav_cfi_has_p(b, 0, 10))):
+        return (what + " through " + xav_reg_name(tr) + " with the code word of a guarded closure other than the closure" + " environment r10 (mixed closure code word and environment)")
     elif al_truthy(xav_cfi_has_p(b, 16, tr)):
         return (what + " through " + xav_reg_name(tr) + " with a closure environment r10 that is not a guarded closure")
     else:
@@ -2704,6 +2811,71 @@ def xav_amir_cfi_argv0_err(st: XaiAmirSt, tgt: str) -> str:
     else:
         return ""
 
+# CFI sink kind of a direct transfer target `tgt`, one length dispatch instead of a chain of string compares: 1
+# rt_tail_guard, 2 rt_call_clo / rt_call_clo_vec, 3 rt_alloc_clo, 4 rt_b_funcall / rt_b_apply, 5 a runtime routine
+# calling the closure in rdi, 6 one calling the closures in rdi and rsi (xav-amir-rt-clo-arg-mask), 0 anything else.
+def xav_amir_cfi_rt_kind(tgt) -> int:
+    if (not (stringp(tgt) and al_truthy(string_eq_at(tgt, 0, "rt_")))):
+        return 0
+    else:
+        __xar_case_k = al_len(tgt)
+        if al_equal(__xar_case_k, 9):
+            if al_equal(tgt, "rt_b_pmap"):
+                return 5
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 10):
+            if al_equal(tgt, "rt_b_apply"):
+                return 4
+            elif al_equal(tgt, "rt_b_spawn"):
+                return 5
+            elif al_equal(tgt, "rt_b_pfold"):
+                return 6
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 11):
+            if al_equal(tgt, "rt_call_clo"):
+                return 2
+            elif al_equal(tgt, "rt_b_xa_try"):
+                return 5
+            elif al_equal(tgt, "rt_acr_pmap"):
+                return 5
+            elif al_equal(tgt, "rt_b_future"):
+                return 5
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 12):
+            if al_equal(tgt, "rt_alloc_clo"):
+                return 3
+            elif al_equal(tgt, "rt_b_funcall"):
+                return 4
+            elif al_equal(tgt, "rt_acr_spawn"):
+                return 5
+            elif al_equal(tgt, "rt_acr_pfold"):
+                return 6
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 13):
+            if al_equal(tgt, "rt_tail_guard"):
+                return 1
+            elif al_equal(tgt, "rt_b_map_fold"):
+                return 5
+            elif al_equal(tgt, "rt_b_pmap_vec"):
+                return 5
+            elif al_equal(tgt, "rt_acr_future"):
+                return 5
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 15):
+            if al_equal(tgt, "rt_call_clo_vec"):
+                return 2
+            elif al_equal(tgt, "rt_acr_pmap_vec"):
+                return 5
+            else:
+                return 0
+        else:
+            return 0
+
 # GPRs holding a closure that runtime routine `tgt` calls (audited against its AIR routine signature in
 # src/xa_air_rt_w1_data_hamt_b.aln, xa_air_rt_w2_par*.aln, xa_acr_par.aln, xa_acr_runtime.aln and the M4b
 # rt_b_xa_try trampoline): the thunk or function in rdi of rt_b_xa_try, rt_b_map_fold, rt_b_spawn, rt_acr_spawn,
@@ -2711,20 +2883,10 @@ def xav_amir_cfi_argv0_err(st: XaiAmirSt, tgt: str) -> str:
 # of rt_b_pfold and rt_acr_pfold; 0 for every other routine (closures inside heap lists are trusted heap words).
 # local
 def xav_amir_rt_clo_arg_mask(tgt) -> int:
-    if (not stringp(tgt)):
-        return 0
-    elif (al_equal(tgt, "rt_b_xa_try") or
-        al_equal(tgt, "rt_b_map_fold") or
-        al_equal(tgt, "rt_b_spawn") or
-        al_equal(tgt, "rt_acr_spawn") or
-        al_equal(tgt, "rt_b_pmap") or
-        al_equal(tgt, "rt_b_pmap_vec") or
-        al_equal(tgt, "rt_acr_pmap") or
-        al_equal(tgt, "rt_acr_pmap_vec") or
-        al_equal(tgt, "rt_b_future") or
-        al_equal(tgt, "rt_acr_future")):
+    __xar_case_k = xav_amir_cfi_rt_kind(tgt)
+    if al_equal(__xar_case_k, 5):
         return 128
-    elif (al_equal(tgt, "rt_b_pfold") or al_equal(tgt, "rt_acr_pfold")):
+    elif al_equal(__xar_case_k, 6):
         return 192
     else:
         return 0
@@ -2742,7 +2904,7 @@ def xav_amir_cfi_sink_err(ins: list[Any], st: XaiAmirSt, jtbl_last: bool) -> str
         if (al_num_eq(op, 60) and al_truthy(jtbl_last)):
             return ""
         else:
-            return xav_amir_cfi_tgt_err(xav_i1(ins), a, b, ("call-r" if al_num_eq(op, 59) else "jmp-r"))
+            return xav_amir_cfi_tgt_err(xav_i1(ins), a, b, al_at(st, 17), ("call-r" if al_num_eq(op, 59) else "jmp-r"))
     elif (al_num_eq(op, 71) and al_equal(xav_i1(ins), 328)):
         if al_truthy(xav_cfi_has_p(b, 48, xav_i2(ins))):
             return ""
@@ -2756,30 +2918,31 @@ def xav_amir_cfi_sink_err(ins: list[Any], st: XaiAmirSt, jtbl_last: bool) -> str
         return ""
     else:
         tgt = (xav_i2(ins) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else xav_i1(ins))
-        if (not stringp(tgt)):
+        k = xav_amir_cfi_rt_kind(tgt)
+        __xar_case_k = k
+        if al_equal(__xar_case_k, 0):
             return ""
-        elif al_equal(tgt, "rt_tail_guard"):
-            return xav_amir_cfi_tgt_err(11, a, b, "rt_tail_guard")
-        elif (al_equal(tgt, "rt_call_clo") or al_equal(tgt, "rt_call_clo_vec")):
+        elif al_equal(__xar_case_k, 1):
+            return xav_amir_cfi_tgt_err(11, a, b, al_at(st, 17), "rt_tail_guard")
+        elif al_equal(__xar_case_k, 2):
             if al_truthy(xav_amir_cfi_elig_p(st, 7)):
                 return ""
             else:
                 return ("closure dispatcher " + tgt + " called with a forged closure value in rdi")
-        elif al_equal(tgt, "rt_alloc_clo"):
+        elif al_equal(__xar_case_k, 3):
             if al_truthy(xav_cfi_has_p(a, 32, 7)):
                 return ""
             else:
                 return "rt_alloc_clo code pointer rdi is not the address of a user function entry"
-        elif (al_equal(tgt, "rt_b_funcall") or al_equal(tgt, "rt_b_apply")):
+        elif al_equal(__xar_case_k, 4):
             return xav_amir_cfi_argv0_err(st, tgt)
-        elif ((not al_num_eq((xav_amir_rt_clo_arg_mask(tgt) & 128), 0)) and
-            (not al_truthy(xav_amir_cfi_elig_p(st, 7)))):
-            return ("runtime routine " + tgt + " called with a forged closure value in rdi")
-        elif ((not al_num_eq((xav_amir_rt_clo_arg_mask(tgt) & 64), 0)) and
-            (not al_truthy(xav_amir_cfi_elig_p(st, 6)))):
-            return ("runtime routine " + tgt + " called with a forged closure value in rsi")
         else:
-            return ""
+            if (not al_truthy(xav_amir_cfi_elig_p(st, 7))):
+                return ("runtime routine " + tgt + " called with a forged closure value in rdi")
+            elif (al_num_eq(k, 6) and (not al_truthy(xav_amir_cfi_elig_p(st, 6)))):
+                return ("runtime routine " + tgt + " called with a forged closure value in rsi")
+            else:
+                return ""
 
 # Successor entered when the closure tag test ending block `[s, e)` (last instruction `i0`) matched (ZF=1: the
 # fallthrough of `ne`, the local target of `e`), or -1.
@@ -2960,10 +3123,12 @@ def xav_amir_mark_clo_edges(edges: XaiEdgeList, gi, acc: XaiEdgeList) -> XaiEdge
         elif al_truthy(nth(5, gi)):
             return xav_amir_mark_clo_edges(tail(edges), gi, acc)
         elif ((c >= 0) and al_truthy(xav_amir_cfi_elig_p(st, c))):
+            gm = (nth(2, gi) | xav_bit(c))
+            q = (0 if al_num_eq((gm & 1024), 0) else (gm & (1024 ^ 65535)))
             return xav_amir_mark_clo_edges(tail(edges), gi, cons(
                 cons(
                     head(ed),
-                    xav_amir_st_cfi(st, al_at(st, 14), (al_at(st, 15) | (nth(2, gi) | xav_bit(c))), al_at(st, 16))
+                    xav_amir_st_cfie(st, al_at(st, 14), (al_at(st, 15) | gm), al_at(st, 16), (al_at(st, 17) | q))
                 ),
                 acc
             ))
@@ -2984,7 +3149,7 @@ def xav_amir_mark_clo_edges(edges: XaiEdgeList, gi, acc: XaiEdgeList) -> XaiEdge
 # another unit is verified there, against the same rule for its own callers.
 # local
 def xav_amir_env_reader_p(lbl, rt_tbls: list[Any]) -> bool:
-    amap = (nth(7, rt_tbls) if (xav_list_len(rt_tbls) >= 8) else None)
+    amap = xav_rt_tbl(rt_tbls, 7, None)
     return (
         stringp(lbl) and
         (
@@ -3087,4 +3252,16 @@ def xav_amir_fuel_tick_err(ins: list[Any], imap: XaiInstVec, idx: int) -> str:
         return "sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick"
     else:
         return ""
+
+# True when every edge of `edges` into the entry block 0 carries a guarded closure in r10: a jump back to the entry of
+# a function that reads r10 on entry re-enters its body with that environment (`need` bit 2, xav-amir-verify-fn).
+# local
+def xav_amir_entry_edges_ok_p(edges: XaiEdgeList) -> bool:
+    if (edges is None):
+        return True
+    elif (al_num_eq(head(head(edges)), 0) and
+        (not al_truthy(xav_cfi_has_p(al_at(tail(head(edges)), 15), 0, 10)))):
+        return None
+    else:
+        return xav_amir_entry_edges_ok_p(tail(edges))
 
