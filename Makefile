@@ -879,10 +879,30 @@ verify-acr: build/alien-compiler build/alien build/alien-run
 	[ "$$found" = "1" ] || { echo "ERROR: no bench/verify/acr/*.lean files found" >&2; exit 1; }
 
 # Verify the six Init-only AlienMVC safety models with the same proof gate as verify-acr and verify-ml.
-verify-mvc: build/alien-compiler build/alien build/alien-run
+verify-mvc: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	./bench/verify/run_verify.aln --verify-acr-file bench/verify/mvc/AlienMvcSafety.lean
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/mvc/AlienMvcSafety.lean; \
+	PV_TMP=$$(mktemp -d); trap 'rm -rf "$$PV_TMP" examples/alienpic/mvc/.verify_emit_cert.aln' EXIT; \
+	PV_ROOTS="exp.privacy.policy/privacy-single-purpose-p,exp.privacy.policy/privacy-valid-id-p,exp.privacy.policy/privacy-valid-purp-mask-p,exp.privacy.policy/privacy-valid-role-mask-p,exp.privacy.policy/privacy-vis-code-ok,exp.privacy.policy/privacy-purpose-ok,exp.privacy.policy/privacy-consent-ok,exp.privacy.policy/privacy-field-allowed-core,exp.privacy.policy/privacy-public-sink-allowed-core,exp.privacy.policy/privacy-shared-export-allowed-core,exp.privacy.policy/privacy-filter-field-pairs"; \
+	./build/alien --expand-macros --file lib/exp/privacy/policy.aln --lib-dir lib --out "$$PV_TMP/policy.expanded.aln"; \
+	./build/alien-lean --file "$$PV_TMP/policy.expanded.aln" --module PrivacyPolicyExtracted --roots "$$PV_ROOTS" --out "$$PV_TMP/PrivacyPolicyExtracted.lean"; \
+	cmp -s "$$PV_TMP/PrivacyPolicyExtracted.lean" bench/verify/privacy/PrivacyPolicyExtracted.lean || { echo "ERROR: bench/verify/privacy/PrivacyPolicyExtracted.lean is stale" >&2; exit 1; }; \
+	printf '(import result :as res)\n(import alienpic_privacy :as apriv)\n(def main () -> i64 (!io !fs)\n  (match (apriv/ap-emit-privacy-lean-cert) ((res/Err e) (progn (print-err e) 1)) ((res/Ok s) (progn (write-file "%s/AlienPicPrivacyCert.lean" s) 0))))\n' "$$PV_TMP" > examples/alienpic/mvc/.verify_emit_cert.aln; \
+	./build/alien --file examples/alienpic/mvc/.verify_emit_cert.aln --lib-dir lib --out-elf "$$PV_TMP/emit_cert" >/dev/null; \
+	rm -f examples/alienpic/mvc/.verify_emit_cert.aln; \
+	"$$PV_TMP/emit_cert" --call main >/dev/null; \
+	cmp -s "$$PV_TMP/AlienPicPrivacyCert.lean" bench/verify/privacy/AlienPicPrivacyCert.lean || { echo "ERROR: bench/verify/privacy/AlienPicPrivacyCert.lean is stale vs alienpic_privacy.aln" >&2; exit 1; }; \
+	awk 'BEGIN{blk=0} {l=$$0; if(blk){if(sub(/.*-\//,"",l)){blk=0}else{next}} while(match(l,/\/-.*-\//)){l=substr(l,1,RSTART-1) substr(l,RSTART+RLENGTH)} if(sub(/\/-.*/,"",l)){blk=1} sub(/--.*/,"",l); print l}' bench/verify/privacy/PrivacySafety.lean bench/verify/privacy/AlienPicPrivacyCert.lean > "$$PV_TMP/code.lean"; \
+	! grep -Eq "(^|[^A-Za-z0-9_])(axiom|opaque|unsafe|native_decide|implemented_by|extern|sorry|admit)([^A-Za-z0-9_]|$$)" "$$PV_TMP/code.lean" || { echo "ERROR: forbidden Lean construct in bench/verify/privacy/" >&2; exit 1; }; \
+	lean -DwarningAsError=true bench/verify/privacy/PrivacyPolicyExtracted.lean -o "$$PV_TMP/PrivacyPolicyExtracted.olean"; \
+	LEAN_PATH="$$PV_TMP" lean -DwarningAsError=true bench/verify/privacy/PrivacySafety.lean -o "$$PV_TMP/PrivacySafety.olean" > "$$PV_TMP/safety.ax"; \
+	LEAN_PATH="$$PV_TMP" lean -DwarningAsError=true bench/verify/privacy/AlienPicPrivacyCert.lean -o "$$PV_TMP/AlienPicPrivacyCert.olean" > "$$PV_TMP/cert.ax"; \
+	awk 'BEGIN{inb=0; buf=""} /depends on axioms:/ { inb=1; buf=$$0; if(index(buf,"]")){ inb=0; check(buf) } next } inb { buf=buf " " $$0; if(index(buf,"]")){ inb=0; check(buf) } } function check(s, n,a,i){ sub(/.*\[/,"",s); sub(/\].*/,"",s); n=split(s,a,/[[:space:],]+/); for(i=1;i<=n;i++){ if(a[i]!="" && a[i]!="propext" && a[i]!="Classical.choice" && a[i]!="Quot.sound"){ print "DISALLOWED AXIOM: " a[i] > "/dev/stderr"; exit 1 } } }' "$$PV_TMP/safety.ax" "$$PV_TMP/cert.ax"; \
+	S_THMS=$$(grep -c "^theorem " bench/verify/privacy/PrivacySafety.lean); S_AX=$$(grep -Ec "depends on axioms:|does not depend on any axioms" "$$PV_TMP/safety.ax"); \
+	C_THMS=$$(grep -c "^theorem " bench/verify/privacy/AlienPicPrivacyCert.lean); C_AX=$$(grep -Ec "depends on axioms:|does not depend on any axioms" "$$PV_TMP/cert.ax"); \
+	[ "$$S_THMS" = "$$S_AX" ] && [ "$$C_THMS" = "$$C_AX" ] || { echo "ERROR: axiom audit count mismatch in bench/verify/privacy/" >&2; exit 1; }; \
+	echo "[OK] Privacy extracted chain: PrivacyPolicyExtracted.lean (fresh) + PrivacySafety.lean ($$S_THMS theorems, allowlist OK) + AlienPicPrivacyCert.lean ($$C_THMS theorems, fresh + allowlist OK), lean exit 0"
 
 # Regenerate the checked-in extracted crypto bridge modules (bench/verify/crypto/*Extracted.lean) from their lib/exp
 # sources with alien --expand-macros + alien-lean --roots (the module/source/roots table lives in run_verify.aln).
