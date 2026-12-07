@@ -5622,8 +5622,9 @@ func xaBeX64XsDepBreak(xs any, prev any, acc any) any {
 	}
 }
 
-// Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` so `<` and `>` share one
-// predictable `jne` and `jb` only fires on NaN (0% taken on finite floats), also dropping `jmp Lt` when `Lt` follows.
+// Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` (dropping `jmp Lt` when `Lt`
+// follows), or to the 2-branch `jne Lf; jae Lt` when `Lf:` is the immediate fallthrough label, so `<` and `>` share
+// one predictable `jne` and the carry branch only fires on NaN (0% taken on finite floats).
 // local
 func xaBeX64FcmpBrOpt(xs any, acc any) any {
 	if (xs == nil) {
@@ -5652,10 +5653,7 @@ func xaBeX64FcmpBrOpt(xs any, acc any) any {
 					func() any { if alTruthy(fallT) { return a1 }; return alCons([]any{7, lt}, a1) }(),
 				)
 			} else if ((alHead(i2) == 0) && alEqual(nth(1, i2), lf)) {
-				return xaBeX64FcmpBrOpt(
-					r2,
-					alCons([]any{7, lt}, alCons([]any{5, "b", lf}, alCons([]any{5, "ne", lf}, acc))),
-				)
+				return xaBeX64FcmpBrOpt(r2, alCons([]any{5, "ae", lt}, alCons([]any{5, "ne", lf}, acc)))
 			} else {
 				return xaBeX64FcmpBrOpt(r1, alCons(i0, acc))
 			}
