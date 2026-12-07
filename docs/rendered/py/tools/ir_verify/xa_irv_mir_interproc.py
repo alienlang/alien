@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 78 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 81 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -100,7 +100,9 @@ def xav_amir_tg_target(imap: XaiInstVec, i: int, rem: int):
 # Proven SysV argument mask of the dynamic closure dispatch through `treg` at `i + 1`: scanning backward within
 # straight-line code, `treg` must be last written by the code-pointer load `(2 treg clo 4)`, and `clo` (followed back
 # through plain `mov` copies, never otherwise rewritten) must have passed the exact arity guard
-# `(2 r clo 12) (10 r K) (5|6 "ne" ...)` whose fallthrough reaches the dispatch, proving `K` (0..6) arguments.
+# `(2 r clo 12) (10 r K) (5|6 "ne" ...)` whose fallthrough reaches the dispatch, proving `K` (0..6) arguments. The
+# guard may also test a register copied to or from `clo` before it (xav-amir-clo-chk-scan), or a reload of the frame
+# slot `clo` was reloaded from (xav-amir-clo-slot-scan).
 # Anything else (no guard, no branch, another register, a call or label on the way) fails closed to all six (966).
 # local
 def xav_amir_clo_arity_mask(imap: XaiInstVec, i: int, treg: int) -> int:
@@ -123,42 +125,163 @@ def xav_amir_clo_tgt_scan(imap: XaiInstVec, i: int, rem: int, treg: int) -> int:
             al_equal(xav_i3(ins), 4) and
             al_truthy(fixnump(xav_i2(ins))) and
             (not al_num_eq(xav_i2(ins), treg))):
-            return xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), xav_i2(ins))
+            return xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), xav_i2(ins), -1, 0)
         else:
             return 966
 
-# Look backward for the arity guard `(2 r clo 12) (10 r K) (5|6 "ne" ...)` of closure register `clo`, following plain
-# `mov clo, src` copies to `src`; any other write to `clo`, a call or a label fails closed (966).
+# The exact arity guard `(2 r x 12) (10 r K) (5|6 "ne" ...)` ending at `i`: `(x . K)`, `x` the closure register whose
+# arity field is tested and `K` its proven argument count (0..6), or nil. Callers check the loaded `r` themselves.
 # local
-def xav_amir_clo_chk_scan(imap: XaiInstVec, i: int, rem: int, clo: int) -> int:
+def xav_amir_clo_guard_at(imap: XaiInstVec, i: int):
+    ins = al_at(imap, i)
+    if ((i >= 2) and
+        (al_num_eq(head(ins), 5) or al_num_eq(head(ins), 6)) and
+        al_equal(xav_i1(ins), "ne")):
+        cmp = al_at(imap, al_wrap((i - 1)))
+        ld = al_at(imap, al_wrap((i - 2)))
+        if (al_num_eq(head(cmp), 10) and
+            al_num_eq(head(ld), 2) and
+            al_equal(xav_i1(cmp), xav_i1(ld)) and
+            al_equal(xav_i3(ld), 12) and
+            al_truthy(fixnump(xav_i2(ld))) and
+            al_truthy(fixnump(xav_i2(cmp))) and
+            (xav_i2(cmp) >= 0) and
+            (xav_i2(cmp) <= 6)):
+            return cons(xav_i2(ld), xav_i2(cmp))
+        else:
+            return None
+    else:
+        return None
+
+# Look backward for the arity guard of closure register `clo`, following plain `mov clo, src` copies to `src`; any
+# other write to `clo`, a call or a label fails closed (966). A guard on another register `x` stays pending (`px`
+# with arity `pk`; `px` -1 when none) and proves `pk` when the nearest earlier write to `clo` or `x` is the copy
+# `mov clo, x` or `mov x, clo`, so `x` held the closure at the guard (any other write to `x` drops it). A reload
+# `(2 clo 5 off)` from a frame slot continues with that slot's guards (xav-amir-clo-slot-scan).
+# local
+def xav_amir_clo_chk_scan(imap: XaiInstVec, i: int, rem: int, clo: int, px: int, pk: int) -> int:
     if ((i < 2) or (rem < 0)):
         return 966
     else:
         ins = al_at(imap, i)
         op = head(ins)
+        w = xav_gpr_write_superset(ins)
+        g = xav_amir_clo_guard_at(imap, i)
         if (al_num_eq(op, 0) or al_num_eq(op, 9) or al_num_eq(op, 59)):
             return 966
-        elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and al_equal(xav_i1(ins), "ne")):
-            cmp = al_at(imap, al_wrap((i - 1)))
-            ld = al_at(imap, al_wrap((i - 2)))
-            if (al_num_eq(head(cmp), 10) and
-                al_num_eq(head(ld), 2) and
-                al_equal(xav_i1(cmp), xav_i1(ld)) and
-                al_equal(xav_i2(ld), clo) and
-                al_equal(xav_i3(ld), 12) and
-                (not al_equal(xav_i1(ld), clo)) and
-                al_truthy(fixnump(xav_i2(cmp))) and
-                (xav_i2(cmp) >= 0) and
-                (xav_i2(cmp) <= 6)):
-                return xav_amir_arity_mask(xav_i2(cmp))
-            else:
-                return xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), clo)
-        elif al_num_eq((xav_gpr_write_superset(ins) & xav_bitm(clo)), 0):
-            return xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), clo)
+        elif ((px >= 0) and
+            al_num_eq(op, 1) and
+            ((al_equal(xav_i1(ins), clo) and al_equal(xav_i2(ins), px)) or
+                (al_equal(xav_i1(ins), px) and al_equal(xav_i2(ins), clo)))):
+            return xav_amir_arity_mask(pk)
+        elif (pairp(g) and
+            al_equal(head(g), clo) and
+            (not al_equal(xav_i1(al_at(imap, al_wrap((i - 2)))), clo))):
+            return xav_amir_arity_mask(tail(g))
+        elif (pairp(g) and
+            (not al_equal(head(g), clo)) and
+            (not al_equal(xav_i1(al_at(imap, al_wrap((i - 2)))), clo))):
+            return xav_amir_clo_chk_scan(imap, al_wrap((i - 3)), al_wrap((rem - 3)), clo, head(g), tail(g))
+        elif al_num_eq((w & xav_bitm(clo)), 0):
+            return xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), clo, (-1 if ((px >= 0) and (not al_num_eq((w & xav_bitm(px)), 0))) else px), pk)
         elif (al_num_eq(op, 1) and al_equal(xav_i1(ins), clo) and al_truthy(fixnump(xav_i2(ins)))):
-            return xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), xav_i2(ins))
+            return xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), xav_i2(ins), (-1 if al_equal(xav_i2(ins), px) else px), pk)
+        elif (al_num_eq(op, 2) and
+            al_equal(xav_i1(ins), clo) and
+            al_equal(xav_i2(ins), 5) and
+            al_truthy(fixnump(xav_i3(ins)))):
+            return xav_amir_clo_slot_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), xav_i3(ins))
         else:
             return 966
+
+# True when `ins` may write the 8-byte frame slot `[rbp + off]`: a store to an overlapping rbp offset, any store
+# through another base or a SIB address (a frame address can escape into a register), a `push r` or `push imm`
+# (xav-amir-mem-info classes neither as a store, and after a `pop` or an rsp adjustment `[rsp - 8]` may be the slot),
+# a string move or syscall, or any write to rbp, which moves the slot (MIR rejects such writes on its own). A call
+# writes its return address below rsp: it writes every GPR in xav-gpr-write-superset, rbp included.
+# local
+def xav_amir_may_write_slot_p(ins: list[Any], off: int) -> bool:
+    op = head(ins)
+    return (
+        True
+        if al_num_eq(op, 18)
+        else (
+            True
+            if al_num_eq(op, 20)
+            else (
+                True
+                if al_num_eq(op, 53)
+                else (
+                    True
+                    if al_num_eq(op, 54)
+                    else (
+                        True
+                        if al_num_eq(op, 55)
+                        else (
+                            True
+                            if al_num_eq(op, 72)
+                            else (
+                                True
+                                if al_num_eq(op, 73)
+                                else (
+                                    True
+                                    if al_num_eq(op, 74)
+                                    else (
+                                        True
+                                        if (not al_num_eq((xav_gpr_write_superset(ins) & 32), 0))
+                                        else (
+                                            lambda mk, b, d, w:
+                                                (
+                                                    al_bool(al_num_eq(mk, 7)) or
+                                                    (
+                                                        (al_bool(al_num_eq(mk, 3)) or (al_bool(al_num_eq(mk, 4)) or al_bool(al_num_eq(mk, 5)))) and
+                                                        (
+                                                            al_bool((not al_equal(b, 5))) or
+                                                            (
+                                                                al_bool((not al_truthy(fixnump(d)))) or
+                                                                (
+                                                                    al_bool((not al_truthy(fixnump(w)))) or
+                                                                    (al_bool((d < al_wrap((off + 8)))) and al_bool((off < al_wrap((d + w)))))
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                        )(*(xav_amir_mem_info(ins)))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Look backward for the arity guard of the closure held in frame slot `[rbp + off]`: a guard whose arity load
+# `(2 r y 12)` follows the reload `(2 y 5 off)` of the same slot proves `K` while nothing between it and the dispatch's
+# own reload may write the slot (xav-amir-may-write-slot-p); a call or label fails closed (966).
+# local
+def xav_amir_clo_slot_scan(imap: XaiInstVec, i: int, rem: int, off: int) -> int:
+    if ((i < 3) or (rem < 0)):
+        return 966
+    else:
+        ins = al_at(imap, i)
+        op = head(ins)
+        g = xav_amir_clo_guard_at(imap, i)
+        sl = al_at(imap, al_wrap((i - 3)))
+        if (al_num_eq(op, 0) or al_num_eq(op, 9) or al_num_eq(op, 59)):
+            return 966
+        elif (pairp(g) and
+            al_num_eq(head(sl), 2) and
+            al_equal(xav_i1(sl), head(g)) and
+            al_equal(xav_i2(sl), 5) and
+            al_equal(xav_i3(sl), off)):
+            return xav_amir_arity_mask(tail(g))
+        elif al_truthy(xav_amir_may_write_slot_p(ins, off)):
+            return 966
+        else:
+            return xav_amir_clo_slot_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), off)
 
 # True when block `[idx, end)` is a trap-only leaf: it touches no memory and no stack (no load, store, lea, push,
 # pop or string move) and ends in a non-returning trap transfer, so frame spills feeding only it are dead.
