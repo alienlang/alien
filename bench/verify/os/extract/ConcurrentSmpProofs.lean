@@ -23,6 +23,8 @@ Headline theorems (all interleavings, all stale-but-coherent reads, all store-bu
   `INVLPG`s, fences and acknowledges; the BSP waits for every ack) leaves no stale translation after the last ack.
 * `tlb_no_release_fence_unsafe`, `tlb_no_acquire_fence_unsafe`: concrete executions showing that dropping either
   fence lets an AP refill its TLB from the stale PTE after acknowledging.
+* `*_delivery_witness`, `*_done_witness` (section 5): concrete executions of the fenced protocols that deliver a
+  descriptor and finish a shootdown, so none of the safety theorems is vacuous.
 
 Trust boundary: page-table walks are modelled as coherent loads bounded by the walking core's view (ARMv8, after
 the invalidation sequence) or by coherent memory (x86-64); IPIs are abstracted as AP polling.
@@ -2274,5 +2276,75 @@ theorem tso_spsc_ring_linearizable (msg : Nat → Prod Nat Nat) (N : Nat) (s : S
   · rw [hi.out_ok]; simp
   · have := hi.flow_w (by rcases hw with hw | hw <;> rw [hw] <;> decide)
     have := hi.hp_le; have := hi.csb.1; omega
+
+
+/-! ## 5. Non-vacuity witnesses: the proved protocols really run -/
+
+/-- A concrete descriptor stream for the witnesses. -/
+def demoMsg (i : Nat) : Prod Nat Nat := (100 + i, 200 + i)
+
+/-- On ARMv8 the consumer receives the first descriptor through a 2-slot ring. -/
+theorem arm_spsc_delivery_witness : ∃ s, SpscReach demoMsg 2 s ∧ s.out = [demoMsg 0] := by
+  have r1 := SpscReach.step _ _ SpscReach.init (SpscStep.pcheck (msg := demoMsg) (N := 2) _ 0 rfl ⟨by decide, by decide⟩)
+  have r2 := SpscReach.step _ _ r1 (SpscStep.pwA _ (by decide))
+  have r3 := SpscReach.step _ _ r2 (SpscStep.pwB _ (by decide))
+  have r4 := SpscReach.step _ _ r3 (SpscStep.ppub _ (by decide))
+  have r5 := SpscReach.step _ _ r4 (SpscStep.cpoll _ 1 (by decide) ⟨by decide, by decide⟩)
+  have r6 := SpscReach.step _ _ r5 (SpscStep.crA _ 1 (by decide) ⟨by decide, by decide⟩)
+  have r7 := SpscReach.step _ _ r6 (SpscStep.crB _ 1 (by decide) ⟨by decide, by decide⟩)
+  exact ⟨_, r7, by decide⟩
+
+/-- On x86-64 TSO the same delivery happens once the producer's buffer drains. -/
+theorem tso_spsc_delivery_witness : ∃ s, SpscTReach demoMsg 2 s ∧ s.out = [demoMsg 0] := by
+  have r1 := SpscTReach.step _ _ SpscTReach.init (SpscTStep.pcheck (msg := demoMsg) (N := 2) _ rfl)
+  have r2 := SpscTReach.step _ _ r1 (SpscTStep.pwA _ (by decide))
+  have r3 := SpscTReach.step _ _ r2 (SpscTStep.pwB _ (by decide))
+  have r4 := SpscTReach.step _ _ r3 (SpscTStep.ppub _ (by decide))
+  have r5 := SpscTReach.step _ _ r4 (SpscTStep.drain _ 0)
+  have r6 := SpscTReach.step _ _ r5 (SpscTStep.drain _ 0)
+  have r7 := SpscTReach.step _ _ r6 (SpscTStep.drain _ 0)
+  have r8 := SpscTReach.step _ _ r7 (SpscTStep.cpoll _ (by decide))
+  have r9 := SpscTReach.step _ _ r8 (SpscTStep.crA _ (by decide))
+  have r10 := SpscTReach.step _ _ r9 (SpscTStep.crB _ (by decide))
+  exact ⟨_, r10, by decide⟩
+
+/-- The fenced ARMv8 shootdown completes (so `arm_tlb_shootdown_safe` is not vacuous). -/
+theorem arm_tlb_fenced_done_witness : ∃ s, TlbReach true true 1 s ∧ s.bpc = BPc.done ∧ s.tlb 0 = false := by
+  have r1 := TlbReach.step _ _ TlbReach.init (TlbStep.bpte (bspFence := true) (apFence := true) (n := 1) _ rfl)
+  have r2 := TlbReach.step _ _ r1 (TlbStep.bep _ rfl)
+  have r3 := TlbReach.step _ _ r2 (TlbStep.baddr _ rfl)
+  have r4 := TlbReach.step _ _ r3 (TlbStep.bfence _ rfl)
+  have r5 := TlbReach.step _ _ r4 (TlbStep.bseq _ rfl)
+  have r6 := TlbReach.step _ _ r5 (TlbStep.apoll _ 0 1 (by decide) rfl ⟨by decide, by decide⟩)
+  have r7 := TlbReach.step _ _ r6 (TlbStep.afence _ 0 (by decide) (by decide))
+  have r8 := TlbReach.step _ _ r7 (TlbStep.araddr _ 0 1 (by decide) (by decide) ⟨by decide, by decide⟩)
+  have r9 := TlbReach.step _ _ r8 (TlbStep.ainv _ 0 (by decide) (by decide))
+  have r10 := TlbReach.step _ _ r9 (TlbStep.afence2 _ 0 (by decide) (by decide))
+  have r11 := TlbReach.step _ _ r10 (TlbStep.asack _ 0 (by decide) (by decide))
+  have r12 := TlbReach.step _ _ r11 (TlbStep.bwait _ 0 1 (by decide) (by decide) ⟨by decide, by decide⟩)
+  have r13 := TlbReach.step _ _ r12 (TlbStep.bdone _ (by decide))
+  exact ⟨_, r13, rfl, by decide⟩
+
+/-- The TSO shootdown completes after the AP's acknowledgement drains. -/
+theorem tso_tlb_done_witness : ∃ s, TlbTReach 1 s ∧ s.bpc = BPc.done ∧ s.tlb 0 = false := by
+  have r1 := TlbTReach.step _ _ TlbTReach.init (TlbTStep.bpte (n := 1) _ rfl)
+  have r2 := TlbTReach.step _ _ r1 (TlbTStep.bep _ rfl)
+  have r3 := TlbTReach.step _ _ r2 (TlbTStep.baddr _ rfl)
+  have r4 := TlbTReach.step _ _ r3 (TlbTStep.bfence _ rfl)
+  have r5 := TlbTReach.step _ _ r4 (TlbTStep.bseq _ rfl)
+  have r6 := TlbTReach.step _ _ r5 (TlbTStep.drain _ 0)
+  have r7 := TlbTReach.step _ _ r6 (TlbTStep.drain _ 0)
+  have r8 := TlbTReach.step _ _ r7 (TlbTStep.drain _ 0)
+  have r9 := TlbTReach.step _ _ r8 (TlbTStep.drain _ 0)
+  have r10 := TlbTReach.step _ _ r9 (TlbTStep.apoll _ 0 (by decide) rfl)
+  have r11 := TlbTReach.step _ _ r10 (TlbTStep.afence _ 0 (by decide) (by decide))
+  have r12 := TlbTReach.step _ _ r11 (TlbTStep.araddr _ 0 (by decide) (by decide))
+  have r13 := TlbTReach.step _ _ r12 (TlbTStep.ainv _ 0 (by decide) (by decide))
+  have r14 := TlbTReach.step _ _ r13 (TlbTStep.afence2 _ 0 (by decide) (by decide) (by unfold Tso.Fenced; decide))
+  have r15 := TlbTReach.step _ _ r14 (TlbTStep.asack _ 0 (by decide) (by decide))
+  have r16 := TlbTReach.step _ _ r15 (TlbTStep.drain _ 1)
+  have r17 := TlbTReach.step _ _ r16 (TlbTStep.bwait _ 0 (by decide) (by decide))
+  have r18 := TlbTReach.step _ _ r17 (TlbTStep.bdone _ (by decide))
+  exact ⟨_, r18, rfl, by decide⟩
 
 end AlienOS.Smp
