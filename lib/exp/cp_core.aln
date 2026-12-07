@@ -66,8 +66,12 @@
       (make-cpmodel (cpmodel-limits m) (cpmodel-vars m) (cpmodel-cons m) (cpmodel-span m)
         (cpmodel-words m) (cpmodel-cells m) (cpmodel-work m) msg)))
 
-  ;; Number of 60-bit words for a positive validated span.
-  (def- words-for ((n i64)) -> i64 (fx/ (fx+ n 59) 60))
+  ;; Number of 60-bit words for a positive validated span, avoiding division for small spans.
+  (def- words-for ((n i64)) -> i64
+    (cond
+      ((fx<= n 60) 1)
+      ((fx<= n 120) 2)
+      (t (fx/ (fx+ n 59) 60))))
 
   ;; Coordinate headroom covers differences, strict bounds and cumulative end times.
   (def- coord? ((x int)) -> bool (and (<= -72057594037927935 x) (<= x 72057594037927935)))
@@ -94,9 +98,12 @@
   ;; Whole integers that cannot be IDs never enter packed vectors.
   (def- id? ((m CpModel) (v int)) -> bool (and (<= 0 v) (< v (cp-var-count m))))
 
+  ;; Narrows a validated fixnum integer to i64.
+  (def- ix ((x int)) -> i64 (if (fixnump x) x 0))
+
   ;; Recognizes valid scopes without materializing any new arrays.
   (def- ids? ((m CpModel) (vs i64-vec) (i i64)) -> bool
-    (or (fx= i (len vs)) (and (id? m (at vs i)) (ids? m vs (fx+ i 1)))))
+    (or (fx>= i (len vs)) (and (id? m (at vs i)) (ids? m vs (fx+ i 1)))))
 
   ;; Finds a duplicate before the rest of the scope is used by a global propagator.
   (def- prior? ((vs i64-vec) (v i64) (i i64)) -> bool
@@ -104,7 +111,7 @@
 
   ;; Linear and global scopes require distinct variables, with Element handled separately.
   (def- distinct? ((vs i64-vec) (i i64)) -> bool
-    (or (fx= i (len vs)) (and (not (prior? vs (at vs i) (fx- i 1))) (distinct? vs (fx+ i 1)))))
+    (or (fx>= i (len vs)) (and (not (prior? vs (at vs i) (fx- i 1))) (distinct? vs (fx+ i 1)))))
 
   ;; Caps accumulated model payload so many individually valid constraints cannot exhaust memory.
   (def- cells? ((m CpModel) (n i64)) -> bool (fx<= (fx+ n (cpmodel-cells m)) 1048576))
@@ -118,7 +125,7 @@
   ;; Installs a two-variable relation after checking both IDs and payload capacity.
   (def- binary ((m CpModel) (tag sym) (x int) (y int) (k i64)) -> CpModel
     (if (and (room? m) (id? m x) (id? m y) (cells? m 2))
-      (append-constraint m tag (i64-vec-from-list (list x y)) (i64-vec-make 0 0) (i64-vec-make 0 0) k 0)
+      (append-constraint m tag (put (put (i64-vec-make 2 0) 0 (ix x)) 1 (ix y)) (i64-vec-make 0 0) (i64-vec-make 0 0) k 0)
       (invalid m "invalid binary constraint or constraint limit")))
 
   ;; Enforces x != y, including the contradictory aliased case.
@@ -142,7 +149,7 @@
 
   ;; Uses exact integer arithmetic to prove every extreme sum fits the signed 58-bit envelope.
   (def- safe-linear? ((m CpModel) (vs i64-vec) (a i64-vec) (i i64) (left int)) -> bool
-    (if (fx= i (len vs)) t
+    (if (fx>= i (len vs)) t
       (let* ((d (cp-var m (at vs i))) (lo (abs-fx (cpvar-lo d))) (hi (abs-fx (cpvar-hi d)))
              (coef (at a i)))
         (and (<= -144115188075855871 coef) (<= coef 144115188075855871)
@@ -167,7 +174,7 @@
 
   ;; Sums original scope spans as an upper bound on the number of value-graph edges.
   (def- scope-span ((m CpModel) (vs i64-vec) (i i64) (acc i64)) -> i64
-    (if (fx= i (len vs)) acc
+    (if (fx>= i (len vs)) acc
       (let ((v (cp-var m (at vs i))))
         (scope-span m vs (fx+ i 1) (fx+ acc (fx+ (fx- (cpvar-hi v) (cpvar-lo v)) 1))))))
 
@@ -187,13 +194,14 @@
   ;; Adds zero-based constant Element. Index and value may be the same variable.
   (def cp-add-element ((m CpModel) (idx int) (value int) (items i64-vec)) -> CpModel
     (if (and (room? m) (id? m idx) (id? m value) (fx<= (len items) 65536) (cells? m (fx+ 2 (len items))))
-      (append-constraint m 'element (i64-vec-from-list (list idx value)) items (i64-vec-make 0 0) 0
-        (words-for (scope-span m (i64-vec-from-list (list value)) 0 0)))
+      (let* ((vs (put (put (i64-vec-make 2 0) 0 (ix idx)) 1 (ix value))) (v (cp-var m (ix value))))
+        (append-constraint m 'element vs items (i64-vec-make 0 0) 0
+          (words-for (fx+ (fx- (cpvar-hi v) (cpvar-lo v)) 1))))
       (invalid m "invalid Element or constraint limit")))
 
   ;; Writes cumulative original span offsets for table columns.
   (def- table-columns ((m CpModel) (vs i64-vec) (out !i64-vec) (i i64) (base i64)) -> !i64-vec
-    (if (fx= i (len vs)) out
+    (if (fx>= i (len vs)) out
       (let* ((v (cp-var m (at vs i))) (n (fx+ (fx- (cpvar-hi v) (cpvar-lo v)) 1)))
         (table-columns m vs (put out (fx+ i 1) base) (fx+ i 1) (fx+ base n)))))
 
@@ -207,7 +215,7 @@
 
   ;; Builds sparse support masks without retaining temporary tuple or hash objects.
   (def- table-index ((m CpModel) (vs i64-vec) (rows i64-vec) (out !i64-vec) (i i64)) -> i64-vec
-    (if (fx= i (len rows)) out
+    (if (fx>= i (len rows)) out
       (let* ((n (len vs)) (col (fxmod i n)) (row (fx/ i n)) (block (fx/ row 60)) (x (at rows i))
              (v (cp-var m (at vs col))))
         (if (and (fixnump x) (fx>= x (cpvar-lo v)) (fx<= x (cpvar-hi v)))
@@ -230,8 +238,8 @@
 
   ;; Checks nonnegative durations/demands before their fixnum sums and endpoint shifts.
   (def- task-data? ((d i64-vec) (r i64-vec) (i i64)) -> bool
-    (or (fx= i (len d)) (and (within? (at d i) 1099511627776) (within? (at r i) 1099511627776)
-                          (task-data? d r (fx+ i 1)))))
+    (or (fx>= i (len d)) (and (within? (at d i) 1099511627776) (within? (at r i) 1099511627776)
+                           (task-data? d r (fx+ i 1)))))
 
   ;; Adds a single renewable resource over half-open execution intervals.
   (def cp-add-cumulative ((m CpModel) (vs i64-vec) (d i64-vec) (r i64-vec) (cap int)) -> CpModel
@@ -278,8 +286,10 @@
   ;; The first absolute address of a variable's slice of packed domain words.
   (defmacro first-word (w v) `(at ,w (fx+ (var-slot ,v) 2)))
 
-  ;; The number of words never changes as a domain shrinks.
-  (defmacro word-count (w v) `(fx/ (fx+ (fx- (at ,w (fx+ (var-slot ,v) 1)) (at ,w (var-slot ,v))) 60) 60))
+  ;; The number of words never changes as a domain shrinks; avoids division for spans <= 120.
+  (defmacro word-count (w v)
+    `(let* ((r# (var-slot ,v)) (sp# (fx- (at ,w (fx+ r# 1)) (at ,w r#))))
+       (if (fx< sp# 60) 1 (if (fx< sp# 120) 2 (fx/ (fx+ sp# 60) 60)))))
 
   ;; Cached cardinality for MRV, singleton tests, and empty-domain detection.
   (defmacro size-of (w v) `(at ,w (fx+ (var-slot ,v) 3)))
@@ -290,131 +300,218 @@
   ;; Current maximum, only meaningful while the domain is nonempty.
   (defmacro max-of (w v) `(at ,w (fx+ (var-slot ,v) 5)))
 
+  ;; Inline SWAR popcount for nonnegative 60-bit masks.
+  (defmacro pop-bits-m (x)
+    `(let* ((x# ,x)
+            (a# (fx- x# (fxand (fxshr x# 1) 384307168202282325)))
+            (b# (fx+ (fxand a# 230584300921369395) (fxand (fxshr a# 2) 230584300921369395)))
+            (c# (fxand (fx+ b# (fxshr b# 4)) 1085102592571150095))
+            (d# (fx+ c# (fxshr c# 8))) (e# (fx+ d# (fxshr d# 16))))
+       (fxand (fx+ e# (fxshr e# 32)) 127)))
+
+  ;; Inline De Bruijn lowest set bit index of a nonzero 60-bit word (zero allocation, 5 ops for < 2^32).
+  (defmacro first-bit-m (x)
+    `(let* ((x# ,x) (b# (fxand x# (fx- 0 x#))))
+       (if (fx< b# 4294967296)
+         (fx- (byte "()D*E6@+F><7A9,0GC5?=;8/B4:.3-21" (fxshr (fxand (fx* b# 125613361) 4294967295) 27)) 40)
+         (fx+ 32 (fx- (byte "()D*E6@+F><7A9,0GC5?=;8/B4:.3-21" (fxshr (fxand (fx* (fxshr b# 32) 125613361) 4294967295) 27)) 40)))))
+
+  ;; Inline highest set bit index of a nonzero 60-bit word, skipping upper stages for small masks.
+  (defmacro last-bit-m (x)
+    `(let* ((x# ,x)
+            (r# (if (fx> x# 65535)
+                  (let* ((a# (if (fx> x# 4294967295) 32 0)) (y# (fxshr x# a#))
+                         (b# (if (fx> y# 65535) 16 0)))
+                    (fx+ a# b#)) 0))
+            (x# (fxshr x# r#))
+            (c# (if (fx> x# 255) 8 0)) (x# (fxshr x# c#))
+            (d# (if (fx> x# 15) 4 0)) (x# (fxshr x# d#))
+            (e# (if (fx> x# 3) 2 0)) (x# (fxshr x# e#)))
+       (fx+ (fx+ r# (fx+ c# d#)) (fx+ e# (if (fx> x# 1) 1 0)))))
+
   ;; Low n bits, for 0 <= n <= 60.
   (def low-mask ((n i64)) -> i64 (fx- (fxshl 1 n) 1))
 
   ;; Counts a nonnegative 60-bit mask with a fixed-depth SWAR reduction.
-  (def pop-bits ((x i64)) -> i64
-    (let* ((a (fx- x (fxand (fxshr x 1) 384307168202282325)))
-           (b (fx+ (fxand a 230584300921369395) (fxand (fxshr a 2) 230584300921369395)))
-           (c (fxand (fx+ b (fxshr b 4)) 1085102592571150095))
-           (d (fx+ c (fxshr c 8))) (e (fx+ d (fxshr d 16))))
-      (fxand (fx+ e (fxshr e 32)) 127)))
+  (def pop-bits ((x i64)) -> i64 (pop-bits-m x))
 
   ;; Binary partition for the lowest set bit of a nonzero word.
-  (def first-bit ((x i64)) -> i64
-    (let* ((a (if (fx= (fxand x 4294967295) 0) 32 0)) (x (fxshr x a))
-           (b (if (fx= (fxand x 65535) 0) 16 0)) (x (fxshr x b))
-           (c (if (fx= (fxand x 255) 0) 8 0)) (x (fxshr x c))
-           (d (if (fx= (fxand x 15) 0) 4 0)) (x (fxshr x d))
-           (e (if (fx= (fxand x 3) 0) 2 0)) (x (fxshr x e)))
-      (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ e (if (fx= (fxand x 1) 0) 1 0)))))
+  (def first-bit ((x i64)) -> i64 (first-bit-m x))
 
   ;; Binary partition for the highest set bit of a nonzero word.
-  (def last-bit ((x i64)) -> i64
-    (let* ((a (if (fx> x 4294967295) 32 0)) (x (fxshr x a))
-           (b (if (fx> x 65535) 16 0)) (x (fxshr x b))
-           (c (if (fx> x 255) 8 0)) (x (fxshr x c))
-           (d (if (fx> x 15) 4 0)) (x (fxshr x d))
-           (e (if (fx> x 3) 2 0)) (x (fxshr x e)))
-      (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ e (if (fx> x 1) 1 0)))))
+  (def last-bit ((x i64)) -> i64 (last-bit-m x))
 
-  ;; Inline read borrows the workspace rather than moving the affine handle.
+  ;; Inline read borrows the workspace rather than moving the affine handle; avoids division for off < 120.
   (defmacro member-of (w v x)
-    `(let ((val# ,x) (var# ,v))
-       (and (fx>= val# (min-of ,w var#)) (fx<= val# (max-of ,w var#))
-         (let* ((off# (fx- val# (word-origin ,w var#))) (idx# (fx/ off# 60)))
-           (not (fx= (fxand (at ,w (fx+ (first-word ,w var#) idx#)) (fxshl 1 (fx- off# (fx* idx# 60)))) 0))))))
+    `(let* ((val# ,x) (var# ,v) (r# (var-slot var#)))
+       (and (fx>= val# (at ,w (fx+ r# 4))) (fx<= val# (at ,w (fx+ r# 5)))
+         (let ((off# (fx- val# (at ,w r#))) (fw# (at ,w (fx+ r# 2))))
+           (cond
+             ((fx< off# 60) (not (fx= (fxand (at ,w fw#) (fxshl 1 off#)) 0)))
+             ((fx< off# 120) (not (fx= (fxand (at ,w (fx+ fw# 1)) (fxshl 1 (fx- off# 60))) 0)))
+             (t (let ((idx# (fx/ off# 60)))
+                  (not (fx= (fxand (at ,w (fx+ fw# idx#)) (fxshl 1 (fx- off# (fx* idx# 60)))) 0)))))))))
 
   ;; Lays out a variable's initial full-domain words before search.
   (def- init-words ((w !i64-vec) (base i64) (remaining i64)) -> !i64-vec
-    (if (fx<= remaining 60) (put w base (low-mask remaining))
+    (if (fx<= remaining 60) (put w base (fx- (fxshl 1 remaining) 1))
       (init-words (put w base 1152921504606846975) (fx+ base 1) (fx- remaining 60))))
 
   ;; Seeds the original bounds, counts, and bitsets in a single affine workspace.
-  (def- init-vars ((m CpModel) (w !i64-vec) (i i64) (base i64)) -> !i64-vec
-    (if (fx= i (cp-var-count m)) w
+  (def- init-vars ((m CpModel) (w !i64-vec) (i i64) (nvars i64) (base i64)) -> !i64-vec
+    (if (fx>= i nvars) w
       (let* ((d (cp-var m i)) (lo (cpvar-lo d)) (hi (cpvar-hi d)) (n (fx+ (fx- hi lo) 1)) (r (var-slot i))
              ((w !i64-vec) (put (put (put w r lo) (fx+ r 1) hi) (fx+ r 2) base))
              ((w !i64-vec) (put (put (put w (fx+ r 3) n) (fx+ r 4) lo) (fx+ r 5) hi)))
-        (init-vars m (init-words w base n) (fx+ i 1) (fx+ base (words-for n))))))
+        (init-vars m (init-words w base n) (fx+ i 1) nvars (fx+ base (words-for n))))))
 
   ;; Allocates one undo record per initially present value, an upper bound on writes along any path.
   (def cp-workspace ((m CpModel) (extra i64)) -> !i64-vec
-    (let* ((base (fx+ 32 (fx* 6 (cp-var-count m)))) (scratch (fx+ base (cpmodel-words m)))
+    (let* ((nvars (cp-var-count m)) (base (fx+ 32 (fx* 6 nvars))) (scratch (fx+ base (cpmodel-words m)))
            (ext (fx+ scratch (cpmodel-work m))) (trail (fx+ ext extra))
            ((w !i64-vec) (i64-vec-make (fx+ trail (fx* 3 (cpmodel-span m))) 0)))
-      (init-vars m (put (put (put w 0 trail) 2 scratch) 3 ext) 0 base)))
+      (init-vars m (put (put (put w 0 trail) 2 scratch) 3 ext) 0 nvars base)))
 
   ;; Advances the cached minimum after a word containing the old minimum changed.
   (def- repair-min ((w !i64-vec) (r i64) (p i64) (origin i64)) -> !i64-vec
     (let ((bits (at w p)))
       (if (fx= bits 0) (repair-min w r (fx+ p 1) (fx+ origin 60))
-        (put w (fx+ r 4) (fx+ origin (first-bit bits))))))
+        (put w (fx+ r 4) (fx+ origin (first-bit-m bits))))))
 
   ;; Retreats the cached maximum after a word containing the old maximum changed.
   (def- repair-max ((w !i64-vec) (r i64) (p i64) (origin i64)) -> !i64-vec
     (let ((bits (at w p)))
       (if (fx= bits 0) (repair-max w r (fx- p 1) (fx- origin 60))
-        (put w (fx+ r 5) (fx+ origin (last-bit bits))))))
+        (put w (fx+ r 5) (fx+ origin (last-bit-m bits))))))
 
-  ;; Intersects one word and trails only real deletions. An empty domain stops further pruning.
+  ;; Intersects one word and trails only real deletions; skips min/max repair when endpoints remain present.
   (def restrict-word ((w !i64-vec) (v i64) (p i64) (keep i64)) -> !i64-vec
     (let* ((old (at w p)) (bits (fxand old keep)))
       (if (or (fx= bits old) (failed w)) w
-        (let* ((r (var-slot v)) (sp (checkpoint w)) (n (fx- (size-of w v) (pop-bits (fxxor old bits))))
-               (orig (fx+ (word-origin w v) (fx* 60 (fx- p (first-word w v)))))
-               (lo (min-of w v)) (hi (max-of w v))
+        (let* ((r (var-slot v)) (sp (checkpoint w)) (diff (fxxor old bits))
+               (removed (if (fx= (fxand diff (fx- diff 1)) 0) 1 (pop-bits-m diff)))
+               (n (fx- (at w (fx+ r 3)) removed))
+               (widx (fx- p (at w (fx+ r 2))))
+               (orig (if (fx= widx 0) (at w r) (fx+ (at w r) (fx* 60 widx))))
+               (lo (at w (fx+ r 4))) (hi (at w (fx+ r 5)))
                ((w !i64-vec) (put (put (put w sp p) (fx+ sp 1) old) (fx+ sp 2) v))
                ((w !i64-vec) (put (put (put w 0 (fx+ sp 3)) p bits) (fx+ r 3) n)))
-          (if (fx= n 0) (fail w)
-            (let (((w !i64-vec) (if (and (fx<= orig lo) (fx< lo (fx+ orig 60))) (repair-min w r p orig) w)))
-              (if (and (fx<= orig hi) (fx< hi (fx+ orig 60))) (repair-max w r p orig) w)))))))
+          (if (fx= n 0) (put w 1 1)
+            (let (((w !i64-vec) (if (and (fx<= orig lo) (fx< lo (fx+ orig 60))
+                                      (fx= (fxand bits (fxshl 1 (fx- lo orig))) 0))
+                                  (if (not (fx= bits 0)) (put w (fx+ r 4) (fx+ orig (first-bit-m bits)))
+                                    (repair-min w r (fx+ p 1) (fx+ orig 60))) w)))
+              (if (and (fx<= orig hi) (fx< hi (fx+ orig 60))
+                    (fx= (fxand bits (fxshl 1 (fx- hi orig))) 0))
+                (if (not (fx= bits 0)) (put w (fx+ r 5) (fx+ orig (last-bit-m bits)))
+                  (repair-max w r (fx- p 1) (fx- orig 60))) w)))))))
 
   ;; Applies or subtracts a numeric interval by masking each overlapping word.
   (def- range-words ((w !i64-vec) (v i64) (p i64) (end i64) (origin i64) (lo i64) (hi i64) (ban bool)) -> !i64-vec
-    (if (or (fx= p end) (failed w)) w
+    (if (or (fx>= p end) (failed w)) w
       (let* ((a (fx- lo origin)) (b (fx+ (fx- hi origin) 1))
              (inside (cond ((or (fx>= a 60) (fx<= b 0)) 0)
-                      (t (fxand (if (fx>= b 60) 1152921504606846975 (low-mask b))
-                           (if (fx<= a 0) -1 (fxxor -1 (low-mask a)))))))
+                      (t (fxand (if (fx>= b 60) 1152921504606846975 (fx- (fxshl 1 b) 1))
+                           (if (fx<= a 0) -1 (fxxor -1 (fx- (fxshl 1 a) 1)))))))
              (keep (if ban (fxxor -1 inside) inside)))
         (range-words (restrict-word w v p keep) v (fx+ p 1) end (fx+ origin 60) lo hi ban))))
 
-  ;; Intersects an interval without visiting individual values.
+  ;; Intersects an interval without visiting individual values, with a single-word fast path.
   (def restrict-range ((w !i64-vec) (v i64) (lo i64) (hi i64)) -> !i64-vec
-    (cond
-      ((or (failed w) (and (fx<= lo (min-of w v)) (fx>= hi (max-of w v)))) w)
-      ((or (fx> lo hi) (fx> lo (max-of w v)) (fx< hi (min-of w v))) (fail w))
-      (t (let ((p (first-word w v)) (n (word-count w v)) (origin (word-origin w v)))
-           (range-words w v p (fx+ p n) origin lo hi nil)))))
+    (let* ((r (var-slot v)) (cur-lo (at w (fx+ r 4))) (cur-hi (at w (fx+ r 5))))
+      (cond
+        ((or (failed w) (and (fx<= lo cur-lo) (fx>= hi cur-hi))) w)
+        ((or (fx> lo hi) (fx> lo cur-hi) (fx< hi cur-lo)) (put w 1 1))
+        (t (let* ((origin (at w r)) (hi0 (at w (fx+ r 1))) (p (at w (fx+ r 2))))
+             (if (fx< (fx- hi0 origin) 60)
+               (let* ((a (fx- lo origin)) (b (fx+ (fx- hi origin) 1))
+                      (keep (if (or (fx>= a 60) (fx<= b 0)) 0
+                              (fxand (if (fx>= b 60) 1152921504606846975 (fx- (fxshl 1 b) 1))
+                                (if (fx<= a 0) -1 (fxxor -1 (fx- (fxshl 1 a) 1)))))))
+                 (restrict-word w v p keep))
+               (let ((n (if (fx< (fx- hi0 origin) 120) 2 (fx/ (fx+ (fx- hi0 origin) 60) 60))))
+                 (range-words w v p (fx+ p n) origin lo hi nil))))))))
 
   ;; Removes an interval in word time, used by resource time-tabling.
   (def remove-range ((w !i64-vec) (v i64) (lo i64) (hi i64)) -> !i64-vec
-    (if (or (failed w) (fx> lo hi) (fx> lo (max-of w v)) (fx< hi (min-of w v))) w
-      (let* ((base (first-word w v)) (orig (word-origin w v))
-             (a (if (fx< lo (min-of w v)) (min-of w v) lo))
-             (b (if (fx> hi (max-of w v)) (max-of w v) hi))
-             (p (fx/ (fx- a orig) 60)) (q (fx/ (fx- b orig) 60)))
-        (range-words w v (fx+ base p) (fx+ (fx+ base q) 1) (fx+ orig (fx* p 60)) lo hi t))))
+    (let* ((r (var-slot v))
+           (cur-lo (at w (fx+ r 4)))
+           (cur-hi (at w (fx+ r 5))))
+      (if (or (failed w) (fx> lo hi) (fx> lo cur-hi) (fx< hi cur-lo))
+        w
+        (let* ((base (at w (fx+ r 2)))
+               (orig (at w r))
+               (a (if (fx< lo cur-lo) cur-lo lo))
+               (b (if (fx> hi cur-hi) cur-hi hi))
+               (da (fx- a orig))
+               (db (fx- b orig))
+               (p
+                 (cond
+                   ((fx< da 60) 0)
+                   ((fx< da 120) 1)
+                   (t (fx/ da 60))))
+               (q
+                 (cond
+                   ((fx< db 60) 0)
+                   ((fx< db 120) 1)
+                   (t (fx/ db 60)))))
+          (range-words w v (fx+ base p) (fx+ (fx+ base q) 1) (fx+ orig (fx* p 60)) lo hi t)))))
 
-  ;; Removes exactly one present value, or leaves the trail untouched.
+  ;; Removes exactly one present value with zero division for off < 120 and zero popcount.
   (def remove-value ((w !i64-vec) (v i64) (x i64)) -> !i64-vec
-    (if (or (failed w) (fx< x (min-of w v)) (fx> x (max-of w v))) w
-      (let* ((off (fx- x (word-origin w v))) (d (fx/ off 60)) (p (fx+ (first-word w v) d)))
-        (restrict-word w v p (fxxor -1 (fxshl 1 (fx- off (fx* d 60))))))))
+    (let* ((r (var-slot v))
+           (lo (at w (fx+ r 4)))
+           (hi (at w (fx+ r 5))))
+      (if (or (failed w) (fx< x lo) (fx> x hi))
+        w
+        (let* ((orig0 (at w r))
+               (off (fx- x orig0))
+               (fw (at w (fx+ r 2)))
+               (d
+                 (cond
+                   ((fx< off 60) 0)
+                   ((fx< off 120) 1)
+                   (t (fx/ off 60))))
+               (bit-i
+                 (cond
+                   ((fx= d 0) off)
+                   ((fx= d 1) (fx- off 60))
+                   (t (fx- off (fx* d 60)))))
+               (p (fx+ fw d))
+               (old (at w p))
+               (bit (fxshl 1 bit-i)))
+          (if (fx= (fxand old bit) 0) w
+            (let* ((bits (fxxor old bit)) (n (fx- (at w (fx+ r 3)) 1)) (sp (checkpoint w))
+                   ((w !i64-vec) (put (put (put w sp p) (fx+ sp 1) old) (fx+ sp 2) v))
+                   ((w !i64-vec) (put (put (put w 0 (fx+ sp 3)) p bits) (fx+ r 3) n)))
+              (if (fx= n 0) (put w 1 1)
+                (let* ((orig (if (fx= d 0) orig0 (fx+ orig0 (fx* 60 d))))
+                       ((w !i64-vec) (if (fx= x lo)
+                                       (if (not (fx= bits 0)) (put w (fx+ r 4) (fx+ orig (first-bit-m bits)))
+                                         (repair-min w r (fx+ p 1) (fx+ orig 60))) w)))
+                  (if (fx= x hi)
+                    (if (not (fx= bits 0)) (put w (fx+ r 5) (fx+ orig (last-bit-m bits)))
+                      (repair-max w r (fx- p 1) (fx- orig 60))) w)))))))))
 
-  ;; Undo expands bounds using the restored word and reinstates the original cardinality.
+  ;; Undo expands bounds using the restored word; fast-paths single-bit restores without SWAR popcount.
   (def- undo-loop ((w !i64-vec) (mark i64) (sp i64)) -> !i64-vec
-    (if (fx= mark sp) (put (put w 0 mark) 1 0)
-      (let* ((at0 (fx- sp 3)) (p (at w at0)) (bits (at w (fx+ at0 1))) (v (trail-var w at0))
-             (r (var-slot v)) (n (size-of w v)) (count (fx+ n (pop-bits (fxxor bits (at w p)))))
-             (orig (fx+ (word-origin w v) (fx* 60 (fx- p (first-word w v)))))
-             (min0 (fx+ orig (first-bit bits))) (max0 (fx+ orig (last-bit bits)))
-             (lo (if (or (fx= n 0) (fx< min0 (min-of w v))) min0 (min-of w v)))
-             (hi (if (or (fx= n 0) (fx> max0 (max-of w v))) max0 (max-of w v)))
-             ((w !i64-vec) (put (put (put (put w p bits) (fx+ r 3) count) (fx+ r 4) lo) (fx+ r 5) hi)))
-        (undo-loop w mark at0))))
+    (if (fx<= sp mark) (put (put w 0 mark) 1 0)
+      (let* ((at0 (fx- sp 3)) (p (at w at0)) (bits (at w (fx+ at0 1))) (v (at w (fx+ at0 2)))
+             (r (var-slot v)) (n (at w (fx+ r 3))) (cur (at w p)) (diff (fxxor bits cur))
+             (widx (fx- p (at w (fx+ r 2))))
+             (orig (if (fx= widx 0) (at w r) (fx+ (at w r) (fx* 60 widx)))))
+        (if (and (fx> n 0) (fx= (fxand diff (fx- diff 1)) 0))
+          (let* ((pos (fx+ orig (first-bit-m diff)))
+                 (cur-lo (at w (fx+ r 4))) (cur-hi (at w (fx+ r 5)))
+                 (lo (if (fx< pos cur-lo) pos cur-lo))
+                 (hi (if (fx> pos cur-hi) pos cur-hi)))
+            (undo-loop (put (put (put (put w p bits) (fx+ r 3) (fx+ n 1)) (fx+ r 4) lo) (fx+ r 5) hi) mark at0))
+          (let* ((count (fx+ n (pop-bits-m diff)))
+                 (min0 (fx+ orig (first-bit-m bits))) (max0 (fx+ orig (last-bit-m bits)))
+                 (cur-lo (at w (fx+ r 4))) (cur-hi (at w (fx+ r 5)))
+                 (lo (if (or (fx= n 0) (fx< min0 cur-lo)) min0 cur-lo))
+                 (hi (if (or (fx= n 0) (fx> max0 cur-hi)) max0 cur-hi)))
+            (undo-loop (put (put (put (put w p bits) (fx+ r 3) count) (fx+ r 4) lo) (fx+ r 5) hi) mark at0))))))
 
   ;; Restores all domain changes since a checkpoint and clears the failure flag.
   (def restore ((w !i64-vec) (mark i64)) -> !i64-vec

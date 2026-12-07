@@ -9,7 +9,7 @@
 
   ;; Projects two adjacent source words into each destination word, including shifted origins.
   (def- intersect ((w !i64-vec) (x i64) (xp i64) (end i64) (yp i64) (yn i64) (yi i64) (shift i64)) -> !i64-vec
-    (if (or (fx= xp end) (c/failed w)) w
+    (if (or (fx>= xp end) (c/failed w)) w
       (let* ((a (word-or-zero w yp yn yi)) (j (fx+ yi 1))
              (b (if (fx= shift 0) 0 (fxand (word-or-zero w yp yn j) (c/low-mask shift))))
              (mask (fxxor (fxshr a shift) (fxshl b (fx- 60 shift)))))
@@ -24,12 +24,17 @@
 
   ;; One forbidden distance rules out at most two supports for any candidate value.
   (def- gap-one ((w !i64-vec) (x i64) (y i64) (k i64)) -> !i64-vec
-    (let ((size (c/size-of w y)) (lo (c/min-of w y)) (hi (c/max-of w y)))
+    (let ((size (c/size-of w y)))
       (cond
         ((fx= size 1)
-          (let (((w !i64-vec) (c/remove-value w x (fx- lo k))))
-            (if (fx= k 0) w (c/remove-value w x (fx+ lo k)))))
-        ((and (fx= size 2) (fx= (fx- hi lo) (fx* 2 k))) (c/remove-value w x (fx+ lo k)))
+         (let* ((lo (c/min-of w y)) (v1 (fx- lo k))
+                ((w !i64-vec) (if (c/member-of w x v1) (c/remove-value w x v1) w)))
+           (if (fx= k 0) w
+             (let ((v2 (fx+ lo k))) (if (c/member-of w x v2) (c/remove-value w x v2) w)))))
+        ((fx= size 2)
+         (let ((lo (c/min-of w y)) (hi (c/max-of w y)))
+           (if (fx= (fx- hi lo) (fx* 2 k))
+             (let ((mid (fx+ lo k))) (if (c/member-of w x mid) (c/remove-value w x mid) w)) w)))
         (t w))))
 
   ;; Bounds consistency is domain consistency for the two order relations.
@@ -53,33 +58,52 @@
       (if (fx< x (fx* q y)) (fx- q 1) q)))
 
   ;; Each variable occurs only once, so old minima remain available until that variable is visited.
-  (def- narrow-linear ((w !i64-vec) (vs i64-vec) (as i64-vec) (sign i64) (slack i64) (i i64)) -> !i64-vec
-    (if (or (fx= i (len vs)) (c/failed w)) w
+  (def- narrow-linear ((w !i64-vec) (vs i64-vec) (as i64-vec) (sign i64) (slack i64) (i i64) (n i64)) -> !i64-vec
+    (if (or (fx>= i n) (c/failed w)) w
       (let* ((v (at vs i)) (a (fx* sign (at as i))) (lo (c/min-of w v)) (hi (c/max-of w v)))
         (cond
           ((fx> a 0)
-            (let ((cut (div-floor (fx+ slack (fx* a lo)) a)))
-              (narrow-linear (c/restrict-range w v lo cut) vs as sign slack (fx+ i 1))))
+            (let ((cut (if (fx= a 1) (fx+ slack lo) (div-floor (fx+ slack (fx* a lo)) a))))
+              (narrow-linear (c/restrict-range w v lo cut) vs as sign slack (fx+ i 1) n)))
           ((fx< a 0)
-            (let ((cut (fx- 0 (div-floor (fx+ slack (fx* a hi)) (fx- 0 a)))))
-              (narrow-linear (c/restrict-range w v cut hi) vs as sign slack (fx+ i 1))))
-          (t (narrow-linear w vs as sign slack (fx+ i 1)))))))
+            (let ((cut (if (fx= a -1) (fx- hi slack) (fx- 0 (div-floor (fx+ slack (fx* a hi)) (fx- 0 a))))))
+              (narrow-linear (c/restrict-range w v cut hi) vs as sign slack (fx+ i 1) n)))
+          (t (narrow-linear w vs as sign slack (fx+ i 1) n))))))
 
   ;; Accumulates the lowest possible sum, then spends only positive slack on individual variables.
-  (def- sum-min ((w !i64-vec) (vs i64-vec) (as i64-vec) (sign i64) (slack i64) (i i64)) -> !i64-vec
+  (def- sum-min ((w !i64-vec) (vs i64-vec) (as i64-vec) (sign i64) (slack i64) (i i64) (n i64)) -> !i64-vec
     (cond
       ((c/failed w) w)
-      ((fx= i (len vs)) (if (fx< slack 0) (c/fail w) (narrow-linear w vs as sign slack 0)))
+      ((fx>= i n) (if (fx< slack 0) (c/fail w) (narrow-linear w vs as sign slack 0 n)))
       (t (let* ((v (at vs i)) (a (fx* sign (at as i)))
                 (extreme (if (fx< a 0) (c/max-of w v) (c/min-of w v))))
-           (sum-min w vs as sign (fx- slack (fx* a extreme)) (fx+ i 1))))))
+           (sum-min w vs as sign (fx- slack (fx* a extreme)) (fx+ i 1) n)))))
+
+  ;; Fast path for two-variable unit-difference bounds x - y <= k (common in scheduling precedence).
+  (def- linear-le ((w !i64-vec) (vs i64-vec) (as i64-vec) (sign i64) (k i64)) -> !i64-vec
+    (let ((n (len vs)))
+      (if (and (fx= n 2) (not (c/failed w)))
+        (let ((a0 (fx* sign (at as 0))) (a1 (fx* sign (at as 1))))
+          (cond
+            ((and (fx= a0 1) (fx= a1 -1))
+             (let* ((x (at vs 0)) (y (at vs 1)) (hi (fx+ (c/max-of w y) k))
+                    ((w !i64-vec) (c/restrict-range w x -72057594037927935 hi)))
+               (if (c/failed w) w
+                 (let ((lo (fx- (c/min-of w x) k))) (c/restrict-range w y lo 72057594037927935)))))
+            ((and (fx= a0 -1) (fx= a1 1))
+             (let* ((x (at vs 0)) (y (at vs 1)) (lo (fx- (c/min-of w y) k))
+                    ((w !i64-vec) (c/restrict-range w x lo 72057594037927935)))
+               (if (c/failed w) w
+                 (let ((hi (fx+ (c/max-of w x) k))) (c/restrict-range w y -72057594037927935 hi)))))
+            (t (sum-min w vs as sign k 0 n))))
+        (sum-min w vs as sign k 0 n))))
 
   ;; Applies the primitive relation. Equality is the intersection of two linear inequalities.
   (def propagate ((w !i64-vec) (cst c/CpConstraint)) -> !i64-vec
     (let ((vs (c/cpconstraint-vars cst)) (tag (c/cpconstraint-tag cst)) (k (c/cpconstraint-k cst)))
       (cond
-        ((eq tag 'lin-le) (sum-min w vs (c/cpconstraint-a cst) 1 k 0))
+        ((eq tag 'lin-le) (linear-le w vs (c/cpconstraint-a cst) 1 k))
         ((eq tag 'lin-eq)
           (let ((as (c/cpconstraint-a cst)))
-            (sum-min (sum-min w vs as 1 k 0) vs as -1 (fx- 0 k) 0)))
+            (linear-le (linear-le w vs as 1 k) vs as -1 (fx- 0 k))))
         (t (binary w tag (at vs 0) (at vs 1) k))))))

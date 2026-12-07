@@ -87,47 +87,122 @@
   ;; Independently checks the complete witness against the original model.
   (def cp-verify-solution ((m CpModel) (xs i64-vec)) -> bool (verify/cp-verify-solution m xs))
 
-  ;; Search metadata and constraints are immutable. Domains, queue and frames share the affine arena.
-  (struct Search (model CpModel) (adj i64-vec) (binary i64-vec) (n i64) (k i64) (mode sym) (obj i64)
+  ;; Search metadata, frozen constraints, compact i32-vec adjacency and packed binary tables.
+  (struct Search (model CpModel) (cons (vec c/CpConstraint)) (adj i32-vec) (bin-deg i32-vec) (nonbin i32-vec)
+    (bin-code i32-vec) (bin-k i64-vec) (n i64) (k i64) (mode sym) (obj i64)
     (nodes i64) (props i64) (solutions i64))
+
+  ;; Freezes model constraints into a flat vector so propagation and degree scoring bypass pvec lookups.
+  (def- freeze-cons ((m CpModel) (i i64) (k i64) (out (!vec c/CpConstraint))) -> (vec c/CpConstraint)
+    (if (fx>= i k) out (freeze-cons m (fx+ i 1) k (put out i (c/cp-constraint m i)))))
 
   ;; A fast dispatch code for small primitive arcs; -1 preserves the general descriptor path.
   (def- binary-kind ((tag sym)) -> i64
     (cond ((eq tag 'neq) 0) ((eq tag 'eq) 1) ((eq tag 'le) 2) ((eq tag 'lt) 3) (t -1)))
 
-  ;; Caches binary scopes and parameters in two words, without changing queue or choice order.
-  (def- binary-arcs ((m CpModel) (out !i64-vec) (i i64) (k i64)) -> i64-vec
-    (if (fx= i k) out
-      (let* ((ct (c/cp-constraint m i)) (tag (binary-kind (c/cpconstraint-tag ct))))
-        (if (fx< tag 0) (binary-arcs m out (fx+ i 1) k)
-          (let* ((vs (c/cpconstraint-vars ct)) (p (fx* i 2))
-                 (code (fxor (fxshl tag 24) (fxor (fxshl (at vs 1) 12) (at vs 0)))))
-            (binary-arcs m (put (put out p code) (fx+ p 1) (c/cpconstraint-k ct)) (fx+ i 1) k))))))
+  ;; Packs binary (id, x, y) into one i32: 0=neq0 (fires at size<=1), 1=neqk (fires at size<=2), 2=eq, 3=le, 4=lt.
+  (def- build-bin-code ((cs (vec c/CpConstraint)) (out !i32-vec) (i i64) (k i64)) -> i32-vec
+    (if (fx>= i k) out
+      (let* ((ct (at cs i)) (tag (binary-kind (c/cpconstraint-tag ct))))
+        (if (fx< tag 0) (build-bin-code cs out (fx+ i 1) k)
+          (let* ((vs (c/cpconstraint-vars ct))
+                 (id (if (fx= tag 0) (if (fx= (c/cpconstraint-k ct) 0) 0 1) (fx+ tag 1)))
+                 (code (fxor (fxshl id 24) (fxor (fxshl (at vs 1) 12) (at vs 0)))))
+            (build-bin-code cs (put out i code) (fx+ i 1) k))))))
 
-  ;; Packed binary arcs bypass persistent-vector lookup and global-constraint dispatch.
-  (def- apply-arc ((s Search) (w !i64-vec) (i i64)) -> !i64-vec
-    (let* ((arcs (search-binary s)) (at0 (fx* i 2)) (code (at arcs at0)))
-      (if (fx< code 0) (g/propagate w (c/cp-constraint (search-model s) i))
-        (let* ((id (fxshr code 24)) (x (fxand code 4095)) (y (fxand (fxshr code 12) 4095))
-               (tag (cond ((fx= id 0) 'neq) ((fx= id 1) 'eq) ((fx= id 2) 'le) (t 'lt))))
-          (p/binary w tag x y (at arcs (fx+ at0 1)))))))
+  ;; Stores each constraint's scalar parameter k in a flat i64-vec indexed by constraint ID.
+  (def- build-bin-k ((cs (vec c/CpConstraint)) (out !i64-vec) (i i64) (k i64)) -> i64-vec
+    (if (fx>= i k) out (build-bin-k cs (put out i (c/cpconstraint-k (at cs i))) (fx+ i 1) k)))
 
-  ;; Counts incidence edges without overallocating for table or scheduling payloads.
-  (def- arc-count ((m CpModel) (k i64) (i i64) (sum i64)) -> i64
-    (if (fx= i k) sum
-      (arc-count m k (fx+ i 1) (fx+ sum (len (c/cpconstraint-vars (c/cp-constraint m i)))))))
+  ;; Counts total incidence edges, non-self binary arcs, and non-binary/self constraints in one pass.
+  (def- count-arcs ((cs (vec c/CpConstraint)) (i i64) (k i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i k) out
+      (let* ((ct (at cs i)) (vs (c/cpconstraint-vars ct)) (sz (len vs))
+             (bk (binary-kind (c/cpconstraint-tag ct)))
+             (is-bin (and (fx>= bk 0) (not (fx= (at vs 0) (at vs 1)))))
+             (c0 (fx+ (at out 0) sz))
+             (c1 (fx+ (at out 1) (if is-bin 1 0)))
+             (c2 (fx+ (at out 2) (if is-bin 0 1))))
+        (count-arcs cs (fx+ i 1) k (put (put (put out 0 c0) 1 c1) 2 c2)))))
 
-  ;; An adjacency record has a target constraint and the next record of that variable.
-  (def- link-scope ((a !i64-vec) (vs i64-vec) (j i64) (i i64) (p i64)) -> !i64-vec
+  ;; Counts incident constraint occurrences per variable into a[0..n-1] for CSR offset construction.
+  (def- csr-count-scope ((a !i32-vec) (vs i64-vec) (j i64) (nv i64)) -> !i32-vec
+    (if (fx>= j nv) a
+      (let* ((v (at vs j)) (c (fx+ (at a v) 1))) (csr-count-scope (put a v c) vs (fx+ j 1) nv))))
+
+  ;; Counts incident occurrences across all constraints i..k-1.
+  (def- csr-count ((cs (vec c/CpConstraint)) (a !i32-vec) (i i64) (k i64)) -> !i32-vec
+    (if (fx>= i k) a
+      (let ((vs (c/cpconstraint-vars (at cs i))))
+        (csr-count cs (csr-count-scope a vs 0 (len vs)) (fx+ i 1) k))))
+
+  ;; Converts per-variable counts into inclusive-end CSR offsets starting at n + 1 (a[n] = total end).
+  (def- csr-prefix ((a !i32-vec) (i i64) (n i64) (acc i64)) -> !i32-vec
+    (if (fx>= i n) (put a n acc)
+      (let ((nxt (fx+ acc (at a i)))) (csr-prefix (put a i nxt) (fx+ i 1) n nxt))))
+
+  ;; Decrements each variable's cursor in reverse constraint order so a[v] lands back on its exact CSR start.
+  (def- csr-fill-scope ((a !i32-vec) (vs i64-vec) (j i64) (cid i64)) -> !i32-vec
     (if (fx< j 0) a
-      (let* ((v (at vs j)) (old (at a v)) (p (fx- p 2)))
-        (link-scope (put (put (put a v p) p i) (fx+ p 1) old) vs (fx- j 1) i p))))
+      (let* ((v (at vs j)) (p (fx- (at a v) 1)))
+        (csr-fill-scope (put (put a v p) p cid) vs (fx- j 1) cid))))
 
-  ;; Inserts adjacency in reverse to visit constraints in increasing model order.
-  (def- adjacency ((m CpModel) (a !i64-vec) (i i64) (p i64)) -> i64-vec
+  ;; Fills contiguous CSR adjacency in exact ascending constraint order per variable with zero extra buffer.
+  (def- csr-fill ((cs (vec c/CpConstraint)) (a !i32-vec) (i i64)) -> i32-vec
     (if (fx< i 0) a
-      (let* ((vs (c/cpconstraint-vars (c/cp-constraint m i))) (n (len vs)))
-        (adjacency m (link-scope a vs (fx- n 1) i p) (fx- i 1) (fx- p (fx* n 2))))))
+      (let ((vs (c/cpconstraint-vars (at cs i))))
+        (csr-fill cs (csr-fill-scope a vs (fx- (len vs) 1) i) (fx- i 1)))))
+
+  ;; Builds flat CSR adjacency [off_0..off_n, cid_0..cid_{E-1}] in exact ascending constraint order.
+  (def- adjacency ((cs (vec c/CpConstraint)) (n i64) (k i64) (edges i64)) -> i32-vec
+    (let* (((a !i32-vec) (csr-count cs (i32-vec-make (fx+ (fx+ n 1) edges) 0) 0 k))
+           ((a !i32-vec) (csr-prefix a 0 n (fx+ n 1))))
+      (csr-fill cs a (fx- k 1))))
+
+  ;; Builds undirected binary-degree adjacency keyed by min(x, y): (max(x, y), cid, next).
+  (def- build-bin-deg ((cs (vec c/CpConstraint)) (a !i32-vec) (i i64) (p i64)) -> i32-vec
+    (if (fx< i 0) a
+      (let* ((ct (at cs i)) (bk (binary-kind (c/cpconstraint-tag ct))))
+        (if (fx< bk 0) (build-bin-deg cs a (fx- i 1) p)
+          (let* ((vs (c/cpconstraint-vars ct)) (x (at vs 0)) (y (at vs 1)))
+            (if (fx= x y) (build-bin-deg cs a (fx- i 1) p)
+              (let* ((u (if (fx< x y) x y)) (v (if (fx< x y) y x))
+                     (p1 (fx- p 3)) (ou (at a u)))
+                (build-bin-deg cs (put (put (put (put a u p1) p1 v) (fx+ p1 1) i) (fx+ p1 2) ou) (fx- i 1) p1))))))))
+
+  ;; Collects constraint IDs of non-binary and self-binary constraints for degree scoring.
+  (def- build-nonbin ((cs (vec c/CpConstraint)) (out !i32-vec) (i i64) (k i64) (pos i64)) -> i32-vec
+    (if (fx>= i k) out
+      (let* ((ct (at cs i)) (bk (binary-kind (c/cpconstraint-tag ct))) (vs (c/cpconstraint-vars ct))
+             (is-bin (and (fx>= bk 0) (not (fx= (at vs 0) (at vs 1))))))
+        (if is-bin (build-nonbin cs out (fx+ i 1) k pos)
+          (build-nonbin cs (put out pos i) (fx+ i 1) k (fx+ pos 1))))))
+
+  ;; Inline domain membership test via cp_core's exported slot macros, avoiding cross-module calls on binary neq checks.
+  (defmacro mem-of (w v val)
+    `(let ((val# ,val) (lo# (c/min-of ,w ,v)) (hi# (c/max-of ,w ,v)))
+       (and (fx>= val# lo#) (fx<= val# hi#)
+            (let ((off# (fx- val# (c/word-origin ,w ,v))) (wb# (c/first-word ,w ,v)))
+              (if (fx< off# 60)
+                (fx= (fxand (fxshr (at ,w wb#) off#) 1) 1)
+                (if (fx< off# 120)
+                  (fx= (fxand (fxshr (at ,w (fx+ wb# 1)) (fx- off# 60)) 1) 1)
+                  (fx= (fxand (fxshr (at ,w (fx+ wb# (fx/ off# 60))) (fxmod off# 60)) 1) 1)))))))
+
+  ;; Inline binary neq one-direction pruning avoiding cross-module calls when no value is removed.
+  (def- fast-gap-one ((w !i64-vec) (x i64) (y i64) (dist i64)) -> !i64-vec
+    (let ((sz (c/size-of w y)))
+      (cond
+        ((fx= sz 1)
+         (let* ((lo (c/min-of w y)) (v1 (fx- lo dist))
+                ((w !i64-vec) (if (mem-of w x v1) (c/remove-value w x v1) w)))
+           (if (or (fx= dist 0) (c/failed w)) w
+             (let ((v2 (fx+ lo dist))) (if (mem-of w x v2) (c/remove-value w x v2) w)))))
+        ((fx= sz 2)
+         (let ((lo (c/min-of w y)) (hi (c/max-of w y)))
+           (if (fx= (fx- hi lo) (fx* 2 dist))
+             (let ((mid (fx+ lo dist))) (if (mem-of w x mid) (c/remove-value w x mid) w)) w)))
+        (t w))))
 
   ;; Queue: [ids, pending flags, weights], then [weighted degrees, DFS frames].
   (defmacro pending-slot (w k i) `(fx+ (c/cp-extra ,w) (fx+ ,k ,i)))
@@ -159,89 +234,192 @@
 
   ;; Schedules a full root propagation in declaration order.
   (def- seed-queue ((w !i64-vec) (k i64) (i i64)) -> !i64-vec
-    (if (fx= i k) w (seed-queue (enqueue w k i) k (fx+ i 1))))
+    (if (fx>= i k) w (seed-queue (enqueue w k i) k (fx+ i 1))))
 
-  ;; Re-enqueues exactly those constraints that watch a changed variable.
-  (def- wake-var ((w !i64-vec) (a i64-vec) (k i64) (p i64)) -> !i64-vec
-    (if (fx< p 0) w (wake-var (enqueue w k (at a p)) a k (at a (fx+ p 1)))))
+  ;; Re-enqueues constraints watching a variable via contiguous CSR slice a[p..end) with #505 loop-BCE.
+  (def- wake-var-loop ((w !i64-vec) (a i32-vec) (k i64) (ex i64) (pbase i64)
+                       (tail i64) (cnt i64) (p i64) (end i64)) -> !i64-vec
+    (if (fx>= p end) (put (put w 5 tail) 6 cnt)
+      (let* ((cid (at a p)) (pslot (fx+ pbase cid)))
+        (if (fx= (at w pslot) 1) (wake-var-loop w a k ex pbase tail cnt (fx+ p 1) end)
+          (let ((ntail (fx+ tail 1)))
+            (wake-var-loop (put (put w (fx+ ex tail) cid) pslot 1) a k ex pbase
+              (if (fx= ntail k) 0 ntail) (fx+ cnt 1) (fx+ p 1) end))))))
 
-  ;; Uses fresh undo entries as the change log, so propagators do not need separate event APIs.
-  (def- wake-trail ((w !i64-vec) (a i64-vec) (k i64) (p i64) (end i64)) -> !i64-vec
-    (if (fx= p end) w
-      (let ((h (at a (c/trail-var w p))))
-        (wake-trail (wake-var w a k h) a k (fx+ p 3) end))))
+  ;; Entry wrapper hoisting queue metadata and CSR bounds once per changed variable.
+  (def- wake-var ((w !i64-vec) (a i32-vec) (k i64) (v i64)) -> !i64-vec
+    (let ((p (at a v)) (end (at a (fx+ v 1))))
+      (if (fx>= p end) w
+        (let ((ex (c/cp-extra w)) (tail (at w 5)) (cnt (at w 6)))
+          (wake-var-loop w a k ex (fx+ ex k) tail cnt p end)))))
+
+  ;; Uses fresh undo entries as the change log, skipping duplicate consecutive records of the same variable.
+  (def- wake-trail ((w !i64-vec) (a i32-vec) (k i64) (p i64) (end i64)) -> !i64-vec
+    (if (fx>= p end) w
+      (let ((v (c/trail-var w p)) (pnext (fx+ p 3)))
+        (if (and (fx< pnext end) (fx= (c/trail-var w pnext) v))
+          (wake-trail w a k pnext end)
+          (wake-trail (wake-var w a k v) a k pnext end)))))
 
   ;; Increments the failing original constraint's weight for dom/wdeg.
   (def- blame ((w !i64-vec) (k i64) (i i64)) -> !i64-vec
     (let* ((p (weight-slot w k i)) (weight (fx+ (at w p) 1)) (fails (fx+ (at w 9) 1)))
       (put (put w p weight) 9 fails)))
 
-  ;; Runs the AC-3 worklist until fixpoint, contradiction or exhaustion of the pending wake budget.
+  ;; Fast binary-neq check inline in fixpoint; preserves exact AC-3 queue order with zero cross-module reads on skips.
+  (def- fixpoint-loop ((s Search) (w !i64-vec) (bc i32-vec) (bk i64-vec) (adj i32-vec)
+                       (k i64) (ex i64) (pbase i64) (plim i64) (head i64) (cnt i64) (props i64)) -> !i64-vec
+    (if (or (fx= cnt 0) (fx>= props plim))
+      (put (put (put w 4 head) 6 cnt) 8 props)
+      (let* ((i (at w (fx+ ex head)))
+             (nhead0 (fx+ head 1))
+             (nhead (if (fx= nhead0 k) 0 nhead0))
+             (ncnt (fx- cnt 1))
+             (nprops (fx+ props 1))
+             (code (at bc i))
+             ((w !i64-vec) (put w (fx+ pbase i) 0)))
+        (if (fx>= code 0)
+          (let ((id (fxshr code 24))
+                (x (fxand code 4095))
+                (y (fxand (fxshr code 12) 4095)))
+            (cond
+              ((fx= id 0)
+               (let ((sx (c/size-of w x))
+                     (sy (c/size-of w y)))
+                 (cond
+                   ((fx= x y) (blame (put (put (put (c/fail w) 4 nhead) 6 ncnt) 8 nprops) k i))
+                   ((and (fx> sx 1) (fx> sy 1))
+                    (fixpoint-loop s w bc bk adj k ex pbase plim nhead ncnt nprops))
+                   ((fx= sy 1)
+                    (let ((vy (c/min-of w y)))
+                      (cond
+                        ((mem-of w x vy)
+                         (let* ((mark (c/checkpoint w)) ((w !i64-vec) (c/remove-value w x vy)))
+                           (if (c/failed w) (blame (put (put (put w 4 nhead) 6 ncnt) 8 nprops) k i)
+                             (let* ((end (c/checkpoint w))
+                                    ((w !i64-vec) (wake-trail (put (put w 4 nhead) 6 ncnt) adj k mark end))
+                                    (cnt2 (at w 6)))
+                               (fixpoint-loop s w bc bk adj k ex pbase plim nhead cnt2 nprops)))))
+                        ((and (fx= sx 1) (mem-of w y (c/min-of w x)))
+                         (let* ((mark (c/checkpoint w)) (vx (c/min-of w x)) ((w !i64-vec) (c/remove-value w y vx)))
+                           (if (c/failed w) (blame (put (put (put w 4 nhead) 6 ncnt) 8 nprops) k i)
+                             (let* ((end (c/checkpoint w))
+                                    ((w !i64-vec) (wake-trail (put (put w 4 nhead) 6 ncnt) adj k mark end))
+                                    (cnt2 (at w 6)))
+                               (fixpoint-loop s w bc bk adj k ex pbase plim nhead cnt2 nprops)))))
+                        (t
+                         (fixpoint-loop s w bc bk adj k ex pbase plim nhead ncnt nprops)))))
+                   (t (let ((vx (c/min-of w x)))
+                        (if (mem-of w y vx)
+                          (let* ((mark (c/checkpoint w)) ((w !i64-vec) (c/remove-value w y vx)))
+                            (if (c/failed w) (blame (put (put (put w 4 nhead) 6 ncnt) 8 nprops) k i)
+                              (let* ((end (c/checkpoint w))
+                                     ((w !i64-vec) (wake-trail (put (put w 4 nhead) 6 ncnt) adj k mark end))
+                                     (cnt2 (at w 6)))
+                                (fixpoint-loop s w bc bk adj k ex pbase plim nhead cnt2 nprops))))
+                          (fixpoint-loop s w bc bk adj k ex pbase plim nhead ncnt nprops)))))))
+              ((fx= id 1)
+               (if (or (fx= x y) (and (fx> (c/size-of w x) 2) (fx> (c/size-of w y) 2)))
+                 (fixpoint-loop s w bc bk adj k ex pbase plim nhead ncnt nprops)
+                 (let* ((dist (at bk i)) (mark (c/checkpoint w))
+                        ((w !i64-vec) (fast-gap-one (fast-gap-one w x y dist) y x dist)))
+                   (if (c/failed w) (blame (put (put (put w 4 nhead) 6 ncnt) 8 nprops) k i)
+                     (let ((end (c/checkpoint w)))
+                       (if (fx= mark end) (fixpoint-loop s w bc bk adj k ex pbase plim nhead ncnt nprops)
+                         (let* (((w !i64-vec) (wake-trail (put (put w 4 nhead) 6 ncnt) adj k mark end))
+                                (cnt2 (at w 6)))
+                           (fixpoint-loop s w bc bk adj k ex pbase plim nhead cnt2 nprops))))))))
+              (t (let* ((mark (c/checkpoint w))
+                        ((w !i64-vec) (cond ((fx= id 2) (p/binary w 'eq x y 0))
+                                        ((fx= id 3) (p/binary w 'le x y 0))
+                                        (t (p/binary w 'lt x y (at bk i))))))
+                   (if (c/failed w) (blame (put (put (put w 4 nhead) 6 ncnt) 8 nprops) k i)
+                     (let ((end (c/checkpoint w)))
+                       (if (fx= mark end) (fixpoint-loop s w bc bk adj k ex pbase plim nhead ncnt nprops)
+                         (let* (((w !i64-vec) (wake-trail (put (put w 4 nhead) 6 ncnt) adj k mark end))
+                                (cnt2 (at w 6)))
+                           (fixpoint-loop s w bc bk adj k ex pbase plim nhead cnt2 nprops)))))))))
+          (let* ((mark (c/checkpoint w))
+                 ((w !i64-vec) (g/propagate (put (put (put w 4 nhead) 6 ncnt) 8 nprops) (at (search-cons s) i))))
+            (if (c/failed w) (blame w k i)
+              (let ((end (c/checkpoint w)))
+                (if (fx= mark end) (fixpoint-loop s w bc bk adj k ex pbase plim nhead ncnt nprops)
+                  (let* (((w !i64-vec) (wake-trail w adj k mark end)) (cnt2 (at w 6)))
+                    (fixpoint-loop s w bc bk adj k ex pbase plim nhead cnt2 nprops))))))))))
+
+  ;; Runs the AC-3 worklist with hoisted queue metadata and inline binary-neq fast skip.
   (def- fixpoint ((s Search) (w !i64-vec)) -> !i64-vec
-    (cond
-      ((or (c/failed w) (fx= (at w 6) 0) (fx>= (at w 8) (search-props s))) w)
-      (t
-        (let* ((k (search-k s)) (i (at w (fx+ (c/cp-extra w) (at w 4)))) (mark (c/checkpoint w))
-               (props (fx+ (at w 8) 1))
-               ((w !i64-vec) (apply-arc s (put (dequeue w k i) 8 props) i)))
-          (if (c/failed w) (blame w k i)
-            (let ((end (c/checkpoint w))) (fixpoint s (wake-trail w (search-adj s) k mark end))))))))
+    (if (c/failed w) w
+      (let ((k (search-k s)) (ex (c/cp-extra w)) (hd (at w 4)) (cnt (at w 6)) (pr (at w 8)))
+        (fixpoint-loop s w (search-bin-code s) (search-bin-k s) (search-adj s)
+          k ex (fx+ ex k) (search-props s) hd cnt pr))))
 
   ;; Fills zero weighted degrees before considering each currently active scope.
   (def- reset-degrees ((w !i64-vec) (p i64) (stop i64)) -> !i64-vec
-    (if (fx= p stop) w (reset-degrees (put w p 0) (fx+ p 1) stop)))
+    (if (fx>= p stop) w (reset-degrees (put w p 0) (fx+ p 1) stop)))
 
   ;; Adds one active constraint's weight to every unfixed variable on its scope.
-  (def- add-degrees ((w !i64-vec) (vs i64-vec) (k i64) (weight i64) (j i64)) -> !i64-vec
-    (if (fx= j (len vs)) w
-      (let* ((v (at vs j)) (p (degree-slot w k v)) (score (fx+ (at w p) weight)))
-        (add-degrees (if (fx> (c/size-of w v) 1) (put w p score) w) vs k weight (fx+ j 1)))))
+  (def- add-degrees ((w !i64-vec) (vs i64-vec) (dbase i64) (weight i64) (j i64) (nv i64)) -> !i64-vec
+    (if (fx>= j nv) w
+      (let* ((v (at vs j)) (p (fx+ dbase v)) (score (fx+ (at w p) weight)))
+        (add-degrees (if (fx> (c/size-of w v) 1) (put w p score) w) vs dbase weight (fx+ j 1) nv))))
 
   ;; Constraints with fewer than two unbound variables contribute no degree.
-  (def- active-scope ((w !i64-vec) (vs i64-vec) (k i64) (weight i64) (j i64) (first i64)) -> !i64-vec
-    (if (fx= j (len vs)) w
+  (def- active-scope ((w !i64-vec) (vs i64-vec) (dbase i64) (weight i64) (j i64) (nv i64) (first i64)) -> !i64-vec
+    (if (fx>= j nv) w
       (let ((v (at vs j)))
         (cond
-          ((fx<= (c/size-of w v) 1) (active-scope w vs k weight (fx+ j 1) first))
-          ((fx< first 0) (active-scope w vs k weight (fx+ j 1) v))
-          ((fx= first v) (active-scope w vs k weight (fx+ j 1) first))
-          (t (add-degrees w vs k weight 0))))))
+          ((fx<= (c/size-of w v) 1) (active-scope w vs dbase weight (fx+ j 1) nv first))
+          ((fx< first 0) (active-scope w vs dbase weight (fx+ j 1) nv v))
+          ((fx= first v) (active-scope w vs dbase weight (fx+ j 1) nv first))
+          (t (add-degrees w vs dbase weight 0 nv))))))
 
-  ;; Adds a packed binary arc's degree at both endpoints, excluding self-relations.
-  (def- binary-degrees ((w !i64-vec) (k i64) (weight i64) (code i64)) -> !i64-vec
-    (let ((x (fxand code 4095)) (y (fxand (fxshr code 12) 4095)))
-      (if (and (not (fx= x y)) (fx> (c/size-of w x) 1) (fx> (c/size-of w y) 1))
-        (let* ((a (degree-slot w k x)) (b (degree-slot w k y))
-               (x0 (fx+ (at w a) weight)) (y0 (fx+ (at w b) weight)))
-          (put (put w a x0) b y0))
-        w)))
+  ;; Accumulates weighted binary degrees for one unbound variable u over neighbors v > u.
+  (def- bin-deg-var ((w !i64-vec) (bd i32-vec) (wbase i64) (dbase i64) (u i64) (p i64) (acc-u i64)) -> !i64-vec
+    (if (fx< p 0)
+      (let* ((pu (fx+ dbase u)) (nu (fx+ (at w pu) acc-u))) (put w pu nu))
+      (let ((v (at bd p)) (nxt (at bd (fx+ p 2))))
+        (if (fx<= (c/size-of w v) 1) (bin-deg-var w bd wbase dbase u nxt acc-u)
+          (let* ((wt (fx+ (at w (fx+ wbase (at bd (fx+ p 1)))) 1))
+                 (pv (fx+ dbase v)) (nv (fx+ (at w pv) wt)))
+            (bin-deg-var (put w pv nv) bd wbase dbase u nxt (fx+ acc-u wt)))))))
 
-  ;; Computes the exact current weighted degree, including conflict increments.
-  (def- degrees ((s Search) (w !i64-vec) (i i64)) -> !i64-vec
-    (let ((k (search-k s)))
-      (if (fx= i k) w
-        (let* ((weight (fx+ (at w (weight-slot w k i)) 1))
-               (code (at (search-binary s) (fx* i 2))))
-          (degrees s (if (fx< code 0)
-                       (active-scope w (c/cpconstraint-vars (c/cp-constraint (search-model s) i)) k weight 0 -1)
-                       (binary-degrees w k weight code)) (fx+ i 1))))))
+  ;; Accumulates binary degrees only for currently unbound variables, skipping all fixed variables.
+  (def- bin-degrees ((w !i64-vec) (bd i32-vec) (wbase i64) (dbase i64) (u i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx>= u n) w)
+      ((fx<= (c/size-of w u) 1) (bin-degrees w bd wbase dbase (fx+ u 1) n))
+      (t
+       (bin-degrees (bin-deg-var w bd wbase dbase u (at bd u) 0) bd wbase dbase (fx+ u 1) n))))
+
+  ;; Accumulates degrees from all non-binary constraints using the frozen constraint vector.
+  (def- nonbin-degrees ((cs (vec c/CpConstraint)) (nb i32-vec) (w !i64-vec) (wbase i64) (dbase i64) (i i64) (cnt i64)) -> !i64-vec
+    (if (fx>= i cnt) w
+      (let* ((cid (at nb i)) (wt (fx+ (at w (fx+ wbase cid)) 1)) (vs (c/cpconstraint-vars (at cs cid))))
+        (nonbin-degrees cs nb (active-scope w vs dbase wt 0 (len vs) -1) wbase dbase (fx+ i 1) cnt))))
 
   ;; Purely compares ratios via cross multiplication; ties use MRV then original ID.
-  (def- choose ((s Search) (w !i64-vec) (i i64) (best i64) (bs i64) (bw i64)) -> !i64-vec
-    (if (fx= i (search-n s)) (put w 10 best)
-      (let* ((size (c/size-of w i)) (weight (at w (degree-slot w (search-k s) i)))
-             (weight (if (fx= weight 0) 1 weight)) (lhs (fx* size bw)) (rhs (fx* bs weight)))
-        (if (and (fx> size 1) (or (fx< best 0) (fx< lhs rhs) (and (fx= lhs rhs) (fx< size bs))))
-          (choose s w (fx+ i 1) i size weight) (choose s w (fx+ i 1) best bs bw)))))
+  (def- choose ((n i64) (dbase i64) (w !i64-vec) (i i64) (best i64) (bs i64) (bw i64)) -> !i64-vec
+    (if (fx>= i n) (put w 10 best)
+      (let ((size (c/size-of w i)))
+        (if (fx<= size 1) (choose n dbase w (fx+ i 1) best bs bw)
+          (let* ((weight0 (at w (fx+ dbase i))) (weight (if (fx= weight0 0) 1 weight0))
+                 (lhs (fx* size bw)) (rhs (fx* bs weight)))
+            (if (or (fx< best 0) (fx< lhs rhs) (and (fx= lhs rhs) (fx< size bs)))
+              (choose n dbase w (fx+ i 1) i size weight) (choose n dbase w (fx+ i 1) best bs bw)))))))
 
-  ;; Counts open variables quickly, avoiding degree computation at a fully bound leaf.
-  (def- select-var ((s Search) (w !i64-vec) (i i64)) -> !i64-vec
+  ;; Scans unbound variables once: skips degree computation completely when 0 or 1 variables remain open.
+  (def- select-scan ((s Search) (w !i64-vec) (i i64) (n i64) (first i64)) -> !i64-vec
     (cond
-      ((fx= i (search-n s)) (put w 10 -1))
-      ((fx> (c/size-of w i) 1)
-        (let* ((p (degree-slot w (search-k s) 0)) (stop (fx+ p (search-n s))))
-          (choose s (degrees s (reset-degrees w p stop) 0) i -1 0 0)))
-      (t (select-var s w (fx+ i 1)))))
+      ((fx>= i n) (put w 10 first))
+      ((fx<= (c/size-of w i) 1) (select-scan s w (fx+ i 1) n first))
+      ((fx< first 0) (select-scan s w (fx+ i 1) n i))
+      (t (let* ((k (search-k s)) (ex (c/cp-extra w)) (wbase (fx+ ex (fx* 2 k))) (dbase (fx+ ex (fx* 3 k)))
+                (nb (search-nonbin s))
+                ((w !i64-vec) (reset-degrees w dbase (fx+ dbase n)))
+                ((w !i64-vec) (bin-degrees w (search-bin-deg s) wbase dbase first n))
+                ((w !i64-vec) (nonbin-degrees (search-cons s) nb w wbase dbase 0 (len nb))))
+           (choose n dbase w first -1 0 0)))))
 
   ;; Luby's universal sequence: 1, 1, 2, 1, 1, 2, 4, ... .
   (def- luby ((i i64) (p i64)) -> i64
@@ -259,7 +437,7 @@
                            (c/restrict-range w v -72057594037927935 (fx- value 1))
                            (c/restrict-range w v (fx+ value 1) 72057594037927935)))
              (end (c/checkpoint w)))
-        (wake-trail w (search-adj s) (search-k s) mark end))))
+        (if (fx= mark end) w (wake-trail w (search-adj s) (search-k s) mark end)))))
 
   ;; Reports completed search, distinguishing exhaustive enumeration from an optimum.
   (def- complete ((s Search) (best (list i64-vec))) -> CpResult
@@ -277,14 +455,14 @@
             (visit s (seed-queue w k 0) 0 best count))
           (let* ((d (fx- d 1)) (p (frame-slot w k (search-n s) d)) (mark (at w p))
                  (v (at w (fx+ p 1))) (x (at w (fx+ p 2))) (a (search-adj s)))
-            (visit s (wake-var (c/remove-value (c/restore w mark) v x) a k (at a v)) d best count))))))
+            (visit s (wake-var (c/remove-value (c/restore w mark) v x) a k v) d best count))))))
 
   ;; Pushes one unexplored alternative. Already fixed variables never occupy another frame.
   (def- branch ((s Search) (w !i64-vec) (d i64) (best (list i64-vec)) (count i64) (v i64)) -> CpResult
     (let* ((k (search-k s)) (mark (c/checkpoint w)) (p (frame-slot w k (search-n s) d)) (a (search-adj s))
            (x (if (and (eq (search-mode s) 'max) (fx= v (search-obj s))) (c/max-of w v) (c/min-of w v)))
            ((w !i64-vec) (put (put (put w p mark) (fx+ p 1) v) (fx+ p 2) x)))
-      (visit s (wake-var (c/restrict-range w v x x) a k (at a v)) (fx+ d 1) best count)))
+      (visit s (wake-var (c/restrict-range w v x x) a k v) (fx+ d 1) best count)))
 
   ;; Checks every complete leaf independently before retaining or returning it.
   (def- accept ((s Search) (w !i64-vec) (d i64) (best (list i64-vec)) (count i64) (xs i64-vec)) -> CpResult
@@ -295,9 +473,9 @@
       (t (backtrack s w d (list xs) (fx+ count 1)))))
 
   ;; Copies only a complete certificate, never the domain workspace.
-  (def- snapshot ((s Search) (w !i64-vec) (d i64) (best (list i64-vec)) (count i64) (xs !i64-vec) (i i64)) -> CpResult
-    (if (fx= i (len xs)) (accept s w d best count xs)
-      (let ((x (c/min-of w i))) (snapshot s w d best count (put xs i x) (fx+ i 1)))))
+  (def- snapshot ((s Search) (w !i64-vec) (d i64) (best (list i64-vec)) (count i64) (xs !i64-vec) (i i64) (n i64)) -> CpResult
+    (if (fx>= i n) (accept s w d best count xs)
+      (let ((x (c/min-of w i))) (snapshot s w d best count (put xs i x) (fx+ i 1) n))))
 
   ;; Checks the solution budget before allocating another certificate.
   (def- leaf ((s Search) (w !i64-vec) (d i64) (best (list i64-vec)) (count i64)) -> CpResult
@@ -305,7 +483,7 @@
       ((fx>= count (search-solutions s)) (CpLimit 'solutions (reverse best)))
       ((and (eq (search-mode s) 'all) (fx> (fx* (fx+ count 1) (fx+ (search-n s) 1)) 1048576))
         (CpLimit 'result-cells (reverse best)))
-      (t (snapshot s w d best count (i64-vec-make (search-n s) 0) 0))))
+      (t (let ((n (search-n s))) (snapshot s w d best count (i64-vec-make n 0) 0 n)))))
 
   ;; Counts a node before applying its improving objective cut and queued propagation.
   (def- visit ((s Search) (w !i64-vec) (d i64) (best (list i64-vec)) (count i64)) -> CpResult
@@ -315,7 +493,7 @@
           (cond
             ((c/failed w) (backtrack s w d best count))
             ((fx> (at w 6) 0) (CpLimit 'propagations (reverse best)))
-            (t (let* (((w !i64-vec) (select-var s w 0)) (v (at w 10)))
+            (t (let* (((w !i64-vec) (select-scan s w 0 (search-n s) -1)) (v (at w 10)))
                  (if (fx< v 0) (leaf s w d best count) (branch s w d best count v)))))))))
 
   ;; Workspace construction happens only after every caller-controlled bound is validated.
@@ -328,9 +506,15 @@
         ((and (fx> k 0) (= 0 props)) (CpLimit 'propagations nil))
         ((= 0 solutions) (CpLimit 'solutions nil))
         ((and (fixnump nodes) (fixnump props) (fixnump solutions))
-          (let* ((end (fx+ n (fx* (arc-count m k 0 0) 2))) (a (adjacency m (i64-vec-make end -1) (fx- k 1) end))
-                 (arcs (binary-arcs m (i64-vec-make (fx* k 2) -1) 0 k))
-                 (s (make-search m a arcs n k mode obj nodes props solutions))
+          (let* ((cs (if (fx= k 0) (vec) (freeze-cons m 0 k (vec-make k (c/cp-constraint m 0)))))
+                 (cnt (count-arcs cs 0 k (i64-vec-make 3 0)))
+                 (eb (fx+ n (fx* (at cnt 1) 3)))
+                 (a (adjacency cs n k (at cnt 0)))
+                 (bd (build-bin-deg cs (i32-vec-make eb -1) (fx- k 1) eb))
+                 (nb (build-nonbin cs (i32-vec-make (at cnt 2) 0) 0 k 0))
+                 (bc (build-bin-code cs (i32-vec-make k -1) 0 k))
+                 (bk (build-bin-k cs (i64-vec-make k 0) 0 k))
+                 (s (make-search m cs a bd nb bc bk n k mode obj nodes props solutions))
                  ((w !i64-vec) (c/cp-workspace m (fx+ (fx* k 3) (fx* n 4))))
                  (root (c/checkpoint w)))
             (visit s (seed-queue (put (put w 11 1) 12 root) k 0) 0 nil 0)))
