@@ -1723,6 +1723,7 @@ function xrtCompilerModules() {
     "src/xa_air_opt.aln",
     "src/xa_air_opt_airh.aln",
     "src/xa_air_opt_sroa.aln",
+    "src/xa_air_opt_ipa.aln",
     "src/xa_air_opt_airl_a.aln",
     "src/xa_air_opt_licm.aln",
     "src/xa_air_opt_loop.aln",
@@ -2891,6 +2892,7 @@ function xrtFmtCheckTestFiles() {
     "tests/exp_prox_opt_test.aln",
     "tests/exp_prox_opt_edge_test.aln",
     "tests/compiler/p10_phi_clo_sroa_test.aln",
+    "tests/compiler/p11_ipa_ret_sroa_test.aln",
     "tests/multi_target/p10_a64_codegen_w2_test.aln",
     "tests/multi_target/p10_mt_apple_android_ml_test.aln",
     "tests/tooling_harness_check.aln",
@@ -3315,7 +3317,8 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       xrtAlnScript(repo, "tests/compiler/p10_autovec_v3_test.aln", null),
       envS
     ]),
-    xrtMkJob(sym("temp-cmd"), "p10-phi-clo-sroa", "", [repo, needCd, "p10pcs", xrtAlnScript(repo, "tests/compiler/p10_phi_clo_sroa_test.aln", null), envS])
+    xrtMkJob(sym("temp-cmd"), "p10-phi-clo-sroa", "", [repo, needCd, "p10pcs", xrtAlnScript(repo, "tests/compiler/p10_phi_clo_sroa_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p11-ipa-ret-sroa", "", [repo, needCd, "p11ipa", xrtAlnScript(repo, "tests/compiler/p11_ipa_ret_sroa_test.aln", null), envS])
   ];
 }
 

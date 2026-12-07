@@ -4270,19 +4270,28 @@ pub fn xa_air_opt_h_known_clo_local(funcs: Val) -> Val {
     }
 }
 
-/// Specialize known scalar calls and escape-free local closures before the existing sequential AIR-H inliner.
+/// Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA.
 pub fn xa_air_opt_h_inline_m4b_fns(funcs: Val, data_kinds: Val) -> Val {
-    xa_air_opt_h_inline_local_fns(xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds), data_kinds)
+    xa_air_ipa_ret_sroa(
+        xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
+            xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+            data_kinds
+        ), data_kinds),
+        data_kinds
+    )
 }
 
-/// Module-level AIR-H inlining pass (escape-free local closures devirtualized first), sharing immutable data.
+/// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
 pub fn xa_air_opt_h_inline_mod(hmod: Val) -> Val {
     if (!(pairp(hmod) && al_eq(head(hmod), sym("air-mod")))) {
         hmod
     } else {
         let funcs = xa_air_mod_funcs(hmod);
         let data_kinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), HashMap::new());
-        let nfuns = xa_air_opt_h_inline_local_fns(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds);
+        let nfuns = xa_air_ipa_ret_sroa(
+            xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+            data_kinds
+        );
         if al_eq(nfuns, funcs) {
             hmod
         } else {

@@ -1999,7 +1999,7 @@
          (e2e-checks (xa-air-opt-st-e2e-checks e2e-hv e2e-lv eff-results))
          (checks (append h-checks (append l-checks (append inline-checks (append numeric-checks
                    (append edge-checks (append cfg-checks (append e2e-checks (xa-air-opt-st-ffi-mv-checks)))))))))
-         (fails (append (xa-air-opt-st-collect-fails (append checks (append (xa-air-opt-st-loop-rp8c3-checks) (xa-air-opt-st-w6c-checks))) nil) (append (xa-air-opt-licm-selftest) (append (xa-air-opt-kb-selftest) (append (xa-air-opt-loop-selftest) (append (xa-air-opt-lv-selftest) (xa-air-sroa-selftest))))))))
+         (fails (append (xa-air-opt-st-collect-fails (append checks (append (xa-air-opt-st-loop-rp8c3-checks) (xa-air-opt-st-w6c-checks))) nil) (append (xa-air-opt-licm-selftest) (append (xa-air-opt-kb-selftest) (append (xa-air-opt-loop-selftest) (append (xa-air-opt-lv-selftest) (append (xa-air-sroa-selftest) (xa-air-ipa-selftest)))))))))
     (if (null fails)
       (list t "xa-air-opt-selftest" (fx+ (xa-list-len checks) 2))
       (list nil "xa-air-opt-selftest" fails))))

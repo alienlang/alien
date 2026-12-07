@@ -121,6 +121,7 @@ function xacCompilerModules() {
     "xa_air_opt.aln",
     "xa_air_opt_airh.aln",
     "xa_air_opt_sroa.aln",
+    "xa_air_opt_ipa.aln",
     "xa_air_opt_airl_a.aln",
     "xa_air_opt_licm.aln",
     "xa_air_opt_loop.aln",
