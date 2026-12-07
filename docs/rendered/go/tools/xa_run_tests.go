@@ -2867,6 +2867,8 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/rf_network/alien_arm.aln",
+		"bench/rf_network/run.aln",
 		"bench/sph_xpbd/alien_arm.aln",
 		"bench/sph_xpbd/run.aln",
 		"bench/color_cie/alien_arm.aln",
@@ -3087,6 +3089,9 @@ func xrtFmtCheckBenchFiles() any {
 // local
 func xrtFmtCheckTestFiles() any {
 	return []any{
+		"tests/exp_rf_network_test.aln",
+		"tests/exp_rf_network_edge_test.aln",
+		"tests/exp_rf_network_review_test.aln",
 		"tests/exp_sph_xpbd_test.aln",
 		"tests/exp_sph_xpbd_edge_test.aln",
 		"tests/exp_color_cie_test.aln",
@@ -4241,6 +4246,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			"exp-color-cie-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"color_cie"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-rf-network-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"rf_network"}),
 			envS,
 			wd,
 			nil,
