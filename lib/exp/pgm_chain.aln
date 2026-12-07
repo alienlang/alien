@@ -1,0 +1,192 @@
+;;; Log-domain inference on a chain with stationary edge scores.
+(module exp.pgm_chain
+  (import result :as r)
+  (import exp.pgm_limits :as lim)
+  (import exp.prob_limits :as p)
+  (import exp.ml.math_pure :as m)
+  (export ChainMarginals chainmarginals-log-z chainmarginals-nodes chainmarginals-edges
+    ChainPath chainpath-score chainpath-states chain-marginals chain-viterbi chain-fits?)
+
+  ;; Adjacent pair probabilities are ordered by time, predecessor, then successor.
+  (struct ChainMarginals (log-z f64) (nodes f64-vec) (edges f64-vec))
+  ;; Ties are resolved by the earliest state index, comparing paths from right to left.
+  (struct ChainPath (score f64) (states i64-vec))
+  ;; The forward lattice and compensated log-partition sum.
+  (struct Alpha (rows f64-vec) (total f64))
+
+  ;; Preflights all dimensions, including the usually larger edge output.
+  (def (chain-fits? a) ((t0 int) (k int) (pairs bool) (l a)) -> bool
+    (let ((cap (lim/cell-cap l)) (work (lim/work-cap l)))
+      (and (fx> cap 0) (fixnump t0) (fixnump k) (fx> t0 0) (fx> k 0)
+           (lim/fits? k k cap) (lim/fits? t0 k cap)
+           (lim/fits? t0 (fx* k k) work)
+           (or (not pairs) (lim/fits? (fx- t0 1) (fx* k k) cap)))))
+
+  ;; Verifies the independent arrays before taking any flat lattice index.
+  (def- (input? a) ((s f64-vec) (a0 f64-vec) (e f64-vec) (k i64) (pairs bool) (l a)) -> bool
+    (and (fx> k 0) (fx= (f64-vec-len s) k)
+         (fx= (fxmod (f64-vec-len e) k) 0)
+         (chain-fits? (fx/ (f64-vec-len e) k) k pairs l)
+         (fx= (f64-vec-len a0) (fx* k k)) (lim/scores? s) (lim/scores? a0) (lim/scores? e)))
+
+  ;; Keeps additive identity absorbing even when a lane has no feasible path.
+  (def- peak ((v f64-vec) (i i64) (end i64) (best f64)) -> f64
+    (if (fx= i end) best
+      (let ((x (f64-vec-ref v i))) (peak v (fx+ i 1) end (if (f64> x best) x best)))))
+
+  ;; Sums exponentials relative to a known finite maximum.
+  (def- expsum ((v f64-vec) (i i64) (end i64) (mx f64) (acc f64)) -> f64
+    (if (fx= i end) acc
+      (expsum v (fx+ i 1) end mx (f64+ acc (m/exp (f64- (f64-vec-ref v i) mx))))))
+
+  ;; Writes a normalized log row, keeping its scale separate from its relative values.
+  (def- write-row ((v f64-vec) (j i64) (n i64) (dst i64) (mx f64) (z f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= j n) out
+      (let ((x (f64- (f64- (f64-vec-ref v j) mx) z)))
+        (write-row v (fx+ j 1) n (fx+ dst 1) mx z (f64-vec-set out dst x)))))
+
+  ;; Evaluates one shifted exponential per lane for linear-domain posteriors.
+  (def- exp-row ((v f64-vec) (i i64) (n i64) (mx f64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (exp-row v (fx+ i 1) n mx (f64-vec-set out i (m/exp (f64- (f64-vec-ref v i) mx))))))
+
+  ;; Reduces the cached exponentials in the same lane order on every target.
+  (def- sum-row ((v f64-vec) (i i64) (n i64) (z f64)) -> f64
+    (if (fx= i n) z (sum-row v (fx+ i 1) n (f64+ z (f64-vec-ref v i)))))
+
+  ;; Normalizes an already exponentiated slice and copies it into the packed output.
+  (def- write-probs ((v f64-vec) (i i64) (n i64) (off i64) (z f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (write-probs v (fx+ i 1) n (fx+ off 1) z (f64-vec-set out off (f64/ (f64-vec-ref v i) z)))))
+
+  ;; Converts independent log-marginal rows without exponentiating any lane twice.
+  (def- posterior-row ((row f64-vec) (n i64) (off i64) (out !f64-vec)) -> !f64-vec
+    (let* ((mx (peak row 0 n (p/log-zero))) (v (exp-row row 0 n mx (f64-vec-make n 0.0))))
+      (write-probs v 0 n off (sum-row v 0 n 0.0) out)))
+
+  ;; Combines two packed slices elementwise for an initial, reverse, or posterior row.
+  (def- plus-row ((a f64-vec) (b f64-vec) (i i64) (j i64) (q i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= q n) out
+      (plus-row a b (fx+ i 1) (fx+ j 1) (fx+ q 1) n
+        (f64-vec-set out q (f64+ (f64-vec-ref a i) (f64-vec-ref b j))))))
+
+  ;; Reduces one predecessor column or successor row; first index wins on ties.
+  (def- best-link ((v f64-vec) (off i64) (a f64-vec) (q i64) (stride i64)
+                   (i i64) (n i64) (best f64) (arg i64)) -> (values f64 i64)
+    (if (fx= i n) (values best arg)
+      (let ((x (f64+ (f64-vec-ref v (fx+ off i)) (f64-vec-ref a q))))
+        (if (f64> x best) (best-link v off a (fx+ q stride) stride (fx+ i 1) n x i)
+          (best-link v off a (fx+ q stride) stride (fx+ i 1) n best arg)))))
+
+  ;; Computes a log-sum via one shifted reduction, not repeated log/exp pairs.
+  (def- sum-links ((v f64-vec) (off i64) (a f64-vec) (q i64) (stride i64)
+                   (i i64) (n i64) (mx f64) (acc f64)) -> f64
+    (if (fx= i n) (f64+ mx (m/log acc))
+      (let ((x (f64+ (f64-vec-ref v (fx+ off i)) (f64-vec-ref a q))))
+        (sum-links v off a (fx+ q stride) stride (fx+ i 1) n mx (f64+ acc (m/exp (f64- x mx)))))))
+
+  ;; Contracts transitions in either direction and consumes node scores in the forward direction.
+  (def- message ((v f64-vec) (v0 i64) (a f64-vec) (e f64-vec) (off i64) (k i64)
+                  (rev bool) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j k) out
+      (let* ((q (if rev (fx* j k) j)) (stride (if rev 1 k)))
+        (bind (mx _) (best-link v v0 a q stride 0 k (p/log-zero) 0)
+          (let ((s (if (f64= mx (p/log-zero)) mx (sum-links v v0 a q stride 0 k mx 0.0))))
+            (message v v0 a e off k rev (fx+ j 1)
+              (f64-vec-set out j (if rev s (f64+ s (f64-vec-ref e (fx+ off j)))))))))))
+
+  ;; Copies one normalized row into its packed affine lattice.
+  (def- store-row ((row f64-vec) (i i64) (k i64) (dst i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i k) out
+      (store-row row (fx+ i 1) k (fx+ dst 1) (f64-vec-set out dst (f64-vec-ref row i)))))
+
+  ;; Normalizes each forward row and accumulates its removed scale with compensation.
+  (def- advance ((a f64-vec) (e f64-vec) (row f64-vec) (off i64) (k i64) (n i64)
+                  (total f64) (err f64) (out !f64-vec)) -> (r/Result Alpha str)
+    (let ((mx (peak row 0 k (p/log-zero))))
+      (if (f64= mx (p/log-zero)) (r/Err "pgm: impossible chain")
+        (let* ((z (m/log (expsum row 0 k mx 0.0))) (y (f64- (f64+ mx z) err))
+               (val (f64+ total y)) (stop (fx+ off k))
+               (norm (write-row row 0 k 0 mx z (f64-vec-make k 0.0)))
+               ((buf !f64-vec) (store-row norm 0 k off out)))
+          (if (fx= stop n) (r/Ok (make-Alpha buf val))
+            (advance a e (message norm 0 a e stop k nil 0 (f64-vec-make k 0.0)) stop k n
+              val (f64- (f64- val total) y) buf))))))
+
+  ;; Computes reverse messages after the forward pass proves that some path exists.
+  (def- retreat ((a f64-vec) (e f64-vec) (src f64-vec) (off i64) (k i64) (buf !f64-vec)) -> f64-vec
+    (if (fx= off 0) buf
+      (let* ((q (fx- off k)) (rhs (plus-row e src off 0 0 k (f64-vec-make k 0.0)))
+             (row (message rhs 0 a e 0 k t 0 (f64-vec-make k 0.0)))
+             (mx (peak row 0 k (p/log-zero)))
+             (norm (write-row row 0 k 0 mx (m/log (expsum row 0 k mx 0.0)) (f64-vec-make k 0.0))))
+        (retreat a e norm q k (store-row norm 0 k q buf)))))
+
+  ;; Normalizes each node row using both directions.
+  (def- nodes ((a f64-vec) (b f64-vec) (off i64) (k i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= off n) out
+      (let ((row (plus-row a b off off 0 k (f64-vec-make k 0.0))))
+        (nodes a b (fx+ off k) k n (posterior-row row k off out)))))
+
+  ;; Fills one predecessor/successor slice using a precombined backward source row.
+  (def- edge-row ((a f64-vec) (f f64-vec) (rhs f64-vec) (off i64) (k i64)
+                   (i i64) (j i64) (q i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i k) out)
+      ((fx= j k) (edge-row a f rhs (fx+ off 1) k (fx+ i 1) 0 q out))
+      (t (let ((x (f64+ (f64+ (f64-vec-ref f off) (f64-vec-ref a q)) (f64-vec-ref rhs j))))
+           (edge-row a f rhs off k i (fx+ j 1) (fx+ q 1) (f64-vec-set out q x))))))
+
+  ;; Writes exact pair probabilities only after checking the full packed buffer length.
+  (def- edges ((a f64-vec) (f f64-vec) (b f64-vec) (e f64-vec) (off i64) (k i64)
+                (q i64) (kk i64) (end i64) (out !f64-vec)) -> f64-vec
+    (if (fx= q end) out
+      (let* ((next (fx+ off k)) (rhs (plus-row e b next next 0 k (f64-vec-make k 0.0)))
+             (row (edge-row a f rhs off k 0 0 0 (f64-vec-make kk 0.0))))
+        (edges a f b e next k (fx+ q kk) kk end (posterior-row row kk q out)))))
+
+  ;; Runs forward/backward; optionally omits edges when only the node lattice is required.
+  (def (chain-marginals a) ((s f64-vec) (a0 f64-vec) (e f64-vec) (k int) (pairs bool) (l a))
+    -> (r/Result ChainMarginals str)
+    (if (not (and (fixnump k) (input? s a0 e k pairs l))) (r/Err "pgm: invalid chain or limits")
+      (let* ((n (f64-vec-len e)) (kk (fx* k k))
+             (nx (if pairs (fx* (fx- (fx/ n k) 1) kk) 0)))
+        (match (advance a0 e (plus-row s e 0 0 0 k (f64-vec-make k 0.0)) 0 k n 0.0 0.0 (f64-vec-make n 0.0))
+          ((r/Err why) (r/Err why))
+          ((r/Ok alpha)
+           (let* ((f (alpha-rows alpha)) (last (f64-vec-make k 0.0))
+                  (b (retreat a0 e last (fx- n k) k (f64-vec-make n 0.0))))
+             (r/Ok (make-ChainMarginals (alpha-total alpha) (nodes f b 0 k n (f64-vec-make n 0.0))
+               (edges a0 f b e 0 k 0 kk nx (f64-vec-make nx 0.0))))))))))
+
+  ;; Follows compact backpointers after selecting the best finite terminal state.
+  (def- trace-path ((prev i32-vec) (off i64) (k i64) (t0 i64) (j i64) (out !i64-vec)) -> i64-vec
+    (let (((buf !i64-vec) (i64-vec-set out t0 j)))
+      (if (fx= t0 0) buf
+        (trace-path prev (fx- off k) k (fx- t0 1) (i32-vec-ref prev (fx+ off j)) buf))))
+
+  ;; Maintains one live score row and one flattened predecessor matrix.
+  (def- map-step ((a f64-vec) (e f64-vec) (k i64) (off i64) (n i64) (src f64-vec)
+                   (j i64) (row !f64-vec) (prev !i32-vec)) -> (r/Result ChainPath str)
+    (cond
+      ((fx= off n)
+       (let ((mx (peak src 0 k (p/log-zero))))
+         (if (f64= mx (p/log-zero)) (r/Err "pgm: impossible chain")
+           (r/Ok (make-ChainPath mx (trace-path prev (fx- n k) k (fx- (fx/ n k) 1)
+             (first-max src mx 0) (i64-vec-make (fx/ n k) 0)))))))
+      ((fx= j k) (map-step a e k (fx+ off k) n row 0 (f64-vec-make k 0.0) prev))
+      (t (bind (mx q) (best-link src 0 a j k 0 k (p/log-zero) 0)
+           (let ((i (fx+ off j)))
+             (map-step a e k off n src (fx+ j 1)
+               (f64-vec-set row j (f64+ mx (f64-vec-ref e i))) (i32-vec-set prev i q)))))))
+
+  ;; Selects the smallest terminal index attaining the already computed maximum.
+  (def- first-max ((row f64-vec) (mx f64) (i i64)) -> i64
+    (if (f64= mx (f64-vec-ref row i)) i (first-max row mx (fx+ i 1))))
+
+  ;; Decodes a maximum scoring chain, rejecting a zero-mass observation sequence.
+  (def (chain-viterbi a) ((s f64-vec) (a0 f64-vec) (e f64-vec) (k int) (l a)) -> (r/Result ChainPath str)
+    (if (not (and (fixnump k) (input? s a0 e k nil l))) (r/Err "pgm: invalid chain or limits")
+      (let ((n (f64-vec-len e)))
+        (map-step a0 e k k n (plus-row s e 0 0 0 k (f64-vec-make k 0.0))
+          0 (f64-vec-make k 0.0) (i32-vec-make n 0))))))
