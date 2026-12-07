@@ -222,36 +222,35 @@
   (def- hex-byte? ((b i64)) -> bool
     (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
 
+  ;; Fast 7-byte SWAR predicate: true iff all 7 bytes in w are visible ASCII [33..126] and none is '%' (37).
+  (def- target-word-ok-p ((w i64)) -> bool
+    (let ((high 36170086419038336)
+          (one 282578800148737))
+      (and (fx= (fxand w high) 0)
+           (fx= (fxand (fx- (fxor w high) 9325100404908321) high) high)
+           (fx= (fxand (fx+ w one) high) 0)
+           (fx= (fxand (fx- (fxxor w 10455415605503269) one) high) 0))))
+
   ;; Verify request target bytes s[i..end) are visible ASCII (33..126) with well-formed percent-encoding (every "%"
-  ;; followed by two hex digits inside the range), rejecting CR, LF, NUL, spaces, and controls. Eight bytes per step
-  ;; as two little-endian u32 words: bit 7 of some lane is set iff a byte is > 126 ((w + 0x01010101) | w), < 33 (the
-  ;; hasless(w, 0x21) borrow test) or possibly "%" (haszero(w ^ 0x25252525)); a flagged block is rescanned bytewise
-  ;; up to stop (i + 8), which decides exactly, so targets without "%" never leave the word path.
-  (def- valid-target-loop ((s str) (i i64) (end i64) (stop i64)) -> bool
+  ;; followed by two hex digits inside the range), rejecting CR, LF, NUL, spaces, and controls. Seven bytes per step
+  ;; via bytes-u56-at (with a safe overlapping tail check bounded by start), falling back bytewise on flagged blocks.
+  (def- valid-target-loop ((s str) (start i64) (i i64) (end i64) (stop i64)) -> bool
     (cond
       ((fx< i stop)
        (let ((b (byte s i)))
          (cond
            ((fx= b 37)
             (and (fx< (fx+ i 2) end) (hex-byte? (byte s (fx+ i 1))) (hex-byte? (byte s (fx+ i 2)))
-                 (valid-target-loop s (fx+ i 3) end stop)))
-           ((and (fx>= b 33) (fx<= b 126)) (valid-target-loop s (fx+ i 1) end stop))
+                 (valid-target-loop s start (fx+ i 3) end stop)))
+           ((and (fx>= b 33) (fx<= b 126)) (valid-target-loop s start (fx+ i 1) end stop))
            (t nil))))
-      ((fx<= (fx+ i 8) end)
-       (let* ((w0 (bytes-u32-at s i))
-              (w1 (bytes-u32-at s (fx+ i 4)))
-              (p0 (fxxor w0 623191333))
-              (p1 (fxxor w1 623191333)))
-         (if (fx= (fxand (fxor (fxor (fxor (fxor (fx+ w0 16843009) w0) (fxand (fx- w0 555819297) (fxxor w0 4294967295)))
-                                     (fxand (fx- p0 16843009) (fxxor p0 4294967295)))
-                               (fxor (fxor (fxor (fx+ w1 16843009) w1) (fxand (fx- w1 555819297) (fxxor w1 4294967295)))
-                                     (fxand (fx- p1 16843009) (fxxor p1 4294967295))))
-                         2155905152)
-                  0)
-           (valid-target-loop s (fx+ i 8) end stop)
-           (valid-target-loop s i end (fx+ i 8)))))
-      ((fx< i end) (valid-target-loop s i end end))
-      (t t)))
+      ((fx<= (fx+ i 7) end)
+       (if (target-word-ok-p (bytes-u56-at s i))
+         (valid-target-loop s start (fx+ i 7) end stop)
+         (valid-target-loop s start i end (fx+ i 7))))
+      ((fx>= i end) t)
+      ((and (fx>= (fx- end 7) start) (target-word-ok-p (bytes-u56-at s (fx- end 7)))) t)
+      (t (valid-target-loop s start i end end))))
 
   ;; Read exact target-len bytes into chunks linearly (O(N) via bytes-concat) under absolute deadline-ns.
   (def- read-exact-body-chunks ((fd i64) (chunks (list str)) (tot i64) (target-len i64) (deadline-ns i64))
@@ -409,13 +408,26 @@
   (def- keep-alive-hdr-tail () -> (list (pair str str))
     '(("connection" . "keep-alive")))
 
-  ;; Recognize precisely the complete Host-only or Host + keep-alive header block.
+  ;; Cached parse result of one validated HTTP/1.1 header block raw[pos..hdr-end) (non-chunked, non-expect-100).
+  (struct HdrBlockMemo
+    (raw str)
+    (authority str)
+    (hdrs (list (pair str str)))
+    (cl i64)
+    (has-cl bool)
+    (ka bool))
+
+  ;; Match buf[pos..hdr-end) byte-for-byte against a cached validated HTTP/1.1 header block.
+  (def- match-hdr-memo ((m (? HdrBlockMemo)) (buf str) (pos i64) (blen i64)) -> (? HdrBlockMemo)
+    (if (null m)
+      nil
+      (let ((r (hdrblockmemo-raw m)))
+        (if (and (fx= blen (len r)) (string-eq-at buf pos r)) m nil))))
+
+  ;; Recognize precisely the complete Host-only or Host + keep-alive header block on the first request of a connection.
   ;; No unchecked fields or bytes can be skipped; every other shape uses the strict general parser.
   ;; Word compares are the little-endian u32 encodings of "Host", "Conn", "ecti", "on: ", "keep" and "-ali".
-  ;; prev is the connection's last minimal Host + keep-alive header list (nil when none): a Host value byte-identical
-  ;; to its already trimmed and validated Host reuses that string and list instead of revalidating and reallocating.
-  (def- minimal-h1-head ((buf str) (pos i64) (end i64) (method str) (path str) (query str)
-                         (prev (list (pair str str)))) -> (? H1Head)
+  (def- minimal-h1-head ((buf str) (pos i64) (end i64) (method str) (path str) (query str)) -> (? H1Head)
     (if (and (fx> (fx- end pos) 6) (fx= (bytes-u32-at buf pos) 1953722184)
              (fx= (byte buf (fx+ pos 4)) 58) (fx= (byte buf (fx+ pos 5)) 32))
       (let* ((eol (find-crlf buf (fx+ pos 6)))
@@ -427,20 +439,18 @@
                              (fx= (bytes-u32-at buf (fx+ c 16)) 1768710445)
                              (fx= (byte buf (fx+ c 20)) 118) (fx= (byte buf (fx+ c 21)) 101))))
         (if (or host-only with-conn)
-          (let ((ph (if (and with-conn (pairp prev)) (cdr (car prev)) "")))
-            (if (and (fx> (len ph) 0) (fx= (fx- eol (fx+ pos 6)) (len ph)) (string-eq-at buf (fx+ pos 6) ph))
-              (make-h1head method path query "HTTP/1.1" ph prev 0 nil nil t nil (fx+ end 4))
-              (let ((host (parse-host-value buf (fx+ pos 6) eol)))
-                (if (null host)
-                  nil
-                  (make-h1head method path query "HTTP/1.1" host
-                    (cons (cons "host" host) (if with-conn (keep-alive-hdr-tail) nil))
-                    0 nil nil t nil (fx+ end 4))))))
+          (let ((host (parse-host-value buf (fx+ pos 6) eol)))
+            (if (null host)
+              nil
+              (make-h1head method path query "HTTP/1.1" host
+                (cons (cons "host" host) (if with-conn (keep-alive-hdr-tail) nil))
+                0 nil nil t nil (fx+ end 4))))
           nil))
       nil))
 
-  ;; Parse a head in place without copying bytes from preceding or following requests.
-  (def- parse-h1-at ((buf str) (off i64) (hdr-end i64) (prev (list (pair str str)))) -> (res/Result H1Head i64)
+  ;; Parse a head in place without copying bytes from preceding or following requests, reusing a 2-slot
+  ;; byte-exact validated HTTP/1.1 header-block cache (hm0, hm1) when present.
+  (def- parse-h1-at ((buf str) (off i64) (hdr-end i64) (hm0 (? HdrBlockMemo)) (hm1 (? HdrBlockMemo))) -> (res/Result H1Head i64)
     (let ((line-end (find-crlf buf off)))
       (cond
         ((fx> hdr-end (len buf)) (res/Err 400))
@@ -457,40 +467,51 @@
                            ((fx= minor-w 825110831) "HTTP/1.1")
                            ((fx= minor-w 808333615) "HTTP/1.0")
                            (t "")))
-                    (method (intern-method buf off sp1)))
+                    (method (intern-method buf off sp1))
+                    (tstart (fx+ sp1 1)))
                (cond
                  ((fx= (len ver) 0) (res/Err 505))
                  ((fx= (len method) 0) (res/Err 400))
                  ((and (fx= (len method) 5) (equal method "TRACE")) (res/Err 405))
-                 ((or (not (fx= (byte buf (fx+ sp1 1)) 47)) (not (valid-target-loop buf (fx+ sp1 1) sp2 0))) (res/Err 400))
+                 ((or (not (fx= (byte buf tstart) 47)) (not (valid-target-loop buf tstart tstart sp2 0))) (res/Err 400))
                  (t
-                  (let* ((tstart (fx+ sp1 1))
-                         (qpos0 (bytes-find-byte-in buf tstart sp2 63))
+                  (let* ((qpos0 (bytes-find-byte-in buf tstart sp2 63))
                          (has-q (fx>= qpos0 tstart))
                          (path (sub buf tstart (if has-q qpos0 sp2)))
                          (raw-q (if has-q (sub buf (fx+ qpos0 1) sp2) ""))
                          (pos (fx+ line-end 2))
+                         (blen (fx- hdr-end pos))
                          (h11 (fx= minor-w 825110831))
-                         (simple (if h11 (minimal-h1-head buf pos hdr-end method path raw-q prev) nil)))
-                    (if (not (null simple))
-                      (res/Ok simple)
-                      (match (parse-h1-hdrs-loop buf pos hdr-end ver 0 nil nil 0 nil "" nil nil nil nil nil)
-                        ((res/Err st) (res/Err st))
-                        ((res/Ok hinfo)
-                         (let* ((hdrs (at hinfo 0))
-                                (has-cl (at hinfo 1))
-                                (cl (at hinfo 2))
-                                (ch (at hinfo 3))
-                                (host (at hinfo 4))
-                                (cc (at hinfo 6))
-                                (ck (at hinfo 7))
-                                (exp100 (at hinfo 8))
-                                (ka (and (not cc) (or h11 ck))))
-                           (res/Ok (make-h1head method path raw-q ver host hdrs cl has-cl ch ka exp100 (fx+ hdr-end 4)))))))))))))))))
+                         (mhit0 (if h11 (match-hdr-memo hm0 buf pos blen) nil))
+                         (mhit
+                           (cond
+                             ((not (null mhit0)) mhit0)
+                             (h11 (match-hdr-memo hm1 buf pos blen))
+                             (t nil))))
+                    (if (not (null mhit))
+                      (res/Ok (make-h1head method path raw-q "HTTP/1.1" (hdrblockmemo-authority mhit)
+                                (hdrblockmemo-hdrs mhit) (hdrblockmemo-cl mhit) (hdrblockmemo-has-cl mhit)
+                                nil (hdrblockmemo-ka mhit) nil (fx+ hdr-end 4)))
+                      (let ((simple (if h11 (minimal-h1-head buf pos hdr-end method path raw-q) nil)))
+                        (if (not (null simple))
+                          (res/Ok simple)
+                          (match (parse-h1-hdrs-loop buf pos hdr-end ver 0 nil nil 0 nil "" nil nil nil nil nil)
+                            ((res/Err st) (res/Err st))
+                            ((res/Ok hinfo)
+                             (let* ((hdrs (at hinfo 0))
+                                    (has-cl (at hinfo 1))
+                                    (cl (at hinfo 2))
+                                    (ch (at hinfo 3))
+                                    (host (at hinfo 4))
+                                    (cc (at hinfo 6))
+                                    (ck (at hinfo 7))
+                                    (exp100 (at hinfo 8))
+                                    (ka (and (not cc) (or h11 ck))))
+                               (res/Ok (make-h1head method path raw-q ver host hdrs cl has-cl ch ka exp100 (fx+ hdr-end 4)))))))))))))))))))
 
   ;; Parse a standalone HTTP/1.x request head at offset zero.
   (def web-parse-h1-request ((buf str) (hdr-end i64)) -> (res/Result H1Head i64)
-    (parse-h1-at buf 0 hdr-end nil))
+    (parse-h1-at buf 0 hdr-end nil nil))
 
   ;; Identify caller headers owned by the server's framing and nosniff policy.
   (def- reserved-resp-header-p ((k str)) -> bool
@@ -583,7 +604,8 @@
       (_ nil)))
 
   ;; Per-connection cache of the last validated response head prefix, keyed by status and header list identity,
-  ;; with the check flags it passed under. Request memoization is keyed separately by the complete request bytes.
+  ;; with the check flags it passed under, plus a 2-slot validated HTTP/1.1 header-block cache (hm0, hm1) and
+  ;; exact request memoization keyed by the complete request bytes.
   (struct HdrCache
     (hs (list (pair str str)))
     (status i64)
@@ -592,7 +614,8 @@
     (allow-html bool)
     (need-ct bool)
     (bodyless bool)
-    (req-hdrs (list (pair str str)))
+    (hm0 (? HdrBlockMemo))
+    (hm1 (? HdrBlockMemo))
     (req-memo (? (pair str wt/WebReq))))
 
   ;; Return the validated head prefix for resp as a (possibly reused) cache entry. check-resp-hdrs is monotone in its
@@ -604,7 +627,7 @@
     (match resp
       ((wt/WebResp st hs _ body raw-html)
        (match hc
-         ((HdrCache chs cst _ jmax c-html c-ct _ rq memo)
+         ((HdrCache chs cst _ jmax c-html c-ct _ hm0 hm1 memo)
           (if (and (pairp hs) (eq hs chs) (fx= st cst)
                    (or (not c-html) (body-allows-html-p body raw-html)) (or c-ct (not (body-needs-ct-p body))))
             hc
@@ -613,7 +636,7 @@
               (cond
                 ((not (wt/resp-status-final-p st)) nil)
                 ((not (null (check-resp-hdrs hs a n 0))) nil)
-                (t (make-hdrcache hs st (resp-head-prefix st hs) jmax a n (wt/resp-status-bodyless-p st) rq memo))))))))))
+                (t (make-hdrcache hs st (resp-head-prefix st hs) jmax a n (wt/resp-status-bodyless-p st) hm0 hm1 memo))))))))))
 
   ;; Append a validated head prefix and the authoritative Content-Length / Connection framing to the batch
   ;; (no Content-Length for a bodyless status).
@@ -762,18 +785,23 @@
            handler))
         (t
          (match hc1
-           ((HdrCache _ _ prefix jmax _ _ bodyless _ _)
+           ((HdrCache _ _ prefix jmax _ _ bodyless _ _ _)
             (let* ((bv (response-bytes resp))
                    (blen (len bv))
                    (omit (or head bodyless))
+                   (done-buf (fx>= next (len raw)))
                    ((hdr !strbuf) (append-response-head! bodyless prefix blen ka sb)))
               (if (and (not omit) (fx>= blen 4096))
                 (and (send-body-h1 fd (strbuf-to-str hdr) bv tmo jmax) ka
-                     (conn-loop fd raw next h1 wall-off-s opts handler (reset-http! hdr) rb hc1 mono-ms))
+                     (if done-buf
+                       (conn-loop fd "" 0 h1 wall-off-s opts handler (reset-http! hdr) rb hc1 mono-ms)
+                       (conn-loop fd raw next h1 wall-off-s opts handler (reset-http! hdr) rb hc1 mono-ms)))
                 (let (((out !strbuf) (if (or omit (fx= blen 0)) hdr (strbuf-push-str! hdr bv))))
-                  (if (or (not ka) (fx>= (strbuf-len out) 8192))
+                  (if (or (not ka) done-buf (fx>= (strbuf-len out) 8192))
                     (and (flush-http fd (strbuf-to-str out) tmo) ka
-                         (conn-loop fd raw next h1 wall-off-s opts handler (reset-http! out) rb hc1 mono-ms))
+                         (if done-buf
+                           (conn-loop fd "" 0 h1 wall-off-s opts handler (reset-http! out) rb hc1 mono-ms)
+                           (conn-loop fd raw next h1 wall-off-s opts handler (reset-http! out) rb hc1 mono-ms)))
                     (conn-loop fd raw next h1 wall-off-s opts handler out rb hc1 mono-ms)))))))))))
 
   ;; The multi-part SafeHtml of resp (a deferred table page) to stream, or nil for any other body. SafeHtml makes an
@@ -856,13 +884,26 @@
       ((fx< (fx+ (len cur) (len (car ps))) join-max) (send-pieces fd (cat cur (car ps)) (cdr ps) join-max tmo))
       (t (and (flush-http fd cur tmo) (send-pieces fd (car ps) (cdr ps) join-max tmo)))))
 
-  ;; Remember a minimal Host + keep-alive header list (the only shape minimal-h1-head reuses) for the next request.
-  (def- hc-note-req ((hc HdrCache) (hdrs (list (pair str str)))) -> HdrCache
-    (match hc
-      ((HdrCache hs st prefix jmax a n bl rq memo)
-       (if (or (eq hdrs rq) (not (pairp hdrs)) (not (eq (cdr hdrs) (keep-alive-hdr-tail))))
-         hc
-         (make-hdrcache hs st prefix jmax a n bl hdrs memo)))))
+  ;; Remember up to two validated HTTP/1.1 header blocks (<= 512 B, non-chunked, non-expect-100, keep-alive)
+  ;; for byte-exact reuse on subsequent keep-alive requests; hits return hc unchanged with zero allocation.
+  (def- hc-note-hdr-block ((hc HdrCache) (raw str) (off i64) (hend i64) (hd H1Head)) -> HdrCache
+    (match hd
+      ((H1Head _ _ _ ver authority hdrs cl has-cl chunked ka exp100 _)
+       (match hc
+         ((HdrCache hs st prefix jmax a n bl hm0 hm1 memo)
+          (cond
+            ((or (and (not (null hm0)) (eq hdrs (hdrblockmemo-hdrs hm0)))
+                 (and (not (null hm1)) (eq hdrs (hdrblockmemo-hdrs hm1))))
+             hc)
+            ((or (not ka) chunked exp100 (not (equal ver "HTTP/1.1"))) hc)
+            (t
+             (let* ((le (find-crlf raw off))
+                    (pos (fx+ le 2))
+                    (blen (fx- hend pos)))
+               (if (or (fx< le off) (fx< blen 0) (fx> blen 512))
+                 hc
+                 (make-hdrcache hs st prefix jmax a n bl
+                   (make-hdrblockmemo (sub raw pos hend) authority hdrs cl has-cl ka) hm0 memo))))))))))
 
   ;; The exact-head reuse path never matches a prefix, partial head, body or pipelined buffer.
   (def- (handle-http-head !e) ((fd i64) (raw str) (off i64) (hend i64) (handled i64) (wall-off-s i64)
@@ -882,13 +923,13 @@
     -> bool (!io !fs-ro !e)
     (match opts
       ((WebServerOpts _ _ _ _ tmo max-body _ _)
-       (match (parse-h1-at raw off hend (hdrcache-req-hdrs hc))
+       (match (parse-h1-at raw off hend (hdrcache-hm0 hc) (hdrcache-hm1 hc))
         ((res/Err st) (fail-http fd sb tmo st))
         ((res/Ok hd)
          (match hd
-           ((H1Head _ _ _ _ _ hdrs cl _ chunked _ exp100 body-start)
+           ((H1Head _ _ _ _ _ _ cl _ chunked _ exp100 body-start)
             (let ((next (fx+ body-start cl))
-                  (hc (hc-note-req hc hdrs)))
+                  (hc (hc-note-hdr-block hc raw off hend hd)))
               (cond
                 (chunked (fail-http fd sb tmo 411))
                 ((fx> cl max-body) (fail-http fd sb tmo 413))
@@ -986,7 +1027,7 @@
                 (let (((p (pid sym))
                        (spawn (lambda ()
                                 (conn-loop cfd "" 0 0 wall-off-s opts handler (strbuf-new 512) (strbuf-new 512)
-                                  (make-hdrcache nil 0 "" join-max t nil nil nil nil) 0))
+                                  (make-hdrcache nil 0 "" join-max t nil nil nil nil nil) 0))
                               nil)))
                   (monitor p)
                   (acceptor-loop lfd (put am2 p cfd) cap wall-off-s join-max opts handler)))))))))
