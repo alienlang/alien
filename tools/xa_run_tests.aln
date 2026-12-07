@@ -1730,13 +1730,12 @@
 
 ;; Static benchmark source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-bench-files ()
-  (list "bench/mvg/alien_arm.aln" "bench/mvg/run.aln" "bench/sharm_optics/alien_arm.aln" "bench/sharm_optics/run.aln" "bench/mplan/alien_arm.aln" "bench/mplan/run.aln" "bench/poly2d/alien_arm.aln" "bench/poly2d/run.aln" "bench/gopt/alien_arm.aln" "bench/gopt/run.aln"
+  (list "bench/color_cie/alien_arm.aln" "bench/color_cie/run.aln" "bench/mvg/alien_arm.aln" "bench/mvg/run.aln" "bench/sharm_optics/alien_arm.aln" "bench/sharm_optics/run.aln" "bench/mplan/alien_arm.aln" "bench/mplan/run.aln" "bench/poly2d/alien_arm.aln" "bench/poly2d/run.aln" "bench/gopt/alien_arm.aln" "bench/gopt/run.aln"
         "bench/manifold/alien_arm.aln" "bench/manifold/run.aln"
         "bench/bvp_colloc/alien_arm.aln" "bench/bvp_colloc/run.aln"
         "bench/sat/run.aln" "bench/sat/sat_alien.aln" "bench/sat/dlx_alien.aln" "bench/sat/maxsat_alien.aln"
         "bench/specfn/alien_arm.aln" "bench/specfn/run.aln"
-        "bench/quad_nd/alien_arm.aln" "bench/quad_nd/run.aln"
-        "bench/pcloud/alien_arm.aln" "bench/pcloud/run.aln"
+        "bench/quad_nd/alien_arm.aln" "bench/quad_nd/run.aln" "bench/pcloud/alien_arm.aln" "bench/pcloud/run.aln"
         "bench/robo/alien_arm.aln" "bench/robo/run.aln"
         "bench/pgm/alien_arm.aln" "bench/pgm/run.aln"
         "bench/interp_rbf/alien_arm.aln" "bench/interp_rbf/run.aln"
@@ -1830,7 +1829,7 @@
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
-  (list "tests/exp_mvg_sfm_test.aln" "tests/exp_mvg_sfm_edge_test.aln" "tests/exp_sharm_optics_test.aln" "tests/exp_sharm_optics_edge_test.aln" "tests/exp_mplan_ompl_test.aln" "tests/exp_mplan_ompl_edge_test.aln" "tests/exp_poly2d_bool_test.aln" "tests/exp_poly2d_bool_edge_test.aln" "tests/exp_poly2d_offset_regress_test.aln" "tests/exp_gopt_cmaes_test.aln" "tests/exp_gopt_cmaes_edge_test.aln"
+  (list "tests/exp_color_cie_test.aln" "tests/exp_color_cie_edge_test.aln" "tests/exp_mvg_sfm_test.aln" "tests/exp_mvg_sfm_edge_test.aln" "tests/exp_sharm_optics_test.aln" "tests/exp_sharm_optics_edge_test.aln" "tests/exp_mplan_ompl_test.aln" "tests/exp_mplan_ompl_edge_test.aln" "tests/exp_poly2d_bool_test.aln" "tests/exp_poly2d_bool_edge_test.aln" "tests/exp_poly2d_offset_regress_test.aln" "tests/exp_gopt_cmaes_test.aln" "tests/exp_gopt_cmaes_edge_test.aln"
         "tests/exp_manifold_tsne_test.aln" "tests/exp_manifold_tsne_edge_test.aln" "tests/exp_manifold_review_test.aln"
         "tests/exp_quad_cubature_test.aln" "tests/exp_quad_cubature_edge_test.aln" "tests/exp_bvp_colloc_test.aln" "tests/exp_bvp_colloc_edge_test.aln"
         "tests/exp_specfn_test.aln" "tests/exp_specfn_edge_test.aln"
@@ -2204,7 +2203,8 @@
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cheb")) env-s wd nil)))
 ;; Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
 (def- xrt-wave1-exp-jobs-b (repo env-s wd)
-  (list (xrt-cmd-job "exp-sharm-optics-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sharm_optics")) env-s wd nil)
+  (list (xrt-cmd-job "exp-color-cie-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "color_cie")) env-s wd nil)
+    (xrt-cmd-job "exp-sharm-optics-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sharm_optics")) env-s wd nil)
     (xrt-cmd-job "exp-mvg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "mvg")) env-s wd nil)
     (xrt-cmd-job "exp-mplan-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "mplan")) env-s wd nil)
     (xrt-cmd-job "exp-manifold-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "manifold")) env-s wd nil)
