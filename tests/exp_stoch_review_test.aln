@@ -260,6 +260,49 @@
                         3.958512289422258e-286 3.958512289422258e-286 1.0e-15))
          "R70: large exponents must keep the e^(...) factors accurate to a few ulps"))
 
+;; R71 HIGH-1: past s = sigma^2 T = 700 the GBM variance linearized e^delta as 1 + delta for the low word delta of
+;; 2 mu T + s, which reaches O(ulp(s)) when large 2 mu T and s cancel: negative variances (-46 for true 3.87e-21),
+;; 2 for e, 65 for e^64, and Ok 6154 for the unrepresentable e^6153. The exponent is now summed exactly.
+;; References: 1000-digit decimal evaluation at the exact double inputs.
+(def- test-r71-cancel () -> bool
+  (check (and (moments? (st/stoch-gbm-moments 1.0 -500000009000000064.0 1000000009.0 1.0) 0.0 3.873997628687187e-21
+                        4.5e-16)
+              (moments? (st/stoch-gbm-moments 1.0 -5000000100000000.0 100000001.0 1.0) 0.0 2.718281828459045 4.5e-16)
+              (moments? (st/stoch-gbm-moments 1.0 -500000008000000000.0 1000000008.0 1.0) 0.0 6.235149080811617e27
+                        4.5e-16)
+              (moments? (st/stoch-gbm-moments 1.0 -500020375031.78735 1000020.3748242202 100000.0)
+                        0.0 1.3968807176375048e-37 4.5e-16)
+              (moments? (st/stoch-gbm-moments 1.0 -500000009000000064.0 1000000009.0 0.3) 0.0 7.523982992164214e-7
+                        4.5e-16)
+              (err? (st/stoch-gbm-moments 1.0 -50000000030000000000.0 10000000003.0 1.0)))
+         "R71 HIGH-1: cancelling 2 mu T and sigma^2 T must give the exact GBM variance or fail closed"))
+
+;; R71 MED-1: when 2 mu T overflowed to -inf and sigma^2 T to +inf their f64 sum was NaN (spurious Err) although
+;; T (2 mu + sigma^2) is far below -4000 (true moments 0) or exactly 0 (variance x0^2); a dominant sigma^2 T fails.
+(def- test-r71-overflow () -> bool
+  (check (and (moments? (st/stoch-gbm-moments 1.0 -1.0e308 1.4142135623730951e154 1.0) 0.0 0.0 0.0)
+              (moments? (st/stoch-gbm-moments 2.771208434899787e-71 -6.845620840763372e210 1.1023747968367937e98
+                                              4.725585643620553e166) 0.0 0.0 0.0)
+              (moments? (st/stoch-gbm-moments 1.0 -2.0 2.0 1.0e308) 0.0 1.0 0.0)
+              (moments? (st/stoch-gbm-moments 3.0 -2.0 2.0 1.0e308) 0.0 9.0 0.0)
+              (err? (st/stoch-gbm-moments 1.0 -1.0e300 1.0e200 1.0e10)))
+         "R71 MED-1: overflowing 2 mu T and sigma^2 T must not make NaN of a representable GBM variance"))
+
+;; True iff an Ok moment pair is exactly (+0.0 . +0.0), sign bits included.
+(def- pos-zeros? ((v (r/Result (pair f64 f64) str))) -> bool
+  (match v ((r/Ok p) (and (= (f64->bits (car p)) 0) (= (f64->bits (cdr p)) 0))) ((r/Err _) nil)))
+
+;; R71 LOW-1: once |hi| >= 2^52 the low word of mu T or k T can exceed 1, so 1 + lo or 1 - lo turned the underflowed
+;; +0.0 of a non-negative moment into -0.0 (GBM mean and variance in every branch, CIR variance, birth-death moments).
+(def- test-r71-sign () -> bool
+  (check (and (= (f64->bits (car (ok (st/stoch-gbm-moments 1.0 -500000009000000064.0 1000000009.0 0.3)))) 0)
+              (pos-zeros? (st/stoch-gbm-moments 1.9643955623186476e163 -5.109381098194517e153 1.0e-10 0.7))
+              (pos-zeros? (st/stoch-gbm-moments 1.0 -2.334985142584811e32 1.0 3.3))
+              (pos-zeros? (st/stoch-gbm-moments 1.0e-300 -5.000000000059e25 10000000000059.0 1.0))
+              (= (f64->bits (cdr (ok (st/stoch-cir-moments 0.0 2.4163201503873687e123 0.0 1.0 0.3)))) 0)
+              (pos-zeros? (st/stoch-birth-death-moments 5 0.0 4.7888391553425614e275 2.970539749864851e-5)))
+         "R71 LOW-1: underflowed non-negative moments must be +0.0"))
+
 ;; Network producing species 1 at a Hill rate catalysed by species 0 (whose count stays fixed).
 (def- hill-source ((vm f64) (km f64) (n f64) (lim st/StochLimits)) -> st/SsaNetwork
   (ok (st/ssa-network 2 (vec (ok (st/ssa-reaction (ssa/Hill vm km n 0) (i64-vec-make 1 1) (i64-vec-make 1 1)))) lim)))
@@ -317,6 +360,9 @@
     (test-r69-underflow)
     (test-r69-extremes)
     (test-r70-exponents)
+    (test-r71-cancel)
+    (test-r71-overflow)
+    (test-r71-sign)
     (test-r69-hill lim)
     (test-r69-fpt lim)
     "STOCH_REVIEW_OK H1=PASS M1=PASS M2=PASS M4=PASS L1=PASS L2=PASS"))
