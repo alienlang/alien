@@ -2879,7 +2879,13 @@ export function xaAirOptLSbposRtGatedP(rtn: unknown): unknown {
                                                   al_equal(rtn, "rt_ffi_write_leb128") ||
                                                   (
                                                     al_equal(rtn, "rt_ffi_write_zigzag") ||
-                                                    (al_equal(rtn, "rt_ffi_write_zigzag_from") || al_equal(rtn, "rt_ffi_write_zigzag_array"))
+                                                    (
+                                                      al_equal(rtn, "rt_ffi_write_zigzag_from") ||
+                                                      (
+                                                        al_equal(rtn, "rt_ffi_write_zigzag_array") ||
+                                                        (al_equal(rtn, "rt_ffi_write_bytes") || al_equal(rtn, "rt_ffi_write_i64_dec"))
+                                                      )
+                                                    )
                                                   )
                                                 )
                                               )
@@ -3036,7 +3042,7 @@ export function xaAirOptLSbposSafeOpP(op: unknown): unknown {
         )
       );
     } else if ((c2 === 109n)) {
-      return (al_equal(op, "l.mul") || al_equal(op, "l.mul.ovf"));
+      return (al_equal(op, "l.mul") || (al_equal(op, "l.mul.ovf") || al_equal(op, "l.memcpy")));
     } else if ((c2 === 110n)) {
       return (
         al_equal(op, "l.ne") ||
@@ -3238,6 +3244,8 @@ export function xaAirOptLSbposRtNzArgs(rtn: unknown, args: unknown, zeroM: unkno
     al_equal(rtn, "rt_ffi_write_f64") ||
     al_equal(rtn, "rt_ffi_write_leb128") ||
     al_equal(rtn, "rt_ffi_write_zigzag") ||
+    al_equal(rtn, "rt_ffi_write_bytes") ||
+    al_equal(rtn, "rt_ffi_write_i64_dec") ||
     al_equal(rtn, "rt_ffi_ptr_add"))) {
     return mapPut(nzM, p1, true);
   } else {
@@ -3275,7 +3283,13 @@ export function xaAirOptLSbposRtFixRetP(rtn: unknown): unknown {
                             al_equal(rtn, "rt_ffi_write_zigzag_from") ||
                             (
                               al_equal(rtn, "rt_ffi_write_zigzag_array") ||
-                              (al_equal(rtn, "rt_ffi_find_json_special") || al_equal(rtn, "rt_ffi_skip_json_ws"))
+                              (
+                                al_equal(rtn, "rt_ffi_write_bytes") ||
+                                (
+                                  al_equal(rtn, "rt_ffi_write_i64_dec") ||
+                                  (al_equal(rtn, "rt_ffi_find_json_special") || al_equal(rtn, "rt_ffi_skip_json_ws"))
+                                )
+                              )
                             )
                           )
                         )

@@ -144,9 +144,10 @@
       (if (equal (wt/webreq-method req) "HEAD")
         (wt/make-webresp (wt/webresp-status w) (wt/webresp-headers w) nil (wt/RespEmpty) nil) w)))
 
-  (def- with-env ((env wt/ReqEnv) (entropy mvc/MvcEntropy) (principal str)) -> wt/ReqEnv
+  ;; Keep the principal for existing callers, but attest only identities verified by dispatch.
+  (def- with-env ((env wt/ReqEnv) (entropy mvc/MvcEntropy) (principal str) (verified bool)) -> wt/ReqEnv
     (wt/make-reqenv (wt/reqenv-now-unix env) (wt/reqenv-now-ms env) (mvc/mvcentropy-csp-nonce entropy)
-      (not (equal principal "")) principal (wt/reqenv-tenant env)))
+      (and verified (not (equal principal ""))) principal (wt/reqenv-tenant env)))
 
   (def- set-cookie-p ((hs (list (pair str str)))) -> bool
     (and (not (null hs))
@@ -291,8 +292,9 @@
 
   ;; Keep the action's principal, session and rendered CSRF token in sync.
   (def- ready-session-context ((cfg sess/SessionCfg) (ctx mvc/MvcCtx) (s mvc/SessionData)
-      (user (? mvc/AuthUser))) -> (res/Result mvc/MvcCtx wt/WebErr)
-    (let* ((env (with-env (mvc/mvcctx-env ctx) (mvc/mvcctx-entropy ctx) (if (null user) "" (str (mvc/authuser-id user)))))
+      (user (? mvc/AuthUser)) (verified bool)) -> (res/Result mvc/MvcCtx wt/WebErr)
+    (let* ((env (with-env (mvc/mvcctx-env ctx) (mvc/mvcctx-entropy ctx)
+                  (if (null user) "" (str (mvc/authuser-id user))) verified))
            (ready (mvc/mvcctx-with-env (mvc/mvcctx-with-user (mvc/mvcctx-with-session ctx s) user) env)))
       (match (sess/session-refresh-csrf cfg ready)
         ((res/Ok out) (res/Ok out))
@@ -305,27 +307,28 @@
       ((res/Ok s)
        (if (equal (mvc/sessiondata-sid s) (mvc/sessiondata-sid (mvc/mvcctx-session ctx)))
          (res/Err (wt/WebErrInternal "Session could not be rotated"))
-         (ready-session-context cfg ctx s nil)))))
+         (ready-session-context cfg ctx s nil nil)))))
 
   ;; Only an authoritative rejection can recover anonymously, and only for safe requests.
   (def- (session-context !e) ((cfg MvcDispatchCfg) (ctx mvc/MvcCtx) (p PreBody)
       (lookup (fn (mvc/SessionData) (res/Result mvc/AuthUser wt/WebErr) !e))) -> (res/Result mvc/MvcCtx wt/WebErr) !e
     (let* ((req (mvc/mvcctx-req ctx)) (cfg-s (mvcdispatchcfg-session cfg)) (s (mvc/mvcctx-session ctx))
+           (mode (mvcdispatchcfg-session-mode cfg)) (verified (eq mode 'epoch-checked))
            (mut (or (mutating-p (wt/webreq-method req)) (mutating-p (mvc/mvcctx-effective-method ctx)))))
-      (match (verify-session-user s (mvcdispatchcfg-session-mode cfg) lookup)
+      (match (verify-session-user s mode lookup)
         ((res/Err e)
          (match e
            ((wt/WebErrForbidden _) (if mut (res/Err e) (recover-session-context cfg-s ctx)))
            (_ (res/Err e))))
         ((res/Ok user)
          (if (not mut)
-           (ready-session-context cfg-s ctx s user)
+           (ready-session-context cfg-s ctx s user verified)
            (let ((form (if (form-kind-p (prebody-body-kind p)) (mvc/mvcctx-body-params ctx) (core/rawparams-empty))))
              (match (sess/session-csrf-check-and-remask cfg-s s req form (mvc/mvcctx-entropy ctx) (prebody-origin-ok p))
                ((res/Err e) (res/Err e))
                ((res/Ok fresh-csrf)
                 (let* ((env (with-env (mvc/mvcctx-env ctx) (mvc/mvcctx-entropy ctx)
-                              (if (null user) "" (str (mvc/authuser-id user)))))
+                              (if (null user) "" (str (mvc/authuser-id user))) verified))
                        (ready (mvc/mvcctx-with-env (mvc/mvcctx-with-user (mvc/mvcctx-with-session ctx s) user) env)))
                   (res/Ok (mvc/mvcctx-with-csrf-token ready fresh-csrf)))))))))))
 
@@ -354,7 +357,7 @@
                     (_ (params/params-parse-body req)))
              ((res/Err e) (parameter-error e))
              ((res/Ok body)
-              (let ((ready (mvc/make-mvcctx req (with-env env entropy subject) entropy policy (prebody-method p)
+              (let ((ready (mvc/make-mvcctx req (with-env env entropy subject t) entropy policy (prebody-method p)
                              (mvc/mvcctx-path-params ctx) (mvc/mvcctx-query-params ctx) body (mvc/mvcctx-session ctx) nil "")))
                 (finish-action (funcall action rid ready) s-cfg ready nonce 0))))))
         (match (read-session s-cfg req entropy p now)

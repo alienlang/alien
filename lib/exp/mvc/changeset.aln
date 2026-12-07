@@ -9,7 +9,7 @@
     cs-new cs-for-create cs-for-update cs-add-error cs-valid-p cs-errors-for cs-has-error-p
     cs-data cs-errors cs-model-tag cs-op-kind cs-expected-ver
     validate-required validate-length validate-utf8-length validate-range-i64 validate-inclusion
-    validate-format validate-custom utf8-length cs-errors->json)
+    validate-format validate-custom utf8-length cs-errors->json cs-errors->json-redacted)
 
   (import result :as res)
   (import exp.mvc.core :as core)
@@ -220,10 +220,25 @@
              ((sb4 !strbuf) (push-msgs! sb3 (if (null ms) nil ms) t)))
         (push-fields! (strbuf-push-byte! sb4 93) (cdr ks) g nil))))
 
-  ;; Canonical RFC 8259 error document {"errors":{"field":["msg",...],...}}: fields in bytewise order, messages in
-  ;; insertion order, all strings escaped by exp.json/quote-str, written into one !strbuf.
-  (def (cs-errors->json a) ((cs (core/Changeset a))) -> str
-    (let* ((g (group-errors (core/changeset-errors cs) (map)))
+  ;; Canonical error document: bytewise field order and insertion order within each field.
+  (def- errors-json ((es (list core/FieldErr))) -> str
+    (let* ((g (group-errors es (map)))
            ((sb !strbuf) (strbuf-push-str! (strbuf-new 64) "{\"errors\":{"))
            ((sb1 !strbuf) (push-fields! sb (map-keys g) g t)))
-      (strbuf-to-str (strbuf-push-str! sb1 "}}")))))
+      (strbuf-to-str (strbuf-push-str! sb1 "}}"))))
+
+  ;; Render the original validation messages for callers without secret inputs.
+  (def (cs-errors->json a) ((cs (core/Changeset a))) -> str
+    (errors-json (core/changeset-errors cs)))
+
+  ;; Replace both names and messages for secret fields; custom messages may contain the rejected value.
+  (def- redact-errors ((es (list core/FieldErr)) (secrets (list str)) (acc (list core/FieldErr))) -> (list core/FieldErr)
+    (if (null es) (reverse acc)
+      (let ((e (car es)))
+        (redact-errors (cdr es) secrets
+          (cons (if (member-str-p (core/fielderr-field e) secrets)
+                  (core/make-fielderr "_redacted" "invalid" "is invalid") e) acc)))))
+
+  ;; Render validation failures without revealing secret field names or their rejected values.
+  (def (cs-errors->json-redacted a) ((cs (core/Changeset a)) (secret-names (list str))) -> str
+    (errors-json (redact-errors (core/changeset-errors cs) secret-names nil))))

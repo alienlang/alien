@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 77 fns, 2 structs | 0 effectful]
+% [Alien pure view (erlang) | 74 fns, 2 structs | 0 effectful]
 -module(acr_tls_crypto).
--export([bytes_ct_eq/2, ascii_lower_byte/1, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, tls_cipher_key_len/1, tls_cipher_hash_len/1, tls_hash/2, tls_th/2, tls_hmac/3, tls_traffic_key/2, tls_traffic_iv/2, tls_key_cipher/1, hkdf_extract_h/3, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_h/5, hkdf_expand_label_impl/4, derive_secret_h/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, sha384_impl/1, hmac_sha384_impl/2, ed_identity/0, ed_table_store/3, ed_table_entry/3, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
+-export([bytes_ct_eq/2, ascii_lower_byte/1, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, tls_cipher_key_len/1, tls_cipher_hash_len/1, tls_hash/2, tls_th/2, tls_hmac/3, tls_traffic_key/2, tls_traffic_iv/2, tls_key_cipher/1, hkdf_extract_h/3, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_h/5, hkdf_expand_label_impl/4, derive_secret_h/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, sha384_impl/1, hmac_sha384_impl/2, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
 
 %% Represent an unsigned 64-bit word as two independent fixnum lanes.
 -record(word64, {hi, lo}).
@@ -334,30 +334,6 @@ hmac_sha384_impl(Key, Msg) ->
     end,
     Kb = (K ++ zero_bytes(al_wrap((128 - al_len(K))))),
     sha384_impl((xor_const_bytes(Kb, 92, 127, nil) ++ sha384_impl((xor_const_bytes(Kb, 54, 127, nil) ++ Msg)))).
-
-%% Ed25519 identity point.
-% -spec ed_identity() -> list(field()).
-ed_identity() ->
-    [fp_small(0), fp_small(1), fp_small(1), fp_small(0)].
-
-%% Copy the four 5-limb coordinates of one point into its 20-limb slot of a flat table.
-% -spec ed_table_store(list(integer()), list(field()), integer()) -> list(integer()).
-ed_table_store(Tbl, Pt, Base) ->
-    Tbl_1 = ed_table_store_field(Tbl, al_nth(0, Pt), Base),
-    Tbl_2 = ed_table_store_field(Tbl_1, al_nth(1, Pt), al_wrap((Base + 5))),
-    Tbl_3 = ed_table_store_field(Tbl_2, al_nth(2, Pt), al_wrap((Base + 10))),
-    ed_table_store_field(Tbl_3, al_nth(3, Pt), al_wrap((Base + 15))).
-
-%% Read [digit]P; secret digits use the full masked scan, public ones a direct index.
-% -spec ed_table_entry(list(integer()), integer(), boolean()) -> list(field()).
-ed_table_entry(Tbl, Digit, Secret) ->
-    M = ed_table_masks(Digit, Secret),
-    [
-        ed_table_coord(Tbl, M, Digit, 0),
-        ed_table_coord(Tbl, M, Digit, 5),
-        ed_table_coord(Tbl, M, Digit, 10),
-        ed_table_coord(Tbl, M, Digit, 15)
-    ].
 
 %% Expand Ed25519 secret: returns (cons scalar prefix).
 % -spec ed_expand_secret(string()) -> {string(), string()}.
@@ -893,13 +869,6 @@ al_len(B) when is_binary(B) -> byte_size(B).
 
 al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
 al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
-
-al_nth(I, L) when is_list(L), I >= 0 ->
-    case I < length(L) of
-        true -> lists:nth(I + 1, L);
-        false -> nil
-    end;
-al_nth(_, _) -> nil.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

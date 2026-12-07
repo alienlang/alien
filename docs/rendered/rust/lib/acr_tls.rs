@@ -1,99 +1,5 @@
-// [Alien pure view (rust) | 177 fns, 3 structs | 70 effectful]
+// [Alien pure view (rust) | 163 fns, 3 structs | 70 effectful]
 // effects: spawn=3
-// Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
-// panics past the i128 range, and an integer literal outside it is a compile error.
-pub type AlienInt = i128;
-pub fn al_int_add(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
-    a.into().checked_add(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
-}
-pub fn al_int_sub(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
-    a.into().checked_sub(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
-}
-pub fn al_int_mul(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
-    a.into().checked_mul(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
-}
-// Alien `num` is any number: an exact integer or an f64; mixing the two in arithmetic or a comparison panics,
-// as Alien raises a type error.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AlienNum {
-    Int(AlienInt),
-    F64(f64),
-}
-impl From<i32> for AlienNum {
-    fn from(x: i32) -> Self {
-        AlienNum::Int(x as AlienInt)
-    }
-}
-impl From<i64> for AlienNum {
-    fn from(x: i64) -> Self {
-        AlienNum::Int(x as AlienInt)
-    }
-}
-impl From<i128> for AlienNum {
-    fn from(x: i128) -> Self {
-        AlienNum::Int(x)
-    }
-}
-impl From<f64> for AlienNum {
-    fn from(x: f64) -> Self {
-        AlienNum::F64(x)
-    }
-}
-impl PartialOrd for AlienNum {
-    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
-        match (self, o) {
-            (AlienNum::Int(a), AlienNum::Int(b)) => a.partial_cmp(b),
-            (AlienNum::F64(a), AlienNum::F64(b)) => a.partial_cmp(b),
-            _ => panic!("Alien num comparison: cannot mix int and f64"),
-        }
-    }
-}
-impl std::fmt::Display for AlienNum {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AlienNum::Int(v) => write!(f, "{}", v),
-            AlienNum::F64(v) => write!(f, "{:?}", v),
-        }
-    }
-}
-pub fn al_num_from<T: Into<AlienNum>>(x: T) -> AlienNum {
-    x.into()
-}
-pub fn al_num_arith(a: AlienNum, b: AlienNum, op: char) -> AlienNum {
-    match (a, b) {
-        (AlienNum::Int(x), AlienNum::Int(y)) => AlienNum::Int(match op { '+' => al_int_add(x, y), '-' => al_int_sub(x, y), _ => al_int_mul(x, y) }),
-        (AlienNum::F64(x), AlienNum::F64(y)) => AlienNum::F64(match op { '+' => x + y, '-' => x - y, _ => x * y }),
-        _ => panic!("Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)"),
-    }
-}
-pub fn al_num_add(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
-    al_num_arith(a.into(), b.into(), '+')
-}
-impl std::ops::Add for AlienNum {
-    type Output = AlienNum;
-    fn add(self, o: AlienNum) -> AlienNum {
-        al_num_arith(self, o, '+')
-    }
-}
-pub fn al_num_sub(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
-    al_num_arith(a.into(), b.into(), '-')
-}
-impl std::ops::Sub for AlienNum {
-    type Output = AlienNum;
-    fn sub(self, o: AlienNum) -> AlienNum {
-        al_num_arith(self, o, '-')
-    }
-}
-pub fn al_num_mul(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
-    al_num_arith(a.into(), b.into(), '*')
-}
-impl std::ops::Mul for AlienNum {
-    type Output = AlienNum;
-    fn mul(self, o: AlienNum) -> AlienNum {
-        al_num_arith(self, o, '*')
-    }
-}
-
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -542,198 +448,45 @@ pub mod acr_tls {
         sha512_impl(msg)
     }
 
-    /// Compute v^((p-5)/8) using 251 squares and 11 general products.
-    // local
-    fn ed_pow22523(v: Field) -> Field {
-        fp_mul(fp_squares(head(fp_chain250(v)), 2), v)
-    }
-
-    /// Ed25519 base point in extended coordinates (x, y, z, t).
-    // local
-    fn ed_b() -> Vec<Field> {
-        vec![ed_bx(), ed_by(), fp_small(1), fp_mul(ed_bx(), ed_by())]
-    }
-
-    /// Ed25519 extended point addition.
-    // local
-    fn ed_point_add(p1: Vec<Field>, p2: Vec<Field>) -> Vec<Field> {
-        let x1 = nth(0, p1);
-        let y1 = nth(1, p1);
-        let z1 = nth(2, p1);
-        let t1 = nth(3, p1);
-        let x2 = nth(0, p2);
-        let y2 = nth(1, p2);
-        let z2 = nth(2, p2);
-        let t2 = nth(3, p2);
-        let a = fp_mul(fp_sub(y1, x1), fp_sub(y2, x2));
-        let b = fp_mul(fp_add(y1, x1), fp_add(y2, x2));
-        let c = fp_mul(ed_d2(), fp_mul(t1, t2));
-        let zz = fp_mul(z1, z2);
-        let dd = fp_add(zz, zz);
-        let e = fp_sub(b, a);
-        let f = fp_sub(dd, c);
-        let g = fp_add(dd, c);
-        let hv = fp_add(b, a);
-        let x3 = fp_mul(e, f);
-        let y3 = fp_mul(g, hv);
-        let t3 = fp_mul(e, hv);
-        let z3 = fp_mul(f, g);
-        vec![x3, y3, z3, t3]
-    }
-
-    /// Double an extended Edwards point (a = -1) using four squares and four products.
-    // local
-    fn ed_point_double(p: Vec<Field>) -> Vec<Field> {
-        let x = nth(0, p);
-        let y = nth(1, p);
-        let z = nth(2, p);
-        let a = fp_square(x);
-        let b = fp_square(y);
-        let z2 = fp_square(z);
-        let c = fp_add(z2, z2);
-        let d = fp_sub(fp_small(0), a);
-        let e = fp_sub(fp_sub(fp_square(fp_add(x, y)), a), b);
-        let g = fp_add(d, b);
-        let f = fp_sub(g, c);
-        let h = fp_sub(d, b);
-        vec![fp_mul(e, f), fp_mul(g, h), fp_mul(f, g), fp_mul(e, h)]
-    }
-
-    /// Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
-    // local
-    fn ed_table_fill(tbl: [i64; 320], p: Vec<Field>, prev: Vec<Field>, j: i64) -> [i64; 320] {
-        if (j == 16) {
-            tbl
-        } else {
-            let cur = (if (j == 2) { ed_point_double(p) } else { ed_point_add(prev, p) });
-            let tbl_2: [i64; 320] = ed_table_store(tbl, cur, al_wrap((j * 20)));
-            ed_table_fill(tbl_2, p, cur, al_wrap((j + 1)))
-        }
-    }
-
-    /// Precompute [0]P..[15]P as one 320-limb table for the radix-16 fixed-window multiplication.
-    // local
-    fn ed_table(p: Vec<Field>) -> [i64; 320] {
-        let tbl: [i64; 320] = ed_table_store(vec![0; (320) as usize], ed_identity(), 0);
-        let tbl_2: [i64; 320] = ed_table_store(tbl, p, 20);
-        ed_table_fill(tbl_2, p, p, 2)
-    }
-
-    /// Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
-    // local
-    fn ed_window_loop(scalar: String, tbl: [i64; 320], secret: bool, w: i64, acc: Vec<Field>) -> Vec<Field> {
-        if (w < 0) {
-            acc
-        } else {
-            let d = ((al_at(scalar, (w >> 1)) >> (al_wrap(((w & 1) << 2)) & 63)) & 15);
-            let acc_2 = ed_point_double(ed_point_double(ed_point_double(ed_point_double(acc))));
-            ed_window_loop(scalar, tbl, secret, al_wrap((w - 1)), ed_point_add(acc_2, ed_table_entry(tbl, d, secret)))
-        }
-    }
-
-    /// Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
-    // local
-    fn ed_scalarmult(scalar: String, tbl: [i64; 320], secret: bool) -> Vec<Field> {
-        ed_window_loop(scalar, tbl, secret, 63, ed_identity())
-    }
-
-    /// Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb precomputed comb.
-    // local
-    fn ed_scalarmult_base(s: String) -> Vec<Field> {
-        let st = ed_comb_mul5(s);
-        vec![
-            make_field(al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), al_at(st, 4)),
-            make_field(al_at(st, 5), al_at(st, 6), al_at(st, 7), al_at(st, 8), al_at(st, 9)),
-            make_field(al_at(st, 10), al_at(st, 11), al_at(st, 12), al_at(st, 13), al_at(st, 14)),
-            make_field(al_at(st, 15), al_at(st, 16), al_at(st, 17), al_at(st, 18), al_at(st, 19))
-        ]
-    }
-
-    /// The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
-    /// [L]B = identity.
+    /// The fixed-base comb and flat-limb Straus verifier must agree, including [L]B = identity and non-zero k.
     // local
     fn ed_window_self_check() -> bool {
-        let tbl = ed_table(ed_b());
         let k = concat(bytes_u64(-1), bytes_u64(81985529216486895), zero_bytes(15), bytes_byte(15));
-        let k2 = concat(bytes_u64(-1), bytes_u64(-1), bytes_u64(-1), bytes_u64(9223372036854775807));
         let lb = decimal_to_le32("7237005577332262213973186563042994240857116359379907606001950938285454250989");
-        let kb = ed_encode_point(ed_scalarmult(k, tbl, true));
-        (
-            (kb == ed_encode_point(ed_scalarmult(k, tbl, None))) &&
-            (
-                (kb == ed_encode_point(ed_scalarmult_base(k))) &&
-                (
-                    (ed_encode_point(ed_scalarmult(k2, tbl, None)) == ed_encode_point(ed_scalarmult_base(k2))) &&
-                    (
-                        (ed_encode_point(ed_scalarmult(lb, tbl, true)) == ed_encode_point(ed_identity())) &&
-                        (ed_encode_point(ed_scalarmult_base(lb)) == ed_encode_point(ed_identity()))
-                    )
-                )
-            )
-        )
+        let id_enc = concat(bytes_byte(1), zero_bytes(31));
+        let one = concat(bytes_byte(1), zero_bytes(31));
+        let b_enc = ed_base_encode5(one);
+        let kb_enc = ed_base_encode5(k);
+        let b_pt = ed_decode_valid5(b_enc);
+        let kb_pt = ed_decode_valid5(kb_enc);
+        if (!b_pt.is_none()) {
+            if (!kb_pt.is_none()) {
+                if (ed_base_encode5(lb) == id_enc) {
+                    if al_truthy(&(ed_verify_flat5(kb_pt, b_pt, k, zero_bytes(32)))) {
+                        ed_verify_flat5(b_pt, kb_pt, concat(bytes_byte(1), zero_bytes(31)), zero_bytes(32))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     }
 
-    /// ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
+    /// ed-point-status5 accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
     /// y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
     /// or has no known discrete log), so this white-box check is what keeps the canonical-y rule mutation-tested.
     // local
     fn ed_decode_self_check() -> bool {
         (
-            (!(ed_decode_point(concat(bytes_byte(3), zero_bytes(31)))).is_none()) &&
-            ed_decode_point(decimal_to_le32("57896044618658097711785492504343953926634992332820282019728792003956564819952")).is_none()
+            (!(al_eq(ed_point_status5(concat(bytes_byte(3), zero_bytes(31))), sym("invalid")))) &&
+            al_eq(ed_point_status5(decimal_to_le32("57896044618658097711785492504343953926634992332820282019728792003956564819952")), sym("invalid"))
         )
-    }
-
-    /// Encode Ed25519 point to 32 bytes.
-    // local
-    fn ed_encode_point(pt: Vec<Field>) -> String {
-        let x = nth(0, pt);
-        let y = nth(1, pt);
-        let z = nth(2, pt);
-        let zi = fp_inv(z);
-        let xn = fp_to_bytes(fp_mul(x, zi));
-        let yn = fp_mul(y, zi);
-        let enc = fp_to_bytes(yn);
-        concat((&enc[0..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte((al_at(enc, 31) | al_wrap(((al_at(xn, 0) & 1) << 7)))))
-    }
-
-    /// Only public point validation uses this field equality helper.
-    // local
-    fn fp_eq(a: Field, b: Field) -> bool {
-        (fp_to_bytes(a) == fp_to_bytes(b))
-    }
-
-    /// Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding.
-    // local
-    fn ed_decode_point(s: String) -> P {
-        let result = {
-            let raw_y = concat((&s[0..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte((al_at(s, 31) & 127)));
-            let y = fp_load(raw_y);
-            let x_sign = (al_at(s, 31) & 128);
-            if (!(raw_y == fp_to_bytes(y))) {
-                None
-            } else {
-                let y2 = fp_mul(y, y);
-                let num = fp_sub(y2, fp_small(1));
-                let den = fp_add(fp_mul(ed_d(), y2), fp_small(1));
-                let v2 = fp_mul(den, den);
-                let v3 = fp_mul(v2, den);
-                let v7 = fp_mul(fp_mul(v3, v3), den);
-                let x = fp_mul(fp_mul(num, v3), ed_pow22523(fp_mul(num, v7)));
-                let check = fp_mul(den, fp_mul(x, x));
-                let x_2 = (if al_truthy(&(fp_eq(check, num))) { x } else { (if al_truthy(&(fp_eq(check, fp_sub(fp_small(0), num)))) { fp_mul(x, ed_sqrt_minus_one()) } else { None }) });
-                if x_2.is_none() {
-                    None
-                } else if (al_truthy(&(fp_eq(x_2, fp_small(0)))) && (!(x_sign == 0))) {
-                    None
-                } else {
-                    let x_3 = (if (((al_at(fp_to_bytes(x_2), 0) & 1) == 0) && (!(x_sign == 0))) { fp_sub(fp_small(0), x_2) } else { (if (((al_at(fp_to_bytes(x_2), 0) & 1) == 1) && (x_sign == 0)) { fp_sub(fp_small(0), x_2) } else { x_2 }) });
-                    vec![x_3, y, fp_small(1), fp_mul(x_3, y)]
-                }
-            }
-        };
-        debug_assert!(al_truthy(&(vec![field])));
-        result
     }
 
     /// Compute Ed25519 public key from seed with the constant-time flat-limb base-point multiplication.
@@ -754,8 +507,8 @@ pub mod acr_tls {
     }
 
     /// Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
-    /// (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
-    /// table and the masked fixed-window lookup, so no table read depends on a key bit; S = r + k*a mod L uses the
+    /// (pub given), which saves one of the two secret scalar multiplications per signature. Both use the flat-limb
+    /// masked radix-16 comb, so no table read depends on a key bit; S = r + k*a mod L uses the
     /// constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
     // local
     fn ed_sign_core(seed: String, pub_: Option<String>, msg: String) -> String {
@@ -772,31 +525,6 @@ pub mod acr_tls {
         concat(r_enc, sv)
     }
 
-    /// Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding.
-    // local
-    fn ed_small_order(p: Vec<Field>) -> bool {
-        let q = ed_point_double(p);
-        let q_2 = ed_point_double(q);
-        let q_3 = ed_point_double(q_2);
-        if al_truthy(&(fp_eq(nth(0, q_3), fp_small(0)))) {
-            fp_eq(nth(1, q_3), nth(2, q_3))
-        } else {
-            None
-        }
-    }
-
-    /// Compare two extended points projectively without computing two field inverses.
-    // local
-    fn ed_point_eq(a: Vec<Field>, b: Vec<Field>) -> bool {
-        let az = nth(2, a);
-        let bz = nth(2, b);
-        if al_truthy(&(fp_eq(fp_mul(nth(0, a), bz), fp_mul(nth(0, b), az)))) {
-            fp_eq(fp_mul(nth(1, a), bz), fp_mul(nth(1, b), az))
-        } else {
-            None
-        }
-    }
-
     /// Verify the exact (uncofactored) RFC 8032 equation using canonical inputs and rejecting torsion-only points.
     pub fn ed25519_verify(pub_: String, msg: String, sig: String) -> bool {
         if ((!(pub_.len() == 32)) || (!(sig.len() == 64))) {
@@ -807,18 +535,13 @@ pub mod acr_tls {
                 None
             } else {
                 let r_bytes = (&sig[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let r = ed_decode_point(r_bytes);
-                let a = ed_decode_point(pub_);
-                if (r.is_none() ||
-                    a.is_none() ||
-                    al_truthy(&(ed_small_order(r))) ||
-                    al_truthy(&(ed_small_order(a)))) {
+                let r = ed_decode_valid5(r_bytes);
+                let a = ed_decode_valid5(pub_);
+                if (r.is_none() || a.is_none()) {
                     None
                 } else {
                     let k = ed_hash_to_scalar(sha512(concat(r_bytes, pub_, msg)));
-                    let sb = ed_scalarmult_base(sv);
-                    let ka = ed_scalarmult(k, ed_table(a), None);
-                    ed_point_eq(sb, ed_point_add(r, ka))
+                    ed_verify_flat5(r, a, sv, k)
                 }
             }
         }
