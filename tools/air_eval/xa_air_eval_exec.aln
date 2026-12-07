@@ -885,7 +885,18 @@
     ((> a b) -1)
     (t 0)))
 
-;; Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
+;; Computes single-lane SIMD min (`min-p = t`: a < b ? a : b) or max (`min-p = nil`: a > b ? a : b), matching SSE min/max.
+(def xaire-simd-lane-minmax ((ety str) (a any) (b any) (min-p bool))
+  (cond
+    ((or (equal ety "f64") (equal ety "f32"))
+     (let* ((fa (xaire-simd-lane-to-f64 ety a))
+            (fb (xaire-simd-lane-to-f64 ety b))
+            (take-a (and (f64= fa fa) (f64= fb fb) (if min-p (f64< fa fb) (f64> fa fb)))))
+       (if take-a a b)))
+    (min-p (if (< a b) a b))
+    (t (if (> a b) a b))))
+
+;; Applies a binary lane op (`v.add`, `v.mul`, `v.min`, `v.max`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
 (def xaire-simd-map2 ((op str) (ety str) (xs xaae-any-list) (ys xaae-any-list) (acc xaae-any-list)) -> xaae-any-list
   (if (or (null xs) (null ys))
     (reverse acc)
@@ -896,6 +907,8 @@
                ((equal op "v.add") (xaire-simd-lane-add ety a b))
                ((equal op "v.sub") (xaire-simd-lane-sub ety a b))
                ((equal op "v.mul") (xaire-simd-lane-mul ety a b))
+               ((equal op "v.min") (xaire-simd-lane-minmax ety a b t))
+               ((equal op "v.max") (xaire-simd-lane-minmax ety a b nil))
                ((equal op "v.cmpgt") (xaire-simd-lane-cmpgt ety a b))
                (t (xaire-simd-lane-cmpeq ety a b)))))
       (xaire-simd-map2 op ety (cdr xs) (cdr ys) (cons r acc)))))
@@ -1401,7 +1414,7 @@
                                  (values t (xaire-int-wrap iv (xaire-type-bits ety)))))))
                (xaire-finish1 st dsts (xaire-mk-vec ety (xaire-simd-bcast-loop lanes sv nil)) facts))))))
 
-      (("v.add" "v.sub" "v.mul" "v.cmpeq" "v.cmpgt" "v.or" "v.and" "v.xor")
+      (("v.add" "v.sub" "v.mul" "v.min" "v.max" "v.cmpeq" "v.cmpgt" "v.or" "v.and" "v.xor")
        (if (< (xaire-list-len args) 2)
          (xaire-trap "arity" (cat op " expects 2 vectors"))
          (xaire-ok* ((vals (xaire-eval-ops args env mdata vt)))

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 88 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 89 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_be_a64_emit_recv_results_ex/6, xa_be_a64_emit_recv_results/5, xa_be_a64_emit_argv_ptr/4, xa_be_a64_args_all_gpr_p/2, xa_be_a64_emit_call_clo_ex/9, xa_be_a64_emit_call_clo/8, xa_be_a64_emit_call_rt_ex/9, xa_be_a64_emit_call_rt/8, xa_be_a64_emit_sp_addr/3, xa_be_a64_ffi_norm_ty/1, xa_be_a64_ffi_param_ty/1, xa_be_a64_ffi_canon_params_loop/3, xa_be_a64_find_extern_params/2, xa_be_a64_ext_arg_tys_loop/4, xa_be_a64_classify_args/3, xa_be_a64_stack_arg_bytes_loop/3, xa_be_a64_emit_ext_stack_args_loop/10, xa_be_a64_ext_reg_pairs_loop/6, xa_be_a64_emit_ext_reg_args/7, xa_be_a64_emit_call_ext/11, xa_be_a64_emit_scrub_list/3, xa_be_a64_find_scrub_locs/2, xa_be_a64_move_stage_to_dsts/7, xa_be_a64_emit_arena_exit/9, xa_be_a64_emit_catch_enter/4, xa_be_a64_emit_fpr_binop/11, xa_be_a64_op_fpr_reg/4, xa_be_a64_emit_fma_op/11, xa_be_a64_emit_fma/10, xa_be_a64_emit_fcvt/9, xa_be_a64_emit_fcmp_flags/7, xa_be_a64_fcmp_single_cc/1, xa_be_a64_emit_fcmp/8, xa_be_a64_minos_major/1, xa_be_a64_mt_opts_with_lse/2, xa_be_a64_cmod_with_lse/2, xa_be_a64_use_lse_p/1, xa_be_a64_cli_lse_after_dd_p/3, xa_be_a64_cli_lse_p/0, xa_be_a64_emit_atomic/9, xa_be_a64_vec_info/1, xa_be_a64_v_arr_of/1, xa_be_a64_v_mem_wk/1, xa_be_a64_v_src/7, xa_be_a64_v_dst_reg/2, xa_be_a64_v_put/4, xa_be_a64_op_gpr_reg/4, xa_be_a64_v_addr/7, xa_be_a64_emit_v_load/8, xa_be_a64_emit_v_store/7, xa_be_a64_emit_v_broadcast/8, xa_be_a64_simd_lane_step/7, xa_be_a64_simd_lane_loop/8, xa_be_a64_emit_v_lane_op/11, xa_be_a64_v_chk_inst/4, xa_be_a64_v_wide_ty_p/1, xa_be_a64_v_wide_ops_p/2, xa_be_a64_v_neon_mn/2, xa_be_a64_v_op_arr/2, xa_be_a64_emit_v_neon_bin/10, xa_be_a64_emit_v_neon_fma/11, xa_be_a64_emit_v_widen/8, xa_be_a64_emit_v_extract/10, xa_be_a64_v_mask_fold_loop/4, xa_be_a64_emit_v_movemask/8, xa_be_a64_emit_v_neon_reduce/8, xa_be_a64_simd_red_float_step/5, xa_be_a64_simd_red_float_loop/8, xa_be_a64_simd_red_int_loop/8, xa_be_a64_emit_v_reduce/8, xa_be_a64_sys_num/1, xa_be_a64_cmp_op_p/1, xa_be_a64_cmp_op_cc/1, xa_be_a64_emit_select_csel/11, xa_be_a64_sel_arm_kind/4, xa_be_a64_emit_memcpy_unroll/3, xa_be_a64_fold_trunc_imm/2, xa_be_a64_lower_inst/5, xa_be_a64_lower_inst_op/7]).
+-export([xa_be_a64_emit_recv_results_ex/6, xa_be_a64_emit_recv_results/5, xa_be_a64_emit_argv_ptr/4, xa_be_a64_args_all_gpr_p/2, xa_be_a64_emit_call_clo_ex/9, xa_be_a64_emit_call_clo/8, xa_be_a64_emit_call_rt_ex/9, xa_be_a64_emit_call_rt/8, xa_be_a64_emit_sp_addr/3, xa_be_a64_ffi_norm_ty/1, xa_be_a64_ffi_param_ty/1, xa_be_a64_ffi_canon_params_loop/3, xa_be_a64_find_extern_params/2, xa_be_a64_ext_arg_tys_loop/4, xa_be_a64_classify_args/3, xa_be_a64_stack_arg_bytes_loop/3, xa_be_a64_emit_ext_stack_args_loop/10, xa_be_a64_ext_reg_pairs_loop/6, xa_be_a64_emit_ext_reg_args/7, xa_be_a64_emit_call_ext/11, xa_be_a64_emit_scrub_list/3, xa_be_a64_find_scrub_locs/2, xa_be_a64_move_stage_to_dsts/7, xa_be_a64_emit_arena_exit/9, xa_be_a64_emit_catch_enter/4, xa_be_a64_emit_fpr_binop/11, xa_be_a64_op_fpr_reg/4, xa_be_a64_emit_fma_op/11, xa_be_a64_emit_fma/10, xa_be_a64_emit_fcvt/9, xa_be_a64_emit_fcmp_flags/7, xa_be_a64_fcmp_single_cc/1, xa_be_a64_emit_fcmp/8, xa_be_a64_minos_major/1, xa_be_a64_mt_opts_with_lse/2, xa_be_a64_cmod_with_lse/2, xa_be_a64_use_lse_p/1, xa_be_a64_cli_lse_after_dd_p/3, xa_be_a64_cli_lse_p/0, xa_be_a64_emit_atomic/9, xa_be_a64_vec_info/1, xa_be_a64_v_arr_of/1, xa_be_a64_v_mem_wk/1, xa_be_a64_v_src/7, xa_be_a64_v_dst_reg/2, xa_be_a64_v_put/4, xa_be_a64_op_gpr_reg/4, xa_be_a64_v_addr/7, xa_be_a64_emit_v_load/8, xa_be_a64_emit_v_store/7, xa_be_a64_emit_v_broadcast/8, xa_be_a64_simd_lane_step/7, xa_be_a64_simd_lane_loop/8, xa_be_a64_emit_v_lane_op/11, xa_be_a64_v_chk_inst/4, xa_be_a64_v_wide_ty_p/1, xa_be_a64_v_wide_ops_p/2, xa_be_a64_v_neon_mn/2, xa_be_a64_v_op_arr/2, xa_be_a64_emit_v_neon_minmax/10, xa_be_a64_emit_v_neon_bin/10, xa_be_a64_emit_v_neon_fma/11, xa_be_a64_emit_v_widen/8, xa_be_a64_emit_v_extract/10, xa_be_a64_v_mask_fold_loop/4, xa_be_a64_emit_v_movemask/8, xa_be_a64_emit_v_neon_reduce/8, xa_be_a64_simd_red_float_step/5, xa_be_a64_simd_red_float_loop/8, xa_be_a64_simd_red_int_loop/8, xa_be_a64_emit_v_reduce/8, xa_be_a64_sys_num/1, xa_be_a64_cmp_op_p/1, xa_be_a64_cmp_op_cc/1, xa_be_a64_emit_select_csel/11, xa_be_a64_sel_arm_kind/4, xa_be_a64_emit_memcpy_unroll/3, xa_be_a64_fold_trunc_imm/2, xa_be_a64_lower_inst/5, xa_be_a64_lower_inst_op/7]).
 
 %% Lower single- or multi-value call return reception across FPR and GPR/TC lanes, skipping unused MV lanes.
 xa_be_a64_emit_recv_results_ex(Dsts, LocMap, Vmap, Fr, UseCntM, St) ->
@@ -1853,31 +1853,43 @@ xa_be_a64_v_neon_mn(Opstr, Ety) ->
                         false -> 'v-mul'
                     end
                 end;
-                false -> case (Opstr =:= "v.cmpeq") of
-                    true -> case al_truthy(Fl) of
-                        true -> 'v-fcmeq';
-                        false -> 'v-cmeq'
+                false -> case (Opstr =:= "v.min") of
+                    true -> case (al_truthy(Fl) orelse (Ety =:= "i64")) of
+                        true -> nil;
+                        false -> 'v-smin'
                     end;
-                    false -> case (Opstr =:= "v.cmpgt") of
-                        true -> case al_truthy(Fl) of
-                            true -> 'v-fcmgt';
-                            false -> 'v-cmgt'
+                    false -> case (Opstr =:= "v.max") of
+                        true -> case (al_truthy(Fl) orelse (Ety =:= "i64")) of
+                            true -> nil;
+                            false -> 'v-smax'
                         end;
-                        false -> case (Opstr =:= "v.fma") of
+                        false -> case (Opstr =:= "v.cmpeq") of
                             true -> case al_truthy(Fl) of
-                                true -> 'v-fmla';
-                                false -> case (Ety =:= "i64") of
-                                    true -> nil;
-                                    false -> 'v-mla'
-                                end
+                                true -> 'v-fcmeq';
+                                false -> 'v-cmeq'
                             end;
-                            false -> case (Opstr =:= "v.or") of
-                                true -> 'v-orr';
-                                false -> case (Opstr =:= "v.and") of
-                                    true -> 'v-and';
-                                    false -> case (Opstr =:= "v.xor") of
-                                        true -> 'v-eor';
-                                        false -> nil
+                            false -> case (Opstr =:= "v.cmpgt") of
+                                true -> case al_truthy(Fl) of
+                                    true -> 'v-fcmgt';
+                                    false -> 'v-cmgt'
+                                end;
+                                false -> case (Opstr =:= "v.fma") of
+                                    true -> case al_truthy(Fl) of
+                                        true -> 'v-fmla';
+                                        false -> case (Ety =:= "i64") of
+                                            true -> nil;
+                                            false -> 'v-mla'
+                                        end
+                                    end;
+                                    false -> case (Opstr =:= "v.or") of
+                                        true -> 'v-orr';
+                                        false -> case (Opstr =:= "v.and") of
+                                            true -> 'v-and';
+                                            false -> case (Opstr =:= "v.xor") of
+                                                true -> 'v-eor';
+                                                false -> nil
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -1897,6 +1909,66 @@ xa_be_a64_v_op_arr(Opstr, Vty) ->
                 false -> b8
             end;
         false -> xa_be_a64_v_arr_of(Vty)
+    end.
+
+%% Lower `v.min`/`v.max` on f32/f64/i64 lanes via NEON `fcmgt`/`cmgt` + `bsl` so float NaN and -0.0/+0.0 match
+%% scalar `(if (< a b) a b)` / `(if (> a b) a b)` and x86-64 SSE `minps`/`minpd`/`maxps`/`maxpd` bit-for-bit.
+xa_be_a64_emit_v_neon_minmax(MinP, Vty, D0Xloc, OpA, OpB, LocMap, Vmap, Fr, DataMap, St) ->
+    Vi = xa_be_a64_vec_info(Vty),
+    Ety = al_nth(0, Vi),
+    Fl = ((Ety =:= "f64") orelse (Ety =:= "f32")),
+    CmpMn = case al_truthy(Fl) of
+        true -> 'v-fcmgt';
+        false -> 'v-cmgt'
+    end,
+    Arr = xa_be_a64_v_arr_of(Vty),
+    Barr = case (al_nth(3, Vi) > 8) of
+        true -> b16;
+        false -> b8
+    end,
+    Pa = xa_be_a64_v_src(OpA, 30, LocMap, Vmap, Fr, DataMap, St),
+    Pb = xa_be_a64_v_src(OpB, 31, LocMap, Vmap, Fr, DataMap, al_cdr(Pa)),
+    Ra = al_car(Pa),
+    Rb = al_car(Pb),
+    Dx = xa_be_a64_op_fpr_id(D0Xloc),
+    Borrow = (((Dx < 0) orelse (Dx =:= Ra) orelse (Dx =:= Rb)) andalso
+        ((Ra =:= 30) orelse (Rb =:= 30)) andalso
+        ((Ra =:= 31) orelse (Rb =:= 31))),
+    Rm = case ((Dx >= 0) andalso (not (Dx =:= Ra)) andalso (not (Dx =:= Rb))) of
+        true -> Dx;
+        false -> case ((not (Ra =:= 30)) andalso (not (Rb =:= 30))) of
+            true -> 30;
+            false -> case ((not (Ra =:= 31)) andalso (not (Rb =:= 31))) of
+                true -> 31;
+                false -> xa_be_a64_pick_fpr_temp([Dx, 30, 31])
+            end
+        end
+    end,
+    S0 = case al_truthy(Borrow) of
+        true ->
+            _Th1 = al_cdr(Pb),
+            _Th2 = xa_be_a64_emit(['sub-i', 31, 31, 16], _Th1),
+            xa_be_a64_emit(['str-q', Rm, 31, 0], _Th2);
+        false -> al_cdr(Pb)
+    end,
+    S1 = begin
+        _Th1_1 = S0,
+        _Th2_1 = xa_be_a64_emit(
+            case al_truthy(MinP) of
+                true -> [CmpMn, Arr, Rm, Rb, Ra];
+                false -> [CmpMn, Arr, Rm, Ra, Rb]
+            end,
+            _Th1_1
+        ),
+        _Th3 = xa_be_a64_emit(['v-bsl', Barr, Rm, Ra, Rb], _Th2_1),
+        xa_be_a64_v_put(D0Xloc, Rm, Fr, _Th3)
+    end,
+    case al_truthy(Borrow) of
+        true ->
+            _Th1_2 = S1,
+            _Th2_2 = xa_be_a64_emit(['ldr-q', Rm, 31, 0], _Th1_2),
+            xa_be_a64_emit(['add-i', 31, 31, 16], _Th2_2);
+        false -> S1
     end.
 
 %% Lower `v.add`/`v.mul`/`v.cmpeq`/`v.or` as one NEON instruction vD = vA op vB (float lanes keep the a op b order,
@@ -3106,6 +3178,8 @@ xa_be_a64_lower_inst_op(Ins, Ipos, AirFn, Ctx, St, Opstr, C0) ->
                                 false -> case ((Opstr =:= "v.add") orelse
                                     (Opstr =:= "v.sub") orelse
                                     (Opstr =:= "v.mul") orelse
+                                    (Opstr =:= "v.min") orelse
+                                    (Opstr =:= "v.max") orelse
                                     (Opstr =:= "v.cmpeq") orelse
                                     (Opstr =:= "v.cmpgt") orelse
                                     (Opstr =:= "v.or") orelse
@@ -3115,12 +3189,23 @@ xa_be_a64_lower_inst_op(Ins, Ipos, AirFn, Ctx, St, Opstr, C0) ->
                                     OpB = al_nth(1, Args),
                                     Vty_1 = xa_air_v_op_type(OpA, Valtbl),
                                     Mn = xa_be_a64_v_neon_mn(Opstr, al_nth(0, xa_be_a64_vec_info(Vty_1))),
-                                    case (Mn =:= nil orelse Mn =:= []) of
-                                        true -> xa_be_a64_emit_v_lane_op(Opstr, D0Xloc, Vty_1, OpA, OpB, nil, LocMap, Vmap, Fr, DataMap, St);
-                                        false ->
-                                            xa_be_a64_emit_v_neon_bin(
-                                                Mn,
-                                                xa_be_a64_v_op_arr(Opstr, Vty_1),
+                                    case (not (Mn =:= nil orelse Mn =:= [])) of
+                                        true -> xa_be_a64_emit_v_neon_bin(
+                                            Mn,
+                                            xa_be_a64_v_op_arr(Opstr, Vty_1),
+                                            D0Xloc,
+                                            OpA,
+                                            OpB,
+                                            LocMap,
+                                            Vmap,
+                                            Fr,
+                                            DataMap,
+                                            St
+                                        );
+                                        false -> case ((Opstr =:= "v.min") orelse (Opstr =:= "v.max")) of
+                                            true -> xa_be_a64_emit_v_neon_minmax(
+                                                (Opstr =:= "v.min"),
+                                                Vty_1,
                                                 D0Xloc,
                                                 OpA,
                                                 OpB,
@@ -3129,7 +3214,9 @@ xa_be_a64_lower_inst_op(Ins, Ipos, AirFn, Ctx, St, Opstr, C0) ->
                                                 Fr,
                                                 DataMap,
                                                 St
-                                            )
+                                            );
+                                            false -> xa_be_a64_emit_v_lane_op(Opstr, D0Xloc, Vty_1, OpA, OpB, nil, LocMap, Vmap, Fr, DataMap, St)
+                                        end
                                     end;
                                     false -> case (Opstr =:= "v.fma") of
                                         true -> OpA_1 = al_nth(0, Args),

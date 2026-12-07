@@ -2016,7 +2016,10 @@
            (xrt-aln-script repo "tests/air_m6_features_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "air-m6-selfhost" ""
       (vec repo need-cd "air-m6s"
-           (xrt-aln-script repo "tests/air_m6_selfhost.aln" nil) env-s))))
+           (xrt-aln-script repo "tests/air_m6_selfhost.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p10-autovec-v3" ""
+      (vec repo need-cd "p10-autovec-v3"
+           (xrt-aln-script repo "tests/compiler/p10_autovec_v3_test.aln" nil) env-s))))
 
 ;; Build Wave 1 exp-* jobs (first half) to stay under the 150-LOC function cap.
 (def- xrt-wave1-exp-jobs-a (repo env-s wd)

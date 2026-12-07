@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 78 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2014,5 +2014,238 @@ export function xaBeX64EmitCallbackTramps(cbs: unknown, tgtDesc: unknown, fnLblM
   } else {
     return xaBeX64EmitCallbackTrampsLoop(cbs, tgtDesc, fnLblMap, null);
   }
+}
+
+/** Opcode of a 16-byte baseline SSE/SSE2 register-register vector binop, or nil when handled by a multi-op helper. */
+export function xaBeX64VBinopOpc16(opstr: unknown, ety: unknown): unknown {
+  if (al_equal(opstr, "v.add")) {
+    if (al_equal(ety, "f64")) {
+      return 99n;
+    } else if (al_equal(ety, "f32")) {
+      return 169n;
+    } else if (al_equal(ety, "i32")) {
+      return 154n;
+    } else if (al_equal(ety, "i64")) {
+      return 192n;
+    } else if (al_equal(ety, "i8")) {
+      return 179n;
+    } else {
+      return null;
+    }
+  } else if (al_equal(opstr, "v.sub")) {
+    if (al_equal(ety, "f64")) {
+      return 194n;
+    } else if (al_equal(ety, "f32")) {
+      return 198n;
+    } else if (al_equal(ety, "i32")) {
+      return 199n;
+    } else if (al_equal(ety, "i64")) {
+      return 193n;
+    } else {
+      return null;
+    }
+  } else if (al_equal(opstr, "v.mul")) {
+    if (al_equal(ety, "f64")) {
+      return 100n;
+    } else if (al_equal(ety, "f32")) {
+      return 170n;
+    } else {
+      return null;
+    }
+  } else if (al_equal(opstr, "v.min")) {
+    if (al_equal(ety, "f32")) {
+      return 200n;
+    } else if (al_equal(ety, "f64")) {
+      return 201n;
+    } else {
+      return null;
+    }
+  } else if (al_equal(opstr, "v.max")) {
+    if (al_equal(ety, "f32")) {
+      return 202n;
+    } else if (al_equal(ety, "f64")) {
+      return 203n;
+    } else {
+      return null;
+    }
+  } else if (al_equal(opstr, "v.cmpeq")) {
+    if (al_equal(ety, "i8")) {
+      return 82n;
+    } else {
+      return null;
+    }
+  } else if (al_equal(opstr, "v.cmpgt")) {
+    if (al_equal(ety, "i8")) {
+      return 181n;
+    } else if (al_equal(ety, "i32")) {
+      return 204n;
+    } else {
+      return null;
+    }
+  } else if (al_equal(opstr, "v.or")) {
+    return 83n;
+  } else if (al_equal(opstr, "v.and")) {
+    return 195n;
+  } else if (al_equal(opstr, "v.xor")) {
+    return 168n;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
+ * Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.
+ */
+export function xaBeX64VFastI32Mul(dx: unknown, ax: unknown, bx: unknown, fr: unknown, st: unknown): unknown {
+  const reuseDx = (al_bool((!(dx === ax))) && al_bool((!(dx === bx))));
+  const t0 = xaBeX64PickXmmTemp([dx, ax, bx]);
+  const t1 = (al_truthy(reuseDx) ? dx : xaBeX64PickXmmTemp([dx, ax, bx, t0]));
+  const tmp0 = xaBeX64FrTmp0(fr);
+  const tmp1 = xaBeX64FrTmp1(fr);
+  const s0 = xaBeX64EmitXmmTmpSave(fr, 5n, tmp0, t0, st);
+  const s1 = (al_truthy(reuseDx) ? s0 : xaBeX64EmitXmmTmpSave(fr, 5n, tmp1, t1, s0));
+  const s2 = (() => {
+    const __th_1 = s1;
+    const __th_2 = xaBeX64Emit([155n, t0, ax, 245n], __th_1);
+    const __th_3 = xaBeX64Emit([155n, t1, bx, 245n], __th_2);
+    const __th_4 = xaBeX64Emit([205n, t0, t1], __th_3);
+    const __th_5 = xaBeX64Emit([152n, t1, ax], __th_4);
+    const __th_6 = xaBeX64Emit([205n, t1, bx], __th_5);
+    const __th_7 = xaBeX64Emit([155n, t1, t1, 8n], __th_6);
+    const __th_8 = xaBeX64Emit([155n, t0, t0, 8n], __th_7);
+    return xaBeX64Emit([206n, t1, t0], __th_8);
+  })();
+  const s3 = (
+    al_truthy(reuseDx)
+      ? s2
+      : (() => {
+        const __th_1 = s2;
+        const __th_2 = xaBeX64Emit([152n, dx, t1], __th_1);
+        return xaBeX64EmitXmmTmpRest(fr, t1, 5n, tmp1, __th_2);
+      })()
+  );
+  return xaBeX64EmitXmmTmpRest(fr, t0, 5n, tmp0, s3);
+}
+
+/**
+ * Baseline SSE2 4-wide signed `i32` min (`min-p = t`) or max (`min-p = nil`) via pcmpgtd + pxor + pand (zero SSE4.1).
+ * Commutes operands when `dx == bx` so only a single scratch register (`xmm15`, free) is needed with zero spills.
+ */
+export function xaBeX64VFastI32Minmax(minP: unknown, dx: unknown, ax: unknown, bx: unknown, fr: unknown, st: unknown): unknown {
+  if ((ax === bx)) {
+    if ((dx === ax)) {
+      return st;
+    } else {
+      return xaBeX64Emit([152n, dx, ax], st);
+    }
+  } else {
+    const a = ((dx === bx) ? bx : ax);
+    const b = ((dx === bx) ? ax : bx);
+    const t0 = xaBeX64PickXmmTemp([dx, a, b]);
+    const tmp0 = xaBeX64FrTmp0(fr);
+    const s0 = xaBeX64EmitXmmTmpSave(fr, 5n, tmp0, t0, st);
+    const s1 = (
+      al_truthy(minP)
+        ? (() => {
+          const __th_1 = s0;
+          const __th_2 = xaBeX64Emit([152n, t0, b], __th_1);
+          return xaBeX64Emit([204n, t0, a], __th_2);
+        })()
+        : (() => {
+          const __th_1 = s0;
+          const __th_2 = xaBeX64Emit([152n, t0, a], __th_1);
+          return xaBeX64Emit([204n, t0, b], __th_2);
+        })()
+    );
+    const s2 = ((dx === a) ? s1 : xaBeX64Emit([152n, dx, a], s1));
+    const s3 = (() => {
+      const __th_1 = s2;
+      const __th_2 = xaBeX64Emit([168n, dx, b], __th_1);
+      const __th_3 = xaBeX64Emit([195n, dx, t0], __th_2);
+      return xaBeX64Emit([168n, dx, b], __th_3);
+    })();
+    return xaBeX64EmitXmmTmpRest(fr, t0, 5n, tmp0, s3);
+  }
+}
+
+/** Register-resident 16-byte `v.broadcast` for i8, i32, i64, f32, and f64 using baseline SSE2 instructions. */
+export function xaBeX64VFastBroadcast16(ety: unknown, srcOp: unknown, dx: unknown, locMap: unknown, vmap: unknown, fr: unknown, st: unknown): unknown {
+  const tag = xaAirVOpTag(srcOp);
+  if (al_equal(ety, "i8")) {
+    const sg = xaBeX64SelOpGpr(srcOp, locMap, vmap, fr);
+    if ((sg < 0n)) {
+      return null;
+    } else {
+      const __th_1 = st;
+      const __th_2 = xaBeX64Emit([1n, 11n, sg], __th_1);
+      const __th_3 = xaBeX64Emit([31n, 11n, 255n], __th_2);
+      const __th_4 = xaBeX64Emit([77n, 11n, 11n, 16843009n], __th_3);
+      const __th_5 = xaBeX64Emit([79n, dx, 11n], __th_4);
+      return xaBeX64Emit([155n, dx, dx, 0n], __th_5);
+    }
+  } else if ((al_equal(ety, "i32") || al_equal(ety, "i64"))) {
+    const sg = xaBeX64SelOpGpr(srcOp, locMap, vmap, fr);
+    const shuf = (al_equal(ety, "i32") ? 0n : 68n);
+    if ((sg >= 0n)) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64Emit([79n, dx, sg], __th_1);
+      return xaBeX64Emit([155n, dx, dx, shuf], __th_2);
+    } else if ((al_eq(tag, sym("var")) || al_eq(tag, sym("imm-i")))) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpGpr(srcOp, 11n, locMap, vmap, fr, null, null, __th_1);
+      const __th_3 = xaBeX64Emit([79n, dx, 11n], __th_2);
+      return xaBeX64Emit([155n, dx, dx, shuf], __th_3);
+    } else {
+      return null;
+    }
+  } else if (al_equal(ety, "f64")) {
+    const sx = xaBeX64VOpXid(srcOp, locMap, vmap, fr);
+    if ((sx >= 0n)) {
+      if ((sx === dx)) {
+        return xaBeX64Emit([101n, dx, dx], st);
+      } else {
+        const __th_1 = st;
+        const __th_2 = xaBeX64Emit([152n, dx, sx], __th_1);
+        return xaBeX64Emit([101n, dx, dx], __th_2);
+      }
+    } else if (al_eq(tag, sym("var"))) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpXmm(srcOp, dx, locMap, vmap, fr, null, __th_1);
+      return xaBeX64Emit([101n, dx, dx], __th_2);
+    } else {
+      return null;
+    }
+  } else if (al_equal(ety, "f32")) {
+    const sx = xaBeX64VOpXid(srcOp, locMap, vmap, fr);
+    if ((sx >= 0n)) {
+      return xaBeX64Emit([155n, dx, sx, 0n], st);
+    } else if (al_eq(tag, sym("var"))) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpXmmTyped(srcOp, "f32", dx, locMap, vmap, fr, null, __th_1);
+      return xaBeX64Emit([155n, dx, dx, 0n], __th_2);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled or 64-bit. */
+export function xaBeX64SimdIntMinmax(opstr: unknown, ety: unknown, st: unknown): unknown {
+  const s0 = (
+    al_equal(ety, "i32")
+      ? (() => {
+        const __th_1 = st;
+        const __th_2 = xaBeX64Emit([145n, 32n, 0n, 0n], __th_1);
+        return xaBeX64Emit([145n, 32n, 11n, 11n], __th_2);
+      })()
+      : st
+  );
+  const cc = (al_equal(opstr, "v.min") ? "g" : "l");
+  const __th_1 = s0;
+  const __th_2 = xaBeX64Emit([22n, 0n, 11n], __th_1);
+  return xaBeX64Emit([76n, cc, 0n, 11n], __th_2);
 }
 

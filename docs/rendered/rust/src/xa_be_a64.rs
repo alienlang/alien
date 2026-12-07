@@ -1324,6 +1324,10 @@ fn xa_be_a64_inst_word_g2(pc_vaddr: Val, lbls: Val, op: Val, a1: Val, a2: Val, a
         xa_be_a64_dproc2_word((237018112 | xa_be_a64_v_arr_bits(a1, None)), a2, a3, a4)
     } else if __xar_case_k == sym("v-mla") {
         xa_be_a64_dproc2_word((237016064 | xa_be_a64_v_arr_bits(a1, None)), a2, a3, a4)
+    } else if __xar_case_k == sym("v-smin") {
+        xa_be_a64_dproc2_word((237005824 | xa_be_a64_v_arr_bits(a1, None)), a2, a3, a4)
+    } else if __xar_case_k == sym("v-smax") {
+        xa_be_a64_dproc2_word((237003776 | xa_be_a64_v_arr_bits(a1, None)), a2, a3, a4)
     } else if __xar_case_k == sym("v-cmeq") {
         xa_be_a64_dproc2_word((773884928 | xa_be_a64_v_arr_bits(a1, true)), a2, a3, a4)
     } else if __xar_case_k == sym("v-fadd") {
@@ -1370,6 +1374,17 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
                 1073741824
             } else {
                 panic!("{}", "Invalid AArch64 NEON and arrangement");
+            }
+        }), a2, a3, a4)
+    } else if __xar_case_k == sym("v-bsl") {
+        xa_be_a64_dproc2_word((778050560 | {
+            let __xar_case_k_2 = a1;
+            if __xar_case_k_2 == sym("b8") {
+                0
+            } else if __xar_case_k_2 == sym("b16") {
+                1073741824
+            } else {
+                panic!("{}", "Invalid AArch64 NEON bsl arrangement");
             }
         }), a2, a3, a4)
     } else if __xar_case_k == sym("v-eor") {

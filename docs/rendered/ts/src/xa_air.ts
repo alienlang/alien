@@ -1911,6 +1911,10 @@ export function xaAirOpInfoV(op: unknown): unknown {
     return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.mul")) {
     return ["l", "op", 2n, 2n, 0n, 0n];
+  } else if (al_equal(op, "v.min")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
+  } else if (al_equal(op, "v.max")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.or")) {
     return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.and")) {

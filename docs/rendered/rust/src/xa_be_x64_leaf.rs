@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1982,5 +1982,234 @@ pub fn xa_be_x64_emit_callback_tramps(cbs: Val, tgt_desc: Val, fn_lbl_map: Val) 
     } else {
         xa_be_x64_emit_callback_tramps_loop(cbs, tgt_desc, fn_lbl_map, None)
     }
+}
+
+/// Opcode of a 16-byte baseline SSE/SSE2 register-register vector binop, or nil when handled by a multi-op helper.
+pub fn xa_be_x64_v_binop_opc_16(opstr: Val, ety: Val) -> Val {
+    if (opstr == "v.add") {
+        if (ety == "f64") {
+            99
+        } else if (ety == "f32") {
+            169
+        } else if (ety == "i32") {
+            154
+        } else if (ety == "i64") {
+            192
+        } else if (ety == "i8") {
+            179
+        } else {
+            None
+        }
+    } else if (opstr == "v.sub") {
+        if (ety == "f64") {
+            194
+        } else if (ety == "f32") {
+            198
+        } else if (ety == "i32") {
+            199
+        } else if (ety == "i64") {
+            193
+        } else {
+            None
+        }
+    } else if (opstr == "v.mul") {
+        if (ety == "f64") {
+            100
+        } else if (ety == "f32") {
+            170
+        } else {
+            None
+        }
+    } else if (opstr == "v.min") {
+        if (ety == "f32") {
+            200
+        } else if (ety == "f64") {
+            201
+        } else {
+            None
+        }
+    } else if (opstr == "v.max") {
+        if (ety == "f32") {
+            202
+        } else if (ety == "f64") {
+            203
+        } else {
+            None
+        }
+    } else if (opstr == "v.cmpeq") {
+        if (ety == "i8") {
+            82
+        } else {
+            None
+        }
+    } else if (opstr == "v.cmpgt") {
+        if (ety == "i8") {
+            181
+        } else if (ety == "i32") {
+            204
+        } else {
+            None
+        }
+    } else if (opstr == "v.or") {
+        83
+    } else if (opstr == "v.and") {
+        195
+    } else if (opstr == "v.xor") {
+        168
+    } else {
+        None
+    }
+}
+
+/// Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
+/// Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.
+pub fn xa_be_x64_v_fast_i32_mul(dx: Val, ax: Val, bx: Val, fr: Val, st: Val) -> Val {
+    let reuse_dx = ((!(dx == ax)) && (!(dx == bx)));
+    let t0 = xa_be_x64_pick_xmm_temp(vec![dx, ax, bx]);
+    let t1 = (if al_truthy(&(reuse_dx)) { dx } else { xa_be_x64_pick_xmm_temp(vec![dx, ax, bx, t0]) });
+    let tmp0 = xa_be_x64_fr_tmp0(fr);
+    let tmp1 = xa_be_x64_fr_tmp1(fr);
+    let s0 = xa_be_x64_emit_xmm_tmp_save(fr, 5, tmp0, t0, st);
+    let s1 = (if al_truthy(&(reuse_dx)) { s0 } else { xa_be_x64_emit_xmm_tmp_save(fr, 5, tmp1, t1, s0) });
+    let s2 = {
+        let __th_1 = s1;
+        let __th_2 = xa_be_x64_emit(vec![155, t0, ax, 245], __th_1);
+        let __th_3 = xa_be_x64_emit(vec![155, t1, bx, 245], __th_2);
+        let __th_4 = xa_be_x64_emit(vec![205, t0, t1], __th_3);
+        let __th_5 = xa_be_x64_emit(vec![152, t1, ax], __th_4);
+        let __th_6 = xa_be_x64_emit(vec![205, t1, bx], __th_5);
+        let __th_7 = xa_be_x64_emit(vec![155, t1, t1, 8], __th_6);
+        let __th_8 = xa_be_x64_emit(vec![155, t0, t0, 8], __th_7);
+        xa_be_x64_emit(vec![206, t1, t0], __th_8)
+    };
+    let s3 = if al_truthy(&(reuse_dx)) {
+        s2
+    } else {
+        {
+            let __th_1 = s2;
+            let __th_2 = xa_be_x64_emit(vec![152, dx, t1], __th_1);
+            xa_be_x64_emit_xmm_tmp_rest(fr, t1, 5, tmp1, __th_2)
+        }
+    };
+    xa_be_x64_emit_xmm_tmp_rest(fr, t0, 5, tmp0, s3)
+}
+
+/// Baseline SSE2 4-wide signed `i32` min (`min-p = t`) or max (`min-p = nil`) via pcmpgtd + pxor + pand (zero SSE4.1).
+/// Commutes operands when `dx == bx` so only a single scratch register (`xmm15`, free) is needed with zero spills.
+pub fn xa_be_x64_v_fast_i32_minmax(min_p: Val, dx: Val, ax: Val, bx: Val, fr: Val, st: Val) -> Val {
+    if (ax == bx) {
+        if (dx == ax) {
+            st
+        } else {
+            xa_be_x64_emit(vec![152, dx, ax], st)
+        }
+    } else {
+        let a = (if (dx == bx) { bx } else { ax });
+        let b = (if (dx == bx) { ax } else { bx });
+        let t0 = xa_be_x64_pick_xmm_temp(vec![dx, a, b]);
+        let tmp0 = xa_be_x64_fr_tmp0(fr);
+        let s0 = xa_be_x64_emit_xmm_tmp_save(fr, 5, tmp0, t0, st);
+        let s1 = if al_truthy(&(min_p)) {
+            {
+                let __th_1 = s0;
+                let __th_2 = xa_be_x64_emit(vec![152, t0, b], __th_1);
+                xa_be_x64_emit(vec![204, t0, a], __th_2)
+            }
+        } else {
+            {
+                let __th_1 = s0;
+                let __th_2 = xa_be_x64_emit(vec![152, t0, a], __th_1);
+                xa_be_x64_emit(vec![204, t0, b], __th_2)
+            }
+        };
+        let s2 = (if (dx == a) { s1 } else { xa_be_x64_emit(vec![152, dx, a], s1) });
+        let s3 = {
+            let __th_1 = s2;
+            let __th_2 = xa_be_x64_emit(vec![168, dx, b], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![195, dx, t0], __th_2);
+            xa_be_x64_emit(vec![168, dx, b], __th_3)
+        };
+        xa_be_x64_emit_xmm_tmp_rest(fr, t0, 5, tmp0, s3)
+    }
+}
+
+/// Register-resident 16-byte `v.broadcast` for i8, i32, i64, f32, and f64 using baseline SSE2 instructions.
+pub fn xa_be_x64_v_fast_broadcast_16(ety: Val, src_op: Val, dx: Val, loc_map: Val, vmap: Val, fr: Val, st: Val) -> Val {
+    let tag = xa_air_v_op_tag(src_op);
+    if (ety == "i8") {
+        let sg = xa_be_x64_sel_op_gpr(src_op, loc_map, vmap, fr);
+        if (sg < 0) {
+            None
+        } else {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_emit(vec![1, 11, sg], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![31, 11, 255], __th_2);
+            let __th_4 = xa_be_x64_emit(vec![77, 11, 11, 16843009], __th_3);
+            let __th_5 = xa_be_x64_emit(vec![79, dx, 11], __th_4);
+            xa_be_x64_emit(vec![155, dx, dx, 0], __th_5)
+        }
+    } else if ((ety == "i32") || (ety == "i64")) {
+        let sg = xa_be_x64_sel_op_gpr(src_op, loc_map, vmap, fr);
+        let shuf = (if (ety == "i32") { 0 } else { 68 });
+        if (sg >= 0) {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_emit(vec![79, dx, sg], __th_1);
+            xa_be_x64_emit(vec![155, dx, dx, shuf], __th_2)
+        } else if (al_eq(tag, sym("var")) || al_eq(tag, sym("imm-i"))) {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_load_op_gpr(src_op, 11, loc_map, vmap, fr, None, None, __th_1);
+            let __th_3 = xa_be_x64_emit(vec![79, dx, 11], __th_2);
+            xa_be_x64_emit(vec![155, dx, dx, shuf], __th_3)
+        } else {
+            None
+        }
+    } else if (ety == "f64") {
+        let sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr);
+        if (sx >= 0) {
+            if (sx == dx) {
+                xa_be_x64_emit(vec![101, dx, dx], st)
+            } else {
+                let __th_1 = st;
+                let __th_2 = xa_be_x64_emit(vec![152, dx, sx], __th_1);
+                xa_be_x64_emit(vec![101, dx, dx], __th_2)
+            }
+        } else if al_eq(tag, sym("var")) {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_load_op_xmm(src_op, dx, loc_map, vmap, fr, None, __th_1);
+            xa_be_x64_emit(vec![101, dx, dx], __th_2)
+        } else {
+            None
+        }
+    } else if (ety == "f32") {
+        let sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr);
+        if (sx >= 0) {
+            xa_be_x64_emit(vec![155, dx, sx, 0], st)
+        } else if al_eq(tag, sym("var")) {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_load_op_xmm_typed(src_op, "f32", dx, loc_map, vmap, fr, None, __th_1);
+            xa_be_x64_emit(vec![155, dx, dx, 0], __th_2)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled or 64-bit.
+pub fn xa_be_x64_simd_int_minmax(opstr: Val, ety: Val, st: Val) -> Val {
+    let s0 = if (ety == "i32") {
+        {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_emit(vec![145, 32, 0, 0], __th_1);
+            xa_be_x64_emit(vec![145, 32, 11, 11], __th_2)
+        }
+    } else {
+        st
+    };
+    let cc = (if (opstr == "v.min") { "g" } else { "l" });
+    let __th_1 = s0;
+    let __th_2 = xa_be_x64_emit(vec![22, 0, 11], __th_1);
+    xa_be_x64_emit(vec![76, cc, 0, 11], __th_2)
 }
 

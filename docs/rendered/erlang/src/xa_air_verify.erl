@@ -2873,6 +2873,8 @@ xa_air_v_typing_vec_a_op_p(Opstr) ->
         (Opstr =:= "v.add") orelse
         (Opstr =:= "v.sub") orelse
         (Opstr =:= "v.mul") orelse
+        (Opstr =:= "v.min") orelse
+        (Opstr =:= "v.max") orelse
         (Opstr =:= "v.fma") orelse
         (Opstr =:= "v.cmpeq") orelse
         (Opstr =:= "v.cmpgt") orelse
@@ -2973,6 +2975,8 @@ xa_air_v_check_inst_typing_vec_a(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, Fn
             false -> case ((Opstr =:= "v.add") orelse
                 (Opstr =:= "v.sub") orelse
                 (Opstr =:= "v.mul") orelse
+                (Opstr =:= "v.min") orelse
+                (Opstr =:= "v.max") orelse
                 (Opstr =:= "v.fma") orelse
                 (Opstr =:= "v.cmpeq") orelse
                 (Opstr =:= "v.cmpgt") orelse

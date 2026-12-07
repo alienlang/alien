@@ -1912,6 +1912,14 @@ function xaBeA64InstWordG2(pcVaddr, lbls, op, a1, a2, a3, a4) {
     {
       return xaBeA64Dproc2Word((237016064n | xaBeA64VArrBits(a1, null)), a2, a3, a4);
     }
+    case sym("v-smin"):
+    {
+      return xaBeA64Dproc2Word((237005824n | xaBeA64VArrBits(a1, null)), a2, a3, a4);
+    }
+    case sym("v-smax"):
+    {
+      return xaBeA64Dproc2Word((237003776n | xaBeA64VArrBits(a1, null)), a2, a3, a4);
+    }
     case sym("v-cmeq"):
     {
       return xaBeA64Dproc2Word((773884928n | xaBeA64VArrBits(a1, true)), a2, a3, a4);
@@ -1992,6 +2000,25 @@ function xaBeA64InstWordG3(op, a1, a2, a3, a4) {
           default:
           {
             throw new Error("Invalid AArch64 NEON and arrangement");
+          }
+        }
+      })()), a2, a3, a4);
+    }
+    case sym("v-bsl"):
+    {
+      return xaBeA64Dproc2Word((778050560n | (() => {
+        switch (a1) {
+          case sym("b8"):
+          {
+            return 0n;
+          }
+          case sym("b16"):
+          {
+            return 1073741824n;
+          }
+          default:
+          {
+            throw new Error("Invalid AArch64 NEON bsl arrangement");
           }
         }
       })()), a2, a3, a4);

@@ -2952,16 +2952,22 @@ pub fn xa_air_v_typing_vec_a_op_p(opstr: Val) -> bool {
                     (
                         (opstr == "v.mul") ||
                         (
-                            (opstr == "v.fma") ||
+                            (opstr == "v.min") ||
                             (
-                                (opstr == "v.cmpeq") ||
+                                (opstr == "v.max") ||
                                 (
-                                    (opstr == "v.cmpgt") ||
+                                    (opstr == "v.fma") ||
                                     (
-                                        (opstr == "v.or") ||
+                                        (opstr == "v.cmpeq") ||
                                         (
-                                            (opstr == "v.and") ||
-                                            ((opstr == "v.xor") || ((opstr == "v.broadcast") || (opstr == "v.widen")))
+                                            (opstr == "v.cmpgt") ||
+                                            (
+                                                (opstr == "v.or") ||
+                                                (
+                                                    (opstr == "v.and") ||
+                                                    ((opstr == "v.xor") || ((opstr == "v.broadcast") || (opstr == "v.widen")))
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -3045,6 +3051,8 @@ pub fn xa_air_v_check_inst_typing_vec_a(inst: Val, valtbl: Val, blocks: Val, dat
     } else if ((opstr == "v.add") ||
         (opstr == "v.sub") ||
         (opstr == "v.mul") ||
+        (opstr == "v.min") ||
+        (opstr == "v.max") ||
         (opstr == "v.fma") ||
         (opstr == "v.cmpeq") ||
         (opstr == "v.cmpgt") ||

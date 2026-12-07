@@ -1126,3 +1126,121 @@
   (if (null cbs)
     nil
     (xa-be-x64-emit-callback-tramps-loop cbs tgt-desc fn-lbl-map nil)))
+
+;; Opcode of a 16-byte baseline SSE/SSE2 register-register vector binop, or nil when handled by a multi-op helper.
+(def xa-be-x64-v-binop-opc-16 (opstr ety)
+  (cond
+    ((equal opstr "v.add")
+     (cond ((equal ety "f64") 99) ((equal ety "f32") 169) ((equal ety "i32") 154)
+           ((equal ety "i64") 192) ((equal ety "i8") 179) (t nil)))
+    ((equal opstr "v.sub")
+     (cond ((equal ety "f64") 194) ((equal ety "f32") 198) ((equal ety "i32") 199) ((equal ety "i64") 193) (t nil)))
+    ((equal opstr "v.mul")
+     (cond ((equal ety "f64") 100) ((equal ety "f32") 170) (t nil)))
+    ((equal opstr "v.min")
+     (cond ((equal ety "f32") 200) ((equal ety "f64") 201) (t nil)))
+    ((equal opstr "v.max")
+     (cond ((equal ety "f32") 202) ((equal ety "f64") 203) (t nil)))
+    ((equal opstr "v.cmpeq") (if (equal ety "i8") 82 nil))
+    ((equal opstr "v.cmpgt") (cond ((equal ety "i8") 181) ((equal ety "i32") 204) (t nil)))
+    ((equal opstr "v.or") 83)
+    ((equal opstr "v.and") 195)
+    ((equal opstr "v.xor") 168)
+    (t nil)))
+
+;; Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
+;; Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.
+(def xa-be-x64-v-fast-i32-mul (dx ax bx fr st)
+  (let* ((reuse-dx (and (not (fx= dx ax)) (not (fx= dx bx))))
+         (t0 (xa-be-x64-pick-xmm-temp (list dx ax bx)))
+         (t1 (if reuse-dx dx (xa-be-x64-pick-xmm-temp (list dx ax bx t0))))
+         (tmp0 (xa-be-x64-fr-tmp0 fr))
+         (tmp1 (xa-be-x64-fr-tmp1 fr))
+         (s0 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 t0 st))
+         (s1 (if reuse-dx s0 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp1 t1 s0)))
+         (s2 (->> s1
+               (xa-be-x64-emit (list 155 t0 ax 245))
+               (xa-be-x64-emit (list 155 t1 bx 245))
+               (xa-be-x64-emit (list 205 t0 t1))
+               (xa-be-x64-emit (list 152 t1 ax))
+               (xa-be-x64-emit (list 205 t1 bx))
+               (xa-be-x64-emit (list 155 t1 t1 8))
+               (xa-be-x64-emit (list 155 t0 t0 8))
+               (xa-be-x64-emit (list 206 t1 t0))))
+         (s3 (if reuse-dx s2 (->> s2 (xa-be-x64-emit (list 152 dx t1)) (xa-be-x64-emit-xmm-tmp-rest fr t1 5 tmp1)))))
+    (xa-be-x64-emit-xmm-tmp-rest fr t0 5 tmp0 s3)))
+
+;; Baseline SSE2 4-wide signed `i32` min (`min-p = t`) or max (`min-p = nil`) via pcmpgtd + pxor + pand (zero SSE4.1).
+;; Commutes operands when `dx == bx` so only a single scratch register (`xmm15`, free) is needed with zero spills.
+(def xa-be-x64-v-fast-i32-minmax (min-p dx ax bx fr st)
+  (if (fx= ax bx)
+    (if (fx= dx ax) st (xa-be-x64-emit (list 152 dx ax) st))
+    (let* ((a (if (fx= dx bx) bx ax))
+           (b (if (fx= dx bx) ax bx))
+           (t0 (xa-be-x64-pick-xmm-temp (list dx a b)))
+           (tmp0 (xa-be-x64-fr-tmp0 fr))
+           (s0 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 t0 st))
+           (s1 (if min-p
+                 (->> s0 (xa-be-x64-emit (list 152 t0 b)) (xa-be-x64-emit (list 204 t0 a)))
+                 (->> s0 (xa-be-x64-emit (list 152 t0 a)) (xa-be-x64-emit (list 204 t0 b)))))
+           (s2 (if (fx= dx a) s1 (xa-be-x64-emit (list 152 dx a) s1)))
+           (s3 (->> s2
+                 (xa-be-x64-emit (list 168 dx b))
+                 (xa-be-x64-emit (list 195 dx t0))
+                 (xa-be-x64-emit (list 168 dx b)))))
+      (xa-be-x64-emit-xmm-tmp-rest fr t0 5 tmp0 s3))))
+
+;; Register-resident 16-byte `v.broadcast` for i8, i32, i64, f32, and f64 using baseline SSE2 instructions.
+(def xa-be-x64-v-fast-broadcast-16 (ety src-op dx loc-map vmap fr st)
+  (let ((tag (xa-air-v-op-tag src-op)))
+    (cond
+      ((equal ety "i8")
+       (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr)))
+         (if (fx< sg 0)
+           nil
+           (->> st
+             (xa-be-x64-emit (list 1 11 sg))
+             (xa-be-x64-emit (list 31 11 255))
+             (xa-be-x64-emit (list 77 11 11 16843009))
+             (xa-be-x64-emit (list 79 dx 11))
+             (xa-be-x64-emit (list 155 dx dx 0))))))
+      ((or (equal ety "i32") (equal ety "i64"))
+       (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr))
+             (shuf (if (equal ety "i32") 0 68)))
+         (cond
+           ((fx>= sg 0)
+            (->> st (xa-be-x64-emit (list 79 dx sg)) (xa-be-x64-emit (list 155 dx dx shuf))))
+           ((or (eq tag 'var) (eq tag 'imm-i))
+            (->> st
+              (xa-be-x64-load-op-gpr src-op 11 loc-map vmap fr nil nil)
+              (xa-be-x64-emit (list 79 dx 11))
+              (xa-be-x64-emit (list 155 dx dx shuf))))
+           (t nil))))
+      ((equal ety "f64")
+       (let ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr)))
+         (cond
+           ((fx>= sx 0)
+            (if (fx= sx dx)
+              (xa-be-x64-emit (list 101 dx dx) st)
+              (->> st (xa-be-x64-emit (list 152 dx sx)) (xa-be-x64-emit (list 101 dx dx)))))
+           ((eq tag 'var)
+            (->> st (xa-be-x64-load-op-xmm src-op dx loc-map vmap fr nil) (xa-be-x64-emit (list 101 dx dx))))
+           (t nil))))
+      ((equal ety "f32")
+       (let ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr)))
+         (cond
+           ((fx>= sx 0) (xa-be-x64-emit (list 155 dx sx 0) st))
+           ((eq tag 'var)
+            (->> st (xa-be-x64-load-op-xmm-typed src-op "f32" dx loc-map vmap fr nil) (xa-be-x64-emit (list 155 dx dx 0))))
+           (t nil))))
+      (t nil))))
+
+;; Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled or 64-bit.
+(def xa-be-x64-simd-int-minmax (opstr ety st)
+  (let* ((s0 (if (equal ety "i32")
+               (->> st (xa-be-x64-emit (list 145 32 0 0)) (xa-be-x64-emit (list 145 32 11 11)))
+               st))
+         (cc (if (equal opstr "v.min") "g" "l")))
+    (->> s0
+      (xa-be-x64-emit (list 22 0 11))
+      (xa-be-x64-emit (list 76 cc 0 11)))))

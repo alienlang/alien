@@ -1354,7 +1354,7 @@ def xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st):
                             )(xa_be_x64_emit([ld_ins, 11, 5, d_c], __th_1))
                     )(s3a)
                 )
-        )(xa_be_x64_emit([37, 0, 11], s2)) if al_equal(opstr, "v.fma") else (xa_be_x64_simd_int_cmpgt(ety, s2) if al_equal(opstr, "v.cmpgt") else (
+        )(xa_be_x64_emit([37, 0, 11], s2)) if al_equal(opstr, "v.fma") else (xa_be_x64_simd_int_cmpgt(ety, s2) if al_equal(opstr, "v.cmpgt") else (xa_be_x64_simd_int_minmax(opstr, ety, s2) if (al_equal(opstr, "v.min") or al_equal(opstr, "v.max")) else (
             lambda __th_1:
                 (
                     lambda __th_2:
@@ -1363,7 +1363,7 @@ def xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st):
                                 (lambda __th_4: xa_be_x64_emit([76, "e", 0, 11], __th_4))(xa_be_x64_emit([4, 11, -1], __th_3))
                         )(xa_be_x64_emit([4, 0, 0], __th_2))
                 )(xa_be_x64_emit([22, 0, 11], __th_1))
-        )(s2)))))
+        )(s2))))))
         if al_equal(ety, "i8"):
             return xa_be_x64_emit([39, 5, d_a, 0], s3)
         elif al_equal(ety, "i16"):
@@ -1510,17 +1510,17 @@ def xa_be_x64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, op_c, loc_map, vma
     else:
         return xa_be_x64_mov_xloc(d0_xloc, cons(sym("mem-simd"), tmp0), fr, s6)
 
-# Lower v.add, v.sub, v.mul, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation.
+# Lower v.add, v.sub, v.mul, v.min, v.max, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation.
 def xa_be_x64_emit_v_binop(opstr, d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st):
     op_a = nth(0, args)
     op_b = nth(1, args)
     vty = xa_air_v_op_type(op_a, valtbl)
     vi = xa_be_x64_vec_info(vty)
     ety = nth(0, vi)
-    lanes = nth(1, vi)
-    opc = ((99 if al_equal(opstr, "v.add") else (194 if al_equal(opstr, "v.sub") else (100 if al_equal(opstr, "v.mul") else 0))) if (al_equal(ety, "f64") and al_num_eq(lanes, 2)) else ((192 if al_equal(opstr, "v.add") else (193 if al_equal(opstr, "v.sub") else 0)) if (al_equal(ety, "i64") and al_num_eq(lanes, 2)) else ((179 if al_equal(opstr, "v.add") else (82 if al_equal(opstr, "v.cmpeq") else (181 if al_equal(opstr, "v.cmpgt") else 0))) if (al_equal(ety, "i8") and al_num_eq(lanes, 16)) else 0)))
-    if (opc > 0):
-        return xa_be_x64_emit_xmm_binop_ex(opc, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, ("f64" if al_equal(ety, "f64") else "i64"), None, True)
+    tb = nth(3, vi)
+    opc = (xa_be_x64_v_binop_opc_16(opstr, ety) if al_num_eq(tb, 16) else None)
+    if (not (opc is None)):
+        return xa_be_x64_emit_xmm_binop_ex(opc, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, (ety if al_truthy(xa_be_x64_v_float_p(ety)) else "i64"), None, True)
     else:
         return xa_be_x64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
 
@@ -2280,51 +2280,7 @@ def xa_be_x64_v_binop_opc(opstr, ety, tb):
         else:
             return None
     elif al_num_eq(tb, 16):
-        if al_equal(opstr, "v.add"):
-            if al_equal(ety, "f64"):
-                return 99
-            elif al_equal(ety, "f32"):
-                return 169
-            elif al_equal(ety, "i32"):
-                return 154
-            elif al_equal(ety, "i64"):
-                return 192
-            elif al_equal(ety, "i8"):
-                return 179
-            else:
-                return None
-        elif al_equal(opstr, "v.sub"):
-            if al_equal(ety, "f64"):
-                return 194
-            elif al_equal(ety, "i64"):
-                return 193
-            else:
-                return None
-        elif al_equal(opstr, "v.mul"):
-            if al_equal(ety, "f64"):
-                return 100
-            elif al_equal(ety, "f32"):
-                return 170
-            else:
-                return None
-        elif al_equal(opstr, "v.cmpeq"):
-            if al_equal(ety, "i8"):
-                return 82
-            else:
-                return None
-        elif al_equal(opstr, "v.cmpgt"):
-            if al_equal(ety, "i8"):
-                return 181
-            else:
-                return None
-        elif al_equal(opstr, "v.or"):
-            return 83
-        elif al_equal(opstr, "v.and"):
-            return 195
-        elif al_equal(opstr, "v.xor"):
-            return 168
-        else:
-            return None
+        return xa_be_x64_v_binop_opc_16(opstr, ety)
     else:
         return None
 
@@ -2343,7 +2299,15 @@ def xa_be_x64_v_fast_binop(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, f
     dx = xa_be_x64_op_xmm_id(d0_xloc)
     ax = xa_be_x64_v_op_xid(op_a, loc_map, vmap, fr)
     bx = xa_be_x64_v_op_xid(op_b, loc_map, vmap, fr)
-    if ((opc is None) or (dx < 0) or (ax < 0) or (bx < 0)):
+    if ((dx < 0) or (ax < 0) or (bx < 0)):
+        return None
+    elif (al_num_eq(tb, 16) and al_equal(ety, "i32") and al_equal(opstr, "v.mul")):
+        return xa_be_x64_v_fast_i32_mul(dx, ax, bx, fr, st)
+    elif (al_num_eq(tb, 16) and
+        al_equal(ety, "i32") and
+        (al_equal(opstr, "v.min") or al_equal(opstr, "v.max"))):
+        return xa_be_x64_v_fast_i32_minmax(al_equal(opstr, "v.min"), dx, ax, bx, fr, st)
+    elif (opc is None):
         return None
     elif al_num_eq(tb, 32):
         if al_eq(opc, sym("vpcmpgtb")):
@@ -2364,6 +2328,8 @@ def xa_be_x64_v_fast_binop(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, f
         return xa_be_x64_emit([opc, dx, bx], __th_2)
     elif (al_equal(opstr, "v.cmpgt") or
         al_equal(opstr, "v.sub") or
+        al_equal(opstr, "v.min") or
+        al_equal(opstr, "v.max") or
         (al_truthy(xa_be_x64_v_float_p(ety)) and
             (not (al_equal(opstr, "v.or") or al_equal(opstr, "v.and") or al_equal(opstr, "v.xor"))))):
         return None
@@ -2460,33 +2426,8 @@ def xa_be_x64_v_fast_broadcast(src_op, d0_xloc, d0_ty, loc_map, vmap, fr, st):
             return xa_be_x64_emit([166, dx, dx], __th_3)
         else:
             return None
-    elif (al_num_eq(tb, 16) and al_equal(ety, "i8")):
-        sg = xa_be_x64_sel_op_gpr(src_op, loc_map, vmap, fr)
-        if (sg < 0):
-            return None
-        else:
-            __th_1 = st
-            __th_2 = xa_be_x64_emit([1, 11, sg], __th_1)
-            __th_3 = xa_be_x64_emit([31, 11, 255], __th_2)
-            __th_4 = xa_be_x64_emit([77, 11, 11, 16843009], __th_3)
-            __th_5 = xa_be_x64_emit([79, dx, 11], __th_4)
-            return xa_be_x64_emit([155, dx, dx, 0], __th_5)
-    elif (al_num_eq(tb, 16) and al_equal(ety, "f64")):
-        sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr)
-        if (sx < 0):
-            return None
-        elif al_num_eq(sx, dx):
-            return xa_be_x64_emit([101, dx, dx], st)
-        else:
-            __th_1 = st
-            __th_2 = xa_be_x64_emit([152, dx, sx], __th_1)
-            return xa_be_x64_emit([101, dx, dx], __th_2)
-    elif (al_num_eq(tb, 16) and al_equal(ety, "f32")):
-        sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr)
-        if (sx < 0):
-            return None
-        else:
-            return xa_be_x64_emit([155, dx, sx, 0], st)
+    elif al_num_eq(tb, 16):
+        return xa_be_x64_v_fast_broadcast_16(ety, src_op, dx, loc_map, vmap, fr, st)
     else:
         return None
 
@@ -2531,6 +2472,8 @@ def xa_be_x64_emit_v_fast(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, fr
     elif (al_equal(opstr, "v.add") or
         al_equal(opstr, "v.sub") or
         al_equal(opstr, "v.mul") or
+        al_equal(opstr, "v.min") or
+        al_equal(opstr, "v.max") or
         al_equal(opstr, "v.cmpeq") or
         al_equal(opstr, "v.cmpgt") or
         al_equal(opstr, "v.or") or
@@ -4359,6 +4302,8 @@ def xa_be_x64_lower_inst_op_v(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, d
     elif (al_equal(opstr, "v.add") or
         al_equal(opstr, "v.sub") or
         al_equal(opstr, "v.mul") or
+        al_equal(opstr, "v.min") or
+        al_equal(opstr, "v.max") or
         al_equal(opstr, "v.cmpeq") or
         al_equal(opstr, "v.cmpgt")):
         return xa_be_x64_emit_v_binop(opstr, d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)

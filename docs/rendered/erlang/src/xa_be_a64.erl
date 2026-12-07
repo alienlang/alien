@@ -1022,6 +1022,8 @@ xa_be_a64_inst_word_g2(PcVaddr, Lbls, Op, A1, A2, A3, A4) ->
         'v-sub' -> xa_be_a64_dproc2_word((773882880 bor xa_be_a64_v_arr_bits(A1, true)), A2, A3, A4);
         'v-mul' -> xa_be_a64_dproc2_word((237018112 bor xa_be_a64_v_arr_bits(A1, nil)), A2, A3, A4);
         'v-mla' -> xa_be_a64_dproc2_word((237016064 bor xa_be_a64_v_arr_bits(A1, nil)), A2, A3, A4);
+        'v-smin' -> xa_be_a64_dproc2_word((237005824 bor xa_be_a64_v_arr_bits(A1, nil)), A2, A3, A4);
+        'v-smax' -> xa_be_a64_dproc2_word((237003776 bor xa_be_a64_v_arr_bits(A1, nil)), A2, A3, A4);
         'v-cmeq' -> xa_be_a64_dproc2_word((773884928 bor xa_be_a64_v_arr_bits(A1, true)), A2, A3, A4);
         'v-fadd' -> xa_be_a64_dproc2_word((237032448 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
         'v-fsub' -> xa_be_a64_dproc2_word((245421056 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
@@ -1053,6 +1055,16 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
                 b8 -> 0;
                 b16 -> 1073741824;
                 _ -> error("Invalid AArch64 NEON and arrangement")
+            end),
+            A2,
+            A3,
+            A4
+        );
+        'v-bsl' -> xa_be_a64_dproc2_word(
+            (778050560 bor case A1 of
+                b8 -> 0;
+                b16 -> 1073741824;
+                _ -> error("Invalid AArch64 NEON bsl arrangement")
             end),
             A2,
             A3,
