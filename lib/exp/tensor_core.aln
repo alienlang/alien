@@ -7,7 +7,8 @@
           tensor-default-limits tensor-limits? tensor-size tensor-new tensor-zeros tensor-order
           tensor-unfold tensor-fold tensor-mode-prod tensor-multi-mode-prod
           tensor-khatri-rao tensor-mttkrp tensor-dot tensor-norm
-          tensor-matrix-check tensor-thin-svd tensor-thin-qr)
+          tensor-matrix-check tensor-thin-svd tensor-thin-qr tensor-expo2 tensor-shift tensor-scale-pow2
+          tensor-pow2-safe?)
   (import result :as r)
   (import macros :as m)
   (import exp.linalg_core :as l)
@@ -232,23 +233,64 @@
                  (v (l/scale-f64-2step (f64sqrt (f64-vec-dot scaled scaled)) (at sf 2) (at sf 3))))
             (if (l/f64-finite-p v) (r/Ok v) (r/Err "tensor: norm overflow")))))))
 
-  ;; Checks the Jacobi/Householder panel work before either backend allocates workspace.
-  (def- factor-check ((a l/Matrix) (lim TensorLimits) (cost i64)) -> (r/Result i64 str)
+  ;; Checks the Jacobi/Householder panel work before either backend allocates workspace: cost per k*rows*cols for the
+  ;; Householder panel, plus cube per k^3 for the Jacobi sweeps on the k x k core (about ten sweeps of 6k^3 flops).
+  (def- factor-check ((a l/Matrix) (lim TensorLimits) (cost i64) (cube i64)) -> (r/Result i64 str)
     (m/let-result (r/Ok r/Err) ((n (tensor-matrix-check a lim)))
-      (let* ((rows (l/matrix-rows a)) (cols (l/matrix-cols a)) (k (if (fx< rows cols) rows cols)))
-        (if (fx> k (fx/ (fx/ (narrow (tensorlimits-work lim)) cost) n))
+      (let* ((rows (l/matrix-rows a)) (cols (l/matrix-cols a)) (k (if (fx< rows cols) rows cols))
+             (work (narrow (tensorlimits-work lim))))
+        (if (or (fx> k (fx/ (fx/ work cost) n)) (and (fx> cube 0) (fx> k (fx/ (fx/ (fx/ work cube) k) k))))
           (r/Err "tensor: factorization work limit exceeded") (r/Ok n)))))
 
   ;; Uses the pure scaled Jacobi backend with thin factors and descending singular values.
   (def tensor-thin-svd ((a l/Matrix) (lim TensorLimits)) -> (r/Result d/SvdResult str)
-    (m/let-result (r/Ok r/Err) ((_ (factor-check a lim 2)) (sv (d/svd a))
+    (m/let-result (r/Ok r/Err) ((_ (factor-check a lim 2 64)) (sv (d/svd a))
                                (_ (tensor-matrix-check (d/svdresult-u sv) lim))
                                (_ (tensor-matrix-check (d/svdresult-vt sv) lim)))
       (r/Ok sv)))
 
   ;; Uses power-of-two prescaled Householder QR for an economy Q and upper trapezoid R.
   (def tensor-thin-qr ((a l/Matrix) (lim TensorLimits)) -> (r/Result d/QrFactor str)
-    (m/let-result (r/Ok r/Err) ((_ (factor-check a lim 1)) (qr (d/qr a))
+    (m/let-result (r/Ok r/Err) ((_ (factor-check a lim 1 0)) (qr (d/qr a))
                                (_ (tensor-matrix-check (d/qrfactor-q qr) lim))
                                (_ (tensor-matrix-check (d/qrfactor-r qr) lim)))
-      (r/Ok qr))))
+      (r/Ok qr)))
+
+  ;; Narrows a value in [1, 2^512) to [1, 2) by halving power-of-two steps, adding each step to the exponent e.
+  (def- expo2-refine ((v f64) (e i64) (k i64) (step f64)) -> i64
+    (cond
+      ((fx= k 0) e)
+      ((not (f64< v step)) (expo2-refine (f64/ v step) (fx+ e k) (fxshr k 1) (f64sqrt step)))
+      (t (expo2-refine v e (fxshr k 1) (f64sqrt step)))))
+
+  ;; Brings a positive value into [1, 2^512) with exact 2^512 steps, then refines its exponent.
+  (def- expo2-coarse ((v f64) (e i64)) -> i64
+    (cond
+      ((not (f64< v 1.3407807929942597e+154)) (expo2-coarse (f64* v 7.458340731200207e-155) (fx+ e 512)))
+      ((f64< v 1.0) (expo2-coarse (f64* v 1.3407807929942597e+154) (fx- e 512)))
+      (t (expo2-refine v e 256 (f64sqrt 1.3407807929942597e+154)))))
+
+  ;; Returns floor(log2 |v|) for a finite nonzero double, subnormals included, using only exact scalings (0 for 0).
+  (def tensor-expo2 ((v f64)) -> i64
+    (let ((a (l/f64-abs v))) (if (and (f64> a 0.0) (l/f64-finite-p a)) (expo2-coarse a 0) 0)))
+
+  ;; True when |v| is zero or within [2^-300, 2^300), where a product of three such values stays a normal number;
+  ;; equivalent to (tensor-expo2 v) in [-300, 300) without computing the exponent.
+  (def tensor-pow2-safe? ((v f64)) -> bool
+    (let ((a (l/f64-abs v))) (or (f64= a 0.0) (and (not (f64< a 4.909093465297727e-91)) (f64< a 2.037035976334486e+90)))))
+
+  ;; Multiplies by 2^e exactly in steps of at most 2^600, so no step overflows or underflows unless the result does.
+  (def tensor-shift ((v f64) (e i64)) -> f64
+    (cond
+      ((fx= e 0) v)
+      ((fx> e 600) (tensor-shift (f64* v (l/pow2-f64 600)) (fx- e 600)))
+      ((fx< e -600) (tensor-shift (f64* v (l/pow2-f64 -600)) (fx+ e 600)))
+      (t (f64* v (l/pow2-f64 e)))))
+
+  ;; Multiplies every lane by 2^e exactly with the same bounded steps; returns the argument itself when e is 0.
+  (def tensor-scale-pow2 ((v f64-vec) (e i64)) -> f64-vec
+    (cond
+      ((fx= e 0) v)
+      ((fx> e 600) (tensor-scale-pow2 (f64-vec-scale v (l/pow2-f64 600)) (fx- e 600)))
+      ((fx< e -600) (tensor-scale-pow2 (f64-vec-scale v (l/pow2-f64 -600)) (fx+ e 600)))
+      (t (f64-vec-scale v (l/pow2-f64 e))))))
