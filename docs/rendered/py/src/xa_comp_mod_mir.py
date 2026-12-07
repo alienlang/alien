@@ -336,14 +336,16 @@ def xa_air_par_compile_fns(funcs, mod_data, fn_lbl_map, data_map, cmod, fast_ra_
     else:
         return xa_air_compile_fns_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, sst0)
 
-# Compile one native runtime routine on the live path, retaining any module data it emits.
+# Compile one native runtime routine on the live path, keeping the module data it emits. It compiles against an empty
+# data list, then stacks its items on `mod`'s, so FP pool reuse stays routine-local and matches its runtime template.
 def xa_air_par_rt_compile_one(form, target_s, sigs, fn_lbl_map, data_map, mod, target):
     afn = xa_air_rt_lower_routine_sigs(form, target_s, sigs)
+    old_data = xa_cmod_xcmdata(mod)
     res = xa_be_x64_compile_fn_with_tgt(
         afn,
         fn_lbl_map,
         data_map,
-        mod,
+        xa_cmod_upd(mod, _data, None),
         None,
         al_bool((not (xa_cmod_sandbox_p(mod) is None))),
         target
@@ -352,7 +354,8 @@ def xa_air_par_rt_compile_one(form, target_s, sigs, fn_lbl_map, data_map, mod, t
         raise RuntimeError(tail(res))
     else:
         payload = tail(res)
-        new_mod = nth(1, payload)
+        fn_mod = nth(1, payload)
+        new_mod = xa_cmod_upd(fn_mod, _data, xa_append_fast(xa_cmod_xcmdata(fn_mod), old_data))
         ir = head(payload)
         opt = (
             xa_peephole_for_mod(ir, new_mod)

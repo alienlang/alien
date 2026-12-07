@@ -344,14 +344,16 @@ pub fn xa_air_par_compile_fns(funcs: Val, mod_data: Val, fn_lbl_map: Val, data_m
     }
 }
 
-/// Compile one native runtime routine on the live path, retaining any module data it emits.
+/// Compile one native runtime routine on the live path, keeping the module data it emits. It compiles against an empty
+/// data list, then stacks its items on `mod`'s, so FP pool reuse stays routine-local and matches its runtime template.
 pub fn xa_air_par_rt_compile_one(form: Val, target_s: Val, sigs: Val, fn_lbl_map: Val, data_map: Val, mod_: Val, target: Val) -> Val {
     let afn = xa_air_rt_lower_routine_sigs(form, target_s, sigs);
+    let old_data = xa_cmod_xcmdata(mod_);
     let res = xa_be_x64_compile_fn_with_tgt(
         afn,
         fn_lbl_map,
         data_map,
-        mod_,
+        xa_cmod_upd(mod_, _data, None),
         None,
         (!xa_cmod_sandbox_p(mod_).is_none()),
         target
@@ -360,7 +362,8 @@ pub fn xa_air_par_rt_compile_one(form: Val, target_s: Val, sigs: Val, fn_lbl_map
         panic!("{}", tail(res));
     } else {
         let payload = tail(res);
-        let new_mod = nth(1, payload);
+        let fn_mod = nth(1, payload);
+        let new_mod = xa_cmod_upd(fn_mod, _data, xa_append_fast(xa_cmod_xcmdata(fn_mod), old_data));
         let ir = head(payload);
         let opt = if al_truthy(&(xa_cmod_sandbox_p(new_mod))) {
             xa_peephole_for_mod(ir, new_mod)

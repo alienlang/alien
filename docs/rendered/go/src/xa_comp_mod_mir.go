@@ -525,14 +525,16 @@ func xaAirParCompileFns(funcs any, modData any, fnLblMap any, dataMap any, cmod 
 	}
 }
 
-// Compile one native runtime routine on the live path, retaining any module data it emits.
+// Compile one native runtime routine on the live path, keeping the module data it emits. It compiles against an empty
+// data list, then stacks its items on `mod`'s, so FP pool reuse stays routine-local and matches its runtime template.
 func xaAirParRtCompileOne(form any, targetS any, sigs any, fnLblMap any, dataMap any, mod any, target any) any {
 	afn := xaAirRtLowerRoutineSigs(form, targetS, sigs)
+	oldData := xaCmodXcmdata(mod)
 	res := xaBeX64CompileFnWithTgt(
 		afn,
 		fnLblMap,
 		dataMap,
-		mod,
+		xaCmodUpd(mod, _data, nil),
 		nil,
 		(!(xaCmodSandboxP(mod) == nil)),
 		target,
@@ -541,7 +543,8 @@ func xaAirParRtCompileOne(form any, targetS any, sigs any, fnLblMap any, dataMap
 		panic(alTail(res))
 	} else {
 		payload := alTail(res)
-		newMod := nth(1, payload)
+		fnMod := nth(1, payload)
+		newMod := xaCmodUpd(fnMod, _data, xaAppendFast(xaCmodXcmdata(fnMod), oldData))
 		ir := alHead(payload)
 		opt := func() any { if alTruthy(xaCmodSandboxP(newMod)) { return xaPeepholeForMod(ir, newMod) }; return xaPeepholeO2(ir) }()
 		return []any{opt, xaParResetCode(newMod), afn}
