@@ -29,6 +29,8 @@ Before you dive in, check out our browser-based demos (zero server, running clie
 
 Explore the Alien Stack at a glance: click any mini-banner or deep link below to jump straight to that pillar's code sample, benchmarks, and docs.
 
+<br>
+
 <p>
   <a href="#1-language">
     <picture>
@@ -44,6 +46,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   - **9.8x-47.6x** faster compiles (**~45 ms** cold, **1.7x** Go); **1.3x-5.6x** faster native speed than C `-O2` & Rust `-O`.
   - **658.3k req/s** HTTP/1.1 keep-alive (ahead of C, Rust, Go, Erlang & Node); **355-384 KB** static binaries (**15x** smaller than Go, **28x** smaller than Rust).
   - **0** static hazards (vs **146** Rust, **968** C11) and built-in verified post-quantum crypto (**1.3x-2.6x** OpenSSL, new & hardening; [six-language ACR benchmarks](bench/acr/conc_bench/README.md)).
+
+<br>
 
 <p>
   <a href="#2-database-aliendb">
@@ -61,6 +65,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   - **3.72x** faster 10M-row WAL bulk ingest than RocksDB (**1.40x** LMDB no-WAL); **8.3x-17.2x** faster embedded lookups, **55x** faster BM25, plus faster vector (**1.39x**) & JSONB (**2.2x**) queries.
   - **`<90 KiB`** Wasm edge DB (**48x-66x** faster than `sql.js`), live Zero-ETL HTAP (**53.4x** faster than rebuild), and **366** public proofs / **12,600** chaos trials.
 
+<br>
+
 <p>
   <a href="#3-web-alienweb">
     <picture>
@@ -77,6 +83,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   - Core server throughput: **474.6k req/s** JSON API (**2.21x** Go, **3.66x** Node), **574.8k RPC/s**, **110.4k pages/s** SSR, and TLS 1.3 + H2 **1.28x** Go at **2.64x** less RAM.
   - XSS-immune `SafeHtml` by construction and **582** public Lean 4 proofs.
 
+<br>
+
 <p>
   <a href="#4-mobile-alientouch">
     <picture>
@@ -91,6 +99,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Highlights:**
   - **0.19 ms** iOS / **0.34 ms** Android touch-to-frame (**44x** / **24x** under the **8.33 ms** 120 Hz budget).
   - **52x** faster iOS & **259x** faster Android live edits with preserved 2.4x pinch-zoom & likes.
+
+<br>
 
 <p>
   <a href="#5-machine-learning-alien-ml">
@@ -108,6 +118,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   - Matches 16-layer DP4 FSDP training (**1.005x**) and beats PyTorch & JAX on parity-verified GPT pre-training (**1.007x** PyTorch, **1.057x** JAX).
   - **1.07x-2.70x** faster CPU Llama-3 serving than PyTorch (**1.08x-4.27x** `llama.cpp`), **2.57x** faster CPU MiniGPT training, and **352** Lean proofs.
 
+<br>
+
 <p>
   <a href="#6-data-warehouse-aliendw">
     <picture>
@@ -124,6 +136,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with direct-on-disk `io_uring` Parquet.
   - **`<90 KiB`** `AlienDW-Lite` Wasm (**>400x** smaller than DuckDB-Wasm) and **143** public (**149** total) [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean).
 
+<br>
+
 <p>
   <a href="#7-operating-system-alienos">
     <picture>
@@ -139,6 +153,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   - Launches **1,000** isolated KVM domains in **23.7 ms** (**6.18x** faster than Linux processes) with **203.5 us** warm KVM reset.
   - Hardware-isolated CR3+PCID IPC **10.1x** faster than Linux and Ring-0 `/dev/kvm` syscalls up to **8.4%** faster than GCC `-O3`.
   - Zero ambient authority, **538 KiB** zero-import Wasm32 kernel, **215** public Lean 4 proofs, and **1,412** negative exploit tests.
+
+<br>
 
 <p>
   <a href="#8-browser-alienbrowser">
