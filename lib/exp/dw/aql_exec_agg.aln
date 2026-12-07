@@ -13,7 +13,8 @@
     dw-match-f64-expr
     DwGlobalAcc DwGrpPlan DwGrpResult make-dwgrpresult
     dwgrpplan-mode dwgrpplan-cap0 dwgrpplan-na dwgrpplan-kinds
-    dwgrpplan-min0 dwgrpplan-gty0 dwgrpplan-acols dwgrpplan-fkinds
+    dwgrpplan-min0 dwgrpplan-min1 dwgrpplan-dom0 dwgrpplan-dom1
+    dwgrpplan-gty0 dwgrpplan-gty1 dwgrpplan-acols dwgrpplan-fkinds
     dwgrpresult-plan dwgrpresult-cap dwgrpresult-used dwgrpresult-iv dwgrpresult-fv dwgrpresult-cv
     dw-vec-try-meta-global-agg
     dw-vec-agg-can-fast-p
@@ -49,17 +50,29 @@
       ((p/ExprBin p/BinAdd (p/ExprCol c0) r) (if (expr-lit-f64-eq r 1.0) c0 -1))
       (_ -1)))
 
+  (def- match-col-or-cast ((e p/DwExpr)) -> i64
+    (match e
+      ((p/ExprCol c0) c0)
+      ((p/ExprCastF64 (p/ExprCol c0)) c0)
+      (_ -1)))
+
   (def dw-match-f64-expr ((e p/DwExpr)) -> F64ExprKind
     (match e
       ((p/ExprCol c0) (F64Col c0))
-      ((p/ExprBin p/BinMul (p/ExprCol a) (p/ExprCol b)) (F64Mul2 a b))
-      ((p/ExprBin p/BinMul (p/ExprCol a) r)
-       (let ((b (match-one-minus-col r))) (if (fx>= b 0) (F64MulOneMinus a b) (F64Other))))
+      ((p/ExprCastF64 (p/ExprCol c0)) (F64Col c0))
       ((p/ExprBin p/BinMul (p/ExprBin p/BinMul (p/ExprCol a) r1) r2)
        (let ((b (match-one-minus-col r1)) (c0 (match-one-plus-col r2)))
          (if (and (fx>= b 0) (fx>= c0 0)) (F64MulOneMinusOnePlus a b c0) (F64Other))))
-      ((p/ExprBin p/BinSub (p/ExprBin p/BinMul (p/ExprCol a) r1) (p/ExprBin p/BinMul (p/ExprCol c0) (p/ExprCol d)))
-       (let ((b (match-one-minus-col r1))) (if (fx>= b 0) (F64SubMul a b c0 d) (F64Other))))
+      ((p/ExprBin p/BinMul l r)
+       (let ((a (match-col-or-cast l)) (b (match-col-or-cast r)))
+         (if (and (fx>= a 0) (fx>= b 0))
+           (F64Mul2 a b)
+           (if (fx>= a 0)
+             (let ((bm (match-one-minus-col r))) (if (fx>= bm 0) (F64MulOneMinus a bm) (F64Other)))
+             (F64Other)))))
+      ((p/ExprBin p/BinSub (p/ExprBin p/BinMul (p/ExprCol a) r1) (p/ExprBin p/BinMul l2 r2))
+       (let ((b (match-one-minus-col r1)) (c0 (match-col-or-cast l2)) (d (match-col-or-cast r2)))
+         (if (and (fx>= b 0) (fx>= c0 0) (fx>= d 0)) (F64SubMul a b c0 d) (F64Other))))
       (_ (F64Other))))
 
   ;; 2. Flat Open-Addressed Affine i64 Hash Set (exact COUNT(DISTINCT))
@@ -323,6 +336,21 @@
   (def dw-vec-try-meta-global-agg ((tbl c/DwTable) (aggs (pvec p/DwAggSpec))) -> (? (list (pvec s/DwVal)))
     (meta-agg-lp tbl aggs 0 (pvec-len aggs) (pvec-empty)))
 
+  ;; Validate every column referenced by F64ExprKind is statically numeric (prevents suppressing CAST(str AS f64) errors!).
+  (def- col-numeric-p ((sc s/DwSchema) (ci i64)) -> bool
+    (and (fx>= ci 0) (fx< ci (s/dw-schema-col-count sc))
+         (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))
+           (s/DwI64 t) (s/DwI32 t) (s/DwF64 t) (s/DwF32 t) (_ nil))))
+
+  (def- fkind-numeric-p ((sc s/DwSchema) (fk F64ExprKind)) -> bool
+    (match fk
+      ((F64Col c0) (col-numeric-p sc c0))
+      ((F64Mul2 a b) (and (col-numeric-p sc a) (col-numeric-p sc b)))
+      ((F64MulOneMinus a b) (and (col-numeric-p sc a) (col-numeric-p sc b)))
+      ((F64MulOneMinusOnePlus a b c0) (and (col-numeric-p sc a) (col-numeric-p sc b) (col-numeric-p sc c0)))
+      ((F64SubMul a b c0 d) (and (col-numeric-p sc a) (col-numeric-p sc b) (col-numeric-p sc c0) (col-numeric-p sc d)))
+      (F64Other nil)))
+
   ;; 4. Vectorized Global Aggregation Over Chunk Slices [lo..hi)
   ;; ---------------------------------------------------------------------------
   (def- agg-spec-fast-p ((sc s/DwSchema) (sp p/DwAggSpec)) -> bool
@@ -339,12 +367,12 @@
                 (s/DwI64 t) (s/DwI32 t) (s/DwDate32 t) (s/DwTsUs t) (s/DwStrDict t) (s/DwStrView t) (_ nil))))
         (p/AggSum
          (if (null ex)
-           (and (fx>= ci 0) (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci)) (s/DwI64 t) (s/DwI32 t) (s/DwF64 t) (s/DwF32 t) (_ nil)))
-           (match (dw-match-f64-expr ex) (F64Other nil) (_ t))))
+           (col-numeric-p sc ci)
+           (fkind-numeric-p sc (dw-match-f64-expr ex))))
         (p/AggAvg
          (if (null ex)
-           (and (fx>= ci 0) (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci)) (s/DwI64 t) (s/DwI32 t) (s/DwF64 t) (s/DwF32 t) (_ nil)))
-           (match (dw-match-f64-expr ex) (F64Other nil) (_ t))))
+           (col-numeric-p sc ci)
+           (fkind-numeric-p sc (dw-match-f64-expr ex))))
         (_ (and (null ex) (fx>= ci 0)
                 (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))
                   (s/DwI64 t) (s/DwI32 t) (s/DwDate32 t) (s/DwTsUs t) (s/DwF64 t) (s/DwF32 t) (_ nil)))))))
@@ -794,10 +822,10 @@
         (p/AggCount (if (and (null ex) (fx>= ci 0) (match ty ((s/DwFixedF32 _) nil) (s/DwListI64 nil) (_ t))) 0 -1))
         (p/AggSum (cond ((and is-int (safe-int-sum-col-p tbl ci ty)) 1)
                         ((and (null ex) (match ty (s/DwF64 t) (s/DwF32 t) (_ nil))) 3)
-                        ((and (not (null ex)) (not (match (dw-match-f64-expr ex) (F64Other t) (_ nil)))) 3) (t -1)))
+                        ((and (not (null ex)) (fkind-numeric-p sc (dw-match-f64-expr ex))) 3) (t -1)))
         (p/AggAvg (cond ((and is-int (safe-int-sum-col-p tbl ci ty)) 2)
                         ((and (null ex) (match ty (s/DwF64 t) (s/DwF32 t) (_ nil))) 4)
-                        ((and (not (null ex)) (not (match (dw-match-f64-expr ex) (F64Other t) (_ nil)))) 4) (t -1)))
+                        ((and (not (null ex)) (fkind-numeric-p sc (dw-match-f64-expr ex))) 4) (t -1)))
         (p/AggMin (if (and (null ex) (fx>= ci 0))
                     (cond ((match ty (s/DwI64 t) (s/DwI32 t) (s/DwDate32 t) (s/DwTsUs t) (_ nil)) 5)
                           ((match ty (s/DwF64 t) (s/DwF32 t) (_ nil)) 7) (t -1)) -1))
@@ -832,18 +860,21 @@
           (if (null meta) nil
             (let ((ks (vec-ref meta 0)) (cs (vec-ref meta 1)) (fks (vec-ref meta 2)) (tys (vec-ref meta 3)))
               (if (fx= ng 1)
-                (let* ((g0 (pvec-ref gcs 0)) (ty0 (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) g0))))
+                (let* ((g0 (pvec-ref gcs 0)) (ty0 (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) g0)))
+                       (nr-tot (c/dwtable-total-rows tbl))
+                       (dlim0 (let ((m4 (fx* nr-tot 4))) (if (fx< m4 4096) 4096 m4)))
+                       (dlim (if (fx> dlim0 131072) 131072 dlim0)))
                   (match ty0
                     ((s/DwDec64 _) nil)
-                    (s/DwI64 (let ((d0 (dense-int-dom tbl g0 131072)))
+                    (s/DwI64 (let ((d0 (dense-int-dom tbl g0 dlim)))
                                (if (not (null d0))
                                  (make-dwgrpplan 0 g0 -1 ty0 ty0 (car d0) (cdr d0) 0 1 (cdr d0) na ks cs fks tys)
                                  (make-dwgrpplan 1 g0 -1 ty0 ty0 0 0 0 1 1024 na ks cs fks tys))))
-                    (s/DwI32 (let ((d0 (dense-int-dom tbl g0 131072)))
+                    (s/DwI32 (let ((d0 (dense-int-dom tbl g0 dlim)))
                                (if (not (null d0))
                                  (make-dwgrpplan 0 g0 -1 ty0 ty0 (car d0) (cdr d0) 0 1 (cdr d0) na ks cs fks tys)
                                  (make-dwgrpplan 1 g0 -1 ty0 ty0 0 0 0 1 1024 na ks cs fks tys))))
-                    (s/DwDate32 (let ((d0 (dense-int-dom tbl g0 131072)))
+                    (s/DwDate32 (let ((d0 (dense-int-dom tbl g0 dlim)))
                                   (if (not (null d0))
                                     (make-dwgrpplan 0 g0 -1 ty0 ty0 (car d0) (cdr d0) 0 1 (cdr d0) na ks cs fks tys)
                                     (make-dwgrpplan 1 g0 -1 ty0 ty0 0 0 0 1 1024 na ks cs fks tys))))
@@ -858,10 +889,15 @@
                        (int1 (match ty1 (s/DwI32 t) (s/DwI64 t) (s/DwDate32 t) (_ nil))))
                   (if (not (and int0 int1)) nil
                     (let ((d0 (dense-int-dom tbl g0 256)) (d1 (dense-int-dom tbl g1 256)))
-                      (if (or (null d0) (null d1)) nil
+                      (if (and (not (null d0)) (not (null d1)) (fx<= (fx* (fx+ (cdr d0) 1) (fx+ (cdr d1) 1)) 8192))
                         (let* ((s0 (fx+ (cdr d0) 1)) (s1 (fx+ (cdr d1) 1)) (tot (fx* s0 s1)))
-                          (if (fx> tot 8192) nil
-                            (make-dwgrpplan 3 g0 g1 ty0 ty1 (car d0) s0 (car d1) s1 tot na ks cs fks tys))))))))))))))
+                          (make-dwgrpplan 3 g0 g1 ty0 ty1 (car d0) s0 (car d1) s1 tot na ks cs fks tys))
+                        ;; Wide 2-key integer GROUP BY -> mode 4 (HashI64Pair: injective packed 61-bit key!).
+                        (let ((dw0 (dense-int-dom tbl g0 1000000000)) (dw1 (dense-int-dom tbl g1 1048576)))
+                          (if (or (null dw0) (null dw1)) nil
+                            (let ((s0 (fx+ (cdr dw0) 1)) (s1 (fx+ (cdr dw1) 1)))
+                              (if (fx> s0 (fx/ 1000000000000000 s1)) nil
+                                (make-dwgrpplan 4 g0 g1 ty0 ty1 (car dw0) s0 (car dw1) s1 1024 na ks cs fks tys))))))))))))))))
 
   ;; 5a. Single-Vector Column-at-a-Time Affine Scatter Kernels (100% FBIP!)
   ;; ---------------------------------------------------------------------------
@@ -1376,15 +1412,24 @@
                                   (i64-vec-make (fx* new-slots na) 0)
                                   (fx- ncap 1) cnt i))
           (let ((r (if (null idx) i (i32-vec-ref idx i))) (gi (fx- i start-i)))
-            (if (not (c/dw-valid-get (c/dw-col-valid gcol) r))
+            (if (and (not (fx= m 4)) (not (c/dw-valid-get (c/dw-col-valid gcol) r)))
               (let* ((was (u8-vec-ref us cap))
                      (cnt1 (if (fx= was 0) (fx+ cnt 1) cnt)))
                 (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
                                     (i32-vec-set gids gi cap) cap cnt1 ks sks
                                     (if (fx= was 0) (u8-vec-set us cap 1) us) iv fv cv))
               (let ((mask (fx- cap 1)))
-                (if (fx= m 1)
-                  (let* ((k (c/dw-col-i64-at gcol r)) (sl (hash-i64-slot k mask)))
+                (if (or (fx= m 1) (fx= m 4))
+                  (let* ((k (if (fx= m 1)
+                              (c/dw-col-i64-at gcol r)
+                              (let* ((c1 (pvec-ref cols (dwgrpplan-gcol1 pl)))
+                                     (d0 (dwgrpplan-dom0 pl)) (d1 (dwgrpplan-dom1 pl))
+                                     (k0 (if (c/dw-valid-get (c/dw-col-valid gcol) r)
+                                           (fx- (c/dw-col-i64-at gcol r) (dwgrpplan-min0 pl)) (fx- d0 1)))
+                                     (k1 (if (c/dw-valid-get (c/dw-col-valid c1) r)
+                                           (fx- (c/dw-col-i64-at c1 r) (dwgrpplan-min1 pl)) (fx- d1 1))))
+                                (fx+ (fx* k0 d1) k1))))
+                         (sl (hash-i64-slot k mask)))
                     (cond
                       ((fx= (u8-vec-ref us sl) 0)
                        (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
@@ -1658,7 +1703,7 @@
                         (merge-soa-fv (dwgrpplan-kinds pl) (dwgrpresult-fv src) (dwgrpresult-cv src) si dsl sslots dslots 0 na fv)
                         (merge-soa-cv (dwgrpresult-cv src) si dsl sslots dslots 0 na cv)))
         ((and (fx= (i64-vec-ref ks dsl) k)
-              (or (fx= m 1) (equal (vec-ref sks dsl) (vec-ref (dwgrpresult-skeys src) si))))
+              (or (fx= m 1) (fx= m 4) (equal (vec-ref sks dsl) (vec-ref (dwgrpresult-skeys src) si))))
          (merge-hash-lp pl rs (fx+ si 1) cap cnt ks sks us
                         (merge-soa-iv (dwgrpplan-kinds pl) (dwgrpresult-iv src) (dwgrpresult-cv src) si dsl sslots dslots 0 na iv)
                         (merge-soa-fv (dwgrpplan-kinds pl) (dwgrpresult-fv src) (dwgrpresult-cv src) si dsl sslots dslots 0 na fv)
@@ -1742,9 +1787,10 @@
         (fin-grp-rows pl res0 (fx+ sl 1) end nslots acc)
         (let* ((m (dwgrpplan-mode pl)) (na (dwgrpplan-na pl)) (cap (dwgrpresult-cap res0))
                (row0
-                 (if (fx= m 3)
+                 (if (or (fx= m 3) (fx= m 4))
                    (let* ((d0 (dwgrpplan-dom0 pl)) (d1 (dwgrpplan-dom1 pl))
-                          (k0 (fx/ sl d1)) (k1 (fxmod sl d1))
+                          (raw (if (fx= m 3) sl (i64-vec-ref (dwgrpresult-keys res0) sl)))
+                          (k0 (fx/ raw d1)) (k1 (fxmod raw d1))
                           (v0 (if (fx= k0 (fx- d0 1)) (s/DwValNull) (int-key-val (dwgrpplan-gty0 pl) (fx+ (dwgrpplan-min0 pl) k0))))
                           (v1 (if (fx= k1 (fx- d1 1)) (s/DwValNull) (int-key-val (dwgrpplan-gty1 pl) (fx+ (dwgrpplan-min1 pl) k1)))))
                      (pvec-push (pvec-push (pvec-empty) v0) v1))
@@ -1761,9 +1807,10 @@
   (def- build-one-grp-row ((pl DwGrpPlan) (res0 DwGrpResult) (sl i64) (nslots i64)) -> (pvec s/DwVal)
     (let* ((m (dwgrpplan-mode pl)) (na (dwgrpplan-na pl)) (cap (dwgrpresult-cap res0))
            (row0
-             (if (fx= m 3)
+             (if (or (fx= m 3) (fx= m 4))
                (let* ((d0 (dwgrpplan-dom0 pl)) (d1 (dwgrpplan-dom1 pl))
-                      (k0 (fx/ sl d1)) (k1 (fxmod sl d1))
+                      (raw (if (fx= m 3) sl (i64-vec-ref (dwgrpresult-keys res0) sl)))
+                      (k0 (fx/ raw d1)) (k1 (fxmod raw d1))
                       (v0 (if (fx= k0 (fx- d0 1)) (s/DwValNull) (int-key-val (dwgrpplan-gty0 pl) (fx+ (dwgrpplan-min0 pl) k0))))
                       (v1 (if (fx= k1 (fx- d1 1)) (s/DwValNull) (int-key-val (dwgrpplan-gty1 pl) (fx+ (dwgrpplan-min1 pl) k1)))))
                  (pvec-push (pvec-push (pvec-empty) v0) v1))
@@ -1842,7 +1889,8 @@
   (def dw-vec-grp-finalize-topn ((res0 DwGrpResult) (keys (pvec p/DwSortKey)) (lim i64) (off i64))
                                 -> (? (list (pvec s/DwVal)))
     (let* ((pl (dwgrpresult-plan res0)) (cap (dwgrpresult-cap res0)) (nslots (fx+ cap 1))
-           (ng (if (fx= (dwgrpplan-mode pl) 3) 2 1)))
+           (m (dwgrpplan-mode pl))
+           (ng (if (or (fx= m 3) (fx= m 4)) 2 1)))
       (if (or (not (fx= (pvec-len keys) 1)) (fx<= lim 0) (fx> lim 64) (fx< off 0) (fx> off 64) (fx> (fx+ off lim) 64))
         nil
         (let* ((sk (pvec-ref keys 0))
@@ -1851,7 +1899,7 @@
                (nf (p/dwsortkey-nulls-first sk))
                (ai (fx- scol ng))
                (kcap (fx+ off lim))
-               (end (if (fx= (dwgrpplan-mode pl) 3) (fx- cap 1) cap)))
+               (end (if (or (fx= m 3) (fx= m 4)) (fx- cap 1) cap)))
           (if (or nf (fx< ai 0) (fx>= ai (dwgrpplan-na pl)))
             nil
             (let ((k (i64-vec-ref (dwgrpplan-kinds pl) ai)) (base (fx* ai nslots)))
@@ -1874,7 +1922,7 @@
   (def dw-vec-grp-finalize ((res0 DwGrpResult)) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
     (let* ((pl (dwgrpresult-plan res0)) (cap (dwgrpresult-cap res0)) (nslots (fx+ cap 1))
            (m (dwgrpplan-mode pl)))
-      (if (fx= m 3)
+      (if (or (fx= m 3) (fx= m 4))
         (res/Ok (fin-grp-rows pl res0 0 (fx- cap 1) nslots nil))
         (let* ((nonnull-rows (fin-grp-rows pl res0 0 (fx- cap 1) nslots nil)))
           (if (fx= (u8-vec-ref (dwgrpresult-used res0) cap) 1)

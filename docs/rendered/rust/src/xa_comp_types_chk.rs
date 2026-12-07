@@ -2409,7 +2409,7 @@ pub fn xa_rw_need_loop(kind: Val, xs: Val, stk: Val, mode: Val) -> Val {
                 true
             }
         } else if (kind == 3) {
-            if pairp(x) {
+            if (pairp(x) && xa_mpat_rich_p(head(x)).is_none()) {
                 xa_rw_need_loop(0, tail(x), xa_rw_need_push(3, rest, stk), mode)
             } else {
                 true
@@ -2565,6 +2565,8 @@ pub fn xa_strict_check_raw_type_loop(stk: Val, st0: Val, ctx: Val, what: Val) ->
         let rem = tail(stk);
         if t0.is_none() {
             xa_strict_check_raw_type_loop(rem, st0, ctx, what)
+        } else if al_truthy(&(xa_bor_type_p(t0))) {
+            xa_strict_check_raw_type_loop(cons(xa_bor_erase(t0), rem), st0, ctx, what)
         } else if (!xa_eff_token_name(t0).is_none()) {
             xa_strict_check_raw_type_loop(rem, st0, ctx, what)
         } else if symbolp(t0) {

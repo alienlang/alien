@@ -1149,7 +1149,9 @@ pub fn xar_go_render_cond(expr: Val, env: Val, stbl: Val) -> Val {
     let local = (!xar_env_rmap(env).get(hn).is_none());
     let args = (if pairp(expr) { tail(expr) } else { None });
     let n = xar_proper_list_len(args);
-    if ((!al_truthy(&(local))) && (hn == "not") && (n == 1)) {
+    if al_truthy(&(xar_t18_predicate_p(expr))) {
+        xar_t18_expr(expr, env, stbl, "go")
+    } else if ((!al_truthy(&(local))) && (hn == "not") && (n == 1)) {
         concat("(!", xar_go_wrap_recv(xar_go_render_cond(head(args), env, stbl)), ")")
     } else if ((!al_truthy(&(local))) && al_truthy(&(xar_str_eq2(hn, "and", "or"))) && (n >= 2)) {
         xar_fmt_bin_chain(
@@ -1634,7 +1636,9 @@ pub fn xar_go_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
 
 /// Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls.
 pub fn xar_go_render_expr(expr: Val, env: Val, stbl: Val) -> Val {
-    if expr.is_none() {
+    if al_truthy(&(xar_t18_marker_p(expr))) {
+        xar_t18_expr(expr, env, stbl, "go")
+    } else if expr.is_none() {
         "nil"
     } else if (al_eq(expr, true) && xar_env_rmap(env).get("t").is_none()) {
         "true"

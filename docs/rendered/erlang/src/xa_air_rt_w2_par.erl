@@ -388,7 +388,7 @@ xa_air_rt_w2p_intern_short_classes(Fold, StrSafe, LongOpt) ->
                             ['==', lw, 116],
                             [
                                 'let',
-                                [[tv, i64, ['val->i64', [true]]]],
+                                [[tv, i64, ['val->i64', ['$alien:sym:true']]]],
                                 ['if', ['and', ['!=', tv, 0], ['!=', tv, 7]], [ret, ['i64->val', tv]]]
                             ]
                         ],
@@ -1973,7 +1973,11 @@ xa_air_rt_w2p_actor_part_03() ->
                 'let',
                 [[w, i64, ['val->i64', x]]],
                 ['if', ['!=', ['and', w, 7], 5], [ret, [nil]]],
-                ['if', ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 72], [ret, [true]]],
+                [
+                    'if',
+                    ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 72],
+                    [ret, ['$alien:sym:true']]
+                ],
                 [ret, [nil]]
             ]
         ],
@@ -2864,7 +2868,7 @@ xa_air_rt_w2p_actor_part_06() ->
                                 [mw, i64, ['val->i64', msg]],
                                 [is_fx, b1, ['==', ['and', mw, 7], 0]],
                                 [is_nil, b1, ['==', mw, 7]],
-                                [is_t, b1, ['==', mw, ['val->i64', [true]]]],
+                                [is_t, b1, ['==', mw, ['val->i64', ['$alien:sym:true']]]],
                                 [enc, i64, 0]
                             ],
                             [
@@ -3041,7 +3045,7 @@ xa_air_rt_w2p_actor_part_07() ->
                                         'let',
                                         [[imm, i64, [load, i64, ['i64->ptr', m], 24]]],
                                         ['call-void', "rt_w2p_msg_free", m],
-                                        ['if', ['!=', ['and', fl, 1], 0], [ret, [true], 1], [ret, ['i64->val', imm], 1]]
+                                        ['if', ['!=', ['and', fl, 1], 0], [ret, ['$alien:sym:true'], 1], [ret, ['i64->val', imm], 1]]
                                     ]
                                 ]
                             ],
@@ -3357,7 +3361,7 @@ xa_air_rt_w2p_actor_part_08() ->
                                             [store, i64, ['i64->ptr', mn], 8, [load, i64, ['i64->ptr', target], 56]],
                                             [store, i64, ['i64->ptr', target], 56, mn],
                                             ['call-void', "rt_spin_unlock", mlk],
-                                            [ret, [true]]
+                                            [ret, ['$alien:sym:true']]
                                         ]
                                     ],
                                     ['call-void', "rt_spin_unlock", mlk],
@@ -3375,7 +3379,7 @@ xa_air_rt_w2p_actor_part_08() ->
                             [enc, i64, [call, "rt_wire_encode", msg_val, 0]]
                         ],
                         ['call-void', "rt_w2p_actor_push_msg", self_act, enc],
-                        [ret, [true]]
+                        [ret, ['$alien:sym:true']]
                     ]
                 ]
             ]

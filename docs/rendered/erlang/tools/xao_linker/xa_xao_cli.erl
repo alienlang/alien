@@ -1411,7 +1411,7 @@ xal_st_a64_xao6_and_parse() ->
                 true -> ("a64 XAO7 decode failed: " ++ E2);
                 false -> case ((xal_read_u32_at(Enc, 4) band 16) =:= 0) of
                     true -> "a64 XAO7 flags bit 4 (16) not set";
-                    false -> case (not ((al_len(O2) =:= 25) andalso al_truthy(al_at(O2, 22)))) of
+                    false -> case (not ((al_len(O2) =:= 27) andalso al_truthy(al_at(O2, 22)))) of
                         true -> "a64 XAO7 decode did not set slot 22 = t";
                         false -> Ser = xal_serialize_xao1(O2),
                         case (string_find(Ser, "ARCH aarch64\n", 0) < 0) of
@@ -2216,11 +2216,11 @@ xal_st_btbl_and_xao7() ->
                                                         false -> case ((not al_truthy(string_eq_at(Ex1, 0, "XAO7"))) orelse
                                                             (not al_truthy(string_eq_at(Ea1, 0, "XAO7")))) of
                                                             true -> "XAO7 magic missing from encoded object";
-                                                            false -> case ((not (al_len(Dx1) =:= 25)) orelse
+                                                            false -> case ((not (al_len(Dx1) =:= 27)) orelse
                                                                 (not (al_at(Dx1, 24) =:= 12)) orelse
                                                                 (al_len(al_at(Dx1, 23)) =:= 0)) of
                                                                 true -> "x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch";
-                                                                false -> case ((not (al_len(Da1) =:= 25)) orelse
+                                                                false -> case ((not (al_len(Da1) =:= 27)) orelse
                                                                     (not (al_at(Da1, 24) =:= 12)) orelse
                                                                     (al_len(al_at(Da1, 23)) =:= 0)) of
                                                                     true -> "a64 XAO7 BTBL/USER_TEXT_END decode mismatch";
@@ -3284,7 +3284,11 @@ xal_run_self_test_all(Comp) ->
                                 R16err = case xal_st_r16_xao_checks(C, Qemu) of
                                     AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                     _ ->
-                                        xal_st_xif_t14_cross_unit(C, Qemu)
+                                        case xal_st_xif_t14_cross_unit(C, Qemu) of
+                                            AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                            _ ->
+                                                xal_st_t18c_xif(C)
+                                        end
                                 end,
                                 case al_truthy(R16err) of
                                     true -> R16err;

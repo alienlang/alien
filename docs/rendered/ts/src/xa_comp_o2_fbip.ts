@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 106 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7,6 +7,7 @@ const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ??
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -1619,25 +1620,199 @@ export function xaO2MlinSafeReadPush(hn: unknown, args: unknown, active: unknown
   }
 }
 
-/** Recognizes pass-through (`0`) or in-place updatable (`1`: `map-put`/`put`) self-TCO arguments for HAMT map FBIP. */
-export function xaO2MlinSelfArgK(ak: unknown, active: unknown, shad: unknown, funs: unknown): unknown {
-  if (al_truthy(xaO2IsVarP(ak, active))) {
-    return cons(0n, null);
-  } else if (((pairp(ak) === null) || (symbolp(head(ak)) === null))) {
-    return null;
+/**
+ * Explicit-stack walk of a self-call argument of an `-O2` linear candidate `active` over `(expr . shad)` items:
+ * accepts the parameter itself, an update chain on it (`mode` `'m`: `put`/`map-put` target slot 0; `'r`: the `cons`
+ * tail) and joins of those (`if`, catch-all `cond`/`case`, `let`/`let*`, `progn`, diverging arms). Returns
+ * `(kind . checks)`, kind 1 when some arm updates and 0 when every arm passes the parameter through, `checks` every
+ * other subexpression (tests, keys, values, binder right-hand sides, diverging arms) the caller's linearity scan
+ * proves never mentions `active`; nil when the argument has any other shape.
+ */
+export function xaO2JoinArgWalk(stk: unknown, mode: unknown, active: unknown, funs: unknown, upd: unknown, checks: unknown): unknown {
+  if ((stk === null)) {
+    return cons((al_truthy(upd) ? 1n : 0n), checks);
   } else {
-    const op = al_str(head(ak));
-    const args = tail(ak);
-    if (((!(xaSbHasP(op, shad) === null)) || (!(xaSbGet(op, funs) === null)))) {
+    const e = head(head(stk));
+    const sh = tail(head(stk));
+    if (symbolp(e)) {
+      if (al_truthy(xaO2IsVarP(e, active))) {
+        return xaO2JoinArgWalk(tail(stk), mode, active, funs, upd, checks);
+      } else {
+        return null;
+      }
+    } else if ((!(pairp(e) && symbolp(head(e)) && (!(head(e) === null)) && al_truthy(xaProperListP(e))))) {
       return null;
-    } else if ((!(al_equal(xaListLen(args), 3n)))) {
-      return null;
-    } else if (((al_equal(op, "map-put") || al_equal(op, "put")) && al_truthy(xaO2IsVarP(head(args), active)))) {
-      return cons(1n, [nth(1n, args), nth(2n, args)]);
+    } else {
+      const r = xaO2JoinFormStep(al_str(head(e)), tail(e), sh, mode, active, funs);
+      if ((r === null)) {
+        return null;
+      } else {
+        return xaO2JoinArgWalk(xaAppendFast(head(r), tail(stk)), mode, active, funs, (al_truthy(upd) ? upd : nth(1n, r)), xaAppendFast(nth(2n, r), checks));
+      }
+    }
+  }
+}
+
+/**
+ * One xa-o2-join-arg-walk step for the form `(hn . args)`: `(arms upd-p checks)`, or nil for a shape it rejects (a
+ * two-armed `if` or a `cond`/`case` without a catch-all falls through to nil, which is no linear value). `funs` is the
+ * module function table, or `'none` when unknown, in which case a shadowable `error` never counts as diverging.
+ */
+export function xaO2JoinFormStep(hn: unknown, args: unknown, sh: unknown, mode: unknown, active: unknown, funs: unknown): unknown {
+  const argc = xaListLen(args);
+  if (al_equal(hn, "if")) {
+    if (al_equal(argc, 3n)) {
+      return [[cons(nth(1n, args), sh), cons(nth(2n, args), sh)], null, [head(args)]];
     } else {
       return null;
     }
+  } else if (al_equal(hn, "progn")) {
+    if ((argc > 0n)) {
+      return [[cons(xaO2JoinLast(args), sh)], null, xaO2JoinButlast(args, null)];
+    } else {
+      return null;
+    }
+  } else if (al_equal(hn, "cond")) {
+    return xaO2JoinCond(args, sh, funs, null, null);
+  } else if (al_equal(hn, "case")) {
+    if ((argc > 1n)) {
+      return xaO2JoinCase(tail(args), sh, null, [head(args)]);
+    } else {
+      return null;
+    }
+  } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
+    return xaO2JoinLet(args, sh, active);
+  } else if ((al_equal(hn, "return-val") || al_equal(hn, "__xa_b_error"))) {
+    return [null, null, args];
+  } else if ((al_truthy(xaSbHasP(hn, sh)) || al_eq(funs, sym("none")) || (!(xaSbGet(hn, funs) === null)))) {
+    if ((al_eq(mode, sym("r")) &&
+      al_equal(hn, "cons") &&
+      al_equal(argc, 2n) &&
+      (xaSbHasP(hn, sh) === null))) {
+      return [[cons(nth(1n, args), sh)], true, [head(args)]];
+    } else {
+      return null;
+    }
+  } else if ((al_equal(hn, "error") || al_equal(hn, "__xa_contract_fail"))) {
+    return [null, null, args];
+  } else if ((al_eq(mode, sym("m")) &&
+    al_equal(argc, 3n) &&
+    (al_equal(hn, "put") || al_equal(hn, "map-put")))) {
+    return [[cons(head(args), sh)], true, tail(args)];
+  } else if ((al_eq(mode, sym("r")) && al_equal(argc, 2n) && al_equal(hn, "cons"))) {
+    return [[cons(nth(1n, args), sh)], true, [head(args)]];
+  } else {
+    return null;
   }
+}
+
+/**
+ * `cond` step: every clause needs a body and the last test must be a catch-all, else nil. Returns the last body forms
+ * as arms and the tests plus the other body forms as checks.
+ */
+export function xaO2JoinCond(cls: unknown, sh: unknown, funs: unknown, arms: unknown, checks: unknown): unknown {
+  if ((!(pairp(cls) &&
+    pairp(head(cls)) &&
+    al_truthy(xaProperListP(head(cls))) &&
+    pairp(tail(head(cls)))))) {
+    return null;
+  } else if (pairp(tail(cls))) {
+    return xaO2JoinCond(tail(cls), sh, funs, cons(cons(xaO2JoinLast(tail(head(cls))), sh), arms), cons(head(head(cls)), xaO2JoinButlast(tail(head(cls)), checks)));
+  } else if (al_truthy(xaTypCondCatchAllP(head(head(cls)), sh, (al_eq(funs, sym("none")) ? null : funs)))) {
+    return [
+      cons(cons(xaO2JoinLast(tail(head(cls))), sh), arms),
+      null,
+      xaO2JoinButlast(tail(head(cls)), checks)
+    ];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * `case` step: every clause needs a body and the last head must be a `t`/`else` default, else nil. Clause keys are
+ * data, so only the key expression (already in `checks`) and the non-final body forms are checks.
+ */
+export function xaO2JoinCase(cls: unknown, sh: unknown, arms: unknown, checks: unknown): unknown {
+  if ((!(pairp(cls) &&
+    pairp(head(cls)) &&
+    al_truthy(xaProperListP(head(cls))) &&
+    pairp(tail(head(cls)))))) {
+    return null;
+  } else if (pairp(tail(cls))) {
+    return xaO2JoinCase(tail(cls), sh, cons(cons(xaO2JoinLast(tail(head(cls))), sh), arms), xaO2JoinButlast(tail(head(cls)), checks));
+  } else if (al_truthy(xaCaseIsDefHeadP(head(head(cls))))) {
+    return [
+      cons(cons(xaO2JoinLast(tail(head(cls))), sh), arms),
+      null,
+      xaO2JoinButlast(tail(head(cls)), checks)
+    ];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * `let`/`let*` step: the body's last form is the arm (its binders shadow operator names), the right-hand sides and
+ * the other body forms are checks; nil for a malformed binding or one that rebinds `active`.
+ */
+export function xaO2JoinLet(args: unknown, sh: unknown, active: unknown): unknown {
+  if ((pairp(args) &&
+    pairp(tail(args)) &&
+    al_truthy(xaProperListP(head(args))) &&
+    al_truthy(xaO2JoinBndsOkP(head(args), active)))) {
+    const nsh = xaSymSetAddList(xaO2LetBndNames(head(args), null), sh);
+    return [
+      [cons(xaO2JoinLast(tail(args)), nsh)],
+      null,
+      xaO2CollectRhss(head(args), xaO2JoinButlast(tail(args), null))
+    ];
+  } else {
+    return null;
+  }
+}
+
+/** True when every binding of a walked `let` is `(name rhs)` with a symbol name other than `active`. */
+export function xaO2JoinBndsOkP(bnds: unknown, active: unknown): unknown {
+  if ((bnds === null)) {
+    return true;
+  } else if ((pairp(head(bnds)) &&
+    symbolp(head(head(bnds))) &&
+    (!(head(head(bnds)) === null)) &&
+    pairp(tail(head(bnds))) &&
+    (tail(tail(head(bnds))) === null) &&
+    (!(al_truthy(xaO2IsVarP(head(head(bnds)), active)))))) {
+    return xaO2JoinBndsOkP(tail(bnds), active);
+  } else {
+    return null;
+  }
+}
+
+/** Last element of a non-empty proper list. */
+export function xaO2JoinLast(xs: unknown): unknown {
+  if (pairp(tail(xs))) {
+    return xaO2JoinLast(tail(xs));
+  } else {
+    return head(xs);
+  }
+}
+
+/** Every element but the last of a non-empty proper list, prepended in reverse onto `acc`. */
+export function xaO2JoinButlast(xs: unknown, acc: unknown): unknown {
+  if (pairp(tail(xs))) {
+    return xaO2JoinButlast(tail(xs), cons(head(xs), acc));
+  } else {
+    return acc;
+  }
+}
+
+/**
+ * Recognizes a pass-through (`0`) or in-place updating (`1`: a `map-put`/`put` chain) self-TCO argument for HAMT map
+ * FBIP, also through joins (xa-o2-join-arg-walk): `(kind . checks)`, `checks` being the expressions that may not
+ * mention the map, or nil.
+ */
+export function xaO2MlinSelfArgK(ak: unknown, active: unknown, shad: unknown, funs: unknown): unknown {
+  return xaO2JoinArgWalk([cons(ak, shad)], sym("m"), active, funs, null, null);
 }
 
 /**
@@ -1792,7 +1967,7 @@ export function xaO2MlinLoop(stk: unknown, fname: unknown, arity: unknown, k: un
                 const kind = head(akres);
                 const nreuse = (al_equal(kind, 1n) ? true : hasReuse);
                 const s1 = xaO2MlinPushOtherArgs(args, 0n, k, active, shad, rem);
-                const s2 = (al_equal(kind, 0n) ? s1 : xaO2MlinPushNontail(tail(akres), active, shad, null, s1));
+                const s2 = xaO2MlinPushNontail(tail(akres), active, shad, null, s1);
                 return xaO2MlinLoop(s2, fname, arity, k, funs, nreuse);
               }
             }
@@ -2110,27 +2285,6 @@ export function xaO2RlinLetstarStep(bnds: unknown, lbody: unknown, tail_2: unkno
   }
 }
 
-/** Recognizes `(cons elem active)` accumulator extension in a self-TCO call. */
-export function xaO2RlinConsOfP(expr: unknown, active: unknown, shad: unknown): unknown {
-  return (
-    pairp(expr)
-      ? (
-        symbolp(head(expr))
-          ? (
-            al_equal(al_str(head(expr)), "cons")
-              ? (
-                (xaSbHasP("cons", shad) === null)
-                  ? (al_equal(xaListLen(tail(expr)), 2n) ? xaO2IsVarP(nth(2n, expr), active) : null)
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
-}
-
 /** Recognizes `(reverse active)` in tail position for in-place destructive list reversal. */
 export function xaO2RlinRevOfP(expr: unknown, active: unknown, shad: unknown): unknown {
   return (
@@ -2340,23 +2494,11 @@ export function xaO2RlinLoop(stk: unknown, fname: unknown, arity: unknown, k: un
           if (((tail_2 === null) || (!(al_equal(xaListLen(args), arity))))) {
             return null;
           } else {
-            const ak = nth(k, args);
-            const others = xaO2RlinOtherArgs(args, 0n, k, null);
-            if (al_truthy(xaO2IsVarP(ak, active))) {
-              if (al_truthy(xaExprsUseVarP(others, active))) {
-                return null;
-              } else {
-                return xaO2RlinLoop(xaO2RlinPushNontail(others, active, shad, rem), fname, arity, k, hasRev);
-              }
-            } else if (al_truthy(xaO2RlinConsOfP(ak, active, shad))) {
-              const e = nth(1n, ak);
-              if ((al_truthy(xaExprsUseVarP([e], active)) || al_truthy(xaExprsUseVarP(others, active)))) {
-                return null;
-              } else {
-                return xaO2RlinLoop(xaO2RlinPushNontail(cons(e, others), active, shad, rem), fname, arity, k, hasRev);
-              }
-            } else {
+            const chk = xaO2RlinSelfChecks(nth(k, args), xaO2RlinOtherArgs(args, 0n, k, null), active, shad);
+            if (al_eq(chk, sym("bad"))) {
               return null;
+            } else {
+              return xaO2RlinLoop(xaO2RlinPushNontail(chk, active, shad, rem), fname, arity, k, hasRev);
             }
           }
         } else {
@@ -2488,9 +2630,30 @@ export function xaO2RlinScanLetstar(bnds: unknown, shad: unknown, lshad: unknown
   }
 }
 
-/** Tests whether a self-call passes accumulator `pn` directly or via `(cons _ pn)`. */
+/**
+ * Tests whether a self-call passes accumulator `pn` directly, via `(cons _ pn)` or through a join of those
+ * (xa-o2-join-arg-walk).
+ */
 export function xaO2RlinSelfPassP(arg: unknown, pn: unknown, shad: unknown): unknown {
-  return al_or(xaO2IsVarP(arg, pn), () => xaO2RlinConsOfP(arg, pn, shad));
+  return al_bool((!(xaO2JoinArgWalk([cons(arg, shad)], sym("r"), pn, sym("none"), null, null) === null)));
+}
+
+/**
+ * Expressions of an `rlin` self-call that may not mention the accumulator `active` (the other arguments and the
+ * accumulator argument's join checks), or `'bad` when the accumulator argument has another shape or one mentions it.
+ */
+export function xaO2RlinSelfChecks(ak: unknown, others: unknown, active: unknown, shad: unknown): unknown {
+  const jr = xaO2JoinArgWalk([cons(ak, shad)], sym("r"), active, sym("none"), null, null);
+  if ((jr === null)) {
+    return sym("bad");
+  } else {
+    const chk = xaAppendFast(tail(jr), others);
+    if (al_truthy(xaExprsUseVarP(chk, active))) {
+      return sym("bad");
+    } else {
+      return chk;
+    }
+  }
 }
 
 /**

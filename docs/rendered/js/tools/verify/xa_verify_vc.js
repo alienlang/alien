@@ -3589,6 +3589,8 @@ function xanVcFindBoundCtor(sv, st) {
 function xanPatWildLikeP(pat, vmap) {
   if ((al_eq(pat, sym("_")) || al_eq(pat, sym("else")) || al_eq(pat, true))) {
     return true;
+  } else if (al_eq(pat, sym("__xt18a_end"))) {
+    return null;
   } else if ((symbolp(pat) && (!(pat === null)))) {
     return al_bool((!(vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null))));
   } else if ((pairp(pat) && al_eq(head(pat), sym("or")))) {
@@ -3617,7 +3619,9 @@ function xanPatsAnyWildLikeP(ps, vmap) {
 function xanVcMatchPat(pat, sv, sk0, env, st, genv, fromOr, isTop, trustInv) {
   const u = xanUtdP(sk0);
   const sk = xanStripUtd(sk0);
-  if ((al_truthy(u) &&
+  if (al_truthy(xanT18aPatP(pat))) {
+    return xanT18aVcMatchPat(pat, sv, sk0, env, st, genv, trustInv);
+  } else if ((al_truthy(u) &&
     al_truthy(isTop) &&
     pairp(sk) &&
     (al_eq(head(sk), sym("data")) || al_eq(head(sk), sym("struct"))) &&
@@ -4311,13 +4315,7 @@ function xanVcEvalMatchClausesLoop(cls, sv, sk, env, sts, covAdts, genv, expK, a
           const mEsts = al_at(mr, 0n);
           const fSts = al_at(mr, 1n);
           return xanLetOk(
-            (gr(
-              (
-                al_truthy(hasg)
-                  ? xanVcEvalGuardEsts(guard, mEsts, genv, null, null)
-                  : cons(true, cons(mEsts, null))
-              )
-            ))(),
+            (gr(xanT18aGuardEsts(hasg, guard, mEsts, env, genv)))(),
             (() => {
               const runEsts = head(gr);
               const gfailSts = tail(gr);

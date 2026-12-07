@@ -533,7 +533,9 @@ pub fn xar_stbl_letstar_tys_loop(bnds: Val, stbl: Val) -> Val {
 pub fn xar_stbl_let_tys(stbl: Val, bnds: Val, is_star: bool, lang: String) -> Val {
     if ((lang == "rust") &&
         (!stbl.is_none()) &&
-        (stbl.contains_key("__cur_bounds") || stbl.contains_key("__has_traits"))) {
+        (stbl.contains_key("__cur_bounds") ||
+            stbl.contains_key("__has_traits") ||
+            stbl.contains_key("__xar_t18_rust_scope"))) {
         if al_truthy(&(is_star)) {
             xar_stbl_letstar_tys_loop(bnds, stbl)
         } else {

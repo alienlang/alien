@@ -1067,7 +1067,9 @@ func xctRtKind(name string) any {
 		return "vntt"
 	} else if (alEqual(name, "rt_b_bytes_keccak_f1600") ||
 		alEqual(name, "rt_b_bytes_keccak_absorb") ||
-		alEqual(name, "rt_b_bytes_keccak_sponge")) {
+		alEqual(name, "rt_b_bytes_keccak_sponge") ||
+		alEqual(name, "rt_b_bytes_sha512") ||
+		alEqual(name, "rt_b_bytes_sha384")) {
 		return "keccak"
 	} else if alEqual(name, "rt_b_strbuf_new") {
 		return "sbnew"
@@ -1240,13 +1242,16 @@ func xctRtNtt(c XaiCfgMap, name string, args []any, site string, where string) (
 	}
 }
 
-// CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
-// rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
-// permutation reads every message byte, so the message content taint joins into the content of the fresh result.
+// CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`) and the SHA-2 builtins
+// (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
+// (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
+// independent control flow, so the message content taint joins into the content of the fresh result.
 func xctRtKeccak(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
 	a0 := xctArg(args, 0)
 	na := func() any {
-		if alEqual(name, "rt_b_bytes_keccak_f1600") {
+		if (alEqual(name, "rt_b_bytes_keccak_f1600") ||
+			alEqual(name, "rt_b_bytes_sha512") ||
+			alEqual(name, "rt_b_bytes_sha384")) {
 			return 1
 		} else if alEqual(name, "rt_b_bytes_keccak_absorb") {
 			return 3

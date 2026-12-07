@@ -3506,13 +3506,8 @@ def xan_t9c_rmap_sops(keys, sops, rmap):
 def xan_prepare_forms(raw_forms0):
     struct_forms = xan_norm_struct_forms(raw_forms0, None)
     return xan_let_ok(
-        (nforms(
-            (
-                xan_mnorm_eval(struct_forms, None)
-                if al_truthy(xan_mnorm_needed_p(struct_forms, None))
-                else cons(True, struct_forms)
-            )
-        ))(
+        t18f(xan_t18a_desugar(struct_forms))(
+            nforms((xan_mnorm_eval(t18f, None) if al_truthy(xan_mnorm_needed_p(t18f, None)) else cons(True, t18f))),
             flat(xan_flatten_modules(nforms)),
             threaded(xan_expand_thread_forms(flat)),
             t15f(xan_t15_desugar(threaded)),
@@ -3634,5 +3629,5 @@ def xan_verify_forms(raw_forms):
 
 # Parse an Alien source string with pure try-parse-lisp (failing closed on floats) and run full verification.
 def xan_verify_source(src: str) -> XanRespair:
-    return xan_let_ok(forms(xan_parse_lisp(src))(), xan_verify_forms(forms))
+    return xan_let_ok(forms(xan_parse_lisp(src))(), xan_verify_forms(xan_t18c_erase_forms(forms, None)))
 

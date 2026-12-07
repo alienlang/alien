@@ -2246,7 +2246,7 @@ pub fn xar_render_program_with_cases(forms0: Val, lang: Val, annotate: Val, case
     let forms = if (lang == "compact") {
         forms0
     } else {
-        xar_mnorm_forms(xar_ffi_cb_norm_forms(forms0), lang)
+        xar_mnorm_forms(xar_ffi_cb_norm_forms(xar_t18_forms(forms0, lang)), lang)
     };
     xar_render_program_dispatch(forms, lang, annotate, cases, docmap)
 }

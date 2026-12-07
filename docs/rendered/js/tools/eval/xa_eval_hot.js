@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 79 fns, 0 structs | 39 effectful]
+// [Alien pure view (js) | 86 fns, 0 structs | 40 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -575,22 +575,23 @@ function xaeRecvMatchFirstArmD(pcls, msg, menv, lenv, genv, isAdt, skRev, q, q0o
     if ((res === null)) {
       return xaeRecvMatchFirstArmD(tail(pcls), msg, menv, lenv, genv, isAdt, skRev, q, q0ok, d);
     } else {
+      const [alenv, ng0] = xaeT18FinishArmD(tail(res), lenv, genv, d);
       const mg = (
-        ((xaeGenvHotRedef(genv) === 0n) && al_truthy(xaeLenvHasHotBiP(tail(res), lenv)))
-          ? mapPut(genv, 16n, 1n)
-          : genv
+        ((xaeGenvHotRedef(ng0) === 0n) && al_truthy(xaeLenvHasHotBiP(alenv, lenv)))
+          ? mapPut(ng0, 16n, 1n)
+          : ng0
       );
       if ((!al_truthy(hasg))) {
-        return [cons(tail(res), body), mg, skRev, q, null, q0ok];
+        return [cons(alenv, body), mg, skRev, q, null, q0ok];
       } else {
         const saved = xaeRevAppend(skRev, cons(menv, q));
         __xa_recv_stash_put(saved);
-        const [gv, ng] = xaeEvalNtD(guard, tail(res), mg, d);
+        const [gv, ng] = xaeEvalNtD(guard, alenv, mg, d);
         const post = __xa_recv_stash_take();
         const nq0ok = (al_eq(post, saved) ? q0ok : null);
         const [nsk, nq, stolen] = xaeRecvReconcile(post, saved, menv, skRev, q);
         if (al_truthy(gv)) {
-          return [cons(tail(res), body), ng, nsk, nq, stolen, nq0ok];
+          return [cons(alenv, body), ng, nsk, nq, stolen, nq0ok];
         } else if (al_truthy(stolen)) {
           return [null, ng, nsk, nq, true, nq0ok];
         } else {
@@ -1319,9 +1320,10 @@ function xaeEvalMatchD(args, lenv, genv, d) {
   } else {
     const [scrut, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
     const cls = tail(args);
-    const isAdt = xaeIsAdtMatchP(cls, xaeGenvStructs(ng1));
-    xaeValidateMatchClauses(cls, ng1, isAdt);
-    return xaeEvalMatchClausesD(scrut, cls, lenv, ng1, isAdt, d);
+    const smap = xaeGenvStructs(ng1);
+    const mode = (al_truthy(xaeT18TypedMatchP(cls, smap)) ? sym("typed") : xaeIsAdtMatchP(cls, smap));
+    xaeValidateMatchClauses(cls, ng1, mode, xaeT18LenvTpset(lenv));
+    return xaeEvalMatchClausesD(scrut, cls, lenv, ng1, mode, d);
   }
 }
 
@@ -1666,6 +1668,16 @@ function xaeEvalSpecialD(hd, args, lenv, genv, d) {
     {
       return xaeEvalRecvMatchD(args, lenv, genv, d);
     }
+    case sym("if-some"):
+    case sym("when-some"):
+    {
+      return xaeT18EvalSomeD(stringDowncase(al_str(hd)), args, lenv, genv, d);
+    }
+    case sym("if-match"):
+    case sym("when-match"):
+    {
+      return xaeT18EvalIfmatchD(stringDowncase(al_str(hd)), args, lenv, genv, d);
+    }
     case sym("module"):
     {
       return xaeRaise("Module error: module must be at top level");
@@ -1960,62 +1972,74 @@ function xaeThreadBadHeadP(hn) {
                       (
                         al_equal(hn, "recv-match") ||
                         (
-                          al_equal(hn, "let") ||
+                          al_equal(hn, "if-some") ||
                           (
-                            al_equal(hn, "let*") ||
+                            al_equal(hn, "when-some") ||
                             (
-                              al_equal(hn, "par-let") ||
+                              al_equal(hn, "if-match") ||
                               (
-                                al_equal(hn, "mv-let") ||
+                                al_equal(hn, "when-match") ||
                                 (
-                                  al_equal(hn, "bind") ||
+                                  al_equal(hn, "let") ||
                                   (
-                                    al_equal(hn, "lambda") ||
+                                    al_equal(hn, "let*") ||
                                     (
-                                      al_equal(hn, "progn") ||
+                                      al_equal(hn, "par-let") ||
                                       (
-                                        al_equal(hn, "and") ||
+                                        al_equal(hn, "mv-let") ||
                                         (
-                                          al_equal(hn, "or") ||
+                                          al_equal(hn, "bind") ||
                                           (
-                                            al_equal(hn, "def") ||
+                                            al_equal(hn, "lambda") ||
                                             (
-                                              al_equal(hn, "defun") ||
+                                              al_equal(hn, "progn") ||
                                               (
-                                                al_equal(hn, "def-") ||
+                                                al_equal(hn, "and") ||
                                                 (
-                                                  al_equal(hn, "defun-local") ||
+                                                  al_equal(hn, "or") ||
                                                   (
-                                                    al_equal(hn, "struct") ||
+                                                    al_equal(hn, "def") ||
                                                     (
-                                                      al_equal(hn, "defstruct") ||
+                                                      al_equal(hn, "defun") ||
                                                       (
-                                                        al_equal(hn, "data") ||
+                                                        al_equal(hn, "def-") ||
                                                         (
-                                                          al_equal(hn, "module") ||
+                                                          al_equal(hn, "defun-local") ||
                                                           (
-                                                            al_equal(hn, "trait") ||
+                                                            al_equal(hn, "struct") ||
                                                             (
-                                                              al_equal(hn, "impl") ||
+                                                              al_equal(hn, "defstruct") ||
                                                               (
-                                                                al_equal(hn, "import") ||
+                                                                al_equal(hn, "data") ||
                                                                 (
-                                                                  al_equal(hn, "export") ||
+                                                                  al_equal(hn, "module") ||
                                                                   (
-                                                                    al_equal(hn, "setq") ||
+                                                                    al_equal(hn, "trait") ||
                                                                     (
-                                                                      al_equal(hn, "defvar") ||
+                                                                      al_equal(hn, "impl") ||
                                                                       (
-                                                                        al_equal(hn, "while") ||
+                                                                        al_equal(hn, "import") ||
                                                                         (
-                                                                          al_equal(hn, "with-arena") ||
+                                                                          al_equal(hn, "export") ||
                                                                           (
-                                                                            al_equal(hn, "catch-return") ||
+                                                                            al_equal(hn, "setq") ||
                                                                             (
-                                                                              al_equal(hn, "return-val") ||
+                                                                              al_equal(hn, "defvar") ||
                                                                               (
-                                                                                al_equal(hn, "values") ||
-                                                                                (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                                al_equal(hn, "while") ||
+                                                                                (
+                                                                                  al_equal(hn, "with-arena") ||
+                                                                                  (
+                                                                                    al_equal(hn, "catch-return") ||
+                                                                                    (
+                                                                                      al_equal(hn, "return-val") ||
+                                                                                      (
+                                                                                        al_equal(hn, "values") ||
+                                                                                        (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                                      )
+                                                                                    )
+                                                                                  )
+                                                                                )
                                                                               )
                                                                             )
                                                                           )
@@ -2169,5 +2193,118 @@ function xaeEval(expr, genv) {
     }
     return xaeEvalNt(expr, null, genv);
   }
+}
+
+/** True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows. */
+/** @param {string} s @returns {boolean} */
+function xaeT18cBorHeadP(s) {
+  return (
+    al_equal(s, "&vec") ||
+    (
+      al_equal(s, "&map") ||
+      (
+        al_equal(s, "&record") ||
+        (
+          al_equal(s, "&strbuf") ||
+          (
+            al_equal(s, "&i64-vec") ||
+            (
+              al_equal(s, "&f64-vec") ||
+              (al_equal(s, "&f32-vec") || (al_equal(s, "&i32-vec") || al_equal(s, "&u8-vec")))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged. */
+function xaeT18cEraseType(ty) {
+  if ((symbolp(ty) && (!(ty === null)) && al_truthy(xaeT18cBorHeadP(stringDowncase(al_str(ty)))))) {
+    return stringToSymbol(al_sub(al_str(ty), 1n, al_len(al_str(ty))));
+  } else if ((pairp(ty) &&
+    symbolp(head(ty)) &&
+    (!(head(ty) === null)) &&
+    al_truthy(xaeT18cBorHeadP(stringDowncase(al_str(head(ty))))))) {
+    return cons(stringToSymbol(al_sub(al_str(head(ty)), 1n, al_len(al_str(head(ty))))), tail(ty));
+  } else {
+    return ty;
+  }
+}
+
+/** A parameter list with the top-level type of every `(name Type ...)` parameter erased. */
+function xaeT18cEraseParams(ps, acc) {
+  if ((!pairp(ps))) {
+    return xaeRevAppendTail(acc, ps);
+  } else {
+    const p = head(ps);
+    return xaeT18cEraseParams(tail(ps), cons(
+      (
+        (pairp(p) && pairp(tail(p)))
+          ? cons(head(p), cons(xaeT18cEraseType(head(tail(p))), tail(tail(p))))
+          : p
+      ),
+      acc
+    ));
+  }
+}
+
+/** Reverses `acc` in front of an (improper) tail. */
+function xaeRevAppendTail(acc, tail_2) {
+  if ((acc === null)) {
+    return tail_2;
+  } else {
+    return xaeRevAppendTail(tail(acc), cons(head(acc), tail_2));
+  }
+}
+
+/**
+ * One top-level form with borrow parameter types erased: a `def` / `def-` (or long-form alias) has its parameter list
+ * rewritten, a `(module ...)` has its body rewritten, anything else is unchanged.
+ */
+function xaeT18cEraseForm(f) {
+  if ((!(pairp(f) && symbolp(head(f)) && (!(head(f) === null)) && pairp(tail(f))))) {
+    return f;
+  } else {
+    const h = stringDowncase(al_str(head(f)));
+    if (((al_equal(h, "def") ||
+        al_equal(h, "def-") ||
+        al_equal(h, "defun") ||
+        al_equal(h, "defun-local")) &&
+      pairp(tail(tail(f))))) {
+      return cons(
+        head(f),
+        cons(head(tail(f)), cons(xaeT18cEraseParams(head(tail(tail(f))), null), tail(tail(tail(f)))))
+      );
+    } else if (al_equal(h, "module")) {
+      return cons(head(f), cons(head(tail(f)), xaeT18cEraseForms(tail(tail(f)), null)));
+    } else {
+      return f;
+    }
+  }
+}
+
+/** Every top-level form with borrow parameter types erased (`xae-eval-program` runs it first). */
+function xaeT18cEraseForms(forms, acc) {
+  if ((!pairp(forms))) {
+    return xaeRevAppendTail(acc, forms);
+  } else {
+    return xaeT18cEraseForms(tail(forms), cons(xaeT18cEraseForm(head(forms)), acc));
+  }
+}
+
+/**
+ * Wave-T18 evaluator suite ("t18c"): `&` borrow parameters (top level, `def-`, inside a module, `&record`) are
+ * validated, erased and evaluated with value semantics, including a lent value read after an update of its owner.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeTestT18c() {
+  return xaeAssertRun(
+    "t18c-borrow-params",
+    "(def rd ((v (&vec i64)) (s &strbuf) (m (&map str i64)) (p &i64-vec)) -> i64\n         (+ (len v) (+ (strbuf-len s) (+ (map-get-or m \"k\" 0) (i64-vec-ref p 0)))))\n       (def- two ((a (&vec i64)) (b (&vec i64))) -> i64 (+ (len a) (len b)))\n       (module mb (export run) (def run ((r (&record (:a i64)))) -> i64 (get r ':a)))\n       (import mb :as m)\n       (let* ((v (vec 1 2 3)) (n (rd v (strbuf-push-str! (strbuf-new 4) \"ab\") (map \"k\" 5) (i64-vec-make 2 7)))\n              (w (vec-set v 0 9)))\n         (list n (two v w) (at v 0) (at w 0) (m/run (map ':a 4))))",
+    [17n, 6n, 1n, 9n, 4n],
+    xaeMakeEnv()
+  );
 }
 

@@ -749,7 +749,7 @@ xa_air_rt_w1n_ryu_emit_routine(Hdr) ->
 %% to the coercer; cold cases still perform the original left-to-right coercions.
 xa_air_rt_w1n_f64_binop(Name, SlowName, Op, Pred) ->
     ApplyOp = case al_truthy(Pred) of
-        true -> [ret, ['if', [Op, fa, fb], [true], [nil]]];
+        true -> [ret, ['if', [Op, fa, fb], ['$alien:sym:true'], [nil]]];
         false -> [tailcall, "rt_f64_box", [Op, fa, fb]]
     end,
     [
@@ -1420,7 +1420,7 @@ xa_air_rt_w1n_flt_part_1() ->
                 [
                     'if',
                     ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 216],
-                    [ret, [true]],
+                    [ret, ['$alien:sym:true']],
                     [ret, [nil]]
                 ]
             ]

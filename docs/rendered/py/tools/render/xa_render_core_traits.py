@@ -482,7 +482,7 @@ def xar_stbl_letstar_tys_loop(bnds, stbl):
 def xar_stbl_let_tys(stbl, bnds, is_star: bool, lang: str):
     if (al_equal(lang, "rust") and
         (not (stbl is None)) and
-        (("__cur_bounds" in stbl) or ("__has_traits" in stbl))):
+        (("__cur_bounds" in stbl) or ("__has_traits" in stbl) or ("__xar_t18_rust_scope" in stbl))):
         if al_truthy(is_star):
             return xar_stbl_letstar_tys_loop(bnds, stbl)
         else:

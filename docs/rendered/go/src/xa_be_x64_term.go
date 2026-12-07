@@ -248,7 +248,7 @@ func xaBeX64BrefEdgeMovs(bref any, airFn any, ctx any) any {
 					return []any{[]any{alSym("mov"), d, s}}
 				}
 			} else {
-				movs := xaAirRaResolveParcopy(pairs, "r11")
+				movs := xaBeX64ResolveParcopyFr(pairs, fr)
 				if (pairp(movs) && alEq(alHead(movs), alSym("err"))) {
 					panic(alCat("Edge parcopy error: ", nth(1, movs)))
 				} else {

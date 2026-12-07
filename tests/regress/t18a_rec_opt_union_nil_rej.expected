@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to cat expected str, got (? str)

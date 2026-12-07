@@ -1417,7 +1417,7 @@ fn xa_be_a64_peep_run_r6_g4(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             (nth(3, head(r1)) == 0) &&
             (al_wrap((immr + nth(4, head(r1)))) <= 63)) {
             xa_be_a64_peep_run_r6(cons(vec![sym("sbfm"), d, rn, immr, al_wrap((immr + nth(4, head(r1))))], tail(r1)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
-        } else if (al_eq(op, sym("ubfm")) &&
+        } else if ((al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))) &&
             (imms == 63) &&
             (d < 31) &&
             (rn < 31) &&

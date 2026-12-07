@@ -19,10 +19,22 @@
     dw-fast-dict-grp-merge
     dw-fast-dict-grp-finalize
     dw-fast-dict-cnt-finalize
+    dw-fast-dict-like-cnt-slice
+    dw-fast-dict-like-grp-slice
     dw-fast-band-merge-topn
     dw-fast-merge-topn-cands
+    dw-fast-band-merge-topn-cnt
+    dw-fast-merge-topn-cnt-cands
+    dw-fast-band-merge-topn-cs
+    dw-fast-direct1-cnt-slice
+    dw-fast-direct1-cs-slice
     dw-fast-direct-stripes-cs
-    dw-fast-f64-range-m1m-slice)
+    dw-fast-f64-range-m1m-slice
+    D2Q1Plan D2Q1Acc
+    dw-fast-plan-d2-q1
+    dw-fast-d2-q1-slice
+    dw-fast-d2-q1-merge
+    dw-fast-d2-q1-finalize)
 
   (import result :as res)
   (import exp.dw.schema :as s)
@@ -509,7 +521,8 @@
         (if (fx= c0 0)
           (merge-one-dict-res src (fx+ i 1) nd gmap gdict cnts sums rest)
           (let* ((st (pvec-ref (dictgrpresult-dict src) i))
-                 (s0 (f64-vec-ref (dictgrpresult-sums src) i))
+                 (ss (dictgrpresult-sums src))
+                 (s0 (if (fx< i (f64-vec-len ss)) (f64-vec-ref ss i) 0.0))
                  (has (map-has gmap st))
                  (gid (if has (map-get-or gmap st 0) (pvec-len gdict)))
                  (gm1 (if has gmap (map-put gmap st gid)))
@@ -782,4 +795,761 @@
 
   (def dw-fast-f64-range-m1m-slice ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
                                     (lo-i i64) (hi-i i64) (ac i64) (bc i64)) -> (res/Result (pair f64 i64) s/DwErr)
-    (m1m-mixed-lp sc work lo-i hi-i ac bc 0.0 0)))
+    (m1m-mixed-lp sc work lo-i hi-i ac bc 0.0 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Zero-SelVec Dict-LUT Filter + Count/Group & Identity-Dict Group-By (W8A)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build u8 LUT over dictionary entries matching PredLike / PredPrefix / CmpEq / CmpNe.
+  (def- build-dict-pred-lut ((dict (pvec str)) (pr p/DwPred) (out !u8-vec) (i i64) (n i64)) -> u8-vec
+    (if (fx>= i n) out
+      (let* ((st (pvec-ref dict i))
+             (hit (match pr
+                    ((p/PredPrefix _ pfx) (and (fx>= (len st) (len pfx)) (equal (slice st 0 (len pfx)) pfx)))
+                    ((p/PredLike _ pat esc) (es/dw-like-match st pat esc))
+                    ((p/PredCmp p/CmpEq _ (p/ExprLit (s/DwValStr k))) (equal st k))
+                    ((p/PredCmp p/CmpEq (p/ExprLit (s/DwValStr k)) _) (equal st k))
+                    ((p/PredCmp p/CmpNe _ (p/ExprLit (s/DwValStr k))) (not (equal st k)))
+                    ((p/PredCmp p/CmpNe (p/ExprLit (s/DwValStr k)) _) (not (equal st k)))
+                    (_ nil))))
+        (build-dict-pred-lut dict pr (u8-vec-set out i (if hit 1 0)) (fx+ i 1) n))))
+
+  ;; 100% branchless dict-LUT counter (eliminates branch mispredicts on random 25% selectivity!).
+  (def- dict-lut-cnt-row ((codes i32-vec) (lut u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (dict-lut-cnt-row codes lut (fx+ i 1) n (fx+ acc (u8-vec-ref lut (i32-vec-ref codes i))))))
+
+  (def- dict-like-cnt-lp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64) (fcol i64) (pr p/DwPred)
+                          (prev-d (? (pvec str))) (prev-lut u8-vec) (acc i64)) -> i64
+    (if (fx>= lo hi) acc
+      (let* ((it (pvec-ref work lo)) (ch (car it)) (spred (cdr it)) (nr (c/dwchunk-rows ch)))
+        (if (null spred)
+          (dict-like-cnt-lp work (fx+ lo 1) hi fcol pr prev-d prev-lut (fx+ acc nr))
+          (match (pvec-ref (c/dwchunk-cols ch) fcol)
+            ((c/ChunkStrDict codes ld _)
+             (let* ((same (and (not (null prev-d)) (eq ld prev-d)))
+                    (lut (if same prev-lut (build-dict-pred-lut ld pr (u8-vec-make (pvec-len ld) 0) 0 (pvec-len ld)))))
+               (dict-like-cnt-lp work (fx+ lo 1) hi fcol pr ld lut (dict-lut-cnt-row codes lut 0 nr acc))))
+            (_ (dict-like-cnt-lp work (fx+ lo 1) hi fcol pr prev-d prev-lut acc)))))))
+
+  ;; Zero-SelVec ChunkStrDict LIKE/Prefix/Eq COUNT(*) over work[lo..hi) (caches LUT across chunks!).
+  (def dw-fast-dict-like-cnt-slice ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                                    (fcol i64) (pr p/DwPred)) -> i64
+    (dict-like-cnt-lp work lo hi fcol pr nil (u8-vec-make 0 0) 0))
+
+  ;; Identity-dict zero-remap COUNT(*) loop (when all chunks share one dict pointer -> 0 map lookups!).
+  (def- dict-id-cnt-row ((codes i32-vec) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+    (if (fx>= i n) cnts
+      (let ((c (i32-vec-ref codes i)))
+        (dict-id-cnt-row codes (fx+ i 1) n (i64-vec-set cnts c (fx+ (i64-vec-ref cnts c) 1))))))
+
+  ;; 100% branchless identity-dict & remapped-dict filtered histogram (0 mispredicts!).
+  (def- dict-id-like-cnt-row ((gcodes i32-vec) (fcodes i32-vec) (lut u8-vec) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+    (if (fx>= i n) cnts
+      (let ((c (i32-vec-ref gcodes i))
+            (h (u8-vec-ref lut (i32-vec-ref fcodes i))))
+        (dict-id-like-cnt-row gcodes fcodes lut (fx+ i 1) n (i64-vec-set cnts c (fx+ (i64-vec-ref cnts c) h))))))
+
+  (def- dict-rm-like-cnt-row ((gcodes i32-vec) (rm i32-vec) (fcodes i32-vec) (lut u8-vec) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+    (if (fx>= i n) cnts
+      (let ((gid (i32-vec-ref rm (i32-vec-ref gcodes i)))
+            (h (u8-vec-ref lut (i32-vec-ref fcodes i))))
+        (dict-rm-like-cnt-row gcodes rm fcodes lut (fx+ i 1) n (i64-vec-set cnts gid (fx+ (i64-vec-ref cnts gid) h))))))
+
+  (def- dict-rm-all-cnt-row ((gcodes i32-vec) (rm i32-vec) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+    (if (fx>= i n) cnts
+      (let ((gid (i32-vec-ref rm (i32-vec-ref gcodes i))))
+        (dict-rm-all-cnt-row gcodes rm (fx+ i 1) n (i64-vec-set cnts gid (fx+ (i64-vec-ref cnts gid) 1))))))
+
+  (def- seed-gmap-from-dict ((gd (pvec str)) (i i64) (n i64) (gm (map str i64))) -> (map str i64)
+    (if (fx>= i n) gm (seed-gmap-from-dict gd (fx+ i 1) n (map-put gm (pvec-ref gd i) i))))
+
+  (def- dict-like-grp-lp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                          (gcol i64) (fcol i64) (fpr (? p/DwPred)) (cap i64)
+                          (id-p bool) (gmap (map str i64)) (gdict (pvec str))
+                          (prev-gd (? (pvec str))) (prev-rm i32-vec)
+                          (prev-fd (? (pvec str))) (prev-lut u8-vec)
+                          (cnts !i64-vec)) -> DictGrpResult
+    (if (fx>= lo hi)
+      (make-dictgrpresult gdict cnts (f64-vec-make 0 0.0))
+      (let* ((it (pvec-ref work lo)) (ch (car it)) (spred (cdr it)) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch)))
+        (match (pvec-ref cols gcol)
+          ((c/ChunkStrDict gcodes gd _)
+           (let* ((first-id (and id-p (null prev-gd) (fx<= (pvec-len gd) cap)))
+                  (same-id (and id-p (not (null prev-gd)) (eq gd prev-gd)))
+                  (stay-id (or first-id same-id)))
+             (if stay-id
+               (if (or (null fpr) (null spred))
+                 (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap t gmap gd gd prev-rm prev-fd prev-lut
+                                   (dict-id-cnt-row gcodes 0 nr cnts))
+                 (match (pvec-ref cols fcol)
+                   ((c/ChunkStrDict fcodes fd _)
+                    (let* ((same-f (and (not (null prev-fd)) (eq fd prev-fd)))
+                           (lut (if same-f prev-lut (build-dict-pred-lut fd fpr (u8-vec-make (pvec-len fd) 0) 0 (pvec-len fd)))))
+                      (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap t gmap gd gd prev-rm fd lut
+                                        (dict-id-like-cnt-row gcodes fcodes lut 0 nr cnts))))
+                   (_ (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap t gmap gd gd prev-rm prev-fd prev-lut cnts))))
+               ;; Switch to remapped dict mode seamlessly if chunk dicts diverge.
+               (let* ((gm0 (if id-p (seed-gmap-from-dict gdict 0 (pvec-len gdict) (make-map)) gmap))
+                      (same-g (and (not id-p) (not (null prev-gd)) (eq gd prev-gd)))
+                      (r3 (if same-g (vec prev-rm gm0 gdict)
+                            (remap-dict-lp gd 0 (pvec-len gd) gm0 gdict (i32-vec-make (pvec-len gd) 0))))
+                      (rm (vec-ref r3 0)) (gm1 (vec-ref r3 1)) (gd1 (vec-ref r3 2)))
+                 (if (or (null fpr) (null spred))
+                   (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap nil gm1 gd1 gd rm prev-fd prev-lut
+                                     (dict-rm-all-cnt-row gcodes rm 0 nr cnts))
+                   (match (pvec-ref cols fcol)
+                     ((c/ChunkStrDict fcodes fd _)
+                      (let* ((same-f (and (not (null prev-fd)) (eq fd prev-fd)))
+                             (lut (if same-f prev-lut (build-dict-pred-lut fd fpr (u8-vec-make (pvec-len fd) 0) 0 (pvec-len fd)))))
+                        (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap nil gm1 gd1 gd rm fd lut
+                                          (dict-rm-like-cnt-row gcodes rm fcodes lut 0 nr cnts))))
+                     (_ (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap nil gm1 gd1 gd rm prev-fd prev-lut cnts))))))))
+          (_ (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap id-p gmap gdict prev-gd prev-rm prev-fd prev-lut cnts))))))
+
+  ;; Zero-SelVec + Identity-Dict fast COUNT(*) GROUP BY over ChunkStrDict (handles both unfiltered & LIKE/Prefix/Eq!).
+  (def dw-fast-dict-like-grp-slice ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                                    (gcol i64) (fcol i64) (fpr (? p/DwPred)) (cap i64)) -> DictGrpResult
+    (dict-like-grp-lp work lo hi gcol fcol fpr cap t (make-map) (pvec-empty) nil (i32-vec-make 0 0)
+                      nil (u8-vec-make 0 0) (i64-vec-make cap 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Compact Direct1 Slices + Band-Local Top-K for COUNT(*) and (COUNT, SUM) (W8A)
+  ;; ---------------------------------------------------------------------------
+
+  (def- d1-cnt-i32-row0 ((kd i32-vec) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+    (if (fx>= i n) cnts
+      (let ((k (i32-vec-ref kd i)))
+        (d1-cnt-i32-row0 kd (fx+ i 1) n (i64-vec-set cnts k (fx+ (i64-vec-ref cnts k) 1))))))
+
+  (def- d1-cnt-i32-row ((kd i32-vec) (min0 i64) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+    (if (fx>= i n) cnts
+      (let ((k (fx- (i32-vec-ref kd i) min0)))
+        (d1-cnt-i32-row kd min0 (fx+ i 1) n (i64-vec-set cnts k (fx+ (i64-vec-ref cnts k) 1))))))
+
+  (def- d1-cnt-i64-row0 ((kd i64-vec) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+    (if (fx>= i n) cnts
+      (let ((k (i64-vec-ref kd i)))
+        (d1-cnt-i64-row0 kd (fx+ i 1) n (i64-vec-set cnts k (fx+ (i64-vec-ref cnts k) 1))))))
+
+  (def- d1-cnt-i64-row ((kd i64-vec) (min0 i64) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
+    (if (fx>= i n) cnts
+      (let ((k (fx- (i64-vec-ref kd i) min0)))
+        (d1-cnt-i64-row kd min0 (fx+ i 1) n (i64-vec-set cnts k (fx+ (i64-vec-ref cnts k) 1))))))
+
+  (def- d1-cnt-chunks-lp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                          (gcol i64) (min0 i64) (cnts !i64-vec)) -> !i64-vec
+    (if (fx>= lo hi) cnts
+      (let* ((ch (car (pvec-ref work lo))) (nr (c/dwchunk-rows ch)))
+        (match (pvec-ref (c/dwchunk-cols ch) gcol)
+          ((c/ChunkI32 kd _)
+           (d1-cnt-chunks-lp work (fx+ lo 1) hi gcol min0
+                             (if (fx= min0 0) (d1-cnt-i32-row0 kd 0 nr cnts) (d1-cnt-i32-row kd min0 0 nr cnts))))
+          ((c/ChunkI64 kd _)
+           (d1-cnt-chunks-lp work (fx+ lo 1) hi gcol min0
+                             (if (fx= min0 0) (d1-cnt-i64-row0 kd 0 nr cnts) (d1-cnt-i64-row kd min0 0 nr cnts))))
+          (_ (d1-cnt-chunks-lp work (fx+ lo 1) hi gcol min0 cnts))))))
+
+  ;; Compact 1-array Direct1 COUNT(*) over unfiltered work[lo..hi) (half the RAM of DwGrpResult!).
+  (def dw-fast-direct1-cnt-slice ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                                  (gcol i64) (min0 i64) (span i64)) -> i64-vec
+    (d1-cnt-chunks-lp work lo hi gcol min0 (i64-vec-make span 0)))
+
+  (def- d1-cs-i32-row0 ((kd i32-vec) (fd f64-vec) (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)
+                        (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64) (gcol i64) (fcol i64) (min0 i64))
+                       -> (pair i64-vec f64-vec)
+    (if (fx>= i n) (d1-cs-chunks-lp work (fx+ lo 1) hi gcol fcol min0 cnts sums)
+      (let ((k (i32-vec-ref kd i)))
+        (d1-cs-i32-row0 kd fd (fx+ i 1) n
+                        (i64-vec-set cnts k (fx+ (i64-vec-ref cnts k) 1))
+                        (f64-vec-set sums k (f64+ (f64-vec-ref sums k) (f64-vec-ref fd i)))
+                        work lo hi gcol fcol min0))))
+
+  (def- d1-cs-i32-row ((kd i32-vec) (fd f64-vec) (min0 i64) (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)
+                       (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64) (gcol i64) (fcol i64))
+                      -> (pair i64-vec f64-vec)
+    (if (fx>= i n) (d1-cs-chunks-lp work (fx+ lo 1) hi gcol fcol min0 cnts sums)
+      (let ((k (fx- (i32-vec-ref kd i) min0)))
+        (d1-cs-i32-row kd fd min0 (fx+ i 1) n
+                       (i64-vec-set cnts k (fx+ (i64-vec-ref cnts k) 1))
+                       (f64-vec-set sums k (f64+ (f64-vec-ref sums k) (f64-vec-ref fd i)))
+                       work lo hi gcol fcol))))
+
+  (def- d1-cs-i64-row0 ((kd i64-vec) (fd f64-vec) (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)
+                        (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64) (gcol i64) (fcol i64) (min0 i64))
+                       -> (pair i64-vec f64-vec)
+    (if (fx>= i n) (d1-cs-chunks-lp work (fx+ lo 1) hi gcol fcol min0 cnts sums)
+      (let ((k (i64-vec-ref kd i)))
+        (d1-cs-i64-row0 kd fd (fx+ i 1) n
+                        (i64-vec-set cnts k (fx+ (i64-vec-ref cnts k) 1))
+                        (f64-vec-set sums k (f64+ (f64-vec-ref sums k) (f64-vec-ref fd i)))
+                        work lo hi gcol fcol min0))))
+
+  (def- d1-cs-i64-row ((kd i64-vec) (fd f64-vec) (min0 i64) (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)
+                       (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64) (gcol i64) (fcol i64))
+                      -> (pair i64-vec f64-vec)
+    (if (fx>= i n) (d1-cs-chunks-lp work (fx+ lo 1) hi gcol fcol min0 cnts sums)
+      (let ((k (fx- (i64-vec-ref kd i) min0)))
+        (d1-cs-i64-row kd fd min0 (fx+ i 1) n
+                       (i64-vec-set cnts k (fx+ (i64-vec-ref cnts k) 1))
+                       (f64-vec-set sums k (f64+ (f64-vec-ref sums k) (f64-vec-ref fd i)))
+                       work lo hi gcol fcol))))
+
+  (def- d1-cs-chunks-lp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                         (gcol i64) (fcol i64) (min0 i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
+    (if (fx>= lo hi) (cons cnts sums)
+      (let* ((ch (car (pvec-ref work lo))) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch)))
+        (match (pvec-ref cols fcol)
+          ((c/ChunkF64 fd _)
+           (match (pvec-ref cols gcol)
+             ((c/ChunkI32 kd _)
+              (if (fx= min0 0)
+                (d1-cs-i32-row0 kd fd 0 nr cnts sums work lo hi gcol fcol min0)
+                (d1-cs-i32-row kd fd min0 0 nr cnts sums work lo hi gcol fcol)))
+             ((c/ChunkI64 kd _)
+              (if (fx= min0 0)
+                (d1-cs-i64-row0 kd fd 0 nr cnts sums work lo hi gcol fcol min0)
+                (d1-cs-i64-row kd fd min0 0 nr cnts sums work lo hi gcol fcol)))
+             (_ (d1-cs-chunks-lp work (fx+ lo 1) hi gcol fcol min0 cnts sums))))
+          (_ (d1-cs-chunks-lp work (fx+ lo 1) hi gcol fcol min0 cnts sums))))))
+
+  ;; Compact 2-array Direct1 (COUNT(*), SUM(f64)) over unfiltered work[lo..hi) (half the RAM of DwGrpResult!).
+  (def dw-fast-direct1-cs-slice ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                                 (gcol i64) (fcol i64) (min0 i64) (span i64)) -> (pair i64-vec f64-vec)
+    (d1-cs-chunks-lp work lo hi gcol fcol min0 (i64-vec-make span 0) (f64-vec-make span 0.0)))
+
+  ;; Band-local parallel Top-K over raw worker COUNT(*) i64-vec arrays!
+  (def- sum-workers-cnt ((vs (pvec i64-vec)) (wi i64) (nw i64) (sl i64) (acc i64)) -> i64
+    (if (fx>= wi nw) acc (sum-workers-cnt vs (fx+ wi 1) nw sl (fx+ acc (i64-vec-ref (pvec-ref vs wi) sl)))))
+
+  (def- band-ins-cnt ((vs (pvec i64-vec)) (nw i64) (sl i64) (hi i64) (kcap i64) (desc bool)
+                      (c0 i64) (j i64) (ks !i64-vec) (cs !i64-vec) (ncur i64)) -> (list (pair i64 i64))
+    (if (or (fx<= j 0) (let ((prev (i64-vec-ref cs (fx- j 1)))) (if desc (fx<= c0 prev) (fx>= c0 prev))))
+      (band-cnt-lp vs nw (fx+ sl 1) hi kcap desc (i64-vec-set ks j sl) (i64-vec-set cs j c0) ncur)
+      (band-ins-cnt vs nw sl hi kcap desc c0 (fx- j 1)
+                    (i64-vec-set ks j (i64-vec-ref ks (fx- j 1)))
+                    (i64-vec-set cs j (i64-vec-ref cs (fx- j 1))) ncur)))
+
+  (def- pack-cnt-cands ((ks i64-vec) (cs i64-vec) (i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx>= i n) (reverse acc) (pack-cnt-cands ks cs (fx+ i 1) n (cons (cons (i64-vec-ref ks i) (i64-vec-ref cs i)) acc))))
+
+  (def- band-cnt-lp ((vs (pvec i64-vec)) (nw i64) (sl i64) (hi i64) (kcap i64) (desc bool)
+                     (ks !i64-vec) (cs !i64-vec) (cur i64)) -> (list (pair i64 i64))
+    (if (fx>= sl hi) (pack-cnt-cands ks cs 0 cur nil)
+      (let ((c0 (sum-workers-cnt vs 0 nw sl 0)))
+        (if (fx= c0 0) (band-cnt-lp vs nw (fx+ sl 1) hi kcap desc ks cs cur)
+          (if (and (fx= cur kcap) (let ((last (i64-vec-ref cs (fx- kcap 1)))) (if desc (fx<= c0 last) (fx>= c0 last))))
+            (band-cnt-lp vs nw (fx+ sl 1) hi kcap desc ks cs cur)
+            (let ((ncur (if (fx< cur kcap) (fx+ cur 1) kcap)))
+              (band-ins-cnt vs nw sl hi kcap desc c0 (fx- ncur 1) ks cs ncur)))))))
+
+  (def dw-fast-band-merge-topn-cnt ((vs (pvec i64-vec)) (lo i64) (hi i64) (kcap i64) (desc bool)) -> (list (pair i64 i64))
+    (band-cnt-lp vs (pvec-len vs) lo hi kcap desc (i64-vec-make kcap 0) (i64-vec-make kcap 0) 0))
+
+  (def- ins-cnt-cand ((x (pair i64 i64)) (desc bool) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null xs) (list x)
+      (let ((a (cdr x)) (b (cdr (car xs))))
+        (cond
+          ((if desc (fx> a b) (fx< a b)) (cons x xs))
+          ((and (fx= a b) (fx< (car x) (car (car xs)))) (cons x xs))
+          (t (cons (car xs) (ins-cnt-cand x desc (cdr xs))))))))
+
+  (def- merge-cnt-cands-lp ((lists (list (list (pair i64 i64)))) (desc bool) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null lists) acc
+      (merge-cnt-cands-lp (cdr lists) desc
+                          (let ((xs (car lists)))
+                            (fold-cnt-cands xs desc acc)))))
+
+  (def- fold-cnt-cands ((xs (list (pair i64 i64))) (desc bool) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null xs) acc (fold-cnt-cands (cdr xs) desc (ins-cnt-cand (car xs) desc acc))))
+
+  (def- emit-cnt-cands ((xs (list (pair i64 i64))) (min0 i64) (ty s/DwType) (off i64) (lim i64)
+                        (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (cond
+      ((or (null xs) (fx<= lim 0)) (reverse acc))
+      ((fx> off 0) (emit-cnt-cands (cdr xs) min0 ty (fx- off 1) lim acc))
+      (t (let* ((k (fx+ min0 (car (car xs))))
+                (kv (match ty (s/DwI32 (s/DwValI32 k)) (s/DwDate32 (s/DwValI32 k)) (_ (s/DwValI64 k))))
+                (row (pvec-push (pvec-push (pvec-empty) kv) (s/DwValI64 (cdr (car xs))))))
+           (emit-cnt-cands (cdr xs) min0 ty 0 (fx- lim 1) (cons row acc))))))
+
+  (def dw-fast-merge-topn-cnt-cands ((lists (list (list (pair i64 i64)))) (min0 i64) (ty s/DwType)
+                                     (desc bool) (lim i64) (off i64)) -> (list (pvec s/DwVal))
+    (emit-cnt-cands (merge-cnt-cands-lp lists desc nil) min0 ty off lim nil))
+
+  ;; Band-local parallel Top-K over raw worker (i64-vec, f64-vec) pairs (zero DwGrpResult overhead!).
+  (def- sum-workers-raw-cs ((ps (pvec (pair i64-vec f64-vec))) (wi i64) (nw i64) (sl i64) (ca i64) (sa f64)) -> (pair i64 f64)
+    (if (fx>= wi nw) (cons ca sa)
+      (let ((p0 (pvec-ref ps wi)))
+        (sum-workers-raw-cs ps (fx+ wi 1) nw sl (fx+ ca (i64-vec-ref (car p0) sl)) (f64+ sa (f64-vec-ref (cdr p0) sl))))))
+
+  (def- band-ins-raw ((ps (pvec (pair i64-vec f64-vec))) (nw i64) (sl i64) (hi i64) (kcap i64) (desc bool)
+                      (c0 i64) (v f64) (j i64) (ks !i64-vec) (cs !i64-vec) (vs !f64-vec) (ncur i64)) -> (list (tuple i64 i64 f64))
+    (if (or (fx<= j 0) (let ((cm (s/dw-f64-cmp-total v (f64-vec-ref vs (fx- j 1))))) (if desc (fx<= cm 0) (fx>= cm 0))))
+      (band-raw-lp ps nw (fx+ sl 1) hi kcap desc (i64-vec-set ks j sl) (i64-vec-set cs j c0) (f64-vec-set vs j v) ncur)
+      (band-ins-raw ps nw sl hi kcap desc c0 v (fx- j 1)
+                    (i64-vec-set ks j (i64-vec-ref ks (fx- j 1)))
+                    (i64-vec-set cs j (i64-vec-ref cs (fx- j 1)))
+                    (f64-vec-set vs j (f64-vec-ref vs (fx- j 1))) ncur)))
+
+  (def- band-raw-lp ((ps (pvec (pair i64-vec f64-vec))) (nw i64) (sl i64) (hi i64) (kcap i64) (desc bool)
+                     (ks !i64-vec) (cs !i64-vec) (vs !f64-vec) (cur i64)) -> (list (tuple i64 i64 f64))
+    (if (fx>= sl hi) (pack-cands-lp ks cs vs 0 cur nil)
+      (let* ((pr (sum-workers-raw-cs ps 0 nw sl 0 0.0)) (c0 (car pr)) (v (cdr pr)))
+        (if (fx= c0 0) (band-raw-lp ps nw (fx+ sl 1) hi kcap desc ks cs vs cur)
+          (if (and (fx= cur kcap)
+                   (let ((cm (s/dw-f64-cmp-total v (f64-vec-ref vs (fx- kcap 1))))) (if desc (fx<= cm 0) (fx>= cm 0))))
+            (band-raw-lp ps nw (fx+ sl 1) hi kcap desc ks cs vs cur)
+            (let ((ncur (if (fx< cur kcap) (fx+ cur 1) kcap)))
+              (band-ins-raw ps nw sl hi kcap desc c0 v (fx- ncur 1) ks cs vs ncur)))))))
+
+  (def dw-fast-band-merge-topn-cs ((ps (pvec (pair i64-vec f64-vec))) (lo i64) (hi i64) (kcap i64) (desc bool))
+                                  -> (list (tuple i64 i64 f64))
+    (band-raw-lp ps (pvec-len ps) lo hi kcap desc (i64-vec-make kcap 0) (i64-vec-make kcap 0) (f64-vec-make kcap 0.0) 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. 1-Pass Fused Direct2 Filter + Multi-Agg Kernel (TPC-H Q1 & General!) (W8A)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Plan for 1-pass fused Direct2 filter+agg over (qty: i32|i64|f64, ep: f64, disc: f64, tax: f64):
+  ;; out-kinds[j]: 0=cnt, 1=sum(q), 2=sum(ep), 3=sum(dp=ep*(1-d)), 4=sum(chg=dp*(1+t)),
+  ;;               5=avg(q), 6=avg(ep), 7=avg(d), 8=sum(d), 9=sum(t), 10=avg(t).
+  (struct D2Q1Plan
+    (g0 i64) (g1 i64) (min0 i64) (min1 i64) (span0 i64) (span1 i64)
+    (gty0 s/DwType) (gty1 s/DwType)
+    (fcol i64) (fcol-is-i32 bool) (flo i64) (fhi i64)
+    (c-qty i64) (qty-is-int bool) (qty-is-i32 bool) (c-ep i64) (c-disc i64) (c-tax i64)
+    (out-kinds i64-vec))
+
+  (struct D2Q1Acc
+    (cnt i64-vec)
+    (sqi i64-vec) (sq f64-vec) (sep f64-vec) (sdp f64-vec) (schg f64-vec) (sdisc f64-vec) (stax f64-vec))
+
+  ;; Compact run context keeping the inner 6M-row Q1 loop register-resident (zero 26-arg stack spill!).
+  (struct D2Q1Ctx
+    (pl D2Q1Plan)
+    (work (pvec (pair c/DwChunk (? p/DwPred))))
+    (lo i64) (hi i64) (need-tax bool))
+
+  (def- match-i32-rng-pred ((pr (? p/DwPred))) -> (? (tuple i64 i64 i64))
+    (if (null pr) (vec -1 0 0)
+      (match pr
+        ((p/PredCmp p/CmpLe (p/ExprCol c) (p/ExprLit (s/DwValI32 hi))) (vec c (s/DW-I61-MIN) hi))
+        ((p/PredCmp p/CmpLe (p/ExprCol c) (p/ExprLit (s/DwValI64 hi))) (vec c (s/DW-I61-MIN) hi))
+        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI32 hi))) (vec c (s/DW-I61-MIN) (fx- hi 1)))
+        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit (s/DwValI64 hi))) (vec c (s/DW-I61-MIN) (fx- hi 1)))
+        ((p/PredCmp p/CmpGe (p/ExprCol c) (p/ExprLit (s/DwValI32 lo))) (vec c lo (s/DW-I61-MAX)))
+        ((p/PredCmp p/CmpGe (p/ExprCol c) (p/ExprLit (s/DwValI64 lo))) (vec c lo (s/DW-I61-MAX)))
+        ((p/PredCmp p/CmpGt (p/ExprCol c) (p/ExprLit (s/DwValI32 lo))) (vec c (fx+ lo 1) (s/DW-I61-MAX)))
+        ((p/PredCmp p/CmpEq (p/ExprCol c) (p/ExprLit (s/DwValI32 v))) (vec c v v))
+        ((p/PredBetween (p/ExprCol c) (p/ExprLit (s/DwValI32 lo)) (p/ExprLit (s/DwValI32 hi))) (vec c lo hi))
+        ((p/PredBetween (p/ExprCol c) (p/ExprLit (s/DwValI64 lo)) (p/ExprLit (s/DwValI64 hi))) (vec c lo hi))
+        (_ nil))))
+
+  ;; Match expr ep * (1.0 - disc) -> (ep . disc), or (ep * (1.0 - disc)) * (1.0 + tax) -> (ep, disc, tax).
+  (def- match-1m-expr ((e p/DwExpr)) -> (? i64)
+    (match e
+      ((p/ExprBin p/BinSub (p/ExprLit (s/DwValF64 v)) (p/ExprCol c)) (if (f64= v 1.0) c nil))
+      ((p/ExprBin p/BinSub (p/ExprLit (s/DwValI64 v)) (p/ExprCol c)) (if (fx= v 1) c nil))
+      (_ nil)))
+
+  (def- match-1p-expr ((e p/DwExpr)) -> (? i64)
+    (match e
+      ((p/ExprBin p/BinAdd (p/ExprLit (s/DwValF64 v)) (p/ExprCol c)) (if (f64= v 1.0) c nil))
+      ((p/ExprBin p/BinAdd (p/ExprCol c) (p/ExprLit (s/DwValF64 v))) (if (f64= v 1.0) c nil))
+      ((p/ExprBin p/BinAdd (p/ExprLit (s/DwValI64 v)) (p/ExprCol c)) (if (fx= v 1) c nil))
+      ((p/ExprBin p/BinAdd (p/ExprCol c) (p/ExprLit (s/DwValI64 v))) (if (fx= v 1) c nil))
+      (_ nil)))
+
+  (def- match-dp-expr ((e p/DwExpr)) -> (? (pair i64 i64))
+    (match e
+      ((p/ExprBin p/BinMul (p/ExprCol a) r)
+       (let ((b (match-1m-expr r))) (if (null b) nil (cons a b))))
+      ((p/ExprBin p/BinMul l (p/ExprCol a))
+       (let ((b (match-1m-expr l))) (if (null b) nil (cons a b))))
+      (_ nil)))
+
+  (def- match-chg-expr ((e p/DwExpr)) -> (? (tuple i64 i64 i64))
+    (match e
+      ((p/ExprBin p/BinMul l r)
+       (let ((dp (match-dp-expr l)) (tx (match-1p-expr r)))
+         (if (and (not (null dp)) (not (null tx))) (vec (car dp) (cdr dp) tx)
+           (let ((dp2 (match-dp-expr r)) (tx2 (match-1p-expr l)))
+             (if (and (not (null dp2)) (not (null tx2))) (vec (car dp2) (cdr dp2) tx2) nil)))))
+      (_ nil)))
+
+  (def- col-nonnull-all-st ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64)) -> bool
+    (if (fx>= si ns) t
+      (let ((zm (pvec-ref (c/dwstripe-zones (pvec-ref sts si)) ci)))
+        (if (match zm ((c/IntZone _ _ _ nl _) (fx= nl 0)) ((c/FltZone _ _ _ nl _ _) (fx= nl 0))
+                      ((c/StrZone _ _ _ _ _ _ nl _) (fx= nl 0)))
+          (col-nonnull-all-st sts ci (fx+ si 1) ns)
+          nil))))
+
+  (def- col-is-int-nn ((tbl c/DwTable) (ci i64)) -> bool
+    (let ((sc (c/dwtable-schema tbl)))
+      (and (fx>= ci 0) (fx< ci (s/dw-schema-col-count sc))
+           (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci)) (s/DwI32 t) (s/DwI64 t) (_ nil))
+           (col-nonnull-all-st (c/dwtable-stripes tbl) ci 0 (pvec-len (c/dwtable-stripes tbl))))))
+
+  (def- col-is-f64-nn ((tbl c/DwTable) (ci i64)) -> bool
+    (let ((sc (c/dwtable-schema tbl)))
+      (and (fx>= ci 0) (fx< ci (s/dw-schema-col-count sc))
+           (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci)) (s/DwF64 t) (_ nil))
+           (col-nonnull-all-st (c/dwtable-stripes tbl) ci 0 (pvec-len (c/dwtable-stripes tbl))))))
+
+  (def- find-chg-cols ((aggs (pvec p/DwAggSpec)) (i i64) (n i64)) -> (? (tuple i64 i64 i64))
+    (if (fx>= i n) nil
+      (let* ((sp (pvec-ref aggs i)) (ex (p/dwaggspec-expr sp)))
+        (if (and (match (p/dwaggspec-op sp) (p/AggSum t) (_ nil)) (not (null ex)))
+          (let ((ch (match-chg-expr ex))) (if (not (null ch)) ch (find-chg-cols aggs (fx+ i 1) n)))
+          (find-chg-cols aggs (fx+ i 1) n)))))
+
+  (def- classify-q1-aggs ((aggs (pvec p/DwAggSpec)) (i i64) (n i64) (ce i64) (cd i64) (ct i64)
+                          (cq i64) (kinds !i64-vec)) -> (? (pair i64 i64-vec))
+    (if (fx>= i n) (cons cq kinds)
+      (let* ((sp (pvec-ref aggs i)) (op (p/dwaggspec-op sp)) (ex (p/dwaggspec-expr sp)) (ac (p/dwaggspec-col sp)))
+        (match op
+          (p/AggCountStar (classify-q1-aggs aggs (fx+ i 1) n ce cd ct cq (i64-vec-set kinds i 0)))
+          (p/AggSum
+           (if (not (null ex))
+             (let ((dp (match-dp-expr ex)) (ch (match-chg-expr ex)))
+               (cond
+                 ((and (not (null dp)) (fx= (car dp) ce) (fx= (cdr dp) cd))
+                  (classify-q1-aggs aggs (fx+ i 1) n ce cd ct cq (i64-vec-set kinds i 3)))
+                 ((and (not (null ch)) (fx= (vec-ref ch 0) ce) (fx= (vec-ref ch 1) cd) (fx= (vec-ref ch 2) ct))
+                  (classify-q1-aggs aggs (fx+ i 1) n ce cd ct cq (i64-vec-set kinds i 4)))
+                 (t nil)))
+             (cond
+               ((fx= ac ce) (classify-q1-aggs aggs (fx+ i 1) n ce cd ct cq (i64-vec-set kinds i 2)))
+               ((fx= ac cd) (classify-q1-aggs aggs (fx+ i 1) n ce cd ct cq (i64-vec-set kinds i 8)))
+               ((fx= ac ct) (classify-q1-aggs aggs (fx+ i 1) n ce cd ct cq (i64-vec-set kinds i 9)))
+               ((or (fx< cq 0) (fx= ac cq)) (classify-q1-aggs aggs (fx+ i 1) n ce cd ct ac (i64-vec-set kinds i 1)))
+               (t nil))))
+          (p/AggAvg
+           (if (not (null ex)) nil
+             (cond
+               ((fx= ac ce) (classify-q1-aggs aggs (fx+ i 1) n ce cd ct cq (i64-vec-set kinds i 6)))
+               ((fx= ac cd) (classify-q1-aggs aggs (fx+ i 1) n ce cd ct cq (i64-vec-set kinds i 7)))
+               ((fx= ac ct) (classify-q1-aggs aggs (fx+ i 1) n ce cd ct cq (i64-vec-set kinds i 10)))
+               ((or (fx< cq 0) (fx= ac cq)) (classify-q1-aggs aggs (fx+ i 1) n ce cd ct ac (i64-vec-set kinds i 5)))
+               (t nil))))
+          (_ nil)))))
+
+  ;; Detect whether (PlanHashAgg (PlanScan tbl pred) gcs aggs) qualifies for 1-pass fused Direct2 Q1 execution!
+  (def dw-fast-plan-d2-q1 ((tbl c/DwTable) (pred (? p/DwPred)) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))) -> (? D2Q1Plan)
+    (if (not (fx= (pvec-len gcs) 2)) nil
+      (let* ((sc (c/dwtable-schema tbl)) (sts (c/dwtable-stripes tbl)) (ns (pvec-len sts))
+             (g0 (pvec-ref gcs 0)) (g1 (pvec-ref gcs 1))
+             (fp (match-i32-rng-pred pred))
+             (ch (find-chg-cols aggs 0 (pvec-len aggs))))
+        (if (or (fx= ns 0) (null fp) (null ch)) nil
+          (let* ((fcol (vec-ref fp 0)) (flo (vec-ref fp 1)) (fhi (vec-ref fp 2))
+                 (ce (vec-ref ch 0)) (cd (vec-ref ch 1)) (ct (vec-ref ch 2))
+                 (gpl (av/dw-vec-plan-grp tbl gcs aggs))
+                 (fok (or (fx< fcol 0)
+                          (and (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) fcol))
+                                 (s/DwI32 t) (s/DwDate32 t) (s/DwI64 t) (_ nil))
+                               (col-nonnull-all-st sts fcol 0 ns)))))
+            (if (or (null gpl) (not (fx= (av/dwgrpplan-mode gpl) 3)) (not fok)
+                    (fx> (fx* (av/dwgrpplan-dom0 gpl) (av/dwgrpplan-dom1 gpl)) 256)
+                    (not (col-nonnull-all-st sts g0 0 ns)) (not (col-nonnull-all-st sts g1 0 ns))
+                    (not (col-is-f64-nn tbl ce)) (not (col-is-f64-nn tbl cd)) (not (col-is-f64-nn tbl ct)))
+              nil
+              (let ((cl (classify-q1-aggs aggs 0 (pvec-len aggs) ce cd ct -1 (i64-vec-make (pvec-len aggs) 0))))
+                (if (null cl) nil
+                  (let* ((cq (car cl)) (ks (cdr cl))
+                         (q-int (and (fx>= cq 0) (col-is-int-nn tbl cq)))
+                         (q-i32 (and q-int (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) cq)) (s/DwI32 t) (s/DwDate32 t) (_ nil))))
+                         (f-i32 (or (fx< fcol 0) (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) fcol)) (s/DwI32 t) (s/DwDate32 t) (_ nil))))
+                         (q-f64 (and (fx>= cq 0) (col-is-f64-nn tbl cq))))
+                    (if (and (fx>= cq 0) (not q-int) (not q-f64)) nil
+                      (make-d2q1plan g0 g1 (av/dwgrpplan-min0 gpl) (av/dwgrpplan-min1 gpl)
+                                     (av/dwgrpplan-dom0 gpl) (av/dwgrpplan-dom1 gpl)
+                                     (av/dwgrpplan-gty0 gpl) (av/dwgrpplan-gty1 gpl)
+                                     fcol f-i32 flo fhi (if (fx< cq 0) ce cq) q-int q-i32 ce cd ct ks)))))))))))
+
+  ;; Register-resident 1-pass fused row loop for TPC-H Q1 (i32 qty + i32 filter, 0 stack spill!).
+  (def- d2q1-row-q1-filt ((ctx D2Q1Ctx) (g0d i32-vec) (g1d i32-vec) (fd i32-vec) (fhi i64) (sp1 i64)
+                          (vq i32-vec) (ve f64-vec) (vd f64-vec) (vt f64-vec)
+                          (i i64) (n i64)
+                          (cnt !i64-vec) (sqi !i64-vec) (sep !f64-vec) (sdp !f64-vec)
+                          (schg !f64-vec) (sdisc !f64-vec)) -> D2Q1Acc
+    (if (fx>= i n)
+      (d2q1-q1-chunks-lp (d2q1ctx-pl ctx) (d2q1ctx-work ctx) (fx+ (d2q1ctx-lo ctx) 1) (d2q1ctx-hi ctx)
+                         cnt sqi sep sdp schg sdisc)
+      (if (fx<= (i32-vec-ref fd i) fhi)
+        (let* ((sl (fx+ (fx* (i32-vec-ref g0d i) sp1) (i32-vec-ref g1d i)))
+               (ep (f64-vec-ref ve i)) (d (f64-vec-ref vd i)) (dp (f64* ep (f64- 1.0 d))))
+          (d2q1-row-q1-filt ctx g0d g1d fd fhi sp1 vq ve vd vt (fx+ i 1) n
+                            (i64-vec-set cnt sl (fx+ (i64-vec-ref cnt sl) 1))
+                            (i64-vec-set sqi sl (fx+ (i64-vec-ref sqi sl) (i32-vec-ref vq i)))
+                            (f64-vec-set sep sl (f64+ (f64-vec-ref sep sl) ep))
+                            (f64-vec-set sdp sl (f64+ (f64-vec-ref sdp sl) dp))
+                            (f64-vec-set schg sl (f64+ (f64-vec-ref schg sl) (f64* dp (f64+ 1.0 (f64-vec-ref vt i)))))
+                            (f64-vec-set sdisc sl (f64+ (f64-vec-ref sdisc sl) d))))
+        (d2q1-row-q1-filt ctx g0d g1d fd fhi sp1 vq ve vd vt (fx+ i 1) n cnt sqi sep sdp schg sdisc))))
+
+  (def- d2q1-row-q1-all ((ctx D2Q1Ctx) (g0d i32-vec) (g1d i32-vec) (sp1 i64)
+                         (vq i32-vec) (ve f64-vec) (vd f64-vec) (vt f64-vec)
+                         (i i64) (n i64)
+                         (cnt !i64-vec) (sqi !i64-vec) (sep !f64-vec) (sdp !f64-vec)
+                         (schg !f64-vec) (sdisc !f64-vec)) -> D2Q1Acc
+    (if (fx>= i n)
+      (d2q1-q1-chunks-lp (d2q1ctx-pl ctx) (d2q1ctx-work ctx) (fx+ (d2q1ctx-lo ctx) 1) (d2q1ctx-hi ctx)
+                         cnt sqi sep sdp schg sdisc)
+      (let* ((sl (fx+ (fx* (i32-vec-ref g0d i) sp1) (i32-vec-ref g1d i)))
+             (ep (f64-vec-ref ve i)) (d (f64-vec-ref vd i)) (dp (f64* ep (f64- 1.0 d))))
+        (d2q1-row-q1-all ctx g0d g1d sp1 vq ve vd vt (fx+ i 1) n
+                         (i64-vec-set cnt sl (fx+ (i64-vec-ref cnt sl) 1))
+                         (i64-vec-set sqi sl (fx+ (i64-vec-ref sqi sl) (i32-vec-ref vq i)))
+                         (f64-vec-set sep sl (f64+ (f64-vec-ref sep sl) ep))
+                         (f64-vec-set sdp sl (f64+ (f64-vec-ref sdp sl) dp))
+                         (f64-vec-set schg sl (f64+ (f64-vec-ref schg sl) (f64* dp (f64+ 1.0 (f64-vec-ref vt i)))))
+                         (f64-vec-set sdisc sl (f64+ (f64-vec-ref sdisc sl) d))))))
+
+  (def- d2q1-q1-chunks-lp ((pl D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                           (cnt !i64-vec) (sqi !i64-vec) (sep !f64-vec) (sdp !f64-vec)
+                           (schg !f64-vec) (sdisc !f64-vec)) -> D2Q1Acc
+    (if (fx>= lo hi)
+      (make-d2q1acc cnt sqi (f64-vec-make 0 0.0) sep sdp schg sdisc (f64-vec-make 0 0.0))
+      (let* ((it (pvec-ref work lo)) (ch (car it)) (spred (cdr it)) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch))
+             (ctx (make-d2q1ctx pl work lo hi nil))
+             (fc (if (or (fx< (d2q1plan-fcol pl) 0) (null spred)) nil (pvec-ref cols (d2q1plan-fcol pl)))))
+        (match (pvec-ref cols (d2q1plan-g0 pl))
+          ((c/ChunkI32 g0d _)
+           (match (pvec-ref cols (d2q1plan-g1 pl))
+             ((c/ChunkI32 g1d _)
+              (match (pvec-ref cols (d2q1plan-c-qty pl))
+                ((c/ChunkI32 vq _)
+                 (match (pvec-ref cols (d2q1plan-c-ep pl))
+                   ((c/ChunkF64 ve _)
+                    (match (pvec-ref cols (d2q1plan-c-disc pl))
+                      ((c/ChunkF64 vd _)
+                       (match (pvec-ref cols (d2q1plan-c-tax pl))
+                         ((c/ChunkF64 vt _)
+                          (if (null fc)
+                            (d2q1-row-q1-all ctx g0d g1d (d2q1plan-span1 pl) vq ve vd vt 0 nr cnt sqi sep sdp schg sdisc)
+                            (match fc
+                              ((c/ChunkI32 fd _)
+                               (d2q1-row-q1-filt ctx g0d g1d fd (d2q1plan-fhi pl) (d2q1plan-span1 pl) vq ve vd vt 0 nr cnt sqi sep sdp schg sdisc))
+                              (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc)))))
+                         (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc))))
+                      (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc))))
+                   (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc))))
+                (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc))))
+             (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc))))
+          (_ (d2q1-q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sep sdp schg sdisc))))))
+
+  (def- kinds-need-tax-p ((ks i64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil)
+          ((or (fx= (i64-vec-ref ks i) 9) (fx= (i64-vec-ref ks i) 10)) t)
+          (t (kinds-need-tax-p ks (fx+ i 1) n))))
+
+  ;; Ultra-tight 1-pass unboxed fused row loop for i32 qty + i32 filter + i32 group keys (general min0/min1/range).
+  (def- d2q1-row-i32q-filt ((pl D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                            (g0d i32-vec) (g1d i32-vec) (fd i32-vec) (flo i64) (fhi i64)
+                            (min0 i64) (min1 i64) (sp1 i64)
+                            (vq i32-vec) (ve f64-vec) (vd f64-vec) (vt f64-vec)
+                            (i i64) (n i64)
+                            (cnt !i64-vec) (sqi !i64-vec) (sq !f64-vec) (sep !f64-vec) (sdp !f64-vec)
+                            (schg !f64-vec) (sdisc !f64-vec) (stax !f64-vec)) -> D2Q1Acc
+    (if (fx>= i n) (d2q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sq sep sdp schg sdisc stax)
+      (let ((fv (i32-vec-ref fd i)))
+        (if (or (fx< fv flo) (fx> fv fhi))
+          (d2q1-row-i32q-filt pl work lo hi g0d g1d fd flo fhi min0 min1 sp1 vq ve vd vt (fx+ i 1) n cnt sqi sq sep sdp schg sdisc stax)
+          (let* ((sl (fx+ (fx* (fx- (i32-vec-ref g0d i) min0) sp1) (fx- (i32-vec-ref g1d i) min1)))
+                 (q (i32-vec-ref vq i)) (ep (f64-vec-ref ve i))
+                 (d (f64-vec-ref vd i)) (tx (f64-vec-ref vt i))
+                 (dp (f64* ep (f64- 1.0 d)))
+                 (ch (f64* dp (f64+ 1.0 tx))))
+            (d2q1-row-i32q-filt pl work lo hi g0d g1d fd flo fhi min0 min1 sp1 vq ve vd vt (fx+ i 1) n
+                                (i64-vec-set cnt sl (fx+ (i64-vec-ref cnt sl) 1))
+                                (i64-vec-set sqi sl (fx+ (i64-vec-ref sqi sl) q))
+                                sq
+                                (f64-vec-set sep sl (f64+ (f64-vec-ref sep sl) ep))
+                                (f64-vec-set sdp sl (f64+ (f64-vec-ref sdp sl) dp))
+                                (f64-vec-set schg sl (f64+ (f64-vec-ref schg sl) ch))
+                                (f64-vec-set sdisc sl (f64+ (f64-vec-ref sdisc sl) d))
+                                (f64-vec-set stax sl (f64+ (f64-vec-ref stax sl) tx))))))))
+
+  ;; Unfiltered interior-stripe fast loop for i32 qty (0 filter check per row!).
+  (def- d2q1-row-i32q-all ((pl D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                           (g0d i32-vec) (g1d i32-vec) (min0 i64) (min1 i64) (sp1 i64)
+                           (vq i32-vec) (ve f64-vec) (vd f64-vec) (vt f64-vec)
+                           (i i64) (n i64)
+                           (cnt !i64-vec) (sqi !i64-vec) (sq !f64-vec) (sep !f64-vec) (sdp !f64-vec)
+                           (schg !f64-vec) (sdisc !f64-vec) (stax !f64-vec)) -> D2Q1Acc
+    (if (fx>= i n) (d2q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sq sep sdp schg sdisc stax)
+      (let* ((sl (fx+ (fx* (fx- (i32-vec-ref g0d i) min0) sp1) (fx- (i32-vec-ref g1d i) min1)))
+             (q (i32-vec-ref vq i)) (ep (f64-vec-ref ve i))
+             (d (f64-vec-ref vd i)) (tx (f64-vec-ref vt i))
+             (dp (f64* ep (f64- 1.0 d)))
+             (ch (f64* dp (f64+ 1.0 tx))))
+        (d2q1-row-i32q-all pl work lo hi g0d g1d min0 min1 sp1 vq ve vd vt (fx+ i 1) n
+                           (i64-vec-set cnt sl (fx+ (i64-vec-ref cnt sl) 1))
+                           (i64-vec-set sqi sl (fx+ (i64-vec-ref sqi sl) q))
+                           sq
+                           (f64-vec-set sep sl (f64+ (f64-vec-ref sep sl) ep))
+                           (f64-vec-set sdp sl (f64+ (f64-vec-ref sdp sl) dp))
+                           (f64-vec-set schg sl (f64+ (f64-vec-ref schg sl) ch))
+                           (f64-vec-set sdisc sl (f64+ (f64-vec-ref sdisc sl) d))
+                           (f64-vec-set stax sl (f64+ (f64-vec-ref stax sl) tx))))))
+
+  ;; General f64/i64-group/qty/filter loop for D2Q1.
+  (def- d2q1-row-gen ((pl D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                      (g0c c/DwColChunk) (g1c c/DwColChunk) (fc (? c/DwColChunk)) (flo i64) (fhi i64)
+                      (min0 i64) (min1 i64) (sp1 i64)
+                      (qc c/DwColChunk) (ve f64-vec) (vd f64-vec) (vt f64-vec)
+                      (i i64) (n i64)
+                      (cnt !i64-vec) (sqi !i64-vec) (sq !f64-vec) (sep !f64-vec) (sdp !f64-vec)
+                      (schg !f64-vec) (sdisc !f64-vec) (stax !f64-vec)) -> D2Q1Acc
+    (if (fx>= i n) (d2q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sq sep sdp schg sdisc stax)
+      (let ((ok (if (null fc) t
+                  (let ((fv (match fc ((c/ChunkI32 d _) (i32-vec-ref d i)) ((c/ChunkI64 d _) (i64-vec-ref d i)) (_ 0))))
+                    (and (fx>= fv flo) (fx<= fv fhi))))))
+        (if (not ok)
+          (d2q1-row-gen pl work lo hi g0c g1c fc flo fhi min0 min1 sp1 qc ve vd vt (fx+ i 1) n cnt sqi sq sep sdp schg sdisc stax)
+          (let* ((k0 (match g0c ((c/ChunkI32 d _) (i32-vec-ref d i)) ((c/ChunkI64 d _) (i64-vec-ref d i)) (_ 0)))
+                 (k1 (match g1c ((c/ChunkI32 d _) (i32-vec-ref d i)) ((c/ChunkI64 d _) (i64-vec-ref d i)) (_ 0)))
+                 (sl (fx+ (fx* (fx- k0 min0) sp1) (fx- k1 min1)))
+                 (qi (match qc ((c/ChunkI32 d _) (i32-vec-ref d i)) ((c/ChunkI64 d _) (i64-vec-ref d i)) (_ 0)))
+                 (qf (match qc ((c/ChunkF64 d _) (f64-vec-ref d i)) (_ 0.0)))
+                 (ep (f64-vec-ref ve i))
+                 (d (f64-vec-ref vd i)) (tx (f64-vec-ref vt i))
+                 (dp (f64* ep (f64- 1.0 d)))
+                 (ch (f64* dp (f64+ 1.0 tx))))
+            (d2q1-row-gen pl work lo hi g0c g1c fc flo fhi min0 min1 sp1 qc ve vd vt (fx+ i 1) n
+                          (i64-vec-set cnt sl (fx+ (i64-vec-ref cnt sl) 1))
+                          (i64-vec-set sqi sl (fx+ (i64-vec-ref sqi sl) qi))
+                          (f64-vec-set sq sl (f64+ (f64-vec-ref sq sl) qf))
+                          (f64-vec-set sep sl (f64+ (f64-vec-ref sep sl) ep))
+                          (f64-vec-set sdp sl (f64+ (f64-vec-ref sdp sl) dp))
+                          (f64-vec-set schg sl (f64+ (f64-vec-ref schg sl) ch))
+                          (f64-vec-set sdisc sl (f64+ (f64-vec-ref sdisc sl) d))
+                          (f64-vec-set stax sl (f64+ (f64-vec-ref stax sl) tx))))))))
+
+  (def- d2q1-chunks-lp ((pl D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
+                        (cnt !i64-vec) (sqi !i64-vec) (sq !f64-vec) (sep !f64-vec) (sdp !f64-vec)
+                        (schg !f64-vec) (sdisc !f64-vec) (stax !f64-vec)) -> D2Q1Acc
+    (if (fx>= lo hi) (make-d2q1acc cnt sqi sq sep sdp schg sdisc stax)
+      (let* ((it (pvec-ref work lo)) (ch (car it)) (spred (cdr it)) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch))
+             (g0c (pvec-ref cols (d2q1plan-g0 pl))) (g1c (pvec-ref cols (d2q1plan-g1 pl)))
+             (qc (pvec-ref cols (d2q1plan-c-qty pl)))
+             (fc (if (or (fx< (d2q1plan-fcol pl) 0) (null spred)) nil (pvec-ref cols (d2q1plan-fcol pl)))))
+        (match (pvec-ref cols (d2q1plan-c-ep pl))
+          ((c/ChunkF64 ve _)
+           (match (pvec-ref cols (d2q1plan-c-disc pl))
+             ((c/ChunkF64 vd _)
+              (match (pvec-ref cols (d2q1plan-c-tax pl))
+                ((c/ChunkF64 vt _)
+                 (match (vec g0c g1c qc)
+                   (_ (match g0c
+                        ((c/ChunkI32 g0d _)
+                         (match g1c
+                           ((c/ChunkI32 g1d _)
+                            (match qc
+                              ((c/ChunkI32 vq _)
+                               (if (null fc)
+                                 (d2q1-row-i32q-all pl work lo hi g0d g1d (d2q1plan-min0 pl) (d2q1plan-min1 pl) (d2q1plan-span1 pl)
+                                                    vq ve vd vt 0 nr cnt sqi sq sep sdp schg sdisc stax)
+                                 (match fc
+                                   ((c/ChunkI32 fd _)
+                                    (d2q1-row-i32q-filt pl work lo hi g0d g1d fd (d2q1plan-flo pl) (d2q1plan-fhi pl)
+                                                        (d2q1plan-min0 pl) (d2q1plan-min1 pl) (d2q1plan-span1 pl)
+                                                        vq ve vd vt 0 nr cnt sqi sq sep sdp schg sdisc stax))
+                                   (_ (d2q1-row-gen pl work lo hi g0c g1c fc (d2q1plan-flo pl) (d2q1plan-fhi pl)
+                                                    (d2q1plan-min0 pl) (d2q1plan-min1 pl) (d2q1plan-span1 pl)
+                                                    qc ve vd vt 0 nr cnt sqi sq sep sdp schg sdisc stax)))))
+                              (_ (d2q1-row-gen pl work lo hi g0c g1c fc (d2q1plan-flo pl) (d2q1plan-fhi pl)
+                                               (d2q1plan-min0 pl) (d2q1plan-min1 pl) (d2q1plan-span1 pl)
+                                               qc ve vd vt 0 nr cnt sqi sq sep sdp schg sdisc stax))))
+                           (_ (d2q1-row-gen pl work lo hi g0c g1c fc (d2q1plan-flo pl) (d2q1plan-fhi pl)
+                                            (d2q1plan-min0 pl) (d2q1plan-min1 pl) (d2q1plan-span1 pl)
+                                            qc ve vd vt 0 nr cnt sqi sq sep sdp schg sdisc stax))))
+                        (_ (d2q1-row-gen pl work lo hi g0c g1c fc (d2q1plan-flo pl) (d2q1plan-fhi pl)
+                                         (d2q1plan-min0 pl) (d2q1plan-min1 pl) (d2q1plan-span1 pl)
+                                         qc ve vd vt 0 nr cnt sqi sq sep sdp schg sdisc stax))))))
+                (_ (d2q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sq sep sdp schg sdisc stax))))
+             (_ (d2q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sq sep sdp schg sdisc stax))))
+          (_ (d2q1-chunks-lp pl work (fx+ lo 1) hi cnt sqi sq sep sdp schg sdisc stax))))))
+
+  (def dw-fast-d2-q1-slice ((pl D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)) -> D2Q1Acc
+    (let* ((sp (fx* (d2q1plan-span0 pl) (d2q1plan-span1 pl)))
+           (ks (d2q1plan-out-kinds pl))
+           (fast-q1 (and (d2q1plan-qty-is-i32 pl) (d2q1plan-fcol-is-i32 pl)
+                         (fx= (d2q1plan-min0 pl) 0) (fx= (d2q1plan-min1 pl) 0)
+                         (match (d2q1plan-gty0 pl) (s/DwI32 t) (s/DwDate32 t) (_ nil))
+                         (match (d2q1plan-gty1 pl) (s/DwI32 t) (s/DwDate32 t) (_ nil))
+                         (or (fx< (d2q1plan-fcol pl) 0) (fx= (d2q1plan-flo pl) (s/DW-I61-MIN)))
+                         (not (kinds-need-tax-p ks 0 (i64-vec-len ks))))))
+      (if fast-q1
+        (d2q1-q1-chunks-lp pl work lo hi
+                           (i64-vec-make sp 0) (i64-vec-make sp 0) (f64-vec-make sp 0.0)
+                           (f64-vec-make sp 0.0) (f64-vec-make sp 0.0) (f64-vec-make sp 0.0))
+        (d2q1-chunks-lp pl work lo hi
+                        (i64-vec-make sp 0) (i64-vec-make sp 0) (f64-vec-make sp 0.0) (f64-vec-make sp 0.0)
+                        (f64-vec-make sp 0.0) (f64-vec-make sp 0.0) (f64-vec-make sp 0.0) (f64-vec-make sp 0.0)))))
+
+  (def- d2q1-merge-slot ((src D2Q1Acc) (rest (list D2Q1Acc)) (i i64) (sp i64)
+                         (cnt !i64-vec) (sqi !i64-vec) (sq !f64-vec) (sep !f64-vec) (sdp !f64-vec)
+                         (schg !f64-vec) (sdisc !f64-vec) (stax !f64-vec)) -> D2Q1Acc
+    (if (fx>= i sp)
+      (if (null rest) (make-d2q1acc cnt sqi sq sep sdp schg sdisc stax)
+        (d2q1-merge-slot (car rest) (cdr rest) 0 sp cnt sqi sq sep sdp schg sdisc stax))
+      (let ((has-sq (fx< i (f64-vec-len (d2q1acc-sq src))))
+            (has-tx (fx< i (f64-vec-len (d2q1acc-stax src)))))
+        (d2q1-merge-slot src rest (fx+ i 1) sp
+                         (i64-vec-set cnt i (fx+ (i64-vec-ref cnt i) (i64-vec-ref (d2q1acc-cnt src) i)))
+                         (i64-vec-set sqi i (fx+ (i64-vec-ref sqi i) (i64-vec-ref (d2q1acc-sqi src) i)))
+                         (if has-sq (f64-vec-set sq i (f64+ (f64-vec-ref sq i) (f64-vec-ref (d2q1acc-sq src) i))) sq)
+                         (f64-vec-set sep i (f64+ (f64-vec-ref sep i) (f64-vec-ref (d2q1acc-sep src) i)))
+                         (f64-vec-set sdp i (f64+ (f64-vec-ref sdp i) (f64-vec-ref (d2q1acc-sdp src) i)))
+                         (f64-vec-set schg i (f64+ (f64-vec-ref schg i) (f64-vec-ref (d2q1acc-schg src) i)))
+                         (f64-vec-set sdisc i (f64+ (f64-vec-ref sdisc i) (f64-vec-ref (d2q1acc-sdisc src) i)))
+                         (if has-tx (f64-vec-set stax i (f64+ (f64-vec-ref stax i) (f64-vec-ref (d2q1acc-stax src) i))) stax)))))
+
+  (def dw-fast-d2-q1-merge ((pl D2Q1Plan) (rs (list D2Q1Acc))) -> D2Q1Acc
+    (if (null (cdr rs)) (car rs)
+      (let ((sp (fx* (d2q1plan-span0 pl) (d2q1plan-span1 pl))))
+        (d2q1-merge-slot (car rs) (cdr rs) 0 sp
+                         (i64-vec-make sp 0) (i64-vec-make sp 0) (f64-vec-make sp 0.0) (f64-vec-make sp 0.0)
+                         (f64-vec-make sp 0.0) (f64-vec-make sp 0.0) (f64-vec-make sp 0.0) (f64-vec-make sp 0.0)))))
+
+  (def- d2q1-box-aggs ((pl D2Q1Plan) (ks i64-vec) (i i64) (na i64) (sl i64) (c0 i64) (acc D2Q1Acc) (row (pvec s/DwVal))) -> (pvec s/DwVal)
+    (if (fx>= i na) row
+      (let* ((k (i64-vec-ref ks i))
+             (fc (f64 c0))
+             (qi-p (d2q1plan-qty-is-int pl))
+             (v (cond
+                  ((fx= k 0) (s/DwValI64 c0))
+                  ((fx= k 1) (if qi-p (s/DwValI64 (i64-vec-ref (d2q1acc-sqi acc) sl))
+                                     (s/DwValF64 (s/dw-f64-canon (f64-vec-ref (d2q1acc-sq acc) sl)))))
+                  ((fx= k 2) (s/DwValF64 (s/dw-f64-canon (f64-vec-ref (d2q1acc-sep acc) sl))))
+                  ((fx= k 3) (s/DwValF64 (s/dw-f64-canon (f64-vec-ref (d2q1acc-sdp acc) sl))))
+                  ((fx= k 4) (s/DwValF64 (s/dw-f64-canon (f64-vec-ref (d2q1acc-schg acc) sl))))
+                  ((fx= k 5) (s/DwValF64 (s/dw-f64-canon (f64/ (if qi-p (f64 (i64-vec-ref (d2q1acc-sqi acc) sl))
+                                                                       (f64-vec-ref (d2q1acc-sq acc) sl)) fc))))
+                  ((fx= k 6) (s/DwValF64 (s/dw-f64-canon (f64/ (f64-vec-ref (d2q1acc-sep acc) sl) fc))))
+                  ((fx= k 7) (s/DwValF64 (s/dw-f64-canon (f64/ (f64-vec-ref (d2q1acc-sdisc acc) sl) fc))))
+                  ((fx= k 8) (s/DwValF64 (s/dw-f64-canon (f64-vec-ref (d2q1acc-sdisc acc) sl))))
+                  ((fx= k 9) (s/DwValF64 (s/dw-f64-canon (f64-vec-ref (d2q1acc-stax acc) sl))))
+                  (t (s/DwValF64 (s/dw-f64-canon (f64/ (f64-vec-ref (d2q1acc-stax acc) sl) fc)))))))
+        (d2q1-box-aggs pl ks (fx+ i 1) na sl c0 acc (pvec-push row v)))))
+
+  (def- d2q1-fin-lp ((pl D2Q1Plan) (acc D2Q1Acc) (sl i64) (sp i64) (rows (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (if (fx>= sl sp) (reverse rows)
+      (let ((c0 (i64-vec-ref (d2q1acc-cnt acc) sl)))
+        (if (fx= c0 0) (d2q1-fin-lp pl acc (fx+ sl 1) sp rows)
+          (let* ((sp1 (d2q1plan-span1 pl))
+                 (k0 (fx+ (d2q1plan-min0 pl) (fx/ sl sp1)))
+                 (k1 (fx+ (d2q1plan-min1 pl) (fxmod sl sp1)))
+                 (v0 (match (d2q1plan-gty0 pl) (s/DwI32 (s/DwValI32 k0)) (s/DwDate32 (s/DwValI32 k0)) (_ (s/DwValI64 k0))))
+                 (v1 (match (d2q1plan-gty1 pl) (s/DwI32 (s/DwValI32 k1)) (s/DwDate32 (s/DwValI32 k1)) (_ (s/DwValI64 k1))))
+                 (ks (d2q1plan-out-kinds pl))
+                 (r0 (d2q1-box-aggs pl ks 0 (i64-vec-len ks) sl c0 acc (pvec-push (pvec-push (pvec-empty) v0) v1))))
+            (d2q1-fin-lp pl acc (fx+ sl 1) sp (cons r0 rows)))))))
+
+  (def dw-fast-d2-q1-finalize ((pl D2Q1Plan) (acc D2Q1Acc)) -> (list (pvec s/DwVal))
+    (d2q1-fin-lp pl acc 0 (fx* (d2q1plan-span0 pl) (d2q1plan-span1 pl)) nil)))

@@ -1086,13 +1086,15 @@
 ;; Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
 ;; A Wave-T9B length-indexed vector (`(f64-vec 16)` .. `(u8-vec 16)`, and their `!`-unique spellings) counts:
 ;; its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
-;; `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head.
+;; `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head. A Wave-T18 `&` borrow type counts
+;; too, so an importer learns the borrow slot from the raw signature.
 (def xa-xif-raw-has-param-p (stk stypes)
   (if (null stk)
     nil
     (let ((x (car stk))
           (rem (cdr stk)))
       (cond
+        ((xa-bor-type-p x) t)
         ((and (pairp x) (symbolp (car x)) (pairp (cdr x)))
          (let ((hs (string-downcase (str (car x)))))
            (cond
@@ -1175,7 +1177,8 @@
          (fntpset (if (null fntps) nil (xa-str-list-to-avl fntps nil)))
          (effset (if (null fneff) nil (xa-str-list-to-avl fneff nil)))
          (rawparams (nth 2 stub))
-         (pu (xa-parse-param-uniques rawparams nil nil))
+         (pu0 (xa-parse-param-uniques rawparams nil nil))
+         (pu (cons (xa-bor-cap60 (car pu0) 0 nil) (cdr pu0)))
          (params (xa-xif-sanitize-params rawparams stypes fntpset name nil))
          (pr (xa-parse-typed-params-tp params stypes fntpset nil nil nil nil nil))
          (sig (xa-split-defun-sig (cdr (cdr (cdr stub)))))
@@ -1193,7 +1196,8 @@
          (cres (if (nth 2 sig) (xa-parse-fn-cap-spec-in (nth 3 sig) effset) nil))
          (fneffdecl (if (null cres) nil (nth 1 cres)))
          (need-gen (or isgenfn (not (null fneff)) (not (null fneffdecl)) (xa-xif-raw-has-param-p (if ret-ok (cons rawret rawptypes) rawptypes) stypes)))
-         (mod1 (xa-xif-record-xu name (car pu) (xa-scan-record-fnmeta sname (cons (cdr pu) (car pu)) runiq nil mod)))
+         (mod1 (xa-bor-record-xb name (car pu)
+                 (xa-xif-record-xu name (car pu) (xa-scan-record-fnmeta sname (cons (cdr pu) (car pu)) runiq nil mod))))
          (mod2 (xa-xif-put-extft name (nth 1 pr) rtype (nth 2 pr) mod1))
          (mod3 (if (equal sname name) mod2 (xa-xif-put-extft sname (nth 1 pr) rtype (nth 2 pr) mod2)))
          (mod4 (xa-xif-record-gfn name rawptypes rawret ret-ok fntps need-gen mod3))

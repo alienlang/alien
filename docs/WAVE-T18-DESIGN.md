@@ -17,6 +17,14 @@ Pillar B (effect-polymorphic traits and object-safe `(dyn Trait)` existentials),
 `(&T)`, the branch-merge FBIP fix, and the heterogeneous-list negative-claim closure), plus the Stage-0 module plan,
 the per-tool parity plan, the test plan and the Wave-T19 porting targets.
 
+Implementation status: **Pillar A is implemented** (record and type patterns, typed `match`, the four binding forms,
+every Section 2.5.7 walker, and the per-tool parity of Section 10.1). Its two compiler modules are named
+`src/xa_comp_mpat.aln` (planned as `xa_comp_mac_pat`) and `src/xa_comp_mty.aln` (planned as `xa_comp_match_ty`), so
+`COMPILER_MODULES` holds 173 entries (153 core + 20 ACR) with Pillar A alone. Implementation notes: binder types
+reach the checker through one more marker spec, `(__xa_msrc sdx ...)` (a static descriptor per `or` alternative),
+plus `(__xa_mdflt m k priors)` around each default, `(__xa_many)` around compiler probe reads and `(__xa_mchk sdx)` checking each type pattern at its own position (nested and wildcard ones included); the ADT matrix
+counts a nested record or type pattern as refutable. Pillars B and C are tracked on their own branches.
+
 Every rule below was written against the code on that commit. Section 1 records the facts the design depends on,
 each verified by reading the code or by a live `build/alien*` run on the base build. Code sites are named by
 function; line numbers are given only where they help a reviewer find a site and may drift.

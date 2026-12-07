@@ -624,7 +624,13 @@ xaf_bind_pat_vars(PatNd, Bound) ->
                                 Hn = xaf_sym_low(xaf_item_node(al_car(Items))),
                                 case (Hn =:= "quote") of
                                     true -> Bound;
-                                    false -> xaf_bind_pat_vars_items(al_cdr(Items), Bound)
+                                    false -> case ((Hn =:= ":") andalso al_pairp(al_cdr(Items))) of
+                                        true -> xaf_bind_pat_vars(xaf_item_node(al_car(al_cdr(Items))), Bound);
+                                        false -> case (Hn =:= "record") of
+                                            true -> xaf_t18_bind_rec_pat_vars(al_cdr(Items), Bound);
+                                            false -> xaf_bind_pat_vars_items(al_cdr(Items), Bound)
+                                        end
+                                    end
                                 end
                         end;
                         false -> Bound
@@ -3819,11 +3825,14 @@ xaf_bind_pat_specials_loop(PatNd, Bound, Names) ->
             )
     end.
 
-%% Keep formatter-introduced special forms from capturing pattern variables.
+%% Keep formatter-introduced special forms from capturing pattern variables (including record puns).
 xaf_bind_pat_specials(PatNd, Bound) ->
-    xaf_bind_pat_specials_loop(PatNd, Bound, ["t", "cond", "and", "or", "->>", "let*"]).
+    xaf_t18_bind_pat_pun_specials(
+        PatNd,
+        xaf_bind_pat_specials_loop(PatNd, Bound, ["t", "cond", "and", "or", "->>", "let*"])
+    ).
 
-%% Transform `match`/`recv-match` clause guards and bodies with pattern variables added to the bound map.
+%% Transform `match`/`recv-match` clause patterns (record/type/defaults), guards, and bodies with pattern variables bound.
 xaf_xform_match_cls(Cls, Bound, Flags, Acc, AnyChg) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> {values, AnyChg, lists:reverse(Acc)};
@@ -3834,26 +3843,36 @@ xaf_xform_match_cls(Cls, Bound, Flags, Acc, AnyChg) ->
                 al_pairp(al_at(Cnd, 1)) andalso
                 al_pairp(al_cdr(al_at(Cnd, 1)))) of
                 true ->
-                    PatNd = xaf_item_node(al_car(al_at(Cnd, 1))),
+                    PatIt = al_car(al_at(Cnd, 1)),
+                    PatNd = xaf_item_node(PatIt),
                     B1 = xaf_bind_pat_specials(PatNd, Bound),
                     B2 = case al_truthy(al_at(Flags, 4)) of
                         true -> xaf_bind_pat_vars(PatNd, B1);
                         false -> B1
                     end,
                     Rest = al_cdr(al_at(Cnd, 1)),
+                    {values, Pchg, PatNd2} = xaf_t18_xform_pat(PatNd, Bound, Flags),
+                    PatIt2 = case al_truthy(Pchg) of
+                        true -> xaf_item_with_node(PatIt, PatNd2);
+                        false -> PatIt
+                    end,
                     case ((xaf_sym_low(xaf_item_node(al_car(Rest))) =:= ":when") andalso
                         al_pairp(al_cdr(Rest)) andalso
                         al_pairp(al_cdr(al_cdr(Rest)))) of
                         true ->
                             {values, Chg1, G2} = xaf_xform_node(xaf_item_node(al_car(al_cdr(Rest))), B2, Flags),
                             {values, Chg2, Bd2} = xaf_xform_items(al_cdr(al_cdr(Rest)), B2, Flags),
-                            Chg = case Chg1 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg2 end,
+                            Chg = case Pchg of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    case Chg1 of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Chg2 end
+                            end,
                             Ci2 = case al_truthy(Chg) of
                                 true ->
                                     xaf_item_with_node(
                                         Ci,
                                         xaf_mk_list_node(
-                                            [al_car(al_at(Cnd, 1)) | [al_car(Rest) | al_cons(xaf_item_with_node(al_car(al_cdr(Rest)), G2), Bd2)]],
+                                            [PatIt2 | [al_car(Rest) | al_cons(xaf_item_with_node(al_car(al_cdr(Rest)), G2), Bd2)]],
                                             al_at(Cnd, 2)
                                         )
                                     );
@@ -3864,12 +3883,13 @@ xaf_xform_match_cls(Cls, Bound, Flags, Acc, AnyChg) ->
                                 Bound,
                                 Flags,
                                 al_cons(Ci2, Acc),
-                                case AnyChg of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Chg end
+                                case AnyChg of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Chg end
                             );
                         false ->
-                            {values, Chg_1, Bd2_1} = xaf_xform_items(Rest, B2, Flags),
+                            {values, Chg0, Bd2_1} = xaf_xform_items(Rest, B2, Flags),
+                            Chg_1 = case Pchg of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> Chg0 end,
                             Ci2_1 = case al_truthy(Chg_1) of
-                                true -> xaf_item_with_node(Ci, xaf_mk_list_node(al_cons(al_car(al_at(Cnd, 1)), Bd2_1), al_at(Cnd, 2)));
+                                true -> xaf_item_with_node(Ci, xaf_mk_list_node(al_cons(PatIt2, Bd2_1), al_at(Cnd, 2)));
                                 false -> Ci
                             end,
                             xaf_xform_match_cls(
@@ -3877,7 +3897,7 @@ xaf_xform_match_cls(Cls, Bound, Flags, Acc, AnyChg) ->
                                 Bound,
                                 Flags,
                                 al_cons(Ci2_1, Acc),
-                                case AnyChg of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Chg_1 end
+                                case AnyChg of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> Chg_1 end
                             )
                     end;
                 false -> xaf_xform_match_cls(al_cdr(Cls), Bound, Flags, al_cons(Ci, Acc), AnyChg)
@@ -4503,10 +4523,17 @@ xaf_xform_node_inner(Nd, Bound, Flags) ->
                                     end;
                                     105 -> case (Hn =:= "if") of
                                         true -> xaf_xform_if_form(Nd, Bound, Flags);
-                                        false -> case ((Hn =:= "impl") andalso al_null(maps:get(Hn, Bound, nil)) andalso (xaf_list_len(Items) >= 2)) of
-                                            true -> xaf_xform_trait_impl_form(Nd, Hn, Items, Bound, Flags);
-                                            false -> xaf_xform_call_default(Nd, Items, Bound, Flags)
+                                        false -> case ((Hn =:= "if-some") orelse (Hn =:= "if-match")) of
+                                            true -> xaf_t18_xform_form(Nd, Hn, Items, Bound, Flags);
+                                            false -> case ((Hn =:= "impl") andalso al_null(maps:get(Hn, Bound, nil)) andalso (xaf_list_len(Items) >= 2)) of
+                                                true -> xaf_xform_trait_impl_form(Nd, Hn, Items, Bound, Flags);
+                                                false -> xaf_xform_call_default(Nd, Items, Bound, Flags)
+                                            end
                                         end
+                                    end;
+                                    119 -> case ((Hn =:= "when-some") orelse (Hn =:= "when-match")) of
+                                        true -> xaf_t18_xform_form(Nd, Hn, Items, Bound, Flags);
+                                        false -> xaf_xform_call_default(Nd, Items, Bound, Flags)
                                     end;
                                     116 -> case ((Hn =:= "trait") andalso al_null(maps:get(Hn, Bound, nil)) andalso (xaf_list_len(Items) >= 2)) of
                                         true -> xaf_xform_trait_impl_form(Nd, Hn, Items, Bound, Flags);

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 180 fns, 0 structs | 25 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 25 effectful]
 // effects: sys-exec=9
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2610,31 +2610,156 @@ pub fn xac_prelude_thm_p(tname: String) -> bool {
                     } else {
                         None
                     },
-                    || (
-                        (tname == "aMapGetList_remove_ne") ||
+                    || if (tname == "aMapGetList_remove_ne") {
+                        true
+                    } else {
+                        if (tname == "aMapGetOrList_remove_ne") {
+                            true
+                        } else {
+                            if (tname == "aMapAnyDataTagCmp_sym") {
+                                true
+                            } else {
+                                if (tname == "aMapAnyDataTagCmp_str") {
+                                    true
+                                } else {
+                                    if (tname == "aMapAnyDataTagCmp_nil") {
+                                        true
+                                    } else {
+                                        if (tname == "aMapHasList_put_eq") {
+                                            true
+                                        } else {
+                                            if (tname == "aMapHasList_put_ne") {
+                                                true
+                                            } else {
+                                                if (tname == "aMapHasList_remove_eq") {
+                                                    true
+                                                } else {
+                                                    if (tname == "aMapHasList_remove_ne") {
+                                                        true
+                                                    } else {
+                                                        if (tname == "aI64VecLenTyped_set") {
+                                                            true
+                                                        } else {
+                                                            if (tname == "aI32VecLenTyped_set") {
+                                                                true
+                                                            } else {
+                                                                if (tname == "aU8VecLenTyped_set") {
+                                                                    true
+                                                                } else {
+                                                                    if (tname == "aF32VecLenTyped_set") {
+                                                                        true
+                                                                    } else {
+                                                                        if (tname == "aF32VecLenTyped_scale") {
+                                                                            true
+                                                                        } else {
+                                                                            al_or(
+                                                                                xac_str_starts_with_p(tname, "__xal_inv_"),
+                                                                                || al_or(xac_prelude_t18_a_p(tname), || xac_prelude_t18_b_p(tname))
+                                                                            )
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+        }
+    }
+}
+
+/// Identify Wave-T18D Lean 4 prelude helper theorems (first half) excluded from user theorem counts.
+// local
+fn xac_prelude_t18_a_p(tname: String) -> bool {
+    (
+        (tname == "aAllElems_getElemOpt") ||
+        (
+            (tname == "aAllElems_mono") ||
+            (
+                (tname == "aAllElems_set") ||
+                (
+                    (tname == "aAllList_append") ||
+                    (
+                        (tname == "aAllList_car") ||
                         (
-                            (tname == "aMapGetOrList_remove_ne") ||
+                            (tname == "aAllList_cdr") ||
                             (
-                                (tname == "aMapAnyDataTagCmp_sym") ||
+                                (tname == "aAllList_cons") ||
                                 (
-                                    (tname == "aMapAnyDataTagCmp_str") ||
+                                    (tname == "aAllList_headOr") ||
                                     (
-                                        (tname == "aMapAnyDataTagCmp_nil") ||
+                                        (tname == "aAllList_mono") ||
                                         (
-                                            (tname == "aMapHasList_put_eq") ||
+                                            (tname == "aAllList_nth") ||
                                             (
-                                                (tname == "aMapHasList_put_ne") ||
+                                                (tname == "aAllList_nthNat") ||
                                                 (
-                                                    (tname == "aMapHasList_remove_eq") ||
+                                                    (tname == "aAllList_revAcc") ||
                                                     (
-                                                        (tname == "aMapHasList_remove_ne") ||
+                                                        (tname == "aAllList_reverse") ||
                                                         (
-                                                            (tname == "aI64VecLenTyped_set") ||
+                                                            (tname == "aAllMapPairs_getList") ||
                                                             (
-                                                                (tname == "aI32VecLenTyped_set") ||
+                                                                (tname == "aAllMapPairs_getOrList") ||
                                                                 (
-                                                                    (tname == "aU8VecLenTyped_set") ||
-                                                                    ((tname == "aF32VecLenTyped_set") || (tname == "aF32VecLenTyped_scale"))
+                                                                    (tname == "aAllMapPairs_mono") ||
+                                                                    (
+                                                                        (tname == "aAllMapPairs_remove") ||
+                                                                        (
+                                                                            (tname == "aAllMapVals_del_isSym") ||
+                                                                            (
+                                                                                (tname == "aAllMapVals_del_str") ||
+                                                                                (
+                                                                                    (tname == "aAllMapVals_del_sym") ||
+                                                                                    (
+                                                                                        (tname == "aAllMapVals_getOr_isSym") ||
+                                                                                        (
+                                                                                            (tname == "aAllMapVals_getOr_str") ||
+                                                                                            (
+                                                                                                (tname == "aAllMapVals_getOr_sym") ||
+                                                                                                (
+                                                                                                    (tname == "aAllMapVals_get_isSym") ||
+                                                                                                    (
+                                                                                                        (tname == "aAllMapVals_get_str") ||
+                                                                                                        (
+                                                                                                            (tname == "aAllMapVals_get_sym") ||
+                                                                                                            (
+                                                                                                                (tname == "aAllMapVals_mono") ||
+                                                                                                                (
+                                                                                                                    (tname == "aAllMapVals_put_isSym") ||
+                                                                                                                    (
+                                                                                                                        (tname == "aAllMapVals_put_str") ||
+                                                                                                                        (
+                                                                                                                            (tname == "aAllMapVals_put_sym") ||
+                                                                                                                            (
+                                                                                                                                (tname == "aAllVec_getOr") ||
+                                                                                                                                (
+                                                                                                                                    (tname == "aAllVec_mono") ||
+                                                                                                                                    ((tname == "aAllVec_ref") || ((tname == "aAllVec_set") || (tname == "aFix61Pred_in61")))
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
                                                                 )
                                                             )
                                                         )
@@ -2649,8 +2774,113 @@ pub fn xac_prelude_thm_p(tname: String) -> bool {
                     )
                 )
             )
-        }
-    }
+        )
+    )
+}
+
+/// Identify Wave-T18D Lean 4 prelude helper theorems (second half) excluded from user theorem counts.
+// local
+fn xac_prelude_t18_b_p(tname: String) -> bool {
+    (
+        (tname == "aFix61Pred_noErr") ||
+        (
+            (tname == "aFix61Pred_unbox") ||
+            (
+                (tname == "aIntPred_noErr") ||
+                (
+                    (tname == "aIntPred_unbox") ||
+                    (
+                        (tname == "aIsMap_del_sym") ||
+                        (
+                            (tname == "aIsMap_put_sym") ||
+                            (
+                                (tname == "aKeyEq_sym_disjoint") ||
+                                (
+                                    (tname == "aKeyEq_sym_iff") ||
+                                    (
+                                        (tname == "aLenAcc_shift") ||
+                                        (
+                                            (tname == "aMapGetOrList_of_has") ||
+                                            (
+                                                (tname == "aMapGetOrList_of_not_has") ||
+                                                (
+                                                    (tname == "aMapGetOr_sym_of_has") ||
+                                                    (
+                                                        (tname == "aMapGetOr_sym_of_not_has") ||
+                                                        (
+                                                            (tname == "aMapGet_del_sym_ne") ||
+                                                            (
+                                                                (tname == "aMapGet_put_sym_ne") ||
+                                                                (
+                                                                    (tname == "aMapGet_put_sym_same") ||
+                                                                    (
+                                                                        (tname == "aMapHasB_del_sym_ne") ||
+                                                                        (
+                                                                            (tname == "aMapHasB_del_sym_same") ||
+                                                                            (
+                                                                                (tname == "aMapHasB_put_sym_ne") ||
+                                                                                (
+                                                                                    (tname == "aMapHasB_put_sym_same") ||
+                                                                                    (
+                                                                                        (tname == "aMapHasList_remove_imp") ||
+                                                                                        (
+                                                                                            (tname == "aMapHasList_remove_sym_self") ||
+                                                                                            (
+                                                                                                (tname == "aMapLenN_del_sym") ||
+                                                                                                (
+                                                                                                    (tname == "aMapLenN_put_sym") ||
+                                                                                                    (
+                                                                                                        (tname == "aMapNoDupList_remove") ||
+                                                                                                        (
+                                                                                                            (tname == "aMapNoDup_del_sym") ||
+                                                                                                            (
+                                                                                                                (tname == "aMapNoDup_put_sym") ||
+                                                                                                                (
+                                                                                                                    (tname == "aMapPutChecked_eq") ||
+                                                                                                                    (
+                                                                                                                        (tname == "aMapRemoveList_len_not_has") ||
+                                                                                                                        (
+                                                                                                                            (tname == "aMapRemoveList_len_sym_has") ||
+                                                                                                                            (
+                                                                                                                                (tname == "aStrPred_noErr") ||
+                                                                                                                                (
+                                                                                                                                    (tname == "aStrPred_unbox") ||
+                                                                                                                                    (
+                                                                                                                                        (tname == "aSymPred_noErr") ||
+                                                                                                                                        ((tname == "aSymPred_val") || ((tname == "aVecLen_set_vec") || (tname == "aVecSetChecked_eq")))
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 
 /// Identify non-prelude extracted Lean 4 contract specification theorems ending in '_spec'.

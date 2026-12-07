@@ -1347,7 +1347,7 @@ pub fn xal_st_a64_xao6_and_parse() -> Val {
             concat("a64 XAO7 decode failed: ", e2)
         } else if ((xal_read_u32_at(enc, 4) & 16) == 0) {
             "a64 XAO7 flags bit 4 (16) not set"
-        } else if (!((o2.len() == 25) && al_truthy(&(al_at(o2, 22))))) {
+        } else if (!((o2.len() == 27) && al_truthy(&(al_at(o2, 22))))) {
             "a64 XAO7 decode did not set slot 22 = t"
         } else {
             let ser = xal_serialize_xao1(o2);
@@ -2135,9 +2135,9 @@ pub fn xal_st_btbl_and_xao7() -> Val {
                         } else if ((!(al_truthy(&(string_eq_at(ex1, 0, "XAO7"))))) ||
                             (!(al_truthy(&(string_eq_at(ea1, 0, "XAO7")))))) {
                             "XAO7 magic missing from encoded object"
-                        } else if ((!(dx1.len() == 25)) || (!(al_at(dx1, 24) == 12)) || ((al_at(dx1, 23)).len() == 0)) {
+                        } else if ((!(dx1.len() == 27)) || (!(al_at(dx1, 24) == 12)) || ((al_at(dx1, 23)).len() == 0)) {
                             "x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch"
-                        } else if ((!(da1.len() == 25)) || (!(al_at(da1, 24) == 12)) || ((al_at(da1, 23)).len() == 0)) {
+                        } else if ((!(da1.len() == 27)) || (!(al_at(da1, 24) == 12)) || ((al_at(da1, 23)).len() == 0)) {
                             "a64 XAO7 BTBL/USER_TEXT_END decode mismatch"
                         } else {
                             let sx1 = xal_serialize_xao1(dx1);
@@ -2855,7 +2855,10 @@ pub fn xal_run_self_test_all(comp: String) -> Val {
                 } else {
                     print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
                 };
-                let r16err = al_or(xal_st_r16_xao_checks(c, qemu), || xal_st_xif_t14_cross_unit(c, qemu));
+                let r16err = al_or(
+                    xal_st_r16_xao_checks(c, qemu),
+                    || al_or(xal_st_xif_t14_cross_unit(c, qemu), || xal_st_t18c_xif(c))
+                );
                 if al_truthy(&(r16err)) {
                     r16err
                 } else if (qemu == "") {
