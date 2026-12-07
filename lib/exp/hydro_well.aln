@@ -1,0 +1,245 @@
+;;; Confined and leaky aquifer drawdown with image wells and log-parameter inversion.
+(module exp.hydro_well
+  (import result :as r)
+  (import exp.ml.math_pure :as m)
+  (import exp.hydro_pipe :as h)
+  (export hydro-theis-w hydro-hantush-w hydro-well-drawdown hydro-aquifer-fit
+    HydroBoundary hydro-boundary hydro-unbounded
+    HydroAquifer hydroaquifer-transmissivity hydroaquifer-storativity hydroaquifer-rms)
+
+  ;; Unit normal is implicit in the validation contract; kind is none, stream, or barrier.
+  (struct HydroBoundary (kind sym) (x f64) (y f64) (nx f64) (ny f64))
+
+  ;; Positive fitted parameters and the RMS of the drawdown residual in meters.
+  (struct HydroAquifer (transmissivity f64) (storativity f64) (rms f64))
+
+  ;; The two exponential terms at the constrained peak and their logarithms in the shifted coordinate.
+  (struct Integrand (a f64) (b f64) (loga f64) (logb f64) (peak f64))
+
+  ;; Normal equations for log(T), log(S) and the unweighted sum of squared residuals.
+  (struct Normal (aa f64) (ab f64) (bb f64) (ar f64) (br f64) (rss f64))
+
+  ;; Magnitude in scalar kernels.
+  (defmacro abs (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; Exclude NaNs and both infinities.
+  (defmacro fin (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Evaluate operands once in a squared distance or residual.
+  (defmacro sq (x) `(let ((v# ,x)) (f64* v# v#)))
+
+  ;; Reify values only after inspecting the physical representation.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; A small-u alternating power series with compensated summation through its last significant term.
+  (def- e1-series ((x f64) (k i64) (a f64) (sum f64) (carry f64)) -> f64
+    (let* ((y (f64- (f64/ a (f64 k)) carry)) (v (f64+ sum y)))
+      (if (or (fx= k 64) (f64< (abs y) 2e-17)) v
+        (let ((j (fx+ k 1))) (e1-series x j (f64/ (f64* a (f64- 0.0 x)) (f64 j)) v
+                               (f64- (f64- v sum) y))))))
+
+  ;; Backward continued fraction for scaled E1. Its positive denominators need no small-number patch.
+  (def- e1-fraction ((x f64) (k i64) (f f64)) -> f64
+    (if (fx= k 0) (f64/ (m/exp (f64- 0.0 x)) (f64+ (f64+ x 1.0) f))
+      (let ((a (f64 k))) (e1-fraction x (fx- k 1) (f64/ (f64* (f64* -1.0 a) a) (f64+ (f64+ (f64+ (f64+ x 1.0) a) a) f))))))
+
+  ;; Returns the confined well function over positive arguments, including representable subnormals.
+  (def- e1 ((u f64)) -> f64
+    (if (f64> u 1.0) (e1-fraction u (if (f64> u 12.0) 32 128) 0.0)
+      (f64+ (f64- -0.5772156649015329 (m/log u)) (e1-series u 1 u 0.0 0.0))))
+
+  ;; The Theis function is the exponential integral E1 with the positive-domain convention.
+  (def hydro-theis-w ((u f64)) -> (r/Result f64 str)
+    (if (and (fin u) (f64> u 0.0))
+      (let ((v (e1 u))) (if (and (fin v) (not (f64< v 0.0))) (r/Ok v) (r/Err "hydro: unrepresentable E1")))
+      (r/Err "hydro: Theis argument must be finite and positive")))
+
+  ;; Accurate exp(s)-1 for small displacements; direct subtraction is safe outside this interval.
+  (def- exp-offset ((s f64)) -> f64
+    (if (f64< (abs s) 0.015625)
+      (f64* s (f64+ 1.0 (f64* s (f64+ 0.5 (f64* s (f64+ 0.16666666666666666
+        (f64* s (f64+ 0.041666666666666664 (f64* s (f64+ 0.008333333333333333
+          (f64* s (f64+ 0.001388888888888889 (f64* s 0.0001984126984126984)))))))))))))
+      (f64- (m/exp s) 1.0)))
+
+  ;; Subtract the peak analytically near s=0; t^2/(1+t) equals exp(s)+exp(-s)-2.
+  (def- density ((g Integrand) (s f64)) -> f64
+    (let ((d (if (f64< (abs s) 1.0)
+               (let* ((t0 (exp-offset s)) (b (integrand-b g)))
+                 (f64* t0 (f64+ (f64- (integrand-a g) b) (f64* b (f64/ t0 (f64+ 1.0 t0))))))
+               (f64- (f64+ (m/exp (f64+ (integrand-loga g) s)) (m/exp (f64- (integrand-logb g) s)))
+                 (integrand-peak g)))))
+      (f64+ 0.0 (m/exp (f64- 0.0 d)))))
+
+  ;; Evaluate a symmetric pair of GL8 nodes in fixed order.
+  (def- pair8 ((g Integrand) (c f64) (h0 f64) (x f64) (w f64)) -> f64
+    (let ((d (f64* h0 x))) (f64* w (f64+ (density g (f64- c d)) (density g (f64+ c d))))))
+
+  ;; GL8 on a single log-space panel.
+  (def- gauss8 ((g Integrand) (a f64) (b f64)) -> f64
+    (let ((c (f64* 0.5 (f64+ b a))) (v (f64* 0.5 (f64- b a))))
+      (f64* v (f64+ (f64+ (f64+ (pair8 g c v 0.1834346424956498 0.3626837833783620)
+                 (pair8 g c v 0.5255324099163290 0.3137066458778873))
+                 (pair8 g c v 0.7966664774136267 0.2223810344533745))
+                 (pair8 g c v 0.9602898564975363 0.1012285362903763)))))
+
+  ;; Bisect only panels whose embedded split estimate is outside the local roundoff budget.
+  (def- (adaptive a) ((g Integrand) (lo f64) (hi f64) (whole f64) (tol f64) (depth i64)) -> f64
+    (let* ((mid (f64* 0.5 (f64+ lo hi))) (p (gauss8 g lo mid)) (q (gauss8 g mid hi)) (two (f64+ p q)))
+      (cond
+        ((not (f64> (abs (f64- two whole)) (f64+ tol (f64* 4e-15 (abs two))))) two)
+        ((fx= depth 0) (f64/ 0.0 0.0))
+        (else (f64+ (adaptive g lo mid p (f64* 0.5 tol) (fx- depth 1))
+                (adaptive g mid hi q (f64* 0.5 tol) (fx- depth 1)))))))
+
+  ;; Prepartition so the adaptive estimator cannot miss narrow transition regions in very long intervals.
+  (def- panels ((g Integrand) (a f64) (b f64) (sum f64) (err f64)) -> f64
+    (if (not (f64< a b)) sum
+      (let* ((z (f64+ a 2.0)) (hi (if (f64< z b) z b))
+             (y (f64- (adaptive g a hi (gauss8 g a hi) 2e-17 14) err)) (s (f64+ sum y)))
+        (panels g hi b s (f64- (f64- s sum) y)))))
+
+  ;; Window the two tails at a 42-unit exponent drop, then rescale once after integration.
+  (def- leaky-window ((g Integrand) (u f64) (rho f64)) -> f64
+    (let* ((p (integrand-peak g)) (cut (f64+ p 42.0))
+           (hi (f64* 0.5 (f64+ cut (f64sqrt (f64* (f64- cut rho) (f64+ cut rho))))))
+           (lhi (m/log hi)) (right (f64- lhi (integrand-loga g)))
+           (left (f64- (integrand-logb g) lhi))
+           (start (if (f64> u 0.0) (f64- (m/log u) (integrand-loga g)) left))
+           (scaled (panels g (if (f64> start left) start left) right 0.0 0.0)))
+      (if (f64> p 700.0) (f64+ 0.0 (m/exp (f64- (m/log scaled) p)))
+        (f64* (m/exp (f64- 0.0 p)) scaled))))
+
+  ;; Center at x=max(u,rho/2); calculate the second peak term without squaring an extreme rho.
+  (def- leaky ((u f64) (rho f64)) -> f64
+    (if (f64= rho 0.0) (if (f64> u 0.0) (f64+ 0.0 (e1 u)) (f64/ 1.0 0.0))
+      (let* ((half (f64* rho 0.5)) (floor (f64> u half)) (a (if floor u half))
+             (b (if floor (f64* half (f64/ half a)) half)) (p (f64+ a b)))
+        (if (f64> p 745.1332191019412) 0.0
+          (let* ((lh (f64- (m/log rho) 0.6931471805599453)) (la (if floor (m/log u) lh))
+                 (lb (if floor (f64- (f64* 2.0 lh) la) lh)))
+            (f64+ 0.0 (leaky-window (make-integrand a b la lb p) u rho)))))))
+
+  ;; rho=0 is confined; u=0 is allowed only for nonzero leakage (the finite 2*K0 limit).
+  (def hydro-hantush-w ((u f64) (rho f64)) -> (r/Result f64 str)
+    (if (and (fin u) (fin rho) (not (f64< u 0.0)) (not (f64< rho 0.0)) (or (f64> u 0.0) (f64> rho 0.0)))
+      (let ((v (leaky u rho))) (if (and (fin v) (not (f64< v 0.0))) (r/Ok v) (r/Err "hydro: leaky quadrature failed")))
+      (r/Err "hydro: invalid Hantush argument")))
+
+  ;; Require a finite boundary point and an already normalized plane normal.
+  (def- boundary-fields? ((k sym) (x f64) (y f64) (nx f64) (ny f64)) -> bool
+    (and (fin x) (fin y) (fin nx) (fin ny)
+      (or (eq k 'none) (and (or (eq k 'stream) (eq k 'barrier))
+                           (f64< (abs (f64- (f64+ (sq nx) (sq ny)) 1.0)) 4e-15)))))
+
+  ;; Define an infinite line through (x,y); the normal sets the signed side for image reflection.
+  (def hydro-boundary ((k sym) (x f64) (y f64) (nx f64) (ny f64)) -> (r/Result HydroBoundary str)
+    (if (boundary-fields? k x y nx ny) (r/Ok (make-hydroboundary k x y nx ny)) (r/Err "hydro: invalid boundary")))
+
+  ;; Free space has neither reflected wells nor side restrictions.
+  (def hydro-unbounded () -> HydroBoundary (make-hydroboundary 'none 0.0 0.0 1.0 0.0))
+
+  ;; Check all physical types before generated accessors see a reader-forged record.
+  (def- (boundary? a) ((x a)) -> bool
+    (if (and (vecp x) (hydroboundary-p x))
+      (let* (((v (vec a)) (narrow x)) (k (at v 1)) (a0 (at v 2)) (b (at v 3)) (c (at v 4)) (d (at v 5)))
+        (and (symbolp k) (f64p a0) (f64p b) (f64p c) (f64p d)
+          (boundary-fields? (narrow k) (narrow a0) (narrow b) (narrow c) (narrow d)))) nil))
+
+  ;; Compute the dimensionless time; extreme products that round out of range are rejected by callers.
+  (def- time-arg ((d2 f64) (time f64) (tr f64) (s f64)) -> f64
+    (f64* (f64/ d2 time) (f64/ (f64* 0.25 s) tr)))
+
+  ;; Confined/leaky contribution from one distance, with a source-point singularity.
+  (def- point-w ((d2 f64) (dt f64) (tr f64) (s f64) (invb f64)) -> f64
+    (let ((u (time-arg d2 dt tr s)) (rho (f64* invb (f64sqrt d2))))
+      (if (and (fin u) (f64> u 0.0) (fin rho)) (f64+ 0.0 (leaky u rho)) (f64/ 0.0 0.0))))
+
+  ;; Rotated coordinates keep image and original distances identical exactly on an axis-aligned boundary.
+  (def- distances ((b HydroBoundary) (x f64) (y f64) (wx f64) (wy f64)) -> (values f64 f64)
+    (let* ((dx (f64- x wx)) (dy (f64- y wy)) (nx (hydroboundary-nx b)) (ny (hydroboundary-ny b))
+           (rx (f64- x (hydroboundary-x b))) (ry (f64- y (hydroboundary-y b)))
+           (px (f64- wx (hydroboundary-x b))) (py (f64- wy (hydroboundary-y b)))
+           (a (f64+ (f64* rx nx) (f64* ry ny))) (v (f64+ (f64* px nx) (f64* py ny)))
+           (t2 (sq (f64- (f64* dy nx) (f64* dx ny)))))
+      (if (eq (hydroboundary-kind b) 'none) (values (f64+ (sq dx) (sq dy)) 0.0)
+        (values (f64+ t2 (sq (f64- a v))) (f64+ t2 (sq (f64+ a v)))))))
+
+  ;; Wells are packed (x,y,rate,start time); negative rates represent injection or rate changes.
+  (def- draw-loop ((w f64-vec) (k i64) (x f64) (y f64) (t0 f64) (tr f64) (s f64) (invb f64)
+                   (b HydroBoundary) (sum f64) (carry f64)) -> f64
+    (if (fx= k (len w)) sum
+      (let* ((a (f64-vec-ref w k)) (v (f64-vec-ref w (fx+ k 1))) (q (f64-vec-ref w (fx+ k 2)))
+             (start (f64-vec-ref w (fx+ k 3))) (dt (f64- t0 start)))
+        (cond
+          ((not (and (fin a) (fin v) (fin q) (fin start) (fin dt))) (f64/ 0.0 0.0))
+          ((or (not (f64> dt 0.0)) (f64= q 0.0)) (draw-loop w (fx+ k 4) x y t0 tr s invb b sum carry))
+          (else
+            (bind (d2 img2) (distances b x y a v)
+              (let* ((z (point-w d2 dt tr s invb)) (image (if (eq (hydroboundary-kind b) 'none) 0.0 (point-w img2 dt tr s invb)))
+                     (response (if (eq (hydroboundary-kind b) 'stream) (f64- z image) (f64+ z image)))
+                     (u (f64- (f64* (f64* (f64/ q tr) 0.07957747154594767) response) carry)) (next (f64+ sum u)))
+                (draw-loop w (fx+ k 4) x y t0 tr s invb b next (f64- (f64- next sum) u)))))))))
+
+  ;; Superpose pumping histories. invb is inverse leakage length, with zero for confined aquifers.
+  (def (hydro-well-drawdown a b) ((w f64-vec) (x f64) (y f64) (t0 f64) (tr f64) (s f64) (invb f64) (boundary a) (lim b))
+    -> (r/Result f64 str)
+    (bind (cap items _) (h/hydro-budget lim)
+      (if (and (fx> cap 0) (fx<= (len w) cap) (fx= (fxmod (len w) 4) 0) (fx<= (fx/ (len w) 4) items)
+            (fin x) (fin y) (fin t0) (fin tr) (f64> tr 0.0) (fin s) (f64> s 0.0)
+            (fin invb) (not (f64< invb 0.0)) (boundary? boundary))
+        (let ((v (draw-loop w 0 x y t0 tr s invb (narrow boundary) 0.0 0.0)))
+          (if (fin v) (r/Ok v) (r/Err "hydro: singular or nonfinite drawdown")))
+        (r/Err "hydro: invalid drawdown input or limits"))))
+
+  ;; Certify every observation before the optimizer uses it.
+  (def- observations? ((w f64-vec) (i i64)) -> bool
+    (or (fx= i (len w))
+      (let ((x (f64-vec-ref w i)) (t0 (f64-vec-ref w (fx+ i 1))) (q (f64-vec-ref w (fx+ i 2)))
+            (v (f64-vec-ref w (fx+ i 3))))
+        (and (fin x) (f64> x 0.0) (fin t0) (f64> t0 0.0) (fin q) (fin v) (observations? w (fx+ i 4))))))
+
+  ;; Accumulate analytic derivatives of Theis drawdown with respect to log T and log S.
+  (def- normal ((w f64-vec) (i i64) (tr f64) (s f64) (n Normal)) -> Normal
+    (if (fx= i (len w)) n
+      (let* ((u (time-arg (sq (f64-vec-ref w i)) (f64-vec-ref w (fx+ i 1)) tr s))
+             (c (f64* (f64/ (f64-vec-ref w (fx+ i 2)) tr) 0.07957747154594767)))
+        (if (not (and (fin u) (f64> u 0.0))) (make-normal 0.0 0.0 0.0 0.0 0.0 (f64/ 1.0 0.0))
+          (let* ((e (m/exp (f64- 0.0 u))) (v (e1 u)) (z (f64- (f64* c v) (f64-vec-ref w (fx+ i 3))))
+                 (a (f64* c (f64- e v))) (b (f64* (f64* -1.0 c) e)))
+            (normal w (fx+ i 4) tr s
+              (make-normal (f64+ (normal-aa n) (sq a)) (f64+ (normal-ab n) (f64* a b))
+                (f64+ (normal-bb n) (sq b)) (f64+ (normal-ar n) (f64* a z)) (f64+ (normal-br n) (f64* b z))
+                (f64+ (normal-rss n) (sq z)))))))))
+
+  ;; Levenberg-Marquardt uses scaled stationarity near the RSS roundoff floor, not a damped step test.
+  (def- fit ((w f64-vec) (lt f64) (ls f64) (n Normal) (mu f64) (left i64)) -> (r/Result HydroAquifer str)
+    (let* ((a (normal-aa n)) (b (normal-ab n)) (c (normal-bb n)) (r0 (normal-ar n)) (r1 (normal-br n))
+           (rss (normal-rss n)) (sa (f64sqrt a)) (sc (f64sqrt c)) (co (f64/ (f64/ b sa) sc))
+           (one (f64+ 1.0 mu)) (det (f64- (sq one) (sq co)))
+           (x (f64/ r0 sa)) (y (f64/ r1 sc))
+           (dt (f64/ (f64/ (f64- (f64* co y) (f64* one x)) det) sa))
+           (ds (f64/ (f64/ (f64- (f64* co x) (f64* one y)) det) sc))
+           (gn (f64- 1.0 (sq co))) (gt (f64/ (f64/ (f64- (f64* co y) x) gn) sa))
+           (gs (f64/ (f64/ (f64- (f64* co x) y) gn) sc)) (tol (f64* 5e-8 (f64sqrt rss))))
+      (cond
+        ((not (and (fin rss) (fin co) (f64< (abs co) 0.99999999999999) (fin dt) (fin ds)))
+         (r/Err "hydro: singular or nonfinite fit"))
+        ((or (and (not (f64> (abs x) tol)) (not (f64> (abs y) tol)))
+             (and (f64< (abs gt) 5e-14) (f64< (abs gs) 5e-14)))
+         (r/Ok (make-hydroaquifer (m/exp lt) (m/exp ls) (f64sqrt (f64/ rss (f64 (fx/ (len w) 4)))))))
+        ((or (fx= left 0) (f64= mu 1e16)) (r/Err "hydro: aquifer fit did not converge"))
+        (else
+          (let* ((tr (f64+ lt dt)) (s (f64+ ls ds)) (nv (normal w 0 (m/exp tr) (m/exp s) (make-normal 0.0 0.0 0.0 0.0 0.0 0.0))))
+            (if (f64< (normal-rss nv) rss) (fit w tr s nv (f64* 0.2 mu) (fx- left 1))
+              (let ((next (f64* 8.0 mu)))
+                (fit w lt ls n (if (f64< next 1e16) next 1e16) (fx- left 1)))))))))
+
+  ;; Fit the confined Theis model from packed (radius, elapsed time, pumping rate, drawdown) rows.
+  (def (hydro-aquifer-fit a) ((w f64-vec) (tr f64) (s f64) (lim a)) -> (r/Result HydroAquifer str)
+    (bind (cap items iters) (h/hydro-budget lim)
+      (if (and (fx>= (len w) 8) (fx<= (len w) cap) (fx= (fxmod (len w) 4) 0) (fx<= (fx/ (len w) 4) items)
+            (fin tr) (f64> tr 0.0) (fin s) (f64> s 0.0) (observations? w 0))
+        (let* ((a0 (m/log tr)) (b (m/log s)))
+          (fit w a0 b (normal w 0 (m/exp a0) (m/exp b) (make-normal 0.0 0.0 0.0 0.0 0.0 0.0)) 0.001 iters))
+        (r/Err "hydro: invalid observations, initial parameters, or limits")))))
