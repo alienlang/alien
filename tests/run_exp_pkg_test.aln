@@ -2891,6 +2891,9 @@
     (run-pdf-compiles repo-dir alien tmp-dir (list "delaunay_pred" "delaunay_tri" "delaunay_voronoi"))
     (transcript-parity repo-dir alien tmp-dir "exp_delaunay" "tests/exp_delaunay_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_delaunay_review" "tests/exp_delaunay_review_test.aln")
+    (run-modes repo-dir alien "exp_delaunay Ruppert concentric shells at acute input corners" "tests/exp_delaunay_r121_test.aln"
+      (list "--strict-types" "--caps" "none") "DELAUNAY_R121_OK" (all-modes))
+    (transcript-parity repo-dir alien tmp-dir "exp_delaunay_r121" "tests/exp_delaunay_r121_test.aln")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_delaunay 50,000 malformed inputs"
       "tests/exp_delaunay_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
       "DELAUNAY_EDGE_OK TRIALS=50000" (mem-limits 16777216 134217728 0) (list 'o2 'o2gc))))
@@ -4343,6 +4346,9 @@
         "(import exp.fvm_riemann :as f)\n(def main () (f/make-fvmlimits 32 8))\n" "not exported")
       (run-modes repo-dir alien "exp.fvm exact gas, positivity, wet balance and strip oracles" suite args "ALL_TESTS_PASSED" (all-modes))
       (transcript-parity repo-dir alien tmp-dir "exp_fvm_euler" suite)
+      (run-modes repo-dir alien "exp.fvm WENO5 positivity fallback (near vacuum, vacuum, Mach 1000, gamma 100, 1e-100 scale)"
+        "tests/exp_fvm_euler_r121_test.aln" args "FVM_R121_OK" (all-modes))
+      (transcript-parity repo-dir alien tmp-dir "exp_fvm_euler_r121" "tests/exp_fvm_euler_r121_test.aln")
       (run-modes-call repo-dir alien "exp.fvm full-period WENO and vortex convergence" suite args "accuracy" nil "FVM_ACCURACY_OK" (list 'o2))
       (run-fvm-cores repo-dir alien tmp-dir)
       (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.fvm 56,000 edge and wide-int trials" "tests/exp_fvm_euler_edge_test.aln" args

@@ -333,7 +333,8 @@
   ;; Constraints are normalized to pairs of distinct ids in the compacted coordinate buffer.
   (type Edge (pair i64 i64))
   ;; All regions are defined by barriers and exclusion seeds; sparse depths bound split cascades.
-  (struct Domain (edges (list Edge)) (holes f64-vec) (bounded bool) (depths (map i64 i64)))
+  ;; Vertex ids below sites are input vertices, the centers of the concentric splitting shells.
+  (struct Domain (edges (list Edge)) (holes f64-vec) (bounded bool) (depths (map i64 i64)) (sites i64))
 
   ;; Check a public segment endpoint before any fixnum arithmetic or read.
   (def- endpoint? ((i int) (n i64)) -> bool (and (fixnump i) (fx>= i 0) (fx< i n)))
@@ -593,7 +594,7 @@
       ((r/Ok s)
        (match (normalize (prepared-points p0) (prepared-order p0) s nil (narrow (delaunaylimits-max-segments l)) (map))
          ((r/Err e) (r/Err e))
-         ((r/Ok es) (r/Ok (make-domain es holes bounded (map))))))))
+         ((r/Ok es) (r/Ok (make-domain es holes bounded (map) (np (prepared-points p0)))))))))
   ;; The PSLG is specified by original input ids. Hole points are packed x/y pairs.
   ;; With bounded=true, exterior faces are also removed along unlocked hull edges.
   (def delaunay-cdt ((c f64-vec) (v (vec Segment)) (holes f64-vec) (bounded bool) (l DelaunayLimits)) -> (r/Result Delaunay str)
@@ -721,6 +722,24 @@
   (def- midpoint ((a f64) (b f64)) -> f64
     (let ((s (f64+ a b)))
       (if (p/finite? s) (f64* 0.5 s) (f64+ (f64* 0.5 a) (f64* 0.5 b)))))
+  ;; Absolute power of two p with 1.5p <= len <= 3p. Shells in absolute units coincide on all segments at one apex.
+  (def- shell ((len f64) (p f64)) -> f64
+    (cond ((f64> len (f64* 3.0 p)) (shell len (f64* 2.0 p)))
+          ((f64< len (f64* 1.5 p)) (shell len (f64* 0.5 p)))
+          (t p)))
+  ;; Ruppert's concentric-shell split from input vertex a toward b; nil if the offset or ratio is unrepresentable.
+  ;; Equal shell radii on two segments at an acute apex stop their mutual encroachment (midpoints ping-pong).
+  (def- shell-point ((c f64-vec) (a i64) (b i64)) -> (? Center)
+    (let* ((dx (f64- (px c b) (px c a))) (dy (f64- (py c b) (py c a))) (s (maxf (absf dx) (absf dy))))
+      (if (not (and (p/finite? s) (f64> s 0.0))) nil
+        (let* ((x (f64/ dx s)) (y (f64/ dy s)) (len (f64* s (f64sqrt (sq x y)))) (k (f64/ (shell len 1.0) len)))
+          (if (and (p/finite? len) (f64> k 0.3) (f64< k 0.7))
+            (make-center (f64+ (px c a) (f64* k dx)) (f64+ (py c a) (f64* k dy)) 0.0) nil)))))
+  ;; Use a shell when exactly one end is an input vertex, otherwise (or if no shell fits) the midpoint.
+  (def- split-point ((c f64-vec) (u i64) (v i64) (sites i64)) -> Center
+    (let* ((a (fx< u sites)) (b (fx< v sites))
+           (z (cond ((and a (not b)) (shell-point c u v)) ((and b (not a)) (shell-point c v u)) (t nil))))
+      (if (null z) (make-center (midpoint (px c u) (px c v)) (midpoint (py c u) (py c v)) 0.0) z)))
   ;; Copy old coordinates, appending unique new centers in deterministic order.
   (def- new-coords ((out !f64-vec) (c f64-vec) (i i64) (xs (list Center))) -> !f64-vec
     (cond ((fx< i (len c)) (new-coords (f64-vec-set out i (f64-vec-ref c i)) c (fx+ i 1) xs))
@@ -754,7 +773,7 @@
   ;; Carry the split depth to both children. A depth cap is independent of the input's units.
   (def- split-domain ((ps Domain) (u i64) (v i64) (k i64) (key i64) (depth i64)) -> Domain
     (let* ((m (del (domain-depths ps) key)) (a (put m (edge-key u k) depth)) (b (put a (edge-key k v) depth)))
-      (make-domain (split-edges (domain-edges ps) key k nil) (domain-holes ps) (domain-bounded ps) b)))
+      (make-domain (split-edges (domain-edges ps) key k nil) (domain-holes ps) (domain-bounded ps) b (domain-sites ps))))
   ;; Rebuild after checking rounded geometry. An exactly collinear subdivision preserves planarity by construction.
   (def- install-split ((c f64-vec) (ps Domain) (l DelaunayLimits) (sine f64) (area f64) (fuel i64)
                        (ea Edge) (mid Center) (depth i64)) -> (r/Result Delaunay str)
@@ -772,7 +791,7 @@
     -> (r/Result Delaunay str)
     (let* ((c (delaunay-points d)) (u (car ea)) (v (cdr ea)) (k (np c))
            (depth (map-get-or (domain-depths ps) (edge-key u v) 0))
-           (x (midpoint (px c u) (px c v))) (y (midpoint (py c u) (py c v))))
+           (z (split-point c u v (domain-sites ps))) (x (center-x z)) (y (center-y z)))
       (cond ((or (fx>= k (narrow (delaunaylimits-max-vertices l)))
                  (fx>= (len (domain-edges ps)) (narrow (delaunaylimits-max-segments l))))
              (r/Err "delaunay: refinement vertex or segment limit"))
@@ -782,7 +801,7 @@
             (t (let ((hit (find-point c x y 0 fuel)))
                  (cond ((fx< (cdr hit) 0) (r/Err "delaunay: midpoint search work limit"))
                        ((car hit) (r/Err "delaunay: segment has no usable binary64 midpoint"))
-                       (t (install-split c ps l sine area (cdr hit) ea (make-center x y 0.0) (fx+ depth 1)))))))))
+                       (t (install-split c ps l sine area (cdr hit) ea z (fx+ depth 1)))))))))
   ;; A protected sector below the minimum angle cannot be partitioned into acceptable triangles.
   (def- too-acute? ((h Shape) (sine f64)) -> bool
     (let* ((x (shape-ux h)) (y (shape-uy h)) (u (shape-vx h)) (v (shape-vy h))
@@ -856,7 +875,8 @@
               (t (let ((room (fx- (narrow (delaunaylimits-max-segments l)) (len s))))
                    (match (add-outline (hull c ids) 0 (lock-map s (map)) (reverse s) room)
                      ((r/Err e) (r/Err e))
-                     ((r/Ok edges) (refine p0 (make-domain edges (domain-holes ps) t (domain-depths ps)) l sine area (fx- fuel cost) t)))))))))
+                     ((r/Ok edges) (refine p0 (make-domain edges (domain-holes ps) t (domain-depths ps) (domain-sites ps))
+                                     l sine area (fx- fuel cost) t)))))))))
   ;; Prioritize encroached barriers, otherwise insert circumcenters. Seal the convex hull if bounded is false.
   ;; Unachievable angles, unrepresentable insertions, and budget exhaustion return Err, never a partial mesh.
   (def delaunay-ruppert ((c f64-vec) (v (vec Segment)) (holes f64-vec) (bounded bool) (deg f64) (area f64) (l DelaunayLimits))
