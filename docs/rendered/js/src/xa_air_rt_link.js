@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 135 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -352,9 +352,8 @@ function xaAirRtBcloAddSpecs(specs, m) {
   }
 }
 
-/** First half of the builtin-closure descriptor map (core, collections, strings, packed vectors, concurrency). */
-// local
-function xaAirRtBcloTableA() {
+/** Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand. */
+function xaAirRtBcloTable() {
   const m0 = xaAirRtBcloAddSpecs([
     ["cons", 2n],
     ["car", 1n],
@@ -504,7 +503,7 @@ function xaAirRtBcloTableA() {
     ["shm_ring_call", 3n],
     ["shm_ring_close", 1n]
   ], new Map());
-  return xaAirRtBcloAddSpecs([
+  const m1 = xaAirRtBcloAddSpecs([
     ["bytes_skip_ws", 2n],
     ["bytes_scan_atom", 2n],
     ["bytes_find_byte", 3n],
@@ -607,13 +606,7 @@ function xaAirRtBcloTableA() {
     ["hmac_sha256", 2n],
     ["xa_jit_sandbox_isolated", -1n]
   ], m0);
-}
-
-/** Second half of the builtin-closure descriptor map (FFI, fd/uring, SIMD kernels, crypto, word and vecx builtins). */
-// local
-function xaAirRtBcloTableB(m1) {
-  const __th_1 = m1;
-  const __th_2 = xaAirRtBcloAddSpecs([
+  const m2 = xaAirRtBcloAddSpecs([
     ["ffi_ptr_add", 2n, "rt_ffi_ptr_add"],
     ["ffi_read_bytes", 2n, "rt_ffi_read_bytes"],
     ["ffi_write_bytes", 3n, "rt_ffi_write_bytes"],
@@ -626,7 +619,13 @@ function xaAirRtBcloTableB(m1) {
     ["ffi_read_u32", 2n, "rt_ffi_read_u32"],
     ["ffi_write_i32", 3n, "rt_ffi_write_i32"],
     ["ffi_read_f64", 2n, "rt_ffi_read_f64"],
+    ["ffi_read_f32", 2n, "rt_ffi_read_f32"],
     ["ffi_write_f64", 3n, "rt_ffi_write_f64"],
+    ["ffi_write_f32", 3n, "rt_ffi_write_f32"],
+    ["ffi_read_u32_be", 2n, "rt_ffi_read_u32_be"],
+    ["ffi_write_u32_be", 3n, "rt_ffi_write_u32_be"],
+    ["ffi_read_u64_be", 2n, "rt_ffi_read_u64_be"],
+    ["ffi_write_u64_be", 3n, "rt_ffi_write_u64_be"],
     ["ffi_read_u8", 2n, "rt_ffi_read_u8"],
     ["ffi_write_u8", 3n, "rt_ffi_write_u8"],
     ["ffi_memcpy", 3n, "rt_ffi_memcpy"],
@@ -665,8 +664,8 @@ function xaAirRtBcloTableB(m1) {
     ["sys_fd_write_ptr", 3n],
     ["sys_fd_read_bytes", 2n],
     ["sys_fd_write_bytes", 4n]
-  ], __th_1);
-  const __th_3 = xaAirRtBcloAddSpecs([
+  ], m1);
+  const m3 = xaAirRtBcloAddSpecs([
     ["fd_open", 3n],
     ["fd_close", 1n],
     ["fd_size", 1n],
@@ -733,8 +732,8 @@ function xaAirRtBcloTableB(m1) {
     ["uring_close", 1n],
     ["uring_ring_pwrite_sync", 5n],
     ["uring_ring_pread_u8", 4n]
-  ], __th_2);
-  return xaAirRtBcloAddSpecs([
+  ], m2);
+  const m4 = xaAirRtBcloAddSpecs([
     ["bytes_u16_at", 2n],
     ["bytes_u56_at", 2n],
     ["bytes_u16be_at", 2n],
@@ -774,18 +773,11 @@ function xaAirRtBcloTableB(m1) {
     ["strbuf_push_f32", 2n],
     ["f64_to_bits", 1n],
     ["bits_to_f64", 1n],
-    ["vecx_append", 2n],
-    ["vecx_push", 2n],
-    ["vecx_sub", 3n],
-    ["vecx_take", 2n],
-    ["vecx_drop", 2n],
-    ["vecx_tail", 1n]
-  ], __th_3);
-}
-
-/** Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand. */
-function xaAirRtBcloTable() {
-  return xaAirRtBcloTableB(xaAirRtBcloTableA());
+    ["i64_popcnt", 1n],
+    ["i64_ctz", 1n],
+    ["i64_clz", 1n]
+  ], m3);
+  return m4;
 }
 
 /**
@@ -1578,6 +1570,38 @@ function xaAirRtShakeCoreRoots() {
 }
 
 /**
+ * Compact core roots for non-JIT `--lib` objects: retains GC, allocation, symbol interning and core trap
+ * targets while letting `rt_b_error` (formatter/Ryu) and `rt_arena_*` (arena evacuation) be shaken out unless used.
+ */
+function xaAirRtCompactLibCoreRoots() {
+  return [
+    "rt_alloc",
+    "rt_alloc_slow",
+    "rt_rem_slot",
+    "rt_gc_run",
+    "rt_gc_copy",
+    "rt_gc_scan_obj",
+    "rt_gc_scan_range",
+    "rt_gc_sweep_syms",
+    "rt_gc_grow_for",
+    "rt_intern_buf",
+    "rt_str_alloc",
+    "rt_sb_stack_err",
+    "rt_div_zero",
+    "rt_prim_oob",
+    "rt_fatal_str",
+    "rt_restore_heap_regs",
+    "rt_err_notfn",
+    "rt_err_arity",
+    "rt_err_type",
+    "rt_err_i64_val",
+    "rt_err_catch_depth",
+    "rt_arena_unwind_to",
+    "rt_alloc_clo"
+  ];
+}
+
+/**
  * A stock static ELF without a JIT host cannot populate the JIT chain. Bind the same ABI names
  * to the small diagnostic and no-op alternatives without retaining their unreachable JIT bodies.
  */
@@ -1587,6 +1611,131 @@ function xaAirRtStandaloneJitAlts() {
     cons("rt_w2s_jit_cli_exec", "rt_aot_jit_cli_exec"),
     cons("rt_w2s_unwind_try_jit", "rt_aot_jit_unwind")
   ];
+}
+
+/** Compact no-par alternatives for `--lib` objects that never spawn actors, nodes, futures or work-steal pool jobs. */
+function xaAirRtCompactNoparAlts() {
+  return [
+    cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+    cons("rt_lib_stop_threads", "rt_lib_stop_threads_nopar")
+  ];
+}
+
+/** Combined compact alternative list (JIT + no-par + no-closure-call arity stub) for stub emission in object backends. */
+function xaAirRtCompactAllAlts() {
+  return cons(
+    cons("rt_err_arity_clo", "rt_err_arity"),
+    xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtCompactNoparAlts())
+  );
+}
+
+/** True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`. */
+// local
+function xaAirRtRefUsesCloP(nm) {
+  return (
+    stringp(nm)
+      ? (
+        al_equal(nm, "rt_call_clo")
+          ? true
+          : (
+            al_equal(nm, "rt_call_clo_vec")
+              ? true
+              : (
+                al_equal(nm, "rt_b_apply")
+                  ? true
+                  : (
+                    al_equal(nm, "rt_b_funcall")
+                      ? true
+                      : (
+                        al_equal(nm, "rt_b_xa_try")
+                          ? true
+                          : (
+                            al_equal(nm, "rt_b_map_fold")
+                              ? true
+                              : (al_equal(nm, "rt_b_pvec_fold") ? true : xaAirRtRefUsesParP(nm))
+                          )
+                      )
+                  )
+              )
+          )
+      )
+      : null
+  );
+}
+
+/** True when any symbol in `refs` can invoke a closure indirectly. */
+// local
+function xaAirRtRefsUseCloP(refs) {
+  if ((refs === null)) {
+    return null;
+  } else if (al_truthy(xaAirRtRefUsesCloP(head(refs)))) {
+    return true;
+  } else {
+    return xaAirRtRefsUseCloP(tail(refs));
+  }
+}
+
+/** True when a runtime symbol name can initialize or spawn actors, nodes, futures, work-steal pool workers, or ACR threads. */
+// local
+function xaAirRtRefUsesParP(nm) {
+  return (
+    stringp(nm)
+      ? al_or(
+        stringEqAt(nm, 0n, "rt_b_spawn"),
+        () => al_or(
+          stringEqAt(nm, 0n, "rt_b_send"),
+          () => al_or(
+            stringEqAt(nm, 0n, "rt_b_recv"),
+            () => al_or(
+              stringEqAt(nm, 0n, "rt_b_self"),
+              () => al_or(
+                stringEqAt(nm, 0n, "rt_b_monitor"),
+                () => al_or(
+                  stringEqAt(nm, 0n, "rt_b_node_"),
+                  () => al_or(
+                    stringEqAt(nm, 0n, "rt_b_par_"),
+                    () => al_or(
+                      stringEqAt(nm, 0n, "rt_b_pmap"),
+                      () => al_or(
+                        stringEqAt(nm, 0n, "rt_b_pfold"),
+                        () => al_or(
+                          stringEqAt(nm, 0n, "rt_b_future"),
+                          () => al_or(
+                            stringEqAt(nm, 0n, "rt_b_force"),
+                            () => al_or(
+                              stringEqAt(nm, 0n, "rt_b_make_pid"),
+                              () => al_or(
+                                stringEqAt(nm, 0n, "rt_acr_"),
+                                () => al_or(
+                                  stringEqAt(nm, 0n, "rt_pal_thread_"),
+                                  () => (al_equal(nm, "rt_w2p_enter_multicore") || al_equal(nm, "rt_w2p_pool_init"))
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/** True when any symbol in `refs` can spawn runtime concurrency threads (actors, nodes, futures, or pool). */
+function xaAirRtRefsUseParP(refs) {
+  if ((refs === null)) {
+    return null;
+  } else if (al_truthy(xaAirRtRefUsesParP(head(refs)))) {
+    return true;
+  } else {
+    return xaAirRtRefsUseParP(tail(refs));
+  }
 }
 
 /**
@@ -1603,26 +1752,51 @@ function xaAirRtStandaloneJitAliases(alts, recs, aliases) {
 }
 
 /**
- * Select reachable raw routines. A non-nil link mode also trims portable data; `compact` additionally
- * selects the no-JIT alternatives. Always preserve complete signatures and the original ABI labels.
+ * Select reachable raw routines. A non-nil link mode also trims portable data; `compact` selects no-JIT
+ * alternatives, and `compact-lib` additionally drops unused error/arena/concurrency roots for `--lib` objects.
+ * Always preserve complete signatures and the original ABI labels.
  */
 function xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, linkMode, index) {
   const forms = xaAirRtFullMergedFormsFor(target);
   const maps = xaAirRtRawBuildMapsAndLbls(forms, new Map(), new Map(), xaAirRtDefaultSigs(), null, new Map());
   const bodyM = nth(0n, maps);
-  const aliasM = nth(1n, maps);
+  const aliasM0 = nth(1n, maps);
   const sigs = nth(2n, maps);
   const errRoots = nth(3n, maps);
   const lblMap = xaAirRtAddTrampLbls(nth(4n, maps));
-  const wl0 = xaRevPrepend(errRoots, xaRevPrepend(xaAirRtShakeCoreRoots(), xaRevPrepend(extraRoots, uRefs)));
+  const clP = al_eq(linkMode, sym("compact-lib"));
+  const clCloP = (al_truthy(clP) ? al_or(xaAirRtRefsUseCloP(uRefs), () => xaAirRtRefsUseCloP(extraRoots)) : null);
+  const coreRoots = (
+    al_truthy(clP)
+      ? (
+        al_truthy(clCloP)
+          ? cons("rt_err_arity_clo", xaAirRtCompactLibCoreRoots())
+          : xaAirRtCompactLibCoreRoots()
+      )
+      : xaAirRtShakeCoreRoots()
+  );
+  const wl0 = (
+    al_truthy(clP)
+      ? xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs))
+      : xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)))
+  );
+  const alts = (al_truthy(clP) ? (() => {
+    const a0 = (
+      (al_truthy(xaAirRtRefsUseParP(uRefs)) || al_truthy(xaAirRtRefsUseParP(extraRoots)))
+        ? xaAirRtStandaloneJitAlts()
+        : xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtCompactNoparAlts())
+    );
+    if (al_truthy(clCloP)) {
+      return a0;
+    } else {
+      return cons(cons("rt_err_arity_clo", "rt_err_arity"), a0);
+    }
+  })() : (al_eq(linkMode, sym("compact")) ? xaAirRtStandaloneJitAlts() : null));
+  const aliasM = ((alts === null) ? aliasM0 : tail(xaAirRtStandaloneJitAliases(alts, null, aliasM0)));
   const bcloTbl = xaAirRtBcloTable();
   const visited = (
     al_truthy(linkMode)
-      ? xaAirRtRawWorklistIndexed(wl0, new Map(), (
-        al_eq(linkMode, sym("compact"))
-          ? tail(xaAirRtStandaloneJitAliases(xaAirRtStandaloneJitAlts(), null, aliasM))
-          : aliasM
-      ), bodyM, target, bcloTbl, index)
+      ? xaAirRtRawWorklistIndexed(wl0, new Map(), aliasM, bodyM, target, bcloTbl, index)
       : xaAirRtRawWorklist(wl0, new Map(), aliasM, bodyM, target, bcloTbl)
   );
   const keptForms0 = xaAirRtRawFilterForms(forms, visited, null);
@@ -1640,12 +1814,17 @@ function xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, linkMode, index
   ];
 }
 
-/** Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map). */
-function xaAirRtShakenModFromRefsOpts(target, uRefs, extraRoots, fixEffP) {
-  const raw = xaAirRtShakenRawFromRefs(target, uRefs, extraRoots);
+/** Pre-shakes raw merged runtime routines before lowering with an explicit `link-mode`, returning (rt-mod . full-lbl-map). */
+function xaAirRtShakenModFromRefsMode(target, uRefs, extraRoots, fixEffP, linkMode) {
+  const raw = xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, linkMode, null);
   const fns0 = xaAirRtLowerRoutines(nth(1n, raw), target, nth(2n, raw));
   const fns = (al_truthy(fixEffP) ? xaAirLFixEffectsOpts(fns0, true) : fns0);
   return cons(xaAirMkMod("xa_rt_full", nth(0n, raw), fns, ["privileged"]), nth(3n, raw));
+}
+
+/** Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map). */
+function xaAirRtShakenModFromRefsOpts(target, uRefs, extraRoots, fixEffP) {
+  return xaAirRtShakenModFromRefsMode(target, uRefs, extraRoots, fixEffP, null);
 }
 
 /** Split the target's complete runtime without lowering it, including its platform-specific stubs. */
@@ -1725,10 +1904,15 @@ function xaAirRtBcloRefsFromFnLists(fnLists, data, cmod, tbl) {
   return reverse(tail(r3));
 }
 
+/** Pre-shakes and lowers the portable runtime from a user AIR module's references with explicit link mode. */
+function xaAirRtShakenModAndLblMapMode(target, userLmod, extraRoots, fixEffP, linkMode) {
+  const uRefs = ((userLmod === null) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(userLmod), null));
+  return xaAirRtShakenModFromRefsMode(target, uRefs, extraRoots, fixEffP, linkMode);
+}
+
 /** Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup. */
 function xaAirRtShakenModAndLblMapOpts(target, userLmod, extraRoots, fixEffP) {
-  const uRefs = ((userLmod === null) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(userLmod), null));
-  return xaAirRtShakenModFromRefsOpts(target, uRefs, extraRoots, fixEffP);
+  return xaAirRtShakenModAndLblMapMode(target, userLmod, extraRoots, fixEffP, null);
 }
 
 /** Pre-shakes and lowers the portable runtime (without effect fixup) together with its full label map. */

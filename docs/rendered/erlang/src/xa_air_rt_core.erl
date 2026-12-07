@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 25 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_routines/0, xa_air_rt_core_mod/1]).
 
@@ -2258,11 +2258,105 @@ xa_air_rt_core_num_part_3() ->
         ]
     ].
 
-%% Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, comparisons, eq, and type predicate routines.
+%% Core 64-bit bit-manipulation routines (`i64-popcnt`, `i64-ctz`, `i64-clz`, plus `rt_b_i64_bit_raw`).
+% local
+xa_air_rt_core_bitop_routines() ->
+    [
+        [
+            routine,
+            "rt_b_i64_bit_raw",
+            [[x, val]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
+                ['if', ['==', tg, 0], [ret, [sar, w, 3]]],
+                ['if', ['!=', tg, 6], [progn, ['call-void', "rt_err_not_num"], [ret, 0]]],
+                [
+                    'let*',
+                    [
+                        [obj, i64, ['-', w, 6]],
+                        [sign, i64, [load, i64, ['i64->ptr', obj], 8]],
+                        [nl, i64, [load, i64, ['i64->ptr', obj], 16]],
+                        [lp, ptr, ['i64->ptr', ['+', obj, 24]]]
+                    ],
+                    [
+                        while,
+                        ['>', nl, 0],
+                        [
+                            'if',
+                            ['!=', [zext, i64, [load, i32, lp, ['*', ['-', nl, 1], 4]]], 0],
+                            [break],
+                            ['set!', nl, ['-', nl, 1]]
+                        ]
+                    ],
+                    ['if', ['>', nl, 2], [progn, ['call-void', "rt_err_i64raw_ovf"], [ret, 0]]],
+                    [
+                        'let*',
+                        [
+                            [lo, i64, ['if', ['>=', nl, 1], [zext, i64, [load, i32, lp, 0]], 0]],
+                            [hi, i64, ['if', ['>=', nl, 2], [zext, i64, [load, i32, lp, 4]], 0]],
+                            [u, i64, ['or', lo, [shl, hi, 32]]]
+                        ],
+                        ['if', ['>=', sign, 0], [ret, u]],
+                        ['if', ['u>', u, -9223372036854775808], [progn, ['call-void', "rt_err_i64raw_ovf"], [ret, 0]]],
+                        [ret, ['-', 0, u]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_i64_popcnt",
+            [[x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[w, i64, ['val->i64', x]]],
+                ['if', ['==', ['and', w, 7], 0], [ret, ['fix-word', [shl, [popcnt, [sar, w, 3]], 3]]]],
+                ['let', [[u, i64, [call, "rt_b_i64_bit_raw", x]]], [ret, ['fix-word', [shl, [popcnt, u], 3]]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_i64_ctz",
+            [[x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[w, i64, ['val->i64', x]]],
+                ['if', ['==', ['and', w, 7], 0], [ret, ['fix-word', [shl, [ctz, [sar, w, 3]], 3]]]],
+                ['let', [[u, i64, [call, "rt_b_i64_bit_raw", x]]], [ret, ['fix-word', [shl, [ctz, u], 3]]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_i64_clz",
+            [[x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[w, i64, ['val->i64', x]]],
+                ['if', ['==', ['and', w, 7], 0], [ret, ['fix-word', [shl, [clz, [sar, w, 3]], 3]]]],
+                ['let', [[u, i64, [call, "rt_b_i64_bit_raw", x]]], [ret, ['fix-word', [shl, [clz, u], 3]]]]
+            ]
+        ]
+    ].
+
+%% Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, 64-bit bitops, comparisons, eq, and type predicates.
 xa_air_rt_core_num_routines() ->
-    _Th1 = xa_air_rt_core_num_part_3(),
-    _Th2 = xa_append_fast(xa_air_rt_core_num_part_2(), _Th1),
-    xa_append_fast(xa_air_rt_core_num_part_1(), _Th2).
+    _Th1 = xa_air_rt_core_bitop_routines(),
+    _Th2 = xa_append_fast(xa_air_rt_core_num_part_3(), _Th1),
+    _Th3 = xa_append_fast(xa_air_rt_core_num_part_2(), _Th2),
+    xa_append_fast(xa_air_rt_core_num_part_1(), _Th3).
 
 %% Core pair and list routines rt_cons_slow through rt_b_elt (part 1 of 6 of xa-air-rt-core-list-routines).
 % local

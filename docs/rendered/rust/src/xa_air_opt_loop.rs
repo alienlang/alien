@@ -1994,7 +1994,7 @@ pub fn xa_air_opt_loop_gconds(gs: Val, ep: Val, st: Val, fx: Val) -> Val {
 /// power-of-two c (low bits are exact even when the difference wraps), else `L' - 1` (tagged: & -8). `ok` conjoins
 /// `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne` guard, every group test (xa-air-opt-loop-gcond)
 /// free of signed overflow, and the writable plan's probes (`wf`). Returns nil when a term cannot be materialized.
-pub fn xa_air_opt_loop_bce_cond(cks: Val, wf: Val, lp: Val, iv: Val, fx: Val, dk: Val) -> Val {
+pub fn xa_air_opt_loop_bce_cond(cks: Val, fcks: Val, wf: Val, lp: Val, iv: Val, fx: Val, dk: Val) -> Val {
     let am = dk[2];
     let pval = iv[2];
     let c = iv[5];
@@ -2047,12 +2047,19 @@ pub fn xa_air_opt_loop_bce_cond(cks: Val, wf: Val, lp: Val, iv: Val, fx: Val, dk
         } else {
             cons(head(xhi), tail(ulo))
         };
+        let ep = vec![head(b0), head(xhi), head(ulo), head(uhi)];
         let gs = xa_air_opt_loop_groups(cks, lp, fx, am, tail(uhi)[2], None);
-        let st = if gs.is_none() {
+        let st0 = if gs.is_none() {
             None
         } else {
-            xa_air_opt_loop_nobad(xa_air_opt_loop_gconds(head(gs), vec![head(b0), head(xhi), head(ulo), head(uhi)], vec![tail(uhi)[0], tail(uhi)[1], tail(gs)], fx), fx)
+            xa_air_opt_loop_gconds(head(gs), ep, vec![tail(uhi)[0], tail(uhi)[1], tail(gs)], fx)
         };
+        let st1 = if st0.is_none() {
+            None
+        } else {
+            xa_air_opt_loop_ffi_conds(fcks, lp, iv, fx, am, ep, st0, HashMap::new())
+        };
+        let st = (if st1.is_none() { None } else { xa_air_opt_loop_nobad(st1, fx) });
         let wc = (if st.is_none() { None } else { (if wf.is_none() { cons(st[0], st[2]) } else { xa_air_opt_loop_wf_conds(wf, am, st[2], st[0], fx) }) });
         let ok = (if wc.is_none() { None } else { xa_air_opt_loop_all(head(wc), tail(wc), fx) });
         if ok.is_none() {
@@ -2306,12 +2313,13 @@ pub fn xa_air_opt_loop_bce(fn_: Val, fx: Val, lp: Val, iv: Val) -> Val {
     xa_air_opt_loop_bce_n(fn_, fx, lp, iv, 1)
 }
 
-/// Loop BCE versioning of one canonical loop with at least `mn` bounds checks: returns (new-fn . header-names) or nil.
-/// When every inline setter of the loop qualifies (xa-air-opt-loop-wf-plan), the dispatch also proves their
-/// containers writable and the clone drops their sandbox and ownership checks with the bounds checks.
+/// Loop BCE/FFI versioning of one canonical loop with at least `mn` bounds or FFI guards: returns (new-fn . header-names)
+/// or nil. When every inline setter of the loop qualifies (xa-air-opt-loop-wf-plan), the dispatch also proves their
+/// containers writable and the clone drops their sandbox and ownership checks with the bounds and FFI checks.
 pub fn xa_air_opt_loop_bce_n(fn_: Val, fx: Val, lp: Val, iv: Val, mn: i64) -> Val {
     let cks = xa_air_opt_loop_checks(lp[2], lp, iv, fx, None);
-    if (xa_list_len(cks) < mn) {
+    let fcks = xa_air_opt_loop_ffi_checks(lp[2], lp, iv, fx, None);
+    if (al_wrap((xa_list_len(cks) + xa_list_len(fcks))) < mn) {
         None
     } else {
         let rg = xa_air_opt_loop_region(lp, fx);
@@ -2319,13 +2327,13 @@ pub fn xa_air_opt_loop_bce_n(fn_: Val, fx: Val, lp: Val, iv: Val, mn: i64) -> Va
         if al_eq(lc, sym("no")) {
             None
         } else {
-            let wf = xa_air_opt_loop_wf_plan(fx, lp, iv, cks);
+            let wf = xa_air_opt_loop_wf_plan(fx, lp, iv, cks, fcks);
             let dk = xa_air_opt_loop_disp(lp, fx, tail(lc));
-            let cr = xa_air_opt_loop_bce_cond(cks, wf, lp, iv, fx, dk);
+            let cr = xa_air_opt_loop_bce_cond(cks, fcks, wf, lp, iv, fx, dk);
             if cr.is_none() {
                 None
             } else {
-                xa_air_opt_loop_bce_apply(fn_, fx, lp, iv, cks, head(lc), dk, cr, tail(rg), wf)
+                xa_air_opt_loop_bce_apply(fn_, fx, lp, iv, cks, fcks, head(lc), dk, cr, tail(rg), wf)
             }
         }
     }
@@ -2399,12 +2407,17 @@ pub fn xa_air_opt_loop_all_in_set_p(ids: Val, set_2: Val) -> Val {
 /// overflow branches and the planned setter sites (`wf`) of the clone, and routes the preheader through the dispatch:
 /// its first block sends short trips to the original loop, its second block (marked `lv-wdisp` under a writable plan,
 /// for the ACR revocation xa-air-opt-loop-unforce-fn) picks the clone when every term `cr` holds.
-pub fn xa_air_opt_loop_bce_apply(fn_: Val, fx: Val, lp: Val, iv: Val, cks: Val, rm: Val, dk: Val, cr: Val, rids: Val, wf: Val) -> Val {
+pub fn xa_air_opt_loop_bce_apply(fn_: Val, fx: Val, lp: Val, iv: Val, cks: Val, fcks: Val, rm: Val, dk: Val, cr: Val, rids: Val, wf: Val) -> Val {
     let blocks = fx[0];
     let ms = cr[3];
     let cl = xa_air_opt_loop_clone(xa_air_opt_loop_cur_blks(rids, rm, blocks, None), fx, "_lf", ms[1]);
     let bmap = cl[1];
-    let cb1 = xa_air_opt_loop_force(cl[0], xa_air_opt_loop_ck_bids(cks, None), blocks, bmap, 1);
+    let cb1 = xa_air_opt_loop_ffi_force(
+        fcks,
+        xa_air_opt_loop_force(cl[0], xa_air_opt_loop_ck_bids(cks, None), blocks, bmap, 1),
+        blocks,
+        bmap
+    );
     let cb2 = xa_air_opt_loop_force(cb1, iv[9], blocks, bmap, 2);
     let hn = lp[5];
     let fh = bmap.get(hn);
@@ -2799,7 +2812,7 @@ pub fn xa_air_opt_loop_hdrop(sites: Val, blocks: Val, uses: Val, m: Val) -> Val 
 /// Writable-versioning plan (sites hps fmap hdrop) of a loop with bounds checks `cks`, or nil (see the section
 /// header): the body's setter sites, their distinct container parameters, the forcing map and the check-block test
 /// lengths (xa-air-opt-loop-hdrop).
-pub fn xa_air_opt_loop_wf_plan(fx: Val, lp: Val, iv: Val, cks: Val) -> Val {
+pub fn xa_air_opt_loop_wf_plan(fx: Val, lp: Val, iv: Val, cks: Val, fcks: Val) -> Val {
     let blocks = fx[0];
     let nb = blocks.len();
     let blkidx = fx[1];
@@ -2818,7 +2831,10 @@ pub fn xa_air_opt_loop_wf_plan(fx: Val, lp: Val, iv: Val, cks: Val) -> Val {
     if (sites.is_none() || al_eq(sites, sym("no"))) {
         None
     } else {
-        let fm = xa_air_opt_loop_fmap_sites(sites, xa_air_opt_loop_fmap_arm(xa_air_opt_loop_ck_bids(cks, None), 1, xa_air_opt_loop_fmap_arm(iv[9], 2, HashMap::new())));
+        let fm = xa_air_opt_loop_fmap_sites(sites, xa_air_opt_loop_ffi_fmap(
+            fcks,
+            xa_air_opt_loop_fmap_arm(xa_air_opt_loop_ck_bids(cks, None), 1, xa_air_opt_loop_fmap_arm(iv[9], 2, HashMap::new()))
+        ));
         let rs = xa_air_opt_loop_reach(vec![lp[0]], fm, blocks, blkidx, lp[1], HashMap::new());
         let hps = if al_truthy(&(xa_air_opt_loop_safe_blks_p(map_keys(rs), blocks))) {
             xa_air_opt_loop_wf_hps(sites, lp, fx, rs, None)

@@ -1965,7 +1965,8 @@ xa_air_rt_pal_lib_stop_threads() ->
                 ],
                 [portable, [ret, 0]]
             ]
-        ]
+        ],
+        [routine, "rt_lib_stop_threads_nopar", nil, '->', [i64], [attrs, noguard, 'no-tc'], [ret, 0]]
     ].
 
 %% Finish library shutdown and retrieve the current error string.

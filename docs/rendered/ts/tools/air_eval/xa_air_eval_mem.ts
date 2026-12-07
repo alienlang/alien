@@ -3221,6 +3221,18 @@ export function xairePackedRtSpec(rname: string): unknown {
     {
       return cons(1n, bitsToF64);
     }
+    case "rt_b_i64_popcnt":
+    {
+      return cons(1n, i64Popcnt);
+    }
+    case "rt_b_i64_ctz":
+    {
+      return cons(1n, i64Ctz);
+    }
+    case "rt_b_i64_clz":
+    {
+      return cons(1n, i64Clz);
+    }
     default:
     {
       return null;

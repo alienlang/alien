@@ -1945,30 +1945,6 @@ export function xanPureBuiltinP(op: unknown): unknown {
     {
       return true;
     }
-    case sym("vec-append"):
-    {
-      return true;
-    }
-    case sym("vec-push"):
-    {
-      return true;
-    }
-    case sym("vec-sub"):
-    {
-      return true;
-    }
-    case sym("vec-take"):
-    {
-      return true;
-    }
-    case sym("vec-drop"):
-    {
-      return true;
-    }
-    case sym("vec-tail"):
-    {
-      return true;
-    }
     case sym("pvec-empty"):
     {
       return true;
@@ -2278,6 +2254,9 @@ export function xanReservedOpP(sym_2: unknown): unknown {
                     case sym("vec-make"):
                     case sym("f64->bits"):
                     case sym("bits->f64"):
+                    case sym("i64-popcnt"):
+                    case sym("i64-ctz"):
+                    case sym("i64-clz"):
                     {
                       return true;
                     }
