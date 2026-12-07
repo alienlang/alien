@@ -1924,8 +1924,24 @@ static int parse_int_range(const char *s, int lo, int hi, int *out) {
     return 0;
 }
 
+static void gif_write_comment(FILE *f, const char *txt) {
+    if (!txt || !*txt) return;
+    size_t len = strlen(txt);
+    fputc(0x21, f);
+    fputc(0xFE, f);
+    size_t pos = 0;
+    while (pos < len) {
+        size_t n = len - pos;
+        if (n > 255) n = 255;
+        fputc((int)n, f);
+        fwrite(txt + pos, 1, n, f);
+        pos += n;
+    }
+    fputc(0x00, f);
+}
+
 static int run_combine_stack(const char *top_path, const char *bot_path, const char *out_path,
-                             int step, int target_w, int gap, int diff_tol) {
+                             int step, int target_w, int gap, int diff_tol, const char *comment) {
     if (step < 1 || step > 10000) {
         fprintf(stderr, "render_iteration_gif: --step out of range (%d, expected 1..10000)\n", step);
         return -1;
@@ -2149,6 +2165,7 @@ static int run_combine_stack(const char *top_path, const char *bot_path, const c
         t_cs += delay64;
     }
 
+    gif_write_comment(f, comment);
     fputc(0x3B, f);
     long out_bytes = ftell(f);
     int err = ferror(f);
@@ -2539,7 +2556,7 @@ static void draw_3pane_frame(Image *canvas,
 
 static int run_combine_3pane(const char *ios_path, const char *and_path, const char *out_path,
                              const char *ios_json, const char *and_json,
-                             int step, int diff_tol) {
+                             int step, int diff_tol, const char *comment) {
     if (step < 1 || step > 10000) {
         fprintf(stderr, "render_iteration_gif: --step out of range (%d, expected 1..10000)\n", step);
         return -1;
@@ -2717,6 +2734,7 @@ static int run_combine_3pane(const char *ios_path, const char *and_path, const c
         t_cs += delay64;
     }
 
+    gif_write_comment(f, comment);
     fputc(0x3B, f);
     long out_bytes = ftell(f);
     int err = ferror(f);
@@ -2736,7 +2754,7 @@ int main(int argc, char **argv) {
     int layout_stack = 0;
     int has_width = 0, has_gap = 0;
     const char *top_gif = NULL, *bot_gif = NULL;
-    const char *timings_ios = NULL, *timings_and = NULL;
+    const char *timings_ios = NULL, *timings_and = NULL, *comment = NULL;
     int step = 2, target_w = 0, gap = 4, diff_tol = 0;
     const char *platform = NULL, *timings = NULL, *frames_dir = NULL, *out_path = NULL;
 
@@ -2760,6 +2778,7 @@ int main(int argc, char **argv) {
             else if (strcmp(argv[i], "--timings-android") == 0) timings_and = argv[i + 1];
             else if (strcmp(argv[i], "--frames-dir") == 0) frames_dir = argv[i + 1];
             else if (strcmp(argv[i], "--out") == 0) out_path = argv[i + 1];
+            else if (strcmp(argv[i], "--comment") == 0) comment = argv[i + 1];
             else if (strcmp(argv[i], "--layout") == 0) {
                 if (strcmp(argv[i + 1], "3pane") == 0) layout_stack = 0;
                 else if (strcmp(argv[i + 1], "stack") == 0) layout_stack = 1;
@@ -2803,7 +2822,7 @@ int main(int argc, char **argv) {
     if (combine_mode) {
         if (!top_gif || !bot_gif || !out_path) {
             fprintf(stderr,
-                    "Usage: %s --combine <ios.gif> <android.gif> --out <gif> [--layout <3pane|stack>] [--stack] --timings-ios <json> --timings-android <json> [--step <N>] [--width <W>] [--gap <px>] [--diff-tol <T>]\n",
+                    "Usage: %s --combine <ios.gif> <android.gif> --out <gif> [--layout <3pane|stack>] [--stack] --timings-ios <json> --timings-android <json> [--step <N>] [--width <W>] [--gap <px>] [--diff-tol <T>] [--comment <str>]\n",
                     argv[0]);
             return 2;
         }
@@ -2816,8 +2835,8 @@ int main(int argc, char **argv) {
             return 2;
         }
         int rc = layout_stack
-            ? run_combine_stack(top_gif, bot_gif, out_path, step, target_w, gap, diff_tol)
-            : run_combine_3pane(top_gif, bot_gif, out_path, timings_ios, timings_and, step, diff_tol);
+            ? run_combine_stack(top_gif, bot_gif, out_path, step, target_w, gap, diff_tol, comment)
+            : run_combine_3pane(top_gif, bot_gif, out_path, timings_ios, timings_and, step, diff_tol, comment);
         return rc == 0 ? 0 : 1;
     }
 

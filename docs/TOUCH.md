@@ -906,16 +906,16 @@ The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editor
 ![AlienPic vs Native Android 15: 50 FPS Live Capture](assets/touch-iteration-android.gif)
 
 **Headline live-capture results (60 FPS continuous capture):**
-- **iOS 26.2 (`iPhone 17 Pro` M1 Simulator, SF Symbols):** **0.11 ms** (`106.8 us`) p50 touch->frame (`0.73 ms` max), **0.28 ms** (`284.3 us`) p50 10K scroll, **13.42 ms** edit-to-patch (`48.42 ms` poll) vs **3.12 s** warm `swiftc` (**232.5x** edit-to-patch / **64.4x** incl. poll), state preserved (`#13`, `2.4x`, `1285`).
-- **Android 15 (`SDK 35` Emulator, Material 3):** **0.25 ms** (`245.5 us`) p50 touch->frame (`1.09 ms` max), **0.54 ms** (`540.0 us`) p50 10K scroll, **2.19 ms** edit-to-patch (`10.4 ms` over `adb`) vs **10.50 s** SDK (**4,792.5x** edit-to-patch / **1,009x** over `adb`), state preserved (`#13`, `2.4x`, `1285`).
+- **iOS 26.2 (`iPhone 17 Pro` M1 Simulator, SF Symbols):** **0.19 ms** (`188.6 us`) p50 touch->frame (`2.00 ms` max), **0.25 ms** (`245.0 us`) p50 10K scroll, **54.2 ms** edit-to-patch (`89.2 ms` poll) vs **2.82 s** warm `swiftc` (**52x** edit-to-patch / **32x** incl. poll), state preserved (`#13`, `2.4x`, `1285`).
+- **Android 15 (`SDK 35` Emulator, Material 3):** **0.34 ms** (`344.0 us`) p50 touch->frame (`1.74 ms` max), **0.61 ms** (`613.0 us`) p50 10K scroll, **23.5 ms** edit-to-patch (`31.7 ms` over `adb`) vs **6.09 s** SDK (**259x** edit-to-patch / **192x** over `adb`), state preserved (`#13`, `2.4x`, `1285`).
 
 <details>
 <summary>Full 60 FPS AlienPic live capture table (iOS 26.2 & Android 15)</summary>
 
 | Platform (60 FPS Continuous Live Capture) | Touch->Frame (Pinch/Pan/Heart) | Fast 10K Scroll | 1-Line Live Edit Mid-Zoom vs. Native | State After Edit |
 |---|---:|---:|---:|---|
-| **iOS 26.2 (`iPhone 17 Pro` M1 Simulator, SF Symbols)** | **0.11 ms** p50 (`0.73 ms` max, 193 frames) | **0.28 ms** p50 (126 frames) | **13.42 ms** (`48.42 ms` poll) vs. **3.12 s** warm `swiftc` (**232.5x** / **64.4x** poll) | **Preserved** (`#13`, `2.4x`, `1285`) |
-| **Android 15 (`SDK 35` Emulator, Material 3)** | **0.25 ms** p50 (`1.09 ms` max, 180 frames) | **0.54 ms** p50 (98 frames) | **2.19 ms** (`10.4 ms` adb) vs. **10.50 s** SDK (**4,792.5x** / **1,009x** adb) | **Preserved** (`#13`, `2.4x`, `1285`) |
+| **iOS 26.2 (`iPhone 17 Pro` M1 Simulator, SF Symbols)** | **0.19 ms** p50 (`2.00 ms` max, 194 frames) | **0.25 ms** p50 (128 frames) | **54.2 ms** (`89.2 ms` poll) vs. **2.82 s** warm `swiftc` (**52x** / **32x** poll) | **Preserved** (`#13`, `2.4x`, `1285`) |
+| **Android 15 (`SDK 35` Emulator, Material 3)** | **0.34 ms** p50 (`1.74 ms` max, 141 frames) | **0.61 ms** p50 (79 frames) | **23.5 ms** (`31.7 ms` adb) vs. **6.09 s** SDK (**259x** / **192x** adb) | **Preserved** (`#13`, `2.4x`, `1285`) |
 
 </details>
 
