@@ -563,7 +563,7 @@
 (def xa-be-x64-peep-single-gpr-def-p (op)
   (case op
     ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187
-      56 57 58 61 62 67 69 70 77 78 189 80 84 93 120 132 135 137 183 138 139 141 143 148) t)
+      56 57 58 61 62 67 69 70 77 78 189 80 84 93 120 132 135 137 183 138 207 139 141 143 148) t)
     (else nil)))
 
 ;; Return true if an x86-64 IR opcode is a bitwise logic op (`and`/`or`/`xor` reg or imm) that sets ZF/SF on its result.
@@ -1293,7 +1293,7 @@
      (xa-be-x64-peep-arm-189 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
     (34
      (xa-be-x64-peep-arm-34 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-    ((23 24 29 30 35 36 37 57 58 61 62 67 69 78 137 183 138 139 163)
+    ((23 24 29 30 35 36 37 57 58 61 62 67 69 78 137 183 138 207 139 163)
      (let* ((d (cadr ins))
             (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
@@ -1933,7 +1933,7 @@
   (let ((op (car ins)))
     (case op
       ((0 3 5 6 7 8 10 13 17 18 20 21 22 28 39 41 43 45 50 51 71 75 136 142 144 186 188 190 191) 0)
-      ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148 163 183 187 189)
+      ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 207 139 141 143 148 163 183 187 189)
        (fxshl 1 (nth 1 ins)))
       ((76 140 145) (fxshl 1 (nth 2 ins)))
       ((52) 4)
@@ -2223,7 +2223,7 @@
       ((or (fx= op 4) (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13) (fx= op 15) (fx= op 16) (fx= op 18)
            (fx= op 19) (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 57)
            (fx= op 58) (fx= op 61) (fx= op 62) (fx= op 63) (fx= op 64) (fx= op 65) (fx= op 66) (fx= op 67)
-           (fx= op 70) (fx= op 137) (fx= op 138) (fx= op 141) (fx= op 142) (fx= op 183))
+           (fx= op 70) (fx= op 137) (fx= op 138) (fx= op 207) (fx= op 141) (fx= op 142) (fx= op 183))
        (fx= (nth 1 ins) r))
       ((or (fx= op 40) (fx= op 41) (fx= op 42) (fx= op 43) (fx= op 44) (fx= op 45) (fx= op 120) (fx= op 148)
            (fx= op 187) (fx= op 188) (fx= op 190))

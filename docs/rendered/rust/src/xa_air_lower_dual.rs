@@ -8,6 +8,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -140,7 +141,13 @@ pub fn xa_air_l_dual_op_name_p(b: Val) -> Val {
     let h = (if stringp(b) { xa_bi_name(b) } else { (if (symbolp(b) && (!b.is_none())) { xa_bi_name(symbol_to_string(b)) } else { None }) });
     (
         stringp(h) &&
-        ((xa_air_l_rcc_f64_op_class(h, None) > 0) || ((h == "f64-vec-set") || (h == "f32-vec-set")))
+        (
+            (xa_air_l_rcc_f64_op_class(h, None) > 0) ||
+            (
+                (h == "f64-vec-set") ||
+                ((h == "f32-vec-set") || ((h == "ffi-write-f64") || (h == "ffi-write-f32")))
+            )
+        )
     )
 }
 
@@ -826,7 +833,16 @@ pub fn xa_air_l_dual_fresh_op_p(bn: Val) -> Val {
                                                         (bn == "f32-vec-sum") ||
                                                         (
                                                             (bn == "__xa_raw_f64_ref") ||
-                                                            ((bn == "bits->f64") || ((bn == "bytes-f64-at") || (bn == "error")))
+                                                            (
+                                                                (bn == "bits->f64") ||
+                                                                (
+                                                                    (bn == "bytes-f64-at") ||
+                                                                    (
+                                                                        (bn == "ffi-read-f64") ||
+                                                                        ((bn == "ffi-read-f32") || ((bn == "ffi-f64-dot-ptr") || (bn == "error")))
+                                                                    )
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                 )

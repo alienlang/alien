@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 81 fns, 0 structs | 23 effectful]
+# [Alien pure view (python) | 82 fns, 0 structs | 23 effectful]
 # effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1245,7 +1245,11 @@ def xav_air_mir_pos_group_09() -> list[Any]:
                     ["xfn:q", 0, 80, True, [[0, "xfn:q"], [4, 0, 7], [21]]]
                 ]
             ]
-        )
+        ),
+        xav_amir_pos("air-mir-pos-r86-fx-guard-spill-je", "xfn_r86p1", 2, True, [0, "xfn_r86p1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 7], [3, 5, -56, 1], [13, 1, 7], [5, "e", 1], [7, 9], [0, 1], [2, 0, 5, -56], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r86-fx-guard-spill-jne", "xfn_r86p2", 2, True, [0, "xfn_r86p2"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 7], [3, 5, -56, 1], [13, 1, 7], [5, "ne", 9], [2, 0, 5, -56], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r86-setcc-zero-reuse", "xfn_r86p3", 2, True, [0, "xfn_r86p3"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [10, 7, 7], [140, "e", 6], [141, 6], [5, "e", 9], [3, 5, -24, 6], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r86-setcc-zero-negated", "xfn_r86p4", 2, True, [0, "xfn_r86p4"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [10, 7, 7], [140, "ne", 6], [141, 6], [5, "e", 1], [7, 9], [0, 1], [3, 5, -24, 6], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
     ]
 
 # Positive group 10 (W9-3): closure bodies entered through their own closure that re-enter themselves keeping their
@@ -3817,7 +3821,7 @@ def xav_air_neg_expected_group_06() -> XaiStrPairList:
             "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         ),
         cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..206: 182"),
+        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..207: 182"),
         cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         cons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@6: unauthorized write to nursery pointer r12"),
         cons(
@@ -5110,6 +5114,41 @@ def xav_air_neg_expected_group_15() -> XaiStrPairList:
         )
     ]
 
+# Expected rejection reasons of the R86 negative group 49 (a fixnum guard proves only the slot it reloads or spills, on
+# its ZF=1 edge; a zero-extended setcc proves zero only where its condition is false).
+# local
+def xav_air_neg_expected_group_16() -> XaiStrPairList:
+    return [
+        cons(
+            "air-mir-neg-r86-fx-guard-spill-other-reg",
+            "xfn_r86n1@15: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r86-fx-guard-spill-other-slot",
+            "xfn_r86n2@16: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r86-fx-guard-spill-raw-slot",
+            "xfn_r86n3@15: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r86-fx-guard-spill-polarity",
+            "xfn_r86n4@16: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r86-setcc-zero-polarity",
+            "xfn_r86n5@14: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r86-setcc-zero-other-reg",
+            "xfn_r86n6@12: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r86-setcc-zero-no-movzx",
+            "xfn_r86n7@11: R1 violation: raw/uninit value live in GC-root slot"
+        )
+    ]
+
 # Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 # case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 def xav_air_neg_expected() -> XaiStrPairList:
@@ -5129,7 +5168,8 @@ def xav_air_neg_expected() -> XaiStrPairList:
             xav_air_neg_expected_group_12(),
             xav_air_neg_expected_group_13(),
             xav_air_neg_expected_group_14(),
-            xav_air_neg_expected_group_15()
+            xav_air_neg_expected_group_15(),
+            xav_air_neg_expected_group_16()
         ],
         None
     )
@@ -5317,7 +5357,7 @@ def xav_st_shape_errors(rt_tbls: list[Any]) -> str | None:
 # check of xav-st-suite-integrity-err) turns into a self-test failure.
 # local
 def xav_air_mir_pos_count() -> int:
-    return 117
+    return 121
 
 # First string of `xs` already in `seen` (a repeated fixture name), or nil.
 # local

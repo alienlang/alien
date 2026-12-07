@@ -34,12 +34,44 @@
     call *D_FN(%r10)
 .endm
 
-/* Refuses SYSRET to a non-canonical rip in %rcx before the user stack is loaded (the Intel SYSRET #GP runs
- * in Ring 0 on the user stack, CVE-2012-0217; AMD faults in Ring 3, but the check is cheap). */
-.macro CHECK_CANONICAL_RCX c
-    mov %rcx, %r9
-    shr $47, %r9
+/* Both unsigned RIP bounds imply canonicality. RSP may equal the mapped stack's top.
+ * Inputs: RIP/flags/RSP in rcx/r11/r8 and the kernel-owned TCB in r10. */
+.macro CHECK_USER_CONTEXT c, flags
+    lea -U_CODE(%rcx), %r9
+    cmp $8192, %r9
+    jae kmd_badret\c
+    mov T_ERSP(%r10), %r9
+    sub %r8, %r9
+    cmp $4096, %r9
+    ja kmd_badret\c
+    test $~\flags, %r11
     jnz kmd_badret\c
+    test $2, %r11b
+    jz kmd_badret\c
+.endm
+
+/* SYSRET derives fixed Ring-3 selectors from STAR; there are no user-supplied selectors. */
+.macro CHECK_SYSRET c
+    mov T_RIP(%r10), %rcx
+    mov T_RFL(%r10), %r11
+    mov T_RSP(%r10), %r8
+    CHECK_USER_CONTEXT \c, USER_RFLAGS_SYSRET
+.endm
+
+/* Only CPU-generated supervisor frames take the Ring-0 branch; all user frames use exact selectors. */
+.macro CHECK_IRET c, pc, rip, cs, rfl, usp, ss
+    testb $3, \cs(%rsp)
+    jz 78f
+    mov \rip(%rsp), %rcx
+    cmpq $USER_CS64, \cs(%rsp)
+    jne kmd_badret\c
+    cmpq $USER_SS, \ss(%rsp)
+    jne kmd_badret\c
+    mov \rfl(%rsp), %r11
+    mov \usp(%rsp), %r8
+    mov \pc+PC_CUR, %r10
+    CHECK_USER_CONTEXT \c, USER_RFLAGS
+78:
 .endm
 
 /* Drops every TLB entry of the previous run (all PCIDs, global pages too) by toggling CR4.PGE. */
@@ -94,12 +126,13 @@
 #define F_CS 144
 #define F_RFL 152
 #define F_RSP 160
+#define F_SS 168
 
 /* Refuse a "reserved frame" outside the bitmap-managed pool or not page aligned before any store:
  * a buggy handler result must never make the continuation zero or map kernel memory. Clobbers rcx. */
 .macro CHECK_FRAME reg, fail
-    lea -G_POOL(\reg), %rcx
-    cmp $(POOL_FRAMES * 4096), %rcx
+    lea -(G_POOL + POOL_STATIC_FRAMES * 4096)(\reg), %rcx
+    cmp $((POOL_FRAMES - POOL_STATIC_FRAMES) * 4096), %rcx
     jae \fail
     test $0xfff, %ecx
     jnz \fail
@@ -122,6 +155,8 @@
     .globl kmd_kstart\c
 /* Boot into Ring 3: rdi = TCB, rsi = iterations (kept in rsi for the user loop). */
 kmd_kstart\c:
+    clac
+    cld
     mov $\kstack, %rsp
     FLUSH_ALL_TLB
     mov %rdi, \pc+PC_CUR
@@ -134,10 +169,8 @@ kmd_kstart\c:
     mov T_R13(%r10), %r13
     mov T_R14(%r10), %r14
     mov T_R15(%r10), %r15
-    mov T_RIP(%r10), %rcx
-    CHECK_CANONICAL_RCX \c
-    mov T_RFL(%r10), %r11
-    mov T_RSP(%r10), %rsp
+    CHECK_SYSRET \c
+    mov %r8, %rsp
     xor %eax, %eax
     xor %edi, %edi
     xor %edx, %edx
@@ -184,10 +217,8 @@ kmd_retstatus\c:
     mov T_R13(%r10), %r13
     mov T_R14(%r10), %r14
     mov T_R15(%r10), %r15
-    mov T_RIP(%r10), %rcx
-    CHECK_CANONICAL_RCX \c
-    mov T_RFL(%r10), %r11
-    mov T_RSP(%r10), %rsp
+    CHECK_SYSRET \c
+    mov %r8, %rsp
     xor %edi, %edi
     mov T_CAP0(%r10), %rsi
     xor %r8d, %r8d
@@ -264,7 +295,8 @@ kmd_exc\c:
 
 kmd_exc_common\c:
     PUSH_ALL
-    cld /* IDT gates keep the interrupted RFLAGS.DF (SYSCALL clears it via SFMASK): rep stos and the ABI need DF=0 */
+    clac /* SYSCALL clears AC via SFMASK; an IDT gate does not. */
+    cld /* rep stos and the handler ABI require DF=0. */
     testb $3, F_CS(%rsp)
     jz kmd_fatal\c
     mov \pc+PC_CUR, %r10
@@ -309,6 +341,9 @@ kmd_exc_common\c:
     ZERO_PTE
     mov %r8, (%rdx,%rsi)
 kmd_excret\c:
+    /* Validate the Ring-3 return frame immediately before IRETQ; fatal faults (such as an NX
+     * instruction-fetch #PF on a data RIP) stop in kmd_fatal without ever returning to Ring 3. */
+    CHECK_IRET \c, \pc, F_RIP, F_CS, F_RFL, F_RSP, F_SS
     POP_ALL
     add $16, %rsp
     iretq
@@ -382,22 +417,26 @@ kmd_fatal\c:
     out %al, $EXIT_PORT
     jmp kmd_fatal\c
 
-/* IPIs: TLB shootdown (INVLPG first, then the handler acknowledges), SMP IPC, and the
- * negative control that acknowledges without invalidating. */
+/* IPIs: TLB shootdown (0x40: INVLPG first, then sample U_SHOOT and acknowledge), SMP IPC (0x41),
+ * and non-sampling vector 0x42 (jumps directly to kmd_irq_run, never enters kmd_irq_sample). The
+ * test-only no-INVLPG negative control has its own dedicated stub (kmd_irq_noinv_sample), bound in
+ * IDT1[IPI_TLB_NOINV] strictly during P_NOINV and disarmed to kmd_spurious1 in all normal runs. */
     .p2align 4
     .globl kmd_irq40_\c
 kmd_irq40_\c:
     PUSH_ALL
+    clac
     cld
     mov $U_SHOOT, %eax
     invlpg (%rax)
     mov \pc+PC_IRQ, %r10
-    jmp kmd_irq_run\c
+    jmp kmd_irq_sample\c
 
     .p2align 4
     .globl kmd_irq41_\c
 kmd_irq41_\c:
     PUSH_ALL
+    clac
     cld
     mov \pc+PC_IRQ+8, %r10
     jmp kmd_irq_run\c
@@ -406,25 +445,66 @@ kmd_irq41_\c:
     .globl kmd_irq42_\c
 kmd_irq42_\c:
     PUSH_ALL
+    clac
     cld
     mov \pc+PC_IRQ+16, %r10
+    jmp kmd_irq_run\c
+
+/* Dedicated test-only negative-control stub bound in IDT1[IPI_TLB_NOINV] strictly during P_NOINV:
+ * samples U_SHOOT without INVLPG and writes strictly to MBOX_SHOOT_SAMPLE before running the ack. */
+    .p2align 4
+    .globl kmd_irq_noinv_sample\c
+kmd_irq_noinv_sample\c:
+    PUSH_ALL
+    clac
+    cld
+    mov \pc+PC_IRQ+16, %r10
+    mov D_W0(%r10), %rcx
+    cmpq $(G_KSTATE + KS_MBOX + MBOX_SHOOT_SAMPLE), %rcx
+    jne kmd_badret\c
+    stac
+    mov U_SHOOT, %rax
+    clac
+    mov %rax, (%rcx)
+    jmp kmd_irq_run\c
+
+/* Reached exclusively by vector 0x40 (kmd_irq40_\c) after INVLPG. */
+kmd_irq_sample\c:
+    /* The floor passes no target (D_W0 = 0). Ordinary handlers see only a supervisor slice; the
+     * SMAP override applies to one fixed user load written strictly to MBOX_SHOOT_SAMPLE. */
+    mov D_W0(%r10), %rcx
+    test %rcx, %rcx
+    jz kmd_irq_run\c
+    cmpq $(G_KSTATE + KS_MBOX + MBOX_SHOOT_SAMPLE), %rcx
+    jne kmd_badret\c
+    stac
+    mov U_SHOOT, %rax
+    clac
+    mov %rax, (%rcx)
 kmd_irq_run\c:
     CALL_DESC
     /* Complete every dispatched interrupt, including handler errors. Spurious IRQs need no EOI. */
     mov $0xfee000b0, %ecx
     movl $0, (%rcx)
-    POP_ALL
-    iretq
+    jmp kmd_irq_return\c
 
     .p2align 4
     .globl kmd_spurious\c
 kmd_spurious\c:
+    PUSH_ALL
+    clac
+    cld
+kmd_irq_return\c:
+    CHECK_IRET \c, \pc, 120, 128, 136, 144, 152
+    POP_ALL
     iretq
 
 /* Ring-0 polling server (no interrupts): rdi = descriptor, called until it returns < 0. */
     .p2align 6
     .globl kmd_pollsrv\c
 kmd_pollsrv\c:
+    clac
+    cld
     mov $\kstack, %rsp
     FLUSH_ALL_TLB
     mov %rdi, \pc+PC_DESC
@@ -439,6 +519,15 @@ kmd_pollsrv\c:
 
 CPU_STUBS 0, G_PCPU0, G_KSTACK0
 CPU_STUBS 1, G_PCPU1, G_KSTACK1
+
+/* CSTAR rejects any compatibility-mode syscall without using the inherited stack. */
+    .globl kmd_compat_reject
+kmd_compat_reject:
+    clac
+    cld
+    mov $X_BADRET, %eax
+    out %al, $EXIT_PORT
+    jmp kmd_compat_reject
 
 /* SIP fault continuation: RAM base, PTE address, frame PA. Same validate, zero, then present
  * sequence as the guest stub; returns 0, or -1 without any store for an invalid frame. */
@@ -460,14 +549,24 @@ kmd_publish_fault_page:
     .globl kmd_publish_respawn
 kmd_publish_respawn:
     mov %rdi, %r9
-    .irp page, 0, 1, 2
-    mov (4144 + 8*\page)(%rsi), %r8
+    mov 4144(%rsi), %r8
+    mov 4152(%rsi), %rax
+    mov 4160(%rsi), %rdx
     CHECK_FRAME %r8, 1f
-    .endr
-    mov 4104(%rsi), %rax
-    mov %rax, 0(%rsi)
-    mov 4112(%rsi), %rax
-    mov %rax, 8(%rsi)
+    CHECK_FRAME %rax, 1f
+    CHECK_FRAME %rdx, 1f
+    cmp %rax, %r8
+    je 1f
+    cmp %rdx, %r8
+    je 1f
+    cmp %rdx, %rax
+    je 1f
+    cmpq $(G_POOL | PTE_USER_CODE), 4104(%rsi)
+    jne 1f
+    cmpq $((G_POOL + 4096) | PTE_USER_CODE), 4112(%rsi)
+    jne 1f
+    movq $(G_POOL | PTE_USER_CODE), 0(%rsi)
+    movq $((G_POOL + 4096) | PTE_USER_CODE), 8(%rsi)
     .irp page, 0, 1, 2
     mov (4144 + 8*\page)(%rsi), %r8
     ZERO_PTE
@@ -591,11 +690,17 @@ kmd_h_zero:
     .globl kmd_h_mmio_floor
 /* rsi trapped MMIO writes to an ignored device register (rsi KVM_EXIT_MMIO round trips). */
 kmd_h_mmio_floor:
-    mov $(G_VIRTIO + 0x1f0), %eax
+    cmp $2, %rsi
+    je 2f
+    cmp $6, %rsi
+    jne 3f
+2:  mov $(G_VIRTIO + 0x1f0), %eax
 1:  movl $0, (%rax)
     dec %rsi
     jnz 1b
     xor %eax, %eax
+    ret
+3:  mov $-1, %rax
     ret
 
     .p2align 4
@@ -968,6 +1073,57 @@ ku_probe_sse:
     .globl ku_probe_x87
 ku_probe_x87:
     fldz
+    ud2
+    .globl ku_probe_write_secret
+/* Hardware cross-domain write fault: A writes to B's unmapped private page -> #PF(W|U). */
+ku_probe_write_secret:
+    movabs $0xdeadbeefcafebabe, %rax
+    mov %rax, U_SECRET
+    ud2
+    .globl ku_probe_write_code
+/* Hardware W^X RO-code write fault: A writes to its present read-only code page -> #PF(P|W|U). */
+ku_probe_write_code:
+    movb $0x90, U_CODE
+    ud2
+    .globl ku_probe_nx
+/* Hardware NX execute fault: A writes a valid ud2 opcode to RW+NX U_DATA and jumps there -> #PF(P|U|I/D). */
+ku_probe_nx:
+    movq $0x0b0f, U_DATA
+    mov $U_DATA, %rax
+    jmp *%rax
+    ud2
+    .globl ku_probe_sysret_clean
+/* Verify both kmd_kstart and kmd_retstatus zero r8, r9, r10 and rdi before SYSRETQ, and that boot
+ * enters Ring 3 with zeroed callee-saved registers while syscall preserves callee-saved state. */
+ku_probe_sysret_clean:
+    or %rbp, %rbx
+    or %r12, %rbx
+    or %r13, %rbx
+    or %r14, %rbx
+    or %r15, %rbx
+    or %r8, %rbx
+    or %r9, %rbx
+    or %r10, %rbx
+    or %rdi, %rbx
+    or %rdx, %rbx
+    or %rax, %rbx
+    movabs $0x1122334455667788, %rbp
+    /* Offset RSP by 8 so CHECK_SYSRET computes nonzero r9 = T_ERSP - T_RSP before zeroing r9. */
+    sub $8, %rsp
+    mov $0x1234, %edi
+    mov $0x5678, %r8d
+    mov $0x9abc, %r9d
+    mov $0xdef0, %r10d
+    mov $SYS_NULL, %eax
+    syscall
+    add $8, %rsp
+    or %rdx, %rbx
+    mov %r8, %r12
+    mov %r9, %r13
+    mov %r10, %r14
+    mov %rdi, %r15
+    mov $SYS_EXIT, %eax
+    syscall
     ud2
     .globl ku_probe_tlb
 /* TLB probe on one vCPU, 1000 times: cache U_SHOOT (frame A), retarget its PTE to frame B without INVLPG

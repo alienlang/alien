@@ -1,6 +1,6 @@
 /* AlienOS multi-domain /dev/kvm microkernel benchmark: guest layout shared by the VMM (C), the Ring-0
  * entry stubs (kvm_md_stubs.S), the bare-metal C kernel twin and, by value, the Typed Alien-S kernel
- * (kvm_md_kernels.aln). Guest physical == kernel virtual (identity map, 2 MiB global supervisor pages);
+ * (kvm_md_kernels.aln). Guest physical == kernel virtual (global supervisor identity map);
  * every domain owns a private PML4/PDPT/PD/PT for its Ring-3 window at 1 GiB (4 KiB user pages).
  * Hot kernel objects use distinct low-12-bit offsets so no store->load pair 4K-aliases. */
 #ifndef KVM_MD_H
@@ -11,8 +11,9 @@
 /* Paging, descriptor tables and per-CPU blocks (one page each unless noted). */
 #define G_PML4_BOOT 0x1000
 #define G_PDPT_BOOT 0x2000
-#define G_KPD 0x3000  /* shared kernel PD: 32 x 2 MiB identity pages, supervisor, global */
-#define G_HIPD 0x4000 /* shared PD for 3..4 GiB: virtio-mmio window and the xAPIC page (UC) */
+#define G_KPD 0x3000  /* shared kernel PD: split where NULL, code or images need 4 KiB protection */
+#define G_HIPD 0x4000 /* shared PD for 3..4 GiB: virtio-mmio window and the xAPIC page (UC, NX) */
+#define G_KPT 0x40000 /* six 4 KiB PTs for 0..12 MiB, then a seventh for the pool's code aliases */
 #define G_GDT0 0x5000
 #define G_GDT1 0x5800
 #define G_IDT0 0x6000
@@ -29,14 +30,32 @@
 #define G_TCB_A2 0xC600
 #define G_XDESC 0xCC00 /* receive-continuation, fault and IRQ descriptors (64 B each) */
 #define G_KSTATE 0x10000
+/* Stack layout (x86-64 stacks grow downward from top RSP; each guard sits at the low end of its stack):
+ *   vCPU c kernel stack: [G_KSTACKc_GUARD + 0x1000, G_KSTACKc)   (60 KiB); low-end guard: [G_KSTACKc_GUARD, +0x1000)
+ *   vCPU c IST1 (NMI):   [G_ISTc - 0x2000, G_ISTc)               (8 KiB);  low-end guard: [G_ISTc - 1*G_IST_STRIDE, +0x1000)
+ *   vCPU c IST2 (#DF):   [G_ISTc - 0x5000, G_ISTc - 0x3000)      (8 KiB);  low-end guard: [G_ISTc - 2*G_IST_STRIDE, +0x1000)
+ *   vCPU c IST3 (#MC):   [G_ISTc - 0x8000, G_ISTc - 0x6000)      (8 KiB);  low-end guard: [G_ISTc - 3*G_IST_STRIDE, +0x1000) */
 #define G_KSTACK0 0x1f0000 /* top of the vCPU 0 kernel stack (also TSS0.RSP0) */
 #define G_KSTACK1 0x2f0000
+#define G_IST0 0x1e0000    /* top of vCPU 0 IST1 (NMI); [G_IST0, G_IST0 + 0x1000) is G_KSTACK0's low-end guard */
+#define G_IST1 0x2e0000    /* top of vCPU 1 IST1 (NMI); [G_IST1, G_IST1 + 0x1000) is G_KSTACK1's low-end guard */
+#define G_IST_STRIDE 0x3000 /* 8 KiB downward-growing IST stack + 4 KiB low-end unmapped guard page */
+#define G_KSTACK0_GUARD G_IST0
+#define G_KSTACK1_GUARD G_IST1
+#define G_IST0_LO (G_IST0 - 3 * G_IST_STRIDE) /* lowest unmapped guard page of vCPU 0 (below IST3) */
+#define G_IST1_LO (G_IST1 - 3 * G_IST_STRIDE) /* lowest unmapped guard page of vCPU 1 (below IST3) */
+#define USER_CS64 0x2b
+#define USER_SS 0x23
+#define USER_RFLAGS 0x10ed7 /* arithmetic flags, bit 1, IF, DF and (IRET only) hardware RF */
+#define USER_RFLAGS_SYSRET 0xed7
+#define SFMASK 0x57700      /* AC, RF, NT, IOPL, DF, IF, TF */
 #define G_IMG_LO 0x400000 /* the VMM executable (-no-pie) is mapped at its host addresses */
 #define G_IMG_HI 0x800000
 #define G_AOS 0x800000 /* Typed Alien-S kernel image */
 #define G_AOS_HI 0xc00000
 #define G_POOL 0x2000000 /* physical frame pool: 8192 x 4 KiB, tracked by the kernel bitmap */
 #define POOL_FRAMES 8192
+#define POOL_STATIC_FRAMES 8 /* code, initial A/A2 pages and fixed benchmark frames */
 
 /* Per-domain paging structures. */
 #define G_DOM_A 0x20000 /* PML4 +0, PDPT +0x1000, PD +0x2000, PT +0x3000 */
@@ -60,6 +79,7 @@
 #define CAP0_A 0x100000000 /* generation 1, slot 0 */
 #define LEN_BM 1024
 #define LEN_MBOX 256
+#define MBOX_SHOOT_SAMPLE 80 /* kernel copy of the user translation read by the IPI stub */
 #define LEN_CHAN 1024
 
 /* Virtio-mmio block device and its queue memory. */
@@ -103,6 +123,7 @@
 #define PTE_G 0x100
 #define PTE_OWN 0x200
 #define PTE_NX 0x8000000000000000ULL
+#define PTE_USER_CODE (PTE_P | PTE_U | PTE_A)
 
 /* Descriptor (64 B): handler, flags, then six ABI words. FLAG_USER replaces w0/w1 by the caller's
  * two arguments (rdi/rsi, or cr2/error for a fault). The kind selects the stub's continuation. */
@@ -141,8 +162,8 @@
 #define T_FAULT 0x60 /* descriptor run on a Ring-3 #PF/#GP/#UD of this TCB */
 #define T_PEER 0x68  /* TCB resumed after a K_RESPAWN of this TCB */
 #define T_PCID 0x70
-#define T_ERIP 0x78 /* entry rip/rsp a respawn restores */
-#define T_ERSP 0x80
+#define T_ERIP 0x78 /* entry RIP a respawn restores */
+#define T_ERSP 0x80 /* immutable upper edge of this thread's stack, also its initial RSP */
 #define T_SWTCB 0x88 /* target TCB of this domain's IPC send */
 #define T_CAP0 0x90  /* current boot send handle, supplied in rsi on kernel return */
 #define TCB_SIZE 0x100
@@ -176,7 +197,7 @@
 /* Exit reasons reported through port 0xf4 (rax at exit). */
 #define EXIT_PORT 0xf4
 #define X_FATAL 0x1ff  /* exception record in PC_EXC */
-#define X_BADRET 0x1fe /* a return to a non-canonical user rip was refused (rcx holds it) */
+#define X_BADRET 0x1fe /* an invalid Ring-3 return frame was refused (rcx holds RIP) */
 
 #define IPI_TLB 0x40
 #define IPI_SMP 0x41
@@ -186,6 +207,26 @@
 #define MSG_CRASH (1ULL << 40)
 #define MSG_SECRET (1ULL << 41)
 #define MSG_DATA (1ULL << 42)
+
+#ifndef __ASSEMBLER__
+/* Compile-time invariants for architectural flag masks and stack/guard/kernel-PT geometry. */
+_Static_assert(SFMASK == (0x100u | 0x200u | 0x400u | 0x3000u | 0x4000u | 0x10000u | 0x40000u),
+               "SFMASK must clear exactly TF|IF|DF|IOPL|NT|RF|AC");
+_Static_assert((USER_RFLAGS_SYSRET & SFMASK & ~(0x200u | 0x400u)) == 0,
+               "USER_RFLAGS_SYSRET must clear every SFMASK bit except IF and DF");
+_Static_assert((USER_RFLAGS_SYSRET & 2u) == 2u && USER_RFLAGS == (USER_RFLAGS_SYSRET | 0x10000u),
+               "USER_RFLAGS must require bit 1 and extend USER_RFLAGS_SYSRET with hardware RF only");
+_Static_assert((G_KPT & 0xfffu) == 0 && (G_KSTACK0 & 0xfffu) == 0 && (G_KSTACK1 & 0xfffu) == 0 &&
+                   (G_IST0 & 0xfffu) == 0 && (G_IST1 & 0xfffu) == 0 && (G_IST_STRIDE & 0xfffu) == 0 &&
+                   G_IST_STRIDE >= 0x2000u,
+               "G_KPT, kernel stacks, IST tops and G_IST_STRIDE must be 4 KiB page aligned");
+_Static_assert(G_KPT >= G_VQ + LEN_VQ && G_KPT + 7u * 4096u <= G_IST0_LO &&
+                   G_IST0_LO + 3u * G_IST_STRIDE == G_KSTACK0_GUARD && G_KSTACK0_GUARD + 4096u < G_KSTACK0 &&
+                   G_KSTACK0 <= 0x200000u && G_IST1_LO >= 0x200000u &&
+                   G_IST1_LO + 3u * G_IST_STRIDE == G_KSTACK1_GUARD && G_KSTACK1_GUARD + 4096u < G_KSTACK1 &&
+                   G_KSTACK1 <= G_IMG_LO,
+               "G_KPT, IST stacks/guards and kernel stacks must be strictly disjoint inside low 4 KiB PTs");
+#endif
 #define MSG_MASK ((1ULL << 40) - 1)
 #define CAP_SEND 1
 #define CAP_RECV 2

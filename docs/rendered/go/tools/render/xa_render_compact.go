@@ -2584,7 +2584,8 @@ func xarRenderProgramDispatch(forms any, lang any, annotate any, cases any, docm
 			stats := xarPrescanWithCases(forms_2, cases)
 			stbl00 := xarFixPascalCollisions(alPut(alAt(stats, 7), alCat("__kw_", lang), xarBuildMangle(forms_2, lang, alAt(stats, 7))))
 			stbl0 := xarT11Stbl(stbl00, info, lang)
-			stbl := func() any { if alEqual(lang, "ts") { return xarTsPrescanImports(forms_2, stbl0) }; return stbl0 }()
+			stbl1 := func() any { if alEqual(lang, "ts") { return xarTsPrescanImports(forms_2, stbl0) }; return stbl0 }()
+			stbl := func() any { if alEqual(lang, "rust") { return xarT21PrescanBorfns(forms_2, stbl1, nil) }; return stbl1 }()
 			banner0 := xarRenderBanner(stats, lang)
 			body := xarRenderTopLoopEnv(
 				forms_2,
@@ -2597,7 +2598,7 @@ func xarRenderProgramDispatch(forms any, lang any, annotate any, cases any, docm
 				0,
 				nil,
 			)
-			banner := func() any {
+			banner1 := func() any {
 				if (alEqual(lang, "py") &&
 					(!(alTruthy(xarStrContainsP(banner0, "from __future__ import annotations")))) &&
 					alTruthy(xarPyNeedsFutureAnnP(body, stbl))) {
@@ -2606,6 +2607,7 @@ func xarRenderProgramDispatch(forms any, lang any, annotate any, cases any, docm
 					return banner0
 				}
 			}()
+			banner := func() any { if alEqual(lang, "py") { return alCat(banner1, xarT21PyBorImports(body)) }; return banner1 }()
 			prelude := alCat(xarT11NumPrelude(lang, stbl), xarRenderPrelude(body, lang))
 			out := xarFixBytes(
 				func() any { if (alLen(body) == 0) { return banner }; return alCat(banner, prelude, "\n", body) }(),

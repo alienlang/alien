@@ -1074,7 +1074,7 @@ def xar_sw_bind_params_loop(ps, is_macro, env, stbl, acc_n, acc_t, acc_p, acc_u)
     elif pairp(ps):
         sym_2, has_ty, ty, has_pred, pred = xar_split_typed_param(head(ps))
         nm, env2 = xar_sw_env_alloc_wild(sym_2, env)
-        tys = (xar_sw_render_type(ty, kw, env, stbl) if al_truthy(has_ty) else "Any?")
+        tys = (xar_sw_render_type(xar_t21_bor_erase(ty), kw, env, stbl) if al_truthy(has_ty) else "Any?")
         np = (cons(pred, acc_p) if al_truthy(has_pred) else acc_p)
         nu = (
             cons((nm + ": " + str(ty)), acc_u)

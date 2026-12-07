@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 58 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2621,4 +2621,54 @@ def xa_be_x64_crf_demote_selftest():
         return True
     else:
         raise RuntimeError("x64 selftest: CRF cs->r11 demotion regression")
+
+# Fixture: a framed allocation-free leaf after the forward peephole folded its epilogue reloads of the never-written
+# `r12`/`r13`, behind a prologue `push-i hdr`. It saves `rbx` (reloaded), `r12`, `r13` and a scratch `rbx` copy at
+# `-56` (never read), then guard-traps to rt_err_i64_val.
+# local
+def xa_be_x64_st_dss_nhr_ir(hdr):
+    return [
+        [0, "f_nhr"],
+        [18, 5],
+        [1, 5, 4],
+        [20, hdr],
+        [12, 4, 56],
+        [3, 5, -16, 3],
+        [3, 5, -40, 12],
+        [3, 5, -48, 13],
+        [3, 5, -56, 3],
+        [13, 6, 7],
+        [5, "ne", 1],
+        [2, 3, 5, -16],
+        [1, 4, 5],
+        [19, 5],
+        [21],
+        [0, 1],
+        [1, 7, 6],
+        [9, "rt_err_i64_val"],
+        [75]
+    ]
+
+# Dead-slot-store elimination over xa-be-x64-st-dss-nhr-ir `hdr`: the kept-store flags of slots -40, -48 and -56.
+# local
+def xa_be_x64_st_dss_nhr_kept(hdr):
+    ir = xa_be_x64_st_dss_nhr_ir(hdr)
+    out = xa_be_x64_dss_filter(ir, -8, -1000000000, xa_be_x64_dss_scan(ir, {}), None)
+    return [
+        xa_be_x64_ir_has_exact_op_p(out, [3, 5, -40, 12]),
+        xa_be_x64_ir_has_exact_op_p(out, [3, 5, -48, 13]),
+        xa_be_x64_ir_has_exact_op_p(out, [3, 5, -56, 3])
+    ]
+
+# Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
+# makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
+# them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+def xa_be_x64_dss_nhr_selftest():
+    if (al_equal(xa_be_x64_st_dss_nhr_kept(1515870806), [True, True, None]) and
+        al_equal(xa_be_x64_st_dss_nhr_kept(1515870800), [True, None, None]) and
+        al_equal(xa_be_x64_st_dss_nhr_kept(1515870726), [None, True, None]) and
+        al_equal(xa_be_x64_st_dss_nhr_kept(0), [None, None, None])):
+        return True
+    else:
+        raise RuntimeError("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")
 

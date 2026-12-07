@@ -4985,10 +4985,13 @@ xa_cmod_add_quote_lbl(Lbl, Payload, Qval, Mod) ->
 ))
     end.
 
-%% Pre-registers the quote of one `vec` data entry (both backends normalize data identically); other kinds and labels
-%% already registered leave `mod` unchanged.
+%% Pre-registers the quote of one `vec` or finite `f64` data entry so inlined and parallel references share one object.
 xa_cmod_prereg_quote(Lbl, Kind, Payload, Mod) ->
-    case ((Kind =:= "vec") andalso al_null(xa_cmod_quote_lbl_get(Lbl, Payload, Mod))) of
+    case (((Kind =:= "vec") orelse
+            ((Kind =:= "f64") andalso
+                is_float(Payload) andalso
+                al_null(xa_be_x64_float_special_bits(al_str(Payload))))) andalso
+        al_null(xa_cmod_quote_lbl_get(Lbl, Payload, Mod))) of
         true -> al_cdr(xa_cmod_add_quote_lbl(Lbl, Payload, xa_be_x64_norm_qval(Payload), Mod));
         false -> Mod
     end.

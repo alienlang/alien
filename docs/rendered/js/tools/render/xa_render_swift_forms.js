@@ -1285,7 +1285,7 @@ function xarSwBindParamsLoop(ps, isMacro, env, stbl, accN, accT, accP, accU) {
   } else if (pairp(ps)) {
     const [sym_2, hasTy, ty, hasPred, pred] = xarSplitTypedParam(head(ps));
     const [nm, env2] = xarSwEnvAllocWild(sym_2, env);
-    const tys = (al_truthy(hasTy) ? xarSwRenderType(ty, kw, env, stbl) : "Any?");
+    const tys = (al_truthy(hasTy) ? xarSwRenderType(xarT21BorErase(ty), kw, env, stbl) : "Any?");
     const np = (al_truthy(hasPred) ? cons(pred, accP) : accP);
     const nu = (
       (al_truthy(hasTy) && al_truthy(xarTyIsUniqueP(ty)))

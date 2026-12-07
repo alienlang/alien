@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 91 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9,6 +9,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -820,7 +821,7 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
         10 | 13 => {
             (xav_bitm(xav_i1(ins)), 0, 0, 0)
         }
-        11 | 12 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 137 | 138 | 183 => {
+        11 | 12 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 137 | 138 | 207 | 183 => {
             let b = xav_bitm(xav_i1(ins));
             (b, b, 0, 0)
         }
@@ -1348,7 +1349,7 @@ pub fn xav_rt_nonfx_ret_p(tgt: Val) -> Val {
 pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i64, rsp: i64, framed: bool, nslots: i64, vk: i64, rslots: XaiRslotsMap, r10_alloc: bool, nfx: i64, code_lbls: XaiStrSet, fpm: XaiFpMap) -> Val {
     let op = head(ins);
     match op {
-        38 | 40 | 42 | 56 | 69 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 183 => {
+        38 | 40 | 42 | 56 | 69 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 183 => {
             let d = xav_i1(ins);
             (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
@@ -2212,9 +2213,10 @@ pub fn xav_amir_copy_eq(n: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llis
     }
 }
 
-/// rbp offset of the frame slot that a fixnum guard re-tests right after reloading it, `(2 tr 5 off) (13 tr 7) (5|6 ..)`
-/// ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a
-/// slot holding a tagged value, so raw or uninitialized words stay raw). Nil otherwise.
+/// rbp offset of the frame slot that a fixnum guard tests right after reloading or spilling it, `(2 tr 5 off) (13 tr 7)
+/// (5|6 ..)` or `(3 5 off tr) (13 tr 7) (5|6 ..)` ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the
+/// same proven fixnum as `tr` (applied only to a slot holding a tagged value, so raw or uninitialized words stay raw).
+/// Nil otherwise.
 pub fn xav_fx_guard_slot(imap: XaiInstVec, s: i64, e: i64) -> Val {
     let i0 = al_wrap((e - 1));
     if (al_wrap((i0 - 2)) < s) {
@@ -2222,16 +2224,11 @@ pub fn xav_fx_guard_slot(imap: XaiInstVec, s: i64, e: i64) -> Val {
     } else {
         let ins1 = al_at(imap, al_wrap((i0 - 1)));
         let ins2 = al_at(imap, al_wrap((i0 - 2)));
-        if ((head(ins1) == 13) &&
-            (nth(2, ins1) == 7) &&
-            (head(ins2) == 2) &&
-            (nth(1, ins2) == nth(1, ins1)) &&
-            (!(nth(1, ins2) == 5)) &&
-            (nth(2, ins2) == 5) &&
-            numberp(nth(3, ins2)) &&
-            ((nth(3, ins2) & 7) == 0) &&
-            (nth(3, ins2) <= -16)) {
-            nth(3, ins2)
+        let op2 = head(ins2);
+        let tr = (if ((head(ins1) == 13) && (nth(2, ins1) == 7)) { nth(1, ins1) } else { -1 });
+        let off = (if ((tr < 0) || (tr == 5)) { None } else { (if ((op2 == 2) && (nth(1, ins2) == tr) && (nth(2, ins2) == 5)) { nth(3, ins2) } else { (if ((op2 == 3) && (nth(1, ins2) == 5) && (nth(3, ins2) == tr)) { nth(2, ins2) } else { None }) }) });
+        if (numberp(off) && ((off & 7) == 0) && (off <= -16)) {
+            off
         } else {
             None
         }
@@ -2330,30 +2327,57 @@ pub fn xav_fx_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fa
     }
 }
 
-/// Identify a 64-bit fixnum-constant equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`, proving `r == 0`)
-/// or `(10 r imm)` (`cmpq r, imm32` with `(imm & 7) == 0`, proving `r == sign_ext(imm32)`), followed by `(5|6 "e"|"ne" tgt)`.
-/// On the ZF=1 successor edge (`z-blk`), `r` and every register proven equal to `r` (via `eq0` and intra-block copies)
-/// hold a valid tagged fixnum, returning `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+/// Zero-equality guard shape ending at the jcc `i0` of a block starting at `s`: `(values r pol copies-p)` with the
+/// guarded register `r` (-1 for no shape), the jcc polarity `pol` of its ZF=1-like edge ("e": the jcc target, "ne": the
+/// fallthrough) and whether registers proven equal to `r` share the proof. `(28 r r)` and `(10 r imm)` prove r == 0 or
+/// r == imm on ZF=1; `(140 cc r) (141 r)` (setcc and its zero extension, no flag write between them and the jcc) leave
+/// r = 0 exactly where cc is false: the fallthrough of a jcc on cc itself, or the target of one on its e/ne negation.
+// local
+fn xav_zero_guard_shape(imap: XaiInstVec, s: i64, i0: i64) -> (i64, String, bool) {
+    let cc0 = nth(1, al_at(imap, i0));
+    let ins1 = al_at(imap, al_wrap((i0 - 1)));
+    let op1 = head(ins1);
+    if ((op1 == 28) && numberp(nth(1, ins1)) && (nth(1, ins1) == nth(2, ins1))) {
+        (nth(1, ins1), cc0, true)
+    } else if ((op1 == 10) &&
+        numberp(nth(1, ins1)) &&
+        numberp(nth(2, ins1)) &&
+        (!(f64p(nth(2, ins1)))) &&
+        al_truthy(&(xav_i32_ok_p(nth(2, ins1)))) &&
+        ((nth(2, ins1) & 7) == 0)) {
+        (nth(1, ins1), cc0, true)
+    } else if ((op1 == 141) && numberp(nth(1, ins1)) && (al_wrap((i0 - 2)) >= s)) {
+        let ins2 = al_at(imap, al_wrap((i0 - 2)));
+        let r = nth(1, ins1);
+        if (!((head(ins2) == 140) && stringp(nth(1, ins2)) && (nth(2, ins2) == r))) {
+            (-1, "", None)
+        } else if (cc0 == nth(1, ins2)) {
+            (r, "ne", None)
+        } else if (((cc0 == "e") && (nth(1, ins2) == "ne")) || ((cc0 == "ne") && (nth(1, ins2) == "e"))) {
+            (r, "e", None)
+        } else {
+            (-1, "", None)
+        }
+    } else {
+        (-1, "", None)
+    }
+}
+
+/// Identify a 64-bit fixnum-constant equality branch ending block `[s, e)` (xav-zero-guard-shape: `(28 r r)` proving
+/// `r == 0`, `(10 r imm)` with `(imm & 7) == 0` proving `r == sign_ext(imm32)`, or a zero-extended setcc proving
+/// `r == 0`), followed by `(5|6 "e"|"ne" tgt)`. On that successor edge (`z-blk`), `r` (and, for the compare shapes,
+/// every register proven equal to `r` via `eq0` and intra-block copies) holds a valid tagged fixnum, returning
+/// `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
 pub fn xav_zero_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64, eq0: Val) -> Val {
     let i0 = al_wrap((e - 1));
-    if (i0 < al_wrap((s + 1))) {
+    if ((i0 < al_wrap((s + 1))) || (!((head(al_at(imap, i0)) == 5) || (head(al_at(imap, i0)) == 6)))) {
         (-1, 0)
     } else {
-        let ins0 = al_at(imap, i0);
-        let op0 = head(ins0);
-        let ins1 = al_at(imap, al_wrap((i0 - 1)));
-        let op1 = head(ins1);
-        let r = (if ((op1 == 28) && numberp(nth(1, ins1)) && (nth(1, ins1) == nth(2, ins1))) { nth(1, ins1) } else { (if ((op1 == 10) &&
-            numberp(nth(1, ins1)) &&
-            numberp(nth(2, ins1)) &&
-            (!(f64p(nth(2, ins1)))) &&
-            al_truthy(&(xav_i32_ok_p(nth(2, ins1)))) &&
-            ((nth(2, ins1) & 7) == 0)) { nth(1, ins1) } else { -1 }) });
-        if ((r < 0) || (r >= 16) || (!((op0 == 5) || (op0 == 6)))) {
+        let (r, cc, copies_p) = xav_zero_guard_shape(imap, s, i0);
+        if ((r < 0) || (r >= 16)) {
             (-1, 0)
         } else {
-            let cc = nth(1, ins0);
-            let tgt = nth(2, ins0);
+            let tgt = nth(2, al_at(imap, i0));
             let tk = xav_lbl_key(tgt);
             let z_blk = (if (cc == "ne") { if (al_truthy(&(xav_trap_label_p(tgt))) || (l2b.contains_key(tk) && (!(l2b.get(tk) == fall_blk)))) {
                 fall_blk
@@ -2362,6 +2386,8 @@ pub fn xav_zero_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, 
             } } else { (if (cc == "e") { (if (l2b.contains_key(tk) && (!(l2b.get(tk) == fall_blk))) { l2b.get(tk) } else { -1 }) } else { -1 }) });
             if (z_blk < 0) {
                 (-1, 0)
+            } else if (!al_truthy(&(copies_p))) {
+                (z_blk, xav_bitm(r))
             } else {
                 let vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 1)), xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
                 let v1 = al_map_get_or(vids, r, r);

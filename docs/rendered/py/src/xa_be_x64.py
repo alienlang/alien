@@ -1024,7 +1024,8 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             return 2
         elif (al_equal(rt_name, "rt_fbip_vec_set") or
             al_equal(rt_name, "rt_fbip_map_put") or
-            al_equal(rt_name, "rt_fbip_ffi_read_f64_vec_into")):
+            al_equal(rt_name, "rt_fbip_ffi_read_f64_vec_into") or
+            al_equal(rt_name, "rt_ffi_f64_dot_ptr_u")):
             return 3
         elif (al_equal(rt_name, "rt_ffi_leb128_dec_bmi2") or al_equal(rt_name, "rt_ffi_leb128_enc_bmi2")):
             return 5
@@ -2884,7 +2885,18 @@ def xa_be_x64_load_const_reg(op, reg, box_int_p, data_map, st):
                 return xa_be_x64_emit([16, reg, lbl], st1)
             elif al_equal(kind, "f64"):
                 s = (f64_to_str(payload) if f64p(payload) else str(payload))
-                return xa_be_x64_load_const_reg([sym("imm-f"), s], reg, box_int_p, data_map, st)
+                if (f64p(payload) and (xa_be_x64_float_special_bits(s) is None)):
+                    pair = xa_be_x64_data_quote(kind, a1, payload, nth(2, st))
+                    lbl = xa_obj_sym("xq_", head(pair), tail(pair))
+                    st1 = [nth(0, st), nth(1, st), tail(pair)]
+                    if al_truthy(box_int_p):
+                        return xa_be_x64_emit([16, reg, lbl], st1)
+                    else:
+                        __th_1 = st1
+                        __th_2 = xa_be_x64_emit([16, reg, lbl], __th_1)
+                        return xa_be_x64_emit([2, reg, reg, 3], __th_2)
+                else:
+                    return xa_be_x64_load_const_reg([sym("imm-f"), s], reg, box_int_p, data_map, st)
             elif (al_equal(kind, "u8-vec") or al_equal(kind, "i32-vec") or al_equal(kind, "i64-vec")):
                 lp = xa_be_x64_new_data_lbl("xbx_dtv_", st)
                 lbl = head(lp)

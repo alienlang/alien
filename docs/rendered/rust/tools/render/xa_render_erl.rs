@@ -10,6 +10,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -872,7 +873,11 @@ pub fn xar_erl_bind_params_ex(ps: Val, is_macro: Val, env: Val, stbl: Val, acc_n
         } else {
             let (sym_2, has_ty, ty, has_pred, pred) = xar_split_typed_param(head(ps));
             let (nm, env2) = xar_erl_alloc_var(sym_2, env);
-            let tys = (if al_truthy(&(has_ty)) { xar_erl_render_type(ty, env, stbl, None) } else { None });
+            let tys = if al_truthy(&(has_ty)) {
+                xar_erl_render_type(xar_t21_bor_erase(ty), env, stbl, None)
+            } else {
+                None
+            };
             let nacc_p = (if al_truthy(&(has_pred)) { cons(pred, acc_p) } else { acc_p });
             let nacc_u = if (al_truthy(&(has_ty)) && al_truthy(&(xar_ty_is_unique_p(ty)))) {
                 cons(concat(nm, ": ", ty.to_string()), acc_u)

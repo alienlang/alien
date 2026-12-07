@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -915,7 +915,7 @@ func xaAirLStepCondClause(cls any, env any, inTail any, wantMv any, jblk any, jc
 	}
 }
 
-// Return t when `rt-name` is one of the 10 scalar FFI builtins lowered inline to AIR-L.
+// Return t when `rt-name` is one of the 13 scalar FFI builtins lowered inline to AIR-L.
 func xaAirLFfiInlineP(rtName any) any {
 	return (alEqual(rtName, "rt_ffi_ptr_add") ||
 		alEqual(rtName, "rt_ffi_read_i64") ||
@@ -926,7 +926,10 @@ func xaAirLFfiInlineP(rtName any) any {
 		alEqual(rtName, "rt_ffi_write_i32") ||
 		alEqual(rtName, "rt_ffi_read_u8") ||
 		alEqual(rtName, "rt_ffi_write_u8") ||
-		alEqual(rtName, "rt_ffi_write_f64"))
+		alEqual(rtName, "rt_ffi_read_u32_be") ||
+		alEqual(rtName, "rt_ffi_write_u32_be") ||
+		alEqual(rtName, "rt_ffi_read_u64_be") ||
+		alEqual(rtName, "rt_ffi_write_u64_be"))
 }
 
 // Shared helper: convert the fixnum-sum result `(sum . st)` from `xa-air-l-emit-ffi-addr-guard` into a
@@ -1165,10 +1168,11 @@ func xaAirLEmitFfiColdJoin(rtName any, vnames any, bCold any, bJoin any, st any)
 	return alCons(alHead(resr), xaAirLOpenBlk(bJoin, []any{[]any{alHead(resr), "val", nil}}, nil, alTail(resr)))
 }
 
-// Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_write_i32`) to inline AIR-L.
+// Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_read_u32_be`, `rt_ffi_write_i32`, `rt_ffi_write_u32_be`) to inline AIR-L.
 // local
 func xaAirLEmitFfiI32(rtName any, pv any, offv any, vnames any, bCold any, bJoin any, st0 any) any {
-	if alEqual(rtName, "rt_ffi_write_i32") {
+	if (alEqual(rtName, "rt_ffi_write_i32") || alEqual(rtName, "rt_ffi_write_u32_be")) {
+		beP := alEqual(rtName, "rt_ffi_write_u32_be")
 		gr := xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
 		vr := xaAirLEmitFfiValGuard(nth(2, vnames), nil, bCold, nth(3, gr))
 		iv := xaAirLEmit1(
@@ -1178,20 +1182,32 @@ func xaAirLEmitFfiI32(rtName any, pv any, offv any, vnames any, bCold any, bJoin
 			[]any{[]any{alSym("var"), alHead(vr)}, []any{alSym("imm-i"), 3}},
 			alTail(vr),
 		)
-		adj := xaAirLEmit1(
-			"ffa",
-			"i64",
-			"l.add",
-			[]any{[]any{alSym("var"), alHead(iv)}, []any{alSym("imm-i"), 2147483648}},
-			alTail(iv),
-		)
-		ok := xaAirLEmit1(
-			"ffq",
-			"b1",
-			"l.ule",
-			[]any{[]any{alSym("var"), alHead(adj)}, []any{alSym("imm-i"), 6442450943}},
-			alTail(adj),
-		)
+		ok := func() any {
+			if alTruthy(beP) {
+				return xaAirLEmit1(
+					"ffq",
+					"b1",
+					"l.ule",
+					[]any{[]any{alSym("var"), alHead(iv)}, []any{alSym("imm-i"), 4294967295}},
+					alTail(iv),
+				)
+			} else {
+				adj := xaAirLEmit1(
+					"ffa",
+					"i64",
+					"l.add",
+					[]any{[]any{alSym("var"), alHead(iv)}, []any{alSym("imm-i"), 2147483648}},
+					alTail(iv),
+				)
+				return xaAirLEmit1(
+					"ffq",
+					"b1",
+					"l.ule",
+					[]any{[]any{alSym("var"), alHead(adj)}, []any{alSym("imm-i"), 6442450943}},
+					alTail(adj),
+				)
+			}
+		}()
 		bok := xaAirLFreshBlk("ffok_", alTail(ok))
 		st1 := xaAirLCloseBlk(
 			xaAirMkTerm(
@@ -1207,13 +1223,14 @@ func xaAirLEmitFfiI32(rtName any, pv any, offv any, vnames any, bCold any, bJoin
 			alTail(bok),
 		)
 		bo := xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), xaAirLOpenBlk(alHead(bok), nil, nil, st1))
-		wv := xaAirLEmit1(
+		wv0 := xaAirLEmit1(
 			"ffw",
 			"i32",
 			"l.trunc",
 			[]any{[]any{alSym("imm-type"), "i32"}, []any{alSym("var"), alHead(iv)}},
 			nth(2, bo),
 		)
+		wv := func() any { if alTruthy(beP) { return xaAirLEmit1("ffbs", "i32", "l.bswap", []any{[]any{alSym("var"), alHead(wv0)}}, alTail(wv0)) }; return wv0 }()
 		sts := xaAirLEmit0(
 			"l.storex",
 			[]any{
@@ -1238,9 +1255,10 @@ func xaAirLEmitFfiI32(rtName any, pv any, offv any, vnames any, bCold any, bJoin
 		)
 		return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
 	} else {
+		beP := alEqual(rtName, "rt_ffi_read_u32_be")
 		gr := xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
 		bo := xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), nth(3, gr))
-		wr := xaAirLEmit1(
+		wr0 := xaAirLEmit1(
 			"ffw",
 			"i32",
 			"l.loadx",
@@ -1253,6 +1271,7 @@ func xaAirLEmitFfiI32(rtName any, pv any, offv any, vnames any, bCold any, bJoin
 			},
 			nth(2, bo),
 		)
+		wr := func() any { if alTruthy(beP) { return xaAirLEmit1("ffbs", "i32", "l.bswap", []any{[]any{alSym("var"), alHead(wr0)}}, alTail(wr0)) }; return wr0 }()
 		exop := func() any { if alEqual(rtName, "rt_ffi_read_i32") { return "l.sext" }; return "l.zext" }()
 		xr := xaAirLEmit1(
 			"ffz",
@@ -1289,7 +1308,132 @@ func xaAirLEmitFfiI32(rtName any, pv any, offv any, vnames any, bCold any, bJoin
 	}
 }
 
-// Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read/write-i32/u32`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+// Lower big-endian 64-bit unsigned FFI ops (`rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L with `l.bswap`.
+// local
+func xaAirLEmitFfiU64Be(rtName any, pv any, offv any, vnames any, bCold any, bJoin any, st0 any) any {
+	if alEqual(rtName, "rt_ffi_write_u64_be") {
+		gr := xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
+		vr := xaAirLEmitFfiValGuard(nth(2, vnames), nil, bCold, nth(3, gr))
+		ok := xaAirLEmit1(
+			"ffq",
+			"b1",
+			"l.ge",
+			[]any{[]any{alSym("var"), alHead(vr)}, []any{alSym("imm-i"), 0}},
+			alTail(vr),
+		)
+		bok := xaAirLFreshBlk("ffok_", alTail(ok))
+		st1 := xaAirLCloseBlk(
+			xaAirMkTerm(
+				"br",
+				[]any{
+					[]any{alSym("var"), alHead(ok)},
+					[]any{alSym("blk-ref"), alHead(bok), nil},
+					[]any{alSym("blk-ref"), bCold, nil},
+				},
+				nil,
+				nil,
+			),
+			alTail(bok),
+		)
+		bo := xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), xaAirLOpenBlk(alHead(bok), nil, nil, st1))
+		iv := xaAirLEmit1(
+			"ffi",
+			"i64",
+			"l.shr",
+			[]any{[]any{alSym("var"), alHead(vr)}, []any{alSym("imm-i"), 3}},
+			nth(2, bo),
+		)
+		sw := xaAirLEmit1("ffbs", "i64", "l.bswap", []any{[]any{alSym("var"), alHead(iv)}}, alTail(iv))
+		sts := xaAirLEmit0(
+			"l.storex",
+			[]any{
+				[]any{alSym("imm-type"), "i64"},
+				[]any{alSym("var"), nth(0, bo)},
+				[]any{alSym("var"), nth(1, bo)},
+				[]any{alSym("imm-i"), 1},
+				[]any{alSym("imm-i"), 0},
+				[]any{alSym("var"), alHead(sw)},
+			},
+			alTail(sw),
+		)
+		nr := xaAirLEmitNil(sts)
+		stf := xaAirLCloseBlk(
+			xaAirMkTerm(
+				"jump",
+				[]any{[]any{alSym("blk-ref"), bJoin, []any{[]any{alSym("var"), alHead(nr)}}}},
+				nil,
+				nil,
+			),
+			alTail(nr),
+		)
+		return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
+	} else {
+		gr := xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
+		bo := xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), nth(3, gr))
+		raw0 := xaAirLEmit1(
+			"ffv",
+			"i64",
+			"l.loadx",
+			[]any{
+				[]any{alSym("imm-type"), "i64"},
+				[]any{alSym("var"), nth(0, bo)},
+				[]any{alSym("var"), nth(1, bo)},
+				[]any{alSym("imm-i"), 1},
+				[]any{alSym("imm-i"), 0},
+			},
+			nth(2, bo),
+		)
+		raw := xaAirLEmit1("ffbs", "i64", "l.bswap", []any{[]any{alSym("var"), alHead(raw0)}}, alTail(raw0))
+		fits := xaAirLEmit1(
+			"ffq",
+			"b1",
+			"l.ult",
+			[]any{[]any{alSym("var"), alHead(raw)}, []any{alSym("imm-i"), 1152921504606846976}},
+			alTail(raw),
+		)
+		bok := xaAirLFreshBlk("ffok_", alTail(fits))
+		st1 := xaAirLCloseBlk(
+			xaAirMkTerm(
+				"br",
+				[]any{
+					[]any{alSym("var"), alHead(fits)},
+					[]any{alSym("blk-ref"), alHead(bok), nil},
+					[]any{alSym("blk-ref"), bCold, nil},
+				},
+				nil,
+				nil,
+			),
+			alTail(bok),
+		)
+		sh := xaAirLEmit1(
+			"ffh",
+			"i64",
+			"l.shl",
+			[]any{[]any{alSym("var"), alHead(raw)}, []any{alSym("imm-i"), 3}},
+			xaAirLOpenBlk(alHead(bok), nil, nil, st1),
+		)
+		fwr := xaAirLEmit1Attrs(
+			"ffx",
+			"val",
+			"l.fix.word",
+			[]any{[]any{alSym("var"), alHead(sh)}},
+			[]any{[]any{"tag0", true}},
+			alTail(sh),
+		)
+		stf := xaAirLCloseBlk(
+			xaAirMkTerm(
+				"jump",
+				[]any{[]any{alSym("blk-ref"), bJoin, []any{[]any{alSym("var"), alHead(fwr)}}}},
+				nil,
+				nil,
+			),
+			alTail(fwr),
+		)
+		return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
+	}
+}
+
+// Lower scalar integer FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read/write-i32/u32`, `ffi-read/write-u32/u64-be`, `ffi-read/write-u8`) to inline AIR-L fast paths,
 // using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
 func xaAirLEmitFfiScalar(rtName any, vnames any, st any) any {
 	bc := xaAirLFreshBlk("ffcl_", st)
@@ -1301,8 +1445,12 @@ func xaAirLEmitFfiScalar(rtName any, vnames any, st any) any {
 	offv := nth(1, vnames)
 	if (alEqual(rtName, "rt_ffi_read_i32") ||
 		alEqual(rtName, "rt_ffi_read_u32") ||
-		alEqual(rtName, "rt_ffi_write_i32")) {
+		alEqual(rtName, "rt_ffi_write_i32") ||
+		alEqual(rtName, "rt_ffi_read_u32_be") ||
+		alEqual(rtName, "rt_ffi_write_u32_be")) {
 		return xaAirLEmitFfiI32(rtName, pv, offv, vnames, bCold, bJoin, st0)
+	} else if (alEqual(rtName, "rt_ffi_read_u64_be") || alEqual(rtName, "rt_ffi_write_u64_be")) {
+		return xaAirLEmitFfiU64Be(rtName, pv, offv, vnames, bCold, bJoin, st0)
 	} else if alEqual(rtName, "rt_ffi_ptr_add") {
 		gr := xaAirLEmitFfiAddrGuard(pv, offv, true, bCold, st0)
 		fwr := xaAirLEmit1Attrs(
@@ -1472,136 +1620,6 @@ func xaAirLEmitFfiScalar(rtName any, vnames any, st any) any {
 				nil,
 			),
 			alTail(fwr),
-		)
-		return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
-	} else if alEqual(rtName, "rt_ffi_write_f64") {
-		gr := xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
-		wvr := xaAirLEmit1("fvw", "i64", "l.val.bits", []any{[]any{alSym("var"), nth(2, vnames)}}, nth(3, gr))
-		vtg := xaAirLEmit1(
-			"fvt",
-			"i64",
-			"l.and",
-			[]any{[]any{alSym("var"), alHead(wvr)}, []any{alSym("imm-i"), 7}},
-			alTail(wvr),
-		)
-		vok1 := xaAirLEmit1(
-			"fv1",
-			"b1",
-			"l.eq",
-			[]any{[]any{alSym("var"), alHead(vtg)}, []any{alSym("imm-i"), 5}},
-			alTail(vtg),
-		)
-		bv1 := xaAirLFreshBlk("ffvf_", alTail(vok1))
-		st1o := xaAirLOpenBlk(
-			alHead(bv1),
-			nil,
-			nil,
-			xaAirLCloseBlk(
-				xaAirMkTerm(
-					"br",
-					[]any{
-						[]any{alSym("var"), alHead(vok1)},
-						[]any{alSym("blk-ref"), alHead(bv1), nil},
-						[]any{alSym("blk-ref"), bCold, nil},
-					},
-					nil,
-					nil,
-				),
-				alTail(bv1),
-			),
-		)
-		hoff := xaAirLEmit1(
-			"fvo",
-			"i64",
-			"l.sub",
-			[]any{[]any{alSym("var"), alHead(wvr)}, []any{alSym("imm-i"), 5}},
-			st1o,
-		)
-		hp := xaAirLEmit1Attrs(
-			"fvhp",
-			"ptr",
-			"l.i64.to.ptr",
-			[]any{[]any{alSym("var"), alHead(hoff)}},
-			[]any{[]any{"cap", "ffi"}},
-			alTail(hoff),
-		)
-		hdr := xaAirLEmit1(
-			"fvh",
-			"i64",
-			"l.load",
-			[]any{
-				[]any{alSym("imm-type"), "i64"},
-				[]any{alSym("var"), alHead(hp)},
-				[]any{alSym("imm-i"), 0},
-			},
-			alTail(hp),
-		)
-		sub := xaAirLEmit1(
-			"fvs",
-			"i64",
-			"l.and",
-			[]any{[]any{alSym("var"), alHead(hdr)}, []any{alSym("imm-i"), 248}},
-			alTail(hdr),
-		)
-		vok2 := xaAirLEmit1(
-			"fv2",
-			"b1",
-			"l.eq",
-			[]any{[]any{alSym("var"), alHead(sub)}, []any{alSym("imm-i"), 216}},
-			alTail(sub),
-		)
-		bv2 := xaAirLFreshBlk("ffvf2_", alTail(vok2))
-		st2o := xaAirLOpenBlk(
-			alHead(bv2),
-			nil,
-			nil,
-			xaAirLCloseBlk(
-				xaAirMkTerm(
-					"br",
-					[]any{
-						[]any{alSym("var"), alHead(vok2)},
-						[]any{alSym("blk-ref"), alHead(bv2), nil},
-						[]any{alSym("blk-ref"), bCold, nil},
-					},
-					nil,
-					nil,
-				),
-				alTail(bv2),
-			),
-		)
-		payld := xaAirLEmit1(
-			"fvf",
-			"f64",
-			"l.load",
-			[]any{
-				[]any{alSym("imm-type"), "f64"},
-				[]any{alSym("var"), alHead(hp)},
-				[]any{alSym("imm-i"), 8},
-			},
-			st2o,
-		)
-		bo := xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), alTail(payld))
-		sts := xaAirLEmit0(
-			"l.storex",
-			[]any{
-				[]any{alSym("imm-type"), "f64"},
-				[]any{alSym("var"), nth(0, bo)},
-				[]any{alSym("var"), nth(1, bo)},
-				[]any{alSym("imm-i"), 1},
-				[]any{alSym("imm-i"), 0},
-				[]any{alSym("var"), alHead(payld)},
-			},
-			nth(2, bo),
-		)
-		nr := xaAirLEmitNil(sts)
-		stf := xaAirLCloseBlk(
-			xaAirMkTerm(
-				"jump",
-				[]any{[]any{alSym("blk-ref"), bJoin, []any{[]any{alSym("var"), alHead(nr)}}}},
-				nil,
-				nil,
-			),
-			alTail(nr),
 		)
 		return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
 	} else {

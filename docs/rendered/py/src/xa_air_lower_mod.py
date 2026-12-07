@@ -3243,7 +3243,19 @@ def xa_air_l_rcc_known_f64_p(e, fpar, fn_sigs):
                                         al_equal(hn, "f64-vec-ref") or
                                         (
                                             al_equal(hn, "f32-vec-ref") or
-                                            (al_equal(hn, "f64-vec-dot") or (al_equal(hn, "f32-vec-dot") or al_equal(hn, "f32-vec-dot-at")))
+                                            (
+                                                al_equal(hn, "f64-vec-dot") or
+                                                (
+                                                    al_equal(hn, "ffi-read-f64") or
+                                                    (
+                                                        al_equal(hn, "ffi-read-f32") or
+                                                        (
+                                                            al_equal(hn, "ffi-f64-dot-ptr") or
+                                                            (al_equal(hn, "f32-vec-dot") or al_equal(hn, "f32-vec-dot-at"))
+                                                        )
+                                                    )
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -3402,7 +3414,13 @@ def xa_air_l_rcc_uses_ok_p(stk, p, rraw, fpar, pm, fn_sigs):
 # (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
 def xa_air_l_rcc_fset_p(hn, args, fn_sigs):
     return (
-        (al_equal(hn, "f64-vec-set") or al_equal(hn, "f32-vec-set")) and
+        (
+            al_equal(hn, "f64-vec-set") or
+            (
+                al_equal(hn, "f32-vec-set") or
+                (al_equal(hn, "ffi-write-f64") or al_equal(hn, "ffi-write-f32"))
+            )
+        ) and
         (
             al_bool((not al_truthy(xa_sb_has_p(hn, fn_sigs)))) and
             (
