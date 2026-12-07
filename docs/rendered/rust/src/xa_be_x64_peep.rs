@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1243,6 +1243,52 @@ pub fn xa_be_x64_peep_fold_leasib_load(ins: Val, ins1: Val) -> Val {
     }
 }
 
+/// Return true when `(1 d s)` immediately precedes `(7 tgt)`, `(8 tgt)`, or `(0 tgt)` (past markers) whose
+/// precomputed `pred-m` entry relies on that copy edge (including post-`subst-ins` `copy-root` sources), so
+/// rewriting `(1 d s)` to `(4 d sc)` would break R1 copy tracking.
+// local
+fn xa_be_x64_peep_pred_copy_p(d: i64, s: i64, xs: Val, copy_m: Val, back_m: Val) -> Val {
+    if (xs.is_none() || (!vecp(back_m)) || (back_m.len() <= 1)) {
+        None
+    } else if al_truthy(&({
+        let op = head(head(xs));
+        ((op == 51) || (op == 191))
+    })) {
+        xa_be_x64_peep_pred_copy_p(d, s, tail(xs), copy_m, back_m)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let pm = back_m[1];
+        if (!pm.is_none()) {
+            if ((op == 7) || (op == 8) || (op == 0)) {
+                {
+                    let fact = pm.get(head(tail(ins)));
+                    if pairp(fact) {
+                        if al_eq(head(fact), sym("copy")) {
+                            {
+                                let fd = head(tail(fact));
+                                let fs = tail(tail(fact));
+                                (
+                                    ((fd == d) && ((fs == s) || (xa_be_x64_peep_copy_root(fs, copy_m, 4) == s))) ||
+                                    ((op == 0) && ((fs == d) && ((fd == s) || (xa_be_x64_peep_copy_root(fd, copy_m, 4) == s))))
+                                )
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
 /// Return true when register `d` feeds a nearby fixnum tag guard (`or`/`test`/`and` with 7) before being
 /// overwritten or crossing control flow, so `(1 d s)` keeps its copy link for R1 verification.
 // local
@@ -2335,7 +2381,8 @@ pub fn xa_be_x64_peep_arm_1(ins: Val, r1: Val, ref_m: Val, safe_slot_min: Val, h
         (!(d == 5)) &&
         numberp(sc) &&
         al_truthy(&(xa_be_x64_i32_fits(sc))) &&
-        (!(al_truthy(&(xa_be_x64_peep_feeds_fx_guard_p(d, r1, 4)))))) {
+        (!(al_truthy(&(xa_be_x64_peep_feeds_fx_guard_p(d, r1, 4))))) &&
+        (!(al_truthy(&(xa_be_x64_peep_pred_copy_p(d, s, r1, copy_m, back_m)))))) {
         xa_be_x64_peep_run_ex(cons(vec![4, d, sc], r1), ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
     } else if ((!(d == 4)) &&
         (!(s == 4)) &&
