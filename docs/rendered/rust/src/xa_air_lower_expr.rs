@@ -290,7 +290,7 @@ pub fn xa_air_l_eval_call_control(hd: Val, hn: Val, argc: Val, args: Val, env: V
             let thn_b = head(brt);
             let bre = xa_air_l_fresh_blk("els_", tail(brt));
             let els_b = head(bre);
-            let st1 = tail(bre);
+            let st1 = xa_air_opt_kb_sp_guard(tst, env, thn_b, tail(bre));
             xa_air_l_eval_cond(
                 tst,
                 env,
@@ -1571,7 +1571,7 @@ fn xa_air_l_cont_args_next(vres: Val, fr: Val, rem: Val, st: Val) -> Val {
     let cdata = nth(5, fr);
     let last_vs = nth(6, fr);
     if todo.is_none() {
-        xa_air_l_finish_args(ctag, cdata, xa_append_fast(reverse(done), last_vs), env, rem, st)
+        xa_air_opt_kb_sp_call(ctag, cdata, xa_append_fast(reverse(done), last_vs), env, rem, st)
     } else {
         xa_air_l_eval(head(todo), env, None, 1, cons(vec![sym("args-next"), tail(todo), env, done, ctag, cdata, last_vs], rem), st)
     }
@@ -1759,7 +1759,13 @@ fn xa_air_l_cont_cond_val(vres: Val, fr: Val, rem: Val, st: Val) -> Val {
     let env = nth(3, fr);
     let rsym = (if (xa_list_len(fr) > 4) { nth(4, fr) } else { None });
     let okind = (if (xa_list_len(fr) > 5) { nth(5, fr) } else { None });
-    let rc = xa_air_l_emit1("c", "b1", "h.null?", vec![vec![sym("var"), tv]], st);
+    let rc = xa_air_l_emit1(
+        "c",
+        "b1",
+        "h.null?",
+        vec![vec![sym("var"), tv]],
+        xa_air_opt_kb_sp_narrow(tv, tb, fb, st)
+    );
     let st1 = xa_air_l_close_blk(xa_air_l_br_term(head(rc), fb, tb, tail(rc)), tail(rc));
     let rinfo = (if ((!rsym.is_none()) && (!okind.is_none())) { vec![tb, rsym, tv, okind] } else { None });
     xa_air_l_cont(vec![sym("cond-done"), rinfo, true, true, env, env], rem, st1)
@@ -1774,7 +1780,13 @@ fn xa_air_l_cont_cond_null(vres: Val, fr: Val, rem: Val, st: Val) -> Val {
     let env = nth(3, fr);
     let rsym = (if (xa_list_len(fr) > 4) { nth(4, fr) } else { None });
     let okind = (if (xa_list_len(fr) > 5) { nth(5, fr) } else { None });
-    let rc = xa_air_l_emit1("c", "b1", "h.null?", vec![vec![sym("var"), tv]], st);
+    let rc = xa_air_l_emit1(
+        "c",
+        "b1",
+        "h.null?",
+        vec![vec![sym("var"), tv]],
+        xa_air_opt_kb_sp_narrow(tv, fb, tb, st)
+    );
     let st1 = xa_air_l_close_blk(xa_air_l_br_term(head(rc), tb, fb, tail(rc)), tail(rc));
     let rinfo = (if ((!rsym.is_none()) && (!okind.is_none())) { vec![fb, rsym, tv, okind] } else { None });
     xa_air_l_cont(vec![sym("cond-done"), rinfo, true, true, env, env], rem, st1)
@@ -2856,6 +2868,8 @@ pub fn xa_air_l_cont(vres: Val, kstk: Val, st: Val) -> Val {
             xa_air_l_cont_catch_end(vres, fr, rem, st)
         } else if al_eq(tag, sym("ret-val-done")) {
             xa_air_l_cont_ret_val_done(vres, rem, st)
+        } else if al_eq(tag, sym("sp-call")) {
+            xa_air_opt_kb_sp_call_done(vres, fr, rem, st)
         } else if al_eq(tag, sym("plain-vec-p")) {
             xa_air_l_emit_plain_vec_p(nth(1, vres), nth(1, fr), nth(2, fr), rem, st)
         } else if al_eq(tag, sym("raw-struct-p")) {
