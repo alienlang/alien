@@ -40,53 +40,51 @@
                          (c/dwtable-total-rows base)
                          th)))
 
-  ;; Schema compatibility check between table schema and incoming stripe column count/types.
+  ;; Schema compatibility and row-length check between table schema and one chunk (fail-closed!).
   (def- stripe-cols-match-p ((sc s/DwSchema) (ch c/DwChunk) (i i64) (nc i64)) -> bool
     (if (fx>= i nc) t
       (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) i)))
             (cc (pvec-ref (c/dwchunk-cols ch) i)))
-        (let ((ok (match ty
-                    (s/DwI64 (match cc ((c/ChunkI64 _ _) t) (_ nil)))
-                    (s/DwI32 (match cc ((c/ChunkI32 _ _) t) (_ nil)))
-                    (s/DwDate32 (match cc ((c/ChunkI32 _ _) t) (_ nil)))
-                    (s/DwTsUs (match cc ((c/ChunkI64 _ _) t) (_ nil)))
-                    (s/DwF64 (match cc ((c/ChunkF64 _ _) t) (_ nil)))
-                    (s/DwF32 (match cc ((c/ChunkF32 _ _) t) (_ nil)))
-                    (s/DwBool (match cc ((c/ChunkBool _ _) t) (_ nil)))
-                    (s/DwStrDict (match cc ((c/ChunkStrDict _ _ _) t) (_ nil)))
-                    (s/DwStrView (match cc ((c/ChunkStrView _ _ _ _) t) (_ nil)))
-                    (s/DwBytes (match cc ((c/ChunkBytes _ _ _) t) (_ nil)))
-                    (_ t))))
+        (let ((ok (and (fx= (c/dw-col-len cc) (c/dwchunk-rows ch))
+                       (match ty
+                         (s/DwI64 (match cc ((c/ChunkI64 _ _) t) (_ nil)))
+                         (s/DwI32 (match cc ((c/ChunkI32 _ _) t) (_ nil)))
+                         (s/DwDate32 (match cc ((c/ChunkI32 _ _) t) (_ nil)))
+                         (s/DwTsUs (match cc ((c/ChunkI64 _ _) t) (_ nil)))
+                         ((s/DwDec64 _) (match cc ((c/ChunkI64 _ _) t) (_ nil)))
+                         (s/DwF64 (match cc ((c/ChunkF64 _ _) t) (_ nil)))
+                         (s/DwF32 (match cc ((c/ChunkF32 _ _) t) (_ nil)))
+                         (s/DwBool (match cc ((c/ChunkBool _ _) t) (_ nil)))
+                         (s/DwStrDict (match cc ((c/ChunkStrDict _ _ _) t) (_ nil)))
+                         (s/DwStrView (match cc ((c/ChunkStrView _ _ _ _) t) (_ nil)))
+                         (s/DwBytes (match cc ((c/ChunkBytes _ _ _) t) (_ nil)))
+                         ((s/DwFixedF32 dim) (match cc ((c/ChunkFixedF32 d _ _) (fx= d dim)) (_ nil)))
+                         (s/DwListI64 (match cc ((c/ChunkListI64 _ _ _) t) (_ nil)))
+                         (_ nil)))))
           (if ok (stripe-cols-match-p sc ch (fx+ i 1) nc) nil)))))
 
-  (def- stripe-compat-p ((sc s/DwSchema) (st c/DwStripe)) -> bool
-    (let ((chs (c/dwstripe-chunks st)) (nc (s/dw-schema-col-count sc)))
-      (if (fx= (pvec-len chs) 0) t
-        (let ((c0 (pvec-ref chs 0)))
-          (and (fx= (pvec-len (c/dwchunk-cols c0)) nc)
-               (stripe-cols-match-p sc c0 0 nc))))))
+  ;; Verify every chunk in a stripe matches schema column count/types/lengths and sums to stripe row count.
+  (def- chunks-compat-lp ((sc s/DwSchema) (chs (pvec c/DwChunk)) (ci i64) (nch i64) (nc i64)
+                          (sum-rows i64) (expected-rows i64)) -> bool
+    (if (fx>= ci nch) (fx= sum-rows expected-rows)
+      (let* ((c0 (pvec-ref chs ci)) (cr (c/dwchunk-rows c0)))
+        (if (and (fx>= cr 0) (fx<= cr (fx- expected-rows sum-rows))
+                 (fx= (pvec-len (c/dwchunk-cols c0)) nc)
+                 (stripe-cols-match-p sc c0 0 nc))
+          (chunks-compat-lp sc chs (fx+ ci 1) nch nc (fx+ sum-rows cr) expected-rows)
+          nil))))
 
+  ;; Fail-closed check that an incoming stripe has non-negative row count and all chunks match schema and row sum.
+  (def- stripe-compat-p ((sc s/DwSchema) (st c/DwStripe)) -> bool
+    (let ((chs (c/dwstripe-chunks st)) (nc (s/dw-schema-col-count sc)) (sr (c/dwstripe-rows st)))
+      (and (fx>= sr 0)
+           (chunks-compat-lp sc chs 0 (pvec-len chs) nc 0 sr))))
+
+  ;; Append all stripes from src[i..n) onto dst.
   (def- append-stripes-pv ((src (pvec c/DwStripe)) (i i64) (n i64) (dst (pvec c/DwStripe))) -> (pvec c/DwStripe)
     (if (fx>= i n) dst (append-stripes-pv src (fx+ i 1) n (pvec-push dst (pvec-ref src i)))))
 
-  (def- collect-delta-chunks ((sts (pvec c/DwStripe)) (si i64) (ns i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx>= si ns) acc
-      (let ((chs (c/dwstripe-chunks (pvec-ref sts si))))
-        (collect-delta-chunks sts (fx+ si 1) ns (append-chunks-pv chs 0 (pvec-len chs) acc)))))
-
-  (def- append-chunks-pv ((chs (pvec c/DwChunk)) (i i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx>= i n) acc (append-chunks-pv chs (fx+ i 1) n (pvec-push acc (pvec-ref chs i)))))
-
-  (def- slice-chunks-pv ((chs (pvec c/DwChunk)) (lo i64) (hi i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx>= lo hi) acc (slice-chunks-pv chs (fx+ lo 1) hi (pvec-push acc (pvec-ref chs lo)))))
-
-  (def- pack-chunks->stripes ((sc s/DwSchema) (chs (pvec c/DwChunk)) (i i64) (n i64)
-                              (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
-    (if (fx>= i n) acc
-      (let* ((end (let ((e (fx+ i 32))) (if (fx> e n) n e)))
-             (sub (slice-chunks-pv chs i end (pvec-empty))))
-        (pack-chunks->stripes sc chs end n (pvec-push acc (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc sub 0))))))
-
+  ;; Convert a list of typed rows into a persistent vector for table construction.
   (def- rows-list->pvec ((rs (list (pvec s/DwVal))) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
     (if (null rs) acc (rows-list->pvec (cdr rs) (pvec-push acc (car rs)))))
 

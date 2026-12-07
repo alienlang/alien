@@ -1600,9 +1600,349 @@ theorem sql_render_quote_injective (a b : List Char)
       (base ++ [delta.flatten]).flatten.length = base.flatten.length + delta.flatten.length := by
     simp [List.flatten_append, List.length_append]
 
+  -- ===========================================================================
+  -- Wave 10 Formal Audit Expansion (Theorems 113-132):
+  --   Probe-range SEMI/ANTI pruning, overflow-free bitset span guard,
+  --   multi-way semi-join bitset pushdown, SWAR 8-byte Snappy copy & overlap,
+  --   HLL LinearCounting small-range monotonicity, HTAP batch LSN fence &
+  --   compaction, Iceberg schema equivalence & union row conservation,
+  --   and NaN-safe TopN total-order guard soundness.
+  -- ===========================================================================
+
+  -- 113. Probe-range [pmin, pmax] pruning soundness for SEMI join:
+  --      if [pmin, pmax] is disjoint from build [bmin, bmax], SEMI join produces 0 rows.
+  theorem probe_range_semi_prune_sound {α : Type}
+      (probe : List α) (key : α → Int) (inBuild : Int → Bool)
+      (pmin pmax bmin bmax : Int)
+      (hp : ∀ r ∈ probe, pmin ≤ key r ∧ key r ≤ pmax)
+      (hb : ∀ k, inBuild k = true → bmin ≤ k ∧ k ≤ bmax)
+      (hdisj : pmax < bmin ∨ bmax < pmin) :
+      probe.filter (fun r => inBuild (key r)) = [] := by
+    rw [List.filter_eq_nil_iff]
+    intro r hr
+    cases hc : inBuild (key r)
+    · simp
+    · exfalso
+      have ⟨h1, h2⟩ := hp r hr
+      have ⟨h3, h4⟩ := hb (key r) hc
+      omega
+
+  -- 114. Probe-range [pmin, pmax] bypass soundness for ANTI join:
+  --      if [pmin, pmax] is disjoint from build [bmin, bmax], ANTI join keeps every probe row unchanged!
+  theorem probe_range_anti_bypass_sound {α : Type}
+      (probe : List α) (key : α → Int) (inBuild : Int → Bool)
+      (pmin pmax bmin bmax : Int)
+      (hp : ∀ r ∈ probe, pmin ≤ key r ∧ key r ≤ pmax)
+      (hb : ∀ k, inBuild k = true → bmin ≤ k ∧ k ≤ bmax)
+      (hdisj : pmax < bmin ∨ bmax < pmin) :
+      probe.filter (fun r => !inBuild (key r)) = probe := by
+    induction probe with
+    | nil => rfl
+    | cons r tl ih =>
+      have ⟨h1, h2⟩ := hp r (by simp)
+      have hfalse : inBuild (key r) = false := by
+        cases hc : inBuild (key r)
+        · rfl
+        · exfalso
+          have ⟨h3, h4⟩ := hb (key r) hc
+          omega
+      simp only [List.filter_cons, hfalse, Bool.not_false, ↓reduceIte]
+      congr 1
+      exact ih (fun x hx => hp x (by simp [hx]))
+
+  -- 115. Overflow-free bitset span guard soundness (mirrors dw-ext-build-bitset-join in aql_exec_ext.aln).
+  theorem bitset_span_overflow_guard_sound (mn mx k maxSpan : Int)
+      (hguard : (0 ≤ mn ∧ mx - mn ≤ maxSpan) ∨ (mn < 0 ∧ mx ≤ mn + maxSpan))
+      (hk : mn ≤ k ∧ k ≤ mx) :
+      0 ≤ k - mn ∧ k - mn ≤ maxSpan := by
+    rcases hguard with ⟨_, h1⟩ | ⟨_, h2⟩ <;> omega
+
+  -- 116. Multi-way semi-join bitset pushdown soundness (2 total predicates):
+  --      sequential bitset filtering equals fused conjunction AND commutes across probe order.
+  theorem multiway_semijoin_bitset_pushdown_sound {α : Type}
+      (xs : List α) (p1 p2 : α → Bool) :
+      (xs.filter p1).filter p2 = xs.filter (fun r => p1 r && p2 r) ∧
+      (xs.filter p1).filter p2 = (xs.filter p2).filter p1 := by
+    have hseq : ∀ (q1 q2 : α → Bool),
+        (xs.filter q1).filter q2 = xs.filter (fun r => q1 r && q2 r) := by
+      intro q1 q2
+      induction xs with
+      | nil => rfl
+      | cons x tl ih =>
+        cases h1 : q1 x <;> cases h2 : q2 x <;> simp [h1, h2, ih]
+    refine ⟨hseq p1 p2, ?_⟩
+    rw [hseq p1 p2, hseq p2 p1]
+    congr 1
+    funext r
+    exact Bool.and_comm (p1 r) (p2 r)
+
+  -- 117. Generalized N-way semi-join bitset pushdown over an arbitrary list of total predicates.
+  theorem multiway_semijoin_fold_pushdown_sound {α : Type}
+      (xs : List α) (preds : List (α → Bool)) :
+      preds.foldl (fun acc p => acc.filter p) xs =
+      xs.filter (fun r => preds.all (fun p => p r)) := by
+    induction preds generalizing xs with
+    | nil =>
+      simp only [List.foldl_nil, List.all_nil]
+      induction xs with
+      | nil => rfl
+      | cons x tl ih =>
+        simp only [List.filter_cons, ↓reduceIte]
+        exact congrArg (List.cons x) ih
+    | cons p rest ih =>
+      simp only [List.foldl_cons, List.all_cons]
+      rw [ih (xs.filter p)]
+      exact (multiway_semijoin_bitset_pushdown_sound xs p (fun r => rest.all (fun q => q r))).1
+
+  -- 118. Pre-intersecting two aligned bitsets over [bmin, bmax] is exact for multi-way semi-join probes.
+  theorem multiway_semijoin_bitset_intersect_exact
+      (b1 b2 : Nat → Bool) (bmin bmax k : Int) :
+      ((bmin ≤ k ∧ k ≤ bmax) ∧ (b1 (k - bmin).toNat && b2 (k - bmin).toNat) = true) ↔
+      (((bmin ≤ k ∧ k ≤ bmax) ∧ b1 (k - bmin).toNat = true) ∧
+       ((bmin ≤ k ∧ k ≤ bmax) ∧ b2 (k - bmin).toNat = true)) := by
+    cases hb1 : b1 (k - bmin).toNat <;> cases hb2 : b2 (k - bmin).toNat <;> simp
+
+  -- 119. SWAR 8-byte Snappy copy non-overlap & bounds safety:
+  --      when offset >= 8 and offset <= dst and dst + 8 <= cap, src [dst-offset, dst-offset+8)
+  --      is strictly disjoint from dst [dst, dst+8) and lies within [0, cap).
+  theorem snappy_swar8_nonoverlap_safe (dst offset cap : Nat)
+      (hoff : 8 ≤ offset) (hle : offset ≤ dst) (hcap : dst + 8 ≤ cap) :
+      (dst - offset) + 8 ≤ dst ∧ (dst - offset) + 8 ≤ cap := by
+    omega
+
+  -- 120. Snappy overlapping byte-by-byte copy causality & periodicity bound:
+  --      for 0 < offset <= dst, every step i reads strictly before write cursor dst + i.
+  theorem snappy_overlap_step_causal (dst offset i : Nat)
+      (hpos : 0 < offset) (hle : offset ≤ dst) :
+      dst + i - offset < dst + i ∧
+      (offset ≤ i → dst + i - offset = dst + (i - offset)) := by
+    omega
+
+  -- 121. Parquet fast PLAIN page decoder overflow-free bounds safety (mirrors parquet_footer_fast.aln).
+  theorem parquet_fast_plain_bounds_no_overflow (q endPos csz rows elemSz raw i : Nat)
+      (hq : q ≤ endPos) (hcsz : csz ≤ endPos - q)
+      (hraw : rows * elemSz ≤ raw) (hi : i < rows) :
+      q + csz ≤ endPos ∧ (i + 1) * elemSz ≤ raw := by
+    refine ⟨by omega, ?_⟩
+    have h1 : (i + 1) * elemSz ≤ rows * elemSz := Nat.mul_le_mul_right elemSz hi
+    omega
+
+  -- 122. HLL zero-register count bounds: 0 <= zeros <= m, and if any register is non-zero then zeros < m.
+  theorem hll_zero_count_bounded (regs : List Nat) :
+      (regs.filter (fun r => r == 0)).length ≤ regs.length ∧
+      ((∃ r ∈ regs, 0 < r) → (regs.filter (fun r => r == 0)).length < regs.length) := by
+    refine ⟨List.length_filter_le _ _, ?_⟩
+    intro ⟨r, hr, hpos⟩
+    induction regs with
+    | nil => cases hr
+    | cons x tl ih =>
+      simp only [List.mem_cons] at hr
+      rcases hr with rfl | htl
+      · have hne : (r == 0) = false := by
+          cases r with
+          | zero => omega
+          | succ _ => rfl
+        simp only [List.filter_cons, hne, Bool.false_eq_true, ↓reduceIte, List.length_cons]
+        have hle := List.length_filter_le (fun r => r == 0) tl
+        omega
+      · have hrec := ih htl
+        cases hx : (x == 0)
+        · simp only [List.filter_cons, hx, Bool.false_eq_true, ↓reduceIte, List.length_cons]
+          omega
+        · simp only [List.filter_cons, hx, ↓reduceIte, List.length_cons]
+          omega
+
+  -- 123. HLL register max-update monotonicity: replacing register r with max r rho (rho >= 1)
+  --      never increases the zero-register count, and strictly decreases it by 1 iff r = 0.
+  theorem hll_register_update_monotone_zeros (r rho : Nat) (hrho : 1 ≤ rho) :
+      (if max r rho == 0 then 1 else 0) ≤ (if r == 0 then 1 else 0) ∧
+      (r = 0 → (if max r rho == 0 then 1 else 0) + 1 = (if r == 0 then 1 else 0)) := by
+    have hpos : 0 < max r rho := by omega
+    have hne : (max r rho == 0) = false := by
+      cases hm : max r rho with
+      | zero => omega
+      | succ _ => rfl
+    rw [hne]
+    cases r with
+    | zero => simp
+    | succ _ => simp
+
+  -- 124. HLL LinearCounting monotonicity: fewer zero registers (0 < z2 <= z1 <= m) yields
+  --      a larger or equal scaled ratio m / z (cross-multiplied exact form: m * z2 <= m * z1).
+  theorem hll_linear_counting_ratio_mono (m z1 z2 : Nat)
+      (hz2 : 0 < z2) (hle : z2 ≤ z1) :
+      m * z2 ≤ m * z1 ∧ m / z1 ≤ m / z2 := by
+    refine ⟨Nat.mul_le_mul_left m hle, Nat.div_le_div_left hle hz2⟩
+
+  -- 125. HTAP multi-commit LSN fence: strictly increasing commit chain implies every earlier
+  --      watermark is strictly below every later commit LSN (rejects any stale LSN <= watermark).
+  theorem htap_batch_lsn_fence_strict_mono (lsns : List Int)
+      (hchain : List.Pairwise (· < ·) lsns) :
+      ∀ w rest, lsns = w :: rest → ∀ l ∈ rest, w < l := by
+    intro w rest heq l hl
+    rw [heq] at hchain
+    cases hchain with
+    | cons hlt _ => exact hlt l hl
+
+  -- 126. HTAP multi-stripe batch ingestion (skipping empty 0-row stripes as in dw-delta-ingest-rows)
+  --      conserves the exact flattened row sequence and total row count!
+  theorem htap_multi_stripe_ingest_row_conservation {α : Type}
+      (delta batch : List (List α)) :
+      (delta ++ batch.filter (fun s => !s.isEmpty)).flatten = (delta ++ batch).flatten := by
+    simp only [List.flatten_append]
+    congr 1
+    induction batch with
+    | nil => rfl
+    | cons s tl ih =>
+      cases s with
+      | nil => simp [ih]
+      | cons x xs => simp [ih]
+
+  -- 127. HTAP compaction idempotence & snapshot row preservation (models dw-delta-compact):
+  --      compacting a (base, delta) state is strictly idempotent (`compact (compact st) = compact st`)
+  --      and preserves the exact flattened snapshot row sequence.
+  def htapCompact {α : Type} (st : List (List α) × List (List α)) : List (List α) × List (List α) :=
+    if st.2.isEmpty then st else (st.1 ++ [st.2.flatten], [])
+
+  theorem htap_compact_idempotent_rows {α : Type} (st : List (List α) × List (List α)) :
+      htapCompact (htapCompact st) = htapCompact st ∧
+      ((htapCompact st).1 ++ (htapCompact st).2).flatten = (st.1 ++ st.2).flatten := by
+    rcases st with ⟨base, delta⟩
+    cases delta with
+    | nil => simp [htapCompact]
+    | cons d ds => simp [htapCompact, List.flatten_append]
+
+  -- 128. Iceberg multi-file schema-matched pruning & row-count bound:
+  --      if every file in a catalog matches reference schema `s0`, then any pruned subset
+  --      `files.filter keep` preserves pairwise schema equality and has total rows <= unpruned total rows.
+  theorem iceberg_schema_match_equiv {σ α : Type} (s0 : σ)
+      (files : List (σ × List α)) (keep : (σ × List α) → Bool)
+      (hall : ∀ f ∈ files, f.1 = s0) :
+      (∀ a ∈ files.filter keep, ∀ b ∈ files.filter keep, a.1 = b.1) ∧
+      ((files.filter keep).map Prod.snd).flatten.length ≤ (files.map Prod.snd).flatten.length := by
+    refine ⟨?_, ?_⟩
+    · intro a ha b hb
+      have ha' := (List.mem_filter.mp ha).1
+      have hb' := (List.mem_filter.mp hb).1
+      rw [hall a ha', hall b hb']
+    · induction files with
+      | nil => simp
+      | cons f rest ih =>
+        have hrest : ∀ g ∈ rest, g.1 = s0 := fun g hg => hall g (List.mem_cons_of_mem f hg)
+        have hrec := ih hrest
+        cases hk : keep f
+        · simp only [List.filter_cons, hk, Bool.false_eq_true, ↓reduceIte,
+                     List.map_cons, List.flatten_cons, List.length_append]
+          omega
+        · simp only [List.filter_cons, hk, ↓reduceIte,
+                     List.map_cons, List.flatten_cons, List.length_append]
+          omega
+
+  -- 129. Iceberg multi-file union row-count conservation across an arbitrary list of data files.
+  theorem iceberg_multi_file_union_rows_conserved {α : Type} (files : List (List (List α))) :
+      files.flatten.flatten.length =
+      (files.map (fun f => f.flatten.length)).foldl (· + ·) 0 := by
+    have hshift : ∀ (ns : List Nat) (a : Nat),
+        ns.foldl (· + ·) a = a + ns.foldl (· + ·) 0 := by
+      intro ns
+      induction ns with
+      | nil => intro a; simp
+      | cons n tl ih =>
+        intro a
+        simp only [List.foldl_cons, Nat.zero_add]
+        rw [ih, ih n]; omega
+    induction files with
+    | nil => rfl
+    | cons f rest ih =>
+      simp only [List.flatten_cons, List.flatten_append, List.length_append,
+                 List.map_cons, List.foldl_cons, Nat.zero_add]
+      rw [hshift, ← ih]
+
+  -- 130. HTAP all-chunks stripe schema check soundness & composition (models chunks-compat-lp in htap_delta.aln):
+  --      recursive all-chunk validation holds iff every chunk satisfies `ok`, and distributes over chunk concatenation.
+  def chunksCompat {α : Type} (ok : α → Bool) : List α → Bool
+    | [] => true
+    | c :: rest => if ok c then chunksCompat ok rest else false
+
+  theorem htap_all_chunks_schema_compat_sound {α : Type} (ok : α → Bool) (chs1 chs2 : List α) :
+      (chunksCompat ok chs1 = true ↔ ∀ c ∈ chs1, ok c = true) ∧
+      chunksCompat ok (chs1 ++ chs2) = (chunksCompat ok chs1 && chunksCompat ok chs2) := by
+    have hiff : ∀ xs : List α, chunksCompat ok xs = true ↔ ∀ c ∈ xs, ok c = true := by
+      intro xs
+      induction xs with
+      | nil => simp [chunksCompat]
+      | cons c rest ih =>
+        cases hok : ok c
+        · simp [chunksCompat, hok]
+        · simp [chunksCompat, hok, ih]
+    refine ⟨hiff chs1, ?_⟩
+    induction chs1 with
+    | nil => simp [chunksCompat]
+    | cons c rest ih =>
+      cases hok : ok c
+      · simp [chunksCompat, hok]
+      · simp [chunksCompat, hok, ih]
+
+  -- Model-level NaN-propagating partial-order abstraction (`Option Int`: `none` = NaN, `some v` = finite value).
+  -- Note: abstracts away ±Inf, -0.0, and IEEE-754 rounding; proves the algebraic total-order & cutoff properties.
+  def ieeeEq : Option Int → Option Int → Bool
+    | some a, some b => a == b
+    | _, _ => false
+
+  def ieeeLt : Option Int → Option Int → Bool
+    | some a, some b => decide (a < b)
+    | _, _ => false
+
+  -- 131. Model-level NaN-safe TopN total-order guard soundness (over the `Option Int` NaN model):
+  --      self-equality guard `∀ x ∈ xs, ieeeEq x x = true` holds iff every element is non-NaN,
+  --      and guarantees strict trichotomy for any pair of guarded elements.
+  theorem topn_non_nan_total_order_trichotomy (xs : List (Option Int))
+      (hguard : ∀ x ∈ xs, ieeeEq x x = true) :
+      (∀ x ∈ xs, ∃ v : Int, x = some v) ∧
+      (∀ x ∈ xs, ∀ y ∈ xs, ieeeLt x y = true ∨ ieeeEq x y = true ∨ ieeeLt y x = true) := by
+    have hnn : ∀ x ∈ xs, ∃ v : Int, x = some v := by
+      intro x hx
+      have h := hguard x hx
+      cases x with
+      | none => simp [ieeeEq] at h
+      | some v => exact ⟨v, rfl⟩
+    refine ⟨hnn, ?_⟩
+    intro x hx y hy
+    rcases hnn x hx with ⟨a, rfl⟩
+    rcases hnn y hy with ⟨b, rfl⟩
+    by_cases hlt : a < b
+    · left; simp [ieeeLt, hlt]
+    · by_cases heq : a = b
+      · right; left; simp [ieeeEq, heq]
+      · right; right; simp [ieeeLt]; omega
+
+  -- 132. Model-level NaN-safe TopN descending cutoff pruning soundness (over the `Option Int` NaN model):
+  --      if all buffered keys are >= cut (non-NaN) and incoming non-NaN v < cut,
+  --      then v is strictly smaller than every key in the Top-K buffer (safe to prune).
+  theorem topn_non_nan_cutoff_pruning_sound
+      (buf : List (Option Int)) (cut v : Option Int)
+      (hcut : ieeeEq cut cut = true) (hv : ieeeEq v v = true)
+      (hbuf : ∀ x ∈ buf, ieeeEq x x = true ∧ (ieeeLt cut x = true ∨ ieeeEq cut x = true))
+      (hprune : ieeeLt v cut = true) :
+      ∀ x ∈ buf, ieeeLt v x = true := by
+    intro x hx
+    have ⟨hxnn, hge⟩ := hbuf x hx
+    cases cut with
+    | none => simp [ieeeEq] at hcut
+    | some c =>
+      cases v with
+      | none => simp [ieeeEq] at hv
+      | some w =>
+        cases x with
+        | none => simp [ieeeEq] at hxnn
+        | some u =>
+          simp only [ieeeLt, decide_eq_true_eq] at hprune ⊢
+          simp only [ieeeLt, ieeeEq, decide_eq_true_eq, beq_iff_eq] at hge
+          omega
+
 end AlienDwProofs
 
--- Strict axiom audit across all 86 theorems (must use ONLY propext, Quot.sound, Classical.choice; 0 sorryAx!)
+-- Strict axiom audit across all 132 verified theorems (must use ONLY propext, Quot.sound, Classical.choice; 0 sorryAx!)
 #print axioms AlienDwProofs.zm_skip_lt_notnull
 #print axioms AlienDwProofs.zm_skip_le_notnull
 #print axioms AlienDwProofs.zm_skip_eq_notnull
@@ -1715,3 +2055,23 @@ end AlienDwProofs
 #print axioms AlienDwProofs.ddp_allreduce_grad_split
 #print axioms AlienDwProofs.htap_delta_lsn_strict_mono
 #print axioms AlienDwProofs.htap_delta_compact_preserves_rows
+#print axioms AlienDwProofs.probe_range_semi_prune_sound
+#print axioms AlienDwProofs.probe_range_anti_bypass_sound
+#print axioms AlienDwProofs.bitset_span_overflow_guard_sound
+#print axioms AlienDwProofs.multiway_semijoin_bitset_pushdown_sound
+#print axioms AlienDwProofs.multiway_semijoin_fold_pushdown_sound
+#print axioms AlienDwProofs.multiway_semijoin_bitset_intersect_exact
+#print axioms AlienDwProofs.snappy_swar8_nonoverlap_safe
+#print axioms AlienDwProofs.snappy_overlap_step_causal
+#print axioms AlienDwProofs.parquet_fast_plain_bounds_no_overflow
+#print axioms AlienDwProofs.hll_zero_count_bounded
+#print axioms AlienDwProofs.hll_register_update_monotone_zeros
+#print axioms AlienDwProofs.hll_linear_counting_ratio_mono
+#print axioms AlienDwProofs.htap_batch_lsn_fence_strict_mono
+#print axioms AlienDwProofs.htap_multi_stripe_ingest_row_conservation
+#print axioms AlienDwProofs.htap_compact_idempotent_rows
+#print axioms AlienDwProofs.iceberg_schema_match_equiv
+#print axioms AlienDwProofs.iceberg_multi_file_union_rows_conserved
+#print axioms AlienDwProofs.htap_all_chunks_schema_compat_sound
+#print axioms AlienDwProofs.topn_non_nan_total_order_trichotomy
+#print axioms AlienDwProofs.topn_non_nan_cutoff_pruning_sound
