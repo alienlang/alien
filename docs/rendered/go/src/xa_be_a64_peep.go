@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 46 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -178,8 +178,36 @@ func xaBeA64ImmFBits(a1 any) any {
 	}
 }
 
-// Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a data-pool
-// `adrp`+`add`+`ldr d` through GPR `tmp` when the move-wide form needs >= 3 insns, else move-wide into `tmp` + `fmov`.
+// Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 8B `xba_dfk_` pool entry matching `bits`.
+// local
+func xaBeA64FindF64PoolLbl(xs any, bits any, lim any) any {
+	if ((xs == nil) || (lim <= 0)) {
+		return nil
+	} else {
+		d0 := alHead(xs)
+		r1 := alTail(xs)
+		if (pairp(d0) &&
+			alEq(alHead(d0), 46) &&
+			alEqual(alHead(alTail(d0)), bits) &&
+			pairp(r1) &&
+			pairp(alHead(r1)) &&
+			alEq(alHead(alHead(r1)), 0) &&
+			stringp(alHead(alTail(alHead(r1)))) &&
+			alTruthy(func() any {
+				p := stringFind(alHead(alTail(alHead(r1))), "xba_dfk_", 0)
+				return (numberp(p) && (p >= 0))
+			}()) &&
+			pairp(alTail(r1)) &&
+			alEqual(alHead(alTail(r1)), []any{50})) {
+			return alHead(alTail(alHead(r1)))
+		} else {
+			return xaBeA64FindF64PoolLbl(r1, bits, alWrap((lim - 1)))
+		}
+	}
+}
+
+// Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
+// data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
 func xaBeA64EmitF64BitsFpr(bits any, freg any, tmp any, st any) any {
 	imm8 := xaBeA64FmovImm8(bits)
 	if alEqual(bits, 0) {
@@ -187,18 +215,25 @@ func xaBeA64EmitF64BitsFpr(bits any, freg any, tmp any, st any) any {
 	} else if (imm8 >= 0) {
 		return xaBeA64Emit([]any{alSym("fmov-di"), freg, imm8}, st)
 	} else if (xaListLen(xaBeA64EmitImm64Onto(tmp, bits, nil)) >= 3) {
-		lp := xaBeA64NewDataLbl("xba_dfk_", st)
-		lbl := alHead(lp)
-		st1 := alTail(lp)
-		cm1 := func() any {
-			__th_1 := nth(2, st1)
-			__th_2 := xaCmodEmitData([]any{50}, __th_1)
-			__th_3 := xaCmodEmitData([]any{0, lbl}, __th_2)
-			return xaCmodEmitData([]any{46, bits}, __th_3)
-		}()
-		__th_1 := []any{nth(0, st1), nth(1, st1), cm1}
-		__th_2 := xaBeA64Emit([]any{alSym("adr-lbl"), tmp, lbl}, __th_1)
-		return xaBeA64EmitLoadOff(alSym("d"), freg, tmp, 0, 17, __th_2)
+		hit := xaBeA64FindF64PoolLbl(xaCmodXcmdata(nth(2, st)), bits, 512)
+		if (!(hit == nil)) {
+			__th_1 := st
+			__th_2 := xaBeA64Emit([]any{alSym("adr-lbl"), tmp, hit}, __th_1)
+			return xaBeA64EmitLoadOff(alSym("d"), freg, tmp, 0, 17, __th_2)
+		} else {
+			lp := xaBeA64NewDataLbl("xba_dfk_", st)
+			lbl := alHead(lp)
+			st1 := alTail(lp)
+			cm1 := func() any {
+				__th_1 := nth(2, st1)
+				__th_2 := xaCmodEmitData([]any{50}, __th_1)
+				__th_3 := xaCmodEmitData([]any{0, lbl}, __th_2)
+				return xaCmodEmitData([]any{46, bits}, __th_3)
+			}()
+			__th_1 := []any{nth(0, st1), nth(1, st1), cm1}
+			__th_2 := xaBeA64Emit([]any{alSym("adr-lbl"), tmp, lbl}, __th_1)
+			return xaBeA64EmitLoadOff(alSym("d"), freg, tmp, 0, 17, __th_2)
+		}
 	} else {
 		__th_1 := st
 		__th_2 := xaBeA64EmitImm64(tmp, bits, __th_1)

@@ -3684,11 +3684,13 @@ func xaBeX64EmitNurseryWin(ro any, lmiss any, lastCc any, lastLbl any, st any) a
 }
 
 // Thread-local old-space half of the `rt_w1d_vec_writable` probe: jumps to `lno` unless no arena is active
-// (`gs:[65488] == 0`, `gs:[65496] == 0`), the sandbox mode `gs:[320]` is 0 and `gs:[40] <=u ro <u gs:[56]`, and falls
-// through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
+// (`gs:[65488] == 0`, `gs:[65496] == 0`), sandbox mode `gs:[320]` is 0 or 3 (`xa-try`), and `gs:[40] <=u ro <u gs:[56]`,
+// falling through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
 // local
 func xaBeX64EmitOldWin(ro any, lno any, st any) any {
-	__th_1 := st
+	lr := xaBeX64NewLbl(".Lsbo_", st)
+	lok := alHead(lr)
+	__th_1 := alTail(lr)
 	__th_2 := xaBeX64Emit([]any{70, 10, 65488}, __th_1)
 	__th_3 := xaBeX64Emit([]any{28, 10, 10}, __th_2)
 	__th_4 := xaBeX64Emit([]any{5, "ne", lno}, __th_3)
@@ -3697,13 +3699,16 @@ func xaBeX64EmitOldWin(ro any, lno any, st any) any {
 	__th_7 := xaBeX64Emit([]any{5, "ne", lno}, __th_6)
 	__th_8 := xaBeX64Emit([]any{70, 10, 320}, __th_7)
 	__th_9 := xaBeX64Emit([]any{28, 10, 10}, __th_8)
-	__th_10 := xaBeX64Emit([]any{5, "ne", lno}, __th_9)
-	__th_11 := xaBeX64Emit([]any{70, 10, 40}, __th_10)
-	__th_12 := xaBeX64Emit([]any{22, ro, 10}, __th_11)
-	__th_13 := xaBeX64Emit([]any{5, "b", lno}, __th_12)
-	__th_14 := xaBeX64Emit([]any{70, 10, 56}, __th_13)
+	__th_10 := xaBeX64Emit([]any{5, "e", lok}, __th_9)
+	__th_11 := xaBeX64Emit([]any{10, 10, 3}, __th_10)
+	__th_12 := xaBeX64Emit([]any{5, "ne", lno}, __th_11)
+	__th_13 := xaBeX64Emit([]any{0, lok}, __th_12)
+	__th_14 := xaBeX64Emit([]any{70, 10, 40}, __th_13)
 	__th_15 := xaBeX64Emit([]any{22, ro, 10}, __th_14)
-	return xaBeX64Emit([]any{5, "ae", lno}, __th_15)
+	__th_16 := xaBeX64Emit([]any{5, "b", lno}, __th_15)
+	__th_17 := xaBeX64Emit([]any{70, 10, 56}, __th_16)
+	__th_18 := xaBeX64Emit([]any{22, ro, 10}, __th_17)
+	return xaBeX64Emit([]any{5, "ae", lno}, __th_18)
 }
 
 // Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
