@@ -810,6 +810,7 @@ typedef struct {
 typedef struct {
     size_t alloc_bytes;
     CUdeviceptr dev_ptr;
+    uint64_t free_epoch;
 } CudaPoolEntry;
 
 #define RT_MAX_CGRAPHS 258
@@ -946,6 +947,8 @@ typedef struct {
     /* Non-NULL once the buffer was exported as DLPack: while its dlpack_exports count is non-zero,
      * rt_free_slot_idx detaches the buffer instead of recycling it. NULL whenever the slot is free. */
     struct RtDlPin *dl_pin;
+    /* Compute epoch at which this CUDA slot was last referenced by a GPU op or recycled from cu_pool. */
+    uint64_t last_use_epoch;
 } RtSlot;
 
 typedef struct {
@@ -1136,6 +1139,12 @@ typedef struct {
     /* CR5-W1: nonzero only while PLAN_RUN parks its pre-capture warm-up outputs in cu_pool: the
      * pool limit that admits every one of them (<= RT_MAX_POOL). Trimmed back after the run. */
     int plan_pool_limit;
+    /* CR8-W2: compute-stream epoch tracking for zero-race H2D overlap and small-upload sync contract. */
+    uint64_t comp_epoch;
+    uint64_t comp_completed_epoch;
+    uint64_t comp_any_slot_epoch;
+    uint64_t last_alloc_free_epoch;
+    bool has_user_streams;
 } RtState;
 
 /* CR5-W1: how many freed device blocks cu_pool may park right now (see RT_POOL_EAGER_MAX). */
@@ -1174,8 +1183,14 @@ static inline CUresult rt_cuda_sync(RtState *st) {
      * it as a recoverable error (the failing RPC aborts the capture) instead of poisoning. */
     if (st->cu.is_capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
     CUresult r = st->cu.cuStreamSynchronize(st->cu.stream);
-    if (r == CUDA_SUCCESS) st->cuda_syncs++;
-    else st->poisoned = true;
+    if (r == CUDA_SUCCESS) {
+        st->cuda_syncs++;
+        if (!st->has_user_streams) {
+            uint64_t ep = st->comp_epoch ? st->comp_epoch : 1u;
+            if (ep > st->comp_completed_epoch) st->comp_completed_epoch = ep;
+            st->comp_epoch = ep + 1u;
+        }
+    } else st->poisoned = true;
     return r;
 }
 
@@ -1268,8 +1283,14 @@ static inline RtSlot *rt_lookup_handle_peek(RtState *st, uint64_t h) {
     return s;
 }
 
-static inline RtSlot *rt_lookup_handle(RtState *st, uint64_t h) {
+static inline RtSlot *rt_lookup_handle_raw(RtState *st, uint64_t h) {
     return rt_lookup_handle_peek(st, h);
+}
+
+static inline RtSlot *rt_lookup_handle(RtState *st, uint64_t h) {
+    RtSlot *s = rt_lookup_handle_raw(st, h);
+    if (s && s->is_cuda) s->last_use_epoch = st->comp_epoch ? st->comp_epoch : 1u;
+    return s;
 }
 
 /* Protocol integers are ASCII digits, without locale, separators, or a '+'. */
