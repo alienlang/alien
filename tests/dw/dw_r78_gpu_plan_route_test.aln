@@ -1,0 +1,28 @@
+;;; tests/dw/dw_r78_gpu_plan_route_test.aln -- BugSwarm Sol-1 R78: exp.dw.gpu_plan compiles and routes plans.
+;;; On origin/main 12a31addc, lib/exp/dw/gpu_plan.aln (the Wave 8C GPU AQL router and the Wave 8C/9C kernel drivers)
+;;; called `s/DwErrBounds`, which exp.dw.schema neither defines nor exports, so every program importing the module
+;;; failed to compile: "Module error: symbol dwerrbounds is not exported by module exp.dw.schema". No gate imported
+;;; it (tests/dw/run_dw_tests.aln calls exp.dw.gpu_kernels directly), so both GPU benches broke unnoticed. This file
+;;; builds only when the module compiles; it then checks the pure route classifier the module re-exports.
+;;; Run: build/alien -O1 --lib-dir lib --file tests/dw/dw_r78_gpu_plan_route_test.aln --run main
+
+(import exp.dw.plan :as p)
+(import exp.dw.aql :as aql)
+(import exp.dw.gpu_plan :as gp)
+
+;; Returns 0 when ok, else prints the failing case and returns 1.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL " name)) 1)))
+
+(def main () -> i64 !io
+  (let* ((scan (p/PlanScan "t" (pvec-empty) nil))
+         (cd (pvec-push (pvec-empty) (aql/aql-count-distinct 0 "cd")))
+         (fails (+ (check "COUNT(DISTINCT) over a scan routes to gpu_hll"
+                     (equal (gp/dw-gpu-plan-route (p/PlanHashAgg scan (pvec-empty) cd)) "gpu_hll"))
+                   (check "a window routes to gpu_win"
+                     (equal (gp/dw-gpu-plan-route (p/PlanWindow scan (pvec-empty))) "gpu_win"))
+                   (check "a bare scan falls back to the CPU"
+                     (equal (gp/dw-gpu-plan-route scan) "cpu_fallback")))))
+    (if (= fails 0)
+      (progn (print "DW_R78_ROUTE_OK ALL_TESTS_PASSED") 0)
+      (progn (print (cat "DW_R78_ROUTE_FAILED " (str fails))) 1))))
