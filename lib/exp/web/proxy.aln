@@ -31,10 +31,11 @@
     DrainStatus make-drainstatus drainstatus-generation drainstatus-draining drainstatus-in-flight
     DrainCoord drain-coord-start drain-enter-req drain-enter-req-meta drain-set-meta
     drain-leave-req drain-begin-and-wait
-    drain-reload-gen drain-status drain-coord-stop drain-503-resp drain-handle-req)
+    drain-reload-gen drain-status drain-coord-stop drain-coord-stop-deadline drain-503-resp drain-handle-req)
 
   (import result :as res)
   (import acr_net :as net)
+  (import acr_supervisor :as sup)
   (import exp.web.types :as wt)
   (import exp.web.mw :as mw)
 
@@ -1578,6 +1579,38 @@
           (recv-match
             ((DrainStatusReply tg _st) :when (fx= tg tag) t)
             ((:after 5000) nil))))))
+
+  ;; Poll until DrainCoord actor dp exits or deadline dl-ns elapses.
+  (def- drain-await-dead ((dp (pid DrainMsg)) (dl-ns i64)) -> bool (!io !actors)
+    (cond
+      ((not (__acr_rt_pid_alive dp)) t)
+      ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
+      (t (recv-match ((:after 10) (drain-await-dead dp dl-ns))))))
+
+  ;; Stop a DrainCoord actor within monotonic deadline dl-ns (<= 1.0 s coop reply wait + <= 1.0 s kill fallback).
+  ;; Returns t ONLY when cooperative DrainStop confirmed before dl-ns (never on forced kill or timeout).
+  (def drain-coord-stop-deadline ((dc DrainCoord) (dl-ns i64)) -> bool (!io !actors)
+    (let ((dp (draincoord-pid dc)))
+      (if (not (__acr_rt_pid_alive dp))
+        t
+        (let* ((now (net/acr-monotonic-ns))
+               (rem-ms (fx/ (fx- dl-ns now) 1000000))
+               (coop-ms (cond ((fx<= rem-ms 0) 0) ((fx< rem-ms 1000) rem-ms) (t 1000)))
+               (tag now)
+               ((me (pid DrainAck)) (self)))
+          (send dp (DrainStop me tag))
+          (let ((replied (if (fx<= coop-ms 0)
+                           nil
+                           (recv-match
+                             ((DrainStatusReply tg _st) :when (fx= tg tag) t)
+                             ((:after coop-ms) nil)))))
+            (if replied
+              (drain-await-dead dp dl-ns)
+              (let* ((now2 (net/acr-monotonic-ns))
+                     (kdl (let ((c (fx+ now2 1000000000))) (if (fx< dl-ns c) dl-ns c))))
+                (sup/exit-actor dp 'kill)
+                (drain-await-dead dp kdl)
+                nil)))))))
 
   ;; Standard 503 Service Unavailable + Connection: close response emitted once draining begins.
   (def drain-503-resp () -> wt/WebResp

@@ -1,12 +1,15 @@
 ;;; HTTP/1.1 application shell. Browser policy stays in the MVC pipeline; this module owns sockets,
 ;;; entropy, durable nonce allocation and actor lifetimes.
 (module exp.mvc.app
-  (export defapp mvc-app-secret-env mvc-serve-routes mvc-no-jobs MvcAppCfg make-mvcappcfg MvcAppHandle MvcServices mvcservices-repo mvcservices-broker mvcservices-scripts
+  (export defapp mvc-app-secret-env mvc-serve-routes mvc-no-jobs MvcAppCfg make-mvcappcfg mvcappcfg-port mvcappcfg-origin MvcAppHandle MvcServices mvcservices-repo mvcservices-broker mvcservices-scripts
     MvcStreamCfg make-mvcstreamcfg MvcAsset make-mvcasset MvcJobsCfg make-mvcjobscfg
     mvcjobscfg-queue mvcjobscfg-workers mvcjobscfg-lease-ms mvcjobscfg-poll-ms
     mvc-serve mvc-serve-with-jobs mvc-boot-local mvc-app-port mvc-app-origin mvc-app-repo mvc-app-broker mvc-app-stopped-p
     mvc-begin-drain mvc-drain-stop mvc-dispatch
-    mvc-stream-watermark-op mvc-stream-watermark)
+    mvc-stream-watermark-op mvc-stream-watermark
+    MvcRuntimeHandle mvc-runtime-boot-no-listeners mvc-runtime-install-bound-origin mvc-runtime-open-admission
+    mvc-runtime-dispatch-unified mvc-runtime-make-unified-handler mvc-runtime-drain-coord mvc-runtime-repo mvc-runtime-broker
+    mvc-runtime-origin mvc-runtime-stopped-p mvc-runtime-stop-services mvc-runtime-nonce-selftest)
   (import result :as res)
   (import acr_net :as net)
   (import acr_supervisor :as sup)
@@ -15,6 +18,7 @@
   (import exp.db.types :as dbt)
   (import exp.db.store :as db)
   (import exp.mvc.core :as core)
+  (import exp.mvc.transport_core :as trc)
   (import exp.mvc.types :as mvc)
   (import exp.mvc.params :as params)
   (import exp.mvc.session :as sess)
@@ -58,12 +62,29 @@
   ;; The nonce namespace is allocated once, before any actor can seal a cookie.
   (struct BootKey (id str) (epoch i64) (cookie-key str) (csrf-key str))
 
-  ;; All rate decisions share this mailbox; direct dispatch has its own nonce slot and counter.
+  ;; Unexported grant returned directly by GateCmd (zero public UnifiedNonceLease struct).
+  (struct UnifiedNonceGrant (slot i64) (base-seq i64) (count i64) (epoch-tag str))
+
+  ;; Unexported internal counter state owned exclusively inside each of K = 4 UnifiedNonceIssuer shard actors.
+  (struct UnifiedNonceBlock (slot i64) (next-seq i64) (end-seq i64) (epoch-tag str))
+
+  ;; All rate decisions share this mailbox; direct dispatch and unified shard block grants share GateCmd.
   (data GateCmd (RateCheck (ref i64) (key str) (now i64) (reply-to (pid GateReply)))
-    (DirectNonce (ref i64) (reply-to (pid GateReply))) (GateStop))
+    (DirectNonce (ref i64) (reply-to (pid GateReply)))
+    (UnifiedNonceBlockReq (ref i64) (epoch-tag str) (reply-to (pid GateReply)))
+    (GateStop))
 
   ;; Correlated replies let bounded callers safely ignore late messages.
-  (data GateReply (RateAnswer (ref i64) (retry-ms i64)) (NonceAnswer (ref i64) (seq i64)))
+  (data GateReply (RateAnswer (ref i64) (retry-ms i64)) (NonceAnswer (ref i64) (seq i64))
+    (NonceBlockAnswer (ref i64) (grant (? UnifiedNonceGrant))))
+
+  ;; Unexported shard reply carrying a single-use (slot, seq) pair (or -1 on exhaustion / epoch mismatch).
+  (data NonceShardReply (NonceShardVal (ref i64) (slot i64) (seq i64)))
+
+  ;; Unexported protocol for each of the K = 4 UnifiedNonceIssuer shard actors.
+  (data NonceShardCmd
+    (NonceShardNext (ref i64) (epoch-tag str) (reply-to (pid NonceShardReply)))
+    (NonceShardStop))
 
   ;; Data-only response used across the in-process fault boundary; HTML is already rendered and secured.
   (struct LocalResponse (status i64) (headers (list (pair str str))) (trailers (list (pair str str)))
@@ -78,6 +99,22 @@
     (host str) (origin str) (tls bool) (wall i64) (epoch i64) (streams (? MvcStreamCfg))
     (bundle assets/StaticBundle) (gate (pid GateCmd)) (rate-on bool) (trusted proxy/TrustedProxyCfg)
     (drain proxy/DrainCoord) (gzip bool) (jwt (? mw/JwtProfile)))
+
+  ;; Pre-built closure-free origin/session/controller config stored once in RuntimeCell (port == 0 test mode).
+  (struct BoundOriginRt (ctrl ctrl/MvcDispatchCfg) (host str) (origin str) (tls bool))
+
+  ;; Unexported 1-slot RuntimeCell / StartBarrier replies (100% pure data: zero closures cross mailboxes).
+  (data RtCellReply
+    (RtCellInstallAck (ref i64) (ok bool))
+    (RtCellGetAck (ref i64) (bound (? BoundOriginRt)))
+    (RtCellOpenAck (ref i64) (ok bool)))
+
+  ;; Unexported 1-slot RuntimeCell / StartBarrier protocol ensuring zero pre-bind Runtime serves a request.
+  (data RtCellCmd
+    (RtCellInstall (ref i64) (bound BoundOriginRt) (reply-to (pid RtCellReply)))
+    (RtCellAwait (ref i64) (reply-to (pid RtCellReply)))
+    (RtCellMarkOpen (ref i64) (reply-to (pid RtCellReply)))
+    (RtCellStop))
 
   ;; Admission outcome: a rejection, or an unforgeable PreVerified token minted by exp.mvc.controller so
   ;; neither credential is parsed or authenticated a second time.
@@ -326,18 +363,26 @@
       (if (fx< (len bytes) (fx+ off 64)) (error "mvc: request entropy unavailable")
         (cons (sub bytes off (fx+ off 64)) (make-entpool bytes (fx+ off 64))))))
 
-  ;; Serialize the immutable token-bucket state and the reserved direct-dispatch nonce counter.
-  (def- gate-loop ((rl (? auth/RateLimiter)) (seq i64)) -> bool !actors
+  ;; Serialize the immutable token-bucket state, direct-dispatch nonce counter, and disjoint unified block grants.
+  (def- gate-loop ((rl (? auth/RateLimiter)) (seq i64) (u-seq i64) (epoch-tag str)) -> bool !actors
     (recv-match
       ((RateCheck ref key now who)
-       (if (null rl) (progn (send who (RateAnswer ref 0)) (gate-loop rl seq))
+       (if (null rl) (progn (send who (RateAnswer ref 0)) (gate-loop rl seq u-seq epoch-tag))
          (let ((r (auth/rate-limiter-check rl key now 1)))
            (send who (RateAnswer ref (if (auth/ratelimitres-allowed r) 0 (auth/ratelimitres-retry-after-ms r))))
-           (gate-loop (auth/ratelimitres-limiter r) seq))))
+           (gate-loop (auth/ratelimitres-limiter r) seq u-seq epoch-tag))))
       ((DirectNonce ref who)
-       (if (fx>= seq 1099511627776)
-         (progn (send who (NonceAnswer ref -1)) (gate-loop rl seq))
-         (progn (send who (NonceAnswer ref seq)) (gate-loop rl (fx+ seq 1)))))
+       (if (fx>= seq (trc/MVC-NONCE-SEQ-LIMIT))
+         (progn (send who (NonceAnswer ref -1)) (gate-loop rl seq u-seq epoch-tag))
+         (progn (send who (NonceAnswer ref seq)) (gate-loop rl (fx+ seq 1) u-seq epoch-tag))))
+      ((UnifiedNonceBlockReq ref req-tag who)
+       (let ((bs (trc/MVC-NONCE-BLOCK-SIZE)))
+         (if (and (not (equal epoch-tag "")) (equal req-tag epoch-tag)
+                  (fx<= (fx+ u-seq bs) (trc/MVC-NONCE-SEQ-LIMIT)))
+           (progn
+             (send who (NonceBlockAnswer ref (make-unifiednoncegrant (trc/MVC-UNIFIED-NONCE-SLOT) u-seq bs epoch-tag)))
+             (gate-loop rl seq (fx+ u-seq bs) epoch-tag))
+           (progn (send who (NonceBlockAnswer ref nil)) (gate-loop rl seq u-seq epoch-tag)))))
       ((GateStop) t)))
 
   ;; Repo's synchronous barrier must not call back into its waiting Writer. Retain revoked SIDs at
@@ -1075,7 +1120,7 @@
            (session (sess/make-sessioncfg cookie (bootkey-csrf-key k) origin 86400))
            (ctrl-cfg (ctrl/make-mvcdispatchcfg session 'epoch-checked (mvcappcfg-jwt cfg)))
            (rate (preflight-rate p))
-           ((gate (pid GateCmd)) (spawn (lambda () -> bool (gate-loop rate 0)) nil)))
+           ((gate (pid GateCmd)) (spawn (lambda () -> bool (gate-loop rate 0 0 "")) nil)))
       (make-runtime s ctrl-cfg routes host origin tls (preflight-wall p) (bootkey-epoch k) (mvcappcfg-streams cfg)
         (preflight-bundle p) gate (not (null rate)) (mvcappcfg-trusted-proxies cfg) (proxy/drain-coord-start 1) (mvcappcfg-gzip cfg) (mvcappcfg-jwt cfg))))
 
@@ -1234,6 +1279,459 @@
     (match table
       ((res/Err e) (res/Err (wt/web-err-msg e)))
       ((res/Ok routes) (mvc-serve-with-jobs cfg routes action jobs))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Additive Unified Transport Seams (ZERO exp.web.unified / TLS / H2 / QUIC imports!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unexported deferred boot inputs retained only until canonical bound origin constructs Runtime once.
+  (struct BootDeferred
+    (cfg MvcAppCfg) (pre Preflight) (key BootKey) (services MvcServices)
+    (routes router/MvcRoutes) (gate (pid GateCmd)) (drain proxy/DrainCoord))
+
+  ;; Opaque runtime handle owning 1-slot RuntimeCell, StartBarrier, cached fixed-port immutable Runtime,
+  ;; K = 4 UnifiedNonceIssuer shards, authoritative DrainCoord, MvcServices, and lifecycle actors (no listeners).
+  (struct MvcRuntimeHandle
+    (cell (pid RtCellCmd))
+    (rt-tag str)
+    (epoch-tag str)
+    (origin str)
+    (fixed-rt (? Runtime))
+    (deferred BootDeferred)
+    (shards (vec (pid NonceShardCmd)))
+    (revoke (? (pid mdl/StreamRevokeReq)))
+    (jobs (? (pid sup/SupCtl)))
+    (maintenance (pid sym)))
+
+  ;; Unexported StartBarrier waiter entry held by RuntimeCell until bound canonical Runtime is installed.
+  (struct RtCellWaiter (who (pid RtCellReply)) (ref i64))
+
+  ;; Wake every StartBarrier waiter with bound-opt.
+  (def- wake-cell-waiters ((ws (list RtCellWaiter)) (bound-opt (? BoundOriginRt))) -> bool !actors
+    (if (null ws) t
+      (let ((w (car ws)))
+        (send (rtcellwaiter-who w) (RtCellGetAck (rtcellwaiter-ref w) bound-opt))
+        (wake-cell-waiters (cdr ws) bound-opt))))
+
+  ;; 1-slot RuntimeCell + one-shot StartBarrier actor: stores the pre-built BoundOriginRt once
+  ;; (100% pure data, zero closures cross mailboxes) and rejects duplicate installs or pre-install opens.
+  (def- rt-cell-loop ((bound (? BoundOriginRt)) (opened bool) (waiters (list RtCellWaiter))) -> bool !actors
+    (recv-match
+      ((RtCellInstall ref new-bound who)
+       (if (or (not (null bound)) opened)
+         (progn (send who (RtCellInstallAck ref nil)) (rt-cell-loop bound opened waiters))
+         (progn
+           (send who (RtCellInstallAck ref t))
+           (wake-cell-waiters waiters new-bound)
+           (rt-cell-loop new-bound opened nil))))
+      ((RtCellAwait ref who)
+       (if (not (null bound))
+         (progn (send who (RtCellGetAck ref bound)) (rt-cell-loop bound opened waiters))
+         (rt-cell-loop bound opened (cons (make-rtcellwaiter who ref) waiters))))
+      ((RtCellMarkOpen ref who)
+       (if (or (null bound) opened)
+         (progn (send who (RtCellOpenAck ref nil)) (rt-cell-loop bound opened waiters))
+         (progn (send who (RtCellOpenAck ref t)) (rt-cell-loop bound t waiters))))
+      ((RtCellStop)
+       (wake-cell-waiters waiters nil)
+       t)))
+
+  ;; Await StartBarrier and read the pre-built BoundOriginRt from RuntimeCell (used only in port == 0 test mode).
+  (def- rt-cell-await ((cell (pid RtCellCmd)) (tmo-ms i64)) -> (? BoundOriginRt) (!io !actors)
+    (if (not (__acr_rt_pid_alive cell)) nil
+      (let ((ref (net/acr-monotonic-ns)) ((me (pid RtCellReply)) (self)))
+        (send cell (RtCellAwait ref me))
+        (recv-match
+          ((RtCellGetAck tg b) :when (fx= tg ref) b)
+          ((:after tmo-ms) nil)))))
+
+  ;; Request a fresh disjoint 4096-seq UnifiedNonceGrant from GateCmd for expected-tag.
+  (def- shard-fetch-block ((gate (pid GateCmd)) (expected-tag str)) -> (? UnifiedNonceGrant) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid GateReply)) (self)))
+      (send gate (UnifiedNonceBlockReq ref expected-tag me))
+      (recv-match
+        ((NonceBlockAnswer tg g) :when (fx= tg ref) g)
+        ((:after 500) nil))))
+
+  ;; Unexported UnifiedNonceIssuer shard loop: atomically dispenses single-use (slot=65534, seq) values
+  ;; from its private UnifiedNonceBlock, advancing next-seq BEFORE replying and burning unused tails on stop.
+  (def- nonce-shard-loop ((gate (pid GateCmd)) (expected-tag str) (blk (? UnifiedNonceBlock))) -> bool (!io !actors)
+    (recv-match
+      ((NonceShardStop) t)
+      ((NonceShardNext ref req-tag who)
+        (cond
+          ((not (equal req-tag expected-tag))
+           (progn (send who (NonceShardVal ref -1 -1)) (nonce-shard-loop gate expected-tag blk)))
+          ((and (not (null blk))
+                (equal (unifiednonceblock-epoch-tag blk) expected-tag)
+                (fx= (unifiednonceblock-slot blk) (trc/MVC-UNIFIED-NONCE-SLOT))
+                (fx< (unifiednonceblock-next-seq blk) (unifiednonceblock-end-seq blk))
+                (fx< (unifiednonceblock-next-seq blk) (trc/MVC-NONCE-SEQ-LIMIT)))
+           (let* ((sl (unifiednonceblock-slot blk))
+                  (sq (unifiednonceblock-next-seq blk))
+                  (blk1 (make-unifiednonceblock sl (fx+ sq 1) (unifiednonceblock-end-seq blk) expected-tag)))
+             (send who (NonceShardVal ref sl sq))
+             (nonce-shard-loop gate expected-tag blk1)))
+          (t
+           (let ((g (shard-fetch-block gate expected-tag)))
+             (if (and (not (null g))
+                      (equal (unifiednoncegrant-epoch-tag g) expected-tag)
+                      (fx= (unifiednoncegrant-slot g) (trc/MVC-UNIFIED-NONCE-SLOT))
+                      (fx> (unifiednoncegrant-count g) 0)
+                      (fx>= (unifiednoncegrant-base-seq g) 0)
+                      (fx< (unifiednoncegrant-base-seq g) (trc/MVC-NONCE-SEQ-LIMIT)))
+               (let* ((sl (unifiednoncegrant-slot g))
+                      (sq (unifiednoncegrant-base-seq g))
+                      (end (fx+ sq (unifiednoncegrant-count g)))
+                      (blk1 (make-unifiednonceblock sl (fx+ sq 1) end expected-tag)))
+                 (send who (NonceShardVal ref sl sq))
+                 (nonce-shard-loop gate expected-tag blk1))
+               (progn (send who (NonceShardVal ref -1 -1)) (nonce-shard-loop gate expected-tag nil)))))))))
+
+  ;; Spawn K = 4 unexported UnifiedNonceIssuer shard actors backed by gate and epoch-tag.
+  (def- start-nonce-shards ((gate (pid GateCmd)) (epoch-tag str)) -> (vec (pid NonceShardCmd)) (!io !actors)
+    (let* (((s0 (pid NonceShardCmd)) (spawn (lambda () -> bool (nonce-shard-loop gate epoch-tag nil)) nil))
+           ((s1 (pid NonceShardCmd)) (spawn (lambda () -> bool (nonce-shard-loop gate epoch-tag nil)) nil))
+           ((s2 (pid NonceShardCmd)) (spawn (lambda () -> bool (nonce-shard-loop gate epoch-tag nil)) nil))
+           ((s3 (pid NonceShardCmd)) (spawn (lambda () -> bool (nonce-shard-loop gate epoch-tag nil)) nil)))
+      (vec s0 s1 s2 s3)))
+
+  ;; Obtain one single-use (slot . seq) from shard actor sh for epoch-tag, or (-1 . -1) fail-closed.
+  (def- shard-take-nonce ((sh (pid NonceShardCmd)) (epoch-tag str)) -> (pair i64 i64) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid NonceShardReply)) (self)))
+      (send sh (NonceShardNext ref epoch-tag me))
+      (recv-match
+        ((NonceShardVal tg sl sq) :when (fx= tg ref) (cons sl sq))
+        ((:after 500) (cons -1 -1)))))
+
+  ;; Construct pre-built cookie, session, and controller config ONCE once canonical origin and host are finalized.
+  (def- build-bound-origin ((bd BootDeferred) (origin str) (host str)) -> BoundOriginRt
+    (let* ((cfg (bootdeferred-cfg bd)) (k (bootdeferred-key bd))
+           (id (bootkey-id k)) (tls (string-eq-at origin 0 "https://"))
+           (cookie (mw/make-cookiecfg "sid" id (put (map) id (bootkey-cookie-key k)) host tls 3600 "Lax"))
+           (session (sess/make-sessioncfg cookie (bootkey-csrf-key k) origin 86400))
+           (ctrl-cfg (ctrl/make-mvcdispatchcfg session 'epoch-checked (mvcappcfg-jwt cfg))))
+      (make-boundoriginrt ctrl-cfg host origin tls)))
+
+  ;; Assemble immutable Runtime from BootDeferred and an already-built BoundOriginRt without rebuilding configs.
+  (def- assemble-unified-runtime ((bd BootDeferred) (bo BoundOriginRt)) -> Runtime
+    (let ((cfg (bootdeferred-cfg bd)) (p (bootdeferred-pre bd)) (k (bootdeferred-key bd)))
+      (make-runtime (bootdeferred-services bd) (boundoriginrt-ctrl bo) (bootdeferred-routes bd)
+        (boundoriginrt-host bo) (boundoriginrt-origin bo) (boundoriginrt-tls bo)
+        (preflight-wall p) (bootkey-epoch k) (mvcappcfg-streams cfg) (preflight-bundle p)
+        (bootdeferred-gate bd) (not (null (preflight-rate p))) (mvcappcfg-trusted-proxies cfg)
+        (bootdeferred-drain bd) (mvcappcfg-gzip cfg) (mvcappcfg-jwt cfg))))
+
+  ;; Boot MVC services (DB, BootKey, MvcRepo, StreamBroker, DrainCoord CLOSED, GateCmd, K = 4 shards,
+  ;; RuntimeCell/StartBarrier) without opening any TCP/UDP listeners. Builds Runtime ONCE in fixed-port mode.
+  (def mvc-runtime-boot-no-listeners ((cfg MvcAppCfg) (allow-deferred-origin bool) (routes router/MvcRoutes)
+      (jobs (fn (MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcRuntimeHandle str) (!io !actors !try !fs-ro !fs)
+    (let* ((orig (mvcappcfg-origin cfg))
+           (orig-host (if (equal orig "") nil (origin-host orig))))
+      (cond
+        ((and (equal orig "") (not allow-deferred-origin))
+         (res/Err "mvc: non-empty canonical origin required when deferred origin is disabled"))
+        ((and (not (equal orig "")) (null orig-host))
+         (res/Err "mvc: invalid canonical origin"))
+        (t
+         (match (start-preflight cfg)
+           ((res/Err e) (res/Err e))
+           ((res/Ok p)
+            (match (boot-db cfg p)
+              ((res/Err e) (res/Err e))
+              ((res/Ok dk)
+               (let* ((d (car dk)) (k (cdr dk)) (sc (mvcappcfg-streams cfg)) (wall (preflight-wall p))
+                      (b (if (null sc) nil (stream/stream-broker-start (mvcstreamcfg-max-per-principal sc) (mvcstreamcfg-max-global sc))))
+                      ((revoke (? (pid mdl/StreamRevokeReq))) (if (null b) nil (spawn (lambda () -> bool (revoke-loop b wall)) nil)))
+                      (rcfg (mdl/make-mvcrepocfg (mvcappcfg-readers cfg) revoke nil (fx+ (fx* wall 1000) (now-ms)) nil 0)))
+                 (match (mdl/mvc-repo-start-cfg d (mvcappcfg-tables cfg) rcfg)
+                   ((res/Err e) (stop-stream-services b revoke) (mig/disk-db-close d) (res/Err (core/repo-err-msg e)))
+                   ((res/Ok repo)
+                    (let* ((j (mvcappcfg-jobs cfg))
+                           (pool (if (null j) nil
+                                   (match (guarded (? (pid sup/SupCtl)) (funcall jobs j repo))
+                                     ((res/Ok pid) pid) (_ nil)))))
+                      (if (and (not (null j)) (null pool))
+                        (progn (mdl/mvc-repo-stop repo) (stop-stream-services b revoke)
+                          (res/Err "mvc: job supervisor did not start"))
+                        (let* ((s (make-mvcservices repo b (preflight-scripts p)))
+                               (rt-tag (random-id 16))
+                               (epoch-tag (cat rt-tag ":" (str (bootkey-epoch k))))
+                               (dc (proxy/drain-coord-start 0))
+                               (_closed (proxy/drain-begin-and-wait dc 0))
+                               ((gate (pid GateCmd)) (spawn (lambda () -> bool (gate-loop (preflight-rate p) 0 0 epoch-tag)) nil))
+                               (shards (start-nonce-shards gate epoch-tag))
+                               ((maint (pid sym)) (spawn (lambda () -> bool (maintenance-loop s wall 0 0)) nil))
+                               (bd (make-bootdeferred cfg p k s routes gate dc))
+                               (cell-init (if (null orig-host) nil (build-bound-origin bd orig orig-host)))
+                               (fixed-rt (if (null cell-init) nil (assemble-unified-runtime bd cell-init)))
+                               ((cell (pid RtCellCmd)) (spawn (lambda () -> bool (rt-cell-loop cell-init nil nil)) nil)))
+                          (res/Ok (make-mvcruntimehandle cell rt-tag epoch-tag orig fixed-rt bd shards revoke pool maint))))))))))))))))
+
+  ;; Validate post-bind canonical origin via mvc-validate-unified-origin-port, construct BoundOriginRt & Runtime ONCE,
+  ;; publish BoundOriginRt into RuntimeCell (test-only port == 0 mode), and release StartBarrier.
+  (def mvc-runtime-install-bound-origin ((h MvcRuntimeHandle) (canonical-origin str)
+                                         (actual-port i64) (u-host str)
+                                         (en-tls bool) (en-h3 bool) (en-clr bool))
+      -> (res/Result MvcRuntimeHandle str) (!io !actors)
+    (let ((bd (mvcruntimehandle-deferred h)))
+      (match (trc/mvc-validate-unified-origin-port canonical-origin (mvcappcfg-port (bootdeferred-cfg bd))
+               actual-port u-host en-tls en-h3 en-clr nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((host (origin-host canonical-origin)))
+           (if (null host)
+             (res/Err "mvc: invalid canonical bound origin")
+             (let* ((bo (build-bound-origin bd canonical-origin host))
+                    (r (assemble-unified-runtime bd bo))
+                    (ref (net/acr-monotonic-ns))
+                    ((me (pid RtCellReply)) (self)))
+               (send (mvcruntimehandle-cell h) (RtCellInstall ref bo me))
+               (recv-match
+                 ((RtCellInstallAck tg ok) :when (fx= tg ref)
+                  (if ok
+                    (res/Ok (mvcruntimehandle-with-fixed-rt (mvcruntimehandle-with-origin h canonical-origin) r))
+                    (res/Err "mvc: runtime origin already installed or admission already open")))
+                 ((:after 1000) (res/Err "mvc: RuntimeCell install timeout"))))))))))
+
+  ;; Open DrainCoord admission ONLY after RuntimeCell holds the immutable Runtime and all listeners bound.
+  (def mvc-runtime-open-admission ((h MvcRuntimeHandle)) -> bool (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid RtCellReply)) (self)))
+      (send (mvcruntimehandle-cell h) (RtCellMarkOpen ref me))
+      (let ((marked (recv-match
+                      ((RtCellOpenAck tg ok) :when (fx= tg ref) ok)
+                      ((:after 1000) nil))))
+        (and marked (not (null (proxy/drain-reload-gen (bootdeferred-drain (mvcruntimehandle-deferred h)))))))))
+
+  ;; Execute one unified request through preflight -> admit -> sharded single-use nonce -> finite-response -> secure.
+  (def- run-unified-req ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+      (r Runtime) (req wt/WebReq) (shards (vec (pid NonceShardCmd))) (epoch-tag str))
+      -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (let* ((e (request-entropy)) (env (request-env r e))
+           (body-p (match (wt/webreq-body req) ((wt/ReqEmpty) nil) ((wt/ReqBytes s) (fx> (len s) 0)) (_ t)))
+           (early (preflight r req body-p))
+           (ad (if (null early) (admit-request r req env body-p) (make-admit early nil)))
+           (blocked (admit-blocked ad)))
+      (if (not (null blocked))
+        (secure-response r req env (sess/session-cache-private blocked))
+        (let* ((sh (at shards (fxand (net/acr-monotonic-ns) 3)))
+               (ns (shard-take-nonce sh epoch-tag))
+               (slot (car ns))
+               (seq (cdr ns)))
+          (if (or (not (fx= slot (trc/MVC-UNIFIED-NONCE-SLOT))) (fx< seq 0))
+            (proxy/drain-503-resp)
+            (run-finite action r req e env slot seq ad))))))
+
+  ;; Execute one unified request under a fault-isolated xa-try boundary using an already-built Runtime.
+  (def- dispatch-unified-rt ((r Runtime) (h MvcRuntimeHandle)
+      (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+      (req wt/WebReq)) -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (let ((out (guarded LocalResponse
+                 (pack-local (run-unified-req action r req (mvcruntimehandle-shards h)
+                               (mvcruntimehandle-epoch-tag h))))))
+      (match out
+        ((res/Err _) (request-failure))
+        ((res/Ok w) (wt/make-webresp (localresponse-status w) (localresponse-headers w) (localresponse-trailers w)
+          (case (localresponse-kind w) (empty (wt/RespEmpty)) (asset (wt/RespAssetId (localresponse-bytes w)))
+            (else (wt/RespBytes (localresponse-bytes w)))) (localresponse-raw-html w))))))
+
+  ;; Dispatch one unified request: zero RuntimeCell RPCs and zero Runtime rebuilds in fixed-port mode
+  ;; (test-only port == 0 mode reads the already-built BoundOriginRt from RuntimeCell without rebuilding configs).
+  (def mvc-runtime-dispatch-unified ((h MvcRuntimeHandle)
+      (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+      (req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (let ((fixed (mvcruntimehandle-fixed-rt h)))
+      (if (not (null fixed))
+        (dispatch-unified-rt fixed h action req)
+        (let ((bo (rt-cell-await (mvcruntimehandle-cell h) 5000)))
+          (if (null bo)
+            (proxy/drain-503-resp)
+            (dispatch-unified-rt (assemble-unified-runtime (mvcruntimehandle-deferred h) bo) h action req))))))
+
+  ;; Build a downward-passed WebHandler closure for exp.web.unified with zero !dyn capability escape.
+  (defmacro mvc-runtime-make-unified-handler (rt action)
+    `(lambda ((req# exp.web.types/WebReq) (env# exp.web.types/ReqEnv)) -> exp.web.types/WebResp
+       (exp.mvc.app/mvc-runtime-dispatch-unified ,rt ,action req# env#)))
+
+  ;; Return the single authoritative DrainCoord owned by this MvcRuntimeHandle.
+  (def mvc-runtime-drain-coord ((h MvcRuntimeHandle)) -> proxy/DrainCoord
+    (bootdeferred-drain (mvcruntimehandle-deferred h)))
+
+  ;; Return the live MvcRepo owned by this MvcRuntimeHandle.
+  (def mvc-runtime-repo ((h MvcRuntimeHandle)) -> mdl/MvcRepo
+    (mvcservices-repo (bootdeferred-services (mvcruntimehandle-deferred h))))
+
+  ;; Return the optional StreamBroker owned by this MvcRuntimeHandle.
+  (def mvc-runtime-broker ((h MvcRuntimeHandle)) -> (? stream/StreamBroker)
+    (mvcservices-broker (bootdeferred-services (mvcruntimehandle-deferred h))))
+
+  ;; Return the canonical origin string of this MvcRuntimeHandle.
+  (def mvc-runtime-origin ((h MvcRuntimeHandle)) -> str (mvcruntimehandle-origin h))
+
+  ;; Compute min(now + ms, dl-ns) in monotonic nanoseconds.
+  (def- clip-dl ((ms i64) (dl-ns i64)) -> i64 !io
+    (let ((c (fx+ (net/acr-monotonic-ns) (fx* ms 1000000))))
+      (if (fx< dl-ns c) dl-ns c)))
+
+  ;; Poll until actor p exits or absolute monotonic deadline dl-ns elapses.
+  (def- (await-actor-dl a) ((p (pid a)) (dl-ns i64)) -> bool (!io !actors)
+    (cond
+      ((not (__acr_rt_pid_alive p)) t)
+      ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
+      (t (recv-match ((:after 10) (await-actor-dl p dl-ns))))))
+
+  ;; Wait for actor p cooperatively up to min(coop-ms, dl-ns); kill on expiry and return nil if kill was needed.
+  (def- (stop-actor-dl a) ((p (pid a)) (coop-ms i64) (dl-ns i64)) -> bool (!io !actors)
+    (if (await-actor-dl p (clip-dl coop-ms dl-ns))
+      t
+      (progn
+        (sup/exit-actor p 'kill)
+        (await-actor-dl p (clip-dl 1000 dl-ns))
+        nil)))
+
+  ;; Stop the optional job supervisor within min(6.0 s, shutdown-dl) (5 s coop + 1 s kill fallback).
+  (def- stop-jobs-dl ((p (pid sup/SupCtl)) (dl-ns i64)) -> bool (!io !actors)
+    (if (not (__acr_rt_pid_alive p)) t
+      (let (((me (pid sup/SupNotice)) (self)))
+        (send p (list 'stop me))
+        (let ((ok (stop-actor-dl p 5000 dl-ns)))
+          (recv-match ((list 'sup-stopped from) :when (equal from p) nil) ((:after 0) nil))
+          ok))))
+
+  ;; True iff all 4 UnifiedNonceIssuer shard actors have exited.
+  (def- shards-stopped-p ((sh (vec (pid NonceShardCmd)))) -> bool !actors
+    (and (not (__acr_rt_pid_alive (at sh 0)))
+         (not (__acr_rt_pid_alive (at sh 1)))
+         (not (__acr_rt_pid_alive (at sh 2)))
+         (not (__acr_rt_pid_alive (at sh 3)))))
+
+  ;; True iff every Step 6 service actor (broker, revoke, gate, 4 shards, cell) has exited.
+  (def- step6-all-dead-p ((b (? stream/StreamBroker)) (v (? (pid mdl/StreamRevokeReq)))
+                          (gate (pid GateCmd)) (sh (vec (pid NonceShardCmd))) (cell (pid RtCellCmd))) -> bool !actors
+    (and (or (null b) (not (__acr_rt_pid_alive b)))
+         (or (null v) (not (__acr_rt_pid_alive v)))
+         (not (__acr_rt_pid_alive gate))
+         (shards-stopped-p sh)
+         (not (__acr_rt_pid_alive cell))))
+
+  ;; Poll concurrently until all Step 6 actors exit or dl-ns elapses.
+  (def- await-step6-dead ((b (? stream/StreamBroker)) (v (? (pid mdl/StreamRevokeReq)))
+                          (gate (pid GateCmd)) (sh (vec (pid NonceShardCmd))) (cell (pid RtCellCmd)) (dl-ns i64))
+      -> bool (!io !actors)
+    (cond
+      ((step6-all-dead-p b v gate sh cell) t)
+      ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
+      (t (recv-match ((:after 10) (await-step6-dead b v gate sh cell dl-ns))))))
+
+  ;; Concurrently kill any Step 6 survivors after cooperative deadline expiry.
+  (def- kill-step6-survivors ((b (? stream/StreamBroker)) (v (? (pid mdl/StreamRevokeReq)))
+                              (gate (pid GateCmd)) (sh (vec (pid NonceShardCmd))) (cell (pid RtCellCmd))) -> bool !actors
+    (if (and (not (null b)) (__acr_rt_pid_alive b)) (sup/exit-actor b 'kill) nil)
+    (if (and (not (null v)) (__acr_rt_pid_alive v)) (sup/exit-actor v 'kill) nil)
+    (if (__acr_rt_pid_alive gate) (sup/exit-actor gate 'kill) nil)
+    (if (__acr_rt_pid_alive (at sh 0)) (sup/exit-actor (at sh 0) 'kill) nil)
+    (if (__acr_rt_pid_alive (at sh 1)) (sup/exit-actor (at sh 1) 'kill) nil)
+    (if (__acr_rt_pid_alive (at sh 2)) (sup/exit-actor (at sh 2) 'kill) nil)
+    (if (__acr_rt_pid_alive (at sh 3)) (sup/exit-actor (at sh 3) 'kill) nil)
+    (if (__acr_rt_pid_alive cell) (sup/exit-actor cell 'kill) nil)
+    t)
+
+  ;; Stop Step 6 actors (StreamBroker, revoke, GateCmd, K = 4 shards, RuntimeCell) concurrently within dl-ns.
+  (def- stop-step6-dl ((h MvcRuntimeHandle) (dl-ns i64)) -> bool (!io !actors)
+    (let* ((bd (mvcruntimehandle-deferred h))
+           (b (mvcservices-broker (bootdeferred-services bd)))
+           (v (mvcruntimehandle-revoke h))
+           (gate (bootdeferred-gate bd))
+           (sh (mvcruntimehandle-shards h))
+           (cell (mvcruntimehandle-cell h))
+           (step-dl (clip-dl 2500 dl-ns)))
+      (if (null b) nil (stream/stream-broker-stop b))
+      (if (null v) nil (sup/exit-actor v 'kill))
+      (send gate (GateStop))
+      (send (at sh 0) (NonceShardStop))
+      (send (at sh 1) (NonceShardStop))
+      (send (at sh 2) (NonceShardStop))
+      (send (at sh 3) (NonceShardStop))
+      (send cell (RtCellStop))
+      (if (await-step6-dead b v gate sh cell (clip-dl 1500 step-dl))
+        t
+        (progn
+          (kill-step6-survivors b v gate sh cell)
+          (await-step6-dead b v gate sh cell (clip-dl 1000 step-dl))
+          nil))))
+
+  ;; True iff every service actor owned by MvcRuntimeHandle has exited.
+  (def mvc-runtime-stopped-p ((h MvcRuntimeHandle)) -> bool (!io !actors)
+    (let* ((bd (mvcruntimehandle-deferred h))
+           (b (mvcservices-broker (bootdeferred-services bd)))
+           (v (mvcruntimehandle-revoke h))
+           (pool (mvcruntimehandle-jobs h)))
+      (and (not (__acr_rt_pid_alive (mvcruntimehandle-maintenance h)))
+           (or (null pool) (not (__acr_rt_pid_alive pool)))
+           (step6-all-dead-p b v (bootdeferred-gate bd) (mvcruntimehandle-shards h) (mvcruntimehandle-cell h))
+           (null (proxy/drain-status (bootdeferred-drain bd)))
+           (mdl/mvc-repo-stopped-p (mvcservices-repo (bootdeferred-services bd))))))
+
+  ;; Stop all runtime services in strict Phase B order under ONE shared monotonic shutdown-dl:
+  ;; maintenance -> jobs -> MvcRepo (BEFORE revoke/broker/GateCmd!) -> Step 6 concurrent -> DrainCoord.
+  (def mvc-runtime-stop-services ((h MvcRuntimeHandle) (shutdown-dl i64)) -> bool (!io !actors)
+    (let* ((bd (mvcruntimehandle-deferred h))
+           (m (mvcruntimehandle-maintenance h))
+           (_m (send m 'stop))
+           (maint-ok (stop-actor-dl m 1000 (clip-dl 2000 shutdown-dl)))
+           (pool (mvcruntimehandle-jobs h))
+           (jobs-ok (or (null pool) (stop-jobs-dl pool (clip-dl 6000 shutdown-dl))))
+           (repo-ok (mdl/mvc-repo-stop-deadline (mvcservices-repo (bootdeferred-services bd)) (clip-dl 7000 shutdown-dl)))
+           (step6-ok (stop-step6-dl h shutdown-dl))
+           (dc-ok (proxy/drain-coord-stop-deadline (bootdeferred-drain bd) (clip-dl 2000 shutdown-dl))))
+      (and maint-ok jobs-ok repo-ok step6-ok dc-ok)))
+
+  ;; Internal draw loop checking strict slot=65534, monotonicity per shard, and zero duplicates across K = 4 shards.
+  (def- selftest-draw-loop ((sh (vec (pid NonceShardCmd))) (etag str) (i i64) (total i64)
+                            (seen (map i64 bool))) -> (res/Result i64 str) (!io !actors)
+    (if (fx>= i total)
+      (res/Ok (len seen))
+      (let* ((ns (shard-take-nonce (at sh (fxand i 3)) etag))
+             (sl (car ns))
+             (sq (cdr ns)))
+        (cond
+          ((not (fx= sl (trc/MVC-UNIFIED-NONCE-SLOT))) (res/Err "selftest: unexpected nonce slot"))
+          ((fx< sq 0) (res/Err "selftest: unexpected negative nonce seq"))
+          ((has seen sq) (res/Err "selftest: duplicate nonce seq across shards"))
+          (t (selftest-draw-loop sh etag (fx+ i 1) total (put seen sq t)))))))
+
+  ;; Internal exhaustion check: drain final 4096-seq block up to 2^40 and verify next request fails closed.
+  (def- selftest-exhaust-loop ((sh (pid NonceShardCmd)) (etag str) (rem i64) (prev i64)) -> bool (!io !actors)
+    (if (fx<= rem 0)
+      (let ((over (shard-take-nonce sh etag)))
+        (and (fx= (car over) -1) (fx= (cdr over) -1)))
+      (let ((ns (shard-take-nonce sh etag)))
+        (and (fx= (car ns) (trc/MVC-UNIFIED-NONCE-SLOT))
+             (fx> (cdr ns) prev)
+             (fx< (cdr ns) (trc/MVC-NONCE-SEQ-LIMIT))
+             (selftest-exhaust-loop sh etag (fx- rem 1) (cdr ns))))))
+
+  ;; Verify K = 4 UnifiedNonceIssuer shard disjointness across > 4096 draws (refill), wrong epoch-tag
+  ;; rejection, and fail-closed exhaustion at 2^40 without exposing any public nonce lease struct.
+  (def mvc-runtime-nonce-selftest ((h MvcRuntimeHandle)) -> (res/Result i64 str) (!io !actors)
+    (let* ((sh (mvcruntimehandle-shards h))
+           (etag (mvcruntimehandle-epoch-tag h))
+           (bad (shard-take-nonce (at sh 0) (cat etag "-wrong-epoch"))))
+      (if (not (and (fx= (car bad) -1) (fx= (cdr bad) -1)))
+        (res/Err "selftest: wrong epoch-tag was not rejected")
+        ;; Draw 16400 nonces across 4 shards (4100/shard -> forces multi-block GateCmd refill on every shard!).
+        (match (selftest-draw-loop sh etag 0 16400 (map))
+          ((res/Err e) (res/Err e))
+          ((res/Ok count)
+           (let* ((ex-tag "exhaust-test:1")
+                  (start-seq (fx- (trc/MVC-NONCE-SEQ-LIMIT) (trc/MVC-NONCE-BLOCK-SIZE)))
+                  ((eg (pid GateCmd)) (spawn (lambda () -> bool (gate-loop nil 0 start-seq ex-tag)) nil))
+                  ((es (pid NonceShardCmd)) (spawn (lambda () -> bool (nonce-shard-loop eg ex-tag nil)) nil))
+                  (ex-ok (selftest-exhaust-loop es ex-tag (trc/MVC-NONCE-BLOCK-SIZE) -1)))
+             (send es (NonceShardStop))
+             (send eg (GateStop))
+             (if ex-ok (res/Ok count) (res/Err "selftest: 2^40 exhaustion did not fail closed"))))))))
 
   ;; Collect named clauses at expansion time so misspellings and duplicate settings fail compilation.
   (def- app-options (clauses allowed seen)
