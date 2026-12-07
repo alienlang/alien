@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 34 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 35 fns, 0 structs | 13 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -371,6 +371,29 @@ def xac_source_output_conflict_err(opts: XacOpts) -> Any:
         return "--jit-aln is mutually exclusive with --file and --aln-manifest"
     elif (al_truthy(auto_xao) and al_truthy(man_p)):
         return "--auto-xao cannot be combined with --aln-manifest (use --file <path>)"
+    else:
+        return None
+
+# Reject --check-only without a source or with any artifact, run, ACR or non-compile mode (it never publishes or runs).
+# local
+def xac_check_only_conflict_err(opts: XacOpts) -> Any:
+    nc = xac_active_non_compile_flag(opts)
+    if (not al_truthy(opts.get("check-only"))):
+        return None
+    elif ((opts.get("file") is None) and (opts.get("manifest") is None)):
+        return "--check-only requires --file <path> or --aln-manifest <path>"
+    elif (not (nc is None)):
+        return ("--check-only cannot be combined with " + nc)
+    elif (xac_output_mode_count(opts) > 0):
+        return "--check-only cannot be combined with --bin/--out-elf, --out-obj, --link-exe, --link-shared, or --link-staticlib"
+    elif (not (opts.get("run") is None)):
+        return "--check-only cannot be combined with --run"
+    elif al_truthy(opts.get("acr")):
+        return "--check-only cannot be combined with --acr"
+    elif al_truthy(opts.get("lib")):
+        return "--check-only cannot be combined with --lib"
+    elif (not (opts.get("assemble") is None)):
+        return "--check-only cannot be combined with --assemble"
     else:
         return None
 
@@ -1242,7 +1265,7 @@ def xa_cli_main() -> int:
                                                         None
                                                     ))
                                             )
-                                    )((None if al_truthy(opts0.get("help")) else (cons("cli", "--strict-types cannot be combined with --no-typecheck") if (al_truthy(opts0.get("strict-types")) and al_truthy(opts0.get("no-typecheck"))) else (cons("cli", source_output_err) if al_truthy(source_output_err) else (cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") if (al_truthy(opts0.get("native")) and
+                                    )((None if al_truthy(opts0.get("help")) else (cons("cli", "--strict-types cannot be combined with --no-typecheck") if (al_truthy(opts0.get("strict-types")) and al_truthy(opts0.get("no-typecheck"))) else (cons("cli", source_output_err) if al_truthy(source_output_err) else (cons("cli", xac_check_only_conflict_err(opts0)) if (not (xac_check_only_conflict_err(opts0) is None)) else (cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") if (al_truthy(opts0.get("native")) and
                                             (opts0.get("verify") is None) and
                                             (opts0.get("verify-native") is None)) else ((
                                             lambda ce:
@@ -1258,7 +1281,7 @@ def xa_cli_main() -> int:
                                                     if (ce is None)
                                                     else cons(("emit-air-l" if al_truthy(opts0.get("emit-air-l")) else "emit-air"), ce)
                                                 )
-                                        )(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else (xac_mt_conflict_err(opts0) if (not (xac_mt_conflict_err(opts0) is None)) else None))))))))))))))))
+                                        )(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else (xac_mt_conflict_err(opts0) if (not (xac_mt_conflict_err(opts0) is None)) else None)))))))))))))))))
                             )(xac_source_output_conflict_err(opts0))
                     )((map_put(opts00, "a64-lse", "on") if al_equal(lse_env, "1") else (map_put(opts00, "a64-lse", "off") if al_equal(lse_env, "0") else opts00)))
             )((xac_getenv("ALIEN_A64_LSE") if (opts00.get("a64-lse") is None) else None))

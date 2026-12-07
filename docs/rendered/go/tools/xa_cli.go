@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 34 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 35 fns, 0 structs | 13 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -491,6 +491,31 @@ func xacSourceOutputConflictErr(opts XacOpts) any {
 		return "--jit-aln is mutually exclusive with --file and --aln-manifest"
 	} else if (alTruthy(autoXao) && alTruthy(manP)) {
 		return "--auto-xao cannot be combined with --aln-manifest (use --file <path>)"
+	} else {
+		return nil
+	}
+}
+
+// Reject --check-only without a source or with any artifact, run, ACR or non-compile mode (it never publishes or runs).
+// local
+func xacCheckOnlyConflictErr(opts XacOpts) any {
+	nc := xacActiveNonCompileFlag(opts)
+	if (!(alTruthy(alGet(opts, "check-only")))) {
+		return nil
+	} else if ((alGet(opts, "file") == nil) && (alGet(opts, "manifest") == nil)) {
+		return "--check-only requires --file <path> or --aln-manifest <path>"
+	} else if (!(nc == nil)) {
+		return alCat("--check-only cannot be combined with ", nc)
+	} else if (xacOutputModeCount(opts) > 0) {
+		return "--check-only cannot be combined with --bin/--out-elf, --out-obj, --link-exe, --link-shared, or --link-staticlib"
+	} else if (!(alGet(opts, "run") == nil)) {
+		return "--check-only cannot be combined with --run"
+	} else if alTruthy(alGet(opts, "acr")) {
+		return "--check-only cannot be combined with --acr"
+	} else if alTruthy(alGet(opts, "lib")) {
+		return "--check-only cannot be combined with --lib"
+	} else if (!(alGet(opts, "assemble") == nil)) {
+		return "--check-only cannot be combined with --assemble"
 	} else {
 		return nil
 	}
@@ -1336,6 +1361,8 @@ func xaCliMain() int64 {
 						return alCons("cli", "--strict-types cannot be combined with --no-typecheck")
 					} else if alTruthy(sourceOutputErr) {
 						return alCons("cli", sourceOutputErr)
+					} else if (!(xacCheckOnlyConflictErr(opts0) == nil)) {
+						return alCons("cli", xacCheckOnlyConflictErr(opts0))
 					} else if (alTruthy(alGet(opts0, "native")) &&
 						(alGet(opts0, "verify") == nil) &&
 						(alGet(opts0, "verify-native") == nil)) {
