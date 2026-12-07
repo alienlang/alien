@@ -586,9 +586,18 @@ func xcbLoad(c XaiCfgMap, st any, b int64, ix int64, disp int64, w int64, signed
 		return alValues(c1, xctTop())
 	} else {
 		orel := xctOrelW(xctObjrel(base, disp, (ix >= 0), xcbIdxNnP(st, ix)), w)
-		s, fx_2 := xctRgReadLoop(c1, xctBaseIds(base), orel, nil, true)
+		s, fx_2 := xctRgReadWord(c1, xctBaseIds(base), orel, func() any { if (ix < 0) { return w }; return 0 }())
 		v := xcbLoadedAv(s, fx_2, w, signedP, xcbRawRegionsP(c1, base))
-		return alValues(c1, func() any { if ((ix < 0) && alTruthy(xctMetaLoadP(c1, base, orel))) { return xctMetaAv(v, orel) }; return v }())
+		fv := func() any { if (ix < 0) { return xctFldLoad(c1, xctBaseIds(base), orel, w) }; return nil }()
+		return alValues(c1, func() any {
+			if (!(fv == nil)) {
+				return fv
+			} else if ((ix < 0) && alTruthy(xctMetaLoadP(c1, base, orel))) {
+				return xctWithNn(v)
+			} else {
+				return v
+			}
+		}())
 	}
 }
 
@@ -671,10 +680,12 @@ func xcbStore(c XaiCfgMap, st any, b int64, ix int64, disp int64, w int64, v any
 			},
 			ids,
 		)
-		c2 := xctRgWriteLoop(
+		c2 := xctHeapStore(
 			c1,
 			ids,
 			xctOrelW(xctObjrel(base, disp, (ix >= 0), xcbIdxNnP(st, ix)), w),
+			func() any { if (ix < 0) { return w }; return 0 }(),
+			v,
 			xctStoreTaint(c1, v),
 			alAnd((w == 8), func() any { return xctFx(v) }),
 		)
@@ -942,7 +953,10 @@ func xcbStepFlagUse(c XaiCfgMap, st any, ins any, idx int64) any {
 // mov/lea/movzx/movsx register forms.
 func xcbStepMov(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
-	if (op == 1) {
+	if ((op == 1) && (nth(2, ins) == 12) && alTruthy(xctHpRegP(xcbReg(st, 12)))) {
+		c2, av := xctHpCopy(c, idx)
+		return alValues(c2, xcbSetVn(st, nth(1, ins), av, xcbFresh(idx)), 0, nil)
+	} else if (op == 1) {
 		return alValues(c, xcbSetVn(st, nth(1, ins), xcbReg(st, nth(2, ins)), xcbVn(st, nth(2, ins))), 0, nil)
 	} else if (op == 4) {
 		return alValues(c, xcbSetVn(st, nth(1, ins), xctConst(nth(2, ins)), xcbFresh(idx)), 0, nil)
@@ -2196,11 +2210,11 @@ func xcbRounds(c XaiCfgMap, lbl string, st any, n int64) XaiCfgMap {
 	sv := alMapGetOr(c, "sver", 0)
 	gs0 := xcbSerMap(alGet(c, "gs"))
 	c1 := alPut(alPut(alPut(alPut(alPut(alPut(c, "viol", nil), "vseen", map[any]any{}), "rdone", map[any]any{}), "mchg", nil), "inprog", map[any]any{}), "nctx", map[any]any{})
-	c2, _ := xcbCallFn(c1, lbl, st)
+	c2, ex := xcbCallFn(c1, lbl, st)
 	if ((!(alTruthy(alGet(c2, "mchg")))) &&
 		(sv == alMapGetOr(c2, "sver", 0)) &&
 		alEqual(gs0, xcbSerMap(alGet(c2, "gs")))) {
-		return c2
+		return xctNoretCheck(c2, alCat("[B] ", lbl), ex)
 	} else if (n > 40) {
 		return alNarrow[XaiCfgMap](alPut(c2, "viol", alCons(alCat("[B] ", lbl, ": interprocedural taint rounds did not converge (fail closed)"), alGet(c2, "viol"))))
 	} else {
