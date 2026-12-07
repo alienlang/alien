@@ -176,8 +176,9 @@
 
 ;; Assembles an irregular P1 FEM diffusion/reaction operator without changing the FEM package.
 (def- fem-matrix () -> (r/Result sp/CsrMatrix str)
-  (let ((lim (mesh/make-femlimits 200 300 4096)) (n 11))
-    (let-result ((m (mesh/fem-mesh-rect (fx- n 1) (fx- n 1) 0.0 0.0 1.0 1.0 lim))
+  (let ((n 11))
+    (let-result ((lim (mesh/fem-limits-with 200 300 4096))
+                 (m (mesh/fem-mesh-rect (fx- n 1) (fx- n 1) 0.0 0.0 1.0 1.0 lim))
                  (j (mesh/fem-mesh-from-arrays (jitter (mesh/femmesh-x m) (f64-vec-make (fx* n n) 0.0) 0 n 7)
                       (jitter (mesh/femmesh-y m) (f64-vec-make (fx* n n) 0.0) 0 n 11) (mesh/femmesh-tris m)
                       (i32-vec-make 0 0) lim))
