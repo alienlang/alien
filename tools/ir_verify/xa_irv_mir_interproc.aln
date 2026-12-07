@@ -1800,9 +1800,9 @@
              entry-p)))))))
 
 ;; CFG successors of block `b` (of `nb`, `bmap` holding `(s . e)` ranges) for the x9 liveness pre-pass: its local branch
-;; targets and fallthrough, the jump-table arms `jt` after a `br` (a `br` outside a verified dispatch leaves the
-;; function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
-(def- xav-a64-x9-succs ((imap vec) (bmap vec) (b i64) (nb i64) (l2b xai-str-int-map) (addr list) (jt list)) -> list
+;; targets and fallthrough, the jump-table arms after a `br` (xav-a64-br-arms; a `br` outside a verified dispatch
+;; leaves the function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
+(def- xav-a64-x9-succs ((imap vec) (bmap vec) (b i64) (nb i64) (l2b xai-str-int-map) (addr list) (jt vec)) -> list
   (let* ((ins (at imap (fx- (cdr (at bmap b)) 1)))
          (op (car ins))
          (tl (case op ((b) (xav-i1 ins)) ((bcond cbz cbnz) (xav-i2 ins)) ((tbz tbnz) (xav-i3 ins)) (else nil)))
@@ -1812,19 +1812,32 @@
       (case op
         (b tb)
         ((bcond cbz cbnz tbz tbnz) (append tb fall))
-        (br jt)
+        (br (xav-a64-br-arms imap (car (at bmap b)) (fx- (cdr (at bmap b)) 1) jt))
         ((ret brk) nil)
         (else fall)))))
 
-;; Blocks of the jump-table arm labels of the function's table metadata `jtbls` (`(xjtbl_* lbl ...)` lists).
-(def- xav-a64-jt-blks (jtbls (l2b xai-str-int-map) (acc list)) -> list
+;; Successor blocks of the `br` at `imap[i0]` (its block starts at `s`) under the arms `jt` (xav-a64-jt-blks): a
+;; dispatch through table T (xav-a64-match-jtbl-br; xav-a64-verify-fn proves its index inside T's span) reaches only
+;; T's own arms, and any other `br` keeps every arm of every table.
+(def- xav-a64-br-arms ((imap vec) (s i64) (i0 i64) (jt vec)) -> list
+  (let ((r (xav-i1 (at imap i0))))
+    (if (not (fixnump r))
+      (at jt 0)
+      (bind (is-jt tlbl _ir) (xav-a64-match-jtbl-br imap s i0 r)
+        (if (and is-jt (has (at jt 1) tlbl)) (get (at jt 1) tlbl) (at jt 0))))))
+
+;; Arm blocks of the function's jump-table metadata `jtbls` (`(xjtbl_* lbl ...)` lists) as `#(all by)`: `all` those of
+;; every table and `by` each table label's own (the union over repeated metadata entries of one label).
+(def- xav-a64-jt-blks (jtbls (l2b xai-str-int-map) (all list) by) -> vec
   (if (not (pairp jtbls))
-    acc
-    (xav-a64-jt-blks (cdr jtbls) l2b
-      (if (pairp (car jtbls))
-        (xav-list-fold (lambda ((a list) l) -> list (if (has l2b (xav-lbl-key l)) (cons (get l2b (xav-lbl-key l)) a) a))
-          acc (cdr (car jtbls)))
-        acc))))
+    (vec all by)
+    (let* ((tb (car jtbls))
+           (bs (if (pairp tb)
+                 (xav-list-fold (lambda ((a list) l) -> list (if (has l2b (xav-lbl-key l)) (cons (get l2b (xav-lbl-key l)) a) a))
+                   nil (cdr tb))
+                 nil)))
+      (xav-a64-jt-blks (cdr jtbls) l2b (append bs all)
+        (if (and (pairp tb) (stringp (car tb))) (put by (car tb) (append bs (get-or by (car tb) nil))) by)))))
 
 ;; One backward pass of the x9 liveness of a function: the blocks from `b` down to 0 joining `live` (a set), returning
 ;; `(values live changed)`.
@@ -1867,7 +1880,7 @@
                (bmap (apply vec (nth 0 ix)))
                (l2b (nth 1 ix)))
           (bind (addr tgts scl) (xav-a64-addr-tgts imap 0 n l2b (nth 0 fe) nil nil nil)
-            (list imap bmap (vec-len bmap) l2b addr (xav-a64-jt-blks (if (fx>= (xav-list-len fe) 6) (nth 5 fe) nil) l2b nil)
+            (list imap bmap (vec-len bmap) l2b addr (xav-a64-jt-blks (if (fx>= (xav-list-len fe) 6) (nth 5 fe) nil) l2b nil (map))
                   tgts (nth 2 ix) (reverse scl))))))))
 
 ;; One walk over `imap[i..n)` (function `fn`): (values addr tgts scl), `addr` the blocks of the local labels that
