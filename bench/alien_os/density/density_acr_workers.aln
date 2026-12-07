@@ -32,14 +32,29 @@
       (send owner cap)
       (listen owner cap)))
 
-  ;; Start each direct worker exactly once, retaining its private mailbox handle.
+  ;; Start a direct worker with its initial generation grant.
+  (def- start-worker ((owner pid) (i i64)) -> pid !actors
+    (let ((p (spawn worker (list owner i))))
+      (send p 1)
+      p))
+
+  ;; Start the density sweep's direct workers and fill their dense mailbox slots in place.
+  (def- launch-dense ((owner pid) (handles (!vec pid)) (i i64)) -> (!vec pid) !actors
+    (if (fx= i (len handles)) handles
+      (launch-dense owner (put handles i (start-worker owner i)) (fx+ i 1))))
+
+  ;; Keep the storm's direct workers in the same table as its independently rebound workers.
   (def- launch ((owner pid) (handles (map i64 pid)) (i i64) (n i64)) -> (map i64 pid) !actors
     (if (fx= i n) handles
-      (let ((p (spawn worker (list owner i))))
-        (send p 1)
-        (launch owner (put handles i p) (fx+ i 1) n))))
+      (launch owner (put handles i (start-worker owner i)) (fx+ i 1) n)))
 
-  ;; Enqueue a wave before draining. Negative injects a fault; zero shuts down direct workers.
+  ;; Send the same checked ping wave without hashing contiguous worker IDs.
+  (def- ping-direct ((handles (vec pid)) (i i64) (phase i64)) -> nil !actors
+    (if (fx= i (len handles)) nil
+      (progn (send (at handles i) (token (grant i 1) phase))
+             (ping-direct handles (fx+ i 1) phase))))
+
+  ;; Enqueue a supervised wave before draining. Negative injects a fault; zero shuts down workers.
   (def- dispatch ((handles (map i64 pid)) (lo i64) (hi i64) (gen i64) (phase i64)) -> nil !actors
     (if (fx= lo hi) nil
       (let ((cap (grant lo gen)))
@@ -89,15 +104,16 @@
 
   ;; Launch to barrier, warm one complete round-trip sweep, and measure one further sweep.
   (def measure-density () -> str (!actors !io !fs-ro)
-    (let* ((start (sys-time-ns))
-           (handles (launch (self) (map) 0 1000)))
+    (let* ((start (sys-time-ns)) (owner (self))
+           ((empty (!vec pid)) (vec-make 1000 owner))
+           (handles (launch-dense owner empty 0)))
       (receive-wave (i64-vec-make 1000 0) 0 1000 (grant 0 1))
       (let* ((launch-ns (fx- (sys-time-ns) start)) (memory (live-memory)))
-        (dispatch handles 0 1000 1 1)
+        (ping-direct handles 0 1)
         (receive-wave (i64-vec-make 1000 0) 0 1000 (token (grant 0 1) 1))
         (let* (((seen !i64-vec) (i64-vec-make 1000 0))
                (ping-start (sys-time-ns)))
-          (dispatch handles 0 1000 1 2)
+          (ping-direct handles 0 2)
           (receive-wave seen 0 1000 (token (grant 0 1) 2))
           (let* ((ping-ns (fx- (sys-time-ns) ping-start)) (p (str (car memory))) (r (str (cdr memory))))
             (cat (str launch-ns) " " (str ping-ns) " " p " " r " " p " " r " 0"))))))
