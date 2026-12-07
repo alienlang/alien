@@ -92,9 +92,10 @@
 (def- x25519-loop ((i i64) (n i64) (k str) (u str)) -> str
   (if (fx>= i n) k (x25519-loop (fx+ i 1) n (ok! (c/x25519 k u)) k)))
 
-;; Ed25519 sign chain: each signature becomes the next message.
-(def- ed-sign-loop ((i i64) (n i64) (seed str) (msg str)) -> str
-  (if (fx>= i n) msg (ed-sign-loop (fx+ i 1) n seed (ok! (c/ed25519-sign seed msg)))))
+;; Ed25519 sign chain with a key expanded once (as the OpenSSL EVP_PKEY and Go PrivateKey arms do): each signature
+;; becomes the next message.
+(def- ed-sign-loop ((i i64) (n i64) (key c/Ed25519Key) (msg str)) -> str
+  (if (fx>= i n) msg (ed-sign-loop (fx+ i 1) n key (c/ed25519-sign-expanded key msg))))
 
 ;; Verify one fixed Ed25519 signature n times, failing closed on any rejection.
 (def- ed-verify-loop ((i i64) (n i64) (pk str) (msg str) (sig str)) -> str
@@ -126,32 +127,35 @@
     (let ((nek (kem/kemkeys-ek (ok! (kem/mlkem768-keygen-internal d z)))))
       (kem-keygen-loop (fx+ i 1) n (sub nek 0 32) z nek))))
 
-;; ML-KEM-768 encaps chain: the shared secret of one round is the message m of the next.
-(def- kem-encaps-loop ((i i64) (n i64) (ek str) (m str) (out str)) -> str
+;; ML-KEM-768 encaps chain with the encapsulation key expanded once (as the OpenSSL and Go key objects are): the
+;; shared secret of one round is the message m of the next.
+(def- kem-encaps-loop ((i i64) (n i64) (ek kem/EncapsKey) (m str) (out str)) -> str
   (if (fx>= i n)
     out
-    (let* ((e (ok! (kem/mlkem768-encaps-internal ek m)))
+    (let* ((e (ok! (kem/mlkem-encaps-expanded ek m)))
            (ss (kem/kemenc-ss e)))
       (kem-encaps-loop (fx+ i 1) n ek ss (cat (kem/kemenc-ct e) ss)))))
 
-;; Decapsulate one fixed ML-KEM-768 ciphertext n times, checking the honest shared secret each round.
-(def- kem-decaps-loop ((i i64) (n i64) (dk str) (ct str) (want str)) -> str
+;; Decapsulate one fixed ML-KEM-768 ciphertext n times with the key expanded once, checking the honest shared secret
+;; each round.
+(def- kem-decaps-loop ((i i64) (n i64) (dk kem/DecapsKey) (ct str) (want str)) -> str
   (if (fx>= i n)
     want
     (progn
-      (must (equal (ok! (kem/mlkem768-decaps dk ct)) want) "mlkem768 decaps")
+      (must (equal (ok! (kem/mlkem-decaps-expanded dk ct)) want) "mlkem768 decaps")
       (kem-decaps-loop (fx+ i 1) n dk ct want))))
 
-;; Deterministic (rnd = 0^32) ML-DSA-65 sign chain with empty context: each signature is the next message.
-(def- dsa-sign-loop ((i i64) (n i64) (xi str) (msg str)) -> str
-  (if (fx>= i n) msg (dsa-sign-loop (fx+ i 1) n xi (ok! (dsa/mldsa-sign-deterministic 65 xi msg "")))))
+;; Deterministic (rnd = 0^32) ML-DSA-65 sign chain with empty context and the signing key expanded once (as the
+;; OpenSSL and Go key objects are): each signature is the next message.
+(def- dsa-sign-loop ((i i64) (n i64) (sk dsa/SigningKey) (msg str)) -> str
+  (if (fx>= i n) msg (dsa-sign-loop (fx+ i 1) n sk (ok! (dsa/mldsa-sign-expanded-deterministic sk msg "")))))
 
-;; Verify one fixed ML-DSA-65 signature n times, failing closed on any rejection.
-(def- dsa-verify-loop ((i i64) (n i64) (pk str) (msg str) (sig str)) -> str
+;; Verify one fixed ML-DSA-65 signature n times with the public key expanded once, failing closed on any rejection.
+(def- dsa-verify-loop ((i i64) (n i64) (pk dsa/VerifyKey) (msg str) (sig str)) -> str
   (if (fx>= i n)
     sig
     (progn
-      (must (dsa/mldsa-verify 65 pk msg "" sig) "mldsa65 verify")
+      (must (dsa/mldsa-verify-expanded pk msg "" sig) "mldsa65 verify")
       (dsa-verify-loop (fx+ i 1) n pk msg sig))))
 
 ;; Shared fixed message for all signature workloads.
@@ -178,7 +182,7 @@
       ((equal w "x25519")
        (let ((nine (cat (bytes-byte 9) (zeros 31))))
          (x25519-loop 0 n nine nine)))
-      ((equal w "ed25519_sign") (ed-sign-loop 0 n seed (msg0)))
+      ((equal w "ed25519_sign") (ed-sign-loop 0 n (ok! (c/ed25519-expand-key seed)) (msg0)))
       ((equal w "ed25519_verify")
        (ed-verify-loop 0 n (ok! (c/ed25519-public-key seed)) (msg0) (ok! (c/ed25519-sign seed (msg0)))))
       ((equal w "p256_sign") (p256-sign-loop 0 n priv (msg0)))
@@ -196,15 +200,16 @@
     (cond
       ((equal w "mlkem768_keygen") (kem-keygen-loop 0 n d z ""))
       ((equal w "mlkem768_encaps")
-       (kem-encaps-loop 0 n (kem/kemkeys-ek (ok! (kem/mlkem768-keygen-internal d z))) m ""))
+       (kem-encaps-loop 0 n (ok! (kem/mlkem768-expand-ek (kem/kemkeys-ek (ok! (kem/mlkem768-keygen-internal d z))))) m ""))
       ((equal w "mlkem768_decaps")
        (let* ((keys (ok! (kem/mlkem768-keygen-internal d z)))
               (e (ok! (kem/mlkem768-encaps-internal (kem/kemkeys-ek keys) m))))
-         (kem-decaps-loop 0 n (kem/kemkeys-dk keys) (kem/kemenc-ct e) (kem/kemenc-ss e))))
-      ((equal w "mldsa65_sign") (dsa-sign-loop 0 n xi (msg0)))
+         (kem-decaps-loop 0 n (ok! (kem/mlkem768-expand-dk (kem/kemkeys-dk keys))) (kem/kemenc-ct e) (kem/kemenc-ss e))))
+      ((equal w "mldsa65_sign") (dsa-sign-loop 0 n (ok! (dsa/mldsa-expand-sk 65 xi)) (msg0)))
       (t
        (let ((kp (ok! (dsa/mldsa-keygen 65 xi))))
-         (dsa-verify-loop 0 n (dsa/keypair-pk kp) (msg0) (ok! (dsa/mldsa-sign-deterministic 65 xi (msg0) ""))))))))
+         (dsa-verify-loop 0 n (ok! (dsa/mldsa-expand-pk 65 (dsa/keypair-pk kp))) (msg0)
+                          (ok! (dsa/mldsa-sign-deterministic 65 xi (msg0) ""))))))))
 
 ;; Ordered workload names shared by every arm and by run.aln.
 (def- workloads () -> (list str)

@@ -1254,7 +1254,8 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_ascii_downcase") ||
         al_equal(nm, "rt_b_bytes_keccak_f1600") ||
         al_equal(nm, "rt_b_bytes_sha512") ||
-        al_equal(nm, "rt_b_bytes_sha384"))) {
+        al_equal(nm, "rt_b_bytes_sha384") ||
+        al_equal(nm, "rt_b_bytes_keccak_f1600_4x"))) {
         return 1n;
       } else if ((al_equal(nm, "rt_b_bytes_u32_at") ||
         al_equal(nm, "rt_b_bytes_u64_at") ||
@@ -1294,7 +1295,8 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_aes256_gcm_open") ||
         al_equal(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
         al_equal(nm, "rt_b_bytes_chacha20_poly1305_open") ||
-        al_equal(nm, "rt_b_bytes_keccak_sponge"))) {
+        al_equal(nm, "rt_b_bytes_keccak_sponge") ||
+        al_equal(nm, "rt_b_bytes_keccak_xof4x"))) {
         return 4n;
       } else {
         return -1n;
@@ -1421,7 +1423,8 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_i32_vec_hist") ||
         al_equal(nm, "rt_b_i64_vec_radix_part8") ||
         al_equal(nm, "rt_b_i64_vec_hash_sum") ||
-        al_equal(nm, "rt_b_i64_vec_ntt"))) {
+        al_equal(nm, "rt_b_i64_vec_ntt") ||
+        al_equal(nm, "rt_b_i64_vec_pqmul"))) {
         return 4n;
       } else if ((al_equal(nm, "rt_b_i32_vec_mask_range") || al_equal(nm, "rt_b_i32_vec_filter_range"))) {
         return 5n;

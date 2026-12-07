@@ -91,6 +91,10 @@ export function xaWordBuiltinInfo(name: unknown): unknown {
     return [3n, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"];
   } else if (al_equal(name, "bytes-keccak-sponge")) {
     return [4n, "rt_b_bytes_keccak_sponge", "rt_clo_bytes_keccak_sponge"];
+  } else if (al_equal(name, "bytes-keccak-f1600-4x")) {
+    return [1n, "rt_b_bytes_keccak_f1600_4x", "rt_clo_bytes_keccak_f1600_4x"];
+  } else if (al_equal(name, "bytes-keccak-xof4x")) {
+    return [4n, "rt_b_bytes_keccak_xof4x", "rt_clo_bytes_keccak_xof4x"];
   } else if (al_equal(name, "f64->bits")) {
     return [1n, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
   } else if (al_equal(name, "bits->f64")) {
@@ -158,8 +162,9 @@ export function xaWordAead4P(hn: unknown): unknown {
 }
 
 /**
- * The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)` and
- * `(bytes-keccak-sponge msg rate ds outlen)`, keyed by their exact arity.
+ * The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)`,
+ * `(bytes-keccak-sponge msg rate ds outlen)` and the 4-way `(bytes-keccak-f1600-4x st4)` and
+ * `(bytes-keccak-xof4x msgs rate ds outlen)`, keyed by their exact arity.
  */
 export function xaWordKeccakP(hn: unknown, argc: unknown): unknown {
   if (al_equal(hn, "bytes-keccak-f1600")) {
@@ -167,6 +172,10 @@ export function xaWordKeccakP(hn: unknown, argc: unknown): unknown {
   } else if (al_equal(hn, "bytes-keccak-absorb")) {
     return al_equal(argc, 3n);
   } else if (al_equal(hn, "bytes-keccak-sponge")) {
+    return al_equal(argc, 4n);
+  } else if (al_equal(hn, "bytes-keccak-f1600-4x")) {
+    return al_equal(argc, 1n);
+  } else if (al_equal(hn, "bytes-keccak-xof4x")) {
     return al_equal(argc, 4n);
   } else {
     return null;
@@ -212,7 +221,7 @@ export function xaWordRetType(hn: unknown, argc: unknown): unknown {
     return "str";
   } else if ((al_equal(argc, 1n) && al_truthy(xaWordSha512P(hn)))) {
     return "str";
-  } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-ntt"))) {
+  } else if ((al_equal(argc, 4n) && al_truthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul")))) {
     return "i64-vec";
   } else {
     return 0n;
@@ -268,6 +277,12 @@ export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown
     } else {
       return 1n;
     }
+  } else if ((al_equal(argc, 4n) && al_equal(hn, "i64-vec-pqmul"))) {
+    if ((idx < 3n)) {
+      return "i64-vec";
+    } else {
+      return 1n;
+    }
   } else {
     return 0n;
   }
@@ -309,7 +324,9 @@ export function xaWordRtKind(rtn: unknown): unknown {
     "rt_b_bytes_keccak_absorb",
     "rt_b_bytes_keccak_sponge",
     "rt_b_bytes_sha512",
-    "rt_b_bytes_sha384"
+    "rt_b_bytes_sha384",
+    "rt_b_bytes_keccak_f1600_4x",
+    "rt_b_bytes_keccak_xof4x"
   ))) {
     return "string";
   } else if (al_truthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
@@ -407,7 +424,10 @@ export function xaWordRtArity2P(rtn: unknown): unknown {
             ? true
             : al_or(
               xaWordRtF64P(rtn),
-              () => xaStrIn(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block")
+              () => al_or(
+                xaStrIn(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block"),
+                () => (al_equal(rtn, "rt_keccak4x_hw") || al_equal(rtn, "rt_keccak1x_hw"))
+              )
             )
         )
     )
@@ -438,17 +458,25 @@ export function xaWordRtArity1P(rtn: unknown): unknown {
       "rt_b_bytes_keccak_f1600",
       "rt_b_bytes_sha512",
       "rt_b_bytes_sha384",
-      "rt_sha512_hw_probe"
+      "rt_sha512_hw_probe",
+      "rt_b_bytes_keccak_f1600_4x",
+      "rt_pqc_hw_probe"
     )
   );
 }
 
 /**
- * The `i64-vec-ntt` runtime labels: the copying `rt_b_` form and the in-place `rt_fbip_` form, each returning an
- * i64-vec or raising.
+ * The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+ * forms, each returning an i64-vec or raising.
  */
 export function xaWordNttRtP(rtn: unknown): unknown {
-  return xaStrIn(rtn, "rt_b_i64_vec_ntt", "rt_fbip_i64_vec_ntt");
+  return xaStrIn(
+    rtn,
+    "rt_b_i64_vec_ntt",
+    "rt_fbip_i64_vec_ntt",
+    "rt_b_i64_vec_pqmul",
+    "rt_fbip_i64_vec_pqmul"
+  );
 }
 
 /** Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin. */
@@ -475,7 +503,11 @@ export function xaWordRtArity4P(rtn: unknown): unknown {
     "rt_b_bytes_keccak_sponge",
     "rt_b_i64_vec_ntt",
     "rt_fbip_i64_vec_ntt",
-    "rt_sha512_blocks_hw"
+    "rt_sha512_blocks_hw",
+    "rt_b_bytes_keccak_xof4x",
+    "rt_ntt_avx2",
+    "rt_b_i64_vec_pqmul",
+    "rt_fbip_i64_vec_pqmul"
   );
 }
 

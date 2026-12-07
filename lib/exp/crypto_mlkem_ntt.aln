@@ -14,7 +14,7 @@
           ntt-at invntt-at basemul-acc-at tomont-at reduce-at freeze-at add-at sub-at
           tomont-add-freeze-at add-freeze-compress-at sub-freeze-compress-at
           compress-at decompress-at byte-encode byte-decode count-ge-q byte-decode-12-checked
-          sample-ntt-at sample-cbd-at
+          sample-ntt-at sample-ntt-x4-at sample-cbd-at
           poly-zero poly-ntt poly-invntt poly-basemul poly-add poly-sub poly-tomont poly-reduce poly-freeze
           poly-compress poly-decompress poly-byte-encode poly-byte-decode poly-byte-decode-12
           poly-sample-ntt poly-sample-cbd)
@@ -270,9 +270,32 @@
       (bm-gen-loop (bm-acc-term dst o a (fx+ ao (fx* j as)) b (fx+ bo (fx* j 256)) 0 (fx= j 0))
                    o a ao as b bo (fx+ j 1) k)))
 
+  ;; Polynomial index of a whole-polynomial offset below 2^16 (the `i64-vec-pqmul` spec field), else -1.
+  (def- poly-index ((off i64)) -> i64
+    (if (and (fx= (fxand off 255) 0) (fx>= off 0) (fx< off 65536)) (fxshr off 8) -1))
+
+  ;; `i64-vec-pqmul` spec (mode 2) for the deferred k-term BaseCaseMultiply, or -1 when an offset or the stride is not
+  ;; a whole polynomial index.
+  (def- bm-spec ((o i64) (ao i64) (as i64) (bo i64) (k i64)) -> i64
+    (let ((po (poly-index o))
+          (pa (poly-index ao))
+          (ps (poly-index as))
+          (pb (poly-index bo)))
+      (if (and (fx>= po 0) (fx>= pa 0) (fx>= ps 0) (fx>= pb 0))
+        (fxor 2 (fxor (fxshl k 2) (fxor (fxshl po 5) (fxor (fxshl pa 13) (fxor (fxshl ps 21) (fxshl pb 29))))))
+        -1)))
+
   ;; dst[o..o+256) = sum_{j<k} a[ao + j*as ..] o b[bo + 256j ..] (NTT-domain BaseCaseMultiply, times 2^-16).
-  ;; A stride as = 256 walks a matrix row, as = 256k walks a column (the transpose used by encryption).
+  ;; A stride as = 256 walks a matrix row, as = 256k walks a column (the transpose used by encryption). The deferred
+  ;; k = 1, 3, 4 forms run in the `i64-vec-pqmul` runtime builtin when every offset is a whole polynomial index.
   (def basemul-acc-at ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (as i64) (b i64-vec) (bo i64) (k i64)) -> !i64-vec
+    (let ((spec (if (or (fx= k 1) (fx= k 3) (fx= k 4)) (bm-spec o ao as bo k) -1)))
+      (if (fx>= spec 0)
+        (i64-vec-pqmul dst a b spec)
+        (bm-scalar dst o a ao as b bo k))))
+
+  ;; The coefficient-loop BaseCaseMultiply paths of basemul-acc-at.
+  (def- bm-scalar ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (as i64) (b i64-vec) (bo i64) (k i64)) -> !i64-vec
     (cond
       ((and (fx= k 3) (fx= bo 0) (fx= as 256)) (bm-k3-row dst o a ao b 0))
       ((and (fx= k 3) (fx= bo 0) (fx= as 768)) (bm-k3-col dst o a ao b 0))
@@ -582,6 +605,20 @@
   (def sample-ntt-at ((dst !i64-vec) (o i64) (seed str)) -> !i64-vec
     (let ((x (sha3/shake128-absorb-squeeze seed 3)))
       (sample-loop dst o (fx+ o 256) x (sha3/xof-out x) 0)))
+
+  ;; Sample entries t..cnt-1 of a 4-way SHAKE128 result r (three blocks per stream) into dst[o + 256 t ..), each
+  ;; continuing from its own sponge state when its 504 bytes run out, exactly like sample-ntt-at.
+  (def- sample-x4-loop ((dst !i64-vec) (o i64) (r str) (t i64) (cnt i64)) -> !i64-vec
+    (if (fx>= t cnt)
+      dst
+      (let ((p (fx+ o (fxshl t 8))))
+        (sample-x4-loop (sample-loop dst p (fx+ p 256) (sha3/x4-xof r t 504 168) (sha3/x4-out r t 504) 0) o r (fx+ t 1)
+                        cnt))))
+
+  ;; SampleNTT of cnt (1..4) consecutive polynomials dst[o + 256 t ..) from seeds s0..s3 (equal lengths) in one 4-way
+  ;; SHAKE128 pass; seeds past cnt are padding whose output is discarded. Bit-identical to cnt sample-ntt-at calls.
+  (def sample-ntt-x4-at ((dst !i64-vec) (o i64) (s0 str) (s1 str) (s2 str) (s3 str) (cnt i64)) -> !i64-vec
+    (sample-x4-loop dst o (sha3/shake-x4 s0 s1 s2 s3 168 504) 0 cnt))
 
   ;; SamplePolyCBD_2: decode 8 coefficients per 32-bit word (32 iterations instead of 256).
   (def- cbd2-loop ((dst !i64-vec) (o i64) (buf str) (w-idx i64)) -> !i64-vec

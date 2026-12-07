@@ -1,7 +1,8 @@
-// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 197 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
@@ -2084,6 +2085,760 @@ function xaRtSha512ProbeOnto(acc: unknown): unknown {
   );
 }
 
+/** Emit a VEX.256.66 register-form instruction `opc` in map mm (1 = 0F, 2 = 0F38, 3 = 0F3A): dst <- src1 op src2. */
+// local
+function xaPqV3(acc: unknown, mm: unknown, opc: unknown, dst: unknown, src1: unknown, src2: unknown, imm: unknown): unknown {
+  return xaAeadVx(acc, 1n, 1n, mm, src1, opc, dst, src2, imm);
+}
+
+/** Emit a VEX.256.66.0F shift-by-immediate (opc 0x72 dword / 0x73 qword, ModRM.reg = ext) of src into dst. */
+// local
+function xaPqVsh(acc: unknown, opc: unknown, ext: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
+  return xaAeadVx(acc, 1n, 1n, 1n, dst, opc, ext, src, imm);
+}
+
+/** Broadcast the 32-bit constant k into every dword of ymm y through eax (`vmovd` + `vpbroadcastd`). */
+// local
+function xaPqBcast(acc: unknown, y: unknown, k: unknown): unknown {
+  return xaAeadVx(xaAeadVx(xaAsm(acc, movRi(0n, k)), 0n, 1n, 1n, 0n, 110n, y, 0n, -1n), 1n, 1n, 2n, 0n, 88n, y, y, -1n);
+}
+
+/** Keccak rho rotation offset of lane i = x + 5y. */
+// local
+function xaPqKkRho(i: unknown): unknown {
+  return nth(
+    i,
+    [
+      0n,
+      1n,
+      62n,
+      28n,
+      27n,
+      36n,
+      44n,
+      6n,
+      55n,
+      20n,
+      3n,
+      10n,
+      43n,
+      25n,
+      39n,
+      41n,
+      45n,
+      15n,
+      21n,
+      8n,
+      18n,
+      2n,
+      61n,
+      56n,
+      14n
+    ]
+  );
+}
+
+/** Theta column parities C[x] into ymm x (x..4) from the state at base register s. */
+// local
+function xaPqKkCols(acc: unknown, s: unknown, x: unknown): unknown {
+  if ((x > 4n)) {
+    return acc;
+  } else {
+    return xaPqKkCols(xaAeadYpxorM(xaAeadYpxorM(xaAeadYpxorM(xaAeadYpxorM(xaAeadYld(acc, x, s, (32n * x)), x, x, s, (32n * (x + 5n))), x, x, s, (32n * (x + 10n))), x, x, s, (32n * (x + 15n))), x, x, s, (32n * (x + 20n))), s, (x + 1n));
+  }
+}
+
+/** Theta D[x] = C[x - 1] ^ rotl(C[x + 1], 1) into ymm(5 + x) for x..4 (ymm10, ymm11 scratch). */
+// local
+function xaPqKkDs(acc: unknown, x: unknown): unknown {
+  if ((x > 4n)) {
+    return acc;
+  } else {
+    const c1 = al_mod((x + 1n), 5n);
+    const c4 = al_mod((x + 4n), 5n);
+    return xaPqKkDs(xaPqV3(xaPqV3(xaPqV3(xaPqVsh(acc, 115n, 2n, 10n, c1, 63n), 1n, 212n, 11n, c1, c1, -1n), 1n, 235n, 10n, 10n, 11n, -1n), 1n, 239n, (5n + x), 10n, c4, -1n), (x + 1n));
+  }
+}
+
+/**
+ * B[xo] into ymm xo for output row yo: source lane i = x + 5 xo with x = (3 yo + xo) mod 5 (the pi inverse),
+ * theta-applied from memory and rotated by rho[i] (ymm10 scratch).
+ */
+// local
+function xaPqKkBload(acc: unknown, s: unknown, yo: unknown, xo: unknown): unknown {
+  const xs = al_mod(((3n * yo) + xo), 5n);
+  const i = (xs + (5n * xo));
+  const r = xaPqKkRho(i);
+  const a1 = xaAeadYpxorM(acc, xo, (5n + xs), s, (32n * i));
+  if ((r === 0n)) {
+    return a1;
+  } else {
+    return xaPqV3(xaPqVsh(xaPqVsh(a1, 115n, 6n, 10n, xo, r), 115n, 2n, xo, xo, (64n - r)), 1n, 235n, xo, xo, 10n, -1n);
+  }
+}
+
+/** Load B[xo..4] of output row yo. */
+// local
+function xaPqKkBloads(acc: unknown, s: unknown, yo: unknown, xo: unknown): unknown {
+  if ((xo > 4n)) {
+    return acc;
+  } else {
+    return xaPqKkBloads(xaPqKkBload(acc, s, yo, xo), s, yo, (xo + 1n));
+  }
+}
+
+/** Chi outputs B[x] ^ (~B[x + 1] & B[x + 2]) of row yo for x = xo..4 to base register d, iota (ymm12) on lane 0. */
+// local
+function xaPqKkChi(acc: unknown, d: unknown, yo: unknown, xo: unknown): unknown {
+  if ((xo > 4n)) {
+    return acc;
+  } else {
+    const a1 = xaPqV3(xaPqV3(acc, 1n, 223n, 10n, al_mod((xo + 1n), 5n), al_mod((xo + 2n), 5n), -1n), 1n, 239n, 10n, 10n, xo, -1n);
+    const a2 = (((yo === 0n) && (xo === 0n)) ? xaPqV3(a1, 1n, 239n, 10n, 10n, 12n, -1n) : a1);
+    return xaPqKkChi(xaAeadYst(a2, d, (32n * (xo + (5n * yo))), 10n), d, yo, (xo + 1n));
+  }
+}
+
+/** Rho, pi, chi and iota for output rows yo..4. */
+// local
+function xaPqKkRows(acc: unknown, s: unknown, d: unknown, yo: unknown): unknown {
+  if ((yo > 4n)) {
+    return acc;
+  } else {
+    return xaPqKkRows(xaPqKkChi(xaPqKkBloads(acc, s, yo, 0n), d, yo, 0n), s, d, (yo + 1n));
+  }
+}
+
+/** One Keccak-f[1600] round on all four states, from base register s to base register d; rsi advances one constant. */
+// local
+function xaPqKkRound(acc: unknown, s: unknown, d: unknown): unknown {
+  const a1 = xaPqKkDs(xaPqKkCols(acc, s, 0n), 0n);
+  return xaPqKkRows(xaAsm(xaAeadVxm(a1, 1n, 1n, 2n, 0n, 89n, 12n, 6n, 0n, -1n), addRi(6n, 8n)), s, d, 0n);
+}
+
+/** Emit `rt_keccak4x_hw`: 12 iterations of two rounds (rdi -> frame -> rdi), then wipe the frame and every ymm. */
+// local
+function xaRtKeccak4xOnto(acc: unknown): unknown {
+  const a0 = xaAsm(acc, label("rt_keccak4x_hw"), subRi(4n, 800n), movRi(1n, 12n), label(".Lk4_loop"));
+  const a1 = xaPqKkRound(xaPqKkRound(a0, 7n, 4n), 4n, 7n);
+  const a2 = xaAsm(a1, subRi(1n, 1n), jcc("ne", ".Lk4_loop"));
+  const a3 = xaAeadWipeFrame(xaPqV3(a2, 1n, 239n, 0n, 0n, 0n, -1n), 0n, 25n);
+  return xaAsm(xaAeadVzeroall(a3), addRi(4n, 800n), movRi(0n, 1n), ret());
+}
+
+/** Scalar Keccak register of lane column x: B / C lanes in rax, rbx, rcx, rdx, rbp; D lanes in r8..r12. */
+// local
+function xaPqSkB(x: unknown): unknown {
+  return nth(x, [0n, 3n, 1n, 2n, 5n]);
+}
+
+/** Theta column parities C[x..4] into the B registers from the state at base register s. */
+// local
+function xaPqSkCols(acc: unknown, s: unknown, x: unknown): unknown {
+  if ((x > 4n)) {
+    return acc;
+  } else {
+    const c = xaPqSkB(x);
+    return xaPqSkCols(xaAeadXorqM(xaAeadXorqM(xaAeadXorqM(xaAeadXorqM(xaAeadLdq(acc, c, s, (8n * x)), c, s, (8n * (x + 5n))), c, s, (8n * (x + 10n))), c, s, (8n * (x + 15n))), c, s, (8n * (x + 20n))), s, (x + 1n));
+  }
+}
+
+/** Theta D[x] = C[x - 1] ^ rotl(C[x + 1], 1) into r(8 + x) for x..4. */
+// local
+function xaPqSkDs(acc: unknown, x: unknown): unknown {
+  if ((x > 4n)) {
+    return acc;
+  } else {
+    const d = (8n + x);
+    return xaPqSkDs(xaAsm(
+      acc,
+      movRr(d, xaPqSkB(al_mod((x + 1n), 5n))),
+      rorRi64(d, 63n),
+      xorRr(d, xaPqSkB(al_mod((x + 4n), 5n)))
+    ), (x + 1n));
+  }
+}
+
+/** B[xo..4] of output row yo into the B registers: the pi-inverse source lane, theta-applied and rho-rotated. */
+// local
+function xaPqSkBloads(acc: unknown, s: unknown, yo: unknown, xo: unknown): unknown {
+  if ((xo > 4n)) {
+    return acc;
+  } else {
+    const xs = al_mod(((3n * yo) + xo), 5n);
+    const i = (xs + (5n * xo));
+    const r = xaPqKkRho(i);
+    const b = xaPqSkB(xo);
+    const a1 = xaAsm(xaAeadLdq(acc, b, s, (8n * i)), xorRr(b, (8n + xs)));
+    return xaPqSkBloads(((r === 0n) ? a1 : xaAsm(a1, rorRi64(b, (64n - r)))), s, yo, (xo + 1n));
+  }
+}
+
+/** Chi outputs of row yo for x = xo..4 to base register d through r13, iota from [rsi] on lane 0. */
+// local
+function xaPqSkChi(acc: unknown, d: unknown, yo: unknown, xo: unknown): unknown {
+  if ((xo > 4n)) {
+    return acc;
+  } else {
+    const a1 = xaAsm(
+      acc,
+      movRr(13n, xaPqSkB(al_mod((xo + 1n), 5n))),
+      notR(13n),
+      andRr(13n, xaPqSkB(al_mod((xo + 2n), 5n))),
+      xorRr(13n, xaPqSkB(xo))
+    );
+    const a2 = (((yo === 0n) && (xo === 0n)) ? xaAeadXorqM(a1, 13n, 6n, 0n) : a1);
+    return xaPqSkChi(xaAeadStq(a2, d, (8n * (xo + (5n * yo))), 13n), d, yo, (xo + 1n));
+  }
+}
+
+/** Rho, pi, chi and iota for output rows yo..4. */
+// local
+function xaPqSkRows(acc: unknown, s: unknown, d: unknown, yo: unknown): unknown {
+  if ((yo > 4n)) {
+    return acc;
+  } else {
+    return xaPqSkRows(xaPqSkChi(xaPqSkBloads(acc, s, yo, 0n), d, yo, 0n), s, d, (yo + 1n));
+  }
+}
+
+/** One scalar Keccak-f[1600] round from base register s to base register d; rsi advances one constant. */
+// local
+function xaPqSkRound(acc: unknown, s: unknown, d: unknown): unknown {
+  return xaAsm(xaPqSkRows(xaPqSkDs(xaPqSkCols(acc, s, 0n), 0n), s, d, 0n), addRi(6n, 8n));
+}
+
+/** Store rax (zero) over the 25 frame lanes i..24. */
+// local
+function xaPqSkWipe(acc: unknown, i: unknown): unknown {
+  if ((i > 24n)) {
+    return acc;
+  } else {
+    return xaPqSkWipe(xaAeadStq(acc, 4n, (8n * i), 0n), (i + 1n));
+  }
+}
+
+/**
+ * Emit `rt_keccak1x_hw(rdi = 25-lane state, rsi = iota table) -> rax = 1`: scalar Keccak-f[1600] in 12 iterations of
+ * two rounds (rdi -> 200-byte frame -> rdi); the frame and every scratch register are cleared before return.
+ */
+// local
+function xaRtKeccak1xOnto(acc: unknown): unknown {
+  const a0 = xaAsm(
+    acc,
+    label("rt_keccak1x_hw"),
+    push(3n),
+    push(5n),
+    push(12n),
+    push(13n),
+    push(14n),
+    push(15n),
+    subRi(4n, 200n),
+    movRi(15n, 12n),
+    label(".Lk1_loop")
+  );
+  const a1 = xaPqSkRound(xaPqSkRound(a0, 7n, 4n), 4n, 7n);
+  const a2 = xaPqSkWipe(xaAsm(a1, subRi(15n, 1n), jcc("ne", ".Lk1_loop"), xorRr(0n, 0n)), 0n);
+  return xaAsm(
+    a2,
+    xorRr(1n, 1n),
+    xorRr(2n, 2n),
+    xorRr(8n, 8n),
+    xorRr(9n, 9n),
+    xorRr(10n, 10n),
+    xorRr(11n, 11n),
+    addRi(4n, 200n),
+    pop(15n),
+    pop(14n),
+    pop(13n),
+    pop(12n),
+    pop(5n),
+    pop(3n),
+    movRi(0n, 1n),
+    ret()
+  );
+}
+
+/** ML-DSA Montgomery reduction of the 64-bit products in ymm r: low dword of r = (x - t q) >> 32 (scratch t). */
+// local
+function xaPqDmont(acc: unknown, r: unknown, t: unknown): unknown {
+  return xaPqVsh(xaPqV3(xaPqV3(xaPqV3(acc, 2n, 40n, t, r, 14n, -1n), 2n, 40n, t, t, 15n, -1n), 1n, 251n, r, r, t, -1n), 115n, 2n, r, r, 32n);
+}
+
+/** ML-DSA reduce32 of the dwords of ymm r: r - ((r + 2^22) >> 23) q (scratch t). */
+// local
+function xaPqDred(acc: unknown, r: unknown, t: unknown): unknown {
+  return xaPqV3(xaPqV3(xaPqVsh(xaPqV3(acc, 1n, 254n, t, r, 13n, -1n), 114n, 4n, t, t, 23n), 2n, 64n, t, t, 15n, -1n), 1n, 250n, r, r, t, -1n);
+}
+
+/** ML-KEM Montgomery reduction of the dword products in ymm r: (x - sext16(x q^-1) q) >> 16 (scratch t). */
+// local
+function xaPqKmont(acc: unknown, r: unknown, t: unknown): unknown {
+  return xaPqVsh(xaPqV3(xaPqV3(xaPqVsh(xaPqVsh(xaPqV3(acc, 2n, 64n, t, r, 14n, -1n), 114n, 6n, t, t, 16n), 114n, 4n, t, t, 16n), 2n, 64n, t, t, 15n, -1n), 1n, 250n, r, r, t, -1n), 114n, 4n, r, r, 16n);
+}
+
+/** ML-KEM Barrett reduction of the dwords of ymm r: r - ((20159 r + 2^25) >> 26) q (scratch t). */
+// local
+function xaPqKbarrett(acc: unknown, r: unknown, t: unknown): unknown {
+  return xaPqV3(xaPqV3(xaPqVsh(xaPqV3(xaPqV3(acc, 2n, 64n, t, r, 12n, -1n), 1n, 254n, t, t, 13n, -1n), 114n, 4n, t, t, 26n), 2n, 64n, t, t, 15n, -1n), 1n, 250n, r, r, t, -1n);
+}
+
+/** Sign-extend the low dword of every qword of ymm r (scratch t). */
+// local
+function xaPqFix(acc: unknown, r: unknown, t: unknown): unknown {
+  return xaPqV3(xaAeadVx(xaPqVsh(acc, 114n, 4n, t, r, 31n), 1n, 1n, 1n, 0n, 112n, t, t, 160n), 3n, 2n, r, r, t, 170n);
+}
+
+/**
+ * One vector butterfly on A = ymm0, B = ymm1 into top ymm3 and bottom ymm4 (ymm2, ymm5 scratch, twiddles ymm11):
+ * bf 0 = ML-DSA forward, 1 = ML-DSA inverse, 2 = ML-KEM forward, 3 = ML-KEM inverse, 4 = ML-KEM inverse with
+ * Barrett on the sum.
+ */
+// local
+function xaPqBf(acc: unknown, bf: unknown): unknown {
+  if ((bf === 0n)) {
+    return xaPqDred(xaPqDred(xaPqV3(xaPqV3(xaPqDmont(xaPqV3(acc, 2n, 40n, 1n, 11n, 1n, -1n), 1n, 2n), 1n, 254n, 3n, 0n, 1n, -1n), 1n, 250n, 4n, 0n, 1n, -1n), 3n, 2n), 4n, 5n);
+  } else if ((bf === 1n)) {
+    return xaPqDmont(xaPqV3(xaPqV3(xaPqDred(xaPqV3(acc, 1n, 254n, 3n, 0n, 1n, -1n), 3n, 2n), 1n, 250n, 4n, 0n, 1n, -1n), 2n, 40n, 4n, 11n, 4n, -1n), 4n, 5n);
+  } else if ((bf === 2n)) {
+    return xaPqV3(xaPqV3(xaPqKmont(xaPqV3(acc, 2n, 64n, 1n, 11n, 1n, -1n), 1n, 2n), 1n, 254n, 3n, 0n, 1n, -1n), 1n, 250n, 4n, 0n, 1n, -1n);
+  } else {
+    const a1 = xaPqV3(acc, 1n, 254n, 3n, 0n, 1n, -1n);
+    return xaPqKmont(xaPqV3(xaPqV3(((bf === 4n) ? xaPqKbarrett(a1, 3n, 2n) : a1), 1n, 250n, 4n, 1n, 0n, -1n), 2n, 64n, 4n, 11n, 4n, -1n), 4n, 5n);
+  }
+}
+
+/** Advance the twiddle pointer r9 by dz bytes (+4 forward, -4 inverse). */
+// local
+function xaPqZstep(acc: unknown, dz: unknown): unknown {
+  if ((dz < 0n)) {
+    return xaAsm(acc, subRi(9n, (0n - dz)));
+  } else {
+    return xaAsm(acc, addRi(9n, dz));
+  }
+}
+
+/**
+ * One layer with step s >= 4 coefficients: 128 / s blocks, each broadcasting its twiddle from [r9] (negated from
+ * ymm10 = 0 when neg) and running s / 4 memory butterflies bf at distance 8 s bytes.
+ */
+// local
+function xaPqNttLayer(acc: unknown, lbl: unknown, s: unknown, dz: unknown, neg: unknown, bf: unknown): unknown {
+  const a0 = xaAsm(acc, movRr(8n, 7n), movRi(10n, al_div(128n, s)), label((lbl + "b")));
+  const a1 = xaAeadVxm(a0, 1n, 1n, 2n, 0n, 88n, 11n, 9n, 0n, -1n);
+  const a2 = xaPqZstep((al_truthy(neg) ? xaPqV3(a1, 1n, 250n, 11n, 10n, 11n, -1n) : a1), dz);
+  const a3 = xaAsm(a2, movRr(0n, 8n), movRi(11n, al_div(s, 4n)), label((lbl + "i")));
+  const a4 = xaPqBf(xaAeadYld(xaAeadYld(a3, 0n, 0n, 0n), 1n, 0n, (8n * s)), bf);
+  const a5 = xaAeadYst(xaAeadYst(a4, 0n, 0n, 3n), 0n, (8n * s), 4n);
+  return xaAsm(
+    a5,
+    addRi(0n, 32n),
+    subRi(11n, 1n),
+    jcc("ne", (lbl + "i")),
+    addRi(8n, (16n * s)),
+    subRi(10n, 1n),
+    jcc("ne", (lbl + "b"))
+  );
+}
+
+/** Regroup X = ymm5, Y = ymm6 into butterfly inputs ymm0 / ymm1 (kind 2: step 2 halves, kind 1: step 1 qwords). */
+// local
+function xaPqSplit(acc: unknown, kind: unknown): unknown {
+  if ((kind === 2n)) {
+    return xaAeadVperm2i128(xaAeadVperm2i128(acc, 0n, 5n, 6n, 32n), 1n, 5n, 6n, 49n);
+  } else {
+    return xaPqV3(xaPqV3(acc, 1n, 108n, 0n, 5n, 6n, -1n), 1n, 109n, 1n, 5n, 6n, -1n);
+  }
+}
+
+/** Inverse of xa-pq-split from the butterfly outputs ymm3 / ymm4 back into X = ymm5, Y = ymm6. */
+// local
+function xaPqJoin(acc: unknown, kind: unknown): unknown {
+  if ((kind === 2n)) {
+    return xaAeadVperm2i128(xaAeadVperm2i128(acc, 5n, 3n, 4n, 32n), 6n, 3n, 4n, 49n);
+  } else {
+    return xaPqV3(xaPqV3(acc, 1n, 108n, 5n, 3n, 4n, -1n), 1n, 109n, 6n, 3n, 4n, -1n);
+  }
+}
+
+/**
+ * One small-step layer (kind 2 = step 2, kind 1 = step 1) over 32 vector pairs with per-lane twiddles read
+ * (vpmovsxdq) from the small-step table at rcx + aoff.
+ */
+// local
+function xaPqNttSmall(acc: unknown, lbl: unknown, kind: unknown, aoff: unknown, bf: unknown): unknown {
+  const a0 = xaAsm(acc, movRr(0n, 7n), movRr(8n, 1n), addRi(8n, aoff), movRi(10n, 32n), label(lbl));
+  const a1 = xaPqSplit(xaAeadYld(xaAeadYld(a0, 5n, 0n, 0n), 6n, 0n, 32n), kind);
+  const a2 = xaPqJoin(xaPqBf(xaAeadVxm(a1, 1n, 1n, 2n, 0n, 37n, 11n, 8n, 0n, -1n), bf), kind);
+  const a3 = xaAeadYst(xaAeadYst(a2, 0n, 0n, 5n), 0n, 32n, 6n);
+  return xaAsm(a3, addRi(0n, 64n), addRi(8n, 16n), subRi(10n, 1n), jcc("ne", lbl));
+}
+
+/**
+ * Final pass over all 64 vectors: fin 0 = sign-extend only (ML-DSA forward), 1 = Montgomery scale by ymm11 (ML-DSA
+ * inverse), 2 = Barrett (ML-KEM forward), each followed by the sign extension.
+ */
+// local
+function xaPqNttFinal(acc: unknown, lbl: unknown, fin: unknown): unknown {
+  const a0 = xaAeadYld(xaAsm(acc, movRr(0n, 7n), movRi(10n, 64n), label(lbl)), 0n, 0n, 0n);
+  const a1 = ((fin === 0n) ? a0 : ((fin === 2n) ? xaPqKbarrett(a0, 0n, 2n) : xaPqDmont(xaPqV3(a0, 2n, 40n, 0n, 0n, 11n, -1n), 0n, 2n)));
+  const a2 = xaAeadYst(xaPqFix(a1, 0n, 2n), 0n, 0n, 0n);
+  return xaAsm(a2, addRi(0n, 32n), subRi(10n, 1n), jcc("ne", lbl));
+}
+
+/** ML-KEM inverse layer 128 fused with the scale: a' = mont(1441 (a + b)), b' = mont(1397 (b - a)), sign-extended. */
+// local
+function xaPqNttKemLast(acc: unknown, lbl: unknown): unknown {
+  const a0 = xaAsm(xaPqBcast(xaPqBcast(acc, 11n, 1441n), 10n, 1397n), movRr(0n, 7n), movRi(10n, 32n), label(lbl));
+  const a1 = xaPqV3(xaPqV3(xaAeadYld(xaAeadYld(a0, 0n, 0n, 0n), 1n, 0n, 1024n), 1n, 254n, 3n, 0n, 1n, -1n), 2n, 64n, 3n, 3n, 11n, -1n);
+  const a2 = xaPqV3(xaPqV3(xaPqKmont(a1, 3n, 2n), 1n, 250n, 4n, 1n, 0n, -1n), 2n, 64n, 4n, 4n, 10n, -1n);
+  const a3 = xaPqFix(xaPqFix(xaPqKmont(a2, 4n, 5n), 3n, 2n), 4n, 5n);
+  const a4 = xaAeadYst(xaAeadYst(a3, 0n, 0n, 3n), 0n, 1024n, 4n);
+  return xaAsm(a4, addRi(0n, 32n), subRi(10n, 1n), jcc("ne", lbl));
+}
+
+/** Load the ML-DSA (dsa) or ML-KEM modulus constants into ymm12..15. */
+// local
+function xaPqNttConsts(acc: unknown, dsa: unknown): unknown {
+  if (al_truthy(dsa)) {
+    return xaPqBcast(xaPqBcast(xaPqBcast(acc, 15n, 8380417n), 14n, 58728449n), 13n, 4194304n);
+  } else {
+    return xaPqBcast(xaPqBcast(xaPqBcast(xaPqBcast(acc, 15n, 3329n), 14n, 62209n), 13n, 33554432n), 12n, 20159n);
+  }
+}
+
+/** Forward large-step layers s..4 (steps halving), twiddles from r9 = rdx + 4 onwards. */
+// local
+function xaPqNttFwdLayers(acc: unknown, pfx: unknown, s: unknown, bf: unknown): unknown {
+  if ((s < 4n)) {
+    return acc;
+  } else {
+    return xaPqNttFwdLayers(xaPqNttLayer(acc, (pfx + al_str(s)), s, 4n, null, bf), pfx, al_div(s, 2n), bf);
+  }
+}
+
+/**
+ * Inverse large-step layers s..top (steps doubling), each starting at twiddle 256 / s - 1 and walking down; bf 3
+ * layers of step 8 and 32 add the Barrett reduction (bf 4).
+ */
+// local
+function xaPqNttInvLayers(acc: unknown, pfx: unknown, s: unknown, top: unknown, neg: unknown, bf: unknown): unknown {
+  if ((s > top)) {
+    return acc;
+  } else {
+    return xaPqNttInvLayers(xaPqNttLayer(xaAsm(acc, movRr(9n, 2n), addRi(9n, (4n * (al_div(256n, s) - 1n)))), (pfx + al_str(s)), s, -4n, neg, (((bf === 3n) && ((s === 8n) || (s === 32n))) ? 4n : bf)), pfx, (s * 2n), top, neg, bf);
+  }
+}
+
+/** The four transform programs of `rt_ntt_avx2` (labels .Lntt_m0 .. .Lntt_m3), each ending with a jump to the exit. */
+// local
+function xaPqNttModes(acc: unknown): unknown {
+  const m0 = xaPqNttFinal(xaPqNttSmall(xaPqNttSmall(xaPqNttFwdLayers(xaAsm(xaPqNttConsts(xaAsm(acc, label(".Lntt_m0")), true), movRr(9n, 2n), addRi(9n, 4n)), ".Lntt0_", 128n, 0n), ".Lntt0_s2", 2n, 0n, 0n), ".Lntt0_s1", 1n, 512n, 0n), ".Lntt0_f", 0n);
+  const m1a = xaPqNttSmall(xaPqNttSmall(xaPqV3(xaPqNttConsts(xaAsm(m0, jmp(".Lntt_done"), label(".Lntt_m1")), true), 1n, 239n, 10n, 10n, 10n, -1n), ".Lntt1_s1", 1n, 1024n, 1n), ".Lntt1_s2", 2n, 1536n, 1n);
+  const m1 = xaPqNttFinal(xaPqBcast(xaPqNttInvLayers(m1a, ".Lntt1_", 4n, 128n, true, 1n), 11n, 41978n), ".Lntt1_f", 1n);
+  const m2 = xaPqNttFinal(xaPqNttSmall(xaPqNttFwdLayers(xaAsm(
+    xaPqNttConsts(xaAsm(m1, jmp(".Lntt_done"), label(".Lntt_m2")), null),
+    movRr(9n, 2n),
+    addRi(9n, 4n)
+  ), ".Lntt2_", 128n, 2n), ".Lntt2_s2", 2n, 2048n, 2n), ".Lntt2_f", 2n);
+  const m3 = xaPqNttInvLayers(xaPqNttSmall(xaPqNttConsts(xaAsm(m2, jmp(".Lntt_done"), label(".Lntt_m3")), null), ".Lntt3_s2", 2n, 2560n, 3n), ".Lntt3_", 4n, 64n, null, 3n);
+  return xaPqNttKemLast(m3, ".Lntt3_last");
+}
+
+/** Emit `vmovq xmm x, rax` (VEX.128.66.0F.W1 6E; x in 0..7). */
+// local
+function xaPqVmovqRax(acc: unknown, x: unknown): unknown {
+  return xaAeadEmitBytes(acc, [196n, 225n, 249n, 110n, (192n + (8n * x))]);
+}
+
+/**
+ * Range gate for mode label pfx: unless every lane x of the polynomial at rdi has -2^b <= x < 2^b, i.e. the logical
+ * (x + 2^b) >> (b + 1) is zero (OR-accumulated in ymm8, one branch on the aggregate), jump to .Lntt_skip.
+ */
+// local
+function xaPqNttGate(acc: unknown, pfx: unknown, b: unknown): unknown {
+  const a0 = xaAeadVx(xaPqVmovqRax(xaAsm(acc, movRi(0n, 1n), shlRi(0n, b)), 1n), 1n, 1n, 2n, 0n, 89n, 9n, 1n, -1n);
+  const a1 = xaAsm(xaPqV3(a0, 1n, 239n, 8n, 8n, 8n, -1n), movRr(0n, 7n), movRi(10n, 64n), label((pfx + "g")));
+  const a2 = xaPqV3(xaPqVsh(xaPqV3(xaAeadYld(a1, 0n, 0n, 0n), 1n, 212n, 0n, 0n, 9n, -1n), 115n, 2n, 0n, 0n, (b + 1n)), 1n, 235n, 8n, 8n, 0n, -1n);
+  return xaAsm(
+    xaAeadVx(xaAsm(a2, addRi(0n, 32n), subRi(10n, 1n), jcc("ne", (pfx + "g"))), 1n, 1n, 2n, 0n, 23n, 8n, 8n, -1n),
+    jcc("ne", ".Lntt_skip")
+  );
+}
+
+/**
+ * Emit `rt_ntt_avx2`: dispatch on the mode in rsi, gate the input range, run the program, clear every ymm and
+ * return 1; an unknown mode or an out-of-range lane returns 0 with the polynomial untouched.
+ */
+// local
+function xaRtNttAvx2Onto(acc: unknown): unknown {
+  const a0 = xaAsm(
+    acc,
+    label("rt_ntt_avx2"),
+    cmpRi(6n, 0n),
+    jcc("e", ".Lntt_g0"),
+    cmpRi(6n, 1n),
+    jcc("e", ".Lntt_g1"),
+    cmpRi(6n, 2n),
+    jcc("e", ".Lntt_g2"),
+    cmpRi(6n, 3n),
+    jcc("e", ".Lntt_g3"),
+    xorRr(0n, 0n),
+    ret()
+  );
+  const g0 = xaAsm(xaPqNttGate(xaAsm(a0, label(".Lntt_g0")), ".Lntt_g0", 30n), jmp(".Lntt_m0"));
+  const g1 = xaAsm(xaPqNttGate(xaAsm(g0, label(".Lntt_g1")), ".Lntt_g1", 29n), jmp(".Lntt_m1"));
+  const g2 = xaAsm(xaPqNttGate(xaAsm(g1, label(".Lntt_g2")), ".Lntt_g2", 15n), jmp(".Lntt_m2"));
+  const g3 = xaAsm(xaPqNttGate(xaAsm(g2, label(".Lntt_g3")), ".Lntt_g3", 13n), jmp(".Lntt_m3"));
+  const sk = xaAsm(xaAeadVzeroall(xaAsm(g3, label(".Lntt_skip"))), xorRr(0n, 0n), ret());
+  return xaAsm(xaAeadVzeroall(xaAsm(xaPqNttModes(sk), label(".Lntt_done"))), movRi(0n, 1n), ret());
+}
+
+/**
+ * Range gate over the n vectors at base register base (rax and r10 scratch): OR-accumulate (x + 2^b) >> (b + 1)
+ * per qword into ymm8 (ymm9 = 2^b broadcast); the caller tests ymm8 once after every gated operand.
+ */
+// local
+function xaPqGateLoop(acc: unknown, pfx: unknown, base: unknown, n: unknown, b: unknown): unknown {
+  const a1 = xaAsm(acc, movRr(0n, base), movRi(10n, n), label(pfx));
+  return xaAsm(
+    xaPqV3(xaPqVsh(xaPqV3(xaAeadYld(a1, 0n, 0n, 0n), 1n, 212n, 0n, 0n, 9n, -1n), 115n, 2n, 0n, 0n, (b + 1n)), 1n, 235n, 8n, 8n, 0n, -1n),
+    addRi(0n, 32n),
+    subRi(10n, 1n),
+    jcc("ne", pfx)
+  );
+}
+
+/** Set ymm9 = 2^b in every qword and clear the ymm8 accumulator. */
+// local
+function xaPqGateInit(acc: unknown, b: unknown): unknown {
+  return xaPqV3(xaAeadVx(xaPqVmovqRax(xaAsm(acc, movRi(0n, 1n), shlRi(0n, b)), 1n), 1n, 1n, 2n, 0n, 89n, 9n, 1n, -1n), 1n, 239n, 8n, 8n, 8n, -1n);
+}
+
+/**
+ * ML-DSA pointwise products over 64 vectors: d = mont(a b), or reduce32(mont(a b) + d) when acc (ymm13..15 hold
+ * 2^22, q^-1 and q), each sign-extended into its qword.
+ */
+// local
+function xaPqMulDsa(acc: unknown, lbl: unknown, accp: unknown): unknown {
+  const a0 = xaAsm(acc, movRi(10n, 64n), label(lbl));
+  const a1 = xaPqDmont(xaPqV3(xaAeadYld(xaAeadYld(a0, 0n, 6n, 0n), 1n, 2n, 0n), 2n, 40n, 0n, 0n, 1n, -1n), 0n, 2n);
+  const a2 = (
+    al_truthy(accp)
+      ? xaPqDred(xaPqV3(xaAeadYld(a1, 1n, 7n, 0n), 1n, 254n, 0n, 0n, 1n, -1n), 0n, 2n)
+      : a1
+  );
+  const a3 = xaAeadYst(xaPqFix(a2, 0n, 2n), 7n, 0n, 0n);
+  return xaAsm(a3, addRi(6n, 32n), addRi(2n, 32n), addRi(7n, 32n), subRi(10n, 1n), jcc("ne", lbl));
+}
+
+/**
+ * One ML-KEM BaseCaseMultiply term for the vector at rsi + r11 and rdx + r11 (two coefficient pairs): ymm3 += a b
+ * (diagonal products) and ymm4 += a swap(b) (cross products), 64-bit lanes.
+ */
+// local
+function xaPqKemTerm(acc: unknown): unknown {
+  const a0 = xaAeadYld(xaAeadYld(acc, 0n, 0n, 0n), 1n, 10n, 0n);
+  const a1 = xaPqV3(xaPqV3(a0, 2n, 40n, 2n, 0n, 1n, -1n), 1n, 212n, 3n, 3n, 2n, -1n);
+  return xaPqV3(xaPqV3(xaAeadVx(a1, 1n, 1n, 1n, 0n, 112n, 1n, 1n, 78n), 2n, 40n, 2n, 0n, 1n, -1n), 1n, 212n, 4n, 4n, 2n, -1n);
+}
+
+/**
+ * ML-KEM Montgomery reduction of the 64-bit sums in ymm r: low dword of r = (x - sext16(x q^-1) q) >> 16 (scratch t);
+ * the 16 low bits of the difference are zero, so a logical qword shift keeps the exact low dword.
+ */
+// local
+function xaPqKmont64(acc: unknown, r: unknown, t: unknown): unknown {
+  return xaPqVsh(xaPqV3(xaPqV3(xaPqVsh(xaPqVsh(xaPqV3(acc, 2n, 64n, t, r, 14n, -1n), 114n, 6n, t, t, 16n), 114n, 4n, t, t, 16n), 2n, 40n, t, t, 15n, -1n), 1n, 251n, r, r, t, -1n), 115n, 2n, r, r, 16n);
+}
+
+/**
+ * ML-KEM BaseCaseMultiply over 64 vectors with k terms (rbx), a term stride r8 bytes, b term stride 2048 bytes and
+ * per-vector twiddles [z 0 -z 0] read (vpmovsxdq) from the table at r9: r0 = mont(S00 + mont(S11) z) in the even lanes
+ * and r1 = mont(S01) in the odd lanes.
+ */
+// local
+function xaPqMulKem(acc: unknown, lbl: unknown): unknown {
+  const a0 = xaAsm(acc, movRi(11n, 64n), label(lbl), movRr(0n, 6n), movRr(10n, 2n), movRr(1n, 3n));
+  const a1 = xaPqV3(xaPqV3(a0, 1n, 239n, 3n, 3n, 3n, -1n), 1n, 239n, 4n, 4n, 4n, -1n);
+  const a2 = xaAsm(
+    xaPqKemTerm(xaAsm(a1, label((lbl + "t")))),
+    addRr(0n, 8n),
+    addRi(10n, 2048n),
+    subRi(1n, 1n),
+    jcc("ne", (lbl + "t"))
+  );
+  const a3 = xaPqV3(xaAeadVx(a2, 1n, 1n, 1n, 0n, 112n, 5n, 4n, 78n), 1n, 212n, 4n, 4n, 5n, -1n);
+  const a4 = xaAeadVx(xaPqKmont64(xaPqV3(a3, 1n, 235n, 5n, 3n, 3n, -1n), 5n, 2n), 1n, 1n, 1n, 0n, 112n, 5n, 5n, 78n);
+  const a5 = xaPqV3(xaPqV3(xaAeadVxm(a4, 1n, 1n, 2n, 0n, 37n, 6n, 9n, 0n, -1n), 2n, 40n, 5n, 5n, 6n, -1n), 1n, 212n, 5n, 5n, 3n, -1n);
+  const a6 = xaPqKmont64(xaPqKmont64(a5, 5n, 2n), 4n, 2n);
+  const a7 = xaAeadYst(xaPqFix(xaPqV3(a6, 3n, 2n, 5n, 5n, 4n, 204n), 5n, 2n), 7n, 0n, 5n);
+  return xaAsm(
+    a7,
+    addRi(6n, 32n),
+    addRi(2n, 32n),
+    addRi(7n, 32n),
+    addRi(9n, 16n),
+    subRi(11n, 1n),
+    jcc("ne", lbl)
+  );
+}
+
+/**
+ * ML-KEM range gate over the k a terms (stride r8 from rsi) and the k b terms (2048-byte stride from rdx), k in rbx;
+ * rax, rcx, r10 and r11 are scratch.
+ */
+// local
+function xaPqKemGate(acc: unknown): unknown {
+  const a1 = xaAsm(acc, movRr(1n, 6n), movRr(11n, 3n), label(".Lpm_kga2"));
+  const a2 = xaAsm(
+    xaPqGateLoop(a1, ".Lpm_kga", 1n, 64n, 15n),
+    addRr(1n, 8n),
+    subRi(11n, 1n),
+    jcc("ne", ".Lpm_kga2"),
+    movRr(1n, 2n),
+    movRr(11n, 3n),
+    label(".Lpm_kgb2")
+  );
+  return xaAsm(
+    xaPqGateLoop(a2, ".Lpm_kgb", 1n, 64n, 15n),
+    addRi(1n, 2048n),
+    subRi(11n, 1n),
+    jcc("ne", ".Lpm_kgb2")
+  );
+}
+
+/**
+ * Emit `rt_pqmul_avx2(rdi = d lanes, rsi = a lanes, rdx = b lanes, rcx = mode | k << 2, r8 = a term stride in bytes,
+ * r9 = ML-KEM pair twiddle table) -> rax`: 1 after the product (the `i64-vec-pqmul` modes 0..2), or 0 with d untouched
+ * when an operand lane is outside the exact range (|x| < 2^29 for ML-DSA a, b and, when accumulating, d; |x| < 2^15 for
+ * every ML-KEM term); every ymm is cleared and rbx restored before return.
+ */
+// local
+function xaRtPqmulAvx2Onto(acc: unknown): unknown {
+  const a0 = xaAsm(
+    acc,
+    label("rt_pqmul_avx2"),
+    push(3n),
+    movRr(3n, 1n),
+    shrRi(3n, 2n),
+    cmpRi(1n, 2n),
+    jcc("ae", ".Lpm_kem")
+  );
+  const g0 = xaPqGateLoop(xaPqGateLoop(xaPqGateInit(a0, 29n), ".Lpm_ga", 6n, 64n, 29n), ".Lpm_gb", 2n, 64n, 29n);
+  const g1 = xaAsm(g0, cmpRi(1n, 0n), jcc("e", ".Lpm_gd"));
+  const g2 = xaAsm(xaPqGateLoop(g1, ".Lpm_gc", 7n, 64n, 29n), label(".Lpm_gd"));
+  const g3 = xaAsm(xaAeadVx(g2, 1n, 1n, 2n, 0n, 23n, 8n, 8n, -1n), jcc("ne", ".Lpm_skip"));
+  const d0 = xaPqBcast(xaPqBcast(xaPqBcast(g3, 15n, 8380417n), 14n, 58728449n), 13n, 4194304n);
+  const d1 = xaAsm(d0, cmpRi(1n, 0n), jcc("ne", ".Lpm_dacc"));
+  const d2 = xaAsm(xaPqMulDsa(d1, ".Lpm_d0", null), jmp(".Lpm_done"), label(".Lpm_dacc"));
+  const d3 = xaAsm(xaPqMulDsa(d2, ".Lpm_d1", true), jmp(".Lpm_done"), label(".Lpm_kem"));
+  const k1 = xaPqKemGate(xaPqGateInit(d3, 15n));
+  const k2 = xaAsm(xaAeadVx(k1, 1n, 1n, 2n, 0n, 23n, 8n, 8n, -1n), jcc("ne", ".Lpm_skip"));
+  const k3 = xaPqMulKem(xaPqBcast(xaPqBcast(k2, 15n, 3329n), 14n, 62209n), ".Lpm_k");
+  const sk = xaAsm(
+    xaAeadVzeroall(xaAsm(k3, jmp(".Lpm_done"), label(".Lpm_skip"))),
+    pop(3n),
+    xorRr(0n, 0n),
+    ret()
+  );
+  return xaAsm(xaAeadVzeroall(xaAsm(sk, label(".Lpm_done"))), pop(3n), movRi(0n, 1n), ret());
+}
+
+/**
+ * Emit an environment + CPUID capability probe at label lbl (local labels prefixed pfx): returns 1 (portable) when
+ * the 16-byte variable name with the four little-endian words envw is set to exactly "1", fail-val when AVX state
+ * (CPUID.1:ECX OSXSAVE + AVX, XCR0 bits 1-2) or any CPUID.7.0:EBX bit of ebx-mask is missing, otherwise ok-val.
+ */
+// local
+function xaRtEnvCpuidProbeOnto(acc: unknown, lbl: unknown, pfx: unknown, envw: unknown, ebxMask: unknown, failVal: unknown, okVal: unknown): unknown {
+  return xaAsm(
+    acc,
+    label(lbl),
+    movRrip(8n, "rt_cli_envp"),
+    cmpRi(8n, 0n),
+    jcc("e", (pfx + "cpuid")),
+    subRi(4n, 24n),
+    movRi(0n, nth(0n, envw)),
+    movMr32(4n, 0n, 0n),
+    movRi(0n, nth(1n, envw)),
+    movMr32(4n, 4n, 0n),
+    movRi(0n, nth(2n, envw)),
+    movMr32(4n, 8n, 0n),
+    movRi(0n, nth(3n, envw)),
+    movMr32(4n, 12n, 0n),
+    label((pfx + "env_lp")),
+    movRm(9n, 8n, 0n),
+    cmpRi(9n, 0n),
+    jcc("e", (pfx + "env_none")),
+    addRi(8n, 8n),
+    movRr(10n, 4n),
+    movRi(11n, 16n),
+    label((pfx + "env_cmp")),
+    cmpRi(11n, 0n),
+    jcc("e", (pfx + "env_hit")),
+    movzxRm8(0n, 9n, 0n),
+    movzxRm8(2n, 10n, 0n),
+    cmpRr(0n, 2n),
+    jcc("ne", (pfx + "env_lp")),
+    addRi(9n, 1n),
+    addRi(10n, 1n),
+    subRi(11n, 1n),
+    jmp((pfx + "env_cmp")),
+    label((pfx + "env_hit")),
+    movzxRm8(0n, 9n, 0n),
+    cmpRi(0n, 49n),
+    jcc("ne", (pfx + "env_lp")),
+    movzxRm8(0n, 9n, 1n),
+    cmpRi(0n, 0n),
+    jcc("ne", (pfx + "env_lp")),
+    addRi(4n, 24n),
+    movRi(0n, 1n),
+    ret(),
+    label((pfx + "env_none")),
+    addRi(4n, 24n),
+    label((pfx + "cpuid")),
+    push(3n),
+    movRi(8n, failVal),
+    movRi(0n, 1n),
+    xorRr(1n, 1n),
+    cpuid(),
+    andRi(1n, 402653184n),
+    cmpRi(1n, 402653184n),
+    jcc("ne", (pfx + "done")),
+    xorRr(1n, 1n),
+    xgetbv(),
+    andRi(0n, 6n),
+    cmpRi(0n, 6n),
+    jcc("ne", (pfx + "done")),
+    xorRr(0n, 0n),
+    xorRr(1n, 1n),
+    cpuid(),
+    cmpRi(0n, 7n),
+    jcc("b", (pfx + "done")),
+    movRi(0n, 7n),
+    xorRr(1n, 1n),
+    cpuid(),
+    andRi(3n, ebxMask),
+    cmpRi(3n, ebxMask),
+    jcc("ne", (pfx + "done")),
+    movRi(8n, okVal),
+    label((pfx + "done")),
+    pop(3n),
+    movRr(0n, 8n),
+    ret()
+  );
+}
+
+/**
+ * Emit `rt_pqc_hw_probe(rdi) -> rax`: 1 (portable Keccak and NTT) when the environment has `ALIEN_NO_HW_PQC=1`,
+ * else bit 2 (scalar Keccak leaf) plus bit 1 when AVX2 (CPUID.7.0:EBX bit 5) is usable: 7 or 5.
+ */
+// local
+function xaRtPqcProbeOnto(acc: unknown): unknown {
+  return xaRtEnvCpuidProbeOnto(acc, "rt_pqc_hw_probe", ".Lpqp_", [1162431553n, 1330536270n, 1599555679n, 1027821904n], 32n, 5n, 7n);
+}
+
 /** True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`. */
 export function xaRtAeadNeededP(rtNames: unknown): unknown {
   return (
@@ -2102,7 +2857,10 @@ export function xaRtAeadNeededP(rtNames: unknown): unknown {
                 al_bool((!(xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames) === null))) ||
                 (
                   al_bool((!(xaSbHasP("rt_b_bytes_sha512", rtNames) === null))) ||
-                  al_bool((!(xaSbHasP("rt_b_bytes_sha384", rtNames) === null)))
+                  (
+                    al_bool((!(xaSbHasP("rt_b_bytes_sha384", rtNames) === null))) ||
+                    al_bool((!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) === null)))
+                  )
                 )
               )
             )
@@ -2124,7 +2882,12 @@ export function xaRtAeadX64Ir(): unknown {
       const __th_5 = xaRtAeadGcm256Onto(__th_4);
       const __th_6 = xaRtAeadChacha20Onto(__th_5);
       const __th_7 = xaRtSha512ProbeOnto(__th_6);
-      return xaRtSha512BlocksOnto(__th_7);
+      const __th_8 = xaRtSha512BlocksOnto(__th_7);
+      const __th_9 = xaRtPqcProbeOnto(__th_8);
+      const __th_10 = xaRtKeccak1xOnto(__th_9);
+      const __th_11 = xaRtKeccak4xOnto(__th_10);
+      const __th_12 = xaRtNttAvx2Onto(__th_11);
+      return xaRtPqmulAvx2Onto(__th_12);
     })()
   );
 }

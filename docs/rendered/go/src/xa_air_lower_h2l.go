@@ -781,8 +781,7 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			alEqual(rtn, "rt_b_i64_vec_from_list") ||
 			alEqual(rtn, "rt_b_i64_vec_set") ||
 			alEqual(rtn, "rt_fbip_i64_vec_set") ||
-			alEqual(rtn, "rt_b_i64_vec_ntt") ||
-			alEqual(rtn, "rt_fbip_i64_vec_ntt") ||
+			alTruthy(xaWordNttRtP(rtn)) ||
 			alEqual(rtn, "rt_b_fd_mmap_read_i64_vec") ||
 			alEqual(rtn, "rt_b_bytes_to_i64_vec") ||
 			alEqual(rtn, "rt_b_i32_vec_hist")) {
