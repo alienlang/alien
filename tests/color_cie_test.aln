@@ -307,18 +307,29 @@
       (check "LUV_X_ZERO" (err3 xyz 0.0 0.02018 1.41722) 1.0e-14)
       (error "Luv boundary did not reconstruct exact X=0"))))
 
-;; Chroma-only and large-chroma hue-differing pairs stay finite above the seventh-power and sqrt-product overflow ranges.
+;; Chroma-only and large-chroma hue-differing pairs stay finite above the seventh-power, sqrt-product and hypot overflow ranges.
 (def boundary-de-chroma () -> str
   (let* ((id (ok (c/color-delta-e2000 50.0 1.0e46 0.0 50.0 1.0e46 0.0 1.0 1.0 1.0)))
          (d (ok (c/color-delta-e2000 50.0 1.0e46 0.0 50.0 2.0e46 0.0 1.0 1.0 1.0)))
          (hi (ok (c/color-delta-e2000 50.0 1.0e308 0.0 50.0 1.2e308 0.0 1.0 1.0 1.0)))
          (h90 (ok (c/color-delta-e2000 50.0 1.0e308 0.0 50.0 0.0 1.0e308 1.0 1.0 1.0)))
-         (h180 (ok (c/color-delta-e2000 50.0 1.0e308 0.0 50.0 -1.0e308 0.0 1.0 1.0 1.0))))
-    (if (f64= id 0.0)
+         (h180 (ok (c/color-delta-e2000 50.0 1.0e308 0.0 50.0 -1.0e308 0.0 1.0 1.0 1.0)))
+         (ho1 (ok (c/color-delta-e2000 50.0 1.5e308 1.5e308 50.0 1.0e308 1.0e308 1.0 1.0 1.0)))
+         (ho2 (ok (c/color-delta-e2000 50.0 1.7e308 1.7e308 50.0 0.0 0.0 1.0 1.0 1.0)))
+         (ho90 (ok (c/color-delta-e2000 50.0 1.7e308 1.7e308 50.0 1.7e308 -1.7e308 1.0 1.0 1.0)))
+         (ho90w (ok (c/color-delta-e2000 50.0 1.7e308 1.7e308 50.0 1.7e308 -1.7e308 2.0 0.5 1.25)))
+         (lim (c/color-default-limits))
+         (hob (ok (c/color-batch-delta-e2000 (f64-vec-from-list (list 50.0 1.5e308 1.5e308))
+                    (f64-vec-from-list (list 50.0 1.0e308 1.0e308)) 1.0 1.0 1.0 lim))))
+    (if (and (f64= id 0.0) (f64= (lane hob 0) ho1))
       (cat (check "DE00_CHROMA46" (diff d 14.814814814814815) 1.0e-13)
         (check "DE00_CHROMA308" (diff hi 4.040404040404041) 1.0e-13)
         (check "DE00_CHROMA308_H90" (diff h90 139.07707272139416) 1.0e-11)
-        (check "DE00_CHROMA308_H180" (diff h180 215.8716355062757) 1.0e-11))
+        (check "DE00_CHROMA308_H180" (diff h180 215.8716355062757) 1.0e-11)
+        (check "DE00_HYPOT308_DIFF" (diff ho1 8.888888888888889) 1.0e-12)
+        (check "DE00_HYPOT308_ZERO" (diff ho2 44.44444444444444) 1.0e-12)
+        (check "DE00_HYPOT308_H90" (diff ho90 71.41277705354265) 1.0e-11)
+        (check "DE00_HYPOT308_H90W" (diff ho90w 57.13022164283412) 1.0e-11))
       (error "large-chroma CIEDE2000 lost identity"))))
 
 ;; Lightness-only pairs reduce to delta L divided by S_L without squaring the mean or overflowing L2 - L1.

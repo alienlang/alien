@@ -1058,9 +1058,9 @@
       (reverse acc)
       (let* ((dt (ten/tensor-dtype (plf/ltmatch-a (car ms))))
              (mt (car ms))
-             (fma (fx* (plf/ltmatch-m mt) (fx* (plf/ltmatch-n mt) (plf/ltmatch-k mt))))
+             (small-fma (plf/lt-small-f32-fma-p (plf/ltmatch-m mt) (plf/ltmatch-n mt) (plf/ltmatch-k mt)))
              (ok (if (eq dt 'f32)
-                   (and (erl/lowerstate-has-cublas st) (fx< fma 134217728))
+                   (and (erl/lowerstate-has-cublas st) small-fma)
                    (erl/lowerstate-has-cublas-gemm-ex st))))
         (lt-filter (cdr ms) st (if ok (cons (car ms) acc) acc)))))
 
@@ -1087,12 +1087,21 @@
                                         (str (plf/ltmatch-odt mt)))))
                 (lower-lt-matches! sess (cdr ms) (cdr (erl/emit-op-memo (cdr (cdr ri)) line root-id))))))))))
 
+  ;; Collects ("p:i" . dtype-str) pairs for plan inputs so fuse-plan-lines-typed knows operand dtypes.
+  (def- plan-param-dtypes ((inputs (list ten/Tensor)) (i i64) (acc (list any))) -> (list any)
+    (if (null inputs)
+      (reverse acc)
+      (plan-param-dtypes (cdr inputs) (fx+ i 1)
+                         (cons (cons (cat "p:" (str i)) (str (ten/tensor-dtype (car inputs)))) acc))))
+
   ;; Creates the daemon plan from lowered CUDA state (after the plan-line LT_GEMM pass when lt-p).
   (def- cuda-plan-create! ((sess rt/RtSession) (inputs (list ten/Tensor)) (outputs (list ten/Tensor))
                            (out-regs (list i64)) (st2 erl/LowerState) (lt-p bool)) -> (pair sym any) (!io !fs !net !try)
     (let* ((n-in (length inputs))
            (lines (reverse (erl/lowerstate-ops st2)))
-           (fl (if lt-p (plf/fuse-plan-lines lines out-regs nil) (plf/make-ltfused lines out-regs 0)))
+           (fl (if lt-p
+                 (plf/fuse-plan-lines-typed lines out-regs nil (plan-param-dtypes inputs 0 nil))
+                 (plf/make-ltfused lines out-regs 0)))
            (rp (rt/rt-plan-create sess n-in (plf/ltfused-out-regs fl) (plf/ltfused-lines fl))))
       (if (eq (car rp) 'err)
         (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs st2))))
