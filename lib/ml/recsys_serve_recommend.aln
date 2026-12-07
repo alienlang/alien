@@ -113,10 +113,17 @@
       bags
       (fill-fp-bags (replace-nth-bag bags (car slots) (car fbags) 0 nil) (cdr slots) (cdr fbags))))
 
-  ;; Ranking order of (score id ann idx) entries: higher score first, ties (and NaN) by retrieval rank idx.
+  ;; Strict weak order on (score id ann idx): non-NaN scores descending, NaN last, ties by retrieval rank idx.
   (def- ranked-before-p ((a (list any)) (b (list any))) -> bool
-    (let ((sa (nth 0 a)) (sb (nth 0 b)))
-      (or (f64> sa sb) (and (not (f64> sb sa)) (fx< (nth 3 a) (nth 3 b))))))
+    (let* ((sa (nth 0 a))
+           (sb (nth 0 b))
+           (na (num/f64-nan-p sa))
+           (nb (num/f64-nan-p sb)))
+      (cond
+        ((and na nb) (fx< (nth 3 a) (nth 3 b)))
+        (na nil)
+        (nb t)
+        (t (or (f64> sa sb) (and (f64= sa sb) (fx< (nth 3 a) (nth 3 b))))))))
 
   ;; Tail-recursively merges two ranked runs.
   (def- merge-ranked ((a (list (list any))) (b (list (list any))) (acc (list (list any)))) -> (list (list any))

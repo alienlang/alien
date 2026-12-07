@@ -2473,6 +2473,10 @@ static int rt_st_launch(RtState *st, CUfunction fn, uint64_t threads, void **par
  * ------------------------------------------------------------------------- */
 static bool rt_st_load_tensor(RtState *st, RtStState *s, RtStFile *f, const RtStTensor *t, RtSlot *dst,
                               uint64_t elem_off, char *errcode, char *errbuf, size_t errsz) {
+    if (dst->is_mmap || dst->is_kv_pool) {
+        RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
+        return false;
+    }
     const RtStDtypeInfo *fd = &rt_st_dtypes[t->dtype];
     bool raw_fp8_u8 = (dst->dtype == DT_U8 && fd->size == 1 &&
                        (strcmp(fd->name, "F8_E4M3") == 0 || strcmp(fd->name, "F8_E5M2") == 0));
@@ -3425,6 +3429,7 @@ RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, const char *ver
                 return -1;
             }
             if (!rt_st_load_tensor(st, s, f, t, dst, eo, errcode, errbuf, errsz)) return -1;
+            if (!dst->is_cuda) rt_wpack_invalidate_slot(st, h, dst->host_ptr);
             s->tensors_loaded++;
             return 1;
         }
