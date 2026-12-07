@@ -67,8 +67,19 @@
   ;; A signed integer significand times 2^exponent, including subnormals.
   (struct Dyadic (value int) (exponent i64))
 
-  ;; Decode without rounding the coefficient or flushing subnormal bits.
+  ;; Decode without rounding or flushing subnormal bits; zero-alloc inline f64->bits path for normal (2^-120, 2^120).
   (def- decode ((x f64)) -> Dyadic
+    (let ((ax (abs-f x)))
+      (if (and (f64> ax 7.52316384526264e-37) (f64< ax 1.329227995784916e+36))
+        (let ((b0 (f64->bits (f64* ax (bits->f64 553942754166571008)))))
+          (if (fixnump b0)
+            (let ((exp (fxshr b0 52)) (m (fx+ (fxand b0 4503599627370495) 4503599627370496)))
+              (make-dyadic (if (f64< x 0.0) (fx- 0 m) m) (fx- exp 175)))
+            (decode-slow x)))
+        (decode-slow x))))
+
+  ;; General byte-level IEEE-754 decode fallback for extreme magnitudes and subnormals.
+  (def- decode-slow ((x f64)) -> Dyadic
     (let* ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)))
            (top (bytes-u16-at b 6)) (exp (fxand (fxshr top 4) 2047))
            (low (fxand (bytes-u56-at b 0) 4503599627370495))
@@ -81,6 +92,9 @@
       (let ((m (f64->int x))) (if (f64= (f64 m) x) (make-dyadic m 0) (decode x)))
       (decode x)))
 
+  ;; Fast exact 2^k via 1-cycle shift for k < 59 (well within 61-bit signed fixnums), else BigInt squaring.
+  (defmacro pow2-m (k) `(let ((pk# ,k)) (if (fx< pk# 59) (fxshl 1 pk#) (power pk# 2 1))))
+
   ;; Exponent gaps are at most that of a binary64 product; squaring bounds the work.
   (def- power ((size i64) (base int) (result int)) -> int
     (cond ((fx= size 0) result) ((fx= size 1) (* base result))
@@ -91,8 +105,8 @@
     (cond
       ((= sum 0) (dot a x off i m e))
       ((fx= e q) (dot a x off i (+ sum m) q))
-      ((fx< e q) (dot a x off i (+ (* sum (power (fx- q e) 2 1)) m) e))
-      (t (dot a x off i (+ sum (* m (power (fx- e q) 2 1))) q))))
+      ((fx< e q) (dot a x off i (+ (* sum (pow2-m (fx- q e))) m) e))
+      (t (dot a x off i (+ sum (* m (pow2-m (fx- e q)))) q))))
 
   ;; Skips all exact zero products and returns only the sign of the accumulation.
   (def- dot ((a f64-vec) (x f64-vec) (off i64) (i i64) (sum int) (e i64)) -> i64
@@ -115,9 +129,9 @@
         ((= bv 0) a)
         ((fx= ae be) (let ((s (+ av bv))) (if (= s 0) (make-dyadic 0 0) (make-dyadic s ae))))
         ((fx< ae be)
-         (let ((s (+ av (* bv (power (fx- be ae) 2 1)))))
+         (let ((s (+ av (* bv (pow2-m (fx- be ae))))))
            (if (= s 0) (make-dyadic 0 0) (make-dyadic s ae))))
-        (t (let ((s (+ (* av (power (fx- ae be) 2 1)) bv)))
+        (t (let ((s (+ (* av (pow2-m (fx- ae be))) bv)))
              (if (= s 0) (make-dyadic 0 0) (make-dyadic s be)))))))
 
   ;; Exact product of two dyadic rationals.
@@ -554,8 +568,8 @@
     (let ((u (dyadic-value x)) (k (dyadic-exponent x)))
       (cond ((= v 0) x) ((= u 0) (make-dyadic v e))
         ((fx= e k) (make-dyadic (+ u v) k))
-        ((fx< e k) (make-dyadic (+ (* u (power (fx- k e) 2 1)) v) e))
-        (t (make-dyadic (+ u (* v (power (fx- e k) 2 1))) k)))))
+        ((fx< e k) (make-dyadic (+ (* u (pow2-m (fx- k e))) v) e))
+        (t (make-dyadic (+ u (* v (pow2-m (fx- e k)))) k)))))
 
   ;; Accumulates the signed product of two finite binary64 lanes exactly.
   (def- term ((sum Dyadic) (a f64) (b f64)) -> Dyadic
@@ -563,9 +577,33 @@
       (let ((x (exact a)) (y (exact b)))
         (plus sum (* (dyadic-value x) (dyadic-value y)) (fx+ (dyadic-exponent x) (dyadic-exponent y))))))
 
+  ;; Zero-alloc unboxed i64 fast path for integral exact dot products (falls back to cert-loop on any non-small-int).
+  (def- cert-loop-i64 ((a f64-vec) (x f64-vec) (k i64) (stride i64) (i i64) (n i64) (neg bool) (sv i64)) -> Dyadic
+    (if (fx>= i n)
+      (make-dyadic sv 0)
+      (let ((xv (f64-vec-ref x i)))
+        (if (f64= xv 0.0)
+          (cert-loop-i64 a x (fx+ k stride) stride (fx+ i 1) n neg sv)
+          (let ((av (f64-vec-ref a k)))
+            (cond
+              ((f64= av 0.0)
+               (cert-loop-i64 a x (fx+ k stride) stride (fx+ i 1) n neg sv))
+              ((and (f64< (abs-f av) 268435456.0) (f64< (abs-f xv) 268435456.0))
+               (let ((ia (f64->int av)) (ix (f64->int xv)))
+                 (if (and (f64= (f64 ia) av) (f64= (f64 ix) xv))
+                   (let ((sv1 (fx+ sv (fx* ia (if neg (fx- 0 ix) ix)))))
+                     (if (and (fx>= sv1 -288230376151711744) (fx<= sv1 288230376151711744))
+                       (cert-loop-i64 a x (fx+ k stride) stride (fx+ i 1) n neg sv1)
+                       (cert-loop a x (fx+ k stride) stride (fx+ i 1) n neg sv1 0)))
+                   (cert-loop a x k stride i n neg sv 0))))
+              (t (cert-loop a x k stride i n neg sv 0))))))))
+
   ;; Computes a row or column product, parameterized by stride for the packed matrix.
   (def- cert-dot ((a f64-vec) (x f64-vec) (k i64) (stride i64) (i i64) (neg bool) (sum Dyadic)) -> Dyadic
-    (cert-loop a x k stride i neg (dyadic-value sum) (dyadic-exponent sum)))
+    (let ((sv (dyadic-value sum)) (se (dyadic-exponent sum)) (n (len x)))
+      (if (and (fx= se 0) (fixnump sv) (fx>= sv -288230376151711744) (fx<= sv 288230376151711744))
+        (cert-loop-i64 a x k stride i n neg sv)
+        (cert-loop a x k stride i n neg sv se))))
 
   ;; The integer value of an integral lane below 2^52 (the lanes exact maps to exponent 0 without decoding), else nil.
   (defmacro small-int (x)
@@ -574,26 +612,28 @@
   ;; The exact strided dot product with the accumulator carried as value * 2^exponent, so no Dyadic is allocated per
   ;; term; the accumulated value equals the term/plus fold exactly (only the value is ever observed). An integral lane
   ;; below 2^52 is negated as an integer, so no float is boxed on the fast path.
-  (def- cert-loop ((a f64-vec) (x f64-vec) (k i64) (stride i64) (i i64) (neg bool) (sv int) (se i64)) -> Dyadic
-    (if (fx= i (len x)) (make-dyadic sv se)
-      (let ((xv (f64-vec-ref x i)) (av (f64-vec-ref a k)))
-        (if (or (f64= av 0.0) (f64= xv 0.0)) (cert-loop a x (fx+ k stride) stride (fx+ i 1) neg sv se)
-          (let ((ia (small-int av)) (ix (small-int xv)))
-            (if (and (fixnump ia) (fixnump ix)) (cert-add a x k stride i neg sv se (* ia (if neg (fx- 0 ix) ix)) 0)
-              (cert-slow a x k stride i neg sv se av (if neg (f64- 0.0 xv) xv))))))))
+  (def- cert-loop ((a f64-vec) (x f64-vec) (k i64) (stride i64) (i i64) (n i64) (neg bool) (sv int) (se i64)) -> Dyadic
+    (if (fx>= i n) (make-dyadic sv se)
+      (let ((xv (f64-vec-ref x i)))
+        (if (f64= xv 0.0) (cert-loop a x (fx+ k stride) stride (fx+ i 1) n neg sv se)
+          (let ((av (f64-vec-ref a k)))
+            (if (f64= av 0.0) (cert-loop a x (fx+ k stride) stride (fx+ i 1) n neg sv se)
+              (let ((ia (small-int av)) (ix (small-int xv)))
+                (if (and (fixnump ia) (fixnump ix)) (cert-add a x k stride i n neg sv se (* ia (if neg (fx- 0 ix) ix)) 0)
+                  (cert-slow a x k stride i n neg sv se av (if neg (f64- 0.0 xv) xv))))))))))
 
   ;; The general term through exact decoding of both lanes.
-  (def- cert-slow ((a f64-vec) (x f64-vec) (k i64) (stride i64) (i i64) (neg bool) (sv int) (se i64) (av f64) (b f64)) -> Dyadic
+  (def- cert-slow ((a f64-vec) (x f64-vec) (k i64) (stride i64) (i i64) (n i64) (neg bool) (sv int) (se i64) (av f64) (b f64)) -> Dyadic
     (let ((p (exact av)) (q (exact b)))
-      (cert-add a x k stride i neg sv se (* (dyadic-value p) (dyadic-value q)) (fx+ (dyadic-exponent p) (dyadic-exponent q)))))
+      (cert-add a x k stride i n neg sv se (* (dyadic-value p) (dyadic-value q)) (fx+ (dyadic-exponent p) (dyadic-exponent q)))))
 
   ;; Adds the nonzero term v * 2^e to the accumulator without dropping bits below either exponent, then continues.
-  (def- cert-add ((a f64-vec) (x f64-vec) (k i64) (stride i64) (i i64) (neg bool) (sv int) (se i64) (v int) (e i64)) -> Dyadic
+  (def- cert-add ((a f64-vec) (x f64-vec) (k i64) (stride i64) (i i64) (n i64) (neg bool) (sv int) (se i64) (v int) (e i64)) -> Dyadic
     (let ((next (fx+ k stride)) (j (fx+ i 1)))
-      (cond ((and (fixnump sv) (fx= sv 0)) (cert-loop a x next stride j neg v e))
-            ((fx= e se) (cert-loop a x next stride j neg (+ sv v) se))
-            ((fx< e se) (cert-loop a x next stride j neg (+ (* sv (power (fx- se e) 2 1)) v) e))
-            (t (cert-loop a x next stride j neg (+ sv (* v (power (fx- e se) 2 1))) se)))))
+      (cond ((and (fixnump sv) (fx= sv 0)) (cert-loop a x next stride j n neg v e))
+            ((fx= e se) (cert-loop a x next stride j n neg (+ sv v) se))
+            ((fx< e se) (cert-loop a x next stride j n neg (+ (* sv (pow2-m (fx- se e))) v) e))
+            (t (cert-loop a x next stride j n neg (+ sv (* v (pow2-m (fx- e se)))) se)))))
 
   ;; Floors the dyadic to an exactly representable binary64 significand and exponent.
   (def- round-down ((v int) (e i64)) -> f64
@@ -628,42 +668,73 @@
   ;; Reads the exponent of column slot pair j; every stored exponent is a fixnum.
   (defmacro slot-exp (v j) `(let ((e# (at ,v (fx+ (fx* 2 ,j) 1)))) (if (fixnump e#) e# 0)))
 
-  ;; Seeds each column slot pair 2j, 2j+1 with the exact cost as value and binary exponent.
-  (def- seed-columns ((c f64-vec) (j i64) (out (!vec int))) -> (!vec int)
-    (if (fx= j (len c)) out
-      (let ((d (exact (f64-vec-ref c j))))
-        (seed-columns c (fx+ j 1) (put (put out (fx* 2 j) (dyadic-value d)) (fx+ (fx* 2 j) 1) (dyadic-exponent d))))))
-
-  ;; Adds the nonzero term v * 2^e to column slot pair j without dropping bits below either exponent.
-  (def- slot-add ((out (!vec int)) (j i64) (v int) (e i64)) -> (!vec int)
-    (let* ((k (fx* 2 j)) (sv (at out k)) (se (slot-exp out j)))
-      (cond ((and (fixnump sv) (fx= sv 0)) (put (put out k v) (fx+ k 1) e))
-            ((fx= e se) (put out k (+ sv v)))
-            ((fx< e se) (put (put out k (+ (* sv (power (fx- se e) 2 1)) v)) (fx+ k 1) e))
-            (t (put out k (+ sv (* v (power (fx- e se) 2 1))))))))
-
-  ;; Adds a_{off+j} * bv * 2^be to column slot pair j for the nonzero lanes j.. of one row.
-  (def- add-row ((a f64-vec) (off i64) (w i64) (j i64) (bv int) (be i64) (out (!vec int))) -> (!vec int)
+  ;; Seeds each column slot pair 2j, 2j+1 with the exact cost without allocating Dyadic structs for integer costs.
+  (def- seed-columns ((c f64-vec) (j i64) (w i64) (out (!vec int))) -> (!vec int)
     (if (fx>= j w) out
-      (let ((av (f64-vec-ref a (fx+ off j))))
-        (if (f64= av 0.0) (add-row a off w (fx+ j 1) bv be out)
-          (let ((ia (small-int av)))
-            (if (fixnump ia) (add-row a off w (fx+ j 1) bv be (slot-add out j (* ia bv) be))
-              (let ((p (exact av)))
-                (add-row a off w (fx+ j 1) bv be (slot-add out j (* (dyadic-value p) bv) (fx+ (dyadic-exponent p) be))))))))))
+      (let ((cj (f64-vec-ref c j)) (k (fxshl j 1)))
+        (if (f64< (abs-f cj) 4503599627370496.0)
+          (let ((m (f64->int cj)))
+            (if (f64= (f64 m) cj)
+              (seed-columns c (fx+ j 1) w (put (put out k m) (fx+ k 1) 0))
+              (let ((d (decode cj)))
+                (seed-columns c (fx+ j 1) w (put (put out k (dyadic-value d)) (fx+ k 1) (dyadic-exponent d))))))
+          (let ((d (decode cj)))
+            (seed-columns c (fx+ j 1) w (put (put out k (dyadic-value d)) (fx+ k 1) (dyadic-exponent d))))))))
 
-  ;; Adds every row's terms a_ij * (-y_i); rows with a zero multiplier contribute nothing and are skipped.
-  (def- sum-rows ((a f64-vec) (y f64-vec) (w i64) (i i64) (out (!vec int))) -> (vec int)
-    (if (fx= i (len y)) out
+  ;; Adds the nonzero term v * 2^e to column slot pair j with 1-cycle fixnum fast path on matching exponents.
+  (def- slot-add ((out (!vec int)) (j i64) (v int) (e i64)) -> (!vec int)
+    (let* ((k (fxshl j 1)) (sv (at out k)) (se (slot-exp out j)))
+      (cond ((and (fixnump sv) (fx= sv 0)) (put (put out k v) (fx+ k 1) e))
+            ((fx= e se)
+             (if (and (fixnump sv) (fixnump v)
+                   (fx>= sv -288230376151711744) (fx<= sv 288230376151711744)
+                   (fx>= v -288230376151711744) (fx<= v 288230376151711744))
+               (put out k (fx+ sv v))
+               (put out k (+ sv v))))
+            ((fx< e se) (put (put out k (+ (* sv (pow2-m (fx- se e))) v)) (fx+ k 1) e))
+            (t (put out k (+ sv (* v (pow2-m (fx- e se)))))))))
+
+  ;; Adds a_{off+j} * bv * 2^be to column slot pair j for nonzero lanes j..w-1 with unboxed i64 fast path.
+  (def- add-row ((a f64-vec) (off i64) (w i64) (j i64) (bv int) (be i64) (out (!vec int))) -> (!vec int)
+    (if (fx>= j w)
+      out
+      (let ((av (f64-vec-ref a (fx+ off j))))
+        (cond
+          ((f64= av 0.0) (add-row a off w (fx+ j 1) bv be out))
+          ((f64< (abs-f av) 268435456.0)
+           (let ((ia (f64->int av)))
+             (if (f64= (f64 ia) av)
+               (if (and (fixnump bv) (fx>= bv -268435456) (fx<= bv 268435456))
+                 (add-row a off w (fx+ j 1) bv be (slot-add out j (fx* ia bv) be))
+                 (add-row a off w (fx+ j 1) bv be (slot-add out j (* ia bv) be)))
+               (let ((p (decode av)))
+                 (add-row a off w (fx+ j 1) bv be (slot-add out j (* (dyadic-value p) bv) (fx+ (dyadic-exponent p) be)))))))
+          (t
+           (let ((p (decode av)))
+             (add-row a off w (fx+ j 1) bv be (slot-add out j (* (dyadic-value p) bv) (fx+ (dyadic-exponent p) be)))))))))
+
+  ;; Adds every row's terms a_ij * (-y_i) without allocating Dyadic structs for integer multipliers.
+  (def- sum-rows ((a f64-vec) (y f64-vec) (w i64) (i i64) (m i64) (out (!vec int))) -> (vec int)
+    (if (fx>= i m)
+      out
       (let ((b (f64- 0.0 (f64-vec-ref y i))))
-        (if (f64= b 0.0) (sum-rows a y w (fx+ i 1) out)
-          (let ((d (exact b)))
-            (sum-rows a y w (fx+ i 1) (add-row a (fx* i w) w 0 (dyadic-value d) (dyadic-exponent d) out)))))))
+        (cond
+          ((f64= b 0.0) (sum-rows a y w (fx+ i 1) m out))
+          ((f64< (abs-f b) 4503599627370496.0)
+           (let ((iv (f64->int b)))
+             (if (f64= (f64 iv) b)
+               (sum-rows a y w (fx+ i 1) m (add-row a (fx* i w) w 0 iv 0 out))
+               (let ((d (decode b)))
+                 (sum-rows a y w (fx+ i 1) m (add-row a (fx* i w) w 0 (dyadic-value d) (dyadic-exponent d) out))))))
+          (t
+           (let ((d (decode b)))
+             (sum-rows a y w (fx+ i 1) m (add-row a (fx* i w) w 0 (dyadic-value d) (dyadic-exponent d) out))))))))
 
   ;; The exact reduced costs c_j - A'_j y of all columns in one contiguous row-major pass; exact sums do not depend on
   ;; the order, so each slot pair holds the value the column-wise certificate dot product would.
   (def- column-sums ((a f64-vec) (c f64-vec) (y f64-vec)) -> (vec int)
-    (sum-rows a y (len c) 0 (seed-columns c 0 (vec-make (fx* 2 (len c)) 0))))
+    (let ((w (len c)))
+      (sum-rows a y w 0 (len y) (seed-columns c 0 w (vec-make (fxshl w 1) 0)))))
 
   ;; Exact Lagrangian minimization over z>=0 and any independently proved finite upper faces.
   (def- residual-correction ((a f64-vec) (b f64-vec) (c f64-vec) (cols (vec int)) (j i64) (sum Dyadic)) -> (? Dyadic)
@@ -676,12 +747,79 @@
                 (residual-correction a b c cols (fx+ j 1)
                   (plus sum (* rv (dyadic-value u)) (fx+ re (dyadic-exponent u)))))))))))
 
-  ;; Certifies an actual lower bound for the supplied standard form, not merely objective agreement.
+  ;; Unboxed !i64-vec fast path for exact column sums c - A'y; sentinel vals[w] = 1 (ok) or 0 (general fallback).
+  (def- seed-cols-i64 ((c f64-vec) (j i64) (w i64) (vals !i64-vec)) -> !i64-vec
+    (if (fx>= j w) (i64-vec-set vals w 1)
+      (let ((cj (f64-vec-ref c j)))
+        (if (f64< (abs-f cj) 268435456.0)
+          (let ((iv (f64->int cj)))
+            (if (f64= (f64 iv) cj) (seed-cols-i64 c (fx+ j 1) w (i64-vec-set vals j iv)) (i64-vec-set vals w 0)))
+          (i64-vec-set vals w 0)))))
+
+  ;; Unboxed !i64-vec fast row update vals[j] += ia * bv; clears sentinel vals[w]=0 on any non-small-int or overflow.
+  (def- add-row-i64 ((a f64-vec) (off i64) (w i64) (j i64) (bv i64) (vals !i64-vec)) -> !i64-vec
+    (if (fx>= j w)
+      vals
+      (let ((av (f64-vec-ref a (fx+ off j))))
+        (cond
+          ((f64= av 0.0) (add-row-i64 a off w (fx+ j 1) bv vals))
+          ((f64< (abs-f av) 268435456.0)
+           (let ((ia (f64->int av)))
+             (if (f64= (f64 ia) av)
+               (let ((nv (fx+ (i64-vec-ref vals j) (fx* ia bv))))
+                 (if (and (fx>= nv -288230376151711744) (fx<= nv 288230376151711744))
+                   (add-row-i64 a off w (fx+ j 1) bv (i64-vec-set vals j nv))
+                   (i64-vec-set vals w 0)))
+               (i64-vec-set vals w 0))))
+          (t (i64-vec-set vals w 0))))))
+
+  ;; Unboxed !i64-vec row-major column-sum pass across all rows y[i]; sentinel vals[w]=0 requests general Dyadic fallback.
+  (def- sum-rows-i64 ((a f64-vec) (y f64-vec) (w i64) (i i64) (m i64) (vals !i64-vec)) -> i64-vec
+    (if (fx>= i m)
+      vals
+      (let ((b (f64- 0.0 (f64-vec-ref y i))))
+        (cond
+          ((f64= b 0.0) (sum-rows-i64 a y w (fx+ i 1) m vals))
+          ((f64< (abs-f b) 268435456.0)
+           (let ((bv (f64->int b)))
+             (if (f64= (f64 bv) b)
+               (let (((v1 !i64-vec) (add-row-i64 a (fx* i w) w 0 bv vals)))
+                 (if (fx= (i64-vec-ref v1 w) 0) v1 (sum-rows-i64 a y w (fx+ i 1) m v1)))
+               (i64-vec-set vals w 0))))
+          (t (i64-vec-set vals w 0))))))
+
+  ;; Fast Lagrangian residual correction directly over unboxed i64 column sums (exponent 0, zero boxed vec!).
+  (def- residual-corr-i64 ((a f64-vec) (b f64-vec) (cols i64-vec) (w i64) (j i64) (sum Dyadic)) -> (? Dyadic)
+    (if (fx>= j w) sum
+      (let ((rv (i64-vec-ref cols j)))
+        (if (fx>= rv 0) (residual-corr-i64 a b cols w (fx+ j 1) sum)
+          (let ((cap (upper-cap a b w j 0 nil)))
+            (if (null cap) nil
+              (let ((u (exact cap)))
+                (residual-corr-i64 a b cols w (fx+ j 1)
+                  (plus sum (* rv (dyadic-value u)) (dyadic-exponent u))))))))))
+
+  ;; Quickly checks if every nonzero entry of v is a small exact integer (< 2^28) before entering unboxed i64 column sums.
+  (def- all-small-ints? ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+      (let ((x (f64-vec-ref v i)))
+        (and (or (f64= x 0.0)
+               (and (f64< (abs-f x) 268435456.0) (f64= (f64 (f64->int x)) x)))
+          (all-small-ints? v (fx+ i 1) n)))))
+
+  ;; Certifies an actual lower bound for the supplied standard form, trying unboxed i64 column sums when y is integral.
   (def dual-lower-bound ((a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec)) -> (? f64)
     (if (and (fx= (len b) (len y)) (= (len a) (* (len b) (len c)))
              (n/finite-vector? a) (n/finite-vector? b) (n/finite-vector? c)
              (n/finite-vector? y) (nonpositive? y 0))
-      (let ((v (residual-correction a b c (column-sums a c y) 0 (cert-dot b y 0 1 0 nil (make-dyadic 0 0)))))
+      (let* ((w (len c)) (m (len y)) (base (cert-dot b y 0 1 0 nil (make-dyadic 0 0)))
+             (v (if (all-small-ints? y 0 m)
+                  (let* (((seed !i64-vec) (seed-cols-i64 c 0 w (i64-vec-make (fx+ w 1) 0)))
+                         (fast (if (fx= (i64-vec-ref seed w) 0) seed (sum-rows-i64 a y w 0 m seed))))
+                    (if (fx= (i64-vec-ref fast w) 0)
+                      (residual-correction a b c (column-sums a c y) 0 base)
+                      (residual-corr-i64 a b fast w 0 base)))
+                  (residual-correction a b c (column-sums a c y) 0 base))))
         (if (null v) (recovered-bound a b c y 16384)
           (let ((d (round-down (dyadic-value v) (dyadic-exponent v)))) (if (finite-f? d) d nil)))) nil))
 
