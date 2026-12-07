@@ -14,10 +14,14 @@
 ;;; freeze it, ship the tracked delta, commit ownership at the destination and drop at the source with a verified
 ;;; (rows . KV sum) checksum. Transfers read both balances and PREPARE both participants in pipelined parallel
 ;;; rounds. Killed replicas rejoin their group through a paginated snapshot, and an online reaper resolves aged
-;;; abandoned prepares while 2PC traffic continues.
+;;; abandoned prepares while 2PC traffic continues. Rolling online membership: dist-alnr-remove-replica drops a
+;;; failed or decommissioned replica and dist-alnr-add-replica spawns a fresh one, each as one epoch-fenced,
+;;; majority-acknowledged membership write at the primary while writers continue; the new replica catches up through
+;;; a CRC-checked snapshot stream (64 KiB chunks) plus the WAL tail and then counts toward quorum and promotion.
 (module exp.db.acr_dist_alnr
   (export
-    DanProc danproc-gid danproc-rep danproc-port danproc-primary
+    DanProc danproc-gid danproc-rep danproc-port danproc-pid danproc-primary danproc-tport
+    DanMembers danmembers-epoch danmembers-rf danmembers-ports danmembers-chunks danmembers-bytes danmembers-largest
     DanCluster dancluster-procs dancluster-seeds dancluster-hash dancluster-groups
     DanRoute danroute-gid danroute-port danroute-lo danroute-hi
     DanSess dansess-routes
@@ -33,7 +37,8 @@
     dist-alnr-doc-put dist-alnr-vec-search dist-alnr-fts-search dist-alnr-hybrid
     dist-alnr-oracle-vec dist-alnr-oracle-fts dist-alnr-oracle-hybrid
     dist-alnr-move dist-alnr-move-paged dist-alnr-split dist-alnr-merge
-    dist-alnr-promote-to dist-alnr-rejoin dist-alnr-stats dist-alnr-followers dist-alnr-wait-followers dist-alnr-reap-online)
+    dist-alnr-promote-to dist-alnr-rejoin dist-alnr-stats dist-alnr-followers dist-alnr-wait-followers dist-alnr-reap-online
+    dist-alnr-members dist-alnr-add-replica dist-alnr-remove-replica)
 
   (import acr_net :as net)
   (import result :as res)
@@ -42,13 +47,15 @@
   (import exp.db.vector :as vec)
   (import exp.db.acr_alnr_srv :as rpc)
   (import exp.db.acr_dist_alnr_node :as dn)
+  (import exp.db.acr_dist_alnr_side :as sd)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Shard Processes
   ;; ---------------------------------------------------------------------------
 
-  ;; One live replica process: group id, replica index, TCP port, OS pid, proc handle, launch args, role.
-  (struct DanProc (gid i64) (rep i64) (port i64) (pid str) (handle i64) (args (list str)) (primary bool))
+  ;; One live replica process: group id, replica index, TCP port, OS pid, proc handle, launch args, role and the port
+  ;; of its opt-in mTLS front end (0 when the node runs plaintext only).
+  (struct DanProc (gid i64) (rep i64) (port i64) (pid str) (handle i64) (args (list str)) (primary bool) (tport i64))
 
   ;; Cluster processes plus the launch parameters shared by every node.
   (struct DanCluster (exe str) (base str) (mode i64) (hash bool) (rf i64) (groups i64) (procs (list DanProc)))
@@ -62,8 +69,8 @@
       ((res/Err _) nil)
       ((res/Ok h)
        (let* ((line (proc-read-line h)) (ws (if (null line) nil (words line))))
-         (if (and (fx= (len ws) 3) (equal (car ws) "READY"))
-           (make-danproc gid rep (int (nth 2 ws)) (nth 1 ws) h (put-port args (int (nth 2 ws))) primary)
+         (if (and (or (fx= (len ws) 3) (fx= (len ws) 4)) (equal (car ws) "READY"))
+           (make-danproc gid rep (int (nth 2 ws)) (nth 1 ws) h (put-port args (int (nth 2 ws))) primary (if (fx= (len ws) 4) (int (nth 3 ws)) 0))
            (let ((_ (xa-try (lambda () (proc-wait h))))) nil))))))
 
   ;; Space-separated fields of a line (empty fields dropped).
@@ -195,7 +202,7 @@
   ;; Client session: routing mode, seed ports, routing view, port -> fd sessions, client id, txid counter and the
   ;; number of pipelined replies still owed per port (asynchronous 2PC secondary commits).
   (struct DanSess (hash bool) (seeds (list i64)) (routes (list DanRoute)) (conns (map i64 i64)) (id i64) (ctr i64)
-    (pend (map i64 i64)))
+    (pend (map i64 i64)) (used (map i64 i64)))
 
   ;; Synthetic status: the request was never sent (safe to retry).
   (def- NOT-SENT () -> i64 254)
@@ -205,19 +212,19 @@
 
   ;; Copy of s with new connections.
   (def- with-conns ((s DanSess) (c (map i64 i64))) -> DanSess
-    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) c (dansess-id s) (dansess-ctr s) (dansess-pend s)))
+    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) c (dansess-id s) (dansess-ctr s) (dansess-pend s) (dansess-used s)))
 
   ;; Copy of s with new owed-reply counts.
   (def- with-pend ((s DanSess) (p (map i64 i64))) -> DanSess
-    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (dansess-ctr s) p))
+    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (dansess-ctr s) p (dansess-used s)))
 
   ;; Copy of s with a new routing view.
   (def- with-routes ((s DanSess) (rs (list DanRoute))) -> DanSess
-    (make-dansess (dansess-hash s) (dansess-seeds s) rs (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-pend s)))
+    (make-dansess (dansess-hash s) (dansess-seeds s) rs (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-pend s) (dansess-used s)))
 
   ;; Open a session for client id (0 < id < 2^22) and discover the routing view.
   (def dist-alnr-session ((seeds (list i64)) (hash bool) (id i64)) -> DanSess !io
-    (dist-alnr-refresh (make-dansess hash seeds nil (map) id 0 (map))))
+    (dist-alnr-refresh (make-dansess hash seeds nil (map) id 0 (map) (map))))
 
   ;; Close every TCP session of s after collecting any owed pipelined replies (so queued commits are processed first).
   (def dist-alnr-close ((s DanSess)) -> bool !io
@@ -240,11 +247,14 @@
   (def- close-fds ((m (map i64 i64)) (ports (list i64))) -> bool !io
     (if (null ports) t (let ((_ (net/acr-tcp-close (get m (car ports))))) (close-fds m (cdr ports)))))
 
-  ;; Cached or new TCP session to port (-1 when the connect fails). A cached session that already shows EOF or
-  ;; stray bytes (its node died or restarted) is replaced before any request is written to it.
+  ;; Cached or new TCP session to port (-1 when the connect fails). A cached session idle for over 2 ms that already
+  ;; shows EOF or stray bytes (its node died or restarted) is replaced before any request is written to it; one that
+  ;; answered within the last 2 ms skips the probe syscall (a node dying inside that window surfaces as LOST, exactly
+  ;; like one dying between a probe and the write).
   (def- conn-for ((s DanSess) (port i64)) -> (pair DanSess i64) !io
     (let* ((s0 (drain s port)) (have (get-or (dansess-conns s0) port -1)))
-      (if (and (fx>= have 0) (null (net/acr-tcp-read-opt have 1 0))) (cons s0 have)
+      (if (and (fx>= have 0) (or (fx< (fx- (net/acr-monotonic-ns) (get-or (dansess-used s0) port 0)) 2000000) (null (net/acr-tcp-read-opt have 1 0))))
+        (cons s0 have)
         (let* ((s1 (forget s0 port)) (c (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
           (if (null c) (cons s1 -1) (cons (with-conns s1 (put (dansess-conns s1) port c)) c))))))
 
@@ -300,7 +310,12 @@
     (let ((c (conn-for s port)))
       (if (fx< (cdr c) 0) (cons (car c) (bytes-byte (NOT-SENT)))
         (let ((r (rpc/alnr-client-call (cdr c) op 7 body)))
-          (if (or (null r) (fx= (len r) 0)) (cons (forget (car c) port) (bytes-byte (LOST))) (cons (car c) r))))))
+          (if (or (null r) (fx= (len r) 0)) (cons (forget (car c) port) (bytes-byte (LOST))) (cons (touch (car c) port) r))))))
+
+  ;; Copy of s recording a reply just received on port (lets conn-for skip its liveness probe for 2 ms).
+  (def- touch ((s DanSess) (port i64)) -> DanSess !io
+    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-pend s)
+      (put (dansess-used s) port (net/acr-monotonic-ns))))
 
   ;; Decode a 74-byte HEALTH reply.
   (def- dec-health ((r str)) -> (? DanHealth)
@@ -481,7 +496,7 @@
   ;; Next transaction id of the session (client id in the high bits).
   (def- next-txid ((s DanSess)) -> (pair DanSess i64)
     (cons (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (fx+ (dansess-ctr s) 1)
-            (dansess-pend s))
+            (dansess-pend s) (dansess-used s))
       (fx+ (fx* (dansess-id s) 4294967296) (fx+ (dansess-ctr s) 1))))
 
   ;; Raw PREPARE of writes (key, expected version, new value) on group gid; returns the status (test hook for
@@ -640,7 +655,7 @@
 
   ;; BM25 outcome: nil when a shard failed, else a one-element list holding the (possibly empty) merged hits.
   (def- fts-raw ((s DanSess) (text str) (k i64)) -> (pair DanSess (? (list (list (pair i64 f64))))) (!io !actors)
-    (let* ((terms (dn/dan-uniq (dn/dan-toks text) (map) nil)) (c (fanout s 42 (dn/dan-enc-strs terms) 400)))
+    (let* ((terms (sd/dan-uniq (sd/dan-toks text) (map) nil)) (c (fanout s 42 (dn/dan-enc-strs terms) 400)))
       (if (null (cdr c)) (cons (car c) nil)
         (let* ((st (sum-stats (cdr c) 0 0 nil)) (n (at st 0)))
           (if (or (null terms) (fx= n 0) (fx<= k 0)) (cons (car c) (list nil))
@@ -664,7 +679,7 @@
   ;; every shard serves two requests per query instead of three. nil only when a shard failed; an empty side (for
   ;; example zero lexical matches) still fuses the other side.
   (def dist-alnr-hybrid ((s DanSess) (q f32-vec) (text str) (k i64)) -> (pair DanSess (? (list (pair i64 f64)))) (!io !actors)
-    (let* ((kk (fx* k 4)) (terms (dn/dan-uniq (dn/dan-toks text) (map) nil))
+    (let* ((kk (fx* k 4)) (terms (sd/dan-uniq (sd/dan-toks text) (map) nil))
            (c (fanout s 44 (cat (bytes-u32 kk) (dn/dan-enc-f32s q) (dn/dan-enc-strs terms)) 400)))
       (if (null (cdr c)) (cons (car c) nil)
         (let* ((vh (dn/dan-sort-hits (all-hits (cdr c) nil) nil kk)) (st (sum-stats (hyb-stats (cdr c) nil) 0 0 nil)) (n (at st 0)))
@@ -697,10 +712,10 @@
 
   ;; Single-node BM25 oracle over all docs with local (= global) statistics.
   (def dist-alnr-oracle-fts ((docs (list (tuple i64 f32-vec str))) (text str) (k i64)) -> (list (pair i64 f64))
-    (let* ((terms (dn/dan-uniq (dn/dan-toks text) (map) nil)) (f (dn/dan-fts-build (doc-texts docs nil)))
-           (n (len (dn/ftsside-lens f))))
+    (let* ((terms (sd/dan-uniq (sd/dan-toks text) (map) nil)) (f (sd/dan-fts-build (doc-texts docs nil)))
+           (n (len (sd/ftsside-lens f))))
       (if (or (null terms) (fx= n 0)) nil
-        (dn/dan-fts-topk f terms n (f64/ (f64 (dn/ftsside-total f)) (f64 n)) (dn/dan-fts-dfs f terms nil) k))))
+        (sd/dan-fts-topk f terms n (f64/ (f64 (sd/ftsside-total f)) (f64 n)) (sd/dan-fts-dfs f terms nil) k))))
 
   ;; Single-node RRF hybrid oracle.
   (def dist-alnr-oracle-hybrid ((docs (list (tuple i64 f32-vec str))) (q f32-vec) (text str) (k i64)) -> (list (pair i64 f64))
@@ -831,7 +846,7 @@
       (let ((x (car ps)))
         (mark-primary (cdr ps) p
           (cons (if (and (fx= (danproc-gid x) (danproc-gid p)) (fx= (danproc-rep x) (danproc-rep p)))
-                  (make-danproc (danproc-gid x) (danproc-rep x) (danproc-port x) (danproc-pid x) (danproc-handle x) (danproc-args x) t) x) acc)))))
+                  (make-danproc (danproc-gid x) (danproc-rep x) (danproc-port x) (danproc-pid x) (danproc-handle x) (danproc-args x) t (danproc-tport x)) x) acc)))))
 
   ;; Ports of ps except p.
   (def- other-ports ((ps (list DanProc)) (p DanProc) (acc (list i64))) -> (list i64)
@@ -895,7 +910,83 @@
       (if (or (fx>= n want) (fx<= ms 0)) n (recv-match ((:after 50) (dist-alnr-wait-followers cl gid want (fx- ms 50)))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 8. Online 2PC Reaper
+  ;; 8. Rolling Online Membership
+  ;; ---------------------------------------------------------------------------
+
+  ;; MEMBERS of a replica: durable epoch (0 before the first change), replica count, member ports (empty before the
+  ;; first change) and the snapshot chunks it installed while rejoining (chunks, entry bytes, largest chunk).
+  (struct DanMembers (epoch i64) (rf i64) (ports (list i64)) (chunks i64) (bytes i64) (largest i64))
+
+  ;; One control request on a one-shot connection to port; nil when unreachable or unanswered.
+  (def- ctl-call ((port i64) (op i64) (body str)) -> (? str) !io
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+      (if (null fd) nil (let* ((r (rpc/alnr-client-call fd op 1 body)) (_ (net/acr-tcp-close fd))) r))))
+
+  ;; Decode a MEMBERS reply.
+  (def- dec-members ((r str)) -> (? DanMembers)
+    (if (or (fx< (len r) 21) (not (fx= (byte r 0) 0))) nil
+      (let* ((ps (dn/dan-dec-i61s r 17)) (o (car ps)))
+        (if (not (fx= (len r) (fx+ o 24))) nil
+          (make-danmembers (dn/dan-rd-i61 r 1) (dn/dan-rd-i61 r 9) (cdr ps) (dn/dan-rd-i61 r o) (dn/dan-rd-i61 r (fx+ o 8)) (dn/dan-rd-i61 r (fx+ o 16)))))))
+
+  ;; MEMBERS of the replica at port, or nil.
+  (def dist-alnr-members ((port i64)) -> (? DanMembers) !io
+    (let ((r (ctl-call port 68 ""))) (if (null r) nil (dec-members r))))
+
+  ;; Current member ports of gid's group: the durable set, or for a legacy group the live replicas plus extra.
+  (def- member-base ((cl DanCluster) (gid i64) (m DanMembers) (extra (list i64))) -> (list i64)
+    (if (fx> (danmembers-epoch m) 0) (danmembers-ports m) (append extra (ports-of (group-procs (dancluster-procs cl) gid nil) nil))))
+
+  ;; Send one membership change (op 62 add / 63 remove) of target to the primary at port; returns the new epoch.
+  (def- member-change ((port i64) (op i64) (m DanMembers) (target i64) (ports (list i64))) -> (res/Result i64 str) !io
+    (let ((r (ctl-call port op (cat (dn/dan-i61 (danmembers-epoch m)) (bytes-u32 target) (dn/dan-enc-i61s ports)))))
+      (cond ((null r) (res/Err "membership change: primary unreachable"))
+            ((and (fx= (len r) 9) (fx= (byte r 0) 0)) (res/Ok (dn/dan-rd-i61 r 1)))
+            (t (res/Err (cat "membership change refused: " (str (byte r 0))))))))
+
+  ;; Ports of xs other than x.
+  (def- without ((xs (list i64)) (x i64) (acc (list i64))) -> (list i64)
+    (cond ((null xs) (reverse acc)) ((fx= (car xs) x) (without (cdr xs) x acc)) (t (without (cdr xs) x (cons (car xs) acc)))))
+
+  ;; Remove the replica at port from gid's durable membership through the live primary while writes continue (the
+  ;; replica may already be dead; a live one is detached, fenced from rejoining and killed). The change bumps the
+  ;; epoch and commits with a majority of the group. Returns the cluster and the new epoch.
+  (def dist-alnr-remove-replica ((cl DanCluster) (gid i64) (port i64)) -> (res/Result (pair DanCluster i64) str) (!io !exec !try)
+    (let* ((p (primary-of (dancluster-procs cl) gid)) (m (if (null p) nil (dist-alnr-members (danproc-port p)))))
+      (if (or (null p) (null m)) (res/Err "no live primary")
+        (match (member-change (danproc-port p) 63 m port (without (member-base cl gid m (list port)) port nil))
+          ((res/Err e) (res/Err e))
+          ((res/Ok ep) (res/Ok (cons (kill-port cl port) ep)))))))
+
+  ;; SIGKILL the live replica listening on port (if any) and drop it from the cluster.
+  (def- kill-port ((cl DanCluster) (port i64)) -> DanCluster (!exec !try)
+    (let ((x (port-proc (dancluster-procs cl) port))) (if (null x) cl (car (dist-alnr-kill9 cl (danproc-gid x) (danproc-rep x))))))
+
+  ;; Live process listening on port.
+  (def- port-proc ((ps (list DanProc)) (port i64)) -> (? DanProc)
+    (cond ((null ps) nil) ((fx= (danproc-port (car ps)) port) (car ps)) (t (port-proc (cdr ps) port))))
+
+  ;; Spawn a fresh replica rep of gid (follower role, its own empty directory, rejoin peers = the live group) and add
+  ;; its port to the durable membership through the primary while writes continue. The new replica then streams the
+  ;; primary's pinned snapshot in CRC-checked chunks of at most 64 KiB (the WAL retention may be long gone), replays
+  ;; the WAL tail and attaches; await it with dist-alnr-wait-followers. Returns the cluster and the new epoch.
+  (def dist-alnr-add-replica ((cl DanCluster) (gid i64) (rep i64)) -> (res/Result (pair DanCluster i64) str) (!io !exec !try)
+    (let* ((p (primary-of (dancluster-procs cl) gid)) (h (if (null p) nil (dist-alnr-health (danproc-port p))))
+           (m (if (null p) nil (dist-alnr-members (danproc-port p)))))
+      (if (or (null p) (null h) (null m)) (res/Err "no live primary")
+        (let* ((base (member-base cl gid m nil)) (peers (ports-of (group-procs (dancluster-procs cl) gid nil) nil))
+               (args (append (list (str gid) "0" (cat (dancluster-base cl) "/g" (str gid) "r" (str rep)) (str (dancluster-mode cl))
+                                   (if (dancluster-hash cl) "1" "0") "0" (str (fx+ 1 (len base))) (str (danhealth-lo h)) (str (danhealth-hi h)))
+                       (strs peers nil)))
+               (np (spawn-node (dancluster-exe cl) gid rep args nil)))
+          (if (null np) (res/Err "replica spawn failed")
+            (let ((cl2 (with-procs cl (append (dancluster-procs cl) (list np)))))
+              (match (member-change (danproc-port p) 62 m (danproc-port np) (cons (danproc-port np) base))
+                ((res/Err e) (let ((_ (dist-alnr-kill9 cl2 gid rep))) (res/Err e)))
+                ((res/Ok ep) (res/Ok (cons cl2 ep))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Online 2PC Reaper
   ;; ---------------------------------------------------------------------------
 
   ;; (txid . primary gid) pairs of AGED (txid, prim, age ms) triples.
