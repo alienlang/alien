@@ -1117,7 +1117,7 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val, caps
         let data_norm = nth(1, shaken);
         let merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw));
         let merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw));
-        let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "aarch64", merged_sigs);
+        let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, nth(3, shaken), merged_sigs);
         let opt_fns = xa_air_l_fix_effects_opts(opt_fns0, true);
         let _asm_ok = xa_acr_a64_check_asm_calls(opt_fns, xa_acr_man_asm_roots(man));
         let opt_lmod = xa_air_mk_mod(xa_acr_man_name(man), opt_data, opt_fns, vec!["privileged"]);
@@ -1163,7 +1163,13 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val, caps
             let opt_pl = (if al_truthy(&(xa_air_err_p(opt_res))) { panic!("{}", tail(opt_res)) } else { tail(opt_res) });
             let opt_chunks = nth(0, opt_pl);
             let cmod2 = xa_be_a64_cmod_reset_code(nth(1, opt_pl));
-            let asm_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(a64_asm_ir, 0, xa_be_a64_stream_new(0, None)));
+            let asm_chunk = xa_be_a64_stream_finish_chunk(
+                xa_be_a64_stream_add_fn_ir(
+                    xa_acr_shake_asm(a64_asm_ir, sym("lbl"), shaken),
+                    0,
+                    xa_be_a64_stream_new(0, None)
+                )
+            );
             let ipr = xa_be_a64_init_program_ir(cmod2, top_fn, fn_lbl_map);
             let modf = head(ipr);
             let init_ir = tail(ipr);

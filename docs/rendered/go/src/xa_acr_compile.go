@@ -955,7 +955,7 @@ func xaAcrCompileUserForms(forms any, o2P any, preemptP any, capsStr any, contra
 		dataNorm := nth(1, shaken)
 		mergedSigs := xaAcrMergeMap(optSigs, nth(2, stockRaw))
 		mergedLbls := xaAcrMergeMap(optLbls, nth(3, stockRaw))
-		optFns0 := xaAirRtLowerRoutines(optRforms, "x86-64", mergedSigs)
+		optFns0 := xaAirRtLowerRoutines(optRforms, nth(3, shaken), mergedSigs)
 		optFns := xaAirLFixEffectsOpts(optFns0, true)
 		_asmOk := xaAcrCCheckAsmCalls(optFns, xaAcrManAsmRoots(man))
 		optLmod := xaAirMkMod(xaAcrManName(man), optData, optFns, []any{"privileged"})
@@ -974,7 +974,8 @@ func xaAcrCompileUserForms(forms any, o2P any, preemptP any, capsStr any, contra
 			opr := xaAcrCCompileOptFns(optFns, optData, mergedLbls, optDm, cmod0d, sst2)
 			cmodOpt := xaCmodUpd(alHead(opr), _code, nil)
 			sstOpt0 := alTail(opr)
-			sstOpt := func() any { if (asmNorm == nil) { return sstOpt0 }; return xaStreamAddIr(asmNorm, 4194304, sstOpt0) }()
+			asmLive := xaAcrShakeAsm(asmNorm, 0, shaken)
+			sstOpt := func() any { if (asmLive == nil) { return sstOpt0 }; return xaStreamAddIr(asmLive, 4194304, sstOpt0) }()
 			fSp := xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmodOpt), nil, nil)
 			fpr := xaAcrCCompileUserFns(
 				alHead(fSp),
