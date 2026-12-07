@@ -946,7 +946,9 @@ pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String)
     } else {
         "xa-acr-compile-a64-obj-cli"
     };
-    let r0 = reverse(vec![compiler, "--call", entry, "--", "--target", xac_target_name(opts), "--out-obj", obj_path]);
+    let r_base = reverse(vec![compiler, "--call", entry]);
+    let r_tc = xac_push_opt_flag(r_base, "--strict-types", opts.get("strict-types"));
+    let r0 = append(vec![obj_path, "--out-obj", xac_target_name(opts), "--target", "--"], r_tc);
     let r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
     let r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"));
     let r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"));

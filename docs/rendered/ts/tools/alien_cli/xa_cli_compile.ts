@@ -967,7 +967,9 @@ export function xacAppleAcrObjArgv(opts: XacOpts, compiler: string, objPath: str
       ? "xa-acr-compile-x64-obj-cli"
       : "xa-acr-compile-a64-obj-cli"
   );
-  const r0 = reverse([compiler, "--call", entry, "--", "--target", xacTargetName(opts), "--out-obj", objPath]);
+  const rBase = reverse([compiler, "--call", entry]);
+  const rTc = xacPushOptFlag(rBase, "--strict-types", (opts.get("strict-types") ?? null));
+  const r0 = append([objPath, "--out-obj", xacTargetName(opts), "--target", "--"], rTc);
   const r1 = xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts));
   const r2 = xacPushOptKv(r1, "--lib-prefix", (opts.get("lib-prefix") ?? null));
   const r2a = xacPushOptKv(r2, "--gc-size", (opts.get("gc-size") ?? null));

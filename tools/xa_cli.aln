@@ -529,10 +529,10 @@
           (or (not (null (get opts "manifest"))) (not (null (get opts "minos")))
               (not (null (get opts "sdk-version")))))
      (cons "compile" (cat "--acr on " (get opts "target")
-                          " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and"
-                          " -O2")))
-    ((and (xac-acr-obj-target-p opts) (or (get opts "strict-types") (get opts "no-typecheck")))
-     (cons "compile" (cat "--acr on " (get opts "target") " does not support --strict-types or --no-typecheck")))
+                          " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,"
+                          " --strict-types and -O2")))
+    ((and (xac-acr-obj-target-p opts) (get opts "no-typecheck"))
+     (cons "compile" (cat "--acr on " (get opts "target") " does not support --no-typecheck")))
     ;; Only the --acr ELF executable entries take a capability set, contract checks and -g; objects fail closed.
     ((and (xac-acr-obj-target-p opts)
           (or (get opts "check-contracts") (get opts "debug-info")

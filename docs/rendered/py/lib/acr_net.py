@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 119 fns, 0 structs | 68 effectful]
+# [Alien pure view (python) | 125 fns, 0 structs | 74 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -40,7 +40,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_net
 
-# export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-udp-set-gro, acr-udp-send-gso, acr-udp-recv-gro, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns, acr-tcp-owner-cas
+# export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp-peer-addr, acr-signal-arm, acr-signal-wait, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-udp-set-gro, acr-udp-send-gso, acr-udp-recv-gro, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns, acr-tcp-owner-cas
 
 # Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
 type AcrNet__FdPort = tuple[int, int]
@@ -126,6 +126,27 @@ def acr_net____acr_rt_tcp_sendfile(fd: int, spec: AcrNet__XferSpec, timeout_ms: 
 def acr_net____acr_rt_tcp_close(fd: int) -> bool:
     return acr_net__acr_net_hook_if(None, al_bool((fd >= 0)))
 
+# Late-bound address lookup. Keep the effectful call site available to ACR; stock fails closed.
+# local
+# !caps: !io
+def acr_net____acr_rt_tcp_peer_addr(_fd: int) -> str | None:
+    _clock = sys_time_ns()
+    return None
+
+# Late-bound opt-in signal handling. Stock never changes process signal dispositions.
+# local
+# !caps: !io
+def acr_net____acr_rt_signal_arm() -> bool:
+    _clock = sys_time_ns()
+    return None
+
+# Late-bound cooperative wait. Stock has no ACR timer and returns nil without waiting.
+# local
+# !caps: !io
+def acr_net____acr_rt_signal_wait(_timeout_ms: int) -> int | None:
+    _clock = sys_time_ns()
+    return None
+
 # Non-inlinable runtime hook. Without ACR it fails closed rather than claiming an unchecked owner epoch.
 # local
 # !caps: !io
@@ -142,6 +163,22 @@ def acr_net____acr_rt_monotonic_ns(unused: int) -> int:
 # !caps: !io
 def acr_net__acr_monotonic_ns() -> int:
     return acr_net____acr_rt_monotonic_ns(0)
+
+# Return the remote IP and port of a live ACR TCP handle, or nil if no IP peer is available.
+# !caps: !io
+def acr_net__acr_tcp_peer_addr(fd: int) -> str | None:
+    return acr_net____acr_rt_tcp_peer_addr(fd)
+
+# Opt in process-wide to collecting SIGINT and SIGTERM until process exit. Call before advertising readiness.
+# !caps: !io
+def acr_net__acr_signal_arm() -> bool:
+    return acr_net____acr_rt_signal_arm()
+
+# Consume a pending SIGINT (2) or SIGTERM (15), waiting cooperatively if needed.
+# Negative waits indefinitely, zero polls, and expiration or error returns nil.
+# !caps: !io
+def acr_net__acr_signal_wait(timeout_ms: int) -> int | None:
+    return acr_net____acr_rt_signal_wait(timeout_ms)
 
 # Non-inlinable hook stub for SO_REUSEPORT IPv4 TCP listen.
 # local
