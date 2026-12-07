@@ -1679,46 +1679,26 @@ def acr_tls_asn1__decimal_at(s: str, off: int, v: int) -> int:
         else:
             return v
 
-# Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
-# /sys/class/rtc/rtc0/since_epoch when present and within [-1, +3]s (eliminating floor(btime)+floor(uptime)
-# 0..1.99s truncation lag and preventing a +2s->+3s boundary flap back to proc-now, while still rejecting
-# unsynced or local-time hardware RTCs).
-# !caps: !fs-ro
+# Obtain current Unix epoch seconds via CLOCK_REALTIME (Linux vDSO under --acr, clock_gettime / OS PAL elsewhere);
+# returns -1 on error so certificate and ticket validity checks fail closed.
+# !caps: !io
 def acr_tls_asn1__x509_now_seconds() -> int:
-    stat = read_file("/proc/stat")
-    at = string_find(stat, "btime ", 0)
-    uptime = read_file("/proc/uptime")
-    proc_now = (
-        -1
-        if (at < 0)
-        else al_wrap((acr_tls_asn1__decimal_at(stat, al_wrap((at + 6)), 0) + acr_tls_asn1__decimal_at(uptime, 0, 0)))
-    )
-    if ((proc_now < 0) or (sys_stat("/sys/class/rtc/rtc0/since_epoch") is None)):
-        return proc_now
-    else:
-        rtc_s = read_file("/sys/class/rtc/rtc0/since_epoch")
-        if ((al_len(rtc_s) > 0) and (al_at(rtc_s, 0) >= 48) and (al_at(rtc_s, 0) <= 57)):
-            rtc = acr_tls_asn1__decimal_at(rtc_s, 0, 0)
-            diff = al_wrap((rtc - proc_now))
-            if ((diff >= -1) and (diff <= 3)):
-                return rtc
-            else:
-                return proc_now
-        else:
-            return proc_now
+    return sys_wall_seconds()
 
-# Whole seconds the true time may exceed x509-now-seconds: that clock is floor(btime) + floor(uptime), trailing
-# true time by under 2 s, so a certificate whose notBefore is the next second may already be valid.
+# Whole seconds of slack for cross-process certificate issuance within the same clock tick.
 # local
 def acr_tls_asn1__x509_clock_slack() -> int:
     return 1
 
-# Return t if cert's validity period can contain the true time, which lies in [now, now + 2) seconds: a
-# certificate issued within the last 2 s is never read as not yet valid (notAfter keeps the lower bound).
+# Return t if now is a valid non-negative Unix timestamp and cert's validity period contains [now, now + slack]
+# (notAfter keeps the strict lower bound). Negative clock error sentinel (-1) fails closed even for notBefore == 0.
 def acr_tls_asn1__x509_time_valid(cert: AcrTlsAsn1__X509Certificate, now: int) -> bool:
     return (
-        al_bool((al_wrap((now + acr_tls_asn1__x509_clock_slack())) >= acr_tls_asn1__x509certificate_not_before(cert))) and
-        al_bool((now <= acr_tls_asn1__x509certificate_not_after(cert)))
+        al_bool((now >= 0)) and
+        (
+            al_bool((al_wrap((now + acr_tls_asn1__x509_clock_slack())) >= acr_tls_asn1__x509certificate_not_before(cert))) and
+            al_bool((now <= acr_tls_asn1__x509certificate_not_after(cert)))
+        )
     )
 
 # Require current validity and CA/keyCertSign constraints for an issuing certificate.

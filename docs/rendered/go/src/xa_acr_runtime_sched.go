@@ -7421,6 +7421,135 @@ func xaAcrRtSchedVdsoClock() any {
 				[]any{alSym("ret"), []any{alSym("call-rt"), "rt_u64_to_val", alSym("now")}},
 			},
 		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_wall_sec",
+			nil,
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("apple"),
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("ts_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}}},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts_i")}, 0, 0},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts_i")}, 8, 0},
+						[]any{
+							alSym("if"),
+							[]any{alSym("<"), []any{alSym("sys"), alSym("clock_gettime"), 0, alSym("ts_i")}, 0},
+							[]any{alSym("ret"), -1},
+						},
+						[]any{
+							alSym("ret"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts_i")}, 0},
+						},
+					},
+				},
+				[]any{
+					alSym("android"),
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("ts_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}}},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts_i")}, 0, 0},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts_i")}, 8, 0},
+						[]any{
+							alSym("if"),
+							[]any{alSym("<"), []any{alSym("sys"), alSym("clock_gettime"), 0, alSym("ts_i")}, 0},
+							[]any{alSym("ret"), -1},
+						},
+						[]any{
+							alSym("ret"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts_i")}, 0},
+						},
+					},
+				},
+				[]any{
+					alSym("portable"),
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("fn"),
+								alSym("i64"),
+								[]any{
+									alSym("load-acq"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_vdso_clock_fn"}},
+									0,
+								},
+							},
+							[]any{alSym("ts_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
+						},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts_i")}, 0, 0},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts_i")}, 8, 0},
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), alSym("fn"), 0},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("rc"),
+										alSym("i64"),
+										[]any{
+											alSym("val->i64"),
+											[]any{
+												alSym("call-clo"),
+												[]any{alSym("i64->val"), []any{alSym("or"), []any{alSym("sym-addr"), "acr_vdso_clock_clo"}, 4}},
+												[]any{alSym("i64->val"), 0},
+												[]any{alSym("i64->val"), alSym("ts_i")},
+											},
+										},
+									},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), []any{alSym("and"), alSym("rc"), 4294967295}, 0},
+									[]any{
+										alSym("ret"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts_i")}, 0},
+									},
+								},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("<"), []any{alSym("sys"), alSym("clock_gettime"), 0, alSym("ts_i")}, 0},
+							[]any{alSym("ret"), -1},
+						},
+						[]any{
+							alSym("ret"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts_i")}, 0},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_sys_wall_seconds",
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("call-void"), "rt_w1s_chk_cap", 1},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("sec"), alSym("i64"), []any{alSym("call"), "rt_acr_wall_sec"}}},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{alSym(">="), alSym("sec"), 0},
+						[]any{alSym("=="), []any{alSym("sar"), []any{alSym("shl"), alSym("sec"), 3}, 3}, alSym("sec")},
+					},
+					[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("sec"), 3}}},
+				},
+				[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+			},
+		},
 	}
 }
 

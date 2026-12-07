@@ -573,7 +573,7 @@
           (equal s "apply") (equal s "funcall") (equal s "map-fold")
           (equal s "sys-argv") (equal s "sys-stat") (equal s "sys-lstat")
           (equal s "sys-readlink") (equal s "sys-getcwd") (equal s "sys-mkdir")
-          (equal s "sys-rename") (equal s "sys-unlink") (equal s "sys-time-ns")
+          (equal s "sys-rename") (equal s "sys-unlink") (equal s "sys-time-ns") (equal s "sys-wall-seconds")
           (equal s "sys-readdir") (equal s "sys-exec")
           (equal s "proc-spawn") (equal s "proc-write")
           (equal s "proc-read-line") (equal s "proc-wait")

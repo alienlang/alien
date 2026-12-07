@@ -629,6 +629,8 @@ fn xae_dispatch_builtin_go(bname: Val, arg_vals: Val, genv: Val) -> Val {
         (xae_b_sys_argv(arg_vals, genv), genv)
     } else if __xar_case_k == sym("sys-time-ns") {
         (xae_b_sys_time_ns(arg_vals, genv), genv)
+    } else if __xar_case_k == sym("sys-wall-seconds") {
+        (xae_b_sys_wall_seconds(arg_vals, genv), genv)
     } else if __xar_case_k == sym("xa-jit-call") {
         (xae_b_xa_jit_call(arg_vals, genv), genv)
     } else if __xar_case_k == sym("pmap") {
@@ -803,6 +805,7 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("sys-rename"),
         sym("sys-unlink"),
         sym("sys-time-ns"),
+        sym("sys-wall-seconds"),
         sym("sys-readdir"),
         sym("sys-exec"),
         sym("proc-spawn"),
@@ -1049,6 +1052,7 @@ pub fn xae_make_pure_env() -> Vec<Val> {
         sym("sys-rename"),
         sym("sys-unlink"),
         sym("sys-time-ns"),
+        sym("sys-wall-seconds"),
         sym("sys-readdir"),
         sym("sys-exec"),
         sym("proc-spawn"),

@@ -1532,6 +1532,8 @@ pub fn xa_builtin_info_sy(name: Val) -> Val {
         vec![1, "rt_b_sys_unlink", "rt_clo_sys_unlink"]
     } else if (name == "sys-time-ns") {
         vec![0, "rt_b_sys_time_ns", "rt_clo_sys_time_ns"]
+    } else if (name == "sys-wall-seconds") {
+        vec![0, "rt_b_sys_wall_seconds", "rt_clo_sys_wall_seconds"]
     } else if (name == "sys-readdir") {
         vec![1, "rt_b_sys_readdir", "rt_clo_sys_readdir"]
     } else if (name == "sys-exec") {
@@ -3730,7 +3732,7 @@ pub fn xa_typ_struct_all_i64_p(st: Val, mod_: Val) -> Val {
 /// Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity.
 pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
     if (argc == 0) {
-        if (hname == "ffi-null-ptr") {
+        if ((hname == "ffi-null-ptr") || (hname == "sys-wall-seconds")) {
             1
         } else {
             0

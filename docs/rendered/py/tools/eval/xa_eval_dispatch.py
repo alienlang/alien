@@ -629,6 +629,8 @@ def xae_dispatch_builtin_go(bname, arg_vals, genv):
         return (xae_b_sys_argv(arg_vals, genv), genv)
     elif al_equal(__xar_case_k, sym("sys-time-ns")):
         return (xae_b_sys_time_ns(arg_vals, genv), genv)
+    elif al_equal(__xar_case_k, sym("sys-wall-seconds")):
+        return (xae_b_sys_wall_seconds(arg_vals, genv), genv)
     elif al_equal(__xar_case_k, sym("xa-jit-call")):
         return (xae_b_xa_jit_call(arg_vals, genv), genv)
     elif al_equal(__xar_case_k, sym("pmap")):
@@ -791,6 +793,7 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("sys-rename"),
         sym("sys-unlink"),
         sym("sys-time-ns"),
+        sym("sys-wall-seconds"),
         sym("sys-readdir"),
         sym("sys-exec"),
         sym("proc-spawn"),
@@ -1034,6 +1037,7 @@ def xae_make_pure_env() -> list[Any]:
         sym("sys-rename"),
         sym("sys-unlink"),
         sym("sys-time-ns"),
+        sym("sys-wall-seconds"),
         sym("sys-readdir"),
         sym("sys-exec"),
         sym("proc-spawn"),

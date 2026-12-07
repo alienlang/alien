@@ -3569,6 +3569,7 @@ pub fn al_toplevel() {
     xae_def_b_cap(xae_b_sys_rename, "sys-rename", _bangfs, sys_rename, str, str);
     xae_def_b_cap(xae_b_sys_unlink, "sys-unlink", _bangfs, sys_unlink, str);
     xae_def_b_cap(xae_b_sys_time_ns, "sys-time-ns", _bangio, sys_time_ns);
+    xae_def_b_cap(xae_b_sys_wall_seconds, "sys-wall-seconds", _bangio, sys_wall_seconds);
     xae_def_b_cap(xae_b_sys_readdir, "sys-readdir", _bangfs_ro, sys_readdir, str);
     xae_def_b(xae_b_futurep, "futurep", xae_futurep, any);
     xae_def_b_bytes_at(xae_b_bytes_i64_at, "bytes-i64-at", 8, bytes_i64_at);

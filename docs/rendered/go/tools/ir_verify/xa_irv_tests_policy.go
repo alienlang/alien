@@ -173,6 +173,7 @@ func xavPolAcrPublic() []struct{ Head string; Tail int64 } {
 		alCons("rt_acr_unix_read_line", 1),
 		alCons("rt_acr_recv_deadline", 1),
 		alCons("rt_acr_sys_time_ns", 0),
+		alCons("rt_acr_sys_wall_seconds", 0),
 	}
 }
 

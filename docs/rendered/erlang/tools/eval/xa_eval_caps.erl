@@ -588,6 +588,7 @@ xae_bi_cap_name(Nm) ->
             (Nm =:= "cli-args") orelse
             (Nm =:= "sys-argv") orelse
             (Nm =:= "sys-time-ns") orelse
+            (Nm =:= "sys-wall-seconds") orelse
             (Nm =:= "write-stdout")) of
             true -> "io";
             false -> case ((Nm =:= "read-file") orelse

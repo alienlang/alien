@@ -75,7 +75,8 @@ function xavPolAcrPublic() {
     cons("rt_acr_udp_recv_gro", 3n),
     cons("rt_acr_unix_read_line", 1n),
     cons("rt_acr_recv_deadline", 1n),
-    cons("rt_acr_sys_time_ns", 0n)
+    cons("rt_acr_sys_time_ns", 0n),
+    cons("rt_acr_sys_wall_seconds", 0n)
   ];
 }
 

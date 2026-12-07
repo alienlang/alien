@@ -40,7 +40,8 @@ fn xav_pol_acr_public() -> Vec<(String, i64)> {
         cons("rt_acr_udp_recv_gro", 3),
         cons("rt_acr_unix_read_line", 1),
         cons("rt_acr_recv_deadline", 1),
-        cons("rt_acr_sys_time_ns", 0)
+        cons("rt_acr_sys_time_ns", 0),
+        cons("rt_acr_sys_wall_seconds", 0)
     ]
 }
 

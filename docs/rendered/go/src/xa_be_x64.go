@@ -957,6 +957,7 @@ func xaBeX64RtFixedArityBHi(rtName any, c5 any) any {
 			return 4
 		} else if (alEqual(rtName, "rt_b_sys_argv") ||
 			alEqual(rtName, "rt_b_sys_time_ns") ||
+			alEqual(rtName, "rt_b_sys_wall_seconds") ||
 			alEqual(rtName, "rt_b_sys_getcwd") ||
 			alEqual(rtName, "rt_b_self")) {
 			return 0

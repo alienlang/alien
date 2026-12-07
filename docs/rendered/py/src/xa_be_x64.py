@@ -887,6 +887,7 @@ def xa_be_x64_rt_fixed_arity_b_hi(rt_name, c5):
             return 4
         elif (al_equal(rt_name, "rt_b_sys_argv") or
             al_equal(rt_name, "rt_b_sys_time_ns") or
+            al_equal(rt_name, "rt_b_sys_wall_seconds") or
             al_equal(rt_name, "rt_b_sys_getcwd") or
             al_equal(rt_name, "rt_b_self")):
             return 0

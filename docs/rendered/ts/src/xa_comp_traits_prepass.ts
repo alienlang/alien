@@ -2226,7 +2226,7 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
       }
       case 115n:
       {
-        if ((al_equal(nm, "sys-argv") || al_equal(nm, "sys-time-ns"))) {
+        if ((al_equal(nm, "sys-argv") || al_equal(nm, "sys-time-ns") || al_equal(nm, "sys-wall-seconds"))) {
           return "io";
         } else if (al_equal(nm, "sys-fd-read-bytes")) {
           return "io+fs-ro";
