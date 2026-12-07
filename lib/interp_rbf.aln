@@ -20,11 +20,11 @@
   (defmacro absf (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
 
   ;; Uses a precise lane scan when the packed reduction cannot certify finiteness.
-  (def- finite-tail? ((v f64-vec) (i i64) (n i64)) -> bool
+  (def- finite-tail? ((v &f64-vec) (i i64) (n i64)) -> bool
     (or (fx= i n) (and (finite? (f64-vec-ref v i)) (finite-tail? v (fx+ i 1) n))))
 
   ;; Validates every stored coefficient and input coordinate.
-  (def- finite-vec? ((v f64-vec)) -> bool
+  (def- finite-vec? ((v &f64-vec)) -> bool
     (or (finite? (f64-vec-sum v)) (finite-tail? v 0 (f64-vec-len v))))
 
   ;; Positive codes denote polyharmonic order, with SciPy's CPD signs for orders 1 through 5.
@@ -223,19 +223,12 @@
         (swap-row (f64-vec-set (f64-vec-set a i q) j p) (fx+ i 1) (fx+ j 1) end))))
 
   ;; Contiguous inner update of one active matrix row and its right-hand side against a private copy of
-  ;; the pivot row segment, two lanes per step: source and destination never alias, so each pair of
-  ;; independent lane updates can run as one two-lane vector operation.
+  ;; the pivot row segment. One store per step lets the loop vectorizer pair adjacent lanes: the pivot copy
+  ;; never aliases the slab, and each lane reads only the element it writes.
   (def- eliminate-row ((a !f64-vec) (piv &f64-vec) (base i64) (j i64) (cnt i64) (f f64)) -> !f64-vec
-    (cond
-      ((fx< (fx+ j 1) cnt)
-       (let* ((k (fx+ base j)) (k1 (fx+ k 1))
-              (x0 (f64- (f64-vec-ref a k) (f64* f (f64-vec-ref piv j))))
-              (x1 (f64- (f64-vec-ref a k1) (f64* f (f64-vec-ref piv (fx+ j 1))))))
-         (eliminate-row (f64-vec-set (f64-vec-set a k x0) k1 x1) piv base (fx+ j 2) cnt f)))
-      ((fx< j cnt)
-       (let* ((k (fx+ base j)) (x (f64- (f64-vec-ref a k) (f64* f (f64-vec-ref piv j)))))
-         (f64-vec-set a k x)))
-      (t a)))
+    (if (fx>= j cnt) a
+      (let ((k (fx+ base j)))
+        (eliminate-row (f64-vec-set a k (f64- (f64-vec-ref a k) (f64* f (f64-vec-ref piv j)))) piv base (fx+ j 1) cnt f))))
 
   ;; Eliminates rows below one pivot, storing only the upper factor and transformed RHS.
   (def- eliminate ((a !f64-vec) (piv &f64-vec) (j i64) (i i64) (m i64) (w i64) (cnt i64) (v f64)) -> !f64-vec
@@ -440,12 +433,109 @@
     (if (fx= i count) out
       (predict-rows g q d k n (fx+ i 1) count (f64-vec-set out i (predict g q (fx* i d) d k n)))))
 
+  ;; Copies one coordinate axis of the packed 3D centers into a contiguous column.
+  (def- column3 ((x f64-vec) (axis i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (column3 x axis (fx+ i 1) n (f64-vec-set out i (f64-vec-ref x (fx+ (fx* i 3) axis))))))
+
+  ;; Squared scaled distances to every center from the axis columns, computed as dd3 computes them; one
+  ;; store per center lets the loop vectorizer pair adjacent centers.
+  (def- dd3-cols ((cx &f64-vec) (cy &f64-vec) (cz &f64-vec) (qx f64) (qy f64) (qz f64) (eps f64)
+                  (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((u (f64* (f64- (f64-vec-ref cx i) qx) eps)) (v (f64* (f64- (f64-vec-ref cy i) qy) eps))
+            (w (f64* (f64- (f64-vec-ref cz i) qz) eps)))
+        (dd3-cols cx cy cz qx qy qz eps (fx+ i 1) n (f64-vec-set out i (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w)))))))
+
+  ;; Cubic kernel r^3 of every center from the axis columns; a zero distance yields +0.0, the kernel's value
+  ;; there, so the vectorized lanes need no branch.
+  (def- cubic3-cols ((cx &f64-vec) (cy &f64-vec) (cz &f64-vec) (qx f64) (qy f64) (qz f64) (eps f64)
+                     (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((u (f64* (f64- (f64-vec-ref cx i) qx) eps)) (v (f64* (f64- (f64-vec-ref cy i) qy) eps))
+             (w (f64* (f64- (f64-vec-ref cz i) qz) eps)) (dd (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w))))
+        (cubic3-cols cx cy cz qx qy qz eps (fx+ i 1) n (f64-vec-set out i (f64* dd (f64sqrt dd)))))))
+
+  ;; Adds the weighted kernel lanes in center order, the summation order of cubic3.
+  (def- weighted-sum ((kv &f64-vec) (c f64-vec) (i i64) (n i64) (sum f64)) -> f64
+    (if (fx>= i n) sum (weighted-sum kv c (fx+ i 1) n (f64+ sum (f64* (f64-vec-ref kv i) (f64-vec-ref c i))))))
+
+  ;; Adds two queries' weighted cubic lanes as two independent chains, each in cubic3's center order, and leaves
+  ;; the radial sums in out[a] and out[a + 1]; the second chain hides the latency of the first.
+  (def- weighted-sum2 ((ka &f64-vec) (kb &f64-vec) (c f64-vec) (i i64) (n i64) (sa f64) (sb f64) (a i64)
+                       (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set (f64-vec-set out a sa) (fx+ a 1) sb)
+      (let ((ci (f64-vec-ref c i)))
+        (weighted-sum2 ka kb c (fx+ i 1) n (f64+ sa (f64* (f64-vec-ref ka i) ci)) (f64+ sb (f64* (f64-vec-ref kb i) ci))
+                       a out))))
+
+  ;; Adds the weighted thin-plate kernels of finite squared distances in center order, exactly as tps3 does.
+  (def- tps-sum ((dd &f64-vec) (c f64-vec) (i i64) (n i64) (sum f64)) -> f64
+    (if (fx>= i n) sum
+      (let ((v (f64-vec-ref dd i)))
+        (tps-sum dd c (fx+ i 1) n
+          (f64+ sum (f64* (if (f64= v 0.0) 0.0 (f64* (f64* 0.5 v) (math/log v))) (f64-vec-ref c i)))))))
+
+  ;; Batch rows for the 3D thin-plate (k = 2) and cubic (k = 3) kernels. Each query fills scratch lanes in one
+  ;; vectorizable pass over the axis columns, then accumulates them in the order radial-sum uses; any lane that
+  ;; is not finite (an overflowed distance or cubic) sends that query through radial-sum and its exact fallbacks.
+  ;; Cubic rows go two at a time when both are finite.
+  (def- rows3 ((g InterpRBF) (q f64-vec) (k i64) (n i64) (cx f64-vec) (cy f64-vec) (cz f64-vec)
+               (i i64) (count i64) (ws !f64-vec) (ws2 !f64-vec) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i count) out)
+      ((and (fx= k 3) (fx< (fx+ i 1) count) (finite-row? q (fx* i 3) (fx* (fx+ i 2) 3)))
+       (cubic-pair g q n cx cy cz i count ws ws2 out))
+      (t (row3 g q k n cx cy cz i count ws ws2 out))))
+
+  ;; One query row of rows3.
+  (def- row3 ((g InterpRBF) (q f64-vec) (k i64) (n i64) (cx f64-vec) (cy f64-vec) (cz f64-vec)
+              (i i64) (count i64) (ws !f64-vec) (ws2 !f64-vec) (out !f64-vec)) -> f64-vec
+    (let ((off (fx* i 3)))
+      (if (not (finite-row? q off (fx+ off 3)))
+        (rows3 g q k n cx cy cz (fx+ i 1) count ws ws2 (f64-vec-set out i (f64/ 0.0 0.0)))
+        (let* ((qx (f64-vec-ref q off)) (qy (f64-vec-ref q (fx+ off 1))) (qz (f64-vec-ref q (fx+ off 2)))
+               (eps (interprbf-eps g)) (c (interprbf-weights g))
+               ((w !f64-vec) (if (fx= k 3) (cubic3-cols cx cy cz qx qy qz eps 0 n ws)
+                               (dd3-cols cx cy cz qx qy qz eps 0 n ws)))
+               (sum (cond ((not (finite-vec? w)) (radial-sum (interprbf-centers g) q off c 3 k eps n))
+                          ((fx= k 3) (weighted-sum w c 0 n 0.0))
+                          (t (tps-sum w c 0 n 0.0)))))
+          (rows3 g q k n cx cy cz (fx+ i 1) count w ws2
+            (f64-vec-set out i (polynomial-dot q off (interprbf-frame g) (interprbf-powers g) c 3 0 n sum)))))))
+
+  ;; Two finite cubic query rows i and i + 1: both scratch rows, then one interleaved accumulation; a row with a
+  ;; non-finite lane hands query i to row3, which takes the exact fallback.
+  (def- cubic-pair ((g InterpRBF) (q f64-vec) (n i64) (cx f64-vec) (cy f64-vec) (cz f64-vec)
+                    (i i64) (count i64) (ws !f64-vec) (ws2 !f64-vec) (out !f64-vec)) -> f64-vec
+    (let* ((oa (fx* i 3)) (ob (fx+ oa 3)) (eps (interprbf-eps g)) (c (interprbf-weights g))
+           ((wa !f64-vec) (cubic3-cols cx cy cz (f64-vec-ref q oa) (f64-vec-ref q (fx+ oa 1)) (f64-vec-ref q (fx+ oa 2))
+                            eps 0 n ws))
+           ((wb !f64-vec) (cubic3-cols cx cy cz (f64-vec-ref q ob) (f64-vec-ref q (fx+ ob 1)) (f64-vec-ref q (fx+ ob 2))
+                            eps 0 n ws2)))
+      (if (not (and (finite-vec? wa) (finite-vec? wb)))
+        (row3 g q 3 n cx cy cz i count wa wb out)
+        (let* (((o1 !f64-vec) (weighted-sum2 wa wb c 0 n 0.0 0.0 i out))
+               (fr (interprbf-frame g)) (pw (interprbf-powers g)) (i1 (fx+ i 1))
+               ((o2 !f64-vec) (f64-vec-set o1 i (polynomial-dot q oa fr pw c 3 0 n (f64-vec-ref o1 i)))))
+          (rows3 g q 3 n cx cy cz (fx+ i 2) count wa wb
+            (f64-vec-set o2 i1 (polynomial-dot q ob fr pw c 3 0 n (f64-vec-ref o2 i1))))))))
+
+  ;; Chooses the column path for 3D thin-plate and cubic models; its three columns and two scratch rows hold n
+  ;; lanes each, within the lane budget the record already satisfies.
+  (def- batch-rows ((g InterpRBF) (q f64-vec) (d i64) (k i64) (n i64) (count i64)) -> f64-vec
+    (if (and (fx= d 3) (or (fx= k 2) (fx= k 3)))
+      (let ((x (interprbf-centers g)))
+        (rows3 g q k n (column3 x 0 0 n (f64-vec-make n 0.0)) (column3 x 1 0 n (f64-vec-make n 0.0))
+               (column3 x 2 0 n (f64-vec-make n 0.0)) 0 count (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+               (f64-vec-make count 0.0)))
+      (predict-rows g q d k n 0 count (f64-vec-make count 0.0))))
+
   ;; Returns a packed scalar for each query row; validation is atomic for the entire batch.
   (def (interp-rbf-batch a) ((g a) (q f64-vec)) -> (r/Result f64-vec str)
     (if (not (model-valid? g)) (r/Err "interp: invalid RBF record")
       (let ((d (slot g 2)) (k (slot g 3)) (size (f64-vec-len q)))
         (if (and (fixnump d) (fixnump k) (fx= (fxmod size d) 0) (fx<= size (s/interp-lane-cap (slot g 9))))
           (let* ((count (fx/ size d)) (n (fx/ (f64-vec-len (slot g 1)) d))
-                 (out (predict-rows (slot (vec g) 0) q d k n 0 count (f64-vec-make count 0.0))))
+                 (out (batch-rows (slot (vec g) 0) q d k n count)))
             (if (finite-vec? out) (r/Ok out) (r/Err "interp: nonfinite RBF query or result")))
           (r/Err "interp: invalid RBF query extent"))))))
