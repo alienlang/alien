@@ -2419,7 +2419,7 @@
   (run-dw-a64 repo-dir alien tmp-dir "dw_r60" "tests/dw/dw_r60_regress_test.aln"
     "ALIEN-DW R60 REGRESSION SUITE: 12 / 12 PASS" tally))
 
-;; Section dw: the AlienDW M1a-W6D suite (its file and lock tests need the default capabilities), the round-54,
+;; Section dw: the AlienDW M1a-W10 suite (its file and lock tests need the default capabilities), the round-54,
 ;; round-56, Wave-5B R62, round-68, round-87, Wave-6D R56 and Wave-6D R58 strict pure regressions, and the
 ;; round-60/64/67/69/71 M2a/M1c regressions (--strict-types) in every mode, plus the regressions on AArch64 -O2 under
 ;; qemu-aarch64, the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode, the Wave-8B Parquet
@@ -2427,7 +2427,7 @@
 ;; compile/route and CPU-backend driver regressions in every mode plus AArch64.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-modes repo-dir alien "dw M1a-W9 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W9 TEST SUITE: 24 / 24 PASS"
+    (run-modes repo-dir alien "dw M1a-W10 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W10 TEST SUITE: 30 / 30 PASS"
       (all-modes))
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_R54_OK ALL_TESTS_PASSED" (all-modes))
