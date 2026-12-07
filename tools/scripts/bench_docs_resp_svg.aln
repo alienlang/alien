@@ -941,7 +941,7 @@
       (cond
         ((fx= total 0) nil)
         ((and (fx> wins 0) (fx= losses 0))
-         (let ((win-seg (cat (str wins) " of " (str total) (if (fx= wins 1) " win" " wins") tie-tag)))
+         (let ((win-seg (cat (str wins) " of " (str total) (if (fx= total 1) " win" " wins") tie-tag)))
            (cons t (if (fx> (len rstr) 0) (cat rstr " faster" mdot-sep win-seg) win-seg))))
         ((fx> wins 0)
          (cond
