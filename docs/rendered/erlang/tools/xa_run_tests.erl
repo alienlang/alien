@@ -2819,6 +2819,8 @@ xrt_fmt_check_bench_files() ->
         "bench/dsp/alien_arm.aln",
         "bench/prob/alien_arm.aln",
         "bench/prob/run.aln",
+        "bench/bayes_nuts/alien_arm.aln",
+        "bench/bayes_nuts/run.aln",
         "bench/spice/alien_arm.aln",
         "bench/spice/run.aln",
         "bench/quant/alien_arm.aln",
@@ -2865,6 +2867,7 @@ xrt_fmt_check_test_files() ->
     [
         "tests/exp_prox_opt_test.aln",
         "tests/exp_prox_opt_edge_test.aln",
+        "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/multi_target/p10_mt_apple_android_ml_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
@@ -3156,6 +3159,8 @@ xrt_fmt_check_test_files() ->
         "tests/exp_dsp_oracle_test.aln",
         "tests/exp_prob_test.aln",
         "tests/exp_prob_edge_test.aln",
+        "tests/exp_bayes_nuts_test.aln",
+        "tests/exp_bayes_nuts_edge_test.aln",
         "tests/exp_spice_test.aln",
         "tests/exp_spice_edge_test.aln",
         "tests/exp_spice_review_test.aln",
@@ -4301,6 +4306,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-prob-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["prob"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-bayes-nuts-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["bayes_nuts"]),
             EnvS,
             Wd,
             nil

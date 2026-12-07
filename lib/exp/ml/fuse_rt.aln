@@ -27,7 +27,7 @@
   (import exp.ml.fuse_rt_cpu)
   (export CompiledGraph make-compiledgraph compiledgraph-p
           compiled-graph-plan compiled-graph-kernel-ids
-          ml-compile-plan ml-compile-fast ml-compile-fast-tbe! ml-compile-fast-multi-tbe!
+          ml-compile-plan ml-compile-fast ml-compile-fast-x ml-compile-fast-tbe! ml-compile-fast-multi-tbe!
           ml-exec-compiled! ml-free-compiled!
           ml-plan-info)
 
@@ -175,10 +175,11 @@
                               acc (cons step acc))))))
 
   ;; Synthesizes, verifies, and preloads kernels for CUDA and CPU graphs outside the native subset.
-  (def- compile-kernel-plan! ((sess rt/RtSession) (g0 gr/MlGraph) (tbe any)) -> (pair sym any) (!io !fs !net !try)
+  ;; bwd-p enables the CR7 CUDA forward/backward pointwise extensions (cuda_fuse_bwd.aln).
+  (def- compile-kernel-plan! ((sess rt/RtSession) (g0 gr/MlGraph) (tbe any) (bwd-p bool)) -> (pair sym any) (!io !fs !net !try)
     (let* ((is-cuda (equal (rt/rtsession-backend sess) "cuda"))
            (has-cublas (and is-cuda (rt/rt-session-has-cublas sess)))
-           (rf (if is-cuda (fu/fuse-graph-cuda g0 has-cublas) (fu/fuse-graph g0))))
+           (rf (if is-cuda (fu/fuse-graph-cuda-x g0 has-cublas bwd-p) (fu/fuse-graph g0))))
       (if (eq (car rf) 'err)
         rf
         (let* ((plan (cdr rf))
@@ -225,7 +226,7 @@
     (let ((rc (gr/ml-capture name version f input-specs fast-math-p)))
       (if (eq (car rc) 'err) rc
         (let ((cg (if (equal (rt/rtsession-backend sess) "cpu") (compile-cpu-program! sess (cdr rc)) nil)))
-          (if (null cg) (compile-kernel-plan! sess (cdr rc) nil) (cons 'ok cg))))))
+          (if (null cg) (compile-kernel-plan! sess (cdr rc) nil t) (cons 'ok cg))))))
 
   ;; Returns (ok . PLAN_INFO payload "ops=N cgraph=0|1 replays=R captures=C") for a CompiledGraph's daemon plan,
   ;; or (ok . "") when no daemon plan is attached (the BATCH_RUN fallback).
@@ -1743,6 +1744,16 @@
                  (sk1 (attach-daemon-plan! sess plan sk0 t)))
             (cons 'ok (make-compiledgraph plan sk1 nil)))))))
 
+  ;; ml-compile-fast with the CR7 CUDA backward/forward fusion switched on or off (the A/B baseline).
+  ;; CPU sessions ignore bwd-p and take the ml-compile-fast path.
+  (def (ml-compile-fast-x !e) ((sess rt/RtSession) (name str) (version i64) (f (fn (any) any !e))
+                               (input-specs (list any)) (fast-math-p bool) (bwd-p bool)) -> (pair sym any)
+    (!io !fs !net !try !e)
+    (if (equal (rt/rtsession-backend sess) "cuda")
+      (let ((rc (gr/ml-capture name version f input-specs fast-math-p)))
+        (if (eq (car rc) 'err) rc (compile-kernel-plan! sess (cdr rc) nil bwd-p)))
+      (ml-compile-fast sess name version f input-specs fast-math-p)))
+
   ;; Checks that no TBE table's metadata inputs alias any table's weights position before kernel preload.
   (def- check-multi-tbe-meta-aliasing ((entries any) (w-positions (list i64))) -> (? str)
     (if (null entries)
@@ -1804,7 +1815,7 @@
            (cons 'err aerr)
            (let ((rc (gr/ml-capture name version f specs fast-math-p)))
              (if (eq (car rc) 'err) rc
-               (compile-kernel-plan! sess (cdr rc) updates))))))))
+               (compile-kernel-plan! sess (cdr rc) updates t))))))))
 
   ;; Compiles a CUDA training graph with an explicit terminal sparse update, not a tensor VJP.
   ;; The caller owns both state handles and must keep them live and undonated until the plan is freed.

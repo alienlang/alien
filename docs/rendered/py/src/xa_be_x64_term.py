@@ -117,7 +117,7 @@ def xa_be_x64_bref_edge_movs(bref, air_fn, ctx):
                 else:
                     return [[sym("mov"), d, s]]
             else:
-                movs = xa_air_ra_resolve_parcopy(pairs, "r11")
+                movs = xa_be_x64_resolve_parcopy_fr(pairs, fr)
                 if (pairp(movs) and al_eq(head(movs), sym("err"))):
                     raise RuntimeError(("Edge parcopy error: " + nth(1, movs)))
                 else:

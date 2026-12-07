@@ -270,6 +270,7 @@ static void rt_cgraph_shutdown_all(RtState *st); /* rt_cuda_graph.h */
 static void rt_cgraph_shutdown_all_prepare(RtState *st); /* rt_cuda_graph.h */
 static void rt_tbe_fast_unbind(const RtState *st); /* rt_cuda_tbe_fast.h */
 static void rt_hstu_fast_unbind(const RtState *st); /* rt_cuda_hstu_fast.h (CR6-W2) */
+static void rt_topk_fast_unbind(const RtState *st); /* rt_cuda_topk_fast.h (CR7-W2) */
 
 static void rt_cuda_shutdown(RtState *st) {
     if (!st->cu.loaded && !st->cu.dl_handle) return;
@@ -310,6 +311,7 @@ static void rt_cuda_shutdown(RtState *st) {
         }
         rt_tbe_fast_unbind(st); /* CR5-W3: drop the session's fast TBE functions before their module */
         rt_hstu_fast_unbind(st); /* CR6-W2: same for the fast HSTU functions */
+        rt_topk_fast_unbind(st); /* CR7-W2: same for the fast 2-pass TOPK functions */
         if (st->cu.plan_recsys_mod) {
             st->cu.cuModuleUnload(st->cu.plan_recsys_mod);
             st->cu.plan_recsys_mod = NULL;

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 77 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 79 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2352,4 +2352,20 @@ def xa_be_x64_collect_fn_arities(blks, i, n, fn_lbl_map, m):
                     return xa_be_x64_collect_fn_arities(blks, al_wrap((i + 1)), n, fn_lbl_map, m1)
             else:
                 return xa_be_x64_collect_fn_arities(blks, al_wrap((i + 1)), n, fn_lbl_map, m1)
+
+# Frame facts `fr` for xa-air-ra-resolve-parcopy-fp: nil when the function has SIMD values (their 16-byte XMM moves
+# go through the frame scratch), else `(list "xmm15")` when the RA target reserves the free FP scratch `xmm15` (SysV
+# and Android x86-64), or `(list nil)` (Win64, where `xmm15` is callee-saved and only `r11` may break FP cycles).
+def xa_be_x64_parcopy_fpo(fr):
+    if al_truthy(xa_be_x64_fr_has_simd(fr)):
+        return None
+    elif al_truthy(xa_be_x64_xmm_free_p(fr, 15)):
+        return ["xmm15"]
+    else:
+        return [None]
+
+# Resolves the x86-64 parallel copy `pairs` of a call, entry, result or syscall setup with the frame facts of `fr`, so
+# its cycles break through registers instead of frame scratch slots (xa-air-ra-resolve-parcopy-fp).
+def xa_be_x64_resolve_parcopy_fr(pairs, fr):
+    return xa_air_ra_resolve_parcopy_fp(pairs, "r11", xa_be_x64_parcopy_fpo(fr))
 

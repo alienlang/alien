@@ -1,4 +1,5 @@
-// [Alien pure view (rust) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 79 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2592,5 +2593,24 @@ pub fn xa_be_x64_collect_fn_arities(blks: Val, i: Val, n: Val, fn_lbl_map: Val, 
             }
         }
     }
+}
+
+/// Frame facts `fr` for xa-air-ra-resolve-parcopy-fp: nil when the function has SIMD values (their 16-byte XMM moves
+/// go through the frame scratch), else `(list "xmm15")` when the RA target reserves the free FP scratch `xmm15` (SysV
+/// and Android x86-64), or `(list nil)` (Win64, where `xmm15` is callee-saved and only `r11` may break FP cycles).
+pub fn xa_be_x64_parcopy_fpo(fr: Val) -> Val {
+    if al_truthy(&(xa_be_x64_fr_has_simd(fr))) {
+        None
+    } else if al_truthy(&(xa_be_x64_xmm_free_p(fr, 15))) {
+        vec!["xmm15"]
+    } else {
+        vec![None]
+    }
+}
+
+/// Resolves the x86-64 parallel copy `pairs` of a call, entry, result or syscall setup with the frame facts of `fr`, so
+/// its cycles break through registers instead of frame scratch slots (xa-air-ra-resolve-parcopy-fp).
+pub fn xa_be_x64_resolve_parcopy_fr(pairs: Val, fr: Val) -> Val {
+    xa_air_ra_resolve_parcopy_fp(pairs, "r11", xa_be_x64_parcopy_fpo(fr))
 }
 

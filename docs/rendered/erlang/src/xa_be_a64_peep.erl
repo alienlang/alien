@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 39 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 45 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_fmov_imm8/1, xa_be_a64_imm_f_bits/1, xa_be_a64_emit_f64_bits_fpr/4, xa_be_a64_load_const_fpr/5, xa_be_a64_f64_imm_to_fpr_p/2, xa_be_a64_emit_f64_imm_to_fpr/3, xa_be_a64_rt_nhr_p/1, xa_be_a64_nhr_l_op_ok_p/1, xa_be_a64_nhr_call_deps/4, xa_be_a64_nhr_inst_deps/4, xa_be_a64_nhr_blk_deps/4, xa_be_a64_nhr_fn_deps/1, xa_be_a64_nhr_init/3, xa_be_a64_compute_nhr_fns/1, xa_be_a64_nhr_all_self_p/2, xa_be_a64_fn_local_nhr_p/1, xa_be_a64_nhr_resolve/4, xa_be_a64_user_nhr_fns/2, xa_be_a64_par_tasks_add_nhr/4, xa_be_a64_nhr_demote_call/5, xa_be_a64_peep_cset_neutral_p/2, xa_be_a64_peep_cset_sink_scan/4, xa_be_a64_peep_pre_loop/2, xa_be_a64_peep_has_op_p/2, xa_be_a64_peep_pre/1, xa_be_a64_peep_frame_base_p/1, xa_be_a64_peep_st_ld_rep/2, xa_be_a64_peep_dead_mov_p/2, xa_be_a64_peep_cmp0_br/4, xa_be_a64_peep_post_loop/3, xa_be_a64_peep_has_cmp0_br_p/1, xa_be_a64_peep_has_mov_st_p/1, xa_be_a64_peep_post/1, xa_be_a64_nhr_st_src/0, xa_be_a64_nhr_selftest/0, xa_be_a64_nhr_st_find/2, xa_be_a64_fconst_selftest/0, xa_be_a64_post_peep_selftest/0, xa_be_a64_p9_peep_selftest/0]).
+-export([xa_be_a64_fmov_imm8/1, xa_be_a64_imm_f_bits/1, xa_be_a64_emit_f64_bits_fpr/4, xa_be_a64_load_const_fpr/5, xa_be_a64_f64_imm_to_fpr_p/2, xa_be_a64_emit_f64_imm_to_fpr/3, xa_be_a64_rt_nhr_p/1, xa_be_a64_nhr_l_op_ok_p/1, xa_be_a64_nhr_call_deps/4, xa_be_a64_nhr_inst_deps/4, xa_be_a64_nhr_blk_deps/4, xa_be_a64_nhr_fn_deps/1, xa_be_a64_nhr_init/3, xa_be_a64_compute_nhr_fns/1, xa_be_a64_nhr_all_self_p/2, xa_be_a64_fn_local_nhr_p/1, xa_be_a64_nhr_resolve/4, xa_be_a64_user_nhr_fns/2, xa_be_a64_par_tasks_add_nhr/4, xa_be_a64_nhr_demote_call/5, xa_be_a64_peep_cset_neutral_p/2, xa_be_a64_peep_cset_sink_scan/4, xa_be_a64_peep_pre_loop/2, xa_be_a64_peep_has_op_p/2, xa_be_a64_peep_pre/1, xa_be_a64_peep_frame_base_p/1, xa_be_a64_peep_st_ld_rep/2, xa_be_a64_peep_dead_mov_p/2, xa_be_a64_peep_cmp0_br/4, xa_be_a64_peep_post_loop/3, xa_be_a64_peep_has_cmp0_br_p/1, xa_be_a64_peep_has_mov_st_p/1, xa_be_a64_peep_post/1, xa_be_a64_peep_fold_csel_op/2, xa_be_a64_elide_pure_leaf_frame/5, xa_be_a64_nhr_st_src/0, xa_be_a64_nhr_selftest/0, xa_be_a64_nhr_st_find/2, xa_be_a64_fconst_selftest/0, xa_be_a64_post_peep_selftest/0, xa_be_a64_p9_peep_selftest/0]).
 
 %% Encode an f64 bit pattern as the 8-bit VFP immediate of `fmov Dd, #imm`, or return -1 when it is not representable
 %% (the low 48 bits must be zero and the exponent must be `!b:bbbbbbbb:cd`).
@@ -328,7 +328,7 @@ xa_be_a64_nhr_demote_call(Mi, Ins, Op, C0, NhrM) ->
 xa_be_a64_peep_cset_neutral_p(Ins, R) ->
     case al_car(Ins) of
         AlCase_1 when AlCase_1 =:= movz; AlCase_1 =:= movn; AlCase_1 =:= movk; AlCase_1 =:= 'adr-ldr-x'; AlCase_1 =:= 'adr-lbl'; AlCase_1 =:= 'adr-lbl-add' -> (not (al_nth(1, Ins) =:= R));
-        'mov-rr' -> ((not (al_nth(1, Ins) =:= R)) andalso (not (al_nth(2, Ins) =:= R)));
+        AlCase_2 when AlCase_2 =:= 'mov-rr'; AlCase_2 =:= 'add-i'; AlCase_2 =:= 'sub-i'; AlCase_2 =:= 'neg-r'; AlCase_2 =:= 'mvn-r' -> ((not (al_nth(1, Ins) =:= R)) andalso (not (al_nth(2, Ins) =:= R)));
         _ -> nil
     end.
 
@@ -553,6 +553,210 @@ xa_be_a64_peep_post(Ir) ->
             xa_be_a64_peep_post_loop(Ir, FlagM, nil)
     end.
 
+%% True when any integer operand in `args` equals `29` (x29) or `30` (x30), conservatively guarding leaf frame elision.
+% local
+xa_be_a64_peep_args_has_fp_lr_p(Args) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> nil;
+        false -> case ((al_car(Args) =:= 29) orelse (al_car(Args) =:= 30)) of
+            true -> true;
+            false -> xa_be_a64_peep_args_has_fp_lr_p(al_cdr(Args))
+        end
+    end.
+
+%% True when `ins` reads or writes `x29`, `x30`, or `sp` (register `31` in SP-bearing operand positions), or is a call/indirect jump.
+% local
+xa_be_a64_peep_leaf_unsafe_p(Ins) ->
+    Op = al_car(Ins),
+    case al_truthy(case Op of
+        AlCase_1 when AlCase_1 =:= lbl; AlCase_1 =:= b; AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= ret; AlCase_1 =:= brk; AlCase_1 =:= nop; AlCase_1 =:= 'dmb-ish' -> true;
+        _ -> nil
+    end) of
+        true -> nil;
+        false -> case al_truthy(case Op of
+            AlCase_2 when AlCase_2 =:= bl; AlCase_2 =:= blr; AlCase_2 =:= svc; AlCase_2 =:= br -> true;
+            _ -> nil
+        end) of
+            true -> true;
+            false -> case al_truthy(xa_be_a64_chk_neg_fp_p(Ins)) of
+                true -> true;
+                false -> case al_truthy(case Op of
+                    AlCase_3 when AlCase_3 =:= 'sub-i'; AlCase_3 =:= 'add-i'; AlCase_3 =:= 'sub-i12'; AlCase_3 =:= 'add-i12' -> ((al_nth(1, Ins) =:= 31) orelse (al_nth(2, Ins) =:= 31));
+                    AlCase_4 when AlCase_4 =:= 'ldr-x'; AlCase_4 =:= 'ldur-x'; AlCase_4 =:= 'str-x'; AlCase_4 =:= 'stur-x'; AlCase_4 =:= 'ldr-w'; AlCase_4 =:= 'ldur-w'; AlCase_4 =:= 'str-w'; AlCase_4 =:= 'stur-w'; AlCase_4 =:= 'ldr-h'; AlCase_4 =:= 'ldur-h'; AlCase_4 =:= 'str-h'; AlCase_4 =:= 'stur-h'; AlCase_4 =:= 'ldr-b'; AlCase_4 =:= 'ldur-b'; AlCase_4 =:= 'str-b'; AlCase_4 =:= 'stur-b'; AlCase_4 =:= 'ldr-d'; AlCase_4 =:= 'ldur-d'; AlCase_4 =:= 'str-d'; AlCase_4 =:= 'stur-d'; AlCase_4 =:= 'ldr-s'; AlCase_4 =:= 'ldur-s'; AlCase_4 =:= 'str-s'; AlCase_4 =:= 'stur-s'; AlCase_4 =:= 'ldr-q'; AlCase_4 =:= 'ldur-q'; AlCase_4 =:= 'str-q'; AlCase_4 =:= 'stur-q' -> (al_nth(2, Ins) =:= 31);
+                    AlCase_5 when AlCase_5 =:= 'stp-off'; AlCase_5 =:= 'ldp-off'; AlCase_5 =:= 'stp-pre'; AlCase_5 =:= 'ldp-post'; AlCase_5 =:= 'stp-d-off'; AlCase_5 =:= 'ldp-d-off'; AlCase_5 =:= 'stp-q-off'; AlCase_5 =:= 'ldp-q-off' -> (al_nth(3, Ins) =:= 31);
+                    'mov-rr' -> ((al_nth(1, Ins) =:= 31) orelse (al_nth(2, Ins) =:= 31));
+                    _ -> nil
+                end) of
+                    true -> true;
+                    false -> case Op of
+                        AlCase_6 when AlCase_6 =:= movz; AlCase_6 =:= movn; AlCase_6 =:= movk; AlCase_6 =:= 'add-i'; AlCase_6 =:= 'sub-i'; AlCase_6 =:= 'add-i12'; AlCase_6 =:= 'sub-i12'; AlCase_6 =:= 'adds-i'; AlCase_6 =:= 'subs-i'; AlCase_6 =:= 'adds-i12'; AlCase_6 =:= 'subs-i12'; AlCase_6 =:= 'cmp-i'; AlCase_6 =:= 'cmn-i'; AlCase_6 =:= 'cmp-i12'; AlCase_6 =:= 'cmn-i12'; AlCase_6 =:= ubfm; AlCase_6 =:= sbfm; AlCase_6 =:= 'and-bm'; AlCase_6 =:= 'and-bm0'; AlCase_6 =:= 'orr-bm'; AlCase_6 =:= 'orr-bm0'; AlCase_6 =:= 'eor-bm'; AlCase_6 =:= 'eor-bm0'; AlCase_6 =:= 'tst-bm'; AlCase_6 =:= 'tst-bm0'; AlCase_6 =:= 'ror-i32'; AlCase_6 =:= 'ror-i64'; AlCase_6 =:= 'add-r-lsl'; AlCase_6 =:= 'add-r-lsr'; AlCase_6 =:= 'add-r-asr'; AlCase_6 =:= 'sub-r-lsl'; AlCase_6 =:= 'sub-r-lsr'; AlCase_6 =:= 'sub-r-asr'; AlCase_6 =:= 'and-r-lsl'; AlCase_6 =:= 'and-r-lsr'; AlCase_6 =:= 'and-r-asr'; AlCase_6 =:= 'orr-r-lsl'; AlCase_6 =:= 'orr-r-lsr'; AlCase_6 =:= 'orr-r-asr'; AlCase_6 =:= 'eor-r-lsl'; AlCase_6 =:= 'eor-r-lsr'; AlCase_6 =:= 'eor-r-asr'; AlCase_6 =:= 'cmp-r-lsl'; AlCase_6 =:= 'cmp-r-lsr'; AlCase_6 =:= 'cmp-r-asr'; AlCase_6 =:= 'tst-r-lsl'; AlCase_6 =:= 'tst-r-lsr'; AlCase_6 =:= 'tst-r-asr'; AlCase_6 =:= tbz; AlCase_6 =:= tbnz; AlCase_6 =:= 'ldr-x'; AlCase_6 =:= 'ldur-x'; AlCase_6 =:= 'str-x'; AlCase_6 =:= 'stur-x'; AlCase_6 =:= 'ldr-w'; AlCase_6 =:= 'ldur-w'; AlCase_6 =:= 'str-w'; AlCase_6 =:= 'stur-w'; AlCase_6 =:= 'ldr-h'; AlCase_6 =:= 'ldur-h'; AlCase_6 =:= 'str-h'; AlCase_6 =:= 'stur-h'; AlCase_6 =:= 'ldr-b'; AlCase_6 =:= 'ldur-b'; AlCase_6 =:= 'str-b'; AlCase_6 =:= 'stur-b'; AlCase_6 =:= 'ldrsw-x'; AlCase_6 =:= 'ldursw-x'; AlCase_6 =:= 'ldrsh-x'; AlCase_6 =:= 'ldursh-x'; AlCase_6 =:= 'ldrsb-x'; AlCase_6 =:= 'ldursb-x'; AlCase_6 =:= 'ldr-rx'; AlCase_6 =:= 'ldr-rw'; AlCase_6 =:= 'ldrsw-rx'; AlCase_6 =:= 'ldr-rh'; AlCase_6 =:= 'ldrsh-rx'; AlCase_6 =:= 'ldr-rb'; AlCase_6 =:= 'ldrsb-rx'; AlCase_6 =:= 'str-rx'; AlCase_6 =:= 'str-rw'; AlCase_6 =:= 'str-rh'; AlCase_6 =:= 'str-rb'; AlCase_6 =:= 'ldr-rd'; AlCase_6 =:= 'ldr-rs'; AlCase_6 =:= 'ldr-rq'; AlCase_6 =:= 'str-rd'; AlCase_6 =:= 'str-rs'; AlCase_6 =:= 'str-rq' -> R1 = al_nth(1, Ins),
+                        R2 = case al_pairp(al_cdr(al_cdr(Ins))) of
+                            true -> al_nth(2, Ins);
+                            false -> nil
+                        end,
+                        R3 = case al_pairp(al_cdr(al_cdr(al_cdr(Ins)))) of
+                            true -> al_nth(3, Ins);
+                            false -> nil
+                        end,
+                        case ((not al_truthy(case Op of
+                                AlCase_7 when AlCase_7 =:= 'ldr-rd'; AlCase_7 =:= 'ldr-rs'; AlCase_7 =:= 'ldr-rq'; AlCase_7 =:= 'str-rd'; AlCase_7 =:= 'str-rs'; AlCase_7 =:= 'str-rq' -> true;
+                                _ -> nil
+                            end)) andalso
+                            ((R1 =:= 29) orelse (R1 =:= 30))) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case ((not al_truthy(case Op of
+                                        AlCase_8 when AlCase_8 =:= movz; AlCase_8 =:= movn; AlCase_8 =:= movk; AlCase_8 =:= tbz; AlCase_8 =:= tbnz; AlCase_8 =:= 'cmp-i'; AlCase_8 =:= 'cmn-i'; AlCase_8 =:= 'cmp-i12'; AlCase_8 =:= 'cmn-i12' -> true;
+                                        _ -> nil
+                                    end)) andalso
+                                    ((R2 =:= 29) orelse (R2 =:= 30))) of
+                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    _ ->
+                                        case al_truthy(case Op of
+                                            AlCase_9 when AlCase_9 =:= 'add-r-lsl'; AlCase_9 =:= 'add-r-lsr'; AlCase_9 =:= 'add-r-asr'; AlCase_9 =:= 'sub-r-lsl'; AlCase_9 =:= 'sub-r-lsr'; AlCase_9 =:= 'sub-r-asr'; AlCase_9 =:= 'and-r-lsl'; AlCase_9 =:= 'and-r-lsr'; AlCase_9 =:= 'and-r-asr'; AlCase_9 =:= 'orr-r-lsl'; AlCase_9 =:= 'orr-r-lsr'; AlCase_9 =:= 'orr-r-asr'; AlCase_9 =:= 'eor-r-lsl'; AlCase_9 =:= 'eor-r-lsr'; AlCase_9 =:= 'eor-r-asr'; AlCase_9 =:= 'ldr-rx'; AlCase_9 =:= 'ldr-rw'; AlCase_9 =:= 'ldrsw-rx'; AlCase_9 =:= 'ldr-rh'; AlCase_9 =:= 'ldrsh-rx'; AlCase_9 =:= 'ldr-rb'; AlCase_9 =:= 'ldrsb-rx'; AlCase_9 =:= 'str-rx'; AlCase_9 =:= 'str-rw'; AlCase_9 =:= 'str-rh'; AlCase_9 =:= 'str-rb'; AlCase_9 =:= 'ldr-rd'; AlCase_9 =:= 'ldr-rs'; AlCase_9 =:= 'ldr-rq'; AlCase_9 =:= 'str-rd'; AlCase_9 =:= 'str-rs'; AlCase_9 =:= 'str-rq' -> true;
+                                            _ -> nil
+                                        end) of
+                                            true ->
+                                                ((R3 =:= 29) orelse (R3 =:= 30));
+                                            false -> nil
+                                        end
+                                end
+                        end;
+                        AlCase_10 when AlCase_10 =:= 'fmov-di'; AlCase_10 =:= 'v-movi0'; AlCase_10 =:= 'fadd-d'; AlCase_10 =:= 'fsub-d'; AlCase_10 =:= 'fmul-d'; AlCase_10 =:= 'fdiv-d'; AlCase_10 =:= 'fsqrt-d'; AlCase_10 =:= 'fmadd-d'; AlCase_10 =:= 'fmsub-d'; AlCase_10 =:= 'fcmp-d'; AlCase_10 =:= 'fcsel-d'; AlCase_10 =:= 'fmov-dd'; AlCase_10 =:= 'fadd-s'; AlCase_10 =:= 'fsub-s'; AlCase_10 =:= 'fmul-s'; AlCase_10 =:= 'fdiv-s'; AlCase_10 =:= 'fsqrt-s'; AlCase_10 =:= 'fmadd-s'; AlCase_10 =:= 'fmsub-s'; AlCase_10 =:= 'fcmp-s'; AlCase_10 =:= 'fmov-ss'; AlCase_10 =:= 'fcvt-ds'; AlCase_10 =:= 'fcvt-sd' -> nil;
+                        AlCase_11 when AlCase_11 =:= 'ldr-d'; AlCase_11 =:= 'ldur-d'; AlCase_11 =:= 'str-d'; AlCase_11 =:= 'stur-d'; AlCase_11 =:= 'ldr-s'; AlCase_11 =:= 'ldur-s'; AlCase_11 =:= 'str-s'; AlCase_11 =:= 'stur-s'; AlCase_11 =:= 'ldr-q'; AlCase_11 =:= 'ldur-q'; AlCase_11 =:= 'str-q'; AlCase_11 =:= 'stur-q' -> ((al_nth(2, Ins) =:= 29) orelse (al_nth(2, Ins) =:= 30));
+                        AlCase_12 when AlCase_12 =:= 'fmov-dx'; AlCase_12 =:= 'fmov-sx'; AlCase_12 =:= 'scvtf-dx' -> ((al_nth(2, Ins) =:= 29) orelse (al_nth(2, Ins) =:= 30));
+                        AlCase_13 when AlCase_13 =:= 'fmov-xd'; AlCase_13 =:= 'fmov-xs'; AlCase_13 =:= 'fcvtzs-xd' -> ((al_nth(1, Ins) =:= 29) orelse (al_nth(1, Ins) =:= 30));
+                        _ -> xa_be_a64_peep_args_has_fp_lr_p(al_cdr(Ins))
+                    end
+                end
+            end
+        end
+    end.
+
+%% Scan `xs` for pure zero-call leaf frame elision: exactly one `stp x29,x30; mov x29,sp` prologue (with optional
+%% empty 16B `sub sp,#16; stur xzr,[x29,#-8]`), matching `ldp x29,x30` epilogue(s), and zero calls or fp/lr/sp uses.
+% local
+xa_be_a64_pure_leaf_scan(Xs, ProCnt) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> (ProCnt =:= 1);
+        false ->
+            Ins = al_car(Xs),
+            R1 = al_cdr(Xs),
+            case ((Ins =:= ['stp-pre', 29, 30, 31, -2]) andalso
+                (is_list(R1) andalso R1 =/= []) andalso
+                (al_car(R1) =:= ['mov-rr', 29, 31])) of
+                true -> case (ProCnt =:= 0) of
+                    true ->
+                        R2 = al_cdr(R1),
+                        case ((is_list(R2) andalso R2 =/= []) andalso
+                            (al_car(R2) =:= ['sub-i', 31, 31, 16]) andalso
+                            al_pairp(al_cdr(R2)) andalso
+                            (al_car(al_cdr(R2)) =:= ['stur-x', 31, 29, -8])) of
+                            true -> xa_be_a64_pure_leaf_scan(al_cdr(al_cdr(R2)), 1);
+                            false -> xa_be_a64_pure_leaf_scan(R2, 1)
+                        end;
+                    false -> nil
+                end;
+                false -> case ((Ins =:= ['mov-rr', 31, 29]) andalso
+                    (is_list(R1) andalso R1 =/= []) andalso
+                    (al_car(R1) =:= ['ldp-post', 29, 30, 31, 2])) of
+                    true -> case (ProCnt =:= 1) of
+                        true -> xa_be_a64_pure_leaf_scan(al_cdr(R1), ProCnt);
+                        false -> nil
+                    end;
+                    false -> case (Ins =:= ['ldp-post', 29, 30, 31, 2]) of
+                        true -> case (ProCnt =:= 1) of
+                            true -> xa_be_a64_pure_leaf_scan(R1, ProCnt);
+                            false -> nil
+                        end;
+                        false -> case al_truthy(xa_be_a64_peep_leaf_unsafe_p(Ins)) of
+                            true -> nil;
+                            false -> xa_be_a64_pure_leaf_scan(R1, ProCnt)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Strip the validated pure zero-call leaf frame (`stp-pre`/`mov-rr 29 31`/optional empty 16B slot and `ldp-post`).
+% local
+xa_be_a64_pure_leaf_strip(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Xs),
+            R1 = al_cdr(Xs),
+            case ((Ins =:= ['stp-pre', 29, 30, 31, -2]) andalso
+                (is_list(R1) andalso R1 =/= []) andalso
+                (al_car(R1) =:= ['mov-rr', 29, 31])) of
+                true -> R2 = al_cdr(R1),
+                case ((is_list(R2) andalso R2 =/= []) andalso
+                    (al_car(R2) =:= ['sub-i', 31, 31, 16]) andalso
+                    al_pairp(al_cdr(R2)) andalso
+                    (al_car(al_cdr(R2)) =:= ['stur-x', 31, 29, -8])) of
+                    true -> xa_be_a64_pure_leaf_strip(al_cdr(al_cdr(R2)), Acc);
+                    false -> xa_be_a64_pure_leaf_strip(R2, Acc)
+                end;
+                false -> case ((Ins =:= ['mov-rr', 31, 29]) andalso
+                    (is_list(R1) andalso R1 =/= []) andalso
+                    (al_car(R1) =:= ['ldp-post', 29, 30, 31, 2])) of
+                    true -> xa_be_a64_pure_leaf_strip(al_cdr(R1), Acc);
+                    false -> case (Ins =:= ['ldp-post', 29, 30, 31, 2]) of
+                        true -> xa_be_a64_pure_leaf_strip(R1, Acc);
+                        false -> xa_be_a64_pure_leaf_strip(R1, al_cons(Ins, Acc))
+                    end
+                end
+            end
+    end.
+
+%% Fold `(add-i d s 1)` / `(neg-r d s)` / `(mvn-r d s)` + `(csel dst a b cc)` into one `csinc`/`csneg`/`csinv`
+%% (caller verifies `d == dst` or `d` is dead after `csel`). Returns the fused instruction or nil.
+xa_be_a64_peep_fold_csel_op(Ins, Ins1) ->
+    Op = al_car(Ins),
+    case (not ((al_car(Ins1) =:= csel) andalso (xa_be_a64_cc_code(al_nth(4, Ins1)) < 14))) of
+        true -> nil;
+        false ->
+            Cop = case ((Op =:= 'add-i') andalso (al_nth(3, Ins) =:= 1)) of
+                true -> csinc;
+                false -> case (Op =:= 'neg-r') of
+                    true -> csneg;
+                    false -> case (Op =:= 'mvn-r') of
+                        true -> csinv;
+                        false -> nil
+                    end
+                end
+            end,
+            case ((Cop =:= nil orelse Cop =:= []) orelse (not (al_nth(2, Ins) < 31))) of
+                true -> nil;
+                false ->
+                    D = al_nth(1, Ins),
+                    S = al_nth(2, Ins),
+                    Dst = al_nth(1, Ins1),
+                    A = al_nth(2, Ins1),
+                    B = al_nth(3, Ins1),
+                    Cc = al_nth(4, Ins1),
+                    case ((A =:= D) andalso (not (B =:= D)) andalso (B < 31)) of
+                        true -> [Cop, Dst, B, S, xa_be_a64_invert_cc(Cc)];
+                        false -> case ((B =:= D) andalso (not (A =:= D)) andalso (A < 31)) of
+                            true -> [Cop, Dst, A, S, Cc];
+                            false -> nil
+                        end
+                    end
+            end
+    end.
+
+%% Elide unused `x29`/`x30` prologue/epilogue in pure zero-call `no-tc`+`noguard`+non-counted+non-fp-get leaves;
+%% returns `ir` unchanged whenever any call, trap, or `x29`/`x30`/`sp` use exists (preserving all user backtraces).
+xa_be_a64_elide_pure_leaf_frame(Ir, NoTcP, NoguardP, CountedP, HasFp) ->
+    case (al_truthy(NoTcP) andalso
+        al_truthy(NoguardP) andalso
+        (not al_truthy(CountedP)) andalso
+        (not al_truthy(HasFp)) andalso
+        al_truthy(xa_be_a64_pure_leaf_scan(Ir, 0))) of
+        true -> xa_be_a64_pure_leaf_strip(Ir, nil);
+        false -> Ir
+    end.
+
 %% AIR-L fixture for the NHR analysis: a leaf, a self-recursive fn, a caller of the leaf, an `hp` reader and its caller.
 xa_be_a64_nhr_st_src() ->
     "(air-module nhr_st (attrs privileged)\n    (func leaf ((a i64)) -> (i64) (attrs (effects) (caps))\n      (block entry ((a i64)) (= (r i64) (l.add a (i 1))) (ret r)))\n    (func rec ((a i64)) -> (i64) (attrs (effects trap) (caps))\n      (block entry ((a i64)) (= (r i64) (call (sym rec) a)) (ret r)))\n    (func mid ((a i64)) -> (i64) (attrs (effects trap) (caps))\n      (block entry ((a i64)) (= (r i64) (call (sym leaf) a)) (ret r)))\n    (func hpr ((a i64)) -> (i64) (attrs (effects hp) (caps) noguard)\n      (block entry ((a i64)) (= (h i64) (l.hp.get)) (ret h)))\n    (func up ((a i64)) -> (i64) (attrs (effects trap hp) (caps))\n      (block entry ((a i64)) (= (r i64) (call (sym hpr) a)) (ret r))))".
@@ -666,7 +870,73 @@ xa_be_a64_post_peep_selftest() ->
             [csel, 0, 1, 2, "ne"]
         ]) andalso
         (xa_be_a64_peep_pre([[cset, 0, "mi"], [lbl, 9], [movz, 2, 7, 0], ['cmp-i', 0, 0]]) =:= [[cset, 0, "mi"], [lbl, 9], [movz, 2, 7, 0], ['cmp-i', 0, 0]]) andalso
-        (xa_be_a64_peep_pre([[cset, 0, "mi"], [movz, 0, 7, 0], ['cmp-i', 0, 0]]) =:= [[cset, 0, "mi"], [movz, 0, 7, 0], ['cmp-i', 0, 0]])).
+        (xa_be_a64_peep_pre([[cset, 0, "mi"], [movz, 0, 7, 0], ['cmp-i', 0, 0]]) =:= [[cset, 0, "mi"], [movz, 0, 7, 0], ['cmp-i', 0, 0]]) andalso
+        (xa_be_a64_peep_pre([[cset, 0, "eq"], ['add-i', 2, 1, 1], ['cmp-i', 0, 0], [csel, 0, 2, 1, "ne"]]) =:= [['add-i', 2, 1, 1], [cset, 0, "eq"], ['cmp-i', 0, 0], [csel, 0, 2, 1, "ne"]]) andalso
+        (xa_be_a64_peep_pre([[cset, 0, "eq"], ['neg-r', 2, 1], ['cmp-i', 0, 0], [csel, 0, 2, 1, "ne"]]) =:= [['neg-r', 2, 1], [cset, 0, "eq"], ['cmp-i', 0, 0], [csel, 0, 2, 1, "ne"]]) andalso
+        (xa_be_a64_elide_pure_leaf_frame(
+            [
+                [lbl, "f"],
+                ['stp-pre', 29, 30, 31, -2],
+                ['mov-rr', 29, 31],
+                ['sub-i', 31, 31, 16],
+                ['stur-x', 31, 29, -8],
+                ['add-i', 0, 0, 1],
+                ['mov-rr', 31, 29],
+                ['ldp-post', 29, 30, 31, 2],
+                [ret]
+            ],
+            true,
+            true,
+            nil,
+            nil
+        ) =:= [[lbl, "f"], ['add-i', 0, 0, 1], [ret]]) andalso
+        (xa_be_a64_elide_pure_leaf_frame(
+            [
+                [lbl, "f"],
+                ['stp-pre', 29, 30, 31, -2],
+                ['mov-rr', 29, 31],
+                [bl, "g"],
+                ['ldp-post', 29, 30, 31, 2],
+                [ret]
+            ],
+            true,
+            true,
+            nil,
+            nil
+        ) =:= [
+            [lbl, "f"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            [bl, "g"],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ]) andalso
+        (xa_be_a64_elide_pure_leaf_frame(
+            [
+                [lbl, "f"],
+                ['stp-pre', 29, 30, 31, -2],
+                ['mov-rr', 29, 31],
+                ['add-i', 0, 0, 1],
+                ['ldp-post', 29, 30, 31, 2],
+                [ret]
+            ],
+            nil,
+            true,
+            nil,
+            nil
+        ) =:= [
+            [lbl, "f"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['add-i', 0, 0, 1],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ]) andalso
+        (xa_be_a64_peep_pair_ldst([['ldur-x', 1, 29, -16], ['ldur-x', 2, 29, -8], [ret]], nil) =:= [['ldp-off', 1, 2, 29, -2], [ret]]) andalso
+        (xa_be_a64_peep_pair_ldst([['str-d', 0, 31, 16], ['str-d', 1, 31, 24], [ret]], nil) =:= [['stp-d-off', 0, 1, 31, 2], [ret]]) andalso
+        (xa_be_a64_peep_pair_ldst([['ldr-x', 0, 0, 0], ['ldr-x', 1, 0, 8], [ret]], nil) =:= [['ldr-x', 0, 0, 0], ['ldr-x', 1, 0, 8], [ret]]) andalso
+        (xa_be_a64_peep_pair_ldst([['ldr-x', 1, 0, 0], ['ldr-x', 1, 0, 8], [ret]], nil) =:= [['ldr-x', 1, 0, 0], ['ldr-x', 1, 0, 8], [ret]]) andalso
+        (xa_be_a64_peep_pair_ldst([['ldr-x', 1, 0, 512], ['ldr-x', 2, 0, 520], [ret]], nil) =:= [['ldr-x', 1, 0, 512], ['ldr-x', 2, 0, 520], [ret]])).
 
 %% Combined P9 AArch64 peephole/NHR/f64-constant selftest returning t, or raising with the failing group's name.
 xa_be_a64_p9_peep_selftest() ->
