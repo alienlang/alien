@@ -478,6 +478,18 @@ def xaire_builtin_rt_alias(bname: str) -> str | None:
             return "rt_b_vec_ref"
         case "vec-set":
             return "rt_b_vec_set"
+        case "vec-append":
+            return "rt_b_vecx_append"
+        case "vec-push":
+            return "rt_b_vecx_push"
+        case "vec-sub":
+            return "rt_b_vecx_sub"
+        case "vec-take":
+            return "rt_b_vecx_take"
+        case "vec-drop":
+            return "rt_b_vecx_drop"
+        case "vec-tail":
+            return "rt_b_vecx_tail"
         case "string-eq-at" | "bytes-span-eq":
             return "rt_b_string_eq_at"
         case "string-join":
@@ -3606,7 +3618,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         return xaire_exec_l_rt(inst, st)
     elif al_equal(__xar_case_k, sym("l.alloc")) or al_equal(__xar_case_k, sym("l.alloc.fill")) or al_equal(__xar_case_k, sym("l.tag")) or al_equal(__xar_case_k, sym("l.addr")) or al_equal(__xar_case_k, sym("l.load")) or al_equal(__xar_case_k, sym("l.load.imm")) or al_equal(__xar_case_k, sym("l.load.vol")) or al_equal(__xar_case_k, sym("l.store")) or al_equal(__xar_case_k, sym("l.store.vol")) or al_equal(__xar_case_k, sym("l.loadx")) or al_equal(__xar_case_k, sym("l.storex")) or al_equal(__xar_case_k, sym("l.store.wb")) or al_equal(__xar_case_k, sym("l.memcpy")) or al_equal(__xar_case_k, sym("l.memset")) or al_equal(__xar_case_k, sym("l.tc.load")) or al_equal(__xar_case_k, sym("l.tc.store")) or al_equal(__xar_case_k, sym("l.load.acq")) or al_equal(__xar_case_k, sym("l.load.sc")) or al_equal(__xar_case_k, sym("l.store.rel")) or al_equal(__xar_case_k, sym("l.store.sc")) or al_equal(__xar_case_k, sym("l.cas")) or al_equal(__xar_case_k, sym("l.xchg")) or al_equal(__xar_case_k, sym("l.xadd")):
         return xaire_eval_l_mem(inst, st)
-    elif al_equal(__xar_case_k, sym("v.load")) or al_equal(__xar_case_k, sym("v.store")) or al_equal(__xar_case_k, sym("v.add")) or al_equal(__xar_case_k, sym("v.mul")) or al_equal(__xar_case_k, sym("v.fma")) or al_equal(__xar_case_k, sym("v.broadcast")) or al_equal(__xar_case_k, sym("v.cmpeq")) or al_equal(__xar_case_k, sym("v.cmpgt")) or al_equal(__xar_case_k, sym("v.movemask")) or al_equal(__xar_case_k, sym("v.reduce")) or al_equal(__xar_case_k, sym("v.or")) or al_equal(__xar_case_k, sym("v.widen")) or al_equal(__xar_case_k, sym("v.extract")) or al_equal(__xar_case_k, sym("v.zeroupper")):
+    elif al_equal(__xar_case_k, sym("v.load")) or al_equal(__xar_case_k, sym("v.store")) or al_equal(__xar_case_k, sym("v.add")) or al_equal(__xar_case_k, sym("v.sub")) or al_equal(__xar_case_k, sym("v.mul")) or al_equal(__xar_case_k, sym("v.div")) or al_equal(__xar_case_k, sym("v.sqrt")) or al_equal(__xar_case_k, sym("v.min")) or al_equal(__xar_case_k, sym("v.max")) or al_equal(__xar_case_k, sym("v.fma")) or al_equal(__xar_case_k, sym("v.broadcast")) or al_equal(__xar_case_k, sym("v.cmpeq")) or al_equal(__xar_case_k, sym("v.cmpgt")) or al_equal(__xar_case_k, sym("v.movemask")) or al_equal(__xar_case_k, sym("v.reduce")) or al_equal(__xar_case_k, sym("v.or")) or al_equal(__xar_case_k, sym("v.and")) or al_equal(__xar_case_k, sym("v.xor")) or al_equal(__xar_case_k, sym("v.widen")) or al_equal(__xar_case_k, sym("v.extract")) or al_equal(__xar_case_k, sym("v.zeroupper")):
         return xaire_eval_simd(inst, st)
     else:
         return (None, [sym("trap"), "user", ("unsupported instruction: " + nth(2, inst))])

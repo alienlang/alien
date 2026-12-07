@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 107 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3559,6 +3559,83 @@ function xaAirH2lVsAction(dsts, vs) {
     }
   } else {
     return null;
+  }
+}
+
+/** True when operand list `args` references SSA variable `vn`. */
+// local
+function xaAirH2lArgsHasVarP(args, vn) {
+  if ((args === null)) {
+    return null;
+  } else if ((al_eq(xaAirVOpTag(head(args)), sym("var")) && al_equal(xaAirVOpArg1(head(args)), vn))) {
+    return true;
+  } else {
+    return xaAirH2lArgsHasVarP(tail(args), vn);
+  }
+}
+
+/** True when `insts[j..lim)` reaches an `h.fx.*` instruction consuming `dst` after only pure non-trapping `h.const`/`copy` ops. */
+// local
+function xaAirH2lFxNextP(insts, j, lim, dst) {
+  if ((j >= lim)) {
+    return null;
+  } else {
+    const ni = al_vec_ref(insts, j);
+    const nop = al_str(xaAirInstOp(ni));
+    if ((al_equal(nop, "h.const") || al_equal(nop, "h.copy") || al_equal(nop, "l.copy"))) {
+      return xaAirH2lFxNextP(insts, al_wrap((j + 1n)), lim, dst);
+    } else if ((al_truthy(stringEqAt(nop, 0n, "h.fx.")) &&
+      ((!(xaAirH2lFxBinLOp(nop) === null)) ||
+        (!(xaAirH2lFxCmpLOp(nop) === null)) ||
+        al_equal(nop, "h.fx.mul") ||
+        al_equal(nop, "h.fx.shl") ||
+        al_equal(nop, "h.fx.shr") ||
+        al_equal(nop, "h.fx.div") ||
+        al_equal(nop, "h.fx.mod")) &&
+      al_truthy(xaAirH2lArgsHasVarP(xaAirInstArgs(ni), dst)))) {
+      return true;
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Tag an `rt_b_i64_vec_ref` call with transient `fxuse` when its result is immediately consumed by `h.fx.*`
+ * (after only pure constants/copies) and the receiver may be an `i64-vec`, so out-of-range lanes trap `int` directly.
+ */
+function xaAirH2lMaybeFxuseInst(ins, insts, i, n, valtbl, blocks, st) {
+  const op = al_str(xaAirInstOp(ins));
+  const dsts = xaAirInstDsts(ins);
+  const args = xaAirInstArgs(ins);
+  if ((al_equal(op, "call.rt") &&
+    pairp(dsts) &&
+    (tail(dsts) === null) &&
+    (!(nth(0n, head(dsts)) === null)) &&
+    (xaListLen(args) === 3n) &&
+    al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-sym")) &&
+    al_equal(al_str(xaAirVOpArg1(nth(0n, args))), "rt_b_i64_vec_ref") &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+    al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
+    al_equal(xaAirVOpType(nth(2n, args), valtbl), "val") &&
+    al_truthy(xaAirH2lOpMayBeKindP(
+      xaAirH2lSubstOp(nth(1n, args), xaAirH2lStSubst(st)),
+      xaAirH2lStKmap(st),
+      valtbl,
+      blocks,
+      "i64-vec"
+    )) &&
+    al_truthy(xaAirH2lFxNextP(insts, al_wrap((i + 1n)), ((al_wrap((i + 6n)) < n) ? al_wrap((i + 6n)) : n), nth(0n, head(dsts)))))) {
+    return xaAirMkInst(
+      dsts,
+      xaAirInstOp(ins),
+      args,
+      xaAirInstFacts(ins),
+      xaAirInstSrc(ins),
+      cons(["fxuse", true], xaAirInstAttrs(ins))
+    );
+  } else {
+    return ins;
   }
 }
 

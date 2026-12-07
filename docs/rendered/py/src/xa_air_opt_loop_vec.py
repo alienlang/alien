@@ -1113,9 +1113,14 @@ def xa_air_opt_lv_i64_red_exit(ve_nm, lp, hvars, evars, dps, iv, spec, fx, taken
             None
         )
 
-# Maps scalar elementwise op to SIMD op for element type `ety`, or nil.
+# Maps scalar elementwise op to SIMD op for element type `ety`, or nil. `f64` lanes also map `l.fdiv` / `l.fsqrt` to
+# `v.div` / `v.sqrt` (`divpd`/`sqrtpd`, `fdiv`/`fsqrt` .2d, `f64x2.div`/`.sqrt`), each lane exactly the scalar op.
 def xa_air_opt_lv_map_vop(op, ety):
-    if (al_equal(ety, "f64") or al_equal(ety, "f32")):
+    if (al_equal(ety, "f64") and al_equal(op, "l.fdiv")):
+        return "v.div"
+    elif (al_equal(ety, "f64") and al_equal(op, "l.fsqrt")):
+        return "v.sqrt"
+    elif (al_equal(ety, "f64") or al_equal(ety, "f32")):
         if al_equal(op, "l.fadd"):
             return "v.add"
         elif al_equal(op, "l.fsub"):

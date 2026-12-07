@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 137 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -320,8 +320,9 @@ pub fn xa_air_rt_bclo_add_specs(specs: Val, m: Val) -> Val {
     }
 }
 
-/// Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
-pub fn xa_air_rt_bclo_table() -> Val {
+/// First half of the builtin-closure descriptor map (core, collections, strings, packed vectors, concurrency).
+// local
+fn xa_air_rt_bclo_table_a() -> Val {
     let m0 = xa_air_rt_bclo_add_specs(vec![
         vec!["cons", 2],
         vec!["car", 1],
@@ -471,7 +472,7 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["shm_ring_call", 3],
         vec!["shm_ring_close", 1]
     ], HashMap::new());
-    let m1 = xa_air_rt_bclo_add_specs(vec![
+    xa_air_rt_bclo_add_specs(vec![
         vec!["bytes_skip_ws", 2],
         vec!["bytes_scan_atom", 2],
         vec!["bytes_find_byte", 3],
@@ -573,8 +574,14 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["sha256", 1],
         vec!["hmac_sha256", 2],
         vec!["xa_jit_sandbox_isolated", -1]
-    ], m0);
-    let m2 = xa_air_rt_bclo_add_specs(vec![
+    ], m0)
+}
+
+/// Second half of the builtin-closure descriptor map (FFI, fd/uring, SIMD kernels, crypto, word and vecx builtins).
+// local
+fn xa_air_rt_bclo_table_b(m1: Val) -> Val {
+    let __th_1 = m1;
+    let __th_2 = xa_air_rt_bclo_add_specs(vec![
         vec!["ffi_ptr_add", 2, "rt_ffi_ptr_add"],
         vec!["ffi_read_bytes", 2, "rt_ffi_read_bytes"],
         vec!["ffi_write_bytes", 3, "rt_ffi_write_bytes"],
@@ -632,8 +639,8 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["sys_fd_write_ptr", 3],
         vec!["sys_fd_read_bytes", 2],
         vec!["sys_fd_write_bytes", 4]
-    ], m1);
-    let m3 = xa_air_rt_bclo_add_specs(vec![
+    ], __th_1);
+    let __th_3 = xa_air_rt_bclo_add_specs(vec![
         vec!["fd_open", 3],
         vec!["fd_close", 1],
         vec!["fd_size", 1],
@@ -700,8 +707,8 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["uring_close", 1],
         vec!["uring_ring_pwrite_sync", 5],
         vec!["uring_ring_pread_u8", 4]
-    ], m2);
-    let m4 = xa_air_rt_bclo_add_specs(vec![
+    ], __th_2);
+    xa_air_rt_bclo_add_specs(vec![
         vec!["bytes_u16_at", 2],
         vec!["bytes_u56_at", 2],
         vec!["bytes_u16be_at", 2],
@@ -743,9 +750,19 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["bits_to_f64", 1],
         vec!["i64_popcnt", 1],
         vec!["i64_ctz", 1],
-        vec!["i64_clz", 1]
-    ], m3);
-    m4
+        vec!["i64_clz", 1],
+        vec!["vecx_append", 2],
+        vec!["vecx_push", 2],
+        vec!["vecx_sub", 3],
+        vec!["vecx_take", 2],
+        vec!["vecx_drop", 2],
+        vec!["vecx_tail", 1]
+    ], __th_3)
+}
+
+/// Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
+pub fn xa_air_rt_bclo_table() -> Val {
+    xa_air_rt_bclo_table_b(xa_air_rt_bclo_table_a())
 }
 
 /// Proven result kind of the f32 gather-dot, f64 beam, beam-step and diversity-selection runtime builtins (copying

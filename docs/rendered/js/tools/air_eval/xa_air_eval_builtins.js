@@ -618,6 +618,30 @@ function xaireBuiltinRtAlias(bname) {
     {
       return "rt_b_vec_set";
     }
+    case "vec-append":
+    {
+      return "rt_b_vecx_append";
+    }
+    case "vec-push":
+    {
+      return "rt_b_vecx_push";
+    }
+    case "vec-sub":
+    {
+      return "rt_b_vecx_sub";
+    }
+    case "vec-take":
+    {
+      return "rt_b_vecx_take";
+    }
+    case "vec-drop":
+    {
+      return "rt_b_vecx_drop";
+    }
+    case "vec-tail":
+    {
+      return "rt_b_vecx_tail";
+    }
     case "string-eq-at":
     case "bytes-span-eq":
     {
@@ -4237,7 +4261,12 @@ function xaireExecInst(inst, st) {
     case sym("v.load"):
     case sym("v.store"):
     case sym("v.add"):
+    case sym("v.sub"):
     case sym("v.mul"):
+    case sym("v.div"):
+    case sym("v.sqrt"):
+    case sym("v.min"):
+    case sym("v.max"):
     case sym("v.fma"):
     case sym("v.broadcast"):
     case sym("v.cmpeq"):
@@ -4245,6 +4274,8 @@ function xaireExecInst(inst, st) {
     case sym("v.movemask"):
     case sym("v.reduce"):
     case sym("v.or"):
+    case sym("v.and"):
+    case sym("v.xor"):
     case sym("v.widen"):
     case sym("v.extract"):
     case sym("v.zeroupper"):

@@ -1447,6 +1447,7 @@ pub fn xa_scan_defun(f: Val, isloc: Val, rem: Val, mod_: Val) -> Val {
     } else {
         0
     };
+    let _lin = xa_vlin_check_signature(params, ptypes, rtype, rawptypes, rawret);
     let _effok = if (al_truthy(&(hastyp)) ||
             al_truthy(&(head(sig))) ||
             al_truthy(&(xa_list_has_nonnil_p(rawptypes)))) {

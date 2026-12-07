@@ -256,6 +256,8 @@ func xaeDispatchPureTail(bname any, argVals any, genv any) any {
 		return xaeBXaStdParseLispTry(argVals, genv)
 	case alSym("futurep"):
 		return xaeBFuturep(argVals, genv)
+	case alSym("vec-append"), alSym("vec-push"), alSym("vec-sub"), alSym("vec-take"), alSym("vec-drop"), alSym("vec-tail"):
+		return xaeT21Dispatch(bname, argVals, genv)
 	case alSym("ffi-null-ptr"):
 		xaeArity0(argVals, "ffi-null-ptr")
 		return 0
@@ -1160,7 +1162,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 		},
 	)
 	return []any{
-		xaeWordRegBuiltins(m2),
+		xaeT21RegBuiltins(xaeWordRegBuiltins(m2)),
 		0,
 		map[any]any{},
 		map[any]any{},

@@ -1553,11 +1553,16 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			return -1
 		}
 	case 118:
-		if (alEqual(nm, "rt_b_vec_ref") || alEqual(nm, "rt_b_vec_make")) {
+		if (alEqual(nm, "rt_b_vec_ref") ||
+			alEqual(nm, "rt_b_vec_make") ||
+			alEqual(nm, "rt_b_vecx_append") ||
+			alEqual(nm, "rt_b_vecx_push") ||
+			alEqual(nm, "rt_b_vecx_take") ||
+			alEqual(nm, "rt_b_vecx_drop")) {
 			return 2
-		} else if alEqual(nm, "rt_b_vec_set") {
+		} else if (alEqual(nm, "rt_b_vec_set") || alEqual(nm, "rt_b_vecx_sub")) {
 			return 3
-		} else if (alEqual(nm, "rt_b_vecp") || alEqual(nm, "rt_b_vec_len")) {
+		} else if (alEqual(nm, "rt_b_vecp") || alEqual(nm, "rt_b_vec_len") || alEqual(nm, "rt_b_vecx_tail")) {
 			return 1
 		} else {
 			return -1

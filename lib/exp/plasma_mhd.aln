@@ -59,14 +59,6 @@
     `(recover ,d (lane ,v (fx+ ,k 1)) (lane ,v (fx+ ,k 2)) (lane ,v (fx+ ,k 3))
        (lane ,v (fx+ ,k 4)) (lane ,v (fx+ ,k 5)) (lane ,v (fx+ ,k 6)) ,bx ,g))
 
-  ;; The positivity audit only needs admissibility, not the primitive buffer or new signal speeds.
-  (def- check-grid ((q f64-vec) (k i64) (n i64) (bx f64) (g f64)) -> bool
-    (or (fx= k n)
-        (let ((d (lane q k)))
-          (and (f64> d 0.0) (fin d)
-               (bind (u v w p) (recover-at d q k bx g)
-                 (and (f64> p 0.0) (fin p) (fin u) (fin v) (fin w) (check-grid q (fx+ k 7) n bx g)))))))
-
   ;; Read a row from an extent-checked conservative grid.
   (def- decode-at ((q f64-vec) (k i64) (bx f64) (g f64)) -> (r/Result f64-vec str)
     (let ((d (lane q k)))
@@ -236,22 +228,72 @@
     (if (and (controls? bx g) (grid? q n lim)) (let ((size (len q))) (init-k q 0 size bx g (f64-vec-make size 0.0)))
       (r/Err "plasma MHD: invalid grid shape, limits or thermodynamics")))
 
-  ;; Decode the grid and accumulate the fastest lab-frame signal for CFL control.
-  (def- decode-grid ((u f64-vec) (k i64) (n i64) (bx f64) (g f64) (maxspeed f64) (cfl? bool) (out !f64-vec))
+  ;; ---------------------------------------------------------------------------
+  ;; Allocation-free RK2 kernels. Every expression below repeats the row functions above operation
+  ;; for operation (same IEEE operations in the same order), so all results are bit-identical; rare
+  ;; branches (inadmissible MUSCL states, singular or nonphysical star states, unresolved signal
+  ;; speeds) call those row functions on materialized rows instead.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bind the velocity and pressure of one conserved row exactly as `recover` computes them.
+  (defmacro with-recover (u v w p d mx my mz by bz e bx gm1 body)
+    `(let* ((,u (f64/ ,mx ,d)) (,v (f64/ ,my ,d)) (,w (f64/ ,mz ,d))
+            (,p (f64* ,gm1 (f64- (f64- ,e (f64* 0.5 (dot ,u ,v ,w ,mx ,my ,mz))) (f64* 0.5 (dot ,bx ,by ,bz ,bx ,by ,bz))))))
+       ,body))
+
+  ;; Fast magnetosonic speed exactly as `speed-k` computes it. Density and pressure are positive here, so
+  ;; scale is never -0.0, and returning scale itself reproduces the literal zero of the degenerate case.
+  (defmacro fast-speed (d y z p bx g)
+    `(let* ((dr# (f64sqrt ,d)) (ax# (f64/ ,bx dr#)) (by# (f64/ ,y dr#)) (bz# (f64/ ,z dr#))
+            (a2# (f64* ,g (f64/ ,p ,d))) (ca2# (f64* ax# ax#)) (bt2# (f64+ (f64* by# by#) (f64* bz# bz#)))
+            (b2# (f64+ ca2# bt2#)) (scale# (max-f a2# b2#)))
+       (if (f64= scale# 0.0) scale#
+         (let* ((a# (f64/ a2# scale#)) (b# (f64/ b2# scale#)) (bt# (f64/ bt2# scale#)) (diff# (f64- a# b#))
+                (dd# (f64sqrt (f64+ (f64* diff# diff#) (f64* 4.0 (f64* a# bt#)))))
+                (cfn# (f64sqrt (f64* 0.5 (f64+ (f64+ a# b#) dd#)))))
+           (max-f (ab ax#) (f64* (f64sqrt scale#) cfn#))))))
+
+  ;; Exact finiteness of several lanes at once: every self-difference is +0.0 unless a lane is inf or NaN.
+  (defmacro all-fin (&rest xs)
+    (let ((sum (lambda (self ys) (if (null (cdr ys)) `(f64- ,(car ys) ,(car ys))
+                                   `(f64+ (f64- ,(car ys) ,(car ys)) ,(self self (cdr ys)))))))
+      `(f64= ,(sum sum xs) 0.0)))
+
+  ;; Store one seven-lane row at lane offset k of a unique buffer.
+  (def- put-row7 ((v !f64-vec) (k i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (h f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v
+        k a) (fx+ k 1) b) (fx+ k 2) c) (fx+ k 3) d) (fx+ k 4) e) (fx+ k 5) f) (fx+ k 6) h))
+
+  ;; Decode conserved rows into a primitive buffer with the checks and messages of `decode-at`, cell by
+  ;; cell, and track the fastest lab-frame signal when CFL control asks for it.
+  (def- decode-rows ((u &f64-vec) (k i64) (n i64) (bx f64) (g f64) (gm1 f64) (top f64) (cfl? bool) (out !f64-vec))
     -> (r/Result (pair f64-vec f64) str)
-    (if (fx= k n) (r/Ok (cons out maxspeed))
-      (match (decode-at u k bx g)
-        ((r/Err msg) (r/Err msg))
-        ((r/Ok q)
-         (if (not cfl?) (decode-grid u (fx+ k 7) n bx g maxspeed nil (store out k q))
-           (bind (a c s) (speed-k q bx g)
-             (let ((v (f64+ c (ab (lane q 1)))))
-               (if (fin v) (decode-grid u (fx+ k 7) n bx g (max-f maxspeed v) cfl? (store out k q))
-                 (r/Err "plasma MHD: nonfinite signal speed")))))))))
+    (if (fx>= k n) (r/Ok (cons out (f64* top 1.0)))
+      (let ((d (lane u k)))
+        (if (not (and (f64> d 0.0) (fin d))) (r/Err "plasma MHD: invalid density")
+          (let* ((mx (lane u (fx+ k 1))) (my (lane u (fx+ k 2))) (mz (lane u (fx+ k 3)))
+                 (by (lane u (fx+ k 4))) (bz (lane u (fx+ k 5))) (e (lane u (fx+ k 6))))
+            (with-recover vx vy vz p d mx my mz by bz e bx gm1
+              (if (not (and (f64> p 0.0) (all-fin vx vy vz by bz p))) (r/Err "plasma MHD: invalid or unresolvable pressure")
+                (let (((o !f64-vec) (put-row7 out k d vx vy vz by bz p)))
+                  (if (not cfl?) (decode-rows u (fx+ k 7) n bx g gm1 top nil o)
+                    (let ((v (f64+ (fast-speed d by bz p bx g) (ab vx))))
+                      (if (fin v) (decode-rows u (fx+ k 7) n bx g gm1 (if (f64> top v) (f64- top 0.0) v) cfl? o)
+                        (r/Err "plasma MHD: nonfinite signal speed"))))))))))))
 
   ;; Use the same primitive decode for validation and signal estimation.
   (def- prepare ((u f64-vec) (bx f64) (g f64) (cfl? bool)) -> (r/Result (pair f64-vec f64) str)
-    (let ((n (len u))) (decode-grid u 0 n bx g 0.0 cfl? (f64-vec-make n 0.0))))
+    (let ((n (len u))) (decode-rows u 0 n bx g (f64- g 1.0) 0.0 cfl? (f64-vec-make n 0.0))))
+
+  ;; The positivity audit only needs admissibility, not the primitive buffer or new signal speeds.
+  (def- grid-ok? ((q &f64-vec) (k i64) (n i64) (bx f64) (gm1 f64)) -> bool
+    (if (fx>= k n) t
+      (let ((d (lane q k)))
+        (if (not (and (f64> d 0.0) (fin d))) nil
+          (let* ((mx (lane q (fx+ k 1))) (my (lane q (fx+ k 2))) (mz (lane q (fx+ k 3)))
+                 (by (lane q (fx+ k 4))) (bz (lane q (fx+ k 5))) (e (lane q (fx+ k 6))))
+            (with-recover u v w p d mx my mz by bz e bx gm1
+              (if (and (f64> p 0.0) (all-fin p u v w)) (grid-ok? q (fx+ k 7) n bx gm1) nil)))))))
 
   ;; MC limiter preserves monotonicity without taking a product of signed differences.
   (def- limited ((l f64) (q f64) (rr f64) (direction f64)) -> f64
@@ -278,49 +320,228 @@
                   (limited (lane q (fx+ jm 6)) (lane q (fx+ j 6)) (lane q (fx+ jp 6)) sign))))
       (if (primitive? out) out (row q j))))
 
-  ;; Reuse every interface flux for both of its adjacent control volumes.
-  (def- faces ((q f64-vec) (i i64) (n i64) (periodic bool) (bx f64) (g f64) (out !f64-vec)) -> (r/Result f64-vec str)
-    (if (fx> i n) (r/Ok out)
-      (let* ((ri (if (and periodic (fx= i n)) 0 i)) (li (if (and periodic (fx= ri 0)) (fx- n 1) (fx- ri 1)))
-             (l (reconstruct q li n periodic 1.0)) (rr (reconstruct q ri n periodic -1.0)) (f (hlld l rr bx g)))
-        (if (finite? f 0 7) (faces q (fx+ i 1) n periodic bx g (store out (fx* i 7) f))
-          (r/Err "plasma MHD: face flux overflow")))))
+  ;; Ghost-mapped packed offset of cell i, as `cell-offset` computes it.
+  (defmacro cell-off (i n periodic)
+    `(fx* 7 (cond ((fx< ,i 0) (if ,periodic (fx- ,n 1) 0)) ((fx>= ,i ,n) (if ,periodic 0 (fx- ,n 1))) (t ,i))))
 
-  ;; Allocate only after the public extent check has proved that all n+1 face rows fit.
-  (def- flux-grid ((q f64-vec) (periodic bool) (bx f64) (g f64)) -> (r/Result f64-vec str)
-    (let ((size (len q))) (faces q 0 (fx/ size 7) periodic bx g (f64-vec-make (fx+ size 7) 0.0))))
+  ;; MC-limited face value from cells l, q, rr, with the comparisons and arithmetic of `limited`.
+  (defmacro lim3 (l q rr dir)
+    `(let* ((a# (f64- ,q ,l)) (b# (f64- ,rr ,q)))
+       (cond ((and (f64> a# 0.0) (f64> b# 0.0)) (f64+ ,q (f64* ,dir (min-f (min-f a# b#) (f64* 0.25 (f64+ a# b#))))))
+         ((and (f64< a# 0.0) (f64< b# 0.0)) (f64+ ,q (f64* ,dir (max-f (max-f a# b#) (f64* 0.25 (f64+ a# b#))))))
+         (t (f64+ ,q 0.0)))))
 
-  ;; Conservative face difference, shared by both Euler stages of SSP-RK2.
-  (def- update ((base f64-vec) (u f64-vec) (f f64-vec) (lambda f64) (avg bool) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out
-      (let* ((e (f64+ (lane u i) (f64* lambda (f64- (lane f i) (lane f (fx+ i 7))))))
-             (v (if avg (f64+ (f64* 0.5 (lane base i)) (f64* 0.5 e)) e)))
-        (update base u f lambda avg (fx+ i 1) n (f64-vec-set out i v)))))
+  ;; The first six lanes of an admissible MUSCL face state as a raw-f64 record (raw records hold at most six
+  ;; lanes, so the pressure travels as an f64 argument): HLLD kernels load each lane at its use with one
+  ;; instruction instead of keeping fourteen state lanes live across the whole flux evaluation.
+  (struct Fst (d f64) (u f64) (v f64) (w f64) (y f64) (z f64))
+
+  ;; One HLLD star row (`star` lanes 0 and 2..6; lane 1 is sm) as a raw-f64 record. A singular star
+  ;; denominator is recorded as a zero density, which sends the face to the reference row functions.
+  (struct Sst (d f64) (v f64) (w f64) (y f64) (z f64) (e f64))
+
+  ;; Bind the two face states that `reconstruct` builds for one face, the left one from the stencil rows at
+  ;; ja jb jc (direction +1) and the right one from jb jc jd (direction -1), loading each row lane once. Lanes
+  ;; 0..5 become records ls and rs, the pressure lanes pl and pr. When `primitive?` rejects either state, bad is
+  ;; evaluated instead; admissibility is decided on the lane values, since fields of a local record would load
+  ;; through the generic boxed accessor.
+  (defmacro with-face-pair (ls pl rs pr q ja jb jc jd bad body)
+    (let ((step (lambda (self c acc)
+                  (if (fx= c 7) (reverse acc)
+                    (let ((a (sym (cat "fa-" (str c)))) (b (sym (cat "fb-" (str c)))) (cc (sym (cat "fc-" (str c))))
+                          (d (sym (cat "fd-" (str c)))) (l (sym (cat "fl-" (str c)))) (r (sym (cat "fr-" (str c)))))
+                      (self self (fx+ c 1)
+                        (cons `(,r (lim3 ,b ,cc ,d -1.0)) (cons `(,l (lim3 ,a ,b ,cc 1.0)) (cons `(,d (lane ,q (fx+ ,jd ,c)))
+                          (cons `(,cc (lane ,q (fx+ ,jc ,c))) (cons `(,b (lane ,q (fx+ ,jb ,c))) (cons `(,a (lane ,q (fx+ ,ja ,c))) acc))))))))))))
+      `(let* (,@(step step 0 nil) (,pl fl-6) (,pr fr-6))
+         (if (not (and (f64> fl-0 0.0) (f64> ,pl 0.0) (f64> fr-0 0.0) (f64> ,pr 0.0)
+                       (all-fin fl-0 fl-1 fl-2 fl-3 fl-4 fl-5 ,pl fr-0 fr-1 fr-2 fr-3 fr-4 fr-5 ,pr))) ,bad
+           (let ((,ls (make-fst (f64* fl-0 1.0) (f64* fl-1 1.0) (f64* fl-2 1.0) (f64* fl-3 1.0) (f64* fl-4 1.0) (f64* fl-5 1.0)))
+                 (,rs (make-fst (f64* fr-0 1.0) (f64* fr-1 1.0) (f64* fr-2 1.0) (f64* fr-3 1.0) (f64* fr-4 1.0) (f64* fr-5 1.0))))
+             ,body)))))
+
+  ;; Total pressure of `pt` for a face state with thermal pressure p.
+  (defmacro state-pt (s p bx) `(f64+ ,p (f64* 0.5 (dot ,bx (fst-y ,s) (fst-z ,s) ,bx (fst-y ,s) (fst-z ,s)))))
+
+  ;; Conserved energy lane of `encode` for a face state with thermal pressure p (gm1 = g - 1).
+  (defmacro state-energy (s p bx gm1)
+    `(f64+ (f64+ (f64/ ,p ,gm1) (f64* (f64* 0.5 (fst-d ,s)) (dot (fst-u ,s) (fst-v ,s) (fst-w ,s) (fst-u ,s) (fst-v ,s) (fst-w ,s))))
+       (f64* 0.5 (dot ,bx (fst-y ,s) (fst-z ,s) ,bx (fst-y ,s) (fst-z ,s)))))
+
+  ;; Bind each local x to an exact copy of the f64 parameter x0 (x0 * 1.0 == x0 for every non-NaN x0). The raw
+  ;; calling convention keeps a parameter unboxed only when its partner in every binary f64 operation is statically
+  ;; f64, which record-field reads are not; this way the parameter's only use is the copy.
+  (defmacro with-raw (names body)
+    (let ((step (lambda (self xs) (if (null xs) nil
+                                    (cons `(,(car xs) (f64* ,(sym (cat (symbol-to-string (car xs)) "0")) 1.0)) (self self (cdr xs)))))))
+      `(let ,(step step names) ,body)))
+
+  ;; One lane f + s * (b - a) of a Rankine-Hugoniot jump, as `jump` computes it.
+  (defmacro jv (f a b s) `(f64+ ,f (f64* ,s (f64- ,b ,a))))
+
+  ;; Store a finite flux row k; a nonfinite lane instead yields an empty vector, which ends the stage.
+  (def- put-face ((v !f64-vec) (k i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (h f64)) -> !f64-vec
+    (if (all-fin a b c d e f h) (put-row7 v k a b c d e f h) (f64-vec-make 0 0.0)))
+
+  ;; Physical flux row of `flux` (with `encode` and `pt`) for one admissible face state with pressure pr.
+  (def- state-flux ((fb !f64-vec) (k i64) (s Fst) (pr0 f64) (bx0 f64) (gm10 f64)) -> !f64-vec
+    (with-raw (pr bx gm1)
+      (let* ((u (fst-u s)) (y (fst-y s)) (z (fst-z s)) (p (state-pt s pr bx))
+             (c1 (f64* (fst-d s) u)) (c2 (f64* (fst-d s) (fst-v s))) (c3 (f64* (fst-d s) (fst-w s))) (c6 (state-energy s pr bx gm1)))
+        (put-face fb k c1 (f64+ (f64* u c1) (f64- p (f64* bx bx))) (f64- (f64* u c2) (f64* bx y)) (f64- (f64* u c3) (f64* bx z))
+          (f64- (f64* u y) (f64* bx (fst-v s))) (f64- (f64* u z) (f64* bx (fst-w s)))
+          (f64- (f64* u (f64+ c6 p)) (f64* bx (dot u (fst-v s) (fst-w s) bx y z)))))))
+
+  ;; Face row k through the reference `hlld` on two admissible states, stored with the convention of `put-face`.
+  (def- face-ref ((fb !f64-vec) (k i64) (ls Fst) (rs Fst) (pl f64) (pr f64) (bx f64) (g f64)) -> !f64-vec
+    (let ((row (hlld (seven (fst-d ls) (fst-u ls) (fst-v ls) (fst-w ls) (fst-y ls) (fst-z ls) pl)
+                     (seven (fst-d rs) (fst-u rs) (fst-v rs) (fst-w rs) (fst-y rs) (fst-z rs) pr) bx g)))
+      (if (finite? row 0 7) (store fb k row) (f64-vec-make 0 0.0))))
+
+  ;; Star row of `star` for state s (e = its conserved energy, p = its total pressure, side speed sp, mass flux m).
+  (def- star-state ((s Fst) (e0 f64) (p0 f64) (sp0 f64) (m0 f64) (sm0 f64) (ps0 f64) (bx0 f64)) -> Sst
+    (with-raw (e p sp m sm ps bx)
+      (let* ((u (fst-u s)) (y (fst-y s)) (z (fst-z s)) (gap (f64- sp sm)) (dd (f64/ m gap)) (bx2 (f64* bx bx))
+             (mg (f64* m gap)) (den (f64- mg bx2)) (sing (or (f64= den 0.0) (f64< (ab den) (f64* 1.0e-12 (max-f (ab mg) bx2)))))
+             (smu (f64- sm u)) (fv (f64/ (f64* bx smu) den)) (fb (f64+ 1.0 (f64/ (f64* m smu) den)))
+             (vs (f64- (fst-v s) (f64* y fv))) (ws (f64- (fst-w s) (f64* z fv))) (ys (f64* y fb)) (zs (f64* z fb))
+             (es (f64/ (f64+ (f64+ (f64- (f64* (f64- sp u) e) (f64* p u)) (f64* ps sm))
+                           (f64* bx (f64- (dot u (fst-v s) (fst-w s) bx y z) (dot sm vs ws bx ys zs)))) gap)))
+        (make-sst (f64* dd (f64 (if sing 0 1))) vs ws ys zs es))))
+
+  ;; `fan-flux` admissibility of both star rows: positive densities and every lane (sm included) finite.
+  (def- stars-ok? ((ql Sst) (qr Sst) (sm f64)) -> bool
+    (and (f64> (sst-d ql) 0.0) (f64> (sst-d qr) 0.0)
+         (all-fin sm (sst-d ql) (sst-v ql) (sst-w ql) (sst-y ql) (sst-z ql) (sst-e ql)
+           (sst-d qr) (sst-v qr) (sst-w qr) (sst-y qr) (sst-z qr) (sst-e qr))))
+
+  ;; Body of `fan-left` (left t) and `fan-right` (left nil), reading their parameters: the upwind fan row of
+  ;; `fan-flux` for side state s, star row q (ql or qr), side speed sp, total pressure p and energy c6, that is
+  ;; F1 = F + sp (Q - U), plus the jump to `rotate-star`'s double-star row when the rotational wave is crossed.
+  (defmacro fan-body (left)
+    (let ((q (if left 'ql 'qr)) (m (if left 'a '(f64- 0.0 b)))
+          (sa (if left '(f64- sm (f64/ abx a)) '(f64+ sm (f64/ abx b)))) (cross (if left '(f64< sa 0.0) '(f64> sa 0.0))))
+      `(fan-template ,q ,m ,sa ,cross)))
+
+  ;; Template of `fan-body` for one side (q, mass weight m, Alfven position sa, crossing test cross).
+  (defmacro fan-template (q m sa cross)
+    `(let* ((a (f64sqrt (sst-d ql))) (b (f64sqrt (sst-d qr))) (sa ,sa) (u (fst-u s)) (y (fst-y s)) (z (fst-z s))
+            (qd (sst-d ,q)) (c1 (f64* (fst-d s) u)) (c2 (f64* (fst-d s) (fst-v s))) (c3 (f64* (fst-d s) (fst-w s)))
+            (q1 (f64* qd sm)) (q2 (f64* qd (sst-v ,q))) (q3 (f64* qd (sst-w ,q)))
+            (h0 (jv c1 (fst-d s) qd sp)) (h1 (jv (f64+ (f64* u c1) (f64- p (f64* bx bx))) c1 q1 sp))
+            (h2 (jv (f64- (f64* u c2) (f64* bx y)) c2 q2 sp)) (h3 (jv (f64- (f64* u c3) (f64* bx z)) c3 q3 sp))
+            (h4 (jv (f64- (f64* u y) (f64* bx (fst-v s))) y (sst-y ,q) sp)) (h5 (jv (f64- (f64* u z) (f64* bx (fst-w s))) z (sst-z ,q) sp))
+            (h6 (jv (f64- (f64* u (f64+ c6 p)) (f64* bx (dot u (fst-v s) (fst-w s) bx y z))) c6 (sst-e ,q) sp)))
+       (if (not (and (not (f64= bx 0.0)) ,cross)) (put-face fb k h0 h1 h2 h3 h4 h5 h6)
+         (let* ((sgn (f64 (if (f64< bx 0.0) -1 1))) (m ,m) (sum (f64+ a b)) (ab0 (f64* sgn (f64* a b)))
+                (rv (f64/ (f64+ (f64+ (f64* a (sst-v ql)) (f64* b (sst-v qr))) (f64* sgn (f64- (sst-y qr) (sst-y ql)))) sum))
+                (rw (f64/ (f64+ (f64+ (f64* a (sst-w ql)) (f64* b (sst-w qr))) (f64* sgn (f64- (sst-z qr) (sst-z ql)))) sum))
+                (ry (f64/ (f64+ (f64+ (f64* a (sst-y qr)) (f64* b (sst-y ql))) (f64* ab0 (f64- (sst-v qr) (sst-v ql)))) sum))
+                (rz (f64/ (f64+ (f64+ (f64* a (sst-z qr)) (f64* b (sst-z ql))) (f64* ab0 (f64- (sst-w qr) (sst-w ql)))) sum))
+                (re (f64- (sst-e ,q) (f64* (f64* m sgn) (f64- (dot sm (sst-v ,q) (sst-w ,q) bx (sst-y ,q) (sst-z ,q)) (dot sm rv rw bx ry rz))))))
+           (put-face fb k (jv h0 qd qd sa) (jv h1 q1 (f64* qd sm) sa) (jv h2 q2 (f64* qd rv) sa) (jv h3 q3 (f64* qd rw) sa)
+             (jv h4 (sst-y ,q) ry sa) (jv h5 (sst-z ,q) rz sa) (jv h6 (sst-e ,q) re sa))))))
+
+  ;; Upwind fan row of `fan-flux` on the left of the contact (s = left state, sp = sl).
+  (def- fan-left ((fb !f64-vec) (k i64) (s Fst) (ql Sst) (qr Sst) (sp0 f64) (sm0 f64) (bx0 f64) (abx0 f64) (p0 f64) (c60 f64))
+    -> !f64-vec
+    (with-raw (sp sm bx abx p c6) (fan-body t)))
+
+  ;; Upwind fan row of `fan-flux` on the right of the contact (s = right state, sp = sr).
+  (def- fan-right ((fb !f64-vec) (k i64) (s Fst) (ql Sst) (qr Sst) (sp0 f64) (sm0 f64) (bx0 f64) (abx0 f64) (p0 f64) (c60 f64))
+    -> !f64-vec
+    (with-raw (sp sm bx abx p c6) (fan-body nil)))
+
+  ;; HLLD fan region of `hlld` for admissible states (pressures pl, pr) whose outer bounds straddle the face.
+  (def- fan-k ((ls Fst) (rs Fst) (fb !f64-vec) (k i64) (pl0 f64) (pr0 f64) (sl0 f64) (sr0 f64) (bx0 f64) (g0 f64) (abx0 f64))
+    -> !f64-vec
+    (with-raw (pl pr sl sr bx g abx)
+      (let* ((gm1 (f64- g 1.0)) (p0 (state-pt ls pl bx)) (p1 (state-pt rs pr bx)) (ul (fst-u ls)) (ur (fst-u rs))
+             (el (state-energy ls pl bx gm1)) (er (state-energy rs pr bx gm1))
+             (ml (f64* (fst-d ls) (f64- sl ul))) (mr (f64* (fst-d rs) (f64- sr ur)))
+             (sm (f64/ (f64+ (f64- (f64* mr ur) (f64* ml ul)) (f64- p0 p1)) (f64- mr ml))) (ps (f64+ p0 (f64* ml (f64- sm ul))))
+             (ql (star-state ls el p0 sl ml sm ps bx)) (qr (star-state rs er p1 sr mr sm ps bx)))
+        (cond ((not (stars-ok? ql qr sm)) (face-ref fb k ls rs pl pr bx g))
+              ((not (f64< sm 0.0)) (fan-left fb k ls ql qr sl sm bx abx p0 el))
+              (t (fan-right fb k rs ql qr sr sm bx abx p1 er))))))
+
+  ;; HLLD flux of `hlld` for two admissible face states, stored as row k with the convention of `put-face`.
+  (def- face-hlld ((ls Fst) (rs Fst) (fb !f64-vec) (k i64) (pl0 f64) (pr0 f64) (bx0 f64) (g0 f64) (abx0 f64)) -> !f64-vec
+    (with-raw (pl pr bx g abx)
+      (if (and (f64= (fst-d ls) (fst-d rs)) (f64= (fst-u ls) (fst-u rs)) (f64= (fst-v ls) (fst-v rs)) (f64= (fst-w ls) (fst-w rs))
+               (f64= (fst-y ls) (fst-y rs)) (f64= (fst-z ls) (fst-z rs)) (f64= pl pr))
+        (state-flux fb k ls pl bx (f64- g 1.0))
+        (let* ((cl (fast-speed (fst-d ls) (fst-y ls) (fst-z ls) pl bx g)) (cr (fast-speed (fst-d rs) (fst-y rs) (fst-z rs) pr bx g))
+               (c (max-f cl cr)) (sl (f64- (min-f (fst-u ls) (fst-u rs)) c)) (sr (f64+ (max-f (fst-u ls) (fst-u rs)) c)))
+          (cond ((not (all-fin cl cr)) (face-ref fb k ls rs pl pr bx g))
+                ((not (f64< sl 0.0)) (state-flux fb k ls pl bx (f64- g 1.0)))
+                ((not (f64> sr 0.0)) (state-flux fb k rs pr bx (f64- g 1.0)))
+                (t (fan-k ls rs fb k pl pr sl sr bx g abx)))))))
+
+  ;; Face i through the reference `reconstruct` and `hlld` row functions (an inadmissible MUSCL state).
+  (def- face-slow ((q f64-vec) (fb !f64-vec) (i i64) (n i64) (periodic bool) (bx f64) (g f64)) -> !f64-vec
+    (let* ((ri (if (and periodic (fx= i n)) 0 i)) (li (if (and periodic (fx= ri 0)) (fx- n 1) (fx- ri 1)))
+           (row (hlld (reconstruct q li n periodic 1.0) (reconstruct q ri n periodic -1.0) bx g)))
+      (if (finite? row 0 7) (store fb (fx* i 7) row) (f64-vec-make 0 0.0))))
+
+  ;; Write face i's MUSCL-HLLD flux row (the `faces` face). The left state's outer neighbour is always the
+  ;; right state's centre and vice versa, so the two states read four stencil rows.
+  (def- face-row ((q f64-vec) (fb !f64-vec) (i i64) (n i64) (periodic bool) (bx f64) (g f64) (abx f64)) -> !f64-vec
+    (let* ((ri (if (and periodic (fx= i n)) 0 i)) (li (if (and periodic (fx= ri 0)) (fx- n 1) (fx- ri 1)))
+           (inner (and (fx> i 1) (fx< i (fx- n 1)))) (k (fx* i 7))
+           (jl (if inner (fx- k 7) (cell-off li n periodic)))
+           (jlm (cond (inner (fx- k 14)) ((fx<= li -1) jl) (t (cell-off (fx- li 1) n periodic))))
+           (jr (if inner k (cell-off ri n periodic)))
+           (jrp (cond (inner (fx+ k 7)) ((fx>= ri n) jr) (t (cell-off (fx+ ri 1) n periodic)))))
+      (with-face-pair ls pl rs pr q jlm jl jr jrp (face-slow q fb i n periodic bx g)
+        (face-hlld ls rs fb k pl pr bx g abx))))
+
+  ;; Reuse every interface flux for both of its adjacent control volumes; an empty result reports the
+  ;; first nonfinite face row, in face order.
+  (def- face-loop ((q f64-vec) (fb !f64-vec) (i i64) (n i64) (periodic bool) (bx f64) (g f64) (abx f64)) -> !f64-vec
+    (if (fx> i n) fb
+      (let (((f2 !f64-vec) (face-row q fb i n periodic bx g abx)))
+        (if (fx= (len f2) 0) f2 (face-loop q f2 (fx+ i 1) n periodic bx g abx)))))
+
+  ;; First SSP-RK2 stage: the conservative face difference u + lambda (f[i] - f[i+7]).
+  (def- euler-into ((u &f64-vec) (f &f64-vec) (lam f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (euler-into u f lam (fx+ i 1) n (f64-vec-set out i (f64+ (lane u i) (f64* lam (f64- (lane f i) (lane f (fx+ i 7)))))))))
+
+  ;; Second SSP-RK2 stage in place over the stage-1 cells: 0.5 base + 0.5 (mid + lambda (f[i] - f[i+7])).
+  (def- average-into ((base &f64-vec) (f &f64-vec) (lam f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((e (f64+ (lane out i) (f64* lam (f64- (lane f i) (lane f (fx+ i 7))))))
+             (v (f64+ (f64* 0.5 (lane base i)) (f64* 0.5 e))))
+        (average-into base f lam (fx+ i 1) n (f64-vec-set out i v)))))
+
+  ;; Net stage-1 boundary flux lanes f[i] - f[n+i], saved before the flux buffer is reused by stage 2.
+  (def- edge-diff ((f &f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i 7) out (edge-diff f n (fx+ i 1) (f64-vec-set out i (f64- (lane f i) (lane f (fx+ n i)))))))
 
   ;; Accumulate the net boundary impulse in physical units for a finite-volume conservation audit.
-  (def- balance ((old f64-vec) (f0 f64-vec) (f1 f64-vec) (h f64) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+  (def- balance ((old f64-vec) (d0 &f64-vec) (f1 &f64-vec) (h f64) (n i64) (i i64) (out !f64-vec)) -> f64-vec
     (if (fx= i 7) out
-      (let* ((k (fx+ n i)) (a (f64- (lane f0 i) (lane f0 k))) (b (f64- (lane f1 i) (lane f1 k)))
-             (v (f64+ (lane old i) (f64* (f64* 0.5 h) (f64+ a b)))))
-        (balance old f0 f1 h n (fx+ i 1) (f64-vec-set out i v)))))
+      (let* ((b (f64- (lane f1 i) (lane f1 (fx+ n i)))) (v (f64+ (lane old i) (f64* (f64* 0.5 h) (f64+ (lane d0 i) b)))))
+        (balance old d0 f1 h n (fx+ i 1) (f64-vec-set out i v)))))
 
-  ;; Assemble one unsplit conservative RK2 step from two reconstructed HLLD flux grids.
+  ;; Assemble one unsplit conservative RK2 step from two reconstructed HLLD flux grids (one flux buffer
+  ;; serves both stages; the averaged stage overwrites the stage-1 cells in place).
   (def- step-k ((u f64-vec) (q f64-vec) (audit f64-vec) (periodic bool) (bx f64) (g f64) (h f64) (dx f64))
     -> (r/Result (pair f64-vec f64-vec) str)
-    (match (flux-grid q periodic bx g)
-      ((r/Err msg) (r/Err msg))
-      ((r/Ok f0)
-       (let* ((n (len u)) (lam (f64/ h dx)) (mid (update u u f0 lam nil 0 n (f64-vec-make n 0.0))))
-         (match (prepare mid bx g nil)
-           ((r/Err msg) (r/Err msg))
-           ((r/Ok qm)
-            (match (flux-grid (car qm) periodic bx g)
-              ((r/Err msg) (r/Err msg))
-              ((r/Ok f1)
-               (let ((out (update u mid f1 lam t 0 n (f64-vec-make n 0.0)))
-                     (a (balance audit f0 f1 h n 0 (f64-vec-make 7 0.0))))
-                 (if (and (finite? a 0 7) (check-grid out 0 n bx g)) (r/Ok (cons out a))
-                   (r/Err "plasma MHD: RK2 step lost positivity or overflowed")))))))))))
+    (let* ((n (len u)) (cells (fx/ n 7)) (gm1 (f64- g 1.0)) (abx (ab bx))
+           ((f0 !f64-vec) (face-loop q (f64-vec-make (fx+ n 7) 0.0) 0 cells periodic bx g abx)))
+      (if (fx= (len f0) 0) (r/Err "plasma MHD: face flux overflow")
+        (let* ((lam (f64/ h dx)) ((mid !f64-vec) (euler-into u f0 lam 0 n (f64-vec-make n 0.0)))
+               (d0 (edge-diff f0 n 0 (f64-vec-make 7 0.0))))
+          (match (decode-rows mid 0 n bx g gm1 0.0 nil (f64-vec-make n 0.0))
+            ((r/Err msg) (r/Err msg))
+            ((r/Ok qm)
+             (let (((f1 !f64-vec) (face-loop (car qm) f0 0 cells periodic bx g abx)))
+               (if (fx= (len f1) 0) (r/Err "plasma MHD: face flux overflow")
+                 (let* ((a (balance audit d0 f1 h n 0 (f64-vec-make 7 0.0))) (out (average-into u f1 lam 0 n mid)))
+                   (if (and (finite? a 0 7) (grid-ok? out 0 n bx gm1)) (r/Ok (cons out a))
+                     (r/Err "plasma MHD: RK2 step lost positivity or overflowed")))))))))))
 
   ;; Rejected time steps are retried on the same unmodified cells and audit.
   (def- retry ((u f64-vec) (q f64-vec) (audit f64-vec) (periodic bool) (bx f64) (g f64) (h f64) (dx f64) (tries i64))

@@ -1407,6 +1407,18 @@ func xanPureBuiltinP(op any) any {
 		return true
 	case alSym("vec-get-or"):
 		return true
+	case alSym("vec-append"):
+		return true
+	case alSym("vec-push"):
+		return true
+	case alSym("vec-sub"):
+		return true
+	case alSym("vec-take"):
+		return true
+	case alSym("vec-drop"):
+		return true
+	case alSym("vec-tail"):
+		return true
 	case alSym("pvec-empty"):
 		return true
 	case alSym("pvec-len"):

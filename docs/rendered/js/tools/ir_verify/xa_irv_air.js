@@ -1618,6 +1618,8 @@ function xavAirOpRows() {
     ["v.mul", 2n, 2n, null],
     ["v.min", 2n, 2n, null],
     ["v.max", 2n, 2n, null],
+    ["v.div", 2n, 2n, null],
+    ["v.sqrt", 1n, 1n, null],
     ["v.or", 2n, 2n, null],
     ["v.and", 2n, 2n, null],
     ["v.xor", 2n, 2n, null],
@@ -3319,7 +3321,9 @@ function xavAirVTypingErr(dsts, op, args, valTy) {
     al_equal(op, "v.cmpgt") ||
     al_equal(op, "v.or") ||
     al_equal(op, "v.and") ||
-    al_equal(op, "v.xor"))) {
+    al_equal(op, "v.xor") ||
+    al_equal(op, "v.div") ||
+    al_equal(op, "v.sqrt"))) {
     return al_or(xavAirDst1Err(dsts, "vec", op), () => xavAirOpndsInErr(args, "vec", valTy, op, 0n));
   } else if (al_equal(op, "v.broadcast")) {
     return al_or(
