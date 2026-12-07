@@ -1517,7 +1517,8 @@
       x64-p cold-p t2e)))
 
 ;; Fused single-dispatch hint classification for a single-def instruction: 4 for pure re-typing copies (when 1 use),
-;; 1 for x86-64 unary in-place ops, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
+;; 1 for `l.fix.word` (a move or an in-place tag mask on both targets) and x86-64 unary in-place ops, the AArch64
+;; preferences of xa-air-ra-a64-hint-kind, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
 (def xa-air-ra-op-hint-kind (op x64-p one-use-p)
   (let ((n (len op)))
     (if (or (fx< n 4) (not (fx= (char-code-at op 0) 108)) (not (fx= (char-code-at op 1) 46)))
@@ -1529,7 +1530,8 @@
                     (and (fx= c 105) (equal op "l.i64.to.ptr"))
                     (and (fx= c 112) (equal op "l.ptr.to.i64"))))
            4)
-          ((not x64-p) 0)
+          ((and one-use-p (fx= c 102) (equal op "l.fix.word")) 1)
+          ((not x64-p) (xa-air-ra-a64-hint-kind op c))
           ((fx= c 97) (if (or (equal op "l.add") (equal op "l.and")) 2 0))
           ((fx= c 111) (if (equal op "l.or") 2 0))
           ((fx= c 120) (if (equal op "l.xor") 2 0))

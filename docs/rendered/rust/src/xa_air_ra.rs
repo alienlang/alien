@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 271 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3063,5 +3063,915 @@ pub fn xa_air_ra_xc_mark_exit_calls(air_fn: Val, target: Val) -> Val {
             )
         }
     }
+}
+
+/// Copy-coalescing register hint (index) for `iv`: among the registers of its edge-copy partners (the sources copied
+/// into this block parameter, then the parameters it is copied into) that `iv` fits in, the one held by the most
+/// partners (each partner sharing it turns one edge copy into a self-move; a source live only up to its block's end-1
+/// never meets the parameter's ranges); -1 when none qualifies.
+pub fn xa_air_ra_lx_partner(iv: Val, cmask: Val, active: Val, rs: Val, s: Val, cm: Val, loc_map: Val, idx_m: Val) -> Val {
+    let ein = xa_air_ra_iv_ein(iv);
+    let eout = xa_air_ra_iv_eout(iv);
+    if (ein.is_none() && eout.is_none()) {
+        -1
+    } else {
+        let locs = if eout.is_none() {
+            xa_air_ra_lx_partner_idxs(ein, loc_map, idx_m, None)
+        } else {
+            xa_air_ra_lx_partner_idxs(eout, loc_map, idx_m, (if ein.is_none() { None } else { xa_air_ra_lx_partner_idxs(ein, loc_map, idx_m, None) }))
+        };
+        if locs.is_none() {
+            -1
+        } else {
+            let eligible = xa_air_ra_bm_andnot(cmask, cm);
+            if (eligible == 0) {
+                -1
+            } else if tail(locs).is_none() {
+                let i = head(locs);
+                if ((!((eligible & al_wrap((1 << (i & 63)))) == 0)) &&
+                    al_truthy(&(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s)))) {
+                    i
+                } else {
+                    -1
+                }
+            } else {
+                let counts = if (nth(8, locs)).is_none() {
+                    locs
+                } else {
+                    {
+                        let a: Vec<i64> = vec![0; (active.len()) as usize]; // !unique
+                        xa_air_ra_lx_partner_hist(locs, a)
+                    }
+                };
+                xa_air_ra_lx_partner_best(reverse(locs), counts, eligible, active, rs, s, -1, 0)
+            }
+        }
+    }
+}
+
+/// Prepends the register indices of the partners `ps` held in registers to `acc`.
+pub fn xa_air_ra_lx_partner_idxs(ps: Val, loc_map: Val, idx_m: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        acc
+    } else {
+        let l = loc_map.get(head(ps));
+        let i = (if stringp(l) { idx_m.get(l) } else { None });
+        xa_air_ra_lx_partner_idxs(tail(ps), loc_map, idx_m, (if i.is_none() { acc } else { cons(i, acc) }))
+    }
+}
+
+/// Number of occurrences of register index `x` in a short partner list.
+pub fn xa_air_ra_lx_count_eq(x: Val, xs: Val, k: Val) -> Val {
+    if xs.is_none() {
+        k
+    } else if (x == head(xs)) {
+        xa_air_ra_lx_count_eq(x, tail(xs), al_wrap((k + 1)))
+    } else {
+        xa_air_ra_lx_count_eq(x, tail(xs), k)
+    }
+}
+
+/// Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it.
+// local
+// !unique: counts: !i64-vec, -> !i64-vec
+fn xa_air_ra_lx_partner_hist(ps: Val, counts: Vec<i64>) -> Vec<i64> {
+    if ps.is_none() {
+        counts
+    } else {
+        let i = head(ps);
+        let n = al_vec_ref(counts, i);
+        xa_air_ra_lx_partner_hist(tail(ps), i64_vec_set(counts, i, al_wrap((n + 1))))
+    }
+}
+
+/// Visit only the first occurrence of each eligible register. A strict count comparison preserves
+/// the original edge order as the tie breaker, including when some candidate registers do not fit.
+pub fn xa_air_ra_lx_partner_best(ps: Val, all: Val, eligible: Val, active: Val, rs: Val, s: Val, best: Val, best_k: Val) -> Val {
+    if (ps.is_none() || (eligible == 0)) {
+        best
+    } else {
+        let i = head(ps);
+        let bit = al_wrap((1 << (i & 63)));
+        if ((eligible & bit) == 0) {
+            xa_air_ra_lx_partner_best(tail(ps), all, eligible, active, rs, s, best, best_k)
+        } else {
+            let k = (if pairp(all) { xa_air_ra_lx_count_eq(i, all, 0) } else { al_vec_ref(all, i) });
+            let rest_mask = al_wrap((eligible - bit));
+            if ((k > best_k) && al_truthy(&(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s)))) {
+                xa_air_ra_lx_partner_best(tail(ps), all, rest_mask, active, rs, s, i, k)
+            } else {
+                xa_air_ra_lx_partner_best(tail(ps), all, rest_mask, active, rs, s, best, best_k)
+            }
+        }
+    }
+}
+
+/// Key of the edge copy `dst <- src` in the edge-copy weight map (both vreg IDs below 2^24).
+pub fn xa_air_ra_ecw_key(d: Val, s: Val) -> Val {
+    (al_wrap((d << 24)) | s)
+}
+
+/// Adds weight `w` to every `(dst . src)` pair of `pairs` in the edge-copy weight map `m`.
+pub fn xa_air_ra_ecw_pairs(pairs: Val, w: Val, m: Val) -> Val {
+    if pairs.is_none() {
+        m
+    } else {
+        let k = xa_air_ra_ecw_key(head(head(pairs)), tail(head(pairs)));
+        let c = m.get(k);
+        xa_air_ra_ecw_pairs(tail(pairs), w, map_put(m, k, (if c.is_none() { w } else { al_wrap((c + w)) })))
+    }
+}
+
+/// Adds the edge copies `ecs` (`(succ pairs)` entries of one block) at weight `w`.
+pub fn xa_air_ra_ecw_ecs(ecs: Val, w: Val, m: Val) -> Val {
+    if ecs.is_none() {
+        m
+    } else {
+        xa_air_ra_ecw_ecs(tail(ecs), w, xa_air_ra_ecw_pairs(nth(1, head(ecs)), w, m))
+    }
+}
+
+/// Edge-copy weight map over the blocks of `ord` (loop depths `dv`): each copy weighs its source block's spill weight.
+pub fn xa_air_ra_ecw_blks(ord: Val, blks: Val, dv: Val, m: Val) -> Val {
+    if ord.is_none() {
+        m
+    } else {
+        let blk = al_vec_ref(blks, head(ord));
+        xa_air_ra_ecw_blks(tail(ord), blks, dv, if blk[6].is_none() {
+            m
+        } else {
+            xa_air_ra_ecw_ecs(blk[6], xa_air_ra_w_blk_bw(blk, head(ord), dv), m)
+        })
+    }
+}
+
+/// The linear-scan context `cx` (xa-air-ra-lx-context) extended for a multi-block function with slot 14, the edge-copy
+/// weight map of `blks` laid out in `ord` (nil without edge copies or with vreg IDs past 2^24), and slot 15, true when
+/// an edge-copy partner outranks a soft copy hint (AArch64: three-address ops, so a tie saves no move of its own), and
+/// slots 16 and 17, the tie-children and edge-copy maps of `ivs` (xa-air-ra-chain-maps) for xa-air-ra-lx-chain-partner.
+pub fn xa_air_ra_lx_loop_cx(cx: Val, target: Val, ord: Val, blks: Val, nv: Val, ivs: Val) -> Val {
+    if ((nv >= 16777216) || (!(al_truthy(&(xa_air_ra_has_any_ecs_p(ord, blks)))))) {
+        cx
+    } else {
+        let ch = xa_air_ra_chain_maps(ivs, HashMap::new(), HashMap::new());
+        vec![
+            cx[0],
+            cx[1],
+            cx[2],
+            cx[3],
+            cx[4],
+            cx[5],
+            cx[6],
+            cx[7],
+            cx[8],
+            cx[9],
+            cx[10],
+            cx[11],
+            cx[12],
+            cx[13],
+            xa_air_ra_ecw_blks(ord, blks, xa_air_ra_loop_depths(ord, blks), HashMap::new()),
+            (!(xa_air_ra_tgt_name(target) == "x86-64")),
+            head(ch),
+            tail(ch)
+        ]
+    }
+}
+
+/// `(children . eouts)` of the intervals `ivs`: vreg -> the vregs whose tie or copy hint names it, and vreg -> the block
+/// parameters it is edge-copied into (only for vregs with some).
+pub fn xa_air_ra_chain_maps(ivs: Val, ch: Val, eo: Val) -> Val {
+    if ivs.is_none() {
+        cons(ch, eo)
+    } else {
+        let iv = head(ivs);
+        let t0 = iv[7];
+        let out = xa_air_ra_iv_eout(iv);
+        xa_air_ra_chain_maps(tail(ivs), (if numberp(t0) { map_put(ch, t0, cons(iv[0], ch.get(t0))) } else { ch }), (if out.is_none() { eo } else { map_put(eo, iv[0], out) }))
+    }
+}
+
+/// Lookahead coalescing hint for `iv` (whose own hints failed): the register of the first allocated block parameter that
+/// a value tied to `iv` (transitively, breadth first, up to 12 values) is edge-copied into, when `iv` fits in it and it is
+/// eligible; that value can then take `iv`'s register through its tie and the edge copy becomes a self-move. -1 if none.
+pub fn xa_air_ra_lx_chain_partner(iv: Val, cmask: Val, active: Val, rs: Val, s: Val, cm: Val, loc_map: Val, idx_m: Val, cx: Val) -> Val {
+    if (cx.len() < 18) {
+        -1
+    } else {
+        let eligible = xa_air_ra_bm_andnot(cmask, cm);
+        let ch = cx[16];
+        if ((eligible == 0) || ch.get(iv[0]).is_none()) {
+            -1
+        } else {
+            xa_air_ra_chain_walk(ch.get(iv[0]), None, 12, ch, cx[17], eligible, active, rs, s, loc_map, idx_m)
+        }
+    }
+}
+
+/// Breadth-first walk of xa-air-ra-lx-chain-partner over the queue `q` (then `nq`, reversed) with `k` visits left.
+pub fn xa_air_ra_chain_walk(q: Val, nq: Val, k: Val, ch: Val, eo: Val, eligible: Val, active: Val, rs: Val, s: Val, loc_map: Val, idx_m: Val) -> Val {
+    if (k <= 0) {
+        -1
+    } else if q.is_none() {
+        if nq.is_none() {
+            -1
+        } else {
+            xa_air_ra_chain_walk(reverse(nq), None, k, ch, eo, eligible, active, rs, s, loc_map, idx_m)
+        }
+    } else {
+        let v = head(q);
+        let r = xa_air_ra_chain_fit(eo.get(v), eligible, active, rs, s, loc_map, idx_m);
+        if (r >= 0) {
+            r
+        } else {
+            xa_air_ra_chain_walk(tail(q), xa_rev_prepend(ch.get(v), nq), al_wrap((k - 1)), ch, eo, eligible, active, rs, s, loc_map, idx_m)
+        }
+    }
+}
+
+/// First eligible register held by a parameter of `ps` that ranges `rs` fit in, or -1.
+pub fn xa_air_ra_chain_fit(ps: Val, eligible: Val, active: Val, rs: Val, s: Val, loc_map: Val, idx_m: Val) -> Val {
+    if ps.is_none() {
+        -1
+    } else {
+        let l = loc_map.get(head(ps));
+        let i = (if stringp(l) { idx_m.get(l) } else { None });
+        if ((!i.is_none()) &&
+            (!((eligible & al_wrap((1 << (i & 63)))) == 0)) &&
+            al_truthy(&(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s)))) {
+            i
+        } else {
+            xa_air_ra_chain_fit(tail(ps), eligible, active, rs, s, loc_map, idx_m)
+        }
+    }
+}
+
+/// True when the context ranks edge-copy partners above soft copy hints (xa-air-ra-lx-loop-cx slot 15).
+pub fn xa_air_ra_lx_partner_first_p(cx: Val) -> Val {
+    (if (cx.len() > 15) { cx[15] } else { None })
+}
+
+/// Edge-copy partner register (xa-air-ra-lx-partner-w) taken ahead of the tie hints, or -1: on AArch64 any partner
+/// (xa-air-ra-lx-partner-first-p), elsewhere only a callee-saved one for an interval live across a call or cold
+/// safepoint, which a caller-saved tie register would make the save plan store and reload around every such call.
+pub fn xa_air_ra_lx_partner_pre(iv: Val, cmask: Val, active: Val, rs: Val, s: Val, cm: Val, loc_map: Val, idx_m: Val, cx: Val) -> Val {
+    if al_truthy(&(xa_air_ra_lx_partner_first_p(cx))) {
+        xa_air_ra_lx_partner_w(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx)
+    } else if ((cx.len() < 15) || (!al_truthy(&(xa_air_ra_iv_crosses_any_p(iv))))) {
+        -1
+    } else {
+        let p = xa_air_ra_lx_partner_w(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx);
+        if ((p >= 0) && ((cx[10] & al_wrap((1 << (p & 63)))) == 0)) {
+            p
+        } else {
+            -1
+        }
+    }
+}
+
+/// Adds weight `w` to register index `i` in the first-seen ordered `(idx . weight)` list `acc` (`out`: the entries
+/// already passed, reversed), appending a new entry for an unseen index.
+pub fn xa_air_ra_pw_bump(acc: Val, i: Val, w: Val, out: Val) -> Val {
+    if acc.is_none() {
+        xa_rev_prepend(out, vec![cons(i, w)])
+    } else if (head(head(acc)) == i) {
+        xa_rev_prepend(out, cons(cons(i, al_wrap((tail(head(acc)) + w))), tail(acc)))
+    } else {
+        xa_air_ra_pw_bump(tail(acc), i, w, cons(head(acc), out))
+    }
+}
+
+/// Accumulates the eligible registers of the partners `ps` of `vid` with their edge weights (`in-p`: `ps` are the
+/// sources copied into `vid`, else the parameters `vid` is copied into); a copy missing from `ecw` weighs 1.
+pub fn xa_air_ra_pw_add(ps: Val, vid: Val, in_p: Val, loc_map: Val, idx_m: Val, ecw: Val, eligible: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        acc
+    } else {
+        let q = head(ps);
+        let l = loc_map.get(q);
+        let i = (if stringp(l) { idx_m.get(l) } else { None });
+        xa_air_ra_pw_add(tail(ps), vid, in_p, loc_map, idx_m, ecw, eligible, if (i.is_none() || ((eligible & al_wrap((1 << (i & 63)))) == 0)) {
+            acc
+        } else {
+            {
+                let w = ecw.get((if al_truthy(&(in_p)) { xa_air_ra_ecw_key(vid, q) } else { xa_air_ra_ecw_key(q, vid) }));
+                xa_air_ra_pw_bump(acc, i, (if w.is_none() { 1 } else { w }), None)
+            }
+        })
+    }
+}
+
+/// Heaviest register of the first-seen ordered `(idx . weight)` list `ws` that `rs` fits in (the earliest on ties),
+/// or -1.
+pub fn xa_air_ra_pw_best(ws: Val, active: Val, rs: Val, s: Val, best: Val, best_w: Val) -> Val {
+    if ws.is_none() {
+        best
+    } else if ((tail(head(ws)) > best_w) &&
+        al_truthy(&(xa_air_ra_lx_fits_p(al_vec_ref(active, head(head(ws))), rs, s)))) {
+        xa_air_ra_pw_best(tail(ws), active, rs, s, head(head(ws)), tail(head(ws)))
+    } else {
+        xa_air_ra_pw_best(tail(ws), active, rs, s, best, best_w)
+    }
+}
+
+/// Edge-weighted copy-coalescing hint (register index) for `iv`: among the eligible registers of its allocated edge-copy
+/// partners that it fits in, the one whose partners' copies carry the largest total edge weight (ties keep the
+/// xa-air-ra-lx-partner order); xa-air-ra-lx-partner itself without a weight map; -1 when none qualifies.
+pub fn xa_air_ra_lx_partner_w(iv: Val, cmask: Val, active: Val, rs: Val, s: Val, cm: Val, loc_map: Val, idx_m: Val, cx: Val) -> Val {
+    let ecw = (if (cx.len() > 14) { cx[14] } else { None });
+    let ein = xa_air_ra_iv_ein(iv);
+    let eout = xa_air_ra_iv_eout(iv);
+    if (ein.is_none() && eout.is_none()) {
+        -1
+    } else if ecw.is_none() {
+        xa_air_ra_lx_partner(iv, cmask, active, rs, s, cm, loc_map, idx_m)
+    } else {
+        let eligible = xa_air_ra_bm_andnot(cmask, cm);
+        let vid = iv[0];
+        if (eligible == 0) {
+            -1
+        } else {
+            let ws = xa_air_ra_pw_add(eout, vid, None, loc_map, idx_m, ecw, eligible, xa_air_ra_pw_add(ein, vid, true, loc_map, idx_m, ecw, eligible, None));
+            xa_air_ra_pw_best(ws, active, rs, s, -1, 0)
+        }
+    }
+}
+
+/// Free candidate (xa-air-ra-lx-pick-free) that avoids a fresh callee-saved register: when the first free candidate
+/// is callee-saved (outside the caller mask, context slot 10) and not yet used (state slot 4), a free callee-saved
+/// register already used by another interval (its prologue save is paid anyway) is taken instead. Interval candidates
+/// are tried in their pool order, so caller-saved registers still come first and call-free leaf functions gain no
+/// saves; -1 when no candidate is free.
+pub fn xa_air_ra_lx_pick_free_cs(cands: Val, active: Val, rs: Val, s: Val, cm: Val, cx: Val, st: Val, vid: Val) -> Val {
+    let r = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], vid);
+    let used = st[4];
+    let bit = (if (r < 0) { 0 } else { al_wrap((1 << (r & 63))) });
+    if ((bit == 0) || (!((cx[10] & bit) == 0)) || (!((used & bit) == 0))) {
+        r
+    } else {
+        let r2 = xa_air_ra_lx_free_pass(
+            cands,
+            active,
+            rs,
+            s,
+            (cm | al_wrap((-1 - xa_air_ra_bm_andnot(used, cx[10])))),
+            None,
+            vid
+        );
+        if (r2 >= 0) {
+            r2
+        } else {
+            r
+        }
+    }
+}
+
+/// True when the AIR-L instruction `op dsts args` is an `f64` constant (`(l.bitcast (type f64) (i bits))`) that one
+/// register instruction rebuilds on `tname`, cheaper than a stack reload: `+0.0` (all bits clear, never `-0.0`) on both
+/// targets (x86-64 `pxor`, AArch64 `movi`) and on AArch64 every `fmov` 8-bit immediate (0.5, 1.0, -1.25, ...).
+pub fn xa_air_ra_remat_f64_p(op: Val, dsts: Val, args: Val, tname: Val) -> Val {
+    if (op == "l.bitcast") {
+        if pairp(dsts) {
+            if tail(dsts).is_none() {
+                if ((nth(1, head(dsts))).to_string() == "f64") {
+                    if pairp(args) {
+                        if pairp(tail(args)) {
+                            if tail(tail(args)).is_none() {
+                                if pairp(head(args)) {
+                                    if al_eq(head(head(args)), sym("imm-type")) {
+                                        {
+                                            let b = nth(1, args);
+                                            if pairp(b) {
+                                                if al_eq(head(b), sym("imm-i")) {
+                                                    if pairp(tail(b)) {
+                                                        {
+                                                            let bits = nth(1, b);
+                                                            (
+                                                                (bits == 0) ||
+                                                                (
+                                                                    (tname == "aarch64") &&
+                                                                    (numberp(bits) && ((!f64p(bits)) && ((bits >= 0) && (xa_be_a64_fmov_imm8(bits) >= 0))))
+                                                                )
+                                                            )
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// The pre-allocation split set `split` (name -> t) without its `f64` constants (`defs`: name -> defining instruction)
+/// unless `target` is x86-64: there an `f64` live across a call or safepoint always takes a stack slot, while AArch64
+/// keeps it in a callee-saved FP register whose one save beats a rebuild at every use (a spill still triggers the
+/// spill-driven retry, xa-air-ra-remat-fn).
+pub fn xa_air_ra_remat_presplit_keep(split: Val, defs: Val, target: Val) -> Val {
+    if (xa_air_ra_tgt_name(target) == "x86-64") {
+        split
+    } else {
+        xa_air_ra_remat_keep_val(map_keys(split), defs, split)
+    }
+}
+
+/// `split` without the names of `ks` whose definition in `defs` is not an `h.const`.
+pub fn xa_air_ra_remat_keep_val(ks: Val, defs: Val, split: Val) -> Val {
+    if ks.is_none() {
+        split
+    } else if (xa_air_inst_op(defs.get(head(ks))).to_string() == "h.const") {
+        xa_air_ra_remat_keep_val(tail(ks), defs, split)
+    } else {
+        xa_air_ra_remat_keep_val(tail(ks), defs, map_del(split, head(ks)))
+    }
+}
+
+/// AArch64 coalescing preference kind of a single-def AIR-L op (first character after `l.` is `c`), in the encoding of
+/// xa-air-ra-op-hint-kind: 3 (prefer the first operand's register, then the second's) for the three-address integer and
+/// float ALU ops and 1 for the unary ones, so a value updated in a loop keeps its register when its old value dies at the
+/// update and the backedge copy becomes a self-move; else 0. Only a preference: the operands need no tie.
+pub fn xa_air_ra_a64_hint_kind(op: Val, c: Val) -> Val {
+    if (c == 97) {
+        if ((op == "l.add") || (op == "l.and")) {
+            3
+        } else {
+            0
+        }
+    } else if (c == 115) {
+        if ((op == "l.sub") || (op == "l.shl") || (op == "l.shr") || (op == "l.sar")) {
+            3
+        } else {
+            0
+        }
+    } else if (c == 111) {
+        if (op == "l.or") {
+            3
+        } else {
+            0
+        }
+    } else if (c == 120) {
+        if (op == "l.xor") {
+            3
+        } else {
+            0
+        }
+    } else if (c == 109) {
+        if (op == "l.mul") {
+            3
+        } else {
+            0
+        }
+    } else if (c == 110) {
+        if ((op == "l.not") || (op == "l.neg")) {
+            1
+        } else {
+            0
+        }
+    } else if (c == 102) {
+        if ((op == "l.fadd") ||
+            (op == "l.fsub") ||
+            (op == "l.fmul") ||
+            (op == "l.fdiv") ||
+            (op == "l.fmin") ||
+            (op == "l.fmax")) {
+            3
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// AIR-L remat fixture: `+0.0` and `fmov`-immediate `f64` constants (k of them past the first two) live across two calls.
+pub fn xa_air_ra_bs_remat_f64_src(k: Val) -> Val {
+    concat("(func rm_f64 ((x val) (w f64)) -> (f64) (attrs (effects read write alloc move hp trap div)) ", "(block entry ((x val) (w f64)) (= (z0 f64) (l.bitcast (type f64) (i 0))) ", "(= (z1 f64) (l.bitcast (type f64) (i 4607182418800017408))) ", xa_air_ra_bs_rf64_defs(0, k, ""), "(= (r1 val) (call g x)) (= (a0 f64) (l.fadd w z0)) (= (r2 val) (call g r1)) (= (b0 f64) (l.fmul a0 z1)) ", xa_air_ra_bs_rf64_uses(0, k, ""), "(= (c f64) (l.fadd b", k.to_string(), " z0)) (ret c)))")
+}
+
+/// Definitions `q<i> = 0.5 * (i + 2)` (exact `fmov` immediates for i < 14) for i in [i, k).
+pub fn xa_air_ra_bs_rf64_defs(i: Val, k: Val, acc: Val) -> Val {
+    if (i >= k) {
+        acc
+    } else {
+        xa_air_ra_bs_rf64_defs(al_wrap((i + 1)), k, concat(acc, "(= (q", i.to_string(), " f64) (l.bitcast (type f64) (i ", xa_air_ra_bs_rf64_bits(i).to_string(), "))) "))
+    }
+}
+
+/// IEEE-754 bits of `0.5 * (i + 2)` for 0 <= i < 14 (1.0 through 7.5).
+pub fn xa_air_ra_bs_rf64_bits(i: Val) -> Val {
+    nth(
+        i,
+        vec![
+            4607182418800017408,
+            4609434218613702656,
+            4611686018427387904,
+            4612811918334230528,
+            4613937818241073152,
+            4615063718147915776,
+            4616189618054758400,
+            4617315517961601024,
+            4617878467915022336,
+            4618441417868443648,
+            4619004367821864960,
+            4619567317775286272,
+            4620130267728707584,
+            4620693217682128896
+        ]
+    )
+}
+
+/// Uses `b<i+1> = b<i> + q<i>` after the calls for i in [i, k).
+pub fn xa_air_ra_bs_rf64_uses(i: Val, k: Val, acc: Val) -> Val {
+    if (i >= k) {
+        acc
+    } else {
+        xa_air_ra_bs_rf64_uses(al_wrap((i + 1)), k, concat(acc, "(= (b", (al_wrap((i + 1))).to_string(), " f64) (l.fadd b", i.to_string(), " q", i.to_string(), ")) "))
+    }
+}
+
+/// True when no rematerializable `f64` constant of the final function `fn1` (allocation `ra1` of `mfn1`) lives in a
+/// stack slot.
+pub fn xa_air_ra_bs_rf64_none_left_p(fn1: Val, mfn1: Val, ra1: Val, target: Val) -> Val {
+    let sc = xa_air_ra_remat_scan_blks(
+        xa_air_fn_blocks(fn1),
+        0,
+        xa_air_fn_blocks(fn1).len(),
+        xa_air_ra_tgt_name(target),
+        HashMap::new(),
+        HashMap::new()
+    );
+    ((xa_air_ra_remat_spilled(
+        mfn1[2],
+        0,
+        mfn1[2].len(),
+        xa_air_ra_res_loc_map(ra1),
+        nth(0, sc),
+        HashMap::new(),
+        HashMap::new()
+    )).len() == 0)
+}
+
+/// One target's `f64` remat check through the backend allocation `rm` (xa-be-x64-ra-remat / xa-be-a64-ra-remat):
+/// the function was split, the frame is strictly smaller than the unsplit allocation's, the post-RA checker accepts it
+/// and no cheap `f64` constant is left in a stack slot.
+pub fn xa_air_ra_bs_rf64_ok_p(air_fn: Val, mir0: Val, rm: Val, target: Val) -> Val {
+    let ra0 = xa_air_ra_allocate(nth(0, mir0), target);
+    let mfn1 = nth(0, nth(1, rm));
+    let ra1 = nth(2, rm);
+    if (!(al_eq(nth(0, rm), air_fn))) {
+        if (xa_air_ra_res_total_frame_bytes(ra1) < xa_air_ra_res_total_frame_bytes(ra0)) {
+            if (!(head(xa_air_ra_check_result(mfn1, target, ra1))).is_none()) {
+                xa_air_ra_bs_rf64_none_left_p(nth(0, rm), mfn1, ra1, target)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Bench-suite group: x86-64 splits `+0.0` across calls before allocation (no callee-saved FP register), AArch64 keeps
+/// the two-constant fixture in callee-saved FP registers (unsplit) and rematerializes the spilled `fmov` immediates of
+/// the 12-constant fixture by the spill-driven retry, both with a clean post-RA check and a smaller frame.
+pub fn xa_air_ra_bs_remat_f64(tx64: Val, ta64: Val) -> Val {
+    let f0 = tail(xa_air_parse_func(head(xa_std_parse_lisp(xa_air_ra_bs_remat_f64_src(0)))));
+    let f12 = tail(xa_air_parse_func(head(xa_std_parse_lisp(xa_air_ra_bs_remat_f64_src(12)))));
+    if al_truthy(&(xa_air_ra_bs_rf64_ok_p(f0, xa_be_x64_build_mir(f0, tx64), xa_be_x64_ra_remat(f0, None, true, tx64, None), tx64))) {
+        if al_eq(xa_air_ra_remat_presplit(f0, ta64), f0) {
+            xa_air_ra_bs_rf64_ok_p(f12, xa_be_a64_build_mir_with_scan(f12, ta64, None), xa_be_a64_ra_remat(f12, None, true, ta64, None), ta64)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// AIR-L loop-coalescing fixture 1: four `val` accumulators updated through raw arithmetic and re-tagged with
+/// `l.fix.word`, so every update can stay in its loop parameter's register.
+pub fn xa_air_ra_bs_lc_src1() -> Val {
+    concat("(func lc ((n val) (i val) (a val) (b val) (c val)) -> (val) (attrs (effects div)) ", "(block entry ((n val) (i val) (a val) (b val) (c val)) (jump hd i a b c)) ", "(block hd ((i1 val) (a1 val) (b1 val) (c1 val)) (attrs loop-header) ", "(= (li i64) (l.val.bits i1)) (= (ln i64) (l.val.bits n)) (= (k b1) (l.lt li ln)) (br k body ex)) ", "(block body () (= (la i64) (l.val.bits a1)) (= (lb i64) (l.val.bits b1)) (= (lc i64) (l.val.bits c1)) ", "(= (ni i64) (l.add li (i 8))) (= (na i64) (l.add la li)) (= (nb i64) (l.xor lb (i 16))) ", "(= (nc i64) (l.sub lc (i 24))) (= (vc val) (l.fix.word nc) (attr tag0 t)) ", "(= (vb val) (l.fix.word nb) (attr tag0 t)) (= (va val) (l.fix.word na) (attr tag0 t)) ", "(= (vi val) (l.fix.word ni) (attr tag0 t)) (jump hd vi va vb vc)) ", "(block ex () (= (r1 i64) (l.val.bits a1)) (= (r2 i64) (l.val.bits b1)) (= (r3 i64) (l.add r1 r2)) ", "(= (r val) (l.fix.word r3)) (ret r)))")
+}
+
+/// AIR-L loop-coalescing fixture 2: a loop join whose parameter is fed by a hot fast path and two cold runtime calls (both
+/// results in the return register), so the edge weights, not the partner count, steer the parameter to the hot value.
+pub fn xa_air_ra_bs_lc_src2() -> Val {
+    concat("(func lj ((n val) (i val) (a val)) -> (val) (attrs (effects read write alloc move hp trap div)) ", "(block entry ((n val) (i val) (a val)) (jump hd i a)) ", "(block hd ((i1 val) (a1 val)) (attrs loop-header) ", "(= (li i64) (l.val.bits i1)) (= (ln i64) (l.val.bits n)) (= (k b1) (l.lt li ln)) (br k body ex)) ", "(block body () (= (la i64) (l.val.bits a1)) (= (sh i64) (l.shl la (i 1))) (= (ov b1) (l.lt sh la)) ", "(br ov cold1 chk)) ", "(block chk () (= (z b1) (l.eq sh (i 0))) (br z cold2 hot)) ", "(block hot () (= (vf val) (l.fix.word sh) (attr tag0 t)) (jump join vf)) ", "(block cold1 () (attrs cold) (= (vb val) (call.rt (sym rt_i64_to_val) sh)) (jump join vb)) ", "(block cold2 () (attrs cold) (= (vc val) (call.rt (sym rt_i64_to_val) la)) (jump join vc)) ", "(block join ((p val)) (= (lp i64) (l.val.bits p)) (= (na i64) (l.and lp (i 65528))) ", "(= (ni i64) (l.add li (i 8))) (= (va val) (l.fix.word na) (attr tag0 t)) ", "(= (vi val) (l.fix.word ni) (attr tag0 t)) (jump hd vi va)) ", "(block ex () (ret a1)))")
+}
+
+/// True when the vregs named `a` and `b` share one register in the backend allocation `rm` (`(air-fn mir-res ra-res)`).
+pub fn xa_air_ra_bs_lc_same_p(rm: Val, a: Val, b: Val) -> Val {
+    let vmap = nth(1, nth(1, rm));
+    let lm = xa_air_ra_res_loc_map(nth(2, rm));
+    let la = lm.get(xa_air_ra_vmap_get(vmap, a));
+    (stringp(la) && (la == lm.get(xa_air_ra_vmap_get(vmap, b))))
+}
+
+/// One target's loop-coalescing check of the backend allocation `rm` of a fixture: the post-RA checker accepts it,
+/// the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
+pub fn xa_air_ra_bs_lc_ok_p(rm: Val, target: Val, max_movs: Val, a: Val, b: Val) -> Val {
+    let mfn = nth(0, nth(1, rm));
+    let res = nth(2, rm);
+    if (!(head(xa_air_ra_check_result(mfn, target, res))).is_none()) {
+        if (nth(1, xa_air_ra_loop_stats_res(mfn, res, xa_air_ra_ls_fw(rm, target))) <= max_movs) {
+            (if a.is_none() { true } else { xa_air_ra_bs_lc_same_p(rm, a, b) })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Bench-suite group: the loop accumulators of fixture 1 keep their registers across the backedge (x86-64: only the
+/// induction update, whose old value is still read, moves; AArch64: one move), and the join parameter of fixture 2
+/// shares the hot path's register (the moves go to the cold call edges) on both targets.
+pub fn xa_air_ra_bs_loop_coalesce(tx64: Val, ta64: Val) -> Val {
+    let f1 = tail(xa_air_parse_func(head(xa_std_parse_lisp(xa_air_ra_bs_lc_src1()))));
+    let f2 = tail(xa_air_parse_func(head(xa_std_parse_lisp(xa_air_ra_bs_lc_src2()))));
+    if al_truthy(&(xa_air_ra_bs_lc_ok_p(xa_be_x64_ra_remat(f1, None, true, tx64, None), tx64, 2, None, None))) {
+        if al_truthy(&(xa_air_ra_bs_lc_ok_p(xa_be_a64_ra_remat(f1, None, true, ta64, None), ta64, 1, None, None))) {
+            if al_truthy(&(xa_air_ra_bs_lc_ok_p(xa_be_x64_ra_remat(f2, None, true, tx64, None), tx64, 2, "p", "sh"))) {
+                xa_air_ra_bs_lc_ok_p(xa_be_a64_ra_remat(f2, None, true, ta64, None), ta64, 4, "p", "sh")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Loop depth of block `b` under the depth vector `dv` (nil: no loop), 0 for a cold block.
+pub fn xa_air_ra_ls_depth(blks: Val, dv: Val, b: Val) -> Val {
+    if (dv.is_none() || al_truthy(&((al_vec_ref(blks, b))[2]))) {
+        0
+    } else {
+        al_vec_ref(dv, b)
+    }
+}
+
+/// `(total . in-loop)` edge-copy moves of the resolved parallel copies `pcs` (`(bid succ movs)` entries).
+pub fn xa_air_ra_ls_edge_movs(pcs: Val, blks: Val, dv: Val, tot: Val, lp: Val) -> Val {
+    if pcs.is_none() {
+        cons(tot, lp)
+    } else {
+        let pc = head(pcs);
+        let k = xa_list_len(nth(2, pc));
+        let in_p = (
+            (xa_air_ra_ls_depth(blks, dv, nth(0, pc)) > 0) &&
+            (xa_air_ra_ls_depth(blks, dv, nth(1, pc)) > 0)
+        );
+        xa_air_ra_ls_edge_movs(tail(pcs), blks, dv, al_wrap((tot + k)), (if al_truthy(&(in_p)) { al_wrap((lp + k)) } else { lp }))
+    }
+}
+
+/// Operands of `opnds` whose vreg lives in a stack slot of `loc-map`, added to `acc`.
+pub fn xa_air_ra_ls_slot_opnds(opnds: Val, loc_map: Val, acc: Val) -> Val {
+    if opnds.is_none() {
+        acc
+    } else {
+        xa_air_ra_ls_slot_opnds(tail(opnds), loc_map, if al_truthy(&(xa_air_ra_any_slot_p(loc_map.get(head(opnds)[1])))) {
+            al_wrap((acc + 1))
+        } else {
+            acc
+        })
+    }
+}
+
+/// Register moves operand constraints of `opnds` (uses, or defs with uses `uses`) need under `loc-map`: a fixed
+/// register other than the location, or a tied def away from its source.
+pub fn xa_air_ra_ls_con_movs(opnds: Val, uses: Val, loc_map: Val, acc: Val) -> Val {
+    if opnds.is_none() {
+        acc
+    } else {
+        let o = head(opnds);
+        let con = o[2];
+        let loc = loc_map.get(o[1]);
+        let k = (if (!pairp(con)) { 0 } else { (if al_eq(head(con), sym("fixed")) { (if (loc == nth(1, con)) { 0 } else { 1 }) } else { (if (al_eq(head(con), sym("tied")) && numberp(nth(1, con)) && (nth(1, con) < xa_list_len(uses))) { (if (loc == loc_map.get((nth(nth(1, con), uses))[1])) { 0 } else { 1 }) } else { 0 }) }) });
+        xa_air_ra_ls_con_movs(tail(opnds), uses, loc_map, al_wrap((acc + k)))
+    }
+}
+
+/// 1 when the single-def re-typing instruction `mi` (lowered to a register move) moves between two different
+/// locations under `lx` = `#(loc-map fw)`, else 0. An `l.fix.word` counts when `fw` is t (x86-64: two-address, so a
+/// different destination costs a move) or holds its def (AArch64: a proven tag makes it a plain move, else one `and`).
+pub fn xa_air_ra_ls_copy_mov(mi: Val, lx: Val) -> Val {
+    let op = mi[0];
+    let uses = mi[1];
+    let defs = mi[2];
+    let lm = lx[0];
+    let fw = lx[1];
+    if (pairp(uses) &&
+        tail(uses).is_none() &&
+        pairp(defs) &&
+        tail(defs).is_none() &&
+        (al_truthy(&(xa_air_ra_copy_op_p(op))) ||
+            ((op == "l.fix.word") &&
+                (al_eq(fw, true) || ((!fw.is_none()) && fw.contains_key(head(defs)[1]))))) &&
+        (!(lm.get(head(uses)[1]) == lm.get(head(defs)[1])))) {
+        1
+    } else {
+        0
+    }
+}
+
+/// `(moves . slot-refs)` of the instructions `minsts[i..n)` added to `acc`: constraint and copy moves, and stack-slot
+/// operand references (`lx` as in xa-air-ra-ls-copy-mov).
+pub fn xa_air_ra_ls_slot_insts(minsts: Val, i: Val, n: Val, lx: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let mi = al_vec_ref(minsts, i);
+        let uses = mi[1];
+        let defs = mi[2];
+        let lm = lx[0];
+        let mv = al_wrap((xa_air_ra_ls_copy_mov(mi, lx) + xa_air_ra_ls_con_movs(defs, uses, lm, xa_air_ra_ls_con_movs(uses, uses, lm, 0))));
+        xa_air_ra_ls_slot_insts(minsts, al_wrap((i + 1)), n, lx, cons(
+            al_wrap((head(acc) + mv)),
+            xa_air_ra_ls_slot_opnds(defs, lm, xa_air_ra_ls_slot_opnds(uses, lm, tail(acc)))
+        ))
+    }
+}
+
+/// `(moves . slot-refs)` (xa-air-ra-ls-slot-insts) inside the hot loop blocks of `ord`.
+pub fn xa_air_ra_ls_slot_refs(ord: Val, blks: Val, dv: Val, lx: Val, acc: Val) -> Val {
+    if ord.is_none() {
+        acc
+    } else {
+        let b = head(ord);
+        xa_air_ra_ls_slot_refs(tail(ord), blks, dv, lx, if (xa_air_ra_ls_depth(blks, dv, b) > 0) {
+            {
+                let mis = (al_vec_ref(blks, b))[4];
+                xa_air_ra_ls_slot_insts(mis, 0, mis.len(), lx, acc)
+            }
+        } else {
+            acc
+        })
+    }
+}
+
+/// Execution-weighted move cost of an allocation: every edge-copy move, constraint or copy move and stack-slot operand
+/// reference of `ord`'s blocks times its block's spill weight (xa-air-ra-w-blk-bw), with edge copies `pcs`.
+pub fn xa_air_ra_ls_wcost(ord: Val, blks: Val, dv: Val, lx: Val, pcs: Val, acc: Val) -> Val {
+    if pairp(pcs) {
+        let pc = head(pcs);
+        xa_air_ra_ls_wcost(ord, blks, dv, lx, tail(pcs), al_wrap((acc + al_wrap((xa_list_len(nth(2, pc)) * xa_air_ra_w_blk_bw(al_vec_ref(blks, nth(0, pc)), nth(0, pc), dv))))))
+    } else if ord.is_none() {
+        acc
+    } else {
+        let b = head(ord);
+        let blk = al_vec_ref(blks, b);
+        let mis = blk[4];
+        let r = xa_air_ra_ls_slot_insts(mis, 0, mis.len(), lx, cons(0, 0));
+        xa_air_ra_ls_wcost(tail(ord), blks, dv, lx, None, al_wrap((acc + al_wrap((al_wrap((head(r) + tail(r))) * xa_air_ra_w_blk_bw(blk, b, dv))))))
+    }
+}
+
+/// Vreg IDs (under the MIR name map `vmap`) of the `l.fix.word` definitions of `insts[i..n)` with a proven tag
+/// (`tag0`), added to `m`.
+pub fn xa_air_ra_ls_tag0_insts(insts: Val, i: Val, n: Val, vmap: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let dsts = xa_air_inst_dsts(ins);
+        let vid = if ((xa_air_inst_op(ins).to_string() == "l.fix.word") &&
+                pairp(dsts) &&
+                al_truthy(&(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0")))) {
+            xa_air_ra_vmap_get(vmap, nth(0, head(dsts)))
+        } else {
+            None
+        };
+        xa_air_ra_ls_tag0_insts(insts, al_wrap((i + 1)), n, vmap, (if numberp(vid) { map_put(m, vid, true) } else { m }))
+    }
+}
+
+/// xa-air-ra-ls-tag0-insts over every block of `blocks` from `b`.
+pub fn xa_air_ra_ls_tag0(blocks: Val, b: Val, vmap: Val, m: Val) -> Val {
+    if (b >= blocks.len()) {
+        m
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_ra_ls_tag0(blocks, al_wrap((b + 1)), vmap, xa_air_ra_ls_tag0_insts(insts, 0, insts.len(), vmap, m))
+    }
+}
+
+/// Number of vregs `vregs[i..n)` placed in a stack slot.
+pub fn xa_air_ra_ls_n_slots(vregs: Val, i: Val, n: Val, loc_map: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_air_ra_ls_n_slots(vregs, al_wrap((i + 1)), n, loc_map, if al_truthy(&(xa_air_ra_any_slot_p(loc_map.get((al_vec_ref(vregs, i))[0])))) {
+            al_wrap((acc + 1))
+        } else {
+            acc
+        })
+    }
+}
+
+/// Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`:
+/// all edge-copy moves; the register moves inside hot loop blocks (their outgoing edge copies, unmet fixed and tied
+/// constraints and re-typing copies between two registers); the stack-slot operand references there (reloads and spill
+/// stores); the stack-slot vregs; the callee-saved registers saved; the frame size; the weighted cost xa-air-ra-ls-wcost
+/// (`fw`: the `l.fix.word` move rule of xa-air-ra-ls-copy-mov).
+pub fn xa_air_ra_loop_stats_res(mfn: Val, res: Val, fw: Val) -> Val {
+    let blks = mfn[3];
+    let vregs = mfn[2];
+    let ord = xa_air_ra_res_order(res);
+    let dv = xa_air_ra_loop_depths(ord, blks);
+    let lm = xa_air_ra_res_loc_map(res);
+    let lx = vec![lm, fw];
+    let em = xa_air_ra_ls_edge_movs(xa_air_ra_res_parcopies(res), blks, dv, 0, 0);
+    let sr = xa_air_ra_ls_slot_refs(ord, blks, dv, lx, cons(0, 0));
+    vec![
+        head(em),
+        al_wrap((tail(em) + head(sr))),
+        tail(sr),
+        xa_air_ra_ls_n_slots(vregs, 0, vregs.len(), lm, 0),
+        al_wrap((xa_list_len(xa_air_ra_res_saved_roots(res)) + al_wrap((xa_list_len(xa_air_ra_res_saved_rawsave(res)) + xa_list_len(xa_air_ra_res_saved_fpsave(res)))))),
+        xa_air_ra_res_total_frame_bytes(res),
+        xa_air_ra_ls_wcost(ord, blks, dv, lx, xa_air_ra_res_parcopies(res), 0)
+    ]
+}
+
+/// Per-target statistics of AIR-L function `fn` through the backend rematerializing allocations.
+pub fn xa_air_ra_loop_stats_fn(fn_: Val, tx: Val, ta: Val) -> Val {
+    let rx = xa_be_x64_ra_remat(fn_, None, None, tx, None);
+    let ra = xa_be_a64_ra_remat(fn_, None, None, ta, None);
+    vec![
+        xa_air_fn_name(fn_),
+        cons(sym("x64"), xa_air_ra_loop_stats_res(nth(0, nth(1, rx)), nth(2, rx), xa_air_ra_ls_fw(rx, tx))),
+        cons(sym("a64"), xa_air_ra_loop_stats_res(nth(0, nth(1, ra)), nth(2, ra), xa_air_ra_ls_fw(ra, ta)))
+    ]
+}
+
+/// The `l.fix.word` move rule (xa-air-ra-ls-copy-mov) of the backend allocation `rm` (`(air-fn mir-res ra-res)`) on
+/// `target`: t on x86-64, else the proven-tag definitions of its final function.
+pub fn xa_air_ra_ls_fw(rm: Val, target: Val) -> Val {
+    if (xa_air_ra_tgt_name(target) == "x86-64") {
+        true
+    } else {
+        xa_air_ra_ls_tag0(xa_air_fn_blocks(nth(0, rm)), 0, nth(1, nth(1, rm)), HashMap::new())
+    }
+}
+
+/// Statistics of the `func` forms of `forms` whose names do not start with `xa-` (the embedded standard library).
+pub fn xa_air_ra_loop_stats_forms(forms: Val, tx: Val, ta: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        reverse(acc)
+    } else if (pairp(head(forms)) &&
+        (xa_air_ident_str(head(head(forms))) == "func") &&
+        (!(al_truthy(&(xa_air_ra_parcopy_starts_with_p(xa_air_ident_str(nth(1, head(forms))), "xa-")))))) {
+        let pr = xa_air_parse_func(head(forms));
+        xa_air_ra_loop_stats_forms(tail(forms), tx, ta, if al_truthy(&(head(pr))) {
+            cons(xa_air_ra_loop_stats_fn(tail(pr), tx, ta), acc)
+        } else {
+            acc
+        })
+    } else {
+        xa_air_ra_loop_stats_forms(tail(forms), tx, ta, acc)
+    }
+}
+
+/// `--call xa-air-ra-loop-stats --aln-file-arg <air-l>`: per-function loop allocation statistics of an AIR-L module
+/// dump (`alien --emit-air-l`), one `(name (x64 ...) (a64 ...))` entry each (fields as xa-air-ra-loop-stats-res).
+pub fn xa_air_ra_loop_stats(forms: Val) -> Val {
+    let mod_ = (if (pairp(forms) && pairp(head(forms)) && (xa_air_ident_str(head(head(forms))) == "air-module")) { head(forms) } else { (if pairp(forms) { forms } else { None }) });
+    xa_air_ra_loop_stats_forms((if mod_.is_none() { None } else { tail(mod_) }), xa_air_ra_target_x64(), xa_air_ra_target_a64(), None)
 }
 

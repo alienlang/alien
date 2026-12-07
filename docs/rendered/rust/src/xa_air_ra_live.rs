@@ -2119,7 +2119,8 @@ fn xa_air_ra_iv_walk_inst_full(minsts: Vec<Val>, i: i64, n: i64, blk_start: i64,
 }
 
 /// Fused single-dispatch hint classification for a single-def instruction: 4 for pure re-typing copies (when 1 use),
-/// 1 for x86-64 unary in-place ops, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
+/// 1 for `l.fix.word` (a move or an in-place tag mask on both targets) and x86-64 unary in-place ops, the AArch64
+/// preferences of xa-air-ra-a64-hint-kind, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
 pub fn xa_air_ra_op_hint_kind(op: Val, x64_p: Val, one_use_p: Val) -> Val {
     let n = op.len();
     if ((n < 4) || (!(al_at(op, 0) == 108)) || (!(al_at(op, 1) == 46))) {
@@ -2132,8 +2133,10 @@ pub fn xa_air_ra_op_hint_kind(op: Val, x64_p: Val, one_use_p: Val) -> Val {
                 ((c == 105) && (op == "l.i64.to.ptr")) ||
                 ((c == 112) && (op == "l.ptr.to.i64")))) {
             4
+        } else if (al_truthy(&(one_use_p)) && (c == 102) && (op == "l.fix.word")) {
+            1
         } else if (!al_truthy(&(x64_p))) {
-            0
+            xa_air_ra_a64_hint_kind(op, c)
         } else if (c == 97) {
             if ((op == "l.add") || (op == "l.and")) {
                 2

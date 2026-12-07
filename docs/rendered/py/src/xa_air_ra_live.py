@@ -1829,7 +1829,8 @@ def xa_air_ra_iv_walk_inst_full(minsts: list[Any], i: int, n: int, blk_start: in
     return xa_air_ra_iv_walk_insts(minsts, al_wrap((i + 1)), n, blk_start, bid, id_map, astk_next, st_p, sp2, fm2, tm2, am2, cand1, flag_open1, fr_acc1, sp_acc1, call_acc1, clob_acc1, ae_acc1, fclob_acc1, csp_acc1, soft_acc1, dlist1, (cons(head(defs)[1], cand_l) if al_truthy(cand_new_p) else cand_l), x64_p, cold_p, t2e)
 
 # Fused single-dispatch hint classification for a single-def instruction: 4 for pure re-typing copies (when 1 use),
-# 1 for x86-64 unary in-place ops, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
+# 1 for `l.fix.word` (a move or an in-place tag mask on both targets) and x86-64 unary in-place ops, the AArch64
+# preferences of xa-air-ra-a64-hint-kind, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
 def xa_air_ra_op_hint_kind(op, x64_p, one_use_p):
     n = al_len(op)
     if ((n < 4) or (not al_num_eq(al_at(op, 0), 108)) or (not al_num_eq(al_at(op, 1), 46))):
@@ -1842,8 +1843,10 @@ def xa_air_ra_op_hint_kind(op, x64_p, one_use_p):
                 (al_num_eq(c, 105) and al_equal(op, "l.i64.to.ptr")) or
                 (al_num_eq(c, 112) and al_equal(op, "l.ptr.to.i64")))):
             return 4
+        elif (al_truthy(one_use_p) and al_num_eq(c, 102) and al_equal(op, "l.fix.word")):
+            return 1
         elif (not al_truthy(x64_p)):
-            return 0
+            return xa_air_ra_a64_hint_kind(op, c)
         elif al_num_eq(c, 97):
             if (al_equal(op, "l.add") or al_equal(op, "l.and")):
                 return 2
