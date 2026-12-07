@@ -141,22 +141,24 @@
            (k (push-pks! sb0 pks (CACHE-MAX-KEY-PKS))))
       (if (null k) "" k)))
 
-  ;; End value hi iff pks is a contiguous ascending range [want..hi] of length <= rem, else -1.
-  (def- contiguous-range-end ((pks (list i64)) (want i64) (rem i64)) -> i64
+  ;; End value hi iff pks is a contiguous ascending range [want..hi] of length <= rem, else nil.
+  (def- contiguous-range-end ((pks (list i64)) (want i64) (rem i64)) -> (? i64)
     (cond
       ((null pks) (fx- want 1))
-      ((or (fx<= rem 0) (not (fx= (car pks) want))) -1)
+      ((or (fx<= rem 0) (not (fx= (car pks) want))) nil)
       (t (contiguous-range-end (cdr pks) (fx+ want 1) (fx- rem 1)))))
 
   ;; Canonical cache key for SubPreloadByFk(ctid, fk-spec, pks, lim), or "" if pks exceeds the key cap.
   ;; Uses a compact range key "R:<lo>:<hi>" when pks is contiguous (100% of paginated views).
   (def read-cache-key-preload-fk ((ctid i64) (fk-spec str) (pks (list i64)) (lim i64)) -> str
     (let* ((lo (if (null pks) 0 (car pks)))
-           (hi (if (or (null pks) (null (cdr pks))) -1 (contiguous-range-end (cdr pks) (fx+ lo 1) (fx- (CACHE-MAX-KEY-PKS) 1))))
-           ((sb0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-new (if (fx>= hi lo) 64 256)) "F:") ctid))
+           (hi (if (or (null pks) (null (cdr pks)) (fx> lo (fx- (dbt/DB-I61-MAX) (CACHE-MAX-KEY-PKS))))
+                 nil
+                 (contiguous-range-end (cdr pks) (fx+ lo 1) (fx- (CACHE-MAX-KEY-PKS) 1))))
+           ((sb0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-new (if (not (null hi)) 64 256)) "F:") ctid))
            ((sb1 !strbuf) (push-len-str! sb0 fk-spec))
            ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! sb1 58) lim)))
-      (if (fx>= hi lo)
+      (if (not (null hi))
         (strbuf-to-str (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb2 ":R:") lo) 58) hi))
         (let ((k (push-pks! sb2 pks (CACHE-MAX-KEY-PKS))))
           (if (null k) "" k)))))

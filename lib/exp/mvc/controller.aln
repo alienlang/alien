@@ -329,6 +329,13 @@
                        (ready (mvc/mvcctx-with-env (mvc/mvcctx-with-user (mvc/mvcctx-with-session ctx s) user) env)))
                   (res/Ok (mvc/mvcctx-with-csrf-token ready fresh-csrf)))))))))))
 
+  ;; True iff hs contains any Content-Type header (zero-alloc length-12 scan for ReqEmpty Bearer fast path).
+  (def- has-ct-hdr-p ((hs (list (pair str str)))) -> bool
+    (and (not (null hs))
+         (let ((k (car (car hs))))
+           (or (and (fx= (len k) 12) (or (equal k "content-type") (equal (wt/ascii-lower k) "content-type")))
+               (has-ct-hdr-p (cdr hs))))))
+
   (def- (dispatch-hit !e) ((cfg MvcDispatchCfg) (ctx mvc/MvcCtx) (p PreBody) (nonce str)
       (lookup (fn (mvc/SessionData) (res/Result mvc/AuthUser wt/WebErr) !e))
       (action (fn (i64 mvc/MvcCtx) mvc/MvcResp !e))) -> wt/WebResp !e
@@ -340,7 +347,10 @@
           ((res/Err _) (wt/resp-with-header (wt/resp-text 401 "Unauthorized") "WWW-Authenticate" "Bearer"))
           ((res/Ok subject)
            (match (match (wt/webreq-body req)
-                    ((wt/ReqEmpty) (res/Ok (core/rawparams-empty)))
+                    ((wt/ReqEmpty)
+                     (if (has-ct-hdr-p (wt/webreq-headers req))
+                       (params/params-parse-body req)
+                       (res/Ok (core/rawparams-empty))))
                     (_ (params/params-parse-body req)))
              ((res/Err e) (parameter-error e))
              ((res/Ok body)
