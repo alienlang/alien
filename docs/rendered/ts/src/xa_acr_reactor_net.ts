@@ -2455,18 +2455,46 @@ function xaAcrReactorTcpAcceptRoutines(): unknown {
             ]
           ],
           [
-            sym("let"),
-            [[sym("rc"), sym("i64"), [sym("sys"), sym("accept4"), sym("lfd"), 0n, 0n, 526336n]]],
+            sym("let*"),
+            [
+              [
+                sym("epp"),
+                sym("i64"),
+                [
+                  sym("if"),
+                  [sym("=="), sym("tmo_ms"), 0n],
+                  0n,
+                  [sym("call"), "rt_acr_reactor_fdep_ptr", sym("lfd")]
+                ]
+              ],
+              [
+                sym("tok"),
+                sym("i64"),
+                [
+                  sym("if"),
+                  [sym("u<"), sym("lfd"), 65536n],
+                  [
+                    sym("+"),
+                    [
+                      sym("if"),
+                      [sym("=="), sym("epp"), 0n],
+                      0n,
+                      [sym("zext"), sym("i64"), [sym("load-acq"), sym("i32"), [sym("i64->ptr"), sym("epp")], 0n]]
+                    ],
+                    1n
+                  ],
+                  0n
+                ]
+              ],
+              [sym("rc"), sym("i64"), [sym("sys"), sym("accept4"), sym("lfd"), 0n, 0n, 526336n]],
+              [sym("wdl"), sym("i64"), -1n]
+            ],
             [sym("if"), [sym("=="), sym("rc"), -4n], [sym("continue")]],
             [
               sym("if"),
               [sym("or"), [sym("!="), sym("rc"), -11n], [sym("=="), sym("tmo_ms"), 0n]],
               [sym("ret"), sym("rc")]
-            ]
-          ],
-          [
-            sym("let"),
-            [[sym("wdl"), sym("i64"), -1n]],
+            ],
             [
               sym("if"),
               [sym(">"), sym("tmo_ms"), 0n],
@@ -2485,7 +2513,15 @@ function xaAcrReactorTcpAcceptRoutines(): unknown {
                 [sym("and"), [sym(">"), sym("tmo_ms"), 0n], [sym("<"), sym("wdl"), 0n]],
                 [
                   sym("<="),
-                  [sym("call"), "rt_acr_reactor_wait_fd_dl", sym("lfd"), 1n, sym("wdl"), [sym("+"), sym("lh"), 1n]],
+                  [
+                    sym("call"),
+                    "rt_acr_reactor_wait_fd_tok",
+                    sym("lfd"),
+                    1n,
+                    sym("wdl"),
+                    [sym("+"), sym("lh"), 1n],
+                    sym("tok")
+                  ],
                   0n
                 ]
               ],

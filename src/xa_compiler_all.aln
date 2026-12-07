@@ -88260,7 +88260,7 @@
         (append (xa-air-rt-w1s-rt-gc-run-preamble-stmts acr-pool-p)
           (list
             (xa-air-rt-w1s-rt-gc-run-path-a-form)
-            (xa-air-rt-w1s-rt-gc-run-path-b-form)
+            (xa-air-rt-w1s-rt-gc-run-path-b-form acr-pool-p)
             (xa-air-rt-w1s-rt-gc-run-path-c-form acr-pool-p)))))))
 
 ;; Initial old-gen lazy creation statement for `rt_gc_run`; when acr-pool-p is truthy, draws from rt_acr_old_alloc and clears TC+184.
@@ -88365,8 +88365,8 @@
            (ret))))))
 
 ;; Path B of `rt_gc_run`: 2-Gen minor GC (when no major request and nursery survivors fit in old-gen); promotes nursery live set into old-gen then publishes the new bump.
-(def- xa-air-rt-w1s-rt-gc-run-path-b-form ()
-  '(if (and (== maj_req 0) (!= ns 0) (!= os 0) (u<= (+ ob used_n) oe))
+(def- xa-air-rt-w1s-rt-gc-run-path-b-form (acr-pool-p)
+  `(if (and (== maj_req 0) (!= ns 0) (!= os 0) (u<= (+ ob used_n) oe))
      (let ((to_slot i64 (+ tc 56))
            (scan_s i64 ob)
            (nsz_cur i64 (if (u> ne ns) (- ne ns) 0)))
@@ -88393,6 +88393,7 @@
                (sys-void munmap alt_s (- alt_e alt_s)))
              (tc-store old-alt-start 0)
              (tc-store old-alt-end 0)))
+         ,@(if acr-pool-p (list (xa-air-rt-w1s-acr-grow-young)) nil)
          (set! ne (call "rt_w1s_nursery_next_end" ns ne (- new_ob scan_s)))
          (tc-store nursery-end ne)
          (hp-set ns)
@@ -88404,6 +88405,15 @@
              (store i64 (i64->ptr (+ tc 416)) 0 ns)))
          (call-void "rt_w1s_sync_arenas" tc ns)
          (ret)))))
+
+;; Move an emptied ACR nursery only after all roots and weak objects have been processed.
+(def- xa-air-rt-w1s-acr-grow-young ()
+  ;; A large allocation sent directly to old space can drive repeated major collections even when young is sparse.
+  '(if (and (== alt_s 0) (u>= nsz 16384)
+            (or (u>= used_n (shr nsz 1)) (and (u>= maj_req (shr nsz 1)) (u<= maj_req 131072))))
+     (let ((next i64 (call "rt_acr_nursery_grow" ns nsz)))
+       (if (!= next 0)
+         (progn (set! ns next) (set! ne (tc-load nursery-end)))))))
 
 ;; Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 512 KiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
 (def- xa-air-rt-w1s-rt-gc-run-path-c-alloc (acr-pool-p)
@@ -88540,6 +88550,7 @@
            (sys-void munmap alt_s (- alt_e alt_s))))
        (tc-store old-alt-start 0)
        (tc-store old-alt-end 0)
+       ,@(if acr-pool-p (list (xa-air-rt-w1s-acr-grow-young)) nil)
        (if (!= ns 0)
          (progn
            (set! ne (call "rt_w1s_nursery_soft_end" ns ne))
@@ -322223,6 +322234,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (quad-data 1)
     (label "acr_nursery_bytes")
     (quad-data 16384)
+    (label "acr_nursery_max")
+    (quad-data 0)
     (label "acr_slab_free")
     (quad-data 0)
     (label "acr_slab_lock")
@@ -322457,7 +322470,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     "acr_live_actors" "acr_rr_seed" "acr_main_lock" "acr_main_act"
     "acr_lib_thr_lock" "acr_lib_thr_tab" "acr_lib_thr_n" "acr_lib_map_tab" "acr_lib_stopping"
     "acr_use_fsgsbase" "acr_tc_pgsz" "acr_pool_cap" "acr_steal_enabled"
-    "acr_slab_enabled" "acr_nursery_bytes" "acr_slab_free"
+    "acr_slab_enabled" "acr_nursery_bytes" "acr_nursery_max" "acr_slab_free"
     "acr_slab_lock" "acr_slab_cur" "acr_slab_end" "acr_slab_cold_pages" "acr_slab_warm_count"
     "acr_reactor_wshards" "acr_reactor_nwshards"
     "acr_sarg_lock" "acr_sarg_free" "acr_sarg_ptr" "acr_sarg_end"
@@ -322628,6 +322641,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (data "acr_d_env_slab" "raw" "ALIEN_ACR_SLAB=")
     (data "acr_d_env_guard_pages" "raw" "ALIEN_ACR_GUARD_PAGES=")
     (data "acr_d_env_nursery_kb" "raw" "ALIEN_ACR_NURSERY_KB=")
+    (data "acr_d_env_nursery_max" "raw" "ALIEN_ACR_NURSERY_MAX=")
     (data "acr_d_env_sim_seed" "raw" "ALIEN_ACR_SIM_SEED=")
     (data "acr_d_env_sim_tc_oom" "raw" "ALIEN_ACR_SIM_TC_OOM=")
     (data "acr_d_env_tc_cache" "raw" "ALIEN_ACR_TC_CACHE=")
@@ -322704,6 +322718,55 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
           (store i64 (i64->ptr tc) 168 g3)
           (ret written))))))
 
+;; Emit nursery resizing for exhausted and cleanly parked slab actors.
+(def- xa-acr-rt-nursery-routines ()
+  '(
+    ;; At the GC safepoint the running actor alone owns its TC and every survivor has been promoted.
+    ;; Use the allocation count to distinguish sustained churn and leave the embedded slab range mapped.
+    (routine "rt_acr_nursery_grow" ((ns i64) (size i64)) -> (i64)
+      (attrs noguard)
+      (let* ((tc i64 (tc-load base))
+             (cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_max")) 0))
+             (base_size i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0)))
+        ;; A collection evacuating a recv park must not allocate an external nursery.
+        (if (or (!= (load i64 (i64->ptr tc) 122904) 0) (== ns 0) (u< size base_size) (u>= size cap)
+                (u< (tc-load gc-bytes-alloc) (shl size 2)) (!= (tc-load sandbox) 0)
+                (== (load i64 (i64->ptr tc) 122896) 0)) (ret 0))
+        (let* ((act i64 (load i64 (i64->ptr tc) 122888))
+               (stk i64 (if (== act 0) 0 (load i64 (i64->ptr act) 40))))
+          (if (== stk 0) (ret 0))
+          (let* ((cns i64 (+ (+ stk (load i64 (i64->ptr act) 48)) 3456))
+                 (next i64 (if (u< (shl size 1) cap) (shl size 1) cap))
+                 (mem i64 (sys mmap 0 next 3 34 -1 0)))
+            (if (or (<= mem 0) (u> mem -4096)) (ret 0))
+            (if (== ns cns)
+              (call-void "rt_acr_madvise_inward" ns (+ ns size))
+              (sys-void munmap ns size))
+            (tc-store nursery-start mem)
+            (tc-store nursery-end (+ mem next))
+            (tc-store nursery-size next)
+            (ret mem)))))
+
+    ;; The caller already checked rt_acr_tc_clean, so preemption suppression starts at zero.
+    ;; Actor catch also resets the flag if evacuation runs out of memory.
+    (routine "rt_acr_nursery_unspill" ((cns i64) (base_size i64)) -> ()
+      (attrs noguard)
+      (let ((ns i64 (tc-load nursery-start)))
+        (if (or (== ns 0) (== ns cns)) (ret))
+        (if (or (!= (hp-get) ns) (!= (tc-load remset-count) 0))
+          (let ((tc i64 (tc-load base)))
+            (store i64 (i64->ptr tc) 122904 1)
+            (call-void "rt_gc_entry")
+            (store i64 (i64->ptr tc) 122904 0)))
+        (set! ns (tc-load nursery-start))
+        (if (or (== ns cns) (!= (hp-get) ns) (!= (tc-load remset-count) 0)) (ret))
+        (sys-void munmap ns (tc-load nursery-size))
+        (tc-store nursery-start cns)
+        (tc-store nursery-end (+ cns base_size))
+        (tc-store nursery-size base_size)
+        (hp-set cns)
+        (hl-set (+ cns base_size))))))
+
 ;; Emit heap evacuation before a receiver detaches its parked stack.
 (def- xa-acr-rt-abi-park-evac ()
   '(
@@ -322743,8 +322806,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
           (if (or (== stk 0) (== tc (+ stk ssz))) (ret))
           (if (or (!= (load-acq i64 (i64->ptr act) 168) 0) (== (load-acq i64 (i64->ptr act) 192) 2)) (ret))
           (if (== (call "rt_acr_tc_clean" tc) 0) (ret))
-          (if (or (!= (load i64 (i64->ptr tc) 16) cns) (!= (load i64 (i64->ptr tc) 24) (+ cns nsz))
-                  (!= (load i64 (i64->ptr tc) 120) (+ cns nsz)) (!= (load i64 (i64->ptr tc) 136) 512)
+          (if (or (!= (load i64 (i64->ptr tc) 120) (+ cns nsz)) (!= (load i64 (i64->ptr tc) 136) 512)
                   (!= (load i64 (i64->ptr tc) 64) 0) (!= (load i64 (i64->ptr tc) 96) 0)
                   (!= (load i64 (i64->ptr tc) 280) 0) (!= (load i64 (i64->ptr tc) 480) 0)
                   (!= (load i64 (i64->ptr (+ tc 69648)) 0) 0) (!= (load i64 (i64->ptr (+ tc 69720)) 0) 0))
@@ -322760,6 +322822,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                     (!= (load i64 (i64->ptr sv) 16) 0) (!= (load i64 (i64->ptr sv) 24) 0)
                     (!= (load i64 (i64->ptr sv) 32) 0) (!= (load i64 (i64->ptr sv) 40) 0))
               (ret)))
+          (if (!= (tc-load nursery-start) cns) (call-void "rt_acr_nursery_unspill" cns nsz))
+          (if (or (!= (tc-load nursery-start) cns) (!= (tc-load nursery-end) (+ cns nsz))) (ret))
           (let ((used i64 (- (hp-get) cns))
                 (fpv i64 (fp-get))
                 (os i64 (load i64 (i64->ptr tc) 40))
@@ -322779,7 +322843,10 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
               (if (u> (+ (load i64 (i64->ptr tc) 56) used) (load i64 (i64->ptr tc) 48)) (ret)))
             (if (or (> used 0) (!= remcnt 0))
               (if (!= os 0)
-                (call-void "rt_gc_entry")
+                (progn
+                  (store i64 (i64->ptr tc) 122904 1)
+                  (call-void "rt_gc_entry")
+                  (store i64 (i64->ptr tc) 122904 0))
                 (let ((g0 i64 (load i64 (i64->ptr tc) 144))
                       (g1 i64 (load i64 (i64->ptr tc) 152))
                       (g2 i64 (load i64 (i64->ptr tc) 160))
@@ -324197,6 +324264,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       (xa-acr-rt-core-routines)
       (xa-acr-rt-sched-routines)
       (xa-acr-rt-abi-routines)
+      (xa-acr-rt-nursery-routines)
       (xa-acr-rt-gate-links (xa-acr-links-routines) nil)
       (list (xa-air-rt-w1s-rt-gc-run-form-for t)))))
 
@@ -324222,6 +324290,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (list "rt_acr_old_pool_trim_idle" (list "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_old_pool_drain" nil nil)
     (list "rt_acr_gc_run" nil nil)
+    (list "rt_acr_nursery_grow" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_nursery_unspill" (list "i64" "i64") nil)
     (list "rt_acr_auxv_ehdr" nil (list "i64"))
     (list "rt_acr_vdso_cstr_eq" (list "i64" "i64") (list "i64"))
     (list "rt_acr_vdso_gnu_nsyms" (list "i64") (list "i64"))
@@ -329000,6 +329070,10 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
               (store i64 (i64->ptr (sym-addr "acr_sim_tc_oom")) 0 fail_reattach)))
           (store-rel i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0 slab_en)
           (store-rel i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0 nur_bytes)
+          (let* ((max_nur i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_max")) 22 262144 0 262144))
+                 (main_nur i64 (tc-load nursery-size))
+                 (cap i64 (if (and (> main_nur 0) (< main_nur max_nur)) main_nur max_nur)))
+            (store-rel i64 (i64->ptr (sym-addr "acr_nursery_max")) 0 (if (== slab_en 0) 0 (and cap -16384))))
           (store-rel i64 (i64->ptr (sym-addr "acr_tc_cache")) 0 tc_cache)
           (store-rel i64 (i64->ptr (sym-addr "acr_msg_cap")) 0 (+ msg_cap 1))
           (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0 (+ old_cap 1))
@@ -337317,7 +337391,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 
     ;; Return the address of fd's 32-bit readiness epoch (+4 of its acr_reactor_fdst record), bumped under the shard lock by every dispatched
     ;; IN/ERR/HUP edge of its edge-triggered registration (0 when out of range or before reactor init).
-    ;; rt_acr_tcp_read pairs it with a drain token to skip the EAGAIN recvfrom of a drained socket.
+    ;; Read uses the epoch to skip recvfrom after a drain; accept uses it to detect an edge raced by a peer.
     (routine "rt_acr_reactor_fdep_ptr" ((fd i64)) -> (i64)
       (attrs noguard)
       (if (or (< fd 0) (>= fd 65536)) (ret 0))
@@ -338164,8 +338238,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       (if (< fd 0) (ret -9))
       (tailcall "rt_acr_reactor_wait_impl" fd events_mask (if (< dl_ns 0) 0 dl_ns) close_key 0 1))
 
-    ;; rt_acr_reactor_wait_fd_dl carrying a nonzero drain token dtok (see rt_acr_reactor_wait_park): parks only
-    ;; while fd's readiness epoch still equals the one seen before the short read that emptied it.
+    ;; Like wait_fd_dl, but only park if the optional epoch token sampled before a drain or accept still matches.
     (routine "rt_acr_reactor_wait_fd_tok" ((fd i64) (events_mask i64) (dl_ns i64) (close_key i64) (dtok i64)) -> (i64)
       (attrs noguard)
       (if (< fd 0) (ret -9))
@@ -339453,16 +339526,21 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
           (if (== (call "rt_acr_tcp_fd_live_p" lh) 0) (ret -9))
           (let ((saved i64 (call "rt_acr_upb_accept_saved" lh -1)))
             (if (>= saved 0) (tailcall "rt_acr_upb_accept_result" act lh lfd (+ saved 1))))
-          (let ((rc i64 (sys accept4 lfd 0 0 526336)))
+          ;; A linked peer can consume the edge and accept only one of several arrivals. Sample
+          ;; before accept4: if dispatch advanced the epoch, retry instead of parking on that edge.
+          ;; No table yet means epoch zero, not an opt-out: a peer can register the fd in the gap.
+          (let* ((epp i64 (if (== tmo_ms 0) 0 (call "rt_acr_reactor_fdep_ptr" lfd)))
+                 (tok i64 (if (u< lfd 65536) (+ (if (== epp 0) 0 (zext i64 (load-acq i32 (i64->ptr epp) 0))) 1) 0))
+                 (rc i64 (sys accept4 lfd 0 0 526336))
+                 (wdl i64 -1))
             (if (== rc -4) (continue))
-            (if (or (!= rc -11) (== tmo_ms 0)) (ret rc)))
-          (let ((wdl i64 -1))
+            (if (or (!= rc -11) (== tmo_ms 0)) (ret rc))
             (if (> tmo_ms 0)
               (let-mv ((d2 i64) (w2 i64)) (call "rt_acr_net_wait_dl" deadline tmo_ms)
                 (set! deadline d2)
                 (set! wdl w2)))
             (if (or (and (> tmo_ms 0) (< wdl 0))
-                    (<= (call "rt_acr_reactor_wait_fd_dl" lfd 1 wdl (+ lh 1)) 0)) (ret -11))))
+                    (<= (call "rt_acr_reactor_wait_fd_tok" lfd 1 wdl (+ lh 1) tok) 0)) (ret -11))))
         (ret -11)))
 
     ;; Apply TCP_NODELAY and publish ownership identically for the two accept backends.

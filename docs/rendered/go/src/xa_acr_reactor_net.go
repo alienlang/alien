@@ -3394,13 +3394,47 @@ func xaAcrReactorTcpAcceptRoutines() any {
 						},
 					},
 					[]any{
-						alSym("let"),
+						alSym("let*"),
 						[]any{
+							[]any{
+								alSym("epp"),
+								alSym("i64"),
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), alSym("tmo_ms"), 0},
+									0,
+									[]any{alSym("call"), "rt_acr_reactor_fdep_ptr", alSym("lfd")},
+								},
+							},
+							[]any{
+								alSym("tok"),
+								alSym("i64"),
+								[]any{
+									alSym("if"),
+									[]any{alSym("u<"), alSym("lfd"), 65536},
+									[]any{
+										alSym("+"),
+										[]any{
+											alSym("if"),
+											[]any{alSym("=="), alSym("epp"), 0},
+											0,
+											[]any{
+												alSym("zext"),
+												alSym("i64"),
+												[]any{alSym("load-acq"), alSym("i32"), []any{alSym("i64->ptr"), alSym("epp")}, 0},
+											},
+										},
+										1,
+									},
+									0,
+								},
+							},
 							[]any{
 								alSym("rc"),
 								alSym("i64"),
 								[]any{alSym("sys"), alSym("accept4"), alSym("lfd"), 0, 0, 526336},
 							},
+							[]any{alSym("wdl"), alSym("i64"), -1},
 						},
 						[]any{alSym("if"), []any{alSym("=="), alSym("rc"), -4}, []any{alSym("continue")}},
 						[]any{
@@ -3408,10 +3442,6 @@ func xaAcrReactorTcpAcceptRoutines() any {
 							[]any{alSym("or"), []any{alSym("!="), alSym("rc"), -11}, []any{alSym("=="), alSym("tmo_ms"), 0}},
 							[]any{alSym("ret"), alSym("rc")},
 						},
-					},
-					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("wdl"), alSym("i64"), -1}},
 						[]any{
 							alSym("if"),
 							[]any{alSym(">"), alSym("tmo_ms"), 0},
@@ -3432,11 +3462,12 @@ func xaAcrReactorTcpAcceptRoutines() any {
 									alSym("<="),
 									[]any{
 										alSym("call"),
-										"rt_acr_reactor_wait_fd_dl",
+										"rt_acr_reactor_wait_fd_tok",
 										alSym("lfd"),
 										1,
 										alSym("wdl"),
 										[]any{alSym("+"), alSym("lh"), 1},
+										alSym("tok"),
 									},
 									0,
 								},

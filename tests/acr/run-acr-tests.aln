@@ -333,6 +333,8 @@
                                (cons "T60_RETIRE" (if (equal tier "O2 uring retire") "1" ""))
                                (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" (if (equal tier "O2 uring retire") "1000000" "")))
                          base-env))
+                ((equal name "t_w13d_linux_scale")
+                 (append (list (cons "ALIEN_ACR_IO_URING" "0") (cons "ALIEN_ACR_TC_CACHE" "0")) base-env))
                 ((equal tier "O2 old-pool=0")
                  (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "0") base-env))
                 (t base-env)))
@@ -340,7 +342,8 @@
                        (if (fx= workers 4) "cpu" "fair")))
          (args (cond
                  (flock-mode (list "--" flock-mode))
-                 ((or budget1-p t56-p t61-p r47-p t60-ring t66-tier w11c-p) (list "--gc-size" "65536"))
+                 ((or budget1-p t56-p t61-p r47-p t60-ring t66-tier w11c-p
+                      (and (equal name "t_w13d_linux_scale") (equal tier "O2"))) (list "--gc-size" "65536"))
                  (t nil)))
          (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1" "")
                    (if (or budget1-p t61-p t60-ring w11c-p) " GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
@@ -938,6 +941,7 @@
                                  "t_w9d_cblk_msg_leak"
                                  "t_w11b_scale_wake_n4"
                                  "t_w12d_scale_footprint"
+                                 "t_w13d_linux_scale"
                                  "t_w9b_runtime_perf"
                                  "t_w9a_sched_chain"
                                  "t_r48_acr_pfold_tree_spawn_args"
