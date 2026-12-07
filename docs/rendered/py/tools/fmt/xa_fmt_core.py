@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -224,6 +224,14 @@ def xaf_step_mode(c):
     else:
         return 1
 
+# True when s[i] starts the two-byte `,@` reader token before `end`. Like parse-lisp, the scanners consume it whole and
+# stay at a token start, so `,@|a b|` opens a |symbol| literal (a lone `@` would instead begin a plain atom).
+def xaf_splice_at_p(s: str, i: int, end: int) -> bool:
+    return (
+        al_bool(al_num_eq(al_at(s, i), 44)) and
+        (al_bool((al_wrap((i + 1)) < end)) and al_bool(al_num_eq(al_at(s, al_wrap((i + 1))), 64)))
+    )
+
 # Mode after consuming s[i,end). A `;` outside a literal skips to the end of its line. Mode 1 never survives a line end.
 def xaf_scan_mode(s, i, end, m, esc):
     if (i >= end):
@@ -248,6 +256,8 @@ def xaf_scan_mode(s, i, end, m, esc):
                 return None
             else:
                 return xaf_scan_mode(s, nl, end, None, None)
+        elif al_truthy(xaf_splice_at_p(s, i, end)):
+            return xaf_scan_mode(s, al_wrap((i + 2)), end, None, None)
         elif (al_eq(m, 1) and al_num_eq(c, 124)):
             return xaf_scan_mode(s, al_wrap((i + 1)), end, 1, None)
         else:
@@ -270,6 +280,8 @@ def xaf_line_has_cmt_loop(s, i, n, m, esc):
                 return xaf_line_has_cmt_loop(s, al_wrap((i + 1)), n, m, None)
         elif al_num_eq(c, 59):
             return True
+        elif al_truthy(xaf_splice_at_p(s, i, n)):
+            return xaf_line_has_cmt_loop(s, al_wrap((i + 2)), n, None, None)
         elif (al_eq(m, 1) and al_num_eq(c, 124)):
             return xaf_line_has_cmt_loop(s, al_wrap((i + 1)), n, 1, None)
         else:

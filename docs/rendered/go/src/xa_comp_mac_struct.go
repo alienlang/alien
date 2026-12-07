@@ -909,17 +909,32 @@ func xaContractResultNames(n any, idx any, acc any) any {
 
 // Emits a persistent vector update through the builtin closure, never the FBIP updater.
 // The predicate and nonempty guard make the same-element update total on valid input.
+// A `strbuf` has no `-ref`/`-set` pair and stays appendable when empty, so it is always cloned into a fresh builder
+// from a `strbuf-to-str` snapshot taken through the builtin closure (never the consuming FBIP `strbuf-to-str`).
 func xaCcCopyVec(v any, base any) any {
-	pred := alSym(alCat("__xa_b_", alCat(base, "p")))
-	lenop := alSym(alCat("__xa_b_", alCat(base, "-len")))
-	refop := alSym(alCat("__xa_b_", alCat(base, "-ref")))
-	setop := alSym(alCat("__xa_b_", alCat(base, "-set")))
-	idx := func() any { if alEqual(base, "vec") { return []any{alSym("if"), []any{alSym("__xa_b_fx>"), []any{lenop, v}, 1}, 1, 0} }; return 0 }()
-	return []any{
-		alSym("if"),
-		[]any{alSym("and"), []any{pred, v}, []any{alSym("__xa_b_fx>"), []any{lenop, v}, 0}},
-		[]any{alSym("__xa_b_funcall"), setop, v, idx, []any{refop, v, idx}},
-		v,
+	if alEqual(base, "strbuf") {
+		return []any{
+			alSym("if"),
+			[]any{alSym("__xa_b_strbufp"), v},
+			[]any{
+				alSym("__xa_b_strbuf-push-str!"),
+				[]any{alSym("__xa_b_strbuf-new"), 0},
+				[]any{alSym("__xa_b_funcall"), alSym("__xa_b_strbuf-to-str"), v},
+			},
+			v,
+		}
+	} else {
+		pred := alSym(alCat("__xa_b_", alCat(base, "p")))
+		lenop := alSym(alCat("__xa_b_", alCat(base, "-len")))
+		refop := alSym(alCat("__xa_b_", alCat(base, "-ref")))
+		setop := alSym(alCat("__xa_b_", alCat(base, "-set")))
+		idx := func() any { if alEqual(base, "vec") { return []any{alSym("if"), []any{alSym("__xa_b_fx>"), []any{lenop, v}, 1}, 1, 0} }; return 0 }()
+		return []any{
+			alSym("if"),
+			[]any{alSym("and"), []any{pred, v}, []any{alSym("__xa_b_fx>"), []any{lenop, v}, 0}},
+			[]any{alSym("__xa_b_funcall"), setop, v, idx, []any{refop, v, idx}},
+			v,
+		}
 	}
 }
 

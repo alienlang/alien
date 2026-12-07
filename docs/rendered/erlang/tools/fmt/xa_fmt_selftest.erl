@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 46 fns, 0 structs | 42 effectful]
-% effects: sys-exec=15
+% [Alien pure view (erlang) | 49 fns, 0 structs | 45 effectful]
+% effects: sys-exec=21
 -module(alien_mod).
 -export([xaf_check_comments_preserved/2, xaf_st_case/4, xaf_st_cmt_ok/3, xaf_st_parse_err/3, xaf_run_fold_self_tests/0, xaf_st_count_substr/4, xaf_st_disc_roundtrip/6, xaf_run_discover_self_tests/0, xaf_run_audit_regression_tests/0, xaf_st_atomic_guards/0, xaf_st_shebang_eof_stdout/0, xaf_run_wave2_typing_self_tests/0, xaf_run_n08_n09_self_tests/0, xaf_run_wave_t7_self_tests/0, xaf_run_wave_t9a_self_tests/0, xaf_run_wave_t9b_self_tests/0, xaf_run_wave_t9c_self_tests/0, xaf_run_wave_t11_self_tests/0, xaf_st_t11_types/0, xaf_st_t11_supertraits/0, xaf_st_t11_param_impls/0, xaf_st_t11_headers/0, xaf_st_t11_idempotence/0, xaf_st_t11_impl_members/0, xaf_run_wave_t12_self_tests/0, xaf_run_self_test/0]).
 
@@ -30,16 +30,19 @@ xaf_collect_cmts_loop(S, I, N, Acc) ->
                         true -> xaf_collect_cmts_loop(S, End_1, N, Acc);
                         false -> lists:reverse(Acc)
                     end;
-                    false -> End_2 = bytes_scan_atom(S, P),
-                    xaf_collect_cmts_loop(
-                        S,
-                        case (P =:= End_2) of
-                            true -> al_wrap((P + 1));
-                            false -> End_2
-                        end,
-                        N,
-                        Acc
-                    )
+                    false -> case al_truthy(xaf_splice_at_p(S, P, N)) of
+                        true -> xaf_collect_cmts_loop(S, al_wrap((P + 2)), N, Acc);
+                        false -> End_2 = bytes_scan_atom(S, P),
+                        xaf_collect_cmts_loop(
+                            S,
+                            case (P =:= End_2) of
+                                true -> al_wrap((P + 1));
+                                false -> End_2
+                            end,
+                            N,
+                            Acc
+                        )
+                    end
                 end
             end
     end.
@@ -72,14 +75,18 @@ xaf_st_case(Name, Src, Expected, Flags) ->
             false -> case (not al_truthy(xaf_check_comments_preserved(Src, Out))) of
                 true -> print(("[FAIL] " ++ Name ++ ": comment mismatch")),
                 nil;
-                false -> {values, Ok2, Chg2, Out2} = xaf_format_source(Out, Flags),
-                case ((Ok2 =:= nil orelse Ok2 =:= []) orelse (not (Out2 =:= Out))) of
-                    true ->
-                        print(("[FAIL] " ++ Name ++ ": not idempotent\n" ++ Out2)),
-                        nil;
-                    false ->
-                        print(("  [PASS] " ++ Name)),
-                        true
+                false -> case (not ((not al_truthy(Chg)) =:= (Src =:= Out))) of
+                    true -> print(("[FAIL] " ++ Name ++ ": change flag disagrees with the output bytes")),
+                    nil;
+                    false -> {values, Ok2, Chg2, Out2} = xaf_format_source(Out, Flags),
+                    case ((Ok2 =:= nil orelse Ok2 =:= []) orelse al_truthy(Chg2) orelse (not (Out2 =:= Out))) of
+                        true ->
+                            print(("[FAIL] " ++ Name ++ ": not idempotent\n" ++ Out2)),
+                            nil;
+                        false ->
+                            print(("  [PASS] " ++ Name)),
+                            true
+                    end
                 end
             end
         end
@@ -97,7 +104,7 @@ xaf_st_cmt_ok(Name, Src, Flags) ->
             true -> print(("[FAIL] " ++ Name ++ ": comment mismatch\n  got:\n" ++ Out)),
             nil;
             false -> {values, Ok2, Chg2, Out2} = xaf_format_source(Out, Flags),
-            case ((Ok2 =:= nil orelse Ok2 =:= []) orelse (not (Out2 =:= Out))) of
+            case ((Ok2 =:= nil orelse Ok2 =:= []) orelse al_truthy(Chg2) orelse (not (Out2 =:= Out))) of
                 true ->
                     print(("[FAIL] " ++ Name ++ ": not idempotent\n  out1:\n" ++ Out ++ "\n  out2:\n" ++ Out2)),
                     nil;
@@ -2511,6 +2518,200 @@ xaf_run_wave_t12_self_tests() ->
         xaf_st_t12_review_regress()
     ).
 
+%% Regression: on a mis-indented file `--check` exits 1, `-i` writes exactly the stdout output, and `--check` then passes.
+% local
+% !caps: (!io !fs !exec)
+xaf_st_indent_cli() ->
+    D0 = sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/xaf_in.XXXXXX\") && printf %s \"$d\""
+        ],
+        ""
+    ),
+    D = al_nth(1, D0),
+    Self = sys_readlink("/proc/self/exe"),
+    F = (D ++ "/mis.aln"),
+    _W = write_file(F, "(module m\n(def g ()\n        1))\n"),
+    RCheck = sys_exec([Self, "--check", F], ""),
+    ROut = sys_exec([Self, F], ""),
+    RFix = sys_exec([Self, "-i", F], ""),
+    Fixed = read_file(F),
+    RAgain = sys_exec([Self, "--check", F], ""),
+    _Rm = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; rm -rf -- \"$1\"", "_", D], ""),
+    Ok = ((al_nth(0, D0) =:= 0) andalso
+        (al_nth(0, RCheck) =:= 1) andalso
+        (string_find(al_nth(1, RCheck), "[DIFF]", 0) >= 0) andalso
+        (al_nth(0, ROut) =:= 0) andalso
+        (al_nth(1, ROut) =:= "(module m\n  (def g ()\n    1))\n") andalso
+        (al_nth(0, RFix) =:= 0) andalso
+        (Fixed =:= al_nth(1, ROut)) andalso
+        (al_nth(0, RAgain) =:= 0)),
+    print(
+        (case al_truthy(Ok) of
+            true -> "  [PASS] ";
+            false -> "[FAIL] "
+        end ++ "indent-cli-check-exit-1-and-in-place-matches-stdout")
+    ),
+    Ok.
+
+%% Regression (`--check` passed mis-indented files): every mode canonicalizes structural indentation, moving top-level
+%% forms, module bodies and definition bodies to the emitter's columns while header continuations, deeper layout and
+%% the bytes of multi-line literals stay as written, in small files and in large streamed ones.
+% local
+% !caps: (!io !fs !exec)
+xaf_st_indent_canon() ->
+    All = al_vec([true, true, true, true, nil, nil]),
+    Big = xaf_st_repeat(300, "(def pad (x)\n  (list x x))\n", nil),
+    xaf_all_pass(
+        xaf_st_case("indent-def-body-over-indented", "(def f ()\n        1)\n", "(def f ()\n  1)\n", All),
+        xaf_st_case(
+            "indent-module-items-and-docblock-at-column-0",
+            "(module m\n;; Doc.\n(def- g ((x i64)) -> bool\n  (fx> x 0)))\n",
+            "(module m\n  ;; Doc.\n  (def- g ((x i64)) -> bool\n    (fx> x 0)))\n",
+            All
+        ),
+        xaf_st_case(
+            "indent-module-def-body-over-indented",
+            "(module m\n  (def- k ((s str)) -> bool\n            (and (p s) (q s))))\n",
+            "(module m\n  (def- k ((s str)) -> bool\n    (and (p s) (q s))))\n",
+            All
+        ),
+        xaf_st_case(
+            "indent-top-level-form-and-comment",
+            "  ;; Note.\n  (def f () 1)\n\n   (def g ()\n     2)\n",
+            ";; Note.\n(def f () 1)\n\n(def g ()\n  2)\n",
+            All
+        ),
+        xaf_st_case(
+            "indent-shifted-module-carries-its-definitions",
+            "  (module m\n    (def f ()\n      1))\n",
+            "(module m\n  (def f ()\n    1))\n",
+            All
+        ),
+        xaf_st_case(
+            "indent-shift-keeps-inner-layout-and-literal-bytes",
+            "(def f ()\n      (list \"a\n  b\"\n            2))\n",
+            "(def f ()\n  (list \"a\n  b\"\n        2))\n",
+            All
+        ),
+        xaf_st_case(
+            "indent-def-comments-and-defmacro-body",
+            "(defmacro m (x)\n      x)\n(def f ()\n      ;; Lead.\n  1\n    ;; Trail.\n  )\n",
+            "(defmacro m (x)\n  x)\n(def f ()\n  ;; Lead.\n  1\n  ;; Trail.\n  )\n",
+            All
+        ),
+        xaf_st_unchanged(
+            "indent-header-continuations-and-deeper-layout-kept",
+            "(def f ((a i64)\n       (b i64))\n    -> i64 !io\n  (if (fx> a b)\n        a\n     b))\n",
+            All
+        ),
+        xaf_st_case(
+            "indent-then-flatten",
+            "(def f ()\n      (let ((a 1))\n        (let ((b 2))\n          (+ a b))))\n",
+            "(def f ()\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n",
+            All
+        ),
+        xaf_st_case_with_prefix(
+            "indent-streamed-large-file",
+            Big,
+            "(def h ()\n   (list 1 2))\n",
+            "(def h ()\n  (list 1 2))\n",
+            All
+        ),
+        xaf_st_indent_cli()
+    ).
+
+%% Regression (review of the Section 5c pass): `,@` is one reader token, so a following bar opens a |symbol| literal. The
+%% raw scanners read `@|` as a plain atom, so re-indenting rewrote multi-line literal bytes after `,@|...|` (also when a
+%% flatten moved such a span), and a `;` inside `,@|a;b|` read as a comment (paren breaks, false comment drift).
+% local
+% !caps: (!io !fs !exec)
+xaf_st_splice_literals() ->
+    All = al_vec([true, true, true, true, nil, nil]),
+    xaf_all_pass(
+        xaf_st_case(
+            "splice-bar-literal-reindent-keeps-literal-bytes",
+            "(def f ()\n      `(list ,@|foo\n    bar|))\n",
+            "(def f ()\n  `(list ,@|foo\n    bar|))\n",
+            All
+        ),
+        xaf_st_case(
+            "splice-bar-quote-does-not-desync-later-string",
+            "(def f ()\n      `(list ,@|a \"|)\n      \"real\n    string\")\n",
+            "(def f ()\n  `(list ,@|a \"|)\n  \"real\n    string\")\n",
+            All
+        ),
+        xaf_st_case(
+            "splice-bar-semicolon-is-not-a-comment-cond",
+            "(def f (x) (if x `(,@|a;b|) (if (not x) 1 2)))\n",
+            "(def f (x)\n  (cond\n    (x `(,@|a;b|))\n    ((not x) 1)\n    (t 2)))\n",
+            All
+        ),
+        xaf_st_case(
+            "splice-bar-semicolon-is-not-a-comment-letstar",
+            "(def f () (let ((x `(list ,@|a;b|))) (let ((y 1)) x)))\n",
+            "(def f ()\n  (let* ((x `(list ,@|a;b|))\n         (y 1))\n    x))\n",
+            All
+        ),
+        xaf_st_case(
+            "splice-bar-literal-survives-flatten-move",
+            "(def f ()\n  (let ((a 1))\n    (let ((b `(,@|x\n  y|)))\n      (list a b))))\n",
+            "(def f ()\n  (let* ((a 1)\n         (b `(,@|x\n  y|)))\n    (list a b)))\n",
+            All
+        ),
+        begin
+            Ok = case (xaf_scan_mode(",@|foo", 0, 6, nil, nil) =:= 124) of
+                true ->
+                    case al_null(xaf_scan_mode("a,@|f|", 0, 6, nil, nil)) of
+                        true ->
+                            case al_null(xaf_scan_mode(", @|foo", 0, 7, nil, nil)) of
+                                true ->
+                                    case al_null(xaf_scan_mode("a@|foo", 0, 6, nil, nil)) of
+                                        true ->
+                                            case al_null(xaf_line_has_cmt_loop("`(,@|a;b|)", 0, 10, nil, nil)) of
+                                                true ->
+                                                    case al_truthy(xaf_line_has_cmt_loop("`(,@a ;b", 0, 8, nil, nil)) of
+                                                        true ->
+                                                            (xaf_collect_cmts_loop("`(,@|a;b|) ; real", 0, 17, nil) =:= ["; real"]);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            print(
+                (case al_truthy(Ok) of
+                    true -> "  [PASS] ";
+                    false -> "[FAIL] "
+                end ++ "splice-token-raw-scanners-match-reader")
+            ),
+            Ok
+        end,
+        begin
+            Ok_1 = case al_truthy(xaf_ind_same_forms_p("(a\n      b)", "(a\n  b)")) of
+                true ->
+                    ((not al_truthy(xaf_ind_same_forms_p("(f |a\n  b|)", "(f |a\nb|)"))) andalso
+                        (not al_truthy(xaf_ind_same_forms_p("(f \"a\n  b\")", "(f \"a\nb\")"))));
+                false -> nil
+            end,
+            print(
+                (case al_truthy(Ok_1) of
+                    true -> "  [PASS] ";
+                    false -> "[FAIL] "
+                end ++ "indent-normalize-one-reader-backstop")
+            ),
+            Ok_1
+        end
+    ).
+
 %% Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 % !caps: (!io !fs !exec !try)
 xaf_run_self_test() ->
@@ -2518,6 +2719,8 @@ xaf_run_self_test() ->
         xaf_st_core_rewrites(),
         xaf_st_core_scoping(),
         xaf_st_core_reader(),
+        xaf_st_indent_canon(),
+        xaf_st_splice_literals(),
         xaf_st_atomic_guards(),
         xaf_st_shebang_eof_stdout(),
         xaf_st_cli_discovery_modes(),
@@ -2537,7 +2740,7 @@ xaf_run_self_test() ->
     ),
     case al_truthy(Ok) of
         true ->
-            print("[PASS] alien-fmt self-test: 281/281 cases passed"),
+            print("[PASS] alien-fmt self-test: 299/299 cases passed"),
             0;
         false ->
             print("[FAIL] alien-fmt self-test failed"),
@@ -2600,4 +2803,8 @@ al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}
     catch _:Reason -> {al_vec, [err, Reason]}
     end.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

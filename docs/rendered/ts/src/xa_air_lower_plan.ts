@@ -4308,7 +4308,11 @@ export function xaAirLStepSwArm(armBlks: unknown, defB: unknown, defBody: unknow
   }
 }
 
-/** Lower a planned fast-path `case`: partition by scrutinee tag into symbol PHF, fixnum switch/BST, and remaining chain. */
+/**
+ * Lower a planned fast-path `case`: partition by scrutinee tag into symbol PHF, fixnum switch/BST, and remaining chain.
+ * The symbol branch tests `h.is (kind symbol)`, so a constant scrutinee such as an inlined `nil` folds it away instead
+ * of leaving the symbol name loads in a dead block that the AIR verifier rejects.
+ */
 export function xaAirLEmitCasePlan(subj: unknown, plan: unknown, env: unknown, inTail: unknown, wantMv: unknown, kstk: unknown, st: unknown): unknown {
   const arms = nth(0n, plan);
   const defBody = nth(1n, plan);
@@ -4337,7 +4341,7 @@ export function xaAirLEmitCasePlan(subj: unknown, plan: unknown, env: unknown, i
     const chkB = head(brc);
     const wr = xaAirLEmit1("csw", "i64", "l.val.bits", [[sym("var"), subj]], tail(brc));
     const tgr = xaAirLEmit1("cstg", "i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7n]], tail(wr));
-    const iss = xaAirLEmit1("cssm", "b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 3n]], tail(tgr));
+    const iss = xaAirLEmit1("cssm", "b1", "h.is", [[sym("imm-kind"), "symbol"], [sym("var"), subj]], tail(tgr));
     const sa = xaAirLCloseBlk(xaAirLBrTerm(head(iss), symB, chkB, tail(iss)), tail(iss));
     const sb = xaAirLSymcaseEmit(symB, subj, symSpec, abMap, defB, sa);
     const sc = xaAirLOpenBlkMut(chkB, null, null, sb);
