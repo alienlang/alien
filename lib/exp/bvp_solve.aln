@@ -182,11 +182,15 @@
         (lob/bvp-eval-hermite-many (bvpsolution-mesh s) (bvpsolution-y s) (bvpsolution-f s)
           (bvpsolution-n s) xqs limits))))
 
+  ;; Private unboxed magnitude, expanded inline as max(x, -x), which compiles to a branchless maxsd instead of a
+  ;; sign branch that mispredicts on mixed-sign data (-0.0 maps to +0.0: callers only compare or scale it).
+  (defmacro abs-f64 (x) `(let* ((bs-a# ,x) (bs-n# (f64- 0.0 bs-a#))) (if (f64> bs-a# bs-n#) bs-a# bs-n#)))
+
   ;; Scans v[i..end-1] for maximum absolute value without cross-module f64 boxing.
   (def- vec-max-abs ((v f64-vec) (i i64) (end i64) (acc f64)) -> f64
     (if (fx>= i end) acc
       (let* ((x (f64-vec-ref v i))
-             (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+             (ax (abs-f64 x)))
         (vec-max-abs v (fx+ i 1) end (if (f64> ax acc) ax acc)))))
 
   ;; Accumulates sum of (v[i] / scale)^2 for overflow-safe Euclidean norm calculation.
@@ -210,9 +214,9 @@
       (t (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
                 (idx (fx+ (fx* blk n) j))
                 (fmj (f64-vec-ref fm idx))
-                (afm (if (f64< fmj 0.0) (f64- 0.0 fmj) fmj))
+                (afm (abs-f64 fmj))
                 (rj (f64* 1.5 (f64-vec-ref res idx)))
-                (arj (if (f64< rj 0.0) (f64- 0.0 rj) rj))
+                (arj (abs-f64 rj))
                 (err (f64/ arj (f64* h (f64+ 1.0 afm)))))
            (max-colloc-err x res fm blk (fx+ j 1) m n (if (f64> err acc) err acc))))))
 

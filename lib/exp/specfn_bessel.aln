@@ -32,33 +32,48 @@
   ;; Carries a numeric failure through private kernels without throwing.
   (def- invalid () -> f64 (f64/ 0.0 0.0))
 
+  ;; The scalar helpers below mirror exp.stats_num bit for bit as raw f64 calls: its exported helpers take boxed
+  ;; arguments, so each call from a kernel would allocate. Returns |x| (NaN and -0.0 pass through unchanged).
+  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Larger of two values; y when x is NaN.
+  (def- fmax ((x f64) (y f64)) -> f64 (if (f64> x y) x y))
+
+  ;; True when x is neither NaN nor infinite.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Wraps a finite value in Ok and anything else in the shared non-finite error.
+  (def- finite-result ((x f64)) -> (r/Result f64 str)
+    (if (finite? x) (r/Ok x) (r/Err "non-finite numerical result")))
+
   ;; Reduces first, so integer and half-integer orders reflect exactly.
   (def- sincospi ((v f64) (k i64)) -> (values f64 f64)
     (let* ((s (if (fx= (fxand k 1) 0) 1.0 -1.0)) (a (f64* 3.141592653589793 v)))
-      (if (f64= (n/abs v) 0.5) (values (if (f64< v 0.0) (f64* -1.0 s) s) 0.0)
+      (if (f64= (fabs v) 0.5) (values (if (f64< v 0.0) (f64* -1.0 s) s) 0.0)
         (values (f64* s (m/sin a)) (f64* s (m/cos a))))))
 
   ;; Uses a local series when sinh(t)/t would otherwise cancel at zero.
   (def- sinhc ((x f64)) -> f64
-    (if (f64< (n/abs x) 0.03125)
-      (let ((z (n/square x)))
+    (if (f64< (fabs x) 0.03125)
+      (let ((z (f64* x x)))
         (f64+ 1.0 (f64* z (f64+ 0.16666666666666666 (f64* z (f64+ 0.008333333333333333
           (f64* z (f64+ 0.0001984126984126984 (f64* z 2.7557319223985893e-6)))))))))
       (f64/ (f64- (m/exp x) (m/exp (f64* -1.0 x))) (f64* 2.0 x))))
 
   ;; Evaluates the even and odd parts of log Gamma(1+v) without subtracting nearby Gamma values.
   (def- lgamma-parts ((v f64)) -> (values f64 f64)
-    (let ((z (n/square v))) (values (f64* z (lgamma-even z)) (lgamma-odd z))))
+    (let ((z (f64* v v))) (values (f64* z (lgamma-even z)) (lgamma-odd z))))
 
-  ;; Sums the Temme order-centered series for Y or K and its adjacent order.
-  (def- temme-sum ((v2 f64) (x2 f64) (e f64) (k f64) (f f64) (p f64) (q f64) (c f64)
-                    (a f64) (b f64) (v f64)) -> (values f64 f64)
-    (let* ((ff (f64/ (f64+ (f64* k f) (f64+ p q)) (f64- (n/square k) v2)))
+  ;; Sums the Temme order-centered series for Y or K and its adjacent order. The seven loop-carried terms lead
+  ;; the parameter list, so they stay in raw f64 registers; v^2, +-x^2/4, e and v are invariant.
+  (def- temme-sum ((k f64) (f f64) (p f64) (q f64) (c f64) (a f64) (b f64)
+                    (v2 f64) (x2 f64) (e f64) (v f64)) -> (values f64 f64)
+    (let* ((ff (f64/ (f64+ (f64* k f) (f64+ p q)) (f64- (f64* k k) v2)))
            (pp (f64/ p (f64- k v))) (qq (f64/ q (f64+ k v)))
            (g (f64+ ff (f64* e qq))) (h (f64- pp (f64* k g))) (cc (f64* c (f64/ x2 k)))
            (aa (f64+ a (f64* cc g))) (bb (f64+ b (f64* cc h))))
-      (if (or (ieee/f64-ge k 28.0) (and (ieee/f64-ge k 4.0) (f64= a aa) (f64= b bb))) (values aa bb)
-        (temme-sum v2 x2 e (f64+ k 1.0) ff pp qq cc aa bb v))))
+      (if (or (f64> k 28.0) (f64= k 28.0) (and (or (f64> k 4.0) (f64= k 4.0)) (f64= a aa) (f64= b bb))) (values aa bb)
+        (temme-sum (f64+ k 1.0) ff pp qq cc aa bb v2 x2 e v))))
 
   ;; Initializes Temme's recurrence with a stable difference of order-reflected series.
   (def- temme ((v f64) (x f64) (modified bool)) -> (values f64 f64)
@@ -67,7 +82,7 @@
              (a (f64* v d))
              (sv (m/sin (f64* 3.141592653589793 v)))
              (hv (m/sin (f64* 1.5707963267948966 v)))
-             (s (if (f64< (n/abs v) 1e-10) 0.3183098861837907 (f64/ v sv)))
+             (s (if (f64< (fabs v) 1e-10) 0.3183098861837907 (f64/ v sv)))
              (fac (if modified 0.5 s))
              (z (if modified ev (f64* -1.0 ev)))
              (p (f64* fac (m/exp (f64+ z a))))
@@ -76,80 +91,90 @@
              (e
                (cond
                  (modified 0.0)
-                 ((f64< (n/abs v) 1e-10) (f64* 4.934802200544679 v))
-                 (t (f64/ (f64* 2.0 (n/square hv)) v))))
+                 ((f64< (fabs v) 1e-10) (f64* 4.934802200544679 v))
+                 (t (f64/ (f64* 2.0 (f64* hv hv)) v))))
              (g (f64+ f (f64* e q)))
-             (xx (n/square (f64* 0.5 x))))
-        (bind ((g0 f64) (h0 f64)) (temme-sum (n/square v) (if modified xx (f64* -1.0 xx)) e 1.0 f p q 1.0 g p v)
+             (hx (f64* 0.5 x))
+             (xx (f64* hx hx)))
+        (bind ((g0 f64) (h0 f64)) (temme-sum 1.0 f p q 1.0 g p (f64* v v) (if modified xx (f64* -1.0 xx)) e v)
           (let ((s0 (if modified (m/exp x) -1.0)))
             (values (f64* s0 g0) (f64/ (f64* (f64* 2.0 s0) h0) x)))))))
 
-  ;; Protects a continued-fraction reciprocal without perturbing any ordinary term.
-  (def- nz ((x f64)) -> f64 (if (f64= x 0.0) 1e-150 x))
-
   ;; Modified Lentz evaluation of CF1 (ratio of adjacent regular functions).
-  ;; The bound includes the slow modified-I fraction near x = 24 + v^2, v <= 4096.
+  ;; The bound includes the slow modified-I fraction near x = 24 + v^2, v <= 4096. A zero denominator becomes
+  ;; 1e-150, protecting each reciprocal without perturbing any ordinary term.
   (def- cf1 ((v f64) (dx f64) (bsgn f64) (k f64) (c f64) (d f64) (f f64) (sgn f64)) -> (values f64 f64)
-    (let* ((b (f64* dx (f64+ v k))) (cc (nz (f64+ b (f64/ bsgn c))))
-           (dd (f64/ 1.0 (nz (f64+ b (f64* bsgn d))))) (u (f64* cc dd))
-           (ff (f64* f u)) (s (if (f64< dd 0.0) (f64* -1.0 sgn) sgn)))
+    (let* ((b (f64* dx (f64+ v k))) (c0 (f64+ b (f64/ bsgn c))) (cc (if (f64= c0 0.0) 1e-150 c0))
+           (d0 (f64+ b (f64* bsgn d))) (dd (f64/ 1.0 (if (f64= d0 0.0) 1e-150 d0))) (u (f64* cc dd))
+           (ff (f64* f u)) (s (if (f64< dd 0.0) (f64* -1.0 sgn) sgn)) (du (f64- u 1.0)))
       (cond
-        ((f64< (n/abs (f64- u 1.0)) 4.45e-16) (values (f64* bsgn ff) s))
-        ((ieee/f64-ge k 65536.0) (values (invalid) s))
+        ((and (f64< du 4.45e-16) (f64> du -4.45e-16)) (values (f64* bsgn ff) s))
+        ((or (f64> k 65536.0) (f64= k 65536.0)) (values (invalid) s))
         (t (cf1 v dx bsgn (f64+ k 1.0) cc dd ff s)))))
 
-  ;; Multiplies two complex numbers using four separate rounded products.
-  (def- cmul ((a f64) (b f64) (c f64) (d f64)) -> (values f64 f64)
-    (values (f64- (f64* a c) (f64* b d)) (f64+ (f64* a d) (f64* b c))))
-
-  ;; Uses complex Lentz updates for H'/H, starting with the first real numerator.
-  (def- cf2-jy ((v2 f64) (bx f64) (k f64) (cr f64) (ci f64) (dr f64) (di f64) (p f64) (q f64)) -> (values f64 f64)
-    (let* ((a (f64- (n/square (f64- k 0.5)) v2)) (by (f64* 2.0 k))
-           (rr (f64/ a (f64+ (n/square cr) (n/square ci))))
+  ;; Uses complex Lentz updates for H'/H, starting with the first real numerator. Each complex product
+  ;; (a+bi)(c+di) is formed inline from four separately rounded products, ac-bd and ad+bc. The loop-carried
+  ;; terms lead the parameter list (raw f64 registers); the invariant bx and v^2 follow.
+  (def- cf2-jy ((k f64) (cr f64) (ci f64) (dr f64) (di f64) (p f64) (q f64) (bx f64) (v2 f64)) -> (values f64 f64)
+    (let* ((km (f64- k 0.5)) (a (f64- (f64* km km) v2)) (by (f64* 2.0 k))
+           (rr (f64/ a (f64+ (f64* cr cr) (f64* ci ci))))
            (c (f64+ bx (f64* cr rr))) (c0 (f64- by (f64* ci rr)))
            (d (f64+ bx (f64* a dr))) (d0 (f64+ by (f64* a di)))
-           (dn (f64+ (n/square d) (n/square d0))) (dd (f64/ d dn)) (dd0 (f64/ (f64* -1.0 d0) dn)))
-      (bind ((u f64) (w f64)) (cmul c c0 dd dd0)
-        (bind ((pp f64) (qq f64)) (cmul p q u w)
-          (cond
-            ((f64< (f64+ (n/abs (f64- u 1.0)) (n/abs w)) 4.45e-16) (values pp qq))
-            ((ieee/f64-ge k 512.0) (values (invalid) (invalid)))
-            (t (cf2-jy v2 bx (f64+ k 1.0) c c0 dd dd0 pp qq)))))))
+           (dn (f64+ (f64* d d) (f64* d0 d0))) (dd (f64/ d dn)) (dd0 (f64/ (f64* -1.0 d0) dn))
+           (u (f64- (f64* c dd) (f64* c0 dd0))) (w (f64+ (f64* c dd0) (f64* c0 dd)))
+           (pp (f64- (f64* p u) (f64* q w))) (qq (f64+ (f64* p w) (f64* q u)))
+           (du (f64- u 1.0)))
+      (cond
+        ((f64< (f64+ (if (f64< du 0.0) (f64- 0.0 du) du) (if (f64< w 0.0) (f64- 0.0 w) w)) 4.45e-16) (values pp qq))
+        ((or (f64> k 512.0) (f64= k 512.0)) (values (invalid) (invalid)))
+        (t (cf2-jy (f64+ k 1.0) c c0 dd dd0 pp qq bx v2)))))
 
   ;; Normalizes the two real solutions using the complex logarithmic derivative and Wronskian.
   (def- jy-normalize ((v f64) (x f64) (p f64) (q f64)) -> (values f64 f64 f64 f64)
     (bind ((f f64) (sg f64)) (cf1 v (f64/ 2.0 x) -1.0 1.0 1e-150 0.0 1e-150 1.0)
       (let* ((d (f64- (f64/ v x) p)) (g (f64/ (f64- f d) q))
-             (scale (n/max-f 1.0 (n/abs g))) (a (f64/ 1.0 scale)) (b (f64/ g scale))
-             (j0 (f64* sg (f64sqrt (f64/ (f64/ 0.6366197723675814 x) (f64* q (f64+ (n/square a) (n/square b)))))))
+             (scale (fmax 1.0 (fabs g))) (a (f64/ 1.0 scale)) (b (f64/ g scale))
+             (j0 (f64* sg (f64sqrt (f64/ (f64/ 0.6366197723675814 x) (f64* q (f64+ (f64* a a) (f64* b b)))))))
              (j (f64* a j0)) (y (f64* b j0)))
         (values j (f64* f j) y (f64- (f64* d y) (f64* q j))))))
 
-  ;; Takes the first complex CF2 step separately, since its numerator is imaginary.
+  ;; Takes the first complex CF2 step separately, since its numerator is imaginary. The product (p+i)(u+wi) has
+  ;; unit imaginary part, so 1*w and 1*u are exact and drop out.
   (def- jy-steed ((v f64) (x f64)) -> (values f64 f64 f64 f64)
-    (let* ((a (f64/ (f64- 0.25 (n/square v)) x)) (p (f64/ -0.5 x)) (b (f64* 2.0 x))
-           (s (f64/ a (f64+ 1.0 (n/square p)))) (cr (f64+ b s)) (ci (f64+ 2.0 (f64* p s)))
-           (dn (f64+ (n/square b) 4.0)) (dr (f64/ b dn)) (di (f64/ -2.0 dn)))
-      (bind ((u f64) (w f64)) (cmul cr ci dr di)
-        (bind ((p0 f64) (q0 f64)) (cmul p 1.0 u w)
-          (bind ((pp f64) (qq f64)) (cf2-jy (n/square v) b 2.0 cr ci dr di p0 q0)
-            (jy-normalize v x pp qq))))))
+    (let* ((vv (f64* v v)) (a (f64/ (f64- 0.25 vv) x)) (p (f64/ -0.5 x)) (b (f64* 2.0 x))
+           (s (f64/ a (f64+ 1.0 (f64* p p)))) (cr (f64+ b s)) (ci (f64+ 2.0 (f64* p s)))
+           (dn (f64+ (f64* b b) 4.0)) (dr (f64/ b dn)) (di (f64/ -2.0 dn))
+           (u (f64- (f64* cr dr) (f64* ci di))) (w (f64+ (f64* cr di) (f64* ci dr)))
+           (p0 (f64- (f64* p u) w)) (q0 (f64+ (f64* p w) u)))
+      (bind ((pp f64) (qq f64)) (cf2-jy 2.0 cr ci dr di p0 q0 b vv)
+        (jy-normalize v x pp qq))))
 
-  ;; Sums the Hankel (or modified large-x) coefficients before they begin diverging.
-  (def- asym-series ((mu f64) (ix f64) (mode i64) (k i64) (t0 f64) (p f64) (q f64)) -> (values f64 f64)
-    (let* ((a (f64- (f64* 2.0 (f64 k)) 1.0)) (b (f64* t0 (f64* (f64/ (f64- mu (n/square a)) (f64 k)) ix)))
-           (w (if (or (fx= mode 1) (and (fx= mode 0) (fx= (fxand k 1) 0))) (f64* -1.0 b) b)))
-      (cond
-        ((or (fx> k 64) (f64> (n/abs b) (n/abs t0))) (values p q))
-        (t (let* ((odd (and (fx= mode 0) (fx= (fxand k 1) 1)))
-                  (pp (if odd p (f64+ p w))) (qq (if odd (f64+ q w) q)))
-             (if (f64< (n/abs b) 9e-19) (values pp qq) (asym-series mu ix mode (fx+ k 1) w pp qq)))))))
+  ;; Sums one half of the Hankel coefficients before they begin diverging: the odd-k terms (Q) when odd-p, else
+  ;; the even-k terms (P), with t_k = t_(k-1) (mu - (2k-1)^2) / (8kx), negated at even k. Both halves run the
+  ;; same term recurrence and stopping rule, so two single-sum passes reproduce the joint (P, Q) sweep exactly
+  ;; while each running sum stays a raw f64 result.
+  (def- hankel-sum ((mu f64) (ix f64) (odd-p bool) (k i64) (t0 f64) (p f64)) -> f64
+    (let* ((kf (f64 k)) (a (f64- (f64* 2.0 kf) 1.0)) (b (f64* t0 (f64* (f64/ (f64- mu (f64* a a)) kf) ix)))
+           (ab (if (f64< b 0.0) (f64- 0.0 b) b)))
+      (if (or (fx> k 64) (f64> ab (if (f64< t0 0.0) (f64- 0.0 t0) t0))) p
+        (let* ((odd (fx= (fxand k 1) 1)) (w (if odd b (f64* -1.0 b)))
+               (pp (if (if odd odd-p (not odd-p)) (f64+ p w) p)))
+          (if (f64< ab 9e-19) pp (hankel-sum mu ix odd-p (fx+ k 1) w pp))))))
+
+  ;; Sums the modified-Bessel large-x coefficients (every term negated for I, none for K) under the same
+  ;; recurrence and stopping rule as hankel-sum.
+  (def- ik-sum ((mu f64) (ix f64) (neg bool) (k i64) (t0 f64) (p f64)) -> f64
+    (let* ((kf (f64 k)) (a (f64- (f64* 2.0 kf) 1.0)) (b (f64* t0 (f64* (f64/ (f64- mu (f64* a a)) kf) ix)))
+           (ab (if (f64< b 0.0) (f64- 0.0 b) b)))
+      (if (or (fx> k 64) (f64> ab (if (f64< t0 0.0) (f64- 0.0 t0) t0))) p
+        (let* ((w (if neg (f64* -1.0 b) b)) (pp (f64+ p w)))
+          (if (f64< ab 9e-19) pp (ik-sum mu ix neg (fx+ k 1) w pp))))))
 
   ;; Applies the Hankel correction to a sine and cosine already rotated by the order offset.
   (def- hankel-order ((v f64) (x f64) (s f64) (c f64)) -> (values f64 f64)
-    (let ((a (f64/ 0.7978845608028654 (f64sqrt x))))
-      (bind ((p f64) (q f64)) (asym-series (n/square (f64* 2.0 v)) (f64/ 0.125 x) 0 1 1.0 1.0 0.0)
-        (values (f64* a (f64- (f64* p c) (f64* q s))) (f64* a (f64+ (f64* p s) (f64* q c)))))))
+    (let* ((a (f64/ 0.7978845608028654 (f64sqrt x))) (tv (f64* 2.0 v)) (mu (f64* tv tv)) (ix (f64/ 0.125 x))
+           (p (hankel-sum mu ix nil 1 1.0 1.0)) (q (hankel-sum mu ix t 1 1.0 0.0)))
+      (values (f64* a (f64- (f64* p c) (f64* q s))) (f64* a (f64+ (f64* p s) (f64* q c))))))
 
   ;; Rotates sin(x),cos(x) by the order offset without subtracting nearly equal large angles.
   (def- hankel-phase ((v f64) (sx f64) (cx f64)) -> (values f64 f64)
@@ -159,12 +184,12 @@
   ;; Selects a stable pair at the base order before any order recurrence.
   (def- jy-base ((v f64) (x f64)) -> (values f64 f64 f64 f64)
     (cond
-      ((ieee/f64-ge x 24.0)
+      ((or (f64> x 24.0) (f64= x 24.0))
        (bind ((s f64) (c f64)) (hankel-phase v (m/sin x) (m/cos x))
          (bind ((j f64) (y f64)) (hankel-order v x s c)
            (bind ((a f64) (b f64)) (hankel-order (f64+ v 1.0) x (f64* -1.0 c) s)
              (values j a y b)))))
-      ((ieee/f64-le x 2.0)
+      ((or (f64< x 2.0) (f64= x 2.0))
        (bind ((a f64) (b f64)) (temme v x nil) (values 0.0 0.0 a b)))
       (t (jy-steed v x))))
 
@@ -172,7 +197,7 @@
   (def- forward ((v f64) (dx f64) (sg f64) (left i64) (a f64) (b f64) (e i64)) -> (values f64 f64 i64)
     (cond
       ((fx= left 0) (values a b e))
-      ((f64> (n/abs b) 1e140) (forward v dx sg left (f64* a 7.458340731200207e-155) (f64* b 7.458340731200207e-155) (fx+ e 512)))
+      ((or (f64> b 1e140) (f64< b -1e140)) (forward v dx sg left (f64* a 7.458340731200207e-155) (f64* b 7.458340731200207e-155) (fx+ e 512)))
       (t (forward (f64+ v 1.0) dx sg (fx- left 1) b (f64+ (f64* (f64* v dx) b) (f64* sg a)) e))))
 
   ;; Computes positive-order J,Y mantissas and the scale shared by Y and its neighbor.
@@ -180,7 +205,7 @@
     (bind ((j f64) (j1 f64) (y f64) (y1 f64)) (jy-base u x)
       (let ((dx (f64/ 2.0 x)) (start (f64+ u 1.0)))
         (bind ((a f64) (b f64) (e i64)) (forward start dx -1.0 k y y1 0)
-          (if (and (f64> x 2.0) (ieee/f64-ge x v))
+          (if (and (f64> x 2.0) (or (f64> x v) (f64= x v)))
             (bind ((j0 f64) (jn f64) (_e i64)) (forward start dx -1.0 k j j1 0) (values j0 jn a b e))
             (bind ((f f64) (_sg f64)) (cf1 v dx -1.0 1.0 1e-150 0.0 1e-150 1.0)
               (let ((j0 (n/scale2 (f64/ (f64/ 0.6366197723675814 x) (f64- (f64* f a) b)) (fx- 0 e))))
@@ -197,14 +222,14 @@
       (t j)))
 
   ;; Forgoes unbounded recurrence work. The x floor keeps the initial adjacent orders representable.
-  (def- order? ((v f64)) -> bool (ieee/f64-le (n/abs v) 4096.0))
+  (def- order? ((v f64)) -> bool (let ((a (fabs v))) (or (f64< a 4096.0) (f64= a 4096.0))))
 
   ;; Tests the real positive-x kernel domain separately from the special zero and reflection cases.
-  (def- positive-x? ((x f64)) -> bool (and (n/finite? x) (ieee/f64-ge x 1e-150)))
+  (def- positive-x? ((x f64)) -> bool (and (finite? x) (or (f64> x 1e-150) (f64= x 1e-150))))
 
   ;; Computes J or Y after splitting the order into a nearest integer and small remainder.
   (def- jy-one ((v f64) (x f64) (want-y bool)) -> f64
-    (let* ((a (n/abs v)) (k (f64->int (f64+ a 0.5))) (u (f64- a (f64 k))))
+    (let* ((a (fabs v)) (k (f64->int (f64+ a 0.5))) (u (f64- a (f64 k))))
       (bind ((j f64) (_j1 f64) (y f64) (_y1 f64) (e i64)) (jy-pos a x u k)
         (jy-mix j y e v u k want-y))))
 
@@ -219,50 +244,51 @@
   (def specfn-jv ((v f64) (x f64)) -> (r/Result f64 str)
     (cond ((not (order? v)) (r/Err "jv: invalid or oversized order"))
           ((f64= x 0.0) (cond ((f64= v 0.0) (r/Ok 1.0)) ((or (f64> v 0.0) (f64= v (ieee/f64-floor v))) (r/Ok 0.0)) (t (r/Err "jv: pole at zero"))))
-          ((not (positive-x? (n/abs x))) (r/Err "jv: invalid argument"))
-          (t (n/finite-result (f64* (argument-sign v x) (jy-one v (n/abs x) nil))))))
+          ((not (positive-x? (fabs x))) (r/Err "jv: invalid argument"))
+          (t (finite-result (f64* (argument-sign v x) (jy-one v (fabs x) nil))))))
 
   ;; Returns Y_v on the positive real axis and rejects its pole at zero.
   (def specfn-yv ((v f64) (x f64)) -> (r/Result f64 str)
-    (if (and (order? v) (positive-x? x)) (n/finite-result (jy-one v x t)) (r/Err "yv: invalid argument or order")))
+    (if (and (order? v) (positive-x? x)) (finite-result (jy-one v x t)) (r/Err "yv: invalid argument or order")))
 
   ;; Returns a packed pair [J,Y], sharing the numerical work between the two values.
   (def specfn-jy ((v f64) (x f64)) -> (r/Result f64-vec str)
     (if (not (and (order? v) (positive-x? x))) (r/Err "jy: invalid argument or order")
-      (let* ((a (n/abs v)) (k (f64->int (f64+ a 0.5))) (u (f64- a (f64 k))))
+      (let* ((a (fabs v)) (k (f64->int (f64+ a 0.5))) (u (f64- a (f64 k))))
         (bind ((j f64) (_j1 f64) (y f64) (_y1 f64) (e i64)) (jy-pos a x u k)
           (let ((a0 (jy-mix j y e v u k nil)) (b0 (jy-mix j y e v u k t)))
-            (if (and (n/finite? a0) (n/finite? b0)) (r/Ok (f64-vec-from-list (list a0 b0))) (r/Err "jy: non-finite value")))))))
+            (if (and (finite? a0) (finite? b0)) (r/Ok (put (put (f64-vec-make 2 0.0) 0 a0) 1 b0)) (r/Err "jy: non-finite value")))))))
 
-  ;; Thompson-Barnett CF2 also sums the normalization for the scaled K solution.
-  (def- cf2-ik ((a0 f64) (k f64) (b f64) (d f64) (del f64) (f f64)
-                   (q0 f64) (q1 f64) (c f64) (qsum f64) (s f64)) -> (values f64 f64)
-    (let* ((aa (f64+ a0 (f64* k (f64- 1.0 k)))) (bb (f64+ b 2.0))
+  ;; Thompson-Barnett CF2 also sums the normalization for the scaled K solution. The integral step index ki is
+  ;; exact as an f64 (k = ki), and the loop-carried terms precede the invariant a0 so most stay raw.
+  (def- cf2-ik ((ki i64) (b f64) (d f64) (del f64) (f f64)
+                   (q0 f64) (q1 f64) (c f64) (qsum f64) (s f64) (a0 f64)) -> (values f64 f64)
+    (let* ((k (f64 ki)) (aa (f64+ a0 (f64* k (f64- 1.0 k)))) (bb (f64+ b 2.0))
            (dd (f64/ 1.0 (f64+ bb (f64* aa d)))) (delta (f64* del (f64- (f64* bb dd) 1.0)))
            (ff (f64+ f delta)) (q (f64/ (f64- q0 (f64* b q1)) aa))
            (cc (f64* c (f64/ (f64* -1.0 aa) k))) (qs (f64+ qsum (f64* cc q)))
            (u (f64* qs delta)) (ss (f64+ s u)))
       (cond
-        ((f64< (n/abs u) (f64* 2.22e-16 (n/abs ss))) (values ff ss))
-        ((ieee/f64-ge k 512.0) (values (invalid) (invalid)))
-        ((and (not (f64= q 0.0)) (f64< (n/abs q) 1e-20))
-         (cf2-ik a0 (f64+ k 1.0) bb dd delta ff (f64/ q1 q) 1.0 (f64* cc q) qs ss))
-        (t (cf2-ik a0 (f64+ k 1.0) bb dd delta ff q1 q cc qs ss)))))
+        ((f64< (if (f64< u 0.0) (f64- 0.0 u) u) (f64* 2.22e-16 (if (f64< ss 0.0) (f64- 0.0 ss) ss))) (values ff ss))
+        ((fx>= ki 512) (values (invalid) (invalid)))
+        ((and (not (f64= q 0.0)) (f64< q 1e-20) (f64> q -1e-20))
+         (cf2-ik (fx+ ki 1) bb dd delta ff (f64/ q1 q) 1.0 (f64* cc q) qs ss a0))
+        (t (cf2-ik (fx+ ki 1) bb dd delta ff q1 q cc qs ss a0)))))
 
   ;; Computes e^x K_v and e^x K_(v+1) at the base order.
   (def- k-base ((v f64) (x f64)) -> (values f64 f64)
     (cond
-      ((ieee/f64-le x 2.0) (temme v x t))
-      ((ieee/f64-ge x 24.0)
+      ((or (f64< x 2.0) (f64= x 2.0)) (temme v x t))
+      ((or (f64> x 24.0) (f64= x 24.0))
        (values (ik-asym v x 2) (ik-asym (f64+ v 1.0) x 2)))
-      (t (let* ((a (f64- (n/square v) 0.25)) (b (f64* 2.0 (f64+ x 1.0))) (d (f64/ 1.0 b)) (c (f64* -1.0 a)))
-           (bind ((f f64) (s f64)) (cf2-ik a 2.0 b d d d 0.0 1.0 c c (f64+ 1.0 (f64* c d)))
+      (t (let* ((a (f64- (f64* v v) 0.25)) (b (f64* 2.0 (f64+ x 1.0))) (d (f64/ 1.0 b)) (c (f64* -1.0 a)))
+           (bind ((f f64) (s f64)) (cf2-ik 2 b d d d 0.0 1.0 c c (f64+ 1.0 (f64* c d)) a)
              (let ((u (f64/ (f64/ 1.2533141373155003 (f64sqrt x)) s)))
                (values u (f64* u (f64+ 1.0 (f64/ (f64+ (f64+ 0.5 v) (f64* a f)) x))))))))))
 
   ;; Applies the modified-Bessel large-x normalization after evaluating its asymptotic coefficients.
   (def- ik-asym ((v f64) (x f64) (mode i64)) -> f64
-    (bind ((p f64) (_q f64)) (asym-series (n/square (f64* 2.0 v)) (f64/ 0.125 x) mode 1 1.0 1.0 0.0)
+    (let* ((tv (f64* 2.0 v)) (p (ik-sum (f64* tv tv) (f64/ 0.125 x) (fx= mode 1) 1 1.0 1.0)))
       (f64* p (f64/ (if (fx= mode 1) 0.3989422804014327 1.2533141373155003) (f64sqrt x)))))
 
   ;; Keeps a binary scale and an exponential scale separate until applying their combined exponent.
@@ -270,21 +296,21 @@
     (cond ((f64= a 0.0) a)
       ((f64> x 1e7) (f64/ a 0.0))
       ((f64< x -1e7) (f64* a 0.0))
-      ((and (fx= e 0) (f64< (n/abs x) 700.0)) (f64* a (m/exp x)))
+      ((and (fx= e 0) (f64< (fabs x) 700.0)) (f64* a (m/exp x)))
       (t (let* ((k (f64->int (f64* x 1.4426950408889634))) (j (f64 k))
                 (lo (f64- (f64- x (f64* j 0.6931471803691238)) (f64* j 1.9082149292705877e-10))))
            (n/scale2 (f64* a (m/exp lo)) (fx+ e k))))))
 
   ;; Uses the modified Wronskian for scaled I when K's two neighboring orders are known.
   (def- i-normalize ((v f64) (x f64) (k f64) (k1 f64) (e i64) (unscale f64)) -> f64
-    (if (ieee/f64-ge x (f64+ 24.0 (n/square v))) (exp-scale (ik-asym v x 1) 0 unscale)
+    (if (let ((lim (f64+ 24.0 (f64* v v)))) (or (f64> x lim) (f64= x lim))) (exp-scale (ik-asym v x 1) 0 unscale)
       (bind ((f f64) (_sg f64)) (cf1 v (f64/ 2.0 x) 1.0 1.0 1e-150 0.0 1e-150 1.0)
         (let ((i0 (f64/ (f64/ 1.0 x) (f64+ k1 (f64* f k)))))
           (exp-scale i0 (fx- 0 e) unscale)))))
 
   ;; Computes I or K without intermediate underflow when converting between scales.
   (def- ik-one ((v f64) (x f64) (kind i64) (scaled bool)) -> f64
-    (let* ((a (n/abs v)) (k (f64->int (f64+ a 0.5))) (u (f64- a (f64 k))))
+    (let* ((a (fabs v)) (k (f64->int (f64+ a 0.5))) (u (f64- a (f64 k))))
       (bind ((b f64) (b1 f64)) (k-base u x)
         (bind ((c f64) (c1 f64) (e i64)) (forward (f64+ u 1.0) (f64/ 2.0 x) 1.0 k b b1 0)
           (if (fx= kind 1) (exp-scale c e (if scaled 0.0 (f64* -1.0 x)))
@@ -298,8 +324,8 @@
   (def- i-result ((v f64) (x f64) (scaled bool)) -> (r/Result f64 str)
     (cond ((not (order? v)) (r/Err "iv: invalid or oversized order"))
           ((f64= x 0.0) (cond ((f64= v 0.0) (r/Ok 1.0)) ((or (f64> v 0.0) (f64= v (ieee/f64-floor v))) (r/Ok 0.0)) (t (r/Err "iv: pole at zero"))))
-          ((not (positive-x? (n/abs x))) (r/Err "iv: invalid argument"))
-          (t (n/finite-result (f64* (argument-sign v x) (ik-one v (n/abs x) 0 scaled))))))
+          ((not (positive-x? (fabs x))) (r/Err "iv: invalid argument"))
+          (t (finite-result (f64* (argument-sign v x) (ik-one v (fabs x) 0 scaled))))))
 
   ;; Evaluates I_v with its natural exponential growth.
   (def specfn-iv ((v f64) (x f64)) -> (r/Result f64 str) (i-result v x nil))
@@ -309,21 +335,21 @@
 
   ;; Evaluates decaying K_v, rejecting its pole and invalid real arguments.
   (def specfn-kv ((v f64) (x f64)) -> (r/Result f64 str)
-    (if (and (order? v) (positive-x? x)) (n/finite-result (ik-one v x 1 nil)) (r/Err "kv: invalid argument or order")))
+    (if (and (order? v) (positive-x? x)) (finite-result (ik-one v x 1 nil)) (r/Err "kv: invalid argument or order")))
 
   ;; Evaluates e^x K_v without forming an underflowed unscaled value.
   (def specfn-kve ((v f64) (x f64)) -> (r/Result f64 str)
-    (if (and (order? v) (positive-x? x)) (n/finite-result (ik-one v x 1 t)) (r/Err "kve: invalid argument or order")))
+    (if (and (order? v) (positive-x? x)) (finite-result (ik-one v x 1 t)) (r/Err "kve: invalid argument or order")))
 
   ;; Validates a degree before narrowing it and uses parity for negative real x.
   (def- spherical ((k int) (x f64) (want-y bool)) -> (r/Result f64 str)
     (cond
-      ((not (and (fixnump k) (fx>= k 0) (fx< k 4096) (n/finite? x))) (r/Err "spherical Bessel: invalid degree or argument"))
+      ((not (and (fixnump k) (fx>= k 0) (fx< k 4096) (finite? x))) (r/Err "spherical Bessel: invalid degree or argument"))
       ((f64= x 0.0) (if want-y (r/Err "spherical yn: pole at zero") (r/Ok (if (fx= k 0) 1.0 0.0))))
-      ((not (positive-x? (n/abs x))) (r/Err "spherical Bessel: argument below the supported magnitude"))
-      (t (let* ((a (n/abs x)) (y (jy-one (f64+ (f64 k) 0.5) a want-y))
+      ((not (positive-x? (fabs x))) (r/Err "spherical Bessel: argument below the supported magnitude"))
+      (t (let* ((a (fabs x)) (y (jy-one (f64+ (f64 k) 0.5) a want-y))
                 (sg (if (and (f64< x 0.0) (eq want-y (fx= (fxand k 1) 0))) -1.0 1.0)))
-           (n/finite-result (f64* (f64* sg (f64/ 1.2533141373155003 (f64sqrt a))) y))))))
+           (finite-result (f64* (f64* sg (f64/ 1.2533141373155003 (f64sqrt a))) y))))))
 
   ;; Evaluates spherical Bessel j_n, including its limiting value at zero.
   (def specfn-spherical-jn ((k int) (x f64)) -> (r/Result f64 str) (spherical k x nil))
@@ -366,7 +392,7 @@
 
   ;; Evaluates the short-order Airy Bessel pair without a general argument reflection.
   (def- airy-jy ((v f64) (z f64) (ze f64)) -> (values f64 f64)
-    (if (ieee/f64-ge z 24.0)
+    (if (or (f64> z 24.0) (f64= z 24.0))
       (let* ((s (m/sin z)) (c (m/cos z)) (ss (f64+ s (f64* c ze))) (cc (f64- c (f64* s ze))))
         (bind ((a f64) (b f64)) (hankel-phase v ss cc) (hankel-order v z a b)))
       (let* ((k (if (f64> v 0.5) 1 0)) (u (f64- v (f64 k))))
@@ -384,11 +410,11 @@
 
   ;; Selects local Taylor or Bessel identities and preserves the SciPy component layout.
   (def- airy-kernel ((x f64) (scaled bool)) -> (values f64 f64 f64 f64)
-    (let* ((a (n/abs x)) (s (f64sqrt a)))
+    (let* ((a (fabs x)) (s (f64sqrt a)))
       (bind ((z f64) (ze f64)) (airy-phase a s)
         (cond
-          ((ieee/f64-le a 1.5)
-           (bind ((f f64) (g f64) (fp f64) (gp f64)) (airy-series x (f64* x (n/square x)) 3.0 1.0 1.0 1.0 1.0 0.0 1.0)
+          ((or (f64< a 1.5) (f64= a 1.5))
+           (bind ((f f64) (g f64) (fp f64) (gp f64)) (airy-series x (f64* x (f64* x x)) 3.0 1.0 1.0 1.0 1.0 0.0 1.0)
              (let* ((u (f64* 0.3550280538878172 f)) (v (f64* 0.2588194037928068 g))
                     (du (f64* 0.3550280538878172 fp)) (dv (f64* 0.2588194037928068 gp))
                     (h (if (and scaled (f64> x 0.0)) (m/exp z) 1.0)) (b (f64/ 1.7320508075688772 h)))
@@ -399,13 +425,13 @@
                  (values (f64* s u) (f64* (f64* -1.0 x) du) (f64* s v) (f64* x dv)))))))))
 
   ;; Checks the Airy phase range before taking a square root or running the kernels.
-  (def- airy? ((x f64)) -> bool (ieee/f64-le (n/abs x) 1e6))
+  (def- airy? ((x f64)) -> bool (let ((a (fabs x))) (or (f64< a 1e6) (f64= a 1e6))))
 
   ;; Packages a finite Airy quartet and maps overflow to Err.
   (def- airy-out ((x f64) (scaled bool)) -> (r/Result f64-vec str)
     (if (not (airy? x)) (r/Err "airy: argument outside the supported finite range")
       (bind ((ai f64) (aip f64) (bi f64) (bip f64)) (airy-kernel x scaled)
-        (if (and (n/finite? ai) (n/finite? aip) (n/finite? bi) (n/finite? bip)) (r/Ok (f64-vec-from-list (list ai aip bi bip)))
+        (if (and (finite? ai) (finite? aip) (finite? bi) (finite? bip)) (r/Ok (put (put (put (put (f64-vec-make 4 0.0) 0 ai) 1 aip) 2 bi) 3 bip))
           (r/Err "airy: non-finite value")))))
 
   ;; Returns [Ai, Ai', Bi, Bi'] at a real argument.
@@ -441,7 +467,7 @@
       (let* ((x (at xs i)) (j (fx* i 4)))
         (if (not (airy? x)) (r/Err "airy-vec: invalid argument")
           (bind ((a f64) (b f64) (c f64) (d f64)) (airy-kernel x scaled)
-            (if (and (n/finite? a) (n/finite? b) (n/finite? c) (n/finite? d))
+            (if (and (finite? a) (finite? b) (finite? c) (finite? d))
               (airy-batch xs scaled (fx+ i 1) (put (put (put (put out j a) (fx+ j 1) b) (fx+ j 2) c) (fx+ j 3) d))
               (r/Err "airy-vec: non-finite value")))))))
 
