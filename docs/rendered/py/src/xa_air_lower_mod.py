@@ -3478,7 +3478,7 @@ def xa_air_l_rcc_param_fix(defs, pm, rset, fpars, fn_sigs, iters):
             return head(r)
 
 # Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
-# xa-air-l-rcc-let-fpar finds.
+# xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
 def xa_air_l_rcc_fpars(defs, pm, fn_sigs, acc):
     if (defs is None):
         return acc
@@ -3491,15 +3491,15 @@ def xa_air_l_rcc_fpars(defs, pm, fn_sigs, acc):
             if (ptys is None)
             else xa_sb_put(
                 nm,
-                xa_air_l_rcc_let_fpar(nth(4, d), xa_air_l_rcc_fpar(nth(9, d), ptys, {}), fn_sigs, 4),
+                xa_air_l_rcc_let_fpar(nth(4, d), xa_air_l_rcc_fpar(nth(9, d), ptys, {}), fn_sigs, 32),
                 acc
             )
         ))
 
 # `fpar` plus the `let` / `let*` names of `body` every binding of which is statically an f64 (an f64 builtin result, a
 # name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
-# such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals; a name bound anywhere to
-# something else stays out. Only profitability depends on it (H->L lowering boxes whenever a use needs the box).
+# such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
+# a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
 def xa_air_l_rcc_let_fpar(body, fpar, fn_sigs, iters: int):
     r = xa_air_l_rcc_let_scan([body], fpar, fn_sigs, {}, {})
     nf = xa_air_l_rcc_let_merge(map_keys(head(r)), tail(r), fpar)

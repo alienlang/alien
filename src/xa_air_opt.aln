@@ -688,6 +688,104 @@
         t
         (xa-air-opt-rpo-has-hcase-p (cdr rpo) blocks)))))
 
+;; True for a packed `f64` / `f32` vector setter routine (in place or copying): it reads only the `f64` payload of its
+;; lane value (the third argument) and stores it raw.
+(def xa-air-opt-fset-rt-p (rtn)
+  (or (equal rtn "rt_fbip_f64_vec_set") (equal rtn "rt_b_f64_vec_set") (equal rtn "rt_fbip_f32_vec_set")
+      (equal rtn "rt_b_f32_vec_set")))
+
+;; The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a
+;; name of the result: the greatest fixpoint over the parameter graph, so a loop-carried parameter fed only by itself and
+;; `ok` names joins it. `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose
+;; targets take values outside terminator edges) or a `handler` block gets `ok` unchanged.
+(def xa-air-opt-edge-fed-params (blocks nb bps ok)
+  (if (or (xa-air-opt-efp-bail-p blocks 0 nb) (xa-air-opt-has-handler-p blocks 0 nb))
+    ok
+    (let* ((cs (xa-air-opt-efp-cands blocks 1 nb ok (map)))
+           (inc (xa-air-opt-efp-incoming blocks 0 nb bps (map))))
+      (xa-air-opt-efp-merge (map-keys cs) (xa-air-opt-efp-fix (map-keys cs) cs inc ok nil) ok))))
+
+;; True when a block of `blocks` from `b` holds an `h.case` or `h.catch.enter`.
+(def- xa-air-opt-efp-bail-p (blocks b nb)
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((ins (xa-air-blk-insts (vec-ref blocks b))))
+       (or (xa-air-opt-insts-has-hcase-p ins 0 (vec-len ins)) (xa-air-opt-efp-catch-p ins 0)))
+     t)
+    (t (xa-air-opt-efp-bail-p blocks (fx+ b 1) nb))))
+
+;; True when an instruction of `ins` from `i` is an `h.catch.enter`.
+(def- xa-air-opt-efp-catch-p (ins i)
+  (cond
+    ((fx>= i (vec-len ins)) nil)
+    ((equal (str (xa-air-inst-op (vec-ref ins i))) "h.catch.enter") t)
+    (t (xa-air-opt-efp-catch-p ins (fx+ i 1)))))
+
+;; The `val` parameters of `blocks` from `b` not in `ok`, as a set.
+(def- xa-air-opt-efp-cands (blocks b nb ok acc)
+  (if (fx>= b nb)
+    acc
+    (xa-air-opt-efp-cands blocks (fx+ b 1) nb ok (xa-air-opt-efp-cand-ps (xa-air-blk-params (vec-ref blocks b)) ok acc))))
+
+;; xa-air-opt-efp-cands over one parameter list.
+(def- xa-air-opt-efp-cand-ps (ps ok acc)
+  (cond
+    ((null ps) acc)
+    ((and (equal (str (nth 1 (car ps))) "val") (not (has ok (nth 0 (car ps)))))
+     (xa-air-opt-efp-cand-ps (cdr ps) ok (put acc (nth 0 (car ps)) t)))
+    (t (xa-air-opt-efp-cand-ps (cdr ps) ok acc))))
+
+;; Map of each parameter to the operands the terminator edges of `blocks` from `b` pass it (`bps`: block parameters).
+(def- xa-air-opt-efp-incoming (blocks b nb bps acc)
+  (if (fx>= b nb)
+    acc
+    (let ((term (xa-air-blk-term (vec-ref blocks b))))
+      (xa-air-opt-efp-incoming blocks (fx+ b 1) nb bps
+        (if (null term) acc (xa-air-opt-efp-ops (xa-air-term-args term) bps acc))))))
+
+;; Adds the edges of a terminator operand list `ops` (`blk-ref`, also inside `sw-arm`) to the incoming map `acc`.
+(def- xa-air-opt-efp-ops (ops bps acc)
+  (if (null ops)
+    acc
+    (let ((o (car ops)))
+      (cond
+        ((and (pairp o) (eq (car o) 'blk-ref))
+         (xa-air-opt-efp-ops (cdr ops) bps (xa-air-opt-efp-edge (nth 2 o) (get bps (nth 1 o)) acc)))
+        ((and (pairp o) (eq (car o) 'sw-arm)) (xa-air-opt-efp-ops (cons (nth 2 o) (cdr ops)) bps acc))
+        (t (xa-air-opt-efp-ops (cdr ops) bps acc))))))
+
+;; Adds each edge argument of `args` to the incoming operands of its parameter in `ps`; a parameter left without an
+;; argument gets a nil operand, which no name matches.
+(def- xa-air-opt-efp-edge (args ps acc)
+  (if (not (pairp ps))
+    acc
+    (let ((p (nth 0 (car ps))))
+      (xa-air-opt-efp-edge (if (pairp args) (cdr args) nil) (cdr ps)
+        (put acc p (cons (if (pairp args) (car args) nil) (get acc p)))))))
+
+;; True when every operand of `ops` is a variable named in `ok` or in the candidate set `cs`.
+(def- xa-air-opt-efp-all-p (ops cs ok)
+  (cond
+    ((null ops) t)
+    ((and (pairp (car ops)) (eq (car (car ops)) 'var) (or (has ok (nth 1 (car ops))) (has cs (nth 1 (car ops)))))
+     (xa-air-opt-efp-all-p (cdr ops) cs ok))
+    (t nil)))
+
+;; Greatest fixpoint: drops from `cs` each candidate of `ks` with an incoming operand outside `ok` and `cs`, rescanning
+;; until a pass drops nothing (`chg`). Returns the final candidate set.
+(def- xa-air-opt-efp-fix (ks cs inc ok chg)
+  (cond
+    ((null ks) (if chg (xa-air-opt-efp-fix (map-keys cs) cs inc ok nil) cs))
+    ((xa-air-opt-efp-all-p (get inc (car ks)) cs ok) (xa-air-opt-efp-fix (cdr ks) cs inc ok chg))
+    (t (xa-air-opt-efp-fix (cdr ks) (del cs (car ks)) inc ok t))))
+
+;; `ok` plus the names of `ks` that the final candidate set `cs` holds.
+(def- xa-air-opt-efp-merge (ks cs ok)
+  (cond
+    ((null ks) ok)
+    ((has cs (car ks)) (xa-air-opt-efp-merge (cdr ks) cs (put ok (car ks) t)))
+    (t (xa-air-opt-efp-merge (cdr ks) cs ok))))
+
 ;; Checks in O(B) whether any block carries the "handler" attribute (required for h.catch.enter targets).
 (def xa-air-opt-has-handler-p (blocks b nb)
   (if (fx>= b nb)

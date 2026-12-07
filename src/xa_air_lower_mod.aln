@@ -2551,7 +2551,7 @@
        (if (cdr r) (xa-air-l-rcc-param-fix defs (car r) rset fpars fn-sigs (fx- iters 1)) (car r))))))
 
 ;; Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
-;; xa-air-l-rcc-let-fpar finds.
+;; xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
 (def xa-air-l-rcc-fpars (defs pm fn-sigs acc)
   (if (null defs)
     acc
@@ -2561,12 +2561,12 @@
       (xa-air-l-rcc-fpars (cdr defs) pm fn-sigs
         (if (null ptys)
           acc
-          (xa-sb-put nm (xa-air-l-rcc-let-fpar (nth 4 d) (xa-air-l-rcc-fpar (nth 9 d) ptys (map)) fn-sigs 4) acc))))))
+          (xa-sb-put nm (xa-air-l-rcc-let-fpar (nth 4 d) (xa-air-l-rcc-fpar (nth 9 d) ptys (map)) fn-sigs 32) acc))))))
 
 ;; `fpar` plus the `let` / `let*` names of `body` every binding of which is statically an f64 (an f64 builtin result, a
 ;; name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
-;; such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals; a name bound anywhere to
-;; something else stays out. Only profitability depends on it (H->L lowering boxes whenever a use needs the box).
+;; such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
+;; a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
 (def xa-air-l-rcc-let-fpar (body fpar fn-sigs (iters i64))
   (let* ((r (xa-air-l-rcc-let-scan (list body) fpar fn-sigs (map) (map)))
          (nf (xa-air-l-rcc-let-merge (map-keys (car r)) (cdr r) fpar)))
