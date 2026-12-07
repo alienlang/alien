@@ -236,7 +236,7 @@
   (let ((f (cat "tests/crypto/" name)))
     (cond
       ((equal name "aes_ct_test.aln")
-       (let ((base (list "--strict-types" "--lib-dir" "lib" "--file" f "--run" "main")))
+       (let ((base (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" f "--run" "main")))
          (->> g
            (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "AES_CT_TEST PASS")
            (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "AES_CT_TEST PASS")
