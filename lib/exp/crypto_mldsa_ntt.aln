@@ -3,7 +3,7 @@
 (module exp.crypto_mldsa_ntt
   (import result :as res)
   (export mldsa-q montgomery-reduce reduce32 caddq freeze zeta ntt-at invntt-at
-          product-at power2-round high-bits low-bits decompose make-hint use-hint
+          product-at power2-round high-bits low-bits decompose decompose-ct make-hint use-hint
           sign-mask eq-mask select-mask norm-mask z-norm-mask reject-mask pack unpack hint-pack hint-unpack
           Parts parts-hi parts-lo)
 
@@ -159,6 +159,13 @@
   ;; Split a canonical coefficient per FIPS 204 Decompose.
   (def decompose ((r i64) (gamma2 i64)) -> Parts
     (make-parts (high-bits r gamma2) (low-bits r gamma2)))
+
+  ;; Allocation-free FIPS 204 Decompose: (values r1 r0) in registers with one shared quotient, equal to
+  ;; (high-bits r gamma2) and (low-bits r gamma2); the signing loop extracts w1 and r0 through it.
+  (def decompose-ct ((r i64) (gamma2 i64)) -> (values i64 i64)
+    (let* ((h (raw-high r gamma2))
+           (w (eq-mask h (high-modulus gamma2))))
+      (values (fxand h (fxxor -1 w)) (fx+ (fx- r (fx* h (fxshl gamma2 1))) w))))
 
   ;; Signal whether adding z changes the high part of r.
   (def make-hint ((z i64) (r i64) (gamma2 i64)) -> i64

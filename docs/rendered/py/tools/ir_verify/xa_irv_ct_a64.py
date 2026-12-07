@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 70 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 74 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -34,9 +34,6 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
-def al_map_get_or(m, k, d):  # preserves nil values when key is present
-    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
-    return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Value of operand register r where 31 encodes xzr.
@@ -109,6 +106,8 @@ def xca_decide(cc: str, src) -> int:
     k = xca_cc(cc)
     if (al_equal(k, "al") or al_equal(k, "nv")):
         return 1
+    elif (pairp(src) and al_equal(head(src), "nzcv")):
+        return xca_nzcv_decide(cc, nth(1, src))
     else:
         return xcb_decide(k, src)
 
@@ -159,11 +158,21 @@ def xca_bm_any(n: int, immr: int, imms: int, i: int, hi: int) -> bool:
     else:
         return xca_bm_any(n, immr, imms, al_wrap((i + 1)), hi)
 
-# Public abstract value of a logical immediate: exact low 16 bits, hz when bits 16..63 are clear, nn when bit 63 is.
+# Public abstract value of a logical immediate: exact low 16 bits, hz when bits 16..63 are clear, a fixnum when bits
+# 60..63 agree, nn when bit 63 is clear.
 def xca_bm_av(n: int, immr: int, imms: int):
     lo = xca_bm_lo(n, immr, imms, 0, 0)
     hz = al_bool((not al_truthy(xca_bm_any(n, immr, imms, 16, 63))))
-    v = xct_mk(None, (lo ^ 65535), lo, hz, hz, None, None)
+    top = xca_bm_bit(n, immr, imms, 63)
+    fx = (
+        hz
+        if al_truthy(hz)
+        else (
+            al_eq(top, xca_bm_bit(n, immr, imms, 62)) and
+            (al_eq(top, xca_bm_bit(n, immr, imms, 61)) and al_eq(top, xca_bm_bit(n, immr, imms, 60)))
+        )
+    )
+    v = xct_mk(None, (lo ^ 65535), lo, hz, fx, None, None)
     if (al_truthy(hz) or (not al_truthy(xca_bm_bit(n, immr, imms, 63)))):
         return xct_with_nn(v)
     else:
@@ -180,12 +189,40 @@ def xca_pow16(hw: int) -> int:
     else:
         return 281474976710656
 
-# Public value of a wide constant u (any integer): exact when it is a fixnum, else only its low 16 bits lo.
+# movk into bits 48..63 with imm: the low 16 bits of old are kept, and imm alone fixes the sign and magnitude class, so
+# the result is a fixnum when bits 60..63 all agree (imm <= 0x0fff or imm >= 0xf000) and non-negative when bit 63
+# is clear.
+def xca_movk_top(old, imm: int):
+    r = xct_mk(
+        xct_s(old),
+        xct_kz(old),
+        xct_ko(old),
+        None,
+        (al_bool((imm <= 4095)) or al_bool((imm >= 61440))),
+        None,
+        None
+    )
+    if (imm <= 32767):
+        return xct_with_nn(r)
+    else:
+        return r
+
+# Public value of a wide constant u (any integer, read as the signed 64-bit register value it denotes): exact when
+# that value is a fixnum, else only its low 16 bits lo.
 def xca_wide_av(u, lo: int):
-    if al_truthy(xct_fix_p(u)):
-        return xct_const(u)
+    w = xca_wrap64(u)
+    if al_truthy(xct_fix_p(w)):
+        return xct_const(w)
     else:
         return xct_mk(None, (lo ^ 65535), lo, None, None, None, None)
+
+# The signed 64-bit two's-complement value of the integer u (e.g. a movn result -1 - imm * 2^(16 hw)).
+def xca_wrap64(u):
+    m = (u % 18446744073709551616)
+    if (m >= 9223372036854775808):
+        return (m - 18446744073709551616)
+    else:
+        return m
 
 # Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
 # lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
@@ -204,7 +241,7 @@ def xca_step_movw(c: XaiCfgMap, st, ins, idx: int):
     hw = nth(3, ins)
     u = (imm * xca_pow16(hw))
     old = xca_rz(st, d)
-    r = (xca_wide_av(u, (imm if al_num_eq(hw, 0) else 0)) if al_eq(op, sym("movz")) else (xca_wide_av((-1 - u), ((imm ^ 65535) if al_num_eq(hw, 0) else 65535)) if al_eq(op, sym("movn")) else (xca_keep_rs(xct_const(imm), old) if (al_num_eq(hw, 0) and al_truthy(xct_hz(old))) else (xca_keep_rs(xct_mk(xct_s(old), (imm ^ 65535), imm, None, None, None, None), old) if al_num_eq(hw, 0) else (xca_keep_rs(xca_wide_av((xct_ko(old) + u), xct_ko(old)), old) if al_truthy(xct_known_p(old)) else xca_keep_rs(xct_mk(xct_s(old), xct_kz(old), xct_ko(old), None, None, None, None), old))))))
+    r = (xca_wide_av(u, (imm if al_num_eq(hw, 0) else 0)) if al_eq(op, sym("movz")) else (xca_wide_av((-1 - u), ((imm ^ 65535) if al_num_eq(hw, 0) else 65535)) if al_eq(op, sym("movn")) else (xca_keep_rs(xct_const(imm), old) if (al_num_eq(hw, 0) and al_truthy(xct_hz(old))) else (xca_keep_rs(xct_mk(xct_s(old), (imm ^ 65535), imm, None, None, None, None), old) if al_num_eq(hw, 0) else (xca_keep_rs(xca_wide_av((xct_ko(old) + u), xct_ko(old)), old) if al_truthy(xct_known_p(old)) else (xca_keep_rs(xca_movk_top(old, imm), old) if al_num_eq(hw, 3) else xca_keep_rs(xct_mk(xct_s(old), xct_kz(old), xct_ko(old), None, None, None, None), old)))))))
     return (c, xca_wz(st, d, r, xcb_fresh(idx)), 0, None)
 
 # Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant.
@@ -555,7 +592,7 @@ def xca_step_cmp(c: XaiCfgMap, st, ins, idx: int):
     )
     fs = al_or(xct_s(a), lambda: xct_s(b))
     if al_eq(op, sym("ccmp-i")):
-        return (c, xcb_set_flags(st, (fs if al_truthy(fs) else al_at(xcb_flags(st), 0)), None), 0, None)
+        return xca_step_ccmp(c, st, ins, a, b, same, fs)
     elif (al_eq(op, sym("cmn-i")) or al_eq(op, sym("cmn-i12"))):
         return (c, xcb_set_flags(st, fs, xcb_arith_src(xct_addsub(a, b, None))), 0, None)
     elif al_truthy(xav_str_starts_with_p(s, "tst")):
@@ -568,6 +605,33 @@ def xca_step_cmp(c: XaiCfgMap, st, ins, idx: int):
             (None if (va is None) else cons(va, xct_nn(b))),
             xcb_small_k(b)
         ), 0, None)
+
+# ccmp-i rn #imm #nzcv cond: when cond is decided on the current flags the result is either the compare of rn with
+# imm or the constant NZCV nibble (both carry only their own taint); an undecided cond joins both and the flags taint.
+def xca_step_ccmp(c: XaiCfgMap, st, ins, a, b, same: bool, fs: bool):
+    fl = xcb_flags(st)
+    dec = xca_decide(nth(4, ins), al_at(fl, 1))
+    if al_num_eq(dec, 1):
+        return (c, xcb_set_flags(st, fs, xcb_cmp_src(a, b, same)), 0, None)
+    elif al_num_eq(dec, 0):
+        return (c, xcb_set_flags(st, None, ["nzcv", nth(3, ins)]), 0, None)
+    else:
+        return (c, xcb_set_flags(st, (fs if al_truthy(fs) else al_at(fl, 0)), None), 0, None)
+
+# Decision of AArch64 condition cc on the constant flags nibble nz (N = 8, Z = 4, C = 2, V = 1): 1, 0, or -1 when
+# cc is not a condition name.
+def xca_nzcv_decide(cc: str, nz: int) -> int:
+    n = al_bool(al_num_eq((nz & 8), 8))
+    z = al_bool(al_num_eq((nz & 4), 4))
+    cf = al_bool(al_num_eq((nz & 2), 2))
+    v = al_bool(al_num_eq((nz & 1), 1))
+    r = (z if al_equal(cc, "eq") else (al_bool((not al_truthy(z))) if al_equal(cc, "ne") else (cf if (al_equal(cc, "cs") or al_equal(cc, "hs")) else (al_bool((not al_truthy(cf))) if (al_equal(cc, "cc") or al_equal(cc, "lo")) else (n if al_equal(cc, "mi") else (al_bool((not al_truthy(n))) if al_equal(cc, "pl") else (v if al_equal(cc, "vs") else (al_bool((not al_truthy(v))) if al_equal(cc, "vc") else ((al_bool((not al_truthy(z))) if al_truthy(cf) else None) if al_equal(cc, "hi") else ((True if (not al_truthy(cf)) else z) if al_equal(cc, "ls") else (al_eq(n, v) if al_equal(cc, "ge") else (al_bool((not al_eq(n, v))) if al_equal(cc, "lt") else ((al_bool((not al_truthy(z))) and al_eq(n, v)) if al_equal(cc, "gt") else ((z if al_truthy(z) else al_bool((not al_eq(n, v)))) if al_equal(cc, "le") else (True if (al_equal(cc, "al") or al_equal(cc, "nv")) else sym("unk"))))))))))))))))
+    if al_eq(r, sym("unk")):
+        return -1
+    elif al_truthy(r):
+        return 1
+    else:
+        return 0
 
 # csel/csinc/csinv/csneg and cset: constant-time selects whose result joins both arms and the flags taint.
 def xca_step_csel(c: XaiCfgMap, st, ins, idx: int):
@@ -628,8 +692,9 @@ def xca_st_val(st, rt: int, vec_p: bool):
 def xca_ld(c: XaiCfgMap, st, idx: int, dst: int, b: int, ix: int, disp: int, w: int, signed_p: bool, vn: str):
     tco = (xca_tc_off(xcb_reg(st, b), disp) if (ix < 0) else None)
     if (not (tco is None)):
-        v = xca_tc_region_join(c, al_map_get_or(c.get("gs"), tco, xct_pub()))
-        return (xcb_addr_check(c, st, b, ix, idx), (st if al_num_eq(dst, 31) else xcb_set_vn(st, dst, v, vn)), 0, None)
+        c1, v0 = xcb_tc_path_load(c, st, tco, xcb_where(c, idx))
+        v = xca_tc_region_join(c1, v0)
+        return (xcb_addr_check(c1, st, b, ix, idx), (st if al_num_eq(dst, 31) else xcb_set_vn(st, dst, v, vn)), 0, None)
     else:
         c2, av = xcb_load(c, st, b, ix, disp, w, signed_p, idx)
         return (c2, (st if al_num_eq(dst, 31) else xcb_set_vn(st, dst, av, vn)), 0, None)
@@ -650,22 +715,38 @@ def xca_tc_p(b) -> bool:
     return (al_bool((not (rs is None))) and al_bool(("tcb" in rs)))
 
 # Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-# block is a sink (exact, indexed via either base or index reg, computed or joined); exact offsets update "gs".
+# block is a sink (exact, indexed via either base or index reg, computed or joined) unless it is an exact 8-byte write
+# of a GC-scanned value slot of a tagged fixnum (xct-tc-fix-slot-p) or of a public pointer (whose region taint the
+# slot carries back to its reader, as a GC frame slot would); exact offsets update "gs" and the path-tracked slots.
 def xca_st(c: XaiCfgMap, st, idx: int, b: int, ix: int, disp: int, w: int, v):
     base = xcb_reg(st, b)
     tco = (xca_tc_off(base, disp) if (ix < 0) else None)
     tc_p = al_or(xca_tc_p(base), lambda: (xca_tc_p(xcb_reg(st, ix)) if (ix >= 0) else None))
+    fix_ok = (
+        (
+            al_or(
+                xct_tc_fix_slot_p(tco, v),
+                lambda: (al_bool((not al_truthy(xct_s(v)))) if al_truthy(xct_tc_val_slot_p(tco)) else None)
+            )
+            if al_num_eq(w, 8)
+            else None
+        )
+        if (not (tco is None))
+        else None
+    )
     c1 = (
         xct_viol(c, (xcb_where(c, idx) + ": secret store into the thread control block"))
-        if (al_truthy(tc_p) and (al_truthy(xct_s(v)) or al_truthy(xct_store_taint(c, v))))
+        if (al_truthy(tc_p) and
+            (al_truthy(xct_s(v)) or al_truthy(xct_store_taint(c, v))) and
+            (not al_truthy(fix_ok)))
         else c
     )
     if (not (tco is None)):
         c2 = xcb_addr_check(c1, st, b, ix, idx)
-        return (map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v))), st, 0, None)
+        return (map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v))), (xcb_tc_path_store(st, tco, v) if al_num_eq(w, 8) else xcb_drop_tc(st)), 0, None)
     else:
         c2, st2 = xcb_store(c1, st, b, ix, disp, w, v, idx)
-        return (c2, st2, 0, None)
+        return (c2, (xcb_drop_tc(st2) if al_truthy(tc_p) else st2), 0, None)
 
 # Single-register loads and stores: unscaled (ldur/stur), scaled (ldr/str byte offset), register offset
 # (ldr-r*/str-r*, index 31 = xzr) and acquire/release (ldar/stlr at [rn]).
@@ -729,8 +810,7 @@ def xca_step_adr(c: XaiCfgMap, st, ins, idx: int):
     elif al_eq(op, sym("adr-lbl-add")):
         return (c, xca_wz(st, nth(1, ins), xct_addsub(p, xct_const(nth(3, ins)), None), xcb_fresh(idx)), 0, None)
     elif al_eq(op, sym("adr-ldr-x")):
-        s, fx = xct_rg_read_loop(c, [("g:" + str(lbl))], None, None, True)
-        return (c, xca_wz(st, nth(1, ins), xct_mk(s, 0, 0, None, fx, xct_unk_rs(), None), xcb_fresh(idx)), 0, None)
+        return (c, xca_wz(st, nth(1, ins), xct_cell_load_av(c, lbl), xcb_fresh(idx)), 0, None)
     else:
         lbl3 = nth(3, ins)
         return (xct_rg_write_loop(c, [("g:" + str(lbl3))], None, xct_store_taint(c, xca_rz(st, nth(1, ins))), None), xca_wz(st, nth(2, ins), xct_ptr_av(("g:" + str(lbl3)), "obj"), None), 0, None)
@@ -743,11 +823,17 @@ def xca_float_op_p(op) -> bool:
     else:
         return None
 
-# Source register keys read by an FP/SIMD instruction (destination included when it accumulates).
+# Source register keys read by an FP/SIMD instruction (destination included when it accumulates). v-eor has a
+# 5-operand (arr vd vn vm) and a 4-operand 16B (vd vn vm) form; either reads exactly vn and vm.
 def xca_simd_srcs(ins: list[Any]) -> list[Any]:
     op = head(ins)
     __xar_case_k = op
-    if al_equal(__xar_case_k, sym("v-add")) or al_equal(__xar_case_k, sym("v-sub")) or al_equal(__xar_case_k, sym("v-mul")) or al_equal(__xar_case_k, sym("v-smin")) or al_equal(__xar_case_k, sym("v-smax")) or al_equal(__xar_case_k, sym("v-cmeq")) or al_equal(__xar_case_k, sym("v-cmgt")) or al_equal(__xar_case_k, sym("v-orr")) or al_equal(__xar_case_k, sym("v-and")) or al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fsub")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")):
+    if al_equal(__xar_case_k, sym("v-eor")):
+        if al_num_eq(xav_list_len(ins), 4):
+            return [xca_v(nth(2, ins)), xca_v(nth(3, ins))]
+        else:
+            return [xca_v(nth(3, ins)), xca_v(nth(4, ins))]
+    elif al_equal(__xar_case_k, sym("v-add")) or al_equal(__xar_case_k, sym("v-sub")) or al_equal(__xar_case_k, sym("v-mul")) or al_equal(__xar_case_k, sym("v-smin")) or al_equal(__xar_case_k, sym("v-smax")) or al_equal(__xar_case_k, sym("v-cmeq")) or al_equal(__xar_case_k, sym("v-cmgt")) or al_equal(__xar_case_k, sym("v-orr")) or al_equal(__xar_case_k, sym("v-and")) or al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fsub")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")):
         return [xca_v(nth(3, ins)), xca_v(nth(4, ins))]
     elif al_equal(__xar_case_k, sym("v-mla")) or al_equal(__xar_case_k, sym("v-fmla")) or al_equal(__xar_case_k, sym("v-bsl")):
         return [xca_v(nth(2, ins)), xca_v(nth(3, ins)), xca_v(nth(4, ins))]
@@ -778,7 +864,9 @@ def xca_simd_srcs(ins: list[Any]) -> list[Any]:
 def xca_simd_dst(ins: list[Any]) -> int:
     op = head(ins)
     __xar_case_k = op
-    if al_equal(__xar_case_k, sym("fcmp-d")) or al_equal(__xar_case_k, sym("fcmp-s")):
+    if al_equal(__xar_case_k, sym("v-eor")):
+        return xca_v(nth((1 if al_num_eq(xav_list_len(ins), 4) else 2), ins))
+    elif al_equal(__xar_case_k, sym("fcmp-d")) or al_equal(__xar_case_k, sym("fcmp-s")):
         return -1
     elif al_equal(__xar_case_k, sym("fmov-xd")) or al_equal(__xar_case_k, sym("fmov-xs")) or al_equal(__xar_case_k, sym("fcvtzs-xd")) or al_equal(__xar_case_k, sym("v-umov-b")) or al_equal(__xar_case_k, sym("v-umov-h")) or al_equal(__xar_case_k, sym("v-umov-s")) or al_equal(__xar_case_k, sym("v-umov-d")) or al_equal(__xar_case_k, sym("v-smov-b")) or al_equal(__xar_case_k, sym("v-smov-h")) or al_equal(__xar_case_k, sym("v-smov-s")):
         return nth(1, ins)
@@ -845,7 +933,7 @@ def xca_rt_call(c: XaiCfgMap, st, name: str, idx: int):
     elif (r is None):
         return (c2, None)
     else:
-        return (c2, xcb_set_flags(xcb_set(xca_clobber(st, 0), 0, r), True, None))
+        return (c2, xcb_drop_tc(xcb_set_flags(xcb_set(xca_clobber(st, 0), 0, r), True, None)))
 
 # bl: module function (callee entry sp = caller sp, x30 = public return address), audited helper, or fail closed.
 def xca_step_call(c: XaiCfgMap, st, ins, idx: int):
@@ -1093,16 +1181,17 @@ def xca_mem_op_p(op) -> bool:
 def xca_simd_op_p(op) -> bool:
     return al_or(
         xca_float_op_p(op),
-        lambda: (lambda __xar_k: (True if al_equal(__xar_k, sym("fmov-dd")) or al_equal(__xar_k, sym("fmov-dx")) or al_equal(__xar_k, sym("fmov-xd")) or al_equal(__xar_k, sym("fmov-ss")) or al_equal(__xar_k, sym("fmov-sx")) or al_equal(__xar_k, sym("fmov-xs")) or al_equal(__xar_k, sym("cnt-8b")) or al_equal(__xar_k, sym("addv-8b")) or al_equal(__xar_k, sym("v-add")) or al_equal(__xar_k, sym("v-sub")) or al_equal(__xar_k, sym("v-mul")) or al_equal(__xar_k, sym("v-mla")) or al_equal(__xar_k, sym("v-smin")) or al_equal(__xar_k, sym("v-smax")) or al_equal(__xar_k, sym("v-cmeq")) or al_equal(__xar_k, sym("v-cmgt")) or al_equal(__xar_k, sym("v-orr")) or al_equal(__xar_k, sym("v-and")) or al_equal(__xar_k, sym("v-bsl")) or al_equal(__xar_k, sym("v-mov")) or al_equal(__xar_k, sym("v-sxtl")) or al_equal(__xar_k, sym("v-ushr")) or al_equal(__xar_k, sym("v-usra")) or al_equal(__xar_k, sym("v-addv")) or al_equal(__xar_k, sym("v-sminv")) or al_equal(__xar_k, sym("v-smaxv")) or al_equal(__xar_k, sym("v-addp-d")) or al_equal(__xar_k, sym("v-dup-gpr")) or al_equal(__xar_k, sym("v-dup-elt")) or al_equal(__xar_k, sym("v-dup-s")) or al_equal(__xar_k, sym("v-dup-d")) or al_equal(__xar_k, sym("v-movi0")) or al_equal(__xar_k, sym("v-umov-b")) or al_equal(__xar_k, sym("v-umov-h")) or al_equal(__xar_k, sym("v-umov-s")) or al_equal(__xar_k, sym("v-umov-d")) or al_equal(__xar_k, sym("v-smov-b")) or al_equal(__xar_k, sym("v-smov-h")) or al_equal(__xar_k, sym("v-smov-s")) or al_equal(__xar_k, sym("v-rev32")) or al_equal(__xar_k, sym("v-sha256h")) or al_equal(__xar_k, sym("v-sha256h2")) or al_equal(__xar_k, sym("v-sha256su0")) or al_equal(__xar_k, sym("v-sha256su1")) else None))(op)
+        lambda: (lambda __xar_k: (True if al_equal(__xar_k, sym("fmov-dd")) or al_equal(__xar_k, sym("fmov-dx")) or al_equal(__xar_k, sym("fmov-xd")) or al_equal(__xar_k, sym("fmov-ss")) or al_equal(__xar_k, sym("fmov-sx")) or al_equal(__xar_k, sym("fmov-xs")) or al_equal(__xar_k, sym("cnt-8b")) or al_equal(__xar_k, sym("addv-8b")) or al_equal(__xar_k, sym("v-add")) or al_equal(__xar_k, sym("v-sub")) or al_equal(__xar_k, sym("v-mul")) or al_equal(__xar_k, sym("v-mla")) or al_equal(__xar_k, sym("v-smin")) or al_equal(__xar_k, sym("v-smax")) or al_equal(__xar_k, sym("v-cmeq")) or al_equal(__xar_k, sym("v-cmgt")) or al_equal(__xar_k, sym("v-orr")) or al_equal(__xar_k, sym("v-and")) or al_equal(__xar_k, sym("v-eor")) or al_equal(__xar_k, sym("v-bsl")) or al_equal(__xar_k, sym("v-mov")) or al_equal(__xar_k, sym("v-sxtl")) or al_equal(__xar_k, sym("v-ushr")) or al_equal(__xar_k, sym("v-usra")) or al_equal(__xar_k, sym("v-addv")) or al_equal(__xar_k, sym("v-sminv")) or al_equal(__xar_k, sym("v-smaxv")) or al_equal(__xar_k, sym("v-addp-d")) or al_equal(__xar_k, sym("v-dup-gpr")) or al_equal(__xar_k, sym("v-dup-elt")) or al_equal(__xar_k, sym("v-dup-s")) or al_equal(__xar_k, sym("v-dup-d")) or al_equal(__xar_k, sym("v-movi0")) or al_equal(__xar_k, sym("v-umov-b")) or al_equal(__xar_k, sym("v-umov-h")) or al_equal(__xar_k, sym("v-umov-s")) or al_equal(__xar_k, sym("v-umov-d")) or al_equal(__xar_k, sym("v-smov-b")) or al_equal(__xar_k, sym("v-smov-h")) or al_equal(__xar_k, sym("v-smov-s")) or al_equal(__xar_k, sym("v-rev32")) or al_equal(__xar_k, sym("v-sha256h")) or al_equal(__xar_k, sym("v-sha256h2")) or al_equal(__xar_k, sym("v-sha256su0")) or al_equal(__xar_k, sym("v-sha256su1")) else None))(op)
     )
 
 # Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
-# sp at offset 0 and flags public.
+# x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
+# and flags public.
 def xca_entry_state(avs: list[Any]):
     regs = xca_entry_pub_loop(0, {})
     regs2 = xcb_bind_arg_regs(regs, [0, 1, 2, 3, 4, 5, 6, 7], avs)
     return [
-        map_put(map_put(regs2, 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(map_put(map_put(regs2, 27, xct_hp_av()), 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)),
         [None, None, None],
         {},
         {}
