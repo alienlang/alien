@@ -656,13 +656,64 @@
           ((res/Err e) (res/Err e))
           ((res/Ok cc) (decode-wk-loop sc wt cv n-cols tab (fx+ lo 1) hi (cons cc acc)))))))
 
+  ;; True iff every lane of v[i..n) lies in [lo, hi].
+  (def- i64-lanes-in-p ((v i64-vec) (i i64) (n i64) (lo i64) (hi i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((x (i64-vec-ref v i))) (or (fx< x lo) (fx> x hi))) nil)
+      (t (i64-lanes-in-p v (fx+ i 1) n lo hi))))
+
+  ;; True iff bits [0..n) of the packed little-endian bitmask m (bytes from i on) are all set.
+  (def- mask-all-set-p ((m u8-vec) (i i64) (n i64)) -> bool
+    (let ((full (fx/ n 8)) (r (fxmod n 8)))
+      (cond
+        ((fx< i full) (if (fx= (u8-vec-ref m i) 255) (mask-all-set-p m (fx+ i 1) n) nil))
+        ((fx= r 0) t)
+        (t (let ((want (fx- (fxshl 1 r) 1))) (fx= (fxand (u8-vec-ref m full) want) want))))))
+
+  ;; True iff every lane of an integer chunk lies in [lo, hi] (NULL lanes hold 0, so a zone that excludes 0 sends a
+  ;; nullable chunk to the exact rebuild); other chunk kinds pass. i32 lanes use the vectorized range mask.
+  (def- int-lanes-in-zone-p ((col c/DwColChunk) (lo i64) (hi i64)) -> bool
+    (match col
+      ((c/ChunkI32 d _)
+       (or (and (fx<= lo -2147483648) (fx>= hi 2147483647))
+           (let ((n (i32-vec-len d)))
+             (mask-all-set-p (i32-vec-mask-range d 0 n (if (fx< lo -2147483648) -2147483648 lo)
+                                                 (if (fx> hi 2147483647) 2147483647 hi))
+                             0 n))))
+      ((c/ChunkI64 d _) (i64-lanes-in-p d 0 (i64-vec-len d) lo hi))
+      (_ t)))
+
+  ;; Footer zone zm reconciled with the decoded chunk col of `rows` rows. Footer statistics are untrusted input: NULL
+  ;; counts come from the validity bitmap, and an integer zone whose [min, max] misses a decoded lane is rebuilt from
+  ;; the data, so the non-NULL kernels and DirectArray grouping never act on statistics the pages contradict.
+  (def- reconcile-zone ((zm c/DwZoneMap) (col c/DwColChunk) (rows i64)) -> c/DwZoneMap
+    (let* ((bm (c/dw-col-valid col))
+           (nv (if (null bm) rows (c/dw-valid-count bm rows)))
+           (nl (if (fx< nv rows) (fx- rows nv) 0))
+           (nn (fx- rows nl)))
+      (match zm
+        ((c/IntZone lo hi _ _ f) (if (int-lanes-in-zone-p col lo hi) (c/IntZone lo hi nn nl f) (c/dw-zone-build-col col)))
+        ((c/FltZone mn mx _ _ _ f)
+         (if (fx> nn 0) (c/FltZone mn mx nn nl 1 (fxor f (c/ZM-FLAG-HAS-NAN))) (c/FltZone mn mx 0 nl 0 f)))
+        ((c/StrZone u0 u1 s0 s1 hm _ _ f) (c/StrZone u0 u1 s0 s1 hm nn nl f)))))
+
+  ;; Row-group zones zms with every decoded column (pos-map >= 0) reconciled; unread placeholders keep theirs.
+  (def- reconcile-rg-zones ((zms (pvec c/DwZoneMap)) (pos-map i64-vec) (ccv (pvec c/DwColChunk)) (rows i64)
+                            (ci i64) (nc i64) (acc (pvec c/DwZoneMap))) -> (pvec c/DwZoneMap)
+    (if (fx>= ci nc) acc
+      (reconcile-rg-zones zms pos-map ccv rows (fx+ ci 1) nc
+                          (pvec-push acc (if (fx< (i64-vec-ref pos-map ci) 0)
+                                           (pvec-ref zms ci)
+                                           (reconcile-zone (pvec-ref zms ci) (pvec-ref ccv ci) rows))))))
+
   (def- assemble-wk-stripes ((sc s/DwSchema) (wt WkTask) (pos-map i64-vec) (all-cc (pvec c/DwColChunk))
                              (n-cols i64) (nc i64) (ri i64) (nrgs i64) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
     (if (fx>= ri nrgs) acc
       (let* ((rows (i64-vec-ref (wktask-rg-rows wt) ri))
              (ccv (assemble-rg-cols sc pos-map all-cc (fx* ri n-cols) 0 nc (pvec-empty)))
              (ch (c/make-dwchunk rows ccv))
-             (zms (pvec-ref (wktask-zms wt) ri))
+             (zms (reconcile-rg-zones (pvec-ref (wktask-zms wt) ri) pos-map ccv rows 0 nc (pvec-empty)))
              (st (c/make-dwstripe rows (pvec-push (pvec-empty) ch) zms (pvec-empty) (pvec-empty))))
         (assemble-wk-stripes sc wt pos-map all-cc n-cols nc (fx+ ri 1) nrgs (pvec-push acc st)))))
 
@@ -678,6 +729,7 @@
            (res/Ok (c/dw-table-from-stripes sc (assemble-wk-stripes sc wt pos-map all-cc n-cols nc 0 n-surv (pvec-empty)))))))))
 
   ;; Decode ONE single RG ri of WkTask -> 1-stripe DwTable (L3-hot streaming: 8x lower peak worker heap -> 0 minor GC!).
+  ;; Its zones are reconciled with the decoded columns exactly as in assemble-wk-stripes (footer statistics are untrusted).
   (def- decode-one-rg-tbl ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec)
                            (wt WkTask) (ri i64)) -> (res/Result c/DwTable s/DwErr)
     (let* ((n-cols (pvec-len cv)) (nc (s/dw-schema-col-count sc))
@@ -688,7 +740,7 @@
          (let* ((rg-cc (push-col-list cc-list (pvec-empty)))
                 (ccv (assemble-rg-cols sc pos-map rg-cc 0 0 nc (pvec-empty)))
                 (ch (c/make-dwchunk rows ccv))
-                (zms (pvec-ref (wktask-zms wt) ri))
+                (zms (reconcile-rg-zones (pvec-ref (wktask-zms wt) ri) pos-map ccv rows 0 nc (pvec-empty)))
                 (st (c/make-dwstripe rows (pvec-push (pvec-empty) ch) zms (pvec-empty) (pvec-empty))))
            (res/Ok (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st))))))))
 
@@ -729,28 +781,63 @@
              (zms (cpq/dw-parquet-rg-zones sc pf rg)))
         (footer-zm-stripes sc pf rgs (fx+ i 1) n (pvec-push acc (c/make-dwstripe rows (pvec-empty) zms (pvec-empty) (pvec-empty)))))))
 
-  ;; Streaming 1-RG-at-a-time worker-local decode + D2Q1 (L3-hot, 8x lower peak worker heap -> 0 GC on PQ4!).
+  ;; True iff the reconciled zone z of a decoded column keeps what its footer zone fz promised a D2Q1 plan: no NULL
+  ;; rows and, for integer columns, every value inside the footer's [min, max].
+  (def- zone-keeps-p ((z c/DwZoneMap) (fz c/DwZoneMap)) -> bool
+    (match z
+      ((c/IntZone lo hi _ nl _)
+       (and (fx= nl 0) (match fz ((c/IntZone flo fhi _ _ _) (and (fx>= lo flo) (fx<= hi fhi))) (_ nil))))
+      ((c/FltZone _ _ _ nl _ _) (fx= nl 0))
+      ((c/StrZone _ _ _ _ _ _ nl _) (fx= nl 0))))
+
+  ;; True iff the decoded stripe st keeps the footer zones fz behind a D2Q1 plan for every column in cs.
+  (def- stripe-keeps-p ((st c/DwStripe) (fz (pvec c/DwZoneMap)) (cs (list i64))) -> bool
+    (cond
+      ((null cs) t)
+      ((zone-keeps-p (pvec-ref (c/dwstripe-zones st) (car cs)) (pvec-ref fz (car cs))) (stripe-keeps-p st fz (cdr cs)))
+      (t nil)))
+
+  ;; Streaming 1-RG-at-a-time worker-local decode + D2Q1 (L3-hot, 8x lower peak worker heap -> 0 GC on PQ4!). The plan
+  ;; came from footer zone maps, so the worker answers nil as soon as a decoded row group breaks one of their promises
+  ;; (NULLs, out-of-range keys) for the columns the plan reads (cols).
   (def- wk-stream-d2q1-lp ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec)
-                           (pred (? p/DwPred)) (d2q sf/D2Q1Plan) (wt WkTask)
-                           (ri i64) (nr i64) (accs (list sf/D2Q1Acc))) -> (res/Result sf/D2Q1Acc s/DwErr)
+                           (pred (? p/DwPred)) (d2q sf/D2Q1Plan) (cols (list i64)) (wt WkTask)
+                           (ri i64) (nr i64) (accs (list sf/D2Q1Acc))) -> (res/Result (? sf/D2Q1Acc) s/DwErr)
     (if (fx>= ri nr)
       (res/Ok (if (null accs) (sf/dw-fast-d2-q1-slice d2q (pvec-empty) 0 0) (sf/dw-fast-d2-q1-merge d2q (reverse accs))))
       (match (decode-one-rg-tbl sc tab cv pos-map wt ri)
         ((res/Err e) (res/Err e))
         ((res/Ok tbl)
-         (let* ((work (sv/dw-vec-collect-stripe-work tbl pred))
-                (a1 (sf/dw-fast-d2-q1-slice d2q work 0 (pvec-len work))))
-           (wk-stream-d2q1-lp sc tab cv pos-map pred d2q wt (fx+ ri 1) nr (cons a1 accs)))))))
+         (if (not (stripe-keeps-p (pvec-ref (c/dwtable-stripes tbl) 0) (pvec-ref (wktask-zms wt) ri) cols))
+           (res/Ok nil)
+           (let* ((work (sv/dw-vec-collect-stripe-work tbl pred))
+                  (a1 (sf/dw-fast-d2-q1-slice d2q work 0 (pvec-len work))))
+             (wk-stream-d2q1-lp sc tab cv pos-map pred d2q cols wt (fx+ ri 1) nr (cons a1 accs))))))))
 
+  ;; Fused worker-local decode + D2Q1 using shared global D2Q1Plan (0 pq/File captured!), one row group at a time; Ok
+  ;; nil when a decoded row group breaks the footer promises behind the plan.
   (def- wk-fused-d2q1-plan ((sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec)
                             (pred (? p/DwPred)) (d2q sf/D2Q1Plan) (wt WkTask))
-                           -> (res/Result sf/D2Q1Acc s/DwErr)
-    (wk-stream-d2q1-lp sc tab cv pos-map pred d2q wt 0 (pvec-len (wktask-rgs wt)) nil))
+                           -> (res/Result (? sf/D2Q1Acc) s/DwErr)
+    (wk-stream-d2q1-lp sc tab cv pos-map pred d2q (sf/dw-fast-d2-q1-read-cols d2q) wt 0 (pvec-len (wktask-rgs wt)) nil))
 
-  (def- unwrap-d2q1-accs ((rs (list (res/Result sf/D2Q1Acc s/DwErr))) (acc (list sf/D2Q1Acc)))
-                         -> (res/Result (list sf/D2Q1Acc) s/DwErr)
+  ;; Worker accumulators in order, or Ok nil as soon as one worker declined the shared plan.
+  (def- unwrap-d2q1-accs ((rs (list (res/Result (? sf/D2Q1Acc) s/DwErr))) (acc (list sf/D2Q1Acc)))
+                         -> (res/Result (? (list sf/D2Q1Acc)) s/DwErr)
     (if (null rs) (res/Ok (reverse acc))
-      (match (car rs) ((res/Err e) (res/Err e)) ((res/Ok a) (unwrap-d2q1-accs (cdr rs) (cons a acc))))))
+      (match (car rs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok a) (if (null a) (res/Ok nil) (unwrap-d2q1-accs (cdr rs) (cons a acc)))))))
+
+  ;; Finalized rows of the shared D2Q1 plan over every worker task, or nil (generic fallback) when a worker declined.
+  (def- fused-d2q1-rows ((w i64) (sc s/DwSchema) (tab f64-vec) (cv (pvec i64)) (pos-map i64-vec) (pp (? p/DwPred))
+                         (d2q sf/D2Q1Plan) (tasks (list WkTask))) -> (res/Result (? (list (pvec s/DwVal))) s/DwErr) !actors
+    (let ((wres (if (fx<= w 1)
+                  (list (wk-fused-d2q1-plan sc tab cv pos-map pp d2q (car tasks)))
+                  (pmap (lambda ((wt WkTask)) (wk-fused-d2q1-plan sc tab cv pos-map pp d2q wt)) tasks))))
+      (match (unwrap-d2q1-accs wres nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok accs) (res/Ok (if (null accs) nil (sf/dw-fast-d2-q1-finalize d2q (sf/dw-fast-d2-q1-merge d2q accs))))))))
 
   ;; Try fused 1-pass worker-local decode + aggregate directly over io_uring byte slices (0 MB cross-worker copy!).
   (def- try-fused-parquet-eval ((nw i64) (sc s/DwSchema) (pf pq/File) (surv-rgs (list i64)) (cols (list i64))
@@ -778,25 +865,15 @@
                 (if (null mg) (res/Ok nil) (av/dw-vec-global-finalize sc mg)))))
            (let* ((zm-tbl (c/dw-table-from-stripes sc (footer-zm-stripes sc pf rv 0 n-surv (pvec-empty))))
                   (d2q (sf/dw-fast-plan-d2-q1 zm-tbl pp gcs aggs)))
-             (if (null d2q) (res/Ok nil)
-               (let ((wres (if (fx<= w 1)
-                             (list (wk-fused-d2q1-plan sc tab cv pos-map pp d2q (car tasks)))
-                             (pmap (lambda ((wt WkTask)) (wk-fused-d2q1-plan sc tab cv pos-map pp d2q wt)) tasks))))
-                 (match (unwrap-d2q1-accs wres nil)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok accs) (res/Ok (sf/dw-fast-d2-q1-finalize d2q (sf/dw-fast-d2-q1-merge d2q accs))))))))))
+             (if (null d2q) (res/Ok nil) (fused-d2q1-rows w sc tab cv pos-map pp d2q tasks)))))
         ;; Sorted Direct2 Q1 agg directly over Parquet scan (PQ4 -> 0 MB returned from workers!).
         ((p/PlanSort (p/PlanHashAgg (p/PlanScan _ _ pp) gcs aggs) keys)
          (let* ((zm-tbl (c/dw-table-from-stripes sc (footer-zm-stripes sc pf rv 0 n-surv (pvec-empty))))
                 (d2q (sf/dw-fast-plan-d2-q1 zm-tbl pp gcs aggs)))
            (if (null d2q) (res/Ok nil)
-             (let ((wres (if (fx<= w 1)
-                           (list (wk-fused-d2q1-plan sc tab cv pos-map pp d2q (car tasks)))
-                           (pmap (lambda ((wt WkTask)) (wk-fused-d2q1-plan sc tab cv pos-map pp d2q wt)) tasks))))
-               (match (unwrap-d2q1-accs wres nil)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok accs)
-                  (res/Ok (ea/dw-exec-sort-rows (sf/dw-fast-d2-q1-finalize d2q (sf/dw-fast-d2-q1-merge d2q accs)) keys))))))))
+             (match (fused-d2q1-rows w sc tab cv pos-map pp d2q tasks)
+               ((res/Err e) (res/Err e))
+               ((res/Ok rows) (res/Ok (if (null rows) nil (ea/dw-exec-sort-rows rows keys))))))))
         (_ (res/Ok nil)))))
 
   ;; Parallel decode across ALL (surviving RGs x projected cols) tasks (0 pq/File captured!).
