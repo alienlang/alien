@@ -21,6 +21,10 @@
 
 _Static_assert(USER_KEY_BYTES == ALIENFS_KEY_MAX && USER_VALUE_BYTES == ALIENFS_VALUE_MAX &&
                sizeof(struct kv_request) <= PAGE, "kernel and service agree on filesystem limits");
+_Static_assert(USER_BASE < ELF_END && ELF_END <= USER_STACK && USER_STACK < USER_TOP &&
+               ((USER_BASE | ELF_END | USER_STACK | USER_TOP) & (PAGE - 1)) == 0 &&
+               ELF_END - USER_BASE <= 32u * PAGE && USER_TOP - USER_BASE <= 512u * PAGE,
+               "ELF page mask and user page table cover their entire address windows");
 
 extern void *memset(void *, int, size_t), *memcpy(void *, const void *, size_t);
 extern uint64_t pml4[512], pd_low[512], pd_mmio[512];
@@ -286,11 +290,19 @@ fail:
     return 0;
 }
 
+/* A user leaf may address only a private frame currently owned by this process. */
+static int frame_owned(struct process const *p, uintptr_t pa) {
+    uintptr_t offset = pa - (uintptr_t)pages;
+    return offset < sizeof(pages) && owners[offset / PAGE] == id(p) + 1;
+}
+
 /* Check a complete one-page user span before doing any I/O, then use its supervisor alias. */
 static void *user_span(const struct process *p, uint64_t va, size_t n, uint64_t required) {
     if (va < USER_BASE || va >= USER_TOP || n > PAGE - (va & (PAGE - 1))) return NULL;
     uint64_t v = *pte(p, va), mask = PRESENT | USER | required;
-    return (v & mask) == mask ? (void *)((v & ADDR) | (va & (PAGE - 1))) : NULL;
+    uintptr_t pa = v & ADDR;
+    if ((v & mask) != mask || !frame_owned(p, pa)) return NULL;
+    return (void *)(pa | (va & (PAGE - 1)));
 }
 
 static struct cap *find_cap(struct process *p, uint64_t h) {
@@ -366,12 +378,11 @@ static int64_t move_page(struct process *src, const struct cap *c, uint64_t from
     const uint64_t need = PRESENT | WRITE | USER | NX;
     if (old == MOVED) return -116;
     if ((old & need) != need || (*out != 0 && *out != MOVED)) return -22;
-    uintptr_t pa = old & ADDR, base = (uintptr_t)pages;
-    if (pa < base || pa - base >= sizeof(pages) || owners[(pa - base) / PAGE] != id(src) + 1)
-        os_panic("move ownership");
+    uintptr_t pa = old & ADDR;
+    if (!frame_owned(src, pa)) os_panic("move ownership");
     *in = MOVED;
     invlpg(from);
-    owners[(pa - base) / PAGE] = (uint8_t)(id(dst) + 1);
+    owners[(pa - (uintptr_t)pages) / PAGE] = (uint8_t)(id(dst) + 1);
     *out = pa | need;
     ++src->moves;
     return 0;
@@ -597,11 +608,18 @@ static int reject_wx(void) {
         copy[h.phoff + i * sizeof(struct phdr) + offsetof(struct phdr, flags)] |= 2;
         break;
     }
+    if (elf_plan(copy, n, &h, plan) != -2) return 0;
+    /* Re-parse the clean image before testing an empty W+X segment (memsz == 0, PF_W | PF_X). */
+    if (elf_plan(elf_rogue, n, &h, plan) || h.phnum < 2 || plan[1].memsz != 0) return 0;
+    memcpy(copy, elf_rogue, n);
+    copy[h.phoff + sizeof(struct phdr) + offsetof(struct phdr, flags)] |= 3;
     return elf_plan(copy, n, &h, plan) == -2;
 }
 
 enum elf_fault {
-    MEM_WRAP, FILE_GT_MEM, FILE_OVERRUN, LOAD_OVERLAP, SUPERVISOR_VA, UPPER_VA, ENTRY_DATA, ENTRY_OUTSIDE, ENTRY_NONCANON
+    MEM_WRAP, FILE_GT_MEM, FILE_OVERRUN, OFF_WRAP, PHOFF_WRAP, LOAD_OVERLAP, SAME_PAGE_OVERLAP,
+    VA_ZERO, SUPERVISOR_VA, VA_NONCANON, UPPER_VA, VA_STRADDLE, NO_READ_PERM,
+    ENTRY_DATA, ENTRY_OUTSIDE, ENTRY_NONCANON
 };
 
 /* Mutate one checked ELF field at a time and exercise the real plan stage without mapping it. */
@@ -616,15 +634,32 @@ static int reject_elf_case(enum elf_fault fault) {
     case MEM_WRAP: plan[0].memsz = UINT64_MAX; break;
     case FILE_GT_MEM: plan[0].memsz = plan[0].filesz - 1; break;
     case FILE_OVERRUN: plan[0].off = size; break;
+    case OFF_WRAP: plan[0].off = UINT64_MAX - 15; plan[0].filesz = 32; break;
+    case PHOFF_WRAP: h.phoff = UINT64_MAX - 16; break;
     case LOAD_OVERLAP: plan[1] = plan[0]; break;
+    case SAME_PAGE_OVERLAP:
+        plan[1].va = plan[0].va + 0x800;
+        plan[1].off = plan[0].off + 0x800;
+        plan[1].filesz = 0;
+        plan[1].memsz = 0x100;
+        break;
+    case VA_ZERO: plan[0].va = 0; break;
     case SUPERVISOR_VA: plan[0].va = 0x100000; break;
+    case VA_NONCANON: plan[0].va = UINT64_C(0x800000000000); break;
     case UPPER_VA: plan[0].va = UINT64_C(0xffff800000000000); break;
+    case VA_STRADDLE:
+        plan[1].va = ELF_END - PAGE;
+        plan[1].off = 0;
+        plan[1].filesz = 0;
+        plan[1].memsz = 2 * PAGE;
+        break;
+    case NO_READ_PERM: plan[1].flags = 2; break;
     case ENTRY_DATA: h.entry = USER_PRIVATE; break; /* RW/NX BSS is not an entry segment. */
     case ENTRY_OUTSIDE: h.entry = USER_MOVE; break;
     case ENTRY_NONCANON: h.entry = UINT64_C(0x800000000000); break;
     }
     memcpy(copy, &h, sizeof(h));
-    memcpy(copy + h.phoff, plan, h.phnum * sizeof(*plan));
+    if (fault != PHOFF_WRAP) memcpy(copy + h.phoff, plan, h.phnum * sizeof(*plan));
     return elf_plan(copy, size, &h, plan) == -1;
 }
 
@@ -649,8 +684,23 @@ static int verify_rx_alias(void) {
     }
     /* Exercise the same guard assembly relies on, without executing an invalid return. */
     valid &= valid_return(p, p->regs.rip, USER_TOP) && !valid_return(p, USER_STACK, USER_TOP) &&
+             !valid_return(p, p->regs.rip, USER_STACK) && !valid_return(p, p->regs.rip, USER_TOP + 1) &&
              !valid_return(p, UINT64_C(0x800000000000), USER_TOP) &&
              !valid_return(p, p->regs.rip, UINT64_C(0x800000000000));
+    /* Synthetic PA 0, kernel RAM, and unowned pool aliases must all fail ownership checks. */
+    uint64_t *slot = pte(p, USER_MOVE);
+    valid &= (*slot == 0) && !frame_owned(p, 0) && !frame_owned(p, 0x100000);
+    *slot = PRESENT | USER | WRITE | NX;
+    valid &= !user_span(p, USER_MOVE, 1, 0) && !user_span(p, USER_MOVE, 1, WRITE);
+    *slot = UINT64_C(0x100000) | PRESENT | USER | WRITE | NX;
+    valid &= !user_span(p, USER_MOVE, 1, 0);
+    for (unsigned i = 0; i < NFRAME; ++i) {
+        if (owners[i] == id(p) + 1) continue;
+        *slot = (uintptr_t)pages[i] | PRESENT | USER | WRITE | NX;
+        valid &= !user_span(p, USER_MOVE, 1, 0);
+        break;
+    }
+    *slot = 0;
     drop(p);
     return count && valid;
 }
@@ -743,12 +793,45 @@ static void rogue_command(const char *arg) {
     os_print("error: unexpected rogue result\n");
 }
 
+/* Exercise move_page rejection paths without running the test processes: unowned page,
+ * self-move, occupied destination, valid transfer, double-move (-116), and post-move span check. */
+static int verify_move_boundaries(void) {
+    struct process *a = &proc[1], *b = &proc[2];
+    if (alive(a) || alive(b)) return 0;
+    if (!load(a, &mover, 0, DEMO_SEND) || !load(b, &mover, 0, DEMO_RECV)) {
+        drop(a); drop(b); return 0;
+    }
+    grant_peer(a, b);
+    struct cap self_cap = {.handle = 9, .generation = a->generation, .rights = CAP_MOVE, .target = id(a)};
+    int ok = move_page(a, &a->caps[1], USER_MOVE, USER_MOVE) == -22; /* Source unmapped/unowned. */
+    if (ok && alloc_page(a, USER_MOVE, WRITE | NX) && alloc_page(b, USER_MOVE, WRITE | NX)) {
+        ok &= move_page(a, &a->caps[1], USER_MOVE, USER_MOVE) == -22; /* Occupied destination rejected. */
+        ok &= move_page(a, &a->caps[1], USER_STACK, USER_MOVE) == -22;
+        ok &= move_page(a, &a->caps[1], USER_MOVE, USER_STACK) == -22;
+    } else ok = 0;
+    /* Free b's page at USER_MOVE and verify valid move, double-move (-116), self-move (-22 on MOVED), and spans. */
+    if (ok) {
+        uintptr_t bpa = *pte(b, USER_MOVE) & ADDR;
+        *pte(b, USER_MOVE) = 0;
+        owners[(bpa - (uintptr_t)pages) / PAGE] = 0;
+        ok &= move_page(a, &a->caps[1], USER_MOVE, USER_MOVE) == 0;
+        ok &= move_page(a, &a->caps[1], USER_MOVE, USER_MOVE) == -116;
+        /* With *in == MOVED, peer move returns -116 while self-move must still reject with -22. */
+        ok &= move_page(a, &self_cap, USER_MOVE, USER_MOVE) == -22;
+        ok &= !user_span(a, USER_MOVE, 1, 0) && user_span(b, USER_MOVE, 1, WRITE) != NULL;
+    }
+    drop(a);
+    drop(b);
+    return ok;
+}
+
 /* Give the test only the local rights its invalid-buffer calls must pass before validation. */
 static int verify_user_pointers(void) {
     struct process *p = &proc[3];
     if (proc[0].state != WAITING || !user_span(&proc[0], USER_PRIVATE, 1, WRITE)) return 0;
     if (load(p, &rogue, CAP_CONSOLE | CAP_FS, ROGUE_POINTERS) &&
-        !user_span(p, USER_PRIVATE, 1, 0) && schedule() && p->state == EXITED && !p->status) return 1;
+        !user_span(p, USER_PRIVATE, 1, 0) && schedule() && p->state == EXITED && !p->status &&
+        verify_move_boundaries()) return 1;
     drop(p);
     return 0;
 }

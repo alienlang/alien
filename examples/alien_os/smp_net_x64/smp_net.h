@@ -27,6 +27,8 @@
 /* ---- Net region (net_emit.aln K- constants) ---- */
 #define NET_Q 64
 #define NET_BUF 2048
+#define NET_FRAME_MAX 1514
+#define NET_RX_MAX (VIRTIO_NET_HDR_SIZE + NET_FRAME_MAX)
 #define NET_LEN 0x43000
 #define NET_RXD 0x1000
 #define NET_RXA 0x1400

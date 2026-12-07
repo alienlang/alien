@@ -185,6 +185,7 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) uint64_t nextMountGen;
 @property(nonatomic) BOOL suppressCallbacks;
 @property(nonatomic) BOOL suppressAnimations;
+@property(nonatomic) BOOL themeSwitching;
 @property(nonatomic) uint32_t scrollSampleSeq;
 @property(nonatomic) uint32_t scrollSampleEpoch;
 @property(nonatomic) int32_t displayScaleQ4;
@@ -317,11 +318,13 @@ static void mountNativeHostedViewIfReady(AMUIKitViewController *vc, AMUIKitNode 
 static void applyVisualProps(AMUIKitViewController *vc, AMUIKitNode *n,
                              void (^changes)(void), BOOL isColorOrAlpha) {
   int32_t durMs = n.animDurationMs;
-  BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
-  if (vc.suppressAnimations || !n.hasAppliedInitialFrame || durMs <= 0) {
+  if (vc.suppressAnimations || vc.themeSwitching ||
+      am_ios_host_is_bulk_update(vc.alienHost) ||
+      !n.hasAppliedInitialFrame || durMs <= 0) {
     changes();
     return;
   }
+  BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
   if (reduceMotion) {
     if (!isColorOrAlpha) {
       changes();
@@ -581,28 +584,61 @@ static void tintIOSDescendants(UIView *v, UIColor *c, BOOL setTextColor) {
   }
 }
 
+static void updateChromeCardAppearance(AMUIKitNode *n, BOOL dark) {
+  UIView *v = n.view;
+  if (@available(iOS 13.0, *))
+    v.layer.cornerCurve = kCACornerCurveContinuous;
+  if (dark) {
+    v.layer.borderWidth = 0.5;
+    v.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10].CGColor;
+    v.layer.shadowOpacity = 0.0f;
+  } else {
+    v.layer.borderWidth = 0.0;
+    v.layer.shadowColor = UIColor.blackColor.CGColor;
+    v.layer.shadowOpacity = 0.06f;
+    v.layer.shadowRadius = 10.0;
+    v.layer.shadowOffset = CGSizeMake(0, 3);
+  }
+}
+
+static void applyChromeRootTheme(AMUIKitViewController *vc, AMUIKitNode *n, BOOL dark) {
+  UIUserInterfaceStyle st = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+  BOOL styleChanged = (vc.overrideUserInterfaceStyle != st);
+  UIColor *canvas = dark ? UIColor.blackColor : UIColor.systemGroupedBackgroundColor;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  if (styleChanged) {
+    vc.themeSwitching = YES;
+    vc.overrideUserInterfaceStyle = st;
+    [vc setNeedsStatusBarAppearanceUpdate];
+    __weak AMUIKitViewController *wvc = vc;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      AMUIKitViewController *svc = wvc;
+      if (svc) svc.themeSwitching = NO;
+    });
+  }
+  vc.view.backgroundColor = canvas;
+  n.view.backgroundColor = canvas;
+  if (styleChanged && vc.nodes) {
+    for (AMUIKitNode *other in vc.nodes.allValues) {
+      if (other != n && [other.chromeRole isEqualToString:@"chrome:card"]) {
+        updateChromeCardAppearance(other, dark);
+      }
+    }
+  }
+  [CATransaction commit];
+}
+
 static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString *role) {
+  BOOL sameRole = (n.chromeRole && [n.chromeRole isEqualToString:role]);
   n.chromeRole = role;
-  n.chromeTinted = NO;
+  if (!sameRole)
+    n.chromeTinted = NO;
   UIView *v = n.view;
   if ([role isEqualToString:@"chrome:root"]) {
     v.clipsToBounds = NO;
     if (n.hasBgRgba) {
-      BOOL dark = rgbaIsDark(n.lastBgRgba);
-      UIUserInterfaceStyle st = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-      BOOL styleChanged = (vc.overrideUserInterfaceStyle != st);
-      vc.overrideUserInterfaceStyle = st;
-      /* Native iOS grouped canvas: pure OLED black in dark, systemGroupedBackground in light. */
-      vc.view.backgroundColor = dark ? UIColor.blackColor : UIColor.systemGroupedBackgroundColor;
-      v.backgroundColor = vc.view.backgroundColor;
-      [vc setNeedsStatusBarAppearanceUpdate];
-      if (styleChanged && vc.nodes) {
-        for (AMUIKitNode *other in vc.nodes.allValues) {
-          if (other != n && [other.chromeRole isEqualToString:@"chrome:card"]) {
-            applyChromeRole(vc, other, other.chromeRole);
-          }
-        }
-      }
+      applyChromeRootTheme(vc, n, rgbaIsDark(n.lastBgRgba));
     }
   } else if ([role isEqualToString:@"chrome:nav"] || [role isEqualToString:@"chrome:tabbar"]) {
     v.clipsToBounds = NO;
@@ -668,20 +704,7 @@ static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString 
     if (@available(iOS 13.0, *))
       v.layer.cornerCurve = kCACornerCurveContinuous;
   } else if ([role isEqualToString:@"chrome:card"]) {
-    if (@available(iOS 13.0, *))
-      v.layer.cornerCurve = kCACornerCurveContinuous;
-    BOOL dark = (vc.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
-    if (dark) {
-      v.layer.borderWidth = 0.5;
-      v.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10].CGColor;
-      v.layer.shadowOpacity = 0.0f;
-    } else {
-      v.layer.borderWidth = 0.0;
-      v.layer.shadowColor = UIColor.blackColor.CGColor;
-      v.layer.shadowOpacity = 0.06f;
-      v.layer.shadowRadius = 10.0;
-      v.layer.shadowOffset = CGSizeMake(0, 3);
-    }
+    updateChromeCardAppearance(n, vc.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
   } else if ([role isEqualToString:@"chrome:heart_burst"]) {
     v.layer.shadowColor = UIColor.blackColor.CGColor;
     v.layer.shadowOpacity = 0.42f;
@@ -833,17 +856,17 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   UIView *v = n.view;
   switch (p) {
   case AM_PROP_BG_RGBA: {
+    if (n.hasBgRgba && n.lastBgRgba == x)
+      break;
     n.lastBgRgba = x;
     n.hasBgRgba = YES;
     if ([n.chromeRole isEqualToString:@"chrome:root"]) {
-      BOOL dark = rgbaIsDark(x);
-      UIUserInterfaceStyle st = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-      vc.overrideUserInterfaceStyle = st;
-      if (vc.view.window) vc.view.window.overrideUserInterfaceStyle = st;
-      vc.view.backgroundColor = color(x);
-      [vc setNeedsStatusBarAppearanceUpdate];
+      applyChromeRootTheme(vc, n, rgbaIsDark(x));
+      break;
     }
-    UIColor *bg = chromeOwnsBackground(n.chromeRole) ? UIColor.clearColor : color(x);
+    if (chromeOwnsBackground(n.chromeRole))
+      break;
+    UIColor *bg = color(x);
     applyVisualProps(vc, n, ^{ v.backgroundColor = bg; }, YES);
     break;
   }

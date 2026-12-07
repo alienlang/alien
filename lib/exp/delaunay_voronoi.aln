@@ -8,7 +8,9 @@
   (import exp.geo_geom :as gg)
   (export Box make-box box-xmin box-ymin box-xmax box-ymax
           Cell cell-polygon cell-area cell-centroid cell-energy
-          Voronoi voronoi-sites voronoi-cells voronoi-area voronoi-energy voronoi-clipped voronoi-lloyd)
+          Voronoi voronoi-sites voronoi-cells voronoi-area voronoi-energy voronoi-clipped voronoi-lloyd del-lloyd-relax
+          VoronoiDual voronoidual-diagram voronoidual-centers voronoidual-ridge-sites voronoidual-ridge-faces
+          del-voronoi)
 
   ;; Closed clipping rectangle; operations reject reversed, empty or nonfinite extents.
   (struct Box (xmin f64) (ymin f64) (xmax f64) (ymax f64))
@@ -16,6 +18,9 @@
   (struct Cell (polygon f64-vec) (area f64) (centroid p/Point2) (energy f64))
   ;; One cell per distinct site in first-occurrence order, with compensated total moments.
   (struct Voronoi (sites f64-vec) (cells (vec Cell)) (area f64) (energy f64))
+  ;; Interior ridges connect face circumcenters; a right face of -1 denotes an outward ray.
+  ;; The directed site pair for a ray follows the CCW hull, so the ray points to its right.
+  (struct VoronoiDual (diagram Voronoi) (centers f64-vec) (ridge-sites i32-vec) (ridge-faces i32-vec))
   ;; Plane a*x + b*y <= c on the integer grid, before rounding any intersections.
   (struct Line (a int) (b int) (c int))
   ;; Homogeneous vertex with a positive denominator, and the incoming supporting line.
@@ -23,28 +28,36 @@
   ;; All exact coordinates share 2^exponent as their physical unit.
   (struct Grid (sites (vec int)) (rect (list Corner)) (exponent i64) (width int) (height int))
 
-  ;; Read only after a public limit record has passed validation.
-  (def- narrow ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
   ;; Twice the interleaved site offset.
   (defmacro vx (c i) `(f64-vec-ref ,c (fx* 2 ,i)))
   ;; Second coordinate of a validated site id.
   (defmacro vy (c i) `(f64-vec-ref ,c (fx+ 1 (fx* 2 ,i))))
   ;; Destination slot in a packed triangle.
   (defmacro next (e) `(if (fx= (fxmod ,e 3) 2) (fx- ,e 2) (fx+ ,e 1)))
+  ;; Previous edge slot supplies the opposite vertex for an exact cocircular tie test.
+  (defmacro prev (e) `(if (fx= (fxmod ,e 3) 0) (fx+ ,e 2) (fx- ,e 1)))
   ;; Width of the clipping rectangle.
   (def- width ((b Box)) -> f64 (f64- (box-xmax b) (box-xmin b)))
   ;; Height of the clipping rectangle.
   (def- height ((b Box)) -> f64 (f64- (box-ymax b) (box-ymin b)))
+  ;; Check Box representation before using any of its typed field accessors.
+  (def- (box-shape? a) ((b a)) -> bool
+    (and (box-p b) (vecp b) (fx= (len b) 5) (equal (vec-ref b 0) '__struct_exp.delaunay_voronoi/box)
+         (f64p (vec-ref b 1)) (f64p (vec-ref b 2)) (f64p (vec-ref b 3)) (f64p (vec-ref b 4))))
+  ;; Recover a box only after its raw shape has been validated.
+  (def- (as-box a) ((b a)) -> Box (let ((v (if (eq 0 1) 0 b))) v))
   ;; Require representable extents and total measure before lifting or allocating cells.
   (def- box? ((b Box)) -> bool
     (let* ((w (width b)) (h (height b)) (a (f64* w h)))
       (and (p/finite? w) (p/finite? h) (p/finite? a) (f64> w 0.0) (f64> h 0.0) (f64> a 0.0))))
-  ;; A clipped cell can only be required to contain a site that lies in the clipping box.
+  ;; Site containment is relevant for the fan origin and for Lloyd's input contract.
+  (def- in-bounds? ((x f64) (y f64) (b Box)) -> bool
+    (and (p/finite? x) (p/finite? y) (not (f64< x (box-xmin b))) (not (f64> x (box-xmax b)))
+         (not (f64< y (box-ymin b))) (not (f64> y (box-ymax b)))))
+  ;; Lloyd and the compatibility clipping API require all sites inside the box.
   (def- in-box? ((c f64-vec) (b Box) (i i64)) -> bool
-    (if (fx>= (fx* 2 i) (len c)) t
-      (let ((x (vx c i)) (y (vy c i)))
-        (if (and (p/finite? x) (p/finite? y) (not (f64< x (box-xmin b))) (not (f64> x (box-xmax b)))
-                 (not (f64< y (box-ymin b))) (not (f64> y (box-ymax b)))) (in-box? c b (fx+ i 1)) nil))))
+    (or (fx>= (fx* 2 i) (len c))
+        (and (in-bounds? (vx c i) (vy c i) b) (in-box? c b (fx+ i 1)))))
   ;; Lift the box and the sites using a single power of two.
   (def- append-box ((out !f64-vec) (c f64-vec) (b Box) (i i64)) -> !f64-vec
     (if (fx< i (len c)) (append-box (f64-vec-set out i (f64-vec-ref c i)) c b (fx+ i 1))
@@ -96,7 +109,7 @@
   ;; Charge every input corner before one clipping pass; only nearby Delaunay sites are needed.
   (def- clip-cell ((g Grid) (q (list Corner)) (i i64) (ns (list i64)) (fuel i64))
     -> (r/Result (pair (list Corner) i64) str)
-    (cond ((null q) (r/Err "voronoi: empty exact cell"))
+    (cond ((null q) (r/Ok (cons nil fuel)))
           ((null ns) (r/Ok (cons q fuel)))
           (t (let ((n (len q)))
                (if (fx< fuel n) (r/Err "voronoi: clipping work limit")
@@ -194,21 +207,68 @@
   ;; Form a nonnegative physical second moment using the original box dimensions.
   (def- scaled-moment ((m f64) (a f64) (w f64)) -> f64
     (f64* (f64* (f64* (f64/ m 12.0) a) w) w))
+  ;; Difference of two rational vertices, with a positive denominator shared by both axes.
+  (def- delta ((a Corner) (b Corner)) -> Corner
+    (let ((u (corner-w a)) (v (corner-w b)))
+      (make-corner (- (* (corner-x b) u) (* (corner-x a) v))
+                   (- (* (corner-y b) u) (* (corner-y a) v)) (* u v) (corner-incoming a))))
+  ;; Test exact dimension before returning an empty cell for a tangent box or vanished bisector.
+  (def- flat? ((a Corner) (b Corner) (q (list Corner))) -> bool
+    (if (null q) t
+      (let ((c (delta a (car q))))
+        (and (= (* (corner-x b) (corner-y c)) (* (corner-y b) (corner-x c)))
+             (flat? a b (cdr q))))))
+  ;; Pick the first noncoincident direction from the anchor.
+  (def- zero-area? ((a Corner) (q (list Corner))) -> bool
+    (if (null q) t
+      (let ((b (delta a (car q))))
+        (if (and (= (corner-x b) 0) (= (corner-y b) 0)) (zero-area? a (cdr q))
+          (flat? a b (cdr q))))))
+  ;; Use a point on the polygon as the fan origin when the site is outside the box.
+  (def- anchor-local ((g Grid) (a Corner) (b Corner)) -> Local
+    (let* ((d (delta a b)) (w (corner-w d)))
+      (make-local (moment-ratio (corner-x d) (* w (grid-width g)))
+                  (moment-ratio (corner-y d) (* w (grid-height g))))))
+  ;; Squared moment for x + u, x + v, x at the three vertices of a triangle.
+  (def- translated-quadratic ((x f64) (u f64) (v f64)) -> f64
+    (f64+ (f64* x (f64+ (f64* 6.0 x) (f64* 4.0 (f64+ u v)))) (quadratic u v)))
+  ;; Integrate around a convex corner so exterior sites cannot cancel the cell area.
+  (def- anchored-fan ((g Grid) (o Corner) (q (list Corner)) (a Local) (s Local) (m Moments)) -> Moments
+    (if (null q) m
+      (let* ((b (anchor-local g o (car q))) (x (local-x a)) (y (local-y a)) (u (local-x b)) (v (local-y b))
+             (z (f64- (f64* x v) (f64* y u))))
+        (anchored-fan g o (cdr q) b s
+          (make-moments (f64+ (moments-area2 m) z)
+                        (f64+ (moments-mx m) (f64* z (f64+ x u))) (f64+ (moments-my m) (f64* z (f64+ y v)))
+                        (f64+ (moments-xx m) (f64* z (translated-quadratic (local-x s) x u)))
+                        (f64+ (moments-yy m) (f64* z (translated-quadratic (local-y s) y v))))))))
+  ;; Represent an empty or zero-measure intersection by an empty ring and the original site.
+  (def- empty-cell ((x f64) (y f64)) -> Cell
+    (make-cell (f64-vec-make 0 0.0) 0.0 (p/make-point2 x y) 0.0))
   ;; Return a cell only if all reported measures and geometry are representable.
-  (def- finish-cell ((g Grid) (b Box) (c f64-vec) (i i64) (q (list Corner))) -> (r/Result Cell str)
-    (if (or (fx< (len q) 3) (fx> (len q) 5592405)) (r/Err "voronoi: polygon size limit")
-      (let* ((x (vx c i)) (y (vy c i)) (w (width b)) (h (height b)) (a0 (f64* w h))
-             (m (fan g i q (local g i (last-corner (car q) (cdr q))) (make-moments 0.0 0.0 0.0 0.0 0.0)))
-             (z (moments-area2 m)) (a (f64* (f64* 0.5 z) a0)))
-        (if (not (and (f64> a 0.0) (p/finite? a))) (r/Err "voronoi: cell area is not representable")
-          (let* ((u (f64+ x (f64* w (f64/ (moments-mx m) (f64* 3.0 z)))))
-                 (v (f64+ y (f64* h (f64/ (moments-my m) (f64* 3.0 z)))))
-                 (energy (f64+ (scaled-moment (moments-xx m) a0 w) (scaled-moment (moments-yy m) a0 h)))
-                 (pg (output-polygon q (grid-exponent g))))
-            (if (and (fx>= (len pg) 6) (contains-site? pg x y 0 (fxshr (len pg) 1))
-                     (p/finite? u) (p/finite? v) (p/finite? energy) (not (f64< energy 0.0)))
-              (r/Ok (make-cell pg a (p/make-point2 (clamp u (box-xmin b) (box-xmax b)) (clamp v (box-ymin b) (box-ymax b))) energy))
-              (r/Err "voronoi: binary64 cell geometry or moment is not representable")))))))
+  (def- finish-cell ((g Grid) (b Box) (c f64-vec) (i i64) (q (list Corner)) (inside bool)) -> (r/Result Cell str)
+    (let ((x (vx c i)) (y (vy c i)) (n (len q)))
+      (cond ((fx> n 5592405) (r/Err "voronoi: polygon size limit"))
+            ((or (fx< n 3) (and (not inside) (zero-area? (car q) (cdr q))))
+             (if inside (r/Err "voronoi: degenerate clipped cell") (r/Ok (empty-cell x y))))
+            (t (measure-cell g b x y i q inside)))))
+  ;; Choose a stable fan origin and convert moments from the normalized box into world coordinates.
+  (def- measure-cell ((g Grid) (b Box) (x f64) (y f64) (i i64) (q (list Corner)) (inside bool)) -> (r/Result Cell str)
+    (let* ((w (width b)) (h (height b)) (a0 (f64* w h)) (o (car q)) (e (grid-exponent g))
+           (zero (make-moments 0.0 0.0 0.0 0.0 0.0))
+           (m (if inside (fan g i q (local g i (last-corner o (cdr q))) zero)
+                (anchored-fan g o (cdr q) (make-local 0.0 0.0) (local g i o) zero)))
+           (z (moments-area2 m)) (a (f64* (f64* 0.5 z) a0)))
+      (if (not (and (f64> a 0.0) (p/finite? a))) (r/Err "voronoi: cell area is not representable")
+        (let* ((ox (if inside x (ratio (corner-x o) (corner-w o) e))) (oy (if inside y (ratio (corner-y o) (corner-w o) e)))
+               (u (f64+ ox (f64* w (f64/ (moments-mx m) (f64* 3.0 z)))))
+               (v (f64+ oy (f64* h (f64/ (moments-my m) (f64* 3.0 z)))))
+               (energy (f64+ (scaled-moment (moments-xx m) a0 w) (scaled-moment (moments-yy m) a0 h)))
+               (pg (output-polygon q e)))
+          (if (and (fx>= (len pg) 6) (or (not inside) (contains-site? pg x y 0 (fxshr (len pg) 1)))
+                   (p/finite? u) (p/finite? v) (p/finite? energy) (not (f64< energy 0.0)))
+            (r/Ok (make-cell pg a (p/make-point2 (clamp u (box-xmin b) (box-xmax b)) (clamp v (box-ymin b) (box-ymax b))) energy))
+            (r/Err "voronoi: binary64 cell geometry or moment is not representable"))))))
 
   ;; Keep area and energy summation stable over thousands of distinct cells.
   (struct Sum (value f64) (correction f64))
@@ -225,7 +285,7 @@
       (match (clip-cell g (grid-rect g) i (at ns i) fuel)
         ((r/Err e) (r/Err e))
         ((r/Ok z)
-         (match (finish-cell g b c i (car z))
+         (match (finish-cell g b c i (car z) (in-bounds? (vx c i) (vy c i) b))
            ((r/Err e) (r/Err e))
            ((r/Ok a)
             (make-cells g b c ns (fx+ i 1) (cdr z) (put out i a)
@@ -239,26 +299,30 @@
             (let* ((ns (adjacency (vec-make k nil) f (t2/delaunay-halfedges d) 0))
                    (zero (make-sum 0.0 0.0)) (empty (make-cell (f64-vec-make 0 0.0) 0.0 (p/make-point2 0.0 0.0) 0.0)))
               (make-cells g b p0 ns 0 (fx- fuel e) (vec-make k empty) zero zero)))))))
-  ;; Reuse one budget for building the certified triangulation and for clipping its dual.
-  (def- diagram ((c f64-vec) (b Box) (l t2/DelaunayLimits) (fuel i64)) -> (r/Result (pair Voronoi i64) str)
+  ;; Validate box and packed lengths before any mesh or clipping storage is allocated.
+  (def- (input-mesh a) ((c f64-vec) (b Box) (l a) (fuel i64) (inside bool)) -> (r/Result (pair t2/Delaunay i64) str)
     (let* ((n (fxshr (len c) 1)) (cost (fx* n 12)))
-      (if (or (fx< fuel cost) (not (box? b)) (not (t2/delaunay-limits? l)) (fx= (fxand (len c) 1) 1)
-              (fx< n 3) (fx> n (narrow (t2/delaunaylimits-max-vertices l))) (not (in-box? c b 0)))
+      (if (or (fx< fuel cost) (not (box? b)) (fx= (fxand (len c) 1) 1)
+              (fx< n 3) (fx> n (t2/delaunay-vertex-limit l)) (and inside (not (in-box? c b 0))))
         (r/Err "voronoi: invalid box, sites or work limit")
-        (match (t2/delaunay-triangulate-budgeted c l (fx- fuel cost))
-          ((r/Err e) (r/Err e))
-          ((r/Ok z) (diagram-from-mesh (car z) b (cdr z)))))))
-  ;; Clip the exact dual to the closed box. Input must contain at least three noncollinear sites.
-  (def voronoi-clipped ((c f64-vec) (b Box) (l t2/DelaunayLimits)) -> (r/Result Voronoi str)
-    (match (diagram c b l (narrow (t2/delaunaylimits-max-work l)))
-      ((r/Err e) (r/Err e)) ((r/Ok v) (r/Ok (car v)))))
+        (t2/delaunay-triangulate-budgeted c l (fx- fuel cost)))))
+  ;; Reuse one budget for building the certified triangulation and for clipping its dual.
+  (def- (diagram a) ((c f64-vec) (b Box) (l a) (fuel i64)) -> (r/Result (pair Voronoi i64) str)
+    (match (input-mesh c b l fuel t)
+      ((r/Err e) (r/Err e))
+      ((r/Ok z) (diagram-from-mesh (car z) b (cdr z)))))
+  ;; Clip the exact dual for generators inside the box, without materializing ridges.
+  (def (voronoi-clipped a b) ((c f64-vec) (raw a) (l b)) -> (r/Result Voronoi str)
+    (if (not (box-shape? raw)) (r/Err "voronoi: invalid box")
+      (match (diagram c (as-box raw) l (t2/delaunay-work-limit l))
+        ((r/Err e) (r/Err e)) ((r/Ok v) (r/Ok (car v))))))
   ;; Extract the next generators in the same site order as the current diagram.
   (def- centroids ((out !f64-vec) (cs (vec Cell)) (i i64)) -> !f64-vec
     (if (fx= i (len cs)) out
       (let* ((q (cell-centroid (at cs i))) (j (fx* i 2)))
         (centroids (f64-vec-set (f64-vec-set out j (p/point2-x q)) (fx+ j 1) (p/point2-y q)) cs (fx+ i 1)))))
   ;; Stop at a floating-point fixed point; never accept a non-improving rounded step.
-  (def- lloyd ((d Voronoi) (b Box) (l t2/DelaunayLimits) (k i64) (fuel i64)) -> (r/Result Voronoi str)
+  (def- (lloyd a) ((d Voronoi) (b Box) (l a) (k i64) (fuel i64)) -> (r/Result Voronoi str)
     (let ((size (len (voronoi-sites d))))
       (cond ((fx= k 0) (r/Ok d))
             ((fx< fuel size) (r/Err "voronoi: centroid work limit"))
@@ -270,10 +334,60 @@
                       (cond ((not (fx= (len (voronoi-sites d1)) size)) (r/Err "voronoi: coincident relaxed sites"))
                             ((f64< (voronoi-energy d1) (voronoi-energy d)) (lloyd d1 b l (fx- k 1) (cdr z)))
                             (t (r/Ok d)))))))))))
+  ;; Preserve witness face numbering in a packed array of exactly rounded circumcenters.
+  (def- face-centers ((c f64-vec) (f i32-vec) (out !f64-vec) (e i64) (j i64)) -> (r/Result f64-vec str)
+    (if (fx= e (len f)) (r/Ok out)
+      (let* ((a (at f e)) (b (at f (fx+ e 1))) (z (at f (fx+ e 2))))
+        (match (p/del-circumcenter (p/make-point2 (vx c a) (vy c a)) (p/make-point2 (vx c b) (vy c b))
+                                  (p/make-point2 (vx c z) (vy c z)))
+          ((r/Err why) (r/Err why))
+          ((r/Ok q) (face-centers c f (f64-vec-set (f64-vec-set out j (p/point2-x q)) (fx+ j 1) (p/point2-y q))
+                                  (fx+ e 3) (fx+ j 2)))))))
+  ;; Cocircular diagonals have an exactly zero-dimensional dual, not a ridge.
+  (def- tied? ((c f64-vec) (f i32-vec) (e i64) (j i64)) -> bool
+    (let ((u (at f e)) (v (at f (next e))) (w (at f (prev e))) (x (at f (prev j))))
+      (= (p/incircle-sign (vx c u) (vy c u) (vx c v) (vy c v) (vx c w) (vy c w) (vx c x) (vy c x)) 0)))
+  ;; Select one half-edge per positive-length ridge, including each boundary ray.
+  (def- ridge-edges ((c f64-vec) (f i32-vec) (h i32-vec) (e i64) (out (list i64))) -> (list i64)
+    (if (fx< e 0) out
+      (let ((j (at h e)))
+        (ridge-edges c f h (fx- e 1) (if (or (fx< j 0) (and (fx> j e) (not (tied? c f e j)))) (cons e out) out)))))
+  ;; Pack two site ids and two incident face ids per ridge. -1 is the unbounded endpoint.
+  (def- pack-ridges ((f i32-vec) (h i32-vec) (es (list i64)) (sites !i32-vec) (faces !i32-vec) (i i64))
+    -> (pair i32-vec i32-vec)
+    (if (null es) (cons sites faces)
+      (let* ((e (car es)) (j (at h e)) (k (fx+ i 1)))
+        (pack-ridges f h (cdr es) (put (put sites i (at f e)) k (at f (next e)))
+                     (put (put faces i (fx/ e 3)) k (if (fx< j 0) -1 (fx/ j 3))) (fx+ i 2)))))
+  ;; Check the packed ridge and center bounds before allocating either output.
+  (def- make-dual ((m t2/Delaunay) (v Voronoi) (fuel i64)) -> (r/Result VoronoiDual str)
+    (let* ((c (t2/delaunay-points m)) (f (t2/delaunay-triangles m)) (h (t2/delaunay-halfedges m)) (e (len f)))
+      (if (or (fx< fuel (fx* 2 e)) (fx> e 16777216)) (r/Err "voronoi: dual output work or lane limit")
+        (match (face-centers c f (f64-vec-make (fx* 2 (fx/ e 3)) 0.0) 0 0)
+          ((r/Err why) (r/Err why))
+          ((r/Ok cc)
+           (let* ((es (ridge-edges c f h (fx- e 1) nil)) (n (fx* 2 (len es)))
+                  (rr (pack-ridges f h es (i32-vec-make n 0) (i32-vec-make n -1) 0)))
+             (r/Ok (make-voronoidual v cc (car rr) (cdr rr)))))))))
+  ;; Return the unbounded dual skeleton together with finite cells clipped to the given box.
+  (def (del-voronoi a b) ((xy f64-vec) (raw a) (limits b)) -> (r/Result VoronoiDual str)
+    (if (not (box-shape? raw)) (r/Err "voronoi: invalid box")
+      (let ((box (as-box raw)))
+        (match (input-mesh xy box limits (t2/delaunay-work-limit limits) nil)
+          ((r/Err why) (r/Err why))
+          ((r/Ok mesh)
+           (match (diagram-from-mesh (car mesh) box (cdr mesh))
+             ((r/Err why) (r/Err why))
+             ((r/Ok v) (make-dual (car mesh) (car v) (cdr v)))))))))
   ;; Perform up to k centroid steps under one triangulation and clipping budget.
-  (def voronoi-lloyd ((c f64-vec) (b Box) (k int) (l t2/DelaunayLimits)) -> (r/Result Voronoi str)
-    (let ((fuel (narrow (t2/delaunaylimits-max-work l))))
-      (if (not (and (fixnump k) (fx>= k 0) (fx<= k fuel))) (r/Err "voronoi: invalid iteration count")
-        (match (diagram c b l fuel)
-          ((r/Err e) (r/Err e)) ((r/Ok z) (lloyd (car z) b l (narrow k) (cdr z)))))))
+  (def (del-lloyd-relax a b) ((c f64-vec) (raw a) (k int) (l b)) -> (r/Result Voronoi str)
+    (let ((fuel (t2/delaunay-work-limit l)))
+      (if (not (and (fixnump k) (fx> fuel 0) (fx>= k 0) (fx<= k fuel) (box-shape? raw)))
+        (r/Err "voronoi: invalid box, limits or iteration count")
+        (let ((b (as-box raw)))
+          (match (diagram c b l fuel)
+            ((r/Err e) (r/Err e)) ((r/Ok z) (lloyd (car z) b l (fx+ k 0) (cdr z))))))))
+  ;; Compatibility name for bounded Lloyd relaxation.
+  (def (voronoi-lloyd a b) ((c f64-vec) (box a) (k int) (l b)) -> (r/Result Voronoi str)
+    (del-lloyd-relax c box k l))
 )

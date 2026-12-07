@@ -22,7 +22,7 @@
           pi f64-finite? f64-le f64-ge f64-abs f64-min f64-max f64-clamp f64-floor f64-ceil f64-hypot
           safe-floor-i64 safe-ceil-i64 safe-round-i64 safe-round-u8 clamp-i64 min-i64 max-i64 checked-mul-max align4
           f64-exp f64-log f64-pow f64-cbrt f64-sin f64-cos f64-atan f64-atan2
-          make-strip-ranges copy-u8-span concat-u8-strips copy-f64-span concat-f64-strips)
+          make-strip-ranges copy-u8-span concat-u8-strips copy-f64-span concat-f64-strips trans-cols)
 
   (import result :as res)
   (import exp.image :as img)
@@ -707,11 +707,21 @@
       (let ((k (min-i64 n (clamp-i64 nb 1 1024))))
         (strip-ranges-loop 0 k n nil))))
 
-  ;; Copies cnt bytes from src[soff .. soff+cnt) into affine dst[doff .. doff+cnt).
+  ;; Copies cnt bytes from src[soff .. soff+cnt) into affine dst[doff .. doff+cnt): spans of 64 bytes or more as two
+  ;; bulk memcpys (bytes-from-tvec, then an in-place u8-vec-copy-str), shorter ones byte by byte.
   (def copy-u8-span ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (cnt i64)) -> !u8-vec
+    (cond
+      ((fx<= cnt 0) dst)
+      ((and (fx>= cnt 64) (fx>= doff 0) (fx>= soff 0) (fx<= (fx+ soff cnt) (u8-vec-len src))
+            (fx<= (fx+ doff cnt) (u8-vec-len dst)))
+       (u8-vec-copy-str dst doff (bytes-from-tvec src soff cnt)))
+      (t (copy-u8-bytes dst doff src soff cnt))))
+
+  ;; Byte-by-byte span copy of copy-u8-span.
+  (def- copy-u8-bytes ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (cnt i64)) -> !u8-vec
     (if (fx<= cnt 0)
       dst
-      (copy-u8-span (u8-vec-set dst doff (u8-vec-ref src soff)) (fx+ doff 1) src (fx+ soff 1) (fx- cnt 1))))
+      (copy-u8-bytes (u8-vec-set dst doff (u8-vec-ref src soff)) (fx+ doff 1) src (fx+ soff 1) (fx- cnt 1))))
 
   ;; Concatenates a vector of u8-vec strips into one contiguous u8-vec of length total.
   (def- concat-u8-loop ((strips (vec u8-vec)) (i i64) (n i64) (dst !u8-vec) (off i64)) -> u8-vec
@@ -741,4 +751,29 @@
 
   ;; Concatenates parallel f64-vec strips into one flat f64-vec.
   (def concat-f64-strips ((strips (vec f64-vec)) (total i64)) -> f64-vec
-    (concat-f64-loop strips 0 (vec-len strips) (f64-vec-make total 0.0) 0)))
+    (concat-f64-loop strips 0 (vec-len strips) (f64-vec-make total 0.0) 0))
+
+  ;; Copies lanes ry and ry + 1 of the column vectors cols[x .. cw) into lanes x .. cw - 1 of rows ra and rb.
+  (def- trans2-loop ((cols (vec f64-vec)) (ry i64) (x i64) (cw i64) (ra !f64-vec) (rb !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= x cw)
+      (cons ra rb)
+      (let ((col (vec-ref cols x)))
+        (trans2-loop cols ry (fx+ x 1) cw (f64-vec-set ra x (f64-vec-ref col ry)) (f64-vec-set rb x (f64-vec-ref col (fx+ ry 1)))))))
+
+  ;; Transposes rows [ry, mh) of the column vectors cols[0 .. cw) (row y of column x at lane y; every column longer
+  ;; than mh) into dst as row vectors of n4 lanes (lanes past cw zero), two rows per pass over the columns (an odd
+  ;; last row takes one single-row pass).
+  (def trans-cols ((cols (vec f64-vec)) (cw i64) (n4 i64) (ry i64) (mh i64) (dst (!vec f64-vec))) -> (vec f64-vec)
+    (cond
+      ((fx>= ry mh) dst)
+      ((fx< (fx+ ry 1) mh)
+       (let* ((pr (trans2-loop cols ry 0 cw (f64-vec-make n4 0.0) (f64-vec-make n4 0.0)))
+              ((d1 (!vec f64-vec)) (vec-set dst ry (car pr))))
+         (trans-cols cols cw n4 (fx+ ry 2) mh (vec-set d1 (fx+ ry 1) (cdr pr)))))
+      (t (vec-set dst ry (trans1-loop cols ry 0 cw (f64-vec-make n4 0.0))))))
+
+  ;; Copies lane ry of the column vectors cols[x .. cw) into lanes x .. cw - 1 of row.
+  (def- trans1-loop ((cols (vec f64-vec)) (ry i64) (x i64) (cw i64) (row !f64-vec)) -> f64-vec
+    (if (fx>= x cw)
+      row
+      (trans1-loop cols ry (fx+ x 1) cw (f64-vec-set row x (f64-vec-ref (vec-ref cols x) ry))))))

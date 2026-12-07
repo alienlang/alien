@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2252,6 +2252,360 @@ pub fn xa_air_opt_licm_selftest() -> Val {
             ), None),
             xa_air_opt_licm_gvn_selftest()
         )
+    }
+}
+
+/// True if every instruction in pure header `insts` is a single-dst trap-free scalar op safe to duplicate on entry.
+// local
+fn xa_air_opt_l_hdr_pure_insts_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let ds = xa_air_inst_dsts(ins);
+        if (pairp(ds) &&
+            tail(ds).is_none() &&
+            ((op == "l.val.bits") ||
+                (op == "l.fix.word") ||
+                (op == "h.const") ||
+                (op == "l.add") ||
+                (op == "l.sub") ||
+                (op == "l.and") ||
+                (op == "l.or") ||
+                (op == "l.xor") ||
+                (op == "l.shl") ||
+                (op == "l.shr") ||
+                (op == "l.sar") ||
+                (op == "l.lt") ||
+                (op == "l.le") ||
+                (op == "l.gt") ||
+                (op == "l.ge") ||
+                (op == "l.eq") ||
+                (op == "l.ne") ||
+                (op == "l.ult") ||
+                (op == "l.ule") ||
+                (op == "l.ugt") ||
+                (op == "l.uge"))) {
+            xa_air_opt_l_hdr_pure_insts_p(insts, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+}
+
+/// Clones pure header instructions with fresh SSA dst names and param/def substitution `sm`, returning `(vec . sm)`.
+// local
+fn xa_air_opt_l_hdr_clone_insts(insts: Val, i: Val, n: Val, dpfx: Val, sm: Val, acc: Val) -> Val {
+    if (i >= n) {
+        cons(xa_air_list_to_vec(reverse(acc)), sm)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let d0 = head(xa_air_inst_dsts(ins));
+        let onm = xa_air_v_dst_name(d0);
+        let nnm = concat(dpfx, i.to_string());
+        let nargs = xa_air_opt_l_fd_subst_ops(xa_air_inst_args(ins), sm, None);
+        let nins = xa_air_mk_inst(
+            vec![vec![nnm, xa_air_v_dst_type(d0)]],
+            xa_air_inst_op(ins),
+            nargs,
+            None,
+            xa_air_inst_src(ins),
+            xa_air_inst_attrs(ins)
+        );
+        xa_air_opt_l_hdr_clone_insts(insts, al_wrap((i + 1)), n, dpfx, map_put(sm, onm, vec![sym("var"), nnm]), cons(nins, acc))
+    }
+}
+
+/// Checks if block `b-body` (with 0 params) is a 2-inst Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`.
+// local
+fn xa_air_opt_l_hdr_sb_body_p(blocks: Val, blkidx: Val, b_body: Val) -> Val {
+    if (b_body.is_none() || (b_body <= 0)) {
+        None
+    } else {
+        let blk = al_vec_ref(blocks, b_body);
+        let insts = xa_air_blk_insts(blk);
+        let term = xa_air_blk_term(blk);
+        if ((!xa_air_blk_params(blk).is_none()) ||
+            (!(insts.len() == 2)) ||
+            term.is_none() ||
+            (!(xa_air_term_op(term).to_string() == "br"))) {
+            None
+        } else {
+            let i0 = insts[0];
+            let i1 = insts[1];
+            let d0s = xa_air_inst_dsts(i0);
+            let d1s = xa_air_inst_dsts(i1);
+            let vsb = (if (pairp(d0s) && tail(d0s).is_none()) { xa_air_v_dst_name(head(d0s)) } else { None });
+            let veq = (if (pairp(d1s) && tail(d1s).is_none()) { xa_air_v_dst_name(head(d1s)) } else { None });
+            let ta = xa_air_term_args(term);
+            let c0 = nth(0, ta);
+            let bt = nth(1, ta);
+            let bf = nth(2, ta);
+            if (!vsb.is_none()) {
+                if (!veq.is_none()) {
+                    if al_truthy(&(xa_air_opt_l_sbpos_tc_sb_p(
+                            xa_air_inst_op(i0).to_string(),
+                            xa_air_inst_args(i0),
+                            xa_air_inst_attrs(i0)
+                        ))) {
+                        if (xa_air_inst_op(i1).to_string() == "l.eq") {
+                            if (xa_air_opt_l_sbpos_var_imm(xa_air_inst_args(i1), 2) == vsb) {
+                                if al_eq(xa_air_v_op_tag(c0), sym("var")) {
+                                    if (xa_air_v_op_arg1(c0) == veq) {
+                                        if al_eq(xa_air_v_op_tag(bt), sym("blk-ref")) {
+                                            if al_eq(xa_air_v_op_tag(bf), sym("blk-ref")) {
+                                                xa_air_opt_l_sbpos_is_sbtrap_blk_p(blocks, blkidx.get(xa_air_v_op_arg1(bt)))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// True if `b-exit` is a 0-inst 0-param `(ret v)` block safe to clone onto the peeled 0-trip exit edge.
+// local
+fn xa_air_opt_l_hdr_simple_ret_p(blocks: Val, b_exit: Val) -> Val {
+    if (b_exit.is_none() || (b_exit <= 0)) {
+        None
+    } else {
+        let blk = al_vec_ref(blocks, b_exit);
+        let tm = xa_air_blk_term(blk);
+        (
+            xa_air_blk_params(blk).is_none() &&
+            (
+                (xa_air_blk_insts(blk).len() == 0) &&
+                (
+                    (!tm.is_none()) &&
+                    ((xa_air_term_op(tm).to_string() == "ret") && (xa_list_len(xa_air_term_args(tm)) == 1))
+                )
+            )
+        )
+    }
+}
+
+/// W13B: 0-trip-safe 1-hop counted-loop sandbox peeling: when pure loop header `B_hdr` has mixed `sb=nil`/`sb=t`
+/// preds and branches to a 0-inst `ret` exit vs a sandbox-checked loop body, peel `B_pre_hdr -> (ret | B_pre_sb -> B_hdr)`.
+pub fn xa_air_opt_l_sbpos_try_split_hdr(rpo: Val, blocks: Val, preds: Val, in_m: Val, out_m: Val, blkidx: Val, info: Val, nb: Val) -> Val {
+    if rpo.is_none() {
+        None
+    } else {
+        let b = head(rpo);
+        let st = in_m.get(b);
+        let ps = preds.get(b);
+        if ((b == 0) ||
+            st.is_none() ||
+            al_truthy(&(nth(0, st))) ||
+            al_eq(ps, sym("handler")) ||
+            (!pairp(ps)) ||
+            (!pairp(tail(ps)))) {
+            xa_air_opt_l_sbpos_try_split_hdr(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, nb)
+        } else {
+            let blk = al_vec_ref(blocks, b);
+            let bn = xa_air_blk_name(blk);
+            let insts = xa_air_blk_insts(blk);
+            let ni = insts.len();
+            let term = xa_air_blk_term(blk);
+            let hnm = concat("__sbhdr_", nb.to_string());
+            let pnm = concat("__sbpre_", nb.to_string());
+            let tnm = concat("__sbtrp_", nb.to_string());
+            let enm = concat("__sbex_", nb.to_string());
+            let hpfx = concat("__sbh_", nb.to_string(), "_");
+            let ppfx = concat("__sbp_", nb.to_string(), "_");
+            let dpfx = concat("__sbd_", nb.to_string(), "_");
+            let vsb = concat("__sbv_", nb.to_string());
+            let veq = concat("__sbe_", nb.to_string());
+            if ((ni > 8) ||
+                term.is_none() ||
+                (!(xa_air_term_op(term).to_string() == "br")) ||
+                blkidx.contains_key(hnm) ||
+                blkidx.contains_key(pnm) ||
+                blkidx.contains_key(tnm) ||
+                blkidx.contains_key(enm) ||
+                al_truthy(&(xa_air_opt_l_sbpos_ssa_clash_p(blocks, 0, nb, hpfx, hpfx.len(), vsb, veq))) ||
+                al_truthy(&(xa_air_opt_l_sbpos_ssa_clash_p(blocks, 0, nb, ppfx, ppfx.len(), vsb, veq))) ||
+                al_truthy(&(xa_air_opt_l_sbpos_ssa_clash_p(blocks, 0, nb, dpfx, dpfx.len(), vsb, veq))) ||
+                (!(al_truthy(&(xa_air_opt_l_hdr_pure_insts_p(insts, 0, ni))))) ||
+                (xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None)).is_none()) {
+                xa_air_opt_l_sbpos_try_split_hdr(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, nb)
+            } else {
+                let ta = xa_air_term_args(term);
+                let c_op = nth(0, ta);
+                let bt_op = nth(1, ta);
+                let bf_op = nth(2, ta);
+                let bt = if al_eq(xa_air_v_op_tag(bt_op), sym("blk-ref")) {
+                    blkidx.get(xa_air_v_op_arg1(bt_op))
+                } else {
+                    None
+                };
+                let bf = if al_eq(xa_air_v_op_tag(bf_op), sym("blk-ref")) {
+                    blkidx.get(xa_air_v_op_arg1(bf_op))
+                } else {
+                    None
+                };
+                let body_t = if (!(bt == b)) {
+                    if (!(bf == b)) {
+                        if (!(bt == bf)) {
+                            if xa_air_v_op_arg2(bt_op).is_none() {
+                                if xa_air_v_op_arg2(bf_op).is_none() {
+                                    if al_truthy(&(xa_air_opt_l_hdr_sb_body_p(blocks, blkidx, bt))) {
+                                        xa_air_opt_l_hdr_simple_ret_p(blocks, bf)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let body_f = if (!al_truthy(&(body_t))) {
+                    if (!(bt == b)) {
+                        if (!(bf == b)) {
+                            if (!(bt == bf)) {
+                                if xa_air_v_op_arg2(bt_op).is_none() {
+                                    if xa_air_v_op_arg2(bf_op).is_none() {
+                                        if al_truthy(&(xa_air_opt_l_hdr_sb_body_p(blocks, blkidx, bf))) {
+                                            xa_air_opt_l_hdr_simple_ret_p(blocks, bt)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if (!(al_truthy(&(body_t)) || al_truthy(&(body_f)))) {
+                    xa_air_opt_l_sbpos_try_split_hdr(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, nb)
+                } else {
+                    let b_ex = (if al_truthy(&(body_t)) { bf } else { bt });
+                    let bps = xa_air_blk_params(blk);
+                    let hp = xa_air_opt_l_sbpos_mk_pre_params(bps, hpfx, 0, None, None);
+                    let pp = xa_air_opt_l_sbpos_mk_pre_params(bps, ppfx, 0, None, None);
+                    let sm0 = xa_air_opt_l_fd_subst_map(bps, tail(hp), HashMap::new());
+                    let cl = xa_air_opt_l_hdr_clone_insts(insts, 0, ni, dpfx, sm0, None);
+                    let c_pre = xa_air_opt_subst_op(c_op, tail(cl));
+                    let ex_tm = xa_air_blk_term(al_vec_ref(blocks, b_ex));
+                    let ex_ret = xa_air_opt_subst_op(head(xa_air_term_args(ex_tm)), tail(cl));
+                    let ref_sb = vec![sym("blk-ref"), pnm, tail(hp)];
+                    let ref_ex = vec![sym("blk-ref"), enm, None];
+                    let b_phdr = xa_air_mk_blk(
+                        nb,
+                        hnm,
+                        head(hp),
+                        head(cl),
+                        xa_air_mk_term(
+                            "br",
+                            vec![
+                                c_pre,
+                                (if al_truthy(&(body_t)) { ref_sb } else { ref_ex }),
+                                (if al_truthy(&(body_t)) { ref_ex } else { ref_sb })
+                            ],
+                            None,
+                            None
+                        ),
+                        None
+                    );
+                    let b_psb = xa_air_mk_blk(
+                        al_wrap((nb + 1)),
+                        pnm,
+                        head(pp),
+                        xa_air_list_to_vec(
+                            vec![
+                                xa_air_mk_inst(
+                                    vec![vec![vsb, "i64"]],
+                                    "l.tc.load",
+                                    vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]],
+                                    None,
+                                    None,
+                                    None
+                                ),
+                                xa_air_mk_inst(
+                                    vec![vec![veq, "b1"]],
+                                    "l.eq",
+                                    vec![vec![sym("var"), vsb], vec![sym("imm-i"), 2]],
+                                    None,
+                                    None,
+                                    None
+                                )
+                            ]
+                        ),
+                        xa_air_mk_term(
+                            "br",
+                            vec![vec![sym("var"), veq], vec![sym("blk-ref"), tnm, None], vec![sym("blk-ref"), bn, tail(pp)]],
+                            None,
+                            None
+                        ),
+                        None
+                    );
+                    let b_trp = xa_air_mk_blk(
+                        al_wrap((nb + 2)),
+                        tnm,
+                        None,
+                        xa_air_list_to_vec(None),
+                        xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "cap"]], None, None),
+                        vec!["cold"]
+                    );
+                    let b_pex = xa_air_mk_blk(
+                        al_wrap((nb + 3)),
+                        enm,
+                        None,
+                        xa_air_list_to_vec(None),
+                        xa_air_mk_term("ret", vec![ex_ret], xa_air_term_src(ex_tm), xa_air_term_attrs(ex_tm)),
+                        None
+                    );
+                    let bm0 = xa_air_opt_l_sbpos_redir_preds(ps, b, hnm, blocks, out_m, blkidx, info, HashMap::new());
+                    let merged = xa_air_opt_h_merge_blks(blocks, 0, nb, bm0, None);
+                    xa_air_opt_l_append_blks(merged, 0, nb, vec![b_phdr, b_psb, b_trp, b_pex], None)
+                }
+            }
+        }
     }
 }
 

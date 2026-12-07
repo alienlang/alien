@@ -813,6 +813,15 @@ Verification gate asserts all named theorem symbols exist, inspects `#print axio
 
 ## 7. Reproducible, Fair Benchmark Plan (`bench/touch/`)
 
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-1-light.svg"><img src="assets/bench/touch-1-light.svg" alt="AlienTouch Live Device Hot Reload (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-2-light.svg"><img src="assets/bench/touch-2-light.svg" alt="AlienTouch Live 10K Feed Latency (us p50)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-3-light.svg"><img src="assets/bench/touch-3-light.svg" alt="Direct ARM64 AOT Milestone 4 on Apple M1 (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-4-light.svg"><img src="assets/bench/touch-4-light.svg" alt="AlienTouch W1-W5 Engine Latency vs V8 JIT" width="390"></picture>
+</p>
+
+Charts are regenerated deterministically from [`bench/touch/head_to_head_report.json`](../bench/touch/head_to_head_report.json) via [`bench/touch/gen_bench_charts.aln`](../bench/touch/gen_bench_charts.aln) (`--check` verifies zero drift).
+
 All arms execute identical input traces, verify **per-frame output hashes** (not just final trees), and run warmup + `N >= 100` frames for per-frame p50/p95/p99 latency (plus `>= 30` full runs for run-level medians).
 
 Engine-only vs end-to-end (including mock host apply) are reported separately alongside C-engine `state_bytes_copied`, `tree_bytes_copied`, `jni_transfer_bytes`, and `frame_arena_peak`.

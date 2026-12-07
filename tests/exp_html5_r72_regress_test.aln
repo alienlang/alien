@@ -5,12 +5,15 @@
 ;;; The round-74 checks cover the review of that fix: an invertible 32-bit canonical hash and single long attributes
 ;;; that still made Noah's Ark scan shared attributes per candidate, a quadratic fallback and a full candidate scan
 ;;; after a failed view allocation, CDATA and column-group loops that kept running after an error, one string per NUL
-;;; run, and a `<` search repeated after every NUL run of a text run. Every check runs under xa-try; the bombs are timed
-;;; with a hang bound sized for qemu-aarch64 and GC64K runs, and the blowups that grow with input size are measured
-;;; against a twin input in the same run, so the bound holds on any machine.
+;;; run, and a `<` search repeated after every NUL run of a text run. The round-76 checks cover a NUL repair whose search
+;;; ran past each DOCTYPE identifier to the next NUL or the end of the input (quadratic in the number of DOCTYPEs) and a
+;;; column-group scan that kept going after an error. Every check runs under xa-try; the bombs are timed with a hang
+;;; bound sized for qemu-aarch64 and GC64K runs, and the blowups that grow with input size are measured against a twin
+;;; input in the same run, so the bound holds on any machine.
 
 (import result :as res)
 (import exp.html5 :as h)
+(import exp.html5_tok :as tok)
 (import exp.html5_sanitize :as sz)
 
 ;; Ok payload of a string Result, or "ERR:" plus the message.
@@ -293,8 +296,56 @@
         (lambda () -> str (pstat (h/html-parse (cat "<p>" r1 "<b>")))) "OK"
         (lambda () -> str (pstat (h/html-parse (cat "<p>" r8 "<b>")))) "OK" 16 250))))
 
+;; Fields of the DOCTYPE token starting after `<!DOCTYPE` (offset 9): name, public and system identifiers ("-" when
+;; missing), force-quirks and the next offset.
+(def- doctok ((s str)) -> str
+  (let ((d (tok/tok-doctype s 9 (len s))))
+    (string-join (list (if (tok/doctok-name d) (tok/doctok-name d) "-") (if (tok/doctok-public d) (tok/doctok-public d) "-")
+                       (if (tok/doctok-system d) (tok/doctok-system d) "-") (if (tok/doctok-force-quirks d) "fq" "ok")
+                       (str (tok/doctok-next d)))
+      "|")))
+
+;; Document mode of a parse: 0 no-quirks, 1 quirks, 2 limited quirks, or -1 on an error.
+(def- quirks-of ((src str)) -> i64
+  (match (h/html-parse src) ((res/Ok d) (h/htmldoc-quirks d)) ((res/Err _) -1)))
+
+;; R76-1: NUL repair of a DOCTYPE identifier searched from the identifier to the next NUL anywhere in the input, so a
+;; document of k DOCTYPEs took O(k * n): 8x the DOCTYPEs must take about 8x as long, for closed, `>`-terminated and
+;; system identifiers alike. The token fields stay exact: `>` ends an open identifier with force-quirks, NULs inside
+;; an identifier become U+FFFD and NULs after the token are not part of it.
+(def- r76-1 ((fails (list str))) -> (list str) (!io !try)
+  (let* ((z (bytes-byte 0)) (fffd (cat (bytes-byte 239) (cat (bytes-byte 191) (bytes-byte 189))))
+         (c1 (rep "<!DOCTYPE html PUBLIC \"a\">" 12500)) (c8 (rep "<!DOCTYPE html PUBLIC \"a\">" 100000))
+         (o1 (rep "<!DOCTYPE html PUBLIC \"a>" 12500)) (o8 (rep "<!DOCTYPE html PUBLIC \"a>" 100000))
+         (s1 (rep "<!DOCTYPE html SYSTEM 'a>" 12500)) (s8 (rep "<!DOCTYPE html SYSTEM 'a>" 100000)))
+    (->> fails
+      (rel-probe "R76-1 closed public identifiers scale linearly"
+        (lambda () -> str (pstat (h/html-parse c1))) "OK" (lambda () -> str (pstat (h/html-parse c8))) "OK" 16 250)
+      (rel-probe "R76-1 public identifiers ended by > scale linearly"
+        (lambda () -> str (pstat (h/html-parse o1))) "OK" (lambda () -> str (pstat (h/html-parse o8))) "OK" 16 250)
+      (rel-probe "R76-1 system identifiers ended by > scale linearly"
+        (lambda () -> str (pstat (h/html-parse s1))) "OK" (lambda () -> str (pstat (h/html-parse s8))) "OK" 16 250)
+      (probe "R76-1 DOCTYPE token fields and document modes" 20000
+        (lambda () -> bool
+          (and (equal (doctok (cat "<!DOCTYPE html PUBLIC \"a" z "b>\"" z)) (cat "html|a" fffd "b|-|fq|27"))
+               (equal (doctok (cat "<!DOCTYPE html PUBLIC \"x\">" z)) "html|x|-|ok|26")
+               (equal (doctok "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" 'sys>x'>") "html|-//W3C//DTD HTML 4.01//EN|sys|fq|55")
+               (equal (doctok (cat "<!DOCTYPE html SYSTEM \"a'b\" >" z)) "html|-|a'b|ok|29")
+               (equal (doctok "<!DOCTYPE html PUBLIC \"open") "html|open|-|fq|27")
+               (fx= (quirks-of "<!DOCTYPE html PUBLIC \"a>") 1) (fx= (quirks-of "<!DOCTYPE html SYSTEM 'a>") 1)
+               (fx= (quirks-of "<!DOCTYPE html>") 0)
+               (fx= (quirks-of "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\">") 2)))))))
+
+;; R76-2: after a column-group whitespace insertion fails, no further scan runs; the old code skipped the rest of the
+;; non-whitespace run (here all of it) before stopping. The twin has the same size, with whitespace every other byte.
+(def- r76-2 ((fails (list str))) -> (list str) (!io !try)
+  (let ((lim (h/html-limits 67108864 512 5 256 67108864)) (run (rep "b" 16000000)) (twin (rep "b " 8000000)))
+    (rel-probe "R76-2 column-group text after max-nodes stops scanning"
+      (lambda () -> str (pstat (h/html-parse-opts (cat "<template><col>a " twin) lim))) "html5: document exceeds max-nodes"
+      (lambda () -> str (pstat (h/html-parse-opts (cat "<template><col>a " run) lim))) "html5: document exceeds max-nodes" 3 100 fails)))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str (!io !try)
-  (let ((fails (reverse (->> nil (r1) (r2) (r3) (r4) (r5) (r74-1) (r74-2) (r74-3) (r74-4) (r74-5)))))
+  (let ((fails (reverse (->> nil (r1) (r2) (r3) (r4) (r5) (r74-1) (r74-2) (r74-3) (r74-4) (r74-5) (r76-1) (r76-2)))))
     (if (null fails) "REGRESS_R72_OK ALL_TESTS_PASSED"
       (error (cat "R72 REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

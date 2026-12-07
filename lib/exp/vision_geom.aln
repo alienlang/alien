@@ -184,18 +184,19 @@
              (r (fx+ l (i32-vec-ref (resampletable-counts tab) i))))
         (find-src-span tab (fx+ i 1) i1 (c/min-i64 s0 l) (c/max-i64 s1 r)))))
 
-  ;; Packs source column x over rows [sy0, sy1) into a 4-lane-aligned f64-vec of length mh4.
-  (def- rs-pack-col ((src u8-vec) (sw i64) (x i64) (y i64) (sy0 i64) (sy1 i64) (col !f64-vec)) -> f64-vec
-    (if (fx>= y sy1)
+  ;; Packs lanes [i, n) of a source column (lane i from byte si, advancing one row of sw bytes per lane) into a
+  ;; 4-lane-aligned f64-vec.
+  (def- rs-pack-col ((src u8-vec) (sw i64) (si i64) (i i64) (n i64) (col !f64-vec)) -> f64-vec
+    (if (fx>= i n)
       col
-      (rs-pack-col src sw x (fx+ y 1) sy0 sy1 (f64-vec-set col (fx- y sy0) (f64 (u8-vec-ref src (fx+ (fx* y sw) x)))))))
+      (rs-pack-col src sw (fx+ si sw) (fx+ i 1) n (f64-vec-set col i (f64 (u8-vec-ref src si))))))
 
   ;; Packs source columns [sx0, sx1) over rows [sy0, sy1) into 4-lane-aligned column vectors of length mh4.
   (def- rs-pack-cols-span ((src u8-vec) (sw i64) (sx0 i64) (sx i64) (sx1 i64) (sy0 i64) (sy1 i64)
                            (mh4 i64) (dst (!vec f64-vec))) -> (vec f64-vec)
     (if (fx>= sx sx1)
       dst
-      (let ((col (rs-pack-col src sw sx sy0 sy0 sy1 (f64-vec-make mh4 0.0))))
+      (let ((col (rs-pack-col src sw (fx+ (fx* sy0 sw) sx) 0 (fx- sy1 sy0) (f64-vec-make mh4 0.0))))
         (rs-pack-cols-span src sw sx0 (fx+ sx 1) sx1 sy0 sy1 mh4 (vec-set dst (fx- sx sx0) col)))))
 
   ;; Accumulates horizontal resampling taps for one output column using AVX2 f64-vec-axpy.
@@ -218,19 +219,6 @@
              (col (rs-hcol-taps cols (fx- left sx0) (resampletable-weights xtab) base 0 cnt (f64-vec-make mh4 0.0))))
         (rs-hpass-cols-span cols xtab sx0 mh4 x0 (fx+ lx 1) cw (vec-set dst lx col)))))
 
-  ;; Transposes row ry from column-major hcols[0..cw-1] into a 4-lane-aligned row f64-vec of length cw4.
-  (def- rs-trans-row ((hcols (vec f64-vec)) (ry i64) (x i64) (cw i64) (row !f64-vec)) -> f64-vec
-    (if (fx>= x cw)
-      row
-      (rs-trans-row hcols ry (fx+ x 1) cw (f64-vec-set row x (f64-vec-ref (vec-ref hcols x) ry)))))
-
-  ;; Transposes cw columns of length mh4 into mh rows of 4-lane-aligned length cw4.
-  (def- rs-trans-all ((hcols (vec f64-vec)) (cw i64) (cw4 i64) (ry i64) (mh i64) (dst (!vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= ry mh)
-      dst
-      (let ((row (rs-trans-row hcols ry 0 cw (f64-vec-make cw4 0.0))))
-        (rs-trans-all hcols cw cw4 (fx+ ry 1) mh (vec-set dst ry row)))))
-
   ;; Accumulates vertical resampling taps for one output row using AVX2 f64-vec-axpy.
   (def- rs-vrow-taps ((hrows (vec f64-vec)) (left-rel i64) (wt f64-vec) (base i64) (k i64) (cnt i64)
                       (acc !f64-vec)) -> f64-vec
@@ -239,9 +227,10 @@
       (rs-vrow-taps hrows left-rel wt base (fx+ k 1) cnt
         (f64-vec-axpy (f64-vec-ref wt (fx+ base k)) (vec-ref hrows (fx+ left-rel k)) acc))))
 
-  ;; Fast inline finite-input quantization to u8 [0, 255] with zero cross-module f64 boxing.
-  (def- rs-fast-u8 ((x f64)) -> i64
-    (cond ((not (f64> x 0.0)) 0) ((not (f64< x 255.0)) 255) (t (f64->int (f64+ x 0.5)))))
+  ;; Quantization of an f64 to u8 [0, 255] (NaN and x <= 0 to 0, x >= 255 to 255, else round half up), expanded
+  ;; inline so the per-pixel row loop makes no call.
+  (defmacro rs-fast-u8 (x)
+    `(let ((v# ,x)) (cond ((not (f64> v# 0.0)) 0) ((not (f64< v# 255.0)) 255) (t (f64->int (f64+ v# 0.5))))))
 
   ;; Quantizes one resampled f64 row to u8 [0, 255] inside affine dst at droff.
   (def- rs-quant-row ((row f64-vec) (dst !u8-vec) (droff i64) (x i64) (cw i64)) -> !u8-vec
@@ -249,28 +238,23 @@
       dst
       (rs-quant-row row (u8-vec-set dst (fx+ droff x) (rs-fast-u8 (f64-vec-ref row x))) droff (fx+ x 1) cw)))
 
-  ;; Runs 4-lane-aligned AVX2 vertical resampling for output rows [y, yend) of width cw into u8-vec tile dst.
+  ;; Runs 4-lane-aligned AVX2 vertical resampling for output rows [y, yend) of width cw into the strip dst (row
+  ;; y at (y - ybase) dw + dx0).
   (def- rs-vpass-loop ((hrows (vec f64-vec)) (ytab ResampleTable) (sy0 i64) (y i64) (yend i64) (ybase i64)
-                       (cw i64) (cw4 i64) (dst !u8-vec)) -> u8-vec
+                       (cw i64) (cw4 i64) (dw i64) (dx0 i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= y yend)
       dst
       (let* ((left (i32-vec-ref (resampletable-lefts ytab) y))
              (cnt (i32-vec-ref (resampletable-counts ytab) y))
              (base (fx* y (resampletable-max-taps ytab)))
              (row (rs-vrow-taps hrows (fx- left sy0) (resampletable-weights ytab) base 0 cnt (f64-vec-make cw4 0.0)))
-             ((d1 !u8-vec) (rs-quant-row row dst (fx* (fx- y ybase) cw) 0 cw)))
-        (rs-vpass-loop hrows ytab sy0 (fx+ y 1) yend ybase cw cw4 d1))))
+             ((d1 !u8-vec) (rs-quant-row row dst (fx+ (fx* (fx- y ybase) dw) dx0) 0 cw)))
+        (rs-vpass-loop hrows ytab sy0 (fx+ y 1) yend ybase cw cw4 dw dx0 d1))))
 
-  ;; Copies a 2D resampled tile (sh x cw) into strip buffer (sh x dw) starting at output column x0.
-  (def- rs-scatter-tile ((tile u8-vec) (sh i64) (cw i64) (dw i64) (x0 i64) (ry i64) (dst !u8-vec)) -> !u8-vec
-    (if (fx>= ry sh)
-      dst
-      (rs-scatter-tile tile sh cw dw x0 (fx+ ry 1)
-        (c/copy-u8-span dst (fx+ (fx* ry dw) x0) tile (fx* ry cw) cw))))
-
-  ;; Computes one 2D resampled block [x0, x0+cw) x [y0, y1) using 4-lane-aligned Dual-AVX2 passes.
+  ;; Computes one 2D resampled block [x0, x0+cw) x [y0, y1) using 4-lane-aligned Dual-AVX2 passes, writing its rows
+  ;; straight into the strip dst of row stride dw.
   (def- resize-block ((src u8-vec) (sw i64) (x0 i64) (cw i64) (xtab ResampleTable) (ytab ResampleTable)
-                      (sy0 i64) (sy1 i64) (y0 i64) (y1 i64)) -> u8-vec
+                      (sy0 i64) (sy1 i64) (y0 i64) (y1 i64) (dw i64) (dst !u8-vec)) -> !u8-vec
     (let* ((xsp (find-src-span xtab x0 (fx+ x0 cw) sw 0))
            (sx0 (car xsp))
            (sx1 (cdr xsp))
@@ -279,31 +263,28 @@
            (cw4 (c/align4 cw))
            (cols (rs-pack-cols-span src sw sx0 sx0 sx1 sy0 sy1 mh4 (vec-make (fx- sx1 sx0) (f64-vec-make 0 0.0))))
            (hcols (rs-hpass-cols-span cols xtab sx0 mh4 x0 0 cw (vec-make cw (f64-vec-make 0 0.0))))
-           (hrows (rs-trans-all hcols cw cw4 0 mh (vec-make mh (f64-vec-make 0 0.0)))))
-      (rs-vpass-loop hrows ytab sy0 y0 y1 y0 cw cw4 (u8-vec-make (fx* (fx- y1 y0) cw) 0))))
+           (hrows (c/trans-cols hcols cw cw4 0 mh (vec-make mh (f64-vec-make 0 0.0)))))
+      (rs-vpass-loop hrows ytab sy0 y0 y1 y0 cw cw4 dw x0 dst)))
 
-  ;; Column-block tiling loop for extreme downscale/wide resize strips (runs each block inside with-arena).
+  ;; Column-block loop of resize-strip: output columns [x0, x0 + step) per block, written straight into dst.
   (def- resize-strip-cols ((src u8-vec) (sw i64) (dw i64) (xtab ResampleTable) (ytab ResampleTable)
                            (sy0 i64) (sy1 i64) (y0 i64) (y1 i64) (x0 i64) (step i64) (dst !u8-vec)) -> u8-vec
     (if (fx>= x0 dw)
       dst
-      (let* ((cw (c/min-i64 step (fx- dw x0)))
-             (tile (with-arena (resize-block src sw x0 cw xtab ytab sy0 sy1 y0 y1))))
+      (let ((cw (c/min-i64 step (fx- dw x0))))
         (resize-strip-cols src sw dw xtab ytab sy0 sy1 y0 y1 (fx+ x0 cw) step
-          (rs-scatter-tile tile (fx- y1 y0) cw dw x0 0 dst)))))
+          (resize-block src sw x0 cw xtab ytab sy0 sy1 y0 y1 dw dst)))))
 
-  ;; Computes one resampled strip [y0, y1) using 4-lane-aligned Dual-AVX2 passes with bounded working memory.
+  ;; Computes one resampled strip [y0, y1) using 4-lane-aligned Dual-AVX2 passes over column blocks of about
+  ;; 65536 / mh4 output columns, so a block's column, H-pass and transposed buffers stay cache resident.
   (def- resize-strip ((src u8-vec) (sw i64) (sh i64) (dw i64) (xtab ResampleTable) (ytab ResampleTable)
                       (y0 i64) (y1 i64)) -> u8-vec
     (let* ((ysp (find-src-span ytab y0 y1 sh 0))
            (sy0 (car ysp))
            (sy1 (cdr ysp))
            (mh4 (c/align4 (fx- sy1 sy0)))
-           (mxw (c/max-i64 sw dw)))
-      (if (fx<= (fx* mxw mh4) 524288)
-        (resize-block src sw 0 dw xtab ytab sy0 sy1 y0 y1)
-        (let ((step (c/clamp-i64 (fx/ 262144 (c/max-i64 1 mh4)) 32 dw)))
-          (resize-strip-cols src sw dw xtab ytab sy0 sy1 y0 y1 0 step (u8-vec-make (fx* (fx- y1 y0) dw) 0))))))
+           (step (c/clamp-i64 (fx/ 65536 (c/max-i64 1 mh4)) 32 dw)))
+      (resize-strip-cols src sw dw xtab ytab sy0 sy1 y0 y1 0 step (u8-vec-make (fx* (fx- y1 y0) dw) 0))))
 
   ;; Sequential L2-tiled loop for Dual-AVX2 separable resampling.
   (def- resize-seq-tiles ((src u8-vec) (sw i64) (sh i64) (dw i64) (dh i64) (xtab ResampleTable)
@@ -348,7 +329,7 @@
                                                  (resize-strip src sw sh dw xtab ytab (car rg) (cdr rg)))
                                                ranges)))
                         (res/Ok (c/make-grayimg dw dh (c/concat-u8-strips strips dpx))))
-                      (let ((th (c/clamp-i64 (fx/ 65536 (c/max-i64 1 (c/max-i64 sw dw))) 16 64)))
+                      (let ((th (c/clamp-i64 (fx/ 262144 (c/max-i64 1 (c/max-i64 sw dw))) 16 128)))
                         (res/Ok (c/make-grayimg dw dh (resize-seq-tiles src sw sh dw dh xtab ytab 0 th
                                                         (u8-vec-make dpx 0)))))))))))))))))
 
@@ -876,17 +857,44 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Accumulates 256-bin intensity histogram over src[0..n).
-  (def- hist-accum ((src u8-vec) (i i64) (n i64) (hist !i64-vec)) -> i64-vec
+  (def- hist-accum ((src u8-vec) (i i64) (n i64) (hist !i64-vec)) -> !i64-vec
     (if (fx>= i n)
       hist
       (let ((v (u8-vec-ref src i)))
         (hist-accum src (fx+ i 1) n (i64-vec-set hist v (fx+ (i64-vec-ref hist v) 1))))))
 
+  ;; Counts pixels [i, n4) (n4 - i a multiple of 4) into four interleaved 256-bin i32 tables (pixel i + j into lanes
+  ;; 256 j + v; each count stays below 2^31), so runs of equal pixels do not serialize on one counter.
+  (def- hist-accum4 ((src u8-vec) (i i64) (n4 i64) (hist !i32-vec)) -> !i32-vec
+    (if (fx>= i n4)
+      hist
+      (let* ((a (u8-vec-ref src i))
+             (b (fx+ 256 (u8-vec-ref src (fx+ i 1))))
+             (c1 (fx+ 512 (u8-vec-ref src (fx+ i 2))))
+             (d (fx+ 768 (u8-vec-ref src (fx+ i 3))))
+             ((h1 !i32-vec) (i32-vec-set hist a (fx+ (i32-vec-ref hist a) 1)))
+             ((h2 !i32-vec) (i32-vec-set h1 b (fx+ (i32-vec-ref h1 b) 1)))
+             ((h3 !i32-vec) (i32-vec-set h2 c1 (fx+ (i32-vec-ref h2 c1) 1))))
+        (hist-accum4 src (fx+ i 4) n4 (i32-vec-set h3 d (fx+ (i32-vec-ref h3 d) 1))))))
+
+  ;; Sums the four interleaved tables of hist-accum4 into bins [b, 256) of dst.
+  (def- hist-fold4 ((h4 i32-vec) (b i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= b 256)
+      dst
+      (hist-fold4 h4 (fx+ b 1)
+                  (i64-vec-set dst b (fx+ (fx+ (i32-vec-ref h4 b) (i32-vec-ref h4 (fx+ b 256)))
+                                          (fx+ (i32-vec-ref h4 (fx+ b 512)) (i32-vec-ref h4 (fx+ b 768))))))))
+
+  ;; Exact 256-bin histogram of src[0, n): four interleaved tables for the bulk, the last n mod 4 pixels direct.
+  (def- hist-of ((src u8-vec) (n i64)) -> i64-vec
+    (let ((n4 (fx- n (fxand n 3))))
+      (hist-accum src n4 n (hist-fold4 (hist-accum4 src 0 n4 (i32-vec-make 1024 0)) 0 (i64-vec-make 256 0)))))
+
   ;; Computes exact 256-bin intensity histogram of a GrayImg.
   (def vision-histogram ((g GrayImg)) -> (res/Result i64-vec str)
     (match (c/vision-check-gray g (c/vision-default-limits))
       ((res/Err e) (res/Err e))
-      ((res/Ok px) (res/Ok (hist-accum (c/grayimg-data g) 0 px (i64-vec-make 256 0))))))
+      ((res/Ok px) (res/Ok (hist-of (c/grayimg-data g) px)))))
 
   ;; Computes cumulative distribution function from 256-bin histogram and finds first non-zero count.
   (def- hist-cdf-loop ((hist i64-vec) (b i64) (acc i64) (cdf-min i64) (cdf !i64-vec)) -> (pair i64-vec i64)
@@ -920,7 +928,7 @@
     (match (c/vision-check-gray g (c/vision-default-limits))
       ((res/Err e) (res/Err e))
       ((res/Ok px)
-       (let* ((hist (hist-accum (c/grayimg-data g) 0 px (i64-vec-make 256 0)))
+       (let* ((hist (hist-of (c/grayimg-data g) px))
               (pr (hist-cdf-loop hist 0 0 0 (i64-vec-make 256 0)))
               (cdf (car pr))
               (cmin (cdr pr))
@@ -958,15 +966,16 @@
     (match (c/vision-check-gray g (c/vision-default-limits))
       ((res/Err e) (res/Err e))
       ((res/Ok px)
-       (let* ((hist (hist-accum (c/grayimg-data g) 0 px (i64-vec-make 256 0)))
+       (let* ((hist (hist-of (c/grayimg-data g) px))
               (sum-all (hist-weighted-sum hist 0 0.0)))
          (res/Ok (otsu-scan hist (f64 px) sum-all 0 0.0 0.0 0 -1.0))))))
 
-  ;; Applies binary threshold (val > thresh -> 255, else 0) over src[0..n).
-  (def- thresh-loop ((src u8-vec) (t1 i64) (i i64) (n i64) (dst !u8-vec)) -> u8-vec
+  ;; Applies binary threshold (val > tc -> 255, else 0) over src[i..n) without a data-dependent branch: tc is the
+  ;; threshold clamped to [-1, 255], so tc - val is negative exactly when val > tc and its sign mask selects 255.
+  (def- thresh-loop ((src u8-vec) (tc i64) (i i64) (n i64) (dst !u8-vec)) -> u8-vec
     (if (fx>= i n)
       dst
-      (thresh-loop src t1 (fx+ i 1) n (u8-vec-set dst i (if (fx> (u8-vec-ref src i) t1) 255 0)))))
+      (thresh-loop src tc (fx+ i 1) n (u8-vec-set dst i (fxand (fxshr (fx- tc (u8-vec-ref src i)) 60) 255)))))
 
   ;; Applies global binary threshold (pixel > thresh -> 255, else 0).
   (def vision-threshold ((g GrayImg) (thresh i64)) -> (res/Result GrayImg str)
@@ -974,4 +983,4 @@
       ((res/Err e) (res/Err e))
       ((res/Ok px)
        (res/Ok (c/make-grayimg (c/grayimg-w g) (c/grayimg-h g)
-                               (thresh-loop (c/grayimg-data g) thresh 0 px (u8-vec-make px 0))))))))
+                               (thresh-loop (c/grayimg-data g) (c/clamp-i64 thresh -1 255) 0 px (u8-vec-make px 0))))))))

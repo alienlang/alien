@@ -1128,21 +1128,33 @@ fn xa_air_opt_l_sr_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks: V
         let alloc_m = nth(1, ext);
         let fstore_m = nth(2, ext);
         if (!stringp(d0)) {
-            let op = iop;
-            let opstr = (if stringp(op) { op } else { op.to_string() });
-            let nalloc = if (opstr == "h.case") {
-                map_put((if alloc_m.is_none() { HashMap::new() } else { alloc_m }), "__hcase__", true)
-            } else {
-                alloc_m
-            };
-            let nfstore = (if (opstr == "l.store") { xa_air_opt_l_update_fstore(iargs, valtbl, nalloc) } else { (if ((!fstore_m.is_none()) && al_truthy(&(xa_air_opt_l_sr_kills_mem_p(ins)))) { None } else { fstore_m }) });
-            let next = if (al_eq(nfstore, fstore_m) && al_eq(nalloc, alloc_m)) {
-                ext
-            } else {
-                vec![fit61_m, nalloc, nfstore]
-            };
-            let nchg = (if al_truthy(&(chg)) { chg } else { sub_chg });
-            xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, next, tmp_id, xa_air_opt_l_sr_acc(insts, i, ins, acc, chg, sub_chg), nchg)
+            xa_air_opt_l_sr_void_inst(
+                insts,
+                i,
+                n,
+                valtbl,
+                blocks,
+                tag0_m,
+                ci64_m,
+                cb1_m,
+                not_b1_m,
+                def_m,
+                subst,
+                ext,
+                tmp_id,
+                acc,
+                chg,
+                iop,
+                iargs,
+                ifacts,
+                isrc,
+                iattrs,
+                ins,
+                sub_chg,
+                fit61_m,
+                alloc_m,
+                fstore_m
+            )
         } else {
             let op = iop;
             let opstr = (if stringp(op) { op } else { op.to_string() });
@@ -1200,6 +1212,9 @@ fn xa_air_opt_l_sr_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks: V
                 (xa_air_v_dst_type(head(dsts)).to_string() == "f64") &&
                 pairp(args)) {
                 xa_air_opt_l_sr_f64_load(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, args, ins_2, fit61_m, fstore1)
+            } else if ((c2 == 108) && (opstr == "l.loadx") && pairp(args)) {
+                let lxf = xa_air_opt_l_fold_loadx_inst(dsts, args, facts, isrc, attrs, ci64_m);
+                xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, (if lxf.is_none() { acc_keep } else { xa_air_opt_l_sr_acc(insts, i, lxf, acc, chg, true) }), (if al_truthy(&(nchg_keep)) { nchg_keep } else { (!lxf.is_none()) }))
             } else if ((c2 == 117) &&
                 (xa_air_v_dst_type(head(dsts)).to_string() == "i64") &&
                 ((opstr == "l.udiv") || (opstr == "l.urem")) &&
@@ -4123,8 +4138,7 @@ pub fn xa_air_opt_l_build_blkidx(blocks: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Copies `blocks[0..nb)` into a list with `extra` appended.
-// local
-fn xa_air_opt_l_append_blks(blocks: Val, i: Val, nb: Val, extra: Val, acc: Val) -> Val {
+pub fn xa_air_opt_l_append_blks(blocks: Val, i: Val, nb: Val, extra: Val, acc: Val) -> Val {
     if (i >= nb) {
         xa_air_list_to_vec(xa_append_fast(reverse(acc), extra))
     } else {
@@ -4133,8 +4147,7 @@ fn xa_air_opt_l_append_blks(blocks: Val, i: Val, nb: Val, extra: Val, acc: Val) 
 }
 
 /// True when operand list `ops` references SSA name `v1` or `v2` (strictly tail-recursive worklist).
-// local
-fn xa_air_opt_l_sbpos_ops_use2_p(ops: Val, v1: Val, v2: Val) -> Val {
+pub fn xa_air_opt_l_sbpos_ops_use2_p(ops: Val, v1: Val, v2: Val) -> Val {
     if ops.is_none() {
         None
     } else {
@@ -4200,8 +4213,7 @@ fn xa_air_opt_l_sbpos_insts_def_hit_p(insts: Val, i: Val, n: Val, pfx: Val, pn: 
 }
 
 /// True when any block in `blocks[i..nb)` defines an SSA param/dst colliding with `pfx`/`v1`/`v2`.
-// local
-fn xa_air_opt_l_sbpos_ssa_clash_p(blocks: Val, i: Val, nb: Val, pfx: Val, pn: Val, v1: Val, v2: Val) -> Val {
+pub fn xa_air_opt_l_sbpos_ssa_clash_p(blocks: Val, i: Val, nb: Val, pfx: Val, pn: Val, v1: Val, v2: Val) -> Val {
     if (i >= nb) {
         None
     } else {
@@ -4217,8 +4229,7 @@ fn xa_air_opt_l_sbpos_ssa_clash_p(blocks: Val, i: Val, nb: Val, pfx: Val, pn: Va
 }
 
 /// True when any block other than `skip-b` references `v1` or `v2`.
-// local
-fn xa_air_opt_l_sbpos_used_other_p(blocks: Val, i: Val, nb: Val, skip_b: Val, v1: Val, v2: Val) -> Val {
+pub fn xa_air_opt_l_sbpos_used_other_p(blocks: Val, i: Val, nb: Val, skip_b: Val, v1: Val, v2: Val) -> Val {
     if (i >= nb) {
         None
     } else if (i == skip_b) {
@@ -4259,8 +4270,7 @@ fn xa_air_opt_l_sbpos_lead_gated_call_p(insts: Val, i: Val, n: Val) -> Val {
 }
 
 /// True when block `lt-idx` unconditionally raises a Tier-1 sandbox capability trap when `sandbox == 2`.
-// local
-fn xa_air_opt_l_sbpos_is_sbtrap_blk_p(blocks: Val, lt_idx: Val) -> Val {
+pub fn xa_air_opt_l_sbpos_is_sbtrap_blk_p(blocks: Val, lt_idx: Val) -> Val {
     if lt_idx.is_none() {
         None
     } else {
@@ -4285,8 +4295,7 @@ fn xa_air_opt_l_sbpos_is_sbtrap_blk_p(blocks: Val, lt_idx: Val) -> Val {
 
 /// Inspects all incoming edges from `ps` into `dst-b`: returns `(cons has-t has-nil)` if every edge is `jump`/`br`
 /// with computed exit state, else `nil`.
-// local
-fn xa_air_opt_l_sbpos_pred_sb_mix(ps: Val, dst_b: Val, blocks: Val, out_m: Val, blkidx: Val, info: Val, has_t: Val, has_nil: Val) -> Val {
+pub fn xa_air_opt_l_sbpos_pred_sb_mix(ps: Val, dst_b: Val, blocks: Val, out_m: Val, blkidx: Val, info: Val, has_t: Val, has_nil: Val) -> Val {
     if ps.is_none() {
         if (al_truthy(&(has_t)) && al_truthy(&(has_nil))) {
             cons(has_t, has_nil)
@@ -4357,8 +4366,7 @@ fn xa_air_opt_l_sbpos_pred_sb_mix(ps: Val, dst_b: Val, blocks: Val, out_m: Val, 
 }
 
 /// Builds fresh pre-check block params and forwarding var args mirroring `bparams`.
-// local
-fn xa_air_opt_l_sbpos_mk_pre_params(bparams: Val, pfx: Val, k: Val, pacc: Val, aacc: Val) -> Val {
+pub fn xa_air_opt_l_sbpos_mk_pre_params(bparams: Val, pfx: Val, k: Val, pacc: Val, aacc: Val) -> Val {
     if bparams.is_none() {
         cons(reverse(pacc), reverse(aacc))
     } else {
@@ -4372,8 +4380,7 @@ fn xa_air_opt_l_sbpos_mk_pre_params(bparams: Val, pfx: Val, k: Val, pacc: Val, a
 }
 
 /// Redirects `sb == nil` edges targeting `dst-b` inside predecessor `p` to `pre-name`.
-// local
-fn xa_air_opt_l_sbpos_redir_preds(ps: Val, dst_b: Val, pre_name: Val, blocks: Val, out_m: Val, blkidx: Val, info: Val, blks_m: Val) -> Val {
+pub fn xa_air_opt_l_sbpos_redir_preds(ps: Val, dst_b: Val, pre_name: Val, blocks: Val, out_m: Val, blkidx: Val, info: Val, blks_m: Val) -> Val {
     if ps.is_none() {
         blks_m
     } else {
@@ -4592,7 +4599,12 @@ pub fn xa_air_opt_l_sb_pos_core(blocks: Val, blkidx: Val, rr_opt: Val, has_hnd: 
                     if (blks_m.len() > 0) {
                         cons(xa_air_opt_h_merge_blks(blocks, 0, nb, blks_m, None), true)
                     } else {
-                        let sblks = xa_air_opt_l_sbpos_try_split_loop(rpo, blocks, preds, in_m, out_m, blkidx, info, nb);
+                        let s1 = xa_air_opt_l_sbpos_try_split_loop(rpo, blocks, preds, in_m, out_m, blkidx, info, nb);
+                        let sblks = if s1.is_none() {
+                            xa_air_opt_l_sbpos_try_split_hdr(rpo, blocks, preds, in_m, out_m, blkidx, info, nb)
+                        } else {
+                            s1
+                        };
                         if sblks.is_none() {
                             cons(blocks, None)
                         } else {

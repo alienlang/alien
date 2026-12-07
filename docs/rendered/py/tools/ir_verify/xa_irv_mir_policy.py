@@ -1626,7 +1626,8 @@ def xav_amir_rt_arity_acr(nm: str) -> int:
             return 3
         else:
             return -1
-    elif (al_equal(nm, "rt_acr_poll") or
+    elif (al_equal(nm, "rt_acr_make_ref") or
+        al_equal(nm, "rt_acr_poll") or
         al_equal(nm, "rt_acr_recv") or
         al_equal(nm, "rt_acr_self") or
         al_equal(nm, "rt_acr_sys_time_ns")):

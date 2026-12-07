@@ -64,15 +64,17 @@
   (def- scatter ((line f64-vec) (dst !f64-vec) (off i64) (stride i64) (k i64) (cnt i64)) -> !f64-vec
     (if (fx>= k cnt) dst (scatter line (f64-vec-set dst (fx+ off (fx* k stride)) (f64-vec-ref line k)) off stride (fx+ k 1) cnt)))
 
-  ;; Not-a-knot spline slopes of every line along one axis: lines l in [0, nl) start at l * lstride and step by
-  ;; stride over the axis knots.
+  ;; Preserves the old tensor API while propagating a failed checked line solve without indexing it.
   (def- axis-slopes ((knots f64-vec) (src f64-vec) (dst !f64-vec) (l i64) (nl i64) (lstride i64) (stride i64)) -> f64-vec
-    (if (fx>= l nl)
-      dst
-      (let* ((cnt (f64-vec-len knots))
-             (line (gather src (fx* l lstride) stride (f64-vec-make cnt 0.0) 0 cnt))
-             (d (is/node-slopes knots line 0 0.0 0 0.0)))
-        (axis-slopes knots src (scatter d dst (fx* l lstride) stride 0 cnt) (fx+ l 1) nl lstride stride))))
+    (cond
+      ((fx= (f64-vec-len src) 0) src)
+      ((fx>= l nl) dst)
+      (t (let* ((cnt (f64-vec-len knots))
+                (line (gather src (fx* l lstride) stride (f64-vec-make cnt 0.0) 0 cnt))
+                (d (is/node-slopes knots line 0 0.0 0 0.0)))
+           (if (fx= (f64-vec-len d) cnt)
+             (axis-slopes knots src (scatter d dst (fx* l lstride) stride 0 cnt) (fx+ l 1) nl lstride stride)
+             d)))))
 
   ;; Builds the tensor-product not-a-knot bicubic spline interpolant (NaN outside unless extrapolate).
   (def interp2d-bicubic ((x f64-vec) (y f64-vec) (z f64-vec) (extrapolate bool)) -> (res/Result Grid2D str)
@@ -84,7 +86,8 @@
               (zx (axis-slopes x z (f64-vec-make n 0.0) 0 ny 1 ny))
               (zy (axis-slopes y z (f64-vec-make n 0.0) 0 nx ny 1))
               (zxy (axis-slopes x zy (f64-vec-make n 0.0) 0 ny 1 ny)))
-         (if (and (all-finite zx 0 n) (all-finite zy 0 n) (all-finite zxy 0 n))
+         (if (and (fx= (f64-vec-len zx) n) (fx= (f64-vec-len zy) n) (fx= (f64-vec-len zxy) n)
+                  (all-finite zx 0 n) (all-finite zy 0 n) (all-finite zxy 0 n))
            (res/Ok (make-grid2d x y z zx zy zxy t extrapolate))
            (res/Err "interp2d: spline slopes overflow"))))))
 

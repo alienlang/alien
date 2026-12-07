@@ -14,6 +14,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Report whether an FFI scalar type is one the leaf entry tags in place: i64/int and u64/c-ptr after a 61-bit range
@@ -893,7 +894,25 @@ pub fn xa_be_x64_leaf_emit_insts(xs: Val, lm: Val, conv: Val, dead: Val, acc: Va
         } else if (!(al_truthy(&(xa_be_x64_leaf_mins_ok_p(ins, lm))))) {
             sym("fail")
         } else if (op == 21) {
-            xa_be_x64_leaf_emit_insts(tail(xs), lm, conv, true, cons(ins, xa_rev_prepend(conv, acc)))
+            let acc1 = if ((conv == vec![vec![36, 0, 3]]) && pairp(acc)) {
+                {
+                    let prev = head(acc);
+                    if ((prev == vec![27, 0, 0]) || (prev == vec![163, 0, 0])) {
+                        acc
+                    } else if (pairp(prev) &&
+                        (head(prev) == 4) &&
+                        (nth(1, prev) == 0) &&
+                        numberp(nth(2, prev)) &&
+                        ((nth(2, prev) & 7) == 0)) {
+                        cons(vec![4, 0, al_div(nth(2, prev), 8)], tail(acc))
+                    } else {
+                        xa_rev_prepend(conv, acc)
+                    }
+                }
+            } else {
+                xa_rev_prepend(conv, acc)
+            };
+            xa_be_x64_leaf_emit_insts(tail(xs), lm, conv, true, cons(ins, acc1))
         } else if ((op == 7) || (op == 8)) {
             xa_be_x64_leaf_emit_insts(tail(xs), lm, conv, true, cons(vec![7, lm.get(nth(1, ins))], acc))
         } else if ((op == 5) || (op == 6)) {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 47 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 49 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -191,30 +191,56 @@ func xaBeX64TrampSaveFprs(i any, n any, acc any) any {
 
 // Accumulate 61-bit fixnum range failures for i64/int/u64/c-ptr leaf-entry C arguments into r11 without
 // branching per argument; all C argument registers remain intact until the single guard branch completes.
-func xaBeX64TrampLeafChkArgs(params any, gi any, lslow any, acc any) any {
+// local
+func xaBeX64TrampLeafCntI64(params any, n any) any {
+	if (params == nil) {
+		return n
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		return xaBeX64TrampLeafCntI64(
+			alTail(params),
+			func() any { if (alEqual(fty, "i64") || alEqual(fty, "int")) { return alWrap((n + 1)) }; return n }(),
+		)
+	}
+}
+
+// local
+func xaBeX64TrampLeafChkLoop(params any, gi any, useBias any, lslow any, acc any) any {
 	if (params == nil) {
 		return acc
 	} else {
 		fty := xaBeX64ParamFty(alHead(params))
 		reg := nth(gi, []any{7, 6, 2, 1, 8, 9})
-		if (alEqual(fty, "i64") || alEqual(fty, "int")) {
+		if (alTruthy(useBias) && (alEqual(fty, "i64") || alEqual(fty, "int"))) {
+			__th_1 := acc
+			__th_2 := alCons([]any{148, 0, reg, 10, 0, 0}, __th_1)
+			__th_3 := alCons([]any{35, 0, 61}, __th_2)
+			__th_4 := alCons([]any{25, 11, 0}, __th_3)
+			return xaBeX64TrampLeafChkLoop(alTail(params), alWrap((gi + 1)), useBias, lslow, __th_4)
+		} else if (alEqual(fty, "i64") || alEqual(fty, "int")) {
 			__th_1 := acc
 			__th_2 := alCons([]any{1, 0, reg}, __th_1)
 			__th_3 := alCons([]any{34, 0, 3}, __th_2)
 			__th_4 := alCons([]any{36, 0, 3}, __th_3)
 			__th_5 := alCons([]any{27, 0, reg}, __th_4)
 			__th_6 := alCons([]any{25, 11, 0}, __th_5)
-			return xaBeX64TrampLeafChkArgs(alTail(params), alWrap((gi + 1)), lslow, __th_6)
+			return xaBeX64TrampLeafChkLoop(alTail(params), alWrap((gi + 1)), useBias, lslow, __th_6)
 		} else if (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
 			__th_1 := acc
 			__th_2 := alCons([]any{1, 0, reg}, __th_1)
 			__th_3 := alCons([]any{35, 0, 60}, __th_2)
 			__th_4 := alCons([]any{25, 11, 0}, __th_3)
-			return xaBeX64TrampLeafChkArgs(alTail(params), alWrap((gi + 1)), lslow, __th_4)
+			return xaBeX64TrampLeafChkLoop(alTail(params), alWrap((gi + 1)), useBias, lslow, __th_4)
 		} else {
-			return xaBeX64TrampLeafChkArgs(alTail(params), alWrap((gi + 1)), lslow, acc)
+			return xaBeX64TrampLeafChkLoop(alTail(params), alWrap((gi + 1)), useBias, lslow, acc)
 		}
 	}
+}
+
+func xaBeX64TrampLeafChkArgs(params any, gi any, lslow any, acc any) any {
+	useBias := ((gi == 0) && (xaBeX64TrampLeafCntI64(params, 0) >= 2))
+	acc0 := func() any { if alTruthy(useBias) { return alCons([]any{4, 10, 1152921504606846976}, acc) }; return acc }()
+	return xaBeX64TrampLeafChkLoop(params, gi, useBias, lslow, acc0)
 }
 
 // Tag range-checked leaf-entry C scalar arguments in place in the SysV GPRs (rdi..r9) exactly as the general
