@@ -1022,6 +1022,74 @@
 ;; Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization or normalizing any
 ;; associated-type projection it carries, and failing closed if an unresolved projection remains.
 (def xa-tr-rw-uniq (hd args env tps ctx st)
+  (if (xa-mty-marker-spec args)
+    (xa-tr-rw-mty-marker hd args env tps ctx st)
+    (xa-tr-rw-uniq-ann hd args env tps ctx st)))
+
+;; Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
+;; patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
+(def xa-tr-rw-mty-marker (hd args env tps ctx st)
+  (let* ((spec (xa-mty-marker-spec args))
+         (sub (xa-tr-sub-of tps))
+         (nspec (if sub (xa-trat-subst-sub spec sub) spec))
+         (r (xa-tr-rw-expr (nth 1 args) env (xa-trmp-want-clear tps) ctx st)))
+    (list (list hd nil (nth 0 r) nil (list 'quote nspec)) (xa-tr-mty-ty nspec (nth 1 r) env) (nth 2 r))))
+
+;; Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
+;; non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
+(def xa-tr-mty-ty (spec ity env)
+  (let ((hd (str (car spec))))
+    (cond
+      ((equal hd "__xa_mty") (xa-tr-mty-clip spec ity))
+      ((equal hd "__xa_nn") (if (equal (xa-mpat-hn ity) "?") (nth 1 ity) ity))
+      ((equal hd "__xa_msrc") (if (and (pairp (cdr spec)) (null (cdr (cdr spec)))) (xa-tr-sdx-ty (nth 1 spec) env) nil))
+      ((equal hd "__xa_many") nil)
+      (t ity))))
+
+;; Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
+;; marker path down to the root variable is collected, then applied innermost first.
+(def xa-tr-sdx-ty (sdx env)
+  (xa-tr-sdx-path sdx nil env))
+
+;; Collects the marker path of a descriptor (innermost step first) and types its root.
+(def xa-tr-sdx-path (sdx ops env)
+  (let ((spec (if (and (pairp sdx) (equal (car sdx) '__xa_uniq)) (xa-mty-marker-spec (cdr sdx)) nil)))
+    (cond
+      ((and (symbolp sdx) (not (null sdx))) (xa-tr-sdx-apply ops (xa-tr-env-ty (str sdx) env)))
+      ((null spec) nil)
+      ((equal (str (car spec)) "__xa_mty") (xa-tr-sdx-path (nth 2 sdx) (cons spec ops) env))
+      ((equal (str (car spec)) "__xa_mfld") (xa-tr-sdx-path (nth 1 spec) (cons spec ops) env))
+      (t nil))))
+
+;; Applies collected descriptor steps to a root type.
+(def xa-tr-sdx-apply (ops ty)
+  (cond
+    ((null ops) ty)
+    ((equal (str (car (car ops))) "__xa_mty") (xa-tr-sdx-apply (cdr ops) (xa-tr-mty-clip (car ops) ty)))
+    (t (xa-tr-sdx-apply (cdr ops) (xa-tr-field-ty ty (str (nth 2 (car ops))) (str (nth 3 (car ops))))))))
+
+;; Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
+;; `ity` without its `?` once an earlier unguarded arm matched `nil`.
+(def xa-tr-mty-clip (spec ity)
+  (cond
+    ((null (and (symbolp (nth 1 spec)) (equal (string-downcase (str (nth 1 spec))) "any"))) (nth 1 spec))
+    ((and (equal (xa-mpat-hn ity) "?") (xa-mpat-member-equal-p (list "nil") (nth 2 spec))) (nth 1 ity))
+    (t ity)))
+
+;; Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil.
+(def xa-tr-field-ty (ty k mode)
+  (cond
+    ((xa-rec-type-p ty)
+     (let ((f (assoc k (xa-rec-p-fields (xa-rec-parse ty)))))
+       (cond
+         ((null f) nil)
+         ((and (equal mode "opt") (null (nth 1 f))) (list '? (nth 2 f)))
+         (t (nth 2 f)))))
+    ((and (equal (xa-mpat-hn ty) "map") (equal (xa-list-len ty) 3)) (if (equal mode "opt") (list '? (nth 2 ty)) (nth 2 ty)))
+    (t nil)))
+
+;; Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`).
+(def xa-tr-rw-uniq-ann (hd args env tps ctx st)
   (let* ((q0 (xa-nth-safe 2 args))
          (qq (and (pairp q0) (symbolp (car q0)) (equal (str (car q0)) "quote") (pairp (cdr q0))))
          (sub (xa-tr-sub-of tps))
@@ -2362,7 +2430,7 @@
                        ((97 98 99 100 101 102 105 108 109 111 112 113 114 115 117 118 119)
                         (if (xa-str-has-upper-p raw 1 n)
                           (xa-fe-scan-expr rem (xa-fe-scan-form hd (string-downcase raw) args nil nil flags))
-                          (xa-fe-scan-expr (xa-chk-push-proper-list args rem) flags)))
+                          (xa-fe-scan-expr (xa-chk-push-proper-list args rem) (xa-fe-flag-set flags 4 (xa-mpat-bform-name-p raw)))))
                        (else (xa-fe-scan-expr (xa-chk-push-proper-list args rem) flags))))))))
              (xa-fe-scan-expr (xa-chk-push-proper-list expr rem) flags))))))))
 
@@ -2599,7 +2667,7 @@
                   (if (and (fx> n 0)
                         (not (fx= (at raw 0) 95))
                         (null (xa-str-has-upper-p raw 0 n)))
-                    (xa-fe-scan-loop (xa-chk-push-proper-exprs args nil rem) flags)
+                    (xa-fe-scan-loop (xa-chk-push-proper-exprs args nil rem) (xa-fe-flag-set flags 4 (xa-mpat-bform-name-p raw)))
                     (xa-fe-scan-form hd (string-downcase raw) args istop rem flags)))))
              (xa-fe-scan-loop (xa-chk-push-proper-exprs expr nil rem) flags))))))))
 

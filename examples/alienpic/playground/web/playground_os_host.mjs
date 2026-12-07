@@ -39,9 +39,13 @@ export function buildPlaygroundOsManifest({
   const uiSrc = String(initialFiles["/apps/alienpic/ui.aln"] || ";; AlienPic UI source\n");
   const beSrc = String(initialFiles["/apps/alienpic/backend.aln"] || ";; AlienPic Backend source\n");
   const mlSrc = String(initialFiles["/apps/alienpic/model.aln"] || ";; Alien-ML RecSys model\n");
-  const whSql = String(
-    initialFiles["/apps/alienpic/sql/warehouse.sql"] ||
-    "SELECT creator_world, COUNT(*) AS events, SUM(liked) AS likes FROM engagement_events GROUP BY creator_world ORDER BY likes DESC;"
+  const dbAql = String(
+    initialFiles["/apps/alienpic/aql/console.aql"] ||
+    ";; AlienDB AlienQL (AQL)\n(query :from posts :select (id world author likes caption) :order ((desc likes)) :limit 10)"
+  );
+  const whAql = String(
+    initialFiles["/apps/alienpic/aql/warehouse.aql"] ||
+    ";; AlienDW Wave 7 AlienQL (AQL)\n(query :from engagement_events :group (creator_world) :select ((as (count *) exposures) (as (sum engaged) engaged_cnt)) :order ((desc exposures)) :limit 6)"
   );
   const packsJson = String(initialFiles["/data/packs/manifest.json"] || "{\"version\":2,\"packs\":{}}");
 
@@ -139,7 +143,8 @@ export function buildPlaygroundOsManifest({
       "/apps/alienpic/ui.aln": uiSrc.slice(0, 60000),
       "/apps/alienpic/backend.aln": beSrc.slice(0, 60000),
       "/apps/alienpic/model.aln": mlSrc.slice(0, 60000),
-      "/apps/alienpic/sql/warehouse.sql": whSql.slice(0, 60000),
+      "/apps/alienpic/aql/console.aql": dbAql.slice(0, 60000),
+      "/apps/alienpic/aql/warehouse.aql": whAql.slice(0, 60000),
       "/dev/db/status": "ready",
       "/dev/db/tx": "tx=0",
       "/dev/dw/status": "idle",

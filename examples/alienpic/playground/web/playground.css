@@ -554,3 +554,16 @@ body { display: flex; flex-direction: column; }
 .pg-os-badge-warn { background: rgba(245, 158, 11, 0.16); color: var(--warn); }
 .pg-os-badge-err { background: rgba(239, 68, 68, 0.16); color: var(--err); }
 .pg-os-list { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 3px; }
+
+/* Render-only SQL export preview box (exp.db.sql_render / exp.dw.sql_render) */
+.pg-sql-export {
+  margin-top: 8px; padding: 6px 8px; border-radius: 6px;
+  background: var(--panel-2); border: 1px solid var(--border-subtle);
+  font-size: 11px; color: var(--muted);
+}
+.pg-sql-export > summary { cursor: pointer; font-weight: 600; color: var(--accent); user-select: none; }
+.pg-sql-export-code {
+  margin: 6px 0 0; padding: 6px; border-radius: 4px; background: var(--editor-bg);
+  font-family: var(--mono); font-size: 10.5px; color: var(--text); white-space: pre-wrap; word-break: break-word;
+}
+.pg-sql-export-meta { margin-top: 4px; font-family: var(--mono); font-size: 10px; color: var(--muted); }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 165 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1134,6 +1134,19 @@ function xaTypEvalLet(isstar, args, env, kstk, state) {
 }
 
 /**
+ * Legacy-pass view of a Wave-T18 pattern marker: a typed match chain (`__xa_mexh`) and a field default
+ * (`__xa_mdflt`) are typed as their wrapped code; every binder, probe and narrowing marker is unknown (0), since
+ * only the generic checker models narrowed pattern types.
+ */
+function xaTypEvalMtyMarker(args, env, kstk, state) {
+  if (al_truthy(xaMtyLegacyInnerP(args))) {
+    return xaTypEval(nth(1n, args), env, kstk, state);
+  } else {
+    return xaTypCont(0n, kstk, state);
+  }
+}
+
+/**
  * Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
  * whose type the binder takes when `v` is statically the variant's monomorphic ADT and `acc` is unshadowed, else nil.
  */
@@ -1210,7 +1223,9 @@ function xaTypEval(expr, env, kstk, state) {
           return xaTypEval(xaTypLastExpr(args), env, kstk, state);
         }
       } else if (al_equal(hn, "__xa_uniq")) {
-        if (al_truthy(xaTypMfldHint(args, env, state))) {
+        if (al_truthy(xaMtyMarkerSpec(args))) {
+          return xaTypEvalMtyMarker(args, env, kstk, state);
+        } else if (al_truthy(xaTypMfldHint(args, env, state))) {
           return xaTypCont(xaTypMfldHint(args, env, state), kstk, state);
         } else if (al_truthy(xaTypMfldCall(args, env))) {
           return xaTypEval(xaTypMfldCall(args, env), env, kstk, state);
@@ -2487,7 +2502,13 @@ function xaTypChkLoop(stk, state) {
               } else if (al_equal(hn, "__xa_contract_fail")) {
                 return xaTypChkLoop(xaTypChkPushAll0(args, env, rem), state);
               } else if (al_equal(hn, "__xa_uniq")) {
-                if ((!(xaGtypMfldSpec(args) === null))) {
+                if (al_truthy(xaMtyMarkerSpec(args))) {
+                  if (al_truthy(xaMtyLegacyInnerP(args))) {
+                    return xaTypChkLoop(cons([nth(1n, args), env, exp], rem), state);
+                  } else {
+                    return xaTypChkLoop(rem, state);
+                  }
+                } else if ((!(xaGtypMfldSpec(args) === null))) {
                   if (al_truthy(xaTypChkRet(expr, env, exp, state))) {
                     return xaTypChkLoop(rem, state);
                   } else {
@@ -3106,6 +3127,8 @@ function xaGtypRawEval(rawt, tmap, st0, kstk) {
     } else {
       return xaGtypRawCont(xaGtypMkVn(vk, xaVecnPackedElem(vk), vn), tmap, st0, kstk);
     }
+  } else if (al_truthy(xaBorTypeP(rawt))) {
+    return xaGtypRawEval(xaBorErase(rawt), tmap, st0, kstk);
   } else if (al_truthy(xaRecTypeP(rawt))) {
     return xaGtrecRawStart(rawt, tmap, st0, kstk);
   } else if (al_truthy(xaTypeIsUniqueP(rawt))) {
@@ -3504,7 +3527,7 @@ function xaGtypResolveEv(tp, subst, kstk, n) {
     return xaGtypResolveEv(head(args), subst, cons([0n, head(d), nth(1n, d), null, tail(args), lits], kstk), (n + 1n));
   } else if ((pairp(d) && al_equal(head(d), "h") && pairp(xaNthSafe(2n, d)))) {
     const lits = nth(2n, d);
-    return xaGtypResolveEv(head(lits), subst, cons([8n, nth(1n, d), null, tail(lits)], kstk), (n + 1n));
+    return xaGtypResolveEv(head(lits), subst, cons([8n, nth(1n, d), null, tail(lits), xaGtypHetObl(d)], kstk), (n + 1n));
   } else if ((pairp(d) && al_equal(head(d), "values") && pairp(nth(1n, d)))) {
     const ts = nth(1n, d);
     const expl = xaNthSafe(2n, d);
@@ -3604,9 +3627,9 @@ function xaGtypResolveCont(val, subst, kstk, n) {
       const ndone = cons(val, nth(2n, fr));
       const todo = nth(3n, fr);
       if ((todo === null)) {
-        return xaGtypResolveCont(["h", nth(1n, fr), reverse(ndone)], subst, rem, n);
+        return xaGtypResolveCont(xaGtypMkH(nth(1n, fr), reverse(ndone), nth(4n, fr)), subst, rem, n);
       } else {
-        return xaGtypResolveEv(head(todo), subst, cons([8n, nth(1n, fr), ndone, tail(todo)], rem), n);
+        return xaGtypResolveEv(head(todo), subst, cons([8n, nth(1n, fr), ndone, tail(todo), nth(4n, fr)], rem), n);
       }
     }
   }
@@ -3858,17 +3881,71 @@ function xaGtypHetCompatGP(h, g, subst) {
 
 /**
  * Type of a heterogeneous `(list ...)` literal: `("h" "list" ds)` records its distinct element types `ds` so
- * the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays the
- * element-less `("h" "list")` past `xa-gtyp-or-lim` distinct types or when an element type is not closed
+ * the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays
+ * element-less past `xa-gtyp-or-lim` distinct types or when an element type is not closed
  * (`xa-gtyp-het-closed-p`), so `ds` never holds a variable, skolem or function type that the instantiation,
- * generalization, erasure and effect-binding walkers would have to rewrite.
+ * generalization, erasure and effect-binding walkers would have to rewrite. An element-less literal still records
+ * the resolved element types owing a negative effect claim as `("h" "list" nil obl)`, so the list owes them too.
  */
 function xaGtypMkHetList(ts, subst) {
   const ds = xaGtypHetDistinct(ts, subst, null, 0n);
   if ((ds === null)) {
-    return ["h", "list"];
+    return xaGtypMkH("list", null, xaGtypHetOblCollect(ts, subst, null));
   } else {
     return ["h", "list", ds];
+  }
+}
+
+/**
+ * Heterogeneous container type `("h" ctor ds obl)` with recorded element types `ds` and obligated element types
+ * `obl` (`xa-gtyp-mk-het-list`), dropping empty trailing slots so a list owing nothing keeps its old shape.
+ */
+function xaGtypMkH(ctor, ds, obl) {
+  if (pairp(obl)) {
+    return ["h", ctor, (pairp(ds) ? ds : null), obl];
+  } else if (pairp(ds)) {
+    return ["h", ctor, ds];
+  } else {
+    return ["h", ctor];
+  }
+}
+
+/** Obligation slot (slot 3) of a heterogeneous type: the element types owing a negative effect claim, else nil. */
+function xaGtypHetObl(h) {
+  const o = xaNthSafe(3n, h);
+  if (pairp(o)) {
+    return o;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Distinct resolved element types of `ts` that owe a negative effect claim at any depth (`xa-gtyp-eff-claim-neg-p`,
+ * which reads a nested obligated list through its slot 3), appended to `acc`.
+ */
+function xaGtypHetOblCollect(ts, subst, acc) {
+  if ((ts === null)) {
+    return reverse(acc);
+  } else {
+    const d = xaGtypDeref(head(ts), subst);
+    if (al_truthy(xaGtypEffClaimNegP(d, subst))) {
+      const r = xaGtypResolveEval(d, subst, null);
+      return xaGtypHetOblCollect(tail(ts), subst, (al_truthy(xaGtypOrMemberP(r, acc)) ? acc : cons(r, acc)));
+    } else {
+      return xaGtypHetOblCollect(tail(ts), subst, acc);
+    }
+  }
+}
+
+/** Union of two obligation slots (`xa-gtyp-het-obl`), keeping the order of `a` then the new members of `b`. */
+function xaGtypHetOblUnion(a, b) {
+  if ((b === null)) {
+    return a;
+  } else if (al_truthy(xaGtypOrMemberP(head(b), a))) {
+    return xaGtypHetOblUnion(a, tail(b));
+  } else {
+    return xaGtypHetOblUnion(xaAppendFast(a, [head(b)]), tail(b));
   }
 }
 
@@ -3920,6 +3997,8 @@ function xaGtypHetClosedP(stk, subst, n) {
       const s1 = xaRevPrepend(nth(2n, t0), rem);
       const lits = xaNthSafe(3n, t0);
       return xaGtypHetClosedP((pairp(lits) ? xaRevPrepend(lits, s1) : s1), subst, (n + 1n));
+    } else if ((al_equal(head(t0), "h") && pairp(xaGtypHetObl(t0)))) {
+      return null;
     } else if (al_equal(head(t0), "h")) {
       const lits = xaNthSafe(2n, t0);
       return xaGtypHetClosedP((pairp(lits) ? xaRevPrepend(lits, rem) : rem), subst, (n + 1n));
@@ -3974,14 +4053,20 @@ function xaGtypHetOrElemP(h, g, subst) {
 
 /**
  * Branch join of two heterogeneous list types: the result records the element types of both sides, or none
- * when either side records none.
+ * when either side records none; then it owes the obligations of both sides (slot 3, or a side's own recorded
+ * obligated element types).
  */
 function xaGtypHetListJoin(h1, h2, subst) {
   if ((al_truthy(xaGtypHetListElemsP(h1)) && al_truthy(xaGtypHetListElemsP(h2)))) {
     return xaGtypMkHetList(xaAppendFast(nth(2n, h1), nth(2n, h2)), subst);
   } else {
-    return ["h", "list"];
+    return xaGtypMkH("list", null, xaGtypHetOblUnion(xaGtypHetOwnObl(h1, subst), xaGtypHetOwnObl(h2, subst)));
   }
+}
+
+/** Obligations a heterogeneous type owes: its slot 3, or the obligated members of its recorded element types. */
+function xaGtypHetOwnObl(h, subst) {
+  return xaGtypHetOblUnion(xaGtypHetObl(h), xaGtypHetOblCollect(xaGtypHetElems(h), subst, null));
 }
 
 /**

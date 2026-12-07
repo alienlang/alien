@@ -1132,6 +1132,68 @@
                    (cons "tests/run_air_m5b_selftest.aln" "compiler-module-paths")
                    (cons "tests/run_alien_s_num_selftest.aln" "compiler-modules")))))))))
 
+;; Wave-T18 Stage-0 source guard: compiler modules may not use record or type patterns, the four optional binding
+;; forms, `pack-dyn` or a borrow type (exact symbols, so `&rest` / `&open` never trip it). Returns nil or a message.
+(def xat-phase0-t18-selfcheck (root) !fs-ro
+  (if (not (xat-stat-exists (xat-path-join root "Makefile")))
+    nil
+    (xat-t18-mods-loop root (xat-compiler-modules))))
+
+;; Scans each compiler module in turn for a Wave-T18 form.
+(def- xat-t18-mods-loop (root mods) !fs-ro
+  (if (null mods)
+    nil
+    (let* ((rel (cat "src/" (car mods) ".aln"))
+           (hit (xat-t18-scan (xa-std-parse-lisp (read-file (xat-path-join root rel))) 0)))
+      (if (null hit) (xat-t18-mods-loop root (cdr mods)) (cat rel ": " hit)))))
+
+;; True for a symbol spelling one of the Wave-T18 forms or borrow types a compiler module may not use.
+(def- xat-t18-bad-sym-p ((s str)) -> bool
+  (xat-member-str-p s (list "if-some" "when-some" "if-match" "when-match" "pack-dyn" "&vec" "&map" "&record"
+                            "&strbuf" "&i64-vec" "&f64-vec" "&f32-vec" "&i32-vec" "&u8-vec")))
+
+;; True when `s` is `equal` to an element of `xs`.
+(def- xat-member-str-p ((s str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal s (car xs)) t) (t (xat-member-str-p s (cdr xs)))))
+
+;; Lowercased head name of a list form, or "".
+(def- xat-t18-head (x)
+  (if (and (pairp x) (symbolp (car x)) (not (null (car x)))) (string-downcase (str (car x))) ""))
+
+;; True when a `match` clause list holds a record or type pattern at any depth of a clause pattern.
+(def- xat-t18-cls-rich-p (cls)
+  (cond
+    ((null (pairp cls)) nil)
+    ((and (pairp (car cls)) (xat-t18-pat-rich-p (list (car (car cls))))) t)
+    (t (xat-t18-cls-rich-p (cdr cls)))))
+
+;; Explicit-stack scan of patterns for a `record` or `:` head (quoted data skipped).
+(def- xat-t18-pat-rich-p (stk)
+  (cond
+    ((null stk) nil)
+    ((null (pairp (car stk))) (xat-t18-pat-rich-p (cdr stk)))
+    ((xat-member-str-p (xat-t18-head (car stk)) (list "record" ":")) t)
+    ((xat-member-str-p (xat-t18-head (car stk)) (list "quote" "__xa_vec_lit")) (xat-t18-pat-rich-p (cdr stk)))
+    (t (xat-t18-pat-rich-p (xat-t18-push (cdr (car stk)) (cdr stk))))))
+
+;; Pushes the elements of a (possibly dotted) list.
+(def- xat-t18-push (xs stk)
+  (cond ((pairp xs) (xat-t18-push (cdr xs) (cons (car xs) stk))) ((null xs) stk) (t (cons xs stk))))
+
+;; Explicit-stack scan of forms: a banned symbol anywhere outside quoted data, or a rich `match` clause pattern.
+(def- xat-t18-scan (stk n)
+  (cond
+    ((null stk) nil)
+    ((symbolp (car stk))
+     (if (and (not (null (car stk))) (xat-t18-bad-sym-p (string-downcase (str (car stk)))))
+       (cat "Wave-T18 form " (str (car stk)) " is not allowed in a Stage-0 compiler module")
+       (xat-t18-scan (cdr stk) n)))
+    ((null (pairp (car stk))) (xat-t18-scan (cdr stk) n))
+    ((xat-member-str-p (xat-t18-head (car stk)) (list "quote" "__xa_vec_lit")) (xat-t18-scan (cdr stk) n))
+    ((and (equal (xat-t18-head (car stk)) "match") (pairp (cdr (car stk))) (xat-t18-cls-rich-p (cdr (cdr (car stk)))))
+     "a record or type pattern is not allowed in a Stage-0 compiler module")
+    (t (xat-t18-scan (xat-t18-push (car stk) (cdr stk)) (+ n 1)))))
+
 ;; Build size-ratchet text with the fixed caps, a waiver budget, and raw `(files ...)` / `(funcs ...)` entry text.
 (def- xat-sl-rt (maxw files funcs)
   (cat "(size-ratchet\n  (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))\n  (max-waivers " (str maxw)
@@ -1395,8 +1457,11 @@
                  (issues (xat-static-audit forms arities))
                  (bad-tr (xat-audit-tail-rec forms))
                  (bad-ns (xat-append-list (xat-check-ns-loop names nil)
-                                          (xat-check-type-ns-loop tnames nil))))
+                                          (xat-check-type-ns-loop tnames nil)))
+                 (bor-g (or (xat-phase0-t18c-guard-selfcheck) (xat-phase0-t18c-borrow-guard raw-forms))))
             (cond
+              ((not (null bor-g))
+               (cat "Phase 0 Wave-T18 borrow source guard: " bor-g))
               ((not (null dup-defs))
                (cat "Phase 0 duplicate def: " (car dup-defs)))
               ((not (null dup-types))
@@ -1433,11 +1498,14 @@
                           (ml-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err)
                                     nil
                                     (xat-phase0-modlist-sync root)))
-                          (size-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err)
+                          (t18-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err)
+                                     nil
+                                     (xat-phase0-t18-selfcheck root)))
+                          (size-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err t18-err)
                                       nil
                                       (xat-phase0-size-lint root)))
                           (sl-ms (xat-ms-since t-sl))
-                          (ip (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err size-err)
+                          (ip (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err t18-err size-err)
                                 nil
                                 (xat-phase0-init-prefix comp)))
                           (ms (xat-ms-since t0)))
@@ -1463,6 +1531,7 @@
                        (embed-err embed-err)
                        (rg-err (cat "Phase 0 regress corpus lint: " rg-err))
                        (ml-err (cat "Phase 0 compiler module-list parity: " ml-err))
+                       (t18-err (cat "Phase 0 Wave-T18 Stage-0 source guard: " t18-err))
                        (size-err (cat "Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " size-err))
                        ((stringp ip) (cat "Phase 0 init-prefix budget (docs/internals.md): " ip))
                        ((fx< fcnt 8)
@@ -1531,3 +1600,34 @@
          ("label" "sq_done") ("ret"))
       '(("label" "g_slot") ("quad-data" 0) ("label" "msg_ok") ("ascii" "OK:385\n") ("align8"))
       256)))
+
+;; True for an exact Wave-T18 borrow head name (lowercased): never a prefix match, so `&rest` and `&open` are not.
+(def xat-t18c-bor-head-p ((s str)) -> bool
+  (or (equal s "&vec") (equal s "&map") (equal s "&record") (equal s "&strbuf") (equal s "&i64-vec")
+      (equal s "&f64-vec") (equal s "&f32-vec") (equal s "&i32-vec") (equal s "&u8-vec")))
+
+;; Wave-T18 Stage-0 source guard (docs/WAVE-T18-DESIGN.md Section 11.5, borrow part): no compiler module may use a
+;; `&` borrow type, so the cold bootstrap never needs to understand one. String literals naming the heads (the
+;; compiler's own tables) are not symbols and pass. Returns an error string or nil.
+(def xat-phase0-t18c-borrow-guard (forms)
+  (xat-t18c-guard-loop (list forms)))
+
+;; Explicit-stack worker of `xat-phase0-t18c-borrow-guard`: a message naming the offending symbol, or nil.
+(def xat-t18c-guard-loop (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk)))
+      (cond
+        ((pairp x) (xat-t18c-guard-loop (cons (car x) (cons (cdr x) (cdr stk)))))
+        ((and (symbolp x) (not (null x)) (xat-t18c-bor-head-p (string-downcase (str x))))
+         (cat "borrow type " (cat (str x) " used in a compiler module")))
+        (t (xat-t18c-guard-loop (cdr stk)))))))
+
+;; Self-check of the borrow guard: a `(&vec i64)` parameter is caught, while `&rest`, `&open` and a string are not.
+(def xat-phase0-t18c-guard-selfcheck ()
+  (cond
+    ((null (xat-phase0-t18c-borrow-guard (xa-std-parse-lisp "(def xa-f ((v (&vec i64))) 0)")))
+     "auditor self-check: a (&vec i64) parameter was not caught")
+    ((xat-phase0-t18c-borrow-guard (xa-std-parse-lisp "(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))"))
+     "auditor self-check: &rest, &open or a string literal was taken for a borrow type")
+    (t nil)))

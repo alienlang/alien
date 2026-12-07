@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 156 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3237,7 +3237,7 @@ pub fn xa_air_l_uniq_param_map(kst: Val, env: Val, acc: Val) -> Val {
 }
 
 /// Explicit-stack walk behind xa-air-l-uniq-expr-base over `(expr . shadow)` items; `shadow` maps each name a walked
-/// `let`/`let*` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
+/// `let`/`let*`/`mv-let` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
 /// with no unique kind, or a second kind, fails the walk with nil, and a diverging leaf (`error`) adds no kind.
 pub fn xa_air_l_uniq_walk(stk: Val, acc: Val, env: Val, st: Val) -> Val {
     if stk.is_none() {
@@ -3288,9 +3288,10 @@ pub fn xa_air_l_uniq_sym_sh(e: Val, sh: Val, env: Val, st: Val) -> Val {
     }
 }
 
-/// Step for a call form `(hn . args)`: a join yields its value arms, `__xa_uniq` its initializer (a contract `cc-borrow`
-/// read is shared), `return-val` diverges, a local head yields no kind and a module function head its `!T` return kind,
-/// else the builtin step.
+/// Step for a call form `(hn . args)`: a join yields its value arms (a two-armed `if`, which falls through to a shared
+/// nil, yields none), `__xa_uniq` its initializer (a contract `cc-borrow` read, or the nil-based marker of a typed match,
+/// whose third slot is not `cc-borrow`, is entered or refused accordingly), `return-val` diverges, a local head yields no
+/// kind and a module function head its `!T` return kind, else the builtin step.
 pub fn xa_air_l_uniq_form_step(hn: Val, args: Val, sh: Val, env: Val, st: Val) -> Val {
     let argc = xa_list_len(args);
     if (hn == "if") {
@@ -3315,6 +3316,8 @@ pub fn xa_air_l_uniq_form_step(hn: Val, args: Val, sh: Val, env: Val, st: Val) -
         }
     } else if ((hn == "let") || (hn == "let*")) {
         xa_air_l_uniq_let_arm(args, sh, st)
+    } else if (hn == "mv-let") {
+        xa_air_l_uniq_mvlet_arm(args, sh)
     } else if (hn == "__xa_uniq") {
         if ((argc >= 2) && (!((argc >= 3) && al_eq(nth(2, args), sym("cc-borrow"))))) {
             vec![cons(nth(1, args), sh)]
@@ -3333,7 +3336,8 @@ pub fn xa_air_l_uniq_form_step(hn: Val, args: Val, sh: Val, env: Val, st: Val) -
     }
 }
 
-/// Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error`, or nil.
+/// Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error` (also its
+/// `__xa_b_error` alias, the `match` fallthrough), or nil.
 pub fn xa_air_l_uniq_bi_step(bn: Val, args: Val, argc: Val, sh: Val, env: Val, st: Val) -> Val {
     let fp = xa_air_l_uniq_fresh_base(bn, argc);
     let ui = (if fp.is_none() { xa_air_l_uniq_upd_idx(bn, argc) } else { -1 });
@@ -3413,6 +3417,35 @@ pub fn xa_air_l_uniq_let_arm(args: Val, sh: Val, st: Val) -> Val {
         }
     } else {
         None
+    }
+}
+
+/// Last body form of a walked `mv-let` as one arm whose shadow adds its binders as plain names (the uniqueness checker
+/// binds them shared), else nil for a malformed form or an empty body.
+pub fn xa_air_l_uniq_mvlet_arm(args: Val, sh: Val) -> Val {
+    if (pairp(args) &&
+        pairp(tail(args)) &&
+        pairp(tail(tail(args))) &&
+        al_truthy(&(xa_air_proper_list_p(head(args))))) {
+        let sh2 = xa_air_l_uniq_plain_shadow(head(args), sh);
+        if al_eq(sh2, sym("bad")) {
+            None
+        } else {
+            vec![cons(xa_air_l_uniq_last(tail(tail(args))), sh2)]
+        }
+    } else {
+        None
+    }
+}
+
+/// Shadow map extended with symbol binders that own nothing (""), or `'bad` for a non-symbol binder.
+pub fn xa_air_l_uniq_plain_shadow(vars: Val, sh: Val) -> Val {
+    if vars.is_none() {
+        sh
+    } else if ((!symbolp(head(vars))) || head(vars).is_none()) {
+        sym("bad")
+    } else {
+        xa_air_l_uniq_plain_shadow(tail(vars), xa_sb_put(symbol_to_string(head(vars)), "", sh))
     }
 }
 

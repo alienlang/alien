@@ -331,19 +331,23 @@
                "sync-doc-hygiene catches generic and env-configured forbidden tokens in docs and bench JSON"
                (cat (nth 1 r-ip) ip-err)))
          (_rmj (sys-unlink (cat repo "/bench/sub/results_extra.json")))
-         ;; 5. Stale pre-migration path guard flags ./scripts/, ./bootstrap/, src_rendered/, and bare verify/acr/.
+         ;; 5. Stale pre-migration & pre-rename path guards flag old layout and renamed-subsystem paths.
          (_ws (write-file (cat repo "/docs/orphan.md")
                 (cat "# Orphan\n\n"
                      "Run `./scripts/foo.aln` and `./bootstrap/stage0_vm.c`.\n"
-                     "See `src_rendered/py/a.py` and `verify/acr/A.lean`.\n")))
+                     "See `src_rendered/py/a.py` and `verify/acr/A.lean`.\n"
+                     "Old: `lib/exp/mobile/a.aln`, `bench/mobile/b.json`, `tests/mobile/c.aln`.\n")))
          (r-sp (r13-exec (list runner script "--root" repo "--check")))
          (sp-err (nth 2 r-sp))
          (_7 (r13-assert (and (fx= (nth 0 r-sp) 1)
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:3: pre-migration path './scripts/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:3: pre-migration path './bootstrap/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:4: pre-migration path 'src_rendered/'")
-                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:4: pre-migration path 'verify/acr/'"))
-               "sync-doc-hygiene catches all 4 stale pre-migration paths"
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:4: pre-migration path 'verify/acr/'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:5: pre-rename path 'lib/exp/mobile/'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:5: pre-rename path 'bench/mobile/'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:5: pre-rename path 'tests/mobile/'"))
+               "sync-doc-hygiene catches all 7 stale pre-migration and pre-rename paths"
                (cat (nth 1 r-sp) sp-err)))
          (_wc (write-file (cat repo "/docs/orphan.md") "# Orphan\n\nClean.\n"))
          (r-end (r13-exec (list runner script "--root" repo "--check")))

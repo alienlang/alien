@@ -2767,7 +2767,9 @@ pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allo
         let expr = head(head(stk));
         let intarg = tail(head(stk));
         let rem = tail(stk);
-        if symbolp(expr) {
+        if (intarg.is_none() && al_truthy(&(xa_bor_type_p(expr)))) {
+            xa_is_type_expr_loop(cons(cons(xa_bor_erase(expr), None), rem), stbl, isstypes, tpset, allow_alltp, strict)
+        } else if symbolp(expr) {
             let s = string_downcase(expr.to_string());
             if ((s.len() > 1) && (al_at(s, 0) == 33)) {
                 if (!xa_eff_token_name(expr).is_none()) {
@@ -2946,7 +2948,10 @@ pub fn xa_norm_type_validate_core(stk: Val, stbl: Val, isstypes: Val, tpset: Val
             }
         } else if symbolp(expr) {
             let s = string_downcase(expr.to_string());
-            if ((s.len() > 0) && (al_at(s, 0) == 33)) {
+            if al_truthy(&(xa_bor_head_p(s))) {
+                let _bb = (if al_truthy(&(intarg)) { panic!("{}", xa_bor_pos_msg()) } else { xa_bor_base(expr) });
+                xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+            } else if ((s.len() > 0) && (al_at(s, 0) == 33)) {
                 if (!xa_eff_token_name(expr).is_none()) {
                     xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 } else if al_truthy(&(intarg)) {
@@ -3016,7 +3021,10 @@ pub fn xa_norm_type_validate_app(expr: Val, intarg: Val, rem: Val, stbl: Val, is
     let args = tail(expr);
     let td = xa_lookup_tdecl_info(hs, stbl, isstypes);
     let got = xa_list_len(args);
-    if al_truthy(&(xa_rec_type_p(expr))) {
+    if al_truthy(&(xa_bor_type_p(expr))) {
+        let _bb = (if al_truthy(&(intarg)) { panic!("{}", xa_bor_pos_msg()) } else { xa_bor_base(expr) });
+        xa_norm_type_validate_core(cons(cons(xa_bor_erase(expr), None), rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+    } else if al_truthy(&(xa_rec_type_p(expr))) {
         xa_norm_type_validate_rec(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
     } else if al_truthy(&(xa_sym_type_quote_p(expr))) {
         let _qn = xa_sym_type_quote_name(expr);
@@ -3289,6 +3297,8 @@ pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_all
         0
     } else if ((typ == 0) || (typ == 1)) {
         typ
+    } else if al_truthy(&(xa_bor_type_p(typ))) {
+        xa_norm_type_in(xa_bor_erase(typ), stbl, isstypes, tpset, allow_alltp)
     } else if (!xa_vecn_parse(typ).is_none()) {
         let pr = xa_vecn_parse(typ);
         xa_vecn_desc(nth(0, pr), xa_vecn_norm_len(pr, typ, stbl, isstypes, tpset, allow_alltp))

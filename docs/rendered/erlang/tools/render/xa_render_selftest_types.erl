@@ -3202,7 +3202,7 @@ xar_st_t12_sym_vecn_refine(Td) ->
         end
     ).
 
-%% Dispatch one numbered self-test case (1..51) in an isolated temp directory for `--st-case` worker subprocesses.
+%% Dispatch one numbered self-test case (1..52) in an isolated temp directory for `--st-case` worker subprocesses.
 % !caps: (!io !fs !exec !try)
 xar_st_run_one(Idx, Td) ->
     case Idx of
@@ -3257,6 +3257,7 @@ xar_st_run_one(Idx, Td) ->
         49 -> xar_st_t12_sym_vecn_refine(Td);
         50 -> xar_st_swift(Td);
         51 -> xar_st_kotlin(Td);
+        52 -> xar_st_t18(Td);
         _ -> nil
     end.
 
@@ -3414,12 +3415,14 @@ xar_run_self_test() ->
         false ->
             _Pf = xar_preflight_td(Td),
             T0 = sys_time_ns(),
+            T18cOk = xar_st_t18c_borrows(),
             Argv0 = al_car(sys_argv()),
             SelfExe = case (is_list(Argv0) andalso (string_find(Argv0, "/", 0) >= 0)) of
                 true -> Argv0;
                 false -> "/proc/self/exe"
             end,
             Order = [
+                52,
                 15,
                 46,
                 49,
@@ -3475,8 +3478,9 @@ xar_run_self_test() ->
             Pids = xar_st_spawn_workers(self(), SelfExe, Td, 6, nil),
             {values, Rem, Pend, Active} = xar_st_dispatch_init(Pids, Order, 0, #{}),
             Rmap = xar_st_pool_loop(Rem, Pend, 6, #{}, Active),
-            {values, AllOk, Nskip} = xar_st_collect(1, 51, Td, Rmap, true, 0),
+            {values, AllOk0, Nskip} = xar_st_collect(1, 52, Td, Rmap, true, 0),
             Ms = xar_format_ms((sys_time_ns() - T0)),
+            AllOk = case al_truthy(AllOk0) of true -> T18cOk; false -> nil end,
             print(
                 ("SUMMARY: " ++ case al_truthy(AllOk) of
                     true -> "all checks PASS";

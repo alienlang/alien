@@ -22,6 +22,7 @@
          ;; Keep the previous aggregate budget (8 x 3) when adding more processes.
          (threads (xal-min2 3 (fx/ (xal-min2 24 cpus) njobs)))
          (all-ok (and (xal-st-prelude-opaque)
+                      (xal-st-t18c-lean-erasure)
                       (if (or (null lean-bin) (fx<= njobs 1))
                         (xal-run-self-test-serial lean-bin tmp-dir)
                         (xal-run-self-test-parallel lean-bin tmp-dir njobs threads))))
@@ -172,7 +173,7 @@
            (let ((mod-name (get-or opts "module" "AlienExtracted"))
                  (out-path (get-or opts "out" nil))
                  (want-stats (get-or opts "stats" nil)))
-             (bind (ok res dcnt lcnt) (xal-translate-program-roots (cdr pres) mod-name nil roots)
+             (bind (ok res dcnt lcnt) (xal-translate-program-roots (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name nil roots)
                (if (null ok)
                  (xal-err res)
                  (let* ((ms (xal-ms-since t0))

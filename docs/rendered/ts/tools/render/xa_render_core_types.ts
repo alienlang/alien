@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 222 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4168,5 +4168,159 @@ export function xarRenderBanner(stats: unknown, lang: unknown): unknown {
       : ""
   );
   return (head_2 + effLine + intLine + pyDc + pyGen + pyAnn + pyLit + pyTr);
+}
+
+/** True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows. */
+export function xarT18cBorHeadP(s: unknown): boolean {
+  return (
+    stringp(s) &&
+    (
+      al_equal(s, "&vec") ||
+      (
+        al_equal(s, "&map") ||
+        (
+          al_equal(s, "&record") ||
+          (
+            al_equal(s, "&strbuf") ||
+            (
+              al_equal(s, "&i64-vec") ||
+              (
+                al_equal(s, "&f64-vec") ||
+                (al_equal(s, "&f32-vec") || (al_equal(s, "&i32-vec") || al_equal(s, "&u8-vec")))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged. */
+export function xarT18cEraseType(ty: unknown): unknown {
+  if ((symbolp(ty) && (!(ty === null)) && al_truthy(xarT18cBorHeadP(stringDowncase(al_str(ty)))))) {
+    return stringToSymbol(al_sub(al_str(ty), 1n, al_len(al_str(ty))));
+  } else if ((pairp(ty) &&
+    symbolp(head(ty)) &&
+    (!(head(ty) === null)) &&
+    al_truthy(xarT18cBorHeadP(stringDowncase(al_str(head(ty))))))) {
+    return cons(stringToSymbol(al_sub(al_str(head(ty)), 1n, al_len(al_str(head(ty))))), tail(ty));
+  } else {
+    return ty;
+  }
+}
+
+/** Reverses `acc` in front of an (improper) tail. */
+export function xarT18cRevTail(acc: unknown, tail_2: unknown): unknown {
+  if ((acc === null)) {
+    return tail_2;
+  } else {
+    return xarT18cRevTail(tail(acc), cons(head(acc), tail_2));
+  }
+}
+
+/** A parameter list with the top-level type of every `(name Type ...)` parameter erased. */
+export function xarT18cEraseParams(ps: unknown, acc: unknown): unknown {
+  if ((!pairp(ps))) {
+    return xarT18cRevTail(acc, ps);
+  } else {
+    const p = head(ps);
+    return xarT18cEraseParams(tail(ps), cons(
+      (
+        (pairp(p) && pairp(tail(p)))
+          ? cons(head(p), cons(xarT18cEraseType(head(tail(p))), tail(tail(p))))
+          : p
+      ),
+      acc
+    ));
+  }
+}
+
+/** One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies). */
+export function xarT18cEraseForm(f: unknown): unknown {
+  if ((!(pairp(f) && symbolp(head(f)) && (!(head(f) === null)) && pairp(tail(f))))) {
+    return f;
+  } else {
+    const h = stringDowncase(al_str(head(f)));
+    if (((al_equal(h, "def") ||
+        al_equal(h, "def-") ||
+        al_equal(h, "defun") ||
+        al_equal(h, "defun-local")) &&
+      pairp(tail(tail(f))))) {
+      return cons(
+        head(f),
+        cons(head(tail(f)), cons(xarT18cEraseParams(head(tail(tail(f))), null), tail(tail(tail(f)))))
+      );
+    } else if (al_equal(h, "module")) {
+      return cons(head(f), cons(head(tail(f)), xarT18cEraseForms(tail(tail(f)), null)));
+    } else {
+      return f;
+    }
+  }
+}
+
+/** Every top-level form with borrow parameter types erased. */
+export function xarT18cEraseForms(forms: unknown, acc: unknown): unknown {
+  if ((!pairp(forms))) {
+    return xarT18cRevTail(acc, forms);
+  } else {
+    return xarT18cEraseForms(tail(forms), cons(xarT18cEraseForm(head(forms)), acc));
+  }
+}
+
+/** Self-test source with `&` borrow parameters (`bor` t) or the same program with plain base types (`bor` nil). */
+export function xarT18cStSrc(bor: boolean): string {
+  return ("(def rd ((v " + (al_truthy(bor) ? "(&vec i64)" : "(vec i64)") + ") (s " + (al_truthy(bor) ? "&strbuf" : "strbuf") + ") (m " + (al_truthy(bor) ? "(&map str i64)" : "(map str i64)") + ") (p " + (al_truthy(bor) ? "&i64-vec" : "i64-vec") + ")) -> i64\n" + "  (+ (len v) (map-get-or m \"k\" 0)))\n");
+}
+
+/**
+ * Wave-T18 render check: in all nine target views a program with `&` borrow parameters renders byte-identically to
+ * its base-type twin, and the compact view keeps the `&` spellings verbatim.
+ */
+/** @caps (!io !try) */
+export function xarStT18cBorrows(): boolean {
+  const sb = xarT18cStSrc(true);
+  const sp = xarT18cStSrc(null);
+  const fb = xarT18cEraseForms(tail(xarParseLisp(sb)), null);
+  const fp = tail(xarParseLisp(sp));
+  const bad = xarT18cStLangs(["py", "js", "ts", "rust", "go", "erl", "cpp", "swift", "kotlin"], sb, fb, sp, fp);
+  const cpt = (() => {
+    const [out, _d, _s, _e, _l] = xarRenderCompactSrc(sb, tail(xarParseLisp(sb)), new Map());
+    return out;
+  })();
+  const ok = (
+    al_bool((bad === null)) &&
+    (
+      al_bool((stringFind(cpt, "&vec", 0n) >= 0n)) &&
+      al_bool((stringFind(cpt, "&strbuf", 0n) >= 0n))
+    )
+  );
+  return xarStReport(
+    "t18c-borrow-erasure (9 views + compact)",
+    ok,
+    (al_truthy(bad) ? ("view differs from its base-type twin: " + bad) : ((!al_truthy(ok)) ? "compact view dropped the & spelling" : ""))
+  );
+}
+
+/** First target in `langs` whose rendering of the erased borrow program differs from the base-type twin, else nil. */
+/** @caps (!try) */
+export function xarT18cStLangs(langs: unknown, sb: unknown, fb: unknown, sp: unknown, fp: unknown): unknown {
+  if ((langs === null)) {
+    return null;
+  } else {
+    const ob = (() => {
+      const [out, _d, _s, _e, _l] = xarRenderProgramSrc(sb, fb, head(langs), null);
+      return out;
+    })();
+    const op = (() => {
+      const [out, _d, _s, _e, _l] = xarRenderProgramSrc(sp, fp, head(langs), null);
+      return out;
+    })();
+    if (al_equal(ob, op)) {
+      return xarT18cStLangs(tail(langs), sb, fb, sp, fp);
+    } else {
+      return head(langs);
+    }
+  }
 }
 

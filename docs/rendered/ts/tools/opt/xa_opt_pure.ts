@@ -850,6 +850,14 @@ export function xaoCollectMatchSubpatVars(pat: unknown, acc: unknown): unknown {
     if ((symbolp(head(pat)) &&
       (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit"))))) {
       return acc;
+    } else if (al_truthy(xaoT18TyPatP(pat))) {
+      if ((pairp(tail(pat)) && pairp(tail(tail(pat))))) {
+        return xaoCollectMatchSubpatVars(head(tail(pat)), acc);
+      } else {
+        return acc;
+      }
+    } else if (al_truthy(xaoT18RecPatP(pat))) {
+      return xaoT18CollectRecPatVars(tail(pat), acc);
     } else {
       return xaoCollectMatchPatVarsList(tail(pat), acc);
     }
@@ -3976,7 +3984,7 @@ export function xaoValidMatchClausesP(clauses: unknown): unknown {
   }
 }
 
-/** Push match guards and bodies onto the purity worklist with pattern-bound variables shadowed. */
+/** Push match defaults (in outer scope), guards, and bodies onto the purity worklist with pattern-bound variables shadowed. */
 export function xaoPushMatchClausesSh(clauses: unknown, sh: unknown, stk: unknown): unknown {
   if ((clauses === null)) {
     return stk;
@@ -3985,7 +3993,8 @@ export function xaoPushMatchClausesSh(clauses: unknown, sh: unknown, stk: unknow
     const [pat, hasG, guard, body, _wkw] = xaoSplitMatchClause(cl);
     const pvars = xaoCollectMatchPatVars(pat, null);
     const csh = xaoShadowAddSyms(pvars, sh);
-    const stk1 = xaoPushExprsSh(body, csh, stk);
+    const stk0 = xaoT18PushPatDfltsSh(pat, sh, stk);
+    const stk1 = xaoPushExprsSh(body, csh, stk0);
     const stk2 = (al_truthy(hasG) ? cons(cons(guard, csh), stk1) : stk1);
     return xaoPushMatchClausesSh(tail(clauses), sh, stk2);
   }
@@ -4082,6 +4091,20 @@ export function xaoPureExprLoopCtx(stk: unknown, impureFns: unknown, tctx: unkno
           return xaoPureExprLoopCtx(cons(cons(scrut, sh), stk1), impureFns, tctx);
         } else {
           return null;
+        }
+      } else if ((al_eq(hd, sym("if-some")) || al_eq(hd, sym("when-some")))) {
+        const r = xaoT18PushSomeSh(expr, sh, rem, tctx);
+        if ((r === null)) {
+          return null;
+        } else {
+          return xaoPureExprLoopCtx(tail(r), impureFns, tctx);
+        }
+      } else if ((al_eq(hd, sym("if-match")) || al_eq(hd, sym("when-match")))) {
+        const r = xaoT18PushIfmatchSh(expr, sh, rem);
+        if ((r === null)) {
+          return null;
+        } else {
+          return xaoPureExprLoopCtx(tail(r), impureFns, tctx);
         }
       } else if ((al_eq(hd, sym("if")) ||
         al_eq(hd, sym("and")) ||

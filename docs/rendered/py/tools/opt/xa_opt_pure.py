@@ -562,6 +562,13 @@ def xao_collect_match_subpat_vars(pat, acc):
         if (symbolp(head(pat)) and
             (al_eq(head(pat), sym("quote")) or al_eq(head(pat), sym("__xa_vec_lit")))):
             return acc
+        elif al_truthy(xao_t18_ty_pat_p(pat)):
+            if (pairp(tail(pat)) and pairp(tail(tail(pat)))):
+                return xao_collect_match_subpat_vars(head(tail(pat)), acc)
+            else:
+                return acc
+        elif al_truthy(xao_t18_rec_pat_p(pat)):
+            return xao_t18_collect_rec_pat_vars(tail(pat), acc)
         else:
             return xao_collect_match_pat_vars_list(tail(pat), acc)
     else:
@@ -3249,7 +3256,7 @@ def xao_valid_match_clauses_p(clauses):
         else:
             return None
 
-# Push match guards and bodies onto the purity worklist with pattern-bound variables shadowed.
+# Push match defaults (in outer scope), guards, and bodies onto the purity worklist with pattern-bound variables shadowed.
 def xao_push_match_clauses_sh(clauses, sh, stk):
     if (clauses is None):
         return stk
@@ -3258,7 +3265,8 @@ def xao_push_match_clauses_sh(clauses, sh, stk):
         pat, has_g, guard, body, _wkw = xao_split_match_clause(cl)
         pvars = xao_collect_match_pat_vars(pat, None)
         csh = xao_shadow_add_syms(pvars, sh)
-        stk1 = xao_push_exprs_sh(body, csh, stk)
+        stk0 = xao_t18_push_pat_dflts_sh(pat, sh, stk)
+        stk1 = xao_push_exprs_sh(body, csh, stk0)
         stk2 = (cons(cons(guard, csh), stk1) if al_truthy(has_g) else stk1)
         return xao_push_match_clauses_sh(tail(clauses), sh, stk2)
 
@@ -3347,6 +3355,18 @@ def xao_pure_expr_loop_ctx(stk, impure_fns, tctx):
                     return xao_pure_expr_loop_ctx(cons(cons(scrut, sh), stk1), impure_fns, tctx)
                 else:
                     return None
+            elif (al_eq(hd, sym("if-some")) or al_eq(hd, sym("when-some"))):
+                r = xao_t18_push_some_sh(expr, sh, rem, tctx)
+                if (r is None):
+                    return None
+                else:
+                    return xao_pure_expr_loop_ctx(tail(r), impure_fns, tctx)
+            elif (al_eq(hd, sym("if-match")) or al_eq(hd, sym("when-match"))):
+                r = xao_t18_push_ifmatch_sh(expr, sh, rem)
+                if (r is None):
+                    return None
+                else:
+                    return xao_pure_expr_loop_ctx(tail(r), impure_fns, tctx)
             elif (al_eq(hd, sym("if")) or
                 al_eq(hd, sym("and")) or
                 al_eq(hd, sym("or")) or

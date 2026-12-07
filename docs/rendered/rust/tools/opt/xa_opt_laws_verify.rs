@@ -2254,6 +2254,10 @@ fn xao_pat_walk(pat: Val, exp_ty: Val, exp_al: Val, is_top: bool, scrut_k: Val, 
         let args = tail(pat);
         if ((hn == "quote") || (hn == "__xa_vec_lit")) {
             acc
+        } else if (hn == ":") {
+            xao_t18_pat_walk_ty(args, ctors, aliases, acc)
+        } else if (hn == "record") {
+            xao_t18_pat_walk_rec(args, ctors, aliases, acc)
         } else if (hn == "or") {
             xao_pat_walk_or(args, exp_ty, exp_al, is_top, scrut_k, ctors, aliases, acc)
         } else if (hn == "cons") {
@@ -2351,7 +2355,8 @@ fn xao_taint_push_match_clauses(clauses: Val, scrut: Val, scrut_k: Val, recv: bo
             } else {
                 civ
             };
-            let s1 = xao_taint_push_list(body, civ1, stk);
+            let s0 = xao_t18_taint_push_pat_dflts(pat, iv0, stk);
+            let s1 = xao_taint_push_list(body, civ1, s0);
             let s2 = (if al_truthy(&(has_g)) { cons(cons(guard, civ), s1) } else { s1 });
             xao_taint_push_match_clauses(tail(clauses), scrut, scrut_k, recv, shadow, iv0, tctx, s2)
         }
@@ -2401,6 +2406,10 @@ fn xao_expr_has_kind_ctx_loop(stk: Vec<Val>, shadow: Val, tctx: Val, num_only: b
                 xao_expr_has_kind_ctx_loop(cons(cons(scrut, iv), s1), shadow, tctx, num_only)
             } else if (al_eq(hd, sym("recv-match")) && (xao_proper_list_len(e) >= 1)) {
                 xao_expr_has_kind_ctx_loop(xao_taint_push_match_clauses(tail(e), None, sym("num"), true, shadow, iv, tctx, rem), shadow, tctx, num_only)
+            } else if (al_eq(hd, sym("if-some")) || al_eq(hd, sym("when-some"))) {
+                xao_expr_has_kind_ctx_loop(xao_t18_taint_push_some(e, shadow, iv, tctx, rem), shadow, tctx, num_only)
+            } else if (al_eq(hd, sym("if-match")) || al_eq(hd, sym("when-match"))) {
+                xao_expr_has_kind_ctx_loop(xao_t18_taint_push_ifmatch(e, shadow, iv, tctx, rem), shadow, tctx, num_only)
             } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let"))) &&
                 (xao_proper_list_len(e) >= 3) &&
                 al_truthy(&(xao_proper_list_p(head(tail(e))))) &&
@@ -2792,6 +2801,20 @@ pub fn xao_expr_may_be_non_int_loop_ctx(stk: Val, tctx: Val) -> bool {
                 let scrut_k = xao_scrutinee_pvar_kind_ctx(scrut, xao_expr_may_be_non_int_ctx_p(scrut, sh, iv, tctx), sh, iv, tctx);
                 let iv0 = xao_intvars_del_mut_syms(xao_collect_setq_vars(scrut, None), iv);
                 let r = xao_push_ni_match(tail(args), scrut, sh, iv0, scrut_k, tctx, rem);
+                if al_truthy(&(head(r))) {
+                    xao_expr_may_be_non_int_loop_ctx(tail(r), tctx)
+                } else {
+                    true
+                }
+            } else if (al_eq(hd, sym("if-some")) || al_eq(hd, sym("when-some"))) {
+                let r = xao_t18_ni_push_some(e, sh, iv, tctx, rem);
+                if al_truthy(&(head(r))) {
+                    xao_expr_may_be_non_int_loop_ctx(tail(r), tctx)
+                } else {
+                    true
+                }
+            } else if (al_eq(hd, sym("if-match")) || al_eq(hd, sym("when-match"))) {
+                let r = xao_t18_ni_push_ifmatch(e, sh, iv, tctx, rem);
                 if al_truthy(&(head(r))) {
                     xao_expr_may_be_non_int_loop_ctx(tail(r), tctx)
                 } else {
@@ -3486,7 +3509,18 @@ pub fn xao_vstep_match(hd: Val, from: Val, to: Val, rule_name: Val, dir: Val, la
                     None
                 }
             } else if (!(head(c1) == head(c2))) {
-                None
+                if (tail(c1) == tail(c2)) {
+                    {
+                        let iv0 = if al_truthy(&(is_m)) {
+                            xao_intvars_del_mut_syms(xao_collect_setq_vars(s1, None), int_vars)
+                        } else {
+                            int_vars
+                        };
+                        xao_t18_vstep_pat(head(c1), head(c2), rule_name, dir, law_map, impure_fns, shadow, iv0, tctx)
+                    }
+                } else {
+                    None
+                }
             } else {
                 let pvars = xao_collect_match_pat_vars(head(c1), None);
                 let csh = xao_shadow_add_syms(pvars, shadow);
@@ -3605,6 +3639,10 @@ pub fn xao_verify_one_step_ctx_eff(from: Val, to: Val, rule_name: Val, dir: Val,
             (xao_proper_list_len(from) >= (if al_eq(hd, sym("match")) { 2 } else { 1 })) &&
             al_truthy(&(xao_list_len_eq(from, xao_proper_list_len(to))))) {
             xao_vstep_match(hd, from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        } else if (al_eq(hd, sym("if-some")) || al_eq(hd, sym("when-some"))) {
+            xao_t18_vstep_some(hd, from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        } else if (al_eq(hd, sym("if-match")) || al_eq(hd, sym("when-match"))) {
+            xao_t18_vstep_ifmatch(hd, from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
         } else if (al_eq(hd, sym("cond")) && al_truthy(&(xao_list_len_eq(from, xao_proper_list_len(to))))) {
             xao_vstep_cond(from, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
         } else if al_eq(hd, sym("while")) {

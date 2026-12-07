@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 225 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1598,6 +1598,125 @@ export function xaTrRwBind(hd: unknown, args: unknown, e: unknown, env: unknown,
  * associated-type projection it carries, and failing closed if an unresolved projection remains.
  */
 export function xaTrRwUniq(hd: unknown, args: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
+  if (al_truthy(xaMtyMarkerSpec(args))) {
+    return xaTrRwMtyMarker(hd, args, env, tps, ctx, st);
+  } else {
+    return xaTrRwUniqAnn(hd, args, env, tps, ctx, st);
+  }
+}
+
+/**
+ * Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
+ * patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
+ */
+export function xaTrRwMtyMarker(hd: unknown, args: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
+  const spec = xaMtyMarkerSpec(args);
+  const sub = xaTrSubOf(tps);
+  const nspec = (al_truthy(sub) ? xaTratSubstSub(spec, sub) : spec);
+  const r = xaTrRwExpr(nth(1n, args), env, xaTrmpWantClear(tps), ctx, st);
+  return [[hd, null, nth(0n, r), null, [sym("quote"), nspec]], xaTrMtyTy(nspec, nth(1n, r), env), nth(2n, r)];
+}
+
+/**
+ * Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
+ * non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
+ */
+export function xaTrMtyTy(spec: unknown, ity: unknown, env: unknown): unknown {
+  const hd = al_str(head(spec));
+  if (al_equal(hd, "__xa_mty")) {
+    return xaTrMtyClip(spec, ity);
+  } else if (al_equal(hd, "__xa_nn")) {
+    if (al_equal(xaMpatHn(ity), "?")) {
+      return nth(1n, ity);
+    } else {
+      return ity;
+    }
+  } else if (al_equal(hd, "__xa_msrc")) {
+    if ((pairp(tail(spec)) && (tail(tail(spec)) === null))) {
+      return xaTrSdxTy(nth(1n, spec), env);
+    } else {
+      return null;
+    }
+  } else if (al_equal(hd, "__xa_many")) {
+    return null;
+  } else {
+    return ity;
+  }
+}
+
+/**
+ * Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
+ * marker path down to the root variable is collected, then applied innermost first.
+ */
+export function xaTrSdxTy(sdx: unknown, env: unknown): unknown {
+  return xaTrSdxPath(sdx, null, env);
+}
+
+/** Collects the marker path of a descriptor (innermost step first) and types its root. */
+export function xaTrSdxPath(sdx: unknown, ops: unknown, env: unknown): unknown {
+  const spec = ((pairp(sdx) && al_equal(head(sdx), sym("__xa_uniq"))) ? xaMtyMarkerSpec(tail(sdx)) : null);
+  if ((symbolp(sdx) && (!(sdx === null)))) {
+    return xaTrSdxApply(ops, xaTrEnvTy(al_str(sdx), env));
+  } else if ((spec === null)) {
+    return null;
+  } else if (al_equal(al_str(head(spec)), "__xa_mty")) {
+    return xaTrSdxPath(nth(2n, sdx), cons(spec, ops), env);
+  } else if (al_equal(al_str(head(spec)), "__xa_mfld")) {
+    return xaTrSdxPath(nth(1n, spec), cons(spec, ops), env);
+  } else {
+    return null;
+  }
+}
+
+/** Applies collected descriptor steps to a root type. */
+export function xaTrSdxApply(ops: unknown, ty: unknown): unknown {
+  if ((ops === null)) {
+    return ty;
+  } else if (al_equal(al_str(head(head(ops))), "__xa_mty")) {
+    return xaTrSdxApply(tail(ops), xaTrMtyClip(head(ops), ty));
+  } else {
+    return xaTrSdxApply(tail(ops), xaTrFieldTy(ty, al_str(nth(2n, head(ops))), al_str(nth(3n, head(ops)))));
+  }
+}
+
+/**
+ * Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
+ * `ity` without its `?` once an earlier unguarded arm matched `nil`.
+ */
+export function xaTrMtyClip(spec: unknown, ity: unknown): unknown {
+  if (((symbolp(nth(1n, spec)) && al_equal(stringDowncase(al_str(nth(1n, spec))), "any")) === null)) {
+    return nth(1n, spec);
+  } else if ((al_equal(xaMpatHn(ity), "?") && al_truthy(xaMpatMemberEqualP(["nil"], nth(2n, spec))))) {
+    return nth(1n, ity);
+  } else {
+    return ity;
+  }
+}
+
+/** Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil. */
+export function xaTrFieldTy(ty: unknown, k: unknown, mode: unknown): unknown {
+  if (al_truthy(xaRecTypeP(ty))) {
+    const f = assoc(k, xaRecPFields(xaRecParse(ty)));
+    if ((f === null)) {
+      return null;
+    } else if ((al_equal(mode, "opt") && (nth(1n, f) === null))) {
+      return [sym("?"), nth(2n, f)];
+    } else {
+      return nth(2n, f);
+    }
+  } else if ((al_equal(xaMpatHn(ty), "map") && al_equal(xaListLen(ty), 3n))) {
+    if (al_equal(mode, "opt")) {
+      return [sym("?"), nth(2n, ty)];
+    } else {
+      return nth(2n, ty);
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`). */
+export function xaTrRwUniqAnn(hd: unknown, args: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
   const q0 = xaNthSafe(2n, args);
   const qq = (pairp(q0) && (symbolp(head(q0)) && (al_equal(al_str(head(q0)), "quote") && pairp(tail(q0)))));
   const sub = xaTrSubOf(tps);
@@ -3673,7 +3792,7 @@ export function xaFeScanExpr(stk: unknown, flags: unknown): unknown {
                   if (al_truthy(xaStrHasUpperP(raw, 1n, n))) {
                     return xaFeScanExpr(rem, xaFeScanForm(hd, stringDowncase(raw), args, null, null, flags));
                   } else {
-                    return xaFeScanExpr(xaChkPushProperList(args, rem), flags);
+                    return xaFeScanExpr(xaChkPushProperList(args, rem), xaFeFlagSet(flags, 4n, xaMpatBformNameP(raw)));
                   }
                 }
                 default:
@@ -4045,7 +4164,7 @@ export function xaFeScanLoop(stk: unknown, flags: unknown): unknown {
             const raw = al_str(hd);
             const n = al_len(raw);
             if (((n > 0n) && (!(al_at(raw, 0n) === 95n)) && (xaStrHasUpperP(raw, 0n, n) === null))) {
-              return xaFeScanLoop(xaChkPushProperExprs(args, null, rem), flags);
+              return xaFeScanLoop(xaChkPushProperExprs(args, null, rem), xaFeFlagSet(flags, 4n, xaMpatBformNameP(raw)));
             } else {
               return xaFeScanForm(hd, stringDowncase(raw), args, istop, rem, flags);
             }

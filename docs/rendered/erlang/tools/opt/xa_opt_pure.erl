@@ -542,7 +542,16 @@ xao_collect_match_subpat_vars(Pat, Acc) ->
             false -> case (is_list(Pat) andalso Pat =/= []) of
                 true -> case (is_atom(al_car(Pat)) andalso ((al_car(Pat) =:= quote) orelse (al_car(Pat) =:= '__xa_vec_lit'))) of
                     true -> Acc;
-                    false -> xao_collect_match_pat_vars_list(al_cdr(Pat), Acc)
+                    false -> case al_truthy(xao_t18_ty_pat_p(Pat)) of
+                        true -> case (al_pairp(al_cdr(Pat)) andalso al_pairp(al_cdr(al_cdr(Pat)))) of
+                            true -> xao_collect_match_subpat_vars(al_car(al_cdr(Pat)), Acc);
+                            false -> Acc
+                        end;
+                        false -> case al_truthy(xao_t18_rec_pat_p(Pat)) of
+                            true -> xao_t18_collect_rec_pat_vars(al_cdr(Pat), Acc);
+                            false -> xao_collect_match_pat_vars_list(al_cdr(Pat), Acc)
+                        end
+                    end
                 end;
                 false -> Acc
             end
@@ -3917,7 +3926,7 @@ xao_valid_match_clauses_p(Clauses) ->
         end
     end.
 
-%% Push match guards and bodies onto the purity worklist with pattern-bound variables shadowed.
+%% Push match defaults (in outer scope), guards, and bodies onto the purity worklist with pattern-bound variables shadowed.
 xao_push_match_clauses_sh(Clauses, Sh, Stk) ->
     case (Clauses =:= nil orelse Clauses =:= []) of
         true -> Stk;
@@ -3926,7 +3935,8 @@ xao_push_match_clauses_sh(Clauses, Sh, Stk) ->
             {values, Pat, HasG, Guard, Body, _Wkw} = xao_split_match_clause(Cl),
             Pvars = xao_collect_match_pat_vars(Pat, nil),
             Csh = xao_shadow_add_syms(Pvars, Sh),
-            Stk1 = xao_push_exprs_sh(Body, Csh, Stk),
+            Stk0 = xao_t18_push_pat_dflts_sh(Pat, Sh, Stk),
+            Stk1 = xao_push_exprs_sh(Body, Csh, Stk0),
             Stk2 = case al_truthy(HasG) of
                 true -> al_cons(al_cons(Guard, Csh), Stk1);
                 false -> Stk1
@@ -4024,28 +4034,42 @@ xao_pure_expr_loop_ctx(Stk, ImpureFns, Tctx) ->
                                                                     xao_pure_expr_loop_ctx(al_cons(al_cons(Scrut_1, Sh), Stk1_3), ImpureFns, Tctx);
                                                                 false -> nil
                                                             end;
-                                                            false -> case ((Hd =:= 'if') orelse
-                                                                (Hd =:= 'and') orelse
-                                                                (Hd =:= 'or') orelse
-                                                                (Hd =:= progn) orelse
-                                                                (Hd =:= 'with-arena')) of
-                                                                true -> case al_truthy(xao_proper_list_p(al_cdr(Expr))) of
-                                                                    true -> xao_pure_expr_loop_ctx(xao_push_exprs_sh(al_cdr(Expr), Sh, Rem), ImpureFns, Tctx);
-                                                                    false -> nil
-                                                                end;
-                                                                false -> case (maps:is_key(Hd, Sh) orelse
-                                                                    ((not (ImpureFns =:= nil orelse ImpureFns =:= [])) andalso maps:is_key(Hd, ImpureFns))) of
+                                                            false -> case ((Hd =:= 'if-some') orelse (Hd =:= 'when-some')) of
+                                                                true -> R = xao_t18_push_some_sh(Expr, Sh, Rem, Tctx),
+                                                                case (R =:= nil orelse R =:= []) of
                                                                     true -> nil;
-                                                                    false -> case (((Hd =:= '/') orelse (Hd =:= mod)) andalso
-                                                                        al_truthy(xao_list_len_eq(al_cdr(Expr), 2)) andalso
-                                                                        al_truthy(xao_nonzero_int_lit_p(al_nth(2, Expr)))) of
-                                                                        true -> xao_pure_expr_loop_ctx(xao_push_exprs_sh(al_cdr(Expr), Sh, Rem), ImpureFns, Tctx);
-                                                                        false -> case al_truthy(xao_pure_op_p(Hd)) of
-                                                                            true -> case al_truthy(xao_proper_list_p(al_cdr(Expr))) of
-                                                                                true -> xao_pure_expr_loop_ctx(xao_push_exprs_sh(al_cdr(Expr), Sh, Rem), ImpureFns, Tctx);
-                                                                                false -> nil
-                                                                            end;
+                                                                    false -> xao_pure_expr_loop_ctx(al_cdr(R), ImpureFns, Tctx)
+                                                                end;
+                                                                false -> case ((Hd =:= 'if-match') orelse (Hd =:= 'when-match')) of
+                                                                    true -> R_1 = xao_t18_push_ifmatch_sh(Expr, Sh, Rem),
+                                                                    case (R_1 =:= nil orelse R_1 =:= []) of
+                                                                        true -> nil;
+                                                                        false -> xao_pure_expr_loop_ctx(al_cdr(R_1), ImpureFns, Tctx)
+                                                                    end;
+                                                                    false -> case ((Hd =:= 'if') orelse
+                                                                        (Hd =:= 'and') orelse
+                                                                        (Hd =:= 'or') orelse
+                                                                        (Hd =:= progn) orelse
+                                                                        (Hd =:= 'with-arena')) of
+                                                                        true -> case al_truthy(xao_proper_list_p(al_cdr(Expr))) of
+                                                                            true -> xao_pure_expr_loop_ctx(xao_push_exprs_sh(al_cdr(Expr), Sh, Rem), ImpureFns, Tctx);
                                                                             false -> nil
+                                                                        end;
+                                                                        false -> case (maps:is_key(Hd, Sh) orelse
+                                                                            ((not (ImpureFns =:= nil orelse ImpureFns =:= [])) andalso maps:is_key(Hd, ImpureFns))) of
+                                                                            true -> nil;
+                                                                            false -> case (((Hd =:= '/') orelse (Hd =:= mod)) andalso
+                                                                                al_truthy(xao_list_len_eq(al_cdr(Expr), 2)) andalso
+                                                                                al_truthy(xao_nonzero_int_lit_p(al_nth(2, Expr)))) of
+                                                                                true -> xao_pure_expr_loop_ctx(xao_push_exprs_sh(al_cdr(Expr), Sh, Rem), ImpureFns, Tctx);
+                                                                                false -> case al_truthy(xao_pure_op_p(Hd)) of
+                                                                                    true -> case al_truthy(xao_proper_list_p(al_cdr(Expr))) of
+                                                                                        true -> xao_pure_expr_loop_ctx(xao_push_exprs_sh(al_cdr(Expr), Sh, Rem), ImpureFns, Tctx);
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                    false -> nil
+                                                                                end
+                                                                            end
                                                                         end
                                                                     end
                                                                 end

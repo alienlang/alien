@@ -188,6 +188,9 @@
              (xa-mac-rw-eval (car args) (cons (list 5 hd (cdr args)) kstk) stbl gid))
             ((equal hn "match")
              (xa-mac-rw-eval (car args) (cons (list 6 (cdr args)) kstk) stbl gid))
+            ((xa-str-in hn "if-some" "when-some" "if-match" "when-match")
+             (let ((bf (xa-mpat-binding-form hn args gid)))
+               (xa-mac-rw-eval (car bf) kstk stbl (cdr bf))))
             ((equal hn "recv-match")
              (let ((parsed (xa-mac-parse-recv-raw args nil nil nil)))
                (xa-mac-rw-clauses (xa-mac-recv-to-clauses parsed) (cons (list 9) kstk) stbl gid)))
@@ -790,6 +793,7 @@
 (def xa-chk-rest-type (rawt)
   (cond
     ((xa-type-is-unique-p rawt) (error "Type error: &rest parameter cannot be unique"))
+    ((xa-bor-type-p rawt) (error (xa-bor-pos-msg)))
     ((xa-rest-list-type-p rawt) t)
     (t (error "Type error: &rest parameter annotation must be a list type"))))
 
@@ -988,7 +992,8 @@
             (null (null (car p))))
           (if (xa-type-is-unique-p (nth 1 p))
             (error "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
-            (xa-chk-shape-lam-bind-params (cdr ps))))
+            (let ((_b (xa-bor-chk-lambda-param (nth 1 p))))
+              (xa-chk-shape-lam-bind-params (cdr ps)))))
          (t (error "Malformed argument list")))))))
 
 ;; Validates `case` clause syntax, rejecting improper datum lists and duplicate `else`/`t` default arms.
@@ -2102,7 +2107,8 @@
             (null (cdr (cdr p))))
           (if (xa-type-is-unique-p (nth 1 p))
             (error "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
-            (xa-pure-id-chk-loop (cdr ps))))
+            (let ((_b (xa-bor-chk-lambda-param (nth 1 p))))
+              (xa-pure-id-chk-loop (cdr ps)))))
          (t (error "Malformed lambda/bind parameter specification")))))))
 
 ;; Validates `lambda`/`bind`/`mv-let` binder lists, allowing optional 2-elem `(var Type)` annotations while rejecting `!` unique types and malformed binders.
@@ -2117,6 +2123,7 @@
     ((null (pairp ps)) t)
     ((and (pairp (car ps)) (pairp (cdr (car ps))) (xa-type-is-unique-p (nth 1 (car ps))))
      (error "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)"))
+    ((and (pairp (car ps)) (pairp (cdr (car ps)))) (let ((_b (xa-bor-chk-lambda-param (nth 1 (car ps))))) (xa-chk-binder-uniq-loop (cdr ps))))
     (t (xa-chk-binder-uniq-loop (cdr ps)))))
 
 ;; Post-alias-expansion check rejecting `(values ...)` annotations on `lambda`/`bind`/`mv-let` binders even under
@@ -2135,9 +2142,11 @@
   (let* ((ps (nth 0 lh))
          (_uq (xa-chk-binder-uniq-loop ps))
          (_nv (xa-chk-binder-not-values-loop ps)))
-    (if (and (nth 2 lh) (xa-lam-ret-has-uniq-p (nth 3 lh)))
-      (error "Type error: uniqueness annotation ! is not supported in lambda/bind")
-      t)))
+    (cond
+      ((and (nth 2 lh) (xa-lam-ret-has-uniq-p (nth 3 lh)))
+       (error "Type error: uniqueness annotation ! is not supported in lambda/bind"))
+      ((nth 2 lh) (xa-bor-chk-not-here (nth 3 lh)))
+      (t t))))
 
 ;; Entry point verifying that all user forms obey Alien's pure-functional syntax subset (`--pure`).
 (def xa-check-pure-syntax (forms)

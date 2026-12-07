@@ -157,6 +157,10 @@ xae_pv_shape_special_p(Hn) ->
             "defvar",
             "match",
             "recv-match",
+            "if-some",
+            "when-some",
+            "if-match",
+            "when-match",
             "def",
             "defun",
             "def-",
@@ -310,29 +314,37 @@ xae_pv_shape_form_b(Hn, Args, N) ->
                             true -> xae_raise("recv-match: expected at least one clause");
                             false -> xae_pv_shape_match_cls(Args)
                         end;
-                        false -> case ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) of
-                            true -> case (N < 3) of
-                                true -> xae_raise("defun requires name, params, and body");
-                                false ->
-                                    _H = xae_parse_fn_hdr(al_car(Args)),
-                                    xae_pv_shape_params(al_nth(1, Args))
-                            end;
-                            false -> case (Hn =:= "return-val") of
-                                true -> case (N > 1) of
-                                    true -> xae_raise("return-val expects at most 1 arg");
-                                    false -> true
-                                end;
-                                false -> case (Hn =:= "future") of
-                                    true -> case (N =:= 1) of
-                                        true -> true;
-                                        false -> xae_raise("future expects 1 arg")
+                        false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
+                            true -> xae_t18_parse_some(Hn, Args),
+                            true;
+                            false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
+                                true -> xae_t18_parse_ifmatch(Hn, Args),
+                                true;
+                                false -> case ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) of
+                                    true -> case (N < 3) of
+                                        true -> xae_raise("defun requires name, params, and body");
+                                        false ->
+                                            _H = xae_parse_fn_hdr(al_car(Args)),
+                                            xae_pv_shape_params(al_nth(1, Args))
                                     end;
-                                    false -> case (Hn =:= "->>") of
-                                        true -> case (N < 1) of
-                                            true -> xae_raise("Syntax error: ->> requires at least 1 argument");
-                                            false -> xae_thread_validate_steps(al_cdr(Args))
+                                    false -> case (Hn =:= "return-val") of
+                                        true -> case (N > 1) of
+                                            true -> xae_raise("return-val expects at most 1 arg");
+                                            false -> true
                                         end;
-                                        false -> true
+                                        false -> case (Hn =:= "future") of
+                                            true -> case (N =:= 1) of
+                                                true -> true;
+                                                false -> xae_raise("future expects 1 arg")
+                                            end;
+                                            false -> case (Hn =:= "->>") of
+                                                true -> case (N < 1) of
+                                                    true -> xae_raise("Syntax error: ->> requires at least 1 argument");
+                                                    false -> xae_thread_validate_steps(al_cdr(Args))
+                                                end;
+                                                false -> true
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -1077,16 +1089,32 @@ xae_pv_form(Hd, Hn, Args, Istop) ->
                         end;
                         false -> case (Hn =:= "cond") of
                             true -> xae_pv_clauses_all(Args);
-                            false -> case ((Hn =:= "case") orelse (Hn =:= "match")) of
+                            false -> case (Hn =:= "case") of
                                 true -> case (is_list(Args) andalso Args =/= []) of
                                     true ->
                                         _A_1 = xae_pv_expr(al_car(Args), nil),
                                         xae_pv_clauses_bodies(al_cdr(Args));
                                     false -> xae_pv_exprs(Args, nil)
                                 end;
-                                false -> case (Hn =:= "recv-match") of
-                                    true -> xae_pv_recv_clauses(Args);
-                                    false -> xae_pv_form_b(Hn, Args, Istop)
+                                false -> case (Hn =:= "match") of
+                                    true -> case (is_list(Args) andalso Args =/= []) of
+                                        true ->
+                                            _A_2 = xae_pv_expr(al_car(Args), nil),
+                                            _D = xae_t18_walk_cls_dflts(al_cdr(Args), fun(E) -> xae_pv_expr(E, nil) end),
+                                            xae_pv_clauses_bodies(al_cdr(Args));
+                                        false -> xae_pv_exprs(Args, nil)
+                                    end;
+                                    false -> case (Hn =:= "recv-match") of
+                                        true -> xae_t18_walk_cls_dflts(Args, fun(E_1) -> xae_pv_expr(E_1, nil) end),
+                                        xae_pv_recv_clauses(Args);
+                                        false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
+                                            true -> xae_t18_pv_some(Hn, Args);
+                                            false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
+                                                true -> xae_t18_pv_ifmatch(Hn, Args);
+                                                false -> xae_pv_form_b(Hn, Args, Istop)
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -1481,6 +1509,10 @@ xae_mac_reserved_p(Hn) ->
         (Hn =:= "case") orelse
         (Hn =:= "match") orelse
         (Hn =:= "recv-match") orelse
+        (Hn =:= "if-some") orelse
+        (Hn =:= "when-some") orelse
+        (Hn =:= "if-match") orelse
+        (Hn =:= "when-match") orelse
         (Hn =:= "let") orelse
         (Hn =:= "let*") orelse
         (Hn =:= "par-let") orelse
@@ -2126,7 +2158,8 @@ xae_mac_uses_match_cls(Cls, Isrecv, Lex, Stk) ->
                             );
                         false ->
                             Nlex = xae_mac_clause_pat_lex(Pat, Lex),
-                            xae_mac_uses_match_cls(al_cdr(Cls), Isrecv, Lex, xae_mac_push_lex(Crem, Nlex, Stk))
+                            S0 = xae_t18_mac_uses_pat_dflts(Pat, Lex, Stk),
+                            xae_mac_uses_match_cls(al_cdr(Cls), Isrecv, Lex, xae_mac_push_lex(Crem, Nlex, S0))
                     end
             end
     end.
@@ -2194,7 +2227,16 @@ xae_mac_uses_code(Stk, Mset) ->
                                                     );
                                                     false -> case (Hn =:= "recv-match") of
                                                         true -> xae_mac_uses_code(xae_mac_uses_match_cls(Tl, true, Lex, Rem), Mset);
-                                                        false -> xae_mac_uses_code(al_cons(al_cons(Hd, Lex), xae_mac_push_lex(Tl, Lex, Rem)), Mset)
+                                                        false -> case (((Hn =:= "if-some") orelse (Hn =:= "when-some")) andalso (is_list(Tl) andalso Tl =/= [])) of
+                                                            true -> xae_mac_uses_code(xae_t18_mac_uses_some(Hn, Tl, Lex, Rem), Mset);
+                                                            false -> case (((Hn =:= "if-match") orelse (Hn =:= "when-match")) andalso
+                                                                (is_list(Tl) andalso Tl =/= []) andalso
+                                                                al_pairp(al_cdr(Tl)) andalso
+                                                                al_pairp(al_cdr(al_cdr(Tl)))) of
+                                                                true -> xae_mac_uses_code(xae_t18_mac_uses_ifmatch(Hn, Tl, Lex, Rem), Mset);
+                                                                false -> xae_mac_uses_code(al_cons(al_cons(Hd, Lex), xae_mac_push_lex(Tl, Lex, Rem)), Mset)
+                                                            end
+                                                        end
                                                     end
                                                 end
                                             end
@@ -2500,7 +2542,20 @@ xae_mac_pat_lex(Stk, Lex) ->
                     false -> case (is_list(P) andalso P =/= []) of
                         true -> case (is_atom(al_car(P)) andalso ((al_car(P) =:= quote) orelse (al_car(P) =:= '__xa_vec_lit'))) of
                             true -> xae_mac_pat_lex(Rem, Lex);
-                            false -> xae_mac_pat_lex(xae_mac_push_any(al_cdr(P), Rem), Lex)
+                            false -> case al_truthy(xae_t18_ty_pat_p(P)) of
+                                true -> xae_mac_pat_lex(
+                                    case al_pairp(al_cdr(P)) of
+                                        true -> al_cons(al_car(al_cdr(P)), Rem);
+                                        false -> Rem
+                                    end,
+                                    Lex
+                                );
+                                false -> case al_truthy(xae_t18_rec_pat_p(P)) of
+                                    true -> It = xae_t18_rec_extract_items(al_cdr(P), nil, nil),
+                                    xae_mac_pat_lex(xae_mac_push_any(al_cdr(It), Rem), xae_t18_add_binders_set(al_car(It), Lex));
+                                    false -> xae_mac_pat_lex(xae_mac_push_any(al_cdr(P), Rem), Lex)
+                                end
+                            end
                         end;
                         false -> xae_mac_pat_lex(Rem, Lex)
                     end
@@ -2548,13 +2603,14 @@ xae_mac_exp_match(Cls, Isrecv, Mmap, Lex, Mid, Tot, Menv, Acc) ->
                                 al_cons(al_cons([al_car(Pat), Nt], Nb), Acc)
                             );
                         false ->
-                            Nlex = xae_mac_clause_pat_lex(Pat, Lex),
+                            {values, Npat, M0, T0} = xae_t18_mac_exp_pat(Pat, Mmap, Lex, Mid, Tot, Menv),
+                            Nlex = xae_mac_clause_pat_lex(Npat, Lex),
                             case (is_atom(al_car(Crem)) andalso
                                 (string:lowercase(al_str(al_car(Crem))) =:= ":when") andalso
                                 al_pairp(al_cdr(Crem)) andalso
                                 al_pairp(al_cdr(al_cdr(Crem)))) of
                                 true ->
-                                    {values, Ng, M1_1, T1_1} = xae_mac_exp_expr(al_car(al_cdr(Crem)), Mmap, Nlex, 0, Mid, Tot, Menv),
+                                    {values, Ng, M1_1, T1_1} = xae_mac_exp_expr(al_car(al_cdr(Crem)), Mmap, Nlex, 0, M0, T0, Menv),
                                     {values, Nb_1, M2_1, T2_1} = xae_mac_exp_list(al_cdr(al_cdr(Crem)), Mmap, Nlex, M1_1, T1_1, Menv, nil),
                                     xae_mac_exp_match(
                                         al_cdr(Cls),
@@ -2564,10 +2620,10 @@ xae_mac_exp_match(Cls, Isrecv, Mmap, Lex, Mid, Tot, Menv, Acc) ->
                                         M2_1,
                                         T2_1,
                                         Menv,
-                                        al_cons([Pat | [al_car(Crem) | al_cons(Ng, Nb_1)]], Acc)
+                                        al_cons([Npat | [al_car(Crem) | al_cons(Ng, Nb_1)]], Acc)
                                     );
                                 false ->
-                                    {values, Nb_2, M1_2, T1_2} = xae_mac_exp_list(Crem, Mmap, Nlex, Mid, Tot, Menv, nil),
+                                    {values, Nb_2, M1_2, T1_2} = xae_mac_exp_list(Crem, Mmap, Nlex, M0, T0, Menv, nil),
                                     xae_mac_exp_match(
                                         al_cdr(Cls),
                                         Isrecv,
@@ -2576,7 +2632,7 @@ xae_mac_exp_match(Cls, Isrecv, Mmap, Lex, Mid, Tot, Menv, Acc) ->
                                         M1_2,
                                         T1_2,
                                         Menv,
-                                        al_cons(al_cons(Pat, Nb_2), Acc)
+                                        al_cons(al_cons(Npat, Nb_2), Acc)
                                     )
                             end
                     end
@@ -2680,29 +2736,39 @@ xae_mac_exp_expr(Expr, Mmap, Lex, Step, Mid, Tot, Menv) ->
                                                         false -> case (Hn_1 =:= "recv-match") of
                                                             true -> {values, Ncls_3, M1_8, T1_8} = xae_mac_exp_match(Args, true, Mmap, Lex, Mid, Tot, Menv, nil),
                                                             {values, al_cons(Hd, Ncls_3), M1_8, T1_8};
-                                                            false -> case ((Hn_1 =:= "->>") andalso (is_list(Args) andalso Args =/= [])) of
-                                                                true -> {values, Nf, M1_9, T1_9} = xae_mac_exp_expr(al_car(Args), Mmap, Lex, 0, Mid, Tot, Menv),
-                                                                {values, Nsts, M2_4, T2_4} = xae_mac_exp_tsteps(al_cdr(Args), Mmap, Lex, M1_9, T1_9, Menv, nil),
-                                                                {values, [Hd | al_cons(Nf, Nsts)], M2_4, T2_4};
-                                                                false -> case (maps:is_key(Hn_1, Mmap) andalso (not maps:is_key(Hn_1, Lex))) of
-                                                                    true -> case (Step >= 256) of
-                                                                        true -> xae_raise(("Macro expansion depth limit exceeded in " ++ Hn_1));
-                                                                        false -> case (al_car(Tot) >= 200000) of
-                                                                            true -> xae_raise("Macro expansion count limit exceeded");
-                                                                            false -> {values, Ex, Gm2} = xae_mac_apply(maps:get(Hn_1, Mmap, nil), Args, Mid, Menv, al_cdr(Tot)),
-                                                                            xae_mac_exp_expr(
-                                                                                xae_mres_out(Ex, maps:get(Hn_1, Mmap, nil), Lex),
-                                                                                Mmap,
-                                                                                Lex,
-                                                                                al_wrap((Step + 1)),
-                                                                                (Mid + 1),
-                                                                                al_cons(al_wrap((al_car(Tot) + 1)), Gm2),
-                                                                                Menv
-                                                                            )
+                                                            false -> case (((Hn_1 =:= "if-some") orelse (Hn_1 =:= "when-some")) andalso
+                                                                (is_list(Args) andalso Args =/= [])) of
+                                                                true -> xae_t18_mac_exp_some(Hd, Hn_1, Args, Mmap, Lex, Mid, Tot, Menv);
+                                                                false -> case (((Hn_1 =:= "if-match") orelse (Hn_1 =:= "when-match")) andalso
+                                                                    (is_list(Args) andalso Args =/= []) andalso
+                                                                    al_pairp(al_cdr(Args)) andalso
+                                                                    al_pairp(al_cdr(al_cdr(Args)))) of
+                                                                    true -> xae_t18_mac_exp_ifmatch(Hd, Hn_1, Args, Mmap, Lex, Mid, Tot, Menv);
+                                                                    false -> case ((Hn_1 =:= "->>") andalso (is_list(Args) andalso Args =/= [])) of
+                                                                        true -> {values, Nf, M1_9, T1_9} = xae_mac_exp_expr(al_car(Args), Mmap, Lex, 0, Mid, Tot, Menv),
+                                                                        {values, Nsts, M2_4, T2_4} = xae_mac_exp_tsteps(al_cdr(Args), Mmap, Lex, M1_9, T1_9, Menv, nil),
+                                                                        {values, [Hd | al_cons(Nf, Nsts)], M2_4, T2_4};
+                                                                        false -> case (maps:is_key(Hn_1, Mmap) andalso (not maps:is_key(Hn_1, Lex))) of
+                                                                            true -> case (Step >= 256) of
+                                                                                true -> xae_raise(("Macro expansion depth limit exceeded in " ++ Hn_1));
+                                                                                false -> case (al_car(Tot) >= 200000) of
+                                                                                    true -> xae_raise("Macro expansion count limit exceeded");
+                                                                                    false -> {values, Ex, Gm2} = xae_mac_apply(maps:get(Hn_1, Mmap, nil), Args, Mid, Menv, al_cdr(Tot)),
+                                                                                    xae_mac_exp_expr(
+                                                                                        xae_mres_out(Ex, maps:get(Hn_1, Mmap, nil), Lex),
+                                                                                        Mmap,
+                                                                                        Lex,
+                                                                                        al_wrap((Step + 1)),
+                                                                                        (Mid + 1),
+                                                                                        al_cons(al_wrap((al_car(Tot) + 1)), Gm2),
+                                                                                        Menv
+                                                                                    )
+                                                                                end
+                                                                            end;
+                                                                            false -> {values, Na, M1_10, T1_10} = xae_mac_exp_list(Args, Mmap, Lex, Mid, Tot, Menv, nil),
+                                                                            {values, al_cons(Hd, Na), M1_10, T1_10}
                                                                         end
-                                                                    end;
-                                                                    false -> {values, Na, M1_10, T1_10} = xae_mac_exp_list(Args, Mmap, Lex, Mid, Tot, Menv, nil),
-                                                                    {values, al_cons(Hd, Na), M1_10, T1_10}
+                                                                    end
                                                                 end
                                                             end
                                                         end

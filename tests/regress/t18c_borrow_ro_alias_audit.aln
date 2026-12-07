@@ -1,0 +1,40 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 C1 rule 6: every borrow-read builtin returns a value that never aliases the lent container's storage,
+;; so updating the owner in place after the read leaves the earlier result unchanged.
+
+;; Reads a lent string builder.
+(def- sb-read ((s &strbuf)) -> str (strbuf-to-str s))
+;; Reads a lent map's keys and an entry.
+(def- m-read ((m (&map str i64))) -> (list str) (map-keys m))
+;; Reads a lent vector's element and length.
+(def- v-read ((v (&vec (vec i64)))) -> (vec i64) (vec-ref v 0))
+;; Reads a lent packed vector.
+(def- p-read ((p &i64-vec)) -> i64 (fx+ (i64-vec-ref p 0) (i64-vec-sum p)))
+;; Reads a lent f64 vector through a fresh-allocating SIMD op.
+(def- f-read ((a &f64-vec) (b &f64-vec)) -> f64-vec (f64-vec-add a b))
+;; Reads a lent u8 vector through a 3-argument reader.
+(def- u-read ((u &u8-vec)) -> i64 (u8-vec-find u 7 0))
+
+;; Lends each owner, keeps the read, updates the owner in place, and compares.
+(def main ()
+  (let* (((s !strbuf) (strbuf-push-str! (strbuf-new 8) "ab"))
+         (s0 (sb-read s))
+         ((s2 !strbuf) (strbuf-push-str! s "cd"))
+         ((m (!map str i64)) (put (put (map) "a" 1) "b" 2))
+         (k0 (m-read m))
+         ((m2 (!map str i64)) (put m "c" 3))
+         ((v (!vec (vec i64))) (vec (vec 1 2) (vec 3)))
+         (e0 (v-read v))
+         ((v2 (!vec (vec i64))) (vec-set v 0 (vec 9)))
+         ((p !i64-vec) (i64-vec-make 3 2))
+         (p0 (p-read p))
+         ((p2 !i64-vec) (i64-vec-set p 0 50))
+         ((fa !f64-vec) (f64-vec-from-list '(1.0 2.0)))
+         ((fb !f64-vec) (f64-vec-from-list '(3.0 4.0)))
+         (f0 (f-read fa fb))
+         ((fa2 !f64-vec) (f64-vec-set fa 0 100.0))
+         ((u !u8-vec) (u8-vec-make 4 7))
+         (u0 (u-read u))
+         ((u2 !u8-vec) (u8-vec-set u 0 1)))
+    (list s0 (strbuf-to-str s2) (len k0) (map-len m2) e0 (vec-ref v2 0) p0 (i64-vec-ref p2 0)
+          (f64->int (f64-vec-ref f0 0)) (f64->int (f64-vec-ref fa2 0)) u0 (u8-vec-find u2 7 0))))

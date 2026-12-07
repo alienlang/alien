@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 Pillar A: A record pattern binder over a (map sym (fn () i64 !io)) member joins the field types (claims kept): a pure caller is rejected.
+(def io-cb () -> i64 !io (write-stdout "io") 1)
+(def f ((v (or (record (:cb (fn () i64))) (map sym (fn () i64 !io))))) -> i64
+  (match v ((record (:cb cb) &open) (funcall cb)) (_ 0)))
+(def main () -> i64 (!io !dyn) (f (map ':cb io-cb)))

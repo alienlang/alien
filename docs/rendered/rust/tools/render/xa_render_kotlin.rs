@@ -970,7 +970,9 @@ pub fn xar_kt_render_cond(expr: Val, env: Val, stbl: Val) -> String {
     let local = (!xar_env_rmap(env).get(hn).is_none());
     let args = (if pairp(expr) { tail(expr) } else { None });
     let n = xar_proper_list_len(args);
-    if ((!al_truthy(&(local))) && (hn == "not") && (n == 1)) {
+    if al_truthy(&(xar_t18_predicate_p(expr))) {
+        xar_t18_expr(expr, env, stbl, "kotlin")
+    } else if ((!al_truthy(&(local))) && (hn == "not") && (n == 1)) {
         let inner = head(args);
         if (pairp(inner) &&
             symbolp(head(inner)) &&
@@ -1578,7 +1580,9 @@ fn xar_kt_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> String {
 
 /// Render any Alien expression in value position to an idiomatic Kotlin expression string.
 pub fn xar_kt_render_expr(expr: Val, env: Val, stbl: Val) -> String {
-    if expr.is_none() {
+    if al_truthy(&(xar_t18_marker_p(expr))) {
+        xar_t18_expr(expr, env, stbl, "kotlin")
+    } else if expr.is_none() {
         "null"
     } else if (al_eq(expr, true) && xar_env_rmap(env).get("t").is_none()) {
         "true"

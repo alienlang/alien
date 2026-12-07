@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -140,7 +140,7 @@ def xa_gtyp_eff_claim_pol_p(stk, subst, n):
                 return xa_gtyp_eff_claim_pol_p(rem, subst, (n + 1))
         elif al_equal(head(t0), "h"):
             lits = xa_nth_safe(2, t0)
-            return xa_gtyp_eff_claim_pol_p((xa_gtyp_claim_push_pol(lits, pos, rem) if pairp(lits) else rem), subst, (n + 1))
+            return xa_gtyp_eff_claim_pol_p(xa_gtyp_claim_push_pol(xa_gtyp_het_obl(t0), pos, (xa_gtyp_claim_push_pol(lits, pos, rem) if pairp(lits) else rem)), subst, (n + 1))
         elif (al_equal(head(t0), "or") or al_equal(head(t0), "values")):
             return xa_gtyp_eff_claim_pol_p(xa_gtyp_claim_push_pol(nth(1, t0), pos, rem), subst, (n + 1))
         elif al_equal(head(t0), "?"):
@@ -1212,10 +1212,10 @@ def xa_gtyp_strip_vec_tp_ev(t0, kstk):
         else:
             return xa_gtyp_strip_vec_tp_ev(head(as_), cons([0, head(t0), nth(1, t0), None, tail(as_), lits], kstk))
     elif (al_equal(head(t0), "h") and al_equal(nth(1, t0), "list")):
-        return xa_gtyp_strip_vec_tp_cont(["h", "list"], kstk)
+        return xa_gtyp_strip_vec_tp_cont(xa_gtyp_strip_het_list(t0), kstk)
     elif (al_equal(head(t0), "h") and pairp(xa_nth_safe(2, t0))):
         lits = nth(2, t0)
-        return xa_gtyp_strip_vec_tp_ev(head(lits), cons([8, nth(1, t0), None, tail(lits)], kstk))
+        return xa_gtyp_strip_vec_tp_ev(head(lits), cons([8, nth(1, t0), None, tail(lits), xa_gtyp_het_obl(t0)], kstk))
     elif (al_equal(head(t0), "values") and pairp(nth(1, t0))):
         ts = nth(1, t0)
         expl = xa_nth_safe(2, t0)
@@ -1306,13 +1306,13 @@ def xa_gtyp_strip_vec_tp_cont(val, kstk):
             ndone = cons(val, nth(2, fr))
             rest = nth(3, fr)
             if (rest is None):
-                return xa_gtyp_strip_vec_tp_cont(["h", nth(1, fr), reverse(ndone)], rem)
+                return xa_gtyp_strip_vec_tp_cont(xa_gtyp_mk_h(nth(1, fr), reverse(ndone), nth(4, fr)), rem)
             else:
-                return xa_gtyp_strip_vec_tp_ev(head(rest), cons([8, nth(1, fr), ndone, tail(rest)], rem))
+                return xa_gtyp_strip_vec_tp_ev(head(rest), cons([8, nth(1, fr), ndone, tail(rest), nth(4, fr)], rem))
 
 # Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers,
 # together with the element types a heterogeneous list literal records: a type variable or container slot
-# may later hold other lists, which those element types would not cover.
+# may later hold other lists, which those element types would not cover. The obligations stay (slot 3).
 def xa_gtyp_strip_vec_tp(tp):
     if (not pairp(tp)):
         return tp
@@ -1320,13 +1320,18 @@ def xa_gtyp_strip_vec_tp(tp):
         if (tail(tail(tp)) is None):
             return tp
         else:
-            return ["h", "list"]
+            return xa_gtyp_strip_het_list(tp)
     elif al_truthy(xa_gtyp_vec_tp_p(tp)):
         return ["tp", nth(1, tp)]
     elif al_truthy(xa_gtyp_has_vec_tp_p([tp])):
         return xa_gtyp_strip_vec_tp_ev(tp, None)
     else:
         return tp
+
+# Element-less form of a heterogeneous list type `h` for a type-variable or container slot: its recorded element
+# types go, but the obligations it owes stay as slot 3 (`xa-gtyp-het-own-obl`).
+def xa_gtyp_strip_het_list(h):
+    return xa_gtyp_mk_h("list", None, xa_gtyp_het_own_obl(h, None))
 
 # Explicit-stack HM + gradual + subtyping unifier (`car` = actual, `cdr` = expected) supporting `any`, `"nil"`,
 # nullable `"?"`, `"values"`, `"tuple"`, `"future"`, `"fn"` sub-effecting, `"uv"`, `"tp"`, structs, and `"h"`.
@@ -1613,7 +1618,8 @@ def xa_gtyp_unify_str_h(t1, t2, rem, subst, n):
         return xa_gtyp_unify_loop_n(rem, subst, n)
 
 # `unify-loop-n` `h` / `g` arm: vec-literal into tuple pushes per-slot pairs, a monomorphic element covers an
-# `(or A B ...)` destination, and the compatible path checks each literal slot.
+# `(or A B ...)` destination, and the compatible path checks each literal slot. A literal owing a negative effect
+# obligation never meets an `any` element slot (`(list any)`, `(pair any any)`, `(vec any)`), which would erase it.
 # local
 def xa_gtyp_unify_h_g(t1, t2, rem, subst, n):
     if (al_equal(nth(1, t1), "vec") and al_equal(nth(1, t2), "tuple")):
@@ -1628,6 +1634,8 @@ def xa_gtyp_unify_h_g(t1, t2, rem, subst, n):
     elif al_truthy(xa_gtyp_het_compat_g_p(t1, t2, subst)):
         if pairp(xa_nth_safe(3, t2)):
             return xa_gtyp_unify_lit_slots(xa_nth_safe(2, t1), nth(3, t2), t2, rem, subst, n)
+        elif al_truthy(xa_gtyp_eff_claim_neg_p(t1, subst)):
+            return cons(None, subst)
         else:
             return xa_gtyp_unify_loop_n(rem, subst, n)
     else:
@@ -2718,11 +2726,11 @@ def xa_gtyp_bot_fill_ev(a, e, subst, kstk, n, cm):
         ls = nth(2, de)
         as_ = xa_gtyp_bot_fill_hlits(de, da)
         if pairp(as_):
-            return xa_gtyp_bot_fill_ev(head(as_), head(ls), subst, cons([5, nth(1, de), None, tail(as_), tail(ls)], kstk), n1, cm)
+            return xa_gtyp_bot_fill_ev(head(as_), head(ls), subst, cons([5, nth(1, de), None, tail(as_), tail(ls), xa_gtyp_het_obl(de)], kstk), n1, cm)
         elif (al_truthy(cm) and (not (da is None))):
             return xa_gtyp_bot_fill_cont(da, subst, kstk, n1, cm)
         else:
-            return xa_gtyp_bot_fill_cont((de if al_truthy(cm) else ["h", nth(1, de)]), subst, kstk, n1, cm)
+            return xa_gtyp_bot_fill_cont((de if al_truthy(cm) else xa_gtyp_mk_h(nth(1, de), None, xa_gtyp_het_own_obl(de, subst))), subst, kstk, n1, cm)
     elif (al_truthy(cm) and (not (da is None))):
         return xa_gtyp_bot_fill_cont(da, subst, kstk, n1, cm)
     else:
@@ -2776,9 +2784,9 @@ def xa_gtyp_bot_fill_cont(val, subst, kstk, n, cm):
             as_ = nth(3, fr)
             es = nth(4, fr)
             if pairp(es):
-                return xa_gtyp_bot_fill_ev(head(as_), head(es), subst, cons([5, nth(1, fr), ndone, tail(as_), tail(es)], rem), n, cm)
+                return xa_gtyp_bot_fill_ev(head(as_), head(es), subst, cons([5, nth(1, fr), ndone, tail(as_), tail(es), nth(5, fr)], rem), n, cm)
             else:
-                return xa_gtyp_bot_fill_cont(["h", nth(1, fr), reverse(ndone)], subst, rem, n, cm)
+                return xa_gtyp_bot_fill_cont(xa_gtyp_mk_h(nth(1, fr), reverse(ndone), nth(5, fr)), subst, rem, n, cm)
         else:
             ndone = cons(val, nth(4, fr))
             as_ = nth(5, fr)

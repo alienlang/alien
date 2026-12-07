@@ -3196,8 +3196,9 @@ pub fn xa_gtyp_chk_claim_arg(ta: Val, tk: Val, state: Val, dyn_: Val) -> Val {
 /// `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
 /// fills: `nil` fills nothing, a literal `(list e1 ... en)` fills them in order (each element typed on its own), a
 /// `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
-/// recorded element types may put any of them anywhere, a union or `(? L)` may be any of its lists, and any other list
-/// holds elements of unknown type.
+/// recorded element types may put any of them anywhere, an element-less one owing obligations (slot 3) may put any of
+/// them or an unknown value anywhere, a union or `(? L)` may be any of its lists, and any other list holds elements of
+/// unknown type.
 pub fn xa_gtyp_chk_apply_rest_claims(lt: Val, lo: Val, ps: Val, env: Val, state: Val, dyn_: Val) -> Val {
     if (ps.is_none() || (lt == "nil")) {
         dyn_
@@ -3218,6 +3219,8 @@ pub fn xa_gtyp_chk_apply_rest_claims(lt: Val, lo: Val, ps: Val, env: Val, state:
         xa_gtyp_chk_apply_same_claims(vec![head(nth(2, lt))], ps, state, dyn_)
     } else if (pairp(lt) && (head(lt) == "h") && (nth(1, lt) == "list") && pairp(xa_nth_safe(2, lt))) {
         xa_gtyp_chk_apply_same_claims(nth(2, lt), ps, state, dyn_)
+    } else if (pairp(lt) && (head(lt) == "h") && pairp(xa_gtyp_het_obl(lt))) {
+        xa_gtyp_chk_apply_same_claims(cons(None, xa_gtyp_het_obl(lt)), ps, state, dyn_)
     } else {
         xa_gtyp_chk_apply_same_claims(vec![None], ps, state, dyn_)
     }
