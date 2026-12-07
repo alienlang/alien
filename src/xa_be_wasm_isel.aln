@@ -2051,7 +2051,7 @@
            (args (xa-air-inst-args ins))
            (m (cond
                 ((not (xa-be-wasm-op-supported-p op)) (cat "AIR-L op " op))
-                ((and (or (equal op "v.load") (equal op "v.store")) (xa-be-wasm-v-wide-p args))
+                ((and (xa-be-wasm-vop-p op) (xa-be-wasm-v-wide-p op args (xa-air-inst-dsts ins)))
                  (cat op " of a vector that is not 128 bits wide"))
                 ((and (equal op "l.fence") (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins)))
                  "native hardware I/O fence")
@@ -2732,9 +2732,32 @@
       (equal op "v.fma") (equal op "v.broadcast") (equal op "v.extract") (equal op "v.movemask")
       (equal op "v.widen") (equal op "v.reduce")))
 
-;; Whether a v.load / v.store names a vector type (its leading imm-type) other than 16 bytes, which SIMD128 cannot
-;; access in one v128 load or store.
-(def xa-be-wasm-v-wide-p (args)
-  (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)
-       (let ((ty (xa-air-v-op-arg1 (car args))))
-         (not (and (pairp ty) (eq (car ty) 'vec) (fx= (nth 3 (xa-be-a64-vec-info ty)) 16))))))
+;; Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).
+(def xa-be-wasm-vop-p (op)
+  (and (stringp op) (fx> (len op) 2) (equal (sub op 0 2) "v.")))
+
+;; Whether vector type ty is a 16-byte (vec T N), the only width SIMD128 holds in one v128.
+(def xa-be-wasm-v128-ty-p (ty)
+  (and (pairp ty) (eq (car ty) 'vec) (fx= (nth 3 (xa-be-a64-vec-info ty)) 16)))
+
+;; Whether any vector type among the dsts types is not 16 bytes wide.
+(def xa-be-wasm-v-wide-dsts-p (dsts)
+  (cond
+    ((null dsts) nil)
+    ((xa-be-wasm-v-wide-ty-p (xa-air-v-dst-type (car dsts))) t)
+    (t (xa-be-wasm-v-wide-dsts-p (cdr dsts)))))
+
+;; Whether ty is a (vec T N) type that is not 16 bytes wide (scalar types are never wide).
+(def xa-be-wasm-v-wide-ty-p (ty)
+  (and (pairp ty) (eq (car ty) 'vec) (not (xa-be-wasm-v128-ty-p ty))))
+
+;; Whether v.* op names a vector type SIMD128 cannot hold: a v.load / v.store whose leading imm-type is not a 16-byte
+;; vector, any other v.* op whose leading imm-type or result is a vector of another width (every vector operand is
+;; some v.* op's result, so checking all of them covers every operand too).
+(def xa-be-wasm-v-wide-p (op args dsts)
+  (let* ((a0 (if (pairp args) (car args) nil))
+         (ty (if (eq (xa-air-v-op-tag a0) 'imm-type) (xa-air-v-op-arg1 a0) nil)))
+    (cond
+      ((or (equal op "v.load") (equal op "v.store")) (not (xa-be-wasm-v128-ty-p ty)))
+      ((xa-be-wasm-v-wide-ty-p ty) t)
+      (t (xa-be-wasm-v-wide-dsts-p dsts)))))

@@ -4742,7 +4742,7 @@ func xaAirOptLoopStV2Src() any {
 // Parses the fixtures, runs the loop pass and verifies both modules: returns (m0 m verify-in verify-out), or the
 // parse error message.
 func xaAirOptLoopStMod() any {
-	src := alCat("(air-module loop_st (attrs privileged)\n", alCat(xaAirOptLoopStBceSrc(), alCat(xaAirOptLoopStSrSrc(), alCat(xaAirOptLoopStV2Src(), alCat(xaAirOptLoopStWfSrc(), ")\n")))))
+	src := alCat("(air-module loop_st (attrs privileged)\n", alCat(xaAirOptLoopStBceSrc(), alCat(xaAirOptLoopStSrSrc(), alCat(xaAirOptLoopStV2Src(), alCat(xaAirOptLoopStWfSrc(), alCat(xaAirOptLvStSrc(), ")\n"))))))
 	pr := xaAirParseStr(src)
 	if alTruthy(xaAirErrP(pr)) {
 		return alTail(pr)
@@ -4884,6 +4884,7 @@ func xaAirOptLoopSelftest() any {
 					"loop-acr-nomap",
 				),
 				xaAirOptLoopStWfChecks(m),
+				xaAirOptLvStChecks(m),
 			},
 			nil,
 		)
