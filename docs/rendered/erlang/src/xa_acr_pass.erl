@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 120 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 131 fns, 0 structs | 1 effectful]
 -module(alien_mod).
 -export([xa_acr_p_starts_with_p/2, xa_acr_p_actor_stock_clo_p/1, xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_front/4, xa_acr_inline_dec_bytes_gs/0, xa_acr_inline_dec_bytes_r15/0, xa_acr_inline_poll_x64/3, xa_acr_inline_poll_a64/2, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/4, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2]).
 
@@ -1459,14 +1459,222 @@ xa_acr_p_proc_blks(Blocks, I, Nb, FnName, UserFns, Valtbl, Rets, PreemptP, Heade
             )
     end.
 
+%% True when an instruction attribute list carries the `(cap ffi)` foreign-pointer marker.
+% local
+xa_acr_p_rm_ffi_attr_p(Attrs) ->
+    case (not (is_list(Attrs) andalso Attrs =/= [])) of
+        true -> nil;
+        false -> case (al_car(Attrs) =:= ["cap", "ffi"]) of
+            true -> true;
+            false -> xa_acr_p_rm_ffi_attr_p(al_cdr(Attrs))
+        end
+    end.
+
+%% The single `ptr` destination name of a `(l.i64.to.ptr x) (cap ffi)` instruction, or nil.
+% local
+xa_acr_p_rm_def_name(Ins) ->
+    Ds = xa_air_inst_dsts(Ins),
+    D0 = case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
+        true -> al_car(Ds);
+        false -> nil
+    end,
+    case ((is_list(D0) andalso D0 =/= []) andalso
+        (al_str(al_nth(1, D0)) =:= "ptr") andalso
+        (xa_air_opt_licm_opstr(xa_air_inst_op(Ins)) =:= "l.i64.to.ptr") andalso
+        al_truthy(xa_acr_p_rm_ffi_attr_p(xa_air_inst_attrs(Ins)))) of
+        true -> al_car(D0);
+        false -> nil
+    end.
+
+%% Map from each foreign `ptr` name defined in insts[i..n) of block b to `(b . defining-inst)`.
+% local
+% -spec xa_acr_p_rm_defs_insts(any(), integer(), integer(), integer(), any()) -> any().
+xa_acr_p_rm_defs_insts(Insts, I, N, B, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Nm = xa_acr_p_rm_def_name(Ins),
+            xa_acr_p_rm_defs_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                B,
+                case (Nm =:= nil orelse Nm =:= []) of
+                    true -> M;
+                    false -> al_put(M, Nm, al_cons(B, Ins))
+                end
+            )
+    end.
+
+%% Foreign `ptr` definitions of blocks[b..nb) (see xa-acr-p-rm-defs-insts).
+% local
+% -spec xa_acr_p_rm_defs(any(), integer(), integer(), any()) -> any().
+xa_acr_p_rm_defs(Blocks, B, Nb, M) ->
+    case (B >= Nb) of
+        true -> M;
+        false ->
+            Insts = xa_air_blk_insts(xa_air_v_blk_at(Blocks, B)),
+            xa_acr_p_rm_defs(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                xa_acr_p_rm_defs_insts(Insts, 0, xa_air_v_ninsts(Insts), B, M)
+            )
+    end.
+
+%% Walks operand list ops (then the pending lists of stk) and adds each foreign `ptr` defined outside block b to
+%% acc `(seen . names-in-first-use-order)`; descends into `blk-ref` edge arguments and `sw-arm` targets.
+% local
+% -spec xa_acr_p_rm_ops(any(), any(), any(), integer(), any()) -> any().
+xa_acr_p_rm_ops(Ops, Stk, Defs, B, Acc) ->
+    case (not (is_list(Ops) andalso Ops =/= [])) of
+        true -> case (Stk =:= nil orelse Stk =:= []) of
+            true -> Acc;
+            false -> xa_acr_p_rm_ops(al_car(Stk), al_cdr(Stk), Defs, B, Acc)
+        end;
+        false -> case (not al_pairp(al_car(Ops))) of
+            true -> xa_acr_p_rm_ops(al_cdr(Ops), Stk, Defs, B, Acc);
+            false -> case (al_car(al_car(Ops)) =:= var) of
+                true -> Nm = al_nth(1, al_car(Ops)),
+                D = maps:get(Nm, Defs, nil),
+                xa_acr_p_rm_ops(
+                    al_cdr(Ops),
+                    Stk,
+                    Defs,
+                    B,
+                    case ((D =:= nil orelse D =:= []) orelse (al_car(D) =:= B) orelse maps:is_key(Nm, al_car(Acc))) of
+                        true -> Acc;
+                        false -> [al_put(al_car(Acc), Nm, true) | al_cons(Nm, al_cdr(Acc))]
+                    end
+                );
+                false -> case (al_car(al_car(Ops)) =:= 'blk-ref') of
+                    true -> xa_acr_p_rm_ops(al_nth(2, al_car(Ops)), al_cons(al_cdr(Ops), Stk), Defs, B, Acc);
+                    false -> case (al_car(al_car(Ops)) =:= 'sw-arm') of
+                        true -> xa_acr_p_rm_ops([al_nth(2, al_car(Ops))], al_cons(al_cdr(Ops), Stk), Defs, B, Acc);
+                        false -> xa_acr_p_rm_ops(al_cdr(Ops), Stk, Defs, B, Acc)
+                    end
+                end
+            end
+        end
+    end.
+
+%% Foreign pointers used by insts[i..n) of block b but defined elsewhere, accumulated as in xa-acr-p-rm-ops.
+% local
+% -spec xa_acr_p_rm_uses(any(), integer(), integer(), any(), integer(), any()) -> any().
+xa_acr_p_rm_uses(Insts, I, N, Defs, B, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            xa_acr_p_rm_uses(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Defs,
+                B,
+                xa_acr_p_rm_ops(xa_air_inst_args(xa_air_v_inst_at(Insts, I)), nil, Defs, B, Acc)
+            )
+    end.
+
+%% The block-local copies of the pointers names (reversed onto acc) plus the substitution old -> copy.
+% local
+% -spec xa_acr_p_rm_copies(any(), any(), integer(), any(), any()) -> any().
+xa_acr_p_rm_copies(Names, Defs, B, Acc, Subst) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> al_cons(Acc, Subst);
+        false ->
+            Ins = al_cdr(maps:get(al_car(Names), Defs, nil)),
+            D0 = al_car(xa_air_inst_dsts(Ins)),
+            Nn = (al_str(al_car(Names)) ++ "_acrm" ++ al_str(B)),
+            Cp = xa_air_mk_inst(
+                [al_cons(Nn, al_cdr(D0))],
+                xa_air_inst_op(Ins),
+                xa_air_inst_args(Ins),
+                xa_air_inst_facts(Ins),
+                xa_air_inst_src(Ins),
+                xa_air_inst_attrs(Ins)
+            ),
+            xa_acr_p_rm_copies(
+                al_cdr(Names),
+                Defs,
+                B,
+                al_cons(Cp, Acc),
+                al_put(Subst, al_car(Names), [var, Nn])
+            )
+    end.
+
+%% insts[i..n) appended to the reversed list acc, as a vector.
+% local
+% -spec xa_acr_p_rm_cat(any(), integer(), integer(), any()) -> any().
+xa_acr_p_rm_cat(Insts, I, N, Acc) ->
+    case (I >= N) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false -> xa_acr_p_rm_cat(Insts, al_wrap((I + 1)), N, al_cons(xa_air_v_inst_at(Insts, I), Acc))
+    end.
+
+%% Block b with its cross-block foreign-pointer uses rematerialized at its top, or blk itself when it has none.
+% local
+% -spec xa_acr_p_rm_blk(any(), integer(), any()) -> any().
+xa_acr_p_rm_blk(Blk, B, Defs) ->
+    Insts = xa_air_blk_insts(Blk),
+    N = xa_air_v_ninsts(Insts),
+    Term = xa_air_blk_term(Blk),
+    U0 = xa_acr_p_rm_uses(Insts, 0, N, Defs, B, [#{}]),
+    U1 = case (Term =:= nil orelse Term =:= []) of
+        true -> U0;
+        false -> xa_acr_p_rm_ops(xa_air_term_args(Term), nil, Defs, B, U0)
+    end,
+    case ((B =:= 0) orelse al_null(al_cdr(U1))) of
+        true -> Blk;
+        false ->
+            Cs = xa_acr_p_rm_copies(lists:reverse(al_cdr(U1)), Defs, B, nil, #{}),
+            Sinsts = xa_air_opt_subst_insts_if_changed(xa_acr_p_rm_cat(Insts, 0, N, nil), 0, N, al_cdr(Cs)),
+            xa_air_mk_blk(
+                xa_air_blk_id(Blk),
+                xa_air_blk_name(Blk),
+                xa_air_blk_params(Blk),
+                xa_acr_p_rm_cat(Sinsts, 0, N, al_car(Cs)),
+                xa_air_opt_subst_term(Term, al_cdr(Cs)),
+                xa_air_blk_attrs(Blk)
+            )
+    end.
+
+%% blocks[b..nb) through xa-acr-p-rm-blk, as a reversed-then-restored list.
+% local
+% -spec xa_acr_p_rm_blks(any(), integer(), integer(), any(), any()) -> any().
+xa_acr_p_rm_blks(Blocks, B, Nb, Defs, Acc) ->
+    case (B >= Nb) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_acr_p_rm_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Defs,
+                al_cons(xa_acr_p_rm_blk(xa_air_v_blk_at(Blocks, B), B, Defs), Acc)
+            )
+    end.
+
+%% fn with every foreign `ptr` read outside its defining block rematerialized there (see the section header);
+%% fn itself when it defines no foreign pointer.
+% local
+xa_acr_p_remat_ffi_fn(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = xa_air_v_nblks(Blocks),
+    Defs = xa_acr_p_rm_defs(Blocks, 0, Nb, #{}),
+    case (al_len(Defs) =:= 0) of
+        true -> Fn;
+        false -> xa_air_opt_rebuild_fn(Fn, xa_air_list_to_vec(xa_acr_p_rm_blks(Blocks, 0, Nb, Defs, nil)))
+    end.
+
 %% Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
 %% Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
 %% writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
-%% ownership proof made before it.
+%% ownership proof made before it, and hoisted foreign pointers are rematerialized (xa-acr-p-remat-ffi-fn).
 % local
 xa_acr_p_proc_fn(Fn0, UserFns, PreemptP, PollInst) ->
     Fn = case al_truthy(PreemptP) of
-        true -> xa_air_pwf_uncarry_fn(xa_air_opt_loop_unforce_fn(Fn0));
+        true -> xa_acr_p_remat_ffi_fn(xa_air_pwf_uncarry_fn(xa_air_opt_loop_unforce_fn(Fn0)));
         false -> Fn0
     end,
     Fname = xa_air_fn_name(Fn),
@@ -3039,6 +3247,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

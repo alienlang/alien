@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 120 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 131 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1426,15 +1426,187 @@ function xaAcrPProcBlks(blocks: unknown, i: unknown, nb: unknown, fnName: unknow
   }
 }
 
+/** True when an instruction attribute list carries the `(cap ffi)` foreign-pointer marker. */
+// local
+function xaAcrPRmFfiAttrP(attrs: unknown): unknown {
+  if ((!pairp(attrs))) {
+    return null;
+  } else if (al_equal(head(attrs), ["cap", "ffi"])) {
+    return true;
+  } else {
+    return xaAcrPRmFfiAttrP(tail(attrs));
+  }
+}
+
+/** The single `ptr` destination name of a `(l.i64.to.ptr x) (cap ffi)` instruction, or nil. */
+// local
+function xaAcrPRmDefName(ins: unknown): unknown {
+  const ds = xaAirInstDsts(ins);
+  const d0 = ((pairp(ds) && (tail(ds) === null)) ? head(ds) : null);
+  if ((pairp(d0) &&
+    al_equal(al_str(nth(1n, d0)), "ptr") &&
+    al_equal(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.i64.to.ptr") &&
+    al_truthy(xaAcrPRmFfiAttrP(xaAirInstAttrs(ins))))) {
+    return head(d0);
+  } else {
+    return null;
+  }
+}
+
+/** Map from each foreign `ptr` name defined in insts[i..n) of block b to `(b . defining-inst)`. */
+// local
+function xaAcrPRmDefsInsts(insts: unknown, i: bigint, n: bigint, b: bigint, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const nm = xaAcrPRmDefName(ins);
+    return xaAcrPRmDefsInsts(insts, al_wrap((i + 1n)), n, b, ((nm === null) ? m : mapPut(m, nm, cons(b, ins))));
+  }
+}
+
+/** Foreign `ptr` definitions of blocks[b..nb) (see xa-acr-p-rm-defs-insts). */
+// local
+function xaAcrPRmDefs(blocks: unknown, b: bigint, nb: bigint, m: unknown): unknown {
+  if ((b >= nb)) {
+    return m;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blocks, b));
+    return xaAcrPRmDefs(blocks, al_wrap((b + 1n)), nb, xaAcrPRmDefsInsts(insts, 0n, xaAirVNinsts(insts), b, m));
+  }
+}
+
+/**
+ * Walks operand list ops (then the pending lists of stk) and adds each foreign `ptr` defined outside block b to
+ * acc `(seen . names-in-first-use-order)`; descends into `blk-ref` edge arguments and `sw-arm` targets.
+ */
+// local
+function xaAcrPRmOps(ops: unknown, stk: unknown, defs: unknown, b: bigint, acc: unknown): unknown {
+  if ((!pairp(ops))) {
+    if ((stk === null)) {
+      return acc;
+    } else {
+      return xaAcrPRmOps(head(stk), tail(stk), defs, b, acc);
+    }
+  } else if ((!pairp(head(ops)))) {
+    return xaAcrPRmOps(tail(ops), stk, defs, b, acc);
+  } else if (al_eq(head(head(ops)), sym("var"))) {
+    const nm = nth(1n, head(ops));
+    const d = (defs.get(nm) ?? null);
+    return xaAcrPRmOps(tail(ops), stk, defs, b, (
+      ((d === null) || (head(d) === b) || head(acc).has(nm))
+        ? acc
+        : cons(mapPut(head(acc), nm, true), cons(nm, tail(acc)))
+    ));
+  } else if (al_eq(head(head(ops)), sym("blk-ref"))) {
+    return xaAcrPRmOps(nth(2n, head(ops)), cons(tail(ops), stk), defs, b, acc);
+  } else if (al_eq(head(head(ops)), sym("sw-arm"))) {
+    return xaAcrPRmOps([nth(2n, head(ops))], cons(tail(ops), stk), defs, b, acc);
+  } else {
+    return xaAcrPRmOps(tail(ops), stk, defs, b, acc);
+  }
+}
+
+/** Foreign pointers used by insts[i..n) of block b but defined elsewhere, accumulated as in xa-acr-p-rm-ops. */
+// local
+function xaAcrPRmUses(insts: unknown, i: bigint, n: bigint, defs: unknown, b: bigint, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAcrPRmUses(insts, al_wrap((i + 1n)), n, defs, b, xaAcrPRmOps(xaAirInstArgs(xaAirVInstAt(insts, i)), null, defs, b, acc));
+  }
+}
+
+/** The block-local copies of the pointers names (reversed onto acc) plus the substitution old -> copy. */
+// local
+function xaAcrPRmCopies(names: unknown, defs: unknown, b: bigint, acc: unknown, subst: unknown): unknown {
+  if ((names === null)) {
+    return cons(acc, subst);
+  } else {
+    const ins = tail((defs.get(head(names)) ?? null));
+    const d0 = head(xaAirInstDsts(ins));
+    const nn = (al_str(head(names)) + "_acrm" + al_str(b));
+    const cp = xaAirMkInst(
+      [cons(nn, tail(d0))],
+      xaAirInstOp(ins),
+      xaAirInstArgs(ins),
+      xaAirInstFacts(ins),
+      xaAirInstSrc(ins),
+      xaAirInstAttrs(ins)
+    );
+    return xaAcrPRmCopies(tail(names), defs, b, cons(cp, acc), mapPut(subst, head(names), [sym("var"), nn]));
+  }
+}
+
+/** insts[i..n) appended to the reversed list acc, as a vector. */
+// local
+function xaAcrPRmCat(insts: unknown, i: bigint, n: bigint, acc: unknown): unknown {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaAcrPRmCat(insts, al_wrap((i + 1n)), n, cons(xaAirVInstAt(insts, i), acc));
+  }
+}
+
+/** Block b with its cross-block foreign-pointer uses rematerialized at its top, or blk itself when it has none. */
+// local
+function xaAcrPRmBlk(blk: unknown, b: bigint, defs: unknown): unknown {
+  const insts = xaAirBlkInsts(blk);
+  const n = xaAirVNinsts(insts);
+  const term = xaAirBlkTerm(blk);
+  const u0 = xaAcrPRmUses(insts, 0n, n, defs, b, cons(new Map(), null));
+  const u1 = ((term === null) ? u0 : xaAcrPRmOps(xaAirTermArgs(term), null, defs, b, u0));
+  if (((b === 0n) || (tail(u1) === null))) {
+    return blk;
+  } else {
+    const cs = xaAcrPRmCopies(reverse(tail(u1)), defs, b, null, new Map());
+    const sinsts = xaAirOptSubstInstsIfChanged(xaAcrPRmCat(insts, 0n, n, null), 0n, n, tail(cs));
+    return xaAirMkBlk(
+      xaAirBlkId(blk),
+      xaAirBlkName(blk),
+      xaAirBlkParams(blk),
+      xaAcrPRmCat(sinsts, 0n, n, head(cs)),
+      xaAirOptSubstTerm(term, tail(cs)),
+      xaAirBlkAttrs(blk)
+    );
+  }
+}
+
+/** blocks[b..nb) through xa-acr-p-rm-blk, as a reversed-then-restored list. */
+// local
+function xaAcrPRmBlks(blocks: unknown, b: bigint, nb: bigint, defs: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return reverse(acc);
+  } else {
+    return xaAcrPRmBlks(blocks, al_wrap((b + 1n)), nb, defs, cons(xaAcrPRmBlk(xaAirVBlkAt(blocks, b), b, defs), acc));
+  }
+}
+
+/**
+ * fn with every foreign `ptr` read outside its defining block rematerialized there (see the section header);
+ * fn itself when it defines no foreign pointer.
+ */
+// local
+function xaAcrPRematFfiFn(fn: unknown): unknown {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = xaAirVNblks(blocks);
+  const defs = xaAcrPRmDefs(blocks, 0n, nb, new Map());
+  if ((al_len(defs) === 0n)) {
+    return fn;
+  } else {
+    return xaAirOptRebuildFn(fn, xaAirListToVec(xaAcrPRmBlks(blocks, 0n, nb, defs, null)));
+  }
+}
+
 /**
  * Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
  * Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
  * writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
- * ownership proof made before it.
+ * ownership proof made before it, and hoisted foreign pointers are rematerialized (xa-acr-p-remat-ffi-fn).
  */
 // local
 function xaAcrPProcFn(fn0: unknown, userFns: unknown, preemptP: unknown, pollInst: unknown): unknown {
-  const fn = (al_truthy(preemptP) ? xaAirPwfUncarryFn(xaAirOptLoopUnforceFn(fn0)) : fn0);
+  const fn = (al_truthy(preemptP) ? xaAcrPRematFfiFn(xaAirPwfUncarryFn(xaAirOptLoopUnforceFn(fn0))) : fn0);
   const fname = xaAirFnName(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = xaAirVNblks(blocks);

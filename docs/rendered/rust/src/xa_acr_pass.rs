@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 120 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 131 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1357,14 +1357,182 @@ fn xa_acr_p_proc_blks(blocks: Val, i: Val, nb: Val, fn_name: Val, user_fns: Val,
     }
 }
 
+/// True when an instruction attribute list carries the `(cap ffi)` foreign-pointer marker.
+// local
+fn xa_acr_p_rm_ffi_attr_p(attrs: Val) -> Val {
+    if (!pairp(attrs)) {
+        None
+    } else if (head(attrs) == vec!["cap", "ffi"]) {
+        true
+    } else {
+        xa_acr_p_rm_ffi_attr_p(tail(attrs))
+    }
+}
+
+/// The single `ptr` destination name of a `(l.i64.to.ptr x) (cap ffi)` instruction, or nil.
+// local
+fn xa_acr_p_rm_def_name(ins: Val) -> Val {
+    let ds = xa_air_inst_dsts(ins);
+    let d0 = (if (pairp(ds) && tail(ds).is_none()) { head(ds) } else { None });
+    if (pairp(d0) &&
+        ((nth(1, d0)).to_string() == "ptr") &&
+        (xa_air_opt_licm_opstr(xa_air_inst_op(ins)) == "l.i64.to.ptr") &&
+        al_truthy(&(xa_acr_p_rm_ffi_attr_p(xa_air_inst_attrs(ins))))) {
+        head(d0)
+    } else {
+        None
+    }
+}
+
+/// Map from each foreign `ptr` name defined in insts[i..n) of block b to `(b . defining-inst)`.
+// local
+fn xa_acr_p_rm_defs_insts(insts: Val, i: i64, n: i64, b: i64, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let nm = xa_acr_p_rm_def_name(ins);
+        xa_acr_p_rm_defs_insts(insts, al_wrap((i + 1)), n, b, (if nm.is_none() { m } else { map_put(m, nm, cons(b, ins)) }))
+    }
+}
+
+/// Foreign `ptr` definitions of blocks[b..nb) (see xa-acr-p-rm-defs-insts).
+// local
+fn xa_acr_p_rm_defs(blocks: Val, b: i64, nb: i64, m: Val) -> Val {
+    if (b >= nb) {
+        m
+    } else {
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, b));
+        xa_acr_p_rm_defs(blocks, al_wrap((b + 1)), nb, xa_acr_p_rm_defs_insts(insts, 0, xa_air_v_ninsts(insts), b, m))
+    }
+}
+
+/// Walks operand list ops (then the pending lists of stk) and adds each foreign `ptr` defined outside block b to
+/// acc `(seen . names-in-first-use-order)`; descends into `blk-ref` edge arguments and `sw-arm` targets.
+// local
+fn xa_acr_p_rm_ops(ops: Val, stk: Val, defs: Val, b: i64, acc: Val) -> Val {
+    if (!pairp(ops)) {
+        if stk.is_none() {
+            acc
+        } else {
+            xa_acr_p_rm_ops(head(stk), tail(stk), defs, b, acc)
+        }
+    } else if (!pairp(head(ops))) {
+        xa_acr_p_rm_ops(tail(ops), stk, defs, b, acc)
+    } else if al_eq(head(head(ops)), sym("var")) {
+        let nm = nth(1, head(ops));
+        let d = defs.get(nm);
+        xa_acr_p_rm_ops(tail(ops), stk, defs, b, if (d.is_none() || (head(d) == b) || head(acc).contains_key(nm)) {
+            acc
+        } else {
+            cons(map_put(head(acc), nm, true), cons(nm, tail(acc)))
+        })
+    } else if al_eq(head(head(ops)), sym("blk-ref")) {
+        xa_acr_p_rm_ops(nth(2, head(ops)), cons(tail(ops), stk), defs, b, acc)
+    } else if al_eq(head(head(ops)), sym("sw-arm")) {
+        xa_acr_p_rm_ops(vec![nth(2, head(ops))], cons(tail(ops), stk), defs, b, acc)
+    } else {
+        xa_acr_p_rm_ops(tail(ops), stk, defs, b, acc)
+    }
+}
+
+/// Foreign pointers used by insts[i..n) of block b but defined elsewhere, accumulated as in xa-acr-p-rm-ops.
+// local
+fn xa_acr_p_rm_uses(insts: Val, i: i64, n: i64, defs: Val, b: i64, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_acr_p_rm_uses(insts, al_wrap((i + 1)), n, defs, b, xa_acr_p_rm_ops(xa_air_inst_args(xa_air_v_inst_at(insts, i)), None, defs, b, acc))
+    }
+}
+
+/// The block-local copies of the pointers names (reversed onto acc) plus the substitution old -> copy.
+// local
+fn xa_acr_p_rm_copies(names: Val, defs: Val, b: i64, acc: Val, subst: Val) -> Val {
+    if names.is_none() {
+        cons(acc, subst)
+    } else {
+        let ins = tail(defs.get(head(names)));
+        let d0 = head(xa_air_inst_dsts(ins));
+        let nn = concat(head(names).to_string(), "_acrm", b.to_string());
+        let cp = xa_air_mk_inst(
+            vec![cons(nn, tail(d0))],
+            xa_air_inst_op(ins),
+            xa_air_inst_args(ins),
+            xa_air_inst_facts(ins),
+            xa_air_inst_src(ins),
+            xa_air_inst_attrs(ins)
+        );
+        xa_acr_p_rm_copies(tail(names), defs, b, cons(cp, acc), map_put(subst, head(names), vec![sym("var"), nn]))
+    }
+}
+
+/// insts[i..n) appended to the reversed list acc, as a vector.
+// local
+fn xa_acr_p_rm_cat(insts: Val, i: i64, n: i64, acc: Val) -> Val {
+    if (i >= n) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        xa_acr_p_rm_cat(insts, al_wrap((i + 1)), n, cons(xa_air_v_inst_at(insts, i), acc))
+    }
+}
+
+/// Block b with its cross-block foreign-pointer uses rematerialized at its top, or blk itself when it has none.
+// local
+fn xa_acr_p_rm_blk(blk: Val, b: i64, defs: Val) -> Val {
+    let insts = xa_air_blk_insts(blk);
+    let n = xa_air_v_ninsts(insts);
+    let term = xa_air_blk_term(blk);
+    let u0 = xa_acr_p_rm_uses(insts, 0, n, defs, b, cons(HashMap::new(), None));
+    let u1 = (if term.is_none() { u0 } else { xa_acr_p_rm_ops(xa_air_term_args(term), None, defs, b, u0) });
+    if ((b == 0) || tail(u1).is_none()) {
+        blk
+    } else {
+        let cs = xa_acr_p_rm_copies(reverse(tail(u1)), defs, b, None, HashMap::new());
+        let sinsts = xa_air_opt_subst_insts_if_changed(xa_acr_p_rm_cat(insts, 0, n, None), 0, n, tail(cs));
+        xa_air_mk_blk(
+            xa_air_blk_id(blk),
+            xa_air_blk_name(blk),
+            xa_air_blk_params(blk),
+            xa_acr_p_rm_cat(sinsts, 0, n, head(cs)),
+            xa_air_opt_subst_term(term, tail(cs)),
+            xa_air_blk_attrs(blk)
+        )
+    }
+}
+
+/// blocks[b..nb) through xa-acr-p-rm-blk, as a reversed-then-restored list.
+// local
+fn xa_acr_p_rm_blks(blocks: Val, b: i64, nb: i64, defs: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        reverse(acc)
+    } else {
+        xa_acr_p_rm_blks(blocks, al_wrap((b + 1)), nb, defs, cons(xa_acr_p_rm_blk(xa_air_v_blk_at(blocks, b), b, defs), acc))
+    }
+}
+
+/// fn with every foreign `ptr` read outside its defining block rematerialized there (see the section header);
+/// fn itself when it defines no foreign pointer.
+// local
+fn xa_acr_p_remat_ffi_fn(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = xa_air_v_nblks(blocks);
+    let defs = xa_acr_p_rm_defs(blocks, 0, nb, HashMap::new());
+    if (defs.len() == 0) {
+        fn_
+    } else {
+        xa_air_opt_rebuild_fn(fn_, xa_air_list_to_vec(xa_acr_p_rm_blks(blocks, 0, nb, defs, None)))
+    }
+}
+
 /// Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
 /// Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
 /// writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
-/// ownership proof made before it.
+/// ownership proof made before it, and hoisted foreign pointers are rematerialized (xa-acr-p-remat-ffi-fn).
 // local
 fn xa_acr_p_proc_fn(fn0: Val, user_fns: Val, preempt_p: Val, poll_inst: Val) -> Val {
     let fn_ = if al_truthy(&(preempt_p)) {
-        xa_air_pwf_uncarry_fn(xa_air_opt_loop_unforce_fn(fn0))
+        xa_acr_p_remat_ffi_fn(xa_air_pwf_uncarry_fn(xa_air_opt_loop_unforce_fn(fn0)))
     } else {
         fn0
     };
