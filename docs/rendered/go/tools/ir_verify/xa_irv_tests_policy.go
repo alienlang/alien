@@ -2549,6 +2549,7 @@ func xavPolNegV3Cases() []any {
 							[]any{1, 4, 5},
 							[]any{19, 5},
 							[]any{2, 11, 7, 8},
+							[]any{4, 10, 7},
 							[]any{60, 11},
 						},
 					},

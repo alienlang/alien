@@ -177,7 +177,15 @@
     (list "x64 66+REX.W alu imm32 width" "488b07 66482d000031c0 7400 c3" "F" "conditional branch on secret data")
     (list "x64 66+REX.W group 1 imm32 width" "488b07 664881e8000031c0 7400 c3" "F" "conditional branch on secret data")
     (list "x64 66+REX.W group 3 imm32 width" "488b07 6648f7c0000031c0 7400 c3" "F" "conditional branch on secret data")
-    (list "x64 66+REX.W mov imm32 width" "488b07 4885c0 6648c7c1000031c0 7400 c3" "F" "conditional branch on secret data")))
+    (list "x64 66+REX.W mov imm32 width" "488b07 4885c0 6648c7c1000031c0 7400 c3" "F" "conditional branch on secret data")
+    (list "x64 vzeroupper leaves zmm16" "62e1fe486f07 c5f877 c3" "F" "secret left in xmm16")
+    (list "x64 vpxord zmm16 zero idiom" "62e1fe486f07 62a17d40efc0 c3" "P" "")
+    (list "x64 masked EVEX load" "62e1fe496f07 c3" "F" "unmodeled EVEX")
+    (list "x64 vpternlogq reads its destination" "62e1fe486f0f 62e3ed4825cb96 c3" "F" "secret left in xmm17")
+    (list "x64 zmm stack slot disp8*64 left unwiped"
+          "4881ec80000000 62f1fe486f07 62f1fe487f442401 c5fc77 4881c480000000 c3" "F" "stack cells hold secret")
+    (list "x64 zmm stack slot disp8*64 wiped through disp32"
+          "4881ec80000000 62f1fe486f07 62f1fe487f442401 c5fc77 62f1fe487f842440000000 4881c480000000 c3" "P" "")))
 
 ;; Synthetic AArch64 machine-code cases (label hex expect-pass needle [leaf policy]).
 (def- a64-cases () -> (list (list str))
