@@ -1449,6 +1449,7 @@ def xac_print_help() -> int:
     print(("  --assemble [dir]          Assemble " + str(al_len(xac_compiler_modules())) + " compiler .aln modules -> <dir>/xa_compiler_all.aln"))
     print("  --file <path>             Input .aln source file to compile or extract")
     print("  --aln-manifest <path>     Manifest file listing .aln sources to compile")
+    print("  --check-only              Run every compile check (types, uniqueness, caps), discard the artifact, never run")
     print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
     print("  --no-macro-cache          Bypass the private macro expansion cache")
     print("  --sandbox                 Run --jit-aln in Tier 1 hardened in-process sandbox")
@@ -2126,6 +2127,8 @@ def xac_bool_flag_key(a: str) -> Any:
         return "json"
     elif al_equal(a, "--dry-run"):
         return "dry-run"
+    elif al_equal(a, "--check-only"):
+        return "check-only"
     elif al_equal(a, "--check-contracts"):
         return "check-contracts"
     elif al_equal(a, "--no-typecheck"):

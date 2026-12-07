@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 138 fns, 0 structs | 61 effectful]
+// [Alien pure view (rust) | 139 fns, 0 structs | 62 effectful]
 // effects: sys-exec=14
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1579,7 +1579,7 @@ pub fn xac_do_compile_with(opts: XacOpts, compiler: String, self_dir: String, t0
                 } else {
                     (if al_truthy(&(opts.get("acr"))) { destination.is_none() } else { None })
                 };
-                let emit_ok = (if al_truthy(&(opts.get("json"))) { (!al_truthy(&(will_run))) } else { (if (al_truthy(&(opts.get("acr"))) && destination.is_none()) { None } else { true }) });
+                let emit_ok = (if al_truthy(&(opts.get("check-only"))) { None } else { (if al_truthy(&(opts.get("json"))) { (!al_truthy(&(will_run))) } else { (if (al_truthy(&(opts.get("acr"))) && destination.is_none()) { None } else { true }) }) });
                 let res = (if (al_truthy(&(opts.get("acr"))) && opts.get("acr-fastpath").is_none()) { {
                     let bname = (if al_truthy(&(xac_a64_target_p(opts))) { "acr-a64" } else { "acr" });
                     cons(xac_build_elf_as(opts, compiler, staged, bname, t0, emit_ok), bname)
@@ -1627,11 +1627,29 @@ pub fn xac_do_compile_with(opts: XacOpts, compiler: String, self_dir: String, t0
                     } else {
                         None;
                     }
-                    rc
+                    if ((rc == 0) && al_truthy(&(opts.get("check-only")))) {
+                        xac_emit_check_ok(opts, t0)
+                    } else {
+                        rc
+                    }
                 }
             }
         )
     }
+}
+
+/// Report a successful --check-only compile (every front-end and back-end check passed; no artifact kept).
+// local
+// !caps: !io
+fn xac_emit_check_ok(opts: XacOpts, t0: i64) -> i64 {
+    let src = al_or(opts.get("orig-file"), || al_or(opts.get("file"), || al_or(opts.get("manifest"), || "")));
+    let ms = xac_format_ms((sys_time_ns() - t0));
+    if al_truthy(&(opts.get("json"))) {
+        print(concat("{\"ok\":true,\"stage\":\"check\",\"file\":", xac_json_str(src), ",\"ms\":", ms, "}"));
+    } else {
+        print(concat("Checked ", src, " (no errors, no artifact) in ", ms, " ms"));
+    }
+    0
 }
 
 /// Remove the temporary optimized source file and temp directory produced by alien-opt.
