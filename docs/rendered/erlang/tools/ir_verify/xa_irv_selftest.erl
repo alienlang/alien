@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 81 fns, 0 structs | 23 effectful]
+% [Alien pure view (erlang) | 82 fns, 0 structs | 23 effectful]
 % effects: spawn=1
 -module(alien_mod).
 -export([xav_air_trailing_form_case/0, xav_air_mir_positive_tests/0, xav_run_air_pos_rt_loop/4, xav_air_neg_expected/0, xav_alist_str_get/2, xav_air_neg_judge/3, xav_run_air_neg_rt_loop/5, xav_air_extra_neg_results/1, xav_run_air_extra_negs/4, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_mulfx_path/0, xav_air_wordfx_path/0, xav_air_tri_path/0, xav_air_bits_path/0, xav_air_cr_loop_path/0, xav_air_arena_hnd_path/0, xav_air_tcclo_path/0, xav_air_slowfx_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/4, xav_collect_air_reg/6, xav_collect_air_reg_2mode/6, xav_air_reg3_tags/0, xav_collect_air_regs/5, xav_collect_air_regs_loop/6, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_sh_pro2/0, xav_sh_unit_cases/0, xav_sh_dump/2, xav_sh_unit_err/3, xav_run_sh_units_rt_loop/6, xav_run_self_test/4]).
@@ -1606,7 +1606,35 @@ xav_air_mir_pos_group_09() ->
                 ["o12ab_2_xfn:r", 0, 80, true, [[0, "o12ab_2_xfn:r"], [4, 0, 7], [21]]],
                 ["xfn:q", 0, 80, true, [[0, "xfn:q"], [4, 0, 7], [21]]]
             ]
-        ]]
+        ]],
+        xav_amir_pos(
+            "air-mir-pos-r86-fx-guard-spill-je",
+            "xfn_r86p1",
+            2,
+            true,
+            [[0, "xfn_r86p1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 7], [3, 5, -56, 1], [13, 1, 7], [5, "e", 1], [7, 9], [0, 1], [2, 0, 5, -56], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-r86-fx-guard-spill-jne",
+            "xfn_r86p2",
+            2,
+            true,
+            [[0, "xfn_r86p2"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 7], [3, 5, -56, 1], [13, 1, 7], [5, "ne", 9], [2, 0, 5, -56], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-r86-setcc-zero-reuse",
+            "xfn_r86p3",
+            2,
+            true,
+            [[0, "xfn_r86p3"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [10, 7, 7], [140, "e", 6], [141, 6], [5, "e", 9], [3, 5, -24, 6], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-r86-setcc-zero-negated",
+            "xfn_r86p4",
+            2,
+            true,
+            [[0, "xfn_r86p4"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [10, 7, 7], [140, "ne", 6], [141, 6], [5, "e", 1], [7, 9], [0, 1], [3, 5, -24, 6], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        )
     ].
 
 %% Positive group 10 (W9-3): closure bodies entered through their own closure that re-enter themselves keeping their
@@ -2894,6 +2922,21 @@ xav_air_neg_expected_group_15() ->
         al_cons("air-mir-neg-w93-alloc-tail-short", "xfn_w93c_22@5: rt_alloc_clo of xfn_lam_9322 allocates 0 captured slots, but its body reads 1")
     ].
 
+%% Expected rejection reasons of the R86 negative group 49 (a fixnum guard proves only the slot it reloads or spills, on
+%% its ZF=1 edge; a zero-extended setcc proves zero only where its condition is false).
+% local
+% -spec xav_air_neg_expected_group_16() -> xai_str_pair_list().
+xav_air_neg_expected_group_16() ->
+    [
+        al_cons("air-mir-neg-r86-fx-guard-spill-other-reg", "xfn_r86n1@15: R1 violation: raw/uninit value live in GC-root slot"),
+        al_cons("air-mir-neg-r86-fx-guard-spill-other-slot", "xfn_r86n2@16: R1 violation: raw/uninit value live in GC-root slot"),
+        al_cons("air-mir-neg-r86-fx-guard-spill-raw-slot", "xfn_r86n3@15: R1 violation: raw/uninit value live in GC-root slot"),
+        al_cons("air-mir-neg-r86-fx-guard-spill-polarity", "xfn_r86n4@16: R1 violation: raw/uninit value live in GC-root slot"),
+        al_cons("air-mir-neg-r86-setcc-zero-polarity", "xfn_r86n5@14: R1 violation: raw/uninit value live in GC-root slot"),
+        al_cons("air-mir-neg-r86-setcc-zero-other-reg", "xfn_r86n6@12: R1 violation: raw/uninit value live in GC-root slot"),
+        al_cons("air-mir-neg-r86-setcc-zero-no-movzx", "xfn_r86n7@11: R1 violation: raw/uninit value live in GC-root slot")
+    ].
+
 %% Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 %% case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 % -spec xav_air_neg_expected() -> xai_str_pair_list().
@@ -2914,7 +2957,8 @@ xav_air_neg_expected() ->
             xav_air_neg_expected_group_12(),
             xav_air_neg_expected_group_13(),
             xav_air_neg_expected_group_14(),
-            xav_air_neg_expected_group_15()
+            xav_air_neg_expected_group_15(),
+            xav_air_neg_expected_group_16()
         ],
         nil
     ).
@@ -3128,7 +3172,7 @@ xav_st_shape_errors(RtTbls) ->
 % local
 % -spec xav_air_mir_pos_count() -> integer().
 xav_air_mir_pos_count() ->
-    117.
+    121.
 
 %% First string of `xs` already in `seen` (a repeated fixture name), or nil.
 % local

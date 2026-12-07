@@ -1910,6 +1910,7 @@ xa_be_x64_selftest() ->
     _MmioCheck = xa_be_x64_mmio_selftest(),
     _CrfDemoteCheck = xa_be_x64_crf_demote_selftest(),
     _NhrHardenCheck = xa_be_x64_nhr_harden_selftest(),
+    _DssNhrCheck = xa_be_x64_dss_nhr_selftest(),
     _WordAbiCheck = xa_word_abi_selftest(),
     AbiVec = xa_be_x64_rt_abi("rt_b_vec"),
     AbiCons = xa_be_x64_rt_abi("rt_b_cons"),

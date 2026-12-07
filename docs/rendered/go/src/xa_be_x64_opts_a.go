@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3412,7 +3412,29 @@ func xaBeX64DssMarkSpan(off any, n any, usedM any) any {
 	}
 }
 
-// Scan IR for all read/address-taken `[rbp + off]` slots; returns `'bail` if any negative-rbp address escapes or is unaligned.
+// Mark the `[rbp - 8q]` save slot of one no-heap-regs header field `q` (`2..6`, `0` = none) in `used-m`.
+// local
+func xaBeX64DssNhrQ(q any, usedM any) any {
+	if ((q >= 2) && (q <= 6)) {
+		return alPut(usedM, alWrap((0 - alWrap(alShl(q, 3)))), true)
+	} else {
+		return usedM
+	}
+}
+
+// Mark the `r12`/`r13` save slots a `push-i` no-heap-regs header `0x5A5A5A00 | (q12 << 4) | q13` declares: on an error
+// trap rt_restore_heap_regs reloads `r12`/`r13` from them, so their saves stay live after the epilogue reload is folded.
+// local
+func xaBeX64DssNhrMark(h any, usedM any) any {
+	if (numberp(h) && ((h & -256) == 1515870720)) {
+		return xaBeX64DssNhrQ((h & 15), xaBeX64DssNhrQ((alShr(h, 4) & 15), usedM))
+	} else {
+		return usedM
+	}
+}
+
+// Scan IR for all read/address-taken `[rbp + off]` slots (including the no-heap-regs header save slots, see
+// xa-be-x64-dss-nhr-mark); returns `'bail` if any negative-rbp address escapes or is unaligned.
 func xaBeX64DssScan(xs any, usedM any) any {
 	if (xs == nil) {
 		return usedM
@@ -3421,6 +3443,8 @@ func xaBeX64DssScan(xs any, usedM any) any {
 		op := alHead(ins)
 		__xar_case_k := op
 		switch __xar_case_k {
+		case 20:
+			return xaBeX64DssScan(alTail(xs), xaBeX64DssNhrMark(nth(1, ins), usedM))
 		case 2, 38, 135, 143:
 			if (nth(2, ins) == 5) {
 				off := nth(3, ins)
