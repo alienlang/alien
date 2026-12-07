@@ -2051,12 +2051,12 @@ func xaAcrFrSeq(cmod0 any, topFn any, fnLblMap0 any, parP any, preemptP any, jit
 		} else {
 			lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
 			hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
-			hfuncs0 := xaAirModFuncs(hmod)
 			modData := xaAirModData(hmod)
-			fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
-			cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
 			dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 			lmod := xaAirOptCompileHmod(nil, hmod)
+			lfuncs := xaAirModFuncs(lmod)
+			fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
+			cmod0b := xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0)
 			return []any{fnLblMap, cmod0b, dataMap, lmod}
 		}
 	}()

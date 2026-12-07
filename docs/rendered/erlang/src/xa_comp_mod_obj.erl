@@ -1428,14 +1428,14 @@ xa_obj_prep_lmod(Forms, Td, LibP, Pfx, HdrPath, ModmapPath, Minos, Sdk, CapsStr,
         true -> error(al_cdr(Lr));
         false -> al_cdr(Lr)
     end,
-    Hfuncs0 = xa_air_mod_funcs(Hmod),
     ModData = xa_air_mod_data(Hmod),
-    FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
-    LamDacc = xa_air_emit_lam_clos_loop(Hfuncs0, FnLblMap, TopFn, xa_cmod_xcmfuns(Cmod0), xa_cmod_xcmdata(Cmod0)),
-    Cmod0b = xa_cmod_upd(Cmod0, ':data', LamDacc),
-    Cmod0p = xa_air_preintern_data_loop(ModData, Cmod0b),
     DataMap = xa_air_build_data_map_loop(ModData, #{}),
     Lmod = xa_air_opt_compile_hmod_opts(nil, Hmod, nil),
+    Lfuncs = xa_air_mod_funcs(Lmod),
+    FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs, FnLblMap0, 0),
+    LamDacc = xa_air_emit_lam_clos_loop(Lfuncs, FnLblMap, TopFn, xa_cmod_xcmfuns(Cmod0), xa_cmod_xcmdata(Cmod0)),
+    Cmod0b = xa_cmod_upd(Cmod0, ':data', LamDacc),
+    Cmod0p = xa_air_preintern_data_loop(ModData, Cmod0b),
     [Cmod0p, Lmod, TopFn, FnLblMap, DataMap, Exps, Exts].
 
 %% Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.

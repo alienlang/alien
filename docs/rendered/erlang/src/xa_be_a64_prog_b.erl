@@ -1210,16 +1210,15 @@ xa_be_a64_build_elf_from_cmod_tgt(Cmod0, Prof) ->
                 true -> error(al_cdr(Lr));
                 false -> al_cdr(Lr)
             end,
-            Hfuncs0 = xa_air_mod_funcs(Hmod),
             ModData = xa_air_mod_data(Hmod),
-            FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
-            LamDacc = xa_air_emit_lam_clos_loop(Hfuncs0, FnLblMap, TopFn, xa_cmod_xcmfuns(Cmod0), xa_cmod_xcmdata(Cmod0)),
-            Cmod0b = xa_be_a64_cmod_set_data(Cmod0, LamDacc),
-            Cmod0p = xa_air_preintern_data_loop(ModData, Cmod0b),
             DataMap = xa_be_a64_build_data_map_loop(ModData, #{}),
             NoInl = ((not (Prof =:= nil orelse Prof =:= [])) orelse (not al_null(xa_cmod_trace_fn(Cmod0)))),
             Lmod = xa_air_opt_compile_hmod_opts(nil, Hmod, NoInl),
             Lfuncs0 = xa_air_mod_funcs(Lmod),
+            FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs0, FnLblMap0, 0),
+            LamDacc = xa_air_emit_lam_clos_loop(Lfuncs0, FnLblMap, TopFn, xa_cmod_xcmfuns(Cmod0), xa_cmod_xcmdata(Cmod0)),
+            Cmod0b = xa_be_a64_cmod_set_data(Cmod0, LamDacc),
+            Cmod0p = xa_air_preintern_data_loop(ModData, Cmod0b),
             Lfuncs = case (Prof =:= nil orelse Prof =:= []) of
                 true -> Lfuncs0;
                 false -> xa_air_attach_prof_fids_loop(Lfuncs0, xa_cmod_xcmfuns(Cmod0p), TopFn, nil)
@@ -1487,18 +1486,18 @@ xa_be_a64_compile_jit_from_cmod(Cmod0, Symalist, Jitvbase) ->
         true -> error(al_cdr(Lr));
         false -> al_cdr(Lr)
     end,
-    Hfuncs0 = xa_air_mod_funcs(Hmod),
     ModData = xa_air_mod_data(Hmod),
-    FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
-    LamDacc = xa_air_emit_lam_clos_loop(Hfuncs0, FnLblMap, TopFn, xa_cmod_xcmfuns(Cmod0), xa_cmod_xcmdata(Cmod0)),
-    Cmod0b = xa_be_a64_cmod_set_data(Cmod0, LamDacc),
     DataMap = xa_be_a64_build_data_map_loop(ModData, #{}),
-    Sb = xa_cmod_sandbox_p(Cmod0b),
+    Sb = xa_cmod_sandbox_p(Cmod0),
     Lmod = case al_truthy(Sb) of
         true -> xa_air_opt_verify_hmod(true, Hmod);
         false -> xa_air_opt_compile_hmod(nil, Hmod)
     end,
-    FSp = xa_air_split_top_fn(xa_air_mod_funcs(Lmod), TopFn, xa_cmod_xcmfuns(Cmod0b), nil, nil),
+    Lfuncs = xa_air_mod_funcs(Lmod),
+    FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs, FnLblMap0, 0),
+    LamDacc = xa_air_emit_lam_clos_loop(Lfuncs, FnLblMap, TopFn, xa_cmod_xcmfuns(Cmod0), xa_cmod_xcmdata(Cmod0)),
+    Cmod0b = xa_be_a64_cmod_set_data(Cmod0, LamDacc),
+    FSp = xa_air_split_top_fn(Lfuncs, TopFn, xa_cmod_xcmfuns(Cmod0b), nil, nil),
     URes = case al_truthy(Sb) of
         true -> xa_be_a64_compile_mod_loop_opts(al_car(FSp), FnLblMap, DataMap, Cmod0b, nil, true, nil);
         false -> xa_be_a64_compile_mod_par(al_car(FSp), FnLblMap, DataMap, Cmod0b, nil, nil)

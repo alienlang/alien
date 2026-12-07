@@ -2927,12 +2927,12 @@ func xaAirM4bStage1UserMtOpts(forms any, capsStr any, shk any, pure any, o2 any,
 		} else {
 			lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
 			hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
-			hfuncs0 := xaAirModFuncs(hmod)
 			modData := xaAirModData(hmod)
-			fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
-			cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
 			dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 			lmod := xaAirOptCompileHmod(nil, hmod)
+			lfuncs := xaAirModFuncs(lmod)
+			fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
+			cmod0b := xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0)
 			return []any{fnLblMap, cmod0b, dataMap, lmod}
 		}
 	}()
@@ -4344,12 +4344,13 @@ func xaAirM4bFinishHmod(cmod0 any, topFn any, prof any, inlineP any, noInl any, 
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	hfuncs0 := xaAirModFuncs(hmod)
 	modData := xaAirModData(hmod)
-	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
-	cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
 	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 	hfuncs1 := func() any { if alTruthy(inlineP) { return xaAirOptHInlineM4bFns(hfuncs0, xaAirOptHInlineBuildDataKinds(modData, map[any]any{})) }; return hfuncs0 }()
 	hmod1 := func() any { if alTruthy(inlineP) { return xaAirMkMod(xaAirModName(hmod), modData, hfuncs1, xaAirModAttrs(hmod)) }; return hmod }()
 	lmod0 := xaAirOptCompileHmodOpts(nil, hmod1, alOr(inlineP, func() any { return noInl }))
+	lfuncs0 := xaAirModFuncs(lmod0)
+	fnLblMap := xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0)
+	cmod0b := xaAirEmitLamClos(lfuncs0, fnLblMap, topFn, cmod0)
 	lmod := func() any {
 		if (prof == nil) {
 			return lmod0
@@ -4357,7 +4358,7 @@ func xaAirM4bFinishHmod(cmod0 any, topFn any, prof any, inlineP any, noInl any, 
 			return xaAirMkMod(
 				xaAirModName(lmod0),
 				xaAirModData(lmod0),
-				xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, nil),
+				xaAirAttachProfFidsLoop(lfuncs0, xaCmodXcmfuns(cmod0b), topFn, nil),
 				xaAirModAttrs(lmod0),
 			)
 		}

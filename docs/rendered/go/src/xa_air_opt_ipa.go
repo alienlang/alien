@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 77 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -198,24 +198,80 @@ func xaAirIpaCallOkP(ins any, vt any) any {
 		(!(alTruthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), vt)))))
 }
 
-// Returns `attrs` without `entry`/`ffi-export` and with `loop-opt` present.
-func xaAirIpaCloneAttrsLoop(attrs any, acc any, hasLo any) any {
-	if (attrs == nil) {
-		if alTruthy(hasLo) {
-			return reverse(acc)
-		} else {
-			return alCons("loop-opt", reverse(acc))
-		}
-	} else if (alEqual(alHead(attrs), "entry") ||
-		alEqual(alHead(attrs), "ffi-export") ||
-		(pairp(alHead(attrs)) &&
-			(alEqual(alHead(alHead(attrs)), "entry") || alEqual(alHead(alHead(attrs)), "ffi-export")))) {
-		return xaAirIpaCloneAttrsLoop(alTail(attrs), acc, hasLo)
-	} else if (alEqual(alHead(attrs), "loop-opt") ||
-		(pairp(alHead(attrs)) && alEqual(alHead(alHead(attrs)), "loop-opt"))) {
-		return xaAirIpaCloneAttrsLoop(alTail(attrs), alCons(alHead(attrs), acc), true)
+// Returns the originating source function name of `fn`, preserving any existing `ipa-owner` attribute.
+func xaAirIpaOriginName(fn any) any {
+	a := xaAirVGetAttr(xaAirFnAttrs(fn), "ipa-owner")
+	if (pairp(a) && stringp(alTail(a))) {
+		return alTail(a)
 	} else {
-		return xaAirIpaCloneAttrsLoop(alTail(attrs), alCons(alHead(attrs), acc), hasLo)
+		return xaAirFnName(fn)
+	}
+}
+
+// Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone.
+func xaAirIpaStripCloneAttrs(attrs any, acc any) any {
+	if (attrs == nil) {
+		return reverse(acc)
+	} else if alTruthy(func() any {
+		a := alHead(attrs)
+		return alOr(
+			alEqual(a, "entry"),
+			func() any {
+				return alOr(
+					alEqual(a, "ffi-export"),
+					func() any {
+						return alAnd(
+							pairp(a),
+							func() any {
+								return func() any {
+									k := alStr(alHead(a))
+									return (alEqual(k, "entry") || alEqual(k, "ffi-export") || alEqual(k, "ipa-owner"))
+								}()
+							},
+						)
+					},
+				)
+			},
+		)
+	}()) {
+		return xaAirIpaStripCloneAttrs(alTail(attrs), acc)
+	} else {
+		return xaAirIpaStripCloneAttrs(alTail(attrs), alCons(alHead(attrs), acc))
+	}
+}
+
+// Builds clone function attributes from `attrs`, `caller-attrs`, and originating source name `own`:
+// strips `entry`/`ffi-export`, copies `loop-opt`/`no-loop-vec`/`acr-preempt` from `caller-attrs`, and attaches `ipa-owner`.
+func xaAirIpaCloneAttrs(attrs any, callerAttrs any, own any) any {
+	base := xaAirIpaStripCloneAttrs(attrs, nil)
+	a1 := func() any { if alTruthy(xaAirOptLicmTagP(base, "loop-opt")) { return base }; return alCons("loop-opt", base) }()
+	a2 := func() any {
+		if (alTruthy(xaAirOptLicmTagP(callerAttrs, "no-loop-vec")) &&
+			(!(alTruthy(xaAirOptLicmTagP(a1, "no-loop-vec"))))) {
+			return alCons("no-loop-vec", a1)
+		} else {
+			return a1
+		}
+	}()
+	a3 := func() any {
+		if (alTruthy(xaAirOptLicmTagP(callerAttrs, "acr-preempt")) &&
+			(!(alTruthy(xaAirOptLicmTagP(a2, "acr-preempt"))))) {
+			return alCons("acr-preempt", a2)
+		} else {
+			return a2
+		}
+	}()
+	return alCons([]any{alSym("ipa-owner"), own}, a3)
+}
+
+// Drops any `(bmask ...)` attribute from `attrs` (argument positions change when HOF calls are specialized).
+func xaAirIpaDropBmask(attrs any, acc any) any {
+	if (attrs == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(attrs)) && alEqual(alStr(alHead(alHead(attrs))), "bmask")) {
+		return xaAirIpaDropBmask(alTail(attrs), acc)
+	} else {
+		return xaAirIpaDropBmask(alTail(attrs), alCons(alHead(attrs), acc))
 	}
 }
 
@@ -879,7 +935,7 @@ func xaAirIpaHofRwInsts(insts any, i int64, n int64, b int64, sites any, lamTgt 
 					alCons([]any{alSym("imm-sym"), newName}, xaAppendFast(capVars, xaAirSroaDropNth(alTail(args), idx, nil))),
 					xaAirInstFacts(ins),
 					xaAirInstSrc(ins),
-					xaAirInstAttrs(ins),
+					xaAirIpaDropBmask(xaAirInstAttrs(ins), nil),
 				)
 			} else {
 				return ins
@@ -958,7 +1014,7 @@ func xaAirIpaHofRwBlks(blocks any, b int64, nb int64, blkidx any, entryName any,
 }
 
 // Clones `hof` specialized for parameter `idx` -> direct calls to `lam-tgt` with `ncaps` leading capture params.
-func xaAirIpaHofClone(hof any, idx int64, newName any, lamTgt any, ncaps int64, an any) any {
+func xaAirIpaHofClone(hof any, idx int64, newName any, lamTgt any, ncaps int64, an any, callerAttrs any) any {
 	blocks := xaAirFnBlocks(hof)
 	nb := alLen(blocks)
 	blkidx := xaAirFnBlkidx(hof)
@@ -988,7 +1044,7 @@ func xaAirIpaHofClone(hof any, idx int64, newName any, lamTgt any, ncaps int64, 
 		nil,
 	)
 	nparams := xaAppendFast(pre, xaAirSroaDropNth(xaAirFnParams(hof), idx, nil))
-	nattrs := xaAirIpaCloneAttrsLoop(xaAirFnAttrs(hof), nil, nil)
+	nattrs := xaAirIpaCloneAttrs(xaAirFnAttrs(hof), callerAttrs, xaAirIpaOriginName(hof))
 	return xaAirOptRebuildFn(
 		xaAirMkFn(
 			newName,
@@ -1045,7 +1101,7 @@ func xaAirIpaPickHofArg(cargs any, idx int64, caller any, hof any, fm any) any {
 
 // Obtains or builds the unpacked lambda target for `(lam-name lfn nc)` in HOF pass state `st`.
 // State `st` is `(fm lam-cache hof-cache per-cnt tot-cnt next-id new-fns)`. Returns `(tgt-name . st2)` or nil.
-func xaAirIpaGetLamTgt(lname any, lfn any, nc int64, st any) any {
+func xaAirIpaGetLamTgt(lname any, lfn any, nc int64, callerAttrs any, st any) any {
 	if (nc == 0) {
 		return alCons(lname, st)
 	} else {
@@ -1072,7 +1128,7 @@ func xaAirIpaGetLamTgt(lname any, lfn any, nc int64, st any) any {
 					xaAirFnValtbl(ef0),
 					xaAirFnValord(ef0),
 					xaAirFnBlkidx(ef0),
-					xaAirIpaCloneAttrsLoop(xaAirFnAttrs(ef0), nil, nil),
+					xaAirIpaCloneAttrs(xaAirFnAttrs(ef0), callerAttrs, xaAirIpaOriginName(lfn)),
 				)
 				st2 := []any{
 					alPut(nth(0, st), enm, ef),
@@ -1091,7 +1147,7 @@ func xaAirIpaGetLamTgt(lname any, lfn any, nc int64, st any) any {
 
 // Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
 // Returns `(spec-name . st2)` or nil.
-func xaAirIpaGetHofSpec(hof any, idx int64, lname any, lfn any, nc int64, an any, st any) any {
+func xaAirIpaGetHofSpec(hof any, idx int64, lname any, lfn any, nc int64, an any, callerAttrs any, st any) any {
 	hname := xaAirFnName(hof)
 	hcache := nth(2, st)
 	hkey := alCat(hname, alCat("x01", alCat(alStr(idx), alCat("x01", alCat(lname, alCat("x01", alStr(nc)))))))
@@ -1104,7 +1160,7 @@ func xaAirIpaGetHofSpec(hof any, idx int64, lname any, lfn any, nc int64, an any
 		if ((pc >= 4) || (tc >= 24)) {
 			return nil
 		} else {
-			lr := xaAirIpaGetLamTgt(lname, lfn, nc, st)
+			lr := xaAirIpaGetLamTgt(lname, lfn, nc, callerAttrs, st)
 			if (lr == nil) {
 				return nil
 			} else {
@@ -1113,7 +1169,7 @@ func xaAirIpaGetHofSpec(hof any, idx int64, lname any, lfn any, nc int64, an any
 				fr := xaAirIpaFreshName("hof", nth(5, st1), nth(0, st1))
 				snm := alHead(fr)
 				nid := alTail(fr)
-				sfn := xaAirIpaHofClone(hof, idx, snm, ltgt, nc, an)
+				sfn := xaAirIpaHofClone(hof, idx, snm, ltgt, nc, an, callerAttrs)
 				st2 := []any{
 					alPut(nth(0, st1), snm, sfn),
 					nth(1, st1),
@@ -1170,6 +1226,7 @@ func xaAirIpaHofRwCall(ins any, caller any, callerCaps any, st any) any {
 					nth(2, pick),
 					nth(4, pick),
 					nth(5, pick),
+					xaAirFnAttrs(caller),
 					st,
 				)
 				if (sr == nil) {
@@ -1183,7 +1240,7 @@ func xaAirIpaHofRwCall(ins any, caller any, callerCaps any, st any) any {
 						nargs,
 						xaAirInstFacts(ins),
 						xaAirInstSrc(ins),
-						xaAirInstAttrs(ins),
+						xaAirIpaDropBmask(xaAirInstAttrs(ins), nil),
 					)
 					return []any{nins, alTail(sr), true}
 				}
@@ -1234,6 +1291,7 @@ func xaAirIpaHofRwTail(term any, caller any, callerCaps any, st any) any {
 						nth(2, pick),
 						nth(4, pick),
 						nth(5, pick),
+						xaAirFnAttrs(caller),
 						st,
 					)
 					if (sr == nil) {
@@ -1397,13 +1455,13 @@ func xaAirIpaHofCaller(fn any, st any) any {
 	}
 }
 
-// Iterates Pass A across all module functions, returning rewritten funcs + newly cloned HOF/lambda helpers.
+// Iterates Pass A across all module functions, returning `(funcs . final-st)`.
 func xaAirIpaSpecHofLoop(fs any, orig any, st any, acc any, chg any) any {
 	if (fs == nil) {
 		if (!alTruthy(chg)) {
-			return orig
+			return alCons(orig, st)
 		} else {
-			return xaAppendFast(reverse(acc), reverse(nth(6, st)))
+			return alCons(xaAppendFast(reverse(acc), reverse(nth(6, st))), st)
 		}
 	} else {
 		fn := alHead(fs)
@@ -1419,17 +1477,19 @@ func xaAirIpaSpecHofLoop(fs any, orig any, st any, acc any, chg any) any {
 	}
 }
 
-// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds for nested HOFs).
+// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 func xaAirIpaSpecHof(funcs any, dataKinds any) any {
 	fm := xaAirSroaFnMap(funcs, map[any]any{})
 	st := []any{fm, map[any]any{}, map[any]any{}, map[any]any{}, 0, 0, nil}
-	r1 := xaAirIpaSpecHofLoop(funcs, funcs, st, nil, nil)
+	p1 := xaAirIpaSpecHofLoop(funcs, funcs, st, nil, nil)
+	r1 := alHead(p1)
+	st1 := alTail(p1)
 	if alEq(r1, funcs) {
 		return funcs
 	} else {
 		fm2 := xaAirSroaFnMap(r1, map[any]any{})
-		st2 := []any{fm2, map[any]any{}, map[any]any{}, map[any]any{}, 0, 0, nil}
-		return xaAirIpaSpecHofLoop(r1, r1, st2, nil, nil)
+		st2 := []any{fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), nil}
+		return alHead(xaAirIpaSpecHofLoop(r1, r1, st2, nil, nil))
 	}
 }
 
@@ -1738,10 +1798,10 @@ func xaAirIpaRetCloneBlks(blocks any, b int64, nb int64, rmap any, acc any) any 
 }
 
 // Clones `fn` into an unboxed multi-return function `new-name` returning `ftys`.
-func xaAirIpaRetClone(fn any, newName any, ftys any, rmap any) any {
+func xaAirIpaRetClone(fn any, newName any, ftys any, rmap any, callerAttrs any) any {
 	blocks := xaAirFnBlocks(fn)
 	nblks := xaAirIpaRetCloneBlks(blocks, 0, alLen(blocks), rmap, nil)
-	nattrs := xaAirIpaCloneAttrsLoop(xaAirFnAttrs(fn), nil, nil)
+	nattrs := xaAirIpaCloneAttrs(xaAirFnAttrs(fn), callerAttrs, xaAirIpaOriginName(fn))
 	return xaAirOptRebuildFn(
 		xaAirMkFn(
 			newName,
@@ -1918,7 +1978,7 @@ func xaAirIpaEmitRecon(shape any, rDst any, fvars any, src any, used any, cnt in
 }
 
 // Obtains or builds the unboxed multi-return clone of `helper` in state `st = (fm ret-info rcache tot next-id new-fns)`.
-func xaAirIpaGetRetSpec(hname any, hfn any, info any, st any) any {
+func xaAirIpaGetRetSpec(hname any, hfn any, info any, callerAttrs any, st any) any {
 	rcache := nth(2, st)
 	hit := alGet(rcache, hname)
 	if (!(hit == nil)) {
@@ -1929,7 +1989,7 @@ func xaAirIpaGetRetSpec(hname any, hfn any, info any, st any) any {
 		fr := xaAirIpaFreshName("ret", nth(4, st), nth(0, st))
 		snm := alHead(fr)
 		nid := alTail(fr)
-		sfn := xaAirIpaRetClone(hfn, snm, nth(1, info), nth(2, info))
+		sfn := xaAirIpaRetClone(hfn, snm, nth(1, info), nth(2, info), callerAttrs)
 		st2 := []any{
 			alPut(nth(0, st), snm, sfn),
 			nth(1, st),
@@ -2002,7 +2062,7 @@ func xaAirIpaRetCallerInsts(insts any, i int64, n int64, caller any, callerCaps 
 				chg,
 			)
 		} else {
-			sr := xaAirIpaGetRetSpec(hname, hfn, info, st)
+			sr := xaAirIpaGetRetSpec(hname, hfn, info, xaAirFnAttrs(caller), st)
 			if (sr == nil) {
 				return xaAirIpaRetCallerInsts(
 					insts,
@@ -2210,7 +2270,8 @@ func xaAirIpaStSrcB() any {
 	return alCat("  (func mk_pt_loop ((a i64) (b i64)) -> (val)\n", lo, "    (block entry ((a i64) (b i64))\n      (jump lp a b (i 2)))\n", "    (block lp ((x i64) (y i64) (k i64))\n      (attrs loop-header)\n", "      (= (z b1) (l.eq k (i 0)))\n      (br z dn bd))\n", "    (block bd ()\n      (= (x1 i64) (l.add x (i 1)))\n      (= (y1 i64) (l.add y (i 2)))\n", "      (= (k1 i64) (l.sub k (i 1)))\n      (jump lp x1 y1 k1))\n", "    (block dn ()\n      (= (s val) (h.const (sym __struct_pt)))\n", "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n", "      (l.store (type i64) p (i 16) x)\n      (l.store (type i64) p (i 24) y)\n", "      (= (r val) (l.tag p (i 5)))\n      (ret r)))\n", "  (func mk_pair_loop ((a val) (b val)) -> (val)\n", lo, "    (block entry ((a val) (b val))\n      (jump lp a b (i 1)))\n", "    (block lp ((x val) (y val) (k i64))\n      (attrs loop-header)\n", "      (= (z b1) (l.eq k (i 0)))\n      (br z dn bd))\n", "    (block bd ()\n      (= (k1 i64) (l.sub k (i 1)))\n      (jump lp y x k1))\n", "    (block dn ()\n      (= (c val) (h.cons x y))\n      (ret c)))\n", "  (func mk_mixed ((f b1) (a val) (b val)) -> (val)\n", lo, "    (block entry ((f b1) (a val) (b val))\n      (br f t1 t2))\n", "    (block t1 ()\n      (= (c val) (h.cons a b))\n      (ret c))\n", "    (block t2 ()\n      (= (v val) (h.vec.new a b))\n      (ret v)))\n", "  (func use_pt ((a i64) (b i64)) -> (val)\n", lo, "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n", "      (= (x i64) (l.load (type i64) r (i 11)))\n      (= (y i64) (l.load (type i64) r (i 19)))\n", "      (= (z i64) (l.add x y))\n      (= (zv val) (l.fix.word z))\n      (ret zv)))\n", "  (func use_pair ((a val) (b val)) -> (val)\n", lo, "    (block entry ((a val) (b val))\n      (= (r val) (call (sym mk_pair_loop) a b))\n", "      (= (x val) (h.car r))\n      (ret x)))\n", "  (func use_pt_esc ((a i64) (b i64)) -> (val)\n", lo, "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n      (ret r)))\n", "  (func use_pt_noattr ((a i64) (b i64)) -> (val)\n", nolo, "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n", "      (= (x i64) (l.load (type i64) r (i 11)))\n      (= (xv val) (l.fix.word x))\n      (ret xv)))\n", "  (func use_mixed ((f b1) (a val) (b val)) -> (val)\n", lo, "    (block entry ((f b1) (a val) (b val))\n      (= (r val) (call (sym mk_mixed) f a b))\n      (ret r))))\n")
 }
 
-// Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, and AIR verifier.
+// Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, `ipa-owner`,
+// mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier.
 // Returns nil on success or a list of failing check names.
 func xaAirIpaSelftest() any {
 	pr := xaAirParseStr(alCat("(air-module st_ipa\n", alCat(xaAirIpaStSrcA(), xaAirIpaStSrcB())))
@@ -2224,6 +2285,11 @@ func xaAirIpaSelftest() any {
 		m := xaAirMkMod(xaAirModName(m0), xaAirModData(m0), f3, xaAirModAttrs(m0))
 		v0 := xaAirVerifyMod(m0)
 		v1 := xaAirVerifyMod(m)
+		h1 := xaAirOptLicmStFindFn(m, "__ipa_hof_1")
+		l0 := xaAirOptLicmStFindFn(m, "__ipa_lam_0")
+		r0 := xaAirOptLicmStFindFn(m, "__ipa_ret_0")
+		ma := xaAirIpaCloneAttrs([]any{"entry"}, []any{"loop-opt", "no-loop-vec", "acr-preempt"}, "orig_fn")
+		bm := xaAirIpaDropBmask([]any{[]any{"bmask", 3}, []any{"pure", true}}, nil)
 		return xaAirOptLicmStFails(
 			[]any{
 				xaAirOptLicmStCheck((!(alHead(v0) == nil)), "ipa-fixture-verify"),
@@ -2259,6 +2325,39 @@ func xaAirIpaSelftest() any {
 					"ipa-ret-noattr-untouched",
 				),
 				xaAirOptLicmStCheck((xaAirOptLicmStFindFn(m, "__ipa_ret_2") == nil), "ipa-ret-mixed-not-cloned"),
+				xaAirOptLicmStCheck(
+					((!(h1 == nil)) &&
+						alEqual(xaAirVGetAttr(xaAirFnAttrs(h1), "ipa-owner"), alCons(true, "hof_loop")) &&
+						(!(l0 == nil)) &&
+						alEqual(xaAirVGetAttr(xaAirFnAttrs(l0), "ipa-owner"), alCons(true, "lam_cap")) &&
+						(!(r0 == nil)) &&
+						alEqual(xaAirVGetAttr(xaAirFnAttrs(r0), "ipa-owner"), alCons(true, "mk_pt_loop"))),
+					"ipa-owner-attrs",
+				),
+				xaAirOptLicmStCheck(
+					alAnd(
+						xaAirOptLicmTagP(ma, "loop-opt"),
+						func() any {
+							return alAnd(
+								xaAirOptLicmTagP(ma, "no-loop-vec"),
+								func() any {
+									return alAnd(
+										xaAirOptLicmTagP(ma, "acr-preempt"),
+										func() any {
+											return ((!(alTruthy(xaAirOptLicmTagP(ma, "entry")))) &&
+												alEqual(xaAirVGetAttr(ma, "ipa-owner"), alCons(true, "orig_fn")))
+										},
+									)
+								},
+							)
+						},
+					),
+					"ipa-clone-mode-attrs",
+				),
+				xaAirOptLicmStCheck(
+					((xaAirVGetAttr(bm, "bmask") == nil) && (!(xaAirVGetAttr(bm, "pure") == nil))),
+					"ipa-drop-bmask",
+				),
 			},
 			nil,
 		)

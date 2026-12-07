@@ -846,13 +846,14 @@ func xaAcrCFrontLower(cmod0 any, topFn any, fnLblMap0 any, parP any) any {
 	} else {
 		lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
 		hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
-		hfuncs0 := xaAirModFuncs(hmod)
-		fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
+		lmod := xaAirOptCompileHmod(nil, hmod)
+		lfuncs := xaAirModFuncs(lmod)
+		fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
 		return []any{
 			fnLblMap,
-			xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0),
+			xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0),
 			xaAirBuildDataMapLoop(xaAirModData(hmod), map[any]any{}),
-			xaAirOptCompileHmod(nil, hmod),
+			lmod,
 		}
 	}
 }

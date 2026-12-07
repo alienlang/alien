@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 152 fns, 0 structs | 27 effectful]
+# [Alien pure view (python) | 153 fns, 0 structs | 27 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2157,6 +2157,18 @@ def xa_air_lam_owner(fname):
     else:
         return None
 
+# Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda name.
+def xa_air_fn_bt_owner(afn):
+    a = xa_air_v_get_attr(xa_air_fn_attrs(afn), "ipa-owner")
+    io = (tail(a) if (pairp(a) and stringp(tail(a))) else None)
+    lo = (xa_air_lam_owner(io) if (not (io is None)) else None)
+    if stringp(lo):
+        return lo
+    elif stringp(io):
+        return io
+    else:
+        return xa_air_lam_owner(xa_air_fn_name(afn))
+
 # Assign `(xfn_lam_*, xclo_lam_*, arity)` entries in `fn-lbl-map` for lambda functions lifted by AIR lowering.
 def xa_air_reg_lifted_lams_pfx_loop(funcs, fn_lbl_map, objpfx, idx):
     if (funcs is None):
@@ -2165,7 +2177,7 @@ def xa_air_reg_lifted_lams_pfx_loop(funcs, fn_lbl_map, objpfx, idx):
         afn = head(funcs)
         fname = xa_air_fn_name(afn)
         if (xa_sb_get(fname, fn_lbl_map) is None):
-            owner = xa_air_lam_owner(fname)
+            owner = xa_air_fn_bt_owner(afn)
             ohit = (None if (owner is None) else xa_sb_get(owner, fn_lbl_map))
             ofid = (nth(3, tail(ohit)) if ((not (ohit is None)) and pairp(tail(tail(tail(tail(ohit)))))) else None)
             flbl = xa_cat3(objpfx, "xfn_lam_", str(idx))

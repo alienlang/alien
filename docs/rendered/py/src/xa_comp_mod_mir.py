@@ -924,7 +924,8 @@ def xa_air_split_top_fn(funcs, top_fn, funs, non_acc, top_acc):
         return cons(reverse(non_acc), reverse(top_acc))
     else:
         afn = head(funcs)
-        if al_truthy(xa_air_top_fn_p(xa_air_fn_name(afn), top_fn, funs)):
+        if (al_truthy(xa_air_top_fn_p(xa_air_fn_name(afn), top_fn, funs)) or
+            al_equal(xa_air_fn_bt_owner(afn), top_fn)):
             return xa_air_split_top_fn(tail(funcs), top_fn, funs, non_acc, cons(afn, top_acc))
         else:
             return xa_air_split_top_fn(tail(funcs), top_fn, funs, cons(afn, non_acc), top_acc)

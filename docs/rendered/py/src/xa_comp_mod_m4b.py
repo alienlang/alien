@@ -2363,21 +2363,24 @@ def xa_air_m4b_stage1_user_mt_opts(forms, caps_str, shk, pure, o2, mt_opts, pree
                 (
                     lambda hmod:
                         (
-                            lambda hfuncs0:
+                            lambda mod_data:
                                 (
-                                    lambda mod_data:
+                                    lambda data_map:
                                         (
-                                            lambda fn_lbl_map:
+                                            lambda lmod:
                                                 (
-                                                    lambda cmod0b:
+                                                    lambda lfuncs:
                                                         (
-                                                            lambda data_map:
-                                                                (lambda lmod: [fn_lbl_map, cmod0b, data_map, lmod])(xa_air_opt_compile_hmod(None, hmod))
-                                                        )(xa_air_build_data_map_loop(mod_data, {}))
-                                                )(xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0))
-                                        )(xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0))
-                                )(xa_air_mod_data(hmod))
-                        )(xa_air_mod_funcs(hmod))
+                                                            lambda fn_lbl_map:
+                                                                (
+                                                                    lambda cmod0b:
+                                                                        [fn_lbl_map, cmod0b, data_map, lmod]
+                                                                )(xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0))
+                                                        )(xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0))
+                                                )(xa_air_mod_funcs(lmod))
+                                        )(xa_air_opt_compile_hmod(None, hmod))
+                                )(xa_air_build_data_map_loop(mod_data, {}))
+                        )(xa_air_mod_data(hmod))
                 )((raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr)))
         )(xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None]))
     )
@@ -3584,8 +3587,6 @@ def xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod):
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     hfuncs0 = xa_air_mod_funcs(hmod)
     mod_data = xa_air_mod_data(hmod)
-    fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
-    cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0)
     data_map = xa_air_build_data_map_loop(mod_data, {})
     hfuncs1 = (
         xa_air_opt_h_inline_m4b_fns(hfuncs0, xa_air_opt_h_inline_build_data_kinds(mod_data, {}))
@@ -3598,13 +3599,16 @@ def xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod):
         else hmod
     )
     lmod0 = xa_air_opt_compile_hmod_opts(None, hmod1, (inline_p if al_truthy(inline_p) else no_inl))
+    lfuncs0 = xa_air_mod_funcs(lmod0)
+    fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, 0)
+    cmod0b = xa_air_emit_lam_clos(lfuncs0, fn_lbl_map, top_fn, cmod0)
     lmod = (
         lmod0
         if (prof is None)
         else xa_air_mk_mod(
             xa_air_mod_name(lmod0),
             xa_air_mod_data(lmod0),
-            xa_air_attach_prof_fids_loop(xa_air_mod_funcs(lmod0), xa_cmod_xcmfuns(cmod0b), top_fn, None),
+            xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0b), top_fn, None),
             xa_air_mod_attrs(lmod0)
         )
     )
