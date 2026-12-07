@@ -140,12 +140,14 @@
                           -1 0.0 0.0)))))))
 
   ;; Rejects nonfinite or numerically singular pivots relative to the input column's scale.
+  ;; Elimination noise on an exactly singular (ungrounded) matrix grows like n*eps, hence 32*n*eps.
   (def- invert ((work !f64-vec) (q !f64-vec) (y f64-vec) (n i64) (k i64)) -> (r/Result f64-vec str)
     (if (fx= k n) (r/Ok work)
       (let* ((w (fx* 2 n)) (p (pivot work (fx* k w) (fx* n w) w k (fx* k w) 0.0))
              (o (fx* 2 (fx+ (pivot y 0 (fx* n n) n k 0 0.0) k))) (zi (fx* 2 (fx+ p k)))
              (x (f64-vec-ref work zi)) (v0 (f64-vec-ref work (fx+ zi 1))) (m (num/max-f (num/abs x) (num/abs v0)))
-             (floor (f64* 1e-15 (num/max-f (num/abs (f64-vec-ref y o)) (num/abs (f64-vec-ref y (fx+ o 1))))))
+             (floor (f64* (f64* 7.105427357601002e-15 (f64 n))
+                      (num/max-f (num/abs (f64-vec-ref y o)) (num/abs (f64-vec-ref y (fx+ o 1))))))
              (row (fx* 2 (fx* k w))) (stride (fx* 2 w)) (off (fx* 2 k)))
         (cond
           ((not (and (num/finite? x) (num/finite? v0))) (r/Err "power: nonfinite sequence pivot"))
