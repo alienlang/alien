@@ -6114,8 +6114,9 @@ function xaBeX64XsDepBreak(xs: unknown, prev: unknown, acc: unknown): unknown {
 }
 
 /**
- * Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` so `<` and `>` share one
- * predictable `jne` and `jb` only fires on NaN (0% taken on finite floats), also dropping `jmp Lt` when `Lt` follows.
+ * Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` (dropping `jmp Lt` when `Lt`
+ * follows), or to the 2-branch `jne Lf; jae Lt` when `Lf:` is the immediate fallthrough label, so `<` and `>` share
+ * one predictable `jne` and the carry branch only fires on NaN (0% taken on finite floats).
  */
 // local
 function xaBeX64FcmpBrOpt(xs: unknown, acc: unknown): unknown {
@@ -6142,7 +6143,7 @@ function xaBeX64FcmpBrOpt(xs: unknown, acc: unknown): unknown {
         const a1 = cons([5n, "b", lf], cons([5n, "ne", lf], acc));
         return xaBeX64FcmpBrOpt(r3, (al_truthy(fallT) ? a1 : cons([7n, lt], a1)));
       } else if (((head(i2) === 0n) && al_equal(nth(1n, i2), lf))) {
-        return xaBeX64FcmpBrOpt(r2, cons([7n, lt], cons([5n, "b", lf], cons([5n, "ne", lf], acc))));
+        return xaBeX64FcmpBrOpt(r2, cons([5n, "ae", lt], cons([5n, "ne", lf], acc)));
       } else {
         return xaBeX64FcmpBrOpt(r1, cons(i0, acc));
       }

@@ -2886,8 +2886,9 @@
           (xa-be-x64-xs-dep-break (cdr xs) ins (cons ins (cons (list 168 d d) acc))))
         (xa-be-x64-xs-dep-break (cdr xs) ins (cons ins acc))))))
 
-;; Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` so `<` and `>` share one
-;; predictable `jne` and `jb` only fires on NaN (0% taken on finite floats), also dropping `jmp Lt` when `Lt` follows.
+;; Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` (dropping `jmp Lt` when `Lt`
+;; follows), or to the 2-branch `jne Lf; jae Lt` when `Lf:` is the immediate fallthrough label, so `<` and `>` share
+;; one predictable `jne` and the carry branch only fires on NaN (0% taken on finite floats).
 (def- xa-be-x64-fcmp-br-opt (xs acc)
   (if (null xs)
     (reverse acc)
@@ -2910,7 +2911,7 @@
                (xa-be-x64-fcmp-br-opt r3 (if fall-t a1 (cons (list 7 lt) a1)))))
             ((and (fx= (car i2) 0) (equal (nth 1 i2) lf))
              (xa-be-x64-fcmp-br-opt r2
-               (cons (list 7 lt) (cons (list 5 "b" lf) (cons (list 5 "ne" lf) acc)))))
+               (cons (list 5 "ae" lt) (cons (list 5 "ne" lf) acc))))
             (t (xa-be-x64-fcmp-br-opt r1 (cons i0 acc)))))
         (xa-be-x64-fcmp-br-opt r1 (cons i0 acc))))))
 
