@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 260 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -476,8 +476,66 @@ func xaAirRaParcopyEmitMov(dst any, src any, memTmp any, acc any) any {
 	}
 }
 
-// Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded steps.
-func xaAirRaParcopyLoop(rem any, cycleTmp any, memTmp any, slotCycleTmp any, steps any, maxSteps any, acc any) any {
+// The pending copy of `rem` reading location `loc`, or nil.
+func xaAirRaParcopyReader(rem any, loc any) any {
+	if (rem == nil) {
+		return nil
+	} else if alEqual(alTail(alHead(rem)), loc) {
+		return alHead(rem)
+	} else {
+		return xaAirRaParcopyReader(alTail(rem), loc)
+	}
+}
+
+// True when the cycle from copy `p` (each destination read by the next pending copy, back to `p0`, at most `k` steps)
+// holds a slot-to-slot copy, or is no simple cycle, so the memory temp `r11` cannot hold its broken value.
+func xaAirRaParcopyCycleM2mP(rem any, p0 any, p any, k any) any {
+	nx := xaAirRaParcopyReader(rem, alHead(p))
+	if ((nx == nil) || (k <= 0)) {
+		return true
+	} else if (alTruthy(xaAirRaParcopySlotP(alHead(p))) && alTruthy(xaAirRaParcopySlotP(alTail(p)))) {
+		return true
+	} else if alEqual(alHead(nx), alHead(p0)) {
+		return nil
+	} else {
+		return xaAirRaParcopyCycleM2mP(rem, p0, nx, alWrap((k - 1)))
+	}
+}
+
+// The first register of `rtmps` (`(reg . free-p)`) that may break the cycle through pending copy `p0` (all pending
+// copies lie on simple cycles when none is ready): a free register (no memory move uses it) always, the memory temp
+// only for a cycle without a slot-to-slot copy, since only that cycle's copies run while it holds the broken value.
+// `m2m` is 'unknown until the cycle is walked; nil when no register may.
+func xaAirRaParcopyPickRtmp(rem any, p0 any, rtmps any, m2m any) any {
+	if (rtmps == nil) {
+		return nil
+	} else if alTruthy(alTail(alHead(rtmps))) {
+		return alHead(alHead(rtmps))
+	} else if alEq(m2m, alSym("unknown")) {
+		return xaAirRaParcopyPickRtmp(rem, p0, rtmps, xaAirRaParcopyCycleM2mP(rem, p0, p0, xaListLen(rem)))
+	} else if (!alTruthy(m2m)) {
+		return alHead(alHead(rtmps))
+	} else {
+		return xaAirRaParcopyPickRtmp(rem, p0, alTail(rtmps), m2m)
+	}
+}
+
+// True when a copy of `copies` reads or writes location `loc`.
+func xaAirRaParcopyTouchesP(copies any, loc any) any {
+	if (copies == nil) {
+		return nil
+	} else if (alEqual(alHead(alHead(copies)), loc) || alEqual(alTail(alHead(copies)), loc)) {
+		return true
+	} else {
+		return xaAirRaParcopyTouchesP(alTail(copies), loc)
+	}
+}
+
+// Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded
+// steps. The cycle to break is the one through a slot destination when `slot-cycle-tmp` (x64 scratch-slot) is set
+// and one exists, else the first pending copy's; its temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when
+// one may, else `slot-cycle-tmp` at that slot or `cycle-tmp` (A64 x16 while x17 moves mem-to-mem, or fp/simd temps).
+func xaAirRaParcopyLoop(rem any, cycleTmp any, memTmp any, slotCycleTmp any, rtmps any, steps any, maxSteps any, acc any) any {
 	if (rem == nil) {
 		return reverse(acc)
 	} else if (steps >= maxSteps) {
@@ -492,25 +550,43 @@ func xaAirRaParcopyLoop(rem any, cycleTmp any, memTmp any, slotCycleTmp any, ste
 				cycleTmp,
 				memTmp,
 				slotCycleTmp,
+				rtmps,
 				alWrap((steps + 1)),
 				maxSteps,
 				xaAirRaParcopyEmitMov(alHead(p), alTail(p), memTmp, acc),
 			)
 		} else {
-			slotP := xaAirRaParcopyFindSlotPair(rem)
-			useSlotBreak := ((!(slotP == nil)) && (!(slotCycleTmp == nil)))
-			p0 := func() any { if alTruthy(useSlotBreak) { return slotP }; return alHead(rem) }()
+			slotP := func() any { if (slotCycleTmp == nil) { return nil }; return xaAirRaParcopyFindSlotPair(rem) }()
+			p0 := func() any { if (slotP == nil) { return alHead(rem) }; return slotP }()
+			rt := xaAirRaParcopyPickRtmp(rem, p0, rtmps, alSym("unknown"))
 			d0 := alHead(p0)
-			ctmp := func() any { if alTruthy(useSlotBreak) { return slotCycleTmp }; return cycleTmp }()
+			ctmp := func() any {
+				if (!(rt == nil)) {
+					return rt
+				} else if (!(slotP == nil)) {
+					return slotCycleTmp
+				} else {
+					return cycleTmp
+				}
+			}()
 			nrem := xaAirRaParcopyRewriteSrc(rem, d0, ctmp, nil)
 			acc1 := xaAirRaParcopyEmitMov(ctmp, d0, memTmp, acc)
-			return xaAirRaParcopyLoop(nrem, cycleTmp, memTmp, slotCycleTmp, alWrap((steps + 1)), maxSteps, acc1)
+			return xaAirRaParcopyLoop(
+				nrem,
+				cycleTmp,
+				memTmp,
+				slotCycleTmp,
+				rtmps,
+				alWrap((steps + 1)),
+				maxSteps,
+				acc1,
+			)
 		}
 	}
 }
 
 // Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
-func xaAirRaParcopyRunPart(part any, cycleTmp any, memTmp any, slotCycleTmp any) any {
+func xaAirRaParcopyRunPart(part any, cycleTmp any, memTmp any, slotCycleTmp any, rtmps any) any {
 	if (part == nil) {
 		return nil
 	} else {
@@ -519,6 +595,7 @@ func xaAirRaParcopyRunPart(part any, cycleTmp any, memTmp any, slotCycleTmp any)
 			cycleTmp,
 			memTmp,
 			slotCycleTmp,
+			rtmps,
 			0,
 			alWrap((4 * alWrap((1 + xaListLen(part))))),
 			nil,
@@ -526,13 +603,33 @@ func xaAirRaParcopyRunPart(part any, cycleTmp any, memTmp any, slotCycleTmp any)
 	}
 }
 
-// Top-level parallel-copy resolver validating inputs, partitioning GPR vs FP/SIMD copies, and emitting mem-to-mem-free moves.
+// Top-level parallel-copy resolver without frame facts (xa-air-ra-resolve-parcopy-fp).
 func xaAirRaResolveParcopy(copies any, tmpReg any) any {
+	return xaAirRaResolveParcopyFp(copies, tmpReg, nil)
+}
+
+// Validates, partitions GPR vs FP/SIMD copies and emits mem-to-mem-free moves. x86-64 GPR cycles break through `r11`
+// unless a slot-to-slot copy needs it (never through an XMM register: a `val` would lose its GC-root provenance).
+// `fpo`, a frame fact of a function without SIMD values (nil: none), is `(list fp-reg)`: scalar FP slot-to-slot copies
+// then move through `r11` and FP cycles break through `fp-reg` (the free FP scratch `xmm15`) or `r11`, never through a
+// frame slot.
+func xaAirRaResolveParcopyFp(copies any, tmpReg any, fpo any) any {
 	verr := func() any { if alTruthy(xaAirRaLenLeP(copies, 8)) { return xaAirRaParcopyValidateL(copies, tmpReg, nil) }; return xaAirRaParcopyValidate(copies, tmpReg, map[any]any{}) }()
 	if (!(verr == nil)) {
 		return verr
 	} else {
 		filtered := xaAirRaParcopyFilterSelf(copies, nil)
+		isA64 := alEqual(tmpReg, "x16")
+		scalP := (pairp(fpo) && (!alTruthy(isA64)))
+		fpr := func() any {
+			if (alTruthy(scalP) &&
+				(!(alHead(fpo) == nil)) &&
+				(!(alTruthy(xaAirRaParcopyTouchesP(filtered, alHead(fpo)))))) {
+				return alHead(fpo)
+			} else {
+				return nil
+			}
+		}()
 		if (filtered == nil) {
 			return nil
 		} else if (alTail(filtered) == nil) {
@@ -544,13 +641,15 @@ func xaAirRaResolveParcopy(copies any, tmpReg any) any {
 					s,
 					func() any {
 						if (!(alTruthy(xaAirRaParcopyFpSimdP(d)) || alTruthy(xaAirRaParcopyFpSimdP(s)))) {
-							if alEqual(tmpReg, "x16") {
+							if alTruthy(isA64) {
 								return "x17"
 							} else {
 								return tmpReg
 							}
 						} else if (alTruthy(xaAirRaParcopySimdLocP(d)) || alTruthy(xaAirRaParcopySimdLocP(s))) {
 							return []any{alSym("simd-tmp2")}
+						} else if alTruthy(scalP) {
+							return tmpReg
 						} else {
 							return []any{alSym("fp-tmp2")}
 						}
@@ -562,15 +661,16 @@ func xaAirRaResolveParcopy(copies any, tmpReg any) any {
 			parts := xaAirRaParcopyPartition(filtered)
 			gprPart := nth(0, parts)
 			fpSimdPart := nth(1, parts)
-			isA64 := alEqual(tmpReg, "x16")
 			gprMemTmp := func() any { if alTruthy(isA64) { return "x17" }; return tmpReg }()
 			gprSlotTmp := func() any { if alTruthy(isA64) { return nil }; return []any{alSym("scratch-slot")} }()
-			rGpr := xaAirRaParcopyRunPart(gprPart, tmpReg, gprMemTmp, gprSlotTmp)
+			gprRt := func() any { if alTruthy(isA64) { return nil }; return []any{alCons(tmpReg, nil)} }()
+			rGpr := xaAirRaParcopyRunPart(gprPart, tmpReg, gprMemTmp, gprSlotTmp, gprRt)
 			if (pairp(rGpr) && alEq(alHead(rGpr), alSym("err"))) {
 				return rGpr
 			} else {
 				hasYmm := xaAirRaParcopyHasYmmP(fpSimdPart)
 				hasSimd := xaAirRaParcopyHasSimdP(fpSimdPart)
+				scal := alAnd(scalP, func() any { return (!alTruthy(hasSimd)) })
 				fpCycleTmp := func() any {
 					if alTruthy(hasYmm) {
 						return []any{alSym("ymm-tmp")}
@@ -580,8 +680,25 @@ func xaAirRaResolveParcopy(copies any, tmpReg any) any {
 						return []any{alSym("fp-tmp")}
 					}
 				}()
-				fpMemTmp := func() any { if alTruthy(hasSimd) { return []any{alSym("simd-tmp2")} }; return []any{alSym("fp-tmp2")} }()
-				rFpSimd := xaAirRaParcopyRunPart(fpSimdPart, fpCycleTmp, fpMemTmp, nil)
+				fpMemTmp := func() any {
+					if alTruthy(hasSimd) {
+						return []any{alSym("simd-tmp2")}
+					} else if alTruthy(scal) {
+						return tmpReg
+					} else {
+						return []any{alSym("fp-tmp2")}
+					}
+				}()
+				fpRt := func() any {
+					if (!alTruthy(scal)) {
+						return nil
+					} else if (fpr == nil) {
+						return []any{alCons(tmpReg, nil)}
+					} else {
+						return []any{alCons(fpr, true)}
+					}
+				}()
+				rFpSimd := xaAirRaParcopyRunPart(fpSimdPart, fpCycleTmp, fpMemTmp, nil, fpRt)
 				if (pairp(rFpSimd) && alEq(alHead(rFpSimd), alSym("err"))) {
 					return rFpSimd
 				} else {
@@ -4901,8 +5018,10 @@ func xaAirRaRematSpSplit(blocks any, b int64, nb int64, defpos any, totals any, 
 
 // Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
 // its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
-// allocation. Returns the function unchanged when no constant crosses a safepoint.
-func xaAirRaRematPresplit(airFn any, target any) any {
+// allocation, after marking x86-64 loop-exit call blocks cold (xa-air-ra-xc-mark-exit-calls). Returns the function
+// unchanged when neither applies.
+func xaAirRaRematPresplit(airFn0 any, target any) any {
+	airFn := xaAirRaXcMarkExitCalls(airFn0, target)
 	blocks := xaAirFnBlocks(airFn)
 	nb := alLen(blocks)
 	sc := xaAirRaRematScanBlks(blocks, 0, nb, xaAirRaTgtName(target), map[any]any{}, map[any]any{})

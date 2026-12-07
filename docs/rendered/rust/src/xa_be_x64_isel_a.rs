@@ -504,7 +504,7 @@ pub fn xa_be_x64_emit_entry_params(air_fn: Val, ra_res: Val, loc_map: Val, vmap:
     let reg_pairs = xa_append_fast(nth(0, sp), clo_pairs);
     let extras = nth(1, sp);
     let has_extra_p = nth(2, sp);
-    let movs = (if reg_pairs.is_none() { None } else { xa_air_ra_resolve_parcopy(reg_pairs, "r11") });
+    let movs = (if reg_pairs.is_none() { None } else { xa_be_x64_resolve_parcopy_fr(reg_pairs, fr) });
     if (pairp(movs) && al_eq(head(movs), sym("err"))) {
         panic!("{}", concat("Entry parcopy error: ", nth(1, movs)));
     } else {
@@ -2863,7 +2863,7 @@ pub fn xa_be_x64_emit_fixed_args_setup(args: Val, extra_pairs: Val, valtbl: Val,
     let extras = nth(2, sp);
     let n_qwords = nth(3, sp);
     let st1 = xa_be_x64_store_extra_call_args(extras, n_qwords, loc_map, vmap, fr, data_map, st);
-    let movs = (if reg_pairs.is_none() { None } else { xa_air_ra_resolve_parcopy(reg_pairs, "r11") });
+    let movs = (if reg_pairs.is_none() { None } else { xa_be_x64_resolve_parcopy_fr(reg_pairs, fr) });
     if (pairp(movs) && al_eq(head(movs), sym("err"))) {
         panic!("{}", concat("Call parcopy error: ", nth(1, movs)));
     } else {
@@ -3110,7 +3110,7 @@ pub fn xa_be_x64_emit_recv_results(dsts: Val, loc_map: Val, vmap: Val, fr: Val, 
         let gpr_xl = nth(1, sp);
         let gpr_live = nth(2, sp);
         let fp_pairs = nth(3, sp);
-        let fp_movs = (if fp_pairs.is_none() { None } else { xa_air_ra_resolve_parcopy(fp_pairs, "r11") });
+        let fp_movs = (if fp_pairs.is_none() { None } else { xa_be_x64_resolve_parcopy_fr(fp_pairs, fr) });
         let st1 = if (pairp(fp_movs) && al_eq(head(fp_movs), sym("err"))) {
             panic!("{}", concat("Recv FP parcopy error: ", nth(1, fp_movs)))
         } else {
@@ -3172,7 +3172,7 @@ pub fn xa_be_x64_emit_recv_exact(dsts: Val, loc_map: Val, vmap: Val, fr: Val, st
     let gpr_xl = nth(1, sp);
     let gpr_live = nth(2, sp);
     let fp_pairs = nth(3, sp);
-    let fp_movs = (if fp_pairs.is_none() { None } else { xa_air_ra_resolve_parcopy(fp_pairs, "r11") });
+    let fp_movs = (if fp_pairs.is_none() { None } else { xa_be_x64_resolve_parcopy_fr(fp_pairs, fr) });
     let st1 = if (pairp(fp_movs) && al_eq(head(fp_movs), sym("err"))) {
         panic!("{}", concat("Recv FP parcopy error: ", nth(1, fp_movs)))
     } else {
@@ -3702,7 +3702,7 @@ pub fn xa_be_x64_emit_c_reg_args(items: Val, win64_p: Val, nfixed: Val, loc_map:
     let sp = xa_be_x64_split_c_reg_args(items, win64_p, vmap, loc_map, None, None);
     let reg_pairs = head(sp);
     let imm_regs = tail(sp);
-    let movs = (if reg_pairs.is_none() { None } else { xa_air_ra_resolve_parcopy(reg_pairs, "r11") });
+    let movs = (if reg_pairs.is_none() { None } else { xa_be_x64_resolve_parcopy_fr(reg_pairs, fr) });
     if (pairp(movs) && al_eq(head(movs), sym("err"))) {
         panic!("{}", concat("C-ABI call parcopy error: ", nth(1, movs)));
     } else {
