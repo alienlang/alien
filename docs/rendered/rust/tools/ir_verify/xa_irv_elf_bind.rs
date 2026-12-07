@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 15 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 22 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -212,6 +212,112 @@ fn xav_elf_table_names_p(tables: Vec<Val>) -> bool {
     }
 }
 
+/// Push a block's successors onto the reachability worklist, newest first.
+// local
+fn xav_elf_push_blks(xs: Vec<Val>, wl: Vec<Val>) -> Vec<Val> {
+    if xs.is_none() {
+        wl
+    } else {
+        xav_elf_push_blks(tail(xs), cons(head(xs), wl))
+    }
+}
+
+/// Mark the blocks the entry reaches through the MIR verifier's own CFG (`cx` is
+/// `(vec imap bmap nb l2b llist fn-name has-jtbl jtbl-map)`), so verified jump-table arms count as reached.
+// local
+fn xav_elf_reach(wl: Vec<Val>, cx: Vec<Val>, seen: XaiIntSet) -> XaiIntSet {
+    if wl.is_none() {
+        seen
+    } else {
+        let b = head(wl);
+        if ((b < 0) || (b >= al_at(cx, 2)) || seen.contains_key(b)) {
+            xav_elf_reach(tail(wl), cx, seen)
+        } else {
+            let (succs, _j, _e, _d) = xav_amir_block_succs(
+    b,
+    al_at(cx, 2),
+    al_at(cx, 1),
+    al_at(cx, 0),
+    al_at(cx, 4),
+    al_at(cx, 3),
+    al_at(cx, 5),
+    al_at(cx, 6),
+    al_at(cx, 7)
+);
+            xav_elf_reach(xav_elf_push_blks(succs, tail(wl)), cx, map_put(seen, b, true))
+        }
+    }
+}
+
+/// Index of the first instruction of block `[s, e)` that emits bytes; a bare label emits none.
+// local
+fn xav_elf_blk_code(imap: XaiInstVec, s: i64, e: i64) -> i64 {
+    if (s >= e) {
+        -1
+    } else if (head(al_at(imap, s)) == 0) {
+        xav_elf_blk_code(imap, al_wrap((s + 1)), e)
+    } else {
+        s
+    }
+}
+
+/// Report the first unreached block that emits bytes. The dataflow pass visits reachable blocks only, so such
+/// bytes (an unguarded indirect jump, an absolute store, a thread-context write) would enter the bound image
+/// with no check beyond opcode and label bounds.
+// local
+fn xav_elf_dead_err(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, seen: XaiIntSet, fname: String) -> String {
+    if (b >= nb) {
+        ""
+    } else if seen.contains_key(b) {
+        xav_elf_dead_err(al_wrap((b + 1)), nb, bmap, imap, seen, fname)
+    } else {
+        let i = xav_elf_blk_code(imap, head(al_at(bmap, b)), tail(al_at(bmap, b)));
+        if (i < 0) {
+            xav_elf_dead_err(al_wrap((b + 1)), nb, bmap, imap, seen, fname)
+        } else {
+            concat(fname, "@", i.to_string(), ": unreachable instruction in the closed packed profile", " (no dataflow check verifies its bytes)")
+        }
+    }
+}
+
+/// Resolve a function's jump-table manifest to target blocks exactly as the dispatch verifier does.
+// local
+fn xav_elf_jmap(jtbls: Val, l2b: XaiStrIntMap, fname: String) -> XaiJtblMap {
+    let (ok, _err, jm, _cl) = xav_amir_build_jtbl_map(jtbls, l2b, fname, HashMap::new(), HashMap::new());
+    if al_truthy(&(ok)) {
+        jm
+    } else {
+        HashMap::new()
+    }
+}
+
+/// Build one function's CFG and report its first unreachable instruction, or "" when every block is reached.
+// local
+fn xav_elf_fn_dead_err(fe: Val) -> String {
+    let fname = (nth(0, fe)).to_string();
+    let idx = xav_index_fn(nth(4, fe));
+    let l2b = nth(4, idx);
+    let has_j = (xav_list_len(fe) == 6);
+    let jmap = (if al_truthy(&(has_j)) { xav_elf_jmap(nth(5, fe), l2b, fname) } else { HashMap::new() });
+    let cx = vec![nth(1, idx), nth(2, idx), nth(3, idx), l2b, nth(5, idx), fname, has_j, jmap];
+    xav_elf_dead_err(0, nth(3, idx), nth(2, idx), nth(1, idx), xav_elf_reach(vec![0], cx, HashMap::new()), fname)
+}
+
+/// Every emitted byte must belong to verified code, so one unreachable instruction rejects the whole image.
+// local
+fn xav_elf_dead_code_err(fns: Vec<Val>) -> String {
+    if (!pairp(fns)) {
+        ""
+    } else {
+        let e = xav_elf_fn_dead_err(head(fns));
+        if (e == "") {
+            xav_elf_dead_code_err(tail(fns))
+        } else {
+            e
+        }
+    }
+}
+
 /// Commit to the complete function list and every table; legacy entries lack a binding manifest.
 // local
 fn xav_elf_plan(fns: Vec<Val>, code_rev: Vec<Val>, data_rev: Vec<Val>) -> (bool, Vec<Val>, Vec<Val>) {
@@ -267,8 +373,11 @@ pub fn xav_elf_bind_form(elf: String, form: Val, comp: String, td: String) -> St
         "ELF binding requires a nonempty x86-64 MIR dump"
     } else {
         let (ok, msg, _af, _mf, _mi) = xav_verify_air_form_rt(form, xav_make_rt_tables_opts(true));
+        let dead = (if al_truthy(&(ok)) { xav_elf_dead_code_err(nth(4, form)) } else { "" });
         if (!al_truthy(&(ok))) {
             msg
+        } else if (!(dead == "")) {
+            dead
         } else {
             let (planned, code, data) = xav_elf_plan(nth(4, form), vec![vec![0, "_start"]], None);
             if (!al_truthy(&(planned))) {
