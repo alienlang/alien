@@ -222,6 +222,42 @@
          (v (funcall ev s)))
     (and (close (f64-vec-ref v 0) -54.34916581554699 1.0e-12 "lognormal censored tail") (fd ev s v 0 2))))
 
+;; Exact IEEE lane equality (sign of zero included); raises with the label at the first differing lane.
+(def- same-bits ((x f64-vec) (y f64-vec) (i i64) (label str)) -> bool
+  (cond ((not (fx= (f64-vec-len x) (f64-vec-len y))) (error (cat label ": length")))
+        ((fx>= i (f64-vec-len x)) t)
+        ((equal (f64->bits (f64-vec-ref x i)) (f64->bits (f64-vec-ref y i))) (same-bits x y (fx+ i 1) label))
+        (t (error (cat label ": lane " (str i))))))
+
+;; Deterministic times with ties for the per-vector cap guards.
+(def- guard-times ((i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out (guard-times (fx+ i 1) n (f64-vec-set out i (f64+ 1.0 (f64/ (f64 (fxmod (fx* i 7919) 97)) 10.0))))))
+
+;; Every third subject is censored.
+(def- guard-status ((i i64) (n i64) (out !i64-vec)) -> i64-vec
+  (if (fx= i n) out (guard-status (fx+ i 1) n (i64-vec-set out i (if (fx= (fxmod i 3) 0) 0 1)))))
+
+;; Deterministic bounded covariates.
+(def- guard-design ((i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out (guard-design (fx+ i 1) n (f64-vec-set out i (f64- (f64/ (f64 (fxmod (fx* i 31) 17)) 10.0) 0.8)))))
+
+;; H1/M1 cap guards: per-vector caps below the radix workspace (6 n + 12288) or the Cox sweep slab (3q + p)
+;; select the merge sort and the split likelihood, which must reproduce the default paths bit for bit.
+(def- cap-guards () -> (list int)
+  (let* ((L (c/surv-default-limits)) (tight (must (c/surv-limits 2000 80))) (tiny (must (c/surv-limits 20 80)))
+         (ts (guard-times 0 200 (f64-vec-make 200 0.0))) (e (guard-status 0 200 (i64-vec-make 200 0)))
+         (x (guard-design 0 400 (f64-vec-make 400 0.0))) (b2 (f64-vec-from-list '(0.1 -0.2)))
+         (km-a (must (km/surv-kaplan-meier ts e 0.95 L))) (km-b (must (km/surv-kaplan-meier ts e 0.95 tight)))
+         (cx-a (must (cx/surv-cox-evaluate ts e x b2 'efron 0.0 L)))
+         (cx-b (must (cx/surv-cox-evaluate ts e x b2 'efron 0.0 tight)))
+         (t6 (guard-times 0 6 (f64-vec-make 6 0.0))) (e6 (guard-status 0 6 (i64-vec-make 6 0)))
+         (x6 (guard-design 0 18 (f64-vec-make 18 0.0))) (b3 (f64-vec-from-list '(0.1 -0.2 0.3)))
+         (sp-a (must (cx/surv-cox-evaluate t6 e6 x6 b3 'efron 0.0 L)))
+         (sp-b (must (cx/surv-cox-evaluate t6 e6 x6 b3 'efron 0.0 tiny)))
+         (_s (and (same-bits km-a km-b 0 "H1 KM cap guard") (same-bits cx-a cx-b 0 "H1 Cox cap guard")
+                  (same-bits sp-a sp-b 0 "M1 Cox split slab"))))
+    (list (ieee-word (f64-vec-ref km-a 3)) (ieee-word (f64-vec-ref cx-a 0)) (ieee-word (f64-vec-ref sp-a 0)))))
+
 ;; Runs KM, rank tests, Cox, exact concordance, and AFT oracles in the same pure process.
 (def main () -> str
   (let* ((k (curves)) (rank (aml)) (ts (sample-times)) (e (sample-status))
@@ -245,5 +281,5 @@
                (f64-vec-from-list '(0.1622067917775446 0.07190918275938259 0.09705843929955323 0.21890528375425478)) 1.0e-10))
          (lo (aft-case 'loglogistic all-event (f64-vec-from-list '(1.3925225348884631 0.07752399687350485 0.025020200707403843 -0.862155803367142))
                (f64-vec-from-list '(0.2078093009245863 0.09781154034164817 0.11954215148475228 0.22048441111010034)) 1.0e-10))
-         (_tails (normal-tail-oracle)) (pairs (concordance-cases 0 0)))
-    (cat "SURVIVAL_ORACLES_OK " (format-sexp (list k rank b c0 w ln ll ols we lo (list pairs))) " ALL_TESTS_PASSED")))
+         (_tails (normal-tail-oracle)) (pairs (concordance-cases 0 0)) (guards (cap-guards)))
+    (cat "SURVIVAL_ORACLES_OK " (format-sexp (list k rank b c0 w ln ll ols we lo (list pairs) guards)) " ALL_TESTS_PASSED")))
