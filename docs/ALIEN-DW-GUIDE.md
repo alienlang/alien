@@ -1,8 +1,8 @@
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-warehouse-icon-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/alien-warehouse-icon.svg">
-    <img src="assets/alien-warehouse-icon.svg" alt="AlienDW icon" width="44">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-dw-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-dw-banner-light.svg">
+    <img src="assets/alien-dw-banner-light.svg" alt="AlienDW: Verified Columnar Data Warehouse" width="440">
   </picture>
 </p>
 
