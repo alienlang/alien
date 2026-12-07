@@ -48,15 +48,15 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-import exp.str as s
+import str as s
 
-import exp.cli as cli
+import cli as cli
 
-import exp.sh as sh
+import sh as sh
 
-import exp.testkit as tk
+import testkit as tk
 
-import xa_run_tests_exp as exp_manifest
+import xa_run_tests_lib as exp_manifest
 
 # List of string tokens (argv, lines, file paths, tool names).
 type XrtStrList = list[str]
@@ -91,7 +91,7 @@ type XrtResMap = dict[int, XrtJobRes]
 # Immutable runner configuration map.
 type XrtCfg = dict[str, Any]
 
-# Convert a dynamic exp.sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
+# Convert a dynamic sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
 def xrt_as_cmd_res(r: list[Any]) -> XrtCmdRes:
     return [al_at(r, 0), al_at(r, 1), al_at(r, 2)]
 
@@ -349,7 +349,7 @@ def xrt_str_list_to_set(xs: XrtStrList, acc: XrtStrSet) -> XrtStrSet:
     else:
         return xrt_str_list_to_set(tail(xs), map_put(acc, head(xs), True))
 
-# Read requested environment variables directly from /proc/self/environ without forking, falling back to exp.sh/getenv-many.
+# Read requested environment variables directly from /proc/self/environ without forking, falling back to sh/getenv-many.
 # local
 # !caps: (!fs-ro !exec !try)
 def xrt_getenv_many(names: XrtStrList) -> dict[str, str]:
@@ -417,7 +417,7 @@ def xrt_build_config(argv0):
         "has-omp-env": has_omp_env
     }
 
-# Declare CLI option specs parsed by exp.cli (keeping jobs as string for strict 1..9999 validation).
+# Declare CLI option specs parsed by cli (keeping jobs as string for strict 1..9999 validation).
 def xrt_cli_specs():
     return [
         ["jobs", sym("str"), "-j", None, "Max parallel jobs (1..9999; default auto 1..8)"],
@@ -427,7 +427,7 @@ def xrt_cli_specs():
         ["full", sym("flag"), None, None, "Include long fuzz and DST suites (web only)"]
     ]
 
-# Format the concise usage string plus exp.cli option details.
+# Format the concise usage string plus cli option details.
 def xrt_usage_text(prog):
     p = (prog if (stringp(prog) and (al_len(prog) > 0)) else "alien-runner")
     return ("usage: " + p + " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n" + cli.format_usage(p, "Native Alien test, examples, and verification runner.", xrt_cli_specs()))
@@ -625,7 +625,7 @@ def xrt_detect_jobs_with(has_omp_env: bool) -> int:
     else:
         return n
 
-# Auto-detect default parallel job count honoring process CPU affinity (falling back to exp.sh/nproc), clamped to 1..8.
+# Auto-detect default parallel job count honoring process CPU affinity (falling back to sh/nproc), clamped to 1..8.
 # !caps: (!fs-ro !exec !try)
 def xrt_detect_jobs():
     return xrt_detect_jobs_with(None)
@@ -658,11 +658,11 @@ def xrt_valid_cmd_p(cmd):
         )
     )
 
-# System-path optional tools probed strictly via exp.sh/sys-which.
+# System-path optional tools probed strictly via sh/sys-which.
 def xrt_sys_tools():
     return ["as", "ld", "objdump", "ldd", "python3", "node", "gcc"]
 
-# PATH/user-dir optional tools probed via exp.sh/which (with specialized probes for lean and qemu-aarch64).
+# PATH/user-dir optional tools probed via sh/which (with specialized probes for lean and qemu-aarch64).
 def xrt_path_tools():
     return ["rustc", "cargo", "lean", "make", "timeout", "qemu-aarch64", "go", "erlc", "erl"]
 
@@ -2005,7 +2005,7 @@ def xrt_run_serial_list(st: XrtState, jobs: list[XrtJob]) -> XrtState:
     else:
         return xrt_run_serial_list(xrt_run_serial_step(st, head(jobs)), tail(jobs))
 
-# Test whether every job in jobs has kind 'cmd so the wave can delegate directly to exp.sh/run-parallel.
+# Test whether every job in jobs has kind 'cmd so the wave can delegate directly to sh/run-parallel.
 def xrt_all_cmd_jobs_p(jobs: list[XrtJob]) -> bool:
     if (jobs is None):
         return True
@@ -2014,7 +2014,7 @@ def xrt_all_cmd_jobs_p(jobs: list[XrtJob]) -> bool:
     else:
         return None
 
-# Convert a list of 'cmd jobs into exp.sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
+# Convert a list of 'cmd jobs into sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
 def xrt_jobs_to_sh_specs(jobs: list[XrtJob], acc):
     if (jobs is None):
         return reverse(acc)
@@ -2275,7 +2275,7 @@ def xrt_run_wave_actors(st: XrtState, max_jobs, jobs: list[XrtJob]) -> XrtState:
         _drain = xrt_drain_downs(live_rem)
         return xrt_record_actor_results(st, jobs, 0, res_map)
 
-# Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to exp.sh/run-parallel).
+# Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to sh/run-parallel).
 # !caps: (!io !fs !exec !actors !try)
 def xrt_run_wave(st: XrtState, max_jobs, jobs: list[XrtJob]) -> XrtState:
     if (jobs is None):
@@ -2329,30 +2329,29 @@ def xrt_fmt_check_files(repo_root):
     tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None)
     tool_shard_fs = xrt_tool_shard_files(repo_root)
     lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None)
-    exp_fs = xrt_list_matching_files(repo_root, "lib/exp", "", ".aln", None)
-    ml_fs = xrt_list_matching_files(repo_root, "lib/exp/ml", "", ".aln", None)
+    ml_fs = xrt_list_matching_files(repo_root, "lib/ml", "", ".aln", None)
     ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
     bench_fs = exp_manifest.xrt_fmt_check_bench_files()
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = exp_manifest.xrt_fmt_check_test_files()
-    return append(src_fs, tool_fs, tool_shard_fs, lib_fs, exp_fs, ml_fs, ex_fs, bench_fs, script_fs, test_fs)
+    return append(src_fs, tool_fs, tool_shard_fs, lib_fs, ml_fs, ex_fs, bench_fs, script_fs, test_fs)
 
-# Turn pure experimental rows into ordinary runner command jobs, keeping submission order.
+# Turn pure library rows into ordinary runner command jobs, keeping submission order.
 # local
-def xrt_exp_cmd_jobs(repo: str, env_pairs, cwd, specs: list[exp_manifest.Xrtexpjobspec], acc: list[XrtJob]) -> list[XrtJob]:
+def xrt_lib_cmd_jobs(repo: str, env_pairs, cwd, specs: list[exp_manifest.Xrtlibjobspec], acc: list[XrtJob]) -> list[XrtJob]:
     if (specs is None):
         return reverse(acc)
     else:
         spec = head(specs)
         job = xrt_cmd_job(al_at(spec, 0), "", xrt_aln_script(repo, al_at(spec, 1), al_at(spec, 2)), env_pairs, cwd, None)
-        return xrt_exp_cmd_jobs(repo, env_pairs, cwd, tail(specs), cons(job, acc))
+        return xrt_lib_cmd_jobs(repo, env_pairs, cwd, tail(specs), cons(job, acc))
 
-# Add the experimental compression gates after the regular test wave.
+# Add the library compression gates after the regular test wave.
 def xrt_compression_jobs(cfg):
     repo = cfg.get("repo")
     wd = (repo if al_truthy(cfg.get("need-cd")) else None)
     env = [cons("PATH", cfg.get("script-path"))]
-    return xrt_exp_cmd_jobs(repo, env, wd, exp_manifest.xrt_compression_manifest(), None)
+    return xrt_lib_cmd_jobs(repo, env, wd, exp_manifest.xrt_compression_manifest(), None)
 
 # Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks.
 def xrt_mt_ml_jobs(cfg):
@@ -2512,7 +2511,7 @@ def xrt_wave1_jobs(cfg, irv_log):
     return append(
         xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b),
         append(
-            xrt_exp_cmd_jobs(repo, env_s, wd, exp_manifest.xrt_wave1_exp_jobs(), None),
+            xrt_lib_cmd_jobs(repo, env_s, wd, exp_manifest.xrt_wave1_lib_jobs(), None),
             xrt_wave1_tool_jobs(cfg, repo, need_cd, wd, aug_path, script_path, env_s, irv_log, fmt_files)
         )
     )

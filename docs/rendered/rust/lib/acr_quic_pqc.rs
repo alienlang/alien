@@ -19,7 +19,7 @@ pub mod acr_quic_pqc {
 
     use acr_quic_crypto as qc;
 
-    use exp::crypto_secret as cs;
+    use crypto_secret as cs;
 
     // export: quic-mldsa-server-config, quic-new-mldsa-server-config, quic-secret-vault, quic-ku-vault-next!, quic-vault-packet-keys, quic-vault-scrub-all!
 

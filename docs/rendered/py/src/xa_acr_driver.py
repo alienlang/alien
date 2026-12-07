@@ -2773,8 +2773,8 @@ def xa_acr_st_jt_const_restore_cases(jm):
 # Complements xa-acr-st-jtbl-move-cases: a poll-free cycle through a target of a dispatch whose temp restore was
 # forwarded into a copy is still caught (its edges stay the exact table), any other instruction in the load-to-jump
 # window (an ALU op, a lea, a store, a call) drops the dispatch, constant-forwarded restores keep it
-# (xa-acr-st-jt-const-restore-cases), and the nested switches of exp.cron err-text, whose restore slot forwarding
-# rewrites into a copy (as in exp.protobuf dec-scalar and exp.dwarf_line exec-ext), verify.
+# (xa-acr-st-jt-const-restore-cases), and the nested switches of cron err-text, whose restore slot forwarding
+# rewrites into a copy (as in protobuf dec-scalar and dwarf_line exec-ext), verify.
 # local
 # !caps: (!jit !io !try)
 def xa_acr_st_jt_restore_cases():

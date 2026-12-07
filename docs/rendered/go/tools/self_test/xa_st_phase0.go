@@ -2237,14 +2237,14 @@ func xatSlSelfcheckCaps() any {
 			xatSlExpect(
 				"lib-over-cap",
 				rt0,
-				[]any{alCons("lib/exp/x.aln", xatSlRep("1\n", 2001, nil))},
+				[]any{alCons("lib/x.aln", xatSlRep("1\n", 2001, nil))},
 				"2001 LOC exceeds the 2000-LOC",
 			),
-			xatSlExpect("lib-at-cap", rt0, []any{alCons("lib/exp/x.aln", xatSlRep("1\n", 2000, nil))}, nil),
+			xatSlExpect("lib-at-cap", rt0, []any{alCons("lib/x.aln", xatSlRep("1\n", 2000, nil))}, nil),
 			xatSlExpect(
 				"lib-ratcheted",
-				xatSlRt(0, " (\"lib/exp/x.aln\" 2100)", ""),
-				[]any{alCons("lib/exp/x.aln", xatSlRep("1\n", 2001, nil))},
+				xatSlRt(0, " (\"lib/x.aln\" 2100)", ""),
+				[]any{alCons("lib/x.aln", xatSlRep("1\n", 2001, nil))},
 				nil,
 			),
 			xatSlExpect(

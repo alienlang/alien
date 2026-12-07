@@ -3516,7 +3516,7 @@ func xalReservedTypeNameP(sym any) any {
 // Reserved names a DECLARATION may not take. The Wave-T11 numeric names `num` and `number` are not among
 // them: an explicit user `(struct Num ...)`, `(data Num ...)`, `(type Num i64)` or `(trait (Num a) ...)`
 // shadows the builtin cleanly, exactly as the compiler, `alien-eval`, `alien-verify` and
-// `lib/exp/semver.aln` expect. Generic type PARAMETER positions keep using `xal-reserved-type-name-p`
+// `lib/semver.aln` expect. Generic type PARAMETER positions keep using `xal-reserved-type-name-p`
 // and so keep rejecting both names outright.
 func xalDeclReservedTypeNameP(sym any) any {
 	return alAnd(

@@ -7967,24 +7967,24 @@ func xavA64RunRealDumps(comp string, td string, rtA []any, rtB []any, verbose an
 	if (!(alTruthy(xavFileExistsP(hpPath)) &&
 		alTruthy(xavFileExistsP(osPath)) &&
 		alTruthy(xavFileExistsP(sPath)) &&
-		alTruthy(xavFileExistsP("lib/exp/json_scan.aln")) &&
-		alTruthy(xavFileExistsP("lib/exp/json.aln")) &&
-		alTruthy(xavFileExistsP("lib/exp/str.aln")) &&
-		alTruthy(xavFileExistsP("lib/exp/os_sys.aln")) &&
-		alTruthy(xavFileExistsP("lib/exp/os_vfs.aln")))) {
+		alTruthy(xavFileExistsP("lib/json_scan.aln")) &&
+		alTruthy(xavFileExistsP("lib/json.aln")) &&
+		alTruthy(xavFileExistsP("lib/str.aln")) &&
+		alTruthy(xavFileExistsP("lib/os_sys.aln")) &&
+		alTruthy(xavFileExistsP("lib/os_vfs.aln")))) {
 		return nil, 0, 0, nil, "missing real AArch64 self-test source file"
 	} else {
 		osSrc := bytesConcat(
 			[]any{
-				readFile("lib/exp/json_scan.aln"),
+				readFile("lib/json_scan.aln"),
 				"\n",
-				readFile("lib/exp/json.aln"),
+				readFile("lib/json.aln"),
 				"\n",
-				readFile("lib/exp/str.aln"),
+				readFile("lib/str.aln"),
 				"\n",
-				readFile("lib/exp/os_sys.aln"),
+				readFile("lib/os_sys.aln"),
 				"\n",
-				readFile("lib/exp/os_vfs.aln"),
+				readFile("lib/os_vfs.aln"),
 				"\n",
 				readFile(osPath),
 			},

@@ -997,7 +997,7 @@ xac_which(Name) ->
         false -> nil
     end.
 
-%% POSIX shell trust predicates for tool discovery (the lib/exp/sh.aln policy): same-named shell functions are unset
+%% POSIX shell trust predicates for tool discovery (the lib/sh.aln policy): same-named shell functions are unset
 %% and external tools run with PATH pinned; upg_ok/chk/anc_ok vet ownership and writability of every ancestor up to /,
 %% chk_hit vets a hit and its readlink -f target, and path_hit prints the first vetted absolute-$PATH match.
 % -spec xac_sh_trust_fns() -> string().

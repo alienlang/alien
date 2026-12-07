@@ -93,7 +93,7 @@ u24_be_at(S, I) ->
     (al_wrap((al_at(S, I) bsl 16)) bor (al_wrap((al_at(S, al_wrap((I + 1))) bsl 8)) bor al_at(S, al_wrap((I + 2))))).
 
 %% Encode the exact integer written in decimal text as 32 little-endian bytes, for public constants in self-checks
-%% (strict typing has no BigInt type; secret Ed25519 scalars use exp.crypto_scalar25519 instead).
+%% (strict typing has no BigInt type; secret Ed25519 scalars use crypto_scalar25519 instead).
 % -spec decimal_to_le32(string()) -> string().
 decimal_to_le32(Dec) ->
     Number = al_int(Dec),
@@ -346,7 +346,7 @@ ed_expand_secret(Seed) ->
     al_cons(A, al_sub(H, 32, 64)).
 
 %% Reduce the 64-byte little-endian hash modulo the group order with the constant-time fixed-limb
-%% exp.crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
+%% crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
 % -spec ed_hash_to_scalar(string()) -> string().
 ed_hash_to_scalar(H) ->
     ed_reduce64_ct(H).
@@ -628,16 +628,16 @@ ecdsa_p256_verify_impl(PublicKey, Msg, Signature) ->
     end.
 
 %% A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
-%% radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
+%% radix-2^52 limbs by x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
 % -spec p256_scalar_ok(string()) -> boolean().
 p256_scalar_ok(D) ->
-    exp_x509_crypto:p256_scalar_ok_p(D).
+    x509_crypto:p256_scalar_ok_p(D).
 
 %% Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
-%% with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
+%% with the constant-time fixed-window Montgomery ladder of x509_crypto.
 % -spec ecdsa_p256_public_key_impl(string()) -> string() | nil.
 ecdsa_p256_public_key_impl(PrivateKey) ->
-    case exp_x509_crypto:p256_public_key(PrivateKey) of
+    case x509_crypto:p256_public_key(PrivateKey) of
         _ -> pub;
         _ -> nil;
         _ -> nil
@@ -656,10 +656,10 @@ der_uint32_bytes(V, I) ->
     end.
 
 %% Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
-%% 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
+%% 1 <= d < n. The secret scalars d, k, k^-1 and s stay in x509_crypto fixed-limb Montgomery arithmetic.
 % -spec ecdsa_p256_sign_impl(string(), string()) -> string() | nil.
 ecdsa_p256_sign_impl(PrivateKey, Msg) ->
-    case exp_x509_crypto:p256_sign(PrivateKey, Msg) of
+    case x509_crypto:p256_sign(PrivateKey, Msg) of
         _ -> der_seq((der_uint32_bytes(al_car(rs), 0) ++ der_uint32_bytes(al_cdr(rs), 0)));
         _ -> nil;
         _ -> nil

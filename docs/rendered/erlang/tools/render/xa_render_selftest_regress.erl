@@ -353,7 +353,7 @@ xar_st_sol_1_shebang_eof(Td) ->
 xar_st_neon_n23_n24_n25(Td) ->
     SrcMac = (";; Top-level addition macro.\n" ++ "(defmacro add-mac (a b) `(+ ,a ,b))\n" ++ ";; Module with macros.\n" ++ "(module m_mac\n" ++ "  (import result)\n" ++ "  (export try-it when-mac)\n" ++ "  ;; Captures thunk error.\n" ++ "  (defmacro try-it (thunk) `(from-try (xa-try ,thunk)))\n" ++ "  ;; Conditional sequence macro.\n" ++ "  (defmacro when-mac (c &rest body)\n" ++ "    (cond\n" ++ "      ((null body) `(if ,c nil nil))\n" ++ "      (t `(if ,c (progn ,@body) nil)))))\n"),
     SrcMacRs = (";; Typed top-level macro.\n" ++ "(defmacro id-num ((x i64)) -> i64 x)\n" ++ "(module m_typed\n" ++ "  ;; Typed module macro.\n" ++ "  (defmacro inc-num ((x i64)) -> i64 (+ x 1)))\n"),
-    SrcTs = (";; First module doc.\n" ++ "(module mod_a\n" ++ "  (import result)\n" ++ "  (import exp.str :as s)\n" ++ "  (import exp.path :only (join))\n" ++ "  ;; Child doc after imports.\n" ++ "  (def fa ((x str)) -> str (join (s/trim x) \"a\")))\n" ++ ";; Second module doc.\n" ++ "(module mod_b\n" ++ "  (import exp.str :as s)\n" ++ "  (module inner_b\n" ++ "    (import exp.json :as j)\n" ++ "    (def fb ((x str)) -> str (j/encode (s/trim x)))))\n"),
+    SrcTs = (";; First module doc.\n" ++ "(module mod_a\n" ++ "  (import result)\n" ++ "  (import str :as s)\n" ++ "  (import path :only (join))\n" ++ "  ;; Child doc after imports.\n" ++ "  (def fa ((x str)) -> str (join (s/trim x) \"a\")))\n" ++ ";; Second module doc.\n" ++ "(module mod_b\n" ++ "  (import str :as s)\n" ++ "  (module inner_b\n" ++ "    (import json :as j)\n" ++ "    (def fb ((x str)) -> str (j/encode (s/trim x)))))\n"),
     SrcRsLet = ("(def fa ((g (fn (i64) i64))) -> (fn (i64) i64)\n" ++ "  (let (((h (fn (i64) i64)) g)) h))\n" ++ "(def fb ((g (fn (i64) i64))) -> (fn (i64) i64)\n" ++ "  (let* (((h (fn (i64) i64)) g) ((k (fn (i64) i64)) h)) k))\n" ++ "(def fc () -> i64\n" ++ "  (let (((h (fn (i64) i64)) (lambda (x) (+ x 1)))) (funcall h 41)))\n" ++ "(def fc-ret () -> (fn (i64) i64)\n" ++ "  (let* (((h (fn (i64) i64)) (lambda (x) (+ x 1)))) h))\n" ++ "(def fc-cap ((a i64)) -> i64\n" ++ "  (par-let (((h (fn (i64) i64)) (lambda (x) (+ x a)))) (funcall h 41)))\n" ++ "(type F1 (fn (i64) i64))\n" ++ "(def fc-ho ((cb F1)) -> i64\n" ++ "  (let (((h (fn ((fn (i64) i64) i64) i64)) (lambda (g x) (funcall g x))))\n" ++ "    (funcall h cb 41)))\n" ++ "(def fd1 ((xs (vec (fn (i64) i64)))) -> (vec (fn (i64) i64))\n" ++ "  (let (((ys (vec (fn (i64) i64))) xs)) ys))\n" ++ "(def fd2 ((xs (list (fn (i64) i64)))) -> (list (fn (i64) i64))\n" ++ "  (let* (((ys (list (fn (i64) i64))) xs)) ys))\n" ++ "(def fd3 ((p (pair (fn (i64) i64) i64))) -> (pair (fn (i64) i64) i64)\n" ++ "  (let* (((q (pair (fn (i64) i64) i64)) p)) q))\n"),
     PMac = xar_parse_lisp(SrcMac),
     PMrs = xar_parse_lisp(SrcMacRs),
@@ -434,13 +434,13 @@ xar_st_neon_n23_n24_n25(Td) ->
                                         end;
                                     false -> nil
                                 end,
-                                ImpSPos = string_find(TsOut, "import * as s from \"./exp/str\";", 0),
+                                ImpSPos = string_find(TsOut, "import * as s from \"./str\";", 0),
                                 ImpSDup = case (ImpSPos < 0) of
                                     true -> -1;
-                                    false -> string_find(TsOut, "import * as s from \"./exp/str\";", al_wrap((ImpSPos + 1)))
+                                    false -> string_find(TsOut, "import * as s from \"./str\";", al_wrap((ImpSPos + 1)))
                                 end,
                                 NsAPos = string_find(TsOut, "/** First module doc. */\nexport namespace mod_a", 0),
-                                ImpJPos = string_find(TsOut, "import * as j from \"./exp/json\";", 0),
+                                ImpJPos = string_find(TsOut, "import * as j from \"./json\";", 0),
                                 NsBPos = string_find(TsOut, "/** Second module doc. */\nexport namespace mod_b", 0),
                                 N24Chk = case (ImpSPos >= 0) of
                                     true ->
@@ -460,7 +460,7 @@ xar_st_neon_n23_n24_n25(Td) ->
                                                                                             TsOut,
                                                                                             a__has(
                                                                                                 "import * as result from \"./result\";",
-                                                                                                "import { join } from \"./exp/path\";",
+                                                                                                "import { join } from \"./path\";",
                                                                                                 "  /** Child doc after imports. */\n  export function fa("
                                                                                             ),
                                                                                             a__no("  import ")
@@ -1653,7 +1653,7 @@ xar_st_neon_adv_m1_l2(Td) ->
 %% Go `ret-typed` 2-arg `if` + return-position generic ADT, and Python top-level annotated `let`.
 % !caps: (!io !fs !exec !try)
 xar_st_neon_adv_extra(Td) ->
-    STsOnly = ("(module m1 (import exp.path :only (join dir)) (def f () (join (dir \"a\") \"b\")))\n" ++ "(module m2 (import exp.path :only (join base)) (def g () (join (base \"a\") \"c\")))\n" ++ "(import exp.path :only (join))\n" ++ "(def main () (join \"x\" \"y\"))\n"),
+    STsOnly = ("(module m1 (import path :only (join dir)) (def f () (join (dir \"a\") \"b\")))\n" ++ "(module m2 (import path :only (join base)) (def g () (join (base \"a\") \"c\")))\n" ++ "(import path :only (join))\n" ++ "(def main () (join \"x\" \"y\"))\n"),
     STsInex = ("(module a.b (export f) (def f () 1))\n" ++ "(import a.b :as s)\n" ++ "(module m1 (import ext.foo :as s) (def g () (s/h)))\n" ++ "(def main () (+ (s/f) (m1/g)))\n"),
     SGoRet = ("(data (GBox a) (GBox (v a)) (GEmpty))\n" ++ "(def pos-only ((x i64)) -> i64 (if (> x 0) x))\n" ++ "(def mk ((n i64)) -> (GBox i64) (if (> n 0) (GBox n) (GEmpty)))\n" ++ "(def mk-bare ((n i64)) -> (GBox i64) (if (> n 0) (GBox n) GEmpty))\n"),
     SPyLet = "(let (((x Foo) 7)) x)\n",
@@ -1686,7 +1686,7 @@ xar_st_neon_adv_extra(Td) ->
             Okp = xar_st_run_py(Td, "py top annotated let", PPy, "print(x)", "7"),
             TxtOk = case al_truthy(xar_st_m_chk(
                 T1Ts,
-                a__has("import { join, dir } from \"./exp/path\";", "import { base } from \"./exp/path\";"),
+                a__has("import { join, dir } from \"./path\";", "import { base } from \"./path\";"),
                 a__no("import { join } from")
             )) of
                 true ->
@@ -1728,7 +1728,7 @@ end}
 % local
 % !caps: (!io !fs !exec !try)
 xar_st_monadic_macros(Td) ->
-    SMotd = ("(import exp.os :as os)\n" ++ "(import macros :as mac)\n" ++ "(import result :as r)\n" ++ "(def read-motd ((ctx os/AppCtx)) -> os/OsProg\n" ++ "  (let ((root (os/os-bag-dir ctx \"root\"))\n" ++ "        (con (os/os-bag-console ctx \"console\")))\n" ++ "    (cond\n" ++ "      ((null root) (os/os-exit 1 \"missing root DirCap\"))\n" ++ "      ((null con) (os/os-exit 1 \"missing ConsoleCap\"))\n" ++ "      (t (os/os-let ((ro (os/os-attenuate-ro root))\n" ++ "                     (f (os/os-open-at ro \"etc/motd\" 1))\n" ++ "                     (txt (os/os-read f))\n" ++ "                     (_ (os/os-println con txt)))\n" ++ "           (os/os-try (w (os/os-write f \"tamper\"))\n" ++ "             (if (os/osres-ok w)\n" ++ "               (os/os-exit 2 \"unexpected write on RO handle\")\n" ++ "               (os/os-exit 0 (cat \"RO write denied: \" (os/osres-err w))))))))))\n" ++ "(def monadic-more ((a any) (b any) (x i64))\n" ++ "  (progn\n" ++ "    (mac/let-result (r/Ok r/Err) ((u a) (v b)) (r/Ok (+ u v)))\n" ++ "    (let-some ((u a) (_ b)) (r/Some (+ u 1)))\n" ++ "    (let ((e (let-result ((z a)) (+ z 1))))\n" ++ "      (list e (os/os-let x) (os/os-try x) (let-result x) (let-some x)))))\n"),
+    SMotd = ("(import os :as os)\n" ++ "(import macros :as mac)\n" ++ "(import result :as r)\n" ++ "(def read-motd ((ctx os/AppCtx)) -> os/OsProg\n" ++ "  (let ((root (os/os-bag-dir ctx \"root\"))\n" ++ "        (con (os/os-bag-console ctx \"console\")))\n" ++ "    (cond\n" ++ "      ((null root) (os/os-exit 1 \"missing root DirCap\"))\n" ++ "      ((null con) (os/os-exit 1 \"missing ConsoleCap\"))\n" ++ "      (t (os/os-let ((ro (os/os-attenuate-ro root))\n" ++ "                     (f (os/os-open-at ro \"etc/motd\" 1))\n" ++ "                     (txt (os/os-read f))\n" ++ "                     (_ (os/os-println con txt)))\n" ++ "           (os/os-try (w (os/os-write f \"tamper\"))\n" ++ "             (if (os/osres-ok w)\n" ++ "               (os/os-exit 2 \"unexpected write on RO handle\")\n" ++ "               (os/os-exit 0 (cat \"RO write denied: \" (os/osres-err w))))))))))\n" ++ "(def monadic-more ((a any) (b any) (x i64))\n" ++ "  (progn\n" ++ "    (mac/let-result (r/Ok r/Err) ((u a) (v b)) (r/Ok (+ u v)))\n" ++ "    (let-some ((u a) (_ b)) (r/Some (+ u 1)))\n" ++ "    (let ((e (let-result ((z a)) (+ z 1))))\n" ++ "      (list e (os/os-let x) (os/os-try x) (let-result x) (let-some x)))))\n"),
     Pm = xar_parse_lisp(SMotd),
     case al_null(al_car(Pm)) of
         true -> {values, nil, "parse error in monadic macros fixture"};

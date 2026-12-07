@@ -2019,7 +2019,7 @@ pub fn xar_split_mod_segs_loop(s: String, i: i64, n: i64, start: i64, acc: XarSt
     }
 }
 
-/// Split a module name like 'exp.sh' into relative directory and filename segments.
+/// Split a module name like 'sh' into relative directory and filename segments.
 pub fn xar_split_mod_segs(name: String) -> XarStrList {
     xar_split_mod_segs_loop(name, 0, name.len(), 0, None)
 }

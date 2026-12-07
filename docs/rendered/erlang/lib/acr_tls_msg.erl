@@ -1164,7 +1164,7 @@ tls_groups_opt(S, Default) ->
 %% scalar; nil when either input is malformed.
 % -spec tls_kem_client_share(string(), string()) -> string() | nil.
 tls_kem_client_share(Seed, XSk) ->
-    case exp_crypto_mlkem:x25519_mlkem768_client_share(Seed, XSk) of
+    case crypto_mlkem:x25519_mlkem768_client_share(Seed, XSk) of
         _ -> share;
         _ -> nil;
         _ -> nil
@@ -1174,8 +1174,8 @@ tls_kem_client_share(Seed, XSk) ->
 %% malformed or non-canonical client ek or an all-zero X25519 secret.
 % -spec tls_kem_server_encaps(string(), string(), string()) -> {string(), string()} | nil.
 tls_kem_server_encaps(Share, M, XSk) ->
-    case exp_crypto_mlkem:x25519_mlkem768_server_encaps(Share, M, XSk) of
-        _ -> al_cons(exp_crypto_mlkem:kemenc_ct(enc), exp_crypto_mlkem:kemenc_ss(enc));
+    case crypto_mlkem:x25519_mlkem768_server_encaps(Share, M, XSk) of
+        _ -> al_cons(crypto_mlkem:kemenc_ct(enc), crypto_mlkem:kemenc_ss(enc));
         _ -> nil;
         _ -> nil
     end.
@@ -1184,7 +1184,7 @@ tls_kem_server_encaps(Share, M, XSk) ->
 %% wrongly sized share or an all-zero X25519 secret (a bad ciphertext yields FO implicit rejection instead).
 % -spec tls_kem_client_decaps(string(), string(), string()) -> string() | nil.
 tls_kem_client_decaps(Seed, XSk, Share) ->
-    case exp_crypto_mlkem:x25519_mlkem768_client_decaps(Seed, XSk, Share) of
+    case crypto_mlkem:x25519_mlkem768_client_decaps(Seed, XSk, Share) of
         _ -> ss;
         _ -> nil;
         _ -> nil

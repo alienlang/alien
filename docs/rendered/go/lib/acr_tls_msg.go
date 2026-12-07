@@ -225,7 +225,7 @@ func alNarrow[T any](x any) T {
 
 // import result as res
 
-// import exp.crypto_mlkem as kem
+// import crypto_mlkem as kem
 
 // Format a decimal length or HTTP status on the wire.
 func numberToString(n int64) string {

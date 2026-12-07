@@ -3677,7 +3677,7 @@ xav_find_alien_cli(Comp) ->
         end
     end.
 
-%% Flatten `tests/exp_graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
+%% Flatten `tests/graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
 % local
 % !caps: (!fs-ro !exec)
 % -spec xav_write_gql_reg(string(), string()) -> string().
@@ -3692,7 +3692,7 @@ xav_write_gql_reg(Comp, Td) ->
             "--lib-dir",
             "lib",
             "--file",
-            "tests/exp_graphql_test.aln",
+            "tests/graphql_test.aln",
             "--expand-macros",
             "--out",
             OutP

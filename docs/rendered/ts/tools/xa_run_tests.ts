@@ -57,15 +57,15 @@ function al_div(a: any, b: any): any { // integers (BigInt): floored division (r
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-import * as s from "./exp/str";
+import * as s from "./str";
 
-import * as cli from "./exp/cli";
+import * as cli from "./cli";
 
-import * as sh from "./exp/sh";
+import * as sh from "./sh";
 
-import * as tk from "./exp/testkit";
+import * as tk from "./testkit";
 
-import * as expManifest from "./xa_run_tests_exp";
+import * as expManifest from "./xa_run_tests_lib";
 
 /** List of string tokens (argv, lines, file paths, tool names). */
 export type XrtStrList = readonly string[];
@@ -100,7 +100,7 @@ export type XrtResMap = ReadonlyMap<bigint, XrtJobRes>;
 /** Immutable runner configuration map. */
 export type XrtCfg = ReadonlyMap<string, unknown>;
 
-/** Convert a dynamic exp.sh ExecRes vector into a statically checked #(rc stdout stderr) tuple. */
+/** Convert a dynamic sh ExecRes vector into a statically checked #(rc stdout stderr) tuple. */
 export function xrtAsCmdRes(r: readonly unknown[]): XrtCmdRes {
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n)];
 }
@@ -394,7 +394,7 @@ function xrtStrListToSet(xs: XrtStrList, acc: XrtStrSet): XrtStrSet {
   }
 }
 
-/** Read requested environment variables directly from /proc/self/environ without forking, falling back to exp.sh/getenv-many. */
+/** Read requested environment variables directly from /proc/self/environ without forking, falling back to sh/getenv-many. */
 // local
 /** @caps (!fs-ro !exec !try) */
 function xrtGetenvMany(names: XrtStrList): ReadonlyMap<string, string> {
@@ -478,7 +478,7 @@ export function xrtBuildConfig(argv0: unknown): unknown {
   ]);
 }
 
-/** Declare CLI option specs parsed by exp.cli (keeping jobs as string for strict 1..9999 validation). */
+/** Declare CLI option specs parsed by cli (keeping jobs as string for strict 1..9999 validation). */
 export function xrtCliSpecs(): unknown {
   return [
     ["jobs", sym("str"), "-j", null, "Max parallel jobs (1..9999; default auto 1..8)"],
@@ -489,7 +489,7 @@ export function xrtCliSpecs(): unknown {
   ];
 }
 
-/** Format the concise usage string plus exp.cli option details. */
+/** Format the concise usage string plus cli option details. */
 export function xrtUsageText(prog: unknown): unknown {
   const p = ((stringp(prog) && (al_len(prog) > 0n)) ? prog : "alien-runner");
   return ("usage: " + p + " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n" + cli.formatUsage(p, "Native Alien test, examples, and verification runner.", xrtCliSpecs()));
@@ -742,7 +742,7 @@ function xrtDetectJobsWith(hasOmpEnv: boolean): bigint {
   }
 }
 
-/** Auto-detect default parallel job count honoring process CPU affinity (falling back to exp.sh/nproc), clamped to 1..8. */
+/** Auto-detect default parallel job count honoring process CPU affinity (falling back to sh/nproc), clamped to 1..8. */
 /** @caps (!fs-ro !exec !try) */
 export function xrtDetectJobs(): unknown {
   return xrtDetectJobsWith(null);
@@ -779,12 +779,12 @@ export function xrtValidCmdP(cmd: unknown): unknown {
   );
 }
 
-/** System-path optional tools probed strictly via exp.sh/sys-which. */
+/** System-path optional tools probed strictly via sh/sys-which. */
 export function xrtSysTools(): unknown {
   return ["as", "ld", "objdump", "ldd", "python3", "node", "gcc"];
 }
 
-/** PATH/user-dir optional tools probed via exp.sh/which (with specialized probes for lean and qemu-aarch64). */
+/** PATH/user-dir optional tools probed via sh/which (with specialized probes for lean and qemu-aarch64). */
 export function xrtPathTools(): unknown {
   return ["rustc", "cargo", "lean", "make", "timeout", "qemu-aarch64", "go", "erlc", "erl"];
 }
@@ -2311,7 +2311,7 @@ export function xrtRunSerialList(st: XrtState, jobs: readonly XrtJob[]): XrtStat
   }
 }
 
-/** Test whether every job in jobs has kind 'cmd so the wave can delegate directly to exp.sh/run-parallel. */
+/** Test whether every job in jobs has kind 'cmd so the wave can delegate directly to sh/run-parallel. */
 export function xrtAllCmdJobsP(jobs: readonly XrtJob[]): boolean {
   if ((jobs === null)) {
     return true;
@@ -2322,7 +2322,7 @@ export function xrtAllCmdJobsP(jobs: readonly XrtJob[]): boolean {
   }
 }
 
-/** Convert a list of 'cmd jobs into exp.sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs). */
+/** Convert a list of 'cmd jobs into sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs). */
 export function xrtJobsToShSpecs(jobs: readonly XrtJob[], acc: unknown): unknown {
   if ((jobs === null)) {
     return reverse(acc);
@@ -2628,7 +2628,7 @@ export function xrtRunWaveActors(st: XrtState, maxJobs: unknown, jobs: readonly 
   }
 }
 
-/** Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to exp.sh/run-parallel). */
+/** Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to sh/run-parallel). */
 /** @caps (!io !fs !exec !actors !try) */
 export function xrtRunWave(st: XrtState, maxJobs: unknown, jobs: readonly XrtJob[]): XrtState {
   if ((jobs === null)) {
@@ -2690,33 +2690,32 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
   const toolFs = xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", null);
   const toolShardFs = xrtToolShardFiles(repoRoot);
   const libFs = xrtListMatchingFiles(repoRoot, "lib", "", ".aln", null);
-  const expFs = xrtListMatchingFiles(repoRoot, "lib/exp", "", ".aln", null);
-  const mlFs = xrtListMatchingFiles(repoRoot, "lib/exp/ml", "", ".aln", null);
+  const mlFs = xrtListMatchingFiles(repoRoot, "lib/ml", "", ".aln", null);
   const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
   const benchFs = expManifest.xrtFmtCheckBenchFiles();
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = expManifest.xrtFmtCheckTestFiles();
-  return append(srcFs, toolFs, toolShardFs, libFs, expFs, mlFs, exFs, benchFs, scriptFs, testFs);
+  return append(srcFs, toolFs, toolShardFs, libFs, mlFs, exFs, benchFs, scriptFs, testFs);
 }
 
-/** Turn pure experimental rows into ordinary runner command jobs, keeping submission order. */
+/** Turn pure library rows into ordinary runner command jobs, keeping submission order. */
 // local
-function xrtExpCmdJobs(repo: string, envPairs: unknown, cwd: unknown, specs: readonly expManifest.Xrtexpjobspec[], acc: readonly XrtJob[]): readonly XrtJob[] {
+function xrtLibCmdJobs(repo: string, envPairs: unknown, cwd: unknown, specs: readonly expManifest.Xrtlibjobspec[], acc: readonly XrtJob[]): readonly XrtJob[] {
   if ((specs === null)) {
     return reverse(acc);
   } else {
     const spec = head(specs);
     const job = xrtCmdJob(al_at(spec, 0n), "", xrtAlnScript(repo, al_at(spec, 1n), al_at(spec, 2n)), envPairs, cwd, null);
-    return xrtExpCmdJobs(repo, envPairs, cwd, tail(specs), cons(job, acc));
+    return xrtLibCmdJobs(repo, envPairs, cwd, tail(specs), cons(job, acc));
   }
 }
 
-/** Add the experimental compression gates after the regular test wave. */
+/** Add the library compression gates after the regular test wave. */
 export function xrtCompressionJobs(cfg: unknown): unknown {
   const repo = (cfg.get("repo") ?? null);
   const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? repo : null);
   const env = [cons("PATH", (cfg.get("script-path") ?? null))];
-  return xrtExpCmdJobs(repo, env, wd, expManifest.xrtCompressionManifest(), null);
+  return xrtLibCmdJobs(repo, env, wd, expManifest.xrtCompressionManifest(), null);
 }
 
 /** Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks. */
@@ -2844,7 +2843,7 @@ export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
   return append(
     xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b),
     append(
-      xrtExpCmdJobs(repo, envS, wd, expManifest.xrtWave1ExpJobs(), null),
+      xrtLibCmdJobs(repo, envS, wd, expManifest.xrtWave1LibJobs(), null),
       xrtWave1ToolJobs(cfg, repo, needCd, wd, augPath, scriptPath, envS, irvLog, fmtFiles)
     )
   );

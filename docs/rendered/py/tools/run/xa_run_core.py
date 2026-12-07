@@ -1716,7 +1716,7 @@ def xar_split_mod_segs_loop(s: str, i: int, n: int, start: int, acc: XarStrList)
     else:
         return xar_split_mod_segs_loop(s, al_wrap((i + 1)), n, start, acc)
 
-# Split a module name like 'exp.sh' into relative directory and filename segments.
+# Split a module name like 'sh' into relative directory and filename segments.
 def xar_split_mod_segs(name: str) -> XarStrList:
     return xar_split_mod_segs_loop(name, 0, al_len(name), 0, None)
 

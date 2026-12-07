@@ -5728,7 +5728,7 @@ def xav_find_alien_cli(comp: str) -> str:
     else:
         return "build/alien"
 
-# Flatten `tests/exp_graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
+# Flatten `tests/graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
 # local
 # !caps: (!fs-ro !exec)
 def xav_write_gql_reg(comp: str, td: str) -> str:
@@ -5742,7 +5742,7 @@ def xav_write_gql_reg(comp: str, td: str) -> str:
         "--lib-dir",
         "lib",
         "--file",
-        "tests/exp_graphql_test.aln",
+        "tests/graphql_test.aln",
         "--expand-macros",
         "--out",
         out_p

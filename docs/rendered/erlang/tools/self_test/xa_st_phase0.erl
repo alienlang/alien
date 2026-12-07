@@ -2055,14 +2055,14 @@ xat_sl_selfcheck_caps() ->
             xat_sl_expect(
                 "lib-over-cap",
                 Rt0,
-                [al_cons("lib/exp/x.aln", xat_sl_rep("1\n", 2001, nil))],
+                [al_cons("lib/x.aln", xat_sl_rep("1\n", 2001, nil))],
                 "2001 LOC exceeds the 2000-LOC"
             ),
-            xat_sl_expect("lib-at-cap", Rt0, [al_cons("lib/exp/x.aln", xat_sl_rep("1\n", 2000, nil))], nil),
+            xat_sl_expect("lib-at-cap", Rt0, [al_cons("lib/x.aln", xat_sl_rep("1\n", 2000, nil))], nil),
             xat_sl_expect(
                 "lib-ratcheted",
-                xat_sl_rt(0, " (\"lib/exp/x.aln\" 2100)", ""),
-                [al_cons("lib/exp/x.aln", xat_sl_rep("1\n", 2001, nil))],
+                xat_sl_rt(0, " (\"lib/x.aln\" 2100)", ""),
+                [al_cons("lib/x.aln", xat_sl_rep("1\n", 2001, nil))],
                 nil
             ),
             xat_sl_expect(

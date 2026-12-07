@@ -1143,7 +1143,7 @@ def xat_check_p16a(cli_bin, comp, td):
         )(xat_path_join(td, "p16a_uniq_o2_elf"))
     )
 
-# Return the Phase 17A macro fixture: a module macro builds, from quoted lists (the exp.flac_frame shape), a loop over
+# Return the Phase 17A macro fixture: a module macro builds, from quoted lists (the flac_frame shape), a loop over
 # the module's hand-written `-> !i64-vec` helper; resolved at its expansion site, the helper updates in place.
 def xat_p16a_mac_src():
     return string_join(

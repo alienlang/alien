@@ -70,7 +70,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import result as r
 
-// import exp.x509_pqc as pqc
+// import x509_pqc as pqc
 
 /** Compare ASCII DNS names case-insensitively without allocating normalized copies. */
 // local
@@ -828,7 +828,7 @@ function acr_tls_asn1__parsePkcs8Key(der) {
 }
 
 /**
- * Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+ * Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by x509_pqc) to (cons 'mldsaNN seed);
  * nil for an expanded-only key, since TLS signing needs the 32-byte seed.
  */
 // local

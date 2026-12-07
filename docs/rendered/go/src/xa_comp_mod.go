@@ -1653,7 +1653,7 @@ func xaExportUniqP(nm any, utbl any) any {
 }
 
 // Drop imported-module functions (qualified `mod/name`) that take unique parameters: they are library kit
-// internals (for example `exp.crypto_mlkem_ntt/ntt-at`) that other modules call, never host entry points, so the
+// internals (for example `crypto_mlkem_ntt/ntt-at`) that other modules call, never host entry points, so the
 // host-resolvable export table leaves them out instead of rejecting the whole program.
 func xaHostExportFilter(names any, utbl any, acc any) any {
 	if (names == nil) {
