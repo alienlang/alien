@@ -16,6 +16,7 @@
   (import touch.fe :as fe)
   (import touch.aot_arm64_opt :as opt)
   (import touch.aot_wasm32_enc :as we)
+  (import touch.aot_wasm32_stubs :as ws)
   (import result :as res)
   (export WasmAotResult WasmAotOk WasmAotErr
           wasm-aot-ok? wasm-aot-err? wasm-aot-ok-bytes wasm-aot-err-code wasm-aot-err-msg
@@ -67,12 +68,26 @@
   (def- FN-MK-EFFECT () -> i64 22)
   (def- FN-FREEZE () -> i64 23)
   (def- FN-I59-OP () -> i64 24)
-  ;; Module-local helper functions emitted right after imports (indices 25, 26):
-  ;;   25: __w_trap(ctx:i32, err:i32, code:i32) -> i64 (sets ctx->trap & *err, returns AM_NIL)
-  ;;   26: __w_mk_pair(ctx:i32, err:i32, car:i64, cdr:i64) -> i64 (inline bump alloc, fallback am_rt_mk_pair)
+  ;; Module-local helper functions emitted right after imports (indices 25..33):
+  ;;   25: __w_trap(ctx:i32, err:i32, code:i32) -> i64
+  ;;   26: __w_obj_ptr(ctx:i32, v:i64, tag:i32) -> i32 (provenance check across spaces[0..nspaces-1])
+  ;;   27: __w_mk_pair(ctx:i32, err:i32, car:i64, cdr:i64) -> i64
+  ;;   28: __w_mk_vec(ctx:i32, elems:i32, count:i32, err:i32) -> i64
+  ;;   29: __w_car(ctx:i32, v:i64, err:i32) -> i64
+  ;;   30: __w_cdr(ctx:i32, v:i64, err:i32) -> i64
+  ;;   31: __w_vec_get(ctx:i32, v:i64, idx:i64, err:i32) -> i64
+  ;;   32: __w_vec_len(ctx:i32, v:i64, err:i32) -> i64
+  ;;   33: __w_struct_get(ctx:i32, v:i64, idx:i32, err:i32) -> i64
   (def- FN-LOCAL-TRAP () -> i64 25)
-  (def- FN-LOCAL-MK-PAIR () -> i64 26)
-  (def- USER-FN-BASE () -> i64 27)
+  (def- FN-LOCAL-OBJ-PTR () -> i64 26)
+  (def- FN-LOCAL-MK-PAIR () -> i64 27)
+  (def- FN-LOCAL-MK-VEC () -> i64 28)
+  (def- FN-LOCAL-CAR () -> i64 29)
+  (def- FN-LOCAL-CDR () -> i64 30)
+  (def- FN-LOCAL-VEC-GET () -> i64 31)
+  (def- FN-LOCAL-VEC-LEN () -> i64 32)
+  (def- FN-LOCAL-STRUCT-GET () -> i64 33)
+  (def- USER-FN-BASE () -> i64 34)
 
   ;; Module-wide single-pass rodata builder (schema_desc + cstrs + 8B-aligned kvecs).
   (struct WPool
@@ -616,8 +631,8 @@
                  (s3 (emit-op-u s2 (we/OP-LOCAL-GET) 0))
                  (s4 (emit-op-u s3 (we/OP-LOCAL-GET) t0))
                  (s5 (emit-op-u s4 (we/OP-LOCAL-GET) 1))
-                 (fn (cond ((equal op "car") (FN-CAR)) ((equal op "cdr") (FN-CDR))
-                           ((equal op "freeze") (FN-FREEZE)) (t (FN-VEC-LEN))))
+                 (fn (cond ((equal op "car") (FN-LOCAL-CAR)) ((equal op "cdr") (FN-LOCAL-CDR))
+                           ((equal op "freeze") (FN-FREEZE)) (t (FN-LOCAL-VEC-LEN))))
                  (s6 (emit-err-check (emit-op-u s5 (we/OP-CALL) fn))))
             (WLowOk (if (equal op "vec-len") (emit-b1 (emit-i64 s6 3) (we/OP-I64-SHL)) s6))))))
       ((equal op "cons")
@@ -648,7 +663,7 @@
                  (s4 (emit-op-u s3 (we/OP-LOCAL-GET) la))
                  (s5 (emit-b1 (emit-i64 (emit-op-u s4 (we/OP-LOCAL-GET) lb) 3) (we/OP-I64-SHR-S)))
                  (s6 (emit-op-u s5 (we/OP-LOCAL-GET) 1)))
-            (WLowOk (emit-err-check (emit-op-u s6 (we/OP-CALL) (FN-VEC-GET))))))))
+            (WLowOk (emit-err-check (emit-op-u s6 (we/OP-CALL) (FN-LOCAL-VEC-GET))))))))
       ((equal op "make-effect")
        (match (lower-pair (car args) (cadr args) env st)
          ((res/Err ep) (WLowErr (car ep) (cdr ep)))
@@ -692,7 +707,7 @@
               (s3 (emit-ro-addr s2 (cdr ir)))
               (s4 (emit-op-s s3 (we/OP-I32-CONST) n))
               (s5 (emit-op-u s4 (we/OP-LOCAL-GET) 1)))
-         (WLowOk (emit-err-nil (emit-op-u s5 (we/OP-CALL) (FN-MK-VEC))))))
+         (WLowOk (emit-err-nil (emit-op-u s5 (we/OP-CALL) (FN-LOCAL-MK-VEC))))))
       (t
        (let* ((saved (wfnst-cur-slot st))
               (n (len args))
@@ -709,7 +724,7 @@
               (s3 (if (= n 0) (emit-op-s s2 (we/OP-I32-CONST) 0) (emit-slot-addr s2 base)))
               (s4 (emit-op-s s3 (we/OP-I32-CONST) n))
               (s5 (emit-op-u s4 (we/OP-LOCAL-GET) 1)))
-         (WLowOk (set-slot (emit-err-nil (emit-op-u s5 (we/OP-CALL) (FN-MK-VEC))) saved))))
+         (WLowOk (set-slot (emit-err-nil (emit-op-u s5 (we/OP-CALL) (FN-LOCAL-MK-VEC))) saved))))
       ((equal op "vec-set")
        (let* ((t1 (l-t1 s1))
               (s2 (emit-op-u (emit-mem (emit-slot-addr s1 (+ base 1)) (we/OP-I64-LOAD) 3 0) (we/OP-LOCAL-SET) t1))
@@ -873,7 +888,7 @@
                 (WLowOk (emit-b1 (emit-i64 s7 3) (we/OP-I64-SHL))))
               (let* ((s5 (emit-op-s s4 (we/OP-I32-CONST) fidx))
                      (s6 (emit-op-u s5 (we/OP-LOCAL-GET) 1)))
-                (WLowOk (emit-err-check (emit-op-u s6 (we/OP-CALL) (FN-STRUCT-GET))))))))))
+                (WLowOk (emit-err-check (emit-op-u s6 (we/OP-CALL) (FN-LOCAL-STRUCT-GET))))))))))
       ((fe/MEStructPred obj tidx cid)
        (match (lower-expr obj env st nil)
          ((WLowErr c m) (WLowErr c m))
@@ -1162,93 +1177,19 @@
   (def- export-fn-entry ((name str) (fidx i64)) -> str
     (cat (we/wasm-str name) (bytes-byte 0) (we/u32-leb fidx)))
 
-  ;; Module-local helper 25: __w_trap(ctx:i32, err:i32, code:i32) -> i64 (AM_NIL=1).
-  (def- build-local-trap-fn () -> str
-    (let* ((s0 (make-wfnst nil 0 0 0 0 0 nil (wpool-new "")))
-           (s1 (emit-b1 (emit-mem (emit-op-u s0 (we/OP-LOCAL-GET) 0) (we/OP-I32-LOAD) 2 68) (we/OP-I32-EQZ)))
-           (s2 (emit-op-u s1 (we/OP-IF) 64))
-           (s3 (emit-mem (emit-op-u (emit-op-u s2 (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 2)
-                         (we/OP-I32-STORE) 2 68))
-           (s4 (emit-b1 s3 (we/OP-END)))
-           (s5 (emit-mem (emit-op-u (emit-op-u s4 (we/OP-LOCAL-GET) 1) (we/OP-LOCAL-GET) 2)
-                         (we/OP-I32-STORE) 2 0))
-           (s6 (emit-b1 (emit-i64 s5 1) (we/OP-END))))
-      (wrap-code-body (we/u32-leb 0) (concat-list (reverse (wfnst-code-rev s6))))))
-
-  ;; Module-local helper 26: __w_mk_pair(ctx:i32, err:i32, car:i64, cdr:i64) -> i64.
-  ;; Fast inline bump alloc in ctx->arena (work -= 1, 24B pair) avoiding cross-instance call;
-  ;; falls back to env.am_rt_mk_pair on OOM/fuel/null arena for 100% bit-exact errors.
-  (def- build-local-mk-pair-fn () -> str
-    (let* (;; Locals: 4=arena(i32), 5=base(i32), 6=cap(i32), 7=used(i32), 8=p(i32), 9=work(i64)
-           (locs (cat (we/u32-leb 2) (we/u32-leb 5) (bytes-byte (we/VAL-I32))
-                      (we/u32-leb 1) (bytes-byte (we/VAL-I64))))
-           (s0 (make-wfnst nil 0 0 0 0 0 nil (wpool-new "")))
-           (s1 (emit-op-u s0 (we/OP-BLOCK) 64)) ; $slow
-           ;; work = ctx->work - 1; if work < 0 br $slow
-           (s2 (emit-b1 (emit-i64 (emit-op-u (emit-b1 (emit-i64 (emit-mem (emit-op-u s1 (we/OP-LOCAL-GET) 0)
-                                                                          (we/OP-I64-LOAD) 3 56) 1) (we/OP-I64-SUB))
-                                             (we/OP-LOCAL-TEE) 9) 0) (we/OP-I64-LT-S)))
-           (s3 (emit-op-u s2 (we/OP-BR-IF) 0))
-           ;; arena = ctx->arena; if !arena br $slow
-           (s4 (emit-b1 (emit-op-u (emit-mem (emit-op-u s3 (we/OP-LOCAL-GET) 0) (we/OP-I32-LOAD) 2 4)
-                                   (we/OP-LOCAL-TEE) 4) (we/OP-I32-EQZ)))
-           (s5 (emit-op-u s4 (we/OP-BR-IF) 0))
-           ;; base, cap, used
-           (s6 (emit-b1 (emit-op-u (emit-mem (emit-op-u s5 (we/OP-LOCAL-GET) 4) (we/OP-I32-LOAD) 2 0)
-                                   (we/OP-LOCAL-TEE) 5) (we/OP-I32-EQZ)))
-           (s7 (emit-op-u s6 (we/OP-BR-IF) 0))
-           (s8 (emit-op-u (emit-mem (emit-op-u s7 (we/OP-LOCAL-GET) 4) (we/OP-I32-LOAD) 2 4) (we/OP-LOCAL-SET) 6))
-           (s9 (emit-op-u (emit-mem (emit-op-u s8 (we/OP-LOCAL-GET) 4) (we/OP-I32-LOAD) 2 8) (we/OP-LOCAL-SET) 7))
-           ;; if used >u cap br $slow
-           (s10 (emit-op-u (emit-b1 (emit-op-u (emit-op-u s9 (we/OP-LOCAL-GET) 7) (we/OP-LOCAL-GET) 6)
-                                    (we/OP-I32-GT-U)) (we/OP-BR-IF) 0))
-           ;; if 24 >u (cap - used) br $slow
-           (s11 (emit-op-u (emit-b1 (emit-b1 (emit-op-u (emit-op-u (emit-op-s s10 (we/OP-I32-CONST) 24)
-                                                                   (we/OP-LOCAL-GET) 6) (we/OP-LOCAL-GET) 7)
-                                             (we/OP-I32-SUB)) (we/OP-I32-GT-U)) (we/OP-BR-IF) 0))
-           ;; Commit work & used
-           (s12 (emit-mem (emit-op-u (emit-op-u s11 (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 9)
-                          (we/OP-I64-STORE) 3 56))
-           (s13 (emit-mem (emit-b1 (emit-op-s (emit-op-u (emit-op-u s12 (we/OP-LOCAL-GET) 4) (we/OP-LOCAL-GET) 7)
-                                              (we/OP-I32-CONST) 24) (we/OP-I32-ADD))
-                          (we/OP-I32-STORE) 2 8))
-           ;; p = base + old_used
-           (s14 (emit-op-u (emit-b1 (emit-op-u (emit-op-u s13 (we/OP-LOCAL-GET) 5) (we/OP-LOCAL-GET) 7)
-                                    (we/OP-I32-ADD)) (we/OP-LOCAL-SET) 8))
-           ;; Write AmObjHdr low 32b: 6 | ((arena_id & 255) * 256)
-           (s15 (emit-mem (emit-b1 (emit-op-s (emit-b1 (emit-op-s (emit-b1 (emit-op-s (emit-mem (emit-op-u (emit-op-u s14 (we/OP-LOCAL-GET) 8) (we/OP-LOCAL-GET) 4)
-                                                                                                (we/OP-I32-LOAD) 2 12)
-                                                                                      (we/OP-I32-CONST) 255) (we/OP-I32-AND))
-                                                                  (we/OP-I32-CONST) 256) (we/OP-I32-MUL))
-                                              (we/OP-I32-CONST) 6) (we/OP-I32-OR))
-                          (we/OP-I32-STORE) 2 0))
-           ;; payload_len = 16 at [p + 4], car at [p + 8], cdr at [p + 16]
-           (s16 (emit-mem (emit-op-s (emit-op-u s15 (we/OP-LOCAL-GET) 8) (we/OP-I32-CONST) 16)
-                          (we/OP-I32-STORE) 2 4))
-           (s17 (emit-mem (emit-op-u (emit-op-u s16 (we/OP-LOCAL-GET) 8) (we/OP-LOCAL-GET) 2)
-                          (we/OP-I64-STORE) 3 8))
-           (s18 (emit-mem (emit-op-u (emit-op-u s17 (we/OP-LOCAL-GET) 8) (we/OP-LOCAL-GET) 3)
-                          (we/OP-I64-STORE) 3 16))
-           ;; return (i64.extend_i32_u p) | 6
-           (s19 (emit-b1 (emit-b1 (emit-i64 (emit-b1 (emit-op-u s18 (we/OP-LOCAL-GET) 8)
-                                                     (we/OP-I64-EXTEND-I32-U)) 6) (we/OP-I64-OR))
-                         (we/OP-RETURN)))
-           ;; $slow: call am_rt_mk_pair(ctx, car, cdr, err)
-           (s20 (emit-b1 s19 (we/OP-END)))
-           (s21 (emit-op-u (emit-op-u (emit-op-u (emit-op-u s20 (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 2)
-                                      (we/OP-LOCAL-GET) 3) (we/OP-LOCAL-GET) 1))
-           (s22 (emit-b1 (emit-op-u s21 (we/OP-CALL) (FN-MK-PAIR)) (we/OP-END))))
-      ;; Drop unused s15 by chaining from s14 -> s15b cleanly below
-      (wrap-code-body locs (concat-list (reverse (wfnst-code-rev s22))))))
-
   (def- assemble-wasm ((m fe/MirMod) (bodies (list str)) (wp WPool)) -> str
     (let* ((I (we/VAL-I32)) (J (we/VAL-I64))
            (fns (fe/mirmod-fns m))
            (nfns (len fns))
            (r0 (build-rt-imports (rt-import-specs) (make-tpool (map) nil 0) nil))
            (t-trap (intern-type (car r0) (enc-sig (list I I I) (list J))))
-           (t-pair (intern-type (car t-trap) (enc-sig (list I I J J) (list J))))
-           (r1 (intern-user-types fns (car t-pair) nil))
+           (t-obj (intern-type (car t-trap) (enc-sig (list I J I) (list I))))
+           (t-pair (intern-type (car t-obj) (enc-sig (list I I J J) (list J))))
+           (t-vec (intern-type (car t-pair) (enc-sig (list I I I I) (list J))))
+           (t-acc (intern-type (car t-vec) (enc-sig (list I J I) (list J))))
+           (t-vget (intern-type (car t-acc) (enc-sig (list I J J I) (list J))))
+           (t-sget (intern-type (car t-vget) (enc-sig (list I J I I) (list J))))
+           (r1 (intern-user-types fns (car t-sget) nil))
            (t-init (intern-type (car r1) (enc-sig (list I I) (list I))))
            (t-upd (intern-type (car t-init) (enc-sig (list I J J I) (list I))))
            (t-view (intern-type (car t-upd) (enc-sig (list I J I) (list I))))
@@ -1262,8 +1203,16 @@
            (imp-g0 (cat (we/wasm-str "env") (we/wasm-str "rodata_base") (bytes-byte 3) (bytes-byte I) (bytes-byte 0)))
            (imp-g1 (cat (we/wasm-str "env") (we/wasm-str "aot_sp") (bytes-byte 3) (bytes-byte I) (bytes-byte 1)))
            (sec-imp (we/wasm-sec (we/SEC-IMPORT) (we/wasm-vec (cons imp-mem (cons imp-g0 (cons imp-g1 (cdr r0)))))))
-           ;; Section 3: Functions (2 local helpers + user fns + 5 exported wrappers)
-           (loc-tidxs (list (we/u32-leb (cdr t-trap)) (we/u32-leb (cdr t-pair))))
+           ;; Section 3: Functions (9 local helpers + user fns + 5 exported wrappers)
+           (loc-tidxs (list (we/u32-leb (cdr t-trap))
+                            (we/u32-leb (cdr t-obj))
+                            (we/u32-leb (cdr t-pair))
+                            (we/u32-leb (cdr t-vec))
+                            (we/u32-leb (cdr t-acc))
+                            (we/u32-leb (cdr t-acc))
+                            (we/u32-leb (cdr t-vget))
+                            (we/u32-leb (cdr t-acc))
+                            (we/u32-leb (cdr t-sget))))
            (wrap-tidxs (list (we/u32-leb (cdr t-init)) (we/u32-leb (cdr t-upd))
                              (we/u32-leb (cdr t-view)) (we/u32-leb (cdr t-rrow))
                              (we/u32-leb (cdr t-meta))))
@@ -1276,11 +1225,18 @@
                                          (export-fn-entry "view" (+ wb 2))
                                          (export-fn-entry "render_row" (+ wb 3))
                                          (export-fn-entry "meta" (+ wb 4))))))
-           ;; Section 10: Code (2 local helpers + user bodies + 5 wrapper bodies)
+           ;; Section 10: Code (9 local helpers + user bodies + 5 wrapper bodies)
            (rrow-idx (fe/mirmod-entry-render-row m))
            (has-rrow (if (= rrow-idx 65535) 0 1))
-           (w-trap (build-local-trap-fn))
-           (w-pair (build-local-mk-pair-fn))
+           (loc-bodies (list (ws/build-local-trap-fn)
+                             (ws/build-local-obj-ptr-fn)
+                             (ws/build-local-mk-pair-fn (FN-MK-PAIR))
+                             (ws/build-local-mk-vec-fn (FN-MK-VEC))
+                             (ws/build-local-car-fn (FN-LOCAL-OBJ-PTR) (FN-CAR))
+                             (ws/build-local-cdr-fn (FN-LOCAL-OBJ-PTR) (FN-CDR))
+                             (ws/build-local-vec-get-fn (FN-LOCAL-OBJ-PTR) (FN-VEC-GET))
+                             (ws/build-local-vec-len-fn (FN-LOCAL-OBJ-PTR) (FN-VEC-LEN))
+                             (ws/build-local-struct-get-fn (FN-LOCAL-OBJ-PTR) (FN-STRUCT-GET))))
            (w-init (build-wrapper 0 (fe/mirmod-entry-init m) (wpool-cstr-n wp) (wpool-cstr-arena-bytes wp)))
            (w-upd (build-wrapper 1 (fe/mirmod-entry-update m) 0 0))
            (w-view (build-wrapper 2 (fe/mirmod-entry-view m) 0 0))
@@ -1288,7 +1244,7 @@
            (w-meta (build-meta-fn (len (fe/mirmod-schema-desc m)) (fe/mirmod-schema-hash-bytes m)
                                   (fe/mirmod-cap-mask m) has-rrow))
            (sec-code (we/wasm-sec (we/SEC-CODE)
-                       (we/wasm-vec (cons w-trap (cons w-pair (append bodies (list w-init w-upd w-view w-rrow w-meta)))))))
+                       (we/wasm-vec (append loc-bodies (append bodies (list w-init w-upd w-view w-rrow w-meta))))))
            ;; Section 11: Active Data Segment at (global.get 0) = rodata_base
            (rodata (concat-list (reverse (wpool-ro-chunks-rev wp))))
            (data-seg (cat (bytes-byte 0) (bytes-byte (we/OP-GLOBAL-GET)) (we/u32-leb 0)
