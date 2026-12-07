@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 153 fns, 0 structs | 27 effectful]
+% [Alien pure view (erlang) | 156 fns, 0 structs | 27 effectful]
 -module(alien_mod).
--export([xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_pass1_units/6, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit_core/3, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_add_scan_def_lbls/2, xa_air_add_def_lbls_loop/3, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/5, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_pub_roots/4, xa_air_shake_mod/4, xa_air_dropped_user_fns/5, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/13, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/13, xa_air_mt_std_roots/3, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_opt_hl_fns/2, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_air_lam_owner/1, xa_air_fn_bt_owner/1, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_lam_pair_p/1, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/5, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_dump_air_a64_inst/1, xa_dump_air_a64_insts_loop/2, xa_dump_air_a64_insts/1, xa_dump_air_a64_fns_loop/8, xa_dump_air_a64_mir_sexp_core/2, xa_dump_air_a64_mir_to/2, xa_dump_air_a64_mir_o2_to/2, xa_dump_air_a64_s_lbls/2, xa_dump_air_a64_s_mir_to/2]).
+-export([xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_pass1_units/6, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit_core/3, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_add_scan_def_lbls/2, xa_air_add_def_lbls_loop/3, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/5, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_pub_roots/4, xa_air_shake_mod/4, xa_air_dropped_user_fns/5, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/13, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/13, xa_air_mt_std_roots/3, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_opt_hl_fns/2, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_str_digits_from_p/3, xa_air_strip_sroa_env/1, xa_air_lam_owner/1, xa_air_lbl_user_fid/2, xa_air_fn_bt_owner/2, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_lam_pair_p/1, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/5, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_dump_air_a64_inst/1, xa_dump_air_a64_insts_loop/2, xa_dump_air_a64_insts/1, xa_dump_air_a64_fns_loop/8, xa_dump_air_a64_mir_sexp_core/2, xa_dump_air_a64_mir_to/2, xa_dump_air_a64_mir_o2_to/2, xa_dump_air_a64_s_lbls/2, xa_dump_air_a64_s_mir_to/2]).
 
 %% Record `<mod>/<sym>` entries from a module `(export ...)` clause into the unit's exported-symbol AVL set.
 xa_xao_add_mod_exps(Mname, Syms, Acc) ->
@@ -2865,35 +2865,79 @@ xa_str_last_byte(S, Ch, I) ->
         end
     end.
 
+%% True when every byte of `s` from `i` to `n - 1` is an ASCII decimal digit (`0`..`9`).
+xa_str_digits_from_p(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false -> case al_truthy(begin
+            C = al_at(S, I),
+            ((C >= 48) andalso (C =< 57))
+        end) of
+            true -> xa_str_digits_from_p(S, al_wrap((I + 1)), N);
+            false -> nil
+        end
+    end.
+
+%% Strip any trailing `__sroa_env<digits>` suffix(es) from `fname`, returning the base name.
+xa_air_strip_sroa_env(Fname) ->
+    N = al_len(Fname),
+    Us = xa_str_last_byte(Fname, 95, al_wrap((N - 1))),
+    P = al_wrap((Us - 6)),
+    case ((P > 0) andalso
+        (al_wrap((Us + 4)) < N) andalso
+        al_truthy(string_eq_at(Fname, P, "__sroa_env")) andalso
+        al_truthy(xa_str_digits_from_p(Fname, al_wrap((Us + 4)), N))) of
+        true -> xa_air_strip_sroa_env(al_sub(Fname, 0, P));
+        false -> Fname
+    end.
+
 %% Extract the enclosing owner function name from a lifted-lambda symbol `__air_lam_<owner>_<id>`, or `nil`.
 xa_air_lam_owner(Fname) ->
-    N = al_len(Fname),
-    case ((N > 10) andalso (al_sub(Fname, 0, 10) =:= "__air_lam_")) of
+    Base = xa_air_strip_sroa_env(Fname),
+    N = al_len(Base),
+    case ((N > 10) andalso (al_sub(Base, 0, 10) =:= "__air_lam_")) of
         true ->
-            Us = xa_str_last_byte(Fname, 95, al_wrap((N - 1))),
+            Us = xa_str_last_byte(Base, 95, al_wrap((N - 1))),
             case (Us > 10) of
-                true -> al_sub(Fname, 10, Us);
+                true -> al_sub(Base, 10, Us);
                 false -> nil
             end;
         false -> nil
     end.
 
-%% Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda name.
-xa_air_fn_bt_owner(Afn) ->
+%% Return the integer function id for `name` in `fn-lbl-map` when it is a user function, else `nil`.
+xa_air_lbl_user_fid(Name, FnLblMap) ->
+    Hit = case ((Name =:= nil orelse Name =:= []) orelse (FnLblMap =:= nil orelse FnLblMap =:= [])) of
+        true -> nil;
+        false -> xa_sb_get(Name, FnLblMap)
+    end,
+    case ((not (Hit =:= nil orelse Hit =:= [])) andalso al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(Hit)))))) of
+        true -> al_nth(3, al_cdr(Hit));
+        false -> nil
+    end.
+
+%% Extract the originating source function name from an AIR function's `(ipa-owner ...)` attribute or lifted-lambda
+%% name, skipping `xa-air-lam-owner` stripping whenever the name is a user function in `funs`.
+xa_air_fn_bt_owner(Afn, Funs) ->
+    Fname = xa_air_fn_name(Afn),
     A = xa_air_v_get_attr(xa_air_fn_attrs(Afn), "ipa-owner"),
     Io = case ((is_list(A) andalso A =/= []) andalso is_list(al_cdr(A))) of
         true -> al_cdr(A);
         false -> nil
     end,
-    Lo = case (not (Io =:= nil orelse Io =:= [])) of
-        true -> xa_air_lam_owner(Io);
-        false -> nil
-    end,
-    case is_list(Lo) of
-        true -> Lo;
-        false -> case is_list(Io) of
+    case is_list(Io) of
+        true -> case ((not (Funs =:= nil orelse Funs =:= [])) andalso (not al_null(xa_sb_get(Io, Funs)))) of
             true -> Io;
-            false -> xa_air_lam_owner(xa_air_fn_name(Afn))
+            false ->
+                Lo = xa_air_lam_owner(Io),
+                case is_list(Lo) of
+                    true -> Lo;
+                    false -> Io
+                end
+        end;
+        false -> case ((not (Funs =:= nil orelse Funs =:= [])) andalso (not al_null(xa_sb_get(Fname, Funs)))) of
+            true -> nil;
+            false -> xa_air_lam_owner(Fname)
         end
     end.
 
@@ -2906,14 +2950,26 @@ xa_air_reg_lifted_lams_pfx_loop(Funcs, FnLblMap, Objpfx, Idx) ->
             Fname = xa_air_fn_name(Afn),
             case al_null(xa_sb_get(Fname, FnLblMap)) of
                 true ->
-                    Owner = xa_air_fn_bt_owner(Afn),
-                    Ohit = case (Owner =:= nil orelse Owner =:= []) of
-                        true -> nil;
-                        false -> xa_sb_get(Owner, FnLblMap)
-                    end,
-                    Ofid = case ((not (Ohit =:= nil orelse Ohit =:= [])) andalso al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(Ohit)))))) of
-                        true -> al_nth(3, al_cdr(Ohit));
+                    A = xa_air_v_get_attr(xa_air_fn_attrs(Afn), "ipa-owner"),
+                    Io = case ((is_list(A) andalso A =/= []) andalso is_list(al_cdr(A))) of
+                        true -> al_cdr(A);
                         false -> nil
+                    end,
+                    Ofid0 = case is_list(Io) of
+                        true -> xa_air_lbl_user_fid(Io, FnLblMap);
+                        false -> nil
+                    end,
+                    Owner = case (not (Ofid0 =:= nil orelse Ofid0 =:= [])) of
+                        true -> Io;
+                        false ->
+                            case is_list(Io) of
+                                true -> xa_air_lam_owner(Io);
+                                false -> xa_air_lam_owner(Fname)
+                            end
+                    end,
+                    Ofid = case (not (Ofid0 =:= nil orelse Ofid0 =:= [])) of
+                        true -> Ofid0;
+                        false -> xa_air_lbl_user_fid(Owner, FnLblMap)
                     end,
                     Flbl = xa_cat3(Objpfx, "xfn_lam_", al_str(Idx)),
                     Clbl = case (Ofid =:= nil orelse Ofid =:= []) of
@@ -3248,15 +3304,15 @@ xa_dump_air_mir_sexp_core(Forms, M4bP, O2) ->
         true -> error(al_cdr(Lr));
         false -> al_cdr(Lr)
     end,
-    Hfuncs0 = xa_air_mod_funcs(Hmod),
     ModData = xa_air_mod_data(Hmod),
-    FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
-    Cmod0b = xa_air_emit_lam_clos(Hfuncs0, FnLblMap, TopFn, Cmod0),
     DataMap = xa_air_build_data_map_loop(ModData, #{}),
     Lmod = xa_air_opt_compile_hmod(nil, Hmod),
+    Lfuncs = xa_air_mod_funcs(Lmod),
+    FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs, FnLblMap0, 0),
+    Cmod0b = xa_air_emit_lam_clos(Lfuncs, FnLblMap, TopFn, Cmod0),
     Sh = xa_air_print_mod(Hmod),
     Sl = xa_air_print_mod(Lmod),
-    Smir = xa_dump_air_mir_fns_loop(xa_air_mod_funcs(Lmod), FnLblMap, DataMap, Cmod0b, ["(\n"]),
+    Smir = xa_dump_air_mir_fns_loop(Lfuncs, FnLblMap, DataMap, Cmod0b, ["(\n"]),
     ModeStr = case al_truthy(M4bP) of
         true -> case al_truthy(O2) of
             true -> "\"air-m4b-o2\"";
@@ -3369,13 +3425,12 @@ xa_dump_air_a64_mir_sexp_core(Forms, O2) ->
         true -> error(al_cdr(Lr));
         false -> al_cdr(Lr)
     end,
-    Hfuncs0 = xa_air_mod_funcs(Hmod),
     ModData = xa_air_mod_data(Hmod),
-    FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
-    Cmod0b = xa_air_emit_lam_clos(Hfuncs0, FnLblMap, TopFn, Cmod0),
     DataMap = xa_air_build_data_map_loop(ModData, #{}),
     Lmod = xa_air_opt_compile_hmod(nil, Hmod),
     Lfuncs = xa_air_mod_funcs(Lmod),
+    FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs, FnLblMap0, 0),
+    Cmod0b = xa_air_emit_lam_clos(Lfuncs, FnLblMap, TopFn, Cmod0),
     SvM = xa_be_a64_compute_sv_lbls(Lfuncs, FnLblMap),
     Sh = xa_air_print_mod(Hmod),
     Sl = xa_air_print_mod(Lmod),
