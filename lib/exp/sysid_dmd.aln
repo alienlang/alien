@@ -56,23 +56,195 @@
           (fx<= (len a) (m/mat-max-elems)) (sysid-shape? a rows cols cap))
       (l/svd (m/make-matrix rows cols a)) (r/Err "sysid: invalid SVD shape or workspace")))
 
+  ;; ---------------------------------------------------------------------------
+  ;; Lean SVD for private callers that read only singular values, V^T and the U columns of nonzero singular
+  ;; values. It repeats l/svd operation for operation (power-of-two prescaling, transposition of wide input,
+  ;; Householder pre-reduction of tall input, cyclic one-sided Jacobi, descending selection sort) except that U
+  ;; columns of numerically zero singular values stay zero instead of being completed to an orthonormal basis.
+  ;; Input whose pre-reduction would take l/qr's column-scaled path is factored by l/svd itself.
+  ;; ---------------------------------------------------------------------------
+
+  ;; U data (row stride = number of singular values), singular values, and V^T data.
+  (type LeanSvd (tuple f64-vec f64-vec f64-vec))
+
+  ;; Packs lean factors.
+  (def- lean ((u f64-vec) (s f64-vec) (v f64-vec)) -> LeanSvd (vec u s v))
+
+  ;; Packs matrix factors.
+  (def- factors ((u m/Matrix) (s f64-vec) (v m/Matrix)) -> (tuple m/Matrix f64-vec m/Matrix) (vec u s v))
+
+  ;; The pair of an l/svd result in lean form.
+  (def- lean-of ((sv l/SvdResult)) -> LeanSvd
+    (lean (m/matrix-data (l/svdresult-u sv)) (l/svdresult-s sv) (m/matrix-data (l/svdresult-vt sv))))
+
+  ;; sqrt(1 + t*t) without overflow, exactly as m/f64-hypot computes hypot(1, t).
+  (defmacro hypot1 (x)
+    `(let* ((b# (let ((t# ,x)) (if (f64< t# 0.0) (f64- 0.0 t#) t#))) (hi# (if (f64> 1.0 b#) 1.0 b#))
+            (lo# (if (f64> 1.0 b#) b# 1.0)) (r# (f64/ lo# hi#)))
+       (f64* hi# (f64sqrt (f64+ 1.0 (f64* r# r#))))))
+
+  ;; Cyclic one-sided Jacobi on W (lanes 0..n-1) and V (lanes n..2n-1) in place: pairs p < q in row order, at
+  ;; most 60 sweeps, stopping after a sweep without rotation, with linalg's threshold and rotation arithmetic.
+  (def- jacobi ((cs (!vec f64-vec)) (n i64) (sw i64) (p i64) (q i64) (rot bool) (wp f64-vec) (app f64)) -> (!vec f64-vec)
+    (if (fx>= q n)
+      (let ((p1 (fx+ p 1)))
+        (cond ((fx< p1 (fx- n 1)) (let ((w1 (at cs p1))) (jacobi cs n sw p1 (fx+ p1 1) rot w1 (f64-vec-dot w1 w1))))
+              ((or (not rot) (fx>= (fx+ sw 1) 60)) cs)
+              (t (let ((w0 (at cs 0))) (jacobi cs n (fx+ sw 1) 0 1 nil w0 (f64-vec-dot w0 w0))))))
+      (let* ((wq (at cs q)) (aqq (f64-vec-dot wq wq)) (apq (f64-vec-dot wp wq))
+             (thresh (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))
+        (if (or (f64= apq 0.0) (not (f64> (if (f64< apq 0.0) (f64- 0.0 apq) apq) thresh)))
+          (jacobi cs n sw p (fx+ q 1) rot wp app)
+          (let* ((tau (f64/ (f64- aqq app) (f64* 2.0 apq))) (r (hypot1 tau))
+                 (tv (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
+                 (c (f64/ 1.0 (hypot1 tv))) (s (f64* c tv)) (vp (at cs (fx+ n p))) (vq (at cs (fx+ n q)))
+                 (nwp (f64-vec-axpy (f64- 0.0 s) wq (f64-vec-scale wp c))) (nwq (f64-vec-axpy s wp (f64-vec-scale wq c)))
+                 (nvp (f64-vec-axpy (f64- 0.0 s) vq (f64-vec-scale vp c))) (nvq (f64-vec-axpy s vp (f64-vec-scale vq c))))
+            (jacobi (put (put (put (put cs p nwp) q nwq) (fx+ n p) nvp) (fx+ n q) nvq) n sw p (fx+ q 1) t
+              nwp (if (fx< (fx+ q 1) n) (f64-vec-dot nwp nwp) 0.0)))))))
+
+  ;; Seeds W with the columns of a and V with the identity columns.
+  (def- jacobi-seed ((w (vec f64-vec)) (zn f64-vec) (j i64) (n i64) (cs (!vec f64-vec))) -> (!vec f64-vec)
+    (if (fx>= j n) cs
+      (jacobi-seed w zn (fx+ j 1) n (put (put cs j (at w j)) (fx+ n j) (f64-vec-set (f64-vec-scale zn 0.0) j 1.0)))))
+
+  ;; Euclidean norms of the converged W columns, stored as the vector in lane 2n.
+  (def- jacobi-norms ((cs (!vec f64-vec)) (j i64) (n i64) (s !f64-vec)) -> (!vec f64-vec)
+    (if (fx>= j n) (put cs (fx* 2 n) s)
+      (let ((w (at cs j))) (jacobi-norms cs (fx+ j 1) n (f64-vec-set s j (f64sqrt (f64-vec-dot w w)))))))
+
+  ;; First index of the largest value in lanes j..n-1 (strictly larger wins), as linalg's descending search.
+  (def- peak-index ((s f64-vec) (j i64) (n i64) (bi i64) (bv f64)) -> i64
+    (if (fx>= j n) bi
+      (let ((v (f64-vec-ref s j))) (if (f64> v bv) (peak-index s (fx+ j 1) n j v) (peak-index s (fx+ j 1) n bi bv)))))
+
+  ;; Selection-sorts the singular values (lane 2n) with their W and V columns in descending order.
+  (def- jacobi-sort ((cs (!vec f64-vec)) (i i64) (n i64)) -> (!vec f64-vec)
+    (if (fx>= i (fx- n 1)) cs
+      (let* ((s (at cs (fx* 2 n))) (k (peak-index s (fx+ i 1) n i (f64-vec-ref s i))))
+        (if (fx= k i) (jacobi-sort cs (fx+ i 1) n)
+          (let ((si (f64-vec-ref s i)) (sk (f64-vec-ref s k)) (wi (at cs i)) (wk (at cs k))
+                (vi (at cs (fx+ n i))) (vk (at cs (fx+ n k))))
+            (jacobi-sort (put (put (put (put (put cs i wk) k wi) (fx+ n i) vk) (fx+ n k) vi) (fx* 2 n)
+                           (f64-vec-set (f64-vec-set s i sk) k si))
+              (fx+ i 1) n))))))
+
+  ;; U columns w_j / s_j for singular values above stol; numerically zero ones stay the zero column.
+  (def- lean-u ((cs (vec f64-vec)) (s f64-vec) (zm f64-vec) (j i64) (n i64) (stol f64) (out (!vec f64-vec))) -> (!vec f64-vec)
+    (if (fx>= j n) out
+      (let ((sj (f64-vec-ref s j)))
+        (lean-u cs s zm (fx+ j 1) n stol (put out j (if (f64> sj stol) (f64-vec-scale (at cs j) (f64/ 1.0 sj)) zm))))))
+
+  ;; One-sided Jacobi SVD of a validated m x n matrix with m >= n >= 1 (linalg's svd-tall-core, lean U).
+  (def- lean-tall ((a m/Matrix)) -> (tuple m/Matrix f64-vec m/Matrix)
+    (let* ((rows (m/matrix-rows a)) (n (m/matrix-cols a)) (zn (m/alloc-zeros-f64 n))
+           (zm (if (fx= rows n) zn (m/alloc-zeros-f64 rows)))
+           ((cs (!vec f64-vec)) (jacobi-seed (m/mat-to-cols a) zn 0 n (vec-make (fx+ (fx* 2 n) 1) zn)))
+           ((cv (!vec f64-vec)) (if (fx<= n 1) cs (let ((w0 (at cs 0))) (jacobi cs n 0 0 1 nil w0 (f64-vec-dot w0 w0)))))
+           (sorted (jacobi-sort (jacobi-norms cv 0 n (f64-vec-make n 0.0)) 0 n))
+           (s (at sorted (fx* 2 n))) (smax (f64-vec-ref s 0)) (stol (if (f64> smax 0.0) (f64* 1.0e-15 smax) 0.0))
+           (us (lean-u sorted s zm 0 n stol (vec-make n zm))))
+      (factors (m/cols-to-mat us rows n) s (m/rows-to-mat (lean-v sorted n 0 (vec-make n zn)) n n))))
+
+  ;; The sorted V columns, which become the rows of V^T.
+  (def- lean-v ((cs (vec f64-vec)) (n i64) (j i64) (out (!vec f64-vec))) -> (!vec f64-vec)
+    (if (fx>= j n) out (lean-v cs n (fx+ j 1) (put out j (at cs (fx+ n j))))))
+
+  ;; Thin SVD of a tall matrix, with linalg's Householder pre-reduction when m > 2n (svd-ge).
+  (def- lean-ge ((a m/Matrix)) -> (r/Result (tuple m/Matrix f64-vec m/Matrix) str)
+    (if (fx> (m/matrix-rows a) (fxshl (m/matrix-cols a) 1))
+      (match (l/qr a)
+        ((r/Err e) (r/Err e))
+        ((r/Ok f) (let ((t0 (lean-tall (l/qrfactor-r f))))
+                    (match (m/mat-mul (l/qrfactor-q f) (at t0 0))
+                      ((r/Err e) (r/Err e)) ((r/Ok u) (r/Ok (factors u (at t0 1) (at t0 2))))))))
+      (r/Ok (lean-tall a))))
+
+  ;; Largest magnitude of lanes i, i+stride, ... below n.
+  (def- lane-peak ((d f64-vec) (i i64) (n i64) (stride i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let* ((x (f64-vec-ref d i)) (v (if (f64< x 0.0) (f64- 0.0 x) x))) (lane-peak d (fx+ i stride) n stride (if (f64> v best) v best)))))
+
+  ;; True when every nonzero column (or, with by-row, row) peak lies in [1e-60, 1e60]: l/qr then takes its
+  ;; unscaled path, the one linalg's svd uses for its pre-reduction.
+  (def- peaks-in-range? ((d f64-vec) (j i64) (rows i64) (cols i64) (by-row bool)) -> bool
+    (or (fx>= j (if by-row rows cols))
+      (let ((v (if by-row (lane-peak d (fx* j cols) (fx* (fx+ j 1) cols) 1 0.0) (lane-peak d j (fx* rows cols) cols 0.0))))
+        (and (or (f64= v 0.0) (and (not (f64< v 1.0e-60)) (not (f64> v 1.0e+60)))) (peaks-in-range? d (fx+ j 1) rows cols by-row)))))
+
+  ;; True when l/svd's pre-reduction of the prescaled matrix as would take l/qr's column-scaled path.
+  (def- scaled-qr? ((as m/Matrix) (rows i64) (cols i64)) -> bool
+    (let ((wide (fx< rows cols)))
+      (and (fx> (if wide cols rows) (fxshl (if wide rows cols) 1)) (not (peaks-in-range? (m/matrix-data as) 0 rows cols wide)))))
+
+  ;; Lean factors of the prescaled matrix as (transposed first when wide), still at the prescaled magnitude.
+  (def- lean-scaled ((as m/Matrix) (rows i64) (cols i64)) -> (r/Result LeanSvd str)
+    (if (not (fx< rows cols))
+      (match (lean-ge as)
+        ((r/Err e) (r/Err e)) ((r/Ok t0) (r/Ok (lean (m/matrix-data (at t0 0)) (at t0 1) (m/matrix-data (at t0 2))))))
+      (match (m/mat-transpose as)
+        ((r/Err e) (r/Err e))
+        ((r/Ok tr)
+         (match (lean-ge tr)
+           ((r/Err e) (r/Err e))
+           ((r/Ok t0)
+            (match (m/mat-transpose (at t0 2))
+              ((r/Err e) (r/Err e))
+              ((r/Ok u) (match (m/mat-transpose (at t0 0))
+                          ((r/Err e) (r/Err e)) ((r/Ok vt) (r/Ok (lean (m/matrix-data u) (at t0 1) (m/matrix-data vt)))))))))))))
+
+  ;; sysid-svd in lean form: the same checks, prescaling and singular value overflow error as l/svd.
+  (def- lean-svd ((a f64-vec) (rows i64) (cols i64) (cap i64)) -> (r/Result LeanSvd str)
+    (if (not (and (fx> rows 0) (fx> cols 0) (or (fx<= rows 512) (fx<= cols 512)) (fx<= (len a) (m/mat-max-elems))
+               (sysid-shape? a rows cols cap)))
+      (r/Err "sysid: invalid SVD shape or workspace")
+      (let ((am (m/make-matrix rows cols a)))
+        (match (m/mat-validate am)
+          ((r/Err e) (r/Err e))
+          ((r/Ok tot)
+           (let* ((sf (m/pow2-scale-factors (m/vec-max-abs a 0 tot 0.0)))
+                  (as (if (and (f64= (at sf 0) 1.0) (f64= (at sf 1) 1.0)) am
+                        (m/make-matrix rows cols (m/scale-f64-vec-2step a (at sf 0) (at sf 1))))))
+             (if (scaled-qr? as rows cols)
+               (match (l/svd am) ((r/Err e) (r/Err e)) ((r/Ok sv) (r/Ok (lean-of sv))))
+               (match (lean-scaled as rows cols)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok t0)
+                  (let ((s (m/scale-f64-vec-2step (at t0 1) (at sf 2) (at sf 3))))
+                    (if (m/f64-vec-all-finite-p s) (r/Ok (lean (at t0 0) s (at t0 2)))
+                      (r/Err "linalg: singular value overflow in svd"))))))))))))
+
   ;; Counts the resolvable singular directions without dividing by a tiny peak.
   (def- numerical-rank ((s f64-vec) (cut f64) (i i64)) -> i64
     (if (and (fx< i (len s)) (f64> (f64-vec-ref s i) cut)) (numerical-rank s cut (fx+ i 1)) i))
 
-  ;; Forms the requested columns of U and rows of Sigma^-1 V^T.
-  (def- thin ((sv l/SvdResult) (rows i64) (cols i64) (rank i64) (cap i64)) -> (pair f64-vec f64-vec)
-    (let ((u (m/matrix-data (l/svdresult-u sv))) (v (m/matrix-data (l/svdresult-vt sv)))
-          (s (l/svdresult-s sv)) (k (len (l/svdresult-s sv))))
-      (cons (sysid-tabulate (fx* rows rank) cap
-              (lambda ((i i64)) -> f64 (f64-vec-ref u (fx+ (fx* (fx/ i rank) k) (fxmod i rank)))))
-        (sysid-tabulate (fx* rank cols) cap
-          (lambda ((i i64)) -> f64 (f64/ (f64-vec-ref v i) (f64-vec-ref s (fx/ i cols))))))))
+  ;; Copies the leading columns c..w-1 of row-major rows r..h-1 (source row stride k) into a w-wide matrix.
+  (def- columns ((u f64-vec) (k i64) (w i64) (r i64) (c i64) (h i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= r h) out)
+          ((fx= c w) (columns u k w (fx+ r 1) 0 h out))
+          (t (columns u k w r (fx+ c 1) h (f64-vec-set out (fx+ (fx* r w) c) (f64-vec-ref u (fx+ (fx* r k) c)))))))
+
+  ;; Divides rows r..h-1 (width w) of v by the matching singular value.
+  (def- row-divide ((v f64-vec) (s f64-vec) (w i64) (r i64) (c i64) (h i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= r h) out)
+          ((fx= c w) (row-divide v s w (fx+ r 1) 0 h out))
+          (t (let ((i (fx+ (fx* r w) c)))
+               (row-divide v s w r (fx+ c 1) h (f64-vec-set out i (f64/ (f64-vec-ref v i) (f64-vec-ref s r))))))))
+
+  ;; True when a tabulated buffer of n lanes fits the cap, exactly as sysid-tabulate decides.
+  (def- tabulable? ((n i64) (cap i64)) -> bool
+    (and (c/ctrl-bounded-int? cap 1 33554432) (c/ctrl-bounded-int? n 0 cap)))
+
+  ;; Forms the requested columns of U and rows of Sigma^-1 V^T (an over-cap buffer is empty, as in sysid-tabulate).
+  (def- thin ((sv LeanSvd) (rows i64) (cols i64) (rank i64) (cap i64)) -> (pair f64-vec f64-vec)
+    (let ((u (at sv 0)) (v (at sv 2)) (s (at sv 1)) (k (len (at sv 1))) (nu (fx* rows rank)) (nv (fx* rank cols)))
+      (cons (if (tabulable? nu cap) (columns u k rank 0 0 rows (f64-vec-make nu 0.0)) (f64-vec-make 0 0.0))
+        (if (tabulable? nv cap) (row-divide v s cols 0 0 rank (f64-vec-make nv 0.0)) (f64-vec-make 0 0.0)))))
 
   ;; Checks the finite output and preserves the zero solution for a zero design in pseudoinverse mode.
-  (def- solve-svd ((sv l/SvdResult) (b f64-vec) (rows i64) (cols i64) (rhs i64) (cap i64) (full bool))
+  (def- solve-svd ((sv LeanSvd) (b f64-vec) (rows i64) (cols i64) (rhs i64) (cap i64) (full bool))
     -> (r/Result f64-vec str)
-    (let* ((s (l/svdresult-s sv)) (cut (f64* 1.0e-13 (f64-vec-ref s 0))) (k (numerical-rank s cut 0)))
+    (let* ((s (at sv 1)) (cut (f64* 1.0e-13 (f64-vec-ref s 0))) (k (numerical-rank s cut 0)))
       (cond
         ((and full (fx< k cols)) (r/Err "sysid: rank deficient least squares"))
         ((fx= k 0) (r/Ok (f64-vec-make (fx* cols rhs) 0.0)))
@@ -87,7 +259,7 @@
     (if (not (and (fixnump rows) (fixnump cols) (fixnump rhs) (fixnump cap) (fx> rhs 0)
                (fx>= (sysid-cells cols rhs cap) 0) (sysid-shape? b rows rhs cap)))
       (r/Err "sysid: invalid least squares workspace")
-      (match (sysid-svd a rows cols cap)
+      (match (lean-svd a rows cols cap)
         ((r/Err e) (r/Err e)) ((r/Ok sv) (solve-svd sv b rows cols rhs cap full)))))
 
   ;; Uses the existing pure Hessenberg/Francis QR solver, scaling its working matrix to unit peak.
@@ -176,11 +348,11 @@
         (independent (if same (project-out v (car p) (cdr p) n (len v) j cap) v) p re im n k (fx+ j 1) scale cap))))
 
   ;; Picks an independent right null vector, refusing a QR fallback pole with a large residual.
-  (def- null-vector ((sv l/SvdResult) (p (pair f64-vec f64-vec)) (re f64-vec) (im f64-vec)
+  (def- null-vector ((sv LeanSvd) (p (pair f64-vec f64-vec)) (re f64-vec) (im f64-vec)
                      (n i64) (k i64) (j i64) (scale f64) (cap i64)) -> (r/Result f64-vec str)
-    (let ((s (l/svdresult-s sv)))
+    (let ((s (at sv 1)))
       (if (or (fx< j 0) (f64> (f64-vec-ref s j) 5.0e-12)) (r/Err "sysid: unresolved or defective DMD eigenspace")
-        (let* ((w (len s)) (v (m/matrix-data (l/svdresult-vt sv)))
+        (let* ((w (len s)) (v (at sv 2))
                (q (sysid-tabulate w cap (lambda ((i i64)) -> f64 (f64-vec-ref v (fx+ (fx* j w) i)))))
                (u (independent q p re im n k 0 scale cap)) (norm (f64sqrt (f64-vec-dot u u))))
           (if (f64> norm 0.25) (r/Ok (f64-vec-scale u (f64/ 1.0 norm)))
@@ -194,7 +366,7 @@
              (real (f64= xi 0.0)) (w (if real n (fx* n 2))))
         (if (or (f64< xi 0.0) (and (not real) (fx>= (fx+ j 1) n))) (r/Err "sysid: invalid conjugate ordering")
           (let ((h (sysid-tabulate (fx* w w) cap (lambda ((i i64)) -> f64 (shifted-lane a n w i xr xi scale)))))
-            (match (sysid-svd h w w cap)
+            (match (lean-svd h w w cap)
               ((r/Err e) (r/Err e))
               ((r/Ok sv)
                (match (null-vector sv (cons wr wi) re im n j (fx- w 1) scale cap)
@@ -304,9 +476,9 @@
            (r/Ok (make-dmdmodel d k (car poles) im (car modes) (cdr modes) (car b0) (cdr b0))))))))
 
   ;; Truncates the thin SVD and maps reduced eigenvectors through X' V Sigma^-1.
-  (def- fit-reduced ((x f64-vec) (y f64-vec) (sv l/SvdResult) (d i64) (samples i64) (k i64) (global bool) (cap i64))
+  (def- fit-reduced ((x f64-vec) (y f64-vec) (sv LeanSvd) (d i64) (samples i64) (k i64) (global bool) (cap i64))
     -> (r/Result DmdModel str)
-    (let ((s (l/svdresult-s sv)))
+    (let ((s (at sv 1)))
       (if (not (f64> (f64-vec-ref s (fx- k 1)) (f64* 1.0e-13 (f64-vec-ref s 0)))) (r/Err "sysid: DMD rank deficient")
         (let* ((uv (thin sv d samples k cap)) (u (car uv)) (g (c/mat-mul-t y (cdr uv) d samples k))
                (a (c/mat-t-mul u g k d k)))
@@ -334,7 +506,7 @@
                     (fx>= (sysid-cells (fx* 2 k) (fx* 2 k) cap) 0)
                     (fx>= (sysid-cells (if global (fx* d samples) d) k cap) 0) (sysid-shape? y d samples cap)))
            (r/Err "sysid: invalid DMD shape or workspace")
-           (match (sysid-svd x d samples cap)
+           (match (lean-svd x d samples cap)
              ((r/Err e) (r/Err e)) ((r/Ok sv) (fit-reduced x y sv d samples k global cap))))))))
 
   ;; Scales each row of the temporal mode matrix by its complex initial amplitude.
@@ -379,7 +551,7 @@
     (let ((s (l/svdresult-s om)))
       (if (not (f64> (f64-vec-ref s (fx- keep 1)) (f64* 1.0e-13 (f64-vec-ref s 0))))
         (r/Err "sysid: rank deficient DMDc regressor")
-        (let* ((uv (thin om (fx+ d m0) samples keep cap))
+        (let* ((uv (thin (lean-of om) (fx+ d m0) samples keep cap))
                (all (c/mat-mul-t (c/mat-mul-t y (cdr uv) d samples keep) (car uv) d keep (fx+ d m0)))
                (a (sysid-tabulate (fx* d d) cap (lambda ((i i64)) -> f64 (f64-vec-ref all (fx+ (fx* (fx/ i d) (fx+ d m0)) (fxmod i d))))))
                (b (sysid-tabulate (fx* d m0) cap (lambda ((i i64)) -> f64 (f64-vec-ref all (fx+ d (fx+ (fx* (fx/ i m0) (fx+ d m0)) (fxmod i m0))))))))

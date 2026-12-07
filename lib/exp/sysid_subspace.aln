@@ -59,8 +59,21 @@
 
   ;; Extracts a rectangular span without interpreting its coordinates at the public boundary.
   (def- block ((v f64-vec) (first i64) (stride i64) (rows i64) (cols i64) (cap i64)) -> f64-vec
-    (d/sysid-tabulate (fx* rows cols) cap
-      (lambda ((i i64)) -> f64 (f64-vec-ref v (fx+ first (fx+ (fx* (fx/ i cols) stride) (fxmod i cols)))))))
+    (let ((size (fx* rows cols)))
+      (if (fits? size cap) (block-rows v first stride rows cols 0 (f64-vec-make size 0.0)) (f64-vec-make 0 0.0))))
+
+  ;; True when a tabulated buffer of n lanes fits the cap, exactly as d/sysid-tabulate decides.
+  (def- fits? ((n i64) (cap i64)) -> bool
+    (and (c/ctrl-bounded-int? cap 1 33554432) (c/ctrl-bounded-int? n 0 cap)))
+
+  ;; Copies w lanes of src from s into dst from o.
+  (def- run ((dst !f64-vec) (o i64) (src f64-vec) (s i64) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) dst (run (f64-vec-set dst (fx+ o i) (f64-vec-ref src (fx+ s i))) o src s (fx+ i 1) w)))
+
+  ;; Rows r..rows-1 of a strided block copy.
+  (def- block-rows ((v f64-vec) (first i64) (stride i64) (rows i64) (cols i64) (r i64) (out !f64-vec)) -> f64-vec
+    (if (fx= r rows) out
+      (block-rows v first stride rows cols (fx+ r 1) (run out (fx* r cols) v (fx+ first (fx* r stride)) 0 cols))))
 
   ;; Generates Markov matrices by propagating A^k B rather than materializing powers of A.
   (def- markov ((z SysidLtiData) (work f64-vec) (i i64) (steps i64) (out !f64-vec)) -> (r/Result f64-vec str)
@@ -256,26 +269,45 @@
              (match (observer u y t0 m0 p0 lag cap nil)
                ((r/Err e) (r/Err e)) ((r/Ok coef) (arx-realize coef m0 p0 lag n p)))))))))
 
-  ;; Time-major windows for the joint future-input and past-input/output regression.
-  (def- joint-lane ((u f64-vec) (y f64-vec) (m0 i64) (p0 i64) (h i64) (t0 i64) (j i64)) -> f64
-    (let* ((fu (fx* h m0)) (j0 (fx- j fu)) (past (fx+ m0 p0)))
-      (if (fx< j fu) (f64-vec-ref u (fx+ (fx* (fx+ (fx+ t0 h) (fx/ j m0)) m0) (fxmod j m0)))
-        (let ((t1 (fx+ t0 (fx/ j0 past))) (col (fxmod j0 past)))
-          (if (fx< col m0) (f64-vec-ref u (fx+ (fx* t1 m0) col))
-            (f64-vec-ref y (fx+ (fx* t1 p0) (fx- col m0))))))))
+  ;; Lag blocks b..h-1 of one time-major joint row: the input then the output sample of time t0+b.
+  (def- joint-past ((u f64-vec) (y f64-vec) (m0 i64) (p0 i64) (h i64) (t0 i64) (b i64) (o i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= b h) out
+      (let ((t1 (fx+ t0 b)))
+        (joint-past u y m0 p0 h t0 (fx+ b 1) (fx+ o (fx+ m0 p0)) (run (run out o u (fx* t1 m0) 0 m0) (fx+ o m0) y (fx* t1 p0) 0 p0)))))
+
+  ;; Rows t0..rows-1 of the joint regressor: future inputs u(t0+h..), then the past input/output pairs.
+  (def- joint-rows ((u f64-vec) (y f64-vec) (m0 i64) (p0 i64) (h i64) (cols i64) (t0 i64) (rows i64) (out !f64-vec)) -> f64-vec
+    (if (fx= t0 rows) out
+      (let ((o (fx* t0 cols)) (fu (fx* h m0)))
+        (joint-rows u y m0 p0 h cols (fx+ t0 1) rows
+          (joint-past u y m0 p0 h t0 0 (fx+ o fu) (run out o u (fx* (fx+ t0 h) m0) 0 fu))))))
+
+  ;; Rows t0..rows-1 of [x(t0 + dt) | w(h + t0)]: n state lanes then k lanes of the series w.
+  (def- state-rows ((x f64-vec) (w f64-vec) (n i64) (k i64) (h i64) (dt i64) (t0 i64) (rows i64) (out !f64-vec)) -> f64-vec
+    (if (fx= t0 rows) out
+      (let ((o (fx* t0 (fx+ n k))))
+        (state-rows x w n k h dt (fx+ t0 1) rows (run (run out o x (fx* (fx+ t0 dt) n) 0 n) (fx+ o n) w (fx* (fx+ h t0) k) 0 k)))))
+
+  ;; sqrt(s_j / s_0) for the n retained directions.
+  (def- state-weights ((s f64-vec) (s0 f64) (j i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j n) out (state-weights s s0 (fx+ j 1) n (f64-vec-set out j (f64sqrt (f64/ (f64-vec-ref s j) s0))))))
+
+  ;; Balanced states (U_ij * units) * weight_j for rows r..rows-1 (U row stride given).
+  (def- weighted-states ((us f64-vec) (stride i64) (w f64-vec) (units f64) (n i64) (r i64) (j i64) (rows i64)
+                         (out !f64-vec)) -> f64-vec
+    (cond ((fx= r rows) out)
+          ((fx= j n) (weighted-states us stride w units n (fx+ r 1) 0 rows out))
+          (t (weighted-states us stride w units n r (fx+ j 1) rows
+               (f64-vec-set out (fx+ (fx* r n) j) (f64* (f64* (f64-vec-ref us (fx+ (fx* r stride) j)) units) (f64-vec-ref w j)))))))
 
   ;; Realizes estimated adjacent states by a joint state-update and output regression.
   (def- fit-state-map ((x f64-vec) (u f64-vec) (y f64-vec) (rows i64) (h i64) (n i64) (m0 i64) (p0 i64)
                        (p d/SysidBudget)) -> (r/Result SysidLti str)
     (let* ((cap (at p 0)) (cols (fx+ n m0)) (rhs (fx+ n p0))
-           (reg (d/sysid-tabulate (fx* rows cols) cap (lambda ((i i64)) -> f64
-                  (let ((t0 (fx/ i cols)) (j (fxmod i cols)))
-                    (if (fx< j n) (f64-vec-ref x (fx+ (fx* t0 n) j))
-                      (f64-vec-ref u (fx+ (fx* (fx+ h t0) m0) (fx- j n))))))))
-           (tar (d/sysid-tabulate (fx* rows rhs) cap (lambda ((i i64)) -> f64
-                  (let ((t0 (fx/ i rhs)) (j (fxmod i rhs)))
-                    (if (fx< j n) (f64-vec-ref x (fx+ (fx* (fx+ t0 1) n) j))
-                      (f64-vec-ref y (fx+ (fx* (fx+ h t0) p0) (fx- j n)))))))))
+           (reg (if (fits? (fx* rows cols) cap) (state-rows x u n m0 h 0 0 rows (f64-vec-make (fx* rows cols) 0.0))
+                  (f64-vec-make 0 0.0)))
+           (tar (if (fits? (fx* rows rhs) cap) (state-rows x y n p0 h 1 0 rows (f64-vec-make (fx* rows rhs) 0.0))
+                  (f64-vec-make 0 0.0))))
       (match (d/sysid-ls reg tar rows cols rhs cap t)
         ((r/Err e) (r/Err e))
         ((r/Ok w)
@@ -308,16 +340,18 @@
            (if (not (f64> (f64-vec-ref s (fx- n 1)) (f64* 1.0e-13 (f64-vec-ref s 0))))
              (r/Err "sysid: N4SID order exceeds the oblique projection rank")
              (let* ((s0 (f64-vec-ref s 0)) (units (state-scale u y))
-                    (x (d/sysid-tabulate (fx* rows n) cap (lambda ((i i64)) -> f64
-                         (let* ((j (fxmod i n)) (weight (f64sqrt (f64/ (f64-vec-ref s j) s0))))
-                           (f64* (f64* (f64-vec-ref us (fx+ (fx* (fx/ i n) stride) j)) units) weight))))))
+                    (x (if (fits? (fx* rows n) cap)
+                         (weighted-states us stride (state-weights s s0 0 n (f64-vec-make n 0.0)) units n 0 0 rows
+                           (f64-vec-make (fx* rows n) 0.0))
+                         (f64-vec-make 0 0.0))))
                (fit-state-map x u y (fx- rows 1) h n m0 p0 p))))))))
 
   ;; Regression computes Y_f /_(U_f) W_p: remove the joint fit's future-input component, retain its past component.
   (def- oblique ((u f64-vec) (y f64-vec) (rows i64) (h i64) (n i64) (m0 i64) (p0 i64) (p d/SysidBudget))
     -> (r/Result SysidLti str)
     (let* ((fu (fx* h m0)) (wp (fx* h (fx+ m0 p0))) (cols (fx+ fu wp)) (fy (fx* h p0)) (cap (at p 0))
-           (a (d/sysid-tabulate (fx* rows cols) cap (lambda ((i i64)) -> f64 (joint-lane u y m0 p0 h (fx/ i cols) (fxmod i cols)))))
+           (a (if (fits? (fx* rows cols) cap) (joint-rows u y m0 p0 h cols 0 rows (f64-vec-make (fx* rows cols) 0.0))
+                (f64-vec-make 0 0.0)))
            (b (block y (fx* h p0) p0 rows fy cap)))
       (match (d/sysid-ls a b rows cols fy cap nil)
         ((r/Err e) (r/Err e))
