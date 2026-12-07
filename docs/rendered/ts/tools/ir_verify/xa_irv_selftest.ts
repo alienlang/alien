@@ -5453,10 +5453,13 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
                 if (pairp(al_at(ra64, 3n))) {
                   xavPrintLines(al_at(ra64, 3n));
                 }
+                const cl = xclSelftest();
                 if ((al_at(ra64, 0n) === null)) {
                   return [null, ("AArch64 MIR verification failed: " + al_str(al_at(ra64, 4n)))];
+                } else if ((head(cl) === null)) {
+                  return [null, ("CT leaf auditor unit failed: " + tail(cl))];
                 } else {
-                  return xavStGcdSummary((rmap.get("gcd") ?? null), (rmap.get("sh") ?? null), ("targets=5x2+6xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n)) + " a64_neg=" + al_str(al_at(ra64, 1n)) + " " + al_str(al_at(ra64, 4n))), al_at(renc, 1n));
+                  return xavStGcdSummary((rmap.get("gcd") ?? null), (rmap.get("sh") ?? null), ("targets=5x2+6xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n)) + " a64_neg=" + al_str(al_at(ra64, 1n)) + " " + al_str(al_at(ra64, 4n)) + " ct_leaf_units=" + tail(cl)), al_at(renc, 1n));
                 }
               }
             }

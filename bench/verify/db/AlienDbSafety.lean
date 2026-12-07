@@ -2,8 +2,8 @@
   AlienDbSafety.lean
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/exp/db/).
 
-  Proves core database invariants in sections 1-13 and 16-28 (212 sealed public theorems in this
-  file, plus 10 `--verify` contract proofs = 222 total, 0 `sorry`) using only Lean 4
+  Proves core database invariants in sections 1-13 and 16-33 (256 sealed public theorems in this
+  file, plus 10 `--verify` contract proofs = 266 total, 0 `sorry`) using only Lean 4
   core Init (zero Mathlib, zero sorry, zero native_decide, standard kernel axioms only):
     1. Secondary Index Coherence (index_coherent_empty, index_coherent_put,
        index_coherent_del, index_coherent_apply_ops)
@@ -113,6 +113,35 @@
        `branch-as-of` maximal-LSN lookup, 3-way `branch-merge` commutativity on disjoint writes,
        convergent-edit idempotence, zero partial mutation on conflict, reactive `COUNT`/`SUM`
        incremental delta conservation, and `UNSUBSCRIBE` LSN barrier ordering.
+   29. Fast KV WAL Durability, Fencing & Torn-Tail Recovery (`wal_fast.aln`): 24-byte header
+       and 48-byte positional CRC32C frames (`offset = 24 + n * 48`), `WalFastMode` strict
+       `sync=true` durable-before-visible invariant, I/O error fencing with zero publication,
+       one-shot generation-tagged mmap token retirement preventing fd-reuse aliasing, `<= 48 B`
+       torn-tail prefix truncation vs mid-log/checkpoint fail-closed corruption, and atomic
+       temp-file + rename + dir-fsync checkpoint crash equivalence.
+   30. Opt-In `JsonbGinIdx` & Covering-Tuple Exactness (`jsonb_gin.aln`): leaf path-value and
+       container-type posting extraction monotonicity, zero false negatives, fast-path scalar
+       verification soundness, zero false positives (fast-path + fallback), exact containment
+       iff, persistent snapshot isolation on put and delete, covering-tuple key injectivity
+       up to numeric canonicalization, and integral-float equivalence (`1 == 1.0`).
+   31. Distributed Pipelined Group Commit, Paged Split/Merge, Follower Rejoin & Zero-Leak mTLS
+       (`acr_dist_alnr*.aln`, `acr_alnr_client.aln`): `serve-pipe` durable read boundary,
+       `pipe-held` deferred write reply release gated by `NSynced`, fail-stop status `4`,
+       `COMMIT_LA` fencing by table-4 abort tombstones and late-abort rejection, cursor-paginated
+       copy + dirty-delta exactness and `(rows, sum)` conservation, `INSTALL` phase `0..1`
+       `seq = 0` promotion safety, and `read-loop`/`drop` exact-once TLS close invariant.
+   32. Pure-AQL `ai_memory.aln` Hybrid Ranking & `dw_live_bridge.aln` Incremental HTAP Parity:
+       per-namespace/per-metadata `GraphScope` 2-hop isolation, future-timestamp age clamping,
+       monotone recency decay, deterministic `(score desc, pk asc)` strict total order, O(1)
+       episode fork isolation and conflict-free merge, signed 512-PK partition cover and
+       disjointness, `validate-next` strict LSN/tx-id monotonicity, and incremental dirty
+       partition rebuild exact `COUNT`/`SUM` parity with full snapshot ingest.
+   33. Pay-For-What-You-Use Modular Import-Graph Allowlist & Affine Wasm Staging
+       (`w12_lite_import_gate_test.aln`, `embed_lite_wasm.aln`, `embed_wasm_host_rows.aln`):
+       transitive closure soundness of closed allowlists, unreachability of heavy optional
+       modules, `acr_net` isolation from embedded modules, 200k-row staging overflow poisoning,
+       duplicate-PK atomic abort, rollback bit-identity, and `alndb_stage_row` null/alignment/
+       4 GiB bounds and 24-byte span disjointness.
 
   Abstraction boundary (matches docs/ALIEN-DB-DESIGN.md Section 5):
     * DbSnap is modeled as an abstract finite map `Nat -> Option Row` (Alien's 32-way HAMT
@@ -6513,6 +6542,1793 @@ theorem stream_unsubscribe_lsn_barrier (s : StreamSrvSt) (sid : Nat)
     simp [h1, streamRunMailbox, streamStep]
   refine ⟨happ, hbar, streamRunMailbox_no_push_after_unsub _ sid after hbar hnoResub⟩
 
+/-! ==========================================================================
+    Section 29. Fast KV WAL Durability, Fencing & Torn-Tail Recovery (`wal_fast.aln`)
+    ========================================================================== -/
+
+/-- Durability policy matching `WalFastMode` in `lib/exp/db/wal_fast.aln`. -/
+inductive WalFastMode where
+  | fastUnbuffered
+  | fastBuffered
+  | fastSync
+  deriving DecidableEq, Repr
+
+/-- Fixed 24-byte ADBWF v1 header size and 48-byte fixed-width CRC32C record size. -/
+def wfHeaderSize : Nat := 24
+def wfFrameSize : Nat := 48
+
+/-- Positional byte offset of frame `idx` (`24 + idx * 48`, zero `O_APPEND`). -/
+def wfFrameOffset (idx : Nat) : Nat := wfHeaderSize + idx * wfFrameSize
+
+/-- Exact physical write cursor matching `disk-off` in `wal_fast.aln`. -/
+def wfDiskOff (records pending : Nat) : Nat :=
+  wfHeaderSize + records * wfFrameSize - pending
+
+/-- 29.1 Positional frame offsets are strictly non-overlapping for distinct frame indices. -/
+theorem wf_frame_offset_non_overlap (i j : Nat) (hij : i < j) :
+    wfFrameOffset i + wfFrameSize ≤ wfFrameOffset j := by
+  simp only [wfFrameOffset, wfHeaderSize, wfFrameSize]
+  omega
+
+/-- 29.2 `disk-off` with `k` buffered 48-byte frames lands on exact frame boundary `records - k`. -/
+theorem wf_disk_off_exact (records k : Nat) (hk : k ≤ records) :
+    wfDiskOff records (k * wfFrameSize) = wfFrameOffset (records - k) := by
+  simp only [wfDiskOff, wfFrameOffset, wfHeaderSize, wfFrameSize]
+  omega
+
+/-- Three-i61 value payload stored in each dense KV slot. -/
+structure WfTriple where
+  a : Int
+  b : Int
+  c : Int
+  deriving DecidableEq, Repr
+
+/-- Single 48-byte on-disk frame matching `encode` / `apply-record` in `wal_fast.aln`. -/
+structure WfDiskFrame where
+  validCrc : Bool
+  seq : Nat
+  pk : Nat
+  val : WfTriple
+  deriving DecidableEq, Repr
+
+/-- Apply a list of frames sequentially to a KV map. -/
+def wfApplyFrames (m : Nat → Option WfTriple) : List WfDiskFrame → (Nat → Option WfTriple)
+  | [] => m
+  | f :: fs => wfApplyFrames (fun k => if k = f.pk then some f.val else m k) fs
+
+private theorem wfApplyFrames_append (m : Nat → Option WfTriple) (xs ys : List WfDiskFrame) :
+    wfApplyFrames m (xs ++ ys) = wfApplyFrames (wfApplyFrames m xs) ys := by
+  induction xs generalizing m with
+  | nil => rfl
+  | cons x xs ih => exact ih _
+
+/-- Runtime state of an active `wal_fast` writer and its affine state buffer. -/
+structure WfWriterSt where
+  mode : WalFastMode
+  baseLsn : Nat
+  diskFrames : List WfDiskFrame
+  syncedCount : Nat
+  visibleMap : Nat → Option WfTriple
+  pendingFrames : List WfDiskFrame
+  alive : Bool
+
+/-- Single `wal-fast-put` step parameterized on `ioOk` (pwrite + optional fdatasync result). -/
+def wfPutStep (st : WfWriterSt) (pk : Nat) (val : WfTriple) (ioOk : Bool) : WfWriterSt × Bool :=
+  if !st.alive then (st, false)
+  else
+    let records := st.diskFrames.length + st.pendingFrames.length
+    let f : WfDiskFrame := { validCrc := true, seq := st.baseLsn + records + 1, pk := pk, val := val }
+    let vis' := fun k => if k = pk then some val else st.visibleMap k
+    match st.mode with
+    | .fastSync =>
+      if !ioOk then ({ st with alive := false }, false)
+      else
+        let df' := st.diskFrames ++ st.pendingFrames ++ [f]
+        ({ st with diskFrames := df', syncedCount := df'.length, visibleMap := vis', pendingFrames := [] }, true)
+    | .fastUnbuffered =>
+      if !ioOk then ({ st with alive := false }, false)
+      else
+        let df' := st.diskFrames ++ st.pendingFrames ++ [f]
+        ({ st with diskFrames := df', visibleMap := vis', pendingFrames := [] }, true)
+    | .fastBuffered =>
+      if (st.pendingFrames.length + 1) * wfFrameSize + wfFrameSize ≤ 32768 then
+        ({ st with visibleMap := vis', pendingFrames := st.pendingFrames ++ [f] }, true)
+      else if !ioOk then ({ st with alive := false }, false)
+      else
+        let df' := st.diskFrames ++ st.pendingFrames ++ [f]
+        ({ st with diskFrames := df', visibleMap := vis', pendingFrames := [] }, true)
+
+/-- 29.3 Strict `FastSync` durable-before-visible invariant: if the visible map matches
+    the synced prefix before `wfPutStep` (with empty pending buffer), then any successful
+    `FastSync` commit advances `syncedCount = diskFrames.length` and every visible key
+    equals the replay of the synced disk prefix. -/
+theorem wf_sync_durable_before_visible (st : WfWriterSt) (pk : Nat) (val : WfTriple)
+    (ioOk : Bool) (hmode : st.mode = .fastSync) (hpending : st.pendingFrames = [])
+    (hinv : st.syncedCount = st.diskFrames.length ∧
+            st.visibleMap = wfApplyFrames (fun _ => none) (st.diskFrames.take st.syncedCount))
+    (hok : (wfPutStep st pk val ioOk).2 = true) :
+    let st' := (wfPutStep st pk val ioOk).1
+    st'.syncedCount = st'.diskFrames.length ∧
+    st'.visibleMap = wfApplyFrames (fun _ => none) (st'.diskFrames.take st'.syncedCount) := by
+  simp only [wfPutStep, hmode, hpending] at hok ⊢
+  cases hal : st.alive with
+  | false => simp [hal] at hok
+  | true =>
+    cases hio : ioOk with
+    | false => simp [hal, hio] at hok
+    | true =>
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.append_nil,
+                 List.take_length]
+      refine ⟨trivial, ?_⟩
+      rw [wfApplyFrames_append]
+      have htake : st.diskFrames.take st.syncedCount = st.diskFrames := by
+        rw [hinv.1, List.take_length]
+      rw [htake] at hinv
+      rw [hinv.2]
+      rfl
+
+/-- 29.4 Uncertain I/O failure fences the writer (`alive = false`) and publishes zero state changes. -/
+theorem wf_put_io_error_fences_and_no_publish (st : WfWriterSt) (pk : Nat) (val : WfTriple)
+    (halive : st.alive = true)
+    (hmode : st.mode = .fastSync ∨ st.mode = .fastUnbuffered) :
+    let (st', ok) := wfPutStep st pk val false
+    ok = false ∧ st'.alive = false ∧ st'.visibleMap = st.visibleMap ∧
+    st'.syncedCount = st.syncedCount ∧ st'.diskFrames = st.diskFrames := by
+  rcases hmode with hm | hm <;> simp [wfPutStep, halive, hm]
+
+/-- Generation-tagged mmap lifecycle table modeling `fd-mmap-ro` / `fd-munmap` tokens in `wal_fast.aln`. -/
+structure WfTokenTable where
+  slotAlive : Nat → Bool
+  slotGen : Nat → Nat
+
+/-- Handle pairing an fd slot with its creation generation token. -/
+structure WfHandle where
+  slot : Nat
+  gen : Nat
+  deriving DecidableEq, Repr
+
+/-- `wal-fast-alive-p` + `owns?` check: slot is live and generation matches buffer token. -/
+def wfOwns (tab : WfTokenTable) (h : WfHandle) (bufGen : Nat) : Bool :=
+  tab.slotAlive h.slot && (tab.slotGen h.slot == h.gen) && (bufGen == h.gen)
+
+/-- One-shot `retire` (`fd-munmap token == 0`): only the first caller succeeds and closes the fd. -/
+def wfRetire (tab : WfTokenTable) (h : WfHandle) : WfTokenTable × Bool :=
+  if tab.slotAlive h.slot && (tab.slotGen h.slot == h.gen) then
+    ({ tab with slotAlive := fun s => if s = h.slot then false else tab.slotAlive s }, true)
+  else
+    (tab, false)
+
+/-- Slot reuse after retirement increments the generation monotonically. -/
+def wfReuseSlot (tab : WfTokenTable) (slot : Nat) : WfTokenTable × WfHandle :=
+  let g' := tab.slotGen slot + 1
+  ({ slotAlive := fun s => if s = slot then true else tab.slotAlive s,
+     slotGen := fun s => if s = slot then g' else tab.slotGen s },
+   { slot := slot, gen := g' })
+
+/-- 29.5 One-shot `retire` invalidates all aliases of a handle so a second close returns `false` (`-9`). -/
+theorem wf_retire_one_shot_prevents_double_close (tab : WfTokenTable) (h : WfHandle) :
+    let (tab1, _) := wfRetire tab h
+    (wfRetire tab1 h).2 = false := by
+  simp only [wfRetire]
+  split <;> simp_all
+
+/-- 29.6 After retiring `h` and reusing the same slot/fd with a newer generation, `wfOwns`
+    rejects the stale handle and buffer token (immune to fd-reuse aliasing). -/
+theorem wf_stale_token_rejected_after_reuse (tab : WfTokenTable) (h : WfHandle)
+    (hgen : tab.slotGen h.slot = h.gen) :
+    let (tab1, _) := wfRetire tab h
+    let (tab2, _hNew) := wfReuseSlot tab1 h.slot
+    wfOwns tab2 h h.gen = false := by
+  simp only [wfRetire, wfReuseSlot, wfOwns]
+  cases tab.slotAlive h.slot <;> simp [hgen]
+
+/-- On-disk `fast.adbw` file model for `replay-rows` / `open-replayed` in `wal_fast.aln`. -/
+structure WfDiskFile where
+  baseLsn : Nat
+  reqCount : Nat
+  frames : List WfDiskFrame
+  trailingBytes : Nat
+  deriving DecidableEq, Repr
+
+/-- Exact recursive frame verifier matching `replay-rows`:
+    validates CRC and contiguous `seq = base + r + 1`. A bad frame or trailing `< 48` bytes
+    is truncated ONLY if `r >= reqCount` AND remaining bytes `<= 48`; otherwise fails closed. -/
+def wfReplayLoop (base req totalEnd : Nat) : Nat → List WfDiskFrame → Option (List WfDiskFrame)
+  | _, [] => some []
+  | r, f :: fs =>
+    let pos := wfFrameOffset r
+    if f.validCrc && (f.seq == base + r + 1) then
+      match wfReplayLoop base req totalEnd (r + 1) fs with
+      | none => none
+      | some rest => some (f :: rest)
+    else
+      if r ≥ req && totalEnd - pos ≤ wfFrameSize then some []
+      else none
+
+/-- Full file replay including trailing partial-frame byte check (`trailingBytes < 48`). -/
+def wfReplayFile (file : WfDiskFile) : Option (List WfDiskFrame) :=
+  let totalEnd := wfFrameOffset file.frames.length + file.trailingBytes
+  if file.frames.length < file.reqCount then none
+  else if file.trailingBytes ≥ wfFrameSize then none
+  else wfReplayLoop file.baseLsn file.reqCount totalEnd 0 file.frames
+
+/-- Predicate asserting a frame list has valid CRCs and contiguous LSNs starting at `base + r + 1`. -/
+def wfValidSeq (base : Nat) : Nat → List WfDiskFrame → Prop
+  | _, [] => True
+  | r, f :: fs => f.validCrc = true ∧ f.seq = base + r + 1 ∧ wfValidSeq base (r + 1) fs
+
+private theorem wfReplayLoop_valid_prefix (base req totalEnd : Nat) :
+    ∀ (r : Nat) (pref suf : List WfDiskFrame),
+      wfValidSeq base r pref →
+      wfReplayLoop base req totalEnd r (pref ++ suf) =
+        match wfReplayLoop base req totalEnd (r + pref.length) suf with
+        | none => none
+        | some rest => some (pref ++ rest) := by
+  intro r pref
+  induction pref generalizing r with
+  | nil =>
+    intro suf _
+    simp only [List.nil_append, List.length_nil, Nat.add_zero]
+    cases wfReplayLoop base req totalEnd r suf <;> rfl
+  | cons f fs ih =>
+    intro suf ⟨hcrc, hseq, hrest⟩
+    simp only [List.cons_append, wfReplayLoop, hcrc, hseq, beq_self_eq_true, Bool.and_self, ↓reduceIte,
+               List.length_cons]
+    have hstep := ih (r + 1) suf hrest
+    have hlen : r + 1 + fs.length = r + (fs.length + 1) := by omega
+    rw [hlen] at hstep
+    rw [hstep]
+    cases wfReplayLoop base req totalEnd (r + (fs.length + 1)) suf <;> rfl
+
+/-- 29.7 Torn-tail recovery: a valid committed prefix of length `n >= reqCount` followed by either
+    `< 48` trailing bytes or a single corrupt tail frame (`<= 48` bytes) recovers the exact
+    committed prefix `pref`. -/
+theorem wf_torn_tail_recovers_exact_committed_prefix (base req : Nat)
+    (pref : List WfDiskFrame) (hvalid : wfValidSeq base 0 pref) (hreq : req ≤ pref.length)
+    (badTail : Option WfDiskFrame) (trail : Nat)
+    (htail : match badTail with
+             | none => trail < wfFrameSize
+             | some f => f.validCrc = false ∧ trail = 0) :
+    let frames := match badTail with | none => pref | some f => pref ++ [f]
+    wfReplayFile { baseLsn := base, reqCount := req, frames := frames, trailingBytes := trail } = some pref := by
+  cases badTail with
+  | none =>
+    simp only [wfReplayFile, wfFrameSize] at htail ⊢
+    have h1 : ¬ (pref.length < req) := by omega
+    have h2 : ¬ (trail ≥ 48) := by omega
+    simp only [h1, h2, ↓reduceIte]
+    have h := wfReplayLoop_valid_prefix base req (wfFrameOffset pref.length + trail) 0 pref [] hvalid
+    simpa [wfReplayLoop] using h
+  | some f =>
+    rcases htail with ⟨hbad, rfl⟩
+    simp only [wfReplayFile, List.length_append, List.length_singleton, wfFrameSize]
+    have h1 : ¬ (pref.length + 1 < req) := by omega
+    have h2 : ¬ (0 ≥ 48) := by omega
+    simp only [h1, h2, ↓reduceIte]
+    have h := wfReplayLoop_valid_prefix base req (wfFrameOffset (pref.length + 1) + 0) 0 pref [f] hvalid
+    rw [h]
+    simp only [Nat.zero_add, wfReplayLoop, hbad, Bool.false_and, Bool.false_eq_true, ↓reduceIte,
+               wfFrameOffset, wfHeaderSize, wfFrameSize]
+    have hle : 24 + (pref.length + 1) * 48 ≤ 48 + (24 + pref.length * 48) := by omega
+    simp [hreq, hle]
+
+/-- 29.8 Mid-log or checkpoint corruption fails closed (`none`): a corrupt frame followed by at least
+    one more frame (`end - pos > 48`) or inside the checkpoint region (`r < req`) is never truncated. -/
+theorem wf_mid_log_corruption_fails_closed (base req : Nat)
+    (pref suf : List WfDiskFrame) (bad : WfDiskFrame)
+    (hvalid : wfValidSeq base 0 pref) (hbad : bad.validCrc = false)
+    (hmid : pref.length < req ∨ suf.length ≥ 1) :
+    wfReplayFile { baseLsn := base, reqCount := req, frames := pref ++ bad :: suf, trailingBytes := 0 } = none := by
+  simp only [wfReplayFile, List.length_append, List.length_cons, wfFrameSize]
+  split
+  · rfl
+  · split
+    · rfl
+    · have h := wfReplayLoop_valid_prefix base req (wfFrameOffset (pref.length + (suf.length + 1)) + 0)
+                  0 pref (bad :: suf) hvalid
+      rw [h]
+      simp only [Nat.zero_add, wfReplayLoop, hbad, Bool.false_and, Bool.false_eq_true, ↓reduceIte,
+                 wfFrameOffset, wfHeaderSize, wfFrameSize]
+      have hcond : ¬ (req ≤ pref.length ∧ 24 + (pref.length + (suf.length + 1)) * 48 ≤ 48 + (24 + pref.length * 48)) := by
+        omega
+      simp [hcond]
+
+/-- Compacted checkpoint frame builder matching `checkpoint-rows` in `wal_fast.aln`. -/
+def wfCheckpointFramesLoop (base idx : Nat) (m : Nat → Option WfTriple) : List Nat → List WfDiskFrame
+  | [] => []
+  | k :: ks =>
+    match m k with
+    | none => wfCheckpointFramesLoop base idx m ks
+    | some v =>
+      { validCrc := true, seq := base + idx + 1, pk := k, val := v } ::
+        wfCheckpointFramesLoop base (idx + 1) m ks
+
+def wfCheckpointFrames (base : Nat) (m : Nat → Option WfTriple) (ks : List Nat) : List WfDiskFrame :=
+  wfCheckpointFramesLoop base 0 m ks
+
+private theorem wfApplyFrames_not_mem (m0 : Nat → Option WfTriple) (fs : List WfDiskFrame) (k : Nat)
+    (hnot : ∀ f ∈ fs, f.pk ≠ k) :
+    wfApplyFrames m0 fs k = m0 k := by
+  induction fs generalizing m0 with
+  | nil => rfl
+  | cons x xs ih =>
+    have hne : k ≠ x.pk := Ne.symm (hnot x (List.mem_cons_self ..))
+    rw [wfApplyFrames, ih _ (fun f hf => hnot f (List.mem_cons_of_mem x hf))]
+    simp [hne]
+
+private theorem wfCheckpointFramesLoop_pks_sub (base idx : Nat) (m : Nat → Option WfTriple)
+    (ks : List Nat) (f : WfDiskFrame) (hf : f ∈ wfCheckpointFramesLoop base idx m ks) :
+    f.pk ∈ ks := by
+  induction ks generalizing idx with
+  | nil => simp [wfCheckpointFramesLoop] at hf
+  | cons x xs ih =>
+    simp only [wfCheckpointFramesLoop] at hf
+    cases hmx : m x with
+    | none =>
+      simp only [hmx] at hf
+      exact List.mem_cons_of_mem x (ih idx hf)
+    | some v =>
+      simp only [hmx, List.mem_cons] at hf
+      rcases hf with rfl | hrest
+      · exact List.mem_cons_self ..
+      · exact List.mem_cons_of_mem x (ih (idx + 1) hrest)
+
+private theorem wfCheckpointFramesLoop_apply (base idx : Nat) (m m0 : Nat → Option WfTriple)
+    (ks : List Nat) (hnd : ks.Nodup) (k : Nat) :
+    wfApplyFrames m0 (wfCheckpointFramesLoop base idx m ks) k =
+      if k ∈ ks ∧ (m k).isSome then m k else m0 k := by
+  induction ks generalizing idx m0 with
+  | nil => simp [wfCheckpointFramesLoop, wfApplyFrames]
+  | cons x xs ih =>
+    rw [List.nodup_cons] at hnd
+    simp only [wfCheckpointFramesLoop]
+    cases hmx : m x with
+    | none =>
+      rw [ih idx m0 hnd.2]
+      by_cases hkx : k = x
+      · subst hkx; simp [hnd.1, hmx]
+      · simp [List.mem_cons, hkx]
+    | some v =>
+      simp only [wfApplyFrames]
+      rw [ih (idx + 1) _ hnd.2]
+      by_cases hkx : k = x
+      · subst hkx
+        simp [hnd.1, hmx]
+      · simp [List.mem_cons, hkx]
+
+/-- 29.9 Atomic checkpoint crash equivalence: replaying the compacted checkpoint frames over
+    distinct keys `ks` (covering all occupied keys of `m`) recovers the exact same KV map `m`
+    as the pre-rename log, so both pre-rename and post-rename crash states agree on every key. -/
+theorem wf_checkpoint_crash_equiv (base : Nat) (m : Nat → Option WfTriple) (ks : List Nat)
+    (hnd : ks.Nodup) (hcover : ∀ k, (m k).isSome → k ∈ ks) :
+    ∀ k, wfApplyFrames (fun _ => none) (wfCheckpointFrames base m ks) k = m k := by
+  intro k
+  rw [wfCheckpointFrames, wfCheckpointFramesLoop_apply base 0 m (fun _ => none) ks hnd k]
+  cases hmk : m k with
+  | none => simp
+  | some v =>
+    have hmem : k ∈ ks := hcover k (by simp [hmk])
+    simp [hmem]
+
+/-! ==========================================================================
+    Section 30. Opt-In `JsonbGinIdx` & Covering-Tuple Exactness (`jsonb_gin.aln`)
+    ========================================================================== -/
+
+/-- Abstract AJNB v1 JSONB value faithfully distinguishing integers, integral floats,
+    and non-integral floats so numeric canonicalization (`1 == 1.0`) is modeled directly. -/
+inductive JVal where
+  | jNull
+  | jBool (b : Bool)
+  | jInt (z : Int)
+  | jFloatInt (z : Int)
+  | jFloatFrac (bits : Nat)
+  | jStr (s : String)
+  | jArr (xs : List JVal)
+  | jObj (kvs : List (String × JVal))
+  deriving Repr
+
+/-- Canonical scalar equality matching `scalar-node-eq?` in `lib/exp/db/jsonb_gin.aln`. -/
+def jScalarEq : JVal → JVal → Bool
+  | .jNull, .jNull => true
+  | .jBool a, .jBool b => a == b
+  | .jInt a, .jInt b => a == b
+  | .jInt a, .jFloatInt b => a == b
+  | .jFloatInt a, .jInt b => a == b
+  | .jFloatInt a, .jFloatInt b => a == b
+  | .jFloatFrac a, .jFloatFrac b => a == b
+  | .jStr a, .jStr b => a == b
+  | _, _ => false
+
+/-- Lookup the first value for key `k` in an object's field list. -/
+def jObjGet (kvs : List (String × JVal)) (k : String) : Option JVal :=
+  match kvs.find? (fun p => p.1 == k) with
+  | none => none
+  | some p => some p.2
+
+/- Structural size of `JVal` for clean well-founded recursion on nested JSONB trees. -/
+mutual
+  def jValSize : JVal → Nat
+    | .jArr xs => 1 + jListSize xs
+    | .jObj kvs => 1 + jKvsSize kvs
+    | _ => 1
+  def jListSize : List JVal → Nat
+    | [] => 0
+    | x :: xs => 1 + jValSize x + jListSize xs
+  def jKvsSize : List (String × JVal) → Nat
+    | [] => 0
+    | (_, v) :: kvs => 1 + jValSize v + jKvsSize kvs
+end
+
+private theorem jValSize_mem_list {x : JVal} {xs : List JVal} (h : x ∈ xs) :
+    jValSize x < 1 + jListSize xs := by
+  induction xs with
+  | nil => cases h
+  | cons y ys ih =>
+    simp only [jListSize]
+    rcases List.mem_cons.mp h with rfl | h'
+    · omega
+    · have := ih h'; omega
+
+private theorem jValSize_mem_kvs {k : String} {v : JVal} {kvs : List (String × JVal)}
+    (h : (k, v) ∈ kvs) : jValSize v < 1 + jKvsSize kvs := by
+  induction kvs with
+  | nil => cases h
+  | cons kv rest ih =>
+    cases kv with
+    | mk k' v' =>
+      simp only [jKvsSize]
+      rcases List.mem_cons.mp h with heq | h'
+      · cases heq; omega
+      · have := ih h'; omega
+
+/- Recursive structural containment matching `node-contains?` in `lib/exp/db/jsonb.aln`. -/
+mutual
+  def jNodeContains : JVal → JVal → Bool
+    | .jObj dKvs, .jObj nKvs => jObjAllContains dKvs nKvs
+    | .jArr dXs, .jArr nXs => jArrAllContains dXs nXs
+    | d, n => jScalarEq d n
+  def jObjAllContains (dKvs : List (String × JVal)) : List (String × JVal) → Bool
+    | [] => true
+    | (k, nv) :: rest =>
+      (match jObjGet dKvs k with | none => false | some dv => jNodeContains dv nv) &&
+        jObjAllContains dKvs rest
+  def jArrAllContains (dXs : List JVal) : List JVal → Bool
+    | [] => true
+    | nv :: rest => jArrAnyContains dXs nv && jArrAllContains dXs rest
+  def jArrAnyContains : List JVal → JVal → Bool
+    | [], _ => false
+    | dv :: rest, nv => jNodeContains dv nv || jArrAnyContains rest nv
+end
+
+/-- Top-level scalar predicate matching `tag < 6` in `jsonb.aln` / `jsonb_gin.aln`. -/
+def jIsScalar : JVal → Bool
+  | .jArr _ | .jObj _ => false
+  | _ => true
+
+/-- Top-level PostgreSQL `@>` containment matching `jsonb-contains?` in `lib/exp/db/jsonb.aln`:
+    top-level array also contains a top-level scalar equal to one of its elements. -/
+def jContains (doc needle : JVal) : Bool :=
+  match doc with
+  | .jArr dXs =>
+    if jIsScalar needle then jArrAnyContains dXs needle
+    else jNodeContains doc needle
+  | _ => jNodeContains doc needle
+
+/-- Path step inside a JSONB document (`.` object field or `[` wildcard array element). -/
+inductive GinStep where
+  | field (k : String)
+  | elem
+  deriving DecidableEq, Repr
+
+/-- Canonical leaf/container key extracted by `extract-hashes` in `jsonb_gin.aln`. -/
+inductive GinLeaf where
+  | lNull
+  | lBool (b : Bool)
+  | lInt (z : Int)
+  | lFloatFrac (bits : Nat)
+  | lStr (s : String)
+  | lArr
+  | lObj
+  deriving DecidableEq, Repr
+
+abbrev GinKey := List GinStep × GinLeaf
+
+/- Extract all indexed keys from a document (`query? = false`) or required keys from a needle
+   (`query? = true`), faithfully modeling `extract-hashes` in `jsonb_gin.aln`. -/
+mutual
+  def ginExtract (path : List GinStep) (query : Bool) : JVal → List GinKey
+    | .jNull => [(path, .lNull)]
+    | .jBool b => [(path, .lBool b)]
+    | .jInt z => [(path, .lInt z)]
+    | .jFloatInt z => [(path, .lInt z)]
+    | .jFloatFrac bits => [(path, .lFloatFrac bits)]
+    | .jStr s => [(path, .lStr s)]
+    | .jArr xs =>
+      (if !query || xs.isEmpty then [(path, .lArr)] else []) ++ ginExtractArr (path ++ [.elem]) query xs
+    | .jObj kvs =>
+      (if !query || kvs.isEmpty then [(path, .lObj)] else []) ++ ginExtractObj path query kvs
+  def ginExtractArr (path : List GinStep) (query : Bool) : List JVal → List GinKey
+    | [] => []
+    | x :: xs => ginExtract path query x ++ ginExtractArr path query xs
+  def ginExtractObj (path : List GinStep) (query : Bool) : List (String × JVal) → List GinKey
+    | [] => []
+    | (k, v) :: kvs => ginExtract (path ++ [.field k]) query v ++ ginExtractObj path query kvs
+end
+
+private theorem jObjGet_mem {kvs : List (String × JVal)} {k : String} {v : JVal}
+    (h : jObjGet kvs k = some v) : (k, v) ∈ kvs := by
+  simp only [jObjGet] at h
+  cases hf : kvs.find? (fun p => p.1 == k) with
+  | none => simp [hf] at h
+  | some p =>
+    simp only [hf, Option.some.injEq] at h
+    have hmem := List.mem_of_find?_eq_some hf
+    have heq := List.find?_some hf
+    have hk : p.1 = k := eq_of_beq heq
+    cases p with
+    | mk pk pv =>
+      simp only at hk h
+      subst hk; subst h; exact hmem
+
+private theorem mem_ginExtractArr_iff (path : List GinStep) (query : Bool) (xs : List JVal) (key : GinKey) :
+    key ∈ ginExtractArr path query xs ↔ ∃ x ∈ xs, key ∈ ginExtract path query x := by
+  induction xs with
+  | nil => simp [ginExtractArr]
+  | cons a as ih =>
+    simp only [ginExtractArr, List.mem_append, List.mem_cons, ih]
+    constructor
+    · rintro (h | ⟨x, hx, hk⟩)
+      · exact ⟨a, Or.inl rfl, h⟩
+      · exact ⟨x, Or.inr hx, hk⟩
+    · rintro ⟨x, rfl | hx, hk⟩
+      · exact Or.inl hk
+      · exact Or.inr ⟨x, hx, hk⟩
+
+private theorem mem_ginExtractObj_iff (path : List GinStep) (query : Bool)
+    (kvs : List (String × JVal)) (key : GinKey) :
+    key ∈ ginExtractObj path query kvs ↔ ∃ k v, (k, v) ∈ kvs ∧ key ∈ ginExtract (path ++ [.field k]) query v := by
+  induction kvs with
+  | nil => simp [ginExtractObj]
+  | cons kv rest ih =>
+    cases kv with
+    | mk k0 v0 =>
+      simp only [ginExtractObj, List.mem_append, List.mem_cons, ih]
+      constructor
+      · rintro (h | ⟨k, v, hmem, hk⟩)
+        · exact ⟨k0, v0, Or.inl rfl, h⟩
+        · exact ⟨k, v, Or.inr hmem, hk⟩
+      · rintro ⟨k, v, heq | hmem, hk⟩
+        · cases heq; exact Or.inl hk
+        · exact Or.inr ⟨k, v, hmem, hk⟩
+
+private theorem jArrAnyContains_iff (dXs : List JVal) (nv : JVal) :
+    jArrAnyContains dXs nv = true ↔ ∃ dv ∈ dXs, jNodeContains dv nv = true := by
+  induction dXs with
+  | nil => simp [jArrAnyContains]
+  | cons d ds ih =>
+    simp only [jArrAnyContains, Bool.or_eq_true, List.mem_cons, ih]
+    constructor
+    · rintro (h | ⟨dv, hdv, hc⟩)
+      · exact ⟨d, Or.inl rfl, h⟩
+      · exact ⟨dv, Or.inr hdv, hc⟩
+    · rintro ⟨dv, rfl | hdv, hc⟩
+      · exact Or.inl hc
+      · exact Or.inr ⟨dv, hdv, hc⟩
+
+private theorem jArrAllContains_iff (dXs nXs : List JVal) :
+    jArrAllContains dXs nXs = true ↔ ∀ nv ∈ nXs, ∃ dv ∈ dXs, jNodeContains dv nv = true := by
+  induction nXs with
+  | nil => simp [jArrAllContains]
+  | cons n ns ih =>
+    simp only [jArrAllContains, Bool.and_eq_true, jArrAnyContains_iff, List.mem_cons, ih]
+    constructor
+    · rintro ⟨h1, h2⟩ nv (rfl | hmem)
+      · exact h1
+      · exact h2 nv hmem
+    · intro h
+      exact ⟨h n (Or.inl rfl), fun nv hnv => h nv (Or.inr hnv)⟩
+
+private theorem jObjAllContains_iff (dKvs nKvs : List (String × JVal)) :
+    jObjAllContains dKvs nKvs = true ↔
+      ∀ k nv, (k, nv) ∈ nKvs → ∃ dv, jObjGet dKvs k = some dv ∧ jNodeContains dv nv = true := by
+  induction nKvs with
+  | nil => simp [jObjAllContains]
+  | cons kv rest ih =>
+    cases kv with
+    | mk k0 nv0 =>
+      simp only [jObjAllContains, Bool.and_eq_true, List.mem_cons, ih]
+      constructor
+      · rintro ⟨h1, h2⟩ k nv (heq | hmem)
+        · cases heq
+          cases hg : jObjGet dKvs k0 with
+          | none => simp [hg] at h1
+          | some dv => exact ⟨dv, rfl, by simpa [hg] using h1⟩
+        · exact h2 k nv hmem
+      · intro h
+        refine ⟨?_, fun k nv hmem => h k nv (Or.inr hmem)⟩
+        rcases h k0 nv0 (Or.inl rfl) with ⟨dv, hget, hc⟩
+        simp [hget, hc]
+
+private theorem gin_extract_monotone_aux :
+    ∀ (sz : Nat) (doc needle : JVal) (path : List GinStep),
+      jValSize doc ≤ sz →
+      jNodeContains doc needle = true →
+      ∀ key ∈ ginExtract path true needle, key ∈ ginExtract path false doc := by
+  intro sz
+  induction sz with
+  | zero =>
+    intro doc
+    cases doc <;> simp [jValSize]
+  | succ sz' ih =>
+    intro doc needle path hsz hcont key hmem
+    cases doc with
+    | jNull => cases needle <;> simp_all [jNodeContains, jScalarEq, ginExtract]
+    | jBool b => cases needle <;> simp_all [jNodeContains, jScalarEq, ginExtract]
+    | jInt z => cases needle <;> simp_all [jNodeContains, jScalarEq, ginExtract]
+    | jFloatInt z => cases needle <;> simp_all [jNodeContains, jScalarEq, ginExtract]
+    | jFloatFrac bits => cases needle <;> simp_all [jNodeContains, jScalarEq, ginExtract]
+    | jStr s => cases needle <;> simp_all [jNodeContains, jScalarEq, ginExtract]
+    | jArr dXs =>
+      cases needle with
+      | jArr nXs =>
+        simp only [ginExtract, Bool.not_true, Bool.false_or, List.mem_append] at hmem ⊢
+        rcases hmem with hself | hsub
+        · left
+          split at hself
+          · simp at hself; simp [hself]
+          · simp at hself
+        · right
+          rw [mem_ginExtractArr_iff] at hsub ⊢
+          rcases hsub with ⟨nv, hnv, hkey⟩
+          rw [jNodeContains, jArrAllContains_iff] at hcont
+          rcases hcont nv hnv with ⟨dv, hdv, hcdv⟩
+          have hdvSz : jValSize dv ≤ sz' := by
+            have h1 := jValSize_mem_list hdv
+            simp only [jValSize] at hsz; omega
+          exact ⟨dv, hdv, ih dv nv (path ++ [.elem]) hdvSz hcdv key hkey⟩
+      | _ => simp [jNodeContains, jScalarEq] at hcont
+    | jObj dKvs =>
+      cases needle with
+      | jObj nKvs =>
+        simp only [ginExtract, Bool.not_true, Bool.false_or, List.mem_append] at hmem ⊢
+        rcases hmem with hself | hsub
+        · left
+          split at hself
+          · simp at hself; simp [hself]
+          · simp at hself
+        · right
+          rw [mem_ginExtractObj_iff] at hsub ⊢
+          rcases hsub with ⟨nk, nv, hnv, hkey⟩
+          rw [jNodeContains, jObjAllContains_iff] at hcont
+          rcases hcont nk nv hnv with ⟨dv, hget, hcdv⟩
+          have hdmem := jObjGet_mem hget
+          have hdvSz : jValSize dv ≤ sz' := by
+            have h1 := jValSize_mem_kvs hdmem
+            simp only [jValSize] at hsz; omega
+          exact ⟨nk, dv, hdmem, ih dv nv (path ++ [.field nk]) hdvSz hcdv key hkey⟩
+      | _ => simp [jNodeContains, jScalarEq] at hcont
+
+/-- 30.1 Extraction monotonicity: if `jNodeContains doc needle = true`, every query key
+    extracted from `needle` at `path` is present in the document keys of `doc` at `path`. -/
+theorem gin_extract_monotone_contains (doc needle : JVal) (path : List GinStep)
+    (hcont : jNodeContains doc needle = true) :
+    ∀ key ∈ ginExtract path true needle, key ∈ ginExtract path false doc :=
+  gin_extract_monotone_aux (jValSize doc) doc needle path (Nat.le_refl _) hcont
+
+/-- Persistent `JsonbGinIdx` snapshot pairing document store with inverted postings. -/
+structure GinIdx where
+  docs : Nat → Option JVal
+  postings : GinKey → List Nat
+
+/-- Coherence invariant: a posting list for `k` contains `pk` iff `pk` is present and `k ∈ ginExtract [] false doc`. -/
+def ginCoherent (idx : GinIdx) : Prop :=
+  ∀ pk k, pk ∈ idx.postings k ↔ ∃ doc, idx.docs pk = some doc ∧ k ∈ ginExtract [] false doc
+
+/-- Candidate generation matching `jsonb-gin-contains` (`gin-scalar-cands` for top-level scalars,
+    intersection over `ginExtract [] true needle` for container needles). -/
+def ginCandidates (idx : GinIdx) (needle : JVal) : List Nat :=
+  if jIsScalar needle then
+    match ginExtract [] true needle with
+    | [(_, leaf)] => idx.postings ([], leaf) ++ idx.postings ([.elem], leaf)
+    | _ => []
+  else
+    match ginExtract [] true needle with
+    | [] => []
+    | k0 :: ks => (idx.postings k0).filter fun pk => ks.all fun k => pk ∈ idx.postings k
+
+private theorem ginExtract_query_nonempty_aux :
+    ∀ (sz : Nat) (v : JVal) (p : List GinStep), jValSize v ≤ sz → ginExtract p true v ≠ [] := by
+  intro sz
+  induction sz with
+  | zero => intro v; cases v <;> simp [jValSize]
+  | succ sz' ih =>
+    intro v p hsz
+    cases v with
+    | jArr xs =>
+      cases xs with
+      | nil => simp [ginExtract]
+      | cons x xs' =>
+        simp only [ginExtract, ginExtractArr, Bool.not_true, List.isEmpty_cons, Bool.false_or,
+                   Bool.false_eq_true, ↓reduceIte, List.nil_append]
+        intro h
+        have h1 : ginExtract (p ++ [.elem]) true x = [] := (List.append_eq_nil_iff.mp h).1
+        have hxs : jValSize x ≤ sz' := by simp [jValSize, jListSize] at hsz; omega
+        exact ih x (p ++ [.elem]) hxs h1
+    | jObj kvs =>
+      cases kvs with
+      | nil => simp [ginExtract]
+      | cons kv kvs' =>
+        cases kv with
+        | mk k0 v0 =>
+          simp only [ginExtract, ginExtractObj, Bool.not_true, List.isEmpty_cons, Bool.false_or,
+                     Bool.false_eq_true, ↓reduceIte, List.nil_append]
+          intro h
+          have h1 : ginExtract (p ++ [.field k0]) true v0 = [] := (List.append_eq_nil_iff.mp h).1
+          have hvs : jValSize v0 ≤ sz' := by simp [jValSize, jKvsSize] at hsz; omega
+          exact ih v0 (p ++ [.field k0]) hvs h1
+    | _ => simp [ginExtract]
+
+private theorem ginExtract_query_nonempty (v : JVal) (p : List GinStep) :
+    ginExtract p true v ≠ [] :=
+  ginExtract_query_nonempty_aux (jValSize v) v p (Nat.le_refl _)
+
+/-- 30.2 Zero false negatives: in any coherent `JsonbGinIdx`, if `docs pk = some doc` and
+    `jContains doc needle = true`, then `pk ∈ ginCandidates idx needle`. -/
+theorem gin_zero_false_negatives (idx : GinIdx) (hcoh : ginCoherent idx)
+    (pk : Nat) (doc needle : JVal) (hdoc : idx.docs pk = some doc)
+    (hcont : jContains doc needle = true) :
+    pk ∈ ginCandidates idx needle := by
+  by_cases hsc : jIsScalar needle = true
+  · cases needle with
+    | jArr _ | jObj _ => simp [jIsScalar] at hsc
+    | jNull | jBool _ | jInt _ | jFloatInt _ | jFloatFrac _ | jStr _ =>
+      simp only [ginCandidates, hsc, ↓reduceIte, ginExtract, List.mem_append]
+      cases doc with
+      | jArr dXs =>
+        simp only [jContains, hsc, ↓reduceIte, jArrAnyContains_iff] at hcont
+        rcases hcont with ⟨dv, hdv, hcdv⟩
+        right
+        rw [hcoh]
+        refine ⟨.jArr dXs, hdoc, ?_⟩
+        have hm := gin_extract_monotone_contains dv _ [.elem] hcdv
+        simp only [ginExtract, Bool.not_false, Bool.true_or, ↓reduceIte, List.mem_append,
+                   mem_ginExtractArr_iff]
+        right
+        exact ⟨dv, hdv, hm _ (by simp [ginExtract])⟩
+      | _ =>
+        left
+        rw [hcoh]
+        refine ⟨_, hdoc, ?_⟩
+        simp only [jContains] at hcont
+        exact gin_extract_monotone_contains _ _ [] hcont _ (by simp [ginExtract])
+  · have hscF : jIsScalar needle = false := by cases h : jIsScalar needle <;> simp_all
+    have hnc : jNodeContains doc needle = true := by
+      cases doc <;> simp_all [jContains]
+    have hne : ginExtract [] true needle ≠ [] := ginExtract_query_nonempty needle []
+    cases hq : ginExtract [] true needle with
+    | nil => exact absurd hq hne
+    | cons k0 ks =>
+      simp only [ginCandidates, hscF, Bool.false_eq_true, ↓reduceIte, hq, List.mem_filter,
+                 List.all_eq_true, decide_eq_true_eq]
+      refine ⟨?_, ?_⟩
+      · rw [hcoh]
+        exact ⟨doc, hdoc, gin_extract_monotone_contains doc needle [] hnc k0 (hq ▸ List.mem_cons_self ..)⟩
+      · intro k hk
+        rw [hcoh]
+        exact ⟨doc, hdoc, gin_extract_monotone_contains doc needle [] hnc k (hq ▸ List.mem_cons_of_mem k0 hk)⟩
+
+/- Fast-path leaf-only object verification matching `object-leaves-match?` in `jsonb_gin.aln`. -/
+mutual
+  def objectLeavesMatch : JVal → JVal → Bool
+    | .jObj dKvs, .jObj nKvs => !nKvs.isEmpty && objectLeavesMatchKvs dKvs nKvs
+    | d, n => if jIsScalar n then jScalarEq d n else false
+  def objectLeavesMatchKvs (dKvs : List (String × JVal)) : List (String × JVal) → Bool
+    | [] => true
+    | (k, nv) :: rest =>
+      (match jObjGet dKvs k with | none => false | some dv => objectLeavesMatch dv nv) &&
+        objectLeavesMatchKvs dKvs rest
+end
+
+private theorem objectLeavesMatchKvs_iff (dKvs nKvs : List (String × JVal)) :
+    objectLeavesMatchKvs dKvs nKvs = true ↔
+      ∀ k nv, (k, nv) ∈ nKvs → ∃ dv, jObjGet dKvs k = some dv ∧ objectLeavesMatch dv nv = true := by
+  induction nKvs with
+  | nil => simp [objectLeavesMatchKvs]
+  | cons kv rest ih =>
+    cases kv with
+    | mk k0 nv0 =>
+      simp only [objectLeavesMatchKvs, Bool.and_eq_true, List.mem_cons, ih]
+      constructor
+      · rintro ⟨h1, h2⟩ k nv (heq | hmem)
+        · cases heq
+          cases hg : jObjGet dKvs k0 with
+          | none => simp [hg] at h1
+          | some dv => exact ⟨dv, rfl, by simpa [hg] using h1⟩
+        · exact h2 k nv hmem
+      · intro h
+        refine ⟨?_, fun k nv hmem => h k nv (Or.inr hmem)⟩
+        rcases h k0 nv0 (Or.inl rfl) with ⟨dv, hget, hc⟩
+        simp [hget, hc]
+
+private theorem gin_fast_path_sound_aux :
+    ∀ (sz : Nat) (doc needle : JVal),
+      jValSize doc ≤ sz → objectLeavesMatch doc needle = true → jNodeContains doc needle = true := by
+  intro sz
+  induction sz with
+  | zero => intro doc; cases doc <;> simp [jValSize]
+  | succ sz' ih =>
+    intro doc needle hsz hfast
+    cases doc with
+    | jObj dKvs =>
+      cases needle with
+      | jObj nKvs =>
+        simp only [objectLeavesMatch, Bool.and_eq_true, objectLeavesMatchKvs_iff] at hfast
+        rw [jNodeContains, jObjAllContains_iff]
+        intro k nv hmem
+        rcases hfast.2 k nv hmem with ⟨dv, hget, hsub⟩
+        have hdvSz : jValSize dv ≤ sz' := by
+          have h1 := jValSize_mem_kvs (jObjGet_mem hget)
+          simp only [jValSize] at hsz; omega
+        exact ⟨dv, hget, ih dv nv hdvSz hsub⟩
+      | _ =>
+        simp only [objectLeavesMatch] at hfast
+        split at hfast <;> simp_all [jScalarEq]
+    | jArr _ =>
+      cases needle <;> simp_all [objectLeavesMatch, jIsScalar, jScalarEq]
+    | _ =>
+      cases needle <;> simp_all [objectLeavesMatch, jIsScalar, jScalarEq, jNodeContains]
+
+/-- 30.3 Fast-path soundness: whenever `objectLeavesMatch doc needle = true`, exact containment
+    `jContains doc needle = true` holds (zero false positives from the scalar fast path). -/
+theorem gin_fast_path_sound (doc needle : JVal) (hfast : objectLeavesMatch doc needle = true) :
+    jContains doc needle = true := by
+  have hnc := gin_fast_path_sound_aux (jValSize doc) doc needle (Nat.le_refl _) hfast
+  cases doc with
+  | jArr _ => cases needle <;> simp_all [objectLeavesMatch, jIsScalar, jScalarEq]
+  | _ => simpa [jContains] using hnc
+
+/-- Candidate verifier matching `verify-object-candidate?` + `verify-gin-cands` in `jsonb_gin.aln`. -/
+def verifyGinCandidate (doc needle : JVal) : Bool :=
+  (match needle with | .jObj _ => objectLeavesMatch doc needle | _ => false) || jContains doc needle
+
+/-- Full `jsonb-gin-contains` query returning verified matching document IDs. -/
+def ginContains (idx : GinIdx) (needle : JVal) : List Nat :=
+  (ginCandidates idx needle).filter fun pk =>
+    match idx.docs pk with
+    | none => false
+    | some doc => verifyGinCandidate doc needle
+
+/-- 30.4 Zero false positives: every `pk ∈ ginContains idx needle` is backed by a live document
+    satisfying exact `jContains doc needle = true` (covering both fast-path and fallback). -/
+theorem gin_zero_false_positives (idx : GinIdx) (needle : JVal) (pk : Nat)
+    (hmem : pk ∈ ginContains idx needle) :
+    ∃ doc, idx.docs pk = some doc ∧ jContains doc needle = true := by
+  simp only [ginContains, List.mem_filter] at hmem
+  cases hdoc : idx.docs pk with
+  | none => simp [hdoc] at hmem
+  | some doc =>
+    refine ⟨doc, rfl, ?_⟩
+    have hv : verifyGinCandidate doc needle = true := by simpa [hdoc] using hmem.2
+    simp only [verifyGinCandidate, Bool.or_eq_true] at hv
+    rcases hv with hfast | hcont
+    · cases needle with
+      | jObj _ => exact gin_fast_path_sound doc _ hfast
+      | _ => simp at hfast
+    · exact hcont
+
+/-- 30.5 Exact containment iff: in a coherent `JsonbGinIdx`, `ginContains` returns `pk`
+    if and only if `docs pk = some doc` and `jContains doc needle = true`. -/
+theorem gin_contains_exact_iff (idx : GinIdx) (hcoh : ginCoherent idx)
+    (needle : JVal) (pk : Nat) :
+    pk ∈ ginContains idx needle ↔ ∃ doc, idx.docs pk = some doc ∧ jContains doc needle = true := by
+  constructor
+  · exact gin_zero_false_positives idx needle pk
+  · rintro ⟨doc, hdoc, hcont⟩
+    simp only [ginContains, List.mem_filter, hdoc, verifyGinCandidate, hcont, Bool.or_true, and_true]
+    exact gin_zero_false_negatives idx hcoh pk doc needle hdoc hcont
+
+/-- Persistent `jsonb-gin-put`: returns a new `GinIdx` without mutating `idx`. -/
+def ginPut (idx : GinIdx) (pk : Nat) (doc : JVal) : GinIdx :=
+  let ks := ginExtract [] false doc
+  { docs := fun id => if id = pk then some doc else idx.docs id,
+    postings := fun k =>
+      let base := (idx.postings k).filter (· != pk)
+      if k ∈ ks then pk :: base else base }
+
+/-- Persistent `jsonb-gin-del`: returns a new `GinIdx` removing `pk` without mutating `idx`. -/
+def ginDel (idx : GinIdx) (pk : Nat) : GinIdx :=
+  { docs := fun id => if id = pk then none else idx.docs id,
+    postings := fun k => (idx.postings k).filter (· != pk) }
+
+/-- 30.6 Persistent `ginPut` preserves coherence and leaves all other document IDs unchanged
+    (the prior snapshot `idx` is immutable). -/
+theorem gin_put_preserves_old_snapshot_and_coherence (idx : GinIdx) (hcoh : ginCoherent idx)
+    (pk : Nat) (doc : JVal) :
+    ginCoherent (ginPut idx pk doc) ∧
+    (∀ id, id ≠ pk → (ginPut idx pk doc).docs id = idx.docs id) ∧
+    (ginPut idx pk doc).docs pk = some doc := by
+  refine ⟨?_, ?_, by simp [ginPut]⟩
+  · intro id k
+    simp only [ginPut]
+    by_cases heq : id = pk
+    · subst heq
+      split
+      · rename_i hmem
+        simp [hmem]
+      · rename_i hnot
+        simp [List.mem_filter, hnot]
+    · split
+      · simp only [List.mem_cons, List.mem_filter, bne_iff_ne, heq, false_or, ne_eq, not_false_eq_true,
+                   and_true]
+        exact hcoh id k
+      · simp only [List.mem_filter, bne_iff_ne, heq, ne_eq, not_false_eq_true, and_true]
+        exact hcoh id k
+  · intro id hne; simp [ginPut, hne]
+
+/-- 30.7 Persistent `ginDel` preserves coherence, removes `pk` from `docs` and every posting,
+    and leaves all other document IDs unchanged. -/
+theorem gin_del_preserves_old_snapshot_and_removes_pk (idx : GinIdx) (hcoh : ginCoherent idx)
+    (pk : Nat) :
+    ginCoherent (ginDel idx pk) ∧
+    (ginDel idx pk).docs pk = none ∧
+    (∀ k, pk ∉ (ginDel idx pk).postings k) ∧
+    (∀ id, id ≠ pk → (ginDel idx pk).docs id = idx.docs id) := by
+  refine ⟨?_, by simp [ginDel], ?_, ?_⟩
+  · intro id k
+    simp only [ginDel, List.mem_filter, bne_iff_ne]
+    by_cases heq : id = pk
+    · subst heq; simp
+    · simp [heq, hcoh id k]
+  · intro k; simp [ginDel, List.mem_filter]
+  · intro id hne; simp [ginDel, hne]
+
+/-- Self-delimiting covering-tuple scalar token encoding matching `composite-scalar` in `jsonb_gin.aln`:
+    tags 0/1/2 (1 token), tag 3 + canonical int (for both `jInt` and `jFloatInt`), tag 4 + float bits,
+    tag 5 + length-prefixed string bytes; containers return `none`. -/
+inductive CoverAtom where
+  | tag (t : Nat)
+  | iVal (z : Int)
+  | fVal (bits : Nat)
+  | sLen (n : Nat)
+  | sChar (c : Char)
+  deriving DecidableEq, Repr
+
+def encCoverScalar : JVal → Option (List CoverAtom)
+  | .jNull => some [.tag 0]
+  | .jBool false => some [.tag 1]
+  | .jBool true => some [.tag 2]
+  | .jInt z => some [.tag 3, .iVal z]
+  | .jFloatInt z => some [.tag 3, .iVal z]
+  | .jFloatFrac bits => some [.tag 4, .fVal bits]
+  | .jStr s => some ([.tag 5, .sLen s.toList.length] ++ s.toList.map CoverAtom.sChar)
+  | .jArr _ | .jObj _ => none
+
+/-- Concatenate self-delimiting scalar encodings for a multi-path covering tuple. -/
+def encCoverTuple : List JVal → Option (List CoverAtom)
+  | [] => some []
+  | v :: vs =>
+    match encCoverScalar v, encCoverTuple vs with
+    | some a, some b => some (a ++ b)
+    | _, _ => none
+
+/-- 30.8 Integral-float canonicalization: `1` (`jInt z`) and `1.0` (`jFloatInt z`) produce
+    byte-identical covering-tuple encodings. -/
+theorem cover_integral_float_canonical (z : Int) :
+    encCoverScalar (.jInt z) = encCoverScalar (.jFloatInt z) := by
+  simp [encCoverScalar]
+
+private theorem map_sChar_inj {a b : List Char}
+    (h : a.map CoverAtom.sChar = b.map CoverAtom.sChar) : a = b := by
+  induction a generalizing b with
+  | nil => cases b with | nil => rfl | cons _ _ => simp at h
+  | cons x xs ih =>
+    cases b with
+    | nil => simp at h
+    | cons y ys =>
+      simp only [List.map_cons, List.cons.injEq, CoverAtom.sChar.injEq] at h
+      rw [h.1, ih h.2]
+
+private theorem encCoverScalar_prefix_det {v1 v2 : JVal} {a1 a2 rest1 rest2 : List CoverAtom}
+    (h1 : encCoverScalar v1 = some a1) (h2 : encCoverScalar v2 = some a2)
+    (heq : a1 ++ rest1 = a2 ++ rest2) :
+    jScalarEq v1 v2 = true ∧ rest1 = rest2 := by
+  cases v1 with
+  | jNull =>
+    simp only [encCoverScalar, Option.some.injEq] at h1; subst h1
+    cases v2 with
+    | jNull => simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp_all [jScalarEq]
+    | jBool b => cases b <;> simp [encCoverScalar] at h2 <;> subst h2 <;> simp at heq
+    | jInt _ | jFloatInt _ | jFloatFrac _ | jStr _ =>
+      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
+    | jArr _ | jObj _ => simp [encCoverScalar] at h2
+  | jBool b1 =>
+    cases b1 <;> simp only [encCoverScalar, Option.some.injEq] at h1 <;> subst h1
+    · cases v2 with
+      | jBool b2 => cases b2 <;> simp [encCoverScalar] at h2 <;> subst h2 <;> simp_all [jScalarEq]
+      | jNull | jInt _ | jFloatInt _ | jFloatFrac _ | jStr _ =>
+        simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
+      | jArr _ | jObj _ => simp [encCoverScalar] at h2
+    · cases v2 with
+      | jBool b2 => cases b2 <;> simp [encCoverScalar] at h2 <;> subst h2 <;> simp_all [jScalarEq]
+      | jNull | jInt _ | jFloatInt _ | jFloatFrac _ | jStr _ =>
+        simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
+      | jArr _ | jObj _ => simp [encCoverScalar] at h2
+  | jInt z1 =>
+    simp only [encCoverScalar, Option.some.injEq] at h1; subst h1
+    cases v2 with
+    | jInt z2 | jFloatInt z2 =>
+      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp_all [jScalarEq]
+    | jBool b => cases b <;> simp [encCoverScalar] at h2 <;> subst h2 <;> simp at heq
+    | jNull | jFloatFrac _ | jStr _ =>
+      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
+    | jArr _ | jObj _ => simp [encCoverScalar] at h2
+  | jFloatInt z1 =>
+    simp only [encCoverScalar, Option.some.injEq] at h1; subst h1
+    cases v2 with
+    | jInt z2 | jFloatInt z2 =>
+      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp_all [jScalarEq]
+    | jBool b => cases b <;> simp [encCoverScalar] at h2 <;> subst h2 <;> simp at heq
+    | jNull | jFloatFrac _ | jStr _ =>
+      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
+    | jArr _ | jObj _ => simp [encCoverScalar] at h2
+  | jFloatFrac f1 =>
+    simp only [encCoverScalar, Option.some.injEq] at h1; subst h1
+    cases v2 with
+    | jFloatFrac f2 =>
+      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp_all [jScalarEq]
+    | jBool b => cases b <;> simp [encCoverScalar] at h2 <;> subst h2 <;> simp at heq
+    | jNull | jInt _ | jFloatInt _ | jStr _ =>
+      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
+    | jArr _ | jObj _ => simp [encCoverScalar] at h2
+  | jStr s1 =>
+    simp only [encCoverScalar, Option.some.injEq] at h1; subst h1
+    cases v2 with
+    | jStr s2 =>
+      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2
+      simp only [List.cons_append, List.nil_append, List.cons.injEq,
+                 CoverAtom.sLen.injEq, true_and] at heq
+      have hlen : s1.toList.length = s2.toList.length := heq.1
+      have hrest : s1.toList.map CoverAtom.sChar ++ rest1 = s2.toList.map CoverAtom.sChar ++ rest2 := by
+        simpa [List.append_assoc] using heq.2
+      have htake : (s1.toList.map CoverAtom.sChar).length = (s2.toList.map CoverAtom.sChar).length := by
+        simp [hlen]
+      have hparts := List.append_inj hrest htake
+      have hchars : s1.toList = s2.toList := map_sChar_inj hparts.1
+      have hstr : s1 = s2 := String.ext hchars
+      exact ⟨by simp [jScalarEq, hstr], hparts.2⟩
+    | jBool b => cases b <;> simp [encCoverScalar] at h2 <;> subst h2 <;> simp at heq
+    | jNull | jInt _ | jFloatInt _ | jFloatFrac _ =>
+      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
+    | jArr _ | jObj _ => simp [encCoverScalar] at h2
+  | jArr _ | jObj _ => simp [encCoverScalar] at h1
+
+/-- Elementwise canonical scalar equivalence between two JSONB value tuples. -/
+def jTupleCanonEq : List JVal → List JVal → Prop
+  | [], [] => True
+  | x :: xs, y :: ys => jScalarEq x y = true ∧ jTupleCanonEq xs ys
+  | _, _ => False
+
+/-- 30.9 Covering-tuple injectivity up to numeric canonicalization: if two scalar tuples encode
+    to the same covering key, they have equal length and are elementwise canonically equal
+    (`jScalarEq`, so distinct types, values, or string lengths can never collide). -/
+theorem cover_tuple_injective_up_to_numeric_canon :
+    ∀ (xs ys : List JVal) (bs : List CoverAtom),
+      encCoverTuple xs = some bs →
+      encCoverTuple ys = some bs →
+      xs.length = ys.length ∧ jTupleCanonEq xs ys := by
+  intro xs
+  induction xs with
+  | nil =>
+    intro ys bs hx hy
+    simp only [encCoverTuple, Option.some.injEq] at hx
+    subst hx
+    cases ys with
+    | nil => exact ⟨rfl, trivial⟩
+    | cons y ys' =>
+      simp only [encCoverTuple] at hy
+      cases hsy : encCoverScalar y with
+      | none => simp [hsy] at hy
+      | some ay =>
+        cases hty : encCoverTuple ys' with
+        | none => simp [hsy, hty] at hy
+        | some bys =>
+          simp only [hsy, hty, Option.some.injEq] at hy
+          have hne : ay ≠ [] := by
+            cases y <;> simp [encCoverScalar] at hsy
+            all_goals try (subst hsy; simp)
+            rename_i b; cases b <;> simp at hsy <;> subst hsy <;> simp
+          exact absurd (List.append_eq_nil_iff.mp hy).1 hne
+  | cons x xs' ih =>
+    intro ys bs hx hy
+    simp only [encCoverTuple] at hx
+    cases hsx : encCoverScalar x with
+    | none => simp [hsx] at hx
+    | some ax =>
+      cases htx : encCoverTuple xs' with
+      | none => simp [hsx, htx] at hx
+      | some bxs =>
+        simp only [hsx, htx, Option.some.injEq] at hx
+        cases ys with
+        | nil =>
+          simp only [encCoverTuple, Option.some.injEq] at hy
+          subst hy
+          have hne : ax ≠ [] := by
+            cases x <;> simp [encCoverScalar] at hsx
+            all_goals try (subst hsx; simp)
+            rename_i b; cases b <;> simp at hsx <;> subst hsx <;> simp
+          exact absurd (List.append_eq_nil_iff.mp hx).1 hne
+        | cons y ys' =>
+          simp only [encCoverTuple] at hy
+          cases hsy : encCoverScalar y with
+          | none => simp [hsy] at hy
+          | some ay =>
+            cases hty : encCoverTuple ys' with
+            | none => simp [hsy, hty] at hy
+            | some bys =>
+              simp only [hsy, hty, Option.some.injEq] at hy
+              have heq : ax ++ bxs = ay ++ bys := hx.trans hy.symm
+              have ⟨hhead, htail⟩ := encCoverScalar_prefix_det hsx hsy heq
+              subst htail
+              have ⟨hlen, hfa⟩ := ih ys' bxs htx hty
+              exact ⟨by simp [hlen], ⟨hhead, hfa⟩⟩
+
+/-! ==========================================================================
+    Section 31. Distributed Pipelined Group Commit, Paged Split/Merge,
+                Follower Rejoin & Zero-Leak mTLS (`acr_dist_alnr*.aln`, `acr_alnr_client.aln`)
+    ========================================================================== -/
+
+/-- Held write inbox awaiting durability of `reqSeq` (matches `Held` in `acr_dist_alnr_node.aln`). -/
+structure PipeHeld where
+  reqId : Nat
+  reqSeq : Nat
+  deriving DecidableEq, Repr
+
+/-- Pipelined group-commit state matching `Pipe` in `acr_dist_alnr_node.aln`. -/
+structure PipeState where
+  seqNow : Nat
+  synced : Nat
+  dsnapSeq : Option Nat
+  held : List PipeHeld
+  dead : Bool
+  deriving DecidableEq, Repr
+
+/-- Durable snapshot sequence used by `durable-snap` for pure reads. -/
+def pipeDurableSnapSeq (p : PipeState) : Nat :=
+  match p.dsnapSeq with
+  | none => p.seqNow
+  | some d => d
+
+/-- Well-formedness invariant of `PipeState`: `synced <= seqNow`, and whenever `dsnapSeq = none`
+    everything appended is already durable (`seqNow = synced`), otherwise `d <= synced`. -/
+def pipeWf (p : PipeState) : Prop :=
+  p.synced ≤ p.seqNow ∧
+  match p.dsnapSeq with
+  | none => p.seqNow = p.synced
+  | some d => d ≤ p.synced
+
+/-- 31.1 Pure reads served via `durable-snap` never observe a sequence higher than `synced`. -/
+theorem pipe_durable_read_never_exceeds_synced (p : PipeState) (hwf : pipeWf p) :
+    pipeDurableSnapSeq p ≤ p.synced := by
+  rcases hwf with ⟨_, hd⟩
+  cases h : p.dsnapSeq with
+  | none => simp [pipeDurableSnapSeq, h] at hd ⊢; omega
+  | some d => simp [pipeDurableSnapSeq, h] at hd ⊢; exact hd
+
+/-- `on-synced` transition matching `acr_dist_alnr_node.aln`: on `rc < 0` fail-stop (`dead = true`)
+    with status 4 for every held inbox; on `rc >= 0` release held inboxes with `reqSeq <= seq`. -/
+def pipeOnSynced (p : PipeState) (seq : Nat) (rc : Int) :
+    PipeState × List (Nat × Nat) :=
+  if rc < 0 then
+    ({ p with dsnapSeq := none, held := [], dead := true },
+     p.held.map fun h => (h.reqId, 4))
+  else
+    let released := p.held.filter fun h => h.reqSeq ≤ seq
+    let stillHeld := p.held.filter fun h => !(h.reqSeq ≤ seq)
+    let dsnap' := if seq ≥ p.seqNow then none else some seq
+    ({ p with synced := seq, dsnapSeq := dsnap', held := stillHeld },
+     released.map fun h => (h.reqId, 0))
+
+/-- 31.2 Held write replies are released with status 0 by `on-synced` if and only if
+    `rc >= 0` and a held entry for `reqId` has its commit sequence covered by `NSynced seq`. -/
+theorem pipe_held_released_only_after_synced (p : PipeState) (seq : Nat) (rc : Int) (reqId : Nat) :
+    (reqId, 0) ∈ (pipeOnSynced p seq rc).2 ↔
+      (¬ rc < 0 ∧ ∃ h ∈ p.held, h.reqId = reqId ∧ h.reqSeq ≤ seq) := by
+  simp only [pipeOnSynced]
+  split
+  · rename_i hneg
+    simp [hneg]
+  · rename_i hok
+    simp only [hok, not_false_eq_true, true_and, List.mem_map, List.mem_filter, decide_eq_true_eq,
+               Prod.mk.injEq, and_true]
+    constructor
+    · rintro ⟨h', ⟨hm', hle'⟩, hid⟩; exact ⟨h', hm', hid, hle'⟩
+    · rintro ⟨h', hm', hid, hle'⟩; exact ⟨h', ⟨hm', hle'⟩, hid⟩
+
+/-- `serve-batch` fail-stop response: when `dead = true`, every request answers status `4`. -/
+def pipeServeBatchStatus (p : PipeState) (reqIds : List Nat) : List (Nat × Nat) :=
+  if p.dead then reqIds.map fun id => (id, 4) else reqIds.map fun id => (id, 0)
+
+/-- 31.3 Fail-stop on `fdatasync` error or timeout (`rc < 0`): `on-synced` marks `dead = true`,
+    answers every held inbox with status `4`, and every subsequent batch answers status `4`. -/
+theorem pipe_sync_error_fail_stop (p : PipeState) (seq : Nat) (rc : Int) (hrc : rc < 0)
+    (laterReqs : List Nat) :
+    let (p', replies) := pipeOnSynced p seq rc
+    p'.dead = true ∧
+    p'.held = [] ∧
+    (∀ r ∈ replies, r.2 = 4) ∧
+    (∀ r ∈ pipeServeBatchStatus p' laterReqs, r.2 = 4) := by
+  simp only [pipeOnSynced, hrc, ↓reduceIte, pipeServeBatchStatus, List.mem_map]
+  refine ⟨trivial, trivial, ?_, ?_⟩
+  · rintro r ⟨h, _, rfl⟩; rfl
+  · rintro r ⟨id, _, rfl⟩; rfl
+
+/-- Table-2 staged intent predicate (`not (null (txn-intents snap txid))`) and Table-4 2PC decision
+    map (`decision snap txid`) matching `plan-prepare` / `plan-commit-la` / `plan-abort` in
+    `lib/exp/db/acr_dist_alnr_node.aln`:
+    `some true` = committed (1), `some false` = abort tombstone (0), `none` = undecided (-1). -/
+abbrev IntentTab := Nat → Bool
+abbrev DecTab := Nat → Option Bool
+
+/-- 1:1 model of `plan-commit-la` in `acr_dist_alnr_node.aln` (for valid header bounds):
+    committed -> 0 (idempotent); abort tombstone -> 1; staged intents -> 2;
+    else check writes (`0` commits `some true` in table 4, failure returns `checkStatus`). -/
+def planCommitLaStatus (intents : IntentTab) (dec : DecTab) (txid : Nat)
+    (writesOk : Bool) (checkStatus : Nat := 3) : Nat × DecTab :=
+  match dec txid with
+  | some true => (0, dec)
+  | some false => (1, dec)
+  | none =>
+    if intents txid then (2, dec)
+    else if writesOk then (0, fun t => if t = txid then some true else dec t)
+    else (checkStatus, dec)
+
+/-- 1:1 model of `plan-prepare` in `acr_dist_alnr_node.aln` (for valid header bounds):
+    already-staged intents -> 0 (idempotent); any decision (`>= 0`, committed OR aborted tombstone)
+    -> 3 (rejected); else check writes (`0` on success, `checkStatus` such as ownership/3 on failure). -/
+def planPrepareStatus (intents : IntentTab) (dec : DecTab) (txid : Nat)
+    (writesOk : Bool) (checkStatus : Nat := 3) : Nat :=
+  if intents txid then 0
+  else match dec txid with
+  | some _ => 3
+  | none => if writesOk then 0 else checkStatus
+
+/-- 1:1 model of `plan-abort` in `acr_dist_alnr_node.aln`:
+    if intents are staged -> drop intents and write NO tombstone (status 0);
+    else if committed (`d = 1`) -> status 3 (refused);
+    else if abort tombstone already exists (`d = 0`) -> status 0 (idempotent);
+    else write abort tombstone `some false` in table 4 (status 0). -/
+def planAbortStatus (intents : IntentTab) (dec : DecTab) (txid : Nat) :
+    Nat × IntentTab × DecTab :=
+  if intents txid then
+    (0, (fun t => if t = txid then false else intents t), dec)
+  else match dec txid with
+  | some true => (3, intents, dec)
+  | some false => (0, intents, dec)
+  | none => (0, intents, fun t => if t = txid then some false else dec t)
+
+/-- 31.4 Abort-tombstone fencing: once `planAbortStatus` aborts an undecided `txid` with no staged
+    intents (writing tombstone `some false` in table 4), any late `PREPARE` is rejected with
+    status 3, any late `COMMIT_LA` is rejected with status 1, and table 4 retains the tombstone. -/
+theorem commit_la_fenced_by_abort_tombstone (intents : IntentTab) (dec : DecTab) (txid : Nat)
+    (hnoIntent : intents txid = false) (hundec : dec txid = none) (writesOk : Bool) :
+    let (stA, intents1, dec1) := planAbortStatus intents dec txid
+    stA = 0 ∧
+    intents1 txid = false ∧
+    planPrepareStatus intents1 dec1 txid writesOk = 3 ∧
+    (planCommitLaStatus intents1 dec1 txid writesOk).1 = 1 ∧
+    (planCommitLaStatus intents1 dec1 txid writesOk).2 txid = some false := by
+  simp [planAbortStatus, planPrepareStatus, planCommitLaStatus, hnoIntent, hundec]
+
+/-- 31.5 Committed `COMMIT_LA` blocks late `ABORT`: once `planCommitLaStatus` records `some true`
+    (with no staged intents), `planAbortStatus` refuses with status 3 and preserves the committed
+    decision in table 4. -/
+theorem commit_la_commit_blocks_late_abort (intents : IntentTab) (dec : DecTab) (txid : Nat)
+    (hnoIntent : intents txid = false) (hundec : dec txid = none) :
+    let (stC, dec1) := planCommitLaStatus intents dec txid true
+    stC = 0 ∧
+    (planAbortStatus intents dec1 txid).1 = 3 ∧
+    (planAbortStatus intents dec1 txid).2.2 txid = some true := by
+  simp [planCommitLaStatus, planAbortStatus, hnoIntent, hundec]
+
+/-- Paged split/merge state: `src` and `dst` KV maps, moving interval `[lo, hi]`, and tracked
+    `dirty` key set during the copy phase (matching `PAGE` + `IMPORT_PAGE` + `FREEZE` + `MIG_COMMIT`). -/
+def inSpan (lo hi k : Nat) : Bool := lo ≤ k && k ≤ hi
+
+/-- Initial copy of `[lo, hi]` from `src0` into `dst0` (disjoint from `[lo, hi]`). -/
+def pagedCopy (src0 dst0 : Nat → Option Int) (lo hi : Nat) : Nat → Option Int :=
+  fun k => if inSpan lo hi k then src0 k else dst0 k
+
+/-- Apply tracked dirty-key delta from frozen `src1` onto `dstCopy`. -/
+def pagedApplyDelta (src1 dstCopy : Nat → Option Int) (lo hi : Nat) (dirty : Nat → Bool) :
+    Nat → Option Int :=
+  fun k => if inSpan lo hi k && dirty k then src1 k else dstCopy k
+
+/-- 31.6 Cursor-paginated copy + dirty-delta exactness: if every key in `[lo, hi]` mutated
+    between `src0` and frozen `src1` is recorded in `dirty`, then after `pagedApplyDelta`
+    the destination matches `src1` on EVERY key in `[lo, hi]` and preserves its own keys outside `[lo, hi]`. -/
+theorem paged_move_dirty_delta_exact (src0 src1 dst0 : Nat → Option Int) (lo hi : Nat)
+    (dirty : Nat → Bool)
+    (htracked : ∀ k, inSpan lo hi k = true → src1 k ≠ src0 k → dirty k = true) :
+    let dstFinal := pagedApplyDelta src1 (pagedCopy src0 dst0 lo hi) lo hi dirty
+    (∀ k, inSpan lo hi k = true → dstFinal k = src1 k) ∧
+    (∀ k, inSpan lo hi k = false → dstFinal k = dst0 k) := by
+  constructor
+  · intro k hin
+    simp only [pagedApplyDelta, pagedCopy, hin, Bool.true_and, ↓reduceIte]
+    cases hd : dirty k with
+    | true => rfl
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      by_cases heq : src1 k = src0 k
+      · exact heq.symm
+      · exact absurd (htracked k hin heq) (by simp [hd])
+  · intro k hout
+    simp [pagedApplyDelta, pagedCopy, hout]
+
+/-- Sum of `(rowCount, valueSum)` over a finite key list `ks` for a shard map. -/
+def shardStats (m : Nat → Option Int) : List Nat → Nat × Int
+  | [] => (0, 0)
+  | k :: ks =>
+    let (c, s) := shardStats m ks
+    match m k with
+    | none => (c, s)
+    | some v => (c + 1, s + v)
+
+/-- Post-`MIG_COMMIT` + `DROP` maps: `dst` owns `[lo, hi]` (adopted from `src`), `src` drops `[lo, hi]`. -/
+def srcAfterDrop (src : Nat → Option Int) (lo hi : Nat) : Nat → Option Int :=
+  fun k => if inSpan lo hi k then none else src k
+
+/-- 31.7 `MIG_COMMIT` + `DROP` conservation: when `dst0` has no pre-existing rows in `[lo, hi]`,
+    moving `[lo, hi]` from `src` to `dst` strictly conserves total `(rows, sum)` across both shards. -/
+theorem paged_move_mig_commit_conserves_rows_and_sum (src dst0 : Nat → Option Int)
+    (lo hi : Nat) (ks : List Nat)
+    (hdisj : ∀ k, inSpan lo hi k = true → dst0 k = none) :
+    let dst1 := pagedCopy src dst0 lo hi
+    let src1 := srcAfterDrop src lo hi
+    (shardStats src1 ks).1 + (shardStats dst1 ks).1 = (shardStats src ks).1 + (shardStats dst0 ks).1 ∧
+    (shardStats src1 ks).2 + (shardStats dst1 ks).2 = (shardStats src ks).2 + (shardStats dst0 ks).2 := by
+  induction ks with
+  | nil => simp [shardStats]
+  | cons k rest ih =>
+    simp only [shardStats, pagedCopy, srcAfterDrop]
+    by_cases hin : inSpan lo hi k = true
+    · have hdstNone : dst0 k = none := hdisj k hin
+      simp only [hin, ↓reduceIte, hdstNone]
+      cases hsk : src k with
+      | none => exact ih
+      | some v => simp; omega
+    · have hout : inSpan lo hi k = false := by cases h : inSpan lo hi k <;> simp_all
+      simp only [hout, Bool.false_eq_true, ↓reduceIte]
+      cases src k <;> cases dst0 k <;> simp <;> omega
+
+/-- Follower `INSTALL` phase model matching `plan-install` in `acr_dist_alnr_node.aln`:
+    phase 0 wipes to `seq = 0`, phase 1 stores pages with `seq = 0`, phase 2 adopts `primarySeq`. -/
+inductive InstallPhase where
+  | phase0Wipe
+  | phase1Page
+  | phase2Adopt (primarySeq : Nat)
+  deriving DecidableEq, Repr
+
+def installResultSeq : InstallPhase → Nat
+  | .phase0Wipe => 0
+  | .phase1Page => 0
+  | .phase2Adopt s => s
+
+/-- Promotion rule: candidate can win promotion over a peer with `peerSeq` only if `candSeq >= peerSeq`. -/
+def canWinPromotion (candSeq peerSeq : Nat) : Bool := candSeq ≥ peerSeq
+
+/-- 31.8 `REJOIN` / `INSTALL` phase 0..1 `seq = 0` safety: a half-installed rejoining replica
+    in phase 0 or phase 1 can NEVER win promotion over any up-to-date follower (`followerSeq > 0`). -/
+theorem rejoin_install_phase01_cannot_win_promotion (ph : InstallPhase) (followerSeq : Nat)
+    (hph : ph = .phase0Wipe ∨ ph = .phase1Page) (hpos : followerSeq > 0) :
+    installResultSeq ph = 0 ∧ canWinPromotion (installResultSeq ph) followerSeq = false := by
+  rcases hph with rfl | rfl <;> simp [installResultSeq, canWinPromotion] <;> omega
+
+/-- TLS connection FD lifecycle state modeling `read-loop` / `drop` in `acr_alnr_client.aln`. -/
+structure TlsFdState where
+  fdOpen : Bool
+  closeCount : Nat
+  deriving DecidableEq, Repr
+
+/-- Close helper matching `drop` (`tls/acr-tls-close c` then return `none`). -/
+def tlsDrop (st : TlsFdState) : TlsFdState × Option String :=
+  ({ fdOpen := false, closeCount := st.closeCount + 1 }, none)
+
+/-- All possible exit events of `read-loop` in `acr_alnr_client.aln`. -/
+inductive TlsReadEvent where
+  | okPayload (msg : String)
+  | trailingBytes
+  | timeout
+  | readNilClosedByTlsRead
+  | nonStringEof
+  | oversizeHeader
+  deriving DecidableEq, Repr
+
+/-- Single exit transition of `read-loop`: note `acr-tls-read` returning `nil` already closed
+    the underlying socket once; every other failure path calls `drop` exactly once. -/
+def tlsReadExit (st : TlsFdState) : TlsReadEvent → TlsFdState × Option String
+  | .okPayload msg => (st, some msg)
+  | .trailingBytes => tlsDrop st
+  | .timeout => tlsDrop st
+  | .readNilClosedByTlsRead => ({ fdOpen := false, closeCount := st.closeCount + 1 }, none)
+  | .nonStringEof => tlsDrop st
+  | .oversizeHeader => tlsDrop st
+
+/-- 31.9 Zero-FD-leak mTLS invariant: starting from an open connection (`fdOpen = true, closeCount = 0`),
+    whenever `read-msg` returns `none` (on EOF, timeout, oversize, trailing bytes, or read error),
+    the socket is closed (`fdOpen = false`) and closed EXACTLY ONCE (`closeCount = 1`). -/
+theorem tls_read_msg_none_closes_exactly_once (ev : TlsReadEvent)
+    (hnone : (tlsReadExit { fdOpen := true, closeCount := 0 } ev).2 = none) :
+    let st' := (tlsReadExit { fdOpen := true, closeCount := 0 } ev).1
+    st'.fdOpen = false ∧ st'.closeCount = 1 := by
+  cases ev <;> simp [tlsReadExit, tlsDrop] at hnone ⊢
+
+/-! ==========================================================================
+    Section 32. Pure-AQL `ai_memory.aln` Hybrid Ranking &
+                `dw_live_bridge.aln` Incremental HTAP Parity
+    ========================================================================== -/
+
+/-- Scoped memory item metadata matching `MemItem` in `lib/exp/db/ai_memory.aln`. -/
+structure MemItemM where
+  pk : Nat
+  ns : String
+  mtag : String
+  tsMs : Nat
+  entities : List Nat
+  deriving DecidableEq, Repr
+
+/-- Per-namespace + optional-metadata graph scope matching `GraphScope` in `ai_memory.aln`:
+    two items share a 2-hop entity path ONLY if they belong to the same `(ns, mtag)` bucket
+    when metadata filtering is active (and always within the same `ns`). -/
+def memInScope (qNs : Option String) (qTag : Option String) (m : MemItemM) : Bool :=
+  (match qNs with | none => true | some ns => m.ns == ns) &&
+  (match qTag with | none => true | some mt => m.mtag == mt)
+
+/-- Compute 1-hop / 2-hop graph boost for candidate `m` within scoped items `corpus`. -/
+def memGraphHops (corpus : List MemItemM) (qNs qTag : Option String)
+    (seeds : List Nat) (m : MemItemM) : Nat :=
+  if !memInScope qNs qTag m then 0
+  else if m.entities.any (fun e => e ∈ seeds) then 1
+  else
+    let inScopeItems := corpus.filter fun x =>
+      x.ns == m.ns && (match qTag with | none => true | some mt => x.mtag == mt)
+    if inScopeItems.any (fun bridge =>
+        bridge.entities.any (fun e => e ∈ seeds) &&
+        bridge.entities.any (fun e => e ∈ m.entities)) then 2
+    else 0
+
+/-- 32.1 Namespace and metadata graph-boost isolation: any item outside the requested namespace
+    or metadata scope receives 0 graph hops (neither 1-hop nor 2-hop ever leaks across scopes). -/
+theorem ai_mem_graph_namespace_meta_isolation (corpus : List MemItemM)
+    (qNs qTag : Option String) (seeds : List Nat) (m : MemItemM)
+    (hout : memInScope qNs qTag m = false) :
+    memGraphHops corpus qNs qTag seeds m = 0 := by
+  simp [memGraphHops, hout]
+
+/-- Non-negative elapsed age in ms matching `(imax 0 (fx- now-ms ts-ms))` in `ai_memory.aln`. -/
+def memAge (nowMs tsMs : Nat) : Nat :=
+  if nowMs ≥ tsMs then nowMs - tsMs else 0
+
+/-- Rational monotone decay proxy `1000000 / (1000 + lam * age)` for the floating-point
+    exponential recency term `exp(-lam * age)` in `ai_memory.aln`. -/
+def memDecayScaled (lam age : Nat) : Nat :=
+  1000000 / (1000 + lam * age)
+
+/-- 32.2 Future-timestamp clamping (under the rational monotone decay proxy `memDecayScaled`):
+    any memory with `tsMs >= nowMs` has age 0 and maximal recency proxy value 1000. -/
+theorem ai_mem_future_timestamp_clamped_zero (nowMs tsMs lam : Nat) (hfut : tsMs ≥ nowMs) :
+    memAge nowMs tsMs = 0 ∧ memDecayScaled lam (memAge nowMs tsMs) = 1000 := by
+  have hage : memAge nowMs tsMs = 0 := by
+    simp only [memAge]
+    split <;> omega
+  simp [hage, memDecayScaled]
+
+/-- 32.3 Recency decay monotonicity (under the rational monotone decay proxy `memDecayScaled`):
+    older memories (`age1 <= age2`) never score higher than newer memories. -/
+theorem ai_mem_recency_decay_monotone (lam age1 age2 : Nat) (hle : age1 ≤ age2) :
+    memDecayScaled lam age2 ≤ memDecayScaled lam age1 := by
+  simp only [memDecayScaled]
+  have hden : 1000 + lam * age1 ≤ 1000 + lam * age2 := by
+    have hm : lam * age1 ≤ lam * age2 := Nat.mul_le_mul_left lam hle
+    omega
+  exact Nat.div_le_div_left hden (by omega)
+
+/-- Ranked memory hit matching `MemHit` + `better` (`score desc, pk asc`) in `ai_memory.aln`. -/
+structure MemHitM where
+  pk : Nat
+  score : Int
+  deriving DecidableEq, Repr
+
+def memBetter (a b : MemHitM) : Bool :=
+  a.score > b.score || (a.score == b.score && a.pk < b.pk)
+
+/-- 32.4 Deterministic strict total order on `(score desc, pk asc)`: `memBetter` is irreflexive,
+    transitive, and trichotomous on distinct hits. -/
+theorem ai_mem_better_strict_total_order :
+    (∀ a, memBetter a a = false) ∧
+    (∀ a b c, memBetter a b = true → memBetter b c = true → memBetter a c = true) ∧
+    (∀ a b, a ≠ b → memBetter a b = true ∨ memBetter b a = true) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro a; simp [memBetter]
+  · intro a b c hab hbc
+    simp only [memBetter, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hab hbc ⊢
+    omega
+  · intro ⟨pa, sa⟩ ⟨pb, sb⟩ hne
+    simp only [memBetter, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+    by_cases hs : sa = sb
+    · subst hs
+      have hp : pa ≠ pb := fun h => hne (by rw [h])
+      omega
+    · omega
+
+/-- Episode fork/merge model matching `mem-fork-episode` / `mem-commit-episode` in `ai_memory.aln`. -/
+abbrev MemMap := Nat → Option Int
+
+structure MemEpisode where
+  base : MemMap
+  head : MemMap
+
+/-- 3-way episode commit outcome matching `MemCommit` (`MemCommitted` / `MemConflicted`). -/
+inductive MemCommitRes where
+  | committed (merged : MemMap)
+  | conflicted (keys : List Nat)
+
+/-- Pure 3-way merge over keys `ks`: conflicts if both parent and episode changed `k` differently. -/
+def memMergeKeys (base parent ep : MemMap) (ks : List Nat) : MemCommitRes :=
+  let conflicts := ks.filter fun k =>
+    parent k != base k && ep k != base k && parent k != ep k
+  if !conflicts.isEmpty then .conflicted conflicts
+  else .committed fun k =>
+    if ep k != base k then ep k else parent k
+
+/-- 32.5 O(1) episode fork isolation: mutating a forked episode (`epHead'`) never alters
+    the parent `MemSpace` snapshot `parent`. -/
+theorem ai_mem_fork_episode_isolated (parent : MemMap) (pk : Nat) (v : Int) :
+    let ep : MemEpisode := { base := parent, head := parent }
+    let ep' : MemEpisode := { ep with head := fun k => if k = pk then some v else ep.head k }
+    ep'.base = parent ∧ ∀ k, k ≠ pk → ep'.head k = parent k := by
+  refine ⟨rfl, ?_⟩
+  intro k hne; simp [hne]
+
+/-- 32.6 Conflict-free commit atomicity: if any key in `ks` was modified to distinct values in
+    both `parent` and `episode`, `memMergeKeys` returns `conflicted` (zero partial publication). -/
+theorem ai_mem_commit_episode_conflict_no_partial_mutation (base parent ep : MemMap)
+    (ks : List Nat) (k : Nat) (hk : k ∈ ks)
+    (hp : parent k ≠ base k) (he : ep k ≠ base k) (hd : parent k ≠ ep k) :
+    ∃ cs, memMergeKeys base parent ep ks = .conflicted cs ∧ k ∈ cs := by
+  unfold memMergeKeys
+  have hmem : k ∈ ks.filter (fun x => parent x != base x && ep x != base x && parent x != ep x) := by
+    simp only [List.mem_filter, Bool.and_eq_true, bne_iff_ne]
+    exact ⟨hk, ⟨hp, he⟩, hd⟩
+  have hne : (!(ks.filter (fun x => parent x != base x && ep x != base x && parent x != ep x)).isEmpty) = true := by
+    cases h : ks.filter (fun x => parent x != base x && ep x != base x && parent x != ep x) with
+    | nil => simp [h] at hmem
+    | cons _ _ => rfl
+  refine ⟨_, ?_, hmem⟩
+  simp [hne]
+
+/-- Signed 512-PK partition function matching `(fxshr pk 9)` in `lib/exp/db/dw_live_bridge.aln`:
+    floor division by 512 (`Int.ediv pk 512`), with partition bounds `[key * 512, key * 512 + 511]`. -/
+def dwPart (pk : Int) : Int := pk / 512
+
+/-- 32.7 Signed 512-PK partition cover and disjointness: every signed `pk : Int` falls inside
+    `[dwPart pk * 512, dwPart pk * 512 + 511]`, and two keys share a partition iff their
+    512-PK bucket intervals are identical. -/
+theorem dw_partition_cover_and_disjoint (pk1 pk2 : Int) :
+    (dwPart pk1 * 512 ≤ pk1 ∧ pk1 ≤ dwPart pk1 * 512 + 511) ∧
+    (dwPart pk1 = dwPart pk2 ↔ dwPart pk1 * 512 ≤ pk2 ∧ pk2 ≤ dwPart pk1 * 512 + 511) := by
+  simp only [dwPart]
+  omega
+
+/-- Snapshot header metadata checked by `validate-next` in `lib/exp/db/dw_live_bridge.aln`. -/
+structure DwSnapMeta where
+  uuid : String
+  lsn : Nat
+  txId : Nat
+  schemaId : Nat
+  deriving DecidableEq, Repr
+
+/-- Exact `validate-next` predicate from `dw_live_bridge.aln`. -/
+def dwValidateNext (old next : DwSnapMeta) : Bool :=
+  old.uuid == next.uuid && next.lsn > old.lsn && next.txId > old.txId && old.schemaId == next.schemaId
+
+/-- 32.8 `validate-next` enforces strict LSN and tx-id monotonicity plus UUID and schema identity. -/
+theorem dw_validate_next_enforces_strict_lsn_tx_mono (old next : DwSnapMeta)
+    (hok : dwValidateNext old next = true) :
+    old.uuid = next.uuid ∧ old.lsn < next.lsn ∧ old.txId < next.txId ∧ old.schemaId = next.schemaId := by
+  simp only [dwValidateNext, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hok
+  exact ⟨hok.1.1.1, hok.1.1.2, hok.1.2, hok.2⟩
+
+/-- Partitioned warehouse representation: each partition key maps to its `(COUNT, SUM)` aggregate. -/
+def dwPartAgg (snap : Int → Option Int) (ks : List Int) (p : Int) : Nat × Int :=
+  (ks.filter (fun k => dwPart k == p)).foldl
+    (fun (c, s) k => match snap k with | none => (c, s) | some v => (c + 1, s + v))
+    (0, 0)
+
+/-- Full snapshot ingest `(COUNT, SUM)` across all keys `ks`. -/
+def dwFullAgg (snap : Int → Option Int) (ks : List Int) : Nat × Int :=
+  ks.foldl
+    (fun (c, s) k => match snap k with | none => (c, s) | some v => (c + 1, s + v))
+    (0, 0)
+
+/-- Incremental dirty-partition update: reuse cached `oldAgg p` for clean partitions and
+    recompute `dwPartAgg newSnap ks p` only for dirty partitions. -/
+def dwIncPartAgg (oldSnap newSnap : Int → Option Int) (ks : List Int)
+    (dirty : Int → Bool) (p : Int) : Nat × Int :=
+  if dirty p then dwPartAgg newSnap ks p else dwPartAgg oldSnap ks p
+
+private theorem foldl_agg_congr (f g : Int → Option Int) (ks : List Int) (acc : Nat × Int)
+    (h : ∀ k ∈ ks, f k = g k) :
+    ks.foldl (fun (c, s) k => match f k with | none => (c, s) | some v => (c + 1, s + v)) acc =
+    ks.foldl (fun (c, s) k => match g k with | none => (c, s) | some v => (c + 1, s + v)) acc := by
+  induction ks generalizing acc with
+  | nil => rfl
+  | cons k rest ih =>
+    simp only [List.foldl_cons]
+    have hk : f k = g k := h k (List.mem_cons_self ..)
+    rw [hk]
+    exact ih _ (fun x hx => h x (List.mem_cons_of_mem k hx))
+
+/-- 32.9 Incremental dirty-partition rebuild exact parity: if every key whose value changed
+    between `oldSnap` and `newSnap` marks its partition `dwPart k` as dirty, then EVERY
+    partition's `(COUNT, SUM)` under `dwIncPartAgg` is bit-identical to full rebuild `dwPartAgg newSnap`. -/
+theorem dw_incremental_dirty_rebuild_exact_parity (oldSnap newSnap : Int → Option Int)
+    (ks : List Int) (dirty : Int → Bool)
+    (hdirty : ∀ k ∈ ks, oldSnap k ≠ newSnap k → dirty (dwPart k) = true) :
+    ∀ p, dwIncPartAgg oldSnap newSnap ks dirty p = dwPartAgg newSnap ks p := by
+  intro p
+  simp only [dwIncPartAgg]
+  cases hd : dirty p with
+  | true => rfl
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte, dwPartAgg]
+    apply foldl_agg_congr
+    intro k hk
+    simp only [List.mem_filter, beq_iff_eq] at hk
+    by_cases heq : oldSnap k = newSnap k
+    · exact heq
+    · have hdp := hdirty k hk.1 heq
+      rw [hk.2] at hdp
+      exact absurd hdp (by simp [hd])
+
+/-! ==========================================================================
+    Section 33. Modular Import-Graph Allowlist & Affine Wasm Staging
+                (`w12_lite_import_gate_test.aln`, `embed_lite_wasm.aln`, `embed_wasm_host_rows.aln`)
+    ========================================================================== -/
+
+/-- Module import graph (`mod -> direct imported modules`) matching `build-graph-loop` in
+    `tests/db/w12_lite_import_gate_test.aln`. -/
+abbrev ImpGraph := String → List String
+
+/-- Inductive transitive reachability (`1+` import hops) matching `transitive-imports`. -/
+inductive ImpReach (g : ImpGraph) : String → String → Prop where
+  | direct {a b : String} (h : b ∈ g a) : ImpReach g a b
+  | step {a b c : String} (h1 : b ∈ g a) (h2 : ImpReach g b c) : ImpReach g a c
+
+/-- Strict fail-closed allowlist closure: every allowed module imports only allowed modules. -/
+def allowlistClosed (g : ImpGraph) (allowed : String → Prop) : Prop :=
+  ∀ m, allowed m → ∀ d ∈ g m, allowed d
+
+/-- 33.1 Transitive closure soundness: if `allowed` is closed under `g`, then any module
+    transitively reachable in ANY number of hops from an allowed module is itself allowed. -/
+theorem import_allowlist_transitive_closure (g : ImpGraph) (allowed : String → Prop)
+    (hclosed : allowlistClosed g allowed) {a b : String}
+    (ha : allowed a) (hreach : ImpReach g a b) :
+    allowed b := by
+  induction hreach with
+  | direct h => exact hclosed _ ha _ h
+  | step h1 _ ih => exact ih (hclosed _ ha _ h1)
+
+/-- 33.2 Heavy optional modules (`exp.dw.*`, `acr_raft`, `exp.db.ai_memory`, etc.) outside
+    a closed core allowlist are unreachable in ANY number of hops from any core/lite module. -/
+theorem import_disallowed_heavy_unreachable (g : ImpGraph) (allowed : String → Prop)
+    (hclosed : allowlistClosed g allowed) (core heavy : String)
+    (hcore : allowed core) (hheavy : ¬ allowed heavy) :
+    ¬ ImpReach g core heavy :=
+  fun hr => hheavy (import_allowlist_transitive_closure g allowed hclosed hcore hr)
+
+/-- 33.3 `acr_net` isolation: if the non-server core allowlist excludes `acr_net` and is closed
+    under `g`, no pure or embedded module in that allowlist can transitively reach `acr_net`. -/
+theorem import_acr_net_isolated_from_embedded (g : ImpGraph) (allowedNonServer : String → Prop)
+    (hclosed : allowlistClosed g allowedNonServer)
+    (hnoNet : ¬ allowedNonServer "acr_net") (m : String) (hm : allowedNonServer m) :
+    ¬ ImpReach g m "acr_net" :=
+  import_disallowed_heavy_unreachable g allowedNonServer hclosed m "acr_net" hm hnoNet
+
+/-- Shared Wasm row cap (`max-rows = 200000`) from `lib/exp/db/embed_wasm_accounts.aln`. -/
+def wasmMaxRows : Nat := 200000
+
+/-- Staged account row `(pk, bal, code)`. -/
+structure WasmRow where
+  pk : Int
+  bal : Int
+  code : Int
+  deriving DecidableEq, Repr
+
+/-- Affine staging buffer matching `alndb-wasm-begin` / `alndb-wasm-stage-insert` in `embed_lite_wasm.aln`. -/
+structure WasmStageBuf where
+  poisoned : Bool
+  rows : List WasmRow
+  deriving DecidableEq, Repr
+
+def wasmStageInsert (buf : WasmStageBuf) (r : WasmRow) : WasmStageBuf :=
+  if buf.poisoned || buf.rows.length ≥ wasmMaxRows then
+    { buf with poisoned := true }
+  else
+    { poisoned := false, rows := buf.rows ++ [r] }
+
+/-- Committed snapshot map for accounts table. -/
+abbrev WasmSnap := Int → Option WasmRow
+
+/-- True when a row list contains duplicate PKs or collides with an existing PK in `snap`. -/
+def wasmHasConflict (snap : WasmSnap) (rows : List WasmRow) : Bool :=
+  !(rows.map (·.pk)).Nodup || rows.any (fun r => (snap r.pk).isSome)
+
+/-- Atomic transactional commit matching `alndb-wasm-commit` in `embed_lite_wasm.aln`. -/
+def wasmCommit (snap : WasmSnap) (buf : WasmStageBuf) : Option WasmSnap :=
+  if buf.poisoned then none
+  else if buf.rows.isEmpty then some snap
+  else if buf.rows.length > wasmMaxRows then none
+  else if wasmHasConflict snap buf.rows then none
+  else some (buf.rows.foldl (fun s r => fun k => if k = r.pk then some r else s k) snap)
+
+/-- Transactional rollback matching `alndb-wasm-rollback`. -/
+def wasmRollback (snap : WasmSnap) (_buf : WasmStageBuf) : WasmSnap := snap
+
+/-- 33.4 Staging overflow poisons the buffer and causes `wasmCommit` to abort with `none`. -/
+theorem wasm_stage_overflow_poisons_and_aborts_commit (snap : WasmSnap)
+    (buf : WasmStageBuf) (r : WasmRow) (hover : buf.rows.length ≥ wasmMaxRows) :
+    let buf' := wasmStageInsert buf r
+    buf'.poisoned = true ∧ wasmCommit snap buf' = none := by
+  simp [wasmStageInsert, wasmCommit, hover]
+
+/-- 33.5 Duplicate-PK atomic abort: if a staged batch has either an internal duplicate PK or
+    a PK already present in `snap`, `wasmCommit` returns `none` (zero partial mutation). -/
+theorem wasm_commit_dup_pk_atomic_abort (snap : WasmSnap) (buf : WasmStageBuf)
+    (hne : buf.rows ≠ [])
+    (hdup : ¬ (buf.rows.map (·.pk)).Nodup ∨ ∃ r ∈ buf.rows, (snap r.pk).isSome = true) :
+    wasmCommit snap buf = none := by
+  simp only [wasmCommit]
+  by_cases hp : buf.poisoned = true
+  · simp [hp]
+  · have hneB : buf.rows.isEmpty = false := by cases h : buf.rows <;> simp_all
+    simp only [hp, hneB, Bool.false_eq_true, ↓reduceIte]
+    split
+    · rfl
+    · have hconf : wasmHasConflict snap buf.rows = true := by
+        simp only [wasmHasConflict, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not,
+                   List.any_eq_true]
+        exact hdup
+      simp [hconf]
+
+/-- 33.6 Rollback bit-identity: `wasmRollback` consumes any staged buffer while leaving
+    the committed `DbSnap` completely identical for every key. -/
+theorem wasm_rollback_leaves_snap_identical (snap : WasmSnap) (buf : WasmStageBuf) :
+    wasmRollback snap buf = snap ∧ ∀ k, wasmRollback snap buf k = snap k := by
+  exact ⟨rfl, fun _ => rfl⟩
+
+/-- Exact `row-span?` and `stage-row` validation from `lib/exp/db/embed_wasm_host_rows.aln`. -/
+def wasmRowSpanOk (ptr endOff : Int) : Bool :=
+  ptr > 0 && ptr ≤ 4294967296 - endOff && ptr % 8 == 0
+
+def wasmStageRowCheck (ptr idx : Int) : Bool :=
+  0 ≤ idx && idx < 200000 && wasmRowSpanOk ptr ((idx + 1) * 24)
+
+/-- 33.7 `alndb_stage_row` rejects null (`ptr <= 0`), misaligned (`ptr % 8 ≠ 0`), out-of-range
+    indices, and 4 GiB wasm32 linear-memory wrap-around pointers. -/
+theorem wasm_stage_row_rejects_null_misaligned_oob (ptr idx : Int)
+    (hok : wasmStageRowCheck ptr idx = true) :
+    ptr > 0 ∧ ptr % 8 = 0 ∧ 0 ≤ idx ∧ idx < 200000 ∧ ptr + (idx + 1) * 24 ≤ 4294967296 := by
+  simp only [wasmStageRowCheck, wasmRowSpanOk, Bool.and_eq_true, decide_eq_true_eq,
+             beq_iff_eq] at hok
+  omega
+
+/-- 33.8 Non-overlapping 24-byte host staging spans: distinct valid row indices write to
+    completely disjoint 24-byte regions of wasm32 linear memory. -/
+theorem wasm_stage_row_non_overlapping_24b (ptr idx1 idx2 : Int) (hne : idx1 ≠ idx2) :
+    (ptr + idx1 * 24 + 24 ≤ ptr + idx2 * 24) ∨ (ptr + idx2 * 24 + 24 ≤ ptr + idx1 * 24) := by
+  omega
+
 #print axioms empty_wellKeyed
 #print axioms put_wellKeyed
 #print axioms del_wellKeyed
@@ -6725,5 +8541,49 @@ theorem stream_unsubscribe_lsn_barrier (s : StreamSrvSt) (sid : Nat)
 #print axioms stream_count_delta_conservation
 #print axioms stream_sum_delta_conservation
 #print axioms stream_unsubscribe_lsn_barrier
+#print axioms wf_frame_offset_non_overlap
+#print axioms wf_disk_off_exact
+#print axioms wf_sync_durable_before_visible
+#print axioms wf_put_io_error_fences_and_no_publish
+#print axioms wf_retire_one_shot_prevents_double_close
+#print axioms wf_stale_token_rejected_after_reuse
+#print axioms wf_torn_tail_recovers_exact_committed_prefix
+#print axioms wf_mid_log_corruption_fails_closed
+#print axioms wf_checkpoint_crash_equiv
+#print axioms gin_extract_monotone_contains
+#print axioms gin_zero_false_negatives
+#print axioms gin_fast_path_sound
+#print axioms gin_zero_false_positives
+#print axioms gin_contains_exact_iff
+#print axioms gin_put_preserves_old_snapshot_and_coherence
+#print axioms gin_del_preserves_old_snapshot_and_removes_pk
+#print axioms cover_integral_float_canonical
+#print axioms cover_tuple_injective_up_to_numeric_canon
+#print axioms pipe_durable_read_never_exceeds_synced
+#print axioms pipe_held_released_only_after_synced
+#print axioms pipe_sync_error_fail_stop
+#print axioms commit_la_fenced_by_abort_tombstone
+#print axioms commit_la_commit_blocks_late_abort
+#print axioms paged_move_dirty_delta_exact
+#print axioms paged_move_mig_commit_conserves_rows_and_sum
+#print axioms rejoin_install_phase01_cannot_win_promotion
+#print axioms tls_read_msg_none_closes_exactly_once
+#print axioms ai_mem_graph_namespace_meta_isolation
+#print axioms ai_mem_future_timestamp_clamped_zero
+#print axioms ai_mem_recency_decay_monotone
+#print axioms ai_mem_better_strict_total_order
+#print axioms ai_mem_fork_episode_isolated
+#print axioms ai_mem_commit_episode_conflict_no_partial_mutation
+#print axioms dw_partition_cover_and_disjoint
+#print axioms dw_validate_next_enforces_strict_lsn_tx_mono
+#print axioms dw_incremental_dirty_rebuild_exact_parity
+#print axioms import_allowlist_transitive_closure
+#print axioms import_disallowed_heavy_unreachable
+#print axioms import_acr_net_isolated_from_embedded
+#print axioms wasm_stage_overflow_poisons_and_aborts_commit
+#print axioms wasm_commit_dup_pk_atomic_abort
+#print axioms wasm_rollback_leaves_snap_identical
+#print axioms wasm_stage_row_rejects_null_misaligned_oob
+#print axioms wasm_stage_row_non_overlapping_24b
 
 end AlienDbSafety

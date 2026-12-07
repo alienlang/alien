@@ -582,15 +582,16 @@
     (ok-let ((ks (flatten-list keys)) (vs (flatten-list values))) (map-rows ks vs nil)))
 
   ;; Decodes a PLAIN-encoded statistics bound for the leaf's physical type (nil when absent or malformed).
+  ;; Uses direct zero-allocation IEEE-754 decoding (no 2049-entry pow2-table allocation per stat!).
   (def- stat-cell ((leaf m/Leaf) (raw (? str))) -> (? Cell)
     (if (null raw) nil
-      (let ((n (len raw)) (tab (m/pow2-table)))
+      (let ((n (len raw)))
         (case (m/leaf-type leaf)
           ((0) (if (fx= n 1) (Bool (not (fx= (byte raw 0) 0))) nil))
           ((1) (if (fx= n 4) (let ((u (bytes-u32-at raw 0))) (Int (if (fx< u 2147483648) u (fx- u 4294967296)))) nil))
           ((2) (if (fx= n 8) (Int (bytes-i64-at raw 0)) nil))
-          ((4) (if (fx= n 4) (Float (v/f32-at raw 0 tab)) nil))
-          ((5) (if (fx= n 8) (Float (v/f64-at raw 0 tab)) nil))
+          ((4) (if (fx= n 4) (Float (f32-vec-ref (bytes-to-f32-vec raw 0 1) 0)) nil))
+          ((5) (if (fx= n 8) (Float (f64-vec-ref (bytes-to-f64-vec raw 0 1) 0)) nil))
           (else (Binary raw))))))
 
   ;; The typed minimum statistic of a chunk.

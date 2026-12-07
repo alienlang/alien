@@ -1,8 +1,9 @@
-// [Alien pure view (ts) | 83 fns, 0 structs | 9 effectful]
+// [Alien pure view (ts) | 118 fns, 0 structs | 28 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -1643,5 +1644,1631 @@ export function xaAcrSelftestRtQos(): unknown {
   } else {
     return "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)";
   }
+}
+
+/** Register the 7 __acr_b_* actor closure labels in fn-lbl-map for backend compile-fn selftests. */
+// local
+function xaAcrStAddAcrBclos(fm: unknown): unknown {
+  const __th_1 = fm;
+  const __th_2 = xaSbPut("__acr_b_self", ["rt_acr_self", "rt_acr_clo_self", 0n], __th_1);
+  const __th_3 = xaSbPut("__acr_b_spawn", ["rt_acr_spawn", "rt_acr_clo_spawn", 2n], __th_2);
+  const __th_4 = xaSbPut("__acr_b_send", ["rt_acr_send", "rt_acr_clo_send", 2n], __th_3);
+  const __th_5 = xaSbPut("__acr_b_recv", ["rt_acr_recv", "rt_acr_clo_recv", 0n], __th_4);
+  const __th_6 = xaSbPut("__acr_b_recv_timeout", ["rt_acr_recv_timeout", "rt_acr_clo_recv_timeout", 1n], __th_5);
+  const __th_7 = xaSbPut("__acr_b_recv_mbox_raw", ["rt_acr_recv_mbox_raw", "rt_acr_clo_recv_mbox_raw", 1n], __th_6);
+  const __th_8 = xaSbPut("__acr_b_monitor", ["rt_acr_monitor", "rt_acr_clo_monitor", 1n], __th_7);
+  const __th_9 = xaSbPut("__acr_b_future", ["rt_acr_future", "rt_acr_clo_future", 1n], __th_8);
+  const __th_10 = xaSbPut("__acr_b_force", ["rt_acr_force", "rt_acr_clo_force", 1n], __th_9);
+  const __th_11 = xaSbPut("__acr_b_pmap", ["rt_acr_pmap", "rt_acr_clo_pmap", 2n], __th_10);
+  const __th_12 = xaSbPut("__acr_b_pmap_vec", ["rt_acr_pmap_vec", "rt_acr_clo_pmap_vec", 2n], __th_11);
+  const __th_13 = xaSbPut("__acr_b_pfold", ["rt_acr_pfold", "rt_acr_clo_pfold", 4n], __th_12);
+  const __th_14 = xaSbPut("__acr_b_par_run", ["rt_acr_par_run", "rt_acr_clo_par_run", 1n], __th_13);
+  const __th_15 = xaSbPut("__acr_b_node_listen", ["rt_acr_node_listen", "rt_acr_clo_node_listen", 2n], __th_14);
+  return xaSbPut("__acr_b_node_connect", ["rt_acr_node_connect", "rt_acr_clo_node_connect", 3n], __th_15);
+}
+
+/** Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed. */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStExpectAuditErr(label: unknown, forms: unknown): unknown {
+  const s1 = xaAirM4bStage1User(forms, "all", true, null, null);
+  const r = xaTry(
+    (() => {
+      return xaAcrAuditAndRewriteMod(nth(4n, s1), nth(2n, s1), nth(6n, s1), true);
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("err")) && al_truthy(xaAcrPStartsWithP(al_at(r, 1n), "acr-pass:")))) {
+    return true;
+  } else {
+    throw new Error(("acr-pass-selftest FAILED (expected acr-pass reject for " + (label + ("): " + formatSexp(r)))));
+  }
+}
+
+/**
+ * Assert that xa-try result r is an acr-pass error whose message contains needle, so each hook-stub case is
+ * rejected for its own reason rather than by an earlier, unrelated check.
+ */
+// local
+function xaAcrStExpectMsg(label: unknown, r: unknown, needle: unknown): unknown {
+  if ((al_eq(al_at(r, 0n), sym("err")) &&
+    al_truthy(xaAcrPStartsWithP(al_at(r, 1n), "acr-pass:")) &&
+    (stringFind(al_at(r, 1n), needle, 0n) >= 0n))) {
+    return true;
+  } else {
+    throw new Error(("acr-pass-selftest FAILED (expected acr-pass reject containing \"" + needle + "\" for " + label + "): " + formatSexp(r)));
+  }
+}
+
+/**
+ * Run Stage 1 (o2-p selects -O2) + xa-acr-audit-and-rewrite-mod on forms and assert an acr-pass reject naming
+ * needle.
+ */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStExpectAuditMsg(label: unknown, forms: unknown, o2P: unknown, needle: unknown): unknown {
+  const s1 = xaAirM4bStage1User(forms, "all", true, null, o2P);
+  const r = xaTry(
+    (() => {
+      return xaAcrAuditAndRewriteMod(nth(4n, s1), nth(2n, s1), nth(6n, s1), true);
+    })
+  );
+  return xaAcrStExpectMsg(label, r, needle);
+}
+
+/**
+ * Append a synthetic one-block caller fname (val parameter p, return list rets, instructions insts, terminator
+ * term) to the Stage 1 module of forms and assert that acr-pass rejects its hook call site naming needle.
+ */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStExpectSiteMsg(label: unknown, forms: unknown, fname: unknown, rets: unknown, insts: unknown, term: unknown, needle: unknown): unknown {
+  const s1 = xaAirM4bStage1User(forms, "all", true, null, null);
+  const lmod = nth(4n, s1);
+  const badFn = xaAirOptRebuildFn(
+    xaAirMkFn(fname, [["p", "val", null]], rets, 0n, 0n, null, null, null, null, null),
+    xaAirListToVec([xaAirMkBlk(0n, "entry", [["p", "val", null]], xaAirListToVec(insts), term, null)])
+  );
+  const mut = xaAirMkMod(
+    xaAirModName(lmod),
+    xaAirModData(lmod),
+    cons(badFn, xaAirModFuncs(lmod)),
+    xaAirModAttrs(lmod)
+  );
+  const r = xaTry(
+    (() => {
+      return xaAcrAuditAndRewriteMod(mut, nth(2n, s1), nth(6n, s1), true);
+    })
+  );
+  return xaAcrStExpectMsg(label, r, needle);
+}
+
+/** Return t iff attribute list attrs carries (cap c), or (caps c) when c is a capability bitmask. */
+// local
+function xaAcrStAttrsCapP(attrs: unknown, c: unknown): unknown {
+  if ((attrs === null)) {
+    return null;
+  } else if ((stringp(c) &&
+    pairp(head(attrs)) &&
+    al_equal(al_str(head(head(attrs))), "cap") &&
+    pairp(tail(head(attrs))) &&
+    al_equal(al_str(nth(1n, head(attrs))), c))) {
+    return true;
+  } else if ((numberp(c) &&
+    pairp(head(attrs)) &&
+    al_equal(al_str(head(head(attrs))), "caps") &&
+    pairp(tail(head(attrs))) &&
+    al_equal(nth(1n, head(attrs)), c))) {
+    return true;
+  } else {
+    return xaAcrStAttrsCapP(tail(attrs), c);
+  }
+}
+
+/**
+ * Count call.rt instructions to rt-name in insts[i..n) that lack (cap c), plus those that carry it, as
+ * (cons missing present).
+ */
+// local
+function xaAcrStCapInsts(insts: unknown, i: unknown, n: unknown, rtName: unknown, c: unknown, miss: unknown, pres: unknown): unknown {
+  if ((i >= n)) {
+    return cons(miss, pres);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    if ((al_equal(al_str(xaAirInstOp(ins)), "call.rt") &&
+      al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), rtName))) {
+      if (al_truthy(xaAcrStAttrsCapP(xaAirInstAttrs(ins), c))) {
+        return xaAcrStCapInsts(insts, al_wrap((i + 1n)), n, rtName, c, miss, al_wrap((pres + 1n)));
+      } else {
+        return xaAcrStCapInsts(insts, al_wrap((i + 1n)), n, rtName, c, al_wrap((miss + 1n)), pres);
+      }
+    } else {
+      return xaAcrStCapInsts(insts, al_wrap((i + 1n)), n, rtName, c, miss, pres);
+    }
+  }
+}
+
+/** Count rewritten hook call.rt/tailcall.rt sites to rt-name across blocks[b..nb) as (cons missing-cap present). */
+// local
+function xaAcrStCapBlks(blks: unknown, b: unknown, nb: unknown, rtName: unknown, c: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    const blk = xaAirVBlkAt(blks, b);
+    const insts = xaAirBlkInsts(blk);
+    const r = xaAcrStCapInsts(insts, 0n, xaAirVNinsts(insts), rtName, c, head(acc), tail(acc));
+    const tm = xaAirBlkTerm(blk);
+    const tailP = (
+      al_bool((!(tm === null))) &&
+      (
+        al_equal(al_str(xaAirTermOp(tm)), "tailcall.rt") &&
+        al_equal(xaAirVCalleeName(xaAirTermArgs(tm)), rtName)
+      )
+    );
+    const r2 = ((!al_truthy(tailP)) ? r : (al_truthy(xaAcrStAttrsCapP(xaAirTermAttrs(tm), c)) ? cons(head(r), al_wrap((tail(r) + 1n))) : cons(al_wrap((head(r) + 1n)), tail(r))));
+    return xaAcrStCapBlks(blks, al_wrap((b + 1n)), nb, rtName, c, r2);
+  }
+}
+
+/** Assert that every rewritten site of rt-name across fns carries (cap c) and that at least one site exists. */
+// local
+function xaAcrStAssertHookCap(fns: unknown, rtName: unknown, c: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    if (((head(acc) === 0n) && (tail(acc) > 0n))) {
+      return true;
+    } else {
+      throw new Error(("acr-pass-selftest FAILED: hook sites of " + rtName + " missing (cap " + al_str(c) + "): " + formatSexp(acc)));
+    }
+  } else {
+    const blks = xaAirFnBlocks(head(fns));
+    return xaAcrStAssertHookCap(tail(fns), rtName, c, xaAcrStCapBlks(blks, 0n, xaAirVNblks(blks), rtName, c, acc));
+  }
+}
+
+/** Run xa-acr-verify-post-ra-cfg-norm with explicit TC-addressing mode r15-p and assert acr-cfg fails closed. */
+// local
+/** @caps !try */
+function xaAcrStExpectCfgErrMode(label: unknown, fnName: unknown, ir: unknown, r15P: unknown): unknown {
+  const r = xaTry(
+    (() => {
+      return xaAcrVerifyPostRaCfgNorm(fnName, xaNormInsts(ir), null, r15P);
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("err")) && al_truthy(xaAcrPStartsWithP(al_at(r, 1n), "acr-cfg:")))) {
+    return true;
+  } else {
+    throw new Error(("acr-pass-selftest FAILED (expected acr-cfg reject for " + (label + ("): " + formatSexp(r)))));
+  }
+}
+
+/** Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed. */
+// local
+/** @caps !try */
+function xaAcrStExpectCfgErr(label: unknown, fnName: unknown, ir: unknown): unknown {
+  return xaAcrStExpectCfgErrJt(label, fnName, ir, null);
+}
+
+/** Run xa-acr-verify-post-ra-cfg-opts with jump-table map jm on a mutant IR list and assert that acr-cfg fails closed. */
+// local
+/** @caps !try */
+function xaAcrStExpectCfgErrJt(label: unknown, fnName: unknown, ir: unknown, jm: unknown): unknown {
+  const r = xaTry(
+    (() => {
+      return xaAcrVerifyPostRaCfgOpts(fnName, ir, jm);
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("err")) && al_truthy(xaAcrPStartsWithP(al_at(r, 1n), "acr-cfg:")))) {
+    return true;
+  } else {
+    throw new Error(("acr-pass-selftest FAILED (expected acr-cfg reject for " + (label + ("): " + formatSexp(r)))));
+  }
+}
+
+/** Collect call.rt/tailcall.rt and h.clo.new target names across one block's instructions. */
+// local
+function xaAcrStScanInsts(insts: unknown, i: unknown, n: unknown, rtM: unknown, cloM: unknown): unknown {
+  if ((i >= n)) {
+    return cons(rtM, cloM);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const tgt = xaAirVCalleeName(xaAirInstArgs(ins));
+    if (al_equal(op, "call.rt")) {
+      return xaAcrStScanInsts(insts, al_wrap((i + 1n)), n, xaSbPut(tgt, true, rtM), cloM);
+    } else if (al_equal(op, "h.clo.new")) {
+      return xaAcrStScanInsts(insts, al_wrap((i + 1n)), n, rtM, xaSbPut(tgt, true, cloM));
+    } else {
+      return xaAcrStScanInsts(insts, al_wrap((i + 1n)), n, rtM, cloM);
+    }
+  }
+}
+
+/** Collect call.rt/tailcall.rt and h.clo.new target names across all blocks of a function. */
+// local
+function xaAcrStScanBlks(blks: unknown, i: unknown, nb: unknown, rtM: unknown, cloM: unknown): unknown {
+  if ((i >= nb)) {
+    return cons(rtM, cloM);
+  } else {
+    const blk = xaAirVBlkAt(blks, i);
+    const insts = xaAirBlkInsts(blk);
+    const r0 = xaAcrStScanInsts(insts, 0n, xaAirVNinsts(insts), rtM, cloM);
+    const tm = xaAirBlkTerm(blk);
+    const rt1 = (
+      ((!(tm === null)) && al_equal(al_str(xaAirTermOp(tm)), "tailcall.rt"))
+        ? xaSbPut(xaAirVCalleeName(xaAirTermArgs(tm)), true, head(r0))
+        : head(r0)
+    );
+    return xaAcrStScanBlks(blks, al_wrap((i + 1n)), nb, rt1, tail(r0));
+  }
+}
+
+/** Collect all call.rt/tailcall.rt and h.clo.new target names across an AIR-L module. */
+// local
+function xaAcrStScanMod(fns: unknown, rtM: unknown, cloM: unknown): unknown {
+  if ((fns === null)) {
+    return cons(rtM, cloM);
+  } else {
+    const blks = xaAirFnBlocks(head(fns));
+    const r = xaAcrStScanBlks(blks, 0n, xaAirVNblks(blks), rtM, cloM);
+    return xaAcrStScanMod(tail(fns), head(r), tail(r));
+  }
+}
+
+/**
+ * Compile every AIR-L function via xa-be-x64-compile-fn, apply the production peephole (xa-peephole-o2 when o2-p,
+ * else the module's tier) and verify its post-RA machine CFG with its exact jump tables, as
+ * xa-acr-c-compile-user-fns does.
+ */
+// local
+function xaAcrStCompileAndVerify(fns: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, o2P: unknown, cnt: unknown, maxNp: unknown): unknown {
+  if ((fns === null)) {
+    return cons(cnt, maxNp);
+  } else {
+    const fn = head(fns);
+    const fname = xaAirFnName(fn);
+    const oldData = xaCmodXcmdata(cmod);
+    const cr = xaBeX64CompileFn(fn, fnLblMap, dataMap, cmod, null);
+    if (al_truthy(xaAirErrP(cr))) {
+      throw new Error(xaCat4("acr-pass-selftest: x64 compile failed for ", fname, ": ", tail(cr)));
+    } else {
+      const ir0 = nth(0n, tail(cr));
+      const ncmod = nth(1n, tail(cr));
+      const ir = (al_truthy(o2P) ? xaPeepholeO2(ir0) : xaPeepholeForMod(ir0, ncmod));
+      const jtblMap = xaAcrExtractJtbls(xaCmodXcmdata(ncmod), oldData, null, new Map());
+      const vr = xaAcrVerifyPostRaCfgOpts(fname, ir, jtblMap);
+      if (((head(vr) === null) || (tail(vr) <= 0n))) {
+        throw new Error(("acr-pass-selftest: bad CFG verifier result for " + fname));
+      } else {
+        return xaAcrStCompileAndVerify(tail(fns), fnLblMap, dataMap, ncmod, o2P, al_wrap((cnt + 1n)), ((tail(vr) > maxNp) ? tail(vr) : maxNp));
+      }
+    }
+  }
+}
+
+/** Assert that condition cond-p holds, otherwise abort selftest with msg. */
+// local
+function xaAcrStAssert(condP: unknown, msg: unknown): unknown {
+  if (al_truthy(condP)) {
+    return true;
+  } else {
+    throw new Error(("acr-pass-selftest FAILED: " + msg));
+  }
+}
+
+/**
+ * Cons n trivial filler definitions (st-fill-<i>) onto acc, so a selftest module reaches the parallel size of the
+ * fused front half.
+ */
+// local
+function xaAcrStFillForms(i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAcrStFillForms(al_wrap((i + 1n)), n, cons(
+      [
+        sym("def"),
+        stringToSymbol(("st-fill-" + numberToString(i))),
+        [sym("x")],
+        [sym("fx+"), sym("x"), i]
+      ],
+      acc
+    ));
+  }
+}
+
+/** Prepare forms as xa-acr-front does, then run the fused fast path (fast-p) or the canonical front half on them. */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStFrontRun(forms: unknown, o2P: unknown, fastP: unknown): unknown {
+  const cmod0 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2P, null, null, true);
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
+  const lm = xaAirBuildFnLblMap(cmod0, topFn);
+  if (al_truthy(fastP)) {
+    return xaAcrFrFast(cmod0, topFn, lm, true, "acr-st: jit");
+  } else {
+    return xaAcrFrSeq(cmod0, topFn, lm, true, true, "acr-st: jit");
+  }
+}
+
+/**
+ * Assert that the fused fast path returns exactly the canonical front half (-O1 and -O2) on a parallel-size module
+ * with a hook stub, and that a malformed stub there fails the fast path and draws the canonical rejection.
+ */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStFrontFastPath(): unknown {
+  const good = xaAcrStFillForms(0n, 180n, [
+    [
+      sym("def"),
+      sym("__acr_rt_link"),
+      [sym("p")],
+      [sym("!actors")],
+      [sym("let"), [[sym("s"), [sym("self")]]], [sym("eq"), sym("p"), sym("s")]]
+    ],
+    [sym("def"), sym("do-link"), [sym("p")], [sym("!actors")], [sym("__acr_rt_link"), sym("p")]]
+  ]);
+  const bad = xaAcrStFillForms(0n, 180n, [
+    [sym("def"), sym("__acr_rt_link"), [sym("p")], [sym("eq"), sym("p"), sym("p")]],
+    [sym("def"), sym("do-link"), [sym("p")], [sym("!actors")], [sym("__acr_rt_link"), sym("p")]]
+  ]);
+  const fastBad = xaTry(
+    (() => {
+      return xaAcrStFrontRun(bad, null, true);
+    })
+  );
+  const frontBad = xaTry(
+    (() => {
+      return xaAcrFront(bad, null, true, "acr-st: jit");
+    })
+  );
+  xaAcrStAssert(al_equal(xaAcrStFrontRun(good, null, true), xaAcrStFrontRun(good, null, null)), "fused front half differs from the canonical front half (-O1)");
+  xaAcrStAssert(al_equal(xaAcrStFrontRun(good, true, true), xaAcrStFrontRun(good, true, null)), "fused front half differs from the canonical front half (-O2)");
+  xaAcrStAssert(al_eq(al_at(fastBad, 0n), sym("err")), "fused front half accepted a malformed hook stub");
+  return xaAcrStExpectMsg("front-fast-path-bad-stub", frontBad, "must declare !actors");
+}
+
+/** Check that no stock actor rt_clo_* label remains in bclo-refs. */
+// local
+function xaAcrStNoStockActorBclos(refs: unknown): unknown {
+  if ((refs === null)) {
+    return true;
+  } else if (al_truthy(xaAcrPActorStockCloP(head(refs)))) {
+    return null;
+  } else {
+    return xaAcrStNoStockActorBclos(tail(refs));
+  }
+}
+
+/** Reject malformed Wave 6.5 hooks before their calls become privileged runtime calls. */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStEndpointSignalHooks(): unknown {
+  xaAcrStExpectAuditMsg("signal-arm-no-io", [
+    [sym("def"), sym("__acr_rt_signal_arm"), null, null],
+    [sym("def"), sym("f"), null, [sym("__acr_rt_signal_arm")]]
+  ], null, "must declare !io");
+  xaAcrStExpectAuditMsg("signal-wait-no-timeout-argument", [
+    [
+      sym("def"),
+      sym("__acr_rt_signal_wait"),
+      null,
+      sym("!io"),
+      [sym("let"), [[sym("_t"), [sym("sys-time-ns")]]], null]
+    ],
+    [sym("def"), sym("f"), null, sym("!io"), [sym("__acr_rt_signal_wait")]]
+  ], null, "takes 0 parameter(s), expected 1");
+  return xaAcrStExpectAuditMsg("peer-address-first-class-stub", [
+    [
+      sym("def"),
+      sym("__acr_rt_tcp_peer_addr"),
+      [sym("fd")],
+      sym("!io"),
+      [sym("let"), [[sym("_t"), [sym("sys-time-ns")]]], [sym("if"), [sym("eq"), sym("fd"), 0n], null, ""]]
+    ],
+    [
+      sym("def"),
+      sym("f"),
+      null,
+      [sym("!io"), sym("!dyn")],
+      [sym("let"), [[sym("g"), sym("__acr_rt_tcp_peer_addr")]], [sym("funcall"), sym("g"), 0n]]
+    ]
+  ], null, "first-class value");
+}
+
+/** Check feature gating, hook rewrites and forbidden runtime references in audit order. */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStAuditCases(): unknown {
+  xaAcrStExpectAuditErr("mmap-file", [[sym("def"), sym("f"), null, [sym("!fs-ro")], [sym("mmap-file"), "/tmp/x"]]]);
+  xaAcrStExpectAuditErr("xa-jit-call", [
+    [
+      sym("def"),
+      sym("f"),
+      null,
+      [sym("!jit"), sym("!io"), sym("!try")],
+      [
+        sym("xa-jit-call"),
+        [sym("quote"), [[sym("def"), sym("g"), null, 1n]]],
+        [sym("quote"), sym("g")],
+        null
+      ]
+    ]
+  ]);
+  xaAcrStExpectAuditErr("hclo-mmap-file", [
+    [
+      sym("def"),
+      sym("f"),
+      null,
+      [sym("!fs-ro"), sym("!dyn")],
+      [sym("let"), [[sym("g"), sym("mmap-file")]], sym("g")]
+    ]
+  ]);
+  xaAcrStEndpointSignalHooks();
+  {
+    const nlForms = [[sym("def"), sym("f"), null, [sym("!net"), sym("!actors")], [sym("node-listen"), 1n, 9000n]]];
+    const nlS1 = xaAirM4bStage1User(nlForms, "all", true, null, null);
+    const nlR = xaTry(
+      (() => {
+        return xaAcrAuditAndRewriteMod(nth(4n, nlS1), nth(2n, nlS1), nth(6n, nlS1), true);
+      })
+    );
+    xaAcrStAssert(al_eq(al_at(nlR, 0n), sym("ok")), "node-listen should be accepted by acr-pass now");
+  }
+  xaAcrStExpectAuditMsg("hook-stub-no-cap", [
+    [sym("def"), sym("__acr_rt_link"), [sym("p")], [sym("eq"), sym("p"), sym("p")]],
+    [sym("def"), sym("f"), [sym("p")], [sym("__acr_rt_link"), sym("p")]]
+  ], null, "must declare !actors");
+  xaAcrStExpectAuditMsg("hook-stub-first-class", [
+    [
+      sym("def"),
+      sym("__acr_rt_trap_exit"),
+      [sym("flag")],
+      [sym("!actors")],
+      [sym("let"), [[sym("s"), [sym("self")]]], [sym("if"), sym("flag"), true, null]]
+    ],
+    [
+      sym("def"),
+      sym("f"),
+      null,
+      [sym("!actors"), sym("!dyn")],
+      [sym("let"), [[sym("g"), sym("__acr_rt_trap_exit")]], [sym("funcall"), sym("g"), true]]
+    ]
+  ], null, "first-class value");
+  xaAcrStExpectAuditMsg("hook-stub-wrong-arity", [
+    [
+      sym("def"),
+      sym("__acr_rt_exit_signal"),
+      [sym("p")],
+      [sym("!actors")],
+      [sym("let"), [[sym("s"), [sym("self")]]], [sym("eq"), sym("p"), sym("s")]]
+    ],
+    [sym("def"), sym("f"), [sym("p")], [sym("!actors")], [sym("__acr_rt_exit_signal"), sym("p")]]
+  ], null, "takes 1 parameter(s), expected 2");
+  xaAcrStExpectAuditMsg("hook-stub-extra-arity", [
+    [
+      sym("def"),
+      sym("__acr_rt_tcp_close"),
+      [sym("fd"), sym("x")],
+      sym("!io"),
+      [
+        sym("let"),
+        [[sym("_t"), [sym("sys-time-ns")]]],
+        [sym("if"), [sym("fx="), sym("_t"), 0n], null, [sym("eq"), sym("fd"), sym("x")]]
+      ]
+    ],
+    [sym("def"), sym("f"), [sym("fd")], sym("!io"), [sym("__acr_rt_tcp_close"), sym("fd"), sym("fd")]]
+  ], null, "takes 2 parameter(s), expected 1");
+  xaAcrStExpectAuditMsg("hook-stub-f64-o1", [
+    [
+      sym("def-"),
+      sym("__acr_rt_trap_exit"),
+      [[sym("x"), sym("f64")]],
+      sym("->"),
+      sym("f64"),
+      [sym("!actors")],
+      [sym("let"), [[sym("s"), [sym("self")]]], [sym("+"), sym("x"), 1.0]]
+    ],
+    [
+      sym("def"),
+      sym("f"),
+      null,
+      [sym("!actors")],
+      [sym("list"), "got", [sym("__acr_rt_trap_exit"), 3.14]]
+    ]
+  ], null, "hook stub __acr_rt_trap_exit");
+  xaAcrStExpectAuditMsg("hook-stub-f64-o2", [
+    [
+      sym("def-"),
+      sym("__acr_rt_trap_exit"),
+      [[sym("x"), sym("f64")]],
+      sym("->"),
+      sym("f64"),
+      [sym("!actors")],
+      [sym("let"), [[sym("s"), [sym("self")]]], [sym("+"), sym("x"), 1.0]]
+    ],
+    [
+      sym("def"),
+      sym("f"),
+      null,
+      [sym("!actors")],
+      [sym("list"), "got", [sym("__acr_rt_trap_exit"), 3.14]]
+    ]
+  ], true, "hook stub __acr_rt_trap_exit");
+  {
+    const linkForms = [
+      [
+        sym("def"),
+        sym("__acr_rt_link"),
+        [sym("p")],
+        [sym("!actors")],
+        [sym("let"), [[sym("s"), [sym("self")]]], [sym("eq"), sym("p"), sym("s")]]
+      ],
+      [sym("def"), sym("do-link"), [sym("p")], [sym("!actors")], [sym("__acr_rt_link"), sym("p")]]
+    ];
+    xaAcrStExpectSiteMsg("hook-site-tailcall-arity", linkForms, "bad_site_arity", ["val"], null, xaAirMkTerm(
+      "tailcall",
+      [[sym("imm-sym"), "__acr_rt_link"], [sym("var"), "p"], [sym("var"), "p"]],
+      null,
+      null
+    ), "called with 2 argument(s)");
+    xaAcrStExpectSiteMsg("hook-site-call-arity", linkForms, "bad_site_call0", ["val"], [xaAirMkInst([["r", "val"]], "call", [[sym("imm-sym"), "__acr_rt_link"]], null, null, null)], xaAirMkTerm("ret", [[sym("var"), "r"]], null, null), "called with 0 argument(s)");
+    xaAcrStExpectSiteMsg("hook-site-raw-i64-arg", linkForms, "bad_site_i64", ["val"], null, xaAirMkTerm("tailcall.u", [[sym("imm-sym"), "__acr_rt_link"], [sym("imm-i"), 5n]], null, null), "non-val argument");
+    xaAcrStExpectSiteMsg("hook-site-f64-dst", linkForms, "bad_site_f64", ["val"], [
+      xaAirMkInst(
+        [["r", "f64"]],
+        "call.u",
+        [[sym("imm-sym"), "__acr_rt_link"], [sym("var"), "p"]],
+        null,
+        null,
+        null
+      )
+    ], xaAirMkTerm("ret", [[sym("var"), "p"]], null, null), "result is not a single val");
+    xaAcrStExpectSiteMsg("hook-site-f64-tail", linkForms, "bad_site_f64_tail", ["f64"], null, xaAirMkTerm("tailcall", [[sym("imm-sym"), "__acr_rt_link"], [sym("var"), "p"]], null, null), "result is not a single val");
+  }
+  {
+    const sH = xaAirM4bStage1User(
+      [
+        [
+          sym("def"),
+          sym("evil__acr_rt_exit_signal"),
+          [sym("p"), sym("r")],
+          sym("!io"),
+          [
+            sym("let"),
+            [[sym("_t"), [sym("sys-time-ns")]]],
+            [sym("if"), [sym("fx="), sym("_t"), 0n], sym("r"), sym("p")]
+          ]
+        ],
+        [
+          sym("def"),
+          sym("pure-kill"),
+          [sym("p")],
+          sym("!io"),
+          [sym("evil__acr_rt_exit_signal"), sym("p"), [sym("quote"), sym("kill")]]
+        ],
+        [
+          sym("def"),
+          sym("__acr_rt_epoll_wait_fd"),
+          [sym("fd"), sym("ev"), sym("tmo")],
+          sym("!io"),
+          [
+            sym("let"),
+            [[sym("_t"), [sym("sys-time-ns")]]],
+            [sym("if"), [sym("fx="), sym("_t"), 0n], null, sym("fd")]
+          ]
+        ],
+        [
+          sym("def"),
+          sym("raw-wait"),
+          [sym("fd")],
+          sym("!io"),
+          [sym("__acr_rt_epoll_wait_fd"), sym("fd"), 1n, 0n]
+        ],
+        [
+          sym("def"),
+          sym("__acr_rt_unlink"),
+          [sym("p")],
+          [sym("!actors")],
+          [sym("let"), [[sym("s"), [sym("self")]]], [sym("eq"), sym("p"), sym("s")]]
+        ],
+        [sym("def"), sym("do-unlink"), [sym("p")], [sym("!actors")], [sym("__acr_rt_unlink"), sym("p")]]
+      ],
+      "all",
+      true,
+      null,
+      null
+    );
+    const hR = xaAcrAuditAndRewriteMod(nth(4n, sH), nth(2n, sH), nth(6n, sH), null);
+    const hFns = xaAirModFuncs(nth(0n, hR));
+    const hRt = head(xaAcrStScanMod(hFns, new Map(), new Map()));
+    const sA = xaAirM4bStage1User(
+      [
+        [
+          sym("def"),
+          sym("__acr_rt_exit_signal"),
+          [sym("p"), sym("r")],
+          [sym("!actors")],
+          [
+            sym("let"),
+            [[sym("s"), [sym("self")]]],
+            [sym("if"), [sym("eq"), sym("p"), sym("s")], sym("r"), true]
+          ]
+        ],
+        [
+          sym("def"),
+          sym("do-exit"),
+          [sym("p"), sym("r")],
+          [sym("!actors")],
+          [
+            sym("let"),
+            [[sym("x"), [sym("__acr_rt_exit_signal"), sym("p"), sym("r")]]],
+            [sym("if"), sym("x"), 1n, 0n]
+          ]
+        ],
+        [
+          sym("def"),
+          sym("__acr_rt_udp_send_to"),
+          [sym("fd"), sym("host"), sym("port"), sym("data"), sym("tmo")],
+          sym("!io"),
+          [
+            sym("let"),
+            [[sym("_t"), [sym("sys-time-ns")]]],
+            [
+              sym("if"),
+              [sym("fx="), sym("_t"), 0n],
+              null,
+              [sym("list"), sym("fd"), sym("host"), sym("port"), sym("data"), sym("tmo")]
+            ]
+          ]
+        ],
+        [
+          sym("def"),
+          sym("do-udp"),
+          [sym("fd")],
+          sym("!io"),
+          [sym("__acr_rt_udp_send_to"), sym("fd"), "127.0.0.1", 9n, "x", 0n]
+        ]
+      ],
+      "all",
+      true,
+      null,
+      true
+    );
+    const aR = xaAcrAuditAndRewriteMod(nth(4n, sA), nth(2n, sA), nth(6n, sA), true);
+    const aFns = xaAirModFuncs(nth(0n, aR));
+    const aRt = head(xaAcrStScanMod(aFns, new Map(), new Map()));
+    xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_acr_exit_signal", hRt))))), "suffix-named function rewritten to a hook");
+    xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_acr_epoll_wait_fd", hRt))))), "raw-i64 epoll name rewritten to a hook");
+    xaAcrStAssert(xaSbHasP("rt_acr_unlink", hRt), "missing rt_acr_unlink hook rewrite");
+    xaAcrStAssert(xaSbHasP("rt_acr_exit_signal", aRt), "missing rt_acr_exit_signal hook rewrite (-O2)");
+    xaAcrStAssert(xaSbHasP("rt_acr_udp_send_to", aRt), "missing rt_acr_udp_send_to hook rewrite (-O2)");
+    xaAcrStAssertHookCap(hFns, "rt_acr_unlink", "actors", cons(0n, 0n));
+    xaAcrStAssertHookCap(aFns, "rt_acr_exit_signal", "actors", cons(0n, 0n));
+    xaAcrStAssertHookCap(aFns, "rt_acr_udp_send_to", "io", cons(0n, 0n));
+  }
+  xaAcrStExpectAuditMsg("hook-stub-sendfile-io-only", [
+    [
+      sym("def"),
+      sym("__acr_rt_tcp_sendfile"),
+      [sym("fd"), sym("spec"), sym("tmo")],
+      sym("!io"),
+      [
+        sym("let"),
+        [[sym("_t"), [sym("sys-time-ns")]]],
+        [sym("if"), [sym("fx="), sym("_t"), 0n], null, sym("fd")]
+      ]
+    ],
+    [sym("def"), sym("f"), [sym("fd")], sym("!io"), [sym("__acr_rt_tcp_sendfile"), sym("fd"), "x", 0n]]
+  ], null, "must declare !io !fs-ro");
+  {
+    const sF = xaAirM4bStage1User(
+      [
+        [
+          sym("def"),
+          sym("__acr_rt_tcp_sendfile"),
+          [sym("fd"), sym("spec"), sym("tmo")],
+          [sym("!io"), sym("!fs-ro")],
+          [
+            sym("let"),
+            [[sym("_t"), [sym("sys-time-ns")]]],
+            [sym("if"), [sym("fx="), sym("_t"), 0n], null, sym("fd")]
+          ]
+        ],
+        [
+          sym("def"),
+          sym("do-sendfile"),
+          [sym("fd")],
+          [sym("!io"), sym("!fs-ro")],
+          [sym("__acr_rt_tcp_sendfile"), sym("fd"), "x", 0n]
+        ]
+      ],
+      "all",
+      true,
+      null,
+      null
+    );
+    const fR = xaAcrAuditAndRewriteMod(nth(4n, sF), nth(2n, sF), nth(6n, sF), true);
+    const fFns = xaAirModFuncs(nth(0n, fR));
+    xaAcrStAssertHookCap(fFns, "rt_acr_tcp_sendfile", 3n, cons(0n, 0n));
+  }
+  const sOk = xaAirM4bStage1User([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", true, null, null);
+  const rBclo = xaTry(
+    (() => {
+      return xaAcrAuditAndRewriteMod(nth(4n, sOk), nth(2n, sOk), ["rt_clo_mmap_file"], true);
+    })
+  );
+  const badLmod = xaAirMkMod(
+    "m",
+    [["d0", "sym", "rt_b_mmap_file"]],
+    xaAirModFuncs(nth(4n, sOk)),
+    xaAirModAttrs(nth(4n, sOk))
+  );
+  const rData = xaTry(
+    (() => {
+      return xaAcrAuditAndRewriteMod(badLmod, nth(2n, sOk), null, true);
+    })
+  );
+  xaAcrStAssert(al_eq(al_at(rBclo, 0n), sym("err")), "bclo-refs0 rt_clo_mmap_file not rejected");
+  return xaAcrStAssert(al_eq(al_at(rData, 0n), sym("err")), "lmod-data rt_b_mmap_file not rejected");
+}
+
+/** Exercise rewriting, poll insertion and compilation at both optimization levels; retain O1 stats. */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStRewriteProgram(): unknown {
+  const forms = [
+    [
+      sym("def"),
+      sym("spin-sum"),
+      [sym("n"), sym("acc")],
+      [
+        sym("if"),
+        [sym("fx<="), sym("n"), 0n],
+        sym("acc"),
+        [sym("spin-sum"), [sym("fx-"), sym("n"), 1n], [sym("fx+"), sym("acc"), sym("n")]]
+      ]
+    ],
+    [
+      sym("def"),
+      sym("nested-loop"),
+      [sym("i"), sym("j"), sym("acc")],
+      [
+        sym("if"),
+        [sym("fx<="), sym("i"), 0n],
+        sym("acc"),
+        [
+          sym("if"),
+          [sym("fx<="), sym("j"), 0n],
+          [sym("nested-loop"), [sym("fx-"), sym("i"), 1n], 5n, sym("acc")],
+          [
+            sym("nested-loop"),
+            sym("i"),
+            [sym("fx-"), sym("j"), 1n],
+            [sym("fx+"), sym("acc"), [sym("fx+"), sym("i"), sym("j")]]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("def"),
+      sym("two-switches"),
+      [sym("x"), sym("y")],
+      [
+        sym("let"),
+        [
+          [
+            sym("a"),
+            [
+              sym("case"),
+              sym("x"),
+              [0n, 10n],
+              [1n, 20n],
+              [2n, 30n],
+              [3n, 40n],
+              [4n, 50n],
+              [5n, 60n],
+              [sym("else"), 99n]
+            ]
+          ],
+          [
+            sym("b"),
+            [
+              sym("case"),
+              sym("y"),
+              [0n, 1n],
+              [1n, 2n],
+              [2n, 3n],
+              [3n, 4n],
+              [4n, 5n],
+              [5n, 6n],
+              [sym("else"), 7n]
+            ]
+          ]
+        ],
+        [sym("fx+"), sym("a"), sym("b")]
+      ]
+    ],
+    [
+      sym("def"),
+      sym("mixed-switch"),
+      [sym("x"), sym("y")],
+      [
+        sym("let"),
+        [
+          [
+            sym("r"),
+            [
+              sym("case"),
+              sym("x"),
+              [0n, [sym("fx+"), sym("y"), 1n]],
+              [1n, sym("y")],
+              [2n, [sym("fx*"), sym("y"), 2n]],
+              [3n, 7n],
+              [4n, sym("y")],
+              [5n, [sym("fx-"), sym("y"), 3n]],
+              [sym("else"), 0n]
+            ]
+          ]
+        ],
+        [sym("fx+"), sym("r"), 1n]
+      ]
+    ],
+    [
+      sym("def"),
+      sym("make-adder"),
+      [sym("k")],
+      [sym("lambda"), [sym("x")], [sym("fx+"), sym("x"), sym("k")]]
+    ],
+    [
+      sym("def"),
+      sym("ping"),
+      [sym("n")],
+      [sym("if"), [sym("fx<="), sym("n"), 0n], 0n, [sym("pong"), [sym("fx-"), sym("n"), 1n]]]
+    ],
+    [
+      sym("def"),
+      sym("pong"),
+      [sym("n")],
+      [sym("if"), [sym("fx<="), sym("n"), 0n], 1n, [sym("ping"), [sym("fx-"), sym("n"), 1n]]]
+    ],
+    [
+      sym("def"),
+      sym("try-demo"),
+      [sym("x")],
+      [sym("!try")],
+      [
+        sym("xa-try"),
+        [
+          sym("lambda"),
+          null,
+          [sym("if"), [sym("fx="), sym("x"), 0n], [sym("error"), "boom"], [sym("fx+"), sym("x"), 1n]]
+        ]
+      ]
+    ],
+    [
+      sym("def"),
+      sym("par-demo"),
+      [sym("xs"), sym("v")],
+      [sym("!actors"), sym("!dyn")],
+      [
+        sym("let*"),
+        [
+          [sym("f"), [sym("future"), [sym("+"), 1n, 2n]]],
+          [sym("fv"), [sym("force"), sym("f")]],
+          [
+            sym("pl"),
+            [
+              sym("par-let"),
+              [[sym("a"), [sym("+"), 10n, 20n]], [sym("b"), [sym("+"), 30n, 40n]]],
+              [sym("+"), sym("a"), sym("b")]
+            ]
+          ],
+          [sym("m1"), [sym("pmap"), [sym("lambda"), [sym("x")], [sym("+"), sym("x"), 1n]], sym("xs")]],
+          [sym("m2"), [sym("pmap-vec"), [sym("lambda"), [sym("x")], [sym("+"), sym("x"), 1n]], sym("v")]],
+          [
+            sym("pf"),
+            [
+              sym("pfold"),
+              [sym("lambda"), [sym("x")], sym("x")],
+              [sym("lambda"), [sym("a"), sym("b")], [sym("+"), sym("a"), sym("b")]],
+              0n,
+              sym("xs")
+            ]
+          ],
+          [sym("pclos"), [sym("list"), sym("force")]]
+        ],
+        [sym("list"), sym("fv"), sym("pl"), sym("m1"), sym("m2"), sym("pf"), sym("pclos")]
+      ]
+    ],
+    [
+      sym("def"),
+      sym("actor-demo"),
+      [sym("target")],
+      [sym("!actors"), sym("!dyn")],
+      [
+        sym("let*"),
+        [
+          [sym("me"), [sym("self")]],
+          [
+            sym("child"),
+            [
+              sym("spawn"),
+              [sym("lambda"), [sym("a"), sym("b")], [sym("fx+"), sym("a"), sym("b")]],
+              [sym("list"), 1n, 2n]
+            ]
+          ],
+          [sym("mon"), [sym("monitor"), sym("child")]],
+          [sym("t1"), [sym("recv-timeout"), 10n]],
+          [sym("m1"), [sym("recv")]],
+          [
+            sym("m2"),
+            [
+              sym("recv-match"),
+              [[sym("list"), [sym("quote"), sym("ok")], sym("v")], sym("v")],
+              [sym("after"), 5n, [sym("quote"), sym("to")]]
+            ]
+          ],
+          [
+            sym("clos"),
+            [
+              sym("list"),
+              sym("self"),
+              sym("spawn"),
+              sym("send"),
+              sym("recv"),
+              sym("recv-timeout"),
+              sym("monitor"),
+              sym("car")
+            ]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("null"), sym("target")],
+          [sym("list"), sym("me"), sym("child"), sym("mon"), sym("t1"), sym("m1"), sym("m2"), sym("clos")],
+          [sym("send"), sym("target"), sym("m2")]
+        ]
+      ]
+    ]
+  ];
+  const s1 = xaAirM4bStage1User(forms, "all", true, null, null);
+  const fnLblMap = xaAcrStAddAcrBclos(nth(1n, s1));
+  const cmod0b = nth(2n, s1);
+  const dataMap = nth(3n, s1);
+  const lmod0 = nth(4n, s1);
+  const bclo0 = nth(6n, s1);
+  const coopR = xaAcrAuditAndRewriteMod(lmod0, cmod0b, bclo0, null);
+  const coopStats = nth(2n, coopR);
+  const preR = xaAcrAuditAndRewriteMod(lmod0, cmod0b, bclo0, true);
+  const lmodNew = nth(0n, preR);
+  const bcloNew = nth(1n, preR);
+  const stats = nth(2n, preR);
+  const scan = xaAcrStScanMod(xaAirModFuncs(lmodNew), new Map(), new Map());
+  const rtSeen = head(scan);
+  const cloSeen = tail(scan);
+  xaAcrStAssert(al_bool((nth(2n, coopStats) === 0n)), "coop mode should insert 0 polls");
+  xaAcrStAssert(al_bool((nth(1n, coopStats) > 0n)), "coop mode should rewrite actor ops");
+  xaAcrStAssert(al_bool((nth(0n, stats) > 0n)), "expected non-zero function count");
+  xaAcrStAssert(al_bool((nth(1n, stats) >= 12n)), "expected actor call + closure rewrites");
+  xaAcrStAssert(al_bool((nth(2n, stats) > 0n)), "expected preemption polls inserted");
+  xaAcrStAssert(xaAcrStNoStockActorBclos(bcloNew), "stock actor rt_clo_* leaked into bclo-refs-new");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_self", rtSeen))))), "rt_b_self not rewritten");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_spawn", rtSeen))))), "rt_b_spawn not rewritten");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_send", rtSeen))))), "rt_b_send not rewritten");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_recv", rtSeen))))), "rt_b_recv not rewritten");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_recv_timeout", rtSeen))))), "rt_b_recv_timeout not rewritten");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_recv_mbox_raw", rtSeen))))), "rt_b_recv_mbox_raw not rewritten");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_monitor", rtSeen))))), "rt_b_monitor not rewritten");
+  xaAcrStAssert(xaSbHasP("rt_acr_self", rtSeen), "missing rt_acr_self");
+  xaAcrStAssert(xaSbHasP("rt_acr_spawn", rtSeen), "missing rt_acr_spawn");
+  xaAcrStAssert(xaSbHasP("rt_acr_send", rtSeen), "missing rt_acr_send");
+  xaAcrStAssert(xaSbHasP("rt_acr_recv", rtSeen), "missing rt_acr_recv");
+  xaAcrStAssert(xaSbHasP("rt_acr_recv_timeout", rtSeen), "missing rt_acr_recv_timeout");
+  xaAcrStAssert(xaSbHasP("rt_acr_recv_mbox_raw", rtSeen), "missing rt_acr_recv_mbox_raw");
+  xaAcrStAssert(xaSbHasP("rt_acr_monitor", rtSeen), "missing rt_acr_monitor");
+  xaAcrStAssert(xaSbHasP("rt_acr_poll", rtSeen), "missing rt_acr_poll");
+  xaAcrStAssert(xaSbHasP("__acr_b_self", cloSeen), "missing __acr_b_self");
+  xaAcrStAssert(xaSbHasP("__acr_b_spawn", cloSeen), "missing __acr_b_spawn");
+  xaAcrStAssert(xaSbHasP("__acr_b_send", cloSeen), "missing __acr_b_send");
+  xaAcrStAssert(xaSbHasP("__acr_b_recv", cloSeen), "missing __acr_b_recv");
+  xaAcrStAssert(xaSbHasP("__acr_b_recv_timeout", cloSeen), "missing __acr_b_recv_timeout");
+  xaAcrStAssert(xaSbHasP("__acr_b_monitor", cloSeen), "missing __acr_b_monitor");
+  const cv = xaAcrStCompileAndVerify(xaAirModFuncs(lmodNew), fnLblMap, dataMap, cmod0b, null, 0n, 0n);
+  const s1O2 = xaAirM4bStage1User(forms, "all", true, null, true);
+  const preO2 = xaAcrAuditAndRewriteMod(nth(4n, s1O2), nth(2n, s1O2), nth(6n, s1O2), true);
+  const cvO2 = xaAcrStCompileAndVerify(xaAirModFuncs(nth(0n, preO2)), xaAcrStAddAcrBclos(nth(1n, s1O2)), nth(3n, s1O2), nth(2n, s1O2), true, 0n, 0n);
+  const dtS1 = xaAirM4bStage1User(
+    [
+      [sym("def"), sym("g"), [sym("b"), sym("x"), sym("n")], [sym("list"), sym("b"), sym("x"), sym("n")]],
+      [
+        sym("def-"),
+        sym("f"),
+        [[sym("b"), sym("str")], [sym("m"), sym("map")]],
+        [sym("g"), sym("b"), [sym("get"), sym("m"), 51n], 3n]
+      ],
+      [sym("def"), sym("use-f"), [sym("b"), sym("m")], [sym("f"), sym("b"), sym("m")]]
+    ],
+    "all",
+    true,
+    true,
+    true
+  );
+  const dtPre = xaAcrAuditAndRewriteMod(nth(4n, dtS1), nth(2n, dtS1), nth(6n, dtS1), true);
+  const dtCv = xaAcrStCompileAndVerify(xaAirModFuncs(nth(0n, dtPre)), xaAcrStAddAcrBclos(nth(1n, dtS1)), nth(3n, dtS1), nth(2n, dtS1), true, 0n, 0n);
+  xaAcrStAssert(al_bool((head(cvO2) > 0n)), "-O2 compile-and-verify returned 0 funcs");
+  xaAcrStAssert(al_bool((head(dtCv) > 0n)), "-O2 dead-trampoline program returned 0 funcs");
+  return cons(cv, stats);
+}
+
+/** Check cycle-header safety, exact path lengths and post-RA CFG acceptance and rejection. */
+// local
+/** @caps !try */
+function xaAcrStCfgCases(): unknown {
+  {
+    const ptrFn = xaAirOptRebuildFn(
+      xaAirMkFn("ptr_hdr_bad", [["p", "ptr", null]], ["val"], 0n, 0n, null, null, null, null, null),
+      xaAirListToVec(
+        [
+          xaAirMkBlk(
+            0n,
+            "entry",
+            [["p", "ptr", null]],
+            [],
+            xaAirMkTerm("jump", [[sym("blk-ref"), "hdr", [[sym("var"), "p"]]]], null, null),
+            null
+          ),
+          xaAirMkBlk(
+            1n,
+            "hdr",
+            [["q", "ptr", null]],
+            [],
+            xaAirMkTerm("jump", [[sym("blk-ref"), "hdr", [[sym("var"), "q"]]]], null, null),
+            null
+          )
+        ]
+      )
+    );
+    const ptrMod = xaAirMkMod("ptr_bad", null, [ptrFn], null);
+    const ptrR = xaTry(
+      (() => {
+        return xaAcrAuditAndRewriteMod(ptrMod, null, null, true);
+      })
+    );
+    xaAcrStAssert(al_eq(al_at(ptrR, 0n), sym("err")), "cycle header with raw ptr param was not rejected");
+  }
+  xaAcrStAssert(al_bool((xaAcrCfgAllPaths(
+    0n,
+    5n,
+    null,
+    0n,
+    [1n, 2n, 4n, 3n, 7n],
+    [[1n, 2n], [3n], [3n], null, null],
+    "decimal_diamond",
+    "acr-cfg: poll-free cycle detected in "
+  ) === 8n)), "longest post-RA path did not include the longer arm and shared join");
+  xaAcrStExpectCfgErr("poll-free-loop-after-entry", "mut_loop", [
+    [0n, "xfn_mut_loop"],
+    [18n, 5n],
+    [9n, "rt_acr_poll"],
+    [0n, ".Lhdr"],
+    [12n, 7n, 8n],
+    [10n, 7n, 0n],
+    [5n, "ne", ".Lhdr"],
+    [19n, 5n],
+    [21n]
+  ]);
+  xaAcrStExpectCfgErr("poll-free-entry-loop", "mut_entry_loop", [[0n, "xfn_mut_el"], [12n, 7n, 8n], [5n, "ne", "xfn_mut_el"], [21n]]);
+  xaAcrStExpectCfgErr("unpolled-ext-tail-jmp", "mut_tail", [[0n, "xfn_mut_tail"], [7n, "xfn_other"]]);
+  xaAcrStExpectCfgErr("unpolled-indirect-jmp-r", "mut_ind", [[0n, "xfn_mut_ind"], [2n, 11n, 10n, 4n], [60n, 11n]]);
+  xaAcrStExpectCfgErr("spoofed-jtbl-clobbered-reg", "mut_spoof", [
+    [0n, "xfn_mut_spoof"],
+    [15n, 11n, "xjtbl_0"],
+    [2n, 11n, 10n, 4n],
+    [60n, 11n],
+    [0n, "xjta_0"],
+    [21n]
+  ]);
+  xaAcrStExpectCfgErr("backedge-lands-after-poll", "mut_after_poll", [[0n, "xfn_mut_ap"], [9n, "rt_acr_poll"], [0n, ".Lafter"], [11n, 7n, 8n], [7n, ".Lafter"]]);
+  xaAcrStExpectCfgErr("address-taken-pad-ext-tail-jmp", "mut_pad", [
+    [0n, "xfn_mut_pad"],
+    [15n, 0n, 90000002n],
+    [9n, "rt_acr_poll"],
+    [21n],
+    [0n, 90000002n],
+    [7n, "xfn_other"]
+  ]);
+  xaAcrStExpectCfgErr("shield-bypass-dead-edge-into-pad", "shield_bypass", [
+    [0n, "xfn_shield"],
+    [15n, 0n, 90000002n],
+    [9n, "rt_acr_poll"],
+    [21n],
+    [0n, 90000001n],
+    [7n, 90000002n],
+    [0n, 90000002n],
+    [7n, "xfn_other"]
+  ]);
+  xaAcrStExpectCfgErr("polled-edge-into-pad", "mut_polled_pad", [
+    [0n, "xfn_mut_pp"],
+    [15n, 0n, 90000002n],
+    [9n, "rt_acr_poll"],
+    [7n, 90000002n],
+    [0n, 90000002n],
+    [7n, "xfn_other"]
+  ]);
+  xaAcrStExpectCfgErr("rip-load-addr-taken-pad", "mut_rip_pad", [[0n, "xfn_mut_rp"], [16n, 1n, 90000002n], [9n, "rt_acr_poll"], [0n, 90000002n], [7n, "xfn_other"]]);
+  xaAcrStExpectCfgErr("local-call-target-entry", "mut_lcall", [
+    [0n, "xfn_mut_lc"],
+    [9n, "rt_acr_poll"],
+    [9n, 90000002n],
+    [21n],
+    [0n, 90000002n],
+    [7n, "xfn_other"]
+  ]);
+  xaAcrStExpectCfgErr("global-entry-after-poll", "mut_global", [[0n, "xfn_mut_ge"], [9n, "rt_acr_poll"], [0n, "xfn_mut_ge_alt"], [7n, "xfn_other"]]);
+  {
+    const deadR = xaAcrVerifyPostRaCfg(
+      "dead_tramp",
+      [
+        [0n, "xfn_dead_tramp"],
+        [9n, "rt_acr_poll"],
+        [10n, 1n, 7n],
+        [5n, "ne", 90000040n],
+        [7n, 90000042n],
+        [0n, 90000039n],
+        [7n, 90000040n],
+        [0n, 90000042n],
+        [7n, "xfn_other"],
+        [0n, 90000040n],
+        [9n, "rt_b_map_get_raw"],
+        [7n, 90000042n]
+      ]
+    );
+    const immR = xaAcrVerifyPostRaCfg(
+      "dead_tramp_imm",
+      [
+        [0n, "xfn_dead_imm"],
+        [9n, "rt_acr_poll"],
+        [4n, 1n, 90000042n],
+        [10n, 1n, 90000039n],
+        [5n, "ne", 90000040n],
+        [7n, 90000042n],
+        [0n, 90000039n],
+        [7n, 90000040n],
+        [0n, 90000042n],
+        [7n, "xfn_other"],
+        [0n, 90000040n],
+        [9n, "rt_b_map_get_raw"],
+        [7n, 90000042n]
+      ]
+    );
+    xaAcrStAssert(al_eq(head(deadR), true), "dead -O2 trampoline label wrongly treated as an entry root");
+    xaAcrStAssert(al_eq(head(immR), true), "numeric immediate wrongly treated as a label reference");
+  }
+  const jtIr = [
+    [0n, "xfn_jt"],
+    [9n, "rt_acr_poll"],
+    [10n, 0n, 0n],
+    [5n, "e", "xjta_b_1"],
+    [0n, ".Ldisp"],
+    [15n, 11n, "xjtbl_7"],
+    [44n, 11n, 11n, 0n],
+    [60n, 11n],
+    [0n, "xjta_b_2"],
+    [21n],
+    [4n, 0n, 1n],
+    [21n],
+    [0n, "xjta_b_1"],
+    [7n, ".Ldisp"]
+  ];
+  const jtOkIr = [
+    [0n, "xfn_jt_ok"],
+    [9n, "rt_acr_poll"],
+    [15n, 11n, "xjtbl_8"],
+    [44n, 11n, 11n, 0n],
+    [60n, 11n],
+    [0n, "xjta_b_3"],
+    [21n],
+    [4n, 0n, 1n],
+    [21n],
+    [0n, "xjta_b_4"],
+    [4n, 0n, 2n],
+    [21n]
+  ];
+  const jtOk = xaAcrVerifyPostRaCfgOpts("jt_ok", jtOkIr, xaSbPut("xjtbl_8", ["xjta_b_3", "xjta_b_4"], new Map()));
+  xaAcrStExpectCfgErrJt("jtbl-exact-target-poll-free-cycle", "jt_cycle", jtIr, xaSbPut("xjtbl_7", ["xjta_b_2", "xjta_b_1"], new Map()));
+  xaAcrStExpectCfgErrJt("jtbl-nonlocal-target", "jt_ext", jtOkIr, xaSbPut("xjtbl_8", ["xjta_b_3", "xfn_other"], new Map()));
+  xaAcrStExpectCfgErrJt("jtbl-missing-table", "jt_missing", jtOkIr, xaSbPut("xjtbl_9", ["xjta_b_3"], new Map()));
+  return xaAcrStAssert(al_eq(head(jtOk), true), "exact jump-table wiring rejected a valid dispatch");
+}
+
+/** In the load-to-jump window, only the whitelisted non-clobbering moves preserve the exact table edge. */
+// local
+/** @caps !try */
+function xaAcrStJtblMoveCases(): unknown {
+  const prefix = [[0n, "xfn_jt_move"], [9n, "rt_acr_poll"], [15n, 11n, "xjtbl_8"], [44n, 11n, 11n, 0n]];
+  const suffix = [[60n, 11n], [0n, "xjta_b_3"], [21n]];
+  const tables = xaSbPut("xjtbl_8", ["xjta_b_3"], new Map());
+  const valid = xaAppendFast(prefix, cons([1n, 0n, 3n], cons([1n, 1n, 11n], cons([2n, 10n, 5n, -16n], suffix))));
+  const clobber = xaAppendFast(prefix, cons([1n, 0n, 3n], cons([1n, 11n, 3n], suffix)));
+  const clobberMem = xaAppendFast(prefix, cons([2n, 11n, 5n, -16n], suffix));
+  const nonFrame = xaAppendFast(prefix, cons([2n, 0n, 11n, 0n], suffix));
+  xaAcrStAssert(head(xaAcrVerifyPostRaCfgOpts("jt_move", valid, tables)), "unrelated moves invalidated a loaded jump table");
+  xaAcrStExpectCfgErrJt("jtbl-loaded-target-clobbered", "jt_move", clobber, tables);
+  xaAcrStExpectCfgErrJt("jtbl-restore-clobbers-target", "jt_move", clobberMem, tables);
+  return xaAcrStExpectCfgErrJt("jtbl-non-frame-load", "jt_move", nonFrame, tables);
+}
+
+/**
+ * Jump-table dispatch fixture with the instructions `mid` between its table load and `jmp r11` (two copy-free targets
+ * listed in table xjtbl_jr, plus the bounds-check default).
+ */
+// local
+function xaAcrStJrIr(mid: unknown): unknown {
+  return xaAppendFast(
+    [
+      [0n, "xfn_jr"],
+      [9n, "rt_acr_poll"],
+      [1n, 0n, 3n],
+      [10n, 0n, 2n],
+      [5n, "ae", ".Ljr_def"],
+      [15n, 11n, "xjtbl_jr"],
+      [44n, 11n, 11n, 0n]
+    ],
+    xaAppendFast(
+      mid,
+      [
+        [60n, 11n],
+        [0n, "xjta_b_jr0"],
+        [4n, 0n, 1n],
+        [21n],
+        [0n, "xjta_b_jr1"],
+        [4n, 0n, 2n],
+        [21n],
+        [0n, ".Ljr_def"],
+        [4n, 0n, 3n],
+        [21n]
+      ]
+    )
+  );
+}
+
+/**
+ * Poll-free cycle fixture: target xjta_b_jr1 of the xjtbl_jr dispatch, with the instructions `mid` between its table
+ * load and `jmp r11`, jumps straight back to the dispatch.
+ */
+// local
+function xaAcrStJrCycleIr(mid: unknown): unknown {
+  return xaAppendFast(
+    [
+      [0n, "xfn_jrc"],
+      [9n, "rt_acr_poll"],
+      [0n, ".Ljr_disp"],
+      [15n, 11n, "xjtbl_jr"],
+      [44n, 11n, 11n, 0n]
+    ],
+    xaAppendFast(mid, [[60n, 11n], [0n, "xjta_b_jr0"], [21n], [0n, "xjta_b_jr1"], [7n, ".Ljr_disp"]])
+  );
+}
+
+/** Run the x86-64 verifier on IR with jump-table map jm and assert an acr-cfg reject naming needle. */
+// local
+/** @caps !try */
+function xaAcrStExpectCfgMsg(label: unknown, ir: unknown, jm: unknown, needle: unknown): unknown {
+  const r = xaTry(
+    (() => {
+      return xaAcrVerifyPostRaCfgOpts(label, ir, jm);
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("err")) &&
+    al_truthy(xaAcrPStartsWithP(al_at(r, 1n), "acr-cfg:")) &&
+    (stringFind(al_at(r, 1n), needle, 0n) >= 0n))) {
+    return true;
+  } else {
+    throw new Error(("acr-pass-selftest FAILED (expected acr-cfg reject containing \"" + needle + "\" for " + label + "): " + formatSexp(r)));
+  }
+}
+
+/**
+ * Compile forms through Stage 1, the ACR rewrite, the x86-64 backend and the production peephole at -O1 and -O2,
+ * verifying each function's post-RA CFG with its exact jump tables (an unclaimed target aborts the selftest).
+ */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStJtPipeline(label: unknown, forms: unknown): unknown {
+  const s1 = xaAirM4bStage1User(forms, "all", true, null, null);
+  const r1 = xaAcrAuditAndRewriteMod(nth(4n, s1), nth(2n, s1), nth(6n, s1), true);
+  const cv1 = xaAcrStCompileAndVerify(xaAirModFuncs(nth(0n, r1)), xaAcrStAddAcrBclos(nth(1n, s1)), nth(3n, s1), nth(2n, s1), null, 0n, 0n);
+  const s2 = xaAirM4bStage1User(forms, "all", true, null, true);
+  const r2 = xaAcrAuditAndRewriteMod(nth(4n, s2), nth(2n, s2), nth(6n, s2), true);
+  const cv2 = xaAcrStCompileAndVerify(xaAirModFuncs(nth(0n, r2)), xaAcrStAddAcrBclos(nth(1n, s2)), nth(3n, s2), nth(2n, s2), true, 0n, 0n);
+  return xaAcrStAssert((al_bool((head(cv1) > 0n)) && al_bool((head(cv2) > 0n))), (label + " compiled 0 funcs"));
+}
+
+/**
+ * Source of `name`, a dense switch on code (keys 20..29, default arm dflt) that runs only when p0 equals k: the
+ * backend then knows the value its saved temp is restored to before `jmp r11` and constant forwarding rewrites
+ * that restore into `mov reg, imm`, or `xor reg, reg` for 0.
+ */
+// local
+function xaAcrStJtConstSw(name: unknown, k: unknown, dflt: unknown): unknown {
+  return [
+    sym("def"),
+    name,
+    [[sym("p0"), sym("i64")], [sym("code"), sym("i64")]],
+    sym("->"),
+    sym("str"),
+    [
+      sym("if"),
+      [sym("fx="), sym("p0"), k],
+      [
+        sym("case"),
+        sym("code"),
+        [20n, "a"],
+        [21n, "b"],
+        [22n, "c"],
+        [23n, "d"],
+        [24n, "e"],
+        [25n, "f"],
+        [26n, "g"],
+        [27n, "h"],
+        [28n, "i"],
+        [29n, "j"],
+        [sym("else"), dflt]
+      ],
+      [sym("str"), sym("p0")]
+    ]
+  ];
+}
+
+/**
+ * Constant-forwarded temp restores keep the dispatch: `mov reg, imm` and a self-zeroing xor32/xor64 verify, a
+ * poll-free cycle through either stays caught through the exact table edges, and the same forms writing r11 and a
+ * non-self xor32 fail closed. The switches whose restore the production peephole forwards from p0 = 999, 0, -42 and
+ * 268435455 (the largest fixnum whose tagged value fits an i32), and with p0 absent from the arms, verify.
+ */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStJtConstRestoreCases(jm: unknown): unknown {
+  xaAcrStAssert(head(xaAcrVerifyPostRaCfgOpts("jr_mov_imm", xaAcrStJrIr([[4n, 0n, 42n]]), jm)), "a mov reg, imm temp restore dropped the jump-table dispatch");
+  xaAcrStAssert(head(xaAcrVerifyPostRaCfgOpts("jr_xor32_self", xaAcrStJrIr([[163n, 0n, 0n]]), jm)), "a self-zeroing xor32 temp restore dropped the jump-table dispatch");
+  xaAcrStAssert(head(xaAcrVerifyPostRaCfgOpts("jr_xor64_self", xaAcrStJrIr([[27n, 0n, 0n]]), jm)), "a self-zeroing xor64 temp restore dropped the jump-table dispatch");
+  xaAcrStExpectCfgMsg("jr_cycle_mov_imm", xaAcrStJrCycleIr([[4n, 0n, 42n]]), jm, "poll-free cycle");
+  xaAcrStExpectCfgMsg("jr_cycle_xor32", xaAcrStJrCycleIr([[163n, 0n, 0n]]), jm, "poll-free cycle");
+  xaAcrStExpectCfgMsg("jr_mov_imm_r11", xaAcrStJrIr([[4n, 11n, 42n]]), jm, "unclaimed jump-table target");
+  xaAcrStExpectCfgMsg("jr_xor32_r11", xaAcrStJrIr([[163n, 11n, 11n]]), jm, "unclaimed jump-table target");
+  xaAcrStExpectCfgMsg("jr_xor64_r11", xaAcrStJrIr([[27n, 11n, 11n]]), jm, "unclaimed jump-table target");
+  xaAcrStExpectCfgMsg("jr_xor32_mix", xaAcrStJrIr([[163n, 0n, 3n]]), jm, "unclaimed jump-table target");
+  return xaAcrStJtPipeline("constant-forwarded restore program", [
+    xaAcrStJtConstSw(sym("jr-b2"), 999n, [sym("cat"), [sym("str"), sym("p0")], [sym("str"), sym("code")]]),
+    xaAcrStJtConstSw(sym("jr-b2-zero"), 0n, [sym("cat"), [sym("str"), sym("p0")], [sym("str"), sym("code")]]),
+    xaAcrStJtConstSw(sym("jr-b2-neg"), -42n, [sym("cat"), [sym("str"), sym("p0")], [sym("str"), sym("code")]]),
+    xaAcrStJtConstSw(sym("jr-b2-i32"), 268435455n, [sym("cat"), [sym("str"), sym("p0")], [sym("str"), sym("code")]]),
+    xaAcrStJtConstSw(sym("jr-b2-min"), 999n, [sym("str"), sym("code")])
+  ]);
+}
+
+/**
+ * Complements xa-acr-st-jtbl-move-cases: a poll-free cycle through a target of a dispatch whose temp restore was
+ * forwarded into a copy is still caught (its edges stay the exact table), any other instruction in the load-to-jump
+ * window (an ALU op, a lea, a store, a call) drops the dispatch, constant-forwarded restores keep it
+ * (xa-acr-st-jt-const-restore-cases), and the nested switches of exp.cron err-text, whose restore slot forwarding
+ * rewrites into a copy (as in exp.protobuf dec-scalar and exp.dwarf_line exec-ext), verify.
+ */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStJtRestoreCases(): unknown {
+  const jm = xaSbPut("xjtbl_jr", ["xjta_b_jr0", "xjta_b_jr1"], new Map());
+  xaAcrStExpectCfgMsg("jr_cycle", xaAcrStJrCycleIr([[1n, 0n, 3n]]), jm, "poll-free cycle");
+  xaAcrStExpectCfgMsg("jr_xor_mix", xaAcrStJrIr([[27n, 0n, 3n]]), jm, "unclaimed jump-table target");
+  xaAcrStExpectCfgMsg("jr_lea", xaAcrStJrIr([[14n, 0n, 3n, 8n]]), jm, "unclaimed jump-table target");
+  xaAcrStExpectCfgMsg("jr_store", xaAcrStJrIr([[3n, 5n, -16n, 0n]]), jm, "unclaimed jump-table target");
+  xaAcrStExpectCfgMsg("jr_call", xaAcrStJrIr([[9n, "rt_b_cons"]]), jm, "unclaimed jump-table target");
+  xaAcrStJtConstRestoreCases(jm);
+  return xaAcrStJtPipeline("nested switch program", [
+    [
+      sym("def-"),
+      sym("nest-sw"),
+      [[sym("code"), sym("i64")]],
+      sym("->"),
+      sym("str"),
+      [
+        sym("case"),
+        sym("code"),
+        [20n, "unknown rule part"],
+        [21n, "duplicate rule part"],
+        [22n, "malformed rule part"],
+        [23n, "unsupported rule part"],
+        [24n, "FREQ is required"],
+        [25n, "COUNT and UNTIL are mutually exclusive"],
+        [26n, "BYDAY ordinals need FREQ=MONTHLY or YEARLY"],
+        [27n, "BYMONTHDAY is not allowed with FREQ=WEEKLY"],
+        [28n, "BYSETPOS needs another BYxxx part"],
+        [29n, "BYDAY ordinal outside -5..5 for a monthly scope"],
+        [
+          sym("else"),
+          [
+            sym("cat"),
+            "invalid value for ",
+            [
+              sym("case"),
+              sym("code"),
+              [0n, "FREQ"],
+              [1n, "INTERVAL (1..10000)"],
+              [2n, "COUNT (1..100000)"],
+              [3n, "UNTIL (YYYYMMDDTHHMMSSZ)"],
+              [4n, "WKST"],
+              [5n, "BYMONTH"],
+              [6n, "BYMONTHDAY"],
+              [7n, "BYDAY"],
+              [8n, "BYHOUR"],
+              [9n, "BYMINUTE"],
+              [10n, "BYSECOND"],
+              [sym("else"), "BYSETPOS"]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [sym("def"), sym("use-nest-sw"), [sym("c")], [sym("nest-sw"), sym("c")]]
+  ]);
+}
+
+/** Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection. */
+// local
+/** @caps !try */
+function xaAcrStInlinePollCases(): unknown {
+  const gsB = xaAcrInlineDecBytesGs();
+  const r15B = xaAcrInlineDecBytesR15();
+  const badOffB = bytesConcat([bytesU32(746801253n), bytesByte(37n), bytesU32(122888n), bytesByte(1n)]);
+  const badImmB = bytesConcat([bytesU32(746801253n), bytesByte(37n), bytesU32(122880n), bytesByte(0n)]);
+  const loopSrc = [
+    [0n, "xfn_ip_ok"],
+    [9n, "rt_acr_poll"],
+    [0n, ".Lhdr"],
+    [9n, "rt_acr_poll"],
+    [12n, 7n, 8n],
+    [10n, 7n, 0n],
+    [5n, "ne", ".Lhdr"],
+    [21n]
+  ];
+  const gsIr = xaAcrInlinePollX64(loopSrc, "ip_ok", null);
+  const r15Ir = xaAcrInlinePollX64(loopSrc, "ip_ok_r15", true);
+  const gsV = xaAcrVerifyPostRaCfgNorm("ip_ok", gsIr, null, null);
+  const r15V = xaAcrVerifyPostRaCfgNorm("ip_ok_r15", r15Ir, null, true);
+  xaAcrStAssert(al_eq(head(gsV), true), "valid GS inline poll loop rejected");
+  xaAcrStAssert(al_eq(head(r15V), true), "valid tc-r15 inline poll loop rejected");
+  xaAcrStExpectCfgErrMode("inline-r15-loop-in-gs-mode", "ip_r15_gs", r15Ir, null);
+  xaAcrStExpectCfgErrMode("inline-gs-loop-in-r15-mode", "ip_gs_r15", gsIr, true);
+  xaAcrStExpectCfgErrMode("inline-r15-tail-in-gs-mode", "ip_r15_t_gs", [
+    [0n, "xfn_ip_rg"],
+    [48n, r15B],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"]
+  ], null);
+  xaAcrStExpectCfgErrMode("inline-gs-tail-in-r15-mode", "ip_gs_t_r15", [
+    [0n, "xfn_ip_gr"],
+    [48n, gsB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"]
+  ], true);
+  xaAcrStExpectCfgErr("inline-missing-dec", "ip_no_dec", [
+    [0n, "xfn_ip_nd"],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"]
+  ]);
+  xaAcrStExpectCfgErr("inline-wrong-off", "ip_bad_off", [
+    [0n, "xfn_ip_bo"],
+    [48n, badOffB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"]
+  ]);
+  xaAcrStExpectCfgErr("inline-wrong-imm", "ip_bad_imm", [
+    [0n, "xfn_ip_bi"],
+    [48n, badImmB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"]
+  ]);
+  xaAcrStExpectCfgErr("inline-wrong-cc", "ip_bad_cc", [
+    [0n, "xfn_ip_cc"],
+    [48n, gsB],
+    [5n, "l", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"]
+  ]);
+  xaAcrStExpectCfgErr("inline-wrong-callee", "ip_bad_callee", [
+    [0n, "xfn_ip_cal"],
+    [48n, gsB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_self"],
+    [7n, ".Lacr_pr_0"]
+  ]);
+  xaAcrStExpectCfgErr("inline-missing-resume-jmp", "ip_no_jmp", [
+    [0n, "xfn_ip_nj"],
+    [48n, gsB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [21n]
+  ]);
+  xaAcrStExpectCfgErr("inline-wrong-resume-target", "ip_bad_res", [
+    [0n, "xfn_ip_br"],
+    [48n, gsB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_other"],
+    [0n, ".Lacr_other"],
+    [21n]
+  ]);
+  xaAcrStExpectCfgErr("inline-dup-cold-lbl", "ip_dup_cold", [
+    [0n, "xfn_ip_dc"],
+    [48n, gsB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"],
+    [0n, ".Lacr_p_0"],
+    [21n]
+  ]);
+  return xaAcrStExpectCfgErr("inline-loop-bad-cc", "ip_loop_cc", [
+    [0n, "xfn_ip_lc"],
+    [9n, "rt_acr_poll"],
+    [0n, ".Lhdr"],
+    [48n, gsB],
+    [5n, "l", ".Lacr_p_1"],
+    [0n, ".Lacr_pr_1"],
+    [12n, 7n, 8n],
+    [5n, "ne", ".Lhdr"],
+    [21n],
+    [0n, ".Lacr_p_1"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_1"]
+  ]);
+}
+
+/** Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order. */
+/** @caps (!jit !io !try) */
+export function xaAcrSelftestPass(): unknown {
+  xaAcrStAuditCases();
+  const r = xaAcrStRewriteProgram();
+  const cv = head(r);
+  const stats = tail(r);
+  xaAcrStCfgCases();
+  xaAcrStJtblMoveCases();
+  xaAcrStJtRestoreCases();
+  xaAcrStInlinePollCases();
+  xaAcrStFrontFastPath();
+  return ("acr-pass-selftest ok: funcs=" + al_str(head(cv)) + " rewrites=" + al_str(nth(1n, stats)) + " polls=" + al_str(nth(2n, stats)) + " max_nonpoll=" + al_str(tail(cv)));
 }
 

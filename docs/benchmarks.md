@@ -410,12 +410,12 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   - See [`bench/web/techempower/README.md`](../bench/web/techempower/README.md) and [`docs/assets/alienweb-benchmarks.svg`](assets/alienweb-benchmarks.svg).
 - **AlienOS (IPC, Layer-0, Bare-Metal `/dev/kvm` Ring-0 & Multi-Domain MMU, K4 1,000-Domain Density & KVM Cold Boot)**:
   - **IPC & Layer-0**: Pinned IPC (`142.0 ns` vs Go `373.3 ns`, `2.63x`), 4-CPU fan-out (`10.10M` vs `6.81M` req/s, `1.48x`), supervised recovery (`3.65 us`), Layer-0 controls beating GCC `-O3` (`ring` `-9.1%`, `frame` `-4.6%`).
-  - **Bare-metal `/dev/kvm` Ring-3 -> Ring-0 `SYSCALL`/`SYSRET`**: four of five functional workloads beat the faster C `-O3` control in the recorded run; `cap_check` is within 1% with symmetric 64-byte entry alignment: Alien-S `inline-opt-align64` and C `KHANDLER aligned(64)` in `kvm_os_bench.c`. See the [exact A/B command with `BASELINE_WORK`](../bench/alien_os/kvm/README.md).
+  - **Bare-metal `/dev/kvm` Ring-3 -> Ring-0 `SYSCALL`/`SYSRET`**: **5/5** functional workloads beat bare-metal GCC `-O3` (**0.916x-0.998x** across 5 VMM procs: `cap_check` `0.916x`, `pte_map` `0.933x`, `ipc_send_recv` `0.954x`, `cap_mint_check_revoke` `0.979x`, `frame_alloc_free` `0.998x`; `null` control at the identical-`31 c0 c3` ceiling `0.999x` interleaved; [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md), [`results.json`](../bench/alien_os/kvm/results.json)).
   - **K3 multi-domain hardware-MMU `/dev/kvm` microkernel**: `353.6 cyc` CR3+PCID IPC (`0.99x` C / `10.1x` Linux `pipe2`), `#PF` demand paging (`4.8x` Linux / `1.00x` C), fault+respawn (`106x` Linux), polled SMP IPC (`4.3%` faster than C `-O3`).
-  - **K4 1,000-domain density**: hardware KVM reaches READY in `24 ms` (`serial/1` sweep) vs `146 ms` for Linux processes (`batched/1000` sweep). The sweep modes apply after READY, not to launch. The suite also includes 4-stage closed-loop RPC and a 100-fault recovery storm.
-  - **Matched mailbox handoffs**: ACR beats Go on **sweep time only** at one and four workers. Go launches faster, uses lower PSS, and wins the separate full-batch sweep. ACR uses `ALIEN_ACR_BUDGET=200`, `ALIEN_ACR_TC_CACHE=1024`, and `ALIEN_ACR_WORK_STEAL=0` at four workers; Go uses default `GOGC` and scheduler settings apart from the matched `GOMAXPROCS`.
+  - **K4 1,000-domain density**: hardware KVM reaches READY in `23.7 ms` (`6.18x` faster than Linux processes at `146.1 ms`). The suite also includes 4-stage closed-loop RPC and a 100-fault recovery storm.
+  - **Equal-width ACR vs Go ([`acr_go_results.json`](../bench/alien_os/density/acr_go_results.json))**: Compact ACR beats Go on READY and PSS at 1w/4w (`-56%`/`-50%` PSS), and Hot ACR beats Go on 1w/4w matched sweeps (`0.380`/`0.221 ms` vs `0.424`/`0.380 ms`) and 1w full batch (`0.327` vs `0.414 ms`), while Go still leads 4w full batch (`0.543` vs `0.768 ms`).
   - **KVM boot & SMP/Net**: `203.5 us` selective dirty-page warm reset (`221.2 us` to `ps`, `78.3 us` restore-only) / `761.5 us` full warm / `1.67 ms` cold KVM; 1/2/4-vCPU SMP + `virtio-net` ([SMP + Net guide](ALIEN-OS-SMP-NET.md), [`bench-os-smp-net.svg`](assets/bench-os-smp-net.svg)); **185** public (`221` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](ALIEN-OS-FORMAL.md)).
-  - **IPC & KVM reports**: [`bench/alien_os/README.md`](../bench/alien_os/README.md) ([`results.json`](../bench/alien_os/results.json)), [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md) ([`kvm_results.json`](../bench/alien_os/kvm_results.json)).
+  - **IPC & KVM reports**: [`bench/alien_os/README.md`](../bench/alien_os/README.md) ([`results.json`](../bench/alien_os/results.json)), [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md) ([`results.json`](../bench/alien_os/kvm/results.json)).
   - **Multi-domain report**: [`bench/alien_os/kvm_md/README.md`](../bench/alien_os/kvm_md/README.md) ([`kvm_md_results.json`](../bench/alien_os/kvm_md_results.json)).
   - **Density report**: [`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md) ([`density_results.json`](../bench/alien_os/density_results.json)).
   - **KVM boot report**: [`docs/ALIEN-OS-BOOT.md`](ALIEN-OS-BOOT.md) ([`boot_results.json`](../examples/alien_os/boot_x64/boot_results.json)).
@@ -577,11 +577,11 @@ Measured across 3 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 
 | Workload (200-Card Interactive Page, `1280x720` RGBA) | AlienBrowser (`-O2`) | C11 (`-O3`) | Rust (`-O3`) | Bun (JSC) | Node.js (V8) |
 |---|---:|---:|---:|---:|---:|
-| **Full-Fidelity 720p Paint** *(rounded + 4-side borders + glyphs)* | **268 us** | 224 us | 276 us | 922 us | 1,212 us |
-| **Dirty-Tile Repaint (1/15 tile)** | **24 us** (full) | 11 us (flat) | 12 us (flat) | 26 us (flat) | 36 us (flat) |
-| **Tab Isolation Recycle** *(20-domain `DRAIN_SLOT` vs vm/proc)* | **34 us** (**#1**) | 301 us | 523 us | 114 us | 390 us |
-| **Sandboxed Reactive Update** *(`AMLV1` vs JS VMs)* | **148 ns** (**#1** vs VMs) | 40 ns (unsafe) | 32 ns (native) | 247 ns | 190 ns |
-| **AML (`.amlb`) vs Legacy Cold First Frame** | **536 us** (`.amlb` parse 118 us) | Legacy HTML5+CSS4: 1,207 us (parse 932 us) | n/a | n/a | n/a |
+| **Full-Fidelity 720p Paint** *(rounded + 4-side borders + glyphs)* | **165 us** (**#1**) | 214 us | 264 us | 938 us | 1,384 us |
+| **Dirty-Tile Repaint (1/15 tile, full fidelity)** | **13 us** (**#1**) | 29 us *(10 us flat)* | 34 us *(10 us flat)* | 103 us *(26 us flat)* | 167 us *(37 us flat)* |
+| **Tab Isolation Recycle** *(20-domain `DRAIN_SLOT` vs vm/proc)* | **33 us** (**#1**) | 267 us | 589 us | 114 us | 386 us |
+| **Sandboxed Reactive Update** *(`AMLV1` vs JS VMs / JBC)* | **151 ns** (**#1** vs VMs) | 41 ns (unsafe) | 32 ns (native) | 284 ns | 220 ns |
+| **AML (`.amlb` v2) vs Legacy Cold First Frame** | **377 us** (`5.7 KB`, parse `85 us`) | Legacy HTML5+CSS4: 1,130 us (`20.0 KB`, parse `902 us`) | n/a | n/a | n/a |
 
 ---
 

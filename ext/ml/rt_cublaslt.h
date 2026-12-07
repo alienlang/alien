@@ -43,8 +43,19 @@ typedef enum {
     RT_LT_DRELU_BGRAD = 8 | 16 | 128,
     RT_LT_DGELU_BGRAD = 64 | 16 | 128,
     /* This is Lt BGRADA. The row-major B is passed as Lt's first operand. */
-    RT_LT_BGRADB = 256
+    RT_LT_BGRADB = 256,
+    /* CR8-W3 pseudo-epilogue: Lt BIAS, then an in-place SiLU on the output (Lt has no SiLU epilogue). */
+    RT_LT_SILU_BIAS = 4 | 0x10000
 } RtLtEpilogue;
+
+/* The cuBLASLt epilogue that realizes ep (pseudo-epilogues map to the Lt part they run). */
+static uint32_t rt_lt_native_epilogue(RtLtEpilogue ep) { return ep == RT_LT_SILU_BIAS ? (uint32_t)RT_LT_BIAS : (uint32_t)ep; }
+
+/* rt_cuda_plan_ops.h: lazy plan_recsys module load (outside capture). */
+static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, char *errcode, char *errbuf, size_t errsz);
+/* rt_cuda_tbe_fast.h (plan_recsys module): the SiLU half of RT_LT_SILU_BIAS. */
+static bool rt_cr8_silu_inplace(RtState *st, CUdeviceptr x, int64_t n, RtDtype dt, char *errcode, char *errbuf,
+                                size_t errsz);
 
 typedef struct {
     int m, n, k, ta, tb, lda, ldb, ldc;
@@ -728,7 +739,7 @@ static bool rt_lt_entry_prepare_ex(RtState *st, const RtLtStreamBufs *bufs, RtLt
     bool transpose_first = key.ep == RT_LT_BGRADB && key.tb;
     int32_t trans_first = key.tb && !transpose_first ? CUBLAS_OP_T : CUBLAS_OP_N;
     int32_t trans_second = key.ta ? CUBLAS_OP_T : CUBLAS_OP_N;
-    uint32_t epilogue = key.ep;
+    uint32_t epilogue = rt_lt_native_epilogue(key.ep);
     /* The row-major D[M,N] is column-major D[N,M]. Swapping B and A
      * keeps the packed length-N bias on the row dimension of that view. */
     uint64_t first_rows = trans_first == CUBLAS_OP_T ? key.k : key.n;
@@ -839,7 +850,7 @@ static RtLtEpilogue rt_lt_parse_epilogue_ex(const char *name, int *tf32_out) {
     static const struct { const char *name; RtLtEpilogue ep; } epilogues[] = {
         {"none", RT_LT_NONE}, {"bias", RT_LT_BIAS},
         {"relu_bias", RT_LT_RELU_BIAS}, {"relu_aux_bias", RT_LT_RELU_AUX_BIAS},
-        {"gelu_bias", RT_LT_GELU_BIAS}, {"gelu_aux_bias", RT_LT_GELU_AUX_BIAS},
+        {"gelu_bias", RT_LT_GELU_BIAS}, {"gelu_aux_bias", RT_LT_GELU_AUX_BIAS}, {"silu_bias", RT_LT_SILU_BIAS},
         {"bgradb", RT_LT_BGRADB}, {"drelu_bgrad", RT_LT_DRELU_BGRAD}, {"dgelu_bgrad", RT_LT_DGELU_BGRAD}
     };
     for (size_t i = 0; i < sizeof(epilogues) / sizeof(epilogues[0]); ++i) {
@@ -1149,6 +1160,10 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
         hit = oldest;
     }
     hit->used = ++lt->clock;
+    /* The SiLU half of silu_bias lives in the plan_recsys module, which only loads outside capture. */
+    if (key.ep == RT_LT_SILU_BIAS && !st->cu.is_capturing &&
+        !rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz))
+        return -1;
     if (prepare) {
         if (hit->workspace_size) rt_lt_warm_graph_workspace(st);
         return 1;
@@ -1184,6 +1199,9 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
         return -1;
     }
     st->cublas_calls++;
+    if (key.ep == RT_LT_SILU_BIAS &&
+        !rt_cr8_silu_inplace(st, d->dev_ptr, (int64_t)key.m * key.n, key.dtype, errcode, errbuf, errsz))
+        return -1;
     return 1;
 }
 
