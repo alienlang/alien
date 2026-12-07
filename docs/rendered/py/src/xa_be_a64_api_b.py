@@ -2982,8 +2982,10 @@ def xa_be_a64_post_peep(ir, call_use_m, single_ret_p):
         else:
             return xa_be_a64_rot_apply(head(rc), tail(rc), None)
 
-# MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers.
-def xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, nhr_m, ipra_m):
+# MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
+# after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+def xa_be_a64_ra_remat_nhr_ipra(air_fn00, fast_ra_p, check_p, target, fn_lbl_map, nhr_m, ipra_m):
+    air_fn0 = xa_air_l_r1w_fn(air_fn00)
     air_fn = (air_fn0 if al_truthy(fast_ra_p) else xa_air_ra_remat_presplit(air_fn0, target))
     mir0 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr(air_fn, target, fn_lbl_map, nhr_m), air_fn, ipra_m)
     ra0 = (

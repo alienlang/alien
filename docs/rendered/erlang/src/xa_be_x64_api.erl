@@ -3936,8 +3936,10 @@ xa_be_x64_map_or_nil(M) ->
 xa_be_x64_ra_remat(AirFn0, FastRaP, CheckP, Target, NogcFns) ->
     xa_be_x64_ra_remat_ipra(AirFn0, FastRaP, CheckP, Target, NogcFns, nil).
 
-%% xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask).
-xa_be_x64_ra_remat_ipra(AirFn0, FastRaP, CheckP, Target, NogcFns, IpraM) ->
+%% xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
+%% function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn).
+xa_be_x64_ra_remat_ipra(AirFn00, FastRaP, CheckP, Target, NogcFns, IpraM) ->
+    AirFn0 = xa_air_l_r1w_fn(AirFn00),
     AirFn = case al_truthy(FastRaP) of
         true -> AirFn0;
         false -> xa_air_ra_remat_presplit(AirFn0, Target)

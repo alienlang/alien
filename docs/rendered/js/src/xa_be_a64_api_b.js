@@ -4004,8 +4004,12 @@ function xaBeA64PostPeep(ir, callUseM, singleRetP) {
   }
 }
 
-/** MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers. */
-function xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, nhrM, ipraM) {
+/**
+ * MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
+ * after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+ */
+function xaBeA64RaRematNhrIpra(airFn00, fastRaP, checkP, target, fnLblMap, nhrM, ipraM) {
+  const airFn0 = xaAirLR1wFn(airFn00);
   const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
   const mir0 = xaBeA64IpraApply(xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, nhrM), airFn, ipraM);
   const ra0 = (

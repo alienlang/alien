@@ -4106,8 +4106,10 @@ func xaBeX64RaRemat(airFn0 any, fastRaP any, checkP any, target any, nogcFns any
 	return xaBeX64RaRematIpra(airFn0, fastRaP, checkP, target, nogcFns, nil)
 }
 
-// xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask).
-func xaBeX64RaRematIpra(airFn0 any, fastRaP any, checkP any, target any, nogcFns any, ipraM any) any {
+// xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
+// function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn).
+func xaBeX64RaRematIpra(airFn00 any, fastRaP any, checkP any, target any, nogcFns any, ipraM any) any {
+	airFn0 := xaAirLR1wFn(airFn00)
 	airFn := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
 	mir0 := xaBeX64IpraApply(xaBeX64BuildMirNogc(airFn, target, nogcFns), airFn, ipraM)
 	ra0 := func() any { if alTruthy(fastRaP) { return xaAirRaAllocateFastOpts(nth(0, mir0), target, checkP) }; return xaAirRaAllocateOpts(nth(0, mir0), target, checkP) }()
