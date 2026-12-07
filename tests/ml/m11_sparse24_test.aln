@@ -47,7 +47,7 @@
     (cond
       ((and (not (null tail)) (not (null (cdr tail)))) (car (cdr tail)))
       ((and (stringp env-v) (fx> (len env-v) 0)) env-v)
-      (t "build/alien-ml-rt"))))
+      (t (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) ""))))))
 
 ;; Deterministic integer hash in [0, 2^32) for repeatable test matrices.
 (def hash-u32 ((i i64) (seed i64)) -> i64

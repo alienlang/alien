@@ -370,6 +370,9 @@ extern "C" __global__ void m2_ssd_scan_prefill(
             float acc1 = s1_0 * c0 + s1_1 * c1 + s1_2 * c2 + s1_3 * c3;
             acc1 = warp_sum(acc1);
 
+            /* Ensure all warp lanes have finished reading x_s[k] before lane 0 overwrites it
+             * (SM 7.0+ independent thread scheduling; resolves racecheck WAR hazard). */
+            __syncwarp();
             if (lane == 0u) {
                 x_s[k][warp * 2u] = acc0 + D_h * xv0;
                 x_s[k][warp * 2u + 1u] = acc1 + D_h * xv1;
@@ -2273,6 +2276,7 @@ static const char RT_M2_PTX[] =
     "  add.f32   %f157, %f155, %f154;\n"
     "  shfl.sync.bfly.b32 %f156, %f157, 1, 31, -1;\n"
     "  add.f32   %f65, %f157, %f156;\n"
+    "  bar.warp.sync  0xFFFFFFFF;\n"
     "  setp.ne.s32   %p37, %r245, 0;\n"
     "  @%p37 bra   $L__BB3_62;\n"
     "  fma.rn.f32   %f176, %f86, %f54, %f60;\n"

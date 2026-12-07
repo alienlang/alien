@@ -382,7 +382,12 @@
 
 ;; One rank: daemon, the 8-rank model group (pg 0), every section, teardown.
 (def- rank-main ((args (list str)) (rank i64) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (opt args "--runtime" "build/alien-ml-rt") "cuda" rank)))
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (let ((c0 (opt args "--runtime" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))) "cuda" rank)))
          (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
          (pg (must "NCCL group" (rt/rt-dist-init sess 0 rank 8 "nccl" "127.0.0.1" port (cat "m11w6_" (str port)) 600000)))
          (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg 1048576 "")))
@@ -454,7 +459,12 @@
 
 ;; Coordinator: GPU check, single-GPU references, the 8 ranks, cross-rank and oracle checks.
 (def- coordinator ((args (list str)) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let ((runtime (opt args "--runtime" "build/alien-ml-rt")))
+  (let ((runtime (let ((c0 (opt args "--runtime" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) ""))))))))
     (if (fx< (gpu-count runtime 0) 8)
       (progn (print "[SKIP] m11_8gpu_mega_serve_test: 8 CUDA GPUs required") (print "M11_8GPU_MEGA_SERVE_SKIPPED") 0)
       (let ((_ref (q8-reference! runtime dir)))

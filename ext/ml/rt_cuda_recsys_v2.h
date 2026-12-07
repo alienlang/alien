@@ -1813,11 +1813,25 @@ static int rt_cuda_recsys_v2_try_dispatch(RtState *st, const char *verb, char **
         }
         if (!rt_cuda_ensure_recsys_v2_mod(st, errcode, errbuf, errsz)) return -1;
         RtSlot *src = rt_ext_slot(st, toks[3]), *dst = rt_ext_slot(st, toks[4]);
-        int64_t sneed = (B > 0 && ss >= 0) ? (int64_t)(B - 1) * ss + so + w : -1;
-        int64_t dneed = (B > 0 && ds >= 0) ? (int64_t)(B - 1) * ds + doff + w : -1;
+        /* Overflow-safe size checks: reject if (B-1)*stride + offset + w overflows int64. */
+        int64_t sneed = -1, dneed = -1;
+        if (B > 0 && ss >= 0) {
+            int64_t t1, t2;
+            if (__builtin_mul_overflow((int64_t)(B - 1), ss, &t1) ||
+                __builtin_add_overflow(t1, so, &t2) ||
+                __builtin_add_overflow(t2, (int64_t)w, &sneed)) sneed = -1;
+        }
+        if (B > 0 && ds >= 0) {
+            int64_t t1, t2;
+            if (__builtin_mul_overflow((int64_t)(B - 1), ds, &t1) ||
+                __builtin_add_overflow(t1, doff, &t2) ||
+                __builtin_add_overflow(t2, (int64_t)w, &dneed)) dneed = -1;
+        }
         if (B <= 0 || w <= 0 || ss < 0 || ds < 0 || so < 0 || doff < 0 ||
-            !rt_rs2_slot(src, DT_BF16, sneed) || !rt_rs2_slot(dst, DT_BF16, dneed) ||
-            (ntoks == 11 && src == dst)) {
+            B > 65535 || /* gridDim.y limit */
+            (B > 1 && ds < w) || /* distinct rows require nonzero dst stride */
+            src == dst || /* overlapping src/dst always rejected */
+            !rt_rs2_slot(src, DT_BF16, sneed) || !rt_rs2_slot(dst, DT_BF16, dneed)) {
             (void)rt_rs2_fail(verb, "bad COPY_2D_SLICE_BF16 args", errcode, errbuf, errsz);
             return -1;
         }

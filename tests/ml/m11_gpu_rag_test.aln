@@ -485,7 +485,7 @@
          (req-gpu (or (has-str argv "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1")))
          (embed-dir (flag-val argv "--embed-dir"))
          (rerank-dir (flag-val argv "--rerank-dir"))
-         (sr (rt/rt-start "build/alien-ml-rt" "cuda")))
+         (sr (rt/rt-start (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) "")))) "cuda")))
     (if (eq (car sr) 'err)
       (if req-gpu
         (error (cat "GPU required but CUDA start failed: " (str (cdr sr))))
