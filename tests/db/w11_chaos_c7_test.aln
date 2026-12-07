@@ -10,6 +10,7 @@
 (import exp.db.branch :as br)
 (import exp.db.aql :as aq)
 (import exp.db.aql_opt :as opt)
+(import exp.db.aql_multi :as aqm)
 (import exp.db.vector :as vx)
 (import exp.db.acr_alnr_srv :as rpc)
 (import exp.db.acr_aql_stream :as stream)
@@ -192,11 +193,11 @@
          (target (rng-mod s1 n))
          (pred (aq/AqlEq 0 (dbt/DbInt target)))
          (q (f32-vec-from-list (list (f64 (fx- (rng-mod s1 11) 5)) (f64 (fx- (rng-mod s2 11) 5)))))
-         (got (opt/aql-opt-vector c 1 hn ids q 3 32 pred))
+         (got (aqm/aql-opt-vector c 1 hn ids q 3 32 pred))
          (flt (opt-flat-filter snap pred vs 0 n nil nil))
          (ref (if (null (car flt))
                 nil
-                (aq/aql-vec-exact (vx/flat-vec-build (vx/VecDistL2) 2 (i64-vec-from-list (car flt)) (apply vec (cdr flt))) q 3)))
+                (aqm/aql-vec-exact (vx/flat-vec-build (vx/VecDistL2) 2 (i64-vec-from-list (car flt)) (apply vec (cdr flt))) q 3)))
          (_ (must (equal got ref) "opt HNSW pre-filter mismatch")))
     s2))
 
