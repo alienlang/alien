@@ -2225,7 +2225,7 @@
             (hs (string-downcase (str hd)))
             (args (cdr texpr)))
        (cond
-         ((equal hs "struct")
+         ((or (equal hs "struct") (equal hs "quote"))
           (xa-ta-exp-cont texpr sdmap tamap kstk steps))
          ((equal hs "fn")
           (let ((alen (xa-list-len args)))

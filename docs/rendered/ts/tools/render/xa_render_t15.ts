@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 346 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 347 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
@@ -873,6 +873,8 @@ function xarT15MapRecordItems(xs: unknown, f: unknown): unknown {
 function xarT15Subst(ty: unknown, bs: unknown): unknown {
   if (symbolp(ty)) {
     return al_map_get_or(bs, xarT15BindKey(ty), ty);
+  } else if (al_truthy(xarT15QuotedP(ty))) {
+    return ty;
   } else if (al_truthy(xarT15RecordP(ty))) {
     return cons(
       head(ty),
@@ -969,6 +971,15 @@ function xarT15FindBinding(xs: unknown, name: unknown): unknown {
   }
 }
 
+/**
+ * True for a quoted singleton symbol type `'circle`: a literal that names no alias or type variable, even when it
+ * case-folds to an alias name (matching it as a reference recursed through `(type Circle (record (:kind 'circle)))`).
+ */
+// local
+function xarT15QuotedP(x: unknown): boolean {
+  return (pairp(x) && al_eq(head(x), sym("quote")));
+}
+
 /** Match checked constructor trees; nil is mismatch and a map is successful bindings. */
 // local
 function xarT15Match(p: unknown, actual: unknown, vars: unknown, bs: unknown, st: unknown): unknown {
@@ -978,6 +989,12 @@ function xarT15Match(p: unknown, actual: unknown, vars: unknown, bs: unknown, st
     return null;
   } else if ((al_truthy(xarT15ImpreciseP(a)) || (p_2 === null))) {
     return bs;
+  } else if ((al_truthy(xarT15QuotedP(p_2)) || al_truthy(xarT15QuotedP(a)))) {
+    if (al_equal(p_2, a)) {
+      return bs;
+    } else {
+      return null;
+    }
   } else if ((symbolp(p_2) && vars.has(xarT15BindKey(p_2)))) {
     const k = xarT15BindKey(p_2);
     const old = (bs.get(k) ?? null);

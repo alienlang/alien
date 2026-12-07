@@ -2580,7 +2580,11 @@ def xa_tr_seed_loop(forms, ctx):
                 return xa_tr_seed_loop(tail(forms), xa_avl_put(("mk:make-" + low), low, xa_avl_put(("ty:" + low), low, ctx)))
             elif (al_equal(hn, "__xa_data_meta") and stringp(nth(1, f))):
                 low = string_downcase(nth(1, f))
-                return xa_tr_seed_loop(tail(forms), xa_tr_seed_variants((nth(3, f) if pairp(tail(tail(tail(f)))) else None), low, xa_avl_put(("ty:" + low), low, ctx)))
+                return xa_tr_seed_loop(tail(forms), xa_trxu_seed_vfields(
+                    f,
+                    low,
+                    xa_tr_seed_variants((nth(3, f) if pairp(tail(tail(tail(f)))) else None), low, xa_avl_put(("ty:" + low), low, xa_tr_collect_dmeta(f, ctx)))
+                ))
             else:
                 return xa_tr_seed_loop(tail(forms), ctx)
         else:

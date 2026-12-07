@@ -959,11 +959,13 @@ func xaeEvalLambdaForm(args any, lenv any, genv any) (any, any) {
 		after := alTail(args)
 		hasRet := xaeReturnArrowP(after)
 		rawret := func() any { if alTruthy(hasRet) { return xaeReturnTypeWithBody(after, "lambda") }; return nil }()
-		_rchk := func() any { if alTruthy(hasRet) { return xaeValidateRetTypeNobang(rawret, smap, tpset, effset) }; return true }()
-		_mvchk := func() any { if alTruthy(hasRet) { return xaeCheckRetValuesArity(rawret, smap, tpset) }; return true }()
-		body := func() any { if alTruthy(hasRet) { return alTail(alTail(after)) }; return after }()
+		rr := func() any { if alTruthy(hasRet) { return xaeT12eSplitLamRet(rawret, smap, tpset) }; return alCons(nil, nil) }()
+		_rchk := func() any { if alTruthy(hasRet) { return xaeValidateRetTypeNobang(alHead(rr), smap, tpset, effset) }; return true }()
+		_mvchk := func() any { if alTruthy(hasRet) { return xaeCheckRetValuesArity(alHead(rr), smap, tpset) }; return true }()
+		body0 := func() any { if alTruthy(hasRet) { return alTail(alTail(after)) }; return after }()
+		body := xaeT12eWrapLamBody(alHead(args), alTail(rr), body0, smap, tpset)
 		ptypes := xaeOptPts(xaeParamsPtypes(alHead(args), tpset, smap))
-		rt := func() any { if alTruthy(hasRet) { return xaeLamRetMarker(rawret, tpset, smap) }; return nil }()
+		rt := func() any { if alTruthy(hasRet) { return xaeLamRetMarker(alHead(rr), tpset, smap) }; return nil }()
 		return xaeMakeLamClo(params, body, lenv, genv, ptypes, rt, restIdx), genv
 	}
 }
@@ -1677,6 +1679,8 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeT18bEvalPackDynD(args, lenv, genv, d)
 	case alSym("__xae_b_tcon_chk"):
 		return xaeEvalTraitCheckForm(args, lenv, genv)
+	case alSym("__xae_b_ref_all"):
+		return xaeT12eEvalRefAllD(args, lenv, genv, d)
 	case alSym("match"):
 		return xaeEvalMatchD(args, lenv, genv, d)
 	case alSym("recv-match"):

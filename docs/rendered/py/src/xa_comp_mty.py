@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 81 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 85 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -27,6 +27,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
@@ -1008,7 +1011,29 @@ def xa_mty_clip(idxs, ms, term, cx, acc):
         return reverse(acc)
     else:
         m = nth(head(idxs), ms)
-        return xa_mty_clip(tail(idxs), ms, term, cx, cons((m if al_truthy(xa_mty_sub_p(m, term, cx)) else term), acc))
+        return xa_mty_clip(tail(idxs), ms, term, cx, cons(
+            (
+                m
+                if (al_truthy(xa_mty_sub_p(m, term, cx)) or al_truthy(xa_mty_same_adt_p(m, term, cx)))
+                else term
+            ),
+            acc
+        ))
+
+# True when member `m` applies the parameterized nominal that a bare `"struct:<n>"` pattern type names (the variant
+# arm of a `(D T)` member): the bare name unifies with no instance, so the member keeps its own type arguments.
+def xa_mty_same_adt_p(m, term, cx):
+    d = xa_gtyp_deref(m, nth(0, cx))
+    return (
+        stringp(term) and
+        (
+            pairp(d) and
+            (
+                al_equal(head(d), "g") and
+                (pairp(tail(d)) and (stringp(nth(1, d)) and al_equal(term, ("struct:" + nth(1, d)))))
+            )
+        )
+    )
 
 # Residual atoms of type `st` after the prior unguarded arm summaries `pri`, with its members: `(atoms . ms)`.
 def xa_mty_residual(st, pri, cx):
@@ -1027,11 +1052,41 @@ def xa_mty_chk_adm_at(st, spec, cx):
 # `T`; returns `(type . dyn)`.
 def xa_mty_binder_type(st, rawt, pri, cx):
     tr = xa_mty_ty_term(rawt, cx)
-    term = head(tr)
+    term = xa_mty_open_adt(head(tr), cx)
     rs = xa_mty_residual(st, pri, cx)
     tms = xa_mty_members(term, nth(0, cx))
     idxs = xa_mty_res_idx(head(rs), tail(rs), tms, cx, None)
     return xa_mty_join_all(xa_mty_clip(idxs, tail(rs), term, cx, None), term, nth(3, cx))
+
+# A bare `"struct:<n>"` naming a parameterized ADT with no effect parameter becomes `(n ? ...)`, so an `any` member
+# clipped to a variant arm's type still reaches that ADT's accessors; any other type is returned unchanged.
+def xa_mty_open_adt(term, cx):
+    n = (
+        al_sub(term, 7, al_len(term))
+        if (stringp(term) and (al_len(term) > 7) and al_equal(al_sub(term, 0, 7), "struct:"))
+        else ""
+    )
+    tm = (None if al_equal(n, "") else xa_sb_get_val((" ?typmeta:" + n), nth(1, cx)))
+    if (pairp(tm) and (nth(0, tm) > 0) and al_truthy(xa_mty_no_eff_params_p(nth(1, tm)))):
+        return ["g", n, xa_mty_nils(nth(0, tm), None)]
+    else:
+        return term
+
+# True when no declared parameter name carries the effect `!` prefix.
+def xa_mty_no_eff_params_p(ps):
+    if (ps is None):
+        return True
+    elif (stringp(head(ps)) and (al_len(head(ps)) > 0) and al_equal(al_at(head(ps), 0), 33)):
+        return None
+    else:
+        return xa_mty_no_eff_params_p(tail(ps))
+
+# A list of `n` gradual (`nil`) type arguments.
+def xa_mty_nils(n, acc):
+    if (n > 0):
+        return xa_mty_nils((n - 1), cons(None, acc))
+    else:
+        return acc
 
 # Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when it contributes
 # nothing (a closed record lacking the key under `req`/`dflt`, a non-map member); under `opt` such a record

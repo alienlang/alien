@@ -2923,7 +2923,7 @@ def xa_ta_exp_eval_at(texpr, submap, vis, sdmap, tamap, kstk, steps):
         hd = head(texpr)
         hs = string_downcase(str(hd))
         args = tail(texpr)
-        if al_equal(hs, "struct"):
+        if (al_equal(hs, "struct") or al_equal(hs, "quote")):
             return xa_ta_exp_cont(texpr, sdmap, tamap, kstk, steps)
         elif al_equal(hs, "fn"):
             alen = xa_list_len(args)

@@ -42,16 +42,35 @@
       ((r/Ok x) x)
       ((r/Err _) (sdp/sdp-default-limits))))
 
-  ;; Solves L^T*phi = y for every mode using contiguous factor rows and eigenvector columns.
+  ;; Lanes [s, n) of column i of the row-major factor, with s = i & -16: the operand of back-substitution row i.
+  (def- col-from ((l &f64-vec) (n i64) (i i64) (s i64) (r i64) (z !f64-vec)) -> f64-vec
+    (if (fx>= r n) z (col-from l n i s (fx+ r 1) (f64-vec-set z (fx- r s) (f64-vec-ref l (fx+ (fx* r n) i))))))
+
+  ;; Cut factor columns [i, n) for back substitution.
+  (def- cut-cols ((l &f64-vec) (n i64) (i i64) (out (vec f64-vec))) -> (vec f64-vec)
+    (if (fx>= i n) out
+      (let ((s (fxand i -16))) (cut-cols l n (fx+ i 1) (put out i (col-from l n i s s (f64-vec-make (fx- n s) 0.0)))))))
+
+  ;; Solves L^T x = y from row i up, bit-identical to the full-width packed-tri: lanes below i & -16 of that
+  ;; dot are zero products (signed-zero factor entries times still-zero unknowns), which leave every 16-lane
+  ;; accumulator of f64-vec-dot at +0.0, so each dot starts at that block; z holds lanes [(i & -16), n).
+  (def- bwd ((cols (vec f64-vec)) (y &f64-vec) (z !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx< i 0) z
+      (let* ((s (fxand i -16)) (w (fx- n s)) (m (f64-vec-len z))
+             ((zw !f64-vec) (if (fx= m w) z (lc/copy-f64-into z 0 (f64-vec-make w 0.0) (fx- w m) 0 m)))
+             (col (at cols i)) (x (f64/ (f64- (f64-vec-ref y i) (f64-vec-dot col zw)) (f64-vec-ref col (fx- i s)))))
+        (bwd cols y (f64-vec-set zw (fx- i s) x) (fx- i 1) n))))
+
+  ;; Solves L^T*phi = y for every mode using cut factor columns and contiguous eigenvector columns.
   (def- mode-columns ((upper (vec f64-vec)) (q (vec f64-vec)) (out (vec f64-vec))
                      (j i64) (n i64)) -> (vec f64-vec)
     (if (fx>= j n) out
-      (let ((phi (packed-tri upper (at q j) (f64-vec-make n 0.0) (fx- n 1) n -1)))
+      (let ((phi (bwd upper (at q j) (f64-vec-make (fx- n (fxand (fx- n 1) -16)) 0.0) (fx- n 1) n)))
         (mode-columns upper q (put out j phi) (fx+ j 1) n))))
 
-  ;; Packs the transposed factor once, making the last modal solve cache-contiguous.
+  ;; Cuts the transposed factor once, making the last modal solve cache-contiguous.
   (def- modes-from-factor ((l f64-vec) (q f64-vec) (n i64)) -> f64-vec
-    (let* ((upper (lc/mat-to-cols (lc/make-matrix n n l)))
+    (let* ((upper (cut-cols l n 0 (vec-make n (f64-vec-make 0 0.0))))
            (cols (lc/mat-to-cols (lc/make-matrix n n q)))
            (modes (mode-columns upper cols (vec-make n (f64-vec-make 0 0.0)) 0 n)))
       (lc/matrix-data (lc/cols-to-mat modes n n))))

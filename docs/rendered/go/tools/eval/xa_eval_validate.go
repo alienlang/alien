@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 142 fns, 0 structs | 18 effectful]
+// [Alien pure view (go) | 144 fns, 0 structs | 18 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -256,7 +256,7 @@ func xaePvLicmPfxP(s any) any {
 	return ((alLen(s) >= 10) && alEqual(alSub(stringDowncase(s), 0, 10), "__xa_licm_"))
 }
 
-// Rejects forbidden internal names (__xa_*, __xam_*, quote, __xa_vec_lit) in binder positions.
+// Rejects forbidden internal names (__xa_*, __xae_b_*, __xam_*, quote, __xa_vec_lit) in binder positions.
 func xaePvBadBindP(s any, allowLicm any) any {
 	low := stringDowncase(s)
 	if (alEqual(low, "quote") || alEqual(low, "__xa_vec_lit")) {
@@ -264,6 +264,8 @@ func xaePvBadBindP(s any, allowLicm any) any {
 	} else if alTruthy(xaePvInternalOpP(low)) {
 		return true
 	} else if alTruthy(xaeMacXamPfxP(low)) {
+		return true
+	} else if ((alLen(low) >= 8) && alEqual(alSub(low, 0, 8), "__xae_b_")) {
 		return true
 	} else if alTruthy(xaePvXaPfxP(low)) {
 		if alTruthy(allowLicm) {
@@ -288,7 +290,12 @@ func xaePvBadValSymP(s any) any {
 					return alOr(
 						xaeMacXamPfxP(low),
 						func() any {
-							return alAnd(xaePvXaPfxP(low), func() any { return (xaePvLicmPfxP(low) == nil) })
+							return alOr(
+								((alLen(low) >= 8) && alEqual(alSub(low, 0, 8), "__xae_b_")),
+								func() any {
+									return alAnd(xaePvXaPfxP(low), func() any { return (xaePvLicmPfxP(low) == nil) })
+								},
+							)
 						},
 					)
 				},
@@ -414,7 +421,38 @@ func xaePvShapeParams(ps any) any {
 	}
 }
 
-// Validates lambda/bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types.
+// Validates lambda binders (bare non-nil symbol, 2-elem (sym Type), or 3-elem (sym Type pred)) while rejecting top-level ! unique types.
+func xaePvShapeLambdaParams(ps any) any {
+	if (ps == nil) {
+		return true
+	} else if (pairp(ps) == nil) {
+		return xaeRaise("Malformed argument list")
+	} else {
+		p := alHead(ps)
+		if (symbolp(p) && (!(p == nil))) {
+			if alEqual(stringDowncase(alStr(p)), "&rest") {
+				return xaePvShapeLambdaBindParams(alTail(ps))
+			} else {
+				return xaePvShapeLambdaParams(alTail(ps))
+			}
+		} else if (pairp(p) &&
+			symbolp(alHead(p)) &&
+			(!(alHead(p) == nil)) &&
+			pairp(alTail(p)) &&
+			((alTail(alTail(p)) == nil) ||
+				(pairp(alTail(alTail(p))) && (alTail(alTail(alTail(p))) == nil) && pairp(nth(2, p))))) {
+			if alTruthy(xaeTypeHasTopBangP(alHead(alTail(p)))) {
+				return xaeRaise("Type error: uniqueness annotation ! is not supported in lambda/bind")
+			} else {
+				return xaePvShapeLambdaParams(alTail(ps))
+			}
+		} else {
+			return xaeRaise("Malformed argument list")
+		}
+	}
+}
+
+// Validates bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types.
 func xaePvShapeLambdaBindParams(ps any) any {
 	if (ps == nil) {
 		return true
@@ -600,7 +638,7 @@ func xaePvShapeFormA(hn any, args any, n any) any {
 		if (n < 2) {
 			return xaeRaise("lambda requires params and body")
 		} else {
-			_p := xaePvShapeLambdaBindParams(alHead(args))
+			_p := xaePvShapeLambdaParams(alHead(args))
 			after := alTail(args)
 			hasRet := (pairp(after) && symbolp(alHead(after)) && alEqual(stringDowncase(alStr(alHead(after))), "->"))
 			if alTruthy(hasRet) {
@@ -649,8 +687,8 @@ func xaePvShapeFormC(hn any, args any) any {
 	}
 }
 
-// declarations (type names, binder heads): every symbol is checked as a binder name, skipping quoted payloads
-// (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol literal type such as `'ok`).
+// declarations (type names, binder heads, and vector literals inside refinement predicates): every symbol is checked
+// as a binder name, skipping quoted payloads (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol type).
 func xaePvDecl(d any) any {
 	if symbolp(d) {
 		if alTruthy(xaePvBadBindP(alStr(d), nil)) {
@@ -658,12 +696,24 @@ func xaePvDecl(d any) any {
 		} else {
 			return true
 		}
+	} else if vecp(d) {
+		return xaePvDeclVec(d, 0, alLen(d))
 	} else if (pairp(d) && alEq(alHead(d), alSym("quote")) && pairp(alTail(d)) && (alTail(alTail(d)) == nil)) {
 		return true
 	} else if pairp(d) {
 		return xaePvDeclList(d)
 	} else {
 		return true
+	}
+}
+
+// Walks elements of a vector literal inside a declaration with xae-pv-decl.
+func xaePvDeclVec(v any, i int64, n int64) any {
+	if (i >= n) {
+		return true
+	} else {
+		_a := xaePvDecl(alAt(v, i))
+		return xaePvDeclVec(v, alWrap((i + 1)), n)
 	}
 }
 

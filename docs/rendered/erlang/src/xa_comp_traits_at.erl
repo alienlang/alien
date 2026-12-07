@@ -1125,17 +1125,24 @@ xa_trat_iface_meta_names(As, Acc) ->
         false -> xa_trat_iface_meta_names(al_cdr(As), xa_avl_put(string:lowercase(al_car(al_car(As))), true, Acc))
     end.
 
-%% Tests whether a type mentions a projection over a name of `atset`.
+%% Tests whether a type mentions a projection over a name of `atset`. The left side of a dyn binding
+%% `(= (Elem) T)` names an associated type, not a projection, so only its right side is scanned.
 xa_trat_iface_proj_p(Stk, Atset) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
         false -> case al_null(al_pairp(al_car(Stk))) of
             true -> xa_trat_iface_proj_p(al_cdr(Stk), Atset);
             false -> case (is_atom(al_car(al_car(Stk))) andalso
-                (not al_null(al_car(al_car(Stk)))) andalso
-                al_truthy(xa_sb_has_p(string:lowercase(al_str(al_car(al_car(Stk)))), Atset))) of
-                true -> true;
-                false -> xa_trat_iface_proj_p([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], Atset)
+                (al_str(al_car(al_car(Stk))) =:= "=") andalso
+                al_pairp(al_cdr(al_car(Stk))) andalso
+                al_pairp(al_cdr(al_cdr(al_car(Stk))))) of
+                true -> xa_trat_iface_proj_p(al_cons(al_cdr(al_cdr(al_car(Stk))), al_cdr(Stk)), Atset);
+                false -> case (is_atom(al_car(al_car(Stk))) andalso
+                    (not al_null(al_car(al_car(Stk)))) andalso
+                    al_truthy(xa_sb_has_p(string:lowercase(al_str(al_car(al_car(Stk)))), Atset))) of
+                    true -> true;
+                    false -> xa_trat_iface_proj_p([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], Atset)
+                end
             end
         end
     end.

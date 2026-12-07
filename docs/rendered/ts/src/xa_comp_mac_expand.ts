@@ -991,7 +991,11 @@ export function xaChkPushProperExprs(xs: unknown, istop: unknown, acc: unknown):
   }
 }
 
-/** Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols. */
+/**
+ * Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols. A
+ * `#(...)` vector literal in a refinement predicate (the `__xa_vec_lit` form, or a vector object from the daemon's
+ * reader) has only its elements checked: data, and the holes of a quasiquoted template.
+ */
 export function xaChkDeclLoop(dstk: unknown): unknown {
   if ((dstk === null)) {
     return true;
@@ -1007,6 +1011,10 @@ export function xaChkDeclLoop(dstk: unknown): unknown {
       }
     } else if (al_truthy(xaSymTypeQuoteP(d))) {
       return xaChkDeclLoop(rem);
+    } else if ((pairp(d) && symbolp(head(d)) && al_equal(al_str(head(d)), "__xa_vec_lit"))) {
+      return xaChkDeclLoop(xaChkPushList(tail(d), rem));
+    } else if (vecp(d)) {
+      return xaChkDeclLoop(xaAppendFast(xaQqVecToList(d, (al_len(d) - 1n), null), rem));
     } else if (pairp(d)) {
       return xaChkDeclLoop(xaChkPushList(d, rem));
     } else {

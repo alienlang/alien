@@ -828,11 +828,13 @@ function xaeEvalLambdaForm(args: unknown, lenv: unknown, genv: unknown): unknown
     const after = tail(args);
     const hasRet = xaeReturnArrowP(after);
     const rawret = (al_truthy(hasRet) ? xaeReturnTypeWithBody(after, "lambda") : null);
-    const _rchk = (al_truthy(hasRet) ? xaeValidateRetTypeNobang(rawret, smap, tpset, effset) : true);
-    const _mvchk = (al_truthy(hasRet) ? xaeCheckRetValuesArity(rawret, smap, tpset) : true);
-    const body = (al_truthy(hasRet) ? tail(tail(after)) : after);
+    const rr = (al_truthy(hasRet) ? xaeT12eSplitLamRet(rawret, smap, tpset) : cons(null, null));
+    const _rchk = (al_truthy(hasRet) ? xaeValidateRetTypeNobang(head(rr), smap, tpset, effset) : true);
+    const _mvchk = (al_truthy(hasRet) ? xaeCheckRetValuesArity(head(rr), smap, tpset) : true);
+    const body0 = (al_truthy(hasRet) ? tail(tail(after)) : after);
+    const body = xaeT12eWrapLamBody(head(args), tail(rr), body0, smap, tpset);
     const ptypes = xaeOptPts(xaeParamsPtypes(head(args), tpset, smap));
-    const rt = (al_truthy(hasRet) ? xaeLamRetMarker(rawret, tpset, smap) : null);
+    const rt = (al_truthy(hasRet) ? xaeLamRetMarker(head(rr), tpset, smap) : null);
     return [xaeMakeLamClo(params, body, lenv, genv, ptypes, rt, restIdx), genv];
   }
 }
@@ -1660,6 +1662,10 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
     case sym("__xae_b_tcon_chk"):
     {
       return xaeEvalTraitCheckForm(args, lenv, genv);
+    }
+    case sym("__xae_b_ref_all"):
+    {
+      return xaeT12eEvalRefAllD(args, lenv, genv, d);
     }
     case sym("match"):
     {

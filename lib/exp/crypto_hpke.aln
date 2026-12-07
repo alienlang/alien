@@ -37,7 +37,7 @@
           hpke-seal-base hpke-open-base
           hpke-seal-psk hpke-open-psk
           hpke-seal-auth hpke-open-auth
-          aes128-gcm-seal aes128-gcm-open aes256-gcm-seal aes256-gcm-open)
+          aes128-gcm-seal aes128-gcm-open aes256-gcm-seal aes256-gcm-open ghash-blocks3)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Identifiers, structs and byte helpers
@@ -511,6 +511,34 @@
                 (bswap32 (bytes-u32-at h 0)) (bswap32 (bytes-u32-at h 4))
                 (bswap32 (bytes-u32-at h 8)) (bswap32 (bytes-u32-at h 12))
                 0 0 0 0))
+
+  ;; GHASH_H state after absorbing the whole 16-byte blocks of d from off, then of the next nseg - 1 segments seg2, seg3:
+  ;; one fused ghash-mul-body per block on fixnum words (no per-block vector), public offsets only, and the 16-byte
+  ;; result written through a strbuf (no secret concatenation).
+  (def- ghash-blocks-loop ((d str) (off i64) (seg2 str) (seg3 str) (nseg i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)
+                           (y0 i64) (y1 i64) (y2 i64) (y3 i64)) -> str
+    (cond
+      ((fx<= (fx+ off 16) (len d))
+       (let* ((a0 (fxxor y0 (bswap32 (bytes-u32-at d off))))
+              (a1 (fxxor y1 (bswap32 (bytes-u32-at d (fx+ off 4)))))
+              (a2 (fxxor y2 (bswap32 (bytes-u32-at d (fx+ off 8)))))
+              (a3 (fxxor y3 (bswap32 (bytes-u32-at d (fx+ off 12))))))
+         (ghash-mul-body (ghash-blocks-loop d (fx+ off 16) seg2 seg3 nseg h0 h1 h2 h3 z0 z1 z2 z3))))
+      ((fx> nseg 1) (ghash-blocks-loop seg2 0 seg3 seg3 (fx- nseg 1) h0 h1 h2 h3 y0 y1 y2 y3))
+      (t (strbuf-to-str
+           (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) (bswap32 y0))
+                                                                  (bswap32 y1))
+                                                (bswap32 y2))
+                             (bswap32 y3))))))
+
+  ;; Raw GHASH_H over the whole 16-byte blocks of a, then b, then c (no length block; a partial trailing block of a
+  ;; segment is ignored): the GF(2^128) polynomial hash RFC 8452 Appendix A maps POLYVAL onto (exp.crypto_safe
+  ;; AES-GCM-SIV). Errors unless h is 16 bytes.
+  (def ghash-blocks3 ((h str) (a str) (b str) (c str)) -> str
+    (if (not (fx= (len h) 16))
+      (error "crypto_hpke: ghash-blocks3 requires a 16-byte hash key")
+      (ghash-blocks-loop a 0 b c 3 (bswap32 (bytes-u32-at h 0)) (bswap32 (bytes-u32-at h 4))
+                         (bswap32 (bytes-u32-at h 8)) (bswap32 (bytes-u32-at h 12)) 0 0 0 0)))
 
   ;; AES-128-CTR keystream XOR over data[off..end) starting at 32-bit big-endian counter ctr.
   (def- aes-gcm-ctr ((ks i64-vec) (n0 i64) (n1 i64) (n2 i64) (data str) (off i64) (end i64)

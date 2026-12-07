@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 85 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1347,9 +1347,21 @@ func xaMtyClip(idxs any, ms any, term any, cx any, acc any) any {
 			ms,
 			term,
 			cx,
-			alCons(func() any { if alTruthy(xaMtySubP(m, term, cx)) { return m }; return term }(), acc),
+			alCons(func() any { if (alTruthy(xaMtySubP(m, term, cx)) || alTruthy(xaMtySameAdtP(m, term, cx))) { return m }; return term }(), acc),
 		)
 	}
+}
+
+// True when member `m` applies the parameterized nominal that a bare `"struct:<n>"` pattern type names (the variant
+// arm of a `(D T)` member): the bare name unifies with no instance, so the member keeps its own type arguments.
+func xaMtySameAdtP(m any, term any, cx any) any {
+	d := xaGtypDeref(m, nth(0, cx))
+	return (stringp(term) &&
+		pairp(d) &&
+		alEqual(alHead(d), "g") &&
+		pairp(alTail(d)) &&
+		stringp(nth(1, d)) &&
+		alEqual(term, alCat("struct:", nth(1, d))))
 }
 
 // Residual atoms of type `st` after the prior unguarded arm summaries `pri`, with its members: `(atoms . ms)`.
@@ -1371,11 +1383,43 @@ func xaMtyChkAdmAt(st any, spec any, cx any) any {
 // `T`; returns `(type . dyn)`.
 func xaMtyBinderType(st any, rawt any, pri any, cx any) any {
 	tr := xaMtyTyTerm(rawt, cx)
-	term := alHead(tr)
+	term := xaMtyOpenAdt(alHead(tr), cx)
 	rs := xaMtyResidual(st, pri, cx)
 	tms := xaMtyMembers(term, nth(0, cx))
 	idxs := xaMtyResIdx(alHead(rs), alTail(rs), tms, cx, nil)
 	return xaMtyJoinAll(xaMtyClip(idxs, alTail(rs), term, cx, nil), term, nth(3, cx))
+}
+
+// A bare `"struct:<n>"` naming a parameterized ADT with no effect parameter becomes `(n ? ...)`, so an `any` member
+// clipped to a variant arm's type still reaches that ADT's accessors; any other type is returned unchanged.
+func xaMtyOpenAdt(term any, cx any) any {
+	n := func() any { if (stringp(term) && (alLen(term) > 7) && alEqual(alSub(term, 0, 7), "struct:")) { return alSub(term, 7, alLen(term)) }; return "" }()
+	tm := func() any { if alEqual(n, "") { return nil }; return xaSbGetVal(alCat(" ?typmeta:", n), nth(1, cx)) }()
+	if (pairp(tm) && (nth(0, tm) > 0) && alTruthy(xaMtyNoEffParamsP(nth(1, tm)))) {
+		return []any{"g", n, xaMtyNils(nth(0, tm), nil)}
+	} else {
+		return term
+	}
+}
+
+// True when no declared parameter name carries the effect `!` prefix.
+func xaMtyNoEffParamsP(ps any) any {
+	if (ps == nil) {
+		return true
+	} else if (stringp(alHead(ps)) && (alLen(alHead(ps)) > 0) && alEqual(alAt(alHead(ps), 0), 33)) {
+		return nil
+	} else {
+		return xaMtyNoEffParamsP(alTail(ps))
+	}
+}
+
+// A list of `n` gradual (`nil`) type arguments.
+func xaMtyNils(n any, acc any) any {
+	if (n > 0) {
+		return xaMtyNils((n - 1), alCons(nil, acc))
+	} else {
+		return acc
+	}
 }
 
 // Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when it contributes

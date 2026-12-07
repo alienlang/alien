@@ -12,8 +12,31 @@
   (struct CoxFit (beta f64-vec) (centers f64-vec) (se f64-vec) (wald f64-vec) (baseline f64-vec)
     (covariance f64-vec) (likelihood f64-vec) (ties sym))
 
-  ;; Internal sorted view over the packed row-major design used in one likelihood sweep.
+  ;; Internal view over the packed row-major design used in one likelihood sweep: the fits' rows, times and
+  ;; statuses in ascending time order with the identity as order (sorted-data), or the caller's rows and their order.
   (struct CoxData (time f64-vec) (event i64-vec) (x f64-vec) (order i64-vec) (p i64))
+
+  ;; Copies the times and statuses at sorted positions [i, n) of the order o.
+  (def- gather-keys ((ts f64-vec) (e i64-vec) (o i64-vec) (i i64) (n i64) (st !f64-vec) (se !i64-vec)) -> (pair f64-vec i64-vec)
+    (if (fx>= i n) (cons st se)
+      (let ((id (i64-vec-ref o i)))
+        (gather-keys ts e o (fx+ i 1) n (f64-vec-set st i (f64-vec-ref ts id)) (i64-vec-set se i (i64-vec-ref e id))))))
+
+  ;; Copies design lane j of row o[i] to sorted row i, rows [i, n), lanes [j, p).
+  (def- gather-rows ((x f64-vec) (o i64-vec) (p i64) (i i64) (j i64) (n i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx>= i n) out)
+          ((fx>= j p) (gather-rows x o p (fx+ i 1) 0 n out))
+          (t (gather-rows x o p i (fx+ j 1) n (f64-vec-set out (fx+ (fx* i p) j) (f64-vec-ref x (fx+ (fx* (i64-vec-ref o i) p) j)))))))
+
+  ;; Writes the identity permutation on [i, n).
+  (def- identity-order ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) v (identity-order (i64-vec-set v i i) (fx+ i 1) n)))
+
+  ;; Sweep data with the times, statuses and design rows copied into ascending time order o (the order is then
+  ;; the identity), so every Newton sweep reads its rows in sequence; the values and their order are unchanged.
+  (def- sorted-data ((ts f64-vec) (e i64-vec) (x f64-vec) (o i64-vec) (p i64)) -> CoxData
+    (let* ((n (f64-vec-len ts)) (k (gather-keys ts e o 0 n (f64-vec-make n 0.0) (i64-vec-make n 0))))
+      (make-coxdata (car k) (cdr k) (gather-rows x o p 0 0 n (f64-vec-make (fx* n p) 0.0)) (identity-order (i64-vec-make n 0) 0 n) p)))
 
   ;; Restricts exact tied partial likelihood to the two implemented conventions.
   (def- tie-mode? ((ties sym)) -> bool (or (eq ties 'breslow) (eq ties 'efron)))
@@ -28,52 +51,136 @@
     (if (fx= i end) s
       (let ((x (f64-vec-ref eta (i64-vec-ref o i)))) (block-shift eta o (fx+ i 1) end (if (f64> s x) s x)))))
 
+  ;; block-shift over time-sorted predictors.
+  (def- sorted-shift ((eta f64-vec) (i i64) (end i64) (s f64)) -> f64
+    (if (fx= i end) s
+      (let ((x (f64-vec-ref eta i))) (sorted-shift eta (fx+ i 1) end (if (f64> s x) s x)))))
+
+  ;; First sorted position of the tie block of key that ends at i (c/block-start over the identity order).
+  (def- sorted-start ((ts f64-vec) (i i64) (key f64)) -> i64
+    (if (and (fx> i 0) (f64= (f64-vec-ref ts (fx- i 1)) key)) (sorted-start ts (fx- i 1) key) i))
+
   ;; Rescales a previous risk set when a larger predictor enters.
   (def- rescale ((v !f64-vec) (i i64) (size i64) (a f64)) -> !f64-vec
     (if (or (fx= i size) (f64= a 1.0)) v
       (rescale (f64-vec-set v i (f64* a (f64-vec-ref v i))) (fx+ i 1) size a)))
 
-  ;; Adds the first moments wc = w x_i (lane r + 1 + i, at each row start) and the second moments wc x_j, j <= i,
-  ;; (packed lanes idx, row-major) of one design row in one flat sweep, so a short row costs no call.
-  (def- moment-tri ((x f64-vec) (off i64) (p i64) (r i64) (i i64) (j i64) (idx i64) (wc f64) (w f64) (v !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= j i)
-       (moment-tri x off p r i (fx+ j 1) (fx+ idx 1) wc w
-                   (f64-vec-set v idx (f64+ (f64-vec-ref v idx) (f64* wc (f64-vec-ref x (fx+ off j)))))))
-      ((fx>= (fx+ i 1) p) v)
-      (t (let* ((i1 (fx+ i 1)) (wc1 (f64* w (f64-vec-ref x (fx+ off i1)))) (k (fx+ r (fx+ i1 1))))
-           (moment-tri x off p r i1 0 idx wc1 w (f64-vec-set v k (f64+ (f64-vec-ref v k) wc1)))))))
+  ;; Adds one subject's second moments wc x_j, j <= i (wc = w x_i), to the packed rows from lane k in one flat
+  ;; sweep, so a short row costs no call; xo walks the subject's row from off to the current row end xe.
+  (def- one-tri ((x f64-vec) (v !f64-vec) (k i64) (end i64) (off i64) (xo i64) (xe i64) (wc f64) (w f64)) -> !f64-vec
+    (if (fx>= k end) v
+      (let* (((u !f64-vec) (f64-vec-set v k (f64+ (f64-vec-ref v k) (f64* wc (f64-vec-ref x xo))))))
+        (if (fx< xo xe)
+          (one-tri x u (fx+ k 1) end off (fx+ xo 1) xe wc w)
+          (let ((xe1 (fx+ xe 1)) (k1 (fx+ k 1)))
+            (one-tri x u k1 end off off xe1 (if (fx< k1 end) (f64* w (f64-vec-ref x xe1)) wc) w))))))
 
-  ;; Adds moments for the requested subset of a tie block (failures or censors) to the slab region at lane r,
-  ;; laid out as [mass, p first moments, p (p + 1) / 2 packed second moments].
-  (def- add-block ((data CoxData) (eta f64-vec) (i i64) (end i64) (shift f64) (death? bool) (r i64) (v !f64-vec)) -> !f64-vec
-    (if (fx>= i end) v
-      (let* ((id (i64-vec-ref (coxdata-order data) i)) (p (coxdata-p data)) (x (coxdata-x data)))
-        (if (eq death? (fx= (i64-vec-ref (coxdata-event data) id) 1))
-          (let* ((w (m/exp (f64- (f64-vec-ref eta id) shift))) (off (fx* id p)) (wc (f64* w (f64-vec-ref x off)))
-                 ((a !f64-vec) (f64-vec-set v r (f64+ w (f64-vec-ref v r))))
-                 ((b !f64-vec) (f64-vec-set a (fx+ r 1) (f64+ (f64-vec-ref a (fx+ r 1)) wc))))
-            (add-block data eta (fx+ i 1) end shift death? r (moment-tri x off p r 0 0 (fx+ r (fx+ p 1)) wc w b)))
-          (add-block data eta (fx+ i 1) end shift death? r v)))))
+  ;; Adds one subject's first moments w x_i (lane f + i) and, for a failure (b >= 0), its covariates to the
+  ;; observed score lanes b + i, for rows i < p (a test after each row, as p >= 1).
+  (def- one-firsts ((x f64-vec) (v !f64-vec) (f i64) (b i64) (off i64) (i i64) (p i64) (w f64)) -> !f64-vec
+    (let* ((xi (f64-vec-ref x (fx+ off i))) (fi (fx+ f i)) (i1 (fx+ i 1))
+           ((a !f64-vec) (f64-vec-set v fi (f64+ (f64-vec-ref v fi) (f64* w xi))))
+           ((u !f64-vec) (if (fx< b 0) a (let ((bi (fx+ b i))) (f64-vec-set a bi (f64+ (f64-vec-ref a bi) xi))))))
+      (if (fx< i1 p) (one-firsts x u f b off i1 p w) u)))
 
-  ;; Folds the observed event covariates into the score lanes of the output region at lane o.
-  (def- observed-row ((x f64-vec) (off i64) (i i64) (p i64) (o i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i p) out
-      (let ((j (fx+ o (fx+ i 1))))
-        (observed-row x off (fx+ i 1) p o (f64-vec-set out j (f64+ (f64-vec-ref out j) (f64-vec-ref x (fx+ off i))))))))
+  ;; Adds two subjects' second moments to one packed row from lane k: lane k + j gains c1 x1_j and then c2 x2_j,
+  ;; the sums of two single-subject sweeps; xo walks subject 1's row to xe and d2 offsets subject 2's row.
+  (def- pair-row ((x f64-vec) (v !f64-vec) (k i64) (d2 i64) (xo i64) (xe i64) (c1 f64) (c2 f64)) -> !f64-vec
+    (let ((s (f64+ (f64+ (f64-vec-ref v k) (f64* c1 (f64-vec-ref x xo))) (f64* c2 (f64-vec-ref x (fx+ xo d2))))))
+      (if (fx< xo xe) (pair-row x (f64-vec-set v k s) (fx+ k 1) d2 (fx+ xo 1) xe c1 c2) (f64-vec-set v k s))))
 
-  ;; Adds shifted event predictors and their corresponding observed covariate sums to the output region.
-  (def- observed ((data CoxData) (eta f64-vec) (i i64) (end i64) (shift f64) (o i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i end) out
-      (let* ((id (i64-vec-ref (coxdata-order data) i)) (p (coxdata-p data)))
-        (if (fx= (i64-vec-ref (coxdata-event data) id) 0) (observed data eta (fx+ i 1) end shift o out)
-          (let* ((x (f64- (f64-vec-ref eta id) shift))
-                 ((v !f64-vec) (f64-vec-set out o (f64+ (f64-vec-ref out o) x))))
-            (observed data eta (fx+ i 1) end shift o (observed-row (coxdata-x data) (fx* id p) 0 p o v)))))))
+  ;; Rows i.. of two subjects: first moments (lane f + i), failure covariates (lane b + i when b >= 0) and the
+  ;; packed second-moment row from lane k; o1 is subject 1's row offset and d2 subject 2's delta from it. Rows
+  ;; continue while i < p (a test after each row, as p >= 1).
+  (def- pair-rows ((x f64-vec) (v !f64-vec) (f i64) (b i64) (k i64) (i i64) (p i64) (o1 i64) (d2 i64)
+                   (w1 f64) (w2 f64)) -> !f64-vec
+    (let* ((xi (fx+ o1 i)) (x1 (f64-vec-ref x xi)) (x2 (f64-vec-ref x (fx+ xi d2)))
+           (c1 (f64* w1 x1)) (c2 (f64* w2 x2)) (fi (fx+ f i)) (i1 (fx+ i 1))
+           ((a !f64-vec) (f64-vec-set v fi (f64+ (f64+ (f64-vec-ref v fi) c1) c2)))
+           ((g !f64-vec) (if (fx< b 0) a (let ((bi (fx+ b i))) (f64-vec-set a bi (f64+ (f64+ (f64-vec-ref a bi) x1) x2)))))
+           ((u !f64-vec) (pair-row x g k d2 o1 xi c1 c2)))
+      (if (fx< i1 p) (pair-rows x u f b (fx+ k i1) i1 p o1 d2 w1 w2) u)))
+
+  ;; The four-subject pair-row: lane k + j gains c1 x1_j, c2 x2_j, c3 x3_j and c4 x4_j in turn.
+  (def- quad-row ((x f64-vec) (v !f64-vec) (k i64) (d2 i64) (d3 i64) (d4 i64) (xo i64) (xe i64)
+                  (c1 f64) (c2 f64) (c3 f64) (c4 f64)) -> !f64-vec
+    (let ((s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref v k) (f64* c1 (f64-vec-ref x xo))) (f64* c2 (f64-vec-ref x (fx+ xo d2))))
+                         (f64* c3 (f64-vec-ref x (fx+ xo d3))))
+                   (f64* c4 (f64-vec-ref x (fx+ xo d4))))))
+      (if (fx< xo xe) (quad-row x (f64-vec-set v k s) (fx+ k 1) d2 d3 d4 (fx+ xo 1) xe c1 c2 c3 c4) (f64-vec-set v k s))))
+
+  ;; The four-subject pair-rows, with row deltas d2, d3 and d4 from subject 1's row offset o1.
+  (def- quad-rows ((x f64-vec) (v !f64-vec) (f i64) (b i64) (k i64) (i i64) (p i64) (o1 i64) (d2 i64) (d3 i64) (d4 i64)
+                   (w1 f64) (w2 f64) (w3 f64) (w4 f64)) -> !f64-vec
+    (let* ((xi (fx+ o1 i)) (x1 (f64-vec-ref x xi)) (x2 (f64-vec-ref x (fx+ xi d2)))
+           (x3 (f64-vec-ref x (fx+ xi d3))) (x4 (f64-vec-ref x (fx+ xi d4)))
+           (c1 (f64* w1 x1)) (c2 (f64* w2 x2)) (c3 (f64* w3 x3)) (c4 (f64* w4 x4)) (fi (fx+ f i)) (i1 (fx+ i 1))
+           ((a !f64-vec) (f64-vec-set v fi (f64+ (f64+ (f64+ (f64+ (f64-vec-ref v fi) c1) c2) c3) c4)))
+           ((g !f64-vec) (if (fx< b 0) a
+                           (let ((bi (fx+ b i)))
+                             (f64-vec-set a bi (f64+ (f64+ (f64+ (f64+ (f64-vec-ref a bi) x1) x2) x3) x4)))))
+           ((u !f64-vec) (quad-row x g k d2 d3 d4 o1 xi c1 c2 c3 c4)))
+      (if (fx< i1 p) (quad-rows x u f b (fx+ k i1) i1 p o1 d2 d3 d4 w1 w2 w3 w4) u)))
+
+  ;; Adds the subject at sorted position i (of sorted-data) to the region at lane r (mass, first and second
+  ;; moments) and, for a failure (o >= 0), its shifted predictor and covariates to the output region at lane o.
+  (def- add-one ((data CoxData) (eta f64-vec) (i i64) (shift f64) (r i64) (o i64) (v !f64-vec)) -> !f64-vec
+    (let* ((p (coxdata-p data)) (x (coxdata-x data))
+           (z (f64- (f64-vec-ref eta i) shift)) (w (m/exp z)) (off (fx* i p)) (kb (fx+ r (fx+ p 1)))
+           ((a !f64-vec) (f64-vec-set v r (f64+ w (f64-vec-ref v r))))
+           ((b !f64-vec) (if (fx< o 0) a (f64-vec-set a o (f64+ (f64-vec-ref a o) z))))
+           ((c !f64-vec) (one-firsts x b (fx+ r 1) (if (fx< o 0) -1 (fx+ o 1)) off 0 p w)))
+      (one-tri x c kb (fx+ kb (fx/ (fx* p (fx+ p 1)) 2)) off off off (f64* w (f64-vec-ref x off)) w)))
+
+  ;; Adds the subjects at sorted positions i and then j exactly as two add-one calls would.
+  (def- add-two ((data CoxData) (eta f64-vec) (i i64) (j i64) (shift f64) (r i64) (o i64) (v !f64-vec)) -> !f64-vec
+    (let* ((p (coxdata-p data))
+           (z1 (f64- (f64-vec-ref eta i) shift)) (z2 (f64- (f64-vec-ref eta j) shift))
+           (w1 (m/exp z1)) (w2 (m/exp z2)) (o1 (fx* i p))
+           ((a !f64-vec) (f64-vec-set v r (f64+ w2 (f64+ w1 (f64-vec-ref v r)))))
+           ((b !f64-vec) (if (fx< o 0) a (f64-vec-set a o (f64+ (f64+ (f64-vec-ref a o) z1) z2)))))
+      (pair-rows (coxdata-x data) b (fx+ r 1) (if (fx< o 0) -1 (fx+ o 1)) (fx+ r (fx+ p 1)) 0 p o1 (fx* (fx- j i) p) w1 w2)))
+
+  ;; Adds the subjects at sorted positions i1, i2, i3 and then i4 exactly as four add-one calls would.
+  (def- add-four ((data CoxData) (eta f64-vec) (i1 i64) (i2 i64) (i3 i64) (i4 i64) (shift f64) (r i64) (o i64)
+                  (v !f64-vec)) -> !f64-vec
+    (let* ((p (coxdata-p data))
+           (z1 (f64- (f64-vec-ref eta i1) shift)) (z2 (f64- (f64-vec-ref eta i2) shift))
+           (z3 (f64- (f64-vec-ref eta i3) shift)) (z4 (f64- (f64-vec-ref eta i4) shift))
+           (w1 (m/exp z1)) (w2 (m/exp z2)) (w3 (m/exp z3)) (w4 (m/exp z4)) (o1 (fx* i1 p))
+           ((a !f64-vec) (f64-vec-set v r (f64+ w4 (f64+ w3 (f64+ w2 (f64+ w1 (f64-vec-ref v r)))))))
+           ((b !f64-vec) (if (fx< o 0) a (f64-vec-set a o (f64+ (f64+ (f64+ (f64+ (f64-vec-ref a o) z1) z2) z3) z4)))))
+      (quad-rows (coxdata-x data) b (fx+ r 1) (if (fx< o 0) -1 (fx+ o 1)) (fx+ r (fx+ p 1)) 0 p
+                 o1 (fx* (fx- i2 i1) p) (fx* (fx- i3 i1) p) (fx* (fx- i4 i1) p) w1 w2 w3 w4)))
+
+  ;; Sorted position of the first row of [i, end) whose (sorted) status matches death? (end when there is none).
+  (def- next-row ((e i64-vec) (i i64) (end i64) (death? bool)) -> i64
+    (if (or (fx>= i end) (eq death? (fx= (i64-vec-ref e i) 1))) i
+      (next-row e (fx+ i 1) end death?)))
+
+  ;; Adds the requested subset of a tie block (failures or censors) to the slab region at lane r, laid out as
+  ;; [mass, p first moments, p (p + 1) / 2 packed second moments], four or two rows per sweep in block order, and
+  ;; folds each failure's shifted predictor and covariates into the output region at lane o when o >= 0.
+  (def- add-block ((data CoxData) (eta f64-vec) (i i64) (end i64) (shift f64) (death? bool) (r i64) (o i64)
+                   (v !f64-vec)) -> !f64-vec
+    (let* ((e (coxdata-event data)) (i1 (next-row e i end death?)))
+      (if (fx>= i1 end) v
+        (let ((i2 (next-row e (fx+ i1 1) end death?)))
+          (if (fx>= i2 end) (add-one data eta i1 shift r o v)
+            (let ((i3 (next-row e (fx+ i2 1) end death?)))
+              (if (fx>= i3 end) (add-two data eta i1 i2 shift r o v)
+                (let ((i4 (next-row e (fx+ i3 1) end death?)))
+                  (if (fx>= i4 end)
+                    (add-block data eta i3 end shift death? r o (add-two data eta i1 i2 shift r o v))
+                    (add-block data eta (fx+ i4 1) end shift death? r o (add-four data eta i1 i2 i3 i4 shift r o v)))))))))))
 
   ;; Counts the failure multiplicity without conflating same-time censors.
   (def- failure-count ((e i64-vec) (o i64-vec) (i i64) (end i64) (acc i64)) -> i64
     (if (fx= i end) acc (failure-count e o (fx+ i 1) end (fx+ acc (i64-vec-ref e (i64-vec-ref o i))))))
+
+  ;; failure-count over time-sorted statuses.
+  (def- sorted-failures ((e i64-vec) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx= i end) acc (sorted-failures e (fx+ i 1) end (fx+ acc (i64-vec-ref e i)))))
 
   ;; Combines non-death and retained death risk mass, avoiding subtraction cancellation.
   (def- mixture ((a f64-vec) (b f64-vec) (i i64) (keep f64)) -> f64
@@ -121,22 +228,21 @@
   (def- merge-death ((v !f64-vec) (rb i64) (i i64) (lanes i64)) -> !f64-vec
     (if (fx>= i lanes) v (merge-death (f64-vec-set v i (f64+ (f64-vec-ref v (fx+ rb i)) (f64-vec-ref v i))) rb (fx+ i 1) lanes)))
 
-  ;; Maintains a reverse cumulative risk set in O(N*p^2) after the once-per-fit sort. The one slab holds three
-  ;; regions of q = 1 + p + p (p + 1) / 2 lanes, the risk set [0, q), the block's death moments [q, 2q) and the
-  ;; output [2q, 3q), then p mean lanes from 3q.
+  ;; Maintains a reverse cumulative risk set in O(N*p^2) over sorted-data. The one slab holds three regions of
+  ;; q = 1 + p + p (p + 1) / 2 lanes, the risk set [0, q), the block's death moments [q, 2q) and the output
+  ;; [2q, 3q), then p mean lanes from 3q.
   (def- likelihood ((data CoxData) (eta f64-vec) (end i64) (shift f64) (v !f64-vec) (efron? bool) (q i64)) -> !f64-vec
     (if (fx= end 0) v
-      (let* ((ts (coxdata-time data)) (o (coxdata-order data)) (p (coxdata-p data))
-             (last (fx- end 1)) (tail-eta (f64-vec-ref eta (i64-vec-ref o last)))
-             (time (f64-vec-ref ts (i64-vec-ref o last))) (beg (c/block-start ts o last time))
-             (s (block-shift eta o beg end (if (fx= end (f64-vec-len eta)) tail-eta shift)))
-             (de (failure-count (coxdata-event data) o beg end 0))
+      (let* ((ts (coxdata-time data)) (p (coxdata-p data))
+             (last (fx- end 1)) (tail-eta (f64-vec-ref eta last))
+             (time (f64-vec-ref ts last)) (beg (sorted-start ts last time))
+             (s (sorted-shift eta beg end (if (fx= end (f64-vec-len eta)) tail-eta shift)))
+             (de (sorted-failures (coxdata-event data) beg end 0))
              ((scaled !f64-vec) (rescale v 0 q (m/exp (f64- shift s)))))
-        (if (fx= de 0) (likelihood data eta beg s (add-block data eta beg end s nil 0 scaled) efron? q)
+        (if (fx= de 0) (likelihood data eta beg s (add-block data eta beg end s nil 0 -1 scaled) efron? q)
           (let* ((rb q) (out (fx* 2 q))
-                 ((other !f64-vec) (add-block data eta beg end s nil 0 scaled))
-                 ((death !f64-vec) (add-block data eta beg end s t rb (clear-span other rb out)))
-                 ((obs !f64-vec) (observed data eta beg end s out death))
+                 ((other !f64-vec) (add-block data eta beg end s nil 0 -1 scaled))
+                 ((obs !f64-vec) (add-block data eta beg end s t rb out (clear-span other rb out)))
                  ((u !f64-vec) (expected obs 0 rb out (fx* 3 q) p 0 (if efron? de 1) (if efron? 1.0 (f64 de)))))
             (likelihood data eta beg s (merge-death u rb 0 q) efron? q))))))
 
@@ -237,8 +343,9 @@
              ((b !f64-vec) (f64-vec-set a k (f64- (f64-vec-ref a k) u))))
         (penalize (f64-vec-set b idx (f64+ (f64-vec-ref b idx) ridge)) beta ridge k p))))
 
-  ;; Returns objective, score, and negative Hessian in one packed slab: one sweep slab when its 3q + p lanes fit
-  ;; the per-vector cap, else the split path's separate vectors of 1 + p + p^2 lanes (the same values).
+  ;; Returns objective, score, and negative Hessian of sorted-data in one packed slab: one sweep slab when its
+  ;; 3q + p lanes fit the per-vector cap, else the split path's separate vectors of 1 + p + p^2 lanes (the same
+  ;; values).
   (def- eval-cox ((data CoxData) (b f64-vec) (ties sym) (ridge f64) (cap i64)) -> f64-vec
     (let* ((p (coxdata-p data))
            (size (f64-vec-len (coxdata-time data)))
@@ -246,13 +353,12 @@
            (eta (predictors (coxdata-x data) b (f64-vec-make size 0.0) 0 size p)))
       (if (not (n/finite-vector? eta))
         (f64-vec-make lanes (f64/ 0.0 0.0))
-        (let* ((shift (f64-vec-ref eta (i64-vec-ref (coxdata-order data) (fx- size 1))))
+        (let* ((shift (f64-vec-ref eta (fx- size 1)))
                ;; Initialize at the maximum of the first block, so zero mass is never rescaled by infinity.
                (ts (coxdata-time data))
-               (o (coxdata-order data))
                (last (fx- size 1))
-               (beg (c/block-start ts o last (f64-vec-ref ts (i64-vec-ref o last))))
-               (s (block-shift eta o beg size shift))
+               (beg (sorted-start ts last (f64-vec-ref ts last)))
+               (s (sorted-shift eta beg size shift))
                (q (fx+ (fx+ 1 p) (fx/ (fx* p (fx+ p 1)) 2))))
           (if (fx<= (fx+ (fx* 3 q) p) cap)
             (let (((v f64-vec) (likelihood data eta size s (f64-vec-make (fx+ (fx* 3 q) p) 0.0) (eq ties 'efron) q)))
@@ -271,7 +377,7 @@
   (def (surv-cox-evaluate a) ((ts f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (ties sym) (ridge f64) (limits a)) -> (r/Result f64-vec str)
     (let ((p (f64-vec-len b)))
       (if (and (cox-valid? ts e x p ties ridge limits) (n/finite-vector? b))
-        (let ((v (eval-cox (make-coxdata ts e (c/anchor-design ts e x p) (c/time-order ts (c/limits-cap limits)) p)
+        (let ((v (eval-cox (sorted-data ts e (c/anchor-design ts e x p) (c/time-order ts (c/limits-cap limits)) p)
                            b ties ridge (c/limits-cap limits))))
           (if (n/finite-vector? v) (r/Ok v) (r/Err "survival: non-finite Cox likelihood")))
         (r/Err "survival: invalid Cox evaluation inputs"))))
@@ -283,7 +389,7 @@
       (if (not (and (fixnump sweeps) (fx>= sweeps 1) (fx<= sweeps (c/limits-iterations limits))
                     (cox-valid? ts e x p ties ridge limits) (n/finite-vector? start)))
         (r/Err "survival: invalid fixed Cox fit inputs")
-        (let ((dat (make-coxdata ts e (c/anchor-design ts e x p) (c/time-order ts (c/limits-cap limits)) p)))
+        (let ((dat (sorted-data ts e (c/anchor-design ts e x p) (c/time-order ts (c/limits-cap limits)) p)))
           (c/fixed-newton (lambda ((b f64-vec)) -> f64-vec (eval-cox dat b ties ridge (c/limits-cap limits))) start sweeps limits)))))
 
   ;; Copies one span from a finite derivative slab or design summary.
@@ -361,7 +467,7 @@
         (match (c/standard-design x size p limits (f64> ridge 0.0))
           ((r/Err err) (r/Err err))
           ((r/Ok design)
-           (let* ((dat (make-coxdata ts e (car design) (c/time-order ts (c/limits-cap limits)) p))
+           (let* ((dat (sorted-data ts e (car design) (c/time-order ts (c/limits-cap limits)) p))
                   (lanes (fx* 2 (baseline-count dat size 0))))
              (if (fx> lanes (c/limits-cap limits)) (r/Err "survival: Cox baseline exceeds workspace budget")
                (match (c/maximize (lambda ((beta f64-vec)) -> f64-vec (eval-cox dat beta ties ridge (c/limits-cap limits)))

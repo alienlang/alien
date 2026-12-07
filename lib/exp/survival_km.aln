@@ -8,19 +8,31 @@
   (import exp.ml.num :as ieee)
   (export surv-kaplan-meier surv-nelson-aalen surv-median surv-rmst surv-logrank surv-aalen-johansen)
 
-  ;; Counts failures in a tie block; censors at that time are still at risk.
-  (def- deaths ((e i64-vec) (o i64-vec) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx= i end) acc (deaths e o (fx+ i 1) end (fx+ acc (i64-vec-ref e (i64-vec-ref o i))))))
+  ;; Copies the times at sorted positions [i, n) of the order o, so the sweeps read them in sequence.
+  (def- sorted-times ((ts f64-vec) (o i64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (sorted-times ts o (fx+ i 1) n (f64-vec-set out i (f64-vec-ref ts (i64-vec-ref o i))))))
 
-  ;; Counts output records before allocating a table, skipping censor-only blocks.
-  (def- count-steps ((ts f64-vec) (e i64-vec) (o i64-vec) (i i64) (size i64) (count i64)) -> i64
+  ;; Copies the statuses or group codes at sorted positions [i, n) of the order o.
+  (def- sorted-codes ((v i64-vec) (o i64-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) out (sorted-codes v o (fx+ i 1) n (i64-vec-set out i (i64-vec-ref v (i64-vec-ref o i))))))
+
+  ;; Exclusive end of the tie block of key that continues at sorted position i (c/block-end over sorted times).
+  (def- run-end ((ts f64-vec) (i i64) (n i64) (key f64)) -> i64
+    (if (and (fx< i n) (f64= (f64-vec-ref ts i) key)) (run-end ts (fx+ i 1) n key) i))
+
+  ;; Counts failures in a sorted tie block; censors at that time are still at risk.
+  (def- deaths ((e i64-vec) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx= i end) acc (deaths e (fx+ i 1) end (fx+ acc (i64-vec-ref e i)))))
+
+  ;; Counts output records before allocating a table, skipping censor-only blocks (sorted times and statuses).
+  (def- count-steps ((ts f64-vec) (e i64-vec) (i i64) (size i64) (count i64)) -> i64
     (if (fx= i size) count
-      (let* ((tm (f64-vec-ref ts (i64-vec-ref o i))) (end (c/block-end ts o (fx+ i 1) size tm)))
-        (count-steps ts e o end size (if (has-event? e o i end) (fx+ count 1) count)))))
+      (let* ((tm (f64-vec-ref ts i)) (end (run-end ts (fx+ i 1) size tm)))
+        (count-steps ts e end size (if (has-event? e i end) (fx+ count 1) count)))))
 
-  ;; Checks whether there is any cause of failure in the current tied block.
-  (def- has-event? ((e i64-vec) (o i64-vec) (i i64) (end i64)) -> bool
-    (and (fx< i end) (or (not (= (i64-vec-ref e (i64-vec-ref o i)) 0)) (has-event? e o (fx+ i 1) end))))
+  ;; Checks whether there is any cause of failure in the current sorted tie block.
+  (def- has-event? ((e i64-vec) (i i64) (end i64)) -> bool
+    (and (fx< i end) (or (not (= (i64-vec-ref e i) 0)) (has-event? e (fx+ i 1) end))))
 
   ;; Exponentiates the reversed log-minus-log transform, bounded even in the tails.
   (def- inverse-loglog ((x f64)) -> f64 (m/exp (f64- 0.0 (m/exp x))))
@@ -41,27 +53,28 @@
            ((cc !f64-vec) (f64-vec-set b (fx+ k 2) event)) ((dd !f64-vec) (f64-vec-set cc (fx+ k 3) haz)))
       (f64-vec-set dd (fx+ k 4) v)))
 
-  ;; Sweeps the risk set once after sorting; censors never produce a row.
-  (def- curve ((ts f64-vec) (e i64-vec) (o i64-vec) (i i64) (size i64) (j i64)
+  ;; Sweeps the risk set once over the sorted times and statuses; censors never produce a row.
+  (def- curve ((ts f64-vec) (e i64-vec) (i i64) (size i64) (j i64)
               (z f64) (a f64) (v f64) (km? bool) (out !f64-vec)) -> f64-vec
     (if (fx= i size) out
-      (let* ((tm (f64-vec-ref ts (i64-vec-ref o i))) (end (c/block-end ts o (fx+ i 1) size tm))
-             (risk (f64 (fx- size i))) (event (f64 (deaths e o i end 0))) (frac (f64/ event risk)))
+      (let* ((tm (f64-vec-ref ts i)) (end (run-end ts (fx+ i 1) size tm))
+             (risk (f64 (fx- size i))) (event (f64 (deaths e i end 0))) (frac (f64/ event risk)))
         (cond
-          ((f64= event 0.0) (curve ts e o end size j z a v km? out))
+          ((f64= event 0.0) (curve ts e end size j z a v km? out))
           (km? (let ((s (f64* a (f64- 1.0 frac)))
                      (g (if (f64= risk event) 0.0 (f64+ v (f64/ frac (f64- risk event))))))
-                 (curve ts e o end size (fx+ j 7) z s g km? (km-row out j tm risk event s g z))))
+                 (curve ts e end size (fx+ j 7) z s g km? (km-row out j tm risk event s g z))))
           (t (let ((h (f64+ a frac)) (nv (f64+ v (f64/ frac risk))))
-               (curve ts e o end size (fx+ j 5) z h nv km? (na-row out j tm risk event h nv))))))))
+               (curve ts e end size (fx+ j 5) z h nv km? (na-row out j tm risk event h nv))))))))
 
   ;; Checks the exact output lane count, not just the number of subjects.
   (def- (build-curve a) ((ts f64-vec) (e i64-vec) (z f64) (km? bool) (limits a)) -> (r/Result f64-vec str)
     (if (not (c/valid-data? ts e 1 nil limits)) (r/Err "survival: invalid times, status, or limits")
       (let* ((size (f64-vec-len ts)) (o (c/time-order ts (c/limits-cap limits)))
-             (lanes (fx* (if km? 7 5) (count-steps ts e o 0 size 0))))
+             (st (sorted-times ts o 0 size (f64-vec-make size 0.0))) (se (sorted-codes e o 0 size (i64-vec-make size 0)))
+             (lanes (fx* (if km? 7 5) (count-steps st se 0 size 0))))
         (if (fx> lanes (c/limits-cap limits)) (r/Err "survival: curve exceeds workspace budget")
-          (r/Ok (curve ts e o 0 size 0 z (if km? 1.0 0.0) 0.0 km? (f64-vec-make lanes 0.0)))))))
+          (r/Ok (curve st se 0 size 0 z (if km? 1.0 0.0) 0.0 km? (f64-vec-make lanes 0.0)))))))
 
   ;; Computes [time, at-risk, events, survival, variance, CI-low, CI-high] at each event time.
   (def (surv-kaplan-meier a) ((ts f64-vec) (e i64-vec) (confidence f64) (limits a)) -> (r/Result f64-vec str)
@@ -104,13 +117,15 @@
       (if (and (n/finite? tau) (ieee/f64-ge tau 0.0) (fx= (fxmod size 7) 0) (km-shape? v 0 size 0.0 1.0))
         (n/finite-result (rmst-loop v 0 size tau 0.0 1.0 0.0 0.0)) (r/Err "survival: invalid RMST inputs"))))
 
-  ;; Collects counts indexed by cause or group, with optional filtering of censors.
-  (def- tally ((v i64-vec) (e i64-vec) (o i64-vec) (i i64) (end i64) (filter bool) (out !i64-vec)) -> !i64-vec
-    (if (fx= i end) out
-      (let ((row (i64-vec-ref o i)))
-        (if (and filter (= (i64-vec-ref e row) 0)) (tally v e o (fx+ i 1) end filter out)
-          (let ((g (i64-vec-ref v row)))
-            (tally v e o (fx+ i 1) end filter (i64-vec-set out g (fx+ 1 (i64-vec-ref out g)))))))))
+  ;; Collects counts indexed by sorted cause or group codes, with optional filtering of censors.
+  (def- tally ((v i64-vec) (e i64-vec) (i i64) (end i64) (filter bool) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx= i end) out)
+      ((and filter (= (i64-vec-ref e i) 0))
+       (tally v e (fx+ i 1) end filter out))
+      (t
+       (let ((g (i64-vec-ref v i)))
+         (tally v e (fx+ i 1) end filter (i64-vec-set out g (fx+ 1 (i64-vec-ref out g))))))))
 
   ;; Writes a block's CIFs with one Kahan correction for each cause in a scratch prefix.
   (def- cif-row ((count i64-vec) (out !f64-vec) (k i64) (j i64) (causes i64) (mass f64)) -> !f64-vec
@@ -125,21 +140,20 @@
     (if (fx= i lanes) out
       (copy-cif v (f64-vec-set out i (f64-vec-ref v (fx+ from i))) from (fx+ i 1) lanes)))
 
-  ;; Counts all failures without indexing cause tallies on censor-only blocks.
-  (def- count-events ((e i64-vec) (o i64-vec) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx= i end) acc (count-events e o (fx+ i 1) end (if (= (i64-vec-ref e (i64-vec-ref o i)) 0) acc (fx+ acc 1)))))
+  ;; Counts all failures of a sorted block without indexing cause tallies on censor-only blocks.
+  (def- count-events ((e i64-vec) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx= i end) acc (count-events e (fx+ i 1) end (if (= (i64-vec-ref e i) 0) acc (fx+ acc 1)))))
 
-  ;; Allocates exactly the incidence rows and advances the common product-limit survival.
-  (def- aj-loop ((ts f64-vec) (e i64-vec) (o i64-vec) (causes i64) (size i64) (i i64) (k i64) (s f64)
-                (out !f64-vec)) -> f64-vec
+  ;; Allocates exactly the incidence rows and advances the common product-limit survival (sorted times, causes).
+  (def- aj-loop ((ts f64-vec) (e i64-vec) (causes i64) (size i64) (i i64) (k i64) (s f64) (out !f64-vec)) -> f64-vec
     (if (fx= i size) out
-      (let* ((tm (f64-vec-ref ts (i64-vec-ref o i))) (end (c/block-end ts o (fx+ i 1) size tm))
-             (de (count-events e o i end 0)))
-        (if (fx= de 0) (aj-loop ts e o causes size end k s out)
+      (let* ((tm (f64-vec-ref ts i)) (end (run-end ts (fx+ i 1) size tm))
+             (de (count-events e i end 0)))
+        (if (fx= de 0) (aj-loop ts e causes size end k s out)
           (let* ((next (f64* s (f64/ (f64 (fx- (fx- size i) de)) (f64 (fx- size i)))))
-                 (counts (tally e e o i end nil (i64-vec-make (fx+ causes 1) 0)))
+                 (counts (tally e e i end nil (i64-vec-make (fx+ causes 1) 0)))
                  ((v !f64-vec) (f64-vec-set out k tm)) ((w !f64-vec) (f64-vec-set v (fx+ k 1) next)))
-            (aj-loop ts e o causes size end (fx+ k (fx+ causes 2)) next
+            (aj-loop ts e causes size end (fx+ k (fx+ causes 2)) next
               (cif-row counts w (fx+ k 1) 1 causes (f64/ (f64- s next) (f64 de)))))))))
 
   ;; Returns rows [time, survival-any-cause, CIF_1, ..., CIF_k]; status zero denotes censoring.
@@ -149,11 +163,12 @@
       (r/Err "survival: invalid competing risks inputs")
       (let* ((size (f64-vec-len ts))
              (o (c/time-order ts (c/limits-cap limits)))
-             (nr (count-steps ts e o 0 size 0))
+             (st (sorted-times ts o 0 size (f64-vec-make size 0.0))) (se (sorted-codes e o 0 size (i64-vec-make size 0)))
+             (nr (count-steps st se 0 size 0))
              (lanes (fx* nr (fx+ causes 2)))
              (scratch (fx* 2 causes)))
         (if (fx> (fx+ lanes scratch) (c/limits-cap limits)) (r/Err "survival: incidence table exceeds workspace budget")
-          (r/Ok (copy-cif (aj-loop ts e o causes size 0 scratch 1.0 (f64-vec-make (fx+ scratch lanes) 0.0))
+          (r/Ok (copy-cif (aj-loop st se causes size 0 scratch 1.0 (f64-vec-make (fx+ scratch lanes) 0.0))
             (f64-vec-make lanes 0.0) scratch 0 lanes))))))
 
   ;; Rejects invalid group codes without narrowing packed full-width lanes.
@@ -161,18 +176,18 @@
     (or (fx= i size) (let ((x (i64-vec-ref g i)))
                        (and (<= 0 x) (< x k) (valid-groups? g (fx+ i 1) size k)))))
 
-  ;; Copies the small group-count slab before modifying the risk set.
-  (def- copy-risk ((v i64-vec) (out !i64-vec) (i i64) (k i64)) -> !i64-vec
-    (if (fx= i k) out (copy-risk v (i64-vec-set out i (i64-vec-ref v i)) (fx+ i 1) k)))
+  ;; Zeroes lanes [i, k) of a small count slab.
+  (def- clear-counts ((v !i64-vec) (i i64) (k i64)) -> !i64-vec
+    (if (fx>= i k) v (clear-counts (i64-vec-set v i 0) (fx+ i 1) k)))
 
-  ;; Advances risk-set counts only after the time's test contribution is accumulated.
-  (def- remove-risk ((g i64-vec) (o i64-vec) (i i64) (end i64) (risk !i64-vec)) -> !i64-vec
+  ;; Advances risk-set counts in place (sorted group codes) only after the time's test contribution is accumulated.
+  (def- remove-risk ((g i64-vec) (i i64) (end i64) (risk !i64-vec)) -> !i64-vec
     (if (fx= i end) risk
-      (let* ((k (i64-vec-ref g (i64-vec-ref o i))) (v (i64-vec-ref risk k)))
-        (remove-risk g o (fx+ i 1) end (i64-vec-set risk k (fx- v 1))))))
+      (let* ((k (i64-vec-ref g i)) (v (i64-vec-ref risk k)))
+        (remove-risk g (fx+ i 1) end (i64-vec-set risk k (fx- v 1))))))
 
   ;; Accumulates a conditional covariance row, forming the diagonal complement from counts.
-  (def- lr-cov ((out !f64-vec) (risk i64-vec) (p i64) (row i64) (j i64) (frac f64) (den f64) (scale f64)) -> !f64-vec
+  (def- lr-cov ((out !f64-vec) (risk &i64-vec) (p i64) (row i64) (j i64) (frac f64) (den f64) (scale f64)) -> !f64-vec
     (if (fx= j p) out
       (let* ((idx (cv-index p row j)) (nj (f64 (i64-vec-ref risk j)))
              (x (if (fx= j row) (f64- den nj) (f64- 0.0 nj)))
@@ -180,7 +195,7 @@
         (lr-cov (f64-vec-set out idx (f64+ (f64-vec-ref out idx) v)) risk p row (fx+ j 1) frac den scale))))
 
   ;; Forms the observed-minus-expected numerator in exact integer-valued f64 before dividing.
-  (def- lr-add ((out !f64-vec) (risk i64-vec) (event i64-vec) (p i64) (j i64)
+  (def- lr-add ((out !f64-vec) (risk &i64-vec) (event &i64-vec) (p i64) (j i64)
                 (den f64) (de f64) (w f64) (scale f64)) -> !f64-vec
     (if (fx= j p) out
       (let* ((nj (f64 (i64-vec-ref risk j))) (frac (f64/ nj den))
@@ -196,22 +211,22 @@
            (f64* (if (f64= rho 0.0) 1.0 (m/pow s rho)) (if (f64= gam 0.0) 1.0 (m/pow (f64- 1.0 s) gam))))
           (t 1.0)))
 
-  ;; Accumulates all event-time contrasts with simultaneous event/censor handling.
-  (def- lr-loop ((ts f64-vec) (e i64-vec) (g i64-vec) (o i64-vec) (i i64) (size i64) (k i64) (p i64)
-                 (risk i64-vec) (kind sym) (rho f64) (gam f64) (s f64) (pet f64) (out !f64-vec)) -> f64-vec
+  ;; Accumulates all event-time contrasts with simultaneous event/censor handling over sorted times, statuses and
+  ;; groups, keeping the group risk counts and the block's event tally ev in place.
+  (def- lr-loop ((ts f64-vec) (e i64-vec) (g i64-vec) (i i64) (size i64) (k i64) (p i64)
+                 (risk !i64-vec) (ev !i64-vec) (kind sym) (rho f64) (gam f64) (s f64) (pet f64) (out !f64-vec)) -> f64-vec
     (if (fx= i size) out
-      (let* ((tm (f64-vec-ref ts (i64-vec-ref o i))) (end (c/block-end ts o (fx+ i 1) size tm))
-             (de (f64 (deaths e o i end 0))) (den (f64 (fx- size i)))
+      (let* ((tm (f64-vec-ref ts i)) (end (run-end ts (fx+ i 1) size tm))
+             (de (f64 (deaths e i end 0))) (den (f64 (fx- size i)))
              (next (f64* s (f64- 1.0 (f64/ de den))))
-             (np (f64* pet (f64- 1.0 (f64/ de (f64+ den 1.0)))))
-             (remaining (remove-risk g o i end (copy-risk risk (i64-vec-make k 0) 0 k))))
+             (np (f64* pet (f64- 1.0 (f64/ de (f64+ den 1.0))))))
         (if (or (f64= de 0.0) (f64= de den))
-          (lr-loop ts e g o end size k p remaining kind rho gam next np out)
+          (lr-loop ts e g end size k p (remove-risk g i end risk) ev kind rho gam next np out)
           (let* ((w (weight kind den s np rho gam))
                  (scale (f64* (n/square w) (f64* de (f64/ (f64- den de) (f64- den 1.0)))))
-                 (event (tally g e o i end t (i64-vec-make k 0)))
-                 ((next-out !f64-vec) (lr-add out risk event p 0 den de w scale)))
-            (lr-loop ts e g o end size k p remaining kind rho gam next np next-out))))))
+                 ((tl !i64-vec) (tally g e i end t (clear-counts ev 0 k)))
+                 ((next-out !f64-vec) (lr-add out risk tl p 0 den de w scale)))
+            (lr-loop ts e g end size k p (remove-risk g i end risk) tl kind rho gam next np next-out))))))
 
   ;; Computes a packed matrix element offset for the Schur complement.
   (def- cv-index ((p i64) (i i64) (j i64)) -> i64 (fx+ p (fx+ (fx* i p) j)))
@@ -315,7 +330,10 @@
                     (c/valid-data? ts e 1 t limits) (fx= size (i64-vec-len g)) (valid-groups? g 0 size k)))
         (r/Err "survival: invalid logrank inputs")
         ;; For two groups one independent score and its variance suffice; larger tests retain every group first.
-        (let* ((o (c/time-order ts (c/limits-cap limits))) (risk (tally g e o 0 size nil (i64-vec-make k 0)))
+        (let* ((o (c/time-order ts (c/limits-cap limits)))
+               (st (sorted-times ts o 0 size (f64-vec-make size 0.0))) (se (sorted-codes e o 0 size (i64-vec-make size 0)))
+               (sg (sorted-codes g o 0 size (i64-vec-make size 0)))
+               ((risk !i64-vec) (tally sg se 0 size nil (i64-vec-make k 0)))
                (p (if (fx= k 2) 1 k)) (lanes (fx* p (fx+ p 1)))
-               (v (lr-loop ts e g o 0 size k p risk kind rho gam 1.0 1.0 (f64-vec-make lanes 0.0))))
+               (v (lr-loop st se sg 0 size k p risk (i64-vec-make k 0) kind rho gam 1.0 1.0 (f64-vec-make lanes 0.0))))
           (lr-finish v p))))))

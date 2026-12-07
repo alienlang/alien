@@ -9,7 +9,8 @@
        (xae-test-t18b-eff-errors)
        (xae-test-t18b-dyn-rt)
        (xae-test-t18b-dyn-diamond)
-       (xae-test-t18b-dyn-errors)))
+       (xae-test-t18b-dyn-errors)
+       (xae-test-t18b-dyn-opacity)))
 
 ;; Suite 20 part 1: effect-polymorphic traits, concrete & parameterized :where impls, effect normal form,
 ;; callback effect parameters, default methods, supertraits, and module-qualified effect traits.
@@ -180,10 +181,12 @@
        (def total ((xs (list (dyn (Source !fs)))) (k str) (acc i64)) -> i64 !fs
          (if (null xs) acc
            (total (cdr xs) k (+ acc (len (or (read-key (car xs) k) \"\"))))))
+       (def raw-len ((x any)) -> i64 (len x))
+       (def raw-at ((x any) (i i64)) -> any (at x i))
        (let* ((d1 (pack-dyn (Source !fs) (make-Mem (map \"k\" \"abc\"))))
               (d2 (pack-dyn (Source !fs) (make-Disk \"/tmp\")))
               (tot (total (list d1 d2) \"k\" 0)))
-         (list tot (len d1) (at d1 0) (format-sexp d1)))"
+         (list tot (raw-len d1) (raw-at d1 0) (format-sexp d1)))"
       (list 9 3 (sym "__struct_ dyn:source") "#(|__struct_ dyn:source| #(__struct_mem #<map:1>) #<fn>)")
       (xae-make-env))
     (xae-assert-run "t18b-dyn-assoc-default-generic-mod"
@@ -250,13 +253,15 @@
      (impl (B Val) (def mb ((x Val)) -> i64 (+ (Val-v x) 20)))
      (impl (C Val) (def mc ((x Val)) -> i64 (+ (Val-v x) 3)))
      (impl (A Val) (def ma ((x Val)) -> i64 (+ (Val-v x) 1000)))
+     (def raw-len ((x any)) -> i64 (len x))
+     (def raw-at ((x any) (i i64)) -> any (at x i))
      (let ((d (pack-dyn A (make-Val 1))))
-       (list (len d)
+       (list (raw-len d)
              (ma d) (mb d) (md d) (mc d)
-             (funcall (at d 2) d)
-             (funcall (at d 3) d)
-             (funcall (at d 4) d)
-             (funcall (at d 5) d)))"
+             (funcall (raw-at d 2) d)
+             (funcall (raw-at d 3) d)
+             (funcall (raw-at d 4) d)
+             (funcall (raw-at d 5) d)))"
     (list 6 1001 21 101 4 1001 21 101 4)
     (xae-make-env)))
 
@@ -381,4 +386,73 @@
     (xae-assert-err-msg "t18b-dyn-reserved-struct-name"
       "(struct dyn (x i64))"
       "Struct error: invalid type name dyn"
+      (xae-make-env))))
+
+;; Suite 20 part 6: static (dyn Trait) opacity checks on builtins, type patterns, record patterns, and legal container storage.
+(def xae-test-t18b-dyn-opacity () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-err-msg "t18b-dyn-opaque-at"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> any (at d 1)) 0"
+      "Type error in f: dyn values are opaque; call a trait method of show"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-opaque-vec-ref-len-equal-put-vec-set"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> i64 (len d)) 0"
+      "Type error in f: dyn values are opaque; call a trait method of show"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-opaque-equal"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((a (dyn Show)) (b (dyn Show))) -> bool (equal a b)) 0"
+      "Type error in f: dyn values are opaque; call a trait method of show"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-opaque-vec-set-target"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> any (vec-set d 0 1)) 0"
+      "Type error in f: dyn values are opaque; call a trait method of show"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-opaque-put-key"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> any (put (map) d 1)) 0"
+      "Type error in f: dyn values are opaque; call a trait method of show"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-opaque-tpat-vec"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> i64 (match d ((: v vec) 1) (_ 0))) 0"
+      "Type error in f: dyn values are opaque; call a trait method of show"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-opaque-rec-pat"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> i64 (match d ((record (:a x)) x) (_ 0))) 0"
+      "can never match struct: dyn:show"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-opaque-tpat-dyn"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((v any)) -> i64 (match v ((: d (dyn Show)) 1) (_ 0))) 0"
+      "Match error: type pattern cannot test (dyn show); call a trait method instead"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-opaque-pvec-ref"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((pv (pvec (dyn Show)))) -> i64 (len (pvec-ref pv 0))) 0"
+      "Type error in f: dyn values are opaque; call a trait method of show"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-opaque-nested-cons"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((xs (list (dyn Show)))) -> i64 (match xs ((cons (: v vec) _) 1) (_ 0))) 0"
+      "Type error in f: dyn values are opaque; call a trait method of show"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-opaque-nested-rec"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((r (record (:d (dyn Show))))) -> i64 (match r ((record (:d (: v vec))) 1) (_ 0))) 0"
+      "Type error in f: dyn values are opaque; call a trait method of show"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-opaque-veclit-pat"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> i64 (match d (#(a b c) 1) (_ 0))) 0"
+      "Type error in f: dyn values are opaque; call a trait method of show"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-opaque-veclit-forged-tag"
+      "(trait (Show s) (sv ((x s)) -> i64)) (def f ((d (dyn Show))) -> i64 (match d (#(|__struct_ dyn:show| _ _) 1) (_ 0))) 0"
+      "Type error: dyn values are built only by pack-dyn"
+      (xae-make-env))
+    (xae-assert-run "t18b-dyn-store-in-containers-ok"
+      "(trait (Show s) (sv ((x s)) -> i64))
+       (struct Box (n i64))
+       (impl (Show Box) (def sv ((x Box)) -> i64 (Box-n x)))
+       (def run () -> i64
+         (let* ((d (pack-dyn Show (make-Box 7)))
+                (m (put (map \"k\" d) \"k2\" d))
+                (v (vec-set (vec d) 0 d))
+                (xs (list d)))
+           (+ (sv (car xs)) (+ (sv (at v 0)) (sv (get-or m \"k2\" d))))))
+       (run)"
+      21
       (xae-make-env))))

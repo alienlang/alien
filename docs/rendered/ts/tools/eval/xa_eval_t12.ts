@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 267 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 268 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -667,7 +667,12 @@ export function xaeT12PredsFor(texpr: unknown, smap: unknown, tpset: unknown, to
   } else {
     const r = xaeT12RefineOf(texpr, smap, tpset);
     if ((r === null)) {
-      return xaeT15RecRefinePreds(texpr, smap, tpset, to_2);
+      const rp = xaeT15RecRefinePreds(texpr, smap, tpset, to_2);
+      if ((rp === null)) {
+        return xaeT12eCtrPredsFor(texpr, smap, tpset, to_2, new Map());
+      } else {
+        return rp;
+      }
     } else {
       return xaeT12LvlPreds(tail(r), head(r), to_2, null);
     }
@@ -3047,11 +3052,35 @@ export function xaeT12AliasPart(rawt: unknown, smap: unknown, tpset: unknown, to
     const r = ((symbolp(rawt) && (!(rawt === null))) ? xaeT12RefineOf(rawt, smap, tpset) : ((pairp(rawt) && al_truthy(xaeT12RefineP(rawt, smap, tpset))) ? xaeT12RefineOf(head(rawt), smap, tpset) : null));
     if ((!(r === null))) {
       return xaeT12LvlLets(tail(r), head(r), to_2, null, null);
+    } else if ((!(al_equal(xaeT12RecalName(rawt, smap, tpset), "")))) {
+      return xaeT12RecAliasPart(rawt, smap, tpset, to_2);
     } else if ((symbolp(rawt) && (!(rawt === null)))) {
       return xaeT12CtrAliasPart(rawt, smap, tpset, to_2);
     } else {
       return null;
     }
+  }
+}
+
+/**
+ * Every field predicate of the record a record alias names (`(type E (record (:port Pos)))` or
+ * `(type E (record (:port (i64 p (pos-p p)))))`, chained or generic), inline field specs included, plus any
+ * alias-contributed predicates of a generic record alias's type arguments. Mirrors `xae-t12-ctr-alias-part`.
+ */
+export function xaeT12RecAliasPart(rawt: unknown, smap: unknown, tpset: unknown, to_2: unknown): unknown {
+  const nm = xaeT12RecalName(rawt, smap, tpset);
+  const rhs = (al_equal(nm, "") ? null : xaeT12RecalRhs(nm, smap, 0n));
+  const arec = (al_equal(nm, "") ? null : xaeLookupAlias(nm, smap));
+  const rtps = (((!(arec === null)) && pairp(al_at(arec, 0n))) ? xaeTparamSet(al_at(arec, 0n), tpset) : tpset);
+  const own = (
+    (rhs === null)
+      ? null
+      : xaeT12CtrFullParts([rhs], smap, rtps, to_2, null, mapPut(new Map(), nm, true), 0n)
+  );
+  if (pairp(rawt)) {
+    return append(own, xaeT12AliasParts(tail(rawt), smap, tpset, to_2, null));
+  } else {
+    return own;
   }
 }
 
@@ -3075,19 +3104,22 @@ export function xaeT12CtrAliasPart(rawt: unknown, smap: unknown, tpset: unknown,
 }
 
 /**
- * The target the non-generic alias `nm` declares, followed through plain alias chains (16 hops), when it is a container
- * or a nullable container whose elements may be refined; nil otherwise.
+ * The target the non-generic alias `nm` declares, followed through plain and nullable alias chains (16 hops), when it
+ * is a container or a nullable container whose elements may be refined; nil otherwise.
  */
 export function xaeT12CtrAliasRhs(nm: string, smap: unknown, n: bigint): unknown {
   const arec = ((n > 16n) ? null : xaeLookupAlias(nm, smap));
   if (((arec === null) || (!(al_at(arec, 0n) === null)))) {
     return null;
-  } else if (pairp(xaeT12CtrRefElems(xaeT12UnwrapOpt(al_at(arec, 1n)), smap))) {
-    return al_at(arec, 1n);
-  } else if ((symbolp(al_at(arec, 1n)) && (!(al_at(arec, 1n) === null)))) {
-    return xaeT12CtrAliasRhs(stringDowncase(al_str(al_at(arec, 1n))), smap, al_wrap((n + 1n)));
   } else {
-    return null;
+    const u = xaeT12UnwrapOpt(al_at(arec, 1n));
+    if (pairp(xaeT12CtrRefElems(u, smap))) {
+      return al_at(arec, 1n);
+    } else if ((symbolp(u) && (!(u === null)))) {
+      return xaeT12CtrAliasRhs(stringDowncase(al_str(u)), smap, al_wrap((n + 1n)));
+    } else {
+      return null;
+    }
   }
 }
 
@@ -3105,14 +3137,37 @@ export function xaeT12CtrFullParts(todo: unknown, smap: unknown, tpset: unknown,
     if ((symbolp(u) && (!(u === null)))) {
       const nm = stringDowncase(al_str(u));
       const r = xaeT12RefineOf(u, smap, tpset);
-      const crhs = ((seen.has(nm) || tpset.has(nm)) ? null : xaeT12CtrAliasRhs(nm, smap, 0n));
+      const rnm = (((!(r === null)) || seen.has(nm)) ? "" : xaeT12RecalName(u, smap, tpset));
+      const crhs = (
+        ((!(r === null)) || (!(al_equal(rnm, ""))) || seen.has(nm) || tpset.has(nm))
+          ? null
+          : xaeT12CtrAliasRhs(nm, smap, 0n)
+      );
       if ((!(r === null))) {
         return xaeT12CtrFullParts(rest, smap, tpset, to_2, append(acc, xaeT12LvlLets(tail(r), head(r), to_2, null, null)), seen, al_wrap((n + 1n)));
+      } else if ((!(al_equal(rnm, "")))) {
+        const arec = xaeLookupAlias(rnm, smap);
+        const rtps = (((!(arec === null)) && pairp(al_at(arec, 0n))) ? xaeTparamSet(al_at(arec, 0n), tpset) : tpset);
+        const acc1 = xaeT12CtrFullParts([xaeT12RecalRhs(rnm, smap, 0n)], smap, rtps, to_2, acc, mapPut(seen, rnm, true), al_wrap((n + 1n)));
+        return xaeT12CtrFullParts(rest, smap, tpset, to_2, acc1, mapPut(seen, rnm, true), al_wrap((n + 1n)));
       } else if ((!(crhs === null))) {
         return xaeT12CtrFullParts(cons(crhs, rest), smap, tpset, to_2, acc, mapPut(seen, nm, true), al_wrap((n + 1n)));
       } else {
         return xaeT12CtrFullParts(rest, smap, tpset, to_2, acc, seen, al_wrap((n + 1n)));
       }
+    } else if ((!(al_equal(xaeT12RecalName(u, smap, tpset), "")))) {
+      const rnm = xaeT12RecalName(u, smap, tpset);
+      const acc1 = (
+        seen.has(rnm)
+          ? acc
+          : (() => {
+            const arec = xaeLookupAlias(rnm, smap);
+            const rtps = (((!(arec === null)) && pairp(al_at(arec, 0n))) ? xaeTparamSet(al_at(arec, 0n), tpset) : tpset);
+            return xaeT12CtrFullParts([xaeT12RecalRhs(rnm, smap, 0n)], smap, rtps, to_2, acc, mapPut(seen, rnm, true), al_wrap((n + 1n)));
+          })()
+      );
+      const acc2 = (pairp(u) ? append(acc1, xaeT12AliasParts(tail(u), smap, tpset, to_2, null)) : acc1);
+      return xaeT12CtrFullParts(rest, smap, tpset, to_2, acc2, mapPut(seen, rnm, true), al_wrap((n + 1n)));
     } else if (al_truthy(xaeT12RefineP(u, smap, tpset))) {
       return xaeT12CtrFullParts(cons(head(u), rest), smap, tpset, to_2, append(acc, xaeT12LvlLets(tail(tail(u)), stringDowncase(al_str(head(tail(u)))), to_2, null, null)), seen, al_wrap((n + 1n)));
     } else if (pairp(xaeT12CtrRefElems(u, smap))) {
@@ -4172,7 +4227,16 @@ export function xaeT12ScPushSig(m: unknown, env: unknown, stk: unknown, smap: un
 export function xaeT12ScChkNode(x: unknown, hs: string, env: unknown, smap: unknown): unknown {
   const tps = tail(env);
   if (al_equal(hs, "lambda")) {
-    return xaeT12ScChkSig(xaeT12NthOr(1n, x), xaeT12Tail(2n, x), smap, tps, 3n);
+    const ps = xaeT12NthOr(1n, x);
+    const rest = xaeT12Tail(2n, x);
+    const locals = xaeT12FvAddNames(ps, head(env));
+    xaeT12ScChkSig(ps, rest, smap, tps, 3n);
+    xaeT12HyChkBinders(ps, locals, smap, tps, "lambda");
+    if (al_truthy(xaeT12ArrowP(rest))) {
+      return xaeT12HyChkRet(head(tail(rest)), mapPut(locals, "__xa_lrr", true), smap, tps, "lambda");
+    } else {
+      return true;
+    }
   } else if ((al_equal(hs, "let") || al_equal(hs, "par-let"))) {
     return xaeT12ScChkLet(xaeT12NthOr(1n, x), hs, head(env), smap, tps);
   } else if (al_equal(hs, "let*")) {
@@ -4425,17 +4489,24 @@ export function xaeT12RecalName(u: unknown, smap: unknown, tpset: unknown): stri
   }
 }
 
-/** The record form alias `nm` declares, followed through plain alias chains (16 hops) and as written, or nil. */
+/**
+ * The record form alias `nm` declares, followed through plain and (for 0-arity aliases) nullable alias chains (16 hops)
+ * and as written, or nil.
+ */
 export function xaeT12RecalRhs(nm: string, smap: unknown, n: bigint): unknown {
   const arec = ((n > 16n) ? null : xaeLookupAlias(nm, smap));
   if ((arec === null)) {
     return null;
-  } else if (al_truthy(xaeT15RecordFormP(al_at(arec, 1n)))) {
-    return al_at(arec, 1n);
-  } else if ((symbolp(al_at(arec, 1n)) && (!(al_at(arec, 1n) === null)))) {
-    return xaeT12RecalRhs(stringDowncase(al_str(al_at(arec, 1n))), smap, al_wrap((n + 1n)));
   } else {
-    return null;
+    const rhs = al_at(arec, 1n);
+    const u = ((al_at(arec, 0n) === null) ? xaeT12UnwrapOpt(rhs) : rhs);
+    if (al_truthy(xaeT15RecordFormP(u))) {
+      return u;
+    } else if ((symbolp(u) && (!(u === null)))) {
+      return xaeT12RecalRhs(stringDowncase(al_str(u)), smap, al_wrap((n + 1n)));
+    } else {
+      return null;
+    }
   }
 }
 
@@ -4454,18 +4525,21 @@ export function xaeT12CtralName(u: unknown, smap: unknown, tpset: unknown): stri
 
 /**
  * The container or nullable `(? T)` form the non-generic alias `nm` declares (`xae-t12-ctr-form-p`), followed through
- * plain alias chains (16 hops) and as written, or nil: the targets of the compiler's container alias table.
+ * plain and nullable alias chains (16 hops) and as written, or nil: the targets of the compiler's container alias table.
  */
 export function xaeT12CtralRhs(nm: string, smap: unknown, n: bigint): unknown {
   const arec = ((n > 16n) ? null : xaeLookupAlias(nm, smap));
   if (((arec === null) || (!(al_at(arec, 0n) === null)))) {
     return null;
-  } else if (al_truthy(xaeT12CtrFormP(al_at(arec, 1n), smap))) {
-    return al_at(arec, 1n);
-  } else if ((symbolp(al_at(arec, 1n)) && (!(al_at(arec, 1n) === null)))) {
-    return xaeT12CtralRhs(stringDowncase(al_str(al_at(arec, 1n))), smap, al_wrap((n + 1n)));
   } else {
-    return null;
+    const u = xaeT12UnwrapOpt(al_at(arec, 1n));
+    if (al_truthy(xaeT12CtrFormP(al_at(arec, 1n), smap))) {
+      return al_at(arec, 1n);
+    } else if ((symbolp(u) && (!(u === null)))) {
+      return xaeT12CtralRhs(stringDowncase(al_str(u)), smap, al_wrap((n + 1n)));
+    } else {
+      return null;
+    }
   }
 }
 

@@ -1001,6 +1001,7 @@
                (will-run (or (not (null (get opts "run")))
                              (and (get opts "acr") (null destination))))
                (emit-ok (cond
+                          ((get opts "check-only") nil)
                           ((get opts "json") (not will-run))
                           ((and (get opts "acr") (null destination)) nil)
                           (t t)))
@@ -1039,7 +1040,17 @@
                 ((and (not (null staged-file)) (not (fx= brc 0)))
                  (let ((_ (xa-try (lambda () (sys-unlink staged-file))))) nil))
                 (t nil))
-              rc)))))))
+              (if (and (fx= rc 0) (get opts "check-only")) (xac-emit-check-ok opts t0) rc))))))))
+
+;; Report a successful --check-only compile (every front-end and back-end check passed; no artifact kept).
+(def- xac-emit-check-ok ((opts xac-Opts) (t0 i64)) -> i64 !io
+  (let ((src (or (get opts "orig-file") (get opts "file") (get opts "manifest") ""))
+        (ms (xac-format-ms (- (sys-time-ns) t0))))
+    (progn
+      (if (get opts "json")
+        (print (cat "{\"ok\":true,\"stage\":\"check\",\"file\":" (xac-json-str src) ",\"ms\":" ms "}"))
+        (print (cat "Checked " src " (no errors, no artifact) in " ms " ms")))
+      0)))
 
 ;; Remove the temporary optimized source file and temp directory produced by alien-opt.
 (def xac-cleanup-opt-pair ((opt-pair any)) (!fs !exec !try)

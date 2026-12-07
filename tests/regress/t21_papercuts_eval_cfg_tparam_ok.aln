@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; T21 eval parity (T18D-2): a generic type parameter named Cfg shadows a record alias of the same name.
+
+;; Positive integer predicate.
+(def pos-p ((p i64)) -> bool (> p 0))
+
+(type Pos (i64 p (pos-p p)))
+(type Cfg (record (:port Pos)))
+
+;; Generic identity whose type parameter Cfg must not expand to the record alias Cfg.
+(def (id Cfg) ((x Cfg) (pos-p i64)) -> Cfg x)
+
+;; Entry point calling id with a fixnum.
+(def main () -> i64 (id 42 0))

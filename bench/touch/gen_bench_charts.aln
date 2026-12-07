@@ -97,18 +97,18 @@
            (bw-x10 (/ (* 354 (barrow-pct-x10 r)) 100))
            (bar-c (bar-color (barrow-accent r) dark))
            (row-svg
-             (cat "  <text x=\"16.0\" y=\"" (str y) ".0\" font-size=\"13.0\" font-weight=\"" lbl-w
+             (cat "  <text x=\"16.0\" y=\"" (str y) ".0\" font-size=\"14.5\" font-weight=\"" lbl-w
                   "\" fill=\"" lbl-fill "\">" (svg-esc (barrow-label r)) "</text>\n"
-                  "  <text x=\"370.0\" y=\"" (str y) ".0\" text-anchor=\"end\" font-size=\"13.0\" font-weight=\"700\" fill=\""
+                  "  <text x=\"370.0\" y=\"" (str y) ".0\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\""
                   val-fill "\">" (svg-esc (barrow-val-txt r)) "</text>\n"
-                  "  <rect x=\"16.0\" y=\"" (str (+ y 6)) ".0\" width=\"354.0\" height=\"10.0\" rx=\"4\" fill=\"" trk-fill "\"/>\n"
-                  "  <rect x=\"16.0\" y=\"" (str (+ y 6)) ".0\" width=\"" (fmt-dec1 bw-x10)
+                  "  <rect x=\"16.0\" y=\"" (str (+ y 8)) ".0\" width=\"354.0\" height=\"10.0\" rx=\"4\" fill=\"" trk-fill "\"/>\n"
+                  "  <rect x=\"16.0\" y=\"" (str (+ y 8)) ".0\" width=\"" (fmt-dec1 bw-x10)
                   "\" height=\"10.0\" rx=\"4\" fill=\"" bar-c "\"/>\n")))
-      (render-rows (cdr rs) (+ y 38) dark (cat acc row-svg)))))
+      (render-rows (cdr rs) (+ y 42) dark (cat acc row-svg)))))
 
 (def- render-card ((sp ChartSpec) (dark bool)) -> str
   (let* ((n (len (chartspec-rows sp)))
-         (h (+ 78 (* n 38)))
+         (h (+ 84 (* n 42)))
          (bg (if dark "#161b22" "#f6f8fa"))
          (bd (if dark "#30363d" "#d0d7de"))
          (fg (if dark "#f0f6fc" "#1f2328"))
@@ -123,84 +123,89 @@
          "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>\n"
          "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" (str (- h 4))
          ".0\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
-         "  <text x=\"16.0\" y=\"28.0\" font-size=\"15.5\" font-weight=\"700\" fill=\"" fg "\">" title "</text>\n"
-         "  <text x=\"16.0\" y=\"46.0\" font-size=\"12.0\" fill=\"" subc "\">" sub "</text>\n"
-         (render-rows (chartspec-rows sp) 72 dark "")
+         "  <text x=\"16.0\" y=\"30.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"" fg "\">" title "</text>\n"
+         "  <text x=\"16.0\" y=\"50.0\" font-size=\"13.0\" fill=\"" subc "\">" sub "</text>\n"
+         (render-rows (chartspec-rows sp) 78 dark "")
          "</svg>\n")))
 
 (def- build-specs (doc) -> (list ChartSpec)
   (let* ((ios (jget doc "live_device_ios_26"))
          (and15 (jget doc "live_device_android_15"))
          (eng (jget doc "engine_workloads_w1_to_w5"))
-         (m4 (jget (jget doc "direct_arm64_aot") "milestone_4_regabi_inline"))
-         (m4u (jget m4 "apple_silicon_m1_5run_median_us"))
-         ;; Chart 1: Live Device Hot Reload Speed (ms, lower is faster; bar = relative wait)
+         (m5 (jget (jget doc "direct_arm64_aot") "milestone_5_stubs_rodata"))
+         (m5u (jget m5 "apple_silicon_m1_5run_median_us"))
+         ;; Chart 1: Live Device Hot Reload Speed (ms, lower wins)
          (and-rel (jnum-x100 (jget and15 "alien_hot_reload_ms")))
          (and-nat (jnum-x10 (jget and15 "native_android_total_ms")))
+         (and-x (jnum-x10 (jget and15 "reload_speedup_vs_native_android")))
          (ios-rel (jnum-x100 (jget ios "alien_hot_reload_ms")))
          (ios-core (jnum-x100 (jget ios "alien_core_diff_reload_ms")))
          (ios-sw (jnum-x10 (jget ios "swiftui_total_ms")))
+         (ios-x (jnum-x10 (jget ios "reload_speedup_vs_swiftui")))
          (c1 (make-chartspec "touch-1"
-               "Live Device Hot Reload (ms, lower wins)"
-               "State-preserving diff reload vs native rebuild"
+               "Live Device Hot Reload (ms)"
+               "Diff reload vs native rebuild (lower wins)"
                "Live Android 15 and iPhone 17 Pro iOS 26.2 differential hot reload vs Native Android and SwiftUI."
                (list
-                 (make-barrow "Android 15 AlienTouch" (cat (fmt-dec2 and-rel) " ms (4,780x)") 40 "teal")
-                 (make-barrow "iOS 26.2 Core Diff" (cat (fmt-dec2 ios-core) " ms (735 B)") 35 "teal")
-                 (make-barrow "iOS 26.2 AlienTouch" (cat (fmt-dec2 ios-rel) " ms (225x)") 55 "teal")
-                 (make-barrow "iOS 26.2 SwiftUI" (cat (fmt-dec1 ios-sw) " ms (lost state)") (clamp-pct ios-sw and-nat) "amber")
-                 (make-barrow "Android 15 Native" (cat (fmt-dec1 and-nat) " ms (lost state)") 1000 "rose"))))
+                 (make-barrow "Android 15 Alien" (cat (fmt-dec2 and-rel) " ms (" (fmt-dec1 and-x) "x)") 40 "teal")
+                 (make-barrow "iOS Core Diff" (cat (fmt-dec2 ios-core) " ms (735 B)") 35 "teal")
+                 (make-barrow "iOS 26.2 Alien" (cat (fmt-dec2 ios-rel) " ms (" (fmt-dec1 ios-x) "x)") 55 "teal")
+                 (make-barrow "iOS SwiftUI" (cat (fmt-dec1 ios-sw) " ms (reset)") (clamp-pct ios-sw and-nat) "amber")
+                 (make-barrow "Android Native" (cat (fmt-dec1 and-nat) " ms (reset)") 1000 "rose"))))
          ;; Chart 2: Live 10K-Photo Feed Scroll & Gesture p50 (us, 16,667 us = 60 FPS)
          (ig (jnum-x10 (jget ios "alien_touch_p50_us")))
          (is (jnum-x10 (jget ios "alien_scroll_p50_us")))
          (ag (jnum-x10 (jget and15 "alien_touch_p50_us")))
          (as (jnum-x10 (jget and15 "alien_scroll_p50_us")))
          (c2 (make-chartspec "touch-2"
-               "Live 10K Feed Latency (us p50, lower wins)"
-               "iPhone 17 Pro & Android 15 vs 16.7 ms budget"
+               "Live 10K Feed Latency (us p50)"
+               "iPhone 17 Pro & Android 15 vs 16.7 ms frame"
                "Live 60 FPS scroll and pinch/heart gesture p50 latency on iOS 26.2 and Android 15."
                (list
-                 (make-barrow "iOS 26.2 Gesture p50" (cat (fmt-dec1 ig) " us (141x headroom)") (clamp-pct ig 10000) "teal")
-                 (make-barrow "Android 15 Gesture p50" (cat (fmt-dec1 ag) " us (75x headroom)") (clamp-pct ag 10000) "teal")
-                 (make-barrow "iOS 26.2 10K Scroll" (cat (fmt-dec1 is) " us (72x headroom)") (clamp-pct is 10000) "indigo")
-                 (make-barrow "Android 15 10K Scroll" (cat (fmt-dec1 as) " us (30x headroom)") (clamp-pct as 10000) "indigo"))))
-         ;; Chart 3: Direct Native ARM64 AOT Milestone 4 (Apple Silicon M1, zero clang)
-         (w1-m4 (jnum-x100 (jget (jget m4u "w1_flex500") "arm64_m4")))
-         (w1-c11 (jnum-x100 (jget (jget m4u "w1_flex500") "c11_o2")))
-         (w1-vm (jnum-x100 (jget (jget m4u "w1_flex500") "vm")))
-         (w2-m4 (jnum-x100 (jget (jget m4u "w2_diff1k") "arm64_m4")))
-         (w2-c11 (jnum-x100 (jget (jget m4u "w2_diff1k") "c11_o2")))
-         (ap-m4 (jnum-x100 (jget (jget m4u "alienpic_3screen") "arm64_m4")))
-         (ap-vm (jnum-x100 (jget (jget m4u "alienpic_3screen") "vm")))
+                 (make-barrow "iOS Gesture p50" (cat (fmt-dec1 ig) " us") (clamp-pct ig 10000) "teal")
+                 (make-barrow "iOS 10K Scroll" (cat (fmt-dec1 is) " us") (clamp-pct is 10000) "indigo")
+                 (make-barrow "Android Gesture" (cat (fmt-dec1 ag) " us") (clamp-pct ag 10000) "teal")
+                 (make-barrow "Android Scroll" (cat (fmt-dec1 as) " us") (clamp-pct as 10000) "indigo"))))
+         ;; Chart 3: Direct Native ARM64 AOT Milestone 5 (6/6 clean sweep vs Clang -O2 on Apple M1!)
+         (w1-m5 (jnum-x100 (jget (jget m5u "w1_flex500") "arm64_m5")))
+         (w1-c11 (jnum-x100 (jget (jget m5u "w1_flex500") "c11_o2")))
+         (w1-vm (jnum-x100 (jget (jget m5u "w1_flex500") "vm")))
+         (w2-m5 (jnum-x100 (jget (jget m5u "w2_diff1k") "arm64_m5")))
+         (w2-c11 (jnum-x100 (jget (jget m5u "w2_diff1k") "c11_o2")))
+         (ap-m5 (jnum-x100 (jget (jget m5u "alienpic_3screen") "arm64_m5")))
+         (ap-c11 (jnum-x100 (jget (jget m5u "alienpic_3screen") "c11_o2")))
          (c3 (make-chartspec "touch-3"
-               "Direct ARM64 AOT M4 on Apple M1 (us)"
-               "Zero-clang register-ABI codegen vs Clang -O2"
-               "Live Apple Silicon M1 5-run median execution latency of zero-clang ARM64 M4 vs Clang C11 -O2 and VM."
+               "Direct ARM64 AOT M5 on M1 (us)"
+               "6/6 clean sweep vs Clang -O2 (zero clang)"
+               "Live Apple Silicon M1 5-run median execution latency of zero-clang ARM64 M5 vs Clang C11 -O2."
                (list
-                 (make-barrow "W1 Direct ARM64 M4" (cat (fmt-dec2 w1-m4) " us (1.01x C11)") (clamp-pct w1-m4 w1-vm) "teal")
-                 (make-barrow "W1 Clang C11 -O2" (cat (fmt-dec2 w1-c11) " us") (clamp-pct w1-c11 w1-vm) "slate")
-                 (make-barrow "W1 AMBC VM" (cat (fmt-dec2 w1-vm) " us") 1000 "amber")
-                 (make-barrow "W2 Direct ARM64 M4" (cat (fmt-dec2 w2-m4) " us (beats C11)") (clamp-pct w2-m4 w1-vm) "teal")
-                 (make-barrow "W2 Clang C11 -O2" (cat (fmt-dec2 w2-c11) " us") (clamp-pct w2-c11 w1-vm) "slate")
-                 (make-barrow "AlienPic ARM64 M4" (cat (fmt-dec2 ap-m4) " us (1.40x VM)") (clamp-pct ap-m4 ap-vm) "teal"))))
-         ;; Chart 4: W1-W5 Engine Latency (alien-aot-release #1 across 5/5 vs V8 JIT)
+                 (make-barrow "AlienPic ARM64 M5" (cat (fmt-dec2 ap-m5) " us (1.05x C11)") (clamp-pct ap-m5 ap-c11) "teal")
+                 (make-barrow "AlienPic Clang -O2" (cat (fmt-dec2 ap-c11) " us") 1000 "slate")
+                 (make-barrow "W1 ARM64 M5" (cat (fmt-dec2 w1-m5) " us (beats C11)") (clamp-pct w1-m5 w1-vm) "teal")
+                 (make-barrow "W1 Clang -O2" (cat (fmt-dec2 w1-c11) " us") (clamp-pct w1-c11 w1-vm) "slate")
+                 (make-barrow "W2 ARM64 M5" (cat (fmt-dec2 w2-m5) " us (beats C11)") (clamp-pct w2-m5 w1-vm) "teal")
+                 (make-barrow "W2 Clang -O2" (cat (fmt-dec2 w2-c11) " us") (clamp-pct w2-c11 w1-vm) "slate"))))
+         ;; Chart 4: W1-W5 Engine Latency (alien-aot-release #1 across 5/5 vs V8 JIT & pure-JS V8)
          (e1-a (jnum-x10 (jget (jget (jget eng "w1") "alien-aot-release") "p50_us")))
          (e1-j (jnum-x10 (jget (jget (jget eng "w1") "js-boundary-v8-jit") "p50_us")))
          (e2-a (jnum-x10 (jget (jget (jget eng "w2") "alien-aot-release") "p50_us")))
          (e2-j (jnum-x10 (jget (jget (jget eng "w2") "js-boundary-v8-jit") "p50_us")))
+         (e3-a (jnum-x100 (jget (jget (jget eng "w3") "alien-aot-release") "p50_us")))
+         (e3-p (jnum-x100 (jget (jget (jget eng "w3") "pure-js-v8-jit") "p50_us")))
          (e4-a (jnum-x100 (jget (jget (jget eng "w4") "alien-aot-release") "p50_us")))
          (e4-j (jnum-x10 (jget (jget (jget eng "w4") "js-boundary-v8-jit") "p50_us")))
          (e5-a (jnum-x10 (jget (jget (jget eng "w5") "alien-aot-release") "p50_us")))
          (e5-j (jnum-x10 (jget (jget (jget eng "w5") "js-boundary-v8-jit") "p50_us")))
          (c4 (make-chartspec "touch-4"
-               "Engine W1-W5: AlienTouch AOT vs V8 JIT"
-               "alien-aot-release #1 on 5/5 (p50 us, lower wins)"
-               "AlienTouch AOT Release vs V8 JIT JS-boundary across W1-W5 engine workloads."
+               "Engine W1-W5: AlienTouch vs V8"
+               "alien-aot-release #1 on 5/5 (p50 us)"
+               "AlienTouch AOT Release #1 across W1-W5 engine workloads vs V8 JIT."
                (list
-                 (make-barrow "W1 500-Node AOT" (cat (fmt-dec1 e1-a) " us vs " (fmt-dec1 e1-j) " us V8") (clamp-pct e1-a e1-j) "teal")
-                 (make-barrow "W2 1K-Diff AOT" (cat (fmt-dec1 e2-a) " us vs " (fmt-dec1 e2-j) " us V8") (clamp-pct e2-a e2-j) "teal")
-                 (make-barrow "W4 10K-Bump AOT" (cat (fmt-dec2 e4-a) " us vs " (fmt-dec1 e4-j) " us V8") (clamp-pct e4-a (* e4-j 10)) "teal")
-                 (make-barrow "W5 60-Chat AOT" (cat (fmt-dec1 e5-a) " us vs " (fmt-dec1 e5-j) " us V8") (clamp-pct e5-a e5-j) "teal")))))
+                 (make-barrow "W1 500-Node" (cat (fmt-dec1 e1-a) " vs " (fmt-dec1 e1-j) " us") (clamp-pct e1-a e1-j) "teal")
+                 (make-barrow "W2 1K-Diff" (cat (fmt-dec1 e2-a) " vs " (fmt-dec1 e2-j) " us") (clamp-pct e2-a e2-j) "teal")
+                 (make-barrow "W3 10K-Lazy" (cat (fmt-dec2 e3-a) " vs " (fmt-dec2 e3-p) " us") (clamp-pct e3-a e3-p) "teal")
+                 (make-barrow "W4 10K-Bump" (cat (fmt-dec2 e4-a) " vs " (fmt-dec1 e4-j) " us") (clamp-pct e4-a (* e4-j 10)) "teal")
+                 (make-barrow "W5 60-Chat" (cat (fmt-dec1 e5-a) " vs " (fmt-dec1 e5-j) " us") (clamp-pct e5-a e5-j) "teal")))))
     (list c1 c2 c3 c4)))
 
 (def- emit-or-check ((sp ChartSpec) (out-dir str) (check-only bool)) -> i64 (!io !fs !fs-ro)

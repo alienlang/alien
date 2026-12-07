@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 346 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 347 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -835,6 +835,8 @@ fn xar_t15_map_record_items(xs: Val, f: Val) -> Val {
 fn xar_t15_subst(ty: Val, bs: Val) -> Val {
     if symbolp(ty) {
         al_map_get_or(bs, xar_t15_bind_key(ty), ty)
+    } else if al_truthy(&(xar_t15_quoted_p(ty))) {
+        ty
     } else if al_truthy(&(xar_t15_record_p(ty))) {
         cons(
             head(ty),
@@ -939,6 +941,13 @@ fn xar_t15_find_binding(xs: Val, name: Val) -> Val {
     }
 }
 
+/// True for a quoted singleton symbol type `'circle`: a literal that names no alias or type variable, even when it
+/// case-folds to an alias name (matching it as a reference recursed through `(type Circle (record (:kind 'circle)))`).
+// local
+fn xar_t15_quoted_p(x: Val) -> bool {
+    (pairp(x) && al_eq(head(x), sym("quote")))
+}
+
 /// Match checked constructor trees; nil is mismatch and a map is successful bindings.
 // local
 fn xar_t15_match(p: Val, actual: Val, vars: Val, bs: Val, st: Val) -> Val {
@@ -952,6 +961,12 @@ fn xar_t15_match(p: Val, actual: Val, vars: Val, bs: Val, st: Val) -> Val {
         None
     } else if (al_truthy(&(xar_t15_imprecise_p(a))) || p_2.is_none()) {
         bs
+    } else if (al_truthy(&(xar_t15_quoted_p(p_2))) || al_truthy(&(xar_t15_quoted_p(a)))) {
+        if (p_2 == a) {
+            bs
+        } else {
+            None
+        }
     } else if (symbolp(p_2) && vars.contains_key(xar_t15_bind_key(p_2))) {
         let k = xar_t15_bind_key(p_2);
         let old = bs.get(k);

@@ -430,6 +430,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private int textViewPoolCount = 0;
     private final AlienLayoutViewGroup[] boxPool = new AlienLayoutViewGroup[MAX_VIEW_POOL];
     private int boxPoolCount = 0;
+    private final ImageView[] imagePool = new ImageView[MAX_VIEW_POOL];
+    private int imagePoolCount = 0;
+    private final Button[] buttonPool = new Button[32];
+    private int buttonPoolCount = 0;
+    private final View[] spacerPool = new View[32];
+    private int spacerPoolCount = 0;
+    private final LruCache<String, MeasuredSize> measureTextCache = new LruCache<String, MeasuredSize>(256);
 
     private float density;
     private float fontScale;
@@ -507,6 +514,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
         this.density = newDensity;
         this.fontScale = newFontScale;
         this.scaledDensity = newDensity * newFontScale;
+        if (changed) {
+            measureTextCache.evictAll();
+        }
         return changed;
     }
 
@@ -1020,6 +1030,131 @@ public final class AndroidViewBackend implements AlienViewBackend {
         boxPool[boxPoolCount++] = vg;
     }
 
+    private ImageView obtainImageView() {
+        if (imagePoolCount > 0) {
+            ImageView iv = imagePool[--imagePoolCount];
+            imagePool[imagePoolCount] = null;
+            return iv;
+        }
+        ImageView iv = new ImageView(context);
+        iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        return iv;
+    }
+
+    private void recycleImageView(ImageView iv) {
+        if (imagePoolCount >= MAX_VIEW_POOL || iv.getParent() != null) {
+            return;
+        }
+        iv.setImageDrawable(null);
+        iv.clearColorFilter();
+        iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        iv.setOnClickListener(null);
+        iv.setClickable(false);
+        iv.setBackground(null);
+        iv.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        iv.setClipToOutline(false);
+        iv.setAlpha(1.0f);
+        iv.setZ(0f);
+        iv.setTranslationX(0f);
+        iv.setTranslationY(0f);
+        iv.setRotation(0f);
+        iv.setScaleX(1.0f);
+        iv.setScaleY(1.0f);
+        iv.setPivotX(0f);
+        iv.setPivotY(0f);
+        iv.setEnabled(true);
+        iv.setContentDescription(null);
+        iv.setAccessibilityDelegate(null);
+        iv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        iv.setOnTouchListener(null);
+        iv.setTag(null);
+        imagePool[imagePoolCount++] = iv;
+    }
+
+    private Button obtainButton() {
+        if (buttonPoolCount > 0) {
+            Button b = buttonPool[--buttonPoolCount];
+            buttonPool[buttonPoolCount] = null;
+            b.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
+            return b;
+        }
+        Button b = new Button(context);
+        b.setAllCaps(false);
+        b.setPadding(0, 0, 0, 0);
+        b.setMinWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumWidth(0);
+        b.setMinimumHeight(0);
+        b.setGravity(Gravity.CENTER);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
+        b.setIncludeFontPadding(true);
+        return b;
+    }
+
+    private void recycleButton(Button b) {
+        if (buttonPoolCount >= buttonPool.length || b.getParent() != null) {
+            return;
+        }
+        b.setOnClickListener(null);
+        b.setClickable(false);
+        b.setText("");
+        b.setTextColor(Color.BLACK);
+        b.setTypeface(Typeface.DEFAULT, Typeface.NORMAL);
+        b.setBackground(null);
+        b.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        b.setClipToOutline(false);
+        b.setAlpha(1.0f);
+        b.setZ(0f);
+        b.setTranslationX(0f);
+        b.setTranslationY(0f);
+        b.setRotation(0f);
+        b.setScaleX(1.0f);
+        b.setScaleY(1.0f);
+        b.setPivotX(0f);
+        b.setPivotY(0f);
+        b.setEnabled(true);
+        b.setContentDescription(null);
+        b.setAccessibilityDelegate(null);
+        b.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        b.setOnTouchListener(null);
+        b.setTag(null);
+        buttonPool[buttonPoolCount++] = b;
+    }
+
+    private View obtainSpacerView() {
+        if (spacerPoolCount > 0) {
+            View sp = spacerPool[--spacerPoolCount];
+            spacerPool[spacerPoolCount] = null;
+            return sp;
+        }
+        return new View(context);
+    }
+
+    private void recycleSpacerView(View sp) {
+        if (spacerPoolCount >= spacerPool.length || sp.getParent() != null) {
+            return;
+        }
+        sp.setOnClickListener(null);
+        sp.setClickable(false);
+        sp.setBackground(null);
+        sp.setAlpha(1.0f);
+        sp.setZ(0f);
+        sp.setTranslationX(0f);
+        sp.setTranslationY(0f);
+        sp.setRotation(0f);
+        sp.setScaleX(1.0f);
+        sp.setScaleY(1.0f);
+        sp.setPivotX(0f);
+        sp.setPivotY(0f);
+        sp.setEnabled(true);
+        sp.setContentDescription(null);
+        sp.setAccessibilityDelegate(null);
+        sp.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        sp.setOnTouchListener(null);
+        sp.setTag(null);
+        spacerPool[spacerPoolCount++] = sp;
+    }
+
     private void clearViewPools() {
         for (int i = 0; i < textViewPoolCount; i++) {
             textViewPool[i] = null;
@@ -1029,6 +1164,19 @@ public final class AndroidViewBackend implements AlienViewBackend {
             boxPool[i] = null;
         }
         boxPoolCount = 0;
+        for (int i = 0; i < imagePoolCount; i++) {
+            imagePool[i] = null;
+        }
+        imagePoolCount = 0;
+        for (int i = 0; i < buttonPoolCount; i++) {
+            buttonPool[i] = null;
+        }
+        buttonPoolCount = 0;
+        for (int i = 0; i < spacerPoolCount; i++) {
+            spacerPool[i] = null;
+        }
+        spacerPoolCount = 0;
+        measureTextCache.evictAll();
     }
 
     @Override
@@ -1041,17 +1189,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
         switch (kind) {
             case AmProtocol.VIEW_BUTTON: {
-                Button b = new Button(context);
-                b.setAllCaps(false);
-                b.setPadding(0, 0, 0, 0);
-                b.setMinWidth(0);
-                b.setMinHeight(0);
-                b.setMinimumWidth(0);
-                b.setMinimumHeight(0);
-                b.setGravity(Gravity.CENTER);
-                b.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
-                b.setIncludeFontPadding(true);
-                v = b;
+                v = obtainButton();
                 break;
             }
             case AmProtocol.VIEW_TEXT: {
@@ -1117,9 +1255,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
             case AmProtocol.VIEW_IMAGE: {
-                ImageView iv = new ImageView(context);
-                iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-                v = iv;
+                v = obtainImageView();
                 break;
             }
             case AmProtocol.VIEW_SCROLL_VIEW: {
@@ -1147,7 +1283,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
             case AmProtocol.VIEW_SPACER: {
-                v = new View(context);
+                v = obtainSpacerView();
                 break;
             }
             case AmProtocol.VIEW_NATIVE: {
@@ -1229,6 +1365,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         if (rec.kind == AmProtocol.VIEW_TEXT && rec.view instanceof TextView) {
             recycleTextView((TextView) rec.view);
+        } else if (rec.kind == AmProtocol.VIEW_IMAGE && rec.view instanceof ImageView) {
+            recycleImageView((ImageView) rec.view);
+        } else if (rec.kind == AmProtocol.VIEW_BUTTON && rec.view instanceof Button) {
+            recycleButton((Button) rec.view);
+        } else if (rec.kind == AmProtocol.VIEW_SPACER) {
+            recycleSpacerView(rec.view);
         } else if (!rec.hasSyntheticChild && rec.view instanceof AlienLayoutViewGroup
                 && (rec.kind == AmProtocol.VIEW_BOX || rec.kind == AmProtocol.VIEW_VSTACK
                     || rec.kind == AmProtocol.VIEW_HSTACK || rec.kind == AmProtocol.VIEW_ZSTACK)) {
@@ -2818,6 +2960,14 @@ public final class AndroidViewBackend implements AlienViewBackend {
             int measuredH = Math.min(Math.max(0, pxToQ4(cachedSingleLineHeightPx)), AmProtocol.AM_Q4_COORD_MAX);
             return new MeasuredSize(0, measuredH);
         }
+        String cacheKey = null;
+        if (s.length() <= 160) {
+            cacheKey = fontId + ":" + (bold ? 1 : 0) + ":" + fs + ":" + maxWidthQ4 + ":" + maxLines + ":" + s;
+            MeasuredSize hit = measureTextCache.get(cacheKey);
+            if (hit != null) {
+                return hit;
+            }
+        }
         if (isSimplePrintableAscii(s)) {
             int desiredPx = (int) Math.ceil(paint.measureText(s));
             if (desiredPx <= maxPx) {
@@ -2829,7 +2979,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 int measuredH = pxToQ4(cachedSingleLineHeightPx);
                 measuredW = Math.min(Math.max(0, measuredW), AmProtocol.AM_Q4_COORD_MAX);
                 measuredH = Math.min(Math.max(0, measuredH), AmProtocol.AM_Q4_COORD_MAX);
-                return new MeasuredSize(measuredW, measuredH);
+                MeasuredSize res = new MeasuredSize(measuredW, measuredH);
+                if (cacheKey != null) measureTextCache.put(cacheKey, res);
+                return res;
             }
         }
         int desiredPx = (int) Math.ceil(Layout.getDesiredWidth(s, paint));
@@ -2847,7 +2999,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
         int measuredH = pxToQ4(layout.getHeight());
         measuredW = Math.min(Math.max(0, measuredW), AmProtocol.AM_Q4_COORD_MAX);
         measuredH = Math.min(Math.max(0, measuredH), AmProtocol.AM_Q4_COORD_MAX);
-        return new MeasuredSize(measuredW, measuredH);
+        MeasuredSize res = new MeasuredSize(measuredW, measuredH);
+        if (cacheKey != null) measureTextCache.put(cacheKey, res);
+        return res;
     }
 
     @Override

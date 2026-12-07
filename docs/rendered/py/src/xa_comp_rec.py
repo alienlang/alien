@@ -1167,11 +1167,12 @@ def xa_rec_refine_one(ftype, to, rtab, tnames, tpset, ctx, ratab, depth):
         else:
             return tail(r)
 
-# Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined;
+# Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined (or the
+# name is a generic type parameter of `tpset`, which shadows a record alias of the same spelling);
 # the base type keeps its spelling with inline field refinements stripped (`xa-rec-strip-ref`), and alias
 # expansion reduces refined field aliases to their base later.
 def xa_rec_refine_pred(rawt, to, rtab, tnames, tpset, ctx, ratab):
-    rt = xa_rec_refine_target(rawt, ratab)
+    rt = xa_ref_recal_tgt(rawt, ratab, tpset)
     if (rt is None):
         return None
     else:

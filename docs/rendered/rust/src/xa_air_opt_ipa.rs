@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 85 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2049,6 +2049,50 @@ pub fn xa_air_ipa_selftest() -> Val {
             ],
             None
         )
+    }
+}
+
+/// Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
+/// `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
+/// skip every other block, so walking only these finds the same first match without per-block name-clash scans.
+pub fn xa_air_opt_l_sbpos_split_cands(rpo: Val, blocks: Val, preds: Val, in_m: Val, out_m: Val, blkidx: Val, info: Val, acc: Val) -> Val {
+    if rpo.is_none() {
+        reverse(acc)
+    } else {
+        let b = head(rpo);
+        let st = in_m.get(b);
+        let ps = preds.get(b);
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let ok = (
+            (!(b == 0)) &&
+            (
+                (!st.is_none()) &&
+                (
+                    (!(al_truthy(&(nth(0, st))))) &&
+                    (
+                        (!(al_eq(ps, sym("handler")))) &&
+                        (
+                            pairp(ps) &&
+                            (
+                                pairp(tail(ps)) &&
+                                (
+                                    (xa_air_blk_insts(blk).len() <= 8) &&
+                                    (
+                                        (!term.is_none()) &&
+                                        (
+                                            (xa_air_term_op(term).to_string() == "br") &&
+                                            (!(xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None)).is_none())
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        );
+        xa_air_opt_l_sbpos_split_cands(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, (if al_truthy(&(ok)) { cons(b, acc) } else { acc }))
     }
 }
 

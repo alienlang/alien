@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; T21 eval parity (T18D-2): a record alias beside param p (the alias binder) or a body-local lambda pos-p stays accepted.
+
+;; Positive integer predicate.
+(def pos-p ((p i64)) -> bool (> p 0))
+
+(type Pos (i64 p (pos-p p)))
+(type E (record (:port Pos)))
+
+;; Uses record alias E beside parameter p and a body-local lambda binding pos-p.
+(def f ((r E) (p i64)) -> i64
+  (+ (+ (get r ':port) p) (funcall (lambda ((pos-p i64)) pos-p) 5)))
+
+;; Entry point invoking f with a valid record.
+(def main () -> i64 (f (map ':port 70) 5))
