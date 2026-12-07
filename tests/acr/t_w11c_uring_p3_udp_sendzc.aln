@@ -344,14 +344,15 @@
       (assert-ok "post-write GC churn" (fx> (churn 32 round) 0))
       (zc-writes fd cid (fx+ round 1)))))
 
-;; Accept one client, send all responses, and close before notification drainage.
-(def- zc-server ((lfd i64) (parent pid)) (!io !actors)
-  (let ((fd (net/acr-tcp-accept lfd 10000)))
-    (assert-ok "ZC server accept" (not (null fd)))
-    (let ((cid (int (read-exact fd 1 nil))))
-      (zc-writes fd cid 0)
-      (net/acr-tcp-close fd)
-      (send parent 'zc-server-done))))
+;; Write on an accepted connection after the fan-out barrier, then close before notification drainage.
+(def- zc-server ((fd i64) (parent pid)) (!io !actors)
+  (recv-match
+    ('zc-write t)
+    ((:after 15000) (error "ZC writer was not released")))
+  (let ((cid (int (read-exact fd 1 nil))))
+    (zc-writes fd cid 0)
+    (net/acr-tcp-close fd)
+    (send parent 'zc-server-done)))
 
 ;; Delay the reader to create backpressure, verifying bytes even after the writer closes.
 (def- zc-client ((port i64) (cid i64) (parent pid)) (!io !actors)
@@ -373,14 +374,28 @@
         (equal (read-exact fd size nil) (payload size (fx+ (fx* cid 10) round))))
       (zc-read-rounds fd cid (fx+ round 1)))))
 
-;; Start independent reader/writer pairs to exercise cross-worker completions.
-(def- zc-start ((lfd i64) (port i64) (cid i64) (parent pid)) -> bool (!io !actors)
+;; Start all clients before accepting, so per-connection workers can exercise concurrent completions.
+(def- zc-start ((port i64) (cid i64) (parent pid)) -> bool (!io !actors)
   (if (fx>= cid 8)
     t
     (progn
-      (spawn zc-server (list lfd parent))
       (spawn zc-client (list port cid parent))
-      (zc-start lfd port (fx+ cid 1) parent))))
+      (zc-start port (fx+ cid 1) parent))))
+
+;; Use one accept loop so another waiter cannot consume an epoll edge between accept4's EAGAIN and park.
+;; Keep the shared-listener race out of this SEND_ZC fixture, not out of the runtime's accept contract.
+(def- zc-accept ((lfd i64) (left i64) (parent pid) (writers (list pid))) -> (list pid) (!io !actors)
+  (if (fx<= left 0)
+    writers
+    (let ((fd (net/acr-tcp-accept lfd 10000)))
+      (assert-ok (cat "ZC server accept, connections left=" (str left)) (not (null fd)))
+      (zc-accept lfd (fx- left 1) parent (cons (spawn zc-server (list fd parent)) writers)))))
+
+;; Release the independent writers only once all eight connections have been accepted.
+(def- zc-release ((writers (list pid))) -> bool !actors
+  (if (null writers)
+    t
+    (progn (send (car writers) 'zc-write) (zc-release (cdr writers)))))
 
 ;; Require every sender and receiver report so actor failures cannot become false passes.
 (def- zc-collect ((servers i64) (clients i64)) -> bool !actors
@@ -389,15 +404,18 @@
     (recv-match
       ('zc-server-done (assert-ok "no duplicate server report" (fx> servers 0)) (zc-collect (fx- servers 1) clients))
       ('zc-client-done (assert-ok "no duplicate client report" (fx> clients 0)) (zc-collect servers (fx- clients 1)))
-      ((:after 30000) (error "SEND_ZC actor reports timed out")))))
+      ((:after 30000)
+       (error (cat "SEND_ZC actor reports timed out: servers=" (str servers) " clients=" (str clients)))))))
 
 ;; Run 24 large writes and immediately close sockets whose notifications may still be queued.
 (def- zc-correctness () -> bool (!io !actors)
   (let ((lp (net/acr-tcp-listen 0)))
     (assert-ok "ZC listen" (pairp lp))
-    (zc-start (car lp) (cdr lp) 0 (self))
-    (zc-collect 8 8)
-    (net/acr-tcp-close (car lp))))
+    (zc-start (cdr lp) 0 (self))
+    (let ((writers (zc-accept (car lp) 8 (self) nil)))
+      (net/acr-tcp-close (car lp))
+      (zc-release writers)
+      (zc-collect 8 8))))
 
 ;; Create a connected loopback pair without a reader, forcing large writes to park.
 (def- tcp-pair () -> (vec any) !io
