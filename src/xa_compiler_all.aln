@@ -6322,6 +6322,70 @@
       (xa-obj-elf-filter-locals (cdr defs) gseen
         (if (or (has gseen nm) (xa-obj-elf-private-lbl-p nm)) acc (cons d acc))))))
 
+;; True for a `func` symbol in .text that names a code entry (not a `.L*` block or private label).
+(def xa-obj-elf-entry-func-p (d)
+  (let ((nm (xa-obj-sym-name d)))
+    (and (fx= (xa-obj-elf-sym-type (xa-obj-sym-kind d)) 2) (fx= (xa-obj-elf-sec-shndx (xa-obj-sym-sec d)) 1)
+         (stringp nm) (not (and (fx>= (len nm) 1) (fx= (char-code-at nm 0) 46))))))
+
+;; Offsets of the code-entry `func` symbols of `defs`, prepended to `acc`.
+(def xa-obj-elf-func-offs (defs acc)
+  (cond
+    ((null defs) acc)
+    ((xa-obj-elf-entry-func-p (car defs)) (xa-obj-elf-func-offs (cdr defs) (cons (xa-obj-sym-off (car defs)) acc)))
+    (t (xa-obj-elf-func-offs (cdr defs) acc))))
+
+;; Merge two ascending integer lists, dropping duplicates.
+(def xa-obj-elf-merge-ints (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((< (car a) (car b)) (xa-obj-elf-merge-ints (cdr a) b (cons (car a) acc)))
+    ((> (car a) (car b)) (xa-obj-elf-merge-ints a (cdr b) (cons (car b) acc)))
+    (t (xa-obj-elf-merge-ints (cdr a) (cdr b) (cons (car a) acc)))))
+
+;; One pairwise merge pass over a list of ascending runs.
+(def xa-obj-elf-merge-runs (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-obj-elf-merge-runs (cdr (cdr runs)) (cons (xa-obj-elf-merge-ints (car runs) (car (cdr runs)) nil) acc)))))
+
+;; Bottom-up merge sort of a run list down to one ascending run.
+(def xa-obj-elf-sort-runs (runs)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (xa-obj-elf-sort-runs (xa-obj-elf-merge-runs runs nil)))))
+
+;; Ascending, duplicate-free copy of the integer list `xs` (singleton runs merged bottom-up).
+(def xa-obj-elf-sort-ints (xs)
+  (xa-obj-elf-sort-runs (xa-obj-elf-singletons xs nil)))
+
+;; The singleton runs `((x) ...)` of list `xs`.
+(def xa-obj-elf-singletons (xs acc)
+  (if (null xs) acc (xa-obj-elf-singletons (cdr xs) (cons (list (car xs)) acc))))
+
+;; Map each offset of ascending list `starts` to the next one, the last to `end`.
+(def xa-obj-elf-next-map (starts end m)
+  (cond
+    ((null starts) m)
+    ((null (cdr starts)) (put m (car starts) end))
+    (t (xa-obj-elf-next-map (cdr starts) end (put m (car starts) (car (cdr starts)))))))
+
+;; `defs` with every zero-size code-entry `func` symbol sized up to the next code entry (or the end of .text), the
+;; extent its DWARF `DW_AT_high_pc` covers; sized symbols, objects and block labels are kept as they are.
+(def xa-obj-elf-size-funcs (defs nxt acc)
+  (if (null defs)
+    (reverse acc)
+    (let* ((d (car defs))
+           (nx (if (and (equal (xa-obj-sym-size d) 0) (xa-obj-elf-entry-func-p d)) (get nxt (xa-obj-sym-off d)) nil)))
+      (xa-obj-elf-size-funcs (cdr defs) nxt
+        (cons (if (and (numberp nx) (> nx (xa-obj-sym-off d)))
+                (xa-append-fast (list (nth 0 d) (nth 1 d) (nth 2 d) (- nx (xa-obj-sym-off d)) (nth 4 d)) (cdr (cdr (cdr (cdr (cdr d))))))
+                d)
+          acc)))))
+
 ;; Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 ;; Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 (def xa-obj-elf-emit (bundle)
@@ -6348,7 +6412,9 @@
          (local-m (xa-obj-elf-index-locals local-defs text-sz data-sz bss-sz (map)))
          (gseen (xa-obj-elf-check-globals global-defs text-sz data-sz bss-sz (map)))
          (_ (xa-obj-elf-check-exts ext-syms gseen))
-         (emit-locals (xa-obj-elf-filter-locals local-defs gseen nil))
+         (nxt (xa-obj-elf-next-map (xa-obj-elf-sort-ints (xa-obj-elf-func-offs local-defs (xa-obj-elf-func-offs global-defs nil)))
+                text-sz (map)))
+         (emit-locals (xa-obj-elf-size-funcs (xa-obj-elf-filter-locals local-defs gseen nil) nxt nil))
          ;; Build .symtab and .strtab in bounded string blocks:
          ;; [0] STN_UNDEF, [1] .text, [2] .data, [3] .bss, [4..] locals, [first-global..] globals & undefs
          (str-st0 (list (map) 1 (list (bytes-byte 0)) 1 nil))
@@ -6359,7 +6425,7 @@
                  (xa-obj-elf-symblk-push 0 3 0 3 0 0))) ;; [3] .bss STT_SECTION
          (loc-r (xa-obj-elf-emit-def-syms-blk emit-locals 0 sym0 str-st0))
          (first-global (fx+ 4 (xa-list-len emit-locals)))
-         (glob-r (xa-obj-elf-emit-def-syms-blk global-defs 1 (car loc-r) (cdr loc-r)))
+         (glob-r (xa-obj-elf-emit-def-syms-blk (xa-obj-elf-size-funcs global-defs nxt nil) 1 (car loc-r) (cdr loc-r)))
          (ext-start (fx+ first-global (xa-list-len global-defs)))
          (ext-r (xa-obj-elf-emit-ext-syms-blk ext-syms ext-start (map) (car glob-r) (cdr glob-r)))
          (ext-idx-m (nth 0 ext-r))
@@ -7650,6 +7716,34 @@
     acc
     (xa-obj-coff-push-u16-list (cdr xs) (xa-obj-elf-push-u16 (car xs) acc))))
 
+;; True when every prologue op of `ops` sits at an offset inside the prolog `[0, pro-sz]` (an UNWIND_CODE offset byte).
+(def xa-obj-coff-uop-offs-ok-p (ops pro-sz)
+  (cond
+    ((null ops) t)
+    ((let ((o (nth 1 (car ops)))) (and (numberp o) (fx>= o 0) (fx<= o pro-sz))) (xa-obj-coff-uop-offs-ok-p (cdr ops) pro-sz))
+    (t nil)))
+
+;; Fail closed unless the Win64 unwind entries describe ascending, disjoint, non-empty `.text` ranges whose prolog
+;; (size, op offsets and UNWIND_CODE count) fits the one-byte UNWIND_INFO fields; returns t. A corrupt entry would
+;; otherwise make the OS unwinder misread every frame of that function.
+(def xa-obj-coff-check-unwind (entries prev-end text-sz)
+  (if (null entries)
+    t
+    (let* ((e (car entries))
+           (st (nth 1 e))
+           (en (nth 2 e))
+           (pro (nth 3 e))
+           (ops (nth 4 e))
+           (nm (str (nth 0 e))))
+      (cond
+        ((not (and (numberp st) (numberp en) (fx>= st prev-end) (fx< st en) (fx<= en text-sz)))
+         (error (cat "xa-obj-coff-emit: Win64 unwind range out of order or out of .text bounds: " nm)))
+        ((not (and (numberp pro) (fx>= pro 0) (fx<= pro 255) (fx<= pro (fx- en st)) (xa-obj-coff-uop-offs-ok-p ops pro)))
+         (error (cat "xa-obj-coff-emit: Win64 unwind prolog exceeds UNWIND_INFO limits: " nm)))
+        ((fx> (xa-list-len (xa-obj-coff-encode-uops-loop (reverse ops) t nil)) 255)
+         (error (cat "xa-obj-coff-emit: Win64 unwind code count exceeds 255: " nm)))
+        (t (xa-obj-coff-check-unwind (cdr entries) en text-sz))))))
+
 ;; Build .xdata bytes, .pdata bytes, and .pdata relocations from Win64 unwind entries.
 ;; Section symbol indices: .text = 0, .xdata = 8.
 (def xa-obj-coff-build-unwind-loop (entries xrev xoff prev poff prel-rev)
@@ -7853,6 +7947,7 @@
          (exts-in (xa-obj-b-exts bundle))
          (unw-in (if (fx> (xa-list-len bundle) 15) (nth 15 bundle) nil))
          ;; Build .xdata and .pdata from prologue unwind records
+         (_ (xa-obj-coff-check-unwind unw-in 0 text-sz))
          (unw-res (xa-obj-coff-build-unwind-loop unw-in nil 0 nil 0 nil))
          (xdata-bytes (nth 0 unw-res))
          (xdata-sz (nth 1 unw-res))
@@ -27578,7 +27673,7 @@
               (thn-b (car brt))
               (bre (xa-air-l-fresh-blk "els_" (cdr brt)))
               (els-b (car bre))
-              (st1 (cdr bre)))
+              (st1 (xa-air-opt-kb-sp-guard tst env thn-b (cdr bre))))
          (xa-air-l-eval-cond tst env thn-b els-b t t
            (cons (list 'if-after-test thn-b els-b thn els env in-tail want-mv) kstk)
            st1))))
@@ -28368,7 +28463,7 @@
         (cdata (nth 5 fr))
         (last-vs (nth 6 fr)))
     (if (null todo)
-      (xa-air-l-finish-args ctag cdata (xa-append-fast (reverse done) last-vs) env rem st)
+      (xa-air-opt-kb-sp-call ctag cdata (xa-append-fast (reverse done) last-vs) env rem st)
       (xa-air-l-eval (car todo) env nil 1
         (cons (list 'args-next (cdr todo) env done ctag cdata last-vs) rem) st))))
 
@@ -28508,7 +28603,7 @@
          (env (nth 3 fr))
          (rsym (if (fx> (xa-list-len fr) 4) (nth 4 fr) nil))
          (okind (if (fx> (xa-list-len fr) 5) (nth 5 fr) nil))
-         (rc (xa-air-l-emit1 "c" "b1" "h.null?" (list (list 'var tv)) st))
+         (rc (xa-air-l-emit1 "c" "b1" "h.null?" (list (list 'var tv)) (xa-air-opt-kb-sp-narrow tv tb fb st)))
          (st1 (xa-air-l-close-blk (xa-air-l-br-term (car rc) fb tb (cdr rc)) (cdr rc)))
          (rinfo (if (and (not (null rsym)) (not (null okind))) (list tb rsym tv okind) nil)))
     (xa-air-l-cont (list 'cond-done rinfo t t env env) rem st1)))
@@ -28521,7 +28616,7 @@
          (env (nth 3 fr))
          (rsym (if (fx> (xa-list-len fr) 4) (nth 4 fr) nil))
          (okind (if (fx> (xa-list-len fr) 5) (nth 5 fr) nil))
-         (rc (xa-air-l-emit1 "c" "b1" "h.null?" (list (list 'var tv)) st))
+         (rc (xa-air-l-emit1 "c" "b1" "h.null?" (list (list 'var tv)) (xa-air-opt-kb-sp-narrow tv fb tb st)))
          (st1 (xa-air-l-close-blk (xa-air-l-br-term (car rc) tb fb (cdr rc)) (cdr rc)))
          (rinfo (if (and (not (null rsym)) (not (null okind))) (list fb rsym tv okind) nil)))
     (xa-air-l-cont (list 'cond-done rinfo t t env env) rem st1)))
@@ -29265,6 +29360,7 @@
          ((eq tag 'arena-end) (xa-air-l-cont-arena-end vres fr rem st))
          ((eq tag 'catch-end) (xa-air-l-cont-catch-end vres fr rem st))
          ((eq tag 'ret-val-done) (xa-air-l-cont-ret-val-done vres rem st))
+         ((eq tag 'sp-call) (xa-air-opt-kb-sp-call-done vres fr rem st))
          ((eq tag 'plain-vec-p)
           (xa-air-l-emit-plain-vec-p (nth 1 vres) (nth 1 fr) (nth 2 fr) rem st))
          ((eq tag 'raw-struct-p)
@@ -134128,6 +134224,242 @@ mF U2 ^ !mF0 xA8w
 ;; xa-air-opt-kb-f64-fn over a function list.
 (def xa-air-opt-kb-f64-st-fns (fns acc)
   (if (null fns) (reverse acc) (xa-air-opt-kb-f64-st-fns (cdr fns) (cons (xa-air-opt-kb-f64-fn (car fns)) acc))))
+
+;;; ============================================================================
+;;; 12. Lowering-Time Struct Shape Proofs (xa-air-opt-kb-sp-*)
+;;; ============================================================================
+;;; AIR-H lowering (xa_air_lower_expr.aln) keeps per-SSA-value struct shape proofs in the known-struct map so an -O2
+;;; inlined field accessor (xa-air-l-emit-sacc-inline) skips its shape test where a proof covers it. A proof
+;;; `(kind nf tag c f)` says the value is an exact boxed struct (`st`), or nil or such a struct (`ost`), with `nf`
+;;; fields and tag `tag`: everywhere when `c` is `all`, in the blocks block `f` dominates when `c` is nil, and in the
+;;; blocks the CFG edge `c -> f` dominates otherwise. Sources: the point an inlined accessor of the value returns
+;;; (both of its arms imply the accessor's own shape test passed), the `(? S)` return guard of a direct call (`ost`),
+;;; the then block of an `if` testing the synthesized `(or (null p) SHAPE)` or `SHAPE` parameter guard, and the
+;;; non-nil edge of a nil test of a value with a covering `ost` proof. Coverage is a bounded backward walk over the
+;;; finished blocks (a predecessor map cached per block list); it fails on `entry`, a handler, a block without
+;;; predecessors or exhausted fuel, so an unanswered query only keeps the shape test.
+
+;; Key of the struct shape proof list of SSA value `v` in the known-struct map.
+(def xa-air-opt-kb-sp-key (v) (cat v " sp"))
+
+;; Known-struct map (FBIP slot 2) of lowering state `st`, or nil.
+(def xa-air-opt-kb-sp-km (st) (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
+
+;; Store `val` under key `k` of the known-struct map of `st`.
+(def xa-air-opt-kb-sp-put (k val st)
+  (xa-air-l-st-set-fbip-at st 2 (xa-sb-put k val (xa-air-opt-kb-sp-km st))))
+
+;; First `n` elements of list `xs` (prepended to `acc` in reverse, then restored).
+(def xa-air-opt-kb-sp-take (xs (n i64) acc)
+  (if (or (not (pairp xs)) (fx<= n 0)) (reverse acc) (xa-air-opt-kb-sp-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Record proof `(kind nf tag c f)` for SSA value `v`, keeping its 8 newest proofs.
+(def xa-air-opt-kb-sp-add (v kind nf tag c f st)
+  (if (or (not (stringp v)) (not (numberp nf)) (not (stringp tag)))
+    st
+    (let ((old (xa-sb-get-val (xa-air-opt-kb-sp-key v) (xa-air-opt-kb-sp-km st))))
+      (xa-air-opt-kb-sp-put (xa-air-opt-kb-sp-key v) (cons (list kind nf tag c f) (xa-air-opt-kb-sp-take old 7 nil)) st))))
+
+;; True when the string `s` is a member of list `xs`.
+(def xa-air-opt-kb-sp-mem-p (s xs)
+  (cond
+    ((not (pairp xs)) nil)
+    ((equal (car xs) s) t)
+    (t (xa-air-opt-kb-sp-mem-p s (cdr xs)))))
+
+;; Block names the `blk-ref` operands of `args` name, directly or one level down (`sw-arm`), prepended to `acc`.
+(def xa-air-opt-kb-sp-refs (args acc)
+  (if (not (pairp args))
+    acc
+    (let ((a (car args)))
+      (xa-air-opt-kb-sp-refs (cdr args)
+        (cond
+          ((not (pairp a)) acc)
+          ((eq (car a) 'blk-ref) (if (stringp (nth 1 a)) (cons (nth 1 a) acc) acc))
+          (t (xa-air-opt-kb-sp-refs1 a acc)))))))
+
+;; Block names of the `blk-ref` elements of the operand list `xs`, prepended to `acc`.
+(def xa-air-opt-kb-sp-refs1 (xs acc)
+  (cond
+    ((not (pairp xs)) acc)
+    ((and (pairp (car xs)) (eq (car (car xs)) 'blk-ref) (stringp (nth 1 (car xs))))
+     (xa-air-opt-kb-sp-refs1 (cdr xs) (cons (nth 1 (car xs)) acc)))
+    (t (xa-air-opt-kb-sp-refs1 (cdr xs) acc))))
+
+;; Successor names of a finished block `(name params insts term attrs)`: its terminator's and instructions' block refs.
+(def xa-air-opt-kb-sp-succs (fblk)
+  (let ((term (nth 3 fblk)))
+    (xa-air-opt-kb-sp-inst-refs (nth 2 fblk) (if (pairp term) (xa-air-opt-kb-sp-refs (xa-air-term-args term) nil) nil))))
+
+;; Block refs of every instruction operand list in `insts`, prepended to `acc`.
+(def xa-air-opt-kb-sp-inst-refs (insts acc)
+  (if (not (pairp insts))
+    acc
+    (xa-air-opt-kb-sp-inst-refs (cdr insts) (xa-air-opt-kb-sp-refs (xa-air-inst-args (car insts)) acc))))
+
+;; Add block `name` as a predecessor of every name in `ss` in map `pm`.
+(def xa-air-opt-kb-sp-add-preds (ss name pm)
+  (if (not (pairp ss))
+    pm
+    (xa-air-opt-kb-sp-add-preds (cdr ss) name (put pm (car ss) (cons name (get pm (car ss)))))))
+
+;; Fold finished blocks `fbs` into `(pm . hm)`: predecessor map and handler-block set.
+(def xa-air-opt-kb-sp-cfg-add (fbs pm hm)
+  (if (not (pairp fbs))
+    (cons pm hm)
+    (let ((fb (car fbs)))
+      (xa-air-opt-kb-sp-cfg-add (cdr fbs) (xa-air-opt-kb-sp-add-preds (xa-air-opt-kb-sp-succs fb) (car fb) pm)
+        (if (xa-air-opt-kb-sp-mem-p "handler" (nth 4 fb)) (put hm (car fb) t) hm)))))
+
+;; Blocks of the finished-block list `fbs` in front of the cell `head`, and whether `head` was reached: `(hit . new)`.
+(def xa-air-opt-kb-sp-new-blks (fbs head acc)
+  (cond
+    ((eq fbs head) (cons t acc))
+    ((not (pairp fbs)) (cons nil acc))
+    (t (xa-air-opt-kb-sp-new-blks (cdr fbs) head (cons (car fbs) acc)))))
+
+;; CFG summary `(head pm hm)` of the finished blocks of `st`, extended from the cached one: `(cfg . st)`.
+(def xa-air-opt-kb-sp-cfg (st)
+  (let* ((fbs (xa-air-l-st-fblks st))
+         (c (xa-sb-get-val " sp-cfg" (xa-air-opt-kb-sp-km st))))
+    (if (and (pairp c) (eq (car c) fbs))
+      (cons c st)
+      (let* ((nw (xa-air-opt-kb-sp-new-blks fbs (if (pairp c) (car c) nil) nil))
+             (keep (and (pairp c) (car nw)))
+             (r (xa-air-opt-kb-sp-cfg-add (cdr nw) (if keep (nth 1 c) (map)) (if keep (nth 2 c) (map))))
+             (nc (list fbs (car r) (cdr r))))
+        (cons nc (xa-air-opt-kb-sp-put " sp-cfg" nc st))))))
+
+;; Push the names `ps` onto worklist `wl`, skipping `skip`.
+(def xa-air-opt-kb-sp-push (ps skip wl)
+  (cond
+    ((not (pairp ps)) wl)
+    ((equal (car ps) skip) (xa-air-opt-kb-sp-push (cdr ps) skip wl))
+    (t (xa-air-opt-kb-sp-push (cdr ps) skip (cons (car ps) wl)))))
+
+;; Backward walk from worklist `wl`: true when every path from `entry` into it crosses the edge `c -> f` (any edge
+;; into `f` when `c` is nil); fails on `entry`, a handler, a block without predecessors or exhausted fuel.
+(def xa-air-opt-kb-sp-walk (wl vis c f pm hm (fuel i64))
+  (cond
+    ((not (pairp wl)) t)
+    ((fx<= fuel 0) nil)
+    (t
+     (let ((x (car wl)))
+       (cond
+         ((has vis x) (xa-air-opt-kb-sp-walk (cdr wl) vis c f pm hm fuel))
+         ((has hm x) nil)
+         ((equal x f)
+          (xa-air-opt-kb-sp-walk (if (null c) (cdr wl) (xa-air-opt-kb-sp-push (get pm x) c (cdr wl)))
+            (put vis x t) c f pm hm (fx- fuel 1)))
+         ((equal x "entry") nil)
+         ((not (pairp (get pm x))) nil)
+         (t (xa-air-opt-kb-sp-walk (xa-air-opt-kb-sp-push (get pm x) nil (cdr wl)) (put vis x t) c f pm hm
+              (fx- fuel 1))))))))
+
+;; Whether proof scope `c`/`f` covers the open block of `st`: `(bool . st)`.
+(def xa-air-opt-kb-sp-dom-p (c f st)
+  (let ((b (xa-air-l-st-bname st)))
+    (cond
+      ((eq c 'all) (cons t st))
+      ((or (not (stringp b)) (not (stringp f)) (xa-air-opt-kb-sp-mem-p "handler" (xa-air-l-st-battrs st))) (cons nil st))
+      ((and (null c) (equal b f)) (cons t st))
+      (t
+       (let ((cr (xa-air-opt-kb-sp-cfg st)))
+         (cons (xa-air-opt-kb-sp-walk (list b) (map) c f (nth 1 (car cr)) (nth 2 (car cr)) 256) (cdr cr)))))))
+
+;; First proof in `ps` of kind `kind` (and shape `nf`/`tag` unless `nf` is nil) covering the open block: `(p . st)`.
+(def xa-air-opt-kb-sp-find-loop (ps kind nf tag st)
+  (if (not (pairp ps))
+    (cons nil st)
+    (let ((p (car ps)))
+      (if (and (eq (car p) kind) (or (null nf) (and (equal (nth 1 p) nf) (equal (nth 2 p) tag))))
+        (let ((dr (xa-air-opt-kb-sp-dom-p (nth 3 p) (nth 4 p) st)))
+          (if (car dr) (cons p (cdr dr)) (xa-air-opt-kb-sp-find-loop (cdr ps) kind nf tag (cdr dr))))
+        (xa-air-opt-kb-sp-find-loop (cdr ps) kind nf tag st)))))
+
+;; First proof of SSA value `v` of kind `kind` covering the open block, as `(proof-or-nil . st)`.
+(def xa-air-opt-kb-sp-find (v kind nf tag st)
+  (if (stringp v)
+    (xa-air-opt-kb-sp-find-loop (xa-sb-get-val (xa-air-opt-kb-sp-key v) (xa-air-opt-kb-sp-km st)) kind nf tag st)
+    (cons nil st)))
+
+;; `(nf . tag)` of a nullable exact boxed struct guard descriptor `(opt (struct nf tag))`, else nil.
+(def xa-air-opt-kb-sp-opt-struct (gk)
+  (if (and (pairp gk) (eq (car gk) 'opt))
+    (let ((d (xa-air-l-gk-opt-inner gk)))
+      (if (and (pairp d) (eq (car d) 'struct) (numberp (nth 1 d)) (stringp (nth 2 d))) (cons (nth 1 d) (nth 2 d)) nil))
+    nil))
+
+;; `xa-air-l-finish-args` for a planned call: a covering `st` proof proves an -O2 accessor's argument (a temporary
+;; `xa-air-l-sacc-key` entry), and an `sp-call` frame records the proofs the returning call yields.
+(def xa-air-opt-kb-sp-call (ctag cdata vnames env kstk st)
+  (let* ((cf (eq ctag 'call-fn))
+         (sacc (if cf (xa-air-l-nth-or-nil cdata 8) nil))
+         (obj (if (and (pairp sacc) (pairp vnames) (null (cdr vnames)) (stringp (car vnames))) (car vnames) nil))
+         (rgs (if cf (xa-air-l-nth-or-nil cdata 5) nil))
+         (og (if (and (pairp rgs) (null (cdr rgs))) (xa-air-opt-kb-sp-opt-struct (car rgs)) nil)))
+    (if (and (null obj) (null og))
+      (xa-air-l-finish-args ctag cdata vnames env kstk st)
+      (let* ((nf (if (null obj) nil (nth 1 sacc)))
+             (tag (if (null obj) nil (nth 2 sacc)))
+             (pr (if (or (null obj) (xa-air-l-sacc-proven-p obj nf tag st)) (cons nil st) (xa-air-opt-kb-sp-find obj 'st nf tag st)))
+             (tmp (not (null (car pr))))
+             (k (if (null obj) nil (xa-air-l-sacc-key obj)))
+             (prev (if tmp (xa-sb-get-val k (xa-air-opt-kb-sp-km st)) nil))
+             (st1 (if tmp (xa-air-opt-kb-sp-put k (cons nf tag) (cdr pr)) (cdr pr))))
+        (xa-air-l-finish-args ctag cdata vnames env (cons (list 'sp-call obj nf tag tmp og prev) kstk) st1)))))
+
+;; Resume after a call planned by xa-air-opt-kb-sp-call: drop its temporary accessor proof, then record that the
+;; accessor's argument is its struct where the call returned and that a `(? S)` guarded result is nil or an `S`.
+(def xa-air-opt-kb-sp-call-done (vres fr rem st)
+  (let* ((obj (nth 1 fr))
+         (og (nth 5 fr))
+         (st1 (if (nth 4 fr) (xa-air-opt-kb-sp-put (xa-air-l-sacc-key obj) (nth 6 fr) st) st))
+         (b (xa-air-l-st-bname st1))
+         (ok (and (eq (car vres) 'ok) (stringp b)))
+         (st2 (if (and ok (stringp obj)) (xa-air-opt-kb-sp-add obj 'st (nth 2 fr) (nth 3 fr) nil b st1) st1))
+         (st3 (if (and ok (pairp og)) (xa-air-opt-kb-sp-add (nth 1 vres) 'ost (car og) (cdr og) 'all nil st2) st2)))
+    (xa-air-l-cont vres rem st3)))
+
+;; Before the branch on `(h.null? v)` closes the open block: a covering `ost` proof of `v` becomes an `st` proof on
+;; the edge to the non-nil target `nn-b` (none when both targets coincide).
+(def xa-air-opt-kb-sp-narrow (v nn-b nil-b st)
+  (if (or (not (stringp v)) (equal nn-b nil-b) (not (stringp (xa-air-l-st-bname st)))
+          (null (xa-sb-get-val (xa-air-opt-kb-sp-key v) (xa-air-opt-kb-sp-km st))))
+    st
+    (let ((pr (xa-air-opt-kb-sp-find v 'ost nil nil st)))
+      (if (null (car pr))
+        (cdr pr)
+        (xa-air-opt-kb-sp-add v 'st (nth 1 (car pr)) (nth 2 (car pr)) (xa-air-l-st-bname st) nn-b (cdr pr))))))
+
+;; `(nf . tag)` when `e` is the synthesized boxed struct shape test `(and (__xa_plain_vec_p p) (__xa_b_fx=
+;; (__xa_b_vec-len p) K) (__xa_b_eq (__xa_b_vec-ref p 0) (quote TAG)))` of symbol `p` (nf = K - 1), else nil.
+(def xa-air-opt-kb-sp-shape (e p)
+  (if (and (xa-air-proper-list-p e) (fx= (xa-list-len e) 4) (eq (car e) 'and))
+    (let ((a (nth 1 e)) (b (nth 2 e)) (c (nth 3 e)))
+      (if (and (equal a (list '__xa_plain_vec_p p))
+               (xa-air-proper-list-p b) (fx= (xa-list-len b) 3) (eq (car b) '__xa_b_fx=)
+               (equal (nth 1 b) (list '__xa_b_vec-len p)) (numberp (nth 2 b)) (not (f64p (nth 2 b))) (fx>= (nth 2 b) 1)
+               (xa-air-proper-list-p c) (fx= (xa-list-len c) 3) (eq (car c) '__xa_b_eq)
+               (equal (nth 1 c) (list '__xa_b_vec-ref p 0))
+               (xa-air-proper-list-p (nth 2 c)) (fx= (xa-list-len (nth 2 c)) 2) (eq (car (nth 2 c)) 'quote)
+               (symbolp (nth 1 (nth 2 c))) (not (null (nth 1 (nth 2 c)))))
+        (cons (fx- (nth 2 b) 1) (symbol-to-string (nth 1 (nth 2 c))))
+        nil))
+    nil))
+
+;; Record the shape proof an `if` test `tst` gives its then block `thn-b`: `(or (__xa_b_null p) SHAPE)` proves the
+;; value of symbol `p` nil or the struct (`ost`), `SHAPE` alone proves the struct (`st`).
+(def xa-air-opt-kb-sp-guard (tst env thn-b st)
+  (let* ((orp (and (xa-air-proper-list-p tst) (fx= (xa-list-len tst) 3) (eq (car tst) 'or)
+                   (xa-air-proper-list-p (nth 1 tst)) (fx= (xa-list-len (nth 1 tst)) 2) (eq (car (nth 1 tst)) '__xa_b_null)))
+         (p (cond
+              (orp (nth 1 (nth 1 tst)))
+              ((and (xa-air-proper-list-p tst) (fx= (xa-list-len tst) 4) (pairp (nth 1 tst))) (nth 1 (nth 1 tst)))
+              (t nil)))
+         (s (if (and (symbolp p) (not (null p)) (not (eq p t))) (xa-air-opt-kb-sp-shape (if orp (nth 2 tst) tst) p) nil))
+         (v (if (null s) nil (xa-sb-get-val (symbol-to-string p) env))))
+    (if (stringp v) (xa-air-opt-kb-sp-add v (if orp 'ost 'st) (car s) (cdr s) nil thn-b st) st)))
 
 ;;; ============================================================================
 ;;; 2b. Shared GVN & Late AIR-L CFG Optimization

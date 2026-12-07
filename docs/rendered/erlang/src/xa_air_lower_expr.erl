@@ -326,7 +326,7 @@ xa_air_l_eval_call_control(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                                 ThnB = al_car(Brt),
                                 Bre = xa_air_l_fresh_blk("els_", al_cdr(Brt)),
                                 ElsB = al_car(Bre),
-                                St1 = al_cdr(Bre),
+                                St1 = xa_air_opt_kb_sp_guard(Tst, Env, ThnB, al_cdr(Bre)),
                                 xa_air_l_eval_cond(
                                     Tst,
                                     Env,
@@ -1596,7 +1596,7 @@ xa_air_l_cont_args_next(Vres, Fr, Rem, St) ->
     Cdata = al_nth(5, Fr),
     LastVs = al_nth(6, Fr),
     case (Todo =:= nil orelse Todo =:= []) of
-        true -> xa_air_l_finish_args(Ctag, Cdata, xa_append_fast(lists:reverse(Done), LastVs), Env, Rem, St);
+        true -> xa_air_opt_kb_sp_call(Ctag, Cdata, xa_append_fast(lists:reverse(Done), LastVs), Env, Rem, St);
         false ->
             xa_air_l_eval(
                 al_car(Todo),
@@ -1801,7 +1801,7 @@ xa_air_l_cont_cond_val(Vres, Fr, Rem, St) ->
         true -> al_nth(5, Fr);
         false -> nil
     end,
-    Rc = xa_air_l_emit1("c", "b1", "h.null?", [[var, Tv]], St),
+    Rc = xa_air_l_emit1("c", "b1", "h.null?", [[var, Tv]], xa_air_opt_kb_sp_narrow(Tv, Tb, Fb, St)),
     St1 = xa_air_l_close_blk(xa_air_l_br_term(al_car(Rc), Fb, Tb, al_cdr(Rc)), al_cdr(Rc)),
     Rinfo = case ((not (Rsym =:= nil orelse Rsym =:= [])) andalso (not (Okind =:= nil orelse Okind =:= []))) of
         true -> [Tb, Rsym, Tv, Okind];
@@ -1824,7 +1824,7 @@ xa_air_l_cont_cond_null(Vres, Fr, Rem, St) ->
         true -> al_nth(5, Fr);
         false -> nil
     end,
-    Rc = xa_air_l_emit1("c", "b1", "h.null?", [[var, Tv]], St),
+    Rc = xa_air_l_emit1("c", "b1", "h.null?", [[var, Tv]], xa_air_opt_kb_sp_narrow(Tv, Fb, Tb, St)),
     St1 = xa_air_l_close_blk(xa_air_l_br_term(al_car(Rc), Tb, Fb, al_cdr(Rc)), al_cdr(Rc)),
     Rinfo = case ((not (Rsym =:= nil orelse Rsym =:= [])) andalso (not (Okind =:= nil orelse Okind =:= []))) of
         true -> [Fb, Rsym, Tv, Okind];
@@ -2967,20 +2967,23 @@ xa_air_l_cont(Vres, Kstk, St) ->
                                                                                                                                                                                             true -> xa_air_l_cont_catch_end(Vres, Fr, Rem, St);
                                                                                                                                                                                             false -> case (Tag =:= 'ret-val-done') of
                                                                                                                                                                                                 true -> xa_air_l_cont_ret_val_done(Vres, Rem, St);
-                                                                                                                                                                                                false -> case (Tag =:= 'plain-vec-p') of
-                                                                                                                                                                                                    true -> xa_air_l_emit_plain_vec_p(al_nth(1, Vres), al_nth(1, Fr), al_nth(2, Fr), Rem, St);
-                                                                                                                                                                                                    false -> case (Tag =:= 'raw-struct-p') of
-                                                                                                                                                                                                        true -> xa_air_l_emit_raw_struct_p(
-                                                                                                                                                                                                            al_nth(1, Vres),
-                                                                                                                                                                                                            al_nth(1, Fr),
-                                                                                                                                                                                                            al_nth(2, Fr),
-                                                                                                                                                                                                            al_nth(3, Fr),
-                                                                                                                                                                                                            al_nth(4, Fr),
-                                                                                                                                                                                                            al_nth(5, Fr),
-                                                                                                                                                                                                            Rem,
-                                                                                                                                                                                                            St
-                                                                                                                                                                                                        );
-                                                                                                                                                                                                        false -> xa_air_l_cont([err, "air-lower: unknown continuation frame"], Rem, St)
+                                                                                                                                                                                                false -> case (Tag =:= 'sp-call') of
+                                                                                                                                                                                                    true -> xa_air_opt_kb_sp_call_done(Vres, Fr, Rem, St);
+                                                                                                                                                                                                    false -> case (Tag =:= 'plain-vec-p') of
+                                                                                                                                                                                                        true -> xa_air_l_emit_plain_vec_p(al_nth(1, Vres), al_nth(1, Fr), al_nth(2, Fr), Rem, St);
+                                                                                                                                                                                                        false -> case (Tag =:= 'raw-struct-p') of
+                                                                                                                                                                                                            true -> xa_air_l_emit_raw_struct_p(
+                                                                                                                                                                                                                al_nth(1, Vres),
+                                                                                                                                                                                                                al_nth(1, Fr),
+                                                                                                                                                                                                                al_nth(2, Fr),
+                                                                                                                                                                                                                al_nth(3, Fr),
+                                                                                                                                                                                                                al_nth(4, Fr),
+                                                                                                                                                                                                                al_nth(5, Fr),
+                                                                                                                                                                                                                Rem,
+                                                                                                                                                                                                                St
+                                                                                                                                                                                                            );
+                                                                                                                                                                                                            false -> xa_air_l_cont([err, "air-lower: unknown continuation frame"], Rem, St)
+                                                                                                                                                                                                        end
                                                                                                                                                                                                     end
                                                                                                                                                                                                 end
                                                                                                                                                                                             end

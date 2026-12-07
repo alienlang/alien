@@ -195,6 +195,34 @@
     acc
     (xa-obj-coff-push-u16-list (cdr xs) (xa-obj-elf-push-u16 (car xs) acc))))
 
+;; True when every prologue op of `ops` sits at an offset inside the prolog `[0, pro-sz]` (an UNWIND_CODE offset byte).
+(def xa-obj-coff-uop-offs-ok-p (ops pro-sz)
+  (cond
+    ((null ops) t)
+    ((let ((o (nth 1 (car ops)))) (and (numberp o) (fx>= o 0) (fx<= o pro-sz))) (xa-obj-coff-uop-offs-ok-p (cdr ops) pro-sz))
+    (t nil)))
+
+;; Fail closed unless the Win64 unwind entries describe ascending, disjoint, non-empty `.text` ranges whose prolog
+;; (size, op offsets and UNWIND_CODE count) fits the one-byte UNWIND_INFO fields; returns t. A corrupt entry would
+;; otherwise make the OS unwinder misread every frame of that function.
+(def xa-obj-coff-check-unwind (entries prev-end text-sz)
+  (if (null entries)
+    t
+    (let* ((e (car entries))
+           (st (nth 1 e))
+           (en (nth 2 e))
+           (pro (nth 3 e))
+           (ops (nth 4 e))
+           (nm (str (nth 0 e))))
+      (cond
+        ((not (and (numberp st) (numberp en) (fx>= st prev-end) (fx< st en) (fx<= en text-sz)))
+         (error (cat "xa-obj-coff-emit: Win64 unwind range out of order or out of .text bounds: " nm)))
+        ((not (and (numberp pro) (fx>= pro 0) (fx<= pro 255) (fx<= pro (fx- en st)) (xa-obj-coff-uop-offs-ok-p ops pro)))
+         (error (cat "xa-obj-coff-emit: Win64 unwind prolog exceeds UNWIND_INFO limits: " nm)))
+        ((fx> (xa-list-len (xa-obj-coff-encode-uops-loop (reverse ops) t nil)) 255)
+         (error (cat "xa-obj-coff-emit: Win64 unwind code count exceeds 255: " nm)))
+        (t (xa-obj-coff-check-unwind (cdr entries) en text-sz))))))
+
 ;; Build .xdata bytes, .pdata bytes, and .pdata relocations from Win64 unwind entries.
 ;; Section symbol indices: .text = 0, .xdata = 8.
 (def xa-obj-coff-build-unwind-loop (entries xrev xoff prev poff prel-rev)
@@ -398,6 +426,7 @@
          (exts-in (xa-obj-b-exts bundle))
          (unw-in (if (fx> (xa-list-len bundle) 15) (nth 15 bundle) nil))
          ;; Build .xdata and .pdata from prologue unwind records
+         (_ (xa-obj-coff-check-unwind unw-in 0 text-sz))
          (unw-res (xa-obj-coff-build-unwind-loop unw-in nil 0 nil 0 nil))
          (xdata-bytes (nth 0 unw-res))
          (xdata-sz (nth 1 unw-res))
