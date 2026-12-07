@@ -81,7 +81,9 @@ Steady-state runtime across all 7 languages on the Mini-Alien workloads. The tab
 </p>
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In runtime comparison on the `2.28M`-node corpus, Alien `-O2` beats `rustc -O` by **2.45x** on `parse-audit` (`133.0` vs `325.8 ms`) and **6.39x** on `parallel-batch` (`26.4` vs `168.3 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.33x** on `eval-symbolic` (`9.3` vs `21.7 ms`), beats Node.js by **2.2x–9.9x**, Erlang/BEAM by **6.5x–17.7x**, and Python by **18.7x–47.1x**, and beats `gcc -O2` (`158.3` / `74.6 ms`), while compiling **11.5x–67.3x faster** than C `-O2` / Rust `-O`, **1.9x** faster than Go (`-O1`), and **11.9x–23.7x** faster than Erlang `erlc`.
+- **Compiled rivals (`2.28M`-node corpus):** Alien `-O2` beats `rustc -O` by **2.0x–6.4x** (`26.4` vs `168.3 ms` on `parallel-batch`), `gcc -O2` by **1.2x–2.8x**, and Go by **1.1x–3.1x**.
+- **Managed & dynamic rivals:** Beats Node.js by **2.2x–9.9x**, Erlang/BEAM by **6.5x–17.7x**, and Python by **18.7x–47.1x** across steady-state workloads.
+- **Cold compile speed:** Compiles **11.5x–67.3x faster** than C `-O2` / Rust `-O`, **1.9x** faster than Go (`-O1`), and **11.9x–23.7x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <details>
@@ -171,7 +173,10 @@ See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.m
 </p>
 
 <!-- BENCH:CONCURRENCY_SUMMARY:START -->
-On `W=4` workers (median of 5 runs, zero external packages, verified identical checksums), Alien ACR (`--acr -O2`) leads `pingpong` at **61.4 ns/hop** (**2.51x** faster than Go, **3.20x** faster than Node.js, **3.62x** faster than Erlang, **139x** faster than C pthreads, and **146x** faster than Rust `std`, at `1.35 MB` VmHWM), delivers **469.6k req/s** on HTTP/1.1 keep-alive (**5.29x** Node.js, **2.75x** Go `net/http`, and **2.47x** Erlang with full actor-per-connection isolation), beats Erlang on both `ring` (`130.9` vs `351.6 ns/hop`, **2.55x** faster than Node.js, **1.39x** faster than Go) and `churn` (`0.51` vs `3.32 us/actor`, **45.9x–74.2x** faster than C/Rust), and scales to `50,000` simultaneously live actors on 4 workers (where C/Rust hit OS-thread limits at `1,000`, while Go, Node.js, and Erlang use `2.79`, `3.65`, and `3.91 KB/actor` vs Alien's `1.59 KB/actor` guarded stacks).
+- **Ping-pong (`W=4` workers, median of 5 runs, verified checksums):** Leads at **61.4 ns/hop** (**2.51x** Go, **3.20x** Node.js, **3.62x** Erlang, **139x–146x** C/Rust; `1.35 MB` VmHWM).
+- **Ring & actor churn:** `ring` at **130.9 ns/hop** (**1.39x** Go, **2.55x** Node.js, **2.69x** Erlang); `churn` at **0.51 us/actor** (**6.51x** Erlang, **45.9x–74.2x** C/Rust).
+- **HTTP/1.1 keep-alive:** Delivers **469.6k req/s** (**2.75x** Go `net/http`, **2.47x** Erlang, **5.29x** Node.js) with actor-per-connection isolation.
+- **Fanout scale-up:** Scales to `50,000` live actors on 4 workers at `1.59 KB/actor` (vs Go `2.79`, Node.js `3.65`, Erlang `3.91 KB/actor`; C/Rust hit OS-thread limits at `1,000`).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
 <details>
@@ -209,7 +214,9 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **2,128x–33,579x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.098 ms` vs `57.0`–`2,938 ms`), runs the MiniGPT training step **2.64x faster** (`1.84` vs `4.85 ms`), runs fused RMSNorm+GELU **1.98x faster** (`0.016` vs `0.032 ms`), and runs `256x256` single GEMM **2.56x faster** (`982` vs `384 GF/s`).
+- **Graph compile (`AMD EPYC-Genoa Processor`, `8` threads, `0` leaked handles):** Compiles graph plans **2,128x–33,579x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.098 ms` vs `57.0`–`2,938 ms`).
+- **GEMM & fused blocks:** Runs `256x256` GEMM **2.56x faster** (`982` vs `384 GF/s`) and fused RMSNorm+GELU **1.98x faster** (`0.016` vs `0.032 ms`).
+- **Training & KV decode:** Runs MiniGPT training step **2.64x faster** (`1.84` vs `4.85 ms`) and GPT-2 KV decode **2.52x faster** (`0.106` vs `0.266 ms/tok`).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 <details>
