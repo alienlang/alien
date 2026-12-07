@@ -19,7 +19,7 @@
   - Compile-time typed schemas (`deftable`) and staged macros (`defquery-global-agg`, `defquery-direct-group`) sit beside full homoiconic **AlienQL (`exp.dw.aql`)** (`with` CTEs, `:having`, `:window`, `:distinct`, `union`/`intersect`/`except`, multi-key/semi/anti/left joins).
   - Executes on a fused affine-FBIP vectorized & multi-core `pmap` physical engine (`exp.dw.aql_exec_{vec,agg,fast,par}`), with W^X sandboxed native UDFs (`exp.dw.udf_jit`), interactive/batch CLI/REPL (`tools/dw/alien_dw.aln`), and `2.76 MiB` zero-dependency **`AlienDW-Wasm`** + AArch64 `--lib` C-ABI (`exp.dw.embed_wasm`).
   - Streaming disk-spilling external HashAgg & Grace Join (`exp.dw.exec_spill`: 8M rows / 3M groups in **850 ms at 107.7 MB RSS** while DuckDB OOMs up to 128 MB).
-  - Runs **16 statically-verified Alien-S-GPU PTX kernels** scaling from 1x to 8x NVIDIA A100 GPUs (**1B rows in `1.86-8.76 ms`**, **10B-row 480 GB out-of-VRAM streaming**, and zero-copy GPU VRAM OLAP->Alien-ML SGD & 2-layer ReLU MLP training).
+  - Runs **22 statically-verified Alien-S-GPU PTX kernels** scaling from 1x to 8x NVIDIA A100 GPUs (**600M-row SF100**, **1B rows in `1.86-8.76 ms`**, **10B-row 480 GB out-of-VRAM streaming**, and zero-copy 8-GPU VRAM OLAP->Alien-ML SGD & DDP ReLU MLP training).
 - **SQL strictly for rendering (`exp.dw.sql_render`) & native binary `ALNR` RPC**:
   - AlienDW executes **AlienQL (`AQL`) only** (zero SQL parsing/execution and zero legacy PGWire surface).
   - For exporting schemas or queries to external databases, pure `--caps none --strict-types` `exp.dw.sql_render` projects typed `DwSchema` DDL and `DwPlan` queries into SQLi-immune parameterized PostgreSQL / DuckDB / SQLite SQL (`$1` / `?1`).
@@ -54,7 +54,7 @@ build/alien -O2 --strict-types --lib-dir lib --file tools/dw/alien_dw.aln --out-
 # 4. Zero-dependency native contract verifier on pure AlienDW invariants (7 contracts, 20 VCs)
 build/alien --strict-types --caps none --file lib/exp/dw/verify_dw.aln --verify-native --json
 
-# 5. Mechanized Lean 4.36.0 proofs (86 public / 90 total zero-sorry theorems; requires lean)
+# 5. Mechanized Lean 4.36.0 proofs (112 #print axioms-audited / 114 public / 118 total zero-sorry theorems; requires lean)
 build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/dw/DwOptProofs.lean
 ```
 
@@ -131,7 +131,7 @@ Both the compile-time staged query (`rev-by-region`) and dynamic AlienQL (`dw-aq
 
 ## 3. Core Capabilities & Module Map
 
-All 40 checked-in modules under [`lib/exp/dw/`](../lib/exp/dw/) split cleanly between a pure `--caps none --strict-types` analytical core and thin effectful shells for multicore execution, local/cloud storage, `ALNR` wire servers, disk spilling, W^X sandboxed UDFs, and multi-GPU CUDA execution:
+All 47 checked-in modules under [`lib/exp/dw/`](../lib/exp/dw/) split cleanly between a pure `--caps none --strict-types` analytical core and thin effectful shells for multicore execution, local/cloud storage, `ALNR` wire servers, disk spilling, W^X sandboxed UDFs, and multi-GPU CUDA execution:
 
 - **Schema, Columnar Format, Planning & Core Operators (Pure `--caps none`)**:
   - [`lib/exp/dw/schema.aln`](../lib/exp/dw/schema.aln): `DwType`, `DwSchema` (`u60` schema hash), `DwVal`, `DwExecConfig`, exact 117-bit `IntSum117`, 3-limb checked `DwDec64`, canonical float total order, `SafeNeumaier` summation, and `8 x 256` `u56` tabulation SBBF hashing.
@@ -165,7 +165,7 @@ All 40 checked-in modules under [`lib/exp/dw/`](../lib/exp/dw/) split cleanly be
   - [`lib/exp/dw/codec_parquet.aln`](../lib/exp/dw/codec_parquet.aln) *(Pure `--caps none`)*: Pure-Alien Apache Parquet reader/writer (`PLAIN`/`RLE`/`DICT` -> zero-copy `ChunkStrDict`, `UNCOMPRESSED`/`SNAPPY`/`GZIP`/`LZ4`/`ZSTD`), footer-only metadata `COUNT`/`MIN`/`MAX`, and sound 3VL row-group min/max pruning.
   - [`lib/exp/dw/parquet_scan.aln`](../lib/exp/dw/parquet_scan.aln) *(`!fs !fs-ro !actors !try`)*:
     - Direct-on-disk batched `io_uring` (`uring-ring-pread-u8`) Parquet lakehouse engine with footer-only metadata, byte-range column projection, row-group pruning, bulk PLAIN `bytes-to-vec` decode, and 1-pass worker-local fused evaluation.
-  - [`lib/exp/dw/embed_wasm.aln`](../lib/exp/dw/embed_wasm.aln) *(Pure `--caps none`)*: Zero-dependency `AlienDW-Wasm` (`--target wasm32`, `2.76 MiB` vs DuckDB-Wasm ~35 MiB) & native AArch64 `--lib` C-ABI analytical library (AQL Q6/Q1/Join/CTE+Window/SetOps, HLL, and in-Wasm SQL renderer).
+  - [`lib/exp/dw/embed_wasm.aln`](../lib/exp/dw/embed_wasm.aln) & [`lib/exp/dw/embed_lite_wasm.aln`](../lib/exp/dw/embed_lite_wasm.aln) *(Pure `--caps none`)*: Zero-dependency `AlienDW-Wasm` (`2.76 MiB` full AQL/HLL/SQL renderer) and **`101.8 KiB` raw / `46.1 KiB` gzip `AlienDW-Lite`** (`344x` smaller than DuckDB-Wasm, plus `224 KiB` AArch64 `--lib` C-ABI).
   - [`lib/exp/dw/codec_iceberg.aln`](../lib/exp/dw/codec_iceberg.aln) *(Pure `--caps none`)*: Pure Apache Iceberg v2 metadata/manifest JSON codec (RFC 8259 string/depth-aware scanner) and scoped S3 orphan GC planner.
   - [`lib/exp/dw/iceberg_ext.aln`](../lib/exp/dw/iceberg_ext.aln) *(Pure `--caps none`)*:
     - Full Apache Iceberg v2 extensions: Appendix B Murmur3-32 and hidden partition transforms (`year`/`month`/`day`/`bucket[N]`/`truncate[W]` with UTF-8 code-point truncation).

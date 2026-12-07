@@ -48,7 +48,7 @@ if [ ! -x "$REPO_ROOT/build/alien" ]; then
   exit 1
 fi
 
-# Resolve the real Node.js binary once (bypassing telemetry wrappers such as nodejs-wrapper -> scribe_cat)
+# Resolve the real Node.js binary once (bypassing launcher or telemetry wrapper scripts)
 HAVE_NODE=0
 NODE_BIN=""
 NODE_RAW=""

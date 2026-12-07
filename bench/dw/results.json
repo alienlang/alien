@@ -6,8 +6,8 @@
     "rows": 1000000,
     "metric": "p50_ms",
     "checksum_parity_verified": true,
-    "lean4_optimizer_proofs": 86,
-    "lean4_proofs_commit": "b461fd79b"
+    "lean4_optimizer_proofs": 112,
+    "lean4_proofs_commit": "c61359c6d"
   },
   "workloads": {
     "q1_scan_agg_t1": {
