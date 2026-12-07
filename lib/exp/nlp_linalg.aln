@@ -1,0 +1,290 @@
+;;; Dense Cholesky and Bunch-Kaufman LDL^T kernels with inertia for the nonlinear programming solvers.
+(module exp.nlp_linalg
+  (import result :as r)
+  (import exp.nlp_core :as c)
+  (export Ldl chol-factor chol-solve lower-solve upper-t-solve ldl-factor ldl-solve ldl-inertia max-abs)
+
+  ;; Module-private scalar helpers keep the unboxed f64 calling convention on these hot paths.
+  ;; True for every finite double including +-DBL_MAX: x - x is exactly 0 then, and NaN for NaN or an infinity.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Absolute value that maps -0.0 to 0.0.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) (f64+ x 0.0)))
+
+  ;; Larger of two doubles; a NaN first argument yields the second.
+  (def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Smaller of two doubles; a NaN first argument yields the second.
+  (def- minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+  ;; Largest dense order: n*n stays within the 33,554,432-lane vector cap with no fixnum wraparound.
+  (def- max-order () -> i64 5792)
+
+  ;; An order in [1, 5792] (callers test fixnump first, which also narrows the value).
+  (def- order-ok? ((n i64)) -> bool (and (fx> n 0) (fx<= n (max-order))))
+
+  ;; Infinity norm by a left-to-right scan.
+  (def- inf-norm-from ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (inf-norm-from v (fx+ i 1) n (maxf acc (absf (f64-vec-ref v i))))))
+
+  ;; Dot product of n lanes from offset a0 of a and lane 0 of b, in index order.
+  (def- dot-from ((a &f64-vec) (a0 i64) (b &f64-vec) (k i64) (n i64) (acc f64)) -> f64
+    (if (fx>= k n) acc (dot-from a a0 b (fx+ k 1) n (f64+ acc (f64* (f64-vec-ref a (fx+ a0 k)) (f64-vec-ref b k))))))
+
+  ;; Fresh copy of the first n lanes.
+  (def- copy-n ((src &f64-vec) (n i64)) -> !f64-vec (copy-into src (f64-vec-make n 0.0) 0 n))
+
+  ;; Copies lanes [i, n).
+  (def- copy-into ((src &f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (copy-into src (f64-vec-set out i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Factor storage, pivots (1x1: row index; 2x2: -(row+1) on both lanes), and (positive, negative, zero) counts.
+  (type Ldl (tuple f64-vec i64-vec i64 i64 i64))
+
+  ;; Row-major entry index.
+  (def- ix ((i i64) (j i64) (n i64)) -> i64 (fx+ (fx* i n) j))
+
+  ;; Largest magnitude over all lanes, used for scale-relative pivot tolerances.
+  (def max-abs ((a &f64-vec)) -> f64 (inf-norm-from a 0 (f64-vec-len a) 0.0))
+
+  ;; Sum of L[i,k]*L[j,k] for k < upto, in index order.
+  (def- row-dot ((l &f64-vec) (i i64) (j i64) (k i64) (upto i64) (n i64) (acc f64)) -> f64
+    (if (fx>= k upto) acc (row-dot l i j (fx+ k 1) upto n (f64+ acc (f64* (f64-vec-ref l (ix i k n)) (f64-vec-ref l (ix j k n)))))))
+
+  ;; Fills column j below the diagonal once the diagonal is known.
+  (def- chol-below ((l !f64-vec) (a f64-vec) (i i64) (j i64) (n i64) (d f64)) -> !f64-vec
+    (if (fx>= i n) l
+      (let ((v (f64/ (f64- (f64-vec-ref a (ix i j n)) (row-dot l i j 0 j n 0.0)) d)))
+        (chol-below (f64-vec-set l (ix i j n) v) a (fx+ i 1) j n d))))
+
+  ;; Column-by-column Cholesky; a nonpositive or nonfinite pivot fails closed.
+  (def- chol-cols ((l !f64-vec) (a f64-vec) (j i64) (n i64) (floor f64)) -> (r/Result f64-vec str)
+    (if (fx>= j n) (if (c/vfinite? l) (r/Ok l) (r/Err "nlp: nonfinite Cholesky factor"))
+      (let ((d (f64- (f64-vec-ref a (ix j j n)) (row-dot l j j 0 j n 0.0))))
+        (if (not (and (finite? d) (f64> d floor))) (r/Err "nlp: matrix is not positive definite")
+          (let ((s (f64sqrt d)))
+            (chol-cols (chol-below (f64-vec-set l (ix j j n) s) a (fx+ j 1) j n s) a (fx+ j 1) n floor))))))
+
+  ;; Lower Cholesky factor (row-major, zero upper part) of a symmetric positive definite n*n matrix, 1 <= n <= 5792.
+  (def chol-factor ((a f64-vec) (n int)) -> (r/Result f64-vec str)
+    (if (and (fixnump n) (order-ok? n) (fx= (f64-vec-len a) (fx* n n)) (c/vfinite? a))
+      (chol-cols (f64-vec-make (fx* n n) 0.0) a 0 n (f64* 1.0e-300 (maxf1 (max-abs a))))
+      (r/Err "nlp: invalid Cholesky input")))
+
+  ;; Never lets a zero scale make the pivot floor vanish.
+  (def- maxf1 ((x f64)) -> f64 (maxf x 1.0e-300))
+
+  ;; Forward substitution with a lower factor: solves L y = b.
+  (def- fwd ((l f64-vec) (y !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) y
+      (let ((v (f64/ (f64- (f64-vec-ref y i) (dot-from l (fx* i n) y 0 i 0.0)) (f64-vec-ref l (ix i i n)))))
+        (fwd l (f64-vec-set y i v) (fx+ i 1) n))))
+
+  ;; A triangular solve needs an n*n factor and an n-lane right-hand side.
+  (def- tri-ok? ((l &f64-vec) (b &f64-vec) (n i64)) -> bool
+    (and (order-ok? n) (fx= (f64-vec-len l) (fx* n n)) (fx= (f64-vec-len b) n)))
+
+  ;; Solves L y = b for a lower-triangular row-major factor; empty for mis-sized input.
+  (def lower-solve ((l f64-vec) (b &f64-vec) (n int)) -> !f64-vec
+    (if (and (fixnump n) (tri-ok? l b n)) (fwd l (copy-n b n) 0 n) (f64-vec-make 0 0.0)))
+
+  ;; Sum of L[k,i]*x[k] over k in (i, n).
+  (def- col-tail ((l &f64-vec) (x &f64-vec) (i i64) (k i64) (n i64) (acc f64)) -> f64
+    (if (fx>= k n) acc (col-tail l x i (fx+ k 1) n (f64+ acc (f64* (f64-vec-ref l (ix k i n)) (f64-vec-ref x k))))))
+
+  ;; Back substitution with the transpose of a lower factor.
+  (def- bwd ((l f64-vec) (x !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx< i 0) x
+      (let ((v (f64/ (f64- (f64-vec-ref x i) (col-tail l x i (fx+ i 1) n 0.0)) (f64-vec-ref l (ix i i n)))))
+        (bwd l (f64-vec-set x i v) (fx- i 1) n))))
+
+  ;; Solves L^T x = y; empty for mis-sized input.
+  (def upper-t-solve ((l f64-vec) (y &f64-vec) (n int)) -> !f64-vec
+    (if (and (fixnump n) (tri-ok? l y n)) (bwd l (copy-n y n) (fx- n 1) n) (f64-vec-make 0 0.0)))
+
+  ;; Solves (L L^T) x = b; empty for mis-sized input.
+  (def chol-solve ((l f64-vec) (b &f64-vec) (n int)) -> !f64-vec
+    (if (and (fixnump n) (tri-ok? l b n)) (bwd l (fwd l (copy-n b n) 0 n) (fx- n 1) n) (f64-vec-make 0 0.0)))
+
+  ;; Index of the largest |A[i,k]| for i in [from, n), or -1 when the range is empty.
+  (def- col-argmax ((a &f64-vec) (k i64) (i i64) (n i64) (best i64) (mag f64)) -> i64
+    (if (fx>= i n) best
+      (let ((v (absf (f64-vec-ref a (ix i k n)))))
+        (if (f64> v mag) (col-argmax a k (fx+ i 1) n i v) (col-argmax a k (fx+ i 1) n best mag)))))
+
+  ;; Largest |A[r,j]| for j in [k, n) excluding j = r.
+  (def- row-max ((a &f64-vec) (r i64) (j i64) (n i64) (acc f64)) -> f64
+    (cond ((fx>= j n) acc)
+      ((fx= j r) (row-max a r (fx+ j 1) n acc))
+      (t (row-max a r (fx+ j 1) n (maxf acc (absf (f64-vec-ref a (ix r j n))))))))
+
+  ;; Swaps two entries of the affine buffer.
+  (def- swap2 ((a !f64-vec) (p i64) (q i64)) -> !f64-vec
+    (if (fx= p q) a
+      (let ((x (f64-vec-ref a p)) (y (f64-vec-ref a q))) (f64-vec-set (f64-vec-set a p y) q x))))
+
+  ;; Symmetric interchange of rows and columns p, q within the trailing block [k, n).
+  (def- swap-rows ((a !f64-vec) (p i64) (q i64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) a (swap-rows (swap2 a (ix p j n) (ix q j n)) p q (fx+ j 1) n)))
+
+  ;; Column half of the symmetric interchange.
+  (def- swap-cols ((a !f64-vec) (p i64) (q i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) a (swap-cols (swap2 a (ix i p n) (ix i q n)) p q (fx+ i 1) n)))
+
+  ;; Full symmetric interchange of p and q restricted to the trailing block.
+  (def- interchange ((a !f64-vec) (p i64) (q i64) (k i64) (n i64)) -> !f64-vec
+    (if (fx= p q) a (swap-cols (swap-rows a p q k n) p q k n)))
+
+  ;; Scales column k below the pivot into L multipliers.
+  (def- scale-col ((a !f64-vec) (k i64) (i i64) (n i64) (d f64)) -> !f64-vec
+    (if (fx>= i n) a (scale-col (f64-vec-set a (ix i k n) (f64/ (f64-vec-ref a (ix i k n)) d)) k (fx+ i 1) n d)))
+
+  ;; Rank-one trailing update A[i,j] -= l_i * A[k,j] over rows and columns after k.
+  (def- update1 ((a !f64-vec) (k i64) (i i64) (j i64) (n i64)) -> !f64-vec
+    (cond ((fx>= i n) a)
+      ((fx>= j n) (update1 a k (fx+ i 1) (fx+ k 1) n))
+      (t (let ((v (f64- (f64-vec-ref a (ix i j n)) (f64* (f64-vec-ref a (ix i k n)) (f64-vec-ref a (ix k j n))))))
+           (update1 (f64-vec-set a (ix i j n) v) k i (fx+ j 1) n)))))
+
+  ;; Converts rows below a 2x2 pivot into the two L multiplier columns.
+  (def- scale2 ((a !f64-vec) (k i64) (i i64) (n i64) (p f64) (q f64) (s f64) (det f64)) -> !f64-vec
+    (if (fx>= i n) a
+      (let* ((x (f64-vec-ref a (ix i k n))) (y (f64-vec-ref a (ix i (fx+ k 1) n)))
+             (l0 (f64/ (f64- (f64* x s) (f64* y q)) det)) (l1 (f64/ (f64- (f64* y p) (f64* x q)) det)))
+        (scale2 (f64-vec-set (f64-vec-set a (ix i k n) l0) (ix i (fx+ k 1) n) l1) k (fx+ i 1) n p q s det))))
+
+  ;; Rank-two trailing update using the original pivot rows k and k+1.
+  (def- update2 ((a !f64-vec) (k i64) (i i64) (j i64) (n i64)) -> !f64-vec
+    (cond ((fx>= i n) a)
+      ((fx>= j n) (update2 a k (fx+ i 1) (fx+ k 2) n))
+      (t (let ((v (f64- (f64-vec-ref a (ix i j n))
+                    (f64+ (f64* (f64-vec-ref a (ix i k n)) (f64-vec-ref a (ix k j n)))
+                      (f64* (f64-vec-ref a (ix i (fx+ k 1) n)) (f64-vec-ref a (ix (fx+ k 1) j n)))))))
+           (update2 (f64-vec-set a (ix i j n) v) k i (fx+ j 1) n)))))
+
+  ;; Classifies one eigenvalue against the zero tolerance.
+  (def- classify ((v f64) (ztol f64) (pos i64) (neg i64) (zero i64)) -> (tuple i64 i64 i64)
+    (cond ((f64> v ztol) (vec (fx+ pos 1) neg zero)) ((f64< v (f64- 0.0 ztol)) (vec pos (fx+ neg 1) zero))
+      (t (vec pos neg (fx+ zero 1)))))
+
+  ;; Exact eigenvalues of the symmetric 2x2 pivot block, classified separately.
+  (def- classify2 ((p f64) (q f64) (s f64) (ztol f64) (pos i64) (neg i64) (zero i64)) -> (tuple i64 i64 i64)
+    (let* ((m (f64* 0.5 (f64+ p s))) (h (f64* 0.5 (f64- p s))) (r (hypot h q))
+           (t1 (classify (f64+ m r) ztol pos neg zero)))
+      (classify (f64- m r) ztol (at t1 0) (at t1 1) (at t1 2))))
+
+  ;; Overflow-safe sqrt(a^2 + b^2).
+  (def- hypot ((a f64) (b f64)) -> f64
+    (let* ((x (absf a)) (y (absf b)) (big (maxf x y)) (small (minf x y)))
+      (if (f64= big 0.0) 0.0 (let ((t (f64/ small big))) (f64* big (f64sqrt (f64+ 1.0 (f64* t t))))))))
+
+  ;; Bunch-Kaufman pivot choice (alpha = (1+sqrt 17)/8): returns (kp, kstep). A 1x1 pivot must exceed ztol, so a
+  ;; pivot that would be classified zero is never divided by; with colmax > ztol the 2x2 block is then nonsingular.
+  (def- choose ((a &f64-vec) (k i64) (n i64) (akk f64) (imax i64) (colmax f64) (ztol f64)) -> (pair i64 i64)
+    (let ((alpha 0.6403882032022076))
+      (if (and (f64> akk ztol) (n-ge akk (f64* alpha colmax))) (cons k 1)
+        (let ((rowmax (row-max a imax k n 0.0)) (amm (absf (f64-vec-ref a (ix imax imax n)))))
+          (cond ((and (f64> akk ztol) (n-ge (f64* akk rowmax) (f64* alpha (f64* colmax colmax)))) (cons k 1))
+            ((and (f64> amm ztol) (n-ge amm (f64* alpha rowmax))) (cons imax 1))
+            (t (cons imax 2)))))))
+
+  ;; NaN-safe greater-or-equal.
+  (def- n-ge ((a f64) (b f64)) -> bool (not (f64< a b)))
+
+  ;; Applies one 1x1 or 2x2 elimination step and records pivots and inertia.
+  (def- bk-step ((a !f64-vec) (piv !i64-vec) (k i64) (n i64) (ztol f64) (pos i64) (neg i64) (zero i64)) -> (r/Result Ldl str)
+    (if (fx>= k n) (bk-finish a piv pos neg zero)
+      (let* ((akk (absf (f64-vec-ref a (ix k k n)))) (imax (col-argmax a k (fx+ k 1) n -1 -1.0))
+             (colmax (if (fx< imax 0) 0.0 (absf (f64-vec-ref a (ix imax k n))))))
+        (if (not (f64> (maxf akk colmax) ztol))
+          (let ((cl (classify 0.0 ztol pos neg zero)))
+            (bk-step (zero-col a k (fx+ k 1) n) (i64-vec-set piv k k) (fx+ k 1) n ztol (at cl 0) (at cl 1) (at cl 2)))
+          (let* ((ch (choose a k n akk imax colmax ztol)) (kp (car ch)) (kstep (cdr ch)))
+            (if (fx= kstep 1)
+              (bk-one (interchange a k kp k n) piv k kp n ztol pos neg zero)
+              (bk-two (interchange a (fx+ k 1) kp k n) piv k kp n ztol pos neg zero)))))))
+
+  ;; Clears a numerically zero column so it contributes nothing to later solves.
+  (def- zero-col ((a !f64-vec) (k i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) a (zero-col (f64-vec-set a (ix i k n) 0.0) k (fx+ i 1) n)))
+
+  ;; 1x1 pivot elimination.
+  (def- bk-one ((a !f64-vec) (piv !i64-vec) (k i64) (kp i64) (n i64) (ztol f64) (pos i64) (neg i64) (zero i64)) -> (r/Result Ldl str)
+    (let* ((d (f64-vec-ref a (ix k k n))) (cl (classify d ztol pos neg zero)))
+      (bk-step (update1 (scale-col a k (fx+ k 1) n d) k (fx+ k 1) (fx+ k 1) n) (i64-vec-set piv k kp)
+        (fx+ k 1) n ztol (at cl 0) (at cl 1) (at cl 2))))
+
+  ;; 2x2 pivot elimination on rows k and k+1.
+  (def- bk-two ((a !f64-vec) (piv !i64-vec) (k i64) (kp i64) (n i64) (ztol f64) (pos i64) (neg i64) (zero i64)) -> (r/Result Ldl str)
+    (let* ((p (f64-vec-ref a (ix k k n))) (q (f64-vec-ref a (ix (fx+ k 1) k n))) (s (f64-vec-ref a (ix (fx+ k 1) (fx+ k 1) n)))
+           (det (f64- (f64* p s) (f64* q q))) (cl (classify2 p q s ztol pos neg zero)) (code (fx- -1 kp)))
+      (if (not (and (finite? det) (not (f64= det 0.0)))) (r/Err "nlp: singular 2x2 pivot")
+        (bk-step (update2 (scale2 a k (fx+ k 2) n p q s det) k (fx+ k 2) (fx+ k 2) n)
+          (i64-vec-set (i64-vec-set piv k code) (fx+ k 1) code) (fx+ k 2) n ztol (at cl 0) (at cl 1) (at cl 2)))))
+
+  ;; Publishes a finite factor with its inertia.
+  (def- bk-finish ((a f64-vec) (piv i64-vec) (pos i64) (neg i64) (zero i64)) -> (r/Result Ldl str)
+    (if (c/vfinite? a) (let (((f Ldl) (vec a piv pos neg zero))) (r/Ok f)) (r/Err "nlp: nonfinite LDL factor")))
+
+  ;; Symmetric indefinite LDL^T with Bunch-Kaufman pivoting (1 <= n <= 5792); |pivot eigenvalue| <= ztol counts as zero.
+  (def ldl-factor ((a f64-vec) (n int) (ztol f64)) -> (r/Result Ldl str)
+    (if (and (fixnump n) (order-ok? n) (fx= (f64-vec-len a) (fx* n n)) (c/vfinite? a) (finite? ztol) (not (f64< ztol 0.0)))
+      (bk-step (copy-n a (fx* n n)) (i64-vec-make n 0) 0 n ztol 0 0 0)
+      (r/Err "nlp: invalid LDL input")))
+
+  ;; Pivot codes as ldl-factor writes them: 1x1 entries name a row in [k, n); a 2x2 pair writes the same code -(r+1)
+  ;; with r in [k+1, n) on lanes k and k+1. Every lane is a fixnum.
+  (def- pivots-ok? ((piv &i64-vec) (k i64) (n i64)) -> bool
+    (if (fx>= k n) t
+      (let ((p (i64-vec-ref piv k)))
+        (cond ((not (fixnump p)) nil)
+          ((fx>= p 0) (and (fx>= p k) (fx< p n) (pivots-ok? piv (fx+ k 1) n)))
+          (t (let ((r (fx- -1 p)))
+               (and (fx< (fx+ k 1) n) (fx= (i64-vec-ref piv (fx+ k 1)) p) (fx> r k) (fx< r n) (pivots-ok? piv (fx+ k 2) n))))))))
+
+  ;; Structural check of a possibly forged factorization of order n.
+  (def- (ldl-ok? a) ((f a) (n i64)) -> bool
+    (and (vecp f) (fx= (len f) 5) (f64-vecp (at f 0)) (i64-vecp (at f 1)) (fixnump (at f 2)) (fixnump (at f 3)) (fixnump (at f 4))
+      (fx= (len (at f 0)) (fx* n n)) (fx= (len (at f 1)) n) (pivots-ok? (at f 1) 0 n)))
+
+  ;; Inertia (positive, negative, zero) of a factorization; (0 0 0) for a malformed record.
+  (def (ldl-inertia a) ((f a)) -> (tuple i64 i64 i64)
+    (if (and (vecp f) (fx= (len f) 5) (fixnump (at f 2)) (fixnump (at f 3)) (fixnump (at f 4))) (vec (at f 2) (at f 3) (at f 4))
+      (vec 0 0 0)))
+
+  ;; Subtracts column k of L (rows after `from`) times x[k].
+  (def- elim ((l f64-vec) (x !f64-vec) (k i64) (i i64) (n i64) (v f64)) -> !f64-vec
+    (if (fx>= i n) x (elim l (f64-vec-set x i (f64- (f64-vec-ref x i) (f64* (f64-vec-ref l (ix i k n)) v))) k (fx+ i 1) n v)))
+
+  ;; Forward pass of the product-form solve, including interleaved interchanges and D solves.
+  (def- ldl-fwd ((l f64-vec) (piv i64-vec) (x !f64-vec) (k i64) (n i64) (ztol f64)) -> !f64-vec
+    (if (fx>= k n) x
+      (let ((p (i64-vec-ref piv k)))
+        (if (fx>= p 0)
+          (let* (((x1 !f64-vec) (swap2 x k p)) (v (f64-vec-ref x1 k)) ((x2 !f64-vec) (elim l x1 k (fx+ k 1) n v))
+                 (d (f64-vec-ref l (ix k k n))))
+            (ldl-fwd l piv (f64-vec-set x2 k (if (f64> (absf d) ztol) (f64/ v d) 0.0)) (fx+ k 1) n ztol))
+          (let* ((kp (fx- -1 p)) ((x1 !f64-vec) (swap2 x (fx+ k 1) kp)) (u (f64-vec-ref x1 k)) (w (f64-vec-ref x1 (fx+ k 1)))
+                 ((x2 !f64-vec) (elim l (elim l x1 k (fx+ k 2) n u) (fx+ k 1) (fx+ k 2) n w))
+                 (a (f64-vec-ref l (ix k k n))) (b (f64-vec-ref l (ix (fx+ k 1) k n))) (s (f64-vec-ref l (ix (fx+ k 1) (fx+ k 1) n)))
+                 (det (f64- (f64* a s) (f64* b b))))
+            (ldl-fwd l piv (f64-vec-set (f64-vec-set x2 k (f64/ (f64- (f64* s u) (f64* b w)) det))
+                             (fx+ k 1) (f64/ (f64- (f64* a w) (f64* b u)) det)) (fx+ k 2) n ztol))))))
+
+  ;; Backward pass with L^T and the interchanges in reverse.
+  (def- ldl-bwd ((l f64-vec) (piv i64-vec) (x !f64-vec) (k i64) (n i64)) -> !f64-vec
+    (if (fx< k 0) x
+      (let ((p (i64-vec-ref piv k)))
+        (if (fx>= p 0)
+          (let ((v (f64- (f64-vec-ref x k) (col-tail l x k (fx+ k 1) n 0.0))))
+            (ldl-bwd l piv (swap2 (f64-vec-set x k v) k p) (fx- k 1) n))
+          (let* ((v1 (f64- (f64-vec-ref x k) (col-tail l x k (fx+ k 1) n 0.0)))
+                 (v0 (f64- (f64-vec-ref x (fx- k 1)) (col-tail l x (fx- k 1) (fx+ k 1) n 0.0))))
+            (ldl-bwd l piv (swap2 (f64-vec-set (f64-vec-set x k v1) (fx- k 1) v0) k (fx- -1 p)) (fx- k 2) n))))))
+
+  ;; Solves K x = b with a factorization from ldl-factor (zero 1x1 pivots give zero components); empty for malformed input.
+  (def (ldl-solve a) ((f a) (b &f64-vec) (n int) (ztol f64)) -> !f64-vec
+    (if (and (fixnump n) (order-ok? n) (vecp f) (ldl-ok? f n) (fx= (f64-vec-len b) n) (finite? ztol) (not (f64< ztol 0.0)))
+      (let (((fl Ldl) (at (vec 0 f) 1)))
+        (ldl-bwd (at fl 0) (at fl 1) (ldl-fwd (at fl 0) (at fl 1) (copy-n b n) 0 n ztol) (fx- n 1) n))
+      (f64-vec-make 0 0.0))))

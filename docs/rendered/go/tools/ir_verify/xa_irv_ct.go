@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 113 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -493,6 +493,8 @@ func xcbDecideVals(cc string, x int64, y int64) int64 {
 // Flags source for a compare of a and b (same-p = same dynamic value).
 func xcbCmpSrc(a any, b any, sameP bool) any {
 	if alTruthy(sameP) {
+		return []any{"eq"}
+	} else if ((!(xctSo(a) == nil)) && (!(xctSo(b) == nil)) && (xctSo(a) == xctSo(b))) {
 		return []any{"eq"}
 	} else if (alTruthy(xctKnownP(a)) && alTruthy(xctKnownP(b))) {
 		return []any{"vals", xctKo(a), xctKo(b)}
@@ -1254,23 +1256,141 @@ func xcbStepStack(c XaiCfgMap, st any, ins any, idx int64) any {
 	}
 }
 
+// Pseudo-register key under which a path tracks the last value it stored into thread-context word off: the
+// multi-value count and marker (216, 224) and the GC-scanned value slots (multi-value roots, extra arguments), or nil.
+// The key travels with the register map into callees (which read their extra arguments through it) and back with
+// their exit state (multi-value results), is rebased like any frame address, joins to top when paths disagree on
+// whether they wrote it, and is dropped at every runtime helper call.
+func xcbTcKey(off int64) any {
+	if ((off == 216) || (off == 224) || alTruthy(xctTcValSlotP(off))) {
+		return alCat("tc", alStr(off))
+	} else {
+		return nil
+	}
+}
+
+// Record a w=8 store of v to thread-context word off in the path-tracked pseudo registers.
+func xcbTcPathStore(st any, off int64, v any) any {
+	k := xcbTcKey(off)
+	if (k == nil) {
+		return st
+	} else {
+		return []any{alPut(alAt(st, 0), k, v), alAt(st, 1), alAt(st, 2), alAt(st, 3)}
+	}
+}
+
+// Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
+// the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
+// (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
+// read from it is widened to carry no known constant bits that could prune a reachable branch.
+func xcbTcPathLoad(c XaiCfgMap, st any, off int64, where string) any {
+	k := xcbTcKey(off)
+	v := func() any { if (k == nil) { return nil }; return alGet(alAt(st, 0), k) }()
+	if ((!(v == nil)) && (!alTruthy(xctTopLikeP(v)))) {
+		return alValues(c, v)
+	} else if (k == nil) {
+		return xctTcLoad(c, off, where)
+	} else {
+		c1, gv := xctTcLoad(c, off, where)
+		return alValues(c1, xctTcWiden(gv, xctTcValSlotP(off)))
+	}
+}
+
+// Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
+// value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
+// Every other known bit, non-negativity and object position is dropped.
+func xctTcWiden(v any, slotP bool) any {
+	rs := func() any {
+		if (!(xctSo(v) == nil)) {
+			return xctUnkRs()
+		} else if alTruthy(slotP) {
+			return xctRs(v)
+		} else {
+			return nil
+		}
+	}()
+	if (alTruthy(slotP) && alTruthy(xctFixnumP(v))) {
+		return xctMk(xctS(v), 7, 0, nil, xctFx(v), rs, nil)
+	} else {
+		return xctMk(
+			xctS(v),
+			0,
+			0,
+			nil,
+			func() any { if alTruthy(slotP) { return xctFx(v) }; return nil }(),
+			rs,
+			nil,
+		)
+	}
+}
+
+// Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
+// its prologue reloads them exactly (the "gs" fallback is widened).
+func xcbSeedTcArgs(st any, avs []any, i int64, nreg int64) any {
+	if (avs == nil) {
+		return st
+	} else if (i < nreg) {
+		return xcbSeedTcArgs(st, alTail(avs), alWrap((i + 1)), nreg)
+	} else {
+		return xcbSeedTcArgs(
+			xcbTcPathStore(st, alWrap((512 + alWrap((8 * alWrap((i - nreg)))))), alHead(avs)),
+			alTail(avs),
+			alWrap((i + 1)),
+			nreg,
+		)
+	}
+}
+
+// True when v carries no more information than fail-closed top (what a join with a path lacking the key yields).
+func xctTopLikeP(v any) bool {
+	return (alTruthy(xctS(v)) &&
+		(xctKz(v) == 0) &&
+		(xctKo(v) == 0) &&
+		(!(xctRs(v) == nil)) &&
+		alHas(xctRs(v), "unk"))
+}
+
+// Forget every path-tracked thread-context word (a runtime helper may rewrite any of them).
+func xcbDropTc(st any) any {
+	return []any{
+		xavListFold(
+			func(acc XctAmap, k any) XctAmap {
+				if (stringp(k) && alTruthy(xavStrStartsWithP(k, "tc"))) {
+					return alNarrow[XctAmap](alDel(acc, k))
+				} else {
+					return acc
+				}
+			},
+			alAt(st, 0),
+			mapKeys(alAt(st, 0)),
+		),
+		alAt(st, 1),
+		alAt(st, 2),
+		alAt(st, 3),
+	}
+}
+
 // GS (thread control block) and RIP-relative global accesses.
 func xcbStepGlobal(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
 	if (op == 70) {
-		return alValues(c, xcbSetVn(st, nth(1, ins), alMapGetOr(alGet(c, "gs"), nth(2, ins), xctPub()), xcbFresh(idx)), 0, nil)
+		c1, v := xcbTcPathLoad(c, st, nth(2, ins), xcbWhere(c, idx))
+		return alValues(c1, xcbSetVn(st, nth(1, ins), v, xcbFresh(idx)), 0, nil)
 	} else if (op == 71) {
-		c1 := func() any { if alTruthy(xctS(xcbReg(st, nth(2, ins)))) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c }()
-		return alValues(alPut(c1, "gs", alPut(alGet(c1, "gs"), nth(1, ins), xctJoin(alGet(alGet(c1, "gs"), nth(1, ins)), xcbReg(st, nth(2, ins))))), st, 0, nil)
+		v := xcbReg(st, nth(2, ins))
+		c1 := func() any { if (alTruthy(xctS(v)) && (!(alTruthy(xctTcFixSlotP(nth(1, ins), v))))) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c }()
+		return alValues(alPut(c1, "gs", alPut(alGet(c1, "gs"), nth(1, ins), xctJoin(alGet(alGet(c1, "gs"), nth(1, ins)), v))), xcbTcPathStore(st, nth(1, ins), v), 0, nil)
 	} else if (op == 150) {
-		return alValues(alPut(c, "gs", alPut(alGet(c, "gs"), nth(1, ins), xctJoin(alGet(alGet(c, "gs"), nth(1, ins)), xctConst(nth(2, ins))))), st, 0, nil)
+		return alValues(alPut(c, "gs", alPut(alGet(c, "gs"), nth(1, ins), xctJoin(alGet(alGet(c, "gs"), nth(1, ins)), xctConst(nth(2, ins))))), xcbTcPathStore(st, nth(1, ins), xctConst(nth(2, ins))), 0, nil)
 	} else if (op == 15) {
 		return alValues(c, xcbSet(st, nth(1, ins), xctPtrAv(alCat("g:", alStr(nth(2, ins))), "obj")), 0, nil)
-	} else if ((op == 16) || (op == 180)) {
+	} else if (op == 16) {
+		return alValues(c, xcbSetVn(st, nth(1, ins), xctCellLoadAv(c, nth(2, ins)), xcbFresh(idx)), 0, nil)
+	} else if (op == 180) {
 		s, fx_2 := xctRgReadLoop(c, []any{alCat("g:", alStr(nth(2, ins)))}, nil, nil, true)
 		return alValues(c, xcbSetVn(
 			st,
-			alWrap((nth(1, ins) + func() any { if (op == 180) { return 16 }; return 0 }())),
+			alWrap((nth(1, ins) + 16)),
 			xctMk(s, 0, 0, nil, fx_2, xctUnkRs(), nil),
 			xcbFresh(idx),
 		), 0, nil)
@@ -1491,7 +1611,7 @@ func xcbRtCall(c XaiCfgMap, st any, name string, idx int64) any {
 		return alValues(c2, nil)
 	} else {
 		gset, _, xset, _ := xavCallClobberMasks(name, alGet(c, "rt"), map[any]any{})
-		st2 := xcbClobber(xcbClobber(st, gset, 0, 0), xset, 16, 0)
+		st2 := xcbClobber(xcbClobber(xcbDropTc(st), gset, 0, 0), xset, 16, 0)
 		return alValues(c2, xcbSetFlags(xcbSet(st2, 0, r), true, nil))
 	}
 }
@@ -2073,8 +2193,9 @@ func xcbRounds(c XaiCfgMap, lbl string, st any, n int64) XaiCfgMap {
 	}
 }
 
-// Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (more than six arguments are not modeled),
-// every other register public, rsp at offset 0.
+// Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (later arguments are seeded into the
+// extra-argument words by xcb-seed-extra-args), the pinned heap pointer r12 a public pointer into the "hp" region
+// of inline-allocated objects, every other register public, rsp at offset 0.
 func xcbEntryState(avs []any) any {
 	regs := xavListFold(
 		func(acc XctAmap, r int64) XctAmap {
@@ -2118,7 +2239,7 @@ func xcbEntryState(avs []any) any {
 	argr := []any{7, 6, 2, 1, 8, 9}
 	regs2 := xcbBindArgRegs(regs, argr, avs)
 	return []any{
-		alPut(regs2, 4, xctMk(nil, 0, 0, nil, nil, nil, 0)),
+		alPut(alPut(regs2, 12, xctHpAv()), 4, xctMk(nil, 0, 0, nil, nil, nil, 0)),
 		[]any{nil, nil, nil},
 		map[any]any{},
 		map[any]any{},
@@ -2217,13 +2338,14 @@ func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, decl
 		return alValues(nil, func() any { if (rerr == nil) { return alCat("MIR function not found: ", want) }; return rerr }(), nil)
 	} else if ((!(byAir == nil)) && (!(xavListLen(labels) == xavListLen(lnames)))) {
 		return alValues(nil, alCat("AIR-L/MIR function count mismatch (", alStr(xavListLen(lnames)), " vs ", alStr(xavListLen(labels)), "): cannot map ", want, " to its MIR label"), nil)
-	} else if alTruthy(xavListAnyP(
-		func(i any) bool {
-			return (i >= func() any { if alEqual(arch, "a64") { return 8 }; return 6 }())
-		},
-		idxs,
-	)) {
-		return alValues(nil, alCat(want, ": secret parameter index >= ", func() any { if alEqual(arch, "a64") { return "8" }; return "6" }(), " (stack-passed arguments are not modeled at Level B)"), nil)
+	} else if (alTruthy(xavListAnyP(
+			func(i any) bool {
+				return (i >= xcbNreg(arch))
+			},
+			idxs,
+		)) &&
+		((f == nil) || (!(alTruthy(xcbGprParamsP(nth(2, f))))))) {
+		return alValues(nil, alCat(want, ": secret parameter index >= ", alStr(xcbNreg(arch)), " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)"), nil)
 	} else if alTruthy(xavListAnyP(
 		func(i any) bool {
 			return (i >= xavListLen(kinds))
@@ -2232,20 +2354,66 @@ func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, decl
 	)) {
 		return alValues(nil, alCat(want, ": secret parameter index out of range"), nil)
 	} else {
-		c0 := xcbArchCtx(
-			alPut(alPut(alPut(alPut(xctNewCtx(declass), "mfns", mfns), "mnames", mnames), "rt", rtTbls), "gs", map[any]any{}),
-			arch,
+		c0 := xctHpInit(
+			xcbArchCtx(
+				alPut(alPut(alPut(alPut(xctNewCtx(declass), "mfns", mfns), "mnames", mnames), "rt", rtTbls), "gs", map[any]any{}),
+				arch,
+			),
 		)
-		c1, avs := xctEntryArgsLoop(c0, kinds, 0, idxs, ovr, nil)
+		c1a, avs := xctEntryArgsLoop(c0, kinds, 0, idxs, ovr, nil)
+		c1 := xcbSeedExtraArgs(c1a, avs, 0, xcbNreg(arch))
 		viols := reverse(
 			alGet(xcbRounds(
 				c1,
 				lbl,
-				func() any { if alEqual(arch, "a64") { return xcaEntryState(avs) }; return xcbEntryState(avs) }(),
+				xcbSeedTcArgs(
+					func() any { if alEqual(arch, "a64") { return xcaEntryState(avs) }; return xcbEntryState(avs) }(),
+					avs,
+					0,
+					xcbNreg(arch),
+				),
 				0,
 			), "viol"),
 		)
 		return alValues((viols == nil), func() any { if (viols == nil) { return "OK" }; return alHead(viols) }(), viols)
+	}
+}
+
+// Number of register-passed integer arguments: six on x86-64 (rdi..r9), eight on AArch64 (x0..x7).
+func xcbNreg(arch string) int64 {
+	if alEqual(arch, "a64") {
+		return 8
+	} else {
+		return 6
+	}
+}
+
+// True when every AIR-L parameter travels in a general-purpose register or extra-argument word (val, i64 or ptr),
+// so argument i >= nreg sits at extra-argument index i - nreg (FP/SIMD parameters use their own registers).
+func xcbGprParamsP(ps any) bool {
+	return xavListAllP(
+		func(p any) bool {
+			ty := func() any { if (pairp(p) && pairp(alTail(p))) { return xavAirTypeStr(nth(1, p)) }; return "unknown" }()
+			return (alEqual(ty, "val") || alEqual(ty, "i64") || alEqual(ty, "ptr"))
+		},
+		ps,
+	)
+}
+
+// Seed the entry function's arguments past the register limit into the thread-context extra-argument words
+// gs:[512 + 8 (i - nreg)], where the caller stores them (boxed) and the callee prologue reloads them.
+func xcbSeedExtraArgs(c XaiCfgMap, avs []any, i int64, nreg int64) XaiCfgMap {
+	if (avs == nil) {
+		return c
+	} else if (i < nreg) {
+		return xcbSeedExtraArgs(c, alTail(avs), alWrap((i + 1)), nreg)
+	} else {
+		return xcbSeedExtraArgs(
+			alPut(c, "gs", alPut(alGet(c, "gs"), alWrap((512 + alWrap((8 * alWrap((i - nreg)))))), alHead(avs))),
+			alTail(avs),
+			alWrap((i + 1)),
+			nreg,
+		)
 	}
 }
 
