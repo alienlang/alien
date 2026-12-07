@@ -297,7 +297,9 @@ GUIDE_01_OK
 
 #### Verified 5-Step PyTorch `f32` Parity (`tests/ml/m4_model_train_test.aln`)
 
-Starting from identical shared `.safetensors` weights (`tests/ml/fixtures/m4_init.safetensors`, 2-layer MiniGPT with RoPE, RMSNorm, SwiGLU, CausalSDPA, and AdamW `lr=0.01, wd=0.01`), Alien-ML matches single-threaded deterministic PyTorch `f32` (`tests/ml/fixtures/m4_golden.json`) within **1 `f32` ULP (`2.38e-7`)**:
+Starting from identical shared `.safetensors` weights (`tests/ml/fixtures/m4_init.safetensors`, 2-layer MiniGPT with RoPE, RMSNorm, SwiGLU, CausalSDPA, and AdamW `lr=0.01, wd=0.01`), Alien-ML matches single-threaded deterministic PyTorch `f32` (`tests/ml/fixtures/m4_golden.json`) within **1 `f32` ULP (`2.38e-7`)** (Step 1 exact `0.00e+00`, Steps 2-5 `2.38e-07`):
+
+<details><summary>5-step PyTorch vs Alien-ML f32 loss parity table</summary>
 
 | Step | PyTorch `f32` Loss | Alien-ML Loss | Absolute Delta |
 | :--- | :---: | :---: | :---: |
@@ -306,6 +308,8 @@ Starting from identical shared `.safetensors` weights (`tests/ml/fixtures/m4_ini
 | Step 3 | `2.885014295578003` | `2.885014057159424` | `2.38e-07` |
 | Step 4 | `2.8071537017822266` | `2.8071539402008057` | `2.38e-07` |
 | Step 5 | `2.765260696411133` | `2.765260934829712` | `2.38e-07` |
+
+</details>
 
 **Why strict `.safetensors` matters:**
 
@@ -898,7 +902,7 @@ Notice `active_handles=0`: no handles existed before the example entered the epo
   - Use the owned API to retain bytes or on hosts without the arena; see the [bulk wire protocol](EXP-ML.md#52-complete-frozen-v1-wire-protocol-ascii-line-control--private-blob-data-plane).
 - **Batches & plans**: `BATCH_RUN` and `PLAN_RUN` are recorded without their commit synchronization.
 - **CUDA RecSys kernels & graph recording**:
-  - Direct verbs and plans run and record `TBE_FWD` (`f32`/`bf16`/`f16`), `TBE_BWD_ADAGRAD` (in-place, round-to-nearest), `TBE_QUANT_FWD` (`INT8`/`INT4`, packed on host via `TBE_QUANT_PACK`), `INTERACT_DOT_FWD`/`BWD`, `GEMM_EPI`, `HSTU_ATTN_FWD`/`BWD` (`D <= 256`), and device-side `PADDED_TO_JAGGED`.
+  - Direct verbs and plans run and record `TBE_FWD` (`f32`/`bf16`/`f16`), `TBE_BWD_ADAGRAD` (in-place, round-to-nearest), `TBE_QUANT_FWD` (`INT8`/`INT4`, packed on host via `TBE_QUANT_PACK`), `INTERACT_DOT_FWD` / `INTERACT_DOT_BWD`, `GEMM_EPI`, `HSTU_ATTN_FWD` / `HSTU_ATTN_BWD` (`D <= 256`), and device-side `PADDED_TO_JAGGED`.
   - Kernels never read offsets or indices on the host, so malformed bags, sequences, or out-of-range indices contribute nothing instead of raising CPU `ERR_RANGE`.
   - `TBE_BWD_ADAGRAD` sizes row scratch for at most `min(numel(indices), rows)` distinct rows (overlapping bags cap updates and active-row output at that bound). Plans updating plan inputs (`p:`) or using stochastic rounding stay eager; persistent scratch re-zeroes if `numel(indices)` shifts gradient rows.
   - CUDA `ml-run!` and `ml-plan-compile!` lower RecSys tensor ops (`t-embedding-bag`/backward, `t-rowwise-adagrad-state`/`-param`, `t-jagged-to-padded`, `t-padded-to-jagged`, `t-argsort`, `t-bucketize`, `t-tbe-fwd`, `t-dot-interact`/backward, `t-hstu-attn-bwd`) to device verbs.
@@ -960,7 +964,7 @@ On CUDA, [`exp.ml.fuse_rt`](../lib/exp/ml/fuse_rt.aln) exposes `ml-compile-fast-
 
 `make ml-runtime` builds `ext/ml/build/alien-ml-rt` and `ext/ml/build/libalien_ml_rt.so` with no SDK or link-time Vulkan library (only a runtime Vulkan 1.1 loader and compute-capable device, including software ICDs like Lavapipe for explicit requests):
 
-- **Selection & fallback**: start with `--device vulkan` (`vulkan:0`), `rt-start` `"vulkan"`, or `rtf-start` `"vulkan"`; an unavailable backend returns `ERR_NO_VULKAN UNAVAILABLE` (`READY`/`INFO` report the selected backend).
+- **Selection & fallback**: start with `--device vulkan` (`vulkan:0`), `rt-start` with `"vulkan"` in `exp.ml.runtime`, or `rtf-start` with `"vulkan"` in `exp.ml.runtime_ffi`; an unavailable backend returns `ERR_NO_VULKAN UNAVAILABLE` (`READY`/`INFO` report the selected backend).
   - `auto` prefers CUDA, then (outside macOS, without an explicit CUDA ordinal or deterministic mode) tries integrated/discrete Vulkan GPUs before CPU; macOS `auto` skips Vulkan, and Metal remains explicit. Auto Vulkan sessions can fall back to CPU for generic GEMM on staging/dispatch failure.
 - **Accelerated ops & telemetry**: the [Vulkan adapter](../ext/ml/rt_vulkan_dispatch.h) stages active slices per synchronous dispatch, accelerating generic FP32 `GEMM` plus eight `MTL_*` verbs via `exp.ml.metal_rt` (FP32 `ADD`, `SWIGLU`, `RMSNORM`, `SOFTMAX`, `ROPE`, `GEMM`, `GEMV`, `Q8_0_GEMV`; FP16/Q4 run on host).
   - DLPack exports reference CPU memory (not Vulkan handles) and can outlive the session; inspect `vulkan_dispatches`, `vulkan_active_handles`, and `vulkan_live_bytes` in `INFO`.
@@ -1420,7 +1424,7 @@ Milestone M8 elevates Alien-ML from unit-tested to **machine-checked end-to-end*
 
 ### 352 Lean 4 `0 sorry` Theorems (209 Extracted Across 10 Pure Modules + 143 Hand-Modeled)
 
-- **Extracted Pure `--caps none` Modules (`209` theorems, `0 sorry`; checked via `./tests/ml/run_ml_tests.aln verify`)**:
+- **Extracted Pure `--caps none` Modules (`209` theorems, `0 sorry`; checked via `./tests/ml/run_ml_tests.aln verify` (`--verify-native` + Lean 4 `--verify`))**:
   - [`lib/exp/ml/shape.aln`](../lib/exp/ml/shape.aln) (`21`): Broadcast compatibility, checked element counts, strided offset bounds, FlashAttention tile counts, KV-cache position bounds.
   - [`lib/exp/ml/verify_num.aln`](../lib/exp/ml/verify_num.aln) (`40`): IEEE-754 `f32`/`f16`/`bf16` pack/unpack round-trips, Philox counter advance, dynamic `GradScaler` clamp/grow/backoff bounds.
   - [`lib/exp/ml/verify_pytree.aln`](../lib/exp/ml/verify_pytree.aln) (`20`): Linear donation ownership, duplicate-donate rejection, live-input aliasing rejection, post-consume use rejection.
