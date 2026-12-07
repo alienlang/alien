@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 7 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 8 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -99,6 +99,7 @@ def xav_sip_test_flip(s: str, i: int) -> str:
 def xav_sip_test_binding(elf: str, dump, comp: str, td: str) -> str:
     text = xav_elf_bind_form(xav_sip_test_flip(elf, 192), dump, comp, td)
     data = xav_elf_bind_form(xav_sip_test_flip(elf, al_wrap((al_len(elf) - 8))), dump, comp, td)
+    dead = xav_elf_bind_form(elf, xav_sip_test_dead_dump(), comp, td)
     first_table = xav_elf_bind_form(xav_sip_test_flip(elf, al_wrap((al_len(elf) - 24))), dump, comp, td)
     if (not al_equal(text, "ELF text differs from re-encoded MIR")):
         return ("text mutation: " + text)
@@ -106,6 +107,8 @@ def xav_sip_test_binding(elf: str, dump, comp: str, td: str) -> str:
         return ("second table mutation: " + data)
     elif (not al_equal(first_table, "ELF jump-table data differs from the MIR manifest")):
         return ("first table mutation: " + first_table)
+    elif (string_find(dead, "unreachable instruction", 0) < 0):
+        return ("unreachable gadget block: " + dead)
     elif al_equal(xav_elf_bind_bytes(xav_sip_test_flip(elf, 128), elf), ""):
         return "accepted a modified PT_LOAD offset"
     elif al_equal(xav_elf_bind_bytes((elf + "extra"), elf), ""):
@@ -184,6 +187,37 @@ def xav_sip_test_count_dump(bounded: bool) -> list[Any]:
                 None
             ],
             ["xfn_sip_count", 1, 0, True, body, None]
+        ]
+    ]
+
+# A block no control path reaches is checked for opcode and label bounds only, so its bytes must never be bound.
+# local
+def xav_sip_test_dead_dump() -> list[Any]:
+    return [
+        sym("xa-air-mir-dump"),
+        "dead-test",
+        None,
+        None,
+        [
+            [
+                "xfn_sip_dead",
+                0,
+                0,
+                True,
+                [
+                    [0, "xfn_sip_dead"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lsip_dead"],
+                    [4, 0, 4198408],
+                    [3, 0, 0, 1],
+                    [4, 11, 4194496],
+                    [60, 11],
+                    [71, 208, 0],
+                    [21]
+                ],
+                None
+            ]
         ]
     ]
 
