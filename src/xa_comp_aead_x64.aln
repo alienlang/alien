@@ -1493,7 +1493,501 @@
     (ret)))
 
 ;;; ----------------------------------------------------------------------------
-;;; 7. Top-level emitter (pure instructions only; zero inline data in .text)
+;;; 7. PQC leaves: AVX2 4-way Keccak-f[1600] and ML-DSA / ML-KEM NTT
+;;;    (rt_pqc_hw_probe, rt_keccak4x_hw, rt_ntt_avx2)
+;;; ----------------------------------------------------------------------------
+;;; rt_keccak1x_hw(rdi = 25-lane state, rsi = iota table) -> rax = 1: scalar rounds with the theta parities and D lanes
+;;; in GPRs, rho/pi sources loaded theta-applied and rotated, chi through r13, ping-ponging with a 200-byte frame.
+;;; rt_keccak4x_hw(rdi = four interleaved states, lane i of state j at 32 i + 8 j; rsi = iota table) -> rax = 1.
+;;; Each ymm holds one lane of all four states. A round reads the state, builds the theta parities C (ymm0..4) and
+;;; D (ymm5..9), then for each output row loads the five rho/pi sources theta-applied into ymm0..4 and writes the chi
+;;; outputs (iota on lane 0 from ymm12) to the other buffer, ping-ponging between rdi and an 800-byte frame, so 24
+;;; rounds end back in rdi. The frame and every ymm are wiped before return.
+;;; rt_ntt_avx2(rdi = 256 i64 lanes, rsi = mode 0..3, rdx = i32 twiddle table, rcx = small-step tables) -> rax = 1.
+;;; Four coefficients per ymm (one per qword, arithmetic on the low dwords, which match the scalar routines bit for
+;;; bit within the range checked by `rt_w1d_pq_ntt_hw`); steps >= 4 broadcast one twiddle per block, steps 2 and 1
+;;; regroup two vectors with vperm2i128 / vpunpck[lh]qdq and read per-lane twiddles. The last pass sign-extends
+;;; every low dword into its qword. ymm15 = q, ymm14 = q^-1, ymm13 = rounding constant, ymm12 = Barrett factor,
+;;; ymm11 = twiddles, ymm10 = zero (ML-DSA inverse), ymm0..6 temporaries; all ymm are cleared before return.
+
+;; Emit a VEX.256.66 register-form instruction `opc` in map mm (1 = 0F, 2 = 0F38, 3 = 0F3A): dst <- src1 op src2.
+(def- xa-pq-v3 (acc mm opc dst src1 src2 imm) (xa-aead-vx acc 1 1 mm src1 opc dst src2 imm))
+
+;; Emit a VEX.256.66.0F shift-by-immediate (opc 0x72 dword / 0x73 qword, ModRM.reg = ext) of src into dst.
+(def- xa-pq-vsh (acc opc ext dst src imm) (xa-aead-vx acc 1 1 1 dst opc ext src imm))
+
+;; Broadcast the 32-bit constant k into every dword of ymm y through eax (`vmovd` + `vpbroadcastd`).
+(def- xa-pq-bcast (acc y k)
+  (xa-aead-vx (xa-aead-vx (xa-asm acc (mov-ri 0 k)) 0 1 1 0 110 y 0 -1) 1 1 2 0 88 y y -1))
+
+;; Keccak rho rotation offset of lane i = x + 5y.
+(def- xa-pq-kk-rho (i)
+  (nth i '(0 1 62 28 27 36 44 6 55 20 3 10 43 25 39 41 45 15 21 8 18 2 61 56 14)))
+
+;; Theta column parities C[x] into ymm x (x..4) from the state at base register s.
+(def- xa-pq-kk-cols (acc s x)
+  (if (> x 4)
+    acc
+    (xa-pq-kk-cols
+      (xa-aead-ypxor-m
+        (xa-aead-ypxor-m (xa-aead-ypxor-m (xa-aead-ypxor-m (xa-aead-yld acc x s (* 32 x)) x x s (* 32 (+ x 5)))
+                           x x s (* 32 (+ x 10)))
+          x x s (* 32 (+ x 15)))
+        x x s (* 32 (+ x 20)))
+      s (+ x 1))))
+
+;; Theta D[x] = C[x - 1] ^ rotl(C[x + 1], 1) into ymm(5 + x) for x..4 (ymm10, ymm11 scratch).
+(def- xa-pq-kk-ds (acc x)
+  (if (> x 4)
+    acc
+    (let ((c1 (mod (+ x 1) 5))
+          (c4 (mod (+ x 4) 5)))
+      (xa-pq-kk-ds
+        (xa-pq-v3 (xa-pq-v3 (xa-pq-v3 (xa-pq-vsh acc 115 2 10 c1 63) 1 212 11 c1 c1 -1) 1 235 10 10 11 -1)
+          1 239 (+ 5 x) 10 c4 -1)
+        (+ x 1)))))
+
+;; B[xo] into ymm xo for output row yo: source lane i = x + 5 xo with x = (3 yo + xo) mod 5 (the pi inverse),
+;; theta-applied from memory and rotated by rho[i] (ymm10 scratch).
+(def- xa-pq-kk-bload (acc s yo xo)
+  (let* ((xs (mod (+ (* 3 yo) xo) 5))
+         (i (+ xs (* 5 xo)))
+         (r (xa-pq-kk-rho i))
+         (a1 (xa-aead-ypxor-m acc xo (+ 5 xs) s (* 32 i))))
+    (if (= r 0)
+      a1
+      (xa-pq-v3 (xa-pq-vsh (xa-pq-vsh a1 115 6 10 xo r) 115 2 xo xo (- 64 r)) 1 235 xo xo 10 -1))))
+
+;; Load B[xo..4] of output row yo.
+(def- xa-pq-kk-bloads (acc s yo xo)
+  (if (> xo 4) acc (xa-pq-kk-bloads (xa-pq-kk-bload acc s yo xo) s yo (+ xo 1))))
+
+;; Chi outputs B[x] ^ (~B[x + 1] & B[x + 2]) of row yo for x = xo..4 to base register d, iota (ymm12) on lane 0.
+(def- xa-pq-kk-chi (acc d yo xo)
+  (if (> xo 4)
+    acc
+    (let* ((a1 (xa-pq-v3 (xa-pq-v3 acc 1 223 10 (mod (+ xo 1) 5) (mod (+ xo 2) 5) -1) 1 239 10 10 xo -1))
+           (a2 (if (and (= yo 0) (= xo 0)) (xa-pq-v3 a1 1 239 10 10 12 -1) a1)))
+      (xa-pq-kk-chi (xa-aead-yst a2 d (* 32 (+ xo (* 5 yo))) 10) d yo (+ xo 1)))))
+
+;; Rho, pi, chi and iota for output rows yo..4.
+(def- xa-pq-kk-rows (acc s d yo)
+  (if (> yo 4) acc (xa-pq-kk-rows (xa-pq-kk-chi (xa-pq-kk-bloads acc s yo 0) d yo 0) s d (+ yo 1))))
+
+;; One Keccak-f[1600] round on all four states, from base register s to base register d; rsi advances one constant.
+(def- xa-pq-kk-round (acc s d)
+  (let ((a1 (xa-pq-kk-ds (xa-pq-kk-cols acc s 0) 0)))
+    (xa-pq-kk-rows (xa-asm (xa-aead-vxm a1 1 1 2 0 89 12 6 0 -1) (add-ri 6 8)) s d 0)))
+
+;; Emit `rt_keccak4x_hw`: 12 iterations of two rounds (rdi -> frame -> rdi), then wipe the frame and every ymm.
+(def- xa-rt-keccak4x-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_keccak4x_hw") (sub-ri 4 800) (mov-ri 1 12) (label ".Lk4_loop")))
+         (a1 (xa-pq-kk-round (xa-pq-kk-round a0 7 4) 4 7))
+         (a2 (xa-asm a1 (sub-ri 1 1) (jcc "ne" ".Lk4_loop")))
+         (a3 (xa-aead-wipe-frame (xa-pq-v3 a2 1 239 0 0 0 -1) 0 25)))
+    (xa-asm (xa-aead-vzeroall a3) (add-ri 4 800) (mov-ri 0 1) (ret))))
+
+;; Scalar Keccak register of lane column x: B / C lanes in rax, rbx, rcx, rdx, rbp; D lanes in r8..r12.
+(def- xa-pq-sk-b (x) (nth x '(0 3 1 2 5)))
+
+;; Theta column parities C[x..4] into the B registers from the state at base register s.
+(def- xa-pq-sk-cols (acc s x)
+  (if (> x 4)
+    acc
+    (let ((c (xa-pq-sk-b x)))
+      (xa-pq-sk-cols
+        (xa-aead-xorq-m
+          (xa-aead-xorq-m (xa-aead-xorq-m (xa-aead-xorq-m (xa-aead-ldq acc c s (* 8 x)) c s (* 8 (+ x 5))) c s (* 8 (+ x 10)))
+            c s (* 8 (+ x 15)))
+          c s (* 8 (+ x 20)))
+        s (+ x 1)))))
+
+;; Theta D[x] = C[x - 1] ^ rotl(C[x + 1], 1) into r(8 + x) for x..4.
+(def- xa-pq-sk-ds (acc x)
+  (if (> x 4)
+    acc
+    (let ((d (+ 8 x)))
+      (xa-pq-sk-ds (xa-asm acc (mov-rr d (xa-pq-sk-b (mod (+ x 1) 5))) (ror-ri64 d 63) (xor-rr d (xa-pq-sk-b (mod (+ x 4) 5))))
+        (+ x 1)))))
+
+;; B[xo..4] of output row yo into the B registers: the pi-inverse source lane, theta-applied and rho-rotated.
+(def- xa-pq-sk-bloads (acc s yo xo)
+  (if (> xo 4)
+    acc
+    (let* ((xs (mod (+ (* 3 yo) xo) 5))
+           (i (+ xs (* 5 xo)))
+           (r (xa-pq-kk-rho i))
+           (b (xa-pq-sk-b xo))
+           (a1 (xa-asm (xa-aead-ldq acc b s (* 8 i)) (xor-rr b (+ 8 xs)))))
+      (xa-pq-sk-bloads (if (= r 0) a1 (xa-asm a1 (ror-ri64 b (- 64 r)))) s yo (+ xo 1)))))
+
+;; Chi outputs of row yo for x = xo..4 to base register d through r13, iota from [rsi] on lane 0.
+(def- xa-pq-sk-chi (acc d yo xo)
+  (if (> xo 4)
+    acc
+    (let* ((a1 (xa-asm acc (mov-rr 13 (xa-pq-sk-b (mod (+ xo 1) 5))) (not-r 13) (and-rr 13 (xa-pq-sk-b (mod (+ xo 2) 5)))
+                 (xor-rr 13 (xa-pq-sk-b xo))))
+           (a2 (if (and (= yo 0) (= xo 0)) (xa-aead-xorq-m a1 13 6 0) a1)))
+      (xa-pq-sk-chi (xa-aead-stq a2 d (* 8 (+ xo (* 5 yo))) 13) d yo (+ xo 1)))))
+
+;; Rho, pi, chi and iota for output rows yo..4.
+(def- xa-pq-sk-rows (acc s d yo)
+  (if (> yo 4) acc (xa-pq-sk-rows (xa-pq-sk-chi (xa-pq-sk-bloads acc s yo 0) d yo 0) s d (+ yo 1))))
+
+;; One scalar Keccak-f[1600] round from base register s to base register d; rsi advances one constant.
+(def- xa-pq-sk-round (acc s d)
+  (xa-asm (xa-pq-sk-rows (xa-pq-sk-ds (xa-pq-sk-cols acc s 0) 0) s d 0) (add-ri 6 8)))
+
+;; Store rax (zero) over the 25 frame lanes i..24.
+(def- xa-pq-sk-wipe (acc i)
+  (if (> i 24) acc (xa-pq-sk-wipe (xa-aead-stq acc 4 (* 8 i) 0) (+ i 1))))
+
+;; Emit `rt_keccak1x_hw(rdi = 25-lane state, rsi = iota table) -> rax = 1`: scalar Keccak-f[1600] in 12 iterations of
+;; two rounds (rdi -> 200-byte frame -> rdi); the frame and every scratch register are cleared before return.
+(def- xa-rt-keccak1x-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_keccak1x_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
+               (sub-ri 4 200) (mov-ri 15 12) (label ".Lk1_loop")))
+         (a1 (xa-pq-sk-round (xa-pq-sk-round a0 7 4) 4 7))
+         (a2 (xa-pq-sk-wipe (xa-asm a1 (sub-ri 15 1) (jcc "ne" ".Lk1_loop") (xor-rr 0 0)) 0)))
+    (xa-asm a2 (xor-rr 1 1) (xor-rr 2 2) (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10) (xor-rr 11 11) (add-ri 4 200)
+      (pop 15) (pop 14) (pop 13) (pop 12) (pop 5) (pop 3) (mov-ri 0 1) (ret))))
+
+;; ML-DSA Montgomery reduction of the 64-bit products in ymm r: low dword of r = (x - t q) >> 32 (scratch t).
+(def- xa-pq-dmont (acc r t)
+  (xa-pq-vsh (xa-pq-v3 (xa-pq-v3 (xa-pq-v3 acc 2 40 t r 14 -1) 2 40 t t 15 -1) 1 251 r r t -1) 115 2 r r 32))
+
+;; ML-DSA reduce32 of the dwords of ymm r: r - ((r + 2^22) >> 23) q (scratch t).
+(def- xa-pq-dred (acc r t)
+  (xa-pq-v3 (xa-pq-v3 (xa-pq-vsh (xa-pq-v3 acc 1 254 t r 13 -1) 114 4 t t 23) 2 64 t t 15 -1) 1 250 r r t -1))
+
+;; ML-KEM Montgomery reduction of the dword products in ymm r: (x - sext16(x q^-1) q) >> 16 (scratch t).
+(def- xa-pq-kmont (acc r t)
+  (xa-pq-vsh
+    (xa-pq-v3 (xa-pq-v3 (xa-pq-vsh (xa-pq-vsh (xa-pq-v3 acc 2 64 t r 14 -1) 114 6 t t 16) 114 4 t t 16) 2 64 t t 15 -1)
+      1 250 r r t -1)
+    114 4 r r 16))
+
+;; ML-KEM Barrett reduction of the dwords of ymm r: r - ((20159 r + 2^25) >> 26) q (scratch t).
+(def- xa-pq-kbarrett (acc r t)
+  (xa-pq-v3 (xa-pq-v3 (xa-pq-vsh (xa-pq-v3 (xa-pq-v3 acc 2 64 t r 12 -1) 1 254 t t 13 -1) 114 4 t t 26) 2 64 t t 15 -1)
+    1 250 r r t -1))
+
+;; Sign-extend the low dword of every qword of ymm r (scratch t).
+(def- xa-pq-fix (acc r t)
+  (xa-pq-v3 (xa-aead-vx (xa-pq-vsh acc 114 4 t r 31) 1 1 1 0 112 t t 160) 3 2 r r t 170))
+
+;; One vector butterfly on A = ymm0, B = ymm1 into top ymm3 and bottom ymm4 (ymm2, ymm5 scratch, twiddles ymm11):
+;; bf 0 = ML-DSA forward, 1 = ML-DSA inverse, 2 = ML-KEM forward, 3 = ML-KEM inverse, 4 = ML-KEM inverse with
+;; Barrett on the sum.
+(def- xa-pq-bf (acc bf)
+  (cond
+    ((= bf 0)
+     (xa-pq-dred (xa-pq-dred (xa-pq-v3 (xa-pq-v3 (xa-pq-dmont (xa-pq-v3 acc 2 40 1 11 1 -1) 1 2) 1 254 3 0 1 -1)
+                               1 250 4 0 1 -1) 3 2) 4 5))
+    ((= bf 1)
+     (xa-pq-dmont (xa-pq-v3 (xa-pq-v3 (xa-pq-dred (xa-pq-v3 acc 1 254 3 0 1 -1) 3 2) 1 250 4 0 1 -1) 2 40 4 11 4 -1)
+       4 5))
+    ((= bf 2) (xa-pq-v3 (xa-pq-v3 (xa-pq-kmont (xa-pq-v3 acc 2 64 1 11 1 -1) 1 2) 1 254 3 0 1 -1) 1 250 4 0 1 -1))
+    (t
+     (let ((a1 (xa-pq-v3 acc 1 254 3 0 1 -1)))
+       (xa-pq-kmont (xa-pq-v3 (xa-pq-v3 (if (= bf 4) (xa-pq-kbarrett a1 3 2) a1) 1 250 4 1 0 -1) 2 64 4 11 4 -1) 4 5)))))
+
+;; Advance the twiddle pointer r9 by dz bytes (+4 forward, -4 inverse).
+(def- xa-pq-zstep (acc dz)
+  (if (< dz 0) (xa-asm acc (sub-ri 9 (- 0 dz))) (xa-asm acc (add-ri 9 dz))))
+
+;; One layer with step s >= 4 coefficients: 128 / s blocks, each broadcasting its twiddle from [r9] (negated from
+;; ymm10 = 0 when neg) and running s / 4 memory butterflies bf at distance 8 s bytes.
+(def- xa-pq-ntt-layer (acc lbl s dz neg bf)
+  (let* ((a0 (xa-asm acc (mov-rr 8 7) (mov-ri 10 (/ 128 s)) (label (cat lbl "b"))))
+         (a1 (xa-aead-vxm a0 1 1 2 0 88 11 9 0 -1))
+         (a2 (xa-pq-zstep (if neg (xa-pq-v3 a1 1 250 11 10 11 -1) a1) dz))
+         (a3 (xa-asm a2 (mov-rr 0 8) (mov-ri 11 (/ s 4)) (label (cat lbl "i"))))
+         (a4 (xa-pq-bf (xa-aead-yld (xa-aead-yld a3 0 0 0) 1 0 (* 8 s)) bf))
+         (a5 (xa-aead-yst (xa-aead-yst a4 0 0 3) 0 (* 8 s) 4)))
+    (xa-asm a5 (add-ri 0 32) (sub-ri 11 1) (jcc "ne" (cat lbl "i")) (add-ri 8 (* 16 s)) (sub-ri 10 1)
+      (jcc "ne" (cat lbl "b")))))
+
+;; Regroup X = ymm5, Y = ymm6 into butterfly inputs ymm0 / ymm1 (kind 2: step 2 halves, kind 1: step 1 qwords).
+(def- xa-pq-split (acc kind)
+  (if (= kind 2)
+    (xa-aead-vperm2i128 (xa-aead-vperm2i128 acc 0 5 6 32) 1 5 6 49)
+    (xa-pq-v3 (xa-pq-v3 acc 1 108 0 5 6 -1) 1 109 1 5 6 -1)))
+
+;; Inverse of xa-pq-split from the butterfly outputs ymm3 / ymm4 back into X = ymm5, Y = ymm6.
+(def- xa-pq-join (acc kind)
+  (if (= kind 2)
+    (xa-aead-vperm2i128 (xa-aead-vperm2i128 acc 5 3 4 32) 6 3 4 49)
+    (xa-pq-v3 (xa-pq-v3 acc 1 108 5 3 4 -1) 1 109 6 3 4 -1)))
+
+;; One small-step layer (kind 2 = step 2, kind 1 = step 1) over 32 vector pairs with per-lane twiddles read
+;; (vpmovsxdq) from the small-step table at rcx + aoff.
+(def- xa-pq-ntt-small (acc lbl kind aoff bf)
+  (let* ((a0 (xa-asm acc (mov-rr 0 7) (mov-rr 8 1) (add-ri 8 aoff) (mov-ri 10 32) (label lbl)))
+         (a1 (xa-pq-split (xa-aead-yld (xa-aead-yld a0 5 0 0) 6 0 32) kind))
+         (a2 (xa-pq-join (xa-pq-bf (xa-aead-vxm a1 1 1 2 0 37 11 8 0 -1) bf) kind))
+         (a3 (xa-aead-yst (xa-aead-yst a2 0 0 5) 0 32 6)))
+    (xa-asm a3 (add-ri 0 64) (add-ri 8 16) (sub-ri 10 1) (jcc "ne" lbl))))
+
+;; Final pass over all 64 vectors: fin 0 = sign-extend only (ML-DSA forward), 1 = Montgomery scale by ymm11 (ML-DSA
+;; inverse), 2 = Barrett (ML-KEM forward), each followed by the sign extension.
+(def- xa-pq-ntt-final (acc lbl fin)
+  (let* ((a0 (xa-aead-yld (xa-asm acc (mov-rr 0 7) (mov-ri 10 64) (label lbl)) 0 0 0))
+         (a1 (cond
+               ((= fin 0) a0)
+               ((= fin 2) (xa-pq-kbarrett a0 0 2))
+               (t (xa-pq-dmont (xa-pq-v3 a0 2 40 0 0 11 -1) 0 2))))
+         (a2 (xa-aead-yst (xa-pq-fix a1 0 2) 0 0 0)))
+    (xa-asm a2 (add-ri 0 32) (sub-ri 10 1) (jcc "ne" lbl))))
+
+;; ML-KEM inverse layer 128 fused with the scale: a' = mont(1441 (a + b)), b' = mont(1397 (b - a)), sign-extended.
+(def- xa-pq-ntt-kem-last (acc lbl)
+  (let* ((a0 (xa-asm (xa-pq-bcast (xa-pq-bcast acc 11 1441) 10 1397) (mov-rr 0 7) (mov-ri 10 32) (label lbl)))
+         (a1 (xa-pq-v3 (xa-pq-v3 (xa-aead-yld (xa-aead-yld a0 0 0 0) 1 0 1024) 1 254 3 0 1 -1) 2 64 3 3 11 -1))
+         (a2 (xa-pq-v3 (xa-pq-v3 (xa-pq-kmont a1 3 2) 1 250 4 1 0 -1) 2 64 4 4 10 -1))
+         (a3 (xa-pq-fix (xa-pq-fix (xa-pq-kmont a2 4 5) 3 2) 4 5))
+         (a4 (xa-aead-yst (xa-aead-yst a3 0 0 3) 0 1024 4)))
+    (xa-asm a4 (add-ri 0 32) (sub-ri 10 1) (jcc "ne" lbl))))
+
+;; Load the ML-DSA (dsa) or ML-KEM modulus constants into ymm12..15.
+(def- xa-pq-ntt-consts (acc dsa)
+  (if dsa
+    (xa-pq-bcast (xa-pq-bcast (xa-pq-bcast acc 15 8380417) 14 58728449) 13 4194304)
+    (xa-pq-bcast (xa-pq-bcast (xa-pq-bcast (xa-pq-bcast acc 15 3329) 14 62209) 13 33554432) 12 20159)))
+
+;; Forward large-step layers s..4 (steps halving), twiddles from r9 = rdx + 4 onwards.
+(def- xa-pq-ntt-fwd-layers (acc pfx s bf)
+  (if (< s 4)
+    acc
+    (xa-pq-ntt-fwd-layers (xa-pq-ntt-layer acc (cat pfx (str s)) s 4 nil bf) pfx (/ s 2) bf)))
+
+;; Inverse large-step layers s..top (steps doubling), each starting at twiddle 256 / s - 1 and walking down; bf 3
+;; layers of step 8 and 32 add the Barrett reduction (bf 4).
+(def- xa-pq-ntt-inv-layers (acc pfx s top neg bf)
+  (if (> s top)
+    acc
+    (xa-pq-ntt-inv-layers
+      (xa-pq-ntt-layer (xa-asm acc (mov-rr 9 2) (add-ri 9 (* 4 (- (/ 256 s) 1)))) (cat pfx (str s)) s -4 neg
+        (if (and (= bf 3) (or (= s 8) (= s 32))) 4 bf))
+      pfx (* s 2) top neg bf)))
+
+;; The four transform programs of `rt_ntt_avx2` (labels .Lntt_m0 .. .Lntt_m3), each ending with a jump to the exit.
+(def- xa-pq-ntt-modes (acc)
+  (let* ((m0 (xa-pq-ntt-final
+               (xa-pq-ntt-small
+                 (xa-pq-ntt-small
+                   (xa-pq-ntt-fwd-layers (xa-asm (xa-pq-ntt-consts (xa-asm acc (label ".Lntt_m0")) t) (mov-rr 9 2) (add-ri 9 4))
+                     ".Lntt0_" 128 0)
+                   ".Lntt0_s2" 2 0 0)
+                 ".Lntt0_s1" 1 512 0)
+               ".Lntt0_f" 0))
+         (m1a (xa-pq-ntt-small
+                (xa-pq-ntt-small (xa-pq-v3 (xa-pq-ntt-consts (xa-asm m0 (jmp ".Lntt_done") (label ".Lntt_m1")) t)
+                                   1 239 10 10 10 -1)
+                  ".Lntt1_s1" 1 1024 1)
+                ".Lntt1_s2" 2 1536 1))
+         (m1 (xa-pq-ntt-final (xa-pq-bcast (xa-pq-ntt-inv-layers m1a ".Lntt1_" 4 128 t 1) 11 41978) ".Lntt1_f" 1))
+         (m2 (xa-pq-ntt-final
+               (xa-pq-ntt-small
+                 (xa-pq-ntt-fwd-layers
+                   (xa-asm (xa-pq-ntt-consts (xa-asm m1 (jmp ".Lntt_done") (label ".Lntt_m2")) nil) (mov-rr 9 2) (add-ri 9 4))
+                   ".Lntt2_" 128 2)
+                 ".Lntt2_s2" 2 2048 2)
+               ".Lntt2_f" 2))
+         (m3 (xa-pq-ntt-inv-layers
+               (xa-pq-ntt-small (xa-pq-ntt-consts (xa-asm m2 (jmp ".Lntt_done") (label ".Lntt_m3")) nil) ".Lntt3_s2" 2 2560 3)
+               ".Lntt3_" 4 64 nil 3)))
+    (xa-pq-ntt-kem-last m3 ".Lntt3_last")))
+
+;; Emit `vmovq xmm x, rax` (VEX.128.66.0F.W1 6E; x in 0..7).
+(def- xa-pq-vmovq-rax (acc x) (xa-aead-emit-bytes acc (list 196 225 249 110 (+ 192 (* 8 x)))))
+
+;; Range gate for mode label pfx: unless every lane x of the polynomial at rdi has -2^b <= x < 2^b, i.e. the logical
+;; (x + 2^b) >> (b + 1) is zero (OR-accumulated in ymm8, one branch on the aggregate), jump to .Lntt_skip.
+(def- xa-pq-ntt-gate (acc pfx b)
+  (let* ((a0 (xa-aead-vx (xa-pq-vmovq-rax (xa-asm acc (mov-ri 0 1) (shl-ri 0 b)) 1) 1 1 2 0 89 9 1 -1))
+         (a1 (xa-asm (xa-pq-v3 a0 1 239 8 8 8 -1) (mov-rr 0 7) (mov-ri 10 64) (label (cat pfx "g"))))
+         (a2 (xa-pq-v3 (xa-pq-vsh (xa-pq-v3 (xa-aead-yld a1 0 0 0) 1 212 0 0 9 -1) 115 2 0 0 (+ b 1)) 1 235 8 8 0 -1)))
+    (xa-asm (xa-aead-vx (xa-asm a2 (add-ri 0 32) (sub-ri 10 1) (jcc "ne" (cat pfx "g"))) 1 1 2 0 23 8 8 -1)
+      (jcc "ne" ".Lntt_skip"))))
+
+;; Emit `rt_ntt_avx2`: dispatch on the mode in rsi, gate the input range, run the program, clear every ymm and
+;; return 1; an unknown mode or an out-of-range lane returns 0 with the polynomial untouched.
+(def- xa-rt-ntt-avx2-onto (acc)
+  (let* ((a0 (xa-asm acc
+               (label "rt_ntt_avx2")
+               (cmp-ri 6 0) (jcc "e" ".Lntt_g0")
+               (cmp-ri 6 1) (jcc "e" ".Lntt_g1")
+               (cmp-ri 6 2) (jcc "e" ".Lntt_g2")
+               (cmp-ri 6 3) (jcc "e" ".Lntt_g3")
+               (xor-rr 0 0)
+               (ret)))
+         (g0 (xa-asm (xa-pq-ntt-gate (xa-asm a0 (label ".Lntt_g0")) ".Lntt_g0" 30) (jmp ".Lntt_m0")))
+         (g1 (xa-asm (xa-pq-ntt-gate (xa-asm g0 (label ".Lntt_g1")) ".Lntt_g1" 29) (jmp ".Lntt_m1")))
+         (g2 (xa-asm (xa-pq-ntt-gate (xa-asm g1 (label ".Lntt_g2")) ".Lntt_g2" 15) (jmp ".Lntt_m2")))
+         (g3 (xa-asm (xa-pq-ntt-gate (xa-asm g2 (label ".Lntt_g3")) ".Lntt_g3" 13) (jmp ".Lntt_m3")))
+         (sk (xa-asm (xa-aead-vzeroall (xa-asm g3 (label ".Lntt_skip"))) (xor-rr 0 0) (ret))))
+    (xa-asm (xa-aead-vzeroall (xa-asm (xa-pq-ntt-modes sk) (label ".Lntt_done"))) (mov-ri 0 1) (ret))))
+
+;; Range gate over the n vectors at base register base (rax and r10 scratch): OR-accumulate (x + 2^b) >> (b + 1)
+;; per qword into ymm8 (ymm9 = 2^b broadcast); the caller tests ymm8 once after every gated operand.
+(def- xa-pq-gate-loop (acc pfx base n b)
+  (let ((a1 (xa-asm acc (mov-rr 0 base) (mov-ri 10 n) (label pfx))))
+    (xa-asm (xa-pq-v3 (xa-pq-vsh (xa-pq-v3 (xa-aead-yld a1 0 0 0) 1 212 0 0 9 -1) 115 2 0 0 (+ b 1)) 1 235 8 8 0 -1)
+      (add-ri 0 32) (sub-ri 10 1) (jcc "ne" pfx))))
+
+;; Set ymm9 = 2^b in every qword and clear the ymm8 accumulator.
+(def- xa-pq-gate-init (acc b)
+  (xa-pq-v3 (xa-aead-vx (xa-pq-vmovq-rax (xa-asm acc (mov-ri 0 1) (shl-ri 0 b)) 1) 1 1 2 0 89 9 1 -1) 1 239 8 8 8 -1))
+
+;; ML-DSA pointwise products over 64 vectors: d = mont(a b), or reduce32(mont(a b) + d) when acc (ymm13..15 hold
+;; 2^22, q^-1 and q), each sign-extended into its qword.
+(def- xa-pq-mul-dsa (acc lbl accp)
+  (let* ((a0 (xa-asm acc (mov-ri 10 64) (label lbl)))
+         (a1 (xa-pq-dmont (xa-pq-v3 (xa-aead-yld (xa-aead-yld a0 0 6 0) 1 2 0) 2 40 0 0 1 -1) 0 2))
+         (a2 (if accp (xa-pq-dred (xa-pq-v3 (xa-aead-yld a1 1 7 0) 1 254 0 0 1 -1) 0 2) a1))
+         (a3 (xa-aead-yst (xa-pq-fix a2 0 2) 7 0 0)))
+    (xa-asm a3 (add-ri 6 32) (add-ri 2 32) (add-ri 7 32) (sub-ri 10 1) (jcc "ne" lbl))))
+
+;; One ML-KEM BaseCaseMultiply term for the vector at rsi + r11 and rdx + r11 (two coefficient pairs): ymm3 += a b
+;; (diagonal products) and ymm4 += a swap(b) (cross products), 64-bit lanes.
+(def- xa-pq-kem-term (acc)
+  (let* ((a0 (xa-aead-yld (xa-aead-yld acc 0 0 0) 1 10 0))
+         (a1 (xa-pq-v3 (xa-pq-v3 a0 2 40 2 0 1 -1) 1 212 3 3 2 -1)))
+    (xa-pq-v3 (xa-pq-v3 (xa-aead-vx a1 1 1 1 0 112 1 1 78) 2 40 2 0 1 -1) 1 212 4 4 2 -1)))
+
+;; ML-KEM Montgomery reduction of the 64-bit sums in ymm r: low dword of r = (x - sext16(x q^-1) q) >> 16 (scratch t);
+;; the 16 low bits of the difference are zero, so a logical qword shift keeps the exact low dword.
+(def- xa-pq-kmont64 (acc r t)
+  (xa-pq-vsh (xa-pq-v3 (xa-pq-v3 (xa-pq-vsh (xa-pq-vsh (xa-pq-v3 acc 2 64 t r 14 -1) 114 6 t t 16) 114 4 t t 16) 2 40 t t 15 -1)
+               1 251 r r t -1)
+    115 2 r r 16))
+
+;; ML-KEM BaseCaseMultiply over 64 vectors with k terms (rbx), a term stride r8 bytes, b term stride 2048 bytes and
+;; per-vector twiddles [z 0 -z 0] read (vpmovsxdq) from the table at r9: r0 = mont(S00 + mont(S11) z) in the even lanes
+;; and r1 = mont(S01) in the odd lanes.
+(def- xa-pq-mul-kem (acc lbl)
+  (let* ((a0 (xa-asm acc (mov-ri 11 64) (label lbl) (mov-rr 0 6) (mov-rr 10 2) (mov-rr 1 3)))
+         (a1 (xa-pq-v3 (xa-pq-v3 a0 1 239 3 3 3 -1) 1 239 4 4 4 -1))
+         (a2 (xa-asm (xa-pq-kem-term (xa-asm a1 (label (cat lbl "t")))) (add-rr 0 8) (add-ri 10 2048) (sub-ri 1 1)
+               (jcc "ne" (cat lbl "t"))))
+         (a3 (xa-pq-v3 (xa-aead-vx a2 1 1 1 0 112 5 4 78) 1 212 4 4 5 -1))
+         (a4 (xa-aead-vx (xa-pq-kmont64 (xa-pq-v3 a3 1 235 5 3 3 -1) 5 2) 1 1 1 0 112 5 5 78))
+         (a5 (xa-pq-v3 (xa-pq-v3 (xa-aead-vxm a4 1 1 2 0 37 6 9 0 -1) 2 40 5 5 6 -1) 1 212 5 5 3 -1))
+         (a6 (xa-pq-kmont64 (xa-pq-kmont64 a5 5 2) 4 2))
+         (a7 (xa-aead-yst (xa-pq-fix (xa-pq-v3 a6 3 2 5 5 4 204) 5 2) 7 0 5)))
+    (xa-asm a7 (add-ri 6 32) (add-ri 2 32) (add-ri 7 32) (add-ri 9 16) (sub-ri 11 1) (jcc "ne" lbl))))
+
+;; ML-KEM range gate over the k a terms (stride r8 from rsi) and the k b terms (2048-byte stride from rdx), k in rbx;
+;; rax, rcx, r10 and r11 are scratch.
+(def- xa-pq-kem-gate (acc)
+  (let* ((a1 (xa-asm acc (mov-rr 1 6) (mov-rr 11 3) (label ".Lpm_kga2")))
+         (a2 (xa-asm (xa-pq-gate-loop a1 ".Lpm_kga" 1 64 15) (add-rr 1 8) (sub-ri 11 1) (jcc "ne" ".Lpm_kga2")
+               (mov-rr 1 2) (mov-rr 11 3) (label ".Lpm_kgb2"))))
+    (xa-asm (xa-pq-gate-loop a2 ".Lpm_kgb" 1 64 15) (add-ri 1 2048) (sub-ri 11 1) (jcc "ne" ".Lpm_kgb2"))))
+
+;; Emit `rt_pqmul_avx2(rdi = d lanes, rsi = a lanes, rdx = b lanes, rcx = mode | k << 2, r8 = a term stride in bytes,
+;; r9 = ML-KEM pair twiddle table) -> rax`: 1 after the product (the `i64-vec-pqmul` modes 0..2), or 0 with d untouched
+;; when an operand lane is outside the exact range (|x| < 2^29 for ML-DSA a, b and, when accumulating, d; |x| < 2^15 for
+;; every ML-KEM term); every ymm is cleared and rbx restored before return.
+(def- xa-rt-pqmul-avx2-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_pqmul_avx2") (push 3) (mov-rr 3 1) (shr-ri 3 2) (cmp-ri 1 2) (jcc "ae" ".Lpm_kem")))
+         (g0 (xa-pq-gate-loop (xa-pq-gate-loop (xa-pq-gate-init a0 29) ".Lpm_ga" 6 64 29) ".Lpm_gb" 2 64 29))
+         (g1 (xa-asm g0 (cmp-ri 1 0) (jcc "e" ".Lpm_gd")))
+         (g2 (xa-asm (xa-pq-gate-loop g1 ".Lpm_gc" 7 64 29) (label ".Lpm_gd")))
+         (g3 (xa-asm (xa-aead-vx g2 1 1 2 0 23 8 8 -1) (jcc "ne" ".Lpm_skip")))
+         (d0 (xa-pq-bcast (xa-pq-bcast (xa-pq-bcast g3 15 8380417) 14 58728449) 13 4194304))
+         (d1 (xa-asm d0 (cmp-ri 1 0) (jcc "ne" ".Lpm_dacc")))
+         (d2 (xa-asm (xa-pq-mul-dsa d1 ".Lpm_d0" nil) (jmp ".Lpm_done") (label ".Lpm_dacc")))
+         (d3 (xa-asm (xa-pq-mul-dsa d2 ".Lpm_d1" t) (jmp ".Lpm_done") (label ".Lpm_kem")))
+         (k1 (xa-pq-kem-gate (xa-pq-gate-init d3 15)))
+         (k2 (xa-asm (xa-aead-vx k1 1 1 2 0 23 8 8 -1) (jcc "ne" ".Lpm_skip")))
+         (k3 (xa-pq-mul-kem (xa-pq-bcast (xa-pq-bcast k2 15 3329) 14 62209) ".Lpm_k"))
+         (sk (xa-asm (xa-aead-vzeroall (xa-asm k3 (jmp ".Lpm_done") (label ".Lpm_skip"))) (pop 3) (xor-rr 0 0) (ret))))
+    (xa-asm (xa-aead-vzeroall (xa-asm sk (label ".Lpm_done"))) (pop 3) (mov-ri 0 1) (ret))))
+
+;; Emit an environment + CPUID capability probe at label lbl (local labels prefixed pfx): returns 1 (portable) when
+;; the 16-byte variable name with the four little-endian words envw is set to exactly "1", fail-val when AVX state
+;; (CPUID.1:ECX OSXSAVE + AVX, XCR0 bits 1-2) or any CPUID.7.0:EBX bit of ebx-mask is missing, otherwise ok-val.
+(def- xa-rt-env-cpuid-probe-onto (acc lbl pfx envw ebx-mask fail-val ok-val)
+  (xa-asm acc
+    (label lbl)
+    (mov-rrip 8 "rt_cli_envp")
+    (cmp-ri 8 0)
+    (jcc "e" (cat pfx "cpuid"))
+    (sub-ri 4 24)
+    (mov-ri 0 (nth 0 envw)) (mov-mr32 4 0 0)
+    (mov-ri 0 (nth 1 envw)) (mov-mr32 4 4 0)
+    (mov-ri 0 (nth 2 envw)) (mov-mr32 4 8 0)
+    (mov-ri 0 (nth 3 envw)) (mov-mr32 4 12 0)
+    (label (cat pfx "env_lp"))
+    (mov-rm 9 8 0)
+    (cmp-ri 9 0)
+    (jcc "e" (cat pfx "env_none"))
+    (add-ri 8 8)
+    (mov-rr 10 4)
+    (mov-ri 11 16)
+    (label (cat pfx "env_cmp"))
+    (cmp-ri 11 0)
+    (jcc "e" (cat pfx "env_hit"))
+    (movzx-rm8 0 9 0)
+    (movzx-rm8 2 10 0)
+    (cmp-rr 0 2)
+    (jcc "ne" (cat pfx "env_lp"))
+    (add-ri 9 1)
+    (add-ri 10 1)
+    (sub-ri 11 1)
+    (jmp (cat pfx "env_cmp"))
+    (label (cat pfx "env_hit"))
+    (movzx-rm8 0 9 0)
+    (cmp-ri 0 49)
+    (jcc "ne" (cat pfx "env_lp"))
+    (movzx-rm8 0 9 1)
+    (cmp-ri 0 0)
+    (jcc "ne" (cat pfx "env_lp"))
+    (add-ri 4 24)
+    (mov-ri 0 1)
+    (ret)
+    (label (cat pfx "env_none"))
+    (add-ri 4 24)
+    (label (cat pfx "cpuid"))
+    (push 3)
+    (mov-ri 8 fail-val)
+    (mov-ri 0 1)
+    (xor-rr 1 1)
+    (cpuid)
+    (and-ri 1 402653184)
+    (cmp-ri 1 402653184)
+    (jcc "ne" (cat pfx "done"))
+    (xor-rr 1 1)
+    (xgetbv)
+    (and-ri 0 6)
+    (cmp-ri 0 6)
+    (jcc "ne" (cat pfx "done"))
+    (xor-rr 0 0)
+    (xor-rr 1 1)
+    (cpuid)
+    (cmp-ri 0 7)
+    (jcc "b" (cat pfx "done"))
+    (mov-ri 0 7)
+    (xor-rr 1 1)
+    (cpuid)
+    (and-ri 3 ebx-mask)
+    (cmp-ri 3 ebx-mask)
+    (jcc "ne" (cat pfx "done"))
+    (mov-ri 8 ok-val)
+    (label (cat pfx "done"))
+    (pop 3)
+    (mov-rr 0 8)
+    (ret)))
+
+;; Emit `rt_pqc_hw_probe(rdi) -> rax`: 1 (portable Keccak and NTT) when the environment has `ALIEN_NO_HW_PQC=1`,
+;; else bit 2 (scalar Keccak leaf) plus bit 1 when AVX2 (CPUID.7.0:EBX bit 5) is usable: 7 or 5.
+(def- xa-rt-pqc-probe-onto (acc)
+  (xa-rt-env-cpuid-probe-onto acc "rt_pqc_hw_probe" ".Lpqp_" '(1162431553 1330536270 1599555679 1027821904) 32 5 7))
+
+;;; ----------------------------------------------------------------------------
+;;; 8. Top-level emitter (pure instructions only; zero inline data in .text)
 ;;; ----------------------------------------------------------------------------
 
 ;; True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`.
@@ -1506,7 +2000,8 @@
       (not (null (xa-sb-has-p "rt_b_bytes_chacha20_poly1305_seal" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_chacha20_poly1305_open" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_sha512" rt-names)))
-      (not (null (xa-sb-has-p "rt_b_bytes_sha384" rt-names)))))
+      (not (null (xa-sb-has-p "rt_b_bytes_sha384" rt-names)))
+      (not (null (xa-sb-has-p "rt_w1d_pqc_hw_flags" rt-names)))))
 
 ;; Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 (def xa-rt-aead-x64-ir ()
@@ -1518,4 +2013,9 @@
       xa-rt-aead-gcm256-onto
       xa-rt-aead-chacha20-onto
       xa-rt-sha512-probe-onto
-      xa-rt-sha512-blocks-onto)))
+      xa-rt-sha512-blocks-onto
+      xa-rt-pqc-probe-onto
+      xa-rt-keccak1x-onto
+      xa-rt-keccak4x-onto
+      xa-rt-ntt-avx2-onto
+      xa-rt-pqmul-avx2-onto)))

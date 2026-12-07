@@ -1184,7 +1184,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_ascii_downcase") ||
                 (nm == "rt_b_bytes_keccak_f1600") ||
                 (nm == "rt_b_bytes_sha512") ||
-                (nm == "rt_b_bytes_sha384")) {
+                (nm == "rt_b_bytes_sha384") ||
+                (nm == "rt_b_bytes_keccak_f1600_4x")) {
                 1
             } else if ((nm == "rt_b_bytes_u32_at") ||
                 (nm == "rt_b_bytes_u64_at") ||
@@ -1224,7 +1225,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_aes256_gcm_open") ||
                 (nm == "rt_b_bytes_chacha20_poly1305_seal") ||
                 (nm == "rt_b_bytes_chacha20_poly1305_open") ||
-                (nm == "rt_b_bytes_keccak_sponge")) {
+                (nm == "rt_b_bytes_keccak_sponge") ||
+                (nm == "rt_b_bytes_keccak_xof4x")) {
                 4
             } else {
                 -1
@@ -1345,7 +1347,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_i32_vec_hist") ||
                 (nm == "rt_b_i64_vec_radix_part8") ||
                 (nm == "rt_b_i64_vec_hash_sum") ||
-                (nm == "rt_b_i64_vec_ntt")) {
+                (nm == "rt_b_i64_vec_ntt") ||
+                (nm == "rt_b_i64_vec_pqmul")) {
                 4
             } else if ((nm == "rt_b_i32_vec_mask_range") || (nm == "rt_b_i32_vec_filter_range")) {
                 5

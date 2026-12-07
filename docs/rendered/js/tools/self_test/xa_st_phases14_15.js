@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 76 fns, 0 structs | 40 effectful]
+// [Alien pure view (js) | 77 fns, 0 structs | 40 effectful]
 // effects: sys-exec=35
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2633,11 +2633,35 @@ function xatP15uNamesLoop(comp, lp, gc, names) {
   }
 }
 
+/**
+ * Return the Phase 15E module fixture: an imported module function with a unique parameter (a library kit helper,
+ * as in exp.crypto_mlkem_ntt) compiles under --jit-aln and runs internally, but the host cannot resolve it by name.
+ */
+function xatP15uModSrc() {
+  return ("(module p15m (export bump) (def bump ((q !vec)) -> !vec (vec-set q 0 7)))\n(import p15m)\n" + "(def p15u-modq () (vec-ref (p15m/bump (vec 5 2)) 0))\n");
+}
+
 /** Phase 15E: run unique JIT/sandbox entry-argument protection checks under both normal and 64KB GC. */
 /** @caps (!fs !exec) */
 function xatRunP15eUniq(comp, td) {
   const lp = xatPutFile(td, "p15_uniq_entry.aln", xatP15uSrc());
-  return xatFirstErr([xatP15uChecks(comp, lp, null), xatP15uChecks(comp, lp, true)]);
+  const mp = xatPutFile(td, "p15_uniq_mod.aln", xatP15uModSrc());
+  return xatFirstErr(
+    [
+      xatP15uChecks(comp, lp, null),
+      xatP15uChecks(comp, lp, true),
+      xatExpectOkExact(
+        [comp, "--jit-aln", mp, "--call", "p15u-modq"],
+        "7",
+        "Phase15E module ! helper under --jit-aln"
+      ),
+      xatExpectFailTokens(
+        [comp, "--jit-aln", mp, "--call", "p15m/bump", "--args", "((vec 1 2))"],
+        ["Function not found"],
+        "Phase15E module ! helper not host-resolvable"
+      )
+    ]
+  );
 }
 
 /** Return the Phase 15 Tier-2 64 MiB `--max-bytes 67108864` guest fixture verifying isolated workers skip the 4x nursery reservation (opus-o2audit F2). */

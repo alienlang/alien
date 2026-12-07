@@ -209,9 +209,14 @@ function xaAirRtAddTrampLbls(m) {
   const __th_18 = xaSbPut("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", null, 1n], __th_17);
   const __th_19 = xaSbPut("rt_sha512_hw_probe", ["rt_sha512_hw_probe", null, 1n], __th_18);
   const __th_20 = xaSbPut("rt_sha512_blocks_hw", ["rt_sha512_blocks_hw", null, 4n], __th_19);
-  const __th_21 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_20);
-  const __th_22 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_21);
-  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_22);
+  const __th_21 = xaSbPut("rt_pqc_hw_probe", ["rt_pqc_hw_probe", null, 1n], __th_20);
+  const __th_22 = xaSbPut("rt_keccak4x_hw", ["rt_keccak4x_hw", null, 2n], __th_21);
+  const __th_23 = xaSbPut("rt_keccak1x_hw", ["rt_keccak1x_hw", null, 2n], __th_22);
+  const __th_24 = xaSbPut("rt_pqmul_avx2", ["rt_pqmul_avx2", null, 6n], __th_23);
+  const __th_25 = xaSbPut("rt_ntt_avx2", ["rt_ntt_avx2", null, 4n], __th_24);
+  const __th_26 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_25);
+  const __th_27 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_26);
+  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_27);
 }
 
 /** True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`). */
@@ -753,6 +758,9 @@ function xaAirRtBcloTable() {
     ["bytes_keccak_absorb", 3n],
     ["bytes_keccak_sponge", 4n],
     ["i64_vec_ntt", 4n],
+    ["bytes_keccak_f1600_4x", 1n],
+    ["bytes_keccak_xof4x", 4n],
+    ["i64_vec_pqmul", 4n],
     ["strbuf_push_f64", 2n],
     ["strbuf_push_f32", 2n],
     ["f64_to_bits", 1n],
@@ -2093,6 +2101,11 @@ function xaAirRtJitSymsFrom(lmap) {
     "rt_aead_chacha20_avx2",
     "rt_sha512_hw_probe",
     "rt_sha512_blocks_hw",
+    "rt_pqc_hw_probe",
+    "rt_keccak4x_hw",
+    "rt_keccak1x_hw",
+    "rt_ntt_avx2",
+    "rt_pqmul_avx2",
     "rt_cons_slow",
     "rt_f64_xmm0_to_int",
     "rt_bytes_notstr",

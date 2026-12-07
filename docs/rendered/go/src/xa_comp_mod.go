@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 191 fns, 0 structs | 15 effectful]
+// [Alien pure view (go) | 194 fns, 0 structs | 15 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1641,6 +1641,39 @@ func xaExportNamesFor(mod any) any {
 	}
 }
 
+// True when exported function `nm` declares a unique (`!`) parameter in the module's uniqueness table `utbl`.
+func xaExportUniqP(nm any, utbl any) any {
+	uhit := xaUqUtblGet(nm, utbl)
+	return alAnd(
+		(!(uhit == nil)),
+		func() any {
+			return alAnd((!(alTail(uhit) == nil)), func() any { return xaUqAnyNonnullP(alHead(alTail(uhit))) })
+		},
+	)
+}
+
+// Drop imported-module functions (qualified `mod/name`) that take unique parameters: they are library kit
+// internals (for example `exp.crypto_mlkem_ntt/ntt-at`) that other modules call, never host entry points, so the
+// host-resolvable export table leaves them out instead of rejecting the whole program.
+func xaHostExportFilter(names any, utbl any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		nm := alHead(names)
+		if ((xaModLastSlash(nm, 0, -1) >= 0) && alTruthy(xaExportUniqP(nm, utbl))) {
+			return xaHostExportFilter(alTail(names), utbl, acc)
+		} else {
+			return xaHostExportFilter(alTail(names), utbl, alCons(nm, acc))
+		}
+	}
+}
+
+// Names a host (`xa_exports_table`, JIT and sandbox calls by name) may resolve: xa-export-names-for without the
+// unique-parameter functions of imported modules.
+func xaHostExportNamesFor(mod any) any {
+	return xaHostExportFilter(xaExportNamesFor(mod), xaCmodUtbl(mod), nil)
+}
+
 // Reject any JIT/sandbox host-callable exported function that declares a unique (`!`) parameter.
 func xaJitExportUniqLoop(names any, utbl any) any {
 	if (names == nil) {
@@ -1660,9 +1693,10 @@ func xaJitExportUniqLoop(names any, utbl any) any {
 // JIT / sandbox units are entered by NAME (xa-jit-call, xa-jit-sandbox*), which bypasses the first-class-use
 // check of the uniqueness checker. Entry functions receive host-owned (shared) arguments, so FBIP in-place
 // updates on a "!" entry parameter would write into host objects. The resolvable names are exactly
-// xa-export-names-for (the (export ...) set, else every non-def- function), so reject unique params there.
+// xa-host-export-names-for (the (export ...) set, else every non-def- function, minus imported-module functions with
+// unique params, which the host cannot resolve), so reject unique params on the remaining names.
 func xaCheckJitExportUniq(mod any) any {
-	_ok := xaJitExportUniqLoop(xaExportNamesFor(mod), xaCmodUtbl(mod))
+	_ok := xaJitExportUniqLoop(xaHostExportNamesFor(mod), xaCmodUtbl(mod))
 	return mod
 }
 
@@ -1930,7 +1964,7 @@ func xaBuildUserDataOpts(mod any, poolP any, btblP any) any {
 	)
 	d9 := xaEmitDataFnclos(xaCmodXcmfunord(mod), mod, d8b)
 	d10 := xaAsm(d9, label("xa_exports_table"))
-	d11 := xaEmitDataExportsBody(xaExportNamesFor(mod), mod, d10)
+	d11 := xaEmitDataExportsBody(xaHostExportNamesFor(mod), mod, d10)
 	d12 := func() any { if alTruthy(btblP) { return xaEmitDataBtbl(mod, d11) }; return d11 }()
 	__th_1 := d12
 	__th_2 := xaEmitExportsTermOnto(__th_1)

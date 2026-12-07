@@ -680,8 +680,23 @@ export function xaAirRtNogcExtP(fnm: unknown): unknown {
                   (
                     al_equal(fnm, "rt_sha512_blocks_hw") ||
                     (
-                      al_equal(fnm, "rt_ffi_bmi2_probe") ||
-                      (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") || al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                      al_equal(fnm, "rt_pqc_hw_probe") ||
+                      (
+                        al_equal(fnm, "rt_keccak4x_hw") ||
+                        (
+                          al_equal(fnm, "rt_keccak1x_hw") ||
+                          (
+                            al_equal(fnm, "rt_pqmul_avx2") ||
+                            (
+                              al_equal(fnm, "rt_ntt_avx2") ||
+                              (
+                                al_equal(fnm, "rt_ffi_bmi2_probe") ||
+                                (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") || al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                              )
+                            )
+                          )
+                        )
+                      )
                     )
                   )
                 )
@@ -714,15 +729,20 @@ export function xaAirRtDefaultSigs(): unknown {
   const m_16 = xaSbPut("rt_aead_chacha20_avx2", ["i64"], m_15);
   const m_17 = xaSbPut("rt_sha512_hw_probe", ["i64"], m_16);
   const m_18 = xaSbPut("rt_sha512_blocks_hw", ["i64"], m_17);
-  const m_19 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_18);
-  const m_20 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_19);
-  const m_21 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_20);
-  const m_22 = xaSbPut("rt_b_xa_try", ["val"], m_21);
-  const m_23 = xaSbPut("rt_unwind_return", null, m_22);
-  const m_24 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_23);
-  const m_25 = xaSbPut("rt_restore_heap_regs", null, m_24);
-  const m_26 = xaSbPut("xa_init_program", null, m_25);
-  return m_26;
+  const m_19 = xaSbPut("rt_pqc_hw_probe", ["i64"], m_18);
+  const m_20 = xaSbPut("rt_keccak4x_hw", ["i64"], m_19);
+  const m_21 = xaSbPut("rt_keccak1x_hw", ["i64"], m_20);
+  const m_22 = xaSbPut("rt_pqmul_avx2", ["i64"], m_21);
+  const m_23 = xaSbPut("rt_ntt_avx2", ["i64"], m_22);
+  const m_24 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_23);
+  const m_25 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_24);
+  const m_26 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_25);
+  const m_27 = xaSbPut("rt_b_xa_try", ["val"], m_26);
+  const m_28 = xaSbPut("rt_unwind_return", null, m_27);
+  const m_29 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_28);
+  const m_30 = xaSbPut("rt_restore_heap_regs", null, m_29);
+  const m_31 = xaSbPut("xa_init_program", null, m_30);
+  return m_31;
 }
 
 /** Pre-scans module forms to collect every routine's declared return-type list before lowering calls. */
