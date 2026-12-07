@@ -12,8 +12,46 @@
 (def- contains-p ((hay str) (needle str)) -> bool
   (fx>= (string-find hay needle 0) 0))
 
+;; Return true if `hay` starts with `prefix`.
+(def- starts-p ((hay str) (prefix str)) -> bool
+  (fx= (string-find hay prefix 0) 0))
+
+;; Verify shell numeric validation, fixed-arity rejection, empty ls, and effect gating.
+(def- test-shell-validation () -> bool
+  (let* ((st (k/os-boot))
+         ;; Malformed numeric args must return ERR_ARG without mutating state
+         (r-cc-bad (sh/os-exec-cmd st "check-cap c1 bogus"))
+         (_ (assert-true (and (starts-p (at r-cc-bad 1) "ERR_ARG:") (equal (at r-cc-bad 0) st)) "check-cap bogus rejected"))
+         (r-cc-neg (sh/os-exec-cmd st "check-cap c1 -1"))
+         (_ (assert-true (and (starts-p (at r-cc-neg 1) "ERR_ARG:") (equal (at r-cc-neg 0) st)) "check-cap -1 rejected"))
+         (r-cc-hi (sh/os-exec-cmd st "check-cap c1 256"))
+         (_ (assert-true (contains-p (at r-cc-hi 1) "ERR_CAP_RIGHTS") "check-cap 256 still fails rights"))
+         (r-gr-bad (sh/os-exec-cmd st "grant c1 sandbox bogus"))
+         (_ (assert-true (and (starts-p (at r-gr-bad 1) "ERR_ARG:") (equal (at r-gr-bad 0) st)) "grant bogus rejected"))
+         (r-gr-hi (sh/os-exec-cmd st "grant c1 sandbox 256"))
+         (_ (assert-true (and (starts-p (at r-gr-hi 1) "ERR_ARG:") (equal (at r-gr-hi 0) st)) "grant 256 rejected"))
+         (r-gr-zero (sh/os-exec-cmd st "grant c1 sandbox 0"))
+         (_ (assert-true (contains-p (at r-gr-zero 1) "GRANT OK") "grant 0 still allowed"))
+         (r-tk-bad (sh/os-exec-cmd st "tick bogus"))
+         (_ (assert-true (and (starts-p (at r-tk-bad 1) "ERR_ARG:") (equal (at r-tk-bad 0) st)) "tick bogus rejected"))
+         (r-tk-zero (sh/os-exec-cmd st "tick 0"))
+         (_ (assert-true (and (starts-p (at r-tk-zero 1) "ERR_ARG:") (equal (at r-tk-zero 0) st)) "tick 0 rejected"))
+         (r-tk-ok (sh/os-exec-cmd st "tick 5"))
+         (_ (assert-true (equal (at r-tk-ok 1) "tick=6") "tick 5 advances"))
+         ;; Extra args on fixed-arity commands are rejected with no state change or host effects
+         (r-ex-gr (sh/os-exec-cmd st "grant c1 sandbox 1 extra"))
+         (_ (assert-true (and (starts-p (at r-ex-gr 1) "Unknown or incomplete") (equal (at r-ex-gr 0) st)) "grant extra rejected"))
+         (r-ex-rst (sh/os-exec-cmd-fx st "reset extra"))
+         (_ (assert-true (and (starts-p (at r-ex-rst 1) "Unknown or incomplete") (fx= (len (at r-ex-rst 2)) 0)) "reset extra has no reboot effect"))
+         ;; Empty RamFS ls and newline-delimited tokens
+         (r-ls-empty (sh/os-exec-cmd (put st "fs" (map)) "ls"))
+         (_ (assert-true (equal (at r-ls-empty 1) "RAMFS (/): (empty)") "empty ls formatted"))
+         (r-ws (sh/os-exec-cmd st "cat\t/etc/motd\nsandbox")))
+    (assert-true (contains-p (at r-ws 1) "Welcome to AlienOS") "whitespace split handles tab/newline")))
+
 ;; Run all pure AlienOS kernel and shell invariant assertions natively.
 (def xa-cli-main () -> i64 !io
+  (test-shell-validation)
   (let* ((st0 (k/os-boot))
          ;; 1. Sandbox read allowed, sandbox write denied by capability table
          (r-cat (sh/os-exec-cmd st0 "cat /etc/motd sandbox"))
