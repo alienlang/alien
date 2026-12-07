@@ -2635,6 +2635,8 @@ fn xrt_tool_shard_files(repo_root: Val) -> Val {
 // local
 fn xrt_fmt_check_bench_files() -> Val {
     vec![
+        "bench/echem_battery/alien_arm.aln",
+        "bench/echem_battery/run.aln",
         "bench/power_grid/alien_arm.aln",
         "bench/power_grid/run.aln",
         "bench/astro_ephem/alien_arm.aln",
@@ -2869,6 +2871,9 @@ fn xrt_fmt_check_bench_files() -> Val {
 // local
 fn xrt_fmt_check_test_files() -> Val {
     vec![
+        "tests/exp_echem_battery_test.aln",
+        "tests/exp_echem_battery_edge_test.aln",
+        "tests/exp_echem_battery_review_test.aln",
         "tests/exp_power_grid_test.aln",
         "tests/exp_power_grid_edge_test.aln",
         "tests/exp_power_grid_review_test.aln",
@@ -3509,6 +3514,7 @@ fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
 // local
 fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
+        xrt_cmd_job("exp-echem-battery-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["echem_battery"]), env_s, wd, None),
         xrt_cmd_job("exp-sph-xpbd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sph_xpbd"]), env_s, wd, None),
         xrt_cmd_job("exp-color-cie-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["color_cie"]), env_s, wd, None),
         xrt_cmd_job("exp-astro-ephem-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["astro_ephem"]), env_s, wd, None),
