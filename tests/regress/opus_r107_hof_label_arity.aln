@@ -1,0 +1,34 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Closure arity proof across a block label (alien-ir-verify xav-amir-lbl-pred-idx). At -O2 an untyped higher-order
+;; function copies its closure argument rdi to a callee-saved register in the entry block, tests its list argument for
+;; nil, and only after the label of the call block guards the closure's tag and exact arity on rdi, then dispatches
+;; through the copy. The verifier's backward arity scan stopped at that label, assumed the call reads all six argument
+;; registers, put rdx/rcx/r8/r9 into the function's live-on-entry mask and rejected its own recursive call after the
+;; closure call ("call-clobbered register passed in rcx"). The label's only way in is the entry block's branch, so the
+;; scan now continues there and finds the copy. `alien-ir-verify --self-test` also verifies this file at -O1, M4b and
+;; -O2. The calls below cover arity-1 and arity-2 fast paths and the arity-mismatch slow path.
+
+;; Applies f to each element of xs, preserving order.
+(def replay-map (f xs) (!io !try)
+  (if (null xs)
+    nil
+    (cons (f (car xs)) (replay-map f (cdr xs)))))
+
+;; Folds f over xs from the left, starting at acc.
+(def replay-fold (f acc xs) (!io !try)
+  (if (null xs)
+    acc
+    (replay-fold f (f acc (car xs)) (cdr xs))))
+
+;; Calls replay-map with a closure of the wrong arity, catching the error.
+(def bad-arity (xs) (!io !try)
+  (let ((r (xa-try (lambda () (replay-map (lambda (a b) (+ a b)) xs)))))
+    (vec-ref r 0)))
+
+;; Mapped, folded and mismatched results.
+(def main () (!io !try)
+  (let* ((k 10)
+         (ys (replay-map (lambda (x) (+ x k)) (list 1 2 3 4)))
+         (zs (replay-map (lambda (s) (cat s "!")) (list "a" "bc")))
+         (n (replay-fold (lambda (a x) (+ (* a 3) x)) 0 ys)))
+    (list ys zs n (replay-fold (lambda (a x) (cons x a)) nil zs) (bad-arity (list 1 2)) (replay-map car nil))))
