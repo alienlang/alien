@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 53 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 89 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_lv_idx_ok_p/5, xa_air_opt_lv_loadx_base/8, xa_air_opt_lv_loadx_op/8, xa_air_opt_lv_byte_op/6, xa_air_opt_lv_other_inv_p/6, xa_air_opt_lv_mem_i64_p/2, xa_air_opt_lv_set_nth/5, xa_air_opt_lv_cmp_op_p/1, xa_air_opt_lv_pure_blk_p/1, xa_air_opt_lv_pure_insts_p/3, xa_air_opt_lv_noncold_pure_p/2, xa_air_opt_lv_mem_counts/5, xa_air_opt_lv_mk_vhdr/8, xa_air_opt_lv_pre_range/5, xa_air_opt_lv_chk_len/5, xa_air_opt_lv_step_iv/5, xa_air_opt_lv_beq_inc_p/5, xa_air_opt_lv_match_beq/3, xa_air_opt_lv_emit_beq/5, xa_air_opt_lv_beq_body/10, xa_air_opt_lv_red_vop/1, xa_air_opt_lv_match_red_direct/3, xa_air_opt_lv_find_red_param/6, xa_air_opt_lv_fix_tag_cond_p/3, xa_air_opt_lv_chk61_branch/4, xa_air_opt_lv_match_red_chk61/3, xa_air_opt_lv_trap_blk_p/2, xa_air_opt_lv_find_val_bits/4, xa_air_opt_lv_emit_i64_red/5, xa_air_opt_lv_i64_red_body/11, xa_air_opt_lv_i64_red_exit/9, xa_air_opt_lv_map_vop/2, xa_air_opt_lv_map_leaf/8, xa_air_opt_lv_map_expr/7, xa_air_opt_lv_match_axpy/6, xa_air_opt_lv_find_storex/3, xa_air_opt_lv_find_storex_insts/5, xa_air_opt_lv_match_map/3, xa_air_opt_lv_find_pwf_idx/3, xa_air_opt_lv_pwf_store_ok_p/4, xa_air_opt_lv_body_safe_map_p/2, xa_air_opt_lv_safe_map_insts_p/3, xa_air_opt_lv_expr_vecs/1, xa_air_opt_lv_mat_srcs/9, xa_air_opt_lv_map_wr_chks/5, xa_air_opt_lv_emit_map/5, xa_air_opt_lv_emit_map_build/11, xa_air_opt_lv_map_body/12, xa_air_opt_lv_closed_or_trap_p/5, xa_air_opt_lv_refs_in_or_trap_p/4, xa_air_opt_lv_try_loop/4, xa_air_opt_lv_try_hdrs/4, xa_air_opt_loop_vec_phase/4]).
+-export([xa_air_opt_lv_idx_ok_p/5, xa_air_opt_lv_loadx_base/8, xa_air_opt_lv_loadx_op/8, xa_air_opt_lv_byte_op/6, xa_air_opt_lv_other_inv_p/6, xa_air_opt_lv_mem_i64_p/2, xa_air_opt_lv_set_nth/5, xa_air_opt_lv_cmp_op_p/1, xa_air_opt_lv_pure_blk_p/1, xa_air_opt_lv_pure_insts_p/3, xa_air_opt_lv_noncold_pure_p/2, xa_air_opt_lv_mem_counts/5, xa_air_opt_lv_mk_vhdr/8, xa_air_opt_lv_pre_range/5, xa_air_opt_lv_chk_len/5, xa_air_opt_lv_step_iv/5, xa_air_opt_lv_byte_off/6, xa_air_opt_lv_follow_1pred/3, xa_air_opt_lv_find_bparam/4, xa_air_opt_lv_uniq_edge_arg/5, xa_air_opt_lv_uniq_refs_arg/4, xa_air_opt_lv_i32_load/5, xa_air_opt_lv_f32_load/4, xa_air_opt_lv_ext_i32/4, xa_air_opt_lv_red4_i32/4, xa_air_opt_lv_beq_inc_p/5, xa_air_opt_lv_match_beq/3, xa_air_opt_lv_emit_beq/5, xa_air_opt_lv_beq_body/10, xa_air_opt_lv_red_vop/1, xa_air_opt_lv_match_red_direct/3, xa_air_opt_lv_find_red_param/6, xa_air_opt_lv_fix_tag_cond_p/3, xa_air_opt_lv_chk61_branch/4, xa_air_opt_lv_match_red_chk61/3, xa_air_opt_lv_trap_blk_p/2, xa_air_opt_lv_find_val_bits/4, xa_air_opt_lv_emit_i64_red/5, xa_air_opt_lv_i64_red_body/11, xa_air_opt_lv_i64_red_exit/9, xa_air_opt_lv_map_vop/2, xa_air_opt_lv_map_leaf/8, xa_air_opt_lv_map_expr/7, xa_air_opt_lv_match_i32_mul/5, xa_air_opt_lv_match_axpy/9, xa_air_opt_lv_find_storex/3, xa_air_opt_lv_find_storex_insts/5, xa_air_opt_lv_match_map/3, xa_air_opt_lv_find_pwf_idx/3, xa_air_opt_lv_pwf_store_ok_p/4, xa_air_opt_lv_body_safe_map_p/2, xa_air_opt_lv_safe_map_insts_p/3, xa_air_opt_lv_expr_vecs/1, xa_air_opt_lv_mat_srcs/9, xa_air_opt_lv_map_wr_chks/5, xa_air_opt_lv_emit_map/5, xa_air_opt_lv_map_prep_sc/8, xa_air_opt_lv_map_ovf_kind/2, xa_air_opt_lv_map_ovf_exit/6, xa_air_opt_lv_emit_map_build/11, xa_air_opt_lv_map_ovf_step/9, xa_air_opt_lv_map_body/15, xa_air_opt_lv_match_i32_sumdot/3, xa_air_opt_lv_find_i32_sd_param/6, xa_air_opt_lv_emit_i32_sumdot/5, xa_air_opt_lv_i32_sd_body/12, xa_air_opt_lv_i32_sd_exit/6, xa_air_opt_lv_mm_dir/6, xa_air_opt_lv_int_mm_br/4, xa_air_opt_lv_find_latch_param/4, xa_air_opt_lv_match_int_mm/3, xa_air_opt_lv_match_i64_mm_chk61/4, xa_air_opt_lv_emit_int_mm/5, xa_air_opt_lv_int_mm_body/13, xa_air_opt_lv_sc_imm/5, xa_air_opt_lv_int_mm_exit/7, xa_air_opt_lv_match_flt_mm/3, xa_air_opt_lv_match_flt_mm_2b/3, xa_air_opt_lv_find_fmm2_param/5, xa_air_opt_lv_match_flt_mm_3b/4, xa_air_opt_lv_emit_flt_mm/5, xa_air_opt_lv_flt_mm_body/12, xa_air_opt_lv_flt_mm_lane/8, xa_air_opt_lv_flt_mm_exit/7, xa_air_opt_lv_closed_or_trap_p/5, xa_air_opt_lv_refs_in_or_trap_p/4, xa_air_opt_lv_try_loop/4, xa_air_opt_lv_try_hdrs/4, xa_air_opt_loop_vec_phase/4]).
 
 %% True when indexed memory op scale `isc` and index `idx` access unit-strided lane `u` of stride `sc`:
 %% either untagged IV `u` with scale `sc`, or (for 8-byte lanes on a tagged IV) raw tagged bits `X` with scale 1.
@@ -131,7 +131,7 @@ xa_air_opt_lv_set_nth(Xs, Idx, Val, K, Acc) ->
             )
     end.
 
-%% True when `op` is a pure integer/unsigned comparison producing `b1`.
+%% True when `op` is a pure integer/unsigned/float comparison producing `b1`.
 xa_air_opt_lv_cmp_op_p(Op) ->
     ((Op =:= "l.eq") orelse
         (Op =:= "l.ne") orelse
@@ -142,7 +142,8 @@ xa_air_opt_lv_cmp_op_p(Op) ->
         (Op =:= "l.ult") orelse
         (Op =:= "l.ule") orelse
         (Op =:= "l.ugt") orelse
-        (Op =:= "l.uge")).
+        (Op =:= "l.uge") orelse
+        (Op =:= "l.fcmp")).
 
 %% True when a block contains no calls, allocs, stores, or region/sync ops (pure reads/ALU/comparisons only).
 xa_air_opt_lv_pure_blk_p(Blk) ->
@@ -279,6 +280,155 @@ xa_air_opt_lv_step_iv(Xv, Iv, W, Ms, Fx) ->
         true -> xa_air_opt_loop_emit(al_cdr(Xn), "lv_vf", "val", "l.fix.word", [al_car(Xn)], Fx);
         false -> Xn
     end.
+
+%% Emits the byte offset `base_off + idx*sc` for vector load/store (`sc` in 1, 4, 8): returns `(off . state)`.
+% -spec xa_air_opt_lv_byte_off(any(), any(), integer(), integer(), any(), any()) -> any().
+xa_air_opt_lv_byte_off(Xv, Iv, Sc, Boff, Ms, Fx) ->
+    case (Sc =:= 8) of
+        true -> case al_truthy(al_at(Iv, 2)) of
+            true -> xa_air_opt_loop_emit(Ms, "lv_of", "i64", "l.add", [Xv, ['imm-i', Boff]], Fx);
+            false ->
+                Sh = xa_air_opt_loop_emit(Ms, "lv_sh", "i64", "l.shl", [Xv, ['imm-i', 3]], Fx),
+                xa_air_opt_loop_emit(al_cdr(Sh), "lv_of", "i64", "l.add", [al_car(Sh), ['imm-i', Boff]], Fx)
+        end;
+        false -> case (Sc =:= 4) of
+            true -> S = case al_truthy(al_at(Iv, 2)) of
+                true -> xa_air_opt_loop_emit(Ms, "lv_s4", "i64", "l.sar", [Xv, ['imm-i', 1]], Fx);
+                false -> xa_air_opt_loop_emit(Ms, "lv_s4", "i64", "l.shl", [Xv, ['imm-i', 2]], Fx)
+            end,
+            xa_air_opt_loop_emit(al_cdr(S), "lv_of", "i64", "l.add", [al_car(S), ['imm-i', Boff]], Fx);
+            false -> U = case al_truthy(al_at(Iv, 2)) of
+                true -> xa_air_opt_loop_emit(Ms, "lv_vu", "i64", "l.sar", [Xv, ['imm-i', 3]], Fx);
+                false -> al_cons(Xv, Ms)
+            end,
+            xa_air_opt_loop_emit(al_cdr(U), "lv_of", "i64", "l.add", [al_car(U), ['imm-i', Boff]], Fx)
+        end
+    end.
+
+%% Resolves a single-predecessor non-header block parameter `(var vn)` inside `lp` to its unique incoming argument.
+xa_air_opt_lv_follow_1pred(Op, Lp, Fx) ->
+    case (not al_truthy(xa_air_opt_licm_var_p(Op))) of
+        true -> Op;
+        false ->
+            Vn = al_nth(1, Op),
+            Blocks = al_at(Fx, 0),
+            Hit = xa_air_opt_lv_find_bparam(al_at(Lp, 2), al_at(Lp, 0), Blocks, Vn),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> Op;
+                false ->
+                    Arg = xa_air_opt_lv_uniq_edge_arg(al_at(Lp, 2), Blocks, al_car(Hit), al_cdr(Hit), nil),
+                    case ((Arg =:= nil orelse Arg =:= []) orelse (Arg =:= many)) of
+                        true -> Op;
+                        false -> Arg
+                    end
+            end
+    end.
+
+%% Finds non-header block `(bname . pidx)` defining block param `vn`, or nil.
+xa_air_opt_lv_find_bparam(Bids, H, Blocks, Vn) ->
+    case (Bids =:= nil orelse Bids =:= []) of
+        true -> nil;
+        false ->
+            case (al_car(Bids) =:= H) of
+                true -> xa_air_opt_lv_find_bparam(al_cdr(Bids), H, Blocks, Vn);
+                false ->
+                    Blk = al_at(Blocks, al_car(Bids)),
+                    Idx = xa_air_opt_loop_param_idx(xa_air_blk_params(Blk), Vn, 0),
+                    case (Idx >= 0) of
+                        true -> al_cons(xa_air_blk_name(Blk), Idx);
+                        false -> xa_air_opt_lv_find_bparam(al_cdr(Bids), H, Blocks, Vn)
+                    end
+            end
+    end.
+
+%% Scans block refs in `bids` targeting `bname` and returns the unique `pidx`-th arg, nil if none, or 'many.
+% -spec xa_air_opt_lv_uniq_edge_arg(any(), any(), any(), integer(), any()) -> any().
+xa_air_opt_lv_uniq_edge_arg(Bids, Blocks, Bname, Pidx, Found) ->
+    case (Bids =:= nil orelse Bids =:= []) of
+        true -> Found;
+        false ->
+            R = xa_air_opt_lv_uniq_refs_arg(
+                xa_air_opt_loop_blk_refs(al_at(Blocks, al_car(Bids))),
+                Bname,
+                Pidx,
+                Found
+            ),
+            case (R =:= many) of
+                true -> many;
+                false -> xa_air_opt_lv_uniq_edge_arg(al_cdr(Bids), Blocks, Bname, Pidx, R)
+            end
+    end.
+
+%% Scans block refs list for edges targeting `bname` and extracts `pidx`-th arg.
+% -spec xa_air_opt_lv_uniq_refs_arg(any(), any(), integer(), any()) -> any().
+xa_air_opt_lv_uniq_refs_arg(Refs, Bname, Pidx, Found) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> Found;
+        false ->
+            Rf = al_car(Refs),
+            case (al_nth(1, Rf) =:= Bname) of
+                true ->
+                    case (not (Found =:= nil orelse Found =:= [])) of
+                        true -> many;
+                        false -> xa_air_opt_lv_uniq_refs_arg(al_cdr(Refs), Bname, Pidx, al_nth(Pidx, al_nth(2, Rf)))
+                    end;
+                false -> xa_air_opt_lv_uniq_refs_arg(al_cdr(Refs), Bname, Pidx, Found)
+            end
+    end.
+
+%% Matches an `i32-vec` load: untagged `(l.sext i64 (l.loadx i32 ...))` when `tag-p = nil`, or tagged `(l.shl ... 3)`
+%% when `tag-p = t`. Returns the base vector operand or nil.
+xa_air_opt_lv_i32_load(A, TagP, Lp, Iv, Fx) ->
+    S = case al_truthy(TagP) of
+        true ->
+            case ((xa_air_opt_loop_def_op(A, Fx) =:= "l.shl") andalso
+                (al_nth(1, xa_air_opt_loop_def_args(A, Fx)) =:= ['imm-i', 3])) of
+                true -> al_nth(0, xa_air_opt_loop_def_args(A, Fx));
+                false -> nil
+            end;
+        false -> A
+    end,
+    case ((not (S =:= nil orelse S =:= [])) andalso
+        (xa_air_opt_loop_def_op(S, Fx) =:= "l.sext") andalso
+        (xa_list_len(xa_air_opt_loop_def_args(S, Fx)) =:= 2)) of
+        true ->
+            xa_air_opt_lv_loadx_op(
+                al_nth(1, xa_air_opt_loop_def_args(S, Fx)),
+                "i32",
+                4,
+                11,
+                "i32-vec",
+                Lp,
+                Iv,
+                Fx
+            );
+        false -> nil
+    end.
+
+%% Matches an `f32-vec` load: `(l.cvt.f64.f32 (l.loadx f32 ...))` or direct `(l.loadx f32 ...)`. Returns base or nil.
+xa_air_opt_lv_f32_load(A, Lp, Iv, Fx) ->
+    Op = xa_air_opt_loop_def_op(A, Fx),
+    Args = xa_air_opt_loop_def_args(A, Fx),
+    case ((Op =:= "l.cvt.f64.f32") andalso (xa_list_len(Args) =:= 1)) of
+        true -> xa_air_opt_lv_loadx_op(al_car(Args), "f32", 4, 11, "f32-vec", Lp, Iv, Fx);
+        false -> xa_air_opt_lv_loadx_op(A, "f32", 4, 11, "f32-vec", Lp, Iv, Fx)
+    end.
+
+%% Extracts lane `k` of a `(vec i32 4)` and sign-extends it to `i64`: returns `(i64-op . state)`.
+% -spec xa_air_opt_lv_ext_i32(any(), integer(), any(), any()) -> any().
+xa_air_opt_lv_ext_i32(Vop, K, Ms, Fx) ->
+    E = xa_air_opt_loop_emit(Ms, "lv_e32", "i32", "v.extract", [['imm-type', "i32"], Vop, ['imm-i', K]], Fx),
+    xa_air_opt_loop_emit(al_cdr(E), "lv_sx", "i64", "l.sext", [['imm-type', "i64"], al_car(E)], Fx).
+
+%% Reduces all 4 lanes of a `(vec i32 4)` with `l.or` (or `l.add` when `rop = "l.add"`): returns `(i64-op . state)`.
+xa_air_opt_lv_red4_i32(Vop, Rop, Ms, Fx) ->
+    E0 = xa_air_opt_lv_ext_i32(Vop, 0, Ms, Fx),
+    E1 = xa_air_opt_lv_ext_i32(Vop, 1, al_cdr(E0), Fx),
+    E2 = xa_air_opt_lv_ext_i32(Vop, 2, al_cdr(E1), Fx),
+    E3 = xa_air_opt_lv_ext_i32(Vop, 3, al_cdr(E2), Fx),
+    R0 = xa_air_opt_loop_emit(al_cdr(E3), "lv_r0", "i64", Rop, [al_car(E0), al_car(E1)], Fx),
+    R1 = xa_air_opt_loop_emit(al_cdr(R0), "lv_r1", "i64", Rop, [al_car(E2), al_car(E3)], Fx),
+    xa_air_opt_loop_emit(al_cdr(R1), "lv_r2", "i64", Rop, [al_car(R0), al_car(R1)], Fx).
 
 %% Matches an accumulator increment block `iblk`: computes `acc + step` (8 for tagged `val`, 1 for `i64`) and jumps
 %% to `jname` with that single result. Returns `acc-val-p` (t or nil) or 'no.
@@ -1142,14 +1292,20 @@ xa_air_opt_lv_i64_red_exit(VeNm, Lp, Hvars, Evars, Dps, Iv, Spec, Fx, Taken) ->
 
 %% Maps scalar elementwise op to SIMD op for element type `ety`, or nil.
 xa_air_opt_lv_map_vop(Op, Ety) ->
-    case (Ety =:= "f64") of
+    case ((Ety =:= "f64") orelse (Ety =:= "f32")) of
         true -> case (Op =:= "l.fadd") of
             true -> "v.add";
             false -> case (Op =:= "l.fsub") of
                 true -> "v.sub";
                 false -> case (Op =:= "l.fmul") of
                     true -> "v.mul";
-                    false -> nil
+                    false -> case (Op =:= "l.fmin") of
+                        true -> "v.min";
+                        false -> case (Op =:= "l.fmax") of
+                            true -> "v.max";
+                            false -> nil
+                        end
+                    end
                 end
             end
         end;
@@ -1170,24 +1326,45 @@ xa_air_opt_lv_map_vop(Op, Ety) ->
                     end
                 end
             end;
-            false -> case (Ety =:= "i8") of
-                true -> case (Op =:= "l.xor") of
-                    true -> "v.xor";
-                    false -> case (Op =:= "l.and") of
-                        true -> "v.and";
-                        false -> case (Op =:= "l.or") of
-                            true -> "v.or";
-                            false -> nil
+            false -> case (Ety =:= "i32") of
+                true -> case (Op =:= "l.add") of
+                    true -> "v.add";
+                    false -> case (Op =:= "l.sub") of
+                        true -> "v.sub";
+                        false -> case (Op =:= "l.mul") of
+                            true -> "v.mul";
+                            false -> case (Op =:= "l.xor") of
+                                true -> "v.xor";
+                                false -> case (Op =:= "l.and") of
+                                    true -> "v.and";
+                                    false -> case (Op =:= "l.or") of
+                                        true -> "v.or";
+                                        false -> nil
+                                    end
+                                end
+                            end
                         end
                     end
                 end;
-                false -> nil
+                false -> case (Ety =:= "i8") of
+                    true -> case (Op =:= "l.xor") of
+                        true -> "v.xor";
+                        false -> case (Op =:= "l.and") of
+                            true -> "v.and";
+                            false -> case (Op =:= "l.or") of
+                                true -> "v.or";
+                                false -> nil
+                            end
+                        end
+                    end;
+                    false -> nil
+                end
             end
         end
     end.
 
-%% Matches one leaf of an elementwise map expression: `('vec base-op)` for a contiguous load or `('sc inv-op)` for a
-%% loop-invariant scalar of type `ety`, else nil. For `i8`, requires leaf tagging to match `tag-p`.
+%% Matches one leaf of an elementwise map expression: `('vec base-op)` for a contiguous load or `('sc inv-op tag-p)`
+%% for a loop-invariant scalar, else nil.
 % -spec xa_air_opt_lv_map_leaf(any(), any(), any(), integer(), any(), any(), any(), any()) -> any().
 xa_air_opt_lv_map_leaf(A, Ety, Kind, Sc, TagP, Lp, Iv, Fx) ->
     case (Ety =:= "i8") of
@@ -1196,14 +1373,36 @@ xa_air_opt_lv_map_leaf(A, Ety, Kind, Sc, TagP, Lp, Iv, Fx) ->
             true -> [vec, al_car(Bo)];
             false -> nil
         end;
-        false -> B = xa_air_opt_lv_loadx_op(A, Ety, Sc, 11, Kind, Lp, Iv, Fx),
-        case (not (B =:= nil orelse B =:= [])) of
-            true -> [vec, B];
-            false -> case (((not al_truthy(xa_air_opt_licm_var_p(A))) orelse
-                    (xa_air_opt_licm_type_of(al_nth(1, A), al_at(Fx, 2)) =:= Ety)) andalso
-                al_truthy(xa_air_opt_loop_inv_p(A, Lp, Fx))) of
-                true -> [sc, A];
-                false -> nil
+        false -> case (Ety =:= "f32") of
+            true -> B = xa_air_opt_lv_f32_load(A, Lp, Iv, Fx),
+            case (not (B =:= nil orelse B =:= [])) of
+                true -> [vec, B];
+                false -> case (((not al_truthy(xa_air_opt_licm_var_p(A))) orelse
+                        (xa_air_opt_licm_type_of(al_nth(1, A), al_at(Fx, 2)) =:= "f64")) andalso
+                    al_truthy(xa_air_opt_loop_inv_p(A, Lp, Fx))) of
+                    true -> [sc, A, nil];
+                    false -> nil
+                end
+            end;
+            false -> case (Ety =:= "i32") of
+                true -> B_1 = xa_air_opt_lv_i32_load(A, TagP, Lp, Iv, Fx),
+                case (not (B_1 =:= nil orelse B_1 =:= [])) of
+                    true -> [vec, B_1];
+                    false -> case al_truthy(xa_air_opt_loop_inv_i64_p(A, Lp, Fx)) of
+                        true -> [sc, A, TagP];
+                        false -> nil
+                    end
+                end;
+                false -> B_2 = xa_air_opt_lv_loadx_op(A, Ety, Sc, 11, Kind, Lp, Iv, Fx),
+                case (not (B_2 =:= nil orelse B_2 =:= [])) of
+                    true -> [vec, B_2];
+                    false -> case (((not al_truthy(xa_air_opt_licm_var_p(A))) orelse
+                            (xa_air_opt_licm_type_of(al_nth(1, A), al_at(Fx, 2)) =:= Ety)) andalso
+                        al_truthy(xa_air_opt_loop_inv_p(A, Lp, Fx))) of
+                        true -> [sc, A, nil];
+                        false -> nil
+                    end
+                end
             end
         end
     end.
@@ -1212,10 +1411,16 @@ xa_air_opt_lv_map_leaf(A, Ety, Kind, Sc, TagP, Lp, Iv, Fx) ->
 %% `('bin vop lhs rhs)` or `('axpy a-vec b-vec alpha-sc mul-swap add-swap)`, or nil.
 % -spec xa_air_opt_lv_map_expr(any(), any(), any(), integer(), any(), any(), any()) -> any().
 xa_air_opt_lv_map_expr(Val, Ety, Kind, Sc, Lp, Iv, Fx) ->
-    TrP = ((Ety =:= "i8") andalso (xa_air_opt_loop_def_op(Val, Fx) =:= "l.trunc")),
+    V1 = xa_air_opt_lv_follow_1pred(Val, Lp, Fx),
+    CvP = ((Ety =:= "f32") andalso (xa_air_opt_loop_def_op(V1, Fx) =:= "l.cvt.f32.f64")),
+    V2 = case al_truthy(CvP) of
+        true -> xa_air_opt_lv_follow_1pred(al_car(xa_air_opt_loop_def_args(V1, Fx)), Lp, Fx);
+        false -> V1
+    end,
+    TrP = (((Ety =:= "i8") orelse (Ety =:= "i32")) andalso (xa_air_opt_loop_def_op(V2, Fx) =:= "l.trunc")),
     Ta = case al_truthy(TrP) of
-        true -> al_nth(1, xa_air_opt_loop_def_args(Val, Fx));
-        false -> Val
+        true -> al_nth(1, xa_air_opt_loop_def_args(V2, Fx));
+        false -> V2
     end,
     TagP = case al_truthy(TrP) of
         true ->
@@ -1233,37 +1438,61 @@ xa_air_opt_lv_map_expr(Val, Ety, Kind, Sc, Lp, Iv, Fx) ->
     case ((Vop =:= nil orelse Vop =:= []) orelse (not (xa_list_len(Args) =:= 2))) of
         true -> nil;
         false ->
-            L0 = xa_air_opt_lv_map_leaf(al_nth(0, Args), Ety, Kind, Sc, TagP, Lp, Iv, Fx),
-            L1 = xa_air_opt_lv_map_leaf(al_nth(1, Args), Ety, Kind, Sc, TagP, Lp, Iv, Fx),
-            case ((not (L0 =:= nil orelse L0 =:= [])) andalso
-                (not (L1 =:= nil orelse L1 =:= [])) andalso
-                ((al_car(L0) =:= vec) orelse (al_car(L1) =:= vec))) of
-                true -> [bin, Vop, L0, L1];
-                false -> case ((Ety =:= "f64") andalso
-                    (Op =:= "l.fadd") andalso
-                    (not (L1 =:= nil orelse L1 =:= [])) andalso
-                    (al_car(L1) =:= vec)) of
-                    true -> xa_air_opt_lv_match_axpy(al_nth(0, Args), al_nth(1, L1), nil, Lp, Iv, Fx);
-                    false -> case ((Ety =:= "f64") andalso
-                        (Op =:= "l.fadd") andalso
-                        (not (L0 =:= nil orelse L0 =:= [])) andalso
-                        (al_car(L0) =:= vec)) of
-                        true -> xa_air_opt_lv_match_axpy(al_nth(1, Args), al_nth(1, L0), true, Lp, Iv, Fx);
-                        false -> nil
+            case ((Ety =:= "i32") andalso (Op =:= "l.mul") andalso al_truthy(TagP)) of
+                true -> xa_air_opt_lv_match_i32_mul(al_nth(0, Args), al_nth(1, Args), Lp, Iv, Fx);
+                false ->
+                    L0 = xa_air_opt_lv_map_leaf(al_nth(0, Args), Ety, Kind, Sc, TagP, Lp, Iv, Fx),
+                    L1 = xa_air_opt_lv_map_leaf(al_nth(1, Args), Ety, Kind, Sc, TagP, Lp, Iv, Fx),
+                    case ((not (L0 =:= nil orelse L0 =:= [])) andalso
+                        (not (L1 =:= nil orelse L1 =:= [])) andalso
+                        ((al_car(L0) =:= vec) orelse (al_car(L1) =:= vec))) of
+                        true -> [bin, Vop, L0, L1];
+                        false -> case (((Ety =:= "f64") orelse (Ety =:= "f32")) andalso
+                            (Op =:= "l.fadd") andalso
+                            (not (L1 =:= nil orelse L1 =:= [])) andalso
+                            (al_car(L1) =:= vec)) of
+                            true -> xa_air_opt_lv_match_axpy(al_nth(0, Args), al_nth(1, L1), Ety, Kind, Sc, nil, Lp, Iv, Fx);
+                            false -> case (((Ety =:= "f64") orelse (Ety =:= "f32")) andalso
+                                (Op =:= "l.fadd") andalso
+                                (not (L0 =:= nil orelse L0 =:= [])) andalso
+                                (al_car(L0) =:= vec)) of
+                                true -> xa_air_opt_lv_match_axpy(al_nth(1, Args), al_nth(1, L0), Ety, Kind, Sc, true, Lp, Iv, Fx);
+                                false -> nil
+                            end
+                        end
                     end
-                end
+            end
+    end.
+
+%% Matches tagged `i32` `fx*` (`l.mul` with one untagged and one tagged operand): returns `('bin "v.mul" l0 l1)` or nil.
+xa_air_opt_lv_match_i32_mul(A0, A1, Lp, Iv, Fx) ->
+    U0 = xa_air_opt_lv_map_leaf(A0, "i32", "i32-vec", 4, nil, Lp, Iv, Fx),
+    T1 = xa_air_opt_lv_map_leaf(A1, "i32", "i32-vec", 4, true, Lp, Iv, Fx),
+    case ((not (U0 =:= nil orelse U0 =:= [])) andalso
+        (not (T1 =:= nil orelse T1 =:= [])) andalso
+        ((al_car(U0) =:= vec) orelse (al_car(T1) =:= vec))) of
+        true -> [bin, "v.mul", U0, T1];
+        false ->
+            T0 = xa_air_opt_lv_map_leaf(A0, "i32", "i32-vec", 4, true, Lp, Iv, Fx),
+            U1 = xa_air_opt_lv_map_leaf(A1, "i32", "i32-vec", 4, nil, Lp, Iv, Fx),
+            case ((not (T0 =:= nil orelse T0 =:= [])) andalso
+                (not (U1 =:= nil orelse U1 =:= [])) andalso
+                ((al_car(T0) =:= vec) orelse (al_car(U1) =:= vec))) of
+                true -> [bin, "v.mul", T0, U1];
+                false -> nil
             end
     end.
 
 %% Matches `fmul(alpha, a[i])` or `fmul(a[i], alpha)` inside `fadd(..., b[i])`, preserving scalar operand order for
 %% IEEE-754 NaN payload parity: returns `('axpy a b alpha mul-swap add-swap)` or nil.
-xa_air_opt_lv_match_axpy(MulOp, BVec, AddSwap, Lp, Iv, Fx) ->
+% -spec xa_air_opt_lv_match_axpy(any(), any(), any(), any(), integer(), any(), any(), any(), any()) -> any().
+xa_air_opt_lv_match_axpy(MulOp, BVec, Ety, Kind, Sc, AddSwap, Lp, Iv, Fx) ->
     case (not (xa_air_opt_loop_def_op(MulOp, Fx) =:= "l.fmul")) of
         true -> nil;
         false ->
             Ma = xa_air_opt_loop_def_args(MulOp, Fx),
-            M0 = xa_air_opt_lv_map_leaf(al_nth(0, Ma), "f64", "f64-vec", 8, nil, Lp, Iv, Fx),
-            M1 = xa_air_opt_lv_map_leaf(al_nth(1, Ma), "f64", "f64-vec", 8, nil, Lp, Iv, Fx),
+            M0 = xa_air_opt_lv_map_leaf(al_nth(0, Ma), Ety, Kind, Sc, nil, Lp, Iv, Fx),
+            M1 = xa_air_opt_lv_map_leaf(al_nth(1, Ma), Ety, Kind, Sc, nil, Lp, Iv, Fx),
             case ((not (M0 =:= nil orelse M0 =:= [])) andalso
                 (not (M1 =:= nil orelse M1 =:= [])) andalso
                 (al_car(M0) =:= vec) andalso
@@ -1315,8 +1544,8 @@ xa_air_opt_lv_find_storex_insts(Insts, I, N, Bid, Found) ->
             end
     end.
 
-%% Recognizes an elementwise map loop (`f64-vec`, `u8-vec`, or direct `i64-vec`, either 1-block pure store or
-%% `pwf`-guarded FBIP loop): returns `#(ety kind sc lanes dst-op dst-idx pwf-idx expr)` or nil.
+%% Recognizes an elementwise map loop (`f64-vec`, `f32-vec`, `i64-vec`, `i32-vec`, or `u8-vec`, either 1-block pure
+%% store or `pwf`-guarded FBIP loop): returns `#(ety kind sc lanes dst-op dst-idx pwf-idx expr)` or nil.
 xa_air_opt_lv_match_map(Lp, Iv, Fx) ->
     Blocks = al_at(Fx, 0),
     Bids = al_at(Lp, 2),
@@ -1332,10 +1561,10 @@ xa_air_opt_lv_match_map(Lp, Iv, Fx) ->
                 true -> al_str(al_nth(1, al_nth(0, Sargs)));
                 false -> nil
             end,
-            Sc = case (Ety =:= "f64") of
+            Sc = case ((Ety =:= "f64") orelse (Ety =:= "i64")) of
                 true -> 8;
-                false -> case (Ety =:= "i64") of
-                    true -> 8;
+                false -> case ((Ety =:= "f32") orelse (Ety =:= "i32")) of
+                    true -> 4;
                     false -> case (Ety =:= "i8") of
                         true -> 1;
                         false -> 0
@@ -1344,17 +1573,26 @@ xa_air_opt_lv_match_map(Lp, Iv, Fx) ->
             end,
             Kind = case (Ety =:= "f64") of
                 true -> "f64-vec";
-                false -> case (Ety =:= "i64") of
-                    true -> "i64-vec";
-                    false -> case (Ety =:= "i8") of
-                        true -> "u8-vec";
-                        false -> nil
+                false -> case (Ety =:= "f32") of
+                    true -> "f32-vec";
+                    false -> case (Ety =:= "i64") of
+                        true -> "i64-vec";
+                        false -> case (Ety =:= "i32") of
+                            true -> "i32-vec";
+                            false -> case (Ety =:= "i8") of
+                                true -> "u8-vec";
+                                false -> nil
+                            end
+                        end
                     end
                 end
             end,
             Lanes = case (Ety =:= "i8") of
                 true -> 16;
-                false -> 2
+                false -> case ((Ety =:= "f32") orelse (Ety =:= "i32")) of
+                    true -> 4;
+                    false -> 2
+                end
             end,
             Dstop = case (Sc > 0) of
                 true -> al_nth(1, Sargs);
@@ -1608,45 +1846,191 @@ xa_air_opt_lv_emit_map(Fn, Fx, Lp, Iv, Spec) ->
             end
     end.
 
-%% Second half of xa-air-opt-lv-emit-map: broadcasts any scalar operand, builds `vhdr`, `vbody`, and dispatch `dblk`.
+%% Prepares and broadcasts a scalar operand for a map expression, adding exact-f32 or i32-range preheader guards:
+%% returns `(list vsc conds state)` or nil.
+xa_air_opt_lv_map_prep_sc(Ety, Vty, Expr, Lp, Fx, Am, Conds, Ms) ->
+    ScInfo = case (al_car(Expr) =:= axpy) of
+        true -> [al_nth(3, Expr), nil];
+        false -> case (al_car(al_nth(2, Expr)) =:= sc) of
+            true -> [al_nth(1, al_nth(2, Expr)), al_nth(2, al_nth(2, Expr))];
+            false -> case (al_car(al_nth(3, Expr)) =:= sc) of
+                true -> [al_nth(1, al_nth(3, Expr)), al_nth(2, al_nth(3, Expr))];
+                false -> nil
+            end
+        end
+    end,
+    case (ScInfo =:= nil orelse ScInfo =:= []) of
+        true -> [nil, Conds, Ms];
+        false ->
+            Msc = xa_air_opt_loop_mat(al_nth(0, ScInfo), Lp, Fx, Am, Ms, 0),
+            case (Msc =:= nil orelse Msc =:= []) of
+                true -> nil;
+                false ->
+                    case (Ety =:= "f32") of
+                        true -> F32s = xa_air_opt_loop_emit(al_cdr(Msc), "lv_sf", "f32", "l.cvt.f32.f64", [al_car(Msc)], Fx),
+                        F64b = xa_air_opt_loop_emit(al_cdr(F32s), "lv_sb", "f64", "l.cvt.f64.f32", [al_car(F32s)], Fx),
+                        Ceq = xa_air_opt_loop_emit(
+                            al_cdr(F64b),
+                            "lv_se",
+                            "b1",
+                            "l.fcmp",
+                            [['imm-sym', "oeq"], al_car(F64b), al_car(Msc)],
+                            Fx
+                        ),
+                        Vsc = xa_air_opt_loop_emit(
+                            al_cdr(Ceq),
+                            "lv_vs",
+                            Vty,
+                            "v.broadcast",
+                            [['imm-type', Vty], al_car(F32s)],
+                            Fx
+                        ),
+                        [al_car(Vsc), al_cons(al_car(Ceq), Conds), al_cdr(Vsc)];
+                        false -> case (Ety =:= "i32") of
+                            true -> TagP = al_nth(1, ScInfo),
+                            Su = case al_truthy(TagP) of
+                                true -> xa_air_opt_loop_emit(al_cdr(Msc), "lv_su", "i64", "l.sar", [al_car(Msc), ['imm-i', 3]], Fx);
+                                false -> Msc
+                            end,
+                            MulP = ((al_car(Expr) =:= bin) andalso (al_nth(1, Expr) =:= "v.mul")),
+                            Lo = case al_truthy(MulP) of
+                                true -> -32768;
+                                false -> -2147483648
+                            end,
+                            Hi = case al_truthy(MulP) of
+                                true -> 32767;
+                                false -> 2147483647
+                            end,
+                            Cge = xa_air_opt_loop_emit(al_cdr(Su), "lv_s1", "b1", "l.ge", [al_car(Su), ['imm-i', Lo]], Fx),
+                            Cle = xa_air_opt_loop_emit(al_cdr(Cge), "lv_s2", "b1", "l.le", [al_car(Su), ['imm-i', Hi]], Fx),
+                            Vsc_1 = xa_air_opt_loop_emit(al_cdr(Cle), "lv_vs", Vty, "v.broadcast", [['imm-type', Vty], al_car(Su)], Fx),
+                            [al_car(Vsc_1), [al_car(Cge) | al_cons(al_car(Cle), Conds)], al_cdr(Vsc_1)];
+                            false -> Vsc_2 = xa_air_opt_loop_emit(al_cdr(Msc), "lv_vs", Vty, "v.broadcast", [['imm-type', Vty], al_car(Msc)], Fx),
+                            [al_car(Vsc_2), Conds, al_cdr(Vsc_2)]
+                        end
+                    end
+            end
+    end.
+
+%% Returns the `i32` overflow tracking kind for a map (`'add`, `'sub`, `'mul`), or nil when no overflow check is needed.
+xa_air_opt_lv_map_ovf_kind(Ety, Expr) ->
+    case ((Ety =:= "i32") andalso (al_car(Expr) =:= bin)) of
+        true ->
+            case (al_nth(1, Expr) =:= "v.add") of
+                true -> add;
+                false -> case (al_nth(1, Expr) =:= "v.sub") of
+                    true -> sub;
+                    false -> case (al_nth(1, Expr) =:= "v.mul") of
+                        true -> mul;
+                        false -> nil
+                    end
+                end
+            end;
+        false -> nil
+    end.
+
+%% Builds the `v_ovf` exit check block for `i32-vec` add/sub/mul maps: jumps to scalar remainder `H(hvs)` on ok or
+%% replays scalar `H(dps)` if any lane overflowed (or exceeded 16-bit safe mul range).
+xa_air_opt_lv_map_ovf_exit(VeNm, Lp, Dps, OvfKind, Fx, Taken) ->
+    Hps = xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))),
+    R = xa_air_opt_loop_name_vals(Hps, Fx, #{}, Taken),
+    Eps0 = xa_air_opt_loop_ren_params(Hps, al_car(R), nil),
+    Hvs = xa_air_opt_loop_param_vars(Eps0, nil),
+    VoN = xa_air_opt_licm_fresh("lv_eo", "_", 0, al_at(Fx, 2), al_cdr(R)),
+    Epx = [[VoN, [vec, "i32", 4]]],
+    Ms0 = xa_air_opt_loop_ms(al_put(al_cdr(R), VoN, true)),
+    Oo = xa_air_opt_lv_red4_i32([var, VoN], "l.or", Ms0, Fx),
+    Mask = case (OvfKind =:= mul) of
+        true -> -65536;
+        false -> -2147483648
+    end,
+    Om = xa_air_opt_loop_emit(al_cdr(Oo), "lv_om", "i64", "l.and", [al_car(Oo), ['imm-i', Mask]], Fx),
+    Ok = xa_air_opt_loop_emit(al_cdr(Om), "lv_ok", "b1", "l.eq", [al_car(Om), ['imm-i', 0]], Fx),
+    xa_air_mk_blk(
+        -1,
+        VeNm,
+        (Eps0 ++ Epx),
+        xa_air_list_to_vec(lists:reverse(al_at(al_cdr(Ok), 0))),
+        xa_air_mk_term(
+            "br",
+            [al_car(Ok), ['blk-ref', al_at(Lp, 5), Hvs], ['blk-ref', al_at(Lp, 5), Dps]],
+            nil,
+            nil
+        ),
+        nil
+    ).
+
+%% Second half of xa-air-opt-lv-emit-map: broadcasts any scalar operand, builds `vhdr`, `vbody`, optional `vexit`, and `dblk`.
 xa_air_opt_lv_emit_map_build(Fn, Fx, Lp, Iv, Spec, Dk, Pr, Mdst, Msrcs, Conds, Ms) ->
     Ety = al_at(Spec, 0),
     Lanes = al_at(Spec, 3),
     Vty = [vec, Ety, Lanes],
     Expr = al_at(Spec, 7),
-    ScOp = case (al_car(Expr) =:= axpy) of
-        true -> al_nth(3, Expr);
-        false -> case (al_car(al_nth(2, Expr)) =:= sc) of
-            true -> al_nth(1, al_nth(2, Expr));
-            false -> case (al_car(al_nth(3, Expr)) =:= sc) of
-                true -> al_nth(1, al_nth(3, Expr));
-                false -> nil
-            end
-        end
-    end,
-    Msc = case (ScOp =:= nil orelse ScOp =:= []) of
-        true -> al_cons(nil, Ms);
-        false -> xa_air_opt_loop_mat(ScOp, Lp, Fx, al_at(Dk, 2), Ms, 0)
-    end,
-    case (Msc =:= nil orelse Msc =:= []) of
+    OvfK = xa_air_opt_lv_map_ovf_kind(Ety, Expr),
+    Scp = xa_air_opt_lv_map_prep_sc(Ety, Vty, Expr, Lp, Fx, al_at(Dk, 2), Conds, Ms),
+    case (Scp =:= nil orelse Scp =:= []) of
         true -> nil;
         false ->
-            Vsc = case (ScOp =:= nil orelse ScOp =:= []) of
-                true -> al_cons(nil, al_cdr(Msc));
-                false -> xa_air_opt_loop_emit(al_cdr(Msc), "lv_vs", Vty, "v.broadcast", [['imm-type', Vty], al_car(Msc)], Fx)
+            Vsc = al_nth(0, Scp),
+            Vz = case (not (OvfK =:= nil orelse OvfK =:= [])) of
+                true ->
+                    xa_air_opt_loop_emit(
+                        al_nth(2, Scp),
+                        "lv_vz",
+                        Vty,
+                        "v.broadcast",
+                        [['imm-type', Vty], ['imm-i', 0]],
+                        Fx
+                    );
+                false -> al_cons(nil, al_nth(2, Scp))
             end,
-            All = xa_air_opt_loop_all(Conds, al_cdr(Vsc), Fx),
+            Vb = case (OvfK =:= mul) of
+                true ->
+                    xa_air_opt_loop_emit(
+                        al_cdr(Vz),
+                        "lv_vm",
+                        Vty,
+                        "v.broadcast",
+                        [['imm-type', Vty], ['imm-i', 32768]],
+                        Fx
+                    );
+                false -> al_cons(nil, al_cdr(Vz))
+            end,
+            All = xa_air_opt_loop_all(al_nth(1, Scp), al_cdr(Vb), Fx),
             Tk0 = al_at(al_cdr(All), 1),
             VbNm = xa_air_opt_loop_fresh_blk(al_at(Lp, 5), "_vb", 0, al_at(Fx, 1), Tk0),
-            Vh = xa_air_opt_lv_mk_vhdr(Lp, Iv, Fx, al_at(Pr, 1), nil, VbNm, nil, al_put(Tk0, VbNm, true)),
-            Vbody = xa_air_opt_lv_map_body(
+            VeNm = case (not (OvfK =:= nil orelse OvfK =:= [])) of
+                true -> xa_air_opt_loop_fresh_blk(al_at(Lp, 5), "_ve", 0, al_at(Fx, 1), al_put(Tk0, VbNm, true));
+                false -> nil
+            end,
+            Tk1 = case (not (OvfK =:= nil orelse OvfK =:= [])) of
+                true -> al_put(al_put(Tk0, VbNm, true), VeNm, true);
+                false -> al_put(Tk0, VbNm, true)
+            end,
+            VoNm = case (not (OvfK =:= nil orelse OvfK =:= [])) of
+                true -> xa_air_opt_licm_fresh("lv_vo", "_", 0, al_at(Fx, 2), Tk1);
+                false -> nil
+            end,
+            Eps = case (not (OvfK =:= nil orelse OvfK =:= [])) of
+                true -> [[VoNm, Vty]];
+                false -> nil
+            end,
+            Tk2 = case (not (OvfK =:= nil orelse OvfK =:= [])) of
+                true -> al_put(Tk1, VoNm, true);
+                false -> Tk1
+            end,
+            Vh = xa_air_opt_lv_mk_vhdr(Lp, Iv, Fx, al_at(Pr, 1), Eps, VbNm, VeNm, Tk2),
+            VbodyR = xa_air_opt_lv_map_body(
                 VbNm,
                 al_nth(1, Vh),
                 al_nth(2, Vh),
+                al_nth(3, Vh),
                 al_nth(4, Vh),
                 Mdst,
                 Msrcs,
-                al_car(Vsc),
+                Vsc,
+                al_car(Vb),
+                OvfK,
                 Iv,
                 Spec,
                 Vty,
@@ -1655,9 +2039,13 @@ xa_air_opt_lv_emit_map_build(Fn, Fx, Lp, Iv, Spec, Dk, Pr, Mdst, Msrcs, Conds, M
             ),
             Dps = xa_air_opt_loop_param_vars(al_at(Dk, 1), nil),
             PwfIdx = al_at(Spec, 6),
-            VhArgs = case (PwfIdx >= 0) of
+            VhArgs0 = case (PwfIdx >= 0) of
                 true -> xa_air_opt_lv_set_nth(Dps, PwfIdx, ['imm-i', 1], 0, nil);
                 false -> Dps
+            end,
+            VhArgs = case (not (OvfK =:= nil orelse OvfK =:= [])) of
+                true -> (VhArgs0 ++ [al_car(Vz)]);
+                false -> VhArgs0
             end,
             Dterm = xa_air_mk_term(
                 "br",
@@ -1666,29 +2054,46 @@ xa_air_opt_lv_emit_map_build(Fn, Fx, Lp, Iv, Spec, Dk, Pr, Mdst, Msrcs, Conds, M
                 nil
             ),
             Dblk = xa_air_opt_loop_disp_blk(Dk, al_cdr(All), Dterm),
-            al_cons(xa_air_opt_loop_assemble(Fn, Fx, Lp, #{}, [Dblk, al_nth(0, Vh), Vbody], al_at(Dk, 0)), al_nth(1, Vh))
+            NewBlks = case (not (OvfK =:= nil orelse OvfK =:= [])) of
+                true ->
+                    [
+                        Dblk,
+                        al_nth(0, Vh),
+                        al_car(VbodyR),
+                        xa_air_opt_lv_map_ovf_exit(VeNm, Lp, Dps, OvfK, Fx, al_cdr(VbodyR))
+                    ];
+                false -> [Dblk, al_nth(0, Vh), al_car(VbodyR)]
+            end,
+            al_cons(xa_air_opt_loop_assemble(Fn, Fx, Lp, #{}, NewBlks, al_at(Dk, 0)), al_nth(1, Vh))
     end.
 
-%% Builds the 128-bit SIMD elementwise map body block.
-xa_air_opt_lv_map_body(VbNm, VhNm, Hvars, Xv, Mdst, Msrcs, Vsc, Iv, Spec, Vty, Fx, Taken) ->
+%% Updates `v_ovf` in `i32-vec` add/sub/mul map bodies: returns `(vo2 . state)`.
+xa_air_opt_lv_map_ovf_step(OvfK, Vo, O0, O1, Res, V32k, Vty, Ms, Fx) ->
+    case (OvfK =:= add) of
+        true -> X0 = xa_air_opt_loop_emit(Ms, "lv_x0", Vty, "v.xor", [O0, Res], Fx),
+        X1 = xa_air_opt_loop_emit(al_cdr(X0), "lv_x1", Vty, "v.xor", [O1, Res], Fx),
+        An = xa_air_opt_loop_emit(al_cdr(X1), "lv_oa", Vty, "v.and", [al_car(X0), al_car(X1)], Fx),
+        xa_air_opt_loop_emit(al_cdr(An), "lv_vo", Vty, "v.or", [Vo, al_car(An)], Fx);
+        false -> case (OvfK =:= sub) of
+            true -> X0_1 = xa_air_opt_loop_emit(Ms, "lv_x0", Vty, "v.xor", [O0, O1], Fx),
+            X1_1 = xa_air_opt_loop_emit(al_cdr(X0_1), "lv_x1", Vty, "v.xor", [O0, Res], Fx),
+            An_1 = xa_air_opt_loop_emit(al_cdr(X1_1), "lv_oa", Vty, "v.and", [al_car(X0_1), al_car(X1_1)], Fx),
+            xa_air_opt_loop_emit(al_cdr(An_1), "lv_vo", Vty, "v.or", [Vo, al_car(An_1)], Fx);
+            false -> B0 = xa_air_opt_loop_emit(Ms, "lv_b0", Vty, "v.add", [O0, V32k], Fx),
+            B1 = xa_air_opt_loop_emit(al_cdr(B0), "lv_b1", Vty, "v.add", [O1, V32k], Fx),
+            Or0 = xa_air_opt_loop_emit(al_cdr(B1), "lv_or", Vty, "v.or", [al_car(B0), al_car(B1)], Fx),
+            xa_air_opt_loop_emit(al_cdr(Or0), "lv_vo", Vty, "v.or", [Vo, al_car(Or0)], Fx)
+        end
+    end.
+
+%% Builds the 128-bit SIMD elementwise map body block: returns `(blk . taken)`.
+xa_air_opt_lv_map_body(VbNm, VhNm, Hvars, Evars, Xv, Mdst, Msrcs, Vsc, V32k, OvfK, Iv, Spec, Vty, Fx, Taken) ->
     Ms0 = xa_air_opt_loop_ms(Taken),
     Sc = al_at(Spec, 2),
     Lanes = al_at(Spec, 3),
-    Off = case (Sc =:= 8) of
-        true -> case al_truthy(al_at(Iv, 2)) of
-            true -> xa_air_opt_loop_emit(Ms0, "lv_of", "i64", "l.add", [Xv, ['imm-i', 11]], Fx);
-            false ->
-                Sh = xa_air_opt_loop_emit(Ms0, "lv_sh", "i64", "l.shl", [Xv, ['imm-i', 3]], Fx),
-                xa_air_opt_loop_emit(al_cdr(Sh), "lv_of", "i64", "l.add", [al_car(Sh), ['imm-i', 11]], Fx)
-        end;
-        false -> U = case al_truthy(al_at(Iv, 2)) of
-            true -> xa_air_opt_loop_emit(Ms0, "lv_vu", "i64", "l.sar", [Xv, ['imm-i', 3]], Fx);
-            false -> al_cons(Xv, Ms0)
-        end,
-        xa_air_opt_loop_emit(al_cdr(U), "lv_of", "i64", "l.add", [al_car(U), ['imm-i', 11]], Fx)
-    end,
+    Off = xa_air_opt_lv_byte_off(Xv, Iv, Sc, 11, Ms0, Fx),
     Expr = al_at(Spec, 7),
-    Res = case (al_car(Expr) =:= axpy) of
+    Comp = case (al_car(Expr) =:= axpy) of
         true ->
             La = xa_air_opt_loop_emit(
                 al_cdr(Off),
@@ -1715,7 +2120,8 @@ xa_air_opt_lv_map_body(VbNm, VhNm, Hvars, Xv, Mdst, Msrcs, Vsc, Iv, Spec, Vty, F
                 true -> [al_car(Lb), al_car(Mp)];
                 false -> [al_car(Mp), al_car(Lb)]
             end,
-            xa_air_opt_loop_emit(al_cdr(Mp), "lv_ad", Vty, "v.add", Aargs, Fx);
+            Ad = xa_air_opt_loop_emit(al_cdr(Mp), "lv_ad", Vty, "v.add", Aargs, Fx),
+            [al_car(Ad), al_car(La), al_car(Lb), al_cdr(Ad)];
         false ->
             L0 = al_nth(2, Expr),
             L1 = al_nth(3, Expr),
@@ -1739,18 +2145,1373 @@ xa_air_opt_lv_map_body(VbNm, VhNm, Hvars, Xv, Mdst, Msrcs, Vsc, Iv, Spec, Vty, F
                 true -> xa_air_opt_loop_emit(al_cdr(O0), "lv_lb", Vty, "v.load", [['imm-type', Vty], S1, al_car(Off)], Fx);
                 false -> al_cons(Vsc, al_cdr(O0))
             end,
-            xa_air_opt_loop_emit(al_cdr(O1), "lv_vr", Vty, al_nth(1, Expr), [al_car(O0), al_car(O1)], Fx)
+            Vr = xa_air_opt_loop_emit(al_cdr(O1), "lv_vr", Vty, al_nth(1, Expr), [al_car(O0), al_car(O1)], Fx),
+            [al_car(Vr), al_car(O0), al_car(O1), al_cdr(Vr)]
     end,
-    StIns = xa_air_mk_inst(nil, "v.store", [['imm-type', Vty], Mdst, al_car(Off), al_car(Res)], nil, nil, nil),
-    Ms1 = al_vec([al_cons(StIns, al_at(al_cdr(Res), 0)), al_at(al_cdr(Res), 1), al_at(al_cdr(Res), 2)]),
-    In = xa_air_opt_lv_step_iv(Xv, Iv, Lanes, Ms1, Fx),
+    StIns = xa_air_mk_inst(
+        nil,
+        "v.store",
+        [['imm-type', Vty], Mdst, al_car(Off), al_nth(0, Comp)],
+        nil,
+        nil,
+        nil
+    ),
+    Ms1 = al_vec([
+        al_cons(StIns, al_at(al_nth(3, Comp), 0)),
+        al_at(al_nth(3, Comp), 1),
+        al_at(al_nth(3, Comp), 2)
+    ]),
+    Vo2 = case (not (OvfK =:= nil orelse OvfK =:= [])) of
+        true ->
+            xa_air_opt_lv_map_ovf_step(
+                OvfK,
+                al_nth(0, Evars),
+                al_nth(1, Comp),
+                al_nth(2, Comp),
+                al_nth(0, Comp),
+                V32k,
+                Vty,
+                Ms1,
+                Fx
+            );
+        false -> al_cons(nil, Ms1)
+    end,
+    In = xa_air_opt_lv_step_iv(Xv, Iv, Lanes, al_cdr(Vo2), Fx),
     Args1 = xa_air_opt_lv_set_nth(Hvars, al_at(Iv, 0), al_car(In), 0, nil),
-    xa_air_mk_blk(
+    Args2 = case (not (OvfK =:= nil orelse OvfK =:= [])) of
+        true -> (Args1 ++ [al_car(Vo2)]);
+        false -> Args1
+    end,
+    Blk = xa_air_mk_blk(
         -1,
         VbNm,
         nil,
         xa_air_list_to_vec(lists:reverse(al_at(al_cdr(In), 0))),
-        xa_air_opt_loop_jump(['blk-ref', VhNm, Args1]),
+        xa_air_opt_loop_jump(['blk-ref', VhNm, Args2]),
+        nil
+    ),
+    al_cons(Blk, al_at(al_cdr(In), 1)).
+
+%% Matches an `i32-vec` sum (1 load) or dot-product (2 loads) reduction loop: returns `#(kind srcA srcB aidx aval)` or nil.
+xa_air_opt_lv_match_i32_sumdot(Lp, Iv, Fx) ->
+    Blocks = al_at(Fx, 0),
+    Bids = al_at(Lp, 2),
+    Tbid = maps:get(al_nth(1, al_at(Iv, 6)), al_at(Fx, 1), nil),
+    Tblk = case is_number(Tbid) of
+        true -> al_at(Blocks, Tbid);
+        false -> nil
+    end,
+    Mc = case (Tblk =:= nil orelse Tblk =:= []) of
+        true -> nil;
+        false -> xa_air_opt_lv_mem_counts(xa_air_blk_insts(Tblk), 0, al_len(xa_air_blk_insts(Tblk)), 0, 0)
+    end,
+    case (not ((xa_list_len(Bids) =:= 2) andalso
+        is_number(Tbid) andalso
+        (Tbid =:= al_at(Lp, 3)) andalso
+        al_truthy(xa_air_opt_lv_pure_blk_p(Tblk)) andalso
+        ((Mc =:= al_cons(1, 0)) orelse (Mc =:= al_cons(2, 0))))) of
+        true -> nil;
+        false ->
+            xa_air_opt_lv_find_i32_sd_param(
+                xa_air_blk_params(al_at(Blocks, al_at(Lp, 0))),
+                0,
+                al_car(Mc),
+                Lp,
+                Iv,
+                Fx
+            )
+    end.
+
+%% Finds the unique non-IV varying header parameter that accumulates an `i32-vec` sum or dot-product.
+% -spec xa_air_opt_lv_find_i32_sd_param(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_opt_lv_find_i32_sd_param(Hps, K, Nl, Lp, Iv, Fx) ->
+    case (Hps =:= nil orelse Hps =:= []) of
+        true -> nil;
+        false ->
+            P = al_car(Hps),
+            Pn = al_nth(0, P),
+            Pty = al_nth(1, P),
+            La = al_nth(K, al_at(Lp, 6)),
+            case ((K =:= al_at(Iv, 0)) orelse (La =:= [var, Pn])) of
+                true -> xa_air_opt_lv_find_i32_sd_param(al_cdr(Hps), al_wrap((K + 1)), Nl, Lp, Iv, Fx);
+                false ->
+                    Aval = (Pty =:= "val"),
+                    W = case (al_truthy(Aval) andalso (xa_air_opt_loop_def_op(La, Fx) =:= "l.fix.word")) of
+                        true -> al_car(xa_air_opt_loop_def_args(La, Fx));
+                        false -> case (Pty =:= "i64") of
+                            true -> La;
+                            false -> nil
+                        end
+                    end,
+                    Wa = case ((not (W =:= nil orelse W =:= [])) andalso (xa_air_opt_loop_def_op(W, Fx) =:= "l.add")) of
+                        true -> xa_air_opt_loop_def_args(W, Fx);
+                        false -> nil
+                    end,
+                    Hps0 = xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))),
+                    case (not ((not (Wa =:= nil orelse Wa =:= [])) andalso
+                        (xa_list_len(Wa) =:= 2) andalso
+                        ((not al_truthy(Aval)) orelse al_truthy(xa_air_opt_loop_fix_param_p(Pn, Lp, Fx))) andalso
+                        al_truthy(xa_air_opt_lv_other_inv_p(Hps0, 0, al_at(Iv, 0), [K], Lp, Fx)))) of
+                        true -> nil;
+                        false ->
+                            O0 = xa_air_opt_loop_x_p(al_nth(0, Wa), Pn, Aval, Fx),
+                            O1 = xa_air_opt_loop_x_p(al_nth(1, Wa), Pn, Aval, Fx),
+                            Eop = case al_truthy(O0) of
+                                true -> al_nth(1, Wa);
+                                false -> case al_truthy(O1) of
+                                    true -> al_nth(0, Wa);
+                                    false -> nil
+                                end
+                            end,
+                            case (Eop =:= nil orelse Eop =:= []) of
+                                true -> nil;
+                                false -> case (Nl =:= 1) of
+                                    true -> S = xa_air_opt_lv_i32_load(Eop, Aval, Lp, Iv, Fx),
+                                    case (S =:= nil orelse S =:= []) of
+                                        true -> nil;
+                                        false -> al_vec([sum, S, nil, K, Aval])
+                                    end;
+                                    false -> case (xa_air_opt_loop_def_op(Eop, Fx) =:= "l.mul") of
+                                        true -> Ma = xa_air_opt_loop_def_args(Eop, Fx),
+                                        S0 = xa_air_opt_lv_i32_load(al_nth(0, Ma), nil, Lp, Iv, Fx),
+                                        S1 = xa_air_opt_lv_i32_load(al_nth(1, Ma), Aval, Lp, Iv, Fx),
+                                        T0 = case (al_truthy(Aval) andalso ((S0 =:= nil orelse S0 =:= []) orelse (S1 =:= nil orelse S1 =:= []))) of
+                                            true -> xa_air_opt_lv_i32_load(al_nth(0, Ma), true, Lp, Iv, Fx);
+                                            false -> nil
+                                        end,
+                                        T1 = case (not (T0 =:= nil orelse T0 =:= [])) of
+                                            true -> xa_air_opt_lv_i32_load(al_nth(1, Ma), nil, Lp, Iv, Fx);
+                                            false -> nil
+                                        end,
+                                        case ((not (S0 =:= nil orelse S0 =:= [])) andalso (not (S1 =:= nil orelse S1 =:= []))) of
+                                            true -> al_vec([dot, S0, S1, K, Aval]);
+                                            false -> case ((not (T0 =:= nil orelse T0 =:= [])) andalso (not (T1 =:= nil orelse T1 =:= []))) of
+                                                true -> al_vec([dot, T0, T1, K, Aval]);
+                                                false -> nil
+                                            end
+                                        end;
+                                        false -> nil
+                                    end
+                                end
+                            end
+                    end
+            end
+    end.
+
+%% Emits the 4-wide `v4i32` sum or dot-product loop with exact signed-32 overflow fallback to scalar `H(dps)`.
+xa_air_opt_lv_emit_i32_sumdot(Fn, Fx, Lp, Iv, Spec) ->
+    Dk = xa_air_opt_loop_disp(Lp, Fx, #{}),
+    Am = al_at(Dk, 2),
+    DotP = (al_at(Spec, 0) =:= dot),
+    Pr = xa_air_opt_lv_pre_range(Lp, Iv, Fx, Dk, 4),
+    Msa = case (Pr =:= nil orelse Pr =:= []) of
+        true -> nil;
+        false -> xa_air_opt_loop_mat(al_at(Spec, 1), Lp, Fx, Am, al_at(Pr, 4), 0)
+    end,
+    Msb = case (Msa =:= nil orelse Msa =:= []) of
+        true -> nil;
+        false ->
+            case al_truthy(DotP) of
+                true -> xa_air_opt_loop_mat(al_at(Spec, 2), Lp, Fx, Am, al_cdr(Msa), 0);
+                false -> al_cons(nil, al_cdr(Msa))
+            end
+    end,
+    case (Msb =:= nil orelse Msb =:= []) of
+        true -> nil;
+        false ->
+            Vty = [vec, "i32", 4],
+            Cla = xa_air_opt_lv_chk_len(al_car(Msa), 3, al_at(Pr, 3), al_cdr(Msb), Fx),
+            Clb = case al_truthy(DotP) of
+                true -> xa_air_opt_lv_chk_len(al_car(Msb), 3, al_at(Pr, 3), al_cdr(Cla), Fx);
+                false ->
+                    B0 = xa_air_opt_loop_b0(Iv, Dk, al_cdr(Cla), Fx),
+                    Tc = xa_air_opt_loop_emit(al_cdr(B0), "lv_tc", "i64", "l.sub", [al_at(Pr, 2), al_car(B0)], Fx),
+                    xa_air_opt_loop_emit(
+                        al_cdr(Tc),
+                        "lv_cm",
+                        "b1",
+                        "l.le",
+                        [
+                            al_car(Tc),
+                            [
+                                'imm-i',
+                                case al_truthy(al_at(Iv, 2)) of
+                                    true -> 2097152;
+                                    false -> 262144
+                                end
+                            ]
+                        ],
+                        Fx
+                    )
+            end,
+            Vz = xa_air_opt_loop_emit(
+                al_cdr(Clb),
+                "lv_vz",
+                Vty,
+                "v.broadcast",
+                [['imm-type', Vty], ['imm-i', 0]],
+                Fx
+            ),
+            Vb = xa_air_opt_loop_emit(
+                al_cdr(Vz),
+                "lv_vb",
+                Vty,
+                "v.broadcast",
+                [['imm-type', Vty], ['imm-i', 32768]],
+                Fx
+            ),
+            Cs = [al_car(Clb) | al_cons(al_car(Cla), al_at(Pr, 0))],
+            All = xa_air_opt_loop_all(Cs, al_cdr(Vb), Fx),
+            Tk0 = al_at(al_cdr(All), 1),
+            VbNm = xa_air_opt_loop_fresh_blk(al_at(Lp, 5), "_vb", 0, al_at(Fx, 1), Tk0),
+            VeNm = xa_air_opt_loop_fresh_blk(al_at(Lp, 5), "_ve", 0, al_at(Fx, 1), al_put(Tk0, VbNm, true)),
+            Tk1 = al_put(al_put(Tk0, VbNm, true), VeNm, true),
+            VaN = xa_air_opt_licm_fresh("lv_va", "_", 0, al_at(Fx, 2), Tk1),
+            VoN = xa_air_opt_licm_fresh("lv_vo", "_", 0, al_at(Fx, 2), al_put(Tk1, VaN, true)),
+            VrN = case al_truthy(DotP) of
+                true -> xa_air_opt_licm_fresh("lv_vr", "_", 0, al_at(Fx, 2), al_put(al_put(Tk1, VaN, true), VoN, true));
+                false -> nil
+            end,
+            Eps = case al_truthy(DotP) of
+                true -> [[VaN, Vty], [VoN, Vty], [VrN, Vty]];
+                false -> [[VaN, Vty], [VoN, Vty]]
+            end,
+            Tk2 = case al_truthy(DotP) of
+                true -> al_put(al_put(al_put(Tk1, VaN, true), VoN, true), VrN, true);
+                false -> al_put(al_put(Tk1, VaN, true), VoN, true)
+            end,
+            Vh = xa_air_opt_lv_mk_vhdr(Lp, Iv, Fx, al_at(Pr, 1), Eps, VbNm, VeNm, Tk2),
+            Vbody = xa_air_opt_lv_i32_sd_body(
+                VbNm,
+                al_nth(1, Vh),
+                al_nth(2, Vh),
+                al_nth(3, Vh),
+                al_nth(4, Vh),
+                al_car(Msa),
+                al_car(Msb),
+                al_car(Vb),
+                Iv,
+                DotP,
+                Fx,
+                al_nth(5, Vh)
+            ),
+            Dps = xa_air_opt_loop_param_vars(al_at(Dk, 1), nil),
+            Vexit = xa_air_opt_lv_i32_sd_exit(VeNm, Lp, Dps, Spec, Fx, al_cdr(Vbody)),
+            InitE = case al_truthy(DotP) of
+                true -> [al_car(Vz), al_car(Vz), al_car(Vz)];
+                false -> [al_car(Vz), al_car(Vz)]
+            end,
+            Dterm = xa_air_mk_term(
+                "br",
+                [al_car(All), ['blk-ref', al_nth(1, Vh), (Dps ++ InitE)], ['blk-ref', al_at(Lp, 5), Dps]],
+                nil,
+                nil
+            ),
+            Dblk = xa_air_opt_loop_disp_blk(Dk, al_cdr(All), Dterm),
+            al_cons(xa_air_opt_loop_assemble(Fn, Fx, Lp, #{}, [Dblk, al_nth(0, Vh), al_car(Vbody), Vexit], al_at(Dk, 0)), al_nth(1, Vh))
+    end.
+
+%% Builds the 4-wide `v4i32` sum/dot body block with overflow and range tracking: returns `(blk . taken)`.
+xa_air_opt_lv_i32_sd_body(VbNm, VhNm, Hvars, Evars, Xv, Msa, Msb, V32k, Iv, DotP, Fx, Taken) ->
+    Vty = [vec, "i32", 4],
+    Ms0 = xa_air_opt_loop_ms(Taken),
+    Off = xa_air_opt_lv_byte_off(Xv, Iv, 4, 11, Ms0, Fx),
+    La = xa_air_opt_loop_emit(al_cdr(Off), "lv_la", Vty, "v.load", [['imm-type', Vty], Msa, al_car(Off)], Fx),
+    Step = case al_truthy(DotP) of
+        true ->
+            Lb = xa_air_opt_loop_emit(al_cdr(La), "lv_lb", Vty, "v.load", [['imm-type', Vty], Msb, al_car(Off)], Fx),
+            Pr = xa_air_opt_loop_emit(al_cdr(Lb), "lv_pr", Vty, "v.mul", [al_car(La), al_car(Lb)], Fx),
+            Rn = xa_air_opt_lv_map_ovf_step(
+                mul,
+                al_nth(2, Evars),
+                al_car(La),
+                al_car(Lb),
+                al_car(Pr),
+                V32k,
+                Vty,
+                al_cdr(Pr),
+                Fx
+            ),
+            Va2 = xa_air_opt_loop_emit(al_cdr(Rn), "lv_va", Vty, "v.add", [al_nth(0, Evars), al_car(Pr)], Fx),
+            Vo2 = xa_air_opt_lv_map_ovf_step(
+                add,
+                al_nth(1, Evars),
+                al_nth(0, Evars),
+                al_car(Pr),
+                al_car(Va2),
+                nil,
+                Vty,
+                al_cdr(Va2),
+                Fx
+            ),
+            [[al_car(Va2), al_car(Vo2), al_car(Rn)], al_cdr(Vo2)];
+        false ->
+            Va2_1 = xa_air_opt_loop_emit(al_cdr(La), "lv_va", Vty, "v.add", [al_nth(0, Evars), al_car(La)], Fx),
+            B0 = xa_air_opt_loop_emit(al_cdr(Va2_1), "lv_b0", Vty, "v.add", [al_car(La), V32k], Fx),
+            Vo2_1 = xa_air_opt_loop_emit(al_cdr(B0), "lv_vo", Vty, "v.or", [al_nth(1, Evars), al_car(B0)], Fx),
+            [[al_car(Va2_1), al_car(Vo2_1)], al_cdr(Vo2_1)]
+    end,
+    In = xa_air_opt_lv_step_iv(Xv, Iv, 4, al_nth(1, Step), Fx),
+    Args1 = xa_air_opt_lv_set_nth(Hvars, al_at(Iv, 0), al_car(In), 0, nil),
+    Blk = xa_air_mk_blk(
+        -1,
+        VbNm,
+        nil,
+        xa_air_list_to_vec(lists:reverse(al_at(al_cdr(In), 0))),
+        xa_air_opt_loop_jump(['blk-ref', VhNm, (Args1 ++ al_nth(0, Step))]),
+        nil
+    ),
+    al_cons(Blk, al_at(al_cdr(In), 1)).
+
+%% Builds the `v4i32` sum/dot horizontal reduction + overflow/range check exit block.
+xa_air_opt_lv_i32_sd_exit(VeNm, Lp, Dps, Spec, Fx, Taken) ->
+    Vty = [vec, "i32", 4],
+    DotP = (al_at(Spec, 0) =:= dot),
+    Hps = xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))),
+    R = xa_air_opt_loop_name_vals(Hps, Fx, #{}, Taken),
+    Eps0 = xa_air_opt_loop_ren_params(Hps, al_car(R), nil),
+    Hvs = xa_air_opt_loop_param_vars(Eps0, nil),
+    VaN = xa_air_opt_licm_fresh("lv_ea", "_", 0, al_at(Fx, 2), al_cdr(R)),
+    VoN = xa_air_opt_licm_fresh("lv_eo", "_", 0, al_at(Fx, 2), al_put(al_cdr(R), VaN, true)),
+    VrN = case al_truthy(DotP) of
+        true ->
+            xa_air_opt_licm_fresh(
+                "lv_er",
+                "_",
+                0,
+                al_at(Fx, 2),
+                al_put(al_put(al_cdr(R), VaN, true), VoN, true)
+            );
+        false -> nil
+    end,
+    Epx = case al_truthy(DotP) of
+        true -> [[VaN, Vty], [VoN, Vty], [VrN, Vty]];
+        false -> [[VaN, Vty], [VoN, Vty]]
+    end,
+    Tk1 = case al_truthy(DotP) of
+        true -> al_put(al_put(al_put(al_cdr(R), VaN, true), VoN, true), VrN, true);
+        false -> al_put(al_put(al_cdr(R), VaN, true), VoN, true)
+    end,
+    Ms0 = xa_air_opt_loop_ms(Tk1),
+    Sm = xa_air_opt_lv_red4_i32([var, VaN], "l.add", Ms0, Fx),
+    Aidx = al_at(Spec, 3),
+    Av = al_nth(Aidx, Hvs),
+    Comb = case al_truthy(al_at(Spec, 4)) of
+        true ->
+            R8 = xa_air_opt_loop_emit(al_cdr(Sm), "lv_r8", "i64", "l.shl", [al_car(Sm), ['imm-i', 3]], Fx),
+            Ab = xa_air_opt_loop_emit(al_cdr(R8), "lv_ab", "i64", "l.val.bits", [Av], Fx),
+            Ac = xa_air_opt_loop_emit(al_cdr(Ab), "lv_ac", "i64", "l.add", [al_car(Ab), al_car(R8)], Fx),
+            xa_air_opt_loop_emit(al_cdr(Ac), "lv_af", "val", "l.fix.word", [al_car(Ac)], Fx);
+        false -> xa_air_opt_loop_emit(al_cdr(Sm), "lv_ac", "i64", "l.add", [Av, al_car(Sm)], Fx)
+    end,
+    RemArgs = xa_air_opt_lv_set_nth(Hvs, Aidx, al_car(Comb), 0, nil),
+    Oo = xa_air_opt_lv_red4_i32([var, VoN], "l.or", al_cdr(Comb), Fx),
+    Om = xa_air_opt_loop_emit(
+        al_cdr(Oo),
+        "lv_om",
+        "i64",
+        "l.and",
+        [
+            al_car(Oo),
+            [
+                'imm-i',
+                case al_truthy(DotP) of
+                    true -> -2147483648;
+                    false -> -65536
+                end
+            ]
+        ],
+        Fx
+    ),
+    Chk = case al_truthy(DotP) of
+        true ->
+            Ro = xa_air_opt_lv_red4_i32([var, VrN], "l.or", al_cdr(Om), Fx),
+            Rm = xa_air_opt_loop_emit(al_cdr(Ro), "lv_rm", "i64", "l.and", [al_car(Ro), ['imm-i', -65536]], Fx),
+            xa_air_opt_loop_emit(al_cdr(Rm), "lv_ob", "i64", "l.or", [al_car(Om), al_car(Rm)], Fx);
+        false -> Om
+    end,
+    Ok = xa_air_opt_loop_emit(al_cdr(Chk), "lv_ok", "b1", "l.eq", [al_car(Chk), ['imm-i', 0]], Fx),
+    xa_air_mk_blk(
+        -1,
+        VeNm,
+        (Eps0 ++ Epx),
+        xa_air_list_to_vec(lists:reverse(al_at(al_cdr(Ok), 0))),
+        xa_air_mk_term(
+            "br",
+            [al_car(Ok), ['blk-ref', al_at(Lp, 5), RemArgs], ['blk-ref', al_at(Lp, 5), Dps]],
+            nil,
+            nil
+        ),
+        nil
+    ).
+
+%% Classifies `(br (cmp c0 c1) (J t-arg) (J f-arg))` as `("v.min" . acc-first-p)` or `("v.max" . acc-first-p)`, or nil.
+xa_air_opt_lv_mm_dir(Cop, C0, C1, XCmp, ACmp, TIsX) ->
+    LtP = ((Cop =:= "l.lt") orelse (Cop =:= "l.le") orelse (Cop =:= "olt")),
+    GtP = ((Cop =:= "l.gt") orelse (Cop =:= "l.ge") orelse (Cop =:= "ogt")),
+    case (al_truthy(TIsX) andalso (C0 =:= XCmp) andalso (C1 =:= ACmp)) of
+        true -> case al_truthy(LtP) of
+            true -> ["v.min"];
+            false -> case al_truthy(GtP) of
+                true -> ["v.max"];
+                false -> nil
+            end
+        end;
+        false -> case (al_truthy(TIsX) andalso (C0 =:= ACmp) andalso (C1 =:= XCmp)) of
+            true -> case al_truthy(GtP) of
+                true -> ["v.min"];
+                false -> case al_truthy(LtP) of
+                    true -> ["v.max"];
+                    false -> nil
+                end
+            end;
+            false -> case ((not al_truthy(TIsX)) andalso (C0 =:= ACmp) andalso (C1 =:= XCmp)) of
+                true -> case al_truthy(LtP) of
+                    true -> al_cons("v.min", true);
+                    false -> case al_truthy(GtP) of
+                        true -> al_cons("v.max", true);
+                        false -> nil
+                    end
+                end;
+                false -> case ((not al_truthy(TIsX)) andalso (C0 =:= XCmp) andalso (C1 =:= ACmp)) of
+                    true -> case al_truthy(GtP) of
+                        true -> al_cons("v.min", true);
+                        false -> case al_truthy(LtP) of
+                            true -> al_cons("v.max", true);
+                            false -> nil
+                        end
+                    end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Extracts integer compare `(cop c0 c1 x-val t-is-x acc-idx aval)` from a `br` block jumping to 1-param latch `J`.
+xa_air_opt_lv_int_mm_br(Cblk, Lp, Iv, Fx) ->
+    Blocks = al_at(Fx, 0),
+    Blkidx = al_at(Fx, 1),
+    Cterm = xa_air_blk_term(Cblk),
+    Cargs = case (Cterm =:= nil orelse Cterm =:= []) of
+        true -> nil;
+        false -> xa_air_term_args(Cterm)
+    end,
+    Lbid = al_at(Lp, 3),
+    Lblk = al_at(Blocks, Lbid),
+    Lps = xa_air_blk_params(Lblk),
+    case (not ((not (Cterm =:= nil orelse Cterm =:= [])) andalso
+        (xa_air_opt_licm_opstr(xa_air_term_op(Cterm)) =:= "br") andalso
+        (xa_list_len(Cargs) =:= 3) andalso
+        (xa_list_len(Lps) =:= 1) andalso
+        (al_len(xa_air_blk_insts(Lblk)) =:= 0) andalso
+        (al_nth(1, al_nth(1, Cargs)) =:= xa_air_blk_name(Lblk)) andalso
+        (al_nth(1, al_nth(2, Cargs)) =:= xa_air_blk_name(Lblk)) andalso
+        (xa_list_len(al_nth(2, al_nth(1, Cargs))) =:= 1) andalso
+        (xa_list_len(al_nth(2, al_nth(2, Cargs))) =:= 1))) of
+        true -> nil;
+        false ->
+            Cop = xa_air_opt_loop_def_op(al_nth(0, Cargs), Fx),
+            Ca = xa_air_opt_loop_def_args(al_nth(0, Cargs), Fx),
+            Ta = al_car(al_nth(2, al_nth(1, Cargs))),
+            Fa = al_car(al_nth(2, al_nth(2, Cargs))),
+            Hps = xa_air_blk_params(al_at(Blocks, al_at(Lp, 0))),
+            Aidx = xa_air_opt_lv_find_latch_param(Hps, 0, al_nth(0, al_car(Lps)), Lp),
+            case ((Aidx < 0) orelse
+                (Aidx =:= al_at(Iv, 0)) orelse
+                (not (xa_list_len(Ca) =:= 2)) orelse
+                (not al_truthy(xa_air_opt_lv_other_inv_p(Hps, 0, al_at(Iv, 0), [Aidx], Lp, Fx)))) of
+                true -> nil;
+                false ->
+                    P = al_nth(Aidx, Hps),
+                    Pn = al_nth(0, P),
+                    Aval = (al_nth(1, P) =:= "val"),
+                    TIsA = (Ta =:= [var, Pn]),
+                    FIsA = (Fa =:= [var, Pn]),
+                    case (not (((al_nth(1, P) =:= "i64") orelse
+                            (al_truthy(Aval) andalso al_truthy(xa_air_opt_loop_fix_param_p(Pn, Lp, Fx)))) andalso
+                        ((al_truthy(TIsA) andalso (not al_truthy(FIsA))) orelse
+                            (al_truthy(FIsA) andalso (not al_truthy(TIsA)))))) of
+                        true -> nil;
+                        false ->
+                            [
+                                Cop,
+                                al_nth(0, Ca),
+                                al_nth(1, Ca),
+                                case al_truthy(FIsA) of
+                                    true -> Ta;
+                                    false -> Fa
+                                end,
+                                FIsA,
+                                Aidx,
+                                Aval,
+                                Pn
+                            ]
+                    end
+            end
+    end.
+
+%% Finds the header parameter index whose latch arg is `(var vn)`, or -1.
+% -spec xa_air_opt_lv_find_latch_param(any(), integer(), any(), any()) -> any().
+xa_air_opt_lv_find_latch_param(Hps, K, Vn, Lp) ->
+    case (Hps =:= nil orelse Hps =:= []) of
+        true -> -1;
+        false -> case (al_nth(K, al_at(Lp, 6)) =:= [var, Vn]) of
+            true -> K;
+            false -> xa_air_opt_lv_find_latch_param(al_cdr(Hps), al_wrap((K + 1)), Vn, Lp)
+        end
+    end.
+
+%% Recognizes an `i32-vec` or `i64-vec` `min`/`max` reduction (direct 3-block or `i64` `chk61` 7-block): returns
+%% `#(ety vop src aidx aval chk61)` or nil.
+xa_air_opt_lv_match_int_mm(Lp, Iv, Fx) ->
+    Blocks = al_at(Fx, 0),
+    Blkidx = al_at(Fx, 1),
+    Bids = al_at(Lp, 2),
+    Nb = xa_list_len(Bids),
+    Tbid = maps:get(al_nth(1, al_at(Iv, 6)), Blkidx, nil),
+    Tblk = case is_number(Tbid) of
+        true -> al_at(Blocks, Tbid);
+        false -> nil
+    end,
+    case ((Nb =:= 3) andalso
+        (not (Tblk =:= nil orelse Tblk =:= [])) andalso
+        al_truthy(xa_air_opt_lv_pure_blk_p(Tblk)) andalso
+        (xa_air_opt_lv_mem_counts(xa_air_blk_insts(Tblk), 0, al_len(xa_air_blk_insts(Tblk)), 0, 0) =:= al_cons(1, 0))) of
+        true -> B = xa_air_opt_lv_int_mm_br(Tblk, Lp, Iv, Fx),
+        case (B =:= nil orelse B =:= []) of
+            true -> nil;
+            false ->
+                Xv = al_nth(3, B),
+                Aval = al_nth(6, B),
+                Pn = al_nth(7, B),
+                Xb = case al_truthy(Aval) of
+                    true ->
+                        case (xa_air_opt_loop_def_op(Xv, Fx) =:= "l.fix.word") of
+                            true -> al_car(xa_air_opt_loop_def_args(Xv, Fx));
+                            false -> nil
+                        end;
+                    false -> Xv
+                end,
+                ACmp = case al_truthy(xa_air_opt_loop_x_p(al_nth(1, B), Pn, Aval, Fx)) of
+                    true -> al_nth(1, B);
+                    false ->
+                        case al_truthy(xa_air_opt_loop_x_p(al_nth(2, B), Pn, Aval, Fx)) of
+                            true -> al_nth(2, B);
+                            false -> nil
+                        end
+                end,
+                Dir = case ((Xb =:= nil orelse Xb =:= []) orelse (ACmp =:= nil orelse ACmp =:= [])) of
+                    true -> nil;
+                    false -> xa_air_opt_lv_mm_dir(al_nth(0, B), al_nth(1, B), al_nth(2, B), Xb, ACmp, al_nth(4, B))
+                end,
+                S32 = case (Dir =:= nil orelse Dir =:= []) of
+                    true -> nil;
+                    false -> xa_air_opt_lv_i32_load(Xb, Aval, Lp, Iv, Fx)
+                end,
+                S64 = case ((Dir =:= nil orelse Dir =:= []) orelse (not (S32 =:= nil orelse S32 =:= []))) of
+                    true -> nil;
+                    false ->
+                        El = case al_truthy(Aval) of
+                            true ->
+                                case ((xa_air_opt_loop_def_op(Xb, Fx) =:= "l.shl") andalso
+                                    (al_nth(1, xa_air_opt_loop_def_args(Xb, Fx)) =:= ['imm-i', 3])) of
+                                    true -> al_nth(0, xa_air_opt_loop_def_args(Xb, Fx));
+                                    false -> nil
+                                end;
+                            false -> Xb
+                        end,
+                        case (El =:= nil orelse El =:= []) of
+                            true -> nil;
+                            false -> xa_air_opt_lv_loadx_op(El, "i64", 8, 11, "i64-vec", Lp, Iv, Fx)
+                        end
+                end,
+                case (not (S32 =:= nil orelse S32 =:= [])) of
+                    true -> al_vec(["i32", al_car(Dir), S32, al_nth(5, B), Aval, nil]);
+                    false -> case (not (S64 =:= nil orelse S64 =:= [])) of
+                        true -> al_vec(["i64", al_car(Dir), S64, al_nth(5, B), Aval, nil]);
+                        false -> nil
+                    end
+                end
+        end;
+        false -> case ((Nb =:= 7) andalso
+            (not (Tblk =:= nil orelse Tblk =:= [])) andalso
+            al_truthy(xa_air_opt_lv_noncold_pure_p(Bids, Blocks)) andalso
+            (xa_air_opt_lv_mem_counts(xa_air_blk_insts(Tblk), 0, al_len(xa_air_blk_insts(Tblk)), 0, 0) =:= al_cons(1, 0))) of
+            true -> xa_air_opt_lv_match_i64_mm_chk61(Tblk, Lp, Iv, Fx);
+            false -> nil
+        end
+    end.
+
+%% Recognizes the 7-block user-level `i64-vec-ref` `min`/`max` reduction with 61-bit fixnum range check.
+xa_air_opt_lv_match_i64_mm_chk61(Tblk, Lp, Iv, Fx) ->
+    Blocks = al_at(Fx, 0),
+    Blkidx = al_at(Fx, 1),
+    Tterm = xa_air_blk_term(Tblk),
+    Br61 = case ((not (Tterm =:= nil orelse Tterm =:= [])) andalso
+        (xa_air_opt_licm_opstr(xa_air_term_op(Tterm)) =:= "br")) of
+        true -> xa_air_opt_lv_chk61_branch(xa_air_term_args(Tterm), Lp, Iv, Fx);
+        false -> nil
+    end,
+    case (Br61 =:= nil orelse Br61 =:= []) of
+        true -> nil;
+        false ->
+            Src = al_nth(0, Br61),
+            ShOp = al_nth(1, Br61),
+            Okb = al_nth(2, Br61),
+            Slb = al_nth(3, Br61),
+            case (not ((not (Src =:= nil orelse Src =:= [])) andalso
+                is_number(Okb) andalso
+                is_number(Slb) andalso
+                al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_at(Blocks, Slb)), "cold")))) of
+                true -> nil;
+                false ->
+                    Okt = xa_air_blk_term(al_at(Blocks, Okb)),
+                    OkRef = case ((not (Okt =:= nil orelse Okt =:= [])) andalso
+                        (xa_air_opt_licm_opstr(xa_air_term_op(Okt)) =:= "jump")) of
+                        true -> al_car(xa_air_term_args(Okt));
+                        false -> nil
+                    end,
+                    OkArg = case ((not (OkRef =:= nil orelse OkRef =:= [])) andalso (xa_list_len(al_nth(2, OkRef)) =:= 1)) of
+                        true -> al_car(al_nth(2, OkRef));
+                        false -> nil
+                    end,
+                    OkBox = ((not (OkArg =:= nil orelse OkArg =:= [])) andalso
+                        (xa_air_opt_loop_def_op(OkArg, Fx) =:= "l.fix.word") andalso
+                        (xa_air_opt_loop_def_args(OkArg, Fx) =:= [ShOp])),
+                    Jbid = case al_truthy(OkBox) of
+                        true -> maps:get(al_nth(1, OkRef), Blkidx, nil);
+                        false -> nil
+                    end,
+                    Jblk = case is_number(Jbid) of
+                        true -> al_at(Blocks, Jbid);
+                        false -> nil
+                    end,
+                    Jps = case (Jblk =:= nil orelse Jblk =:= []) of
+                        true -> nil;
+                        false -> xa_air_blk_params(Jblk)
+                    end,
+                    Jterm = case (Jblk =:= nil orelse Jblk =:= []) of
+                        true -> nil;
+                        false -> xa_air_blk_term(Jblk)
+                    end,
+                    Jargs = case (Jterm =:= nil orelse Jterm =:= []) of
+                        true -> nil;
+                        false -> xa_air_term_args(Jterm)
+                    end,
+                    Cbid = case ((not (Jblk =:= nil orelse Jblk =:= [])) andalso
+                        (xa_list_len(Jps) =:= 1) andalso
+                        (not (Jterm =:= nil orelse Jterm =:= [])) andalso
+                        (xa_air_opt_licm_opstr(xa_air_term_op(Jterm)) =:= "br") andalso
+                        al_truthy(xa_air_opt_lv_trap_blk_p(maps:get(al_nth(1, al_nth(2, Jargs)), Blkidx, nil), Blocks))) of
+                        true -> maps:get(al_nth(1, al_nth(1, Jargs)), Blkidx, nil);
+                        false -> nil
+                    end,
+                    Rvar = case is_number(Cbid) of
+                        true ->
+                            xa_air_opt_lv_find_val_bits(
+                                xa_air_blk_insts(Jblk),
+                                0,
+                                al_len(xa_air_blk_insts(Jblk)),
+                                al_nth(0, al_car(Jps))
+                            );
+                        false -> nil
+                    end,
+                    case ((Rvar =:= nil orelse Rvar =:= []) orelse
+                        (not al_truthy(xa_air_opt_lv_fix_tag_cond_p(al_nth(0, Jargs), Rvar, Fx)))) of
+                        true -> nil;
+                        false ->
+                            B = xa_air_opt_lv_int_mm_br(al_at(Blocks, Cbid), Lp, Iv, Fx),
+                            case ((B =:= nil orelse B =:= []) orelse
+                                (not al_truthy(al_nth(6, B))) orelse
+                                (not (al_nth(3, B) =:= [var, al_nth(0, al_car(Jps))]))) of
+                                true -> nil;
+                                false ->
+                                    ACmp = case al_truthy(xa_air_opt_loop_x_p(al_nth(1, B), al_nth(7, B), true, Fx)) of
+                                        true -> al_nth(1, B);
+                                        false ->
+                                            case al_truthy(xa_air_opt_loop_x_p(al_nth(2, B), al_nth(7, B), true, Fx)) of
+                                                true -> al_nth(2, B);
+                                                false -> nil
+                                            end
+                                    end,
+                                    Dir = case (ACmp =:= nil orelse ACmp =:= []) of
+                                        true -> nil;
+                                        false -> xa_air_opt_lv_mm_dir(al_nth(0, B), al_nth(1, B), al_nth(2, B), Rvar, ACmp, al_nth(4, B))
+                                    end,
+                                    case (Dir =:= nil orelse Dir =:= []) of
+                                        true -> nil;
+                                        false -> al_vec(["i64", al_car(Dir), Src, al_nth(5, B), true, true])
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Emits the 4-wide `v4i32` or 2-wide `v2i64` `min`/`max` reduction loop: returns `(new-fn . vhdr-name)` or nil.
+xa_air_opt_lv_emit_int_mm(Fn, Fx, Lp, Iv, Spec) ->
+    Ety = al_at(Spec, 0),
+    Vop = al_at(Spec, 1),
+    I32P = (Ety =:= "i32"),
+    Lanes = case al_truthy(I32P) of
+        true -> 4;
+        false -> 2
+    end,
+    Vty = [vec, Ety, Lanes],
+    Chk61 = al_at(Spec, 5),
+    Dk = xa_air_opt_loop_disp(Lp, Fx, #{}),
+    Am = al_at(Dk, 2),
+    Pr = xa_air_opt_lv_pre_range(Lp, Iv, Fx, Dk, Lanes),
+    Msrc = case (Pr =:= nil orelse Pr =:= []) of
+        true -> nil;
+        false -> xa_air_opt_loop_mat(al_at(Spec, 2), Lp, Fx, Am, al_at(Pr, 4), 0)
+    end,
+    case (Msrc =:= nil orelse Msrc =:= []) of
+        true -> nil;
+        false ->
+            Cl = xa_air_opt_lv_chk_len(al_car(Msrc), 3, al_at(Pr, 3), al_cdr(Msrc), Fx),
+            Dps = xa_air_opt_loop_param_vars(al_at(Dk, 1), nil),
+            Va0 = case al_truthy(I32P) of
+                true ->
+                    xa_air_opt_loop_emit(
+                        al_cdr(Cl),
+                        "lv_vi",
+                        Vty,
+                        "v.broadcast",
+                        [
+                            ['imm-type', Vty],
+                            [
+                                'imm-i',
+                                case (Vop =:= "v.min") of
+                                    true -> 2147483647;
+                                    false -> -2147483648
+                                end
+                            ]
+                        ],
+                        Fx
+                    );
+                false ->
+                    A0 = al_nth(al_at(Spec, 3), Dps),
+                    Au = case al_truthy(al_at(Spec, 4)) of
+                        true ->
+                            Ab = xa_air_opt_loop_emit(al_cdr(Cl), "lv_ab", "i64", "l.val.bits", [A0], Fx),
+                            xa_air_opt_loop_emit(al_cdr(Ab), "lv_au", "i64", "l.sar", [al_car(Ab), ['imm-i', 3]], Fx);
+                        false -> al_cons(A0, al_cdr(Cl))
+                    end,
+                    xa_air_opt_loop_emit(al_cdr(Au), "lv_vi", Vty, "v.broadcast", [['imm-type', Vty], al_car(Au)], Fx)
+            end,
+            Vb = case al_truthy(Chk61) of
+                true ->
+                    xa_air_opt_loop_emit(
+                        al_cdr(Va0),
+                        "lv_vb",
+                        Vty,
+                        "v.broadcast",
+                        [['imm-type', Vty], ['imm-i', 1152921504606846976]],
+                        Fx
+                    );
+                false -> al_cons(nil, al_cdr(Va0))
+            end,
+            Vz = case al_truthy(Chk61) of
+                true -> xa_air_opt_loop_emit(al_cdr(Vb), "lv_vz", Vty, "v.broadcast", [['imm-type', Vty], ['imm-i', 0]], Fx);
+                false -> al_cons(nil, al_cdr(Vb))
+            end,
+            All = xa_air_opt_loop_all(al_cons(al_car(Cl), al_at(Pr, 0)), al_cdr(Vz), Fx),
+            Tk0 = al_at(al_cdr(All), 1),
+            VbNm = xa_air_opt_loop_fresh_blk(al_at(Lp, 5), "_vb", 0, al_at(Fx, 1), Tk0),
+            VeNm = xa_air_opt_loop_fresh_blk(al_at(Lp, 5), "_ve", 0, al_at(Fx, 1), al_put(Tk0, VbNm, true)),
+            Tk1 = al_put(al_put(Tk0, VbNm, true), VeNm, true),
+            VaN = xa_air_opt_licm_fresh("lv_va", "_", 0, al_at(Fx, 2), Tk1),
+            VoN = case al_truthy(Chk61) of
+                true -> xa_air_opt_licm_fresh("lv_vo", "_", 0, al_at(Fx, 2), al_put(Tk1, VaN, true));
+                false -> nil
+            end,
+            Eps = case al_truthy(Chk61) of
+                true -> [[VaN, Vty], [VoN, Vty]];
+                false -> [[VaN, Vty]]
+            end,
+            Tk2 = case al_truthy(Chk61) of
+                true -> al_put(al_put(Tk1, VaN, true), VoN, true);
+                false -> al_put(Tk1, VaN, true)
+            end,
+            Vh = xa_air_opt_lv_mk_vhdr(Lp, Iv, Fx, al_at(Pr, 1), Eps, VbNm, VeNm, Tk2),
+            Vbody = xa_air_opt_lv_int_mm_body(
+                VbNm,
+                al_nth(1, Vh),
+                al_nth(2, Vh),
+                al_nth(3, Vh),
+                al_nth(4, Vh),
+                al_car(Msrc),
+                al_car(Vb),
+                Iv,
+                Spec,
+                Vty,
+                Lanes,
+                Fx,
+                al_nth(5, Vh)
+            ),
+            Vexit = xa_air_opt_lv_int_mm_exit(VeNm, Lp, Dps, Spec, Vty, Fx, al_cdr(Vbody)),
+            InitE = case al_truthy(Chk61) of
+                true -> [al_car(Va0), al_car(Vz)];
+                false -> [al_car(Va0)]
+            end,
+            Dterm = xa_air_mk_term(
+                "br",
+                [al_car(All), ['blk-ref', al_nth(1, Vh), (Dps ++ InitE)], ['blk-ref', al_at(Lp, 5), Dps]],
+                nil,
+                nil
+            ),
+            Dblk = xa_air_opt_loop_disp_blk(Dk, al_cdr(All), Dterm),
+            al_cons(xa_air_opt_loop_assemble(Fn, Fx, Lp, #{}, [Dblk, al_nth(0, Vh), al_car(Vbody), Vexit], al_at(Dk, 0)), al_nth(1, Vh))
+    end.
+
+%% Builds the `i32`/`i64` `min`/`max` reduction loop body: returns `(blk . taken)`.
+% -spec xa_air_opt_lv_int_mm_body(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), any(), any()) -> any().
+xa_air_opt_lv_int_mm_body(VbNm, VhNm, Hvars, Evars, Xv, Msrc, Vbias, Iv, Spec, Vty, Lanes, Fx, Taken) ->
+    Sc = case (Lanes =:= 4) of
+        true -> 4;
+        false -> 8
+    end,
+    Ms0 = xa_air_opt_loop_ms(Taken),
+    Off = xa_air_opt_lv_byte_off(Xv, Iv, Sc, 11, Ms0, Fx),
+    Ld = xa_air_opt_loop_emit(
+        al_cdr(Off),
+        "lv_ld",
+        Vty,
+        "v.load",
+        [['imm-type', Vty], Msrc, al_car(Off)],
+        Fx
+    ),
+    Va2 = xa_air_opt_loop_emit(al_cdr(Ld), "lv_va", Vty, al_at(Spec, 1), [al_nth(0, Evars), al_car(Ld)], Fx),
+    Vo2 = case al_truthy(al_at(Spec, 5)) of
+        true ->
+            Bt = xa_air_opt_loop_emit(al_cdr(Va2), "lv_bt", Vty, "v.add", [al_car(Ld), Vbias], Fx),
+            xa_air_opt_loop_emit(al_cdr(Bt), "lv_vo", Vty, "v.or", [al_nth(1, Evars), al_car(Bt)], Fx);
+        false -> al_cons(nil, al_cdr(Va2))
+    end,
+    In = xa_air_opt_lv_step_iv(Xv, Iv, Lanes, al_cdr(Vo2), Fx),
+    Args1 = xa_air_opt_lv_set_nth(Hvars, al_at(Iv, 0), al_car(In), 0, nil),
+    Eargs = case al_truthy(al_at(Spec, 5)) of
+        true -> [al_car(Va2), al_car(Vo2)];
+        false -> [al_car(Va2)]
+    end,
+    Blk = xa_air_mk_blk(
+        -1,
+        VbNm,
+        nil,
+        xa_air_list_to_vec(lists:reverse(al_at(al_cdr(In), 0))),
+        xa_air_opt_loop_jump(['blk-ref', VhNm, (Args1 ++ Eargs)]),
+        nil
+    ),
+    al_cons(Blk, al_at(al_cdr(In), 1)).
+
+%% Emits scalar `i64` min/max of `a` and `b` via `l.lt`/`l.gt` + `l.select`: returns `(res . state)`.
+xa_air_opt_lv_sc_imm(MinP, A, B, Ms, Fx) ->
+    C = xa_air_opt_loop_emit(
+        Ms,
+        "lv_mc",
+        "b1",
+        case al_truthy(MinP) of
+            true -> "l.lt";
+            false -> "l.gt"
+        end,
+        [A, B],
+        Fx
+    ),
+    xa_air_opt_loop_emit(al_cdr(C), "lv_ms", "i64", "l.select", [al_car(C), A, B], Fx).
+
+%% Builds the `i32`/`i64` `min`/`max` horizontal reduction + optional `chk61` exit block.
+xa_air_opt_lv_int_mm_exit(VeNm, Lp, Dps, Spec, Vty, Fx, Taken) ->
+    I32P = (al_at(Spec, 0) =:= "i32"),
+    MinP = (al_at(Spec, 1) =:= "v.min"),
+    Chk61 = al_at(Spec, 5),
+    Hps = xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))),
+    R = xa_air_opt_loop_name_vals(Hps, Fx, #{}, Taken),
+    Eps0 = xa_air_opt_loop_ren_params(Hps, al_car(R), nil),
+    Hvs = xa_air_opt_loop_param_vars(Eps0, nil),
+    VaN = xa_air_opt_licm_fresh("lv_ea", "_", 0, al_at(Fx, 2), al_cdr(R)),
+    Tk1 = al_put(al_cdr(R), VaN, true),
+    VoN = case al_truthy(Chk61) of
+        true -> xa_air_opt_licm_fresh("lv_eo", "_", 0, al_at(Fx, 2), Tk1);
+        false -> nil
+    end,
+    Epx = case al_truthy(Chk61) of
+        true -> [[VaN, Vty], [VoN, Vty]];
+        false -> [[VaN, Vty]]
+    end,
+    Ms0 = xa_air_opt_loop_ms(
+        case al_truthy(Chk61) of
+            true -> al_put(Tk1, VoN, true);
+            false -> Tk1
+        end
+    ),
+    E0 = case al_truthy(I32P) of
+        true -> xa_air_opt_lv_ext_i32([var, VaN], 0, Ms0, Fx);
+        false ->
+            xa_air_opt_loop_emit(
+                Ms0,
+                "lv_e0",
+                "i64",
+                "v.extract",
+                [['imm-type', "i64"], [var, VaN], ['imm-i', 0]],
+                Fx
+            )
+    end,
+    E1 = case al_truthy(I32P) of
+        true -> xa_air_opt_lv_ext_i32([var, VaN], 1, al_cdr(E0), Fx);
+        false ->
+            xa_air_opt_loop_emit(
+                al_cdr(E0),
+                "lv_e1",
+                "i64",
+                "v.extract",
+                [['imm-type', "i64"], [var, VaN], ['imm-i', 1]],
+                Fx
+            )
+    end,
+    R01 = xa_air_opt_lv_sc_imm(MinP, al_car(E0), al_car(E1), al_cdr(E1), Fx),
+    Rd = case al_truthy(I32P) of
+        true ->
+            E2 = xa_air_opt_lv_ext_i32([var, VaN], 2, al_cdr(R01), Fx),
+            E3 = xa_air_opt_lv_ext_i32([var, VaN], 3, al_cdr(E2), Fx),
+            R23 = xa_air_opt_lv_sc_imm(MinP, al_car(E2), al_car(E3), al_cdr(E3), Fx),
+            xa_air_opt_lv_sc_imm(MinP, al_car(R01), al_car(R23), al_cdr(R23), Fx);
+        false -> R01
+    end,
+    Aidx = al_at(Spec, 3),
+    Av = al_nth(Aidx, Hvs),
+    Comb = case al_truthy(al_at(Spec, 4)) of
+        true ->
+            R8 = xa_air_opt_loop_emit(al_cdr(Rd), "lv_r8", "i64", "l.shl", [al_car(Rd), ['imm-i', 3]], Fx),
+            Ab = xa_air_opt_loop_emit(al_cdr(R8), "lv_ab", "i64", "l.val.bits", [Av], Fx),
+            Ac = xa_air_opt_lv_sc_imm(MinP, al_car(R8), al_car(Ab), al_cdr(Ab), Fx),
+            xa_air_opt_loop_emit(al_cdr(Ac), "lv_af", "val", "l.fix.word", [al_car(Ac)], Fx);
+        false -> xa_air_opt_lv_sc_imm(MinP, al_car(Rd), Av, al_cdr(Rd), Fx)
+    end,
+    RemArgs = xa_air_opt_lv_set_nth(Hvs, Aidx, al_car(Comb), 0, nil),
+    case (not al_truthy(Chk61)) of
+        true ->
+            xa_air_mk_blk(
+                -1,
+                VeNm,
+                (Eps0 ++ Epx),
+                xa_air_list_to_vec(lists:reverse(al_at(al_cdr(Comb), 0))),
+                xa_air_opt_loop_jump(['blk-ref', al_at(Lp, 5), RemArgs]),
+                nil
+            );
+        false ->
+            O0 = xa_air_opt_loop_emit(
+                al_cdr(Comb),
+                "lv_o0",
+                "i64",
+                "v.extract",
+                [['imm-type', "i64"], [var, VoN], ['imm-i', 0]],
+                Fx
+            ),
+            O1 = xa_air_opt_loop_emit(
+                al_cdr(O0),
+                "lv_o1",
+                "i64",
+                "v.extract",
+                [['imm-type', "i64"], [var, VoN], ['imm-i', 1]],
+                Fx
+            ),
+            Oo = xa_air_opt_loop_emit(al_cdr(O1), "lv_oo", "i64", "l.or", [al_car(O0), al_car(O1)], Fx),
+            Om = xa_air_opt_loop_emit(
+                al_cdr(Oo),
+                "lv_om",
+                "i64",
+                "l.and",
+                [al_car(Oo), ['imm-i', -2305843009213693952]],
+                Fx
+            ),
+            Ok = xa_air_opt_loop_emit(al_cdr(Om), "lv_ok", "b1", "l.eq", [al_car(Om), ['imm-i', 0]], Fx),
+            xa_air_mk_blk(
+                -1,
+                VeNm,
+                (Eps0 ++ Epx),
+                xa_air_list_to_vec(lists:reverse(al_at(al_cdr(Ok), 0))),
+                xa_air_mk_term(
+                    "br",
+                    [al_car(Ok), ['blk-ref', al_at(Lp, 5), RemArgs], ['blk-ref', al_at(Lp, 5), Dps]],
+                    nil,
+                    nil
+                ),
+                nil
+            )
+    end.
+
+%% Recognizes an `f64-vec` or `f32-vec` `min`/`max` reduction (2-block `l.fmin`/`l.fmax` or 3-block `br l.fcmp`):
+%% returns `#(ety vop src aidx cidx acc-first-p)` or nil.
+xa_air_opt_lv_match_flt_mm(Lp, Iv, Fx) ->
+    Blocks = al_at(Fx, 0),
+    Blkidx = al_at(Fx, 1),
+    Bids = al_at(Lp, 2),
+    Nb = xa_list_len(Bids),
+    Tbid = maps:get(al_nth(1, al_at(Iv, 6)), Blkidx, nil),
+    Tblk = case is_number(Tbid) of
+        true -> al_at(Blocks, Tbid);
+        false -> nil
+    end,
+    case (not (((Nb =:= 2) orelse (Nb =:= 3)) andalso
+        (not (Tblk =:= nil orelse Tblk =:= [])) andalso
+        al_truthy(xa_air_opt_lv_pure_blk_p(Tblk)) andalso
+        (xa_air_opt_lv_mem_counts(xa_air_blk_insts(Tblk), 0, al_len(xa_air_blk_insts(Tblk)), 0, 0) =:= al_cons(1, 0)))) of
+        true -> nil;
+        false ->
+            case (Nb =:= 2) of
+                true -> xa_air_opt_lv_match_flt_mm_2b(Lp, Iv, Fx);
+                false -> xa_air_opt_lv_match_flt_mm_3b(Tblk, Lp, Iv, Fx)
+            end
+    end.
+
+%% Matches a 2-block `l.fmin`/`l.fmax` float reduction loop.
+xa_air_opt_lv_match_flt_mm_2b(Lp, Iv, Fx) ->
+    Hps = xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))),
+    xa_air_opt_lv_find_fmm2_param(Hps, 0, Lp, Iv, Fx).
+
+%% Scans header params for a 2-block `f64` `l.fmin`/`l.fmax` accumulator.
+% -spec xa_air_opt_lv_find_fmm2_param(any(), integer(), any(), any(), any()) -> any().
+xa_air_opt_lv_find_fmm2_param(Hps, K, Lp, Iv, Fx) ->
+    case (Hps =:= nil orelse Hps =:= []) of
+        true -> nil;
+        false ->
+            P = al_car(Hps),
+            Pn = al_nth(0, P),
+            La = al_nth(K, al_at(Lp, 6)),
+            case ((K =:= al_at(Iv, 0)) orelse (not (al_nth(1, P) =:= "f64")) orelse (La =:= [var, Pn])) of
+                true -> xa_air_opt_lv_find_fmm2_param(al_cdr(Hps), al_wrap((K + 1)), Lp, Iv, Fx);
+                false ->
+                    Op = xa_air_opt_loop_def_op(La, Fx),
+                    Args = xa_air_opt_loop_def_args(La, Fx),
+                    Vop = case (Op =:= "l.fmin") of
+                        true -> "v.min";
+                        false -> case (Op =:= "l.fmax") of
+                            true -> "v.max";
+                            false -> nil
+                        end
+                    end,
+                    Hps0 = xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))),
+                    case ((Vop =:= nil orelse Vop =:= []) orelse
+                        (not (xa_list_len(Args) =:= 2)) orelse
+                        (not al_truthy(xa_air_opt_lv_other_inv_p(Hps0, 0, al_at(Iv, 0), [K], Lp, Fx)))) of
+                        true -> nil;
+                        false ->
+                            A0 = al_nth(0, Args),
+                            A1 = al_nth(1, Args),
+                            AccFirst = (A0 =:= [var, Pn]),
+                            Xop = case al_truthy(AccFirst) of
+                                true -> A1;
+                                false -> case (A1 =:= [var, Pn]) of
+                                    true -> A0;
+                                    false -> nil
+                                end
+                            end,
+                            S64 = case (Xop =:= nil orelse Xop =:= []) of
+                                true -> nil;
+                                false -> xa_air_opt_lv_loadx_op(Xop, "f64", 8, 11, "f64-vec", Lp, Iv, Fx)
+                            end,
+                            S32 = case ((Xop =:= nil orelse Xop =:= []) orelse (not (S64 =:= nil orelse S64 =:= []))) of
+                                true -> nil;
+                                false -> xa_air_opt_lv_f32_load(Xop, Lp, Iv, Fx)
+                            end,
+                            case (not (S64 =:= nil orelse S64 =:= [])) of
+                                true -> al_vec(["f64", Vop, S64, K, -1, AccFirst]);
+                                false -> case (not (S32 =:= nil orelse S32 =:= [])) of
+                                    true -> al_vec(["f32", Vop, S32, K, -1, AccFirst]);
+                                    false -> nil
+                                end
+                            end
+                    end
+            end
+    end.
+
+%% Matches a 3-block `br (l.fcmp olt/ogt ...)` float reduction loop (with optional boxed-cache companion param `cidx`).
+xa_air_opt_lv_match_flt_mm_3b(Tblk, Lp, Iv, Fx) ->
+    Blocks = al_at(Fx, 0),
+    Lbid = al_at(Lp, 3),
+    Lblk = al_at(Blocks, Lbid),
+    Lps = xa_air_blk_params(Lblk),
+    Nlps = xa_list_len(Lps),
+    Tterm = xa_air_blk_term(Tblk),
+    Targs = case (Tterm =:= nil orelse Tterm =:= []) of
+        true -> nil;
+        false -> xa_air_term_args(Tterm)
+    end,
+    case (not ((not (Tterm =:= nil orelse Tterm =:= [])) andalso
+        (xa_air_opt_licm_opstr(xa_air_term_op(Tterm)) =:= "br") andalso
+        (xa_list_len(Targs) =:= 3) andalso
+        (al_len(xa_air_blk_insts(Lblk)) =:= 0) andalso
+        ((Nlps =:= 1) orelse (Nlps =:= 2)) andalso
+        (al_nth(1, al_nth(1, Targs)) =:= xa_air_blk_name(Lblk)) andalso
+        (al_nth(1, al_nth(2, Targs)) =:= xa_air_blk_name(Lblk)) andalso
+        (xa_air_opt_loop_def_op(al_nth(0, Targs), Fx) =:= "l.fcmp"))) of
+        true -> nil;
+        false ->
+            Fa = xa_air_opt_loop_def_args(al_nth(0, Targs), Fx),
+            Cc = case ((xa_list_len(Fa) =:= 3) andalso
+                al_pairp(al_nth(0, Fa)) andalso
+                (al_car(al_nth(0, Fa)) =:= 'imm-sym')) of
+                true -> al_str(al_nth(1, al_nth(0, Fa)));
+                false -> nil
+            end,
+            TAs = al_nth(2, al_nth(1, Targs)),
+            FAs = al_nth(2, al_nth(2, Targs)),
+            Hps = xa_air_blk_params(al_at(Blocks, al_at(Lp, 0))),
+            Aidx = xa_air_opt_lv_find_latch_param(Hps, 0, al_nth(0, al_nth(0, Lps)), Lp),
+            Cidx = case (Nlps =:= 2) of
+                true -> xa_air_opt_lv_find_latch_param(Hps, 0, al_nth(0, al_nth(1, Lps)), Lp);
+                false -> -1
+            end,
+            OkIs = case (Cidx >= 0) of
+                true -> [Aidx, Cidx];
+                false -> [Aidx]
+            end,
+            case (not (((Cc =:= "olt") orelse (Cc =:= "ogt")) andalso
+                (Aidx >= 0) andalso
+                (not (Aidx =:= al_at(Iv, 0))) andalso
+                (al_nth(1, al_nth(Aidx, Hps)) =:= "f64") andalso
+                ((Cidx < 0) orelse (al_nth(1, al_nth(Cidx, Hps)) =:= "val")) andalso
+                al_truthy(xa_air_opt_lv_other_inv_p(Hps, 0, al_at(Iv, 0), OkIs, Lp, Fx)))) of
+                true -> nil;
+                false ->
+                    Anm = al_nth(0, al_nth(Aidx, Hps)),
+                    TIsA = (al_nth(0, TAs) =:= [var, Anm]),
+                    FIsA = (al_nth(0, FAs) =:= [var, Anm]),
+                    Xop = case (al_truthy(FIsA) andalso (not al_truthy(TIsA))) of
+                        true -> al_nth(0, TAs);
+                        false -> case (al_truthy(TIsA) andalso (not al_truthy(FIsA))) of
+                            true -> al_nth(0, FAs);
+                            false -> nil
+                        end
+                    end,
+                    Dir = case (Xop =:= nil orelse Xop =:= []) of
+                        true -> nil;
+                        false -> xa_air_opt_lv_mm_dir(Cc, al_nth(1, Fa), al_nth(2, Fa), Xop, [var, Anm], FIsA)
+                    end,
+                    S64 = case (Dir =:= nil orelse Dir =:= []) of
+                        true -> nil;
+                        false -> xa_air_opt_lv_loadx_op(Xop, "f64", 8, 11, "f64-vec", Lp, Iv, Fx)
+                    end,
+                    S32 = case ((Dir =:= nil orelse Dir =:= []) orelse (not (S64 =:= nil orelse S64 =:= []))) of
+                        true -> nil;
+                        false -> xa_air_opt_lv_f32_load(Xop, Lp, Iv, Fx)
+                    end,
+                    case (not (S64 =:= nil orelse S64 =:= [])) of
+                        true -> al_vec(["f64", al_car(Dir), S64, Aidx, Cidx, al_cdr(Dir)]);
+                        false -> case (not (S32 =:= nil orelse S32 =:= [])) of
+                            true -> al_vec(["f32", al_car(Dir), S32, Aidx, Cidx, al_cdr(Dir)]);
+                            false -> nil
+                        end
+                    end
+            end
+    end.
+
+%% Emits the 2-wide `v2f64` or 4-wide `v4f32` `min`/`max` reduction loop with bit-exact NaN and -0.0/+0.0 exit guard.
+xa_air_opt_lv_emit_flt_mm(Fn, Fx, Lp, Iv, Spec) ->
+    Ety = al_at(Spec, 0),
+    F32P = (Ety =:= "f32"),
+    Lanes = case al_truthy(F32P) of
+        true -> 4;
+        false -> 2
+    end,
+    Vty = [vec, Ety, Lanes],
+    Dk = xa_air_opt_loop_disp(Lp, Fx, #{}),
+    Am = al_at(Dk, 2),
+    Pr = xa_air_opt_lv_pre_range(Lp, Iv, Fx, Dk, Lanes),
+    Msrc = case (Pr =:= nil orelse Pr =:= []) of
+        true -> nil;
+        false -> xa_air_opt_loop_mat(al_at(Spec, 2), Lp, Fx, Am, al_at(Pr, 4), 0)
+    end,
+    case (Msrc =:= nil orelse Msrc =:= []) of
+        true -> nil;
+        false ->
+            Cl = xa_air_opt_lv_chk_len(al_car(Msrc), 3, al_at(Pr, 3), al_cdr(Msrc), Fx),
+            Dps = xa_air_opt_loop_param_vars(al_at(Dk, 1), nil),
+            A0 = al_nth(al_at(Spec, 3), Dps),
+            Prep = case al_truthy(F32P) of
+                true ->
+                    Sf = xa_air_opt_loop_emit(al_cdr(Cl), "lv_sf", "f32", "l.cvt.f32.f64", [A0], Fx),
+                    Sb = xa_air_opt_loop_emit(al_cdr(Sf), "lv_sb", "f64", "l.cvt.f64.f32", [al_car(Sf)], Fx),
+                    Ce = xa_air_opt_loop_emit(al_cdr(Sb), "lv_se", "b1", "l.fcmp", [['imm-sym', "oeq"], al_car(Sb), A0], Fx),
+                    Va = xa_air_opt_loop_emit(al_cdr(Ce), "lv_vi", Vty, "v.broadcast", [['imm-type', Vty], al_car(Sf)], Fx),
+                    [al_car(Va), [al_car(Ce) | al_cons(al_car(Cl), al_at(Pr, 0))], al_cdr(Va)];
+                false ->
+                    Va_1 = xa_air_opt_loop_emit(al_cdr(Cl), "lv_vi", Vty, "v.broadcast", [['imm-type', Vty], A0], Fx),
+                    [al_car(Va_1), al_cons(al_car(Cl), al_at(Pr, 0)), al_cdr(Va_1)]
+            end,
+            All = xa_air_opt_loop_all(al_nth(1, Prep), al_nth(2, Prep), Fx),
+            Tk0 = al_at(al_cdr(All), 1),
+            VbNm = xa_air_opt_loop_fresh_blk(al_at(Lp, 5), "_vb", 0, al_at(Fx, 1), Tk0),
+            VeNm = xa_air_opt_loop_fresh_blk(al_at(Lp, 5), "_ve", 0, al_at(Fx, 1), al_put(Tk0, VbNm, true)),
+            Tk1 = al_put(al_put(Tk0, VbNm, true), VeNm, true),
+            VaN = xa_air_opt_licm_fresh("lv_va", "_", 0, al_at(Fx, 2), Tk1),
+            Vh = xa_air_opt_lv_mk_vhdr(Lp, Iv, Fx, al_at(Pr, 1), [[VaN, Vty]], VbNm, VeNm, al_put(Tk1, VaN, true)),
+            Vbody = xa_air_opt_lv_flt_mm_body(
+                VbNm,
+                al_nth(1, Vh),
+                al_nth(2, Vh),
+                al_nth(3, Vh),
+                al_nth(4, Vh),
+                al_car(Msrc),
+                Iv,
+                Spec,
+                Vty,
+                Lanes,
+                Fx,
+                al_nth(5, Vh)
+            ),
+            Vexit = xa_air_opt_lv_flt_mm_exit(VeNm, Lp, Dps, Spec, Vty, Fx, al_cdr(Vbody)),
+            Dterm = xa_air_mk_term(
+                "br",
+                [
+                    al_car(All),
+                    ['blk-ref', al_nth(1, Vh), (Dps ++ [al_nth(0, Prep)])],
+                    ['blk-ref', al_at(Lp, 5), Dps]
+                ],
+                nil,
+                nil
+            ),
+            Dblk = xa_air_opt_loop_disp_blk(Dk, al_cdr(All), Dterm),
+            al_cons(xa_air_opt_loop_assemble(Fn, Fx, Lp, #{}, [Dblk, al_nth(0, Vh), al_car(Vbody), Vexit], al_at(Dk, 0)), al_nth(1, Vh))
+    end.
+
+%% Builds the `f32`/`f64` `min`/`max` reduction loop body preserving exact scalar operand order: returns `(blk . taken)`.
+% -spec xa_air_opt_lv_flt_mm_body(any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), any(), any()) -> any().
+xa_air_opt_lv_flt_mm_body(VbNm, VhNm, Hvars, Evars, Xv, Msrc, Iv, Spec, Vty, Lanes, Fx, Taken) ->
+    Sc = case (Lanes =:= 4) of
+        true -> 4;
+        false -> 8
+    end,
+    Ms0 = xa_air_opt_loop_ms(Taken),
+    Off = xa_air_opt_lv_byte_off(Xv, Iv, Sc, 11, Ms0, Fx),
+    Ld = xa_air_opt_loop_emit(
+        al_cdr(Off),
+        "lv_ld",
+        Vty,
+        "v.load",
+        [['imm-type', Vty], Msrc, al_car(Off)],
+        Fx
+    ),
+    Args = case al_truthy(al_at(Spec, 5)) of
+        true -> [al_nth(0, Evars), al_car(Ld)];
+        false -> [al_car(Ld), al_nth(0, Evars)]
+    end,
+    Va2 = xa_air_opt_loop_emit(al_cdr(Ld), "lv_va", Vty, al_at(Spec, 1), Args, Fx),
+    In = xa_air_opt_lv_step_iv(Xv, Iv, Lanes, al_cdr(Va2), Fx),
+    Args1 = xa_air_opt_lv_set_nth(Hvars, al_at(Iv, 0), al_car(In), 0, nil),
+    Blk = xa_air_mk_blk(
+        -1,
+        VbNm,
+        nil,
+        xa_air_list_to_vec(lists:reverse(al_at(al_cdr(In), 0))),
+        xa_air_opt_loop_jump(['blk-ref', VhNm, (Args1 ++ [al_car(Va2)])]),
+        nil
+    ),
+    al_cons(Blk, al_at(al_cdr(In), 1)).
+
+%% Extracts lane `k` of `vop` (`f64` or `f32` widened to `f64`) and combines with `acc` using `sop` (`l.fmin`/`l.fmax`).
+% -spec xa_air_opt_lv_flt_mm_lane(any(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_opt_lv_flt_mm_lane(Vop, K, F32P, Sop, AccFirst, Acc, Ms, Fx) ->
+    E0 = xa_air_opt_loop_emit(
+        Ms,
+        "lv_el",
+        case al_truthy(F32P) of
+            true -> "f32";
+            false -> "f64"
+        end,
+        "v.extract",
+        [
+            [
+                'imm-type',
+                case al_truthy(F32P) of
+                    true -> "f32";
+                    false -> "f64"
+                end
+            ],
+            Vop,
+            ['imm-i', K]
+        ],
+        Fx
+    ),
+    Ef = case al_truthy(F32P) of
+        true -> xa_air_opt_loop_emit(al_cdr(E0), "lv_ew", "f64", "l.cvt.f64.f32", [al_car(E0)], Fx);
+        false -> E0
+    end,
+    Args = case al_truthy(AccFirst) of
+        true -> [Acc, al_car(Ef)];
+        false -> [al_car(Ef), Acc]
+    end,
+    xa_air_opt_loop_emit(al_cdr(Ef), "lv_rd", "f64", Sop, Args, Fx).
+
+%% Builds the `f32`/`f64` `min`/`max` horizontal reduction + zero/NaN fallback exit block.
+xa_air_opt_lv_flt_mm_exit(VeNm, Lp, Dps, Spec, Vty, Fx, Taken) ->
+    F32P = (al_at(Spec, 0) =:= "f32"),
+    Sop = case (al_at(Spec, 1) =:= "v.min") of
+        true -> "l.fmin";
+        false -> "l.fmax"
+    end,
+    Aidx = al_at(Spec, 3),
+    Cidx = al_at(Spec, 4),
+    Af = al_at(Spec, 5),
+    Hps = xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))),
+    R = xa_air_opt_loop_name_vals(Hps, Fx, #{}, Taken),
+    Eps0 = xa_air_opt_loop_ren_params(Hps, al_car(R), nil),
+    Hvs = xa_air_opt_loop_param_vars(Eps0, nil),
+    VaN = xa_air_opt_licm_fresh("lv_ea", "_", 0, al_at(Fx, 2), al_cdr(R)),
+    Ms0 = xa_air_opt_loop_ms(al_put(al_cdr(R), VaN, true)),
+    Vop = [var, VaN],
+    R0 = xa_air_opt_lv_flt_mm_lane(Vop, 0, F32P, Sop, Af, al_nth(Aidx, Hvs), Ms0, Fx),
+    R1 = xa_air_opt_lv_flt_mm_lane(Vop, 1, F32P, Sop, Af, al_car(R0), al_cdr(R0), Fx),
+    Rf = case al_truthy(F32P) of
+        true ->
+            R2 = xa_air_opt_lv_flt_mm_lane(Vop, 2, true, Sop, Af, al_car(R1), al_cdr(R1), Fx),
+            xa_air_opt_lv_flt_mm_lane(Vop, 3, true, Sop, Af, al_car(R2), al_cdr(R2), Fx);
+        false -> R1
+    end,
+    Cz = xa_air_opt_loop_emit(
+        al_cdr(Rf),
+        "lv_cz",
+        "b1",
+        "l.fcmp",
+        [['imm-sym', "oeq"], al_car(Rf), ['imm-f', "0.0"]],
+        Fx
+    ),
+    Bad = case al_truthy(Af) of
+        true ->
+            Cn = xa_air_opt_loop_emit(
+                al_cdr(Cz),
+                "lv_cn",
+                "b1",
+                "l.fcmp",
+                [['imm-sym', "uno"], al_car(Rf), al_car(Rf)],
+                Fx
+            ),
+            Z0 = xa_air_opt_loop_emit(al_cdr(Cn), "lv_z0", "i64", "l.zext", [['imm-type', "i64"], al_car(Cz)], Fx),
+            Z1 = xa_air_opt_loop_emit(al_cdr(Z0), "lv_z1", "i64", "l.zext", [['imm-type', "i64"], al_car(Cn)], Fx),
+            Bo = xa_air_opt_loop_emit(al_cdr(Z1), "lv_bo", "i64", "l.or", [al_car(Z0), al_car(Z1)], Fx),
+            xa_air_opt_loop_emit(al_cdr(Bo), "lv_bd", "b1", "l.ne", [al_car(Bo), ['imm-i', 0]], Fx);
+        false -> Cz
+    end,
+    Cnil = case (Cidx >= 0) of
+        true -> xa_air_opt_loop_emit(al_cdr(Bad), "lv_nl", "val", "h.const", [['imm-nil']], Fx);
+        false -> al_cons(nil, al_cdr(Bad))
+    end,
+    Rem1 = xa_air_opt_lv_set_nth(Hvs, Aidx, al_car(Rf), 0, nil),
+    Rem2 = case (Cidx >= 0) of
+        true -> xa_air_opt_lv_set_nth(Rem1, Cidx, al_car(Cnil), 0, nil);
+        false -> Rem1
+    end,
+    xa_air_mk_blk(
+        -1,
+        VeNm,
+        (Eps0 ++ [[VaN, Vty]]),
+        xa_air_list_to_vec(lists:reverse(al_at(al_cdr(Cnil), 0))),
+        xa_air_mk_term(
+            "br",
+            [al_car(Bad), ['blk-ref', al_at(Lp, 5), Dps], ['blk-ref', al_at(Lp, 5), Rem2]],
+            nil,
+            nil
+        ),
         nil
     ).
 
@@ -1793,6 +3554,11 @@ xa_air_opt_lv_try_loop(Fn, Fx, Lp, Iv) ->
     end,
     Hblk = al_at(al_at(Fx, 0), al_at(Lp, 0)),
     Closed = xa_air_opt_loop_closed_p(al_at(Lp, 2), al_at(Lp, 0), al_at(Lp, 1), al_at(Fx, 0), al_at(Fx, 1)),
+    ClosedTrap = case Closed of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_air_opt_lv_closed_or_trap_p(al_at(Lp, 2), al_at(Lp, 0), al_at(Lp, 1), al_at(Fx, 0), al_at(Fx, 1))
+    end,
     NoMap = xa_air_opt_licm_tag_p(xa_air_fn_attrs(Fn), "acr-preempt"),
     case (not ((al_at(Iv, 8) =:= add) andalso
         (al_at(Iv, 5) =:= Step) andalso
@@ -1813,21 +3579,44 @@ xa_air_opt_lv_try_loop(Fn, Fx, Lp, Iv) ->
                     case (not (S2 =:= nil orelse S2 =:= [])) of
                         true -> xa_air_opt_lv_emit_i64_red(Fn, Fx, Lp, Iv, S2);
                         false ->
-                            S3 = case (al_truthy(Closed) orelse
-                                al_truthy(xa_air_opt_lv_closed_or_trap_p(al_at(Lp, 2), al_at(Lp, 0), al_at(Lp, 1), al_at(Fx, 0), al_at(Fx, 1)))) of
+                            S3 = case al_truthy(ClosedTrap) of
                                 true -> xa_air_opt_lv_match_red_chk61(Lp, Iv, Fx);
                                 false -> nil
                             end,
                             case (not (S3 =:= nil orelse S3 =:= [])) of
                                 true -> xa_air_opt_lv_emit_i64_red(Fn, Fx, Lp, Iv, S3);
                                 false ->
-                                    S4 = case (al_truthy(Closed) andalso (not al_truthy(NoMap))) of
-                                        true -> xa_air_opt_lv_match_map(Lp, Iv, Fx);
+                                    S4 = case al_truthy(Closed) of
+                                        true -> xa_air_opt_lv_match_i32_sumdot(Lp, Iv, Fx);
                                         false -> nil
                                     end,
                                     case (not (S4 =:= nil orelse S4 =:= [])) of
-                                        true -> xa_air_opt_lv_emit_map(Fn, Fx, Lp, Iv, S4);
-                                        false -> nil
+                                        true -> xa_air_opt_lv_emit_i32_sumdot(Fn, Fx, Lp, Iv, S4);
+                                        false ->
+                                            S5 = case al_truthy(ClosedTrap) of
+                                                true -> xa_air_opt_lv_match_int_mm(Lp, Iv, Fx);
+                                                false -> nil
+                                            end,
+                                            case (not (S5 =:= nil orelse S5 =:= [])) of
+                                                true -> xa_air_opt_lv_emit_int_mm(Fn, Fx, Lp, Iv, S5);
+                                                false ->
+                                                    S6 = case al_truthy(Closed) of
+                                                        true -> xa_air_opt_lv_match_flt_mm(Lp, Iv, Fx);
+                                                        false -> nil
+                                                    end,
+                                                    case (not (S6 =:= nil orelse S6 =:= [])) of
+                                                        true -> xa_air_opt_lv_emit_flt_mm(Fn, Fx, Lp, Iv, S6);
+                                                        false ->
+                                                            S7 = case (al_truthy(Closed) andalso (not al_truthy(NoMap))) of
+                                                                true -> xa_air_opt_lv_match_map(Lp, Iv, Fx);
+                                                                false -> nil
+                                                            end,
+                                                            case (not (S7 =:= nil orelse S7 =:= [])) of
+                                                                true -> xa_air_opt_lv_emit_map(Fn, Fx, Lp, Iv, S7);
+                                                                false -> nil
+                                                            end
+                                                    end
+                                            end
                                     end
                             end
                     end

@@ -3158,7 +3158,14 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             env_m5b
         ]),
         xrt_mk_job(sym("temp-cmd"), "air-m6-features", "", vec![repo, need_cd, "air-m6f", xrt_aln_script(repo, "tests/air_m6_features_test.aln", None), env_s]),
-        xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", vec![repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s])
+        xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", vec![repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "p10-autovec-v3", "", vec![
+            repo,
+            need_cd,
+            "p10-autovec-v3",
+            xrt_aln_script(repo, "tests/compiler/p10_autovec_v3_test.aln", None),
+            env_s
+        ])
     ]
 }
 

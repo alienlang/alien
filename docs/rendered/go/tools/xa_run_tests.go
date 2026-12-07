@@ -3535,6 +3535,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 			"",
 			[]any{repo, needCd, "air-m6s", xrtAlnScript(repo, "tests/air_m6_selfhost.aln", nil), envS},
 		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"p10-autovec-v3",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p10-autovec-v3",
+				xrtAlnScript(repo, "tests/compiler/p10_autovec_v3_test.aln", nil),
+				envS,
+			},
+		),
 	}
 }
 
