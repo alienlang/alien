@@ -5053,19 +5053,19 @@ func xaAirOptHKnownCloLocal(funcs any) any {
 	}
 }
 
-// Specialize known scalar calls before the existing sequential AIR-H inliner.
+// Specialize known scalar calls and escape-free local closures before the existing sequential AIR-H inliner.
 func xaAirOptHInlineM4bFns(funcs any, dataKinds any) any {
-	return xaAirOptHInlineLocalFns(xaAirOptHKnownCloLocal(funcs), dataKinds)
+	return xaAirOptHInlineLocalFns(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds)
 }
 
-// Module-level AIR-H inlining pass, sharing immutable data with every function.
+// Module-level AIR-H inlining pass (escape-free local closures devirtualized first), sharing immutable data.
 func xaAirOptHInlineMod(hmod any) any {
 	if (!(pairp(hmod) && alEq(alHead(hmod), alSym("air-mod")))) {
 		return hmod
 	} else {
 		funcs := xaAirModFuncs(hmod)
 		dataKinds := xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{})
-		nfuns := xaAirOptHInlineLocalFns(funcs, dataKinds)
+		nfuns := xaAirOptHInlineLocalFns(xaAirSroaCloFns(funcs, dataKinds), dataKinds)
 		if alEq(nfuns, funcs) {
 			return hmod
 		} else {

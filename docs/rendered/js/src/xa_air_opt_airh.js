@@ -4258,19 +4258,19 @@ function xaAirOptHKnownCloLocal(funcs) {
   }
 }
 
-/** Specialize known scalar calls before the existing sequential AIR-H inliner. */
+/** Specialize known scalar calls and escape-free local closures before the existing sequential AIR-H inliner. */
 function xaAirOptHInlineM4bFns(funcs, dataKinds) {
-  return xaAirOptHInlineLocalFns(xaAirOptHKnownCloLocal(funcs), dataKinds);
+  return xaAirOptHInlineLocalFns(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds);
 }
 
-/** Module-level AIR-H inlining pass, sharing immutable data with every function. */
+/** Module-level AIR-H inlining pass (escape-free local closures devirtualized first), sharing immutable data. */
 function xaAirOptHInlineMod(hmod) {
   if ((!(pairp(hmod) && al_eq(head(hmod), sym("air-mod"))))) {
     return hmod;
   } else {
     const funcs = xaAirModFuncs(hmod);
     const dataKinds = xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map());
-    const nfuns = xaAirOptHInlineLocalFns(funcs, dataKinds);
+    const nfuns = xaAirOptHInlineLocalFns(xaAirSroaCloFns(funcs, dataKinds), dataKinds);
     if (al_eq(nfuns, funcs)) {
       return hmod;
     } else {

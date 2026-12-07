@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 248 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1389,9 +1389,22 @@ func xaAirSroaClassifyEdge(bname any, args any, j any, ctx any, good any, bad an
 		nm := xaAirSroaVname(alHead(args))
 		rn := func() any { if (nm == nil) { return nil }; return alGet(nth(1, ctx), nm) }()
 		pn := xaAirSroaParamNameAt(ctx, bname, j)
-		ok := ((rn == nil) ||
-			(!(alHas(good, rn))) ||
-			((!(pn == nil)) && alHas(nth(4, ctx), pn) && alEqual(alGet(nth(1, ctx), pn), rn)))
+		ok := alOr(
+			(rn == nil),
+			func() any {
+				return alOr(
+					(!(alHas(good, rn))),
+					func() any {
+						return alOr(
+							((!(pn == nil)) && alHas(nth(4, ctx), pn) && alEqual(alGet(nth(1, ctx), pn), rn)),
+							func() any {
+								return xaAirSroaGrpEdgeP(ctx, good, pn, rn)
+							},
+						)
+					},
+				)
+			},
+		)
 		return xaAirSroaClassifyEdge(
 			bname,
 			alTail(args),
@@ -1401,6 +1414,27 @@ func xaAirSroaClassifyEdge(bname any, args any, j any, ctx any, good any, bad an
 			func() any { if alTruthy(ok) { return bad }; return alPut(bad, rn, true) }(),
 		)
 	}
+}
+
+// True when root `rn` may flow into active phi-group parameter `pn`: a parameter or feeding root of the same group.
+func xaAirSroaGrpEdgeP(ctx any, good any, pn any, rn any) any {
+	gid := func() any { if (pn == nil) { return nil }; return alGet(nth(6, ctx), pn) }()
+	return alAnd(
+		(!(gid == nil)),
+		func() any {
+			return alAnd(
+				alHas(good, pn),
+				func() any {
+					return alOr(
+						alEqual(alGet(nth(6, ctx), rn), gid),
+						func() any {
+							return xaAirSroaIntInP(gid, alGet(nth(7, ctx), rn))
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Name of parameter `j` of block `bname`, or nil.
@@ -1498,15 +1532,69 @@ func xaAirSroaSolve(ctx any, good any, fuel int64) any {
 	)
 	cr := xaAirSroaClassify(blocks, 0, nb, ctx, good, cs, reach, map[any]any{}, map[any]any{})
 	dr := xaAirSroaDropBad(nth(5, ctx), nth(0, cr), good, nil)
-	if (alTruthy(alTail(dr)) && (fuel > 0) && (alLen(alHead(dr)) > 0)) {
-		return xaAirSroaSolve(ctx, alHead(dr), alWrap((fuel - 1)))
+	gp := xaAirSroaGrpProp(mapKeys(nth(8, ctx)), nth(8, ctx), alHead(dr), nil)
+	chg := alOr(alTail(dr), func() any { return alTail(gp) })
+	if (alTruthy(chg) && (fuel > 0) && (alLen(alHead(gp)) > 0)) {
+		return xaAirSroaSolve(ctx, alHead(gp), alWrap((fuel - 1)))
 	} else {
 		return []any{
-			func() any { if alTruthy(alTail(dr)) { return map[any]any{} }; return good }(),
+			func() any { if alTruthy(chg) { return map[any]any{} }; return good }(),
 			cs,
 			reach,
 			nth(1, cr),
 		}
+	}
+}
+
+// Drops every parameter of a phi group that has a parameter or feeding root outside the active set. Returns
+// `(good . removed-any)`.
+func xaAirSroaGrpProp(gids any, gmem any, good any, chg any) any {
+	if (gids == nil) {
+		return alCons(good, chg)
+	} else {
+		m := alGet(gmem, alHead(gids))
+		dead := ((!(alTruthy(xaAirSroaAllInP(alHead(m), good)))) ||
+			(!(alTruthy(xaAirSroaAllInP(alTail(m), good)))))
+		live := xaAirSroaAnyInP(alHead(m), good)
+		if (alTruthy(dead) && alTruthy(live)) {
+			return xaAirSroaGrpProp(alTail(gids), gmem, xaAirSroaDelAll(alHead(m), good), true)
+		} else {
+			return xaAirSroaGrpProp(alTail(gids), gmem, good, chg)
+		}
+	}
+}
+
+// True when the set `s` holds every name of `xs`.
+func xaAirSroaAllInP(xs any, s any) any {
+	if (xs == nil) {
+		return true
+	} else if (!(alHas(s, alHead(xs)))) {
+		return nil
+	} else {
+		return xaAirSroaAllInP(alTail(xs), s)
+	}
+}
+
+// True when the set `s` holds some name of `xs`.
+func xaAirSroaAnyInP(xs any, s any) any {
+	if (xs == nil) {
+		return nil
+	} else if alHas(s, alHead(xs)) {
+		return true
+	} else {
+		return xaAirSroaAnyInP(alTail(xs), s)
+	}
+}
+
+// Removes every name of `xs` from the set `s`.
+func xaAirSroaDelAll(xs any, s any) any {
+	if (xs == nil) {
+		return s
+	} else {
+		return xaAirSroaDelAll(
+			alTail(xs),
+			func() any { if alHas(s, alHead(xs)) { return alDel(s, alHead(xs)) }; return s }(),
+		)
 	}
 }
 
@@ -1538,6 +1626,8 @@ func xaAirSroaPlan(names any, ctx any, good any, acts any, tbl any) any {
 func xaAirSroaPlanDels(keys any, act any) any {
 	if (keys == nil) {
 		return act
+	} else if (alHead(keys) == nil) {
+		return xaAirSroaPlanDels(alTail(keys), act)
 	} else {
 		return xaAirSroaPlanDels(alTail(keys), alPut(act, alHead(keys), alSym("del")))
 	}
@@ -1602,8 +1692,8 @@ func xaAirSroaIntInP(j any, xs any) any {
 	}
 }
 
-// Substitutes operands, dropping the arguments of removed parameters inside block references.
-func xaAirSroaSubstOps(ops any, subst any, drop any, acc any) any {
+// Substitutes operands under the plan `tbl`, dropping or expanding the arguments of removed or split parameters.
+func xaAirSroaSubstOps(ops any, tbl any, acc any) any {
 	if (ops == nil) {
 		return reverse(acc)
 	} else {
@@ -1611,15 +1701,14 @@ func xaAirSroaSubstOps(ops any, subst any, drop any, acc any) any {
 		tag := func() any { if pairp(op) { return alHead(op) }; return nil }()
 		return xaAirSroaSubstOps(
 			alTail(ops),
-			subst,
-			drop,
+			tbl,
 			alCons(func() any {
 				if alEq(tag, alSym("var")) {
-					return xaAirSroaResolve(op, subst, 64)
+					return xaAirSroaResolve(op, nth(1, tbl), 64)
 				} else if alEq(tag, alSym("blk-ref")) {
-					return xaAirSroaSubstBlkRef(op, subst, drop)
+					return xaAirSroaSubstBlkRef(op, tbl)
 				} else if (alEq(tag, alSym("sw-arm")) && alEq(xaAirVOpTag(nth(2, op)), alSym("blk-ref"))) {
-					return []any{alSym("sw-arm"), nth(1, op), xaAirSroaSubstBlkRef(nth(2, op), subst, drop)}
+					return []any{alSym("sw-arm"), nth(1, op), xaAirSroaSubstBlkRef(nth(2, op), tbl)}
 				} else {
 					return op
 				}
@@ -1628,29 +1717,79 @@ func xaAirSroaSubstOps(ops any, subst any, drop any, acc any) any {
 	}
 }
 
-// Block reference with the arguments of its target's removed parameters dropped and the rest substituted.
-func xaAirSroaSubstBlkRef(op any, subst any, drop any) any {
+// Block reference with the arguments of its target's removed parameters dropped, split ones expanded, rest substituted.
+func xaAirSroaSubstBlkRef(op any, tbl any) any {
 	return []any{
 		alSym("blk-ref"),
 		nth(1, op),
-		xaAirSroaDropArgs(nth(2, op), 0, alGet(drop, nth(1, op)), subst, nil),
+		xaAirSroaDropArgs(
+			nth(2, op),
+			0,
+			alGet(nth(3, tbl), nth(1, op)),
+			alGet(nth(4, tbl), nth(1, op)),
+			tbl,
+			nil,
+		),
 	}
 }
 
-// Block-reference argument list without the dropped indices, the rest substituted.
-func xaAirSroaDropArgs(args any, j any, dj any, subst any, acc any) any {
+// Block-reference argument list without the dropped indices `dj`, split indices `sp` expanded, the rest substituted.
+func xaAirSroaDropArgs(args any, j any, dj any, sp any, tbl any, acc any) any {
+	se := func() any { if (args == nil) { return nil }; return xaAirSroaAssq(j, sp) }()
 	if (args == nil) {
 		return reverse(acc)
 	} else if alTruthy(xaAirSroaIntInP(j, dj)) {
-		return xaAirSroaDropArgs(alTail(args), alWrap((j + 1)), dj, subst, acc)
+		return xaAirSroaDropArgs(alTail(args), alWrap((j + 1)), dj, sp, tbl, acc)
+	} else if (!(se == nil)) {
+		return xaAirSroaDropArgs(
+			alTail(args),
+			alWrap((j + 1)),
+			dj,
+			sp,
+			tbl,
+			xaAirSroaExpand(alHead(args), alTail(se), tbl, acc),
+		)
 	} else {
 		return xaAirSroaDropArgs(
 			alTail(args),
 			alWrap((j + 1)),
 			dj,
-			subst,
-			alCons(xaAirSroaResolve(alHead(args), subst, 64), acc),
+			sp,
+			tbl,
+			alCons(xaAirSroaResolve(alHead(args), nth(1, tbl), 64), acc),
 		)
+	}
+}
+
+// Entry `(j . specs)` of a split list, or nil.
+func xaAirSroaAssq(j any, sp any) any {
+	if (sp == nil) {
+		return nil
+	} else if (alHead(alHead(sp)) == j) {
+		return alHead(sp)
+	} else {
+		return xaAirSroaAssq(j, alTail(sp))
+	}
+}
+
+// Pushes the field operands (spec order) of the root an argument into a split parameter aliases onto `acc`.
+func xaAirSroaExpand(op any, specs any, tbl any, acc any) any {
+	if (specs == nil) {
+		return acc
+	} else {
+		ctx := nth(5, tbl)
+		r := alGet(nth(0, ctx), alGet(nth(1, ctx), xaAirSroaVname(op)))
+		k := nth(0, alHead(specs))
+		f := func() any {
+			if (k == -1) {
+				return nth(0, xaAirSroaRElems(r))
+			} else if (k == -2) {
+				return nth(1, xaAirSroaRElems(r))
+			} else {
+				return alTail(alGet(xaAirSroaRSlots(r), k))
+			}
+		}()
+		return xaAirSroaExpand(op, alTail(specs), tbl, alCons(xaAirSroaResolve(f, nth(1, tbl), 64), acc))
 	}
 }
 
@@ -1721,7 +1860,7 @@ func xaAirSroaRwInsts(insts any, i any, n any, b any, tbl any, acc any) any {
 				alCons(xaAirMkInst(
 					xaAirInstDsts(ins),
 					xaAirInstOp(ins),
-					xaAirSroaSubstOps(xaAirInstArgs(ins), subst, nth(3, tbl), nil),
+					xaAirSroaSubstOps(xaAirInstArgs(ins), tbl, nil),
 					xaAirSroaFacts(xaAirInstFacts(ins), subst, nth(2, tbl), nil),
 					xaAirInstSrc(ins),
 					xaAirInstAttrs(ins),
@@ -1731,18 +1870,29 @@ func xaAirSroaRwInsts(insts any, i any, n any, b any, tbl any, acc any) any {
 	}
 }
 
-// Block parameters without the dropped indices, the `len-of` facts of the rest renamed like instruction facts.
-func xaAirSroaRwParams(ps any, j any, dj any, tbl any, acc any) any {
+// Block parameters without the dropped indices, split ones replaced by their field parameters, the `len-of` facts of
+// the rest renamed like instruction facts.
+func xaAirSroaRwParams(ps any, j any, dj any, sp any, tbl any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
 	} else if alTruthy(xaAirSroaIntInP(j, dj)) {
-		return xaAirSroaRwParams(alTail(ps), alWrap((j + 1)), dj, tbl, acc)
+		return xaAirSroaRwParams(alTail(ps), alWrap((j + 1)), dj, sp, tbl, acc)
+	} else if (!(xaAirSroaAssq(j, sp) == nil)) {
+		return xaAirSroaRwParams(
+			alTail(ps),
+			alWrap((j + 1)),
+			dj,
+			sp,
+			tbl,
+			xaAirSroaSpecParams(alTail(xaAirSroaAssq(j, sp)), acc),
+		)
 	} else {
 		p := alHead(ps)
 		return xaAirSroaRwParams(
 			alTail(ps),
 			alWrap((j + 1)),
 			dj,
+			sp,
 			tbl,
 			alCons(func() any { if (pairp(alTail(p)) && pairp(alTail(alTail(p)))) { return []any{nth(0, p), nth(1, p), xaAirSroaFacts(nth(2, p), nth(1, tbl), nth(2, tbl), nil)} }; return p }(), acc),
 		)
@@ -1763,14 +1913,21 @@ func xaAirSroaRwBlocks(blocks any, b any, nb any, reach any, cb any, tbl any, ac
 			term := xaAirOptCfoldTerm(xaAirBlkTerm(blk), cb)
 			nterm := xaAirMkTerm(
 				xaAirTermOp(term),
-				xaAirSroaSubstOps(xaAirTermArgs(term), nth(1, tbl), nth(3, tbl), nil),
+				xaAirSroaSubstOps(xaAirTermArgs(term), tbl, nil),
 				xaAirTermSrc(term),
 				xaAirTermAttrs(term),
 			)
 			nblk := xaAirMkBlk(
 				xaAirBlkId(blk),
 				bname,
-				xaAirSroaRwParams(xaAirBlkParams(blk), 0, alGet(nth(3, tbl), bname), tbl, nil),
+				xaAirSroaRwParams(
+					xaAirBlkParams(blk),
+					0,
+					alGet(nth(3, tbl), bname),
+					alGet(nth(4, tbl), bname),
+					tbl,
+					nil,
+				),
 				xaAirListToVec(xaAirSroaRwInsts(insts, 0, alLen(insts), b, tbl, nil)),
 				nterm,
 				xaAirBlkAttrs(blk),
@@ -1798,9 +1955,20 @@ func xaAirSroaAllGood(names any, good any) any {
 	}
 }
 
-// One SROA round over a function: discovery, aliasing, the escape fixed point and the rewrite. Returns `fn` itself when
-// no root survives.
-func xaAirSroaRound(fn any) any {
+// One SROA round over a function, retried on a loop-versioned copy when nothing changes (extending the guard tails of
+// this pass invocation only when `tails-ok`). Returns `fn` itself when no root survives.
+func xaAirSroaRound(fn any, tailsOk any) any {
+	r := xaAirSroaRoundCore(fn)
+	if alEq(r, fn) {
+		return xaAirSroaVersionTry(fn, tailsOk)
+	} else {
+		return r
+	}
+}
+
+// One SROA round without loop versioning: discovery, aliasing, loop-carried phi groups, the escape fixed point and
+// the rewrite. Returns `fn` itself when no root survives.
+func xaAirSroaRoundCore(fn any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
 	disc := xaAirSroaDiscover(blocks, nb)
@@ -1809,7 +1977,7 @@ func xaAirSroaRound(fn any) any {
 		return fn
 	} else {
 		cfg := xaAirSroaCfgLoop(blocks, 0, nb, map[any]any{}, map[any]any{})
-		af := xaAirSroaAliasFix(
+		af0 := xaAirSroaAliasFix(
 			blocks,
 			alHead(cfg),
 			alTail(cfg),
@@ -1818,42 +1986,2736 @@ func xaAirSroaRound(fn any) any {
 			map[any]any{},
 			8,
 		)
+		gx := xaAirSroaGx(blocks, nb, cfg, alHead(af0), disc)
+		af := func() any {
+			if (nth(5, gx) == nil) {
+				return af0
+			} else {
+				return xaAirSroaAliasFix(
+					blocks,
+					alHead(cfg),
+					alTail(cfg),
+					nth(2, disc),
+					xaAirSroaSeedAlias(nth(1, gx), map[any]any{}),
+					map[any]any{},
+					8,
+				)
+			}
+		}()
 		blkidx := xaAirSroaBlkidx(blocks, 0, nb, map[any]any{})
-		ctx := []any{nth(0, disc), alHead(af), blocks, blkidx, alTail(af), names}
-		sv := xaAirSroaSolve(ctx, xaAirSroaAllGood(names, map[any]any{}), alWrap((xaListLen(names) + 1)))
-		good := nth(0, sv)
-		if (alLen(good) == 0) {
+		ctx := []any{
+			nth(0, gx),
+			alHead(af),
+			blocks,
+			blkidx,
+			alTail(af),
+			nth(1, gx),
+			nth(2, gx),
+			nth(3, gx),
+			nth(4, gx),
+		}
+		sv := xaAirSroaSolve(
+			ctx,
+			xaAirSroaAllGood(nth(1, gx), map[any]any{}),
+			alWrap((2 * alWrap((xaListLen(nth(1, gx)) + 1)))),
+		)
+		if (alLen(nth(0, sv)) == 0) {
 			return fn
 		} else {
-			t0 := xaAirSroaPlan(
-				names,
-				ctx,
-				good,
-				nth(3, sv),
-				[]any{map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}},
+			return xaAirSroaApply(fn, blocks, nb, ctx, af, gx, sv)
+		}
+	}
+}
+
+// Rewrites `fn` under the solved active set `sv`: deletions, field substitutions, dropped and split parameters.
+func xaAirSroaApply(fn any, blocks any, nb any, ctx any, af any, gx any, sv any) any {
+	good := nth(0, sv)
+	t0 := xaAirSroaPlan(
+		nth(5, ctx),
+		ctx,
+		good,
+		nth(3, sv),
+		[]any{map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}},
+	)
+	dd := xaAirSroaPlanAliases(mapKeys(alHead(af)), ctx, good, map[any]any{}, map[any]any{})
+	tbl := []any{
+		nth(0, t0),
+		nth(1, t0),
+		alHead(dd),
+		alTail(dd),
+		xaAirSroaPlanSplit(nth(5, gx), good, map[any]any{}),
+		ctx,
+	}
+	return xaAirOptRebuildFn(
+		fn,
+		xaAirSroaRwBlocks(blocks, 0, nb, nth(2, sv), nth(2, nth(1, sv)), tbl, nil),
+	)
+}
+
+// Split table of the surviving group parameters `(p bname j specs)`: block name -> list of `(j . specs)`.
+func xaAirSroaPlanSplit(ps any, good any, spl any) any {
+	if (ps == nil) {
+		return spl
+	} else {
+		e := alHead(ps)
+		return xaAirSroaPlanSplit(
+			alTail(ps),
+			good,
+			func() any { if alHas(good, nth(0, e)) { return alPut(spl, nth(1, e), alCons(alCons(nth(2, e), nth(3, e)), alGet(spl, nth(1, e)))) }; return spl }(),
+		)
+	}
+}
+
+// Field parameters `(name type)` of one split parameter's specs `((slot type name) ...)`, pushed onto `acc`.
+func xaAirSroaSpecParams(specs any, acc any) any {
+	if (specs == nil) {
+		return acc
+	} else {
+		return xaAirSroaSpecParams(
+			alTail(specs),
+			alCons([]any{nth(2, alHead(specs)), nth(1, alHead(specs)), nil}, acc),
+		)
+	}
+}
+
+// Records the `h.const` symbol or fixnum operand of each destination of one block's instructions into `cvm`.
+func xaAirSroaCvInsts(insts any, i any, n any, cvm any) any {
+	if (i >= n) {
+		return cvm
+	} else {
+		ins := alVecRef(insts, i)
+		d0 := xaAirSroaDst1(ins)
+		args := xaAirInstArgs(ins)
+		a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
+		ok := ((!(d0 == nil)) &&
+			alEqual(alStr(xaAirInstOp(ins)), "h.const") &&
+			pairp(a0) &&
+			(alEq(alHead(a0), alSym("imm-sym")) || (!(xaAirSroaImmInt(a0) == nil))))
+		return xaAirSroaCvInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			func() any { if alTruthy(ok) { return alPut(cvm, d0, a0) }; return cvm }(),
+		)
+	}
+}
+
+// Symbol and fixnum constants of every `h.const` destination of a function.
+func xaAirSroaCvScan(blocks any, b any, nb any, cvm any) any {
+	if (b >= nb) {
+		return cvm
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirSroaCvScan(blocks, alWrap((b + 1)), nb, xaAirSroaCvInsts(insts, 0, alLen(insts), cvm))
+	}
+}
+
+// Constant immediate a field operand stands for (a symbol or fixnum immediate, or an `h.const` of one), or nil.
+func xaAirSroaOpConst(op any, cvm any) any {
+	tag := func() any { if pairp(op) { return alHead(op) }; return nil }()
+	if alEq(tag, alSym("var")) {
+		return alGet(cvm, nth(1, op))
+	} else if alEq(tag, alSym("imm-sym")) {
+		return op
+	} else if (!(xaAirSroaImmInt(op) == nil)) {
+		return op
+	} else {
+		return nil
+	}
+}
+
+// Adds the names one block defines (parameters and destinations) to the set `s`.
+func xaAirSroaDefsInsts(insts any, i any, n any, s any) any {
+	if (i >= n) {
+		return s
+	} else {
+		return xaAirSroaDefsInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			xaAirSroaDefsDsts(xaAirInstDsts(alVecRef(insts, i)), s),
+		)
+	}
+}
+
+// Adds the destination names of `ds` (or block parameters) to the set `s`.
+func xaAirSroaDefsDsts(ds any, s any) any {
+	if (ds == nil) {
+		return s
+	} else {
+		return xaAirSroaDefsDsts(alTail(ds), alPut(s, nth(0, alHead(ds)), true))
+	}
+}
+
+// Every SSA name the blocks define (rebuilt here because an inliner may leave the value table stale).
+func xaAirSroaDefnames(blocks any, b any, nb any, s any) any {
+	if (b >= nb) {
+		return s
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		return xaAirSroaDefnames(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			xaAirSroaDefsInsts(insts, 0, alLen(insts), xaAirSroaDefsDsts(xaAirBlkParams(blk), s)),
+		)
+	}
+}
+
+// Adds the terminator edges of `ops` leaving block `b` to `inc` as `target -> list of (b . args)`.
+func xaAirSroaIncEdges(ops any, b any, inc any) any {
+	if (ops == nil) {
+		return inc
+	} else {
+		op := alHead(ops)
+		tag := func() any { if pairp(op) { return alHead(op) }; return nil }()
+		if alEq(tag, alSym("blk-ref")) {
+			return xaAirSroaIncEdges(
+				alTail(ops),
+				b,
+				alPut(inc, nth(1, op), alCons(alCons(b, nth(2, op)), alGet(inc, nth(1, op)))),
 			)
-			dd := xaAirSroaPlanAliases(mapKeys(alHead(af)), ctx, good, map[any]any{}, map[any]any{})
-			tbl := []any{nth(0, t0), nth(1, t0), alHead(dd), alTail(dd)}
-			return xaAirOptRebuildFn(
-				fn,
-				xaAirSroaRwBlocks(blocks, 0, nb, nth(2, sv), nth(2, nth(1, sv)), tbl, nil),
+		} else if alEq(tag, alSym("sw-arm")) {
+			return xaAirSroaIncEdges(alCons(nth(2, op), alTail(ops)), b, inc)
+		} else {
+			return xaAirSroaIncEdges(alTail(ops), b, inc)
+		}
+	}
+}
+
+// Terminator edges into every block with their source block index.
+func xaAirSroaIncSrc(blocks any, b any, nb any, inc any) any {
+	if (b >= nb) {
+		return inc
+	} else {
+		return xaAirSroaIncSrc(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			xaAirSroaIncEdges(xaAirTermArgs(xaAirBlkTerm(alVecRef(blocks, b))), b, inc),
+		)
+	}
+}
+
+// True when every incoming edge `(src . args)` of `es` carries exactly `n` arguments.
+func xaAirSroaSrcLensP(es any, n any) any {
+	if (es == nil) {
+		return true
+	} else if (!(xaListLen(alTail(alHead(es))) == n)) {
+		return nil
+	} else {
+		return xaAirSroaSrcLensP(alTail(es), n)
+	}
+}
+
+// Adds the unaliased `val` parameters of one block to the candidates `cand` (name -> (block . index)).
+func xaAirSroaGcParams(ps any, j any, bname any, alias any, cand any) any {
+	if (ps == nil) {
+		return cand
+	} else {
+		nm := xaAirVParamName(alHead(ps))
+		return xaAirSroaGcParams(
+			alTail(ps),
+			alWrap((j + 1)),
+			bname,
+			alias,
+			func() any { if (alEqual(alStr(xaAirVParamType(alHead(ps))), "val") && (!(alHas(alias, nm)))) { return alPut(cand, nm, alCons(bname, j)) }; return cand }(),
+		)
+	}
+}
+
+// Candidate phi parameters: unaliased `val` parameters of blocks eligible for aliasing with uniform incoming edges.
+func xaAirSroaGcBlocks(blocks any, b any, nb any, inc any, badt any, alias any, cand any) any {
+	if (b >= nb) {
+		return cand
+	} else {
+		blk := alVecRef(blocks, b)
+		bname := xaAirBlkName(blk)
+		ps := xaAirBlkParams(blk)
+		es := alGet(inc, bname)
+		return xaAirSroaGcBlocks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			inc,
+			badt,
+			alias,
+			func() any {
+				if ((ps == nil) ||
+					(es == nil) ||
+					alHas(badt, bname) ||
+					(!(alTruthy(xaAirSroaSrcLensP(es, xaListLen(ps)))))) {
+					return cand
+				} else {
+					return xaAirSroaGcParams(ps, 0, bname, alias, cand)
+				}
+			}(),
+		)
+	}
+}
+
+// Class of an incoming argument of a candidate: 'param (a candidate), 'root (an alias of a discovered root), 'ext (a
+// variable passed by a source block of the set `ext-ok`, or by any block when it is `t`), or nil.
+func xaAirSroaArgClass(op any, src any, alias any, roots any, cand any, extOk any) any {
+	nm := xaAirSroaVname(op)
+	if (nm == nil) {
+		return nil
+	} else if alHas(cand, nm) {
+		return alSym("param")
+	} else if (alHas(alias, nm) && alHas(roots, alGet(alias, nm))) {
+		return alSym("root")
+	} else if ((!(extOk == nil)) && (alEq(extOk, true) || alHas(extOk, src))) {
+		return alSym("ext")
+	} else {
+		return nil
+	}
+}
+
+// True when argument `j` of every incoming edge of `es` classifies.
+func xaAirSroaGcArgsOk(es any, j any, alias any, roots any, cand any, extOk any) any {
+	if (es == nil) {
+		return true
+	} else if (xaAirSroaArgClass(nth(j, alTail(alHead(es))), alHead(alHead(es)), alias, roots, cand, extOk) == nil) {
+		return nil
+	} else {
+		return xaAirSroaGcArgsOk(alTail(es), j, alias, roots, cand, extOk)
+	}
+}
+
+// One greatest-fixed-point sweep dropping candidates with an unclassifiable incoming argument. Returns (cand . changed).
+func xaAirSroaGcSweep(names any, inc any, alias any, roots any, cand any, extOk any, chg any) any {
+	if (names == nil) {
+		return alCons(cand, chg)
+	} else {
+		pj := alGet(cand, alHead(names))
+		if ((pj == nil) ||
+			alTruthy(xaAirSroaGcArgsOk(alGet(inc, alHead(pj)), alTail(pj), alias, roots, cand, extOk))) {
+			return xaAirSroaGcSweep(alTail(names), inc, alias, roots, cand, extOk, chg)
+		} else {
+			return xaAirSroaGcSweep(alTail(names), inc, alias, roots, alDel(cand, alHead(names)), extOk, true)
+		}
+	}
+}
+
+// Coinductive candidate set: sweeps until stable, or no candidate when `fuel` runs out first.
+func xaAirSroaGcFix(names any, inc any, alias any, roots any, cand any, extOk any, fuel int64) any {
+	r := xaAirSroaGcSweep(names, inc, alias, roots, cand, extOk, nil)
+	if (!alTruthy(alTail(r))) {
+		return alHead(r)
+	} else if (fuel > 0) {
+		return xaAirSroaGcFix(names, inc, alias, roots, alHead(r), extOk, alWrap((fuel - 1)))
+	} else {
+		return map[any]any{}
+	}
+}
+
+// Appends `(p . q)` for every incoming argument `j` of `es` that names a candidate `q`.
+func xaAirSroaGcPairsEs(es any, j any, p any, cand any, acc any) any {
+	if (es == nil) {
+		return acc
+	} else {
+		q := xaAirSroaVname(nth(j, alTail(alHead(es))))
+		return xaAirSroaGcPairsEs(
+			alTail(es),
+			j,
+			p,
+			cand,
+			func() any { if ((!(q == nil)) && alHas(cand, q)) { return alCons(alCons(p, q), acc) }; return acc }(),
+		)
+	}
+}
+
+// Parameter flow pairs `(p . q)`: candidate `q` passed into candidate `p`.
+func xaAirSroaGcPairs(names any, inc any, cand any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		pj := alGet(cand, alHead(names))
+		return xaAirSroaGcPairs(
+			alTail(names),
+			inc,
+			cand,
+			func() any { if (pj == nil) { return acc }; return xaAirSroaGcPairsEs(alGet(inc, alHead(pj)), alTail(pj), alHead(names), cand, acc) }(),
+		)
+	}
+}
+
+// Initial component labels: the k-th name gets label k.
+func xaAirSroaLabInit(names any, k int64, lab any) any {
+	if (names == nil) {
+		return lab
+	} else {
+		return xaAirSroaLabInit(alTail(names), alWrap((k + 1)), alPut(lab, alHead(names), k))
+	}
+}
+
+// One label sweep: both ends of each pair take the smaller label. Returns (lab . changed).
+func xaAirSroaLabSweep(pairs any, lab any, chg any) any {
+	if (pairs == nil) {
+		return alCons(lab, chg)
+	} else {
+		p := alHead(alHead(pairs))
+		q := alTail(alHead(pairs))
+		a := alGet(lab, p)
+		b := alGet(lab, q)
+		if (a == b) {
+			return xaAirSroaLabSweep(alTail(pairs), lab, chg)
+		} else if (a < b) {
+			return xaAirSroaLabSweep(alTail(pairs), alPut(lab, q, a), true)
+		} else {
+			return xaAirSroaLabSweep(alTail(pairs), alPut(lab, p, b), true)
+		}
+	}
+}
+
+// Connected-component labels of the flow pairs (bounded sweeps; an unconverged split only forms smaller groups).
+func xaAirSroaLabFix(pairs any, lab any, fuel int64) any {
+	r := xaAirSroaLabSweep(pairs, lab, nil)
+	if (alTruthy(alTail(r)) && (fuel > 0)) {
+		return xaAirSroaLabFix(pairs, alHead(r), alWrap((fuel - 1)))
+	} else {
+		return alHead(r)
+	}
+}
+
+// Surviving candidates grouped by label: label -> list of names.
+func xaAirSroaLabGroups(names any, lab any, cand any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else if (!(alHas(cand, alHead(names)))) {
+		return xaAirSroaLabGroups(alTail(names), lab, cand, acc)
+	} else {
+		l := alGet(lab, alHead(names))
+		return xaAirSroaLabGroups(
+			alTail(names),
+			lab,
+			cand,
+			alPut(acc, l, alCons(alHead(names), alGet(acc, l))),
+		)
+	}
+}
+
+// Feeding roots of argument `j` of the edges `es` (a set) and whether an entry value feeds it. Returns (fs . ext).
+func xaAirSroaGfEs(es any, j any, alias any, roots any, cand any, fs any, ext any) any {
+	if (es == nil) {
+		return alCons(fs, ext)
+	} else {
+		op := nth(j, alTail(alHead(es)))
+		cl := xaAirSroaArgClass(op, alHead(alHead(es)), alias, roots, cand, true)
+		return xaAirSroaGfEs(
+			alTail(es),
+			j,
+			alias,
+			roots,
+			cand,
+			func() any { if alEq(cl, alSym("root")) { return alPut(fs, alGet(alias, xaAirSroaVname(op)), true) }; return fs }(),
+			alOr(ext, func() any { return alEq(cl, alSym("ext")) }),
+		)
+	}
+}
+
+// Feeding roots and entry-value flag of the parameters `ps` of one group. Returns (fs . ext).
+func xaAirSroaGf(ps any, inc any, alias any, roots any, cand any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		pj := alGet(cand, alHead(ps))
+		return xaAirSroaGf(
+			alTail(ps),
+			inc,
+			alias,
+			roots,
+			cand,
+			xaAirSroaGfEs(alGet(inc, alHead(pj)), alTail(pj), alias, roots, cand, alHead(acc), alTail(acc)),
+		)
+	}
+}
+
+// True when every slot of `keys` has the same type in slot maps `a` and `b`.
+func xaAirSroaSlotsMatch(keys any, a any, b any) any {
+	if (keys == nil) {
+		return true
+	} else if (!(alHas(b, alHead(keys)) &&
+		alEqual(alHead(alGet(a, alHead(keys))), alHead(alGet(b, alHead(keys)))))) {
+		return nil
+	} else {
+		return xaAirSroaSlotsMatch(alTail(keys), a, b)
+	}
+}
+
+// True when every feeding root of `fs` has the kind, pointer tag, header and slot layout of `r0`.
+func xaAirSroaShapesOk(fs any, roots any, r0 any) any {
+	if (fs == nil) {
+		return true
+	} else {
+		r := alGet(roots, alHead(fs))
+		return alAnd(
+			alEqual(xaAirSroaRKind(r), xaAirSroaRKind(r0)),
+			func() any {
+				return alAnd(
+					alEqual(xaAirSroaRTag(r), xaAirSroaRTag(r0)),
+					func() any {
+						return alAnd(
+							alEqual(xaAirSroaRHdr(r), xaAirSroaRHdr(r0)),
+							func() any {
+								return alAnd(
+									(alLen(xaAirSroaRSlots(r)) == alLen(xaAirSroaRSlots(r0))),
+									func() any {
+										return alAnd(
+											xaAirSroaSlotsMatch(mapKeys(xaAirSroaRSlots(r0)), xaAirSroaRSlots(r0), xaAirSroaRSlots(r)),
+											func() any {
+												return xaAirSroaShapesOk(alTail(fs), roots, r0)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Constant of slot `k` agreed on by every feeding root of `fs`, or nil.
+func xaAirSroaSlotConst(fs any, roots any, k any, cvm any, c any) any {
+	if (fs == nil) {
+		return c
+	} else {
+		x := xaAirSroaOpConst(alTail(alGet(xaAirSroaRSlots(alGet(roots, alHead(fs))), k)), cvm)
+		if ((x == nil) || ((!(c == nil)) && (!(alEqual(x, c))))) {
+			return nil
+		} else {
+			return xaAirSroaSlotConst(alTail(fs), roots, k, cvm, x)
+		}
+	}
+}
+
+// Splits the slots of the group shape into `(consts . fields)`: consts maps a slot to `(type . immediate)`, fields lists
+// the varying `(slot . type)` in slot order.
+func xaAirSroaSlotSplit(keys any, r0 any, fs any, roots any, cvm any, consts any, fields any) any {
+	if (keys == nil) {
+		return alCons(consts, reverse(fields))
+	} else {
+		k := alHead(keys)
+		ty := alHead(alGet(xaAirSroaRSlots(r0), k))
+		c := xaAirSroaSlotConst(fs, roots, k, cvm, nil)
+		if (c == nil) {
+			return xaAirSroaSlotSplit(alTail(keys), r0, fs, roots, cvm, consts, alCons(alCons(k, ty), fields))
+		} else {
+			return xaAirSroaSlotSplit(alTail(keys), r0, fs, roots, cvm, alPut(consts, k, alCons(ty, c)), fields)
+		}
+	}
+}
+
+// True when block `bname` lies on a CFG cycle (it is reachable from one of its successors).
+func xaAirSroaOnCycleP(bname any, blocks any, blkidx any) any {
+	bi := alGet(blkidx, bname)
+	return ((!(bi == nil)) &&
+		alHas(xaAirSroaReach(
+			xaAirSroaSuccNames(alVecRef(blocks, bi), map[any]any{}),
+			blocks,
+			blkidx,
+			map[any]any{},
+			map[any]any{},
+		), bname))
+}
+
+// True when some parameter of `ps` belongs to a block on a CFG cycle (the group is loop-carried).
+func xaAirSroaLoopGrpP(ps any, cand any, blocks any, blkidx any) any {
+	if (ps == nil) {
+		return nil
+	} else if alTruthy(xaAirSroaOnCycleP(alHead(alGet(cand, alHead(ps))), blocks, blkidx)) {
+		return true
+	} else {
+		return xaAirSroaLoopGrpP(alTail(ps), cand, blocks, blkidx)
+	}
+}
+
+// One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root, a
+// parameter on a CFG cycle, or (unless `ext-ok`) with an entry value feeding it.
+func xaAirSroaMkGroup(ps any, bx any, inc any, alias any, roots any, cand any, cvm any, extOk any) any {
+	fe := xaAirSroaGf(ps, inc, alias, roots, cand, alCons(map[any]any{}, nil))
+	fs := mapKeys(alHead(fe))
+	r0 := func() any { if (fs == nil) { return nil }; return alGet(roots, alHead(fs)) }()
+	if ((r0 == nil) ||
+		(alTruthy(alTail(fe)) && (!alTruthy(extOk))) ||
+		(!(alTruthy(xaAirSroaShapesOk(fs, roots, r0)))) ||
+		(!(alTruthy(xaAirSroaLoopGrpP(ps, cand, alHead(bx), alTail(bx)))))) {
+		return nil
+	} else {
+		sp := func() any { if alEqual(xaAirSroaRKind(r0), "pair") { return alCons(map[any]any{}, []any{alCons(-1, "val"), alCons(-2, "val")}) }; return xaAirSroaSlotSplit(mapKeys(xaAirSroaRSlots(r0)), r0, fs, roots, cvm, map[any]any{}, nil) }()
+		if (xaListLen(alTail(sp)) > 16) {
+			return nil
+		} else {
+			return []any{ps, fs, alTail(sp), alHead(sp), r0, alTail(fe)}
+		}
+	}
+}
+
+// Builds the groups of every component label of `labs`.
+func xaAirSroaMkGroups(labs any, gm any, bx any, inc any, alias any, roots any, cand any, cvm any, extOk any, acc any) any {
+	if (labs == nil) {
+		return acc
+	} else {
+		g := xaAirSroaMkGroup(alGet(gm, alHead(labs)), bx, inc, alias, roots, cand, cvm, extOk)
+		return xaAirSroaMkGroups(
+			alTail(labs),
+			gm,
+			bx,
+			inc,
+			alias,
+			roots,
+			cand,
+			cvm,
+			extOk,
+			func() any { if (g == nil) { return acc }; return alCons(g, acc) }(),
+		)
+	}
+}
+
+// Phi groups of a function: candidate parameters every incoming edge feeds with a root alias or another candidate
+// (greatest fixed point), split into connected components. Returns `(cand . groups)`.
+func xaAirSroaGroups(blocks any, nb any, inc any, badt any, alias any, roots any, cvm any, extOk any) any {
+	cand0 := xaAirSroaGcBlocks(blocks, 0, nb, inc, badt, alias, map[any]any{})
+	names := mapKeys(cand0)
+	n := alWrap((xaListLen(names) + 1))
+	if (names == nil) {
+		return alCons(cand0, nil)
+	} else {
+		cand := xaAirSroaGcFix(names, inc, alias, roots, cand0, extOk, n)
+		pairs := xaAirSroaGcPairs(names, inc, cand, nil)
+		lab := xaAirSroaLabFix(pairs, xaAirSroaLabInit(names, 0, map[any]any{}), n)
+		gm := xaAirSroaLabGroups(names, lab, cand, map[any]any{})
+		return alCons(cand, xaAirSroaMkGroups(
+			mapKeys(gm),
+			gm,
+			alCons(blocks, xaAirSroaBlkidx(blocks, 0, nb, map[any]any{})),
+			inc,
+			alias,
+			roots,
+			cand,
+			cvm,
+			extOk,
+			nil,
+		))
+	}
+}
+
+// Field specs `((slot type name) ...)` of group parameter `p` with fresh names. Returns (specs . taken).
+func xaAirSroaFnames(fields any, p any, vt any, taken any, k int64, acc any) any {
+	if (fields == nil) {
+		return alCons(reverse(acc), taken)
+	} else {
+		nm := xaAirOptLicmFresh(p, "_sr", k, vt, taken)
+		return xaAirSroaFnames(
+			alTail(fields),
+			p,
+			vt,
+			alPut(taken, nm, true),
+			alWrap((k + 1)),
+			alCons([]any{alHead(alHead(fields)), alTail(alHead(fields)), nm}, acc),
+		)
+	}
+}
+
+// Slot map of a group parameter's root record: the constants plus one field variable per spec.
+func xaAirSroaSpecSlots(specs any, slots any) any {
+	if (specs == nil) {
+		return slots
+	} else {
+		return xaAirSroaSpecSlots(
+			alTail(specs),
+			alPut(slots, nth(0, alHead(specs)), alCons(nth(1, alHead(specs)), []any{alSym("var"), nth(2, alHead(specs))})),
+		)
+	}
+}
+
+// Root record of a group parameter: the group shape read through its field variables (no defining instruction).
+func xaAirSroaPseudoRoot(r0 any, consts any, specs any) any {
+	if alEqual(xaAirSroaRKind(r0), "pair") {
+		return xaAirSroaMkRoot(
+			"pair",
+			1,
+			nil,
+			map[any]any{},
+			[]any{[]any{alSym("var"), nth(2, nth(0, specs))}, []any{alSym("var"), nth(2, nth(1, specs))}},
+			nil,
+			nil,
+			nil,
+		)
+	} else {
+		return xaAirSroaMkRoot(
+			xaAirSroaRKind(r0),
+			xaAirSroaRTag(r0),
+			xaAirSroaRHdr(r0),
+			xaAirSroaSpecSlots(specs, consts),
+			nil,
+			nil,
+			nil,
+			nil,
+		)
+	}
+}
+
+// Adds the parameters of group `g` (number `gid`) to the extension `(roots names gmap gfeed gmem psplit taken)`.
+func xaAirSroaGxParams(ps any, g any, gid any, cand any, vt any, gx any) any {
+	if (ps == nil) {
+		return gx
+	} else {
+		p := alHead(ps)
+		fr := xaAirSroaFnames(nth(2, g), p, vt, nth(6, gx), 0, nil)
+		pj := alGet(cand, p)
+		return xaAirSroaGxParams(
+			alTail(ps),
+			g,
+			gid,
+			cand,
+			vt,
+			[]any{
+				alPut(nth(0, gx), p, xaAirSroaPseudoRoot(nth(4, g), nth(3, g), alHead(fr))),
+				alCons(p, nth(1, gx)),
+				alPut(nth(2, gx), p, gid),
+				nth(3, gx),
+				nth(4, gx),
+				alCons([]any{p, alHead(pj), alTail(pj), alHead(fr)}, nth(5, gx)),
+				alTail(fr),
+			},
+		)
+	}
+}
+
+// Records group `gid` as a group of each feeding root of `fs`.
+func xaAirSroaGxFeed(fs any, gid any, gfeed any) any {
+	if (fs == nil) {
+		return gfeed
+	} else {
+		return xaAirSroaGxFeed(
+			alTail(fs),
+			gid,
+			alPut(gfeed, alHead(fs), alCons(gid, alGet(gfeed, alHead(fs)))),
+		)
+	}
+}
+
+// Adds every group of `gs` to the extension.
+func xaAirSroaGxLoop(gs any, gid int64, cand any, vt any, gx any) any {
+	if (gs == nil) {
+		return gx
+	} else {
+		g := alHead(gs)
+		gx1 := xaAirSroaGxParams(nth(0, g), g, gid, cand, vt, gx)
+		return xaAirSroaGxLoop(
+			alTail(gs),
+			alWrap((gid + 1)),
+			cand,
+			vt,
+			[]any{
+				nth(0, gx1),
+				nth(1, gx1),
+				nth(2, gx1),
+				xaAirSroaGxFeed(nth(1, g), gid, nth(3, gx1)),
+				alPut(nth(4, gx1), gid, alCons(nth(0, g), nth(1, g))),
+				nth(5, gx1),
+				nth(6, gx1),
+			},
+		)
+	}
+}
+
+// Phi-group extension of the discovered roots: `(roots names gmap gfeed gmem psplit taken)`, where group parameters
+// become roots of their own read through fresh field variables.
+func xaAirSroaGx(blocks any, nb any, cfg any, alias any, disc any) any {
+	gr := xaAirSroaGroups(
+		blocks,
+		nb,
+		xaAirSroaIncSrc(blocks, 0, nb, map[any]any{}),
+		alTail(cfg),
+		alias,
+		nth(0, disc),
+		xaAirSroaCvScan(blocks, 0, nb, map[any]any{}),
+		nil,
+	)
+	gx0 := []any{
+		nth(0, disc),
+		nth(1, disc),
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+		nil,
+		map[any]any{},
+	}
+	if (alTail(gr) == nil) {
+		return gx0
+	} else {
+		return xaAirSroaGxLoop(alTail(gr), 0, alHead(gr), xaAirSroaDefnames(blocks, 0, nb, map[any]any{}), gx0)
+	}
+}
+
+// Gives a function whose entry block is a loop header a fresh parameter-passing entry block (`fn` when it is not).
+func xaAirSroaEntrySplit(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	inc := alHead(xaAirSroaCfgLoop(blocks, 0, nb, map[any]any{}, map[any]any{}))
+	if (!(alHas(inc, xaAirBlkName(alVecRef(blocks, 0))))) {
+		return fn
+	} else {
+		return xaAirOptRebuildFn(
+			fn,
+			xaAirListToVec(
+				xaAirOptLicmEntryPre(
+					xaAirOptLicmVecToList(blocks, alWrap((nb - 1)), nil),
+					nil,
+					xaAirSroaBlkidx(blocks, 0, nb, map[any]any{}),
+					xaAirSroaDefnames(blocks, 0, nb, map[any]any{}),
+				),
+			),
+		)
+	}
+}
+
+// Versioned group parameters of the groups `gs` fed by an entry value: block name -> (index -> group).
+func xaAirSroaVpMap(gs any, cand any, vp any) any {
+	if (gs == nil) {
+		return vp
+	} else {
+		return xaAirSroaVpMap(
+			alTail(gs),
+			cand,
+			func() any { if alTruthy(nth(5, alHead(gs))) { return xaAirSroaVpParams(nth(0, alHead(gs)), alHead(gs), cand, vp) }; return vp }(),
+		)
+	}
+}
+
+// Adds each parameter of group `g` to the versioning map.
+func xaAirSroaVpParams(ps any, g any, cand any, vp any) any {
+	if (ps == nil) {
+		return vp
+	} else {
+		pj := alGet(cand, alHead(ps))
+		m := alGet(vp, alHead(pj))
+		return xaAirSroaVpParams(
+			alTail(ps),
+			g,
+			cand,
+			alPut(vp, alHead(pj), alPut(func() any { if (m == nil) { return map[any]any{} }; return m }(), alTail(pj), g)),
+		)
+	}
+}
+
+// Versioning plan `(vp alias roots tails)` of a function, or nil when no group needs a guard or the function has
+// handlers or instruction-level block targets. Unknown values may enter from the entry block or from the
+// tail of an earlier version guard (`tails`: block index -> failure edge).
+func xaAirSroaVplan(fn any, tailsOk any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	disc := xaAirSroaDiscover(blocks, nb)
+	cfg := xaAirSroaCfgLoop(blocks, 0, nb, map[any]any{}, map[any]any{})
+	if ((nth(1, disc) == nil) || (!(alLen(alTail(cfg)) == 1))) {
+		return nil
+	} else {
+		af := xaAirSroaAliasFix(
+			blocks,
+			alHead(cfg),
+			alTail(cfg),
+			nth(2, disc),
+			xaAirSroaSeedAlias(nth(1, disc), map[any]any{}),
+			map[any]any{},
+			8,
+		)
+		inc := xaAirSroaIncSrc(blocks, 0, nb, map[any]any{})
+		tails := func() any { if alTruthy(tailsOk) { return xaAirSroaVgTails(blocks, 1, nb, inc, map[any]any{}) }; return map[any]any{} }()
+		gr := xaAirSroaGroups(
+			blocks,
+			nb,
+			inc,
+			alTail(cfg),
+			alHead(af),
+			nth(0, disc),
+			xaAirSroaCvScan(blocks, 0, nb, map[any]any{}),
+			alPut(tails, 0, true),
+		)
+		vp := xaAirSroaVpMap(alTail(gr), alHead(gr), map[any]any{})
+		if (alLen(vp) == 0) {
+			return nil
+		} else {
+			return []any{vp, alHead(af), nth(0, disc), tails}
+		}
+	}
+}
+
+// True when every instruction of `insts` is a side-effect-free guard or copy operation of a version guard chain.
+func xaAirSroaVgPureP(insts any, i int64, n int64) any {
+	if (i >= n) {
+		return true
+	} else {
+		op := alStr(xaAirInstOp(alVecRef(insts, i)))
+		return alAnd(
+			(alEqual(op, "l.load") ||
+				alEqual(op, "h.refine") ||
+				alEqual(op, "h.is") ||
+				alEqual(op, "h.const") ||
+				alEqual(op, "h.car") ||
+				alEqual(op, "h.cdr") ||
+				alEqual(op, "l.eq") ||
+				alEqual(op, "h.eq") ||
+				alEqual(op, "l.alloc") ||
+				alEqual(op, "l.store") ||
+				alEqual(op, "l.tag") ||
+				alEqual(op, "h.cons") ||
+				alEqual(op, "h.vec.new") ||
+				alEqual(op, "l.add")),
+			func() any {
+				return xaAirSroaVgPureP(insts, alWrap((i + 1)), n)
+			},
+		)
+	}
+}
+
+// Failure edge of a version guard tail: block `b` named `sroa_vg*` ending in a jump, with one predecessor ending in a
+// guard `br` to it, both holding only guard and copy instructions. Returns the failure edge or nil.
+func xaAirSroaVgTail(blocks any, b any, inc any) any {
+	blk := alVecRef(blocks, b)
+	bn := xaAirBlkName(blk)
+	es := alGet(inc, bn)
+	pb := func() any { if (pairp(es) && (alTail(es) == nil)) { return alVecRef(blocks, alHead(alHead(es))) }; return nil }()
+	pt := func() any { if (pb == nil) { return nil }; return xaAirBlkTerm(pb) }()
+	pa := func() any { if (pt == nil) { return nil }; return xaAirTermArgs(pt) }()
+	if ((alLen(bn) > 7) &&
+		alEqual(alSub(bn, 0, 7), "sroa_vg") &&
+		alEqual(alStr(xaAirTermOp(xaAirBlkTerm(blk))), "jump") &&
+		(!(pt == nil)) &&
+		alEqual(alStr(xaAirTermOp(pt)), "br") &&
+		(xaListLen(pa) == 3) &&
+		alEqual(nth(1, nth(1, pa)), bn) &&
+		alEq(xaAirVOpTag(nth(2, pa)), alSym("blk-ref")) &&
+		(!(alEqual(nth(1, nth(2, pa)), bn))) &&
+		alTruthy(xaAirSroaVgPureP(xaAirBlkInsts(blk), 0, alLen(xaAirBlkInsts(blk)))) &&
+		alTruthy(xaAirSroaVgPureP(xaAirBlkInsts(pb), 0, alLen(xaAirBlkInsts(pb))))) {
+		return nth(2, pa)
+	} else {
+		return nil
+	}
+}
+
+// Version guard tails of blocks `b`..: block index -> failure edge.
+func xaAirSroaVgTails(blocks any, b any, nb any, inc any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		f := xaAirSroaVgTail(blocks, b, inc)
+		return xaAirSroaVgTails(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			inc,
+			func() any { if (f == nil) { return acc }; return alPut(acc, b, f) }(),
+		)
+	}
+}
+
+// Second chance for a function the plain round left unchanged: versions its loops whose phi groups an unknown entry
+// value also feeds, kept only when SROA then replaces every guard-built copy.
+func xaAirSroaVersionTry(fn any, tailsOk any) any {
+	d := xaAirSroaDiscover(xaAirFnBlocks(fn), alLen(xaAirFnBlocks(fn)))
+	if (nth(1, d) == nil) {
+		return fn
+	} else {
+		fn1 := xaAirSroaEntrySplit(fn)
+		vx := xaAirSroaVplan(fn1, tailsOk)
+		if (vx == nil) {
+			return fn
+		} else {
+			b1 := xaAirFnBlocks(fn1)
+			full := xaAirSroaVeAnyP(xaAirTermArgs(xaAirBlkTerm(alVecRef(b1, 0))), vx)
+			vr := func() any {
+				if (!alTruthy(full)) {
+					return xaAirSroaChainExtend(fn1, vx)
+				} else if (xaAirSroaNInsts(b1, 0, alLen(b1), 0) <= 400) {
+					return xaAirSroaVersion(fn1, vx)
+				} else {
+					return nil
+				}
+			}()
+			r := func() any { if (vr == nil) { return fn }; return xaAirSroaRoundCore(alHead(vr)) }()
+			bs := xaAirFnBlocks(r)
+			if ((!(vr == nil)) &&
+				(!(alEq(r, alHead(vr)))) &&
+				(!(alTruthy(xaAirSroaAnyInP(alTail(vr), xaAirSroaDefnames(bs, 0, alLen(bs), map[any]any{})))))) {
+				return r
+			} else {
+				return fn
+			}
+		}
+	}
+}
+
+// Names an instruction list defines, pushed onto `acc`.
+func xaAirSroaInstsDefs(insts any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirSroaInstsDefs(
+			insts,
+			alWrap((i + 1)),
+			n,
+			xaAirSroaDstNames(xaAirInstDsts(alVecRef(insts, i)), acc),
+		)
+	}
+}
+
+// Destination (or parameter) names of `ds`, pushed onto `acc`.
+func xaAirSroaDstNames(ds any, acc any) any {
+	if (ds == nil) {
+		return acc
+	} else {
+		return xaAirSroaDstNames(alTail(ds), alCons(nth(0, alHead(ds)), acc))
+	}
+}
+
+// Renaming map entries `name -> (var fresh)` for the names `ns`. Returns (vm . taken).
+func xaAirSroaClNames(ns any, vt any, vm any, taken any) any {
+	if (ns == nil) {
+		return alCons(vm, taken)
+	} else {
+		nn := xaAirOptLicmFresh(alHead(ns), "_ov", 0, vt, taken)
+		return xaAirSroaClNames(
+			alTail(ns),
+			vt,
+			alPut(vm, alHead(ns), []any{alSym("var"), nn}),
+			alPut(taken, nn, true),
+		)
+	}
+}
+
+// Clone maps of blocks `b`.. (block and SSA names to fresh `_ov` names). Returns (vm bm bi taken).
+func xaAirSroaClMaps(blocks any, b any, nb any, vt any, bi any, vm any, bm any, taken any) any {
+	if (b >= nb) {
+		return []any{vm, bm, bi, taken}
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		bn := xaAirOptLicmFreshBlk(alCat(xaAirBlkName(blk), "_ov"), 0, bi)
+		r := xaAirSroaClNames(
+			xaAirSroaInstsDefs(insts, 0, alLen(insts), xaAirSroaDstNames(xaAirBlkParams(blk), nil)),
+			vt,
+			vm,
+			taken,
+		)
+		return xaAirSroaClMaps(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			vt,
+			alPut(bi, bn, true),
+			alHead(r),
+			alPut(bm, xaAirBlkName(blk), bn),
+			alTail(r),
+		)
+	}
+}
+
+// Variable operands renamed through `vm`.
+func xaAirSroaClVars(ops any, vm any, acc any) any {
+	if (ops == nil) {
+		return reverse(acc)
+	} else {
+		r := func() any { if alEq(xaAirVOpTag(alHead(ops)), alSym("var")) { return alGet(vm, nth(1, alHead(ops))) }; return nil }()
+		return xaAirSroaClVars(
+			alTail(ops),
+			vm,
+			alCons(func() any { if (r == nil) { return alHead(ops) }; return r }(), acc),
+		)
+	}
+}
+
+// Block reference retargeted through `bm` with renamed arguments.
+func xaAirSroaClRef(op any, vm any, bm any) any {
+	n := alGet(bm, nth(1, op))
+	return []any{
+		alSym("blk-ref"),
+		func() any { if (n == nil) { return nth(1, op) }; return n }(),
+		xaAirSroaClVars(nth(2, op), vm, nil),
+	}
+}
+
+// Operands renamed through the clone maps (block references and switch arms included).
+func xaAirSroaClOps(ops any, vm any, bm any, acc any) any {
+	if (ops == nil) {
+		return reverse(acc)
+	} else {
+		op := alHead(ops)
+		tag := func() any { if pairp(op) { return alHead(op) }; return nil }()
+		return xaAirSroaClOps(
+			alTail(ops),
+			vm,
+			bm,
+			alCons(func() any {
+				if alEq(tag, alSym("var")) {
+					return alHead(xaAirSroaClVars([]any{op}, vm, nil))
+				} else if alEq(tag, alSym("blk-ref")) {
+					return xaAirSroaClRef(op, vm, bm)
+				} else if (alEq(tag, alSym("sw-arm")) && alEq(xaAirVOpTag(nth(2, op)), alSym("blk-ref"))) {
+					return []any{alSym("sw-arm"), nth(1, op), xaAirSroaClRef(nth(2, op), vm, bm)}
+				} else {
+					return op
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Renamed destinations or parameters: the name from `vm`, the type and the facts (`len-of` renamed) kept.
+func xaAirSroaClDsts(ds any, vm any, acc any) any {
+	if (ds == nil) {
+		return reverse(acc)
+	} else {
+		d := alHead(ds)
+		nn := nth(1, alGet(vm, nth(0, d)))
+		rest := func() any { if (pairp(alTail(d)) && pairp(alTail(alTail(d)))) { return []any{nth(1, d), xaAirSroaFacts(nth(2, d), vm, map[any]any{}, nil)} }; return alTail(d) }()
+		return xaAirSroaClDsts(alTail(ds), vm, alCons(alCons(nn, rest), acc))
+	}
+}
+
+// Renamed copy of an instruction vector.
+func xaAirSroaClInsts(insts any, i any, n any, vm any, bm any, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		ins := alVecRef(insts, i)
+		return xaAirSroaClInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			vm,
+			bm,
+			alCons(xaAirMkInst(
+				xaAirSroaClDsts(xaAirInstDsts(ins), vm, nil),
+				xaAirInstOp(ins),
+				xaAirSroaClOps(xaAirInstArgs(ins), vm, bm, nil),
+				xaAirSroaFacts(xaAirInstFacts(ins), vm, map[any]any{}, nil),
+				xaAirInstSrc(ins),
+				xaAirInstAttrs(ins),
+			), acc),
+		)
+	}
+}
+
+// Renamed copies of blocks `b`.. (the original loop version a failed entry guard runs).
+func xaAirSroaClBlocks(blocks any, b any, nb any, vm any, bm any, acc any) any {
+	if (b >= nb) {
+		return reverse(acc)
+	} else {
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		insts := xaAirBlkInsts(blk)
+		return xaAirSroaClBlocks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			vm,
+			bm,
+			alCons(xaAirMkBlk(
+				-1,
+				alGet(bm, xaAirBlkName(blk)),
+				xaAirSroaClDsts(xaAirBlkParams(blk), vm, nil),
+				xaAirSroaClInsts(insts, 0, alLen(insts), vm, bm, nil),
+				xaAirMkTerm(
+					xaAirTermOp(term),
+					xaAirSroaClOps(xaAirTermArgs(term), vm, bm, nil),
+					xaAirTermSrc(term),
+					xaAirTermAttrs(term),
+				),
+				xaAirBlkAttrs(blk),
+			), acc),
+		)
+	}
+}
+
+// Guard builder state `(vt taken bi cnt blocks records cur-name cur-insts)`: fresh SSA name `<base><n>`.
+func xaAirSroaVgFresh(base any, st any) any {
+	nm := xaAirOptLicmFresh(base, "", nth(3, st), nth(0, st), nth(1, st))
+	return alCons(nm, []any{
+		nth(0, st),
+		alPut(nth(1, st), nm, true),
+		nth(2, st),
+		alWrap((nth(3, st) + 1)),
+		nth(4, st),
+		nth(5, st),
+		nth(6, st),
+		nth(7, st),
+	})
+}
+
+// Fresh guard block name; returns (name . st).
+func xaAirSroaVgFreshBlk(st any) any {
+	nm := xaAirOptLicmFreshBlk("sroa_vg", nth(3, st), nth(2, st))
+	return alCons(nm, []any{
+		nth(0, st),
+		nth(1, st),
+		alPut(nth(2, st), nm, true),
+		alWrap((nth(3, st) + 1)),
+		nth(4, st),
+		nth(5, st),
+		nth(6, st),
+		nth(7, st),
+	})
+}
+
+// Appends an instruction to the current guard block.
+func xaAirSroaVgEmit(ins any, st any) any {
+	return []any{
+		nth(0, st),
+		nth(1, st),
+		nth(2, st),
+		nth(3, st),
+		nth(4, st),
+		nth(5, st),
+		nth(6, st),
+		alCons(ins, nth(7, st)),
+	}
+}
+
+// Emits `(= (<fresh> ty) (op args...))`; returns (var . st).
+func xaAirSroaVgDef(base any, ty any, op any, args any, st any) any {
+	nr := xaAirSroaVgFresh(base, st)
+	return alCons([]any{alSym("var"), alHead(nr)}, xaAirSroaVgEmit(xaAirMkInst([]any{[]any{alHead(nr), ty}}, op, args, nil, nil, nil), alTail(nr)))
+}
+
+// Ends the current guard block with `term` and opens block `next` (nil for none).
+func xaAirSroaVgClose(term any, next any, st any) any {
+	blk := xaAirMkBlk(-1, nth(6, st), nil, xaAirListToVec(reverse(nth(7, st))), term, nil)
+	return []any{
+		nth(0, st),
+		nth(1, st),
+		nth(2, st),
+		nth(3, st),
+		alCons(blk, nth(4, st)),
+		nth(5, st),
+		next,
+		nil,
+	}
+}
+
+// Ends the current guard block with `br cnd next fail` and continues in a fresh block `next`.
+func xaAirSroaVgBr(cnd any, fail any, st any) any {
+	nr := xaAirSroaVgFreshBlk(st)
+	return xaAirSroaVgClose(
+		xaAirMkTerm("br", []any{cnd, []any{alSym("blk-ref"), alHead(nr), nil}, fail}, nil, nil),
+		alHead(nr),
+		alTail(nr),
+	)
+}
+
+// Emits one equality check per constant slot of `keys` on the refined entry value `ur`, failing to `fail`.
+func xaAirSroaVgConsts(keys any, consts any, ur any, fail any, st any) any {
+	if (keys == nil) {
+		return st
+	} else {
+		c := alGet(consts, alHead(keys))
+		ty := alHead(c)
+		x := xaAirSroaVgDef(
+			"sroa_vf",
+			ty,
+			"l.load",
+			[]any{[]any{alSym("imm-type"), ty}, ur, []any{alSym("imm-i"), alHead(keys)}},
+			st,
+		)
+		e := func() any {
+			if alEqual(ty, "val") {
+				y := xaAirSroaVgDef("sroa_vc", "val", "h.const", []any{alTail(c)}, alTail(x))
+				return xaAirSroaVgDef("sroa_vk", "b1", "h.eq", []any{alHead(x), alHead(y)}, alTail(y))
+			} else {
+				return xaAirSroaVgDef("sroa_vk", "b1", "l.eq", []any{alHead(x), alTail(c)}, alTail(x))
+			}
+		}()
+		return xaAirSroaVgConsts(alTail(keys), consts, ur, fail, xaAirSroaVgBr(alHead(e), fail, alTail(e)))
+	}
+}
+
+// Loads the varying fields of the refined entry value `ur`. Returns (slot -> (type . var) . st).
+func xaAirSroaVgLoads(fields any, ur any, st any, vals any) any {
+	if (fields == nil) {
+		return alCons(vals, st)
+	} else {
+		k := alHead(alHead(fields))
+		ty := alTail(alHead(fields))
+		x := xaAirSroaVgDef(
+			"sroa_vf",
+			ty,
+			"l.load",
+			[]any{[]any{alSym("imm-type"), ty}, ur, []any{alSym("imm-i"), k}},
+			st,
+		)
+		return xaAirSroaVgLoads(alTail(fields), ur, alTail(x), alPut(vals, k, alCons(ty, alHead(x))))
+	}
+}
+
+// Operand `(type . op)` of slot `k` for the copy: a loaded field, an `h.const` of a `val` constant or the immediate.
+func xaAirSroaVgSlotOp(k any, vals any, consts any, st any) any {
+	v := alGet(vals, k)
+	c := alGet(consts, k)
+	if (!(v == nil)) {
+		return alCons(v, st)
+	} else if alEqual(alHead(c), "val") {
+		r := xaAirSroaVgDef("sroa_vc", "val", "h.const", []any{alTail(c)}, st)
+		return alCons(alCons("val", alHead(r)), alTail(r))
+	} else {
+		return alCons(c, st)
+	}
+}
+
+// Emits the initializing stores of a raw copy `p` for the slots `keys`.
+func xaAirSroaVgStores(keys any, p any, vals any, consts any, st any) any {
+	if (keys == nil) {
+		return st
+	} else {
+		o := xaAirSroaVgSlotOp(alHead(keys), vals, consts, st)
+		return xaAirSroaVgStores(
+			alTail(keys),
+			p,
+			vals,
+			consts,
+			xaAirSroaVgEmit(
+				xaAirMkInst(
+					nil,
+					"l.store",
+					[]any{
+						[]any{alSym("imm-type"), alHead(alHead(o))},
+						p,
+						[]any{alSym("imm-i"), alWrap((alHead(keys) + 5))},
+						alTail(alHead(o)),
+					},
+					nil,
+					nil,
+					nil,
+				),
+				alTail(o),
+			),
+		)
+	}
+}
+
+// Emits the elements `k`.. of a boxed vector copy and the `h.vec.new`. Returns (var . st).
+func xaAirSroaVgVec(n any, k any, vals any, consts any, st any, acc any) any {
+	if (k >= n) {
+		return xaAirSroaVgDef("sroa_vr", "val", "h.vec.new", reverse(acc), st)
+	} else {
+		o := xaAirSroaVgSlotOp(alWrap((11 + alWrap((k * 8)))), vals, consts, st)
+		return xaAirSroaVgVec(n, alWrap((k + 1)), vals, consts, alTail(o), alCons(alTail(alHead(o)), acc))
+	}
+}
+
+// Emits a fresh record of group `g`'s shape holding the fields of the refined entry value `ur`. Returns (var . st).
+func xaAirSroaVgBuild(ur any, g any, st any) any {
+	r0 := nth(4, g)
+	ld := xaAirSroaVgLoads(nth(2, g), ur, st, map[any]any{})
+	if (nth(5, r0) == nil) {
+		return xaAirSroaVgVec(xaAirSroaVecLen(r0), 0, alHead(ld), nth(3, g), alTail(ld), nil)
+	} else {
+		hdr := xaAirSroaRHdr(r0)
+		p := xaAirSroaVgDef(
+			"sroa_vp",
+			"ptr",
+			"l.alloc",
+			[]any{[]any{alSym("imm-i"), alWrap(alDiv(hdr, 256))}, []any{alSym("imm-i"), hdr}},
+			alTail(ld),
+		)
+		s1 := xaAirSroaVgStores(mapKeys(xaAirSroaRSlots(r0)), alHead(p), alHead(ld), nth(3, g), alTail(p))
+		return xaAirSroaVgDef("sroa_vr", "val", "l.tag", []any{alHead(p), []any{alSym("imm-i"), 5}}, s1)
+	}
+}
+
+// Emits the guard and copy of entry value `u` for group `g`: kind and exact header tests, constant slot checks, field
+// loads and a fresh record of the group shape, any failed test jumping to `fail`. Returns (var . st).
+func xaAirSroaVgExt(u any, g any, fail any, st any) any {
+	r0 := nth(4, g)
+	k := xaAirSroaRKind(r0)
+	c1 := xaAirSroaVgDef("sroa_vk", "b1", "h.is", []any{[]any{alSym("imm-kind"), k}, u}, st)
+	ur := xaAirSroaVgDef(
+		"sroa_vu",
+		"val",
+		"h.refine",
+		[]any{u, []any{alSym("imm-fact"), []any{"kind", k}}},
+		xaAirSroaVgBr(alHead(c1), fail, alTail(c1)),
+	)
+	if alEqual(k, "pair") {
+		a := xaAirSroaVgDef("sroa_vf", "val", "h.car", []any{alHead(ur)}, alTail(ur))
+		d := xaAirSroaVgDef("sroa_vf", "val", "h.cdr", []any{alHead(ur)}, alTail(a))
+		return xaAirSroaVgDef("sroa_vr", "val", "h.cons", []any{alHead(a), alHead(d)}, alTail(d))
+	} else {
+		h := xaAirSroaVgDef(
+			"sroa_vh",
+			"i64",
+			"l.load",
+			[]any{
+				[]any{alSym("imm-type"), "i64"},
+				alHead(ur),
+				[]any{alSym("imm-i"), alWrap((0 - xaAirSroaRTag(r0)))},
+			},
+			alTail(ur),
+		)
+		c2 := xaAirSroaVgDef(
+			"sroa_vk",
+			"b1",
+			"l.eq",
+			[]any{alHead(h), []any{alSym("imm-i"), xaAirSroaRHdr(r0)}},
+			alTail(h),
+		)
+		s3 := xaAirSroaVgConsts(
+			mapKeys(nth(3, g)),
+			nth(3, g),
+			alHead(ur),
+			fail,
+			xaAirSroaVgBr(alHead(c2), fail, alTail(c2)),
+		)
+		return xaAirSroaVgBuild(alHead(ur), g, s3)
+	}
+}
+
+// Entry-value positions `(j . group)` of one entry edge: versioned parameters fed a variable that aliases no root.
+func xaAirSroaVeExts(args any, j int64, gm any, vx any, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else {
+		g := func() any { if (gm == nil) { return nil }; return alGet(gm, j) }()
+		nm := xaAirSroaVname(alHead(args))
+		ext := ((!(g == nil)) &&
+			(!(nm == nil)) &&
+			(!(alHas(nth(1, vx), nm) && alHas(nth(2, vx), alGet(nth(1, vx), nm)))))
+		return xaAirSroaVeExts(
+			alTail(args),
+			alWrap((j + 1)),
+			gm,
+			vx,
+			func() any { if alTruthy(ext) { return alCons(alCons(j, g), acc) }; return acc }(),
+		)
+	}
+}
+
+// Guards and copies every entry value of `ex`. Returns (index -> copy var . st), recording the copies in `st`.
+func xaAirSroaVgExts(ex any, args any, fail any, st any, subs any) any {
+	if (ex == nil) {
+		return alCons(subs, st)
+	} else {
+		j := alHead(alHead(ex))
+		r := xaAirSroaVgExt(nth(j, args), alTail(alHead(ex)), fail, st)
+		s1 := alTail(r)
+		return xaAirSroaVgExts(
+			alTail(ex),
+			args,
+			fail,
+			[]any{
+				nth(0, s1),
+				nth(1, s1),
+				nth(2, s1),
+				nth(3, s1),
+				nth(4, s1),
+				alCons(nth(1, alHead(r)), nth(5, s1)),
+				nth(6, s1),
+				nth(7, s1),
+			},
+			alPut(subs, j, alHead(r)),
+		)
+	}
+}
+
+// Edge arguments with the guarded positions replaced by their copies.
+func xaAirSroaVeSubargs(args any, j int64, subs any, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else {
+		r := alGet(subs, j)
+		return xaAirSroaVeSubargs(
+			alTail(args),
+			alWrap((j + 1)),
+			subs,
+			alCons(func() any { if (r == nil) { return alHead(args) }; return r }(), acc),
+		)
+	}
+}
+
+// Routes one edge through a guard chain when it feeds an unknown value to a versioned parameter: success copies the
+// value and continues into the loop, failure takes `bm` (a fixed edge, or the clone of the target under the map `bm`).
+// Returns (edge . st).
+func xaAirSroaVeEdge(ref any, vx any, bm any, st any) any {
+	ex := xaAirSroaVeExts(nth(2, ref), 0, alGet(nth(0, vx), nth(1, ref)), vx, nil)
+	if (ex == nil) {
+		return alCons(ref, st)
+	} else {
+		nr := xaAirSroaVgFreshBlk(st)
+		s0 := alTail(nr)
+		s1 := []any{nth(0, s0), nth(1, s0), nth(2, s0), nth(3, s0), nth(4, s0), nth(5, s0), alHead(nr), nil}
+		gr := xaAirSroaVgExts(
+			ex,
+			nth(2, ref),
+			func() any { if mapp(bm) { return []any{alSym("blk-ref"), alGet(bm, nth(1, ref)), nth(2, ref)} }; return bm }(),
+			s1,
+			map[any]any{},
+		)
+		jt := xaAirMkTerm(
+			"jump",
+			[]any{[]any{alSym("blk-ref"), nth(1, ref), xaAirSroaVeSubargs(nth(2, ref), 0, alHead(gr), nil)}},
+			nil,
+			nil,
+		)
+		return alCons([]any{alSym("blk-ref"), alHead(nr), nil}, xaAirSroaVgClose(jt, nil, alTail(gr)))
+	}
+}
+
+// Rewrites the entry terminator operands edge by edge. Returns (ops . st).
+func xaAirSroaVeOps(ops any, vx any, bm any, st any, acc any) any {
+	if (ops == nil) {
+		return alCons(reverse(acc), st)
+	} else {
+		op := alHead(ops)
+		tag := func() any { if pairp(op) { return alHead(op) }; return nil }()
+		if alEq(tag, alSym("blk-ref")) {
+			r := xaAirSroaVeEdge(op, vx, bm, st)
+			return xaAirSroaVeOps(alTail(ops), vx, bm, alTail(r), alCons(alHead(r), acc))
+		} else if (alEq(tag, alSym("sw-arm")) && alEq(xaAirVOpTag(nth(2, op)), alSym("blk-ref"))) {
+			r := xaAirSroaVeEdge(nth(2, op), vx, bm, st)
+			return xaAirSroaVeOps(
+				alTail(ops),
+				vx,
+				bm,
+				alTail(r),
+				alCons([]any{alSym("sw-arm"), nth(1, op), alHead(r)}, acc),
+			)
+		} else {
+			return xaAirSroaVeOps(alTail(ops), vx, bm, st, alCons(op, acc))
+		}
+	}
+}
+
+// True when some edge of `ops` feeds an unknown value to a versioned parameter.
+func xaAirSroaVeAnyP(ops any, vx any) any {
+	if (ops == nil) {
+		return nil
+	} else if (alEq(xaAirVOpTag(alHead(ops)), alSym("blk-ref")) &&
+		pairp(xaAirSroaVeExts(nth(2, alHead(ops)), 0, alGet(nth(0, vx), nth(1, alHead(ops))), vx, nil))) {
+		return true
+	} else if alEq(xaAirVOpTag(alHead(ops)), alSym("sw-arm")) {
+		return xaAirSroaVeAnyP(alCons(nth(2, alHead(ops)), alTail(ops)), vx)
+	} else {
+		return xaAirSroaVeAnyP(alTail(ops), vx)
+	}
+}
+
+// Extends the guard tails of an already versioned function: each tail edge feeding unknown values (fields an earlier
+// copy loaded) to versioned parameters gets its own guard chain failing to the tail's failure edge. Returns
+// (fn . copy-names).
+func xaAirSroaChainExtend(fn any, vx any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	st0 := []any{
+		xaAirSroaDefnames(blocks, 0, nb, map[any]any{}),
+		map[any]any{},
+		xaAirSroaBlkidx(blocks, 0, nb, map[any]any{}),
+		0,
+		nil,
+		nil,
+		nil,
+		nil,
+	}
+	r := xaAirSroaCeBlocks(blocks, 0, nb, vx, st0, nil)
+	return alCons(xaAirOptRebuildFn(fn, xaAirListToVec(xaAppendFast(alHead(r), reverse(nth(4, alTail(r)))))), nth(5, alTail(r)))
+}
+
+// Blocks with every guard tail terminator routed through new guard chains. Returns (blocks . st).
+func xaAirSroaCeBlocks(blocks any, b any, nb any, vx any, st any, acc any) any {
+	if (b >= nb) {
+		return alCons(reverse(acc), st)
+	} else {
+		blk := alVecRef(blocks, b)
+		f := alGet(nth(3, vx), b)
+		term := xaAirBlkTerm(blk)
+		er := func() any { if (f == nil) { return nil }; return xaAirSroaVeOps(xaAirTermArgs(term), vx, f, st, nil) }()
+		return xaAirSroaCeBlocks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			vx,
+			func() any { if (er == nil) { return st }; return alTail(er) }(),
+			alCons(func() any {
+				if (er == nil) {
+					return blk
+				} else {
+					return xaAirMkBlk(
+						xaAirBlkId(blk),
+						xaAirBlkName(blk),
+						xaAirBlkParams(blk),
+						xaAirBlkInsts(blk),
+						xaAirMkTerm(xaAirTermOp(term), alHead(er), xaAirTermSrc(term), xaAirTermAttrs(term)),
+						xaAirBlkAttrs(blk),
+					)
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Loop-versioned copy of `fn` under plan `vx`: the entry block, its guard chains, the blocks to optimize and a renamed
+// original copy behind every failed guard. Returns (fn . copy-names).
+func xaAirSroaVersion(fn any, vx any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	vt := xaAirSroaDefnames(blocks, 0, nb, map[any]any{})
+	cm := xaAirSroaClMaps(
+		blocks,
+		1,
+		nb,
+		vt,
+		xaAirSroaBlkidx(blocks, 0, nb, map[any]any{}),
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+	)
+	e := alVecRef(blocks, 0)
+	term := xaAirBlkTerm(e)
+	er := xaAirSroaVeOps(
+		xaAirTermArgs(term),
+		vx,
+		nth(1, cm),
+		[]any{vt, nth(3, cm), nth(2, cm), 0, nil, nil, nil, nil},
+		nil,
+	)
+	ne := xaAirMkBlk(
+		0,
+		xaAirBlkName(e),
+		xaAirBlkParams(e),
+		xaAirBlkInsts(e),
+		xaAirMkTerm(xaAirTermOp(term), alHead(er), xaAirTermSrc(term), xaAirTermAttrs(term)),
+		xaAirBlkAttrs(e),
+	)
+	ob := xaAirSroaClBlocks(blocks, 1, nb, nth(0, cm), nth(1, cm), nil)
+	body := alTail(xaAirOptLicmVecToList(blocks, alWrap((nb - 1)), nil))
+	return alCons(xaAirOptRebuildFn(
+		fn,
+		xaAirListToVec(alCons(ne, xaAppendFast(body, xaAppendFast(reverse(nth(4, alTail(er))), ob)))),
+	), nth(5, alTail(er)))
+}
+
+// Name -> function index of a module's functions.
+func xaAirSroaFnMap(fns any, m any) any {
+	if (fns == nil) {
+		return m
+	} else {
+		return xaAirSroaFnMap(alTail(fns), alPut(m, xaAirFnName(alHead(fns)), alHead(fns)))
+	}
+}
+
+// True when every attribute of a closure call site is semantic-free for a direct call: `pure`, `cap` (the inliner checks
+// the callee's capabilities) or a `ret-guard` of `any`.
+func xaAirSroaCloAttrsOk(attrs any) any {
+	if (attrs == nil) {
+		return true
+	} else if (!pairp(alHead(attrs))) {
+		return nil
+	} else if (alEqual(alHead(alHead(attrs)), "pure") || alEqual(alHead(alHead(attrs)), "cap")) {
+		return xaAirSroaCloAttrsOk(alTail(attrs))
+	} else if (alEqual(alHead(alHead(attrs)), "ret-guard") && alEqual(nth(1, alHead(attrs)), "any")) {
+		return xaAirSroaCloAttrsOk(alTail(attrs))
+	} else {
+		return nil
+	}
+}
+
+// True when every parameter spec of `ps` has type `val`.
+func xaAirSroaAllValP(ps any) any {
+	if (ps == nil) {
+		return true
+	} else if (!(alEqual(alStr(xaAirVParamType(alHead(ps))), "val"))) {
+		return nil
+	} else {
+		return xaAirSroaAllValP(alTail(ps))
+	}
+}
+
+// True when `fn` can stand behind a devirtualized closure: one `val` result, `val` parameters, no instrumentation or
+// special entry attribute and no variadic result.
+func xaAirSroaLamOkP(fn any) any {
+	return alAnd(
+		(!(fn == nil)),
+		func() any {
+			return alAnd(
+				alEqual(xaAirFnRets(fn), []any{"val"}),
+				func() any {
+					return alAnd(
+						(!alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn))),
+						func() any {
+							return alAnd(
+								xaAirSroaAllValP(xaAirFnParams(fn)),
+								func() any {
+									return (xaListLen(xaAirBlkParams(alVecRef(xaAirFnBlocks(fn), 0))) == xaListLen(xaAirFnParams(fn)))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Collects `l.clo.self` results of one block's instructions into the set `s`.
+func xaAirSroaSelfInsts(insts any, i any, n any, s any) any {
+	if (i >= n) {
+		return s
+	} else {
+		ins := alVecRef(insts, i)
+		return xaAirSroaSelfInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			func() any { if (alEqual(alStr(xaAirInstOp(ins)), "l.clo.self") && (!(xaAirSroaDst1(ins) == nil))) { return alPut(s, xaAirSroaDst1(ins), true) }; return s }(),
+		)
+	}
+}
+
+// Environment rewrite of one block of a lambda: capture loads become cap parameters (`subst`), `l.clo.self` and those
+// loads are deleted (`dels`). Returns `(subst dels)` or nil when the closure itself is used any other way.
+func xaAirSroaEnvInsts(insts any, i any, n any, b any, selfs any, ncaps any, cps any, st any) any {
+	if (i >= n) {
+		return st
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		hit := (alLen(xaAirSroaCountRefs(args, selfs, map[any]any{})) > 0)
+		off := func() any { if (xaListLen(args) == 3) { return xaAirSroaImmInt(nth(2, args)) }; return nil }()
+		k := func() any { if (off == nil) { return -1 }; return alWrap(alDiv(alWrap((off - 36)), 8)) }()
+		capP := alAnd(
+			hit,
+			func() any {
+				return (alEqual(op, "l.load") &&
+					alEqual(xaAirSroaImmType(alHead(args)), "val") &&
+					alHas(selfs, xaAirSroaVname(nth(1, args))) &&
+					(!(off == nil)) &&
+					(off >= 36) &&
+					(alMod(alWrap((off - 36)), 8) == 0) &&
+					(k < ncaps) &&
+					(!(xaAirSroaDst1(ins) == nil)))
+			},
+		)
+		if alEqual(op, "l.clo.self") {
+			return xaAirSroaEnvInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				b,
+				selfs,
+				ncaps,
+				cps,
+				[]any{nth(0, st), alPut(nth(1, st), xaAirSroaKey(b, i), true)},
+			)
+		} else if (!alTruthy(hit)) {
+			return xaAirSroaEnvInsts(insts, alWrap((i + 1)), n, b, selfs, ncaps, cps, st)
+		} else if alTruthy(capP) {
+			return xaAirSroaEnvInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				b,
+				selfs,
+				ncaps,
+				cps,
+				[]any{
+					alPut(nth(0, st), xaAirSroaDst1(ins), []any{alSym("var"), nth(k, cps)}),
+					alPut(nth(1, st), xaAirSroaKey(b, i), true),
+				},
+			)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Environment rewrite over every block of a lambda (terminators may not use the closure). Returns `(subst dels)` or nil.
+func xaAirSroaEnvBlocks(blocks any, b any, nb any, selfs any, ncaps any, cps any, st any) any {
+	if ((st == nil) || (b >= nb)) {
+		return st
+	} else if (alLen(xaAirSroaCountRefs(xaAirTermArgs(xaAirBlkTerm(alVecRef(blocks, b))), selfs, map[any]any{})) > 0) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirSroaEnvBlocks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			selfs,
+			ncaps,
+			cps,
+			xaAirSroaEnvInsts(insts, 0, alLen(insts), b, selfs, ncaps, cps, st),
+		)
+	}
+}
+
+// Instructions of one block without the keys of `dels`.
+func xaAirSroaKeepInsts(insts any, i any, n any, b any, dels any, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAirSroaKeepInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			b,
+			dels,
+			func() any { if alHas(dels, xaAirSroaKey(b, i)) { return acc }; return alCons(alVecRef(insts, i), acc) }(),
+		)
+	}
+}
+
+// Blocks without the deleted instructions; the entry block gets `pre` prepended to its parameters.
+func xaAirSroaEnvRebuild(blocks any, b any, nb any, dels any, pre any, acc any) any {
+	if (b >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		return xaAirSroaEnvRebuild(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			dels,
+			pre,
+			alCons(xaAirMkBlk(
+				xaAirBlkId(blk),
+				xaAirBlkName(blk),
+				func() any { if (b == 0) { return xaAppendFast(pre, xaAirBlkParams(blk)) }; return xaAirBlkParams(blk) }(),
+				xaAirSroaKeepInsts(insts, 0, alLen(insts), b, dels, nil),
+				xaAirBlkTerm(blk),
+				xaAirBlkAttrs(blk),
+			), acc),
+		)
+	}
+}
+
+// Fresh parameter specs `(name val nil)` for `n` captured values.
+func xaAirSroaCapParams(n any, k int64, vt any, taken any, acc any) any {
+	if (k >= n) {
+		return reverse(acc)
+	} else {
+		nm := xaAirOptLicmFresh("sroa_cap", "", k, vt, taken)
+		return xaAirSroaCapParams(
+			n,
+			alWrap((k + 1)),
+			vt,
+			alPut(taken, nm, true),
+			alCons([]any{nm, "val", nil}, acc),
+		)
+	}
+}
+
+// Builds the function `name` taking `pre` (fresh parameter specs) before the parameters of `fn`, over `blocks`.
+func xaAirSroaMkLike(fn any, name any, pre any, blocks any) any {
+	return xaAirOptRebuildFn(
+		xaAirMkFn(
+			name,
+			xaAppendFast(pre, xaAirFnParams(fn)),
+			xaAirFnRets(fn),
+			xaAirFnEffects(fn),
+			xaAirFnCaps(fn),
+			blocks,
+			map[any]any{},
+			nil,
+			map[any]any{},
+			xaAirFnAttrs(fn),
+		),
+		blocks,
+	)
+}
+
+// Environment-unpacked copy `name` of lambda `fn` for `ncaps` captures: the captures become leading parameters and every
+// capture load reads them, or nil when the lambda uses its closure any other way.
+func xaAirSroaEnvFn(fn any, ncaps any, name any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	selfs := xaAirSroaSelfScan(blocks, 0, nb, map[any]any{})
+	vt := xaAirSroaDefnames(blocks, 0, nb, map[any]any{})
+	pre := xaAirSroaCapParams(ncaps, 0, vt, map[any]any{}, nil)
+	cps := xaAirSroaDstNames(reverse(pre), nil)
+	st := xaAirSroaEnvBlocks(blocks, 0, nb, selfs, ncaps, cps, []any{map[any]any{}, map[any]any{}})
+	if (st == nil) {
+		return nil
+	} else {
+		bs := xaAirSroaEnvRebuild(blocks, 0, nb, nth(1, st), pre, nil)
+		return xaAirSroaMkLike(fn, name, pre, xaAirOptApplySubstBlks(bs, 0, nb, nth(0, st), nil))
+	}
+}
+
+// `l.clo.self` results of every block.
+func xaAirSroaSelfScan(blocks any, b any, nb any, s any) any {
+	if (b >= nb) {
+		return s
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirSroaSelfScan(blocks, alWrap((b + 1)), nb, xaAirSroaSelfInsts(insts, 0, alLen(insts), s))
+	}
+}
+
+// Data kinds under which an unpacked lambda or specialized higher-order function is checked as an inline candidate.
+func xaAirSroaCloKinds(dk any) any {
+	return alPut(alPut(dk, alSym("rt-ok"), true), alSym("trap-ok"), true)
+}
+
+// Fresh module-unique name `<base>__sroa_env<k>`.
+func xaAirSroaCloName(base any, fm any, pend any, k int64) any {
+	nm := alCat(base, alCat("__sroa_env", alStr(k)))
+	if (alHas(fm, nm) || alHas(pend, nm)) {
+		return xaAirSroaCloName(base, fm, pend, alWrap((k + 1)))
+	} else {
+		return nm
+	}
+}
+
+// Local closure roots of one block: `name -> (target nparams caps)` for each `h.clo.new` of a known lambda.
+func xaAirSroaCloInsts(insts any, i any, n any, fm any, roots any) any {
+	if (i >= n) {
+		return roots
+	} else {
+		ins := alVecRef(insts, i)
+		args := xaAirInstArgs(ins)
+		d0 := xaAirSroaDst1(ins)
+		tgt := func() any {
+			if ((!(d0 == nil)) &&
+				alEqual(alStr(xaAirInstOp(ins)), "h.clo.new") &&
+				pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
+				return alGet(fm, alStr(nth(1, alHead(args))))
+			} else {
+				return nil
+			}
+		}()
+		ok := alAnd(
+			(!(tgt == nil)),
+			func() any {
+				return alAnd(
+					xaAirSroaLamOkP(tgt),
+					func() any {
+						return ((!alTruthy(xaAirVIsConsumingP(ins))) &&
+							(!(alTruthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))))
+					},
+				)
+			},
+		)
+		return xaAirSroaCloInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			fm,
+			func() any { if alTruthy(ok) { return alPut(roots, d0, []any{xaAirFnName(tgt), xaListLen(xaAirFnParams(tgt)), alTail(args)}) }; return roots }(),
+		)
+	}
+}
+
+// Local closure roots of a function.
+func xaAirSroaCloRoots(blocks any, b any, nb any, fm any, roots any) any {
+	if (b >= nb) {
+		return roots
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirSroaCloRoots(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			fm,
+			xaAirSroaCloInsts(insts, 0, alLen(insts), fm, roots),
+		)
+	}
+}
+
+// Aliases each parameter of the components `labs` fed by exactly one closure root. Returns (alias . pmap).
+func xaAirSroaCloAliasGrps(labs any, gm any, inc any, alias any, roots any, cand any, pmap any) any {
+	if (labs == nil) {
+		return alCons(alias, pmap)
+	} else {
+		ps := alGet(gm, alHead(labs))
+		fe := xaAirSroaGf(ps, inc, alias, roots, cand, alCons(map[any]any{}, nil))
+		fs := mapKeys(alHead(fe))
+		if (pairp(fs) && (alTail(fs) == nil) && (!alTruthy(alTail(fe)))) {
+			return xaAirSroaCloAliasGrps(
+				alTail(labs),
+				gm,
+				inc,
+				xaAirSroaCloAliasPs(ps, alHead(fs), alias),
+				roots,
+				cand,
+				xaAirSroaCloPmap(ps, cand, pmap),
+			)
+		} else {
+			return xaAirSroaCloAliasGrps(alTail(labs), gm, inc, alias, roots, cand, pmap)
+		}
+	}
+}
+
+// Maps every name of `ps` to root `rn`.
+func xaAirSroaCloAliasPs(ps any, rn any, alias any) any {
+	if (ps == nil) {
+		return alias
+	} else {
+		return xaAirSroaCloAliasPs(alTail(ps), rn, alPut(alias, alHead(ps), rn))
+	}
+}
+
+// Records the `(block . index)` of every parameter of `ps`.
+func xaAirSroaCloPmap(ps any, cand any, pmap any) any {
+	if (ps == nil) {
+		return pmap
+	} else {
+		return xaAirSroaCloPmap(alTail(ps), cand, alPut(pmap, alHead(ps), alGet(cand, alHead(ps))))
+	}
+}
+
+// Aliases of the closure roots through block parameters every edge feeds with one closure (greatest fixed point, so a
+// closure carried unchanged around a loop stays known). Returns (alias . pmap).
+func xaAirSroaCloAlias(blocks any, nb any, badt any, roots any) any {
+	alias := xaAirSroaSeedAlias(mapKeys(roots), map[any]any{})
+	inc := xaAirSroaIncSrc(blocks, 0, nb, map[any]any{})
+	cand0 := xaAirSroaGcBlocks(blocks, 0, nb, inc, badt, alias, map[any]any{})
+	names := mapKeys(cand0)
+	n := alWrap((xaListLen(names) + 1))
+	if (names == nil) {
+		return alCons(alias, map[any]any{})
+	} else {
+		cand := xaAirSroaGcFix(names, inc, alias, roots, cand0, nil, n)
+		pairs := xaAirSroaGcPairs(names, inc, cand, nil)
+		gm := xaAirSroaLabGroups(
+			names,
+			xaAirSroaLabFix(pairs, xaAirSroaLabInit(names, 0, map[any]any{}), n),
+			cand,
+			map[any]any{},
+		)
+		return xaAirSroaCloAliasGrps(mapKeys(gm), gm, inc, alias, roots, cand, map[any]any{})
+	}
+}
+
+// Site of a closure use at operand `pos` of instruction `ins`, or nil when it escapes: 'fc (`rt_b_funcall`), 'clo
+// (`call.clo`) with the target's arity, or `(hof . name)` (the closure passed to a known function).
+func xaAirSroaCloSite(ins any, pos any, info any, fm any, fname any) any {
+	op := alStr(xaAirInstOp(ins))
+	args := xaAirInstArgs(ins)
+	dsts := xaAirInstDsts(ins)
+	one := (pairp(dsts) && (alTail(dsts) == nil) && alEqual(alStr(xaAirVDstType(alHead(dsts))), "val"))
+	aok := xaAirSroaCloAttrsOk(xaAirInstAttrs(ins))
+	n := xaListLen(args)
+	if (!(alTruthy(one) && alTruthy(aok))) {
+		return nil
+	} else if (alEqual(op, "call.rt") &&
+		(pos == 1) &&
+		alEqual(xaAirVCalleeName(args), "rt_b_funcall") &&
+		(alWrap((n - 2)) == nth(1, info))) {
+		return alSym("fc")
+	} else if (alEqual(op, "call.clo") && (pos == 0) && (alWrap((n - 1)) == nth(1, info))) {
+		return alSym("clo")
+	} else if (alEqual(op, "call") &&
+		(pos >= 1) &&
+		(xaAirInstAttrs(ins) == nil) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
+		alHas(fm, xaAirVCalleeName(args)) &&
+		(!(alEqual(xaAirVCalleeName(args), fname)))) {
+		return []any{alSym("hof"), xaAirVCalleeName(args), pos}
+	} else {
+		return nil
+	}
+}
+
+// Classifies the closure uses of one block's instructions. Returns `(bad sites)`, sites mapping a root to `(key . site)`.
+func xaAirSroaCloClsInsts(insts any, i any, n any, b any, cctx any, st any) any {
+	if (i >= n) {
+		return st
+	} else {
+		ins := alVecRef(insts, i)
+		good := nth(0, cctx)
+		hits := xaAirSroaAliasArgs(xaAirInstArgs(ins), 0, nth(4, cctx), good, nil)
+		rn := func() any { if (pairp(hits) && (alTail(hits) == nil)) { return alTail(alHead(hits)) }; return nil }()
+		s := func() any { if (rn == nil) { return nil }; return xaAirSroaCloSite(ins, alHead(alHead(hits)), alGet(good, rn), nth(2, cctx), nth(3, cctx)) }()
+		return xaAirSroaCloClsInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			b,
+			cctx,
+			func() any {
+				if (hits == nil) {
+					return st
+				} else if (s == nil) {
+					return []any{xaAirSroaMarkBad(hits, nth(0, st)), nth(1, st)}
+				} else {
+					return []any{
+						nth(0, st),
+						alPut(nth(1, st), rn, alCons(alCons(xaAirSroaKey(b, i), s), alGet(nth(1, st), rn))),
+					}
+				}
+			}(),
+		)
+	}
+}
+
+// Classifies a terminator: a `tailcall.clo` of a closure with matching arity is a 'tail site (keyed -1-b); other
+// operands escape unless they are edges into a parameter aliasing the same closure.
+func xaAirSroaCloClsTerm(term any, b any, cctx any, st any) any {
+	args := xaAirTermArgs(term)
+	good := nth(0, cctx)
+	hits := xaAirSroaAliasArgs(args, 0, nth(4, cctx), good, nil)
+	rn := func() any { if (pairp(hits) && (alTail(hits) == nil) && (alHead(alHead(hits)) == 0)) { return alTail(alHead(hits)) }; return nil }()
+	if ((!(rn == nil)) &&
+		alEqual(alStr(xaAirTermOp(term)), "tailcall.clo") &&
+		alTruthy(xaAirSroaCloAttrsOk(xaAirTermAttrs(term))) &&
+		(alWrap((xaListLen(args) - 1)) == nth(1, alGet(good, rn)))) {
+		return []any{
+			nth(0, st),
+			alPut(nth(1, st), rn, alCons(alCons(alWrap((-1 - b)), alSym("tail")), alGet(nth(1, st), rn))),
+		}
+	} else {
+		return []any{xaAirSroaClassifyTerm(args, nth(4, cctx), good, nth(0, st)), nth(1, st)}
+	}
+}
+
+// Classifies the closure uses of every block. Returns `(bad sites)`.
+func xaAirSroaCloCls(blocks any, b any, nb any, cctx any, st any) any {
+	if (b >= nb) {
+		return st
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		s1 := xaAirSroaCloClsInsts(insts, 0, alLen(insts), b, cctx, st)
+		return xaAirSroaCloCls(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			cctx,
+			xaAirSroaCloClsTerm(xaAirBlkTerm(blk), b, cctx, s1),
+		)
+	}
+}
+
+// Closure analysis of a function: `(roots alias pmap bad sites)` for the closure roots `roots`.
+func xaAirSroaCloAnalyze(fn any, roots any, fm any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	cfg := xaAirSroaCfgLoop(blocks, 0, nb, map[any]any{}, map[any]any{})
+	ap := xaAirSroaCloAlias(blocks, nb, alTail(cfg), roots)
+	ectx := []any{
+		nil,
+		alHead(ap),
+		blocks,
+		xaAirSroaBlkidx(blocks, 0, nb, map[any]any{}),
+		alTail(ap),
+		nil,
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+	}
+	cl := xaAirSroaCloCls(
+		blocks,
+		0,
+		nb,
+		[]any{roots, alHead(ap), fm, xaAirFnName(fn), ectx},
+		[]any{map[any]any{}, map[any]any{}},
+	)
+	return []any{roots, alHead(ap), alTail(ap), nth(0, cl), nth(1, cl)}
+}
+
+// First closure root of `rns` free of escapes with at least one site, or nil.
+func xaAirSroaCloPick(rns any, an any) any {
+	if (rns == nil) {
+		return nil
+	} else if ((!(alHas(nth(3, an), alHead(rns)))) && pairp(alGet(nth(4, an), alHead(rns)))) {
+		return alHead(rns)
+	} else {
+		return xaAirSroaCloPick(alTail(rns), an)
+	}
+}
+
+// First higher-order site `(key . (hof . name))` among `sites`, or nil.
+func xaAirSroaCloHofSite(sites any) any {
+	if (sites == nil) {
+		return nil
+	} else if pairp(alTail(alHead(sites))) {
+		return alHead(sites)
+	} else {
+		return xaAirSroaCloHofSite(alTail(sites))
+	}
+}
+
+// Instruction at key `key` of a block vector.
+func xaAirSroaInstAt(blocks any, key any) any {
+	return alVecRef(xaAirBlkInsts(alVecRef(blocks, alWrap(alDiv(key, 1048576)))), alMod(key, 1048576))
+}
+
+// List `xs` without its element at index `k`.
+func xaAirSroaDropNth(xs any, k int64, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if (k == 0) {
+		return xaAppendFast(reverse(acc), alTail(xs))
+	} else {
+		return xaAirSroaDropNth(alTail(xs), alWrap((k - 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// Variable operands of parameter specs.
+func xaAirSroaParamVars(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirSroaParamVars(alTail(ps), alCons([]any{alSym("var"), nth(0, alHead(ps))}, acc))
+	}
+}
+
+// Direct call of a devirtualized closure site: `(call (sym tgt) caps... rest...)` with the site's results and facts.
+func xaAirSroaCloCall(ins any, tgt any, caps any, rest any) any {
+	return xaAirMkInst(
+		xaAirInstDsts(ins),
+		"call",
+		alCons([]any{alSym("imm-sym"), tgt}, xaAppendFast(caps, rest)),
+		xaAirInstFacts(ins),
+		xaAirInstSrc(ins),
+		nil,
+	)
+}
+
+// Instruction replacements of the direct sites `sites` (key -> inst) for target `tgt` and captured operands `caps`.
+func xaAirSroaCloReps(sites any, blocks any, tgt any, caps any, reps any) any {
+	if (sites == nil) {
+		return reps
+	} else {
+		k := alHead(alHead(sites))
+		s := alTail(alHead(sites))
+		ins := func() any { if (k < 0) { return nil }; return xaAirSroaInstAt(blocks, k) }()
+		args := func() any { if (ins == nil) { return nil }; return xaAirInstArgs(ins) }()
+		return xaAirSroaCloReps(
+			alTail(sites),
+			blocks,
+			tgt,
+			caps,
+			func() any {
+				if alEq(s, alSym("fc")) {
+					return alPut(reps, k, xaAirSroaCloCall(ins, tgt, caps, alTail(alTail(args))))
+				} else if alEq(s, alSym("clo")) {
+					return alPut(reps, k, xaAirSroaCloCall(ins, tgt, caps, alTail(args)))
+				} else {
+					return reps
+				}
+			}(),
+		)
+	}
+}
+
+// Terminator replacements of the tail sites (block -> (extra-inst . term)): a direct `tailcall` when `spec`, else a
+// direct call returning its result. Returns (treps . taken).
+func xaAirSroaCloTreps(sites any, blocks any, tgt any, caps any, spec any, vt any, taken any, treps any) any {
+	if (sites == nil) {
+		return alCons(treps, taken)
+	} else {
+		k := alHead(alHead(sites))
+		b := alWrap((-1 - k))
+		term := func() any { if (k < 0) { return xaAirBlkTerm(alVecRef(blocks, b)) }; return nil }()
+		rest := func() any { if (term == nil) { return nil }; return alTail(xaAirTermArgs(term)) }()
+		cargs := alCons([]any{alSym("imm-sym"), tgt}, xaAppendFast(caps, rest))
+		nm := func() any { if ((term == nil) || alTruthy(spec)) { return nil }; return xaAirOptLicmFresh("sroa_ct", "", b, vt, taken) }()
+		return xaAirSroaCloTreps(
+			alTail(sites),
+			blocks,
+			tgt,
+			caps,
+			spec,
+			vt,
+			func() any { if (nm == nil) { return taken }; return alPut(taken, nm, true) }(),
+			func() any {
+				if (term == nil) {
+					return treps
+				} else if alTruthy(spec) {
+					return alPut(treps, b, alCons(nil, xaAirMkTerm("tailcall", cargs, xaAirTermSrc(term), nil)))
+				} else {
+					return alPut(treps, b, alCons(xaAirMkInst([]any{[]any{nm, "val"}}, "call", cargs, nil, xaAirTermSrc(term), nil), xaAirMkTerm("ret", []any{[]any{alSym("var"), nm}}, xaAirTermSrc(term), nil)))
+				}
+			}(),
+		)
+	}
+}
+
+// Dropped alias parameters of closure root `rn`: block name -> indices.
+func xaAirSroaCloDrop(ps any, alias any, pmap any, rn any, drop any) any {
+	if (ps == nil) {
+		return drop
+	} else {
+		pj := alGet(pmap, alHead(ps))
+		return xaAirSroaCloDrop(
+			alTail(ps),
+			alias,
+			pmap,
+			rn,
+			func() any { if alEqual(alGet(alias, alHead(ps)), rn) { return alPut(drop, alHead(pj), alCons(alTail(pj), alGet(drop, alHead(pj)))) }; return drop }(),
+		)
+	}
+}
+
+// Instructions of one block under the replacements `reps`, reversed onto `acc`.
+func xaAirSroaCloRwInsts(insts any, i any, n any, b any, reps any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		r := alGet(reps, xaAirSroaKey(b, i))
+		return xaAirSroaCloRwInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			b,
+			reps,
+			alCons(func() any { if (r == nil) { return alVecRef(insts, i) }; return r }(), acc),
+		)
+	}
+}
+
+// Rewrites every block for closure devirtualization: replaced instructions and terminators, alias parameters and
+// their edge arguments dropped.
+func xaAirSroaCloRw(blocks any, b any, nb any, reps any, treps any, drop any, acc any) any {
+	if (b >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		blk := alVecRef(blocks, b)
+		bname := xaAirBlkName(blk)
+		insts := xaAirBlkInsts(blk)
+		tr := alGet(treps, b)
+		tbl := []any{map[any]any{}, map[any]any{}, map[any]any{}, drop, map[any]any{}, nil}
+		ri := xaAirSroaCloRwInsts(insts, 0, alLen(insts), b, reps, nil)
+		t0 := xaAirBlkTerm(blk)
+		term := func() any {
+			if (tr == nil) {
+				return xaAirMkTerm(
+					xaAirTermOp(t0),
+					xaAirSroaSubstOps(xaAirTermArgs(t0), tbl, nil),
+					xaAirTermSrc(t0),
+					xaAirTermAttrs(t0),
+				)
+			} else {
+				return alTail(tr)
+			}
+		}()
+		return xaAirSroaCloRw(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			reps,
+			treps,
+			drop,
+			alCons(xaAirMkBlk(
+				xaAirBlkId(blk),
+				bname,
+				xaAirSroaRwParams(xaAirBlkParams(blk), 0, alGet(drop, bname), nil, tbl, nil),
+				xaAirListToVec(reverse(func() any { if ((!(tr == nil)) && (!(alHead(tr) == nil))) { return alCons(alHead(tr), ri) }; return ri }())),
+				term,
+				xaAirBlkAttrs(blk),
+			), acc),
+		)
+	}
+}
+
+// Devirtualized blocks of closure root `rn` under analysis `an`: every site calls `tgt` with `caps` directly (tail sites
+// as a direct tailcall when `spec`), alias parameters dropped, plus the extra dropped parameters `drop0`.
+func xaAirSroaCloApply(blocks any, an any, rn any, tgt any, caps any, spec any, drop0 any) any {
+	sites := alGet(nth(4, an), rn)
+	nb := alLen(blocks)
+	tr := xaAirSroaCloTreps(
+		sites,
+		blocks,
+		tgt,
+		caps,
+		spec,
+		xaAirSroaDefnames(blocks, 0, nb, map[any]any{}),
+		map[any]any{},
+		map[any]any{},
+	)
+	return xaAirSroaCloRw(
+		blocks,
+		0,
+		nb,
+		xaAirSroaCloReps(sites, blocks, tgt, caps, map[any]any{}),
+		alHead(tr),
+		xaAirSroaCloDrop(mapKeys(nth(2, an)), nth(1, an), nth(2, an), rn, drop0),
+		nil,
+	)
+}
+
+// True when no block of `blocks` ends in a direct or unknown tail call.
+func xaAirSroaNoTailP(blocks any, b int64, nb int64) any {
+	if (b >= nb) {
+		return true
+	} else if alTruthy(func() any {
+		op := alStr(xaAirTermOp(xaAirBlkTerm(alVecRef(blocks, b))))
+		return (alEqual(op, "tailcall") || alEqual(op, "tailcall.u") || alEqual(op, "tailcall.clo"))
+	}()) {
+		return nil
+	} else {
+		return xaAirSroaNoTailP(blocks, alWrap((b + 1)), nb)
+	}
+}
+
+// True when a site list holds a tail site.
+func xaAirSroaHasTailP(sites any) any {
+	if (sites == nil) {
+		return nil
+	} else if alEq(alTail(alHead(sites)), alSym("tail")) {
+		return true
+	} else {
+		return xaAirSroaHasTailP(alTail(sites))
+	}
+}
+
+// Specialization `name` of higher-order function `h` for a closure passed as its parameter `idx`: the parameter becomes
+// leading capture parameters and every call of it a direct call of `tgt`. Nil when `h` uses the closure otherwise.
+func xaAirSroaHofSpec(h any, idx any, tgt any, nparams any, ncaps any, name any, fm any) any {
+	blocks := xaAirFnBlocks(h)
+	nb := alLen(blocks)
+	e := alVecRef(blocks, 0)
+	p := nth(idx, xaAirBlkParams(e))
+	v := func() any { if (p == nil) { return nil }; return xaAirVParamName(p) }()
+	roots := func() any { if (v == nil) { return map[any]any{} }; return alPut(map[any]any{}, v, []any{tgt, nparams, nil}) }()
+	an := func() any { if ((v == nil) || (!alTruthy(xaAirSroaLamOkP(h)))) { return nil }; return xaAirSroaCloAnalyze(h, roots, fm) }()
+	sites := func() any { if (an == nil) { return nil }; return alGet(nth(4, an), v) }()
+	if ((an == nil) ||
+		alHas(nth(3, an), v) ||
+		(sites == nil) ||
+		(!(xaAirSroaCloHofSite(sites) == nil))) {
+		return nil
+	} else {
+		pre := xaAirSroaCapParams(
+			ncaps,
+			0,
+			xaAirSroaDefnames(blocks, 0, nb, map[any]any{}),
+			map[any]any{},
+			nil,
+		)
+		bs := xaAirSroaCloApply(
+			blocks,
+			an,
+			v,
+			tgt,
+			xaAirSroaParamVars(pre, nil),
+			true,
+			alPut(map[any]any{}, xaAirBlkName(e), []any{idx}),
+		)
+		bs2 := xaAirSroaEnvRebuild(bs, 0, nb, map[any]any{}, pre, nil)
+		return xaAirOptRebuildFn(
+			xaAirMkFn(
+				name,
+				xaAppendFast(pre, xaAirSroaDropNth(xaAirFnParams(h), idx, nil)),
+				xaAirFnRets(h),
+				xaAirFnEffects(h),
+				xaAirFnCaps(h),
+				bs2,
+				map[any]any{},
+				nil,
+				map[any]any{},
+				xaAirFnAttrs(h),
+			),
+			bs2,
+		)
+	}
+}
+
+// True when an operand list names one of the functions of `pend` by symbol.
+func xaAirSroaNamesPendP(ops any, pend any) any {
+	if (ops == nil) {
+		return nil
+	} else if (alEq(xaAirVOpTag(alHead(ops)), alSym("imm-sym")) && alHas(pend, alStr(nth(1, alHead(ops))))) {
+		return true
+	} else {
+		return xaAirSroaNamesPendP(alTail(ops), pend)
+	}
+}
+
+// True when some instruction of `insts` names a function of `pend`.
+func xaAirSroaInstsPendP(insts any, i int64, n int64, pend any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaAirSroaNamesPendP(xaAirInstArgs(alVecRef(insts, i)), pend)) {
+		return true
+	} else {
+		return xaAirSroaInstsPendP(insts, alWrap((i + 1)), n, pend)
+	}
+}
+
+// True when some block still refers to a function of `pend` (an unpacked lambda the inliner did not splice).
+func xaAirSroaRefsPendP(blocks any, b int64, nb int64, pend any) any {
+	if (b >= nb) {
+		return nil
+	} else {
+		blk := alVecRef(blocks, b)
+		return alOr(
+			xaAirSroaInstsPendP(xaAirBlkInsts(blk), 0, alLen(xaAirBlkInsts(blk)), pend),
+			func() any {
+				return alOr(
+					xaAirSroaNamesPendP(xaAirTermArgs(xaAirBlkTerm(blk)), pend),
+					func() any {
+						return xaAirSroaRefsPendP(blocks, alWrap((b + 1)), nb, pend)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Instructions of one block without the unused `h.clo.new` of the devirtualized closures `names`.
+func xaAirSroaDeadCloInsts(insts any, i int64, n int64, names any, uses any, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		ins := alVecRef(insts, i)
+		d0 := xaAirSroaDst1(ins)
+		dead := ((!(d0 == nil)) &&
+			alHas(names, d0) &&
+			alEqual(alStr(xaAirInstOp(ins)), "h.clo.new") &&
+			(!(alHas(uses, d0))))
+		return xaAirSroaDeadCloInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			names,
+			uses,
+			func() any { if alTruthy(dead) { return acc }; return alCons(ins, acc) }(),
+		)
+	}
+}
+
+// Blocks without the unused allocations of the devirtualized closures.
+func xaAirSroaDeadCloBlks(blocks any, b int64, nb int64, names any, uses any, acc any) any {
+	if (b >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		blk := alVecRef(blocks, b)
+		return xaAirSroaDeadCloBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			names,
+			uses,
+			alCons(xaAirMkBlk(
+				xaAirBlkId(blk),
+				xaAirBlkName(blk),
+				xaAirBlkParams(blk),
+				xaAirSroaDeadCloInsts(xaAirBlkInsts(blk), 0, alLen(xaAirBlkInsts(blk)), names, uses, nil),
+				xaAirBlkTerm(blk),
+				xaAirBlkAttrs(blk),
+			), acc),
+		)
+	}
+}
+
+// Devirtualizes the higher-order site `site` of closure `rn` (unpacked lambda `ename`): the callee is specialized for
+// the closure and inlined. Returns the new function, or nil when specialization or inlining fails.
+func xaAirSroaCloHof(fn any, an any, rn any, site any, ename any, fm any, dk any, pend any) any {
+	info := alGet(nth(0, an), rn)
+	hname := nth(1, alTail(site))
+	pos := nth(2, alTail(site))
+	sname := xaAirSroaCloName(hname, fm, pend, 0)
+	hc := xaAirSroaHofSpec(
+		alGet(fm, hname),
+		alWrap((pos - 1)),
+		ename,
+		nth(1, info),
+		xaListLen(nth(2, info)),
+		sname,
+		fm,
+	)
+	if ((hc == nil) || (!(alTruthy(xaAirOptHInlineCalleeOkP(hc, xaAirSroaCloKinds(dk)))))) {
+		return nil
+	} else {
+		blocks := xaAirFnBlocks(fn)
+		ins := xaAirSroaInstAt(blocks, alHead(site))
+		call := xaAirSroaCloCall(
+			ins,
+			sname,
+			nth(2, info),
+			xaAirSroaDropNth(alTail(xaAirInstArgs(ins)), alWrap((pos - 1)), nil),
+		)
+		bs := xaAirSroaCloRw(
+			blocks,
+			0,
+			alLen(blocks),
+			alPut(map[any]any{}, alHead(site), call),
+			map[any]any{},
+			map[any]any{},
+			nil,
+		)
+		fn2 := xaAirOptHInlineFn(xaAirOptRebuildFn(fn, bs), alPut(map[any]any{}, sname, hc), map[any]any{})
+		b2 := xaAirFnBlocks(fn2)
+		if alTruthy(xaAirSroaRefsPendP(b2, 0, alLen(b2), alPut(map[any]any{}, sname, true))) {
+			return nil
+		} else {
+			return fn2
+		}
+	}
+}
+
+// One devirtualization step for closure `rn`: its unpacked lambda `ef` replaces either one higher-order site
+// (specialized and inlined) or every direct site. Returns the new function, or nil when the step is not possible.
+func xaAirSroaCloStep(fn any, an any, rn any, ef any, fm any, dk any, pend any) any {
+	sites := alGet(nth(4, an), rn)
+	hs := xaAirSroaCloHofSite(sites)
+	ename := xaAirFnName(ef)
+	eb := xaAirFnBlocks(ef)
+	if (!(alTruthy(xaAirOptHInlineCalleeOkP(ef, xaAirSroaCloKinds(dk))))) {
+		return nil
+	} else if (alTruthy(xaAirSroaHasTailP(sites)) && (!(alTruthy(xaAirSroaNoTailP(eb, 0, alLen(eb)))))) {
+		return nil
+	} else if (!(hs == nil)) {
+		return xaAirSroaCloHof(fn, an, rn, hs, ename, fm, dk, pend)
+	} else {
+		return xaAirOptRebuildFn(
+			fn,
+			xaAirSroaCloApply(
+				xaAirFnBlocks(fn),
+				an,
+				rn,
+				ename,
+				nth(2, alGet(nth(0, an), rn)),
+				nil,
+				map[any]any{},
+			),
+		)
+	}
+}
+
+// Devirtualizes the local closures of `fn` one step at a time (bounded by `fuel`; closures in `skip` failed). Returns
+// `(fn pend names)`: the unpacked lambdas still to inline and the devirtualized closure names.
+func xaAirSroaCloIter(fn any, fm any, dk any, pend any, names any, skip any, fuel int64) any {
+	blocks := xaAirFnBlocks(fn)
+	roots := xaAirSroaDelAll(mapKeys(skip), xaAirSroaCloRoots(blocks, 0, alLen(blocks), fm, map[any]any{}))
+	an := func() any { if (alLen(roots) == 0) { return nil }; return xaAirSroaCloAnalyze(fn, roots, fm) }()
+	rn := func() any { if (an == nil) { return nil }; return xaAirSroaCloPick(mapKeys(roots), an) }()
+	if ((rn == nil) || (fuel <= 0)) {
+		return []any{fn, pend, names}
+	} else {
+		info := alGet(roots, rn)
+		ename := xaAirSroaCloName(nth(0, info), fm, pend, 0)
+		ef := xaAirSroaEnvFn(alGet(fm, nth(0, info)), xaListLen(nth(2, info)), ename)
+		fn2 := func() any { if (ef == nil) { return nil }; return xaAirSroaCloStep(fn, an, rn, ef, fm, dk, pend) }()
+		if (fn2 == nil) {
+			return xaAirSroaCloIter(fn, fm, dk, pend, names, alPut(skip, rn, true), alWrap((fuel - 1)))
+		} else {
+			return xaAirSroaCloIter(
+				fn2,
+				fm,
+				dk,
+				alPut(pend, ename, ef),
+				alPut(names, rn, true),
+				skip,
+				alWrap((fuel - 1)),
 			)
 		}
 	}
 }
 
+// Devirtualizes the escape-free local closures of one `-O2` (`loop-opt`) function: every unpacked lambda is inlined and
+// the dead closure allocations dropped, or `fn` is returned unchanged when any unpacked call would remain.
+func xaAirSroaCloFn(fn any, fm any, dk any) any {
+	if (!(alTruthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")))) {
+		return fn
+	} else {
+		blocks := xaAirFnBlocks(fn)
+		roots := xaAirSroaCloRoots(blocks, 0, alLen(blocks), fm, map[any]any{})
+		if (alLen(roots) == 0) {
+			return fn
+		} else {
+			r := xaAirSroaCloIter(fn, fm, dk, map[any]any{}, map[any]any{}, map[any]any{}, 8)
+			if (alLen(nth(1, r)) == 0) {
+				return fn
+			} else {
+				fn2 := xaAirOptHInlineFn(nth(0, r), nth(1, r), map[any]any{})
+				b2 := xaAirFnBlocks(fn2)
+				nb := alLen(b2)
+				if alTruthy(xaAirSroaRefsPendP(b2, 0, nb, nth(1, r))) {
+					return fn
+				} else {
+					return xaAirOptRebuildFn(
+						fn2,
+						xaAirSroaDeadCloBlks(b2, 0, nb, nth(2, r), xaAirOptCountUsesBlks(b2, 0, nb, map[any]any{}), nil),
+					)
+				}
+			}
+		}
+	}
+}
+
+// Applies `xa-air-sroa-clo-fn` across `fs`, preserving the list identity `orig` when nothing changes.
+func xaAirSroaCloFnsLoop(fs any, orig any, fm any, dk any, acc any, chg any) any {
+	if (fs == nil) {
+		if alTruthy(chg) {
+			return reverse(acc)
+		} else {
+			return orig
+		}
+	} else {
+		nf := xaAirSroaCloFn(alHead(fs), fm, dk)
+		return xaAirSroaCloFnsLoop(
+			alTail(fs),
+			orig,
+			fm,
+			dk,
+			alCons(nf, acc),
+			alOr(chg, func() any { return (!(alEq(nf, alHead(fs)))) }),
+		)
+	}
+}
+
+// Module entry of closure devirtualization, run before the AIR-H inliner: escape-free local closures of `-O2` functions
+// become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
+func xaAirSroaCloFns(fns any, dk any) any {
+	return xaAirSroaCloFnsLoop(
+		fns,
+		fns,
+		xaAirSroaFnMap(fns, map[any]any{}),
+		func() any { if (dk == nil) { return map[any]any{} }; return dk }(),
+		nil,
+		nil,
+	)
+}
+
 // Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
-// `Rect`) is replaced once its container is gone.
-func xaAirSroaFnLoop(fn any, fuel int64) any {
+// `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a
+// function that had none, so no other pass can have retargeted their failure edges.
+func xaAirSroaFnLoop(fn any, fuel int64, tailsOk any) any {
 	if (fuel <= 0) {
 		return fn
 	} else {
-		r := xaAirSroaRound(fn)
+		r := xaAirSroaRound(fn, tailsOk)
 		if alEq(r, fn) {
 			return fn
 		} else {
-			return xaAirSroaFnLoop(r, alWrap((fuel - 1)))
+			return xaAirSroaFnLoop(
+				r,
+				alWrap((fuel - 1)),
+				alOr(
+					tailsOk,
+					func() any {
+						return alAnd((!alTruthy(xaAirSroaHasVgP(fn))), func() any { return xaAirSroaHasVgP(r) })
+					},
+				),
+			)
 		}
+	}
+}
+
+// True when some block of `fn` is a loop-version guard block (`sroa_vg*`).
+func xaAirSroaHasVgP(fn any) any {
+	bi := xaAirSroaBlkidx(xaAirFnBlocks(fn), 0, alLen(xaAirFnBlocks(fn)), map[any]any{})
+	return xaAirSroaVgNameInP(mapKeys(bi))
+}
+
+// True when some name of `ns` starts with `sroa_vg`.
+func xaAirSroaVgNameInP(ns any) any {
+	if (ns == nil) {
+		return nil
+	} else if ((alLen(alHead(ns)) > 7) && alEqual(alSub(alHead(ns), 0, 7), "sroa_vg")) {
+		return true
+	} else {
+		return xaAirSroaVgNameInP(alTail(ns))
 	}
 }
 
@@ -1861,7 +4723,7 @@ func xaAirSroaFnLoop(fn any, fuel int64) any {
 // other functions (the runtime, `-O1` code) unchanged.
 func xaAirOptSroaFn(fn any) any {
 	if alTruthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) {
-		return xaAirSroaFnLoop(fn, 4)
+		return xaAirSroaFnLoop(fn, 6, nil)
 	} else {
 		return fn
 	}
@@ -1986,6 +4848,31 @@ func xaAirSroaStSrcC() any {
 	return alCat("  (func sroa_case ((a val) (b val) (x val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val) (x val))\n      (= (c val) (h.cons a b))\n", "      (h.case x (((i 1) (t1 c))) (default (t1 c)))\n      (jump (t1 c)))\n", "    (block t1 ((p val))\n      (= (y val) (h.car p))\n      (ret y)))\n", "  (func sroa_big ((a i64) (b i64)) -> (val)\n    (attrs (effects read write alloc move hp trap div) loop-opt)\n", "    (block entry ((a i64) (b i64))\n      (= (s val) (h.const (sym __struct_pt)))\n", "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n", "      (l.store (type i64) p (i 16) (i 4611686018427387904))\n      (l.store (type i64) p (i 24) b)\n", "      (= (r val) (l.tag p (i 5)))\n      (= (x i64) (l.load (type i64) r (i 11)))\n", "      (= (e b1) (l.eq x (i 4611686018427387904)))\n      (br e y n))\n", "    (block y ()\n      (= (av val) (l.fix.word a))\n      (ret av))\n", "    (block n ()\n      (= (bv val) (l.fix.word b))\n      (ret bv))))\n")
 }
 
+// Self-test fixture text allocating a raw `pt` struct `r<sfx>` from `x<sfx>` and `y<sfx>`.
+func xaAirSroaStPt(sfx any) any {
+	return alCat("      (= (s", sfx, " val) (h.const (sym __struct_pt)))\n      (= (p", sfx, " ptr) (l.alloc (i 32) (i 8344)))\n", "      (l.store (type val) p", sfx, " (i 8) s", sfx, ")\n      (l.store (type i64) p", sfx, " (i 16) x", sfx, ")\n", "      (l.store (type i64) p", sfx, " (i 24) y", sfx, ")\n      (= (r", sfx, " val) (l.tag p", sfx, " (i 5)))\n")
+}
+
+// Self-test fixture functions, part 4: loop-carried phi groups. A raw `pt` struct and a pair accumulator (replaced), the
+// pair returned at loop exit (kept), two struct shapes merged around the loop (kept) and an unknown entry struct
+// (loop-versioned: only the original copy behind the failed guard allocates).
+func xaAirSroaStSrcD() any {
+	pt := xaAirSroaStPt("1")
+	pt0 := xaAirSroaStPt("0")
+	hd := alCat("    (block hd ((q val) (k i64))\n      (= (kq b1) (h.is (kind raw-i64-struct) q))\n      (br kq ok slow))\n", "    (block ok ()\n      (= (q2 val) (h.refine q (fact (kind raw-i64-struct))))\n", "      (= (x i64) (l.load (type i64) q2 (i 11)))\n      (= (y i64) (l.load (type i64) q2 (i 19)))\n", "      (= (c b1) (l.lt k n))\n      (br c bd ex))\n", "    (block slow ()\n      (= (one val) (h.const (i 1)))\n", "      (= (e val) (call.rt (sym rt_b_vec_ref) q one))\n      (ret e))\n", "    (block ex ()\n      (= (z i64) (l.add x y))\n      (= (zv val) (l.fix.word z))\n      (ret zv))\n", "    (block bd ()\n      (= (x1 i64) (l.add x (i 1)))\n      (= (y1 i64) (l.add y k))\n")
+	attrs := "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+	consHd := alCat("    (block hd ((p val) (k i64))\n      (= (x val) (h.car p))\n      (= (y val) (h.cdr p))\n", "      (= (z b1) (l.eq k (i 0)))\n      (br z ex bd))\n", "    (block bd ()\n      (= (c1 val) (h.cons y x))\n      (= (k1 i64) (l.sub k (i 1)))\n      (jump hd c1 k1))\n")
+	return alCat("  (func phi_pt ((a i64) (n i64)) -> (val)\n", attrs, "    (block entry ((a i64) (n i64))\n", "      (= (x0 i64) (l.add a (i 0)))\n      (= (y0 i64) (l.add a (i 1)))\n", pt0, "      (jump hd r0 (i 0)))\n", hd, pt, "      (= (k1 i64) (l.add k (i 1)))\n      (jump hd r1 k1)))\n", "  (func phi_mixed ((a i64) (n i64)) -> (val)\n", attrs, "    (block entry ((a i64) (n i64))\n", "      (= (x0 i64) (l.add a (i 0)))\n      (= (y0 i64) (l.add a (i 1)))\n", pt0, "      (jump hd r0 (i 0)))\n", hd, "      (= (p2 ptr) (l.alloc (i 24) (i 6296)))\n      (l.store (type val) p2 (i 8) s0)\n", "      (l.store (type i64) p2 (i 16) y1)\n      (= (r2 val) (l.tag p2 (i 5)))\n", "      (= (k1 i64) (l.add k (i 1)))\n      (jump hd r2 k1)))\n", "  (func phi_ver ((q0 val) (n i64)) -> (val)\n", attrs, "    (block entry ((q0 val) (n i64))\n      (jump hd q0 (i 0)))\n", hd, pt, "      (= (k1 i64) (l.add k (i 1)))\n      (jump hd r1 k1)))\n", "  (func phi_cons ((a val) (b val) (n i64)) -> (val)\n", attrs, "    (block entry ((a val) (b val) (n i64))\n", "      (= (c val) (h.cons a b))\n      (jump hd c n))\n", consHd, "    (block ex ()\n      (ret x)))\n", "  (func phi_esc ((a val) (b val) (n i64)) -> (val)\n", attrs, "    (block entry ((a val) (b val) (n i64))\n", "      (= (c val) (h.cons a b))\n      (jump hd c n))\n", consHd, "    (block ex ()\n      (ret p)))\n")
+}
+
+// Self-test fixture functions, part 5: local closures. Called through `rt_b_funcall`, through `call.clo` in a loop, by a
+// tail call and through a known higher-order function (all devirtualized and inlined), returned or stored (kept), and
+// in a function without `loop-opt` (untouched).
+func xaAirSroaStSrcE() any {
+	attrs := "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+	return alCat("  (func clo_lam ((x val)) -> (val)\n    (attrs (effects read trap))\n    (block entry ((x val))\n", "      (= (s val) (l.clo.self))\n      (= (cp val) (l.load (type val) s (i 36)))\n", "      (= (y val) (h.fx.add x cp))\n      (ret y)))\n", "  (func clo_ap ((f val) (x val)) -> (val)\n    (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((f val) (x val))\n      (= (r val) (call.rt (sym rt_b_funcall) f x))\n      (ret r)))\n", "  (func clo_fc ((a val) (k val)) -> (val)\n", attrs, "    (block entry ((a val) (k val))\n", "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.rt (sym rt_b_funcall) c a))\n      (ret r)))\n", "  (func clo_noattr ((a val) (k val)) -> (val)\n    (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((a val) (k val))\n", "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.rt (sym rt_b_funcall) c a))\n      (ret r)))\n", "  (func clo_loop ((a val) (k val) (n i64)) -> (val)\n", attrs, "    (block entry ((a val) (k val) (n i64))\n", "      (jump hd a (i 0)))\n    (block hd ((acc val) (i i64))\n      (= (z b1) (l.lt i n))\n      (br z bd ex))\n", "    (block bd ()\n      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.clo c acc) (attr pure t))\n", "      (= (i1 i64) (l.add i (i 1)))\n      (jump hd r i1))\n    (block ex ()\n      (ret acc)))\n", "  (func clo_tail ((a val) (k val)) -> (val)\n", attrs, "    (block entry ((a val) (k val))\n", "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (tailcall.clo c a (attr pure t))))\n", "  (func clo_hof ((a val) (k val)) -> (val)\n", attrs, "    (block entry ((a val) (k val))\n", "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call (sym clo_ap) c a))\n      (ret r)))\n", "  (func clo_esc ((a val) (k val)) -> (val)\n", attrs, "    (block entry ((a val) (k val))\n", "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.rt (sym rt_b_funcall) c a))\n      (ret c)))\n", "  (func clo_st ((a val) (k val)) -> (val)\n", attrs, "    (block entry ((a val) (k val))\n", "      (= (c val) (h.clo.new (sym clo_lam) k))\n      (= (r val) (call.clo c a) (attr pure t))\n      (= (p val) (h.cons r c))\n", "      (ret p)))\n")
+}
+
 // Number of instructions with opcode `op` over all blocks of a function.
 func xaAirSroaStCount(blocks any, b any, nb any, op any, acc any) any {
 	if (b >= nb) {
@@ -2048,12 +4935,12 @@ func xaAirSroaStMap(fns any, acc any) any {
 // function without `loop-opt` is untouched, and the rewritten module passes the AIR verifier. Returns nil on success or
 // the failing check names.
 func xaAirSroaSelftest() any {
-	pr := xaAirParseStr(alCat("(air-module st_sroa\n", alCat(xaAirSroaStSrcA(), alCat(xaAirSroaStSrcB(), xaAirSroaStSrcC()))))
+	pr := xaAirParseStr(alCat("(air-module st_sroa\n", alCat(xaAirSroaStSrcA(), alCat(xaAirSroaStSrcB(), alCat(xaAirSroaStSrcD(), alCat(xaAirSroaStSrcE(), xaAirSroaStSrcC()))))))
 	if alTruthy(xaAirErrP(pr)) {
 		return []any{alCat("sroa-parse: ", alStr(alTail(pr)))}
 	} else {
 		m0 := alTail(pr)
-		fns := xaAirSroaStMap(xaAirModFuncs(m0), nil)
+		fns := xaAirSroaStMap(xaAirSroaCloFns(xaAirModFuncs(m0), map[any]any{}), nil)
 		m := xaAirMkMod(xaAirModName(m0), xaAirModData(m0), fns, xaAirModAttrs(m0))
 		v0 := xaAirVerifyMod(m0)
 		v1 := xaAirVerifyMod(m)
@@ -2108,6 +4995,43 @@ func xaAirSroaSelftest() any {
 					),
 					"sroa-big-imm-not-folded",
 				),
+				xaAirOptLicmStCheck(
+					((xaAirSroaStN(m, "phi_pt", "l.alloc") == 0) && (xaAirSroaStN(m, "phi_pt", "call.rt") == 0)),
+					"sroa-phi-pt-loop-replaced",
+				),
+				xaAirOptLicmStCheck((xaAirSroaStN(m, "phi_cons", "h.cons") == 0), "sroa-phi-cons-loop-replaced"),
+				xaAirOptLicmStCheck((xaAirSroaStN(m, "phi_esc", "h.cons") == 2), "sroa-phi-escaping-kept"),
+				xaAirOptLicmStCheck((xaAirSroaStN(m, "phi_mixed", "l.alloc") == 2), "sroa-phi-mixed-shape-kept"),
+				xaAirOptLicmStCheck(
+					((xaAirSroaStN(m, "phi_ver", "l.alloc") == 1) && (xaAirSroaStN(m, "phi_ver", "h.is") == 2)),
+					"sroa-phi-entry-versioned",
+				),
+				xaAirOptLicmStCheck(
+					((xaAirSroaStN(m, "clo_fc", "h.clo.new") == 0) &&
+						(xaAirSroaStN(m, "clo_fc", "call.rt") == 0) &&
+						(xaAirSroaStN(m, "clo_fc", "h.fx.add") == 1)),
+					"sroa-clo-funcall-devirt",
+				),
+				xaAirOptLicmStCheck(
+					((xaAirSroaStN(m, "clo_loop", "h.clo.new") == 0) &&
+						(xaAirSroaStN(m, "clo_loop", "call.clo") == 0)),
+					"sroa-clo-loop-devirt",
+				),
+				xaAirOptLicmStCheck(
+					((xaAirSroaStN(m, "clo_tail", "h.clo.new") == 0) &&
+						(xaAirSroaStN(m, "clo_tail", "h.fx.add") == 1)),
+					"sroa-clo-tail-devirt",
+				),
+				xaAirOptLicmStCheck(
+					((xaAirSroaStN(m, "clo_hof", "h.clo.new") == 0) && (xaAirSroaStN(m, "clo_hof", "call") == 0)),
+					"sroa-clo-hof-devirt",
+				),
+				xaAirOptLicmStCheck(
+					(xaAirSroaStN(m, "clo_noattr", "h.clo.new") == 1),
+					"sroa-clo-no-attr-untouched",
+				),
+				xaAirOptLicmStCheck((xaAirSroaStN(m, "clo_esc", "h.clo.new") == 1), "sroa-clo-returned-kept"),
+				xaAirOptLicmStCheck((xaAirSroaStN(m, "clo_st", "h.clo.new") == 1), "sroa-clo-stored-kept"),
 			},
 			nil,
 		)

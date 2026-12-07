@@ -2998,6 +2998,7 @@ func xrtFmtCheckTestFiles() any {
 	return []any{
 		"tests/exp_prox_opt_test.aln",
 		"tests/exp_prox_opt_edge_test.aln",
+		"tests/compiler/p10_phi_clo_sroa_test.aln",
 		"tests/multi_target/p10_a64_codegen_w2_test.aln",
 		"tests/tooling_harness_check.aln",
 		"tests/t2_cli_flags.aln",
@@ -3556,6 +3557,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 			"air-m6-selfhost",
 			"",
 			[]any{repo, needCd, "air-m6s", xrtAlnScript(repo, "tests/air_m6_selfhost.aln", nil), envS},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"p10-phi-clo-sroa",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p10pcs",
+				xrtAlnScript(repo, "tests/compiler/p10_phi_clo_sroa_test.aln", nil),
+				envS,
+			},
 		),
 	}
 }
