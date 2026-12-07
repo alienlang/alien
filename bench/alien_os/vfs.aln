@@ -1,0 +1,32 @@
+;;; Single-process VFS microbenchmark used to isolate table validation and existing-file CAS.
+(import exp.os_vfs :as v)
+(export xa-cli-main)
+
+;; Spread a full file table over sixteen implicit directories.
+(def- files ((i i64) (n i64) (m (map str any))) -> (map str any)
+  (if (fx= i n) m
+    (files (fx+ i 1) n (put m (cat "/d" (str (fxand i 15)) "/f" (str i)) "abc"))))
+
+;; Time initialization separately from preparing the manifest, counting bytes validated.
+(def- boots ((i i64) (m (map str any)) (total i64)) -> i64
+  (if (fx= i 0) total
+    (let ((fs (v/os-vfs-new m nil 65536 4194304 256)))
+      (if fs (boots (fx- i 1) m (fx+ total (v/os-vfs-used fs))) (error "boot failed")))))
+
+;; Advance the same file through CAS commits; return final revision plus used bytes.
+(def- rewrites ((i i64) (fs (map str any)) (rev i64)) -> i64
+  (if (fx= i 0) (fx+ rev (v/os-vfs-used fs))
+    (let ((r (v/os-vfs-write fs "/d15/f255" "xyz" rev nil)))
+      (if (at r 0) (rewrites (fx- i 1) (at r 2) (at r 1)) (error (at r 1))))))
+
+;; Warm both paths, then emit boot ns, CAS ns and their respective digests.
+(def xa-cli-main () -> i64 !io
+  (let* ((m (files 0 256 (map))) (fs (v/os-vfs-new m nil 65536 4194304 256)))
+    (if fs
+      (let* ((_ (boots 8 m 0)) (_ (rewrites 50 fs 1))
+             (t0 (sys-time-ns)) (d0 (boots 50 m 0)) (t1 (sys-time-ns))
+             (d1 (rewrites 1500 fs 1)) (t2 (sys-time-ns)))
+        (if (not (and (fx= d0 38400) (fx= d1 2269))) (error "VFS checksum mismatch"))
+        (print (cat (str (fx- t1 t0)) " " (str (fx- t2 t1)) " " (str d0) " " (str d1)))
+        0)
+      (error "invalid VFS fixture"))))
