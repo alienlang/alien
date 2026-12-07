@@ -2509,7 +2509,7 @@ function xaAirOptLvStUnforceOk(m, fname) {
  * Family-4 self-test (part of `xa-air-opt-selftest`): raw-pointer loops are never SLP-vectorized and stay
  * verifiable, a probed two-latch copy becomes SLP code and a reversed one a scalar trace, both behind an `lv-wdisp`
  * dispatch of an `lv-wfh` header that ACR revocation removes, and a sqrt(x) / x two-latch map becomes one `v.sqrt`
- * and one `v.div`. Returns nil or the failing check names.
+ * and one `v.div`; then the window self-test (xa-air-opt-bw-selftest). Returns nil or the failing check names.
  */
 function xaAirOptLvSelftest() {
   const src = ("(air-module lv_st (attrs privileged)\n" + xaAirOptLvStPtrSrc() + xaAirOptLvStWarm("lv_wcp2", null, null) + xaAirOptLvStWrem() + xaAirOptLvStWarm("lv_wrev2", true, null) + xaAirOptLvStWrem() + xaAirOptLvStWarm("lv_wdiv2", null, true) + xaAirOptLvStWrem() + ")\n");
@@ -2553,7 +2553,7 @@ function xaAirOptLvSelftest() {
         ),
         xaAirOptLicmStCheck(xaAirOptLvStUnforceOk(m, "lv_wdiv2"), "lv-wdiv2-unforce")
       ],
-      null
+      xaAirOptBwSelftest()
     );
   }
 }

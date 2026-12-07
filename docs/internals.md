@@ -43,7 +43,7 @@ Compiled Alien binaries and the compiler itself require **only the Linux kernel*
 
 ### Compiler Source Layout (`src/`)
 
-The compiler source is organized into **184 modular `.aln` files** (164 core modules plus 20 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
+The compiler source is organized into **185 modular `.aln` files** (165 core modules plus 20 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
 
 | Role | Module | Responsibility |
 |---|---|---|
@@ -110,7 +110,7 @@ The compiler source is organized into **184 modular `.aln` files** (164 core mod
 | | `src/xa_acr_compile.aln` | x86-64 ACR compile pipeline |
 | | `src/xa_acr_compile_a64.aln` | AArch64 ACR compile pipeline |
 
-The table above groups the main compiler modules by subsystem rather than listing all 184 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
+The table above groups the main compiler modules by subsystem rather than listing all 185 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
 
 *(Incremental dev builds of the modular compiler are also supported via `make compiler-fast`, which invokes `build/alien-link` with per-module `.xao` caching.)*
 

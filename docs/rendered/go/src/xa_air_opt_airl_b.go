@@ -5355,8 +5355,9 @@ func xaAirOptLKindGuardFold(fn any) any {
 // folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
 // merge when edges changed, pruning, DCE, and alloc coalescing, then on `-O2` (`loop-opt`) functions cold-path f64
 // box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
-// invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn),
-// and, last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
+// invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
+// straight-line bounds-check window coalescing (xa-air-opt-bw-fn), and, last, writable-flag threading between chained
+// in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
 func xaAirOptLFn(fn0 any) any {
 	f0 := xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(fn0))))
 	f1 := xaAirOptLicmFn(f0)
@@ -5371,7 +5372,7 @@ func xaAirOptLFn(fn0 any) any {
 			return f1
 		}
 	}()
-	return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLoopFn(f2)))
+	return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(f2))))
 }
 
 // The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
