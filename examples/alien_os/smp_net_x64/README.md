@@ -17,7 +17,7 @@ A bootable multi-vCPU AlienOS kernel and its rootless VMM: INIT-SIPI-SIPI bring-
 | [`build_smp_net.aln`](build_smp_net.aln) | Builds both guest images, the VMM, the baselines and the MIR dumps after unlinking every earlier output, and fails closed unless `alien-ir-verify --strict-unpriv` passes 45/45 x86-64 and 45/45 AArch64 leaves and all 21 `.globl` exports alias into the blob and appear in both dumps (`--check-mir WORK` re-runs the gate) |
 
 ```sh
-# 44/44 checks (MIR gate + 7 tampered sets, 26 malformed ELFs, AC/DF flag witness, VirtIO/IO-port/NMI/shootdown/wire suites)
+# 44/44 checks (MIR gate + 7 tampered sets, 27 malformed ELF inputs, AC/DF flag witness, VirtIO/IO-port/NMI/shootdown/wire suites)
 PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/run_os_smp_net_test.aln
 WORK=$(mktemp -d) && build/alien-run --lib-dir lib examples/alien_os/smp_net_x64/build_smp_net.aln "$WORK"
 "$WORK/kvm_smp_net" --kernel "$WORK/smpnet-aos.elf" --cpus 4 --script-text $'smp\nsched 300 6 1000\nshoot 32\nhalt\n'
