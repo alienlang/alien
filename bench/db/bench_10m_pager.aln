@@ -1,8 +1,10 @@
 ;;; bench/db/bench_10m_pager.aln -- 10M-row variable-schema exp.db.pager_schema table in a 16 MiB buffer pool
 ;;; Run: build/alien -O2 --strict-types --lib-dir lib --file bench/db/bench_10m_pager.aln --run main --args '(10000000)'
-;;; Entry points: main (16 MiB bounded pool, covering index on ts; pairs with RocksDB), mmap (the same with
-;;; pschema-open-mmap: pager.db and heap.dat mapped read-only; pairs with LMDB) and plain (pool, standard
-;;; loc-checked index: the pre-covering baseline). Each takes the row count.
+;;; Entry points (each takes the row count): main (heap.dat layout, 16 MiB bounded pool, covering index on ts; pairs
+;;; with RocksDB), mmap (inline table, pschema-open-inline: every row lives in the primary B+Tree leaves, pager.db and
+;;; heap.dat mapped read-only, covering index on ts; pairs with LMDB), heapmmap (the heap.dat layout mapped: the Wave
+;;; 11-2 mmap arm), inline (inline table in the bounded pool) and plain (heap layout, pool, standard loc-checked index:
+;;; the pre-covering baseline).
 ;;; Pairs with bench/db/bench_10m_oss.cpp (RocksDB / LMDB, same rows, keys, probes and checksums); every checksum is
 ;;; also compared with its closed-form ground truth (truth=ok / truth=BAD).
 ;;; Rows (pk, ts i64 = pk / 4, cat str "c" + 3 digits, score f64, flag bool) with a disk-backed secondary index on
@@ -74,10 +76,9 @@
            (v (if (null row) -1000000000 (match (at (dbt/dbrow-vals row) 0) ((dbt/DbInt x) x) (_ -1000000000)))))
       (gets s1 (fx+ i 1) cnt n (fx+ acc v)))))
 
-;; The row of pk at the loc register, read through the heap mapping when the table has one (a borrow of the state).
-(defmacro st-row (st pk)
-  `(ps/pschema-row-at (i64-vec-ref ,st (ps/pschema-ix-hmap)) (i64-vec-ref ,st (ps/pschema-ix-hmlen))
-                      (i64-vec-ref ,st (ps/pschema-ix-fd)) (i64-vec-ref ,st (ps/pschema-ix-loc)) ,pk))
+;; The row pschema-get just found for pk (leaf entries of an inline table, else the heap through its mapping when
+;; there is one).
+(defmacro st-row (st pk) `(ps/pschema-cur-row ,st ,pk))
 
 ;; Sum of the n result pks of the scan buffer from slot i.
 (def- sum-pks ((st !i64-vec) (i i64) (n i64) (acc i64)) -> !i64-vec
@@ -182,11 +183,16 @@
 (def- line ((tag str) (ns i64) (cnt i64) (chk i64)) -> bool !io
   (let ((_ (print (cat "  " tag "=" (fmt-ms ns) " ms (" (str (ops cnt ns)) " ops/s, chk=" (str chk) ")")))) t))
 
-;; Open the benchmark table in dir: mode 1 maps pager.db and heap.dat (pschema-open-mmap), else the bounded pool.
+;; Open the benchmark table in dir: modes 0 and 2 the heap layout in the bounded pool, 1 an inline table mapped, 3 an
+;; inline table in the pool, 4 the heap layout mapped.
 (def- open-table ((dir str) (mode i64)) -> !i64-vec (!fs !fs-ro !try)
-  (if (fx= mode 1) (ps/pschema-open-mmap dir (cols) (pool-frames) 0) (ps/pschema-open dir (cols) (pool-frames) 0)))
+  (cond
+    ((fx= mode 1) (ps/pschema-open-inline dir (cols) (pool-frames) 0 t))
+    ((fx= mode 3) (ps/pschema-open-inline dir (cols) (pool-frames) 0 nil))
+    ((fx= mode 4) (ps/pschema-open-mmap dir (cols) (pool-frames) 0))
+    (t (ps/pschema-open dir (cols) (pool-frames) 0))))
 
-;; Index on ts: covering for modes 0 and 1, the standard loc-checked index for mode 2.
+;; Index on ts: the standard loc-checked index for mode 2, covering for every other mode.
 (def- make-index ((st !i64-vec) (mode i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx= mode 2) (ps/pschema-idx-create st 0) (ps/pschema-add-covering-index st 0)))
 
@@ -199,8 +205,7 @@
                         (str ts) ")"))))
     ok))
 
-;; Run every phase over n rows in a fresh scratch table (mode 0 pool + covering index, 1 mmap + covering index, 2 pool
-;; + standard index), then remove it. Returns 0 when error-free, every checksum matches its ground truth and every
+;; Run every phase over n rows in a fresh scratch table (the modes of open-table and make-index), then remove it. Returns 0 when error-free, every checksum matches its ground truth and every
 ;; reopened row checks out.
 (def- run-bench ((n0 i64) (mode i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((n (if (fx< n0 100000) 10000000 n0))
@@ -243,7 +248,9 @@
          (rc2 (ps/pschema-close r1))
          (hwm (vm-hwm))
          (_rm (sys-exec (list "rm" "-rf" "--" dir0) ""))
-         (tag (cond ((fx= mode 1) "mmap pager.db + heap.dat, covering index") ((fx= mode 2) "pool, standard index") (t "pool, covering index"))))
+         (tag (cond ((fx= mode 0) "heap rows, pool, covering index") ((fx= mode 1) "inline rows, mmap, covering index")
+                    ((fx= mode 2) "heap rows, pool, standard index") ((fx= mode 3) "inline rows, pool, covering index")
+                    (t "heap rows, mmap pager.db + heap.dat, covering index"))))
     (progn
       (print (cat "  reopen=" (fmt-ms (fx- t8 t7)) " ms (1,000 rows re-checked, mismatches=" (str bad) ")"))
       (print (cat "AlienDB pager_schema " (str n) " rows (-O2, " (str (fx/ (fx* (pool-frames) 4) 1024)) " MiB pool, " tag
@@ -253,14 +260,22 @@
                   (str (fx/ hwm 1024)) " MiB | err=" (str err)))
       (if (and truth (fx= err 0) (fx= rc 0) (fx= rc2 0) (fx= bad 0)) 0 1))))
 
-;; 16 MiB bounded pool with a covering index on ts (pairs with RocksDB 9.7.3).
+;; Heap layout, 16 MiB bounded pool, covering index on ts (pairs with RocksDB 9.7.3).
 (def main ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (run-bench n0 0))
 
-;; Opt-in read-only mappings of pager.db and heap.dat with a covering index on ts (pairs with LMDB 0.9.33).
+;; Inline table with read-only mappings of pager.db and heap.dat, covering index on ts (pairs with LMDB 0.9.33).
 (def mmap ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (run-bench n0 1))
 
-;; 16 MiB bounded pool with the standard loc-checked index on ts (the pre-covering baseline).
+;; Heap layout, 16 MiB bounded pool, the standard loc-checked index on ts (the pre-covering baseline).
 (def plain ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (run-bench n0 2))
+
+;; Inline table, 16 MiB bounded pool, covering index on ts.
+(def inline ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (run-bench n0 3))
+
+;; Heap layout (Wave 11-2 mmap), pager.db and heap.dat mapped, covering index on ts.
+(def heapmmap ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (run-bench n0 4))
