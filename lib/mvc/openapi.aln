@@ -1,7 +1,7 @@
 ;;; Pure OpenAPI bridge for AlienMVC route and schema metadata.
 (module mvc.openapi
   (export
-    ApiModel api-model ApiBinding make-apibinding MvcApiCfg make-mvcapicfg
+    ApiModel api-model ApiBinding make-apibinding make-apibinding-ex MvcApiCfg make-mvcapicfg
     ApiAuthView AuthSession AuthBearer AuthPublic
     mvc-openapi-auth-view mvc-openapi-check-boot mvc-openapi-build mvc-openapi-emit-opts mvc-openapi-render
     mvc-openapi-conformance ApiServeMode ApiServeOff ApiServeDevLoopback ApiServeAuthenticated ApiServePublic
@@ -19,9 +19,39 @@
   ;; Keep model field projections and the name-only secret audit inventory together.
   (struct ApiModel (name str) (fields (list core/ApiFieldMeta)) (secret-names (list str)))
 
-  ;; Bind an OpenAPI contract for a single method or every method of a handler.
-  (struct ApiBinding (handler str) (method (? str)) (req-schema (? str)) (resp oa/OaRespShape)
-    (status i64) (media str) (summary str))
+  ;; Bind an OpenAPI contract for a single method or every method of a handler, with optional description and parameters.
+  (data ApiBinding
+    (ApiBind (handler str) (method (? str)) (req-schema (? str)) (resp oa/OaRespShape)
+      (status i64) (media str) (summary str) (desc str) (params (list oa/OaParam))))
+
+  ;; Construct an ApiBinding with default empty description and no extra header/query parameters.
+  (def make-apibinding ((handler str) (method (? str)) (req-schema (? str)) (resp oa/OaRespShape)
+                        (status i64) (media str) (summary str)) -> ApiBinding
+    (ApiBind handler method req-schema resp status media summary "" nil))
+
+  ;; Construct an ApiBinding with explicit operation description and extra header/query parameters (e.g. If-Match).
+  (def make-apibinding-ex ((handler str) (method (? str)) (req-schema (? str)) (resp oa/OaRespShape)
+                           (status i64) (media str) (summary str) (desc str) (params (list oa/OaParam))) -> ApiBinding
+    (ApiBind handler method req-schema resp status media summary desc params))
+
+  ;; Extract handler name from ApiBinding.
+  (def- apibinding-handler ((b ApiBinding)) -> str (match b ((ApiBind h _ _ _ _ _ _ _ _) h)))
+  ;; Extract optional HTTP method override from ApiBinding.
+  (def- apibinding-method ((b ApiBinding)) -> (? str) (match b ((ApiBind _ m _ _ _ _ _ _ _) m)))
+  ;; Extract optional request schema name from ApiBinding.
+  (def- apibinding-req-schema ((b ApiBinding)) -> (? str) (match b ((ApiBind _ _ rq _ _ _ _ _ _) rq)))
+  ;; Extract response shape from ApiBinding.
+  (def- apibinding-resp ((b ApiBinding)) -> oa/OaRespShape (match b ((ApiBind _ _ _ rp _ _ _ _ _) rp)))
+  ;; Extract success HTTP status code from ApiBinding.
+  (def- apibinding-status ((b ApiBinding)) -> i64 (match b ((ApiBind _ _ _ _ st _ _ _ _) st)))
+  ;; Extract response media type from ApiBinding.
+  (def- apibinding-media ((b ApiBinding)) -> str (match b ((ApiBind _ _ _ _ _ md _ _ _) md)))
+  ;; Extract operation summary from ApiBinding.
+  (def- apibinding-summary ((b ApiBinding)) -> str (match b ((ApiBind _ _ _ _ _ _ sm _ _) sm)))
+  ;; Extract optional operation description from ApiBinding.
+  (def- apibinding-desc ((b ApiBinding)) -> str (match b ((ApiBind _ _ _ _ _ _ _ ds _) ds)))
+  ;; Extract optional extra operation parameters from ApiBinding.
+  (def- apibinding-params ((b ApiBinding)) -> (list oa/OaParam) (match b ((ApiBind _ _ _ _ _ _ _ _ ps) ps)))
 
   ;; Pure source of truth shared by CLI generation, response conformance and serving actions.
   (struct MvcApiCfg (title str) (version str) (desc str) (servers (list str)) (origin str) (bearer-on bool)
@@ -281,10 +311,15 @@
            (let* ((p (path-parts pattern 1 nil nil))
                   (session (match auth ((AuthSession) t) (_ nil))) (mut (and session (not (safe-method-p m))))
                   (sec (match auth ((AuthSession) "sessionCookie") ((AuthBearer) "bearerAuth") (_ nil)))
-                  (desc (cond (mut (origin-rule)) ((null sec) "Public access is an explicit documentation override.") (t ""))))
+                  (base-desc (cond (mut (origin-rule)) ((null sec) "Public access is an explicit documentation override.") (t "")))
+                  (extra-desc (apibinding-desc b))
+                  (desc (cond ((equal base-desc "") extra-desc)
+                              ((equal extra-desc "") base-desc)
+                              (t (cat base-desc " " extra-desc))))
+                  (base-params (if mut (append (cdr p) (list (csrf-param (eq (core/routedoc-format d) 'json)))) (cdr p)))
+                  (all-params (append base-params (apibinding-params b))))
              (res/Ok (make-operation
-               (oa/make-openapiroute m (car p) id (apibinding-summary b) desc
-                 (if mut (append (cdr p) (list (csrf-param (eq (core/routedoc-format d) 'json)))) (cdr p))
+               (oa/make-openapiroute m (car p) id (apibinding-summary b) desc all-params
                  (apibinding-req-schema b) (oa/oa-shape-schema shape) sec nil)
                (oa/make-oaopmeta id status media shape))))))))))
 
@@ -341,9 +376,9 @@
         (list (oa/make-oasecscheme "sessionCookie" (oa/SecApiKeyCookie (trc/mvc-session-cookie-name-for-origin (mvcapicfg-origin cfg)))
                 "MVC session cookie")) nil)))
 
-  ;; Standard MVC errors are shared by the entire spec; only validation has a schema.
+  ;; Standard MVC responses are shared by the spec (304 on safe methods, 412/428 for preconditions, 429 rate limit).
   (def- mvc-emit-opts ((ms (list oa/OaOpMeta))) -> oa/OaEmitOpts
-    (oa/make-oaemitopts (list 400 404 429 503) (list 401 403) (list 413 415 422)
+    (oa/make-oaemitopts (list 304 400 404 412 429 503) (list 401 403) (list 413 415 422 428)
       (list (cons 422 "MvcValidationErrors")) t ms))
 
   ;; Validate the final spec once for all artifact kinds, retaining the companion operation contracts.

@@ -645,10 +645,12 @@
            (rs (resolve-schema ns (openapiroute-resp-schema (nroute-route nr))))
            (codes (append (oaemitopts-base-errors opts) (if secured (oaemitopts-auth-errors opts) nil)
                     (if (null rq) nil (oaemitopts-body-errors opts))))
-           ((seen (map i64 bool)) (map)))
+           (safe-p (or (equal (nroute-method nr) "get") (equal (nroute-method nr) "head")))
+           ((seen0 (map i64 bool)) (map))
+           (seen (put (if safe-p seen0 (put seen0 304 t)) code t)))
       (cat ",\"responses\":{\"" (str code) "\":{\"description\":" (json/quote-str (success-reason code))
            (if (null m) (if (null rs) "" (cat ",\"content\":" (content-json rs))) (success-content ns m))
-           "}" (errors-json codes ns (put seen code t) nil) ",\"default\":{\"description\":\"Error\"}}")))
+           "}" (errors-json codes ns seen nil) ",\"default\":{\"description\":\"Error\"}}")))
 
   ;; Emit one operation object.
   (def- op-json! ((sb !strbuf) (ns NSpec) (nr NRoute)) -> !strbuf

@@ -654,9 +654,14 @@ Wave 6.5 connects kernel-verified TCP peer addresses (`acr_net/acr-tcp-peer-addr
 
 - **Real kernel `WebReq.peer-addr` on live TCP & TLS**: [`web.server`](../lib/web/server.aln) (H1) and [`web.tls_split`](../lib/web/tls_split.aln) (TLS 1.3 ALPN H1 and H2) query `acr-tcp-peer-addr` once per accepted socket with zero per-request syscall overhead, unlocking real live `proxy-extract-client` trusted CIDR chains, `MetricsAuthLoopbackOnly` / `MetricsAuthCidrs` on `/metrics`, and kernel-verified loopback checks on `/mvc/_dev`. (`web.h3_server` keeps `peer-addr = ""` fail-closed until `acr_h3` exposes QUIC peer addresses.)
 - **Cooperative `SIGTERM` / `SIGINT` graceful drain**: [`mvc.app_unified`](../lib/mvc/app_unified.aln) (`mvc-serve-unified-signals`, `mvc-unified-await-stop`) and [`mvc.prod`](../lib/mvc/prod.aln) (`enable-os-signals = t` by default) arm process-wide `SIGINT`/`SIGTERM` handlers, coexist cleanly with `ShutdownFlagFile`, trigger single-owner two-phase drain on signal delivery, and preserve the exact terminal `ShutdownOutcome` (`ShutdownGraceful` vs `ShutdownDeadlineExpired`) for all concurrent and late callers.
-- **One-config production composition (`mvc.prod`)**: `MvcProdCfg` and `mvc-serve-prod` / `mvc-serve-prod-ext` wire unified TLS 1.3 (ALPN `h2` + `http/1.1`), OS signal drain, `/metrics`, `/mvc/_dev`, W3C `traceparent` tracing, verified blob storage (`mvc.storage`), transactional outbox mail (`mvc.mail`), and signed outbound webhook breaker pools (`web.webhook`) without bloating minimal `mvc.app`.
+- **One-config production composition (`mvc.prod`)**: `MvcProdCfg` and `mvc-serve-prod` / `mvc-serve-prod-ext` (plus Wave 7 `mvc-serve-prod-ex` / `mvc-serve-prod-ext-ex` for `MvcExtOpts`) wire unified TLS 1.3 (ALPN `h2` + `http/1.1`), OS signal drain, `/metrics`, `/mvc/_dev`, W3C `traceparent` tracing, verified blob storage (`mvc.storage`), transactional outbox mail (`mvc.mail`), and signed outbound webhook breaker pools (`web.webhook`) without bloating minimal `mvc.app`.
 - **Production project scaffolder (`alien-mvc new <name> --prod`)**: generates a self-contained Wave 6.5 production project pre-wired with `mvc.prod`, TLS 1.3, loopback `/metrics`, storage, mail preview, webhook breaker pool, OS signal drain, and a built-in `--self-test`.
-- **Flagship multi-tenant SaaS showcase**: [`examples/mvc/alienmvc_saas.aln`](../examples/mvc/alienmvc_saas.aln) exercises `Workspace`, `Doc`, and `Attachment` models on `DurableTier2Sync`, auto-escaped SSR + live SSE `/mvc/stream`, sessions + CSRF + Bearer JWT, real kernel `peer-addr`, verified multipart blob upload and download, transactional outbox email, signed webhooks, loopback `/metrics`, and live `SIGTERM` graceful shutdown:
+- **Flagship multi-tenant SaaS showcase (all Wave 1-7 batteries)**: [`examples/mvc/alienmvc_saas.aln`](../examples/mvc/alienmvc_saas.aln) is AlienMVC's end-to-end production reference application exercising `Workspace` (`:secret t` webhook key), `Doc` (`:etag-col` + `:pinned-update t`), and `Attachment` (`:secret t` generation ID) on `DurableTier2Sync`, auto-escaped SSR + live SSE `/mvc/stream`, sessions + CSRF + Bearer JWT, real kernel `peer-addr`, verified multipart blob upload and download, transactional outbox email, signed webhooks, loopback `/metrics`, live `SIGTERM` graceful shutdown, and every Wave 7 battery:
+  - **BREACH-safe compression & bomb-capped request decoding**: public catalog `GET /api/v1/plans` classified `CompressPublic` (returns `Content-Encoding: gzip`, `Vary: Accept-Encoding`, strong `ETag`, and `304 Not Modified` on `If-None-Match`), while authenticated HTML `/` (CSRF) and private APIs stay `CompressNever`; `MvcExtOpts.body-decode` decodes compressed JSON requests while rejecting zip bombs with `413`.
+  - **Bounded HTTP response cache & durable `cache_repo` persistence**: `GET /api/v1/plans` (`CacheShared` with canonical path/host keying immune to query-string poisoning, persisted to `DiskDb` table 15 via `mvc.cache_repo` and warm-started across restart) and `GET /api/v1/workspaces/summary` (`CachePerPrincipal`, strictly tenant-isolated).
+  - **Bounded fixed-K GCRA rate gate**: `mvc.ratelimit` wired into `MvcExtOpts.rate-gate` and enforced across pre-MVC hooks via `mvc-rate-gate-check` (covering `/peer`, `GET /api/v1/plans`, and `POST /api/v1/attachments`), returning `429 Too Many Requests` + `Retry-After` under burst and recovering cleanly after replenishment.
+  - **Optimistic concurrency (`:etag-col` + required `If-Match`)**: `GET /api/v1/docs/:id` emits a strong `ETag`; `PUT /api/v1/docs/:id` requires `If-Match` (`428 Precondition Required` when absent, `412 Precondition Failed` on stale tag, `200 OK` with bumped `ETag` on match via `cond-write-plan` + `doc-update-pinned!`, and `404 Not Found` on cross-tenant access).
+  - **Zero-drift OpenAPI 3.1 spec & TypeScript SDK**: pure `--caps none` shared spec [`examples/mvc/alienmvc_saas_spec.aln`](../examples/mvc/alienmvc_saas_spec.aln) and CLI entry [`examples/mvc/alienmvc_saas_api.aln`](../examples/mvc/alienmvc_saas_api.aln), checked-in OpenAPI 3.1 spec [`examples/mvc/alienmvc_saas_openapi.json`](../examples/mvc/alienmvc_saas_openapi.json), generated TypeScript client [`examples/mvc/alienmvc_saas_client.ts`](../examples/mvc/alienmvc_saas_client.ts) (typing required `if-match` on `PUT /api/v1/docs/{id}` with zero `:secret` columns leaked), and loopback-gated `GET /openapi.json` (`ApiServeDevLoopback`, byte-identical to the checked-in spec):
 
 ```bash
 # Scaffold and run a Wave 6.5 production project:
@@ -664,11 +669,17 @@ Wave 6.5 connects kernel-verified TCP peer addresses (`acr_net/acr-tcp-peer-addr
 ./build/alien --acr --strict-types -O2 --lib-dir lib --file /tmp/myprod/app.aln --out-elf /tmp/myprod/app
 /tmp/myprod/app -- --self-test
 
-# Compile and run the flagship multi-tenant SaaS showcase self-test:
+# Compile and run the flagship multi-tenant SaaS showcase self-test (Waves 1-7):
 ./build/alien --acr --strict-types -O2 --lib-dir lib \
   --file examples/mvc/alienmvc_saas.aln --out-elf /tmp/alienmvc-saas
 /tmp/alienmvc-saas -- --self-test
 # alienmvc_saas self-test: PASS
+
+# Verify zero drift on the checked-in OpenAPI 3.1 spec and TypeScript client:
+./build/alien-mvc gen openapi --file examples/mvc/alienmvc_saas_api.aln \
+  --routes-from examples/mvc/alienmvc_saas.aln --check examples/mvc/alienmvc_saas_openapi.json
+./build/alien-mvc gen client --lang ts --file examples/mvc/alienmvc_saas_api.aln \
+  --routes-from examples/mvc/alienmvc_saas.aln --check examples/mvc/alienmvc_saas_client.ts
 ```
 
 ---
@@ -677,8 +688,8 @@ Wave 6.5 connects kernel-verified TCP peer addresses (`acr_net/acr-tcp-peer-addr
 
 Wave 7 integrates production compression, caching, conditional writes, and bounded rate limiting into AlienMVC as strictly opt-in extensions while leaving existing `defapp` apps without `:ext` unchanged (see [the Wave 7 design](ALIEN-WEB-WAVE7-DESIGN.md)):
 
-- **MVC Extension Seam (`mvc.ext_core`, `mvc.app`, `mvc.app_unified`):**
-  - `MvcExtOpts` (`rate-gate`, `body-decode`, `resp-filter`, `resp-encode`) attaches via `defapp (:ext <expr>)`, `mvc-serve-routes-ex`, `mvc-runtime-boot-no-listeners-ex`, or `mvc-serve-unified-ex`.
+- **MVC Extension Seam (`mvc.ext_core`, `mvc.app`, `mvc.app_unified`, `mvc.prod`):**
+  - `MvcExtOpts` (`rate-gate`, `body-decode`, `resp-filter`, `resp-encode`) attaches via `defapp (:ext <expr>)`, `mvc-serve-routes-ex`, `mvc-runtime-boot-no-listeners-ex`, `mvc-serve-unified-ex`, or `mvc-serve-prod-ex` / `mvc-serve-prod-ext-ex`.
   - Boot checks reject mutually exclusive configurations (`MvcAppCfg.rate` + `rate-gate`, `MvcAppCfg.gzip` + `resp-encode`, `head-certified` + `resp-filter`, and `head-certified` on any `'session` route).
   - `ext-resp-guard` enforces cookie multiset preservation across headers and trailers, `Cache-Control` directive preservation, header-only `'filter` isolation (including ETag and floor-signal protection), `no-transform` preservation, and `SafeHtml` provenance.
   - When `body-decode` is enabled, the H1 connection loop runs at arena depth 0 so string-builder decoding remains writable; direct `mvc-dispatch` callers must likewise avoid wrapping calls in `with-arena`.
