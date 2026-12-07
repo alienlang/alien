@@ -1207,7 +1207,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_i64_vec_radix_part8") or
             al_equal(nm, "rt_b_i64_vec_hash_sum") or
             al_equal(nm, "rt_b_i64_vec_ntt") or
-            al_equal(nm, "rt_b_i64_vec_pqmul")):
+            al_equal(nm, "rt_b_i64_vec_pqmul") or
+            al_equal(nm, "rt_b_i64_vec_ecc")):
             return 4
         elif (al_equal(nm, "rt_b_i32_vec_mask_range") or al_equal(nm, "rt_b_i32_vec_filter_range")):
             return 5

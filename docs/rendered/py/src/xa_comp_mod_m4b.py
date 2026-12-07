@@ -714,10 +714,15 @@ def xa_air_m4b_nonjit_stubs_ir(rt_names):
         if al_truthy(xa_rt_aead_needed_p(rt_names))
         else base
     )
+    with_ecc = (
+        xa_append_fast(with_aead, xa_rt_ecc_x64_ir())
+        if al_truthy(xa_rt_ecc_needed_p(rt_names))
+        else with_aead
+    )
     if al_truthy(xa_rt_ffi_bmi2_needed_p(rt_names)):
-        return xa_append_fast(with_aead, xa_rt_ffi_bmi2_x64_ir())
+        return xa_append_fast(with_ecc, xa_rt_ffi_bmi2_x64_ir())
     else:
-        return with_aead
+        return with_ecc
 
 # Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries.
 def xa_air_m4b_jit_err_i64_stubs(i, acc):
@@ -726,7 +731,7 @@ def xa_air_m4b_jit_err_i64_stubs(i, acc):
     else:
         return xa_air_m4b_jit_err_i64_stubs((i + 1), xa_asm(acc, label(("rt_err_i64_r" + str(i))), jmp("rt_err_not_num")))
 
-# Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD HW leaves for M4b.
+# Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD + ECC HW leaves for M4b.
 def xa_air_m4b_jit_compat_ir():
     return xa_append_fast(
         reverse(
@@ -753,7 +758,7 @@ def xa_air_m4b_jit_compat_ir():
                 jmp("rt_i64_to_val")
             ))
         ),
-        xa_append_fast(xa_rt_aead_x64_ir(), xa_rt_ffi_bmi2_x64_ir())
+        xa_append_fast(xa_rt_aead_x64_ir(), xa_append_fast(xa_rt_ecc_x64_ir(), xa_rt_ffi_bmi2_x64_ir()))
     )
 
 # Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`.

@@ -742,10 +742,15 @@ pub fn xa_air_m4b_nonjit_stubs_ir(rt_names: Val) -> Val {
     } else {
         base
     };
-    if al_truthy(&(xa_rt_ffi_bmi2_needed_p(rt_names))) {
-        xa_append_fast(with_aead, xa_rt_ffi_bmi2_x64_ir())
+    let with_ecc = if al_truthy(&(xa_rt_ecc_needed_p(rt_names))) {
+        xa_append_fast(with_aead, xa_rt_ecc_x64_ir())
     } else {
         with_aead
+    };
+    if al_truthy(&(xa_rt_ffi_bmi2_needed_p(rt_names))) {
+        xa_append_fast(with_ecc, xa_rt_ffi_bmi2_x64_ir())
+    } else {
+        with_ecc
     }
 }
 
@@ -758,7 +763,7 @@ pub fn xa_air_m4b_jit_err_i64_stubs(i: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD HW leaves for M4b.
+/// Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD + ECC HW leaves for M4b.
 pub fn xa_air_m4b_jit_compat_ir() -> Val {
     xa_append_fast(
         reverse(
@@ -785,7 +790,7 @@ pub fn xa_air_m4b_jit_compat_ir() -> Val {
                 jmp("rt_i64_to_val")
             ))
         ),
-        xa_append_fast(xa_rt_aead_x64_ir(), xa_rt_ffi_bmi2_x64_ir())
+        xa_append_fast(xa_rt_aead_x64_ir(), xa_append_fast(xa_rt_ecc_x64_ir(), xa_rt_ffi_bmi2_x64_ir()))
     )
 }
 

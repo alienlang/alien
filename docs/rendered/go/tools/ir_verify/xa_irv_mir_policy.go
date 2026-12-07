@@ -1344,7 +1344,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_i64_vec_radix_part8") ||
 			alEqual(nm, "rt_b_i64_vec_hash_sum") ||
 			alEqual(nm, "rt_b_i64_vec_ntt") ||
-			alEqual(nm, "rt_b_i64_vec_pqmul")) {
+			alEqual(nm, "rt_b_i64_vec_pqmul") ||
+			alEqual(nm, "rt_b_i64_vec_ecc")) {
 			return 4
 		} else if (alEqual(nm, "rt_b_i32_vec_mask_range") || alEqual(nm, "rt_b_i32_vec_filter_range")) {
 			return 5

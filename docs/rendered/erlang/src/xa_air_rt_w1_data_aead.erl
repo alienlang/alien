@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 54 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 61 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_aead_data/0, xa_air_rt_w1d_keccak_data/0, xa_air_rt_w1d_kk_rc_halves/0, xa_air_rt_w1d_kk_u32_rev/2, xa_air_rt_w1d_kk_rc_bytes/2, xa_air_rt_w1d_kk_rho/0, xa_air_rt_w1d_kk_v/2, xa_air_rt_w1d_kk_rotl/2, xa_air_rt_w1d_kk_loads/2, xa_air_rt_w1d_kk_stores/2, xa_air_rt_w1d_kk_theta/3, xa_air_rt_w1d_kk_rhopi/3, xa_air_rt_w1d_kk_chi/2, xa_air_rt_w1d_keccak_f1600_routine/0, xa_air_rt_w1d_keccak_routines/0, xa_air_rt_w1d_pq_mldsa_zetas/0, xa_air_rt_w1d_pq_mlkem_zetas/0, xa_air_rt_w1d_pq_i32_bytes/2, xa_air_rt_w1d_pq_aux4/5, xa_air_rt_w1d_pq_zs/3, xa_air_rt_w1d_pq_aux_tbl/5, xa_air_rt_w1d_pq_aux_vals/0, xa_air_rt_w1d_pq_mul_zetas/3, xa_air_rt_w1d_pq_data/0, xa_air_rt_w1d_pq_ntt_routines/0, xa_air_rt_w1d_sha512_k_halves/0, xa_air_rt_w1d_sha512_iv_halves/0, xa_air_rt_w1d_sha384_iv_halves/0, xa_air_rt_w1d_sha512_data/0, xa_air_rt_w1d_rotr64/2, xa_air_rt_w1d_sha512_w/2, xa_air_rt_w1d_sha512_round_form/3, xa_air_rt_w1d_sha512_rounds/4, xa_air_rt_w1d_sha512_block_routine/0, xa_air_rt_w1d_sha512_routines/0, xa_air_rt_w1d_aead_nonx64_stubs/0, xa_air_rt_w1d_aead_a64_stubs/0, xa_air_rt_w1d_aead_routines/0]).
+-export([xa_air_rt_w1d_aead_data/0, xa_air_rt_w1d_keccak_data/0, xa_air_rt_w1d_kk_rc_halves/0, xa_air_rt_w1d_kk_u32_rev/2, xa_air_rt_w1d_kk_rc_bytes/2, xa_air_rt_w1d_kk_rho/0, xa_air_rt_w1d_kk_v/2, xa_air_rt_w1d_kk_rotl/2, xa_air_rt_w1d_kk_loads/2, xa_air_rt_w1d_kk_stores/2, xa_air_rt_w1d_kk_theta/3, xa_air_rt_w1d_kk_rhopi/3, xa_air_rt_w1d_kk_chi/2, xa_air_rt_w1d_keccak_f1600_routine/0, xa_air_rt_w1d_keccak_routines/0, xa_air_rt_w1d_pq_mldsa_zetas/0, xa_air_rt_w1d_pq_mlkem_zetas/0, xa_air_rt_w1d_pq_i32_bytes/2, xa_air_rt_w1d_pq_aux4/5, xa_air_rt_w1d_pq_zs/3, xa_air_rt_w1d_pq_aux_tbl/5, xa_air_rt_w1d_pq_aux_vals/0, xa_air_rt_w1d_pq_mul_zetas/3, xa_air_rt_w1d_pq_data/0, xa_air_rt_w1d_pq_ntt_routines/0, xa_air_rt_w1d_sha512_k_halves/0, xa_air_rt_w1d_sha512_iv_halves/0, xa_air_rt_w1d_sha384_iv_halves/0, xa_air_rt_w1d_sha512_data/0, xa_air_rt_w1d_rotr64/2, xa_air_rt_w1d_sha512_w/2, xa_air_rt_w1d_sha512_round_form/3, xa_air_rt_w1d_sha512_rounds/4, xa_air_rt_w1d_sha512_block_routine/0, xa_air_rt_w1d_sha512_routines/0, xa_air_rt_w1d_ecc_data/0, xa_air_rt_w1d_ecc_routines/0, xa_air_rt_w1d_aead_nonx64_stubs/0, xa_air_rt_w1d_aead_a64_stubs/0, xa_air_rt_w1d_aead_routines/0]).
 
 %% Data definitions for AEAD, Keccak and SHA-512: lazy CPUID flag words, public AES Rcon, Keccak iota constants,
 %% SHA-512 round constants and initial values, and error strings.
@@ -16,7 +16,10 @@ xa_air_rt_w1d_aead_data() ->
         ],
         xa_append_fast(
             xa_air_rt_w1d_keccak_data(),
-            xa_append_fast(xa_air_rt_w1d_pq_data(), xa_air_rt_w1d_sha512_data())
+            xa_append_fast(
+                xa_air_rt_w1d_pq_data(),
+                xa_append_fast(xa_air_rt_w1d_sha512_data(), xa_air_rt_w1d_ecc_data())
+            )
         )
     ).
 
@@ -4025,7 +4028,1195 @@ xa_air_rt_w1d_sha512_drivers() ->
 xa_air_rt_w1d_sha512_routines() ->
     al_cons(xa_air_rt_w1d_sha512_block_routine(), xa_air_rt_w1d_sha512_drivers()).
 
-%% Portable stubs for the 12 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
+%% The cached ECC HW flag word and the field VM error string.
+xa_air_rt_w1d_ecc_data() ->
+    [
+        [data, "rt_d_ecc_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
+        [data, "rt_d_ecc_bad", "string", "i64-vec-ecc: invalid instruction, lane range or code range\n"]
+    ].
+
+%% Portable 4 x 64-bit field arithmetic (part 1): 8-word schoolbook product and GF(2^255 - 19) fold/reduce.
+% local
+xa_air_rt_w1d_ecc_arith_lo() ->
+    [
+        [
+            routine,
+            "rt_w1d_ecc_prod",
+            [[tp, i64], [ap, i64], [bp, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[true, ptr, ['i64->ptr', tp]], [a, ptr, ['i64->ptr', ap]], [b, ptr, ['i64->ptr', bp]], [i, i64, 0]],
+                [store, i64, true, 0, 0],
+                [store, i64, true, 8, 0],
+                [store, i64, true, 16, 0],
+                [store, i64, true, 24, 0],
+                [
+                    while,
+                    ['<', i, 32],
+                    [
+                        'let',
+                        [[bi, i64, [load, i64, b, i]], [c, i64, 0], [j, i64, 0]],
+                        [
+                            while,
+                            ['<', j, 32],
+                            [
+                                'let*',
+                                [
+                                    [aj, i64, [load, i64, a, j]],
+                                    [x, i64, [load, i64, true, ['+', i, j]]],
+                                    [s, i64, ['+', x, ['*', aj, bi]]],
+                                    [s2, i64, ['+', s, c]]
+                                ],
+                                [store, i64, true, ['+', i, j], s2],
+                                [
+                                    'set!',
+                                    c,
+                                    ['+', [umulh, aj, bi], ['+', [select, ['u<', s, x], 1, 0], [select, ['u<', s2, s], 1, 0]]]
+                                ]
+                            ],
+                            ['set!', j, ['+', j, 8]]
+                        ],
+                        [store, i64, true, ['+', i, 32], c]
+                    ],
+                    ['set!', i, ['+', i, 8]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_fold25519",
+            [[dp, i64], [k, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[d, ptr, ['i64->ptr', dp]], [c, i64, k], [r, i64, 0]],
+                [
+                    while,
+                    ['<', r, 2],
+                    [
+                        'let',
+                        [[i, i64, 0]],
+                        [
+                            while,
+                            ['<', i, 32],
+                            [
+                                'let',
+                                [[s, i64, ['+', [load, i64, d, i], c]]],
+                                [store, i64, d, i, s],
+                                ['set!', c, [select, ['u<', s, c], 1, 0]]
+                            ],
+                            ['set!', i, ['+', i, 8]]
+                        ]
+                    ],
+                    ['set!', c, ['*', c, 38]],
+                    ['set!', r, ['+', r, 1]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_unfold25519",
+            [[dp, i64], [k, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[d, ptr, ['i64->ptr', dp]], [c, i64, k], [r, i64, 0]],
+                [
+                    while,
+                    ['<', r, 2],
+                    [
+                        'let',
+                        [[i, i64, 0]],
+                        [
+                            while,
+                            ['<', i, 32],
+                            [
+                                'let',
+                                [[x, i64, [load, i64, d, i]]],
+                                [store, i64, d, i, ['-', x, c]],
+                                ['set!', c, [select, ['u<', x, c], 1, 0]]
+                            ],
+                            ['set!', i, ['+', i, 8]]
+                        ]
+                    ],
+                    ['set!', c, ['*', c, 38]],
+                    ['set!', r, ['+', r, 1]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_red25519",
+            [[dp, i64], [tp, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[d, ptr, ['i64->ptr', dp]], [true, ptr, ['i64->ptr', tp]], [c, i64, 0], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, 32],
+                    [
+                        'let*',
+                        [
+                            [h, i64, [load, i64, true, ['+', i, 32]]],
+                            [x, i64, [load, i64, true, i]],
+                            [s, i64, ['+', x, ['*', h, 38]]],
+                            [s2, i64, ['+', s, c]]
+                        ],
+                        [store, i64, d, i, s2],
+                        [
+                            'set!',
+                            c,
+                            ['+', [umulh, h, 38], ['+', [select, ['u<', s, x], 1, 0], [select, ['u<', s2, s], 1, 0]]]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 8]]
+                ],
+                ['call-void', "rt_w1d_ecc_fold25519", dp, ['*', c, 38]]
+            ]
+        ]
+    ].
+
+%% Portable 4 x 64-bit field arithmetic (part 2): P-256 Montgomery reduction (m = t[i] since -p^-1 = 1 mod 2^64)
+%% and portable add, sub, mul, sqr entrypoints.
+% local
+xa_air_rt_w1d_ecc_arith_hi() ->
+    [
+        [
+            routine,
+            "rt_w1d_ecc_pw",
+            [[i, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                ret,
+                [
+                    select,
+                    ['==', i, 0],
+                    -1,
+                    [select, ['==', i, 1], 4294967295, [select, ['==', i, 2], 0, -4294967295]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_csubp",
+            [[dp, i64], [sp, i64], [top, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [d, ptr, ['i64->ptr', dp]],
+                    [s, ptr, ['i64->ptr', sp]],
+                    [u, ptr, [alloca, 32]],
+                    [w, i64, 0],
+                    [i, i64, 0]
+                ],
+                [
+                    while,
+                    ['<', i, 4],
+                    [
+                        'let*',
+                        [
+                            [x, i64, [load, i64, s, [shl, i, 3]]],
+                            [pj, i64, [call, "rt_w1d_ecc_pw", i]],
+                            [y, i64, ['-', x, pj]]
+                        ],
+                        [store, i64, u, [shl, i, 3], ['-', y, w]],
+                        ['set!', w, ['+', [select, ['u<', x, pj], 1, 0], [select, ['u<', y, w], 1, 0]]]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [
+                    'let',
+                    [[keep, i64, ['-', 0, [select, ['u<', top, w], 1, 0]]], [j, i64, 0]],
+                    [
+                        while,
+                        ['<', j, 32],
+                        [
+                            'let',
+                            [[x, i64, [load, i64, s, j]], [y, i64, [load, i64, u, j]]],
+                            [store, i64, d, j, ['xor', y, ['and', keep, ['xor', x, y]]]],
+                            [store, i64, u, j, 0]
+                        ],
+                        ['set!', j, ['+', j, 8]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_redp256",
+            [[dp, i64], [tp, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[true, ptr, ['i64->ptr', tp]], [top, i64, 0], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, 4],
+                    [
+                        'let',
+                        [[m, i64, [load, i64, true, [shl, i, 3]]], [c, i64, 0], [j, i64, 0]],
+                        [
+                            while,
+                            ['<', j, 4],
+                            [
+                                'let*',
+                                [
+                                    [pj, i64, [call, "rt_w1d_ecc_pw", j]],
+                                    [o, i64, [shl, ['+', i, j], 3]],
+                                    [x, i64, [load, i64, true, o]],
+                                    [s, i64, ['+', x, ['*', m, pj]]],
+                                    [s2, i64, ['+', s, c]]
+                                ],
+                                [store, i64, true, o, s2],
+                                [
+                                    'set!',
+                                    c,
+                                    ['+', [umulh, m, pj], ['+', [select, ['u<', s, x], 1, 0], [select, ['u<', s2, s], 1, 0]]]
+                                ]
+                            ],
+                            ['set!', j, ['+', j, 1]]
+                        ],
+                        [
+                            'let',
+                            [[k, i64, [shl, ['+', i, 4], 3]]],
+                            [
+                                while,
+                                ['<', k, 64],
+                                [
+                                    'let',
+                                    [[s, i64, ['+', [load, i64, true, k], c]]],
+                                    [store, i64, true, k, s],
+                                    ['set!', c, [select, ['u<', s, c], 1, 0]]
+                                ],
+                                ['set!', k, ['+', k, 8]]
+                            ]
+                        ],
+                        ['set!', top, ['+', top, c]]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                ['call-void', "rt_w1d_ecc_csubp", dp, ['+', tp, 32], top]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_add",
+            [[dp, i64], [ap, i64], [bp, i64], [f, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [d, ptr, ['i64->ptr', dp]],
+                    [a, ptr, ['i64->ptr', ap]],
+                    [b, ptr, ['i64->ptr', bp]],
+                    [c, i64, 0],
+                    [i, i64, 0]
+                ],
+                [
+                    while,
+                    ['<', i, 32],
+                    [
+                        'let*',
+                        [[x, i64, [load, i64, a, i]], [s, i64, ['+', x, [load, i64, b, i]]], [s2, i64, ['+', s, c]]],
+                        [store, i64, d, i, s2],
+                        ['set!', c, ['+', [select, ['u<', s, x], 1, 0], [select, ['u<', s2, s], 1, 0]]]
+                    ],
+                    ['set!', i, ['+', i, 8]]
+                ],
+                [
+                    'if',
+                    ['==', f, 0],
+                    ['call-void', "rt_w1d_ecc_fold25519", dp, ['*', c, 38]],
+                    ['call-void', "rt_w1d_ecc_csubp", dp, dp, c]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_sub",
+            [[dp, i64], [ap, i64], [bp, i64], [f, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [d, ptr, ['i64->ptr', dp]],
+                    [a, ptr, ['i64->ptr', ap]],
+                    [b, ptr, ['i64->ptr', bp]],
+                    [w, i64, 0],
+                    [i, i64, 0]
+                ],
+                [
+                    while,
+                    ['<', i, 32],
+                    [
+                        'let*',
+                        [[x, i64, [load, i64, a, i]], [y, i64, [load, i64, b, i]], [z, i64, ['-', x, y]]],
+                        [store, i64, d, i, ['-', z, w]],
+                        ['set!', w, ['+', [select, ['u<', x, y], 1, 0], [select, ['u<', z, w], 1, 0]]]
+                    ],
+                    ['set!', i, ['+', i, 8]]
+                ],
+                [
+                    'if',
+                    ['==', f, 0],
+                    ['call-void', "rt_w1d_ecc_unfold25519", dp, ['*', w, 38]],
+                    [
+                        'let',
+                        [[m, i64, ['-', 0, w]], [c, i64, 0], [j, i64, 0]],
+                        [
+                            while,
+                            ['<', j, 4],
+                            [
+                                'let*',
+                                [
+                                    [x, i64, [load, i64, d, [shl, j, 3]]],
+                                    [s, i64, ['+', x, ['and', m, [call, "rt_w1d_ecc_pw", j]]]],
+                                    [s2, i64, ['+', s, c]]
+                                ],
+                                [store, i64, d, [shl, j, 3], s2],
+                                ['set!', c, ['+', [select, ['u<', s, x], 1, 0], [select, ['u<', s2, s], 1, 0]]]
+                            ],
+                            ['set!', j, ['+', j, 1]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_mul",
+            [[dp, i64], [ap, i64], [bp, i64], [f, i64], [tp, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            ['call-void', "rt_w1d_ecc_prod", tp, ap, bp],
+            [
+                'if',
+                ['==', f, 0],
+                ['call-void', "rt_w1d_ecc_red25519", dp, tp],
+                ['call-void', "rt_w1d_ecc_redp256", dp, tp]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_sqr",
+            [[dp, i64], [ap, i64], [n, i64], [f, i64], [tp, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[src, i64, ap], [k, i64, 0]],
+                [
+                    while,
+                    ['<', k, n],
+                    ['call-void', "rt_w1d_ecc_prod", tp, src, src],
+                    [
+                        'if',
+                        ['==', f, 0],
+                        ['call-void', "rt_w1d_ecc_red25519", dp, tp],
+                        ['call-void', "rt_w1d_ecc_redp256", dp, tp]
+                    ],
+                    ['set!', src, dp],
+                    ['set!', k, ['+', k, 1]]
+                ]
+            ]
+        ]
+    ].
+
+%% Slot moves and conversions of the field VM: masked swap / move / table scan, limb packing and canonical unpacking.
+% local
+xa_air_rt_w1d_ecc_moves() ->
+    [
+        [
+            routine,
+            "rt_w1d_ecc_cswap",
+            [[ap, i64], [bp, i64], [n, i64], [m, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[a, ptr, ['i64->ptr', ap]], [b, ptr, ['i64->ptr', bp]], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, n],
+                    [
+                        'let*',
+                        [
+                            [o, i64, [shl, i, 3]],
+                            [x, i64, [load, i64, a, o]],
+                            [y, i64, [load, i64, b, o]],
+                            [z, i64, ['and', m, ['xor', x, y]]]
+                        ],
+                        [store, i64, a, o, ['xor', x, z]],
+                        [store, i64, b, o, ['xor', y, z]]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_cmov",
+            [[dp, i64], [ap, i64], [n, i64], [m, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[d, ptr, ['i64->ptr', dp]], [a, ptr, ['i64->ptr', ap]], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, n],
+                    [
+                        'let*',
+                        [[o, i64, [shl, i, 3]], [x, i64, [load, i64, d, o]]],
+                        [store, i64, d, o, ['xor', x, ['and', m, ['xor', x, [load, i64, a, o]]]]]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_lookup",
+            [[dp, i64], [tp, i64], [n, i64], [e, i64], [k, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[d, ptr, ['i64->ptr', dp]], [j, i64, 0]],
+                [while, ['<', j, n], [store, i64, d, [shl, j, 3], 0], ['set!', j, ['+', j, 1]]],
+                [
+                    'let',
+                    [[i, i64, 0]],
+                    [
+                        while,
+                        ['<', i, e],
+                        [
+                            'let*',
+                            [
+                                [x, i64, ['xor', i, k]],
+                                [m, i64, ['-', [shr, ['or', x, ['-', 0, x]], 63], 1]],
+                                [a, ptr, ['i64->ptr', ['+', tp, [shl, ['*', i, n], 3]]]],
+                                [q, i64, 0]
+                            ],
+                            [
+                                while,
+                                ['<', q, n],
+                                [
+                                    'let*',
+                                    [[o, i64, [shl, q, 3]], [v, i64, [load, i64, d, o]]],
+                                    [store, i64, d, o, ['xor', v, ['and', m, ['xor', v, [load, i64, a, o]]]]]
+                                ],
+                                ['set!', q, ['+', q, 1]]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_pack",
+            [[dp, i64], [ap, i64], [f, i64], [tp, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [d, ptr, ['i64->ptr', dp]],
+                    [a, ptr, ['i64->ptr', ap]],
+                    [w, ptr, ['i64->ptr', tp]],
+                    [r, i64, ['+', 51, f]],
+                    [i, i64, 0]
+                ],
+                [store, i64, w, 0, 0],
+                [store, i64, w, 8, 0],
+                [store, i64, w, 16, 0],
+                [store, i64, w, 24, 0],
+                [store, i64, w, 32, 0],
+                [
+                    while,
+                    ['<', i, 5],
+                    [
+                        'let*',
+                        [
+                            [x, i64, ['and', [load, i64, a, [shl, i, 3]], 4503599627370495]],
+                            [s, i64, ['*', i, r]],
+                            [o, i64, ['and', s, 63]],
+                            [k, i64, [shl, [shr, s, 6], 3]],
+                            [lo, i64, [shl, x, o]],
+                            [hi, i64, [shr, [shr, x, 1], ['-', 63, o]]],
+                            [y, i64, [load, i64, w, k]],
+                            [s1, i64, ['+', y, lo]],
+                            [c, i64, ['+', hi, [select, ['u<', s1, y], 1, 0]]],
+                            [q, i64, ['+', k, 8]]
+                        ],
+                        [store, i64, w, k, s1],
+                        [
+                            while,
+                            ['<', q, 40],
+                            [
+                                'let',
+                                [[z, i64, ['+', [load, i64, w, q], c]]],
+                                [store, i64, w, q, z],
+                                ['set!', c, [select, ['u<', z, c], 1, 0]]
+                            ],
+                            ['set!', q, ['+', q, 8]]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [
+                    'if',
+                    ['==', f, 0],
+                    [
+                        'let',
+                        [[h, i64, ['or', [shr, [load, i64, w, 24], 63], [shl, [load, i64, w, 32], 1]]]],
+                        [store, i64, w, 24, ['and', [load, i64, w, 24], 9223372036854775807]],
+                        ['call-void', "rt_w1d_ecc_fold25519", tp, ['*', h, 19]]
+                    ],
+                    [
+                        'let',
+                        [[h, i64, [load, i64, w, 32]], [c, i64, 0], [j, i64, 0]],
+                        [
+                            while,
+                            ['<', j, 4],
+                            [
+                                'let*',
+                                [
+                                    [pj, i64, [call, "rt_w1d_ecc_pw", j]],
+                                    [x, i64, [load, i64, w, [shl, j, 3]]],
+                                    [lo, i64, ['*', h, pj]],
+                                    [y, i64, ['-', x, lo]]
+                                ],
+                                [store, i64, w, [shl, j, 3], ['-', y, c]],
+                                [
+                                    'set!',
+                                    c,
+                                    ['+', [umulh, h, pj], ['+', [select, ['u<', x, lo], 1, 0], [select, ['u<', y, c], 1, 0]]]
+                                ]
+                            ],
+                            ['set!', j, ['+', j, 1]]
+                        ],
+                        ['call-void', "rt_w1d_ecc_csubp", tp, tp, ['-', h, c]]
+                    ]
+                ],
+                [memcpy, d, w, 32],
+                [store, i64, w, 32, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_unpack",
+            [[dp, i64], [ap, i64], [f, i64], [tp, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[d, ptr, ['i64->ptr', dp]], [w, ptr, ['i64->ptr', tp]]],
+                [memcpy, w, ['i64->ptr', ap], 32],
+                [
+                    'if',
+                    ['==', f, 0],
+                    [
+                        'let',
+                        [[h, i64, [shr, [load, i64, w, 24], 63]]],
+                        [store, i64, w, 24, ['and', [load, i64, w, 24], 9223372036854775807]],
+                        ['call-void', "rt_w1d_ecc_fold25519", tp, ['*', h, 19]],
+                        [
+                            'let*',
+                            [
+                                [v0, i64, [load, i64, w, 0]],
+                                [v1, i64, [load, i64, w, 8]],
+                                [v2, i64, [load, i64, w, 16]],
+                                [v3, i64, [load, i64, w, 24]],
+                                [s0, i64, ['+', v0, 19]],
+                                [c0, i64, [select, ['u<', s0, v0], 1, 0]],
+                                [s1, i64, ['+', v1, c0]],
+                                [c1, i64, [select, ['u<', s1, v1], 1, 0]],
+                                [s2, i64, ['+', v2, c1]],
+                                [c2, i64, [select, ['u<', s2, v2], 1, 0]],
+                                [s3, i64, ['+', v3, c2]],
+                                [m, i64, ['-', 0, [shr, s3, 63]]],
+                                [x0, i64, ['xor', v0, ['and', m, ['xor', v0, s0]]]],
+                                [x1, i64, ['xor', v1, ['and', m, ['xor', v1, s1]]]],
+                                [x2, i64, ['xor', v2, ['and', m, ['xor', v2, s2]]]],
+                                [x3, i64, ['and', ['xor', v3, ['and', m, ['xor', v3, s3]]], 9223372036854775807]],
+                                [k, i64, 2251799813685247]
+                            ],
+                            [store, i64, d, 0, ['and', x0, k]],
+                            [store, i64, d, 8, ['and', ['or', [shr, x0, 51], [shl, x1, 13]], k]],
+                            [store, i64, d, 16, ['and', ['or', [shr, x1, 38], [shl, x2, 26]], k]],
+                            [store, i64, d, 24, ['and', ['or', [shr, x2, 25], [shl, x3, 39]], k]],
+                            [store, i64, d, 32, [shr, x3, 12]]
+                        ]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [v0, i64, [load, i64, w, 0]],
+                            [v1, i64, [load, i64, w, 8]],
+                            [v2, i64, [load, i64, w, 16]],
+                            [v3, i64, [load, i64, w, 24]],
+                            [k, i64, 4503599627370495]
+                        ],
+                        [store, i64, d, 0, ['and', v0, k]],
+                        [store, i64, d, 8, ['and', ['or', [shr, v0, 52], [shl, v1, 12]], k]],
+                        [store, i64, d, 16, ['and', ['or', [shr, v1, 40], [shl, v2, 24]], k]],
+                        [store, i64, d, 24, ['and', ['or', [shr, v2, 28], [shl, v3, 36]], k]],
+                        [store, i64, d, 32, [shr, v3, 16]]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Field VM HW flag cache and non-arithmetic op dispatcher (ops 4..11).
+% local
+xa_air_rt_w1d_ecc_vm_ops() ->
+    [
+        [
+            routine,
+            "rt_w1d_ecc_hw_flags",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [[p, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ecc_hw_flags"]]]], [f, i64, [load, i64, p, 0]]],
+                ['if', ['!=', f, 0], [ret, f]],
+                ['let', [[v, i64, [call, "rt_ecc_hw_probe", 0]]], [store, i64, p, 0, v], [ret, v]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_ok",
+            [[w, i64], [n, i64], [cl, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [op, i64, ['and', w, 31]],
+                    [d, i64, ['and', [shr, w, 6], 8191]],
+                    [a, i64, ['and', [shr, w, 19], 65535]],
+                    [b, i64, ['and', [shr, w, 35], 8191]],
+                    [c0, i64, ['and', [shr, w, 48], 255]],
+                    [cn, i64, [shl, ['+', c0, [select, ['==', c0, 0], 1, 0]], 2]],
+                    [
+                        dn,
+                        i64,
+                        [
+                            select,
+                            ['==', op, 4],
+                            1,
+                            [
+                                select,
+                                ['==', op, 7],
+                                5,
+                                [select, ['or', ['==', op, 5], ['or', ['==', op, 8], ['or', ['==', op, 9], ['==', op, 10]]]], cn, 4]
+                            ]
+                        ]
+                    ],
+                    [
+                        an,
+                        i64,
+                        [
+                            select,
+                            ['or', ['==', op, 4], ['or', ['==', op, 5], ['==', op, 10]]],
+                            cn,
+                            [select, ['==', op, 6], 5, 4]
+                        ]
+                    ],
+                    [
+                        bn,
+                        i64,
+                        [
+                            select,
+                            ['==', op, 4],
+                            cn,
+                            [select, ['or', ['==', op, 5], ['or', ['==', op, 9], ['==', op, 11]]], 1, 0]
+                        ]
+                    ],
+                    [cv, i64, [shl, ['+', a, ['*', [shr, cn, 2], [select, ['==', op, 9], [shr, w, 56], 1]]], 5]],
+                    [
+                        aok,
+                        i64,
+                        [
+                            select,
+                            ['or', ['==', op, 8], ['==', op, 9]],
+                            [select, ['u<=', cv, cl], 1, 0],
+                            [select, ['u<=', ['+', a, an], n], 1, 0]
+                        ]
+                    ],
+                    [bok, i64, [select, ['u<=', ['+', b, bn], n], 1, 0]]
+                ],
+                [
+                    ret,
+                    [
+                        'and',
+                        [select, ['and', ['u<', op, 12], ['u>=', op, 4]], 1, 0],
+                        ['and', [select, ['u<=', ['+', d, dn], n], 1, 0], ['and', aok, bok]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_op",
+            [[w, i64], [dp, i64], [ap, i64], [bp, i64], [tp, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [op, i64, ['and', w, 31]],
+                    [f, i64, ['and', [shr, w, 5], 1]],
+                    [c0, i64, ['and', [shr, w, 48], 255]],
+                    [c, i64, ['+', c0, [select, ['==', c0, 0], 1, 0]]],
+                    [cn, i64, [shl, c, 2]]
+                ],
+                [
+                    'if',
+                    ['==', op, 4],
+                    [
+                        'call-void',
+                        "rt_w1d_ecc_cswap",
+                        ap,
+                        bp,
+                        cn,
+                        ['-', 0, ['and', [load, i64, ['i64->ptr', dp], 0], 1]]
+                    ]
+                ],
+                [
+                    'if',
+                    ['==', op, 5],
+                    ['call-void', "rt_w1d_ecc_cmov", dp, ap, cn, ['-', 0, ['and', [load, i64, ['i64->ptr', bp], 0], 1]]]
+                ],
+                ['if', ['==', op, 10], ['call-void', "rt_w1d_ecc_cmov", dp, ap, cn, -1]],
+                ['if', ['==', op, 6], ['call-void', "rt_w1d_ecc_pack", dp, ap, f, tp]],
+                ['if', ['==', op, 7], ['call-void', "rt_w1d_ecc_unpack", dp, ap, f, tp]],
+                ['if', ['==', op, 8], [memcpy, ['i64->ptr', dp], ['i64->ptr', ap], [shl, c, 5]]],
+                [
+                    'if',
+                    ['==', op, 9],
+                    ['call-void', "rt_w1d_ecc_lookup", dp, ap, cn, [shr, w, 56], [load, i64, ['i64->ptr', bp], 0]]
+                ],
+                [
+                    'if',
+                    ['==', op, 11],
+                    [
+                        'let',
+                        [[m, i64, ['-', 0, ['and', [load, i64, ['i64->ptr', bp], 0], 1]]]],
+                        ['call-void', "rt_w1d_ecc_sub", tp, ['+', tp, 64], ap, f],
+                        ['call-void', "rt_w1d_ecc_cmov", dp, ap, 4, -1],
+                        ['call-void', "rt_w1d_ecc_cmov", dp, tp, 4, m]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_slow",
+            [[w, i64], [cx, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [c, ptr, ['i64->ptr', cx]],
+                    [sb, i64, [load, i64, c, 0]],
+                    [op, i64, ['and', w, 31]],
+                    [code, i64, [select, ['or', ['==', op, 8], ['==', op, 9]], 1, 0]],
+                    [a, i64, ['and', [shr, w, 19], 65535]],
+                    [ok, i64, [call, "rt_w1d_ecc_ok", w, [load, i64, c, 8], [load, i64, c, 24]]]
+                ],
+                [
+                    'if',
+                    ['!=', ok, 0],
+                    [
+                        'call-void',
+                        "rt_w1d_ecc_op",
+                        w,
+                        ['+', sb, [shl, ['and', [shr, w, 6], 8191], 3]],
+                        [select, ['==', code, 1], ['+', [load, i64, c, 16], [shl, a, 5]], ['+', sb, [shl, a, 3]]],
+                        ['+', sb, [shl, ['and', [shr, w, 35], 8191], 3]],
+                        ['+', cx, 32]
+                    ]
+                ],
+                [ret, ok]
+            ]
+        ]
+    ].
+
+%% Field VM main interpreter loop and the `i64-vec-ecc` entrypoints.
+% local
+xa_air_rt_w1d_ecc_vm_entry() ->
+    [
+        [
+            routine,
+            "rt_w1d_ecc_run",
+            [[sb, i64], [n, i64], [cb, i64], [cl, i64], [lo, i64], [hi, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [cx, ptr, [alloca, 128]],
+                    [tp, i64, ['+', ['ptr->i64', cx], 32]],
+                    [n4, i64, ['-', n, 4]],
+                    [pc, i64, lo],
+                    [ok, i64, 1],
+                    [hw, i64, ['and', [call, "rt_w1d_ecc_hw_flags"], 2]]
+                ],
+                [memset, ['i64->ptr', ['+', tp, 64]], 0, 32],
+                [store, i64, cx, 0, sb],
+                [store, i64, cx, 8, n],
+                [store, i64, cx, 16, cb],
+                [store, i64, cx, 24, cl],
+                [
+                    while,
+                    ['and', ['<', pc, hi], ['!=', ok, 0]],
+                    [
+                        'let*',
+                        [
+                            [w, i64, [load, i64, ['i64->ptr', cb], [shl, pc, 3]]],
+                            [op, i64, ['and', w, 63]],
+                            [k, i64, ['and', w, 31]],
+                            [d, i64, ['and', [shr, w, 6], 8191]],
+                            [a, i64, ['and', [shr, w, 19], 65535]],
+                            [b, i64, ['and', [shr, w, 35], 8191]]
+                        ],
+                        [
+                            'if',
+                            ['u<', k, 4],
+                            [
+                                'if',
+                                ['>=', n4, 0],
+                                [
+                                    'if',
+                                    ['and', ['u<=', d, n4], ['and', ['u<=', a, n4], ['if', ['==', k, 1], ['!=', b, 0], ['u<=', b, n4]]]],
+                                    [
+                                        'let',
+                                        [
+                                            [dp, i64, ['+', sb, [shl, d, 3]]],
+                                            [ap, i64, ['+', sb, [shl, a, 3]]],
+                                            [bp, i64, ['+', sb, [shl, b, 3]]],
+                                            [f, i64, [shr, op, 5]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', k, 0],
+                                            [
+                                                'if',
+                                                ['!=', hw, 0],
+                                                [
+                                                    'if',
+                                                    ['==', f, 0],
+                                                    ['call-void', "rt_fe25519_mul_hw", dp, ap, bp],
+                                                    ['call-void', "rt_p256_mont_mul_hw", dp, ap, bp]
+                                                ],
+                                                ['call-void', "rt_w1d_ecc_mul", dp, ap, bp, f, tp]
+                                            ],
+                                            [
+                                                'if',
+                                                ['==', k, 1],
+                                                [
+                                                    'if',
+                                                    ['!=', hw, 0],
+                                                    [
+                                                        'if',
+                                                        ['==', f, 0],
+                                                        ['call-void', "rt_fe25519_sq_hw", dp, ap, b],
+                                                        ['call-void', "rt_p256_mont_sq_hw", dp, ap, b]
+                                                    ],
+                                                    ['call-void', "rt_w1d_ecc_sqr", dp, ap, b, f, tp]
+                                                ],
+                                                [
+                                                    'if',
+                                                    ['!=', hw, 0],
+                                                    [
+                                                        'if',
+                                                        ['==', k, 2],
+                                                        [
+                                                            'if',
+                                                            ['==', f, 0],
+                                                            ['call-void', "rt_fe25519_add_hw", dp, ap, bp],
+                                                            ['call-void', "rt_p256_add_hw", dp, ap, bp]
+                                                        ],
+                                                        [
+                                                            'if',
+                                                            ['==', f, 0],
+                                                            ['call-void', "rt_fe25519_sub_hw", dp, ap, bp],
+                                                            ['call-void', "rt_p256_sub_hw", dp, ap, bp]
+                                                        ]
+                                                    ],
+                                                    [
+                                                        progn,
+                                                        [
+                                                            'if',
+                                                            ['==', k, 2],
+                                                            ['call-void', "rt_w1d_ecc_add", tp, ap, bp, f],
+                                                            ['call-void', "rt_w1d_ecc_sub", tp, ap, bp, f]
+                                                        ],
+                                                        [memcpy, ['i64->ptr', dp], ['i64->ptr', tp], 32]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    ['set!', ok, 0]
+                                ],
+                                ['set!', ok, 0]
+                            ],
+                            ['set!', ok, [call, "rt_w1d_ecc_slow", w, ['ptr->i64', cx]]]
+                        ],
+                        ['set!', pc, ['+', pc, 1]]
+                    ]
+                ],
+                [memset, ['i64->ptr', tp], 0, 64],
+                [ret, ok]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_san",
+            [[sb, i64], [n, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[p, ptr, ['i64->ptr', sb]], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, n],
+                    ['let', [[o, i64, [shl, i, 3]]], [store, i64, p, o, ['and', [load, i64, p, o], 4503599627370495]]],
+                    ['set!', i, ['+', i, 1]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_chk",
+            [[st, val], [code, val], [lo, val], [hi, val]],
+            '->',
+            [i64],
+            [
+                'let',
+                [
+                    [ws, i64, ['val->i64', st]],
+                    [wc, i64, ['val->i64', code]],
+                    [wl, i64, ['val->i64', lo]],
+                    [wh, i64, ['val->i64', hi]]
+                ],
+                [
+                    'if',
+                    ['or', ['!=', ['and', ws, 7], 5], ['!=', ['and', [load, i64, ['i64->ptr', ws], -5], 248], 136]],
+                    [progn, ['call-void', "rt_err_not_i64v", ws], [ret, 0]]
+                ],
+                ['if', ['!=', ['and', wc, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, 0]]],
+                [
+                    'if',
+                    ['!=', ['or', ['and', wl, 7], ['and', wh, 7]], 0],
+                    [progn, ['call-void', "rt_err_not_num"], [ret, 0]]
+                ],
+                [
+                    'let*',
+                    [[u_lo, i64, [sar, wl, 3]], [u_hi, i64, [sar, wh, 3]], [r_hi, i64, ['and', u_hi, 4095]]],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['<', u_lo, 0],
+                            ['<', u_hi, 0],
+                            ['>=', u_hi, 8192],
+                            ['>', u_lo, r_hi],
+                            ['u>', r_hi, [shr, [load, i64, ['i64->ptr', ['-', wc, 2]], 8], 3]]
+                        ],
+                        [progn, ['call-void', "rt_fatal_str", [data, "rt_d_ecc_bad"]], [ret, 0]]
+                    ]
+                ],
+                [ret, 1]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_exec",
+            [[ws, i64], [code, val], [lo, val], [hi, val]],
+            '->',
+            nil,
+            [
+                'let*',
+                [
+                    [wc, i64, ['val->i64', code]],
+                    [n, i64, [load, i64, ['i64->ptr', ws], 3]],
+                    [u_hi, i64, [sar, ['val->i64', hi], 3]],
+                    [r_hi, i64, ['and', u_hi, 4095]]
+                ],
+                [
+                    'if',
+                    [
+                        '==',
+                        [
+                            call,
+                            "rt_w1d_ecc_run",
+                            ['+', ws, 11],
+                            n,
+                            ['+', wc, 14],
+                            [load, i64, ['i64->ptr', ['-', wc, 2]], 8],
+                            [sar, ['val->i64', lo], 3],
+                            r_hi
+                        ],
+                        0
+                    ],
+                    ['call-void', "rt_fatal_str", [data, "rt_d_ecc_bad"]]
+                ],
+                ['if', ['!=', ['and', u_hi, 4096], 0], ['call-void', "rt_w1d_ecc_san", ['+', ws, 11], n]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_fuel",
+            [[code, val], [lo, val], [hi, val], [n, i64]],
+            '->',
+            nil,
+            [
+                'let*',
+                [
+                    [p, ptr, ['i64->ptr', ['+', ['val->i64', code], 14]]],
+                    [pc, i64, [sar, ['val->i64', lo], 3]],
+                    [flags, i64, [sar, ['val->i64', hi], 3]],
+                    ['end', i64, ['and', flags, 4095]],
+                    [cost, i64, ['+', 1, [select, ['==', ['and', flags, 4096], 0], n, [shl, n, 1]]]]
+                ],
+                [
+                    while,
+                    ['<', pc, 'end'],
+                    [
+                        'let*',
+                        [
+                            [w, i64, [load, i64, p, [shl, pc, 3]]],
+                            [op, i64, ['and', w, 31]],
+                            [c0, i64, ['and', [shr, w, 48], 255]],
+                            [c, i64, ['+', c0, [select, ['==', c0, 0], 1, 0]]]
+                        ],
+                        ['set!', cost, ['+', cost, 4]],
+                        ['if', ['==', op, 1], ['set!', cost, ['+', cost, [shl, ['and', [shr, w, 35], 8191], 2]]]],
+                        [
+                            'if',
+                            [
+                                'or',
+                                ['==', op, 4],
+                                ['or', ['==', op, 5], ['or', ['==', op, 8], ['or', ['==', op, 9], ['==', op, 10]]]]
+                            ],
+                            ['set!', cost, ['+', cost, [shl, ['*', c, [select, ['==', op, 9], ['+', 1, [shr, w, 56]], 1]], 2]]]
+                        ]
+                    ],
+                    ['set!', pc, ['+', pc, 1]]
+                ],
+                ['call-void', "rt_w1d_sb_charge", cost]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_i64_vec_ecc",
+            [[st, val], [code, val], [lo, val], [hi, val]],
+            '->',
+            [val],
+            ['if', ['==', [call, "rt_w1d_ecc_chk", st, code, lo, hi], 0], [ret, [nil]]],
+            [
+                'if',
+                ['==', ['tc-load', sandbox], 2],
+                ['call-void', "rt_w1d_ecc_fuel", code, lo, hi, [load, i64, ['i64->ptr', ['val->i64', st]], 3]]
+            ],
+            [
+                'let*',
+                [
+                    [cnt, i64, [load, i64, ['i64->ptr', ['val->i64', st]], 3]],
+                    [totb, i64, ['+', 16, [shl, cnt, 3]]],
+                    [pc, i64, [call, "rt_alloc", totb]]
+                ],
+                [memcpy, ['i64->ptr', pc], ['i64->ptr', ['-', ['val->i64', st], 5]], totb],
+                [
+                    store,
+                    i64,
+                    ['i64->ptr', pc],
+                    0,
+                    ['and', [load, i64, ['i64->ptr', ['-', ['val->i64', st], 5]], 0], -5]
+                ],
+                ['call-void', "rt_w1d_ecc_exec", ['+', pc, 5], code, lo, hi],
+                [ret, ['i64->val', ['or', pc, 5]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_fbip_i64_vec_ecc",
+            [[st, val], [code, val], [lo, val], [hi, val]],
+            '->',
+            [val],
+            [
+                'if',
+                [
+                    'or',
+                    ['!=', ['and', [sar, ['val->i64', hi], 3], 4096], 0],
+                    ['==', [call, "rt_w1d_i64v_inplace", st], 0]
+                ],
+                [tailcall, "rt_b_i64_vec_ecc", st, code, lo, hi]
+            ],
+            ['if', ['==', [call, "rt_w1d_ecc_chk", st, code, lo, hi], 0], [ret, [nil]]],
+            ['call-void', "rt_w1d_ecc_exec", ['val->i64', st], code, lo, hi],
+            [ret, st]
+        ]
+    ].
+
+%% Complete field VM routine list merged into `xa-air-rt-w1d-aead-routines`.
+xa_air_rt_w1d_ecc_routines() ->
+    xa_append_fast(
+        xa_air_rt_w1d_ecc_arith_lo(),
+        xa_append_fast(
+            xa_air_rt_w1d_ecc_arith_hi(),
+            xa_append_fast(
+                xa_air_rt_w1d_ecc_moves(),
+                xa_append_fast(xa_air_rt_w1d_ecc_vm_ops(), xa_air_rt_w1d_ecc_vm_entry())
+            )
+        )
+    ).
+
+%% Portable stubs for the 21 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 xa_air_rt_w1d_aead_nonx64_stubs() ->
     [
         [routine, "rt_sha512_hw_probe", [[dummy, i64]], '->', [i64], [attrs, noguard], [ret, 1]],
@@ -4059,6 +5250,79 @@ xa_air_rt_w1d_aead_nonx64_stubs() ->
             routine,
             "rt_pqmul_avx2",
             [[dp, i64], [ap, i64], [bp, i64], [ctl, i64], [asb, i64], [zt, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [routine, "rt_ecc_hw_probe", [[dummy, i64]], '->', [i64], [attrs, noguard], [ret, 1]],
+        [
+            routine,
+            "rt_fe25519_mul_hw",
+            [[dp, i64], [ap, i64], [bp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_fe25519_sq_hw",
+            [[dp, i64], [ap, i64], [n, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_p256_mont_mul_hw",
+            [[dp, i64], [ap, i64], [bp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_p256_mont_sq_hw",
+            [[dp, i64], [ap, i64], [n, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_fe25519_add_hw",
+            [[dp, i64], [ap, i64], [bp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_fe25519_sub_hw",
+            [[dp, i64], [ap, i64], [bp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_p256_add_hw",
+            [[dp, i64], [ap, i64], [bp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_p256_sub_hw",
+            [[dp, i64], [ap, i64], [bp, i64]],
             '->',
             [i64],
             [attrs, noguard],
@@ -4170,6 +5434,79 @@ xa_air_rt_w1d_aead_a64_stubs() ->
             [i64],
             [attrs, noguard, noinline, 'a64-aead-hw'],
             [ret, 0]
+        ],
+        [routine, "rt_ecc_hw_probe", [[dummy, i64]], '->', [i64], [attrs, noguard], [ret, 1]],
+        [
+            routine,
+            "rt_fe25519_mul_hw",
+            [[dp, i64], [ap, i64], [bp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_fe25519_sq_hw",
+            [[dp, i64], [ap, i64], [n, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_p256_mont_mul_hw",
+            [[dp, i64], [ap, i64], [bp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_p256_mont_sq_hw",
+            [[dp, i64], [ap, i64], [n, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_fe25519_add_hw",
+            [[dp, i64], [ap, i64], [bp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_fe25519_sub_hw",
+            [[dp, i64], [ap, i64], [bp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_p256_add_hw",
+            [[dp, i64], [ap, i64], [bp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_p256_sub_hw",
+            [[dp, i64], [ap, i64], [bp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
         ]
     ].
 
@@ -4189,7 +5526,10 @@ xa_air_rt_w1d_aead_routines() ->
                             xa_air_rt_w1d_aead_cc_builtins(),
                             xa_append_fast(
                                 xa_air_rt_w1d_keccak_routines(),
-                                xa_append_fast(xa_air_rt_w1d_pq_ntt_routines(), xa_air_rt_w1d_sha512_routines())
+                                xa_append_fast(
+                                    xa_air_rt_w1d_pq_ntt_routines(),
+                                    xa_append_fast(xa_air_rt_w1d_sha512_routines(), xa_air_rt_w1d_ecc_routines())
+                                )
                             )
                         )
                     )

@@ -346,14 +346,17 @@ xcl_a64_dpr(W) ->
                     true -> xcl_ins(4, 15, Ds_1, [Rn, Rm], nil, -1, "add");
                     false -> xcl_a4(Ds_1, al_cons(Rn, xcl_az(Rm)), "addsub-ext")
                 end;
-                false -> case ((W band 534773760) =:= 436207616) of
+                false -> case ((W band 534838272) =:= 436207616) of
                     true -> xcl_a4(
                         case al_truthy(S) of
                             true -> al_cons(80, xcl_az(Rd));
                             false -> xcl_az(Rd)
                         end,
                         al_cons(80, xav_append_fast(xcl_az(Rn), xcl_az(Rm))),
-                        "adc"
+                        case al_truthy(S) of
+                            true -> "adcs/sbcs";
+                            false -> "adc/sbc"
+                        end
                     );
                     false -> case ((W band 534773760) =:= 440401920) of
                         true -> xcl_a4(
@@ -405,13 +408,16 @@ xcl_a64_dpr2(W, Rd, Rn, Rm) ->
                     false -> xcl_bad(4, "unmodeled 1-source")
                 end
             end;
-            false -> case ((W band 520093696) =:= 452984832) of
-                true -> xcl_a4(
-                    xcl_az(Rd),
-                    xav_append_fast(xcl_az(Rn), xav_append_fast(xcl_az(Rm), xcl_az(xcl_ab(W, 10, 5)))),
-                    "mul"
-                );
-                false -> xcl_bad(4, ("unmodeled data-processing word 0x" ++ xcl_hex(W)))
+            false -> case ((W band 4292934656) =:= 2613083136) of
+                true -> xcl_a4(xcl_az(Rd), xav_append_fast(xcl_az(Rn), xcl_az(Rm)), "umulh");
+                false -> case ((W band 520093696) =:= 452984832) of
+                    true -> xcl_a4(
+                        xcl_az(Rd),
+                        xav_append_fast(xcl_az(Rn), xav_append_fast(xcl_az(Rm), xcl_az(xcl_ab(W, 10, 5)))),
+                        "mul"
+                    );
+                    false -> xcl_bad(4, ("unmodeled data-processing word 0x" ++ xcl_hex(W)))
+                end
             end
         end
     end.
