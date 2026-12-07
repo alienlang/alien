@@ -2969,6 +2969,13 @@ fn xa_be_a64_post_peep_loop(xs: Val, lbl_m: Val, lin_m: Val, call_use_m: Val, si
             let k = nth(2, ins);
             let br = head(r1);
             xa_be_a64_post_peep_loop(tail(tail(r1)), lbl_m, lin_m, call_use_m, single_ret_p, cons(br, cons(vec![sym("subs-i"), r, r, k], acc)))
+        } else if ((al_eq(op, sym("add-i")) || al_eq(op, sym("neg-r")) || al_eq(op, sym("mvn-r"))) &&
+            pairp(r1) &&
+            al_eq(head(head(r1)), sym("csel")) &&
+            (!(xa_be_a64_peep_fold_csel_op(ins, head(r1))).is_none()) &&
+            ((nth(1, head(r1)) == nth(1, ins)) ||
+                al_truthy(&(xa_be_a64_pp_dead_after_p(nth(1, ins), tail(r1), lbl_m, lin_m, call_use_m, single_ret_p, 12))))) {
+            xa_be_a64_post_peep_loop(tail(r1), lbl_m, lin_m, call_use_m, single_ret_p, cons(xa_be_a64_peep_fold_csel_op(ins, head(r1)), acc))
         } else {
             xa_be_a64_post_peep_loop(r1, lbl_m, lin_m, call_use_m, single_ret_p, cons(ins, acc))
         }
@@ -3278,11 +3285,16 @@ fn xa_be_a64_compact_strip_loop(xs: Val, pro_seen: Val, acc: Val) -> Val {
     }
 }
 
-/// Compact empty 16-byte frames in spill-free GC-free `no-tc` + `noguard` leaves down to bare `stp/mov x29,sp ... ldp/ret`.
+/// Compact empty 16-byte frames in spill-free GC-free `no-tc` + `noguard` leaves: elide the entire `x29`/`x30`
+/// frame for pure zero-call leaves, or strip the empty 16B slot down to bare `stp/mov x29,sp ... ldp/ret`.
 // local
-fn xa_be_a64_compact_raw_frame(ir: Val, no_tc_p: Val, noguard_p: Val, has_fp: Val, ipra_lbl_m: Val) -> Val {
-    if (al_truthy(&(no_tc_p)) &&
+fn xa_be_a64_compact_raw_frame(ir: Val, no_tc_p: Val, noguard_p: Val, counted_p: Val, has_fp: Val, ipra_lbl_m: Val) -> Val {
+    let ir0 = xa_be_a64_elide_pure_leaf_frame(ir, no_tc_p, noguard_p, counted_p, has_fp);
+    if (!(al_eq(ir0, ir))) {
+        ir0
+    } else if (al_truthy(&(no_tc_p)) &&
         al_truthy(&(noguard_p)) &&
+        (!al_truthy(&(counted_p))) &&
         (!al_truthy(&(has_fp))) &&
         al_truthy(&(xa_be_a64_compact_scan(ir, ipra_lbl_m, 0)))) {
         xa_be_a64_compact_strip_loop(ir, None, None)
@@ -3567,7 +3579,7 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         let new_cmod = tail(sw_res);
         let n_gc_slots = xa_be_a64_fr_n_tot(fr);
         let tot_bytes = xa_be_a64_fr_tot_below(fr);
-        let ir_list = xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, has_fp, ipra_lbl_m);
+        let ir_list = xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, xa_be_a64_fr_counted_p(fr), has_fp, ipra_lbl_m);
         let min_guard = (if al_truthy(&(xa_be_a64_fr_frameless_p(fr))) { 0 } else { al_wrap((tot_bytes + 16)) });
         let chk = if al_truthy(&(check_p)) {
             xa_be_a64_check_ir_full(ir_list, xa_be_a64_fr_counted_p(fr), n_gc_slots, noguard_p, min_guard)

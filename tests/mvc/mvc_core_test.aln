@@ -130,6 +130,9 @@
 (v/deflayout layout ((title str))
   (:doctype) (:html (:head (:title title) (:meta :name "viewport" :content "width=device-width")) (:body (:yield))))
 
+;; A view parameter named like the direct compiler's old fixed condition binding must not be shadowed by it.
+(v/defview hygiene-probe ((mvc_dxc0 str) (flag bool)) (:div mvc_dxc0 (:when flag (:span "ok"))))
+
 (def- view-tests () -> bool
   (let* ((mf (html/make-scriptmanifest (put (map) 'app "/assets/app.js")))
          (x (html/safehtml-bytes (layout "<head>" (post-view (list (make-post 1 "<x>") (make-post 2 "&foo")) t mf))))
@@ -154,6 +157,9 @@
       (check "JSON script escape" (contains? x "id=\"aw-csrf\">\"\\u003c/script\\u003e\""))
       (check "bootstrap manifest" (contains? x "src=\"/assets/app.js\" nonce=\"abcdefghijklmnopQRSTUV\" defer"))
       (check "live root duplicate refuses whole branch" (equal y "<main><div id=\"aw-live-root\">once</div><p>after</p></main>"))
+      (check "defview condition binding is hygienic"
+        (and (equal (html/safehtml-bytes (hygiene-probe "<v>" t)) "<div>&lt;v&gt;<span>ok</span></div>")
+             (equal (html/safehtml-bytes (hygiene-probe "a" nil)) "<div>a</div>")))
       (check "safe embed and RCDATA" (equal z "<section><code>inner</code><textarea>&lt;/textarea&gt;</textarea></section>"))
       (check "form POST" (contains? form "action=\"/posts/7\" method=\"POST\""))
       (check "hidden method" (contains? form "name=\"u-_method\" value=\"PATCH\""))

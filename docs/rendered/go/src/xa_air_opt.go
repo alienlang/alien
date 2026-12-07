@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 219 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 225 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2460,6 +2460,120 @@ func xaAirOptHFactsNonNilP(flist any) any {
 			}()
 		},
 	)
+}
+
+// Records the branch-condition descriptors the AIR-H fact pass reads from `cond-m`, keyed by each result's SSA name:
+// `h.eq` as `('eq a b)` (its true edge shares the operands' facts), and the raw low-tag chain of the `case` type
+// dispatch, `(l.val.bits x)` as `('bits x-op)` and `(l.and bits 7)` as `('lowtag x-op)`, so a test of that tag folds.
+func xaAirOptHNoteCondSrc(condM any, opstr any, d0 any, args any) any {
+	if (!(stringp(d0) && pairp(args))) {
+		return condM
+	} else {
+		n := alLen(opstr)
+		if ((n == 4) &&
+			alEqual(opstr, "h.eq") &&
+			pairp(alTail(args)) &&
+			(alEq(xaAirVOpTag(nth(0, args)), alSym("var")) || alEq(xaAirVOpTag(nth(1, args)), alSym("var")))) {
+			return alPut(condM, d0, []any{alSym("eq"), nth(0, args), nth(1, args)})
+		} else if ((n == 10) && alEqual(opstr, "l.val.bits") && (alTail(args) == nil)) {
+			return alPut(condM, d0, []any{alSym("bits"), alHead(args)})
+		} else if ((n == 5) && alEqual(opstr, "l.and")) {
+			vk := xaAirOptLKgfVarImm(args)
+			src := func() any { if (pairp(vk) && alEqual(alTail(vk), 7)) { return alGet(condM, alHead(vk)) }; return nil }()
+			if (pairp(src) && alEq(alHead(src), alSym("bits"))) {
+				return alPut(condM, d0, []any{alSym("lowtag"), nth(1, src)})
+			} else {
+				return condM
+			}
+		} else {
+			return condM
+		}
+	}
+}
+
+// `(x-op . k)` for an `l.eq` / `l.ne` comparing the low tag recorded for `x-op` with the constant `k`, else nil.
+func xaAirOptHLowtagTest(condM any, args any) any {
+	vk := xaAirOptLKgfVarImm(args)
+	src := func() any { if pairp(vk) { return alGet(condM, alHead(vk)) }; return nil }()
+	if (pairp(src) && alEq(alHead(src), alSym("lowtag"))) {
+		return alCons(nth(1, src), alTail(vk))
+	} else {
+		return nil
+	}
+}
+
+// Classifies the tests the AIR-H fact pass can decide, only when their operand spines support the specialized
+// paths: `h.check`, `h.is`, `h.null?`, and a raw low-tag `l.eq` / `l.ne` (xa-air-opt-h-lowtag-test).
+func xaAirOptHFactsInstClass(opstr any, dsts any, args any, condM any) any {
+	if (!(pairp(dsts) && pairp(args))) {
+		return nil
+	} else if (alEqual(opstr, "h.check") && pairp(alTail(args))) {
+		return alSym("check")
+	} else if (alEqual(opstr, "h.is") && pairp(alTail(args))) {
+		return alSym("is")
+	} else if alEqual(opstr, "h.null?") {
+		return alSym("null")
+	} else if ((alEqual(opstr, "l.eq") || alEqual(opstr, "l.ne")) && pairp(xaAirOptHLowtagTest(condM, args))) {
+		return alSym("lowtag")
+	} else {
+		return nil
+	}
+}
+
+// `(x-op . kind)` of a classified test: the tested operand with the queried kind (`h.is`), nil (`h.null?`), or for a
+// raw low-tag test the pair `(k . eq-p)` of the constant compared against and whether the test is an `l.eq`.
+func xaAirOptHFactsTestSpec(class any, opstr any, args any, condM any) any {
+	if alEq(class, alSym("is")) {
+		return alCons(nth(1, args), xaAirVOpArg1(nth(0, args)))
+	} else if alEq(class, alSym("lowtag")) {
+		lt := xaAirOptHLowtagTest(condM, args)
+		return alCons(alHead(lt), alCons(alTail(lt), alEqual(opstr, "l.eq")))
+	} else {
+		return alCons(nth(0, args), nil)
+	}
+}
+
+// Returns a predicate's proven boolean result, or 'unknown when the facts cannot fold it. A raw low-tag test folds
+// either way once the facts name the operand's tag (xa-air-opt-h-facts-known-tag), as a decided `h.is` does.
+func xaAirOptHFactsTestTruth(class any, xf any, kind any) any {
+	if alEq(class, alSym("is")) {
+		if alTruthy(xaAirOptHFactsSatisfyP(xf, kind)) {
+			return true
+		} else if alTruthy(xaAirOptHFactsDisjointP(xf, kind)) {
+			return nil
+		} else {
+			return alSym("unknown")
+		}
+	} else if alEq(class, alSym("lowtag")) {
+		tg := xaAirOptHFactsKnownTag(xf)
+		if (tg < 0) {
+			return alSym("unknown")
+		} else if alTruthy(alTail(kind)) {
+			return alEqual(tg, alHead(kind))
+		} else {
+			return (!(alEqual(tg, alHead(kind))))
+		}
+	} else if alTruthy(xaAirOptHFactsIsNilP(xf)) {
+		return true
+	} else if alTruthy(xaAirOptHFactsNonNilP(xf)) {
+		return nil
+	} else {
+		return alSym("unknown")
+	}
+}
+
+// Records the variable tested by an unfolded `h.is` or `h.null?` so its outgoing edges can learn different facts; an
+// unfolded raw low-tag test records nothing.
+func xaAirOptHFactsTestSource(class any, condM any, d0 any, xOp any, kind any) any {
+	if (!(alEq(xaAirVOpTag(xOp), alSym("var")))) {
+		return condM
+	} else if alEq(class, alSym("is")) {
+		return alPut(condM, d0, []any{alSym("is"), kind, xaAirVOpArg1(xOp)})
+	} else if alEq(class, alSym("null")) {
+		return alPut(condM, d0, []any{alSym("null"), xaAirVOpArg1(xOp)})
+	} else {
+		return condM
+	}
 }
 
 // Single-pass reverse-RPO use-count DCE (max 2 passes if loop-carried; reuses updated uses-m)

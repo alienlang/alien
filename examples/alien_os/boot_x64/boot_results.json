@@ -142,5 +142,57 @@
       "mean_ns": 757687.9,
       "samples_ns": [753432, 646020, 794042, 773121, 727893, 745289, 636927, 757037, 787102, 716496, 721002, 650958, 739921, 860743, 737478, 710317, 687783, 760772, 846231, 794293, 775214, 747493, 792740, 858049, 748714, 764148, 686171, 807413, 846160, 847092, 768274]
     }
+  },
+  "user_elf": {
+    "schema": "alien-os-kvm-user-bench/1",
+    "runs": 31,
+    "warmup": 1,
+    "percentile_method": "nearest-rank",
+    "units": "ns",
+    "clock": "CLOCK_MONOTONIC_RAW",
+    "round_order": "sys then move at warmup and even zero-based rounds; move then sys at odd rounds",
+    "meta": {
+      "kernel": "Linux 6.16.1",
+      "cpu_model": "AMD EPYC-Genoa Processor",
+      "pinned": true,
+      "affinity_policy": "exact inherited mask; no repinning",
+      "cpu_set_fallback": false,
+      "cpu_set": [12, 13, 14, 15],
+      "guest_vms": 1,
+      "guest_vcpus": 1,
+      "guest_ram_bytes": 8388608,
+      "disk_bytes": 65536,
+      "disk_read_only": true,
+      "operations_per_command": 512,
+      "elf_processes_per_command": 2,
+      "sys_reply": "elf-bench-sys ok\nos> ",
+      "move_reply": "elf-bench-move ok\nos> "
+    },
+    "results": {
+      "elf-bench-sys": {
+        "timing_scope": "Host prompt-to-reply: enqueue command through exact matching reply and next prompt. Includes COM1 I/O, guest setup and teardown of two ELF processes, and 512 SYS_YIELD operations. Excludes VM boot and halt.",
+        "status": "ok",
+        "runs": 31,
+        "min_ns": 892040,
+        "median_ns": 902876,
+        "p95_ns": 937067,
+        "p99_ns": 942606,
+        "max_ns": 942606,
+        "mean_ns": 906821.7,
+        "samples_ns": [892040, 893052, 902876, 896527, 926301, 937067, 899651, 906031, 904909, 905961, 895565, 904889, 895596, 910858, 897037, 898650, 894033, 900463, 898229, 906040, 900042, 896657, 895185, 896747, 926962, 914513, 909446, 904779, 936897, 921864, 942606]
+      },
+      "elf-bench-move": {
+        "timing_scope": "Host prompt-to-reply: enqueue command through exact matching reply and next prompt. Includes COM1 I/O, guest setup and teardown of two ELF processes, and 512 guest-validated zero-copy transfers each followed by SYS_YIELD. Excludes VM boot and halt.",
+        "status": "ok",
+        "runs": 31,
+        "min_ns": 1018911,
+        "median_ns": 1028274,
+        "p95_ns": 1141123,
+        "p99_ns": 1276527,
+        "max_ns": 1276527,
+        "mean_ns": 1042822.0,
+        "samples_ns": [1063377, 1020412, 1019431, 1026371, 1030358, 1029236, 1031359, 1023797, 1018931, 1028274, 1018911, 1043668, 1027213, 1032871, 1024969, 1028274, 1070948, 1025190, 1027844, 1033563, 1031680, 1026352, 1035275, 1030358, 1026010, 1022966, 1025090, 1029947, 1276527, 1141123, 1057158]
+      }
+    }
   }
 }

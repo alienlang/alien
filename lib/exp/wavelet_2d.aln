@@ -568,21 +568,14 @@
   ;; Flat-Buffer AVX2 2D Floating CDF 9/7 Lifting (1-Barrier pmap-vec, Bit-Exact)
   ;; ---------------------------------------------------------------------------
 
-  ;; Copies buf[k..w) into dst[dst-off+k..dst-off+w) and tail-calls next forward row reusing !f64-vec buf.
+  ;; Copies buf[k..w) into dst[dst-off+k..dst-off+w) and tail-calls next forward row reusing !f64-vec buf (the
+  ;; canonical single-guard copy versions without bounds checks or ownership probes).
   (def- copy-buf-fwd-next ((mat f64-vec) (w i64) (r0 i64) (i i64) (nr i64)
                            (buf !f64-vec) (dst !f64-vec) (dst-off i64) (k i64)) -> f64-vec
-    (cond
-      ((fx<= (fx+ k 4) w)
-       (let* ((v0 (f64-vec-ref buf k)) (v1 (f64-vec-ref buf (fx+ k 1)))
-              (v2 (f64-vec-ref buf (fx+ k 2))) (v3 (f64-vec-ref buf (fx+ k 3)))
-              (d0 (fx+ dst-off k)))
-         (copy-buf-fwd-next mat w r0 i nr buf
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d0 v0) (fx+ d0 1) v1) (fx+ d0 2) v2) (fx+ d0 3) v3)
-           dst-off (fx+ k 4))))
-      ((fx< k w)
-       (let ((v0 (f64-vec-ref buf k)))
-         (copy-buf-fwd-next mat w r0 i nr buf (f64-vec-set dst (fx+ dst-off k) v0) dst-off (fx+ k 1))))
-      (t (cdf97-rows-fwd-loop mat w r0 (fx+ i 1) nr buf dst))))
+    (if (fx>= k w)
+      (cdf97-rows-fwd-loop mat w r0 (fx+ i 1) nr buf dst)
+      (let ((v0 (f64-vec-ref buf k)))
+        (copy-buf-fwd-next mat w r0 i nr buf (f64-vec-set dst (fx+ dst-off k) v0) dst-off (fx+ k 1)))))
 
   ;; Forward lifts rows [r0..r0+nr) of width w reusing ONE L1-resident !f64-vec buf (zero per-row allocation).
   (def- cdf97-rows-fwd-loop ((mat f64-vec) (w i64) (r0 i64) (i i64) (nr i64)
@@ -592,22 +585,11 @@
       (let (((b1 !f64-vec) (wd/cdf97-1d-buf-fwd-fx mat (fx* (fx+ r0 i) w) w buf)))
         (copy-buf-fwd-next mat w r0 i nr b1 dst (fx* i w) 0))))
 
-  ;; Unsplits buf[0..ns), buf[ns..w) into dst[dst-off..dst-off+w) and tail-calls next inverse row reusing buf.
+  ;; Unsplits buf[0..ns), buf[ns..w) into dst[dst-off..dst-off+w) and tail-calls next inverse row reusing buf
+  ;; (two stores per pass keep the interleave loop versionable; an odd width's last s lane follows it).
   (def- unsplit-buf-inv-next ((mat f64-vec) (w i64) (r0 i64) (i i64) (nr i64) (ns i64) (nd i64)
                               (buf !f64-vec) (dst !f64-vec) (dst-off i64) (k i64)) -> f64-vec
     (cond
-      ((fx<= (fx+ k 4) nd)
-       (let* ((k2 (fx+ dst-off (fxshl k 1))) (dk (fx+ ns k))
-              (s0 (f64-vec-ref buf k)) (d0 (f64-vec-ref buf dk))
-              (s1 (f64-vec-ref buf (fx+ k 1))) (d1 (f64-vec-ref buf (fx+ dk 1)))
-              (s2 (f64-vec-ref buf (fx+ k 2))) (d2 (f64-vec-ref buf (fx+ dk 2)))
-              (s3 (f64-vec-ref buf (fx+ k 3))) (d3 (f64-vec-ref buf (fx+ dk 3))))
-         (unsplit-buf-inv-next mat w r0 i nr ns nd buf
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-               k2 s0) (fx+ k2 1) d0) (fx+ k2 2) s1) (fx+ k2 3) d1)
-               (fx+ k2 4) s2) (fx+ k2 5) d2) (fx+ k2 6) s3) (fx+ k2 7) d3)
-           dst-off (fx+ k 4))))
       ((fx< k nd)
        (let* ((k2 (fx+ dst-off (fxshl k 1)))
               (s0 (f64-vec-ref buf k)) (d0 (f64-vec-ref buf (fx+ ns k))))
@@ -769,20 +751,14 @@
         (scatter-flat-strips strips ranges ah stride (fx+ idx 1) ns-cnt
           (scatter-flat-strip (vec-ref strips idx) (car rg) (cdr rg) ah stride 0 dst)))))
 
-  ;; Extracts row r [0..sw) from affine unique !f64-vec m2 into !f64-vec ll while preserving m2's uniqueness!
+  ;; Extracts row r [0..sw) from affine unique !f64-vec m2 into !f64-vec ll while preserving m2's uniqueness, one
+  ;; lane per canonical (versionable) pass, then recurses on ll and writes it back into m2 in place.
   (def- extract-ll-row-uniq ((m2 !f64-vec) (w i64) (sh i64) (sw i64) (r i64) (c i64)
                              (ll !f64-vec) (levels i64) (par-p bool)) -> f64-vec
     (cond
       ((fx>= r sh)
        (let ((ll1 (cdf97-2d-fwd-rec ll sh sw (fx- levels 1) par-p)))
          (scatter-flat-strip ll1 0 sw sh w 0 m2)))
-      ((fx<= (fx+ c 4) sw)
-       (let* ((s0 (fx+ (fx* r w) c)) (d0 (fx+ (fx* r sw) c))
-              (v0 (f64-vec-ref m2 s0)) (v1 (f64-vec-ref m2 (fx+ s0 1)))
-              (v2 (f64-vec-ref m2 (fx+ s0 2))) (v3 (f64-vec-ref m2 (fx+ s0 3))))
-         (extract-ll-row-uniq m2 w sh sw r (fx+ c 4)
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ll d0 v0) (fx+ d0 1) v1) (fx+ d0 2) v2) (fx+ d0 3) v3)
-           levels par-p)))
       ((fx< c sw)
        (let ((v0 (f64-vec-ref m2 (fx+ (fx* r w) c))))
          (extract-ll-row-uniq m2 w sh sw r (fx+ c 1) (f64-vec-set ll (fx+ (fx* r sw) c) v0) levels par-p)))
@@ -965,9 +941,17 @@
          (gauss-band-bwd (f64-vec-set psi k (f64+ cur g)) (fx- k 1) k-lo step center scale q
                          (f64* g r) (f64* r q) (fx- cnt 1))))))
 
-  ;; Twiddle-free j = 0 inverse Radix-4 butterfly step (e^{+i*pi/2} = +i rotation).
+  ;; Reusable inverse CWT plan bundling precomputed bit-reversal and conjugated twiddles for fast Radix-4 IFFT.
+  (struct CwtInvPlan (use-r4 bool) (odd-log2 bool) (wre f64-vec) (wim f64-vec) (br i64-vec) (fft-plan fp/FftPlan))
+
+  ;; Per-call constants of the in-place Morlet scale loop: scales s0 .. s0+cnt fill rows 0 .. cnt-1 of buffers
+  ;; whose rows are stride lanes apart (m for the in-place Radix-4 path, n otherwise).
+  (struct MorletRun (xre f64-vec) (xim f64-vec) (cplan CwtInvPlan) (m i64) (n i64) (stride i64) (scales f64-vec)
+                    (omega0 f64) (adm f64) (s0 i64) (cnt i64))
+
+  ;; Twiddle-free j = 0 inverse Radix-4 butterfly step (e^{+i*pi/2} = +i rotation) inside one scalogram row.
   (def- cwt-r4-j0 ((re !f64-vec) (im !f64-vec) (wre f64-vec) (wim f64-vec)
-                   (n i64) (q i64) (step i64) (base i64)) -> (pair f64-vec f64-vec)
+                   (n i64) (q i64) (step i64) (base i64) (end i64) (st MorletRun) (si i64)) -> (pair f64-vec f64-vec)
     (let* ((i1 (fx+ base q)) (i2 (fx+ i1 q)) (i3 (fx+ i2 q))
            (a0r (f64-vec-ref re base)) (a0i (f64-vec-ref im base))
            (a1r (f64-vec-ref re i2)) (a1i (f64-vec-ref im i2))
@@ -982,14 +966,16 @@
           base (f64+ t0r t2r)) i1 (f64- t1r t3i)) i2 (f64- t0r t2r)) i3 (f64+ t1r t3i))
         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set im
           base (f64+ t0i t2i)) i1 (f64+ t1i t3r)) i2 (f64- t0i t2i)) i3 (f64- t1i t3r))
-        wre wim n q step base 1)))
+        wre wim n q step base 1 end st si)))
 
-  ;; Zero-allocation in-place inverse Radix-4 DIT stages over affine !f64-vec buffers (pre-scaled by 1/N).
+  ;; Zero-allocation in-place inverse Radix-4 DIT stages (pre-scaled by 1/N) over scalogram row [end - n .. end);
+  ;; after the last stage it tail-calls the scale loop for the next row, so the row buffers stay unique.
   (def- cwt-r4-stages ((re !f64-vec) (im !f64-vec) (wre f64-vec) (wim f64-vec)
-                       (n i64) (q i64) (step i64) (base i64) (j i64)) -> (pair f64-vec f64-vec)
+                       (n i64) (q i64) (step i64) (base i64) (j i64) (end i64) (st MorletRun) (si i64))
+      -> (pair f64-vec f64-vec)
     (cond
-      ((fx>= q n) (cons re im))
-      ((fx= j 0) (cwt-r4-j0 re im wre wim n q step base))
+      ((fx>= q n) (morlet-run-loop st (fx+ si 1) re im))
+      ((fx= j 0) (cwt-r4-j0 re im wre wim n q step base end st si))
       ((fx< j q)
        (let* ((i0 (fx+ base j)) (i1 (fx+ i0 q)) (i2 (fx+ i1 q)) (i3 (fx+ i2 q))
               (k1 (fx* j step)) (k2 (fxshl k1 1)) (k3 (fx+ k2 k1))
@@ -1012,34 +998,37 @@
              i0 (f64+ t0r t2r)) i1 (f64- t1r t3i)) i2 (f64- t0r t2r)) i3 (f64+ t1r t3i))
            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set im
              i0 (f64+ t0i t2i)) i1 (f64+ t1i t3r)) i2 (f64- t0i t2i)) i3 (f64- t1i t3r))
-           wre wim n q step base (fx+ j 1))))
-      ((fx< (fx+ base (fxshl q 2)) n)
-       (cwt-r4-stages re im wre wim n q step (fx+ base (fxshl q 2)) 0))
-      (t (cwt-r4-stages re im wre wim n (fxshl q 2) (fxshr step 2) 0 0))))
+           wre wim n q step base (fx+ j 1) end st si)))
+      ((fx< (fx+ base (fxshl q 2)) end)
+       (cwt-r4-stages re im wre wim n q step (fx+ base (fxshl q 2)) 0 end st si))
+      (t (cwt-r4-stages re im wre wim n (fxshl q 2) (fxshr step 2) (fx- end n) 0 end st si))))
 
   ;; Inline fixnum narrowing for bit-reversal table entries (avoids cross-module call inside tight FFT loops).
   (def- br-at ((br i64-vec) (i i64)) -> i64
     (let ((x (i64-vec-ref br i))) (if (fixnump x) x 0)))
 
-  ;; Branchless analytic-spectrum bit-reversal + Radix-4 stage 1 for i >= 4 (b2, b3 > m/2 are identically zero).
+  ;; Branchless analytic-spectrum bit-reversal + Radix-4 stage 1 for i >= 4 (b2, b3 > m/2 are identically zero),
+  ;; writing row lanes o + i.
   (def- cwt-br-r4-tail ((sre f64-vec) (sim f64-vec) (br i64-vec) (re !f64-vec) (im !f64-vec)
-                        (i i64) (n i64) (wre f64-vec) (wim f64-vec)) -> (pair f64-vec f64-vec)
+                        (i i64) (n i64) (wre f64-vec) (wim f64-vec) (o i64) (st MorletRun) (si i64))
+      -> (pair f64-vec f64-vec)
     (if (fx>= i n)
-      (cwt-r4-stages re im wre wim n 4 (fxshr n 4) 0 0)
-      (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-             (b0 (br-at br i)) (b1 (br-at br i2))
+      (cwt-r4-stages re im wre wim n 4 (fxshr n 4) o 0 (fx+ o n) st si)
+      (let* ((p0 (fx+ o i)) (p1 (fx+ p0 1)) (p2 (fx+ p0 2)) (p3 (fx+ p0 3))
+             (b0 (br-at br i)) (b1 (br-at br (fx+ i 2)))
              (r0 (f64-vec-ref sre b0)) (x0 (f64-vec-ref sim b0))
              (r1 (f64-vec-ref sre b1)) (x1 (f64-vec-ref sim b1)))
         (cwt-br-r4-tail sre sim br
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set re
-            i (f64+ r0 r1)) i1 (f64- r0 x1)) i2 (f64- r0 r1)) i3 (f64+ r0 x1))
+            p0 (f64+ r0 r1)) p1 (f64- r0 x1)) p2 (f64- r0 r1)) p3 (f64+ r0 x1))
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set im
-            i (f64+ x0 x1)) i1 (f64+ x0 r1)) i2 (f64- x0 x1)) i3 (f64- x0 r1))
-          (fx+ i 4) n wre wim))))
+            p0 (f64+ x0 x1)) p1 (f64+ x0 r1)) p2 (f64- x0 x1)) p3 (f64- x0 r1))
+          (fx+ i 4) n wre wim o st si))))
 
-  ;; Analytic-spectrum Radix-4 inverse FFT handling i = 0 (Nyquist bin br[1] = m/2) then branchless i >= 4.
+  ;; Analytic-spectrum Radix-4 inverse FFT into row lanes [o .. o+n), handling i = 0 (Nyquist bin br[1] = m/2)
+  ;; then the branchless i >= 4 tail.
   (def- cwt-br-r4 ((sre f64-vec) (sim f64-vec) (br i64-vec) (re !f64-vec) (im !f64-vec)
-                   (n i64) (wre f64-vec) (wim f64-vec)) -> (pair f64-vec f64-vec)
+                   (n i64) (wre f64-vec) (wim f64-vec) (o i64) (st MorletRun) (si i64)) -> (pair f64-vec f64-vec)
     (let* ((half (fxshr n 1)) (q4 (fxshr n 2))
            (r0 (f64-vec-ref sre 0)) (x0 (f64-vec-ref sim 0))
            (r1 (f64-vec-ref sre q4)) (x1 (f64-vec-ref sim q4))
@@ -1048,33 +1037,36 @@
            (t1r (f64- r0 r2)) (t1i (f64- x0 x2)))
       (cwt-br-r4-tail sre sim br
         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set re
-          0 (f64+ t0r r1)) 1 (f64- t1r x1)) 2 (f64- t0r r1)) 3 (f64+ t1r x1))
+          o (f64+ t0r r1)) (fx+ o 1) (f64- t1r x1)) (fx+ o 2) (f64- t0r r1)) (fx+ o 3) (f64+ t1r x1))
         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set im
-          0 (f64+ t0i x1)) 1 (f64+ t1i r1)) 2 (f64- t0i x1)) 3 (f64- t1i r1))
-        4 n wre wim)))
+          o (f64+ t0i x1)) (fx+ o 1) (f64+ t1i r1)) (fx+ o 2) (f64- t0i x1)) (fx+ o 3) (f64- t1i r1))
+        4 n wre wim o st si)))
 
-  ;; Branchless analytic-spectrum bit-reversal + Radix-2 stage 1 for i >= 2 (b1 > m/2 is identically zero).
+  ;; Branchless analytic-spectrum bit-reversal + Radix-2 stage 1 for i >= 2 (b1 > m/2 is identically zero),
+  ;; writing row lanes o + i.
   (def- cwt-br-r2-tail ((sre f64-vec) (sim f64-vec) (br i64-vec) (re !f64-vec) (im !f64-vec)
-                        (i i64) (n i64) (wre f64-vec) (wim f64-vec)) -> (pair f64-vec f64-vec)
+                        (i i64) (n i64) (wre f64-vec) (wim f64-vec) (o i64) (st MorletRun) (si i64))
+      -> (pair f64-vec f64-vec)
     (if (fx>= i n)
-      (if (fx> n 2) (cwt-r4-stages re im wre wim n 2 (fxshr n 3) 0 0) (cons re im))
-      (let* ((b0 (br-at br i))
+      (if (fx> n 2) (cwt-r4-stages re im wre wim n 2 (fxshr n 3) o 0 (fx+ o n) st si) (morlet-run-loop st (fx+ si 1) re im))
+      (let* ((b0 (br-at br i)) (p0 (fx+ o i))
              (r0 (f64-vec-ref sre b0)) (x0 (f64-vec-ref sim b0)))
         (cwt-br-r2-tail sre sim br
-          (f64-vec-set (f64-vec-set re i r0) (fx+ i 1) r0)
-          (f64-vec-set (f64-vec-set im i x0) (fx+ i 1) x0)
-          (fx+ i 2) n wre wim))))
+          (f64-vec-set (f64-vec-set re p0 r0) (fx+ p0 1) r0)
+          (f64-vec-set (f64-vec-set im p0 x0) (fx+ p0 1) x0)
+          (fx+ i 2) n wre wim o st si))))
 
-  ;; Analytic-spectrum Radix-2 + Radix-4 inverse FFT for odd log2(n), handling i = 0 (Nyquist) then branchless tail.
+  ;; Analytic-spectrum Radix-2 + Radix-4 inverse FFT for odd log2(n) into row lanes [o .. o+n), handling i = 0
+  ;; (Nyquist) then the branchless tail.
   (def- cwt-br-r2 ((sre f64-vec) (sim f64-vec) (br i64-vec) (re !f64-vec) (im !f64-vec)
-                   (n i64) (wre f64-vec) (wim f64-vec)) -> (pair f64-vec f64-vec)
+                   (n i64) (wre f64-vec) (wim f64-vec) (o i64) (st MorletRun) (si i64)) -> (pair f64-vec f64-vec)
     (let* ((half (fxshr n 1))
            (r0 (f64-vec-ref sre 0)) (x0 (f64-vec-ref sim 0))
            (r1 (f64-vec-ref sre half)) (x1 (f64-vec-ref sim half)))
       (cwt-br-r2-tail sre sim br
-        (f64-vec-set (f64-vec-set re 0 (f64+ r0 r1)) 1 (f64- r0 r1))
-        (f64-vec-set (f64-vec-set im 0 (f64+ x0 x1)) 1 (f64- x0 x1))
-        2 n wre wim)))
+        (f64-vec-set (f64-vec-set re o (f64+ r0 r1)) (fx+ o 1) (f64- r0 r1))
+        (f64-vec-set (f64-vec-set im o (f64+ x0 x1)) (fx+ o 1) (f64- x0 x1))
+        2 n wre wim o st si)))
 
   ;; Multiplies signal spectrum X[k..k-hi] by precomputed real daughter wavelet weights psi[k].
   (def- morlet-apply-psi ((xre f64-vec) (xim f64-vec) (psi f64-vec) (wre !f64-vec) (wim !f64-vec)
@@ -1087,27 +1079,25 @@
           (f64-vec-set wim k (f64* (f64-vec-ref xim k) p))
           (fx+ k 1) k-hi))))
 
-  ;; Reusable inverse CWT plan bundling precomputed bit-reversal and conjugated twiddles for fast Radix-4 IFFT.
-  (struct CwtInvPlan (use-r4 bool) (odd-log2 bool) (wre f64-vec) (wim f64-vec) (br i64-vec) (fft-plan fp/FftPlan))
-
-  ;; Computes one complex Morlet CWT row of length n for scale a via branchless analytic Radix-4 IFFT (or fc/fft-exec-inv).
-  (def- morlet-one-scale ((xre f64-vec) (xim f64-vec) (cplan CwtInvPlan) (m i64) (n i64)
-                          (a f64) (omega0 f64) (adm f64)) -> (pair f64-vec f64-vec)
+  ;; Builds the band-limited product X[k] * psi_a[k] of one Morlet scale (the half spectrum for the analytic Radix-4
+  ;; IFFT, full length otherwise), or an empty pair when the scale's row is identically zero.
+  (def- morlet-band ((xre f64-vec) (xim f64-vec) (r4-p bool) (m i64) (a f64) (omega0 f64) (adm f64))
+      -> (pair f64-vec f64-vec)
     (let* ((dw (f64/ 6.283185307179586 (f64 m)))
            (step (f64* a dw))
            (half-m (fxshr m 1))
-           (r4-p (cwtinvplan-use-r4 cplan))
            (c-scale0 (f64* 1.8827925275534299 (f64sqrt a)))
-           (c-scale (if r4-p (f64/ c-scale0 (f64 m)) c-scale0)))
+           (c-scale (if r4-p (f64/ c-scale0 (f64 m)) c-scale0))
+           (emp (f64-vec-make 0 0.0)))
       (if (or (not (wf/wavelet-finite? step)) (not (f64> step 0.0)) (not (wf/wavelet-finite? c-scale)))
-        (cons (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+        (cons emp emp)
         (let* ((k-lo-m (clamp-bin-lo (f64/ (f64- omega0 9.5) step) half-m))
                (k-hi-m (clamp-bin-hi (f64/ (f64+ omega0 9.5) step) half-m))
                (k-hi-a (if (f64> adm 0.0) (clamp-bin-hi (f64/ 9.5 step) half-m) 0))
                (k-hi (max-fx k-hi-m k-hi-a))
                (k-lo (if (fx> k-hi-a 0) 1 k-lo-m)))
           (if (fx> k-lo k-hi)
-            (cons (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+            (cons emp emp)
             (let* ((s2 (f64* step step))
                    (q (if (f64< s2 90.0) (mp/exp (f64- 0.0 s2)) 0.0))
                    (peak-f (f64/ omega0 step))
@@ -1123,42 +1113,68 @@
                    (psi3 (if (fx> k-hi-a 0)
                            (gauss-band-fwd psi2 1 k-hi-a step 0.0 (f64* (f64- 0.0 c-scale) adm) q 0.0 0.0 0)
                            psi2))
-                   (inv-pair
-                     (if r4-p
-                       (let ((prod (morlet-apply-psi xre xim psi3
-                                     (f64-vec-make (fx+ half-m 1) 0.0) (f64-vec-make (fx+ half-m 1) 0.0) k-lo k-hi)))
-                         (if (cwtinvplan-odd-log2 cplan)
-                           (cwt-br-r2 (car prod) (cdr prod) (cwtinvplan-br cplan)
-                             (f64-vec-make m 0.0) (f64-vec-make m 0.0) m
-                             (cwtinvplan-wre cplan) (cwtinvplan-wim cplan))
-                           (cwt-br-r4 (car prod) (cdr prod) (cwtinvplan-br cplan)
-                             (f64-vec-make m 0.0) (f64-vec-make m 0.0) m
-                             (cwtinvplan-wre cplan) (cwtinvplan-wim cplan))))
-                       (let* ((prod (morlet-apply-psi xre xim psi3 (f64-vec-make m 0.0) (f64-vec-make m 0.0) k-lo k-hi))
-                              (inv (fc/fft-exec-inv (car prod) (cdr prod) (cwtinvplan-fft-plan cplan))))
-                         (cons (fp/complexvec-re inv) (fp/complexvec-im inv))))))
-              (if (fx= m n)
-                inv-pair
-                (cons (wf/wavelet-copy-f64-range (car inv-pair) 0 n)
-                      (wf/wavelet-copy-f64-range (cdr inv-pair) 0 n)))))))))
+                   (plen (if r4-p (fx+ half-m 1) m)))
+              (morlet-apply-psi xre xim psi3 (f64-vec-make plen 0.0) (f64-vec-make plen 0.0) k-lo k-hi)))))))
+
+  ;; Fills rows i .. cnt-1 of the scalogram buffers (rows stride lanes apart): an analytic Radix-4 scale transforms
+  ;; in place inside its own row and the IFFT tail-calls back here; any other scale copies its n samples into the row.
+  ;; Rows of identically zero scales keep the buffers' initial zeros.
+  (def- morlet-run-loop ((st MorletRun) (i i64) (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= i (morletrun-cnt st))
+      (cons ore oim)
+      (let* ((cplan (morletrun-cplan st)) (m (morletrun-m st)) (n (morletrun-n st)) (r4-p (cwtinvplan-use-r4 cplan))
+             (prod (morlet-band (morletrun-xre st) (morletrun-xim st) r4-p m
+                     (f64-vec-ref (morletrun-scales st) (fx+ (morletrun-s0 st) i)) (morletrun-omega0 st) (morletrun-adm st)))
+             (off (fx* i (morletrun-stride st))))
+        (cond
+          ((fx= (f64-vec-len (car prod)) 0) (morlet-run-loop st (fx+ i 1) ore oim))
+          ((and r4-p (cwtinvplan-odd-log2 cplan))
+           (cwt-br-r2 (car prod) (cdr prod) (cwtinvplan-br cplan) ore oim m (cwtinvplan-wre cplan) (cwtinvplan-wim cplan)
+             off st i))
+          (r4-p
+           (cwt-br-r4 (car prod) (cdr prod) (cwtinvplan-br cplan) ore oim m (cwtinvplan-wre cplan) (cwtinvplan-wim cplan)
+             off st i))
+          (t
+           (let ((inv (fc/fft-exec-inv (car prod) (cdr prod) (cwtinvplan-fft-plan cplan))))
+             (morlet-run-loop st (fx+ i 1)
+               (wf/wavelet-copy-f64-into (fp/complexvec-re inv) 0 ore off 0 n)
+               (wf/wavelet-copy-f64-into (fp/complexvec-im inv) 0 oim off 0 n))))))))
+
+  ;; Copies rows [r..rows) of a stride-m slab into rows row0 + r of a compact stride-n buffer (the first n lanes).
+  (def- compact-rows ((src f64-vec) (m i64) (n i64) (r i64) (rows i64) (row0 i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= r rows)
+      dst
+      (compact-rows src m n (fx+ r 1) rows row0 (wf/wavelet-copy-f64-into src (fx* r m) dst (fx* (fx+ row0 r) n) 0 n))))
+
+  ;; Runs scales s0+k .. s0+cnt-1 (m > n) through in-place IFFT slabs of at most slab rows m lanes apart, compacting
+  ;; each slab into rows k.. of the (cnt x n) output pair, so scratch never exceeds slab * m lanes per buffer.
+  (def- morlet-slabs ((xre f64-vec) (xim f64-vec) (cplan CwtInvPlan) (m i64) (n i64) (scales f64-vec) (omega0 f64)
+                      (adm f64) (s0 i64) (k i64) (cnt i64) (slab i64) (ore !f64-vec) (oim !f64-vec))
+      -> (pair f64-vec f64-vec)
+    (if (fx>= k cnt)
+      (cons ore oim)
+      (let* ((c (min-fx slab (fx- cnt k)))
+             (pr (morlet-run-loop (make-morletrun xre xim cplan m n m scales omega0 adm (fx+ s0 k) c) 0
+                   (f64-vec-make (fx* c m) 0.0) (f64-vec-make (fx* c m) 0.0))))
+        (morlet-slabs xre xim cplan m n scales omega0 adm s0 (fx+ k c) cnt slab
+          (compact-rows (car pr) m n 0 c k ore) (compact-rows (cdr pr) m n 0 c k oim)))))
+
+  ;; Runs scales s0 .. s0+cnt-1 into a compact (cnt x n) pair. Rows transform in place when m = n (or are copied on the
+  ;; non-Radix-4 path), so buffers stay cnt * n <= tot lanes; when m > n, slabs of at most max(1, min(ecap, 2^20) / m)
+  ;; rows bound the m-strided scratch by WaveletLimits.max-2d-elems and the f64-vec lane cap.
+  (def- morlet-scales ((xre f64-vec) (xim f64-vec) (cplan CwtInvPlan) (m i64) (n i64)
+                       (scales f64-vec) (omega0 f64) (adm f64) (s0 i64) (cnt i64) (ecap i64)) -> (pair f64-vec f64-vec)
+    (if (or (not (cwtinvplan-use-r4 cplan)) (fx= m n))
+      (morlet-run-loop (make-morletrun xre xim cplan m n n scales omega0 adm s0 cnt) 0
+        (f64-vec-make (fx* cnt n) 0.0) (f64-vec-make (fx* cnt n) 0.0))
+      (morlet-slabs xre xim cplan m n scales omega0 adm s0 0 cnt (max-fx 1 (min-fx cnt (fx/ (min-fx ecap 1048576) m)))
+        (f64-vec-make (fx* cnt n) 0.0) (f64-vec-make (fx* cnt n) 0.0))))
 
   ;; Finalizes CwtComplex from completed flat buffers, checking finiteness without aliasing !f64-vec.
   (def- finish-cwt-complex ((ns i64) (n i64) (re f64-vec) (im f64-vec)) -> (res/Result CwtComplex str)
     (if (and (wf/wavelet-vec-finite? re) (wf/wavelet-vec-finite? im))
       (res/Ok (make-cwtcomplex ns n re im))
       (res/Err "wavelet: numerical overflow in cwt-morlet")))
-
-  ;; Computes one contiguous chunk of scales [s0..s0+cnt) into a compact (cnt x n) pair for pmap-vec.
-  (def- morlet-chunk-loop ((xre f64-vec) (xim f64-vec) (cplan CwtInvPlan) (m i64) (n i64)
-                           (scales f64-vec) (omega0 f64) (adm f64) (s0 i64) (i i64) (cnt i64)
-                           (ore !f64-vec) (oim !f64-vec)) -> (pair f64-vec f64-vec)
-    (if (fx>= i cnt)
-      (cons ore oim)
-      (let* ((pr (morlet-one-scale xre xim cplan m n (f64-vec-ref scales (fx+ s0 i)) omega0 adm))
-             (off (fx* i n)))
-        (morlet-chunk-loop xre xim cplan m n scales omega0 adm s0 (fx+ i 1) cnt
-          (wf/wavelet-copy-f64-into (car pr) 0 ore off 0 n)
-          (wf/wavelet-copy-f64-into (cdr pr) 0 oim off 0 n)))))
 
   ;; Copies parallel scale-chunk results into flat row-major (ns x n) complex scalogram buffers.
   (def- morlet-assemble-chunks ((chunks (vec (pair f64-vec f64-vec))) (ranges (vec (pair i64 i64)))
@@ -1171,18 +1187,6 @@
         (morlet-assemble-chunks chunks ranges (fx+ i 1) nb ns n
           (wf/wavelet-copy-f64-into (car ch) 0 ore off 0 cnt)
           (wf/wavelet-copy-f64-into (cdr ch) 0 oim off 0 cnt)))))
-
-  ;; Sequential driver loop for cwt-morlet over scales [i..ns).
-  (def- morlet-seq-loop ((xre f64-vec) (xim f64-vec) (cplan CwtInvPlan) (m i64) (n i64)
-                         (scales f64-vec) (omega0 f64) (adm f64) (i i64) (ns i64)
-                         (ore !f64-vec) (oim !f64-vec)) -> (res/Result CwtComplex str)
-    (if (fx>= i ns)
-      (finish-cwt-complex ns n ore oim)
-      (let* ((pr (morlet-one-scale xre xim cplan m n (f64-vec-ref scales i) omega0 adm))
-             (off (fx* i n)))
-        (morlet-seq-loop xre xim cplan m n scales omega0 adm (fx+ i 1) ns
-          (wf/wavelet-copy-f64-into (car pr) 0 ore off 0 n)
-          (wf/wavelet-copy-f64-into (cdr pr) 0 oim off 0 n)))))
 
   ;; Builds a reusable CwtInvPlan selecting in-place Radix-4 IFFT for 4 <= m <= 32768 else exp.fft_core.
   (def- make-cwt-inv-plan ((m i64)) -> (res/Result CwtInvPlan str)
@@ -1242,14 +1246,12 @@
                                (ranges (make-ranges 0 nb ns nil))
                                (chunks (pmap-vec
                                          (lambda ((rg (pair i64 i64))) -> (pair f64-vec f64-vec)
-                                           (let ((s0 (car rg)) (cnt (cdr rg)))
-                                             (morlet-chunk-loop xre xim cplan m n scales omega0 adm s0 0 cnt
-                                               (f64-vec-make (fx* cnt n) 0.0) (f64-vec-make (fx* cnt n) 0.0))))
+                                           (morlet-scales xre xim cplan m n scales omega0 adm (car rg) (cdr rg) ecap))
                                          ranges)))
                           (morlet-assemble-chunks chunks ranges 0 nb ns n
                             (f64-vec-make tot 0.0) (f64-vec-make tot 0.0)))
-                        (morlet-seq-loop xre xim cplan m n scales omega0 adm 0 ns
-                          (f64-vec-make tot 0.0) (f64-vec-make tot 0.0)))))))))))))))
+                        (let ((pr (morlet-scales xre xim cplan m n scales omega0 adm 0 ns ecap)))
+                          (finish-cwt-complex ns n (car pr) (cdr pr))))))))))))))))
 
   ;; Computes O(S * N log N) complex Morlet CWT scalogram under custom WaveletLimits.
   (def cwt-morlet-with-limits ((x f64-vec) (scales f64-vec) (omega0 f64) (lim wf/WaveletLimits))

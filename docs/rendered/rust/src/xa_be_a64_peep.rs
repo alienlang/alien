@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 39 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 45 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -321,7 +321,7 @@ pub fn xa_be_a64_peep_cset_neutral_p(ins: Val, r: Val) -> Val {
     let __xar_case_k = head(ins);
     if __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("movk") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") {
         (!(nth(1, ins) == r))
-    } else if __xar_case_k == sym("mov-rr") {
+    } else if __xar_case_k == sym("mov-rr") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") {
         ((!(nth(1, ins) == r)) && (!(nth(2, ins) == r)))
     } else {
         None
@@ -546,6 +546,234 @@ pub fn xa_be_a64_peep_post(ir: Val) -> Val {
             None
         };
         xa_be_a64_peep_post_loop(ir, flag_m, None)
+    }
+}
+
+/// True when any integer operand in `args` equals `29` (x29) or `30` (x30), conservatively guarding leaf frame elision.
+// local
+fn xa_be_a64_peep_args_has_fp_lr_p(args: Val) -> Val {
+    if args.is_none() {
+        None
+    } else if ((head(args) == 29) || (head(args) == 30)) {
+        true
+    } else {
+        xa_be_a64_peep_args_has_fp_lr_p(tail(args))
+    }
+}
+
+/// True when `ins` reads or writes `x29`, `x30`, or `sp` (register `31` in SP-bearing operand positions), or is a call/indirect jump.
+// local
+fn xa_be_a64_peep_leaf_unsafe_p(ins: Val) -> Val {
+    let op = head(ins);
+    if al_truthy(&({
+        let __xar_case_k = op;
+        if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") || __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("ret") || __xar_case_k == sym("brk") || __xar_case_k == sym("nop") || __xar_case_k == sym("dmb-ish") {
+            true
+        } else {
+            None
+        }
+    })) {
+        None
+    } else if al_truthy(&({
+        let __xar_case_k = op;
+        if __xar_case_k == sym("bl") || __xar_case_k == sym("blr") || __xar_case_k == sym("svc") || __xar_case_k == sym("br") {
+            true
+        } else {
+            None
+        }
+    })) {
+        true
+    } else if al_truthy(&(xa_be_a64_chk_neg_fp_p(ins))) {
+        true
+    } else if al_truthy(&({
+        let __xar_case_k = op;
+        if __xar_case_k == sym("sub-i") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("add-i12") {
+            ((nth(1, ins) == 31) || (nth(2, ins) == 31))
+        } else if __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("str-d") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("str-s") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("str-q") || __xar_case_k == sym("stur-q") {
+            (nth(2, ins) == 31)
+        } else if __xar_case_k == sym("stp-off") || __xar_case_k == sym("ldp-off") || __xar_case_k == sym("stp-pre") || __xar_case_k == sym("ldp-post") || __xar_case_k == sym("stp-d-off") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("stp-q-off") || __xar_case_k == sym("ldp-q-off") {
+            (nth(3, ins) == 31)
+        } else if __xar_case_k == sym("mov-rr") {
+            ((nth(1, ins) == 31) || (nth(2, ins) == 31))
+        } else {
+            None
+        }
+    })) {
+        true
+    } else {
+        let __xar_case_k = op;
+        if __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("movk") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i12") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("and-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ror-i64") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") {
+            let r1 = nth(1, ins);
+            let r2 = (if pairp(tail(tail(ins))) { nth(2, ins) } else { None });
+            let r3 = (if pairp(tail(tail(tail(ins)))) { nth(3, ins) } else { None });
+            if ((!(al_truthy(&({
+                        let __xar_case_k_2 = op;
+                        if __xar_case_k_2 == sym("ldr-rd") || __xar_case_k_2 == sym("ldr-rs") || __xar_case_k_2 == sym("ldr-rq") || __xar_case_k_2 == sym("str-rd") || __xar_case_k_2 == sym("str-rs") || __xar_case_k_2 == sym("str-rq") {
+                            true
+                        } else {
+                            None
+                        }
+                    })))) &&
+                    ((r1 == 29) || (r1 == 30))) {
+                true
+            } else {
+                if ((!(al_truthy(&({
+                            let __xar_case_k_2 = op;
+                            if __xar_case_k_2 == sym("movz") || __xar_case_k_2 == sym("movn") || __xar_case_k_2 == sym("movk") || __xar_case_k_2 == sym("tbz") || __xar_case_k_2 == sym("tbnz") || __xar_case_k_2 == sym("cmp-i") || __xar_case_k_2 == sym("cmn-i") || __xar_case_k_2 == sym("cmp-i12") || __xar_case_k_2 == sym("cmn-i12") {
+                                true
+                            } else {
+                                None
+                            }
+                        })))) &&
+                        ((r2 == 29) || (r2 == 30))) {
+                    true
+                } else {
+                    if al_truthy(&({
+                            let __xar_case_k_2 = op;
+                            if __xar_case_k_2 == sym("add-r-lsl") || __xar_case_k_2 == sym("add-r-lsr") || __xar_case_k_2 == sym("add-r-asr") || __xar_case_k_2 == sym("sub-r-lsl") || __xar_case_k_2 == sym("sub-r-lsr") || __xar_case_k_2 == sym("sub-r-asr") || __xar_case_k_2 == sym("and-r-lsl") || __xar_case_k_2 == sym("and-r-lsr") || __xar_case_k_2 == sym("and-r-asr") || __xar_case_k_2 == sym("orr-r-lsl") || __xar_case_k_2 == sym("orr-r-lsr") || __xar_case_k_2 == sym("orr-r-asr") || __xar_case_k_2 == sym("eor-r-lsl") || __xar_case_k_2 == sym("eor-r-lsr") || __xar_case_k_2 == sym("eor-r-asr") || __xar_case_k_2 == sym("ldr-rx") || __xar_case_k_2 == sym("ldr-rw") || __xar_case_k_2 == sym("ldrsw-rx") || __xar_case_k_2 == sym("ldr-rh") || __xar_case_k_2 == sym("ldrsh-rx") || __xar_case_k_2 == sym("ldr-rb") || __xar_case_k_2 == sym("ldrsb-rx") || __xar_case_k_2 == sym("str-rx") || __xar_case_k_2 == sym("str-rw") || __xar_case_k_2 == sym("str-rh") || __xar_case_k_2 == sym("str-rb") || __xar_case_k_2 == sym("ldr-rd") || __xar_case_k_2 == sym("ldr-rs") || __xar_case_k_2 == sym("ldr-rq") || __xar_case_k_2 == sym("str-rd") || __xar_case_k_2 == sym("str-rs") || __xar_case_k_2 == sym("str-rq") {
+                                true
+                            } else {
+                                None
+                            }
+                        })) {
+                        ((r3 == 29) || (r3 == 30))
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else if __xar_case_k == sym("fmov-di") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fcsel-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") {
+            None
+        } else if __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("str-d") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("str-s") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("str-q") || __xar_case_k == sym("stur-q") {
+            ((nth(2, ins) == 29) || (nth(2, ins) == 30))
+        } else if __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("fmov-sx") || __xar_case_k == sym("scvtf-dx") {
+            ((nth(2, ins) == 29) || (nth(2, ins) == 30))
+        } else if __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("fcvtzs-xd") {
+            ((nth(1, ins) == 29) || (nth(1, ins) == 30))
+        } else {
+            xa_be_a64_peep_args_has_fp_lr_p(tail(ins))
+        }
+    }
+}
+
+/// Scan `xs` for pure zero-call leaf frame elision: exactly one `stp x29,x30; mov x29,sp` prologue (with optional
+/// empty 16B `sub sp,#16; stur xzr,[x29,#-8]`), matching `ldp x29,x30` epilogue(s), and zero calls or fp/lr/sp uses.
+// local
+fn xa_be_a64_pure_leaf_scan(xs: Val, pro_cnt: Val) -> Val {
+    if xs.is_none() {
+        (pro_cnt == 1)
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        if ((ins == vec![sym("stp-pre"), 29, 30, 31, -2]) &&
+            pairp(r1) &&
+            (head(r1) == vec![sym("mov-rr"), 29, 31])) {
+            if (pro_cnt == 0) {
+                let r2 = tail(r1);
+                if (pairp(r2) &&
+                    (head(r2) == vec![sym("sub-i"), 31, 31, 16]) &&
+                    pairp(tail(r2)) &&
+                    (head(tail(r2)) == vec![sym("stur-x"), 31, 29, -8])) {
+                    xa_be_a64_pure_leaf_scan(tail(tail(r2)), 1)
+                } else {
+                    xa_be_a64_pure_leaf_scan(r2, 1)
+                }
+            } else {
+                None
+            }
+        } else if ((ins == vec![sym("mov-rr"), 31, 29]) &&
+            pairp(r1) &&
+            (head(r1) == vec![sym("ldp-post"), 29, 30, 31, 2])) {
+            if (pro_cnt == 1) {
+                xa_be_a64_pure_leaf_scan(tail(r1), pro_cnt)
+            } else {
+                None
+            }
+        } else if (ins == vec![sym("ldp-post"), 29, 30, 31, 2]) {
+            if (pro_cnt == 1) {
+                xa_be_a64_pure_leaf_scan(r1, pro_cnt)
+            } else {
+                None
+            }
+        } else if al_truthy(&(xa_be_a64_peep_leaf_unsafe_p(ins))) {
+            None
+        } else {
+            xa_be_a64_pure_leaf_scan(r1, pro_cnt)
+        }
+    }
+}
+
+/// Strip the validated pure zero-call leaf frame (`stp-pre`/`mov-rr 29 31`/optional empty 16B slot and `ldp-post`).
+// local
+fn xa_be_a64_pure_leaf_strip(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        if ((ins == vec![sym("stp-pre"), 29, 30, 31, -2]) &&
+            pairp(r1) &&
+            (head(r1) == vec![sym("mov-rr"), 29, 31])) {
+            let r2 = tail(r1);
+            if (pairp(r2) &&
+                (head(r2) == vec![sym("sub-i"), 31, 31, 16]) &&
+                pairp(tail(r2)) &&
+                (head(tail(r2)) == vec![sym("stur-x"), 31, 29, -8])) {
+                xa_be_a64_pure_leaf_strip(tail(tail(r2)), acc)
+            } else {
+                xa_be_a64_pure_leaf_strip(r2, acc)
+            }
+        } else if ((ins == vec![sym("mov-rr"), 31, 29]) &&
+            pairp(r1) &&
+            (head(r1) == vec![sym("ldp-post"), 29, 30, 31, 2])) {
+            xa_be_a64_pure_leaf_strip(tail(r1), acc)
+        } else if (ins == vec![sym("ldp-post"), 29, 30, 31, 2]) {
+            xa_be_a64_pure_leaf_strip(r1, acc)
+        } else {
+            xa_be_a64_pure_leaf_strip(r1, cons(ins, acc))
+        }
+    }
+}
+
+/// Fold `(add-i d s 1)` / `(neg-r d s)` / `(mvn-r d s)` + `(csel dst a b cc)` into one `csinc`/`csneg`/`csinv`
+/// (caller verifies `d == dst` or `d` is dead after `csel`). Returns the fused instruction or nil.
+pub fn xa_be_a64_peep_fold_csel_op(ins: Val, ins1: Val) -> Val {
+    let op = head(ins);
+    if (!(al_eq(head(ins1), sym("csel")) && (xa_be_a64_cc_code(nth(4, ins1)) < 14))) {
+        None
+    } else {
+        let cop = (if (al_eq(op, sym("add-i")) && (nth(3, ins) == 1)) { sym("csinc") } else { (if al_eq(op, sym("neg-r")) { sym("csneg") } else { (if al_eq(op, sym("mvn-r")) { sym("csinv") } else { None }) }) });
+        if (cop.is_none() || (!(nth(2, ins) < 31))) {
+            None
+        } else {
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            let dst = nth(1, ins1);
+            let a = nth(2, ins1);
+            let b = nth(3, ins1);
+            let cc = nth(4, ins1);
+            if ((a == d) && (!(b == d)) && (b < 31)) {
+                vec![cop, dst, b, s, xa_be_a64_invert_cc(cc)]
+            } else if ((b == d) && (!(a == d)) && (a < 31)) {
+                vec![cop, dst, a, s, cc]
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Elide unused `x29`/`x30` prologue/epilogue in pure zero-call `no-tc`+`noguard`+non-counted+non-fp-get leaves;
+/// returns `ir` unchanged whenever any call, trap, or `x29`/`x30`/`sp` use exists (preserving all user backtraces).
+pub fn xa_be_a64_elide_pure_leaf_frame(ir: Val, no_tc_p: Val, noguard_p: Val, counted_p: Val, has_fp: Val) -> Val {
+    if (al_truthy(&(no_tc_p)) &&
+        al_truthy(&(noguard_p)) &&
+        (!al_truthy(&(counted_p))) &&
+        (!al_truthy(&(has_fp))) &&
+        al_truthy(&(xa_be_a64_pure_leaf_scan(ir, 0)))) {
+        xa_be_a64_pure_leaf_strip(ir, None)
+    } else {
+        ir
     }
 }
 
@@ -781,7 +1009,110 @@ pub fn xa_be_a64_post_peep_selftest() -> Val {
                                                                 vec![sym("movz"), 2, 7, 0],
                                                                 vec![sym("cmp-i"), 0, 0]
                                                             ]) &&
-                                                            (xa_be_a64_peep_pre(vec![vec![sym("cset"), 0, "mi"], vec![sym("movz"), 0, 7, 0], vec![sym("cmp-i"), 0, 0]]) == vec![vec![sym("cset"), 0, "mi"], vec![sym("movz"), 0, 7, 0], vec![sym("cmp-i"), 0, 0]])
+                                                            (
+                                                                (xa_be_a64_peep_pre(vec![vec![sym("cset"), 0, "mi"], vec![sym("movz"), 0, 7, 0], vec![sym("cmp-i"), 0, 0]]) == vec![vec![sym("cset"), 0, "mi"], vec![sym("movz"), 0, 7, 0], vec![sym("cmp-i"), 0, 0]]) &&
+                                                                (
+                                                                    (xa_be_a64_peep_pre(vec![
+                                                                        vec![sym("cset"), 0, "eq"],
+                                                                        vec![sym("add-i"), 2, 1, 1],
+                                                                        vec![sym("cmp-i"), 0, 0],
+                                                                        vec![sym("csel"), 0, 2, 1, "ne"]
+                                                                    ]) == vec![
+                                                                        vec![sym("add-i"), 2, 1, 1],
+                                                                        vec![sym("cset"), 0, "eq"],
+                                                                        vec![sym("cmp-i"), 0, 0],
+                                                                        vec![sym("csel"), 0, 2, 1, "ne"]
+                                                                    ]) &&
+                                                                    (
+                                                                        (xa_be_a64_peep_pre(vec![
+                                                                            vec![sym("cset"), 0, "eq"],
+                                                                            vec![sym("neg-r"), 2, 1],
+                                                                            vec![sym("cmp-i"), 0, 0],
+                                                                            vec![sym("csel"), 0, 2, 1, "ne"]
+                                                                        ]) == vec![
+                                                                            vec![sym("neg-r"), 2, 1],
+                                                                            vec![sym("cset"), 0, "eq"],
+                                                                            vec![sym("cmp-i"), 0, 0],
+                                                                            vec![sym("csel"), 0, 2, 1, "ne"]
+                                                                        ]) &&
+                                                                        (
+                                                                            (xa_be_a64_elide_pure_leaf_frame(vec![
+                                                                                vec![sym("lbl"), "f"],
+                                                                                vec![sym("stp-pre"), 29, 30, 31, -2],
+                                                                                vec![sym("mov-rr"), 29, 31],
+                                                                                vec![sym("sub-i"), 31, 31, 16],
+                                                                                vec![sym("stur-x"), 31, 29, -8],
+                                                                                vec![sym("add-i"), 0, 0, 1],
+                                                                                vec![sym("mov-rr"), 31, 29],
+                                                                                vec![sym("ldp-post"), 29, 30, 31, 2],
+                                                                                vec![sym("ret")]
+                                                                            ], true, true, None, None) == vec![vec![sym("lbl"), "f"], vec![sym("add-i"), 0, 0, 1], vec![sym("ret")]]) &&
+                                                                            (
+                                                                                (xa_be_a64_elide_pure_leaf_frame(vec![
+                                                                                    vec![sym("lbl"), "f"],
+                                                                                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                                                                                    vec![sym("mov-rr"), 29, 31],
+                                                                                    vec![sym("bl"), "g"],
+                                                                                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                                                                                    vec![sym("ret")]
+                                                                                ], true, true, None, None) == vec![
+                                                                                    vec![sym("lbl"), "f"],
+                                                                                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                                                                                    vec![sym("mov-rr"), 29, 31],
+                                                                                    vec![sym("bl"), "g"],
+                                                                                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                                                                                    vec![sym("ret")]
+                                                                                ]) &&
+                                                                                (
+                                                                                    (xa_be_a64_elide_pure_leaf_frame(vec![
+                                                                                        vec![sym("lbl"), "f"],
+                                                                                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                                                                                        vec![sym("mov-rr"), 29, 31],
+                                                                                        vec![sym("add-i"), 0, 0, 1],
+                                                                                        vec![sym("ldp-post"), 29, 30, 31, 2],
+                                                                                        vec![sym("ret")]
+                                                                                    ], None, true, None, None) == vec![
+                                                                                        vec![sym("lbl"), "f"],
+                                                                                        vec![sym("stp-pre"), 29, 30, 31, -2],
+                                                                                        vec![sym("mov-rr"), 29, 31],
+                                                                                        vec![sym("add-i"), 0, 0, 1],
+                                                                                        vec![sym("ldp-post"), 29, 30, 31, 2],
+                                                                                        vec![sym("ret")]
+                                                                                    ]) &&
+                                                                                    (
+                                                                                        (xa_be_a64_peep_pair_ldst(
+                                                                                            vec![vec![sym("ldur-x"), 1, 29, -16], vec![sym("ldur-x"), 2, 29, -8], vec![sym("ret")]],
+                                                                                            None
+                                                                                        ) == vec![vec![sym("ldp-off"), 1, 2, 29, -2], vec![sym("ret")]]) &&
+                                                                                        (
+                                                                                            (xa_be_a64_peep_pair_ldst(
+                                                                                                vec![vec![sym("str-d"), 0, 31, 16], vec![sym("str-d"), 1, 31, 24], vec![sym("ret")]],
+                                                                                                None
+                                                                                            ) == vec![vec![sym("stp-d-off"), 0, 1, 31, 2], vec![sym("ret")]]) &&
+                                                                                            (
+                                                                                                (xa_be_a64_peep_pair_ldst(
+                                                                                                    vec![vec![sym("ldr-x"), 0, 0, 0], vec![sym("ldr-x"), 1, 0, 8], vec![sym("ret")]],
+                                                                                                    None
+                                                                                                ) == vec![vec![sym("ldr-x"), 0, 0, 0], vec![sym("ldr-x"), 1, 0, 8], vec![sym("ret")]]) &&
+                                                                                                (
+                                                                                                    (xa_be_a64_peep_pair_ldst(
+                                                                                                        vec![vec![sym("ldr-x"), 1, 0, 0], vec![sym("ldr-x"), 1, 0, 8], vec![sym("ret")]],
+                                                                                                        None
+                                                                                                    ) == vec![vec![sym("ldr-x"), 1, 0, 0], vec![sym("ldr-x"), 1, 0, 8], vec![sym("ret")]]) &&
+                                                                                                    (xa_be_a64_peep_pair_ldst(
+                                                                                                        vec![vec![sym("ldr-x"), 1, 0, 512], vec![sym("ldr-x"), 2, 0, 520], vec![sym("ret")]],
+                                                                                                        None
+                                                                                                    ) == vec![vec![sym("ldr-x"), 1, 0, 512], vec![sym("ldr-x"), 2, 0, 520], vec![sym("ret")]])
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                 )

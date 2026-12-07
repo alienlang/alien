@@ -619,13 +619,13 @@ export function createWarehouseClient({
     });
   }
 
-  async function querySql(sql) {
+  async function queryAql(aql) {
     return enqueue(async (deadlineAt) => {
       await enforceOsCheck("wh_query", { framedReadOnly });
       await reconcileFromStore(deadlineAt);
       return runWithRecovery(deadlineAt, async (dl) => {
         const r = await postAttempt(
-          { type: "QUERY_SQL", sql },
+          { type: "QUERY_AQL", aql },
           { deadlineAt: dl, checkEpoch: true, checkRev: true, expectEpoch: resetEpoch, expectCatalogRev: catalogRev },
         );
         return { ...r.data, ok: !!r.ok, error: r.error || r.data?.error || "", ms: r.ms };
@@ -711,7 +711,7 @@ export function createWarehouseClient({
     validateAndImportPack,
     appendDeltaEvent,
     resetDeltas,
-    querySql,
+    queryAql,
     summaryFast,
     extractMlSplit,
     forceCrashAndRespawn,

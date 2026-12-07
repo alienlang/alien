@@ -357,13 +357,51 @@
               (cwtr-safe? (w2/cwt-ricker xv sc))
               (f-safe? (w2/cwt-morlet-scale-to-freq w0 (pick-f64 s1) (pick-f64 s2)))))))))
 
-;; Runs total deterministic fuzz trials, verifying zero raises and zero non-finite Ok values.
-(def- fuzz-loop ((i i64) (total i64) (s i64)) -> i64
+;; Fills v[i..n) with a deterministic piecewise ramp in [-1, 1].
+(def- ramp-signal ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (ramp-signal (f64-vec-set v i (f64- (f64/ (f64 (fxmod (fx* i 37) 101)) 50.0) 1.0)) (fx+ i 1) n)))
+
+;; Exact IEEE bytes of lanes [i*n, i*n + cnt) of v.
+(def- lane-bytes ((v f64-vec) (i i64) (n i64) (cnt i64)) -> str
+  (bytes-from-tvec v (fx* i n) cnt))
+
+;; True iff each row i of the multi-scale scalogram c equals that scale's own single-scale transform byte for byte.
+(def- cwt-rows-match? ((x f64-vec) (scs f64-vec) (c w2/CwtComplex) (lim wf/WaveletLimits) (i i64) (ns i64) (n i64))
+    -> bool
+  (cond
+    ((fx>= i ns) t)
+    ((match (w2/cwt-morlet-with-limits x (f64-vec-from-list (list (f64-vec-ref scs i))) 6.0 lim)
+       ((res/Err _) nil)
+       ((res/Ok one) (and (equal (lane-bytes (w2/cwtcomplex-re c) i n n) (lane-bytes (w2/cwtcomplex-re one) 0 n n))
+                          (equal (lane-bytes (w2/cwtcomplex-im c) i n n) (lane-bytes (w2/cwtcomplex-im one) 0 n n)))))
+     (cwt-rows-match? x scs c lim (fx+ i 1) ns n))
+    (t nil)))
+
+;; Review regression: an m > n Morlet CWT (n = 300, m = 512) under a 1500-lane max-2d-elems runs its in-place IFFT in
+;; partial slabs (2, 2, 1 rows); serial, parallel and per-scale results must agree byte for byte.
+(def- check-cwt-slabs () -> bool
+  (let* ((n 300) (ns 5) (x (ramp-signal (f64-vec-make n 0.0) 0 n))
+         (scs (f64-vec-from-list (list 1.5 3.0 6.0 12.0 24.0)))
+         (lim (wf/make-waveletlimits 33554432 1500 30 4096 1099511627776)))
+    (match (w2/cwt-morlet-with-limits x scs 6.0 lim)
+      ((res/Err _) nil)
+      ((res/Ok cs)
+       (match (w2/cwt-morlet-par-with-limits x scs 6.0 lim)
+         ((res/Err _) nil)
+         ((res/Ok cp)
+          (and (equal (lane-bytes (w2/cwtcomplex-re cs) 0 0 (fx* ns n)) (lane-bytes (w2/cwtcomplex-re cp) 0 0 (fx* ns n)))
+               (equal (lane-bytes (w2/cwtcomplex-im cs) 0 0 (fx* ns n)) (lane-bytes (w2/cwtcomplex-im cp) 0 0 (fx* ns n)))
+               (cwt-rows-match? x scs cs lim 0 ns n))))))))
+
+;; Runs total deterministic fuzz trials, verifying zero raises and zero non-finite Ok values. The heap-resident tally
+;; counts completed trials and keeps every collection's live set non-empty, so the --gc-stats PEAK_LIVE figure (live
+;; bytes after the final collection) never depends on whether that collection lands between two trials.
+(def- fuzz-loop ((i i64) (total i64) (s i64) (tally !i64-vec)) -> i64
   (if (fx>= i total)
-    total
+    (i64-vec-ref tally 0)
     (let ((ok (run-fuzz-one i s)))
       (assert! ok (cat "non-finite Ok at trial " (str i)))
-      (fuzz-loop (fx+ i 1) total (rng-next s)))))
+      (fuzz-loop (fx+ i 1) total (rng-next s) (i64-vec-set tally 0 (fx+ (i64-vec-ref tally 0) 1))))))
 
 ;; Verifies LOW-2 (filter check overflow returns Err, never Ok(Inf)/Ok(NaN)) and LOW-3 (exported *-fx helpers never raise).
 (def- check-low-hardening () -> bool
@@ -408,7 +446,8 @@
   (assert! (check-wide-ints) "wide ints")
   (assert! (check-crafted-edges) "crafted edges")
   (assert! (check-low-hardening) "low hardening")
-  (let ((n (fuzz-loop 0 56000 20261206)))
+  (assert! (check-cwt-slabs) "cwt slabs")
+  (let ((n (fuzz-loop 0 56000 20261206 (i64-vec-make 1 0))))
     (cat "WAVELET_EDGE_OK trials=" (cat (str n) " raises=0"))))
 
 ;; Compact 2,000-trial AArch64 smoke entry point for qemu-aarch64 verification.
@@ -416,5 +455,6 @@
   (assert! (check-wide-ints) "wide ints")
   (assert! (check-crafted-edges) "crafted edges")
   (assert! (check-low-hardening) "low hardening")
-  (let ((n (fuzz-loop 0 2000 20261206)))
+  (assert! (check-cwt-slabs) "cwt slabs")
+  (let ((n (fuzz-loop 0 2000 20261206 (i64-vec-make 1 0))))
     (cat "WAVELET_EDGE_OK trials=" (cat (str n) " raises=0"))))

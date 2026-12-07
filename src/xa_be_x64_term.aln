@@ -71,7 +71,7 @@
             (if (null (cdr pairs))
               (let ((d (car (car pairs))) (s (cdr (car pairs))))
                 (if (equal d s) nil (list (list 'mov d s))))
-              (let ((movs (xa-air-ra-resolve-parcopy pairs "r11")))
+              (let ((movs (xa-be-x64-resolve-parcopy-fr pairs fr)))
                 (if (and (pairp movs) (eq (car movs) 'err))
                   (error (cat "Edge parcopy error: " (nth 1 movs)))
                   movs)))))))))

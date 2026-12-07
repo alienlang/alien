@@ -5,22 +5,34 @@
 
 (module exp.dw.codec_parquet
   (export
-    PQ-CODEC-NONE PQ-CODEC-SNAPPY PQ-CODEC-LZ4-HADOOP PQ-CODEC-LZ4-RAW
+    PQ-CODEC-NONE PQ-CODEC-SNAPPY PQ-CODEC-LZ4-HADOOP PQ-CODEC-ZSTD PQ-CODEC-LZ4-RAW
     dw-table->parquet
     dw-parquet->table
-    dw-parquet->table-projected)
+    dw-parquet->table-projected
+    dw-parquet-schema
+    dw-parquet-rg-zones
+    dw-parquet-prune-groups
+    dw-parquet-try-footer-agg
+    dw-parquet-batch->stripes
+    dw-parquet-col-slice->chunk
+    dw-parquet->table-pushdown)
 
   (import result :as res)
   (import exp.parquet :as pq)
   (import exp.parquet_meta :as pqm)
+  (import exp.parquet_values :as pqv)
+  (import exp.parquet_bytes :as pqb)
   (import exp.parquet_write :as pqw)
   (import exp.dw.schema :as s)
   (import exp.dw.column :as c)
+  (import exp.dw.plan :as p)
+  (import exp.dw.exec_scan :as es)
 
-  ;; Parquet compression codecs supported by exp.parquet_write.
+  ;; Parquet compression codecs (ZSTD=6 supported on read via pure exp.zstd; NONE/SNAPPY/LZ4 on read+write).
   (def PQ-CODEC-NONE () -> i64 0)
   (def PQ-CODEC-SNAPPY () -> i64 1)
   (def PQ-CODEC-LZ4-HADOOP () -> i64 5)
+  (def PQ-CODEC-ZSTD () -> i64 6)
   (def PQ-CODEC-LZ4-RAW () -> i64 7)
 
   ;; ---------------------------------------------------------------------------
@@ -376,20 +388,67 @@
         (pq-fill-strs col base (fx+ i 1) n (fx+ boff sl) (i64-vec-set offs i boff)
                       (if want-p7 (i64-vec-set p7 i (s/dw-str-prefix7 st)) p7) want-p7 (cons st parts)))))
 
+  ;; Fast unboxed direct-slice copies from Parquet Vals when non-null (eliminates per-row match/valid checks!).
+  (def- copy-raw-i64-nn ((src i64-vec) (off i64) (i i64) (n i64) (dst !i64-vec)) -> (res/Result i64-vec s/DwErr)
+    (if (fx>= i n) (res/Ok dst)
+      (let ((v (i64-vec-ref src (fx+ off i))))
+        (if (not (fixnump v))
+          (res/Err (s/DwErrOverflow "parquet int64 value exceeds 61-bit fixnum domain"))
+          (copy-raw-i64-nn src off (fx+ i 1) n (i64-vec-set dst i v))))))
+
+  (def- copy-raw-i32-nn ((src i64-vec) (off i64) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
+    (if (fx>= i n) dst
+      (copy-raw-i32-nn src off (fx+ i 1) n (i32-vec-set dst i (i64-vec-ref src (fx+ off i))))))
+
+  (def- copy-raw-f64-nn ((src f64-vec) (off i64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst
+      (copy-raw-f64-nn src off (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src (fx+ off i))))))
+
+  (def- copy-dict-codes ((ix i64-vec) (off i64) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
+    (if (fx>= i n) dst
+      (let ((k (i64-vec-ref ix (fx+ off i))))
+        (copy-dict-codes ix off (fx+ i 1) n (i32-vec-set dst i (if (fx< k 0) 0 k))))))
+
+  (def- extract-seg-dict ((seg pqb/Seg) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
+    (if (fx>= i n) acc (extract-seg-dict seg (fx+ i 1) n (pvec-push acc (pqb/seg-value seg i)))))
+
   ;; Convert one decoded Parquet Column slice [off..off+n) into an AlienDW DwColChunk (checking column-count!).
   (def- pq-col-slice->dw-chunk ((ty s/DwType) (col pq/Column) (off i64) (n i64)) -> (res/Result c/DwColChunk s/DwErr)
     (if (or (fx< off 0) (fx< n 0) (fx> (fx+ off n) (pq/column-count col)))
       (res/Err (s/DwErrCorrupt "parquet column slice exceeds decoded value count"))
-      (let ((bm (pq-valid-bm-slice col off n)))
+      (let ((bm (pq-valid-bm-slice col off n))
+            (vs (pq/column-values col)))
         (match ty
           (s/DwI64
-           (match (pq-fill-i64 col off 0 n (i64-vec-make n 0))
+           (match (if (null bm)
+                    (match vs ((pqv/Ints a) (copy-raw-i64-nn a off 0 n (i64-vec-make n 0))) (_ (pq-fill-i64 col off 0 n (i64-vec-make n 0))))
+                    (pq-fill-i64 col off 0 n (i64-vec-make n 0)))
              ((res/Err e) (res/Err e))
              ((res/Ok iv) (res/Ok (c/ChunkI64 iv bm)))))
-          (s/DwI32 (res/Ok (c/ChunkI32 (pq-fill-i32 col off 0 n (i32-vec-make n 0)) bm)))
-          (s/DwF64 (res/Ok (c/ChunkF64 (pq-fill-f64 col off 0 n (s/dw-make-f64-vec-mut n 0.0)) bm)))
+          (s/DwI32
+           (let ((iv (if (null bm)
+                       (match vs ((pqv/Ints a) (copy-raw-i32-nn a off 0 n (i32-vec-make n 0))) (_ (pq-fill-i32 col off 0 n (i32-vec-make n 0))))
+                       (pq-fill-i32 col off 0 n (i32-vec-make n 0)))))
+             (res/Ok (c/ChunkI32 iv bm))))
+          (s/DwF64
+           (let ((fv (if (null bm)
+                       (match vs ((pqv/Floats a _) (copy-raw-f64-nn a off 0 n (s/dw-make-f64-vec-mut n 0.0))) (_ (pq-fill-f64 col off 0 n (s/dw-make-f64-vec-mut n 0.0))))
+                       (pq-fill-f64 col off 0 n (s/dw-make-f64-vec-mut n 0.0)))))
+             (res/Ok (c/ChunkF64 fv bm))))
           (s/DwF32 (res/Ok (c/ChunkF32 (pq-fill-f32 col off 0 n (f32-vec-make n 0.0)) bm)))
           (s/DwBool (res/Ok (c/ChunkBool (pq-fill-bool col off 0 n (u8-vec-make n 0)) bm)))
+          (s/DwStrDict
+           (match vs
+             ((pqv/Dict ix (pqv/Bytes gs))
+              (if (fx= (len gs) 1)
+                (let* ((seg (at gs 0))
+                       (dict (extract-seg-dict seg 0 (pqb/seg-count seg) (pvec-empty)))
+                       (codes (copy-dict-codes ix off 0 n (i32-vec-make n 0))))
+                  (res/Ok (c/ChunkStrDict codes dict bm)))
+                (let ((t3 (pq-fill-strs col off 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) t nil)))
+                  (res/Ok (c/ChunkStrView (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) bm)))))
+             (_ (let ((t3 (pq-fill-strs col off 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) t nil)))
+                  (res/Ok (c/ChunkStrView (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) bm))))))
           (s/DwStrView
            (let ((t3 (pq-fill-strs col off 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) t nil)))
              (res/Ok (c/ChunkStrView (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) bm))))
@@ -479,4 +538,221 @@
 
   ;; Import all columns & row groups from Apache Parquet bytes into a validated canonical DwTable!
   (def dw-parquet->table ((sbbf-t i64-vec) (table-name str) (bs str)) -> (res/Result c/DwTable s/DwErr)
-    (dw-parquet->table-projected sbbf-t table-name bs nil nil)))
+    (dw-parquet->table-projected sbbf-t table-name bs nil nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Wave 8B: Footer-Only Schema, Row-Group Min/Max Pruning & Metadata Fast Path
+  ;; ---------------------------------------------------------------------------
+
+  ;; Check whether every row group for leaf `li` is dictionary-only (eligible for zero-copy ChunkStrDict!).
+  (def- all-rg-dict-only-p ((pf pq/File) (li i64) (rg i64) (ng i64)) -> bool
+    (cond
+      ((fx>= rg ng) (fx> ng 0))
+      (t (let ((ch (pq/chunk-of pf rg li)))
+           (if (and (not (null ch)) (fx= (pqm/chunk-dict-only ch) 1))
+             (all-rg-dict-only-p pf li (fx+ rg 1) ng)
+             nil)))))
+
+  ;; Extract DwSchema from Parquet footer ONLY (zero data pages decoded; promotes dict-only strings to DwStrDict!).
+  (def- footer-leaves->schema ((tname str) (pf pq/File) (lfs (vec pqm/Leaf)) (i i64) (n i64)
+                               (acc (pvec s/DwColDef))) -> (res/Result s/DwSchema s/DwErr)
+    (if (fx>= i n) (s/dw-make-schema tname acc (pvec-empty))
+      (let* ((lf (at lfs i)) (lp (pqm/leaf-path lf)))
+        (if (null lp) (res/Err (s/DwErrCorrupt "empty Parquet leaf path"))
+          (let ((nm (car (reverse lp))) (nl (fx> (pqm/leaf-def lf) 0)))
+            (match (pq-leaf->dw-type lf)
+              ((res/Err e) (res/Err e))
+              ((res/Ok ty0)
+               (let ((ty (match ty0
+                           (s/DwStrView (if (all-rg-dict-only-p pf i 0 (pq/group-count pf)) (s/DwStrDict) (s/DwStrView)))
+                           (_ ty0))))
+                 (footer-leaves->schema tname pf lfs (fx+ i 1) n (pvec-push acc (s/make-dwcoldef nm ty nl)))))))))))
+
+  (def dw-parquet-schema ((tname str) (pf pq/File)) -> (res/Result s/DwSchema s/DwErr)
+    (let ((lfs (pq/leaves pf)))
+      (footer-leaves->schema tname pf lfs 0 (len lfs) (pvec-empty))))
+
+  ;; Convert one Parquet column chunk's footer statistics into a sound AlienDW DwZoneMap!
+  ;; Conservatively widens to full domain (incl. DW-I61-MIN, +-Inf, NaN) whenever stats are absent/legacy.
+  ;; Parquet float min/max exclude NaN by spec, so float zones conservatively carry ZM-FLAG-HAS-NAN + nan-cnt=1!
+  (def- pq-chunk->zonemap ((ty s/DwType) (rows i64) (ch (? pqm/Chunk))) -> c/DwZoneMap
+    (let* ((wide-i (c/IntZone (s/DW-I61-MIN) (s/DW-I61-MAX) rows (if (fx> rows 0) 1 0) 0))
+           (f-all-flags (fxor (c/ZM-FLAG-HAS-NAN) (fxor (c/ZM-FLAG-HAS-POS-INF) (c/ZM-FLAG-HAS-NEG-INF))))
+           (wide-f (c/FltZone -1.0e308 1.0e308 rows (if (fx> rows 0) 1 0) (if (fx> rows 0) 1 0) f-all-flags))
+           (wide-s (c/StrZone 0 72057594037927935 "" "" nil rows (if (fx> rows 0) 1 0) 0)))
+      (if (null ch)
+        (match ty (s/DwF64 wide-f) (s/DwF32 wide-f) (s/DwStrView wide-s) (s/DwStrDict wide-s) (_ wide-i))
+        (let* ((st (pqm/chunk-stats ch))
+               (leg (pqm/stats-legacy st))
+               (mnc (pq/stats-null-count ch))
+               (nc0 (if (null mnc) -1 (if (fixnump mnc) (fx+ mnc 0) -1)))
+               (has-nc (and (fx>= nc0 0) (fx<= nc0 rows)))
+               (nc (if has-nc nc0 (if (fx> rows 0) 1 0)))
+               (nn (if has-nc (fx- rows nc0) rows))
+               (cmin (pq/stats-min ch))
+               (cmax (pq/stats-max ch))
+               (nan-c (if (fx> nn 0) 1 0))
+               (nan-f (if (fx> nn 0) (c/ZM-FLAG-HAS-NAN) 0)))
+          (match ty
+            (s/DwF64
+             (match cmin
+               ((pq/Float lo)
+                (match cmax
+                  ((pq/Float hi)
+                   (if (and (s/dw-f64-finite-p lo) (s/dw-f64-finite-p hi) (not (f64> lo hi)))
+                     (c/FltZone lo hi nn nc nan-c nan-f) wide-f))
+                  (_ wide-f)))
+               (_ wide-f)))
+            (s/DwF32
+             (match cmin
+               ((pq/Float lo)
+                (match cmax
+                  ((pq/Float hi)
+                   (if (and (s/dw-f64-finite-p lo) (s/dw-f64-finite-p hi) (not (f64> lo hi)))
+                     (c/FltZone lo hi nn nc nan-c nan-f) wide-f))
+                  (_ wide-f)))
+               (_ wide-f)))
+            (s/DwStrView
+             (if leg wide-s
+               (match cmin
+                 ((pq/Binary lo)
+                  (match cmax
+                    ((pq/Binary hi) (c/StrZone (s/dw-str-prefix7 lo) (s/dw-str-prefix7 hi) lo hi t nn nc 0))
+                    (_ wide-s)))
+                 (_ wide-s))))
+            (s/DwStrDict
+             (if leg wide-s
+               (match cmin
+                 ((pq/Binary lo)
+                  (match cmax
+                    ((pq/Binary hi) (c/StrZone (s/dw-str-prefix7 lo) (s/dw-str-prefix7 hi) lo hi t nn nc 0))
+                    (_ wide-s)))
+                 (_ wide-s))))
+            (_
+             (match cmin
+               ((pq/Int lo)
+                (match cmax
+                  ((pq/Int hi)
+                   (if (and (fixnump lo) (fixnump hi))
+                     (let ((lo64 (fx+ lo 0)) (hi64 (fx+ hi 0)))
+                       (if (fx<= lo64 hi64) (c/IntZone lo64 hi64 nn nc 0) wide-i))
+                     wide-i))
+                  (_ wide-i)))
+               (_ wide-i))))))))
+
+  (def- rg-zones-lp ((cols (pvec s/DwColDef)) (pf pq/File) (rg i64) (rows i64) (ci i64) (nc i64)
+                     (acc (pvec c/DwZoneMap))) -> (pvec c/DwZoneMap)
+    (if (fx>= ci nc) acc
+      (let ((ty (s/dwcoldef-type (pvec-ref cols ci))))
+        (rg-zones-lp cols pf rg rows (fx+ ci 1) nc (pvec-push acc (pq-chunk->zonemap ty rows (pq/chunk-of pf rg ci)))))))
+
+  ;; Build AlienDW zone-map vector for Parquet row group `rg` directly from footer statistics!
+  (def dw-parquet-rg-zones ((sc s/DwSchema) (pf pq/File) (rg i64)) -> (pvec c/DwZoneMap)
+    (rg-zones-lp (s/dwschema-cols sc) pf rg (pq/group-rows pf rg) 0 (s/dw-schema-col-count sc) (pvec-empty)))
+
+  ;; Prune Parquet row groups [rg..ng) using verified 3VL zone-map checks (ZERO data pages read!).
+  (def- prune-rgs-lp ((sc s/DwSchema) (pf pq/File) (pred p/DwPred) (rg i64) (ng i64) (acc (list i64))) -> (list i64)
+    (if (fx>= rg ng) (reverse acc)
+      (let* ((rows (pq/group-rows pf rg))
+             (zms (dw-parquet-rg-zones sc pf rg))
+             (dummy-st (c/make-dwstripe rows (pvec-empty) zms (pvec-empty) (pvec-empty)))
+             (pruned (es/dw-stripe-pruned-p sc dummy-st pred)))
+        (prune-rgs-lp sc pf pred (fx+ rg 1) ng (if pruned acc (cons rg acc))))))
+
+  (def- all-rgs-lp ((rg i64) (ng i64) (acc (list i64))) -> (list i64)
+    (if (fx>= rg ng) (reverse acc) (all-rgs-lp (fx+ rg 1) ng (cons rg acc))))
+
+  (def dw-parquet-prune-groups ((sc s/DwSchema) (pf pq/File) (pred (? p/DwPred))) -> (list i64)
+    (let ((ng (pq/group-count pf)))
+      (if (null pred) (all-rgs-lp 0 ng nil) (prune-rgs-lp sc pf pred 0 ng nil))))
+
+  ;; O(row_groups) Footer-Only Metadata Global Aggregation (COUNT(*), COUNT(col), MIN(col), MAX(col))!
+  (def- footer-col-stat-lp ((sc s/DwSchema) (pf pq/File) (op p/DwAggOp) (ci i64) (rg i64) (ng i64)
+                            (cnt i64) (best s/DwVal)) -> (? s/DwVal)
+    (if (fx>= rg ng)
+      (match op (p/AggCount (s/DwValI64 cnt)) (_ best))
+      (let* ((rows (pq/group-rows pf rg))
+             (ch (pq/chunk-of pf rg ci))
+             (ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))))
+        (if (null ch) nil
+          (match op
+            (p/AggCount
+             (let* ((mnc (pq/stats-null-count ch))
+                    (nc0 (if (null mnc) -1 (if (fixnump mnc) (fx+ mnc 0) -1))))
+               (if (or (fx< nc0 0) (fx> nc0 rows)) nil
+                 (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng (fx+ cnt (fx- rows nc0)) best))))
+            (p/AggMin
+             (match (pq/stats-min ch)
+               ((pq/Int lo)
+                (if (not (fixnump lo)) nil
+                  (let* ((lo64 (fx+ lo 0))
+                         (v (match ty (s/DwI32 (s/DwValI32 lo64)) (s/DwDate32 (s/DwValI32 lo64)) (_ (s/DwValI64 lo64))))
+                         (b2 (if (or (s/dw-val-null-p best) (fx< (s/dw-val-cmp v best) 0)) v best)))
+                    (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt b2))))
+               ((pq/Float lo)
+                (if (not (f64= lo lo)) nil
+                  (let* ((v (s/DwValF64 (s/dw-f64-canon lo)))
+                         (b2 (if (or (s/dw-val-null-p best) (fx< (s/dw-val-cmp v best) 0)) v best)))
+                    (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt b2))))
+               (_ (if (fx= rows 0) (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt best) nil))))
+            (p/AggMax
+             (match (pq/stats-max ch)
+               ((pq/Int hi)
+                (if (not (fixnump hi)) nil
+                  (let* ((hi64 (fx+ hi 0))
+                         (v (match ty (s/DwI32 (s/DwValI32 hi64)) (s/DwDate32 (s/DwValI32 hi64)) (_ (s/DwValI64 hi64))))
+                         (b2 (if (or (s/dw-val-null-p best) (fx> (s/dw-val-cmp v best) 0)) v best)))
+                    (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt b2))))
+               ;; Decline footer float MAX because Parquet stats omit NaNs, which sort above finite floats in DW total order!
+               (_ (if (fx= rows 0) (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt best) nil))))
+            (_ nil))))))
+
+  (def- footer-aggs-lp ((sc s/DwSchema) (pf pq/File) (aggs (pvec p/DwAggSpec)) (i i64) (na i64)
+                        (row (pvec s/DwVal))) -> (? (list (pvec s/DwVal)))
+    (if (fx>= i na) (list row)
+      (let* ((sp (pvec-ref aggs i)) (op (p/dwaggspec-op sp)) (ci (p/dwaggspec-col sp)))
+        (if (not (null (p/dwaggspec-expr sp))) nil
+          (match op
+            (p/AggCountStar (footer-aggs-lp sc pf aggs (fx+ i 1) na (pvec-push row (s/DwValI64 (pq/row-count pf)))))
+            (p/AggCount (let ((mv (footer-col-stat-lp sc pf op ci 0 (pq/group-count pf) 0 (s/DwValNull))))
+                          (if (null mv) nil (footer-aggs-lp sc pf aggs (fx+ i 1) na (pvec-push row mv)))))
+            (p/AggMin (let ((mv (footer-col-stat-lp sc pf op ci 0 (pq/group-count pf) 0 (s/DwValNull))))
+                        (if (null mv) nil (footer-aggs-lp sc pf aggs (fx+ i 1) na (pvec-push row mv)))))
+            (p/AggMax (let ((mv (footer-col-stat-lp sc pf op ci 0 (pq/group-count pf) 0 (s/DwValNull))))
+                        (if (null mv) nil (footer-aggs-lp sc pf aggs (fx+ i 1) na (pvec-push row mv)))))
+            (_ nil))))))
+
+  ;; Try answering unfiltered global COUNT(*)/COUNT/MIN/MAX strictly from Parquet footer metadata (0 data pages!).
+  (def dw-parquet-try-footer-agg ((sc s/DwSchema) (pf pq/File) (aggs (pvec p/DwAggSpec))) -> (? (list (pvec s/DwVal)))
+    (if (fx= (pvec-len aggs) 0) nil (footer-aggs-lp sc pf aggs 0 (pvec-len aggs) (pvec-empty))))
+
+  ;; Exported single-column slice converter for parallel byte-range io_uring Parquet scanner.
+  (def dw-parquet-col-slice->chunk ((ty s/DwType) (col pq/Column) (off i64) (n i64)) -> (res/Result c/DwColChunk s/DwErr)
+    (pq-col-slice->dw-chunk ty col off n))
+
+  ;; Convert one decoded Parquet Batch into canonical <= 65,536-row DwStripes (for parallel RG conversion!).
+  (def dw-parquet-batch->stripes ((sbbf-t i64-vec) (sc s/DwSchema) (b pq/Batch)) -> (res/Result (pvec c/DwStripe) s/DwErr)
+    (let ((rows (pq/batch-rows b)) (cols (pq/batch-columns b)) (nc (s/dw-schema-col-count sc)))
+      (cond
+        ((fx< rows 0) (res/Err (s/DwErrCorrupt "negative Parquet batch row count")))
+        ((not (fx= (len cols) nc)) (res/Err (s/DwErrCorrupt "Parquet batch column count != schema column count")))
+        ((fx= rows 0) (res/Ok (pvec-empty)))
+        (t (pq-batch->stripes-loop sbbf-t sc cols 0 rows nc (pvec-empty))))))
+
+  ;; Pure single-call Parquet import with column projection pushdown + row-group min/max pruning!
+  (def dw-parquet->table-pushdown ((sbbf-t i64-vec) (table-name str) (bs str)
+                                   (col-names (list str)) (pred (? p/DwPred))) -> (res/Result c/DwTable s/DwErr)
+    (match (pq/open bs)
+      ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "parquet open failed: " msg))))
+      ((res/Ok pf)
+       (match (dw-parquet-schema table-name pf)
+         ((res/Err e) (res/Err e))
+         ((res/Ok full-sc)
+          (let ((rgs (dw-parquet-prune-groups full-sc pf pred)))
+            (if (null rgs)
+              ;; All row groups pruned -> return empty projected DwTable with 0 data pages decoded!
+              (let ((lfs (pq/leaves pf)))
+                (match (pq-leaves->dw-schema table-name lfs col-names 0 (len lfs) (pvec-empty))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok psc) (res/Ok (c/dw-table-from-stripes psc (pvec-empty))))))
+              (dw-parquet->table-projected sbbf-t table-name bs col-names rgs)))))))))

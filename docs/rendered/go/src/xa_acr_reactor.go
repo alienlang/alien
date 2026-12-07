@@ -1590,7 +1590,7 @@ func xaAcrReactorCoreSigs() any {
 		[]any{"rt_acr_reactor_fdsh_ptr", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_reactor_lock_home", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_reactor_claim_fallback", []any{"i64"}, []any{"i64"}},
-		[]any{"rt_acr_reactor_rehome", []any{"i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_reactor_rehome", []any{"i64", "i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_reactor_lock_route", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_reactor_pack_ev", []any{"i64", "i64", "i64"}, nil},
 		[]any{"rt_acr_reactor_fdwt_ptr", []any{"i64"}, []any{"i64"}},

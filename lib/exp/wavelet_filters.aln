@@ -105,23 +105,13 @@
   (def wavelet-vec-finite? ((v f64-vec)) -> bool
     (if (wavelet-finite? (f64-vec-sum v)) t (vec-finite-scan v 0 (f64-vec-len v))))
 
-  ;; Inner 4x-unrolled FBIP copy loop over pre-validated slices [src-off..src-off+count) -> [dst-off..dst-off+count).
+  ;; Inner FBIP copy loop over pre-validated slices [src-off..src-off+count) -> [dst-off..dst-off+count). The
+  ;; canonical single-guard shape lets -O2 version it into a loop with no bounds checks or ownership probes.
   (def- copy-f64-into-loop ((src f64-vec) (src-off i64) (dst !f64-vec) (dst-off i64) (i i64) (count i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) count)
-       (let ((s0 (fx+ src-off i)) (d0 (fx+ dst-off i)))
-         (copy-f64-into-loop src src-off
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-             d0 (f64-vec-ref src s0))
-             (fx+ d0 1) (f64-vec-ref src (fx+ s0 1)))
-             (fx+ d0 2) (f64-vec-ref src (fx+ s0 2)))
-             (fx+ d0 3) (f64-vec-ref src (fx+ s0 3)))
-           dst-off (fx+ i 4) count)))
-      ((fx< i count)
-       (copy-f64-into-loop src src-off
-         (f64-vec-set dst (fx+ dst-off i) (f64-vec-ref src (fx+ src-off i)))
-         dst-off (fx+ i 1) count))
-      (t dst)))
+    (if (fx>= i count)
+      dst
+      (copy-f64-into-loop src src-off (f64-vec-set dst (fx+ dst-off i) (f64-vec-ref src (fx+ src-off i)))
+        dst-off (fx+ i 1) count)))
 
   ;; Safely copies count lanes from src[src-off+i..] into dst[dst-off+i..] in place (no-op on out-of-bounds).
   (def wavelet-copy-f64-into ((src f64-vec) (src-off i64) (dst !f64-vec) (dst-off i64) (i i64) (count i64)) -> !f64-vec

@@ -142,7 +142,7 @@ export function xaBeX64BrefEdgeMovs(bref: unknown, airFn: unknown, ctx: unknown)
           return [[sym("mov"), d, s]];
         }
       } else {
-        const movs = xaAirRaResolveParcopy(pairs, "r11");
+        const movs = xaBeX64ResolveParcopyFr(pairs, fr);
         if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
           throw new Error(("Edge parcopy error: " + nth(1n, movs)));
         } else {

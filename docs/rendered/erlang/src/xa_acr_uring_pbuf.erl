@@ -2351,11 +2351,20 @@ xa_acr_upb_op_routines() ->
             '->',
             [i64],
             [attrs, noguard],
+            [tailcall, "rt_acr_upb_begin_mode", fd, 1]
+        ],
+        [
+            routine,
+            "rt_acr_upb_begin_mode",
+            [[fd, i64], [persist, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
             ['if', ['u>=', fd, 65536], [ret, 0]],
             ['call-void', "rt_acr_reactor_ensure"],
             [
                 'let',
-                [[sb, i64, [call, "rt_acr_reactor_lock_route", fd, 1]]],
+                [[sb, i64, [call, "rt_acr_reactor_lock_route", fd, persist]]],
                 [
                     'if',
                     ['==', [call, "rt_acr_uring_local_p", sb], 0],
@@ -2369,6 +2378,18 @@ xa_acr_upb_op_routines() ->
                 [
                     'let',
                     [[r, i64, [load, i64, ['i64->ptr', sb], 48]]],
+                    [
+                        'if',
+                        [
+                            'and',
+                            ['!=', r, 0],
+                            ['==', ['load-acq', i64, ['i64->ptr', r], 216], 0],
+                            ['==', [load, i64, ['i64->ptr', r], 232], 0],
+                            ['>=', [load, i64, ['i64->ptr', r], 160], 0],
+                            ['!=', ['and', [load, i64, ['i64->ptr', r], 240], 8192], 0]
+                        ],
+                        [call, "rt_acr_uring_enable_locked", r]
+                    ],
                     [
                         'if',
                         [
@@ -3558,7 +3579,7 @@ xa_acr_upb_send_routines() ->
                                     ['==', lk, 0],
                                     [
                                         'let',
-                                        [[b, i64, [call, "rt_acr_upb_begin", fd]]],
+                                        [[b, i64, [call, "rt_acr_upb_begin_mode", fd, 2]]],
                                         [
                                             'if',
                                             ['==', ['and', b, 1], 0],
@@ -3706,7 +3727,7 @@ xa_acr_upb_send_routines() ->
                 ],
                 [
                     'let',
-                    [[sbl, i64, [call, "rt_acr_upb_begin", fd]]],
+                    [[sbl, i64, [call, "rt_acr_upb_begin_mode", fd, 2]]],
                     [
                         'if',
                         ['==', ['and', sbl, 1], 0],
@@ -4054,7 +4075,7 @@ xa_acr_upb_zc_write_routines() ->
                                 ],
                                 [
                                     'let',
-                                    [[sb, i64, [call, "rt_acr_upb_begin", fd]]],
+                                    [[sb, i64, [call, "rt_acr_upb_begin_mode", fd, 2]]],
                                     [
                                         'if',
                                         ['!=', sb, 0],
@@ -4879,6 +4900,7 @@ xa_acr_upb_expected_sigs() ->
         ["rt_acr_upb_retire_locked", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_upb_test_stat", ["i64"], ["i64"]],
         ["rt_acr_upb_begin", ["i64"], ["i64"]],
+        ["rt_acr_upb_begin_mode", ["i64", "i64"], ["i64"]],
         ["rt_acr_upb_park", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_upb_abort_park", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_upb_token_locked", ["i64", "i64", "i64"], ["i64"]],
