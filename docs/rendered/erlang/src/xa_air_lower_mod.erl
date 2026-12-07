@@ -487,9 +487,9 @@ xa_air_l_cmod_wrap_param_guards_rev(Rparams, Rptypes, Body, Cmod) ->
             xa_air_l_cmod_wrap_param_guards_rev(al_cdr(Rparams), al_cdr(Rptypes), Nbody, Cmod)
     end.
 
-%% The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
-%% `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
-%% are alpha-renamed first.
+%% The struct/ADT and linear-length guards are emitted as source calls to pure `__xa_b_*` aliases and special forms
+%% (and bind `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+%% are alpha-renamed first; the self-tail guard bypass (`xa-air-l-s1-pure-p`) also reads this list as the pure set.
 % -spec xa_air_l_cmod_guard_reserved_names() -> xa_air_l_str_list().
 xa_air_l_cmod_guard_reserved_names() ->
     [
@@ -513,6 +513,12 @@ xa_air_l_cmod_guard_reserved_names() ->
         "__xa_b_symbolp",
         "__xa_b_pairp",
         "__xa_b_not",
+        "__xa_b_=",
+        "__xa_b_+",
+        "__xa_b_*",
+        "__xa_b_fx-",
+        "__xa_b_fxmod",
+        "__xa_b_fx/",
         "__xa_b_functionp",
         "__xa_b_mapp",
         "__xa_b_slicep",
