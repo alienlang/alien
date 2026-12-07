@@ -27,6 +27,7 @@
 #include "rt_cuda_plan_ops.h"
 #include "rt_qgemm_fp8.h"
 #include "rt_cuda_streams.h"
+#include "rt_cuda_fsdp_overlap.h"
 #include "rt_hybrid_tbe.h"
 #include "rt_cuda_skinny_gemm.h"
 #include "rt_cuda_xform_ops.h"
@@ -942,6 +943,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
         if (st->blobs[i].in_use) rt_blob_unlink(st, &st->blobs[i]);
     }
     rt_dist_cleanup_all(st);
+    rt_fsdp_p2p_unload(st);
     rt_pool_destroy(&st->pool);
     /* CR1-W2 begin */
     rt_tbe_scratch_free(st);
@@ -3659,6 +3661,7 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
     }
     if (dr == 0) dr = rt_cuda_ext_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_streams_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_fsdp_overlap_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_recsys_v2_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cublaslt_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_w4_turbo_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
