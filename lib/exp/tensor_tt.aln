@@ -93,6 +93,18 @@
       (let* ((aim (if (and (fx>= hi -16) (fx< hi 16)) 0 (fx- 0 hi))) (keep (fx- -1022 lo)) (g (if (fx> keep aim) keep aim)))
         (cond ((and plain? (fx= aim 0)) 0) ((fx> (fx+ hi g) 1023) (fx- 1023 hi)) (t g)))))
 
+  ;; Smallest nonzero magnitude among lanes i..n-1 (0.0 when they are all zero).
+  (def- min-abs ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let ((a (l/f64-abs (at v i))))
+        (min-abs v (fx+ i 1) n (if (and (f64> a 0.0) (or (f64= best 0.0) (f64< a best))) a best)))))
+
+  ;; The slice-shift of lanes i..n-1 from their own peak and smallest nonzero lane (0 when all are zero): a run of
+  ;; lanes holding 2^-1000 beside 2^500 keeps both, while a run spanning at most 1022 binades moves its peak into [1, 2).
+  (def- span-shift ((v f64-vec) (i i64) (n i64)) -> i64
+    (let ((p (l/vec-max-abs v i n 0.0)))
+      (if (f64= p 0.0) 0 (slice-shift (c/tensor-expo2 (min-abs v i n 0.0)) (c/tensor-expo2 p) nil))))
+
   ;; Shifts of the right slices of a core without pending row exponents, from each slice's peak and smallest lane.
   (def- plain-shifts ((p f64-vec) (q f64-vec) (g !i64-vec) (k i64)) -> i64-vec
     (if (fx>= k (len p)) g
@@ -189,14 +201,13 @@
       (if (not (f64> p 0.0)) (cons v 0)
         (let ((k (fx- (c/tensor-expo2 p) aim))) (if (fx= k 0) (cons v 0) (cons (c/tensor-scale-pow2 v (fx- 0 k)) k))))))
 
-  ;; Lift target before mode i: 2^300, lowered when the two cores of that mode have large peaks (a balanced slice
-  ;; that spans more than 1022 binades keeps its smallest lane normal and its peak above 2^16), so env times both
-  ;; cores stays finite.
-  (def- lift-aim ((x TT) (y TT) (i i64)) -> i64
-    (if (fx>= i (len (tt-shape x))) 300
-      (let* ((a (at (tt-cores x) i)) (b (at (tt-cores y) i))
-             (s (fx+ (c/tensor-expo2 (l/vec-max-abs a 0 (len a) 0.0)) (c/tensor-expo2 (l/vec-max-abs b 0 (len b) 0.0)))))
-        (cond ((fx< (fx- 960 s) -600) -600) ((fx< (fx- 960 s) 300) (fx- 960 s)) (t 300)))))
+  ;; Sum of the binary exponents of the peaks of mode i's two cores (0 past the last mode). Above 660 a whole-mode
+  ;; product could overflow, so the dot finishes in the per-entry wide loop from that mode on; at or below it the
+  ;; environment is lifted to 2^300 and the two-GEMM step stays below 2^1000.
+  (def- mode-peaks ((x TT) (y TT) (i i64)) -> i64
+    (if (fx>= i (len (tt-shape x))) 0
+      (let ((a (at (tt-cores x) i)) (b (at (tt-cores y) i)))
+        (fx+ (c/tensor-expo2 (l/vec-max-abs a 0 (len a) 0.0)) (c/tensor-expo2 (l/vec-max-abs b 0 (len b) 0.0))))))
 
   ;; Restores a scalar from balanced units, failing only when the true value overflows.
   (def- restore ((v f64) (e i64) (what str)) -> (r/Result f64 str)
@@ -286,12 +297,17 @@
         (pick-slices x ix (fx+ i 1)
           (cons (select-slice (at (tt-cores x) i) (f64-vec-make (fx* p b) 0.0) 0 p (at ix i) (at (tt-shape x) i) b) acc)))))
 
-  ;; Contracts the balanced slices from left to right, renormalizing the running row whenever it leaves the safe range.
+  ;; Moves a running row whose peak left [2^-16, 2^16) by its bounded span shift, returning it with the exponent taken
+  ;; out: a narrow row lands in [1, 2), so the row times a balanced core whose peak reaches 2^1023 stays finite.
+  (def- row-renorm ((v f64-vec)) -> (pair f64-vec i64)
+    (let ((g (span-shift v 0 (len v)))) (if (fx= g 0) (cons v 0) (cons (c/tensor-scale-pow2 v g) (fx- 0 g)))))
+
+  ;; Contracts the balanced slices from left to right, renormalizing the running row whenever it leaves 2^-16..2^16.
   (def- eval-loop ((rs i64-vec) (cs (vec f64-vec)) (i i64) (a l/Matrix) (e i64) (lim c/TensorLimits)) -> (r/Result f64 str)
     (if (fx>= i (len cs)) (restore (at (l/matrix-data a) 0) e "tt: entry overflow")
       (let ((p (at rs i)) (b (at rs (fx+ i 1))))
         (m/let-result (r/Ok r/Err) ((next (gemm a (l/make-matrix p b (at cs i)) lim)))
-          (let ((q (renorm (l/matrix-data next))))
+          (let ((q (row-renorm (l/matrix-data next))))
             (eval-loop rs cs (fx+ i 1) (l/make-matrix 1 b (car q)) (fx+ e (cdr q)) lim))))))
 
   ;; Evaluates a single entry in compressed space, independent of the dense volume; only the selected slices are
@@ -310,12 +326,19 @@
         (or (and (f64> a 0.0) (or (f64< a 4.909093465297727e-91) (not (f64< a 2.037035976334486e+90))))
           (unsafe-lane? d (fx+ i 1))))))
 
-  ;; Exponent of each row of b lanes whose peak left 2^-16..2^16, or 0 for a row within that range or all zero. Once
-  ;; a panel needs renormalizing, every row is kept near 1, so its small lanes keep headroom in the next product.
+  ;; Exponent of each row of b lanes: a row whose peak left 2^-16..2^16 moves into [1, 2) by the bounded span shift,
+  ;; so its smallest nonzero lane never leaves the normal range (a wide row such as [2^-1022, 2^478] keeps its place).
+  ;; Once a panel needs renormalizing, every narrow row is kept near 1, so its small lanes keep headroom.
   (def- row-shifts ((d f64-vec) (out !i64-vec) (r i64) (b i64)) -> i64-vec
     (if (fx>= r (len out)) out
-      (let* ((o (fx* r b)) (p (l/vec-max-abs d o (fx+ o b) 0.0)) (k (c/tensor-expo2 p)))
-        (row-shifts d (if (and (fx>= k -16) (fx< k 16)) out (put out r k)) (fx+ r 1) b))))
+      (let ((g (span-shift d (fx* r b) (fx+ (fx* r b) b))))
+        (row-shifts d (if (fx= g 0) out (put out r (fx- 0 g))) (fx+ r 1) b))))
+
+  ;; True when core i exists and its peak reaches 2^300 (a balanced wide slice): a panel row inside 2^-300..2^300
+  ;; could still overflow against it, so the panel is renormalized row by row before that product.
+  (def- wide-core? ((x TT) (i i64)) -> bool
+    (and (fx< i (len (tt-cores x)))
+      (let ((d (at (tt-cores x) i))) (not (f64< (l/vec-max-abs d 0 (len d) 0.0) 2.037035976334486e+90)))))
 
   ;; Divides every lane by 2^k of its row.
   (def- apply-rows ((d f64-vec) (ks i64-vec) (out !f64-vec) (i i64) (b i64)) -> f64-vec
@@ -342,7 +365,8 @@
         (let* ((rs (tt-ranks x)) (p (at rs i)) (w (at sh i)) (b (at rs (fx+ i 1))) (rows (fx* prefix w)))
           (m/let-result (r/Ok r/Err) ((a (gemm (l/make-matrix prefix p data)
                                           (l/make-matrix p (fx* w b) (at (tt-cores x) i)) lim)))
-            (if (and (fx= (len ex) 0) (not (unsafe-lane? (l/matrix-data a) 0))) (dense-loop x (fx+ i 1) rows (l/matrix-data a) ex e lim)
+            (if (and (fx= (len ex) 0) (not (unsafe-lane? (l/matrix-data a) 0)) (not (wide-core? x (fx+ i 1))))
+              (dense-loop x (fx+ i 1) rows (l/matrix-data a) ex e lim)
               (let ((ks (row-shifts (l/matrix-data a) (i64-vec-make rows 0) 0 b)))
                 (dense-loop x (fx+ i 1) rows (apply-rows (l/matrix-data a) ks (f64-vec-make (fx* rows b) 0.0) 0 b)
                   (row-expos ex ks (i64-vec-make rows 0) 0 w) e lim))))))))
@@ -353,23 +377,85 @@
     (m/let-result (r/Ok r/Err) ((_ (checked x lim)) (n (c/tensor-size (tt-shape x) lim)))
       (if (fx> n (cap lim)) (r/Err "tt: dense expansion exceeds matrix cap")
         (let* ((bx (balanced x)) (b (car bx)) (w (at (tt-shape x) 0)) (r (at (tt-ranks x) 1)) (d0 (at (tt-cores b) 0)))
-          (if (not (unsafe-lane? d0 0)) (dense-loop b 1 w d0 (i64-vec-make 0 0) (cdr bx) lim)
+          (if (not (or (unsafe-lane? d0 0) (wide-core? b 1))) (dense-loop b 1 w d0 (i64-vec-make 0 0) (cdr bx) lim)
             (let ((ks (row-shifts d0 (i64-vec-make w 0) 0 r)))
               (dense-loop b 1 w (apply-rows d0 ks (f64-vec-make (len d0) 0.0) 0 r) ks (cdr bx) lim)))))))
 
-  ;; Advances the two-train environment via two GEMMs, requiring O(n*r^3) arithmetic per mode; the environment is
-  ;; lifted after every mode, its exponent accumulating in e.
-  (def- dot-loop ((x TT) (y TT) (i i64) (env l/Matrix) (e i64) (lim c/TensorLimits)) -> (r/Result f64 str)
-    (let ((sh (tt-shape x)))
-      (if (fx>= i (len sh)) (restore (at (l/matrix-data env) 0) e "tt: dot overflow")
-        (let* ((n (at sh i)) (a (l/matrix-rows env)) (b (l/matrix-cols env))
-               (ar (at (tt-ranks x) (fx+ i 1))) (br (at (tt-ranks y) (fx+ i 1)))
-               (xa (l/make-matrix (fx* a n) ar (at (tt-cores x) i)))
-               (yb (l/make-matrix b (fx* n br) (at (tt-cores y) i))))
-          (m/let-result (r/Ok r/Err) ((b1 (gemm env yb lim)) (ax (l/mat-transpose xa))
-                                     (next (gemm ax (l/make-matrix (fx* a n) br (l/matrix-data b1)) lim)))
-            (let ((q (lift (l/matrix-data next) (lift-aim x y (fx+ i 1)))))
-              (dot-loop x y (fx+ i 1) (l/make-matrix ar br (car q)) (fx+ e (cdr q)) lim)))))))
+  ;; Advances the two-train environment of an ordinary mode via two GEMMs, requiring O(n*r^3) arithmetic.
+  (def- narrow-step ((x TT) (y TT) (i i64) (env l/Matrix) (lim c/TensorLimits)) -> (r/Result f64-vec str)
+    (let* ((n (at (tt-shape x) i)) (a (l/matrix-rows env)) (b (l/matrix-cols env))
+           (ar (at (tt-ranks x) (fx+ i 1))) (br (at (tt-ranks y) (fx+ i 1)))
+           (xa (l/make-matrix (fx* a n) ar (at (tt-cores x) i)))
+           (yb (l/make-matrix b (fx* n br) (at (tt-cores y) i))))
+      (m/let-result (r/Ok r/Err) ((b1 (gemm env yb lim)) (ax (l/mat-transpose xa))
+                                 (next (gemm ax (l/make-matrix (fx* a n) br (l/matrix-data b1)) lim)))
+        (r/Ok (l/matrix-data next)))))
+
+  ;; Mantissas in [1, 2) and binary exponents of every lane (0.0 for a zero lane), each exponent plus ex[i] when ex is
+  ;; not empty, so lanes of any scale multiply without overflow or underflow.
+  (def- split-lanes ((v f64-vec) (ex i64-vec) (m !f64-vec) (k !i64-vec) (i i64)) -> (pair f64-vec i64-vec)
+    (if (fx>= i (len v)) (cons m k)
+      (let ((x (at v i)) (e (c/tensor-expo2 (at v i))))
+        (split-lanes v ex (put m i (c/tensor-shift x (fx- 0 e))) (put k i (fx+ e (if (fx= (len ex) 0) 0 (at ex i)))) (fx+ i 1)))))
+
+  ;; Split operands of one wide mode: the x core, the environment and the y core, with the dimensions (a, b, n, ar, br).
+  (struct Wide (xm f64-vec) (xe i64-vec) (em f64-vec) (ee i64-vec) (ym f64-vec) (ye i64-vec) (a i64) (b i64) (n i64)
+    (ar i64) (br i64))
+
+  ;; Sum over (alpha, beta, j) = u of the terms of environment entry (p, q), each a product of three mantissas at its
+  ;; own exponent, held at the exponent of the largest term so far (-1000000 while empty): only a term negligible
+  ;; beside a larger term of the same entry is rounded away.
+  (def- entry-sum ((w Wide) (p i64) (q i64) (u i64) (acc f64) (ea i64)) -> (pair f64 i64)
+    (let ((b (wide-b w)) (n (wide-n w)))
+      (if (fx>= u (fx* (fx* (wide-a w) b) n)) (cons acc ea)
+        (let* ((al (fx/ u (fx* b n))) (be (fxmod (fx/ u n) b)) (j (fxmod u n))
+               (xi (fx+ (fx* (fx+ (fx* al n) j) (wide-ar w)) p)) (yi (fx+ (fx* (fx+ (fx* be n) j) (wide-br w)) q))
+               (ei (fx+ (fx* al b) be)) (mv (f64* (f64* (at (wide-xm w) xi) (at (wide-em w) ei)) (at (wide-ym w) yi))))
+          (if (f64= mv 0.0) (entry-sum w p q (fx+ u 1) acc ea)
+            (let ((te (fx+ (fx+ (at (wide-xe w) xi) (at (wide-ee w) ei)) (at (wide-ye w) yi))))
+              (cond
+                ((fx= ea -1000000) (entry-sum w p q (fx+ u 1) mv te))
+                ((fx> te ea) (entry-sum w p q (fx+ u 1) (f64+ (c/tensor-shift acc (fx- ea te)) mv) te))
+                (t (entry-sum w p q (fx+ u 1) (f64+ acc (c/tensor-shift mv (fx- te ea))) ea)))))))))
+
+  ;; Every entry of the next environment as a mantissa sum with its own exponent (0 for an empty entry).
+  (def- wide-entries ((w Wide) (o i64) (m !f64-vec) (k !i64-vec)) -> (pair f64-vec i64-vec)
+    (if (fx>= o (len m)) (cons m k)
+      (let ((s (entry-sum w (fx/ o (wide-br w)) (fxmod o (wide-br w)) 0 0.0 -1000000)))
+        (wide-entries w (fx+ o 1) (put m o (car s)) (put k o (if (fx= (cdr s) -1000000) 0 (cdr s)))))))
+
+  ;; Term count of one wide mode, a*b*n*ar*br, or -1 when it exceeds the work limit (or ar*br the element cap).
+  (def- wide-work ((a i64) (b i64) (n i64) (ar i64) (br i64) (lim c/TensorLimits)) -> i64
+    (let* ((wk (narrow (c/tensorlimits-work lim))) (ab (l/checked-mul-max a b wk)) (abn (if (fx< ab 0) -1 (l/checked-mul-max ab n wk)))
+           (rr (l/checked-mul-max ar br (cap lim))))
+      (if (or (fx< abn 0) (fx< rr 0)) -1 (l/checked-mul-max abn rr wk))))
+
+  ;; Finishes the dot from the first mode whose cores carry wide slices (peak sum above 660), holding the environment
+  ;; as per-entry mantissas em and exponents ee: a large lane of one train meets only the lanes it multiplies, and no
+  ;; entry is ever aligned with another, so none is flushed beside a larger one and a true overflow is reported.
+  (def- wide-loop ((x TT) (y TT) (i i64) (em f64-vec) (ee i64-vec) (e i64) (lim c/TensorLimits)) -> (r/Result f64 str)
+    (if (fx>= i (len (tt-shape x))) (restore (at em 0) (fx+ e (at ee 0)) "tt: dot overflow")
+      (let* ((n (at (tt-shape x) i)) (a (at (tt-ranks x) i)) (b (at (tt-ranks y) i))
+             (ar (at (tt-ranks x) (fx+ i 1))) (br (at (tt-ranks y) (fx+ i 1))) (xc (at (tt-cores x) i)) (yc (at (tt-cores y) i)))
+        (if (fx< (wide-work a b n ar br lim) 0) (r/Err "tt: contraction limit exceeded")
+          (let* ((xs (split-lanes xc (i64-vec-make 0 0) (f64-vec-make (len xc) 0.0) (i64-vec-make (len xc) 0) 0))
+                 (ys (split-lanes yc (i64-vec-make 0 0) (f64-vec-make (len yc) 0.0) (i64-vec-make (len yc) 0) 0))
+                 (es (split-lanes em ee (f64-vec-make (len em) 0.0) (i64-vec-make (len em) 0) 0))
+                 (out (wide-entries (make-wide (car xs) (cdr xs) (car es) (cdr es) (car ys) (cdr ys) a b n ar br) 0
+                        (f64-vec-make (fx* ar br) 0.0) (i64-vec-make (fx* ar br) 0))))
+            (wide-loop x y (fx+ i 1) (car out) (cdr out) e lim))))))
+
+  ;; Advances the two-train environment mode by mode (s is the peak sum of mode i) via two GEMMs, lifting it to 2^300
+  ;; after every mode with its exponent accumulating in e (to 2^0 before a wide mode, never lower, so the lift cannot
+  ;; flush lanes of the next y core); from the first wide mode on, the per-entry wide loop finishes the dot.
+  (def- dot-loop ((x TT) (y TT) (i i64) (s i64) (env l/Matrix) (e i64) (lim c/TensorLimits)) -> (r/Result f64 str)
+    (cond
+      ((fx>= i (len (tt-shape x))) (restore (at (l/matrix-data env) 0) e "tt: dot overflow"))
+      ((fx> s 660) (let ((d (l/matrix-data env))) (wide-loop x y i d (i64-vec-make (len d) 0) e lim)))
+      (t (let ((ar (at (tt-ranks x) (fx+ i 1))) (br (at (tt-ranks y) (fx+ i 1))))
+           (m/let-result (r/Ok r/Err) ((next (narrow-step x y i env lim)))
+             (let* ((s2 (mode-peaks x y (fx+ i 1))) (q (lift next (if (fx> s2 660) 0 300))))
+               (dot-loop x y (fx+ i 1) s2 (l/make-matrix ar br (car q)) (fx+ e (cdr q)) lim)))))))
 
   ;; Tests shape equality in packed form without materializing an index list.
   (def- same-shape? ((a i64-vec) (b i64-vec) (i i64)) -> bool
@@ -382,7 +468,8 @@
     (m/let-result (r/Ok r/Err) ((_ (checked x lim)) (_ (checked y lim)))
       (if (not (same-shape? (tt-shape x) (tt-shape y) 0)) (r/Err "tt: dot shape mismatch")
         (let ((bx (balanced x)) (by (balanced y)))
-          (dot-loop (car bx) (car by) 0 (l/make-matrix 1 1 (f64-vec-make 1 1.0)) (fx+ (cdr bx) (cdr by)) lim)))))
+          (dot-loop (car bx) (car by) 0 (mode-peaks (car bx) (car by) 0) (l/make-matrix 1 1 (f64-vec-make 1 1.0))
+            (fx+ (cdr bx) (cdr by)) lim)))))
 
   ;; Combines interior ranks while keeping both endpoint ranks equal to one.
   (def- sum-ranks ((a i64-vec) (b i64-vec) (out !i64-vec) (i i64)) -> i64-vec
@@ -448,17 +535,24 @@
     (and (l/f64-vec-all-finite-p b) (lanes-kept? a b 0)))
 
   ;; Scales just the leading core, retaining the compressed shape and bond ranks. When that core alone cannot hold the
-  ;; factor (a lane would overflow, or a nonzero lane would turn subnormal or zero), the train is balanced and the
-  ;; factor's binary exponent spread over all cores instead.
+  ;; factor (a lane would overflow, or a nonzero lane would turn subnormal or zero), a multi-core train is balanced and
+  ;; the factor's binary exponent spread over all cores instead; the mantissa goes on the leading core, halved into
+  ;; [0.5, 1) when that core's peak reaches 2^1022 so it cannot overflow. A one-core train's lanes are its entries, so
+  ;; their correctly rounded products are the answer whenever they are finite.
   (def tt-scale ((x TT) (alpha f64) (lim c/TensorLimits)) -> (r/Result TT str)
     (if (not (l/f64-finite-p alpha)) (r/Err "tt: non-finite scale")
       (m/let-result (r/Ok r/Err) ((_ (checked x lim)))
         (let* ((cs (tt-cores x)) (lead (f64-vec-scale (at cs 0) alpha)))
-          (if (or (f64= alpha 0.0) (lead-ok? (at cs 0) lead)) (tt-new (tt-shape x) (tt-ranks x) (put cs 0 lead) lim)
-            (let* ((k (c/tensor-expo2 alpha)) (bx (balanced x)) (bs (tt-cores (car bx)))
-                   (y (make-tt (tt-shape x) (tt-ranks x) (put bs 0 (f64-vec-scale (at bs 0) (c/tensor-shift alpha (fx- 0 k)))))))
-              (m/let-result (r/Ok r/Err) ((z (spread y (fx+ k (cdr bx)) 0 nil)))
-                (tt-new (tt-shape z) (tt-ranks z) (tt-cores z) lim))))))))
+          (cond
+            ((or (f64= alpha 0.0) (lead-ok? (at cs 0) lead)) (tt-new (tt-shape x) (tt-ranks x) (put cs 0 lead) lim))
+            ((fx= (len cs) 1)
+             (if (l/f64-vec-all-finite-p lead) (tt-new (tt-shape x) (tt-ranks x) (put cs 0 lead) lim)
+               (r/Err "tt: train exceeds the floating-point range")))
+            (t (let* ((bx (balanced x)) (bs (tt-cores (car bx))) (b0 (at bs 0))
+                      (k0 (c/tensor-expo2 alpha)) (k (if (f64< (l/vec-max-abs b0 0 (len b0) 0.0) 4.49423283715579e+307) k0 (fx+ k0 1)))
+                      (y (make-tt (tt-shape x) (tt-ranks x) (put bs 0 (f64-vec-scale b0 (c/tensor-shift alpha (fx- 0 k)))))))
+                 (m/let-result (r/Ok r/Err) ((z (spread y (fx+ k (cdr bx)))))
+                   (tt-new (tt-shape z) (tt-ranks z) (tt-cores z) lim)))))))))
 
   ;; Orthogonalizes current core rows via Householder QR on its transpose, transferring R left. R is renormalized
   ;; whenever it leaves the safe range and its exponent accumulates in e, so a suffix of any scale fits.
@@ -491,25 +585,64 @@
   (def- cores-finite? ((cs (vec f64-vec)) (i i64)) -> bool
     (or (fx>= i (len cs)) (and (l/f64-vec-all-finite-p (at cs i)) (cores-finite? cs (fx+ i 1)))))
 
-  ;; Sum of the binary exponents of the cores' peaks (0 for an all-zero core).
-  (def- peak-expos ((cs (vec f64-vec)) (i i64) (acc i64)) -> i64
-    (if (fx>= i (len cs)) acc
-      (let ((d (at cs i))) (peak-expos cs (fx+ i 1) (fx+ acc (c/tensor-expo2 (l/vec-max-abs d 0 (len d) 0.0)))))))
+  ;; Peak exponent and floor of every core: the floor is the lowest peak exponent that keeps the core's smallest nonzero
+  ;; lane normal (span - 1022, at most 1023 so the peak stays finite; -1000000 for an all-zero core, which never binds).
+  (def- core-expos ((cs (vec f64-vec)) (own !i64-vec) (fs !i64-vec) (i i64)) -> (pair i64-vec i64-vec)
+    (if (fx>= i (len cs)) (cons own fs)
+      (let* ((d (at cs i)) (p (l/vec-max-abs d 0 (len d) 0.0)) (k (c/tensor-expo2 p))
+             (f (if (f64= p 0.0) -1000000 (fx- (fx- k (c/tensor-expo2 (min-abs d 0 (len d) 0.0))) 1022))))
+        (core-expos cs (put own i k) (put fs i (if (fx> f 1023) 1023 f)) (fx+ i 1)))))
+
+  ;; floor(a / b) for b > 0.
+  (def- floor-div ((a i64) (b i64)) -> i64
+    (let ((q (fx/ a b))) (if (fx< (fx- a (fx* q b)) 0) (fx- q 1) q)))
+
+  ;; Sum of the floors above level lv (sum) and how many cores sit at or below it (free).
+  (def- binding ((fs i64-vec) (lv i64) (i i64) (sum i64) (free i64)) -> (pair i64 i64)
+    (if (fx>= i (len fs)) (cons sum free)
+      (let ((f (at fs i))) (if (fx> f lv) (binding fs lv (fx+ i 1) (fx+ sum f) free) (binding fs lv (fx+ i 1) sum (fx+ free 1))))))
+
+  ;; Water level: the largest lv with sum(max(floor_i, lv)) <= s. Lowering lv only adds binding floors, so the
+  ;; iteration settles within one round per core; -1000000 when every floor binds.
+  (def- level ((fs i64-vec) (s i64) (lv i64) (rounds i64)) -> i64
+    (let ((bf (binding fs lv 0 0 0)))
+      (if (fx= (cdr bf) 0) -1000000
+        (let ((nl (floor-div (fx- s (car bf)) (cdr bf))))
+          (if (or (fx= nl lv) (fx<= rounds 0)) nl (level fs s nl (fx- rounds 1)))))))
+
+  ;; Target peak exponent of every core: the level lv, one more on the first r cores at it, or the core's own floor
+  ;; when that is higher; when every floor binds (lv = -1000000), each floor less its even share q (+1 on the first r)
+  ;; of the deficit.
+  (def- targets ((fs i64-vec) (lv i64) (r i64) (q i64) (out !i64-vec) (i i64) (seen i64)) -> i64-vec
+    (if (fx>= i (len fs)) out
+      (let ((f (at fs i)))
+        (cond
+          ((fx= lv -1000000) (targets fs lv r q (put out i (fx- (fx- f q) (if (fx< i r) 1 0))) (fx+ i 1) seen))
+          ((fx> f lv) (targets fs lv r q (put out i f) (fx+ i 1) seen))
+          (t (targets fs lv r q (put out i (fx+ lv (if (fx< seen r) 1 0))) (fx+ i 1) (fx+ seen 1)))))))
+
+  ;; Moves every core by an exact power of two onto its target peak exponent.
+  (def- shift-cores ((cs (vec f64-vec)) (own i64-vec) (ps i64-vec) (i i64) (acc (list f64-vec))) -> (vec f64-vec)
+    (if (fx>= i (len cs)) (apply vec (reverse acc))
+      (shift-cores cs own ps (fx+ i 1) (cons (c/tensor-scale-pow2 (at cs i) (fx- (at ps i) (at own i))) acc))))
+
+  ;; Sum of the lanes of a packed integer vector.
+  (def- isum ((v i64-vec) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len v)) acc (isum v (fx+ i 1) (fx+ acc (at v i)))))
 
   ;; Multiplies a train by 2^e so that every core's peak lands on the same binary exponent (the total e plus the
   ;; cores' own peak exponents, split evenly, one more on the first cores for a remainder), failing only when a core
-  ;; overflows. Pulling each core's own exponent out first lets a small core absorb the headroom a large one lacks,
-  ;; and a train whose dense entries are not representable can still be returned.
-  (def- spread ((x TT) (e i64) (i i64) (acc (list f64-vec))) -> (r/Result TT str)
-    (let* ((cs (tt-cores x)) (d (len cs)))
-      (if (fx>= i d)
-        (let ((out (apply vec (reverse acc))))
-          (if (cores-finite? out 0) (r/Ok (make-tt (tt-shape x) (tt-ranks x) out))
-            (r/Err "tt: train exceeds the floating-point range")))
-        (let* ((total (fx+ e (peak-expos cs 0 0))) (q0 (fx/ total d)) (q (if (fx< (fx- total (fx* q0 d)) 0) (fx- q0 1) q0))
-               (extra (if (fx< i (fx- total (fx* q d))) 1 0)) (core (at cs i))
-               (own (c/tensor-expo2 (l/vec-max-abs core 0 (len core) 0.0))))
-          (spread x e (fx+ i 1) (cons (c/tensor-scale-pow2 core (fx- (fx+ q extra) own)) acc))))))
+  ;; overflows. A core whose smallest lane would leave the normal range at that exponent keeps its floor instead, and
+  ;; the cores with headroom absorb the difference, so a wide slice beside narrow cores loses no normal entry.
+  (def- spread ((x TT) (e i64)) -> (r/Result TT str)
+    (let* ((cs (tt-cores x)) (d (len cs)) (ex (core-expos cs (i64-vec-make d 0) (i64-vec-make d 0) 0))
+           (own (car ex)) (fs (cdr ex)) (s (fx+ e (isum own 0 0))) (lv (level fs s (floor-div s d) d))
+           (bf (binding fs lv 0 0 0)) (deficit (fx- (isum fs 0 0) s)) (q (floor-div deficit d))
+           (ps (if (fx= lv -1000000) (targets fs lv (fx- deficit (fx* q d)) q (i64-vec-make d 0) 0 0)
+                 (targets fs lv (fx- (fx- s (car bf)) (fx* lv (cdr bf))) 0 (i64-vec-make d 0) 0 0)))
+           (out (shift-cores cs own ps 0 nil)))
+      (if (cores-finite? out 0) (r/Ok (make-tt (tt-shape x) (tt-ranks x) out))
+        (r/Err "tt: train exceeds the floating-point range"))))
 
   ;; Returns a rounded train to its true scale: in the last core (where rounding leaves the norm) when it stays well
   ;; inside the normal range, else spread over every core.
@@ -519,7 +652,7 @@
              (k (fx+ e (c/tensor-expo2 (l/vec-max-abs last 0 (len last) 0.0)))))
         (if (and (fx>= k -1022) (fx<= k 1023))
           (r/Ok (make-tt (tt-shape x) (tt-ranks x) (put cs (fx- d 1) (c/tensor-scale-pow2 last e))))
-          (spread x e 0 nil)))))
+          (spread x e)))))
 
   ;; Truncates each left unfolding and absorbs the remainder into the following core.
   (def- left-loop ((x TT) (i i64) (delta f64) (lim c/TensorLimits)) -> (r/Result TT str)
