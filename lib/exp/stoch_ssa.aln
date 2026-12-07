@@ -423,10 +423,21 @@
       ((fx= kind 1) (if (fx<= x1 0) 0.0 (f64* rt (f64 x1))))
       ((fx= kind 2) (if (or (fx<= x1 0) (fx<= x2 0)) 0.0 (f64* (f64* rt (f64 x1)) (f64 x2))))
       ((fx= kind 3) (if (fx< x1 2) 0.0 (f64* (f64* (f64* 0.5 rt) (f64 x1)) (f64 (fx- x1 1)))))
-      ((fx= kind 4) (if (fx<= x1 0) 0.0 (let ((fx (f64 x1))) (f64/ (f64* rt fx) (f64+ p1 fx)))))
-      (t (if (fx<= x1 0) 0.0
-           (let ((xn (m/pow (f64 x1) p2)) (kn (m/pow p1 p2)))
-             (f64/ (f64* rt xn) (f64+ kn xn)))))))
+      ((fx= kind 4) (if (fx<= x1 0) 0.0 (mm-prop rt p1 (f64 x1))))
+      (t (if (fx<= x1 0) 0.0 (hill-prop rt p1 p2 (f64 x1))))))
+
+  ;; Michaelis-Menten vmax*x/(km + x); the saturation fraction goes first when vmax*x alone would overflow.
+  (def- mm-prop ((rt f64) (km f64) (x f64)) -> f64
+    (let ((a (f64/ (f64* rt x) (f64+ km x))))
+      (if (sde/stoch-finite? a) a (f64* rt (f64/ x (f64+ km x))))))
+
+  ;; Hill vmax*x^n/(km^n + x^n); falls back to the overflow-free ratio form vmax*q/(1+q), q = (x/km)^n,
+  ;; when x^n, km^n or vmax*x^n leaves the finite range (km^n = +inf used to give 0 or NaN).
+  (def- hill-prop ((rt f64) (km f64) (n f64) (x f64)) -> f64
+    (let* ((xn (m/pow x n)) (kn (m/pow km n)) (top (f64* rt xn)) (den (f64+ kn xn)))
+      (if (and (sde/stoch-finite? top) (sde/stoch-finite? den)) (f64/ top den)
+        (let ((q (m/pow (f64/ x km) n)))
+          (f64* rt (if (f64> q 1.0) (f64/ 1.0 (f64+ 1.0 (f64/ 1.0 q))) (f64/ q (f64+ 1.0 q))))))))
 
   ;; Initializes propensities directly into fw and enters direct-sum-step while keeping iw and fw unique.
   (def- direct-init-loop ((net SsaNetwork) (iw !i64-vec) (fw !f64-vec) (i i64) (ns i64) (m i64)
@@ -477,9 +488,8 @@
               (dt (f64/ (f64- 0.0 (m/log u1)) a0))
               (t-next (f64+ t-cur dt)))
          (cond
-           ((not (sde/stoch-finite? t-next))
-            (r/Ok (make-ssaresult (extract-pop w1 0 ns (i64-vec-make ns 0)) t-end events events 0 t nil)))
-           ((f64> t-next t-end)
+           ;; A positive a0 is never absorbing, even when -log(u)/a0 overflows: the next event lies past t-end.
+           ((or (not (sde/stoch-finite? t-next)) (f64> t-next t-end))
             (r/Ok (make-ssaresult (extract-pop w1 0 ns (i64-vec-make ns 0)) t-end events events 0 nil nil)))
            (t
             (let* (((w2 !i64-vec) (iw-rng-step! w1 ns))
@@ -637,7 +647,7 @@
       (cond
         ((not (f64= (f64- t-next t-next) 0.0))
          (r/Ok (make-ssaresult (extract-pop-at iw (gbenv-pop-off e) 0 (gbenv-ns e) (i64-vec-make (gbenv-ns e) 0))
-                               (gbenv-t-end e) events events 0 t nil)))
+                               (gbenv-t-end e) events events 0 (not (gb-any-active? fw m 0)) nil)))
         ((f64> t-next (gbenv-t-end e))
          (r/Ok (make-ssaresult (extract-pop-at iw (gbenv-pop-off e) 0 (gbenv-ns e) (i64-vec-make (gbenv-ns e) 0))
                                (gbenv-t-end e) events events 0 nil nil)))
@@ -656,6 +666,10 @@
                  (r/Err "ssa: species population overflow or negative count")
                  (gb-resample-mu e (i64-vec-set iw pidx nv) f0 mu (fx+ events 1))))
              (gb-apply-stoich e iw f0 mu k0 k1 (fx+ events 1))))))))
+
+  ;; True iff some reaction still has positive propensity in fw[m..2m) (its tau overflowed rather than being absorbing).
+  (def- gb-any-active? ((fw f64-vec) (m i64) (i i64)) -> bool
+    (and (fx< i m) (or (f64> (f64-vec-ref fw (fx+ m i)) 0.0) (gb-any-active? fw m (fx+ i 1)))))
 
   ;; Updates reaction mu propensity, resamples tau[mu], and hole-sifts mu down from heap root 0.
   (def- gb-resample-mu ((e GbEnv) (iw !i64-vec) (fw !f64-vec) (mu i64) (events i64)) -> (r/Result SsaResult str)
@@ -1104,9 +1118,7 @@
            (dt (f64/ (f64- 0.0 (m/log u1)) a0))
            (t-next (f64+ t-cur dt)))
       (cond
-        ((not (sde/stoch-finite? t-next))
-         (r/Ok (make-ssaresult (extract-pop w1 0 ns (i64-vec-make ns 0)) t-end events steps rbs t nil)))
-        ((f64> t-next t-end)
+        ((or (not (sde/stoch-finite? t-next)) (f64> t-next t-end))
          (r/Ok (make-ssaresult (extract-pop w1 0 ns (i64-vec-make ns 0)) t-end events steps rbs nil nil)))
         (t
          (let* (((w2 !i64-vec) (iw-rng-step! w1 roff))
@@ -1168,6 +1180,10 @@
               ((fx= kr 0)
                (tl-try-leap net w1 fw (fx+ r 1) ns m a0 eps max-tau tau halves t-cur t-end
                             events steps rbs max-ev max-st k-sum))
+              ;; One leap fires at most 10^15 events so the fixnum event total can never wrap (12k rate-1e14
+              ;; channels once summed past 2^60 and reported a negative count); halving tau restores the bound.
+              ((fx> kr (fx- 1000000000000000 k-sum))
+               (tl-rollback net w1 fw ns m a0 eps max-tau tau halves t-cur t-end events steps rbs max-ev max-st))
               (t
                (let ((soff (ssanetwork-stoich-off net)))
                  (tl-apply-proposed net w1 fw r kr (i64-vec-ref soff r) (i64-vec-ref soff (fx+ r 1))
