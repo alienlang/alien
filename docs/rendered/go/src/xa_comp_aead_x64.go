@@ -1578,7 +1578,8 @@ func xaAeadPolyBlk(acc any, base any, disp any, bmi2 any) any {
 }
 
 // Emit a padded Poly1305 pass over `rsi` bytes at `rcx` (16-byte blocks, then a zero-padded final block built at
-// `[rsp + 896]`); label prefix `p` (advances rcx, clobbers rsi, rdi, rax, rdx, r8..r10).
+// `[rsp + 896]` through the up-counting index rdi < rsi, so every stack store has a provable 16-byte bound);
+// label prefix `p` (advances rcx, clobbers rsi, rdi, rax, rdx, r8..r10).
 // local
 func xaAeadPolyBuf(acc any, p any) any {
 	a0 := xaAsm(acc, label(alCat(p, "_16")), cmpRi(6, 16), jcc("b", alCat(p, "_rem")))
@@ -1594,15 +1595,17 @@ func xaAeadPolyBuf(acc any, p any) any {
 	)
 	a2 := xaAsm(
 		xaAeadStq(xaAeadStq(a1, 4, 896, 0), 4, 904, 0),
-		movRr(7, 4),
-		addRi(7, 896),
+		xorRr(7, 7),
 		label(alCat(p, "_cp")),
 		movzxRm8(0, 1, 0),
-		movMr8(7, 0, 0),
+		movRr(8, 4),
+		addRi(8, 896),
+		addRr(8, 7),
+		movMr8(8, 0, 0),
 		addRi(1, 1),
 		addRi(7, 1),
-		subRi(6, 1),
-		jcc("ne", alCat(p, "_cp")),
+		cmpRr(7, 6),
+		jcc("b", alCat(p, "_cp")),
 	)
 	return xaAsm(xaAeadPolyBlk(a2, 4, 896, nil), label(alCat(p, "_done")))
 }

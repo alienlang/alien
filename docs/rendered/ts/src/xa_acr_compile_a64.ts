@@ -256,7 +256,7 @@ export function xaAcrA64ManifestFor(a64AsmIr: unknown, td: unknown): unknown {
           ? xaAppendFast(
             xaAcrRtAsmRoots(),
             xaAppendFast(
-              xaAcrReactorAsmRoots(),
+              xaAcrReactorAsmRoots(null),
               [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
             )
           )

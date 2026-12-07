@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 1 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 2 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_acr_reactor_tcp_read_routines/0]).
+-export([xa_acr_reactor_tcp_read_routines/0, xa_acr_reactor_tcp_peer_routines/0]).
 
 %% Return Alien-S v2 routines for owned-handle TCP reads: the worker scratch-region lookup, the stack-buffer entry for
 %% threads with no ACR worker, and the shared receive loop.
@@ -252,6 +252,148 @@ xa_acr_reactor_tcp_read_routines() ->
                                 [[out, val, [call, "rt_w1s_str_from_buf", buf, rc]]],
                                 ['if', ['>', mcap, 0], ['sys-void', munmap, buf, mcap]],
                                 [ret, out]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Return Alien-S v2 routines for the owned-handle TCP peer address query.
+xa_acr_reactor_tcp_peer_routines() ->
+    [
+        [
+            routine,
+            "rt_acr_tcp_peer_format",
+            [[ip, val], [family, i64], [port, i64], [mapped, i64]],
+            '->',
+            [val],
+            [
+                'let*',
+                [
+                    [buf, i64, ['ptr->i64', [alloca, 64]]],
+                    [p, ptr, ['i64->ptr', buf]],
+                    [raw, i64, ['-', ['val->i64', ip], 2]],
+                    [n, i64, [load, i64, ['i64->ptr', raw], 8]],
+                    [pos, i64, 64],
+                    ['rem', i64, port]
+                ],
+                [
+                    while,
+                    ['==', 1, 1],
+                    ['set!', pos, ['-', pos, 1]],
+                    [store, i8, p, pos, [trunc, i8, ['+', 48, [urem, 'rem', 10]]]],
+                    ['set!', 'rem', [udiv, 'rem', 10]],
+                    ['if', ['==', 'rem', 0], [break]]
+                ],
+                ['set!', pos, ['-', pos, 1]],
+                [store, i8, p, pos, [trunc, i8, 58]],
+                [
+                    'if',
+                    ['==', family, 10],
+                    [progn, ['set!', pos, ['-', pos, 1]], [store, i8, p, pos, [trunc, i8, 93]]]
+                ],
+                ['set!', pos, ['-', pos, n]],
+                [memcpy, ['i64->ptr', ['+', buf, pos]], ['i64->ptr', ['+', raw, 16]], n],
+                [
+                    'if',
+                    ['!=', mapped, 0],
+                    [
+                        progn,
+                        ['set!', pos, ['-', pos, 7]],
+                        [
+                            memcpy,
+                            ['i64->ptr', ['+', buf, pos]],
+                            ['i64->ptr', ['val->i64', [data, "acr_d_tcp_peer_mapped"]]],
+                            7
+                        ]
+                    ]
+                ],
+                [
+                    'if',
+                    ['==', family, 10],
+                    [progn, ['set!', pos, ['-', pos, 1]], [store, i8, p, pos, [trunc, i8, 91]]]
+                ],
+                [ret, [call, "rt_w1s_str_from_buf", ['+', buf, pos], ['-', 64, pos]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_tcp_peer_addr",
+            [[fd_val, val]],
+            '->',
+            [val],
+            ['call-void', "rt_w1s_chk_cap", 8],
+            [
+                'let',
+                [[fw, i64, ['val->i64', fd_val]]],
+                ['if', ['!=', ['and', fw, 7], 0], [ret, [nil]]],
+                [
+                    'let*',
+                    [[th, i64, [sar, fw, 3]], [fd, i64, [call, "rt_acr_tcp_fd_get", th]]],
+                    ['if', ['<', fd, 0], [ret, [nil]]],
+                    [
+                        'let*',
+                        [
+                            [tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0]],
+                            [ep, i64, ['+', tbl, [shl, ['and', th, 4095], 6]]],
+                            [kind, i64, ['if', ['==', tbl, 0], -1, [load, i64, ['i64->ptr', ep], 24]]]
+                        ],
+                        ['if', ['!=', kind, 1], [progn, ['call-void', "rt_acr_tcp_fd_put", th], [ret, [nil]]]],
+                        [
+                            'let',
+                            [[sa_i, i64, ['ptr->i64', [alloca, 32]]], [alen_i, i64, ['ptr->i64', [alloca, 8]]], [rc, i64, -1]],
+                            [memset, ['i64->ptr', sa_i], 0, 32],
+                            [store, i32, ['i64->ptr', alen_i], 0, [trunc, i32, 32]],
+                            [
+                                impl,
+                                [windows, ['set!', rc, [call, "rt_pal_getpeername", fd, sa_i, alen_i]]],
+                                [apple, ['set!', rc, [call, "rt_acr_sys_getpeername", fd, sa_i, alen_i]]],
+                                [portable, ['set!', rc, [call, "rt_acr_sys_getpeername", fd, sa_i, alen_i]]]
+                            ],
+                            ['call-void', "rt_acr_tcp_fd_put", th],
+                            ['if', ['<', rc, 0], [ret, [nil]]],
+                            [
+                                'let*',
+                                [
+                                    [alen, i64, [zext, i64, [load, i32, ['i64->ptr', alen_i], 0]]],
+                                    [fam, i64, [zext, i64, [load, i16, ['i64->ptr', sa_i], 0]]],
+                                    [
+                                        port,
+                                        i64,
+                                        [
+                                            'or',
+                                            [shl, [zext, i64, [load, i8, ['i64->ptr', sa_i], 2]], 8],
+                                            [zext, i64, [load, i8, ['i64->ptr', sa_i], 3]]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['and', ['==', fam, 2], ['>=', alen, 16]],
+                                    [tailcall, "rt_acr_tcp_peer_format", [call, "rt_acr_fmt_ipv4", ['+', sa_i, 4]], fam, port, 0]
+                                ],
+                                [
+                                    'if',
+                                    ['and', ['==', fam, 10], ['>=', alen, 28]],
+                                    [
+                                        'let',
+                                        [[addr, ptr, ['i64->ptr', ['+', sa_i, 8]]]],
+                                        [
+                                            'if',
+                                            [
+                                                'and',
+                                                ['==', [load, i64, addr, 0], 0],
+                                                ['==', [load, i16, addr, 8], [trunc, i16, 0]],
+                                                ['==', [load, i16, addr, 10], [trunc, i16, 65535]]
+                                            ],
+                                            [tailcall, "rt_acr_tcp_peer_format", [call, "rt_acr_fmt_ipv4", ['+', sa_i, 20]], fam, port, 1],
+                                            [tailcall, "rt_acr_tcp_peer_format", [call, "rt_acr_fmt_ipv6", ['+', sa_i, 8]], fam, port, 0]
+                                        ]
+                                    ]
+                                ],
+                                [ret, [nil]]
                             ]
                         ]
                     ]

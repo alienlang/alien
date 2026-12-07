@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 119 fns, 0 structs | 68 effectful]
+% [Alien pure view (erlang) | 125 fns, 0 structs | 74 effectful]
 -module(acr_net).
--export([acr_monotonic_ns/0, acr_tcp_listen_opt/1, acr_tcp_accept_opt/2, acr_tcp_connect_opt/3, acr_tcp_read_opt/3, acr_tcp_write_opt/3, acr_tcp_listen_reuseport_opt/1, acr_tcp_listen_reuseport/1, acr_tcp6_listen_opt/1, acr_tcp6_connect_opt/3, acr_tcp6_listen_reuseport_opt/1, acr_tcp6_listen_reuseport/1, acr_udp_bind_opt/2, acr_udp_send_to_opt/5, acr_udp_recv_from_opt/3, udp_recv_batch/4, udp_send_batch/5, acr_udp_set_gro/2, acr_udp_send_gso/6, acr_udp_recv_gro/3, acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_owner_cas/4, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2, acr_net_sendfile/5, acr_net_sendfile_with_head/6, acr_net_sendfile_status/6, acr_net_splice/4, acr_net_uring_probe/0, acr_net_uring_shards/0]).
+-export([acr_monotonic_ns/0, acr_tcp_peer_addr/1, acr_signal_arm/0, acr_signal_wait/1, acr_tcp_listen_opt/1, acr_tcp_accept_opt/2, acr_tcp_connect_opt/3, acr_tcp_read_opt/3, acr_tcp_write_opt/3, acr_tcp_listen_reuseport_opt/1, acr_tcp_listen_reuseport/1, acr_tcp6_listen_opt/1, acr_tcp6_connect_opt/3, acr_tcp6_listen_reuseport_opt/1, acr_tcp6_listen_reuseport/1, acr_udp_bind_opt/2, acr_udp_send_to_opt/5, acr_udp_recv_from_opt/3, udp_recv_batch/4, udp_send_batch/5, acr_udp_set_gro/2, acr_udp_send_gso/6, acr_udp_recv_gro/3, acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_owner_cas/4, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2, acr_net_sendfile/5, acr_net_sendfile_with_head/6, acr_net_sendfile_status/6, acr_net_splice/4, acr_net_uring_probe/0, acr_net_uring_shards/0]).
 -export_type([fdport/0, udpdatagram/0, parseposval/0, dnsanswersres/0, dnsparsedresp/0, xferspec/0]).
 
 %% Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
@@ -101,6 +101,30 @@ a___acr_rt_tcp_sendfile(Fd, Spec, TimeoutMs) ->
 a___acr_rt_tcp_close(Fd) ->
     acr_net_hook_if(nil, (Fd >= 0)).
 
+%% Late-bound address lookup. Keep the effectful call site available to ACR; stock fails closed.
+% local
+% !caps: !io
+% -spec a___acr_rt_tcp_peer_addr(integer()) -> string() | nil.
+a___acr_rt_tcp_peer_addr(_Fd) ->
+    _Clock = sys_time_ns(),
+    nil.
+
+%% Late-bound opt-in signal handling. Stock never changes process signal dispositions.
+% local
+% !caps: !io
+% -spec a___acr_rt_signal_arm() -> boolean().
+a___acr_rt_signal_arm() ->
+    _Clock = sys_time_ns(),
+    nil.
+
+%% Late-bound cooperative wait. Stock has no ACR timer and returns nil without waiting.
+% local
+% !caps: !io
+% -spec a___acr_rt_signal_wait(integer()) -> integer() | nil.
+a___acr_rt_signal_wait(_TimeoutMs) ->
+    _Clock = sys_time_ns(),
+    nil.
+
 %% Non-inlinable runtime hook. Without ACR it fails closed rather than claiming an unchecked owner epoch.
 % local
 % !caps: !io
@@ -120,6 +144,25 @@ a___acr_rt_monotonic_ns(Unused) ->
 % -spec acr_monotonic_ns() -> integer().
 acr_monotonic_ns() ->
     a___acr_rt_monotonic_ns(0).
+
+%% Return the remote IP and port of a live ACR TCP handle, or nil if no IP peer is available.
+% !caps: !io
+% -spec acr_tcp_peer_addr(integer()) -> string() | nil.
+acr_tcp_peer_addr(Fd) ->
+    a___acr_rt_tcp_peer_addr(Fd).
+
+%% Opt in process-wide to collecting SIGINT and SIGTERM until process exit. Call before advertising readiness.
+% !caps: !io
+% -spec acr_signal_arm() -> boolean().
+acr_signal_arm() ->
+    a___acr_rt_signal_arm().
+
+%% Consume a pending SIGINT (2) or SIGTERM (15), waiting cooperatively if needed.
+%% Negative waits indefinitely, zero polls, and expiration or error returns nil.
+% !caps: !io
+% -spec acr_signal_wait(integer()) -> integer() | nil.
+acr_signal_wait(TimeoutMs) ->
+    a___acr_rt_signal_wait(TimeoutMs).
 
 %% Non-inlinable hook stub for SO_REUSEPORT IPv4 TCP listen.
 % local

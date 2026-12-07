@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 39 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_acr_reactor_concat/1, xa_acr_reactor_data_ir/0, xa_acr_reactor_data_labels/0, xa_acr_uring_data_ir/0, xa_acr_uring_data_labels/0, xa_acr_uring_split_data/1, xa_acr_reactor_reloc_targets/0, xa_acr_reactor_x64_asm_ir/0, xa_acr_reactor_a64_asm_ir/0, xa_acr_android_blocked_stub_p/1, xa_acr_reactor_x64_asm_ir_android/0, xa_acr_reactor_a64_asm_ir_android/0, xa_acr_reactor_asm_roots/0, xa_acr_reactor_apple_expected_sigs/0, xa_acr_reactor_apple_forms_for/1, xa_acr_reactor_apple_sigs_for/1, xa_acr_reactor_forms/0, xa_acr_reactor_expected_sigs/0, xa_acr_reactor_bclo_fn_lbls/1, xa_acr_reactor_manifest_for/1, xa_acr_reactor_manifest/0, xa_acr_selftest_reactor/0]).
+-export([xa_acr_reactor_concat/1, xa_acr_reactor_data_ir/0, xa_acr_reactor_data_labels/0, xa_acr_uring_data_ir/0, xa_acr_uring_data_labels/0, xa_acr_uring_split_data/1, xa_acr_reactor_reloc_targets/0, xa_acr_reactor_x64_asm_ir/0, xa_acr_reactor_a64_asm_ir/0, xa_acr_android_blocked_stub_p/1, xa_acr_reactor_x64_asm_ir_android/0, xa_acr_reactor_a64_asm_ir_android/0, xa_acr_reactor_asm_roots/1, xa_acr_reactor_apple_expected_sigs/0, xa_acr_reactor_apple_forms_for/1, xa_acr_reactor_apple_sigs_for/1, xa_acr_reactor_forms/0, xa_acr_reactor_expected_sigs/0, xa_acr_reactor_bclo_fn_lbls/1, xa_acr_reactor_manifest_for/1, xa_acr_reactor_manifest/0, xa_acr_selftest_reactor/0]).
 
 %% Tail-recursively reverse-prepend elements of rxs onto acc.
 % local
@@ -141,6 +141,12 @@ xa_acr_reactor_data_ir() ->
         quad_data(0),
         quad_data(0),
         quad_data(0),
+        quad_data(0),
+        label("acr_shutdown_pending"),
+        quad_data(0),
+        label("acr_shutdown_armed"),
+        quad_data(0),
+        label("acr_shutdown_lock"),
         quad_data(0)
     ),
     _Th2 = xa_rt_data_bclo("rt_acr_clo_unix_listen", "rt_acr_unix_listen", 1, _Th1),
@@ -182,6 +188,9 @@ xa_acr_reactor_data_labels() ->
         "acr_ctrl_fl_head",
         "acr_tcp_rbufs",
         "acr_udp_batch_cache",
+        "acr_shutdown_pending",
+        "acr_shutdown_armed",
+        "acr_shutdown_lock",
         "rt_acr_clo_unix_listen",
         "rt_acr_clo_unix_connect",
         "rt_acr_clo_unix_accept",
@@ -248,13 +257,21 @@ xa_acr_reactor_reloc_targets() ->
         "rt_acr_node_connect"
     ].
 
-%% Emit forward normalized x86-64 ASM IR for raw Linux epoll/eventfd2/getsockname/sendmsg syscalls.
-%% Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_pwait=281, eventfd2=290, getsockname=51,
+%% Emit forward normalized x86-64 ASM IR for raw Linux epoll/eventfd2/getsockname/getpeername/sendmsg syscalls.
+%% Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_pwait=281, eventfd2=290, getsockname=51, getpeername=52,
 %% sendmsg=46, sendfile=40, splice=275, io_uring setup/enter/register=425/426/427, epoll_pwait2=441.
 %% SysV 4th arg is rcx (reg 1); Linux syscall ABI expects 4th arg in r10 (reg 10), 5th in r8, 6th in r9.
 xa_acr_reactor_x64_asm_ir() ->
     lists:reverse(xa_asm(
     nil,
+    label("rt_acr_signal_return"),
+    mov_ri(0, 15),
+    syscall(),
+    label("rt_acr_signal_return_failed"),
+    mov_ri(0, 231),
+    mov_ri(7, 127),
+    syscall(),
+    jmp("rt_acr_signal_return_failed"),
     label("rt_acr_sys_epoll_create1"),
     mov_ri(0, 291),
     syscall(),
@@ -275,6 +292,10 @@ xa_acr_reactor_x64_asm_ir() ->
     ret(),
     label("rt_acr_sys_getsockname"),
     mov_ri(0, 51),
+    syscall(),
+    ret(),
+    label("rt_acr_sys_getpeername"),
+    mov_ri(0, 52),
     syscall(),
     ret(),
     label("rt_acr_sys_sendmsg"),
@@ -326,8 +347,8 @@ xa_acr_reactor_x64_asm_ir() ->
     ret()
 )).
 
-%% Emit forward AArch64 ASM IR for raw Linux epoll/eventfd2/getsockname/sendmsg syscalls.
-%% Linux AArch64 numbers: epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19, getsockname=204,
+%% Emit forward AArch64 ASM IR for raw Linux epoll/eventfd2/getsockname/getpeername/sendmsg syscalls.
+%% Linux AArch64 numbers: epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19, getsockname=204, getpeername=205,
 %% sendmsg=211, sendfile=71, splice=76, io_uring setup/enter/register=425/426/427, epoll_pwait2=441.
 %% On AArch64 Linux syscall ABI, arguments 0..5 are already in x0..x5.
 xa_acr_reactor_a64_asm_ir() ->
@@ -350,6 +371,10 @@ xa_acr_reactor_a64_asm_ir() ->
         [ret],
         [lbl, "rt_acr_sys_getsockname"],
         [movz, 8, 204, 0],
+        [svc, 0],
+        [ret],
+        [lbl, "rt_acr_sys_getpeername"],
+        [movz, 8, 205, 0],
         [svc, 0],
         [ret],
         [lbl, "rt_acr_sys_sendmsg"],
@@ -462,25 +487,32 @@ xa_acr_a64_android_stub_loop(Ir, Acc) ->
 xa_acr_reactor_a64_asm_ir_android() ->
     xa_acr_a64_android_stub_loop(xa_acr_reactor_a64_asm_ir(), nil).
 
-%% Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls.
-xa_acr_reactor_asm_roots() ->
-    [
-        ["rt_acr_sys_epoll_create1", ["i64"], ["i64"]],
-        ["rt_acr_sys_epoll_ctl", ["i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_epoll_pwait", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_eventfd2", ["i64", "i64"], ["i64"]],
-        ["rt_acr_sys_getsockname", ["i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_sendmsg", ["i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_recvmsg", ["i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_sendfile", ["i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_splice", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_io_uring_setup", ["i64", "i64"], ["i64"]],
-        ["rt_acr_sys_io_uring_enter", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_io_uring_register", ["i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_epoll_pwait2", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_recvmmsg", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_sendmmsg", ["i64", "i64", "i64", "i64"], ["i64"]]
-    ].
+%% Declare handwritten ASM root signatures; only Linux x86-64 supplies its own signal restorer.
+xa_acr_reactor_asm_roots(X64P) ->
+    xa_append_fast(
+        case al_truthy(X64P) of
+            true -> [["rt_acr_signal_return", nil, nil]];
+            false -> nil
+        end,
+        [
+            ["rt_acr_sys_epoll_create1", ["i64"], ["i64"]],
+            ["rt_acr_sys_epoll_ctl", ["i64", "i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_sys_epoll_pwait", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_sys_eventfd2", ["i64", "i64"], ["i64"]],
+            ["rt_acr_sys_getsockname", ["i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_sys_getpeername", ["i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_sys_sendmsg", ["i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_sys_recvmsg", ["i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_sys_sendfile", ["i64", "i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_sys_splice", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_sys_io_uring_setup", ["i64", "i64"], ["i64"]],
+            ["rt_acr_sys_io_uring_enter", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_sys_io_uring_register", ["i64", "i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_sys_epoll_pwait2", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_sys_recvmmsg", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_sys_sendmmsg", ["i64", "i64", "i64", "i64"], ["i64"]]
+        ]
+    ).
 
 %% Return static AIR (data ...) forms for reactor empty string, localhost, and fatal error message.
 % local
@@ -488,6 +520,7 @@ xa_acr_reactor_data_forms() ->
     [
         [data, "acr_d_reactor_empty", "string", ""],
         [data, "acr_d_reactor_localhost", "raw", "localhost"],
+        [data, "acr_d_tcp_peer_mapped", "raw", "::ffff:"],
         [data, "acr_d_msg_reactor_init_err", "string", "ACR epoll reactor initialization error\n"],
         [data, "acr_d_env_reactors", "raw", "ALIEN_ACR_REACTORS="],
         [data, "acr_d_env_rspin", "raw", "ALIEN_ACR_REACTOR_SPIN="],
@@ -780,6 +813,15 @@ xa_acr_reactor_apple_sys_routines() ->
         ],
         [
             routine,
+            "rt_acr_sys_getpeername",
+            [[fd, i64], [sa, i64], [alen, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [tailcall, "rt_pal_getpeername", fd, sa, alen]
+        ],
+        [
+            routine,
             "rt_acr_sys_sendmsg",
             [[fd, i64], [mh, i64], [flags, i64]],
             '->',
@@ -897,6 +939,7 @@ xa_acr_reactor_apple_expected_sigs() ->
         ["rt_acr_sys_epoll_pwait", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_sys_epoll_pwait2", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_sys_getsockname", ["i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_sys_getpeername", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_sys_sendmsg", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_sys_recvmsg", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_sys_sendfile", ["i64", "i64", "i64", "i64"], ["i64"]],
@@ -937,9 +980,11 @@ xa_acr_reactor_forms() ->
             xa_acr_reactor_close_routines(),
             xa_acr_reactor_core_routines(),
             xa_acr_reactor_wait_routines(),
+            xa_acr_reactor_signal_routines(),
             xa_acr_reactor_unix_routines(),
             xa_acr_reactor_tcp_routines(),
             xa_acr_reactor_tcp_read_routines(),
+            xa_acr_reactor_tcp_peer_routines(),
             xa_acr_reactor_v6_udp_routines(),
             xa_acr_reactor_node_data_forms(),
             xa_acr_reactor_node_routines(),
@@ -1057,7 +1102,11 @@ xa_acr_reactor_core_sigs() ->
         ["rt_acr_tcp_fd_publish_kind", ["i64", "i64"], ["val"]],
         ["rt_acr_reactor_wait_park", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_reactor_wait_fd", ["i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_epoll_wait_fd", ["i64", "i64", "i64"], ["i64"]]
+        ["rt_acr_epoll_wait_fd", ["i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_signal_record", ["i64"], nil],
+        ["rt_acr_signal_arm", nil, ["val"]],
+        ["rt_acr_signal_take", nil, ["val"]],
+        ["rt_acr_signal_wait", ["val"], ["val"]]
     ].
 
 %% Return the Unix-domain, TCP, UDP and node signature entries, in their xa-acr-reactor-forms order.
@@ -1096,6 +1145,8 @@ xa_acr_reactor_net_sigs() ->
         ["rt_acr_tcp_read_stk", ["val", "val", "val"], ["val"]],
         ["rt_acr_tcp_read_core", ["val", "val", "val", "i64"], ["val"]],
         ["rt_acr_tcp_rbuf", nil, ["i64"]],
+        ["rt_acr_tcp_peer_format", ["val", "i64", "i64", "i64"], ["val"]],
+        ["rt_acr_tcp_peer_addr", ["val"], ["val"]],
         ["rt_acr_tcp_write", ["val", "val", "val"], ["val"]],
         ["rt_acr_tcp_owner_cas", ["val", "val", "val", "val"], ["val"]],
         ["rt_acr_tcp_sendfile", ["val", "val", "val"], ["val"]],
@@ -1243,7 +1294,7 @@ xa_acr_reactor_manifest_for(Target) ->
         nil,
         AsmIr,
         case al_truthy(LinuxK) of
-            true -> xa_acr_reactor_asm_roots();
+            true -> xa_acr_reactor_asm_roots((Isa =:= "x86-64"));
             false -> nil
         end,
         xa_append_fast(xa_acr_reactor_data_ir(), xa_acr_uring_data_ir()),
@@ -1288,35 +1339,36 @@ xa_acr_reactor_rt_dep_sigs(Sigs) ->
     _Th1 = Sigs,
     _Th2 = xa_sb_put("rt_acr_current_actor", ["i64"], _Th1),
     _Th3 = xa_sb_put("rt_acr_park_wait_io", nil, _Th2),
-    _Th4 = xa_sb_put("rt_acr_wake_from_io", nil, _Th3),
-    _Th5 = xa_sb_put("rt_acr_desc_release", nil, _Th4),
-    _Th6 = xa_sb_put("rt_acr_ctx_switch", nil, _Th5),
-    _Th7 = xa_sb_put("rt_acr_finish_handoff", nil, _Th6),
-    _Th8 = xa_sb_put("rt_acr_tbl_lookup", ["i64"], _Th7),
-    _Th9 = xa_sb_put("rt_acr_deliver_msg", ["i64"], _Th8),
-    _Th10 = xa_sb_put("rt_acr_ensure_sched", nil, _Th9),
-    _Th11 = xa_sb_put("rt_acr_conn_alloc", ["i64"], _Th10),
-    _Th12 = xa_sb_put("rt_acr_conn_close", nil, _Th11),
-    _Th13 = xa_sb_put("rt_acr_conn_release", nil, _Th12),
-    _Th14 = xa_sb_put("rt_acr_rmon_add", ["i64"], _Th13),
-    _Th15 = xa_sb_put("rt_acr_rmon_handle_down", nil, _Th14),
-    _Th16 = xa_sb_put("rt_acr_rmon_flush_node_gen", nil, _Th15),
-    _Th17 = xa_sb_put("rt_acr_rwatch_attach", ["i64"], _Th16),
-    _Th18 = xa_sb_put("rt_acr_rwatch_remove", nil, _Th17),
-    _Th19 = xa_sb_put("rt_acr_rwatch_purge_conn", nil, _Th18),
-    _Th20 = xa_sb_put("rt_w2p_tcl_reserve", ["i64"], _Th19),
-    _Th21 = xa_sb_put("rt_w2p_cpend_claim", ["i64"], _Th20),
-    _Th22 = xa_sb_put("rt_acr_parse_env_u64", ["i64"], _Th21),
-    _Th23 = xa_sb_put("rt_acr_now_ns", ["i64"], _Th22),
-    _Th24 = xa_sb_put("rt_acr_parse_sim_seed", ["i64"], _Th23),
-    _Th25 = xa_sb_put("rt_acr_claim_worker_wake_ex", ["i64"], _Th24),
-    _Th26 = xa_sb_put("rt_acr_signal_worker", nil, _Th25),
-    _Th27 = xa_sb_put("rt_acr_signal_sleeping_peer", nil, _Th26),
-    _Th28 = xa_sb_put("rt_acr_wake_batch_on_worker", ["i64"], _Th27),
-    _Th29 = xa_sb_put("rt_acr_dio_stat_fd", ["i64"], _Th28),
-    _Th30 = xa_sb_put("rt_acr_dio_detach_cstr", ["i64", "i64"], _Th29),
-    _Th31 = xa_sb_put("rt_acr_pagesz", ["i64"], _Th30),
-    xa_sb_put("rt_acr_madvise", ["i64"], _Th31).
+    _Th4 = xa_sb_put("rt_acr_poll_slow", nil, _Th3),
+    _Th5 = xa_sb_put("rt_acr_wake_from_io", nil, _Th4),
+    _Th6 = xa_sb_put("rt_acr_desc_release", nil, _Th5),
+    _Th7 = xa_sb_put("rt_acr_ctx_switch", nil, _Th6),
+    _Th8 = xa_sb_put("rt_acr_finish_handoff", nil, _Th7),
+    _Th9 = xa_sb_put("rt_acr_tbl_lookup", ["i64"], _Th8),
+    _Th10 = xa_sb_put("rt_acr_deliver_msg", ["i64"], _Th9),
+    _Th11 = xa_sb_put("rt_acr_ensure_sched", nil, _Th10),
+    _Th12 = xa_sb_put("rt_acr_conn_alloc", ["i64"], _Th11),
+    _Th13 = xa_sb_put("rt_acr_conn_close", nil, _Th12),
+    _Th14 = xa_sb_put("rt_acr_conn_release", nil, _Th13),
+    _Th15 = xa_sb_put("rt_acr_rmon_add", ["i64"], _Th14),
+    _Th16 = xa_sb_put("rt_acr_rmon_handle_down", nil, _Th15),
+    _Th17 = xa_sb_put("rt_acr_rmon_flush_node_gen", nil, _Th16),
+    _Th18 = xa_sb_put("rt_acr_rwatch_attach", ["i64"], _Th17),
+    _Th19 = xa_sb_put("rt_acr_rwatch_remove", nil, _Th18),
+    _Th20 = xa_sb_put("rt_acr_rwatch_purge_conn", nil, _Th19),
+    _Th21 = xa_sb_put("rt_w2p_tcl_reserve", ["i64"], _Th20),
+    _Th22 = xa_sb_put("rt_w2p_cpend_claim", ["i64"], _Th21),
+    _Th23 = xa_sb_put("rt_acr_parse_env_u64", ["i64"], _Th22),
+    _Th24 = xa_sb_put("rt_acr_now_ns", ["i64"], _Th23),
+    _Th25 = xa_sb_put("rt_acr_parse_sim_seed", ["i64"], _Th24),
+    _Th26 = xa_sb_put("rt_acr_claim_worker_wake_ex", ["i64"], _Th25),
+    _Th27 = xa_sb_put("rt_acr_signal_worker", nil, _Th26),
+    _Th28 = xa_sb_put("rt_acr_signal_sleeping_peer", nil, _Th27),
+    _Th29 = xa_sb_put("rt_acr_wake_batch_on_worker", ["i64"], _Th28),
+    _Th30 = xa_sb_put("rt_acr_dio_stat_fd", ["i64"], _Th29),
+    _Th31 = xa_sb_put("rt_acr_dio_detach_cstr", ["i64", "i64"], _Th30),
+    _Th32 = xa_sb_put("rt_acr_pagesz", ["i64"], _Th31),
+    xa_sb_put("rt_acr_madvise", ["i64"], _Th32).
 
 %% Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,
 %% ASM root signatures, AArch64 ASM labels, bclo mappings, and privileged AIR verification.

@@ -2321,6 +2321,12 @@ def xrt_tool_shard_files(repo_root):
 # local
 def xrt_fmt_check_bench_files():
     return [
+        "bench/sat/run.aln",
+        "bench/sat/sat_alien.aln",
+        "bench/sat/dlx_alien.aln",
+        "bench/sat/maxsat_alien.aln",
+        "bench/specfn/alien_arm.aln",
+        "bench/specfn/run.aln",
         "bench/pcloud/alien_arm.aln",
         "bench/pcloud/run.aln",
         "bench/pgm/alien_arm.aln",
@@ -2492,6 +2498,8 @@ def xrt_fmt_check_bench_files():
 # local
 def xrt_fmt_check_test_files():
     return [
+        "tests/exp_specfn_test.aln",
+        "tests/exp_specfn_edge_test.aln",
         "tests/exp_pcloud_icp_test.aln",
         "tests/exp_pcloud_icp_edge_test.aln",
         "tests/exp_pcloud_scaling_test.aln",
@@ -3009,7 +3017,6 @@ def xrt_wave1_exp_jobs_a(repo, env_s, wd):
         xrt_cmd_job("exp-webauth-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["webauth"]), env_s, wd, None),
         xrt_cmd_job("exp-wasm-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["wasm"]), env_s, wd, None),
         xrt_cmd_job("exp-archive-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["archive"]), env_s, wd, None),
-        xrt_cmd_job("exp-sat-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sat"]), env_s, wd, None),
         xrt_cmd_job("exp-sql-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sql"]), env_s, wd, None),
         xrt_cmd_job("exp-toml-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["toml"]), env_s, wd, None),
         xrt_cmd_job("exp-graph-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["graph"]), env_s, wd, None),
@@ -3050,8 +3057,10 @@ def xrt_wave1_exp_jobs_a(repo, env_s, wd):
 # local
 def xrt_wave1_exp_jobs_b(repo, env_s, wd):
     return [
+        xrt_cmd_job("exp-specfn-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["specfn"]), env_s, wd, None),
         xrt_cmd_job("exp-interp-rbf-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["interp_rbf"]), env_s, wd, None),
         xrt_cmd_job("exp-tsa-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["tsa"]), env_s, wd, None),
+        xrt_cmd_job("exp-sat-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sat"]), env_s, wd, None),
         xrt_cmd_job("exp-ssm-kalman-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ssm"]), env_s, wd, None),
         xrt_cmd_job("exp-ecc-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ecc"]), env_s, wd, None),
         xrt_cmd_job("exp-geodesy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["geodesy"]), env_s, wd, None),

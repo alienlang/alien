@@ -32,7 +32,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 # the AIR regress jobs (each xav-air-reg3-tags source air/m4b/-O2, plus reg_gql and reg_tailfall air/m4b), AIR
 # negatives (including the 2 extra trailing-form and handler-omit checks), gcd units and stub-hoist pass units.
 def xav_self_test_usage() -> str:
-    return ("  --self-test         Run AIR/MIR (" + str(xav_list_len(xav_air_self_test_targets())) + "x2+" + str(xav_list_len(xav_air_o2_self_test_targets())) + "xO2 + " + str(al_wrap((al_wrap((3 * xav_list_len(xav_air_reg3_tags()))) + 4))) + " regress + " + str(al_wrap((xav_list_len(xav_air_negative_tests()) + 2))) + " neg), " + str(xav_list_len(xav_gcd_unit_cases())) + " gcd + " + str(xav_list_len(xav_sh_unit_cases())) + " stub-hoist units & encoder cross-check")
+    return ("  --self-test         Run AIR/MIR (" + str(xav_list_len(xav_air_self_test_targets())) + "x2+" + str(xav_list_len(xav_air_o2_self_test_targets())) + "xO2 + " + str(al_wrap((al_wrap((3 * xav_list_len(xav_air_reg3_tags()))) + 4))) + " regress + " + str(al_wrap((xav_list_len(xav_air_negative_tests()) + 2))) + " neg), " + str(xav_list_len(xav_gcd_unit_cases())) + " gcd + " + str(xav_list_len(xav_sh_unit_cases())) + " stub-hoist + " + str(xav_list_len(xcl_unit_cases())) + " ct-leaf units & encoder cross-check")
 
 # Print CLI usage and option descriptions for alien-ir-verify.
 # !caps: !io
@@ -52,6 +52,12 @@ def xav_print_help():
     print("                      (-O1 and -O2) or --air-file (an xa-air-a64-mir-dump selects the AArch64 model)")
     print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)")
     print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)")
+    print("  --ct-leaf <elf>     Decode and audit the machine code of every hand-emitted crypto leaf symbol of a -g")
+    print("                      x86-64 or AArch64 ELF: allowlisted opcodes, no secret branches or addresses, wiped")
+    print("                      vector registers and stack frame at every ret")
+    print("  --ct-leaf-hex <hex> Audit a raw instruction stream for --arch (default x86-64)")
+    print("  --leaf <sym>        With --ct-leaf: audit exactly these symbols (repeatable, each must exist); with")
+    print("                      --ct-leaf-hex: use the policy of this known leaf")
     print(xav_self_test_usage())
     print("  --selftest          Alias for --self-test")
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
@@ -126,7 +132,10 @@ def xav_default_cfg() -> XaiCfgMap:
     m_12 = map_put(m_11, "ct-specs", None)
     m_13 = map_put(m_12, "ct-declass", None)
     m_14 = map_put(m_13, "ct-level", "both")
-    return m_14
+    m_15 = map_put(m_14, "ct-leaf", None)
+    m_16 = map_put(m_15, "ct-leaf-hex", None)
+    m_17 = map_put(m_16, "leaves", None)
+    return m_17
 
 # Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
 def xav_parse_pos_int_loop(s: str, i: int, n: int, acc: int):
@@ -206,6 +215,21 @@ def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
                 return cons(None, "invalid --ct-level value (expected a, b or both)")
             else:
                 return xav_parse_args_loop(tail(rem), map_put(cfg, "ct-level", head(rem)))
+        elif al_equal(a, "--ct-leaf"):
+            if (rem is None):
+                return cons(None, "missing value for --ct-leaf")
+            else:
+                return xav_parse_args_loop(tail(rem), map_put(cfg, "ct-leaf", head(rem)))
+        elif al_equal(a, "--ct-leaf-hex"):
+            if (rem is None):
+                return cons(None, "missing value for --ct-leaf-hex")
+            else:
+                return xav_parse_args_loop(tail(rem), map_put(cfg, "ct-leaf-hex", head(rem)))
+        elif al_equal(a, "--leaf"):
+            if (rem is None):
+                return cons(None, "missing value for --leaf")
+            else:
+                return xav_parse_args_loop(tail(rem), map_put(cfg, "leaves", xav_append_fast(cfg.get("leaves"), [head(rem)])))
         elif al_equal(a, "--compiler"):
             if (rem is None):
                 return cons(None, "missing value for --compiler")
@@ -298,6 +322,17 @@ def xa_cli_main():
         cfg = xav_fill_defaults(tail(pres))
         if al_truthy(cfg.get("help")):
             return xav_print_help()
+        elif (not (cfg.get("ct-leaf") is None)):
+            if (not al_truthy(xav_file_exists_p(cfg.get("ct-leaf")))):
+                return xav_err(("ELF file not found: " + cfg.get("ct-leaf")))
+            else:
+                return xav_finish(None, t0, xcl_run_elf(cfg.get("ct-leaf"), cfg.get("leaves")), ("ct-leaf " + cfg.get("ct-leaf")))
+        elif (not (cfg.get("ct-leaf-hex") is None)):
+            return xav_finish(None, t0, xcl_run_hex(
+                cfg.get("ct-leaf-hex"),
+                cfg.get("arch"),
+                (None if (cfg.get("leaves") is None) else head(cfg.get("leaves")))
+            ), "ct-leaf-hex")
         elif (not (cfg.get("ct-specs") is None)):
             return xav_run_ct_mode(cfg, t0)
         elif (not (cfg.get("air-file") is None)):
