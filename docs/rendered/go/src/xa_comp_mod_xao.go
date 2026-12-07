@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 127 fns, 0 structs | 7 effectful]
+// [Alien pure view (go) | 130 fns, 0 structs | 7 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -722,6 +722,42 @@ func xaXaoFormat(objid any, initsym any, tres any, gres any, mres any, cres any,
 	__th_8 := xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_7)
 	__th_9 := alCons("END\n", __th_8)
 	return xaJoinRev(__th_9)
+}
+
+// Embedded-stdlib functions that compiler-generated code calls although the unit's source need not name them, so
+// `alien-link`'s reference scan cannot list them as externs, as `(name . arity)` for a unit whose function table is
+// `funs`: the variadic `apply` proper-list guard, and, when the unit defines the refined-container `pvec` loop, the
+// private `pvec` readers that loop calls (`xa-ref-ctr-helper`).
+func xaXaoGenStdRefs(funs any) any {
+	plp := []any{alCons("xa-std-proper-list-p", 1)}
+	if (xaSbGet("__xa_ref_all_pvec_l", funs) == nil) {
+		return plp
+	} else {
+		return alCons(alCons("xa-pvec-len", 1), alCons(alCons("xa-pvec-ref", 2), plp))
+	}
+}
+
+// Seeds each generated stdlib callee of `refs` (`xa-xao-gen-std-refs`) that the module neither defines nor already
+// imports as an extern.
+func xaXaoSeedGenRefs(refs any, mod any) any {
+	if (refs == nil) {
+		return mod
+	} else if (!(xaSbGet(alHead(alHead(refs)), xaCmodXcmfuns(mod)) == nil)) {
+		return xaXaoSeedGenRefs(alTail(refs), mod)
+	} else {
+		return xaXaoSeedGenRefs(alTail(refs), xaXaoSeedExterns([]any{alHead(refs)}, mod))
+	}
+}
+
+// `extalist` with each generated stdlib callee of `refs` that `local-set` does not define added in front.
+func xaXaoGenRefExterns(refs any, localSet any, extalist any) any {
+	if (refs == nil) {
+		return extalist
+	} else if (!(xaSbGet(alHead(alHead(refs)), localSet) == nil)) {
+		return xaXaoGenRefExterns(alTail(refs), localSet, extalist)
+	} else {
+		return xaXaoGenRefExterns(alTail(refs), localSet, alCons(alHead(refs), extalist))
+	}
 }
 
 // Pre-populate the module's function and metadata tables with external sibling-module symbols, arities, uniqueness, and cap masks.
@@ -2625,14 +2661,15 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	mod1a := xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e)
-	mod1 := xaRstlLowerCmod(func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }())
+	genRefs := xaXaoGenStdRefs(xaCmodXcmfuns(mod1a))
+	mod1 := xaRstlLowerCmod(xaXaoSeedGenRefs(genRefs, mod1a))
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(xaTrmKeepImpls(mod1u), nil)
 	mod1s := func() any { if alEq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u)) { return mod1s0 }; return xaCheckFnCapsMod(mod1s0, nil) }()
 	mod1f := xaInferFixparams(mod1s)
 	mod1ty := xaXaoEtaWrapEffpolyMod(xaInferTypesMod(mod1f))
 	localSet := xaBuildNameSet(xaCmodXcmfunord(mod1ty), nil)
-	extalist1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", localSet) == nil)) { return extalist }; return alCons(alCons("xa-std-proper-list-p", 1), extalist) }()
+	extalist1 := xaXaoGenRefExterns(genRefs, localSet, extalist)
 	aliasMetas := xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm))
 	mvRetMap := xaXaoA64MvRetMap(xaTgxExtItems(ifitems), aliasMetas, map[any]any{})
 	extSigs := xaXaoA64ExtSigsLoop(extalist1, localSet, mvRetMap, map[any]any{})

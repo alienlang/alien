@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 127 fns, 0 structs | 7 effectful]
+// [Alien pure view (rust) | 130 fns, 0 structs | 7 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -572,6 +572,42 @@ pub fn xa_xao_format(objid: Val, initsym: Val, tres: Val, gres: Val, mres: Val, 
     let __th_8 = xa_xao_fmt_glob_flag(mod_, " ?xi ", "PURE_IND_CALL 1\n", __th_7);
     let __th_9 = cons("END\n", __th_8);
     xa_join_rev(__th_9)
+}
+
+/// Embedded-stdlib functions that compiler-generated code calls although the unit's source need not name them, so
+/// `alien-link`'s reference scan cannot list them as externs, as `(name . arity)` for a unit whose function table is
+/// `funs`: the variadic `apply` proper-list guard, and, when the unit defines the refined-container `pvec` loop, the
+/// private `pvec` readers that loop calls (`xa-ref-ctr-helper`).
+pub fn xa_xao_gen_std_refs(funs: Val) -> Val {
+    let plp = vec![cons("xa-std-proper-list-p", 1)];
+    if (xa_sb_get("__xa_ref_all_pvec_l", funs)).is_none() {
+        plp
+    } else {
+        cons(cons("xa-pvec-len", 1), cons(cons("xa-pvec-ref", 2), plp))
+    }
+}
+
+/// Seeds each generated stdlib callee of `refs` (`xa-xao-gen-std-refs`) that the module neither defines nor already
+/// imports as an extern.
+pub fn xa_xao_seed_gen_refs(refs: Val, mod_: Val) -> Val {
+    if refs.is_none() {
+        mod_
+    } else if (!(xa_sb_get(head(head(refs)), xa_cmod_xcmfuns(mod_))).is_none()) {
+        xa_xao_seed_gen_refs(tail(refs), mod_)
+    } else {
+        xa_xao_seed_gen_refs(tail(refs), xa_xao_seed_externs(vec![head(refs)], mod_))
+    }
+}
+
+/// `extalist` with each generated stdlib callee of `refs` that `local-set` does not define added in front.
+pub fn xa_xao_gen_ref_externs(refs: Val, local_set: Val, extalist: Val) -> Val {
+    if refs.is_none() {
+        extalist
+    } else if (!(xa_sb_get(head(head(refs)), local_set)).is_none()) {
+        xa_xao_gen_ref_externs(tail(refs), local_set, extalist)
+    } else {
+        xa_xao_gen_ref_externs(tail(refs), local_set, cons(head(refs), extalist))
+    }
 }
 
 /// Pre-populate the module's function and metadata tables with external sibling-module symbols, arities, uniqueness, and cap masks.
@@ -2224,13 +2260,8 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e);
-    let mod1 = xa_rstl_lower_cmod(
-        if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
-            mod1a
-        } else {
-            xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a)
-        }
-    );
+    let gen_refs = xa_xao_gen_std_refs(xa_cmod_xcmfuns(mod1a));
+    let mod1 = xa_rstl_lower_cmod(xa_xao_seed_gen_refs(gen_refs, mod1a));
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None));
     let mod1s0 = xa_shake_mod(xa_trm_keep_impls(mod1u), None);
     let mod1s = if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)) {
@@ -2241,11 +2272,7 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     let mod1f = xa_infer_fixparams(mod1s);
     let mod1ty = xa_xao_eta_wrap_effpoly_mod(xa_infer_types_mod(mod1f));
     let local_set = xa_build_name_set(xa_cmod_xcmfunord(mod1ty), None);
-    let extalist1 = if (!(xa_sb_get("xa-std-proper-list-p", local_set)).is_none()) {
-        extalist
-    } else {
-        cons(cons("xa-std-proper-list-p", 1), extalist)
-    };
+    let extalist1 = xa_xao_gen_ref_externs(gen_refs, local_set, extalist);
     let alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm));
     let mv_ret_map = xa_xao_a64_mv_ret_map(xa_tgx_ext_items(ifitems), alias_metas, HashMap::new());
     let ext_sigs = xa_xao_a64_ext_sigs_loop(extalist1, local_set, mv_ret_map, HashMap::new());
