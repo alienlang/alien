@@ -62,10 +62,10 @@ Alien is a pure, zero-libc native language compiling S-expression ASTs through *
 Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
 
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
-- **Fast Compilation & Native Speed**: Compiles **9.9x–56.9x faster** than C `-O2` / Rust `-O` (~42 ms cold); beats C `-O2`, Rust `-O` (1.9x–5.8x), Go, Node, Erlang, and Python on [Mini-Alien runtime](#1-language).
+- **Fast Compilation & Native Speed**: Compiles **9.9x–56.9x faster** than C `-O2` / Rust `-O` (**~42 ms** cold); beats C `-O2`, Rust `-O` (**1.9x–5.8x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](#1-language).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
-- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (`12.0k` vs `18.3k–22.5k`) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with ~42 ms cold compiles.
+- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with **~42 ms** cold compiles.
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
 - **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** across 6 languages (**73.7 ns/hop** ping-pong, **671.2k req/s** HTTP/1.1; beats Go **1.2x–3.4x**, Erlang **2.9x–7.7x**, and Node **1.1x–5.3x**).
@@ -148,18 +148,18 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 </p>
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-- **Compiled rivals (`2.44M`-node corpus):** Alien `-O2` beats `rustc -O` by **1.9x–5.8x** (`25.9` vs `151.6 ms` on `parallel-batch`), `gcc -O2` by **1.3x–2.7x**, and Go by **1.2x–3.2x**.
+- **Compiled rivals (2.44M-node corpus):** Alien `-O2` beats `rustc -O` by **1.9x–5.8x** (**25.9 ms** vs 151.6 ms on `parallel-batch`), `gcc -O2` by **1.3x–2.7x**, and Go by **1.2x–3.2x**.
 - **Managed & dynamic rivals:** Beats Node.js by **2.2x–9.7x**, Erlang/BEAM by **6.7x–16.4x**, and Python by **19.6x–47.3x** across steady-state workloads.
-- **Cold compile speed:** Compiles **9.9x–56.9x faster** than C `-O2` / Rust `-O`, **1.8x** faster than Go (`-O1`), and **10.1x–20.0x** faster than Erlang `erlc`.
+- **Cold compile speed:** Compiles **9.9x–56.9x faster** than C `-O2` / Rust `-O`, **1.8x faster** than Go (`-O1`), and **10.1x–20.0x faster** than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 **ACR benchmarks:** [Six-language concurrency and HTTP/1.1](bench/acr/conc_bench/README.md) · [Four-language protocol and scale suite](bench/acr/proto_bench/README.md).
 
 <!-- BENCH:CONCURRENCY_SUMMARY:START -->
-- **Ping-pong (`W=4` workers, median of 5 runs, verified checksums):** Leads at **73.7 ns/hop** (**2.28x** Go, **2.11x** Node.js, **5.22x** Erlang, **85x–88x** C/Rust; `1.54 MB` VmHWM).
+- **Ping-pong (W=4 workers, median of 5 runs, verified checksums):** Leads at **73.7 ns/hop** (**2.28x** Go, **2.11x** Node.js, **5.22x** Erlang, **85x–88x** C/Rust; **1.54 MB** VmHWM).
 - **Ring & actor churn:** `ring` at **125.5 ns/hop** (**1.70x** Go, **2.44x** Node.js, **4.65x** Erlang); `churn` at **0.44 us/actor** (**7.73x** Erlang, **50.6x–59.5x** C/Rust).
 - **HTTP/1.1 keep-alive:** Delivers **671.2k req/s** (**3.36x** Go `net/http`, **2.87x** Erlang, **5.35x** Node.js) with actor-per-connection isolation.
-- **Fanout scale-up:** Scales to `50,000` live actors on 4 workers at `1.60 KB/actor` (vs Go `2.80`, Node.js `3.61`, Erlang `4.03 KB/actor`; C/Rust hit OS-thread limits at `1,000`).
+- **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **1.60 KB/actor** (vs Go 2.80, Node.js 3.61, Erlang 4.03 KB/actor; C/Rust hit OS-thread limits at 1,000).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
 - **Protocol & TLS scale (`b429e9642` / Wave 12B `8a54bab3f`):** **180/180** concurrency checksums passed (leading **6/6**, including unique-ID HTTP/1.1 at **580.0k req/s**, **~1%** over Rust `574.4k` and **+9.7%** over C `528.6k`).
@@ -170,15 +170,20 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 <summary>Full 7-language headline breakdown</summary>
 
 <!-- BENCH:HEADLINE_TABLE:START -->
-| Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Node.js (v24) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Cold Compile** | **42.4 / 83.8 ms** | 161.5 / 832.9 ms | 547.6 / 2,411.4 ms | 76.1 ms | n/a | 847.4 ms | n/a |
-| **Runtime:** `parse-audit` (`2.44M` nodes) | **215.2 / 131.6 ms** | 387.2 / 165.6 ms | 1,210.5 / 321.8 ms | 157.0 ms | 292.8 ms | 885.3 ms | 2,577.3 ms |
-| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **10.2 / 9.8 ms** | 22.3 / 12.6 ms | 73.2 / 18.9 ms | 20.7 ms | 91.0 ms | 161.4 ms | 386.5 ms |
-| **Runtime:** `parallel-batch` (`72` files, `6.13M` nodes) | **30.3 / 25.9 ms** | 203.7 / 70.0 ms | 489.5 / 151.6 ms | 84.2 ms | 251.5 ms | 421.0 ms | 1,226.9 ms |
-| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **22.9 ms** *(1-shot 33.1)* | 691.2 / 670.5 ms | 3,120.0 / 3,198.2 ms | 6,794.2 ms | 50.1 ms | 289.5 ms | 137.8 ms |
-| **Lean 4 Verify** (7 thms / hyps / hazards) | **103 LOC / 1 / 0** | 514 LOC / 53 / 968 | manual / 146 | no verifier / 342 | no verifier / 526 | no verifier / 2 | no verifier / 106 |
-| **Code Tokens / LOC / Binary** | **12.0k tok / 1,177 LOC / 355–385 KB** | 22.5k tok / 2,558 LOC / 66 KB | 22.1k tok / 2,327 LOC / 10.78 MB | 18.3k tok / 2,969 LOC / 5.65 MB | 17.5k tok / 1,754 LOC | 15.5k tok / 1,498 LOC / 38 KB | 12.3k tok / 1,356 LOC |
+- **Cold Compile:** **Alien -O1 / -O2 42.4 / 83.8 ms**
+  - C -O0 / -O2: 161.5 / 832.9 ms · Rust -O0 / -O: 547.6 / 2,411.4 ms · Go (go1.27.3): 76.1 ms · Erlang (BEAM OTP 26): 847.4 ms
+- **Runtime: parse-audit (2.44M nodes):** **Alien -O1 / -O2 215.2 / 131.6 ms**
+  - C: 387.2 / 165.6 ms · Rust: 1,210.5 / 321.8 ms · Go: 157.0 ms · Node.js (v24): 292.8 ms · Erlang: 885.3 ms · Python (CPython 3.12): 2,577.3 ms
+- **Runtime: eval-symbolic (50k TCO + HAMT):** **Alien -O1 / -O2 10.2 / 9.8 ms**
+  - C: 22.3 / 12.6 ms · Rust: 73.2 / 18.9 ms · Go: 20.7 ms · Node.js: 91.0 ms · Erlang: 161.4 ms · Python: 386.5 ms
+- **Runtime: parallel-batch (72 files, 6.13M nodes):** **Alien -O1 / -O2 30.3 / 25.9 ms**
+  - C: 203.7 / 70.0 ms · Rust: 489.5 / 151.6 ms · Go: 84.2 ms · Node.js: 251.5 ms · Erlang: 421.0 ms · Python: 1,226.9 ms
+- **Runtime: live-codegen (20 fns x 50k)<sup>1</sup>:** **Alien 22.9 ms** *(1-shot 33.1 ms)*
+  - C: 691.2 / 670.5 ms · Rust: 3,120.0 / 3,198.2 ms · Go: 6,794.2 ms · Node.js: 50.1 ms · Erlang: 289.5 ms · Python: 137.8 ms
+- **Lean 4 Verify (7 thms / hyps / hazards):** **Alien 103 LOC / 1 / 0**
+  - C: 514 LOC / 53 / 968 · Rust: manual / 146 · Go: no verifier / 342 · Node.js: no verifier / 526 · Erlang: no verifier / 2 · Python: no verifier / 106
+- **Code Tokens / LOC / Binary:** **Alien 12.0k tok / 1,177 LOC / 355–385 KB**
+  - C: 22.5k tok / 2,558 LOC / 66 KB · Rust: 22.1k tok / 2,327 LOC / 10.78 MB · Go: 18.3k tok / 2,969 LOC / 5.65 MB · Node.js: 17.5k tok / 1,754 LOC · Erlang: 15.5k tok / 1,498 LOC / 38 KB · Python: 12.3k tok / 1,356 LOC
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <sup>1</sup> *`live-codegen` measures dynamic-codegen latency rather than AOT compiler throughput: Alien uses its W^X JIT, Erlang `compile:forms`, Node `new Function`, Python `exec`, and C/Rust/Go fork external compilers.*
@@ -316,7 +321,7 @@ SELECT SUM(balance) FROM account WHERE balance >= $1;
 - **Injection-proof & verified:** Closed `SafeHtml` tree (zero raw-HTML escape hatch, URL allowlists) backed by **153 proofs** ([`AlienWebSafety.lean`](bench/verify/web/AlienWebSafety.lean)) covering escaping, smuggling, TLS 1.3, RPC, CDC, and auth.
 - **Full-stack with AlienDB & [AlienMVC](docs/ALIEN-MVC-GUIDE.md):** Direct in-process MVCC reader leases (**105k-114k req/s**, **30%** less RAM than Go), SSE/WebSocket live views, and `wasm32` browser RPC with dev hot reload.
   - Compile-time **AlienMVC** (`exp.mvc`, **23** modules, **143** public Lean proofs in [`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean)) cuts the matched board app to **211 LOC** (**2.4x-2.5x** smaller than Go/Raw; [`bench/web/mvc/`](bench/web/mvc/README.md)).
-  - Beats Go/Node/Python on `422` SSR (**53.9k req/s**, **1.25x-2.67x**) and 50-post SSR index (**3.5k req/s**, **1.25x** Go), while trailing Bun/Node/Go on M2 JSON (`10.5k`) and M3 DB writes (`9.1k`); verified via `make test-web` and `make test-mvc`.
+  - Beats Go on **50-post SSR index** (**2.3k req/s**, **1.30x** Go / **2.73x** Raw) and Node/Python on **`422` SSR** (**31.9k req/s**, **1.62x-2.41x**), while trailing Go/Bun/Node on M2 JSON (**9.4k req/s**, **1.76x** Raw) and M3 DB writes (**6.1k req/s**); verified via `make test-web` and `make test-mvc`.
 
 **Start here:** **[Alien App Builder Guide](docs/ALIEN-APP-BUILDER-GUIDE.md)** · **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md)** · **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md)** · **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[4-Platform AlienPic MVC Sample](examples/alienpic/mvc/README.md)**
 
@@ -487,42 +492,12 @@ fun update(s: State, ev: Event): Any? {
 // Keep widget identities stable so a tap updates the label without remounting.
 fun view(s: State): Any? {
     val st = makeStyle(
-        -1L,
-        -1L,
-        0L,
-        536870911L,
-        0L,
-        536870911L,
-        16L,
-        16L,
-        16L,
-        16L,
-        16L,
-        0L,
-        1L,
-        -1L,
-        3L,
-        0L,
-        255L
+        -1L, -1L, 0L, 536870911L, 0L, 536870911L, 16L, 16L, 16L, 16L, 16L, 0L, 1L,
+        -1L, 3L, 0L, 255L
     )
     val buttonStyle = makeStyle(
-        1536L,
-        704L,
-        0L,
-        536870911L,
-        0L,
-        536870911L,
-        0L,
-        0L,
-        0L,
-        0L,
-        0L,
-        0L,
-        0L,
-        -1L,
-        0L,
-        0L,
-        255L
+        1536L, 704L, 0L, 536870911L, 0L, 536870911L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
+        -1L, 0L, 0L, 255L
     )
     return vVstack(
         1L,
@@ -630,9 +605,9 @@ def loss_and_grads(params, x, target):
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-- **Graph compile (`AMD EPYC-Genoa Processor`, `8` threads, `0` leaked handles):** Compiles graph plans **651x–17,485x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.093 ms` vs `56.0`–`1,620 ms`).
-- **GEMM & fused blocks:** Runs `256x256` GEMM **2.53x faster** (`1041` vs `411 GF/s`) and fused RMSNorm+GELU **2.36x faster** (`0.014` vs `0.033 ms`).
-- **Training & KV decode:** Runs MiniGPT training step **2.89x faster** (`1.52` vs `4.39 ms`) and GPT-2 KV decode **2.68x faster** (`0.104` vs `0.278 ms/tok`).
+- **Graph compile (AMD EPYC-Genoa Processor, 8 threads, 0 leaked handles):** Compiles graph plans **651x–17,485x faster** than PyTorch `2.15.0+cpu` (**0.027–0.093 ms** vs 56.0–1,620 ms).
+- **GEMM & fused blocks:** Runs `256x256` GEMM **2.53x faster** (**1,041 GF/s** vs 411 GF/s) and fused RMSNorm+GELU **2.36x faster** (**0.014 ms** vs 0.033 ms).
+- **Training & KV decode:** Runs MiniGPT training step **2.89x faster** (**1.52 ms** vs 4.39 ms) and GPT-2 KV decode **2.68x faster** (**0.104 ms/tok** vs 0.278 ms/tok).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 <p align="center">
@@ -779,10 +754,11 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
     } else if con.is_none() {
         os::os_exit(1, "missing ConsoleCap")
     } else {
-        let ro = os::os_step(os::os_attenuate_ro(root))?;
-        let f = os::os_step(os::os_open_at(ro, "etc/motd", 1))?;
-        let txt = os::os_step(os::os_read(f))?;
-        let _p = os::os_step(os::os_println(con, txt))?;
+        // os-let: sequential kernel requests (exits 1 on capability denial)
+        let ro = os::os_step(os::os_attenuate_ro(root));
+        let f = os::os_step(os::os_open_at(ro, "etc/motd", 1));
+        let txt = os::os_step(os::os_read(f));
+        let _p = os::os_step(os::os_println(con, txt));
         let w = os::os_try(os::os_write(f, "tamper"));
         if al_truthy(&(os::osres_ok(w))) {
             os::os_exit(2, "unexpected write on RO handle")

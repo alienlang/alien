@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 161 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 167 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -529,6 +529,100 @@ function xarFmtDelim(open, close, items, unit, trail, limit) {
     return (open + "\n" + xarFmtDelimItemsLoop(items, unit, trail, null) + close);
   } else {
     return (open + stringJoin(items, ", ") + close);
+  }
+}
+
+/** Scan bytes of a rendered token to reject whitespace, commas, semicolons, and bracket delimiters. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function xarSimpleScalarAtomLoop(s, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const cc = al_at(s, i);
+    if (((cc === 10n) ||
+      (cc === 13n) ||
+      (cc === 9n) ||
+      (cc === 32n) ||
+      (cc === 40n) ||
+      (cc === 41n) ||
+      (cc === 44n) ||
+      (cc === 59n) ||
+      (cc === 91n) ||
+      (cc === 93n) ||
+      (cc === 123n) ||
+      (cc === 125n))) {
+      return null;
+    } else {
+      return xarSimpleScalarAtomLoop(s, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** True when S is a short (1..24 byte), single-line scalar token free of delimiters and whitespace. */
+/** @param {string} s @returns {boolean} */
+function xarSimpleScalarAtomP(s) {
+  const n = al_len(s);
+  return ((n > 0n) ? ((n <= 24n) ? xarSimpleScalarAtomLoop(s, 0n, n) : null) : null);
+}
+
+/** True when every rendered item in ITEMS satisfies `xar-simple-scalar-atom-p`. */
+// local
+/** @param {XarStrList} items @returns {boolean} */
+function xarAllSimpleScalarAtomsP(items) {
+  if ((items === null)) {
+    return true;
+  } else if (al_truthy(xarSimpleScalarAtomP(head(items)))) {
+    return xarAllSimpleScalarAtomsP(tail(items));
+  } else {
+    return null;
+  }
+}
+
+/** Pack short scalar items onto indented lines up to PLIM columns per line, preserving commas and trailing-comma policy. */
+// local
+/** @param {XarStrList} items @param {string} unit @param {boolean} trail @param {bigint} plim @param {bigint} ulen @param {XarStrList} cur @param {bigint} curLen @param {XarStrList} lines @returns {string} */
+function xarFmtDelimPackedLoop(items, unit, trail, plim, ulen, cur, curLen, lines) {
+  if ((items === null)) {
+    if ((cur === null)) {
+      return bytesConcat(reverse(lines));
+    } else {
+      const lastLine = (unit + stringJoin(reverse(cur), ", ") + (al_truthy(trail) ? ",\n" : "\n"));
+      return bytesConcat(reverse(cons(lastLine, lines)));
+    }
+  } else {
+    const it = head(items);
+    const rem = tail(items);
+    const ilen = al_len(it);
+    const commaLen = (((!(rem === null)) || al_truthy(trail)) ? 1n : 0n);
+    if ((cur === null)) {
+      return xarFmtDelimPackedLoop(rem, unit, trail, plim, ulen, cons(it, null), al_wrap((ulen + ilen)), lines);
+    } else {
+      const candLen = al_wrap((curLen + al_wrap((2n + ilen))));
+      if ((al_wrap((candLen + commaLen)) <= plim)) {
+        return xarFmtDelimPackedLoop(rem, unit, trail, plim, ulen, cons(it, cur), candLen, lines);
+      } else {
+        const line = (unit + stringJoin(reverse(cur), ", ") + ",\n");
+        return xarFmtDelimPackedLoop(rem, unit, trail, plim, ulen, cons(it, null), al_wrap((ulen + ilen)), cons(line, lines));
+      }
+    }
+  }
+}
+
+/** Format OPEN + ITEMS + CLOSE like `xar-fmt-delim`, packing 4+ short scalar items onto compact wrapped lines. */
+/** @param {string} open @param {string} close @param {XarStrList} items @param {string} unit @param {boolean} trail @param {bigint} limit @returns {string} */
+function xarFmtDelimPacked(open, close, items, unit, trail, limit) {
+  if ((items === null)) {
+    return (open + close);
+  } else if (((tail(items) === null) && (stringFind(head(items), "\n", 0n) < 0n))) {
+    return (open + head(items) + close);
+  } else if ((!(al_truthy(xarListNeedsWrapP(items, al_wrap((al_len(open) + al_len(close))), limit))))) {
+    return (open + stringJoin(items, ", ") + close);
+  } else if (((xarProperListLen(items) >= 4n) && al_truthy(xarAllSimpleScalarAtomsP(items)))) {
+    const plim = ((limit > 80n) ? 80n : limit);
+    return (open + "\n" + xarFmtDelimPackedLoop(items, unit, trail, plim, al_len(unit), null, 0n, null) + close);
+  } else {
+    return (open + "\n" + xarFmtDelimItemsLoop(items, unit, trail, null) + close);
   }
 }
 
@@ -1652,6 +1746,18 @@ function xarCoreMSymSlash(raw, n) {
     return -1n;
   } else {
     return xarLastSlashLoop(raw, 0n, n, -1n);
+  }
+}
+
+/** Split an optional `alias/` qualifier from head symbol HN, returning `(values prefix bare)` with `""` when unqualified. */
+/** @param {string} hn */
+function xarBareHead(hn) {
+  const n = al_len(hn);
+  const sl = xarCoreMSymSlash(hn, n);
+  if (((sl > 0n) && (al_wrap((sl + 1n)) < n))) {
+    return [al_sub(hn, 0n, sl), al_sub(hn, al_wrap((sl + 1n)), n)];
+  } else {
+    return ["", hn];
   }
 }
 

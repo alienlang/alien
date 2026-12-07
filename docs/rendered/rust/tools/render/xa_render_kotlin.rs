@@ -715,7 +715,7 @@ fn xar_kt_render_quote_list(xs: Val, acc: Val) -> String {
         if acc.is_none() {
             "emptyList()"
         } else {
-            xar_fmt_delim("listOf(", ")", reverse(acc), "    ", None, 96)
+            xar_fmt_delim_packed("listOf(", ")", reverse(acc), "    ", None, 96)
         }
     } else if (pairp(xs) && (!(symbolp(head(xs)) && al_eq(head(xs), sym("__xa_vec_lit"))))) {
         xar_kt_render_quote_list(tail(xs), cons(xar_kt_render_quote(head(xs)), acc))
@@ -1295,7 +1295,7 @@ pub fn xar_kt_render_values_expr(vals: Val) -> String {
     } else if (n == 3) {
         concat("Triple(", head(vals), ", ", head(tail(vals)), ", ", nth(2, vals), ")")
     } else {
-        xar_fmt_delim("listOf(", ")", vals, "    ", None, 96)
+        xar_fmt_delim_packed("listOf(", ")", vals, "    ", None, 96)
     }
 }
 
@@ -1316,7 +1316,7 @@ fn xar_kt_render_qq_list(xs: Val, env: Val, stbl: Val, depth: i64, acc: Val) -> 
         if acc.is_none() {
             "emptyList()"
         } else {
-            xar_fmt_delim("listOf(", ")", reverse(acc), "    ", None, 96)
+            xar_fmt_delim_packed("listOf(", ")", reverse(acc), "    ", None, 96)
         }
     } else if pairp(xs) {
         xar_kt_render_qq_list(tail(xs), env, stbl, depth, cons(xar_kt_render_qq(head(xs), env, stbl, depth), acc))
@@ -1415,7 +1415,14 @@ fn xar_kt_render_std_builtin(hn: String, args: Val, n: i64, env: Val, stbl: Val)
     } else if (((hn == "list") || (hn == "vec") || (hn == "__xa_vec_lit")) && (n == 0)) {
         "emptyList()"
     } else if ((hn == "list") || (hn == "vec") || (hn == "__xa_vec_lit")) {
-        xar_fmt_delim("listOf(", ")", xar_kt_render_expr_list(args, env, stbl, None), "    ", None, 96)
+        xar_fmt_delim_packed(
+            "listOf(",
+            ")",
+            xar_kt_render_expr_list(args, env, stbl, None),
+            "    ",
+            None,
+            96
+        )
     } else if ((hn == "make-map") && (n == 0)) {
         "emptyMap()"
     } else if (hn == "map") {
@@ -1492,7 +1499,7 @@ fn xar_kt_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> String {
     } else if (hn == "__xar_t18b_dyn_call") {
         xar_t18b_kt_dyn_call(args, env, stbl)
     } else if ((!al_truthy(&(xar_go_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none())) {
-        xar_fmt_delim(
+        xar_fmt_delim_packed(
             concat(xar_kt_env_lookup(hn, env, stbl), "("),
             ")",
             xar_kt_render_expr_list(args, env, stbl, None),
@@ -1571,7 +1578,7 @@ fn xar_kt_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> String {
             if (!sa.is_none()) {
                 sa
             } else {
-                xar_fmt_delim(
+                xar_fmt_delim_packed(
                     concat(xar_kt_env_lookup(hn, env, stbl), "("),
                     ")",
                     xar_kt_render_expr_list(args, env, stbl, None),
@@ -1621,13 +1628,13 @@ pub fn xar_kt_render_expr(expr: Val, env: Val, stbl: Val) -> String {
         if vals.is_none() {
             "emptyList()"
         } else {
-            xar_fmt_delim("listOf(", ")", vals, "    ", None, 96)
+            xar_fmt_delim_packed("listOf(", ")", vals, "    ", None, 96)
         }
     } else if pairp(expr) {
         if symbolp(head(expr)) {
             xar_kt_render_builtin_expr(expr, env, stbl)
         } else {
-            xar_fmt_delim(
+            xar_fmt_delim_packed(
                 concat(xar_kt_wrap_recv(xar_kt_render_expr(head(expr), env, stbl)), "("),
                 ")",
                 xar_kt_render_expr_list(tail(expr), env, stbl, None),
