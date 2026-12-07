@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|survival|econ|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|ssm|ecc] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp|orbital|ssm|ecc] ...
 ;;;   orbital Pure Kepler, Lambert and zonal dynamics oracles; SHA-256 parity and 51,200 edge trials per heap mode.
+;;;   pgm     Exact HMM/CRF/tree and elimination oracles, SHA-256 parity, and 52,224 edge trials per heap mode.
 ;;;   (default: all)
 ;;;   ecc   Pure channel and storage coding oracles, exact cross-target SHA-256 parity, and 60,000 bounded edge trials per native heap mode.
 ;;;   fdtd   Pure 2D/3D Maxwell Yee + Roden-Gedney CPML + 2D Acoustic FDTD oracles, 1c/8c & AArch64 SHA-256 parity, and 56,000 hostile/wide-int trials per mode.
@@ -2916,6 +2917,22 @@
       "tests/exp_delaunay_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
       "DELAUNAY_EDGE_OK TRIALS=50000" (mem-limits 16777216 134217728 0) (list 'o2 'o2gc))))
 
+;; Compiles all PGM modules, pins the oracle transcript across targets, and bounds hostile inputs.
+(def- run-pgm ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "pgm_limits" "pgm_chain" "pgm_gaussian" "pgm_hmm" "pgm_crf" "pgm_factor"))
+    (run-reject-check repo-dir alien tmp-dir "pgm-private-limits.aln" "PGM raw limits constructor is private"
+      "(import exp.pgm_limits :as p)\n(def main () (p/make-pgmlimits 3 4))\n" "not exported")
+    (run-reject-check repo-dir alien tmp-dir "pgm-private-graph.aln" "PGM raw graph constructor is private"
+      "(import exp.pgm_factor :as f)\n(def main () (f/make-pgmgraph 1 2))\n" "not exported")
+    (run-reject-check repo-dir alien tmp-dir "pgm-private-hmm.aln" "PGM raw HMM constructor is private"
+      "(import exp.pgm_hmm :as h)\n(def main () (h/make-pgmhmm 1 2 3 4 5 6))\n" "not exported")
+    (transcript-parity repo-dir alien tmp-dir "exp_pgm" "tests/exp_pgm_hmm_crf_test.aln")
+    (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_pgm 52,224 malformed/wide-int inputs"
+      "tests/exp_pgm_hmm_crf_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
+      "PGM_EDGE_OK TRIALS=52224" (mem-limits 16777216 67108864 0) (list 'o2 'o2gc))))
+
 ;; Compile the three pure orbit modules and verify exact numerical parity and bounded malformed inputs.
 (def- run-orbital ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
@@ -5179,7 +5196,8 @@
          (t57del (if (or all-p (equal section "delaunay")) (run-delaunay repo-dir alien tmp-dir t57b) t57b))
          (t57sp (if (or all-p (equal section "spatial")) (run-spatial repo-dir alien tmp-dir t57del) t57del))
          (t57orb (if (or all-p (equal section "orbital")) (run-orbital repo-dir alien tmp-dir t57sp) t57sp))
-         (t57c (if (or all-p (equal section "ann")) (run-ann repo-dir alien tmp-dir t57orb) t57orb))
+         (t57pgm (if (or all-p (equal section "pgm")) (run-pgm repo-dir alien tmp-dir t57orb) t57orb))
+         (t57c (if (or all-p (equal section "ann")) (run-ann repo-dir alien tmp-dir t57pgm) t57pgm))
          (t57ddg (if (or all-p (equal section "ddg")) (run-ddg repo-dir alien tmp-dir t57c) t57c))
          (t57d (if (or all-p (equal section "nbody")) (run-nbody repo-dir alien tmp-dir t57ddg) t57ddg))
          (t57cone (if (or all-p (equal section "cone")) (run-cone repo-dir alien tmp-dir t57d) t57d))
@@ -5558,7 +5576,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula"))
+        "scicomp" "stiff_dae" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -5630,7 +5648,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|survival|econ|sig_stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

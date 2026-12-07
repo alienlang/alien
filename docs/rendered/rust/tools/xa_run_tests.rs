@@ -2632,6 +2632,8 @@ fn xrt_tool_shard_files(repo_root: Val) -> Val {
 // local
 fn xrt_fmt_check_bench_files() -> Val {
     vec![
+        "bench/pgm/alien_arm.aln",
+        "bench/pgm/run.aln",
         "bench/ssm/alien_arm.aln",
         "bench/ssm/run.aln",
         "bench/ecc/alien_arm.aln",
@@ -2788,6 +2790,8 @@ fn xrt_fmt_check_bench_files() -> Val {
 // local
 fn xrt_fmt_check_test_files() -> Val {
     vec![
+        "tests/exp_pgm_hmm_crf_test.aln",
+        "tests/exp_pgm_hmm_crf_edge_test.aln",
         "tests/exp_ssm_kalman_test.aln",
         "tests/exp_ssm_kalman_edge_test.aln",
         "tests/exp_ssm_kalman_review_test.aln",
@@ -3343,6 +3347,7 @@ fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-geom3d-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geom3d"]), env_s, wd, None),
         xrt_cmd_job("exp-delaunay-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["delaunay"]), env_s, wd, None),
         xrt_cmd_job("exp-orbital-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["orbital"]), env_s, wd, None),
+        xrt_cmd_job("exp-pgm-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["pgm"]), env_s, wd, None),
         xrt_cmd_job("exp-spatial-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["spatial"]), env_s, wd, None),
         xrt_cmd_job("exp-nbody-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["nbody"]), env_s, wd, None),
         xrt_cmd_job("exp-cone-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cone"]), env_s, wd, None),
