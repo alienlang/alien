@@ -5889,7 +5889,8 @@
                  (run-reject-check repo-dir alien tmp-dir "manifold-private-limits.aln" "manifold raw limits constructor is private"
                    "(import exp.manifold_mds :as m) (def main () (m/make-manifoldlimits 4 16 8))" "not exported")
                  (transcript-parity repo-dir alien tmp-dir "exp_manifold" "tests/exp_manifold_tsne_test.aln")
-                 (transcript-parity repo-dir alien tmp-dir "exp_manifold_review" "tests/exp_manifold_review_test.aln")))
+                 (transcript-parity repo-dir alien tmp-dir "exp_manifold_review" "tests/exp_manifold_review_test.aln")
+                 (transcript-parity repo-dir alien tmp-dir "exp_manifold_procrustes" "tests/exp_manifold_procrustes_degenerate_test.aln")))
          (verified (if (sh/exec-p verify) (run-manifold-air repo-dir alien tmp-dir verify mods next)
                      (progn (print "[SKIP] manifold AIR-L: alien-ir-verify not found") next)))
          (built (run-marker-check repo-dir "manifold strict edge build"
