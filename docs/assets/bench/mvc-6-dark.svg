@@ -6,29 +6,29 @@
   <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#f0f6fc">MVC: Peak Read RSS (VmHWM)</text>
   <text x="16.0" y="39.0" font-size="10" fill="#94a3b8">Max of M1/M2/M4 (MB) · Lower is better</text>
   <text x="16.0" y="58.0" font-size="10.6" font-weight="600" fill="#94a3b8">Go 1.27</text>
-  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">20.3 MB</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">18.2 MB</text>
   <rect x="16.0" y="63.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="63.5" width="33.3" height="9.5" rx="3" fill="#38bdf8"/>
+  <rect x="16.0" y="63.5" width="30.9" height="9.5" rx="3" fill="#38bdf8"/>
   <text x="16.0" y="86.0" font-size="10.6" font-weight="700" fill="#f0f6fc">AlienMVC</text>
-  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#2dd4bf">37.7 MB</text>
+  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#2dd4bf">63.9 MB</text>
   <rect x="16.0" y="91.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="91.5" width="61.8" height="9.5" rx="3" fill="#2dd4bf"/>
+  <rect x="16.0" y="91.5" width="108.7" height="9.5" rx="3" fill="#2dd4bf"/>
   <text x="16.0" y="114.0" font-size="10.6" font-weight="700" fill="#f0f6fc">Raw AlienWeb</text>
-  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#2dd4bf">57.5 MB</text>
+  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#2dd4bf">57.6 MB</text>
   <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="119.5" width="94.3" height="9.5" rx="3" fill="#5eead4"/>
+  <rect x="16.0" y="119.5" width="97.9" height="9.5" rx="3" fill="#5eead4"/>
   <text x="16.0" y="142.0" font-size="10.6" font-weight="600" fill="#94a3b8">Python 3.9 (4 procs)</text>
-  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">98.6 MB</text>
+  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">98.8 MB</text>
   <rect x="16.0" y="147.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="147.5" width="161.8" height="9.5" rx="3" fill="#818cf8"/>
+  <rect x="16.0" y="147.5" width="167.9" height="9.5" rx="3" fill="#818cf8"/>
   <text x="16.0" y="170.0" font-size="10.6" font-weight="600" fill="#94a3b8">Bun 1.3</text>
-  <text x="370.0" y="170.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">145.6 MB</text>
+  <text x="370.0" y="170.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">139.4 MB</text>
   <rect x="16.0" y="175.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="175.5" width="238.8" height="9.5" rx="3" fill="#f59e0b"/>
+  <rect x="16.0" y="175.5" width="237.1" height="9.5" rx="3" fill="#f59e0b"/>
   <text x="16.0" y="198.0" font-size="10.6" font-weight="600" fill="#94a3b8">Node.js v24</text>
-  <text x="370.0" y="198.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">215.8 MB</text>
+  <text x="370.0" y="198.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">208.2 MB</text>
   <rect x="16.0" y="203.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
   <rect x="16.0" y="203.5" width="354.0" height="9.5" rx="3" fill="#4ade80"/>
   <rect x="16.0" y="228.0" width="354.0" height="21" rx="4" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.8"/>
-  <text x="193.0" y="242.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">3.87x less RAM vs Bun · 5.73x vs Node</text>
+  <text x="193.0" y="242.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">2.18x less RAM vs Bun · 3.26x vs Node</text>
 </svg>

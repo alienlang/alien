@@ -631,46 +631,46 @@ Before deploying an AlienMVC binary to production, verify every item below:
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-6-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-6-light.svg"><img src="assets/bench/mvc-6-light.svg" alt="AlienMVC: Peak Read RSS (VmHWM)" width="390"></picture>
 </p>
 
-Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/mvc/README.md`](../bench/web/mvc/README.md), [`results.json`](../bench/web/mvc/results.json), SVG auto-generated via [`bench/web/mvc/render_svg.aln`](../bench/web/mvc/render_svg.aln)):
+Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/mvc/README.md`](../bench/web/mvc/README.md), [`results.json`](../bench/web/mvc/results.json), overview SVG [`docs/assets/alienmvc-benchmarks.svg`](assets/alienmvc-benchmarks.svg) auto-generated via [`bench/web/mvc/render_svg.aln`](../bench/web/mvc/render_svg.aln)) after **AlienMVC Phase 5** (packed typed `exp.mvc.rowpack` Reader replies, direct `html-dx-render` `defview` documents, 256 KiB worker budget, zero-copy `ascii-lower`):
 
 - **Workload & security**: 50 seeded posts + 100 comments, authenticated session cookies, 3-check Origin/Fetch-Metadata, 64-byte BREACH-masked CSRF, and HS256 Bearer JWT.
-- **Hardware & run protocol**: `W=4` workers pinned to `SERVER_CPUS=168-171`, `32` clients pinned to `CLIENT_CPUS=144-151`, `64` warmup reqs/client, `>= 2,000 ms` and `>= 8,000` validated reqs/sample, median (and `[min-max]` spread) of **5 rotated rounds** (`per-metric median across runs`).
-- **Conformance & host**: 12 requests / 28 conformance checks verified on every arm before timing (`AMD EPYC-Genoa Processor`, host 1m load `156.20 -> 244.28`).
+- **Hardware & run protocol**: `W=4` workers pinned to `SERVER_CPUS=22,28,39,168`, `32` clients pinned to `CLIENT_CPUS=9,25,124,144,163,175,186,188`, `64` warmup reqs/client, `>= 2,000 ms` and `>= 8,000` validated reqs/sample, median (and `[min-max]` spread) of **5 rotated rounds** (`per-metric median across runs`).
+- **Conformance & host**: 12 requests / 28 conformance checks verified on every arm before timing (`AMD EPYC-Genoa Processor`, host 1m load `233.55 -> 205.77`).
 
 **Headline results:**
-- **M1 SSR & M4 422 validation**: AlienMVC hits **3,497 req/s** on M1 (**2.78x** Raw AlienWeb, **1.25x** Go) and **53,903 req/s** on M4 (**1.25x** Go, **2.53x** Node.js, **2.67x** Python, matching Bun at **5.2x lower RSS**); Raw AlienWeb leads M4 at **95,180 req/s**.
-- **Code size & RSS**: **211 LOC** (**2.5x** smaller than Raw AlienWeb, **2.4x** Go, **1.9x** Bun/Node/Python) and **24.7-37.7 MB** peak read RSS (`111.0 MB` on M3 writes vs `230.6-237.3 MB` for Node/Bun/Raw AlienWeb).
-- **Where other stacks lead**: Bun leads M1 (`17,394`) and M2 (`48,502`), Go leads M3 writes (`60,344`) and lowest peak RSS (`17.7-20.3 MB` reads, `84.9 MB` writes).
+- **M1 SSR, M2 JSON API & M4 422 validation**: AlienMVC hits **2,286 req/s** on M1 (**2.73x** Raw AlienWeb, **1.30x** Go), **9,364 req/s** on M2 (**1.76x** Raw AlienWeb via Phase 5 `exp.mvc.rowpack` replies, peak `17,664 req/s`), and **31,862 req/s** on M4 (**1.62x** Node.js, **2.41x** Python, matching Bun at **5.3x lower RSS**); Raw AlienWeb leads M4 at **52,798 req/s**.
+- **Code size & RSS**: **211 LOC** (**2.5x** smaller than Raw AlienWeb, **2.4x** Go, **1.9x** Bun/Node/Python) and **25.5-28.7 MB** peak RSS on M4/M2 (`63.9 MB` on M1 with 256 KiB worker budget; `102.0 MB` on M3 writes vs `151.3-228.1 MB` for Raw AlienWeb/Bun/Node).
+- **Where other stacks lead**: Bun leads M1 (`10,630`) and M2 (`27,275`), Go leads M3 writes (`48,146`) and lowest peak RSS (`17.2-18.2 MB` reads, `65.1 MB` writes).
 
 <details>
-<summary>Full Multi-User Board MVC benchmark table (7 stacks, median of 5 rounds)</summary>
+<summary>Full Multi-User Board MVC benchmark table (6 stacks, median of 5 rounds)</summary>
 
 | Metric / Workload | AlienMVC (`exp.mvc`) | Raw AlienWeb (`exp.web`) | AlienMVC / Raw | Go 1.27.3 | Bun 1.3.11 | Node.js v24 | Python 3.9 + SQLite |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **M1: SSR Index** (req/s, min-max) | 3,497 (2.5k-4.2k) | 1,258 (1.0k-2.4k) | **2.78x** | 2,797 (2.3k-3.6k) | **17,394** (11.5k-25.8k) | 12,898 (10.9k-15.9k) | 8,377 (4.3k-9.1k) |
-| **M2: JSON REST API** (req/s, min-max) | 10,473 (8.4k-12.1k) | 12,374 (9.8k-16.7k) | 0.85x | 27,108 (24.1k-37.7k) | **48,502** (35.3k-57.3k) | 30,682 (24.3k-41.0k) | 19,588 (10.0k-22.6k) |
-| **M3: Form POST Create** (req/s, min-max) | 9,100 (8.0k-15.4k) | 21,065 (19.1k-28.5k) | 0.43x | **60,344** (41.7k-64.3k) | 14,507 (7.2k-15.6k) | 11,115 (8.2k-12.4k) | 10,794 (10.2k-12.2k) |
-| **M4: Validation `422` SSR** (req/s, min-max) | 53,903 (36.3k-59.6k) | **95,180** (49.6k-115k) | 0.57x | 43,036 (26.4k-58.9k) | 54,436 (29.7k-79.0k) | 21,301 (18.0k-22.1k) | 20,214 (17.9k-25.6k) |
-| **M4 Latency `p50` / `p99`** (us) | 466 / 3,858 | **201** / **3,071** | -- | 345 / 6,767 | 232 / 8,925 | 1,056 / 8,066 | 941 / 6,710 |
-| **Peak RSS M1 / M2 / M4** (`VmHWM`, MB) | 37.7 / 24.7 / 25.9 | 57.5 / 54.6 / 28.3 | -- | **20.3 / 17.9 / 17.7** | 145.6 / 122.8 / 134.1 | 215.8 / 191.0 / 174.0 | 98.6 / 97.9 / 98.2* |
-| **Peak RSS M3 writes** (`VmHWM`, MB) | 111.0 | 233.3 | -- | **84.9** | 237.3 | 230.6 | 98.1* |
+| **M1: SSR Index** (req/s, min-max) | 2,286 (1.8k-2.9k) | 839 (743-1.2k) | **2.73x** | 1,758 (1.2k-2.0k) | **10,630** (5.4k-18.8k) | 6,707 (3.7k-8.7k) | 4,786 (1.1k-6.7k) |
+| **M2: JSON REST API** (req/s, min-max) | 9,364 (5.2k-17.7k) | 5,315 (2.8k-10.2k) | **1.76x** | 15,207 (9.2k-21.1k) | **27,275** (21.1k-42.1k) | 22,355 (10.6k-43.7k) | 11,589 (8.0k-13.1k) |
+| **M3: Form POST Create** (req/s, min-max) | 6,132 (5.6k-8.4k) | 16,514 (9.8k-19.1k) | 0.37x | **48,146** (25.4k-63.1k) | 10,422 (9.0k-12.2k) | 10,920 (4.6k-11.4k) | 10,227 (8.0k-11.8k) |
+| **M4: Validation `422` SSR** (req/s, min-max) | 31,862 (17.3k-43.6k) | **52,798** (37.7k-74.1k) | 0.60x | 37,465 (19.6k-63.2k) | 32,351 (25.7k-54.8k) | 19,713 (8.2k-22.5k) | 13,238 (9.2k-24.1k) |
+| **M4 Latency `p50` / `p99`** (us) | 562 / 8,864 | **230** / **7,310** | -- | 314 / 9,658 | 259 / 16,481 | 1,033 / 11,853 | 1,460 / 17,475 |
+| **Peak RSS M1 / M2 / M4** (`VmHWM`, MB) | 63.9 / 28.7 / 25.5 | 57.6 / 34.7 / 25.9 | -- | **18.2 / 17.3 / 17.2** | 139.4 / 117.9 / 136.4 | 208.2 / 183.9 / 176.4 | 98.8 / 97.9 / 98.3* |
+| **Peak RSS M3 writes** (`VmHWM`, MB) | 102.0 | 151.3 | -- | **65.1** | 206.8 | 228.1 | 98.3* |
 | **Matched Bench App LOC** (`wc -l`) | **211** | 530 | **2.5x smaller** | 509 (2.4x) | 396 (1.9x) | 396 (1.9x) | 393 (1.9x) |
-| **Cold Compile** (`results.json`) | 8,945 ms | 3,834 ms | -- | 1,264 ms | n/a | n/a | n/a |
+| **Cold Compile** (`results.json`) | 20,256 ms | 15,514 ms | -- | 3,568 ms | n/a | n/a | n/a |
 
 </details>
 
 **Methodology notes:**
 - `*` Python sums 4 worker processes (`VmHWM` is an upper bound due to shared CoW pages).
 - **Per-arm storage & cookies**: AlienMVC and Raw AlienWeb run full MVCC transactions (`exp.db.store`) + ChaCha20-Poly1305 AEAD; Go uses `sync.RWMutex` slices + AES-256-GCM; Bun and Node.js use `worker_threads` + AES-256-GCM; Python uses SQLite WAL (`synchronous=OFF`) + stdlib SHA-256-CTR + HMAC-SHA256.
-- **Response sizes & reuse**: see [`bench/web/mvc/README.md`](../bench/web/mvc/README.md) for exact response body sizes (`20,201 B` M1, `7,134-8,134 B` M2, `625-678 B` M4) and reconnect counts (`0` on M1/M2; `99.92%-99.97%` reuse on M3/M4 under the 1,000-req connection cap).
-- **`SafeHtmlBuilder` microbenchmark**: `defview` M1 runs at `79.0 us/page` (`12,659 pages/s`) vs `deferred TablePage` at `13.8 us/page` (`72,528 pages/s`).
+- **Response sizes & reuse**: see [`bench/web/mvc/README.md`](../bench/web/mvc/README.md) for exact response body sizes (`20,201 B` M1, `7,134-8,134 B` M2, `625-678 B` M4) and reconnect counts (`0` on M1/M3; `99.91%-99.97%` reuse on M2/M4 under the 1,000-req connection cap).
+- **`SafeHtmlBuilder` microbenchmark**: Phase 5 direct `html-dx-render` `defview` M1 runs at **`51.0 us/page`** (`min 47.2 us`, `19,601 pages/s`) vs `deferred TablePage` at `17.9 us/page` (`55,785 pages/s`) and `HtmlNode` tree at `61.6 us/page` (`16,222 pages/s`).
 
 ### Key Takeaways & Remaining Optimization Headroom
 
-- **SSR & validation throughput**:
-  - AlienMVC beats **Go** on both M1 (`3,497` vs `2,797 req/s`, 1.25x) and M4 (`53,903` vs `43,036 req/s`, 1.25x), beats **Node.js** (2.53x) and **Python** (2.67x) on M4, and matches **Bun** on M4 (`53.9k` vs `54.4k`) at **5.2x lower RSS** (`25.9` vs `134.1 MB`).
-  - Raw AlienWeb leads all six stacks on M4 at **95,180 req/s** (`201 us` p50).
+- **SSR, JSON API & validation throughput**:
+  - AlienMVC beats **Raw AlienWeb** on both M1 (`2,286` vs `839 req/s`, **2.73x**) and M2 (`9,364` vs `5,315 req/s`, **1.76x**), beats **Go** on M1 (`1.30x`), beats **Node.js** (**1.62x**) and **Python** (**2.41x**) on M4, and matches **Bun** on M4 (`31.9k` vs `32.4k`) at **5.3x lower RSS** (`25.5` vs `136.4 MB`).
+  - Raw AlienWeb leads all six stacks on M4 at **52,798 req/s** (`230 us` p50).
 - **Memory footprint**:
-  - Go achieves the lowest peak RSS across all four workloads (`17.7-20.3 MB` on reads, `84.9 MB` on M3 writes).
-  - AlienMVC is second-lowest on M1/M2/M4 (`24.7-37.7 MB`) and stays less than half of Raw AlienWeb (`233.3 MB`), Node.js (`230.6 MB`), and Bun (`237.3 MB`) on M3 writes (`111.0 MB`) thanks to bounded per-connection worker actor retirement.
-- **Remaining headroom**: cross-actor `DbRow` / HAMT message copies on M1/M2 reads and `row-ver` CAS + uniqueness checks on M3 writes account for the remaining gap vs. Raw AlienWeb on M2 (`0.85x`), M3 (`0.43x`), and M4 (`0.57x`) and vs. Bun/Node on M1/M2.
+  - Go achieves the lowest peak RSS across all four workloads (`17.2-18.2 MB` on reads, `65.1 MB` on M3 writes).
+  - AlienMVC is second-lowest on M2 (`28.7 MB`) and M4 (`25.5 MB`), stays `2.2x-3.3x` below Bun/Node on M1 (`63.9 MB`), and stays well below Raw AlienWeb (`151.3 MB`), Bun (`206.8 MB`), and Node.js (`228.1 MB`) on M3 writes (`102.0 MB`) thanks to bounded per-connection worker actor retirement.
+- **Remaining headroom**: AlienMVC ranks 4th of 6 on M1, 5th of 6 on M2 (per-round AlienMVC/Raw `0.92x-2.86x`), 6th of 6 on M3 (`0.37x` Raw, down from `0.43x` previously), and 4th of 6 on M4 (`0.60x` Raw, per-round `0.33x-0.88x`, matching Bun at `5.3x` lower RSS). Vectorized HTML escape scanning on adversarial datasets (`51.0 us/page` `defview` M1) and `row-ver` CAS + uniqueness checks on M3 writes remain the main optimization targets.
