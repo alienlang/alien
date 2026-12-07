@@ -14,11 +14,21 @@
     coalesce-seq-txn-ops
     pad20-nonneg job-q-key stamp-row-pk other-pk-in-rows-p
     check-uniques-staged apply-txn-ops apply-delta-to-snap
-    flush-group-seqs group-seq-cur)
+    flush-group-seqs group-seq-cur
+    unindexed-table-p stage-unindexed-auto-puts
+    job-lease-error job-deadline-ms job-backoff-ms move-job-to-dlq find-actionable-job claim-next-loop check-job-fence del-rows-loop
+    find-col-idx-pub find-idx-for-col-pub find-ord-fk-idx-pub txn-alloc-seq-pub blob-gen-current-pub
+    pack-groups-pub! unpack-groups-pub
+    pack-rows-chunks pack-groups-chunks
+    dec-packed-opt-pub dec-packed-list-pub dec-packed-groups-pub dec-packed-map-pub
+    dec-packed-list-chunks-pub dec-packed-groups-chunks-pub dec-packed-map-chunks-pub)
 
   (import result :as res)
   (import exp.db.types :as dbt)
   (import exp.db.store :as st)
+  (import exp.db.btree :as bt)
+  (import exp.mvc.rowpack :as rp)
+  (import exp.mvc.core :as core)
 
   ;; Bounded cache of pre-chunked packed replies valid solely at exact snapshot tx-id.
   (struct ReadCache
@@ -131,13 +141,25 @@
            (k (push-pks! sb0 pks (CACHE-MAX-KEY-PKS))))
       (if (null k) "" k)))
 
+  ;; End value hi iff pks is a contiguous ascending range [want..hi] of length <= rem, else -1.
+  (def- contiguous-range-end ((pks (list i64)) (want i64) (rem i64)) -> i64
+    (cond
+      ((null pks) (fx- want 1))
+      ((or (fx<= rem 0) (not (fx= (car pks) want))) -1)
+      (t (contiguous-range-end (cdr pks) (fx+ want 1) (fx- rem 1)))))
+
   ;; Canonical cache key for SubPreloadByFk(ctid, fk-spec, pks, lim), or "" if pks exceeds the key cap.
+  ;; Uses a compact range key "R:<lo>:<hi>" when pks is contiguous (100% of paginated views).
   (def read-cache-key-preload-fk ((ctid i64) (fk-spec str) (pks (list i64)) (lim i64)) -> str
-    (let* (((sb0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-new 256) "F:") ctid))
+    (let* ((lo (if (null pks) 0 (car pks)))
+           (hi (if (or (null pks) (null (cdr pks))) -1 (contiguous-range-end (cdr pks) (fx+ lo 1) (fx- (CACHE-MAX-KEY-PKS) 1))))
+           ((sb0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-new (if (fx>= hi lo) 64 256)) "F:") ctid))
            ((sb1 !strbuf) (push-len-str! sb0 fk-spec))
-           ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! sb1 58) lim))
-           (k (push-pks! sb2 pks (CACHE-MAX-KEY-PKS))))
-      (if (null k) "" k)))
+           ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! sb1 58) lim)))
+      (if (fx>= hi lo)
+        (strbuf-to-str (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb2 ":R:") lo) 58) hi))
+        (let ((k (push-pks! sb2 pks (CACHE-MAX-KEY-PKS))))
+          (if (null k) "" k)))))
 
   ;; Canonical cache key for SubIndexEq(tid, ix, val, lim), or "" if val is non-cacheable.
   (def read-cache-key-index-eq ((tid i64) (ix str) (val dbt/DbVal) (lim i64)) -> str
@@ -355,4 +377,431 @@
       (if (not (null hit)) hit
         (match (st/db-snap-get (st/dbtxn-staging-snap tx) seq-tid sid)
           ((res/Ok r) (val-i64 (at (dbt/dbrow-vals r) 1)))
-          ((res/Err _) 0))))))
+          ((res/Err _) 0)))))
+  ;; True iff table tid exists in snap and has zero secondary indexes (eligible for bulk unindexed staging).
+  (def unindexed-table-p ((snap st/DbSnap) (tid i64)) -> bool
+    (match (st/db-table-by-id snap tid)
+      ((res/Ok td) (null (dbt/tableschema-indexes (st/tabledata-schema td))))
+      ((res/Err _) nil)))
+
+  ;; True iff every DbVal in vs[i..n) is finite (matching exp.db.store/db-txn-put validation).
+  (def- row-vals-finite-p ((vs (vec dbt/DbVal)) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((ok (match (at vs i) ((dbt/DbReal r) (dbt/db-f64-finite-p r)) (_ t))))
+        (and ok (row-vals-finite-p vs (fx+ i 1) n)))))
+
+  ;; Bulk-stage a list of auto-PK row inserts into unindexed table tid with ONE TableData and ONE DbSnap rebuild.
+  ;; Returns (Ok (vec next-tx next-seq allocated-pks-in-order)) or (Err DbErr) if any row violates arity/pk/float rules.
+  (def- unindexed-puts-loop ((tid i64) (ncols i64) (batch (list dbt/DbRow)) (cur-seq i64)
+                             (rows (map i64 dbt/DbRow)) (pk-ord bt/OrdTree)
+                             (ops (list st/TxnOp)) (pks-rev (list i64)))
+      -> (res/Result (tuple (map i64 dbt/DbRow) bt/OrdTree (list st/TxnOp) i64 (list i64)) dbt/DbErr)
+    (if (null batch)
+      (res/Ok (vec rows pk-ord ops cur-seq (reverse pks-rev)))
+      (let* ((pk (fx+ cur-seq 1))
+             (row0 (car batch))
+             (vs0 (dbt/dbrow-vals row0)))
+        (cond
+          ((not (fx= (len vs0) ncols))
+           (res/Err (dbt/DbErrConstraint (cat "row arity mismatch: expected " (str ncols) " got " (str (len vs0))))))
+          ((not (row-vals-finite-p vs0 0 ncols))
+           (res/Err (dbt/DbErrConstraint "non-finite float rejected on row write")))
+          ((has rows pk)
+           (res/Err (dbt/DbErrConflict (cat "auto-pk collision: row already exists pk=" (str pk)))))
+          (t
+           (let ((r1 (stamp-row-pk row0 pk)))
+             (unindexed-puts-loop tid ncols (cdr batch) pk
+               (put rows pk r1) (bt/ord-insert pk-ord (dbt/DbInt pk) pk)
+               (cons (st/TxnPut tid pk r1) ops) (cons pk pks-rev))))))))
+
+  ;; Commit a homogeneous run of auto-PK inserts into unindexed table tid on tx in ONE TableData/DbSnap update.
+  (def stage-unindexed-auto-puts ((tx st/DbTxn) (tid i64) (cur-seq i64) (batch (list dbt/DbRow)))
+      -> (res/Result (tuple st/DbTxn i64 (list i64)) dbt/DbErr)
+    (if (not (fx= (st/dbtxn-lease-id tx) 0))
+      (res/Err (dbt/DbErrUnsupported "bulk unindexed staging requires lease-id 0"))
+      (let ((snap (st/dbtxn-staging-snap tx)))
+      (match (st/db-table-by-id snap tid)
+        ((res/Err e) (res/Err e))
+        ((res/Ok td)
+         (let* ((sc (st/tabledata-schema td))
+                (ncols (len (dbt/tableschema-cols sc))))
+           (if (not (null (dbt/tableschema-indexes sc)))
+             (res/Err (dbt/DbErrUnsupported "table has secondary indexes"))
+             (match (unindexed-puts-loop tid ncols batch cur-seq
+                      (st/tabledata-rows td) (st/tabledata-pk-ord td) (st/dbtxn-ops tx) nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok tup)
+                (let* ((td2 (st/make-tabledata sc (at tup 0) (st/tabledata-hash-idxs td) (st/tabledata-ord-idxs td)
+                              (at tup 1) (map) ncols nil))
+                       (s2 (st/make-dbsnap (st/dbsnap-db-uuid snap) (st/dbsnap-tx-id snap) (st/dbsnap-lsn snap)
+                             (put (st/dbsnap-tables snap) tid td2) (st/dbsnap-name-to-id snap)))
+                       (tx2 (st/make-dbtxn (st/dbtxn-base-snap tx) s2 (at tup 2) (st/dbtxn-touched-keys tx)
+                              (st/dbtxn-touched-tables tx) (st/dbtxn-lease-id tx) (st/dbtxn-lease-deadline tx))))
+                  (res/Ok (vec tx2 (at tup 3) (at tup 4)))))))))))))
+
+  ;; Extract string payload from a DbVal, defaulting to "" for non-text values.
+  (def- val-str ((v dbt/DbVal)) -> str
+    (match v ((dbt/DbText s) s) (_ "")))
+
+  ;; Shared claim, renew and idle-claim diagnostic, or nil when the lease is valid.
+  (def job-lease-error ((now-ms i64) (lease-ms i64) (max-lease-ms i64)) -> (? str)
+    (cond
+      ((or (fx< lease-ms 1) (fx> lease-ms max-lease-ms)) "lease-ms must be in 1..1099511627776")
+      ((or (fx< now-ms 0) (fx> lease-ms (fx- (dbt/DB-I61-MAX) now-ms))) "lease-until out of range for the writer clock")
+      (t nil)))
+
+  ;; Deadline now-ms + delta-ms (delta-ms >= 0), saturating at DB-I61-MAX instead of wrapping negative.
+  (def job-deadline-ms ((now-ms i64) (delta-ms i64)) -> i64
+    (if (and (fx>= now-ms 0) (fx> delta-ms (fx- (dbt/DB-I61-MAX) now-ms))) (dbt/DB-I61-MAX) (fx+ now-ms delta-ms)))
+
+  ;; Exponential retry backoff in milliseconds capped at 300000 ms.
+  (def job-backoff-ms ((base i64) (attempts i64)) -> i64
+    (let ((b (if (fx< base 1) 100 base)))
+      (if (fx>= attempts 20) 300000
+        (let ((d (fx* b (fxshl 1 attempts)))) (if (or (fx<= d 0) (fx> d 300000)) 300000 d)))))
+
+  ;; Archive a job row from tbl-jobs to tbl-dlq atomically inside tx.
+  (def move-job-to-dlq ((tx st/DbTxn) (tbl-jobs i64) (tbl-dlq i64) (row dbt/DbRow) (now-ms i64) (err-msg str))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((vs (dbt/dbrow-vals row)) (jid (dbt/dbrow-pk row))
+           (dlq (dbt/make-dbrow jid (vec (dbt/DbInt jid) (at vs 1) (at vs 2) (at vs 3)
+                                      (at vs 5) (dbt/DbInt now-ms) (dbt/DbText err-msg)))))
+      (res/result-and-then (st/db-txn-put tx tbl-dlq dlq)
+        (lambda ((t2 st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-del t2 tbl-jobs jid)))))
+
+  ;; Millisecond at which a claimable row became actionable: run-at (col 8) or lease-until + 1 (col 9).
+  (def- job-actionable-ms ((row dbt/DbRow) (col i64) (bump i64)) -> i64
+    (let ((v (val-i64 (at (dbt/dbrow-vals row) col)))) (fx+ (if (fx< v 0) 0 v) bump)))
+
+  ;; O(log N) per-queue composite index lookup for the earliest due pending job or expired running lease.
+  (def find-actionable-job ((snap st/DbSnap) (tbl-jobs i64) (queue str) (now-ms i64)) -> (? dbt/DbRow)
+    (if (or (fx= (len queue) 0) (fx>= (bytes-find-byte queue 0 124) 0))
+      nil
+      (let* ((lo (dbt/DbText (cat queue "|00000000000000000000")))
+             (due-rows (if (fx>= now-ms 0)
+                         (st/db-index-range snap tbl-jobs "_mvc_jobs_q_due" lo (dbt/DbText (job-q-key queue now-ms)) 1)
+                         nil))
+             (exp-rows (if (fx> now-ms 0)
+                         (st/db-index-range snap tbl-jobs "_mvc_jobs_q_exp" lo (dbt/DbText (job-q-key queue (fx- now-ms 1))) 1)
+                         nil)))
+        (cond
+          ((null exp-rows) (if (null due-rows) nil (car due-rows)))
+          ((null due-rows) (car exp-rows))
+          ((fx< (job-actionable-ms (car due-rows) 8 0) (job-actionable-ms (car exp-rows) 9 1)) (car due-rows))
+          (t (car exp-rows))))))
+
+  ;; Claim next actionable job inside tx, archiving any exhausted expired jobs to DLQ atomically.
+  (def claim-next-loop ((tx st/DbTxn) (tbl-jobs i64) (tbl-dlq i64) (queue str) (now-ms i64) (lease-ms i64) (dlq i64))
+      -> (res/Result (tuple st/DbTxn (? dbt/DbRow) i64) dbt/DbErr)
+    (let ((hit (find-actionable-job (st/dbtxn-staging-snap tx) tbl-jobs queue now-ms)))
+      (if (null hit)
+        (res/Ok (vec tx nil dlq))
+        (let* ((vs (dbt/dbrow-vals hit))
+               (att (val-i64 (at vs 5))) (ma (val-i64 (at vs 6)))
+               (ep (val-i64 (at vs 7))) (lerr (val-str (at vs 11))))
+          (if (fx>= att ma)
+            (let ((why (if (equal lerr "") "lease expired at max-attempts" lerr)))
+              (match (move-job-to-dlq tx tbl-jobs tbl-dlq hit now-ms why)
+                ((res/Err e) (res/Err e))
+                ((res/Ok t2) (claim-next-loop t2 tbl-jobs tbl-dlq queue now-ms lease-ms (fx+ dlq 1)))))
+            (let* ((until (fx+ now-ms lease-ms))
+                   (vs1 (put (put (put (put (put (put vs 5 (dbt/DbInt (fx+ att 1)))
+                                                 7 (dbt/DbInt (fx+ ep 1)))
+                                            9 (dbt/DbInt until))
+                                       10 (dbt/DbText "running"))
+                                  12 (dbt/DbText ""))
+                             13 (dbt/DbText (job-q-key queue until))))
+                   (nr (dbt/make-dbrow (dbt/dbrow-pk hit) vs1)))
+              (res/result-map (st/db-txn-put tx tbl-jobs nr)
+                (lambda ((t2 st/DbTxn)) -> (tuple st/DbTxn (? dbt/DbRow) i64) (vec t2 nr dlq)))))))))
+
+  ;; Verify running job fence token and lease deadline before mutating a leased job row.
+  (def check-job-fence ((tx st/DbTxn) (tbl-jobs i64) (jid i64) (expected-ep i64) (now-ms i64))
+      -> (res/Result dbt/DbRow dbt/DbErr)
+    (match (st/db-snap-get (st/dbtxn-staging-snap tx) tbl-jobs jid)
+      ((res/Err _) (res/Err (dbt/DbErrNotFound (cat "job not found: " (str jid)))))
+      ((res/Ok row)
+       (let ((vs (dbt/dbrow-vals row)))
+         (if (and (equal (val-str (at vs 10)) "running") (fx= (val-i64 (at vs 7)) expected-ep)
+                  (fx<= now-ms (val-i64 (at vs 9))))
+           (res/Ok row)
+           (res/Err (dbt/DbErrConflict "job lease fenced or expired")))))))
+
+  ;; Delete all rows in list from table tid inside tx, returning (next-tx . deleted-count).
+  (def del-rows-loop ((tx st/DbTxn) (tid i64) (rows (list dbt/DbRow)) (cnt i64))
+      -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (if (null rows)
+      (res/Ok (cons tx cnt))
+      (res/result-and-then (st/db-txn-del tx tid (dbt/dbrow-pk (car rows)))
+        (lambda ((t2 st/DbTxn)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+          (del-rows-loop t2 tid (cdr rows) (fx+ cnt 1))))))
+
+  ;; Exported zero-based column index lookup by name in cols, or -1.
+  (def find-col-idx-pub ((cols (list dbt/ColDef)) (name str) (i i64)) -> i64
+    (find-col-idx cols name i))
+
+  ;; Return index name matching column cname in idxs, or nil.
+  (def find-idx-for-col-pub ((idxs (list dbt/IndexDef)) (cname str)) -> (? str)
+    (cond ((null idxs) nil) ((equal (dbt/indexdef-col (car idxs)) cname) (dbt/indexdef-name (car idxs))) (t (find-idx-for-col-pub (cdr idxs) cname))))
+
+  ;; Exported ordered FK index name lookup by column name.
+  (def find-ord-fk-idx-pub ((idxs (list dbt/IndexDef)) (fk-col str)) -> (? str)
+    (find-ord-fk-idx idxs fk-col))
+
+  ;; Increment and persist monotonic sequence counter for seq-id in table seq-tid.
+  (def txn-alloc-seq-pub ((tx st/DbTxn) (seq-tid i64) (seq-id i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let* ((cur (match (st/db-snap-get (st/dbtxn-staging-snap tx) seq-tid seq-id)
+                  ((res/Ok r) (val-i64 (at (dbt/dbrow-vals r) 1)))
+                  ((res/Err _) 0)))
+           (nxt (fx+ cur 1))
+           (row (dbt/make-dbrow seq-id (vec (dbt/DbInt seq-id) (dbt/DbInt nxt)))))
+      (res/result-map (st/db-txn-put tx seq-tid row)
+        (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 nxt)))))
+
+  ;; Read current blob generation counter for tenant row pk in table tid (0 when absent).
+  (def blob-gen-current-pub ((tx st/DbTxn) (tid i64) (pk i64)) -> (res/Result i64 dbt/DbErr)
+    (match (st/db-snap-get (st/dbtxn-staging-snap tx) tid pk)
+      ((res/Ok row) (match (at (dbt/dbrow-vals row) 1)
+                      ((dbt/DbInt n) (res/Ok n)) (_ (res/Err (dbt/DbErrConstraint "invalid blob counter")))))
+      ((res/Err (dbt/DbErrNotFound _)) (res/Ok 0))
+      ((res/Err e) (res/Err e))))
+
+  ;; Append (i64 key, u32-counted rows) groups for keys ks into sb.
+  (def pack-groups-pub! ((sb !strbuf) (g (map i64 (list dbt/DbRow))) (ks (list i64))) -> !strbuf
+    (if (null ks) sb
+      (let ((k (car ks)))
+        (pack-groups-pub! (rp/rowpack-push-rows! (strbuf-push-u64! sb k) (get-or g k nil)) g (cdr ks)))))
+
+  ;; Decode k packed (i64 key, u32-counted rows) groups at p into acc, returning (acc . next-off).
+  (def unpack-groups-pub ((s str) (p i64) (k i64) (acc (map i64 (list dbt/DbRow))))
+      -> (res/Result (pair (map i64 (list dbt/DbRow)) i64) str)
+    (cond
+      ((fx<= k 0) (res/Ok (cons acc p)))
+      ((not (rp/rowpack-i64-ok s p)) (res/Err "mvc: truncated packed group key"))
+      (t (match (rp/rowpack-read-rows s (fx+ p 8))
+           ((res/Err m) (res/Err m))
+           ((res/Ok pr) (unpack-groups-pub s (cdr pr) (fx- k 1) (put acc (bytes-i64-at s p) (car pr))))))))
+
+  ;; Finalize one whole-row chunk buffer [u32=1, u8=2, u32=cnt, rows...] by patching count at offset 5.
+  (def- finish-row-chunk ((cnt i64) (rows-rev (list dbt/DbRow))) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 4096) 1) 2) cnt)))
+      (strbuf-to-str (push-rows-rev-loop! sb0 (reverse rows-rev)))))
+
+  ;; Push rows in order into sb.
+  (def- push-rows-rev-loop! ((sb !strbuf) (rs (list dbt/DbRow))) -> !strbuf
+    (if (null rs) sb (push-rows-rev-loop! (rp/rowpack-push-row! sb (car rs)) (cdr rs))))
+
+  ;; Conservative encoded byte size of one DbRow for chunk boundary packing.
+  (def- est-val-sz ((v dbt/DbVal)) -> i64
+    (match v ((dbt/DbText s) (fx+ 5 (len s))) ((dbt/DbBytes s) (fx+ 5 (len s))) ((dbt/DbNull) 1) ((dbt/DbBool _) 2) (_ 9)))
+
+  ;; Sum encoded column sizes vs[i..n).
+  (def- est-vals-sz ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (est-vals-sz vs (fx+ i 1) n (fx+ acc (est-val-sz (at vs i))))))
+
+  ;; Estimated encoded byte size of row r for chunk sizing.
+  (def- est-row-sz ((r dbt/DbRow)) -> i64
+    (let* ((vs (dbt/dbrow-vals r)) (n (len vs)))
+      (fx+ (fx+ 16 (fx* 4 n)) (est-vals-sz vs 0 n 0))))
+
+  ;; Pack rows into self-contained kind-2 whole-row chunks (<= max-b bytes each whenever a single row fits).
+  (def- pack-rows-chunks-loop ((rs (list dbt/DbRow)) (max-b i64) (cur-sz i64) (cur-cnt i64)
+                               (cur (list dbt/DbRow)) (acc (list str))) -> (list str)
+    (if (null rs)
+      (if (fx= cur-cnt 0)
+        (if (null acc) (list (finish-row-chunk 0 nil)) (reverse acc))
+        (reverse (cons (finish-row-chunk cur-cnt cur) acc)))
+      (let* ((r (car rs)) (rsz (est-row-sz r)))
+        (if (and (fx> cur-cnt 0) (fx> (fx+ cur-sz rsz) max-b))
+          (pack-rows-chunks-loop (cdr rs) max-b (fx+ 9 rsz) 1 (list r) (cons (finish-row-chunk cur-cnt cur) acc))
+          (pack-rows-chunks-loop (cdr rs) max-b (fx+ cur-sz rsz) (fx+ cur-cnt 1) (cons r cur) acc)))))
+
+  ;; Pack a row list into whole-row kind-2 chunks (<= max-b bytes each), returning (chunks . total-bytes).
+  (def pack-rows-chunks ((rs (list dbt/DbRow)) (max-b i64)) -> (pair (list str) i64)
+    (let ((cs (pack-rows-chunks-loop rs max-b 9 0 nil nil)))
+      (cons cs (sum-chunk-lens cs 0))))
+
+  ;; Sum byte lengths of chunk strings.
+  (def- sum-chunk-lens ((cs (list str)) (acc i64)) -> i64
+    (if (null cs) acc (sum-chunk-lens (cdr cs) (fx+ acc (len (car cs))))))
+
+  ;; Total encoded byte size of one (key, rows) group.
+  (def- est-group-sz ((rs (list dbt/DbRow)) (acc i64)) -> i64
+    (if (null rs) acc (est-group-sz (cdr rs) (fx+ acc (est-row-sz (car rs))))))
+
+  ;; Finalize one whole-group kind-4 chunk [u32=1, u8=4, u32=ngroups, (i64 k, u32 nrows, rows...)...].
+  (def- finish-group-chunk ((g (map i64 (list dbt/DbRow))) (ks-rev (list i64)) (cnt i64)) -> str
+    (let (((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 4096) 1) 4) cnt)))
+      (strbuf-to-str (pack-groups-pub! sb0 g (reverse ks-rev)))))
+
+  ;; Partition grouped rows g over keys ks into self-contained kind-4 whole-group chunks (<= max-b bytes each).
+  (def- pack-groups-chunks-loop ((g (map i64 (list dbt/DbRow))) (ks (list i64)) (max-b i64)
+                                 (cur-sz i64) (cur-cnt i64) (cur-ks (list i64)) (acc (list str))) -> (list str)
+    (if (null ks)
+      (if (fx= cur-cnt 0)
+        (if (null acc) (list (finish-group-chunk g nil 0)) (reverse acc))
+        (reverse (cons (finish-group-chunk g cur-ks cur-cnt) acc)))
+      (let* ((k (car ks)) (gsz (est-group-sz (get-or g k nil) 12)))
+        (if (and (fx> cur-cnt 0) (fx> (fx+ cur-sz gsz) max-b))
+          (pack-groups-chunks-loop g (cdr ks) max-b (fx+ 9 gsz) 1 (list k) (cons (finish-group-chunk g cur-ks cur-cnt) acc))
+          (pack-groups-chunks-loop g (cdr ks) max-b (fx+ cur-sz gsz) (fx+ cur-cnt 1) (cons k cur-ks) acc)))))
+
+  ;; Pack grouped rows g into whole-group kind-4 chunks (<= max-b bytes each), returning (chunks . total-bytes).
+  (def pack-groups-chunks ((g (map i64 (list dbt/DbRow))) (max-b i64)) -> (pair (list str) i64)
+    (let ((cs (pack-groups-chunks-loop g (map-keys g) max-b 9 0 nil nil)))
+      (cons cs (sum-chunk-lens cs 0))))
+
+  ;; Kind byte of the single ReadSubVal of a packed reply: -1 for a valid empty reply (exactly a zero u32 count), -2
+  ;; for a truncated or malformed one (kinds 2 and 4 also need their u32 count inside s).
+  (def- packed-kind ((s str)) -> i64
+    (cond
+      ((fx< (len s) 4) -2)
+      ((fx= (bytes-u32-at s 0) 0) (if (fx= (len s) 4) -1 -2))
+      ((or (not (fx= (bytes-u32-at s 0) 1)) (fx< (len s) 5)) -2)
+      (t (let ((k (byte s 4))) (if (and (or (fx= k 2) (fx= k 4)) (fx< (len s) 9)) -2 k)))))
+
+  ;; End offset of the packed row at p when it advances strictly and stays inside s (p < end <= len(s)), else -1, so a
+  ;; corrupt end offset can never stall, rewind or overrun a row walk.
+  (def- packed-row-end ((s str) (p i64)) -> i64
+    (if (or (fx< p 0) (fx> (fx+ p 16) (len s))) -1
+      (let ((e (bytes-u32-at s (fx+ p 12)))) (if (and (fx> e p) (fx<= e (len s))) e -1))))
+
+  ;; Typed-decode k consecutive packed rows at p with dec, in order, returning them with the offset just past them.
+  (def- (dec-packed-rows a !e) ((s str) (p i64) (k i64) (dec (fn (str i64) (res/Result a str) !e)) (acc (list a)))
+      -> (res/Result (pair (list a) i64) core/RepoErr) !e
+    (if (fx<= k 0) (res/Ok (cons (reverse acc) p))
+      (let ((e (packed-row-end s p)))
+        (if (fx< e 0) (res/Err (core/RepoErrInternal "truncated packed row"))
+          (match (funcall dec s p)
+            ((res/Err m) (res/Err (core/RepoErrDecode m)))
+            ((res/Ok v) (dec-packed-rows s e (fx- k 1) dec (cons v acc))))))))
+
+  ;; Typed-decode a packed optional-row reply (kind 0 none, 1 row), failing NotFound on none.
+  (def (dec-packed-opt-pub a !e) ((r (res/Result str core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)) (name str))
+      -> (res/Result a core/RepoErr) !e
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok s)
+       (case (packed-kind s)
+         (0 (res/Err (core/RepoErrNotFound (cat name " not found"))))
+         (1 (match (funcall dec s 5) ((res/Ok v) (res/Ok v)) ((res/Err m) (res/Err (core/RepoErrDecode m)))))
+         (else (res/Err (core/RepoErrInternal "bad opt row")))))))
+
+  ;; Typed-decode a packed row-list reply (kind 2) in order.
+  (def (dec-packed-list-pub a !e) ((r (res/Result str core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)))
+      -> (res/Result (list a) core/RepoErr) !e
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok s)
+       (if (not (fx= (packed-kind s) 2)) (res/Err (core/RepoErrInternal "bad rows"))
+         (match (dec-packed-rows s 9 (bytes-u32-at s 5) dec nil) ((res/Ok pr) (res/Ok (car pr))) ((res/Err e) (res/Err e)))))))
+
+  ;; Typed-decode k packed (i64 key, u32-counted rows) groups at p into an in-place affine !map (zero intermediate map copies).
+  (def- (dec-packed-groups a !e) ((s str) (p i64) (k i64) (dec (fn (str i64) (res/Result a str) !e)) (acc (!map i64 (list a))))
+      -> (res/Result (map i64 (list a)) core/RepoErr) !e
+    (cond
+      ((fx<= k 0) (res/Ok acc))
+      ((or (fx> (fx+ p 12) (len s)) (not (rp/rowpack-i64-ok s p))) (res/Err (core/RepoErrInternal "truncated packed group")))
+      (t (match (dec-packed-rows s (fx+ p 12) (bytes-u32-at s (fx+ p 8)) dec nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr) (dec-packed-groups s (cdr pr) (fx- k 1) dec (put acc (bytes-i64-at s p) (car pr))))))))
+
+  ;; Typed-decode a packed grouped-rows reply (kind 4). Only an exact empty reply decodes to an empty map; a truncated
+  ;; or malformed one is RepoErrInternal.
+  (def (dec-packed-groups-pub a !e) ((r (res/Result str core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)))
+      -> (res/Result (map i64 (list a)) core/RepoErr) !e
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok s)
+       (case (packed-kind s)
+         (-1 (res/Ok (map)))
+         (-2 (res/Err (core/RepoErrInternal "truncated grouped rows")))
+         (4 (dec-packed-groups s 9 (bytes-u32-at s 5) dec (map)))
+         (else (res/Err (core/RepoErrInternal "expected grouped rows")))))))
+
+  ;; Typed-decode k packed rows at p into an in-place affine !map keyed by row pk (zero intermediate map copies).
+  (def- (dec-packed-map a !e) ((s str) (p i64) (k i64) (dec (fn (str i64) (res/Result a str) !e)) (acc (!map i64 a)))
+      -> (res/Result (map i64 a) core/RepoErr) !e
+    (if (fx<= k 0) (res/Ok acc)
+      (let ((e (packed-row-end s p)))
+        (if (or (fx< e 0) (not (rp/rowpack-i64-ok s p))) (res/Err (core/RepoErrInternal "truncated packed row"))
+          (match (funcall dec s p)
+            ((res/Err m) (res/Err (core/RepoErrDecode m)))
+            ((res/Ok v) (dec-packed-map s e (fx- k 1) dec (put acc (rp/rowpack-row-pk s p) v))))))))
+
+  ;; Typed-decode a packed row-list reply (kind 2) into a pk-keyed map.
+  (def (dec-packed-map-pub a !e) ((r (res/Result str core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)))
+      -> (res/Result (map i64 a) core/RepoErr) !e
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok s) (if (fx= (packed-kind s) 2) (dec-packed-map s 9 (bytes-u32-at s 5) dec (map)) (res/Err (core/RepoErrInternal "bad rows"))))))
+
+  ;; Decode whole-row kind-2 chunks directly into reversed acc without intermediate bytes-concat.
+  (def- (dec-rows-into a !e) ((s str) (p i64) (k i64) (dec (fn (str i64) (res/Result a str) !e)) (acc (list a)))
+      -> (res/Result (list a) core/RepoErr) !e
+    (if (fx<= k 0) (if (fx= p (len s)) (res/Ok acc) (res/Err (core/RepoErrInternal "trailing packed row bytes")))
+      (let ((e (packed-row-end s p)))
+        (if (fx< e 0) (res/Err (core/RepoErrInternal "truncated packed row"))
+          (match (funcall dec s p)
+            ((res/Err m) (res/Err (core/RepoErrDecode m)))
+            ((res/Ok v) (dec-rows-into s e (fx- k 1) dec (cons v acc))))))))
+
+  (def- (dec-list-chunks-loop a !e) ((cs (list str)) (dec (fn (str i64) (res/Result a str) !e)) (acc (list a)))
+      -> (res/Result (list a) core/RepoErr) !e
+    (if (null cs) (res/Ok (reverse acc))
+      (let ((s (car cs)))
+        (if (not (fx= (packed-kind s) 2)) (res/Err (core/RepoErrInternal "bad rows"))
+          (match (dec-rows-into s 9 (bytes-u32-at s 5) dec acc)
+            ((res/Err e) (res/Err e))
+            ((res/Ok acc1) (dec-list-chunks-loop (cdr cs) dec acc1)))))))
+
+  (def (dec-packed-list-chunks-pub a !e) ((r (res/Result (list str) core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)))
+      -> (res/Result (list a) core/RepoErr) !e
+    (match r ((res/Err e) (res/Err e)) ((res/Ok cs) (dec-list-chunks-loop cs dec nil))))
+
+  ;; Decode whole-group kind-4 chunks into ONE single affine !map across all chunks (zero intermediate copies).
+  (def- (dec-groups-chunks-go a !e) ((s str) (p i64) (k i64) (rest (list str)) (dec (fn (str i64) (res/Result a str) !e))
+                                     (acc (!map i64 (list a)))) -> (res/Result (map i64 (list a)) core/RepoErr) !e
+    (cond
+      ((fx<= k 0) (if (fx= p (len s)) (dec-groups-chunks-loop rest dec acc) (res/Err (core/RepoErrInternal "trailing packed group bytes"))))
+      ((or (fx> (fx+ p 12) (len s)) (not (rp/rowpack-i64-ok s p))) (res/Err (core/RepoErrInternal "truncated packed group")))
+      (t (match (dec-packed-rows s (fx+ p 12) (bytes-u32-at s (fx+ p 8)) dec nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr) (dec-groups-chunks-go s (cdr pr) (fx- k 1) rest dec (put acc (bytes-i64-at s p) (car pr))))))))
+
+  (def- (dec-groups-chunks-loop a !e) ((cs (list str)) (dec (fn (str i64) (res/Result a str) !e)) (acc (!map i64 (list a))))
+      -> (res/Result (map i64 (list a)) core/RepoErr) !e
+    (if (null cs) (res/Ok acc)
+      (let ((s (car cs)))
+        (case (packed-kind s)
+          (-1 (dec-groups-chunks-loop (cdr cs) dec acc))
+          (4 (dec-groups-chunks-go s 9 (bytes-u32-at s 5) (cdr cs) dec acc))
+          (else (res/Err (core/RepoErrInternal "expected grouped rows")))))))
+
+  (def (dec-packed-groups-chunks-pub a !e) ((r (res/Result (list str) core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)))
+      -> (res/Result (map i64 (list a)) core/RepoErr) !e
+    (match r ((res/Err e) (res/Err e)) ((res/Ok cs) (dec-groups-chunks-loop cs dec (map)))))
+
+  ;; Decode whole-row kind-2 chunks into ONE single affine !map across all chunks (zero intermediate copies).
+  (def- (dec-map-chunks-go a !e) ((s str) (p i64) (k i64) (rest (list str)) (dec (fn (str i64) (res/Result a str) !e))
+                                  (acc (!map i64 a))) -> (res/Result (map i64 a) core/RepoErr) !e
+    (if (fx<= k 0)
+      (if (fx= p (len s)) (dec-map-chunks-loop rest dec acc) (res/Err (core/RepoErrInternal "trailing packed map bytes")))
+      (let ((e (packed-row-end s p)))
+        (if (or (fx< e 0) (not (rp/rowpack-i64-ok s p))) (res/Err (core/RepoErrInternal "truncated packed row"))
+          (match (funcall dec s p)
+            ((res/Err m) (res/Err (core/RepoErrDecode m)))
+            ((res/Ok v) (dec-map-chunks-go s e (fx- k 1) rest dec (put acc (rp/rowpack-row-pk s p) v))))))))
+
+  (def- (dec-map-chunks-loop a !e) ((cs (list str)) (dec (fn (str i64) (res/Result a str) !e)) (acc (!map i64 a)))
+      -> (res/Result (map i64 a) core/RepoErr) !e
+    (if (null cs) (res/Ok acc)
+      (let ((s (car cs)))
+        (if (not (fx= (packed-kind s) 2)) (res/Err (core/RepoErrInternal "bad rows"))
+          (dec-map-chunks-go s 9 (bytes-u32-at s 5) (cdr cs) dec acc)))))
+
+  (def (dec-packed-map-chunks-pub a !e) ((r (res/Result (list str) core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)))
+      -> (res/Result (map i64 a) core/RepoErr) !e
+    (match r ((res/Err e) (res/Err e)) ((res/Ok cs) (dec-map-chunks-loop cs dec (map)))))
+
+)

@@ -129,7 +129,7 @@
 
 ;; Initialize a fresh AlienDB engine with Post and Comment schemas and 50/100 seeded rows.
 (def- seed-engine () -> db/DbEngine
-  (match (db/db-exec-txn (db/db-empty-engine "raw-mvc-bench" 100000)
+  (match (db/db-exec-txn (db/db-empty-engine "raw-mvc-bench" 1000000)
            (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
              (match (db/db-txn-create-table tx (post-schema))
                ((res/Err e) (res/Err e))
