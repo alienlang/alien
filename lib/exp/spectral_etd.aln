@@ -4,7 +4,7 @@
 (module exp.spectral_etd
   (export SpectralPdeLimits make-spectralpdelimits spectralpdelimits-cells spectralpdelimits-steps
           spde-limits spde-limits-valid? spde-shape? spde-steps? spde-period? spde-positive?
-          spde-finite? spde-finite-vector?
+          spde-finite? spde-finite-vector? spde-plain-sum? spde-sumsq spde-scaled-rms spde-scaled-norm
           spde-etd-weights spde-etd-integrate spde-ks-run spde-kdv-run spde-nls-run)
   (import exp.fft :as fft)
   (import exp.ml.math_pure :as math)
@@ -69,6 +69,49 @@
   ;; Check each physical lane if cancellation or overflow makes the reduction inconclusive.
   (def spde-finite-vector? ((v f64-vec)) -> bool
     (or (spde-finite? (f64-vec-sum v)) (finite-tail? v 0 (len v))))
+
+  ;; A plain dot-product square sum is accurate when finite and far above the subnormal range:
+  ;; even 2^25 underflowed squares then move it by less than 2^-60 relative.
+  (def spde-plain-sum? ((s f64)) -> bool (and (spde-finite? s) (not (f64< s 1.0261342003245941e-289))))
+
+  ;; Blue's per-element adaptive square sums: each lane is pre-scaled by an exact power of two chosen from
+  ;; its own magnitude (2^-538 above 2^486, 2^537 below 2^-511), so no square overflows or loses normal bits.
+  (def- blue-acc ((v f64-vec) (i i64) (n i64) (sml f64) (med f64) (big f64)) -> (values f64 f64 f64)
+    (if (fx= i n) (values sml med big)
+      (let* ((x (at v i)) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (cond
+          ((f64> ax 1.997919072202235e146)
+           (let ((y (f64* ax 1.1113793747425387e-162))) (blue-acc v (fx+ i 1) n sml med (f64+ big (f64* y y)))))
+          ((f64< ax 1.4916681462400413e-154)
+           (let ((y (f64* ax 4.4989137945431964e161))) (blue-acc v (fx+ i 1) n (f64+ sml (f64* y y)) med big)))
+          (t (blue-acc v (fx+ i 1) n sml (f64+ med (f64* ax ax)) big))))))
+
+  ;; Square sum of both lanes as (k . q), meaning q 2^k with k in {1076, 0, -1074}; the next smaller accumulator folds in
+  ;; by exact half-scale steps. Only exact zeros are skipped, so a NaN lane (kept in the middle one) always propagates.
+  (def spde-sumsq ((a f64-vec) (b f64-vec)) -> (pair i64 f64)
+    (bind ((s1 f64) (m1 f64) (b1 f64)) (blue-acc a 0 (len a) 0.0 0.0 0.0)
+      (bind ((sml f64) (med f64) (big f64)) (blue-acc b 0 (len b) s1 m1 b1)
+        (cond
+          ((not (f64= big 0.0)) (cons 1076 (f64+ big (f64* (f64* med 1.1113793747425387e-162) 1.1113793747425387e-162))))
+          ((not (f64= med 0.0)) (cons 0 (f64+ med (f64* (f64* sml 2.2227587494850775e-162) 2.2227587494850775e-162))))
+          (t (cons -1074 sml))))))
+
+  ;; Apply the exact square-root scale 2^(k/2) of a (k . q) square sum to a root computed from q alone.
+  (def- half-scale ((k i64) (r f64)) -> f64
+    (cond ((fx> k 0) (f64* r 8.997827589086393e161))
+          ((fx< k 0) (f64* r 2.2227587494850775e-162))
+          (t r)))
+
+  ;; Root mean square sqrt(q 2^k / n) of a scaled square sum, never forming the unscaled sum itself.
+  (def spde-scaled-rms ((s (pair i64 f64)) (n f64)) -> f64
+    (half-scale (car s) (f64/ (f64sqrt (cdr s)) (f64sqrt n))))
+
+  ;; Periodic L2 norm sqrt(length q 2^k / n) as one rounded product. The exact 2^(k/2) scale goes to the rms while that
+  ;; stays normal (rms * sqrt(length), bit for bit), else to sqrt(length), so no factor leaves the normal range early.
+  (def spde-scaled-norm ((s (pair i64 f64)) (n f64) (length f64)) -> f64
+    (let* ((r (f64/ (f64sqrt (cdr s)) (f64sqrt n))) (rms (half-scale (car s) r)) (h (f64sqrt length)))
+      (if (and (spde-finite? rms) (not (f64< rms 2.2250738585072014e-308))) (f64* rms h)
+        (f64* r (half-scale (car s) h)))))
 
   ;; Translate an already validated natural FFT index to its signed angular wavenumber.
   (def- wave ((i i64) (n i64) (fundamental f64)) -> f64
@@ -416,29 +459,66 @@
     (let ((a (fft/complexvec-re v)) (b (fft/complexvec-im v)))
       (f64+ (f64-vec-dot a a) (f64-vec-dot b b))))
 
-  ;; Correct unitary roundoff only once, at the output. Reject drift outside the step-scaled roundoff budget.
-  (def- restore-mass ((initial Cv) (out Cv) (steps i64)) -> (r/Result Cv str)
-    (let* ((a (discrete-mass initial)) (b (discrete-mass out))
-           (tiny 2.2250738585072014e-308))
-      (cond
-        ((not (and (spde-finite? a) (spde-finite? b))) (r/Err "spectral PDE: NLS mass overflow"))
-        ((or (f64= a b) (and (f64< a tiny) (f64< b tiny))) (r/Ok out))
-        ((or (f64< a tiny) (f64< b tiny)) (r/Err "spectral PDE: unrepresentable NLS mass correction"))
-        (t (let* ((ratio (f64/ a b)) (drift (f64- ratio 1.0))
-                  (tol (f64* 1.4210854715202004e-14 (f64 (fx+ steps 1)))))
-             (if (and (f64< drift tol) (f64> drift (f64- 0.0 tol)))
-               (let ((s (f64sqrt ratio)))
-                 (fft/complex-vec-new (f64-vec-scale (fft/complexvec-re out) s) (f64-vec-scale (fft/complexvec-im out) s)))
-               (r/Err "spectral PDE: NLS mass escaped the roundoff budget")))))))
+  ;; Multiply by 2^-d for d in {1074, 1076, 2150} through normal intermediate powers of two.
+  (def- half-steps ((q f64) (d i64)) -> f64
+    (let ((r (if (fx= d 1074) q (f64* (f64* q 1.1113793747425387e-162) 1.1113793747425387e-162))))
+      (if (fx= d 1076) r (f64* (f64* r 2.2227587494850775e-162) 2.2227587494850775e-162))))
 
-  ;; Precompute all distinct half-step factors once, including the combined Yoshida factor.
+  ;; Ratio of two positive scaled square sums. Aligning the smaller scale can only underflow when the
+  ;; masses differ by far more than any drift budget, which then fails the check below.
+  (def- scaled-ratio ((a (pair i64 f64)) (b (pair i64 f64))) -> f64
+    (let ((d (fx- (car a) (car b))))
+      (cond ((fx= d 0) (f64/ (cdr a) (cdr b)))
+            ((fx> d 0) (f64/ (cdr a) (half-steps (cdr b) d)))
+            (t (f64/ (half-steps (cdr a) (fx- 0 d)) (cdr b))))))
+
+  ;; True value of a scaled square sum below the smallest normal double (the 2^1076 scale never is).
+  (def- scaled-tiny? ((s (pair i64 f64))) -> bool
+    (cond ((fx> (car s) 0) nil)
+          ((fx= (car s) 0) (f64< (cdr s) 2.2250738585072014e-308))
+          (t (f64< (cdr s) 4503599627370496.0))))
+
+  ;; Rescale by sqrt(ratio) only when the relative drift fits the step-scaled roundoff budget.
+  (def- apply-mass-ratio ((out Cv) (ratio f64) (steps i64)) -> (r/Result Cv str)
+    (let* ((drift (f64- ratio 1.0)) (tol (f64* 1.4210854715202004e-14 (f64 (fx+ steps 1)))))
+      (if (and (f64< drift tol) (f64> drift (f64- 0.0 tol)))
+        (let ((s (f64sqrt ratio)))
+          (fft/complex-vec-new (f64-vec-scale (fft/complexvec-re out) s) (f64-vec-scale (fft/complexvec-im out) s)))
+        (r/Err "spectral PDE: NLS mass escaped the roundoff budget"))))
+
+  ;; Exact-scale masses when a plain sum overflows or is built from underflowed squares. When both true square sums are
+  ;; below 2^-1022 (scaled-tiny?), the output is returned uncorrected, without the drift budget check.
+  (def- scaled-restore ((initial Cv) (out Cv) (steps i64)) -> (r/Result Cv str)
+    (let ((a (spde-sumsq (fft/complexvec-re initial) (fft/complexvec-im initial)))
+          (b (spde-sumsq (fft/complexvec-re out) (fft/complexvec-im out))))
+      (cond
+        ((and (scaled-tiny? a) (scaled-tiny? b)) (r/Ok out))
+        ((or (f64= (cdr a) 0.0) (f64= (cdr b) 0.0)) (r/Err "spectral PDE: NLS mass escaped the roundoff budget"))
+        (t (apply-mass-ratio out (scaled-ratio a b) steps)))))
+
+  ;; Correct unitary roundoff only once, at the output. Normal masses keep the plain dot-product path.
+  (def- restore-mass ((initial Cv) (out Cv) (steps i64)) -> (r/Result Cv str)
+    (let ((a (discrete-mass initial)) (b (discrete-mass out)))
+      (cond
+        ((not (and (spde-plain-sum? a) (spde-plain-sum? b))) (scaled-restore initial out steps))
+        ((f64= a b) (r/Ok out))
+        (t (apply-mass-ratio out (f64/ a b) steps)))))
+
+  ;; The Nyquist mode has the largest dispersive phase of a half step, and every rotation phase is checked.
+  (def- dispersive-ok? ((n i64) (base f64) (stepsize f64)) -> bool
+    (let ((k (wave (fx/ n 2) n base))) (phase? (f64* (f64* -0.25 stepsize) (f64* k k)))))
+
+  ;; Precompute all distinct half-step factors once, including the combined Yoshida factor. Both rotation steps are
+  ;; range-checked: from dt ~1.06e308 h0 alone overflows, so the combined h1 + h0 is infinite while h1 is still finite.
   (def- split-run ((v Cv) (n i64) (length f64) (dt f64) (steps i64) (fourth? bool)) -> (r/Result Cv str)
     (let* ((base (f64/ 6.283185307179586 length)) (h1 (if fourth? (f64* 1.3512071919596578 dt) dt))
-           (h0 (if fourth? (f64* -1.7024143839193153 dt) 0.0)) (a (linear-rotation n base h1))
-           (b (if fourth? (linear-rotation n base (f64+ h1 h0)) a)))
-      (ok-let ((p (fft/fft-plan-create n)) (u (fft/fft-with-plan v p))
-               (out (split-loop u p a b h1 h0 n steps fourth?)))
-        (restore-mass v out steps))))
+           (h0 (if fourth? (f64* -1.7024143839193153 dt) 0.0)))
+      (if (not (and (dispersive-ok? n base h1) (or (not fourth?) (dispersive-ok? n base (f64+ h1 h0)))))
+        (r/Err "spectral PDE: dispersive phase outside the accurate range")
+        (let* ((a (linear-rotation n base h1)) (b (if fourth? (linear-rotation n base (f64+ h1 h0)) a)))
+          (ok-let ((p (fft/fft-plan-create n)) (u (fft/fft-with-plan v p))
+                   (out (split-loop u p a b h1 h0 n steps fourth?)))
+            (restore-mass v out steps))))))
 
   ;; Run focusing cubic NLS with unitary Strang (2) or Yoshida (4) composition.
   (def spde-nls-run ((re f64-vec) (im f64-vec) (n int) (length f64) (dt f64) (steps int) (order int) (lim SpectralPdeLimits)) -> (r/Result Cv str)
