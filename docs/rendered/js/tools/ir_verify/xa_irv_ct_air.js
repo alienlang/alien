@@ -379,7 +379,16 @@ function xctAddsub(a, b, subP) {
   const so = (((!(xctSo(a) === null)) && al_truthy(xctKnownP(b))) ? (al_truthy(subP) ? al_wrap((xctSo(a) - xctKo(b))) : al_wrap((xctSo(a) + xctKo(b)))) : (((!al_truthy(subP)) && (!(xctSo(b) === null)) && al_truthy(xctKnownP(a))) ? al_wrap((xctSo(b) + xctKo(a))) : null));
   const rs = xctRsUnion(xctRs(a), xctRs(b));
   const rs2 = (((so === null) && ((!(xctSo(a) === null)) || (!(xctSo(b) === null)))) ? xctRsAddUnk(rs) : rs);
-  return xctWithPo(((al_truthy(xctKnownP(a)) && al_truthy(xctKnownP(b))) ? xctWithRs(xctConst((al_truthy(subP) ? (xctKo(a) - xctKo(b)) : (xctKo(a) + xctKo(b)))), rs2, so) : (((!al_truthy(subP)) && al_truthy(xctHz(a)) && al_truthy(xctHz(b))) ? xctWithNn(xctMk(al_or(xctS(a), () => xctS(b)), ((r ^ m) & m), r, null, null, rs2, so)) : xctMk(al_or(xctS(a), () => xctS(b)), ((r ^ m) & m), r, null, null, rs2, so))), xctPoAddsub(a, b, subP));
+  return xctWithPo(((al_truthy(xctKnownP(a)) && al_truthy(xctKnownP(b))) ? xctWithRs(xctConst((al_truthy(subP) ? (xctKo(a) - xctKo(b)) : (xctKo(a) + xctKo(b)))), rs2, so) : ((al_truthy(xctKnownP(b)) &&
+    (xctKo(b) === 0n) &&
+    (!al_truthy(xctS(b))) &&
+    (xctRs(b) === null) &&
+    (xctSo(b) === null)) ? a : (((!al_truthy(subP)) &&
+    al_truthy(xctKnownP(a)) &&
+    (xctKo(a) === 0n) &&
+    (!al_truthy(xctS(a))) &&
+    (xctRs(a) === null) &&
+    (xctSo(a) === null)) ? b : (((!al_truthy(subP)) && al_truthy(xctHz(a)) && al_truthy(xctHz(b))) ? xctWithNn(xctMk(al_or(xctS(a), () => xctS(b)), ((r ^ m) & m), r, null, null, rs2, so)) : xctMk(al_or(xctS(a), () => xctS(b)), ((r ^ m) & m), r, null, null, rs2, so))))), xctPoAddsub(a, b, subP));
 }
 
 /** Multiplication: trailing known-zero bits add up. */
@@ -407,7 +416,7 @@ function xctTz(v, i) {
   }
 }
 
-/** Left shift by the constant k. */
+/** Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum). */
 /** @param {bigint} k */
 function xctShlK(a, k) {
   if ((k <= 0n)) {
@@ -415,7 +424,13 @@ function xctShlK(a, k) {
   } else if ((k >= 16n)) {
     return xctMk(xctS(a), 65535n, 0n, null, null, xctRs(a), null);
   } else {
-    return xctMk(xctS(a), ((al_wrap((xctKz(a) << (k & 63n))) | xctLomask(k)) & 65535n), (al_wrap((xctKo(a) << (k & 63n))) & 65535n), null, null, xctRs(a), null);
+    const hzNn = (al_truthy(xctHz(a)) ? (al_bool((xctRs(a) === null)) && al_bool((xctSo(a) === null))) : null);
+    const r = xctMk(xctS(a), ((al_wrap((xctKz(a) << (k & 63n))) | xctLomask(k)) & 65535n), (al_wrap((xctKo(a) << (k & 63n))) & 65535n), null, hzNn, xctRs(a), null);
+    if (al_truthy(hzNn)) {
+      return xctWithNn(r);
+    } else {
+      return r;
+    }
   }
 }
 
@@ -1503,14 +1518,26 @@ function xctOpnd(c, x) {
   }
 }
 
-/** Value of SSA name n refined by a "t0:n" branch fact (the true edge of (x & 7) == 0): its low 3 bits are zero. */
+/** Value of SSA name n refined by dominating "t0:n" (tag-0 fixnum word) and "ub:n" (0 <= n < 2^16) branch facts. */
 /** @param {XaiCfgMap} c @param {string} n */
 function xctTag0Refine(c, n, v) {
-  if (((!(v === null)) && (c.get("facts") ?? null).has(("t0:" + n)))) {
-    const r = xctMk(xctS(v), (xctKz(v) | 7n), (xctKo(v) & 65528n), xctHz(v), xctFx(v), xctRs(v), xctSo(v));
-    return xctWithPo((al_truthy(xctNn(v)) ? xctWithNn(r) : r), xctPo(v));
-  } else {
+  if ((v === null)) {
     return v;
+  } else {
+    const f = (c.get("facts") ?? null);
+    const v1 = (
+      f.has(("t0:" + n))
+        ? (() => {
+          const r = xctMk(xctS(v), (xctKz(v) | 7n), (xctKo(v) & 65528n), xctHz(v), xctFx(v), xctRs(v), xctSo(v));
+          return xctWithPo((al_truthy(xctNn(v)) ? xctWithNn(r) : r), xctPo(v));
+        })()
+        : v
+    );
+    if ((al_truthy(xctNn(v1)) && (xctRs(v1) === null) && (xctSo(v1) === null) && f.has(("ub:" + n)))) {
+      return xctWithNn(xctMk(xctS(v1), xctKz(v1), xctKo(v1), true, true, null, null));
+    } else {
+      return v1;
+    }
   }
 }
 
@@ -1725,12 +1752,16 @@ function xctEvalLoad(c, op, dsts, args) {
   }
 }
 
-/** True when an index operand is proven non-negative (by its value or by a dominating unsigned bounds check). */
+/** True when an index operand (or its block-local alias) is proven non-negative by its value or a dominating bounds check. */
 /** @param {XaiCfgMap} c @returns {boolean} */
 function xctIdxNnP(c, x, idx) {
+  const vn = xctVn(c, x);
   return al_or(
     xctNn(idx),
-    () => (symbolp(x) && (al_bool((!(x === null))) && al_bool((c.get("facts") ?? null).has(al_str(x)))))
+    () => (
+      (symbolp(x) && (al_bool((!(x === null))) && al_bool((c.get("facts") ?? null).has(al_str(x))))) ||
+      (al_bool((!(vn === null))) && al_bool((c.get("facts") ?? null).has(vn)))
+    )
   );
 }
 
@@ -1798,18 +1829,22 @@ function xctEvalShift(c, op, dst, args) {
 }
 
 /**
- * Abstract sum a + b, non-negative when one operand is non-negative and below a constant (a "ub:" branch fact)
- * and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
+ * Abstract sum a + b, non-negative when one operand (or its block-local alias) is non-negative and below a constant
+ * (a "ub:" branch fact) and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
  */
 /** @param {XaiCfgMap} c */
 function xctAddNn(c, xa, a, xb, b) {
   const r = xctAddsub(a, b, null);
   const ubP = ((x, v) => {
+    const vn = xctVn(c, x);
     return (
       al_truthy(xctNn(v))
         ? (
-          symbolp(x) &&
-          (al_bool((!(x === null))) && al_bool((c.get("facts") ?? null).has(("ub:" + al_str(x)))))
+          (
+            symbolp(x) &&
+            (al_bool((!(x === null))) && al_bool((c.get("facts") ?? null).has(("ub:" + al_str(x)))))
+          ) ||
+          (al_bool((!(vn === null))) && al_bool((c.get("facts") ?? null).has(("ub:" + vn))))
         )
         : null
     );
@@ -1877,7 +1912,7 @@ function xctEvalCmp(c, op, dst, args) {
     const same = (al_bool((!(va === null))) && al_equal(va, vb));
     const c1 = (
       (symbolp(nth(0n, args)) && (!(nth(0n, args) === null)))
-        ? mapPut(c, "cdefs", mapPut((c.get("cdefs") ?? null), dst, [al_sub(op, 2n, al_len(op)), al_str(nth(0n, args)), b]))
+        ? mapPut(c, "cdefs", mapPut((c.get("cdefs") ?? null), dst, [al_sub(op, 2n, al_len(op)), al_str(nth(0n, args)), b, va]))
         : c
     );
     return xctDef(c1, dst, xctBoolAv(xctCmpDecide(al_sub(op, 2n, al_len(op)), a, b, same), a, b));
@@ -2526,25 +2561,38 @@ function xctBrFacts(c, condX) {
   );
   if ((d === null)) {
     return cons(null, null);
-  } else if ((al_equal(head(d), "eq") &&
-    al_truthy(xctKnownP(nth(2n, d))) &&
-    (xctKo(nth(2n, d)) === 0n) &&
-    (c.get("cdefs") ?? null).has(("t7:" + nth(1n, d))))) {
-    return cons([("t0:" + ((c.get("cdefs") ?? null).get(("t7:" + nth(1n, d))) ?? null))], null);
-  } else if ((!(al_truthy(xctNn(nth(2n, d)))))) {
-    return cons(null, null);
-  } else if ((al_equal(head(d), "ult") || al_equal(head(d), "ule"))) {
-    return cons([nth(1n, d)], null);
-  } else if ((al_equal(head(d), "uge") || al_equal(head(d), "ugt"))) {
-    return cons(null, [nth(1n, d)]);
-  } else if ((!(al_truthy(xctKnownP(nth(2n, d)))))) {
-    return cons(null, null);
-  } else if ((al_equal(head(d), "lt") || al_equal(head(d), "le"))) {
-    return cons([("ub:" + nth(1n, d))], null);
-  } else if ((al_equal(head(d), "ge") || al_equal(head(d), "gt"))) {
-    return cons(null, [("ub:" + nth(1n, d))]);
   } else {
-    return cons(null, null);
+    const nm = nth(1n, d);
+    const va = nth(3n, d);
+    const both = ((pfx) => {
+      if (((!(va === null)) && (!(al_equal(va, nm))))) {
+        return [(pfx + nm), (pfx + va)];
+      } else {
+        return [(pfx + nm)];
+      }
+    });
+    if ((al_equal(head(d), "eq") &&
+      al_truthy(xctKnownP(nth(2n, d))) &&
+      (xctKo(nth(2n, d)) === 0n) &&
+      (c.get("cdefs") ?? null).has(("t7:" + nm)))) {
+      return cons([("t0:" + ((c.get("cdefs") ?? null).get(("t7:" + nm)) ?? null))], null);
+    } else if ((!(al_truthy(xctNn(nth(2n, d)))))) {
+      return cons(null, null);
+    } else if ((al_equal(head(d), "ult") || al_equal(head(d), "ule"))) {
+      return cons(both(""), null);
+    } else if ((al_equal(head(d), "uge") || al_equal(head(d), "ugt"))) {
+      return cons(null, both(""));
+    } else if ((!((al_truthy(xctKnownP(nth(2n, d))) || al_truthy(xctHz(nth(2n, d)))) &&
+      (!(al_truthy(xctS(nth(2n, d))))) &&
+      (xctRs(nth(2n, d)) === null)))) {
+      return cons(null, null);
+    } else if ((al_equal(head(d), "lt") || al_equal(head(d), "le"))) {
+      return cons(both("ub:"), null);
+    } else if ((al_equal(head(d), "ge") || al_equal(head(d), "gt"))) {
+      return cons(null, both("ub:"));
+    } else {
+      return cons(null, null);
+    }
   }
 }
 
@@ -2781,7 +2829,8 @@ function xctGetParsed(c, name) {
  */
 function xctWiden(v) {
   const p = xctPo(v);
-  return xctWithPo(xctMk(xctS(v), (xctKz(v) & 7n), (xctKo(v) & 7n), null, xctFx(v), xctRs(v), xctSo(v)), ((numberp(p) && (p >= 0n) && (p < 8n)) ? p : null));
+  const r = xctMk(xctS(v), (xctKz(v) & 7n), (xctKo(v) & 7n), xctHz(v), xctFx(v), xctRs(v), xctSo(v));
+  return xctWithPo((al_truthy(xctNn(v)) ? xctWithNn(r) : r), ((numberp(p) && (p >= 0n) && (p < 8n)) ? p : null));
 }
 
 /** Serialize an argument list into a context key suffix. */

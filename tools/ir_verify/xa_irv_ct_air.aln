@@ -213,6 +213,8 @@
       (cond
         ((and (xct-known-p a) (xct-known-p b))
          (xct-with-rs (xct-const (if sub-p (- (xct-ko a) (xct-ko b)) (+ (xct-ko a) (xct-ko b)))) rs2 so))
+        ((and (xct-known-p b) (fx= (xct-ko b) 0) (not (xct-s b)) (null (xct-rs b)) (null (xct-so b))) a)
+        ((and (not sub-p) (xct-known-p a) (fx= (xct-ko a) 0) (not (xct-s a)) (null (xct-rs a)) (null (xct-so a))) b)
         ((and (not sub-p) (xct-hz a) (xct-hz b)) (xct-with-nn (xct-mk (or (xct-s a) (xct-s b)) (fxand (fxxor r m) m) r nil nil rs2 so)))
         (t (xct-mk (or (xct-s a) (xct-s b)) (fxand (fxxor r m) m) r nil nil rs2 so)))
       (xct-po-addsub a b sub-p))))
@@ -234,13 +236,16 @@
     ((fx= (fxand (fxshr (xct-kz v) i) 1) 0) i)
     (t (xct-tz v (fx+ i 1)))))
 
-;; Left shift by the constant k.
+;; Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum).
 (def xct-shl-k (a (k i64))
   (cond
     ((fx<= k 0) a)
     ((fx>= k 16) (xct-mk (xct-s a) 65535 0 nil nil (xct-rs a) nil))
-    (t (xct-mk (xct-s a) (fxand (fxor (fxshl (xct-kz a) k) (xct-lomask k)) 65535) (fxand (fxshl (xct-ko a) k) 65535)
-               nil nil (xct-rs a) nil))))
+    (t
+     (let* ((hz-nn (and (xct-hz a) (null (xct-rs a)) (null (xct-so a))))
+            (r (xct-mk (xct-s a) (fxand (fxor (fxshl (xct-kz a) k) (xct-lomask k)) 65535)
+                       (fxand (fxshl (xct-ko a) k) 65535) nil hz-nn (xct-rs a) nil)))
+       (if hz-nn (xct-with-nn r) r)))))
 
 ;; Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
 ;; non-negative (the sign bit shifted in by sar is 0).
@@ -868,12 +873,18 @@
     ((numberp x) (xct-const x))
     (t (xct-pub))))
 
-;; Value of SSA name n refined by a "t0:n" branch fact (the true edge of (x & 7) == 0): its low 3 bits are zero.
+;; Value of SSA name n refined by dominating "t0:n" (tag-0 fixnum word) and "ub:n" (0 <= n < 2^16) branch facts.
 (def xct-tag0-refine ((c xai-cfg-map) (n str) v)
-  (if (and (not (null v)) (has (get c "facts") (cat "t0:" n)))
-    (let ((r (xct-mk (xct-s v) (fxor (xct-kz v) 7) (fxand (xct-ko v) 65528) (xct-hz v) (xct-fx v) (xct-rs v) (xct-so v))))
-      (xct-with-po (if (xct-nn v) (xct-with-nn r) r) (xct-po v)))
-    v))
+  (if (null v)
+    v
+    (let* ((f (get c "facts"))
+           (v1 (if (has f (cat "t0:" n))
+                 (let ((r (xct-mk (xct-s v) (fxor (xct-kz v) 7) (fxand (xct-ko v) 65528) (xct-hz v) (xct-fx v) (xct-rs v) (xct-so v))))
+                   (xct-with-po (if (xct-nn v) (xct-with-nn r) r) (xct-po v)))
+                 v)))
+      (if (and (xct-nn v1) (null (xct-rs v1)) (null (xct-so v1)) (has f (cat "ub:" n)))
+        (xct-with-nn (xct-mk (xct-s v1) (xct-kz v1) (xct-ko v1) t t nil nil))
+        v1))))
 
 ;; Identity of an operand within the current block: aliases recorded by xct-loc-alias, else its own name.
 (def xct-vn ((c xai-cfg-map) x)
@@ -978,9 +989,12 @@
           (let ((v (xct-loaded ty s fx)))
             (xct-def-dsts c2 dsts (if (and (not indexed) (xct-meta-load-p c2 base orel)) (xct-with-nn v) v))))))))
 
-;; True when an index operand is proven non-negative (by its value or by a dominating unsigned bounds check).
+;; True when an index operand (or its block-local alias) is proven non-negative by its value or a dominating bounds check.
 (def xct-idx-nn-p ((c xai-cfg-map) x idx) -> bool
-  (or (xct-nn idx) (and (symbolp x) (not (null x)) (has (get c "facts") (str x)))))
+  (let ((vn (xct-vn c x)))
+    (or (xct-nn idx)
+        (and (symbolp x) (not (null x)) (has (get c "facts") (str x)))
+        (and (not (null vn)) (has (get c "facts") vn)))))
 
 ;; Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants.
 (def xct-eval-store ((c xai-cfg-map) (op str) (args list))
@@ -1026,12 +1040,15 @@
               (c1 (if (null orig) c (xct-loc-alias c dst orig))))
          (xct-def c1 dst (xct-shr-k a k (equal op "l.sar"))))))))
 
-;; Abstract sum a + b, non-negative when one operand is non-negative and below a constant (a "ub:" branch fact)
-;; and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
+;; Abstract sum a + b, non-negative when one operand (or its block-local alias) is non-negative and below a constant
+;; (a "ub:" branch fact) and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
 (def xct-add-nn ((c xai-cfg-map) xa a xb b)
   (let ((r (xct-addsub a b nil))
         (ub-p (lambda (x v) -> bool
-                (and (xct-nn v) (symbolp x) (not (null x)) (has (get c "facts") (cat "ub:" (str x)))))))
+                (let ((vn (xct-vn c x)))
+                  (and (xct-nn v)
+                       (or (and (symbolp x) (not (null x)) (has (get c "facts") (cat "ub:" (str x))))
+                           (and (not (null vn)) (has (get c "facts") (cat "ub:" vn)))))))))
     (if (or (and (funcall ub-p xa a) (xct-known-p b) (xct-nn b)) (and (funcall ub-p xb b) (xct-known-p a) (xct-nn a)))
       (xct-with-nn r)
       r)))
@@ -1069,7 +1086,7 @@
       c
       (let ((same (and (not (null va)) (equal va vb)))
             (c1 (if (and (symbolp (nth 0 args)) (not (null (nth 0 args))))
-                  (put c "cdefs" (put (get c "cdefs") dst (list (sub op 2 (len op)) (str (nth 0 args)) b)))
+                  (put c "cdefs" (put (get c "cdefs") dst (list (sub op 2 (len op)) (str (nth 0 args)) b va)))
                   c)))
         (xct-def c1 dst (xct-bool-av (xct-cmp-decide (sub op 2 (len op)) a b same) a b))))))
 
@@ -1337,17 +1354,25 @@
 ;; of a tag test t == 0 with t = (l.and x (i 7)) in the same block records "t0:x" (x is a tagged fixnum word there).
 (def xct-br-facts ((c xai-cfg-map) cond-x) -> (pair list list)
   (let ((d (if (and (symbolp cond-x) (not (null cond-x)) (has (get c "bdefs") (str cond-x))) (get (get c "cdefs") (str cond-x)) nil)))
-    (cond
-      ((null d) (cons nil nil))
-      ((and (equal (car d) "eq") (xct-known-p (nth 2 d)) (fx= (xct-ko (nth 2 d)) 0) (has (get c "cdefs") (cat "t7:" (nth 1 d))))
-       (cons (list (cat "t0:" (get (get c "cdefs") (cat "t7:" (nth 1 d))))) nil))
-      ((not (xct-nn (nth 2 d))) (cons nil nil))
-      ((or (equal (car d) "ult") (equal (car d) "ule")) (cons (list (nth 1 d)) nil))
-      ((or (equal (car d) "uge") (equal (car d) "ugt")) (cons nil (list (nth 1 d))))
-      ((not (xct-known-p (nth 2 d))) (cons nil nil))
-      ((or (equal (car d) "lt") (equal (car d) "le")) (cons (list (cat "ub:" (nth 1 d))) nil))
-      ((or (equal (car d) "ge") (equal (car d) "gt")) (cons nil (list (cat "ub:" (nth 1 d)))))
-      (t (cons nil nil)))))
+    (if (null d)
+      (cons nil nil)
+      (let* ((nm (nth 1 d))
+             (va (nth 3 d))
+             (both (lambda ((pfx str)) -> list
+                     (if (and (not (null va)) (not (equal va nm)))
+                       (list (cat pfx nm) (cat pfx va))
+                       (list (cat pfx nm))))))
+        (cond
+          ((and (equal (car d) "eq") (xct-known-p (nth 2 d)) (fx= (xct-ko (nth 2 d)) 0) (has (get c "cdefs") (cat "t7:" nm)))
+           (cons (list (cat "t0:" (get (get c "cdefs") (cat "t7:" nm)))) nil))
+          ((not (xct-nn (nth 2 d))) (cons nil nil))
+          ((or (equal (car d) "ult") (equal (car d) "ule")) (cons (funcall both "") nil))
+          ((or (equal (car d) "uge") (equal (car d) "ugt")) (cons nil (funcall both "")))
+          ((not (and (or (xct-known-p (nth 2 d)) (xct-hz (nth 2 d))) (not (xct-s (nth 2 d))) (null (xct-rs (nth 2 d)))))
+           (cons nil nil))
+          ((or (equal (car d) "lt") (equal (car d) "le")) (cons (funcall both "ub:") nil))
+          ((or (equal (car d) "ge") (equal (car d) "gt")) (cons nil (funcall both "ub:")))
+          (t (cons nil nil)))))))
 
 ;; switch terminator: a secret scrutinee is a sink (jump table index); every arm is reachable.
 (def xct-eval-switch ((c xai-cfg-map) term) -> xai-cfg-map
@@ -1455,8 +1480,9 @@
 ;; Widen call-context arguments (keep only tag bits, and an object position only when it is an exact tag offset 0..7)
 ;; once a function has many contexts, bounding recursion: the widened values range over a finite set.
 (def xct-widen (v)
-  (let ((p (xct-po v)))
-    (xct-with-po (xct-mk (xct-s v) (fxand (xct-kz v) 7) (fxand (xct-ko v) 7) nil (xct-fx v) (xct-rs v) (xct-so v))
+  (let* ((p (xct-po v))
+         (r (xct-mk (xct-s v) (fxand (xct-kz v) 7) (fxand (xct-ko v) 7) (xct-hz v) (xct-fx v) (xct-rs v) (xct-so v))))
+    (xct-with-po (if (xct-nn v) (xct-with-nn r) r)
                  (if (and (numberp p) (fx>= p 0) (fx< p 8)) p nil))))
 
 ;; Serialize an argument list into a context key suffix.

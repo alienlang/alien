@@ -203,7 +203,7 @@
 
   ;; Load the nk little-endian key words into w[0..nk).
   (def- load-key-words ((key str) (i i64) (nk i64) (w !i64-vec)) -> !i64-vec
-    (if (fx= i nk) w
+    (if (fx>= i nk) w
       (let (((w !i64-vec) (put w i (bytes-u32-at key (fx* i 4)))))
         (load-key-words key (fx+ i 1) nk w))))
 
@@ -211,7 +211,7 @@
   ;; word and Rcon lands in the low byte. Branches depend only on the public word index. The 32-bit mask is the
   ;; identity on key words and keeps every stored word provably in the fixnum range (no boxing check on reload).
   (def- expand-loop ((w !i64-vec) (i i64) (nk i64) (total i64) (rcon i64)) -> !i64-vec
-    (if (fx= i total) w
+    (if (fx>= i total) w
       (let* ((prev (at w (fx- i 1)))
              (phase (fxmod i nk))
              (tmp (cond
@@ -225,15 +225,16 @@
   ;; 48-bit mask is the identity on the 16-bit plane times 2^32 + 2^16 + 1; it bounds every stored plane in the
   ;; fixnum range, so loading a round key back from ks never needs a value-dependent boxing check.
   (def- rk-put ((ks !i64-vec) (base i64) (k i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !i64-vec
-    (if (fx= k 8) ks
+    (if (fx>= k 8) ks
       (let (((ks !i64-vec) (put ks (fx+ base k) (fxand (fx* (gather k w0 w1 w2 w3) 4295032833) 281474976710655))))
         (rk-put ks base (fx+ k 1) w0 w1 w2 w3))))
 
-  ;; Convert round keys r..nr from expanded words to replicated planes.
+  ;; Convert round keys r..nr from expanded words to replicated planes (base = 8*r, kept < 128).
   (def- rk-loop ((w i64-vec) (r i64) (nr i64) (ks !i64-vec)) -> !i64-vec
     (if (fx> r nr) ks
       (let* ((j (fx* r 4))
-             ((ks !i64-vec) (rk-put ks (fx* r 8) 0 (at w j) (at w (fx+ j 1)) (at w (fx+ j 2)) (at w (fx+ j 3)))))
+             (base (fxand (fx* r 8) 255))
+             ((ks !i64-vec) (rk-put ks base 0 (at w j) (at w (fx+ j 1)) (at w (fx+ j 2)) (at w (fx+ j 3)))))
         (rk-loop w (fx+ r 1) nr ks))))
 
   ;; Expand a 16-byte (AES-128, 10 rounds) or 32-byte (AES-256, 14 rounds) key into 8 * (rounds + 1)
@@ -242,12 +243,12 @@
     (let ((n (len key)))
       (if (not (or (fx= n 16) (fx= n 32)))
         (error "crypto_aes_ct: AES key must be 16 or 32 bytes")
-        (let* ((nk (fxshr n 2))
-               (nr (fx+ nk 6))
-               (total (fx* 4 (fx+ nr 1)))
+        (let* ((nk (if (fx= n 16) 4 8))
+               (nr (if (fx= n 16) 10 14))
+               (total (if (fx= n 16) 44 60))
                ((w !i64-vec) (load-key-words key 0 nk (i64-vec-make total 0)))
                ((w !i64-vec) (expand-loop w nk nk total 1)))
-          (rk-loop w 0 nr (i64-vec-make (fx* 8 (fx+ nr 1)) 0))))))
+          (rk-loop w 0 nr (i64-vec-make (if (fx= n 16) 88 120) 0))))))
 
   ;; ==========================================================================
   ;; 6. Public block and counter-mode entry points

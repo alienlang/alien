@@ -90,10 +90,16 @@ pub fn xcb_flags_k(fl: Val) -> Val {
     }
 }
 
-/// Value of b when it is a known public scalar constant below 2^16, else nil.
+/// Value of b when it is a public scalar known to lie in [0, 2^16), else nil.
 pub fn xcb_small_k(b: Val) -> Val {
-    if (al_truthy(&(xct_known_p(b))) && (!al_truthy(&(xct_s(b)))) && xct_rs(b).is_none()) {
-        xct_ko(b)
+    if ((al_truthy(&(xct_known_p(b))) || al_truthy(&(xct_hz(b)))) &&
+        (!al_truthy(&(xct_s(b)))) &&
+        xct_rs(b).is_none()) {
+        if al_truthy(&(xct_known_p(b))) {
+            xct_ko(b)
+        } else {
+            65535
+        }
     } else {
         None
     }
@@ -666,14 +672,17 @@ pub fn xcb_step_shift_cl(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
 pub fn xcb_step_cmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     let ri = ((op == 10) || (op == 13));
+    let cmp_p = ((op == 10) || (op == 22));
     let a = xcb_reg(st, nth(1, ins));
     let b = (if al_truthy(&(ri)) { xct_const(nth(2, ins)) } else { xcb_reg(st, nth(2, ins)) });
-    let va = xcb_vn(st, nth(1, ins));
+    let va0 = xcb_vn(st, nth(1, ins));
     let vb = (if al_truthy(&(ri)) { None } else { xcb_vn(st, nth(2, ins)) });
-    let same = (((!al_truthy(&(ri))) && (nth(1, ins) == nth(2, ins))) || ((!va.is_none()) && (va == vb)));
+    let same = (((!al_truthy(&(ri))) && (nth(1, ins) == nth(2, ins))) || ((!va0.is_none()) && (va0 == vb)));
     let s = al_or(xct_s(a), || xct_s(b));
-    if ((op == 10) || (op == 22)) {
-        (c, xcb_set_flags_xk(st, s, xcb_cmp_src(a, b, same), (if va.is_none() { None } else { cons(va, xct_nn(b)) }), xcb_small_k(b)), 0, None)
+    let va = (if (al_truthy(&(cmp_p)) && va0.is_none()) { xcb_fresh(idx) } else { va0 });
+    let st1 = (if (al_truthy(&(cmp_p)) && va0.is_none()) { xcb_set_vn(st, nth(1, ins), a, va) } else { st });
+    if al_truthy(&(cmp_p)) {
+        (c, xcb_set_flags_xk(st1, s, xcb_cmp_src(a, b, same), cons(va, xct_nn(b)), xcb_small_k(b)), 0, None)
     } else {
         (c, xcb_set_flags(st, s, xcb_logic_src((if al_truthy(&(same)) { a } else { xct_and(a, b) }))), 0, None)
     }
@@ -810,7 +819,7 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         let imm = nth(3, ins);
         let no_ovf = (if al_truthy(&(xct_fx(a))) { ((imm >= 0) && (imm <= 8)) } else { None });
         let res = (if (imm == 8) { xct_shl_k(a, 3) } else { xct_mul(a, xct_const(imm)) });
-        (c, xcb_set_flags(xcb_set(st, nth(1, ins), res), al_or(al_at(xcb_flags(st), 0), || xct_s(a)), (if al_truthy(&(no_ovf)) { vec!["no-ovf"] } else { None })), 0, None)
+        (c, xcb_set_flags(xcb_set(st, nth(1, ins), res), al_or(al_at(xcb_flags(st), 0), || xct_s(a)), (if al_truthy(&(no_ovf)) { vec!["no-ovf"] } else { (if (!al_truthy(&(xct_s(a)))) { vec!["pub-o"] } else { None }) })), 0, None)
     } else if (op == 69) {
         let a = xcb_reg(st, nth(2, ins));
         (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 65408, 0, true, true, None, None)), xct_s(a), None), 0, None)
@@ -1464,7 +1473,9 @@ pub fn xcb_step_jcc(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         None
     };
-    let c1 = if ((dec < 0) && al_truthy(&(al_at(fl, 0))) && (!al_truthy(&(sel)))) {
+    let cc = xcb_cc(nth(1, ins));
+    let pub_o = (pairp(al_at(fl, 1)) && ((head(al_at(fl, 1)) == "pub-o") && ((cc == "o") || (cc == "no"))));
+    let c1 = if ((dec < 0) && al_truthy(&(al_at(fl, 0))) && (!al_truthy(&(pub_o))) && (!al_truthy(&(sel)))) {
         xct_viol(
             c,
             concat(xcb_where(c, idx), ": jcc ", (nth(1, ins)).to_string(), " on secret RFLAGS (secret branch)")
@@ -1472,7 +1483,7 @@ pub fn xcb_step_jcc(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         c
     };
-    xcb_jcc_out(c, c1, xcb_edge_states(st, xcb_cc(nth(1, ins)), fl), ins, idx, dec, tgt, local)
+    xcb_jcc_out(c, c1, xcb_edge_states(st, cc, fl), ins, idx, dec, tgt, local)
 }
 
 /// (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
