@@ -549,10 +549,12 @@
                       "See [spec](docs/indexed.md#wave-3), [ref][Wave-3], https://example.com/Phase-2/, `Wave 13`, 2-phase commit, and GC mark phase 1.\n"
                       "[Wave-3]: docs/indexed.md#wave-3\n"
                       "<!-- Wave 1 comment -->\n"
+                      "<!--\nWave 12 inside multiline HTML comment\n-->\n"
+                      "   <!--\nWave 12 inside 3-space HTML comment\n-->\n"
                       "```text\nWave 99 / Phase 2 / Cycle 4 inside fence\n```\n")))
          (r-tl-ok (r13-exec (list runner script "--root" repo "--check")))
          (_7 (r13-assert (fx= (nth 0 r-tl-ok) 0)
-               "sync-doc-hygiene allows sprint labels in code spans, link targets, ref links, bare URLs, lowercase prose, HTML comments, fences, hyphenated compounds, and docs/"
+               "sync-doc-hygiene allows sprint labels in code spans, link targets, ref links, bare URLs, lowercase prose, single/multiline HTML comments, fences, hyphenated compounds, and docs/"
                (cat (nth 1 r-tl-ok) (nth 2 r-tl-ok))))
          (_w14 (write-file (cat repo "/README.md")
                  (cat "# Top\n\n"
@@ -560,7 +562,16 @@
                       "- Shipped Wave-T21 borrows.\n"
                       "- Benchmark Phase 6B results.\n"
                       "- Passed Cycle 8 chaos.\n"
-                      "- Compact Wave13 and Wave  14 and a<b Wave 4 c>d.\n")))
+                      "- Compact Wave13 and Wave  14 and a<b Wave 4 c>d.\n"
+                      "- Enforced Wave R0 size caps.\n"
+                      "- Enforced Wave-R0 policy.\n"
+                      "<!-->\n- After empty comment Wave 21.\n"
+                      "<!--->\n- After short comment Wave 22.\n"
+                      "Use <!-- to open.\n- After inline unclosed opener Wave 23.\n"
+                      "    <!--\n- After 4-space indented opener Wave 24.\n"
+                      "\t<!--\n- After tab indented opener Wave 25.\n"
+                      "\\<!--\n- After escaped opener Wave 26.\n"
+                      "<!--\n``` -->\n- After fence-looking closer Wave 27.\n")))
          (r-tl-bad (r13-exec (list runner script "--root" repo "--check")))
          (tl-err (nth 2 r-tl-bad))
          (_8 (r13-assert (and (fx= (nth 0 r-tl-bad) 1)
@@ -568,8 +579,17 @@
                               (r13-contains tl-err "[README-TIMELESS] README.md:4: sprint/wave label 'Wave-T21'")
                               (r13-contains tl-err "[README-TIMELESS] README.md:5: sprint/wave label 'Phase 6B'")
                               (r13-contains tl-err "[README-TIMELESS] README.md:6: sprint/wave label 'Cycle 8'")
-                              (r13-contains tl-err "[README-TIMELESS] README.md:7: sprint/wave label 'Wave13'"))
-               "sync-doc-hygiene rejects prose Wave/Phase/Cycle sprint labels in README.md"
+                              (r13-contains tl-err "[README-TIMELESS] README.md:7: sprint/wave label 'Wave13'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:8: sprint/wave label 'Wave R0'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:9: sprint/wave label 'Wave-R0'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:11: sprint/wave label 'Wave 21'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:13: sprint/wave label 'Wave 22'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:15: sprint/wave label 'Wave 23'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:17: sprint/wave label 'Wave 24'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:19: sprint/wave label 'Wave 25'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:21: sprint/wave label 'Wave 26'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:24: sprint/wave label 'Wave 27'"))
+               "sync-doc-hygiene rejects prose Wave/Phase/Cycle sprint labels in README.md including after empty, unclosed, indented, escaped, or fence-closed HTML comments"
                (cat (nth 1 r-tl-bad) tl-err))))
     t))
 
