@@ -90,10 +90,9 @@
   ;; Do not trust a tag produced by parse-lisp to certify field types or stationarity.
   (def- (valid-model? a) ((x a) (cap i64) (dim i64)) -> bool
     (and (vecp x) (fx= (len x) 6) (eq (at x 0) '__struct_exp.tsa_arima/tsaarima)
-      (let ((ar (at x 1)) (ma (at x 2)) (d (at x 3)) (loc (at x 4)) (vr (at x 5)))
-        (and (f64-vecp ar) (f64-vecp ma) (fixnump d)
-          (c/ctrl-bounded-int? d 0 dim) (f64p loc) (f64p vr)
-          (specification? (narrow ar) (narrow ma) (c/ctrl-lane d) loc vr cap dim)))))
+      (let ((ar (at x 1)) (ma (at x 2)) (d (at x 3)) (mu (at x 4)) (var (at x 5)))
+        (and (f64-vecp ar) (f64-vecp ma) (fixnump d) (c/ctrl-bounded-int? d 0 dim) (f64p mu) (f64p var)
+          (specification? (narrow ar) (narrow ma) (c/ctrl-lane d) mu var cap dim)))))
 
   ;; Innovations companion: the first column contains phi, and the superdiagonal contains ones.
   (def- trans-entry ((ar f64-vec) (i i64) (j i64)) -> f64
@@ -171,25 +170,57 @@
             (filter-loop x ar ma w mu (kalman-mean ar ma s w 0 y e v (f64-vec-make (fx* w (fx+ w 1)) 0.0))
               (fx+ i 1) n su (f64- (f64- su ss) a) du (f64- (f64- du ld) d)))))))
 
-  ;; After the first observation, a two-state prior covariance differs from RR' only at (0,0).
-  ;; Keep the steady layout in scalars rather than allocating a packed state at every date.
-  (def- filter2-loop ((x f64-vec) (n i64) (i i64) (a0 f64) (a1 f64) (ma f64) (rr f64) (mu f64)
-                      (m0 f64) (m1 f64) (p00 f64) (ss f64) (sc f64) (ld f64) (lc f64)) -> (r/Result Filter str)
+  ;; One lane of the two-state filter's constant vector: AR coefficients a0 and a1, MA coefficient ma and its square,
+  ;; the location, and, once the prediction variance has stopped changing, that variance and its log. Reads need no
+  ;; bounds check once the loop has checked the vector's length.
+  (defmacro lane2 (kv name)
+    `(f64-vec-ref ,kv ,(case name (a0 0) (a1 1) (ma 2) (rr 3) (mu 4) (p 5) (lp 6) (else -1))))
+
+  ;; Lane count of the two-state constant vector, checked before its unchecked lane reads.
+  (defmacro lanes2-ok? (kv) `(fx>= (len ,kv) 7))
+
+  ;; Packs the final innovations state, failing on a nonfinite statistic as the general filter does. Scalars are stored
+  ;; through exact products by one, so the loops' state is never boxed.
+  (def- filter2-done ((kv f64-vec) (m0 f64) (m1 f64) (p00 f64) (ss f64) (ld f64)) -> (r/Result Filter str)
+    (if (and (lanes2-ok? kv) (f64= (f64- ss ss) 0.0) (f64= (f64- ld ld) 0.0) (f64= (f64- m0 m0) 0.0)
+             (f64= (f64- m1 m1) 0.0))
+      (let* ((ma (lane2 kv ma)) (rr (lane2 kv rr))
+             (state (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 6 0.0)
+                      0 m0) 1 m1) 2 p00) 3 ma) 4 ma) 5 rr)))
+        (r/Ok (make-filter (f64* ss 1.0) (f64* ld 1.0) state)))
+      (r/Err "tsa-arima: nonfinite filter result")))
+
+  ;; After the first observation, a two-state prior covariance differs from RR' only at (0,0), so the state stays in
+  ;; scalars. Once the update maps the prediction variance to itself it can never change again, and the steady loop
+  ;; takes over with the same arithmetic; until then each step validates and logs the new variance.
+  (def- filter2-loop ((x f64-vec) (kv f64-vec) (i i64) (m0 f64) (m1 f64) (p00 f64) (ss f64) (sc f64) (ld f64) (lc f64))
+    -> (r/Result Filter str)
     (cond
-      ((not (and (f64> p00 0.0) (f64= (f64- p00 p00) 0.0)))
-       (r/Err "tsa-arima: invalid prediction variance"))
-      ((fx= i n)
-       (if (and (c/ctrl-finite? ss) (c/ctrl-finite? ld) (c/ctrl-finite? m0) (c/ctrl-finite? m1))
-         (r/Ok (make-filter ss ld (f64-vec-from-list (list m0 m1 p00 ma ma rr))))
-         (r/Err "tsa-arima: nonfinite filter result")))
+      ((not (and (lanes2-ok? kv) (f64> p00 0.0) (f64= (f64- p00 p00) 0.0))) (r/Err "tsa-arima: invalid prediction variance"))
+      ((fx>= i (len x)) (filter2-done kv m0 m1 p00 ss ld))
       (t
-       (let* ((y (f64- (f64-vec-ref x i) mu)) (e (f64- y m0)) (ef (f64/ e p00))
-              (v (f64- (f64* e ef) sc)) (su (f64+ ss v))
-              (d (f64- (c/ctrl-fast-log p00) lc)) (du (f64+ ld d))
-              (next0 (f64+ (f64* a0 y) (f64+ m1 (f64* ma ef))))
-              (next1 (f64+ (f64* a1 y) 0.0))
-              (f (f64+ (f64- rr (f64* (f64/ ma p00) ma)) 1.0)))
-         (filter2-loop x n (fx+ i 1) a0 a1 ma rr mu next0 next1 f su (f64- (f64- su ss) v) du (f64- (f64- du ld) d))))))
+       (let* ((mu (lane2 kv mu)) (a0 (lane2 kv a0)) (a1 (lane2 kv a1)) (ma (lane2 kv ma)) (rr (lane2 kv rr))
+              (y (f64- (f64-vec-ref x i) mu)) (e (f64- y m0)) (ef (f64/ e p00)) (ee (f64* e ef)) (v (f64- ee sc))
+              (su (f64+ ss v)) (l (c/ctrl-fast-log p00)) (d (f64- l lc)) (du (f64+ ld d))
+              (ay (f64* a0 y)) (mef (f64* ma ef)) (next0 (f64+ ay (f64+ m1 mef))) (next1 (f64+ (f64* a1 y) 0.0))
+              (f (f64+ (f64- rr (f64* (f64/ ma p00) ma)) 1.0)) (sc1 (f64- (f64- su ss) v)) (lc1 (f64- (f64- du ld) d)))
+         (if (f64= f p00) (filter2-steady x (f64-vec-set (f64-vec-set kv 5 p00) 6 l) (fx+ i 1) next0 next1 su sc1 du lc1)
+           (filter2-loop x kv (fx+ i 1) next0 next1 f su sc1 du lc1))))))
+
+  ;; Steady two-state filter: the prediction variance p and its log are constants, already validated, so a step is the
+  ;; same arithmetic as filter2-loop without recomputing them; dividing by a unit variance is exact and is skipped.
+  ;; The loop makes no call and keeps its state unboxed.
+  (def- filter2-steady ((x f64-vec) (kv f64-vec) (i i64) (m0 f64) (m1 f64) (ss f64) (sc f64) (ld f64) (lc f64))
+    -> (r/Result Filter str)
+    (cond
+      ((not (lanes2-ok? kv)) (r/Err "tsa-arima: invalid prediction variance"))
+      ((fx>= i (len x)) (filter2-done kv m0 m1 (lane2 kv p) ss ld))
+      (t
+       (let* ((mu (lane2 kv mu)) (a0 (lane2 kv a0)) (a1 (lane2 kv a1)) (ma (lane2 kv ma)) (p (lane2 kv p))
+              (l (lane2 kv lp)) (y (f64- (f64-vec-ref x i) mu)) (e (f64- y m0)) (ef (if (f64= p 1.0) e (f64/ e p)))
+              (ee (f64* e ef)) (v (f64- ee sc)) (su (f64+ ss v)) (d (f64- l lc)) (du (f64+ ld d))
+              (ay (f64* a0 y)) (mef (f64* ma ef)) (next0 (f64+ ay (f64+ m1 mef))) (next1 (f64+ (f64* a1 y) 0.0)))
+         (filter2-steady x kv (fx+ i 1) next0 next1 su (f64- (f64- su ss) v) du (f64- (f64- du ld) d))))))
 
   ;; Initialize the exact stationary filter and process the complete differenced sample.
   (def- filter ((x f64-vec) (ar f64-vec) (ma f64-vec) (mu f64) (cap i64)) -> (r/Result Filter str)
@@ -201,8 +232,8 @@
            (if (and (fx= w 2) (fx> n 0) (f64> (f64-vec-ref p 0) 0.0))
              (let* ((v (f64-vec-ref p 0)) (y (f64- (f64-vec-ref x 0) mu)) (a (coeff ar 0)) (z (coeff ar 1))
                     (g (coeff ma 0)) (s1 (kalman-mean ar ma s w 0 y y v (f64-vec-make 6 0.0))))
-               (filter2-loop x n 1 a z g (f64* g g) mu (f64-vec-ref s1 0) (f64-vec-ref s1 1) (f64-vec-ref s1 2)
-                 (f64* y (f64/ y v)) 0.0 (c/ctrl-fast-log v) 0.0))
+               (filter2-loop x (f64-vec-from-list (list a z g (f64* g g) mu 0.0 0.0)) 1 (f64-vec-ref s1 0)
+                 (f64-vec-ref s1 1) (f64-vec-ref s1 2) (f64* y (f64/ y v)) 0.0 (c/ctrl-fast-log v) 0.0))
              (filter-loop x ar ma w mu s 0 n 0.0 0.0 0.0 0.0)))))))
 
   ;; Compute the Gaussian log likelihood at the given innovation variance.
