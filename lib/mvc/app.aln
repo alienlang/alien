@@ -181,9 +181,9 @@
   (data RtCellCmd (RtCellInstall (ref i64) (bound BoundOriginRt) (reply-to (pid RtCellReply)))
     (RtCellAwait (ref i64) (reply-to (pid RtCellReply))) (RtCellMarkOpen (ref i64) (reply-to (pid RtCellReply))) (RtCellStop))
 
-  ;; Admission outcome: a rejection, or an unforgeable PreVerified token minted by mvc.controller so
-  ;; neither credential is parsed or authenticated a second time.
-  (struct Admit (blocked (? wt/WebResp)) (pv (? ctrl/PreVerified)))
+  ;; Admission outcome: a rejection, or an unforgeable PreVerified token minted by mvc.controller
+  ;; plus the preflight Content-Type presence bit so headers are never rescanned.
+  (struct Admit (blocked (? wt/WebResp)) (pv (? ctrl/PreVerified)) (has-ct bool))
 
   ;; Per-connection CSPRNG pool: bytes come only from getrandom(2) and each byte is handed out exactly once.
   (struct EntPool (bytes str) (off i64))
@@ -630,36 +630,37 @@
                    (res/Err (wt/resp-text 403 "Forbidden")))))))))))
 
   ;; Reject unsupported methods and body shapes before consulting session or bearer credentials.
-  (def- preflight ((r Runtime) (req wt/WebReq) (body-p bool)) -> (? wt/WebResp)
+  ;; Returns (values early-response has-content-type) so callers reuse the single header scan.
+  (def- preflight ((r Runtime) (req wt/WebReq) (body-p bool)) -> (values (? wt/WebResp) bool)
     (let ((early (ext/mvc-preflight-core (runtime-host r) req body-p (mw/csrf-safe-method-p (wt/webreq-method req)))))
       (if (not (null early))
-        early
-        (match (params/params-check-headers req)
-          ((res/Err e) (wt/resp-text (params/params-error-status e) (core/param-err-msg e)))
-          ((res/Ok _) nil)))))
+        (values early nil)
+        (match (params/params-check-headers-mask req)
+          ((res/Err e) (values (wt/resp-text (params/params-error-status e) (core/param-err-msg e)) nil))
+          ((res/Ok mask) (values nil (not (fx= (fxand mask 8) 0))))))))
 
   ;; Feed the already verified bearer subject or pre-body session (wrapped in an unforgeable ctrl/PreVerified
   ;; token) to rate limiting and forward it to the controller without repeating crypto verification.
-  (def- admit-request ((r Runtime) (req wt/WebReq) (env wt/ReqEnv) (body-p bool)) -> Admit (!io !actors !try)
+  (def- admit-request ((r Runtime) (req wt/WebReq) (env wt/ReqEnv) (body-p bool) (has-ct bool)) -> Admit (!io !actors !try)
     (let* ((path (wt/webreq-path req))
            (now (wt/reqenv-now-unix env))
            (bearer (and (ext/mvc-bearer-path-eligible-p path) (bearer-path-p r path)))
            (bpv (if bearer (ctrl/mvc-pre-verify-bearer (runtime-ctrl r) req now) nil)))
       (cond
         ((and bearer (null bpv))
-         (make-admit (wt/resp-with-header (wt/resp-text 401 "Unauthorized") "WWW-Authenticate" "Bearer") nil))
+         (make-admit (wt/resp-with-header (wt/resp-text 401 "Unauthorized") "WWW-Authenticate" "Bearer") nil has-ct))
         ((and body-p (not bearer) (not (mw/csrf-safe-method-p (wt/webreq-method req))))
          (match (ctrl/mvc-pre-verify-session (runtime-ctrl r) req now)
-           ((res/Err w) (make-admit w nil))
-           ((res/Ok spv) (make-admit (rate-rejection r req env nil (ctrl/preverified-session spv)) spv))))
+           ((res/Err w) (make-admit w nil has-ct))
+           ((res/Ok spv) (make-admit (rate-rejection r req env nil (ctrl/preverified-session spv)) spv has-ct))))
         (t
          (let ((subj (if (null bpv) nil (ctrl/preverified-subject bpv))))
-           (make-admit (rate-rejection r req env subj nil) bpv))))))
+           (make-admit (rate-rejection r req env subj nil) bpv has-ct))))))
 
   ;; Run the required controller pipeline. A failed action cannot strand a socket or a drain admission.
   (def- dispatch-action ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (r Runtime) (req wt/WebReq) (env wt/ReqEnv) (entropy mvc/MvcEntropy) (nonce str) (ad Admit))
       -> wt/WebResp (!io !actors !try !fs-ro !fs)
-    (ctrl/mvc-dispatch-pure-pre-checked (runtime-ctrl r) (runtime-routes r) req env entropy nonce (admit-pv ad)
+    (ctrl/mvc-dispatch-pure-pre-checked-ct (runtime-ctrl r) (runtime-routes r) req env entropy nonce (admit-pv ad) (admit-has-ct ad)
       (lambda ((s mvc/SessionData)) -> (res/Result mvc/AuthUser wt/WebErr) (lookup-user r s (wt/reqenv-now-unix env)))
       (lambda ((id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
         (let ((s (mvc/mvcctx-session ctx)))
@@ -743,17 +744,17 @@
 
   ;; In-process dispatch shares the same policy but uses a separate allocator slot.
   (def- run-direct ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (r Runtime) (req wt/WebReq)) -> wt/WebResp (!io !actors !try !fs-ro !fs)
-    (let* ((e (request-entropy)) (env (request-env r e)) (body-p (ext/mvc-body-present-p req))
-           (early (preflight r req body-p))
-           (ad (if (null early) (admit-request r req env body-p) (make-admit early nil)))
-           (blocked (admit-blocked ad)))
-      (if (not (null blocked)) (secure-response r req env (sess/session-cache-private blocked))
-        (let ((ref (net/acr-monotonic-ns)) ((me (pid GateReply)) (self)))
-          (send (runtime-gate r) (DirectNonce ref me))
-          (recv-match
-            ((NonceAnswer tag seq) :when (fx= ref tag)
-             (if (fx< seq 0) (proxy/drain-503-resp) (run-finite action nil r req e env 65535 seq ad)))
-            ((:after 500) (proxy/drain-503-resp)))))))
+    (let* ((e (request-entropy)) (env (request-env r e)) (body-p (ext/mvc-body-present-p req)))
+      (bind ((early (? wt/WebResp)) (has-ct bool)) (preflight r req body-p)
+        (let* ((ad (if (null early) (admit-request r req env body-p has-ct) (make-admit early nil nil)))
+               (blocked (admit-blocked ad)))
+          (if (not (null blocked)) (secure-response r req env (sess/session-cache-private blocked))
+            (let ((ref (net/acr-monotonic-ns)) ((me (pid GateReply)) (self)))
+              (send (runtime-gate r) (DirectNonce ref me))
+              (recv-match
+                ((NonceAnswer tag seq) :when (fx= ref tag)
+                 (if (fx< seq 0) (proxy/drain-503-resp) (run-finite action nil r req e env 65535 seq ad)))
+                ((:after 500) (proxy/drain-503-resp)))))))))
 
   ;; Materialize safe HTML before crossing xa-try: its deferred page can contain a typed closure.
   (def- pack-local ((w wt/WebResp)) -> LocalResponse
@@ -929,21 +930,21 @@
       (dc proxy/DrainCoord) (head srv/H1Head) (prefix str) (slot i64) (seq i64) (raw str) (ka bool)) -> Served (!io !actors !try !fs-ro !fs)
     (let* ((e (entropy-of raw)) (env (request-env r e)) (req (make-request head ""))
            (n (srv/h1head-content-len head)) (sse (equal (wt/webreq-path req) "/mvc/stream"))
-           (bodyless (and ka (fx= n 0) (not (srv/h1head-chunked head)) (not (srv/h1head-expect-100 head))))
-           (early (preflight r req (fx> n 0))))
-      (cond
-        ((not (null early)) (write-secure fd r req env early bodyless prefix))
-        ((srv/h1head-chunked head) (write-secure fd r req env (wt/resp-text 501 "Chunked requests are not supported") nil ""))
-        ((srv/h1head-expect-100 head) (write-secure fd r req env (wt/resp-text 417 "Expectation Failed") nil ""))
-        ((fx> n (wt/WEB-DEFAULT-BODY-BYTES)) (write-secure fd r req env (wt/resp-text 413 "Payload Too Large") nil ""))
-        ((and sse (or (fx> n 0) (not (equal prefix ""))))
-         (write-secure fd r req env (wt/resp-text 400 "Invalid SSE request body") nil ""))
-        (t
-         (let* ((ad (admit-request r req env (fx> n 0))) (blocked (admit-blocked ad)))
-           (cond
-             ((not (null blocked)) (write-secure fd r req env blocked bodyless prefix))
-             (sse (make-served nil 0 (serve-attach fd r dc req env)))
-             (t (serve-body action ex-dir fd r head req prefix e env slot seq ad ka))))))))
+           (bodyless (and ka (fx= n 0) (not (srv/h1head-chunked head)) (not (srv/h1head-expect-100 head)))))
+      (bind ((early (? wt/WebResp)) (has-ct bool)) (preflight r req (fx> n 0))
+        (cond
+          ((not (null early)) (write-secure fd r req env early bodyless prefix))
+          ((srv/h1head-chunked head) (write-secure fd r req env (wt/resp-text 501 "Chunked requests are not supported") nil ""))
+          ((srv/h1head-expect-100 head) (write-secure fd r req env (wt/resp-text 417 "Expectation Failed") nil ""))
+          ((fx> n (wt/WEB-DEFAULT-BODY-BYTES)) (write-secure fd r req env (wt/resp-text 413 "Payload Too Large") nil ""))
+          ((and sse (or (fx> n 0) (not (equal prefix ""))))
+           (write-secure fd r req env (wt/resp-text 400 "Invalid SSE request body") nil ""))
+          (t
+           (let* ((ad (admit-request r req env (fx> n 0) has-ct)) (blocked (admit-blocked ad)))
+             (cond
+               ((not (null blocked)) (write-secure fd r req env blocked bodyless prefix))
+               (sse (make-served nil 0 (serve-attach fd r dc req env)))
+               (t (serve-body action ex-dir fd r head req prefix e env slot seq ad ka)))))))))
 
   ;; Requests one keep-alive connection may serve before closing (fits 16-bit k inside 40-bit seal-seq = seq*65536 + k).
   (def- MAX-CONN-REQS () -> i64 65535)
@@ -1757,19 +1758,19 @@
   (def- run-unified-req ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
       (r Runtime) (req wt/WebReq) (shards (vec (pid NonceShardCmd))) (epoch-tag str))
       -> wt/WebResp (!io !actors !try !fs-ro !fs)
-    (let* ((e (request-entropy)) (env (request-env r e)) (body-p (ext/mvc-body-present-p req))
-           (early (preflight r req body-p))
-           (ad (if (null early) (admit-request r req env body-p) (make-admit early nil)))
-           (blocked (admit-blocked ad)))
-      (if (not (null blocked))
-        (secure-response r req env (sess/session-cache-private blocked))
-        (let* ((sh (at shards (fxand (net/acr-monotonic-ns) 3)))
-               (ns (shard-take-nonce sh epoch-tag))
-               (slot (car ns))
-               (seq (cdr ns)))
-          (if (or (not (fx= slot (trc/MVC-UNIFIED-NONCE-SLOT))) (fx< seq 0))
-            (proxy/drain-503-resp)
-            (run-finite action ex-dir r req e env slot seq ad))))))
+    (let* ((e (request-entropy)) (env (request-env r e)) (body-p (ext/mvc-body-present-p req)))
+      (bind ((early (? wt/WebResp)) (has-ct bool)) (preflight r req body-p)
+        (let* ((ad (if (null early) (admit-request r req env body-p has-ct) (make-admit early nil nil)))
+               (blocked (admit-blocked ad)))
+          (if (not (null blocked))
+            (secure-response r req env (sess/session-cache-private blocked))
+            (let* ((sh (at shards (fxand (net/acr-monotonic-ns) 3)))
+                   (ns (shard-take-nonce sh epoch-tag))
+                   (slot (car ns))
+                   (seq (cdr ns)))
+              (if (or (not (fx= slot (trc/MVC-UNIFIED-NONCE-SLOT))) (fx< seq 0))
+                (proxy/drain-503-resp)
+                (run-finite action ex-dir r req e env slot seq ad))))))))
 
   ;; Execute one unified request under a fault-isolated xa-try boundary using an already-built Runtime.
   (def- dispatch-unified-rt ((r Runtime) (h MvcRuntimeHandle)
