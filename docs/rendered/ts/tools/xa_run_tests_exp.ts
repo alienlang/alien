@@ -11,6 +11,8 @@ export namespace xa_run_tests_exp {
   /** Formatter manifest for benchmark sources, in the runner's original order. */
   export function xrtFmtCheckBenchFiles(): readonly string[] {
     return [
+      "bench/flight_dyn/alien_arm.aln",
+      "bench/flight_dyn/run.aln",
       "bench/mat_constit/alien_arm.aln",
       "bench/mat_constit/run.aln",
       "bench/vib_rotor/alien_arm.aln",
@@ -261,6 +263,9 @@ export namespace xa_run_tests_exp {
   // local
   function xrtFmtCheckTestFilesA(): readonly unknown[] {
     return [
+      "tests/exp_flight_dyn_test.aln",
+      "tests/exp_flight_dyn_edge_test.aln",
+      "tests/exp_flight_dyn_review_test.aln",
       "tests/exp_mat_constit_test.aln",
       "tests/exp_mat_constit_edge_test.aln",
       "tests/exp_vib_rotor_test.aln",
@@ -805,6 +810,7 @@ export namespace xa_run_tests_exp {
   // local
   function xrtWave1ExpJobsB(): readonly XrtExpJobSpec[] {
     return [
+      pkgJob("exp-flight-dyn-test", ["flight_dyn"]),
       pkgJob("exp-vib-rotor-test", ["vib_rotor"]),
       pkgJob("exp-heat-transfer-test", ["heat_transfer"]),
       pkgJob("exp-echem-battery-test", ["echem_battery"]),
