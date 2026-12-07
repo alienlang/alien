@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 183 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -139,18 +139,25 @@ export function xaBeWasmEmitData(rec: unknown, mc: unknown): unknown {
   return mapPut(mc, "cmod", xaCmodEmitData(rec, (mc.get("cmod") ?? null)));
 }
 
-/** Push a boxed f64 constant (static 16-byte box object, tag 5) as an i64 val. */
+/** Push a boxed f64 constant (static 16-byte box object, tag 5) as an i64 val, deduplicated by raw bits. */
 export function xaBeWasmStaticF64Box(bits: unknown, mc: unknown, acc: unknown): unknown {
-  const lp = xaBeWasmNewLbl("xbw_df64_", mc);
-  const lbl = head(lp);
-  const mc1 = (() => {
-    const __th_1 = tail(lp);
-    const __th_2 = xaBeWasmEmitData([50n], __th_1);
-    const __th_3 = xaBeWasmEmitData([0n, lbl], __th_2);
-    const __th_4 = xaBeWasmEmitData([46n, 4312n], __th_3);
-    return xaBeWasmEmitData([46n, bits], __th_4);
-  })();
-  return cons(xaBeWasmAddr64(lbl, 5n, acc), mc1);
+  const fmap = (mc.get("f64-lbls") ?? null);
+  const hit = ((fmap === null) ? null : (fmap.get(bits) ?? null));
+  if ((!(hit === null))) {
+    return cons(xaBeWasmAddr64(hit, 5n, acc), mc);
+  } else {
+    const lp = xaBeWasmNewLbl("xbw_df64_", mc);
+    const lbl = head(lp);
+    const mc1 = (() => {
+      const __th_1 = tail(lp);
+      const __th_2 = xaBeWasmEmitData([50n], __th_1);
+      const __th_3 = xaBeWasmEmitData([0n, lbl], __th_2);
+      const __th_4 = xaBeWasmEmitData([46n, 4312n], __th_3);
+      return xaBeWasmEmitData([46n, bits], __th_4);
+    })();
+    const mc2 = ((fmap === null) ? mc1 : mapPut(mc1, "f64-lbls", mapPut(fmap, bits, lbl)));
+    return cons(xaBeWasmAddr64(lbl, 5n, acc), mc2);
+  }
 }
 
 /** Push a static string object pointer (tag 2), using the empty-string singleton for "". */
@@ -232,22 +239,36 @@ export function xaBeWasmDataConst(lbl: unknown, boxed: unknown, fx: unknown, mc:
     } else if (al_equal(kind, "raw")) {
       if (numberp(payload)) {
         return cons(xaObjWasmI64Const(payload, acc), mc);
-      } else if (stringp(payload)) {
-        const lp = xaBeWasmNewLbl("xbw_dr_", mc);
-        const l2 = head(lp);
-        const mc1 = tail(lp);
-        const cm = xaBeA64EmitRawStrData(l2, payload, (mc1.get("cmod") ?? null));
-        return cons(xaBeWasmAddr64(l2, 0n, acc), mapPut(mc1, "cmod", cm));
-      } else if ((pairp(payload) || vecp(payload))) {
-        const lp = xaBeWasmNewLbl("xbw_dr_", mc);
-        const l2 = head(lp);
-        const mc1 = (() => {
-          const __th_1 = tail(lp);
-          const __th_2 = xaBeWasmEmitData([50n], __th_1);
-          return xaBeWasmEmitData([0n, l2], __th_2);
-        })();
-        const cm = xaBeA64EmitByteListData(xaBeA64VecToList(payload), (mc1.get("cmod") ?? null));
-        return cons(xaBeWasmAddr64(l2, 0n, acc), mapPut(mc1, "cmod", cm));
+      } else if ((stringp(payload) || pairp(payload) || vecp(payload))) {
+        const rmap = (mc.get("raw-lbls") ?? null);
+        const rkey = ((rmap === null) ? null : ((al_truthy((fx.get("rt-p") ?? null)) ? "r:" : "u:") + al_str(lbl)));
+        const hit = ((rkey === null) ? null : (rmap.get(rkey) ?? null));
+        if ((!(hit === null))) {
+          if (al_equal(head(hit), payload)) {
+            return cons(xaBeWasmAddr64(tail(hit), 0n, acc), mc);
+          } else {
+            throw new Error(("xa-be-wasm: conflicting raw data payload for label " + rkey));
+          }
+        } else {
+          const lp = xaBeWasmNewLbl("xbw_dr_", mc);
+          const l2 = head(lp);
+          const mc1 = tail(lp);
+          const mc2 = (
+            stringp(payload)
+              ? mapPut(mc1, "cmod", xaBeA64EmitRawStrData(l2, payload, (mc1.get("cmod") ?? null)))
+              : (() => {
+                const m1 = (() => {
+                  const __th_1 = mc1;
+                  const __th_2 = xaBeWasmEmitData([50n], __th_1);
+                  return xaBeWasmEmitData([0n, l2], __th_2);
+                })();
+                const cm = xaBeA64EmitByteListData(xaBeA64VecToList(payload), (m1.get("cmod") ?? null));
+                return mapPut(m1, "cmod", cm);
+              })()
+          );
+          const mc3 = ((rkey === null) ? mc2 : mapPut(mc2, "raw-lbls", mapPut(rmap, rkey, cons(payload, l2))));
+          return cons(xaBeWasmAddr64(l2, 0n, acc), mc3);
+        }
       } else {
         return cons(xaObjWasmI64Const(0n, acc), mc);
       }
@@ -295,10 +316,19 @@ export function xaBeWasmOp(op: unknown, want: unknown, boxed: unknown, fx: unkno
   const a1 = xaAirVOpArg1(op);
   if (al_eq(tag, sym("var"))) {
     const kw = xaBeWasmKconstOf(a1, fx);
-    if ((kw === null)) {
-      return cons(xaBeWasmConv(xaBeWasmLvt(a1, fx), want, xaObjWasmLocalGet(xaBeWasmLoc(a1, fx), acc)), mc);
-    } else {
+    if ((!(kw === null))) {
       return cons(xaBeWasmConv(126n, want, xaObjWasmI64Const(kw, acc)), mc);
+    } else {
+      const srm = (fx.get("slot-res") ?? null);
+      const sk = ((srm === null) ? null : (srm.get(a1) ?? null));
+      if ((!(sk === null))) {
+        return cons(
+          xaBeWasmConv(126n, want, xaObjWasmMem(41n, 3n, al_wrap((8n * sk)), xaObjWasmLocalGet((fx.get("tsb") ?? null), acc))),
+          mc
+        );
+      } else {
+        return cons(xaBeWasmConv(xaBeWasmLvt(a1, fx), want, xaObjWasmLocalGet(xaBeWasmLoc(a1, fx), acc)), mc);
+      }
     }
   } else if (al_eq(tag, sym("imm-i"))) {
     if (al_truthy(boxed)) {
@@ -357,9 +387,20 @@ export function xaBeWasmOps(ops: unknown, wants: unknown, fx: unknown, mc: unkno
   }
 }
 
-/** Store the i64/f64/... value on the stack (valtype `from`) into SSA destination `name`. */
+/** Store the i64/f64/... value on the stack (valtype `from`) into SSA destination `name` (or its shadow slot when slot-resident). */
 export function xaBeWasmSet(name: unknown, from: unknown, fx: unknown, acc: unknown): unknown {
-  return xaObjWasmLocalSet(xaBeWasmLoc(name, fx), xaBeWasmConv(from, xaBeWasmLvt(name, fx), acc));
+  const srm = (fx.get("slot-res") ?? null);
+  const sk = ((srm === null) ? null : (srm.get(name) ?? null));
+  if ((!(sk === null))) {
+    const ta = (fx.get("ta") ?? null);
+    const __th_1 = xaBeWasmConv(from, 126n, acc);
+    const __th_2 = xaObjWasmLocalSet(ta, __th_1);
+    const __th_3 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_2);
+    const __th_4 = xaObjWasmLocalGet(ta, __th_3);
+    return xaObjWasmMem(55n, 3n, al_wrap((8n * sk)), __th_4);
+  } else {
+    return xaObjWasmLocalSet(xaBeWasmLoc(name, fx), xaBeWasmConv(from, xaBeWasmLvt(name, fx), acc));
+  }
 }
 
 /** Sign-extend the i64 on the stack to the canonical form of a narrow integer type (no-op for 64-bit types). */
@@ -403,25 +444,44 @@ export function xaBeWasmMemWidth(ty: unknown): unknown {
   }
 }
 
+/** Name of the outlined bounds-check helper for access width nb, or nil. */
+export function xaBeWasmChkStub(nb: unknown): unknown {
+  if ((nb === 1n)) {
+    return "__wasm_chk1";
+  } else if ((nb === 2n)) {
+    return "__wasm_chk2";
+  } else if ((nb === 4n)) {
+    return "__wasm_chk4";
+  } else if ((nb === 8n)) {
+    return "__wasm_chk8";
+  } else if ((nb === 16n)) {
+    return "__wasm_chk16";
+  } else {
+    return null;
+  }
+}
+
 /**
- * Turn the i64 address on the stack into a bounds-checked i32 address for an access of nb bytes (its width plus any
- * static memarg offset). An address below 4 KiB, or one whose last byte lies past memory, raises the recoverable
- * memory-fault error (rt_wasm_oob_trap leaves through the exit tag) instead of an uncatchable wasm trap, so export-c
- * wrappers still unwind their shadow frames, arenas and FFI buffers. The test is (addr - 4096) >u ($memlim4k - nb),
- * read from a per-width limit global for the common widths; $memlim4k is always far above nb, so the right side
- * cannot wrap. A failing test branches to the function's shared trap block (xa-be-wasm-oob-br).
+ * Turn the i64 address on the stack into a bounds-checked i32 address for an access of nb bytes. Calls the low-index
+ * outlined `__wasm_chkN` helper when present, falling back to inline checking for custom widths or unit fixtures.
  */
 export function xaBeWasmChkAddr(nb: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
-  const ta = (fx.get("ta") ?? null);
-  const lim = xaBeWasmGLim(nb);
-  const __th_1 = acc;
-  const __th_2 = xaObjWasmLocalTee(ta, __th_1);
-  const __th_3 = xaObjWasmI64Const(4096n, __th_2);
-  const __th_4 = xaObjWasmOp(125n, __th_3);
-  const __th_5 = xaBeWasmChkLimit(nb, lim, __th_4);
-  const __th_6 = xaBeWasmOobBr(__th_5);
-  const __th_7 = xaObjWasmLocalGet(ta, __th_6);
-  return xaObjWasmOp(167n, __th_7);
+  const snm = xaBeWasmChkStub(nb);
+  const info = ((snm === null) ? null : xaBeWasmFnInfo(snm, mc));
+  if ((!(info === null))) {
+    return xaObjWasmCall(nth(0n, info), acc);
+  } else {
+    const ta = (fx.get("ta") ?? null);
+    const lim = xaBeWasmGLim(nb);
+    const __th_1 = acc;
+    const __th_2 = xaObjWasmLocalTee(ta, __th_1);
+    const __th_3 = xaObjWasmI64Const(4096n, __th_2);
+    const __th_4 = xaObjWasmOp(125n, __th_3);
+    const __th_5 = xaBeWasmChkLimit(nb, lim, __th_4);
+    const __th_6 = xaBeWasmOobBr(__th_5);
+    const __th_7 = xaObjWasmLocalGet(ta, __th_6);
+    return xaObjWasmOp(167n, __th_7);
+  }
 }
 
 /**
@@ -679,36 +739,62 @@ export function xaBeWasmCodeLblName(lbl: unknown, mc: unknown): unknown {
   }
 }
 
-/** Spill the given val names to their shadow slots. */
+/** Spill the given val names to their shadow slots (skipping slot-resident vals, already written on definition). */
 export function xaBeWasmSpill(names: unknown, fx: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return acc;
   } else {
-    const k = ((fx.get("slots") ?? null).get(head(names)) ?? null);
-    return xaBeWasmSpill(tail(names), fx, (() => {
-      const __th_1 = acc;
-      const __th_2 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_1);
-      const __th_3 = xaObjWasmLocalGet(xaBeWasmLoc(head(names), fx), __th_2);
-      return xaObjWasmMem(55n, 3n, al_wrap((8n * k)), __th_3);
-    })());
+    const nm = head(names);
+    const srm = (fx.get("slot-res") ?? null);
+    if (((!(srm === null)) && (!((srm.get(nm) ?? null) === null)))) {
+      return xaBeWasmSpill(tail(names), fx, acc);
+    } else {
+      const k = ((fx.get("slots") ?? null).get(nm) ?? null);
+      return xaBeWasmSpill(tail(names), fx, (() => {
+        const __th_1 = acc;
+        const __th_2 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_1);
+        const __th_3 = xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), __th_2);
+        return xaObjWasmMem(55n, 3n, al_wrap((8n * k)), __th_3);
+      })());
+    }
   }
 }
 
-/**
- * Reload the given val names from their shadow slots (the GC may have moved them). The slot keeps the value: a
- * collection forwards every slot of a live frame, and the arena-exit scrub clears the dead ones before a rewind.
- */
+/** Reload the given val names from their shadow slots (skipping slot-resident vals, always read directly from their slot). */
 export function xaBeWasmReload(names: unknown, fx: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return acc;
   } else {
-    const k = ((fx.get("slots") ?? null).get(head(names)) ?? null);
-    return xaBeWasmReload(tail(names), fx, (() => {
-      const __th_1 = acc;
-      const __th_2 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_1);
-      const __th_3 = xaObjWasmMem(41n, 3n, al_wrap((8n * k)), __th_2);
-      return xaObjWasmLocalSet(xaBeWasmLoc(head(names), fx), __th_3);
-    })());
+    const nm = head(names);
+    const srm = (fx.get("slot-res") ?? null);
+    if (((!(srm === null)) && (!((srm.get(nm) ?? null) === null)))) {
+      return xaBeWasmReload(tail(names), fx, acc);
+    } else {
+      const k = ((fx.get("slots") ?? null).get(nm) ?? null);
+      return xaBeWasmReload(tail(names), fx, (() => {
+        const __th_1 = acc;
+        const __th_2 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_1);
+        const __th_3 = xaObjWasmMem(41n, 3n, al_wrap((8n * k)), __th_2);
+        return xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), __th_3);
+      })());
+    }
+  }
+}
+
+/** True when at least one name in `names` is NOT slot-resident (needs local spill/reload around a safepoint). */
+export function xaBeWasmAnyLocalValP(names: unknown, fx: unknown): unknown {
+  const srm = (fx.get("slot-res") ?? null);
+  return xaBeWasmAnyLocalValLoop(names, srm);
+}
+
+/** Tail-recursive check of xa-be-wasm-any-local-val-p. */
+export function xaBeWasmAnyLocalValLoop(names: unknown, srm: unknown): unknown {
+  if ((names === null)) {
+    return null;
+  } else if (((srm === null) || ((srm.get(head(names)) ?? null) === null))) {
+    return true;
+  } else {
+    return xaBeWasmAnyLocalValLoop(tail(names), srm);
   }
 }
 
@@ -947,7 +1033,7 @@ export function xaBeWasmEmitCallClo(ins: unknown, bi: unknown, ii: unknown, fx: 
   return cons(xaBeWasmReload(xs, fx, a4), tail(r2));
 }
 
-/** Lower l.alloc: inline bump fast path for constant sizes, rt_alloc otherwise; stores the header. */
+/** Lower l.alloc: outlined bump fast path via `__wasm_alloc_hdr` (empty live-set) or `__wasm_try_alloc`, storing hdr. */
 export function xaBeWasmEmitAlloc(ins: unknown, bi: unknown, ii: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const args = xaAirInstArgs(ins);
   const opN = nth(0n, args);
@@ -956,50 +1042,85 @@ export function xaBeWasmEmitAlloc(ins: unknown, bi: unknown, ii: unknown, fx: un
   const ta = (fx.get("ta") ?? null);
   const tb = (fx.get("tb") ?? null);
   const immP = xaBeWasmAllocImmP(opN);
+  const tryInfo = xaBeWasmFnInfo("__wasm_try_alloc", mc);
+  const hdrInfo = xaBeWasmFnInfo("__wasm_alloc_hdr", mc);
   const slowIdx = nth(0n, xaBeWasmFnInfo("rt_alloc_slow", mc));
-  const r0 = (
-    al_truthy(immP)
-      ? (() => {
-        const sz = xaBeWasmAlign(xaAirVOpArg1(opN), 8n);
-        return cons(
-          xaBeWasmAsm(
-            acc,
-            gget(xaBeWasmGHp()),
-            i64(sz),
-            op(124n),
-            ltee(ta),
-            gget(xaBeWasmGHl()),
-            op(88n),
-            gget(xaBeWasmGGcStress()),
-            op(69n),
-            op(113n),
-            if_(126n),
-            gget(xaBeWasmGHp()),
-            lget(ta),
-            gset(xaBeWasmGHp()),
-            else_(),
-            xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
-            i64(sz),
-            call(slowIdx),
-            xaBeWasmReload(xs, fx),
-            end()
-          ),
-          mc
-        );
-      })()
-      : (() => {
-        const a1 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc);
-        const r = xaBeWasmOp(opN, 126n, null, fx, mc, a1);
-        return cons(
-          xaBeWasmReload(xs, fx, xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_alloc", mc)), head(r))),
-          tail(r)
-        );
-      })()
-  );
-  const a2 = xaBeWasmAsm(head(r0), ltee(tb), op(167n));
-  const r3 = xaBeWasmOp(opH, 126n, null, fx, tail(r0), a2);
-  const a4 = xaBeWasmAsm(head(r3), mem(55n, 3n, 0n), lget(tb));
-  return cons(xaBeWasmSet(xaAirVDstName(head(xaAirInstDsts(ins))), 126n, fx, a4), tail(r3));
+  if ((al_truthy(immP) &&
+    al_eq(xaAirVOpTag(opH), sym("imm-i")) &&
+    (!(al_truthy(xaBeWasmAnyLocalValP(xs, fx)))) &&
+    (!(hdrInfo === null)))) {
+    const sz = xaBeWasmAlign(xaAirVOpArg1(opN), 8n);
+    const r1 = xaBeWasmOp(opH, 126n, null, fx, mc, xaObjWasmI64Const(sz, acc));
+    return cons(
+      xaBeWasmSet(xaAirVDstName(head(xaAirInstDsts(ins))), 126n, fx, xaObjWasmCall(nth(0n, hdrInfo), head(r1))),
+      tail(r1)
+    );
+  } else {
+    const r0 = (
+      al_truthy(immP)
+        ? (() => {
+          const sz = xaBeWasmAlign(xaAirVOpArg1(opN), 8n);
+          if ((!(tryInfo === null))) {
+            return cons(
+              xaBeWasmAsm(
+                acc,
+                i64(sz),
+                call(nth(0n, tryInfo)),
+                ltee(tb),
+                op(80n),
+                if_(64n),
+                xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
+                i64(sz),
+                call(slowIdx),
+                lset(tb),
+                xaBeWasmReload(xs, fx),
+                end(),
+                lget(tb)
+              ),
+              mc
+            );
+          } else {
+            return cons(
+              xaBeWasmAsm(
+                acc,
+                gget(xaBeWasmGHp()),
+                i64(sz),
+                op(124n),
+                ltee(ta),
+                gget(xaBeWasmGHl()),
+                op(88n),
+                gget(xaBeWasmGGcStress()),
+                op(69n),
+                op(113n),
+                if_(126n),
+                gget(xaBeWasmGHp()),
+                lget(ta),
+                gset(xaBeWasmGHp()),
+                else_(),
+                xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
+                i64(sz),
+                call(slowIdx),
+                xaBeWasmReload(xs, fx),
+                end()
+              ),
+              mc
+            );
+          }
+        })()
+        : (() => {
+          const a1 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc);
+          const r = xaBeWasmOp(opN, 126n, null, fx, mc, a1);
+          return cons(
+            xaBeWasmReload(xs, fx, xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_alloc", mc)), head(r))),
+            tail(r)
+          );
+        })()
+    );
+    const a2 = xaBeWasmAsm(head(r0), ltee(tb), op(167n));
+    const r3 = xaBeWasmOp(opH, 126n, null, fx, tail(r0), a2);
+    const a4 = xaBeWasmAsm(head(r3), mem(55n, 3n, 0n), lget(tb));
+    return cons(xaBeWasmSet(xaAirVDstName(head(xaAirInstDsts(ins))), 126n, fx, a4), tail(r3));
+  }
 }
 
 /** Lower l.alloc.fill N HDR v: allocate through rt_alloc, store the header, then fill and barrier via rt_wasm_alloc_fill. */
@@ -1447,7 +1568,57 @@ export function xaBeWasmMove(ins: unknown, fx: unknown, mc: unknown, acc: unknow
   return cons(xaBeWasmSet(dn, vt, fx, head(r)), tail(r));
 }
 
-/** Lower l.load family: (type T) base off. */
+/** Name of the specialized 1-arg 64-bit load helper for constant offset `k`, or nil. */
+export function xaBeWasmLd64OffStub(k: unknown): unknown {
+  if ((k === 0n)) {
+    return "__wasm_ld64";
+  } else if ((k === -5n)) {
+    return "__wasm_ld64_m5";
+  } else if ((k === 3n)) {
+    return "__wasm_ld64_3";
+  } else if ((k === 6n)) {
+    return "__wasm_ld64_6";
+  } else if ((k === 7n)) {
+    return "__wasm_ld64_7";
+  } else if ((k === 8n)) {
+    return "__wasm_ld64_8";
+  } else if ((k === 11n)) {
+    return "__wasm_ld64_11";
+  } else if ((k === 14n)) {
+    return "__wasm_ld64_14";
+  } else if ((k === 15n)) {
+    return "__wasm_ld64_15";
+  } else if ((k === 16n)) {
+    return "__wasm_ld64_16";
+  } else if ((k === 19n)) {
+    return "__wasm_ld64_19";
+  } else if ((k === 24n)) {
+    return "__wasm_ld64_24";
+  } else if ((k === 27n)) {
+    return "__wasm_ld64_27";
+  } else {
+    return null;
+  }
+}
+
+/** Name of the specialized 2-arg 64-bit store helper for constant offset `k`, or nil. */
+export function xaBeWasmSt64OffStub(k: unknown): unknown {
+  if ((k === 0n)) {
+    return "__wasm_st64";
+  } else if ((k === 8n)) {
+    return "__wasm_st64_8";
+  } else if ((k === 16n)) {
+    return "__wasm_st64_16";
+  } else if ((k === 24n)) {
+    return "__wasm_st64_24";
+  } else if ((k === 32n)) {
+    return "__wasm_st64_32";
+  } else {
+    return null;
+  }
+}
+
+/** Lower l.load family: (type T) base off. Outlines 64-bit and i8 loads to low-index helpers. */
 export function xaBeWasmEmitLoad(ins: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const args = xaAirInstArgs(ins);
   const ty = xaBeWasmImmType(args);
@@ -1455,23 +1626,85 @@ export function xaBeWasmEmitLoad(ins: unknown, fx: unknown, mc: unknown, acc: un
   const d = head(xaAirInstDsts(ins));
   const mty = ((ty === null) ? xaBeWasmTyname(xaAirVDstType(d)) : ty);
   const off = (pairp(tail(rest)) ? nth(1n, rest) : [sym("imm-i"), 0n]);
-  const r = xaBeWasmAddrB(nth(0n, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc);
-  return cons(
-    xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx, xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), head(r))),
-    tail(r)
-  );
+  const ldInfo = xaBeWasmFnInfo("__wasm_ld64_o", mc);
+  const ld8Info = xaBeWasmFnInfo("__wasm_ld8_o", mc);
+  const chkP = al_bool((!(xaBeWasmFnInfo("__wasm_chk8", mc) === null)));
+  if (((!(ldInfo === null)) && (xaBeWasmMemVt(mty) === 126n) && (xaBeWasmMemWidth(mty) === 8n))) {
+    const spec = (al_eq(xaAirVOpTag(off), sym("imm-i")) ? xaBeWasmLd64OffStub(xaAirVOpArg1(off)) : null);
+    const r0 = xaBeWasmOp(nth(0n, rest), 126n, null, fx, mc, acc);
+    if ((!(spec === null))) {
+      return cons(
+        xaBeWasmSet(xaAirVDstName(d), 126n, fx, xaObjWasmCall(xaBeWasmFidx(spec, tail(r0)), head(r0))),
+        tail(r0)
+      );
+    } else {
+      const r1 = xaBeWasmOp(off, 126n, null, fx, tail(r0), head(r0));
+      return cons(xaBeWasmSet(xaAirVDstName(d), 126n, fx, xaObjWasmCall(nth(0n, ldInfo), head(r1))), tail(r1));
+    }
+  } else if (((!(ld8Info === null)) && al_equal(mty, "i8"))) {
+    const r0 = xaBeWasmOp(nth(0n, rest), 126n, null, fx, mc, acc);
+    if ((al_eq(xaAirVOpTag(off), sym("imm-i")) && (xaAirVOpArg1(off) === 0n))) {
+      return cons(
+        xaBeWasmSet(xaAirVDstName(d), 126n, fx, xaObjWasmCall(xaBeWasmFidx("__wasm_ld8", tail(r0)), head(r0))),
+        tail(r0)
+      );
+    } else {
+      const r1 = xaBeWasmOp(off, 126n, null, fx, tail(r0), head(r0));
+      return cons(xaBeWasmSet(xaAirVDstName(d), 126n, fx, xaObjWasmCall(nth(0n, ld8Info), head(r1))), tail(r1));
+    }
+  } else if (al_truthy(chkP)) {
+    const r = xaBeWasmAddr(nth(0n, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc);
+    return cons(xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, head(r))), tail(r));
+  } else {
+    const r = xaBeWasmAddrB(nth(0n, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc);
+    return cons(
+      xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx, xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), head(r))),
+      tail(r)
+    );
+  }
 }
 
-/** Lower l.store family: (type T) base off val. */
+/** Lower l.store family: (type T) base off val. Outlines 64-bit and i8 stores to low-index helpers. */
 export function xaBeWasmEmitStore(ins: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const args = xaAirInstArgs(ins);
   const ty = xaBeWasmImmType(args);
   const rest = ((ty === null) ? args : tail(args));
+  const off = nth(1n, rest);
   const vop = nth(2n, rest);
   const mty = ((ty === null) ? xaBeWasmOpty(vop, fx) : ty);
-  const r0 = xaBeWasmAddrB(nth(0n, rest), nth(1n, rest), xaBeWasmMemWidth(mty), fx, mc, acc);
-  const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx, tail(r0), head(r0));
-  return cons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(nth(1n, rest)), head(r1)), tail(r1));
+  const stInfo = xaBeWasmFnInfo("__wasm_st64_o", mc);
+  const st8Info = xaBeWasmFnInfo("__wasm_st8_o", mc);
+  const chkP = al_bool((!(xaBeWasmFnInfo("__wasm_chk8", mc) === null)));
+  if (((!(stInfo === null)) && (xaBeWasmMemVt(mty) === 126n) && (xaBeWasmMemWidth(mty) === 8n))) {
+    const spec = (al_eq(xaAirVOpTag(off), sym("imm-i")) ? xaBeWasmSt64OffStub(xaAirVOpArg1(off)) : null);
+    const r0 = xaBeWasmOp(nth(0n, rest), 126n, null, fx, mc, acc);
+    if ((!(spec === null))) {
+      const r1 = xaBeWasmOp(vop, 126n, null, fx, tail(r0), head(r0));
+      return cons(xaObjWasmCall(xaBeWasmFidx(spec, tail(r1)), head(r1)), tail(r1));
+    } else {
+      const r1 = xaBeWasmOp(off, 126n, null, fx, tail(r0), head(r0));
+      const r2 = xaBeWasmOp(vop, 126n, null, fx, tail(r1), head(r1));
+      return cons(xaObjWasmCall(nth(0n, stInfo), head(r2)), tail(r2));
+    }
+  } else if (((!(st8Info === null)) && al_equal(mty, "i8"))) {
+    const r0 = xaBeWasmOp(nth(0n, rest), 126n, null, fx, mc, acc);
+    if ((al_eq(xaAirVOpTag(off), sym("imm-i")) && (xaAirVOpArg1(off) === 0n))) {
+      const r1 = xaBeWasmOp(vop, 126n, null, fx, tail(r0), head(r0));
+      return cons(xaObjWasmCall(xaBeWasmFidx("__wasm_st8", tail(r1)), head(r1)), tail(r1));
+    } else {
+      const r1 = xaBeWasmOp(off, 126n, null, fx, tail(r0), head(r0));
+      const r2 = xaBeWasmOp(vop, 126n, null, fx, tail(r1), head(r1));
+      return cons(xaObjWasmCall(nth(0n, st8Info), head(r2)), tail(r2));
+    }
+  } else if (al_truthy(chkP)) {
+    const r0 = xaBeWasmAddr(nth(0n, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc);
+    const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx, tail(r0), head(r0));
+    return cons(xaBeWasmStoreTy(mty, head(r1)), tail(r1));
+  } else {
+    const r0 = xaBeWasmAddrB(nth(0n, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc);
+    const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx, tail(r0), head(r0));
+    return cons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), head(r1)), tail(r1));
+  }
 }
 
 /** Lower l.loadx: (type T) base idx scale off. */
@@ -1482,11 +1715,17 @@ export function xaBeWasmEmitLoadx(ins: unknown, fx: unknown, mc: unknown, acc: u
   const d = head(xaAirInstDsts(ins));
   const mty = ((ty === null) ? xaBeWasmTyname(xaAirVDstType(d)) : ty);
   const off = ((xaListLen(rest) >= 4n) ? nth(3n, rest) : [sym("imm-i"), 0n]);
-  const r = xaBeWasmAddrxB(nth(0n, rest), nth(1n, rest), nth(2n, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc);
-  return cons(
-    xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx, xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), head(r))),
-    tail(r)
-  );
+  const chkP = al_bool((!(xaBeWasmFnInfo("__wasm_chk8", mc) === null)));
+  if (al_truthy(chkP)) {
+    const r = xaBeWasmAddrx(nth(0n, rest), nth(1n, rest), nth(2n, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc);
+    return cons(xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, head(r))), tail(r));
+  } else {
+    const r = xaBeWasmAddrxB(nth(0n, rest), nth(1n, rest), nth(2n, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc);
+    return cons(
+      xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx, xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), head(r))),
+      tail(r)
+    );
+  }
 }
 
 /** Lower l.storex: (type T) base idx scale off val. */
@@ -1498,9 +1737,16 @@ export function xaBeWasmEmitStorex(ins: unknown, fx: unknown, mc: unknown, acc: 
   const vop = nth(al_wrap((n - 1n)), rest);
   const off = ((n >= 5n) ? nth(3n, rest) : [sym("imm-i"), 0n]);
   const mty = ((ty === null) ? xaBeWasmOpty(vop, fx) : ty);
-  const r0 = xaBeWasmAddrxB(nth(0n, rest), nth(1n, rest), nth(2n, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc);
-  const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx, tail(r0), head(r0));
-  return cons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), head(r1)), tail(r1));
+  const chkP = al_bool((!(xaBeWasmFnInfo("__wasm_chk8", mc) === null)));
+  if (al_truthy(chkP)) {
+    const r0 = xaBeWasmAddrx(nth(0n, rest), nth(1n, rest), nth(2n, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc);
+    const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx, tail(r0), head(r0));
+    return cons(xaBeWasmStoreTy(mty, head(r1)), tail(r1));
+  } else {
+    const r0 = xaBeWasmAddrxB(nth(0n, rest), nth(1n, rest), nth(2n, rest), off, xaBeWasmMemWidth(mty), fx, mc, acc);
+    const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx, tail(r0), head(r0));
+    return cons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), head(r1)), tail(r1));
+  }
 }
 
 /** Lower l.store.wb obj off v: plain store followed by the rt_rem_slot generational/arena barrier. */
@@ -1584,12 +1830,15 @@ export function xaBeWasmEmitMemBulk(ins: unknown, copyP: unknown, fx: unknown, m
     xaBeWasmOobBr()
   );
   const r1 = xaBeWasmOp(nth(0n, args), 126n, null, fx, tail(r0), a0);
-  const a1 = xaBeWasmChkRange(tc, fx, tail(r1), xaBeWasmChkAddr(1n, fx, tail(r1), head(r1)));
+  const a1 = xaBeWasmChkRange(tc, fx, tail(r1), xaBeWasmChkAddr(1n, fx, tail(r1), xaObjWasmLocalTee((fx.get("ta") ?? null), head(r1))));
   const r2 = (
     al_truthy(copyP)
       ? (() => {
         const r = xaBeWasmOp(nth(1n, args), 126n, null, fx, tail(r1), a1);
-        return cons(xaBeWasmChkRange(tc, fx, tail(r), xaBeWasmChkAddr(1n, fx, tail(r), head(r))), tail(r));
+        return cons(
+          xaBeWasmChkRange(tc, fx, tail(r), xaBeWasmChkAddr(1n, fx, tail(r), xaObjWasmLocalTee((fx.get("ta") ?? null), head(r)))),
+          tail(r)
+        );
       })()
       : xaBeWasmOp(nth(1n, args), 127n, null, fx, tail(r1), a1)
   );
@@ -2406,10 +2655,33 @@ export function xaBeWasmHostEnter(fx: unknown, mc: unknown, acc: unknown): unkno
   );
 }
 
-/** Emit the frame epilogue (restore $fp and $ssp) when the function owns a shadow frame. */
-export function xaBeWasmEpi(fx: unknown, acc: unknown): unknown {
+/**
+ * True when outlined shadow-frame prologue/epilogue helpers may be emitted strictly as a matched pair.
+ * Disabled for functions with catch/try handlers (`has-hnd`) so `$fp`/`tprev` always use local-based restoration.
+ */
+export function xaBeWasmOutlinedFrameP(fx: unknown, mc: unknown): unknown {
+  const ng = (fx.get("noguard") ?? null);
+  return (
+    al_bool((!(al_truthy((fx.get("has-hnd") ?? null))))) &&
+    (
+      al_bool((!(xaBeWasmFnInfo("__wasm_epi", mc) === null))) &&
+      (
+        al_bool((!(xaBeWasmFnInfo("__wasm_epi1", mc) === null))) &&
+        (
+          al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_ng" : "__wasm_pro"), mc) === null))) &&
+          al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro0_ng" : "__wasm_pro0"), mc) === null)))
+        )
+      )
+    )
+  );
+}
+
+/** Emit the frame epilogue (restore $fp and $ssp from [$fp] and $fp + 8 via `__wasm_epi`, paired with `__wasm_pro*`). */
+export function xaBeWasmEpi(fx: unknown, mc: unknown, acc: unknown): unknown {
   if ((!(al_truthy((fx.get("framed") ?? null))))) {
     return acc;
+  } else if (al_truthy(xaBeWasmOutlinedFrameP(fx, mc))) {
+    return xaObjWasmCall(nth(0n, xaBeWasmFnInfo("__wasm_epi", mc)), acc);
   } else {
     return xaBeWasmAsm(
       acc,
@@ -2424,66 +2696,78 @@ export function xaBeWasmEpi(fx: unknown, acc: unknown): unknown {
   }
 }
 
-/**
- * Emit the frame prologue: check the shadow stack, allocate [raw area | N GC slots | N | prev-fp], zero slots, link
- * $fp. Ordinary functions must stay above the 64 KiB red zone (rt_sb_stack_err raises the recoverable Stack overflow
- * error); noguard runtime routines, the whole fatal-error path among them, may use the red zone down to the shadow
- * floor, where rt_wasm_stack_trap reports the overflow without a frame, so reporting it never recurses. The signed
- * compare keeps a frame larger than $ssp from wrapping past the check.
- */
+/** Emit the frame prologue via outlined `__wasm_pro0` (strictly N=0, R=0, tot=16) or `__wasm_pro`, paired with epilogue. */
 export function xaBeWasmPro(fx: unknown, mc: unknown, acc: unknown): unknown {
   if ((!(al_truthy((fx.get("framed") ?? null))))) {
     return acc;
   } else {
     const n = (fx.get("N") ?? null);
     const rb = (fx.get("R") ?? null);
-    const ta = (fx.get("ta") ?? null);
     const tot = al_wrap((al_wrap((8n * al_wrap((n + 2n)))) + rb));
     const ng = (fx.get("noguard") ?? null);
-    const lim = (al_truthy(ng) ? xaBeWasmShadowLo() : xaBeWasmShadowSoft());
-    const err = xaBeWasmFidx((al_truthy(ng) ? "rt_wasm_stack_trap" : "rt_sb_stack_err"), mc);
-    const a0 = xaBeWasmAsm(
-      acc,
-      gget(xaBeWasmGSsp()),
-      i64(tot),
-      op(125n),
-      ltee(ta),
-      i64(lim),
-      op(83n),
-      if_(64n),
-      call(err),
-      unreach(),
-      end(),
-      lget(ta),
-      op(167n),
-      lset((fx.get("tlow") ?? null)),
-      lget(ta),
-      i64(rb),
-      op(124n),
-      op(167n),
-      lset((fx.get("tsb") ?? null)),
-      gget(xaBeWasmGFp()),
-      lset((fx.get("tprev") ?? null)),
-      lget((fx.get("tsb") ?? null)),
-      lget((fx.get("tprev") ?? null)),
-      mem(55n, 3n, al_wrap((8n * al_wrap((n + 1n))))),
-      lget((fx.get("tsb") ?? null)),
-      i64(n),
-      mem(55n, 3n, al_wrap((8n * n)))
-    );
-    const a1 = (
-      (n > 0n)
-        ? xaBeWasmAsm(a0, lget((fx.get("tsb") ?? null)), i32(0n), i32(al_wrap((8n * n))), mfill())
-        : a0
-    );
-    const __th_1 = a1;
-    const __th_2 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_1);
-    const __th_3 = xaObjWasmOp(173n, __th_2);
-    const __th_4 = xaObjWasmI64Const(al_wrap((8n * al_wrap((n + 1n)))), __th_3);
-    const __th_5 = xaObjWasmOp(124n, __th_4);
-    const __th_6 = xaObjWasmGlobalSet(xaBeWasmGFp(), __th_5);
-    const __th_7 = xaObjWasmLocalGet(ta, __th_6);
-    return xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_7);
+    const outP = xaBeWasmOutlinedFrameP(fx, mc);
+    if ((al_truthy(outP) && (n === 0n) && (rb === 0n))) {
+      const _chk = (
+        (tot === 16n)
+          ? true
+          : (() => { throw new Error("xa-be-wasm: __wasm_pro0 requires tot == 16"); })()
+      );
+      return xaObjWasmCall(nth(0n, xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro0_ng" : "__wasm_pro0"), mc)), acc);
+    } else if (al_truthy(outP)) {
+      const pinfo = xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_ng" : "__wasm_pro"), mc);
+      const a0 = xaBeWasmAsm(acc, i32(tot), i32(rb), i32(n), call(nth(0n, pinfo)));
+      if ((rb > 0n)) {
+        return xaBeWasmAsm(a0, ltee((fx.get("tsb") ?? null)), i32(rb), op(107n), lset((fx.get("tlow") ?? null)));
+      } else {
+        return xaObjWasmLocalSet((fx.get("tsb") ?? null), a0);
+      }
+    } else {
+      const ta = (fx.get("ta") ?? null);
+      const lim = (al_truthy(ng) ? xaBeWasmShadowLo() : xaBeWasmShadowSoft());
+      const err = xaBeWasmFidx((al_truthy(ng) ? "rt_wasm_stack_trap" : "rt_sb_stack_err"), mc);
+      const a0 = xaBeWasmAsm(
+        acc,
+        gget(xaBeWasmGSsp()),
+        i64(tot),
+        op(125n),
+        ltee(ta),
+        i64(lim),
+        op(83n),
+        if_(64n),
+        call(err),
+        unreach(),
+        end(),
+        lget(ta),
+        op(167n),
+        lset((fx.get("tlow") ?? null)),
+        lget(ta),
+        i64(rb),
+        op(124n),
+        op(167n),
+        lset((fx.get("tsb") ?? null)),
+        gget(xaBeWasmGFp()),
+        lset((fx.get("tprev") ?? null)),
+        lget((fx.get("tsb") ?? null)),
+        lget((fx.get("tprev") ?? null)),
+        mem(55n, 3n, al_wrap((8n * al_wrap((n + 1n))))),
+        lget((fx.get("tsb") ?? null)),
+        i64(n),
+        mem(55n, 3n, al_wrap((8n * n)))
+      );
+      const a1 = (
+        (n > 0n)
+          ? xaBeWasmAsm(a0, lget((fx.get("tsb") ?? null)), i32(0n), i32(al_wrap((8n * n))), mfill())
+          : a0
+      );
+      const __th_1 = a1;
+      const __th_2 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_1);
+      const __th_3 = xaObjWasmOp(173n, __th_2);
+      const __th_4 = xaObjWasmI64Const(al_wrap((8n * al_wrap((n + 1n)))), __th_3);
+      const __th_5 = xaObjWasmOp(124n, __th_4);
+      const __th_6 = xaObjWasmGlobalSet(xaBeWasmGFp(), __th_5);
+      const __th_7 = xaObjWasmLocalGet(ta, __th_6);
+      return xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_7);
+    }
   }
 }
 
@@ -2549,12 +2833,26 @@ export function xaBeWasmEdgePush(eargs: unknown, params: unknown, fx: unknown, m
   }
 }
 
-/** Pop edge values into the target parameter locals (reverse order). */
+/** Pop edge values into the target parameter locals or shadow slots (reverse order). */
 export function xaBeWasmEdgePop(rparams: unknown, fx: unknown, acc: unknown): unknown {
   if ((rparams === null)) {
     return acc;
   } else {
-    return xaBeWasmEdgePop(tail(rparams), fx, xaObjWasmLocalSet(xaBeWasmLoc(head(rparams), fx), acc));
+    const nm = head(rparams);
+    const srm = (fx.get("slot-res") ?? null);
+    const sk = ((srm === null) ? null : (srm.get(nm) ?? null));
+    if ((!(sk === null))) {
+      const ta = (fx.get("ta") ?? null);
+      return xaBeWasmEdgePop(tail(rparams), fx, (() => {
+        const __th_1 = acc;
+        const __th_2 = xaObjWasmLocalSet(ta, __th_1);
+        const __th_3 = xaObjWasmLocalGet((fx.get("tsb") ?? null), __th_2);
+        const __th_4 = xaObjWasmLocalGet(ta, __th_3);
+        return xaObjWasmMem(55n, 3n, al_wrap((8n * sk)), __th_4);
+      })());
+    } else {
+      return xaBeWasmEdgePop(tail(rparams), fx, xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), acc));
+    }
   }
 }
 
@@ -2616,16 +2914,27 @@ export function xaBeWasmEmitRet(vals: unknown, fx: unknown, mc: unknown, acc: un
   const r0 = ((res === null) ? cons(acc, mc) : ((vals === null) ? cons(xaBeWasmConv(126n, head(res), xaObjWasmI64Const(7n, acc)), mc) : xaBeWasmOp(head(vals), head(res), null, fx, mc, acc)));
   const r1 = xaBeWasmRetExtra(((vals === null) ? null : tail(vals)), 1n, fx, tail(r0), head(r0));
   const cnt = ((vals === null) ? 1n : xaListLen(vals));
-  return cons(
-    (() => {
-      const __th_1 = head(r1);
-      const __th_2 = xaObjWasmI32Const(cnt, __th_1);
-      const __th_3 = xaObjWasmGlobalSet(xaBeWasmGMvn(), __th_2);
-      const __th_4 = xaBeWasmEpi(fx, __th_3);
-      return xaObjWasmReturn(__th_4);
-    })(),
-    tail(r1)
+  const e1 = (
+    (al_truthy((fx.get("framed") ?? null)) &&
+      (cnt === 1n) &&
+      al_truthy(xaBeWasmOutlinedFrameP(fx, tail(r1))))
+      ? xaBeWasmFnInfo("__wasm_epi1", tail(r1))
+      : null
   );
+  if ((!(e1 === null))) {
+    return cons(xaObjWasmReturn(xaObjWasmCall(nth(0n, e1), head(r1))), tail(r1));
+  } else {
+    return cons(
+      (() => {
+        const __th_1 = head(r1);
+        const __th_2 = xaObjWasmI32Const(cnt, __th_1);
+        const __th_3 = xaObjWasmGlobalSet(xaBeWasmGMvn(), __th_2);
+        const __th_4 = xaBeWasmEpi(fx, tail(r1), __th_3);
+        return xaObjWasmReturn(__th_4);
+      })(),
+      tail(r1)
+    );
+  }
 }
 
 /** Store extra results into $mv_k (as raw 64-bit words). */
@@ -2641,11 +2950,11 @@ export function xaBeWasmRetExtra(vals: unknown, k: unknown, fx: unknown, mc: unk
 }
 
 /** After a non-tail call left a primary result of valtype pvt, convert it to this function's result and return. */
-export function xaBeWasmRetAfterCall(pvt: unknown, fx: unknown, acc: unknown): unknown {
+export function xaBeWasmRetAfterCall(pvt: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const res = (fx.get("res") ?? null);
   const a1 = ((res === null) ? ((pvt === null) ? acc : xaObjWasmDrop(acc)) : ((pvt === null) ? xaBeWasmConv(126n, head(res), xaObjWasmI64Const(7n, acc)) : xaBeWasmConv(pvt, head(res), acc)));
   const __th_1 = a1;
-  const __th_2 = xaBeWasmEpi(fx, __th_1);
+  const __th_2 = xaBeWasmEpi(fx, mc, __th_1);
   return xaObjWasmReturn(__th_2);
 }
 
@@ -2673,7 +2982,7 @@ export function xaBeWasmEmitTailcall(tm: unknown, fx: unknown, mc: unknown, acc:
   const tg = xaBeWasmRetguard(xaAirTermAttrs(tm));
   if ((al_truthy(same) && (tg === null) && (!(al_truthy(xaBeWasmVariadicP(nm, mc)))))) {
     const r = xaBeWasmOps(tail(args), xaBeWasmInfoPvts(info), fx, mc, acc);
-    return cons(xaObjWasmReturnCall(nth(0n, info), xaBeWasmEpi(fx, head(r))), tail(r));
+    return cons(xaObjWasmReturnCall(nth(0n, info), xaBeWasmEpi(fx, tail(r), head(r))), tail(r));
   } else {
     const cr = xaBeWasmEmitCallCore(nm, tail(args), fx, mc, acc);
     return cons(xaBeWasmGuardRet(tg, nth(2n, cr), fx, nth(1n, cr), nth(0n, cr)), nth(1n, cr));
@@ -2683,7 +2992,7 @@ export function xaBeWasmEmitTailcall(tm: unknown, fx: unknown, mc: unknown, acc:
 /** Apply an optional return guard to the call result on the stack, then return it. */
 export function xaBeWasmGuardRet(tg: unknown, pvt: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   if (((tg === null) || (pvt === null))) {
-    return xaBeWasmRetAfterCall(pvt, fx, acc);
+    return xaBeWasmRetAfterCall(pvt, fx, mc, acc);
   } else {
     const a1 = (
       (tg === 0n)
@@ -2698,7 +3007,7 @@ export function xaBeWasmGuardRet(tg: unknown, pvt: unknown, fx: unknown, mc: unk
     const __th_1 = a1;
     const __th_2 = xaObjWasmI32Const(1n, __th_1);
     const __th_3 = xaObjWasmGlobalSet(xaBeWasmGMvn(), __th_2);
-    return xaBeWasmRetAfterCall(((tg === 0n) ? pvt : 126n), fx, __th_3);
+    return xaBeWasmRetAfterCall(((tg === 0n) ? pvt : 126n), fx, mc, __th_3);
   }
 }
 
@@ -2730,7 +3039,7 @@ export function xaBeWasmEmitTailcallClo(tm: unknown, fx: unknown, mc: unknown, a
   );
   const r2 = xaBeWasmCloCallee(head(args), argc, tailP, fx, tail(r1), head(r1));
   if (al_truthy(tailP)) {
-    return cons(xaObjWasmReturnCallIndirect(xaBeWasmCloType(), xaBeWasmEpi(fx, head(r2))), tail(r2));
+    return cons(xaObjWasmReturnCallIndirect(xaBeWasmCloType(), xaBeWasmEpi(fx, tail(r2), head(r2))), tail(r2));
   } else {
     return cons(
       xaBeWasmGuardRet(tg, 126n, fx, tail(r2), xaObjWasmCallIndirect(xaBeWasmCloType(), head(r2))),
@@ -3260,6 +3569,40 @@ export function xaBeWasmDispatchPlan(back: unknown, levels: unknown, i: unknown,
   }
 }
 
+/** True when any instruction in block `insts` is a catch/try handler op requiring local-based frame epilogues. */
+export function xaBeWasmInstsHasHndP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const op = al_str(xaAirInstOp(xaAirVInstAt(insts, i)));
+    if ((al_equal(op, "h.catch.enter") ||
+      al_equal(op, "h.catch.exit") ||
+      al_equal(op, "l.catch.enter") ||
+      al_equal(op, "h.try") ||
+      al_equal(op, "l.try"))) {
+      return true;
+    } else {
+      return xaBeWasmInstsHasHndP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** True when any block in `blks` is a catch handler or contains a catch/try handler instruction. */
+export function xaBeWasmFnHasHndP(blks: unknown, bi: unknown, nb: unknown): unknown {
+  if ((bi >= nb)) {
+    return null;
+  } else {
+    const blk = xaAirVBlkAt(blks, bi);
+    const insts = xaAirBlkInsts(blk);
+    if ((al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) ||
+      al_truthy(xaBeWasmInstsHasHndP(insts, 0n, xaAirVNinsts(insts))))) {
+      return true;
+    } else {
+      return xaBeWasmFnHasHndP(blks, al_wrap((bi + 1n)), nb);
+    }
+  }
+}
+
 /** Build the function context map (locals, liveness, slots, frame layout) for an AIR function. */
 export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknown, mc: unknown): unknown {
   const blks = xaAirFnBlocks(fn);
@@ -3271,6 +3614,7 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
   const sp = xaBeWasmSeedParams(fps, eps, 0n, new Map(), new Map());
   const al = xaBeWasmAssignLocals(blks, 0n, nb, head(sp), tail(sp), np, null);
   const next = nth(2n, al);
+  const uses = xaBeWasmKconstUses(blks, 0n, nb, new Map());
   const kcs = xaBeWasmKconstMap(blks, nb, nth(1n, al), dm);
   const kc = head(kcs);
   const lvtbl = ((al_len(tail(kcs)) === 0n) ? valtbl : xaBeWasmKconstValtbl(mapKeys(tail(kcs)), valtbl));
@@ -3284,6 +3628,7 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
   const livein = xaBeWasmLiveFix(infos, new Map(), nb);
   const across = xaBeWasmAcrossAll(blks, infos, livein, 0n, nb, lvtbl, (mc.get("nogc") ?? null), new Map());
   const sl = xaBeWasmAssignSlots(mapKeys(across), across, new Map(), 0n);
+  const srm = xaBeWasmSlotResMap(head(sl), across, uses);
   const bparams = xaBeWasmBparams(blks, 0n, nb, new Map());
   const k = tail(sl);
   const scan = xaBeWasmScanFn(blks, 0n, nb, mc, 0n, 0n, new Map(), null, null);
@@ -3323,28 +3668,30 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
   const __th_20 = xaBeWasmMput("tlow", al_wrap((next + 11n)), __th_19);
   const __th_21 = xaBeWasmMput("tprev", al_wrap((next + 12n)), __th_20);
   const __th_22 = xaBeWasmMput("slots", head(sl), __th_21);
-  const __th_23 = xaBeWasmMput("K", k, __th_22);
-  const __th_24 = xaBeWasmMput("S", s, __th_23);
-  const __th_25 = xaBeWasmMput("N", al_wrap((k + s)), __th_24);
-  const __th_26 = xaBeWasmMput("R", al_wrap((xaBeWasmAlign(r, 16n) + nat)), __th_25);
-  const __th_27 = xaBeWasmMput("alloca", nth(2n, scan), __th_26);
-  const __th_28 = xaBeWasmMput("framed", framed, __th_27);
-  const __th_29 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_28);
-  const __th_30 = xaBeWasmMput("across", across, __th_29);
-  const __th_31 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_30);
-  const __th_32 = xaBeWasmMput("bidx", nth(1n, cfg), __th_31);
-  const __th_33 = xaBeWasmMput("bparams", bparams, __th_32);
-  const __th_34 = xaBeWasmMput("nb", nb, __th_33);
-  const __th_35 = xaBeWasmMput("back", al_bool((al_len(back) > 0n)), __th_34);
-  const __th_36 = xaBeWasmMput("dispatch", head(dispatch), __th_35);
-  const __th_37 = xaBeWasmMput("dispatch-depths", tail(dispatch), __th_36);
-  const __th_38 = xaBeWasmMput("label-levels", levels, __th_37);
-  const __th_39 = xaBeWasmMput("nlabels", al_len(head(layout)), __th_38);
-  const __th_40 = xaBeWasmMput("res", xaBeWasmResVts(rets), __th_39);
-  const __th_41 = xaBeWasmMput("rets", rets, __th_40);
-  const __th_42 = xaBeWasmMput("dm", dm, __th_41);
-  const __th_43 = xaBeWasmMput("flm", flm, __th_42);
-  return xaBeWasmMput("rt-p", rtP, __th_43);
+  const __th_23 = xaBeWasmMput("slot-res", srm, __th_22);
+  const __th_24 = xaBeWasmMput("K", k, __th_23);
+  const __th_25 = xaBeWasmMput("S", s, __th_24);
+  const __th_26 = xaBeWasmMput("N", al_wrap((k + s)), __th_25);
+  const __th_27 = xaBeWasmMput("R", al_wrap((xaBeWasmAlign(r, 16n) + nat)), __th_26);
+  const __th_28 = xaBeWasmMput("alloca", nth(2n, scan), __th_27);
+  const __th_29 = xaBeWasmMput("framed", framed, __th_28);
+  const __th_30 = xaBeWasmMput("has-hnd", xaBeWasmFnHasHndP(blks, 0n, nb), __th_29);
+  const __th_31 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_30);
+  const __th_32 = xaBeWasmMput("across", across, __th_31);
+  const __th_33 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_32);
+  const __th_34 = xaBeWasmMput("bidx", nth(1n, cfg), __th_33);
+  const __th_35 = xaBeWasmMput("bparams", bparams, __th_34);
+  const __th_36 = xaBeWasmMput("nb", nb, __th_35);
+  const __th_37 = xaBeWasmMput("back", al_bool((al_len(back) > 0n)), __th_36);
+  const __th_38 = xaBeWasmMput("dispatch", head(dispatch), __th_37);
+  const __th_39 = xaBeWasmMput("dispatch-depths", tail(dispatch), __th_38);
+  const __th_40 = xaBeWasmMput("label-levels", levels, __th_39);
+  const __th_41 = xaBeWasmMput("nlabels", al_len(head(layout)), __th_40);
+  const __th_42 = xaBeWasmMput("res", xaBeWasmResVts(rets), __th_41);
+  const __th_43 = xaBeWasmMput("rets", rets, __th_42);
+  const __th_44 = xaBeWasmMput("dm", dm, __th_43);
+  const __th_45 = xaBeWasmMput("flm", flm, __th_44);
+  return xaBeWasmMput("rt-p", rtP, __th_45);
 }
 
 /** Emit one block's instructions and terminator. */
@@ -3439,10 +3786,55 @@ export function xaBeWasmEmitDispatch(fx: unknown, acc: unknown): unknown {
   }
 }
 
+/** Spill entry parameters that are slot-resident into their shadow slots once after the frame prologue. */
+export function xaBeWasmInitSlotParamsLoop(fps: unknown, eps: unknown, i: unknown, srm: unknown, tsb: unknown, acc: unknown): unknown {
+  if ((fps === null)) {
+    return acc;
+  } else {
+    const fnm = xaAirVParamName(head(fps));
+    const enm = (pairp(eps) ? xaAirVParamName(head(eps)) : null);
+    const k1 = (srm.get(fnm) ?? null);
+    const k2 = (((!(enm === null)) && (!(al_equal(enm, fnm)))) ? (srm.get(enm) ?? null) : null);
+    const a1 = (
+      (k1 === null)
+        ? acc
+        : (() => {
+          const __th_1 = acc;
+          const __th_2 = xaObjWasmLocalGet(tsb, __th_1);
+          const __th_3 = xaObjWasmLocalGet(i, __th_2);
+          return xaObjWasmMem(55n, 3n, al_wrap((8n * k1)), __th_3);
+        })()
+    );
+    const a2 = (
+      (k2 === null)
+        ? a1
+        : (() => {
+          const __th_1 = a1;
+          const __th_2 = xaObjWasmLocalGet(tsb, __th_1);
+          const __th_3 = xaObjWasmLocalGet(i, __th_2);
+          return xaObjWasmMem(55n, 3n, al_wrap((8n * k2)), __th_3);
+        })()
+    );
+    return xaBeWasmInitSlotParamsLoop(tail(fps), (pairp(eps) ? tail(eps) : null), al_wrap((i + 1n)), srm, tsb, a2);
+  }
+}
+
+/** Spill any slot-resident entry parameters into their shadow slots before entering the CFG loop. */
+export function xaBeWasmInitSlotParams(fn: unknown, fx: unknown, acc: unknown): unknown {
+  const srm = (fx.get("slot-res") ?? null);
+  if (((srm === null) || (al_len(srm) === 0n))) {
+    return acc;
+  } else {
+    const blks = xaAirFnBlocks(fn);
+    const eps = ((xaAirVNblks(blks) > 0n) ? xaAirBlkParams(xaAirVBlkAt(blks, 0n)) : null);
+    return xaBeWasmInitSlotParamsLoop(xaAirFnParams(fn), eps, 0n, srm, (fx.get("tsb") ?? null), acc);
+  }
+}
+
 /** Emit the whole function body (prologue + structured CFG), returning (body-rev . mc). */
 export function xaBeWasmEmitBody(fn: unknown, fx: unknown, mc: unknown): unknown {
   const blks = xaAirFnBlocks(fn);
-  const a0 = xaBeWasmPro(fx, mc, xaBeWasmAllocPro(xaAirFnName(fn), mc, null));
+  const a0 = xaBeWasmInitSlotParams(fn, fx, xaBeWasmPro(fx, mc, xaBeWasmAllocPro(xaAirFnName(fn), mc, null)));
   const back = (fx.get("back") ?? null);
   const a1 = xaBeWasmOpenBlocks((fx.get("nlabels") ?? null), (al_truthy(back) ? xaObjWasmLoop(64n, a0) : a0));
   const r = xaBeWasmEmitBlks(blks, 0n, (fx.get("nb") ?? null), fx, mc, xaBeWasmEmitDispatch(fx, a1));
