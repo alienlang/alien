@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 7 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 8 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -113,6 +113,7 @@ function xavSipTestFlip(s: string, i: bigint): string {
 function xavSipTestBinding(elf: string, dump: unknown, comp: string, td: string): string {
   const text = xavElfBindForm(xavSipTestFlip(elf, 192n), dump, comp, td);
   const data = xavElfBindForm(xavSipTestFlip(elf, al_wrap((al_len(elf) - 8n))), dump, comp, td);
+  const dead = xavElfBindForm(elf, xavSipTestDeadDump(), comp, td);
   const firstTable = xavElfBindForm(xavSipTestFlip(elf, al_wrap((al_len(elf) - 24n))), dump, comp, td);
   if ((!(al_equal(text, "ELF text differs from re-encoded MIR")))) {
     return ("text mutation: " + text);
@@ -120,6 +121,8 @@ function xavSipTestBinding(elf: string, dump: unknown, comp: string, td: string)
     return ("second table mutation: " + data);
   } else if ((!(al_equal(firstTable, "ELF jump-table data differs from the MIR manifest")))) {
     return ("first table mutation: " + firstTable);
+  } else if ((stringFind(dead, "unreachable instruction", 0n) < 0n)) {
+    return ("unreachable gadget block: " + dead);
   } else if (al_equal(xavElfBindBytes(xavSipTestFlip(elf, 128n), elf), "")) {
     return "accepted a modified PT_LOAD offset";
   } else if (al_equal(xavElfBindBytes((elf + "extra"), elf), "")) {
@@ -210,6 +213,38 @@ function xavSipTestCountDump(bounded: boolean): readonly unknown[] {
         null
       ],
       ["xfn_sip_count", 1n, 0n, true, body, null]
+    ]
+  ];
+}
+
+/** A block no control path reaches is checked for opcode and label bounds only, so its bytes must never be bound. */
+// local
+function xavSipTestDeadDump(): readonly unknown[] {
+  return [
+    sym("xa-air-mir-dump"),
+    "dead-test",
+    null,
+    null,
+    [
+      [
+        "xfn_sip_dead",
+        0n,
+        0n,
+        true,
+        [
+          [0n, "xfn_sip_dead"],
+          [4n, 0n, 7n],
+          [21n],
+          [0n, ".Lsip_dead"],
+          [4n, 0n, 4198408n],
+          [3n, 0n, 0n, 1n],
+          [4n, 11n, 4194496n],
+          [60n, 11n],
+          [71n, 208n, 0n],
+          [21n]
+        ],
+        null
+      ]
     ]
   ];
 }
