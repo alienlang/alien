@@ -631,7 +631,7 @@ func xavFileLabel(cfg XaiCfgMap) string {
 	}
 }
 
-// Verify a single .aln source file's AIR-H/AIR-L/MIR under AIR, AIR m4b, and AIR -O2.
+// Verify a source file's AIR-H, AIR-L, and MIR in both baseline and shaken -O2 builds.
 // !caps: (!io !fs-ro !exec !try)
 func xavRunFileMode(cfg XaiCfgMap, td string, t0 any) int64 {
 	comp := alGet(cfg, "compiler")
@@ -653,12 +653,17 @@ func xavRunFileMode(cfg XaiCfgMap, td string, t0 any) int64 {
 				if (ok3 == nil) {
 					return xavFinish(td, t0, nil, alCat(lbl, " (AIR -O2): ", m3))
 				} else {
-					return xavFinish(
-						td,
-						t0,
-						true,
-						alCat("file=", lbl, " air(air_fns=", alStr(af1), ",mir_fns=", alStr(mf1), ",mir_insts=", alStr(mi1), ")", " air-m4b(air_fns=", alStr(af2), ",mir_fns=", alStr(mf2), ",mir_insts=", alStr(mi2), ")", " air-o2(air_fns=", alStr(af3), ",mir_fns=", alStr(mf3), ",mir_insts=", alStr(mi3), ")"),
-					)
+					ok4, m4, af4, mf4, mi4 := xavVerifyLispAirM4bO2Rt(comp, lp, td, "file_air_m4b_o2", rtTbls)
+					if (ok4 == nil) {
+						return xavFinish(td, t0, nil, alCat(lbl, " (AIR m4b -O2): ", m4))
+					} else {
+						return xavFinish(
+							td,
+							t0,
+							true,
+							alCat("file=", lbl, " air(air_fns=", alStr(af1), ",mir_fns=", alStr(mf1), ",mir_insts=", alStr(mi1), ")", " air-m4b(air_fns=", alStr(af2), ",mir_fns=", alStr(mf2), ",mir_insts=", alStr(mi2), ")", " air-o2(air_fns=", alStr(af3), ",mir_fns=", alStr(mf3), ",mir_insts=", alStr(mi3), ")", " air-m4b-o2(air_fns=", alStr(af4), ",mir_fns=", alStr(mf4), ",mir_insts=", alStr(mi4), ")"),
+						)
+					}
 				}
 			}
 		}
@@ -989,21 +994,7 @@ func xaCliMain() any {
 					td := alTail(tdRes)
 					if alTruthy(alGet(cfg, "self-test")) {
 						ok, msg := xavRunSelfTest(comp, td, alGet(cfg, "verbose"), alGet(cfg, "jobs"))
-						sipErr := func() any { if alTruthy(ok) { return xavSipSelftest(comp, td) }; return "" }()
-						return xavFinish(
-							td,
-							t0,
-							alAnd(ok, func() any { return alEqual(sipErr, "") }),
-							func() any {
-								if (!alTruthy(ok)) {
-									return msg
-								} else if alEqual(sipErr, "") {
-									return alCat(msg, " elf_mir_binding=OK")
-								} else {
-									return alCat("ELF/MIR binding self-test: ", sipErr)
-								}
-							}(),
-						)
+						return xavFinish(td, t0, ok, msg)
 					} else if alTruthy(alGet(cfg, "check-encoder")) {
 						ok, msg := xavRunCheckEncoder(comp, td)
 						return xavFinish(td, t0, ok, msg)

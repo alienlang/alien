@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 0 structs | 64 effectful]
+# [Alien pure view (python) | 154 fns, 0 structs | 64 effectful]
 # effects: sys-exec=14
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -251,7 +251,7 @@ def xac_build_xao(opts: XacOpts, compiler: str, self_dir: str, bin_path: str, t0
                                                                                                     )(nth(1, ex))
                                                                                             )(nth(0, ex))
                                                                                     )(sys_exec(cmd, ""))
-                                                                            )(reverse(r2))
+                                                                            )(reverse(xac_push_opt_flag(r2, "--verify-ir", opts.get("verify-ir"))))
                                                                     )((xac_push_opt_kv(r1, "--target", "aarch64-linux") if al_truthy(xac_a64_target_p(opts)) else r1))
                                                             )((xac_push_opt_kv(r0, "--workers", workers_s) if al_truthy(xac_pos_uint_str(workers_s)) else r0))
                                                     )(reverse(
@@ -514,8 +514,13 @@ def xac_acr_opts_args(opts: XacOpts) -> str:
     spec = opts.get("debug-spec")
     return ("(" + ("t " if al_truthy(opts.get("o2")) else "nil ") + ("nil " if al_truthy(opts.get("acr-coop")) else "t ") + ("t " if al_truthy(opts.get("acr-rt-qos")) else "nil ") + xac_lisp_str(al_map_get_or(opts, "caps", "all")) + " " + ("t " if al_truthy(opts.get("check-contracts")) else "nil ") + ("nil" if (spec is None) else spec) + ")")
 
-# Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
-# the `*-full-prof` entry with the flag argument list.
+# Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
+# local
+def xac_air_verified_args(opts: XacOpts, is_a64: bool) -> str:
+    full = xac_air_full_prof_args(opts)
+    return (al_sub(full, 0, al_wrap((al_len(full) - 1))) + (" t " if al_truthy(is_a64) else " nil ") + al_or(opts.get("debug-spec"), lambda: "nil") + ")")
+
+# Dispatch ELF compilation to the native backend, requiring a verified-only entry for --verify-ir.
 # !caps: !exec
 def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any]:
     if (al_truthy(xac_has_bad_ctrl_p(opts.get("caps"))) or
@@ -539,7 +544,9 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
         tail0 = ["--out-elf", bin_path]
         tail1 = (append(tail0, ["--no-typecheck"]) if al_truthy(opts.get("no-typecheck")) else (append(tail0, ["--strict-types"]) if al_truthy(opts.get("strict-types")) else tail0))
         lse_f = (xac_a64_lse_flag(opts) if al_truthy(is_a64) else None)
-        tail_2 = (append(tail1, ["--", lse_f]) if (not (lse_f is None)) else tail1)
+        verify_ir = opts.get("verify-ir")
+        extra = append((["--verify-ir"] if al_truthy(verify_ir) else None), ([lse_f] if al_truthy(lse_f) else None))
+        tail_2 = (append(tail1, cons("--", extra)) if al_truthy(extra) else tail1)
         cmd = ((
             lambda coop:
                 (
@@ -566,6 +573,11 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
                         )(("xa-acr-compile-a64-elf-coop-packed" if (al_truthy(is_a64) and al_truthy(coop)) else ("xa-acr-compile-a64-elf-o2-packed" if (al_truthy(is_a64) and al_truthy(o2)) else ("xa-acr-compile-a64-elf-packed" if al_truthy(is_a64) else ("xa-acr-compile-elf-coop-packed" if al_truthy(coop) else ("xa-acr-compile-elf-o2-packed" if al_truthy(o2) else "xa-acr-compile-elf-packed"))))))
                 )(opts.get("o2"))
         )(opts.get("acr-coop")) if (al_truthy(opts.get("acr")) and (opts.get("acr-fastpath") is None)) else (append(
+            [compiler, "--call", "xa-compile-air-elf-verified"],
+            in_flags,
+            ["--args", xac_air_verified_args(opts, is_a64)],
+            tail_2
+        ) if al_truthy(verify_ir) else (append(
             [
                 compiler,
                 "--call",
@@ -603,7 +615,7 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
             ],
             in_flags,
             tail_2
-        )))))
+        ))))))
         return sys_exec(cmd, "")
 
 # Read a little-endian unsigned 16-bit integer from byte string `s` at `off`.
@@ -891,7 +903,10 @@ def xac_fast_eligible_p(opts: XacOpts) -> bool:
                             al_bool((opts.get("xao-cache") is None)) and
                             (
                                 al_bool((opts.get("gc-size") is None)) and
-                                (al_bool((opts.get("profile") is None)) and al_bool((opts.get("debug-info") is None)))
+                                (
+                                    al_bool((opts.get("verify-ir") is None)) and
+                                    (al_bool((opts.get("profile") is None)) and al_bool((opts.get("debug-info") is None)))
+                                )
                             )
                         )
                     )
@@ -1150,7 +1165,11 @@ def xac_stock_obj_compile_argv(opts: XacOpts, compiler: str, obj_path: str) -> X
     r7 = xac_push_opt_kv(r6, "--caps", opts.get("caps"))
     r8 = (cons("--no-typecheck", r7) if al_truthy(opts.get("no-typecheck")) else (cons("--strict-types", r7) if al_truthy(opts.get("strict-types")) else r7))
     r9 = cons(("--no-shake" if al_truthy(opts.get("no-shake")) else "--shake"), r8)
-    r10 = xac_push_opt_flag(r9, "--check-contracts", opts.get("check-contracts"))
+    r10 = xac_push_opt_flag(
+        xac_push_opt_flag(r9, "--check-contracts", opts.get("check-contracts")),
+        "--verify-ir",
+        opts.get("verify-ir")
+    )
     lse_f = xac_a64_lse_flag(opts)
     r10a = xac_push_wasm_flags(opts, (cons(lse_f, r10) if (not (lse_f is None)) else r10))
     man = opts.get("manifest")

@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 136 fns, 0 structs | 52 effectful]
-# effects: sys-exec=7, spawn=2
+# [Alien pure view (python) | 138 fns, 0 structs | 54 effectful]
+# effects: sys-exec=8, spawn=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1626,7 +1626,14 @@ def xal_preflight_and_key(cache_dir: str, out_elf: str, target: str, tc_mode: st
         pstat, pdir, kp, sec, sinfo = xal_preflight_build(cache_dir, out_elf)
         return (pstat, pdir, kp, sec, sinfo, None)
 
-# Top-level incremental manifest builder with explicit typecheck mode (`""`, `"strict"`, or `"notc"`).
+# Probe before using the post-delimiter flag that older compilers would silently ignore.
+# local
+# !caps: !exec
+def xal_compiler_verify_ir_p(compiler: str) -> bool:
+    r = sys_exec([compiler, "--call", "xa-cli-verify-ir-p", "--", "--verify-ir"], "")
+    return (al_bool(al_num_eq(head(r), 0)) and al_equal(nth(1, r), "t\n"))
+
+# Build with a compiler mode that encodes typechecking and optional IR verification for the cache.
 # !caps: (!io !fs !exec !actors !try)
 def xal_build_manifest_target_tc(manifest_path, out_elf, compiler_bin, cache_dir, wb_pair, target, tc_mode):
     ntgt = xal_norm_target(("x86_64-linux" if ((target is None) or al_equal(target, "")) else target))
@@ -1743,7 +1750,19 @@ def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq
             std_entry(("xa-compile-stdlib-xao-a64" if al_equal(target, "aarch64-linux") else "xa-compile-stdlib-xao-air-x64")),
             bj0(
                 (
-                    [[sym("base"), compiler_bin, std_entry, "_stdlib", cache_dir, std_x2, 500000, secret]]
+                    [
+                        [
+                            sym("base"),
+                            compiler_bin,
+                            std_entry,
+                            "_stdlib",
+                            cache_dir,
+                            std_x2,
+                            500000,
+                            secret,
+                            xal_verify_ir_mode_p(tc_mode)
+                        ]
+                    ]
                     if (al_truthy(include_stdlib) and (not al_truthy(std_hit)))
                     else None
                 )
@@ -1895,9 +1914,19 @@ def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq
 def xal_pipe_fail(err) -> list[Any]:
     return [None, None, 0, 0, err, None]
 
-# Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan.
+# Probe the exact compiler snapshot used for the cache key before enabling verified jobs.
 # !caps: (!io !fs !exec !actors !try)
 def xal_run_miss_build(user_paths, fstats, src_map, mkey, plan_path, manifest_path, out_elf, compiler_bin, comp_key, compiler_label, secret, target, is_a64, cache_dir, nw, bss_size, t_tot0, t_scan0, stage_info, tc_mode):
+    if (al_truthy(xal_verify_ir_mode_p(tc_mode)) and
+        (not al_truthy(xal_compiler_verify_ir_p(compiler_bin)))):
+        return xal_fail_staged(stage_info, "Compiler does not support --verify-ir")
+    else:
+        return xal_run_miss_build_checked(user_paths, fstats, src_map, mkey, plan_path, manifest_path, out_elf, compiler_bin, comp_key, compiler_label, secret, target, is_a64, cache_dir, nw, bss_size, t_tot0, t_scan0, stage_info, tc_mode)
+
+# Execute the object pipeline with the accepted compiler and save the authenticated plan.
+# local
+# !caps: (!io !fs !exec !actors !try)
+def xal_run_miss_build_checked(user_paths, fstats, src_map, mkey, plan_path, manifest_path, out_elf, compiler_bin, comp_key, compiler_label, secret, target, is_a64, cache_dir, nw, bss_size, t_tot0, t_scan0, stage_info, tc_mode):
     rt_x2 = xal_path_join(cache_dir, ("_runtime_" + comp_key + ".xao2"))
     rt_raw = xal_read_authentic(secret, rt_x2)
     rt_hit = al_bool((not (rt_raw is None)))

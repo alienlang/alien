@@ -16,7 +16,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
 /// Return the single-line CLI usage string for alien-link.
 pub fn xal_usage_line() -> String {
-    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--json] | --self-test | --help"
+    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--json] | --self-test | --help"
 }
 
 /// Check whether the leading CLI argument requests help (--help or -h).
@@ -41,6 +41,9 @@ pub fn xa_cli_main() -> i64 {
         } else if al_eq(opts, sym("help")) {
             print(xal_usage_line());
             0
+        } else if (al_truthy(&(al_at(opts, 7))) && al_truthy(&(al_at(opts, 10)))) {
+            print("ERROR: --verify-ir cannot be combined with --self-test");
+            1
         } else if al_truthy(&(al_at(opts, 7))) {
             let (stats, serr) = xal_run_self_test_all(al_at(opts, 2));
             if al_truthy(&(serr)) {
@@ -76,14 +79,14 @@ pub fn xa_cli_main() -> i64 {
             let workers = al_at(opts, 4);
             let bss_sz = al_at(opts, 5);
             let as_json = al_at(opts, 6);
-            let tc_mode = al_at(opts, 9);
+            let mode = xal_compiler_build_mode(al_at(opts, 9), al_at(opts, 10));
             let target = al_at(opts, 8);
             if ((man == "") || (out_elf == "") || (comp == "")) {
                 print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set");
                 1
             } else {
                 let cdir = (if (cdir0 == "") { xal_path_join(xal_path_dirname(out_elf), ".xao_cache") } else { cdir0 });
-                let (st, berr) = xal_build_manifest_target_tc(man, out_elf, comp, cdir, cons(workers, bss_sz), target, tc_mode);
+                let (st, berr) = xal_build_manifest_target_tc(man, out_elf, comp, cdir, cons(workers, bss_sz), target, mode);
                 if al_truthy(&(berr)) {
                     print(concat("ERROR: ", berr));
                     1

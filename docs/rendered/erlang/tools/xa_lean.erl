@@ -39,40 +39,31 @@ xal_run_self_test_in(Opts, TmpDir) ->
         false -> xal_st_cpus()
     end,
     Cap = case (Cpus >= 48) of
-        true -> 12;
+        true -> 16;
         false -> 8
     end,
     Njobs = xal_min2(Cpus, xal_min2(Cap, al_map_get_or(Opts, "jobs", 12))),
     Threads = xal_min2(3, al_wrap(al_div(xal_min2(24, Cpus), Njobs))),
-    AllOk = case al_truthy(xal_st_prelude_opaque()) of
+    PreOk = case al_truthy(xal_st_prelude_opaque()) of
         true ->
-            case al_truthy(xal_st_t18c_lean_erasure()) of
-                true ->
-                    case al_truthy(xal_st_mv_boxing()) of
-                        true ->
-                            case ((LeanBin =:= nil orelse LeanBin =:= []) orelse (Njobs =< 1)) of
-                                true -> xal_run_self_test_serial(LeanBin, TmpDir);
-                                false -> xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads)
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
+            case al_truthy(xal_st_t18c_lean_erasure()) of true -> xal_st_mv_boxing(); false -> nil end;
         false -> nil
     end,
+    Res = case al_truthy(PreOk) of
+        true -> xal_run_self_test_suites(LeanBin, TmpDir, Njobs, Threads);
+        false -> al_cons(nil, 0)
+    end,
+    AllOk = al_car(Res),
+    Skips = al_cdr(Res),
     Ms = xal_format_ms((sys_time_ns() - T0)),
     print(
-        ("SELF-TEST " ++ case al_truthy(AllOk) of
-            true ->
-                case (LeanBin =:= nil orelse LeanBin =:= []) of
-                    true -> "PASSED WITH 22 SKIPPED CHECKS (lean not found)";
-                    false -> "ALL PASSED"
-                end;
-            false -> "FAILED"
-        end ++ " in " ++ Ms ++ " ms" ++ case (LeanBin =:= nil orelse LeanBin =:= []) of
-            true -> " (22 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)";
-            false -> ""
-        end)
+        ("SELF-TEST " ++ case (not al_truthy(AllOk)) of
+            true -> "FAILED";
+            false -> case (Skips > 0) of
+                true -> ("PASSED WITH " ++ al_str(Skips) ++ " SKIPPED CHECKS (suite-level; lean not found; not counted as PASS)");
+                false -> "ALL PASSED"
+            end
+        end ++ " in " ++ Ms ++ " ms")
     ),
     case al_truthy(AllOk) of
         true -> 0;
@@ -118,7 +109,7 @@ xal_print_help() ->
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)"),
     print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)"),
     print("  --lean <path>        Explicit lean4 binary path for --self-test"),
-    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)"),
+    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)"),
     print("  --stats              Print LEAN stats line"),
     print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)"),
     print("  --help, -h           Show this help message"),

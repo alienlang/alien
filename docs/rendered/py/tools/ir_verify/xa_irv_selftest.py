@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 86 fns, 0 structs | 23 effectful]
-# effects: spawn=1
+# [Alien pure view (python) | 89 fns, 0 structs | 26 effectful]
+# effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -37,6 +37,9 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Two dump forms in one file: the first verifies, the second (never checked before) violates Rule P1.
@@ -5470,8 +5473,81 @@ def xav_st_suite_integrity_err(negs: list[Any], extras: list[Any], poss: list[An
     else:
         return ""
 
-# Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
-# injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
+# Compile and audit the shaken -O2 path without changing the legacy unshaken dump entry used by CT checks.
+# !caps: (!fs-ro !exec !try)
+def xav_verify_lisp_air_m4b_o2_rt(comp: str, path: str, td: str, tag: str, rt_tbls: list[Any]):
+    ap = xav_path_join(td, (tag + ".airdump"))
+    ok, msg = xav_run_cmd(
+    [comp, "--call", "xa-dump-air-m4b-mir-o2-to", "--aln-file-arg", path, "--arg", ap],
+    ("dump-air-m4b-o2 " + tag)
+)
+    if al_truthy(ok):
+        return xav_verify_air_file_rt(ap, rt_tbls)
+    else:
+        return (None, msg, 0, 0, 0)
+
+# Require the native compiler verifier to reject a malformed instruction record for the expected reason.
+# local
+# !caps: !exec
+def xav_st_native_typing_case(comp: str, inst, reason: str) -> bool:
+    blk = [
+        sym("air-blk"),
+        0,
+        "entry",
+        None,
+        [inst],
+        [sym("air-term"), "ret", [[sym("imm-nil")]], None, None],
+        None
+    ]
+    fn = [sym("air-fn"), "typing", None, ["val"], 0, None, [blk], None, None, None, None]
+    src = format_sexp([[sym("air-mod"), "typing", None, [fn], None], None])
+    ex = sys_exec([comp, "--call", "xa-air-verify-mod-opts", "--args", src], "")
+    out = nth(1, ex)
+    return (
+        (
+            al_bool((string_find(out, reason, 0) >= 0))
+            if al_truthy(string_eq_at(out, 0, "(nil "))
+            else None
+        )
+        if al_num_eq(head(ex), 0)
+        else None
+    )
+
+# Test compiler AIR typing directly, including unknown opcodes that the text parser may discard before verification.
+# local
+# !caps: !exec
+def xav_st_native_typing(comp: str) -> list[Any]:
+    ok = (
+        (
+            xav_st_native_typing_case(comp, [sym("air-inst"), None, "invalid.air", None, None, None, None], "No typing rule for AIR opcode invalid.air")
+            if al_truthy(xav_st_native_typing_case(comp, [
+                sym("air-inst"),
+                [["r", "val"]],
+                "h.struct.get",
+                [[sym("imm-i"), 1], [sym("imm-i"), 0]],
+                None,
+                None,
+                None
+            ], "Invalid operands or destinations for h.struct.get"))
+            else None
+        )
+        if al_truthy(xav_st_native_typing_case(comp, [
+            sym("air-inst"),
+            [["r", "val"]],
+            "l.tc.load",
+            [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
+            None,
+            None,
+            None
+        ], "l.tc.load dst type mismatches imm-type"))
+        else None
+    )
+    return [
+        ok,
+        ("" if al_truthy(ok) else "native verifier accepted malformed AIR or gave the wrong diagnostic")
+    ]
+
+# Run one isolated verifier job using shared read-only runtime tables.
 # !caps: (!fs !exec !try)
 def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
     kind = al_at(job, 0)
@@ -5484,14 +5560,20 @@ def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
         else:
             ok, msg, af, mf, mi = xav_verify_lisp_air_rt(comp, path, td, tag, m4b_p, rt_tbls)
             return [ok, msg, af, mf, mi]
-    elif al_eq(kind, sym("air-o2")):
+    elif (al_eq(kind, sym("air-o2")) or al_eq(kind, sym("m4b-o2"))):
         path = al_at(job, 2)
         tag = al_at(job, 3)
         if (not al_truthy(xav_file_exists_p(path))):
             return [None, ("AIR -O2 self-test target missing: " + path), 0, 0, 0]
         else:
-            ok, msg, af, mf, mi = xav_verify_lisp_air_o2_rt(comp, path, td, tag, rt_tbls)
+            ok, msg, af, mf, mi = (
+    xav_verify_lisp_air_m4b_o2_rt(comp, path, td, tag, rt_tbls)
+    if al_eq(kind, sym("m4b-o2"))
+    else xav_verify_lisp_air_o2_rt(comp, path, td, tag, rt_tbls)
+)
             return [ok, msg, af, mf, mi]
+    elif al_eq(kind, sym("native-typing")):
+        return xav_st_native_typing(comp)
     elif al_eq(kind, sym("gcd")):
         cases = xav_gcd_unit_cases()
         ok, ncnt, logs, err = xav_run_gcd_units_rt_loop(cases, comp, 0, verbose, None)
@@ -5500,6 +5582,9 @@ def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
         cases = xav_sh_unit_cases()
         ok, ncnt, logs, err = xav_run_sh_units_rt_loop(cases, comp, rt_tbls, 0, verbose, None)
         return [ok, ncnt, xav_list_len(cases), logs, err]
+    elif al_eq(kind, sym("sip")):
+        msg = xav_sip_selftest(comp, td)
+        return [al_equal(msg, ""), msg]
     elif al_eq(kind, sym("enc")):
         ok, msg, skip_msg = xav_run_check_encoder_quiet(comp, td)
         return [ok, msg, skip_msg]
@@ -6253,9 +6338,7 @@ def xav_run_sh_units_rt_loop(cases, comp: str, rt_tbls: list[Any], cnt: int, ver
                 else logs_rev
             ))
 
-# Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tail-clo/
-# tailfall regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units,
-# and the encoder cross-check in parallel LPT order.
+# Run compiler fixtures, rejection tests, encoder and ELF-binding checks with the heaviest jobs first.
 # !caps: (!io !fs !exec !actors !try)
 def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
     rt_tbls = xav_make_rt_tables()
@@ -6264,6 +6347,11 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
     tf_lp = xav_write_tailfall_reg(td)
     gql_lp = xav_write_gql_reg(comp, td)
     all_jobs = [
+        [sym("neg-air"), "neg:air"],
+        [sym("a64"), "a64"],
+        [sym("sip"), "sip"],
+        [sym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"],
+        [sym("native-typing"), "native-typing"],
         [sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", None],
         [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", True],
         [sym("air"), "air:reg_gql:air", gql_lp, "reg_gql_air", None],
@@ -6342,9 +6430,7 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
         [sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
         [sym("air-o2"), "air:vecn_bce:o2", "tests/regress/t14_vecn_bce_dot_ok.aln", "vecn_bce_air_o2"],
         [sym("gcd"), "gcd"],
-        [sym("sh"), "sh"],
-        [sym("a64"), "a64"],
-        [sym("neg-air"), "neg:air"]
+        [sym("sh"), "sh"]
     ]
     rmap = xav_st_run_pool(all_jobs, comp, td, rt_tbls, verbose, jobs)
     ok_ap0, af0, mf0, mi0, err_ap0 = xav_collect_air_o2(xav_air_o2_self_test_targets(), rmap, 0, 0, 0, verbose)
@@ -6384,6 +6470,14 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
                                     return (None, ("AArch64 MIR verification failed: " + str(al_at(ra64, 4))))
                                 elif (head(cl) is None):
                                     return (None, ("CT leaf auditor unit failed: " + tail(cl)))
+                                elif (not al_truthy(al_at(al_map_get_or(rmap, "m4b-o2", [None, "missing worker result"]), 0))):
+                                    return (None, ("Shaken -O2 self-test: " + al_at(al_map_get_or(rmap, "m4b-o2", [None, "missing worker result"]), 1)))
+                                elif (not al_truthy(al_at(al_map_get_or(rmap, "native-typing", [None, "missing worker result"]), 0))):
+                                    return (None, ("Compiler AIR typing self-test: " + al_at(al_map_get_or(rmap, "native-typing", [None, "missing worker result"]), 1)))
+                                elif (not al_truthy(rmap.get("sip"))):
+                                    return (None, "ELF/MIR binding self-test: missing worker result")
+                                elif (not al_truthy(al_at(rmap.get("sip"), 0))):
+                                    return (None, ("ELF/MIR binding self-test: " + al_at(rmap.get("sip"), 1)))
                                 else:
-                                    return xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " a64_neg=" + str(al_at(ra64, 1)) + " " + str(al_at(ra64, 4)) + " ct_leaf_units=" + tail(cl)), al_at(renc, 1))
+                                    return xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " a64_neg=" + str(al_at(ra64, 1)) + " " + str(al_at(ra64, 4)) + " ct_leaf_units=" + tail(cl)), (al_at(renc, 1) + " elf_mir_binding=OK"))
 

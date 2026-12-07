@@ -1213,12 +1213,13 @@ func xaBeA64CmodWithTgt(cmod any) any {
 // Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
 // !caps: (!jit !io !try)
 func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
+	verifyIr := xaCliVerifyIrP()
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	sb := xaCmodSandboxP(cmod0)
 	bcloTbl := xaAirRtBcloTable()
-	if ((sb == nil) && (nF0 >= 64)) {
+	if ((verifyIr == nil) && (sb == nil) && (nF0 >= 64)) {
 		sr := xaAirLScanCmod(cmod0, topFn, nil)
 		if alTruthy(xaAirErrP(sr)) {
 			panic(alTail(sr))
@@ -1321,6 +1322,7 @@ func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
 		dataMap := xaBeA64BuildDataMapLoop(modData, map[any]any{})
 		noInl := ((!(prof == nil)) || (!(xaCmodTraceFn(cmod0) == nil)))
 		lmod := xaAirOptCompileHmodOpts(nil, hmod, noInl)
+		_verify := func() any { if alTruthy(verifyIr) { return xaAirM4bVerifyUser(lmod) }; return true }()
 		lfuncs0 := xaAirModFuncs(lmod)
 		fnLblMap := xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0)
 		lamDacc := xaAirEmitLamClosLoop(lfuncs0, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0))
@@ -1329,11 +1331,11 @@ func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
 		lfuncs := func() any { if (prof == nil) { return lfuncs0 }; return xaAirAttachProfFidsLoop(lfuncs0, xaCmodXcmfuns(cmod0p), topFn, nil) }()
 		fSp := xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0p), nil, nil)
 		uNhr := xaBeA64UserNhrFns(alHead(fSp), cmod0p)
-		uRes := xaBeA64CompileModPackedParNhr(alHead(fSp), fnLblMap, dataMap, cmod0p, nil, nil, uNhr)
+		uRes := xaBeA64CompileModPackedParNhr(alHead(fSp), fnLblMap, dataMap, cmod0p, nil, verifyIr, uNhr)
 		uPl := func() any { if alTruthy(xaAirErrP(uRes)) { return func() any { panic(alTail(uRes)) }() }; return alTail(uRes) }()
 		uChunks := nth(0, uPl)
 		cmod0c1 := nth(1, uPl)
-		tRes := func() any { if (alTail(fSp) == nil) { return xaAirOk([]any{nil, cmod0c1}) }; return xaBeA64CompileModPackedParNhr(alTail(fSp), fnLblMap, dataMap, cmod0c1, nil, nil, uNhr) }()
+		tRes := func() any { if (alTail(fSp) == nil) { return xaAirOk([]any{nil, cmod0c1}) }; return xaBeA64CompileModPackedParNhr(alTail(fSp), fnLblMap, dataMap, cmod0c1, nil, verifyIr, uNhr) }()
 		tPl := func() any { if alTruthy(xaAirErrP(tRes)) { return func() any { panic(alTail(tRes)) }() }; return alTail(tRes) }()
 		topChunks := nth(0, tPl)
 		cmod0c := nth(1, tPl)
@@ -1646,7 +1648,9 @@ func xaBeA64CompileJit(forms any, symalist any, jitvbase any) any {
 	strictTc := xaCliStrictTypesP()
 	mod0a := xaCmodNew()
 	mod0 := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
-	mod1 := xaRstlLowerCmod(xaScanTopLoopPre(mforms, mod0))
+	mod1r := xaScanTopLoopPre(mforms, mod0)
+	_ffi := xaFfiValidateMod(mod1r)
+	mod1 := xaRstlLowerCmod(mod1r)
 	mod1s := xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), nil)), nil)
 	mod1f := xaInferFixparams(mod1s)
 	mod1ty := xaInferTypesMod(mod1f)

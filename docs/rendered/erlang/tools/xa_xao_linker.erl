@@ -5,7 +5,7 @@
 %% Return the single-line CLI usage string for alien-link.
 % -spec xal_usage_line() -> string().
 xal_usage_line() ->
-    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--json] | --self-test | --help".
+    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--json] | --self-test | --help".
 
 %% Check whether the leading CLI argument requests help (--help or -h).
 % -spec xal_help_arg_p(xal_strlist()) -> boolean().
@@ -34,61 +34,65 @@ xa_cli_main() ->
                 false -> case (Opts =:= help) of
                     true -> print(xal_usage_line()),
                     0;
-                    false -> case al_truthy(al_at(Opts, 7)) of
-                        true -> {values, Stats, Serr} = xal_run_self_test_all(al_at(Opts, 2)),
-                        case al_truthy(Serr) of
-                            true ->
-                                print(("FAIL: " ++ Serr)),
-                                1;
-                            false ->
-                                print(
-                                    bytes_concat(
-                                        [
-                                            "[PASS] xa_xao_linker self-test: linked ELF64 (",
-                                            al_str(al_at(Stats, 1)),
-                                            " B, code=",
-                                            al_str(al_at(Stats, 2)),
-                                            " B, data=",
-                                            al_str(al_at(Stats, 3)),
-                                            " B, rel32=",
-                                            al_str(al_at(Stats, 7)),
-                                            ", rel64=",
-                                            al_str(al_at(Stats, 8)),
-                                            ", exports=",
-                                            al_str(al_at(Stats, 6)),
-                                            ") executed with exit code 42!"
-                                        ]
-                                    )
-                                ),
-                                0
-                        end;
-                        false -> Man = al_at(Opts, 0),
-                        OutElf = al_at(Opts, 1),
-                        Comp = al_at(Opts, 2),
-                        Cdir0 = al_at(Opts, 3),
-                        Workers = al_at(Opts, 4),
-                        BssSz = al_at(Opts, 5),
-                        AsJson = al_at(Opts, 6),
-                        TcMode = al_at(Opts, 9),
-                        Target = al_at(Opts, 8),
-                        case ((Man =:= "") orelse (OutElf =:= "") orelse (Comp =:= "")) of
-                            true -> print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set"),
-                            1;
-                            false -> Cdir = case (Cdir0 =:= "") of
-                                true -> xal_path_join(xal_path_dirname(OutElf), ".xao_cache");
-                                false -> Cdir0
-                            end,
-                            {values, St, Berr} = xal_build_manifest_target_tc(Man, OutElf, Comp, Cdir, al_cons(Workers, BssSz), Target, TcMode),
-                            case al_truthy(Berr) of
+                    false -> case (al_truthy(al_at(Opts, 7)) andalso al_truthy(al_at(Opts, 10))) of
+                        true -> print("ERROR: --verify-ir cannot be combined with --self-test"),
+                        1;
+                        false -> case al_truthy(al_at(Opts, 7)) of
+                            true -> {values, Stats, Serr} = xal_run_self_test_all(al_at(Opts, 2)),
+                            case al_truthy(Serr) of
                                 true ->
-                                    print(("ERROR: " ++ Berr)),
+                                    print(("FAIL: " ++ Serr)),
                                     1;
                                 false ->
-                                    case al_truthy(AsJson) of
-                                        true -> xal_print_build_json(St);
-                                        false -> xal_print_build_text(St)
-                                    end,
+                                    print(
+                                        bytes_concat(
+                                            [
+                                                "[PASS] xa_xao_linker self-test: linked ELF64 (",
+                                                al_str(al_at(Stats, 1)),
+                                                " B, code=",
+                                                al_str(al_at(Stats, 2)),
+                                                " B, data=",
+                                                al_str(al_at(Stats, 3)),
+                                                " B, rel32=",
+                                                al_str(al_at(Stats, 7)),
+                                                ", rel64=",
+                                                al_str(al_at(Stats, 8)),
+                                                ", exports=",
+                                                al_str(al_at(Stats, 6)),
+                                                ") executed with exit code 42!"
+                                            ]
+                                        )
+                                    ),
                                     0
+                            end;
+                            false -> Man = al_at(Opts, 0),
+                            OutElf = al_at(Opts, 1),
+                            Comp = al_at(Opts, 2),
+                            Cdir0 = al_at(Opts, 3),
+                            Workers = al_at(Opts, 4),
+                            BssSz = al_at(Opts, 5),
+                            AsJson = al_at(Opts, 6),
+                            Mode = xal_compiler_build_mode(al_at(Opts, 9), al_at(Opts, 10)),
+                            Target = al_at(Opts, 8),
+                            case ((Man =:= "") orelse (OutElf =:= "") orelse (Comp =:= "")) of
+                                true -> print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set"),
+                                1;
+                                false -> Cdir = case (Cdir0 =:= "") of
+                                    true -> xal_path_join(xal_path_dirname(OutElf), ".xao_cache");
+                                    false -> Cdir0
+                                end,
+                                {values, St, Berr} = xal_build_manifest_target_tc(Man, OutElf, Comp, Cdir, al_cons(Workers, BssSz), Target, Mode),
+                                case al_truthy(Berr) of
+                                    true ->
+                                        print(("ERROR: " ++ Berr)),
+                                        1;
+                                    false ->
+                                        case al_truthy(AsJson) of
+                                            true -> xal_print_build_json(St);
+                                            false -> xal_print_build_text(St)
+                                        end,
+                                        0
+                                end
                             end
                         end
                     end

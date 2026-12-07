@@ -1,4 +1,5 @@
-// [Alien pure view (js) | 56 fns, 0 structs | 21 effectful]
+// [Alien pure view (js) | 63 fns, 0 structs | 25 effectful]
+// effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2466,198 +2467,256 @@ function xalStFinishT11Intnum(leanBin, tmpDir, prep, resMap, usePre) {
   }
 }
 
-/** Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present). */
-/** @caps (!io !fs !exec !actors !try) */
-function xalRunSelfTestSerial(leanBin, tmpDir) {
-  const preOk = ((leanBin === null) ? true : xalStBuildPrelude(leanBin, tmpDir, 1n, 1n));
-  const usePre = ((!(leanBin === null)) ? preOk : null);
-  if ((!al_truthy(preOk))) {
-    return null;
-  } else {
-    const k1 = xalStPurityReject();
-    const k2 = xalStFinishLive(leanBin, tmpDir, xalStPrepLive(leanBin, tmpDir, usePre), null, usePre);
-    const k3 = xalStFinishTyped(leanBin, tmpDir, xalStPrepTyped(leanBin, tmpDir, usePre), null, usePre);
-    const k4 = xalStFinishContracts(leanBin, tmpDir, xalStPrepContracts(leanBin, tmpDir, usePre), null, usePre);
-    const k5 = xalStFinishAdt(leanBin, tmpDir, xalStPrepAdt(leanBin, tmpDir, usePre), null, usePre);
-    const k6 = xalStFinishDecreases(leanBin, tmpDir, xalStPrepDecreases(leanBin, tmpDir, usePre), null, usePre);
-    const k7 = xalStFinishHardening(leanBin, tmpDir, xalStPrepHardening(leanBin, tmpDir, usePre), null, usePre);
-    const k8 = xalStFinishSprint234(leanBin, tmpDir, xalStPrepSprint234(leanBin, tmpDir, usePre), null, usePre);
-    const k9 = xalStFinishModelFidelity(
-      leanBin,
-      tmpDir,
-      xalStPrepModelFidelity(leanBin, tmpDir, usePre),
-      null,
-      usePre
-    );
-    const k10 = xalStReaderParity();
-    const k11 = xalStBareCtorReject();
-    const k12 = xalStFinishSoundness2(leanBin, tmpDir, xalStPrepSoundness2(leanBin, tmpDir, usePre), null, usePre);
-    const k13 = xalStFinishThread(leanBin, tmpDir, xalStPrepThread(leanBin, tmpDir, usePre), null, usePre);
-    const k14 = xalStR5Soundness();
-    const k15 = xalStFinishWave2(leanBin, tmpDir, xalStPrepWave2(leanBin, tmpDir, usePre), null, usePre);
-    const k16 = xalStFinishTypesAudit(leanBin, tmpDir, xalStPrepTypesAudit(leanBin, tmpDir, usePre), null, usePre);
-    const k17 = xalStFinishT7Types(leanBin, tmpDir, xalStPrepT7Types(leanBin, tmpDir, usePre), null, usePre);
-    const k18 = xalStFinishR6(leanBin, tmpDir, xalStPrepR6(leanBin, tmpDir, usePre), null, usePre);
-    const k19 = xalStFinishW8(leanBin, tmpDir, xalStPrepW8(leanBin, tmpDir, usePre), null, usePre);
-    const k20 = xalStFinishT9aTypes(leanBin, tmpDir, xalStPrepT9aTypes(leanBin, tmpDir, usePre), null, usePre);
-    const k21 = xalStFinishT9bTypes(leanBin, tmpDir, xalStPrepT9bTypes(leanBin, tmpDir, usePre), null, usePre);
-    const k22 = xalStFinishT9cTraits(leanBin, tmpDir, xalStPrepT9cTraits(leanBin, tmpDir, usePre), null, usePre);
-    const k23 = xalStKernelTrustReject();
-    const k24 = xalStFinishDepIfReq(leanBin, tmpDir, xalStPrepDepIfReq(leanBin, tmpDir, usePre), null, usePre);
-    const k25 = xalStFinishScannerLiveBypasses(leanBin, tmpDir, xalStPrepScannerLiveBypasses(leanBin, tmpDir, usePre), null, usePre);
-    const k26 = xalStFinishT11Intnum(leanBin, tmpDir, xalStPrepT11Intnum(leanBin, tmpDir, usePre), null, usePre);
-    const k27 = xalStFinishT12(leanBin, tmpDir, xalStPrepT12(leanBin, tmpDir, usePre), null, usePre);
-    const k28 = xalStNativePrimReject();
-    const k29 = xalStFinishBytes(leanBin, tmpDir, xalStPrepBytes(leanBin, tmpDir, usePre), null, usePre);
-    const k30 = xalStFinishT14(leanBin, tmpDir, xalStPrepT14(leanBin, tmpDir, usePre), null, usePre);
-    const k31 = xalStFinishT15(leanBin, tmpDir, xalStPrepT15(leanBin, tmpDir, usePre), null, usePre);
-    const k32 = xalStFinishT18(leanBin, tmpDir, xalStPrepT18(leanBin, tmpDir, usePre), null, usePre);
-    const k33 = xalStFinishT18a(leanBin, tmpDir, xalStPrepT18a(leanBin, tmpDir, usePre), null, usePre);
-    const k34 = xalStFinishT18b(leanBin, tmpDir, xalStPrepT18b(leanBin, tmpDir, usePre), null, usePre);
-    const k35 = xalStFinishT21(leanBin, tmpDir, xalStPrepT21(leanBin, tmpDir, usePre), null, usePre);
-    const k36 = xalStFinishT21c(leanBin, tmpDir, xalStPrepT21c(leanBin, tmpDir, usePre), null, usePre);
-    const k37 = xalStFinishT21a(leanBin, tmpDir, xalStPrepT21a(leanBin, tmpDir, usePre), null, usePre);
-    return (
-      al_truthy(xalStCallgraphCycles())
-        ? (
-          al_truthy(k1)
-            ? (
-              al_truthy(k2)
-                ? (
-                  al_truthy(k3)
-                    ? (
-                      al_truthy(k4)
-                        ? (
-                          al_truthy(k5)
-                            ? (
-                              al_truthy(k6)
-                                ? (
-                                  al_truthy(k7)
-                                    ? (
-                                      al_truthy(k8)
-                                        ? (
-                                          al_truthy(k9)
-                                            ? (
-                                              al_truthy(k10)
-                                                ? (
-                                                  al_truthy(k11)
-                                                    ? (
-                                                      al_truthy(k12)
-                                                        ? (
-                                                          al_truthy(k13)
-                                                            ? (
-                                                              al_truthy(k14)
-                                                                ? (
-                                                                  al_truthy(k15)
-                                                                    ? (
-                                                                      al_truthy(k16)
-                                                                        ? (
-                                                                          al_truthy(k17)
-                                                                            ? (
-                                                                              al_truthy(k18)
-                                                                                ? (
-                                                                                  al_truthy(k19)
-                                                                                    ? (
-                                                                                      al_truthy(k20)
-                                                                                        ? (
-                                                                                          al_truthy(k21)
-                                                                                            ? (
-                                                                                              al_truthy(k22)
-                                                                                                ? (
-                                                                                                  al_truthy(k23)
-                                                                                                    ? (
-                                                                                                      al_truthy(k24)
-                                                                                                        ? (
-                                                                                                          al_truthy(k25)
-                                                                                                            ? (
-                                                                                                              al_truthy(k26)
-                                                                                                                ? (
-                                                                                                                  al_truthy(k27)
-                                                                                                                    ? (
-                                                                                                                      al_truthy(k28)
-                                                                                                                        ? (
-                                                                                                                          al_truthy(k29)
-                                                                                                                            ? (
-                                                                                                                              al_truthy(k30)
-                                                                                                                                ? (
-                                                                                                                                  al_truthy(k31)
-                                                                                                                                    ? (
-                                                                                                                                      al_truthy(k32)
-                                                                                                                                        ? (
-                                                                                                                                          al_truthy(k33)
-                                                                                                                                            ? (al_truthy(k34) ? (al_truthy(k35) ? (al_truthy(k36) ? k37 : null) : null) : null)
-                                                                                                                                            : null
-                                                                                                                                        )
-                                                                                                                                        : null
-                                                                                                                                    )
-                                                                                                                                    : null
-                                                                                                                                )
-                                                                                                                                : null
-                                                                                                                            )
-                                                                                                                            : null
-                                                                                                                        )
-                                                                                                                        : null
-                                                                                                                    )
-                                                                                                                    : null
-                                                                                                                )
-                                                                                                                : null
-                                                                                                            )
-                                                                                                            : null
-                                                                                                        )
-                                                                                                        : null
-                                                                                                    )
-                                                                                                    : null
-                                                                                                )
-                                                                                                : null
-                                                                                            )
-                                                                                            : null
-                                                                                        )
-                                                                                        : null
-                                                                                    )
-                                                                                    : null
-                                                                                )
-                                                                                : null
-                                                                            )
-                                                                            : null
-                                                                        )
-                                                                        : null
-                                                                    )
-                                                                    : null
-                                                                )
-                                                                : null
-                                                            )
-                                                            : null
-                                                        )
-                                                        : null
-                                                    )
-                                                    : null
-                                                )
-                                                : null
-                                            )
-                                            : null
-                                        )
-                                        : null
-                                    )
-                                    : null
-                                )
-                                : null
-                            )
-                            : null
-                        )
-                        : null
-                    )
-                    : null
-                )
-                : null
-            )
-            : null
-        )
-        : null
-    );
+/** Register extractors once for both serial and parallel self-test runs, with expensive suites near the front. */
+// local
+/** @returns {readonly (readonly bigint[])[]} */
+function xalStPreparers() {
+  return [
+    [9n],
+    [8n],
+    [3n],
+    [12n],
+    [16n],
+    [19n],
+    [20n],
+    [21n],
+    [22n],
+    [26n],
+    [27n],
+    [30n],
+    [31n],
+    [32n],
+    [33n],
+    [34n],
+    [35n],
+    [36n],
+    [37n],
+    [15n],
+    [4n],
+    [7n],
+    [17n],
+    [6n],
+    [2n],
+    [5n],
+    [13n],
+    [18n],
+    [24n],
+    [25n],
+    [29n]
+  ];
+}
+
+/** Keep all artifacts of a suite in its own directory under the run's private root. */
+// local
+/** @param {string} tmpDir @caps !fs @returns {readonly unknown[]} */
+function xalStPrepareOne(job, leanBin, tmpDir) {
+  const id = head(job);
+  const dir = (tmpDir + "/suite" + al_str(id));
+  const pre = al_bool((!(leanBin === null)));
+  sysMkdir(dir);
+  switch (id) {
+    case 2n:
+    {
+      return xalStPrepLive(leanBin, dir, pre);
+    }
+    case 3n:
+    {
+      return xalStPrepTyped(leanBin, dir, pre);
+    }
+    case 4n:
+    {
+      return xalStPrepContracts(leanBin, dir, pre);
+    }
+    case 5n:
+    {
+      return xalStPrepAdt(leanBin, dir, pre);
+    }
+    case 6n:
+    {
+      return xalStPrepDecreases(leanBin, dir, pre);
+    }
+    case 7n:
+    {
+      return xalStPrepHardening(leanBin, dir, pre);
+    }
+    case 8n:
+    {
+      return xalStPrepSprint234(leanBin, dir, pre);
+    }
+    case 9n:
+    {
+      return xalStPrepModelFidelity(leanBin, dir, pre);
+    }
+    case 12n:
+    {
+      return xalStPrepSoundness2(leanBin, dir, pre);
+    }
+    case 13n:
+    {
+      return xalStPrepThread(leanBin, dir, pre);
+    }
+    case 15n:
+    {
+      return xalStPrepWave2(leanBin, dir, pre);
+    }
+    case 16n:
+    {
+      return xalStPrepTypesAudit(leanBin, dir, pre);
+    }
+    case 17n:
+    {
+      return xalStPrepT7Types(leanBin, dir, pre);
+    }
+    case 18n:
+    {
+      return xalStPrepR6(leanBin, dir, pre);
+    }
+    case 19n:
+    {
+      return xalStPrepW8(leanBin, dir, pre);
+    }
+    case 20n:
+    {
+      return xalStPrepT9aTypes(leanBin, dir, pre);
+    }
+    case 21n:
+    {
+      return xalStPrepT9bTypes(leanBin, dir, pre);
+    }
+    case 22n:
+    {
+      return xalStPrepT9cTraits(leanBin, dir, pre);
+    }
+    case 24n:
+    {
+      return xalStPrepDepIfReq(leanBin, dir, pre);
+    }
+    case 25n:
+    {
+      return xalStPrepScannerLiveBypasses(leanBin, dir, pre);
+    }
+    case 26n:
+    {
+      return xalStPrepT11Intnum(leanBin, dir, pre);
+    }
+    case 27n:
+    {
+      return xalStPrepT12(leanBin, dir, pre);
+    }
+    case 29n:
+    {
+      return xalStPrepBytes(leanBin, dir, pre);
+    }
+    case 30n:
+    {
+      return xalStPrepT14(leanBin, dir, pre);
+    }
+    case 31n:
+    {
+      return xalStPrepT15(leanBin, dir, pre);
+    }
+    case 32n:
+    {
+      return xalStPrepT18(leanBin, dir, pre);
+    }
+    case 33n:
+    {
+      return xalStPrepT18a(leanBin, dir, pre);
+    }
+    case 34n:
+    {
+      return xalStPrepT18b(leanBin, dir, pre);
+    }
+    case 35n:
+    {
+      return xalStPrepT21(leanBin, dir, pre);
+    }
+    case 36n:
+    {
+      return xalStPrepT21c(leanBin, dir, pre);
+    }
+    case 37n:
+    {
+      return xalStPrepT21a(leanBin, dir, pre);
+    }
+    default:
+    {
+      throw new Error(("unknown extraction suite " + al_str(id)));
+    }
   }
 }
 
-/** Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order. */
+/** Reply using the monitored kernel pool's protocol so a failed extractor cannot hang the coordinator. */
+// local
+/** @caps (!actors !fs !try) */
+function xalStPrepWorker(parent, leanBin, tmpDir) {
+  const job = recv();
+  if ((job === null)) {
+    return null;
+  } else {
+    const r = xaTry(
+      (() => {
+        return xalStPrepareOne(job, leanBin, tmpDir);
+      })
+    );
+    const result = (al_eq(al_at(r, 0n), sym("ok")) ? al_at(r, 1n) : [-1n, "", al_str(al_at(r, 1n))]);
+    send(parent, [self(), head(job), result]);
+    return xalStPrepWorker(parent, leanBin, tmpDir);
+  }
+}
+
+/** Start a bounded extraction pool using the shared crash-aware coordinator. */
+// local
+/** @param {bigint} n @caps (!actors !fs !try) */
+function xalStSpawnPrep(parent, leanBin, tmpDir, n, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    const pid = spawn(xalStPrepWorker, [parent, leanBin, tmpDir]);
+    monitor(pid);
+    return xalStSpawnPrep(parent, leanBin, tmpDir, al_wrap((n - 1n)), cons(pid, acc));
+  }
+}
+
+/** Share the same fixture registry with the no-Lean path, without starting unnecessary workers. */
+// local
+/** @caps (!fs !try) */
+function xalStPrepareSerial(jobs, leanBin, tmpDir, acc) {
+  if ((jobs === null)) {
+    return acc;
+  } else {
+    return xalStPrepareSerial(tail(jobs), leanBin, tmpDir, mapPut(acc, head(head(jobs)), xalStPrepareOne(head(jobs), leanBin, tmpDir)));
+  }
+}
+
+/** Recover results in the registered order, rejecting missing/crashed workers before reading their outputs. */
+// local
+function xalStOrderedPreps(jobs, results, acc) {
+  if ((jobs === null)) {
+    return reverse(acc);
+  } else {
+    const id = head(head(jobs));
+    const r = (results.get(id) ?? null);
+    if (vecp(r)) {
+      return xalStOrderedPreps(tail(jobs), results, cons(r, acc));
+    } else {
+      throw new Error(("extraction suite " + al_str(id) + ": " + al_str(r)));
+    }
+  }
+}
+
+/** Count explicit suite skips rather than inferring them from the presence of a Lean binary. */
+// local
+/** @param {bigint} n @returns {bigint} */
+function xalStCountSkips(preps, n) {
+  if ((preps === null)) {
+    return n;
+  } else {
+    return xalStCountSkips(tail(preps), (al_eq(al_at(head(preps), 0n), sym("skip")) ? al_wrap((n + 1n)) : n));
+  }
+}
+
+/** Start slow kernel batches first, maintaining registration order within each priority. */
 // local
 /** @param {readonly (readonly string[])[]} jobs @param {readonly (readonly string[])[]} heavy @param {readonly (readonly string[])[]} rest @returns {readonly (readonly string[])[]} */
 function xalStPrioritizeJobs(jobs, heavy, rest) {
@@ -2666,7 +2725,9 @@ function xalStPrioritizeJobs(jobs, heavy, rest) {
   } else {
     const job = head(jobs);
     const key = head(job);
-    if ((al_equal(key, "fid_pos") ||
+    if ((al_equal(key, "T18Neg0") ||
+      al_equal(key, "T18Neg10") ||
+      al_equal(key, "fid_pos") ||
       al_equal(key, "types_audit") ||
       al_equal(key, "w8_audit") ||
       al_equal(key, "t9b_parity"))) {
@@ -2677,83 +2738,65 @@ function xalStPrioritizeJobs(jobs, heavy, rest) {
   }
 }
 
-/** Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order. */
-/** @caps (!io !fs !exec !actors !try) */
-function xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads) {
-  const preOk = xalStBuildPrelude(leanBin, tmpDir, njobs, threads);
+/** Extract fixtures with a bounded monitored pool; run offline preparation serially for consistent skip accounting. */
+// local
+/** @param {bigint} njobs @caps (!fs !actors !try) */
+function xalStPrepareAll(specs, leanBin, tmpDir, njobs) {
+  if ((njobs <= 1n)) {
+    return xalStPrepareSerial(specs, leanBin, tmpDir, new Map());
+  } else {
+    const nw = xalMin2(8n, xalMin2(njobs, xalProperListLen(specs)));
+    const pids = xalStSpawnPrep(self(), leanBin, tmpDir, nw, null);
+    const live = xalStInitLive(pids, new Map());
+    const [rem, pend, active] = xalStDispatchInit(pids, specs, 0n, new Map());
+    return xalStPoolLoop(rem, pend, nw, new Map(), active, live);
+  }
+}
+
+/** Build the prelude, extract and check suites independently, then report in stable suite order. */
+/** @param {bigint} njobs @param {bigint} threads @caps (!io !fs !exec !actors !try) */
+function xalRunSelfTestSuites(leanBin, tmpDir, njobs, threads) {
+  const preOk = ((leanBin === null) ? true : xalStBuildPrelude(leanBin, tmpDir, njobs, threads));
   if ((!al_truthy(preOk))) {
-    return null;
+    return cons(null, 0n);
   } else {
     const k1 = xalStPurityReject();
-    const p2 = xalStPrepLive(leanBin, tmpDir, true);
-    const p3 = xalStPrepTyped(leanBin, tmpDir, true);
-    const p4 = xalStPrepContracts(leanBin, tmpDir, true);
-    const p5 = xalStPrepAdt(leanBin, tmpDir, true);
-    const p6 = xalStPrepDecreases(leanBin, tmpDir, true);
-    const p7 = xalStPrepHardening(leanBin, tmpDir, true);
-    const p8 = xalStPrepSprint234(leanBin, tmpDir, true);
-    const p9 = xalStPrepModelFidelity(leanBin, tmpDir, true);
-    const p12 = xalStPrepSoundness2(leanBin, tmpDir, true);
-    const p13 = xalStPrepThread(leanBin, tmpDir, true);
-    const p15 = xalStPrepWave2(leanBin, tmpDir, true);
-    const p16 = xalStPrepTypesAudit(leanBin, tmpDir, true);
-    const p17 = xalStPrepT7Types(leanBin, tmpDir, true);
-    const p18 = xalStPrepR6(leanBin, tmpDir, true);
-    const p19 = xalStPrepW8(leanBin, tmpDir, true);
-    const p20 = xalStPrepT9aTypes(leanBin, tmpDir, true);
-    const p21 = xalStPrepT9bTypes(leanBin, tmpDir, true);
-    const p22 = xalStPrepT9cTraits(leanBin, tmpDir, true);
-    const p24 = xalStPrepDepIfReq(leanBin, tmpDir, true);
-    const p25 = xalStPrepScannerLiveBypasses(leanBin, tmpDir, true);
-    const p26 = xalStPrepT11Intnum(leanBin, tmpDir, true);
-    const p27 = xalStPrepT12(leanBin, tmpDir, true);
-    const p29 = xalStPrepBytes(leanBin, tmpDir, true);
-    const p30 = xalStPrepT14(leanBin, tmpDir, true);
-    const p31 = xalStPrepT15(leanBin, tmpDir, true);
-    const p32 = xalStPrepT18(leanBin, tmpDir, true);
-    const p33 = xalStPrepT18a(leanBin, tmpDir, true);
-    const p34 = xalStPrepT18b(leanBin, tmpDir, true);
-    const p35 = xalStPrepT21(leanBin, tmpDir, true);
-    const p36 = xalStPrepT21c(leanBin, tmpDir, true);
-    const p37 = xalStPrepT21a(leanBin, tmpDir, true);
-    const jobs = xalStCollectJobs(
-      [
-        p9,
-        p8,
-        p3,
-        p12,
-        p16,
-        p19,
-        p20,
-        p21,
-        p22,
-        p26,
-        p27,
-        p30,
-        p31,
-        p32,
-        p33,
-        p34,
-        p35,
-        p36,
-        p37,
-        p15,
-        p4,
-        p7,
-        p17,
-        p6,
-        p2,
-        p5,
-        p13,
-        p18,
-        p24,
-        p25,
-        p29
-      ],
-      null
-    );
-    const allJobs = xalStPrioritizeJobs(jobs, null, null);
-    const resMap = xalStRunLeanPool(leanBin, tmpDir, allJobs, njobs, threads, true);
+    const specs = xalStPreparers();
+    const preps = xalStPrepareAll(specs, leanBin, tmpDir, njobs);
+    const ordered = xalStOrderedPreps(specs, preps, null);
+    const jobs = xalStPrioritizeJobs(xalStCollectJobs(ordered, null), null, null);
+    const resMap = ((njobs <= 1n) ? null : xalStRunLeanPool(leanBin, tmpDir, jobs, njobs, threads, true));
+    const p2 = (preps.get(2n) ?? null);
+    const p3 = (preps.get(3n) ?? null);
+    const p4 = (preps.get(4n) ?? null);
+    const p5 = (preps.get(5n) ?? null);
+    const p6 = (preps.get(6n) ?? null);
+    const p7 = (preps.get(7n) ?? null);
+    const p8 = (preps.get(8n) ?? null);
+    const p9 = (preps.get(9n) ?? null);
+    const p12 = (preps.get(12n) ?? null);
+    const p13 = (preps.get(13n) ?? null);
+    const p15 = (preps.get(15n) ?? null);
+    const p16 = (preps.get(16n) ?? null);
+    const p17 = (preps.get(17n) ?? null);
+    const p18 = (preps.get(18n) ?? null);
+    const p19 = (preps.get(19n) ?? null);
+    const p20 = (preps.get(20n) ?? null);
+    const p21 = (preps.get(21n) ?? null);
+    const p22 = (preps.get(22n) ?? null);
+    const p24 = (preps.get(24n) ?? null);
+    const p25 = (preps.get(25n) ?? null);
+    const p26 = (preps.get(26n) ?? null);
+    const p27 = (preps.get(27n) ?? null);
+    const p29 = (preps.get(29n) ?? null);
+    const p30 = (preps.get(30n) ?? null);
+    const p31 = (preps.get(31n) ?? null);
+    const p32 = (preps.get(32n) ?? null);
+    const p33 = (preps.get(33n) ?? null);
+    const p34 = (preps.get(34n) ?? null);
+    const p35 = (preps.get(35n) ?? null);
+    const p36 = (preps.get(36n) ?? null);
+    const p37 = (preps.get(37n) ?? null);
     const k2 = xalStFinishLive(leanBin, tmpDir, p2, resMap, true);
     const k3 = xalStFinishTyped(leanBin, tmpDir, p3, resMap, true);
     const k4 = xalStFinishContracts(leanBin, tmpDir, p4, resMap, true);
@@ -2790,142 +2833,145 @@ function xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads) {
     const k35 = xalStFinishT21(leanBin, tmpDir, p35, resMap, true);
     const k36 = xalStFinishT21c(leanBin, tmpDir, p36, resMap, true);
     const k37 = xalStFinishT21a(leanBin, tmpDir, p37, resMap, true);
-    return (
-      al_truthy(xalStCallgraphCycles())
-        ? (
-          al_truthy(k1)
-            ? (
-              al_truthy(k2)
-                ? (
-                  al_truthy(k3)
-                    ? (
-                      al_truthy(k4)
-                        ? (
-                          al_truthy(k5)
-                            ? (
-                              al_truthy(k6)
-                                ? (
-                                  al_truthy(k7)
-                                    ? (
-                                      al_truthy(k8)
-                                        ? (
-                                          al_truthy(k9)
-                                            ? (
-                                              al_truthy(k10)
-                                                ? (
-                                                  al_truthy(k11)
-                                                    ? (
-                                                      al_truthy(k12)
-                                                        ? (
-                                                          al_truthy(k13)
-                                                            ? (
-                                                              al_truthy(k14)
-                                                                ? (
-                                                                  al_truthy(k15)
-                                                                    ? (
-                                                                      al_truthy(k16)
-                                                                        ? (
-                                                                          al_truthy(k17)
-                                                                            ? (
-                                                                              al_truthy(k18)
-                                                                                ? (
-                                                                                  al_truthy(k19)
-                                                                                    ? (
-                                                                                      al_truthy(k20)
-                                                                                        ? (
-                                                                                          al_truthy(k21)
-                                                                                            ? (
-                                                                                              al_truthy(k22)
-                                                                                                ? (
-                                                                                                  al_truthy(k23)
-                                                                                                    ? (
-                                                                                                      al_truthy(k24)
-                                                                                                        ? (
-                                                                                                          al_truthy(k25)
-                                                                                                            ? (
-                                                                                                              al_truthy(k26)
-                                                                                                                ? (
-                                                                                                                  al_truthy(k27)
-                                                                                                                    ? (
-                                                                                                                      al_truthy(k28)
-                                                                                                                        ? (
-                                                                                                                          al_truthy(k29)
-                                                                                                                            ? (
-                                                                                                                              al_truthy(k30)
-                                                                                                                                ? (
-                                                                                                                                  al_truthy(k31)
-                                                                                                                                    ? (
-                                                                                                                                      al_truthy(k32)
-                                                                                                                                        ? (
-                                                                                                                                          al_truthy(k33)
-                                                                                                                                            ? (al_truthy(k34) ? (al_truthy(k35) ? (al_truthy(k36) ? k37 : null) : null) : null)
-                                                                                                                                            : null
-                                                                                                                                        )
-                                                                                                                                        : null
-                                                                                                                                    )
-                                                                                                                                    : null
-                                                                                                                                )
-                                                                                                                                : null
-                                                                                                                            )
-                                                                                                                            : null
-                                                                                                                        )
-                                                                                                                        : null
-                                                                                                                    )
-                                                                                                                    : null
-                                                                                                                )
-                                                                                                                : null
-                                                                                                            )
-                                                                                                            : null
-                                                                                                        )
-                                                                                                        : null
-                                                                                                    )
-                                                                                                    : null
-                                                                                                )
-                                                                                                : null
-                                                                                            )
-                                                                                            : null
-                                                                                        )
-                                                                                        : null
-                                                                                    )
-                                                                                    : null
-                                                                                )
-                                                                                : null
-                                                                            )
-                                                                            : null
-                                                                        )
-                                                                        : null
-                                                                    )
-                                                                    : null
-                                                                )
-                                                                : null
-                                                            )
-                                                            : null
-                                                        )
-                                                        : null
-                                                    )
-                                                    : null
-                                                )
-                                                : null
-                                            )
-                                            : null
-                                        )
-                                        : null
-                                    )
-                                    : null
-                                )
-                                : null
-                            )
-                            : null
-                        )
-                        : null
-                    )
-                    : null
-                )
-                : null
-            )
-            : null
-        )
-        : null
+    return cons(
+      (
+        al_truthy(xalStCallgraphCycles())
+          ? (
+            al_truthy(k1)
+              ? (
+                al_truthy(k2)
+                  ? (
+                    al_truthy(k3)
+                      ? (
+                        al_truthy(k4)
+                          ? (
+                            al_truthy(k5)
+                              ? (
+                                al_truthy(k6)
+                                  ? (
+                                    al_truthy(k7)
+                                      ? (
+                                        al_truthy(k8)
+                                          ? (
+                                            al_truthy(k9)
+                                              ? (
+                                                al_truthy(k10)
+                                                  ? (
+                                                    al_truthy(k11)
+                                                      ? (
+                                                        al_truthy(k12)
+                                                          ? (
+                                                            al_truthy(k13)
+                                                              ? (
+                                                                al_truthy(k14)
+                                                                  ? (
+                                                                    al_truthy(k15)
+                                                                      ? (
+                                                                        al_truthy(k16)
+                                                                          ? (
+                                                                            al_truthy(k17)
+                                                                              ? (
+                                                                                al_truthy(k18)
+                                                                                  ? (
+                                                                                    al_truthy(k19)
+                                                                                      ? (
+                                                                                        al_truthy(k20)
+                                                                                          ? (
+                                                                                            al_truthy(k21)
+                                                                                              ? (
+                                                                                                al_truthy(k22)
+                                                                                                  ? (
+                                                                                                    al_truthy(k23)
+                                                                                                      ? (
+                                                                                                        al_truthy(k24)
+                                                                                                          ? (
+                                                                                                            al_truthy(k25)
+                                                                                                              ? (
+                                                                                                                al_truthy(k26)
+                                                                                                                  ? (
+                                                                                                                    al_truthy(k27)
+                                                                                                                      ? (
+                                                                                                                        al_truthy(k28)
+                                                                                                                          ? (
+                                                                                                                            al_truthy(k29)
+                                                                                                                              ? (
+                                                                                                                                al_truthy(k30)
+                                                                                                                                  ? (
+                                                                                                                                    al_truthy(k31)
+                                                                                                                                      ? (
+                                                                                                                                        al_truthy(k32)
+                                                                                                                                          ? (
+                                                                                                                                            al_truthy(k33)
+                                                                                                                                              ? (al_truthy(k34) ? (al_truthy(k35) ? (al_truthy(k36) ? k37 : null) : null) : null)
+                                                                                                                                              : null
+                                                                                                                                          )
+                                                                                                                                          : null
+                                                                                                                                      )
+                                                                                                                                      : null
+                                                                                                                                  )
+                                                                                                                                  : null
+                                                                                                                              )
+                                                                                                                              : null
+                                                                                                                          )
+                                                                                                                          : null
+                                                                                                                      )
+                                                                                                                      : null
+                                                                                                                  )
+                                                                                                                  : null
+                                                                                                              )
+                                                                                                              : null
+                                                                                                          )
+                                                                                                          : null
+                                                                                                      )
+                                                                                                      : null
+                                                                                                  )
+                                                                                                  : null
+                                                                                              )
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      ),
+      xalStCountSkips(ordered, 0n)
     );
   }
 }

@@ -3975,9 +3975,10 @@ function xaBeWasmLayoutData(preRecs, bcloRefs, mc3) {
   return [segs, amap, ffiBase, ffiLimit, mmapBase, tail(p2)];
 }
 
-/** Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list. */
+/** Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI. */
 function xaBeWasmCompileMod(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes) {
-  const check = xaAirVerifyModOpts(lmod, true);
+  const ffiPrivP = (pairp(exts) ? xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") : null);
+  const check = xaAirVerifyModOpts(lmod, ffiPrivP);
   const _ = (
     al_truthy(head(check))
       ? true

@@ -5087,6 +5087,7 @@ export function xaBeX64JitFrontend(forms: unknown): unknown {
       : mod0a
   );
   const mod1r = xaScanTopLoopPre(mforms, mod0);
+  const _ffi = xaFfiValidateMod(mod1r);
   const mod1 = xaRstlLowerCmod(mod1r);
   const mod1s = xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), null)), null);
   const mod1f = xaInferFixparams(mod1s);

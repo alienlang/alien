@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 246 fns, 0 structs | 47 effectful]
+# [Alien pure view (python) | 250 fns, 0 structs | 48 effectful]
 # effects: sys-exec=5, spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -452,26 +452,33 @@ def xal_xao6_missing_err_p(out_s: str, err_s: str) -> bool:
 
 # Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
 # !caps: (!io !fs !exec)
-def xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: str):
+def xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: str, verify_ir: bool):
+    tail_2 = append(["--raw", "--out", tmp_xao1], (["--", "--verify-ir"] if al_truthy(verify_ir) else None))
     x6_cmd = xal_xao6_cmd(cmd)
     if (x6_cmd is None):
-        return sys_exec(append(cmd, ["--raw", "--out", tmp_xao1]), "")
+        return sys_exec(append(cmd, tail_2), "")
     else:
-        r6 = sys_exec(append(x6_cmd, ["--raw", "--out", tmp_xao1]), "")
+        r6 = sys_exec(append(x6_cmd, tail_2), "")
         rc6 = head(r6)
         if al_num_eq(rc6, 0):
             return r6
         elif al_truthy(xal_xao6_missing_err_p(head(tail(r6)), nth(2, r6))):
             sys_unlink(tmp_xao1)
-            return sys_exec(append(cmd, ["--raw", "--out", tmp_xao1]), "")
+            return sys_exec(append(cmd, tail_2), "")
         else:
             return r6
 
 # Invoke the compiler into a temp file, convert XAO1 to XAO7 if needed, and atomically write an HMAC-signed .xao2.
 # !caps: (!io !fs !exec)
 def xal_compile_one_xao_nt(cmd: XalStrlist, out_xao2: str, label: str, cache_dir: str, tag: str, key: str, ts: str):
+    return xal_compile_one_xao_mode(cmd, out_xao2, label, cache_dir, tag, key, ts, None)
+
+# Compile and authenticate a cache object under the job's explicit verification mode.
+# local
+# !caps: (!io !fs !exec)
+def xal_compile_one_xao_mode(cmd: XalStrlist, out_xao2: str, label: str, cache_dir: str, tag: str, key: str, ts: str, verify_ir: bool):
     tmp_xao1 = xal_path_join(cache_dir, (".tmp_x1_" + tag + "_" + ts + ".xao"))
-    res = xal_compile_one_xao_exec(cmd, tmp_xao1)
+    res = xal_compile_one_xao_exec(cmd, tmp_xao1, verify_ir)
     rc = head(res)
     out_s = head(tail(res))
     err_s = nth(2, res)
@@ -685,6 +692,26 @@ def xal_exec_mexp_job_nt(job: list[Any], ts: str):
                 else:
                     return ("Failed writing macro expansion for " + src_path)
 
+# Encode verification in the compiler build mode used by both cache keys and worker jobs.
+def xal_compiler_build_mode(tc_mode: str, verify_ir: bool) -> str:
+    if al_truthy(verify_ir):
+        return (tc_mode + "+verify-ir")
+    else:
+        return tc_mode
+
+# Detect the verification suffix in an internally constructed compiler build mode.
+def xal_verify_ir_mode_p(mode: str) -> bool:
+    return al_bool((string_find(mode, "+verify-ir", 0) >= 0))
+
+# Recover the typecheck mode from an internally constructed compiler build mode.
+# local
+def xal_build_tc_mode(mode: str) -> str:
+    i = string_find(mode, "+verify-ir", 0)
+    if (i < 0):
+        return mode
+    else:
+        return al_sub(mode, 0, i)
+
 # Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 # !caps: (!io !fs !exec)
 def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
@@ -695,7 +722,7 @@ def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
         call_fn = al_at(job, 2)
         label = al_at(job, 3)
         cdir = al_at(job, 4)
-        return xal_compile_one_xao_nt([comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts)
+        return xal_compile_one_xao_mode([comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts, al_vec_get_or(job, 8, None))
     else:
         src_path = al_at(job, 2)
         obj_id = al_at(job, 3)
@@ -706,7 +733,8 @@ def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
         idx = al_at(meta, 3)
         orig_path = al_vec_get_or(meta, 5, src_path)
         mode_tag = al_vec_get_or(meta, 6, None)
-        tc_mode = al_vec_get_or(meta, 7, "")
+        mode = al_vec_get_or(meta, 7, "")
+        tc_mode = xal_build_tc_mode(mode)
         call_fn = xal_xme_call_fn(
             ("xa-compile-xao-a64" if (al_eq(mode_tag, True) or al_equal(mode_tag, "aarch64-linux")) else "xa-compile-xao-air-x64"),
             src_path
@@ -744,7 +772,7 @@ def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
         else:
             bytes_write_file(ext_b, ext_tmp, 420)
             bytes_write_file(source, src_tmp, 420)
-            err = xal_compile_one_xao_nt(tc_argv, out_xao2, (stem + " (" + orig_path + ")"), cdir, tag, al_at(job, 7), ts)
+            err = xal_compile_one_xao_mode(tc_argv, out_xao2, (stem + " (" + orig_path + ")"), cdir, tag, al_at(job, 7), ts, xal_verify_ir_mode_p(mode))
             sys_unlink(ext_tmp)
             sys_unlink(src_tmp)
             return err

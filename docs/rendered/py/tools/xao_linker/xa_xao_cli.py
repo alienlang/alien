@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 34 effectful]
-# effects: sys-exec=20
+# [Alien pure view (python) | 57 fns, 0 structs | 36 effectful]
+# effects: sys-exec=21
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -40,17 +40,17 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Options vec (10 slots):
-# 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode
-# Construct the default 10-slot CLI options vector expected by xal-parse-cli.
+# Options vec (11 slots):
+# 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
+# Construct the default CLI options vector expected by xal-parse-cli.
 # local
 def xal_default_cli_opts() -> list[Any]:
-    return ["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]
+    return ["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None]
 
-# Parse alien-link CLI flags into the 10-slot options vector, validating target, worker count (0..64), BSS size, and typecheck mode.
+# Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode.
 def xal_parse_cli(args: XalStrlist, opts: list[Any]):
-    if (al_len(opts) < 10):
-        return (None, "Internal error: xal-parse-cli requires a 10-slot options vector")
+    if (al_len(opts) < 11):
+        return (None, "Internal error: xal-parse-cli requires an 11-slot options vector")
     elif (args is None):
         return (opts, None)
     else:
@@ -62,6 +62,8 @@ def xal_parse_cli(args: XalStrlist, opts: list[Any]):
             return xal_parse_cli(rem, map_put(opts, 7, True))
         elif al_equal(flag, "--json"):
             return xal_parse_cli(rem, map_put(opts, 6, True))
+        elif al_equal(flag, "--verify-ir"):
+            return xal_parse_cli(rem, map_put(opts, 10, True))
         elif al_equal(flag, "--strict-types"):
             if al_equal(al_at(opts, 9), "notc"):
                 return (None, "CLI error: --strict-types cannot be combined with --no-typecheck")
@@ -2475,6 +2477,56 @@ def xal_st_r16_xao_checks(comp: str, qemu: str):
         )
     )
 
+# Exercise real linker argv and require a fresh compile or cache hit in exactly the requested verification mode.
+# local
+# !caps: !exec
+def xal_st_verify_ir_modes(argv: XalStrlist, modes: list[bool], misses: list[int]) -> str | None:
+    if (modes is None):
+        return None
+    else:
+        verified = head(modes)
+        r = sys_exec((append(argv, ["--verify-ir"]) if al_truthy(verified) else argv), "")
+        want = ("\"user_misses\": " + str(head(misses)) + ",")
+        if (al_num_eq(head(r), 0) and (string_find(head(tail(r)), want, 0) >= 0)):
+            return xal_st_verify_ir_modes(argv, tail(modes), tail(misses))
+        else:
+            return ("XAO --verify-ir cache mode=" + str(verified) + ": expected " + want + "\n" + head(tail(r)) + nth(2, r))
+
+# Check cold and warm cache isolation, including a first-class function from another unit, on both ISAs.
+# local
+# !caps: (!io !fs !exec !try)
+def xal_st_verify_ir(comp: str) -> str | None:
+    td, err = xal_mktemp_dir("xa_verify_ir")
+    if al_truthy(err):
+        return err
+    else:
+        man = xal_path_join(td, "test.manifest")
+        paths = xal_st_xif_write_units(td, [
+            ("(def bump ((x i64)) -> i64 (+ x 1)) (def through (f) f)" + "(def read-len ((v (&vec i64))) -> i64 !io (print (len v)) (len v))"),
+            ("(def main () (let ((f (through bump))) (funcall f 41)))" + "(def borrow-demo () -> i64 !io (let (((v (!vec i64)) (vec 1 2 3))) (read-len v)))")
+        ], 0, None)
+        _w = bytes_write_file(bytes_concat(paths), man, 384)
+        argv = [
+            head(sys_argv()),
+            "--manifest",
+            man,
+            "--compiler",
+            comp,
+            "--json",
+            "--out-elf",
+            xal_path_join(td, "out.elf"),
+            "--cache-dir",
+            xal_path_join(td, "cache")
+        ]
+        modes = [None, True, True, None]
+        misses = [2, 2, 0, 0]
+        problem = al_or(
+            xal_st_verify_ir_modes(argv, modes, misses),
+            lambda: xal_st_verify_ir_modes(append(argv, ["--target", "aarch64-linux"]), modes, misses)
+        )
+        xal_rm_temp_dir(td)
+        return problem
+
 # Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 # !caps: (!io !fs !exec !actors !try)
 def xal_run_self_test_all(comp: str):
@@ -2493,7 +2545,7 @@ def xal_run_self_test_all(comp: str):
                         err
                         if al_truthy(err)
                         else (
-                            lambda _p:
+                            lambda _p_2:
                                 (
                                     lambda qemu:
                                         (
@@ -2518,9 +2570,12 @@ def xal_run_self_test_all(comp: str):
                                                 )
                                         )(xal_st_xif_adt_bases(c, qemu))
                                 )(xal_st_find_qemu())
-                        )(print("[PASS] XIF field resolution, Wave-2 aliases, reserved names, untyped cross-unit values and Wave-T9C cross-unit traits/impl coherence (x86-64 AIR)"))
+                        )(print("[PASS] Verified XAO cache isolation (both targets); XIF field resolution, aliases, names, cross-unit values and traits (x86-64 AIR)"))
                     )
-            )(al_or(xal_st_xif_resolution(c), lambda: xal_st_xif_t9c_cross_unit(c)))
+            )(al_or(
+                    xal_st_verify_ir(c),
+                    lambda: al_or(xal_st_xif_resolution(c), lambda: xal_st_xif_t9c_cross_unit(c))
+                ))
     )(("build/alien-compiler" if al_equal(comp, "") else comp)) if ((not al_equal(comp, "")) or al_truthy(xal_stat_quiet("build/alien-compiler"))) else (print("[SKIP] XIF integration: build/alien-compiler not found; pass --compiler"), None)[-1])))
     if al_truthy(ierr):
         return (None, ierr)

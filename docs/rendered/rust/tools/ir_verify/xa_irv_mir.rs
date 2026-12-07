@@ -2012,7 +2012,7 @@ fn xav_amir_nhr_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val,
         };
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 207) ||
+            (op > 211) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||

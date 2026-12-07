@@ -1335,7 +1335,7 @@ function xaAirLEval(expr, env, inTail, wantMv, kstk, st) {
     if ((!(vh === null))) {
       return xaAirLReturn([sym("ok"), xaAirLLookupVar(vh, st)], inTail, wantMv, kstk, st);
     } else if ((!(fh === null))) {
-      const fcaps = nth(2n, fh);
+      const fcaps = (al_truthy(xaAirVDynThunkP(nm)) ? 0n : nth(2n, fh));
       const attrs = xaAirLCapsAttrs(fcaps);
       const st0 = xaAirLStAddCap(st, fcaps);
       const r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0);

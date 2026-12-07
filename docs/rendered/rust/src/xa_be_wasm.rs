@@ -4022,9 +4022,10 @@ pub fn xa_be_wasm_layout_data(pre_recs: Val, bclo_refs: Val, mc3: Val) -> Val {
     vec![segs, amap, ffi_base, ffi_limit, mmap_base, tail(p2)]
 }
 
-/// Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
+/// Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
 pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
-    let check = xa_air_verify_mod_opts(lmod, true);
+    let ffi_priv_p = (if pairp(exts) { xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged") } else { None });
+    let check = xa_air_verify_mod_opts(lmod, ffi_priv_p);
     let _ = if al_truthy(&(head(check))) {
         true
     } else {

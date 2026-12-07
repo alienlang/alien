@@ -483,7 +483,7 @@ xav_file_label(Cfg) ->
         false -> maps:get("file-label", Cfg, nil)
     end.
 
-%% Verify a single .aln source file's AIR-H/AIR-L/MIR under AIR, AIR m4b, and AIR -O2.
+%% Verify a source file's AIR-H, AIR-L, and MIR in both baseline and shaken -O2 builds.
 % !caps: (!io !fs-ro !exec !try)
 % -spec xav_run_file_mode(xai_cfg_map(), string(), any()) -> integer().
 xav_run_file_mode(Cfg, Td, T0) ->
@@ -506,12 +506,17 @@ xav_run_file_mode(Cfg, Td, T0) ->
                             case (Ok3 =:= nil orelse Ok3 =:= []) of
                                 true -> xav_finish(Td, T0, nil, (Lbl ++ " (AIR -O2): " ++ M3));
                                 false ->
-                                    xav_finish(
-                                        Td,
-                                        T0,
-                                        true,
-                                        ("file=" ++ Lbl ++ " air(air_fns=" ++ al_str(Af1) ++ ",mir_fns=" ++ al_str(Mf1) ++ ",mir_insts=" ++ al_str(Mi1) ++ ")" ++ " air-m4b(air_fns=" ++ al_str(Af2) ++ ",mir_fns=" ++ al_str(Mf2) ++ ",mir_insts=" ++ al_str(Mi2) ++ ")" ++ " air-o2(air_fns=" ++ al_str(Af3) ++ ",mir_fns=" ++ al_str(Mf3) ++ ",mir_insts=" ++ al_str(Mi3) ++ ")")
-                                    )
+                                    {values, Ok4, M4, Af4, Mf4, Mi4} = xav_verify_lisp_air_m4b_o2_rt(Comp, Lp, Td, "file_air_m4b_o2", RtTbls),
+                                    case (Ok4 =:= nil orelse Ok4 =:= []) of
+                                        true -> xav_finish(Td, T0, nil, (Lbl ++ " (AIR m4b -O2): " ++ M4));
+                                        false ->
+                                            xav_finish(
+                                                Td,
+                                                T0,
+                                                true,
+                                                ("file=" ++ Lbl ++ " air(air_fns=" ++ al_str(Af1) ++ ",mir_fns=" ++ al_str(Mf1) ++ ",mir_insts=" ++ al_str(Mi1) ++ ")" ++ " air-m4b(air_fns=" ++ al_str(Af2) ++ ",mir_fns=" ++ al_str(Mf2) ++ ",mir_insts=" ++ al_str(Mi2) ++ ")" ++ " air-o2(air_fns=" ++ al_str(Af3) ++ ",mir_fns=" ++ al_str(Mf3) ++ ",mir_insts=" ++ al_str(Mi3) ++ ")" ++ " air-m4b-o2(air_fns=" ++ al_str(Af4) ++ ",mir_fns=" ++ al_str(Mf4) ++ ",mir_insts=" ++ al_str(Mi4) ++ ")")
+                                            )
+                                    end
                             end
                     end
             end
@@ -866,22 +871,7 @@ xa_cli_main() ->
                                                         Td = al_cdr(TdRes),
                                                         case al_truthy(maps:get("self-test", Cfg, nil)) of
                                                             true -> {values, Ok_1, Msg_1} = xav_run_self_test(Comp, Td, maps:get("verbose", Cfg, nil), maps:get("jobs", Cfg, nil)),
-                                                            SipErr = case al_truthy(Ok_1) of
-                                                                true -> xav_sip_selftest(Comp, Td);
-                                                                false -> ""
-                                                            end,
-                                                            xav_finish(
-                                                                Td,
-                                                                T0,
-                                                                case al_truthy(Ok_1) of true -> (SipErr =:= ""); false -> nil end,
-                                                                case (not al_truthy(Ok_1)) of
-                                                                    true -> Msg_1;
-                                                                    false -> case (SipErr =:= "") of
-                                                                        true -> (Msg_1 ++ " elf_mir_binding=OK");
-                                                                        false -> ("ELF/MIR binding self-test: " ++ SipErr)
-                                                                    end
-                                                                end
-                                                            );
+                                                            xav_finish(Td, T0, Ok_1, Msg_1);
                                                             false -> case al_truthy(maps:get("check-encoder", Cfg, nil)) of
                                                                 true -> {values, Ok_2, Msg_2} = xav_run_check_encoder(Comp, Td),
                                                                 xav_finish(Td, T0, Ok_2, Msg_2);

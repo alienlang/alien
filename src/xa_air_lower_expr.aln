@@ -836,7 +836,7 @@
          ((not (null vh))
           (xa-air-l-return (list 'ok (xa-air-l-lookup-var vh st)) in-tail want-mv kstk st))
          ((not (null fh))
-          (let* ((fcaps (nth 2 fh))
+          (let* ((fcaps (if (xa-air-v-dyn-thunk-p nm) 0 (nth 2 fh)))
                  (attrs (xa-air-l-caps-attrs fcaps))
                  (st0 (xa-air-l-st-add-cap st fcaps))
                  (r (xa-air-l-emit1-attrs "clo" "val" "h.clo.new" (list (list 'imm-sym nm)) attrs st0)))

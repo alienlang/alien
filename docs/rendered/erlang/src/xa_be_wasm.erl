@@ -3811,9 +3811,14 @@ xa_be_wasm_layout_data(PreRecs, BcloRefs, Mc3) ->
     Segs = xa_be_wasm_segments(lists:reverse(al_car(P2)), Base),
     [Segs, Amap, FfiBase, FfiLimit, MmapBase, al_cdr(P2)].
 
-%% Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
+%% Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
 xa_be_wasm_compile_mod(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Exts, TgtDesc, NurseryBytes) ->
-    Check = xa_air_verify_mod_opts(Lmod, true),
+    FfiPrivP = case (is_list(Exts) andalso Exts =/= []) of
+        true ->
+            xa_air_v_has_attr_p(xa_air_mod_attrs(Lmod), "privileged");
+        false -> nil
+    end,
+    Check = xa_air_verify_mod_opts(Lmod, FfiPrivP),
     _ = case al_truthy(al_car(Check)) of
         true -> true;
         false -> error(xa_air_drv_join_errs(al_nth(1, Check), ""))

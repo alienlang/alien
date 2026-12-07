@@ -1413,7 +1413,10 @@ xa_air_l_eval(Expr, Env, InTail, WantMv, Kstk, St) ->
                                 case (not (Vh =:= nil orelse Vh =:= [])) of
                                     true -> xa_air_l_return([ok, xa_air_l_lookup_var(Vh, St)], InTail, WantMv, Kstk, St);
                                     false -> case (not (Fh =:= nil orelse Fh =:= [])) of
-                                        true -> Fcaps = al_nth(2, Fh),
+                                        true -> Fcaps = case al_truthy(xa_air_v_dyn_thunk_p(Nm)) of
+                                            true -> 0;
+                                            false -> al_nth(2, Fh)
+                                        end,
                                         Attrs = xa_air_l_caps_attrs(Fcaps),
                                         St0 = xa_air_l_st_add_cap(St, Fcaps),
                                         R_6 = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [['imm-sym', Nm]], Attrs, St0),

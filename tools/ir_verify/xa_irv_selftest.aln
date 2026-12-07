@@ -2252,8 +2252,35 @@
             (str (xav-air-mir-pos-count)) " (a shadowed or dropped fixture group?)"))
       (t ""))))
 
-;; Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
-;; injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
+;; Compile and audit the shaken -O2 path without changing the legacy unshaken dump entry used by CT checks.
+(def xav-verify-lisp-air-m4b-o2-rt ((comp str) (path str) (td str) (tag str) (rt-tbls list)) (!fs-ro !exec !try)
+  (let ((ap (xav-path-join td (cat tag ".airdump"))))
+    (bind (ok msg) (xav-run-cmd (list comp "--call" "xa-dump-air-m4b-mir-o2-to" "--aln-file-arg" path "--arg" ap)
+                     (cat "dump-air-m4b-o2 " tag))
+      (if ok (xav-verify-air-file-rt ap rt-tbls) (values nil msg 0 0 0)))))
+
+;; Require the native compiler verifier to reject a malformed instruction record for the expected reason.
+(def- xav-st-native-typing-case ((comp str) inst (reason str)) -> bool !exec
+  (let* ((blk (list 'air-blk 0 "entry" nil (list inst) '(air-term "ret" ((imm-nil)) nil nil) nil))
+         (fn (list 'air-fn "typing" nil '("val") 0 nil (list blk) nil nil nil nil))
+         (src (format-sexp (list (list 'air-mod "typing" nil (list fn) nil) nil)))
+         (ex (sys-exec (list comp "--call" "xa-air-verify-mod-opts" "--args" src) ""))
+         (out (nth 1 ex)))
+    (and (fx= (car ex) 0) (string-eq-at out 0 "(nil ") (fx>= (string-find out reason 0) 0))))
+
+;; Test compiler AIR typing directly, including unknown opcodes that the text parser may discard before verification.
+(def- xav-st-native-typing ((comp str)) -> vec !exec
+  (let ((ok (and (xav-st-native-typing-case comp
+                   '(air-inst (("r" "val")) "l.tc.load" ((imm-type "i64") (imm-sym "sandbox")) nil nil nil)
+                   "l.tc.load dst type mismatches imm-type")
+                 (xav-st-native-typing-case comp
+                   '(air-inst (("r" "val")) "h.struct.get" ((imm-i 1) (imm-i 0)) nil nil nil)
+                   "Invalid operands or destinations for h.struct.get")
+                 (xav-st-native-typing-case comp '(air-inst nil "invalid.air" nil nil nil nil)
+                   "No typing rule for AIR opcode invalid.air"))))
+    (vec ok (if ok "" "native verifier accepted malformed AIR or gave the wrong diagnostic"))))
+
+;; Run one isolated verifier job using shared read-only runtime tables.
 (def xav-st-run-one-raw (job (comp str) (td str) (rt-tbls list) verbose) (!fs !exec !try)
   (let ((kind (at job 0)))
     (cond
@@ -2265,13 +2292,17 @@
            (vec nil (cat "AIR self-test target missing: " path) 0 0 0)
            (bind (ok msg af mf mi) (xav-verify-lisp-air-rt comp path td tag m4b-p rt-tbls)
              (vec ok msg af mf mi)))))
-      ((eq kind 'air-o2)
+      ((or (eq kind 'air-o2) (eq kind 'm4b-o2))
        (let ((path (at job 2))
              (tag (at job 3)))
          (if (not (xav-file-exists-p path))
            (vec nil (cat "AIR -O2 self-test target missing: " path) 0 0 0)
-           (bind (ok msg af mf mi) (xav-verify-lisp-air-o2-rt comp path td tag rt-tbls)
+           (bind (ok msg af mf mi)
+             (if (eq kind 'm4b-o2)
+               (xav-verify-lisp-air-m4b-o2-rt comp path td tag rt-tbls)
+               (xav-verify-lisp-air-o2-rt comp path td tag rt-tbls))
              (vec ok msg af mf mi)))))
+      ((eq kind 'native-typing) (xav-st-native-typing comp))
       ((eq kind 'gcd)
        (let ((cases (xav-gcd-unit-cases)))
          (bind (ok ncnt logs err) (xav-run-gcd-units-rt-loop cases comp 0 verbose nil)
@@ -2280,6 +2311,9 @@
        (let ((cases (xav-sh-unit-cases)))
          (bind (ok ncnt logs err) (xav-run-sh-units-rt-loop cases comp rt-tbls 0 verbose nil)
            (vec ok ncnt (xav-list-len cases) logs err))))
+      ((eq kind 'sip)
+       (let ((msg (xav-sip-selftest comp td)))
+         (vec (equal msg "") msg)))
       ((eq kind 'enc)
        (bind (ok msg skip-msg) (xav-run-check-encoder-quiet comp td)
          (vec ok msg skip-msg)))
@@ -2747,9 +2781,7 @@
         (xav-run-sh-units-rt-loop (cdr cases) comp rt-tbls (fx+ cnt 1) verbose
           (if verbose (cons (cat "  [OK] " (nth 0 (car cases)) " -> output verifies") logs-rev) logs-rev))))))
 
-;; Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tail-clo/
-;; tailfall regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units,
-;; and the encoder cross-check in parallel LPT order.
+;; Run compiler fixtures, rejection tests, encoder and ELF-binding checks with the heaviest jobs first.
 (def xav-run-self-test ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
   (let* ((rt-tbls (xav-make-rt-tables))
          (n22-lp (xav-write-n22-reg td))
@@ -2757,6 +2789,11 @@
          (tf-lp (xav-write-tailfall-reg td))
          (gql-lp (xav-write-gql-reg comp td))
          (all-jobs (list
+                     (vec 'neg-air "neg:air")
+                     (vec 'a64 "a64")
+                     (vec 'sip "sip")
+                     (vec 'm4b-o2 "m4b-o2" "bench/verify/verif_targets.aln" "verif_targets_m4b_o2")
+                     (vec 'native-typing "native-typing")
                      (vec 'air "air:mini_alien:air" "bench/mini_alien.aln" "mini_alien_air" nil)
                      (vec 'air "air:mini_alien:m4b" "bench/mini_alien.aln" "mini_alien_m4b" t)
                      (vec 'air "air:reg_gql:air" gql-lp "reg_gql_air" nil)
@@ -2820,9 +2857,7 @@
                      (vec 'air-o2 "air:funcall_mv:o2" (xav-air-funcall-mv-path) "funcall_mv_air_o2")
                      (vec 'air-o2 "air:vecn_bce:o2" "tests/regress/t14_vecn_bce_dot_ok.aln" "vecn_bce_air_o2")
                      (vec 'gcd "gcd")
-                     (vec 'sh "sh")
-                     (vec 'a64 "a64")
-                     (vec 'neg-air "neg:air")))
+                     (vec 'sh "sh")))
          (rmap (xav-st-run-pool all-jobs comp td rt-tbls verbose jobs)))
     (bind (ok-ap0 af0 mf0 mi0 err-ap0) (xav-collect-air-o2 (xav-air-o2-self-test-targets) rmap 0 0 0 verbose)
       (if (null ok-ap0)
@@ -2853,10 +2888,17 @@
                                    (cond
                                      ((null (at ra64 0)) (values nil (cat "AArch64 MIR verification failed: " (str (at ra64 4)))))
                                      ((null (car cl)) (values nil (cat "CT leaf auditor unit failed: " (cdr cl))))
+                                     ((not (at (get-or rmap "m4b-o2" (vec nil "missing worker result")) 0))
+                                      (values nil (cat "Shaken -O2 self-test: " (at (get-or rmap "m4b-o2" (vec nil "missing worker result")) 1))))
+                                     ((not (at (get-or rmap "native-typing" (vec nil "missing worker result")) 0))
+                                      (values nil (cat "Compiler AIR typing self-test: " (at (get-or rmap "native-typing" (vec nil "missing worker result")) 1))))
+                                     ((not (get rmap "sip")) (values nil "ELF/MIR binding self-test: missing worker result"))
+                                     ((not (at (get rmap "sip") 0))
+                                      (values nil (cat "ELF/MIR binding self-test: " (at (get rmap "sip") 1))))
                                      (t (xav-st-gcd-summary (get rmap "gcd") (get rmap "sh")
                                           (cat "targets=5x2+6xO2 air_fns=" (str af)
                                                " mir_fns=" (str mf)
                                                " mir_insts=" (str mi)
                                                " neg_rejected=" (str (at rn-air 1)) "/" (str (at rn-air 2))
                                                " a64_neg=" (str (at ra64 1)) " " (str (at ra64 4)) " ct_leaf_units=" (cdr cl))
-                                          (at renc 1))))))))))))))))))))))
+                                          (cat (at renc 1) " elf_mir_binding=OK"))))))))))))))))))))))

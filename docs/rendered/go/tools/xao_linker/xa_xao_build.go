@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 52 effectful]
-// effects: sys-exec=7, spawn=2
+// [Alien pure view (go) | 138 fns, 0 structs | 54 effectful]
+// effects: sys-exec=8, spawn=2
 package alien
 
 // Alien semantics helpers used below
@@ -2116,7 +2116,15 @@ func xalPreflightAndKey(cacheDir string, outElf string, target string, tcMode st
 	}
 }
 
-// Top-level incremental manifest builder with explicit typecheck mode (`""`, `"strict"`, or `"notc"`).
+// Probe before using the post-delimiter flag that older compilers would silently ignore.
+// local
+// !caps: !exec
+func xalCompilerVerifyIrP(compiler string) bool {
+	r := sysExec([]any{compiler, "--call", "xa-cli-verify-ir-p", "--", "--verify-ir"}, "")
+	return ((alHead(r) == 0) && alEqual(nth(1, r), "t\n"))
+}
+
+// Build with a compiler mode that encodes typechecking and optional IR verification for the cache.
 // !caps: (!io !fs !exec !actors !try)
 func xalBuildManifestTargetTc(manifestPath any, outElf any, compilerBin any, cacheDir any, wbPair any, target any, tcMode any) any {
 	ntgt := xalNormTarget(func() any { if ((target == nil) || alEqual(target, "")) { return "x86_64-linux" }; return target }())
@@ -2262,7 +2270,27 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 					}
 				}(),
 			),
-			bj0(func() any { if (alTruthy(includeStdlib) && (!alTruthy(stdHit))) { return []any{[]any{alSym("base"), compilerBin, stdEntry, "_stdlib", cacheDir, stdX2, 500000, secret}} }; return nil }()),
+			bj0(
+				func() any {
+					if (alTruthy(includeStdlib) && (!alTruthy(stdHit))) {
+						return []any{
+							[]any{
+								alSym("base"),
+								compilerBin,
+								stdEntry,
+								"_stdlib",
+								cacheDir,
+								stdX2,
+								500000,
+								secret,
+								xalVerifyIrModeP(tcMode),
+							},
+						}
+					} else {
+						return nil
+					}
+				}(),
+			),
 			baseJobs(func() any { if alTruthy(rtSeqJob) { return alCons(rtSeqJob, bj0) }; return bj0 }()),
 			func() any {
 				_, _ = xalXifCollectLoopWith(
@@ -2410,9 +2438,41 @@ func xalPipeFail(err any) []any {
 	return []any{nil, nil, 0, 0, err, nil}
 }
 
-// Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan.
+// Probe the exact compiler snapshot used for the cache key before enabling verified jobs.
 // !caps: (!io !fs !exec !actors !try)
 func xalRunMissBuild(userPaths any, fstats any, srcMap any, mkey any, planPath any, manifestPath any, outElf any, compilerBin any, compKey any, compilerLabel any, secret any, target any, isA64 any, cacheDir any, nw any, bssSize any, tTot0 any, tScan0 any, stageInfo any, tcMode any) any {
+	if (alTruthy(xalVerifyIrModeP(tcMode)) && (!alTruthy(xalCompilerVerifyIrP(compilerBin)))) {
+		return xalFailStaged(stageInfo, "Compiler does not support --verify-ir")
+	} else {
+		return xalRunMissBuildChecked(
+			userPaths,
+			fstats,
+			srcMap,
+			mkey,
+			planPath,
+			manifestPath,
+			outElf,
+			compilerBin,
+			compKey,
+			compilerLabel,
+			secret,
+			target,
+			isA64,
+			cacheDir,
+			nw,
+			bssSize,
+			tTot0,
+			tScan0,
+			stageInfo,
+			tcMode,
+		)
+	}
+}
+
+// Execute the object pipeline with the accepted compiler and save the authenticated plan.
+// local
+// !caps: (!io !fs !exec !actors !try)
+func xalRunMissBuildChecked(userPaths any, fstats any, srcMap any, mkey any, planPath any, manifestPath any, outElf any, compilerBin any, compKey any, compilerLabel any, secret any, target any, isA64 any, cacheDir any, nw any, bssSize any, tTot0 any, tScan0 any, stageInfo any, tcMode any) any {
 	rtX2 := xalPathJoin(cacheDir, alCat("_runtime_", compKey, ".xao2"))
 	rtRaw := xalReadAuthentic(secret, rtX2)
 	rtHit := (!(rtRaw == nil))

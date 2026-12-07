@@ -5439,6 +5439,7 @@ func xaBeX64JitFrontend(forms any) any {
 	mod0a := xaCmodNew()
 	mod0 := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodSetO2(mod0a, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
 	mod1r := xaScanTopLoopPre(mforms, mod0)
+	_ffi := xaFfiValidateMod(mod1r)
 	mod1 := xaRstlLowerCmod(mod1r)
 	mod1s := xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), nil)), nil)
 	mod1f := xaInferFixparams(mod1s)

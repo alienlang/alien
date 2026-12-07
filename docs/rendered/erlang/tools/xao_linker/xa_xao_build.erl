@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 136 fns, 0 structs | 52 effectful]
-% effects: sys-exec=7, spawn=2
+% [Alien pure view (erlang) | 138 fns, 0 structs | 54 effectful]
+% effects: sys-exec=8, spawn=2
 -module(alien_mod).
 -export([xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_any_has_defmacro_loop_with/2, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop/3, xal_prelude_macro_names_loop/2, xal_prelude_macro_names/1, xal_unit_needs_mexp_loop/4, xal_unit_needs_mexp_p/2, xal_xme_path/5, xal_xme_collect_loop/13, xal_xme_load_fstats/7, xal_prepare_macro_fstats_with/8, xal_prelude_memo_path/3, xal_package_all_src/2, xal_extract_macro_prelude/4, xal_macro_fstats_from_prelude/11, xal_prepare_macro_fstats/7, xal_plan_user_objs/23, xal_plan_all_objs/7, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_cleanup_stage_info/1, xal_finish_build_staged/8, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_hex_run_p/3, xal_legacy_hex16_before_p/2, xal_may_be_legacy_entry_p/1, xal_scan_reap_needs_loop/3, xal_cache_reap_needs/1, xal_check_cache_entries_script/0, xal_has_bad_ctrl_loop/3, xal_has_bad_ctrl_p/1, xal_abs_path_p/1, xal_has_dot_seg_p/1, xal_lstat_symlink_p/1, xal_dir_p/1, xal_match_at_loop/5, xal_proc_env_find_loop/5, xal_getenv/1, xal_current_dir/0, xal_realpath_f_loop/4, xal_realpath_f/1, xal_logical_cwd/0, xal_walk_abs_symlink_stack/2, xal_check_abs_symlink_hit/1, xal_path_symlink_hit/1, xal_prepare_cache_dir/1, xal_strip_trail_slashes_loop/2, xal_strip_trail_slashes/1, xal_split_segs_loop/5, xal_split_segs/1, xal_abs_parent/1, xal_realpath_m_loop/3, xal_realpath_missing/1, xal_resolve_out_native/1, xal_in_dir_p/2, xal_stat_may_be_ef_p/2, xal_read_proc_env/0, xal_env_get_loop/5, xal_env_get/2, xal_default_key_from_env/1, xal_trim_trail_lf/2, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias_sh/5, xal_native_same_p/4, xal_native_in_dir_p/5, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias_native_loop/5, xal_output_input_alias/2, xal_norm_target/1, xal_preflight_build/2, xal_cache_dir_access_err/1, xal_build_manifest_target_tc/7, xal_build_manifest_target/6, xal_rt_compile_worker/2, xal_join_rt_actor/1, xal_incr_pipeline/20, xal_run_miss_build/20, xal_ensure_cached_compiler_snap/3, xal_run_miss_with_compiler/21, xal_build_manifest_private/5, xal_tgen_mod_of/1, xal_tgen_name_p/1, xal_tgen_int_in_p/3, xal_tgen_tp_p/1, xal_tgen_tps_p/2, xal_tgen_def_p/2, xal_tgen_links_p/2, xal_tgen_stub_tail_p/1, xal_tgen_cap_spec_p/1, xal_tgen_bang_p/1, xal_tgen_all_bang_p/1, xal_tgen_has_body_p/1, xal_tgen_stub_p/3, xal_tgen_has_rest_p/1, xal_tgen_valid_p/1, xal_tgen_frees_p/1, xal_tgen_forms/2, xal_tgen_add_names/3, xal_tgen_add_links/3, xal_tgen_tokens/3, xal_tgen_ext_val/1, xal_tgen_link_map/2, xal_tgen_link_map_one/2, xal_tgen_extend/7, xal_tgen_bin_names/4, xal_tgen_add_externs/2, xal_tgen_ext_names/2, xal_tgen_add_externs_loop/4, xal_comdat_sym_p/1, xal_dup_sym_fn/1, xal_comdat_agree_p/3, xal_comdat_ident_p/3, xal_dup_syms_bin/7, xal_dup_syms_loop/3, xal_check_dup_syms/1, xal_stub_cap_mask/1, xal_stub_cap_list_mask/2, xal_xif_seed_impl_caps/3]).
 
@@ -2034,7 +2034,15 @@ xal_preflight_and_key(CacheDir, OutElf, Target, TcMode, Bytes, Workers) ->
             {values, Pstat, Pdir, Kp, Sec, Sinfo, nil}
     end.
 
-%% Top-level incremental manifest builder with explicit typecheck mode (`""`, `"strict"`, or `"notc"`).
+%% Probe before using the post-delimiter flag that older compilers would silently ignore.
+% local
+% !caps: !exec
+% -spec xal_compiler_verify_ir_p(string()) -> boolean().
+xal_compiler_verify_ir_p(Compiler) ->
+    R = sys_exec([Compiler, "--call", "xa-cli-verify-ir-p", "--", "--verify-ir"], ""),
+    ((al_car(R) =:= 0) andalso (al_nth(1, R) =:= "t\n")).
+
+%% Build with a compiler mode that encodes typechecking and optional IR verification for the cache.
 % !caps: (!io !fs !exec !actors !try)
 xal_build_manifest_target_tc(ManifestPath, OutElf, CompilerBin, CacheDir, WbPair, Target, TcMode) ->
     Ntgt = xal_norm_target(
@@ -2194,7 +2202,20 @@ xal_incr_pipeline(UserPaths, Fstats, SrcMap, RtX2, RtHit, RtRaw, RtSeqJob, Manif
             end
         ), bj0(
             case (al_truthy('include-stdlib') andalso (not al_truthy('std-hit'))) of
-                true -> [al_vec([base, CompilerBin, 'std-entry', "_stdlib", CacheDir, 'std-x2', 500000, Secret])];
+                true ->
+                    [
+                        al_vec([
+                            base,
+                            CompilerBin,
+                            'std-entry',
+                            "_stdlib",
+                            CacheDir,
+                            'std-x2',
+                            500000,
+                            Secret,
+                            xal_verify_ir_mode_p(TcMode)
+                        ])
+                    ];
                 false -> nil
             end
         ), base_jobs(
@@ -2361,9 +2382,41 @@ xal_incr_pipeline(UserPaths, Fstats, SrcMap, RtX2, RtHit, RtRaw, RtSeqJob, Manif
 xal_pipe_fail(Err) ->
     al_vec([nil, nil, 0, 0, Err, nil]).
 
-%% Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan.
+%% Probe the exact compiler snapshot used for the cache key before enabling verified jobs.
 % !caps: (!io !fs !exec !actors !try)
 xal_run_miss_build(UserPaths, Fstats, SrcMap, Mkey, PlanPath, ManifestPath, OutElf, CompilerBin, CompKey, CompilerLabel, Secret, Target, IsA64, CacheDir, Nw, BssSize, TTot0, TScan0, StageInfo, TcMode) ->
+    case (al_truthy(xal_verify_ir_mode_p(TcMode)) andalso
+        (not al_truthy(xal_compiler_verify_ir_p(CompilerBin)))) of
+        true -> xal_fail_staged(StageInfo, "Compiler does not support --verify-ir");
+        false ->
+            xal_run_miss_build_checked(
+                UserPaths,
+                Fstats,
+                SrcMap,
+                Mkey,
+                PlanPath,
+                ManifestPath,
+                OutElf,
+                CompilerBin,
+                CompKey,
+                CompilerLabel,
+                Secret,
+                Target,
+                IsA64,
+                CacheDir,
+                Nw,
+                BssSize,
+                TTot0,
+                TScan0,
+                StageInfo,
+                TcMode
+            )
+    end.
+
+%% Execute the object pipeline with the accepted compiler and save the authenticated plan.
+% local
+% !caps: (!io !fs !exec !actors !try)
+xal_run_miss_build_checked(UserPaths, Fstats, SrcMap, Mkey, PlanPath, ManifestPath, OutElf, CompilerBin, CompKey, CompilerLabel, Secret, Target, IsA64, CacheDir, Nw, BssSize, TTot0, TScan0, StageInfo, TcMode) ->
     RtX2 = xal_path_join(CacheDir, ("_runtime_" ++ CompKey ++ ".xao2")),
     RtRaw = xal_read_authentic(Secret, RtX2),
     RtHit = (not (RtRaw =:= nil orelse RtRaw =:= [])),

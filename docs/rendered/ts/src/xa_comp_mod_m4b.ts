@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 177 fns, 0 structs | 16 effectful]
+// [Alien pure view (ts) | 183 fns, 0 structs | 18 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2542,7 +2542,7 @@ export function xaAirM4bStage1UserMt(forms: unknown, capsStr: unknown, shk: unkn
   return xaAirM4bStage1UserMtOpts(forms, capsStr, shk, pure, o2, mtOpts, null);
 }
 
-/** `xa-air-m4b-stage1-user-mt` with optional ACR preemption flag (disables loop-invariant FBIP map vectorization). */
+/** Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant. */
 /** @caps (!jit !io !try) */
 export function xaAirM4bStage1UserMtOpts(forms: unknown, capsStr: unknown, shk: unknown, pure: unknown, o2: unknown, mtOpts: unknown, preemptP: unknown): unknown {
   const cmod00 = (
@@ -2627,9 +2627,24 @@ export function xaAirM4bStage1UserMtOpts(forms: unknown, capsStr: unknown, shk: 
   const cmod0b = nth(1n, resPr);
   const dataMap = nth(2n, resPr);
   const lmod = nth(3n, resPr);
+  const _verify = (al_truthy(verifyP) ? xaAirM4bVerifyUser(lmod) : true);
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b);
   const usesJitP = xaAirM4bModUsesJitP(lmod, bcloRefs0);
   return [topFn, fnLblMap, cmod0b, dataMap, lmod, usesJitP, bcloRefs0];
+}
+
+/** Abort before emission if user AIR violates the module verifier's unprivileged rules. */
+export function xaAirM4bVerifyUser(lmod: unknown): unknown {
+  return xaAirM4bRequireVerified(xaAirVerifyModOpts(lmod, null));
+}
+
+/** Convert a verifier failure into a compiler diagnostic before any user code emission. */
+export function xaAirM4bRequireVerified(res: unknown): unknown {
+  if (al_truthy(head(res))) {
+    return true;
+  } else {
+    throw new Error(xaAirDrvJoinErrs(nth(1n, res), ""));
+  }
 }
 
 /**
@@ -2709,17 +2724,30 @@ export function xaCompileAirM4bElfFullProf(forms: unknown, capsStr: unknown, shk
     null,
     null
   );
-  const mod1c = al_at(hd, 0n);
-  const mres0 = al_at(hd, 1n);
-  const r = xaTry(
-    (() => {
-      return xaAirM4bOverlapElf(mod1c, mres0, o2, prof);
-    })
-  );
-  if (al_equal(al_at(r, 0n), sym("ok"))) {
-    return al_at(r, 1n);
+  return xaAirM4bElfFromPrep(al_at(hd, 0n), al_at(hd, 1n), o2, prof);
+}
+
+/** Verified builds materialize a whole user module and never retry with the unchecked fused pipeline. */
+/** @caps (!jit !io !try) */
+export function xaAirM4bElfFromPrep(mod1c: unknown, mres0: unknown, o2: unknown, prof: unknown): unknown {
+  if (al_truthy(xaCliVerifyIrP())) {
+    const cmod = xaAirPrepCmodCanonTail(mod1c, mres0, o2);
+    const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod), 0n);
+    const lr = xaAirLLowerModCmodOpts(cmod, topFn, ["module", true, null]);
+    const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+    const noInl = xaAirM4bNoInlineP(cmod, prof);
+    return xaAirM4bFinishHmodIr(cmod, topFn, prof, (al_truthy(o2) ? al_bool((noInl === null)) : null), noInl, hmod, true);
   } else {
-    return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof);
+    const r = xaTry(
+      (() => {
+        return xaAirM4bOverlapElf(mod1c, mres0, o2, prof);
+      })
+    );
+    if (al_equal(al_at(r, 0n), sym("ok"))) {
+      return al_at(r, 1n);
+    } else {
+      return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof);
+    }
   }
 }
 
@@ -3882,6 +3910,11 @@ export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: u
 
 /** Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data. */
 export function xaAirM4bFinishHmod(cmod0: unknown, topFn: unknown, prof: unknown, inlineP: unknown, noInl: unknown, hmod: unknown): unknown {
+  return xaAirM4bFinishHmodIr(cmod0, topFn, prof, inlineP, noInl, hmod, null);
+}
+
+/** Verify the fully optimized module before emission and request post-RA checks for every user function. */
+export function xaAirM4bFinishHmodIr(cmod0: unknown, topFn: unknown, prof: unknown, inlineP: unknown, noInl: unknown, hmod: unknown, verifyIr: unknown): unknown {
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const hfuncs0 = xaAirModFuncs(hmod);
   const modData = xaAirModData(hmod);
@@ -3910,6 +3943,7 @@ export function xaAirM4bFinishHmod(cmod0: unknown, topFn: unknown, prof: unknown
         xaAirModAttrs(lmod0)
       )
   );
+  const _verify = (al_truthy(verifyIr) ? xaAirM4bVerifyUser(lmod) : true);
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b);
   const usesJitP = xaAirM4bModUsesJitP(lmod, bcloRefs0);
   const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmod0b);
@@ -3918,7 +3952,11 @@ export function xaAirM4bFinishHmod(cmod0: unknown, topFn: unknown, prof: unknown
   const sst2 = nth(1n, s2);
   const bcloRefs = nth(2n, s2);
   const jitSyms = nth(3n, s2);
-  const ipr = xaAirM4bStage3Compile(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0d, topFn, sst2);
+  const ipr = (
+    al_truthy(verifyIr)
+      ? xaAirM4bStage3Verified(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0d, topFn, sst2)
+      : xaAirM4bStage3Compile(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0d, topFn, sst2)
+  );
   const modf = head(ipr);
   const sstf = tail(ipr);
   const bcloRefsF = (
@@ -3929,6 +3967,33 @@ export function xaAirM4bFinishHmod(cmod0: unknown, topFn: unknown, prof: unknown
   const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
   const udata = xaBuildUserDataPooled(modf);
   return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
+}
+
+/** Emit checked functions and top-level initialization in the same order as the stock ELF path. */
+// local
+function xaAirM4bStage3Verified(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, topFn: unknown, sst: unknown): unknown {
+  const split = xaAirSplitTopFn(funcs, topFn, xaCmodXcmfuns(cmod), null, null);
+  const tgt = xaAirRaTargetX64();
+  const user = xaObjX64CompileFnsTdIr(head(split), fnLblMap, dataMap, cmod, tgt, null, true, null);
+  const top = xaObjX64CompileFnsTdIr(tail(split), fnLblMap, dataMap, head(user), tgt, null, true, null);
+  const init = xaAirM4bCompileInitProgram(head(top), topFn, xaAirStreamIrs(tail(user), sst));
+  return cons(head(init), xaAirStreamIrs(tail(top), tail(init)));
+}
+
+/** A distinct native ELF entry prevents older compilers from silently accepting a verified build request. */
+/** @caps (!jit !io !fs-ro !try) */
+export function xaCompileAirElfVerified(forms: unknown, capsStr: unknown, shk: unknown, prof: unknown, pure: unknown, o2: unknown, contracts: unknown, traceFn: unknown, a64: unknown, dbg: unknown): unknown {
+  if ((xaCliVerifyIrP() === null)) {
+    throw new Error("Missing --verify-ir for the verified ELF entry");
+  } else if ((al_truthy(a64) && al_truthy(dbg))) {
+    return xaCompileAirA64ElfDbg(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, dbg);
+  } else if (al_truthy(a64)) {
+    return xaBeA64BuildElfFromAirOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn);
+  } else if (al_truthy(dbg)) {
+    return xaCompileAirM4bElfDbg(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, dbg);
+  } else {
+    return xaCompileAirM4bElfFullProf(forms, capsStr, shk, prof, pure, o2, contracts, traceFn);
+  }
 }
 
 /** Default-option M4b build (no profiling, contracts, or tracing). */

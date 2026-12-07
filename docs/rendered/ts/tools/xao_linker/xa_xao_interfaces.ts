@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 246 fns, 0 structs | 47 effectful]
+// [Alien pure view (ts) | 250 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -546,18 +546,19 @@ export function xalXao6MissingErrP(outS: string, errS: string): boolean {
 
 /** Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1. */
 /** @caps (!io !fs !exec) */
-export function xalCompileOneXaoExec(cmd: XalStrlist, tmpXao1: string): unknown {
+export function xalCompileOneXaoExec(cmd: XalStrlist, tmpXao1: string, verifyIr: boolean): unknown {
+  const tail_2 = append(["--raw", "--out", tmpXao1], (al_truthy(verifyIr) ? ["--", "--verify-ir"] : null));
   const x6Cmd = xalXao6Cmd(cmd);
   if ((x6Cmd === null)) {
-    return sysExec(append(cmd, ["--raw", "--out", tmpXao1]), "");
+    return sysExec(append(cmd, tail_2), "");
   } else {
-    const r6 = sysExec(append(x6Cmd, ["--raw", "--out", tmpXao1]), "");
+    const r6 = sysExec(append(x6Cmd, tail_2), "");
     const rc6 = head(r6);
     if ((rc6 === 0n)) {
       return r6;
     } else if (al_truthy(xalXao6MissingErrP(head(tail(r6)), nth(2n, r6)))) {
       sysUnlink(tmpXao1);
-      return sysExec(append(cmd, ["--raw", "--out", tmpXao1]), "");
+      return sysExec(append(cmd, tail_2), "");
     } else {
       return r6;
     }
@@ -567,8 +568,15 @@ export function xalCompileOneXaoExec(cmd: XalStrlist, tmpXao1: string): unknown 
 /** Invoke the compiler into a temp file, convert XAO1 to XAO7 if needed, and atomically write an HMAC-signed .xao2. */
 /** @caps (!io !fs !exec) */
 export function xalCompileOneXaoNt(cmd: XalStrlist, outXao2: string, label: string, cacheDir: string, tag: string, key: string, ts: string): unknown {
+  return xalCompileOneXaoMode(cmd, outXao2, label, cacheDir, tag, key, ts, null);
+}
+
+/** Compile and authenticate a cache object under the job's explicit verification mode. */
+// local
+/** @caps (!io !fs !exec) */
+function xalCompileOneXaoMode(cmd: XalStrlist, outXao2: string, label: string, cacheDir: string, tag: string, key: string, ts: string, verifyIr: boolean): unknown {
   const tmpXao1 = xalPathJoin(cacheDir, (".tmp_x1_" + tag + "_" + ts + ".xao"));
-  const res = xalCompileOneXaoExec(cmd, tmpXao1);
+  const res = xalCompileOneXaoExec(cmd, tmpXao1, verifyIr);
   const rc = head(res);
   const outS = head(tail(res));
   const errS = nth(2n, res);
@@ -802,6 +810,31 @@ export function xalExecMexpJobNt(job: readonly unknown[], ts: string): unknown {
   }
 }
 
+/** Encode verification in the compiler build mode used by both cache keys and worker jobs. */
+export function xalCompilerBuildMode(tcMode: string, verifyIr: boolean): string {
+  if (al_truthy(verifyIr)) {
+    return (tcMode + "+verify-ir");
+  } else {
+    return tcMode;
+  }
+}
+
+/** Detect the verification suffix in an internally constructed compiler build mode. */
+export function xalVerifyIrModeP(mode: string): boolean {
+  return al_bool((stringFind(mode, "+verify-ir", 0n) >= 0n));
+}
+
+/** Recover the typecheck mode from an internally constructed compiler build mode. */
+// local
+function xalBuildTcMode(mode: string): string {
+  const i = stringFind(mode, "+verify-ir", 0n);
+  if ((i < 0n)) {
+    return mode;
+  } else {
+    return al_sub(mode, 0n, i);
+  }
+}
+
 /** Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs. */
 /** @caps (!io !fs !exec) */
 export function xalExecCompileJobXaoNt(job: readonly unknown[], ts: string): unknown {
@@ -812,7 +845,7 @@ export function xalExecCompileJobXaoNt(job: readonly unknown[], ts: string): unk
     const callFn = al_at(job, 2n);
     const label = al_at(job, 3n);
     const cdir = al_at(job, 4n);
-    return xalCompileOneXaoNt([comp, "--call", callFn], outXao2, label, cdir, label, al_at(job, 7n), ts);
+    return xalCompileOneXaoMode([comp, "--call", callFn], outXao2, label, cdir, label, al_at(job, 7n), ts, al_vec_get_or(job, 8n, null));
   } else {
     const srcPath = al_at(job, 2n);
     const objId = al_at(job, 3n);
@@ -823,7 +856,8 @@ export function xalExecCompileJobXaoNt(job: readonly unknown[], ts: string): unk
     const idx = al_at(meta, 3n);
     const origPath = al_vec_get_or(meta, 5n, srcPath);
     const modeTag = al_vec_get_or(meta, 6n, null);
-    const tcMode = al_vec_get_or(meta, 7n, "");
+    const mode = al_vec_get_or(meta, 7n, "");
+    const tcMode = xalBuildTcMode(mode);
     const callFn = xalXmeCallFn(
       ((al_eq(modeTag, true) || al_equal(modeTag, "aarch64-linux")) ? "xa-compile-xao-a64" : "xa-compile-xao-air-x64"),
       srcPath
@@ -861,7 +895,7 @@ export function xalExecCompileJobXaoNt(job: readonly unknown[], ts: string): unk
     } else {
       bytesWriteFile(extB, extTmp, 420n);
       bytesWriteFile(source, srcTmp, 420n);
-      const err = xalCompileOneXaoNt(tcArgv, outXao2, (stem + " (" + origPath + ")"), cdir, tag, al_at(job, 7n), ts);
+      const err = xalCompileOneXaoMode(tcArgv, outXao2, (stem + " (" + origPath + ")"), cdir, tag, al_at(job, 7n), ts, xalVerifyIrModeP(mode));
       sysUnlink(extTmp);
       sysUnlink(srcTmp);
       return err;

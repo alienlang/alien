@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 35 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 36 fns, 0 structs | 13 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1092,6 +1092,30 @@ def xac_active_non_compile_flag(opts: XacOpts) -> Any:
     else:
         return None
 
+# Reject modes that do not compile user code through a verified native backend.
+# local
+def xac_verify_ir_conflict_err(opts: XacOpts) -> Any:
+    if al_truthy(opts.get("verify-ir")):
+        other = al_or(
+            xac_active_non_compile_flag(opts),
+            lambda: al_or(
+                ("--check-only" if al_truthy(opts.get("check-only")) else None),
+                lambda: al_or(
+                    ("--assemble" if al_truthy(opts.get("assemble")) else None),
+                    lambda: al_or(
+                        ("--acr" if al_truthy(opts.get("acr")) else None),
+                        lambda: ("--target wasm32" if al_truthy(xac_wasm_target_p(opts)) else None)
+                    )
+                )
+            )
+        )
+        if al_truthy(other):
+            return cons("cli", ("--verify-ir cannot be combined with " + other))
+        else:
+            return None
+    else:
+        return None
+
 # Validate multi-target, --out-obj, --lib, Apple version, and --link-* flag combinations fail-closed.
 # !caps: !exec
 def xac_mt_conflict_err(opts: XacOpts) -> Any:
@@ -1240,53 +1264,56 @@ def xa_cli_main() -> int:
                             (
                                 lambda source_output_err:
                                     (
-                                        lambda pre_err:
+                                        lambda ir_err:
                                             (
-                                                xac_err_opts(opts0, head(pre_err), tail(pre_err), 1, t0)
-                                                if (not (pre_err is None))
-                                                else (
-                                                    lambda mres:
-                                                        (
-                                                            (
-                                                                lambda rc:
-                                                                    (xac_rm_temp_dir(tail(tail(mres))), rc)[-1]
-                                                            )(xac_err_opts(opts0, "cli", head(tail(mres)), 1, t0))
-                                                            if (head(mres) is None)
-                                                            else (
-                                                                lambda mp:
+                                                lambda pre_err:
+                                                    (
+                                                        xac_err_opts(opts0, head(pre_err), tail(pre_err), 1, t0)
+                                                        if (not (pre_err is None))
+                                                        else (
+                                                            lambda mres:
+                                                                (
                                                                     (
                                                                         lambda rc:
-                                                                            (xac_rm_temp_dir(al_at(mp, 1)), rc)[-1]
-                                                                    )(xac_dispatch_st(al_at(mp, 0), self_dir, t0, al_at(mp, 2)))
-                                                            )(tail(mres))
-                                                        )
-                                                )(xac_mat_keys(
+                                                                            (xac_rm_temp_dir(tail(tail(mres))), rc)[-1]
+                                                                    )(xac_err_opts(opts0, "cli", head(tail(mres)), 1, t0))
+                                                                    if (head(mres) is None)
+                                                                    else (
+                                                                        lambda mp:
+                                                                            (
+                                                                                lambda rc:
+                                                                                    (xac_rm_temp_dir(al_at(mp, 1)), rc)[-1]
+                                                                            )(xac_dispatch_st(al_at(mp, 0), self_dir, t0, al_at(mp, 2)))
+                                                                    )(tail(mres))
+                                                                )
+                                                        )(xac_mat_keys(
+                                                                (
+                                                                    ["file-arg", "aln-file-arg", "jit-aln"]
+                                                                    if al_truthy(opts0.get("fmt-in-place"))
+                                                                    else ["file", "file-arg", "aln-file-arg", "jit-aln"]
+                                                                ),
+                                                                opts0,
+                                                                None
+                                                            ))
+                                                    )
+                                            )((None if al_truthy(opts0.get("help")) else (cons("cli", "--strict-types cannot be combined with --no-typecheck") if (al_truthy(opts0.get("strict-types")) and al_truthy(opts0.get("no-typecheck"))) else (cons("cli", source_output_err) if al_truthy(source_output_err) else (ir_err if al_truthy(ir_err) else (cons("cli", xac_check_only_conflict_err(opts0)) if (not (xac_check_only_conflict_err(opts0) is None)) else (cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") if (al_truthy(opts0.get("native")) and
+                                                    (opts0.get("verify") is None) and
+                                                    (opts0.get("verify-native") is None)) else ((
+                                                    lambda ce:
+                                                        (None if (ce is None) else cons("verify-native", ce))
+                                                )(xac_verify_native_conflict_err(opts0)) if (al_truthy(opts0.get("verify-native")) or
+                                                    (al_truthy(opts0.get("verify")) and al_truthy(opts0.get("native")))) else (xac_strict_types_conflict_err(opts0) if (not (xac_strict_types_conflict_err(opts0) is None)) else (xac_acr_conflict_err(opts0) if (not (xac_acr_conflict_err(opts0) is None)) else (xac_debug_info_mode_err(opts0) if (not (xac_debug_info_mode_err(opts0) is None)) else (xac_daemon_flags_conflict_err(opts0) if (not (xac_daemon_flags_conflict_err(opts0) is None)) else (xac_no_typecheck_conflict_err(opts0) if (not (xac_no_typecheck_conflict_err(opts0) is None)) else (cons("cli", xac_fmt_only_opt_err(opts0)) if (not (xac_fmt_only_opt_err(opts0) is None)) else ((lambda ce: (None if (ce is None) else cons("fmt", ce)))(xac_fmt_conflict_err(opts0)) if al_truthy(opts0.get("fmt")) else ((
+                                                    lambda ce:
+                                                        (None if (ce is None) else cons("expand-macros", ce))
+                                                )(xac_expand_macros_conflict_err(opts0)) if al_truthy(opts0.get("expand-macros")) else ((
+                                                    lambda ce:
                                                         (
-                                                            ["file-arg", "aln-file-arg", "jit-aln"]
-                                                            if al_truthy(opts0.get("fmt-in-place"))
-                                                            else ["file", "file-arg", "aln-file-arg", "jit-aln"]
-                                                        ),
-                                                        opts0,
-                                                        None
-                                                    ))
-                                            )
-                                    )((None if al_truthy(opts0.get("help")) else (cons("cli", "--strict-types cannot be combined with --no-typecheck") if (al_truthy(opts0.get("strict-types")) and al_truthy(opts0.get("no-typecheck"))) else (cons("cli", source_output_err) if al_truthy(source_output_err) else (cons("cli", xac_check_only_conflict_err(opts0)) if (not (xac_check_only_conflict_err(opts0) is None)) else (cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") if (al_truthy(opts0.get("native")) and
-                                            (opts0.get("verify") is None) and
-                                            (opts0.get("verify-native") is None)) else ((
-                                            lambda ce:
-                                                (None if (ce is None) else cons("verify-native", ce))
-                                        )(xac_verify_native_conflict_err(opts0)) if (al_truthy(opts0.get("verify-native")) or
-                                            (al_truthy(opts0.get("verify")) and al_truthy(opts0.get("native")))) else (xac_strict_types_conflict_err(opts0) if (not (xac_strict_types_conflict_err(opts0) is None)) else (xac_acr_conflict_err(opts0) if (not (xac_acr_conflict_err(opts0) is None)) else (xac_debug_info_mode_err(opts0) if (not (xac_debug_info_mode_err(opts0) is None)) else (xac_daemon_flags_conflict_err(opts0) if (not (xac_daemon_flags_conflict_err(opts0) is None)) else (xac_no_typecheck_conflict_err(opts0) if (not (xac_no_typecheck_conflict_err(opts0) is None)) else (cons("cli", xac_fmt_only_opt_err(opts0)) if (not (xac_fmt_only_opt_err(opts0) is None)) else ((lambda ce: (None if (ce is None) else cons("fmt", ce)))(xac_fmt_conflict_err(opts0)) if al_truthy(opts0.get("fmt")) else ((
-                                            lambda ce:
-                                                (None if (ce is None) else cons("expand-macros", ce))
-                                        )(xac_expand_macros_conflict_err(opts0)) if al_truthy(opts0.get("expand-macros")) else ((
-                                            lambda ce:
-                                                (
-                                                    None
-                                                    if (ce is None)
-                                                    else cons(("emit-air-l" if al_truthy(opts0.get("emit-air-l")) else "emit-air"), ce)
-                                                )
-                                        )(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else (xac_mt_conflict_err(opts0) if (not (xac_mt_conflict_err(opts0) is None)) else None)))))))))))))))))
+                                                            None
+                                                            if (ce is None)
+                                                            else cons(("emit-air-l" if al_truthy(opts0.get("emit-air-l")) else "emit-air"), ce)
+                                                        )
+                                                )(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else (xac_mt_conflict_err(opts0) if (not (xac_mt_conflict_err(opts0) is None)) else None))))))))))))))))))
+                                    )(xac_verify_ir_conflict_err(opts0))
                             )(xac_source_output_conflict_err(opts0))
                     )((map_put(opts00, "a64-lse", "on") if al_equal(lse_env, "1") else (map_put(opts00, "a64-lse", "off") if al_equal(lse_env, "0") else opts00)))
             )((xac_getenv("ALIEN_A64_LSE") if (opts00.get("a64-lse") is None) else None))

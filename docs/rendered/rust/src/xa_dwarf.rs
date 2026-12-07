@@ -1962,17 +1962,7 @@ pub fn xa_compile_air_m4b_elf_dbg(forms: Val, caps_str: Val, shk: Val, prof: Val
         None
     );
     let mod1c = xa_cmod_upd(al_at(hd, 0), _dbg, xa_dws_ctx(nth(1, dbg)));
-    let mres0 = al_at(hd, 1);
-    let r = xa_try(
-        (|| {
-            xa_air_m4b_overlap_elf(mod1c, mres0, o2, prof)
-        })
-    );
-    let cap = if (al_at(r, 0) == sym("ok")) {
-        al_at(r, 1)
-    } else {
-        xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
-    };
+    let cap = xa_air_m4b_elf_from_prep(mod1c, al_at(hd, 1), o2, prof);
     if (vecp(cap) && al_eq(al_at(cap, 0), sym("xa-dwarf-capture"))) {
         xa_dwarf_elf_from_capture(cap, dbg, None)
     } else {

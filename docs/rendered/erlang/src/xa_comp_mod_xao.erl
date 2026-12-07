@@ -3014,9 +3014,13 @@ xa_xao_a64_ext_sigs_loop(Extlist, LocalSet, MvRetMap, Acc) ->
                 true -> al_cdr(Raw);
                 false -> 0
             end,
-            Cmask0 = case (is_list(Rest) andalso Rest =/= []) of
+            Crest = case (is_list(Rest) andalso Rest =/= []) of
                 true -> al_cdr(Rest);
                 false -> 0
+            end,
+            Cmask0 = case (is_list(Crest) andalso Crest =/= []) of
+                true -> al_car(Crest);
+                false -> Crest
             end,
             Cmask = case is_number(Cmask0) of
                 true -> Cmask0;
@@ -3117,6 +3121,7 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P,
     Mod0 = xa_cmod_upd(Mod0b, ':objpfx', Objid),
     Mod0e = xa_xao_seed_externs(Extalist, Mod0),
     Mod1a = xa_xif_scan_unit(Mforms, Objid, xa_tgx_ext_items(Ifitems), Ifm, Privmap, Mod0e),
+    _Ffi = xa_ffi_validate_mod(Mod1a),
     GenRefs = xa_xao_gen_std_refs(xa_cmod_xcmfuns(Mod1a)),
     Mod1 = xa_rstl_lower_cmod(xa_xao_seed_gen_refs(GenRefs, Mod1a)),
     Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(Mod1, nil)),
@@ -3144,12 +3149,17 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P,
     FnLblMap0 = xa_xao_a64_overlay_map(maps:keys(FnLblMapLoc), FnLblMapLoc, FnLblMapExt),
     DataMap = xa_be_a64_build_data_map_loop(ModData, #{}),
     Lmod = xa_air_opt_compile_hmod(nil, Hmod),
+    VerifyIr = xa_cli_verify_ir_p(),
+    _Verify = case al_truthy(VerifyIr) of
+        true -> xa_air_m4b_require_verified(xa_air_verify_mod_ext_opts(Lmod, nil, ExtSigs));
+        false -> true
+    end,
     Lfuncs = xa_air_mod_funcs(Lmod),
     FnLblMap = xa_air_reg_lifted_lams_pfx_loop(Lfuncs, FnLblMap0, Objid, 0),
     LamDacc = xa_air_emit_lam_clos_loop(Lfuncs, FnLblMap, TopFn, xa_cmod_xcmfuns(Mod1ty), xa_cmod_xcmdata(Mod1ty)),
     Cmod0b = xa_be_a64_cmod_set_data(Mod1ty, LamDacc),
     FSp = xa_air_split_top_fn(Lfuncs, TopFn, xa_cmod_xcmfuns(Cmod0b), nil, nil),
-    URes = xa_be_a64_compile_mod_loop_opts(al_car(FSp), FnLblMap, DataMap, Cmod0b, nil, nil, nil),
+    URes = xa_be_a64_compile_mod_loop_opts(al_car(FSp), FnLblMap, DataMap, Cmod0b, nil, VerifyIr, nil),
     UPl = case al_truthy(xa_air_err_p(URes)) of
         true -> error(al_cdr(URes));
         false -> al_cdr(URes)
@@ -3158,7 +3168,7 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P,
     Cmod0c1 = xa_be_a64_cmod_reset_code(al_nth(1, UPl)),
     TRes = case al_null(al_cdr(FSp)) of
         true -> xa_air_ok([nil, Cmod0c1]);
-        false -> xa_be_a64_compile_mod_loop_opts(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, nil, nil, nil)
+        false -> xa_be_a64_compile_mod_loop_opts(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, nil, VerifyIr, nil)
     end,
     TPl = case al_truthy(xa_air_err_p(TRes)) of
         true -> error(al_cdr(TRes));

@@ -1095,12 +1095,15 @@ xa_be_a64_cmod_with_tgt(Cmod) ->
 %% Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
 % !caps: (!jit !io !try)
 xa_be_a64_build_elf_from_cmod_tgt(Cmod0, Prof) ->
+    VerifyIr = xa_cli_verify_ir_p(),
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
     NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
     FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
     Sb = xa_cmod_sandbox_p(Cmod0),
     BcloTbl = xa_air_rt_bclo_table(),
-    case ((Sb =:= nil orelse Sb =:= []) andalso (NF0 >= 64)) of
+    case ((VerifyIr =:= nil orelse VerifyIr =:= []) andalso
+        (Sb =:= nil orelse Sb =:= []) andalso
+        (NF0 >= 64)) of
         true ->
             Sr = xa_air_l_scan_cmod(Cmod0, TopFn, nil),
             case al_truthy(xa_air_err_p(Sr)) of
@@ -1214,6 +1217,10 @@ xa_be_a64_build_elf_from_cmod_tgt(Cmod0, Prof) ->
             DataMap = xa_be_a64_build_data_map_loop(ModData, #{}),
             NoInl = ((not (Prof =:= nil orelse Prof =:= [])) orelse (not al_null(xa_cmod_trace_fn(Cmod0)))),
             Lmod = xa_air_opt_compile_hmod_opts(nil, Hmod, NoInl),
+            _Verify = case al_truthy(VerifyIr) of
+                true -> xa_air_m4b_verify_user(Lmod);
+                false -> true
+            end,
             Lfuncs0 = xa_air_mod_funcs(Lmod),
             FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs0, FnLblMap0, 0),
             LamDacc = xa_air_emit_lam_clos_loop(Lfuncs0, FnLblMap, TopFn, xa_cmod_xcmfuns(Cmod0), xa_cmod_xcmdata(Cmod0)),
@@ -1225,7 +1232,7 @@ xa_be_a64_build_elf_from_cmod_tgt(Cmod0, Prof) ->
             end,
             FSp = xa_air_split_top_fn(Lfuncs, TopFn, xa_cmod_xcmfuns(Cmod0p), nil, nil),
             UNhr = xa_be_a64_user_nhr_fns(al_car(FSp), Cmod0p),
-            URes = xa_be_a64_compile_mod_packed_par_nhr(al_car(FSp), FnLblMap, DataMap, Cmod0p, nil, nil, UNhr),
+            URes = xa_be_a64_compile_mod_packed_par_nhr(al_car(FSp), FnLblMap, DataMap, Cmod0p, nil, VerifyIr, UNhr),
             UPl = case al_truthy(xa_air_err_p(URes)) of
                 true -> error(al_cdr(URes));
                 false -> al_cdr(URes)
@@ -1234,7 +1241,7 @@ xa_be_a64_build_elf_from_cmod_tgt(Cmod0, Prof) ->
             Cmod0c1 = al_nth(1, UPl),
             TRes = case al_null(al_cdr(FSp)) of
                 true -> xa_air_ok([nil, Cmod0c1]);
-                false -> xa_be_a64_compile_mod_packed_par_nhr(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, nil, nil, UNhr)
+                false -> xa_be_a64_compile_mod_packed_par_nhr(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, nil, VerifyIr, UNhr)
             end,
             TPl = case al_truthy(xa_air_err_p(TRes)) of
                 true -> error(al_cdr(TRes));
@@ -1556,7 +1563,9 @@ xa_be_a64_compile_jit(Forms, Symalist, Jitvbase) ->
         true -> xa_cmod_upd(Mod0a, ':o2', [nil, nil, nil, xa_cflags_with_tc(nil, NoTc, StrictTc)]);
         false -> Mod0a
     end,
-    Mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(Mforms, Mod0)),
+    Mod1r = xa_scan_top_loop_pre(Mforms, Mod0),
+    _Ffi = xa_ffi_validate_mod(Mod1r),
+    Mod1 = xa_rstl_lower_cmod(Mod1r),
     Mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(Mod1), nil)), nil),
     Mod1f = xa_infer_fixparams(Mod1s),
     Mod1ty = xa_infer_types_mod(Mod1f),

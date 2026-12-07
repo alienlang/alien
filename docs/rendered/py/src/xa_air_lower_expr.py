@@ -1190,7 +1190,7 @@ def xa_air_l_eval(expr, env, in_tail, want_mv, kstk, st):
         if (not (vh is None)):
             return xa_air_l_return([sym("ok"), xa_air_l_lookup_var(vh, st)], in_tail, want_mv, kstk, st)
         elif (not (fh is None)):
-            fcaps = nth(2, fh)
+            fcaps = (0 if al_truthy(xa_air_v_dyn_thunk_p(nm)) else nth(2, fh))
             attrs = xa_air_l_caps_attrs(fcaps)
             st0 = xa_air_l_st_add_cap(st, fcaps)
             r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0)

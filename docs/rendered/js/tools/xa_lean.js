@@ -97,38 +97,19 @@ function xalRunSelfTestIn(opts, tmpDir) {
   const t0 = sysTimeNs();
   const leanBin = xalResolveLean(al_map_get_or(opts, "lean", null));
   const cpus = ((leanBin === null) ? 1n : xalStCpus());
-  const cap = ((cpus >= 48n) ? 12n : 8n);
+  const cap = ((cpus >= 48n) ? 16n : 8n);
   const njobs = xalMin2(cpus, xalMin2(cap, al_map_get_or(opts, "jobs", 12n)));
   const threads = xalMin2(3n, al_wrap(al_div(xalMin2(24n, cpus), njobs)));
-  const allOk = (
+  const preOk = (
     al_truthy(xalStPreludeOpaque())
-      ? (
-        al_truthy(xalStT18cLeanErasure())
-          ? (
-            al_truthy(xalStMvBoxing())
-              ? (
-                ((leanBin === null) || (njobs <= 1n))
-                  ? xalRunSelfTestSerial(leanBin, tmpDir)
-                  : xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads)
-              )
-              : null
-          )
-          : null
-      )
+      ? (al_truthy(xalStT18cLeanErasure()) ? xalStMvBoxing() : null)
       : null
   );
+  const res = (al_truthy(preOk) ? xalRunSelfTestSuites(leanBin, tmpDir, njobs, threads) : cons(null, 0n));
+  const allOk = head(res);
+  const skips = tail(res);
   const ms = xalFormatMs((sysTimeNs() - t0));
-  print(
-    ("SELF-TEST " + (
-      al_truthy(allOk)
-        ? ((leanBin === null) ? "PASSED WITH 22 SKIPPED CHECKS (lean not found)" : "ALL PASSED")
-        : "FAILED"
-    ) + " in " + ms + " ms" + (
-      (leanBin === null)
-        ? " (22 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
-        : ""
-    ))
-  );
+  print(("SELF-TEST " + ((!al_truthy(allOk)) ? "FAILED" : ((skips > 0n) ? ("PASSED WITH " + al_str(skips) + " SKIPPED CHECKS (suite-level; lean not found; not counted as PASS)") : "ALL PASSED")) + " in " + ms + " ms"));
   if (al_truthy(allOk)) {
     return 0n;
   } else {
@@ -180,7 +161,7 @@ function xalPrintHelp() {
   print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)");
   print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)");
   print("  --lean <path>        Explicit lean4 binary path for --self-test");
-  print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)");
+  print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)");
   print("  --stats              Print LEAN stats line");
   print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)");
   print("  --help, -h           Show this help message");
