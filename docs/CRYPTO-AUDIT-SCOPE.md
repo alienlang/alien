@@ -31,7 +31,7 @@ This document is the self-contained scoping package for an **independent third-p
 
 ## 2. Assurance Evidence at a Glance
 
-Measured by one `VERIFY_CRYPTO_STRICT=1 make verify-crypto` run on an x86-64 host with Lean 4.36.0, OpenSSL 3.5.9, OpenSSH `ssh-keygen` and `qemu-aarch64` (result: `44 passed, 0 failed, proofs: 18 file(s) / 1005 theorem(s), 0 distinct skip(s)`, `VERIFY_CRYPTO_OK`):
+Measured by one `VERIFY_CRYPTO_STRICT=1 make verify-crypto` run on an x86-64 host with Lean 4.36.0, OpenSSL 3.5.9, OpenSSH `ssh-keygen` and `qemu-aarch64` (result: `47 passed, 0 failed, proofs: 18 file(s) / 1005 theorem(s), 0 distinct skip(s)`, `VERIFY_CRYPTO_OK`):
 
 | Evidence | Measured value | Source |
 |---|---|---|
@@ -44,7 +44,7 @@ Measured by one `VERIFY_CRYPTO_STRICT=1 make verify-crypto` run on an x86-64 hos
 | Live protocol interop | ML-DSA-44/65/87 X.509 with OpenSSL, `mlkem768x25519-sha256` with `ssh-keygen`, TLS 1.3 and QUIC `X25519MLKEM768` with OpenSSL `s_server` / `s_client` on x86-64 and AArch64 | `pqc_x509_ssh_test.aln`, `t63_acr_tls_aes256_mldsa_pq.aln`, `t64_acr_quic_pq_hw_aead.aln` |
 | CT-taint verifier | **329** checks spanning AIR-L (Level A) and post-RA MIR (Level B) on **x86-64 and AArch64** at `-O1` and `-O2` | [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln) |
 | Statistical timing | `dudect` Welch t-test harnesses (7 CT rows + gated non-CT positive control; 7 linked native experiments + early-exit control) | [`ct_dudect_harness.aln`](../tests/crypto/ct_dudect_harness.aln), [`ct_dudect_linked.aln`](../tests/crypto/ct_dudect_linked.aln) |
-| Adversarial vectors | **946** Wycheproof-derived assertions over every classical primitive (AES-128/256-GCM, ChaCha20-Poly1305, X25519, Ed25519, ECDSA P-256, RSA PKCS#1 v1.5 / PSS, HMAC, HKDF, PBKDF2) and **347** ACVP-style FIPS 203 / 204 / 205 known-answer and edge assertions (ML-KEM-768/1024, ML-DSA-44/65/87, SLH-DSA-SHAKE/SHA2-128f/s), every expected value pinned against OpenSSL 3.5.9, at `-O1`/`-O2`/GC64K and AArch64; plus the earlier curated set. Vectors are generated locally in the upstream Wycheproof and ACVP test-group taxonomy (**not** an import of the upstream JSON files and **not** an ACVP certificate) | [`wycheproof_corpus_test.aln`](../tests/crypto/wycheproof_corpus_test.aln), [`acvp_pqc_kat_test.aln`](../tests/crypto/acvp_pqc_kat_test.aln), [`wycheproof_acvp_test.aln`](../tests/crypto/wycheproof_acvp_test.aln) |
+| Adversarial vectors | **946** Wycheproof-derived assertions over every classical primitive (AES-128/256-GCM, ChaCha20-Poly1305, X25519, Ed25519, ECDSA P-256, RSA PKCS#1 v1.5 / PSS, HMAC, HKDF, PBKDF2) and **355** ACVP-style FIPS 203 / 204 / 205 known-answer and edge assertions (ML-KEM-768/1024, ML-DSA-44/65/87, SLH-DSA-SHAKE/SHA2-128f/s), every expected value pinned against OpenSSL 3.5.9, at `-O1`/`-O2`/GC64K and AArch64; plus the earlier curated set. Vectors are generated locally in the upstream Wycheproof and ACVP test-group taxonomy (**not** an import of the upstream JSON files and **not** an ACVP certificate) | [`wycheproof_corpus_test.aln`](../tests/crypto/wycheproof_corpus_test.aln), [`acvp_pqc_kat_test.aln`](../tests/crypto/acvp_pqc_kat_test.aln), [`wycheproof_acvp_test.aln`](../tests/crypto/wycheproof_acvp_test.aln) |
 
 ## 3. Primitive Inventory
 
@@ -126,7 +126,7 @@ make
 
 # The full 7-step cryptography gate; strict mode turns every [SKIP] into a failure
 VERIFY_CRYPTO_STRICT=1 make verify-crypto
-# expected tail: "44 passed, 0 failed, proofs: 18 file(s) / 1005 theorem(s), 0 distinct skip(s)" and VERIFY_CRYPTO_OK
+# expected tail: "47 passed, 0 failed, proofs: 18 file(s) / 1005 theorem(s), 0 distinct skip(s)" and VERIFY_CRYPTO_OK
 
 # Lean 4 proofs and extraction drift checks only (no python3; also part of `make verify`)
 make verify-crypto-lean
