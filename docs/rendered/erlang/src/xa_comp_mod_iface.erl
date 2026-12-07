@@ -2151,7 +2151,8 @@ xa_xif_scan_unit(Forms, Objid, Items, Ifm, Privmap, Mod) ->
         xa_append_fast(Ifm, xa_xif_pick_dbase_pins(Items, nil)),
         xa_tgx_pick_items(Items, nil),
         Privmap,
-        true
+        true,
+        Items
     ),
     Linked = al_cdr(Xr),
     Xforms = xa_tgx_globalize(

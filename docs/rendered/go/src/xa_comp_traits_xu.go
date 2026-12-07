@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 112 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1853,6 +1853,113 @@ func xaTrxuChkPubLink(nm any, pub any, mods any) any {
 		return true
 	} else {
 		panic(alCat("Module error: ", alCat(nm, " is linked as a public function by a template of a separately compiled unit, but its module does not export it")))
+	}
+}
+
+// Pass B call-result types of sibling functions (Wave-T20): each plain `xif-sig` stub, its aliases expanded and its
+// dyn types rewritten to this unit's nominals, is recorded as `xf:<name>`, a fallback `xa-tr-call-ty` reads only
+// when no local definition answers, so `(read-key (mk-mem) "k")` dispatches on a sibling's `(dyn Source)` result.
+func xaTrxuSeedSigs(items any, ifm any, ctx any) any {
+	if (items == nil) {
+		return ctx
+	} else {
+		it := alHead(items)
+		return xaTrxuSeedSigs(
+			alTail(items),
+			ifm,
+			func() any {
+				if (alTruthy(xaXifItemKindP(it, "xif-sig")) &&
+					stringp(nth(1, it)) &&
+					pairp(alTail(alTail(alTail(it))))) {
+					return xaTrxuSeedSig(nth(1, it), nth(3, it), ifm, ctx)
+				} else {
+					return ctx
+				}
+			}(),
+		)
+	}
+}
+
+// Records one sibling stub `(def hdr params -> ret ...)` under its interface name and its header name.
+func xaTrxuSeedSig(nm any, stub0 any, ifm any, ctx any) any {
+	stub1 := func() any {
+		if (ifm == nil) {
+			return stub0
+		} else {
+			ex := xaExpandTypeAliasesIf([]any{stub0}, ifm)
+			if pairp(ex) {
+				return alHead(ex)
+			} else {
+				return stub0
+			}
+		}
+	}()
+	specs := xaTrdynCollect([]any{stub1}, nil, alSym("all"))
+	ctx0 := func() any { if (specs == nil) { return ctx }; return xaTrdynNoteNoms(xaTrdynCollect([]any{stub1}, nil, ctx), ctx) }()
+	stub := func() any { if (specs == nil) { return stub1 }; return xaTrdynRw(stub1, ctx0) }()
+	hdr := func() any { if (pairp(stub) && pairp(alTail(stub))) { return nth(1, stub) }; return nil }()
+	sig := func() any { if (pairp(hdr) && (xaTrxuPlainHdrP(alTail(hdr)) == nil)) { return nil }; return xaTrxuStubSig(stub, hdr) }()
+	if (sig == nil) {
+		return ctx0
+	} else {
+		c1 := xaAvlPut(alCat("xf:", stringDowncase(nm)), sig, ctx0)
+		hn := xaDefHdrName(hdr)
+		if (symbolp(hn) && (!(hn == nil))) {
+			return xaAvlPut(alCat("xf:", stringDowncase(alStr(hn))), sig, c1)
+		} else {
+			return c1
+		}
+	}
+}
+
+// `(params ret-or-nil tpset ret)` of a stub with a declared return, the `f:` record shape; nil otherwise.
+func xaTrxuStubSig(stub any, hdr any) any {
+	sig := func() any { if pairp(alTail(alTail(stub))) { return xaSplitDefunSig(alTail(alTail(alTail(stub)))) }; return nil }()
+	tpset := func() any { if pairp(hdr) { return xaStrListToAvl(xaTrxuHdrNames(alTail(hdr), nil), nil) }; return nil }()
+	ret := func() any { if (alTruthy(sig) && alTruthy(nth(0, sig))) { return nth(1, sig) }; return nil }()
+	if (ret == nil) {
+		return nil
+	} else {
+		return []any{
+			nth(2, stub),
+			func() any { if alTruthy(xaTrTyOpenP(ret, tpset)) { return nil }; return ret }(),
+			tpset,
+			ret,
+		}
+	}
+}
+
+// True when a generic stub header lists only type and effect parameter names (no constraint, no keyword).
+func xaTrxuPlainHdrP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (symbolp(alHead(xs)) && (!(alHead(xs) == nil)) && (!(alEqual(alAt(alStr(alHead(xs)), 0), 58)))) {
+		return xaTrxuPlainHdrP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Lowercase names of a plain header's type and effect parameters: a result mentioning either stays open, so it is
+// instantiated from the call's argument types or left unknown, never recorded with a free `!e`.
+func xaTrxuHdrNames(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaTrxuHdrNames(alTail(xs), alCons(stringDowncase(alStr(alHead(xs))), acc))
+	}
+}
+
+// `xa-tr-call-ty` fallback for a name no local definition, constructor or accessor answers: a sibling function's
+// recorded result (instantiated at the call's argument types when generic), else the builtin's type.
+func xaTrxuXfTy(hn0 any, hn any, tys any, ctx any) any {
+	xf := xaAvlGet(alCat("xf:", hn0), ctx)
+	if (xf == nil) {
+		return xaTrBuiltinTy(hn, tys)
+	} else if (nth(2, alTail(xf)) == nil) {
+		return nth(1, alTail(xf))
+	} else {
+		return xaTrInstRet(nth(3, alTail(xf)), nth(0, alTail(xf)), tys, nth(2, alTail(xf)))
 	}
 }
 

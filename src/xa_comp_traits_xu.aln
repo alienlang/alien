@@ -932,3 +932,57 @@
        t)
       (t (error (cat "Module error: " (cat nm
         " is linked as a public function by a template of a separately compiled unit, but its module does not export it")))))))
+
+;; Pass B call-result types of sibling functions (Wave-T20): each plain `xif-sig` stub, its aliases expanded and its
+;; dyn types rewritten to this unit's nominals, is recorded as `xf:<name>`, a fallback `xa-tr-call-ty` reads only
+;; when no local definition answers, so `(read-key (mk-mem) "k")` dispatches on a sibling's `(dyn Source)` result.
+(def xa-trxu-seed-sigs (items ifm ctx)
+  (if (null items)
+    ctx
+    (let ((it (car items)))
+      (xa-trxu-seed-sigs (cdr items) ifm
+        (if (and (xa-xif-item-kind-p it "xif-sig") (stringp (nth 1 it)) (pairp (cdr (cdr (cdr it)))))
+          (xa-trxu-seed-sig (nth 1 it) (nth 3 it) ifm ctx)
+          ctx)))))
+
+;; Records one sibling stub `(def hdr params -> ret ...)` under its interface name and its header name.
+(def xa-trxu-seed-sig (nm stub0 ifm ctx)
+  (let* ((stub1 (if (null ifm) stub0 (let ((ex (xa-expand-type-aliases-if (list stub0) ifm))) (if (pairp ex) (car ex) stub0))))
+         (specs (xa-trdyn-collect (list stub1) nil 'all))
+         (ctx0 (if (null specs) ctx (xa-trdyn-note-noms (xa-trdyn-collect (list stub1) nil ctx) ctx)))
+         (stub (if (null specs) stub1 (xa-trdyn-rw stub1 ctx0)))
+         (hdr (if (and (pairp stub) (pairp (cdr stub))) (nth 1 stub) nil))
+         (sig (if (and (pairp hdr) (null (xa-trxu-plain-hdr-p (cdr hdr)))) nil (xa-trxu-stub-sig stub hdr))))
+    (if (null sig)
+      ctx0
+      (let ((c1 (xa-avl-put (cat "xf:" (string-downcase nm)) sig ctx0))
+            (hn (xa-def-hdr-name hdr)))
+        (if (and (symbolp hn) (not (null hn))) (xa-avl-put (cat "xf:" (string-downcase (str hn))) sig c1) c1)))))
+
+;; `(params ret-or-nil tpset ret)` of a stub with a declared return, the `f:` record shape; nil otherwise.
+(def xa-trxu-stub-sig (stub hdr)
+  (let* ((sig (if (pairp (cdr (cdr stub))) (xa-split-defun-sig (cdr (cdr (cdr stub)))) nil))
+         (tpset (if (pairp hdr) (xa-str-list-to-avl (xa-trxu-hdr-names (cdr hdr) nil) nil) nil))
+         (ret (if (and sig (nth 0 sig)) (nth 1 sig) nil)))
+    (if (null ret) nil (list (nth 2 stub) (if (xa-tr-ty-open-p ret tpset) nil ret) tpset ret))))
+
+;; True when a generic stub header lists only type and effect parameter names (no constraint, no keyword).
+(def xa-trxu-plain-hdr-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (symbolp (car xs)) (not (null (car xs))) (not (equal (at (str (car xs)) 0) 58))) (xa-trxu-plain-hdr-p (cdr xs)))
+    (t nil)))
+
+;; Lowercase names of a plain header's type and effect parameters: a result mentioning either stays open, so it is
+;; instantiated from the call's argument types or left unknown, never recorded with a free `!e`.
+(def xa-trxu-hdr-names (xs acc)
+  (if (null xs) (reverse acc) (xa-trxu-hdr-names (cdr xs) (cons (string-downcase (str (car xs))) acc))))
+
+;; `xa-tr-call-ty` fallback for a name no local definition, constructor or accessor answers: a sibling function's
+;; recorded result (instantiated at the call's argument types when generic), else the builtin's type.
+(def xa-trxu-xf-ty (hn0 hn tys ctx)
+  (let ((xf (xa-avl-get (cat "xf:" hn0) ctx)))
+    (cond
+      ((null xf) (xa-tr-builtin-ty hn tys))
+      ((null (nth 2 (cdr xf))) (nth 1 (cdr xf)))
+      (t (xa-tr-inst-ret (nth 3 (cdr xf)) (nth 0 (cdr xf)) tys (nth 2 (cdr xf)))))))

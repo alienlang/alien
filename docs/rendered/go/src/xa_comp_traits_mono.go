@@ -846,7 +846,7 @@ func xaTrCallTy(hn0 any, tys any, args any, tps any, ctx any) any {
 	} else if (alTruthy(xaStrIn(hn, "get-or", "map-get-or")) && alEqual(xaListLen(args), 3)) {
 		return xaTrRecReadTy(true, tys, args, tps, ctx)
 	} else {
-		return xaTrBuiltinTy(hn, tys)
+		return xaTrxuXfTy(hn0, hn, tys, ctx)
 	}
 }
 
@@ -1553,7 +1553,19 @@ func xaTrRwMethod1(hn any, args any, tys any, tps any, ctx any, st any) any {
 	} else if (!(impl == nil)) {
 		return []any{alCons(alSym(alTail(impl)), args), rty, st}
 	} else {
-		return xaTrRwBmethod(hn, args, tps, ctx, st, tlow, tdisp, tp, mrec, dty, rty)
+		return xaTrRwBmethod(
+			hn,
+			args,
+			tps,
+			ctx,
+			st,
+			tlow,
+			tdisp,
+			tp,
+			mrec,
+			xaTrdynDispTy(dty, tlow, tps, ctx),
+			rty,
+		)
 	}
 }
 
@@ -1721,7 +1733,7 @@ func xaTrRwCall(hn any, e any, env any, tps any, ctx any, st any) any {
 	if alTruthy(xaTrEnvHasP(hn, env)) {
 		return []any{alCons(alHead(e), nth(0, r)), nil, nth(2, r)}
 	} else if alTruthy(xaSbHasP(alCat("f:", hn), ctx)) {
-		return []any{alCons(alHead(e), nth(0, r)), xaTrCallTy(hn, nth(1, r), nth(0, r), tps, ctx), nth(2, r)}
+		return xaTrdynNullWrap(hn, r, e, env, tps, ctx)
 	} else if alTruthy(xaSbHasP(alCat("m:", hn), ctx)) {
 		return xaTrRwMethod(hn, nth(0, r), nth(1, r), tps, ctx, nth(2, r))
 	} else if alTruthy(xaSbHasP(alCat("g:", hn), ctx)) {
@@ -1729,7 +1741,7 @@ func xaTrRwCall(hn any, e any, env any, tps any, ctx any, st any) any {
 	} else if (stringFind(hn, "__xat__chk", 0) >= 0) {
 		panic(alCat("Trait error: forbidden internal compiler name ", alCat(hn, ": a template check copy is never callable")))
 	} else {
-		return []any{alCons(alHead(e), nth(0, r)), xaTrCallTy(hn, nth(1, r), nth(0, r), tps, ctx), nth(2, r)}
+		return xaTrdynNullWrap(hn, r, e, env, tps, ctx)
 	}
 }
 
@@ -2478,10 +2490,10 @@ func xaTrMakeSpec(it any, ctx any, st any) any {
 	cps := nth(8, g)
 	benv := xaNthSafe(4, it)
 	tyenv := xaTrmpSpecEnv(
-		func() any { if (benv == nil) { return xaTrBindCps(cps, nth(2, it), nil) }; return benv }(),
+		func() any { if (benv == nil) { return xaTrBindCps(cps, nth(2, it), nil) }; return xaTrdynUnmarkEnv(nth(10, g), benv) }(),
 		ctx,
 	)
-	rest := func() any { if (benv == nil) { return xaTrFreeTps(nth(10, g), cps, nil) }; return nil }()
+	rest := func() any { if (benv == nil) { return xaTrFreeTps(nth(10, g), cps, nil) }; return xaTrdynMarkedVars(nth(10, g), benv, nil) }()
 	effenv := xaTrefSpecEffenv(xaNthSafe(14, g), xaTrefBangNames(nth(11, g), nil), tyenv, fnlow, ctx)
 	gp := xaTrefSpecParts(g, effenv)
 	hps := xaAppendFast(xaTrSyms(rest, nil), xaTrEffSyms(xaTrefUndet(nth(11, g), effenv, nil), nil))
@@ -2975,13 +2987,14 @@ func xaMacSeedMetas(ms any, stbl any, alltp any) any {
 // Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 // incremental `.xao` builds.
 func xaExpandMacrosSeeded(forms0 any, ifm any) any {
-	return alHead(xaExpandMacrosSeededX(forms0, ifm, nil, nil, nil))
+	return alHead(xaExpandMacrosSeededX(forms0, ifm, nil, nil, nil, nil))
 }
 
 // Seeded expansion returning `(forms . linked)`. With `plan-p` it also plans the unit's Wave-T14 templates
 // (`xa-tgx-plan`) and returns the private functions they call, which the unit must compile as linkable symbols;
-// the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`).
-func xaExpandMacrosSeededX(forms0 any, ifm any, tgen any, privmap any, planP any) any {
+// the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`), and the
+// `xif-sig` items of `sigs` give Pass B the result types of sibling functions (`xa-trxu-seed-sigs`).
+func xaExpandMacrosSeededX(forms0 any, ifm any, tgen any, privmap any, planP any, sigs any) any {
 	if ((ifm == nil) && (tgen == nil)) {
 		return xaTgxExpandPlain(forms0, privmap, planP)
 	} else if ((xaMacTopNeedsP(forms0) == nil) &&
@@ -2997,7 +3010,7 @@ func xaExpandMacrosSeededX(forms0 any, ifm any, tgen any, privmap any, planP any
 		lk := func() any { if (alTruthy(planP) && alTruthy(pa)) { return alTail(xaTgxPlan(res0, privmap, alTail(pa))) }; return nil }()
 		imp := func() any { if (pa == nil) { return nil }; return xaTgxInject(res0, ifm, tgen) }()
 		return alCons(xaModEnforcePrivsOpts(
-			func() any { if (pa == nil) { return res0 }; return xaTrPassBX(res0, imp, xaTrxuSeedB(tgen, alTail(pa))) }(),
+			func() any { if (pa == nil) { return res0 }; return xaTrPassBX(res0, imp, xaTrxuSeedSigs(sigs, ifm, xaTrxuSeedB(tgen, alTail(pa)))) }(),
 			nil,
 		), lk)
 	}
