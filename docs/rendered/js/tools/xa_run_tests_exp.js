@@ -13,6 +13,8 @@
 /** @returns {readonly string[]} */
 function xa_run_tests_exp__xrtFmtCheckBenchFiles() {
   return [
+    "bench/mat_constit/alien_arm.aln",
+    "bench/mat_constit/run.aln",
     "bench/vib_rotor/alien_arm.aln",
     "bench/vib_rotor/run.aln",
     "bench/optics_ray/alien_arm.aln",
@@ -262,6 +264,8 @@ function xa_run_tests_exp__xrtFmtCheckBenchFiles() {
 /** @returns {readonly unknown[]} */
 function xa_run_tests_exp__xrtFmtCheckTestFilesA() {
   return [
+    "tests/exp_mat_constit_test.aln",
+    "tests/exp_mat_constit_edge_test.aln",
     "tests/exp_vib_rotor_test.aln",
     "tests/exp_vib_rotor_edge_test.aln",
     "tests/exp_vib_rotor_review_test.aln",
@@ -825,6 +829,7 @@ function xa_run_tests_exp__xrtWave1ExpJobsB() {
     xa_run_tests_exp__pkgJob("exp-sharm-optics-test", ["sharm_optics"]),
     xa_run_tests_exp__pkgJob("exp-mvg-test", ["mvg"]),
     xa_run_tests_exp__pkgJob("exp-mplan-test", ["mplan"]),
+    xa_run_tests_exp__pkgJob("exp-mat-constit-test", ["mat_constit"]),
     xa_run_tests_exp__pkgJob("exp-manifold-test", ["manifold"]),
     xa_run_tests_exp__pkgJob("exp-bvp-colloc-test", ["bvp_colloc"]),
     xa_run_tests_exp__pkgJob("exp-specfn-test", ["specfn"]),
