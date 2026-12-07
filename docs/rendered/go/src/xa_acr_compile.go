@@ -789,6 +789,7 @@ func xaAcrFrontOpts(forms any, o2P any, preemptP any, jitMsg any, capsStr any, c
 		return xaAcrFront(forms, o2P, preemptP, jitMsg)
 	} else {
 		cmod00 := xaAirPrepCmodOpts(forms, capsStr, true, nil, true, o2P, contracts, nil, true)
+		_bchk := xaBorpAcrReject(cmod00)
 		cmod01 := func() any { if (dbg == nil) { return cmod00 }; return xaCmodUpd(cmod00, _dbg, dbg) }()
 		cmod0 := func() any { if alTruthy(preemptP) { return xaCmodWithAcrPreempt(cmod01) }; return cmod01 }()
 		topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)

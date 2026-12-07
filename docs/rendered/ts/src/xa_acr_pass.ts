@@ -1645,6 +1645,7 @@ export function xaAcrVerifyModPar(mod: unknown, allowPrivP: unknown): unknown {
  * Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
  */
 export function xaAcrAuditAndRewriteMod(lmod: unknown, cmod0b: unknown, bcloRefs0: unknown, preemptP: unknown): unknown {
+  const _bchk = ((cmod0b === null) ? true : xaBorpAcrReject(cmod0b));
   const _d0 = xaAcrPAuditSexpStk([xaAirModData(lmod)], "lmod-data");
   const _d1 = ((cmod0b === null) ? true : xaAcrPAuditSexpStk([xaCmodXcmdata(cmod0b)], "cmod-data"));
   const _d2 = ((cmod0b === null) ? true : xaAcrPAuditSexpStk([xaCmodXcmquos(cmod0b)], "cmod-quotes"));
@@ -1971,6 +1972,7 @@ function xaAcrFrSeq(cmod0: unknown, topFn: unknown, fnLblMap0: unknown, parP: un
 /** @caps (!jit !io !try) */
 export function xaAcrFront(forms: unknown, o2P: unknown, preemptP: unknown, jitMsg: unknown): unknown {
   const cmod00 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2P, null, null, true);
+  const _bchk = xaBorpAcrReject(cmod00);
   const cmod0 = (al_truthy(preemptP) ? xaCmodWithAcrPreempt(cmod00) : cmod00);
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));

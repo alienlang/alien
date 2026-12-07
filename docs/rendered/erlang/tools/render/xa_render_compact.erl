@@ -2595,9 +2595,13 @@ xar_render_program_dispatch(Forms, Lang, Annotate, Cases, Docmap) ->
                                 Stats = xar_prescan_with_cases(Forms_1, Cases),
                                 Stbl00 = xar_fix_pascal_collisions(al_put(al_at(Stats, 7), ("__kw_" ++ Lang), xar_build_mangle(Forms_1, Lang, al_at(Stats, 7)))),
                                 Stbl0 = xar_t11_stbl(Stbl00, Info, Lang),
-                                Stbl = case (Lang =:= "ts") of
+                                Stbl1 = case (Lang =:= "ts") of
                                     true -> xar_ts_prescan_imports(Forms_1, Stbl0);
                                     false -> Stbl0
+                                end,
+                                Stbl = case (Lang =:= "rust") of
+                                    true -> xar_t21_prescan_borfns(Forms_1, Stbl1, nil);
+                                    false -> Stbl1
                                 end,
                                 Banner0 = xar_render_banner(Stats, Lang),
                                 Body = xar_render_top_loop_env(
@@ -2611,11 +2615,15 @@ xar_render_program_dispatch(Forms, Lang, Annotate, Cases, Docmap) ->
                                     0,
                                     nil
                                 ),
-                                Banner = case ((Lang =:= "py") andalso
+                                Banner1 = case ((Lang =:= "py") andalso
                                     (not al_truthy(xar_str_contains_p(Banner0, "from __future__ import annotations"))) andalso
                                     al_truthy(xar_py_needs_future_ann_p(Body, Stbl))) of
                                     true -> (Banner0 ++ "from __future__ import annotations\n");
                                     false -> Banner0
+                                end,
+                                Banner = case (Lang =:= "py") of
+                                    true -> (Banner1 ++ xar_t21_py_bor_imports(Body));
+                                    false -> Banner1
                                 end,
                                 Prelude = (xar_t11_num_prelude(Lang, Stbl) ++ xar_render_prelude(Body, Lang)),
                                 Out = xar_fix_bytes(

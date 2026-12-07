@@ -149,7 +149,7 @@ xar_run_render_file(Opts) ->
                     WantStats = maps:get("stats", Opts, nil),
                     Tr = al_try(fun() -> {values, Out, Df, St, Ef, Lines} = case (Lang =:= "compact") of
         true -> xar_render_compact_src(Src, al_cdr(Pres), Opts);
-        false -> xar_render_program_src(Src, xar_t18c_erase_forms(al_cdr(Pres), nil), Lang, WantAnn)
+        false -> xar_render_program_src(Src, al_cdr(Pres), Lang, WantAnn)
     end,
     al_vec([Out, Df, St, Ef, Lines]) end),
                     case (not ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_at(Tr, 0) =:= ok))) of

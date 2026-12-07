@@ -1671,8 +1671,7 @@
     ((xar-t18c-bor-head-p s) (values nil (sub s 1 (len s))))
     (t (values nil s))))
 
-;; True for an exact Wave-T18 borrow head name (`&vec`, `&strbuf` ...), never a prefix (`&rest` is not a borrow).
+;; True for any `&`-prefixed borrow head (`&vec`, `&strbuf`, `&Buf`, ...), excluding `&rest` and `&open`.
 (def xar-t18c-bor-head-p (s) -> bool
-  (and (stringp s)
-       (or (equal s "&vec") (equal s "&map") (equal s "&record") (equal s "&strbuf") (equal s "&i64-vec")
-           (equal s "&f64-vec") (equal s "&f32-vec") (equal s "&i32-vec") (equal s "&u8-vec"))))
+  (and (stringp s) (fx> (len s) 1) (fx= (at s 0) 38)
+       (not (equal s "&rest")) (not (equal s "&open"))))

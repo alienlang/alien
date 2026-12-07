@@ -2974,17 +2974,12 @@ func xarStripBang(s any) any {
 	}
 }
 
-// True for an exact Wave-T18 borrow head name (`&vec`, `&strbuf` ...), never a prefix (`&rest` is not a borrow).
+// True for any `&`-prefixed borrow head (`&vec`, `&strbuf`, `&Buf`, ...), excluding `&rest` and `&open`.
 func xarT18cBorHeadP(s any) bool {
 	return (stringp(s) &&
-		(alEqual(s, "&vec") ||
-			alEqual(s, "&map") ||
-			alEqual(s, "&record") ||
-			alEqual(s, "&strbuf") ||
-			alEqual(s, "&i64-vec") ||
-			alEqual(s, "&f64-vec") ||
-			alEqual(s, "&f32-vec") ||
-			alEqual(s, "&i32-vec") ||
-			alEqual(s, "&u8-vec")))
+		(alLen(s) > 1) &&
+		(alAt(s, 0) == 38) &&
+		(!(alEqual(s, "&rest"))) &&
+		(!(alEqual(s, "&open"))))
 }
 

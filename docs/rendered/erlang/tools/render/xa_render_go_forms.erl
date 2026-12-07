@@ -769,6 +769,7 @@ xar_go_render_defun_env(Form, KindTag, Env0, Stbl) ->
                 true -> "";
                 false -> ("// !unique: " ++ xar_sanitize_comment(string_join(UniqAll, ", "), nil) ++ "\n")
             end,
+            BorCmt = xar_t21_bor_comment(Params, Pnames0, "// &borrow: "),
             DecS = xar_go_render_contract_comments(Decs, "decreases", Env1, StblFn, nil),
             ReqS = xar_go_render_contract_asserts(Reqs, "requires", Env1, StblFn, nil),
             Pstr = xar_go_fmt_params(Pnames, Ptypes, HasRest, nil),
@@ -784,7 +785,7 @@ xar_go_render_defun_env(Form, KindTag, Env0, Stbl) ->
                     (ResBind ++ xar_go_render_contract_asserts(Ens, "ensures", EnvEns, StblFn, nil) ++ "\treturn " ++ ResNm ++ "\n")
                 end
             end,
-            (KindCmt ++ ReqNote ++ CapCmt ++ UniqCmt ++ "func " ++ FnName ++ Tdecl ++ "(" ++ Pstr ++ ")" ++ RetSp ++ " {\n" ++ DecS ++ ReqS ++ Bstr ++ "}\n\n")
+            (KindCmt ++ ReqNote ++ CapCmt ++ UniqCmt ++ BorCmt ++ "func " ++ FnName ++ Tdecl ++ "(" ++ Pstr ++ ")" ++ RetSp ++ " {\n" ++ DecS ++ ReqS ++ Bstr ++ "}\n\n")
     end.
 
 %% Convert generic type parameter names to PascalCase Go type parameter identifiers.
@@ -2065,7 +2066,7 @@ al_toplevel() ->
                             true -> {values, Sym_1, HasTy_1, Ty_1, HasPred_1, Pred_1} = xar_split_typed_param(al_car(ps)),
                             {values, Nm_1, Env2_1} = xar_l_env_alloc_wild(Sym_1, env),
                             Tys_1 = case al_truthy(HasTy_1) of
-                                true -> (xar_l_pick('xar-l-render-type', 'xar-l-render-param-type'))(Ty_1, Kw, env, stbl);
+                                true -> (xar_l_pick('xar-l-render-type', 'xar-l-render-param-type'))(xar_l_pick(xar_t21_bor_erase(Ty_1), Ty_1), Kw, env, stbl);
                                 false -> xar_l_pick("any", "auto")
                             end,
                             NaccP_1 = case al_truthy(HasPred_1) of

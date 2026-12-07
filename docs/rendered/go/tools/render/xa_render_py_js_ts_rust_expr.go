@@ -812,7 +812,7 @@ func xarPreludeRust(used any) any {
 		} else {
 			return ""
 		}
-	}(), func() any { if alHas(used, "al_truthy") { return alCat("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n", "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n", "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n", "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n", "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n", "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n", "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n", "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n") }; return "" }(), func() any { if alHas(used, "al_or") { return "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n" }; return "" }(), func() any { if alHas(used, "al_div") { return "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n" }; return "" }(), func() any { if alHas(used, "al_mod") { return "fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored\n" }; return "" }(), func() any { if alHas(used, "al_wrap") { return "fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits\n" }; return "" }())
+	}(), func() any { if alHas(used, "al_truthy") { return alCat("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n", "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n", "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n", "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n", "impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }\n", "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n", "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n", "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n", "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n") }; return "" }(), func() any { if alHas(used, "al_or") { return "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n" }; return "" }(), func() any { if alHas(used, "al_vec_ref") { return "fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }\n" }; return "" }(), func() any { if alHas(used, "al_div") { return "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n" }; return "" }(), func() any { if alHas(used, "al_mod") { return "fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored\n" }; return "" }(), func() any { if alHas(used, "al_wrap") { return "fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits\n" }; return "" }())
 }
 
 // Definitions for exactly the al_* helpers that BODY calls (empty when none).
@@ -2065,7 +2065,17 @@ func xarRenderPrimitiveCall(expr any, hd any, hn string, args any, n int64, env 
 					return alCat(xarWrapRecv(v), ".reduce((a, b) => a + b, 0)")
 				}
 			}(),
-			alCat(xarWrapRecv(v), ".iter().sum()"),
+			func() any {
+				if alEqual(hn, "i64-vec-sum") {
+					return alCat(xarWrapRecv(v), ".iter().copied().sum::<i64>()")
+				} else if alEqual(hn, "f64-vec-sum") {
+					return alCat(xarWrapRecv(v), ".iter().copied().sum::<f64>()")
+				} else if alEqual(hn, "f32-vec-sum") {
+					return alCat(xarWrapRecv(v), ".iter().copied().sum::<f32>()")
+				} else {
+					return alCat(xarWrapRecv(v), ".iter().map(|&x| x as i64).sum::<i64>()")
+				}
+			}(),
 		)
 	} else if (alTruthy(xarStrEq2(hn, "map-get", "get")) && (n == 2)) {
 		return xarT15PjtrRenderGet(args, env, stbl, lang)
@@ -2256,7 +2266,19 @@ func xarRenderCompoundCall(expr any, hd any, hn string, args any, n int64, env a
 		btv := func() any { if alEqual(lang, "rust") { return xarRustCallBoundTvIn(rawHd, args, env, stbl) }; return nil }()
 		fn := func() any { if (!(btv == nil)) { return alCat(btv, "::", xarSanitizeIdent(xarKeyBase(rawHd), "rust", xarEnvKw(env))) }; return xarEnvLookupInOpt(rawHd, env, stbl, lang, nil) }()
 		vals0 := xarRenderExprList(args, env, stbl, lang, nil)
-		vals1 := func() any { if alEqual(lang, "rust") { return xarRustPackArgs(vals0, xarVarfnCallK(rawHd, env, stbl, lang)) }; return vals0 }()
+		vals1 := func() any {
+			if alEqual(lang, "rust") {
+				vp := xarRustPackArgs(vals0, xarVarfnCallK(rawHd, env, stbl, lang))
+				bslots := xarT21RustBorSlots(rawHd, env, stbl)
+				if (bslots == nil) {
+					return vp
+				} else {
+					return xarT21RustBorCallArgs(args, vp, bslots, stbl, nil)
+				}
+			} else {
+				return vals0
+			}
+		}()
 		vals := func() any {
 			if (!(btv == nil)) {
 				return xarT18bRustBoundArgs(rawHd, xarRustCloneBoundArgsTyped(args, vals1, stbl, nil), env, stbl)
@@ -2296,7 +2318,19 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 		return xarT18bPjtrDynCall(args, env, stbl, lang)
 	} else if ((!alTruthy(xarSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
 		vals0 := xarRenderExprList(args, env, stbl, lang, nil)
-		vals1 := func() any { if alEqual(lang, "rust") { return xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) }; return vals0 }()
+		vals1 := func() any {
+			if alEqual(lang, "rust") {
+				vp := xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang))
+				bslots := xarT21RustBorSlots(hn, env, stbl)
+				if (bslots == nil) {
+					return vp
+				} else {
+					return xarT21RustBorCallArgs(args, vp, bslots, stbl, nil)
+				}
+			} else {
+				return vals0
+			}
+		}()
 		vals := func() any { if (alEqual(lang, "rust") && alTruthy(xarT15PjtrRustWhereFnP(hn, env, stbl))) { return xarRustCoerceTraitStrArgs(args, vals1, stbl, nil) }; return vals1 }()
 		fn := xarEnvLookupInOpt(hn, env, stbl, lang, nil)
 		return alCat(fn, "(", stringJoin(vals, ", "), ")")

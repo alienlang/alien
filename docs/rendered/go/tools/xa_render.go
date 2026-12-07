@@ -310,7 +310,7 @@ func xarRunRenderFile(opts map[any]any) int64 {
 			wantStats := alGet(opts, "stats")
 			tr := xaTry(
 				func() any {
-					out, df, st, ef, lines := func() any { if alEqual(lang, "compact") { return xarRenderCompactSrc(src, alTail(pres), opts) }; return xarRenderProgramSrc(src, xarT18cEraseForms(alTail(pres), nil), lang, wantAnn) }()
+					out, df, st, ef, lines := func() any { if alEqual(lang, "compact") { return xarRenderCompactSrc(src, alTail(pres), opts) }; return xarRenderProgramSrc(src, alTail(pres), lang, wantAnn) }()
 					return []any{out, df, st, ef, lines}
 				},
 			)

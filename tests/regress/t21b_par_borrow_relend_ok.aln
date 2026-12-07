@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar B: par-let branches re-lending outer !i64-vec and &i64-vec across nested &T helpers.
+
+;; Innermost borrow helper reading index 0 and length.
+(def- leaf-read ((v &i64-vec)) -> i64 (fx+ (i64-vec-ref v 0) (i64-vec-len v)))
+
+;; Middle helper re-lending its borrowed parameter to leaf-read.
+(def- mid-relend ((v &i64-vec)) -> i64 (fx+ (leaf-read v) (i64-vec-sum v)))
+
+;; Outer helper re-lending inside par-let branches.
+(def- par-relend ((v &i64-vec)) -> i64
+  (par-let ((a (mid-relend v)) (b (leaf-read v)))
+    (fx+ a b)))
+
+;; Borrows through par-let and two helper layers, then updates in place.
+(def main ()
+  (let* (((v !i64-vec) (i64-vec-from-list '(5 10 15)))
+         (r (par-relend v))
+         ((w !i64-vec) (i64-vec-set v 2 r)))
+    (list r (i64-vec-ref w 2))))

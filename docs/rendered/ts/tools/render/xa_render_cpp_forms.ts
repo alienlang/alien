@@ -1556,12 +1556,16 @@ export function xarTyMentionsTpsetP(ty: unknown, tpset: unknown): boolean {
  * it references an enclosing template parameter so callers can pass lambdas directly.
  */
 export function xarCppRenderParamType(ty: unknown, kw: unknown, env: unknown, stbl: unknown): string {
-  const base = xarCppRenderType(ty, kw, env, stbl);
-  const tpset = xarEffTpset(null, stbl);
-  if ((al_truthy(xarTyIsFnP(ty)) && (!(tpset === null)) && al_truthy(xarTyMentionsTpsetP(ty, tpset)))) {
-    return ("std::type_identity_t<" + base + ">");
+  if (al_truthy(xarT21BorTypeP(ty))) {
+    return xarT21BorViewCpp(ty, kw, env, stbl);
   } else {
-    return base;
+    const base = xarCppRenderType(ty, kw, env, stbl);
+    const tpset = xarEffTpset(null, stbl);
+    if ((al_truthy(xarTyIsFnP(ty)) && (!(tpset === null)) && al_truthy(xarTyMentionsTpsetP(ty, tpset)))) {
+      return ("std::type_identity_t<" + base + ">");
+    } else {
+      return base;
+    }
   }
 }
 

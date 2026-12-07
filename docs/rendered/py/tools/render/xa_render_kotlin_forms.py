@@ -1025,7 +1025,7 @@ def xar_kt_bind_params_loop(ps, is_macro, env, stbl, acc_n, acc_t, acc_p, acc_u)
     elif pairp(ps):
         sym_2, has_ty, ty, has_pred, pred = xar_split_typed_param(head(ps))
         nm, env2 = xar_kt_alloc_fn_param(sym_2, env)
-        tys = (xar_kt_render_type(ty, kw, env, stbl) if al_truthy(has_ty) else "Any?")
+        tys = (xar_kt_render_type(xar_t21_bor_erase(ty), kw, env, stbl) if al_truthy(has_ty) else "Any?")
         np = (cons(pred, acc_p) if al_truthy(has_pred) else acc_p)
         nu = (
             cons((nm + ": " + str(ty)), acc_u)

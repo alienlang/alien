@@ -1702,7 +1702,7 @@ xar_bind_typed_params_rest(Ps, IsMacro, Env, Stbl, Lang, AccN, AccT, AccP, AccU)
                 true -> {values, Sym_1, HasTy_1, Ty_1, HasPred_1, Pred_1} = xar_split_typed_param(al_car(Ps)),
                 {values, Nm_1, Env2_1} = xar_env_alloc_wild(Sym_1, Env, Lang, true),
                 Tys_1 = case al_truthy(HasTy_1) of
-                    true -> xar_render_type_in(Ty_1, Lang, Kw, Env, Stbl);
+                    true -> xar_t21_bor_view(Ty_1, Lang, Kw, Env, Stbl);
                     false -> nil
                 end,
                 NaccP_1 = case al_truthy(HasPred_1) of
@@ -2377,7 +2377,8 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
                 end,
                 Bstr_2 = xar_render_stmts(Body, "ret", 1, Env1, StblTp, Lang, nil),
                 (LocCmt ++ Jsdoc_1 ++ Exp2 ++ "function " ++ FnName ++ TgenBr ++ "(" ++ Pstr ++ "): " ++ RetAnn_1 ++ " {\n" ++ DecS ++ Bstr_2 ++ "}\n\n");
-                false -> CapCmt_1 = xar_render_cap_comment(CapS, "rust"),
+                false -> StblRs = xar_t21_rust_bor_vars(Params, StblTp),
+                CapCmt_1 = xar_render_cap_comment(CapS, "rust"),
                 UniqCmt_1 = xar_render_uniq_comment(UniqAll, "rust"),
                 Pub = case (al_truthy(IsLocal) orelse al_truthy(InTraitImpl)) of
                     true -> "";
@@ -2387,15 +2388,15 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
                     true -> RetTy;
                     false -> "Val"
                 end,
-                ReqS_1 = xar_render_contract_asserts(Reqs, "requires", Env1, StblTp, "rust", nil),
+                ReqS_1 = xar_render_contract_asserts(Reqs, "requires", Env1, StblRs, "rust", nil),
                 Bstr_3 = case (Ens =:= nil orelse Ens =:= []) of
-                    true -> xar_render_stmts(Body, "ret", 1, Env1, StblTp, "rust", nil);
+                    true -> xar_render_stmts(Body, "ret", 1, Env1, StblRs, "rust", nil);
                     false ->
                         ResBind = case al_null(al_cdr(Body)) of
-                            true -> ("    let result = " ++ xar_indent_cont(xar_render_expr(al_car(Body), Env1, StblTp, "rust"), "    ") ++ ";\n");
-                            false -> ("    let result = {\n" ++ xar_render_stmts(Body, "ret", 2, Env1, StblTp, "rust", nil) ++ "    };\n")
+                            true -> ("    let result = " ++ xar_indent_cont(xar_render_expr(al_car(Body), Env1, StblRs, "rust"), "    ") ++ ";\n");
+                            false -> ("    let result = {\n" ++ xar_render_stmts(Body, "ret", 2, Env1, StblRs, "rust", nil) ++ "    };\n")
                         end,
-                        (ResBind ++ xar_render_contract_asserts(Ens, "ensures", EnsEnv, StblTp, "rust", nil) ++ "    result\n")
+                        (ResBind ++ xar_render_contract_asserts(Ens, "ensures", EnsEnv, StblRs, "rust", nil) ++ "    result\n")
                 end,
                 (LocCmt ++ ReqCmt ++ CapCmt_1 ++ UniqCmt_1 ++ Pub ++ "fn " ++ FnName ++ TgenBr ++ "(" ++ Pstr ++ ") -> " ++ RetAnn_2 ++ RsWhere ++ " {\n" ++ DecS ++ ReqS_1 ++ Bstr_3 ++ "}\n\n")
             end

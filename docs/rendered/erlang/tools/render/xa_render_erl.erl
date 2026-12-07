@@ -894,7 +894,7 @@ xar_erl_bind_params_ex(Ps, IsMacro, Env, Stbl, AccN, AccT, AccP, AccU) ->
                     {values, Sym, HasTy, Ty, HasPred, Pred} = xar_split_typed_param(al_car(Ps)),
                     {values, Nm, Env2} = xar_erl_alloc_var(Sym, Env),
                     Tys = case al_truthy(HasTy) of
-                        true -> xar_erl_render_type(Ty, Env, Stbl, nil);
+                        true -> xar_erl_render_type(xar_t21_bor_erase(Ty), Env, Stbl, nil);
                         false -> nil
                     end,
                     NaccP = case al_truthy(HasPred) of

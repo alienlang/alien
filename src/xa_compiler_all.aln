@@ -277580,7 +277580,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       (cond
         ((symbolp v)
          (let* ((vn (str v))
-                (hit (xa-avl-get vn (xa-uq-env-vars env))))
+                (hit (xa-avl-get vn (xa-uq-env-vars env)))
+                (_pchk (xa-borp-chk-setq vn hit kstk)))
            (cond
              ((and (> (xa-uq-env-adepth env) 0)
                    (or (null hit) (< (nth 2 (cdr hit)) (xa-uq-env-adepth env))))
@@ -277653,6 +277654,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
      (if (equal (xa-list-len args) 2)
        (xa-uq-eval-ro-args args env dead uid kstk state)
        (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-shared) kstk) state)))
+    ((and (equal hn "__xa_par_run") (xa-borp-shape-p args))
+     (xa-borp-eval args env dead uid kstk state))
     ((or (equal hn "__xa_par_run") (equal hn "__xa_future"))
      (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-shared) kstk) state))
     (t
@@ -277843,6 +277846,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (let* ((wenv (nth 2 fr))
                 (c (xa-uq-consume-any val wenv dead (nth 3 state))))
            (xa-uq-eval-seq (nth 1 fr) wenv (cdr c) uid (cons (list 'drop-shared wenv) rem) state)))
+        ((eq kind 'par-branch)
+         (xa-borp-cont fr val dead uid rem state))
         ((eq kind 'drop-shared)
          (let ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state))))
            (xa-uq-cont (xa-bor-drop val (xa-nth-safe 2 fr)) (cdr c) uid rem state)))
@@ -279251,6 +279256,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (let ((fr (car rem)))
       (cond
         ((or (eq (car fr) 'let-bnd) (eq (car fr) 'letstar-bnd)) (str (xa-mac-bnd-var (nth 1 fr))))
+        ((eq (car fr) 'par-branch) (cat "par-let branch " (str (nth 1 fr))))
         (t "?")))))
 
 ;; Uniqueness-table update for the cross-unit borrow masks ` ?xb <name>` the linker seeded into `globs`: a callee
@@ -279412,6 +279418,479 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
   (let* ((ut0 (xa-cmod-utbl cmod))
          (ut1 (xa-uq-build-tbl (xa-cmod-xcmfuns cmod) ut0 (xa-cmod-xcmglobs cmod))))
     (if (eq ut1 ut0) cmod (xa-cmod-set-utbl cmod ut1))))
+
+;;; ============================================================================
+;;; Read-Only Borrows Inside Pure `par-let` (Wave-T21 Pillar B)
+;;;
+;;; A `par-let` expands to `(__xa_par_run (__xa_par_vec (lambda () e1) ...))`.
+;;; Because the thunks are compiler-generated, pure, run once and joined before
+;;; `par-let` returns, each top-level `par-let` branch is checked under the
+;;; outer lambda floor from the same pre-`par-let` consumption state: branches
+;;; may read outer `!T` owners and `&T` parameters in borrow positions, while
+;;; returning them (B1), consuming or updating an outer `!T` (B2), assigning
+;;; a global or outer local (B3), or lexically nesting closures/par-let is
+;;; rejected. Under `--acr`, `xa-borp-acr-reject` runs a pure post-preparation
+;;; scan and rejects `par-let` borrows with B4.
+;;; ============================================================================
+
+;; True when `th` is a zero-arg compiler-generated `par-let` thunk `(lambda () body)`.
+(def xa-borp-thunk-p (th)
+  (and (pairp th)
+    (symbolp (car th))
+    (equal (str (car th)) "lambda")
+    (pairp (cdr th))
+    (null (nth 1 th))
+    (pairp (cdr (cdr th)))
+    (null (cdr (cdr (cdr th))))))
+
+;; True when every element of `ths` is a `(lambda () body)` thunk.
+(def xa-borp-thunks-p (ths)
+  (cond
+    ((null ths) t)
+    ((null (pairp ths)) nil)
+    ((xa-borp-thunk-p (car ths)) (xa-borp-thunks-p (cdr ths)))
+    (t nil)))
+
+;; True when `args` of `__xa_par_run` is the compiler-generated shape `((__xa_par_vec (lambda () body) ...))`.
+(def xa-borp-shape-p (args)
+  (and (pairp args)
+    (null (cdr args))
+    (let ((v (car args)))
+      (and (pairp v)
+        (symbolp (car v))
+        (equal (str (car v)) "__xa_par_vec")
+        (pairp (cdr v))
+        (xa-borp-thunks-p (cdr v))))))
+
+;; Extracts the list of branch body expressions from a validated `__xa_par_vec` thunk list.
+(def xa-borp-thunk-bodies (ths acc)
+  (if (null ths)
+    (reverse acc)
+    (xa-borp-thunk-bodies (cdr ths) (cons (nth 2 (car ths)) acc))))
+
+;; True when `kstk` contains an enclosing `par-branch` frame (lexically nested `par-let`).
+(def xa-borp-in-branch-p (kstk)
+  (cond
+    ((null kstk) nil)
+    ((and (pairp (car kstk)) (eq (car (car kstk)) 'par-branch)) t)
+    (t (xa-borp-in-branch-p (cdr kstk)))))
+
+;; Raises one of the exact Pillar B diagnostics (B1, B2, B3, B4) for a branch index or function name.
+(def xa-borp-err (kind ctx vnm)
+  (error
+    (cond
+      ((eq kind 'b1)
+       (cat "Borrow error: par-let branch " (cat (str ctx) (cat " cannot return the borrowed variable " vnm))))
+      ((eq kind 'b2)
+       (cat "Borrow error: par-let branch " (cat (str ctx) (cat " cannot consume or update the outer unique variable " (cat vnm "; par-let branches may only read it")))))
+      ((eq kind 'b3)
+       (cat "Borrow error: par-let branch " (cat (str ctx) (cat " cannot assign the outer variable " vnm))))
+      (t
+       (cat "Borrow error: par-let in " (cat ctx (cat " reads the outer unique variable " (cat vnm ", which is not yet supported under --acr"))))))))
+
+;; Enters a compiler-generated `par-let` under the outer lambda floor, or falls back to closure capture when lexically nested.
+(def xa-borp-eval (args env dead uid kstk state)
+  (if (xa-borp-in-branch-p kstk)
+    (xa-uq-eval-fn-args args 0 nil "__xa_par_run" env dead uid (cons (list 'ret-shared) kstk) state)
+    (let ((bodies (xa-borp-thunk-bodies (cdr (car args)) nil)))
+      (xa-uq-eval (car bodies) nil env dead uid
+        (cons (list 'par-branch 1 (cdr bodies) dead uid env) kstk)
+        state))))
+
+;; Rejects a `par-let` branch result that is a borrowed `ubor` or an outer `!T` owner (`vuid < floor`) with B1.
+(def xa-borp-chk-result (i val floor)
+  (cond
+    ((xa-bor-val-p val) (xa-borp-err 'b1 i (nth 3 val)))
+    ((and (pairp val) (eq (car val) 'uvar) (< (nth 2 val) floor))
+     (xa-borp-err 'b1 i (nth 3 val)))
+    (t t)))
+
+;; Finds the outer variable name bound to `target-uid` in `vars` (or `"?"` if absent).
+(def xa-borp-uid-name (ks vars target-uid)
+  (if (null ks)
+    "?"
+    (let* ((k (car ks))
+           (ent (get vars k)))
+      (if (and (pairp ent) (equal (nth 3 ent) target-uid))
+        k
+        (xa-borp-uid-name (cdr ks) vars target-uid)))))
+
+;; Rejects any outer unique variable (`uid < floor` live before `par-let`) consumed inside branch `i` with B2.
+(def xa-borp-outer-dead (i us stop pre-dead floor env found)
+  (if (or (null us) (eq us stop))
+    (if (null found)
+      t
+      (let ((vars (xa-uq-env-vars env)))
+        (xa-borp-err 'b2 i (xa-borp-uid-name (if (null vars) nil (map-keys vars)) vars found))))
+    (let* ((u (car us))
+           (hit (and (< u floor) (null (xa-uq-dead-has-p u pre-dead)))))
+      (xa-borp-outer-dead i (cdr us) stop pre-dead floor env (if hit u found)))))
+
+;; Continuation for a `par-branch` frame: enforces B1/B2 on branch `i`, then advances to the next branch or exits with `'shared`.
+(def xa-borp-cont (fr val dead uid rem state)
+  (let* ((i (nth 1 fr))
+         (bodies (nth 2 fr))
+         (pre-dead (nth 3 fr))
+         (floor (nth 4 fr))
+         (env (nth 5 fr))
+         (_rchk (xa-borp-chk-result i val floor))
+         (_dchk (xa-borp-outer-dead i (cdr dead) (cdr pre-dead) pre-dead floor env nil)))
+    (if (null bodies)
+      (xa-uq-cont 'shared pre-dead uid rem state)
+      (xa-uq-eval (car bodies) nil env pre-dead uid
+        (cons (list 'par-branch (+ i 1) (cdr bodies) pre-dead uid env) rem)
+        state))))
+
+;; Rejects `__xa_setq` of a global (`hit` nil) or outer local (`vuid < floor`) inside any enclosing `par-branch` with B3.
+(def xa-borp-chk-setq (vn hit kstk)
+  (cond
+    ((null kstk) t)
+    ((and (pairp (car kstk)) (eq (car (car kstk)) 'par-branch))
+     (let* ((fr (car kstk))
+            (i (nth 1 fr))
+            (floor (nth 4 fr)))
+       (if (or (null hit) (< (nth 3 (cdr hit)) floor))
+         (xa-borp-err 'b3 i vn)
+         (xa-borp-chk-setq vn hit (cdr kstk)))))
+    (t (xa-borp-chk-setq vn hit (cdr kstk)))))
+
+;;; ============================================================================
+;;; Pure Post-Preparation ACR `par-let` Borrow Scan (B4)
+;;; ============================================================================
+
+;; Pushes every expression of `xs` paired with `uenv` onto `stk`.
+(def xa-borp-acr-push-all (xs uenv stk)
+  (if (not (pairp xs))
+    stk
+    (xa-borp-acr-push-all (cdr xs) uenv (cons (cons (car xs) uenv) stk))))
+
+;; Pushes every clause expression list of `cond` (`cls`) paired with `uenv` onto `stk`.
+(def xa-borp-acr-push-cond (cls uenv stk)
+  (if (not (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xa-borp-acr-push-cond (cdr cls) uenv (if (pairp cl) (xa-borp-acr-push-all cl uenv stk) stk)))))
+
+;; Pushes every clause body of `case` (`cls`, skipping literal datum heads) paired with `uenv` onto `stk`.
+(def xa-borp-acr-push-case (cls uenv stk)
+  (if (not (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xa-borp-acr-push-case (cdr cls) uenv (if (and (pairp cl) (pairp (cdr cl))) (xa-borp-acr-push-all (cdr cl) uenv stk) stk)))))
+
+;; Shadows every symbol name in `syms` to `val` inside `uenv`.
+(def xa-borp-acr-set-syms (syms val uenv)
+  (if (not (pairp syms))
+    uenv
+    (xa-borp-acr-set-syms (cdr syms) val (xa-sb-put (str (car syms)) val uenv))))
+
+;; Shadows every binder of a `let` binding list to `nil` inside `uenv`.
+(def xa-borp-acr-shadow-bnds (bnds uenv)
+  (if (not (pairp bnds))
+    uenv
+    (let ((b (car bnds)))
+      (xa-borp-acr-shadow-bnds (cdr bnds)
+        (if (pairp b) (xa-sb-put (str (xa-mac-bnd-var b)) nil uenv) uenv)))))
+
+;; Pushes every initializer RHS of a `let` binding list paired with `uenv` onto `stk`.
+(def xa-borp-acr-push-rhss (bnds uenv stk)
+  (if (not (pairp bnds))
+    stk
+    (let ((b (car bnds)))
+      (xa-borp-acr-push-rhss (cdr bnds) uenv
+        (if (and (pairp b) (pairp (cdr b))) (cons (cons (nth 1 b) uenv) stk) stk)))))
+
+;; Last element of a non-empty proper list, or `nil`.
+(def xa-borp-acr-last (xs)
+  (cond
+    ((not (pairp xs)) nil)
+    ((not (pairp (cdr xs))) (car xs))
+    (t (xa-borp-acr-last (cdr xs)))))
+
+;; Pushes the result expression of each `cond` clause onto `stk` for borrow-alias propagation.
+(def xa-borp-acr-bor-cond (cls uenv stk)
+  (if (not (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xa-borp-acr-bor-cond (cdr cls) uenv
+        (if (pairp cl)
+          (cons (cons (if (pairp (cdr cl)) (xa-borp-acr-last (cdr cl)) (car cl)) uenv) stk)
+          stk)))))
+
+;; Pushes the result expression of each `case` clause onto `stk` for borrow-alias propagation.
+(def xa-borp-acr-bor-case (cls uenv stk)
+  (if (not (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xa-borp-acr-bor-case (cdr cls) uenv
+        (if (and (pairp cl) (pairp (cdr cl))) (cons (cons (xa-borp-acr-last (cdr cl)) uenv) stk) stk)))))
+
+;; Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for direct `'bor` aliases).
+(def xa-borp-acr-bor-bnds (bnds base-uenv cur-uenv star-p)
+  (if (not (pairp bnds))
+    cur-uenv
+    (let ((b (car bnds)))
+      (if (not (and (pairp b) (pairp (cdr b))))
+        (xa-borp-acr-bor-bnds (cdr bnds) base-uenv cur-uenv star-p)
+        (let* ((vn (str (xa-mac-bnd-var b)))
+               (rhs (nth 1 b))
+               (lu (if star-p cur-uenv base-uenv))
+               (isb (and (symbolp rhs) (eq (xa-sb-get-val (str rhs) lu) 'bor))))
+          (xa-borp-acr-bor-bnds (cdr bnds) base-uenv (xa-sb-put vn (if isb 'bor nil) cur-uenv) star-p))))))
+
+;; Explicit-stack predicate: true when `expr` can evaluate to a borrowed alias of a `'bor` variable in `uenv`.
+(def xa-borp-acr-bor-stk (stk)
+  (if (null stk)
+    nil
+    (let ((e (car (car stk)))
+          (uenv (cdr (car stk)))
+          (rem (cdr stk)))
+      (cond
+        ((null uenv) (xa-borp-acr-bor-stk rem))
+        ((symbolp e)
+         (if (eq (xa-sb-get-val (str e) uenv) 'bor) t (xa-borp-acr-bor-stk rem)))
+        ((not (and (pairp e) (symbolp (car e)))) (xa-borp-acr-bor-stk rem))
+        (t
+         (let ((hn (str (car e)))
+               (args (cdr e)))
+           (cond
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "lambda") (equal hn "function"))
+              (xa-borp-acr-bor-stk rem))
+             ((equal hn "__xa_uniq")
+              (if (and (pairp args) (null (car args)) (pairp (cdr args)))
+                (xa-borp-acr-bor-stk (cons (cons (nth 1 args) uenv) rem))
+                (xa-borp-acr-bor-stk rem)))
+             ((or (equal hn "progn") (equal hn "with-arena"))
+              (xa-borp-acr-bor-stk (if (pairp args) (cons (cons (xa-borp-acr-last args) uenv) rem) rem)))
+             ((equal hn "if")
+              (let* ((s1 (if (pairp (cdr args)) (cons (cons (nth 1 args) uenv) rem) rem))
+                     (s2 (if (and (pairp (cdr args)) (pairp (cdr (cdr args)))) (cons (cons (nth 2 args) uenv) s1) s1)))
+                (xa-borp-acr-bor-stk s2)))
+             ((equal hn "cond") (xa-borp-acr-bor-stk (xa-borp-acr-bor-cond args uenv rem)))
+             ((equal hn "case")
+              (xa-borp-acr-bor-stk (if (pairp args) (xa-borp-acr-bor-case (cdr args) uenv rem) rem)))
+             ((or (equal hn "and") (equal hn "or"))
+              (xa-borp-acr-bor-stk (xa-borp-acr-push-all args uenv rem)))
+             ((or (equal hn "let") (equal hn "let*"))
+              (if (and (pairp args) (pairp (cdr args)))
+                (let ((u2 (xa-borp-acr-bor-bnds (car args) uenv uenv (equal hn "let*"))))
+                  (xa-borp-acr-bor-stk (cons (cons (xa-borp-acr-last (cdr args)) u2) rem)))
+                (xa-borp-acr-bor-stk rem)))
+             ((equal hn "mv-let")
+              (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+                (let ((u2 (xa-borp-acr-set-syms (xa-pure-param-names (car args) nil) nil uenv)))
+                  (xa-borp-acr-bor-stk (cons (cons (xa-borp-acr-last (cdr (cdr args))) u2) rem)))
+                (xa-borp-acr-bor-stk rem)))
+             (t (xa-borp-acr-bor-stk rem)))))))))
+
+;; True when `rhs` is a `(__xa_uniq non-nil ...)` unique binding wrapper.
+(def xa-borp-acr-uniq-rhs-p (rhs)
+  (and (pairp rhs)
+    (symbolp (car rhs))
+    (equal (str (car rhs)) "__xa_uniq")
+    (pairp (cdr rhs))
+    (not (null (car (cdr rhs))))))
+
+;; Ownership tag (`'uniq`, `'bor`, or `nil`) for a binding initialized by `rhs` under `uenv`.
+(def xa-borp-acr-rhs-tag (rhs uenv)
+  (cond
+    ((xa-borp-acr-uniq-rhs-p rhs) 'uniq)
+    ((and (not (null uenv)) (xa-borp-acr-bor-stk (list (cons rhs uenv)))) 'bor)
+    (t nil)))
+
+;; Builds the post-binding `uenv` for a parallel `let` binding list.
+(def xa-borp-acr-bind-let (bnds outer-uenv cur-uenv)
+  (if (not (pairp bnds))
+    cur-uenv
+    (let ((b (car bnds)))
+      (if (not (pairp b))
+        (xa-borp-acr-bind-let (cdr bnds) outer-uenv cur-uenv)
+        (let* ((vn (str (xa-mac-bnd-var b)))
+               (tag (if (pairp (cdr b)) (xa-borp-acr-rhs-tag (nth 1 b) outer-uenv) nil)))
+          (xa-borp-acr-bind-let (cdr bnds) outer-uenv (xa-sb-put vn tag cur-uenv)))))))
+
+;; Pushes `let*` initializers and body with sequential `uenv` updates (`shadow-only` shadows to `nil` inside thunks).
+(def xa-borp-acr-push-letstar (bnds body uenv stk shadow-only)
+  (if (not (pairp bnds))
+    (xa-borp-acr-push-all body uenv stk)
+    (let ((b (car bnds)))
+      (if (not (pairp b))
+        (xa-borp-acr-push-letstar (cdr bnds) body uenv stk shadow-only)
+        (let* ((vn (str (xa-mac-bnd-var b)))
+               (hasr (pairp (cdr b)))
+               (stk1 (if hasr (cons (cons (nth 1 b) uenv) stk) stk))
+               (tag (if (or shadow-only (null hasr)) nil (xa-borp-acr-rhs-tag (nth 1 b) uenv))))
+          (xa-borp-acr-push-letstar (cdr bnds) body (xa-sb-put vn tag uenv) stk1 shadow-only))))))
+
+;; Explicit-stack scan over a `par-let` thunk body raising B4 on any unshadowed reference to a variable in `uenv`.
+(def xa-borp-acr-thunk-stk (stk fn)
+  (if (null stk)
+    t
+    (let ((e (car (car stk)))
+          (uenv (cdr (car stk)))
+          (rem (cdr stk)))
+      (cond
+        ((null uenv) (xa-borp-acr-thunk-stk rem fn))
+        ((symbolp e)
+         (if (not (null (xa-sb-get-val (str e) uenv)))
+           (xa-borp-err 'b4 fn (str e))
+           (xa-borp-acr-thunk-stk rem fn)))
+        ((not (pairp e)) (xa-borp-acr-thunk-stk rem fn))
+        ((not (symbolp (car e)))
+         (xa-borp-acr-thunk-stk (cons (cons (car e) uenv) (xa-borp-acr-push-all (cdr e) uenv rem)) fn))
+        (t
+         (let ((hn (str (car e)))
+               (args (cdr e)))
+           (cond
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "function"))
+              (xa-borp-acr-thunk-stk rem fn))
+             ((equal hn "__xa_uniq")
+              (xa-borp-acr-thunk-stk (if (and (pairp args) (pairp (cdr args))) (cons (cons (nth 1 args) uenv) rem) rem) fn))
+             ((equal hn "let")
+              (if (and (pairp args) (pairp (cdr args)))
+                (let* ((u2 (xa-borp-acr-shadow-bnds (car args) uenv))
+                       (s1 (xa-borp-acr-push-all (cdr args) u2 rem)))
+                  (xa-borp-acr-thunk-stk (xa-borp-acr-push-rhss (car args) uenv s1) fn))
+                (xa-borp-acr-thunk-stk rem fn)))
+             ((equal hn "let*")
+              (if (and (pairp args) (pairp (cdr args)))
+                (xa-borp-acr-thunk-stk (xa-borp-acr-push-letstar (car args) (cdr args) uenv rem t) fn)
+                (xa-borp-acr-thunk-stk rem fn)))
+             ((equal hn "mv-let")
+              (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+                (let* ((u2 (xa-borp-acr-set-syms (xa-pure-param-names (car args) nil) nil uenv))
+                       (s1 (xa-borp-acr-push-all (cdr (cdr args)) u2 rem)))
+                  (xa-borp-acr-thunk-stk (cons (cons (nth 1 args) uenv) s1) fn))
+                (xa-borp-acr-thunk-stk rem fn)))
+             ((equal hn "lambda")
+              (if (pairp args)
+                (let* ((lh (xa-parse-lambda-hdr args))
+                       (u2 (xa-borp-acr-set-syms (nth 1 lh) nil uenv)))
+                  (xa-borp-acr-thunk-stk (xa-borp-acr-push-all (nth 4 lh) u2 rem) fn))
+                (xa-borp-acr-thunk-stk rem fn)))
+             ((equal hn "case")
+              (if (pairp args)
+                (xa-borp-acr-thunk-stk (cons (cons (car args) uenv) (xa-borp-acr-push-case (cdr args) uenv rem)) fn)
+                (xa-borp-acr-thunk-stk rem fn)))
+             ((equal hn "cond") (xa-borp-acr-thunk-stk (xa-borp-acr-push-cond args uenv rem) fn))
+             ((equal hn "__xa_setq")
+              (let ((_chk (if (and (pairp args) (symbolp (car args)) (not (null (xa-sb-get-val (str (car args)) uenv))))
+                            (xa-borp-err 'b4 fn (str (car args)))
+                            t)))
+                (xa-borp-acr-thunk-stk (if (and (pairp args) (pairp (cdr args))) (cons (cons (nth 1 args) uenv) rem) rem) fn)))
+             ((xa-str-in hn "progn" "with-arena" "__xa_while" "if" "and" "or" "catch-return" "return-val" "values")
+              (xa-borp-acr-thunk-stk (xa-borp-acr-push-all args uenv rem) fn))
+             (t
+              (let ((_hchk (if (and (null (xa-bi-alias-p hn)) (not (null (xa-sb-get-val hn uenv))))
+                             (xa-borp-err 'b4 fn hn)
+                             t)))
+                (xa-borp-acr-thunk-stk (xa-borp-acr-push-all args uenv rem) fn))))))))))
+
+;; Checks every thunk of a `par-let` for references to outer unique/borrowed vars in `uenv`.
+(def xa-borp-acr-chk-thunks (ths uenv fn)
+  (if (or (null ths) (null uenv))
+    t
+    (let ((_ok (xa-borp-acr-thunk-stk (list (cons (nth 2 (car ths)) uenv)) fn)))
+      (xa-borp-acr-chk-thunks (cdr ths) uenv fn))))
+
+;; Explicit-stack walker over a function body or top-level form tracking `!T`/`&T` bindings and checking every `par-let`.
+(def xa-borp-acr-walk (stk fn)
+  (if (null stk)
+    t
+    (let ((e (car (car stk)))
+          (uenv (cdr (car stk)))
+          (rem (cdr stk)))
+      (cond
+        ((not (pairp e)) (xa-borp-acr-walk rem fn))
+        ((not (symbolp (car e)))
+         (xa-borp-acr-walk (cons (cons (car e) uenv) (xa-borp-acr-push-all (cdr e) uenv rem)) fn))
+        (t
+         (let ((hn (str (car e)))
+               (args (cdr e)))
+           (cond
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "function"))
+              (xa-borp-acr-walk rem fn))
+             ((and (equal hn "__xa_par_run") (xa-borp-shape-p args))
+              (let* ((ths (cdr (car args)))
+                     (_chk (xa-borp-acr-chk-thunks ths uenv fn))
+                     (bodies (xa-borp-thunk-bodies ths nil)))
+                (xa-borp-acr-walk (xa-borp-acr-push-all bodies nil rem) fn)))
+             ((equal hn "__xa_uniq")
+              (xa-borp-acr-walk (if (and (pairp args) (pairp (cdr args))) (cons (cons (nth 1 args) uenv) rem) rem) fn))
+             ((equal hn "let")
+              (if (and (pairp args) (pairp (cdr args)))
+                (let* ((u2 (xa-borp-acr-bind-let (car args) uenv uenv))
+                       (s1 (xa-borp-acr-push-all (cdr args) u2 rem)))
+                  (xa-borp-acr-walk (xa-borp-acr-push-rhss (car args) uenv s1) fn))
+                (xa-borp-acr-walk rem fn)))
+             ((equal hn "let*")
+              (if (and (pairp args) (pairp (cdr args)))
+                (xa-borp-acr-walk (xa-borp-acr-push-letstar (car args) (cdr args) uenv rem nil) fn)
+                (xa-borp-acr-walk rem fn)))
+             ((equal hn "mv-let")
+              (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+                (let* ((isb (and (not (null uenv)) (xa-borp-acr-bor-stk (list (cons (nth 1 args) uenv)))))
+                       (u2 (xa-borp-acr-set-syms (xa-pure-param-names (car args) nil) (if isb 'bor nil) uenv))
+                       (s1 (xa-borp-acr-push-all (cdr (cdr args)) u2 rem)))
+                  (xa-borp-acr-walk (cons (cons (nth 1 args) uenv) s1) fn))
+                (xa-borp-acr-walk rem fn)))
+             ((equal hn "lambda")
+              (if (pairp args)
+                (let ((lh (xa-parse-lambda-hdr args)))
+                  (xa-borp-acr-walk (xa-borp-acr-push-all (nth 4 lh) nil rem) fn))
+                (xa-borp-acr-walk rem fn)))
+             ((equal hn "case")
+              (if (pairp args)
+                (xa-borp-acr-walk (cons (cons (car args) uenv) (xa-borp-acr-push-case (cdr args) uenv rem)) fn)
+                (xa-borp-acr-walk rem fn)))
+             ((equal hn "cond") (xa-borp-acr-walk (xa-borp-acr-push-cond args uenv rem) fn))
+             ((equal hn "__xa_setq")
+              (xa-borp-acr-walk (if (and (pairp args) (pairp (cdr args))) (cons (cons (nth 1 args) uenv) rem) rem) fn))
+             (t (xa-borp-acr-walk (xa-borp-acr-push-all args uenv rem) fn)))))))))
+
+;; Seeds a function's `!T` and `&T` parameters into its initial ACR scan environment.
+(def xa-borp-acr-seed-params (params pu uenv)
+  (if (or (not (pairp params)) (not (pairp pu)))
+    uenv
+    (let* ((slot (car pu))
+           (tag (cond ((stringp slot) 'uniq) ((xa-bor-slot-p slot) 'bor) (t nil)))
+           (u1 (if (null tag) uenv (xa-sb-put (str (car params)) tag uenv))))
+      (xa-borp-acr-seed-params (cdr params) (cdr pu) u1))))
+
+;; Scans every function body in `names` for `xa-borp-acr-scan`.
+(def xa-borp-acr-scan-funs (names funs utbl)
+  (if (null names)
+    t
+    (let* ((fn (car names))
+           (frec (xa-sb-get-val fn funs)))
+      (if (or (null frec) (null (nth 3 frec)))
+        (xa-borp-acr-scan-funs (cdr names) funs utbl)
+        (let* ((uhit (xa-uq-utbl-get fn utbl))
+               (pu (if (or (null uhit) (null (cdr uhit))) nil (car (cdr uhit))))
+               (uenv (xa-borp-acr-seed-params (nth 2 frec) pu nil))
+               (_ok (xa-borp-acr-walk (xa-borp-acr-push-all (nth 3 frec) uenv nil) fn)))
+          (xa-borp-acr-scan-funs (cdr names) funs utbl))))))
+
+;; Walks every function body and top-level form of a module for `xa-borp-acr-reject`.
+(def xa-borp-acr-scan (names funs utbl tops)
+  (let ((_ok (xa-borp-acr-scan-funs names funs utbl)))
+    (xa-borp-acr-walk (xa-borp-acr-push-all tops nil nil) "<top-level>")))
+
+;; Pure post-preparation ACR scan rejecting any `par-let` that reads an outer `!T` or `&T` variable with B4.
+;; Fast-skips modules with no unique/borrow signatures or uses; mutates nothing.
+(def xa-borp-acr-reject (mod)
+  (let* ((names (xa-cmod-xcmfunord mod))
+         (funs (xa-cmod-xcmfuns mod))
+         (globs (xa-cmod-xcmglobs mod))
+         (utbl (xa-uq-build-tbl funs (xa-cmod-utbl mod) globs))
+         (tops (xa-cmod-xcmtops mod)))
+    (if (and (null (xa-uq-utbl-nonempty-p utbl))
+             (if (xa-sb-has-p " ?saw_uq_scan" utbl)
+               (null (xa-sb-has-p " ?has_uniq_use" utbl))
+               (and (null (xa-uq-scan-funs-uses-p names funs))
+                    (null (xa-uq-scan-exprs-p tops)))))
+      t
+      (xa-borp-acr-scan names funs utbl tops))))
 
 ;;; xa_comp_effclaim.aln -- Effect-claim polarity predicates of the gradual-cast guards
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
@@ -315485,6 +315964,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;; Prepare forms as xa-acr-front does, then run the fused fast path (fast-p) or the canonical front half on them.
 (def- xa-acr-st-front-run (forms o2-p fast-p) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" t nil t o2-p nil nil t))
+         (_bchk (xa-borp-acr-reject cmod0))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (lm (xa-air-build-fn-lbl-map cmod0 top-fn)))
     (if fast-p
@@ -342812,7 +343292,8 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;; insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
 ;; Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
 (def xa-acr-audit-and-rewrite-mod (lmod cmod0b bclo-refs0 preempt-p)
-  (let* ((_d0 (xa-acr-p-audit-sexp-stk (list (xa-air-mod-data lmod)) "lmod-data"))
+  (let* ((_bchk (if (null cmod0b) t (xa-borp-acr-reject cmod0b)))
+         (_d0 (xa-acr-p-audit-sexp-stk (list (xa-air-mod-data lmod)) "lmod-data"))
          (_d1 (if (null cmod0b)
                 t
                 (xa-acr-p-audit-sexp-stk (list (xa-cmod-xcmdata cmod0b)) "cmod-data")))
@@ -343049,6 +343530,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;; fast-path error; returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
 (def xa-acr-front (forms o2-p preempt-p jit-msg) (!jit !io !try)
   (let* ((cmod00 (xa-air-prep-cmod-opts forms "all" t nil t o2-p nil nil t))
+         (_bchk (xa-borp-acr-reject cmod00))
          (cmod0 (if preempt-p (xa-cmod-with-acr-preempt cmod00) cmod00))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
@@ -343939,6 +344421,7 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
   (if (and (equal caps-str "all") (null contracts) (null dbg))
     (xa-acr-front forms o2-p preempt-p jit-msg)
     (let* ((cmod00 (xa-air-prep-cmod-opts forms caps-str t nil t o2-p contracts nil t))
+           (_bchk (xa-borp-acr-reject cmod00))
            (cmod01 (if (null dbg) cmod00 (xa-cmod-upd cmod00 :dbg dbg)))
            (cmod0 (if preempt-p (xa-cmod-with-acr-preempt cmod01) cmod01))
            (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))

@@ -219,7 +219,13 @@ def xar_t15_witness_raw(trait, patterns) -> str:
 
 # Identify record type syntax before generic application handling or uniqueness erasure.
 def xar_t15_record_p(ty) -> bool:
-    return (pairp(ty) and (al_eq(head(ty), sym("record")) or al_eq(head(ty), sym("!record"))))
+    return (
+        pairp(ty) and
+        (
+            al_eq(head(ty), sym("record")) or
+            (al_eq(head(ty), sym("!record")) or al_eq(head(ty), sym("&record")))
+        )
+    )
 
 # Distinguish an optional field from a required field whose value can be nil.
 def xar_t15_record_optional_p(f) -> bool:

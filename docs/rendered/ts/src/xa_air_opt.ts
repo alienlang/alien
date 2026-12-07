@@ -3550,14 +3550,15 @@ export function xaAirOptLFminmaxFn(fn: unknown): unknown {
   }
 }
 
-/** Increments predecessor counts in `pm` for every `blk-ref` or `sw-arm` operand in `args`. */
+/** Counts incoming edges into `pm` for every `blk-ref` operand in `args`, including the target each `sw-arm` wraps. */
 export function xaAirOptLDpCountOps(args: unknown, blkidx: unknown, pm: unknown): unknown {
   if ((!pairp(args))) {
     return pm;
   } else {
     const o = head(args);
     const tag = xaAirVOpTag(o);
-    const tname = (al_eq(tag, sym("blk-ref")) ? xaAirVOpArg1(o) : (al_eq(tag, sym("sw-arm")) ? xaAirVOpArg2(o) : null));
+    const bref = (al_eq(tag, sym("sw-arm")) ? xaAirVOpArg2(o) : o);
+    const tname = ((pairp(bref) && al_eq(xaAirVOpTag(bref), sym("blk-ref"))) ? xaAirVOpArg1(bref) : null);
     const tid = ((tname === null) ? null : (blkidx.get(tname) ?? null));
     return xaAirOptLDpCountOps(tail(args), blkidx, (
       (tid === null)

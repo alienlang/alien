@@ -292,13 +292,14 @@ func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, d
 	}()
 	capCmt := func() any { if (capS == nil) { return "" }; return alCat("% !caps: ", xarSanitizeComment(capS, nil), "\n") }()
 	uniqCmt := func() any { if (uniqAll == nil) { return "" }; return alCat("% !unique: ", xarSanitizeComment(stringJoin(uniqAll, ", "), nil), "\n") }()
+	borCmt := xarT21BorComment(params, pnames, "% &borrow: ")
 	decS := xarErlRenderDecreases(decs, env1, stblTp, nil)
 	reqLines, u1 := xarErlRenderAsserts(reqs, "requires", env1, stblTp, nil)
 	env2 := xarErlEnvWithUsed(env1, u1)
 	reqPfx := func() any { if (reqLines == nil) { return "" }; return alCat(stringJoin(reqLines, ",\n"), ",\n") }()
 	if (ens == nil) {
 		bstr, _ := xarErlRenderBody(body, env2, stblTp, true, 1)
-		return alCat(ann, doc, locCmt, capCmt, uniqCmt, reqCmt, specCmt, fnName, "(", stringJoin(pnames, ", "), ") ->\n", decS, reqPfx, "    ", bstr, ".\n\n")
+		return alCat(ann, doc, locCmt, capCmt, uniqCmt, borCmt, reqCmt, specCmt, fnName, "(", stringJoin(pnames, ", "), ") ->\n", decS, reqPfx, "    ", bstr, ".\n\n")
 	} else {
 		rvar, env3 := xarErlFreshTmp("Result", env2)
 		bstr, u2 := xarErlRenderBody(body, env3, stblTp, nil, 1)
@@ -313,7 +314,7 @@ func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, d
 			xarErlEnvVars(env3),
 		)
 		ensLines, _ := xarErlRenderAsserts(ens, "ensures", ensEnv, stblTp, nil)
-		return alCat(ann, doc, locCmt, capCmt, uniqCmt, reqCmt, specCmt, fnName, "(", stringJoin(pnames, ", "), ") ->\n", decS, reqPfx, "    ", rvar, " = ", bstr, ",\n", stringJoin(ensLines, ",\n"), ",\n", "    ", rvar, ".\n\n")
+		return alCat(ann, doc, locCmt, capCmt, uniqCmt, borCmt, reqCmt, specCmt, fnName, "(", stringJoin(pnames, ", "), ") ->\n", decS, reqPfx, "    ", rvar, " = ", bstr, ",\n", stringJoin(ensLines, ",\n"), ",\n", "    ", rvar, ".\n\n")
 	}
 }
 
