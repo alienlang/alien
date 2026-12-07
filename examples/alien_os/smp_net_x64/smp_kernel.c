@@ -1,0 +1,968 @@
+/* AlienOS SMP + VirtIO-Net guest kernel: freestanding x86-64 platform glue. Per-CPU GDT/TSS/IST stacks
+ * and GS_BASE, INIT-SIPI-SIPI AP bring-up, the serial shell and the domain address spaces live here.
+ * Scheduling decisions, context save/restore, LAPIC timer/EOI/IPI writes, PTE updates, the TLB shootdown
+ * protocol, the virtio-net driver and the network stack run in the leaves (Typed Alien-S, or the C -O3
+ * twin in net_c.c for the comparison build). */
+#include <stddef.h>
+#include <stdint.h>
+
+#include "smp_net.h"
+
+typedef int64_t i64;
+typedef uint64_t u64;
+typedef uint32_t u32;
+typedef uint16_t u16;
+typedef uint8_t u8;
+
+/* ---- Leaves: slices are (pointer, byte length) pairs ---- */
+extern i64 vnet_init(void *mmio, i64 mn, void *net, i64 nl);
+extern i64 net_poll(void *mmio, i64 mn, void *net, i64 nl, i64 budget);
+extern i64 vnet_reset(void *mmio, i64 mn);
+extern i64 csum_add(const void *net, i64 nl, i64 off, i64 n, i64 acc);
+extern i64 csum_fold(i64 s);
+extern i64 sched_tick(void *st, i64 sn, void *f, i64 fn, i64 cpu);
+extern i64 sched_fault(void *st, i64 sn, void *f, i64 fn, i64 cpu, i64 vec);
+extern i64 lapic_eoi(void *l, i64 ln);
+extern i64 lapic_timer(void *l, i64 ln, i64 lvt, i64 count);
+extern i64 ipi_send(void *l, i64 ln, i64 apic, i64 icr);
+extern i64 tlb_unmap(void *pt, i64 pn, i64 va);
+extern i64 tlb_map(void *pt, i64 pn, i64 va, i64 pte);
+extern i64 tlb_shoot(void *mb, i64 mn, void *l, i64 ln, i64 mask, i64 va);
+extern i64 tlb_wait(const void *mb, i64 mn, i64 mask, i64 seq, i64 limit);
+extern i64 tlb_ack(void *mb, i64 mn, void *l, i64 ln, i64 cpu, i64 seq);
+extern i64 pte_encode(i64 phys, i64 flags, i64 nx);
+extern i64 obj_init(void *objs, i64 on, i64 id, i64 owner, i64 kind);
+extern i64 obj_revoke_all(void *objs, i64 on, i64 id);
+extern i64 cap_mint(void *caps, i64 cn, const void *objs, i64 on, i64 slot_obj, i64 rights);
+extern i64 cap_check(const void *caps, i64 cn, const void *objs, i64 on, i64 slot, i64 req);
+extern i64 cap_revoke_slot(void *caps, i64 cn, i64 slot);
+extern const char smp_leaves_name[];
+
+/* ---- Assembly ---- */
+extern void isr_0(void), isr_1(void), isr_2(void), isr_3(void), isr_4(void), isr_5(void), isr_6(void);
+extern void isr_7(void), isr_8(void), isr_9(void), isr_10(void), isr_11(void), isr_12(void), isr_13(void);
+extern void isr_14(void), isr_15(void), isr_16(void), isr_17(void), isr_18(void), isr_19(void), isr_20(void);
+extern void isr_21(void), isr_48(void), isr_64(void), isr_65(void), isr_255(void), isr_other(void);
+extern u8 u_spin[], u_count[], u_probe[], user_code_start[], ap_tramp_start[];
+extern u64 kernel_pml4[512], kernel_pdpt[512];
+extern u32 boot_info;
+extern u8 __image_end[];
+
+#define LAPIC ((void *)(uintptr_t)G_LAPIC)
+#define LAPIC_LEN 4096
+#define VNET ((void *)(uintptr_t)G_VNET_MMIO)
+#define NETP ((u8 *)(uintptr_t)G_NET)
+#define LEAVES_LO 0x400000u
+#define LEAVES_HI 0x500000u
+#define DOM_BYTES 0x8000u
+#define SHARED_FRAME (G_DOM_POOL + ST_ND * DOM_BYTES)
+#define PROBE_MAGIC 0x5a5a5a5a5a5a5a5aull
+#define KIND_SPIN 1
+#define KIND_COUNT 2
+#define KIND_PROBE 3
+#define LVT_MASKED 0x10000u
+#define LVT_PERIODIC 0x20000u
+#define UVA(sym) (U_CODE + (u64)((sym) - user_code_start))
+
+struct __attribute__((packed)) tss64 {
+    u32 reserved0;
+    u64 rsp[3], reserved1, ist[7], reserved2;
+    u16 reserved3, iomap;
+};
+struct __attribute__((packed)) gate64 {
+    u16 lo, selector;
+    u8 ist, type;
+    u16 mid;
+    u32 hi, reserved;
+};
+struct __attribute__((packed)) table_ptr {
+    u16 limit;
+    u64 base;
+};
+struct hvm_start_info {
+    u32 magic, version, flags, nr_modules;
+    u64 modlist_paddr, cmdline_paddr, rsdp_paddr, memmap_paddr;
+    u32 memmap_entries, reserved;
+};
+/* GS_BASE points here; gs:0 is the self pointer and gs:8 the CPU index. */
+struct percpu {
+    struct percpu *self;
+    u64 cpu, apic, cr3;
+    volatile u64 online, timer_on, stopped, gs_ok, seen_cmd;
+    u64 tick_cycles, ticks, shoot_ipis, faults, kicks;
+} __attribute__((aligned(64)));
+
+_Static_assert(sizeof(struct tss64) == 104, "x86 TSS layout");
+_Static_assert(sizeof(struct gate64) == 16, "x86 IDT gate layout");
+
+static struct percpu percpu[MAX_CPUS];
+static _Alignas(16) u64 gdt[MAX_CPUS][8];
+static _Alignas(16) struct tss64 tss[MAX_CPUS];
+static _Alignas(16) struct gate64 idt[256];
+static _Alignas(16) u8 rsp0_stacks[MAX_CPUS][16384];
+static _Alignas(16) u8 irq_stacks[MAX_CPUS][8192];
+static _Alignas(16) u8 df_stacks[MAX_CPUS][4096];
+static _Alignas(64) u8 st[ST_LEN];
+static _Alignas(64) u8 mbox[MBOX_LEN];
+static _Alignas(16) u8 mem_caps[8 * 32], mem_objs[8 * 16];
+static volatile u32 sched_lock, print_lock;
+static volatile u64 sched_deadline, sched_cmd, sched_count;
+static u64 tsc_khz, lapic_khz, ncpu_req, ncpu, net_ok;
+static i64 net_rc;
+
+/* ---- Small freestanding helpers ---- */
+void *memset(void *dst, int byte, size_t len) {
+    void *d = dst;
+    __asm__ volatile("rep stosb" : "+D"(d), "+c"(len) : "a"((u8)byte) : "memory");
+    return dst;
+}
+void *memcpy(void *dst, const void *src, size_t len) {
+    void *d = dst;
+    __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(len) : : "memory");
+    return dst;
+}
+static inline void out8(u16 port, u8 v) { __asm__ volatile("outb %0,%1" : : "a"(v), "Nd"(port)); }
+static inline void out16(u16 port, u16 v) { __asm__ volatile("outw %0,%1" : : "a"(v), "Nd"(port)); }
+static inline u8 in8(u16 port) {
+    u8 v;
+    __asm__ volatile("inb %1,%0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+static inline u64 rdtsc(void) {
+    u32 lo, hi;
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+    return ((u64)hi << 32) | lo;
+}
+static inline void pause(void) { __asm__ volatile("pause" ::: "memory"); }
+static inline void wrmsr(u32 msr, u64 v) {
+    __asm__ volatile("wrmsr" : : "c"(msr), "a"((u32)v), "d"((u32)(v >> 32)));
+}
+static inline u64 read_cr2(void) {
+    u64 v;
+    __asm__ volatile("mov %%cr2, %0" : "=r"(v));
+    return v;
+}
+static inline void write_cr3(u64 v) { __asm__ volatile("mov %0, %%cr3" : : "r"(v) : "memory"); }
+static inline void invlpg(u64 va) { __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory"); }
+static inline unsigned cpu_id(void) {
+    u64 c;
+    __asm__ volatile("mov %%gs:8, %0" : "=r"(c));
+    return (unsigned)c;
+}
+static inline u32 lapic_read(u32 off) { return *(volatile u32 *)(uintptr_t)(G_LAPIC + off); }
+static inline void lapic_write(u32 off, u32 v) { *(volatile u32 *)(uintptr_t)(G_LAPIC + off) = v; }
+static void spin_lock(volatile u32 *l) {
+    while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE))
+        while (*l) pause();
+}
+static void spin_unlock(volatile u32 *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
+static u64 g64(const u8 *p, u64 off) {
+    u64 v;
+    memcpy(&v, p + off, 8);
+    return v;
+}
+static u32 g32(const u8 *p, u64 off) {
+    u32 v;
+    memcpy(&v, p + off, 4);
+    return v;
+}
+static void p64(u8 *p, u64 off, u64 v) { memcpy(p + off, &v, 8); }
+static void p32(u8 *p, u64 off, u32 v) { memcpy(p + off, &v, 4); }
+static void p16(u8 *p, u64 off, u16 v) { memcpy(p + off, &v, 2); }
+static u64 vread64(const u8 *p, u64 off) { return *(const volatile u64 *)(p + off); }
+
+/* ---- Polled COM1 ---- */
+static void uart_init(void) {
+    out8(0x3f9, 0);
+    out8(0x3fb, 0x80);
+    out8(0x3f8, 1);
+    out8(0x3f9, 0);
+    out8(0x3fb, 3);
+    out8(0x3fa, 7);
+    out8(0x3fc, 3);
+}
+static void uart_write(const char *s, size_t n) {
+    while (n) {
+        size_t c = n > 16 ? 16 : n;
+        n -= c;
+        while (!(in8(0x3fd) & 0x20)) pause();
+        __asm__ volatile("rep outsb" : "+S"(s), "+c"(c) : "d"((u16)0x3f8) : "memory");
+    }
+}
+static void print(const char *s) {
+    size_t n = 0;
+    while (s[n]) ++n;
+    uart_write(s, n);
+}
+static void num(u64 v) {
+    char d[20];
+    size_t i = sizeof d;
+    do {
+        d[--i] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    uart_write(d + i, sizeof d - i);
+}
+static void snum(i64 v) {
+    if (v < 0) {
+        print("-");
+        num(0 - (u64)v);
+    } else num((u64)v);
+}
+static void hex(u64 v) {
+    char d[18] = "0x";
+    for (int i = 0; i < 16; ++i) d[2 + i] = "0123456789abcdef"[(v >> (60 - 4 * i)) & 15];
+    uart_write(d, 18);
+}
+static void kv(const char *k, u64 v) {
+    print(" ");
+    print(k);
+    print("=");
+    num(v);
+}
+static u8 uart_get(void) {
+    while (!(in8(0x3fd) & 1)) pause();
+    return in8(0x3f8);
+}
+static int readline(char *line, size_t cap) {
+    size_t n = 0;
+    int over = 0;
+    for (;;) {
+        u8 ch = uart_get();
+        if (ch == '\n' || ch == '\r') break;
+        if (ch >= ' ' && ch <= '~') {
+            if (n + 1 < cap) line[n++] = (char)ch;
+            else over = 1;
+        }
+    }
+    line[n] = 0;
+    return !over;
+}
+static _Noreturn void poweroff(int failure) {
+    while (!(in8(0x3fd) & 0x40)) pause();
+    out16(0x604, failure ? 0x2001 : 0x2000);
+    for (;;) __asm__ volatile("cli; hlt");
+}
+static _Noreturn void panic(const char *why) {
+    spin_lock(&print_lock);
+    print("kernel panic: ");
+    print(why);
+    print("\n");
+    poweroff(1);
+}
+static void delay_us(u64 us) {
+    u64 t0 = rdtsc(), n = tsc_khz * us / 1000;
+    while (rdtsc() - t0 < n) pause();
+}
+
+/* ---- Per-CPU descriptor tables, GS_BASE and LAPIC ---- */
+static void set_gate(unsigned v, void (*isr)(void), u8 ist) {
+    u64 a = (u64)(uintptr_t)isr;
+    idt[v] = (struct gate64){(u16)a, KSEL_CODE, ist, 0x8e, (u16)(a >> 16), (u32)(a >> 32), 0};
+}
+static void idt_init(void) {
+    static void (*const exc[22])(void) = {isr_0,  isr_1,  isr_2,  isr_3,  isr_4,  isr_5,  isr_6,  isr_7,
+                                          isr_8,  isr_9,  isr_10, isr_11, isr_12, isr_13, isr_14, isr_15,
+                                          isr_16, isr_17, isr_18, isr_19, isr_20, isr_21};
+    for (unsigned v = 0; v < 256; ++v) set_gate(v, isr_other, 0);
+    for (unsigned v = 0; v < 22; ++v) set_gate(v, exc[v], 0);
+    set_gate(2, isr_2, 1);
+    set_gate(8, isr_8, 1);
+    /* Timer, shootdown and kick share IST2: interrupt gates never nest them on one CPU. */
+    set_gate(VEC_TIMER, isr_48, 2);
+    set_gate(VEC_SHOOT, isr_64, 2);
+    set_gate(VEC_KICK, isr_65, 2);
+    set_gate(VEC_SPURIOUS, isr_255, 2);
+}
+static void cpu_init(unsigned c) {
+    struct percpu *p = &percpu[c];
+    struct tss64 *t = &tss[c];
+    u64 base = (u64)(uintptr_t)t;
+    p->self = p;
+    p->cpu = c;
+    p->apic = lapic_read(0x20) >> 24;
+    p->cr3 = (u64)(uintptr_t)kernel_pml4;
+    memset(t, 0, sizeof *t);
+    t->rsp[0] = (u64)(uintptr_t)(rsp0_stacks[c] + sizeof rsp0_stacks[c]);
+    t->ist[0] = (u64)(uintptr_t)(df_stacks[c] + sizeof df_stacks[c]);
+    t->ist[1] = (u64)(uintptr_t)(irq_stacks[c] + sizeof irq_stacks[c]);
+    t->iomap = sizeof *t;
+    u64 *g = gdt[c];
+    g[0] = 0;
+    g[1] = 0x00cf9a000000ffffull;
+    g[2] = 0x00cf92000000ffffull;
+    g[3] = 0x00af9a000000ffffull;
+    g[4] = 0x00cff2000000ffffull;
+    g[5] = 0x00affa000000ffffull;
+    g[6] = (sizeof *t - 1) | ((base & 0xffffffull) << 16) | 0x890000000000ull | ((base & 0xff000000ull) << 32);
+    g[7] = base >> 32;
+    const struct table_ptr gdtr = {sizeof gdt[c] - 1, (u64)(uintptr_t)g};
+    const struct table_ptr idtr = {sizeof idt - 1, (u64)(uintptr_t)idt};
+    __asm__ volatile("lgdt %0\n\t"
+                     "pushq $0x18\n\t"
+                     "leaq 1f(%%rip), %%rax\n\t"
+                     "pushq %%rax\n\t"
+                     "lretq\n"
+                     "1:\n\t"
+                     "mov $0x10, %%eax\n\t"
+                     "mov %%eax, %%ds\n\t"
+                     "mov %%eax, %%es\n\t"
+                     "mov %%eax, %%ss\n\t"
+                     "ltr %w1\n\t"
+                     "lidt %2"
+                     :
+                     : "m"(gdtr), "r"(0x30), "m"(idtr)
+                     : "rax", "memory");
+    wrmsr(0xc0000101, (u64)(uintptr_t)p); /* IA32_GS_BASE */
+    wrmsr(0xc0000102, 0);                 /* IA32_KERNEL_GS_BASE: the Ring-3 GS base */
+    u64 self, idx;
+    __asm__ volatile("mov %%gs:0, %0; mov %%gs:8, %1" : "=r"(self), "=r"(idx));
+    p->gs_ok = self == (u64)(uintptr_t)p && idx == c;
+    lapic_write(0x80, 0);
+    lapic_write(0xf0, 0x100 | VEC_SPURIOUS);
+    lapic_write(0x350, LVT_MASKED);
+    lapic_write(0x360, LVT_MASKED);
+    lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0);
+}
+
+/* ---- Boot parameters, LAPIC calibration and AP bring-up ---- */
+static u64 cmdline_value(const char *s, const char *key) {
+    for (const char *p = s; *p; ++p) {
+        const char *a = p, *k = key;
+        while (*k && *a == *k) ++a, ++k;
+        if (*k == 0 && *a == '=' && (p == s || p[-1] == ' ')) {
+            u64 v = 0;
+            for (++a; *a >= '0' && *a <= '9'; ++a) v = v * 10 + (u64)(*a - '0');
+            return v;
+        }
+    }
+    return 0;
+}
+static void parse_boot(void) {
+    const struct hvm_start_info *si = (const void *)(uintptr_t)boot_info;
+    if (si->magic != 0x336ec578u || si->cmdline_paddr == 0 || si->cmdline_paddr >= G_PVH_END)
+        panic("PVH start_info without a command line");
+    const char *cmd = (const char *)(uintptr_t)si->cmdline_paddr;
+    tsc_khz = cmdline_value(cmd, "tsc_khz");
+    ncpu_req = cmdline_value(cmd, "cpus");
+    if (tsc_khz < 100000 || ncpu_req < 1 || ncpu_req > MAX_CPUS) panic("bad cpus= or tsc_khz= boot parameter");
+}
+static void lapic_calibrate(void) {
+    lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0xffffffff);
+    u64 t0 = rdtsc();
+    while (rdtsc() - t0 < tsc_khz * 2) pause();
+    lapic_khz = (0xffffffffu - lapic_read(0x390)) / 2;
+    lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0);
+    if (lapic_khz < 1000) panic("LAPIC timer did not count");
+}
+static int wait_online(unsigned c, u64 ms) {
+    u64 t0 = rdtsc();
+    while (!__atomic_load_n(&percpu[c].online, __ATOMIC_ACQUIRE))
+        if (rdtsc() - t0 > ms * tsc_khz) return 0;
+    return 1;
+}
+static void smp_boot(void) {
+    ncpu = 1;
+    mbox[MB_APIC] = (u8)percpu[0].apic;
+    for (unsigned c = 1; c < ncpu_req; ++c) {
+        mbox[MB_APIC + c] = (u8)c;
+        /* MultiProcessor Specification timing: 10 ms after INIT, 200 us after each SIPI (KVM needs less). */
+        if (ipi_send(LAPIC, LAPIC_LEN, c, 0x4500) != 0) panic("INIT IPI");
+        delay_us(10000);
+        u64 sipi = 0x4600 | (G_AP_TRAMP >> 12);
+        if (ipi_send(LAPIC, LAPIC_LEN, c, (i64)sipi) != 0) panic("SIPI");
+        delay_us(200);
+        if (!wait_online(c, 200)) {
+            if (ipi_send(LAPIC, LAPIC_LEN, c, (i64)sipi) != 0 || !wait_online(c, 1000)) panic("AP did not start");
+        }
+        if (percpu[c].apic != c) panic("unexpected AP APIC id");
+        ++ncpu;
+    }
+}
+
+/* ---- Scheduler glue ---- */
+static u64 dom_cr3(i64 d) { return g64(st, ST_DOM(d) + D_CR3); }
+static void switch_cr3(struct percpu *p, u64 cr3) {
+    if (p->cr3 != cr3) {
+        write_cr3(cr3);
+        p->cr3 = cr3;
+    }
+}
+static void stop_timer_if_idle(struct percpu *p, i64 next) {
+    if (next == -1 && g64(st, ST_STOP) != 0 && p->timer_on) {
+        lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0);
+        p->timer_on = 0;
+        p->stopped = 1;
+    }
+}
+static void timer_tick(u64 *f, int eoi) {
+    u64 t0 = rdtsc();
+    unsigned c = cpu_id();
+    struct percpu *p = &percpu[c];
+    if (c == 0 && sched_deadline && t0 >= sched_deadline) {
+        sched_deadline = 0;
+        p64(st, ST_STOP, 1);
+    }
+    spin_lock(&sched_lock);
+    i64 next = sched_tick(st, ST_LEN, f, CTX_BYTES, c);
+    u64 cr3 = next >= 0 ? dom_cr3(next) : (u64)(uintptr_t)kernel_pml4;
+    spin_unlock(&sched_lock);
+    if (next < -1) panic("sched_tick rejected the scheduler table");
+    stop_timer_if_idle(p, next);
+    switch_cr3(p, cr3);
+    if (eoi) lapic_eoi(LAPIC, LAPIC_LEN);
+    p->tick_cycles += rdtsc() - t0;
+    ++p->ticks;
+}
+static void domain_fault(u64 *f, u64 vec) {
+    unsigned c = cpu_id();
+    struct percpu *p = &percpu[c];
+    u64 cr2 = read_cr2();
+    spin_lock(&sched_lock);
+    p64(st, ST_CPU(c) + P_CR2, cr2);
+    i64 next = sched_fault(st, ST_LEN, f, CTX_BYTES, c, (i64)vec);
+    u64 cr3 = next >= 0 ? dom_cr3(next) : (u64)(uintptr_t)kernel_pml4;
+    spin_unlock(&sched_lock);
+    if (next < -1) panic("sched_fault rejected the fault");
+    ++p->faults;
+    stop_timer_if_idle(p, next);
+    switch_cr3(p, cr3);
+}
+/* Shootdown IPI: capture the request sequence first (acquire), then its address, flush, and acknowledge exactly
+ * that sequence, so an acknowledgement can never cover an address this CPU has not flushed. */
+static void shoot_ipi(void) {
+    unsigned c = cpu_id();
+    u64 seq = __atomic_load_n((const volatile u64 *)(mbox + MB_SEQ), __ATOMIC_ACQUIRE);
+    invlpg(__atomic_load_n((const volatile u64 *)(mbox + MB_VA), __ATOMIC_ACQUIRE));
+    ++percpu[c].shoot_ipis;
+    tlb_ack(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, c, (i64)seq);
+}
+static _Noreturn void kernel_trap(const u64 *f) {
+    spin_lock(&print_lock);
+    u64 rip = f[F_RIP];
+    print("kernel panic: trap vector=");
+    num(f[F_VEC]);
+    print(" error=");
+    num(f[F_ERR]);
+    print(" rip=");
+    hex(rip);
+    print(" cr2=");
+    hex(read_cr2());
+    print(" cpu=");
+    num(cpu_id());
+    if (f[F_VEC] == 6 && rip >= LEAVES_LO && rip < LEAVES_HI) print(" (Alien-S bounds trap)");
+    print("\n");
+    poweroff(1);
+}
+void trap_dispatch(u64 *f) {
+    u64 vec = f[F_VEC];
+    if (vec == VEC_TIMER) timer_tick(f, 1);
+    else if (vec == VEC_SHOOT) shoot_ipi();
+    else if (vec == VEC_KICK) {
+        ++percpu[cpu_id()].kicks;
+        lapic_eoi(LAPIC, LAPIC_LEN);
+        if (percpu[cpu_id()].timer_on) timer_tick(f, 0);
+    } else if (vec == VEC_SPURIOUS) {
+    } else if (vec < 32 && (f[F_CS] & 3) == 3) domain_fault(f, vec);
+    else kernel_trap(f);
+}
+static void start_timer(struct percpu *p, u64 count) {
+    p->stopped = 0;
+    p->timer_on = 1;
+    lapic_timer(LAPIC, LAPIC_LEN, LVT_PERIODIC | VEC_TIMER, (i64)count);
+}
+/* Idle loop of every AP: wakes on IPIs, starts its own LAPIC timer when the BSP posts a new command. */
+static _Noreturn void ap_idle(struct percpu *p) {
+    for (;;) {
+        __asm__ volatile("sti; hlt; cli" ::: "memory");
+        u64 cmd = __atomic_load_n(&sched_cmd, __ATOMIC_ACQUIRE); /* pairs with start_aps' release store */
+        if (cmd != p->seen_cmd) {
+            p->seen_cmd = cmd;
+            if ((cmd & 1) && (sched_count >> 32 & (1ull << p->cpu))) start_timer(p, sched_count & 0xffffffffu);
+        }
+    }
+}
+_Noreturn void ap_main(u64 apic) {
+    if (apic == 0 || apic >= MAX_CPUS) panic("AP APIC id out of range");
+    cpu_init((unsigned)apic);
+    __atomic_store_n(&percpu[apic].online, 1, __ATOMIC_RELEASE);
+    ap_idle(&percpu[apic]);
+}
+
+/* ---- Domains: per-domain PML4/PDPT/PD/PT with the shared supervisor kernel half ---- */
+static u8 *dom_base(unsigned d) { return (u8 *)(uintptr_t)(G_DOM_POOL + (u64)d * DOM_BYTES); }
+static u8 *dom_pt(unsigned d) { return dom_base(d) + 0x3000; }
+static u8 *dom_data(unsigned d) { return dom_base(d) + 0x4000; }
+static void dom_ctx(unsigned d, u8 *entry) {
+    u8 *c = st + ST_DOM(d) + D_CTX;
+    memset(c, 0, CTX_BYTES);
+    p64(c, 8 * F_RIP, UVA(entry));
+    p64(c, 8 * F_CS, USEL_CODE);
+    p64(c, 8 * F_RFLAGS, 0x202);
+    p64(c, 8 * F_RSP, U_DATA + 4096);
+    p64(c, 8 * F_SS, USEL_DATA);
+}
+static void dom_create(unsigned d, unsigned kind, u32 aff) {
+    u8 *b = dom_base(d);
+    memset(b, 0, 0x5000);
+    u64 pml4 = (u64)(uintptr_t)b;
+    p64(b, 0, (pml4 + 0x1000) | 7);
+    p64(b, 0x1000, kernel_pdpt[0]);
+    p64(b, 0x1008, (pml4 + 0x2000) | 7);
+    p64(b, 0x1018, kernel_pdpt[3]);
+    p64(b, 0x2000, (pml4 + 0x3000) | 7);
+    p64(dom_pt(d), 0, (u64)pte_encode((i64)(uintptr_t)user_code_start, 0x5, 0));
+    p64(dom_pt(d), 16, (u64)pte_encode((i64)(uintptr_t)dom_data(d), 0x7, 1));
+    u8 *e = st + ST_DOM(d);
+    memset(e, 0, 80);
+    p32(e, D_STATE, DS_RUNNABLE);
+    p32(e, D_AFF, aff);
+    p32(e, D_KIND, kind);
+    p64(e, D_CR3, pml4);
+    dom_ctx(d, kind == KIND_SPIN ? u_spin : kind == KIND_PROBE ? u_probe : u_count);
+}
+static void st_reset(void) {
+    memset(st, 0, sizeof st);
+    for (unsigned c = 0; c < MAX_CPUS; ++c) {
+        p64(st, ST_CPU(c) + P_CUR, (u64)-1);
+        p64(st, ST_CPU(c) + P_LAST, (u64)-1);
+        percpu[c].ticks = percpu[c].tick_cycles = percpu[c].faults = percpu[c].shoot_ipis = 0;
+    }
+}
+/* Posts a timer start to the APs in `mask` (each programs its own LAPIC) and kicks them out of HLT. */
+static void start_aps(u32 mask, u64 count) {
+    sched_count = ((u64)mask << 32) | count;
+    __atomic_store_n(&sched_cmd, (sched_cmd | 1) + 2, __ATOMIC_RELEASE);
+    for (unsigned c = 1; c < ncpu; ++c)
+        if (mask & (1u << c)) ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK);
+}
+static int wait_stopped(u32 mask, u64 ms) {
+    u64 t0 = rdtsc();
+    for (unsigned c = 0; c < ncpu; ++c) {
+        if (!(mask & (1u << c))) continue;
+        while (!percpu[c].stopped || percpu[c].timer_on) {
+            if (c) ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK);
+            delay_us(50);
+            if (rdtsc() - t0 > ms * tsc_khz) return 0;
+        }
+    }
+    return 1;
+}
+
+/* ---- Shell commands ---- */
+static void cmd_smp(void) {
+    print("smp cpus=");
+    num(ncpu);
+    for (unsigned c = 0; c < ncpu; ++c) {
+        print(c ? "," : " apic=");
+        num(percpu[c].apic);
+    }
+    for (unsigned c = 0; c < ncpu; ++c) {
+        print(c ? "," : " gs=");
+        print(percpu[c].gs_ok ? "ok" : "bad");
+    }
+    print("\n");
+}
+
+/* Preemptive round robin: domain 0 spins forever on vCPU 0; odd counters share vCPU 0, even ones float. */
+static void cmd_sched(u64 ms, u64 ncount, u64 quantum_us) {
+    if (ncount > ST_ND - 1 || ms == 0 || ms > 60000 || quantum_us < 50 || quantum_us > 100000) {
+        print("error: usage: sched <ms 1..60000> <counters 0..15> <quantum_us 50..100000>\n");
+        return;
+    }
+    u32 all = (1u << ncpu) - 1;
+    st_reset();
+    dom_create(0, KIND_SPIN, 1);
+    for (unsigned i = 1; i <= ncount; ++i) dom_create(i, KIND_COUNT, (i & 1) ? 1u : all);
+    u64 count = lapic_khz * quantum_us / 1000, t0 = rdtsc();
+    sched_deadline = t0 + ms * tsc_khz;
+    start_aps(all & ~1u, count);
+    start_timer(&percpu[0], count);
+    while (!percpu[0].stopped) __asm__ volatile("sti; hlt; cli" ::: "memory");
+    u64 elapsed = rdtsc() - t0;
+    if (!wait_stopped(all, 2000)) panic("an AP did not stop its scheduler");
+    u64 total = 0, minc = ~0ull, ticks = 0, sw = 0, idle = 0, cyc = 0, migr = 0;
+    print("sched cpus=");
+    num(ncpu);
+    kv("doms", ncount + 1);
+    kv("ms", ms);
+    kv("quantum_us", quantum_us);
+    kv("lapic_khz", lapic_khz);
+    print("\n");
+    for (unsigned d = 0; d <= ncount; ++d) {
+        const u8 *e = st + ST_DOM(d);
+        u64 cnt = d ? g64(dom_data(d), 0) : 0;
+        print("dom=");
+        num(d);
+        print(d ? " kind=count" : " kind=spin");
+        kv("aff", g32(e, D_AFF));
+        kv("runs", g64(e, D_RUNS));
+        kv("preempts", g64(e, D_PREEMPT));
+        kv("migr", g64(e, D_MIGR));
+        if (d) kv("count", cnt);
+        print("\n");
+        migr += g64(e, D_MIGR);
+        if (d) {
+            total += cnt;
+            if (cnt < minc) minc = cnt;
+        }
+    }
+    for (unsigned c = 0; c < ncpu; ++c) {
+        const u8 *pc = st + ST_CPU(c);
+        ticks += g64(pc, P_TICKS);
+        sw += g64(pc, P_SWITCH);
+        idle += g64(pc, P_IDLE);
+        cyc += percpu[c].tick_cycles;
+        print("sched-cpu cpu=");
+        num(c);
+        kv("ticks", g64(pc, P_TICKS));
+        kv("switches", g64(pc, P_SWITCH));
+        kv("idle", g64(pc, P_IDLE));
+        kv("tick_cyc", percpu[c].ticks ? percpu[c].tick_cycles / percpu[c].ticks : 0);
+        print("\n");
+    }
+    if (ncount == 0) minc = 0;
+    u64 spin_pre = g64(st, ST_DOM(0) + D_PREEMPT), us = elapsed * 1000 / tsc_khz;
+    int ok = g64(st, ST_DOM(0) + D_RUNS) > 0 && (ncount == 0 || (minc > 0 && spin_pre > 0));
+    print("sched result=");
+    print(ok ? "ok" : "starved");
+    kv("spin_preempts", spin_pre);
+    kv("min_count", minc);
+    kv("total_count", total);
+    kv("elapsed_us", us);
+    kv("work_per_ms", us ? total * 1000 / us : 0);
+    kv("ticks", ticks);
+    kv("switches", sw);
+    kv("migrations", migr);
+    kv("idle_ticks", idle);
+    kv("tick_cyc_mean", ticks ? cyc / ticks : 0);
+    print("\n");
+}
+
+static void sort_u64(u64 *a, unsigned n) {
+    for (unsigned i = 1; i < n; ++i)
+        for (unsigned j = i; j > 0 && a[j - 1] > a[j]; --j) {
+            u64 t = a[j];
+            a[j] = a[j - 1];
+            a[j - 1] = t;
+        }
+}
+static int wait_until(volatile const u64 *word, u64 at_least, u64 ms) {
+    u64 t0 = rdtsc();
+    while (*word < at_least)
+        if (rdtsc() - t0 > ms * tsc_khz) return 0;
+    return 1;
+}
+static int wait_faulted(unsigned d, u64 ms) {
+    u64 t0 = rdtsc();
+    while (*(volatile u32 *)(st + ST_DOM(d) + D_STATE) != DS_FAULTED)
+        if (rdtsc() - t0 > ms * tsc_khz) return 0;
+    return 1;
+}
+/* Re-mints every probe's capability to the shared frame, maps it again and restarts the probes. */
+static void shoot_arm(unsigned nprobe) {
+    for (unsigned d = 0; d < nprobe; ++d) {
+        if (cap_mint(mem_caps, sizeof mem_caps, mem_objs, sizeof mem_objs, (i64)d, 3) != 0 ||
+            cap_check(mem_caps, sizeof mem_caps, mem_objs, sizeof mem_objs, d, 3) != 1)
+            panic("shared-frame capability");
+    }
+    spin_lock(&sched_lock);
+    for (unsigned d = 0; d < nprobe; ++d) {
+        if (tlb_map(dom_pt(d), 4096, (i64)U_SHARED, pte_encode((i64)SHARED_FRAME, 0x5, 1)) != 0) panic("tlb_map");
+        p64(dom_data(d), 0, 0);
+        p64(dom_data(d), 8, 0);
+        dom_ctx(d, u_probe);
+        p32(st, ST_DOM(d) + D_STATE, DS_RUNNABLE);
+    }
+    spin_unlock(&sched_lock);
+    for (unsigned d = 0; d < nprobe; ++d) ipi_send(LAPIC, LAPIC_LEN, d + 1, 0x4000 | VEC_KICK);
+}
+/* One revocation: unmap from every probe's page table and bump the object epoch under the scheduler lock,
+ * IPI exactly the CPUs currently running a probe, wait for their acknowledgements, then check that every
+ * probe faulted on its next access to the revoked page. Returns the max reads after the acknowledgement. */
+static u64 shoot_once(unsigned nprobe, u64 *full, u64 *ipi) {
+    u64 ack_cnt[MAX_CPUS];
+    for (unsigned d = 0; d < nprobe; ++d)
+        if (!wait_until((volatile const u64 *)dom_data(d), 2, 1000)) panic("probe domain did not run");
+    u64 t0 = rdtsc();
+    spin_lock(&sched_lock);
+    for (unsigned d = 0; d < nprobe; ++d)
+        if (tlb_unmap(dom_pt(d), 4096, (i64)U_SHARED) != 0) panic("tlb_unmap");
+    if (obj_revoke_all(mem_objs, sizeof mem_objs, 0) < 2) panic("obj_revoke_all");
+    u32 mask = 0;
+    for (unsigned c = 0; c < ncpu; ++c) {
+        i64 cur = (i64)g64(st, ST_CPU(c) + P_CUR);
+        if (cur >= 0 && (u64)cur < nprobe) mask |= 1u << c;
+    }
+    spin_unlock(&sched_lock);
+    u64 t1 = rdtsc();
+    i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, mask, (i64)U_SHARED);
+    if (seq < 0 || tlb_wait(mbox, MBOX_LEN, mask, seq, 4000000000ll) < 0) panic("shootdown acknowledgement");
+    u64 t2 = rdtsc();
+    for (unsigned d = 0; d < nprobe; ++d) ack_cnt[d] = vread64(dom_data(d), 0);
+    *full = t2 - t0;
+    *ipi = t2 - t1;
+    u64 stale = 0;
+    for (unsigned d = 0; d < nprobe; ++d) {
+        if (!wait_faulted(d, 1000)) panic("probe kept reading a revoked page");
+        const u8 *e = st + ST_DOM(d);
+        u64 err = g64(e, D_FERR), after = vread64(dom_data(d), 0) - ack_cnt[d];
+        if (g32(e, D_FVEC) != 14 || g64(e, D_FCR2) != U_SHARED || (err & 5) != 4 || g32(e, D_FCPU) != d + 1 ||
+            g64(e, D_FRIP) != UVA(u_probe) || g64(dom_data(d), 8) != PROBE_MAGIC)
+            panic("unexpected probe fault record");
+        if (cap_check(mem_caps, sizeof mem_caps, mem_objs, sizeof mem_objs, d, 1) != 0) panic("capability survived");
+        if (after > stale) stale = after;
+    }
+    if (cap_check(mem_caps, sizeof mem_caps, mem_objs, sizeof mem_objs, 0, 1) != 0) panic("revoked cap check");
+    return stale;
+}
+static void print_stats(const char *name, u64 *a, unsigned n) {
+    sort_u64(a, n);
+    u64 sum = 0;
+    for (unsigned i = 0; i < n; ++i) sum += a[i];
+    print(" ");
+    print(name);
+    print("_cyc_med=");
+    num(a[n / 2]);
+    print(" ");
+    print(name);
+    print("_ns_med=");
+    num(a[n / 2] * 1000000 / tsc_khz);
+    print(" ");
+    print(name);
+    print("_cyc_min=");
+    num(a[0]);
+    print(" ");
+    print(name);
+    print("_cyc_mean=");
+    num(sum / n);
+}
+static void cmd_shoot(u64 iters) {
+    static u64 full[512], ipi[512];
+    if (ncpu < 2) {
+        print("shoot result=skip reason=needs-2-cpus\n");
+        return;
+    }
+    if (iters == 0 || iters > 512) {
+        print("error: usage: shoot <iters 1..512>\n");
+        return;
+    }
+    unsigned nprobe = (unsigned)ncpu - 1;
+    u32 apmask = ((1u << ncpu) - 1) & ~1u;
+    st_reset();
+    memset(mem_caps, 0, sizeof mem_caps);
+    memset(mem_objs, 0, sizeof mem_objs);
+    p64((u8 *)(uintptr_t)SHARED_FRAME, 0, PROBE_MAGIC);
+    if (obj_init(mem_objs, sizeof mem_objs, 0, 0, 2) != 0) panic("obj_init");
+    for (unsigned d = 0; d < nprobe; ++d) {
+        dom_create(d, KIND_PROBE, 1u << (d + 1));
+        p32(st, ST_DOM(d) + D_STATE, DS_FREE);
+    }
+    p64(mbox, MB_OTHERS, apmask);
+    shoot_arm(nprobe);
+    start_aps(apmask, lapic_khz);
+    u64 stale = 0, faults = 0;
+    for (unsigned i = 0; i < iters; ++i) {
+        u64 s = shoot_once(nprobe, &full[i], &ipi[i]);
+        if (s > stale) stale = s;
+        faults += nprobe;
+        if (s > 1) panic("stale TLB read after the shootdown acknowledgement");
+        shoot_arm(nprobe);
+    }
+    p64(st, ST_STOP, 1);
+    if (!wait_stopped(apmask, 2000)) panic("an AP did not stop its scheduler");
+    u64 acks = 0;
+    for (unsigned c = 1; c < ncpu; ++c) acks += percpu[c].shoot_ipis;
+    print("shoot result=ok");
+    kv("cpus", ncpu);
+    kv("targets", nprobe);
+    kv("iters", iters);
+    kv("faults", faults);
+    kv("ipis", acks);
+    kv("stale_max", stale);
+    print_stats("full", full, (unsigned)iters);
+    print_stats("ipi", ipi, (unsigned)iters);
+    print("\n");
+}
+
+/* ---- Network service ---- */
+static int port_entry(u64 port) {
+    for (int i = 0; i < 4; ++i)
+        if (*(u16 *)(NETP + NET_PT + 16 * i) == port && *(u32 *)(NETP + NET_PT + 16 * i + 4) != 0) return i;
+    return -1;
+}
+static void net_boot(void) {
+    static const u8 ip[4] = {GUEST_IP_BYTES};
+    static const u16 ports[3] = {7, 80, 9000};
+    memset(NETP, 0, NET_LEN);
+    p64(NETP, H_BASE, G_NET);
+    memcpy(NETP + H_IP, ip, 4);
+    for (int i = 0; i < 3; ++i) {
+        p16(NETP, NET_PT + 16 * i, ports[i]);
+        p16(NETP, NET_PT + 16 * i + 2, (u16)i);
+        p32(NETP, NET_PT + 16 * i + 4, (u32)(i + 1));
+        if (obj_init(NETP + NET_OBJS, 128, i, i + 1, 3) != 0 ||
+            cap_mint(NETP + NET_CAPS, 256, NETP + NET_OBJS, 128, i | ((i64)i << 32), 3) != 0)
+            panic("service capability");
+    }
+    net_rc = vnet_init(VNET, G_VNET_MMIO_SIZE, NETP, NET_LEN);
+    net_ok = net_rc == 0;
+}
+static void print_mac(void) {
+    for (int i = 0; i < 6; ++i) {
+        u8 b = NETP[H_MAC + i];
+        char s[3] = {"0123456789abcdef"[b >> 4], "0123456789abcdef"[b & 15], 0};
+        if (i) print(":");
+        print(s);
+    }
+}
+static void net_counters(void) {
+    static const struct {
+        const char *k;
+        u64 off;
+    } c[] = {{"rx", C_RX},         {"tx", C_TX},         {"arp", C_ARP},           {"echo", C_ECHO},
+             {"http", C_HTTP},     {"rpc", C_RPC},       {"drop_eth", C_DETH},     {"drop_csum", C_DCSUM},
+             {"drop_cap", C_DCAP}, {"drop_port", C_DPORT}, {"drop_other", C_DOTHER}, {"tx_full", C_TXFULL},
+             {"kicks", C_KICK},    {"no_kicks", C_NOKICK}};
+    for (unsigned i = 0; i < sizeof c / sizeof c[0]; ++i) kv(c[i].k, g64(NETP, c[i].off));
+}
+static void cmd_net(void) {
+    if (!net_ok) {
+        print("net: no device\n");
+        return;
+    }
+    u64 busy = 0, frames = 0, batches = 0;
+    p64(NETP, H_STOP, 0);
+    print("net: ready\n");
+    for (;;) {
+        u64 t0 = rdtsc();
+        i64 n = net_poll(VNET, G_VNET_MMIO_SIZE, NETP, NET_LEN, 32);
+        if (n > 0) {
+            busy += rdtsc() - t0;
+            frames += (u64)n;
+            ++batches;
+        }
+        if (n < 0) {
+            /* A malformed used ring is terminal: reset the device so it stops touching guest memory. */
+            print("net: error rc=");
+            snum(n);
+            print(" device reset rc=");
+            snum(vnet_reset(VNET, G_VNET_MMIO_SIZE));
+            print("\n");
+            net_ok = 0;
+            return;
+        }
+        if (vread64(NETP, H_STOP)) break;
+        if (n == 0) pause();
+    }
+    print("net done");
+    net_counters();
+    kv("batches", batches);
+    kv("poll_cyc_per_frame", frames ? busy / frames : 0);
+    print("\n");
+}
+static int eq(const char *a, const char *b) {
+    while (*a && *a == *b) ++a, ++b;
+    return *a == *b;
+}
+static void cmd_netcap(const char *op, u64 port) {
+    int e = port_entry(port);
+    if (e < 0) {
+        print("error: unbound port\n");
+        return;
+    }
+    u8 *caps = NETP + NET_CAPS, *objs = NETP + NET_OBJS;
+    u64 slot = *(u16 *)(NETP + NET_PT + 16 * e + 2), oid = g64(caps, slot * 32);
+    i64 epoch;
+    if (eq(op, "revoke")) epoch = obj_revoke_all(objs, 128, (i64)oid);
+    else if (eq(op, "grant")) {
+        epoch = cap_mint(caps, 256, objs, 128, (i64)(slot | (oid << 32)), 3) == 0 ? (i64)g64(objs, oid * 16) : -1;
+    } else {
+        print("error: usage: netcap <revoke|grant> <port>\n");
+        return;
+    }
+    print("netcap port=");
+    num(port);
+    kv("slot", slot);
+    print(" epoch=");
+    snum(epoch);
+    kv("cap", (u64)cap_check(caps, 256, objs, 128, (i64)slot, 1));
+    print("\n");
+}
+
+/* ---- Command line ---- */
+static char *word(char **rest) {
+    char *s = *rest;
+    while (*s == ' ') ++s;
+    char *e = s;
+    while (*e && *e != ' ') ++e;
+    if (*e) *e++ = 0;
+    *rest = e;
+    return s;
+}
+static u64 arg(char **rest, u64 dflt) {
+    char *w = word(rest);
+    if (!*w) return dflt;
+    u64 v = 0;
+    for (; *w >= '0' && *w <= '9'; ++w) v = v * 10 + (u64)(*w - '0');
+    return *w ? ~0ull : v;
+}
+static void dispatch(char *line) {
+    char *rest = line;
+    const char *cmd = word(&rest);
+    if (!*cmd) return;
+    if (eq(cmd, "smp")) cmd_smp();
+    else if (eq(cmd, "sched")) {
+        u64 ms = arg(&rest, 200), n = arg(&rest, 6), q = arg(&rest, 1000);
+        cmd_sched(ms, n, q);
+    } else if (eq(cmd, "shoot")) cmd_shoot(arg(&rest, 32));
+    else if (eq(cmd, "net")) cmd_net();
+    else if (eq(cmd, "netcap")) {
+        const char *op = word(&rest);
+        cmd_netcap(op, arg(&rest, 0));
+    } else if (eq(cmd, "trap")) {
+        /* Checked-access probe: a 64-byte view whose checksum range runs past its end must trap in the leaf. */
+        print("trap: csum_add over a truncated slice\n");
+        csum_fold(csum_add(NETP, 64, 60, 8, 0));
+        print("error: the out-of-bounds access returned\n");
+    } else if (eq(cmd, "halt")) {
+        print("halt\n");
+        poweroff(0);
+    } else if (eq(cmd, "help")) print("help smp sched shoot net netcap trap halt\n");
+    else print("error: unknown command\n");
+}
+
+_Noreturn void kernel_main(void) {
+    char line[256];
+    uart_init();
+    parse_boot();
+    out8(0x21, 0xff);
+    out8(0xa1, 0xff);
+    idt_init();
+    cpu_init(0);
+    percpu[0].online = 1;
+    lapic_calibrate();
+    smp_boot();
+    net_boot();
+    print("AlienOS smp-net x86-64 leaves=");
+    print(smp_leaves_name);
+    kv("cpus", ncpu);
+    kv("tsc_khz", tsc_khz);
+    kv("lapic_khz", lapic_khz);
+    print("\n");
+    cmd_smp();
+    if (net_ok) {
+        print("net=ok mac=");
+        print_mac();
+        print(" ip=10.0.2.15\n");
+    } else {
+        print("net=none rc=");
+        snum(net_rc);
+        print("\n");
+    }
+    for (;;) {
+        print("os> ");
+        if (readline(line, sizeof line)) dispatch(line);
+        else print("error: line too long\n");
+    }
+}
