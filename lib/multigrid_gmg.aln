@@ -138,7 +138,7 @@
         (res/Err "multigrid: stencil overflow"))))
 
   ;; Copies boundary segment src[i..end) into out[i..end) (kind 0/2) or b[i]-u[i] (kind 1).
-  (def- edge-seg ((u f64-vec) (b f64-vec) (kind i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
+  (def- edge-seg ((u &f64-vec) (b f64-vec) (kind i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i end) out
       (let ((v (cond ((fx= kind 0) (f64-vec-ref u i))
                      ((fx= kind 1) (f64- (f64-vec-ref b i) (f64-vec-ref u i)))
@@ -152,7 +152,7 @@
            (t (f64-vec-ref ,b ,i))))
 
   ;; Fast 2D interior residual row: b[i] - (d[i]*u[i] - (ax + ay + 0.0)), bit-exact, zero divisions/struct loads.
-  (def- res-row-2d ((wx f64-vec) (wy f64-vec) (d f64-vec) (u f64-vec) (b f64-vec)
+  (def- res-row-2d ((wx f64-vec) (wy f64-vec) (d f64-vec) (u &f64-vec) (b f64-vec)
                     (nx i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i end) out
       (let* ((ax (f64+ (f64* (f64-vec-ref wx (fx- i 1)) (f64-vec-ref u (fx- i 1)))
@@ -163,7 +163,7 @@
         (res-row-2d wx wy d u b nx (fx+ i 1) end (f64-vec-set out i (f64- (f64-vec-ref b i) au))))))
 
   ;; Fast 3D interior residual row: bit-exact, hoisted vectors, zero divisions/struct loads.
-  (def- res-row-3d ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (u f64-vec) (b f64-vec)
+  (def- res-row-3d ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (u &f64-vec) (b f64-vec)
                     (nx i64) (xy i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i end) out
       (let* ((ax (f64+ (f64* (f64-vec-ref wx (fx- i 1)) (f64-vec-ref u (fx- i 1)))
@@ -176,7 +176,7 @@
         (res-row-3d wx wy wz d u b nx xy (fx+ i 1) end (f64-vec-set out i (f64- (f64-vec-ref b i) au))))))
 
   ;; General interior row for kind 0 (Au) or kind 2 (damped Jacobi), bit-exact, hoisted vectors.
-  (def- field-row-gen ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (u f64-vec) (b f64-vec)
+  (def- field-row-gen ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (u &f64-vec) (b f64-vec)
                        (nx i64) (xy i64) (nz i64) (kind i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i end) out
       (let* ((ui (f64-vec-ref u i)) (di (f64-vec-ref d i))
@@ -193,7 +193,7 @@
         (field-row-gen wx wy wz d u b nx xy nz kind (fx+ i 1) end (f64-vec-set out i v)))))
 
   ;; Walks y-rows of one z-plane, dispatching boundary endpoints and fast interior row kernels without division.
-  (def- field-plane ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (u f64-vec) (b f64-vec)
+  (def- field-plane ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (u &f64-vec) (b f64-vec)
                      (nx i64) (ny i64) (nz i64) (xy i64) (kind i64) (zbase i64) (y i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= y ny) out
       (let ((base (fx+ zbase (fx* y nx))))
@@ -210,8 +210,8 @@
             (field-plane wx wy wz d u b nx ny nz xy kind zbase (fx+ y 1) o3))))))
 
   ;; Walks z-planes of the grid (handling boundary z-planes as contiguous edge segments).
-  (def- field-planes ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (u f64-vec) (b f64-vec)
-                      (nx i64) (ny i64) (nz i64) (xy i64) (kind i64) (z i64) (out !f64-vec)) -> f64-vec
+  (def- field-planes ((wx f64-vec) (wy f64-vec) (wz f64-vec) (d f64-vec) (u &f64-vec) (b f64-vec)
+                      (nx i64) (ny i64) (nz i64) (xy i64) (kind i64) (z i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= z nz) out
       (let ((zbase (fx* z xy)))
         (if (and (fx> nz 1) (or (fx= z 0) (fx= z (fx- nz 1))))
@@ -220,7 +220,7 @@
             (field-plane wx wy wz d u b nx ny nz xy kind zbase 0 out))))))
 
   ;; Applies A (kind 0), computes b-Ax (kind 1), or performs one damped Jacobi sweep (kind 2) without divisions.
-  (def- field ((g Grid) (u f64-vec) (b f64-vec) (out !f64-vec) (kind i64)) -> f64-vec
+  (def- field ((g Grid) (u &f64-vec) (b f64-vec) (out !f64-vec) (kind i64)) -> !f64-vec
     (let ((nx (grid-nx g)) (ny (grid-ny g)) (nz (grid-nz g)))
       (field-planes (grid-wx g) (grid-wy g) (grid-wz g) (grid-diag g) u b nx ny nz (fx* nx ny) kind 0 out)))
 
@@ -274,13 +274,14 @@
         (color-rows-2d (grid-wx g) (grid-wy g) (grid-diag g) b color 1 nx (fx- ny 1) u)
         (color-rows-3d (grid-wx g) (grid-wy g) (grid-wz g) (grid-diag g) b color 1 1 nx (fx- ny 1) (fx- nz 1) (fx* nx ny) u))))
 
-  ;; Performs two sweeps; on the way up, reverses the red/black order.
-  (def- smooth ((g Grid) (b f64-vec) (u f64-vec) (method sym) (first i64)) -> f64-vec
+  ;; Performs two sweeps on the uniquely owned iterate; on the way up, reverses the red/black order. Red-black GS
+  ;; updates u in place and damped Jacobi writes its second sweep back into u's storage (every lane is rewritten).
+  (def- smooth ((g Grid) (b f64-vec) (u !f64-vec) (method sym) (first i64)) -> !f64-vec
     (let ((n (f64-vec-len b)) (second (fx- 1 first)))
       (if (eq method 'jacobi)
-        (field g (field g u b (f64-vec-make n 0.0) 2) b (f64-vec-make n 0.0) 2)
-        (color-sweep g b (color-sweep g b (color-sweep g b (color-sweep g b (f64-vec-scale u 1.0) first) second) first)
-          second))))
+        (let (((h !f64-vec) (field g u b (f64-vec-make n 0.0) 2)))
+          (field g h b u 2))
+        (color-sweep g b (color-sweep g b (color-sweep g b (color-sweep g b u first) second) first) second))))
 
   ;; Ceil-halve the number of intervals, preserving each endpoint and never removing the last interior node.
   (def- coarse-dim ((n i64)) -> i64
@@ -335,7 +336,7 @@
 
   ;; Walks z-planes during prolongation without any integer divisions.
   (def- interp-planes ((u f64-vec) (lx i32-vec) (fx f64-vec) (ly i32-vec) (fy f64-vec) (lz i32-vec) (fz f64-vec)
-                       (nx i64) (ny i64) (nz i64) (sx i64) (sxy i64) (z i64) (out !f64-vec)) -> f64-vec
+                       (nx i64) (ny i64) (nz i64) (sx i64) (sxy i64) (z i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= z nz) out
       (let* ((z0 (fx* sxy (i32-vec-ref lz z))) (wz (f64-vec-ref fz z))
              (z1 (if (f64= wz 0.0) z0 (fx+ z0 sxy))) (zbase (fx* z (fx* nx ny))))
@@ -343,7 +344,7 @@
           (interp-plane wz u lx fx ly fy nx ny sx z0 z1 zbase 0 out)))))
 
   ;; Adds interpolated coarse values to fine nodes, or resamples a coefficient into a zero vector.
-  (def- interpolate ((p Transfer) (u f64-vec) (out !f64-vec) (nx i64) (ny i64) (nz i64) (sx i64) (sy i64)) -> f64-vec
+  (def- interpolate ((p Transfer) (u f64-vec) (out !f64-vec) (nx i64) (ny i64) (nz i64) (sx i64) (sy i64)) -> !f64-vec
     (let ((ax (transfer-x p)) (ay (transfer-y p)) (az (transfer-z p)))
       (interp-planes u (axis-lo ax) (axis-frac ax) (axis-lo ay) (axis-frac ay) (axis-lo az) (axis-frac az)
         nx ny nz sx (fx* sx sy) 0 out)))
@@ -437,31 +438,32 @@
                   ((res/Ok levels) (res/Ok (make-pyramid (cons g (pyramid-grids levels)) (cons up (pyramid-transfers levels)))))))))))))
 
   ;; The last grid has only its central free node; divide its equation by its diagonal.
-  (def- one-node ((g Grid) (b f64-vec)) -> f64-vec
+  (def- one-node ((g Grid) (b f64-vec)) -> !f64-vec
     (let* ((n (f64-vec-len b)) (i (fx/ n 2)))
       (f64-vec-set (f64-vec-make n 0.0) i (f64/ (f64-vec-ref b i) (f64-vec-ref (grid-diag g) i)))))
 
-  ;; Solves the homogeneous-boundary error equation using a V(2,2) or W(2,2) traversal.
-  (def- cycle ((gs (list Grid)) (ts (list Transfer)) (b f64-vec) (u f64-vec) (kind sym) (method sym)) -> f64-vec
+  ;; Solves the homogeneous-boundary error equation using a V(2,2) or W(2,2) traversal. The uniquely owned iterate
+  ;; is smoothed, corrected and smoothed again in place, so a level allocates only its residual and coarse vectors.
+  (def- cycle ((gs (list Grid)) (ts (list Transfer)) (b f64-vec) (u !f64-vec) (kind sym) (method sym)) -> !f64-vec
     (let ((g (car gs)))
       (if (null ts) (one-node g b)
         (let* ((h (car (cdr gs))) (p (car ts)) (n (f64-vec-len b)) (m (f64-vec-len (grid-diag h)))
-               (v (smooth g b u method 0))
+               ((v !f64-vec) (smooth g b u method 0))
                (r (field g v b (f64-vec-make n 0.0) 1))
                (bc (restrict-field p g h r (f64-vec-make m 0.0)))
-               (e (cycle (cdr gs) (cdr ts) bc (f64-vec-make m 0.0) kind method))
+               ((e !f64-vec) (cycle (cdr gs) (cdr ts) bc (f64-vec-make m 0.0) kind method))
                (ec (if (eq kind 'w) (cycle (cdr gs) (cdr ts) bc e kind method) e))
-               (w (interpolate p ec (f64-vec-scale v 1.0) (grid-nx g) (grid-ny g) (grid-nz g) (grid-nx h) (grid-ny h))))
+               ((w !f64-vec) (interpolate p ec v (grid-nx g) (grid-ny g) (grid-nz g) (grid-nx h) (grid-ny h))))
           (smooth g b w method 1)))))
 
   ;; Full multigrid: nested iteration, with one V-cycle on each interpolated level.
-  (def- nested ((gs (list Grid)) (ts (list Transfer)) (b f64-vec) (method sym)) -> f64-vec
+  (def- nested ((gs (list Grid)) (ts (list Transfer)) (b f64-vec) (method sym)) -> !f64-vec
     (let ((g (car gs)))
       (if (null ts) (one-node g b)
         (let* ((h (car (cdr gs))) (p (car ts)) (n (f64-vec-len b)) (m (f64-vec-len (grid-diag h)))
                (bc (restrict-field p g h b (f64-vec-make m 0.0)))
                (xc (nested (cdr gs) (cdr ts) bc method))
-               (xf (interpolate p xc (f64-vec-make n 0.0) (grid-nx g) (grid-ny g) (grid-nz g) (grid-nx h) (grid-ny h))))
+               ((xf !f64-vec) (interpolate p xc (f64-vec-make n 0.0) (grid-nx g) (grid-ny g) (grid-nz g) (grid-nx h) (grid-ny h))))
           (cycle gs ts b xf 'v method)))))
 
   ;; Copies contiguous boundary segment b[i..end) into out[i..end).
@@ -491,19 +493,43 @@
     (let ((nx (grid-nx g)) (ny (grid-ny g)) (nz (grid-nz g)))
       (lift-planes b nx ny nz (fx* nx ny) 0 out)))
 
-  ;; Certifies the residual of the returned, lifted solution, not a recurrence residual.
-  (def- iterate ((gs (list Grid)) (ts (list Transfer)) (b f64-vec) (rhs f64-vec) (bc f64-vec) (u f64-vec)
-                 (kind sym) (method sym) (tol f64) (cap i64) (i i64) (den f64) (prev f64) (complexity f64)) -> (res/Result GmgResult str)
-    (let* ((n (f64-vec-len b)) (x (f64-vec-add u bc))
-           (r (sc/vec-norm2 (field (car gs) x b (f64-vec-make n 0.0) 1)))
-           (rel (f64/ r den)))
+  ;; xw[i] = u[i] + bc[i] for lanes i..n-1: the lanes f64-vec-add computes, written into a reused buffer.
+  (def- add-into ((u &f64-vec) (bc f64-vec) (xw !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) xw (add-into u bc (f64-vec-set xw i (f64+ (f64-vec-ref u i) (f64-vec-ref bc i))) (fx+ i 1) n)))
+
+  ;; Lanes i..n-1 of v are all finite.
+  (def- finite-lanes-p ((v &f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (sc/finite-p (f64-vec-ref v i))) nil)
+      (t (finite-lanes-p v (fx+ i 1) n))))
+
+  ;; sc/vec-finite-p of a uniquely owned vector without giving it up (the same SIMD-sum test, then a lane scan).
+  (def- finite-borrow-p ((v &f64-vec)) -> bool
+    (or (sc/finite-p (f64-vec-sum v)) (finite-lanes-p v 0 (f64-vec-len v))))
+
+  ;; sc/vec-norm2 of a uniquely owned vector without giving it up: the dot fast path borrows it and only the rare
+  ;; extreme-scale fallback runs sc/vec-norm2 on an exact copy, so the norm is bit-identical.
+  (def- norm2-borrow ((v &f64-vec)) -> f64
+    (let ((ss (f64-vec-dot v v)))
+      (if (and (sc/finite-p ss) (f64> ss 1.0e-280)) (f64sqrt ss) (sc/vec-norm2 (f64-vec-scale v 1.0)))))
+
+  ;; Certifies the residual of the returned, lifted solution, not a recurrence residual. The lifted iterate and its
+  ;; residual reuse the buffers xw and rw on every cycle; the final iterate is returned in place.
+  (def- iterate ((gs (list Grid)) (ts (list Transfer)) (b f64-vec) (rhs f64-vec) (bc f64-vec) (u !f64-vec)
+                 (xw !f64-vec) (rw !f64-vec) (kind sym) (method sym) (tol f64) (cap i64) (i i64) (den f64) (prev f64)
+                 (complexity f64)) -> (res/Result GmgResult str)
+    (let* ((n (f64-vec-len b)) ((x !f64-vec) (add-into u bc xw 0 n))
+           ((r !f64-vec) (field (car gs) x b rw 1))
+           (rel (f64/ (norm2-borrow r) den)))
       (cond
-        ((or (not (sc/finite-p rel)) (not (sc/vec-finite-p x))) (res/Err "multigrid: non-finite geometric iterate"))
+        ((or (not (sc/finite-p rel)) (not (finite-borrow-p x))) (res/Err "multigrid: non-finite geometric iterate"))
         ((or (not (f64> rel tol)) (fx= i cap))
          (let ((factor (if (or (fx= i 0) (f64= prev 0.0)) 0.0 (f64/ rel prev))))
            (if (sc/finite-p factor) (res/Ok (make-gmgresult x i rel factor complexity (not (f64> rel tol))))
              (res/Err "multigrid: non-finite convergence factor"))))
-        (t (iterate gs ts b rhs bc (cycle gs ts rhs u kind method) kind method tol cap (fx+ i 1) den rel complexity)))))
+        (t (iterate gs ts b rhs bc (cycle gs ts rhs u kind method) x r kind method tol cap (fx+ i 1) den rel
+                    complexity)))))
 
   ;; Validates vector sizes and coefficients shared by the manufactured operator and solvers.
   (def- checked-grid ((nx int) (ny int) (nz int) (a f64-vec) (c f64-vec) (v f64-vec) (lim MultigridLimits)) -> (res/Result Grid str)
@@ -543,8 +569,8 @@
               (r (field g bc b (f64-vec-make n 0.0) 1)) (rn0 (sc/vec-norm2 r))
               (den (if (f64= rn0 0.0) 1.0 rn0)))
          (if (or (not (sc/finite-p rn0)) (not (sc/vec-finite-p r))) (res/Err "multigrid: right-hand side overflow")
-           (let ((x (if fmg (nested gs ts r method) (f64-vec-make n 0.0))))
-             (iterate gs ts b r bc x kind method tol cap (if fmg 1 0) den (f64/ rn0 den)
+           (let (((x !f64-vec) (if fmg (nested gs ts r method) (f64-vec-make n 0.0))))
+             (iterate gs ts b r bc x (f64-vec-make n 0.0) (f64-vec-make n 0.0) kind method tol cap (if fmg 1 0) den (f64/ rn0 den)
                (f64/ (f64 (stencil-total gs 0)) (f64 (stencil-entries g))))))))))
 
   ;; Solves a unit-square or unit-cube problem by V or W cycles. The RHS supplies Dirichlet values at endpoints.
