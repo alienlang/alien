@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 54 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 55 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2161,6 +2161,171 @@ function xaBeX64MmioSelftest() {
     return true;
   } else {
     throw new Error("x64 selftest: MMIO volatile load/store and op 186 fence regression");
+  }
+}
+
+/**
+ * Verify exact CFG-sound CRF `cs -> r11` demotion across positive (loop, disjoint r11, dead-before-call)
+ * and negative (live-across-call, live-on-entry, r11 overlap, dead-write clobber, same-ins, mov-ripr) shapes.
+ */
+function xaBeX64CrfDemoteSelftest() {
+  const kept = [cons(-16n, 3n)];
+  const pLoop = [
+    [0n, "f1"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [12n, 4n, 8n],
+    [3n, 5n, -16n, 3n],
+    [1n, 3n, 7n],
+    [0n, 1n],
+    [23n, 0n, 3n],
+    [12n, 6n, 1n],
+    [28n, 6n, 6n],
+    [5n, "g", 1n],
+    [14n, 11n, 7n, 8n],
+    [2n, 0n, 11n, 0n],
+    [2n, 3n, 5n, -16n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const pCall = [
+    [0n, "f2"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [12n, 4n, 8n],
+    [3n, 5n, -16n, 3n],
+    [148n, 3n, 7n, 6n, 0n, 0n],
+    [3n, 3n, 8n, 0n],
+    [9n, "xfn_cal"],
+    [2n, 3n, 5n, -16n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const nCall = [
+    [0n, "f3"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [12n, 4n, 8n],
+    [3n, 5n, -16n, 3n],
+    [1n, 3n, 7n],
+    [9n, "xfn_cal"],
+    [23n, 0n, 3n],
+    [2n, 3n, 5n, -16n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const nEnt = [
+    [0n, "f4"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [12n, 4n, 8n],
+    [3n, 5n, -16n, 3n],
+    [23n, 0n, 3n],
+    [2n, 3n, 5n, -16n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const nOvl = [
+    [0n, "f5"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [12n, 4n, 8n],
+    [3n, 5n, -16n, 3n],
+    [1n, 3n, 7n],
+    [1n, 11n, 6n],
+    [23n, 0n, 3n],
+    [23n, 0n, 11n],
+    [2n, 3n, 5n, -16n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const nDwcs = [
+    [0n, "f6"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [12n, 4n, 8n],
+    [3n, 5n, -16n, 3n],
+    [1n, 11n, 6n],
+    [4n, 3n, 9n],
+    [1n, 0n, 11n],
+    [2n, 3n, 5n, -16n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const nDw11 = [
+    [0n, "f7"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [12n, 4n, 8n],
+    [3n, 5n, -16n, 3n],
+    [1n, 3n, 7n],
+    [4n, 11n, 9n],
+    [1n, 0n, 3n],
+    [2n, 3n, 5n, -16n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const nBoth = [
+    [0n, "f8"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [12n, 4n, 8n],
+    [3n, 5n, -16n, 3n],
+    [1n, 11n, 7n],
+    [1n, 3n, 11n],
+    [1n, 0n, 3n],
+    [2n, 3n, 5n, -16n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const nRipr = [
+    [0n, "f9"],
+    [18n, 5n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [12n, 4n, 8n],
+    [3n, 5n, -16n, 3n],
+    [1n, 3n, 7n],
+    [17n, "xg", 3n],
+    [2n, 3n, 5n, -16n],
+    [1n, 4n, 5n],
+    [19n, 5n],
+    [21n]
+  ];
+  const r1 = xaBeX64CrfDemoteLoop(pLoop, kept, new Map(), null);
+  const r2 = xaBeX64CrfDemoteLoop(pCall, kept, new Map(), null);
+  if (((tail(r1) === null) &&
+    al_equal(nth(6n, head(r1)), [1n, 11n, 7n]) &&
+    al_equal(nth(8n, head(r1)), [23n, 0n, 11n]) &&
+    (tail(r2) === null) &&
+    al_equal(nth(6n, head(r2)), [148n, 11n, 7n, 6n, 0n, 0n]) &&
+    al_equal(nth(7n, head(r2)), [3n, 11n, 8n, 0n]) &&
+    al_equal(tail(xaBeX64CrfDemoteLoop(nCall, kept, new Map(), null)), kept) &&
+    al_equal(tail(xaBeX64CrfDemoteLoop(nEnt, kept, new Map(), null)), kept) &&
+    al_equal(tail(xaBeX64CrfDemoteLoop(nOvl, kept, new Map(), null)), kept) &&
+    al_equal(tail(xaBeX64CrfDemoteLoop(nDwcs, kept, new Map(), null)), kept) &&
+    al_equal(tail(xaBeX64CrfDemoteLoop(nDw11, kept, new Map(), null)), kept) &&
+    al_equal(tail(xaBeX64CrfDemoteLoop(nBoth, kept, new Map(), null)), kept) &&
+    al_equal(tail(xaBeX64CrfDemoteLoop(nRipr, kept, new Map(), null)), kept))) {
+    return true;
+  } else {
+    throw new Error("x64 selftest: CRF cs->r11 demotion regression");
   }
 }
 

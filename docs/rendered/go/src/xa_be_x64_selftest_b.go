@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 54 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2333,6 +2333,169 @@ func xaBeX64MmioSelftest() any {
 		return true
 	} else {
 		panic("x64 selftest: MMIO volatile load/store and op 186 fence regression")
+	}
+}
+
+// Verify exact CFG-sound CRF `cs -> r11` demotion across positive (loop, disjoint r11, dead-before-call)
+// and negative (live-across-call, live-on-entry, r11 overlap, dead-write clobber, same-ins, mov-ripr) shapes.
+func xaBeX64CrfDemoteSelftest() any {
+	kept := []any{alCons(-16, 3)}
+	pLoop := []any{
+		[]any{0, "f1"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 8},
+		[]any{3, 5, -16, 3},
+		[]any{1, 3, 7},
+		[]any{0, 1},
+		[]any{23, 0, 3},
+		[]any{12, 6, 1},
+		[]any{28, 6, 6},
+		[]any{5, "g", 1},
+		[]any{14, 11, 7, 8},
+		[]any{2, 0, 11, 0},
+		[]any{2, 3, 5, -16},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	pCall := []any{
+		[]any{0, "f2"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 8},
+		[]any{3, 5, -16, 3},
+		[]any{148, 3, 7, 6, 0, 0},
+		[]any{3, 3, 8, 0},
+		[]any{9, "xfn_cal"},
+		[]any{2, 3, 5, -16},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	nCall := []any{
+		[]any{0, "f3"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 8},
+		[]any{3, 5, -16, 3},
+		[]any{1, 3, 7},
+		[]any{9, "xfn_cal"},
+		[]any{23, 0, 3},
+		[]any{2, 3, 5, -16},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	nEnt := []any{
+		[]any{0, "f4"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 8},
+		[]any{3, 5, -16, 3},
+		[]any{23, 0, 3},
+		[]any{2, 3, 5, -16},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	nOvl := []any{
+		[]any{0, "f5"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 8},
+		[]any{3, 5, -16, 3},
+		[]any{1, 3, 7},
+		[]any{1, 11, 6},
+		[]any{23, 0, 3},
+		[]any{23, 0, 11},
+		[]any{2, 3, 5, -16},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	nDwcs := []any{
+		[]any{0, "f6"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 8},
+		[]any{3, 5, -16, 3},
+		[]any{1, 11, 6},
+		[]any{4, 3, 9},
+		[]any{1, 0, 11},
+		[]any{2, 3, 5, -16},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	nDw11 := []any{
+		[]any{0, "f7"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 8},
+		[]any{3, 5, -16, 3},
+		[]any{1, 3, 7},
+		[]any{4, 11, 9},
+		[]any{1, 0, 3},
+		[]any{2, 3, 5, -16},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	nBoth := []any{
+		[]any{0, "f8"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 8},
+		[]any{3, 5, -16, 3},
+		[]any{1, 11, 7},
+		[]any{1, 3, 11},
+		[]any{1, 0, 3},
+		[]any{2, 3, 5, -16},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	nRipr := []any{
+		[]any{0, "f9"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 8},
+		[]any{3, 5, -16, 3},
+		[]any{1, 3, 7},
+		[]any{17, "xg", 3},
+		[]any{2, 3, 5, -16},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	r1 := xaBeX64CrfDemoteLoop(pLoop, kept, map[any]any{}, nil)
+	r2 := xaBeX64CrfDemoteLoop(pCall, kept, map[any]any{}, nil)
+	if ((alTail(r1) == nil) &&
+		alEqual(nth(6, alHead(r1)), []any{1, 11, 7}) &&
+		alEqual(nth(8, alHead(r1)), []any{23, 0, 11}) &&
+		(alTail(r2) == nil) &&
+		alEqual(nth(6, alHead(r2)), []any{148, 11, 7, 6, 0, 0}) &&
+		alEqual(nth(7, alHead(r2)), []any{3, 11, 8, 0}) &&
+		alEqual(alTail(xaBeX64CrfDemoteLoop(nCall, kept, map[any]any{}, nil)), kept) &&
+		alEqual(alTail(xaBeX64CrfDemoteLoop(nEnt, kept, map[any]any{}, nil)), kept) &&
+		alEqual(alTail(xaBeX64CrfDemoteLoop(nOvl, kept, map[any]any{}, nil)), kept) &&
+		alEqual(alTail(xaBeX64CrfDemoteLoop(nDwcs, kept, map[any]any{}, nil)), kept) &&
+		alEqual(alTail(xaBeX64CrfDemoteLoop(nDw11, kept, map[any]any{}, nil)), kept) &&
+		alEqual(alTail(xaBeX64CrfDemoteLoop(nBoth, kept, map[any]any{}, nil)), kept) &&
+		alEqual(alTail(xaBeX64CrfDemoteLoop(nRipr, kept, map[any]any{}, nil)), kept)) {
+		return true
+	} else {
+		panic("x64 selftest: CRF cs->r11 demotion regression")
 	}
 }
 

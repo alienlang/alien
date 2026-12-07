@@ -2462,41 +2462,187 @@
         ((or (fx= op 9) (fx= op 21) (fx= op 59) (fx= op 60)) nil)
         (t (xa-be-x64-pp-tight-loop-p lbl (cdr xs) (fx- fuel 1)))))))
 
-;; True when `r11` (11) is definitely dead (written or clobbered by call/ret before any read) in `xs` (checking branches via `lt-m`).
-(def xa-be-x64-crf-r11-dead-p (xs lt-m (fuel i64))
-  (if (or (null xs) (fx<= fuel 0))
-    nil
+;; Bit contribution of a GPR read of `r` for CRF `cs -> r11` analysis: bit 0 = reads `cs`, bit 3 = reads `r11`.
+(def- xa-be-x64-crf-rd (r cs)
+  (cond ((fx= r cs) 1) ((fx= r 11) 8) (t 0)))
+
+;; Bit contribution of an unconditional 64-bit write of `r` (write + kill): bits 1..2 for `cs`, bits 4..5 for `r11`.
+(def- xa-be-x64-crf-wk (r cs)
+  (cond ((fx= r cs) 6) ((fx= r 11) 48) (t 0)))
+
+;; Bit contribution of a partial or conditional write of `r` (write, no kill): bit 1 for `cs`, bit 4 for `r11`.
+(def- xa-be-x64-crf-wr (r cs)
+  (cond ((fx= r cs) 2) ((fx= r 11) 16) (t 0)))
+
+;; Classify `ins` with respect to `(cs, r11)` for CRF demotion: bits 0..2 = read/write/kill `cs`,
+;; bits 3..5 = read/write/kill `r11`, bit 6 = returning call, or `-1` on any unmodeled or disallowed op.
+(def- xa-be-x64-crf-rw11 (ins cs save-off)
+  (let ((op (car ins)))
+    (cond
+      ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) save-off) (fx= (nth 3 ins) cs)) 0)
+      ((and (fx= op 2) (fx= (nth 1 ins) cs) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) save-off)) 0)
+      ((or (equal ins '(18 5)) (equal ins '(19 5)) (fx= op 20)) 0)
+      (t
+       (case op
+         ((0 5 6 7 8 21 50 51 52 75 186 191) 0)
+         (9
+          (let ((tgt (nth 1 ins)))
+            (cond
+              ((xa-be-x64-noreturn-rt-p tgt) 0)
+              ((or (equal tgt "rt_tail_guard") (equal tgt "rt_tail_guard_chk")) -1)
+              (t 112))))
+         ((27 163)
+          (let ((d (nth 1 ins)) (s (nth 2 ins)))
+            (if (fx= d s)
+              (xa-be-x64-crf-wk d cs)
+              (fxor (xa-be-x64-crf-wk d cs) (fxor (xa-be-x64-crf-rd d cs) (xa-be-x64-crf-rd s cs))))))
+         ((4 15 16) (xa-be-x64-crf-wk (nth 1 ins) cs))
+         ((1 2 14 38 56 69 77 135 143 189)
+          (fxor (xa-be-x64-crf-wk (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 2 ins) cs)))
+         ((78 139)
+          (fxor (xa-be-x64-crf-wr (nth 1 ins) cs)
+                (fxor (xa-be-x64-crf-rd (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 2 ins) cs))))
+         ((40 42 44 120 148 187)
+          (fxor (xa-be-x64-crf-wk (nth 1 ins) cs)
+                (fxor (xa-be-x64-crf-rd (nth 2 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs))))
+         ((23 24 25 26 29 30 37)
+          (fxor (xa-be-x64-crf-wk (nth 1 ins) cs)
+                (fxor (xa-be-x64-crf-rd (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 2 ins) cs))))
+         ((11 12 31 32 33 34 35 36 57 58 61 62 67 137 138 141 183)
+          (fxor (xa-be-x64-crf-wk (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 1 ins) cs)))
+         ((10 13 63 64 65 66 142) (xa-be-x64-crf-rd (nth 1 ins) cs))
+         ((22 28) (fxor (xa-be-x64-crf-rd (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 2 ins) cs)))
+         ((3 39 136 144 74) (fxor (xa-be-x64-crf-rd (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs)))
+         ((41 43 45 188 190)
+          (fxor (xa-be-x64-crf-rd (nth 1 ins) cs)
+                (fxor (xa-be-x64-crf-rd (nth 2 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs))))
+         (17 (if (fx= (nth 2 ins) cs) -1 (xa-be-x64-crf-rd (nth 2 ins) cs)))
+         ((72 73)
+          (fxor (xa-be-x64-crf-rd (nth 1 ins) cs)
+                (fxor (xa-be-x64-crf-rd (nth 3 ins) cs) (xa-be-x64-crf-wk (nth 3 ins) cs))))
+         (76
+          (fxor (xa-be-x64-crf-wr (nth 2 ins) cs)
+                (fxor (xa-be-x64-crf-rd (nth 2 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs))))
+         (140 (fxor (xa-be-x64-crf-wr (nth 2 ins) cs) (xa-be-x64-crf-rd (nth 2 ins) cs)))
+         (145 (fxor (xa-be-x64-crf-wk (nth 2 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs)))
+         (else -1))))))
+
+;; Build `lbl -> index` map for instruction vector `v`; returns nil if any label is duplicated.
+(def- xa-be-x64-crf-lbl-idx (v i n lbl-m)
+  (if (fx>= i n)
+    lbl-m
+    (let ((ins (vec-ref v i)))
+      (if (fx= (car ins) 0)
+        (let ((lbl (nth 1 ins)))
+          (if (has lbl-m lbl)
+            nil
+            (xa-be-x64-crf-lbl-idx v (fx+ i 1) n (put lbl-m lbl i))))
+        (xa-be-x64-crf-lbl-idx v (fx+ i 1) n lbl-m)))))
+
+;; Populate per-instruction `(cs, r11)` rw masks in `rw`; returns nil on any unmodeled op or same-ins `cs`+`r11` touch.
+(def- xa-be-x64-crf-fill-rw (v i n cs save-off (rw !i64-vec))
+  (if (fx>= i n)
+    rw
+    (let ((m (xa-be-x64-crf-rw11 (vec-ref v i) cs save-off)))
+      (if (or (fx< m 0) (and (not (fx= (fxand m 7) 0)) (not (fx= (fxand m 56) 0))))
+        nil
+        (xa-be-x64-crf-fill-rw v (fx+ i 1) n cs save-off (i64-vec-set rw i m))))))
+
+;; Compute 2-bit live-out mask `(bit0=cs, bit1=r11)` after instruction `i` in `v`, or `-1` on invalid control flow.
+(def- xa-be-x64-crf-live-out (v i n lbl-m live-in)
+  (let* ((ins (vec-ref v i)) (op (car ins)) (next (fx+ i 1)))
+    (cond
+      ((fx= op 21) 0)
+      ((and (fx= op 9) (xa-be-x64-noreturn-rt-p (nth 1 ins))) 0)
+      ((or (fx= op 7) (fx= op 8))
+       (let ((tgt (nth 1 ins)))
+         (cond
+           ((has lbl-m tgt) (i64-vec-ref live-in (get lbl-m tgt)))
+           ((xa-be-x64-noreturn-rt-p tgt) 0)
+           (t -1))))
+      ((or (fx= op 5) (fx= op 6))
+       (let* ((tgt (nth 2 ins))
+              (t-in (cond
+                      ((has lbl-m tgt) (i64-vec-ref live-in (get lbl-m tgt)))
+                      ((xa-be-x64-noreturn-rt-p tgt) 0)
+                      (t -1))))
+         (if (or (fx< t-in 0) (fx>= next n)) -1 (fxor (i64-vec-ref live-in next) t-in))))
+      ((fx< next n) (i64-vec-ref live-in next))
+      ((fx= op 75) 0)
+      (t -1))))
+
+;; Backward fixed-point liveness sweep for `(cs, r11)` across `v[n-1..0]`; returns converged `live-in` or nil.
+(def- xa-be-x64-crf-lv-sweep (v i n lbl-m rw (live-in !i64-vec) iter chg)
+  (cond
+    ((fx< i 0)
+     (cond
+       ((not chg) live-in)
+       ((fx>= iter (fx+ n 4)) nil)
+       (t (xa-be-x64-crf-lv-sweep v (fx- n 1) n lbl-m rw live-in (fx+ iter 1) nil))))
+    (t
+     (let* ((ins (vec-ref v i))
+            (op (car ins))
+            (next (fx+ i 1))
+            (out (cond
+                   ((fx= op 21) 0)
+                   ((and (fx= op 9) (xa-be-x64-noreturn-rt-p (nth 1 ins))) 0)
+                   ((or (fx= op 7) (fx= op 8))
+                    (let ((tgt (nth 1 ins)))
+                      (cond
+                        ((has lbl-m tgt) (i64-vec-ref live-in (get lbl-m tgt)))
+                        ((xa-be-x64-noreturn-rt-p tgt) 0)
+                        (t -1))))
+                   ((or (fx= op 5) (fx= op 6))
+                    (let* ((tgt (nth 2 ins))
+                           (t-in (cond
+                                   ((has lbl-m tgt) (i64-vec-ref live-in (get lbl-m tgt)))
+                                   ((xa-be-x64-noreturn-rt-p tgt) 0)
+                                   (t -1))))
+                      (if (or (fx< t-in 0) (fx>= next n)) -1 (fxor (i64-vec-ref live-in next) t-in))))
+                   ((fx< next n) (i64-vec-ref live-in next))
+                   ((fx= op 75) 0)
+                   (t -1))))
+       (if (fx< out 0)
+         nil
+         (let* ((m (i64-vec-ref rw i))
+                (rd (fxor (if (not (fx= (fxand m 1) 0)) 1 0) (if (not (fx= (fxand m 8) 0)) 2 0)))
+                (kl (fxor (if (not (fx= (fxand m 4) 0)) 1 0) (if (not (fx= (fxand m 32) 0)) 2 0)))
+                (nin (fxor (fxand out (fxxor kl 3)) rd))
+                (old (i64-vec-ref live-in i)))
+           (if (fx= nin old)
+             (xa-be-x64-crf-lv-sweep v (fx- i 1) n lbl-m rw live-in iter chg)
+             (xa-be-x64-crf-lv-sweep v (fx- i 1) n lbl-m rw (i64-vec-set live-in i nin) iter t))))))))
+
+;; Verify zero interference between `cs` and `r11` (and zero returning calls with `cs` live-out) across `v[i..n)`.
+(def- xa-be-x64-crf-no-conflict-p (v i n lbl-m rw live-in)
+  (if (fx>= i n)
+    t
+    (let* ((in (i64-vec-ref live-in i))
+           (out (xa-be-x64-crf-live-out v i n lbl-m live-in))
+           (m (i64-vec-ref rw i)))
+      (if (or (fx< out 0) (fx= in 3) (fx= out 3)
+              (and (not (fx= (fxand m 2) 0)) (not (fx= (fxand out 2) 0)))
+              (and (not (fx= (fxand m 16) 0)) (not (fx= (fxand out 1) 0)))
+              (and (not (fx= (fxand m 64) 0)) (not (fx= (fxand out 1) 0))))
+        nil
+        (xa-be-x64-crf-no-conflict-p v (fx+ i 1) n lbl-m rw live-in)))))
+
+;; Rewrite every body occurrence of `cs` to `r11` (11), keeping prologue save `(3 5 save-off cs)`, epilogue restore
+;; `(2 cs 5 save-off)`, and frame push/pop `(18 5)` / `(19 5)` intact for `xa-be-x64-crf-rewrite`.
+(def- xa-be-x64-crf-subst-all (xs cs save-off dup-m acc)
+  (if (null xs)
+    (reverse acc)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
-        ((or (fx= op 9) (fx= op 21)) t)
-        ((and (fx= op 4) (fx= (nth 1 ins) 11)) t)
-        ((and (or (fx= op 27) (fx= op 163)) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) t)
-        ((and (or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 38) (fx= op 135) (fx= op 143))
-              (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 11))) t)
-        ((and (or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 148) (fx= op 187))
-              (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 11)) (not (fx= (nth 3 ins) 11))) t)
-        ((fx= op 0) (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1)))
-        ((or (fx= op 5) (fx= op 6))
-         (let ((tgt (get lt-m (nth 2 ins))))
-           (and (not (null tgt))
-                (or (fx= (car (car tgt)) 9) (fx= (car (car tgt)) 21)
-                    (and (fx= (car (car tgt)) 4) (fx= (nth 1 (car tgt)) 11)))
-                (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1)))))
-        ((or (fx= op 7) (fx= op 8))
-         (let ((tgt (get lt-m (nth 1 ins))))
-           (and (not (null tgt)) (or (fx= (car (car tgt)) 9) (fx= (car (car tgt)) 21)))))
-        ((or (fx= op 59) (fx= op 60)) nil)
-        ((or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 22) (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26)
-             (fx= op 27) (fx= op 28) (fx= op 38) (fx= op 135) (fx= op 143) (fx= op 163))
-         (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) nil (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1))))
-        ((or (fx= op 3) (fx= op 39) (fx= op 136) (fx= op 144))
-         (if (or (fx= (nth 1 ins) 11) (fx= (nth 3 ins) 11)) nil (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1))))
-        ((or (fx= op 4) (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13) (fx= op 31) (fx= op 32) (fx= op 33)
-             (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 142))
-         (if (fx= (nth 1 ins) 11) nil (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1))))
-        ((or (fx= op 40) (fx= op 41) (fx= op 42) (fx= op 43) (fx= op 44) (fx= op 45) (fx= op 148) (fx= op 187) (fx= op 188) (fx= op 190))
-         (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) nil (xa-be-x64-crf-r11-dead-p (cdr xs) lt-m (fx- fuel 1))))
-        (t nil)))))
+        ((or (and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) save-off) (fx= (nth 3 ins) cs))
+             (and (fx= op 2) (fx= (nth 1 ins) cs) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) save-off))
+             (equal ins '(18 5)) (equal ins '(19 5)))
+         (xa-be-x64-crf-subst-all (cdr xs) cs save-off dup-m (cons ins acc)))
+        (t
+         (let ((sr (xa-be-x64-fcs-subst-ins ins dup-m)))
+           (if (car sr)
+             (xa-be-x64-crf-subst-all (cdr xs) cs save-off dup-m (cons (cdr sr) acc))
+             nil)))))))
 
 ;; True when RFLAGS is dead (overwritten before any flag-reading op) in straight-line `xs` (up to `fuel` ops).
 (def xa-be-x64-pp-flags-dead-p (xs (fuel i64))
@@ -2526,47 +2672,18 @@
          (xa-be-x64-framed-used-cs (cdr xs) save-m used))
         (t (xa-be-x64-framed-used-cs (cdr xs) save-m (fxor used (xa-be-x64-crf-ins-cs-mask ins))))))))
 
-;; Rewrite a callee-saved reg `cs` to `r11` (11) across `xs` when every non-save/restore use of `cs` lies in a short
-;; `r11`-free copy pair `(2 cs b1 d1) [optional (14/148 ...)] (3/188 ... cs)`. Returns rewritten `xs` or nil.
-(def- xa-be-x64-crf-demote-one (xs cs save-off lt-m acc)
-  (if (null xs)
-    (reverse acc)
-    (let* ((ins (car xs)) (op (car ins)))
-      (cond
-        ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) save-off) (fx= (nth 3 ins) cs))
-         (xa-be-x64-crf-demote-one (cdr xs) cs save-off lt-m (cons ins acc)))
-        ((and (fx= op 2) (fx= (nth 1 ins) cs) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) save-off))
-         (xa-be-x64-crf-demote-one (cdr xs) cs save-off lt-m (cons ins acc)))
-        ((or (equal ins '(18 5)) (equal ins '(19 5)) (fx= op 20))
-         (xa-be-x64-crf-demote-one (cdr xs) cs save-off lt-m (cons ins acc)))
-        ((and (fx= op 2) (fx= (nth 1 ins) cs) (not (fx= (nth 2 ins) cs)) (not (fx= (nth 2 ins) 11))
-              (pairp (cdr xs)))
-         (let* ((i1 (cadr xs)) (op1 (car i1))
-                (skip1 (and (or (fx= op1 14) (fx= op1 148))
-                            (not (fx= (nth 1 i1) cs)) (not (fx= (nth 1 i1) 11))
-                            (not (fx= (nth 2 i1) cs)) (not (fx= (nth 2 i1) 11))
-                            (or (fx= op1 14) (and (not (fx= (nth 3 i1) cs)) (not (fx= (nth 3 i1) 11))))
-                            (pairp (cddr xs))))
-                (st (if skip1 (car (cddr xs)) i1))
-                (sop (car st))
-                (rest (if skip1 (cdr (cddr xs)) (cddr xs)))
-                (nld (list 2 11 (nth 2 ins) (nth 3 ins))))
-           (cond
-             ((and (fx= sop 3) (fx= (nth 3 st) cs) (not (fx= (nth 1 st) cs)) (not (fx= (nth 1 st) 11))
-                   (xa-be-x64-crf-r11-dead-p rest lt-m 64))
-              (let ((nst (list 3 (nth 1 st) (nth 2 st) 11)))
-                (xa-be-x64-crf-demote-one rest cs save-off lt-m (if skip1 (cons nst (cons i1 (cons nld acc))) (cons nst (cons nld acc))))))
-             ((and (fx= sop 188) (fx= (nth 3 st) cs)
-                   (not (fx= (nth 1 st) cs)) (not (fx= (nth 1 st) 11))
-                   (not (fx= (nth 2 st) cs)) (not (fx= (nth 2 st) 11))
-                   (xa-be-x64-crf-r11-dead-p rest lt-m 64))
-              (let ((nst (if (pairp (cdr (cdr (cdr (cdr st)))))
-                           (list 188 (nth 1 st) (nth 2 st) 11 (nth 4 st))
-                           (list 188 (nth 1 st) (nth 2 st) 11))))
-                (xa-be-x64-crf-demote-one rest cs save-off lt-m (if skip1 (cons nst (cons i1 (cons nld acc))) (cons nst (cons nld acc))))))
-             (t nil))))
-        ((not (fx= (fxand (xa-be-x64-crf-ins-cs-mask ins) (fxshl 1 cs)) 0)) nil)
-        (t (xa-be-x64-crf-demote-one (cdr xs) cs save-off lt-m (cons ins acc)))))))
+;; Rewrite a callee-saved reg `cs` to `r11` (11) across `xs` when exact CFG liveness proves `cs` is never live on
+;; entry, never live across a returning call, and never interferes with `r11`. Returns rewritten `xs` or nil.
+(def- xa-be-x64-crf-demote-one (xs cs save-off _lt-m _acc)
+  (let* ((v (xa-air-list-to-vec xs))
+         (n (vec-len v))
+         (lbl-m (if (fx<= n 0) nil (xa-be-x64-crf-lbl-idx v 0 n (map))))
+         (rw (if (null lbl-m) nil (xa-be-x64-crf-fill-rw v 0 n cs save-off (i64-vec-make n 0))))
+         (live-in (if (null rw) nil (xa-be-x64-crf-lv-sweep v (fx- n 1) n lbl-m rw (i64-vec-make n 0) 0 nil))))
+    (if (and (not (null live-in)) (fx= (i64-vec-ref live-in 0) 0)
+             (xa-be-x64-crf-no-conflict-p v 0 n lbl-m rw live-in))
+      (xa-be-x64-crf-subst-all xs cs save-off (put (map) cs 11) nil)
+      nil)))
 
 ;; Try to demote each callee-saved reg in `kept` to `r11` (eliminating `push`/`pop`); returns `(cons new-ir new-kept)`.
 (def xa-be-x64-crf-demote-loop (ir kept lt-m acc-kept)
@@ -2576,7 +2693,7 @@
            (dem (xa-be-x64-crf-demote-one ir (cdr sv) (car sv) lt-m nil)))
       (if (null dem)
         (xa-be-x64-crf-demote-loop ir (cdr kept) lt-m (cons sv acc-kept))
-        (xa-be-x64-crf-demote-loop dem (cdr kept) (xa-be-x64-pp-lbl-tails dem (map)) acc-kept)))))
+        (xa-be-x64-crf-demote-loop dem (cdr kept) lt-m acc-kept)))))
 
 ;; Drop unused callee-saved saves/restores from a framed `no-tc`+`noguard` function and update its `(20 hdr)` tag.
 (def- xa-be-x64-framed-strip-cs (xs drop-m new-hdr done-pro acc)

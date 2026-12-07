@@ -1950,6 +1950,7 @@ export function xaBeX64Selftest(): unknown {
   const _peepCtzCheck = xaBeX64PeepCtzSelftest();
   const _rotateCheck = xaBeX64RotateSelftest();
   const _mmioCheck = xaBeX64MmioSelftest();
+  const _crfDemoteCheck = xaBeX64CrfDemoteSelftest();
   const _nhrHardenCheck = xaBeX64NhrHardenSelftest();
   const _wordAbiCheck = xaWordAbiSelftest();
   const abiVec = xaBeX64RtAbi("rt_b_vec");
