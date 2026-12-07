@@ -3644,8 +3644,7 @@ fn xa_air_opt_l_dp_pure_st(st: Val, nogc_notc_p: Val) -> Val {
 }
 
 /// True when `opnd` is an `i64` SSA variable or signed 64-bit integer immediate.
-// local
-fn xa_air_opt_l_dp_i64_op_p(opnd: Val, valtbl: Val) -> Val {
+pub fn xa_air_opt_l_dp_i64_op_p(opnd: Val, valtbl: Val) -> Val {
     let tg = xa_air_v_op_tag(opnd);
     if al_eq(tg, sym("imm-i")) {
         xa_air_opt_kb_word_p(xa_air_v_op_arg1(opnd))

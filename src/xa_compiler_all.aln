@@ -109900,7 +109900,7 @@ lF U2 ^ !lF0 xA8w
        (if nogc-notc-p (at st 4) (map)) (if nogc-notc-p (at st 5) (map)) (at st 6) (at st 7)))
 
 ;; True when `opnd` is an `i64` SSA variable or signed 64-bit integer immediate.
-(def- xa-air-opt-l-dp-i64-op-p (opnd valtbl)
+(def xa-air-opt-l-dp-i64-op-p (opnd valtbl)
   (let ((tg (xa-air-v-op-tag opnd)))
     (cond
       ((eq tg 'imm-i) (xa-air-opt-kb-word-p (xa-air-v-op-arg1 opnd)))
@@ -301652,6 +301652,8 @@ lF U2 ^ !lF0 xA8w
     (label "acr_old_pool_bytes") (quad-data 0)
     (label "acr_old_pool_hits") (quad-data 0)
     (label "acr_old_pool_misses") (quad-data 0)
+    ;; Whether MADV_DONTNEED zeroes pages (rt_acr_old_dn_zero): 0 unprobed, 1 yes, 2 no.
+    (label "acr_old_pool_dnz") (quad-data 0)
     ;; Wake-restore diagnostics (ALIEN_ACR_WAKE_STATS=1): probe state (0 unread, 1 off, 2 on), then the direct_ok,
     ;; direct_pair, direct_root and fallback_gc counts kept by rt_acr_park_heap_direct.
     (label "acr_wake_stats") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
@@ -301702,7 +301704,8 @@ lF U2 ^ !lF0 xA8w
     "acr_sym_ok" "acr_sym_down" "acr_sym_normal" "acr_sym_error" "acr_mv_pin_budget"
     "acr_cap_lock" "acr_cap_free" "acr_cap_cnt"
     "acr_old_pool_lock" "acr_old_pool_free" "acr_old_pool_cnt"
-    "acr_old_pool_cap" "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses" "acr_wake_stats"
+    "acr_old_pool_cap" "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses" "acr_old_pool_dnz"
+    "acr_wake_stats"
     "acr_vdso_clock_fn" "acr_vdso_clock_clo"
     "acr_apply_list_clo"
     "rt_acr_clo_self" "rt_acr_clo_spawn" "rt_acr_clo_send" "rt_acr_clo_recv"
@@ -303349,6 +303352,8 @@ lF U2 ^ !lF0 xA8w
     (list "rt_acr_old_pool_reserve" (list "i64" "i64") (list "i64"))
     (list "rt_acr_old_pool_cap" nil (list "i64"))
     (list "rt_acr_old_alloc" (list "i64") (list "i64"))
+    (list "rt_acr_old_dn_zero" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_old_zero" (list "i64" "i64" "i64") nil)
     (list "rt_acr_old_free" (list "i64" "i64" "i64") nil)
     (list "rt_acr_old_pool_trim_idle" (list "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_old_pool_drain" nil nil)
@@ -303395,9 +303400,9 @@ lF U2 ^ !lF0 xA8w
       (list "rt_acr_slab_reclaim_idle" (list "i64" "i64" "i64") nil)
       (list "rt_acr_tc_get" nil (list "i64"))
       (list "rt_acr_tc_alloc" nil (list "i64"))
-      (list "rt_acr_madvise_pages" (list "i64" "i64" "i64") nil)
+      (list "rt_acr_madvise_pages" (list "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_pagesz" nil (list "i64"))
-      (list "rt_acr_madvise_inward" (list "i64" "i64") nil)
+      (list "rt_acr_madvise_inward" (list "i64" "i64") (list "i64"))
       (list "rt_acr_tc_drop_cold_pages" (list "i64") nil)
       (list "rt_acr_tc_put" (list "i64") nil)
       (list "rt_acr_tc_fresh" nil (list "i64"))
@@ -304067,13 +304072,14 @@ lF U2 ^ !lF0 xA8w
 
     ;; MADV_DONTNEED (MADV_FREE on Apple) the whole pg-byte pages inside [lo..hi), pg a power of two: lo rounds up and
     ;; hi down, so neither Linux (which rounds the length up and rejects an unaligned start) nor XNU (which rounds both
-    ;; ends out) reaches memory outside the range. An empty range makes no call.
-    (routine "rt_acr_madvise_pages" ((lo i64) (hi i64) (pg i64)) -> ()
+    ;; ends out) reaches memory outside the range. Returns the call's status (0 on success, nonzero on failure) so a
+    ;; caller relying on the drop can fail closed; an empty range makes no call and returns 0.
+    (routine "rt_acr_madvise_pages" ((lo i64) (hi i64) (pg i64)) -> (i64)
       (attrs noguard)
       (let ((a i64 (and (+ lo (- pg 1)) (- 0 pg)))
             (b i64 (and hi (- 0 pg))))
-        (if (u< a b) (call "rt_acr_madvise" a (- b a) 4))
-        (ret)))
+        (if (u>= a b) (ret 0))
+        (ret (call "rt_acr_madvise" a (- b a) 4))))
 
     ;; Kernel page size of all ACR page drops and page moves, probed on first use (main may linear-send before any spawn)
     ;; into acr_tc_pgsz (release/acquire): 0 unprobed, -1 probed but unknown (returns 0, never re-reading the auxv).
@@ -304089,14 +304095,14 @@ lF U2 ^ !lF0 xA8w
     ;; Drop the whole pages inside [lo..hi) at the platform's page size (Apple 16 KiB, else rt_acr_pagesz): slab slots
     ;; and linear-send lanes are only 4 KiB aligned, and a raw range grows to whole 16 or 64 KiB pages (XNU rounds both
     ;; ends out, Linux the length up) over a live neighbor slot's remset, nursery tail or stack, or the lanes' neighbors.
-    (routine "rt_acr_madvise_inward" ((lo i64) (hi i64)) -> ()
+    ;; Returns the rt_acr_madvise_pages status (0 when the pages were dropped or the range was empty).
+    (routine "rt_acr_madvise_inward" ((lo i64) (hi i64)) -> (i64)
       (attrs noguard)
       (let ((pg i64 0))
         (impl
           (apple (set! pg 16384))
           (portable (set! pg (call "rt_acr_pagesz"))))
-        (call-void "rt_acr_madvise_pages" lo hi pg)
-        (ret)))
+        (ret (call "rt_acr_madvise_pages" lo hi pg))))
 
     ;; Drop a pooled TC's cold physical pages: the whole pages of the probed size (rt_acr_pagesz, Apple: 16 KiB) inside
     ;; [0..122880), never a page holding any of TC+122880..131072 (scheduler fields, pool links TC+122944/122952, direct
@@ -306290,9 +306296,47 @@ lF U2 ^ !lF0 xA8w
             (xadd i64 (i64->ptr (sym-addr "acr_old_pool_misses")) 0 1)))
         (ret (sys mmap 0 sz 3 34 -1 0))))
 
+    ;; Whether a page drop (rt_acr_madvise_inward) reads back as zero pages here, probed once on page p (pg bytes, about
+    ;; to be dropped anyway) of a slab being pooled and cached in acr_old_pool_dnz (0 unprobed, 1 yes, 2 no). Only a
+    ;; successful call (status 0) that reads the marker word back as 0 counts: a failed call or an emulator that accepts
+    ;; it without dropping anything keeps the pool zeroing slabs by hand. Apple is always 0 at compile time: MADV_FREE
+    ;; may or may not reclaim a page, so a probe that happens to read zero proves nothing about later drops.
+    (routine "rt_acr_old_dn_zero" ((p i64) (pg i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (apple (ret 0))
+        (portable
+          (let* ((st i64 (sym-addr "acr_old_pool_dnz"))
+                 (v i64 (load-acq i64 (i64->ptr st) 0)))
+            (if (!= v 0) (ret (if (== v 1) 1 0)))
+            (store i64 (i64->ptr p) 0 -1)
+            (let* ((rc i64 (call "rt_acr_madvise_inward" p (+ p pg)))
+                   (ok i64 (if (and (== rc 0) (== (load i64 (i64->ptr p) 0) 0)) 1 0)))
+              (if (== ok 0) (store i64 (i64->ptr p) 0 0))
+              (store-rel i64 (i64->ptr st) 0 (if (== ok 0) 2 1))
+              (ret ok))))))
+
+    ;; Zero the used prefix [p, p + zlen) of a slab entering the pool. Up to 1 MiB of pooled slab bytes stay warm
+    ;; (memset); past it, the whole pages after the first are dropped (rt_acr_madvise_inward) where a drop zeroes them
+    ;; (rt_acr_old_dn_zero), so a burst of major GCs cannot park tens of MiB of resident garbage in the pool, and the
+    ;; slab still comes back zero-filled by demand faults. A drop that fails (nonzero status) zeroes those pages by
+    ;; hand, so a dirty slab never enters the pool.
+    (routine "rt_acr_old_zero" ((p i64) (sz i64) (zlen i64)) -> ()
+      (attrs noguard)
+      (let ((pg i64 (call "rt_acr_pagesz")))
+        (if (and (u> (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_bytes")) 0) 1048576)
+                 (>= pg 4096) (u< pg zlen) (== (and p (- pg 1)) 0) (== (and sz (- pg 1)) 0)
+                 (!= (call "rt_acr_old_dn_zero" (+ p pg) pg) 0))
+          (progn
+            (memset (i64->ptr p) (trunc i8 0) pg)
+            (if (!= (call "rt_acr_madvise_inward" (+ p pg) (+ p (and (+ zlen (- pg 1)) (- 0 pg)))) 0)
+              (memset (i64->ptr (+ p pg)) (trunc i8 0) (- zlen pg))))
+          (memset (i64->ptr p) (trunc i8 0) zlen))
+        (ret)))
+
     ;; Return a clean (non-ring, non-VMA-split) old-gen slab to the pool, delegating pgz capture blocks to cap_release.
     ;; Zeroes only the used prefix [p, p + used) rounded up to 8 B (or full sz when used < 0 or > sz) so untouched
-    ;; demand-zero tail pages stay unfaulted.
+    ;; demand-zero tail pages stay unfaulted (rt_acr_old_zero).
     (routine "rt_acr_old_free" ((p i64) (sz i64) (used i64)) -> ()
       (attrs noguard)
       (if (or (== p 0) (<= sz 0)) (ret))
@@ -306306,7 +306350,7 @@ lF U2 ^ !lF0 xA8w
               (let ((zlen i64 (if (or (< used 0) (u> used sz)) sz (and (+ used 7) -8))))
                 (if (u> zlen sz) (set! zlen sz))
                 (if (> zlen 0)
-                  (memset (i64->ptr p) (trunc i8 0) zlen)))
+                  (call-void "rt_acr_old_zero" p sz zlen)))
               (let ((mslot i64 (call "rt_acr_mag_slot" (+ 127536 (shl b 4))))
                     (wcap i64 (shr 8 b)))
                 (if (!= mslot 0)
@@ -308133,6 +308177,7 @@ lF U2 ^ !lF0 xA8w
       (let* ((tc0 i64 (tc-load base))
              (act i64 (load i64 (i64->ptr (+ tc0 122888)) 0))
              (sv ptr (alloca 48))
+             (ab i64 (ptr->i64 (alloca 16)))
              (sw0 i64 (load i64 (i64->ptr act) 224))
              (sw1 i64 (load i64 (i64->ptr act) 232)))
         ;; act+232 becomes the private mailbox batch and act+224 its unread count once inline args are captured;
@@ -308177,9 +308222,9 @@ lF U2 ^ !lF0 xA8w
                           (store i64 (i64->ptr p0) 8 w0)
                           (set! v0 (i64->val (or p0 5))))))
                     (set! v0 (if (== w0 6) (true) (i64->val w0))))
-                  (if (== argc 1)
-                    (set! args (call "rt_b_cons" v0 (nil)))
-                    (let ((v1 val (nil)))
+                  (let ((v1 val (nil))
+                        (n i64 (if (== argc 1) 1 2)))
+                    (if (== n 2)
                       (if (!= (and amsg 8) 0)
                         (let ((p1 i64 (call "rt_alloc" 16)))
                           (if (== p1 0)
@@ -308188,7 +308233,19 @@ lF U2 ^ !lF0 xA8w
                               (store i64 (i64->ptr p1) 0 4168)
                               (store i64 (i64->ptr p1) 8 w1)
                               (set! v1 (i64->val (or p1 5))))))
-                        (set! v1 (if (== w1 6) (true) (i64->val w1))))
+                        (set! v1 (if (== w1 6) (true) (i64->val w1)))))
+                    ;; A closure taking exactly these inline arguments is called with them in this frame, as
+                    ;; rt_w1s_apply would from its TC+69800 buffer: no argument list, and the TC page holding that
+                    ;; buffer stays untouched for an actor that never applies a list itself. The closure word is
+                    ;; read only here, after the last allocation above may have moved the closure.
+                    (if (and (== (and (val->i64 fn) 7) 4) (== (load i64 (i64->ptr (- (val->i64 fn) 4)) 16) n))
+                      (progn
+                        (store val (i64->ptr ab) 0 v0)
+                        (store val (i64->ptr ab) 8 v1)
+                        (let ((_r val (call-rt "rt_call_clo" fn n ab)))
+                          (ret (nil)))))
+                    (if (== n 1)
+                      (set! args (call "rt_b_cons" v0 (nil)))
                       (let ((tail1 val (call "rt_b_cons" v1 (nil))))
                         (set! args (call "rt_b_cons" v0 tail1))))))
                 (let-mv ((dec val) (ok i64)) (call "rt_wire_decode" amsg)

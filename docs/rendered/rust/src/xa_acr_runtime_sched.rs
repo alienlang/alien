@@ -4305,6 +4305,7 @@ fn xa_acr_rt_sched_actor_start() -> Val {
                         vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc0"), 122888]], 0]
                     ],
                     vec![sym("sv"), sym("ptr"), vec![sym("alloca"), 48]],
+                    vec![sym("ab"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 16]]],
                     vec![sym("sw0"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 224]],
                     vec![sym("sw1"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 232]]
                 ],
@@ -4429,12 +4430,14 @@ fn xa_acr_rt_sched_actor_start() -> Val {
                                         ]
                                     ],
                                     vec![
-                                        sym("if"),
-                                        vec![sym("=="), sym("argc"), 1],
-                                        vec![sym("set!"), sym("args"), vec![sym("call"), "rt_b_cons", sym("v0"), vec![None]]],
+                                        sym("let"),
                                         vec![
-                                            sym("let"),
-                                            vec![vec![sym("v1"), sym("val"), vec![None]]],
+                                            vec![sym("v1"), sym("val"), vec![None]],
+                                            vec![sym("n"), sym("i64"), vec![sym("if"), vec![sym("=="), sym("argc"), 1], 1, 2]]
+                                        ],
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("=="), sym("n"), 2],
                                             vec![
                                                 sym("if"),
                                                 vec![sym("!="), vec![sym("and"), sym("amsg"), 8], 0],
@@ -4458,7 +4461,39 @@ fn xa_acr_rt_sched_actor_start() -> Val {
                                                     sym("v1"),
                                                     vec![sym("if"), vec![sym("=="), sym("w1"), 6], vec![sym("true")], vec![sym("i64->val"), sym("w1")]]
                                                 ]
+                                            ]
+                                        ],
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("and"),
+                                                vec![sym("=="), vec![sym("and"), vec![sym("val->i64"), sym("fn")], 7], 4],
+                                                vec![
+                                                    sym("=="),
+                                                    vec![
+                                                        sym("load"),
+                                                        sym("i64"),
+                                                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("fn")], 4]],
+                                                        16
+                                                    ],
+                                                    sym("n")
+                                                ]
                                             ],
+                                            vec![
+                                                sym("progn"),
+                                                vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("ab")], 0, sym("v0")],
+                                                vec![sym("store"), sym("val"), vec![sym("i64->ptr"), sym("ab")], 8, sym("v1")],
+                                                vec![
+                                                    sym("let"),
+                                                    vec![vec![sym("_r"), sym("val"), vec![sym("call-rt"), "rt_call_clo", sym("fn"), sym("n"), sym("ab")]]],
+                                                    vec![sym("ret"), vec![None]]
+                                                ]
+                                            ]
+                                        ],
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("=="), sym("n"), 1],
+                                            vec![sym("set!"), sym("args"), vec![sym("call"), "rt_b_cons", sym("v0"), vec![None]]],
                                             vec![
                                                 sym("let"),
                                                 vec![vec![sym("tail1"), sym("val"), vec![sym("call"), "rt_b_cons", sym("v1"), vec![None]]]],

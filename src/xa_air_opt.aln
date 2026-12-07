@@ -2383,7 +2383,7 @@
        (if nogc-notc-p (at st 4) (map)) (if nogc-notc-p (at st 5) (map)) (at st 6) (at st 7)))
 
 ;; True when `opnd` is an `i64` SSA variable or signed 64-bit integer immediate.
-(def- xa-air-opt-l-dp-i64-op-p (opnd valtbl)
+(def xa-air-opt-l-dp-i64-op-p (opnd valtbl)
   (let ((tg (xa-air-v-op-tag opnd)))
     (cond
       ((eq tg 'imm-i) (xa-air-opt-kb-word-p (xa-air-v-op-arg1 opnd)))
