@@ -588,7 +588,7 @@ func xcbLoad(c XaiCfgMap, st any, b int64, ix int64, disp int64, w int64, signed
 		orel := xctOrelW(xctObjrel(base, disp, (ix >= 0), xcbIdxNnP(st, ix)), w)
 		s, fx_2 := xctRgReadLoop(c1, xctBaseIds(base), orel, nil, true)
 		v := xcbLoadedAv(s, fx_2, w, signedP, xcbRawRegionsP(c1, base))
-		return alValues(c1, func() any { if ((ix < 0) && alTruthy(xctMetaLoadP(c1, base, orel))) { return xctWithNn(v) }; return v }())
+		return alValues(c1, func() any { if ((ix < 0) && alTruthy(xctMetaLoadP(c1, base, orel))) { return xctMetaAv(v, orel) }; return v }())
 	}
 }
 
