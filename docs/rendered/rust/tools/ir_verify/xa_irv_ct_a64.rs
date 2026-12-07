@@ -367,7 +367,7 @@ pub fn xca_step_alu(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             st2,
             al_or(xct_s(a), || xct_s(b)),
             xcb_cmp_src(a, b, same),
-            (if va.is_none() { None } else { cons(va, xct_nn(b)) }),
+            (if va.is_none() { None } else { cons(va, xcb_bnd(b)) }),
             xcb_small_k(b)
         ), 0, None)
     } else if al_eq(op, sym("adds-r")) {
@@ -396,7 +396,12 @@ pub fn xca_step_addi(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let a = xcb_reg(st, nth(2, ins));
     let b = xct_const(k0);
     let r = xcb_so_imm(xct_addsub(a, b, sub_p), a, k);
-    let st1 = (if al_truthy(&(fl)) { xca_wz(st, d, r, xcb_fresh(idx)) } else { (if (d == 31) { xcb_set(st, 31, r) } else { xcb_set_vn(st, d, r, xcb_fresh(idx)) }) });
+    let st1 = (if al_truthy(&(fl)) { xca_wz(st, d, r, xcb_fresh(idx)) } else { (if (d == 31) { xcb_set(st, 31, r) } else { xcb_off_vn(
+        xcb_set_vn(st, d, r, xcb_fresh(idx)),
+        (if (nth(2, ins) == 31) { None } else { xcb_vn(st, nth(2, ins)) }),
+        k,
+        idx
+    ) }) });
     if al_truthy(&(fl)) {
         let rn = nth(2, ins);
         let va0 = xcb_vn(st1, rn);
@@ -407,7 +412,7 @@ pub fn xca_step_addi(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             st2,
             xct_s(a),
             (if al_truthy(&(sub_p)) { xcb_cmp_src(a, b, None) } else { xcb_arith_src(r) }),
-            (if (al_truthy(&(sub_p)) && (!va.is_none())) { cons(va, true) } else { None }),
+            (if (al_truthy(&(sub_p)) && (!va.is_none())) { cons(va, xcb_bnd(b)) } else { None }),
             (if al_truthy(&(sub_p)) { xcb_small_k(b) } else { None })
         ), 0, None)
     } else {
@@ -653,7 +658,7 @@ pub fn xca_step_cmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             st1,
             fs,
             xcb_cmp_src(a, b, same),
-            (if va1.is_none() { None } else { cons(va1, xct_nn(b)) }),
+            (if va1.is_none() { None } else { cons(va1, xcb_bnd(b)) }),
             xcb_small_k(b)
         ), 0, None)
     }
@@ -1192,7 +1197,12 @@ pub fn xca_step_cond(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         c,
         concat(xcb_where(c, idx), ": ", op.to_string(), " on secret register x", (nth(1, ins)).to_string(), " (secret branch)")
     ) }) });
-    let sts = (if al_truthy(&(bc)) { xcb_edge_states(st, xca_cc(nth(1, ins)), fl) } else { cons(st, st) });
+    let sg = if al_truthy(&(tb)) {
+        ((nth(2, ins) == 63) && (!(xcb_vn(st, nth(1, ins))).is_none()))
+    } else {
+        None
+    };
+    let sts = (if al_truthy(&(bc)) { xcb_edge_states(st, xca_cc(nth(1, ins)), fl) } else { (if (al_truthy(&(sg)) && al_eq(op, sym("tbnz"))) { cons(xcb_sgn_refine(st, xcb_vn(st, nth(1, ins))), st) } else { (if al_truthy(&(sg)) { cons(st, xcb_sgn_refine(st, xcb_vn(st, nth(1, ins)))) } else { cons(st, st) }) }) });
     xca_cond_out(c1, sts, idx, dec, tgt)
 }
 

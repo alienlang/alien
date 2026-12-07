@@ -434,7 +434,7 @@ function xcaStepAlu(c, st, ins, idx) {
       st2,
       al_or(xctS(a), () => xctS(b)),
       xcbCmpSrc(a, b, same),
-      ((va === null) ? null : cons(va, xctNn(b))),
+      ((va === null) ? null : cons(va, xcbBnd(b))),
       xcbSmallK(b)
     ), 0n, null];
   } else if (al_eq(op, sym("adds-r"))) {
@@ -460,7 +460,12 @@ function xcaStepAddi(c, st, ins, idx) {
   const a = xcbReg(st, nth(2n, ins));
   const b = xctConst(k0);
   const r = xcbSoImm(xctAddsub(a, b, subP), a, k);
-  const st1 = (al_truthy(fl) ? xcaWz(st, d, r, xcbFresh(idx)) : ((d === 31n) ? xcbSet(st, 31n, r) : xcbSetVn(st, d, r, xcbFresh(idx))));
+  const st1 = (al_truthy(fl) ? xcaWz(st, d, r, xcbFresh(idx)) : ((d === 31n) ? xcbSet(st, 31n, r) : xcbOffVn(
+    xcbSetVn(st, d, r, xcbFresh(idx)),
+    ((nth(2n, ins) === 31n) ? null : xcbVn(st, nth(2n, ins))),
+    k,
+    idx
+  )));
   if (al_truthy(fl)) {
     const rn = nth(2n, ins);
     const va0 = xcbVn(st1, rn);
@@ -475,7 +480,7 @@ function xcaStepAddi(c, st, ins, idx) {
       st2,
       xctS(a),
       (al_truthy(subP) ? xcbCmpSrc(a, b, null) : xcbArithSrc(r)),
-      ((al_truthy(subP) && (!(va === null))) ? cons(va, true) : null),
+      ((al_truthy(subP) && (!(va === null))) ? cons(va, xcbBnd(b)) : null),
       (al_truthy(subP) ? xcbSmallK(b) : null)
     ), 0n, null];
   } else {
@@ -732,7 +737,7 @@ function xcaStepCmp(c, st, ins, idx) {
       st1,
       fs,
       xcbCmpSrc(a, b, same),
-      ((va1 === null) ? null : cons(va1, xctNn(b))),
+      ((va1 === null) ? null : cons(va1, xcbBnd(b))),
       xcbSmallK(b)
     ), 0n, null];
   }
@@ -1453,7 +1458,12 @@ function xcaStepCond(c, st, ins, idx) {
     c,
     (xcbWhere(c, idx) + ": " + al_str(op) + " on secret register x" + al_str(nth(1n, ins)) + " (secret branch)")
   )));
-  const sts = (al_truthy(bc) ? xcbEdgeStates(st, xcaCc(nth(1n, ins)), fl) : cons(st, st));
+  const sg = (
+    al_truthy(tb)
+      ? (al_bool((nth(2n, ins) === 63n)) && al_bool((!(xcbVn(st, nth(1n, ins)) === null))))
+      : null
+  );
+  const sts = (al_truthy(bc) ? xcbEdgeStates(st, xcaCc(nth(1n, ins)), fl) : ((al_truthy(sg) && al_eq(op, sym("tbnz"))) ? cons(xcbSgnRefine(st, xcbVn(st, nth(1n, ins))), st) : (al_truthy(sg) ? cons(st, xcbSgnRefine(st, xcbVn(st, nth(1n, ins)))) : cons(st, st))));
   return xcaCondOut(c1, sts, idx, dec, tgt);
 }
 

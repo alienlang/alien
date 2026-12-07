@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 123 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 128 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -431,7 +431,7 @@ export function xcbLoad(c: XaiCfgMap, st: unknown, b: bigint, ix: bigint, disp: 
     const [s, fx_2] = xctRgReadWord(c1, xctBaseIds(base), orel, ((ix < 0n) ? w : 0n));
     const v = xcbLoadedAv(s, fx_2, w, signedP, xcbRawRegionsP(c1, base));
     const fv = ((ix < 0n) ? xctFldLoad(c1, xctBaseIds(base), orel, w) : null);
-    return [c1, ((!(fv === null)) ? fv : (((ix < 0n) && al_truthy(xctMetaLoadP(c1, base, orel))) ? xctWithNn(v) : v))];
+    return [c1, ((!(fv === null)) ? fv : (((ix < 0n) && al_truthy(xctMetaLoadP(c1, base, orel))) ? xctMetaAv(v, orel) : v))];
   }
 }
 
@@ -668,15 +668,80 @@ export function xcbStepAlu(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
     return [c, xcbSetFlags(xcbSetVn(st, d, xctConst(0n), xcbFresh(idx)), null, ["eq"]), 0n, null];
   } else {
     const [r0, src] = xcbAlu(op, a, b);
-    const r = ((op === 11n) ? xcbSoImm(r0, a, nth(2n, ins)) : ((op === 12n) ? xcbSoImm(r0, a, al_wrap((0n - nth(2n, ins)))) : r0));
+    const k = ((op === 11n) ? nth(2n, ins) : ((op === 12n) ? al_wrap((0n - nth(2n, ins))) : null));
+    const r = ((k === null) ? r0 : xcbSoImm(xcbImmAdd(a, k), a, k));
     const fs = (
       (op === 37n)
         ? al_or(al_at(xcbFlags(st), 0n), () => al_or(xctS(a), () => xctS(b)))
         : al_or(xctS(a), () => xctS(b))
     );
-    const st2 = xcbSetFlags(xcbSetVn(st, d, r, xcbFresh(idx)), fs, src);
+    const st2 = xcbSetFlags(xcbOffVn(xcbSetVn(st, d, r, xcbFresh(idx)), xcbVn(st, d), k, idx), fs, src);
     return [c, st2, 0n, null];
   }
+}
+
+/** a + k for a constant k (subtracting -k when k is negative, so `xct-lb-sub` applies). */
+export function xcbImmAdd(a: unknown, k: bigint): unknown {
+  if ((k < 0n)) {
+    return xctAddsub(a, xctConst(al_wrap((0n - k))), true);
+  } else {
+    return xctAddsub(a, xctConst(k), null);
+  }
+}
+
+/** Record that the value number defined at instruction idx is src + k (block-local, for `xcb-sgn-refine`). */
+export function xcbOffVn(st: unknown, src: unknown, k: unknown, idx: bigint): unknown {
+  if (((src === null) || (k === null))) {
+    return st;
+  } else {
+    return [
+      al_at(st, 0n),
+      al_at(st, 1n),
+      al_at(st, 2n),
+      mapPut(al_at(st, 3n), ("o" + xcbFresh(idx)), cons(src, k))
+    ];
+  }
+}
+
+/**
+ * Refinement of an edge on which the value with number vn is non-negative (sign bit clear): every scalar register
+ * holding it becomes non-negative, and when vn = x - k (k > 0) every register holding x that is a non-negative fixnum
+ * gets lower bound k (x < 2^60, so x - k cannot wrap and x - k >= 0 means x >= k).
+ */
+export function xcbSgnRefine(st: unknown, vn: unknown): unknown {
+  const o = ((al_at(st, 3n)).get(("o" + al_str(vn))) ?? null);
+  const st1 = xcbVnMap(st, vn, ((v) => {
+    return xctWithNn(v);
+  }));
+  if ((pairp(o) && (tail(o) < 0n))) {
+    return xcbVnMap(st1, head(o), ((v) => {
+      if ((al_truthy(xctNn(v)) &&
+        al_truthy(xctFx(v)) &&
+        ((xctLb(v) === null) || (xctLb(v) < al_wrap((0n - tail(o))))))) {
+        return mapPut(v, 11n, al_wrap((0n - tail(o))));
+      } else {
+        return v;
+      }
+    }));
+  } else {
+    return st1;
+  }
+}
+
+/** Apply f to the value of every scalar register holding value number vn. */
+export function xcbVnMap(st: unknown, vn: unknown, f: unknown): unknown {
+  return xavListFold(
+    ((acc: any, r: any): unknown => {
+      const v = ((numberp(r) && al_equal(((al_at(acc, 3n)).get(r) ?? null), vn)) ? xcbReg(acc, r) : null);
+      if (((v === null) || (!(xctRs(v) === null)) || (!(xctSo(v) === null)))) {
+        return acc;
+      } else {
+        return xcbSetVn(acc, r, f(v), vn);
+      }
+    }),
+    st,
+    mapKeys(al_at(st, 3n))
+  );
 }
 
 /** Constant shifts (shl/shr/sar ri) with the block-local (sar (shl x 3) 3) == x identity. */
@@ -733,7 +798,9 @@ export function xcbStepCmp(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
   const va = ((al_truthy(cmpP) && (va0 === null)) ? xcbFresh(idx) : va0);
   const st1 = ((al_truthy(cmpP) && (va0 === null)) ? xcbSetVn(st, nth(1n, ins), a, va) : st);
   if (al_truthy(cmpP)) {
-    return [c, xcbSetFlagsXk(st1, s, xcbCmpSrc(a, b, same), cons(va, xctNn(b)), xcbSmallK(b)), 0n, null];
+    return [c, xcbSetFlagsXk(st1, s, xcbCmpSrc(a, b, same), cons(va, xcbBnd(b)), xcbSmallK(b)), 0n, null];
+  } else if (((op === 28n) && (nth(1n, ins) === nth(2n, ins)) && (!(va0 === null)))) {
+    return [c, xcbSetFlagsX(st, s, xcbLogicSrc(a), cons(va0, "sgn")), 0n, null];
   } else {
     return [c, xcbSetFlags(st, s, xcbLogicSrc((al_truthy(same) ? a : xctAnd(a, b)))), 0n, null];
   }
@@ -814,7 +881,7 @@ export function xcbStepMov(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
     ), null), 0n, null];
   } else if ((op === 14n)) {
     const a = xcbReg(st, nth(2n, ins));
-    return [c, xcbSetVn(st, nth(1n, ins), xcbSoImm(xctAddsub(a, xctConst(nth(3n, ins)), null), a, nth(3n, ins)), xcbFresh(idx)), 0n, null];
+    return [c, xcbOffVn(xcbSetVn(st, nth(1n, ins), xcbSoImm(xcbImmAdd(a, nth(3n, ins)), a, nth(3n, ins)), xcbFresh(idx)), xcbVn(st, nth(2n, ins)), nth(3n, ins), idx), 0n, null];
   } else if ((op === 148n)) {
     const ixv0 = xctShlK(xcbReg(st, nth(3n, ins)), nth(4n, ins));
     const ixv = (al_truthy(xcbIdxNnP(st, nth(3n, ins))) ? xctWithNn(ixv0) : ixv0);
@@ -1564,20 +1631,42 @@ export function xcbStepJcc(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
 
 /**
  * (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
- * fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
+ * edge where x <u n or x <=u n holds plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
  */
 export function xcbEdgeStates(st: unknown, cc: string, fl: unknown): unknown {
+  const sg = (pairp(al_at(fl, 2n)) && al_equal(tail(al_at(fl, 2n)), "sgn"));
   return cons(
-    xcbUbRefine(xcbFallFacts(st, cc, fl), fl, (al_equal(cc, "ge") || al_equal(cc, "g"))),
-    xcbUbRefine(st, fl, (al_equal(cc, "l") || al_equal(cc, "le")))
+    xcbUbRefine(xcbFallFacts(((al_truthy(sg) && al_equal(cc, "s")) ? xcbSgnRefine(st, head(al_at(fl, 2n))) : st), (al_equal(cc, "ae") || al_equal(cc, "a")), fl), fl, (al_equal(cc, "ge") || al_equal(cc, "g"))),
+    xcbUbRefine(xcbFallFacts(((al_truthy(sg) && al_equal(cc, "ns")) ? xcbSgnRefine(st, head(al_at(fl, 2n))) : st), (al_equal(cc, "b") || al_equal(cc, "be")), fl), fl, (al_equal(cc, "l") || al_equal(cc, "le")))
   );
 }
 
-/** Fallthrough refinement of jae/jnb (x >=u n not taken: x <u n) and ja (x <=u n): x is non-negative when n is. */
-export function xcbFallFacts(st: unknown, cc: string, fl: unknown): unknown {
+/** Compare right-operand bound recorded in the flags: 2 for a non-negative fixnum scalar, t for non-negative, else nil. */
+export function xcbBnd(b: unknown): unknown {
+  if ((al_truthy(xctNn(b)) && al_truthy(xctFx(b)) && (xctRs(b) === null) && (xctSo(b) === null))) {
+    return 2n;
+  } else if (al_truthy(xctNn(b))) {
+    return true;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Refinement of an edge on which the last compare x <u n or x <=u n holds (holds-p): x is non-negative when n is,
+ * and when n is a non-negative fixnum every scalar register holding x's value number is one too (persisting past labels).
+ */
+export function xcbFallFacts(st: unknown, holdsP: boolean, fl: unknown): unknown {
   const x = al_at(fl, 2n);
-  if ((pairp(x) && al_truthy(tail(x)) && (al_equal(cc, "ae") || al_equal(cc, "a")))) {
-    return [al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), mapPut(al_at(st, 3n), ("nn" + head(x)), true)];
+  if ((pairp(x) && (al_eq(tail(x), true) || al_equal(tail(x), 2n)) && al_truthy(holdsP))) {
+    const st1 = [al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), mapPut(al_at(st, 3n), ("nn" + head(x)), true)];
+    if (al_equal(tail(x), 2n)) {
+      return xcbVnMap(st1, head(x), ((v) => {
+        return xctWithNn(mapPut(v, 4n, true));
+      }));
+    } else {
+      return st1;
+    }
   } else {
     return st;
   }
