@@ -1912,7 +1912,9 @@ func xaAcrReactorRtDepSigs(sigs any) any {
 	__th_27 := xaSbPut("rt_acr_signal_sleeping_peer", nil, __th_26)
 	__th_28 := xaSbPut("rt_acr_wake_batch_on_worker", []any{"i64"}, __th_27)
 	__th_29 := xaSbPut("rt_acr_dio_stat_fd", []any{"i64"}, __th_28)
-	return xaSbPut("rt_acr_dio_detach_cstr", []any{"i64", "i64"}, __th_29)
+	__th_30 := xaSbPut("rt_acr_dio_detach_cstr", []any{"i64", "i64"}, __th_29)
+	__th_31 := xaSbPut("rt_acr_pagesz", []any{"i64"}, __th_30)
+	return xaSbPut("rt_acr_madvise", []any{"i64"}, __th_31)
 }
 
 // Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,

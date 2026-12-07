@@ -4079,7 +4079,15 @@ xa_acr_upb_zc_write_routines() ->
                         ],
                         [
                             'if',
-                            ['or', ['==', rc, -1000], ['==', rc, -11], ['==', rc, -22], ['==', rc, -95]],
+                            [
+                                'or',
+                                ['==', rc, -1000],
+                                ['==', rc, -11],
+                                ['==', rc, -12],
+                                ['==', rc, -22],
+                                ['==', rc, -95],
+                                ['==', rc, -105]
+                            ],
                             [progn, ['set!', result, [call, "rt_acr_zc_sync", th, fd, data, off, deadline]], [break]]
                         ],
                         ['if', ['or', ['<=', rc, 0], ['>', rc, n]], [break]],
