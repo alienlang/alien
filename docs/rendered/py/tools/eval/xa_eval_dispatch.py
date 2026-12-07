@@ -127,6 +127,8 @@ def xae_dispatch_pure_tail(bname, arg_vals, genv):
         return xae_b_xa_std_parse_lisp_try(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("futurep")):
         return xae_b_futurep(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("vec-append")) or al_equal(__xar_case_k, sym("vec-push")) or al_equal(__xar_case_k, sym("vec-sub")) or al_equal(__xar_case_k, sym("vec-take")) or al_equal(__xar_case_k, sym("vec-drop")) or al_equal(__xar_case_k, sym("vec-tail")):
+        return xae_t21_dispatch(bname, arg_vals, genv)
     elif al_equal(__xar_case_k, sym("ffi-null-ptr")):
         xae_arity0(arg_vals, "ffi-null-ptr")
         return 0
@@ -983,7 +985,7 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("sys-fd-write-bytes")
     ])
     return [
-        xae_word_reg_builtins(m2),
+        xae_t21_reg_builtins(xae_word_reg_builtins(m2)),
         0,
         {},
         {},

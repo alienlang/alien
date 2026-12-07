@@ -2132,20 +2132,37 @@ func xaeModTypeExprP(expr any, typs any, aliases any, modmap any, tpset any) any
 			return (n == 1)
 		} else if (alTruthy(isBang) && alEqual(s, "vec")) {
 			return alAnd(
-				(n == 1),
+				alOr(
+					(n == 1),
+					func() any {
+						return alAnd((n == 2), func() any { return xaeVecLenOkP(alHead(alTail(args))) })
+					},
+				),
 				func() any {
 					return xaeModTypeExprP(alHead(args), typs, aliases, modmap, tpset)
 				},
 			)
 		} else if (alTruthy(isBang) && alEqual(s, "map")) {
 			return alAnd((n == 2), func() any { return xaeModTypeExprListP(args, typs, aliases, modmap, tpset) })
+		} else if (alTruthy(isBang) && alTruthy(xaeTypedVecHeadP(s))) {
+			return alAnd((n == 1), func() any { return xaeVecLenOkP(alHead(args)) })
 		} else if alTruthy(isBang) {
 			return nil
-		} else if (alEqual(s, "list") ||
-			alEqual(s, "vec") ||
-			alEqual(s, "pvec") ||
-			alEqual(s, "?") ||
-			alEqual(s, "future")) {
+		} else if alEqual(s, "vec") {
+			return alAnd(
+				alOr(
+					(n == 1),
+					func() any {
+						return alAnd((n == 2), func() any { return xaeVecLenOkP(alHead(alTail(args))) })
+					},
+				),
+				func() any {
+					return xaeModTypeExprP(alHead(args), typs, aliases, modmap, tpset)
+				},
+			)
+		} else if alTruthy(xaeTypedVecHeadP(s)) {
+			return alAnd((n == 1), func() any { return xaeVecLenOkP(alHead(args)) })
+		} else if (alEqual(s, "list") || alEqual(s, "pvec") || alEqual(s, "?") || alEqual(s, "future")) {
 			return alAnd(
 				(n == 1),
 				func() any {

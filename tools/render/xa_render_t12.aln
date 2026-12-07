@@ -89,28 +89,33 @@
          (or (and (not (null tpset)) (has tpset nm))
              (xar-all-tparams-has-p nm stbl)))))
 
-;; Symbolic length of `(vec T N)` / `(pvec T N)`, or "" when the annotation declares no length
-;; variable (a literal length keeps the existing integer path).
+;; Symbolic or compound linear length of `(vec T L)` / `(pvec T L)`, or "" when none.
 (def xar-t12-vec-tail-len-sym (args stbl tpset) -> str
-  (if (and (pairp args) (pairp (cdr args)) (null (cddr args))
-           (xar-t12-len-var-p (cadr args) stbl tpset))
-    (str (cadr args))
+  (if (and (pairp args) (pairp (cdr args)) (null (cddr args)))
+    (let ((slot (cadr args)))
+      (cond
+        ((xar-t12-len-var-p slot stbl tpset) (str slot))
+        ((xar-t21-compound-len-p slot stbl tpset) (xar-t21-len-raw-str slot))
+        (t "")))
     ""))
 
-;; Symbolic length of a packed `(f64-vec N)`-style annotation, or "" when it declares none.
+;; Symbolic or compound linear length of a packed `(f64-vec L)`-style annotation, or "" when none.
 (def xar-t12-prim-vec-len-sym (args stbl tpset) -> str
-  (if (and (pairp args) (null (cdr args)) (xar-t12-len-var-p (car args) stbl tpset))
-    (str (car args))
+  (if (and (pairp args) (null (cdr args)))
+    (let ((slot (car args)))
+      (cond
+        ((xar-t12-len-var-p slot stbl tpset) (str slot))
+        ((xar-t21-compound-len-p slot stbl tpset) (xar-t21-len-raw-str slot))
+        (t "")))
     ""))
 
 ;; `/* len=N */` provenance comment for a symbolic length, the counterpart of `xar-len-cmt`.
 (def xar-t12-len-cmt-s ((s str)) -> str
   (cat " /* len=" s " */"))
 
-;; Comment spelling of a symbolic vector length: the reader lowercases symbols, so a length variable
-;; is shown in the same identifier casing a target gives its type parameters (`N`, not `n`).
+;; Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
 (def xar-t12-len-ident ((s str) kw) -> str
-  (if (fx= (len s) 0) s (xar-pascal-ident s kw)))
+  (xar-t21-len-ident s kw))
 
 ;; Python, JavaScript, TypeScript and Rust spelling of a vector whose length is a header length
 ;; variable: erasable everywhere, so only the provenance tag each target can carry survives.
@@ -134,15 +139,17 @@
       (if has-ret (list params (cadr rest)) (list params)))))
 
 ;; Split a form into its length slot (nil when it is not a length-indexed vector) and the subforms
-;; still to walk, so `(f64-vec N)` never files `N` as an ordinary type use.
+;; still to walk, so `(f64-vec N)` and `(f64-vec (+ M N))` never file length variables as ordinary type uses.
 (def- xar-t12-split-len-slot (f)
   (bind (_isb hn) (xar-strip-bang (string-downcase (str (car f))))
     (let ((args (cdr f)))
       (cond
-        ((and (xar-prim-vec-head-p hn) (pairp args) (null (cdr args)) (symbolp (car args)))
+        ((and (xar-prim-vec-head-p hn) (pairp args) (null (cdr args))
+              (or (symbolp (car args)) (xar-t21-len-shape-p (car args))))
          (values (car args) nil))
         ((and (or (equal hn "vec") (equal hn "pvec"))
-              (pairp args) (pairp (cdr args)) (null (cddr args)) (symbolp (cadr args)))
+              (pairp args) (pairp (cdr args)) (null (cddr args))
+              (or (symbolp (cadr args)) (xar-t21-len-shape-p (cadr args))))
          (values (cadr args) (list (car args))))
         (t (values nil f))))))
 
@@ -161,7 +168,10 @@
         (t
          (bind (lslot subs) (xar-t12-split-len-slot f)
            (xar-t12-scan-loop (xar-push-list-rev subs rem)
-             (if (null lslot) lens (put lens (string-downcase (str lslot)) t))
+             (cond
+               ((null lslot) lens)
+               ((symbolp lslot) (put lens (string-downcase (str lslot)) t))
+               (t (xar-t21-collect-len-vars lslot lens)))
              others)))))))
 
 ;; Keep the header parameters that occur only in length slots, in declaration order.

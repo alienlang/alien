@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,a64,eval
+(def (f M N) ((a (vec i64 (* M N)))) (len a))
+(def main () 0)

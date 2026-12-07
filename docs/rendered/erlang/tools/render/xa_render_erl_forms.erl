@@ -1876,7 +1876,7 @@ end ++ ExpTypeLine ++ "\n"),
         RecStr = bytes_concat(lists:reverse(RecAcc)),
         TypeStr = bytes_concat(lists:reverse(TypeAcc)),
         FnStr = (bytes_concat(lists:reverse(FnAcc)) ++ TopFn),
-        HelperStr = (xar_erl_render_helpers(FnStr) ++ xar_t11_erl_num_helpers(Info)),
+        HelperStr = (xar_erl_render_helpers(FnStr) ++ xar_t11_erl_num_helpers(Info) ++ xar_t21_erl_prelude(FnStr)),
         Out = xar_go_fix_utf8((Banner ++ ModHdr ++ RecStr ++ TypeStr ++ FnStr ++ HelperStr)),
         al_vec([Out, Df, St, Ef, xar_count_lines(Out)])
     end,

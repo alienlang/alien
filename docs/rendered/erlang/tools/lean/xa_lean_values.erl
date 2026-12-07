@@ -1242,6 +1242,7 @@ xal_builtin_unary(Op) ->
         reverse -> "aReverse";
         length -> "aLength";
         'vec-len' -> "aVecLen";
+        'vec-tail' -> "aVecTail";
         'map-len' -> "aMapLen";
         len -> "aLen";
         'string-length' -> "aStrLen";
@@ -1307,6 +1308,10 @@ xal_builtin_binary(Op) ->
         'char-code-at' -> "aCharCodeAt";
         byte -> "aCharCodeAt";
         'vec-ref' -> "aVecRef";
+        'vec-append' -> "aVecAppend";
+        'vec-push' -> "aVecPush";
+        'vec-take' -> "aVecTake";
+        'vec-drop' -> "aVecDrop";
         at -> "aAt";
         nth -> "aNth";
         assoc -> "aAssoc";
@@ -1334,6 +1339,7 @@ xal_builtin_ternary(Op) ->
         'map-get-or' -> "aMapGetOr";
         'get-or' -> "aMapGetOr";
         'vec-get-or' -> "aVecGetOr";
+        'vec-sub' -> "aVecSub";
         'f32-vec-set' -> "aF32VecSet";
         'i32-vec-set' -> "aI32VecSet";
         'u8-vec-set' -> "aU8VecSet";
@@ -2058,33 +2064,27 @@ xal_type_kind_in(Ty, TpEnv, Smap, Dmap, AllowAval) ->
                                 ];
                                 false -> case ((Hs =:= "i64-vec") andalso
                                     (Tlen =:= 1) andalso
-                                    ((not al_null(xal_vec_len_lit_p(al_car(Targs)))) orelse
-                                        al_truthy(xal_t12_len_sym_p(al_car(Targs))))) of
+                                    al_truthy(xal_t21c_len_slot_k_p(al_car(Targs)))) of
                                     true -> i64vec;
                                     false -> case ((Hs =:= "f64-vec") andalso
                                         (Tlen =:= 1) andalso
-                                        ((not al_null(xal_vec_len_lit_p(al_car(Targs)))) orelse
-                                            al_truthy(xal_t12_len_sym_p(al_car(Targs))))) of
+                                        al_truthy(xal_t21c_len_slot_k_p(al_car(Targs)))) of
                                         true -> f64vec;
                                         false -> case ((Hs =:= "f32-vec") andalso
                                             (Tlen =:= 1) andalso
-                                            ((not al_null(xal_vec_len_lit_p(al_car(Targs)))) orelse
-                                                al_truthy(xal_t12_len_sym_p(al_car(Targs))))) of
+                                            al_truthy(xal_t21c_len_slot_k_p(al_car(Targs)))) of
                                             true -> f32vec;
                                             false -> case ((Hs =:= "i32-vec") andalso
                                                 (Tlen =:= 1) andalso
-                                                ((not al_null(xal_vec_len_lit_p(al_car(Targs)))) orelse
-                                                    al_truthy(xal_t12_len_sym_p(al_car(Targs))))) of
+                                                al_truthy(xal_t21c_len_slot_k_p(al_car(Targs)))) of
                                                 true -> i32vec;
-                                                false -> case ((Hs =:= "u8-vec") andalso
-                                                    (Tlen =:= 1) andalso
-                                                    ((not al_null(xal_vec_len_lit_p(al_car(Targs)))) orelse
-                                                        al_truthy(xal_t12_len_sym_p(al_car(Targs))))) of
+                                                false -> case ((Hs =:= "u8-vec") andalso (Tlen =:= 1) andalso al_truthy(xal_t21c_len_slot_k_p(al_car(Targs)))) of
                                                     true -> u8vec;
                                                     false -> case ((AllowAval =:= nil orelse AllowAval =:= []) andalso
                                                         (Hs =:= "vec") andalso
                                                         (Tlen =:= 2) andalso
-                                                        al_truthy(xal_t12_len_sym_p(al_car(al_cdr(Targs))))) of
+                                                        (al_truthy(xal_t12_len_sym_p(al_car(al_cdr(Targs)))) orelse
+                                                            al_truthy(xal_t21c_lin_shape_p(al_car(al_cdr(Targs)))))) of
                                                         true -> bvec;
                                                         false -> case ((AllowAval =:= nil orelse AllowAval =:= []) andalso (Hs =:= "?") andalso (Tlen =:= 1)) of
                                                             true -> Ik_1 = xal_type_kind_in(al_car(Targs), TpEnv, Smap, Dmap, nil),
@@ -2392,16 +2392,14 @@ xal_type_to_lean_inner(Ty, Tpset, Smap, Dmap, TopP) ->
                         end;
                         false -> case (((Hs =:= "i64-vec") orelse (Hs =:= "i32-vec") orelse (Hs =:= "u8-vec")) andalso
                             (Tlen =:= 1) andalso
-                            ((not al_null(xal_vec_len_lit_p(al_car(Targs)))) orelse
-                                al_truthy(xal_t12_len_sym_p(al_car(Targs))))) of
+                            al_truthy(xal_t21c_len_slot_k_p(al_car(Targs)))) of
                             true -> case al_truthy(TopP) of
                                 true -> "List Int";
                                 false -> "(List Int)"
                             end;
                             false -> case (((Hs =:= "f32-vec") orelse (Hs =:= "f64-vec")) andalso
                                 (Tlen =:= 1) andalso
-                                ((not al_null(xal_vec_len_lit_p(al_car(Targs)))) orelse
-                                    al_truthy(xal_t12_len_sym_p(al_car(Targs))))) of
+                                al_truthy(xal_t21c_len_slot_k_p(al_car(Targs)))) of
                                 true -> case al_truthy(TopP) of
                                     true -> "List Float";
                                     false -> "(List Float)"
@@ -2502,13 +2500,11 @@ xal_type_decidable_eq_memo(Ty, Tpset, Smap, Dmap, Depth, Memo) ->
                         true -> xal_type_decidable_eq_memo(al_car(Targs), Tpset, Smap, Dmap, al_wrap((Depth - 1)), Memo);
                         false -> case (((Hs =:= "f32-vec") orelse (Hs =:= "f64-vec")) andalso
                             (Tlen =:= 1) andalso
-                            ((not al_null(xal_vec_len_lit_p(al_car(Targs)))) orelse
-                                al_truthy(xal_t12_len_sym_p(al_car(Targs))))) of
+                            al_truthy(xal_t21c_len_slot_k_p(al_car(Targs)))) of
                             true -> {values, nil, Memo};
                             false -> case (((Hs =:= "i64-vec") orelse (Hs =:= "i32-vec") orelse (Hs =:= "u8-vec")) andalso
                                 (Tlen =:= 1) andalso
-                                ((not al_null(xal_vec_len_lit_p(al_car(Targs)))) orelse
-                                    al_truthy(xal_t12_len_sym_p(al_car(Targs))))) of
+                                al_truthy(xal_t21c_len_slot_k_p(al_car(Targs)))) of
                                 true -> {values, true, Memo};
                                 false -> case (((Hs =:= "vec") andalso ((Tlen =:= 1) orelse (Tlen =:= 2))) orelse
                                     (((Hs =:= "pvec") orelse (Hs =:= "?") orelse (Hs =:= "pid")) andalso (Tlen =:= 1)) orelse
@@ -3759,16 +3755,19 @@ end);
                                     false -> al_cdr(Rb)
                                 end,
                                 al_cons(Ml_1, Ex_1);
-                                false -> case (is_atom(Hd) andalso maps:is_key(Hd, xal_vt_get_map_k(Vt, 14))) of
-                                    true -> Ent = maps:get(Hd, xal_vt_get_map_k(Vt, 14), nil),
-                                    FnLen = al_car(Ent),
-                                    Pvlens = al_cdr(Ent),
-                                    case ((not (FnLen =:= nil orelse FnLen =:= [])) andalso
-                                        al_truthy(xal_call_vlens_ok_p(al_cdr(Vexpr), Pvlens, Vt, nil))) of
-                                        true -> al_cons(FnLen, FnLen);
+                                false -> case al_truthy(xal_t21c_vecx_op_p(Hd)) of
+                                    true -> xal_t21c_vec_known_len_range(Hd, al_cdr(Vexpr), Vt);
+                                    false -> case (is_atom(Hd) andalso maps:is_key(Hd, xal_vt_get_map_k(Vt, 14))) of
+                                        true -> Ent = maps:get(Hd, xal_vt_get_map_k(Vt, 14), nil),
+                                        FnLen = al_car(Ent),
+                                        Pvlens = al_cdr(Ent),
+                                        case ((not (FnLen =:= nil orelse FnLen =:= [])) andalso
+                                            al_truthy(xal_call_vlens_ok_p(al_cdr(Vexpr), Pvlens, Vt, nil))) of
+                                            true -> al_cons(FnLen, FnLen);
+                                            false -> [0]
+                                        end;
                                         false -> [0]
-                                    end;
-                                    false -> [0]
+                                    end
                                 end
                             end
                         end

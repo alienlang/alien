@@ -535,7 +535,10 @@ function xarT11Prepare(forms, lang) {
   const norms = xarUserNorms(forms);
   const pre = xarT18bPreparePre(forms, lang);
   const [ui, un] = xarNumTypeUses(pre);
-  const out = xarT15Prepare(xarT18bPrepareDyn(xarT11NumPass(xarT11Desugar(pre, lang), lang), lang), lang);
+  const out = xarT21PrepareVecops(
+    xarT15Prepare(xarT18bPrepareDyn(xarT11NumPass(xarT11Desugar(pre, lang), lang), lang), lang),
+    lang
+  );
   return [out, mapPut(mapPut(mapPut(mapPut(new Map(), "norms", norms), "ui", ui), "un", un), "helpers", xarT11HelperUses(out, new Map()))];
 }
 
@@ -1342,7 +1345,14 @@ function xarIsTypeExprCtxP(ty, stbl, tpset, modCtx) {
             ? true
             : (
               (n === 2n)
-                ? ((xarVecTailLen(args) >= 0n) ? true : xarT12LenVarP(head(tail(args)), stbl, tpset))
+                ? (
+                  (xarVecTailLen(args) >= 0n)
+                    ? true
+                    : al_or(
+                      xarT12LenVarP(head(tail(args)), stbl, tpset),
+                      () => xarT21CompoundLenP(head(tail(args)), stbl, tpset)
+                    )
+                )
                 : null
             )
         ))
@@ -1354,7 +1364,11 @@ function xarIsTypeExprCtxP(ty, stbl, tpset, modCtx) {
     } else if (al_truthy(xarPrimVecHeadP(hn))) {
       return (
         (n === 1n)
-          ? ((xarPrimVecLen(args) >= 0n) ? true : xarT12LenVarP(head(args), stbl, tpset))
+          ? (
+            (xarPrimVecLen(args) >= 0n)
+              ? true
+              : al_or(xarT12LenVarP(head(args), stbl, tpset), () => xarT21CompoundLenP(head(args), stbl, tpset))
+          )
           : null
       );
     } else if (al_truthy(isb)) {
@@ -1366,7 +1380,14 @@ function xarIsTypeExprCtxP(ty, stbl, tpset, modCtx) {
             ? true
             : (
               (n === 2n)
-                ? ((xarVecTailLen(args) >= 0n) ? true : xarT12LenVarP(head(tail(args)), stbl, tpset))
+                ? (
+                  (xarVecTailLen(args) >= 0n)
+                    ? true
+                    : al_or(
+                      xarT12LenVarP(head(tail(args)), stbl, tpset),
+                      () => xarT21CompoundLenP(head(tail(args)), stbl, tpset)
+                    )
+                )
                 : null
             )
         ))

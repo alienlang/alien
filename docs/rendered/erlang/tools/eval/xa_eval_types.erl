@@ -335,7 +335,7 @@ xae_validate_type_expr(Texpr, Smap, Tpset, Effset, Intarg, AllowVal) ->
                                             true -> case (N =:= 1) of
                                                 true -> xae_validate_type_expr(al_car(Args), Smap, Tpset, Effset, true, nil);
                                                 false -> case al_truthy(xae_vec_len_form_p(Args, N, "!vec")) of
-                                                    true -> xae_t12_chk_lenvar_scope(al_car(al_cdr(Args)), Tpset, Texpr),
+                                                    true -> xae_t21_chk_len_scope(al_car(al_cdr(Args)), Tpset, Texpr),
                                                     xae_validate_type_expr(al_car(Args), Smap, Tpset, Effset, true, nil);
                                                     false -> xae_raise("Type error: !vec expects 1 type argument")
                                                 end
@@ -347,7 +347,7 @@ xae_validate_type_expr(Texpr, Smap, Tpset, Effset, Intarg, AllowVal) ->
                                                 end;
                                                 false -> case (al_truthy(Isb) andalso al_truthy(xae_typed_vec_head_p(S_1))) of
                                                     true -> case al_truthy(xae_typed_vec_len_form_p(Args, N, ("!" ++ S_1))) of
-                                                        true -> xae_t12_chk_lenvar_scope(al_car(Args), Tpset, Texpr);
+                                                        true -> xae_t21_chk_len_scope(al_car(Args), Tpset, Texpr);
                                                         false -> xae_raise(("Type error: uniqueness annotation !" ++ S_1 ++ " cannot be parameterized"))
                                                     end;
                                                     false -> case al_truthy(Isb) of
@@ -356,14 +356,14 @@ xae_validate_type_expr(Texpr, Smap, Tpset, Effset, Intarg, AllowVal) ->
                                                             true -> case (N =:= 1) of
                                                                 true -> xae_validate_type_expr(al_car(Args), Smap, Tpset, Effset, true, nil);
                                                                 false -> case al_truthy(xae_vec_len_form_p(Args, N, "vec")) of
-                                                                    true -> xae_t12_chk_lenvar_scope(al_car(al_cdr(Args)), Tpset, Texpr),
+                                                                    true -> xae_t21_chk_len_scope(al_car(al_cdr(Args)), Tpset, Texpr),
                                                                     xae_validate_type_expr(al_car(Args), Smap, Tpset, Effset, true, nil);
                                                                     false -> xae_raise("Type error: vec expects 1 type argument")
                                                                 end
                                                             end;
                                                             false -> case al_truthy(xae_typed_vec_head_p(S_1)) of
                                                                 true -> case al_truthy(xae_typed_vec_len_form_p(Args, N, S_1)) of
-                                                                    true -> xae_t12_chk_lenvar_scope(al_car(Args), Tpset, Texpr);
+                                                                    true -> xae_t21_chk_len_scope(al_car(Args), Tpset, Texpr);
                                                                     false -> xae_raise(("Type error: type " ++ S_1 ++ " expects 0 type arguments, got " ++ al_str(N)))
                                                                 end;
                                                                 false -> case ((S_1 =:= "list") orelse (S_1 =:= "pvec") orelse (S_1 =:= "?") orelse (S_1 =:= "future")) of
@@ -2172,11 +2172,14 @@ xae_norm_type(Typ0, Tpset, Smap) ->
                                 true -> As = al_cdr(Typ),
                                 case (not (xae_proper_list_len_loop(As, 0) =:= 2)) of
                                     true -> "vec";
-                                    false -> case al_truthy(xae_t12_len_sym_p(al_car(al_cdr(As)))) of
-                                        true -> xae_t12_lenvar_pt("vec", al_car(al_cdr(As)));
-                                        false -> case al_truthy(xae_vec_len_ok_p(al_car(al_cdr(As)))) of
-                                            true -> ("vecn:" ++ al_str(al_car(al_cdr(As))));
-                                            false -> "vec"
+                                    false -> case al_pairp(al_car(al_cdr(As))) of
+                                        true -> xae_t21_norm_vec_len("vec", al_car(al_cdr(As)));
+                                        false -> case al_truthy(xae_t12_len_sym_p(al_car(al_cdr(As)))) of
+                                            true -> xae_t12_lenvar_pt("vec", al_car(al_cdr(As)));
+                                            false -> case al_truthy(xae_vec_len_ok_p(al_car(al_cdr(As)))) of
+                                                true -> ("vecn:" ++ al_str(al_car(al_cdr(As))));
+                                                false -> "vec"
+                                            end
                                         end
                                     end
                                 end;
@@ -2184,11 +2187,14 @@ xae_norm_type(Typ0, Tpset, Smap) ->
                                     true -> As_1 = al_cdr(Typ),
                                     case (not (xae_proper_list_len_loop(As_1, 0) =:= 1)) of
                                         true -> Hs;
-                                        false -> case al_truthy(xae_t12_len_sym_p(al_car(As_1))) of
-                                            true -> xae_t12_lenvar_pt(Hs, al_car(As_1));
-                                            false -> case al_truthy(xae_vec_len_ok_p(al_car(As_1))) of
-                                                true -> (xae_typed_vec_pfx(Hs) ++ al_str(al_car(As_1)));
-                                                false -> Hs
+                                        false -> case al_pairp(al_car(As_1)) of
+                                            true -> xae_t21_norm_vec_len(Hs, al_car(As_1));
+                                            false -> case al_truthy(xae_t12_len_sym_p(al_car(As_1))) of
+                                                true -> xae_t12_lenvar_pt(Hs, al_car(As_1));
+                                                false -> case al_truthy(xae_vec_len_ok_p(al_car(As_1))) of
+                                                    true -> (xae_typed_vec_pfx(Hs) ++ al_str(al_car(As_1)));
+                                                    false -> Hs
+                                                end
                                             end
                                         end
                                     end;
@@ -2402,33 +2408,36 @@ xae_type_expected_name(Pt) ->
                             true -> ("(? (" ++ xae_type_expected_name(al_cdr(Pt)) ++ "))");
                             false -> case (is_list(Pt) andalso Pt =/= []) of
                                 true -> al_str(al_car(Pt));
-                                false -> case al_truthy(xae_str_pfx_p(Pt, "vecn:")) of
-                                    true -> ("(vec _ " ++ al_sub(Pt, 5, al_len(Pt)) ++ ")");
-                                    false -> case al_truthy(xae_str_pfx_p(Pt, "f64vn:")) of
-                                        true -> ("(f64-vec " ++ al_sub(Pt, 6, al_len(Pt)) ++ ")");
-                                        false -> case al_truthy(xae_str_pfx_p(Pt, "i64vn:")) of
-                                            true -> ("(i64-vec " ++ al_sub(Pt, 6, al_len(Pt)) ++ ")");
-                                            false -> case al_truthy(xae_str_pfx_p(Pt, "f32vn:")) of
-                                                true -> ("(f32-vec " ++ al_sub(Pt, 6, al_len(Pt)) ++ ")");
-                                                false -> case al_truthy(xae_str_pfx_p(Pt, "i32vn:")) of
-                                                    true -> ("(i32-vec " ++ al_sub(Pt, 6, al_len(Pt)) ++ ")");
-                                                    false -> case al_truthy(xae_str_pfx_p(Pt, "u8vn:")) of
-                                                        true -> ("(u8-vec " ++ al_sub(Pt, 5, al_len(Pt)) ++ ")");
-                                                        false -> case al_truthy(xae_str_pfx_p(Pt, "opt:")) of
-                                                            true -> ("(? " ++ xae_type_expected_name(xae_opt_inner_pt(Pt)) ++ ")");
-                                                            false -> case al_truthy(xae_str_pfx_p(Pt, "tup:")) of
-                                                                true -> ("(tuple " ++ al_sub(Pt, 4, al_len(Pt)) ++ ")");
-                                                                false -> case al_truthy(xae_str_pfx_p(Pt, "sym:")) of
-                                                                    true -> ("'" ++ al_sub(Pt, 4, al_len(Pt)));
-                                                                    false -> case al_truthy(xae_str_pfx_p(Pt, "rec:")) of
-                                                                        true -> al_sub(Pt, 4, al_len(Pt));
-                                                                        false -> case al_truthy(xae_str_pfx_p(Pt, "dyn:")) of
-                                                                            true -> ("(dyn " ++ al_sub(Pt, 4, al_len(Pt)) ++ ")");
-                                                                            false -> case al_truthy(xae_t12_lenvar_pt_p(Pt)) of
-                                                                                true -> xae_t12_lenvar_name(Pt);
-                                                                                false -> case is_list(Pt) of
-                                                                                    true -> Pt;
-                                                                                    false -> "any"
+                                false -> case al_truthy(xae_t21_vlin_pt_p(Pt)) of
+                                    true -> xae_t21_vlin_pt_name(Pt);
+                                    false -> case al_truthy(xae_str_pfx_p(Pt, "vecn:")) of
+                                        true -> ("(vec _ " ++ al_sub(Pt, 5, al_len(Pt)) ++ ")");
+                                        false -> case al_truthy(xae_str_pfx_p(Pt, "f64vn:")) of
+                                            true -> ("(f64-vec " ++ al_sub(Pt, 6, al_len(Pt)) ++ ")");
+                                            false -> case al_truthy(xae_str_pfx_p(Pt, "i64vn:")) of
+                                                true -> ("(i64-vec " ++ al_sub(Pt, 6, al_len(Pt)) ++ ")");
+                                                false -> case al_truthy(xae_str_pfx_p(Pt, "f32vn:")) of
+                                                    true -> ("(f32-vec " ++ al_sub(Pt, 6, al_len(Pt)) ++ ")");
+                                                    false -> case al_truthy(xae_str_pfx_p(Pt, "i32vn:")) of
+                                                        true -> ("(i32-vec " ++ al_sub(Pt, 6, al_len(Pt)) ++ ")");
+                                                        false -> case al_truthy(xae_str_pfx_p(Pt, "u8vn:")) of
+                                                            true -> ("(u8-vec " ++ al_sub(Pt, 5, al_len(Pt)) ++ ")");
+                                                            false -> case al_truthy(xae_str_pfx_p(Pt, "opt:")) of
+                                                                true -> ("(? " ++ xae_type_expected_name(xae_opt_inner_pt(Pt)) ++ ")");
+                                                                false -> case al_truthy(xae_str_pfx_p(Pt, "tup:")) of
+                                                                    true -> ("(tuple " ++ al_sub(Pt, 4, al_len(Pt)) ++ ")");
+                                                                    false -> case al_truthy(xae_str_pfx_p(Pt, "sym:")) of
+                                                                        true -> ("'" ++ al_sub(Pt, 4, al_len(Pt)));
+                                                                        false -> case al_truthy(xae_str_pfx_p(Pt, "rec:")) of
+                                                                            true -> al_sub(Pt, 4, al_len(Pt));
+                                                                            false -> case al_truthy(xae_str_pfx_p(Pt, "dyn:")) of
+                                                                                true -> ("(dyn " ++ al_sub(Pt, 4, al_len(Pt)) ++ ")");
+                                                                                false -> case al_truthy(xae_t12_lenvar_pt_p(Pt)) of
+                                                                                    true -> xae_t12_lenvar_name(Pt);
+                                                                                    false -> case is_list(Pt) of
+                                                                                        true -> Pt;
+                                                                                        false -> "any"
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end
@@ -2452,176 +2461,182 @@ xae_type_expected_name(Pt) ->
 
 %% Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, tuple, future, optional, and i64 checks.
 xae_type_ok_p(Pt, V, Smap) ->
-    case (Pt =:= 0) of
-        true -> true;
-        false -> case (Pt =:= "any") of
+    case al_truthy(xae_t21_ret_pt_p(Pt)) of
+        true -> xae_t21_ret_ok_p(Pt, V);
+        false -> case (Pt =:= 0) of
             true -> true;
-            false -> case (Pt =:= 1) of
-                true -> case is_number(V) of true -> xae_fix61p(V); false -> nil end;
-                false -> case (Pt =:= "int") of
-                    true -> (is_number(V) andalso (not is_float(V)));
-                    false -> case (Pt =:= "num") of
-                        true -> (is_float(V) orelse is_number(V));
-                        false -> case al_truthy(xae_or_pt_p(Pt)) of
-                            true -> xae_union_ok_p(al_cdr(Pt), V, Smap);
-                            false -> case al_truthy(xae_opt_pt_p(Pt)) of
-                                true -> case (V =:= nil orelse V =:= []) of
-                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                    _ ->
-                                        xae_type_ok_p(al_cdr(Pt), V, Smap)
-                                end;
-                                false -> case (is_list(Pt) andalso Pt =/= []) of
-                                    true -> St = maps:get(al_car(Pt), Smap, nil),
-                                    case ((not (St =:= nil orelse St =:= [])) andalso is_atom(al_car(St))) of
-                                        true ->
-                                            Rk = xae_raw_struct_kind(al_car(St), Smap),
-                                            case (Rk =:= nil orelse Rk =:= []) of
-                                                true ->
-                                                    case al_truthy(xae_plain_vec_p(V)) of
-                                                        true ->
-                                                            ((al_len(V) =:= al_wrap((al_cdr(St) + 1))) andalso (al_at(V, 0) =:= al_car(St)));
-                                                        false -> nil
-                                                    end;
-                                                false ->
-                                                    case al_truthy(xae_raw_struct_p(V)) of
-                                                        true ->
-                                                            case (xae_raw_struct_rkind(V) =:= Rk) of
-                                                                true ->
-                                                                    begin
-                                                                        Iv = xae_raw_struct_inner(V),
-                                                                        case (al_len(Iv) =:= al_wrap((al_cdr(St) + 1))) of
-                                                                            true ->
-                                                                                case (al_at(Iv, 0) =:= al_car(St)) of
-                                                                                    true ->
-                                                                                        xae_raw_struct_fields_ok_p(Iv, 1, al_cdr(St), Rk);
-                                                                                    false -> nil
-                                                                                end;
-                                                                            false -> nil
-                                                                        end
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end
-                                            end;
-                                        false ->
-                                            Dt = maps:get(al_cdr(Pt), Smap, nil),
-                                            case (Dt =:= nil orelse Dt =:= []) of
-                                                true -> true;
-                                                false ->
-                                                    case al_truthy(xae_plain_vec_p(V)) of
-                                                        true ->
-                                                            case (al_len(V) >= 1) of
-                                                                true ->
-                                                                    begin
-                                                                        Tg = al_at(V, 0),
-                                                                        case is_number(Tg) of
-                                                                            true ->
-                                                                                case al_truthy(xae_fix61p(Tg)) of
-                                                                                    true ->
-                                                                                        ((Tg >= al_car(Dt)) andalso (Tg < al_wrap((al_car(Dt) + al_cdr(Dt)))));
-                                                                                    false -> nil
-                                                                                end;
-                                                                            false -> nil
-                                                                        end
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end
-                                            end
+            false -> case (Pt =:= "any") of
+                true -> true;
+                false -> case (Pt =:= 1) of
+                    true -> case is_number(V) of true -> xae_fix61p(V); false -> nil end;
+                    false -> case (Pt =:= "int") of
+                        true -> (is_number(V) andalso (not is_float(V)));
+                        false -> case (Pt =:= "num") of
+                            true -> (is_float(V) orelse is_number(V));
+                            false -> case al_truthy(xae_or_pt_p(Pt)) of
+                                true -> xae_union_ok_p(al_cdr(Pt), V, Smap);
+                                false -> case al_truthy(xae_opt_pt_p(Pt)) of
+                                    true -> case (V =:= nil orelse V =:= []) of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            xae_type_ok_p(al_cdr(Pt), V, Smap)
                                     end;
-                                    false -> case (Pt =:= "f64") of
-                                        true -> is_float(V);
-                                        false -> case (Pt =:= "str") of
-                                            true -> is_list(V);
-                                            false -> case (Pt =:= "sym") of
-                                                true -> is_atom(V);
-                                                false -> case (Pt =:= "bool") of
+                                    false -> case (is_list(Pt) andalso Pt =/= []) of
+                                        true -> St = maps:get(al_car(Pt), Smap, nil),
+                                        case ((not (St =:= nil orelse St =:= [])) andalso is_atom(al_car(St))) of
+                                            true ->
+                                                Rk = xae_raw_struct_kind(al_car(St), Smap),
+                                                case (Rk =:= nil orelse Rk =:= []) of
+                                                    true ->
+                                                        case al_truthy(xae_plain_vec_p(V)) of
+                                                            true ->
+                                                                ((al_len(V) =:= al_wrap((al_cdr(St) + 1))) andalso (al_at(V, 0) =:= al_car(St)));
+                                                            false -> nil
+                                                        end;
+                                                    false ->
+                                                        case al_truthy(xae_raw_struct_p(V)) of
+                                                            true ->
+                                                                case (xae_raw_struct_rkind(V) =:= Rk) of
+                                                                    true ->
+                                                                        begin
+                                                                            Iv = xae_raw_struct_inner(V),
+                                                                            case (al_len(Iv) =:= al_wrap((al_cdr(St) + 1))) of
+                                                                                true ->
+                                                                                    case (al_at(Iv, 0) =:= al_car(St)) of
+                                                                                        true ->
+                                                                                            xae_raw_struct_fields_ok_p(Iv, 1, al_cdr(St), Rk);
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end
+                                                end;
+                                            false ->
+                                                Dt = maps:get(al_cdr(Pt), Smap, nil),
+                                                case (Dt =:= nil orelse Dt =:= []) of
                                                     true -> true;
-                                                    false -> case (Pt =:= "list") of
-                                                        true -> ((V =:= nil orelse V =:= []) orelse (is_list(V) andalso V =/= []));
-                                                        false -> case (Pt =:= "pair") of
-                                                            true -> (is_list(V) andalso V =/= []);
-                                                            false -> case (Pt =:= "fn") of
-                                                                true -> case al_truthy(functionp(V)) of true -> (not al_truthy(xae_futurep(V))); false -> nil end;
-                                                                false -> case (Pt =:= "future") of
-                                                                    true -> xae_futurep(V);
-                                                                    false -> case (Pt =:= "vec") of
-                                                                        true -> xae_vecp(V);
-                                                                        false -> case (Pt =:= "pvec") of
-                                                                            true -> case al_truthy(xae_plain_vec_p(V)) of true -> al_vecp(V); false -> nil end;
-                                                                            false -> case (Pt =:= "map") of
-                                                                                true -> xae_mapp(V);
-                                                                                false -> case (Pt =:= "slice") of
-                                                                                    true -> slicep(V);
-                                                                                    false -> case (Pt =:= "pid") of
-                                                                                        true -> is_pid(V);
-                                                                                        false -> case (Pt =:= "i64-vec") of
-                                                                                            true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
-                                                                                            false -> case (Pt =:= "f32-vec") of
+                                                    false ->
+                                                        case al_truthy(xae_plain_vec_p(V)) of
+                                                            true ->
+                                                                case (al_len(V) >= 1) of
+                                                                    true ->
+                                                                        begin
+                                                                            Tg = al_at(V, 0),
+                                                                            case is_number(Tg) of
+                                                                                true ->
+                                                                                    case al_truthy(xae_fix61p(Tg)) of
+                                                                                        true ->
+                                                                                            ((Tg >= al_car(Dt)) andalso (Tg < al_wrap((al_car(Dt) + al_cdr(Dt)))));
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end
+                                                end
+                                        end;
+                                        false -> case (Pt =:= "f64") of
+                                            true -> is_float(V);
+                                            false -> case (Pt =:= "str") of
+                                                true -> is_list(V);
+                                                false -> case (Pt =:= "sym") of
+                                                    true -> is_atom(V);
+                                                    false -> case (Pt =:= "bool") of
+                                                        true -> true;
+                                                        false -> case (Pt =:= "list") of
+                                                            true -> ((V =:= nil orelse V =:= []) orelse (is_list(V) andalso V =/= []));
+                                                            false -> case (Pt =:= "pair") of
+                                                                true -> (is_list(V) andalso V =/= []);
+                                                                false -> case (Pt =:= "fn") of
+                                                                    true -> case al_truthy(functionp(V)) of true -> (not al_truthy(xae_futurep(V))); false -> nil end;
+                                                                    false -> case (Pt =:= "future") of
+                                                                        true -> xae_futurep(V);
+                                                                        false -> case (Pt =:= "vec") of
+                                                                            true -> xae_vecp(V);
+                                                                            false -> case (Pt =:= "pvec") of
+                                                                                true -> case al_truthy(xae_plain_vec_p(V)) of true -> al_vecp(V); false -> nil end;
+                                                                                false -> case (Pt =:= "map") of
+                                                                                    true -> xae_mapp(V);
+                                                                                    false -> case (Pt =:= "slice") of
+                                                                                        true -> slicep(V);
+                                                                                        false -> case (Pt =:= "pid") of
+                                                                                            true -> is_pid(V);
+                                                                                            false -> case (Pt =:= "i64-vec") of
                                                                                                 true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
-                                                                                                false -> case (Pt =:= "i32-vec") of
+                                                                                                false -> case (Pt =:= "f32-vec") of
                                                                                                     true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
-                                                                                                    false -> case (Pt =:= "u8-vec") of
+                                                                                                    false -> case (Pt =:= "i32-vec") of
                                                                                                         true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
-                                                                                                        false -> case (Pt =:= "strbuf") of
-                                                                                                            true -> strbufp(V);
-                                                                                                            false -> case (Pt =:= "f64-vec") of
-                                                                                                                true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
-                                                                                                                false -> case (Pt =:= "i64raw") of
-                                                                                                                    true -> xae_fix64p(V);
-                                                                                                                    false -> case al_truthy(xae_str_pfx_p(Pt, "vecn:")) of
-                                                                                                                        true -> N = xae_parse_uint_loop(Pt, 5, al_len(Pt), 0),
-                                                                                                                        case (N >= 0) of
-                                                                                                                            true ->
-                                                                                                                                case al_truthy(xae_plain_vec_p(V)) of true -> (al_len(V) =:= N); false -> nil end;
-                                                                                                                            false -> nil
-                                                                                                                        end;
-                                                                                                                        false -> case al_truthy(xae_str_pfx_p(Pt, "f64vn:")) of
-                                                                                                                            true -> N_1 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
-                                                                                                                            ((N_1 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_1));
-                                                                                                                            false -> case al_truthy(xae_str_pfx_p(Pt, "i64vn:")) of
-                                                                                                                                true -> N_2 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
-                                                                                                                                ((N_2 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_2));
-                                                                                                                                false -> case al_truthy(xae_str_pfx_p(Pt, "f32vn:")) of
-                                                                                                                                    true -> N_3 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
-                                                                                                                                    ((N_3 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_3));
-                                                                                                                                    false -> case al_truthy(xae_str_pfx_p(Pt, "i32vn:")) of
-                                                                                                                                        true -> N_4 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
-                                                                                                                                        ((N_4 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_4));
-                                                                                                                                        false -> case al_truthy(xae_str_pfx_p(Pt, "u8vn:")) of
-                                                                                                                                            true -> N_5 = xae_parse_uint_loop(Pt, 5, al_len(Pt), 0),
-                                                                                                                                            ((N_5 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_5));
-                                                                                                                                            false -> case al_truthy(xae_str_pfx_p(Pt, "sym:")) of
-                                                                                                                                                true -> xae_t12_singleton_ok_p(Pt, V);
-                                                                                                                                                false -> case al_truthy(xae_str_pfx_p(Pt, "rec:")) of
-                                                                                                                                                    true -> xae_t15_rec_ok_p(Pt, V, Smap);
-                                                                                                                                                    false -> case al_truthy(xae_str_pfx_p(Pt, "dyn:")) of
-                                                                                                                                                        true -> xae_t18b_dyn_ok_p(Pt, V, Smap);
-                                                                                                                                                        false -> case al_truthy(xae_t12_lenvar_pt_p(Pt)) of
-                                                                                                                                                            true -> xae_type_ok_p(xae_t12_lenvar_head(Pt), V, Smap);
-                                                                                                                                                            false -> case (is_list(Pt) andalso (al_len(Pt) > 4) andalso (al_sub(Pt, 0, 4) =:= "tup:")) of
-                                                                                                                                                                true -> Tn = xae_parse_uint_loop(Pt, 4, al_len(Pt), 0),
-                                                                                                                                                                case (Tn >= 1) of
-                                                                                                                                                                    true ->
-                                                                                                                                                                        case al_truthy(xae_plain_vec_p(V)) of true -> (al_len(V) =:= Tn); false -> nil end;
-                                                                                                                                                                    false -> nil
-                                                                                                                                                                end;
-                                                                                                                                                                false -> case (is_list(Pt) andalso (al_len(Pt) > 4) andalso (al_sub(Pt, 0, 4) =:= "opt:")) of
-                                                                                                                                                                    true -> case (V =:= nil orelse V =:= []) of
-                                                                                                                                                                        true -> true;
-                                                                                                                                                                        false ->
-                                                                                                                                                                            InS = al_sub(Pt, 4, al_len(Pt)),
-                                                                                                                                                                            case (InS =:= "i64") of
-                                                                                                                                                                                true -> xae_type_ok_p(1, V, Smap);
-                                                                                                                                                                                false -> case ((al_len(InS) > 7) andalso (al_sub(InS, 0, 7) =:= "struct:")) of
-                                                                                                                                                                                    true -> xae_type_ok_p(xae_struct_pt(al_sub(InS, 7, al_len(InS))), V, Smap);
-                                                                                                                                                                                    false -> xae_type_ok_p(InS, V, Smap)
-                                                                                                                                                                                end
-                                                                                                                                                                            end
-                                                                                                                                                                    end;
-                                                                                                                                                                    false -> true
+                                                                                                        false -> case (Pt =:= "u8-vec") of
+                                                                                                            true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
+                                                                                                            false -> case (Pt =:= "strbuf") of
+                                                                                                                true -> strbufp(V);
+                                                                                                                false -> case (Pt =:= "f64-vec") of
+                                                                                                                    true -> (is_tuple(V) andalso element(1, V) =:= al_vec);
+                                                                                                                    false -> case (Pt =:= "i64raw") of
+                                                                                                                        true -> xae_fix64p(V);
+                                                                                                                        false -> case al_truthy(xae_t21_vlin_pt_p(Pt)) of
+                                                                                                                            true -> xae_t21_vlin_kind_ok_p(Pt, V);
+                                                                                                                            false -> case al_truthy(xae_str_pfx_p(Pt, "vecn:")) of
+                                                                                                                                true -> N = xae_parse_uint_loop(Pt, 5, al_len(Pt), 0),
+                                                                                                                                case (N >= 0) of
+                                                                                                                                    true ->
+                                                                                                                                        case al_truthy(xae_plain_vec_p(V)) of true -> (al_len(V) =:= N); false -> nil end;
+                                                                                                                                    false -> nil
+                                                                                                                                end;
+                                                                                                                                false -> case al_truthy(xae_str_pfx_p(Pt, "f64vn:")) of
+                                                                                                                                    true -> N_1 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
+                                                                                                                                    ((N_1 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_1));
+                                                                                                                                    false -> case al_truthy(xae_str_pfx_p(Pt, "i64vn:")) of
+                                                                                                                                        true -> N_2 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
+                                                                                                                                        ((N_2 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_2));
+                                                                                                                                        false -> case al_truthy(xae_str_pfx_p(Pt, "f32vn:")) of
+                                                                                                                                            true -> N_3 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
+                                                                                                                                            ((N_3 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_3));
+                                                                                                                                            false -> case al_truthy(xae_str_pfx_p(Pt, "i32vn:")) of
+                                                                                                                                                true -> N_4 = xae_parse_uint_loop(Pt, 6, al_len(Pt), 0),
+                                                                                                                                                ((N_4 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_4));
+                                                                                                                                                false -> case al_truthy(xae_str_pfx_p(Pt, "u8vn:")) of
+                                                                                                                                                    true -> N_5 = xae_parse_uint_loop(Pt, 5, al_len(Pt), 0),
+                                                                                                                                                    ((N_5 >= 0) andalso (is_tuple(V) andalso element(1, V) =:= al_vec) andalso (al_len(V) =:= N_5));
+                                                                                                                                                    false -> case al_truthy(xae_str_pfx_p(Pt, "sym:")) of
+                                                                                                                                                        true -> xae_t12_singleton_ok_p(Pt, V);
+                                                                                                                                                        false -> case al_truthy(xae_str_pfx_p(Pt, "rec:")) of
+                                                                                                                                                            true -> xae_t15_rec_ok_p(Pt, V, Smap);
+                                                                                                                                                            false -> case al_truthy(xae_str_pfx_p(Pt, "dyn:")) of
+                                                                                                                                                                true -> xae_t18b_dyn_ok_p(Pt, V, Smap);
+                                                                                                                                                                false -> case al_truthy(xae_t12_lenvar_pt_p(Pt)) of
+                                                                                                                                                                    true -> xae_type_ok_p(xae_t12_lenvar_head(Pt), V, Smap);
+                                                                                                                                                                    false -> case (is_list(Pt) andalso (al_len(Pt) > 4) andalso (al_sub(Pt, 0, 4) =:= "tup:")) of
+                                                                                                                                                                        true -> Tn = xae_parse_uint_loop(Pt, 4, al_len(Pt), 0),
+                                                                                                                                                                        case (Tn >= 1) of
+                                                                                                                                                                            true ->
+                                                                                                                                                                                case al_truthy(xae_plain_vec_p(V)) of true -> (al_len(V) =:= Tn); false -> nil end;
+                                                                                                                                                                            false -> nil
+                                                                                                                                                                        end;
+                                                                                                                                                                        false -> case (is_list(Pt) andalso (al_len(Pt) > 4) andalso (al_sub(Pt, 0, 4) =:= "opt:")) of
+                                                                                                                                                                            true -> case (V =:= nil orelse V =:= []) of
+                                                                                                                                                                                true -> true;
+                                                                                                                                                                                false ->
+                                                                                                                                                                                    InS = al_sub(Pt, 4, al_len(Pt)),
+                                                                                                                                                                                    case (InS =:= "i64") of
+                                                                                                                                                                                        true -> xae_type_ok_p(1, V, Smap);
+                                                                                                                                                                                        false -> case ((al_len(InS) > 7) andalso (al_sub(InS, 0, 7) =:= "struct:")) of
+                                                                                                                                                                                            true -> xae_type_ok_p(xae_struct_pt(al_sub(InS, 7, al_len(InS))), V, Smap);
+                                                                                                                                                                                            false -> xae_type_ok_p(InS, V, Smap)
+                                                                                                                                                                                        end
+                                                                                                                                                                                    end
+                                                                                                                                                                            end;
+                                                                                                                                                                            false -> true
+                                                                                                                                                                        end
+                                                                                                                                                                    end
                                                                                                                                                                 end
                                                                                                                                                             end
                                                                                                                                                         end

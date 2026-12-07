@@ -1029,6 +1029,9 @@ func xaeEvalDefForm(args any, lenv any, genv any) (any, any) {
 		}()
 		cbody := xaeTconWrapBody(body, xaeTconSpec(cns, alHead(alTail(args)), nil))
 		clenv := func() any { if ((!(alLen(tpset) == 0)) || (!(alLen(effset) == 0))) { return alCons(alCons(alSym("__xa_tscope"), alCons(tpset, effset)), lenv) }; return lenv }()
+		ptypes := xaeOptPts(xaeParamsPtypes(alHead(alTail(args)), tpset, smap))
+		rt := func() any { if alTruthy(hasRet) { return xaeRetMarker(alHead(rpair), tpset, smap) }; return nil }()
+		_vlinchk := xaeT21ChkSigAnchors(ptypes, rt)
 		clo := xaeMakeCloTrc(
 			params,
 			cbody,
@@ -1038,8 +1041,8 @@ func xaeEvalDefForm(args any, lenv any, genv any) (any, any) {
 			reqs,
 			ens,
 			decs,
-			xaeOptPts(xaeParamsPtypes(alHead(alTail(args)), tpset, smap)),
-			func() any { if alTruthy(hasRet) { return xaeRetMarker(alHead(rpair), tpset, smap) }; return nil }(),
+			ptypes,
+			rt,
 			restIdx,
 			xaeCapsOfDef(
 				after1,

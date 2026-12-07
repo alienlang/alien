@@ -458,7 +458,12 @@ xa_air_l_dual_wrapper(D, Cmod) ->
     end,
     Body = case (Sgi =:= nil orelse Sgi =:= []) of
         true -> Call;
-        false -> xa_air_l_cw_rewrap_body([Call, al_nth(1, Sgi), al_nth(2, Sgi), al_nth(3, Sgi)], nil, Cmod)
+        false ->
+            xa_air_l_cw_rewrap_body(
+                [Call, al_nth(1, Sgi), al_nth(2, Sgi), al_nth(3, Sgi), al_nth(4, Sgi)],
+                nil,
+                Cmod
+            )
     end,
     xa_dws_def_keep(
         D,

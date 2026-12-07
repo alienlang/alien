@@ -2098,10 +2098,11 @@ function xarGoRenderPrelude(body) {
       ? mapPut(u4, "AlPair", true)
       : u4
   );
-  if ((al_len(mapKeys(u5)) === 0n)) {
+  const t21 = xarT21GoPrelude(body);
+  if (((al_len(mapKeys(u5)) === 0n) && (al_len(t21) === 0n))) {
     return "";
   } else {
-    return ("// Alien semantics helpers used below\n" + xarGoPreludeCode(u5) + "\n");
+    return ("// Alien semantics helpers used below\n" + xarGoPreludeCode(u5) + t21 + "\n");
   }
 }
 

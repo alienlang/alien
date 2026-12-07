@@ -74,7 +74,7 @@
           ((null (pairp p0)) (xa-mod-rw-type rawret fntps env))
           ((symbolp t0)
            (let ((ts (string-downcase (str t0))))
-             (if (xa-str-in ts "values" "fn" "struct" "?" "tuple" "record" "!record")
+             (if (or (xa-xif-lenvec-ret-p rawret) (xa-str-in ts "values" "fn" "struct" "?" "tuple" "record" "!record"))
                (xa-mod-rw-type-lex rawret fntps env (if (xa-str-in ts "values" "?" "record" "!record") rlex nil))
                (let ((ar (xa-mod-type-arity t0 env)))
                  (if (or
@@ -2622,7 +2622,7 @@
       (if (symbolp t0)
         (let ((ts (string-downcase (str t0))))
           (cond
-            ((or (equal ts "values") (equal ts "fn") (equal ts "struct") (equal ts "?") (equal ts "tuple"))
+            ((or (xa-xif-lenvec-ret-p rawret) (equal ts "values") (equal ts "fn") (equal ts "struct") (equal ts "?") (equal ts "tuple"))
              (xa-ta-rw-type rawret submap sdmap tamap tlim))
             ((not (null (xa-avl-get ts tamap)))
              (let ((ar (nth 0 (cdr (xa-avl-get ts tamap)))))

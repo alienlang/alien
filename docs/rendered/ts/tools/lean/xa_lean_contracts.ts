@@ -670,7 +670,9 @@ function xalContractTermStruct(hd: unknown, args: unknown, len_2: unknown, vt: u
 /** Check i64-vector operations against index, length, and element facts in contracts. */
 // local
 function xalContractTermI64Vectors(hd: unknown, args: unknown, len_2: unknown, vt: unknown, tsigs: unknown, tenv: unknown, expectedK: unknown, vmap: unknown, sop: unknown, smap: unknown, dmap: unknown): unknown {
-  if ((al_eq(hd, sym("i64-vec-len")) && (len_2 === 1n))) {
+  if (al_truthy(xalT21cVecxOpP(hd))) {
+    return xalT21cTypedExpr(hd, args, len_2, vt, tsigs, tenv, true);
+  } else if ((al_eq(hd, sym("i64-vec-len")) && (len_2 === 1n))) {
     const r = xalContractTerm(head(args), vt, tsigs, tenv, sym("i64vec"));
     if (((!(r === null)) && al_truthy(xalnTagP(r, sym("i64vec"))))) {
       return cons(sym("int"), ("(aI64VecLenTyped " + tail(r) + ")"));
@@ -2070,7 +2072,8 @@ export function xalTryEmitTypedDefun(d: unknown, tsigs: unknown, tenv: unknown, 
               const invThm = (
                 ((!al_truthy(isRec)) &&
                   (!(al_truthy(xalStrContainsP(emitBody, "aVecSetChecked")))) &&
-                  (!(al_truthy(xalStrContainsP(emitBody, "aMapPutChecked")))))
+                  (!(al_truthy(xalStrContainsP(emitBody, "aMapPutChecked")))) &&
+                  (!al_truthy(xalT21cCheckedBodyP(emitBody))))
                   ? xalT18EmitInvTheorem(
                     lname,
                     params,
@@ -2094,7 +2097,8 @@ export function xalTryEmitTypedDefun(d: unknown, tsigs: unknown, tenv: unknown, 
                   (al_len(emitBody) < 512n) &&
                   (al_len(invThm) === 0n) &&
                   (!(al_truthy(xalStrContainsP(emitBody, "aVecSetChecked")))) &&
-                  (!(al_truthy(xalStrContainsP(emitBody, "aMapPutChecked")))))
+                  (!(al_truthy(xalStrContainsP(emitBody, "aMapPutChecked")))) &&
+                  (!al_truthy(xalT21cCheckedBodyP(emitBody))))
                   ? "@[simp] "
                   : ""
               );

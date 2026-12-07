@@ -1947,7 +1947,7 @@ func xarRenderErlProgramDocs(forms0 any, annotate any, cases any, docs any) (any
 		recStr := bytesConcat(reverse(recAcc))
 		typeStr := bytesConcat(reverse(typeAcc))
 		fnStr := alCat(bytesConcat(reverse(fnAcc)), topFn)
-		helperStr := alCat(xarErlRenderHelpers(fnStr), xarT11ErlNumHelpers(info))
+		helperStr := alCat(xarErlRenderHelpers(fnStr), xarT11ErlNumHelpers(info), xarT21ErlPrelude(fnStr))
 		out := xarGoFixUtf8(alCat(banner, modHdr, recStr, typeStr, fnStr, helperStr))
 		return []any{out, df, st, ef, xarCountLines(out)}
 	}()

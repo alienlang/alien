@@ -591,9 +591,10 @@
                    names0))
          ;; Rust output is a view over the host's `Val` type: it supplies `sym` itself
          (names (if (equal lang "rust") (xar-drop-name names1 "sym") names1))
-         (t15-pre (xar-t15-pjtr-prelude body lang)))
+         (t15-pre (xar-t15-pjtr-prelude body lang))
+         (t21-pre (xar-t21-pjtr-prelude body lang)))
     (if (null names)
-      t15-pre
+      (cat t15-pre t21-pre)
       (let* ((nset (xar-list-to-set names))
              (used0 (if (has nset "al_or") (put nset "al_truthy" t) nset))
              (used (if (or (has used0 "al_at") (has used0 "al_sub") (has used0 "al_vec_ref") (has used0 "al_vec_get_or"))
@@ -605,7 +606,7 @@
                      ((equal lang "js") (xar-prelude-js used nil))
                      ((equal lang "ts") (xar-prelude-js used t))
                      (t (xar-prelude-rust used)))))
-        (cat t15-pre cmt "Alien semantics helpers used below\n" code)))))
+        (cat t15-pre t21-pre cmt "Alien semantics helpers used below\n" code)))))
 
 ;; Parenthesize negative literals or unbracketed compound expressions before attaching method/indexing
 ;; suffixes.
@@ -1478,6 +1479,7 @@
       ((equal hn "__xar_t15_generic") (xar-t15-pjtr-generic args env stbl lang))
       ((equal hn "__xar_t18b_dyn_pack") (xar-t18b-pjtr-dyn-pack args env stbl lang))
       ((equal hn "__xar_t18b_dyn_call") (xar-t18b-pjtr-dyn-call args env stbl lang))
+      ((equal hn "__xar_t21_vecop") (xar-t21-render-pjtr args env stbl lang))
       ((and (not (xar-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (let* ((vals0 (xar-render-expr-list args env stbl lang nil))
               (vals1 (if (equal lang "rust")

@@ -1,7 +1,8 @@
-// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 165 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
+fn al_vec_push<T: Clone>(v: &[T], x: T) -> Vec<T> { if v.len() >= 33554432 { panic!("vector size limit exceeded"); } let mut out = v.to_vec(); out.push(x); out }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -669,6 +670,31 @@ pub fn xa_uq_consume_any(val: Val, env: Val, dead: Val, fn_: Val) -> Val {
     }
 }
 
+/// True when `base` is one of the six vector container bases produced by the family-polymorphic `vec-*` builtins.
+pub fn xa_uq_vecx_base_p(base: Val) -> Val {
+    xa_str_in(base, "vec", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
+}
+
+/// Exact vector family base of a polymorphic `vec-*` call's first argument when it is a `!T`/`&T` variable, else `"!vecx"`.
+pub fn xa_uq_vecx_res_base(args: Val, env: Val) -> Val {
+    if (pairp(args) && symbolp(head(args))) {
+        let hit = xa_avl_get(head(args).to_string(), xa_uq_env_vars(env));
+        if hit.is_none() {
+            "!vecx"
+        } else {
+            let slot = nth(0, tail(hit));
+            let b = (if stringp(slot) { slot } else { (if al_truthy(&(xa_bor_slot_p(slot))) { nth(1, slot) } else { None }) });
+            if (stringp(b) && al_truthy(&(xa_uq_vecx_base_p(b)))) {
+                b
+            } else {
+                "!vecx"
+            }
+        }
+    } else {
+        "!vecx"
+    }
+}
+
 /// Requires a value to be an unconsumed unique handle matching `want` (or `"!any"`), consuming `'uvar` and
 /// verifying container base type.
 pub fn xa_uq_consume_to_uniq(val: Val, want: Val, msg: Val, env: Val, dead: Val) -> Val {
@@ -692,6 +718,8 @@ pub fn xa_uq_consume_to_uniq(val: Val, want: Val, msg: Val, env: Val, dead: Val)
         let ubase = nth(1, val);
         if ((want == "!any") || (ubase == want)) {
             cons(val, dead)
+        } else if ((ubase == "!vecx") && al_truthy(&(xa_uq_vecx_base_p(want)))) {
+            cons(vec![sym("ufresh"), want], dead)
         } else {
             panic!("{}", concat(msg, concat(" (expected !", concat(want, concat(", got !", concat(ubase, ")"))))));
         }
@@ -711,12 +739,18 @@ pub fn xa_uq_join_vals(v1: Val, v2: Val) -> Val {
         v2
     } else if al_eq(v2, sym("err")) {
         v1
-    } else if (pairp(v1) &&
-        pairp(v2) &&
-        al_eq(head(v1), sym("ufresh")) &&
-        al_eq(head(v2), sym("ufresh")) &&
-        (nth(1, v1) == nth(1, v2))) {
-        v1
+    } else if (pairp(v1) && pairp(v2) && al_eq(head(v1), sym("ufresh")) && al_eq(head(v2), sym("ufresh"))) {
+        let b1 = nth(1, v1);
+        let b2 = nth(1, v2);
+        if (b1 == b2) {
+            v1
+        } else if ((b1 == "!vecx") && al_truthy(&(xa_uq_vecx_base_p(b2)))) {
+            v2
+        } else if ((b2 == "!vecx") && al_truthy(&(xa_uq_vecx_base_p(b1)))) {
+            v1
+        } else {
+            sym("shared")
+        }
     } else {
         sym("shared")
     }
@@ -822,26 +856,36 @@ pub fn xa_uq_fresh_prod_type(hn: Val, argc: Val) -> Val {
         ((argc == 2) &&
             al_truthy(&(xa_str_in(hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))))) {
         "u8-vec"
+    } else if (((argc == 2) && al_truthy(&(xa_str_in(hn, "vec-append", "vec-push", "vec-take", "vec-drop")))) ||
+        ((argc == 3) && (hn == "vec-sub")) ||
+        ((argc == 1) && (hn == "vec-tail"))) {
+        "!vecx"
     } else {
         None
     }
 }
 
-/// Recognizes fresh-allocating SIMD builtins that only borrow their input vectors read-only.
+/// Recognizes fresh-allocating vector/SIMD builtins that only borrow all their input arguments read-only.
 pub fn xa_uq_fresh_ro_p(hn: Val, argc: Val) -> Val {
-    if (argc == 2) {
-        xa_str_in(
-            hn,
-            "f64-vec-add",
-            "f64-vec-mul",
-            "f64-vec-scale",
-            "f32-vec-add",
-            "f32-vec-scale",
-            "i32-vec-add"
-        )
-    } else {
-        None
-    }
+    al_or(
+        if (argc == 2) {
+            xa_str_in(
+                hn,
+                "f64-vec-add",
+                "f64-vec-mul",
+                "f64-vec-scale",
+                "f32-vec-add",
+                "f32-vec-scale",
+                "i32-vec-add",
+                "vec-append",
+                "vec-take",
+                "vec-drop"
+            )
+        } else {
+            None
+        },
+        || (((argc == 3) && (hn == "vec-sub")) || ((argc == 1) && (hn == "vec-tail")))
+    )
 }
 
 /// Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
@@ -1406,6 +1450,17 @@ pub fn xa_uq_eval_ro_args(args: Val, env: Val, dead: Val, uid: Val, kstk: Val, s
     xa_uq_eval_ro_args_loop(args, env, dead, uid, (if bs.is_none() { kstk } else { cons(vec![sym("chk-borrows"), bs], kstk) }), state)
 }
 
+/// Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only, treats the pushed element `x` as a storing
+/// position (rejecting `&T` borrows and consuming `!T` owners), guards `v` against sibling consumption, and returns fresh.
+pub fn xa_uq_eval_vec_push(bhn: Val, args: Val, env: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
+    let ro_arg = vec![nth(0, args)];
+    let bs = xa_uq_collect_ro_borrows(ro_arg, env, None);
+    let rbase = xa_uq_vecx_res_base(args, env);
+    let k1 = cons(vec![sym("ret-fresh"), rbase], kstk);
+    let k2 = (if bs.is_none() { k1 } else { cons(vec![sym("chk-borrows"), bs], k1) });
+    xa_uq_eval_ro_args_loop(ro_arg, env, dead, uid, cons(vec![sym("call-arg"), None, vec![nth(1, args)], 1, None, bhn, env], k2), state)
+}
+
 /// Call dispatcher for the uniqueness checker handling parallel ops, user fns with `!T` params/returns,
 /// read-only borrows, updaters, and fresh constructors.
 pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
@@ -1468,6 +1523,8 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                         xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons(vec![sym("ret-err")], kstk), state)
                     } else if ((argc == 2) && (bhn == "vec-make")) {
                         xa_uq_eval_fn_args(vec![head(args)], 0, None, bhn, env, dead, uid, cons(vec![sym("vmk-init"), nth(1, args), env], kstk), state)
+                    } else if ((argc == 2) && (bhn == "vec-push")) {
+                        xa_uq_eval_vec_push(bhn, args, env, dead, uid, kstk, state)
                     } else if al_truthy(&(xa_uq_apply_vec_p(bhn, args, env, state))) {
                         xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons(vec![sym("ret-fresh"), "vec"], kstk), state)
                     } else if (((argc == 1) && al_truthy(&(xa_uq_ro_1arg_p(bhn)))) ||
@@ -1487,10 +1544,11 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                         } else {
                             let fprod = xa_uq_fresh_prod_type(bhn, argc);
                             if (!fprod.is_none()) {
+                                let rbase = (if (fprod == "!vecx") { xa_uq_vecx_res_base(args, env) } else { fprod });
                                 if al_truthy(&(xa_uq_fresh_ro_p(bhn, argc))) {
-                                    xa_uq_eval_ro_args(args, env, dead, uid, cons(vec![sym("ret-fresh"), fprod], kstk), state)
+                                    xa_uq_eval_ro_args(args, env, dead, uid, cons(vec![sym("ret-fresh"), rbase], kstk), state)
                                 } else {
-                                    xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons(vec![sym("ret-fresh"), fprod], kstk), state)
+                                    xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons(vec![sym("ret-fresh"), rbase], kstk), state)
                                 }
                             } else {
                                 let _qchk = if (((bhn == "funcall") || (bhn == "apply")) && pairp(args)) {

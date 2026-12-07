@@ -785,7 +785,16 @@ xal_t12_nested_lenvar_p(Ty, TopP, Tparams) ->
         true -> nil;
         false -> case (not al_truthy(xal_proper_list_p(Ty))) of
             true -> nil;
-            false -> case ((not al_truthy(TopP)) andalso (not al_null(xal_t12_type_lenvar(Ty, Tparams)))) of
+            false -> case ((not al_truthy(TopP)) andalso
+                ((not al_null(xal_t12_type_lenvar(Ty, Tparams))) orelse
+                    al_truthy(begin
+                        P = xal_t12_vec_type_parts(Ty),
+                        case (not (P =:= nil orelse P =:= [])) of
+                            true ->
+                                xal_t21c_lin_shape_p(al_cdr(P));
+                            false -> nil
+                        end
+                    end))) of
                 true -> true;
                 false -> xal_t12_nested_lenvar_list(al_cdr(Ty), Tparams)
             end
@@ -1769,14 +1778,25 @@ xal_t12_rw_defun(F, Amap, Tmap, Srefs, Crefs, Decls, Lvsigs) ->
                     Info = al_cdr(Pinfo),
                     Names = al_at(Info, 0),
                     Types = al_at(Info, 1),
-                    ShapeMsg = xal_t12_check_len_shapes(
+                    HasCmp = xal_t21c_sig_has_compound_p(
                         Types,
                         case al_truthy(Hasret) of
                             true -> Rawret;
                             false -> nil
-                        end,
-                        Tparams
+                        end
                     ),
+                    ShapeMsg = case al_truthy(HasCmp) of
+                        true -> nil;
+                        false ->
+                            xal_t12_check_len_shapes(
+                                Types,
+                                case al_truthy(Hasret) of
+                                    true -> Rawret;
+                                    false -> nil
+                                end,
+                                Tparams
+                            )
+                    end,
                     case (not (ShapeMsg =:= nil orelse ShapeMsg =:= [])) of
                         true -> xal_t12_err(ShapeMsg);
                         false ->
@@ -1807,18 +1827,38 @@ xal_t12_rw_defun(F, Amap, Tmap, Srefs, Crefs, Decls, Lvsigs) ->
 % local
 % -spec xal_t12_rw_defun_in(any(), any(), any(), any(), boolean(), any(), boolean(), any(), any(), any(), any(), #{any() => any()}, any(), #{any() => any()}, #{any() => any()}, #{any() => boolean()}, #{any() => any()}) -> {boolean(), any()}.
 xal_t12_rw_defun_in(F, Hr, Praw, Tparams, Hasret, Rawret, Hascap, Rawcap, Bforms, Names, Types, Amap, Tmap, Srefs, Crefs, Decls, Lvsigs) ->
-    Lvr = xal_t12_lenvar_loop(
-        Tparams,
-        Names,
+    Lvr = case al_truthy(xal_t21c_sig_has_compound_p(
         Types,
         case al_truthy(Hasret) of
             true -> Rawret;
             false -> nil
-        end,
-        Tparams,
-        nil,
-        nil
-    ),
+        end
+    )) of
+        true ->
+            xal_t21c_vlen_sig_facts(
+                Names,
+                Types,
+                case al_truthy(Hasret) of
+                    true -> Rawret;
+                    false -> nil
+                end,
+                Tparams,
+                al_str(al_at(Hr, 0))
+            );
+        false ->
+            xal_t12_lenvar_loop(
+                Tparams,
+                Names,
+                Types,
+                case al_truthy(Hasret) of
+                    true -> Rawret;
+                    false -> nil
+                end,
+                Tparams,
+                nil,
+                nil
+            )
+    end,
     Pr = xal_t12_rw_params(Praw, Amap, Tmap, Srefs, nil, nil),
     Rr = xal_t12_rw_ret(
         case al_truthy(Hasret) of

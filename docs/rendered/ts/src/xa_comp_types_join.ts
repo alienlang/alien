@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 140 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -405,7 +405,7 @@ export function xaGtypEnvRebind(vn: unknown, tp: unknown, alias: unknown, env: u
   const ver = xaSbGetVal(vkey, vt0);
   const nver = ((al_truthy(ver) || al_truthy(xaSbHasP(vkey, vt0))) ? (ver + 1n) : 1n);
   const vt1 = xaAvlPut(vn, null, vt0);
-  return cons(tm, mapPut(mapPut(vt1, (" ?al:" + vn), alias), vkey, nver));
+  return cons(tm, mapPut(mapPut(mapPut(vt1, (" ?al:" + vn), alias), (" ?le:" + vn), null), vkey, nver));
 }
 
 /** Updates a variable's generic type and invalidates variant facts or aliases from its old binding. */
@@ -1671,21 +1671,40 @@ export function xaGtypHasNoncovPosP(name: unknown, mode: unknown, idx: unknown, 
 }
 
 /**
- * Non-raising pass of `xa-gtyp-chk-arg-pairs`: returns `(-1 . dyn)` when every argument fits its expected
- * type (including effect-claim guards and unknown-value absorption), else `(i . dyn)` for the first failing index.
+ * Non-raising pass of `xa-gtyp-chk-arg-pairs` wrapped in a call-level length transaction: returns
+ * `(-1 . dyn')` when every argument fits and the length system commits, else `(i . dyn)` rolled back.
  */
 export function xaGtypArgPairsFit(args: unknown, exps: unknown, dyn: unknown, i: unknown): unknown {
+  const r = xaGtypArgPairsFitLoop(args, exps, xaVluTxOpen(dyn), i);
+  if ((head(r) < 0n)) {
+    const cr = xaVluTxCommit(tail(r));
+    if (al_truthy(head(cr))) {
+      return cons(-1n, tail(cr));
+    } else {
+      return cons(0n, dyn);
+    }
+  } else {
+    return cons(head(r), dyn);
+  }
+}
+
+/** Worker of `xa-gtyp-arg-pairs-fit` collecting length equations and gradual absorptions per argument. */
+export function xaGtypArgPairsFitLoop(args: unknown, exps: unknown, dyn: unknown, i: unknown): unknown {
   if (((args === null) || (exps === null))) {
     return cons(-1n, dyn);
   } else {
     const ta = head(args);
     const tk = head(exps);
     if (al_truthy(xaGtypArgSkipP(ta, tk, dyn))) {
-      return xaGtypArgPairsFit(tail(args), tail(exps), ((ta === null) ? cons(xaGtypAbsorbUnkDeep(tk, head(dyn)), tail(dyn)) : dyn), (i + 1n));
+      return xaGtypArgPairsFitLoop(tail(args), tail(exps), (
+        (ta === null)
+          ? cons(xaVluTxAbsorbType(tk, xaGtypAbsorbUnkDeep(tk, head(dyn))), tail(dyn))
+          : dyn
+      ), (i + 1n));
     } else {
       const ur = xaGtypCompatOne(ta, tk, dyn);
       if (al_truthy(head(ur))) {
-        return xaGtypArgPairsFit(tail(args), tail(exps), tail(ur), (i + 1n));
+        return xaGtypArgPairsFitLoop(tail(args), tail(exps), tail(ur), (i + 1n));
       } else {
         return cons(i, dyn);
       }
@@ -1748,20 +1767,29 @@ export function xaGtypChkArgPairs(hn: unknown, args: unknown, exps: unknown, sta
 
 /**
  * Raising left-to-right pass of `xa-gtyp-chk-arg-pairs`: raises capability errors on function sub-effect
- * mismatches and type errors on all other mismatches.
+ * mismatches, type errors on argument mismatches, and C4/C5/C6/C7 diagnostics on length transaction failure.
  */
 export function xaGtypChkArgPairsRaise(hn: unknown, args: unknown, exps: unknown, state: unknown, dyn: unknown): unknown {
+  return xaGtypChkArgPairsRaiseLoop(hn, args, exps, state, xaVluTxOpen(dyn));
+}
+
+/** Worker of `xa-gtyp-chk-arg-pairs-raise` running inside the opened call length transaction. */
+export function xaGtypChkArgPairsRaiseLoop(hn: unknown, args: unknown, exps: unknown, state: unknown, dyn: unknown): unknown {
   if (((args === null) || (exps === null))) {
-    return dyn;
+    return xaVluTxCommitOrRaise(dyn);
   } else {
     const ta = head(args);
     const tk = head(exps);
     if (al_truthy(xaGtypArgSkipP(ta, tk, dyn))) {
-      return xaGtypChkArgPairsRaise(hn, tail(args), tail(exps), state, ((ta === null) ? cons(xaGtypAbsorbUnkDeep(tk, head(dyn)), tail(dyn)) : dyn));
+      return xaGtypChkArgPairsRaiseLoop(hn, tail(args), tail(exps), state, (
+        (ta === null)
+          ? cons(xaVluTxAbsorbType(tk, xaGtypAbsorbUnkDeep(tk, head(dyn))), tail(dyn))
+          : dyn
+      ));
     } else {
       const ur = xaGtypCompatOne(ta, tk, dyn);
       if (al_truthy(head(ur))) {
-        return xaGtypChkArgPairsRaise(hn, tail(args), tail(exps), state, tail(ur));
+        return xaGtypChkArgPairsRaiseLoop(hn, tail(args), tail(exps), state, tail(ur));
       } else {
         const da = xaGtypDeref(ta, head(dyn));
         const dk = xaGtypDeref(tk, head(dyn));

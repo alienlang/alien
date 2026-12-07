@@ -91,7 +91,7 @@ def xar_t21_bor_erase(ty):
 # local
 def xar_t21_py_sized(base: str, vlen: int, slen: str) -> str:
     if (al_len(slen) > 0):
-        return xar_t12_sym_len_str(base, "", "", slen, "py", None)
+        return xar_t12_sym_len_str(base, "", "", slen, "py", True)
     elif (vlen >= 0):
         return ("Annotated[" + base + ", " + str(vlen) + "]")
     else:

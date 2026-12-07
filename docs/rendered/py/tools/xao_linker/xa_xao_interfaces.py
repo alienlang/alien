@@ -2183,7 +2183,11 @@ def xal_xif_records_ok_p(stk, n: int) -> bool:
         return xal_xif_records_ok_p(tail(stk), al_wrap((n + 1)))
     elif al_truthy(xal_xif_rec_head_p(head(head(stk)))):
         return (
-            xal_xif_records_ok_p(xal_xif_rec_push_types(tail(head(stk)), tail(stk)), al_wrap((n + 1)))
+            (
+                xal_xif_records_ok_p(xal_xif_rec_push_types(tail(head(stk)), tail(stk)), al_wrap((n + 1)))
+                if al_truthy(xal_t21_rec_fields_ok_p(tail(head(stk))))
+                else None
+            )
             if al_truthy(xal_xif_rec_items_ok_p(tail(head(stk)), None))
             else None
         )
@@ -2191,6 +2195,12 @@ def xal_xif_records_ok_p(stk, n: int) -> bool:
         return (
             xal_xif_records_ok_p(xal_t18_dyn_push_types(head(stk), tail(stk)), al_wrap((n + 1)))
             if al_truthy(xal_t18_dyn_type_p(head(stk)))
+            else None
+        )
+    elif al_truthy(xal_t21_vec_form_p(head(stk))):
+        return (
+            xal_xif_records_ok_p(xal_t21_vec_push_types(head(stk), tail(stk)), al_wrap((n + 1)))
+            if al_truthy(xal_t21_vec_type_ok_p(head(stk)))
             else None
         )
     else:
@@ -2343,10 +2353,12 @@ def xal_xif_parse_sig(body: str):
 # Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
 def xal_xif_parse_loop(text: str, pos: int, n: int, seen_t: bool, trigs: XalStrlist, metas: XalStrlist, sigs: XalVeclist):
     if (pos >= n):
-        if al_truthy(xal_t18_iface_meta_ok_p(metas)):
-            return ([trigs, reverse(metas), reverse(sigs)], None)
-        else:
+        if (not al_truthy(xal_t18_iface_meta_ok_p(metas))):
             return (None, "Malformed interface metadata line")
+        elif (not al_truthy(xal_t21_iface_ok_p(metas, sigs))):
+            return (None, "cross-unit interface of unit uses Wave-T21 records without the t21 marker")
+        else:
+            return ([trigs, reverse(metas), reverse(sigs)], None)
     else:
         e = xal_xif_line_end(text, pos, n)
         nxt = al_wrap((e + 1))
@@ -3107,7 +3119,15 @@ def xal_xif_items_with_pins(txt: str, pin: str) -> str:
 
 # Interface context extended with the unit index -> pin items map (slot 5) for object compiles.
 def xal_xif_with_pins(ictx: list[Any], pins: XalIdxstrmap) -> list[Any]:
-    return [al_at(ictx, 0), al_at(ictx, 1), al_at(ictx, 2), al_at(ictx, 3), al_at(ictx, 4), pins]
+    return [
+        al_at(ictx, 0),
+        al_at(ictx, 1),
+        al_at(ictx, 2),
+        al_at(ictx, 3),
+        al_at(ictx, 4),
+        pins,
+        al_vec_get_or(ictx, 6, None)
+    ]
 
 # Pin items of unit `idx` from an interface context ("" when the context carries none).
 def xal_xif_pin_for(ictx: list[Any], idx: int) -> str:
@@ -3785,10 +3805,18 @@ def xal_xif_index_loop(i: int, n: int, imap: XalIdxvecmap, tmap: dict[str, XalIn
         sm = xal_xif_index_sigs(al_at(rec, 2), i, smap, msmap)
         return xal_xif_index_loop(al_wrap((i + 1)), n, imap, tm2, al_at(sm, 0), al_at(sm, 1))
 
-# Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set
+# Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-status
 def xal_xif_context(imap: XalIdxvecmap, n: int, ovr: XalStrset) -> list[Any]:
     ix = xal_xif_index_loop(0, n, imap, {}, {}, {})
-    return [imap, al_at(ix, 0), al_at(ix, 1), al_at(ix, 2), ovr]
+    return [
+        imap,
+        al_at(ix, 0),
+        al_at(ix, 1),
+        al_at(ix, 2),
+        ovr,
+        None,
+        xal_t21_status_map(imap, map_keys(imap), {})
+    ]
 
 # Lowercased user top-level definition names that shadow a stdlib export (`std` = gmap0 keys), so callers in
 # other units stop treating them as the read-only builtin borrows (`xif-ustd` items, U4).
@@ -3830,25 +3858,28 @@ def xal_xif_add_idxs(idxs: XalIntlist, self: int, mods: XalIdxset) -> XalIdxset:
     else:
         return xal_xif_add_idxs(tail(idxs), self, (mods if al_num_eq(head(idxs), self) else map_put(mods, head(idxs), True)))
 
-# Record a referenced sibling XIF1 signature name when owned by a different unit.
-def xal_xif_add_sig(nm: str, self: int, smap: XalVecmap, sigs: XalStrset) -> XalStrset:
-    rec = smap.get(nm)
+# Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer first.
+def xal_xif_add_sig(nm: str, self: int, ictx: list[Any], sigs: XalStrset) -> XalStrset:
+    rec = (al_at(ictx, 2)).get(nm)
     if (al_truthy(rec) and (not al_num_eq(al_at(rec, 0), self))):
+        _chk = xal_t21_chk_producer_ctx(al_at(rec, 0), ictx)
         return map_put(sigs, nm, True)
     else:
         return sigs
 
 # Record all sibling XIF1 signature names exported by an imported module.
-def xal_xif_add_sig_names(names: XalStrlist, self: int, smap: XalVecmap, sigs: XalStrset) -> XalStrset:
+def xal_xif_add_sig_names(names: XalStrlist, self: int, ictx: list[Any], sigs: XalStrset) -> XalStrset:
     if (names is None):
         return sigs
     else:
-        return xal_xif_add_sig_names(tail(names), self, smap, xal_xif_add_sig(head(names), self, smap, sigs))
+        return xal_xif_add_sig_names(tail(names), self, ictx, xal_xif_add_sig(head(names), self, ictx, sigs))
 
-# Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` uniqueness prefix).
+# Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` or `&` prefix).
 def xal_xif_trig_idxs(tok: str, tmap: dict[str, XalIntlist]) -> XalIntlist:
     hit = al_map_get_or(tmap, tok, None)
-    if ((hit is None) and (al_len(tok) > 1) and al_num_eq(al_at(tok, 0), 33)):
+    if ((hit is None) and
+        (al_len(tok) > 1) and
+        (al_num_eq(al_at(tok, 0), 33) or al_num_eq(al_at(tok, 0), 38))):
         return al_map_get_or(tmap, al_sub(tok, 1, al_len(tok)), None)
     else:
         return hit
@@ -3859,7 +3890,7 @@ def xal_xif_scan_cands(cbin: str, pos: int, n: int, self: int, ictx: list[Any], 
         return [mods, sigs]
     else:
         tok, np = xal_read_str_at(cbin, pos)
-        return xal_xif_scan_cands(cbin, np, n, self, ictx, xal_xif_add_idxs(xal_xif_trig_idxs(tok, al_at(ictx, 1)), self, mods), xal_xif_add_sig(tok, self, al_at(ictx, 2), sigs))
+        return xal_xif_scan_cands(cbin, np, n, self, ictx, xal_xif_add_idxs(xal_xif_trig_idxs(tok, al_at(ictx, 1)), self, mods), xal_xif_add_sig(tok, self, ictx, sigs))
 
 # Scan locally-defined symbol tokens against the XIF1 trigger map only so sibling type/struct/data metas stay visible.
 def xal_xif_scan_meta_trigs(pbin: str, pos: int, n: int, self: int, tmap: dict[str, XalIntlist], mods: XalIdxset) -> XalIdxset:
@@ -3875,13 +3906,14 @@ def xal_xif_scan_imports(ibin: str, pos: int, n: int, self: int, ictx: list[Any]
         return [mods, sigs]
     else:
         m, np = xal_read_str_at(ibin, pos)
-        return xal_xif_scan_imports(ibin, np, n, self, ictx, xal_xif_add_idxs(al_map_get_or(al_at(ictx, 1), ("mod:" + m), None), self, mods), xal_xif_add_sig_names(al_map_get_or(al_at(ictx, 3), m, None), self, al_at(ictx, 2), sigs))
+        return xal_xif_scan_imports(ibin, np, n, self, ictx, xal_xif_add_idxs(al_map_get_or(al_at(ictx, 1), ("mod:" + m), None), self, mods), xal_xif_add_sig_names(al_map_get_or(al_at(ictx, 3), m, None), self, ictx, sigs))
 
-# Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries.
+# Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer first.
 def xal_xif_meta_items(idxs: XalIntlist, imap: XalIdxvecmap, acc: XalStrlist) -> XalStrlist:
     if (idxs is None):
         return acc
     else:
+        _chk = xal_t21_chk_producer(head(idxs), imap)
         return xal_xif_meta_items(tail(idxs), imap, xal_xif_meta_items_one(al_at(imap.get(head(idxs)), 1), acc))
 
 # Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base
@@ -4149,25 +4181,15 @@ def xal_xif_union_keys(xs: XalStrlist, set_2: XalStrset) -> XalStrset:
     else:
         return xal_xif_union_keys(tail(xs), map_put(set_2, head(xs), True))
 
-# Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
+# Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 def xal_xif_meta_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
-    mods = al_at(xal_xif_mods_for(self, cbin, pbin, ibin, ictx), 0)
-    m_items = (
-        None
-        if al_num_eq(xal_list_len(map_keys(mods)), 0)
-        else xal_xif_meta_items(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None)
-    )
-    if (m_items is None):
-        return ""
-    else:
-        return bytes_concat(cons("(", append(reverse(m_items), [")\n"])))
+    return xal_t21_meta_text_for(al_at(xal_xif_mods_for(self, cbin, pbin, ibin, ictx), 0), ictx)
 
 # Interface item text for module `self` (or "" when it references no sibling interface names)
 def xal_xif_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
     return xal_xif_text_of(xal_xif_mods_for(self, cbin, pbin, ibin, ictx), cbin, ictx)
 
-# Interface item text from an already computed `xal-xif-mods-for` result, so a caller that also needs its
-# impl-helper names pays for the closure once.
+# Interface item text grouped by producer with `(xif-unit ...)` boundaries, from an already computed `xal-xif-mods-for` result.
 def xal_xif_text_of(ms: list[Any], cbin: str, ictx: list[Any]) -> str:
     mods = al_at(ms, 0)
     snames = al_at(ms, 1)
@@ -4177,14 +4199,7 @@ def xal_xif_text_of(ms: list[Any], cbin: str, ictx: list[Any]) -> str:
         al_num_eq(xal_list_len(map_keys(ustd)), 0)):
         return ""
     else:
-        midx = xal_xif_sort_fx(map_keys(mods))
-        m_items = xal_xif_meta_items(midx, al_at(ictx, 0), None)
-        s_items = xal_xif_sig_items(snames, al_at(ictx, 2), None)
-        u_items = xal_xif_ustd_items(xal_sort_str_list(map_keys(ustd)), None)
-        if ((m_items is None) and (s_items is None) and (u_items is None)):
-            return ""
-        else:
-            return bytes_concat(cons("(", append(reverse(m_items), append(reverse(s_items), append(reverse(u_items), [")\n"])))))
+        return xal_t21_text_of(mods, snames, xal_xif_ustd_items(xal_sort_str_list(map_keys(ustd)), None), ictx)
 
 # Drop extern entries shadowed by a unit's own XIF1-declared generated or typed definitions.
 def xal_xif_drop_self[V](exts: list[tuple[str, V]], self_names: XalStrset, acc: list[tuple[str, V]]) -> list[tuple[str, V]]:

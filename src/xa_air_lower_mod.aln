@@ -548,7 +548,7 @@
             (body4 (if (not guard-p)
                      body3r
                      (let ((rp (xa-air-l-cmod-rev-param-types use-params ptypes nil nil)))
-                       (xa-air-l-cmod-wrap-param-guards-rev (car rp) (cdr rp) body3r cmod))))
+                       (xa-vlin-wrap-param-guards (car rp) (cdr rp) body3r cmod rtype))))
             (body (xa-air-l-strip-contracts body4))
             (allowbig (xa-air-l-cmod-raw-i64-ctor-p fname rtype obody1 cmod))
             (pr (xa-air-l-cmod-collect-params use-params ptypes allowbig (map) nil)))
@@ -590,7 +590,7 @@
                      (kst (xa-append-fast (if guard-p (xa-air-l-cmod-raw-struct-params use-params ptypes cmod nil) nil)
                             (xa-air-l-cmod-uniq-params fname use-params cmod)))
                      (sgi (if (and guard-p (not traced-p))
-                            (list body3r use-params ptypes (xa-air-l-cmod-param-descs use-params ptypes cmod nil))
+                            (list body3r use-params ptypes (xa-air-l-cmod-param-descs use-params ptypes cmod nil) rtype)
                             nil)))
                 (xa-air-ok
                   (xa-dws-def-with-info
@@ -2081,7 +2081,7 @@
 ;; leaving out the struct guards of the dropped parameters.
 (def xa-air-l-cw-rewrap-body (sgi drops cmod)
   (let ((rp (xa-air-l-cmod-rev-param-types (nth 1 sgi) (xa-vecn-cw-drop-types (nth 2 sgi) drops nil) nil nil)))
-    (xa-air-l-strip-contracts (xa-air-l-cmod-wrap-param-guards-rev (car rp) (cdr rp) (nth 0 sgi) cmod))))
+    (xa-air-l-strip-contracts (xa-vlin-wrap-param-guards (car rp) (cdr rp) (nth 0 sgi) cmod (nth 4 sgi)))))
 
 ;; True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.
 (def xa-air-l-cw-ret-proven-p (rg rc bk)

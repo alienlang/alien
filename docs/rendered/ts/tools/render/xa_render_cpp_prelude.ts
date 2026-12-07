@@ -789,13 +789,7 @@ function xarCppPreludeSequences(used: ReadonlyMap<unknown, unknown>): string {
       "  return c;\n",
       "}\n"
     ),
-    "al_vec_push"(
-      "template <typename C, typename V> inline C al_vec_push(C c, V&& v) {\n",
-      "  if constexpr (requires { typename C::value_type; c.push_back(static_cast<typename C::value_type>(v)); }) c.push_back(static_cast<typename C::value_type>(std::forward<V>(v)));\n",
-      "  else { (void)v; }\n",
-      "  return c;\n",
-      "}\n"
-    ),
+    "al_vec_push"(xarT21CppVecPushDef()),
     "al_vec_dot"(
       "template <typename C> inline auto al_vec_dot(const C& a, const C& b) {\n",
       "  using E = typename std::decay_t<C>::value_type;\n",
@@ -1548,10 +1542,11 @@ export function xarCppRenderPrelude(body: unknown): unknown {
     )
   );
   const u8 = (al_truthy(needsVal) ? mapPut(u7, "AlVal", true) : u7);
-  if ((al_len(mapKeys(u8)) === 0n)) {
+  const t21 = xarT21CppPrelude(body);
+  if (((al_len(mapKeys(u8)) === 0n) && (al_len(t21) === 0n))) {
     return "";
   } else {
-    return ("// Alien C++20 lightweight runtime declarations\n" + xarCppPreludeCode(u8) + "\n");
+    return ("// Alien C++20 lightweight runtime declarations\n" + xarCppPreludeCode(u8) + t21 + "\n");
   }
 }
 

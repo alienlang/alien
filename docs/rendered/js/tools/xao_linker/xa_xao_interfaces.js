@@ -2633,13 +2633,23 @@ function xalXifRecordsOkP(stk, n) {
   } else if (al_truthy(xalXifRecHeadP(head(head(stk))))) {
     return (
       al_truthy(xalXifRecItemsOkP(tail(head(stk)), null))
-        ? xalXifRecordsOkP(xalXifRecPushTypes(tail(head(stk)), tail(stk)), al_wrap((n + 1n)))
+        ? (
+          al_truthy(xalT21RecFieldsOkP(tail(head(stk))))
+            ? xalXifRecordsOkP(xalXifRecPushTypes(tail(head(stk)), tail(stk)), al_wrap((n + 1n)))
+            : null
+        )
         : null
     );
   } else if (al_truthy(xalT18DynHeadP(head(head(stk))))) {
     return (
       al_truthy(xalT18DynTypeP(head(stk)))
         ? xalXifRecordsOkP(xalT18DynPushTypes(head(stk), tail(stk)), al_wrap((n + 1n)))
+        : null
+    );
+  } else if (al_truthy(xalT21VecFormP(head(stk)))) {
+    return (
+      al_truthy(xalT21VecTypeOkP(head(stk)))
+        ? xalXifRecordsOkP(xalT21VecPushTypes(head(stk), tail(stk)), al_wrap((n + 1n)))
         : null
     );
   } else {
@@ -2824,10 +2834,12 @@ function xalXifParseSig(body) {
 /** @param {string} text @param {bigint} pos @param {bigint} n @param {boolean} seenT @param {XalStrlist} trigs @param {XalStrlist} metas @param {XalVeclist} sigs */
 function xalXifParseLoop(text, pos, n, seenT, trigs, metas, sigs) {
   if ((pos >= n)) {
-    if (al_truthy(xalT18IfaceMetaOkP(metas))) {
-      return [[trigs, reverse(metas), reverse(sigs)], null];
-    } else {
+    if ((!al_truthy(xalT18IfaceMetaOkP(metas)))) {
       return [null, "Malformed interface metadata line"];
+    } else if ((!(al_truthy(xalT21IfaceOkP(metas, sigs))))) {
+      return [null, "cross-unit interface of unit uses Wave-T21 records without the t21 marker"];
+    } else {
+      return [[trigs, reverse(metas), reverse(sigs)], null];
     }
   } else {
     const e = xalXifLineEnd(text, pos, n);
@@ -3723,7 +3735,15 @@ function xalXifItemsWithPins(txt, pin) {
 /** Interface context extended with the unit index -> pin items map (slot 5) for object compiles. */
 /** @param {readonly unknown[]} ictx @param {XalIdxstrmap} pins @returns {readonly unknown[]} */
 function xalXifWithPins(ictx, pins) {
-  return [al_at(ictx, 0n), al_at(ictx, 1n), al_at(ictx, 2n), al_at(ictx, 3n), al_at(ictx, 4n), pins];
+  return [
+    al_at(ictx, 0n),
+    al_at(ictx, 1n),
+    al_at(ictx, 2n),
+    al_at(ictx, 3n),
+    al_at(ictx, 4n),
+    pins,
+    al_vec_get_or(ictx, 6n, null)
+  ];
 }
 
 /** Pin items of unit `idx` from an interface context ("" when the context carries none). */
@@ -4577,11 +4597,19 @@ function xalXifIndexLoop(i, n, imap, tmap, smap, msmap) {
   }
 }
 
-/** Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set */
+/** Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-status */
 /** @param {XalIdxvecmap} imap @param {bigint} n @param {XalStrset} ovr @returns {readonly unknown[]} */
 function xalXifContext(imap, n, ovr) {
   const ix = xalXifIndexLoop(0n, n, imap, new Map(), new Map(), new Map());
-  return [imap, al_at(ix, 0n), al_at(ix, 1n), al_at(ix, 2n), ovr];
+  return [
+    imap,
+    al_at(ix, 0n),
+    al_at(ix, 1n),
+    al_at(ix, 2n),
+    ovr,
+    null,
+    xalT21StatusMap(imap, mapKeys(imap), new Map())
+  ];
 }
 
 /**
@@ -4641,11 +4669,12 @@ function xalXifAddIdxs(idxs, self, mods) {
   }
 }
 
-/** Record a referenced sibling XIF1 signature name when owned by a different unit. */
-/** @param {string} nm @param {bigint} self @param {XalVecmap} smap @param {XalStrset} sigs @returns {XalStrset} */
-function xalXifAddSig(nm, self, smap, sigs) {
-  const rec = (smap.get(nm) ?? null);
+/** Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer first. */
+/** @param {string} nm @param {bigint} self @param {readonly unknown[]} ictx @param {XalStrset} sigs @returns {XalStrset} */
+function xalXifAddSig(nm, self, ictx, sigs) {
+  const rec = ((al_at(ictx, 2n)).get(nm) ?? null);
   if ((al_truthy(rec) && (!(al_at(rec, 0n) === self)))) {
+    const _chk = xalT21ChkProducerCtx(al_at(rec, 0n), ictx);
     return mapPut(sigs, nm, true);
   } else {
     return sigs;
@@ -4653,20 +4682,20 @@ function xalXifAddSig(nm, self, smap, sigs) {
 }
 
 /** Record all sibling XIF1 signature names exported by an imported module. */
-/** @param {XalStrlist} names @param {bigint} self @param {XalVecmap} smap @param {XalStrset} sigs @returns {XalStrset} */
-function xalXifAddSigNames(names, self, smap, sigs) {
+/** @param {XalStrlist} names @param {bigint} self @param {readonly unknown[]} ictx @param {XalStrset} sigs @returns {XalStrset} */
+function xalXifAddSigNames(names, self, ictx, sigs) {
   if ((names === null)) {
     return sigs;
   } else {
-    return xalXifAddSigNames(tail(names), self, smap, xalXifAddSig(head(names), self, smap, sigs));
+    return xalXifAddSigNames(tail(names), self, ictx, xalXifAddSig(head(names), self, ictx, sigs));
   }
 }
 
-/** Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` uniqueness prefix). */
+/** Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` or `&` prefix). */
 /** @param {string} tok @param {ReadonlyMap<string, XalIntlist>} tmap @returns {XalIntlist} */
 function xalXifTrigIdxs(tok, tmap) {
   const hit = al_map_get_or(tmap, tok, null);
-  if (((hit === null) && (al_len(tok) > 1n) && (al_at(tok, 0n) === 33n))) {
+  if (((hit === null) && (al_len(tok) > 1n) && ((al_at(tok, 0n) === 33n) || (al_at(tok, 0n) === 38n)))) {
     return al_map_get_or(tmap, al_sub(tok, 1n, al_len(tok)), null);
   } else {
     return hit;
@@ -4680,7 +4709,7 @@ function xalXifScanCands(cbin, pos, n, self, ictx, mods, sigs) {
     return [mods, sigs];
   } else {
     const [tok, np] = xalReadStrAt(cbin, pos);
-    return xalXifScanCands(cbin, np, n, self, ictx, xalXifAddIdxs(xalXifTrigIdxs(tok, al_at(ictx, 1n)), self, mods), xalXifAddSig(tok, self, al_at(ictx, 2n), sigs));
+    return xalXifScanCands(cbin, np, n, self, ictx, xalXifAddIdxs(xalXifTrigIdxs(tok, al_at(ictx, 1n)), self, mods), xalXifAddSig(tok, self, ictx, sigs));
   }
 }
 
@@ -4702,16 +4731,17 @@ function xalXifScanImports(ibin, pos, n, self, ictx, mods, sigs) {
     return [mods, sigs];
   } else {
     const [m, np] = xalReadStrAt(ibin, pos);
-    return xalXifScanImports(ibin, np, n, self, ictx, xalXifAddIdxs(al_map_get_or(al_at(ictx, 1n), ("mod:" + m), null), self, mods), xalXifAddSigNames(al_map_get_or(al_at(ictx, 3n), m, null), self, al_at(ictx, 2n), sigs));
+    return xalXifScanImports(ibin, np, n, self, ictx, xalXifAddIdxs(al_map_get_or(al_at(ictx, 1n), ("mod:" + m), null), self, mods), xalXifAddSigNames(al_map_get_or(al_at(ictx, 3n), m, null), self, ictx, sigs));
   }
 }
 
-/** Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries. */
+/** Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer first. */
 /** @param {XalIntlist} idxs @param {XalIdxvecmap} imap @param {XalStrlist} acc @returns {XalStrlist} */
 function xalXifMetaItems(idxs, imap, acc) {
   if ((idxs === null)) {
     return acc;
   } else {
+    const _chk = xalT21ChkProducer(head(idxs), imap);
     return xalXifMetaItems(tail(idxs), imap, xalXifMetaItemsOne(al_at((imap.get(head(idxs)) ?? null), 1n), acc));
   }
 }
@@ -5065,20 +5095,10 @@ function xalXifUnionKeys(xs, set_2) {
   }
 }
 
-/** Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2. */
+/** Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2. */
 /** @param {bigint} self @param {string} cbin @param {string} pbin @param {string} ibin @param {readonly unknown[]} ictx @returns {string} */
 function xalXifMetaTextFor(self, cbin, pbin, ibin, ictx) {
-  const mods = al_at(xalXifModsFor(self, cbin, pbin, ibin, ictx), 0n);
-  const mItems = (
-    (xalListLen(mapKeys(mods)) === 0n)
-      ? null
-      : xalXifMetaItems(xalXifSortFx(mapKeys(mods)), al_at(ictx, 0n), null)
-  );
-  if ((mItems === null)) {
-    return "";
-  } else {
-    return bytesConcat(cons("(", append(reverse(mItems), [")\n"])));
-  }
+  return xalT21MetaTextFor(al_at(xalXifModsFor(self, cbin, pbin, ibin, ictx), 0n), ictx);
 }
 
 /** Interface item text for module `self` (or "" when it references no sibling interface names) */
@@ -5087,10 +5107,7 @@ function xalXifTextFor(self, cbin, pbin, ibin, ictx) {
   return xalXifTextOf(xalXifModsFor(self, cbin, pbin, ibin, ictx), cbin, ictx);
 }
 
-/**
- * Interface item text from an already computed `xal-xif-mods-for` result, so a caller that also needs its
- * impl-helper names pays for the closure once.
- */
+/** Interface item text grouped by producer with `(xif-unit ...)` boundaries, from an already computed `xal-xif-mods-for` result. */
 /** @param {readonly unknown[]} ms @param {string} cbin @param {readonly unknown[]} ictx @returns {string} */
 function xalXifTextOf(ms, cbin, ictx) {
   const mods = al_at(ms, 0n);
@@ -5099,15 +5116,7 @@ function xalXifTextOf(ms, cbin, ictx) {
   if (((xalListLen(mapKeys(mods)) === 0n) && (snames === null) && (xalListLen(mapKeys(ustd)) === 0n))) {
     return "";
   } else {
-    const midx = xalXifSortFx(mapKeys(mods));
-    const mItems = xalXifMetaItems(midx, al_at(ictx, 0n), null);
-    const sItems = xalXifSigItems(snames, al_at(ictx, 2n), null);
-    const uItems = xalXifUstdItems(xalSortStrList(mapKeys(ustd)), null);
-    if (((mItems === null) && (sItems === null) && (uItems === null))) {
-      return "";
-    } else {
-      return bytesConcat(cons("(", append(reverse(mItems), append(reverse(sItems), append(reverse(uItems), [")\n"])))));
-    }
+    return xalT21TextOf(mods, snames, xalXifUstdItems(xalSortStrList(mapKeys(ustd)), null), ictx);
   }
 }
 

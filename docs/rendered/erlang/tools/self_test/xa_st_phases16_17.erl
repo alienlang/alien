@@ -3363,7 +3363,8 @@ xat_run_phase17(Cfg, Td) ->
             xat_check_o4r9_xao(CliBin, Comp, LinkerBin, Td),
             xat_check_p16c(CliBin, Comp, LinkerBin, Td),
             xat_check_p16d(CliBin, Comp, Td),
-            xat_check_p16e(CliBin, Comp, Td)
+            xat_check_p16e(CliBin, Comp, Td),
+            xat_t21c_ret_guards(Cfg)
         ]
     ) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;

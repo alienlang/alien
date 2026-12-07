@@ -535,7 +535,8 @@ def xa_split_ret_refinement_tp(rawret, stbl, isstypes, tpset):
             return cons(rawret, None)
         elif symbolp(t0):
             ts = string_downcase(str(t0))
-            if (al_equal(ts, "values") or
+            if (al_truthy(xa_xif_lenvec_ret_p(rawret)) or
+                al_equal(ts, "values") or
                 al_equal(ts, "fn") or
                 al_equal(ts, "struct") or
                 al_equal(ts, "?") or

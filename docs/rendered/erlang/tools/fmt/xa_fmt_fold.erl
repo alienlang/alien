@@ -400,40 +400,92 @@ xaf_is_core_sym_p(S) ->
                                                                     case xaf_pure_op_p(S) of
                                                                         AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
                                                                         _ ->
-                                                                            ((S =:= "f64/") orelse
-                                                                                (S =:= "bytes-concat") orelse
-                                                                                (S =:= "bytes-find-byte") orelse
-                                                                                (S =:= "string-find") orelse
-                                                                                (S =:= "char-code-at") orelse
-                                                                                (S =:= "read-file") orelse
-                                                                                (S =:= "write-file") orelse
-                                                                                (S =:= "map-keys") orelse
-                                                                                (S =:= "map-len") orelse
-                                                                                (S =:= "map-get") orelse
-                                                                                (S =:= "map-has") orelse
-                                                                                (S =:= "map-put") orelse
-                                                                                (S =:= "map-del") orelse
-                                                                                (S =:= "make-map") orelse
-                                                                                (S =:= "vec-len") orelse
-                                                                                (S =:= "vec-ref") orelse
-                                                                                (S =:= "pvecp") orelse
-                                                                                (S =:= "pvec-empty") orelse
-                                                                                (S =:= "pvec-len") orelse
-                                                                                (S =:= "pvec-ref") orelse
-                                                                                (S =:= "pvec-set") orelse
-                                                                                (S =:= "pvec-push") orelse
-                                                                                (S =:= "i64") orelse
-                                                                                (S =:= "f64") orelse
-                                                                                (S =:= "num") orelse
-                                                                                (S =:= "number") orelse
-                                                                                (S =:= "bool") orelse
-                                                                                (S =:= "any") orelse
-                                                                                (S =:= "pvec") orelse
-                                                                                (S =:= "f64-vec") orelse
-                                                                                (S =:= "i64-vec") orelse
-                                                                                (S =:= "f32-vec") orelse
-                                                                                (S =:= "i32-vec") orelse
-                                                                                (S =:= "u8-vec"))
+                                                                            case (S =:= "f64/") of
+                                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                _ ->
+                                                                                    case (S =:= "bytes-concat") of
+                                                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                        _ ->
+                                                                                            case (S =:= "bytes-find-byte") of
+                                                                                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                _ ->
+                                                                                                    case (S =:= "string-find") of
+                                                                                                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                                                                        _ ->
+                                                                                                            case (S =:= "char-code-at") of
+                                                                                                                AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                                                                                                                _ ->
+                                                                                                                    case (S =:= "read-file") of
+                                                                                                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                                                                                        _ ->
+                                                                                                                            case (S =:= "write-file") of
+                                                                                                                                AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                                                                                                                                _ ->
+                                                                                                                                    case (S =:= "map-keys") of
+                                                                                                                                        AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
+                                                                                                                                        _ ->
+                                                                                                                                            case (S =:= "map-len") of
+                                                                                                                                                AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
+                                                                                                                                                _ ->
+                                                                                                                                                    case (S =:= "map-get") of
+                                                                                                                                                        AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
+                                                                                                                                                        _ ->
+                                                                                                                                                            case (S =:= "map-has") of
+                                                                                                                                                                AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                                                                                                                                                                _ ->
+                                                                                                                                                                    case (S =:= "map-put") of
+                                                                                                                                                                        AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                                                                                                                                                                        _ ->
+                                                                                                                                                                            case (S =:= "map-del") of
+                                                                                                                                                                                AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                                                                                                                                                                                _ ->
+                                                                                                                                                                                    case (S =:= "make-map") of
+                                                                                                                                                                                        AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                                                                                                                                                        _ ->
+                                                                                                                                                                                            case (S =:= "vec-len") of
+                                                                                                                                                                                                AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                    case (S =:= "vec-ref") of
+                                                                                                                                                                                                        AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
+                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                            case xaf_t21_vec_builtin_p(S) of
+                                                                                                                                                                                                                AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
+                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                    ((S =:= "pvecp") orelse
+                                                                                                                                                                                                                        (S =:= "pvec-empty") orelse
+                                                                                                                                                                                                                        (S =:= "pvec-len") orelse
+                                                                                                                                                                                                                        (S =:= "pvec-ref") orelse
+                                                                                                                                                                                                                        (S =:= "pvec-set") orelse
+                                                                                                                                                                                                                        (S =:= "pvec-push") orelse
+                                                                                                                                                                                                                        (S =:= "i64") orelse
+                                                                                                                                                                                                                        (S =:= "f64") orelse
+                                                                                                                                                                                                                        (S =:= "num") orelse
+                                                                                                                                                                                                                        (S =:= "number") orelse
+                                                                                                                                                                                                                        (S =:= "bool") orelse
+                                                                                                                                                                                                                        (S =:= "any") orelse
+                                                                                                                                                                                                                        (S =:= "pvec") orelse
+                                                                                                                                                                                                                        (S =:= "f64-vec") orelse
+                                                                                                                                                                                                                        (S =:= "i64-vec") orelse
+                                                                                                                                                                                                                        (S =:= "f32-vec") orelse
+                                                                                                                                                                                                                        (S =:= "i32-vec") orelse
+                                                                                                                                                                                                                        (S =:= "u8-vec"))
+                                                                                                                                                                                                            end
+                                                                                                                                                                                                    end
+                                                                                                                                                                                            end
+                                                                                                                                                                                    end
+                                                                                                                                                                            end
+                                                                                                                                                                    end
+                                                                                                                                                            end
+                                                                                                                                                    end
+                                                                                                                                            end
+                                                                                                                                    end
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
                                                                     end
                                                             end
                                                     end
@@ -3311,12 +3363,15 @@ end};
                             end;
                             false -> case al_truthy(xaf_t15_record_head_p(Hn)) of
                                 true -> xaf_t15_xform_record_type(Nd, Items, Bound, Flags, Src);
-                                false -> case (((Hn =:= "fn") orelse (Hn =:= "function")) andalso al_pairp(al_cdr(Items))) of
-                                    true -> xaf_xform_fn_type(Nd, Items, Bound, Flags);
-                                    false -> case (Hn =:= "quote") of
-                                        true -> {values, nil, Nd};
-                                        false -> {values, Chg_1, Args2_1} = xaf_xform_type_items(al_cdr(Items), Bound, Flags, nil, nil),
-                                        xaf_ret_list_if(Chg_1, al_cons(HdIt, Args2_1), al_at(Nd, 2), Nd)
+                                false -> case ((not (Hn =:= nil orelse Hn =:= [])) andalso al_truthy(xaf_t21_vecn_head_p(Hn))) of
+                                    true -> xaf_t21_xform_vecn_type(Nd, Items, Bound, Flags, Src);
+                                    false -> case (((Hn =:= "fn") orelse (Hn =:= "function")) andalso al_pairp(al_cdr(Items))) of
+                                        true -> xaf_xform_fn_type(Nd, Items, Bound, Flags);
+                                        false -> case (Hn =:= "quote") of
+                                            true -> {values, nil, Nd};
+                                            false -> {values, Chg_1, Args2_1} = xaf_xform_type_items(al_cdr(Items), Bound, Flags, nil, nil),
+                                            xaf_ret_list_if(Chg_1, al_cons(HdIt, Args2_1), al_at(Nd, 2), Nd)
+                                        end
                                     end
                                 end
                             end
@@ -3431,7 +3486,18 @@ xaf_type_has_wrap_p(Nd, Tmap) ->
                             true -> true;
                             false -> case al_truthy(xaf_t15_record_head_p(Hn)) of
                                 true -> true;
-                                false -> xaf_any_p(al_cdr(Items), fun(It) -> xaf_type_has_wrap_p(xaf_item_node(It), Tmap) end)
+                                false -> case ((not (Hn =:= nil orelse Hn =:= [])) andalso al_truthy(xaf_t21_vecn_head_p(Hn))) of
+                                    true -> case al_truthy(xaf_t21_poly_vec_head_p(Hn)) of
+                                        true ->
+                                            case al_pairp(al_cdr(Items)) of
+                                                true ->
+                                                    xaf_type_has_wrap_p(xaf_item_node(al_car(al_cdr(Items))), Tmap);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                    false -> xaf_any_p(al_cdr(Items), fun(It) -> xaf_type_has_wrap_p(xaf_item_node(It), Tmap) end)
+                                end
                             end
                         end
                     end

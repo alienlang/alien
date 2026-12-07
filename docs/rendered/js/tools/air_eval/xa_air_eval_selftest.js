@@ -486,7 +486,8 @@ function xaireRunAllSelfTests() {
   const __th_18 = xaireTests17(__th_17);
   const __th_19 = xaireTests18(__th_18);
   const __th_20 = xaireTests19(__th_19);
-  return reverse(__th_20);
+  const __th_21 = xaireTests20T21(__th_20);
+  return reverse(__th_21);
 }
 
 /** Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations. */

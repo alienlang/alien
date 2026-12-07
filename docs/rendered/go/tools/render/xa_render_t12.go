@@ -244,23 +244,33 @@ func xarT12LenVarP(x any, stbl any, tpset any) bool {
 		}()))
 }
 
-// Symbolic length of `(vec T N)` / `(pvec T N)`, or "" when the annotation declares no length
-// variable (a literal length keeps the existing integer path).
+// Symbolic or compound linear length of `(vec T L)` / `(pvec T L)`, or "" when none.
 func xarT12VecTailLenSym(args any, stbl any, tpset any) string {
-	if (pairp(args) &&
-		pairp(alTail(args)) &&
-		(alTail(alTail(args)) == nil) &&
-		alTruthy(xarT12LenVarP(alHead(alTail(args)), stbl, tpset))) {
-		return alStr(alHead(alTail(args)))
+	if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
+		slot := alHead(alTail(args))
+		if alTruthy(xarT12LenVarP(slot, stbl, tpset)) {
+			return alStr(slot)
+		} else if alTruthy(xarT21CompoundLenP(slot, stbl, tpset)) {
+			return xarT21LenRawStr(slot)
+		} else {
+			return ""
+		}
 	} else {
 		return ""
 	}
 }
 
-// Symbolic length of a packed `(f64-vec N)`-style annotation, or "" when it declares none.
+// Symbolic or compound linear length of a packed `(f64-vec L)`-style annotation, or "" when none.
 func xarT12PrimVecLenSym(args any, stbl any, tpset any) string {
-	if (pairp(args) && (alTail(args) == nil) && alTruthy(xarT12LenVarP(alHead(args), stbl, tpset))) {
-		return alStr(alHead(args))
+	if (pairp(args) && (alTail(args) == nil)) {
+		slot := alHead(args)
+		if alTruthy(xarT12LenVarP(slot, stbl, tpset)) {
+			return alStr(slot)
+		} else if alTruthy(xarT21CompoundLenP(slot, stbl, tpset)) {
+			return xarT21LenRawStr(slot)
+		} else {
+			return ""
+		}
 	} else {
 		return ""
 	}
@@ -271,14 +281,9 @@ func xarT12LenCmtS(s string) string {
 	return alCat(" /* len=", s, " */")
 }
 
-// Comment spelling of a symbolic vector length: the reader lowercases symbols, so a length variable
-// is shown in the same identifier casing a target gives its type parameters (`N`, not `n`).
+// Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
 func xarT12LenIdent(s string, kw any) string {
-	if (alLen(s) == 0) {
-		return s
-	} else {
-		return xarPascalIdent(s, kw)
-	}
+	return xarT21LenIdent(s, kw)
 }
 
 // Python, JavaScript, TypeScript and Rust spelling of a vector whose length is a header length
@@ -319,18 +324,21 @@ func xarT12SigForms(form any) any {
 }
 
 // Split a form into its length slot (nil when it is not a length-indexed vector) and the subforms
-// still to walk, so `(f64-vec N)` never files `N` as an ordinary type use.
+// still to walk, so `(f64-vec N)` and `(f64-vec (+ M N))` never file length variables as ordinary type uses.
 // local
 func xarT12SplitLenSlot(f any) any {
 	_, hn := xarStripBang(stringDowncase(alStr(alHead(f))))
 	args := alTail(f)
-	if (alTruthy(xarPrimVecHeadP(hn)) && pairp(args) && (alTail(args) == nil) && symbolp(alHead(args))) {
+	if (alTruthy(xarPrimVecHeadP(hn)) &&
+		pairp(args) &&
+		(alTail(args) == nil) &&
+		(symbolp(alHead(args)) || alTruthy(xarT21LenShapeP(alHead(args))))) {
 		return alValues(alHead(args), nil)
 	} else if ((alEqual(hn, "vec") || alEqual(hn, "pvec")) &&
 		pairp(args) &&
 		pairp(alTail(args)) &&
 		(alTail(alTail(args)) == nil) &&
-		symbolp(alHead(alTail(args)))) {
+		(symbolp(alHead(alTail(args))) || alTruthy(xarT21LenShapeP(alHead(alTail(args)))))) {
 		return alValues(alHead(alTail(args)), []any{alHead(args)})
 	} else {
 		return alValues(nil, f)
@@ -362,7 +370,15 @@ func xarT12ScanLoop(stk any, lens any, others any) (any, any) {
 			lslot, subs := xarT12SplitLenSlot(f)
 			return xarT12ScanLoop(
 				xarPushListRev(subs, rem),
-				func() any { if (lslot == nil) { return lens }; return alPut(lens, stringDowncase(alStr(lslot)), true) }(),
+				func() any {
+					if (lslot == nil) {
+						return lens
+					} else if symbolp(lslot) {
+						return alPut(lens, stringDowncase(alStr(lslot)), true)
+					} else {
+						return xarT21CollectLenVars(lslot, lens)
+					}
+				}(),
 				others,
 			)
 		}

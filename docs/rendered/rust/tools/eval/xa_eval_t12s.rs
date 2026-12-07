@@ -741,6 +741,8 @@ pub fn xae_t12s_packed_sty(hn: Val, args: Val, env: Val, cx: Val) -> Val {
         let l = head(args);
         if (numberp(l) && (!f64p(l)) && (l >= 0) && (l <= 1048576)) {
             vec![sym("vn"), mk, None, l]
+        } else if al_truthy(&(xae_t21_maybe_len_expr_p(l))) {
+            None
         } else {
             vec![sym("bare"), mk, mk]
         }
@@ -1458,9 +1460,13 @@ pub fn xae_t12s_vecn_parse(typ: Val) -> Val {
     }
 }
 
-/// True for an integer literal or a plausible length parameter name in a vector length slot.
+/// True for an integer literal, a plausible length parameter name, or a compound length form.
 pub fn xae_t12s_len_arg_p(x: Val) -> bool {
-    (if (numberp(x) && (!f64p(x))) { true } else { xae_t12_len_sym_p(x) })
+    if pairp(x) {
+        true
+    } else {
+        (if (numberp(x) && (!f64p(x))) { true } else { xae_t12_len_sym_p(x) })
+    }
 }
 
 /// Pushes a list of type arguments onto the role-scan worklist, all in value-type position.
@@ -1491,7 +1497,8 @@ pub fn xae_t12s_roles_push(typ: Val, rem: Val) -> Val {
     let pr = xae_t12s_vecn_parse(typ);
     let hn = xae_t12s_hd(typ);
     if (!pr.is_none()) {
-        let rem1 = cons(cons(al_at(pr, 2), true), rem);
+        let l = al_at(pr, 2);
+        let rem1 = (if pairp(l) { xae_t21_roles_push_len(l, rem) } else { cons(cons(l, true), rem) });
         if (al_at(pr, 1)).is_none() {
             rem1
         } else {

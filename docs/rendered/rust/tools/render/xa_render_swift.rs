@@ -1514,6 +1514,8 @@ fn xar_sw_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> String {
         xar_t18b_sw_dyn_pack(args, env, stbl)
     } else if (hn == "__xar_t18b_dyn_call") {
         xar_t18b_sw_dyn_call(args, env, stbl)
+    } else if (hn == "__xar_t21_vecop") {
+        xar_t21_render_swift(args, env, stbl)
     } else if ((!al_truthy(&(xar_go_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none())) {
         xar_fmt_delim(
             concat(xar_sw_env_lookup(hn, env, stbl), "("),

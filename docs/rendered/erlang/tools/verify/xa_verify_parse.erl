@@ -1092,6 +1092,12 @@ xan_pure_builtin_p(Op) ->
         'vec-set' -> true;
         'vec-len' -> true;
         'vec-get-or' -> true;
+        'vec-append' -> true;
+        'vec-push' -> true;
+        'vec-sub' -> true;
+        'vec-take' -> true;
+        'vec-drop' -> true;
+        'vec-tail' -> true;
         'pvec-empty' -> true;
         'pvec-len' -> true;
         'pvec-ref' -> true;

@@ -623,7 +623,10 @@ function xanT12TermKindView(k) {
 function xanT12TylenSlotP(x, tpSet) {
   return al_or(
     xanTylenLitP(x),
-    () => (al_truthy(xanNameSymP(x)) ? (al_bool((!(tpSet === null))) && al_bool(tpSet.has(x))) : null)
+    () => al_or(
+      (al_truthy(xanNameSymP(x)) ? (al_bool((!(tpSet === null))) && al_bool(tpSet.has(x))) : null),
+      () => xanT21cLinSlotP(x, tpSet)
+    )
   );
 }
 
@@ -632,7 +635,7 @@ function xanT12TylenSlotP(x, tpSet) {
  * longer available: the length never enters the kind, so admitting any bound name here loses nothing.
  */
 function xanT12TylenSlotKP(x) {
-  return al_or(xanTylenLitP(x), () => xanNameSymP(x));
+  return al_or(xanTylenLitP(x), () => al_or(xanNameSymP(x), () => xanT21cLinShapeP(x)));
 }
 
 /** The top-level length index expression of a length-indexed vector type, or nil when the type carries none. */
@@ -738,8 +741,7 @@ function xanT12LenTvars(tys, tpSet, acc) {
   if ((tys === null)) {
     return acc;
   } else {
-    const v = xanT12TylenVar(head(tys), tpSet);
-    return xanT12LenTvars(tail(tys), tpSet, ((v === null) ? acc : cons(v, acc)));
+    return xanT12LenTvars(tail(tys), tpSet, xanT21cTypeLenVars(head(tys), tpSet, acc));
   }
 }
 
@@ -832,7 +834,9 @@ function xanT12VlenFold(names, types, retTy, tps, tpSet, ctx, reqs, ens) {
  * type, then return the implicit length preconditions and the implicit length return obligation.
  */
 function xanT12VlenSigFacts(names, types, retTy, tps, ctx) {
-  if ((tps === null)) {
+  if (al_truthy(xanT21cSigHasCompoundP(types, retTy))) {
+    return xanT21cVlenSigFacts(names, types, retTy, tps, xanModBindSyms(tps, new Map()), ctx);
+  } else if ((tps === null)) {
     return cons(true, cons(null, null));
   } else {
     const tpSet = xanModBindSyms(tps, new Map());

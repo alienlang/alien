@@ -456,10 +456,14 @@ pub fn xan_st_t12_sym_polyvec_refine() -> Val {
     } else {
         None
     };
-    xan_st_report(
-        "t12-sym-polyvec-refine",
-        ok,
-        (if (!al_truthy(&(head(gr)))) { concat("positive suite failed: ", tail(gr).to_string()) } else { (if (!al_truthy(&(head(br)))) { concat("negative suite failed: ", tail(br).to_string()) } else { (if (!al_truthy(&(head(cnt)))) { concat("counted symbol-union positive failed: ", tail(cnt).to_string()) } else { (if (!al_truthy(&(head(cnt6)))) { concat("counted field-invariant positive failed: ", tail(cnt6).to_string()) } else { (if (!al_truthy(&(head(eq1)))) { concat("closed-union case equivalence failed: ", tail(eq1).to_string()) } else { (if (!al_truthy(&(head(eq2)))) { concat("length-indexed equivalence failed: ", tail(eq2).to_string()) } else { (if (!al_truthy(&(head(eq3)))) { concat("match-binder equivalence failed: ", tail(eq3).to_string()) } else { (if al_truthy(&(head(eqb1))) { "a drifted closed-union case body was accepted as equivalent" } else { (if al_truthy(&(head(eqb2))) { "a drifted match-binder body was accepted as equivalent" } else { concat("positive=", tail(gr).to_string(), " rejected=", tail(br).to_string(), "/", tail(br).to_string(), " case_vcs=", (al_at(tail(cnt), 3)).to_string(), " case_kernel_certs=", (al_at(tail(cnt), 4)).to_string(), " field_vcs=", (al_at(tail(cnt6), 3)).to_string(), " field_kernel_certs=", (al_at(tail(cnt6), 4)).to_string(), " equiv_valid=3/3 equiv_bad_rejected=2/2") }) }) }) }) }) }) }) }) })
-    )
+    if al_truthy(&(xan_st_report(
+            "t12-sym-polyvec-refine",
+            ok,
+            (if (!al_truthy(&(head(gr)))) { concat("positive suite failed: ", tail(gr).to_string()) } else { (if (!al_truthy(&(head(br)))) { concat("negative suite failed: ", tail(br).to_string()) } else { (if (!al_truthy(&(head(cnt)))) { concat("counted symbol-union positive failed: ", tail(cnt).to_string()) } else { (if (!al_truthy(&(head(cnt6)))) { concat("counted field-invariant positive failed: ", tail(cnt6).to_string()) } else { (if (!al_truthy(&(head(eq1)))) { concat("closed-union case equivalence failed: ", tail(eq1).to_string()) } else { (if (!al_truthy(&(head(eq2)))) { concat("length-indexed equivalence failed: ", tail(eq2).to_string()) } else { (if (!al_truthy(&(head(eq3)))) { concat("match-binder equivalence failed: ", tail(eq3).to_string()) } else { (if al_truthy(&(head(eqb1))) { "a drifted closed-union case body was accepted as equivalent" } else { (if al_truthy(&(head(eqb2))) { "a drifted match-binder body was accepted as equivalent" } else { concat("positive=", tail(gr).to_string(), " rejected=", tail(br).to_string(), "/", tail(br).to_string(), " case_vcs=", (al_at(tail(cnt), 3)).to_string(), " case_kernel_certs=", (al_at(tail(cnt), 4)).to_string(), " field_vcs=", (al_at(tail(cnt6), 3)).to_string(), " field_kernel_certs=", (al_at(tail(cnt6), 4)).to_string(), " equiv_valid=3/3 equiv_bad_rejected=2/2") }) }) }) }) }) }) }) }) })
+        ))) {
+        xan_st_t21c_vecn()
+    } else {
+        None
+    }
 }
 

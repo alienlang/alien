@@ -131,25 +131,37 @@ xar_t12_len_var_p(X, Stbl, Tpset) ->
         false -> nil
     end.
 
-%% Symbolic length of `(vec T N)` / `(pvec T N)`, or "" when the annotation declares no length
-%% variable (a literal length keeps the existing integer path).
+%% Symbolic or compound linear length of `(vec T L)` / `(pvec T L)`, or "" when none.
 % -spec xar_t12_vec_tail_len_sym(any(), any(), any()) -> string().
 xar_t12_vec_tail_len_sym(Args, Stbl, Tpset) ->
     case ((is_list(Args) andalso Args =/= []) andalso
         al_pairp(al_cdr(Args)) andalso
-        al_null(al_cdr(al_cdr(Args))) andalso
-        al_truthy(xar_t12_len_var_p(al_car(al_cdr(Args)), Stbl, Tpset))) of
-        true -> al_str(al_car(al_cdr(Args)));
+        al_null(al_cdr(al_cdr(Args)))) of
+        true ->
+            Slot = al_car(al_cdr(Args)),
+            case al_truthy(xar_t12_len_var_p(Slot, Stbl, Tpset)) of
+                true -> al_str(Slot);
+                false -> case al_truthy(xar_t21_compound_len_p(Slot, Stbl, Tpset)) of
+                    true -> xar_t21_len_raw_str(Slot);
+                    false -> ""
+                end
+            end;
         false -> ""
     end.
 
-%% Symbolic length of a packed `(f64-vec N)`-style annotation, or "" when it declares none.
+%% Symbolic or compound linear length of a packed `(f64-vec L)`-style annotation, or "" when none.
 % -spec xar_t12_prim_vec_len_sym(any(), any(), any()) -> string().
 xar_t12_prim_vec_len_sym(Args, Stbl, Tpset) ->
-    case ((is_list(Args) andalso Args =/= []) andalso
-        al_null(al_cdr(Args)) andalso
-        al_truthy(xar_t12_len_var_p(al_car(Args), Stbl, Tpset))) of
-        true -> al_str(al_car(Args));
+    case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+        true ->
+            Slot = al_car(Args),
+            case al_truthy(xar_t12_len_var_p(Slot, Stbl, Tpset)) of
+                true -> al_str(Slot);
+                false -> case al_truthy(xar_t21_compound_len_p(Slot, Stbl, Tpset)) of
+                    true -> xar_t21_len_raw_str(Slot);
+                    false -> ""
+                end
+            end;
         false -> ""
     end.
 
@@ -158,14 +170,10 @@ xar_t12_prim_vec_len_sym(Args, Stbl, Tpset) ->
 xar_t12_len_cmt_s(S) ->
     (" /* len=" ++ S ++ " */").
 
-%% Comment spelling of a symbolic vector length: the reader lowercases symbols, so a length variable
-%% is shown in the same identifier casing a target gives its type parameters (`N`, not `n`).
+%% Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
 % -spec xar_t12_len_ident(string(), any()) -> string().
 xar_t12_len_ident(S, Kw) ->
-    case (al_len(S) =:= 0) of
-        true -> S;
-        false -> xar_pascal_ident(S, Kw)
-    end.
+    xar_t21_len_ident(S, Kw).
 
 %% Python, JavaScript, TypeScript and Rust spelling of a vector whose length is a header length
 %% variable: erasable everywhere, so only the provenance tag each target can carry survives.
@@ -215,7 +223,7 @@ xar_t12_sig_forms(Form) ->
     end.
 
 %% Split a form into its length slot (nil when it is not a length-indexed vector) and the subforms
-%% still to walk, so `(f64-vec N)` never files `N` as an ordinary type use.
+%% still to walk, so `(f64-vec N)` and `(f64-vec (+ M N))` never file length variables as ordinary type uses.
 % local
 xar_t12_split_len_slot(F) ->
     {values, _Isb, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(F)))),
@@ -223,13 +231,13 @@ xar_t12_split_len_slot(F) ->
     case (al_truthy(xar_prim_vec_head_p(Hn)) andalso
         (is_list(Args) andalso Args =/= []) andalso
         al_null(al_cdr(Args)) andalso
-        is_atom(al_car(Args))) of
+        (is_atom(al_car(Args)) orelse al_truthy(xar_t21_len_shape_p(al_car(Args))))) of
         true -> {values, al_car(Args), nil};
         false -> case (((Hn =:= "vec") orelse (Hn =:= "pvec")) andalso
             (is_list(Args) andalso Args =/= []) andalso
             al_pairp(al_cdr(Args)) andalso
             al_null(al_cdr(al_cdr(Args))) andalso
-            is_atom(al_car(al_cdr(Args)))) of
+            (is_atom(al_car(al_cdr(Args))) orelse al_truthy(xar_t21_len_shape_p(al_car(al_cdr(Args)))))) of
             true -> {values, al_car(al_cdr(Args)), [al_car(Args)]};
             false -> {values, nil, F}
         end
@@ -264,7 +272,10 @@ xar_t12_scan_loop(Stk, Lens, Others) ->
                         xar_push_list_rev(Subs, Rem),
                         case (Lslot =:= nil orelse Lslot =:= []) of
                             true -> Lens;
-                            false -> al_put(Lens, string:lowercase(al_str(Lslot)), true)
+                            false -> case is_atom(Lslot) of
+                                true -> al_put(Lens, string:lowercase(al_str(Lslot)), true);
+                                false -> xar_t21_collect_len_vars(Lslot, Lens)
+                            end
                         end,
                         Others
                     )

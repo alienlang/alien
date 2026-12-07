@@ -9,7 +9,7 @@
 
 ;; Check whether a CLI `--family` argument names the opt-in `t18a` family.
 (def- xaf-t18-valid-family-p ((fam str)) -> bool
-  (equal fam "t18a"))
+  (or (equal fam "t18a") (equal fam "t21c")))
 
 ;; Disjoint primary record key pool (never :t or :nil so puns are always valid binders).
 (def- xaf-t18a-key-pool-a () -> (list str)
@@ -799,9 +799,9 @@
       ((xaf-executable-p "/usr/bin/qemu-aarch64-static") "/usr/bin/qemu-aarch64-static")
       (t nil))))
 
-;; Preflight qemu-aarch64 for t18a differential runs, printing [SKIP] once when absent and caching the result in cfg.
+;; Preflights QEMU for opt-in differential runs and caches the result, including an explicit skip.
 (def xaf-t18-preflight-a64 ((cfg (map str any))) -> (map str any) (!io !fs-ro !exec)
-  (if (not (equal (get-or cfg "family" "default") "t18a"))
+  (if (not (xaf-t18-valid-family-p (get-or cfg "family" "default")))
     cfg
     (let ((qemu (xaf-t18a-resolve-qemu)))
       (if (null qemu)
@@ -889,14 +889,16 @@
          (err (xaf-verify-pure-case cfg td cid 6 lp)))
     (if (not (null err))
       err
-      (let ((q0 (get-or cfg "qemu-a64" nil)))
-        (if (not (stringp q0))
-          nil
+      (let ((q0 (get-or cfg "qemu-a64" nil))
+            (linear (equal (get cfg "family") "t21c")))
+        (if (and (not linear) (not (stringp q0))) nil
           (bind (ok1 out1)
-            (xaf-run-cmd (list (xaf-path-join td (cat cid "_o1")) "--call" "fuzz-main") (cat cid " run -O1 a64 ref"))
-            (if (null ok1)
-              out1
-              (xaf-t18a-verify-a64-case cfg td cid lp (xaf-trim out1)))))))))
+            (xaf-run-cmd (list (xaf-path-join td (cat cid "_o1")) "--call" "fuzz-main") (cat cid " run -O1 reference"))
+            (cond
+              ((null ok1) out1)
+              ((and linear (not (equal (xaf-trim out1) "t"))) (cat cid " nonmatching vector lengths"))
+              ((not (stringp q0)) nil)
+              (t (xaf-t18a-verify-a64-case cfg td cid lp (xaf-trim out1))))))))))
 
 ;; Run curated t18a cases through the full differential pipeline, stopping at the first mismatch.
 (def- xaf-t18-run-curated-diff ((cfg (map str any)) (td str) (cases (list (tuple i64 str str)))) -> (? str) (!fs !exec !try)
@@ -910,9 +912,10 @@
 (def- xaf-t18-run-random-diff ((cfg (map str any)) (td str) (i i64) (count i64) (seed i64)) -> (? str) (!fs !exec !try)
   (if (fx>= i count)
     nil
-    (bind (s2 src) (xaf-gen-by-mode seed 6)
-      (let ((err (xaf-t18-verify-one-diff cfg td (cat "t18a_" (str i)) src)))
-        (if (not (null err)) err (xaf-t18-run-random-diff cfg td (fx+ i 1) count s2))))))
+    (let ((fam (get cfg "family")))
+      (bind (s2 src) (if (equal fam "t21c") (xaf-gen-t21c-prog seed) (xaf-gen-by-mode seed 6))
+        (let ((err (xaf-t18-verify-one-diff cfg td (cat fam "_" (str i)) src)))
+          (if (not (null err)) err (xaf-t18-run-random-diff cfg td (fx+ i 1) count s2)))))))
 
 ;; Validate explicit tool paths and unsupported flags for --family t18a before defaults fill in, failing closed.
 (def- xaf-t18-validate-raw-cfg ((raw-cfg (map str any)) (parse-only bool)) -> (? str) !fs-ro
@@ -932,13 +935,13 @@
       ((and (not (null exp-lean)) (not (xaf-executable-p exp-lean)))
        (cat "alien-fuzz: --lean not executable: " exp-lean))
       ((or exp-lean-oracle (not (null exp-lean-bin)) (not (null exp-lean)))
-       "alien-fuzz: --lean-oracle/--lean-bin/--lean are not supported for --family t18a")
+       "alien-fuzz: --lean-oracle/--lean-bin/--lean are not supported in the opt-in family")
       ((and (not (null exp-air)) (not (xaf-executable-p exp-air)))
        (cat "alien-fuzz: --air-eval not executable: " exp-air))
       ((not (null exp-air))
-       "alien-fuzz: --air-eval is not supported for --family t18a")
+       "alien-fuzz: --air-eval is not supported in the opt-in family")
       ((and (not (null exp-jb)) (fx> exp-jb 0))
-       "alien-fuzz: --jit-batch > 0 is not supported for --family t18a")
+       "alien-fuzz: --jit-batch > 0 is not supported in the opt-in family")
       ((and (not (null exp-ir)) (not (xaf-executable-p exp-ir)))
        (cat "alien-fuzz: --ir-verifier not executable: " exp-ir))
       ((and parse-only (eq ir-mode 'on))
@@ -964,7 +967,14 @@
          (ir-mode0 (get cfg0 "ir-verify-mode"))
          (ir-mode (if (and self-test (eq ir-mode0 'auto)) 'on ir-mode0))
          (ir-avail (xaf-executable-p ir-ver))
-         (want-ir (cond ((eq ir-mode 'on) t) ((eq ir-mode 'off) nil) (t ir-avail))))
+         (want-ir (cond ((eq ir-mode 'on) t) ((eq ir-mode 'off) nil) (t ir-avail)))
+         (family (get cfg0 "family"))
+         (linear (equal family "t21c"))
+         (curated
+           (cond
+             ((not self-test) nil)
+             (linear (xaf-t21c-curated 0 nil))
+             (t (xaf-t18a-curated-cases)))))
     (cond
       ((not (xaf-executable-p comp))
        (progn (print (cat "alien-fuzz: compiler not executable: " comp)) 1))
@@ -974,12 +984,12 @@
        (progn (print (cat "alien-fuzz: evaluator not executable: " eval-bin)) 1))
       ((and (eq ir-mode 'on) (not ir-avail))
        (progn (print (cat "alien-fuzz: --ir-verify enabled but verifier not executable: " ir-ver)) 1))
-      ((and self-test (not (xaf-t18a-gen-self-test)))
+      ((and self-test (not linear) (not (xaf-t18a-gen-self-test)))
        (progn (print "alien-fuzz: T18A generator/parser self-test failed") 1))
       (t
        (let* ((ir-skip (and (eq ir-mode 'auto) (not ir-avail)))
               (_isk (if ir-skip (print "[SKIP] Live IR CFG verifier: alien-ir-verify not found") nil))
-              (cfg (xaf-t18-preflight-a64 (put (put cfg0 "family" "t18a") "ir-verify" want-ir)))
+              (cfg (xaf-t18-preflight-a64 (put cfg0 "ir-verify" want-ir)))
               (a64-skip (not (stringp (get-or cfg "qemu-a64" nil))))
               (banner
                 (cond
@@ -993,16 +1003,16 @@
            (let* ((td (cdr td-res))
                   (tr (xa-try
                         (lambda () -> (? str)
-                          (let ((e1 (if self-test (xaf-t18-run-curated-diff cfg td (xaf-t18a-curated-cases)) nil)))
+                          (let ((e1 (xaf-t18-run-curated-diff cfg td curated)))
                             (if (not (null e1)) e1 (xaf-t18-run-random-diff cfg td 0 count seed0))))))
-                  (cur-n (if self-test (xaf-list-len (xaf-t18a-curated-cases)) 0)))
+                  (cur-n (xaf-list-len curated)))
              (if (not (and (vecp tr) (eq (at tr 0) 'ok)))
                (xaf-cleanup-and-exit td t0 nil (cat "fuzz runtime error: " (str (vec-get-or tr 1 nil))))
                (let ((err (at tr 1)))
                  (if (not (null err))
                    (xaf-cleanup-and-exit td t0 nil err)
                    (xaf-cleanup-and-exit td t0 banner
-                     (cat "family=t18a cases=" (str (fx+ cur-n count))
+                     (cat "family=" family " cases=" (str (fx+ cur-n count))
                           " curated=" (str cur-n) " random=" (str count) " seed=" (str seed0)
                           " mismatches=0 crashes=0"))))))))))))
 
@@ -1013,7 +1023,7 @@
       ((not (null serr))
        (progn (print (cat "alien-fuzz: error: " serr)) 2))
       ((or (null fam) (not (xaf-t18-valid-family-p fam)))
-       (progn (print (cat "alien-fuzz: error: unknown or missing --family (expected t18a): " (or fam "none"))) 2))
+       (progn (print (cat "alien-fuzz: error: unknown or missing --family (expected t18a or t21c): " (or fam "none"))) 2))
       (t
        (let ((pres (xaf-parse-args-loop rest (xaf-default-cfg))))
          (if (null (car pres))

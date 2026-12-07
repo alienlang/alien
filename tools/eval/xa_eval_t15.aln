@@ -233,6 +233,7 @@
   (if (null fields)
     t
     (let ((ft (at (car fields) 2)))
+      (xae-t21-chk-rec-field-no-lin ft)
       (xae-validate-type-expr ft smap tpset effset t nil)
       (xae-t15-chk-rec-depth ft smap tpset (fx+ depth 1))
       (xae-t15-validate-rec-fields (cdr fields) smap tpset effset depth))))
@@ -336,6 +337,7 @@
      (list 'i32-vec (xae-parse-uint-loop pt 6 (len pt) 0)))
     ((xae-str-pfx-p pt "u8vn:")
      (list 'u8-vec (xae-parse-uint-loop pt 5 (len pt) 0)))
+    ((xae-t12-lenvar-pt-p pt) (xae-t21-lenvar-to-sexp pt))
     ((xae-str-pfx-p pt "opt:")
      (let ((inn (xae-opt-inner-pt pt)))
        (list '? (xae-t15-pt-to-sexp inn))))

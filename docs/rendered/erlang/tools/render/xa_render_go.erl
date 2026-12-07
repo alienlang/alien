@@ -1554,7 +1554,7 @@ xar_go_render_builtin_expr(Expr, Env, Stbl) ->
         Hn,
         N,
         xar_go_m_call(Args, Env, Stbl),
-        [((Hn =:= "__xar_t15_call"))(xar_t15_go_render_call(Args, Env, Stbl)), ((Hn =:= "__xar_t15_generic"))(xar_t15_go_render_generic(Args, Env, Stbl)), ((Hn =:= "__xar_t18b_dyn_pack"))(xar_t18b_go_dyn_pack(Args, Env, Stbl)), ((Hn =:= "__xar_t18b_dyn_call"))(xar_t18b_go_dyn_call(Args, Env, Stbl)), (((not al_truthy(xar_go_special_head_p(Hn))) andalso
+        [((Hn =:= "__xar_t15_call"))(xar_t15_go_render_call(Args, Env, Stbl)), ((Hn =:= "__xar_t15_generic"))(xar_t15_go_render_generic(Args, Env, Stbl)), ((Hn =:= "__xar_t18b_dyn_pack"))(xar_t18b_go_dyn_pack(Args, Env, Stbl)), ((Hn =:= "__xar_t18b_dyn_call"))(xar_t18b_go_dyn_call(Args, Env, Stbl)), ((Hn =:= "__xar_t21_vecop"))(xar_t21_render_go(Args, Env, Stbl)), (((not al_truthy(xar_go_special_head_p(Hn))) andalso
             (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))))(xar_go_render_user_call(Hn, Args, Env, Stbl)), ((Hn =:= "quote"))(case (is_list(Args) andalso Args =/= []) of
             true -> xar_go_render_quote(al_car(Args));
             false -> "nil"

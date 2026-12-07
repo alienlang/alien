@@ -545,98 +545,117 @@ function xafIsCoreSymP(s) {
                               () => al_or(
                                 xafPureOpP(s),
                                 () => (
-                                  al_equal(s, "f64/") ||
-                                  (
-                                    al_equal(s, "bytes-concat") ||
-                                    (
-                                      al_equal(s, "bytes-find-byte") ||
-                                      (
-                                        al_equal(s, "string-find") ||
-                                        (
-                                          al_equal(s, "char-code-at") ||
-                                          (
-                                            al_equal(s, "read-file") ||
-                                            (
-                                              al_equal(s, "write-file") ||
-                                              (
-                                                al_equal(s, "map-keys") ||
-                                                (
-                                                  al_equal(s, "map-len") ||
-                                                  (
-                                                    al_equal(s, "map-get") ||
-                                                    (
-                                                      al_equal(s, "map-has") ||
-                                                      (
-                                                        al_equal(s, "map-put") ||
-                                                        (
-                                                          al_equal(s, "map-del") ||
-                                                          (
-                                                            al_equal(s, "make-map") ||
-                                                            (
-                                                              al_equal(s, "vec-len") ||
-                                                              (
-                                                                al_equal(s, "vec-ref") ||
-                                                                (
-                                                                  al_equal(s, "pvecp") ||
-                                                                  (
-                                                                    al_equal(s, "pvec-empty") ||
-                                                                    (
-                                                                      al_equal(s, "pvec-len") ||
-                                                                      (
-                                                                        al_equal(s, "pvec-ref") ||
-                                                                        (
-                                                                          al_equal(s, "pvec-set") ||
-                                                                          (
-                                                                            al_equal(s, "pvec-push") ||
-                                                                            (
-                                                                              al_equal(s, "i64") ||
-                                                                              (
-                                                                                al_equal(s, "f64") ||
-                                                                                (
-                                                                                  al_equal(s, "num") ||
-                                                                                  (
-                                                                                    al_equal(s, "number") ||
-                                                                                    (
-                                                                                      al_equal(s, "bool") ||
-                                                                                      (
-                                                                                        al_equal(s, "any") ||
-                                                                                        (
-                                                                                          al_equal(s, "pvec") ||
-                                                                                          (
-                                                                                            al_equal(s, "f64-vec") ||
-                                                                                            (
-                                                                                              al_equal(s, "i64-vec") ||
-                                                                                              (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+                                  al_equal(s, "f64/")
+                                    ? true
+                                    : (
+                                      al_equal(s, "bytes-concat")
+                                        ? true
+                                        : (
+                                          al_equal(s, "bytes-find-byte")
+                                            ? true
+                                            : (
+                                              al_equal(s, "string-find")
+                                                ? true
+                                                : (
+                                                  al_equal(s, "char-code-at")
+                                                    ? true
+                                                    : (
+                                                      al_equal(s, "read-file")
+                                                        ? true
+                                                        : (
+                                                          al_equal(s, "write-file")
+                                                            ? true
+                                                            : (
+                                                              al_equal(s, "map-keys")
+                                                                ? true
+                                                                : (
+                                                                  al_equal(s, "map-len")
+                                                                    ? true
+                                                                    : (
+                                                                      al_equal(s, "map-get")
+                                                                        ? true
+                                                                        : (
+                                                                          al_equal(s, "map-has")
+                                                                            ? true
+                                                                            : (
+                                                                              al_equal(s, "map-put")
+                                                                                ? true
+                                                                                : (
+                                                                                  al_equal(s, "map-del")
+                                                                                    ? true
+                                                                                    : (
+                                                                                      al_equal(s, "make-map")
+                                                                                        ? true
+                                                                                        : (
+                                                                                          al_equal(s, "vec-len")
+                                                                                            ? true
+                                                                                            : (
+                                                                                              al_equal(s, "vec-ref")
+                                                                                                ? true
+                                                                                                : al_or(
+                                                                                                  xafT21VecBuiltinP(s),
+                                                                                                  () => (
+                                                                                                    al_equal(s, "pvecp") ||
+                                                                                                    (
+                                                                                                      al_equal(s, "pvec-empty") ||
+                                                                                                      (
+                                                                                                        al_equal(s, "pvec-len") ||
+                                                                                                        (
+                                                                                                          al_equal(s, "pvec-ref") ||
+                                                                                                          (
+                                                                                                            al_equal(s, "pvec-set") ||
+                                                                                                            (
+                                                                                                              al_equal(s, "pvec-push") ||
+                                                                                                              (
+                                                                                                                al_equal(s, "i64") ||
+                                                                                                                (
+                                                                                                                  al_equal(s, "f64") ||
+                                                                                                                  (
+                                                                                                                    al_equal(s, "num") ||
+                                                                                                                    (
+                                                                                                                      al_equal(s, "number") ||
+                                                                                                                      (
+                                                                                                                        al_equal(s, "bool") ||
+                                                                                                                        (
+                                                                                                                          al_equal(s, "any") ||
+                                                                                                                          (
+                                                                                                                            al_equal(s, "pvec") ||
+                                                                                                                            (
+                                                                                                                              al_equal(s, "f64-vec") ||
+                                                                                                                              (
+                                                                                                                                al_equal(s, "i64-vec") ||
+                                                                                                                                (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+                                                                                                                              )
+                                                                                                                            )
+                                                                                                                          )
+                                                                                                                        )
+                                                                                                                      )
+                                                                                                                    )
+                                                                                                                  )
+                                                                                                                )
+                                                                                                              )
+                                                                                                            )
+                                                                                                          )
+                                                                                                        )
+                                                                                                      )
+                                                                                                    )
+                                                                                                  )
+                                                                                                )
                                                                                             )
-                                                                                          )
                                                                                         )
-                                                                                      )
                                                                                     )
-                                                                                  )
                                                                                 )
-                                                                              )
                                                                             )
-                                                                          )
                                                                         )
-                                                                      )
                                                                     )
-                                                                  )
                                                                 )
-                                                              )
                                                             )
-                                                          )
                                                         )
-                                                      )
                                                     )
-                                                  )
                                                 )
-                                              )
                                             )
-                                          )
                                         )
-                                      )
                                     )
-                                  )
                                 )
                               )
                             )
@@ -3407,6 +3426,8 @@ function xafXformTypeNode(nd, bound, flags) {
         }
       } else if (al_truthy(xafT15RecordHeadP(hn))) {
         return xafT15XformRecordType(nd, items, bound, flags, src);
+      } else if (((!(hn === null)) && al_truthy(xafT21VecnHeadP(hn)))) {
+        return xafT21XformVecnType(nd, items, bound, flags, src);
       } else if (((al_equal(hn, "fn") || al_equal(hn, "function")) && pairp(tail(items)))) {
         return xafXformFnType(nd, items, bound, flags);
       } else if (al_equal(hn, "quote")) {
@@ -3510,6 +3531,12 @@ function xafTypeHasWrapP(nd, tmap) {
         return true;
       } else if (al_truthy(xafT15RecordHeadP(hn))) {
         return true;
+      } else if (((!(hn === null)) && al_truthy(xafT21VecnHeadP(hn)))) {
+        return (
+          al_truthy(xafT21PolyVecHeadP(hn))
+            ? (pairp(tail(items)) ? xafTypeHasWrapP(xafItemNode(head(tail(items))), tmap) : null)
+            : null
+        );
       } else {
         return xafAnyP(
           tail(items),

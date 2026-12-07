@@ -478,7 +478,7 @@
                   (ens (at desc 7))
                   (decs (at desc 8))
                   (ptypes (at desc 9))
-                  (rt (xae-t12-rt-lenvar (at desc 10) ptypes arg-vals))
+                  (raw-rt (at desc 10))
                   (use-genv0 (if same-env genv
                                (xae-genv-with-caps (xae-genv-with-arena-depth
                                  (xae-genv-with-nest-try
@@ -497,14 +497,17 @@
                   (eff-args (if (fx= (fxand flags 16) 0)
                               arg-vals
                               (xae-pack-rest-args arg-vals (at desc 12) cname)))
-                  (call-lenv (xae-bind-params-fast params eff-args clenv cname)))
-             (if (not (fx= (fxand flags 2) 0))
-               (if (fx= (fxand flags 8) 0)
-                 (progn
-                   (xae-t12-check-lenvars ptypes eff-args cname)
-                   (xae-check-ptypes ptypes eff-args (xae-genv-structs use-genv) cname))
-                 (xae-check-lam-ptypes params ptypes eff-args (xae-genv-structs use-genv)))
-               nil)
+                  (call-lenv (xae-bind-params-fast params eff-args clenv cname))
+                  (_ptchk (if (not (fx= (fxand flags 2) 0))
+                            (if (fx= (fxand flags 8) 0)
+                              (progn
+                                (xae-check-ptypes ptypes eff-args (xae-genv-structs use-genv) cname)
+                                (xae-t21-check-entry-guards ptypes raw-rt eff-args cname))
+                              (xae-check-lam-ptypes params ptypes eff-args (xae-genv-structs use-genv)))
+                            nil))
+                  (rt (if (and has-rt (fx= (fxand flags 8) 0))
+                        (xae-t21-rt-lenvar raw-rt ptypes eff-args)
+                        raw-rt)))
              (if (and (or (null chk-ctr) (fx= (fxand flags 1) 0)) same-env)
                (if has-rt
                  (xae-eval-seq-rt-d body call-lenv use-genv rt cname d)
@@ -1274,6 +1277,8 @@
 ;; error), and a range error for an out-of-bounds integer.
 (def xae-vec-len-index-p (x (disp str)) -> bool
   (cond
+    ((xae-t21-f64-lit-p x) nil)
+    ((pairp x) (progn (xae-t21-parse-data x nil) t))
     ((xae-t12-len-sym-p x) t)
     ((or (not (numberp x)) (f64p x)) nil)
     ((and (>= x 0) (<= x (xae-vec-len-max))) t)
@@ -1283,6 +1288,7 @@
 ;; Non-raising length-index predicate used by the shape-only type recognizers that must never abort a disambiguation.
 (def xae-vec-len-ok-p (x) -> bool
   (or (xae-t12-len-sym-p x)
+      (xae-t21-len-shape-p x)
       (and (numberp x) (not (f64p x)) (>= x 0) (<= x (xae-vec-len-max)))))
 
 ;; Recognizes the five unboxed typed-array heads that accept a length index, e.g. (f64-vec 4).

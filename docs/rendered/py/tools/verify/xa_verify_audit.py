@@ -1732,7 +1732,8 @@ def xan_check_tylen_exp(exp, ctx, allow_len, tp_set):
 # admitting a top-level length index only where the caller discharges it.
 def xan_resolve_type_expr_in(ty, tmap, norm_amap, tp_set, ep_set, ctx, allow_len):
     if (not al_truthy(xan_type_expr_p(ty, tmap, tp_set, ep_set, None))):
-        return cons(None, ("Invalid type in " + ctx + ": " + str(ty)))
+        diag = xan_t21c_diagnose_bad_vec_len(ty, tp_set)
+        return cons(None, (diag if (not (diag is None)) else ("Invalid type in " + ctx + ": " + str(ty))))
     else:
         return xan_let_ok(
             (_rf(xan_t12_check_refine_pos_in(ty, tmap, norm_amap, tp_set, ctx, allow_len)))(exp(xan_t12_expand_type(ty, tmap, norm_amap, tp_set, allow_len))),
@@ -1755,7 +1756,8 @@ def xan_resolve_param_type_expr(ty, tmap, norm_amap, tp_set, ep_set, ctx):
 # admitting a top-level length index only where the caller discharges it.
 def xan_resolve_ret_type_expr_in(ty, tmap, norm_amap, tp_set, ep_set, ctx, allow_len):
     if (not al_truthy(xan_type_expr_p(ty, tmap, tp_set, ep_set, True))):
-        return cons(None, ("Invalid return type in " + ctx + ": " + str(ty)))
+        diag = xan_t21c_diagnose_bad_vec_len(ty, tp_set)
+        return cons(None, (diag if (not (diag is None)) else ("Invalid return type in " + ctx + ": " + str(ty))))
     else:
         return xan_let_ok(
             (_rf(xan_t12_check_refine_pos_in(ty, tmap, norm_amap, tp_set, ctx, allow_len)))(exp(xan_t12_expand_type(ty, tmap, norm_amap, tp_set, allow_len))),
@@ -2295,6 +2297,8 @@ def xan_cc_ret_split_p(rawret, tmap, tp_set, ep_set):
                     return None
                 else:
                     return (ment if al_truthy(ment) else xan_cc_ret_pred_head_p(p0))
+            elif al_truthy(xan_packed_vec_base_p(xan_unbang_type_str(t0))):
+                return (ment if al_truthy(ment) else xan_cc_ret_pred_head_p(p0))
             else:
                 return True
 

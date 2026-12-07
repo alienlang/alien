@@ -96,7 +96,8 @@ xa_mod_rw_ret_sig(Rawret, Lex, Env) ->
                         true -> xa_mod_rw_type(Rawret, Fntps, Env);
                         false -> case is_atom(T0) of
                             true -> Ts = string:lowercase(al_str(T0)),
-                            case al_truthy(xa_str_in(Ts, "values", "fn", "struct", "?", "tuple", "record", "!record")) of
+                            case (al_truthy(xa_xif_lenvec_ret_p(Rawret)) orelse
+                                al_truthy(xa_str_in(Ts, "values", "fn", "struct", "?", "tuple", "record", "!record"))) of
                                 true ->
                                     xa_mod_rw_type_lex(
                                         Rawret,
@@ -4536,7 +4537,8 @@ xa_ta_rw_ret(Rawret, Submap, Sdmap, Tamap, Tlim) ->
             case is_atom(T0) of
                 true ->
                     Ts = string:lowercase(al_str(T0)),
-                    case ((Ts =:= "values") orelse
+                    case (al_truthy(xa_xif_lenvec_ret_p(Rawret)) orelse
+                        (Ts =:= "values") orelse
                         (Ts =:= "fn") orelse
                         (Ts =:= "struct") orelse
                         (Ts =:= "?") orelse

@@ -492,6 +492,15 @@ function xaireCallRtNumStr(rname: string, vals: XaaeAnyList, st: XaaeState): unk
           )
         );
       }
+      case "rt_b_vecx_append":
+      case "rt_b_vecx_push":
+      case "rt_b_vecx_sub":
+      case "rt_b_vecx_take":
+      case "rt_b_vecx_drop":
+      case "rt_b_vecx_tail":
+      {
+        return xaireRtVecx(rname, vals, st);
+      }
       case "rt_b_string_eq_at":
       {
         return xaireRtStringEqAt(vals, dgen, mem);

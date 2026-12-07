@@ -3411,6 +3411,7 @@ xar_erl_call_expr(Expr, Env, Stbl, InSeq, Lvl) ->
         ((Hn =:= "__xar_t15_generic"))(xar_t15_erl_render_generic(Args, Env, Stbl, Lvl)),
         ((Hn =:= "__xar_t18b_dyn_pack"))(xar_t18b_erl_dyn_pack(Args, Env, Stbl)),
         ((Hn =:= "__xar_t18b_dyn_call"))(xar_t18b_erl_dyn_call(Args, Env, Stbl)),
+        ((Hn =:= "__xar_t21_vecop"))(xar_t21_render_erl(Args, Env, Stbl)),
         (((not al_truthy(xar_special_head_p(Hn))) andalso (not (Lhit =:= nil orelse Lhit =:= []))))(begin
             {values, Avals0, U1} = xar_erl_expr_list(Args, Env, Stbl, nil),
             Avals = xar_erl_pack_rest_args(Avals0, xar_lamvar_call_k(Hd, Stbl)),

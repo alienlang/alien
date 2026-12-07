@@ -621,6 +621,13 @@ fn xaf_emit_list_node(src: Val, nd: Val, col: Val) -> Val {
             xaf_t18_emit_ty_pat(src, nd, hd_s, args, trail, col)
         } else if al_eq(al_vec_get_or(nd, 6, None), sym("t18-bind-form")) {
             xaf_t18_emit_bind_form(src, nd, hd_s, hn, args, trail, col)
+        } else if al_eq(al_vec_get_or(nd, 6, None), sym("t21-len")) {
+            let flat = xaf_t21_flat_len_node(src, nd, col);
+            if (!flat.is_none()) {
+                flat
+            } else {
+                xaf_emit_list_default(src, nd, hd_s, args, trail, col)
+            }
         } else {
             xaf_emit_list_default(src, nd, hd_s, args, trail, col)
         }

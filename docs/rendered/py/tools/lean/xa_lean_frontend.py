@@ -1002,11 +1002,11 @@ def xal_pure_special_p(op):
 # string-append and map accept any count).
 def xal_builtin_arity_range(op):
     __xar_case_k = op
-    if al_equal(__xar_case_k, sym("/")) or al_equal(__xar_case_k, sym("mod")) or al_equal(__xar_case_k, sym("fx+")) or al_equal(__xar_case_k, sym("fx*")) or al_equal(__xar_case_k, sym("fx/")) or al_equal(__xar_case_k, sym("fxmod")) or al_equal(__xar_case_k, sym("fxand")) or al_equal(__xar_case_k, sym("fxor")) or al_equal(__xar_case_k, sym("fxxor")) or al_equal(__xar_case_k, sym("fxshl")) or al_equal(__xar_case_k, sym("fxshr")) or al_equal(__xar_case_k, sym("fxmulhi")) or al_equal(__xar_case_k, sym("<")) or al_equal(__xar_case_k, sym(">")) or al_equal(__xar_case_k, sym("<=")) or al_equal(__xar_case_k, sym(">=")) or al_equal(__xar_case_k, sym("=")) or al_equal(__xar_case_k, sym("fx<")) or al_equal(__xar_case_k, sym("fx>")) or al_equal(__xar_case_k, sym("fx<=")) or al_equal(__xar_case_k, sym("fx>=")) or al_equal(__xar_case_k, sym("fx=")) or al_equal(__xar_case_k, sym("eq")) or al_equal(__xar_case_k, sym("equal")) or al_equal(__xar_case_k, sym("cons")) or al_equal(__xar_case_k, sym("nth")) or al_equal(__xar_case_k, sym("assoc")) or al_equal(__xar_case_k, sym("member")) or al_equal(__xar_case_k, sym("vec-ref")) or al_equal(__xar_case_k, sym("i64-vec-make")) or al_equal(__xar_case_k, sym("i64-vec-ref")) or al_equal(__xar_case_k, sym("f32-vec-make")) or al_equal(__xar_case_k, sym("f32-vec-ref")) or al_equal(__xar_case_k, sym("f32-vec-add")) or al_equal(__xar_case_k, sym("f32-vec-scale")) or al_equal(__xar_case_k, sym("i32-vec-make")) or al_equal(__xar_case_k, sym("i32-vec-ref")) or al_equal(__xar_case_k, sym("i32-vec-add")) or al_equal(__xar_case_k, sym("i32-vec-dot")) or al_equal(__xar_case_k, sym("u8-vec-make")) or al_equal(__xar_case_k, sym("u8-vec-ref")) or al_equal(__xar_case_k, sym("map-get")) or al_equal(__xar_case_k, sym("map-has")) or al_equal(__xar_case_k, sym("map-del")) or al_equal(__xar_case_k, sym("get")) or al_equal(__xar_case_k, sym("has")) or al_equal(__xar_case_k, sym("del")) or al_equal(__xar_case_k, sym("char-code-at")) or al_equal(__xar_case_k, sym("byte")) or al_equal(__xar_case_k, sym("at")) or al_equal(__xar_case_k, sym("list-head-or")):
+    if al_equal(__xar_case_k, sym("/")) or al_equal(__xar_case_k, sym("mod")) or al_equal(__xar_case_k, sym("fx+")) or al_equal(__xar_case_k, sym("fx*")) or al_equal(__xar_case_k, sym("fx/")) or al_equal(__xar_case_k, sym("fxmod")) or al_equal(__xar_case_k, sym("fxand")) or al_equal(__xar_case_k, sym("fxor")) or al_equal(__xar_case_k, sym("fxxor")) or al_equal(__xar_case_k, sym("fxshl")) or al_equal(__xar_case_k, sym("fxshr")) or al_equal(__xar_case_k, sym("fxmulhi")) or al_equal(__xar_case_k, sym("<")) or al_equal(__xar_case_k, sym(">")) or al_equal(__xar_case_k, sym("<=")) or al_equal(__xar_case_k, sym(">=")) or al_equal(__xar_case_k, sym("=")) or al_equal(__xar_case_k, sym("fx<")) or al_equal(__xar_case_k, sym("fx>")) or al_equal(__xar_case_k, sym("fx<=")) or al_equal(__xar_case_k, sym("fx>=")) or al_equal(__xar_case_k, sym("fx=")) or al_equal(__xar_case_k, sym("eq")) or al_equal(__xar_case_k, sym("equal")) or al_equal(__xar_case_k, sym("cons")) or al_equal(__xar_case_k, sym("nth")) or al_equal(__xar_case_k, sym("assoc")) or al_equal(__xar_case_k, sym("member")) or al_equal(__xar_case_k, sym("vec-ref")) or al_equal(__xar_case_k, sym("vec-append")) or al_equal(__xar_case_k, sym("vec-push")) or al_equal(__xar_case_k, sym("vec-take")) or al_equal(__xar_case_k, sym("vec-drop")) or al_equal(__xar_case_k, sym("i64-vec-make")) or al_equal(__xar_case_k, sym("i64-vec-ref")) or al_equal(__xar_case_k, sym("f32-vec-make")) or al_equal(__xar_case_k, sym("f32-vec-ref")) or al_equal(__xar_case_k, sym("f32-vec-add")) or al_equal(__xar_case_k, sym("f32-vec-scale")) or al_equal(__xar_case_k, sym("i32-vec-make")) or al_equal(__xar_case_k, sym("i32-vec-ref")) or al_equal(__xar_case_k, sym("i32-vec-add")) or al_equal(__xar_case_k, sym("i32-vec-dot")) or al_equal(__xar_case_k, sym("u8-vec-make")) or al_equal(__xar_case_k, sym("u8-vec-ref")) or al_equal(__xar_case_k, sym("map-get")) or al_equal(__xar_case_k, sym("map-has")) or al_equal(__xar_case_k, sym("map-del")) or al_equal(__xar_case_k, sym("get")) or al_equal(__xar_case_k, sym("has")) or al_equal(__xar_case_k, sym("del")) or al_equal(__xar_case_k, sym("char-code-at")) or al_equal(__xar_case_k, sym("byte")) or al_equal(__xar_case_k, sym("at")) or al_equal(__xar_case_k, sym("list-head-or")):
         return cons(2, 2)
-    elif al_equal(__xar_case_k, sym("car")) or al_equal(__xar_case_k, sym("cdr")) or al_equal(__xar_case_k, sym("cadr")) or al_equal(__xar_case_k, sym("cddr")) or al_equal(__xar_case_k, sym("caar")) or al_equal(__xar_case_k, sym("cdar")) or al_equal(__xar_case_k, sym("reverse")) or al_equal(__xar_case_k, sym("length")) or al_equal(__xar_case_k, sym("null")) or al_equal(__xar_case_k, sym("not")) or al_equal(__xar_case_k, sym("pairp")) or al_equal(__xar_case_k, sym("numberp")) or al_equal(__xar_case_k, sym("fixnump")) or al_equal(__xar_case_k, sym("symbolp")) or al_equal(__xar_case_k, sym("stringp")) or al_equal(__xar_case_k, sym("vecp")) or al_equal(__xar_case_k, sym("mapp")) or al_equal(__xar_case_k, sym("pidp")) or al_equal(__xar_case_k, sym("i64-vecp")) or al_equal(__xar_case_k, sym("f64-vecp")) or al_equal(__xar_case_k, sym("f32-vecp")) or al_equal(__xar_case_k, sym("i32-vecp")) or al_equal(__xar_case_k, sym("u8-vecp")) or al_equal(__xar_case_k, sym("vec-len")) or al_equal(__xar_case_k, sym("i64-vec-from-list")) or al_equal(__xar_case_k, sym("i64-vec-len")) or al_equal(__xar_case_k, sym("i64-vec-sum")) or al_equal(__xar_case_k, sym("f32-vec-from-list")) or al_equal(__xar_case_k, sym("f32-vec-len")) or al_equal(__xar_case_k, sym("i32-vec-from-list")) or al_equal(__xar_case_k, sym("i32-vec-len")) or al_equal(__xar_case_k, sym("i32-vec-sum")) or al_equal(__xar_case_k, sym("u8-vec-from-list")) or al_equal(__xar_case_k, sym("u8-vec-len")) or al_equal(__xar_case_k, sym("u8-vec-sum")) or al_equal(__xar_case_k, sym("map-len")) or al_equal(__xar_case_k, sym("string-length")) or al_equal(__xar_case_k, sym("symbol-to-string")) or al_equal(__xar_case_k, sym("string-to-symbol")) or al_equal(__xar_case_k, sym("sym")) or al_equal(__xar_case_k, sym("number-to-string")) or al_equal(__xar_case_k, sym("str")) or al_equal(__xar_case_k, sym("string-to-number")) or al_equal(__xar_case_k, sym("int")) or al_equal(__xar_case_k, sym("len")):
+    elif al_equal(__xar_case_k, sym("car")) or al_equal(__xar_case_k, sym("cdr")) or al_equal(__xar_case_k, sym("cadr")) or al_equal(__xar_case_k, sym("cddr")) or al_equal(__xar_case_k, sym("caar")) or al_equal(__xar_case_k, sym("cdar")) or al_equal(__xar_case_k, sym("reverse")) or al_equal(__xar_case_k, sym("length")) or al_equal(__xar_case_k, sym("null")) or al_equal(__xar_case_k, sym("not")) or al_equal(__xar_case_k, sym("pairp")) or al_equal(__xar_case_k, sym("numberp")) or al_equal(__xar_case_k, sym("fixnump")) or al_equal(__xar_case_k, sym("symbolp")) or al_equal(__xar_case_k, sym("stringp")) or al_equal(__xar_case_k, sym("vecp")) or al_equal(__xar_case_k, sym("mapp")) or al_equal(__xar_case_k, sym("pidp")) or al_equal(__xar_case_k, sym("i64-vecp")) or al_equal(__xar_case_k, sym("f64-vecp")) or al_equal(__xar_case_k, sym("f32-vecp")) or al_equal(__xar_case_k, sym("i32-vecp")) or al_equal(__xar_case_k, sym("u8-vecp")) or al_equal(__xar_case_k, sym("vec-len")) or al_equal(__xar_case_k, sym("vec-tail")) or al_equal(__xar_case_k, sym("i64-vec-from-list")) or al_equal(__xar_case_k, sym("i64-vec-len")) or al_equal(__xar_case_k, sym("i64-vec-sum")) or al_equal(__xar_case_k, sym("f32-vec-from-list")) or al_equal(__xar_case_k, sym("f32-vec-len")) or al_equal(__xar_case_k, sym("i32-vec-from-list")) or al_equal(__xar_case_k, sym("i32-vec-len")) or al_equal(__xar_case_k, sym("i32-vec-sum")) or al_equal(__xar_case_k, sym("u8-vec-from-list")) or al_equal(__xar_case_k, sym("u8-vec-len")) or al_equal(__xar_case_k, sym("u8-vec-sum")) or al_equal(__xar_case_k, sym("map-len")) or al_equal(__xar_case_k, sym("string-length")) or al_equal(__xar_case_k, sym("symbol-to-string")) or al_equal(__xar_case_k, sym("string-to-symbol")) or al_equal(__xar_case_k, sym("sym")) or al_equal(__xar_case_k, sym("number-to-string")) or al_equal(__xar_case_k, sym("str")) or al_equal(__xar_case_k, sym("string-to-number")) or al_equal(__xar_case_k, sym("int")) or al_equal(__xar_case_k, sym("len")):
         return cons(1, 1)
-    elif al_equal(__xar_case_k, sym("vec-set")) or al_equal(__xar_case_k, sym("i64-vec-set")) or al_equal(__xar_case_k, sym("f32-vec-set")) or al_equal(__xar_case_k, sym("i32-vec-set")) or al_equal(__xar_case_k, sym("u8-vec-set")) or al_equal(__xar_case_k, sym("u8-vec-find")) or al_equal(__xar_case_k, sym("map-put")) or al_equal(__xar_case_k, sym("put")) or al_equal(__xar_case_k, sym("substring")) or al_equal(__xar_case_k, sym("sub")) or al_equal(__xar_case_k, sym("map-get-or")) or al_equal(__xar_case_k, sym("get-or")) or al_equal(__xar_case_k, sym("vec-get-or")):
+    elif al_equal(__xar_case_k, sym("vec-set")) or al_equal(__xar_case_k, sym("vec-sub")) or al_equal(__xar_case_k, sym("i64-vec-set")) or al_equal(__xar_case_k, sym("f32-vec-set")) or al_equal(__xar_case_k, sym("i32-vec-set")) or al_equal(__xar_case_k, sym("u8-vec-set")) or al_equal(__xar_case_k, sym("u8-vec-find")) or al_equal(__xar_case_k, sym("map-put")) or al_equal(__xar_case_k, sym("put")) or al_equal(__xar_case_k, sym("substring")) or al_equal(__xar_case_k, sym("sub")) or al_equal(__xar_case_k, sym("map-get-or")) or al_equal(__xar_case_k, sym("get-or")) or al_equal(__xar_case_k, sym("vec-get-or")):
         return cons(3, 3)
     elif al_equal(__xar_case_k, sym("make-map")):
         return cons(0, 0)
@@ -1180,6 +1180,18 @@ def xal_pure_builtin_p(op):
     elif al_equal(__xar_case_k, sym("vec-len")):
         return True
     elif al_equal(__xar_case_k, sym("vec-get-or")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-append")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-push")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-sub")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-take")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-drop")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-tail")):
         return True
     elif al_equal(__xar_case_k, sym("i64-vec-make")):
         return True
@@ -1402,7 +1414,8 @@ def xal_valid_let_binds_eff_p(binds, tmap, epset):
             if ((not (lp is None)) and
                 ((al_at(lp, 1) is None) or
                     (al_truthy(xal_type_expr_p_with_eff(al_at(lp, 2), tmap, epset, True, True)) and
-                        al_truthy(xal_type_pure_ok_p(al_at(lp, 2)))))):
+                        al_truthy(xal_type_pure_ok_p(al_at(lp, 2))) and
+                        (not al_truthy(xal_t21c_type_has_lin_p(al_at(lp, 2))))))):
                 return xal_valid_let_binds_eff_p(tail(binds), tmap, epset)
             else:
                 return None
@@ -1436,7 +1449,8 @@ def xal_valid_mv_binders_p(bnds, tmap, epset, seen):
             if ((not (key in seen)) and
                 ((al_at(lp, 1) is None) or
                     (al_truthy(xal_type_expr_p_with_eff(al_at(lp, 2), tmap, epset, None, True)) and
-                        al_truthy(xal_type_pure_ok_p(al_at(lp, 2)))))):
+                        al_truthy(xal_type_pure_ok_p(al_at(lp, 2))) and
+                        (not al_truthy(xal_t21c_type_has_lin_p(al_at(lp, 2))))))):
                 return xal_valid_mv_binders_p(tail(bnds), tmap, epset, map_put(seen, key, True))
             else:
                 return None
@@ -3122,6 +3136,11 @@ def xal_split_ret_refinement_in(rawret, tmap, epset, res_is_tp):
                     al_truthy(xal_type_expr_p_with_eff(p0, tmap, epset, None, True))):
                     return cons(rawret, None)
                 elif (al_truthy(mres) or al_truthy(xal_ret_pred_head_p(p0))):
+                    return cons(t0, p0)
+                else:
+                    return cons(rawret, None)
+            elif al_truthy(xal_packed_vec_base_p(xal_unbang_type_str(t0))):
+                if (al_truthy(mres) or al_truthy(xal_ret_pred_head_p(p0))):
                     return cons(t0, p0)
                 else:
                     return cons(rawret, None)

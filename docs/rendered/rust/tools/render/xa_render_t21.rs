@@ -70,7 +70,7 @@ pub fn xar_t21_bor_erase(ty: Val) -> Val {
 // local
 fn xar_t21_py_sized(base: String, vlen: i64, slen: String) -> String {
     if (slen.len() > 0) {
-        xar_t12_sym_len_str(base, "", "", slen, "py", None)
+        xar_t12_sym_len_str(base, "", "", slen, "py", true)
     } else if (vlen >= 0) {
         concat("Annotated[", base, ", ", vlen.to_string(), "]")
     } else {

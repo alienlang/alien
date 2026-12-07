@@ -1781,32 +1781,34 @@ xar_sw_render_builtin_expr(Expr, Env, Stbl) ->
                 true -> xar_t18b_sw_dyn_pack(Args, Env, Stbl);
                 false -> case (Hn =:= "__xar_t18b_dyn_call") of
                     true -> xar_t18b_sw_dyn_call(Args, Env, Stbl);
-                    false -> case ((not al_truthy(xar_go_special_head_p(Hn))) andalso
-                        (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))) of
-                        true -> xar_fmt_delim(
-                            (xar_sw_env_lookup(Hn, Env, Stbl) ++ "("),
-                            ")",
-                            xar_sw_render_expr_list(Args, Env, Stbl, nil),
-                            "    ",
-                            nil,
-                            96
-                        );
-                        false -> case (Hn =:= "quote") of
-                            true -> case (is_list(Args) andalso Args =/= []) of
-                                true -> xar_sw_render_quote(al_car(Args));
-                                false -> "nil"
-                            end;
-                            false -> case (Hn =:= "quasiquote") of
+                    false -> case (Hn =:= "__xar_t21_vecop") of
+                        true -> xar_t21_render_swift(Args, Env, Stbl);
+                        false -> case ((not al_truthy(xar_go_special_head_p(Hn))) andalso
+                            (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))) of
+                            true -> xar_fmt_delim(
+                                (xar_sw_env_lookup(Hn, Env, Stbl) ++ "("),
+                                ")",
+                                xar_sw_render_expr_list(Args, Env, Stbl, nil),
+                                "    ",
+                                nil,
+                                96
+                            );
+                            false -> case (Hn =:= "quote") of
                                 true -> case (is_list(Args) andalso Args =/= []) of
-                                    true -> xar_sw_render_qq(al_car(Args), Env, Stbl, 1);
+                                    true -> xar_sw_render_quote(al_car(Args));
                                     false -> "nil"
                                 end;
-                                false -> case ((Hn =:= "unquote") andalso (N =:= 1)) of
-                                    true -> xar_sw_render_expr(al_car(Args), Env, Stbl);
-                                    false -> case ((Hn =:= "unquote-splicing") andalso (N =:= 1)) of
-                                        true -> ("alUnquoteSplice(" ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                        false -> case (Hn =:= "catch-return") of
-                                            true -> ("alCatchReturn({\n" ++ xar_sw_render_stmts(
+                                false -> case (Hn =:= "quasiquote") of
+                                    true -> case (is_list(Args) andalso Args =/= []) of
+                                        true -> xar_sw_render_qq(al_car(Args), Env, Stbl, 1);
+                                        false -> "nil"
+                                    end;
+                                    false -> case ((Hn =:= "unquote") andalso (N =:= 1)) of
+                                        true -> xar_sw_render_expr(al_car(Args), Env, Stbl);
+                                        false -> case ((Hn =:= "unquote-splicing") andalso (N =:= 1)) of
+                                            true -> ("alUnquoteSplice(" ++ xar_sw_render_expr(al_car(Args), Env, Stbl) ++ ")");
+                                            false -> case (Hn =:= "catch-return") of
+                                                true -> ("alCatchReturn({\n" ++ xar_sw_render_stmts(
     case (Args =:= nil orelse Args =:= []) of
         true -> [nil];
         false -> Args
@@ -1817,78 +1819,79 @@ xar_sw_render_builtin_expr(Expr, Env, Stbl) ->
     Stbl,
     nil
 ) ++ "})");
-                                            false -> case (Hn =:= "return-val") of
-                                                true -> ("alReturnVal(" ++ case (Args =:= nil orelse Args =:= []) of
+                                                false -> case (Hn =:= "return-val") of
+                                                    true -> ("alReturnVal(" ++ case (Args =:= nil orelse Args =:= []) of
     true -> "nil";
     false -> xar_sw_render_expr(al_car(Args), Env, Stbl)
 end ++ ")");
-                                                false -> case (Hn =:= "->>") of
-                                                    true -> xar_sw_render_expr(xar_desugar_thread(Args, Env), Env, Stbl);
-                                                    false -> case al_truthy(xar_sw_infix_op(Hn)) of
-                                                        true -> xar_sw_render_infix(Hn, Args, Env, Stbl);
-                                                        false -> case ((Hn =:= "if") andalso (N >= 2)) of
-                                                            true -> C = xar_sw_render_cond(al_car(Args), Env, Stbl),
-                                                            Th = xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl),
-                                                            El = case (N >= 3) of
-                                                                true -> xar_sw_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
-                                                                false -> "nil"
-                                                            end,
-                                                            case (al_truthy(xar_str_contains_p(C, "\n")) orelse
-                                                                al_truthy(xar_str_contains_p(Th, "\n")) orelse
-                                                                al_truthy(xar_str_contains_p(El, "\n"))) of
-                                                                true -> xar_sw_render_iife(Expr, Env, Stbl);
-                                                                false -> ("(" ++ C ++ " ? " ++ Th ++ " : " ++ El ++ ")")
-                                                            end;
-                                                            false -> case ((Hn =:= "funcall") andalso (N >= 1)) of
-                                                                true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ "(" ++ string_join(xar_sw_render_expr_list(al_cdr(Args), Env, Stbl, nil), ", ") ++ ")");
-                                                                false -> case (Hn =:= "values") of
-                                                                    true -> Vals = xar_sw_render_expr_list(Args, Env, Stbl, nil),
-                                                                    case (Vals =:= nil orelse Vals =:= []) of
-                                                                        true -> "()";
-                                                                        false -> case al_null(al_cdr(Vals)) of
-                                                                            true -> al_car(Vals);
-                                                                            false -> ("(" ++ string_join(Vals, ", ") ++ ")")
-                                                                        end
-                                                                    end;
-                                                                    false -> case (Hn =:= "lambda") of
-                                                                        true -> case (is_list(Args) andalso Args =/= []) of
-                                                                            true -> xar_sw_render_lambda_expr(al_car(Args), al_cdr(Args), Env, Stbl);
-                                                                            false -> xar_sw_render_lambda_expr(nil, nil, Env, Stbl)
+                                                    false -> case (Hn =:= "->>") of
+                                                        true -> xar_sw_render_expr(xar_desugar_thread(Args, Env), Env, Stbl);
+                                                        false -> case al_truthy(xar_sw_infix_op(Hn)) of
+                                                            true -> xar_sw_render_infix(Hn, Args, Env, Stbl);
+                                                            false -> case ((Hn =:= "if") andalso (N >= 2)) of
+                                                                true -> C = xar_sw_render_cond(al_car(Args), Env, Stbl),
+                                                                Th = xar_sw_render_expr(al_car(al_cdr(Args)), Env, Stbl),
+                                                                El = case (N >= 3) of
+                                                                    true -> xar_sw_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
+                                                                    false -> "nil"
+                                                                end,
+                                                                case (al_truthy(xar_str_contains_p(C, "\n")) orelse
+                                                                    al_truthy(xar_str_contains_p(Th, "\n")) orelse
+                                                                    al_truthy(xar_str_contains_p(El, "\n"))) of
+                                                                    true -> xar_sw_render_iife(Expr, Env, Stbl);
+                                                                    false -> ("(" ++ C ++ " ? " ++ Th ++ " : " ++ El ++ ")")
+                                                                end;
+                                                                false -> case ((Hn =:= "funcall") andalso (N >= 1)) of
+                                                                    true -> (xar_sw_wrap_recv(xar_sw_render_expr(al_car(Args), Env, Stbl)) ++ "(" ++ string_join(xar_sw_render_expr_list(al_cdr(Args), Env, Stbl, nil), ", ") ++ ")");
+                                                                    false -> case (Hn =:= "values") of
+                                                                        true -> Vals = xar_sw_render_expr_list(Args, Env, Stbl, nil),
+                                                                        case (Vals =:= nil orelse Vals =:= []) of
+                                                                            true -> "()";
+                                                                            false -> case al_null(al_cdr(Vals)) of
+                                                                                true -> al_car(Vals);
+                                                                                false -> ("(" ++ string_join(Vals, ", ") ++ ")")
+                                                                            end
                                                                         end;
-                                                                        false -> case (Hn =:= "error") of
-                                                                            true -> Vals_1 = xar_sw_render_expr_list(Args, Env, Stbl, nil),
-                                                                            ("fatalError(" ++ al_list_head_or(Vals_1, "\"error\"") ++ ")");
-                                                                            false -> case ((Hn =:= "let") orelse
-                                                                                (Hn =:= "par-let") orelse
-                                                                                (Hn =:= "let*") orelse
-                                                                                (Hn =:= "mv-let") orelse
-                                                                                (Hn =:= "bind") orelse
-                                                                                (Hn =:= "progn") orelse
-                                                                                (Hn =:= "with-arena") orelse
-                                                                                (Hn =:= "cond") orelse
-                                                                                (Hn =:= "case") orelse
-                                                                                (Hn =:= "match") orelse
-                                                                                (Hn =:= "recv-match") orelse
-                                                                                (Hn =:= "setq") orelse
-                                                                                (Hn =:= "while")) of
-                                                                                true -> xar_sw_render_iife(Expr, Env, Stbl);
-                                                                                false -> Std = xar_sw_render_std_builtin(Hn, Args, N, Env, Stbl),
-                                                                                case (not (Std =:= nil orelse Std =:= [])) of
-                                                                                    true -> Std;
-                                                                                    false ->
-                                                                                        Sa = xar_sw_try_struct_or_adt_call(Hn, Args, N, Env, Stbl),
-                                                                                        case (not (Sa =:= nil orelse Sa =:= [])) of
-                                                                                            true -> Sa;
-                                                                                            false ->
-                                                                                                xar_fmt_delim(
-                                                                                                    (xar_sw_env_lookup(Hn, Env, Stbl) ++ "("),
-                                                                                                    ")",
-                                                                                                    xar_sw_render_expr_list(Args, Env, Stbl, nil),
-                                                                                                    "    ",
-                                                                                                    nil,
-                                                                                                    96
-                                                                                                )
-                                                                                        end
+                                                                        false -> case (Hn =:= "lambda") of
+                                                                            true -> case (is_list(Args) andalso Args =/= []) of
+                                                                                true -> xar_sw_render_lambda_expr(al_car(Args), al_cdr(Args), Env, Stbl);
+                                                                                false -> xar_sw_render_lambda_expr(nil, nil, Env, Stbl)
+                                                                            end;
+                                                                            false -> case (Hn =:= "error") of
+                                                                                true -> Vals_1 = xar_sw_render_expr_list(Args, Env, Stbl, nil),
+                                                                                ("fatalError(" ++ al_list_head_or(Vals_1, "\"error\"") ++ ")");
+                                                                                false -> case ((Hn =:= "let") orelse
+                                                                                    (Hn =:= "par-let") orelse
+                                                                                    (Hn =:= "let*") orelse
+                                                                                    (Hn =:= "mv-let") orelse
+                                                                                    (Hn =:= "bind") orelse
+                                                                                    (Hn =:= "progn") orelse
+                                                                                    (Hn =:= "with-arena") orelse
+                                                                                    (Hn =:= "cond") orelse
+                                                                                    (Hn =:= "case") orelse
+                                                                                    (Hn =:= "match") orelse
+                                                                                    (Hn =:= "recv-match") orelse
+                                                                                    (Hn =:= "setq") orelse
+                                                                                    (Hn =:= "while")) of
+                                                                                    true -> xar_sw_render_iife(Expr, Env, Stbl);
+                                                                                    false -> Std = xar_sw_render_std_builtin(Hn, Args, N, Env, Stbl),
+                                                                                    case (not (Std =:= nil orelse Std =:= [])) of
+                                                                                        true -> Std;
+                                                                                        false ->
+                                                                                            Sa = xar_sw_try_struct_or_adt_call(Hn, Args, N, Env, Stbl),
+                                                                                            case (not (Sa =:= nil orelse Sa =:= [])) of
+                                                                                                true -> Sa;
+                                                                                                false ->
+                                                                                                    xar_fmt_delim(
+                                                                                                        (xar_sw_env_lookup(Hn, Env, Stbl) ++ "("),
+                                                                                                        ")",
+                                                                                                        xar_sw_render_expr_list(Args, Env, Stbl, nil),
+                                                                                                        "    ",
+                                                                                                        nil,
+                                                                                                        96
+                                                                                                    )
+                                                                                            end
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end

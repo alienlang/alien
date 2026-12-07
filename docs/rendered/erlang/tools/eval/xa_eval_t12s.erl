@@ -764,7 +764,10 @@ xae_t12s_packed_sty(Hn, Args, Env, Cx) ->
             true -> L_1 = al_car(Args),
             case (is_number(L_1) andalso (not is_float(L_1)) andalso (L_1 >= 0) andalso (L_1 =< 1048576)) of
                 true -> al_vec([vn, Mk, nil, L_1]);
-                false -> al_vec([bare, Mk, Mk])
+                false -> case al_truthy(xae_t21_maybe_len_expr_p(L_1)) of
+                    true -> nil;
+                    false -> al_vec([bare, Mk, Mk])
+                end
             end;
             false -> case ((not (Kk =:= nil orelse Kk =:= [])) andalso (N =:= 2)) of
                 true -> S0 = xae_t12s_sty(al_car(Args), Env, Cx),
@@ -1563,13 +1566,17 @@ xae_t12s_vecn_parse(Typ) ->
             end
     end.
 
-%% True for an integer literal or a plausible length parameter name in a vector length slot.
+%% True for an integer literal, a plausible length parameter name, or a compound length form.
 % -spec xae_t12s_len_arg_p(any()) -> boolean().
 xae_t12s_len_arg_p(X) ->
-    case (is_number(X) andalso (not is_float(X))) of
+    case (is_list(X) andalso X =/= []) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            xae_t12_len_sym_p(X)
+            case (is_number(X) andalso (not is_float(X))) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xae_t12_len_sym_p(X)
+            end
     end.
 
 %% Pushes a list of type arguments onto the role-scan worklist, all in value-type position.
@@ -1600,7 +1607,11 @@ xae_t12s_roles_push(Typ, Rem) ->
     Pr = xae_t12s_vecn_parse(Typ),
     Hn = xae_t12s_hd(Typ),
     case (not (Pr =:= nil orelse Pr =:= [])) of
-        true -> Rem1 = al_cons(al_cons(al_at(Pr, 2), true), Rem),
+        true -> L = al_at(Pr, 2),
+        Rem1 = case (is_list(L) andalso L =/= []) of
+            true -> xae_t21_roles_push_len(L, Rem);
+            false -> al_cons(al_cons(L, true), Rem)
+        end,
         case al_null(al_at(Pr, 1)) of
             true -> Rem1;
             false -> al_cons([al_at(Pr, 1)], Rem1)

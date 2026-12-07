@@ -834,8 +834,9 @@ func xarRenderPrelude(body any, lang any) any {
 	names1 := func() any { if (alEqual(lang, "py") && alTruthy(xarStrContainsP(body, "_AlSym"))) { return alCons("sym", names0) }; return names0 }()
 	names := func() any { if alEqual(lang, "rust") { return xarDropName(names1, "sym") }; return names1 }()
 	t15Pre := xarT15PjtrPrelude(body, lang)
+	t21Pre := xarT21PjtrPrelude(body, lang)
 	if (names == nil) {
-		return t15Pre
+		return alCat(t15Pre, t21Pre)
 	} else {
 		nset := xarListToSet(names)
 		used0 := func() any { if alHas(nset, "al_or") { return alPut(nset, "al_truthy", true) }; return nset }()
@@ -861,7 +862,7 @@ func xarRenderPrelude(body any, lang any) any {
 				return xarPreludeRust(used)
 			}
 		}()
-		return alCat(t15Pre, cmt, "Alien semantics helpers used below\n", code)
+		return alCat(t15Pre, t21Pre, cmt, "Alien semantics helpers used below\n", code)
 	}
 }
 
@@ -2316,6 +2317,8 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 		return xarT18bPjtrDynPack(args, env, stbl, lang)
 	} else if alEqual(hn, "__xar_t18b_dyn_call") {
 		return xarT18bPjtrDynCall(args, env, stbl, lang)
+	} else if alEqual(hn, "__xar_t21_vecop") {
+		return xarT21RenderPjtr(args, env, stbl, lang)
 	} else if ((!alTruthy(xarSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
 		vals0 := xarRenderExprList(args, env, stbl, lang, nil)
 		vals1 := func() any {

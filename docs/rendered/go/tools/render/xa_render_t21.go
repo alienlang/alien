@@ -222,7 +222,7 @@ func xarT21BorErase(ty any) any {
 // local
 func xarT21PySized(base string, vlen int64, slen string) string {
 	if (alLen(slen) > 0) {
-		return xarT12SymLenStr(base, "", "", slen, "py", nil)
+		return xarT12SymLenStr(base, "", "", slen, "py", true)
 	} else if (vlen >= 0) {
 		return alCat("Annotated[", base, ", ", alStr(vlen), "]")
 	} else {

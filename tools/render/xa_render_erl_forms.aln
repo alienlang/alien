@@ -1088,7 +1088,7 @@
                                     (rec-str (bytes-concat (reverse rec-acc)))
                                     (type-str (bytes-concat (reverse type-acc)))
                                     (fn-str (cat (bytes-concat (reverse fn-acc)) top-fn))
-                                    (helper-str (cat (xar-erl-render-helpers fn-str) (xar-t11-erl-num-helpers info)))
+                                    (helper-str (cat (xar-erl-render-helpers fn-str) (xar-t11-erl-num-helpers info) (xar-t21-erl-prelude fn-str)))
                                     (out (xar-go-fix-utf8 (cat banner mod-hdr rec-str type-str fn-str helper-str))))
                                (vec out df st ef (xar-count-lines out)))))))))))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))

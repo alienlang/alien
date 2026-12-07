@@ -1222,11 +1222,12 @@ xa_xao_iface_with_xme(Forms0, Extforms) ->
         true -> true;
         false -> error("Malformed XAO extforms")
     end,
-    Items = case (is_list(Extforms) andalso Extforms =/= []) of
+    Items0 = case (is_list(Extforms) andalso Extforms =/= []) of
         true -> al_car(Extforms);
         false -> nil
     end,
-    _Ok = xa_xao_chk_ifitems(Items),
+    _Ok = xa_xao_chk_ifitems(Items0),
+    Items = xa_xao_drop_unit_items(Items0, nil),
     _T18 = xa_tref_chk_items_t18(Items, nil, nil),
     Ifm = xa_xif_pick_item_metas(Items, nil),
     xa_xao_iface_core(

@@ -1,0 +1,268 @@
+;;; xa_opt_t21.aln -- Wave-T21 Pillar C linear length arithmetic and vector-builtin parity for alien-opt.
+;;; Concatenated after xa_opt_t18b.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
+
+;;; ============================================================================
+;;; T21C.1 Borrowed Typed-Vector Heads and Linear Length Budgets
+;;; ============================================================================
+
+;; Recognize borrowed (&-prefixed) specialized typed-vector constructors eligible for a length slot.
+(def xao-t21-bor-typed-vec-ctor-p ((s str)) -> bool
+  (or (equal s "&i64-vec") (equal s "&f64-vec") (equal s "&f32-vec")
+      (equal s "&i32-vec") (equal s "&u8-vec")))
+
+;; Recognize any plain, unique (!), or borrowed (&) specialized packed vector constructor head.
+(def xao-t21-any-packed-vec-ctor-p ((s str)) -> bool
+  (or (xao-typed-vec-ctor-p s) (xao-uniq-typed-vec-ctor-p s) (xao-t21-bor-typed-vec-ctor-p s)))
+
+;; Check whether an integer stays within the intermediate normalization work budget [-2^30, 2^30].
+(def- xao-t21-work-ok-p ((n i64)) -> bool
+  (and (>= n -1073741824) (<= n 1073741824)))
+
+;; Check whether a final canonical constant or variable coefficient stays within [-1048576, 1048576].
+(def- xao-t21-canon-ok-p ((n i64)) -> bool
+  (and (>= n -1048576) (<= n 1048576)))
+
+;; Check whether an atom is an exact non-negative integer literal within the surface length bound 0..1048576.
+(def- xao-t21-lit-ok-p (x) -> bool
+  (and (numberp x) (not (f64p x)) (>= x 0) (<= x 1048576)))
+
+;; Check whether a list head is one of the three linear length operators (+, -, *).
+(def- xao-t21-len-op-sym-p (hd) -> bool
+  (and (xao-non-nil-sym-p hd)
+       (let ((s (string-downcase (str hd))))
+         (or (equal s "+") (equal s "-") (equal s "*")))))
+
+;;; ============================================================================
+;;; T21C.2 Linear Length Term Algebra (Parse, Normalize, Budget Checks)
+;;; ============================================================================
+
+;; Combine two canonical variable-coefficient maps with sign `sgn` (+1 or -1), enforcing the intermediate
+;; coefficient bound and the 16-term work cap; returns `(ok . map)`.
+(def- xao-t21-merge-terms ((ks (list str)) (m1 (map str i64)) (m2 (map str i64)) (sgn i64)) -> (pair bool any)
+  (if (null ks)
+    (cons (fx<= (map-len m1) 16) m1)
+    (let* ((k (car ks))
+           (v2 (get m2 k))
+           (v1 (get-or m1 k 0))
+           (nv (+ v1 (* sgn v2))))
+      (if (not (xao-t21-work-ok-p nv))
+        (cons nil nil)
+        (let ((next (if (= nv 0) (del m1 k) (put m1 k nv))))
+          (if (fx> (map-len next) 16)
+            (cons nil nil)
+            (xao-t21-merge-terms (cdr ks) next m2 sgn)))))))
+
+;; Scale every coefficient in `m` by non-negative literal `k`, enforcing the intermediate work bound.
+(def- xao-t21-scale-terms ((ks (list str)) (m (map str i64)) (k i64) (acc (map str i64))) -> (pair bool any)
+  (if (null ks)
+    (cons t acc)
+    (let* ((nm (car ks))
+           (nv (* (get m nm) k)))
+      (if (not (xao-t21-work-ok-p nv))
+        (cons nil nil)
+        (xao-t21-scale-terms (cdr ks) m k (if (= nv 0) acc (put acc nm nv)))))))
+
+;; Add or subtract two canonical linear terms `(vec c0 terms)` with `sgn` (+1 or -1).
+(def- xao-t21-lin-combine ((t1 vec) (t2 vec) (sgn i64))
+  (let ((nc0 (+ (at t1 0) (* sgn (at t2 0)))))
+    (if (not (xao-t21-work-ok-p nc0))
+      nil
+      (let ((mr (xao-t21-merge-terms (map-keys (at t2 1)) (at t1 1) (at t2 1) sgn)))
+        (if (null (car mr)) nil (vec nc0 (cdr mr)))))))
+
+;; Scale a canonical linear term `(vec c0 terms)` by a non-negative surface integer literal `k`.
+(def- xao-t21-lin-scale ((t0 vec) (k i64))
+  (let ((nc0 (* (at t0 0) k)))
+    (cond
+      ((not (xao-t21-work-ok-p nc0)) nil)
+      ((= k 0) (vec 0 (map)))
+      (t
+       (let ((sr (xao-t21-scale-terms (map-keys (at t0 1)) (at t0 1) k (map))))
+         (if (null (car sr)) nil (vec nc0 (cdr sr))))))))
+
+;; Verify every coefficient in the final canonical term lies within [-1048576, 1048576].
+(def- xao-t21-terms-canon-ok-p ((ks (list str)) (m (map str i64))) -> bool
+  (cond
+    ((null ks) t)
+    ((xao-t21-canon-ok-p (get m (car ks))) (xao-t21-terms-canon-ok-p (cdr ks) m))
+    (t nil)))
+
+;; Fold the remaining operands of a `(+ l1 l2 ...)` length sum under the parse and normalization budgets.
+(def- xao-t21-parse-plus-loop (args acc tpset subst (sdepth i64) (depth i64) (nodes i64) (vars (map str bool)))
+  (if (null args)
+    (values t acc nodes vars)
+    (bind (ok1 t1 n1 v1) (xao-t21-parse-len (car args) tpset subst sdepth depth nodes vars)
+      (if (null ok1)
+        (values nil nil n1 v1)
+        (let ((comb (xao-t21-lin-combine acc t1 1)))
+          (if (null comb)
+            (values nil nil n1 v1)
+            (xao-t21-parse-plus-loop (cdr args) comb tpset subst sdepth depth n1 v1)))))))
+
+;; Parse and normalize a compound `(+ ...)`, `(- ...)`, or `(* ...)` length expression against Section 4.1-4.2 rules.
+(def- xao-t21-parse-len-app (x tpset subst (sdepth i64) (depth i64) (nodes i64) (vars (map str bool)))
+  (let* ((hd (car x))
+         (args (cdr x))
+         (argc (xao-proper-list-len args))
+         (op (if (xao-non-nil-sym-p hd) (string-downcase (str hd)) ""))
+         (nd1 (fx+ depth 1)))
+    (cond
+      ((equal op "+")
+       (if (or (fx< argc 2) (fx> argc 8))
+         (values nil nil nodes vars)
+         (bind (ok0 t0 n0 v0) (xao-t21-parse-len (car args) tpset subst sdepth nd1 nodes vars)
+           (if (null ok0)
+             (values nil nil n0 v0)
+             (xao-t21-parse-plus-loop (cdr args) t0 tpset subst sdepth nd1 n0 v0)))))
+      ((equal op "-")
+       (if (not (fx= argc 2))
+         (values nil nil nodes vars)
+         (bind (ok1 t1 n1 v1) (xao-t21-parse-len (car args) tpset subst sdepth nd1 nodes vars)
+           (if (null ok1)
+             (values nil nil n1 v1)
+             (bind (ok2 t2 n2 v2) (xao-t21-parse-len (cadr args) tpset subst sdepth nd1 n1 v1)
+               (if (null ok2)
+                 (values nil nil n2 v2)
+                 (let ((comb (xao-t21-lin-combine t1 t2 -1)))
+                   (values (not (null comb)) comb n2 v2))))))))
+      ((equal op "*")
+       (if (not (fx= argc 2))
+         (values nil nil nodes vars)
+         (let ((a (car args))
+               (b (cadr args)))
+           (cond
+             ((xao-t21-lit-ok-p a)
+              (if (fx> (fx+ nodes 1) 32)
+                (values nil nil (fx+ nodes 1) vars)
+                (bind (okb tb nb vb) (xao-t21-parse-len b tpset subst sdepth nd1 (fx+ nodes 1) vars)
+                  (if (null okb)
+                    (values nil nil nb vb)
+                    (let ((sc (xao-t21-lin-scale tb a)))
+                      (values (not (null sc)) sc nb vb))))))
+             ((xao-t21-lit-ok-p b)
+              (if (fx> (fx+ nodes 1) 32)
+                (values nil nil (fx+ nodes 1) vars)
+                (bind (oka ta na va) (xao-t21-parse-len a tpset subst sdepth nd1 (fx+ nodes 1) vars)
+                  (if (null oka)
+                    (values nil nil na va)
+                    (let ((sc (xao-t21-lin-scale ta b)))
+                      (values (not (null sc)) sc na va))))))
+             (t (values nil nil nodes vars))))))
+      (t (values nil nil nodes vars)))))
+
+;; Parse one surface length node (literal, header variable, or linear compound form), tracking node, depth and var caps.
+(def- xao-t21-parse-len (x tpset subst (sdepth i64) (depth i64) (nodes i64) (vars (map str bool)))
+  (let ((n1 (fx+ nodes 1)))
+    (cond
+      ((or (fx> depth 8) (fx> n1 32) (xao-fl-form-p x))
+       (values nil nil n1 vars))
+      ((xao-t21-lit-ok-p x)
+       (values t (vec x (map)) n1 vars))
+      ((xao-non-nil-sym-p x)
+       (let ((s (string-downcase (str x))))
+         (cond
+           ((and (not (null subst)) (has subst s))
+            (if (fx>= sdepth 32)
+              (values nil nil n1 vars)
+              (let ((bnd (get subst s)))
+                (xao-t21-parse-len (at bnd 0) tpset (at bnd 1) (fx+ sdepth 1) depth nodes vars))))
+           ((and (not (null tpset)) (has tpset s))
+            (let ((v2 (put vars s t)))
+              (if (fx> (map-len v2) 8)
+                (values nil nil n1 v2)
+                (values t (vec 0 (put (map) s 1)) n1 v2))))
+           (t (values nil nil n1 vars)))))
+      ((and (pairp x) (xao-proper-list-p x) (xao-non-nil-sym-p (car x)))
+       (xao-t21-parse-len-app x tpset subst sdepth depth n1 vars))
+      (t (values nil nil n1 vars)))))
+
+;; Validate a Wave-T21 linear length slot (literal, header length variable, or bounded linear arithmetic expression).
+(def xao-t21-vec-len-ctx-p (x tpset subst (depth i64)) -> bool
+  (cond
+    ((xao-t21-lit-ok-p x) t)
+    ((and (xao-non-nil-sym-p x) (fx< depth 32))
+     (let ((s (string-downcase (str x))))
+       (cond
+         ((and (not (null subst)) (has subst s))
+          (let ((bnd (get subst s)))
+            (xao-t21-vec-len-ctx-p (at bnd 0) tpset (at bnd 1) (fx+ depth 1))))
+         ((and (not (null tpset)) (has tpset s)) t)
+         (t nil))))
+    ((and (pairp x) (xao-proper-list-p x) (xao-non-nil-sym-p (car x)))
+     (bind (ok term _nodes _vars) (xao-t21-parse-len x tpset subst depth 0 0 (map))
+       (if (or (null ok) (null term))
+         nil
+         (let ((c0 (at term 0))
+               (tm (at term 1)))
+           (and (xao-t21-canon-ok-p c0)
+                (xao-t21-terms-canon-ok-p (map-keys tm) tm)
+                (or (fx> (map-len tm) 0) (>= c0 0)))))))
+    (t nil)))
+
+;;; ============================================================================
+;;; T21C.3 Position Rules, Clash Detection, and Predicate Disambiguation
+;;; ============================================================================
+
+;; Position legality for a length slot: top-level, direct `(? ...)`, and `fn` slots allow compound lengths;
+;; record fields (`'field`) allow only atomic lengths (C9); other nested containers allow literals only.
+(def xao-t21-len-pos-ok-p (x intarg) -> bool
+  (cond
+    ((or (null intarg) (eq intarg 'opt) (eq intarg 'fn)) t)
+    ((eq intarg 'field) (not (pairp x)))
+    (t (xao-t21-lit-ok-p x))))
+
+;; Return true when symbol `elem` occurs anywhere inside length expression `lenx` (element vs length role clash).
+(def xao-t21-len-mentions-p (elem lenx) -> bool
+  (if (not (xao-non-nil-sym-p elem))
+    nil
+    (xao-t21-len-mentions-loop (list lenx) (string-downcase (str elem)) 64)))
+
+;; Explicit-stack scan checking whether a lowercased binder name appears anywhere inside a length expression.
+(def- xao-t21-len-mentions-loop (stk (target str) (fuel i64)) -> bool
+  (cond
+    ((or (null stk) (fx<= fuel 0)) nil)
+    (t
+     (let ((x (car stk))
+           (rem (cdr stk)))
+       (cond
+         ((xao-non-nil-sym-p x)
+          (if (equal (string-downcase (str x)) target)
+            t
+            (xao-t21-len-mentions-loop rem target (fx- fuel 1))))
+         ((and (pairp x) (xao-proper-list-p x))
+          (xao-t21-len-mentions-loop (xao-append-fast (cdr x) rem) target (fx- fuel 1)))
+         (t (xao-t21-len-mentions-loop rem target (fx- fuel 1))))))))
+
+;; Record every header binder appearing anywhere inside a (possibly compound) vector length slot into `lset`.
+(def xao-t21-tyuse-len-note (x subst tpset lset)
+  (xao-t21-tyuse-len-loop (list x) subst tpset lset 64))
+
+;; Explicit-stack walk recording all length-variable occurrences inside a linear length expression.
+(def- xao-t21-tyuse-len-loop (stk subst tpset lset (fuel i64))
+  (cond
+    ((or (null stk) (fx<= fuel 0)) lset)
+    (t
+     (let ((cur (car stk))
+           (rem (cdr stk)))
+       (cond
+         ((xao-non-nil-sym-p cur)
+          (let ((r (xao-tyuse-resolve cur subst 0)))
+            (if (xao-non-nil-sym-p r)
+              (xao-t21-tyuse-len-loop rem subst tpset (xao-tyuse-note (string-downcase (str r)) tpset lset) (fx- fuel 1))
+              (xao-t21-tyuse-len-loop (cons r rem) subst tpset lset (fx- fuel 1)))))
+         ((and (pairp cur) (xao-proper-list-p cur) (xao-t21-len-op-sym-p (car cur)))
+          (xao-t21-tyuse-len-loop (xao-append-fast (cdr cur) rem) subst tpset lset (fx- fuel 1)))
+         (t (xao-t21-tyuse-len-loop rem subst tpset lset (fx- fuel 1))))))))
+
+;; True when `p0` looks like a compound length expression (`+`/`-`/`*`) that does not mention `result`,
+;; so `-> (f64-vec (+ M N))` is never mis-split as a return refinement predicate.
+(def xao-t21-len-head-p (p0 tpset epset) -> bool
+  (and (pairp p0) (xao-proper-list-p p0)
+       (xao-t21-len-op-sym-p (car p0))
+       (not (xao-ret-mentions-result-with-p p0 tpset epset))))
+
+;; Recognize a length-slot token (literal, symbol, or `+`/`-`/`*` compound length) for union-vs-predicate disambiguation.
+(def xao-t21-len-shape-p (x) -> bool
+  (or (xao-t21-lit-ok-p x)
+      (xao-non-nil-sym-p x)
+      (and (pairp x) (xao-proper-list-p x) (xao-t21-len-op-sym-p (car x)))))

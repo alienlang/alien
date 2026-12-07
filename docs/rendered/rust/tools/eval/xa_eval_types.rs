@@ -329,7 +329,7 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                 if (n == 1) {
                     xae_validate_type_expr(head(args), smap, tpset, effset, true, None)
                 } else if al_truthy(&(xae_vec_len_form_p(args, n, "!vec"))) {
-                    xae_t12_chk_lenvar_scope(head(tail(args)), tpset, texpr);
+                    xae_t21_chk_len_scope(head(tail(args)), tpset, texpr);
                     xae_validate_type_expr(head(args), smap, tpset, effset, true, None)
                 } else {
                     xae_raise("Type error: !vec expects 1 type argument")
@@ -342,7 +342,7 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                 }
             } else if (al_truthy(&(isb)) && al_truthy(&(xae_typed_vec_head_p(s)))) {
                 if al_truthy(&(xae_typed_vec_len_form_p(args, n, concat("!", s)))) {
-                    xae_t12_chk_lenvar_scope(head(args), tpset, texpr)
+                    xae_t21_chk_len_scope(head(args), tpset, texpr)
                 } else {
                     xae_raise(concat("Type error: uniqueness annotation !", s, " cannot be parameterized"))
                 }
@@ -352,14 +352,14 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                 if (n == 1) {
                     xae_validate_type_expr(head(args), smap, tpset, effset, true, None)
                 } else if al_truthy(&(xae_vec_len_form_p(args, n, "vec"))) {
-                    xae_t12_chk_lenvar_scope(head(tail(args)), tpset, texpr);
+                    xae_t21_chk_len_scope(head(tail(args)), tpset, texpr);
                     xae_validate_type_expr(head(args), smap, tpset, effset, true, None)
                 } else {
                     xae_raise("Type error: vec expects 1 type argument")
                 }
             } else if al_truthy(&(xae_typed_vec_head_p(s))) {
                 if al_truthy(&(xae_typed_vec_len_form_p(args, n, s))) {
-                    xae_t12_chk_lenvar_scope(head(args), tpset, texpr)
+                    xae_t21_chk_len_scope(head(args), tpset, texpr)
                 } else {
                     xae_raise(concat("Type error: type ", s, " expects 0 type arguments, got ", n.to_string()))
                 }
@@ -2045,6 +2045,8 @@ pub fn xae_norm_type(typ0: Val, tpset: Val, smap: Val) -> Val {
             let as_ = tail(typ);
             if (!(xae_proper_list_len_loop(as_, 0) == 2)) {
                 "vec"
+            } else if pairp(head(tail(as_))) {
+                xae_t21_norm_vec_len("vec", head(tail(as_)))
             } else if al_truthy(&(xae_t12_len_sym_p(head(tail(as_))))) {
                 xae_t12_lenvar_pt("vec", head(tail(as_)))
             } else if al_truthy(&(xae_vec_len_ok_p(head(tail(as_))))) {
@@ -2056,6 +2058,8 @@ pub fn xae_norm_type(typ0: Val, tpset: Val, smap: Val) -> Val {
             let as_ = tail(typ);
             if (!(xae_proper_list_len_loop(as_, 0) == 1)) {
                 hs
+            } else if pairp(head(as_)) {
+                xae_t21_norm_vec_len(hs, head(as_))
             } else if al_truthy(&(xae_t12_len_sym_p(head(as_)))) {
                 xae_t12_lenvar_pt(hs, head(as_))
             } else if al_truthy(&(xae_vec_len_ok_p(head(as_)))) {
@@ -2252,6 +2256,8 @@ pub fn xae_type_expected_name(pt: Val) -> String {
         concat("(? (", xae_type_expected_name(tail(pt)), "))")
     } else if pairp(pt) {
         head(pt).to_string()
+    } else if al_truthy(&(xae_t21_vlin_pt_p(pt))) {
+        xae_t21_vlin_pt_name(pt)
     } else if al_truthy(&(xae_str_pfx_p(pt, "vecn:"))) {
         concat("(vec _ ", (&pt[5..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ")")
     } else if al_truthy(&(xae_str_pfx_p(pt, "f64vn:"))) {
@@ -2285,7 +2291,9 @@ pub fn xae_type_expected_name(pt: Val) -> String {
 
 /// Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, tuple, future, optional, and i64 checks.
 pub fn xae_type_ok_p(pt: Val, v: Val, smap: Val) -> Val {
-    if (pt == 0) {
+    if al_truthy(&(xae_t21_ret_pt_p(pt))) {
+        xae_t21_ret_ok_p(pt, v)
+    } else if (pt == 0) {
         true
     } else if (pt == "any") {
         true
@@ -2398,6 +2406,8 @@ pub fn xae_type_ok_p(pt: Val, v: Val, smap: Val) -> Val {
         f64_vecp(v)
     } else if (pt == "i64raw") {
         xae_fix64p(v)
+    } else if al_truthy(&(xae_t21_vlin_pt_p(pt))) {
+        xae_t21_vlin_kind_ok_p(pt, v)
     } else if al_truthy(&(xae_str_pfx_p(pt, "vecn:"))) {
         let n = xae_parse_uint_loop(pt, 5, pt.len(), 0);
         if (n >= 0) {

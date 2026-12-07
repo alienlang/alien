@@ -2589,7 +2589,11 @@ xal_xif_records_ok_p(Stk, N) ->
                 false -> case al_truthy(xal_xif_rec_head_p(al_car(al_car(Stk)))) of
                     true -> case al_truthy(xal_xif_rec_items_ok_p(al_cdr(al_car(Stk)), nil)) of
                         true ->
-                            xal_xif_records_ok_p(xal_xif_rec_push_types(al_cdr(al_car(Stk)), al_cdr(Stk)), al_wrap((N + 1)));
+                            case al_truthy(xal_t21_rec_fields_ok_p(al_cdr(al_car(Stk)))) of
+                                true ->
+                                    xal_xif_records_ok_p(xal_xif_rec_push_types(al_cdr(al_car(Stk)), al_cdr(Stk)), al_wrap((N + 1)));
+                                false -> nil
+                            end;
                         false -> nil
                     end;
                     false -> case al_truthy(xal_t18_dyn_head_p(al_car(al_car(Stk)))) of
@@ -2598,7 +2602,14 @@ xal_xif_records_ok_p(Stk, N) ->
                                 xal_xif_records_ok_p(xal_t18_dyn_push_types(al_car(Stk), al_cdr(Stk)), al_wrap((N + 1)));
                             false -> nil
                         end;
-                        false -> xal_xif_records_ok_p(xal_xif_push_elems(al_car(Stk), al_cdr(Stk)), al_wrap((N + 1)))
+                        false -> case al_truthy(xal_t21_vec_form_p(al_car(Stk))) of
+                            true -> case al_truthy(xal_t21_vec_type_ok_p(al_car(Stk))) of
+                                true ->
+                                    xal_xif_records_ok_p(xal_t21_vec_push_types(al_car(Stk), al_cdr(Stk)), al_wrap((N + 1)));
+                                false -> nil
+                            end;
+                            false -> xal_xif_records_ok_p(xal_xif_push_elems(al_car(Stk), al_cdr(Stk)), al_wrap((N + 1)))
+                        end
                     end
                 end
             end
@@ -2754,9 +2765,12 @@ xal_xif_parse_sig(Body) ->
 xal_xif_parse_loop(Text, Pos, N, SeenT, Trigs, Metas, Sigs) ->
     case (Pos >= N) of
         true ->
-            case al_truthy(xal_t18_iface_meta_ok_p(Metas)) of
-                true -> {values, al_vec([Trigs, lists:reverse(Metas), lists:reverse(Sigs)]), nil};
-                false -> {values, nil, "Malformed interface metadata line"}
+            case (not al_truthy(xal_t18_iface_meta_ok_p(Metas))) of
+                true -> {values, nil, "Malformed interface metadata line"};
+                false -> case (not al_truthy(xal_t21_iface_ok_p(Metas, Sigs))) of
+                    true -> {values, nil, "cross-unit interface of unit uses Wave-T21 records without the t21 marker"};
+                    false -> {values, al_vec([Trigs, lists:reverse(Metas), lists:reverse(Sigs)]), nil}
+                end
             end;
         false ->
             E = xal_xif_line_end(Text, Pos, N),
@@ -3985,7 +3999,15 @@ xal_xif_items_with_pins(Txt, Pin) ->
 %% Interface context extended with the unit index -> pin items map (slot 5) for object compiles.
 % -spec xal_xif_with_pins(list(), xal_idxstrmap()) -> list().
 xal_xif_with_pins(Ictx, Pins) ->
-    al_vec([al_at(Ictx, 0), al_at(Ictx, 1), al_at(Ictx, 2), al_at(Ictx, 3), al_at(Ictx, 4), Pins]).
+    al_vec([
+        al_at(Ictx, 0),
+        al_at(Ictx, 1),
+        al_at(Ictx, 2),
+        al_at(Ictx, 3),
+        al_at(Ictx, 4),
+        Pins,
+        al_vec_get_or(Ictx, 6, nil)
+    ]).
 
 %% Pin items of unit `idx` from an interface context ("" when the context carries none).
 % -spec xal_xif_pin_for(list(), integer()) -> string().
@@ -5061,11 +5083,19 @@ xal_xif_index_loop(I, N, Imap, Tmap, Smap, Msmap) ->
             xal_xif_index_loop(al_wrap((I + 1)), N, Imap, Tm2, al_at(Sm, 0), al_at(Sm, 1))
     end.
 
-%% Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set
+%% Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-status
 % -spec xal_xif_context(xal_idxvecmap(), integer(), xal_strset()) -> list().
 xal_xif_context(Imap, N, Ovr) ->
     Ix = xal_xif_index_loop(0, N, Imap, #{}, #{}, #{}),
-    al_vec([Imap, al_at(Ix, 0), al_at(Ix, 1), al_at(Ix, 2), Ovr]).
+    al_vec([
+        Imap,
+        al_at(Ix, 0),
+        al_at(Ix, 1),
+        al_at(Ix, 2),
+        Ovr,
+        nil,
+        xal_t21_status_map(Imap, maps:keys(Imap), #{})
+    ]).
 
 %% Lowercased user top-level definition names that shadow a stdlib export (`std` = gmap0 keys), so callers in
 %% other units stop treating them as the read-only builtin borrows (`xif-ustd` items, U4).
@@ -5139,28 +5169,32 @@ xal_xif_add_idxs(Idxs, Self, Mods) ->
             )
     end.
 
-%% Record a referenced sibling XIF1 signature name when owned by a different unit.
-% -spec xal_xif_add_sig(string(), integer(), xal_vecmap(), xal_strset()) -> xal_strset().
-xal_xif_add_sig(Nm, Self, Smap, Sigs) ->
-    Rec = maps:get(Nm, Smap, nil),
+%% Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer first.
+% -spec xal_xif_add_sig(string(), integer(), list(), xal_strset()) -> xal_strset().
+xal_xif_add_sig(Nm, Self, Ictx, Sigs) ->
+    Rec = maps:get(Nm, al_at(Ictx, 2), nil),
     case (al_truthy(Rec) andalso (not (al_at(Rec, 0) =:= Self))) of
-        true -> al_put(Sigs, Nm, true);
+        true ->
+            _Chk = xal_t21_chk_producer_ctx(al_at(Rec, 0), Ictx),
+            al_put(Sigs, Nm, true);
         false -> Sigs
     end.
 
 %% Record all sibling XIF1 signature names exported by an imported module.
-% -spec xal_xif_add_sig_names(xal_strlist(), integer(), xal_vecmap(), xal_strset()) -> xal_strset().
-xal_xif_add_sig_names(Names, Self, Smap, Sigs) ->
+% -spec xal_xif_add_sig_names(xal_strlist(), integer(), list(), xal_strset()) -> xal_strset().
+xal_xif_add_sig_names(Names, Self, Ictx, Sigs) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Sigs;
-        false -> xal_xif_add_sig_names(al_cdr(Names), Self, Smap, xal_xif_add_sig(al_car(Names), Self, Smap, Sigs))
+        false -> xal_xif_add_sig_names(al_cdr(Names), Self, Ictx, xal_xif_add_sig(al_car(Names), Self, Ictx, Sigs))
     end.
 
-%% Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` uniqueness prefix).
+%% Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` or `&` prefix).
 % -spec xal_xif_trig_idxs(string(), #{string() => xal_intlist()}) -> xal_intlist().
 xal_xif_trig_idxs(Tok, Tmap) ->
     Hit = al_map_get_or(Tmap, Tok, nil),
-    case ((Hit =:= nil orelse Hit =:= []) andalso (al_len(Tok) > 1) andalso (al_at(Tok, 0) =:= 33)) of
+    case ((Hit =:= nil orelse Hit =:= []) andalso
+        (al_len(Tok) > 1) andalso
+        ((al_at(Tok, 0) =:= 33) orelse (al_at(Tok, 0) =:= 38))) of
         true -> al_map_get_or(Tmap, al_sub(Tok, 1, al_len(Tok)), nil);
         false -> Hit
     end.
@@ -5179,7 +5213,7 @@ xal_xif_scan_cands(Cbin, Pos, N, Self, Ictx, Mods, Sigs) ->
                 Self,
                 Ictx,
                 xal_xif_add_idxs(xal_xif_trig_idxs(Tok, al_at(Ictx, 1)), Self, Mods),
-                xal_xif_add_sig(Tok, Self, al_at(Ictx, 2), Sigs)
+                xal_xif_add_sig(Tok, Self, Ictx, Sigs)
             )
     end.
 
@@ -5214,16 +5248,17 @@ xal_xif_scan_imports(Ibin, Pos, N, Self, Ictx, Mods, Sigs) ->
                 Self,
                 Ictx,
                 xal_xif_add_idxs(al_map_get_or(al_at(Ictx, 1), ("mod:" ++ M), nil), Self, Mods),
-                xal_xif_add_sig_names(al_map_get_or(al_at(Ictx, 3), M, nil), Self, al_at(Ictx, 2), Sigs)
+                xal_xif_add_sig_names(al_map_get_or(al_at(Ictx, 3), M, nil), Self, Ictx, Sigs)
             )
     end.
 
-%% Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries.
+%% Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer first.
 % -spec xal_xif_meta_items(xal_intlist(), xal_idxvecmap(), xal_strlist()) -> xal_strlist().
 xal_xif_meta_items(Idxs, Imap, Acc) ->
     case (Idxs =:= nil orelse Idxs =:= []) of
         true -> Acc;
         false ->
+            _Chk = xal_t21_chk_producer(al_car(Idxs), Imap),
             xal_xif_meta_items(
                 al_cdr(Idxs),
                 Imap,
@@ -5614,26 +5649,17 @@ xal_xif_union_keys(Xs, Set) ->
         false -> xal_xif_union_keys(al_cdr(Xs), al_put(Set, al_car(Xs), true))
     end.
 
-%% Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
+%% Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 % -spec xal_xif_meta_text_for(integer(), string(), string(), string(), list()) -> string().
 xal_xif_meta_text_for(Self, Cbin, Pbin, Ibin, Ictx) ->
-    Mods = al_at(xal_xif_mods_for(Self, Cbin, Pbin, Ibin, Ictx), 0),
-    MItems = case (xal_list_len(maps:keys(Mods)) =:= 0) of
-        true -> nil;
-        false -> xal_xif_meta_items(xal_xif_sort_fx(maps:keys(Mods)), al_at(Ictx, 0), nil)
-    end,
-    case (MItems =:= nil orelse MItems =:= []) of
-        true -> "";
-        false -> bytes_concat(al_cons("(", (lists:reverse(MItems) ++ [")\n"])))
-    end.
+    xal_t21_meta_text_for(al_at(xal_xif_mods_for(Self, Cbin, Pbin, Ibin, Ictx), 0), Ictx).
 
 %% Interface item text for module `self` (or "" when it references no sibling interface names)
 % -spec xal_xif_text_for(integer(), string(), string(), string(), list()) -> string().
 xal_xif_text_for(Self, Cbin, Pbin, Ibin, Ictx) ->
     xal_xif_text_of(xal_xif_mods_for(Self, Cbin, Pbin, Ibin, Ictx), Cbin, Ictx).
 
-%% Interface item text from an already computed `xal-xif-mods-for` result, so a caller that also needs its
-%% impl-helper names pays for the closure once.
+%% Interface item text grouped by producer with `(xif-unit ...)` boundaries, from an already computed `xal-xif-mods-for` result.
 % -spec xal_xif_text_of(list(), string(), list()) -> string().
 xal_xif_text_of(Ms, Cbin, Ictx) ->
     Mods = al_at(Ms, 0),
@@ -5643,17 +5669,7 @@ xal_xif_text_of(Ms, Cbin, Ictx) ->
         (Snames =:= nil orelse Snames =:= []) andalso
         (xal_list_len(maps:keys(Ustd)) =:= 0)) of
         true -> "";
-        false ->
-            Midx = xal_xif_sort_fx(maps:keys(Mods)),
-            MItems = xal_xif_meta_items(Midx, al_at(Ictx, 0), nil),
-            SItems = xal_xif_sig_items(Snames, al_at(Ictx, 2), nil),
-            UItems = xal_xif_ustd_items(xal_sort_str_list(maps:keys(Ustd)), nil),
-            case ((MItems =:= nil orelse MItems =:= []) andalso
-                (SItems =:= nil orelse SItems =:= []) andalso
-                (UItems =:= nil orelse UItems =:= [])) of
-                true -> "";
-                false -> bytes_concat(al_cons("(", (lists:reverse(MItems) ++ (lists:reverse(SItems) ++ (lists:reverse(UItems) ++ [")\n"])))))
-            end
+        false -> xal_t21_text_of(Mods, Snames, xal_xif_ustd_items(xal_sort_str_list(maps:keys(Ustd)), nil), Ictx)
     end.
 
 %% Drop extern entries shadowed by a unit's own XIF1-declared generated or typed definitions.

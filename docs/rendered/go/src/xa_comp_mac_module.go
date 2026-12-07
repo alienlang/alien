@@ -246,7 +246,8 @@ func xaModRwRetSig(rawret any, lex any, env any) any {
 			return xaModRwType(rawret, fntps, env)
 		} else if symbolp(t0) {
 			ts := stringDowncase(alStr(t0))
-			if alTruthy(xaStrIn(ts, "values", "fn", "struct", "?", "tuple", "record", "!record")) {
+			if (alTruthy(xaXifLenvecRetP(rawret)) ||
+				alTruthy(xaStrIn(ts, "values", "fn", "struct", "?", "tuple", "record", "!record"))) {
 				return xaModRwTypeLex(
 					rawret,
 					fntps,
@@ -4496,7 +4497,8 @@ func xaTaRwRet(rawret any, submap any, sdmap any, tamap any, tlim any) any {
 		mentRes := alAnd((resIsTp == nil), func() any { return xaRetMentionsResultP(p0) })
 		if symbolp(t0) {
 			ts := stringDowncase(alStr(t0))
-			if (alEqual(ts, "values") ||
+			if (alTruthy(xaXifLenvecRetP(rawret)) ||
+				alEqual(ts, "values") ||
 				alEqual(ts, "fn") ||
 				alEqual(ts, "struct") ||
 				alEqual(ts, "?") ||

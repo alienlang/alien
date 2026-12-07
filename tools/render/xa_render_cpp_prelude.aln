@@ -578,11 +578,7 @@
                   "  } else { (void)idx; (void)v; }\n"
                   "  return c;\n"
                   "}\n")
-    ("al_vec_push" "template <typename C, typename V> inline C al_vec_push(C c, V&& v) {\n"
-                   "  if constexpr (requires { typename C::value_type; c.push_back(static_cast<typename C::value_type>(v)); }) c.push_back(static_cast<typename C::value_type>(std::forward<V>(v)));\n"
-                   "  else { (void)v; }\n"
-                   "  return c;\n"
-                   "}\n")
+    ("al_vec_push" (xar-t21-cpp-vec-push-def))
     ("al_vec_dot" "template <typename C> inline auto al_vec_dot(const C& a, const C& b) {\n"
                   "  using E = typename std::decay_t<C>::value_type;\n"
                   "  using R = std::conditional_t<std::is_floating_point_v<E>, double, int64_t>;\n"
@@ -999,10 +995,11 @@
                         (has u7 "al_sys_env") (has u7 "al_sys_sleep_ms") (has u7 "al_send")
                         (has u7 "al_monitor") (has u7 "al_node_listen") (has u7 "al_node_connect")
                         (has u7 "al_node_send") (has u7 "al_pmap") (has u7 "al_pfold") (has u7 "al_jit_call") (has u7 "al_assoc")))
-         (u8 (if needs-val (put u7 "AlVal" t) u7)))
-    (if (fx= (len (map-keys u8)) 0)
+         (u8 (if needs-val (put u7 "AlVal" t) u7))
+         (t21 (xar-t21-cpp-prelude body)))
+    (if (and (fx= (len (map-keys u8)) 0) (fx= (len t21) 0))
       ""
-      (cat "// Alien C++20 lightweight runtime declarations\n" (xar-cpp-prelude-code u8) "\n"))))
+      (cat "// Alien C++20 lightweight runtime declarations\n" (xar-cpp-prelude-code u8) t21 "\n"))))
 
 ;; Check whether `needle` appears in the tiny `prelude` first before scanning `body`.
 (def xar-cpp-has-in-either (prelude body needle)

@@ -1517,28 +1517,24 @@ function xaGtypEvalApplyLike(hn, args_orig, arg_vals, env, state, dyn) {
     );
     const _sl0 = (pairp(args_orig) ? xaGtypChkStrictLamArgs([head(args_orig)], null, state, dyn) : true);
     const remOrig = (pairp(args_orig) ? tail(args_orig) : null);
-    const r = (
-      al_truthy(strictPid)
-        ? (() => {
-          const ap = xaGtypApplyArgs(ft0, tail(arg_vals), remOrig, env, state, dyn);
-          if (al_truthy(nth(3n, ap))) {
-            return xaGtypCallFnType(hn, ft0, nth(0n, ap), nth(1n, ap), env, state, nth(2n, ap));
-          } else {
-            const tl = xaGtypDeref(tail(xaGtypSplitLast(tail(arg_vals), null)), head(dyn));
-            const _rt = (
-              (al_truthy(al_vec_ref(state, 10n)) && pairp(tl) && al_equal(head(tl), "tp"))
-                ? (() => { throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": " + (hn + (" spread argument must be a typed list under --strict-types, got " + xaGtypFmtEval(tl, head(dyn), null))))))); })()
-                : true
-            );
-            const dyn1 = xaGtypChkApplyClaims(tail(arg_vals), remOrig, nth(1n, ft0), env, state, nth(2n, ap));
-            return xaGtypCallFnType(hn, ft0, nth(0n, ap), nth(1n, ap), env, state, dyn1);
-          }
-        })()
-        : (() => {
-          const dyn1 = xaGtypChkApplyClaims(tail(arg_vals), remOrig, nth(1n, ft0), env, state, dyn);
-          return xaGtypCallFnType(hn, ft0, nth(1n, ft0), null, env, state, dyn1);
-        })()
-    );
+    const r = (al_truthy(strictPid) ? (() => {
+      const ap = xaGtypApplyArgs(ft0, tail(arg_vals), remOrig, env, state, dyn);
+      if (al_truthy(nth(3n, ap))) {
+        return xaGtypCallFnType(hn, ft0, nth(0n, ap), nth(1n, ap), env, state, nth(2n, ap));
+      } else {
+        const tl = xaGtypDeref(tail(xaGtypSplitLast(tail(arg_vals), null)), head(dyn));
+        const _rt = (
+          (al_truthy(al_vec_ref(state, 10n)) && pairp(tl) && al_equal(head(tl), "tp"))
+            ? (() => { throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": " + (hn + (" spread argument must be a typed list under --strict-types, got " + xaGtypFmtEval(tl, head(dyn), null))))))); })()
+            : true
+        );
+        const dyn1 = xaGtypChkApplyClaims(tail(arg_vals), remOrig, nth(1n, ft0), env, state, nth(2n, ap));
+        return xaGtypCallFnType(hn, ft0, nth(0n, ap), nth(1n, ap), env, state, dyn1);
+      }
+    })() : (al_truthy(xaVluTypeHasVnP(ft0, head(dyn))) ? xaVluApplyVn(hn, ft0, args_orig, arg_vals, env, state, dyn) : (() => {
+      const dyn1 = xaGtypChkApplyClaims(tail(arg_vals), remOrig, nth(1n, ft0), env, state, dyn);
+      return xaGtypCallFnType(hn, ft0, nth(1n, ft0), null, env, state, dyn1);
+    })()));
     if (al_equal(hn, "spawn")) {
       return cons("pid", tail(r));
     } else {

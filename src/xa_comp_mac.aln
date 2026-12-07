@@ -993,7 +993,7 @@
           (t nil)))
       (else nil))))
 
-;; Builtin table partition (`v*`): boxed polymorphic vector primitives.
+;; Builtin table partition (`v*`): boxed polymorphic vector primitives and family-polymorphic vector ops.
 (def xa-builtin-info-v (name)
   (cond
     ((equal name "vec") (list -1 "rt_b_vec" "rt_clo_vec"))
@@ -1001,6 +1001,12 @@
     ((equal name "vec-set") (list 3 "rt_b_vec_set" "rt_clo_vec_set"))
     ((equal name "vec-len") (list 1 "rt_b_vec_len" "rt_clo_vec_len"))
     ((equal name "vecp") (list 1 "rt_b_vecp" "rt_clo_vecp"))
+    ((equal name "vec-append") (list 2 "rt_b_vecx_append" "rt_clo_vecx_append"))
+    ((equal name "vec-push") (list 2 "rt_b_vecx_push" "rt_clo_vecx_push"))
+    ((equal name "vec-sub") (list 3 "rt_b_vecx_sub" "rt_clo_vecx_sub"))
+    ((equal name "vec-take") (list 2 "rt_b_vecx_take" "rt_clo_vecx_take"))
+    ((equal name "vec-drop") (list 2 "rt_b_vecx_drop" "rt_clo_vecx_drop"))
+    ((equal name "vec-tail") (list 1 "rt_b_vecx_tail" "rt_clo_vecx_tail"))
     (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`i32*`): unboxed i32-vec constructors, element ops, and reductions.
@@ -2015,7 +2021,8 @@
 ;; argument.
 (def xa-norm-type-validate-rec (expr intarg rem stbl isstypes tpset allow_alltp partial pending)
   (let* ((pr (xa-rec-parse expr))
-         (rv (xa-rec-p-row pr)))
+         (rv (xa-rec-p-row pr))
+         (_l (xa-vlin-check-record-fields (xa-rec-raw-field-types expr))))
     (cond
       ((and (not (null intarg)) (xa-rec-unique-p expr))
        (error "Type error: uniqueness annotation ! is only allowed at top level"))
@@ -2123,7 +2130,9 @@
       ((not (null (xa-vecn-parse typ)))
        (let ((pr (xa-vecn-parse typ)))
          (xa-vecn-desc (nth 0 pr) (xa-vecn-norm-len pr typ stbl isstypes tpset allow_alltp))))
-      ((xa-rec-type-p typ) (xa-rec-code typ (list stbl isstypes tpset allow_alltp)))
+      ((xa-rec-type-p typ)
+       (let ((_l (xa-vlin-check-record-fields (xa-rec-raw-field-types typ))))
+         (xa-rec-code typ (list stbl isstypes tpset allow_alltp))))
       ((xa-type-is-unique-p typ) (xa-type-unique-base typ))
       ((stringp typ)
        (cond

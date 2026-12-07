@@ -458,7 +458,15 @@ def xa_gtyp_cont_at_2(val, fr, rem, state, dyn):
     mset = state[4]
     pval = xa_gtyp_primary_type(val, head(dyn))
     btyp = xa_gtyp_bind_val_type(vn, pval, bgid, mset, head(dyn), state)
-    nenv = xa_gtyp_env_put_alias(vn, btyp, rhs0, oenv, mset, cenv)
+    nenv = xa_vlu_env_bind_len(
+        vn,
+        rhs0,
+        oenv,
+        mset,
+        state,
+        head(dyn),
+        xa_gtyp_env_put_alias(vn, btyp, rhs0, oenv, mset, cenv)
+    )
     if (btodo is None):
         return xa_gtyp_eval(bprog, nenv, rem, state, dyn)
     else:
@@ -479,7 +487,15 @@ def xa_gtyp_cont_at_3(val, fr, rem, state, dyn):
     mset = state[4]
     pval = xa_gtyp_primary_type(val, head(dyn))
     btyp = xa_gtyp_bind_val_type(vn, pval, bgid, mset, head(dyn), state)
-    nenv = xa_gtyp_env_put_alias(vn, btyp, rhs0, cenv, mset, cenv)
+    nenv = xa_vlu_env_bind_len(
+        vn,
+        rhs0,
+        cenv,
+        mset,
+        state,
+        head(dyn),
+        xa_gtyp_env_put_alias(vn, btyp, rhs0, cenv, mset, cenv)
+    )
     if (btodo is None):
         return xa_gtyp_eval(bprog, nenv, rem, state, dyn)
     else:
@@ -624,7 +640,16 @@ def xa_gtyp_chk_let_bnds(bnds, isstar, oenv, cenv, state, dyn):
         tb = xa_gtyp_primary_type(head(er), head(tail(er)))
         dyn1 = tail(er)
         tbind = xa_gtyp_bind_val_type(vn, tb, bgid, state[4], head(dyn1), state)
-        return xa_gtyp_chk_let_bnds(tail(bnds), isstar, oenv, xa_gtyp_env_put_alias(vn, tbind, nth(1, b), evalenv, state[4], cenv), state, dyn1)
+        nenv = xa_vlu_env_bind_len(
+            vn,
+            nth(1, b),
+            evalenv,
+            state[4],
+            state,
+            head(dyn1),
+            xa_gtyp_env_put_alias(vn, tbind, nth(1, b), evalenv, state[4], cenv)
+        )
+        return xa_gtyp_chk_let_bnds(tail(bnds), isstar, oenv, nenv, state, dyn1)
 
 # Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
 # test's generic type `tt` without a `(? T)` wrapper must fit `exp`; a `nil`-typed test never takes the clause.
@@ -1098,7 +1123,7 @@ def xa_gtyp_infer_round(names, funs, ft2, st0, has_gen, msets, selfs, grtbl, wli
 def xa_gtyp_infer_one(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, grtbl, wlim, w):
     env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None))
     state = xa_gtyp_make_state(fn, funs, ft2, st0, mset, grtbl, True, sktmap, wlim)
-    er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, xa_gtyp_init_dyn(st0, wlim, w))
+    er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, xa_vlu_with_facts(xa_gtyp_init_dyn(st0, wlim, w), ptypes, None))
     w1 = (w if (wlim is None) else tail(tail(er)))
     inf0 = xa_gtyp_resolve_eval(head(er), head(tail(er)), None)
     inf = ("fn" if (pairp(inf0) and
@@ -1342,7 +1367,7 @@ def xa_gtyp_chk_defuns_idx(names, funs, ft2, st0, has_gen, gidx, midx, tpidx, ef
             mset = msets.get(fn)
             env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None))
             state = xa_gtyp_make_state(fn, funs, ft2, st0, mset, grtbl, None, sktmap, wlim)
-            dyn0 = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, xa_gtyp_init_dyn(st0, wlim, w))
+            dyn0 = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, xa_vlu_with_facts(xa_gtyp_init_dyn(st0, wlim, w), ptypes, ret))
             dyn = xa_gtyp_eff_tp_drain(state, dyn0)
             return xa_gtyp_chk_defuns_idx(tail(names), funs, ft2, st0, has_gen, gidx, midx, tpidx, efidx, fnidx, msets, grtbl, wlim, (w if (wlim is None) else tail(dyn)))
 

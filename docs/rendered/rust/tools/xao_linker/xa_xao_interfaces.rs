@@ -2496,13 +2496,23 @@ pub fn xal_xif_records_ok_p(stk: Val, n: i64) -> bool {
         xal_xif_records_ok_p(tail(stk), al_wrap((n + 1)))
     } else if al_truthy(&(xal_xif_rec_head_p(head(head(stk))))) {
         if al_truthy(&(xal_xif_rec_items_ok_p(tail(head(stk)), None))) {
-            xal_xif_records_ok_p(xal_xif_rec_push_types(tail(head(stk)), tail(stk)), al_wrap((n + 1)))
+            if al_truthy(&(xal_t21_rec_fields_ok_p(tail(head(stk))))) {
+                xal_xif_records_ok_p(xal_xif_rec_push_types(tail(head(stk)), tail(stk)), al_wrap((n + 1)))
+            } else {
+                None
+            }
         } else {
             None
         }
     } else if al_truthy(&(xal_t18_dyn_head_p(head(head(stk))))) {
         if al_truthy(&(xal_t18_dyn_type_p(head(stk)))) {
             xal_xif_records_ok_p(xal_t18_dyn_push_types(head(stk), tail(stk)), al_wrap((n + 1)))
+        } else {
+            None
+        }
+    } else if al_truthy(&(xal_t21_vec_form_p(head(stk)))) {
+        if al_truthy(&(xal_t21_vec_type_ok_p(head(stk)))) {
+            xal_xif_records_ok_p(xal_t21_vec_push_types(head(stk), tail(stk)), al_wrap((n + 1)))
         } else {
             None
         }
@@ -2673,10 +2683,12 @@ pub fn xal_xif_parse_sig(body: String) -> Val {
 /// Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
 pub fn xal_xif_parse_loop(text: String, pos: i64, n: i64, seen_t: bool, trigs: XalStrlist, metas: XalStrlist, sigs: XalVeclist) -> Val {
     if (pos >= n) {
-        if al_truthy(&(xal_t18_iface_meta_ok_p(metas))) {
-            (vec![trigs, reverse(metas), reverse(sigs)], None)
-        } else {
+        if (!al_truthy(&(xal_t18_iface_meta_ok_p(metas)))) {
             (None, "Malformed interface metadata line")
+        } else if (!(al_truthy(&(xal_t21_iface_ok_p(metas, sigs))))) {
+            (None, "cross-unit interface of unit uses Wave-T21 records without the t21 marker")
+        } else {
+            (vec![trigs, reverse(metas), reverse(sigs)], None)
         }
     } else {
         let e = xal_xif_line_end(text, pos, n);
@@ -3529,7 +3541,15 @@ pub fn xal_xif_items_with_pins(txt: String, pin: String) -> String {
 
 /// Interface context extended with the unit index -> pin items map (slot 5) for object compiles.
 pub fn xal_xif_with_pins(ictx: Vec<Val>, pins: XalIdxstrmap) -> Vec<Val> {
-    vec![al_at(ictx, 0), al_at(ictx, 1), al_at(ictx, 2), al_at(ictx, 3), al_at(ictx, 4), pins]
+    vec![
+        al_at(ictx, 0),
+        al_at(ictx, 1),
+        al_at(ictx, 2),
+        al_at(ictx, 3),
+        al_at(ictx, 4),
+        pins,
+        al_vec_get_or(ictx, 6, None)
+    ]
 }
 
 /// Pin items of unit `idx` from an interface context ("" when the context carries none).
@@ -4324,10 +4344,18 @@ pub fn xal_xif_index_loop(i: i64, n: i64, imap: XalIdxvecmap, tmap: HashMap<Stri
     }
 }
 
-/// Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set
+/// Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-status
 pub fn xal_xif_context(imap: XalIdxvecmap, n: i64, ovr: XalStrset) -> Vec<Val> {
     let ix = xal_xif_index_loop(0, n, imap, HashMap::new(), HashMap::new(), HashMap::new());
-    vec![imap, al_at(ix, 0), al_at(ix, 1), al_at(ix, 2), ovr]
+    vec![
+        imap,
+        al_at(ix, 0),
+        al_at(ix, 1),
+        al_at(ix, 2),
+        ovr,
+        None,
+        xal_t21_status_map(imap, map_keys(imap), HashMap::new())
+    ]
 }
 
 /// Lowercased user top-level definition names that shadow a stdlib export (`std` = gmap0 keys), so callers in
@@ -4380,10 +4408,11 @@ pub fn xal_xif_add_idxs(idxs: XalIntlist, self_: i64, mods: XalIdxset) -> XalIdx
     }
 }
 
-/// Record a referenced sibling XIF1 signature name when owned by a different unit.
-pub fn xal_xif_add_sig(nm: String, self_: i64, smap: XalVecmap, sigs: XalStrset) -> XalStrset {
-    let rec = smap.get(nm);
+/// Record a referenced sibling XIF1 signature name when owned by a different unit, validating its producer first.
+pub fn xal_xif_add_sig(nm: String, self_: i64, ictx: Vec<Val>, sigs: XalStrset) -> XalStrset {
+    let rec = (al_at(ictx, 2)).get(nm);
     if (al_truthy(&(rec)) && (!(al_at(rec, 0) == self_))) {
+        let _chk = xal_t21_chk_producer_ctx(al_at(rec, 0), ictx);
         map_put(sigs, nm, true)
     } else {
         sigs
@@ -4391,18 +4420,18 @@ pub fn xal_xif_add_sig(nm: String, self_: i64, smap: XalVecmap, sigs: XalStrset)
 }
 
 /// Record all sibling XIF1 signature names exported by an imported module.
-pub fn xal_xif_add_sig_names(names: XalStrlist, self_: i64, smap: XalVecmap, sigs: XalStrset) -> XalStrset {
+pub fn xal_xif_add_sig_names(names: XalStrlist, self_: i64, ictx: Vec<Val>, sigs: XalStrset) -> XalStrset {
     if names.is_none() {
         sigs
     } else {
-        xal_xif_add_sig_names(tail(names), self_, smap, xal_xif_add_sig(head(names), self_, smap, sigs))
+        xal_xif_add_sig_names(tail(names), self_, ictx, xal_xif_add_sig(head(names), self_, ictx, sigs))
     }
 }
 
-/// Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` uniqueness prefix).
+/// Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` or `&` prefix).
 pub fn xal_xif_trig_idxs(tok: String, tmap: HashMap<String, XalIntlist>) -> XalIntlist {
     let hit = al_map_get_or(tmap, tok, None);
-    if (hit.is_none() && (tok.len() > 1) && (al_at(tok, 0) == 33)) {
+    if (hit.is_none() && (tok.len() > 1) && ((al_at(tok, 0) == 33) || (al_at(tok, 0) == 38))) {
         al_map_get_or(tmap, (&tok[1..tok.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), None)
     } else {
         hit
@@ -4415,7 +4444,7 @@ pub fn xal_xif_scan_cands(cbin: String, pos: i64, n: i64, self_: i64, ictx: Vec<
         vec![mods, sigs]
     } else {
         let (tok, np) = xal_read_str_at(cbin, pos);
-        xal_xif_scan_cands(cbin, np, n, self_, ictx, xal_xif_add_idxs(xal_xif_trig_idxs(tok, al_at(ictx, 1)), self_, mods), xal_xif_add_sig(tok, self_, al_at(ictx, 2), sigs))
+        xal_xif_scan_cands(cbin, np, n, self_, ictx, xal_xif_add_idxs(xal_xif_trig_idxs(tok, al_at(ictx, 1)), self_, mods), xal_xif_add_sig(tok, self_, ictx, sigs))
     }
 }
 
@@ -4435,15 +4464,16 @@ pub fn xal_xif_scan_imports(ibin: String, pos: i64, n: i64, self_: i64, ictx: Ve
         vec![mods, sigs]
     } else {
         let (m, np) = xal_read_str_at(ibin, pos);
-        xal_xif_scan_imports(ibin, np, n, self_, ictx, xal_xif_add_idxs(al_map_get_or(al_at(ictx, 1), concat("mod:", m), None), self_, mods), xal_xif_add_sig_names(al_map_get_or(al_at(ictx, 3), m, None), self_, al_at(ictx, 2), sigs))
+        xal_xif_scan_imports(ibin, np, n, self_, ictx, xal_xif_add_idxs(al_map_get_or(al_at(ictx, 1), concat("mod:", m), None), self_, mods), xal_xif_add_sig_names(al_map_get_or(al_at(ictx, 3), m, None), self_, ictx, sigs))
     }
 }
 
-/// Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries.
+/// Format all referenced sibling units' metadata S-expressions into (xif-meta ...) entries, validating each producer first.
 pub fn xal_xif_meta_items(idxs: XalIntlist, imap: XalIdxvecmap, acc: XalStrlist) -> XalStrlist {
     if idxs.is_none() {
         acc
     } else {
+        let _chk = xal_t21_chk_producer(head(idxs), imap);
         xal_xif_meta_items(tail(idxs), imap, xal_xif_meta_items_one(al_at(imap.get(head(idxs)), 1), acc))
     }
 }
@@ -4760,19 +4790,9 @@ pub fn xal_xif_union_keys(xs: XalStrlist, set_2: XalStrset) -> XalStrset {
     }
 }
 
-/// Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
+/// Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 pub fn xal_xif_meta_text_for(self_: i64, cbin: String, pbin: String, ibin: String, ictx: Vec<Val>) -> String {
-    let mods = al_at(xal_xif_mods_for(self_, cbin, pbin, ibin, ictx), 0);
-    let m_items = if (xal_list_len(map_keys(mods)) == 0) {
-        None
-    } else {
-        xal_xif_meta_items(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None)
-    };
-    if m_items.is_none() {
-        ""
-    } else {
-        bytes_concat(cons("(", append(reverse(m_items), vec![")\n"])))
-    }
+    xal_t21_meta_text_for(al_at(xal_xif_mods_for(self_, cbin, pbin, ibin, ictx), 0), ictx)
 }
 
 /// Interface item text for module `self` (or "" when it references no sibling interface names)
@@ -4780,8 +4800,7 @@ pub fn xal_xif_text_for(self_: i64, cbin: String, pbin: String, ibin: String, ic
     xal_xif_text_of(xal_xif_mods_for(self_, cbin, pbin, ibin, ictx), cbin, ictx)
 }
 
-/// Interface item text from an already computed `xal-xif-mods-for` result, so a caller that also needs its
-/// impl-helper names pays for the closure once.
+/// Interface item text grouped by producer with `(xif-unit ...)` boundaries, from an already computed `xal-xif-mods-for` result.
 pub fn xal_xif_text_of(ms: Vec<Val>, cbin: String, ictx: Vec<Val>) -> String {
     let mods = al_at(ms, 0);
     let snames = al_at(ms, 1);
@@ -4789,15 +4808,7 @@ pub fn xal_xif_text_of(ms: Vec<Val>, cbin: String, ictx: Vec<Val>) -> String {
     if ((xal_list_len(map_keys(mods)) == 0) && snames.is_none() && (xal_list_len(map_keys(ustd)) == 0)) {
         ""
     } else {
-        let midx = xal_xif_sort_fx(map_keys(mods));
-        let m_items = xal_xif_meta_items(midx, al_at(ictx, 0), None);
-        let s_items = xal_xif_sig_items(snames, al_at(ictx, 2), None);
-        let u_items = xal_xif_ustd_items(xal_sort_str_list(map_keys(ustd)), None);
-        if (m_items.is_none() && s_items.is_none() && u_items.is_none()) {
-            ""
-        } else {
-            bytes_concat(cons("(", append(reverse(m_items), append(reverse(s_items), append(reverse(u_items), vec![")\n"])))))
-        }
+        xal_t21_text_of(mods, snames, xal_xif_ustd_items(xal_sort_str_list(map_keys(ustd)), None), ictx)
     }
 }
 

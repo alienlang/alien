@@ -500,6 +500,24 @@ fn xaire_builtin_rt_alias(bname: String) -> Option<String> {
         "vec-set" => {
             "rt_b_vec_set"
         }
+        "vec-append" => {
+            "rt_b_vecx_append"
+        }
+        "vec-push" => {
+            "rt_b_vecx_push"
+        }
+        "vec-sub" => {
+            "rt_b_vecx_sub"
+        }
+        "vec-take" => {
+            "rt_b_vecx_take"
+        }
+        "vec-drop" => {
+            "rt_b_vecx_drop"
+        }
+        "vec-tail" => {
+            "rt_b_vecx_tail"
+        }
         "string-eq-at" | "bytes-span-eq" => {
             "rt_b_string_eq_at"
         }

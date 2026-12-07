@@ -240,7 +240,8 @@
     ((equal (car t0) "u")
      (xa-gtyp-erase-uvset-eval (nth 1 t0) uvset (cons (list 3 (nth 2 t0)) kstk)))
     ((equal (car t0) "vn")
-     (xa-gtyp-erase-uvset-eval (nth 2 t0) uvset (cons (list 10 (nth 1 t0) (nth 3 t0) (xa-nth-safe 4 t0)) kstk)))
+     (let ((len0 (if (xa-vlu-len-has-uv-in-p (nth 3 t0) uvset) nil (nth 3 t0))))
+       (xa-gtyp-erase-uvset-eval (nth 2 t0) uvset (cons (list 10 (nth 1 t0) len0 (xa-nth-safe 4 t0)) kstk))))
     (t (xa-gtyp-erase-uvset-cont t0 uvset kstk))))
 
 ;; Continuation dispatcher for `xa-gtyp-erase-uvset-eval`.
@@ -284,7 +285,11 @@
              (xa-gtyp-erase-uvset-cont (xa-gtyp-mk-or-k (reverse ndone) inf) uvset rem)
              (xa-gtyp-erase-uvset-eval (car rest) uvset (cons (list 9 ndone (cdr rest) inf) rem)))))
         ((equal kind 10)
-         (xa-gtyp-erase-uvset-cont (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)) uvset rem))
+         (xa-gtyp-erase-uvset-cont
+           (if (null (nth 2 fr))
+             (if (equal (nth 1 fr) "vec") (list "g" "vec" (list val)) (nth 1 fr))
+             (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)))
+           uvset rem))
         (t (xa-gtyp-erase-uvset-cont (xa-gtyp-mk-opt val) uvset rem))))))
 
 ;; Explicit-stack walk pairing an instantiated type `pt` with an actual type, classifying the occurrences of the
@@ -876,7 +881,7 @@
 ;; through the capability check, and returns either the raw-return projection, a fresh-uvar generic return, or the
 ;; concrete fn-type return.
 (def- xa-gtyp-apcv-gen-check (hn args_orig arg_vals env state dyn argc rawps rawret fhit fneff tmap1 iptypes0 iptypes la grhit curfn ft2 st0 isinf grtbl)
-  (let* ((dyn2a (xa-gtyp-chk-arg-pairs hn (car la) iptypes state (cdr la)))
+  (let* ((dyn2a (xa-vlu-chk-arg-pairs-tmap hn (car la) iptypes tmap1 state (cdr la)))
          (_pe (xa-gtyp-strict-pid-chk-erasure hn (car la) iptypes state dyn2a))
          (_sl (xa-gtyp-chk-strict-lam-args args_orig iptypes state dyn2a))
          (dyn2b (xa-gtyp-refine-lambda-args hn args_orig arg_vals iptypes env state dyn2a))
@@ -944,7 +949,10 @@
          (xa-gtyp-upd-keep-neg hn (cdr arg_vals) (xa-gtyp-eval-vecset hn args_orig arg_vals state dyn) state)))
       ((and (equal hn "vec-make") (equal argc 2))
        (let ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn)))
-         (xa-gtyp-eval-vec-make args_orig arg_vals state dyn)))
+         (xa-gtyp-eval-vec-make args_orig arg_vals env state dyn)))
+      ((xa-vlu-bi-p hn argc)
+       (let ((_sl (if (equal hn "vec-push") t (xa-gtyp-chk-strict-lam-args args_orig nil state dyn))))
+         (xa-vlu-eval-bi hn argc args_orig arg_vals env state dyn)))
       ((xa-gtyp-packed-bi-p hn argc)
        (let* ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn))
               (pres (xa-gtyp-eval-packed-vecn hn argc args_orig arg_vals env state dyn)))

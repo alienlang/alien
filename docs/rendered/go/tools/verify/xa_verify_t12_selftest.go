@@ -515,32 +515,37 @@ func xanStT12SymPolyvecRefine() any {
 			)
 		},
 	)
-	return xanStReport(
-		"t12-sym-polyvec-refine",
-		ok,
+	return alAnd(
+		xanStReport(
+			"t12-sym-polyvec-refine",
+			ok,
+			func() any {
+				if (!alTruthy(alHead(gr))) {
+					return alCat("positive suite failed: ", alStr(alTail(gr)))
+				} else if (!alTruthy(alHead(br))) {
+					return alCat("negative suite failed: ", alStr(alTail(br)))
+				} else if (!alTruthy(alHead(cnt))) {
+					return alCat("counted symbol-union positive failed: ", alStr(alTail(cnt)))
+				} else if (!alTruthy(alHead(cnt6))) {
+					return alCat("counted field-invariant positive failed: ", alStr(alTail(cnt6)))
+				} else if (!alTruthy(alHead(eq1))) {
+					return alCat("closed-union case equivalence failed: ", alStr(alTail(eq1)))
+				} else if (!alTruthy(alHead(eq2))) {
+					return alCat("length-indexed equivalence failed: ", alStr(alTail(eq2)))
+				} else if (!alTruthy(alHead(eq3))) {
+					return alCat("match-binder equivalence failed: ", alStr(alTail(eq3)))
+				} else if alTruthy(alHead(eqb1)) {
+					return "a drifted closed-union case body was accepted as equivalent"
+				} else if alTruthy(alHead(eqb2)) {
+					return "a drifted match-binder body was accepted as equivalent"
+				} else {
+					return alCat("positive=", alStr(alTail(gr)), " rejected=", alStr(alTail(br)), "/", alStr(alTail(br)), " case_vcs=", alStr(alAt(alTail(cnt), 3)), " case_kernel_certs=", alStr(alAt(alTail(cnt), 4)), " field_vcs=", alStr(alAt(alTail(cnt6), 3)), " field_kernel_certs=", alStr(alAt(alTail(cnt6), 4)), " equiv_valid=3/3 equiv_bad_rejected=2/2")
+				}
+			}(),
+		),
 		func() any {
-			if (!alTruthy(alHead(gr))) {
-				return alCat("positive suite failed: ", alStr(alTail(gr)))
-			} else if (!alTruthy(alHead(br))) {
-				return alCat("negative suite failed: ", alStr(alTail(br)))
-			} else if (!alTruthy(alHead(cnt))) {
-				return alCat("counted symbol-union positive failed: ", alStr(alTail(cnt)))
-			} else if (!alTruthy(alHead(cnt6))) {
-				return alCat("counted field-invariant positive failed: ", alStr(alTail(cnt6)))
-			} else if (!alTruthy(alHead(eq1))) {
-				return alCat("closed-union case equivalence failed: ", alStr(alTail(eq1)))
-			} else if (!alTruthy(alHead(eq2))) {
-				return alCat("length-indexed equivalence failed: ", alStr(alTail(eq2)))
-			} else if (!alTruthy(alHead(eq3))) {
-				return alCat("match-binder equivalence failed: ", alStr(alTail(eq3)))
-			} else if alTruthy(alHead(eqb1)) {
-				return "a drifted closed-union case body was accepted as equivalent"
-			} else if alTruthy(alHead(eqb2)) {
-				return "a drifted match-binder body was accepted as equivalent"
-			} else {
-				return alCat("positive=", alStr(alTail(gr)), " rejected=", alStr(alTail(br)), "/", alStr(alTail(br)), " case_vcs=", alStr(alAt(alTail(cnt), 3)), " case_kernel_certs=", alStr(alAt(alTail(cnt), 4)), " field_vcs=", alStr(alAt(alTail(cnt6), 3)), " field_kernel_certs=", alStr(alAt(alTail(cnt6), 4)), " equiv_valid=3/3 equiv_bad_rejected=2/2")
-			}
-		}(),
+			return xanStT21cVecn()
+		},
 	)
 }
 

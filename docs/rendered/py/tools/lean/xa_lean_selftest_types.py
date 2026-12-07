@@ -1157,7 +1157,7 @@ def xal_st_t9b_extract_negs():
         "(def bad-v14 ((v (i64-vec n))) -> i64 0)",
         "(def bad-v15 ((v (i64-vec \"4\"))) -> i64 0)",
         "(def bad-v16 ((v (i64-vec (4)))) -> i64 0)",
-        "(def bad-v17 ((v (vec i64 (+ 2 2)))) -> i64 0)",
+        "(def bad-v17 ((v (vec i64 (/ 4 2)))) -> i64 0)",
         "(def bad-v18 ((v (i64-vec nil))) -> i64 0)",
         "(def bad-v19 ((v (i64-vec t))) -> i64 0)",
         "(def bad-v20 ((v (i64-vec))) -> i64 0)",
@@ -2403,6 +2403,7 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
         k33 = xal_st_finish_t18a(lean_bin, tmp_dir, xal_st_prep_t18a(lean_bin, tmp_dir, use_pre), None, use_pre)
         k34 = xal_st_finish_t18b(lean_bin, tmp_dir, xal_st_prep_t18b(lean_bin, tmp_dir, use_pre), None, use_pre)
         k35 = xal_st_finish_t21(lean_bin, tmp_dir, xal_st_prep_t21(lean_bin, tmp_dir, use_pre), None, use_pre)
+        k36 = xal_st_finish_t21c(lean_bin, tmp_dir, xal_st_prep_t21c(lean_bin, tmp_dir, use_pre), None, use_pre)
         return (
             (
                 (
@@ -2435,7 +2436,11 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
                                                                                                                             (
                                                                                                                                 (
                                                                                                                                     (
-                                                                                                                                        (((k35 if al_truthy(k34) else None) if al_truthy(k33) else None) if al_truthy(k32) else None)
+                                                                                                                                        (
+                                                                                                                                            (((k36 if al_truthy(k35) else None) if al_truthy(k34) else None) if al_truthy(k33) else None)
+                                                                                                                                            if al_truthy(k32)
+                                                                                                                                            else None
+                                                                                                                                        )
                                                                                                                                         if al_truthy(k31)
                                                                                                                                         else None
                                                                                                                                     )
@@ -2586,6 +2591,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         p33 = xal_st_prep_t18a(lean_bin, tmp_dir, True)
         p34 = xal_st_prep_t18b(lean_bin, tmp_dir, True)
         p35 = xal_st_prep_t21(lean_bin, tmp_dir, True)
+        p36 = xal_st_prep_t21c(lean_bin, tmp_dir, True)
         jobs = xal_st_collect_jobs(
             [
                 p9,
@@ -2605,6 +2611,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
                 p33,
                 p34,
                 p35,
+                p36,
                 p15,
                 p4,
                 p7,
@@ -2656,6 +2663,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         k33 = xal_st_finish_t18a(lean_bin, tmp_dir, p33, res_map, True)
         k34 = xal_st_finish_t18b(lean_bin, tmp_dir, p34, res_map, True)
         k35 = xal_st_finish_t21(lean_bin, tmp_dir, p35, res_map, True)
+        k36 = xal_st_finish_t21c(lean_bin, tmp_dir, p36, res_map, True)
         return (
             (
                 (
@@ -2688,7 +2696,11 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
                                                                                                                             (
                                                                                                                                 (
                                                                                                                                     (
-                                                                                                                                        (((k35 if al_truthy(k34) else None) if al_truthy(k33) else None) if al_truthy(k32) else None)
+                                                                                                                                        (
+                                                                                                                                            (((k36 if al_truthy(k35) else None) if al_truthy(k34) else None) if al_truthy(k33) else None)
+                                                                                                                                            if al_truthy(k32)
+                                                                                                                                            else None
+                                                                                                                                        )
                                                                                                                                         if al_truthy(k31)
                                                                                                                                         else None
                                                                                                                                     )

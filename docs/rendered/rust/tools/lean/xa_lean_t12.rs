@@ -15,6 +15,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Byte-wise `<` on two strings, used to canonicalize symbol-union member lists so
@@ -928,15 +929,18 @@ pub fn xal_t12_vlen_slot_ok_p(n: Val, tmap: Val) -> bool {
     if (!xal_vec_len_lit_p(n).is_none()) {
         true
     } else {
-        if al_truthy(&(xal_t12_len_sym_p(n))) {
-            if (!tmap.is_none()) {
-                (if tmap.contains_key(n) { xal_tmap_entry_is_zero_p(tmap.get(n)) } else { None })
+        al_or(
+            if al_truthy(&(xal_t12_len_sym_p(n))) {
+                if (!tmap.is_none()) {
+                    (if tmap.contains_key(n) { xal_tmap_entry_is_zero_p(tmap.get(n)) } else { None })
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        }
+            },
+            || xal_t21c_lin_slot_ok_p(n, tmap)
+        )
     }
 }
 

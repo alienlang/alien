@@ -1406,6 +1406,16 @@
     ((xat9-form-p b 'map) b)
     (t 'map)))
 
+;; Strips any length index from a vector family type for vec-append/vec-push/vec-sub/vec-take/vec-drop/vec-tail results.
+(def- xat9-vecx-ret-type ((a any)) -> any
+  (cond
+    ((null a) nil)
+    ((member a '(vec i64-vec f64-vec f32-vec i32-vec u8-vec any)) a)
+    ((and (xat9-form-p a 'vec) (pairp (cdr a))) (list 'vec (cadr a)))
+    ((and (pairp a) (member (car a) '(i64-vec f64-vec f32-vec i32-vec u8-vec))) (car a))
+    ((xat9-form-p a 'tuple) 'vec)
+    (t nil)))
+
 ;; Computes container builtin result types directly from already-typed argument list `ts` without re-walking `args`.
 (def- xat9-container-from-ts ((h sym) (args any) (ts any) (strict-unk bool)) -> any
   (let ((a (if (pairp ts) (car ts) nil))
@@ -1413,6 +1423,7 @@
         (c (if (and (pairp ts) (pairp (cdr ts)) (pairp (cddr ts))) (nth 2 ts) nil)))
     (cond
       ((or (eq h 'get) (eq h 'map-get)) 'any)
+      ((member h '(vec-append vec-push vec-sub vec-take vec-drop vec-tail)) (xat9-vecx-ret-type a))
       ((eq h 'nth)
        (cond
          ((not (and (pairp args) (pairp (cdr args)))) nil)
@@ -1466,6 +1477,8 @@
          (cond
            ((or (fx<= b1 0) (xat9-budget-err-p a))
             (cons (if (xat9-budget-err-p a) a '__xat9_type_budget_err) -1))
+           ((member h '(vec-append vec-push vec-sub vec-take vec-drop vec-tail))
+            (cons (xat9-vecx-ret-type a) b1))
            ((member h '(map-keys del map-del car cdr cadr cddr reverse at elt vec-ref pvec-ref force int))
             (cons (xat9-container-1arg h a args) b1))
            ((or (eq h 'pvec-push) (eq h 'cons) (eq h 'map-merge) (eq h 'list-head-or))

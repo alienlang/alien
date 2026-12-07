@@ -3367,7 +3367,8 @@ fn xal_emit_prelude_parts() -> Vec<(String, String)> {
         cons("Text", xal_emit_prelude_strings()),
         cons("", concat(xal_emit_prelude_bytes(), xal_emit_prelude_indexed_containers())),
         cons("Text", xal_emit_prelude_printing()),
-        cons("", xal_emit_prelude_t18())
+        cons("", xal_emit_prelude_t18()),
+        cons("", xal_emit_prelude_t21c())
     ]
 }
 
@@ -3425,7 +3426,8 @@ pub fn xal_emit_prelude_exports() -> Val {
             "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail ",
             "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym ",
             xal_emit_prelude_bytes_exports(),
-            xal_emit_prelude_t18_exports()
+            xal_emit_prelude_t18_exports(),
+            xal_emit_prelude_t21c_exports()
         ]
     )
 }

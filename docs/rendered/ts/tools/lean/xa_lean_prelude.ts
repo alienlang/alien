@@ -3481,7 +3481,8 @@ function xalEmitPreludeParts(): readonly [string, string][] {
     cons("Text", xalEmitPreludeStrings()),
     cons("", (xalEmitPreludeBytes() + xalEmitPreludeIndexedContainers())),
     cons("Text", xalEmitPreludePrinting()),
-    cons("", xalEmitPreludeT18())
+    cons("", xalEmitPreludeT18()),
+    cons("", xalEmitPreludeT21c())
   ];
 }
 
@@ -3539,7 +3540,8 @@ export function xalEmitPreludeExports(): unknown {
       "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail ",
       "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym ",
       xalEmitPreludeBytesExports(),
-      xalEmitPreludeT18Exports()
+      xalEmitPreludeT18Exports(),
+      xalEmitPreludeT21cExports()
     ]
   );
 }

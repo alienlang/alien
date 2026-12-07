@@ -264,6 +264,18 @@ func xaoPureOpP(sym any) any {
 		return true
 	case alSym("vec-len"):
 		return true
+	case alSym("vec-append"):
+		return true
+	case alSym("vec-push"):
+		return true
+	case alSym("vec-sub"):
+		return true
+	case alSym("vec-take"):
+		return true
+	case alSym("vec-drop"):
+		return true
+	case alSym("vec-tail"):
+		return true
 	case alSym("map-len"):
 		return true
 	case alSym("map-get-or"):
@@ -947,41 +959,22 @@ func xaoValidVecLenP(x any) bool {
 	return (numberp(x) && (!f64p(x)) && (x >= 0) && (x <= 1048576))
 }
 
-// Wave-T12 #5: a vector length slot is either today's literal index or a symbolic length variable bound by the
-// enclosing generic header (`tpset`) or by an alias substitution; a free length symbol stays rejected.
+// Wave-T12 #5 / Wave-T21 Pillar C: a vector length slot is a literal, header length variable, or bounded linear length expression.
 // local
 func xaoVecLenCtxP(x any, tpset any, subst any, depth int64) bool {
-	if alTruthy(xaoValidVecLenP(x)) {
-		return true
-	} else if ((depth >= 32) || (!alTruthy(xaoNonNilSymP(x)))) {
-		return nil
-	} else {
-		s := stringDowncase(alStr(x))
-		if ((!(subst == nil)) && alHas(subst, s)) {
-			bnd := alGet(subst, s)
-			return xaoVecLenCtxP(alAt(bnd, 0), tpset, alAt(bnd, 1), alWrap((depth + 1)))
-		} else if ((!(tpset == nil)) && alHas(tpset, s)) {
-			return true
-		} else {
-			return nil
-		}
-	}
+	return xaoT21VecLenCtxP(x, tpset, subst, depth)
 }
 
-// A SYMBOLIC length index is only meaningful at the top level of a parameter or return type, where the enclosing
-// generic header binds it; a literal index keeps its existing freedom, including nested container positions.
+// Position legality for a vector length slot (compound lengths allowed at top-level, `(? ...)`, and `fn`; atomic in record fields).
 // local
 func xaoVecLenPosOkP(x any, intarg any) bool {
-	return ((intarg == nil) || alTruthy(xaoValidVecLenP(x)))
+	return xaoT21LenPosOkP(x, intarg)
 }
 
-// One header binder is either the element type or the length of a vector type, never both, so `(vec N N)` is
-// malformed and the def carrying it is kept verbatim.
+// One header binder is either the element type or a length variable of a vector type, never both.
 // local
 func xaoVecElemLenClashP(elem any, lenx any) bool {
-	return (alTruthy(xaoNonNilSymP(elem)) &&
-		alTruthy(xaoNonNilSymP(lenx)) &&
-		alEqual(stringDowncase(alStr(elem)), stringDowncase(alStr(lenx))))
+	return xaoT21LenMentionsP(elem, lenx)
 }
 
 // Record a header binder occurrence; only names bound by the enclosing generic header matter, since a free symbol
@@ -1009,16 +1002,10 @@ func xaoTyuseResolve(ty any, subst any, depth int64) any {
 	}
 }
 
-// Score a vector length slot: resolve it through the substitution first, so `(VN n)` expanding to `(i64-vec n)`
-// counts `n` as a length use.
+// Score a vector length slot (atomic or compound linear expression), resolving through alias substitutions.
 // local
 func xaoTyuseLenNote(x any, subst any, tpset any, lset any) any {
-	r := xaoTyuseResolve(x, subst, 0)
-	if alTruthy(xaoNonNilSymP(r)) {
-		return xaoTyuseNote(stringDowncase(alStr(r)), tpset, lset)
-	} else {
-		return lset
-	}
+	return xaoT21TyuseLenNote(x, subst, tpset, lset)
 }
 
 // Queue every argument of an applied type for scanning in the enclosing substitution scope.
@@ -1083,7 +1070,7 @@ func xaoTyuseLoop(stk any, tpset any, aliases any, fuel int64, lset any, eset an
 			entry := func() any { if ((!(aliases == nil)) && alHas(aliases, s)) { return alGet(aliases, s) }; return nil }()
 			if alEqual(s, "quote") {
 				return xaoTyuseLoop(rem, tpset, aliases, alWrap((fuel - 1)), lset, eset)
-			} else if ((alEqual(s, "vec") || alEqual(s, "!vec")) && (argc == 2)) {
+			} else if ((alEqual(s, "vec") || alEqual(s, "!vec") || alEqual(s, "&vec")) && (argc == 2)) {
 				return xaoTyuseLoop(
 					alCons([]any{alHead(args), subst, depth}, rem),
 					tpset,
@@ -1092,7 +1079,7 @@ func xaoTyuseLoop(stk any, tpset any, aliases any, fuel int64, lset any, eset an
 					xaoTyuseLenNote(alHead(alTail(args)), subst, tpset, lset),
 					eset,
 				)
-			} else if ((alTruthy(xaoTypedVecCtorP(s)) || alTruthy(xaoUniqTypedVecCtorP(s))) && (argc == 1)) {
+			} else if (alTruthy(xaoT21AnyPackedVecCtorP(s)) && (argc == 1)) {
 				return xaoTyuseLoop(
 					rem,
 					tpset,
@@ -1387,45 +1374,45 @@ func xaoBuiltinTypeCtorP(s any) any {
 				alEqual(s, "!vec"),
 				func() any {
 					return alOr(
-						alEqual(s, "list"),
+						alEqual(s, "&vec"),
 						func() any {
 							return alOr(
-								alEqual(s, "pvec"),
+								alEqual(s, "list"),
 								func() any {
 									return alOr(
-										alEqual(s, "map"),
+										alEqual(s, "pvec"),
 										func() any {
 											return alOr(
-												alEqual(s, "!map"),
+												alEqual(s, "map"),
 												func() any {
 													return alOr(
-														alEqual(s, "pair"),
+														alEqual(s, "!map"),
 														func() any {
 															return alOr(
-																alEqual(s, "values"),
+																alEqual(s, "pair"),
 																func() any {
 																	return alOr(
-																		alEqual(s, "fn"),
+																		alEqual(s, "values"),
 																		func() any {
 																			return alOr(
-																				alEqual(s, "struct"),
+																				alEqual(s, "fn"),
 																				func() any {
 																					return alOr(
-																						alEqual(s, "?"),
+																						alEqual(s, "struct"),
 																						func() any {
 																							return alOr(
-																								alEqual(s, "tuple"),
+																								alEqual(s, "?"),
 																								func() any {
 																									return alOr(
-																										alEqual(s, "future"),
+																										alEqual(s, "tuple"),
 																										func() any {
 																											return alOr(
-																												alEqual(s, "pid"),
+																												alEqual(s, "future"),
 																												func() any {
 																													return alOr(
-																														alEqual(s, "or"),
+																														alEqual(s, "pid"),
 																														func() any {
-																															return alOr(xaoTypedVecCtorP(s), func() any { return xaoUniqTypedVecCtorP(s) })
+																															return alOr(alEqual(s, "or"), func() any { return xaoT21AnyPackedVecCtorP(s) })
 																														},
 																													)
 																												},
@@ -2056,6 +2043,8 @@ func xaoTypeExprSymStep(expr any, intarg any, subst any, visiting any, depth any
 		} else {
 			return nil
 		}
+	} else if ((intarg == nil) && (alEqual(s, "&vec") || alTruthy(xaoT21BorTypedVecCtorP(s)))) {
+		return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
 	} else if alTruthy(xaoBuiltinTypeNameP(s)) {
 		if (alEqual(s, "values") ||
 			alEqual(s, "struct") ||
@@ -2167,7 +2156,7 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 			allowUser,
 			aliases,
 		)
-	} else if alEqual(s, "!vec") {
+	} else if (alEqual(s, "!vec") || alEqual(s, "&vec")) {
 		if ((intarg == nil) && (argc == 1)) {
 			return xaoTypeExprLoopEffCtx(
 				xaoPushTargsCtxAl(reverse(args), true, subst, visiting, depth, curAl, rem),
@@ -2202,7 +2191,7 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 		} else {
 			return nil
 		}
-	} else if alTruthy(xaoUniqTypedVecCtorP(s)) {
+	} else if (alTruthy(xaoUniqTypedVecCtorP(s)) || alTruthy(xaoT21BorTypedVecCtorP(s))) {
 		if ((intarg == nil) && (argc == 1) && alTruthy(xaoVecLenCtxP(alHead(args), tpset, subst, 0))) {
 			return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
 		} else {
@@ -2246,7 +2235,15 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 		alEqual(s, "pid")) {
 		if (argc == 1) {
 			return xaoTypeExprLoopEffCtx(
-				xaoPushTargsCtxAl(reverse(args), true, subst, visiting, depth, curAl, rem),
+				xaoPushTargsCtxAl(
+					reverse(args),
+					func() any { if (alEqual(s, "?") && (intarg == nil)) { return alSym("opt") }; return true }(),
+					subst,
+					visiting,
+					depth,
+					curAl,
+					rem,
+				),
 				tpset,
 				epset,
 				allowUser,
@@ -2330,12 +2327,19 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 			return xaoTypeExprLoopEffCtx(
 				xaoPushTargsCtxAl(
 					reverse(alHead(args)),
-					true,
+					func() any { if (intarg == nil) { return alSym("fn") }; return true }(),
 					subst,
 					visiting,
 					depth,
 					curAl,
-					alCons([]any{alHead(alTail(args)), true, subst, visiting, depth, curAl}, rem),
+					alCons([]any{
+						alHead(alTail(args)),
+						func() any { if (intarg == nil) { return alSym("fn") }; return true }(),
+						subst,
+						visiting,
+						depth,
+						curAl,
+					}, rem),
 				),
 				tpset,
 				epset,
@@ -2348,12 +2352,19 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 			return xaoTypeExprLoopEffCtx(
 				xaoPushTargsCtxAl(
 					reverse(alHead(args)),
-					true,
+					func() any { if (intarg == nil) { return alSym("fn") }; return true }(),
 					subst,
 					visiting,
 					depth,
 					curAl,
-					alCons([]any{alHead(alTail(args)), true, subst, visiting, depth, curAl}, rem),
+					alCons([]any{
+						alHead(alTail(args)),
+						func() any { if (intarg == nil) { return alSym("fn") }; return true }(),
+						subst,
+						visiting,
+						depth,
+						curAl,
+					}, rem),
 				),
 				tpset,
 				epset,
@@ -3070,12 +3081,12 @@ func xaoOrLooksLikePredLoop(stk any, valEnv any) bool {
 			hs := stringDowncase(alStr(hd))
 			if alEqual(hs, "or") {
 				return xaoOrLooksLikePredLoop(xaoAppendFast(alTail(e), rem), valEnv)
-			} else if ((alTruthy(xaoTypedVecCtorP(hs)) || alTruthy(xaoUniqTypedVecCtorP(hs))) &&
+			} else if (alTruthy(xaoT21AnyPackedVecCtorP(hs)) &&
 				(!((!(valEnv == nil)) && alEq(alMapGetOr(valEnv, hd, nil), true)))) {
 				return xaoOrLooksLikePredLoop(rem, valEnv)
-			} else if ((alEqual(hs, "vec") || alEqual(hs, "!vec")) &&
+			} else if ((alEqual(hs, "vec") || alEqual(hs, "!vec") || alEqual(hs, "&vec")) &&
 				alTruthy(xaoListLenEq(alTail(e), 2)) &&
-				alTruthy(xaoValidVecLenP(nth(2, e)))) {
+				alTruthy(xaoT21LenShapeP(nth(2, e)))) {
 				return xaoOrLooksLikePredLoop(alCons(alHead(alTail(e)), rem), valEnv)
 			} else if alTruthy(xaoSymLitTypeP(e)) {
 				return xaoOrLooksLikePredLoop(rem, valEnv)
@@ -3244,6 +3255,7 @@ func xaoSplitRetRefinementWithCtx(rawret any, tpset any, epset any, valEnv any) 
 				alEqual(ts, "vec") ||
 				alEqual(ts, "pvec") ||
 				alEqual(ts, "!vec") ||
+				alEqual(ts, "&vec") ||
 				alEqual(ts, "future") ||
 				alEqual(ts, "pid")) {
 				if alTruthy(xaoRetIsPredWithP(p0, tpset, epset, valEnv)) {
@@ -3251,6 +3263,8 @@ func xaoSplitRetRefinementWithCtx(rawret any, tpset any, epset any, valEnv any) 
 				} else {
 					return alCons(rawret, nil)
 				}
+			} else if (alTruthy(xaoT21AnyPackedVecCtorP(ts)) && alTruthy(xaoT21LenHeadP(p0, tpset, epset))) {
+				return alCons(rawret, nil)
 			} else if (alTruthy(xaoSymBangP(t0)) ||
 				alTruthy(xaoBuiltinTypeNameP(ts)) ||
 				((!(tpset == nil)) && alHas(tpset, ts))) {

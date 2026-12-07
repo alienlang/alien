@@ -1749,7 +1749,7 @@ func xalPackImportsLoop(keys XalStrlist, selfMods XalStrset, acc XalStrlist) str
 // 11:bor-bin (Wave-T18 exported `&` borrow masks)
 // Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 func xalSigScannerVer() string {
-	return "xsg8-scan-v8"
+	return "xsg8-scan-v9"
 }
 
 // Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.

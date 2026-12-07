@@ -1540,6 +1540,8 @@ function xarKtRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknown): str
     return xarT18bKtDynPack(args, env, stbl);
   } else if (al_equal(hn, "__xar_t18b_dyn_call")) {
     return xarT18bKtDynCall(args, env, stbl);
+  } else if (al_equal(hn, "__xar_t21_vecop")) {
+    return xarT21RenderKotlin(args, env, stbl);
   } else if (((!al_truthy(xarGoSpecialHeadP(hn))) && (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
     return xarFmtDelimPacked(
       (xarKtEnvLookup(hn, env, stbl) + "("),

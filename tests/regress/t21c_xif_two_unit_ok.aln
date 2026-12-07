@@ -1,0 +1,81 @@
+;; regress: modes=o1,noa64
+;; Wave-T21 Pillar C cross-unit XIF1/XAO build in both manifest orders (AB and BA): exports top-level and
+;; module-qualified linear-length signatures, checks single `(__xa_xif_feat "t21")` marker and canonical
+;; user-facing length text, and rejects a cross-unit length mismatch.
+
+;; Unit A: top-level and module-exported linear-length functions (polymorphic `vec` and packed `f64-vec`).
+(def- t21-u-a () -> str
+  (string-join
+    (list "(def (pair-sum M N) ((a (vec i64 M)) (b (vec i64 N)) (c (vec i64 (+ M N)))) -> (vec i64 (+ M N)) c)"
+      "(def (grow-f64 N) ((a (f64-vec N)) (b (f64-vec (+ N 1)))) -> (f64-vec (+ N 1)) b)"
+      "(module t21m (export grow-vec)"
+      "  (def (grow-vec N) ((v (vec i64 N)) (out (vec i64 (+ N 1)))) -> (vec i64 (+ N 1)) out))"
+      "")
+    "\n"))
+
+;; Unit B: valid caller (`ok` true) or mismatched-length caller (`ok` nil).
+(def- t21-u-b ((ok bool)) -> str
+  (let ((c-arg (if ok "(vec 10 20 30 40 50)" "(vec 10 20)")))
+    (string-join
+      (list "(import t21m :as tm)"
+        "(def main () !io"
+        (cat "  (let ((r1 (pair-sum (vec 1 2) (vec 3 4 5) " c-arg "))")
+        "        (r2 (tm/grow-vec (vec 7 8) (vec 7 8 9)))"
+        "        (r3 (grow-f64 (f64-vec-from-list '(1.0 2.0)) (f64-vec-from-list '(1.0 2.0 3.0)))))"
+        "    (print (list (len r1) (at r1 4) (len r2) (len r3)))"
+        "    0))"
+        "")
+      "\n")))
+
+;; True when `needle` occurs in `hay`.
+(def- t21-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates a private 0700 directory for the authenticated XAO cache.
+(def- t21-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Counts max `t21` markers per XIF file (tens digit) and files with a marker (ones digit).
+(def- t21-marker-stats ((cache str)) -> i64 !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c"
+                       (cat "m=0; n=0; for f in " (cat cache "/xif_*.xif; do c=$(grep -c '(__xa_xif_feat \"t21\")' \"$f\"); [ \"$c\" -gt \"$m\" ] && m=$c; [ \"$c\" -gt 0 ] && n=$((n+1)); done; printf %s $((m*10+n))")))
+             "")))
+    (string-to-number (cadr r))))
+
+;; Reads all XIF1 files in `cache` concatenated for canonical-output assertions.
+(def- t21-read-xifs ((cache str)) -> str !exec
+  (cadr (sys-exec (list "/bin/sh" "-c" (cat "cat -- " (cat cache "/xif_*.xif"))) "")))
+
+;; Builds and runs one manifest order in a fresh temp dir, returning `(output marker-stats xif-text)`.
+(def- t21-run ((tag str) (ok bool) (rev-order bool)) -> (list any) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t21c_xif_two_" (cat tag (str (sys-time-ns)))))
+         (_md (t21-mkpriv dir))
+         (pa (cat dir "/a.aln"))
+         (pb (cat dir "/b.aln"))
+         (_wa (write-file pa (t21-u-a)))
+         (_wb (write-file pb (t21-u-b ok)))
+         (man (cat dir "/m.txt"))
+         (_wm (write-file man (if rev-order (cat pb (cat "\n" (cat pa "\n"))) (cat pa (cat "\n" (cat pb "\n"))))))
+         (cache (cat dir "/cache"))
+         (_mc (t21-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") ""))
+         (out (cat (cadr r) (nth 2 r)))
+         (mk (if ok (t21-marker-stats cache) 0))
+         (xifs (if ok (t21-read-xifs cache) ""))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    (list out mk xifs)))
+
+;; Verifies both manifest orders, single t21 marker on producer only, canonical user text, and mismatch rejection.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((ab (t21-run "ab" t nil))
+         (ba (t21-run "ba" t t))
+         (bad (t21-run "bad" nil nil)))
+    (list (t21-has (nth 0 ab) "(5 50 3 3)")
+          (t21-has (nth 0 ba) "(5 50 3 3)")
+          (and (not (t21-has (nth 0 ab) "rror")) (not (t21-has (nth 0 ba) "rror")))
+          (fx= (nth 1 ab) 11)
+          (fx= (nth 1 ba) 11)
+          (and (t21-has (nth 2 ab) "(vec i64 (+ m n))")
+               (t21-has (nth 2 ab) "(vec i64 (+ 1 n))")
+               (t21-has (nth 2 ab) "(f64-vec (+ 1 n))"))
+          (t21-has (nth 0 bad) "length mismatch"))))

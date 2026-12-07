@@ -2172,37 +2172,44 @@ pub fn xaf_is_refinement_base_sym_p(s: Val, tmap: Val) -> Val {
         if (s.len() > 0) {
             if (!(al_at(s, 0) == 58)) {
                 if (!(al_at(s, 0) == 33)) {
-                    if (!((s == "or") ||
-                            al_truthy(&(xaf_is_type_ctor_head_p(s))) ||
-                            (s == "quote") ||
-                            (s == "quasiquote") ||
-                            (s == "unquote") ||
-                            (s == "unquote-splicing") ||
-                            (s == "struct") ||
-                            (s == "defstruct") ||
-                            (s == "data") ||
-                            (s == "type") ||
-                            (s == "module") ||
-                            (s == "import") ||
-                            (s == "trait") ||
-                            (s == "impl") ||
-                            (s == "->") ||
-                            (s == "nil") ||
-                            (s == "t") ||
-                            (s == "_"))) {
-                        if ((!tmap.is_none()) && tmap.contains_key(s)) {
-                            {
-                                let ent = tmap.get(s);
-                                if al_eq(ent, sym("nominal")) {
-                                    true
-                                } else if al_eq(ent, sym("nominal-param")) {
-                                    None
-                                } else {
-                                    ((al_at(ent, 0)).len() == 0)
+                    if (!(al_at(s, 0) == 38)) {
+                        if (!((s == "or") ||
+                                (s == "+") ||
+                                (s == "-") ||
+                                (s == "*") ||
+                                al_truthy(&(xaf_is_type_ctor_head_p(s))) ||
+                                (s == "quote") ||
+                                (s == "quasiquote") ||
+                                (s == "unquote") ||
+                                (s == "unquote-splicing") ||
+                                (s == "struct") ||
+                                (s == "defstruct") ||
+                                (s == "data") ||
+                                (s == "type") ||
+                                (s == "module") ||
+                                (s == "import") ||
+                                (s == "trait") ||
+                                (s == "impl") ||
+                                (s == "->") ||
+                                (s == "nil") ||
+                                (s == "t") ||
+                                (s == "_"))) {
+                            if ((!tmap.is_none()) && tmap.contains_key(s)) {
+                                {
+                                    let ent = tmap.get(s);
+                                    if al_eq(ent, sym("nominal")) {
+                                        true
+                                    } else if al_eq(ent, sym("nominal-param")) {
+                                        None
+                                    } else {
+                                        ((al_at(ent, 0)).len() == 0)
+                                    }
                                 }
+                            } else {
+                                true
                             }
                         } else {
-                            true
+                            None
                         }
                     } else {
                         None

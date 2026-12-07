@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 130 fns, 0 structs | 7 effectful]
+% [Alien pure view (erlang) | 152 fns, 0 structs | 7 effectful]
 -module(alien_mod).
--export([xa_xao_text_rel5/8, xa_xao_text_jcc/8, xa_xao_text_jcc_ext/8, xa_xao_text_ripop/9, xa_xao_text_ripop_ext/9, xa_xao_text_movdqu_xrip/8, xa_xao_text_loop/6, xa_xao_text_lbl/7, xa_xao_enc_text_chs/1, xa_xao_enc_text/1, xa_xao_enc_text_bin/1, xa_xao_data_loop/5, xa_xao_data_lbl/6, xa_xao_enc_data_chs/1, xa_xao_enc_data/1, xa_xao_enc_data_bin/1, xa_xao_esc_rep/1, xa_xao_esc_loop/5, xa_xao_esc/1, xa_xao_fmt_defs/3, xa_xao_fmt_rels/3, xa_xao_fmt_exports/3, xa_xao_extract_user_text_end/3, xa_xao_fmt_btbl_funs/3, xa_xao_fmt_btbl_lams/3, xa_xao_fmt_user_text_end/2, xa_xao_pu_mask/3, xa_xao_fmt_uniq_exports/3, xa_xao_ins_pair_loop/3, xa_xao_sort_pairs/2, xa_xao_collect_checked_uniq/3, xa_xao_emit_uniq_checked/2, xa_xao_fmt_uniq_checked/2, xa_xao_fmt_cap_exports/3, xa_xao_collect_checked_caps_map/3, xa_xao_map_to_pairs/3, xa_xao_collect_checked_caps/3, xa_xao_emit_cap_checked/2, xa_xao_fmt_cap_checked/2, xa_xao_fmt_glob_flag/4, xa_xao_format/9, xa_xao_gen_std_refs/1, xa_xao_seed_gen_refs/2, xa_xao_gen_ref_externs/3, xa_xao_seed_externs/2, xa_xao_ext_name/1, xa_zero_bytes_loop/2, xa_pk_bytes_loop/3, xa_chunks_to_bytes_loop/2, xa_chunks_to_bytes/1, xa_xao6_str_cmp_loop/4, xa_xao6_str_lt_/2, xa_xao6_merge_str/3, xa_xao6_merge_str_pass/2, xa_xao6_runs_str/3, xa_xao6_msort_str_runs/1, xa_xao6_sort_str_list/1, xa_xao6_merge_fx/3, xa_xao6_merge_fx_pass/2, xa_xao6_runs_fx/3, xa_xao6_msort_fx_runs/1, xa_xao6_sort_by_car_fx/1, xa_xao6_has_start_def/1, xa_xao6_obj_has_local_pfx/1, xa_xao6_is_private_sym/4, xa_xao6_split_defs_loop/7, xa_xao6_split_cdata_defs_loop/8, xa_xao6_a64_rel_kind/1, xa_xao6_pack_a64_trels/2, xa_xao6_intern_rels_loop/6, xa_xao6_pack_rel_pairs_loop/2, xa_xao6_pack_rel_pairs/1, xa_xao6_tag_off29/2, xa_xao6_untag_rel_pairs/2, xa_xao6_pack_rel_pairs_a64/1, xa_xao6_pack_syms_loop/2, xa_xao6_pack_exports_loop/5, xa_xao6_pack_u64_map_loop/3, xa_xao6_pack_u64_map/1, xa_xao6_collect_uexp/3, xa_xao6_pairs_to_map/2, xa_xao6_collect_uchk/1, xa_xao6_collect_cexp/3, xa_xao6_collect_cchk/1, xa_xao6_glob_flag_p/2, xa_xao7_build_cdata_map/2, xa_xao7_pack_btbl_field/5, xa_xao7_pack_btbl_funs/5, xa_xao7_pack_btbl_lams/5, xa_xao7_format/11, xa_xao_mv_bnd_names/2, xa_xao_mk_eta_params/3, xa_xao_effpoly_param_mask/3, xa_xao_fn_cap_mask/2, xa_xao_eff_fn_arity/4, xa_xao_eta_wrap_fn/4, xa_xao_eta_wrap_call_args/6, xa_xao_eta_wrap_apply_args/7, xa_xao_callee_eff_mask/5, xa_xao_eta_eval/6, xa_xao_eta_cond_start/7, xa_xao_eta_case_start/9, xa_xao_eta_cont/5, xa_xao_eta_expr_list/6, xa_xao_eta_funs_loop/5, xa_xao_eta_wrap_effpoly_mod/1, xa_xao_std_conflict/2, xa_xao_chk_reserved_defs/1, xa_xao_has_xa_def_p/1, xa_xao_chk_extalist/1, xa_xao_dbase_pin_ok_p/1, xa_xao_chk_ifitems/1, xa_xao_unpack_extforms/1, xa_xao_fmt_rels_a64/2, xa_xao_format_a64/9, xa_xao_a64_mv_ret_map/3, xa_xao_a64_ext_sigs_loop/4, xa_xao_a64_ext_lbls_loop/3, xa_xao_a64_overlay_map/3, xa_xao_opt_hooks_a64/2, xa_compile_xao_a64_core_fmt/7, xa_compile_xao_a64_core/5, xa_compile_xao7_a64_core/5, xa_compile_rt_xao_a64_fmt/1, xa_compile_rt_xao_a64/0, xa_compile_rt_xao7_a64/0, xa_compile_stdlib_xao_a64/0, xa_compile_stdlib_xao7_a64/0, xa_compile_xao_a64/3, xa_compile_xao7_a64/3]).
+-export([xa_xao_text_rel5/8, xa_xao_text_jcc/8, xa_xao_text_jcc_ext/8, xa_xao_text_ripop/9, xa_xao_text_ripop_ext/9, xa_xao_text_movdqu_xrip/8, xa_xao_text_loop/6, xa_xao_text_lbl/7, xa_xao_enc_text_chs/1, xa_xao_enc_text/1, xa_xao_enc_text_bin/1, xa_xao_data_loop/5, xa_xao_data_lbl/6, xa_xao_enc_data_chs/1, xa_xao_enc_data/1, xa_xao_enc_data_bin/1, xa_xao_esc_rep/1, xa_xao_esc_loop/5, xa_xao_esc/1, xa_xao_fmt_defs/3, xa_xao_fmt_rels/3, xa_xao_fmt_exports/3, xa_xao_extract_user_text_end/3, xa_xao_fmt_btbl_funs/3, xa_xao_fmt_btbl_lams/3, xa_xao_fmt_user_text_end/2, xa_xao_pu_mask/3, xa_xao_fmt_uniq_exports/3, xa_xao_ins_pair_loop/3, xa_xao_sort_pairs/2, xa_xao_collect_checked_uniq/3, xa_xao_emit_uniq_checked/2, xa_xao_fmt_uniq_checked/2, xa_xao_fmt_cap_exports/3, xa_xao_collect_checked_caps_map/3, xa_xao_map_to_pairs/3, xa_xao_collect_checked_caps/3, xa_xao_emit_cap_checked/2, xa_xao_fmt_cap_checked/2, xa_xao_fmt_glob_flag/4, xa_xao_format/9, xa_xao_gen_std_refs/1, xa_xao_seed_gen_refs/2, xa_xao_gen_ref_externs/3, xa_xao_seed_externs/2, xa_xao_ext_name/1, xa_zero_bytes_loop/2, xa_pk_bytes_loop/3, xa_chunks_to_bytes_loop/2, xa_chunks_to_bytes/1, xa_xao6_str_cmp_loop/4, xa_xao6_str_lt_/2, xa_xao6_merge_str/3, xa_xao6_merge_str_pass/2, xa_xao6_runs_str/3, xa_xao6_msort_str_runs/1, xa_xao6_sort_str_list/1, xa_xao6_merge_fx/3, xa_xao6_merge_fx_pass/2, xa_xao6_runs_fx/3, xa_xao6_msort_fx_runs/1, xa_xao6_sort_by_car_fx/1, xa_xao6_has_start_def/1, xa_xao6_obj_has_local_pfx/1, xa_xao6_is_private_sym/4, xa_xao6_split_defs_loop/7, xa_xao6_split_cdata_defs_loop/8, xa_xao6_a64_rel_kind/1, xa_xao6_pack_a64_trels/2, xa_xao6_intern_rels_loop/6, xa_xao6_pack_rel_pairs_loop/2, xa_xao6_pack_rel_pairs/1, xa_xao6_tag_off29/2, xa_xao6_untag_rel_pairs/2, xa_xao6_pack_rel_pairs_a64/1, xa_xao6_pack_syms_loop/2, xa_xao6_pack_exports_loop/5, xa_xao6_pack_u64_map_loop/3, xa_xao6_pack_u64_map/1, xa_xao6_collect_uexp/3, xa_xao6_pairs_to_map/2, xa_xao6_collect_uchk/1, xa_xao6_collect_cexp/3, xa_xao6_collect_cchk/1, xa_xao6_glob_flag_p/2, xa_xao7_build_cdata_map/2, xa_xao7_pack_btbl_field/5, xa_xao7_pack_btbl_funs/5, xa_xao7_pack_btbl_lams/5, xa_xao7_format/11, xa_xao_mv_bnd_names/2, xa_xao_mk_eta_params/3, xa_xao_effpoly_param_mask/3, xa_xao_fn_cap_mask/2, xa_xao_eff_fn_arity/4, xa_xao_eta_wrap_fn/4, xa_xao_eta_wrap_call_args/6, xa_xao_eta_wrap_apply_args/7, xa_xao_callee_eff_mask/5, xa_xao_eta_eval/6, xa_xao_eta_cond_start/7, xa_xao_eta_case_start/9, xa_xao_eta_cont/5, xa_xao_eta_expr_list/6, xa_xao_eta_funs_loop/5, xa_xao_eta_wrap_effpoly_mod/1, xa_xao_std_conflict/2, xa_xao_chk_reserved_defs/1, xa_xao_has_xa_def_p/1, xa_xao_chk_extalist/1, xa_xao_dbase_pin_ok_p/1, xa_xao_t21_vec_head_p/1, xa_xao_t21_lenvec_head_p/1, xa_xao_t21_rec_head_p/1, xa_xao_t21_direct_vlin_len/1, xa_xao_t21_rec_fields_push/2, xa_xao_t21_dyn_push/2, xa_xao_t21_desc_str_p/1, xa_xao_t21_types_chk/2, xa_xao_t21_where_types/2, xa_xao_t21_def_types/2, xa_xao_t21_tmethods_types/2, xa_xao_t21_binds_types/2, xa_xao_t21_data_types/3, xa_xao_t21_defs_links_types/3, xa_xao_t21_meta_types/1, xa_xao_t21_meta_needs_p/1, xa_xao_t21_stub_needs_p/1, xa_xao_t21_unit_ok_p/1, xa_xao_t21_chk_marker/4, xa_xao_chk_meta_item_p/3, xa_xao_chk_ifitems_grp/5, xa_xao_chk_ifitems/1, xa_xao_drop_unit_items/2, xa_xao_unpack_extforms/1, xa_xao_fmt_rels_a64/2, xa_xao_format_a64/9, xa_xao_a64_mv_ret_map/3, xa_xao_a64_ext_sigs_loop/4, xa_xao_a64_ext_lbls_loop/3, xa_xao_a64_overlay_map/3, xa_xao_opt_hooks_a64/2, xa_compile_xao_a64_core_fmt/7, xa_compile_xao_a64_core/5, xa_compile_xao7_a64_core/5, xa_compile_rt_xao_a64_fmt/1, xa_compile_rt_xao_a64/0, xa_compile_rt_xao7_a64/0, xa_compile_stdlib_xao_a64/0, xa_compile_stdlib_xao7_a64/0, xa_compile_xao_a64/3, xa_compile_xao7_a64/3]).
 
 %% Encode a 5-byte relative `jmp`/`call` in an XAO `.text` stream, emitting a 32-bit relocation when `lbl` is external.
 xa_xao_text_rel5(Opc, Lbl, Pos, Rem, Tbl, Chs, Defs, Rels) ->
@@ -2292,17 +2292,408 @@ xa_xao_dbase_pin_ok_p(M) ->
         false -> nil
     end.
 
-%% Validate that every XAO interface item is a well-formed `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd "name")` tuple.
-xa_xao_chk_ifitems(Xs) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> true;
-        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
-            true -> error("Malformed XAO interface items");
-            false -> It = al_car(Xs),
-            case al_truthy(xa_xif_item_kind_p(It, "xif-meta")) of
-                true -> case (al_pairp(al_cdr(It)) andalso
-                    al_null(al_cdr(al_cdr(It))) andalso
-                    al_truthy(begin
+%% Recognizes parameterized `vec` heads (bare, unique `!`, borrowed `&`) whose 3-element form carries a length slot.
+xa_xao_t21_vec_head_p(Hs) ->
+    ((Hs =:= "vec") orelse (Hs =:= "!vec") orelse (Hs =:= "&vec")).
+
+%% Recognizes the five packed length-indexed vector heads in bare, unique `!`, and borrowed `&` spellings.
+xa_xao_t21_lenvec_head_p(Hs) ->
+    ((Hs =:= "f64-vec") orelse
+        (Hs =:= "i64-vec") orelse
+        (Hs =:= "f32-vec") orelse
+        (Hs =:= "i32-vec") orelse
+        (Hs =:= "u8-vec") orelse
+        (Hs =:= "!f64-vec") orelse
+        (Hs =:= "!i64-vec") orelse
+        (Hs =:= "!f32-vec") orelse
+        (Hs =:= "!i32-vec") orelse
+        (Hs =:= "!u8-vec") orelse
+        (Hs =:= "&f64-vec") orelse
+        (Hs =:= "&i64-vec") orelse
+        (Hs =:= "&f32-vec") orelse
+        (Hs =:= "&i32-vec") orelse
+        (Hs =:= "&u8-vec")).
+
+%% Recognizes structural record type heads (bare, unique `!`, borrowed `&`).
+xa_xao_t21_rec_head_p(Hs) ->
+    ((Hs =:= "record") orelse (Hs =:= "!record") orelse (Hs =:= "&record")).
+
+%% Returns the compound length AST of a direct length-indexed vector type, or nil when atomic or not a vector type.
+xa_xao_t21_direct_vlin_len(Ty) ->
+    case ((is_list(Ty) andalso Ty =/= []) andalso
+        al_truthy(xa_proper_list_p(Ty)) andalso
+        is_atom(al_car(Ty)) andalso
+        (not al_null(al_car(Ty)))) of
+        true ->
+            Hs = string:lowercase(al_str(al_car(Ty))),
+            case (al_truthy(xa_xao_t21_vec_head_p(Hs)) andalso
+                (xa_list_len(Ty) =:= 3) andalso
+                al_pairp(al_nth(2, Ty))) of
+                true -> al_nth(2, Ty);
+                false -> case (al_truthy(xa_xao_t21_lenvec_head_p(Hs)) andalso
+                    (xa_list_len(Ty) =:= 2) andalso
+                    al_pairp(al_nth(1, Ty))) of
+                    true -> al_nth(1, Ty);
+                    false -> nil
+                end
+            end;
+        false -> nil
+    end.
+
+%% Pushes record field types onto `stk`, rejecting any direct compound vector length in a record field with C9.
+xa_xao_t21_rec_fields_push(Items, Stk) ->
+    case al_null((is_list(Items) andalso Items =/= [])) of
+        true -> Stk;
+        false -> case (is_atom(al_car(Items)) andalso
+            (not al_null(al_car(Items))) andalso
+            (string:lowercase(al_str(al_car(Items))) =:= "&open")) of
+            true -> Stk;
+            false -> It = al_car(Items),
+            Fty = case al_null(((is_list(It) andalso It =/= []) andalso al_pairp(al_cdr(It)))) of
+                true -> nil;
+                false -> case al_pairp(al_cdr(al_cdr(It))) of
+                    true -> al_nth(2, It);
+                    false -> al_nth(1, It)
+                end
+            end,
+            Bad = xa_xao_t21_direct_vlin_len(Fty),
+            case (not (Bad =:= nil orelse Bad =:= [])) of
+                true -> error(("Type error: record field length " ++ (xa_std_format_sexp(Bad) ++ " must be a length variable or a literal")));
+                false ->
+                    xa_xao_t21_rec_fields_push(
+                        al_cdr(Items),
+                        case (Fty =:= nil orelse Fty =:= []) of
+                            true -> Stk;
+                            false -> al_cons(Fty, Stk)
+                        end
+                    )
+            end
+        end
+    end.
+
+%% Pushes associated-type RHS types of a `(dyn (Trait ...))` spec onto `stk`.
+xa_xao_t21_dyn_push(Items, Stk) ->
+    case al_null((is_list(Items) andalso Items =/= [])) of
+        true -> Stk;
+        false -> case (al_pairp(al_car(Items)) andalso
+            al_truthy(xa_proper_list_p(al_car(Items))) andalso
+            (xa_list_len(al_car(Items)) =:= 3) andalso
+            is_atom(al_car(al_car(Items))) andalso
+            (al_str(al_car(al_car(Items))) =:= "=")) of
+            true -> xa_xao_t21_dyn_push(al_cdr(Items), al_cons(al_nth(2, al_car(Items)), Stk));
+            false -> xa_xao_t21_dyn_push(al_cdr(Items), Stk)
+        end
+    end.
+
+%% Validates and reports whether a descriptor string carries an internal `#L:` compound linear length suffix.
+xa_xao_t21_desc_str_p(S) ->
+    Idx = string_find(S, "#L:", 0),
+    case (Idx < 0) of
+        true -> nil;
+        false ->
+            Slot = xa_vlin_desc_parse(al_sub(S, Idx, al_len(S))),
+            case (Slot =:= nil orelse Slot =:= []) of
+                true -> error("Malformed XAO interface meta item");
+                false -> true
+            end
+    end.
+
+%% Walks a type worklist, re-validating every compound length via `xa-vlin-parse` and returning true if any Wave-T21 length occurs.
+xa_xao_t21_types_chk(Stk, Found) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Found;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case is_list(X) of
+                true -> xa_xao_t21_types_chk(
+                    Rem,
+                    case Found of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_xao_t21_desc_str_p(X)
+                    end
+                );
+                false -> case al_null(case (is_list(X) andalso X =/= []) of true -> xa_proper_list_p(X); false -> nil end) of
+                    true -> xa_xao_t21_types_chk(Rem, Found);
+                    false -> case al_null((is_atom(al_car(X)) andalso (not al_null(al_car(X))))) of
+                        true -> xa_xao_t21_types_chk(xa_append_fast(X, Rem), Found);
+                        false -> Hs = string:lowercase(al_str(al_car(X))),
+                        case (Hs =:= "quote") of
+                            true -> xa_xao_t21_types_chk(Rem, Found);
+                            false -> case (al_truthy(xa_xao_t21_vec_head_p(Hs)) andalso (xa_list_len(X) =:= 3)) of
+                                true -> case al_pairp(al_nth(2, X)) of
+                                    true ->
+                                        _V = xa_vlin_parse(al_nth(2, X)),
+                                        xa_xao_t21_types_chk(al_cons(al_nth(1, X), Rem), true);
+                                    false -> xa_xao_t21_types_chk(al_cons(al_nth(1, X), Rem), Found)
+                                end;
+                                false -> case (al_truthy(xa_xao_t21_lenvec_head_p(Hs)) andalso (xa_list_len(X) =:= 2)) of
+                                    true -> case al_pairp(al_nth(1, X)) of
+                                        true ->
+                                            _V_1 = xa_vlin_parse(al_nth(1, X)),
+                                            xa_xao_t21_types_chk(Rem, true);
+                                        false -> xa_xao_t21_types_chk(Rem, Found)
+                                    end;
+                                    false -> case al_truthy(xa_xao_t21_rec_head_p(Hs)) of
+                                        true -> xa_xao_t21_types_chk(xa_xao_t21_rec_fields_push(al_cdr(X), Rem), Found);
+                                        false -> case ((Hs =:= "fn") andalso al_pairp(al_cdr(X)) andalso al_pairp(al_cdr(al_cdr(X)))) of
+                                            true -> Rem1 = al_cons(al_nth(2, X), Rem),
+                                            xa_xao_t21_types_chk(
+                                                case al_truthy(xa_proper_list_p(al_nth(1, X))) of
+                                                    true -> xa_append_fast(al_nth(1, X), Rem1);
+                                                    false -> Rem1
+                                                end,
+                                                Found
+                                            );
+                                            false -> case ((Hs =:= "dyn") andalso al_pairp(al_cdr(X)) andalso al_pairp(al_nth(1, X))) of
+                                                true -> xa_xao_t21_types_chk(xa_xao_t21_dyn_push(al_cdr(al_nth(1, X)), Rem), Found);
+                                                false -> xa_xao_t21_types_chk(xa_append_fast(al_cdr(X), Rem), Found)
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Collects `:where` constraint type arguments from a generic `def` header tail onto `acc`.
+xa_xao_t21_where_types(Xs, Acc) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> Acc;
+        false -> case (is_atom(al_car(Xs)) andalso
+            (not al_null(al_car(Xs))) andalso
+            (string:lowercase(al_str(al_car(Xs))) =:= ":where")) of
+            true -> xa_append_fast(al_cdr(Xs), Acc);
+            false -> xa_xao_t21_where_types(al_cdr(Xs), Acc)
+        end
+    end.
+
+%% Collects parameter types, return type, and `:where` constraint types of one `def`/`defun` form onto `acc`.
+xa_xao_t21_def_types(F, Acc) ->
+    case al_null(((is_list(F) andalso F =/= []) andalso al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F))))) of
+        true -> Acc;
+        false ->
+            Hdr = al_nth(1, F),
+            A1 = case (is_list(Hdr) andalso Hdr =/= []) of
+                true -> xa_xao_t21_where_types(al_cdr(Hdr), Acc);
+                false -> Acc
+            end,
+            A2 = xa_xif_param_raw_types(al_nth(2, F), A1),
+            Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
+            case (al_truthy(al_car(Sig)) andalso (not is_list(al_nth(1, Sig)))) of
+                true -> al_cons(al_nth(1, Sig), A2);
+                false -> A2
+            end
+    end.
+
+%% Collects parameter and return types from every method tuple of a `__xa_trait_meta` or `__xa_trait_meta2` record.
+xa_xao_t21_tmethods_types(Ms, Acc) ->
+    case al_null((is_list(Ms) andalso Ms =/= [])) of
+        true -> Acc;
+        false ->
+            M = al_car(Ms),
+            xa_xao_t21_tmethods_types(
+                al_cdr(Ms),
+                case ((is_list(M) andalso M =/= []) andalso al_pairp(al_cdr(M)) andalso al_pairp(al_cdr(al_cdr(M)))) of
+                    true -> xa_xif_param_raw_types(al_nth(1, M), al_cons(al_nth(2, M), Acc));
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Collects associated-type RHS types from `__xa_impl_meta2` bindings onto `acc`.
+xa_xao_t21_binds_types(Bs, Acc) ->
+    case al_null((is_list(Bs) andalso Bs =/= [])) of
+        true -> Acc;
+        false ->
+            xa_xao_t21_binds_types(
+                al_cdr(Bs),
+                case (al_pairp(al_car(Bs)) andalso al_pairp(al_cdr(al_car(Bs)))) of
+                    true -> al_cons(al_nth(1, al_car(Bs)), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Collects descriptor codes from `__xa_data_meta` variant records and raw field types from `rawvars`.
+xa_xao_t21_data_types(Vmeta, Rawvars, Acc) ->
+    case (is_list(Vmeta) andalso Vmeta =/= []) of
+        true -> V = al_car(Vmeta),
+        xa_xao_t21_data_types(
+            al_cdr(Vmeta),
+            Rawvars,
+            case ((is_list(V) andalso V =/= []) andalso (xa_list_len(V) >= 4) andalso al_pairp(al_nth(3, V))) of
+                true -> xa_append_fast(al_nth(3, V), Acc);
+                false -> Acc
+            end
+        );
+        false -> case (is_list(Rawvars) andalso Rawvars =/= []) of
+            true -> V_1 = al_car(Rawvars),
+            xa_xao_t21_data_types(
+                nil,
+                al_cdr(Rawvars),
+                case ((is_list(V_1) andalso V_1 =/= []) andalso al_pairp(al_cdr(V_1))) of
+                    true -> xa_append_fast(al_cdr(V_1), Acc);
+                    false -> Acc
+                end
+            );
+            false -> Acc
+        end
+    end.
+
+%% Collects signature types from a list of `def`/`defun` forms and a template `links` stub table onto `acc`.
+xa_xao_t21_defs_links_types(Defs, Links, Acc) ->
+    case (is_list(Defs) andalso Defs =/= []) of
+        true -> xa_xao_t21_defs_links_types(al_cdr(Defs), Links, xa_xao_t21_def_types(al_car(Defs), Acc));
+        false -> case (is_list(Links) andalso Links =/= []) of
+            true -> E = al_car(Links),
+            xa_xao_t21_defs_links_types(
+                nil,
+                al_cdr(Links),
+                case ((is_list(E) andalso E =/= []) andalso (xa_list_len(E) >= 6) andalso al_pairp(al_nth(5, E))) of
+                    true -> xa_xao_t21_def_types(al_nth(5, E), Acc);
+                    false -> Acc
+                end
+            );
+            false -> Acc
+        end
+    end.
+
+%% Extracts the type-position worklist of one XIF1 metadata record `m` for Pillar C validation and `t21` marker checks.
+xa_xao_t21_meta_types(M) ->
+    Mh = string:lowercase(al_str(al_car(M))),
+    Ml = xa_list_len(M),
+    case (Mh =:= "__xa_type_meta") of
+        true -> A0 = case (Ml >= 5) of
+            true -> [al_nth(4, M)];
+            false -> nil
+        end,
+        case ((Ml =:= 6) andalso
+            al_pairp(al_nth(5, M)) andalso
+            is_atom(al_car(al_nth(5, M))) andalso
+            (string:lowercase(al_str(al_car(al_nth(5, M)))) =:= "ctr") andalso
+            al_pairp(al_cdr(al_nth(5, M)))) of
+            true -> al_cons(al_nth(1, al_nth(5, M)), A0);
+            false -> A0
+        end;
+        false -> case (Mh =:= "__xa_struct_meta") of
+            true -> A0_1 = case ((Ml >= 4) andalso al_pairp(al_nth(3, M))) of
+                true -> al_nth(3, M);
+                false -> nil
+            end,
+            case ((Ml >= 6) andalso al_pairp(al_nth(5, M))) of
+                true -> xa_append_fast(al_nth(5, M), A0_1);
+                false -> A0_1
+            end;
+            false -> case (Mh =:= "__xa_data_meta") of
+                true -> xa_xao_t21_data_types(
+                    case (Ml >= 4) of
+                        true -> al_nth(3, M);
+                        false -> nil
+                    end,
+                    case (Ml >= 7) of
+                        true -> al_nth(6, M);
+                        false -> nil
+                    end,
+                    nil
+                );
+                false -> case ((Mh =:= "__xa_trait_meta") orelse (Mh =:= "__xa_trait_meta2")) of
+                    true -> case (Ml >= 5) of
+                        true -> xa_xao_t21_tmethods_types(al_nth(4, M), nil);
+                        false -> nil
+                    end;
+                    false -> case (Mh =:= "__xa_impl_meta2") of
+                        true -> case (Ml >= 6) of
+                            true -> xa_xao_t21_binds_types(al_nth(5, M), nil);
+                            false -> nil
+                        end;
+                        false -> case (Mh =:= "__xa_tgen_meta") of
+                            true -> xa_xao_t21_defs_links_types(
+                                case (Ml >= 4) of
+                                    true -> [al_nth(3, M)];
+                                    false -> nil
+                                end,
+                                case (Ml >= 5) of
+                                    true -> al_nth(4, M);
+                                    false -> nil
+                                end,
+                                nil
+                            );
+                            false -> case (Mh =:= "__xa_pimpl_meta") of
+                                true -> xa_xao_t21_defs_links_types(
+                                    case (Ml >= 7) of
+                                        true -> al_nth(6, M);
+                                        false -> nil
+                                    end,
+                                    case (Ml >= 8) of
+                                        true -> al_nth(7, M);
+                                        false -> nil
+                                    end,
+                                    nil
+                                );
+                                false -> case (Mh =:= "__xa_tdef_meta") of
+                                    true -> xa_xao_t21_defs_links_types(
+                                        case (Ml >= 5) of
+                                            true -> [al_nth(4, M)];
+                                            false -> nil
+                                        end,
+                                        case (Ml >= 6) of
+                                            true -> al_nth(5, M);
+                                            false -> nil
+                                        end,
+                                        nil
+                                    );
+                                    false -> nil
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Validates any Pillar C compound lengths in metadata form `m` and returns true when `m` requires the `t21` marker.
+xa_xao_t21_meta_needs_p(M) ->
+    xa_xao_t21_types_chk(xa_xao_t21_meta_types(M), nil).
+
+%% Validates any Pillar C compound lengths in signature stub `st` and returns true when `st` requires the `t21` marker.
+xa_xao_t21_stub_needs_p(St) ->
+    xa_xao_t21_types_chk(xa_xao_t21_def_types(St, nil), nil).
+
+%% Validates a `(xif-unit <index> <t21-p>)` producer boundary item.
+xa_xao_t21_unit_ok_p(It) ->
+    (al_pairp(al_cdr(It)) andalso
+        al_pairp(al_cdr(al_cdr(It))) andalso
+        al_null(al_cdr(al_cdr(al_cdr(It)))) andalso
+        is_number(al_nth(1, It)) andalso
+        al_null(is_float(al_nth(1, It))) andalso
+        (al_nth(1, It) >= 0) andalso
+        ((al_nth(2, It) =:= true) orelse al_null(al_nth(2, It)))).
+
+%% Enforces that a Wave-T21 record belongs to a `(xif-unit <id> t)` producer group.
+xa_xao_t21_chk_marker(Need, InGrp, GrpId, GrpT21) ->
+    case (al_truthy(Need) andalso
+        ((InGrp =:= nil orelse InGrp =:= []) orelse (GrpT21 =:= nil orelse GrpT21 =:= []))) of
+        true ->
+            error(("cross-unit interface of " ++ (case al_truthy(InGrp) of
+    true -> GrpId;
+    false -> "unknown"
+end ++ " uses Wave-T21 records without the t21 marker")));
+        false -> true
+    end.
+
+%% Validates one `(xif-meta m)` payload and rejects forged `t21` markers inside a `nil`-boundary group.
+xa_xao_chk_meta_item_p(It, InGrp, GrpT21) ->
+    case al_pairp(al_cdr(It)) of
+        true ->
+            case al_null(al_cdr(al_cdr(It))) of
+                true ->
+                    begin
                         M = al_nth(1, It),
                         case (is_list(M) andalso M =/= []) of
                             true ->
@@ -2310,34 +2701,41 @@ xa_xao_chk_ifitems(Xs) ->
                                     true ->
                                         begin
                                             Mh = string:lowercase(al_str(al_car(M))),
-                                            case (Mh =:= "__xa_struct_meta") of
-                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                _ ->
-                                                    case (Mh =:= "__xa_data_meta") of
-                                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                            case (not (al_truthy(InGrp) andalso
+                                                (GrpT21 =:= nil orelse GrpT21 =:= []) andalso
+                                                (Mh =:= "__xa_xif_feat") andalso
+                                                (al_cdr(M) =:= ["t21"]))) of
+                                                true ->
+                                                    case (Mh =:= "__xa_struct_meta") of
+                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                                         _ ->
-                                                            case case (Mh =:= "__xa_data_base") of true -> xa_xao_dbase_pin_ok_p(M); false -> nil end of
-                                                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                                            case (Mh =:= "__xa_data_meta") of
+                                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                                                 _ ->
-                                                                    case case (Mh =:= "__xa_type_meta") of true -> xa_ta_valid_meta_p(M); false -> nil end of
-                                                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                                    case case (Mh =:= "__xa_data_base") of true -> xa_xao_dbase_pin_ok_p(M); false -> nil end of
+                                                                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                                                         _ ->
-                                                                            case case (Mh =:= "__xa_mod_meta") of true -> xa_mod_valid_meta_p(M); false -> nil end of
-                                                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                                            case case (Mh =:= "__xa_type_meta") of true -> xa_ta_valid_meta_p(M); false -> nil end of
+                                                                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                                                                 _ ->
-                                                                                    case case al_truthy(xa_trmp_trait_meta_head_p(Mh)) of true -> xa_tr_valid_meta_p(M); false -> nil end of
-                                                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                                                    case case (Mh =:= "__xa_mod_meta") of true -> xa_mod_valid_meta_p(M); false -> nil end of
+                                                                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                                                                         _ ->
-                                                                                            case case (Mh =:= "__xa_tgen_meta") of true -> xa_tgx_valid_meta_p(M); false -> nil end of
-                                                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                                            case case al_truthy(xa_trmp_trait_meta_head_p(Mh)) of true -> xa_tr_valid_meta_p(M); false -> nil end of
+                                                                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                                                                 _ ->
-                                                                                                    case case (Mh =:= "__xa_tgen_none") of true -> xa_tgx_valid_none_p(M); false -> nil end of
-                                                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                                                    case case (Mh =:= "__xa_tgen_meta") of true -> xa_tgx_valid_meta_p(M); false -> nil end of
+                                                                                                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                                                                                         _ ->
-                                                                                                            case case al_truthy(xa_trxu_meta_p(M)) of true -> xa_trxu_valid_meta_p(M); false -> nil end of
-                                                                                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                                                            case case (Mh =:= "__xa_tgen_none") of true -> xa_tgx_valid_none_p(M); false -> nil end of
+                                                                                                                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                                                                                                                 _ ->
-                                                                                                                    ((Mh =:= "__xa_xif_feat") andalso ((al_cdr(M) =:= ["t15"]) orelse (al_cdr(M) =:= ["t18"])))
+                                                                                                                    case case al_truthy(xa_trxu_meta_p(M)) of true -> xa_trxu_valid_meta_p(M); false -> nil end of
+                                                                                                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                                                                        _ ->
+                                                                                                                            ((Mh =:= "__xa_xif_feat") andalso
+                                                                                                                                ((al_cdr(M) =:= ["t15"]) orelse (al_cdr(M) =:= ["t18"]) orelse (al_cdr(M) =:= ["t21"])))
+                                                                                                                    end
                                                                                                             end
                                                                                                     end
                                                                                             end
@@ -2345,69 +2743,133 @@ xa_xao_chk_ifitems(Xs) ->
                                                                             end
                                                                     end
                                                             end
-                                                    end
+                                                    end;
+                                                false -> nil
                                             end
                                         end;
                                     false -> nil
                                 end;
                             false -> nil
                         end
-                    end)) of
-                    true -> xa_xao_chk_ifitems(al_cdr(Xs));
-                    false -> error("Malformed XAO interface meta item")
-                end;
-                false -> case al_truthy(xa_xif_item_kind_p(It, "xif-sig")) of
-                    true -> case (al_pairp(al_cdr(It)) andalso
-                        al_pairp(al_cdr(al_cdr(It))) andalso
-                        al_pairp(al_cdr(al_cdr(al_cdr(It)))) andalso
-                        al_null(al_cdr(al_cdr(al_cdr(al_cdr(It))))) andalso
-                        is_list(al_nth(1, It)) andalso
-                        is_number(al_nth(2, It)) andalso
-                        al_truthy(begin
-                            St = al_nth(3, It),
-                            case (is_list(St) andalso St =/= []) of
-                                true ->
-                                    case is_atom(al_car(St)) of
-                                        true ->
-                                            case al_truthy(begin
-                                                Sh = string:lowercase(al_str(al_car(St))),
-                                                ((Sh =:= "def") orelse (Sh =:= "defun"))
-                                            end) of
-                                                true ->
-                                                    case al_pairp(al_cdr(St)) of
-                                                        true ->
-                                                            case al_pairp(al_cdr(al_cdr(St))) of
-                                                                true ->
-                                                                    begin
-                                                                        Hdn = xa_def_hdr_name(al_nth(1, St)),
-                                                                        (is_atom(Hdn) andalso (string:lowercase(al_str(Hdn)) =:= string:lowercase(al_nth(1, It))))
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end
-                        end)) of
-                        true -> xa_xao_chk_ifitems(al_cdr(Xs));
-                        false -> error("Malformed XAO interface sig item")
                     end;
-                    false -> case al_truthy(xa_xif_item_kind_p(It, "xif-ustd")) of
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Group-by-group validator for `xa-xao-chk-ifitems`: checks item shapes, grammar, and per-producer `t21` provenance.
+xa_xao_chk_ifitems_grp(Xs, InGrp, GrpId, GrpT21, SeenPre) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> error("Malformed XAO interface items");
+            false -> It = al_car(Xs),
+            case al_truthy(xa_xif_item_kind_p(It, "xif-unit")) of
+                true -> case al_null(xa_xao_t21_unit_ok_p(It)) of
+                    true -> error("Malformed XAO interface unit item");
+                    false -> case al_truthy(SeenPre) of
+                        true -> error("Malformed XAO interface items: item before first xif-unit boundary");
+                        false -> xa_xao_chk_ifitems_grp(al_cdr(Xs), true, al_str(al_nth(1, It)), (not al_null(al_nth(2, It))), nil)
+                    end
+                end;
+                false -> case al_truthy(xa_xif_item_kind_p(It, "xif-meta")) of
+                    true -> case al_truthy(xa_xao_chk_meta_item_p(It, InGrp, GrpT21)) of
+                        true ->
+                            Neutral = xa_xif_dbase_pin_item_p(It),
+                            _T21 = case al_truthy(Neutral) of
+                                true -> true;
+                                false -> xa_xao_t21_chk_marker(xa_xao_t21_meta_needs_p(al_nth(1, It)), InGrp, GrpId, GrpT21)
+                            end,
+                            xa_xao_chk_ifitems_grp(
+                                al_cdr(Xs),
+                                InGrp,
+                                GrpId,
+                                GrpT21,
+                                case (al_truthy(InGrp) orelse al_truthy(Neutral)) of
+                                    true -> SeenPre;
+                                    false -> true
+                                end
+                            );
+                        false -> error("Malformed XAO interface meta item")
+                    end;
+                    false -> case al_truthy(xa_xif_item_kind_p(It, "xif-sig")) of
                         true -> case (al_pairp(al_cdr(It)) andalso
-                            al_null(al_cdr(al_cdr(It))) andalso
+                            al_pairp(al_cdr(al_cdr(It))) andalso
+                            al_pairp(al_cdr(al_cdr(al_cdr(It)))) andalso
+                            al_null(al_cdr(al_cdr(al_cdr(al_cdr(It))))) andalso
                             is_list(al_nth(1, It)) andalso
-                            (al_len(al_nth(1, It)) > 0)) of
-                            true -> xa_xao_chk_ifitems(al_cdr(Xs));
-                            false -> error("Malformed XAO interface ustd item")
+                            is_number(al_nth(2, It)) andalso
+                            al_truthy(begin
+                                St = al_nth(3, It),
+                                case (is_list(St) andalso St =/= []) of
+                                    true ->
+                                        case is_atom(al_car(St)) of
+                                            true ->
+                                                case al_truthy(begin
+                                                    Sh = string:lowercase(al_str(al_car(St))),
+                                                    ((Sh =:= "def") orelse (Sh =:= "defun"))
+                                                end) of
+                                                    true ->
+                                                        case al_pairp(al_cdr(St)) of
+                                                            true ->
+                                                                case al_pairp(al_cdr(al_cdr(St))) of
+                                                                    true ->
+                                                                        begin
+                                                                            Hdn = xa_def_hdr_name(al_nth(1, St)),
+                                                                            (is_atom(Hdn) andalso (string:lowercase(al_str(Hdn)) =:= string:lowercase(al_nth(1, It))))
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end
+                            end)) of
+                            true ->
+                                _T21_1 = xa_xao_t21_chk_marker(xa_xao_t21_stub_needs_p(al_nth(3, It)), InGrp, GrpId, GrpT21),
+                                xa_xao_chk_ifitems_grp(
+                                    al_cdr(Xs),
+                                    InGrp,
+                                    GrpId,
+                                    GrpT21,
+                                    case al_truthy(InGrp) of
+                                        true -> SeenPre;
+                                        false -> true
+                                    end
+                                );
+                            false -> error("Malformed XAO interface sig item")
                         end;
-                        false -> error("Unknown XAO interface item")
+                        false -> case al_truthy(xa_xif_item_kind_p(It, "xif-ustd")) of
+                            true -> case (al_pairp(al_cdr(It)) andalso
+                                al_null(al_cdr(al_cdr(It))) andalso
+                                is_list(al_nth(1, It)) andalso
+                                (al_len(al_nth(1, It)) > 0)) of
+                                true -> xa_xao_chk_ifitems_grp(al_cdr(Xs), InGrp, GrpId, GrpT21, SeenPre);
+                                false -> error("Malformed XAO interface ustd item")
+                            end;
+                            false -> error("Unknown XAO interface item")
+                        end
                     end
                 end
             end
+        end
+    end.
+
+%% Validate that every XAO interface item is a well-formed `(xif-unit ...)`, `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd ...)` tuple.
+xa_xao_chk_ifitems(Xs) ->
+    xa_xao_chk_ifitems_grp(Xs, nil, nil, nil, nil).
+
+%% Drops `(xif-unit ...)` boundary items after group validation so downstream consumers see one flat item list.
+xa_xao_drop_unit_items(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_xif_item_kind_p(al_car(Xs), "xif-unit")) of
+            true -> xa_xao_drop_unit_items(al_cdr(Xs), Acc);
+            false -> xa_xao_drop_unit_items(al_cdr(Xs), al_cons(al_car(Xs), Acc))
         end
     end.
 
@@ -2422,9 +2884,11 @@ xa_xao_unpack_extforms(Extforms) ->
                 [al_car(Extforms)];
                 false -> case (al_pairp(al_cdr(Extforms)) andalso al_null(al_cdr(al_cdr(Extforms)))) of
                     true -> _Ok1 = xa_xao_chk_extalist(al_car(Extforms)),
-                    _Ok2 = xa_xao_chk_ifitems(al_car(al_cdr(Extforms))),
-                    _T18 = xa_tref_chk_items_t18(al_car(al_cdr(Extforms)), nil, nil),
-                    al_cons(al_car(Extforms), al_car(al_cdr(Extforms)));
+                    RawItems = al_car(al_cdr(Extforms)),
+                    _Ok2 = xa_xao_chk_ifitems(RawItems),
+                    Items = xa_xao_drop_unit_items(RawItems, nil),
+                    _T18 = xa_tref_chk_items_t18(Items, nil, nil),
+                    al_cons(al_car(Extforms), Items);
                     false -> error("Malformed XAO extforms: unexpected trailing forms")
                 end
             end

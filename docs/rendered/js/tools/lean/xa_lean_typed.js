@@ -1408,6 +1408,8 @@ function xalExprExactVecLen(expr, vt, tsigs) {
       } else {
         return null;
       }
+    } else if (al_truthy(xalT21cVecxOpP(hd))) {
+      return xalT21cExactVecLen(hd, args, vt, tsigs);
     } else if ((al_eq(hd, sym("progn")) || al_eq(hd, sym("with-arena")))) {
       return xalPrognExactVecLen(args, vt, tsigs);
     } else if ((al_eq(hd, sym("if")) && (alen === 3n))) {
@@ -3321,7 +3323,9 @@ function xalTypedExprStruct(hd, args, len_2, vt, tsigs, tenv, expectedK, sop, sm
 /** Check i64-vector operations against index, length, and element facts. */
 // local
 function xalTypedExprI64Vectors(hd, args, len_2, vt, tsigs, tenv, propCtx, expectedK, vmap, sop, smap, dmap) {
-  if ((al_eq(hd, sym("i64-vec-len")) && (len_2 === 1n))) {
+  if (al_truthy(xalT21cVecxOpP(hd))) {
+    return xalT21cTypedExpr(hd, args, len_2, vt, tsigs, tenv, null);
+  } else if ((al_eq(hd, sym("i64-vec-len")) && (len_2 === 1n))) {
     const r = xalTypedExpr(head(args), vt, tsigs, tenv, null, sym("i64vec"));
     if (((!(r === null)) && al_truthy(xalnTagP(r, sym("i64vec"))))) {
       return cons(sym("int"), ("(aI64VecLenTyped " + tail(r) + ")"));

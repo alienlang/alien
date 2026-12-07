@@ -1923,12 +1923,34 @@ pub fn xae_mod_type_expr_p(expr: Val, typs: Val, aliases: Val, modmap: Val, tpse
         } else if (s == "dyn") {
             (n == 1)
         } else if (al_truthy(&(is_bang)) && (s == "vec")) {
-            (if (n == 1) { xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) } else { None })
+            if al_truthy(&(if (n == 1) {
+                    true
+                } else {
+                    (if (n == 2) { xae_vec_len_ok_p(head(tail(args))) } else { None })
+                })) {
+                xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset)
+            } else {
+                None
+            }
         } else if (al_truthy(&(is_bang)) && (s == "map")) {
             (if (n == 2) { xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) } else { None })
+        } else if (al_truthy(&(is_bang)) && al_truthy(&(xae_typed_vec_head_p(s)))) {
+            (if (n == 1) { xae_vec_len_ok_p(head(args)) } else { None })
         } else if al_truthy(&(is_bang)) {
             None
-        } else if ((s == "list") || (s == "vec") || (s == "pvec") || (s == "?") || (s == "future")) {
+        } else if (s == "vec") {
+            if al_truthy(&(if (n == 1) {
+                    true
+                } else {
+                    (if (n == 2) { xae_vec_len_ok_p(head(tail(args))) } else { None })
+                })) {
+                xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset)
+            } else {
+                None
+            }
+        } else if al_truthy(&(xae_typed_vec_head_p(s))) {
+            (if (n == 1) { xae_vec_len_ok_p(head(args)) } else { None })
+        } else if ((s == "list") || (s == "pvec") || (s == "?") || (s == "future")) {
             (if (n == 1) { xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) } else { None })
         } else if ((s == "map") || (s == "pair")) {
             (if (n == 2) { xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) } else { None })

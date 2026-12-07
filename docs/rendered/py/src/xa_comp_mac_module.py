@@ -122,7 +122,8 @@ def xa_mod_rw_ret_sig(rawret, lex, env):
             return xa_mod_rw_type(rawret, fntps, env)
         elif symbolp(t0):
             ts = string_downcase(str(t0))
-            if al_truthy(xa_str_in(ts, "values", "fn", "struct", "?", "tuple", "record", "!record")):
+            if (al_truthy(xa_xif_lenvec_ret_p(rawret)) or
+                al_truthy(xa_str_in(ts, "values", "fn", "struct", "?", "tuple", "record", "!record"))):
                 return xa_mod_rw_type_lex(
                     rawret,
                     fntps,
@@ -3418,7 +3419,8 @@ def xa_ta_rw_ret(rawret, submap, sdmap, tamap, tlim):
         ment_res = (xa_ret_mentions_result_p(p0) if (res_is_tp is None) else None)
         if symbolp(t0):
             ts = string_downcase(str(t0))
-            if (al_equal(ts, "values") or
+            if (al_truthy(xa_xif_lenvec_ret_p(rawret)) or
+                al_equal(ts, "values") or
                 al_equal(ts, "fn") or
                 al_equal(ts, "struct") or
                 al_equal(ts, "?") or

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -158,6 +158,15 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alVecPush[T any](v []T, x T) []T {
+	if len(v) >= 33554432 {
+		panic("vector size limit exceeded")
+	}
+	out := make([]T, len(v)+1)
+	copy(out, v)
+	out[len(v)] = x
+	return out
+}
 
 // Seeds candidate non-`!dyn` indirect-calling functions whose only dynamic calls target unshadowed parameters
 // (a function passing an unchecked `'dyn` value to an effect-typed callback parameter never qualifies).
@@ -975,6 +984,39 @@ func xaUqConsumeAny(val any, env any, dead any, fn any) any {
 	}
 }
 
+// True when `base` is one of the six vector container bases produced by the family-polymorphic `vec-*` builtins.
+func xaUqVecxBaseP(base any) any {
+	return xaStrIn(base, "vec", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
+}
+
+// Exact vector family base of a polymorphic `vec-*` call's first argument when it is a `!T`/`&T` variable, else `"!vecx"`.
+func xaUqVecxResBase(args any, env any) any {
+	if (pairp(args) && symbolp(alHead(args))) {
+		hit := xaAvlGet(alStr(alHead(args)), xaUqEnvVars(env))
+		if (hit == nil) {
+			return "!vecx"
+		} else {
+			slot := nth(0, alTail(hit))
+			b := func() any {
+				if stringp(slot) {
+					return slot
+				} else if alTruthy(xaBorSlotP(slot)) {
+					return nth(1, slot)
+				} else {
+					return nil
+				}
+			}()
+			if (stringp(b) && alTruthy(xaUqVecxBaseP(b))) {
+				return b
+			} else {
+				return "!vecx"
+			}
+		}
+	} else {
+		return "!vecx"
+	}
+}
+
 // Requires a value to be an unconsumed unique handle matching `want` (or `"!any"`), consuming `'uvar` and
 // verifying container base type.
 func xaUqConsumeToUniq(val any, want any, msg any, env any, dead any) any {
@@ -998,6 +1040,8 @@ func xaUqConsumeToUniq(val any, want any, msg any, env any, dead any) any {
 		ubase := nth(1, val)
 		if (alEqual(want, "!any") || alEqual(ubase, want)) {
 			return alCons(val, dead)
+		} else if (alEqual(ubase, "!vecx") && alTruthy(xaUqVecxBaseP(want))) {
+			return alCons([]any{alSym("ufresh"), want}, dead)
 		} else {
 			panic(alCat(msg, alCat(" (expected !", alCat(want, alCat(", got !", alCat(ubase, ")"))))))
 		}
@@ -1020,9 +1064,18 @@ func xaUqJoinVals(v1 any, v2 any) any {
 	} else if (pairp(v1) &&
 		pairp(v2) &&
 		alEq(alHead(v1), alSym("ufresh")) &&
-		alEq(alHead(v2), alSym("ufresh")) &&
-		alEqual(nth(1, v1), nth(1, v2))) {
-		return v1
+		alEq(alHead(v2), alSym("ufresh"))) {
+		b1 := nth(1, v1)
+		b2 := nth(1, v2)
+		if alEqual(b1, b2) {
+			return v1
+		} else if (alEqual(b1, "!vecx") && alTruthy(xaUqVecxBaseP(b2))) {
+			return v2
+		} else if (alEqual(b2, "!vecx") && alTruthy(xaUqVecxBaseP(b1))) {
+			return v1
+		} else {
+			return alSym("shared")
+		}
 	} else {
 		return alSym("shared")
 	}
@@ -1128,25 +1181,37 @@ func xaUqFreshProdType(hn any, argc any) any {
 		(alEqual(argc, 2) &&
 			alTruthy(xaStrIn(hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")))) {
 		return "u8-vec"
+	} else if ((alEqual(argc, 2) && alTruthy(xaStrIn(hn, "vec-append", "vec-push", "vec-take", "vec-drop"))) ||
+		(alEqual(argc, 3) && alEqual(hn, "vec-sub")) ||
+		(alEqual(argc, 1) && alEqual(hn, "vec-tail"))) {
+		return "!vecx"
 	} else {
 		return nil
 	}
 }
 
-// Recognizes fresh-allocating SIMD builtins that only borrow their input vectors read-only.
+// Recognizes fresh-allocating vector/SIMD builtins that only borrow all their input arguments read-only.
 func xaUqFreshRoP(hn any, argc any) any {
-	return alAnd(
-		alEqual(argc, 2),
+	return alOr(
+		alAnd(
+			alEqual(argc, 2),
+			func() any {
+				return xaStrIn(
+					hn,
+					"f64-vec-add",
+					"f64-vec-mul",
+					"f64-vec-scale",
+					"f32-vec-add",
+					"f32-vec-scale",
+					"i32-vec-add",
+					"vec-append",
+					"vec-take",
+					"vec-drop",
+				)
+			},
+		),
 		func() any {
-			return xaStrIn(
-				hn,
-				"f64-vec-add",
-				"f64-vec-mul",
-				"f64-vec-scale",
-				"f32-vec-add",
-				"f32-vec-scale",
-				"i32-vec-add",
-			)
+			return ((alEqual(argc, 3) && alEqual(hn, "vec-sub")) || (alEqual(argc, 1) && alEqual(hn, "vec-tail")))
 		},
 	)
 }
@@ -1875,6 +1940,24 @@ func xaUqEvalRoArgs(args any, env any, dead any, uid any, kstk any, state any) a
 	)
 }
 
+// Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only, treats the pushed element `x` as a storing
+// position (rejecting `&T` borrows and consuming `!T` owners), guards `v` against sibling consumption, and returns fresh.
+func xaUqEvalVecPush(bhn any, args any, env any, dead any, uid any, kstk any, state any) any {
+	roArg := []any{nth(0, args)}
+	bs := xaUqCollectRoBorrows(roArg, env, nil)
+	rbase := xaUqVecxResBase(args, env)
+	k1 := alCons([]any{alSym("ret-fresh"), rbase}, kstk)
+	k2 := func() any { if (bs == nil) { return k1 }; return alCons([]any{alSym("chk-borrows"), bs}, k1) }()
+	return xaUqEvalRoArgsLoop(
+		roArg,
+		env,
+		dead,
+		uid,
+		alCons([]any{alSym("call-arg"), nil, []any{nth(1, args)}, 1, nil, bhn, env}, k2),
+		state,
+	)
+}
+
 // Call dispatcher for the uniqueness checker handling parallel ops, user fns with `!T` params/returns,
 // read-only borrows, updaters, and fresh constructors.
 func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kstk any, state any) any {
@@ -2002,6 +2085,8 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 							alCons([]any{alSym("vmk-init"), nth(1, args), env}, kstk),
 							state,
 						)
+					} else if (alEqual(argc, 2) && alEqual(bhn, "vec-push")) {
+						return xaUqEvalVecPush(bhn, args, env, dead, uid, kstk, state)
 					} else if alTruthy(xaUqApplyVecP(bhn, args, env, state)) {
 						return xaUqEvalFnArgs(
 							args,
@@ -2031,8 +2116,9 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 						} else {
 							fprod := xaUqFreshProdType(bhn, argc)
 							if (!(fprod == nil)) {
+								rbase := func() any { if alEqual(fprod, "!vecx") { return xaUqVecxResBase(args, env) }; return fprod }()
 								if alTruthy(xaUqFreshRoP(bhn, argc)) {
-									return xaUqEvalRoArgs(args, env, dead, uid, alCons([]any{alSym("ret-fresh"), fprod}, kstk), state)
+									return xaUqEvalRoArgs(args, env, dead, uid, alCons([]any{alSym("ret-fresh"), rbase}, kstk), state)
 								} else {
 									return xaUqEvalFnArgs(
 										args,
@@ -2042,7 +2128,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 										env,
 										dead,
 										uid,
-										alCons([]any{alSym("ret-fresh"), fprod}, kstk),
+										alCons([]any{alSym("ret-fresh"), rbase}, kstk),
 										state,
 									)
 								}

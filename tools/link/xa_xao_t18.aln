@@ -278,9 +278,9 @@
 
 ;;; ---- Pillar B: t18 marker, trait2/impl2 effect slots
 
-;; True for the two exact XIF1 feature markers accepted by the Wave-T18 linker: t15 and t18.
+;; True for the exact XIF1 feature markers accepted by the Wave-T21 linker: t15, t18, and t21.
 (def xal-t18-feat-marker-p ((m str)) -> bool
-  (or (equal m "(__xa_xif_feat \"t15\")") (equal m "(__xa_xif_feat \"t18\")")))
+  (or (equal m "(__xa_xif_feat \"t15\")") (equal m "(__xa_xif_feat \"t18\")") (equal m "(__xa_xif_feat \"t21\")")))
 
 ;; Whitelist of valid capability base names, mirroring `xa-cap-name-valid-p` in src/xa_comp_mac_struct.aln.
 (def xal-t18-cap-base-p ((low str)) -> bool

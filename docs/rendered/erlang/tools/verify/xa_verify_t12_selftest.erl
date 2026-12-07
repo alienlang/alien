@@ -407,7 +407,7 @@ xan_st_t12_sym_polyvec_refine() ->
             end;
         false -> nil
     end,
-    xan_st_report(
+    case al_truthy(xan_st_report(
         "t12-sym-polyvec-refine",
         Ok,
         case (not al_truthy(al_car(Gr))) of
@@ -438,7 +438,11 @@ xan_st_t12_sym_polyvec_refine() ->
                 end
             end
         end
-    ).
+    )) of
+        true ->
+            xan_st_t21c_vecn();
+        false -> nil
+    end.
 
 %% Alien semantics helpers
 

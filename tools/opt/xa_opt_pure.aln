@@ -53,6 +53,12 @@
     (length t)
     (string-length t)
     (vec-len t)
+    (vec-append t)
+    (vec-push t)
+    (vec-sub t)
+    (vec-take t)
+    (vec-drop t)
+    (vec-tail t)
     (map-len t)
     (map-get-or t)
     (get-or t)
@@ -458,31 +464,17 @@
 (def- xao-valid-vec-len-p (x) -> bool
   (and (numberp x) (not (f64p x)) (>= x 0) (<= x 1048576)))
 
-;; Wave-T12 #5: a vector length slot is either today's literal index or a symbolic length variable bound by the
-;; enclosing generic header (`tpset`) or by an alias substitution; a free length symbol stays rejected.
+;; Wave-T12 #5 / Wave-T21 Pillar C: a vector length slot is a literal, header length variable, or bounded linear length expression.
 (def- xao-vec-len-ctx-p (x tpset subst (depth i64)) -> bool
-  (cond
-    ((xao-valid-vec-len-p x) t)
-    ((or (fx>= depth 32) (not (xao-non-nil-sym-p x))) nil)
-    (t
-     (let ((s (string-downcase (str x))))
-       (cond
-         ((and (not (null subst)) (has subst s))
-          (let ((bnd (get subst s)))
-            (xao-vec-len-ctx-p (at bnd 0) tpset (at bnd 1) (fx+ depth 1))))
-         ((and (not (null tpset)) (has tpset s)) t)
-         (t nil))))))
+  (xao-t21-vec-len-ctx-p x tpset subst depth))
 
-;; A SYMBOLIC length index is only meaningful at the top level of a parameter or return type, where the enclosing
-;; generic header binds it; a literal index keeps its existing freedom, including nested container positions.
+;; Position legality for a vector length slot (compound lengths allowed at top-level, `(? ...)`, and `fn`; atomic in record fields).
 (def- xao-vec-len-pos-ok-p (x intarg) -> bool
-  (or (null intarg) (xao-valid-vec-len-p x)))
+  (xao-t21-len-pos-ok-p x intarg))
 
-;; One header binder is either the element type or the length of a vector type, never both, so `(vec N N)` is
-;; malformed and the def carrying it is kept verbatim.
+;; One header binder is either the element type or a length variable of a vector type, never both.
 (def- xao-vec-elem-len-clash-p (elem lenx) -> bool
-  (and (xao-non-nil-sym-p elem) (xao-non-nil-sym-p lenx)
-       (equal (string-downcase (str elem)) (string-downcase (str lenx)))))
+  (xao-t21-len-mentions-p elem lenx))
 
 ;; Record a header binder occurrence; only names bound by the enclosing generic header matter, since a free symbol
 ;; is rejected elsewhere.
@@ -497,13 +489,9 @@
     (xao-tyuse-resolve (get subst (string-downcase (str ty))) subst (fx+ depth 1))
     ty))
 
-;; Score a vector length slot: resolve it through the substitution first, so `(VN n)` expanding to `(i64-vec n)`
-;; counts `n` as a length use.
+;; Score a vector length slot (atomic or compound linear expression), resolving through alias substitutions.
 (def- xao-tyuse-len-note (x subst tpset lset)
-  (let ((r (xao-tyuse-resolve x subst 0)))
-    (if (xao-non-nil-sym-p r)
-      (xao-tyuse-note (string-downcase (str r)) tpset lset)
-      lset)))
+  (xao-t21-tyuse-len-note x subst tpset lset))
 
 ;; Queue every argument of an applied type for scanning in the enclosing substitution scope.
 (def- xao-tyuse-push (args subst (depth i64) stk)
@@ -545,10 +533,10 @@
                  (entry (if (and (not (null aliases)) (has aliases s)) (get aliases s) nil)))
             (cond
               ((equal s "quote") (xao-tyuse-loop rem tpset aliases (fx- fuel 1) lset eset))
-              ((and (or (equal s "vec") (equal s "!vec")) (fx= argc 2))
+              ((and (or (equal s "vec") (equal s "!vec") (equal s "&vec")) (fx= argc 2))
                (xao-tyuse-loop (cons (vec (car args) subst depth) rem) tpset aliases (fx- fuel 1)
                  (xao-tyuse-len-note (cadr args) subst tpset lset) eset))
-              ((and (or (xao-typed-vec-ctor-p s) (xao-uniq-typed-vec-ctor-p s)) (fx= argc 1))
+              ((and (xao-t21-any-packed-vec-ctor-p s) (fx= argc 1))
                (xao-tyuse-loop rem tpset aliases (fx- fuel 1)
                  (xao-tyuse-len-note (car args) subst tpset lset) eset))
               ((and (not (null entry)) (eq (at entry 0) 'alias) (fx< depth 24)
@@ -713,12 +701,12 @@
 
 ;; Recognize built-in parameterized type constructors including length-indexed typed vectors.
 (def xao-builtin-type-ctor-p (s)
-  (or (equal s "vec") (equal s "!vec") (equal s "list") (equal s "pvec")
+  (or (equal s "vec") (equal s "!vec") (equal s "&vec") (equal s "list") (equal s "pvec")
       (equal s "map") (equal s "!map") (equal s "pair")
       (equal s "values") (equal s "fn") (equal s "struct")
       (equal s "?") (equal s "tuple") (equal s "future")
       (equal s "pid") (equal s "or")
-      (xao-typed-vec-ctor-p s) (xao-uniq-typed-vec-ctor-p s)))
+      (xao-t21-any-packed-vec-ctor-p s)))
 
 ;; Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset [ctors])` vector.
 (def xao-tctx-epset (tctx)
@@ -1061,6 +1049,8 @@
          ((and (eq intarg 'uarg) (xao-valid-fn-eff-spec-ctx-p expr epset subst depth))
           (xao-type-expr-loop-eff-ctx rem tpset epset allow-user aliases))
          (t nil)))
+      ((and (null intarg) (or (equal s "&vec") (xao-t21-bor-typed-vec-ctor-p s)))
+       (xao-type-expr-loop-eff-ctx rem tpset epset allow-user aliases))
       ((xao-builtin-type-name-p s)
        (if (or (equal s "values") (equal s "struct") (equal s "t") (equal s "nil")
                (equal s "?") (equal s "tuple") (equal s "or"))
@@ -1119,7 +1109,7 @@
             (xao-refine-type-form-p expr cur-al visiting)
             (xao-refine-preds-strict-p (cddr expr)))
        (xao-type-expr-loop-eff-ctx (cons (vec hd intarg subst visiting depth cur-al) rem) tpset epset allow-user aliases))
-      ((equal s "!vec")
+      ((or (equal s "!vec") (equal s "&vec"))
        (cond
          ((and (null intarg) (fx= argc 1))
           (xao-type-expr-loop-eff-ctx (xao-push-targs-ctx-al (reverse args) t subst visiting depth cur-al rem) tpset epset allow-user aliases))
@@ -1131,7 +1121,7 @@
        (if (and (null intarg) (fx= argc 2))
          (xao-type-expr-loop-eff-ctx (xao-push-targs-ctx-al (reverse args) t subst visiting depth cur-al rem) tpset epset allow-user aliases)
          nil))
-      ((xao-uniq-typed-vec-ctor-p s)
+      ((or (xao-uniq-typed-vec-ctor-p s) (xao-t21-bor-typed-vec-ctor-p s))
        (if (and (null intarg) (fx= argc 1) (xao-vec-len-ctx-p (car args) tpset subst 0))
          (xao-type-expr-loop-eff-ctx rem tpset epset allow-user aliases)
          nil))
@@ -1152,7 +1142,7 @@
       ((or (equal s "list") (equal s "pvec")
            (equal s "?") (equal s "future") (equal s "pid"))
        (if (fx= argc 1)
-         (xao-type-expr-loop-eff-ctx (xao-push-targs-ctx-al (reverse args) t subst visiting depth cur-al rem) tpset epset allow-user aliases)
+         (xao-type-expr-loop-eff-ctx (xao-push-targs-ctx-al (reverse args) (if (and (equal s "?") (null intarg)) 'opt t) subst visiting depth cur-al rem) tpset epset allow-user aliases)
          nil))
       ((equal s "or")
        (if (and (fx>= argc 2)
@@ -1183,14 +1173,14 @@
        (cond
          ((and (fx= argc 2) (xao-proper-list-p (car args)))
           (xao-type-expr-loop-eff-ctx
-            (xao-push-targs-ctx-al (reverse (car args)) t subst visiting depth cur-al
-              (cons (vec (cadr args) t subst visiting depth cur-al) rem))
+            (xao-push-targs-ctx-al (reverse (car args)) (if (null intarg) 'fn t) subst visiting depth cur-al
+              (cons (vec (cadr args) (if (null intarg) 'fn t) subst visiting depth cur-al) rem))
             tpset epset allow-user aliases))
          ((and (fx= argc 3) (xao-proper-list-p (car args))
                (xao-valid-fn-eff-spec-ctx-p (nth 2 args) epset subst depth))
           (xao-type-expr-loop-eff-ctx
-            (xao-push-targs-ctx-al (reverse (car args)) t subst visiting depth cur-al
-              (cons (vec (cadr args) t subst visiting depth cur-al) rem))
+            (xao-push-targs-ctx-al (reverse (car args)) (if (null intarg) 'fn t) subst visiting depth cur-al
+              (cons (vec (cadr args) (if (null intarg) 'fn t) subst visiting depth cur-al) rem))
             tpset epset allow-user aliases))
          (t nil)))
       ((and (xao-refine-type-pos-p intarg)
@@ -1603,11 +1593,11 @@
            (cond
              ((equal hs "or")
               (xao-or-looks-like-pred-loop (xao-append-fast (cdr e) rem) val-env))
-             ((and (or (xao-typed-vec-ctor-p hs) (xao-uniq-typed-vec-ctor-p hs))
+             ((and (xao-t21-any-packed-vec-ctor-p hs)
                    (not (and (not (null val-env)) (eq (get-or val-env hd nil) t))))
               (xao-or-looks-like-pred-loop rem val-env))
-             ((and (or (equal hs "vec") (equal hs "!vec"))
-                   (xao-list-len-eq (cdr e) 2) (xao-valid-vec-len-p (nth 2 e)))
+             ((and (or (equal hs "vec") (equal hs "!vec") (equal hs "&vec"))
+                   (xao-list-len-eq (cdr e) 2) (xao-t21-len-shape-p (nth 2 e)))
               (xao-or-looks-like-pred-loop (cons (cadr e) rem) val-env))
              ((xao-sym-lit-type-p e)
               (xao-or-looks-like-pred-loop rem val-env))
@@ -1714,11 +1704,13 @@
              ((or (equal ts "values") (equal ts "fn") (equal ts "struct")
                   (equal ts "?") (equal ts "tuple") (equal ts "or") (xao-t15-rec-head-p t0))
               (cons rawret nil))
-             ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
+             ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec") (equal ts "&vec")
                   (equal ts "future") (equal ts "pid"))
               (if (xao-ret-is-pred-with-p p0 tpset epset val-env)
                 (cons t0 p0)
                 (cons rawret nil)))
+             ((and (xao-t21-any-packed-vec-ctor-p ts) (xao-t21-len-head-p p0 tpset epset))
+              (cons rawret nil))
              ((or (xao-sym-bang-p t0)
                   (xao-builtin-type-name-p ts)
                   (and (not (null tpset)) (has tpset ts)))

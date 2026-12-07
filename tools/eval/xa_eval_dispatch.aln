@@ -47,6 +47,8 @@
     (try-parse-lisp (xae-b-try-parse-lisp arg-vals genv))
     (xa-std-parse-lisp-try (xae-b-xa-std-parse-lisp-try arg-vals genv))
     (futurep (xae-b-futurep arg-vals genv))
+    ((vec-append vec-push vec-sub vec-take vec-drop vec-tail)
+     (xae-t21-dispatch bname arg-vals genv))
     (ffi-null-ptr
      (xae-arity0 arg-vals "ffi-null-ptr")
      0)
@@ -424,7 +426,7 @@
                  ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize!
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
-    (vec (xae-word-reg-builtins m2) 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil
+    (vec (xae-t21-reg-builtins (xae-word-reg-builtins m2)) 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil
          (xae-caps-all))))
 
 ;; Removes a list of keys from a map (used to strip impure builtins from macro environments).

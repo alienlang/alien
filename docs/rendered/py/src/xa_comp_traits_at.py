@@ -1354,7 +1354,7 @@ def xa_trmp_valid_binds_p(bs):
     else:
         return None
 
-# Tests whether an interface record is a well-formed meta2 record or the Wave-T15 feature marker.
+# Tests whether an interface record is a well-formed meta2 record or an accepted XIF1 feature marker.
 def xa_trmp_valid_meta_p(m):
     h = string_downcase(str(head(m)))
     if al_equal(h, "__xa_trait_meta2"):
@@ -1363,7 +1363,7 @@ def xa_trmp_valid_meta_p(m):
         return xa_trmp_valid_impl2_p(m)
     elif al_equal(h, "__xa_xif_feat"):
         return (
-            (xa_str_in(nth(1, m), "t15", "t18") if al_equal(xa_list_len(m), 2) else None)
+            (xa_str_in(nth(1, m), "t15", "t18", "t21") if al_equal(xa_list_len(m), 2) else None)
             if al_truthy(xa_proper_list_p(m))
             else None
         )

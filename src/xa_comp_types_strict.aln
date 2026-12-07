@@ -999,7 +999,9 @@
                      t))
               (_sl0 (if (pairp args_orig) (xa-gtyp-chk-strict-lam-args (list (car args_orig)) nil state dyn) t))
               (rem-orig (if (pairp args_orig) (cdr args_orig) nil))
-              (r (if strict-pid
+              (r
+                (cond
+                  (strict-pid
                    (let ((ap (xa-gtyp-apply-args ft0 (cdr arg_vals) rem-orig env state dyn)))
                      (if (nth 3 ap)
                        (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap))
@@ -1014,8 +1016,11 @@
                                                  (xa-gtyp-fmt-eval tl (car dyn) nil)))))))
                                      t))
                               (dyn1 (xa-gtyp-chk-apply-claims (cdr arg_vals) rem-orig (nth 1 ft0) env state (nth 2 ap))))
-                         (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state dyn1))))
+                         (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state dyn1)))))
+                  ((xa-vlu-type-has-vn-p ft0 (car dyn))
+                   (xa-vlu-apply-vn hn ft0 args_orig arg_vals env state dyn))
+                  (t
                    (let ((dyn1 (xa-gtyp-chk-apply-claims (cdr arg_vals) rem-orig (nth 1 ft0) env state dyn)))
-                     (xa-gtyp-call-fn-type hn ft0 (nth 1 ft0) nil env state dyn1)))))
+                     (xa-gtyp-call-fn-type hn ft0 (nth 1 ft0) nil env state dyn1))))))
          (if (equal hn "spawn") (cons "pid" (cdr r)) r)))
       (t nil))))

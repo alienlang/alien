@@ -1967,7 +1967,7 @@ pub fn xar_render_kotlin_program_full(forms0: Val, annotate: Val, cases: Val, do
         let env0 = xar_kt_env_seed_top_defs(forms, xar_kt_env_empty(stbl), stbl);
         let banner = xar_kt_render_banner(stats);
         let body = xar_kt_render_top_loop(forms, stbl, annotate, env0, docs, "t:", 0, 0, None);
-        let out = xar_go_fix_utf8(concat(banner, body));
+        let out = xar_go_fix_utf8(concat(banner, xar_t21_kotlin_prelude(body), body));
         vec![out, al_at(stats, 0), al_at(stats, 1), al_at(stats, 2), xar_count_lines(out)]
     };
     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))

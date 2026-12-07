@@ -258,7 +258,7 @@
 (def xa-air-l-dual-wrapper (d cmod)
   (let* ((call (list (cons (string-to-symbol (xa-air-l-dual-wname (nth 0 d))) (xa-air-l-dual-syms (nth 9 d) nil))))
          (sgi (if (fx> (xa-list-len d) 12) (nth 12 d) nil))
-         (body (if (null sgi) call (xa-air-l-cw-rewrap-body (list call (nth 1 sgi) (nth 2 sgi) (nth 3 sgi)) nil cmod))))
+         (body (if (null sgi) call (xa-air-l-cw-rewrap-body (list call (nth 1 sgi) (nth 2 sgi) (nth 3 sgi) (nth 4 sgi)) nil cmod))))
     (xa-dws-def-keep d (list (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) body nil (nth 6 d) nil (nth 8 d) (nth 9 d) nil nil))))
 
 ;; Symbols of parameter names, in order.

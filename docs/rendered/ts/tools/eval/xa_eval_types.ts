@@ -369,7 +369,7 @@ export function xaeValidateTypeExpr(texpr: unknown, smap: unknown, tpset: unknow
         if ((n === 1n)) {
           return xaeValidateTypeExpr(head(args), smap, tpset, effset, true, null);
         } else if (al_truthy(xaeVecLenFormP(args, n, "!vec"))) {
-          xaeT12ChkLenvarScope(head(tail(args)), tpset, texpr);
+          xaeT21ChkLenScope(head(tail(args)), tpset, texpr);
           return xaeValidateTypeExpr(head(args), smap, tpset, effset, true, null);
         } else {
           return xaeRaise("Type error: !vec expects 1 type argument");
@@ -382,7 +382,7 @@ export function xaeValidateTypeExpr(texpr: unknown, smap: unknown, tpset: unknow
         }
       } else if ((al_truthy(isb) && al_truthy(xaeTypedVecHeadP(s)))) {
         if (al_truthy(xaeTypedVecLenFormP(args, n, ("!" + s)))) {
-          return xaeT12ChkLenvarScope(head(args), tpset, texpr);
+          return xaeT21ChkLenScope(head(args), tpset, texpr);
         } else {
           return xaeRaise(("Type error: uniqueness annotation !" + s + " cannot be parameterized"));
         }
@@ -392,14 +392,14 @@ export function xaeValidateTypeExpr(texpr: unknown, smap: unknown, tpset: unknow
         if ((n === 1n)) {
           return xaeValidateTypeExpr(head(args), smap, tpset, effset, true, null);
         } else if (al_truthy(xaeVecLenFormP(args, n, "vec"))) {
-          xaeT12ChkLenvarScope(head(tail(args)), tpset, texpr);
+          xaeT21ChkLenScope(head(tail(args)), tpset, texpr);
           return xaeValidateTypeExpr(head(args), smap, tpset, effset, true, null);
         } else {
           return xaeRaise("Type error: vec expects 1 type argument");
         }
       } else if (al_truthy(xaeTypedVecHeadP(s))) {
         if (al_truthy(xaeTypedVecLenFormP(args, n, s))) {
-          return xaeT12ChkLenvarScope(head(args), tpset, texpr);
+          return xaeT21ChkLenScope(head(args), tpset, texpr);
         } else {
           return xaeRaise(("Type error: type " + s + " expects 0 type arguments, got " + al_str(n)));
         }
@@ -2097,6 +2097,8 @@ export function xaeNormType(typ0: unknown, tpset: unknown, smap: unknown): unkno
       const as = tail(typ);
       if ((!(xaeProperListLenLoop(as, 0n) === 2n))) {
         return "vec";
+      } else if (pairp(head(tail(as)))) {
+        return xaeT21NormVecLen("vec", head(tail(as)));
       } else if (al_truthy(xaeT12LenSymP(head(tail(as))))) {
         return xaeT12LenvarPt("vec", head(tail(as)));
       } else if (al_truthy(xaeVecLenOkP(head(tail(as))))) {
@@ -2108,6 +2110,8 @@ export function xaeNormType(typ0: unknown, tpset: unknown, smap: unknown): unkno
       const as = tail(typ);
       if ((!(xaeProperListLenLoop(as, 0n) === 1n))) {
         return hs;
+      } else if (pairp(head(as))) {
+        return xaeT21NormVecLen(hs, head(as));
       } else if (al_truthy(xaeT12LenSymP(head(as)))) {
         return xaeT12LenvarPt(hs, head(as));
       } else if (al_truthy(xaeVecLenOkP(head(as)))) {
@@ -2312,6 +2316,8 @@ export function xaeTypeExpectedName(pt: unknown): string {
     return ("(? (" + xaeTypeExpectedName(tail(pt)) + "))");
   } else if (pairp(pt)) {
     return al_str(head(pt));
+  } else if (al_truthy(xaeT21VlinPtP(pt))) {
+    return xaeT21VlinPtName(pt);
   } else if (al_truthy(xaeStrPfxP(pt, "vecn:"))) {
     return ("(vec _ " + al_sub(pt, 5n, al_len(pt)) + ")");
   } else if (al_truthy(xaeStrPfxP(pt, "f64vn:"))) {
@@ -2345,7 +2351,9 @@ export function xaeTypeExpectedName(pt: unknown): string {
 
 /** Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, tuple, future, optional, and i64 checks. */
 export function xaeTypeOkP(pt: unknown, v: unknown, smap: unknown): unknown {
-  if (al_equal(pt, 0n)) {
+  if (al_truthy(xaeT21RetPtP(pt))) {
+    return xaeT21RetOkP(pt, v);
+  } else if (al_equal(pt, 0n)) {
     return true;
   } else if (al_equal(pt, "any")) {
     return true;
@@ -2454,6 +2462,8 @@ export function xaeTypeOkP(pt: unknown, v: unknown, smap: unknown): unknown {
     return al_bool((v instanceof Float64Array));
   } else if (al_equal(pt, "i64raw")) {
     return xaeFix64p(v);
+  } else if (al_truthy(xaeT21VlinPtP(pt))) {
+    return xaeT21VlinKindOkP(pt, v);
   } else if (al_truthy(xaeStrPfxP(pt, "vecn:"))) {
     const n = xaeParseUintLoop(pt, 5n, al_len(pt), 0n);
     return ((n >= 0n) ? (al_truthy(xaePlainVecP(v)) ? al_bool((al_len(v) === n)) : null) : null);

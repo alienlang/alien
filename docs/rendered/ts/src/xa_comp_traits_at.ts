@@ -1602,7 +1602,7 @@ export function xaTrmpValidBindsP(bs: unknown): unknown {
   }
 }
 
-/** Tests whether an interface record is a well-formed meta2 record or the Wave-T15 feature marker. */
+/** Tests whether an interface record is a well-formed meta2 record or an accepted XIF1 feature marker. */
 export function xaTrmpValidMetaP(m: unknown): unknown {
   const h = stringDowncase(al_str(head(m)));
   if (al_equal(h, "__xa_trait_meta2")) {
@@ -1612,7 +1612,7 @@ export function xaTrmpValidMetaP(m: unknown): unknown {
   } else if (al_equal(h, "__xa_xif_feat")) {
     return (
       al_truthy(xaProperListP(m))
-        ? (al_equal(xaListLen(m), 2n) ? xaStrIn(nth(1n, m), "t15", "t18") : null)
+        ? (al_equal(xaListLen(m), 2n) ? xaStrIn(nth(1n, m), "t15", "t18", "t21") : null)
         : null
     );
   } else {

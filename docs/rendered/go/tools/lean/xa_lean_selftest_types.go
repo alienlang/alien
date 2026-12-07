@@ -1357,7 +1357,7 @@ func xalStT9bExtractNegs() any {
 		"(def bad-v14 ((v (i64-vec n))) -> i64 0)",
 		"(def bad-v15 ((v (i64-vec \"4\"))) -> i64 0)",
 		"(def bad-v16 ((v (i64-vec (4)))) -> i64 0)",
-		"(def bad-v17 ((v (vec i64 (+ 2 2)))) -> i64 0)",
+		"(def bad-v17 ((v (vec i64 (/ 4 2)))) -> i64 0)",
 		"(def bad-v18 ((v (i64-vec nil))) -> i64 0)",
 		"(def bad-v19 ((v (i64-vec t))) -> i64 0)",
 		"(def bad-v20 ((v (i64-vec))) -> i64 0)",
@@ -2670,6 +2670,7 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 		k33 := xalStFinishT18a(leanBin, tmpDir, xalStPrepT18a(leanBin, tmpDir, usePre), nil, usePre)
 		k34 := xalStFinishT18b(leanBin, tmpDir, xalStPrepT18b(leanBin, tmpDir, usePre), nil, usePre)
 		k35 := xalStFinishT21(leanBin, tmpDir, xalStPrepT21(leanBin, tmpDir, usePre), nil, usePre)
+		k36 := xalStFinishT21c(leanBin, tmpDir, xalStPrepT21c(leanBin, tmpDir, usePre), nil, usePre)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -2769,7 +2770,12 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 																																																																		return alAnd(
 																																																																			k32,
 																																																																			func() any {
-																																																																				return alAnd(k33, func() any { return alAnd(k34, func() any { return k35 }) })
+																																																																				return alAnd(
+																																																																					k33,
+																																																																					func() any {
+																																																																						return alAnd(k34, func() any { return alAnd(k35, func() any { return k36 }) })
+																																																																					},
+																																																																				)
 																																																																			},
 																																																																		)
 																																																																	},
@@ -2895,6 +2901,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		p33 := xalStPrepT18a(leanBin, tmpDir, true)
 		p34 := xalStPrepT18b(leanBin, tmpDir, true)
 		p35 := xalStPrepT21(leanBin, tmpDir, true)
+		p36 := xalStPrepT21c(leanBin, tmpDir, true)
 		jobs := xalStCollectJobs(
 			[]any{
 				p9,
@@ -2914,6 +2921,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 				p33,
 				p34,
 				p35,
+				p36,
 				p15,
 				p4,
 				p7,
@@ -2965,6 +2973,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		k33 := xalStFinishT18a(leanBin, tmpDir, p33, resMap, true)
 		k34 := xalStFinishT18b(leanBin, tmpDir, p34, resMap, true)
 		k35 := xalStFinishT21(leanBin, tmpDir, p35, resMap, true)
+		k36 := xalStFinishT21c(leanBin, tmpDir, p36, resMap, true)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -3064,7 +3073,12 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 																																																																		return alAnd(
 																																																																			k32,
 																																																																			func() any {
-																																																																				return alAnd(k33, func() any { return alAnd(k34, func() any { return k35 }) })
+																																																																				return alAnd(
+																																																																					k33,
+																																																																					func() any {
+																																																																						return alAnd(k34, func() any { return alAnd(k35, func() any { return k36 }) })
+																																																																					},
+																																																																				)
 																																																																			},
 																																																																		)
 																																																																	},

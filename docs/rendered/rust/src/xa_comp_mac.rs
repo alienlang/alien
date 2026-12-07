@@ -1647,7 +1647,7 @@ pub fn xa_builtin_info_s(name: Val) -> Val {
     }
 }
 
-/// Builtin table partition (`v*`): boxed polymorphic vector primitives.
+/// Builtin table partition (`v*`): boxed polymorphic vector primitives and family-polymorphic vector ops.
 pub fn xa_builtin_info_v(name: Val) -> Val {
     if (name == "vec") {
         vec![-1, "rt_b_vec", "rt_clo_vec"]
@@ -1659,6 +1659,18 @@ pub fn xa_builtin_info_v(name: Val) -> Val {
         vec![1, "rt_b_vec_len", "rt_clo_vec_len"]
     } else if (name == "vecp") {
         vec![1, "rt_b_vecp", "rt_clo_vecp"]
+    } else if (name == "vec-append") {
+        vec![2, "rt_b_vecx_append", "rt_clo_vecx_append"]
+    } else if (name == "vec-push") {
+        vec![2, "rt_b_vecx_push", "rt_clo_vecx_push"]
+    } else if (name == "vec-sub") {
+        vec![3, "rt_b_vecx_sub", "rt_clo_vecx_sub"]
+    } else if (name == "vec-take") {
+        vec![2, "rt_b_vecx_take", "rt_clo_vecx_take"]
+    } else if (name == "vec-drop") {
+        vec![2, "rt_b_vecx_drop", "rt_clo_vecx_drop"]
+    } else if (name == "vec-tail") {
+        vec![1, "rt_b_vecx_tail", "rt_clo_vecx_tail"]
     } else {
         xa_word_builtin_info(name)
     }
@@ -3162,6 +3174,7 @@ pub fn xa_norm_type_validate_app(expr: Val, intarg: Val, rem: Val, stbl: Val, is
 pub fn xa_norm_type_validate_rec(expr: Val, intarg: Val, rem: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val, partial: Val, pending: Val) -> Val {
     let pr = xa_rec_parse(expr);
     let rv = xa_rec_p_row(pr);
+    let _l = xa_vlin_check_record_fields(xa_rec_raw_field_types(expr));
     if ((!intarg.is_none()) && al_truthy(&(xa_rec_unique_p(expr)))) {
         panic!("{}", "Type error: uniqueness annotation ! is only allowed at top level");
     } else if ((!rv.is_none()) &&
@@ -3322,6 +3335,7 @@ pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_all
         let pr = xa_vecn_parse(typ);
         xa_vecn_desc(nth(0, pr), xa_vecn_norm_len(pr, typ, stbl, isstypes, tpset, allow_alltp))
     } else if al_truthy(&(xa_rec_type_p(typ))) {
+        let _l = xa_vlin_check_record_fields(xa_rec_raw_field_types(typ));
         xa_rec_code(typ, vec![stbl, isstypes, tpset, allow_alltp])
     } else if al_truthy(&(xa_type_is_unique_p(typ))) {
         xa_type_unique_base(typ)

@@ -1633,24 +1633,33 @@ xar_t18b_infer_call_ty(Hn, Ts, Idx, Scope) ->
             true -> xar_t18b_elem_type(Hn, al_car(al_cdr(Ts)), Idx, Scope);
             false -> case ((Hn =:= "cdr") andalso (is_list(Ts) andalso Ts =/= [])) of
                 true -> al_car(Ts);
-                false -> case ((Hn =:= "list") andalso (is_list(Ts) andalso Ts =/= []) andalso (not al_null(al_car(Ts)))) of
-                    true -> [list, al_car(Ts)];
-                    false -> case ((Hn =:= "vec") andalso (is_list(Ts) andalso Ts =/= []) andalso (not al_null(al_car(Ts)))) of
-                        true -> [vec, al_car(Ts)];
-                        false -> case ((Hn =:= "+") orelse
-                            (Hn =:= "-") orelse
-                            (Hn =:= "*") orelse
-                            (Hn =:= "fx+") orelse
-                            (Hn =:= "fx-") orelse
-                            (Hn =:= "len")) of
-                            true -> i64;
-                            false -> case ((Hn =:= "cat") orelse (Hn =:= "str") orelse (Hn =:= "sub")) of
-                                true -> str;
-                                false -> case ((Hn =:= "f64+") orelse (Hn =:= "f64-")) of
-                                    true -> f64;
-                                    false -> case ((Hn =:= "=") orelse (Hn =:= "not") orelse (Hn =:= "null")) of
-                                        true -> bool;
-                                        false -> xar_t18b_idx_get(Idx, "ret/", Hn, Scope)
+                false -> case (((Hn =:= "vec-append") orelse
+                        (Hn =:= "vec-push") orelse
+                        (Hn =:= "vec-sub") orelse
+                        (Hn =:= "vec-take") orelse
+                        (Hn =:= "vec-drop") orelse
+                        (Hn =:= "vec-tail")) andalso
+                    (is_list(Ts) andalso Ts =/= [])) of
+                    true -> al_car(Ts);
+                    false -> case ((Hn =:= "list") andalso (is_list(Ts) andalso Ts =/= []) andalso (not al_null(al_car(Ts)))) of
+                        true -> [list, al_car(Ts)];
+                        false -> case ((Hn =:= "vec") andalso (is_list(Ts) andalso Ts =/= []) andalso (not al_null(al_car(Ts)))) of
+                            true -> [vec, al_car(Ts)];
+                            false -> case ((Hn =:= "+") orelse
+                                (Hn =:= "-") orelse
+                                (Hn =:= "*") orelse
+                                (Hn =:= "fx+") orelse
+                                (Hn =:= "fx-") orelse
+                                (Hn =:= "len")) of
+                                true -> i64;
+                                false -> case ((Hn =:= "cat") orelse (Hn =:= "str") orelse (Hn =:= "sub")) of
+                                    true -> str;
+                                    false -> case ((Hn =:= "f64+") orelse (Hn =:= "f64-")) of
+                                        true -> f64;
+                                        false -> case ((Hn =:= "=") orelse (Hn =:= "not") orelse (Hn =:= "null")) of
+                                            true -> bool;
+                                            false -> xar_t18b_idx_get(Idx, "ret/", Hn, Scope)
+                                        end
                                     end
                                 end
                             end

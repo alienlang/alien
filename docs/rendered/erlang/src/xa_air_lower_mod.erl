@@ -912,7 +912,7 @@ xa_air_l_cmod_build_def(Fname, Frec, Cmod, Ftypes, Fncaps, Tfn) ->
                 true -> Body3r;
                 false ->
                     Rp = xa_air_l_cmod_rev_param_types(UseParams, Ptypes, nil, nil),
-                    xa_air_l_cmod_wrap_param_guards_rev(al_car(Rp), al_cdr(Rp), Body3r, Cmod)
+                    xa_vlin_wrap_param_guards(al_car(Rp), al_cdr(Rp), Body3r, Cmod, Rtype)
             end,
             Body = xa_air_l_strip_contracts(Body4),
             Allowbig = xa_air_l_cmod_raw_i64_ctor_p(Fname, Rtype, Obody1, Cmod),
@@ -992,7 +992,7 @@ xa_air_l_cmod_build_def(Fname, Frec, Cmod, Ftypes, Fncaps, Tfn) ->
                                     xa_air_l_cmod_uniq_params(Fname, UseParams, Cmod)
                                 ),
                                 Sgi = case (al_truthy(GuardP) andalso (not al_truthy(TracedP))) of
-                                    true -> [Body3r, UseParams, Ptypes, xa_air_l_cmod_param_descs(UseParams, Ptypes, Cmod, nil)];
+                                    true -> [Body3r, UseParams, Ptypes, xa_air_l_cmod_param_descs(UseParams, Ptypes, Cmod, nil), Rtype];
                                     false -> nil
                                 end,
                                 xa_air_ok(
@@ -3819,7 +3819,7 @@ xa_air_l_cw_rewrap_body(Sgi, Drops, Cmod) ->
         nil,
         nil
     ),
-    xa_air_l_strip_contracts(xa_air_l_cmod_wrap_param_guards_rev(al_car(Rp), al_cdr(Rp), al_nth(0, Sgi), Cmod)).
+    xa_air_l_strip_contracts(xa_vlin_wrap_param_guards(al_car(Rp), al_cdr(Rp), al_nth(0, Sgi), Cmod, al_nth(4, Sgi))).
 
 %% True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.
 xa_air_l_cw_ret_proven_p(Rg, Rc, Bk) ->

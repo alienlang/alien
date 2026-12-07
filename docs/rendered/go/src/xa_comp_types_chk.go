@@ -739,7 +739,15 @@ func xaGtypContAt2(val any, fr any, rem any, state any, dyn any) any {
 	mset := alVecRef(state, 4)
 	pval := xaGtypPrimaryType(val, alHead(dyn))
 	btyp := xaGtypBindValType(vn, pval, bgid, mset, alHead(dyn), state)
-	nenv := xaGtypEnvPutAlias(vn, btyp, rhs0, oenv, mset, cenv)
+	nenv := xaVluEnvBindLen(
+		vn,
+		rhs0,
+		oenv,
+		mset,
+		state,
+		alHead(dyn),
+		xaGtypEnvPutAlias(vn, btyp, rhs0, oenv, mset, cenv),
+	)
 	if (btodo == nil) {
 		return xaGtypEval(bprog, nenv, rem, state, dyn)
 	} else {
@@ -768,7 +776,15 @@ func xaGtypContAt3(val any, fr any, rem any, state any, dyn any) any {
 	mset := alVecRef(state, 4)
 	pval := xaGtypPrimaryType(val, alHead(dyn))
 	btyp := xaGtypBindValType(vn, pval, bgid, mset, alHead(dyn), state)
-	nenv := xaGtypEnvPutAlias(vn, btyp, rhs0, cenv, mset, cenv)
+	nenv := xaVluEnvBindLen(
+		vn,
+		rhs0,
+		cenv,
+		mset,
+		state,
+		alHead(dyn),
+		xaGtypEnvPutAlias(vn, btyp, rhs0, cenv, mset, cenv),
+	)
 	if (btodo == nil) {
 		return xaGtypEval(bprog, nenv, rem, state, dyn)
 	} else {
@@ -948,14 +964,16 @@ func xaGtypChkLetBnds(bnds any, isstar any, oenv any, cenv any, state any, dyn a
 		tb := xaGtypPrimaryType(alHead(er), alHead(alTail(er)))
 		dyn1 := alTail(er)
 		tbind := xaGtypBindValType(vn, tb, bgid, alVecRef(state, 4), alHead(dyn1), state)
-		return xaGtypChkLetBnds(
-			alTail(bnds),
-			isstar,
-			oenv,
-			xaGtypEnvPutAlias(vn, tbind, nth(1, b), evalenv, alVecRef(state, 4), cenv),
+		nenv := xaVluEnvBindLen(
+			vn,
+			nth(1, b),
+			evalenv,
+			alVecRef(state, 4),
 			state,
-			dyn1,
+			alHead(dyn1),
+			xaGtypEnvPutAlias(vn, tbind, nth(1, b), evalenv, alVecRef(state, 4), cenv),
 		)
+		return xaGtypChkLetBnds(alTail(bnds), isstar, oenv, nenv, state, dyn1)
 	}
 }
 
@@ -1640,7 +1658,13 @@ func xaGtypInferRound(names any, funs any, ft2 any, st0 any, hasGen any, msets a
 func xaGtypInferOne(fn any, params any, body any, ptypes any, sktmap any, funs any, ft2 any, st0 any, mset any, grtbl any, wlim any, w any) any {
 	env0 := xaGtypEnvBindParams(params, ptypes, alCons(nil, nil))
 	state := xaGtypMakeState(fn, funs, ft2, st0, mset, grtbl, true, sktmap, wlim)
-	er := xaGtypEval(xaTypLastExpr(body), env0, nil, state, xaGtypInitDyn(st0, wlim, w))
+	er := xaGtypEval(
+		xaTypLastExpr(body),
+		env0,
+		nil,
+		state,
+		xaVluWithFacts(xaGtypInitDyn(st0, wlim, w), ptypes, nil),
+	)
 	w1 := func() any { if (wlim == nil) { return w }; return alTail(alTail(er)) }()
 	inf0 := xaGtypResolveEval(alHead(er), alHead(alTail(er)), nil)
 	inf := func() any {
@@ -2069,7 +2093,11 @@ func xaGtypChkDefunsIdx(names any, funs any, ft2 any, st0 any, hasGen any, gidx 
 			mset := alGet(msets, fn)
 			env0 := xaGtypEnvBindParams(params, ptypes, alCons(nil, nil))
 			state := xaGtypMakeState(fn, funs, ft2, st0, mset, grtbl, nil, sktmap, wlim)
-			dyn0 := xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, nil), state, xaGtypInitDyn(st0, wlim, w))
+			dyn0 := xaGtypChkLoop(
+				xaGtypChkPushSeq(body, env0, ret, nil),
+				state,
+				xaVluWithFacts(xaGtypInitDyn(st0, wlim, w), ptypes, ret),
+			)
 			dyn := xaGtypEffTpDrain(state, dyn0)
 			return xaGtypChkDefunsIdx(
 				alTail(names),

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 167 fns, 0 structs | 28 effectful]
+# [Alien pure view (python) | 180 fns, 0 structs | 28 effectful]
 # effects: sys-exec=2, xa-jit-call=1, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -766,9 +766,8 @@ def xa_xif_params_typed_p(ps):
     else:
         return xa_xif_params_typed_p(tail(ps))
 
-# True for the head of a Wave-T9B length-indexed typed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
-# its `!`-unique spelling. The plain `(vec T N)` form is headed by `vec`, which every caller already treats as
-# a parameterized container.
+# True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
+# its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 def xa_xif_lenvec_head_p(hs):
     return (
         al_equal(hs, "f64-vec") or
@@ -784,7 +783,22 @@ def xa_xif_lenvec_head_p(hs):
                             al_equal(hs, "!f64-vec") or
                             (
                                 al_equal(hs, "!i64-vec") or
-                                (al_equal(hs, "!f32-vec") or (al_equal(hs, "!i32-vec") or al_equal(hs, "!u8-vec")))
+                                (
+                                    al_equal(hs, "!f32-vec") or
+                                    (
+                                        al_equal(hs, "!i32-vec") or
+                                        (
+                                            al_equal(hs, "!u8-vec") or
+                                            (
+                                                al_equal(hs, "&f64-vec") or
+                                                (
+                                                    al_equal(hs, "&i64-vec") or
+                                                    (al_equal(hs, "&f32-vec") or (al_equal(hs, "&i32-vec") or al_equal(hs, "&u8-vec")))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -793,26 +807,84 @@ def xa_xif_lenvec_head_p(hs):
         )
     )
 
-# True for a fixed length index inside a type application: a non-negative integer literal, never a refinement
-# predicate, so `-> (f64-vec 16)` and `-> (vec i64 4)` survive an XIF1 round trip with their length intact.
+# True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
+# so `-> (f64-vec 16)` and `-> (f64-vec (+ N 1))` survive an XIF1 round trip with their length intact.
 def xa_xif_len_index_p(x):
-    return (numberp(x) and (al_bool((f64p(x) is None)) and al_bool((x >= 0))))
+    return (
+        True
+        if (numberp(x) and (f64p(x) is None) and (x >= 0))
+        else (
+            (
+                (
+                    (
+                        (
+                            lambda op:
+                                (
+                                    (al_equal(op, "+") or (al_equal(op, "-") or al_equal(op, "*"))) and
+                                    (pairp(tail(x)) and pairp(tail(tail(x))))
+                                )
+                        )(str(head(x)))
+                        if (not (head(x) is None))
+                        else None
+                    )
+                    if symbolp(head(x))
+                    else None
+                )
+                if al_truthy(xa_proper_list_p(x))
+                else None
+            )
+            if pairp(x)
+            else None
+        )
+    )
+
+# True when a 2-element return annotation is a packed length-indexed vector `(f64-vec len)` rather than a refinement.
+def xa_xif_lenvec_ret_p(rawret):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (True if (not pairp(nth(1, rawret))) else xa_xif_len_index_p(nth(1, rawret)))
+                                if al_truthy(xa_xif_lenvec_head_p(string_downcase(str(head(rawret)))))
+                                else None
+                            )
+                            if (not (head(rawret) is None))
+                            else None
+                        )
+                        if symbolp(head(rawret))
+                        else None
+                    )
+                    if (tail(tail(rawret)) is None)
+                    else None
+                )
+                if pairp(tail(rawret))
+                else None
+            )
+            if al_truthy(xa_proper_list_p(rawret))
+            else None
+        )
+        if pairp(rawret)
+        else None
+    )
 
 # Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
 # `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
 # round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
 # a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
 # (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
-# predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` .. `(u8-vec 16)` is a
-# type as well: its argument is a fixed-length integer literal, so it is never read as a refinement, while a
-# genuine refinement on such a return (`((f64-vec 16) (pred result))`) still strips to `(f64-vec 16)`.
+# predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` or `(f64-vec (+ N 1))` is a
+# type as well: its argument is a length index, so it is never read as a refinement, while a genuine refinement on
+# such a return (`((f64-vec (+ N 1)) (pred result))`) still strips to `(f64-vec (+ N 1))`.
 def xa_xif_strip_ret_ref(rawret, fntpset):
     if (pairp(rawret) and
         al_truthy(xa_proper_list_p(rawret)) and
         pairp(tail(rawret)) and
         (tail(tail(rawret)) is None) and
         pairp(nth(1, rawret)) and
-        (xa_xif_len_index_p(nth(1, rawret)) is None)):
+        (xa_xif_lenvec_ret_p(rawret) is None)):
         t0 = head(rawret)
         p0 = nth(1, rawret)
         res_is_tp = (al_bool((not (fntpset is None))) and al_bool((not (xa_sb_has_p("result", fntpset) is None))))
@@ -978,14 +1050,184 @@ def xa_xif_body_mv_count(body):
     else:
         return xa_xif_body_mv_count_stk([e])
 
-# Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
-# without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
-# A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
-# has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
-# A Wave-T9C constrained header `(f (a Ord) !e)` is published with its constraints stripped (`(f a !e)`): the
-# stub carries the parameter and return types a caller needs, while the trait obligations are checked where the
-# generic is defined, and the interface stays the plain symbol-tail header the linker validates.
-def xa_xif_sig_line(f, stypes, isgen):
+# Canonicalizes one compound linear length AST via `xa-vlin-parse` and `xa-vlin-fmt-user` into grammar-valid user AST.
+def xa_xif_canon_vlin_slot(expr):
+    slot = xa_vlin_parse(expr)
+    txt = xa_vlin_fmt_user(slot)
+    fs = xa_std_parse_lisp(txt)
+    if pairp(fs):
+        return head(fs)
+    else:
+        return expr
+
+# Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual.
+def xa_xif_canon_vlin_list(xs, acc):
+    if (pairp(xs) is None):
+        return reverse(acc)
+    else:
+        return xa_xif_canon_vlin_list(tail(xs), cons(xa_xif_canon_vlin_raw1(head(xs)), acc))
+
+# Canonicalizes compound linear lengths in structural record items, rejecting direct compound field lengths with C9.
+def xa_xif_canon_vlin_rec(items, acc):
+    if (pairp(items) is None):
+        return reverse(acc)
+    elif (symbolp(head(items)) and
+        (not (head(items) is None)) and
+        al_equal(string_downcase(str(head(items))), "&open")):
+        return xa_append_fast(reverse(acc), items)
+    else:
+        it = head(items)
+        if (((pairp(tail(it)) if al_truthy(xa_proper_list_p(it)) else None) if pairp(it) else None) is None):
+            return xa_xif_canon_vlin_rec(tail(items), cons(it, acc))
+        elif pairp(tail(tail(it))):
+            fty = nth(2, it)
+            bad = xa_xao_t21_direct_vlin_len(fty)
+            if (not (bad is None)):
+                raise RuntimeError(("Type error: record field length " + (xa_std_format_sexp(bad) + " must be a length variable or a literal")))
+            else:
+                return xa_xif_canon_vlin_rec(tail(items), cons([nth(0, it), nth(1, it), xa_xif_canon_vlin_raw1(fty)], acc))
+        else:
+            fty = nth(1, it)
+            bad = xa_xao_t21_direct_vlin_len(fty)
+            if (not (bad is None)):
+                raise RuntimeError(("Type error: record field length " + (xa_std_format_sexp(bad) + " must be a length variable or a literal")))
+            else:
+                return xa_xif_canon_vlin_rec(tail(items), cons([nth(0, it), xa_xif_canon_vlin_raw1(fty)], acc))
+
+# Canonicalizes compound linear lengths inside associated-type RHS items of a `(dyn (Trait ...))` spec.
+def xa_xif_canon_vlin_dyn(items, acc):
+    if (pairp(items) is None):
+        return reverse(acc)
+    elif (pairp(head(items)) and
+        al_truthy(xa_proper_list_p(head(items))) and
+        al_equal(xa_list_len(head(items)), 3) and
+        symbolp(head(head(items))) and
+        al_equal(str(head(head(items))), "=")):
+        return xa_xif_canon_vlin_dyn(tail(items), cons([nth(0, head(items)), nth(1, head(items)), xa_xif_canon_vlin_raw1(nth(2, head(items)))], acc))
+    else:
+        return xa_xif_canon_vlin_dyn(tail(items), cons(head(items), acc))
+
+# Canonicalizes compound linear lengths inside a raw type expression into user-facing grammar-valid AST.
+def xa_xif_canon_vlin_raw(ty):
+    if ((
+        (
+            (symbolp(head(ty)) and al_bool((not (head(ty) is None))))
+            if al_truthy(xa_proper_list_p(ty))
+            else None
+        )
+        if pairp(ty)
+        else None
+    ) is None):
+        return ty
+    else:
+        hs = string_downcase(str(head(ty)))
+        if al_equal(hs, "quote"):
+            return ty
+        elif (al_truthy(xa_xao_t21_vec_head_p(hs)) and al_equal(xa_list_len(ty), 3)):
+            et = xa_xif_canon_vlin_raw1(nth(1, ty))
+            l0 = nth(2, ty)
+            return [head(ty), et, (xa_xif_canon_vlin_slot(l0) if pairp(l0) else l0)]
+        elif (al_truthy(xa_xao_t21_lenvec_head_p(hs)) and al_equal(xa_list_len(ty), 2)):
+            l0 = nth(1, ty)
+            return [head(ty), (xa_xif_canon_vlin_slot(l0) if pairp(l0) else l0)]
+        elif al_truthy(xa_xao_t21_rec_head_p(hs)):
+            return cons(head(ty), xa_xif_canon_vlin_rec(tail(ty), None))
+        elif (al_equal(hs, "fn") and pairp(tail(ty)) and pairp(tail(tail(ty)))):
+            ps = (
+                xa_xif_canon_vlin_list(nth(1, ty), None)
+                if al_truthy(xa_proper_list_p(nth(1, ty)))
+                else nth(1, ty)
+            )
+            rt = xa_xif_canon_vlin_raw1(nth(2, ty))
+            return cons(head(ty), cons(ps, cons(rt, tail(tail(tail(ty))))))
+        elif (al_equal(hs, "dyn") and pairp(tail(ty)) and pairp(nth(1, ty))):
+            return [head(ty), cons(head(nth(1, ty)), xa_xif_canon_vlin_dyn(tail(nth(1, ty)), None))]
+        else:
+            return cons(head(ty), xa_xif_canon_vlin_list(tail(ty), None))
+
+# Mutual-recursion indirection for `xa-xif-canon-vlin-raw` to preserve Stage-0 zero direct non-tail recursion.
+def xa_xif_canon_vlin_raw1(ty):
+    return xa_xif_canon_vlin_raw(ty)
+
+# Canonicalizes compound linear lengths in the type annotations of a stub parameter list.
+def xa_xif_canon_vlin_params(ps, acc):
+    if (pairp(ps) is None):
+        return reverse(acc)
+    elif (pairp(head(ps)) and pairp(tail(head(ps))) and (not stringp(nth(1, head(ps))))):
+        return xa_xif_canon_vlin_params(tail(ps), cons(cons(head(head(ps)), cons(xa_xif_canon_vlin_raw(nth(1, head(ps))), tail(tail(head(ps))))), acc))
+    else:
+        return xa_xif_canon_vlin_params(tail(ps), cons(head(ps), acc))
+
+# Canonicalizes raw variant field types `(vname ft1 ...)` of a `__xa_data_meta` `rawvars` list.
+def xa_xif_canon_vlin_rawvars(rvs, acc):
+    if (pairp(rvs) is None):
+        return reverse(acc)
+    else:
+        v = head(rvs)
+        return xa_xif_canon_vlin_rawvars(tail(rvs), cons(
+            (cons(head(v), xa_xif_canon_vlin_list(tail(v), None)) if (pairp(v) and pairp(tail(v))) else v),
+            acc
+        ))
+
+# Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, and `__xa_data_meta` records.
+def xa_xif_canon_vlin_metas(ms, acc):
+    if (pairp(ms) is None):
+        return reverse(acc)
+    else:
+        m = head(ms)
+        mh = (string_downcase(str(head(m))) if (pairp(m) and symbolp(head(m))) else "")
+        ml = (xa_list_len(m) if pairp(m) else 0)
+        nm = ((
+            lambda b1:
+                (
+                    (
+                        lambda mk:
+                            (
+                                lambda mk1:
+                                    [nth(0, m), nth(1, m), nth(2, m), nth(3, m), b1, mk1]
+                            )((
+                                    [head(mk), xa_xif_canon_vlin_raw(nth(1, mk))]
+                                    if (pairp(mk) and
+                                        symbolp(head(mk)) and
+                                        al_equal(string_downcase(str(head(mk))), "ctr") and
+                                        pairp(tail(mk)))
+                                    else mk
+                                ))
+                    )(nth(5, m))
+                    if al_equal(ml, 6)
+                    else [nth(0, m), nth(1, m), nth(2, m), nth(3, m), b1]
+                )
+        )(xa_xif_canon_vlin_raw(nth(4, m))) if (al_equal(mh, "__xa_type_meta") and (ml >= 5)) else ([
+            nth(0, m),
+            nth(1, m),
+            nth(2, m),
+            nth(3, m),
+            nth(4, m),
+            xa_xif_canon_vlin_list(nth(5, m), None),
+            nth(6, m)
+        ] if (al_equal(mh, "__xa_struct_meta") and al_equal(ml, 7)) else ([
+            nth(0, m),
+            nth(1, m),
+            nth(2, m),
+            nth(3, m),
+            nth(4, m),
+            nth(5, m),
+            xa_xif_canon_vlin_rawvars(nth(6, m), None)
+        ] if (al_equal(mh, "__xa_data_meta") and al_equal(ml, 7)) else m)))
+        return xa_xif_canon_vlin_metas(tail(ms), cons(nm, acc))
+
+# Checks whether any published metadata record in `ms` carries a Pillar C compound length or `#L:` descriptor.
+def xa_xif_metas_need_t21_p(ms):
+    if (pairp(ms) is None):
+        return None
+    elif al_truthy(xa_xao_t21_meta_needs_p(head(ms))):
+        return True
+    else:
+        return xa_xif_metas_need_t21_p(tail(ms))
+
+# Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
+# without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
+def xa_xif_sig_line_pair(f, stypes, isgen):
     hdr = nth(1, f)
     isgenfn = pairp(hdr)
     hdn = xa_def_hdr_name(hdr)
@@ -995,7 +1237,11 @@ def xa_xif_sig_line(f, stypes, isgen):
     params = nth(2, f)
     sig = xa_split_defun_sig(tail(tail(tail(f))))
     hasret = head(sig)
-    rawret = (xa_rec_sort_raw(xa_xif_strip_ret_ref(nth(1, sig), fntpset)) if al_truthy(hasret) else None)
+    rawret = (
+        xa_xif_canon_vlin_raw(xa_rec_sort_raw(xa_xif_strip_ret_ref(nth(1, sig), fntpset)))
+        if al_truthy(hasret)
+        else None
+    )
     hascap = nth(2, sig)
     rawcap = nth(3, sig)
     mv_cnt = (1 if al_truthy(hasret) else xa_xif_body_mv_count(nth(4, sig)))
@@ -1004,7 +1250,7 @@ def xa_xif_sig_line(f, stypes, isgen):
         al_truthy(hasret) or
         al_truthy(xa_xif_params_typed_p(params)) or
         (xa_rest_marker_idx(params, 0) >= 0)):
-        sp = xa_rec_sort_raw_params(xa_xif_strip_params(params, None), None)
+        sp = xa_xif_canon_vlin_params(xa_rec_sort_raw_params(xa_xif_strip_params(params, None), None), None)
         pts = xa_xif_param_raw_types(sp, None)
         rawtypes = (cons(rawret, pts) if al_truthy(hasret) else pts)
         keep_cap = (
@@ -1016,22 +1262,28 @@ def xa_xif_sig_line(f, stypes, isgen):
             else None
         )
         stub = ([sym("def"), sthdr, sp, sym("->"), rawret, rawcap, None] if (al_truthy(hasret) and al_truthy(keep_cap)) else ([sym("def"), sthdr, sp, sym("->"), rawret, xa_xif_null_body(isgen, params, nth(4, sig))] if al_truthy(hasret) else ([sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), rawcap, None] if ((mv_cnt > 1) and al_truthy(keep_cap)) else ([sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), None] if (mv_cnt > 1) else ([sym("def"), sthdr, sp, rawcap, None] if al_truthy(keep_cap) else [sym("def"), sthdr, sp, None])))))
-        return xa_cat5(
-            "S ",
-            xa_xao_esc(fname),
-            " ",
-            str(xa_xif_param_count(params, 0)),
-            (" " + xa_xif_esc_line(xa_std_format_sexp(stub)) + "\n")
+        return cons(
+            xa_cat5(
+                "S ",
+                xa_xao_esc(fname),
+                " ",
+                str(xa_xif_param_count(params, 0)),
+                (" " + xa_xif_esc_line(xa_std_format_sexp(stub)) + "\n")
+            ),
+            stub
         )
     elif (mv_cnt > 1):
         sp = xa_xif_strip_params(params, None)
         stub = [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), None]
-        return xa_cat5(
-            "S ",
-            xa_xao_esc(fname),
-            " ",
-            str(xa_xif_param_count(params, 0)),
-            (" " + xa_xif_esc_line(xa_std_format_sexp(stub)) + "\n")
+        return cons(
+            xa_cat5(
+                "S ",
+                xa_xao_esc(fname),
+                " ",
+                str(xa_xif_param_count(params, 0)),
+                (" " + xa_xif_esc_line(xa_std_format_sexp(stub)) + "\n")
+            ),
+            stub
         )
     else:
         return None
@@ -1065,26 +1317,37 @@ def xa_xif_null_lit_p(b):
         )
     )
 
-# Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
-# seen name (even untyped) so later redefinitions shadow earlier typed signatures; a malformed (dotted or too-short)
-# definition is skipped here so the unit's own compile reports it with the frontend diagnostic.
-def xa_xif_sig_lines(defs, stypes, isgen, seen, acc):
+# Format one function definition as an `S <name> <arity> <stub>` XIF1 line, or nil if untyped scalar.
+def xa_xif_sig_line(f, stypes, isgen):
+    pr = xa_xif_sig_line_pair(f, stypes, isgen)
+    if (pr is None):
+        return None
+    else:
+        return head(pr)
+
+# Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length.
+def xa_xif_sig_lines_t21(defs, stypes, isgen, seen, acc, t21p):
     if (defs is None):
-        return cons(acc, seen)
+        return [acc, seen, t21p]
     elif (xa_xif_def_shape_ok_p(head(defs)) is None):
-        return xa_xif_sig_lines(tail(defs), stypes, isgen, seen, acc)
+        return xa_xif_sig_lines_t21(tail(defs), stypes, isgen, seen, acc, t21p)
     else:
         f = head(defs)
         nm = string_downcase(str(xa_def_hdr_name(nth(1, f))))
         if al_truthy(xa_sb_get(nm, seen)):
-            return xa_xif_sig_lines(tail(defs), stypes, isgen, seen, acc)
+            return xa_xif_sig_lines_t21(tail(defs), stypes, isgen, seen, acc, t21p)
         else:
-            ln = xa_xif_sig_line(f, stypes, isgen)
+            pr = xa_xif_sig_line_pair(f, stypes, isgen)
             seen1 = xa_sb_put(nm, True, seen)
-            if (ln is None):
-                return xa_xif_sig_lines(tail(defs), stypes, isgen, seen1, acc)
+            if (pr is None):
+                return xa_xif_sig_lines_t21(tail(defs), stypes, isgen, seen1, acc, t21p)
             else:
-                return xa_xif_sig_lines(tail(defs), stypes, isgen, seen1, cons(ln, acc))
+                return xa_xif_sig_lines_t21(tail(defs), stypes, isgen, seen1, cons(head(pr), acc), (t21p if al_truthy(t21p) else xa_xao_t21_stub_needs_p(tail(pr))))
+
+# Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator.
+def xa_xif_sig_lines(defs, stypes, isgen, seen, acc):
+    r = xa_xif_sig_lines_t21(defs, stypes, isgen, seen, acc, None)
+    return cons(nth(0, r), nth(1, r))
 
 # Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
 # tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
@@ -1219,8 +1482,9 @@ def xa_xao_iface_with(forms0, extforms):
         if ((extforms is None) or (pairp(extforms) and (tail(extforms) is None)))
         else raise_err("Malformed XAO extforms")
     )
-    items = (head(extforms) if pairp(extforms) else None)
-    _ok = xa_xao_chk_ifitems(items)
+    raw_items = (head(extforms) if pairp(extforms) else None)
+    _ok = xa_xao_chk_ifitems(raw_items)
+    items = xa_xao_drop_unit_items(raw_items, None)
     _t18 = xa_tref_chk_items_t18(items, None, None)
     ifm = xa_xif_pick_item_metas(items, None)
     return xa_xao_iface_core(forms0, ifm, xa_xif_pick_dbase_pins(items, None), al_bool((ifm is None)), None)
@@ -1317,14 +1581,14 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
         if (privmap is None)
         else xa_xif_collect_type_syms([tgen], xa_xif_udefs_sig_types(udefs, None))
     )
-    pub_metas = xa_mod_filter_pub_metas(
+    pub_metas = xa_xif_canon_vlin_metas(xa_mod_filter_pub_metas(
         xa_append_fast(tmetas, sdmetas),
         privmap,
         gpub_set,
         gpub_keys,
         sig_types,
         None
-    )
+    ), None)
     trmetas = xa_xif_pub_trait_metas(
         xa_trxu_metas_inh(xa_tr_metas(mforms), mforms, ifm, None),
         privmap,
@@ -1332,8 +1596,11 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
         None
     )
     metas0 = xa_append_fast(mod_metas, xa_append_fast(pub_metas, xa_append_fast(trmetas, tgen)))
+    atset = xa_trat_iface_names(xa_append_fast(mforms, ifm), None)
+    r1 = xa_xif_sig_lines_t21(reverse(xa_trdyn_canon(xa_trat_iface_strip(udefs, atset, None))), stypes, None, None, None, None)
+    r2 = xa_xif_sig_lines_t21(reverse(xa_trdyn_canon(xa_trat_iface_strip(gdefs, atset, None))), stypes, True, nth(1, r1), nth(0, r1), nth(2, r1))
     dynp = xa_trdyn_forms_use_p([udefs, gdefs])
-    feat = (
+    feat0 = (
         (
             [[sym("__xa_xif_feat"), "t15"], [sym("__xa_xif_feat"), "t18"]]
             if (al_truthy(dynp) or al_truthy(xa_tref_xif_t18_p(trmetas)))
@@ -1344,13 +1611,12 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
             al_truthy(dynp))
         else None
     )
+    t21p = al_or(nth(2, r2), lambda: xa_xif_metas_need_t21_p(metas0))
+    feat = (xa_append_fast(feat0, [[sym("__xa_xif_feat"), "t21"]]) if al_truthy(t21p) else feat0)
     metas = xa_append_fast(
         mod_metas,
         xa_append_fast(pub_metas, xa_append_fast(xa_append_fast(feat, trmetas), tgen))
     )
-    atset = xa_trat_iface_names(xa_append_fast(mforms, ifm), None)
-    r1 = xa_xif_sig_lines(reverse(xa_trdyn_canon(xa_trat_iface_strip(udefs, atset, None))), stypes, None, None, None)
-    r2 = xa_xif_sig_lines(reverse(xa_trdyn_canon(xa_trat_iface_strip(gdefs, atset, None))), stypes, True, tail(r1), head(r1))
     trigs0 = xa_tgx_trigger_names(
         tgen,
         xa_trm_form_triggers(mforms, xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None)))
@@ -1359,7 +1625,7 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
     trigs = xa_xif_slash_mod_triggers(trigs0, head(mtrig), tail(mtrig))
     tline = xa_join_rev(cons("\n", xa_xif_join_names(trigs, ["T"])))
     mlines = xa_xif_meta_lines(metas, None)
-    return xa_join_rev(xa_rev_prepend(reverse(head(r2)), xa_rev_prepend(reverse(mlines), [tline, "XIF1\n"])))
+    return xa_join_rev(xa_rev_prepend(reverse(nth(0, r2)), xa_rev_prepend(reverse(mlines), [tline, "XIF1\n"])))
 
 # Interface items handed to xa-compile-xao: (xif-meta <meta>) / (xif-sig "<name>" <arity> <stub>)
 # Check whether a parsed XIF interface item tuple has head tag `kind` (`xif-meta` or `xif-sig`).
@@ -1523,7 +1789,11 @@ def xa_xif_apply_sig_if(name, stub0, ifm, mod):
     pr = xa_parse_typed_params_tp(params, stypes, fntpset, None, None, None, None, None)
     sig = xa_split_defun_sig(tail(tail(tail(stub))))
     rawret0 = (
-        head(xa_split_ret_refinement_tp(nth(1, sig), stypes, True, fntpset))
+        (
+            nth(1, sig)
+            if al_truthy(xa_xif_lenvec_ret_p(nth(1, sig)))
+            else head(xa_split_ret_refinement_tp(nth(1, sig), stypes, True, fntpset))
+        )
         if al_truthy(head(sig))
         else None
     )

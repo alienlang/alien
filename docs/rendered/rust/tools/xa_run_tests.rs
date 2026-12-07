@@ -1702,6 +1702,8 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_comp_effclaim.aln",
         "src/xa_comp_sym.aln",
         "src/xa_comp_vecn.aln",
+        "src/xa_comp_vecn_lin.aln",
+        "src/xa_comp_vecn_unify.aln",
         "src/xa_comp_refine.aln",
         "src/xa_comp_refine_ctr.aln",
         "src/xa_comp_rec.aln",

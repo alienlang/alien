@@ -537,6 +537,7 @@ func xaeT15ValidateRecFields(fields any, smap any, tpset any, effset any, depth 
 		return true
 	} else {
 		ft := alAt(alHead(fields), 2)
+		xaeT21ChkRecFieldNoLin(ft)
 		xaeValidateTypeExpr(ft, smap, tpset, effset, true, nil)
 		xaeT15ChkRecDepth(ft, smap, tpset, alWrap((depth + 1)))
 		return xaeT15ValidateRecFields(alTail(fields), smap, tpset, effset, depth)
@@ -727,6 +728,8 @@ func xaeT15PtToSexp(pt any) any {
 		return []any{alSym("i32-vec"), xaeParseUintLoop(pt, 6, alLen(pt), 0)}
 	} else if alTruthy(xaeStrPfxP(pt, "u8vn:")) {
 		return []any{alSym("u8-vec"), xaeParseUintLoop(pt, 5, alLen(pt), 0)}
+	} else if alTruthy(xaeT12LenvarPtP(pt)) {
+		return xaeT21LenvarToSexp(pt)
 	} else if alTruthy(xaeStrPfxP(pt, "opt:")) {
 		inn := xaeOptInnerPt(pt)
 		return []any{alSym("?"), xaeT15PtToSexp(inn)}

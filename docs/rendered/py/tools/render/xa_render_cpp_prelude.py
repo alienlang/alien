@@ -766,13 +766,7 @@ def xar_cpp_prelude_sequences(used: dict[Any, Any]) -> str:
             "  return c;\n",
             "}\n"
         ),
-        "al_vec_push"(
-            "template <typename C, typename V> inline C al_vec_push(C c, V&& v) {\n",
-            "  if constexpr (requires { typename C::value_type; c.push_back(static_cast<typename C::value_type>(v)); }) c.push_back(static_cast<typename C::value_type>(std::forward<V>(v)));\n",
-            "  else { (void)v; }\n",
-            "  return c;\n",
-            "}\n"
-        ),
+        "al_vec_push"(xar_t21_cpp_vec_push_def()),
         "al_vec_dot"(
             "template <typename C> inline auto al_vec_dot(const C& a, const C& b) {\n",
             "  using E = typename std::decay_t<C>::value_type;\n",
@@ -1494,10 +1488,11 @@ def xar_cpp_render_prelude(body):
         )
     )
     u8 = (map_put(u7, "AlVal", True) if al_truthy(needs_val) else u7)
-    if al_num_eq(al_len(map_keys(u8)), 0):
+    t21 = xar_t21_cpp_prelude(body)
+    if (al_num_eq(al_len(map_keys(u8)), 0) and al_num_eq(al_len(t21), 0)):
         return ""
     else:
-        return ("// Alien C++20 lightweight runtime declarations\n" + xar_cpp_prelude_code(u8) + "\n")
+        return ("// Alien C++20 lightweight runtime declarations\n" + xar_cpp_prelude_code(u8) + t21 + "\n")
 
 # Check whether `needle` appears in the tiny `prelude` first before scanning `body`.
 def xar_cpp_has_in_either(prelude, body, needle):

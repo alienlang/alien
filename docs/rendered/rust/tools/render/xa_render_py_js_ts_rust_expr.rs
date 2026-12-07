@@ -667,8 +667,9 @@ pub fn xar_render_prelude(body: Val, lang: Val) -> Val {
     };
     let names = (if (lang == "rust") { xar_drop_name(names1, "sym") } else { names1 });
     let t15_pre = xar_t15_pjtr_prelude(body, lang);
+    let t21_pre = xar_t21_pjtr_prelude(body, lang);
     if names.is_none() {
-        t15_pre
+        concat(t15_pre, t21_pre)
     } else {
         let nset = xar_list_to_set(names);
         let used0 = (if nset.contains_key("al_or") { map_put(nset, "al_truthy", true) } else { nset });
@@ -682,7 +683,7 @@ pub fn xar_render_prelude(body: Val, lang: Val) -> Val {
         };
         let cmt = (if (lang == "py") { "# " } else { "// " });
         let code = (if (lang == "py") { xar_prelude_py(used) } else { (if (lang == "js") { xar_prelude_js(used, None) } else { (if (lang == "ts") { xar_prelude_js(used, true) } else { xar_prelude_rust(used) }) }) });
-        concat(t15_pre, cmt, "Alien semantics helpers used below\n", code)
+        concat(t15_pre, t21_pre, cmt, "Alien semantics helpers used below\n", code)
     }
 }
 
@@ -2007,6 +2008,8 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
         xar_t18b_pjtr_dyn_pack(args, env, stbl, lang)
     } else if (hn == "__xar_t18b_dyn_call") {
         xar_t18b_pjtr_dyn_call(args, env, stbl, lang)
+    } else if (hn == "__xar_t21_vecop") {
+        xar_t21_render_pjtr(args, env, stbl, lang)
     } else if ((!al_truthy(&(xar_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none())) {
         let vals0 = xar_render_expr_list(args, env, stbl, lang, None);
         let vals1 = if (lang == "rust") {

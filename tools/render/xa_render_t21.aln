@@ -38,7 +38,7 @@
 ;; Wrap a Python borrowed sequence type with `Annotated[..., N]` when a vector length annotation is present.
 (def- xar-t21-py-sized ((base str) (vlen i64) (slen str)) -> str
   (cond
-    ((fx> (len slen) 0) (xar-t12-sym-len-str base "" "" slen "py" nil))
+    ((fx> (len slen) 0) (xar-t12-sym-len-str base "" "" slen "py" t))
     ((fx>= vlen 0) (cat "Annotated[" base ", " (str vlen) "]"))
     (t base)))
 

@@ -678,7 +678,8 @@ function xaSplitRetRefinementTp(rawret, stbl, isstypes, tpset) {
       return cons(rawret, null);
     } else if (symbolp(t0)) {
       const ts = stringDowncase(al_str(t0));
-      if ((al_equal(ts, "values") ||
+      if ((al_truthy(xaXifLenvecRetP(rawret)) ||
+        al_equal(ts, "values") ||
         al_equal(ts, "fn") ||
         al_equal(ts, "struct") ||
         al_equal(ts, "?") ||

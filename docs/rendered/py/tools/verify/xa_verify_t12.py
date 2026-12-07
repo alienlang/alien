@@ -506,17 +506,20 @@ def xan_t12_term_kind_view(k):
 def xan_t12_tylen_slot_p(x, tp_set):
     return al_or(
         xan_tylen_lit_p(x),
-        lambda: (
-            (al_bool((not (tp_set is None))) and al_bool((x in tp_set)))
-            if al_truthy(xan_name_sym_p(x))
-            else None
+        lambda: al_or(
+            (
+                (al_bool((not (tp_set is None))) and al_bool((x in tp_set)))
+                if al_truthy(xan_name_sym_p(x))
+                else None
+            ),
+            lambda: xan_t21c_lin_slot_p(x, tp_set)
         )
     )
 
 # Length slot as seen when canonicalizing an ALREADY VALIDATED type into a kind, where the binding scope is no
 # longer available: the length never enters the kind, so admitting any bound name here loses nothing.
 def xan_t12_tylen_slot_k_p(x):
-    return al_or(xan_tylen_lit_p(x), lambda: xan_name_sym_p(x))
+    return al_or(xan_tylen_lit_p(x), lambda: al_or(xan_name_sym_p(x), lambda: xan_t21c_lin_shape_p(x)))
 
 # The top-level length index expression of a length-indexed vector type, or nil when the type carries none.
 def xan_t12_tylen_index(ty):
@@ -598,8 +601,7 @@ def xan_t12_len_tvars(tys, tp_set, acc):
     if (tys is None):
         return acc
     else:
-        v = xan_t12_tylen_var(head(tys), tp_set)
-        return xan_t12_len_tvars(tail(tys), tp_set, (acc if (v is None) else cons(v, acc)))
+        return xan_t12_len_tvars(tail(tys), tp_set, xan_t21c_type_len_vars(head(tys), tp_set, acc))
 
 # First element of one list that also occurs in the other, or nil when the two are disjoint.
 def xan_t12_first_member(xs, ys):
@@ -676,7 +678,9 @@ def xan_t12_vlen_fold(names, types, ret_ty, tps, tp_set, ctx, reqs, ens):
 # Whole-signature entry point for feature #5: reject a header symbol used as both a length index and an element
 # type, then return the implicit length preconditions and the implicit length return obligation.
 def xan_t12_vlen_sig_facts(names, types, ret_ty, tps, ctx):
-    if (tps is None):
+    if al_truthy(xan_t21c_sig_has_compound_p(types, ret_ty)):
+        return xan_t21c_vlen_sig_facts(names, types, ret_ty, tps, xan_mod_bind_syms(tps, {}), ctx)
+    elif (tps is None):
         return cons(True, cons(None, None))
     else:
         tp_set = xan_mod_bind_syms(tps, {})

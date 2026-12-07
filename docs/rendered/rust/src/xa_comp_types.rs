@@ -998,6 +998,8 @@ pub fn xa_typ_eval_call(hn0: Val, args: Val, env: Val, kstk: Val, state: Val) ->
             xa_typ_eval(head(args), env, cons(vec![8], kstk), state)
         } else if ((argc == 2) && ((hn == "+") || (hn == "-") || (hn == "*") || (hn == "/"))) {
             xa_typ_eval(head(args), env, cons(vec![9, nth(1, args), env], kstk), state)
+        } else if al_truthy(&(xa_vlu_bi_p(hn, argc))) {
+            xa_typ_eval(head(args), env, cons(vec![16, (if ((hn == "vec-append") && (argc == 2)) { nth(1, args) } else { None }), env], kstk), state)
         } else {
             let bt = xa_typ_builtin_ret(hn, argc);
             if (!(bt == 0)) {
@@ -1388,6 +1390,15 @@ pub fn xa_typ_cont(val: Val, kstk: Val, state: Val) -> Val {
             xa_typ_cont(xa_typ_ann_widen(nth(1, fr), val), rem, state)
         } else if (kind == 15) {
             xa_typ_cont(xa_rec_mono_get(val, nth(1, fr)), rem, state)
+        } else if (kind == 16) {
+            let k = xa_vlu_mono_vec_kind(val);
+            if stringp(k) {
+                xa_typ_cont(k, rem, state)
+            } else if (!(nth(1, fr)).is_none()) {
+                xa_typ_eval(nth(1, fr), nth(2, fr), cons(vec![16, None, None], rem), state)
+            } else {
+                xa_typ_cont(0, rem, state)
+            }
         } else {
             xa_typ_cont(0, rem, state)
         }
@@ -2148,7 +2159,9 @@ pub fn xa_typ_pairp_env_loop(stk: Val, env: Val, state: Val) -> Val {
 /// Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 /// `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 pub fn xa_typ_chk_bi_args(hn: Val, argc: Val, args: Val, idx: Val, env: Val, state: Val) -> Val {
-    if args.is_none() {
+    if ((idx == 0) && al_truthy(&(xa_vlu_bi_p(hn, argc)))) {
+        xa_vlu_mono_chk_bi(hn, argc, args, env, state)
+    } else if args.is_none() {
         true
     } else {
         let tk = xa_typ_bi_argk(hn, argc, args, idx, env, state);
@@ -2441,8 +2454,9 @@ pub fn xa_gtyp_norm_base(t0: Val) -> Val {
             "fn"
         } else if al_truthy(&(xa_typ_is_vecn_p(t0))) {
             let vk = xa_typ_vecn_kind(t0);
-            if xa_vecn_desc_sym_name(t0).is_none() {
-                xa_gtyp_mk_vn(vk, (if (vk == "vec") { None } else { xa_vecn_packed_elem(vk) }), xa_typ_vecn_len(t0))
+            let vl = xa_typ_vecn_len(t0);
+            if ((!vl.is_none()) && (!al_truthy(&(xa_vlin_desc_suffix_p(xa_vecn_desc_suffix(t0)))))) {
+                xa_gtyp_mk_vn(vk, (if (vk == "vec") { None } else { xa_vecn_packed_elem(vk) }), vl)
             } else {
                 vk
             }
@@ -3483,7 +3497,11 @@ pub fn xa_gtyp_resolve_cont(val: Val, subst: Val, kstk: Val, n: Val) -> Val {
                 xa_gtyp_resolve_ev(head(todo), subst, cons(vec![9, ndone, tail(todo), inf], rem), n)
             }
         } else if (kind == 10) {
-            xa_gtyp_resolve_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), subst, rem, n)
+            xa_gtyp_resolve_cont(if (nth(2, fr)).is_none() {
+                (if (nth(1, fr) == "vec") { vec!["g", "vec", vec![val]] } else { nth(1, fr) })
+            } else {
+                xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr))
+            }, subst, rem, n)
         } else {
             let ndone = cons(val, nth(2, fr));
             let todo = nth(3, fr);
@@ -3666,6 +3684,8 @@ pub fn xa_gtyp_occurs_n(uid: Val, stk: Val, subst: Val, n: Val) -> Val {
             xa_gtyp_occurs_n(uid, cons(nth(1, t0), cons(nth(2, t0), rem)), subst, n1)
         } else if al_truthy(&(xa_gtyp_vn_p(t0))) {
             xa_gtyp_occurs_n(uid, cons(nth(2, t0), cons(nth(3, t0), rem)), subst, n1)
+        } else if al_truthy(&(xa_vlin_p(t0))) {
+            xa_gtyp_occurs_n(uid, xa_vlu_push_vars(nth(2, t0), rem), subst, n1)
         } else {
             xa_gtyp_occurs_n(uid, rem, subst, n1)
         }

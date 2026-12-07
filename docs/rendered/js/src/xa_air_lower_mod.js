@@ -950,7 +950,7 @@ function xaAirLCmodBuildDef(fname, frec, cmod, ftypes, fncaps, tfn) {
         ? body3r
         : (() => {
           const rp = xaAirLCmodRevParamTypes(useParams, ptypes, null, null);
-          return xaAirLCmodWrapParamGuardsRev(head(rp), tail(rp), body3r, cmod);
+          return xaVlinWrapParamGuards(head(rp), tail(rp), body3r, cmod, rtype);
         })()
     );
     const body = xaAirLStripContracts(body4);
@@ -996,7 +996,7 @@ function xaAirLCmodBuildDef(fname, frec, cmod, ftypes, fncaps, tfn) {
         );
         const sgi = (
           (al_truthy(guardP) && (!al_truthy(tracedP)))
-            ? [body3r, useParams, ptypes, xaAirLCmodParamDescs(useParams, ptypes, cmod, null)]
+            ? [body3r, useParams, ptypes, xaAirLCmodParamDescs(useParams, ptypes, cmod, null), rtype]
             : null
         );
         return xaAirOk(
@@ -3312,7 +3312,7 @@ function xaAirLCwDroppedKst(rnames, cg, proofs, acc) {
  */
 function xaAirLCwRewrapBody(sgi, drops, cmod) {
   const rp = xaAirLCmodRevParamTypes(nth(1n, sgi), xaVecnCwDropTypes(nth(2n, sgi), drops, null), null, null);
-  return xaAirLStripContracts(xaAirLCmodWrapParamGuardsRev(head(rp), tail(rp), nth(0n, sgi), cmod));
+  return xaAirLStripContracts(xaVlinWrapParamGuards(head(rp), tail(rp), nth(0n, sgi), cmod, nth(4n, sgi)));
 }
 
 /** True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`. */

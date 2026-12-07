@@ -3186,7 +3186,7 @@ pub fn xaf_print_help() -> i64 {
     print("");
     print("Usage: alien-fuzz [options]");
     print("  --seed <N>            PRNG seed (default: 1337)");
-    print("  --family <name>       Opt-in generator family (t18a; excluded from default; supports --parse-only)");
+    print("  --family <name>       Opt-in generator family (t18a or t21c; t18a supports --parse-only)");
     print("  --count <K>           Full ELF/opt/eval/AIR/IR fuzz count (default: 15 self-test, 25 default)");
     print("  --jit-batch <N>       Fast batch JIT/GC64K/seccomp count (default: 40 self-test, 60 default; 0 disables)");
     print("  --jobs <N>            Parallel worker actors 1..16 (default: 6)");

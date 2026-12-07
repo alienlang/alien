@@ -1740,6 +1740,14 @@ func xarT18bInferCallTy(hn string, ts any, idx any, scope string) any {
 		return xarT18bElemType(hn, alHead(alTail(ts)), idx, scope)
 	} else if (alEqual(hn, "cdr") && pairp(ts)) {
 		return alHead(ts)
+	} else if ((alEqual(hn, "vec-append") ||
+			alEqual(hn, "vec-push") ||
+			alEqual(hn, "vec-sub") ||
+			alEqual(hn, "vec-take") ||
+			alEqual(hn, "vec-drop") ||
+			alEqual(hn, "vec-tail")) &&
+		pairp(ts)) {
+		return alHead(ts)
 	} else if (alEqual(hn, "list") && pairp(ts) && (!(alHead(ts) == nil))) {
 		return []any{alSym("list"), alHead(ts)}
 	} else if (alEqual(hn, "vec") && pairp(ts) && (!(alHead(ts) == nil))) {

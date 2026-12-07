@@ -532,9 +532,11 @@
            (clenv (if (or (not (fx= (len tpset) 0)) (not (fx= (len effset) 0)))
                     (cons (cons '__xa_tscope (cons tpset effset)) lenv)
                     lenv))
+           (ptypes (xae-opt-pts (xae-params-ptypes (cadr args) tpset smap)))
+           (rt (if has-ret (xae-ret-marker (car rpair) tpset smap) nil))
+           (_vlinchk (xae-t21-chk-sig-anchors ptypes rt))
            (clo (xae-make-clo-trc params cbody clenv genv (str fname) reqs ens decs
-                  (xae-opt-pts (xae-params-ptypes (cadr args) tpset smap))
-                  (if has-ret (xae-ret-marker (car rpair) tpset smap) nil)
+                  ptypes rt
                   rest-idx (xae-caps-of-def after1 effset (at hinfo 3) (or has-ret (xae-caps-typed-params-p (cadr args)))
                              (cadr args) wcons)))
            (ng0 (xae-env-define-global fname clo genv))

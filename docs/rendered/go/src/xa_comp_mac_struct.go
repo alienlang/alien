@@ -699,7 +699,8 @@ func xaSplitRetRefinementTp(rawret any, stbl any, isstypes any, tpset any) any {
 			return alCons(rawret, nil)
 		} else if symbolp(t0) {
 			ts := stringDowncase(alStr(t0))
-			if (alEqual(ts, "values") ||
+			if (alTruthy(xaXifLenvecRetP(rawret)) ||
+				alEqual(ts, "values") ||
 				alEqual(ts, "fn") ||
 				alEqual(ts, "struct") ||
 				alEqual(ts, "?") ||

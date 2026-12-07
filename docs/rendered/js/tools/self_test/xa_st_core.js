@@ -1167,6 +1167,8 @@ function xatCompilerModules() {
     "xa_comp_effclaim",
     "xa_comp_sym",
     "xa_comp_vecn",
+    "xa_comp_vecn_lin",
+    "xa_comp_vecn_unify",
     "xa_comp_refine",
     "xa_comp_refine_ctr",
     "xa_comp_rec",

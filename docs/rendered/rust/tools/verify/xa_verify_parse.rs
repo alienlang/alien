@@ -1658,6 +1658,18 @@ pub fn xan_pure_builtin_p(op: Val) -> Val {
         true
     } else if __xar_case_k == sym("vec-get-or") {
         true
+    } else if __xar_case_k == sym("vec-append") {
+        true
+    } else if __xar_case_k == sym("vec-push") {
+        true
+    } else if __xar_case_k == sym("vec-sub") {
+        true
+    } else if __xar_case_k == sym("vec-take") {
+        true
+    } else if __xar_case_k == sym("vec-drop") {
+        true
+    } else if __xar_case_k == sym("vec-tail") {
+        true
     } else if __xar_case_k == sym("pvec-empty") {
         true
     } else if __xar_case_k == sym("pvec-len") {

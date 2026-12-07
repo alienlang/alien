@@ -873,7 +873,11 @@ def xa_gtyp_fresh_uvs_cont(val, tmap, uvmap, kstk, gid):
             else:
                 return xa_gtyp_fresh_uvs_eval(head(todo), tmap, uvmap, cons([9, ndone, tail(todo), inf], rem), gid)
         elif al_equal(kind, 10):
-            return xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), tmap, uvmap, rem, gid)
+            return xa_gtyp_fresh_uvs_cont((
+                (["g", "vec", [val]] if al_equal(nth(1, fr), "vec") else nth(1, fr))
+                if (nth(2, fr) is None)
+                else xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr))
+            ), tmap, uvmap, rem, gid)
         else:
             return xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_opt(val), tmap, uvmap, rem, gid)
 
@@ -962,7 +966,11 @@ def xa_gtyp_inst_poly_cont(val, min_gid, uvmap, kstk, gid):
             else:
                 return xa_gtyp_inst_poly_eval(head(todo), min_gid, uvmap, cons([9, ndone, tail(todo), inf], rem), gid)
         elif al_equal(kind, 10):
-            return xa_gtyp_inst_poly_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), min_gid, uvmap, rem, gid)
+            return xa_gtyp_inst_poly_cont((
+                (["g", "vec", [val]] if al_equal(nth(1, fr), "vec") else nth(1, fr))
+                if (nth(2, fr) is None)
+                else xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr))
+            ), min_gid, uvmap, rem, gid)
         else:
             return xa_gtyp_inst_poly_cont(xa_gtyp_mk_opt(val), min_gid, uvmap, rem, gid)
 
@@ -998,7 +1006,8 @@ def xa_gtyp_inst_poly_eval(tp, min_gid, uvmap, kstk, gid):
     elif (pairp(tp) and al_equal(head(tp), "u")):
         return xa_gtyp_inst_poly_eval(nth(1, tp), min_gid, uvmap, cons([3, nth(2, tp)], kstk), gid)
     elif al_truthy(xa_gtyp_vn_p(tp)):
-        return xa_gtyp_inst_poly_eval(nth(2, tp), min_gid, uvmap, cons([10, nth(1, tp), nth(3, tp), xa_nth_safe(4, tp)], kstk), gid)
+        lr = xa_vlu_inst_poly_len(nth(3, tp), min_gid, uvmap, gid)
+        return xa_gtyp_inst_poly_eval(nth(2, tp), min_gid, nth(1, lr), cons([10, nth(1, tp), nth(0, lr), xa_nth_safe(4, tp)], kstk), nth(2, lr))
     else:
         return xa_gtyp_inst_poly_cont(tp, min_gid, uvmap, kstk, gid)
 
@@ -1026,6 +1035,11 @@ def xa_gtyp_has_uv_ge_p(stk, min_gid, subst):
             return xa_gtyp_has_uv_ge_p(cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), min_gid, subst)
         elif (pairp(t0) and al_equal(head(t0), "u")):
             return xa_gtyp_has_uv_ge_p(cons(nth(1, t0), cons(nth(2, t0), rem)), min_gid, subst)
+        elif al_truthy(xa_gtyp_vn_p(t0)):
+            if al_truthy(xa_vlu_len_has_uv_ge_p(nth(3, t0), min_gid, subst)):
+                return True
+            else:
+                return xa_gtyp_has_uv_ge_p(cons(nth(2, t0), rem), min_gid, subst)
         else:
             return xa_gtyp_has_uv_ge_p(rem, min_gid, subst)
 
@@ -2619,7 +2633,10 @@ def xa_gtyp_fn_ref_type(nm, state, dyn):
         fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0))
         tmap1 = head(fr)
         gid1 = tail(fr)
-        subst1 = head(xa_gtyp_eff_tp_note_ref(nm, xa_gtyp_tmap_names(tmap1), tmap1, state, dyn))
+        subst1 = xa_vlu_note_tmap_names(
+            tmap1,
+            head(xa_gtyp_eff_tp_note_ref(nm, xa_gtyp_tmap_names(tmap1), tmap1, state, dyn))
+        )
         iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None)
         iptypes = (iptypes0 if (fneff is None) else xa_gtyp_inst_eff_ptypes(iptypes0, fneff, None))
         feff1 = (feff if (fneff is None) else xa_gtyp_eff_subst_one(feff, fneff, None, sym("erase"), None))
@@ -2764,7 +2781,7 @@ def xa_gtyp_call_fn_type(callee, ftype, arg_vals, args_orig, env, state, dyn):
             feff2 = (feff if (emap is None) else xa_gtyp_eff_subst_one(feff, evs, emap, sym("subst"), None))
             _efok = xa_gtyp_chk_call_eff_allowed(callee, feff2, state)
             fret2 = (fret if (emap is None) else xa_gtyp_rw_eff_eval(fret, evs, emap, sym("substt"), None))
-            return cons(xa_gtyp_resolve_eval(fret2, head(dyn2), None), dyn2)
+            return cons(xa_vlu_widen_call_ret(xa_gtyp_resolve_eval(fret2, head(dyn2), None), cons(fret2, fps1)), dyn2)
     elif (pairp(ft) and al_equal(head(ft), "uv")):
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
         gid = tail(dyn)
@@ -2806,7 +2823,9 @@ def xa_gtyp_count_uv(uid, stk, subst, cnt):
         elif (pairp(t0) and al_equal(head(t0), "fn")):
             return xa_gtyp_count_uv(uid, cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), subst, cnt)
         elif al_truthy(xa_gtyp_vn_p(t0)):
-            return xa_gtyp_count_uv(uid, cons(nth(2, t0), rem), subst, cnt)
+            return xa_gtyp_count_uv(uid, cons(nth(2, t0), cons(nth(3, t0), rem)), subst, cnt)
+        elif al_truthy(xa_vlin_p(t0)):
+            return xa_gtyp_count_uv(uid, xa_vlu_push_vars(nth(2, t0), rem), subst, cnt)
         else:
             return xa_gtyp_count_uv(uid, rem, subst, cnt)
 

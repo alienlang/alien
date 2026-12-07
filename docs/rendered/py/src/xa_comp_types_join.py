@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 138 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -366,7 +366,7 @@ def xa_gtyp_env_rebind(vn, tp, alias, env):
     ver = xa_sb_get_val(vkey, vt0)
     nver = ((ver + 1) if (al_truthy(ver) or al_truthy(xa_sb_has_p(vkey, vt0))) else 1)
     vt1 = xa_avl_put(vn, None, vt0)
-    return cons(tm, map_put(map_put(vt1, (" ?al:" + vn), alias), vkey, nver))
+    return cons(tm, map_put(map_put(map_put(vt1, (" ?al:" + vn), alias), (" ?le:" + vn), None), vkey, nver))
 
 # Updates a variable's generic type and invalidates variant facts or aliases from its old binding.
 def xa_gtyp_env_put(vn, tp, env):
@@ -1463,20 +1463,36 @@ def xa_gtyp_has_noncov_pos_p(name, mode, idx, n, subst):
     else:
         return xa_gtyp_has_noncov_pos_p(name, mode, (idx + 1), n, subst)
 
-# Non-raising pass of `xa-gtyp-chk-arg-pairs`: returns `(-1 . dyn)` when every argument fits its expected
-# type (including effect-claim guards and unknown-value absorption), else `(i . dyn)` for the first failing index.
+# Non-raising pass of `xa-gtyp-chk-arg-pairs` wrapped in a call-level length transaction: returns
+# `(-1 . dyn')` when every argument fits and the length system commits, else `(i . dyn)` rolled back.
 def xa_gtyp_arg_pairs_fit(args, exps, dyn, i):
+    r = xa_gtyp_arg_pairs_fit_loop(args, exps, xa_vlu_tx_open(dyn), i)
+    if (head(r) < 0):
+        cr = xa_vlu_tx_commit(tail(r))
+        if al_truthy(head(cr)):
+            return cons(-1, tail(cr))
+        else:
+            return cons(0, dyn)
+    else:
+        return cons(head(r), dyn)
+
+# Worker of `xa-gtyp-arg-pairs-fit` collecting length equations and gradual absorptions per argument.
+def xa_gtyp_arg_pairs_fit_loop(args, exps, dyn, i):
     if ((args is None) or (exps is None)):
         return cons(-1, dyn)
     else:
         ta = head(args)
         tk = head(exps)
         if al_truthy(xa_gtyp_arg_skip_p(ta, tk, dyn)):
-            return xa_gtyp_arg_pairs_fit(tail(args), tail(exps), (cons(xa_gtyp_absorb_unk_deep(tk, head(dyn)), tail(dyn)) if (ta is None) else dyn), (i + 1))
+            return xa_gtyp_arg_pairs_fit_loop(tail(args), tail(exps), (
+                cons(xa_vlu_tx_absorb_type(tk, xa_gtyp_absorb_unk_deep(tk, head(dyn))), tail(dyn))
+                if (ta is None)
+                else dyn
+            ), (i + 1))
         else:
             ur = xa_gtyp_compat_one(ta, tk, dyn)
             if al_truthy(head(ur)):
-                return xa_gtyp_arg_pairs_fit(tail(args), tail(exps), tail(ur), (i + 1))
+                return xa_gtyp_arg_pairs_fit_loop(tail(args), tail(exps), tail(ur), (i + 1))
             else:
                 return cons(i, dyn)
 
@@ -1528,19 +1544,27 @@ def xa_gtyp_chk_arg_pairs(hn, args, exps, state, dyn):
             return xa_gtyp_chk_arg_pairs_raise(hn, args, exps, state, dyn)
 
 # Raising left-to-right pass of `xa-gtyp-chk-arg-pairs`: raises capability errors on function sub-effect
-# mismatches and type errors on all other mismatches.
+# mismatches, type errors on argument mismatches, and C4/C5/C6/C7 diagnostics on length transaction failure.
 def xa_gtyp_chk_arg_pairs_raise(hn, args, exps, state, dyn):
+    return xa_gtyp_chk_arg_pairs_raise_loop(hn, args, exps, state, xa_vlu_tx_open(dyn))
+
+# Worker of `xa-gtyp-chk-arg-pairs-raise` running inside the opened call length transaction.
+def xa_gtyp_chk_arg_pairs_raise_loop(hn, args, exps, state, dyn):
     if ((args is None) or (exps is None)):
-        return dyn
+        return xa_vlu_tx_commit_or_raise(dyn)
     else:
         ta = head(args)
         tk = head(exps)
         if al_truthy(xa_gtyp_arg_skip_p(ta, tk, dyn)):
-            return xa_gtyp_chk_arg_pairs_raise(hn, tail(args), tail(exps), state, (cons(xa_gtyp_absorb_unk_deep(tk, head(dyn)), tail(dyn)) if (ta is None) else dyn))
+            return xa_gtyp_chk_arg_pairs_raise_loop(hn, tail(args), tail(exps), state, (
+                cons(xa_vlu_tx_absorb_type(tk, xa_gtyp_absorb_unk_deep(tk, head(dyn))), tail(dyn))
+                if (ta is None)
+                else dyn
+            ))
         else:
             ur = xa_gtyp_compat_one(ta, tk, dyn)
             if al_truthy(head(ur)):
-                return xa_gtyp_chk_arg_pairs_raise(hn, tail(args), tail(exps), state, tail(ur))
+                return xa_gtyp_chk_arg_pairs_raise_loop(hn, tail(args), tail(exps), state, tail(ur))
             else:
                 da = xa_gtyp_deref(ta, head(dyn))
                 dk = xa_gtyp_deref(tk, head(dyn))

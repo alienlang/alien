@@ -1985,7 +1985,7 @@ xae_mod_type_expr_p(Expr, Typs, Aliases, Modmap, Tpset) ->
                         false -> case (S =:= "dyn") of
                             true -> (N =:= 1);
                             false -> case (al_truthy(IsBang) andalso (S =:= "vec")) of
-                                true -> case (N =:= 1) of
+                                true -> case ((N =:= 1) orelse ((N =:= 2) andalso al_truthy(xae_vec_len_ok_p(al_car(al_cdr(Args)))))) of
                                     true ->
                                         xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
                                     false -> nil
@@ -1996,63 +1996,72 @@ xae_mod_type_expr_p(Expr, Typs, Aliases, Modmap, Tpset) ->
                                             xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
                                         false -> nil
                                     end;
-                                    false -> case al_truthy(IsBang) of
-                                        true -> nil;
-                                        false -> case ((S =:= "list") orelse
-                                            (S =:= "vec") orelse
-                                            (S =:= "pvec") orelse
-                                            (S =:= "?") orelse
-                                            (S =:= "future")) of
-                                            true -> case (N =:= 1) of
-                                                true ->
-                                                    xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
-                                                false -> nil
-                                            end;
-                                            false -> case ((S =:= "map") orelse (S =:= "pair")) of
-                                                true -> case (N =:= 2) of
+                                    false -> case (al_truthy(IsBang) andalso al_truthy(xae_typed_vec_head_p(S))) of
+                                        true -> case (N =:= 1) of true -> xae_vec_len_ok_p(al_car(Args)); false -> nil end;
+                                        false -> case al_truthy(IsBang) of
+                                            true -> nil;
+                                            false -> case (S =:= "vec") of
+                                                true -> case ((N =:= 1) orelse ((N =:= 2) andalso al_truthy(xae_vec_len_ok_p(al_car(al_cdr(Args)))))) of
                                                     true ->
-                                                        xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                                        xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
                                                     false -> nil
                                                 end;
-                                                false -> case ((S =:= "values") orelse (S =:= "tuple")) of
-                                                    true -> case (N >= 1) of
-                                                        true ->
-                                                            xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
-                                                        false -> nil
-                                                    end;
-                                                    false -> case (S =:= "struct") of
+                                                false -> case al_truthy(xae_typed_vec_head_p(S)) of
+                                                    true -> case (N =:= 1) of true -> xae_vec_len_ok_p(al_car(Args)); false -> nil end;
+                                                    false -> case ((S =:= "list") orelse (S =:= "pvec") orelse (S =:= "?") orelse (S =:= "future")) of
                                                         true -> case (N =:= 1) of
                                                             true ->
                                                                 xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
                                                             false -> nil
                                                         end;
-                                                        false -> case ((S =:= "fn") orelse (S =:= "function")) of
-                                                            true -> case ((N =:= 2) orelse ((N =:= 3) andalso al_truthy(xae_fn_eff_shape_p(al_nth(2, Args))))) of
+                                                        false -> case ((S =:= "map") orelse (S =:= "pair")) of
+                                                            true -> case (N =:= 2) of
                                                                 true ->
-                                                                    case (xae_proper_list_len_loop(al_car(Args), 0) >= 0) of
-                                                                        true ->
-                                                                            case al_truthy(xae_mod_type_expr_list_p(al_car(Args), Typs, Aliases, Modmap, Tpset)) of
-                                                                                true ->
-                                                                                    xae_mod_type_expr_p(al_car(al_cdr(Args)), Typs, Aliases, Modmap, Tpset);
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end;
+                                                                    xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
                                                                 false -> nil
                                                             end;
-                                                            false -> Ar_1 = xae_mod_lookup_type_arity(RawS, Typs, Aliases, Modmap),
-                                                            case (not (Ar_1 =:= nil orelse Ar_1 =:= [])) of
-                                                                true ->
-                                                                    case (Ar_1 > 0) of
+                                                            false -> case ((S =:= "values") orelse (S =:= "tuple")) of
+                                                                true -> case (N >= 1) of
+                                                                    true ->
+                                                                        xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                                                    false -> nil
+                                                                end;
+                                                                false -> case (S =:= "struct") of
+                                                                    true -> case (N =:= 1) of
                                                                         true ->
-                                                                            case (N =:= Ar_1) of
-                                                                                true ->
-                                                                                    xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
-                                                                                false -> nil
-                                                                            end;
+                                                                            xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
                                                                         false -> nil
                                                                     end;
-                                                                false -> nil
+                                                                    false -> case ((S =:= "fn") orelse (S =:= "function")) of
+                                                                        true -> case ((N =:= 2) orelse ((N =:= 3) andalso al_truthy(xae_fn_eff_shape_p(al_nth(2, Args))))) of
+                                                                            true ->
+                                                                                case (xae_proper_list_len_loop(al_car(Args), 0) >= 0) of
+                                                                                    true ->
+                                                                                        case al_truthy(xae_mod_type_expr_list_p(al_car(Args), Typs, Aliases, Modmap, Tpset)) of
+                                                                                            true ->
+                                                                                                xae_mod_type_expr_p(al_car(al_cdr(Args)), Typs, Aliases, Modmap, Tpset);
+                                                                                            false -> nil
+                                                                                        end;
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
+                                                                        false -> Ar_1 = xae_mod_lookup_type_arity(RawS, Typs, Aliases, Modmap),
+                                                                        case (not (Ar_1 =:= nil orelse Ar_1 =:= [])) of
+                                                                            true ->
+                                                                                case (Ar_1 > 0) of
+                                                                                    true ->
+                                                                                        case (N =:= Ar_1) of
+                                                                                            true ->
+                                                                                                xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                                                                            false -> nil
+                                                                                        end;
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end

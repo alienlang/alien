@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Wave-T21 Pillar C H2L BCE negative control: a nullable or-guard joined with an unguarded fallback must keep bounds checks.
+(def rt-msg (e)
+  (if (and (vecp e) (eq (at e 0) (quote err))) (at e 1) e))
+
+(def hide (x) x)
+
+(def read-nullable ((v (? (vec i64))) (fallback (vec i64)) (a (vec i64)) (b (vec i64)) (i i64)) -> i64
+  (if (or (null v) (= (len v) (+ (len a) (len b))))
+    (let ((w (if (null v) fallback v)))
+      (if (and (>= i 0) (< i (len a))) (vec-ref w i) 0))
+    (error "Runtime type error\n")))
+
+(def main () !try
+  (let ((a (vec 1 2)) (b (vec 3)) (v (vec 10 20 30)) (short (vec 10)))
+    (list (read-nullable (hide v) short a b (hide 1))
+          (read-nullable (hide nil) short a b (hide 0))
+          (rt-msg (xa-try (lambda () (read-nullable (hide nil) short a b (hide 1)))))
+          (rt-msg (xa-try (lambda () (read-nullable (hide short) short a b (hide 1))))))))

@@ -1794,6 +1794,8 @@ func xaGtypEvalApplyLike(hn any, args_orig any, arg_vals any, env any, state any
 					dyn1 := xaGtypChkApplyClaims(alTail(arg_vals), remOrig, nth(1, ft0), env, state, nth(2, ap))
 					return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
 				}
+			} else if alTruthy(xaVluTypeHasVnP(ft0, alHead(dyn))) {
+				return xaVluApplyVn(hn, ft0, args_orig, arg_vals, env, state, dyn)
 			} else {
 				dyn1 := xaGtypChkApplyClaims(alTail(arg_vals), remOrig, nth(1, ft0), env, state, dyn)
 				return xaGtypCallFnType(hn, ft0, nth(1, ft0), nil, env, state, dyn1)

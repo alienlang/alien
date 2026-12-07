@@ -144,6 +144,8 @@ xac_compiler_modules() ->
         "xa_comp_effclaim.aln",
         "xa_comp_sym.aln",
         "xa_comp_vecn.aln",
+        "xa_comp_vecn_lin.aln",
+        "xa_comp_vecn_unify.aln",
         "xa_comp_refine.aln",
         "xa_comp_refine_ctr.aln",
         "xa_comp_rec.aln",

@@ -143,6 +143,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 
 // Recognizes the five packed length-indexed vector constructors, whose element type is fixed by the kind
 // itself so `(f64-vec N)` takes only the compile-time length.
@@ -267,7 +268,7 @@ func xaVecnSymSuffixP(suf any) any {
 // or the string is not a length-indexed descriptor at all.
 func xaVecnDescSymName(tp any) any {
 	suf := xaVecnDescSuffix(tp)
-	if alTruthy(xaVecnSymSuffixP(suf)) {
+	if (alTruthy(xaVecnSymSuffixP(suf)) && (!alTruthy(xaVlinDescSuffixP(suf)))) {
 		return alSub(suf, 1, alLen(suf))
 	} else {
 		return nil
@@ -303,7 +304,12 @@ func xaVecnLenSymP(x any) any {
 // Tests whether a type argument may sit in a vector length slot at all, the shape test `xa-vecn-parse`
 // applies before any declaration lookup: an integer literal, or a plausible parameter name.
 func xaVecnLenArgP(x any) any {
-	return alOr(xaVecnIntLitP(x), func() any { return xaVecnLenSymP(x) })
+	return alOr(
+		pairp(x),
+		func() any {
+			return alOr(xaVecnIntLitP(x), func() any { return xaVecnLenSymP(x) })
+		},
+	)
 }
 
 // Reports whether a symbolic length name is declared, by the enclosing header's own type parameters or
@@ -317,7 +323,9 @@ func xaVecnLenDeclaredP(nm any, stbl any, isstypes any, tpset any, allow_alltp a
 // budget, or a symbolic name the enclosing signature declared.
 func xaVecnLenArgOkP(raw any, stbl any, isstypes any, tpset any, allow_alltp any) any {
 	nm := xaVecnLenSymName(raw)
-	if (nm == nil) {
+	if pairp(raw) {
+		return (!(xaVlinNormLen(raw, []any{alSym("vec"), raw}, stbl, isstypes, tpset, allow_alltp) == nil))
+	} else if (nm == nil) {
 		return xaVecnLenOkP(raw)
 	} else {
 		return xaVecnLenDeclaredP(nm, stbl, isstypes, tpset, allow_alltp)
@@ -329,7 +337,9 @@ func xaVecnLenArgOkP(raw any, stbl any, isstypes any, tpset any, allow_alltp any
 // so the fix (adding it to the generic header) is obvious.
 func xaVecnNormLen(pr any, typ any, stbl any, isstypes any, tpset any, allow_alltp any) any {
 	nm := xaVecnLenSymName(nth(2, pr))
-	if (nm == nil) {
+	if pairp(nth(2, pr)) {
+		return xaVlinNormLen(nth(2, pr), typ, stbl, isstypes, tpset, allow_alltp)
+	} else if (nm == nil) {
 		return xaVecnCheckLen(pr, typ)
 	} else if alTruthy(xaVecnLenDeclaredP(nm, stbl, isstypes, tpset, allow_alltp)) {
 		return xaVecnSymSuffix(nm)
@@ -352,7 +362,7 @@ func xaVecnParse(typ any) any {
 		return nil
 	} else {
 		raw := stringDowncase(alStr(alHead(typ)))
-		kind := func() any { if ((alLen(raw) > 1) && alEqual(alAt(raw, 0), 33)) { return alSub(raw, 1, alLen(raw)) }; return raw }()
+		kind := func() any { if ((alLen(raw) > 1) && (alEqual(alAt(raw, 0), 33) || alTruthy(xaBorHeadP(raw)))) { return alSub(raw, 1, alLen(raw)) }; return raw }()
 		args := alTail(typ)
 		argc := xaListLen(args)
 		if (alEqual(kind, "vec") && alEqual(argc, 2) && alTruthy(xaVecnLenArgP(nth(1, args)))) {
@@ -383,7 +393,8 @@ func xaVecnCheckLen(pr any, typ any) any {
 func xaVecnRolesPush(typ any, rem any) any {
 	pr := xaVecnParse(typ)
 	if (!(pr == nil)) {
-		rem1 := alCons(alCons(nth(2, pr), true), rem)
+		l := nth(2, pr)
+		rem1 := func() any { if pairp(l) { return xaVlinRoleItems(nth(1, xaVlinParseData(l, nil)), rem) }; return alCons(alCons(l, true), rem) }()
 		if (nth(1, pr) == nil) {
 			return rem1
 		} else {
@@ -543,39 +554,22 @@ func xaVecnLenRigidP(l any) any {
 	return (pairp(l) && alEqual(alHead(l), "tp"))
 }
 
-// Follows a flexible length variable through the substitution; literals and rigid parameters pass through.
+// Follows flexible variables inside any length slot (atomic or compound `"lin"`), collapsing
+// resolved sums to their canonical form or `nil` on budget overflow.
 func xaVecnDerefLen(l any, subst any) any {
-	if alTruthy(xaVecnLenVarP(l)) {
-		return xaGtypDeref(l, subst)
-	} else {
-		return l
-	}
+	return xaVluDerefLen(l, subst)
 }
 
-// Human-readable spelling of a length slot for a diagnostic: a count prints as itself and a parameter by
-// its declared name, so `N` in an error reads exactly as it was written.
+// Human-readable spelling of a length slot for a diagnostic: counts print as themselves,
+// parameters by name, and compound linear lengths in user-facing grammar form.
 func xaVecnFmtLen(l any, subst any) any {
-	d := xaVecnDerefLen(l, subst)
-	if (d == nil) {
-		return "_"
-	} else if alTruthy(xaVecnLenRigidP(d)) {
-		return nth(1, d)
-	} else if alTruthy(xaVecnLenVarP(d)) {
-		return "_"
-	} else {
-		return alStr(d)
-	}
+	return xaVluFmtLen(l, subst)
 }
 
-// Resolves a length slot for a reported or stored type: a bound flexible variable collapses to the count
-// or parameter it stands for, an unbound one stays itself so later unification can still fix it.
+// Resolves a length slot for a reported or stored type: bound variables collapse to their count,
+// rigid parameter, or canonical linear slot; budget overflow or unknown `any` returns `nil` to widen.
 func xaVecnResolveLen(l any, subst any) any {
-	d := xaVecnDerefLen(l, subst)
-	if (d == nil) {
-		return l
-	} else {
-		return d
-	}
+	return xaVecnDerefLen(l, subst)
 }
 
 // Binds a flexible length variable to `val` in the substitution, the one write length unification makes.
@@ -583,14 +577,28 @@ func xaVecnBindLen(l any, val any, subst any) any {
 	return xaAvlPut(xaGtypUvKey(nth(1, l)), val, subst)
 }
 
-// Unifies two length slots, the Wave-T12 core: equal counts and equal rigid parameters pass, a flexible
-// variable takes on the other side, and every remaining pairing (two different counts, two different rigid
-// parameters, a rigid parameter against a count) fails so a length is never invented. Returns `(ok . subst)`.
+// Unifies two length slots: equal canonical slots pass, any compound `"lin"` slot records an equation
+// in the active call length transaction instead of solving greedily, and atomic flexible variables
+// bind as in Wave-T12. Returns `(ok . subst)`.
 func xaVecnUnifyLen(l1 any, l2 any, subst any) any {
 	d1 := xaVecnDerefLen(l1, subst)
 	d2 := xaVecnDerefLen(l2, subst)
-	if alEqual(d1, d2) {
+	if ((d1 == nil) || (d2 == nil)) {
+		return alCons(nil, subst)
+	} else if alEqual(d1, d2) {
 		return alCons(true, subst)
+	} else if (alTruthy(xaVlinP(l1)) ||
+		alTruthy(xaVlinP(l2)) ||
+		alTruthy(xaVlinP(d1)) ||
+		alTruthy(xaVlinP(d2)) ||
+		(alTruthy(subst) &&
+			(!(alGet(subst, " ?vlrec") == nil)) &&
+			(alTruthy(xaVecnLenVarP(d1)) || alTruthy(xaVecnLenVarP(d2))))) {
+		if (alTruthy(subst) && (!(alGet(subst, " ?vltx") == nil))) {
+			return alCons(true, xaVluTxAdd(d1, d2, subst))
+		} else {
+			return alCons(nil, subst)
+		}
 	} else if alTruthy(xaVecnLenVarP(d1)) {
 		return alCons(true, xaVecnBindLen(d1, d2, subst))
 	} else if alTruthy(xaVecnLenVarP(d2)) {
@@ -600,12 +608,15 @@ func xaVecnUnifyLen(l1 any, l2 any, subst any) any {
 	}
 }
 
-// Diagnostic for a rejected length pairing, naming the parameter whose two sides disagree when one side is
-// a declared parameter and the two concrete counts otherwise.
+// Diagnostic for a rejected length pairing, naming the parameter or compound expression when one
+// side is symbolic/linear and the two concrete counts otherwise.
 func xaVecnLenMismatchMsg(l1 any, l2 any, subst any) any {
 	d1 := xaVecnDerefLen(l1, subst)
 	d2 := xaVecnDerefLen(l2, subst)
-	if (alTruthy(xaVecnLenRigidP(d1)) || alTruthy(xaVecnLenRigidP(d2))) {
+	if (alTruthy(xaVecnLenRigidP(d1)) ||
+		alTruthy(xaVecnLenRigidP(d2)) ||
+		alTruthy(xaVlinP(d1)) ||
+		alTruthy(xaVlinP(d2))) {
 		return alCat("length mismatch: ", alCat(xaVecnFmtLen(d2, subst), alCat(" vs ", xaVecnFmtLen(d1, subst))))
 	} else {
 		return alCat("vector length mismatch: expected ", alCat(xaVecnFmtLen(d2, subst), alCat(", got ", xaVecnFmtLen(d1, subst))))
@@ -669,36 +680,33 @@ func xaGtypUnifyVn(t1 any, t2 any, rem any, subst any, n any) any {
 		}
 	} else if (alEqual(nth(1, t2), "vec") == nil) {
 		return alCons(nil, subst)
-	} else if (pairp(t1) &&
-		alEqual(alHead(t1), "h") &&
-		alEqual(nth(1, t1), "vec") &&
-		pairp(xaNthSafe(2, t1)) &&
-		alEqual(xaListLen(xaNthSafe(2, t1)), xaVecnDerefLen(nth(3, t2), subst))) {
-		return xaGtypUnifyLoopN(xaGtypPushAllToOne(xaNthSafe(2, t1), nth(2, t2), rem), subst, n)
-	} else if (pairp(t1) &&
-		alEqual(alHead(t1), "g") &&
-		alEqual(nth(1, t1), "tuple") &&
-		alEqual(xaListLen(nth(2, t1)), xaVecnDerefLen(nth(3, t2), subst))) {
-		return xaGtypUnifyLoopN(xaGtypPushAllToOne(nth(2, t1), nth(2, t2), rem), subst, n)
+	} else if (pairp(t1) && alEqual(alHead(t1), "h") && alEqual(nth(1, t1), "vec") && pairp(xaNthSafe(2, t1))) {
+		lr := xaVecnUnifyLen(xaListLen(xaNthSafe(2, t1)), nth(3, t2), subst)
+		if alTruthy(alHead(lr)) {
+			return xaGtypUnifyLoopN(xaGtypPushAllToOne(xaNthSafe(2, t1), nth(2, t2), rem), alTail(lr), n)
+		} else {
+			return alCons(nil, subst)
+		}
+	} else if (pairp(t1) && alEqual(alHead(t1), "g") && alEqual(nth(1, t1), "tuple")) {
+		lr := xaVecnUnifyLen(xaListLen(nth(2, t1)), nth(3, t2), subst)
+		if alTruthy(alHead(lr)) {
+			return xaGtypUnifyLoopN(xaGtypPushAllToOne(nth(2, t1), nth(2, t2), rem), alTail(lr), n)
+		} else {
+			return alCons(nil, subst)
+		}
 	} else if (pairp(t1) &&
 		alEqual(alHead(t1), "g") &&
 		alEqual(nth(1, t1), "vec") &&
 		alEqual(xaListLen(nth(2, t1)), 1) &&
-		(!(xaGtypVecLitLen(t1) == nil)) &&
-		(!(alHead(xaVecnUnifyLen(nth(3, t2), xaGtypVecLitLen(t1), subst)) == nil))) {
-		lr := xaVecnUnifyLen(nth(3, t2), xaGtypVecLitLen(t1), subst)
-		if alTruthy(xaGtypCovArgOkP(alHead(nth(2, t1)), nth(2, t2), alTail(lr))) {
+		(!(xaGtypVecLitLen(t1) == nil))) {
+		lr := xaVecnUnifyLen(xaGtypVecLitLen(t1), nth(3, t2), subst)
+		if (alHead(lr) == nil) {
+			return alCons(nil, subst)
+		} else if alTruthy(xaGtypCovArgOkP(alHead(nth(2, t1)), nth(2, t2), alTail(lr))) {
 			return xaGtypUnifyLoopN(alCons(alCons(alHead(nth(2, t1)), nth(2, t2)), rem), alTail(lr), n)
 		} else {
 			return alCons(nil, alTail(lr))
 		}
-	} else if (pairp(t1) &&
-		alEqual(alHead(t1), "h") &&
-		alEqual(nth(1, t1), "vec") &&
-		pairp(xaNthSafe(2, t1)) &&
-		alTruthy(xaVecnLenVarP(xaVecnDerefLen(nth(3, t2), subst)))) {
-		lr := xaVecnUnifyLen(nth(3, t2), xaListLen(xaNthSafe(2, t1)), subst)
-		return xaGtypUnifyLoopN(xaGtypPushAllToOne(xaNthSafe(2, t1), nth(2, t2), rem), alTail(lr), n)
 	} else {
 		return alCons(nil, subst)
 	}
@@ -812,10 +820,10 @@ func xaGtypEvalPackedVecn(hn any, argc any, args_orig any, arg_vals any, env any
 		return xaGtypEvalPackedVecnExt(hn, argc, args_orig, arg_vals, env, state, dyn)
 	} else if alEqual(argc, 2) {
 		if alEqual(alSub(hn, (alLen(hn) - 5), alLen(hn)), "-make") {
-			nlit := alHead(args_orig)
 			dyn1 := xaGtypChkBiArgs(hn, argc, arg_vals, 0, state, dyn)
-			if alTruthy(xaVecnLenOkP(nlit)) {
-				return alCons(xaGtypMkVnK(vk, xaVecnPackedElem(vk), nlit, alSym("inf")), dyn1)
+			nlen := xaVluLenExpr(alHead(args_orig), env, state, alHead(dyn1))
+			if ((!(nlen == nil)) && alTruthy(xaVlinNonnegP(nlen, xaVluFacts(alHead(dyn1))))) {
+				return alCons(xaGtypMkVnK(vk, xaVecnPackedElem(vk), nlen, alSym("inf")), dyn1)
 			} else {
 				return alCons(vk, dyn1)
 			}
@@ -841,17 +849,18 @@ func xaGtypEvalPackedVecn(hn any, argc any, args_orig any, arg_vals any, env any
 	}
 }
 
-// Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T N)`
-// (length marked inferred, like the packed `*-make` builtins) when `n` is a usable literal length. A `nil` fill
-// (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
-func xaGtypEvalVecMake(args_orig any, arg_vals any, state any, dyn any) any {
+// Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T L)`
+// (length marked inferred, like the packed `*-make` builtins) when `n` is a length expression whose
+// non-negativity is entailed. A `nil` fill or a zero length leaves the element type unknown.
+func xaGtypEvalVecMake(args_orig any, arg_vals any, env any, state any, dyn any) any {
 	dyn1 := xaGtypChkBiArgs("vec-make", 2, arg_vals, 0, state, dyn)
 	er := xaGtypEvalVecElems(alTail(arg_vals), dyn1, alVecRef(state, 10))
 	vt := alHead(er)
 	et0 := func() any { if (pairp(vt) && alEqual(alHead(vt), "g")) { return alHead(nth(2, vt)) }; return nil }()
-	et := func() any { if (alEqual(et0, "nil") || alEqual(alHead(args_orig), 0)) { return nil }; return et0 }()
-	if alTruthy(xaVecnLenOkP(alHead(args_orig))) {
-		return alCons(xaGtypMkVnK("vec", et, alHead(args_orig), alSym("inf")), alTail(er))
+	nlen := xaVluLenExpr(alHead(args_orig), env, state, alHead(alTail(er)))
+	et := func() any { if (alEqual(et0, "nil") || alEqual(nlen, 0)) { return nil }; return et0 }()
+	if ((!(nlen == nil)) && alTruthy(xaVlinNonnegP(nlen, xaVluFacts(alHead(alTail(er)))))) {
+		return alCons(xaGtypMkVnK("vec", et, nlen, alSym("inf")), alTail(er))
 	} else {
 		return alCons([]any{"g", "vec", []any{et}}, alTail(er))
 	}
@@ -884,10 +893,12 @@ func xaGtypEvalPackedVecnExt(hn any, argc any, args_orig any, arg_vals any, env 
 }
 
 // Refreshes a length slot at a call site exactly as the element type is refreshed: a rigid parameter maps
-// through the skolem map and a variable through the call's variable map, allocating a fresh variable when
-// it is new, so a generic length never stays rigid in a caller. Returns `(len uvmap gid)`.
+// through the skolem map, a variable through the call's variable map (allocating a fresh variable when new),
+// and a compound `"lin"` refreshes every term inside it. Returns `(len uvmap gid)`.
 func xaVecnFreshLen(l any, tmap any, uvmap any, gid any) any {
-	if (alTruthy(xaVecnLenRigidP(l)) && (!(tmap == nil))) {
+	if alTruthy(xaVlinP(l)) {
+		return xaVluFreshLen(l, tmap, uvmap, gid)
+	} else if (alTruthy(xaVecnLenRigidP(l)) && (!(tmap == nil))) {
 		th := xaAvlGet(nth(1, l), tmap)
 		return []any{func() any { if (th == nil) { return l }; return alTail(th) }(), uvmap, gid}
 	} else if alTruthy(xaVecnLenVarP(l)) {
@@ -909,17 +920,12 @@ func xaVecnFreshLen(l any, tmap any, uvmap any, gid any) any {
 // a fresh variable at each call site, so one substitution carries value-type and length bindings alike.
 func xaVecnRawLen(pr any, rawt any, tmap any, st0 any) any {
 	nm := xaVecnLenSymName(nth(2, pr))
-	if (nm == nil) {
+	if pairp(nth(2, pr)) {
+		return xaVlinRawLen(nth(2, pr), rawt, tmap, st0)
+	} else if (nm == nil) {
 		return xaVecnCheckLen(pr, rawt)
 	} else {
-		thit := xaAvlGet(nm, tmap)
-		if (!(thit == nil)) {
-			return alTail(thit)
-		} else if alTruthy(xaSbHasP(nm, xaSbGetVal(" ?all_tparams", st0))) {
-			return []any{"tp", nm}
-		} else {
-			panic(alCat("Type error: undeclared length parameter ", alCat(nm, alCat(" in ", formatSexp(rawt)))))
-		}
+		return xaVlinRawName(nm, rawt, tmap, st0)
 	}
 }
 
@@ -1058,10 +1064,15 @@ func xaVecnLenGuardOpt(psym any, popt any, peers any) any {
 func xaVecnOccsOf(psym any, pt any) any {
 	nm := xaVecnPtypeSym(pt)
 	rs := xaRecLenOccs(psym, pt)
-	if (nm == nil) {
-		return rs
-	} else {
+	lin := xaVlinPtypeLin(pt)
+	if alTruthy(lin) {
+		return alCons([]any{psym, lin, xaVecnPtypeOptP(pt)}, rs)
+	} else if alTruthy(nm) {
 		return alCons([]any{psym, nm, xaVecnPtypeOptP(pt)}, rs)
+	} else if alTruthy(xaVlinPtypeUnionP(pt)) {
+		return xaVlinUnionOccs(xaVlinPtypeSlots(pt), psym, rs)
+	} else {
+		return rs
 	}
 }
 
@@ -1101,7 +1112,7 @@ func xaVecnOccsGuards(own any, prior any, acc any) any {
 		return xaVecnConjList(reverse(acc))
 	} else {
 		o := alHead(own)
-		g := xaVecnLenGuardOpt(nth(0, o), nth(2, o), xaVecnOccPeers(prior, nth(1, o), nth(0, o), nil))
+		g := func() any { if alTruthy(xaVlinP(nth(1, o))) { return nil }; return xaVecnLenGuardOpt(nth(0, o), nth(2, o), xaVecnOccPeers(prior, nth(1, o), nth(0, o), nil)) }()
 		return xaVecnOccsGuards(
 			alTail(own),
 			xaAppendFast(prior, []any{o}),
@@ -1181,8 +1192,11 @@ func xaVecnRetLenGuard(rsym any, rtype any, params any, ptypes any) any {
 // evaluated exactly as before and a failure traps with the same `Runtime type error` every other
 // synthesized guard raises.
 func xaVecnWrapRetLen(body any, rtype any, params any, ptypes any) any {
-	g := xaVecnRetLenGuard(alSym("__air_ret"), rtype, params, ptypes)
-	if (g == nil) {
+	expected := xaVlinRetExpected(rtype, params, ptypes)
+	g := func() any { if alTruthy(expected) { return nil }; return xaVecnRetLenGuard(alSym("__air_ret"), rtype, params, ptypes) }()
+	if alTruthy(expected) {
+		return xaVlinWrapRetExpected(body, rtype, expected)
+	} else if (g == nil) {
 		return body
 	} else {
 		return []any{
@@ -1200,11 +1214,17 @@ func xaVecnWrapRetLen(body any, rtype any, params any, ptypes any) any {
 // the lowering store one wrapped body for the closed-world pass to rebuild from, so no guard is lost when
 // closed-world elision rewraps a definition.
 func xaVecnWrapRetGuards(body any, rtype any, symret any, params any, ptypes any, cmod any) any {
-	return xaVecnWrapRetLen(
-		func() any { if (symret == nil) { return body }; return xaAirLCmodWrapRetGuard(body, rtype, cmod) }(),
+	return xaVlinWrapRetUnion(
+		xaVecnWrapRetLen(
+			func() any { if (symret == nil) { return body }; return xaAirLCmodWrapRetGuard(body, rtype, cmod) }(),
+			rtype,
+			params,
+			ptypes,
+		),
 		rtype,
 		params,
 		ptypes,
+		cmod,
 	)
 }
 

@@ -1041,7 +1041,7 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 				return body3r
 			} else {
 				rp := xaAirLCmodRevParamTypes(useParams, ptypes, nil, nil)
-				return xaAirLCmodWrapParamGuardsRev(alHead(rp), alTail(rp), body3r, cmod)
+				return xaVlinWrapParamGuards(alHead(rp), alTail(rp), body3r, cmod, rtype)
 			}
 		}()
 		body := xaAirLStripContracts(body4)
@@ -1100,7 +1100,7 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 					func() any { if alTruthy(guardP) { return xaAirLCmodRawStructParams(useParams, ptypes, cmod, nil) }; return nil }(),
 					xaAirLCmodUniqParams(fname, useParams, cmod),
 				)
-				sgi := func() any { if (alTruthy(guardP) && (!alTruthy(tracedP))) { return []any{body3r, useParams, ptypes, xaAirLCmodParamDescs(useParams, ptypes, cmod, nil)} }; return nil }()
+				sgi := func() any { if (alTruthy(guardP) && (!alTruthy(tracedP))) { return []any{body3r, useParams, ptypes, xaAirLCmodParamDescs(useParams, ptypes, cmod, nil), rtype} }; return nil }()
 				return xaAirOk(
 					xaDwsDefWithInfo(
 						[]any{
@@ -3684,7 +3684,7 @@ func xaAirLCwDroppedKst(rnames any, cg any, proofs any, acc any) any {
 // leaving out the struct guards of the dropped parameters.
 func xaAirLCwRewrapBody(sgi any, drops any, cmod any) any {
 	rp := xaAirLCmodRevParamTypes(nth(1, sgi), xaVecnCwDropTypes(nth(2, sgi), drops, nil), nil, nil)
-	return xaAirLStripContracts(xaAirLCmodWrapParamGuardsRev(alHead(rp), alTail(rp), nth(0, sgi), cmod))
+	return xaAirLStripContracts(xaVlinWrapParamGuards(alHead(rp), alTail(rp), nth(0, sgi), cmod, nth(4, sgi)))
 }
 
 // True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.

@@ -916,7 +916,7 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
         } else {
             {
                 let rp = xa_air_l_cmod_rev_param_types(use_params, ptypes, None, None);
-                xa_air_l_cmod_wrap_param_guards_rev(head(rp), tail(rp), body3r, cmod)
+                xa_vlin_wrap_param_guards(head(rp), tail(rp), body3r, cmod, rtype)
             }
         };
         let body = xa_air_l_strip_contracts(body4);
@@ -965,7 +965,7 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
                     xa_air_l_cmod_uniq_params(fname, use_params, cmod)
                 );
                 let sgi = if (al_truthy(&(guard_p)) && (!al_truthy(&(traced_p)))) {
-                    vec![body3r, use_params, ptypes, xa_air_l_cmod_param_descs(use_params, ptypes, cmod, None)]
+                    vec![body3r, use_params, ptypes, xa_air_l_cmod_param_descs(use_params, ptypes, cmod, None), rtype]
                 } else {
                     None
                 };
@@ -3193,7 +3193,7 @@ pub fn xa_air_l_cw_dropped_kst(rnames: Val, cg: Val, proofs: Val, acc: Val) -> V
 /// leaving out the struct guards of the dropped parameters.
 pub fn xa_air_l_cw_rewrap_body(sgi: Val, drops: Val, cmod: Val) -> Val {
     let rp = xa_air_l_cmod_rev_param_types(nth(1, sgi), xa_vecn_cw_drop_types(nth(2, sgi), drops, None), None, None);
-    xa_air_l_strip_contracts(xa_air_l_cmod_wrap_param_guards_rev(head(rp), tail(rp), nth(0, sgi), cmod))
+    xa_air_l_strip_contracts(xa_vlin_wrap_param_guards(head(rp), tail(rp), nth(0, sgi), cmod, nth(4, sgi)))
 }
 
 /// True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.

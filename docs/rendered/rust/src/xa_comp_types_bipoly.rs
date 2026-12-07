@@ -904,7 +904,11 @@ pub fn xa_gtyp_fresh_uvs_cont(val: Val, tmap: Val, uvmap: Val, kstk: Val, gid: V
                 xa_gtyp_fresh_uvs_eval(head(todo), tmap, uvmap, cons(vec![9, ndone, tail(todo), inf], rem), gid)
             }
         } else if (kind == 10) {
-            xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), tmap, uvmap, rem, gid)
+            xa_gtyp_fresh_uvs_cont(if (nth(2, fr)).is_none() {
+                (if (nth(1, fr) == "vec") { vec!["g", "vec", vec![val]] } else { nth(1, fr) })
+            } else {
+                xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr))
+            }, tmap, uvmap, rem, gid)
         } else {
             xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_opt(val), tmap, uvmap, rem, gid)
         }
@@ -1008,7 +1012,11 @@ pub fn xa_gtyp_inst_poly_cont(val: Val, min_gid: Val, uvmap: Val, kstk: Val, gid
                 xa_gtyp_inst_poly_eval(head(todo), min_gid, uvmap, cons(vec![9, ndone, tail(todo), inf], rem), gid)
             }
         } else if (kind == 10) {
-            xa_gtyp_inst_poly_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), min_gid, uvmap, rem, gid)
+            xa_gtyp_inst_poly_cont(if (nth(2, fr)).is_none() {
+                (if (nth(1, fr) == "vec") { vec!["g", "vec", vec![val]] } else { nth(1, fr) })
+            } else {
+                xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr))
+            }, min_gid, uvmap, rem, gid)
         } else {
             xa_gtyp_inst_poly_cont(xa_gtyp_mk_opt(val), min_gid, uvmap, rem, gid)
         }
@@ -1049,7 +1057,8 @@ pub fn xa_gtyp_inst_poly_eval(tp: Val, min_gid: Val, uvmap: Val, kstk: Val, gid:
     } else if (pairp(tp) && (head(tp) == "u")) {
         xa_gtyp_inst_poly_eval(nth(1, tp), min_gid, uvmap, cons(vec![3, nth(2, tp)], kstk), gid)
     } else if al_truthy(&(xa_gtyp_vn_p(tp))) {
-        xa_gtyp_inst_poly_eval(nth(2, tp), min_gid, uvmap, cons(vec![10, nth(1, tp), nth(3, tp), xa_nth_safe(4, tp)], kstk), gid)
+        let lr = xa_vlu_inst_poly_len(nth(3, tp), min_gid, uvmap, gid);
+        xa_gtyp_inst_poly_eval(nth(2, tp), min_gid, nth(1, lr), cons(vec![10, nth(1, tp), nth(0, lr), xa_nth_safe(4, tp)], kstk), nth(2, lr))
     } else {
         xa_gtyp_inst_poly_cont(tp, min_gid, uvmap, kstk, gid)
     }
@@ -1080,6 +1089,12 @@ pub fn xa_gtyp_has_uv_ge_p(stk: Val, min_gid: Val, subst: Val) -> Val {
             xa_gtyp_has_uv_ge_p(cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), min_gid, subst)
         } else if (pairp(t0) && (head(t0) == "u")) {
             xa_gtyp_has_uv_ge_p(cons(nth(1, t0), cons(nth(2, t0), rem)), min_gid, subst)
+        } else if al_truthy(&(xa_gtyp_vn_p(t0))) {
+            if al_truthy(&(xa_vlu_len_has_uv_ge_p(nth(3, t0), min_gid, subst))) {
+                true
+            } else {
+                xa_gtyp_has_uv_ge_p(cons(nth(2, t0), rem), min_gid, subst)
+            }
         } else {
             xa_gtyp_has_uv_ge_p(rem, min_gid, subst)
         }
@@ -2938,7 +2953,10 @@ pub fn xa_gtyp_fn_ref_type(nm: Val, state: Val, dyn_: Val) -> Val {
         let fr = xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, head(fr0), tail(fr0));
         let tmap1 = head(fr);
         let gid1 = tail(fr);
-        let subst1 = head(xa_gtyp_eff_tp_note_ref(nm, xa_gtyp_tmap_names(tmap1), tmap1, state, dyn_));
+        let subst1 = xa_vlu_note_tmap_names(
+            tmap1,
+            head(xa_gtyp_eff_tp_note_ref(nm, xa_gtyp_tmap_names(tmap1), tmap1, state, dyn_))
+        );
         let iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None);
         let iptypes = (if fneff.is_none() { iptypes0 } else { xa_gtyp_inst_eff_ptypes(iptypes0, fneff, None) });
         let feff1 = if fneff.is_none() {
@@ -3109,7 +3127,7 @@ pub fn xa_gtyp_call_fn_type(callee: Val, ftype: Val, arg_vals: Val, args_orig: V
             let feff2 = (if emap.is_none() { feff } else { xa_gtyp_eff_subst_one(feff, evs, emap, sym("subst"), None) });
             let _efok = xa_gtyp_chk_call_eff_allowed(callee, feff2, state);
             let fret2 = (if emap.is_none() { fret } else { xa_gtyp_rw_eff_eval(fret, evs, emap, sym("substt"), None) });
-            cons(xa_gtyp_resolve_eval(fret2, head(dyn2), None), dyn2)
+            cons(xa_vlu_widen_call_ret(xa_gtyp_resolve_eval(fret2, head(dyn2), None), cons(fret2, fps1)), dyn2)
         }
     } else if (pairp(ft) && (head(ft) == "uv")) {
         let _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn_);
@@ -3155,7 +3173,9 @@ pub fn xa_gtyp_count_uv(uid: Val, stk: Val, subst: Val, cnt: Val) -> Val {
         } else if (pairp(t0) && (head(t0) == "fn")) {
             xa_gtyp_count_uv(uid, cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), subst, cnt)
         } else if al_truthy(&(xa_gtyp_vn_p(t0))) {
-            xa_gtyp_count_uv(uid, cons(nth(2, t0), rem), subst, cnt)
+            xa_gtyp_count_uv(uid, cons(nth(2, t0), cons(nth(3, t0), rem)), subst, cnt)
+        } else if al_truthy(&(xa_vlin_p(t0))) {
+            xa_gtyp_count_uv(uid, xa_vlu_push_vars(nth(2, t0), rem), subst, cnt)
         } else {
             xa_gtyp_count_uv(uid, rem, subst, cnt)
         }

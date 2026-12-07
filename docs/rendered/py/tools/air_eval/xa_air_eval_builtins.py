@@ -472,6 +472,18 @@ def xaire_builtin_rt_alias(bname: str) -> str | None:
             return "rt_b_vec_ref"
         case "vec-set":
             return "rt_b_vec_set"
+        case "vec-append":
+            return "rt_b_vecx_append"
+        case "vec-push":
+            return "rt_b_vecx_push"
+        case "vec-sub":
+            return "rt_b_vecx_sub"
+        case "vec-take":
+            return "rt_b_vecx_take"
+        case "vec-drop":
+            return "rt_b_vecx_drop"
+        case "vec-tail":
+            return "rt_b_vecx_tail"
         case "string-eq-at" | "bytes-span-eq":
             return "rt_b_string_eq_at"
         case "string-join":

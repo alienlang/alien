@@ -2079,9 +2079,12 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                 let issues = xat_static_audit(forms, arities);
                 let bad_tr = xat_audit_tail_rec(forms);
                 let bad_ns = xat_append_list(xat_check_ns_loop(names, None), xat_check_type_ns_loop(tnames, None));
-                let bor_g = al_or(xat_phase0_t18c_guard_selfcheck(), || xat_phase0_t18c_borrow_guard(raw_forms));
-                if (!bor_g.is_none()) {
-                    concat("Phase 0 Wave-T18 borrow source guard: ", bor_g)
+                let bor_g = xat_phase0_t21_selfcheck(raw_forms);
+                let t18g = al_or(xat_phase0_t18c_guard_selfcheck(), || xat_phase0_t18c_borrow_guard(raw_forms));
+                if al_truthy(&(bor_g)) {
+                    concat("Phase 0 linear length source guard: ", bor_g)
+                } else if al_truthy(&(t18g)) {
+                    concat("Phase 0 Wave-T18 borrow source guard: ", t18g)
                 } else if (!dup_defs.is_none()) {
                     concat("Phase 0 duplicate def: ", head(dup_defs))
                 } else if (!dup_types.is_none()) {

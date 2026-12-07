@@ -2229,7 +2229,7 @@ func xarRenderKotlinProgramFull(forms0 any, annotate any, cases any, docs any) (
 		env0 := xarKtEnvSeedTopDefs(forms, xarKtEnvEmpty(stbl), stbl)
 		banner := xarKtRenderBanner(stats)
 		body := xarKtRenderTopLoop(forms, stbl, annotate, env0, docs, "t:", 0, 0, nil)
-		out := xarGoFixUtf8(alCat(banner, body))
+		out := xarGoFixUtf8(alCat(banner, xarT21KotlinPrelude(body), body))
 		return []any{out, alAt(stats, 0), alAt(stats, 1), alAt(stats, 2), xarCountLines(out)}
 	}()
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3), alAt(r, 4)

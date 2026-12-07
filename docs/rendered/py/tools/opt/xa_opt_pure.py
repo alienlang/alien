@@ -132,6 +132,18 @@ def xao_pure_op_p(sym_2):
         return True
     elif al_equal(__xar_case_k, sym("vec-len")):
         return True
+    elif al_equal(__xar_case_k, sym("vec-append")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-push")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-sub")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-take")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-drop")):
+        return True
+    elif al_equal(__xar_case_k, sym("vec-tail")):
+        return True
     elif al_equal(__xar_case_k, sym("map-len")):
         return True
     elif al_equal(__xar_case_k, sym("map-get-or")):
@@ -763,43 +775,20 @@ def xao_uniq_typed_vec_ctor_p(s: str) -> bool:
 def xao_valid_vec_len_p(x) -> bool:
     return (numberp(x) and (al_bool((not f64p(x))) and (al_bool((x >= 0)) and al_bool((x <= 1048576)))))
 
-# Wave-T12 #5: a vector length slot is either today's literal index or a symbolic length variable bound by the
-# enclosing generic header (`tpset`) or by an alias substitution; a free length symbol stays rejected.
+# Wave-T12 #5 / Wave-T21 Pillar C: a vector length slot is a literal, header length variable, or bounded linear length expression.
 # local
 def xao_vec_len_ctx_p(x, tpset, subst, depth: int) -> bool:
-    if al_truthy(xao_valid_vec_len_p(x)):
-        return True
-    elif ((depth >= 32) or (not al_truthy(xao_non_nil_sym_p(x)))):
-        return None
-    else:
-        s = string_downcase(str(x))
-        if ((not (subst is None)) and (s in subst)):
-            bnd = subst.get(s)
-            return xao_vec_len_ctx_p(al_at(bnd, 0), tpset, al_at(bnd, 1), al_wrap((depth + 1)))
-        elif ((not (tpset is None)) and (s in tpset)):
-            return True
-        else:
-            return None
+    return xao_t21_vec_len_ctx_p(x, tpset, subst, depth)
 
-# A SYMBOLIC length index is only meaningful at the top level of a parameter or return type, where the enclosing
-# generic header binds it; a literal index keeps its existing freedom, including nested container positions.
+# Position legality for a vector length slot (compound lengths allowed at top-level, `(? ...)`, and `fn`; atomic in record fields).
 # local
 def xao_vec_len_pos_ok_p(x, intarg) -> bool:
-    return (True if (intarg is None) else xao_valid_vec_len_p(x))
+    return xao_t21_len_pos_ok_p(x, intarg)
 
-# One header binder is either the element type or the length of a vector type, never both, so `(vec N N)` is
-# malformed and the def carrying it is kept verbatim.
+# One header binder is either the element type or a length variable of a vector type, never both.
 # local
 def xao_vec_elem_len_clash_p(elem, lenx) -> bool:
-    return (
-        (
-            al_equal(string_downcase(str(elem)), string_downcase(str(lenx)))
-            if al_truthy(xao_non_nil_sym_p(lenx))
-            else None
-        )
-        if al_truthy(xao_non_nil_sym_p(elem))
-        else None
-    )
+    return xao_t21_len_mentions_p(elem, lenx)
 
 # Record a header binder occurrence; only names bound by the enclosing generic header matter, since a free symbol
 # is rejected elsewhere.
@@ -822,15 +811,10 @@ def xao_tyuse_resolve(ty, subst, depth: int):
     else:
         return ty
 
-# Score a vector length slot: resolve it through the substitution first, so `(VN n)` expanding to `(i64-vec n)`
-# counts `n` as a length use.
+# Score a vector length slot (atomic or compound linear expression), resolving through alias substitutions.
 # local
 def xao_tyuse_len_note(x, subst, tpset, lset):
-    r = xao_tyuse_resolve(x, subst, 0)
-    if al_truthy(xao_non_nil_sym_p(r)):
-        return xao_tyuse_note(string_downcase(str(r)), tpset, lset)
-    else:
-        return lset
+    return xao_t21_tyuse_len_note(x, subst, tpset, lset)
 
 # Queue every argument of an applied type for scanning in the enclosing substitution scope.
 # local
@@ -877,10 +861,9 @@ def xao_tyuse_loop(stk, tpset, aliases, fuel: int, lset, eset):
             entry = (aliases.get(s) if ((not (aliases is None)) and (s in aliases)) else None)
             if al_equal(s, "quote"):
                 return xao_tyuse_loop(rem, tpset, aliases, al_wrap((fuel - 1)), lset, eset)
-            elif ((al_equal(s, "vec") or al_equal(s, "!vec")) and al_num_eq(argc, 2)):
+            elif ((al_equal(s, "vec") or al_equal(s, "!vec") or al_equal(s, "&vec")) and al_num_eq(argc, 2)):
                 return xao_tyuse_loop(cons([head(args), subst, depth], rem), tpset, aliases, al_wrap((fuel - 1)), xao_tyuse_len_note(head(tail(args)), subst, tpset, lset), eset)
-            elif ((al_truthy(xao_typed_vec_ctor_p(s)) or al_truthy(xao_uniq_typed_vec_ctor_p(s))) and
-                al_num_eq(argc, 1)):
+            elif (al_truthy(xao_t21_any_packed_vec_ctor_p(s)) and al_num_eq(argc, 1)):
                 return xao_tyuse_loop(rem, tpset, aliases, al_wrap((fuel - 1)), xao_tyuse_len_note(head(args), subst, tpset, lset), eset)
             elif ((not (entry is None)) and
                 al_eq(al_at(entry, 0), sym("alias")) and
@@ -1188,44 +1171,44 @@ def xao_builtin_type_ctor_p(s):
             if al_equal(s, "!vec")
             else (
                 True
-                if al_equal(s, "list")
+                if al_equal(s, "&vec")
                 else (
                     True
-                    if al_equal(s, "pvec")
+                    if al_equal(s, "list")
                     else (
                         True
-                        if al_equal(s, "map")
+                        if al_equal(s, "pvec")
                         else (
                             True
-                            if al_equal(s, "!map")
+                            if al_equal(s, "map")
                             else (
                                 True
-                                if al_equal(s, "pair")
+                                if al_equal(s, "!map")
                                 else (
                                     True
-                                    if al_equal(s, "values")
+                                    if al_equal(s, "pair")
                                     else (
                                         True
-                                        if al_equal(s, "fn")
+                                        if al_equal(s, "values")
                                         else (
                                             True
-                                            if al_equal(s, "struct")
+                                            if al_equal(s, "fn")
                                             else (
                                                 True
-                                                if al_equal(s, "?")
+                                                if al_equal(s, "struct")
                                                 else (
                                                     True
-                                                    if al_equal(s, "tuple")
+                                                    if al_equal(s, "?")
                                                     else (
                                                         True
-                                                        if al_equal(s, "future")
+                                                        if al_equal(s, "tuple")
                                                         else (
                                                             True
-                                                            if al_equal(s, "pid")
+                                                            if al_equal(s, "future")
                                                             else (
                                                                 True
-                                                                if al_equal(s, "or")
-                                                                else al_or(xao_typed_vec_ctor_p(s), lambda: xao_uniq_typed_vec_ctor_p(s))
+                                                                if al_equal(s, "pid")
+                                                                else (True if al_equal(s, "or") else xao_t21_any_packed_vec_ctor_p(s))
                                                             )
                                                         )
                                                     )
@@ -1688,6 +1671,8 @@ def xao_type_expr_sym_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
             return xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
         else:
             return None
+    elif ((intarg is None) and (al_equal(s, "&vec") or al_truthy(xao_t21_bor_typed_vec_ctor_p(s)))):
+        return xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
     elif al_truthy(xao_builtin_type_name_p(s)):
         if (al_equal(s, "values") or
             al_equal(s, "struct") or
@@ -1766,7 +1751,7 @@ def xao_type_expr_app_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
         al_truthy(xao_refine_type_form_p(expr, cur_al, visiting)) and
         al_truthy(xao_refine_preds_strict_p(tail(tail(expr))))):
         return xao_type_expr_loop_eff_ctx(cons([hd, intarg, subst, visiting, depth, cur_al], rem), tpset, epset, allow_user, aliases)
-    elif al_equal(s, "!vec"):
+    elif (al_equal(s, "!vec") or al_equal(s, "&vec")):
         if ((intarg is None) and al_num_eq(argc, 1)):
             return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(args), True, subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
         elif ((intarg is None) and
@@ -1781,7 +1766,7 @@ def xao_type_expr_app_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
             return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(args), True, subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
         else:
             return None
-    elif al_truthy(xao_uniq_typed_vec_ctor_p(s)):
+    elif (al_truthy(xao_uniq_typed_vec_ctor_p(s)) or al_truthy(xao_t21_bor_typed_vec_ctor_p(s))):
         if ((intarg is None) and
             al_num_eq(argc, 1) and
             al_truthy(xao_vec_len_ctx_p(head(args), tpset, subst, 0))):
@@ -1811,7 +1796,7 @@ def xao_type_expr_app_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
         al_equal(s, "future") or
         al_equal(s, "pid")):
         if al_num_eq(argc, 1):
-            return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(args), True, subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
+            return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(args), (sym("opt") if (al_equal(s, "?") and (intarg is None)) else True), subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
         else:
             return None
     elif al_equal(s, "or"):
@@ -1849,11 +1834,17 @@ def xao_type_expr_app_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
             return None
     elif al_equal(s, "fn"):
         if (al_num_eq(argc, 2) and al_truthy(xao_proper_list_p(head(args)))):
-            return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(head(args)), True, subst, visiting, depth, cur_al, cons([head(tail(args)), True, subst, visiting, depth, cur_al], rem)), tpset, epset, allow_user, aliases)
+            return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(head(args)), (sym("fn") if (intarg is None) else True), subst, visiting, depth, cur_al, cons(
+                [head(tail(args)), (sym("fn") if (intarg is None) else True), subst, visiting, depth, cur_al],
+                rem
+            )), tpset, epset, allow_user, aliases)
         elif (al_num_eq(argc, 3) and
             al_truthy(xao_proper_list_p(head(args))) and
             al_truthy(xao_valid_fn_eff_spec_ctx_p(nth(2, args), epset, subst, depth))):
-            return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(head(args)), True, subst, visiting, depth, cur_al, cons([head(tail(args)), True, subst, visiting, depth, cur_al], rem)), tpset, epset, allow_user, aliases)
+            return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(head(args)), (sym("fn") if (intarg is None) else True), subst, visiting, depth, cur_al, cons(
+                [head(tail(args)), (sym("fn") if (intarg is None) else True), subst, visiting, depth, cur_al],
+                rem
+            )), tpset, epset, allow_user, aliases)
         else:
             return None
     elif (al_truthy(xao_refine_type_pos_p(intarg)) and
@@ -2440,12 +2431,12 @@ def xao_or_looks_like_pred_loop(stk, val_env) -> bool:
             hs = string_downcase(str(hd))
             if al_equal(hs, "or"):
                 return xao_or_looks_like_pred_loop(xao_append_fast(tail(e), rem), val_env)
-            elif ((al_truthy(xao_typed_vec_ctor_p(hs)) or al_truthy(xao_uniq_typed_vec_ctor_p(hs))) and
+            elif (al_truthy(xao_t21_any_packed_vec_ctor_p(hs)) and
                 (not ((not (val_env is None)) and al_eq(al_map_get_or(val_env, hd, None), True)))):
                 return xao_or_looks_like_pred_loop(rem, val_env)
-            elif ((al_equal(hs, "vec") or al_equal(hs, "!vec")) and
+            elif ((al_equal(hs, "vec") or al_equal(hs, "!vec") or al_equal(hs, "&vec")) and
                 al_truthy(xao_list_len_eq(tail(e), 2)) and
-                al_truthy(xao_valid_vec_len_p(nth(2, e)))):
+                al_truthy(xao_t21_len_shape_p(nth(2, e)))):
                 return xao_or_looks_like_pred_loop(cons(head(tail(e)), rem), val_env)
             elif al_truthy(xao_sym_lit_type_p(e)):
                 return xao_or_looks_like_pred_loop(rem, val_env)
@@ -2591,12 +2582,16 @@ def xao_split_ret_refinement_with_ctx(rawret, tpset, epset, val_env):
                 al_equal(ts, "vec") or
                 al_equal(ts, "pvec") or
                 al_equal(ts, "!vec") or
+                al_equal(ts, "&vec") or
                 al_equal(ts, "future") or
                 al_equal(ts, "pid")):
                 if al_truthy(xao_ret_is_pred_with_p(p0, tpset, epset, val_env)):
                     return cons(t0, p0)
                 else:
                     return cons(rawret, None)
+            elif (al_truthy(xao_t21_any_packed_vec_ctor_p(ts)) and
+                al_truthy(xao_t21_len_head_p(p0, tpset, epset))):
+                return cons(rawret, None)
             elif (al_truthy(xao_sym_bang_p(t0)) or
                 al_truthy(xao_builtin_type_name_p(ts)) or
                 ((not (tpset is None)) and (ts in tpset))):

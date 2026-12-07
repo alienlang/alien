@@ -498,10 +498,14 @@ function xanStT12SymPolyvecRefine() {
       )
       : null
   );
-  return xanStReport(
-    "t12-sym-polyvec-refine",
-    ok,
-    ((!al_truthy(head(gr))) ? ("positive suite failed: " + al_str(tail(gr))) : ((!al_truthy(head(br))) ? ("negative suite failed: " + al_str(tail(br))) : ((!al_truthy(head(cnt))) ? ("counted symbol-union positive failed: " + al_str(tail(cnt))) : ((!al_truthy(head(cnt6))) ? ("counted field-invariant positive failed: " + al_str(tail(cnt6))) : ((!al_truthy(head(eq1))) ? ("closed-union case equivalence failed: " + al_str(tail(eq1))) : ((!al_truthy(head(eq2))) ? ("length-indexed equivalence failed: " + al_str(tail(eq2))) : ((!al_truthy(head(eq3))) ? ("match-binder equivalence failed: " + al_str(tail(eq3))) : (al_truthy(head(eqb1)) ? "a drifted closed-union case body was accepted as equivalent" : (al_truthy(head(eqb2)) ? "a drifted match-binder body was accepted as equivalent" : ("positive=" + al_str(tail(gr)) + " rejected=" + al_str(tail(br)) + "/" + al_str(tail(br)) + " case_vcs=" + al_str(al_at(tail(cnt), 3n)) + " case_kernel_certs=" + al_str(al_at(tail(cnt), 4n)) + " field_vcs=" + al_str(al_at(tail(cnt6), 3n)) + " field_kernel_certs=" + al_str(al_at(tail(cnt6), 4n)) + " equiv_valid=3/3 equiv_bad_rejected=2/2"))))))))))
+  return (
+    al_truthy(xanStReport(
+      "t12-sym-polyvec-refine",
+      ok,
+      ((!al_truthy(head(gr))) ? ("positive suite failed: " + al_str(tail(gr))) : ((!al_truthy(head(br))) ? ("negative suite failed: " + al_str(tail(br))) : ((!al_truthy(head(cnt))) ? ("counted symbol-union positive failed: " + al_str(tail(cnt))) : ((!al_truthy(head(cnt6))) ? ("counted field-invariant positive failed: " + al_str(tail(cnt6))) : ((!al_truthy(head(eq1))) ? ("closed-union case equivalence failed: " + al_str(tail(eq1))) : ((!al_truthy(head(eq2))) ? ("length-indexed equivalence failed: " + al_str(tail(eq2))) : ((!al_truthy(head(eq3))) ? ("match-binder equivalence failed: " + al_str(tail(eq3))) : (al_truthy(head(eqb1)) ? "a drifted closed-union case body was accepted as equivalent" : (al_truthy(head(eqb2)) ? "a drifted match-binder body was accepted as equivalent" : ("positive=" + al_str(tail(gr)) + " rejected=" + al_str(tail(br)) + "/" + al_str(tail(br)) + " case_vcs=" + al_str(al_at(tail(cnt), 3n)) + " case_kernel_certs=" + al_str(al_at(tail(cnt), 4n)) + " field_vcs=" + al_str(al_at(tail(cnt6), 3n)) + " field_kernel_certs=" + al_str(al_at(tail(cnt6), 4n)) + " equiv_valid=3/3 equiv_bad_rejected=2/2"))))))))))
+    ))
+      ? xanStT21cVecn()
+      : null
   );
 }
 

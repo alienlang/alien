@@ -966,7 +966,8 @@ func xalT12VlenSlotOkP(n any, tmap any) bool {
 		(alTruthy(xalT12LenSymP(n)) &&
 			(!(tmap == nil)) &&
 			alHas(tmap, n) &&
-			alTruthy(xalTmapEntryIsZeroP(alGet(tmap, n)))))
+			alTruthy(xalTmapEntryIsZeroP(alGet(tmap, n)))) ||
+		alTruthy(xalT21cLinSlotOkP(n, tmap)))
 }
 
 // Is this internal kind a symbol-valued one? Both plain `sym` and a closed `(symset ...)` are

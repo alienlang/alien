@@ -1963,7 +1963,8 @@ function xanCheckTylenExp(exp: unknown, ctx: unknown, allowLen: unknown, tpSet: 
  */
 export function xanResolveTypeExprIn(ty: unknown, tmap: unknown, normAmap: unknown, tpSet: unknown, epSet: unknown, ctx: unknown, allowLen: unknown): unknown {
   if ((!(al_truthy(xanTypeExprP(ty, tmap, tpSet, epSet, null))))) {
-    return cons(null, ("Invalid type in " + ctx + ": " + al_str(ty)));
+    const diag = xanT21cDiagnoseBadVecLen(ty, tpSet);
+    return cons(null, ((!(diag === null)) ? diag : ("Invalid type in " + ctx + ": " + al_str(ty))));
   } else {
     return xanLetOk(
       (_rf(xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowLen)))(exp(xanT12ExpandType(ty, tmap, normAmap, tpSet, allowLen))),
@@ -1992,7 +1993,8 @@ export function xanResolveParamTypeExpr(ty: unknown, tmap: unknown, normAmap: un
  */
 export function xanResolveRetTypeExprIn(ty: unknown, tmap: unknown, normAmap: unknown, tpSet: unknown, epSet: unknown, ctx: unknown, allowLen: unknown): unknown {
   if ((!(al_truthy(xanTypeExprP(ty, tmap, tpSet, epSet, true))))) {
-    return cons(null, ("Invalid return type in " + ctx + ": " + al_str(ty)));
+    const diag = xanT21cDiagnoseBadVecLen(ty, tpSet);
+    return cons(null, ((!(diag === null)) ? diag : ("Invalid return type in " + ctx + ": " + al_str(ty))));
   } else {
     return xanLetOk(
       (_rf(xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowLen)))(exp(xanT12ExpandType(ty, tmap, normAmap, tpSet, allowLen))),
@@ -2608,6 +2610,8 @@ export function xanCcRetSplitP(rawret: unknown, tmap: unknown, tpSet: unknown, e
         } else {
           return (al_truthy(ment) ? ment : xanCcRetPredHeadP(p0));
         }
+      } else if (al_truthy(xanPackedVecBaseP(xanUnbangTypeStr(t0)))) {
+        return (al_truthy(ment) ? ment : xanCcRetPredHeadP(p0));
       } else {
         return true;
       }
