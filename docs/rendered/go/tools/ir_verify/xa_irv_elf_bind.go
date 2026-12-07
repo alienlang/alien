@@ -1,0 +1,403 @@
+// [Alien pure view (go) | 15 fns, 0 structs | 3 effectful]
+package alien
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+
+// Read a small unsigned ELF field after its enclosing header has been bounds checked.
+// local
+func xavElfLe(s string, off int64, n int64, i int64, acc int64) int64 {
+	if (i == n) {
+		return acc
+	} else {
+		return xavElfLe(
+			s,
+			off,
+			n,
+			alWrap((i + 1)),
+			(acc | alWrap(alShl(alAt(s, alWrap((off + i))), alWrap((8 * i))))),
+		)
+	}
+}
+
+// Read an ELF64 address or size restricted to 32 bits, without truncating hostile high words.
+// local
+func xavElfSmall64(s string, off int64) int64 {
+	if (xavElfLe(s, alWrap((off + 4)), 4, 0, 0) == 0) {
+		return xavElfLe(s, off, 4, 0, 0)
+	} else {
+		return -1
+	}
+}
+
+// Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
+// local
+func xavElfLoadP(s string, ph int64, flags int64, off int64, size int64) bool {
+	addr := alWrap((4194304 + off))
+	return ((size >= 0) &&
+		(off <= alLen(s)) &&
+		(size <= alWrap((alLen(s) - off))) &&
+		(xavElfLe(s, ph, 4, 0, 0) == 1) &&
+		(xavElfLe(s, alWrap((ph + 4)), 4, 0, 0) == flags) &&
+		(xavElfSmall64(s, alWrap((ph + 8))) == off) &&
+		(xavElfSmall64(s, alWrap((ph + 16))) == addr) &&
+		(xavElfSmall64(s, alWrap((ph + 24))) == addr) &&
+		(xavElfSmall64(s, alWrap((ph + 32))) == size) &&
+		(xavElfSmall64(s, alWrap((ph + 40))) == size) &&
+		(xavElfSmall64(s, alWrap((ph + 48))) == 4096))
+}
+
+// Find text end and table-data start by parsing PT_LOAD. A zero pair denotes an unsupported layout.
+// local
+func xavElfPackedLayout(s string) struct{ Head int64; Tail int64 } {
+	if ((alLen(s) >= 4096) &&
+		(alLen(s) <= 16777216) &&
+		(xavElfLe(s, 0, 4, 0, 0) == 1179403647) &&
+		(xavElfLe(s, 4, 4, 0, 0) == 65794) &&
+		(xavElfLe(s, 16, 4, 0, 0) == 4063234) &&
+		(xavElfLe(s, 20, 4, 0, 0) == 1) &&
+		(xavElfSmall64(s, 24) == 4194496) &&
+		(xavElfSmall64(s, 32) == 64) &&
+		(xavElfSmall64(s, 40) == 0) &&
+		(xavElfLe(s, 48, 4, 0, 0) == 0) &&
+		(xavElfLe(s, 52, 2, 0, 0) == 64) &&
+		(xavElfLe(s, 54, 2, 0, 0) == 56) &&
+		(xavElfLe(s, 56, 2, 0, 0) == 2) &&
+		(xavElfLe(s, 58, 4, 0, 0) == 0) &&
+		(xavElfLe(s, 62, 2, 0, 0) == 0)) {
+		textEnd := xavElfSmall64(s, 96)
+		dataOff := (alWrap((textEnd + 4095)) & -4096)
+		dataSize := alWrap((alLen(s) - dataOff))
+		if ((textEnd > 192) &&
+			(dataSize >= 0) &&
+			((dataSize & 7) == 0) &&
+			alTruthy(xavElfLoadP(s, 64, 5, 0, textEnd)) &&
+			alTruthy(xavElfLoadP(s, 120, 6, dataOff, dataSize))) {
+			return struct{ Head int64; Tail int64 }{Head: textEnd, Tail: dataOff}
+		} else {
+			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+		}
+	} else {
+		return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+	}
+}
+
+// Compare the exact mapped code and ordered table bytes, then reject changes in headers or padding too.
+func xavElfBindBytes(elf string, expected string) string {
+	layout := xavElfPackedLayout(elf)
+	want := xavElfPackedLayout(expected)
+	if (alHead(layout) == 0) {
+		return "unsupported ELF layout (expected closed packed x86-64 ELF)"
+	} else if (!(alEqual(layout, want))) {
+		return "ELF load ranges do not match re-encoded MIR"
+	} else if (!(alEqual(alSub(elf, 192, alHead(layout)), alSub(expected, 192, alHead(want))))) {
+		return "ELF text differs from re-encoded MIR"
+	} else if (!(alEqual(alSub(elf, alTail(layout), alLen(elf)), alSub(expected, alTail(want), alLen(expected))))) {
+		return "ELF jump-table data differs from the MIR manifest"
+	} else if (!(alEqual(elf, expected))) {
+		return "ELF headers or padding differ from the canonical encoding"
+	} else {
+		return ""
+	}
+}
+
+// Restrict strings crossing the encoder subprocess boundary to printable ASCII (then escape quotes and backslashes).
+// local
+func xavElfPrintableP(s string, i int64) bool {
+	if (i == alLen(s)) {
+		return true
+	} else {
+		c := alAt(s, i)
+		return ((c >= 32) && (c <= 126) && alTruthy(xavElfPrintableP(s, alWrap((i + 1)))))
+	}
+}
+
+// Check operands before serializing verified instructions back into the native reader.
+// local
+func xavElfOperandsP(xs []any) bool {
+	if (xs == nil) {
+		return true
+	} else {
+		return ((alTruthy(integerp(alHead(xs))) ||
+				(stringp(alHead(xs)) && alTruthy(xavElfPrintableP(alHead(xs), 0)))) &&
+			alTruthy(xavElfOperandsP(alTail(xs))))
+	}
+}
+
+// Collect code in reverse order. The synthetic entry alias must never shadow a verified code label.
+// local
+func xavElfTextRev(insts []any, acc []any) any {
+	if (insts == nil) {
+		return acc
+	} else {
+		ins := alHead(insts)
+		op := alHead(ins)
+		if (((op == 0) && alEqual(xavI1(ins), "_start")) ||
+			((op >= 46) && (op <= 50)) ||
+			(!alTruthy(xavElfOperandsP(alTail(ins))))) {
+			return nil
+		} else {
+			return xavElfTextRev(alTail(insts), alCons(ins, acc))
+		}
+	}
+}
+
+// Emit absolute 64-bit relocations in manifest order, including duplicated targets if present.
+// local
+func xavElfSlotsRev(slots []any, acc []any) []any {
+	if (slots == nil) {
+		return acc
+	} else {
+		return xavElfSlotsRev(alTail(slots), alCons([]any{47, alHead(slots)}, acc))
+	}
+}
+
+// Emit only the validated table manifests, never take raw data instructions from the dump.
+// local
+func xavElfTablesRev(tables []any, acc []any) []any {
+	if (tables == nil) {
+		return acc
+	} else {
+		jt := alHead(tables)
+		return xavElfTablesRev(alTail(tables), xavElfSlotsRev(alTail(jt), alCons([]any{0, alHead(jt)}, acc)))
+	}
+}
+
+// Reject table names or targets that cannot round trip through the encoder's reader.
+// local
+func xavElfTableNamesP(tables []any) bool {
+	return ((tables == nil) ||
+		(alTruthy(xavElfOperandsP(alHead(tables))) && alTruthy(xavElfTableNamesP(alTail(tables)))))
+}
+
+// Commit to the complete function list and every table; legacy entries lack a binding manifest.
+// local
+func xavElfPlan(fns []any, codeRev []any, dataRev []any) (bool, []any, []any) {
+	if (fns == nil) {
+		return true, reverse(codeRev), reverse(dataRev)
+	} else {
+		fe := alHead(fns)
+		code := xavElfTextRev(nth(4, fe), codeRev)
+		if ((code == nil) || (!(xavListLen(fe) == 6)) || (!(alTruthy(xavElfTableNamesP(nth(5, fe)))))) {
+			return nil, nil, nil
+		} else {
+			return xavElfPlan(alTail(fns), code, xavElfTablesRev(nth(5, fe), dataRev))
+		}
+	}
+}
+
+// Invoke the same native encoder used by the exhaustive oracle check, without running the candidate ELF.
+// !caps: (!fs !exec)
+func xavElfEncode(comp string, td string, code []any, data []any, out string) (bool, string) {
+	cp := xavPathJoin(td, "elf-bind-code.aln")
+	dp := xavPathJoin(td, "elf-bind-data.aln")
+	writeFile(cp, xavFmtIrLoop(code, nil))
+	writeFile(dp, xavFmtIrLoop(data, nil))
+	return xavRunCmd(
+		[]any{
+			comp,
+			"--call",
+			"xa-emit-elf-packed",
+			"--aln-file-arg",
+			cp,
+			"--aln-file-arg",
+			dp,
+			"--args",
+			"(0)",
+			"--out-elf",
+			out,
+		},
+		"re-encode MIR",
+	)
+}
+
+// Verify and re-encode the exact same parsed MIR, rejecting AIR-only dumps or unresolved external symbols.
+// !caps: (!fs !exec)
+func xavElfBindForm(elf string, form any, comp string, td string) string {
+	if (alHead(xavElfPackedLayout(elf)) == 0) {
+		return "unsupported ELF layout (expected closed packed x86-64 ELF)"
+	} else if (!(pairp(form) &&
+		(xavListLen(form) == 5) &&
+		alEqual(xavAirId(alHead(form)), "xa-air-mir-dump") &&
+		pairp(nth(4, form)))) {
+		return "ELF binding requires a nonempty x86-64 MIR dump"
+	} else {
+		ok, msg, _, _, _ := xavVerifyAirFormRt(form, xavMakeRtTablesOpts(true))
+		if (!alTruthy(ok)) {
+			return msg
+		} else {
+			planned, code, data := xavElfPlan(nth(4, form), []any{[]any{0, "_start"}}, nil)
+			if (!alTruthy(planned)) {
+				return "MIR is not in the closed packed ELF profile"
+			} else {
+				out := xavPathJoin(td, "elf-bind-expected")
+				encoded, why := xavElfEncode(comp, td, code, data, out)
+				if alTruthy(encoded) {
+					return xavElfBindBytes(elf, readFile(out))
+				} else {
+					return why
+				}
+			}
+		}
+	}
+}
+
+// Parse a single dump snapshot and bind it to a single candidate snapshot; I/O or reader errors reject.
+// !caps: (!fs !exec !try)
+func xavElfBindFiles(elfPath string, mirPath string, comp string, td string) string {
+	r := xaTry(
+		func() any {
+			forms := parseLisp(readFile(mirPath))
+			if (pairp(forms) && (alTail(forms) == nil)) {
+				return xavElfBindForm(readFile(elfPath), alHead(forms), comp, td)
+			} else {
+				return "expected exactly one MIR dump form"
+			}
+		},
+	)
+	if alEq(alAt(r, 0), alSym("ok")) {
+		return alAt(r, 1)
+	} else {
+		return alCat("ELF binding error: ", alStr(alAt(r, 1)))
+	}
+}
+
