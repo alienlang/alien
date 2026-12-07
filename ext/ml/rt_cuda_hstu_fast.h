@@ -38,8 +38,9 @@
  * Part 3 (RT_HSTU_FAST_HOST): host dispatch used by rt_cuda_op_hstu_fwd / rt_cuda_op_hstu_bwd. The bias
  * gradient workspace is a private tail of the backward output allocation, so its lifetime (eager,
  * caller CGRAPH capture or a plan's own capture) is exactly that of the tensor it belongs to.
- * ALIEN_ML_HSTU_FAST=0 disables the fast kernels (alien_pr_hstu_* path), 1 (default) enables
- * them, 2 additionally fails an eligible call when the fast kernels are unavailable. */
+ * ALIEN_ML_HSTU_FAST=0 disables the fast kernels (alien_pr_hstu_* path), 1 (default) picks per call
+ * with the measured shape rule of rt_hstu_fast_prefer (CR7-W3), 2 always uses the fast kernels for an
+ * eligible call and fails it when they are unavailable. */
 
 #ifndef RT_CUDA_HSTU_FAST_PTX_DONE
 #define RT_CUDA_HSTU_FAST_PTX_DONE 1
@@ -1225,6 +1226,7 @@
 typedef struct RtHstuFastFns {
     CUfunction fwd[RT_HSTU_FAST_NV], dq[RT_HSTU_FAST_NV], dkv[RT_HSTU_FAST_NV], dbrel, dbdense, prep;
     unsigned vmask; /* bit v: variant v got its dynamic shared-memory opt-in on this device */
+    int sms, smem_sm; /* SM count and shared memory per SM (bytes); 0 when the driver cannot say */
 } RtHstuFastFns;
 
 /* Per-session function cache, same contract as g_rt_tbe_fast: rt_hstu_fast_bind refreshes a session's
@@ -1254,8 +1256,9 @@ static inline unsigned rt_hstu_fast_smem_dq(int v, unsigned nbl) {
 static inline unsigned rt_hstu_fast_smem_dkv(int v) { return 3u * rt_hstu_fast_tile(v) + 18432u; }
 #define RT_HSTU_FAST_MAX_NBL 4095u
 
-/* ALIEN_ML_HSTU_FAST: 0 = alien_pr_hstu_* kernels only, 1 (default) = fast kernels when eligible,
- * 2 = like 1 but an eligible call fails instead of silently using the alien_pr_hstu_* kernels. */
+/* ALIEN_ML_HSTU_FAST: 0 = alien_pr_hstu_* kernels only, 1 (default) = fast kernels when eligible and
+ * rt_hstu_fast_prefer expects them to win, 2 = fast kernels for every eligible call (an eligible call
+ * fails instead of silently using the alien_pr_hstu_* kernels). */
 __attribute__((unused)) static int rt_hstu_fast_mode(void) {
     const char *e = getenv("ALIEN_ML_HSTU_FAST");
     if (!e || !e[0]) return 1;
@@ -1300,6 +1303,11 @@ __attribute__((unused)) static bool rt_hstu_fast_bind(RtState *st, CUmodule mod,
     ok = ok && st->cu.cuModuleGetFunction(&fn.prep, mod, "alien_hstu_ff_prep") == CUDA_SUCCESS && fn.prep;
     for (int v = 0; ok && v < RT_HSTU_FAST_NV; ++v)
         if (rt_hstu_fast_optin(st, &fn, v)) fn.vmask |= 1u << v;
+    /* 16 == MULTIPROCESSOR_COUNT, 81 == MAX_SHARED_MEMORY_PER_MULTIPROCESSOR (for the dispatch rule). */
+    if (ok && st->cu.cuDeviceGetAttribute &&
+        (st->cu.cuDeviceGetAttribute(&fn.sms, 16, st->cu.dev) != CUDA_SUCCESS ||
+         st->cu.cuDeviceGetAttribute(&fn.smem_sm, 81, st->cu.dev) != CUDA_SUCCESS || fn.sms < 0 || fn.smem_sm < 0))
+        fn.sms = fn.smem_sm = 0;
     pthread_mutex_lock(&g_rt_hstu_fast_mu);
     int hit = -1;
     for (int i = 0; i < RT_HSTU_FAST_ENTS && hit < 0; ++i)
@@ -1420,6 +1428,39 @@ static int rt_hstu_fast_select(RtState *st, bool eligible, int v, RtHstuFastFns 
     return 0;
 }
 
+/* CR7-W3 auto dispatch (ALIEN_ML_HSTU_FAST=1), from an A100 grid of 70+ shapes (bench_cr7_zerocopy_dl.aln).
+ * The fast kernels give every (64-query tile, h, b) one block and win from 1.1x on tiny shapes to 2.8x on
+ * large ones, with two measured exceptions, both on sparse tiles (longest sequence well under 64 rows):
+ *  A. the r8 variant (D > 64) keeps one block per SM resident; with more blocks than SMs and sequences of
+ *     at most 24 rows its extra waves cost more than they save (0.66x..0.92x forward and backward);
+ *  B. a backward with a bias gradient adds one launch (the fixed-order reduction or the slice memset):
+ *     with sequences of at most 20 rows and fewer than 128 (b, h) pairs to amortize it, 0.62x..0.96x.
+ * The longest sequence is estimated host-side (offsets stay on the device) as twice the mean length,
+ * capped by max_S and total_L. */
+#define RT_HSTU_AUTO_WAVE_SEQ 24
+#define RT_HSTU_AUTO_BIAS_SEQ 20
+#define RT_HSTU_AUTO_BIAS_BH 128
+
+/* Estimated longest sequence: min(max_S, total_L, 2 * ceil(total_L / B)); B >= 1 and total_L >= 1. */
+static int64_t rt_hstu_fast_seq_est(const RtHstuFastArgs *a) {
+    int64_t s = a->max_S > 0 && a->max_S < a->total_L ? a->max_S : a->total_L;
+    int64_t m = 2 * ((a->total_L - 1) / a->B + 1);
+    return m < s ? m : s;
+}
+
+/* True when the fast kernels are expected to beat the alien_pr_hstu_* kernels for this call (rules A, B
+ * above). Pure: depends only on the shape, the plan's variant and grid, and the device's SM resources. */
+static bool rt_hstu_fast_prefer(const RtHstuFastArgs *a, const RtHstuFastPlan *p, const RtHstuFastFns *fn, bool bwd) {
+    int64_t seq = rt_hstu_fast_seq_est(a), bh = 0, blocks = 0;
+    bool big = __builtin_mul_overflow(a->B, a->H, &bh) || __builtin_mul_overflow(bh, (int64_t)p->gx, &blocks);
+    if (p->v == 2 && seq <= RT_HSTU_AUTO_WAVE_SEQ && fn->sms > 0 && fn->smem_sm > 0) {
+        unsigned dq = rt_hstu_fast_smem_dq(p->v, p->nbl), dkv = rt_hstu_fast_smem_dkv(p->v);
+        unsigned smem = (bwd ? (dq > dkv ? dq : dkv) : rt_hstu_fast_smem_fwd(p->v)) + 1024u; /* + per-block reserve */
+        if ((unsigned)fn->smem_sm / smem <= 1u && (big || blocks > fn->sms)) return false;
+    }
+    return !(bwd && p->bm != 0 && seq <= RT_HSTU_AUTO_BIAS_SEQ && !big && bh < RT_HSTU_AUTO_BIAS_BH);
+}
+
 /* Zeroes n32 words at out unless the offsets are well formed (then the fast kernels write every row). */
 static bool rt_hstu_fast_prep(RtState *st, const RtHstuFastFns *fn, RtHstuFastPlan *p, CUdeviceptr out, uint64_t n32,
                               char *errcode, char *errbuf, size_t errsz) {
@@ -1440,6 +1481,7 @@ static int rt_hstu_fast_fwd(RtState *st, const RtHstuFastArgs *a, CUdeviceptr ou
     RtHstuFastFns fn;
     int sel = rt_hstu_fast_select(st, eligible, p.v, &fn, errcode, errbuf, errsz);
     if (sel <= 0) return sel;
+    if (rt_hstu_fast_mode() == 1 && !rt_hstu_fast_prefer(a, &p, &fn, false)) return 0; /* CR7-W3 */
     p.Bi = (int32_t)a->B;
     p.pout = out;
     /* An odd bf16 element count ends mid-word: zero it with the byte-exact memset instead of the prep kernel. */
@@ -1537,6 +1579,7 @@ static int rt_hstu_fast_bwd(RtState *st, const RtHstuFastArgs *a, int64_t total,
     RtHstuFastFns fn;
     int sel = rt_hstu_fast_select(st, eligible, p.v, &fn, errcode, errbuf, errsz);
     if (sel <= 0) return sel;
+    if (rt_hstu_fast_mode() == 1 && !rt_hstu_fast_prefer(a, &p, &fn, true)) return 0; /* CR7-W3 */
     p.Bi = (int32_t)a->B;
     int64_t tail_off = 0;
     int slot = rt_hstu_fast_alloc_out(st, total, p.scratch, out_h, &tail_off, errcode, errbuf, errsz);
