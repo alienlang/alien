@@ -93,9 +93,20 @@
 (def- isotropic? ((l v/VibLimits)) -> bool
   (and (iso-case? 4 3.0 0.1 4.0 l) (iso-case? 6 1.0 0.5 1.0 l) (iso-case? 7 1.0 0.5 1.0 l)))
 
-;; Reports all five independent outcomes even when running on the pre-fix implementation.
+;; Rejects intermediate NaN cancellation during single- and multi-RHS complex elimination (base returns wrong x3 = 1+0i).
+(def- nan-pivot? ((l v/VibLimits)) -> bool
+  (let ((a (fv 1.5e308 0.0 0.0 0.0 1.5e308 1.5e308 0.0 0.0
+               0.0 0.0 1.5e308 0.0 1.4e308 1.4e308 0.0 0.0
+               0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0
+               1.4e308 1.4e308 -1.4e308 -1.4e308 0.0 0.0 1.4e308 0.0))
+        (b1 (fv 0.0 0.0 0.0 0.0 1.0 0.0 1.4e308 0.0))
+        (b2 (fv 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 1.0 0.0 1.4e308 0.0 1.4e308 0.0)))
+    (and (r/err-p (v/vib-complex-solve a b1 4 1 l))
+         (r/err-p (v/vib-complex-solve a b2 4 2 l)))))
+
+;; Reports all six independent outcomes even when running on the pre-fix implementation.
 (def main () -> str
   (let* ((l (v/vib-default-limits)) (m (modal-scales? l)) (c (free-free? l)) (u (singular? l))
-         (b (r/err-p (f/vib-half-power-damping 0.99 1.0 1.72))) (iso (isotropic? l)))
+         (b (r/err-p (f/vib-half-power-damping 0.99 1.0 1.72))) (iso (isotropic? l)) (np (nan-pivot? l)))
     (cat "VIB_REVIEW modal=" (str m) " free-free=" (str c) " singular=" (str u) " bandwidth=" (str b)
-      " isotropic=" (str iso) (if (and m c u b iso) " ALL_TESTS_PASSED" " REGRESSION"))))
+      " isotropic=" (str iso) " nan-pivot=" (str np) (if (and m c u b iso np) " ALL_TESTS_PASSED" " REGRESSION"))))
