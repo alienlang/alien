@@ -966,6 +966,16 @@
                 (cons "no-loop-vec" (xa-air-fn-attrs f)))
               acc)))))
 
+;; Test hook (`--call xa-obj-wasm-nosimd-check-cli -- IN.air`): compile every function of the AIR-L module in IN.air
+;; with the wasm32 backend under --wasm-no-simd, so an explicit SIMD op or a v128 value must fail closed.
+(def xa-obj-wasm-nosimd-check-cli () (!io !fs-ro)
+  (let* ((pr (xa-air-parse-mod (car (xa-std-parse-lisp (read-file (car (xa-obj-cli-after-dd (sys-argv))))))))
+         (m (if (xa-air-err-p pr) (error (cdr pr)) (cdr pr)))
+         (mc (put (put (put (map) "nogc" (map)) "fns" (map)) "wo" (put (map) "no-simd" t))))
+    (xa-be-wasm-compile-fns (xa-air-mod-funcs m) nil nil t mc nil)
+    (print "wasm32 --wasm-no-simd: compiled without SIMD")
+    0))
+
 ;; Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
 (def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes)
   (let ((isa (xa-tgt-isa td)))
@@ -1065,24 +1075,25 @@
         ((and (fx> (len a) 7) (equal (sub a 0 7) "--wasm-")) (xa-obj-cli-wasm-opt a rest opts))
         (t (xa-dwarf-obj-cli-opt a rest opts))))))
 
-;; Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-compact,
-;; --wasm-strip, --wasm-min-pages <1..4095>, and the --wasm-embedded preset (all four, minimal pages unless set).
+;; Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
+;; --wasm-compact, --wasm-strip, --wasm-min-pages <1..4095> (plain digits only), and the --wasm-embedded preset (all
+;; five, minimal pages unless set).
 (def xa-obj-cli-wasm-opt (a rest opts)
   (let* ((wo (let ((m (get opts "wasm"))) (if (null m) (map) m)))
          (k (sub a 7 (len a))))
     (cond
       ((equal k "min-pages")
        (let* ((raw (if (null rest) "" (car rest)))
-              (n (if (or (fx= (len raw) 0) (fx> (len raw) 4)) nil
+              (n (if (or (fx= (len raw) 0) (fx> (len raw) 4) (not (equal (string-find raw ":" 0) -1))) nil
                    (xa-parse-uint-until (cat raw ":") 0 (fx+ (len raw) 1) 58 0 nil))))
          (if (or (null n) (fx< n 1) (fx> n 4095))
            (error (cat "--wasm-min-pages expects a page count from 1 to 4095, got: " raw))
            (xa-obj-cli-parse (cdr rest) (put opts "wasm" (put wo "min-pages" n))))))
       ((equal k "embedded")
        (xa-obj-cli-parse rest
-         (put opts "wasm" (put (put (put (put (put wo "min-pages" (let ((n (get wo "min-pages"))) (if (null n) 1 n)))
-                                              "no-eh" t) "no-simd" t) "compact" t) "strip" t))))
-      ((or (equal k "no-eh") (equal k "no-simd") (equal k "compact") (equal k "strip"))
+         (put opts "wasm" (put (put (put (put (put (put wo "min-pages" (let ((n (get wo "min-pages"))) (if (null n) 1 n)))
+                                                   "no-eh" t) "no-simd" t) "no-tail-call" t) "compact" t) "strip" t))))
+      ((or (equal k "no-eh") (equal k "no-simd") (equal k "no-tail-call") (equal k "compact") (equal k "strip"))
        (xa-obj-cli-parse rest (put opts "wasm" (put wo k t))))
       (t (error (cat "xa-compile-air-obj-cli: unknown option: " a))))))
 

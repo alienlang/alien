@@ -3,15 +3,21 @@
 ;;; Run from the repository root after make compiler and make tools:
 ;;;   build/alien-run --lib-dir lib tests/multi_target/wasm32_embedded_test.aln
 ;;; Builds one realistic --lib module (export-c scalars, f64, bool, c-str, a host `env` import, GC churn, an
-;;; auto-vectorizable loop and a failing export) with the default flags and every --wasm-* variant, then:
+;;; auto-vectorizable loop, a failing export, and self, mutual and closure tail calls) with the default flags and every
+;;; --wasm-* variant, then:
 ;;;   1. decodes every emitted .wasm here (sections, type, import, global and local value types, and every function
 ;;;      body instruction by instruction) and checks the tag section (id 13), exception-handling opcodes, v128 value
-;;;      types and 0xFD SIMD opcodes, the custom `name` section and the initial memory pages of each variant;
+;;;      types and 0xFD SIMD opcodes, return_call (0x12) and return_call_indirect (0x13), the custom `name` section
+;;;      and the initial memory pages of each variant;
 ;;;   2. runs every variant in Node and Bun (SKIP when absent), calling the exports and the host import, and compares
 ;;;      the exact output (an Alien error returns the zero sentinel with exception handling, and traps without it;
-;;;      a throwing host import followed by alien_wasm_reset recovers in both modes);
-;;;   3. checks the CLI rejections of a non-wasm target and an out-of-range --wasm-min-pages.
-;;; The default build keeps its tag, name section, SIMD and 128-page floor, so the defaults are unchanged.
+;;;      a throwing host import followed by alien_wasm_reset recovers in both modes; a million-step self tail loop
+;;;      and a closure tail loop run in every mode, while a million-deep mutual tail recursion needs return_call and
+;;;      overflows the host stack without it, after which the instance still recovers);
+;;;   3. checks the CLI rejections of a non-wasm target, an out-of-range or malformed --wasm-min-pages (also on the
+;;;      direct compiler entry), and the fail-closed diagnostics for explicit SIMD ops and v128 values in AIR-L
+;;;      compiled under --wasm-no-simd.
+;;; The default build keeps its tag, name section, SIMD, tail calls and 128-page floor, so the defaults are unchanged.
 
 (import sh :as sh)
 
@@ -34,6 +40,14 @@
        "(def dbl-len ((s str)) -> i64 (len (cat s s)))\n"
        "(def via-host ((a i64)) -> i64 !ffi (host-add a (* a 10)))\n"
        "(def fails () -> i64 (error \"embedded-boom\"))\n"
+       "(def- spin ((n i64) (acc i64)) -> i64 (if (<= n 0) acc (spin (- n 1) (+ acc 3))))\n"
+       "(def deep ((n i64)) -> i64 (spin n 0))\n"
+       "(def- ev ((n i64)) -> i64 (if (= n 0) 1 (od (- n 1))))\n"
+       "(def- od ((n i64)) -> i64 (if (= n 0) 0 (ev (- n 1))))\n"
+       "(def parity ((n i64)) -> i64 (ev n))\n"
+       "(def- appk (k n) (funcall k n))\n"
+       "(def- cloop ((k any) (n i64) (acc i64)) -> i64 (if (<= n 0) acc (cloop k (- n 1) (+ acc (funcall k n)))))\n"
+       "(def via-clo ((n i64)) -> i64 (let ((k (lambda (x) (+ x 1)))) (+ (appk k n) (cloop k n 0))))\n"
        "(def- k-cmul ((ar !f64-vec) (ai !f64-vec) (br f64-vec) (bi f64-vec) (i i64) (n i64)) -> list\n"
        "  (if (fx>= i n) (list ar ai)\n"
        "    (let* ((xr (f64-vec-ref ar i)) (xi (f64-vec-ref ai i)) (yr (f64-vec-ref br i)) (yi (f64-vec-ref bi i)))\n"
@@ -50,7 +64,10 @@
        "(export-c \"dbl_len\" dbl-len ((s c-str)) -> i64)\n"
        "(export-c \"via_host\" via-host ((a i64)) -> i64)\n"
        "(export-c \"fails\" fails () -> i64)\n"
-       "(export-c \"cm\" cm ((n i64)) -> f64)\n"))
+       "(export-c \"cm\" cm ((n i64)) -> f64)\n"
+       "(export-c \"deep\" deep ((n i64)) -> i64)\n"
+       "(export-c \"parity\" parity ((n i64)) -> i64)\n"
+       "(export-c \"via_clo\" via-clo ((n i64)) -> i64)\n"))
 
 ;; Engine-neutral ES module host (Node and Bun): prints the initial page count, then every export and import result.
 (def- emb-js () -> str
@@ -73,13 +90,18 @@
        "let h = 0; for (let i = 0; i < 200; ++i) { boom = true; try { e.via_host(2n); } catch (x) { ++h; }\n"
        "  boom = false; e.alien_wasm_reset(); }\n"
        "out.push('host-throws=' + h, e.via_host(1n), calls.length);\n"
+       "let mt; try { mt = e.parity(1000000n); } catch (x) { mt = 'overflow'; }\n"
+       "out.push(e.deep(1000000n), e.parity(2001n), e.via_clo(100000n), 'mutual=' + mt, e.deep(10n));\n"
        "console.log('pages=' + pages + ' ' + out.join(' '));\n"))
 
 ;; Expected host output after the page count: `fails` returns 0 when exceptions are caught, else traps; a host import
-;; that throws propagates in both modes and alien_wasm_reset at top level recovers the suspended activation.
-(def- emb-want ((eh bool)) -> str
+;; that throws propagates in both modes and alien_wasm_reset at top level recovers the suspended activation. Self and
+;; closure tail loops run in constant stack in every mode; the million-deep mutual tail recursion completes only with
+;; return_call (tc), and otherwise overflows the host stack and the next call recovers.
+(def- emb-want ((eh bool) (tc bool)) -> str
   (cat "0 6765 2 1 0 10 44 220704 6.5 " (if eh "ret:0" "trap")
-       " LispError: embedded-boom 55 21984 6.5 gc=true host-throws=200 11 2\n"))
+       " LispError: embedded-boom 55 21984 6.5 gc=true host-throws=200 11 2 3000000 0 5000250001 mutual="
+       (if tc "1" "overflow") " 30\n"))
 
 ;; ---------------------------------------------------------------------------
 ;; Binary decoder
@@ -98,12 +120,19 @@
 (def- lebs-end ((b str) (p i64) (n i64)) -> i64
   (if (fx<= n 0) p (lebs-end b (leb-end b p) (fx- n 1))))
 
-;; Decoder tallies: v128 value types, 0xFD SIMD opcodes, exception-handling opcodes, decoded instructions.
-(struct Tally (v128 i64) (simd i64) (eh i64) (insns i64))
+;; Decoder tallies: v128 value types, 0xFD SIMD opcodes, exception-handling opcodes, decoded instructions,
+;; return_call (0x12) and return_call_indirect (0x13) opcodes.
+(struct Tally (v128 i64) (simd i64) (eh i64) (insns i64) (rcall i64) (ricall i64))
 
-;; Tally with the given increments.
+;; Tally with the given increments (tail-call counts unchanged).
 (def- bump ((tl Tally) (v i64) (s i64) (e i64) (n i64)) -> Tally
-  (make-tally (fx+ (tally-v128 tl) v) (fx+ (tally-simd tl) s) (fx+ (tally-eh tl) e) (fx+ (tally-insns tl) n)))
+  (make-tally (fx+ (tally-v128 tl) v) (fx+ (tally-simd tl) s) (fx+ (tally-eh tl) e) (fx+ (tally-insns tl) n)
+    (tally-rcall tl) (tally-ricall tl)))
+
+;; Tally with the return_call / return_call_indirect counts raised by rc / ric.
+(def- bump-tc ((tl Tally) (rc i64) (ric i64)) -> Tally
+  (make-tally (tally-v128 tl) (tally-simd tl) (tally-eh tl) (tally-insns tl) (fx+ (tally-rcall tl) rc)
+    (fx+ (tally-ricall tl) ric)))
 
 ;; Position after a block type at p (empty 0x40, a one-byte value type, or an s33 type index).
 (def- blocktype-end ((b str) (p i64)) -> i64
@@ -152,12 +181,13 @@
       ((fx= op 253) (fd-end b q))
       (t -1))))
 
-;; Tally of the instruction at p: an EH opcode (try, catch, throw, rethrow, delegate, catch_all), a SIMD prefix, or a
-;; block type / typed select naming v128.
+;; Tally of the instruction at p: an EH opcode (try, catch, throw, rethrow, delegate, catch_all), a SIMD prefix, a
+;; block type / typed select naming v128, or a tail call (return_call 0x12, return_call_indirect 0x13).
 (def- insn-tally ((b str) (p i64) (tl Tally)) -> Tally
   (let ((op (at b p)))
-    (bump tl (if (and (or (and (fx>= op 2) (fx<= op 4)) (fx= op 6) (fx= op 28)) (fx= (at b (fx+ p 1)) 123)) 1 0)
-      (if (fx= op 253) 1 0) (if (or (and (fx>= op 6) (fx<= op 9)) (fx= op 24) (fx= op 25)) 1 0) 1)))
+    (bump-tc (bump tl (if (and (or (and (fx>= op 2) (fx<= op 4)) (fx= op 6) (fx= op 28)) (fx= (at b (fx+ p 1)) 123)) 1 0)
+               (if (fx= op 253) 1 0) (if (or (and (fx>= op 6) (fx<= op 9)) (fx= op 24) (fx= op 25)) 1 0) 1)
+      (if (fx= op 18) 1 0) (if (fx= op 19) 1 0))))
 
 ;; Decode every instruction in [p, end), failing on an unknown opcode or a body that does not end exactly at end.
 (def- insns ((b str) (p i64) (end i64) (tl Tally)) -> Tally
@@ -259,7 +289,7 @@
          (_m (if (and (fx> (len b) 8) (fx= (at b 0) 0) (fx= (at b 1) 97) (fx= (at b 2) 115) (fx= (at b 3) 109)) t
                (error (cat path ": not a wasm module"))))
          (ss (sections b 8 nil))
-         (t0 (make-tally 0 0 0 0))
+         (t0 (make-tally 0 0 0 0 0 0))
          (t1 (over b ss 1 ftypes t0))
          (t2 (over b ss 2 imports t1))
          (t3 (over b ss 6 globals t2))
@@ -298,17 +328,18 @@
       ((or (fx= (at s (fx- n 1)) 32) (fx= (at s (fx- n 1)) 10)) (trim-ws (sub s 0 (fx- n 1))))
       (t s))))
 
-;; Build variants: (name flags eh simd name-p page-check), page-check 'floor (128), 'small (<= 12, inside the 16-page
-;; embedded budget), or an exact page count.
+;; Build variants: (name flags eh simd name-p page-check tail-calls), page-check 'floor (128), 'small (<= 12, inside
+;; the 16-page embedded budget), or an exact page count.
 (def- emb-variants () -> list
-  (list (list "default" (list "-O2") t t t 'floor)
-        (list "no-eh" (list "-O2" "--wasm-no-eh") nil t t 'floor)
-        (list "no-simd" (list "-O2" "--wasm-no-simd") t nil t 'floor)
-        (list "compact" (list "-O2" "--wasm-compact") t t t 'floor)
-        (list "strip" (list "-O2" "--wasm-strip") t t nil 'floor)
-        (list "compact-min16" (list "-O2" "--wasm-compact" "--wasm-min-pages" "16") t t t 16)
-        (list "embedded-O1" (list "-O1" "--wasm-embedded") nil nil nil 'small)
-        (list "embedded" (list "-O2" "--wasm-embedded") nil nil nil 'small)))
+  (list (list "default" (list "-O2") t t t 'floor t)
+        (list "no-eh" (list "-O2" "--wasm-no-eh") nil t t 'floor t)
+        (list "no-simd" (list "-O2" "--wasm-no-simd") t nil t 'floor t)
+        (list "no-tail-call" (list "-O2" "--wasm-no-tail-call") t t t 'floor nil)
+        (list "compact" (list "-O2" "--wasm-compact") t t t 'floor t)
+        (list "strip" (list "-O2" "--wasm-strip") t t nil 'floor t)
+        (list "compact-min16" (list "-O2" "--wasm-compact" "--wasm-min-pages" "16") t t t 16 t)
+        (list "embedded-O1" (list "-O1" "--wasm-embedded") nil nil nil 'small nil)
+        (list "embedded" (list "-O2" "--wasm-embedded") nil nil nil 'small nil)))
 
 ;; Check one variant's decoded facts against its flags; returns the facts.
 (def- check-facts ((v list) (path str)) -> list (!fs-ro !io)
@@ -316,15 +347,19 @@
          (ok-eh (if eh (and (nth 2 a) (fx> (tally-eh tl) 0)) (and (not (nth 2 a)) (fx= (tally-eh tl) 0))))
          (ok-simd (if simd (fx> (tally-simd tl) 0) (and (fx= (tally-simd tl) 0) (fx= (tally-v128 tl) 0))))
          (ok-name (equal (nth 3 a) (nth 4 v)))
-         (ok-pages (cond ((eq pc 'floor) (fx= pages 128)) ((eq pc 'small) (fx<= pages 12)) (t (fx= pages pc)))))
-    (if (and ok-eh ok-simd ok-name ok-pages (fx> (tally-insns tl) 0))
+         (ok-pages (cond ((eq pc 'floor) (fx= pages 128)) ((eq pc 'small) (fx<= pages 12)) (t (fx= pages pc))))
+         (ok-tc (if (nth 6 v) (and (fx> (tally-rcall tl) 0) (fx> (tally-ricall tl) 0))
+                  (and (fx= (tally-rcall tl) 0) (fx= (tally-ricall tl) 0)))))
+    (if (and ok-eh ok-simd ok-name ok-pages ok-tc (fx> (tally-insns tl) 0))
       (progn (print (cat "[PASS] decode " (car v) ": tag=" (str (nth 2 a)) " eh-ops=" (str (tally-eh tl))
-                         " v128-types=" (str (tally-v128 tl)) " simd-ops=" (str (tally-simd tl)) " name=" (str (nth 3 a))
+                         " v128-types=" (str (tally-v128 tl)) " simd-ops=" (str (tally-simd tl)) " return_call="
+                         (str (tally-rcall tl)) " return_call_indirect=" (str (tally-ricall tl)) " name=" (str (nth 3 a))
                          " pages=" (str pages) " insns=" (str (tally-insns tl))))
              a)
-      (error (cat "decode " (car v) ": eh=" (str ok-eh) " simd=" (str ok-simd) " name=" (str ok-name) " pages="
-                  (str pages) " (" (str (tally-eh tl)) " EH ops, " (str (tally-simd tl)) " SIMD ops, " (str (tally-v128 tl))
-                  " v128 types)")))))
+      (error (cat "decode " (car v) ": eh=" (str ok-eh) " simd=" (str ok-simd) " name=" (str ok-name) " tc=" (str ok-tc)
+                  " pages=" (str pages) " (" (str (tally-eh tl)) " EH ops, " (str (tally-simd tl)) " SIMD ops, "
+                  (str (tally-v128 tl)) " v128 types, " (str (tally-rcall tl)) " return_call, " (str (tally-ricall tl))
+                  " return_call_indirect)")))))
 
 ;; Locate a JavaScript engine in the system directories, on PATH, or under $HOME/bin and $HOME/.bun/bin.
 (def- emb-engine ((name str)) -> (? str) (!fs-ro !exec)
@@ -343,7 +378,7 @@
       ((null exe) (progn (print (cat "[SKIP] wasm32 embedded: " name " not found")) acc))
       ((null vs) acc)
       (t (let* ((v (car vs)) (wasm (cat dir "/" (car v) ".wasm"))
-                (want (cat "pages=" (str (car pages)) " " (emb-want (nth 2 v))))
+                (want (cat "pages=" (str (car pages)) " " (emb-want (nth 2 v) (nth 6 v))))
                 (out (emb-run (cat name " " (car v)) (list exe js wasm))))
            (if (equal out want)
              (progn (print (cat "[PASS] " name " " (car v) ": " (trim-ws out)))
@@ -365,6 +400,48 @@
                   " sections=" (nth 4 a)))
       (build-all src dir (cdr vs) (fx+ n 1) (cons (nth 1 a) pages)))))
 
+;; AIR-L fixtures for the --wasm-no-simd backend hook: a 128-bit copy (scalarized), an explicit SIMD add (its v.load
+;; feeds a vector op, so the first unsupported op reported is that v.load), and a v128 parameter.
+(def- emb-air ((kind str)) -> str
+  (let ((body (cond
+                ((equal kind "copy")
+                 "(= (x (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n(v.store (type (vec i64 2)) p (i 16) x)\n")
+                ((equal kind "add")
+                 (cat "(= (x (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n(= (y (vec i64 2)) (v.add x x))\n"
+                      "(v.store (type (vec i64 2)) p (i 16) y)\n"))
+                (t ""))))
+    (cat "(air-module nosimd (attrs privileged)\n  (func f ((p ptr)"
+         (if (equal kind "param") " (q (vec f64 2))" "")
+         ") -> (i64)\n    (attrs (effects read write))\n    (block b0 ()\n" body "(ret (i 0)))))\n")))
+
+;; Run the --wasm-no-simd backend hook on one AIR-L fixture kind written under dir.
+(def- emb-air-argv ((dir str) (kind str)) -> (list str) (!fs)
+  (let ((f (cat dir "/nosimd-" kind ".air")))
+    (write-file f (emb-air kind))
+    (list "./build/alien-compiler" "--call" "xa-obj-wasm-nosimd-check-cli" "--" f)))
+
+;; CLI and backend rejections: non-wasm target, out-of-range and malformed --wasm-min-pages (through the driver and the
+;; direct compiler entry), and the fail-closed --wasm-no-simd diagnostics. Returns the number of passing checks.
+(def- emb-rejects ((src str) (dir str)) -> i64 (!fs !exec !io)
+  (let* ((wl (list "--target" "wasm32-unknown-unknown" "--lib" "--file" src "--out-obj" (cat dir "/x.wasm")))
+         (msg "--wasm-min-pages expects a page count from 1 to 4095")
+         (cp (list "./build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"))
+         (copy (emb-run "--wasm-no-simd 128-bit copy" (emb-air-argv dir "copy")))
+         (_c (if (fx>= (string-find copy "compiled without SIMD" 0) 0) (print "[PASS] --wasm-no-simd scalarizes a copy")
+               (error (cat "--wasm-no-simd copy: " copy)))))
+    (+ 1
+       (emb-reject "non-wasm target rejects --wasm-strip" "--wasm-* flags require"
+         (list "./build/alien" "--lib" "--wasm-strip" "--file" src "--out-obj" (cat dir "/x.o")))
+       (emb-reject "--wasm-min-pages 0 rejected" msg (append (list "./build/alien" "--wasm-min-pages" "0") wl))
+       (emb-reject "--wasm-min-pages 4096 rejected" msg (append (list "./build/alien" "--wasm-min-pages" "4096") wl))
+       (emb-reject "compiler --wasm-min-pages 4096 rejected" msg (append cp (list "--wasm-min-pages" "4096") wl))
+       (emb-reject "compiler --wasm-min-pages 1:x rejected" msg (append cp (list "--wasm-min-pages" "1:x") wl))
+       (emb-reject "compiler --wasm-min-pages 16: rejected" msg (append cp (list "--wasm-min-pages" "16:") wl))
+       (emb-reject "--wasm-no-simd rejects an explicit SIMD op" "unsupported on wasm32: SIMD op v.load under --wasm-no-simd"
+         (emb-air-argv dir "add"))
+       (emb-reject "--wasm-no-simd rejects a v128 value" "with --wasm-no-simd: v128 value in f"
+         (emb-air-argv dir "param")))))
+
 ;; Build all fixtures in a private scratch directory and run every check.
 (def xa-cli-main () -> i64 (!fs !fs-ro !exec !io)
   (let* ((_tools (if (and (sh/file-p "./build/alien-compiler") (sh/file-p "./build/alien")) nil
@@ -375,11 +452,7 @@
          (_s (write-file src (emb-source))) (_j (write-file js (emb-js)))
          (vs (emb-variants))
          (built (build-all src dir vs 0 nil))
-         (rej (+ (emb-reject "non-wasm target rejects --wasm-strip" "--wasm-* flags require"
-                   (list "./build/alien" "--lib" "--wasm-strip" "--file" src "--out-obj" (cat dir "/x.o")))
-                 (emb-reject "--wasm-min-pages 0 rejected" "--wasm-min-pages expects a page count from 1 to 4095"
-                   (list "./build/alien" "--target" "wasm32" "--lib" "--wasm-min-pages" "0" "--file" src
-                         "--out-obj" (cat dir "/x.wasm")))))
+         (rej (emb-rejects src dir))
          (runs (+ (run-engine "node" js dir vs (cdr built) 0) (run-engine "bun" js dir vs (cdr built) 0))))
     (sh/rm-rf dir)
     (print (cat "wasm32 embedded: PASS=" (str (+ (car built) rej runs)) " FAIL=0"))

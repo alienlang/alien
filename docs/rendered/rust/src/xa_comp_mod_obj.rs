@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 135 fns, 0 structs | 11 effectful]
+// [Alien pure view (rust) | 136 fns, 0 structs | 12 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1452,6 +1452,18 @@ pub fn xa_obj_no_loop_vec_fns(fns: Val, acc: Val) -> Val {
     }
 }
 
+/// Test hook (`--call xa-obj-wasm-nosimd-check-cli -- IN.air`): compile every function of the AIR-L module in IN.air
+/// with the wasm32 backend under --wasm-no-simd, so an explicit SIMD op or a v128 value must fail closed.
+// !caps: (!io !fs-ro)
+pub fn xa_obj_wasm_nosimd_check_cli() -> Val {
+    let pr = xa_air_parse_mod(head(xa_std_parse_lisp(read_file(head(xa_obj_cli_after_dd(sys_argv()))))));
+    let m = (if al_truthy(&(xa_air_err_p(pr))) { panic!("{}", tail(pr)) } else { tail(pr) });
+    let mc = map_put(map_put(map_put(HashMap::new(), "nogc", HashMap::new()), "fns", HashMap::new()), "wo", map_put(HashMap::new(), "no-simd", true));
+    xa_be_wasm_compile_fns(xa_air_mod_funcs(m), None, None, true, mc, None);
+    print("wasm32 --wasm-no-simd: compiled without SIMD");
+    0
+}
+
 /// Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
 pub fn xa_obj_finish_isa(prep: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, sdk: Val, nursery_bytes: Val) -> Val {
     let isa = xa_tgt_isa(td);
@@ -1611,8 +1623,9 @@ pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
     }
 }
 
-/// Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-compact,
-/// --wasm-strip, --wasm-min-pages <1..4095>, and the --wasm-embedded preset (all four, minimal pages unless set).
+/// Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
+/// --wasm-compact, --wasm-strip, --wasm-min-pages <1..4095> (plain digits only), and the --wasm-embedded preset (all
+/// five, minimal pages unless set).
 pub fn xa_obj_cli_wasm_opt(a: Val, rest: Val, opts: Val) -> Val {
     let wo = {
         let m = opts.get("wasm");
@@ -1625,7 +1638,7 @@ pub fn xa_obj_cli_wasm_opt(a: Val, rest: Val, opts: Val) -> Val {
     let k = (&a[7..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
     if (k == "min-pages") {
         let raw = (if rest.is_none() { "" } else { head(rest) });
-        let n = if ((raw.len() == 0) || (raw.len() > 4)) {
+        let n = if ((raw.len() == 0) || (raw.len() > 4) || (!(string_find(raw, ":", 0) == -1))) {
             None
         } else {
             xa_parse_uint_until(concat(raw, ":"), 0, al_wrap((raw.len() + 1)), 58, 0, None)
@@ -1636,15 +1649,19 @@ pub fn xa_obj_cli_wasm_opt(a: Val, rest: Val, opts: Val) -> Val {
             xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, "min-pages", n)))
         }
     } else if (k == "embedded") {
-        xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(wo, "min-pages", {
+        xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(map_put(wo, "min-pages", {
             let n = wo.get("min-pages");
             if n.is_none() {
                 1
             } else {
                 n
             }
-        }), "no-eh", true), "no-simd", true), "compact", true), "strip", true)))
-    } else if ((k == "no-eh") || (k == "no-simd") || (k == "compact") || (k == "strip")) {
+        }), "no-eh", true), "no-simd", true), "no-tail-call", true), "compact", true), "strip", true)))
+    } else if ((k == "no-eh") ||
+        (k == "no-simd") ||
+        (k == "no-tail-call") ||
+        (k == "compact") ||
+        (k == "strip")) {
         xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(wo, k, true)))
     } else {
         panic!("{}", concat("xa-compile-air-obj-cli: unknown option: ", a));

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 231 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 233 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3118,7 +3118,26 @@ pub fn xa_be_wasm_retguard(attrs: Val) -> Val {
     xa_be_a64_retguard_code(attrs)
 }
 
-/// Lower tailcall / tailcall.u: wasm `return_call` when result types match, else call + return.
+/// Tail call f: `return_call`, or `call` + `return` under --wasm-no-tail-call (hosts without the tail-call proposal).
+pub fn xa_be_wasm_rcall(f: Val, mc: Val, acc: Val) -> Val {
+    if al_truthy(&(xa_be_wasm_o(mc, "no-tail-call"))) {
+        xa_obj_wasm_return(xa_obj_wasm_call(f, acc))
+    } else {
+        xa_obj_wasm_return_call(f, acc)
+    }
+}
+
+/// Tail call through the closure table at type ty: `return_call_indirect`, or `call_indirect` + `return`.
+pub fn xa_be_wasm_ricall(ty: Val, mc: Val, acc: Val) -> Val {
+    if al_truthy(&(xa_be_wasm_o(mc, "no-tail-call"))) {
+        xa_obj_wasm_return(xa_obj_wasm_call_indirect(ty, acc))
+    } else {
+        xa_obj_wasm_return_call_indirect(ty, acc)
+    }
+}
+
+/// Lower tailcall / tailcall.u: wasm `return_call` (call + return under --wasm-no-tail-call) when result types
+/// match, else call + return.
 pub fn xa_be_wasm_emit_tailcall(tm: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let args = xa_air_term_args(tm);
     let nm = xa_air_v_callee_name(args);
@@ -3133,7 +3152,7 @@ pub fn xa_be_wasm_emit_tailcall(tm: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let tg = xa_be_wasm_retguard(xa_air_term_attrs(tm));
     if (al_truthy(&(same)) && tg.is_none() && (!(al_truthy(&(xa_be_wasm_variadic_p(nm, mc)))))) {
         let r = xa_be_wasm_ops(tail(args), xa_be_wasm_info_pvts(info), fx, mc, acc);
-        cons(xa_obj_wasm_return_call(nth(0, info), xa_be_wasm_epi(fx, tail(r), head(r))), tail(r))
+        cons(xa_be_wasm_rcall(nth(0, info), tail(r), xa_be_wasm_epi(fx, tail(r), head(r))), tail(r))
     } else {
         let cr = xa_be_wasm_emit_call_core(nm, tail(args), fx, mc, acc);
         cons(
@@ -3191,7 +3210,7 @@ pub fn xa_be_wasm_emit_tailcall_clo(tm: Val, fx: Val, mc: Val, acc: Val) -> Val 
     let r2 = xa_be_wasm_clo_callee(head(args), argc, tail_p, fx, tail(r1), head(r1));
     if al_truthy(&(tail_p)) {
         cons(
-            xa_obj_wasm_return_call_indirect(xa_be_wasm_clo_type(), xa_be_wasm_epi(fx, tail(r2), head(r2))),
+            xa_be_wasm_ricall(xa_be_wasm_clo_type(), tail(r2), xa_be_wasm_epi(fx, tail(r2), head(r2))),
             tail(r2)
         )
     } else {
@@ -3946,7 +3965,7 @@ pub fn xa_be_wasm_alloc_pro(nm: Val, mc: Val, acc: Val) -> Val {
         let __th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress(), __th_1);
         let __th_3 = xa_obj_wasm_if(64, __th_2);
         let __th_4 = xa_obj_wasm_local_get(0, __th_3);
-        let __th_5 = xa_obj_wasm_return_call(xa_be_wasm_fidx("rt_alloc_slow", mc), __th_4);
+        let __th_5 = xa_be_wasm_rcall(xa_be_wasm_fidx("rt_alloc_slow", mc), mc, __th_4);
         xa_obj_wasm_end(__th_5)
     } else if (nm == "rt_b_cons") {
         let __th_1 = acc;
@@ -3954,7 +3973,7 @@ pub fn xa_be_wasm_alloc_pro(nm: Val, mc: Val, acc: Val) -> Val {
         let __th_3 = xa_obj_wasm_if(64, __th_2);
         let __th_4 = xa_obj_wasm_local_get(0, __th_3);
         let __th_5 = xa_obj_wasm_local_get(1, __th_4);
-        let __th_6 = xa_obj_wasm_return_call(xa_be_wasm_fidx("rt_cons_slow", mc), __th_5);
+        let __th_6 = xa_be_wasm_rcall(xa_be_wasm_fidx("rt_cons_slow", mc), mc, __th_5);
         xa_obj_wasm_end(__th_6)
     } else if (nm == "rt_alloc_slow") {
         let __th_1 = acc;
@@ -4154,11 +4173,11 @@ pub fn xa_be_wasm_ns_split(ins: Val, nm: Val, bi: Val, i: Val, vt: Val, acc: Val
     let hi = concat(nm.to_string(), "%hi");
     let ty = vec![sym("imm-type"), "i64"];
     let base = nth(1, args);
+    let vt0 = (if al_truthy(&(imm)) { vt } else { xa_be_wasm_mput(tmp, vec![tmp, "i64", None], vt) });
     let vt1 = {
-        let __th_1 = vt;
-        let __th_2 = xa_be_wasm_mput(tmp, vec![tmp, "i64", None], __th_1);
-        let __th_3 = xa_be_wasm_mput(lo, vec![lo, "i64", None], __th_2);
-        xa_be_wasm_mput(hi, vec![hi, "i64", None], __th_3)
+        let __th_1 = vt0;
+        let __th_2 = xa_be_wasm_mput(lo, vec![lo, "i64", None], __th_1);
+        xa_be_wasm_mput(hi, vec![hi, "i64", None], __th_2)
     };
     cons(
         if al_truthy(&(ld)) {

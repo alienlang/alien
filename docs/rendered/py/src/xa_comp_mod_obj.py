@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 136 fns, 0 structs | 12 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1296,6 +1296,17 @@ def xa_obj_no_loop_vec_fns(fns, acc):
             acc
         ))
 
+# Test hook (`--call xa-obj-wasm-nosimd-check-cli -- IN.air`): compile every function of the AIR-L module in IN.air
+# with the wasm32 backend under --wasm-no-simd, so an explicit SIMD op or a v128 value must fail closed.
+# !caps: (!io !fs-ro)
+def xa_obj_wasm_nosimd_check_cli():
+    pr = xa_air_parse_mod(head(xa_std_parse_lisp(read_file(head(xa_obj_cli_after_dd(sys_argv()))))))
+    m = (raise_err(tail(pr)) if al_truthy(xa_air_err_p(pr)) else tail(pr))
+    mc = map_put(map_put(map_put({}, "nogc", {}), "fns", {}), "wo", map_put({}, "no-simd", True))
+    xa_be_wasm_compile_fns(xa_air_mod_funcs(m), None, None, True, mc, None)
+    print("wasm32 --wasm-no-simd: compiled without SIMD")
+    return 0
+
 # Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
 def xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes):
     isa = xa_tgt_isa(td)
@@ -1435,8 +1446,9 @@ def xa_obj_cli_parse(av, opts):
         else:
             return xa_dwarf_obj_cli_opt(a, rest, opts)
 
-# Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-compact,
-# --wasm-strip, --wasm-min-pages <1..4095>, and the --wasm-embedded preset (all four, minimal pages unless set).
+# Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
+# --wasm-compact, --wasm-strip, --wasm-min-pages <1..4095> (plain digits only), and the --wasm-embedded preset (all
+# five, minimal pages unless set).
 def xa_obj_cli_wasm_opt(a, rest, opts):
     wo = (lambda m: ({} if (m is None) else m))(opts.get("wasm"))
     k = al_sub(a, 7, al_len(a))
@@ -1444,7 +1456,7 @@ def xa_obj_cli_wasm_opt(a, rest, opts):
         raw = ("" if (rest is None) else head(rest))
         n = (
             None
-            if (al_num_eq(al_len(raw), 0) or (al_len(raw) > 4))
+            if (al_num_eq(al_len(raw), 0) or (al_len(raw) > 4) or (not al_equal(string_find(raw, ":", 0), -1)))
             else xa_parse_uint_until((raw + ":"), 0, al_wrap((al_len(raw) + 1)), 58, 0, None)
         )
         if ((n is None) or (n < 1) or (n > 4095)):
@@ -1452,9 +1464,10 @@ def xa_obj_cli_wasm_opt(a, rest, opts):
         else:
             return xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, "min-pages", n)))
     elif al_equal(k, "embedded"):
-        return xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(wo, "min-pages", (lambda n: (1 if (n is None) else n))(wo.get("min-pages"))), "no-eh", True), "no-simd", True), "compact", True), "strip", True)))
+        return xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(map_put(wo, "min-pages", (lambda n: (1 if (n is None) else n))(wo.get("min-pages"))), "no-eh", True), "no-simd", True), "no-tail-call", True), "compact", True), "strip", True)))
     elif (al_equal(k, "no-eh") or
         al_equal(k, "no-simd") or
+        al_equal(k, "no-tail-call") or
         al_equal(k, "compact") or
         al_equal(k, "strip")):
         return xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(wo, k, True)))

@@ -1251,11 +1251,16 @@
 (def xac-print-help-wasm () -> i64 !io
   (progn
     (print "  --wasm-no-eh              wasm32: emit no exception handling (no tag section, try or throw; errors trap)")
+    (print "                            a host exception thrown out of an extern-c import needs alien_wasm_reset()")
+    (print "                            from top level before the instance is reused")
     (print "  --wasm-no-simd            wasm32: emit no v128 (runtime copies lowered to i64; loops stay scalar)")
+    (print "  --wasm-no-tail-call       wasm32: emit call + return instead of return_call / return_call_indirect")
+    (print "                            (self tail loops stay in constant stack; other tail-call chains use the host stack)")
     (print "  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery")
     (print "  --wasm-strip              wasm32: omit the custom name section")
     (print "  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..4095 (default: 128)")
-    (print "  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-compact --wasm-strip --wasm-min-pages 1")
+    (print "  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip")
+    (print "                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)")
     0))
 
 ;; Print the Execution help section (run-time flags forwarded to --run / --call / --jit-aln).
@@ -1463,10 +1468,11 @@
   (or (equal (get opts "target") "wasm32-unknown-unknown")
       (equal (get opts "target") "wasm32-wasi")))
 
-;; Check whether any opt-in embedded wasm32 flag (--wasm-no-eh/-no-simd/-compact/-strip/-embedded/-min-pages) is set.
+;; Check whether any opt-in embedded wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
+;; -min-pages) is set.
 (def xac-wasm-flags-p ((opts xac-Opts)) -> bool
-  (or (get opts "wasm-no-eh") (get opts "wasm-no-simd") (get opts "wasm-compact") (get opts "wasm-strip")
-      (get opts "wasm-embedded") (not (null (get opts "wasm-min-pages")))))
+  (or (get opts "wasm-no-eh") (get opts "wasm-no-simd") (get opts "wasm-no-tail-call") (get opts "wasm-compact")
+      (get opts "wasm-strip") (get opts "wasm-embedded") (not (null (get opts "wasm-min-pages")))))
 
 ;; Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
 (def xac-elf-exe-target-p ((opts xac-Opts)) -> bool
@@ -1678,6 +1684,7 @@
     ((equal a "--lib") "lib")
     ((equal a "--wasm-no-eh") "wasm-no-eh")
     ((equal a "--wasm-no-simd") "wasm-no-simd")
+    ((equal a "--wasm-no-tail-call") "wasm-no-tail-call")
     ((equal a "--wasm-compact") "wasm-compact")
     ((equal a "--wasm-strip") "wasm-strip")
     ((equal a "--wasm-embedded") "wasm-embedded")

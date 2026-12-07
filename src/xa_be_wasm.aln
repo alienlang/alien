@@ -24,7 +24,7 @@
 ;;;   `block` + `br_table` dispatcher over a $pc local (handles irreducible graphs, block-parameter edge copies
 ;;;   and self-TCO in O(1) wasm stack); fallthrough to the next block needs no branch.
 ;;; - Calls: direct `call` with exact wasm parameters for known functions, `return_call` for tail calls whose
-;;;   result types match; closures use the uniform signature (env i64, argv i32, argc i32) -> i64 through
+;;;   result types match (`call` + `return` under --wasm-no-tail-call); closures use the uniform signature (env i64, argv i32, argc i32) -> i64 through
 ;;;   per-function arity-checking thunks in table 0; extra results travel in globals $mv1..$mv7 with $mvn.
 ;;; - OS facilities: `l.sys` maps to wasm-specific runtime routines (mmap/munmap over memory.grow with a
 ;;;   free list, write/read/exit/clock via WASI preview1 or an in-memory capture buffer).
@@ -217,9 +217,9 @@
          ("mem" (list (cons 'xa-obj-wasm-mem a)))
          ("call" (list (cons 'xa-obj-wasm-call a)))
          ("call-fn" (list (list 'xa-obj-wasm-call (list 'xa-be-wasm-fidx (car a) (car (cdr a))))))
-         ("rcall" (list (cons 'xa-obj-wasm-return-call a)))
+         ("rcall" (list (cons 'xa-be-wasm-rcall a)))
          ("icall" (list (cons 'xa-obj-wasm-call-indirect a)))
-         ("ricall" (list (cons 'xa-obj-wasm-return-call-indirect a)))
+         ("ricall" (list (cons 'xa-be-wasm-ricall a)))
          ("if" (list (cons 'xa-obj-wasm-if a)))
          ("else" (list '(xa-obj-wasm-else)))
          ("end" (list '(xa-obj-wasm-end)))
@@ -1295,7 +1295,7 @@
            (lget 0) (i64 7) (op 131) (i64 4) (op 82) (trap-if "rt_err_notfn" mc)
            (lget 0) (lget 2) (op 167) (lget 1) (op 167)
            (xa-be-wasm-load-clo-index 0 (put (map) "ta" 3) mc)
-           (ricall (xa-be-wasm-clo-type)))))
+           (ricall (xa-be-wasm-clo-type) mc))))
       ("rt_call_clo_vec" (xa-be-wasm-call-vector-body mc))
       (("rt_sha256_blocks_shani" "rt_sb_longjmp" "rt_jit_invoke_tramp" "rt_lib_run_init_on_tc")
        (list nil (xa-obj-wasm-unreachable nil)))
@@ -1416,7 +1416,7 @@
 (def xa-be-wasm-compact-stub-body (nm mc)
   (xa-be-wasm-str-case nm
     ("__wasm_ld64" (xa-be-wasm-ld64-k-body 0 mc))
-    ("__wasm_ld64_o" (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (rcall (xa-be-wasm-fidx "__wasm_ld64" mc)))))
+    ("__wasm_ld64_o" (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (rcall (xa-be-wasm-fidx "__wasm_ld64" mc) mc))))
     ("__wasm_ld64_m5" (xa-be-wasm-ld64-k-body -5 mc))
     ("__wasm_ld64_3" (xa-be-wasm-ld64-k-body 3 mc))
     ("__wasm_ld64_6" (xa-be-wasm-ld64-k-body 6 mc))
@@ -1442,7 +1442,7 @@
      (list nil
        (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (call-fn "__wasm_chk1" mc) (lget 2) (mem 60 0 0))))
     ("__wasm_st64" (xa-be-wasm-st64-k-body 0 mc))
-    ("__wasm_st64_o" (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (lget 2) (rcall (xa-be-wasm-fidx "__wasm_st64" mc)))))
+    ("__wasm_st64_o" (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (lget 2) (rcall (xa-be-wasm-fidx "__wasm_st64" mc) mc))))
     ("__wasm_st64_8" (xa-be-wasm-st64-k-body 8 mc))
     ("__wasm_st64_16" (xa-be-wasm-st64-k-body 16 mc))
     ("__wasm_st64_24" (xa-be-wasm-st64-k-body 24 mc))
@@ -1605,7 +1605,7 @@
                    (lget 0) (gset (xa-be-wasm-g-clo))))
              (a1 (xa-be-wasm-thunk-args ptys 0 a0)))
         (if (and (not (nth 4 info)) (not (null rvt)) (fx= rvt 126))
-          (xa-obj-wasm-return-call (nth 0 info) a1)
+          (xa-be-wasm-rcall (nth 0 info) mc a1)
           (xa-be-wasm-thunk-ret rvt (xa-be-wasm-call-legacy info (xa-obj-wasm-call (nth 0 info) a1))))))))
 
 ;; Load thunk arguments argv[i] converted to the callee's parameter valtypes.
@@ -2092,13 +2092,15 @@
   (if (null ps) (reverse acc) (xa-be-wasm-ffi-pvts (cdr ps) (cons (xa-be-wasm-ffi-vt (cdr (car ps))) acc))))
 
 ;; Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
-;; ("no-eh", "no-simd", "compact", "strip", "min-pages"); nil when unset, so the defaults stay byte-identical.
+;; ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages"); nil when unset (defaults byte-identical).
 (def xa-be-wasm-o (mc k) (let ((o (get mc "wo"))) (if (null o) nil (get o k))))
 
 ;; Wrap a host helper body under the activation protocol of export-c wrappers: recover a trapped previous activation,
 ;; save the state into the six locals from sv, run the reversed fragment body (leaving a bt-typed value) inside try,
 ;; yield the reversed fragment dflt on the exit tag, and restore the state on every exit. Under --wasm-no-eh the body
-;; runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag.
+;; runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag, but a host
+;; exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
+;; top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
 (def xa-be-wasm-helper-guard (sv bt body dflt mc)
   (if (xa-be-wasm-o mc "no-eh")
     (xa-be-wasm-asm nil (xa-be-wasm-enter mc) (xa-be-wasm-save-state sv) (xa-be-wasm-acc-append body)

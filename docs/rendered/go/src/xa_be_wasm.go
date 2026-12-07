@@ -451,9 +451,9 @@ func xaBeWasmAsmStep(form any) any {
 			"mem"([]any{alCons(alSym("xa-obj-wasm-mem"), a)}),
 			"call"([]any{alCons(alSym("xa-obj-wasm-call"), a)}),
 			"call-fn"([]any{[]any{alSym("xa-obj-wasm-call"), []any{alSym("xa-be-wasm-fidx"), alHead(a), alHead(alTail(a))}}}),
-			"rcall"([]any{alCons(alSym("xa-obj-wasm-return-call"), a)}),
+			"rcall"([]any{alCons(alSym("xa-be-wasm-rcall"), a)}),
 			"icall"([]any{alCons(alSym("xa-obj-wasm-call-indirect"), a)}),
-			"ricall"([]any{alCons(alSym("xa-obj-wasm-return-call-indirect"), a)}),
+			"ricall"([]any{alCons(alSym("xa-be-wasm-ricall"), a)}),
 			"if"([]any{alCons(alSym("xa-obj-wasm-if"), a)}),
 			"else"([]any{[]any{alSym("xa-obj-wasm-else")}}),
 			"end"([]any{[]any{alSym("xa-obj-wasm-end")}}),
@@ -2813,7 +2813,7 @@ func xaBeWasmStubBody(nm any, mc any) any {
 					lget(1),
 					op(167),
 					xaBeWasmLoadCloIndex(0, alPut(map[any]any{}, "ta", 3), mc),
-					ricall(xaBeWasmCloType()),
+					ricall(xaBeWasmCloType(), mc),
 				),
 			},
 		),
@@ -3105,7 +3105,12 @@ func xaBeWasmCompactStubBody(nm any, mc any) any {
 	return xaBeWasmStrCase(
 		nm,
 		"__wasm_ld64"(xaBeWasmLd64KBody(0, mc)),
-		"__wasm_ld64_o"([]any{nil, xaBeWasmAsm(nil, lget(0), lget(1), op(124), rcall(xaBeWasmFidx("__wasm_ld64", mc)))}),
+		"__wasm_ld64_o"(
+			[]any{
+				nil,
+				xaBeWasmAsm(nil, lget(0), lget(1), op(124), rcall(xaBeWasmFidx("__wasm_ld64", mc), mc)),
+			},
+		),
 		"__wasm_ld64_m5"(xaBeWasmLd64KBody(-5, mc)),
 		"__wasm_ld64_3"(xaBeWasmLd64KBody(3, mc)),
 		"__wasm_ld64_6"(xaBeWasmLd64KBody(6, mc)),
@@ -3136,7 +3141,7 @@ func xaBeWasmCompactStubBody(nm any, mc any) any {
 		"__wasm_st64_o"(
 			[]any{
 				nil,
-				xaBeWasmAsm(nil, lget(0), lget(1), op(124), lget(2), rcall(xaBeWasmFidx("__wasm_st64", mc))),
+				xaBeWasmAsm(nil, lget(0), lget(1), op(124), lget(2), rcall(xaBeWasmFidx("__wasm_st64", mc), mc)),
 			},
 		),
 		"__wasm_st64_8"(xaBeWasmSt64KBody(8, mc)),
@@ -3454,7 +3459,7 @@ func xaBeWasmThunkBody(nm any, mc any) any {
 		)
 		a1 := xaBeWasmThunkArgs(ptys, 0, a0)
 		if ((!(alTruthy(nth(4, info)))) && (!(rvt == nil)) && (rvt == 126)) {
-			return xaObjWasmReturnCall(nth(0, info), a1)
+			return xaBeWasmRcall(nth(0, info), mc, a1)
 		} else {
 			return xaBeWasmThunkRet(rvt, xaBeWasmCallLegacy(info, xaObjWasmCall(nth(0, info), a1)))
 		}
@@ -4529,7 +4534,7 @@ func xaBeWasmFfiPvts(ps any, acc any) any {
 }
 
 // Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
-// ("no-eh", "no-simd", "compact", "strip", "min-pages"); nil when unset, so the defaults stay byte-identical.
+// ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages"); nil when unset (defaults byte-identical).
 func xaBeWasmO(mc any, k any) any {
 	o := alGet(mc, "wo")
 	if (o == nil) {
@@ -4542,7 +4547,9 @@ func xaBeWasmO(mc any, k any) any {
 // Wrap a host helper body under the activation protocol of export-c wrappers: recover a trapped previous activation,
 // save the state into the six locals from sv, run the reversed fragment body (leaving a bt-typed value) inside try,
 // yield the reversed fragment dflt on the exit tag, and restore the state on every exit. Under --wasm-no-eh the body
-// runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag.
+// runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag, but a host
+// exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
+// top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
 func xaBeWasmHelperGuard(sv any, bt any, body any, dflt any, mc any) any {
 	if alTruthy(xaBeWasmO(mc, "no-eh")) {
 		return xaBeWasmAsm(
