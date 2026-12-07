@@ -15,7 +15,8 @@
 ;;; Wake token +216 is consumed once per park; each waiter loops on its own completion word. A timed park keeps its
 ;;; deadline at +128 (-1 once its timer fires, -2 while a relative recv deadline waits in its worker's queue) and,
 ;;; while in its worker's timer heap, its heap index at +136 and membership flag +144.
-;;; +248 is the compact parked block of a recv-parked actor whose heap (and possibly stack, then +40 = 0) moved out.
+;;; +248 is the compact parked block of a recv-parked actor whose heap (and possibly stack, then +40 = 0) moved out;
+;;; a stack image there is stored sparse or as the words that differ from a per-worker template (block +8).
 ;;; AcrWorker (192 B): +0 protects runqueue +8/+16 (length +152), timer min-heap +24, and runnext +80; +120 caps handoff
 ;;; streaks; +144 is the timer-scan tick, +160 the runq drain epoch; +176 is the atomic sleep intent.
 ;;; Scheduler TC (128 KiB; every TC keeps its ACR fields at +122880..+123007): +123008 steal snapshots (64 x 16 B),
@@ -24,8 +25,10 @@
 ;;; chunk, +125440 reactor peer-stall snapshots (64 x 16 B), +126464 last clock reading, +126472 unarmed relative recv
 ;;; deadline queue (count, +126480 oldest tick, 32 x 32 B entries at +126488..+127511), +127520 capture-block magazine
 ;;; (head, count), +127536 old-gen slab magazines (4 x 16 B: 64K/128K/256K/512K), +127600 message-node magazine
-;;; (head, count; at most 64 x 4 KiB / 16 x 16 KiB nodes); actor TC+184 (inside the live
-;;; snapshot range [8..512)) marks a VMA-split old-gen (mremap DONTUNMAP/FIXED, never recycled); the rest is free.
+;;; (head, count; at most 64 x 4 KiB / 16 x 16 KiB nodes), +127616 parked-image templates (8 slots, +127680 replacement
+;;; cursor, +127688 MRU slot), +127696 native-main lane node magazine, +127728 template baselines (8 x 8 B); actor
+;;; TC+184 (inside the live snapshot range [8..512)) marks a VMA-split old-gen (mremap DONTUNMAP/FIXED, never recycled);
+;;; the rest is free.
 ;;; ============================================================================
 
 ;;; ============================================================================
@@ -287,11 +290,43 @@
     ;; Whether MADV_DONTNEED zeroes pages (rt_acr_old_dn_zero): 0 unprobed, 1 yes, 2 no.
     (label "acr_old_pool_dnz") (quad-data 0)
     ;; Wake-restore diagnostics (ALIEN_ACR_WAKE_STATS=1): probe state (0 unread, 1 off, 2 on), then the direct_ok,
-    ;; direct_pair, direct_root and fallback_gc counts kept by rt_acr_park_heap_direct.
+    ;; direct_pair, direct_root and fallback_gc counts kept by rt_acr_park_heap_direct, and the delta_img, delta_wake
+    ;; and lane_push counts of template-delta parked images and native main's fan-in lane.
     (label "acr_wake_stats") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0)
     ;; Linux vDSO clock_gettime entry point and static 2-arg closure record for ABI-safe indirect calls.
     (label "acr_vdso_clock_fn") (quad-data 0)
     (label "acr_vdso_clock_clo") (quad-data 8224) (quad-data 0) (quad-data 2) (quad-data 0)))
+
+;; Emit the Wave 12D parked-image template arena and class hints and native main's fan-in lane state.
+(def- xa-acr-rt-data-w12d-ir (acc)
+  (xa-asm acc
+    ;; Parked-image template arena (rt_acr_stpl_alloc): lock, bump [ptr, end) and the bytes mapped so far.
+    (label "acr_stpl_lock") (quad-data 0)
+    (label "acr_stpl_ptr") (quad-data 0)
+    (label "acr_stpl_end") (quad-data 0)
+    (label "acr_stpl_bytes") (quad-data 0)
+    ;; Parked-block class hints (rt_acr_dimg_hint): 64 words of shape key << 8 | class + 1.
+    (label "acr_dimg_hints")
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    ;; Native main's fan-in lane (rt_acr_mlane_push): the Treiber head and the shared node free stack each get a cache
+    ;; line of their own; the overflow chain and main's private batch are touched only under main's lock or by main.
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (label "acr_mlane_head") (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (label "acr_mlane_free") (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (label "acr_mlane_ovf") (quad-data 0)
+    (label "acr_mlane_pfirst") (quad-data 0)
+    (label "acr_mlane_pcur") (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)))
 
 ;; Emit forward x86-64 .data IR, ending with the apply-list and actor builtin closures.
 (def xa-acr-rt-data-ir ()
@@ -299,6 +334,7 @@
     (->> nil
       xa-acr-rt-data-config-ir
       xa-acr-rt-data-shared-ir
+      xa-acr-rt-data-w12d-ir
       (xa-rt-data-bclo "acr_apply_list_clo" "rt_acr_apply_list_entry" 0)
       (xa-rt-data-bclo "rt_acr_clo_self" "rt_acr_self" 0)
       (xa-rt-data-bclo "rt_acr_clo_spawn" "rt_acr_spawn" 2)
@@ -339,6 +375,8 @@
     "acr_old_pool_cap" "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses" "acr_old_pool_dnz"
     "acr_wake_stats"
     "acr_vdso_clock_fn" "acr_vdso_clock_clo"
+    "acr_stpl_lock" "acr_stpl_ptr" "acr_stpl_end" "acr_stpl_bytes" "acr_dimg_hints"
+    "acr_mlane_head" "acr_mlane_free" "acr_mlane_ovf" "acr_mlane_pfirst" "acr_mlane_pcur"
     "acr_apply_list_clo"
     "rt_acr_clo_self" "rt_acr_clo_spawn" "rt_acr_clo_send" "rt_acr_clo_recv"
     "rt_acr_clo_recv_timeout" "rt_acr_clo_recv_mbox_raw" "rt_acr_clo_monitor"))
@@ -475,7 +513,7 @@
 
 ;; Return static AIR (data ...) forms for ACR env keys, symbols, and diagnostics.
 (def- xa-acr-rt-data-forms ()
-  '((data "acr_d_env_workers" "raw" "ALIEN_ACR_WORKERS=")
+  `((data "acr_d_env_workers" "raw" "ALIEN_ACR_WORKERS=")
     (data "acr_d_env_budget" "raw" "ALIEN_ACR_BUDGET=")
     (data "acr_d_env_stack_kb" "raw" "ALIEN_ACR_STACK_KB=")
     (data "acr_d_env_max_live" "raw" "ALIEN_ACR_MAX_LIVE=")
@@ -494,7 +532,8 @@
     (data "acr_d_env_no_vdso" "raw" "ALIEN_ACR_NO_VDSO=")
     (data "acr_d_env_wake_stats" "raw" "ALIEN_ACR_WAKE_STATS=")
     (data "acr_d_wake_stat_names" "raw"
-      "ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n")
+      ,(cat "ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n"
+           "ACR-WAKE-STAT delta_img  \nACR-WAKE-STAT delta_wake \nACR-WAKE-STAT lane_push  \n"))
     (data "acr_d_auxv_path" "raw" "/proc/self/auxv")
     (data "acr_d_vdso_sym_x64" "raw" "__vdso_clock_gettime")
     (data "acr_d_vdso_sym_a64" "raw" "__kernel_clock_gettime")
@@ -564,6 +603,17 @@
 ;; Emit heap evacuation before a receiver detaches its parked stack.
 (def- xa-acr-rt-abi-park-evac ()
   '(
+    ;; Bytes of the sparse TC snapshot rt_acr_stk_detach would store for tc (send-cache words cleared, yield and
+    ;; deadline words set), at least 32: the sizing input of a park whose shape has no learned delta class.
+    (routine "rt_acr_park_snap_bytes" ((tc i64)) -> (i64)
+      (attrs noguard)
+      (let* ((nnz0 i64 (call "rt_acr_snap_nnz" tc))
+             (sc_drop i64 (if (!= (load i64 (i64->ptr (+ tc 122944)) 0) 0)
+                            (+ 1 (if (!= (load i64 (i64->ptr (+ tc 122952)) 0) 0) 1 0))
+                            0))
+             (b0 i64 (and (+ (+ 16 (shl (+ (- nnz0 sc_drop) 2) 3)) 15) -16)))
+        (ret (if (< b0 32) 32 b0))))
+
     ;; Recv-park heap evacuation, run by a green actor just before its yield-6 switch. When the scheduler will likely
     ;; detach it (more TCs attached than ALIEN_ACR_TC_CACHE), its TC is clean, no unwind record is live and its
     ;; nursery and remset are the canonical in-slot pair, empty the slab nursery with one ordinary minor GC
@@ -642,19 +692,14 @@
                   (store i64 (i64->ptr tc) 152 g1)
                   (store i64 (i64->ptr tc) 160 g2)
                   (store i64 (i64->ptr tc) 168 g3))))
-            ;; Exact class: header + aligned hlen + sparse snapshot (accounting for cleared send-cache words
-            ;; and yield/deadline words) + exact switch-frame depth (40 B on x86-64, 144 B on AArch64).
+            ;; A class learned from a delta-coded detach of this shape (rt_acr_dimg_hint), else the exact sparse class:
+            ;; header + aligned hlen + sparse snapshot + exact switch-frame depth (40 B on x86-64, 144 B on AArch64).
             (let* ((soff i64 (+ 64 (and (+ hlen 15) -16)))
-                   (nnz0 i64 (call "rt_acr_snap_nnz" tc))
-                   (sc_drop i64 (if (!= (load i64 (i64->ptr (+ tc 122944)) 0) 0)
-                                  (+ 1 (if (!= (load i64 (i64->ptr (+ tc 122952)) 0) 0) 1 0))
-                                  0))
-                   (nnz i64 (+ (- nnz0 sc_drop) 2))
-                   (snap_b0 i64 (and (+ (+ 16 (shl nnz 3)) 15) -16))
-                   (snap_b i64 (if (< snap_b0 32) 32 snap_b0))
                    (stk_est i64 (+ (- top fpv) sw_sz))
-                   (need i64 (+ (+ soff snap_b) stk_est))
-                   (cls i64 (shr (- need 1) 6))
+                   (hkey i64 (+ (shl stk_est 16) hlen))
+                   (hc i64 (call "rt_acr_dimg_hint" hkey 32))
+                   (cls i64 (if (< hc 32) hc
+                              (shr (- (+ (+ soff (call "rt_acr_park_snap_bytes" tc)) stk_est) 1) 6)))
                    (blk i64 (if (<= cls 31) (call "rt_acr_cblk_alloc" cls) 0)))
               (if (== blk 0)
                 (progn
@@ -669,8 +714,12 @@
                   (hp-set cns)
                   (hl-set (+ cns nsz))))
               (store i64 (i64->ptr blk) 0 cls)
+              ;; No template yet (rt_acr_dimg_store names one): clear the stale free-list link word.
+              (store i64 (i64->ptr blk) 8 0)
               (store i64 (i64->ptr blk) 16 hlen)
               (store i64 (i64->ptr blk) 24 0)
+              ;; The shape key, with bit 40 set when the class came from the hint (the block then keeps it).
+              (store i64 (i64->ptr blk) 56 (or hkey (if (< hc 32) (shl 1 40) 0)))
               ;; The slot may be recycled only if the slab nursery is now empty and the remset is clear
               ;; (flag 2 forbids a stack detach).
               (if (or (!= (hp-get) cns) (!= (load i64 (i64->ptr tc) 128) 0))
@@ -845,6 +894,12 @@
 (def- xa-acr-rt-abi-mailbox-empty ()
   '(if (== m 0)
     (progn
+      ;; Native main with an empty queue takes its fan-in lane (the wake sequence mseq was read first).
+      (if (== is_green 0)
+        (if (!= (call "rt_acr_mlane_take_locked" act) 0)
+          (progn
+            (call-void "rt_spin_unlock" mlk)
+            (continue))))
       (if (and (!= is_green 0) (== dl_ns -1))
         (if (!= (call "rt_acr_try_recv_handoff" act) 0)
           (continue))
@@ -903,7 +958,9 @@
             ;; rt_acr_deliver_msg bumps the wake sequence with xadd and issues FUTEX_WAKE only when the
             ;; flag is set, so a busy main never costs its senders a syscall.
             (let ((sp i64 0))
-              (while (and (< sp 4096) (== (load-acq i64 (i64->ptr act) 168) 0))
+              (while (and (< sp 4096) (== (load-acq i64 (i64->ptr act) 168) 0)
+                          (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)
+                          (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_ovf")) 0) 0))
                 (spin-hint)
                 (set! sp (+ sp 1)))
               (if (>= sp 4096)
@@ -913,15 +970,18 @@
                       (call-void "rt_acr_msg_pool_trim_idle" 0 0 0 -1)
                       (call-void "rt_acr_old_pool_trim_idle" 0 0 0 -1)))
                   (xchg i64 (i64->ptr act) 120 1)
-                  (if (> dl_ns 0)
-                    (let* ((rem i64 (- dl_ns now))
-                           (sec i64 (udiv rem 1000000000))
-                           (nsec i64 (- rem (* sec 1000000000)))
-                           (tsp ptr (i64->ptr ts_i)))
-                      (store i64 tsp 0 sec)
-                      (store i64 tsp 8 nsec)
-                      (sys-void futex (+ act 152) 128 mseq ts_i 0 0))
-                    (sys-void futex (+ act 152) 128 mseq 0 0 0))
+                  ;; A lane push before the flag was visible did not wake us: recheck the lane after the xchg.
+                  (if (and (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)
+                           (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_ovf")) 0) 0))
+                    (if (> dl_ns 0)
+                      (let* ((rem i64 (- dl_ns now))
+                             (sec i64 (udiv rem 1000000000))
+                             (nsec i64 (- rem (* sec 1000000000)))
+                             (tsp ptr (i64->ptr ts_i)))
+                        (store i64 tsp 0 sec)
+                        (store i64 tsp 8 nsec)
+                        (sys-void futex (+ act 152) 128 mseq ts_i 0 0))
+                      (sys-void futex (+ act 152) 128 mseq 0 0 0)))
                   (store-rel i64 (i64->ptr act) 120 0)))))))
       (continue))))
 
@@ -985,6 +1045,11 @@
                   (if (== (and word 7) 2)
                     (ret (call "rt_acr_decode_local_down" word) 1))
                   (ret (if (== word 6) (true) (i64->val word)) 1))))
+            ;; Native main's private lane batch (rt_acr_mlane_take_locked): the youngest words taken, lock-free.
+            (if (== is_green 0)
+              (let-mv ((lw i64) (lok i64)) (call "rt_acr_mlane_pop" act)
+                (if (!= lok 0)
+                  (ret (if (== lw 6) (true) (i64->val lw)) 1))))
             (let ((mlk i64 (+ act 64))
                   (m i64 0)
                   (mseq i64 0))
@@ -1361,7 +1426,12 @@
                   (if (!= act 0)
                     (progn
                       ;; rt_acr_deliver_msg applies the seeded-simulator FIFO policy itself, only on the parked path.
-                      (set! dres (call "rt_acr_deliver_msg" act enc imm))
+                      ;; A green sender's immediate word to native main takes the lock-free fan-in lane.
+                      (if is_main
+                        (progn
+                          (if (and (== imm 1) (!= cur_act 0)) (set! dres (call "rt_acr_mlane_push" act enc)))
+                          (if (== dres 0) (set! dres (call "rt_acr_deliver_msg" act enc imm))))
+                        (set! dres (call "rt_acr_deliver_msg" act enc imm)))
                       (if (and (not is_main) (not cache_hit))
                         (if (!= cur_act 0)
                           (let ((old_ac i64 (load i64 (i64->ptr (+ cur_tc 122944)) 0)))
@@ -1861,9 +1931,7 @@
           (progn (call-void "rt_err_not_num") (ret (nil))))
         (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_mbox_impl" (if (< wd 0) -1 (sar wd 3)))
           (if (== ok 0) (ret (nil)))
-          (let ((mv_keep val mv)
-                (ok_s val (call "rt_b_string_to_symbol" (data "acr_d_sym_ok"))))
-            (ret (call "rt_b_cons" ok_s mv_keep))))))))
+          (tailcall "rt_acr_ok_cons" mv))))))
 
 ;; Emit local and remote actor monitoring.
 (def- xa-acr-rt-abi-monitor ()
@@ -2023,7 +2091,32 @@
     (list "rt_acr_wake_stats_probe" nil (list "i64"))
     (list "rt_acr_wake_stat" (list "i64") nil)
     (list "rt_acr_wake_stat_fb" nil nil)
-    (list "rt_acr_wake_stat_ok" (list "i64" "i64" "i64" "i64" "i64") nil)))
+    (list "rt_acr_wake_stat_ok" (list "i64" "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_wake_stat_k" (list "i64") nil)
+    (list "rt_acr_stpl_alloc" (list "i64") (list "i64"))
+    (list "rt_acr_stpl_fill" (list "i64" "i64" "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_stpl_new" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dimg_pack" (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dimg_relchk" (list "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dimg_unpack" (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dimg_try" (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dimg_store" (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dimg_scan" (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dimg_free_slot" (list "i64") (list "i64"))
+    (list "rt_acr_dimg_restore" (list "i64" "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_dimg_word" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dimg_hint" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_park_snap_bytes" (list "i64") (list "i64"))
+    (list "rt_acr_dimg_learn" (list "i64" "i64") nil)
+    (list "rt_acr_mlane_node" nil (list "i64"))
+    (list "rt_acr_mlane_free_chain" (list "i64" "i64") nil)
+    (list "rt_acr_mlane_push" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_mbox_append_imm_locked" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_mlane_append_chain" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_mlane_reverse" (list "i64") (list "i64"))
+    (list "rt_acr_mlane_spill_locked" (list "i64") (list "i64"))
+    (list "rt_acr_mlane_take_locked" (list "i64") (list "i64"))
+    (list "rt_acr_mlane_pop" (list "i64") (list "i64" "i64"))))
 
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms.
 (def xa-acr-rt-expected-sigs ()
