@@ -1825,16 +1825,28 @@ export function xaPushU64Raw(n: unknown, acc: unknown): unknown {
 }
 
 /**
- * Emit cnt bytes of NOP alignment padding as few instructions using pre-packed 1..7-byte fixnum chunks: the
- * recommended multi-byte forms 0F 1F /0 (3..7 bytes) and 90 / 90 90 for 1..2, so fall-through paths decode fast.
+ * Emit cnt bytes of NOP alignment padding as few instructions using Intel/AMD/GAS canonical 1..10-byte forms
+ * (66 90 for 2B, 0F 1F /0 for 3..10B) pre-packed into fixnum chunks so fall-through paths decode fast.
  */
 export function xaPushNopsRaw(cnt: unknown, acc: unknown): unknown {
   if ((cnt <= 0n)) {
     return acc;
-  } else if ((cnt >= 7n)) {
-    return xaPushNopsRaw(al_wrap((cnt - 7n)), cons(504403158273892111n, acc));
+  } else if ((cnt >= 10n)) {
+    return xaPushNopsRaw(al_wrap((cnt - 10n)), cons(288230376151711744n, cons(432346131684339302n, acc)));
   } else {
     switch (cnt) {
+      case 9n:
+      {
+        return cons(288230376151711744n, cons(360287972406267750n, acc));
+      }
+      case 8n:
+      {
+        return cons(288230376151711744n, cons(288230376160370447n, acc));
+      }
+      case 7n:
+      {
+        return cons(504403158273892111n, acc);
+      }
       case 6n:
       {
         return cons(432345565370453862n, acc);
@@ -1853,7 +1865,7 @@ export function xaPushNopsRaw(cnt: unknown, acc: unknown): unknown {
       }
       case 2n:
       {
-        return cons(144115188075892880n, acc);
+        return cons(144115188075892838n, acc);
       }
       default:
       {

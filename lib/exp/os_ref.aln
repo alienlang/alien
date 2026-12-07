@@ -263,15 +263,19 @@
   ;; Mint the manifest default caps (all domains when `only` is "", else just that domain); nil on table overflow.
   (def ref-mint-defaults ((st (map str any)) (rows (list any)) (i i64) (only str)) -> (? (map str any))
     (if (null rows) st
-      (let* ((r (car rows)) (owner (get r "owner")) (obj (ref-obj st (get r "obj")))
-             (skip (or (and (not (equal only "")) (not (equal owner only)))
-                       (and (not (equal only "")) (or (eq (get obj "op_revoked") t)
-                                                      (has (get st "op_revoked_slots") (cat owner "#" (str i)))))
-                       (not (eq (get obj "active") t))))
-             (prefix (if (and (equal (get obj "kind") "vfs") (equal (get-or r "prefix" "") "")) "/" (get-or r "prefix" ""))))
-        (if skip (ref-mint-defaults st (cdr rows) (fx+ i 1) only)
-          (let ((ns (ref-new-slot st (get r "obj") owner (get r "rights") 0 "" prefix "" 0 i)))
-            (if (null ns) nil (ref-mint-defaults (at ns 0) (cdr rows) (fx+ i 1) only)))))))
+      (let* ((r (car rows)) (owner (get r "owner")))
+        (if (and (not (equal only "")) (not (equal owner only)))
+          (ref-mint-defaults st (cdr rows) (fx+ i 1) only)
+          (let* ((obj (ref-obj st (get r "obj")))
+                 (skip (or (and (not (equal only ""))
+                                (or (eq (get obj "op_revoked") t)
+                                    (has (get st "op_revoked_slots") (cat owner "#" (str i)))))
+                           (not (eq (get obj "active") t)))))
+            (if skip (ref-mint-defaults st (cdr rows) (fx+ i 1) only)
+              (let* ((prefix (if (and (equal (get obj "kind") "vfs") (equal (get-or r "prefix" "") ""))
+                               "/" (get-or r "prefix" "")))
+                     (ns (ref-new-slot st (get r "obj") owner (get r "rights") 0 "" prefix "" 0 i)))
+                (if (null ns) nil (ref-mint-defaults (at ns 0) (cdr rows) (fx+ i 1) only)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Principals and slot validity
@@ -365,13 +369,13 @@
           (evict-pick (cdr ks) st (car ks))
           (evict-pick (cdr ks) st best)))))
 
-  ;; Evict the oldest invalid, unreserved slot, using the legacy scan only without a live index.
+  ;; Evict the oldest invalid, unreserved slot, using the legacy scan when no materialized index is active.
   (def- slot-room ((st (map str any))) -> (? (map str any))
     (let ((caps (get st "caps")))
       (if (fx< (map-len caps) (ref-limit st "caps")) st
-        (let* ((idx (ci/current st)) (victim (if (null idx) (evict-pick (map-keys caps) st "") (ci/oldest idx))))
+        (let* ((idx (ci/live st)) (victim (if (null idx) (evict-pick (map-keys caps) st "") (ci/oldest idx))))
           (cond ((equal victim "") nil)
-                ((null idx) (put st "caps" (del caps victim)))
+                ((null idx) (ci/evict-lazy st victim))
                 (t (ci/evict-slot st idx victim)))))))
 
   ;; Insert a slot record bound to the current object epoch and owner generation: `#(st' id)` or nil.
@@ -382,8 +386,9 @@
                (c (map "id" id "obj" oid "obj_epoch" (get (ref-obj st oid) "epoch") "owner" owner
                        "owner_gen" (get (ref-dom st owner) "gen") "boot_id" (get st "boot_id") "rights" rights
                        "slot_epoch" 1 "flags" flags "arg" arg "prefix" prefix "parent" parent "depth" depth
-                       "active" t "hyd" hyd)))
-          (vec (ci/insert-slot st c (fx+ n 1) (ref-slot-valid-p st c)) id)))))
+                       "active" t "hyd" hyd))
+               (valid (if (null (ci/live st)) t (ref-slot-valid-p st c))))
+          (vec (ci/insert-slot st c (fx+ n 1) valid) id)))))
 
   ;; Trusted launcher path: mint a root-level slot for `owner` on `oid` (no parent).
   (def ref-mint-slot ((st (map str any)) (oid str) (owner str) (rights i64) (prefix str)) -> (? (vec any))
@@ -415,9 +420,9 @@
              (y/os-err "ERR_ARG" "one-shot channel arg must be a frame handle"))
             (t ""))))
 
-  ;; Use the live owner index for the per-domain derive quota of section 9.3.
+  ;; Use the materialized owner index for the per-domain derive quota of section 9.3, else scan directly.
   (def- owned-count ((st (map str any)) (dom str)) -> i64
-    (let ((idx (ci/current st)))
+    (let ((idx (ci/live st)))
       (if (null idx) (owned-valid st dom (map-keys (get st "caps")) 0) (ci/owned-count idx dom))))
 
   ;; Count valid owned slots on legacy or deserialized states.
