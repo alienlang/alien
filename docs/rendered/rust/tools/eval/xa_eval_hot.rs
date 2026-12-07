@@ -757,15 +757,21 @@ fn xae_eval_lambda_form(args: Val, lenv: Val, genv: Val) -> Val {
         let after = tail(args);
         let has_ret = xae_return_arrow_p(after);
         let rawret = (if al_truthy(&(has_ret)) { xae_return_type_with_body(after, "lambda") } else { None });
+        let rr = if al_truthy(&(has_ret)) {
+            xae_t12e_split_lam_ret(rawret, smap, tpset)
+        } else {
+            cons(None, None)
+        };
         let _rchk = if al_truthy(&(has_ret)) {
-            xae_validate_ret_type_nobang(rawret, smap, tpset, effset)
+            xae_validate_ret_type_nobang(head(rr), smap, tpset, effset)
         } else {
             true
         };
-        let _mvchk = (if al_truthy(&(has_ret)) { xae_check_ret_values_arity(rawret, smap, tpset) } else { true });
-        let body = (if al_truthy(&(has_ret)) { tail(tail(after)) } else { after });
+        let _mvchk = (if al_truthy(&(has_ret)) { xae_check_ret_values_arity(head(rr), smap, tpset) } else { true });
+        let body0 = (if al_truthy(&(has_ret)) { tail(tail(after)) } else { after });
+        let body = xae_t12e_wrap_lam_body(head(args), tail(rr), body0, smap, tpset);
         let ptypes = xae_opt_pts(xae_params_ptypes(head(args), tpset, smap));
-        let rt = (if al_truthy(&(has_ret)) { xae_lam_ret_marker(rawret, tpset, smap) } else { None });
+        let rt = (if al_truthy(&(has_ret)) { xae_lam_ret_marker(head(rr), tpset, smap) } else { None });
         (xae_make_lam_clo(params, body, lenv, genv, ptypes, rt, rest_idx), genv)
     }
 }
@@ -1481,6 +1487,8 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
         xae_t18b_eval_pack_dyn_d(args, lenv, genv, d)
     } else if __xar_case_k == sym("__xae_b_tcon_chk") {
         xae_eval_trait_check_form(args, lenv, genv)
+    } else if __xar_case_k == sym("__xae_b_ref_all") {
+        xae_t12e_eval_ref_all_d(args, lenv, genv, d)
     } else if __xar_case_k == sym("match") {
         xae_eval_match_d(args, lenv, genv, d)
     } else if __xar_case_k == sym("recv-match") {

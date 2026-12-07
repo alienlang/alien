@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 96 fns, 0 structs | 10 effectful]
+# [Alien pure view (python) | 114 fns, 0 structs | 10 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -10,6 +10,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -39,6 +40,11 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
+    if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
+    if type(i) is not int: raise TypeError("index must be an integer")
+    k = i + len(v) if i < 0 else i
+    return v[k] if 0 <= k < len(v) else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Unique sentinel marking pending Phase 2 record defaults inside a Phase 1 lenv prefix.
@@ -102,11 +108,8 @@ def xae_t18_chk_dflt_binder(fp, k, x, allow_adt, dvar_p) -> bool:
         return xae_raise(("Match error: record pattern pun " + xae_format_sexp(fp) + " cannot bind " + bl + "; write (" + xae_format_sexp(k) + " name)"))
     elif (not symbolp(x)):
         return xae_raise(("Match error: record pattern default for " + xae_format_sexp(k) + " needs a binder or _ (a refutable pattern cannot follow a default)"))
-    elif al_truthy((
-        lambda low:
-            ((dvar_p(low) if (not al_equal(low, "_")) else None) if al_truthy(allow_adt) else None)
-    )(string_downcase(str(x)))):
-        return xae_raise(("Match error: record pattern default for " + xae_format_sexp(k) + " needs a binder or _ (a refutable pattern cannot follow a default)"))
+    elif al_truthy((lambda low: (dvar_p(low) if (not al_equal(low, "_")) else None))(string_downcase(str(x)))):
+        return xae_raise(("Match error: record pattern default for " + string_downcase(str(k)) + " needs a binder or _ (a variant is not a binder)"))
     else:
         return True
 
@@ -139,6 +142,8 @@ def xae_t18_parse_fpat(fp, seen, in_or: bool, allow_adt: bool, dvar_p):
             blow = string_downcase(bstr)
             if (al_equal(blow, "t") or al_equal(blow, "nil")):
                 return xae_raise(("Match error: record pattern pun " + xae_format_sexp(fp) + " cannot bind " + blow + "; write (" + xae_format_sexp(k) + " name)"))
+            elif ((not al_equal(blow, "_")) and al_truthy(dvar_p(blow))):
+                return xae_raise(("Match error: record pattern pun (" + klow + ") names a variant; write (" + klow + " name)"))
             else:
                 return [klow, string_to_symbol(klow), sym("pun"), string_to_symbol(bstr), None, fp]
         elif al_num_eq(n, 2):
@@ -393,6 +398,9 @@ def xae_t18_compound_type_test(ty, raw_ty, val, smap, tpset) -> bool:
         return al_bool(isinstance(val, list))
     elif (al_equal(hs, "u8-vec") and al_num_eq(n, 1)):
         return al_bool(isinstance(val, list))
+    elif (al_equal(hs, "dyn") and al_num_eq(n, 1)):
+        sp = xae_t18b_try_parse_dyn_spec(head(args))
+        return xae_raise(("Match error: type pattern cannot test (dyn " + (xae_format_sexp(head(args)) if (sp is None) else al_at(sp, 0)) + "); call a trait method instead"))
     elif al_truthy(xae_t12_refine_p(ty, smap, tpset)):
         return xae_t18_type_test_p(head(ty), val, smap, tpset)
     else:
@@ -482,6 +490,9 @@ def xae_t18_chk_compound_ty(ty, raw_ty, nom_p, refine_p, rec_chk) -> bool:
                 al_equal(hs, "u8-vec")) and
             al_num_eq(n, 1))):
         return True
+    elif (al_equal(hs, "dyn") and al_num_eq(n, 1)):
+        sp = xae_t18b_try_parse_dyn_spec(head(args))
+        return xae_raise(("Match error: type pattern cannot test (dyn " + (xae_format_sexp(head(args)) if (sp is None) else al_at(sp, 0)) + "); call a trait method instead"))
     elif al_truthy(refine_p(ty)):
         return rec_chk(head(ty))
     elif al_truthy(nom_p(hs)):
@@ -1693,4 +1704,355 @@ def xae_t18_smv_find_or_rec_loop(hd, xs, prev_rev, cur, ctx):
 # Entry point for `xae-smv-find-or` on `(record ...)` patterns.
 def xae_t18_smv_find_or_rec(cur, ctx):
     return xae_t18_smv_find_or_rec_loop(head(cur), tail(cur), None, cur, ctx)
+
+# Finds the first dyn trait name inside `raw-ty`, looking through type aliases, `?`, `or`, and `u` (never into containers).
+def xae_t18b_dyn_trait_in(raw_ty, smap, tpset, depth: int):
+    if ((raw_ty is None) or (depth > 32)):
+        return None
+    else:
+        ty = xae_expand_type(raw_ty, smap, tpset, {}, {})
+        if al_truthy(xae_t18b_dyn_form_p(ty)):
+            sp = (xae_t18b_try_parse_dyn_spec(head(tail(ty))) if pairp(tail(ty)) else None)
+            if (sp is None):
+                return None
+            else:
+                return al_at(sp, 0)
+        elif (pairp(ty) and symbolp(head(ty)) and (not (head(ty) is None))):
+            hs = string_downcase(str(head(ty)))
+            if (al_equal(hs, "?") and pairp(tail(ty))):
+                return xae_t18b_dyn_trait_in(head(tail(ty)), smap, tpset, al_wrap((depth + 1)))
+            elif (al_equal(hs, "or") or al_equal(hs, "u")):
+                return xae_t18b_dyn_trait_in_list(tail(ty), smap, tpset, al_wrap((depth + 1)))
+            else:
+                return None
+        else:
+            return None
+
+# Scans union member types for the first dyn trait name.
+# local
+def xae_t18b_dyn_trait_in_list(ts, smap, tpset, depth: int):
+    if (not pairp(ts)):
+        return None
+    else:
+        hit = xae_t18b_dyn_trait_in(head(ts), smap, tpset, depth)
+        if (not (hit is None)):
+            return hit
+        else:
+            return xae_t18b_dyn_trait_in_list(tail(ts), smap, tpset, depth)
+
+# Returns the trait name when `raw-ty` is purely `(dyn T)` (or nullable `(? (dyn T))`), never a multi-member union.
+# local
+def xae_t18b_pure_dyn_trait(raw_ty, smap, tpset, depth: int):
+    if ((raw_ty is None) or (depth > 32)):
+        return None
+    else:
+        ty = xae_expand_type(raw_ty, smap, tpset, {}, {})
+        if al_truthy(xae_t18b_dyn_form_p(ty)):
+            sp = (xae_t18b_try_parse_dyn_spec(head(tail(ty))) if pairp(tail(ty)) else None)
+            if (sp is None):
+                return None
+            else:
+                return al_at(sp, 0)
+        elif (pairp(ty) and
+            symbolp(head(ty)) and
+            (not (head(ty) is None)) and
+            al_equal(string_downcase(str(head(ty))), "?") and
+            pairp(tail(ty))):
+            return xae_t18b_pure_dyn_trait(head(tail(ty)), smap, tpset, al_wrap((depth + 1)))
+        else:
+            return None
+
+# Raises the compiler-parity static opacity diagnostic naming the current function (when inside one) and trait `tn`.
+# local
+def xae_t18b_opaque_err(tn: str, ctx):
+    fnm = al_vec_get_or(ctx, 4, None)
+    return xae_raise(("Type error" + ("" if (fnm is None) else (" in " + fnm)) + ": dyn values are opaque; call a trait method of " + tn))
+
+# Checks that no argument at index `i < lim` has a statically dyn type.
+# local
+def xae_t18b_chk_opaque_args(args, i: int, lim: int, env, tpset, ctx) -> bool:
+    if ((not pairp(args)) or (i >= lim)):
+        return True
+    else:
+        ty = xae_t18b_infer_ty(head(args), env, tpset, ctx)
+        tn = xae_t18b_dyn_trait_in(ty, al_at(ctx, 0), tpset, 0)
+        if (not (tn is None)):
+            return xae_t18b_opaque_err(tn, ctx)
+        else:
+            return xae_t18b_chk_opaque_args(tail(args), al_wrap((i + 1)), lim, env, tpset, ctx)
+
+# Checks that no key argument (even positions) of a `(map k v ...)` literal has a statically dyn type.
+# local
+def xae_t18b_chk_opaque_keys(args, env, tpset, ctx) -> bool:
+    if (not pairp(args)):
+        return True
+    else:
+        ty = xae_t18b_infer_ty(head(args), env, tpset, ctx)
+        tn = xae_t18b_dyn_trait_in(ty, al_at(ctx, 0), tpset, 0)
+        if (not (tn is None)):
+            return xae_t18b_opaque_err(tn, ctx)
+        else:
+            return xae_t18b_chk_opaque_keys((tail(tail(args)) if pairp(tail(args)) else None), env, tpset, ctx)
+
+# Enforces `(dyn Trait)` opacity on builtin calls, mirroring the compiler's `xa-trdyn-bi-opaque`.
+def xae_t18b_chk_bi_opaque(h: str, args, env, tpset, ctx) -> bool:
+    if ((h in env) or
+        (h in al_at(ctx, 1)) or
+        (h in al_at(ctx, 2)) or
+        (h in al_at(ctx, 3)) or
+        (not (xae_trait_of_method(h, al_at(ctx, 0)) is None))):
+        return True
+    elif (al_equal(h, "funcall") and pairp(args) and symbolp(head(args)) and (not (head(args) is None))):
+        return xae_t18b_chk_bi_opaque(string_downcase(str(head(args))), tail(args), env, tpset, ctx)
+    elif (al_equal(h, "at") or
+        al_equal(h, "vec-ref") or
+        al_equal(h, "elt") or
+        al_equal(h, "nth") or
+        al_equal(h, "len") or
+        al_equal(h, "vec-len") or
+        al_equal(h, "length") or
+        al_equal(h, "equal") or
+        al_equal(h, "eq") or
+        al_equal(h, "=") or
+        al_equal(h, "hash") or
+        al_equal(h, "vec->list") or
+        al_equal(h, "vec-slice") or
+        al_equal(h, "slice") or
+        al_equal(h, "sub") or
+        al_equal(h, "car") or
+        al_equal(h, "cdr") or
+        al_equal(h, "first") or
+        al_equal(h, "rest") or
+        al_equal(h, "reverse") or
+        al_equal(h, "string-length") or
+        al_equal(h, "aref")):
+        return xae_t18b_chk_opaque_args(args, 0, 1000, env, tpset, ctx)
+    elif (al_equal(h, "put") or
+        al_equal(h, "get") or
+        al_equal(h, "get-or") or
+        al_equal(h, "map-get") or
+        al_equal(h, "map-get-or") or
+        al_equal(h, "map-put") or
+        al_equal(h, "has") or
+        al_equal(h, "map-has") or
+        al_equal(h, "del") or
+        al_equal(h, "map-del") or
+        al_equal(h, "vec-set") or
+        al_equal(h, "vec-get-or")):
+        return xae_t18b_chk_opaque_args(args, 0, 2, env, tpset, ctx)
+    elif al_equal(h, "map"):
+        return xae_t18b_chk_opaque_keys(args, env, tpset, ctx)
+    else:
+        return True
+
+# True when `raw-ty` (expanded, peeling `?` and `or`) contains a `vec`, `vector`, or `tuple` type pattern member.
+# local
+def xae_t18b_ty_vec_like_p(raw_ty, smap, tpset, depth: int) -> bool:
+    if ((raw_ty is None) or (depth > 32)):
+        return None
+    else:
+        ty = xae_expand_type(raw_ty, smap, tpset, {}, {})
+        if (symbolp(ty) and (not (ty is None))):
+            s = string_downcase(str(ty))
+            return (al_equal(s, "vec") or (al_equal(s, "vector") or al_equal(s, "tuple")))
+        elif (pairp(ty) and symbolp(head(ty)) and (not (head(ty) is None))):
+            hs = string_downcase(str(head(ty)))
+            if (al_equal(hs, "vec") or al_equal(hs, "vector") or al_equal(hs, "tuple")):
+                return True
+            elif (al_equal(hs, "?") and pairp(tail(ty))):
+                return xae_t18b_ty_vec_like_p(head(tail(ty)), smap, tpset, al_wrap((depth + 1)))
+            elif al_equal(hs, "or"):
+                return xae_t18b_ty_vec_like_list_p(tail(ty), smap, tpset, al_wrap((depth + 1)))
+            else:
+                return None
+        else:
+            return None
+
+# Scans a union member list for any vec/vector/tuple member.
+# local
+def xae_t18b_ty_vec_like_list_p(ts, smap, tpset, depth: int) -> bool:
+    if (not pairp(ts)):
+        return None
+    elif al_truthy(xae_t18b_ty_vec_like_p(head(ts), smap, tpset, depth)):
+        return True
+    else:
+        return xae_t18b_ty_vec_like_list_p(tail(ts), smap, tpset, depth)
+
+# True when `raw-ty` expands to a structural `(record ...)` or `map` type that can never match a pure `(dyn T)`.
+# local
+def xae_t18b_ty_rec_or_map_p(raw_ty, smap, tpset) -> bool:
+    ty = xae_expand_type(raw_ty, smap, tpset, {}, {})
+    if (symbolp(ty) and (not (ty is None))):
+        return al_equal(string_downcase(str(ty)), "map")
+    elif (pairp(ty) and symbolp(head(ty)) and (not (head(ty) is None))):
+        hs = string_downcase(str(head(ty)))
+        return al_or(xae_t15_record_head_p(hs), lambda: al_equal(hs, "map"))
+    else:
+        return None
+
+# Recursively checks `pat` against scrutinee type `sty` for forged dyn tags, opaque vector/literal patterns,
+# impossible record patterns, and nested sub-pattern opacity (`cons`, `list`, `vec`, `record`, struct/ADT, `:`, `or`).
+def xae_t18b_chk_pat_opaque(pat, sty, arm_idx: int, smap, tpset, ctx) -> bool:
+    dyn_tn = xae_t18b_dyn_trait_in(sty, smap, tpset, 0)
+    pure_tn = xae_t18b_pure_dyn_trait(sty, smap, tpset, 0)
+    if vecp(pat):
+        if al_truthy(xae_t18b_has_forged_dyn_p(pat)):
+            return xae_raise("Type error: dyn values are built only by pack-dyn")
+        elif (not (dyn_tn is None)):
+            return xae_t18b_opaque_err(dyn_tn, ctx)
+        else:
+            return True
+    elif (not (pairp(pat) and symbolp(head(pat)) and (not (head(pat) is None)))):
+        return True
+    else:
+        hn = string_downcase(str(head(pat)))
+        fnm = al_vec_get_or(ctx, 4, None)
+        if al_equal(hn, "quote"):
+            if al_truthy(xae_t18b_has_forged_dyn_p(tail(pat))):
+                return xae_raise("Type error: dyn values are built only by pack-dyn")
+            else:
+                return True
+        elif al_equal(hn, "__xa_vec_lit"):
+            if al_truthy(xae_t18b_has_forged_dyn_p(tail(pat))):
+                return xae_raise("Type error: dyn values are built only by pack-dyn")
+            elif (not (dyn_tn is None)):
+                return xae_t18b_opaque_err(dyn_tn, ctx)
+            else:
+                return True
+        elif al_equal(hn, "or"):
+            return xae_t18b_chk_pats_opaque(tail(pat), sty, arm_idx, smap, tpset, ctx)
+        elif al_equal(hn, "vec"):
+            if (not (dyn_tn is None)):
+                return xae_t18b_opaque_err(dyn_tn, ctx)
+            else:
+                return xae_t18b_chk_vec_subpats(tail(pat), sty, arm_idx, smap, tpset, ctx)
+        elif (al_equal(hn, ":") and pairp(tail(pat)) and pairp(tail(tail(pat)))):
+            sub = head(tail(pat))
+            rty = nth(2, pat)
+            if ((not (dyn_tn is None)) and al_truthy(xae_t18b_ty_vec_like_p(rty, smap, tpset, 0))):
+                return xae_t18b_opaque_err(dyn_tn, ctx)
+            elif ((not (pure_tn is None)) and al_truthy(xae_t18b_ty_rec_or_map_p(rty, smap, tpset))):
+                return xae_raise(("Type error" + ("" if (fnm is None) else (" in " + fnm)) + ": match arm " + str(arm_idx) + " (" + xae_format_sexp(pat) + ") can never match struct: dyn:" + pure_tn))
+            else:
+                return xae_t18b_chk_pat_opaque(sub, sty, arm_idx, smap, tpset, ctx)
+        elif al_equal(hn, "record"):
+            if (not (pure_tn is None)):
+                return xae_raise(("Type error" + ("" if (fnm is None) else (" in " + fnm)) + ": match arm " + str(arm_idx) + " (" + xae_format_sexp(pat) + ") can never match struct: dyn:" + pure_tn))
+            else:
+                return xae_t18b_chk_rec_subpats(tail(pat), sty, arm_idx, smap, tpset, ctx)
+        else:
+            return xae_t18b_chk_nested_pat(hn, tail(pat), sty, arm_idx, smap, tpset, ctx)
+
+# Applies `xae-t18b-chk-pat-opaque` across every alternative of an `or` pattern.
+# local
+def xae_t18b_chk_pats_opaque(ps, sty, arm_idx: int, smap, tpset, ctx) -> bool:
+    if (not pairp(ps)):
+        return True
+    else:
+        xae_t18b_chk_pat_opaque(head(ps), sty, arm_idx, smap, tpset, ctx)
+        return xae_t18b_chk_pats_opaque(tail(ps), sty, arm_idx, smap, tpset, ctx)
+
+# Checks paired sub-patterns against corresponding element types (or nil when the type list ends).
+# local
+def xae_t18b_chk_zip_pats(ps, ts, arm_idx: int, smap, tpset, ctx) -> bool:
+    if (not pairp(ps)):
+        return True
+    else:
+        xae_t18b_chk_pat_opaque(head(ps), (head(ts) if pairp(ts) else None), arm_idx, smap, tpset, ctx)
+        return xae_t18b_chk_zip_pats(tail(ps), (tail(ts) if pairp(ts) else None), arm_idx, smap, tpset, ctx)
+
+# Checks every sub-pattern in `ps` against one uniform element type `ety`.
+# local
+def xae_t18b_chk_all_pats(ps, ety, arm_idx: int, smap, tpset, ctx) -> bool:
+    if (not pairp(ps)):
+        return True
+    else:
+        xae_t18b_chk_pat_opaque(head(ps), ety, arm_idx, smap, tpset, ctx)
+        return xae_t18b_chk_all_pats(tail(ps), ety, arm_idx, smap, tpset, ctx)
+
+# Descends into `(vec p ...)` sub-patterns using element/tuple types from expanded `sty`.
+# local
+def xae_t18b_chk_vec_subpats(ps, sty, arm_idx: int, smap, tpset, ctx) -> bool:
+    u = (None if (sty is None) else xae_expand_type(xae_t12_unwrap_opt(sty), smap, tpset, {}, {}))
+    ch = (
+        xae_unbang_type_str(head(u))
+        if (pairp(u) and symbolp(head(u)) and (not (head(u) is None)))
+        else ""
+    )
+    if ((al_equal(ch, "vec") or al_equal(ch, "vector")) and pairp(tail(u))):
+        return xae_t18b_chk_all_pats(ps, head(tail(u)), arm_idx, smap, tpset, ctx)
+    elif al_equal(ch, "tuple"):
+        return xae_t18b_chk_zip_pats(ps, tail(u), arm_idx, smap, tpset, ctx)
+    else:
+        return xae_t18b_chk_all_pats(ps, None, arm_idx, smap, tpset, ctx)
+
+# Descends into `(record f ...)` field sub-patterns using field types from an expanded record or map `sty`.
+# local
+def xae_t18b_chk_rec_subpats(fargs, sty, arm_idx: int, smap, tpset, ctx) -> bool:
+    if (not pairp(fargs)):
+        return True
+    else:
+        u = (None if (sty is None) else xae_expand_type(xae_t12_unwrap_opt(sty), smap, tpset, {}, {}))
+        ch = (
+            xae_unbang_type_str(head(u))
+            if (pairp(u) and symbolp(head(u)) and (not (head(u) is None)))
+            else ""
+        )
+        rfs = (al_at(xae_t15_parse_record(u), 1) if al_truthy(xae_t15_record_head_p(ch)) else None)
+        mvt = ([sym("?"), nth(2, u)] if (al_equal(ch, "map") and pairp(tail(tail(u)))) else None)
+        return xae_t18b_chk_rec_fargs(fargs, rfs, mvt, arm_idx, smap, tpset, ctx)
+
+# Walks raw record pattern entries checking `(:k sub)` and `(:k :opt sub)` sub-patterns against their field types.
+# local
+def xae_t18b_chk_rec_fargs(fargs, rfs, mvt, arm_idx: int, smap, tpset, ctx) -> bool:
+    if (not pairp(fargs)):
+        return True
+    else:
+        el = head(fargs)
+        if (pairp(el) and
+            al_truthy(xae_proper_list_p(el)) and
+            symbolp(head(el)) and
+            (not (head(el) is None))):
+            n = xae_proper_list_len_loop(el, 0)
+            kw = string_downcase(str(head(el)))
+            ft0 = (mvt if (rfs is None) else xae_t18b_rec_fty(rfs, kw, None))
+            if (al_num_eq(n, 2) and (not al_truthy(xae_t18_opt_kw_p(head(tail(el)))))):
+                xae_t18b_chk_pat_opaque(head(tail(el)), ft0, arm_idx, smap, tpset, ctx)
+            elif (al_num_eq(n, 3) and al_truthy(xae_t18_opt_kw_p(head(tail(el))))):
+                xae_t18b_chk_pat_opaque(nth(2, el), (None if (ft0 is None) else [sym("?"), ft0]), arm_idx, smap, tpset, ctx)
+            else:
+                True
+        else:
+            True
+        return xae_t18b_chk_rec_fargs(tail(fargs), rfs, mvt, arm_idx, smap, tpset, ctx)
+
+# Descends into `cons`, `list`, and struct/ADT constructor sub-patterns using component types from expanded `sty`.
+# local
+def xae_t18b_chk_nested_pat(hn: str, args, sty, arm_idx: int, smap, tpset, ctx) -> bool:
+    u = (None if (sty is None) else xae_expand_type(xae_t12_unwrap_opt(sty), smap, tpset, {}, {}))
+    ch = (
+        xae_unbang_type_str(head(u))
+        if (pairp(u) and symbolp(head(u)) and (not (head(u) is None)))
+        else ""
+    )
+    if (al_equal(hn, "cons") and pairp(args) and pairp(tail(args))):
+        if (al_equal(ch, "list") and pairp(tail(u))):
+            xae_t18b_chk_pat_opaque(head(args), head(tail(u)), arm_idx, smap, tpset, ctx)
+            return xae_t18b_chk_pat_opaque(head(tail(args)), u, arm_idx, smap, tpset, ctx)
+        elif (al_equal(ch, "pair") and pairp(tail(tail(u)))):
+            xae_t18b_chk_pat_opaque(head(args), head(tail(u)), arm_idx, smap, tpset, ctx)
+            return xae_t18b_chk_pat_opaque(head(tail(args)), nth(2, u), arm_idx, smap, tpset, ctx)
+        else:
+            return xae_t18b_chk_all_pats(args, None, arm_idx, smap, tpset, ctx)
+    elif al_equal(hn, "list"):
+        return xae_t18b_chk_all_pats(args, (head(tail(u)) if (al_equal(ch, "list") and pairp(tail(u))) else None), arm_idx, smap, tpset, ctx)
+    else:
+        sctors = al_at(ctx, 2)
+        mp = xae_split_mod_prefix(hn)
+        crec = al_or(sctors.get((head(mp) + "make-" + tail(mp))), lambda: sctors.get(hn))
+        ftys = (None if (crec is None) else (xae_t15_subst_many_list(al_at(crec, 2), xae_t18b_zip_binds(al_at(crec, 1), tail(u), {}), None) if (pairp(al_at(crec, 1)) and
+            pairp(u) and
+            al_equal(ch, al_at(crec, 0)) and
+            al_num_eq(xae_proper_list_len_loop(al_at(crec, 1), 0), xae_proper_list_len_loop(tail(u), 0))) else al_at(crec, 2)))
+        return xae_t18b_chk_zip_pats(args, ftys, arm_idx, smap, tpset, ctx)
 

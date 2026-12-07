@@ -43,7 +43,7 @@ SECTIONS {
      * (INFO) keeps it out of kvm_guest.bin and out of guest RAM. */
     .k4_layout 0 (INFO) : {
         QUAD(0x4b344c41594f5554); /* K4_LAYOUT_MAGIC ("K4LAYOUT") */
-        QUAD(2);                  /* K4_LAYOUT_VERSION */
+        QUAD(3);                  /* K4_LAYOUT_VERSION */
         QUAD(k4_start);
         QUAD(k4_user_page);
         QUAD(k4_user_end);
@@ -52,6 +52,7 @@ SECTIONS {
         QUAD(k4_bss_start);
         QUAD(k4_bss_end);
         QUAD(k4_bss_page_end);
+        QUAD(k4_user_syscall);
     } :NONE
 
     /DISCARD/ : { *(.comment .note.* .eh_frame .eh_frame.* .llvm_addrsig) }
@@ -86,7 +87,9 @@ SECTIONS {
            "K4_RESPONSES must precede K4 IRQ stack page")
     ASSERT(0x3e0000 + 0x10000 <= 0x400000 - 0x10000 && 0x400000 + 0x10000 <= 0x410000,
            "K4 IRQ and supervisor stacks must stay ordered before heap")
-    ASSERT(SIZEOF(.k4_layout) == 80, "K4 host layout metadata size mismatch")
+    ASSERT(k4_user_syscall >= k4_user_page + 4096 && k4_user_syscall < k4_text_end,
+           "K4 SYSCALL entry must lie inside verified supervisor text")
+    ASSERT(SIZEOF(.k4_layout) == 88, "K4 host layout metadata size mismatch")
 }
 
 /* The user page runs at an alias, so forbid user-to-supervisor relocations. */

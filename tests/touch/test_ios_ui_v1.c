@@ -278,11 +278,61 @@ static void test_ios_reconciler_ui_v1(void) {
     puts("[PASS] Full iOS reconciler + MockUIKit AM_PROFILE_UI_V1 lifecycle (AM_VIEW_NATIVE, gestures, AM_EFF_NATIVE, kind swap)");
 }
 
+static int vt_s0_init(AmExecCtx *ctx, AmVal *out) { (void)ctx; *out = am_val_from_i59(0); return AM_OK; }
+static int vt_s0_update(AmExecCtx *ctx, AmVal st, AmVal ev, AmVal *out) {
+    (void)ev; int err = 0; *out = am_rt_mk_pair(ctx, st, AM_NIL, &err); return err;
+}
+static int vt_s0_view(AmExecCtx *ctx, AmVal st, AmVal *out) {
+    (void)st; int err = 0;
+    AmVal main_args[2] = { am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(1) };
+    AmVal main_root = am_rt_mk_vnode(ctx, main_args, 2, &err);
+    if (err) return err;
+    AmVal modal_args[2] = { am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(2) };
+    AmVal modal_root = am_rt_mk_vnode(ctx, modal_args, 2, &err);
+    if (err) return err;
+    AmVal title = am_rt_mk_str(ctx, (const uint8_t *)"ZeroScreen", 10, &err);
+    if (err) return err;
+    AmVal scr_elems[4] = { am_val_from_i59(0), am_val_from_i59(AM_PRES_SHEET), title, modal_root };
+    AmVal scr = am_rt_mk_vec(ctx, scr_elems, 4, &err);
+    if (err) return err;
+    AmVal top_elems[2] = { main_root, scr };
+    *out = am_rt_mk_vec(ctx, top_elems, 2, &err);
+    return err;
+}
+
+static void test_present_screen_id_zero(void) {
+    AmAotVTable vt;
+    memset(&vt, 0, sizeof(vt));
+    vt.abi_version = 1;
+    vt.cap_mask = 0;
+    vt.schema_desc = g_schema_i59;
+    vt.schema_desc_len = sizeof(g_schema_i59);
+    vt.schema_hash = am_schema_hash(g_schema_i59, sizeof(g_schema_i59));
+    vt.fn_init = vt_s0_init;
+    vt.fn_update = vt_s0_update;
+    vt.fn_view = vt_s0_view;
+    AmMockUIKit *mock = (AmMockUIKit *)calloc(1, sizeof(AmMockUIKit));
+    need(mock != NULL, "s0 mock alloc");
+    am_mock_uikit_init(mock);
+    AMUIKitOps ops = am_mock_uikit_ops();
+    AmIosHost *h = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, 0, &ops, mock, &AM_SLAB_COMPACT);
+    need(h != NULL, "s0 host create");
+    need(am_ios_host_register_aot(h, &vt) == AM_OK, "s0 register_aot");
+    need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 16) == AM_OK,
+         "iOS parse_present must accept screen_id=0 matching core/Alien/Android");
+    need(mock->presentation_depth == 1 && mock->presentation[0].screen_id == 0,
+         "screen_id=0 delivered to UIKit host");
+    am_ios_host_destroy(h);
+    free(mock);
+    puts("[PASS] iOS parse_present accepts screen_id=0 (protocol parity with core/Alien/Android)");
+}
+
 int main(void) {
     test_https_url_vectors();
     test_json_service_vectors();
     test_trs_golden_point();
     test_ios_reconciler_ui_v1();
+    test_present_screen_id_zero();
     puts("\n[PASS] Slice M2a iOS UI v1 Acceptance Suite");
     return 0;
 }

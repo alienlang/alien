@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 138 fns, 0 structs | 61 effectful]
+% [Alien pure view (erlang) | 139 fns, 0 structs | 62 effectful]
 % effects: sys-exec=14
 -module(alien_mod).
 -export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_link_soname/1, xac_soname_err/1, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3]).
@@ -1800,11 +1800,14 @@ xac_do_compile_with(Opts, Compiler, SelfDir, T0) ->
                                 false -> nil
                             end
                     end,
-                    EmitOk = case al_truthy(maps:get("json", Opts, nil)) of
-                        true -> (not al_truthy(WillRun));
-                        false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso (Destination =:= nil orelse Destination =:= [])) of
-                            true -> nil;
-                            false -> true
+                    EmitOk = case al_truthy(maps:get("check-only", Opts, nil)) of
+                        true -> nil;
+                        false -> case al_truthy(maps:get("json", Opts, nil)) of
+                            true -> (not al_truthy(WillRun));
+                            false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso (Destination =:= nil orelse Destination =:= [])) of
+                                true -> nil;
+                                false -> true
+                            end
                         end
                     end,
                     Res = case (al_truthy(maps:get("acr", Opts, nil)) andalso al_null(maps:get("acr-fastpath", Opts, nil))) of
@@ -1865,11 +1868,39 @@ xac_do_compile_with(Opts, Compiler, SelfDir, T0) ->
                                     false -> nil
                                 end
                             end,
-                            Rc
+                            case ((Rc =:= 0) andalso al_truthy(maps:get("check-only", Opts, nil))) of
+                                true -> xac_emit_check_ok(Opts, T0);
+                                false -> Rc
+                            end
                     end
                 end
             )
     end.
+
+%% Report a successful --check-only compile (every front-end and back-end check passed; no artifact kept).
+% local
+% !caps: !io
+% -spec xac_emit_check_ok(xac_opts(), integer()) -> integer().
+xac_emit_check_ok(Opts, T0) ->
+    Src = case maps:get("orig-file", Opts, nil) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case maps:get("file", Opts, nil) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case maps:get("manifest", Opts, nil) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            ""
+                    end
+            end
+    end,
+    Ms = xac_format_ms((sys_time_ns() - T0)),
+    case al_truthy(maps:get("json", Opts, nil)) of
+        true -> print(("{\"ok\":true,\"stage\":\"check\",\"file\":" ++ xac_json_str(Src) ++ ",\"ms\":" ++ Ms ++ "}"));
+        false -> print(("Checked " ++ Src ++ " (no errors, no artifact) in " ++ Ms ++ " ms"))
+    end,
+    0.
 
 %% Remove the temporary optimized source file and temp directory produced by alien-opt.
 % !caps: (!fs !exec !try)

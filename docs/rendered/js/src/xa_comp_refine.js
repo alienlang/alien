@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 243 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 246 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1062,8 +1062,11 @@ function xaRefFreeRefs(e, tn) {
  */
 function xaRefAliasPart(rawt, to, rtab, tn, tpset, ret) {
   const uw = xaRefUnwrapOpt(rawt, 0n);
+  const rt = xaRefRecalTgt(rawt, xaRefRatab(rtab, tn), tpset);
   if ((tail(uw) > 0n)) {
     return xaRefAliasPart(head(uw), to, rtab, tn, tpset, null);
+  } else if (((!(rt === null)) && (xaRecTypeP(rawt) === null))) {
+    return xaRefAliasPartsDecl(xaRefRecLeaves([rt], null), to, rtab, tn, null, 0n);
   } else if ((symbolp(rawt) && (!(rawt === null)))) {
     return al_or(
       xaRefAliasPredTp(xaRefLow(rawt), to, rtab, tpset),
@@ -1086,6 +1089,51 @@ function xaRefAliasPart(rawt, to, rtab, tn, tpset, ret) {
     return xaRefAliasPart(head(rawt), to, rtab, tn, tpset, null);
   } else {
     return null;
+  }
+}
+
+/**
+ * Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
+ * declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
+ * records and container key and element types (bounded worklist).
+ */
+function xaRefAliasPartsDecl(ts, to, rtab, tn, acc, n) {
+  if (((ts === null) || (n > 512n))) {
+    return acc;
+  } else {
+    const u = head(xaRefUnwrapOpt(head(ts), 0n));
+    const els = (pairp(u) ? xaRefCtrElems(u, tn) : null);
+    if ((!(els === null))) {
+      return xaRefAliasPartsDecl(xaAppendFast(els, tail(ts)), to, rtab, tn, acc, (n + 1n));
+    } else if (al_truthy(xaRecTypeP(u))) {
+      return xaRefAliasPartsDecl(xaAppendFast(xaRefRecLeaves([u], null), tail(ts)), to, rtab, tn, acc, (n + 1n));
+    } else {
+      const own = (al_equal(xaRefSpecKind(u, tn, null), 2n) ? cons(sym("and"), tail(tail(u))) : null);
+      return xaRefAliasPartsDecl(tail(ts), to, rtab, tn, xaRefConj(xaRefConj(acc, own), xaRefAliasPart(u, to, rtab, tn, null, null)), (n + 1n));
+    }
+  }
+}
+
+/**
+ * Record a record alias `rawt` (plain `Cfg` or applied `(Cfg i64)`) names in `ratab` (`xa-rec-refine-target`), or nil
+ * when its head is a generic type parameter of `tpset`, which shadows an alias of the same spelling.
+ */
+function xaRefRecalTgt(rawt, ratab, tpset) {
+  const h = ((symbolp(rawt) && (!(rawt === null))) ? rawt : ((pairp(rawt) && symbolp(head(rawt)) && (!(head(rawt) === null)) && (xaRecTypeP(rawt) === null)) ? head(rawt) : null));
+  if (((!(h === null)) && (!(xaSbHasP(xaRefLow(h), tpset) === null)))) {
+    return null;
+  } else {
+    return xaRecRefineTarget(rawt, ratab);
+  }
+}
+
+/** The record alias table the desugaring passes along in the refined-alias table or the type-name set. */
+function xaRefRatab(rtab, tn) {
+  const a = xaSbGetVal(" ?recalias", rtab);
+  if ((a === null)) {
+    return xaSbGetVal(" ?recalias", tn);
+  } else {
+    return a;
   }
 }
 
@@ -2043,7 +2091,7 @@ function xaRefRewrapOpt(base, depth) {
  * alias of the same spelling.
  */
 function xaRefTypePredBase(rawt, to, rtab, tnames, tpset, ctx) {
-  if ((!(xaRecRefineTarget(rawt, xaSbGetVal(" ?recalias", rtab)) === null))) {
+  if ((!(xaRefRecalTgt(rawt, xaSbGetVal(" ?recalias", rtab), tpset) === null))) {
     return xaRecRefinePred(rawt, to, rtab, tnames, tpset, ctx, xaSbGetVal(" ?recalias", rtab));
   } else if ((symbolp(rawt) && (!(rawt === null)))) {
     const p = xaRefAliasPredTp(xaRefLow(rawt), to, rtab, tpset);

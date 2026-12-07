@@ -546,7 +546,7 @@ static int parse_present(ShadowTree *t, const AmBpOp *op) {
     e->kind = p[8];
     uint16_t n = am_rd_u16(p + 9);
     ShadowNode *root = node_stage(t, e->root_id);
-    if (!e->screen_id || !root ||
+    if (!root ||
         (root->frame_role != AM_ROLE_PRES_ROOT &&
          root->frame_role != AM_ROLE_DETACHED_NEW))
       return AM_ERR_INVALID;

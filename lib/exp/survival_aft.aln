@@ -19,26 +19,36 @@
   (def- mills ((z f64) (k i64) (a f64)) -> f64
     (if (fx= k 0) a (mills z (fx- k 1) (f64/ (f64 k) (f64+ z a)))))
 
-  ;; Returns normal log survivor and its z derivatives without cancellation in the far right tail.
-  (def- normal-upper ((z f64)) -> (values f64 f64 f64)
+  ;; Writes one observation's derivative weights [um, ul, mm, ml, ll] and log-likelihood term to scratch lanes
+  ;; k..k+5 from its log-time term (f, u, h) at standardized residual z; ly is its log time plus log(sigma).
+  (def- put-terms ((s !f64-vec) (k i64) (z f64) (de f64) (inv f64) (ly f64) (f f64) (u f64) (h f64)) -> !f64-vec
+    (let* ((a (f64+ u (f64* h z))) (ni (f64- 0.0 inv)) (nz (f64- 0.0 z))
+           ((s1 !f64-vec) (f64-vec-set (f64-vec-set s k (f64* ni u)) (fx+ k 1) (f64- (f64* nz u) de)))
+           ((s2 !f64-vec) (f64-vec-set (f64-vec-set s1 (fx+ k 2) (f64* ni (f64* h inv))) (fx+ k 3) (f64* ni a))))
+      (f64-vec-set (f64-vec-set s2 (fx+ k 4) (f64* nz a)) (fx+ k 5) (f64- f (f64* de ly)))))
+
+  ;; Writes the weights of a censored log-normal observation from its log survivor and z derivatives, without
+  ;; cancellation in the far right tail.
+  (def- normal-upper ((s !f64-vec) (k i64) (z f64) (de f64) (inv f64) (ly f64)) -> !f64-vec
     (if (ieee/f64-ge z 8.0)
       (let* ((tail (mills z 32 0.0)) (h (f64+ z tail)))
-        (values (f64- (f64- (f64* -0.5 (n/square z)) 0.91893853320467274178) (m/log h))
-          (f64- 0.0 h) (f64* (f64- 0.0 h) tail)))
+        (put-terms s k z de inv ly (f64- (f64- (f64* -0.5 (n/square z)) 0.91893853320467274178) (m/log h))
+                   (f64- 0.0 h) (f64* (f64- 0.0 h) tail)))
       (let* ((ls (if (f64< z 0.0) (c/log1p (f64- 0.0 (d/normal-tail (f64- 0.0 z)))) (m/log (d/normal-tail z))))
              (h (m/exp (f64- (f64- (f64* -0.5 (n/square z)) 0.91893853320467274178) ls))))
-        (values ls (f64- 0.0 h) (f64* h (f64- z h))))))
+        (put-terms s k z de inv ly ls (f64- 0.0 h) (f64* h (f64- z h))))))
 
-  ;; Returns log likelihood (without the event Jacobian), score, and curvature in standardized log time.
-  (def- log-time-term ((kind sym) (z f64) (event f64)) -> (values f64 f64 f64)
+  ;; Writes one observation's weights from its log likelihood (without the event Jacobian), score and curvature
+  ;; in standardized log time, through scratch lanes so that no term is boxed.
+  (def- term-weights ((kind sym) (s !f64-vec) (k i64) (z f64) (de f64) (inv f64) (ly f64)) -> !f64-vec
     (cond
-      ((eq kind 'weibull) (let ((w (m/exp z))) (values (f64- (f64* event z) w) (f64- event w) (f64- 0.0 w))))
+      ((eq kind 'weibull) (let ((w (m/exp z))) (put-terms s k z de inv ly (f64- (f64* de z) w) (f64- de w) (f64- 0.0 w))))
       ((eq kind 'loglogistic)
        (let* ((a (m/sigmoid z)) (b (m/sigmoid (f64- 0.0 z))))
-         (values (f64- (f64* (f64- 0.0 event) (c/softplus (f64- 0.0 z))) (c/softplus z))
-                 (f64- (f64* event b) a) (f64* (f64- -1.0 event) (f64* a b)))))
-      ((f64= event 1.0) (values (f64- (f64* -0.5 (n/square z)) 0.91893853320467274178) (f64- 0.0 z) -1.0))
-      (t (normal-upper z))))
+         (put-terms s k z de inv ly (f64- (f64* (f64- 0.0 de) (c/softplus (f64- 0.0 z))) (c/softplus z))
+                    (f64- (f64* de b) a) (f64* (f64- -1.0 de) (f64* a b)))))
+      ((f64= de 1.0) (put-terms s k z de inv ly (f64- (f64* -0.5 (n/square z)) 0.91893853320467274178) (f64- 0.0 z) -1.0))
+      (t (normal-upper s k z de inv ly))))
 
   ;; Converts positive time into the native model's log-time response once per fit.
   (def- log-times ((ts f64-vec) (out !f64-vec) (i i64) (size i64)) -> f64-vec
@@ -84,27 +94,103 @@
            (dg (fx+ base last)))
       (f64-vec-set c dg (f64+ (f64-vec-ref c dg) ll))))
 
-  ;; Accumulates exact censored likelihood and analytical derivatives on the log-scale parameterization.
+  ;; Adds the four terms a, b, c and d in turn to lane k of v.
+  (defmacro lane4 (v k a b c d)
+    `(let ((k# ,k)) (f64-vec-set ,v k# (f64+ (f64+ (f64+ (f64+ (f64-vec-ref ,v k#) ,a) ,b) ,c) ,d))))
+
+  ;; Weight c (0 um, 1 ul, 2 mm, 3 ml, 4 ll, 5 log-likelihood term) of group observation s in scratch lanes w.
+  (defmacro wt (w s c) `(f64-vec-ref ,w (fx+ (fx* 6 ,s) ,c)))
+
+  ;; Lanes k.. of one location information row of four observations: lane k + t gains m_s (a_s x_s(t)) for
+  ;; s = 1..4 in turn (a_s the row's covariate), while xo walks observation 1's design row to xe.
+  (def- loc-row4 ((x f64-vec) (v !f64-vec) (k i64) (d2 i64) (d3 i64) (d4 i64) (xo i64) (xe i64)
+                  (a1 f64) (a2 f64) (a3 f64) (a4 f64) (m1 f64) (m2 f64) (m3 f64) (m4 f64)) -> !f64-vec
+    (let ((s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref v k) (f64* m1 (f64* a1 (f64-vec-ref x xo))))
+                               (f64* m2 (f64* a2 (f64-vec-ref x (fx+ xo d2)))))
+                         (f64* m3 (f64* a3 (f64-vec-ref x (fx+ xo d3)))))
+                   (f64* m4 (f64* a4 (f64-vec-ref x (fx+ xo d4)))))))
+      (if (fx< xo xe) (loc-row4 x (f64-vec-set v k s) (fx+ k 1) d2 d3 d4 (fx+ xo 1) xe a1 a2 a3 a4 m1 m2 m3 m4)
+        (f64-vec-set v k s))))
+
+  ;; Location rows i.. (1 <= i < q - 1, covariate x(i - 1)) of four consecutive observations whose design rows
+  ;; start at o1 with stride p: score lane 1 + i, the intercept column, column i of the scale row and the
+  ;; covariate columns, with each observation's weights read from the scratch lanes w.
+  (def- loc-rows4 ((x f64-vec) (w &f64-vec) (v !f64-vec) (q i64) (i i64) (o1 i64) (p i64)) -> !f64-vec
+    (let* ((xo (fx+ o1 (fx- i 1))) (a1 (f64-vec-ref x xo)) (a2 (f64-vec-ref x (fx+ xo p)))
+           (a3 (f64-vec-ref x (fx+ xo (fx* 2 p)))) (a4 (f64-vec-ref x (fx+ xo (fx* 3 p))))
+           (m1 (wt w 0 2)) (m2 (wt w 1 2)) (m3 (wt w 2 2)) (m4 (wt w 3 2))
+           (ri (fx+ (fx+ q 1) (fx* i q))) (si (fx+ (fx+ (fx+ q 1) (fx* (fx- q 1) q)) i))
+           ((v1 !f64-vec) (lane4 v (fx+ i 1) (f64* (wt w 0 0) a1) (f64* (wt w 1 0) a2) (f64* (wt w 2 0) a3) (f64* (wt w 3 0) a4)))
+           ((v2 !f64-vec) (lane4 v1 ri (f64* m1 (f64* a1 1.0)) (f64* m2 (f64* a2 1.0)) (f64* m3 (f64* a3 1.0)) (f64* m4 (f64* a4 1.0))))
+           ((v3 !f64-vec) (lane4 v2 si (f64* (wt w 0 3) (f64* 1.0 a1)) (f64* (wt w 1 3) (f64* 1.0 a2))
+                                 (f64* (wt w 2 3) (f64* 1.0 a3)) (f64* (wt w 3 3) (f64* 1.0 a4))))
+           ((u !f64-vec) (loc-row4 x v3 (fx+ ri 1) p (fx* 2 p) (fx* 3 p) o1 xo a1 a2 a3 a4 m1 m2 m3 m4)))
+      (if (fx< (fx+ i 1) (fx- q 1)) (loc-rows4 x w u q (fx+ i 1) o1 p) u)))
+
+  ;; Adds four consecutive observations, starting at row i, whose weights are in the scratch lanes w: the lanes
+  ;; every observation reaches (log likelihood, intercept and log-scale scores, intercept information, the scale
+  ;; row's intercept column and its diagonal) and then the location rows, each lane taking them in turn.
+  (def- group4 ((x f64-vec) (w &f64-vec) (v !f64-vec) (p i64) (i i64)) -> !f64-vec
+    (let* ((q (fx+ p 2)) (q1 (fx+ q 1)) (base (fx+ q1 (fx* (fx- q 1) q)))
+           ((a !f64-vec) (lane4 v 0 (wt w 0 5) (wt w 1 5) (wt w 2 5) (wt w 3 5)))
+           ((b !f64-vec) (lane4 a 1 (f64* (wt w 0 0) 1.0) (f64* (wt w 1 0) 1.0) (f64* (wt w 2 0) 1.0) (f64* (wt w 3 0) 1.0)))
+           ((c !f64-vec) (lane4 b q1 (f64* (wt w 0 2) (f64* 1.0 1.0)) (f64* (wt w 1 2) (f64* 1.0 1.0))
+                                (f64* (wt w 2 2) (f64* 1.0 1.0)) (f64* (wt w 3 2) (f64* 1.0 1.0))))
+           ((d !f64-vec) (lane4 c q (wt w 0 1) (wt w 1 1) (wt w 2 1) (wt w 3 1)))
+           ((e !f64-vec) (lane4 d base (f64* (wt w 0 3) (f64* 1.0 1.0)) (f64* (wt w 1 3) (f64* 1.0 1.0))
+                                (f64* (wt w 2 3) (f64* 1.0 1.0)) (f64* (wt w 3 3) (f64* 1.0 1.0))))
+           ((g !f64-vec) (lane4 e (fx+ base (fx- q 1)) (wt w 0 4) (wt w 1 4) (wt w 2 4) (wt w 3 4))))
+      (if (fx= p 0) g (loc-rows4 x w g q 1 (fx* i p) p))))
+
+  ;; Standardized log-time residual of observation i.
+  (def- zval ((y f64-vec) (x f64-vec) (b f64-vec) (p i64) (inv f64) (i i64)) -> f64
+    (f64* (f64- (f64-vec-ref y i) (location x b (fx* i p) 0 p (f64-vec-ref b 0))) inv))
+
+  ;; The location predictors of four consecutive observations with design rows from o1 (stride p), each summed
+  ;; in location's order on its own chain so their latencies overlap, stored to scratch lanes 24..27.
+  (def- location4 ((x f64-vec) (b f64-vec) (s !f64-vec) (o1 i64) (j i64) (p i64) (s1 f64) (s2 f64) (s3 f64) (s4 f64)) -> !f64-vec
+    (if (fx>= j p) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s 24 s1) 25 s2) 26 s3) 27 s4)
+      (let ((bj (f64-vec-ref b (fx+ j 1))) (k (fx+ o1 j)))
+        (location4 x b s o1 (fx+ j 1) p (f64+ s1 (f64* (f64-vec-ref x k) bj)) (f64+ s2 (f64* (f64-vec-ref x (fx+ k p)) bj))
+                   (f64+ s3 (f64* (f64-vec-ref x (fx+ k (fx* 2 p))) bj)) (f64+ s4 (f64* (f64-vec-ref x (fx+ k (fx* 3 p))) bj))))))
+
+  ;; Adds observation i alone, as a NaN log likelihood when its residual is not finite (which ends the sweep).
+  (def- likelihood-one ((kind sym) (y f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (p i64) (i i64) (size i64)
+                        (logs f64) (inv f64) (w !f64-vec) (out !f64-vec)) -> !f64-vec
+    (let ((z (zval y x b p inv i)) (de (f64 (i64-vec-ref e i))))
+      (if (not (f64= (f64- z z) 0.0)) (f64-vec-set out 0 (f64/ 0.0 0.0))
+        (let* (((s !f64-vec) (term-weights kind w 0 z de inv (f64+ logs (f64-vec-ref y i))))
+               ((v !f64-vec) (f64-vec-set out 0 (f64+ (f64-vec-ref out 0) (wt s 0 5))))
+               ((u !f64-vec) (derivatives v x (fx* i p) (fx+ p 2) (wt s 0 0) (wt s 0 1) (wt s 0 2) (wt s 0 3) (wt s 0 4))))
+          (likelihood kind y e x b p (fx+ i 1) size logs inv s u)))))
+
+  ;; Accumulates exact censored likelihood and analytical derivatives on the log-scale parameterization, four
+  ;; observations per sweep when all their residuals are finite (each lane still takes them in row order).
   (def- likelihood ((kind sym) (y f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (p i64) (i i64) (size i64)
-                    (logs f64) (inv f64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i size) out
-      (let* ((yi (f64-vec-ref y i)) (off (fx* i p)) (mu (location x b off 0 p (f64-vec-ref b 0)))
-             (z (f64* (f64- yi mu) inv)) (de (f64 (i64-vec-ref e i))) (q (fx+ p 2)))
-        (if (not (f64= (f64- z z) 0.0)) (f64-vec-set out 0 (f64/ 0.0 0.0))
-          (bind ((f f64) (u f64) (h f64)) (log-time-term kind z de)
-            (let* ((hz (f64* h z)) (a (f64+ u hz))
-                   (loss (f64- f (f64* de (f64+ logs yi))))
-                   ((v !f64-vec) (f64-vec-set out 0 (f64+ (f64-vec-ref out 0) loss))))
-              (likelihood kind y e x b p (fx+ i 1) size logs inv
-                (derivatives v x off q (f64* (f64- 0.0 inv) u) (f64- (f64* (f64- 0.0 z) u) de)
-                  (f64* (f64- 0.0 inv) (f64* h inv)) (f64* (f64- 0.0 inv) a) (f64* (f64- 0.0 z) a)))))))))
+                    (logs f64) (inv f64) (w !f64-vec) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= i size) out)
+      ((fx> (fx+ i 4) size) (likelihood-one kind y e x b p i size logs inv w out))
+      (t (let* ((b0 (f64-vec-ref b 0)) ((m !f64-vec) (location4 x b w (fx* i p) 0 p b0 b0 b0 b0))
+                (z1 (f64* (f64- (f64-vec-ref y i) (f64-vec-ref m 24)) inv))
+                (z2 (f64* (f64- (f64-vec-ref y (fx+ i 1)) (f64-vec-ref m 25)) inv))
+                (z3 (f64* (f64- (f64-vec-ref y (fx+ i 2)) (f64-vec-ref m 26)) inv))
+                (z4 (f64* (f64- (f64-vec-ref y (fx+ i 3)) (f64-vec-ref m 27)) inv)))
+           (if (not (f64= (f64+ (f64+ (f64- z1 z1) (f64- z2 z2)) (f64+ (f64- z3 z3) (f64- z4 z4))) 0.0))
+             (likelihood-one kind y e x b p i size logs inv m out)
+             (let* (((s1 !f64-vec) (term-weights kind m 0 z1 (f64 (i64-vec-ref e i)) inv (f64+ logs (f64-vec-ref y i))))
+                    ((s2 !f64-vec) (term-weights kind s1 6 z2 (f64 (i64-vec-ref e (fx+ i 1))) inv (f64+ logs (f64-vec-ref y (fx+ i 1)))))
+                    ((s3 !f64-vec) (term-weights kind s2 12 z3 (f64 (i64-vec-ref e (fx+ i 2))) inv (f64+ logs (f64-vec-ref y (fx+ i 2)))))
+                    ((s4 !f64-vec) (term-weights kind s3 18 z4 (f64 (i64-vec-ref e (fx+ i 3))) inv (f64+ logs (f64-vec-ref y (fx+ i 3)))))
+                    ((u !f64-vec) (group4 x s4 out p i)))
+               (likelihood kind y e x b p (fx+ i 4) size logs inv s4 u)))))))
 
   ;; Computes [log likelihood, score..., negative Hessian row-major...] for a candidate fit.
   (def- evaluate ((kind sym) (y f64-vec) (e i64-vec) (x f64-vec) (b f64-vec) (p i64) (size i64)) -> f64-vec
     (let* ((q (fx+ p 2)) (ls (f64-vec-ref b (fx- q 1))) (inv (m/exp (f64- 0.0 ls)))
            (lanes (fx+ 1 (fx+ q (fx* q q)))))
       (if (not (and (n/finite? inv) (f64> inv 0.0))) (f64-vec-make lanes (f64/ 0.0 0.0))
-        (c/symmetric-info (likelihood kind y e x b p 0 size ls inv (f64-vec-make lanes 0.0)) q))))
+        (c/symmetric-info (likelihood kind y e x b p 0 size ls inv (f64-vec-make 28 0.0) (f64-vec-make lanes 0.0)) q))))
 
   ;; Tests dimensions and capacities before log-time, normalized-design, or Hessian allocation.
   (def- (valid-aft? a) ((ts f64-vec) (e i64-vec) (x f64-vec) (p int) (limits a)) -> bool
