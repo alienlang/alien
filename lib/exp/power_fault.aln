@@ -139,13 +139,12 @@
                      (t (eliminate (zfuse2 a q pend row (fx+ off 2) stride px py x y) q (fx+ row stride) end stride p off
                           -1 0.0 0.0)))))))
 
-  ;; Rejects nonfinite or numerically singular pivots relative to the input column's scale.
-  (def- invert ((work !f64-vec) (q !f64-vec) (y f64-vec) (n i64) (k i64)) -> (r/Result f64-vec str)
+  ;; Rejects nonfinite pivots and pivots at the elimination noise of a singular matrix. That noise is O(n eps max|Y|)
+  ;; in every column (a stiff bus tie leaks its scale into a weak neighbor's column), so one matrix-wide floor applies.
+  (def- invert ((work !f64-vec) (q !f64-vec) (floor f64) (n i64) (k i64)) -> (r/Result f64-vec str)
     (if (fx= k n) (r/Ok work)
-      (let* ((w (fx* 2 n)) (p (pivot work (fx* k w) (fx* n w) w k (fx* k w) 0.0))
-             (o (fx* 2 (fx+ (pivot y 0 (fx* n n) n k 0 0.0) k))) (zi (fx* 2 (fx+ p k)))
+      (let* ((w (fx* 2 n)) (p (pivot work (fx* k w) (fx* n w) w k (fx* k w) 0.0)) (zi (fx* 2 (fx+ p k)))
              (x (f64-vec-ref work zi)) (v0 (f64-vec-ref work (fx+ zi 1))) (m (num/max-f (num/abs x) (num/abs v0)))
-             (floor (f64* 1e-15 (num/max-f (num/abs (f64-vec-ref y o)) (num/abs (f64-vec-ref y (fx+ o 1))))))
              (row (fx* 2 (fx* k w))) (stride (fx* 2 w)) (off (fx* 2 k)))
         (cond
           ((not (and (num/finite? x) (num/finite? v0))) (r/Err "power: nonfinite sequence pivot"))
@@ -156,17 +155,20 @@
                   ((b !f64-vec) (normalize a (fx+ row (fx+ off 2)) (fx+ row stride) m u v d))
                   ((r !f64-vec) (copy-lanes q b 0 row (fx+ off 2) stride))
                   ((c !f64-vec) (eliminate b r 0 (fx* n stride) stride row off -1 0.0 0.0)))
-             (invert c r y n (fx+ k 1))))))))
+             (invert c r floor n (fx+ k 1))))))))
 
   ;; Extracts the right half, row by row, after the left half is reduced to identity.
   (def- extract ((v f64-vec) (n i64) (row i64) (out !f64-vec)) -> f64-vec
     (if (fx>= row n) out
       (extract v n (fx+ row 1) (copy-lanes out v (fx* row (fx* 2 n)) (fx+ (fx* row (fx* 4 n)) (fx* 2 n)) 0 (fx* 2 n)))))
 
-  ;; Starts one bounded complex inverse.
+  ;; Starts one bounded complex inverse; the singular-pivot floor is 32 n eps of the largest entry of Y, found once.
   (def- inverse ((y f64-vec) (n i64)) -> (r/Result f64-vec str)
-    (let* ((nn (fx* n n)) ((work !f64-vec) (augment y n 0 (f64-vec-make (fx* 4 nn) 0.0))))
-      (match (invert work (f64-vec-make (fx* 4 n) 0.0) y n 0)
+    (let* ((nn (fx* n n)) ((work !f64-vec) (augment y n 0 (f64-vec-make (fx* 4 nn) 0.0)))
+           (o (fx* 2 (pivot y 0 nn 1 0 0 0.0)))
+           (floor (f64* (f64* 7.105427357601002e-15 (f64 n))
+                    (num/max-f (num/abs (f64-vec-ref y o)) (num/abs (f64-vec-ref y (fx+ o 1)))))))
+      (match (invert work (f64-vec-make (fx* 4 n) 0.0) floor n 0)
         ((r/Err why) (r/Err why))
         ((r/Ok v) (c/finite-output (extract v n 0 (f64-vec-make (fx* 2 nn) 0.0)))))))
 
