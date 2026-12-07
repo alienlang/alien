@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 62 effectful]
+// [Alien pure view (rust) | 152 fns, 0 structs | 64 effectful]
 // effects: sys-exec=14
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -243,10 +243,20 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                                     xac_err(concat("xao linker produced no output: ", bin_path))
                                 }
                             } else {
-                                if al_truthy(&(emit_ok)) {
-                                    xac_emit_build_ok(opts, bin_path, "xao", err, t0);
+                                let gcsz_s = opts.get("gc-size");
+                                let pr = if al_truthy(&(xac_pos_uint_str(gcsz_s))) {
+                                    xac_patch_elf_gc_size(bin_path, gcsz_s)
+                                } else {
+                                    cons(true, "")
+                                };
+                                if head(pr).is_none() {
+                                    xac_err_opts(opts, "compile", tail(pr), 1, t0)
+                                } else {
+                                    if al_truthy(&(emit_ok)) {
+                                        xac_emit_build_ok(opts, bin_path, "xao", err, t0);
+                                    }
+                                    0
                                 }
-                                0
                             }
                         }
                     )
@@ -568,12 +578,7 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
             }
         );
         let in_flags = xac_input_flags(opts);
-        let gcsz_s = opts.get("gc-size");
-        let tail0 = if al_truthy(&(xac_pos_uint_str(gcsz_s))) {
-            vec!["--out-elf", bin_path, "--gc-size", gcsz_s]
-        } else {
-            vec!["--out-elf", bin_path]
-        };
+        let tail0 = vec!["--out-elf", bin_path];
         let tail1 = (if al_truthy(&(opts.get("no-typecheck"))) { append(tail0, vec!["--no-typecheck"]) } else { (if al_truthy(&(opts.get("strict-types"))) { append(tail0, vec!["--strict-types"]) } else { tail0 }) });
         let lse_f = (if al_truthy(&(is_a64)) { xac_a64_lse_flag(opts) } else { None });
         let tail_2 = (if (!lse_f.is_none()) { append(tail1, vec!["--", lse_f]) } else { tail1 });
@@ -647,6 +652,260 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
     }
 }
 
+/// Read a little-endian unsigned 16-bit integer from byte string `s` at `off`.
+// local
+fn xac_elf_u16(s: String, off: i64) -> i64 {
+    (al_at(s, off) | al_wrap((al_at(s, al_wrap((off + 1))) << 8)))
+}
+
+/// Read a little-endian unsigned 32-bit integer from byte string `s` at `off`.
+// local
+fn xac_elf_u32(s: String, off: i64) -> i64 {
+    ((al_at(s, off) | al_wrap((al_at(s, al_wrap((off + 1))) << 8))) | (al_wrap((al_at(s, al_wrap((off + 2))) << 16)) | al_wrap((al_at(s, al_wrap((off + 3))) << 24))))
+}
+
+/// Read a little-endian 64-bit integer from byte string `s` at `off` (valid for file offsets, sizes, and user vaddrs).
+// local
+fn xac_elf_u64_lo(s: String, off: i64) -> i64 {
+    (xac_elf_u32(s, off) + (xac_elf_u32(s, al_wrap((off + 4))) * 4294967296))
+}
+
+/// Return true when `rem` consecutive bytes of `s` starting at `off` are all zero.
+// local
+fn xac_elf_zeros_p(s: String, off: i64, rem: i64) -> bool {
+    if (rem <= 0) {
+        true
+    } else if (!(al_at(s, off) == 0)) {
+        None
+    } else {
+        xac_elf_zeros_p(s, al_wrap((off + 1)), al_wrap((rem - 1)))
+    }
+}
+
+/// Return true when `rem` consecutive bytes of `s` starting at `off` are all 0xFF.
+// local
+fn xac_elf_ff8_p(s: String, off: i64, rem: i64) -> bool {
+    if (rem <= 0) {
+        true
+    } else if (!(al_at(s, off) == 255)) {
+        None
+    } else {
+        xac_elf_ff8_p(s, al_wrap((off + 1)), al_wrap((rem - 1)))
+    }
+}
+
+/// Match the exact 424-byte runtime global scalar layout centered at `rt_semi_size` (`33554432`) in RW PT_LOAD.
+// local
+fn xac_elf_semi_match_p(seg: String, pos: i64) -> bool {
+    if (pos >= 80) {
+        if (al_wrap((pos + 344)) <= seg.len()) {
+            if al_truthy(&(xac_elf_zeros_p(seg, al_wrap((pos - 80)), 80))) {
+                if (xac_elf_u32(seg, pos) == 33554432) {
+                    if (xac_elf_u32(seg, al_wrap((pos + 4))) == 0) {
+                        if al_truthy(&(xac_elf_zeros_p(seg, al_wrap((pos + 8)), 24))) {
+                            if (xac_elf_u32(seg, al_wrap((pos + 32))) == 2) {
+                                if (xac_elf_u32(seg, al_wrap((pos + 36))) == 0) {
+                                    if al_truthy(&(xac_elf_zeros_p(seg, al_wrap((pos + 40)), 296))) {
+                                        xac_elf_ff8_p(seg, al_wrap((pos + 336)), 8)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Scan 8-byte aligned offsets in RW PT_LOAD for a unique `rt_semi_size` structural match; returns offset or -1.
+// local
+fn xac_elf_find_semi_loop(seg: String, pos: i64, lim: i64, found: i64) -> i64 {
+    if (pos > lim) {
+        found
+    } else if al_truthy(&(xac_elf_semi_match_p(seg, pos))) {
+        if (found >= 0) {
+            -1
+        } else {
+            xac_elf_find_semi_loop(seg, al_wrap((pos + 8)), lim, pos)
+        }
+    } else {
+        xac_elf_find_semi_loop(seg, al_wrap((pos + 8)), lim, found)
+    }
+}
+
+/// Locate `rt_semi_size` within the RW PT_LOAD prefix (fast path at canonical offset, else unique scan).
+// local
+fn xac_elf_find_semi(seg: String, is_a64: bool) -> i64 {
+    let fast = (if al_truthy(&(is_a64)) { 1040 } else { 456 });
+    if al_truthy(&(xac_elf_semi_match_p(seg, fast))) {
+        fast
+    } else {
+        xac_elf_find_semi_loop(seg, 80, al_wrap((seg.len() - 344)), -1)
+    }
+}
+
+/// Locate AArch64 `_start`'s default `movz x21, #64, lsl #16` (0xd2a00815) followed by x23=0, x22=1, cmp x22, x19.
+// local
+fn xac_elf_find_a64_movz(chunk: String, pos: i64) -> i64 {
+    if (al_wrap((pos + 16)) > chunk.len()) {
+        -1
+    } else if ((xac_elf_u32(chunk, pos) == 3533703189) &&
+        (xac_elf_u32(chunk, al_wrap((pos + 4))) == 3531603991) &&
+        (xac_elf_u32(chunk, al_wrap((pos + 8))) == 3531604022) &&
+        (xac_elf_u32(chunk, al_wrap((pos + 12))) == 3943891679)) {
+        pos
+    } else {
+        xac_elf_find_a64_movz(chunk, al_wrap((pos + 4)))
+    }
+}
+
+/// Scan ELF64 program headers to find the RX PT_LOAD `(p_offset . p_vaddr)` and RW PT_LOAD `(p_offset . p_filesz)`.
+// local
+fn xac_elf_scan_phdrs(ph: String, idx: i64, phnum: i64, phent: i64, rx: Val, rw: Val) -> (Val, Val) {
+    if (idx >= phnum) {
+        cons(rx, rw)
+    } else {
+        let off = al_wrap((idx * phent));
+        let ptype = xac_elf_u32(ph, off);
+        let pflags = xac_elf_u32(ph, al_wrap((off + 4)));
+        let poff = xac_elf_u64_lo(ph, al_wrap((off + 8)));
+        let pvaddr = xac_elf_u64_lo(ph, al_wrap((off + 16)));
+        let pfsz = xac_elf_u64_lo(ph, al_wrap((off + 32)));
+        let rx1 = (if (rx.is_none() && (ptype == 1) && (!((pflags & 1) == 0))) { cons(poff, pvaddr) } else { rx });
+        let rw1 = (if (rw.is_none() && (ptype == 1) && (!((pflags & 2) == 0))) { cons(poff, pfsz) } else { rw });
+        xac_elf_scan_phdrs(ph, al_wrap((idx + 1)), phnum, phent, rx1, rw1)
+    }
+}
+
+/// Clamp and align compile-time `--gc-size` into `[65536, 1073741824]` (4 KiB on x86-64, 64 KiB on AArch64).
+// local
+fn xac_clamp_elf_gc_size(raw: String, is_a64: bool) -> i64 {
+    let v0 = xac_parse_uint(raw);
+    let v1 = (if v0.is_none() { 65536 } else { (if (v0 < 65536) { 65536 } else { (if (v0 > 1073741824) { 1073741824 } else { v0 }) }) });
+    let v2 = if al_truthy(&(is_a64)) {
+        (al_wrap((v1 + 65535)) & -65536)
+    } else {
+        (al_wrap((v1 + 4095)) & -4096)
+    };
+    if (v2 > 1073741824) {
+        1073741824
+    } else {
+        v2
+    }
+}
+
+/// Patch an open ELF64 executable fd in place with compile-time `--gc-size` (x86-64 `rt_semi_size`, AArch64 `rt_semi_size` + `_start` x21).
+// local
+// !caps: !fs
+fn xac_patch_elf_gc_size_fd(fd: i64, gcsz_s: String) -> XacResult<String> {
+    let hdr = fd_pread(fd, 64, 0);
+    if ((hdr.len() < 64) ||
+        (!(al_at(hdr, 0) == 127)) ||
+        (!(al_at(hdr, 1) == 69)) ||
+        (!(al_at(hdr, 2) == 76)) ||
+        (!(al_at(hdr, 3) == 70)) ||
+        (!(al_at(hdr, 4) == 2))) {
+        cons(None, "cannot apply --gc-size: output is not an ELF64 executable")
+    } else {
+        let mach = xac_elf_u16(hdr, 18);
+        let is_a64 = (mach == 183);
+        let e_entry = xac_elf_u64_lo(hdr, 24);
+        let phoff = xac_elf_u64_lo(hdr, 32);
+        let phent = xac_elf_u16(hdr, 54);
+        let phnum = xac_elf_u16(hdr, 56);
+        if (((!(mach == 62)) && (!al_truthy(&(is_a64)))) || (phent < 56) || (phnum <= 0) || (phnum > 64)) {
+            cons(None, "cannot apply --gc-size: unsupported ELF64 header layout")
+        } else {
+            let ph = fd_pread(fd, al_wrap((phent * phnum)), phoff);
+            let segs = if (ph.len() < al_wrap((phent * phnum))) {
+                cons(None, None)
+            } else {
+                xac_elf_scan_phdrs(ph, 0, phnum, phent, None, None)
+            };
+            let rx = head(segs);
+            let rw = tail(segs);
+            if (rx.is_none() || rw.is_none()) {
+                cons(None, "cannot apply --gc-size: missing ELF64 PT_LOAD segments")
+            } else {
+                let rw_off = head(rw);
+                let rw_sz = tail(rw);
+                let scan_sz = (if (rw_sz > 4096) { 4096 } else { rw_sz });
+                let seg = fd_pread(fd, scan_sz, rw_off);
+                let semi_rel = xac_elf_find_semi(seg, is_a64);
+                if (semi_rel < 0) {
+                    cons(None, "cannot apply --gc-size: rt_semi_size slot not found in ELF64 image")
+                } else {
+                    let sz = xac_clamp_elf_gc_size(gcsz_s, is_a64);
+                    let sz_bytes = bytes_concat(vec![bytes_u32((sz & 4294967295)), bytes_u32(0)]);
+                    let w1 = fd_pwrite(fd, sz_bytes, al_wrap((rw_off + semi_rel)));
+                    if (!(w1 == 8)) {
+                        cons(None, "cannot apply --gc-size: failed writing rt_semi_size")
+                    } else if (!al_truthy(&(is_a64))) {
+                        cons(true, "")
+                    } else {
+                        let entry_off = al_wrap((head(rx) + al_wrap((e_entry - tail(rx)))));
+                        let chunk = fd_pread(fd, 256, entry_off);
+                        let mrel = (if (xac_elf_find_a64_movz(chunk, 56) == 56) { 56 } else { xac_elf_find_a64_movz(chunk, 0) });
+                        if (mrel < 0) {
+                            cons(None, "cannot apply --gc-size: AArch64 _start nursery immediate not found")
+                        } else {
+                            let k = (sz >> 16);
+                            let insn = (3533701141 | al_wrap(((k & 65535) << 5)));
+                            let w2 = fd_pwrite(fd, bytes_u32(insn), al_wrap((entry_off + mrel)));
+                            if (w2 == 4) {
+                                cons(true, "")
+                            } else {
+                                cons(None, "cannot apply --gc-size: failed writing AArch64 _start nursery immediate")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Propagate compile-time `--gc-size` into a staged ELF64 executable without altering file permissions.
+/// Uses portable `fd-open` flags 66 = O_RDWR (2) | O_NOFOLLOW (64) (`O_CREAT` is bit 4 in `rt_w1f_flags`).
+// !caps: (!fs !try)
+pub fn xac_patch_elf_gc_size(bin_path: String, gcsz_s: String) -> XacResult<String> {
+    let fd = fd_open(bin_path, 66, 0);
+    if (fd < 0) {
+        cons(None, concat("cannot open staged ELF for --gc-size propagation: ", bin_path))
+    } else {
+        let tr = xa_try(
+            (|| -> XacResult<String> {
+                xac_patch_elf_gc_size_fd(fd, gcsz_s)
+            })
+        );
+        let _cl = fd_close(fd);
+        if al_eq(al_at(tr, 0), sym("ok")) {
+            al_at(tr, 1)
+        } else {
+            cons(None, concat("failed applying --gc-size to ELF64 output: ", (al_at(tr, 1)).to_string()))
+        }
+    }
+}
+
 /// Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 // !caps: (!io !fs !exec !try)
 pub fn xac_build_elf_as(opts: XacOpts, compiler: String, bin_path: String, bname: String, t0: i64, emit_ok: bool) -> i64 {
@@ -673,7 +932,17 @@ pub fn xac_build_elf_as(opts: XacOpts, compiler: String, bin_path: String, bname
                 xac_err("compiler produced no output")
             }
         } else {
-            xac_finish_build_sized(opts, bin_path, bname, err, t0, emit_ok, nth(0, st))
+            let gcsz_s = opts.get("gc-size");
+            let pr = if al_truthy(&(xac_pos_uint_str(gcsz_s))) {
+                xac_patch_elf_gc_size(bin_path, gcsz_s)
+            } else {
+                cons(true, "")
+            };
+            if head(pr).is_none() {
+                xac_err_opts(opts, "compile", tail(pr), 1, t0)
+            } else {
+                xac_finish_build_sized(opts, bin_path, bname, err, t0, emit_ok, nth(0, st))
+            }
         }
     }
 }

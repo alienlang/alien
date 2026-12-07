@@ -365,7 +365,8 @@ xa_air_rt_pal_lib_messages_and_actors() ->
                     [ret]
                 ]
             ]
-        ]
+        ],
+        [routine, "rt_lib_actor_detach_nopar", [[act, i64]], '->', nil, [attrs, noguard, 'no-tc'], [ret]]
     ].
 
 %% Allocate, initialize, and destroy library thread contexts.

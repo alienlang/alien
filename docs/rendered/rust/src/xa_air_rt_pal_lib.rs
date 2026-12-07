@@ -500,6 +500,15 @@ fn xa_air_rt_pal_lib_messages_and_actors() -> Val {
                     vec![sym("ret")]
                 ]
             ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_lib_actor_detach_nopar",
+            vec![vec![sym("act"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![sym("ret")]
         ]
     ]
 }

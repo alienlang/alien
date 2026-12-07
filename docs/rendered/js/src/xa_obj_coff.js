@@ -586,7 +586,8 @@ function xaObjCoffRelocTblSz(nrels) {
 }
 
 /** Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field). */
-function xaObjCoffEmit(bundle) {
+function xaObjCoffEmit(bundle0) {
+  const bundle = xaObjPruneBssBundle(bundle0);
   const textPayload = xaObjBText(bundle);
   const textSz = xaObjCoffPayloadLen(textPayload);
   const dataPayload = xaObjBData(bundle);
