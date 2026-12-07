@@ -843,24 +843,34 @@
                      (text-secondary) "\">" (xesc (cadr slines)) "</text>"))
               acc1))))))
 
-  ;; Emits a 3-swatch inline legend (Alien -O2, OpenSSL, Go) at 13.0px (>= 12px mobile floor).
+  ;; Emits a 3-swatch legend (Alien -O2, OpenSSL, Go) at 13.0px with dynamic spacing and auto-wrap inside 386px.
   (def- emit-crypto-legend (y ossl-lbl go-lbl acc)
-    (let ((ry (fmt1 (f64- y 9.0)))
-          (ty (fmt1 y)))
-      (cons (f64+ y 24.0)
+    (let* ((w-al (f64+ 14.0 (bresp/resp-est-w "Alien -O2" 13.0 t)))
+           (x2 (f64+ 16.0 (f64+ w-al 12.0)))
+           (w-os (f64+ 14.0 (bresp/resp-est-w ossl-lbl 13.0 t)))
+           (x3-inline (f64+ x2 (f64+ w-os 12.0)))
+           (w-go (f64+ 14.0 (bresp/resp-est-w go-lbl 13.0 t)))
+           (wrap-go (f64> (f64+ x3-inline w-go) 370.0))
+           (ry1 (fmt1 (f64- y 9.0)))
+           (ty1 (fmt1 y))
+           (y2 (if wrap-go (f64+ y 18.0) y))
+           (x3 (if wrap-go 16.0 x3-inline))
+           (ry3 (fmt1 (f64- y2 9.0)))
+           (ty3 (fmt1 y2)))
+      (cons (f64+ y2 24.0)
         (push-lines
           (list
-            (cat "  <rect x=\"16.0\" y=\"" ry "\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\""
+            (cat "  <rect x=\"16.0\" y=\"" ry1 "\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\""
                  (arm-color "alien_pure") "\"/>")
-            (cat "  <text x=\"30.0\" y=\"" ty "\" font-size=\"13.0\" font-weight=\"700\" fill=\""
+            (cat "  <text x=\"30.0\" y=\"" ty1 "\" font-size=\"13.0\" font-weight=\"700\" fill=\""
                  (text-primary) "\">Alien -O2</text>")
-            (cat "  <rect x=\"114.0\" y=\"" ry "\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\""
+            (cat "  <rect x=\"" (fmt1 x2) "\" y=\"" ry1 "\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\""
                  (arm-color "c_o2") "\"/>")
-            (cat "  <text x=\"128.0\" y=\"" ty "\" font-size=\"13.0\" font-weight=\"600\" fill=\""
+            (cat "  <text x=\"" (fmt1 (f64+ x2 14.0)) "\" y=\"" ty1 "\" font-size=\"13.0\" font-weight=\"600\" fill=\""
                  (text-secondary) "\">" (xesc ossl-lbl) "</text>")
-            (cat "  <rect x=\"244.0\" y=\"" ry "\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\""
+            (cat "  <rect x=\"" (fmt1 x3) "\" y=\"" ry3 "\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\""
                  (arm-color "go") "\"/>")
-            (cat "  <text x=\"258.0\" y=\"" ty "\" font-size=\"13.0\" font-weight=\"600\" fill=\""
+            (cat "  <text x=\"" (fmt1 (f64+ x3 14.0)) "\" y=\"" ty3 "\" font-size=\"13.0\" font-weight=\"600\" fill=\""
                  (text-secondary) "\">" (xesc go-lbl) "</text>"))
           acc))))
 
@@ -898,7 +908,7 @@
              (m (conc-max-pos (list best (at r 1) (at r 2) (at r 3)))))
         (crypto-rows-vmax (cdr rows) m))))
 
-  ;; Emits grouped 2-or-3-bar crypto workload rows #(lbl al ossl go) with auto-stacked 14.0px values.
+  ;; Emits grouped 2-or-3-bar crypto workload rows #(lbl al ossl go) on one shared linear scale with auto-stacked 14.5px values.
   (def- emit-crypto-rows (rows y vmax fmt-fn acc)
     (if (null rows)
       (cons y acc)
@@ -908,12 +918,12 @@
              (ossl (at r 2))
              (go (at r 3))
              (vp (crypto-row-val-parts al ossl go fmt-fn))
-             (stacked (f64> (f64+ (f64+ (bresp/resp-est-w lbl 14.5 t) 10.0) (bresp/resp-est-w (car vp) 14.0 t)) 354.0))
+             (stacked (f64> (f64+ (f64+ (bresp/resp-est-w lbl 14.5 t) 10.0) (bresp/resp-est-w (car vp) 14.5 t)) 354.0))
              (vy (if stacked (f64+ y 18.0) y))
              (v-el (if stacked
-                     (cat "  <text x=\"16.0\" y=\"" (fmt1 vy) "\" font-size=\"14.0\" font-weight=\"500\" fill=\""
+                     (cat "  <text x=\"16.0\" y=\"" (fmt1 vy) "\" font-size=\"14.5\" font-weight=\"500\" fill=\""
                           (text-secondary) "\">" (cdr vp) "</text>")
-                     (cat "  <text x=\"370.0\" y=\"" (fmt1 y) "\" text-anchor=\"end\" font-size=\"14.0\" font-weight=\"500\" fill=\""
+                     (cat "  <text x=\"370.0\" y=\"" (fmt1 y) "\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"500\" fill=\""
                           (text-secondary) "\">" (cdr vp) "</text>")))
              (acc0 (push-lines
                      (list
@@ -921,56 +931,68 @@
                             (text-primary) "\">" (xesc lbl) "</text>")
                        v-el)
                      acc))
-             (rmin (conc-min-pos (list al ossl go)))
-             (rmax (conc-max-pos (list al ossl go)))
-             (scale (if (and (pos-f64-p vmax) (pos-f64-p rmin) (f64-ge (f64* (f64/ rmin vmax) 354.0) 4.0))
-                      vmax rmax))
              (ty1 (f64+ vy 6.5))
              (ty2 (f64+ vy 15.5))
-             (acc1 (emit-crypto-bar-track ty1 al scale (arm-color "alien_pure") acc0))
-             (acc2 (emit-crypto-bar-track ty2 ossl scale (arm-color "c_o2") acc1))
+             (acc1 (emit-crypto-bar-track ty1 al vmax (arm-color "alien_pure") acc0))
+             (acc2 (emit-crypto-bar-track ty2 ossl vmax (arm-color "c_o2") acc1))
              (has-go (pos-f64-p go))
              (ty3 (f64+ vy 24.5))
-             (acc3 (if has-go (emit-crypto-bar-track ty3 go scale (arm-color "go") acc2) acc2))
+             (acc3 (if has-go (emit-crypto-bar-track ty3 go vmax (arm-color "go") acc2) acc2))
              (next-y (f64+ (if has-go ty3 ty2) 26.5)))
         (emit-crypto-rows (cdr rows) next-y vmax fmt-fn acc3))))
 
-  ;; Tallies Alien vs one baseline arm index across crypto rows into #(total wins win-ratios).
-  (def- crypto-arm-tally (rows arm-idx tot wins rs)
+  ;; Returns t when positive throughput a exceeds b by > 0.51% without any 1e9 ratio ceiling.
+  (def- crypto-beats-dir-p (a b)
+    (and (pos-f64-p a) (pos-f64-p b) (f64> (f64/ a b) 1.0051)))
+
+  ;; Tallies Alien vs one baseline arm index across crypto rows into #(total wins losses finite-win-ratios).
+  (def- crypto-arm-tally (rows arm-idx tot wins losses rs)
     (if (null rows)
-      (vec tot wins (reverse rs))
+      (vec tot wins losses (reverse rs))
       (let* ((r (car rows))
              (al (at r 1))
              (base (at r arm-idx)))
         (if (and (pos-f64-p al) (pos-f64-p base))
-          (let ((rat (f64/ al base)))
-            (if (conc-beats-p al base)
-              (crypto-arm-tally (cdr rows) arm-idx (fx+ tot 1) (fx+ wins 1) (cons rat rs))
-              (crypto-arm-tally (cdr rows) arm-idx (fx+ tot 1) wins rs)))
-          (crypto-arm-tally (cdr rows) arm-idx tot wins rs)))))
+          (cond
+            ((crypto-beats-dir-p al base)
+             (let ((next-rs (if (conc-beats-p al base) (cons (f64/ al base) rs) rs)))
+               (crypto-arm-tally (cdr rows) arm-idx (fx+ tot 1) (fx+ wins 1) losses next-rs)))
+            ((crypto-beats-dir-p base al)
+             (crypto-arm-tally (cdr rows) arm-idx (fx+ tot 1) wins (fx+ losses 1) rs))
+            (t
+             (crypto-arm-tally (cdr rows) arm-idx (fx+ tot 1) wins losses rs)))
+          (crypto-arm-tally (cdr rows) arm-idx tot wins losses rs)))))
+
+  ;; Formats one PQC baseline segment cleanly across sweep, partial win, tie/parity, and trailing outcomes.
+  (def- fmt-crypto-pqc-seg (tot wins losses rs peer omit-faster)
+    (let ((rtxt (if (null rs) nil (ml-fmt-ratio-range-2 rs))))
+      (cond
+        ((fx= tot 0) nil)
+        ((fx= wins tot)
+         (if (null rtxt)
+           (cat "faster vs " peer)
+           (cat rtxt (if omit-faster " vs " " faster vs ") peer)))
+        ((fx> wins 0)
+         (cat (if (null rtxt) "faster" rtxt) " on " (str wins) " of " (str tot) " vs " peer))
+        ((fx> losses 0) (cat "trails " peer))
+        (t (cat "matches " peer)))))
 
   ;; Builds a dynamically computed, truthful badge (positive . text) for crypto-1 PQC workloads.
   (def- build-crypto-pqc-badge (rows mdot-sep)
-    (let* ((ot (crypto-arm-tally rows 2 0 0 nil))
-           (gt (crypto-arm-tally rows 3 0 0 nil))
+    (let* ((ot (crypto-arm-tally rows 2 0 0 0 nil))
+           (gt (crypto-arm-tally rows 3 0 0 0 nil))
            (o-tot (at ot 0))
            (o-win (at ot 1))
-           (o-rs (at ot 2))
+           (o-loss (at ot 2))
+           (o-rs (at ot 3))
            (g-tot (at gt 0))
            (g-win (at gt 1))
-           (g-rs (at gt 2))
+           (g-loss (at gt 2))
+           (g-rs (at gt 3))
            (o-sweep (and (fx> o-tot 0) (fx= o-win o-tot)))
            (g-sweep (and (fx> g-tot 0) (fx= g-win g-tot)))
-           (o-seg (cond
-                    ((fx= o-tot 0) nil)
-                    (o-sweep (cat (ml-fmt-ratio-range-2 o-rs) " faster vs OpenSSL"))
-                    ((fx> o-win 0) (cat (ml-fmt-ratio-range-2 o-rs) " on " (str o-win) "/" (str o-tot) " vs OpenSSL"))
-                    (t "trails OpenSSL")))
-           (g-seg (cond
-                    ((fx= g-tot 0) nil)
-                    (g-sweep (cat (ml-fmt-ratio-range-2 g-rs) (if o-sweep " vs Go" " faster vs Go")))
-                    ((fx> g-win 0) (cat (ml-fmt-ratio-range-2 g-rs) " on " (str g-win) "/" (str g-tot) " vs Go"))
-                    (t "trails Go")))
+           (o-seg (fmt-crypto-pqc-seg o-tot o-win o-loss o-rs "OpenSSL" nil))
+           (g-seg (fmt-crypto-pqc-seg g-tot g-win g-loss g-rs "Go" (and o-sweep (not (null o-rs)))))
            (parts (keep-some (list o-seg g-seg)))
            (positive (and (fx> (fx+ o-win g-win) 0)
                           (or (fx= o-tot 0) o-sweep)
@@ -1023,9 +1045,9 @@
            (aead-pairs (keep-some
                          (list (if (and (pos-f64-p a1-al) (pos-f64-p a1-os)) (cons a1-al a1-os) nil)
                                (if (and (pos-f64-p cc-al) (pos-f64-p cc-os)) (cons cc-al cc-os) nil))))
-           (aead-trail (not (null (lfilter-map (lambda (p) (if (conc-beats-p (cdr p) (car p)) t nil)) aead-pairs))))
+           (aead-trail (not (null (lfilter-map (lambda (p) (if (crypto-beats-dir-p (cdr p) (car p)) t nil)) aead-pairs))))
            (aead-all-win (and (not (null aead-pairs))
-                              (null (lfilter-map (lambda (p) (if (not (conc-beats-p (car p) (cdr p))) t nil)) aead-pairs))))
+                              (null (lfilter-map (lambda (p) (if (not (crypto-beats-dir-p (car p) (cdr p))) t nil)) aead-pairs))))
            (aead-seg (cond
                        ((null aead-pairs) nil)
                        (aead-trail "AEAD hardening")
