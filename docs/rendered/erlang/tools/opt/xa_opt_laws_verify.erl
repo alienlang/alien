@@ -2124,16 +2124,22 @@ xao_pat_walk(Pat, ExpTy, ExpAl, IsTop, ScrutK, Ctors, Aliases, Acc) ->
                 Args = al_cdr(Pat),
                 case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                     true -> Acc;
-                    false -> case (Hn =:= "or") of
-                        true -> xao_pat_walk_or(Args, ExpTy, ExpAl, IsTop, ScrutK, Ctors, Aliases, Acc);
-                        false -> case (Hn =:= "cons") of
-                            true -> case (not al_truthy(xao_list_len_eq(Args, 2))) of
-                                true -> xao_pat_taint_all_list(Args, Acc);
-                                false -> xao_pat_walk_homog(Args, nil, nil, Ctors, Aliases, Acc)
-                            end;
-                            false -> case ((Hn =:= "list") orelse (Hn =:= "vec")) of
-                                true -> xao_pat_walk_homog(Args, nil, nil, Ctors, Aliases, Acc);
-                                false -> xao_pat_walk_ctor(Hn, Args, Ctors, Aliases, Acc)
+                    false -> case (Hn =:= ":") of
+                        true -> xao_t18_pat_walk_ty(Args, Ctors, Aliases, Acc);
+                        false -> case (Hn =:= "record") of
+                            true -> xao_t18_pat_walk_rec(Args, Ctors, Aliases, Acc);
+                            false -> case (Hn =:= "or") of
+                                true -> xao_pat_walk_or(Args, ExpTy, ExpAl, IsTop, ScrutK, Ctors, Aliases, Acc);
+                                false -> case (Hn =:= "cons") of
+                                    true -> case (not al_truthy(xao_list_len_eq(Args, 2))) of
+                                        true -> xao_pat_taint_all_list(Args, Acc);
+                                        false -> xao_pat_walk_homog(Args, nil, nil, Ctors, Aliases, Acc)
+                                    end;
+                                    false -> case ((Hn =:= "list") orelse (Hn =:= "vec")) of
+                                        true -> xao_pat_walk_homog(Args, nil, nil, Ctors, Aliases, Acc);
+                                        false -> xao_pat_walk_ctor(Hn, Args, Ctors, Aliases, Acc)
+                                    end
+                                end
                             end
                         end
                     end
@@ -2245,7 +2251,8 @@ xao_taint_push_match_clauses(Clauses, Scrut, ScrutK, Recv, Shadow, Iv0, Tctx, St
                         true -> xao_intvars_del_mut_syms(xao_collect_setq_vars(Guard, nil), Civ);
                         false -> Civ
                     end,
-                    S1_1 = xao_taint_push_list(Body, Civ1, Stk),
+                    S0 = xao_t18_taint_push_pat_dflts(Pat, Iv0, Stk),
+                    S1_1 = xao_taint_push_list(Body, Civ1, S0),
                     S2_1 = case al_truthy(HasG) of
                         true -> al_cons(al_cons(Guard, Civ), S1_1);
                         false -> S1_1
@@ -2316,39 +2323,50 @@ xao_expr_has_kind_ctx_loop(Stk, Shadow, Tctx, NumOnly) ->
                             Tctx,
                             NumOnly
                         );
-                        false -> case (((Hd =:= 'let') orelse (Hd =:= 'par-let')) andalso
-                            (xao_proper_list_len(E) >= 3) andalso
-                            al_truthy(xao_proper_list_p(al_car(al_cdr(E)))) andalso
-                            al_truthy(xao_valid_let_binds_with_p(al_car(al_cdr(E)), nil, Tctx))) of
-                            true -> Bnds = al_car(al_cdr(E)),
-                            Body = al_cdr(al_cdr(E)),
-                            Muts = xao_collect_setq_vars_list(Body, xao_binds_rhs_setq_syms(Bnds, nil)),
-                            Iv0_1 = xao_intvars_del_mut_syms(Muts, Iv),
-                            {values, _Bsh, Biv0} = xao_let_update_envs_ctx(Bnds, Shadow, Iv0_1, Shadow, Iv0_1, Tctx),
-                            Biv = xao_intvars_del_mut_syms(Muts, Biv0),
-                            S1_1 = xao_taint_push_list(Body, Biv, Rem),
-                            S2 = xao_taint_push_bind_rhses(Bnds, Iv0_1, S1_1),
-                            xao_expr_has_kind_ctx_loop(S2, Shadow, Tctx, NumOnly);
-                            false -> case ((Hd =:= 'let*') andalso
-                                (xao_proper_list_len(E) >= 3) andalso
-                                al_truthy(xao_proper_list_p(al_car(al_cdr(E)))) andalso
-                                al_truthy(xao_valid_let_binds_with_p(al_car(al_cdr(E)), nil, Tctx))) of
-                                true -> Bnds_1 = al_car(al_cdr(E)),
-                                Body_1 = al_cdr(al_cdr(E)),
-                                Muts_1 = xao_collect_setq_vars_list(Body_1, xao_binds_rhs_setq_syms(Bnds_1, nil)),
-                                Iv0_2 = xao_intvars_del_mut_syms(Muts_1, Iv),
-                                xao_expr_has_kind_ctx_loop(
-                                    xao_taint_push_letstar(Bnds_1, Body_1, Shadow, Iv0_2, Muts_1, Tctx, Rem),
+                        false -> case ((Hd =:= 'if-some') orelse (Hd =:= 'when-some')) of
+                            true -> xao_expr_has_kind_ctx_loop(xao_t18_taint_push_some(E, Shadow, Iv, Tctx, Rem), Shadow, Tctx, NumOnly);
+                            false -> case ((Hd =:= 'if-match') orelse (Hd =:= 'when-match')) of
+                                true -> xao_expr_has_kind_ctx_loop(
+                                    xao_t18_taint_push_ifmatch(E, Shadow, Iv, Tctx, Rem),
                                     Shadow,
                                     Tctx,
                                     NumOnly
                                 );
-                                false -> xao_expr_has_kind_ctx_loop(
-                                    [al_cons(al_car(E), Iv) | al_cons(al_cons(al_cdr(E), Iv), Rem)],
-                                    Shadow,
-                                    Tctx,
-                                    NumOnly
-                                )
+                                false -> case (((Hd =:= 'let') orelse (Hd =:= 'par-let')) andalso
+                                    (xao_proper_list_len(E) >= 3) andalso
+                                    al_truthy(xao_proper_list_p(al_car(al_cdr(E)))) andalso
+                                    al_truthy(xao_valid_let_binds_with_p(al_car(al_cdr(E)), nil, Tctx))) of
+                                    true -> Bnds = al_car(al_cdr(E)),
+                                    Body = al_cdr(al_cdr(E)),
+                                    Muts = xao_collect_setq_vars_list(Body, xao_binds_rhs_setq_syms(Bnds, nil)),
+                                    Iv0_1 = xao_intvars_del_mut_syms(Muts, Iv),
+                                    {values, _Bsh, Biv0} = xao_let_update_envs_ctx(Bnds, Shadow, Iv0_1, Shadow, Iv0_1, Tctx),
+                                    Biv = xao_intvars_del_mut_syms(Muts, Biv0),
+                                    S1_1 = xao_taint_push_list(Body, Biv, Rem),
+                                    S2 = xao_taint_push_bind_rhses(Bnds, Iv0_1, S1_1),
+                                    xao_expr_has_kind_ctx_loop(S2, Shadow, Tctx, NumOnly);
+                                    false -> case ((Hd =:= 'let*') andalso
+                                        (xao_proper_list_len(E) >= 3) andalso
+                                        al_truthy(xao_proper_list_p(al_car(al_cdr(E)))) andalso
+                                        al_truthy(xao_valid_let_binds_with_p(al_car(al_cdr(E)), nil, Tctx))) of
+                                        true -> Bnds_1 = al_car(al_cdr(E)),
+                                        Body_1 = al_cdr(al_cdr(E)),
+                                        Muts_1 = xao_collect_setq_vars_list(Body_1, xao_binds_rhs_setq_syms(Bnds_1, nil)),
+                                        Iv0_2 = xao_intvars_del_mut_syms(Muts_1, Iv),
+                                        xao_expr_has_kind_ctx_loop(
+                                            xao_taint_push_letstar(Bnds_1, Body_1, Shadow, Iv0_2, Muts_1, Tctx, Rem),
+                                            Shadow,
+                                            Tctx,
+                                            NumOnly
+                                        );
+                                        false -> xao_expr_has_kind_ctx_loop(
+                                            [al_cons(al_car(E), Iv) | al_cons(al_cons(al_cdr(E), Iv), Rem)],
+                                            Shadow,
+                                            Tctx,
+                                            NumOnly
+                                        )
+                                    end
+                                end
                             end
                         end
                     end
@@ -2785,7 +2803,21 @@ xao_expr_may_be_non_int_loop_ctx(Stk, Tctx) ->
                                                                             true -> xao_expr_may_be_non_int_loop_ctx(al_cdr(R_2), Tctx);
                                                                             false -> true
                                                                         end;
-                                                                        false -> true
+                                                                        false -> case ((Hd =:= 'if-some') orelse (Hd =:= 'when-some')) of
+                                                                            true -> R_3 = xao_t18_ni_push_some(E, Sh, Iv, Tctx, Rem),
+                                                                            case al_truthy(al_car(R_3)) of
+                                                                                true -> xao_expr_may_be_non_int_loop_ctx(al_cdr(R_3), Tctx);
+                                                                                false -> true
+                                                                            end;
+                                                                            false -> case ((Hd =:= 'if-match') orelse (Hd =:= 'when-match')) of
+                                                                                true -> R_4 = xao_t18_ni_push_ifmatch(E, Sh, Iv, Tctx, Rem),
+                                                                                case al_truthy(al_car(R_4)) of
+                                                                                    true -> xao_expr_may_be_non_int_loop_ctx(al_cdr(R_4), Tctx);
+                                                                                    false -> true
+                                                                                end;
+                                                                                false -> true
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -3611,7 +3643,17 @@ xao_vstep_match(Hd, From, To, RuleName, Dir, LawMap, ImpureFns, Shadow, IntVars,
                                 end
                             end;
                             false -> case (not (al_car(C1) =:= al_car(C2))) of
-                                true -> nil;
+                                true -> case (al_cdr(C1) =:= al_cdr(C2)) of
+                                    true ->
+                                        begin
+                                            Iv0_1 = case al_truthy(IsM) of
+                                                true -> xao_intvars_del_mut_syms(xao_collect_setq_vars(S1, nil), IntVars);
+                                                false -> IntVars
+                                            end,
+                                            xao_t18_vstep_pat(al_car(C1), al_car(C2), RuleName, Dir, LawMap, ImpureFns, Shadow, Iv0_1, Tctx)
+                                        end;
+                                    false -> nil
+                                end;
                                 false -> Pvars = xao_collect_match_pat_vars(al_car(C1), nil),
                                 Csh = xao_shadow_add_syms(Pvars, Shadow),
                                 ScrutNi = case (not al_truthy(IsM)) of
@@ -3619,7 +3661,7 @@ xao_vstep_match(Hd, From, To, RuleName, Dir, LawMap, ImpureFns, Shadow, IntVars,
                                     _ ->
                                         xao_expr_may_be_non_int_ctx_p(S1, Shadow, IntVars, Tctx)
                                 end,
-                                Iv0_1 = case al_truthy(IsM) of
+                                Iv0_2 = case al_truthy(IsM) of
                                     true -> xao_intvars_del_mut_syms(xao_collect_setq_vars(S1, nil), IntVars);
                                     false -> IntVars
                                 end,
@@ -3635,7 +3677,7 @@ xao_vstep_match(Hd, From, To, RuleName, Dir, LawMap, ImpureFns, Shadow, IntVars,
                                     end,
                                     ScrutK,
                                     Shadow,
-                                    Iv0_1,
+                                    Iv0_2,
                                     Tctx
                                 ),
                                 Db_1 = xao_find_single_diff_prefix(al_cdr(C1), al_cdr(C2), Civ, nil),
@@ -3769,59 +3811,65 @@ xao_verify_one_step_ctx_eff(From, To, RuleName, Dir, LawMap, ImpureFns, Shadow, 
                                                         end) andalso
                                                         al_truthy(xao_list_len_eq(From, xao_proper_list_len(To)))) of
                                                         true -> xao_vstep_match(Hd, From, To, RuleName, Dir, LawMap, ImpureFns, Shadow, IntVars, Tctx);
-                                                        false -> case ((Hd =:= 'cond') andalso al_truthy(xao_list_len_eq(From, xao_proper_list_len(To)))) of
-                                                            true -> xao_vstep_cond(From, To, RuleName, Dir, LawMap, ImpureFns, Shadow, IntVars, Tctx);
-                                                            false -> case (Hd =:= while) of
-                                                                true -> IvW = xao_intvars_del_mut_syms(xao_collect_setq_vars_list(al_cdr(From), nil), IntVars),
-                                                                D = xao_find_single_diff_loop(al_cdr(From), al_cdr(To), nil),
-                                                                case (not (D =:= nil orelse D =:= [])) of
-                                                                    true ->
-                                                                        xao_verify_one_step_ctx_eff(
-                                                                            al_car(al_cdr(D)),
-                                                                            al_cdr(al_cdr(D)),
-                                                                            RuleName,
-                                                                            Dir,
-                                                                            LawMap,
-                                                                            ImpureFns,
-                                                                            Shadow,
-                                                                            IvW,
-                                                                            Tctx
-                                                                        );
-                                                                    false -> nil
-                                                                end;
-                                                                false -> case ((Hd =:= setq) andalso
-                                                                    al_truthy(xao_list_len_eq(From, 3)) andalso
-                                                                    al_truthy(xao_list_len_eq(To, 3)) andalso
-                                                                    (al_car(al_cdr(From)) =:= al_car(al_cdr(To)))) of
-                                                                    true -> xao_verify_one_step_ctx_eff(
-                                                                        al_nth(2, From),
-                                                                        al_nth(2, To),
-                                                                        RuleName,
-                                                                        Dir,
-                                                                        LawMap,
-                                                                        ImpureFns,
-                                                                        Shadow,
-                                                                        IntVars,
-                                                                        Tctx
-                                                                    );
-                                                                    false -> D_1 = xao_find_single_diff_prefix(al_cdr(From), al_cdr(To), IntVars, nil),
-                                                                    case (not (D_1 =:= nil orelse D_1 =:= [])) of
-                                                                        true ->
-                                                                            begin
-                                                                                Rec = al_cdr(D_1),
+                                                        false -> case ((Hd =:= 'if-some') orelse (Hd =:= 'when-some')) of
+                                                            true -> xao_t18_vstep_some(Hd, From, To, RuleName, Dir, LawMap, ImpureFns, Shadow, IntVars, Tctx);
+                                                            false -> case ((Hd =:= 'if-match') orelse (Hd =:= 'when-match')) of
+                                                                true -> xao_t18_vstep_ifmatch(Hd, From, To, RuleName, Dir, LawMap, ImpureFns, Shadow, IntVars, Tctx);
+                                                                false -> case ((Hd =:= 'cond') andalso al_truthy(xao_list_len_eq(From, xao_proper_list_len(To)))) of
+                                                                    true -> xao_vstep_cond(From, To, RuleName, Dir, LawMap, ImpureFns, Shadow, IntVars, Tctx);
+                                                                    false -> case (Hd =:= while) of
+                                                                        true -> IvW = xao_intvars_del_mut_syms(xao_collect_setq_vars_list(al_cdr(From), nil), IntVars),
+                                                                        D = xao_find_single_diff_loop(al_cdr(From), al_cdr(To), nil),
+                                                                        case (not (D =:= nil orelse D =:= [])) of
+                                                                            true ->
                                                                                 xao_verify_one_step_ctx_eff(
-                                                                                    al_at(Rec, 0),
-                                                                                    al_at(Rec, 1),
+                                                                                    al_car(al_cdr(D)),
+                                                                                    al_cdr(al_cdr(D)),
                                                                                     RuleName,
                                                                                     Dir,
                                                                                     LawMap,
                                                                                     ImpureFns,
                                                                                     Shadow,
-                                                                                    al_at(Rec, 2),
+                                                                                    IvW,
                                                                                     Tctx
-                                                                                )
-                                                                            end;
-                                                                        false -> nil
+                                                                                );
+                                                                            false -> nil
+                                                                        end;
+                                                                        false -> case ((Hd =:= setq) andalso
+                                                                            al_truthy(xao_list_len_eq(From, 3)) andalso
+                                                                            al_truthy(xao_list_len_eq(To, 3)) andalso
+                                                                            (al_car(al_cdr(From)) =:= al_car(al_cdr(To)))) of
+                                                                            true -> xao_verify_one_step_ctx_eff(
+                                                                                al_nth(2, From),
+                                                                                al_nth(2, To),
+                                                                                RuleName,
+                                                                                Dir,
+                                                                                LawMap,
+                                                                                ImpureFns,
+                                                                                Shadow,
+                                                                                IntVars,
+                                                                                Tctx
+                                                                            );
+                                                                            false -> D_1 = xao_find_single_diff_prefix(al_cdr(From), al_cdr(To), IntVars, nil),
+                                                                            case (not (D_1 =:= nil orelse D_1 =:= [])) of
+                                                                                true ->
+                                                                                    begin
+                                                                                        Rec = al_cdr(D_1),
+                                                                                        xao_verify_one_step_ctx_eff(
+                                                                                            al_at(Rec, 0),
+                                                                                            al_at(Rec, 1),
+                                                                                            RuleName,
+                                                                                            Dir,
+                                                                                            LawMap,
+                                                                                            ImpureFns,
+                                                                                            Shadow,
+                                                                                            al_at(Rec, 2),
+                                                                                            Tctx
+                                                                                        )
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end

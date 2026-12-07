@@ -574,7 +574,7 @@ xa_be_x64_emit_entry_params(AirFn, RaRes, LocMap, Vmap, Fr, Target, CloSelfVids,
     HasExtraP = al_nth(2, Sp),
     Movs = case (RegPairs =:= nil orelse RegPairs =:= []) of
         true -> nil;
-        false -> xa_air_ra_resolve_parcopy(RegPairs, "r11")
+        false -> xa_be_x64_resolve_parcopy_fr(RegPairs, Fr)
     end,
     case ((is_list(Movs) andalso Movs =/= []) andalso (al_car(Movs) =:= err)) of
         true -> error(("Entry parcopy error: " ++ al_nth(1, Movs)));
@@ -3601,7 +3601,7 @@ xa_be_x64_emit_fixed_args_setup(Args, ExtraPairs, Valtbl, LocMap, Vmap, Fr, Data
     St1 = xa_be_x64_store_extra_call_args(Extras, NQwords, LocMap, Vmap, Fr, DataMap, St),
     Movs = case (RegPairs =:= nil orelse RegPairs =:= []) of
         true -> nil;
-        false -> xa_air_ra_resolve_parcopy(RegPairs, "r11")
+        false -> xa_be_x64_resolve_parcopy_fr(RegPairs, Fr)
     end,
     case ((is_list(Movs) andalso Movs =/= []) andalso (al_car(Movs) =:= err)) of
         true -> error(("Call parcopy error: " ++ al_nth(1, Movs)));
@@ -3864,7 +3864,7 @@ xa_be_x64_emit_recv_results(Dsts, LocMap, Vmap, Fr, St) ->
             FpPairs = al_nth(3, Sp),
             FpMovs = case (FpPairs =:= nil orelse FpPairs =:= []) of
                 true -> nil;
-                false -> xa_air_ra_resolve_parcopy(FpPairs, "r11")
+                false -> xa_be_x64_resolve_parcopy_fr(FpPairs, Fr)
             end,
             St1 = case ((is_list(FpMovs) andalso FpMovs =/= []) andalso (al_car(FpMovs) =:= err)) of
                 true -> error(("Recv FP parcopy error: " ++ al_nth(1, FpMovs)));
@@ -3921,7 +3921,7 @@ xa_be_x64_emit_recv_exact(Dsts, LocMap, Vmap, Fr, St) ->
     FpPairs = al_nth(3, Sp),
     FpMovs = case (FpPairs =:= nil orelse FpPairs =:= []) of
         true -> nil;
-        false -> xa_air_ra_resolve_parcopy(FpPairs, "r11")
+        false -> xa_be_x64_resolve_parcopy_fr(FpPairs, Fr)
     end,
     St1 = case ((is_list(FpMovs) andalso FpMovs =/= []) andalso (al_car(FpMovs) =:= err)) of
         true -> error(("Recv FP parcopy error: " ++ al_nth(1, FpMovs)));
@@ -4541,7 +4541,7 @@ xa_be_x64_emit_c_reg_args(Items, Win64P, Nfixed, LocMap, Vmap, Fr, DataMap, St) 
     ImmRegs = al_cdr(Sp),
     Movs = case (RegPairs =:= nil orelse RegPairs =:= []) of
         true -> nil;
-        false -> xa_air_ra_resolve_parcopy(RegPairs, "r11")
+        false -> xa_be_x64_resolve_parcopy_fr(RegPairs, Fr)
     end,
     case ((is_list(Movs) andalso Movs =/= []) andalso (al_car(Movs) =:= err)) of
         true -> error(("C-ABI call parcopy error: " ++ al_nth(1, Movs)));

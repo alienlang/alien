@@ -523,6 +523,34 @@
       "HTTP Host reuse only for byte-identical minimal heads")
     (expect-closed fd)))
 
+;; Exercise exact-head hits, framing misses and the request cap on the same connection.
+(def- test-http-request-reuse ((p i64)) -> bool !io
+  (let* ((fd (connect p))
+         (head "HEAD /same?x=1 HTTP/1.1\r\nHost: a.example\r\n\r\n")
+         (one (response 200 "/same|x=1|a.example|" t t)))
+    (send-wire fd head)
+    (expect-wire fd one "prime request reuse")
+    (send-wire fd head)
+    (expect-wire fd one "repeat HEAD still omits the body")
+    (send-wire fd (cat "GET /same?x=2 HTTP/1.1\r\nHost: b.example\r\nContent-Length: 1\r\n\r\nz" head))
+    (expect-wire fd (cat (response 200 "/same|x=2|b.example|z" t nil)
+                      one) "framed miss and ordered pipelined HEAD")
+    (send-wire fd head)
+    (expect-wire fd (response 200 "/same|x=1|a.example|" nil t) "cached HEAD still enforces the cap")
+    (expect-closed fd)))
+
+;; Use a short keep-alive cap and expose request fields that must not come from a stale memo.
+(def- test-http-reuse () -> bool (!io !fs-ro !actors)
+  (let ((opts (srv/make-webserveropts 1 5 5000 5000 5000 1024 (wt/default-socket-budget) (map))))
+    (match (srv/web-server-start-opts 0
+             (lambda ((rq wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+               (wt/resp-text 200 (cat (wt/webreq-path rq) "|" (wt/webreq-raw-query rq) "|" (wt/webreq-authority rq) "|"
+                 (match (wt/webreq-body rq) ((wt/ReqBytes b) b) (_ ""))))) opts)
+      ((res/Err e) (error e))
+      ((res/Ok server)
+       (test-http-request-reuse (srv/web-server-port server))
+       (srv/web-server-stop server)))))
+
 ;; Run the streamed-HTML and Host reuse cases against one live listener.
 (def- test-http-stream-host () -> bool (!io !fs-ro !actors)
   (let ((hh (list (cons "content-type" "text/html; charset=utf-8"))))
@@ -542,6 +570,7 @@
   (test-http-hdr-cache)
   (test-http-bad-status)
   (test-http-stream-host)
+  (test-http-reuse)
   (test-alnr)
   (print "PASS: HTTP/1.1 and ALNR buffered pipelines")
   0)

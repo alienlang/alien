@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -487,7 +489,7 @@ def xa_be_x64_emit_entry_params(air_fn, ra_res, loc_map, vmap, fr, target, clo_s
     reg_pairs = xa_append_fast(nth(0, sp), clo_pairs)
     extras = nth(1, sp)
     has_extra_p = nth(2, sp)
-    movs = (None if (reg_pairs is None) else xa_air_ra_resolve_parcopy(reg_pairs, "r11"))
+    movs = (None if (reg_pairs is None) else xa_be_x64_resolve_parcopy_fr(reg_pairs, fr))
     if (pairp(movs) and al_eq(head(movs), sym("err"))):
         raise RuntimeError(("Entry parcopy error: " + nth(1, movs)))
     else:
@@ -3115,7 +3117,7 @@ def xa_be_x64_emit_fixed_args_setup(args, extra_pairs, valtbl, loc_map, vmap, fr
     extras = nth(2, sp)
     n_qwords = nth(3, sp)
     st1 = xa_be_x64_store_extra_call_args(extras, n_qwords, loc_map, vmap, fr, data_map, st)
-    movs = (None if (reg_pairs is None) else xa_air_ra_resolve_parcopy(reg_pairs, "r11"))
+    movs = (None if (reg_pairs is None) else xa_be_x64_resolve_parcopy_fr(reg_pairs, fr))
     if (pairp(movs) and al_eq(head(movs), sym("err"))):
         raise RuntimeError(("Call parcopy error: " + nth(1, movs)))
     else:
@@ -3356,7 +3358,7 @@ def xa_be_x64_emit_recv_results(dsts, loc_map, vmap, fr, st):
         gpr_xl = nth(1, sp)
         gpr_live = nth(2, sp)
         fp_pairs = nth(3, sp)
-        fp_movs = (None if (fp_pairs is None) else xa_air_ra_resolve_parcopy(fp_pairs, "r11"))
+        fp_movs = (None if (fp_pairs is None) else xa_be_x64_resolve_parcopy_fr(fp_pairs, fr))
         st1 = (
             raise_err(("Recv FP parcopy error: " + nth(1, fp_movs)))
             if (pairp(fp_movs) and al_eq(head(fp_movs), sym("err")))
@@ -3408,7 +3410,7 @@ def xa_be_x64_emit_recv_exact(dsts, loc_map, vmap, fr, st):
     gpr_xl = nth(1, sp)
     gpr_live = nth(2, sp)
     fp_pairs = nth(3, sp)
-    fp_movs = (None if (fp_pairs is None) else xa_air_ra_resolve_parcopy(fp_pairs, "r11"))
+    fp_movs = (None if (fp_pairs is None) else xa_be_x64_resolve_parcopy_fr(fp_pairs, fr))
     st1 = (
         raise_err(("Recv FP parcopy error: " + nth(1, fp_movs)))
         if (pairp(fp_movs) and al_eq(head(fp_movs), sym("err")))
@@ -3909,7 +3911,7 @@ def xa_be_x64_emit_c_reg_args(items, win64_p, nfixed, loc_map, vmap, fr, data_ma
     sp = xa_be_x64_split_c_reg_args(items, win64_p, vmap, loc_map, None, None)
     reg_pairs = head(sp)
     imm_regs = tail(sp)
-    movs = (None if (reg_pairs is None) else xa_air_ra_resolve_parcopy(reg_pairs, "r11"))
+    movs = (None if (reg_pairs is None) else xa_be_x64_resolve_parcopy_fr(reg_pairs, fr))
     if (pairp(movs) and al_eq(head(movs), sym("err"))):
         raise RuntimeError(("C-ABI call parcopy error: " + nth(1, movs)))
     else:

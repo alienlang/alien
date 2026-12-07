@@ -1393,7 +1393,7 @@ fn xa_acr_reactor_core_sigs() -> Val {
         vec!["rt_acr_reactor_fdsh_ptr", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_reactor_lock_home", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_reactor_claim_fallback", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_rehome", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_reactor_rehome", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_reactor_lock_route", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_reactor_pack_ev", vec!["i64", "i64", "i64"], None],
         vec!["rt_acr_reactor_fdwt_ptr", vec!["i64"], vec!["i64"]],

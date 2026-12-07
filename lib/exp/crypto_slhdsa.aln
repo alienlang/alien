@@ -2,7 +2,8 @@
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), lattice-free post-quantum digital signatures reusing
 ;;; exp.crypto_sha3 (SHAKE256) and exp.crypto (SHA-256 / HMAC-SHA-256). Supports SLH-DSA-SHAKE-128f,
-;;; SLH-DSA-SHAKE-128s, and SLH-DSA-SHA2-128f with FIPS 205 pure context framing M' = 0x00 || len(ctx) || ctx || M.
+;;; SLH-DSA-SHAKE-128s, SLH-DSA-SHA2-128f and SLH-DSA-SHA2-128s with FIPS 205 pure context framing
+;;; M' = 0x00 || len(ctx) || ctx || M.
 ;;; Randomness is always an explicit argument: callers supply SK.seed, SK.prf, PK.seed and optional addrnd.
 
 (module exp.crypto_slhdsa
@@ -10,12 +11,13 @@
   (import exp.crypto :as c)
   (import exp.crypto_sha3 :as sha3)
   (export SlhParams SlhKeys slhkeys-pk slhkeys-sk
-          slh-params-shake-128f slh-params-shake-128s slh-params-sha2-128f
+          slh-params-shake-128f slh-params-shake-128s slh-params-sha2-128f slh-params-sha2-128s
           slh-keygen-internal slh-sign-internal slh-verify-internal
           slh-sign slh-verify
           slh-shake-128f-keygen slh-shake-128f-sign slh-shake-128f-verify
           slh-shake-128s-keygen slh-shake-128s-sign slh-shake-128s-verify
-          slh-sha2-128f-keygen slh-sha2-128f-sign slh-sha2-128f-verify)
+          slh-sha2-128f-keygen slh-sha2-128f-sign slh-sha2-128f-verify
+          slh-sha2-128s-keygen slh-sha2-128s-sign slh-sha2-128s-verify)
 
   ;; FIPS 205 parameter set record for Category 1 (n = 16, w = 16, len = 35).
   (struct SlhParams
@@ -40,6 +42,10 @@
   ;; SLH-DSA-SHA2-128f: n=16, h=66, d=22, h'=3, a=6, k=33, m=34, sig=17088 bytes (SHA-256 instantiation).
   (def slh-params-sha2-128f () -> SlhParams
     (make-slhparams "SLH-DSA-SHA2-128f" 16 66 22 3 6 33 34 25 8 1 17088 t))
+
+  ;; SLH-DSA-SHA2-128s: n=16, h=63, d=7, h'=9, a=12, k=14, m=30, sig=7856 bytes (SHA-256 instantiation).
+  (def slh-params-sha2-128s () -> SlhParams
+    (make-slhparams "SLH-DSA-SHA2-128s" 16 63 7 9 12 14 30 21 7 2 7856 t))
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Byte, integer and ADRS helpers
@@ -566,4 +572,16 @@
 
   ;; Verify an SLH-DSA-SHA2-128f signature over msg and context ctx.
   (def slh-sha2-128f-verify ((msg str) (sig str) (ctx str) (pk str)) -> bool
-    (slh-verify (slh-params-sha2-128f) msg sig ctx pk)))
+    (slh-verify (slh-params-sha2-128f) msg sig ctx pk))
+
+  ;; Generate an SLH-DSA-SHA2-128s key pair from 16-byte SK.seed, SK.prf and PK.seed.
+  (def slh-sha2-128s-keygen ((sk-seed str) (sk-prf str) (pk-seed str)) -> (res/Result SlhKeys str)
+    (slh-keygen-internal (slh-params-sha2-128s) sk-seed sk-prf pk-seed))
+
+  ;; Sign msg with context ctx under SLH-DSA-SHA2-128s (empty addrnd for deterministic signing).
+  (def slh-sha2-128s-sign ((msg str) (ctx str) (sk str) (addrnd str)) -> (res/Result str str)
+    (slh-sign (slh-params-sha2-128s) msg ctx sk addrnd))
+
+  ;; Verify an SLH-DSA-SHA2-128s signature over msg and context ctx.
+  (def slh-sha2-128s-verify ((msg str) (sig str) (ctx str) (pk str)) -> bool
+    (slh-verify (slh-params-sha2-128s) msg sig ctx pk)))

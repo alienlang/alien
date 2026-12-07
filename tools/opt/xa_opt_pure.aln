@@ -373,10 +373,11 @@
        acc
        (cons pat acc)))
     ((pairp pat)
-     (if (and (symbolp (car pat))
-              (or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)))
-       acc
-       (xao-collect-match-pat-vars-list (cdr pat) acc)))
+     (cond
+       ((and (symbolp (car pat)) (or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit))) acc)
+       ((xao-t18-ty-pat-p pat) (if (and (pairp (cdr pat)) (pairp (cddr pat))) (xao-collect-match-subpat-vars (cadr pat) acc) acc))
+       ((xao-t18-rec-pat-p pat) (xao-t18-collect-rec-pat-vars (cdr pat) acc))
+       (t (xao-collect-match-pat-vars-list (cdr pat) acc))))
     (t acc)))
 
 ;; Collect bound pattern variables across a proper or dotted list of sub-patterns.
@@ -2229,7 +2230,7 @@
              (xao-valid-match-clauses-p (cdr clauses))))
          nil)))))
 
-;; Push match guards and bodies onto the purity worklist with pattern-bound variables shadowed.
+;; Push match defaults (in outer scope), guards, and bodies onto the purity worklist with pattern-bound variables shadowed.
 (def xao-push-match-clauses-sh (clauses sh stk)
   (if (null clauses)
     stk
@@ -2237,7 +2238,8 @@
       (bind (pat has-g guard body _wkw) (xao-split-match-clause cl)
         (let* ((pvars (xao-collect-match-pat-vars pat nil))
                (csh (xao-shadow-add-syms pvars sh))
-               (stk1 (xao-push-exprs-sh body csh stk))
+               (stk0 (xao-t18-push-pat-dflts-sh pat sh stk))
+               (stk1 (xao-push-exprs-sh body csh stk0))
                (stk2 (if has-g (cons (cons guard csh) stk1) stk1)))
           (xao-push-match-clauses-sh (cdr clauses) sh stk2))))))
 
@@ -2307,6 +2309,12 @@
                       (stk1 (xao-push-match-clauses-sh (cddr expr) sh rem)))
                  (xao-pure-expr-loop-ctx (cons (cons scrut sh) stk1) impure-fns tctx))
                nil))
+            ((or (eq hd 'if-some) (eq hd 'when-some))
+             (let ((r (xao-t18-push-some-sh expr sh rem tctx)))
+               (if (null r) nil (xao-pure-expr-loop-ctx (cdr r) impure-fns tctx))))
+            ((or (eq hd 'if-match) (eq hd 'when-match))
+             (let ((r (xao-t18-push-ifmatch-sh expr sh rem)))
+               (if (null r) nil (xao-pure-expr-loop-ctx (cdr r) impure-fns tctx))))
             ((or (eq hd 'if) (eq hd 'and) (eq hd 'or) (eq hd 'progn) (eq hd 'with-arena))
              (if (xao-proper-list-p (cdr expr))
                (xao-pure-expr-loop-ctx (xao-push-exprs-sh (cdr expr) sh rem) impure-fns tctx)

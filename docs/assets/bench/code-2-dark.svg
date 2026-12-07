@@ -8,17 +8,17 @@
   <text x="16.0" y="58.0" font-size="10.3" font-weight="600" fill="#94a3b8">Erlang (BEAM OTP 26)</text>
   <text x="370.0" y="58.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#f0f6fc">38.0 KB</text>
   <rect x="16.0" y="63.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="63.5" width="35.4" height="9.5" rx="3" fill="#f472b6"/>
+  <rect x="16.0" y="63.5" width="35.0" height="9.5" rx="3" fill="#f472b6"/>
   <text x="16.0" y="86.0" font-size="10.3" font-weight="600" fill="#94a3b8">C -O2 (dynamic, 1 lib)</text>
   <text x="370.0" y="86.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#f0f6fc">65.7 KB</text>
   <rect x="16.0" y="91.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="91.5" width="61.1" height="9.5" rx="3" fill="#94a3b8"/>
+  <rect x="16.0" y="91.5" width="60.5" height="9.5" rx="3" fill="#94a3b8"/>
   <text x="16.0" y="114.0" font-size="10.3" font-weight="700" fill="#f0f6fc">Alien -O1 (static, 0 libc)</text>
   <text x="370.0" y="114.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#2dd4bf">354.7 KB</text>
   <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
-  <rect x="16.0" y="119.5" width="329.8" height="9.5" rx="3" fill="#2dd4bf"/>
+  <rect x="16.0" y="119.5" width="326.5" height="9.5" rx="3" fill="#2dd4bf"/>
   <text x="16.0" y="142.0" font-size="10.3" font-weight="700" fill="#f0f6fc">Alien -O2 (static, 0 libc)</text>
-  <text x="370.0" y="142.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#2dd4bf">380.7 KB</text>
+  <text x="370.0" y="142.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#2dd4bf">384.5 KB</text>
   <rect x="16.0" y="147.5" width="354.0" height="9.5" rx="3" fill="#21262d"/>
   <rect x="16.0" y="147.5" width="354.0" height="9.5" rx="3" fill="#5eead4"/>
   <text x="16.0" y="170.0" font-size="10.3" font-weight="600" fill="#94a3b8">Go (go1.27.3, dynamic, 1 lib)</text>

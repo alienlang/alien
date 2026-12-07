@@ -567,7 +567,7 @@ export function xaBeX64EmitEntryParams(airFn: unknown, raRes: unknown, locMap: u
   const regPairs = xaAppendFast(nth(0n, sp), cloPairs);
   const extras = nth(1n, sp);
   const hasExtraP = nth(2n, sp);
-  const movs = ((regPairs === null) ? null : xaAirRaResolveParcopy(regPairs, "r11"));
+  const movs = ((regPairs === null) ? null : xaBeX64ResolveParcopyFr(regPairs, fr));
   if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
     throw new Error(("Entry parcopy error: " + nth(1n, movs)));
   } else {
@@ -2802,7 +2802,7 @@ export function xaBeX64EmitFixedArgsSetup(args: unknown, extraPairs: unknown, va
   const extras = nth(2n, sp);
   const nQwords = nth(3n, sp);
   const st1 = xaBeX64StoreExtraCallArgs(extras, nQwords, locMap, vmap, fr, dataMap, st);
-  const movs = ((regPairs === null) ? null : xaAirRaResolveParcopy(regPairs, "r11"));
+  const movs = ((regPairs === null) ? null : xaBeX64ResolveParcopyFr(regPairs, fr));
   if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
     throw new Error(("Call parcopy error: " + nth(1n, movs)));
   } else {
@@ -3058,7 +3058,7 @@ export function xaBeX64EmitRecvResults(dsts: unknown, locMap: unknown, vmap: unk
     const gprXl = nth(1n, sp);
     const gprLive = nth(2n, sp);
     const fpPairs = nth(3n, sp);
-    const fpMovs = ((fpPairs === null) ? null : xaAirRaResolveParcopy(fpPairs, "r11"));
+    const fpMovs = ((fpPairs === null) ? null : xaBeX64ResolveParcopyFr(fpPairs, fr));
     const st1 = (
       (pairp(fpMovs) && al_eq(head(fpMovs), sym("err")))
         ? (() => { throw new Error(("Recv FP parcopy error: " + nth(1n, fpMovs))); })()
@@ -3124,7 +3124,7 @@ export function xaBeX64EmitRecvExact(dsts: unknown, locMap: unknown, vmap: unkno
   const gprXl = nth(1n, sp);
   const gprLive = nth(2n, sp);
   const fpPairs = nth(3n, sp);
-  const fpMovs = ((fpPairs === null) ? null : xaAirRaResolveParcopy(fpPairs, "r11"));
+  const fpMovs = ((fpPairs === null) ? null : xaBeX64ResolveParcopyFr(fpPairs, fr));
   const st1 = (
     (pairp(fpMovs) && al_eq(head(fpMovs), sym("err")))
       ? (() => { throw new Error(("Recv FP parcopy error: " + nth(1n, fpMovs))); })()
@@ -3675,7 +3675,7 @@ export function xaBeX64EmitCRegArgs(items: unknown, win64P: unknown, nfixed: unk
   const sp = xaBeX64SplitCRegArgs(items, win64P, vmap, locMap, null, null);
   const regPairs = head(sp);
   const immRegs = tail(sp);
-  const movs = ((regPairs === null) ? null : xaAirRaResolveParcopy(regPairs, "r11"));
+  const movs = ((regPairs === null) ? null : xaBeX64ResolveParcopyFr(regPairs, fr));
   if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
     throw new Error(("C-ABI call parcopy error: " + nth(1n, movs)));
   } else {

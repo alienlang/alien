@@ -1679,6 +1679,42 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64Dproc2Word(1321220096, a1, a2, a3)
 	case alSym("v-ins-s"):
 		return xaBeA64VCopyWord(1308630016, 32, a1, a2, a3)
+	case alSym("v-sha512h"):
+		return xaBeA64Dproc2Word(3462430720, a1, a2, a3)
+	case alSym("v-sha512h2"):
+		return xaBeA64Dproc2Word(3462431744, a1, a2, a3)
+	case alSym("v-sha512su1"):
+		return xaBeA64Dproc2Word(3462432768, a1, a2, a3)
+	case alSym("v-sha512su0"):
+		return xaBeA64Dproc2Word(3468722176, a1, a2, 0)
+	case alSym("v-rev64"):
+		return xaBeA64Dproc2Word(1310722048, a1, a2, 0)
+	case alSym("v-rev32-h"):
+		return xaBeA64Dproc2Word(1851787264, a1, a2, 0)
+	case alSym("v-shl-s4"):
+		return xaBeA64Dproc2Word(
+			(1325421568 | alWrap(alShl((32 + xaBeA64ChkU(a3, 31, "shl imm")), 16))),
+			a1,
+			a2,
+			0,
+		)
+	case alSym("v-sri-s4"):
+		return xaBeA64Dproc2Word(
+			(1862288384 | alWrap(alShl((64 - xaBeA64ChkU(a3, 32, "sri imm")), 16))),
+			a1,
+			a2,
+			0,
+		)
+	case alSym("v-zip1-s4"):
+		return xaBeA64Dproc2Word(1317025792, a1, a2, a3)
+	case alSym("v-zip2-s4"):
+		return xaBeA64Dproc2Word(1317042176, a1, a2, a3)
+	case alSym("v-zip2-d"):
+		return xaBeA64Dproc2Word(1321236480, a1, a2, a3)
+	case alSym("adcs"):
+		return xaBeA64Dproc2Word(3120562176, a1, a2, a3)
+	case alSym("adc"):
+		return xaBeA64Dproc2Word(2583691264, a1, a2, a3)
 	default:
 		panic(alCat("Unknown AArch64 opcode: ", alStr(op)))
 	}

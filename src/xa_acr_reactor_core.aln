@@ -79,7 +79,7 @@
     ;; a green actor's first wait homed it round-robin. Return 3 if the caller must retire
     ;; the old ring outside the lock before retrying. This routing means
     ;; connections accepted (and spawned) on one worker start out spread evenly and stay put.
-    (routine "rt_acr_reactor_rehome" ((sp i64) (fd i64) (hp i64) (cell i64) (want i64)) -> (i64)
+    (routine "rt_acr_reactor_rehome" ((sp i64) (fd i64) (hp i64) (cell i64) (want i64) (local_p i64)) -> (i64)
       (attrs noguard)
       (let ((base i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)))
         (if (or (== base 0) (> want (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))) (ret 0))
@@ -108,7 +108,7 @@
           (if (!= wt 0) (progn (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 65536 want)) (ret 1)))
           (if (== (and st 128) 0)
             (let ((nws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
-              (if (or (== want 0) (<= nws 1))
+              (if (or (== want 0) (<= nws 1) (!= local_p 0))
                 (progn (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 65536 want)) (ret 1)))
               (store-rel i64 (i64->ptr hp) 0
                 (+ (urem (xadd i64 (i64->ptr (sym-addr "acr_reactor_home_rr")) 0 1) nws) 1))
@@ -144,9 +144,11 @@
   '(
     ;; Route and lock fd's shard for a wait (homing an unrouted fd first) and return it with its lock held.
     ;; An owned-handle wait (persist != 0) re-homes fd onto the caller's worker shard first when possible.
-    ;; A green actor's first wait on an unrouted fd claims a worker shard round-robin, as rt_acr_reactor_rehome
-    ;; homes one, not the caller's: the connections one acceptor spawns all start on its worker, and homing each
-    ;; there would leave every other worker's poller idle (keep-alive HTTP lost about a fifth of its throughput).
+    ;; A green actor's first wait on an unrouted fd claims a worker shard round-robin (persist == 1), as
+    ;; rt_acr_reactor_rehome homes one, not the caller's: the connections one acceptor spawns all start on its
+    ;; worker, and homing each there would leave every other worker's poller idle (keep-alive HTTP lost about a
+    ;; fifth of its throughput). persist == 2 requests local-worker first-homing for single-issuer io_uring
+    ;; write paths so unrouted sockets run on the caller's ring while already-routed sockets keep their home.
     (routine "rt_acr_reactor_lock_route" ((fd i64) (persist i64)) -> (i64)
       (attrs noguard)
       (let ((hp i64 (call "rt_acr_reactor_fdsh_ptr" fd))
@@ -154,7 +156,7 @@
             (moves i64 0))
         (if (and (!= cw 0) (!= hp 0) (== (load-acq i64 (i64->ptr hp) 0) 0))
           (let* ((nws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))
-                 (want i64 (if (> nws 1)
+                 (want i64 (if (and (> nws 1) (!= persist 2))
                              (+ (urem (xadd i64 (i64->ptr (sym-addr "acr_reactor_home_rr")) 0 1) nws) 1)
                              (+ (load i64 (i64->ptr cw) 72) 1)))
                  (shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)))
@@ -181,7 +183,7 @@
                       (if (and (== tag 1) (!= workers 0)
                                (== (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0) 1)
                                (== (load-acq i64 (i64->ptr workers) 176) 0))
-                        (let ((rh i64 (call "rt_acr_reactor_rehome" sp fd hp cell 0)))
+                        (let ((rh i64 (call "rt_acr_reactor_rehome" sp fd hp cell 0 0)))
                           (if (!= rh 0)
                             (progn
                               (call-void "rt_spin_unlock" sp)
@@ -194,7 +196,7 @@
                         (if (!= cell tag) (store-rel i64 (i64->ptr hp) 0 tag))
                         (ret sp)))
                     ;; A fresh round-robin home is final for this wait (moves = 2).
-                    (let ((rh i64 (call "rt_acr_reactor_rehome" sp fd hp cell want)))
+                    (let ((rh i64 (call "rt_acr_reactor_rehome" sp fd hp cell want (if (== persist 2) 1 0))))
                       (if (== rh 0) (ret sp))
                       (if (== rh 3)
                         (progn

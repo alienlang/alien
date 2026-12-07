@@ -17,15 +17,15 @@
 ;;; Section 1: surface parsing and validation
 ;;; ---------------------------------------------------------------------------
 
-;; Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
+;; Lowercased head name of a record type form (`"record"`, `"!record"` or the Wave-T18 borrow `"&record"`), else nil, so callers can test a raw
 ;; annotation without parsing it.
 (def xa-rec-head-name (typ)
   (if (and (pairp typ) (symbolp (car typ)) (not (null (car typ))))
     (let ((s (string-downcase (str (car typ)))))
-      (if (or (equal s "record") (equal s "!record")) s nil))
+      (if (or (equal s "record") (equal s "!record") (equal s "&record")) s nil))
     nil))
 
-;; True when a raw type annotation is a `(record ...)` or `(!record ...)` form.
+;; True when a raw type annotation is a `(record ...)`, `(!record ...)` or `(&record ...)` form.
 (def xa-rec-type-p (typ)
   (not (null (xa-rec-head-name typ))))
 

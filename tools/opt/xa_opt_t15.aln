@@ -498,14 +498,21 @@
      (let ((s (xao-bind-var-sym (car bs))))
        (xao-t15-let-binders (cdr bs) (if (xao-non-nil-sym-p s) (put shadow s t) shadow))))))
 
-;; Every symbol of a `match` pattern, entered as `'type`: it shadows a builtin of that name but is never trusted as
-;; a bound, already-evaluated variable (a pattern also holds constructor names and literals).
+;; Every symbol bound by a `match` pattern (including record puns and default binders), entered as `'type`:
+;; it shadows a builtin of that name without trusting it as a value.
 (def- xao-t15-pat-syms (p shadow)
-  (cond
-    ((and (pairp p) (eq (car p) 'quote)) shadow)
-    ((pairp p) (xao-t15-pat-syms (cdr p) (xao-t15-pat-syms (car p) shadow)))
-    ((and (xao-non-nil-sym-p p) (not (eq p t))) (put shadow p 'type))
-    (t shadow)))
+  (xao-t15-add-type-syms (xao-collect-match-pat-vars p nil) shadow))
+
+;; Marks a list of bound symbols as `'type` in `shadow` for the literal-get pass.
+(def- xao-t15-add-type-syms (vs shadow)
+  (if (null vs) shadow (xao-t15-add-type-syms (cdr vs) (put shadow (car vs) 'type))))
+
+;; Marks bound pattern symbols across all clauses of a `match` as `'type` in `shadow`.
+(def- xao-t15-cls-pat-syms (cls shadow)
+  (if (not (pairp cls))
+    shadow
+    (let ((cl (car cls)))
+      (xao-t15-cls-pat-syms (cdr cls) (if (pairp cl) (xao-t15-pat-syms (car cl) shadow) shadow)))))
 
 ;; Names a binding form introduces for its body (let binders, lambda / bind / mv-let parameters, match pattern
 ;; symbols), or nil for any other form.
@@ -514,7 +521,7 @@
     ((not (and (pairp e) (pairp (cdr e)))) nil)
     ((member (car e) '(let let* par-let)) (xao-t15-let-names (cadr e) nil))
     ((member (car e) '(lambda bind mv-let)) (xao-t15-param-names (cadr e) nil))
-    ((eq (car e) 'match) (map-keys (xao-t15-pat-syms (cddr e) (map))))
+    ((eq (car e) 'match) (map-keys (xao-t15-cls-pat-syms (cddr e) (map))))
     (t nil)))
 
 ;; Binder names of a let binding list.
@@ -614,13 +621,13 @@
     ((not (and (pairp e) (pairp (cdr e)))) shadow)
     ((member (car e) '(let let* par-let)) (xao-t15-let-binders (cadr e) shadow))
     ((member (car e) '(lambda bind mv-let)) (if (xao-proper-list-p (cadr e)) (xao-shadow-add-params (cadr e) shadow) shadow))
-    ((eq (car e) 'match) (xao-t15-pat-syms (cddr e) shadow))
+    ((eq (car e) 'match) (xao-t15-cls-pat-syms (cddr e) shadow))
     (t shadow)))
 
 ;; Heads whose subforms the literal-get rewriter never enters.
 (def xao-t15-lg-opaque-head-p (h) -> bool
   (and (symbolp h)
-       (not (null (member h '(quote quasiquote unquote unquote-splicing ->> module import defvar defmacro recv-match))))))
+       (not (null (member h '(quote quasiquote unquote unquote-splicing ->> module import defvar defmacro recv-match if-some when-some if-match when-match))))))
 
 ;; Apply the literal-get law to a def body (a list of forms), returning `(new-body . count)`. The law is disabled
 ;; outright when any law builtin is shadowed at the def's scope (a parameter or a top-level definition).

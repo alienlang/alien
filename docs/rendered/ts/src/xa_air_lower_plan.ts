@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 156 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2853,7 +2853,7 @@ export function xaAirLUniqParamMap(kst: unknown, env: unknown, acc: unknown): un
 
 /**
  * Explicit-stack walk behind xa-air-l-uniq-expr-base over `(expr . shadow)` items; `shadow` maps each name a walked
- * `let`/`let*` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
+ * `let`/`let*`/`mv-let` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
  * with no unique kind, or a second kind, fails the walk with nil, and a diverging leaf (`error`) adds no kind.
  */
 export function xaAirLUniqWalk(stk: unknown, acc: unknown, env: unknown, st: unknown): unknown {
@@ -2910,9 +2910,10 @@ export function xaAirLUniqSymSh(e: unknown, sh: unknown, env: unknown, st: unkno
 }
 
 /**
- * Step for a call form `(hn . args)`: a join yields its value arms, `__xa_uniq` its initializer (a contract `cc-borrow`
- * read is shared), `return-val` diverges, a local head yields no kind and a module function head its `!T` return kind,
- * else the builtin step.
+ * Step for a call form `(hn . args)`: a join yields its value arms (a two-armed `if`, which falls through to a shared
+ * nil, yields none), `__xa_uniq` its initializer (a contract `cc-borrow` read, or the nil-based marker of a typed match,
+ * whose third slot is not `cc-borrow`, is entered or refused accordingly), `return-val` diverges, a local head yields no
+ * kind and a module function head its `!T` return kind, else the builtin step.
  */
 export function xaAirLUniqFormStep(hn: unknown, args: unknown, sh: unknown, env: unknown, st: unknown): unknown {
   const argc = xaListLen(args);
@@ -2938,6 +2939,8 @@ export function xaAirLUniqFormStep(hn: unknown, args: unknown, sh: unknown, env:
     }
   } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
     return xaAirLUniqLetArm(args, sh, st);
+  } else if (al_equal(hn, "mv-let")) {
+    return xaAirLUniqMvletArm(args, sh);
   } else if (al_equal(hn, "__xa_uniq")) {
     if (((argc >= 2n) && (!((argc >= 3n) && al_eq(nth(2n, args), sym("cc-borrow")))))) {
       return [cons(nth(1n, args), sh)];
@@ -2955,7 +2958,10 @@ export function xaAirLUniqFormStep(hn: unknown, args: unknown, sh: unknown, env:
   }
 }
 
-/** Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error`, or nil. */
+/**
+ * Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error` (also its
+ * `__xa_b_error` alias, the `match` fallthrough), or nil.
+ */
 export function xaAirLUniqBiStep(bn: unknown, args: unknown, argc: unknown, sh: unknown, env: unknown, st: unknown): unknown {
   const fp = xaAirLUniqFreshBase(bn, argc);
   const ui = ((fp === null) ? xaAirLUniqUpdIdx(bn, argc) : -1n);
@@ -3039,6 +3045,37 @@ export function xaAirLUniqLetArm(args: unknown, sh: unknown, st: unknown): unkno
     }
   } else {
     return null;
+  }
+}
+
+/**
+ * Last body form of a walked `mv-let` as one arm whose shadow adds its binders as plain names (the uniqueness checker
+ * binds them shared), else nil for a malformed form or an empty body.
+ */
+export function xaAirLUniqMvletArm(args: unknown, sh: unknown): unknown {
+  if ((pairp(args) &&
+    pairp(tail(args)) &&
+    pairp(tail(tail(args))) &&
+    al_truthy(xaAirProperListP(head(args))))) {
+    const sh2 = xaAirLUniqPlainShadow(head(args), sh);
+    if (al_eq(sh2, sym("bad"))) {
+      return null;
+    } else {
+      return [cons(xaAirLUniqLast(tail(tail(args))), sh2)];
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Shadow map extended with symbol binders that own nothing (""), or `'bad` for a non-symbol binder. */
+export function xaAirLUniqPlainShadow(vars: unknown, sh: unknown): unknown {
+  if ((vars === null)) {
+    return sh;
+  } else if (((!symbolp(head(vars))) || (head(vars) === null))) {
+    return sym("bad");
+  } else {
+    return xaAirLUniqPlainShadow(tail(vars), xaSbPut(symbolToString(head(vars)), "", sh));
   }
 }
 

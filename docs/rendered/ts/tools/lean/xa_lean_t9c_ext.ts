@@ -1457,7 +1457,7 @@ function xalT9cCheckRetMatch(cls: unknown, stags: readonly string[], rkind: unkn
     return cons(true, true);
   } else {
     const sp = xalSplitMatchClause(head(cls));
-    if ((al_at(sp, 0n) === null)) {
+    if (((al_at(sp, 0n) === null) || al_eq(al_at(sp, 1n), sym("__xt18a_end")))) {
       return xalT9cCheckRetMatch(tail(cls), stags, rkind, tvenv, cenv, locs, amaps, tvmap, ctx, gname);
     } else {
       const ntv = xalT9cRawTagPat(al_at(sp, 1n), stags, tvenv);

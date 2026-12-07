@@ -16,7 +16,7 @@
 ;;;     stale caps cannot hit the fast path, and returns (cleared-al . Result) from release. Because the owning
 ;;;     actor is a registered reader on LeaseAuthority and fast-path hits do not extend TTL, an idle owner MUST
 ;;;     set refresh-margin-ms > 0 and run an :after tick strictly shorter than refresh-margin-ms (minus scheduling
-;;;     slack) — or release before ttl-ms — so a tick always lands in [deadline - margin, deadline] before TTL
+;;;     slack), or release before ttl-ms, so a tick always lands in [deadline - margin, deadline] before TTL
 ;;;     eviction, and MUST thread the returned AmortizedLease while discarding prior copies after error or release.
 ;;;     (If LeaseAuthority stalls >5 s and times out, a late acquire/refresh may leave an unregistered local pin
 ;;;     until TTL expiry.)
@@ -32,11 +32,33 @@
     AmortizedLease amortizedlease-ttl-ms amortizedlease-refresh-margin-ms
     amortizedlease-refreshes amortizedlease-local-hits
     amortized-lease-new amortized-lease-ensure amortized-lease-release
+    data-snapshot-rows data-commit-overwrites
     MvccStore mvcc-new mvcc-put mvcc-get-at mvcc-current-tx)
 
   (import result :as res)
+  (import exp.db.store :as db)
+  (import exp.db.types :as dt)
   (import acr_net :as net)
   (import acr_supervisor :as sup)
+
+  ;; Resolve a trusted immutable snapshot's primary-key map once for a batch of point reads.
+  ;; Missing tables return nil. This does not authorize or acquire a snapshot.
+  (def data-snapshot-rows ((snap db/DbSnap) (tid i64)) -> (? (map i64 dt/DbRow))
+    (let ((table (get (db/dbsnap-tables snap) tid)))
+      (if (null table) nil (db/tabledata-rows table))))
+
+  ;; Commit existing-row replacements to a volatile, single-writer engine; no WAL is written by this API.
+  ;; Durable callers must stage with db-txn-overwrite-batch inside their normal storage transaction.
+  (def data-commit-overwrites ((eng db/DbEngine) (tid i64) (rows (list dt/DbRow))) -> (res/Result db/DbEngine dt/DbErr)
+    (if (null rows)
+      (res/Ok eng)
+      (match (db/db-exec-txn eng
+               (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+                 (match (db/db-txn-overwrite-batch tx tid rows)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok staged) (res/Ok (cons staged t))))))
+        ((res/Err e) (res/Err e))
+        ((res/Ok committed) (res/Ok (at committed 0))))))
 
   ;; Minted tenant-scoped read handle carrying unforgeable 60-bit authority tag (make-dbreadcap unexported).
   (struct DbReadCap
@@ -587,8 +609,8 @@
   ;;      Err pairs) and amortized-lease-release, discarding all prior copies after error or release.
   ;;   3. The owning actor is a registered reader on LeaseAuthority. Because fast-path ensure hits do not
   ;;      extend TTL on the authority, an idle owner MUST configure refresh-margin-ms > 0 and call ensure on
-  ;;      an :after tick strictly shorter than refresh-margin-ms (minus scheduling slack) — or call
-  ;;      amortized-lease-release before ttl-ms elapses — so a tick always lands in [deadline - margin, deadline].
+  ;;      an :after tick strictly shorter than refresh-margin-ms (minus scheduling slack), or call
+  ;;      amortized-lease-release before ttl-ms elapses, so a tick always lands in [deadline - margin, deadline].
   ;;      (Note: if LeaseAuthority stalls >5 s and times out, clearing the local cap means a late authority
   ;;      commit can only be cleaned up by TTL expiry.)
   ;;   4. make-amortizedlease, amortizedlease-cap, and amortizedlease-owner are intentionally unexported.

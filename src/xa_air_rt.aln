@@ -396,6 +396,7 @@
   (or (equal fnm "rt_sha256_blocks_shani") (equal fnm "rt_crc32c_hw")
       (equal fnm "rt_aead_hw_probe") (equal fnm "rt_aead_aes128_ecb_hw")
       (equal fnm "rt_aead_aes128_gcm_hw") (equal fnm "rt_aead_aes256_gcm_hw") (equal fnm "rt_aead_chacha20_avx2")
+      (equal fnm "rt_sha512_hw_probe") (equal fnm "rt_sha512_blocks_hw")
       (equal fnm "rt_ffi_bmi2_probe") (equal fnm "rt_ffi_leb128_dec_bmi2")
       (equal fnm "rt_ffi_leb128_enc_bmi2")))
 
@@ -417,6 +418,8 @@
          (m (xa-sb-put "rt_aead_aes128_gcm_hw" (list "i64") m))
          (m (xa-sb-put "rt_aead_aes256_gcm_hw" (list "i64") m))
          (m (xa-sb-put "rt_aead_chacha20_avx2" (list "i64") m))
+         (m (xa-sb-put "rt_sha512_hw_probe" (list "i64") m))
+         (m (xa-sb-put "rt_sha512_blocks_hw" (list "i64") m))
          (m (xa-sb-put "rt_ffi_bmi2_probe" (list "i64") m))
          (m (xa-sb-put "rt_ffi_leb128_dec_bmi2" (list "val") m))
          (m (xa-sb-put "rt_ffi_leb128_enc_bmi2" (list "val") m))

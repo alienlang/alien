@@ -2190,7 +2190,9 @@ function xarCppRenderCond(expr, env, stbl) {
   const local = al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)));
   const args = (pairp(expr) ? tail(expr) : null);
   const n = xarProperListLen(args);
-  if ((expr === null)) {
+  if (al_truthy(xarT18PredicateP(expr))) {
+    return xarT18Expr(expr, env, stbl, "cpp");
+  } else if ((expr === null)) {
     return "false";
   } else if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
     return ("(!" + xarCppWrapRecv(xarCppRenderCond(head(args), env, stbl)) + ")");
@@ -3729,7 +3731,9 @@ function xarCppRenderBuiltinExpr(expr, env, stbl) {
 
 /** Render any Alien expression in value position to a C++20 expression string. */
 function xarCppRenderExpr(expr, env, stbl) {
-  if ((expr === null)) {
+  if (al_truthy(xarT18MarkerP(expr))) {
+    return xarT18Expr(expr, env, stbl, "cpp");
+  } else if ((expr === null)) {
     return "nullptr";
   } else if ((al_eq(expr, true) && ((xarEnvRmap(env).get("t") ?? null) === null))) {
     return "true";

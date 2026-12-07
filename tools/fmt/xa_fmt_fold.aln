@@ -378,6 +378,8 @@
            (let ((hn (xaf-sym-low (xaf-item-node (car items)))))
              (cond
                ((equal hn "quote") bound)
+               ((and (equal hn ":") (pairp (cdr items))) (xaf-bind-pat-vars (xaf-item-node (cadr items)) bound))
+               ((equal hn "record") (xaf-t18-bind-rec-pat-vars (cdr items) bound))
                (t (xaf-bind-pat-vars-items (cdr items) bound)))))))
       (t bound))))
 
@@ -2318,11 +2320,12 @@
       (xaf-bind-pat-specials-loop pat-nd
         (if (xaf-mentions-sym pat-nd name) (put bound name t) bound) (cdr names)))))
 
-;; Keep formatter-introduced special forms from capturing pattern variables.
+;; Keep formatter-introduced special forms from capturing pattern variables (including record puns).
 (def xaf-bind-pat-specials (pat-nd bound)
-  (xaf-bind-pat-specials-loop pat-nd bound '("t" "cond" "and" "or" "->>" "let*")))
+  (xaf-t18-bind-pat-pun-specials pat-nd
+    (xaf-bind-pat-specials-loop pat-nd bound '("t" "cond" "and" "or" "->>" "let*"))))
 
-;; Transform `match`/`recv-match` clause guards and bodies with pattern variables added to the bound map.
+;; Transform `match`/`recv-match` clause patterns (record/type/defaults), guards, and bodies with pattern variables bound.
 (def xaf-xform-match-cls (cls bound flags acc any-chg)
   (if (null cls)
     (values any-chg (reverse acc))
@@ -2330,30 +2333,35 @@
            (cnd (xaf-item-node ci)))
       (if (and (eq (at cnd 0) 'list) (pairp (at cnd 1)) (pairp (cdr (at cnd 1))))
         ;; Pattern vars may shadow outer vars/specials including t, cond, and, or, ->>, let*
-        (let* ((pat-nd (xaf-item-node (car (at cnd 1))))
+        (let* ((pat-it (car (at cnd 1)))
+               (pat-nd (xaf-item-node pat-it))
                (b1 (xaf-bind-pat-specials pat-nd bound))
                (b2 (if (at flags 4) (xaf-bind-pat-vars pat-nd b1) b1))
                (rest (cdr (at cnd 1))))
-          (if (and (equal (xaf-sym-low (xaf-item-node (car rest))) ":when")
-                   (pairp (cdr rest)) (pairp (cddr rest)))
-            (bind (chg1 g2) (xaf-xform-node (xaf-item-node (cadr rest)) b2 flags)
-              (bind (chg2 bd2) (xaf-xform-items (cddr rest) b2 flags)
-                (let* ((chg (or chg1 chg2))
-                       (ci2 (if chg
-                              (xaf-item-with-node ci
-                                (xaf-mk-list-node
-                                  (cons (car (at cnd 1))
-                                        (cons (car rest)
-                                              (cons (xaf-item-with-node (cadr rest) g2) bd2)))
-                                  (at cnd 2)))
-                              ci)))
-                  (xaf-xform-match-cls (cdr cls) bound flags (cons ci2 acc) (or any-chg chg)))))
-            (bind (chg bd2) (xaf-xform-items rest b2 flags)
-              (let ((ci2 (if chg
-                           (xaf-item-with-node ci
-                             (xaf-mk-list-node (cons (car (at cnd 1)) bd2) (at cnd 2)))
-                           ci)))
-                (xaf-xform-match-cls (cdr cls) bound flags (cons ci2 acc) (or any-chg chg))))))
+          (bind (pchg pat-nd2) (xaf-t18-xform-pat pat-nd bound flags)
+            (let ((pat-it2 (if pchg (xaf-item-with-node pat-it pat-nd2) pat-it)))
+              (if (and (equal (xaf-sym-low (xaf-item-node (car rest))) ":when")
+                       (pairp (cdr rest)) (pairp (cddr rest)))
+                (bind (chg1 g2)
+                  (xaf-xform-node (xaf-item-node (cadr rest)) b2 flags)
+                  (bind (chg2 bd2) (xaf-xform-items (cddr rest) b2 flags)
+                    (let* ((chg (or pchg chg1 chg2))
+                           (ci2 (if chg
+                                  (xaf-item-with-node ci
+                                    (xaf-mk-list-node
+                                      (cons pat-it2
+                                            (cons (car rest)
+                                                  (cons (xaf-item-with-node (cadr rest) g2) bd2)))
+                                      (at cnd 2)))
+                                  ci)))
+                      (xaf-xform-match-cls (cdr cls) bound flags (cons ci2 acc) (or any-chg chg)))))
+                (bind (chg0 bd2) (xaf-xform-items rest b2 flags)
+                  (let* ((chg (or pchg chg0))
+                         (ci2 (if chg
+                                (xaf-item-with-node ci
+                                  (xaf-mk-list-node (cons pat-it2 bd2) (at cnd 2)))
+                                ci)))
+                    (xaf-xform-match-cls (cdr cls) bound flags (cons ci2 acc) (or any-chg chg))))))))
         (xaf-xform-match-cls (cdr cls) bound flags (cons ci acc) any-chg)))))
 
 ;; Orchestrate Tier 1 let-folding, iterative `let`/`let*` flattening, `->>` threading, and Tier 2 folding on let forms.
@@ -2728,10 +2736,16 @@
                      (105
                       (cond
                         ((equal hn "if") (xaf-xform-if-form nd bound flags))
+                        ((or (equal hn "if-some") (equal hn "if-match"))
+                         (xaf-t18-xform-form nd hn items bound flags))
                         ((and (equal hn "impl") (null (get bound hn))
                               (fx>= (xaf-list-len items) 2))
                          (xaf-xform-trait-impl-form nd hn items bound flags))
                         (t (xaf-xform-call-default nd items bound flags))))
+                     (119
+                      (if (or (equal hn "when-some") (equal hn "when-match"))
+                        (xaf-t18-xform-form nd hn items bound flags)
+                        (xaf-xform-call-default nd items bound flags)))
                      (116
                       (if (and (equal hn "trait") (null (get bound hn))
                                (fx>= (xaf-list-len items) 2))

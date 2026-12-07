@@ -420,7 +420,7 @@ xa_acr_links_link_api() ->
                             [
                                 'if',
                                 ['==', target, self_act],
-                                [progn, ['call-void', "rt_acr_desc_release", target], [ret, [true]]]
+                                [progn, ['call-void', "rt_acr_desc_release", target], [ret, ['$alien:sym:true']]]
                             ],
                             [
                                 'if',
@@ -481,7 +481,7 @@ xa_acr_links_link_api() ->
                                         ['if', ['!=', n1, 0], ['call-void', "rt_w2p_mon_free", n1]],
                                         ['if', ['!=', n2, 0], ['call-void', "rt_w2p_mon_free", n2]],
                                         ['call-void', "rt_acr_desc_release", target],
-                                        ['if', ['!=', linked, 0], [ret, [true]]]
+                                        ['if', ['!=', linked, 0], [ret, ['$alien:sym:true']]]
                                     ]
                                 ]
                             ]
@@ -490,7 +490,11 @@ xa_acr_links_link_api() ->
                     [
                         'if',
                         ['!=', ['load-acq', i64, ['i64->ptr', self_act], 184], 0],
-                        [progn, ['call-void', "rt_acr_otp_deliver_exit_sym", self_act, raw_pid, 3], [ret, [true]]],
+                        [
+                            progn,
+                            ['call-void', "rt_acr_otp_deliver_exit_sym", self_act, raw_pid, 3],
+                            [ret, ['$alien:sym:true']]
+                        ],
                         [progn, ['call-void', "rt_fatal_str", [data, "acr_d_msg_noproc"]], [ret, [nil]]]
                     ]
                 ]
@@ -575,7 +579,7 @@ xa_acr_links_link_api() ->
                             ]
                         ]
                     ],
-                    [ret, [true]]
+                    [ret, ['$alien:sym:true']]
                 ]
             ]
         ],
@@ -606,7 +610,7 @@ xa_acr_links_link_api() ->
                         [dst_local, i64, ['and', raw_pid, 4294967295]],
                         [my_node, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_node_id"]], 0]]
                     ],
-                    ['if', ['and', ['!=', dst_node, my_node], ['!=', dst_node, 0]], [ret, [true]]],
+                    ['if', ['and', ['!=', dst_node, my_node], ['!=', dst_node, 0]], [ret, ['$alien:sym:true']]],
                     [
                         'let',
                         [[target, i64, [call, "rt_acr_tbl_lookup", dst_local]]],
@@ -615,7 +619,7 @@ xa_acr_links_link_api() ->
                             'let',
                             [[live, i64, ['load-acq', i64, ['i64->ptr', target], 88]]],
                             ['call-void', "rt_acr_desc_release", target],
-                            [ret, ['if', ['!=', live, 0], [true], [nil]]]
+                            [ret, ['if', ['!=', live, 0], ['$alien:sym:true'], [nil]]]
                         ]
                     ]
                 ]
@@ -639,7 +643,7 @@ xa_acr_links_link_api() ->
                 ['set!', prev, [load, i64, ['i64->ptr', self_act], 184]],
                 ['store-rel', i64, ['i64->ptr', self_act], 184, new_f],
                 ['call-void', "rt_spin_unlock", mlk],
-                [ret, ['if', ['!=', prev, 0], [true], [nil]]]
+                [ret, ['if', ['!=', prev, 0], ['$alien:sym:true'], [nil]]]
             ]
         ]
     ].
@@ -685,11 +689,11 @@ xa_acr_links_exit_propagation() ->
                     [
                         'let',
                         [[self_act, i64, [call, "rt_acr_current_actor"]]],
-                        ['if', ['and', ['!=', dst_node, my_node], ['!=', dst_node, 0]], [ret, [true]]],
+                        ['if', ['and', ['!=', dst_node, my_node], ['!=', dst_node, 0]], [ret, ['$alien:sym:true']]],
                         [
                             'let',
                             [[target, i64, [call, "rt_acr_tbl_lookup", dst_local]]],
-                            ['if', ['==', target, 0], [ret, [true]]],
+                            ['if', ['==', target, 0], [ret, ['$alien:sym:true']]],
                             [
                                 'if',
                                 ['!=', is_kill, 0],
@@ -702,12 +706,12 @@ xa_acr_links_exit_propagation() ->
                                             progn,
                                             ['call-void', "rt_acr_desc_release", target],
                                             ['call-void', "rt_fatal_str", [data, "acr_d_msg_killed"]],
-                                            [ret, [true]]
+                                            [ret, ['$alien:sym:true']]
                                         ]
                                     ],
                                     ['call-void', "rt_acr_otp_force_exit", target],
                                     ['call-void', "rt_acr_desc_release", target],
-                                    [ret, [true]]
+                                    [ret, ['$alien:sym:true']]
                                 ]
                             ],
                             [
@@ -730,14 +734,14 @@ xa_acr_links_exit_propagation() ->
                                                         progn,
                                                         ['call-void', "rt_acr_desc_release", target],
                                                         ['call-void', "rt_fatal_str", [data, "acr_d_msg_killed"]],
-                                                        [ret, [true]]
+                                                        [ret, ['$alien:sym:true']]
                                                     ]
                                                 ],
                                                 ['call-void', "rt_acr_otp_force_exit", target]
                                             ]
                                         ],
                                         ['call-void', "rt_acr_desc_release", target],
-                                        [ret, [true]]
+                                        [ret, ['$alien:sym:true']]
                                     ]
                                 ]
                             ],
@@ -779,7 +783,7 @@ xa_acr_links_exit_propagation() ->
                                                                 ['set!', enc, 0],
                                                                 ['call-void', "rt_acr_desc_release", dst],
                                                                 ['call-void', "rt_fatal_str", [data, "acr_d_msg_killed"]],
-                                                                [ret, [true]]
+                                                                [ret, ['$alien:sym:true']]
                                                             ],
                                                             ['call-void', "rt_acr_otp_force_exit", dst]
                                                         ]
@@ -791,7 +795,7 @@ xa_acr_links_exit_propagation() ->
                                         ['if', ['and', ['!=', enc, 0], ['<=', delivered, 0]], ['call-void', "rt_w2p_msg_free", enc]]
                                     ]
                                 ],
-                                [ret, [true]]
+                                [ret, ['$alien:sym:true']]
                             ]
                         ]
                     ]
@@ -1833,11 +1837,11 @@ xa_acr_links_remote_watch_exit() ->
             [
                 'let',
                 [[w, i64, ['val->i64', ref_val]]],
-                ['if', ['!=', ['and', w, 7], 0], [ret, [true]]],
+                ['if', ['!=', ['and', w, 7], 0], [ret, ['$alien:sym:true']]],
                 [
                     'let',
                     [[ref, i64, [sar, w, 3]]],
-                    ['if', ['<=', ref, 0], [ret, [true]]],
+                    ['if', ['<=', ref, 0], [ret, ['$alien:sym:true']]],
                     ['call-void', "rt_w2p_enter_multicore"],
                     [
                         'let*',
@@ -1862,7 +1866,7 @@ xa_acr_links_remote_watch_exit() ->
                                 ['call-void', "rt_acr_node_send_demon_async", rpid, tn, wn, my_lid, ref, cgen]
                             ]
                         ],
-                        [ret, [true]]
+                        [ret, ['$alien:sym:true']]
                     ]
                 ]
             ]

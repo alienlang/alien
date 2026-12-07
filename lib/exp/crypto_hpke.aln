@@ -5,7 +5,7 @@
 ;;; multi-message ContextS / ContextR with strict monotonic nonce sequence counter (fail-closed before overflow),
 ;;; and Export. Supports DHKEM(X25519, HKDF-SHA256) (0x0020) and PQC hybrid X-Wing / MLKEM768-X25519 (0x647A,
 ;;; draft-connolly-cfrg-xwing-kem, distinct from TLS 1.3 group X25519MLKEM768 0x11EC), KDF HKDF-SHA256
-;;; (0x0001), and AEADs AES-128-GCM (0x0001) and ChaCha20Poly1305 (0x0003).
+;;; (0x0001), and AEADs AES-128-GCM (0x0001), AES-256-GCM (0x0002) and ChaCha20Poly1305 (0x0003).
 ;;;
 ;;; SECURITY WARNING: HpkeContext is an immutable value. For multi-message encryption/decryption, callers MUST
 ;;; thread the returned next-ctx from hpke-ctx-seal / hpke-ctx-open and MUST NEVER reuse an earlier HpkeContext
@@ -16,6 +16,7 @@
   (import exp.crypto :as c)
   (import exp.crypto_sha3 :as sha3)
   (import exp.crypto_mlkem :as mlkem)
+  (import exp.crypto_aes_ct :as aesct)
   (export HpkeSuite hpkest-kem hpkest-kdf hpkest-aead
           HpkeKeyPair hpkekp-sk hpkekp-pk
           HpkeContext hpkectx-role hpkectx-suite hpkectx-key hpkectx-base-nonce hpkectx-seq hpkectx-max-seq hpkectx-exporter-secret
@@ -23,7 +24,7 @@
           HpkeSealOut hpkeseal-enc hpkeseal-ct
           hpke-kem-x25519-sha256 hpke-kem-xwing hpke-kem-x25519-mlkem768
           hpke-kdf-hkdf-sha256
-          hpke-aead-aes-128-gcm hpke-aead-chacha20-poly1305 hpke-aead-export-only
+          hpke-aead-aes-128-gcm hpke-aead-aes-256-gcm hpke-aead-chacha20-poly1305 hpke-aead-export-only
           hpke-mode-base hpke-mode-psk hpke-mode-auth hpke-mode-auth-psk
           hpke-suite hpke-labeled-extract hpke-labeled-expand
           hpke-derive-keypair hpke-derive-keypair-x25519
@@ -36,7 +37,7 @@
           hpke-seal-base hpke-open-base
           hpke-seal-psk hpke-open-psk
           hpke-seal-auth hpke-open-auth
-          aes128-gcm-seal aes128-gcm-open)
+          aes128-gcm-seal aes128-gcm-open aes256-gcm-seal aes256-gcm-open)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Identifiers, structs and byte helpers
@@ -59,6 +60,9 @@
 
   ;; RFC 9180 AEAD identifier for ChaCha20Poly1305 (0x0003).
   (def hpke-aead-chacha20-poly1305 () -> i64 3)
+
+  ;; RFC 9180 AEAD identifier for AES-256-GCM (0x0002).
+  (def hpke-aead-aes-256-gcm () -> i64 2)
 
   ;; RFC 9180 Export-only AEAD identifier (0xFFFF).
   (def hpke-aead-export-only () -> i64 65535)
@@ -390,23 +394,41 @@
                   (fxand (fxxor (fxxor (fx* xa yb) (fx* xb ya)) (fx* xc yc)) 80421421917330))
             (fxand (fxxor (fxxor (fx* xa yc) (fx* xb yb)) (fx* xc ya)) 160842843834660))))
 
-  ;; Carry-less 32x32-bit product returned as (lo32 . hi32).
-  (def- clmul-32x32 ((x i64) (y i64)) -> (pair i64 i64)
-    (let* ((xa (fxand x 1227133513))
-           (xb (fxand x 2454267026))
-           (xc (fxand x 613566756))
-           (rl (clmul-32x16 xa xb xc (fxand y 65535)))
-           (rh (clmul-32x16 xa xb xc (fxshr y 16))))
-      (cons (fxand (fxxor rl (fxshl rh 16)) 4294967295)
-            (fxxor (fxshr rh 16) (fxshr rl 32)))))
+  ;; Bind lo and hi to the low and high words of the carry-less product of 32-bit x and y (two clmul-32x16
+  ;; halves of y), then evaluate body. Shared by clmul-64x64-let and the clmul-32x32-word Lean root.
+  (defmacro clmul-32x32-let (lo hi x y body)
+    (list 'let*
+      (list (list 'cm-x x) (list 'cm-y y)
+            '(cm-xa (fxand cm-x 1227133513))
+            '(cm-xb (fxand cm-x 2454267026))
+            '(cm-xc (fxand cm-x 613566756))
+            '(cm-rl (clmul-32x16 cm-xa cm-xb cm-xc (fxand cm-y 65535)))
+            '(cm-rh (clmul-32x16 cm-xa cm-xb cm-xc (fxshr cm-y 16)))
+            (list lo '(fxand (fxxor cm-rl (fxshl cm-rh 16)) 4294967295))
+            (list hi '(fxxor (fxshr cm-rh 16) (fxshr cm-rl 32))))
+      body))
 
-  ;; Karatsuba 64x64 carry-less product returned as 4-word vector (w0 w1 w2 w3).
-  (def- clmul-64x64 ((u1 i64) (u0 i64) (v1 i64) (v0 i64)) -> i64-vec
-    (let* ((lp (clmul-32x32 u0 v0)) (hp (clmul-32x32 u1 v1))
-           (mp (clmul-32x32 (fxxor u0 u1) (fxxor v0 v1)))
-           (l0 (car lp)) (l1 (cdr lp)) (h0 (car hp)) (h1 (cdr hp)) (m0 (car mp)) (m1 (cdr mp)))
-      (i64-vec-from-list
-        (list l0 (fxxor l1 (fxxor m0 (fxxor l0 h0))) (fxxor h0 (fxxor m1 (fxxor l1 h1))) h1))))
+  ;; Word i (0 = low, 1 = high) of the 64-bit carry-less product of 32-bit x and y; a Lean extraction root.
+  (def- clmul-32x32-word ((i i64) (x i64) (y i64)) -> i64
+    (clmul-32x32-let lo hi x y (if (fx= i 0) lo hi)))
+
+  ;; Bind w0..w3 (low to high) to the Karatsuba carry-less product of the 64-bit values u1:u0 and v1:v0 (three
+  ;; clmul-32x32-let products), then evaluate body.
+  (defmacro clmul-64x64-let (w0 w1 w2 w3 u1 u0 v1 v0 body)
+    (list 'let* (list (list 'k64-u1 u1) (list 'k64-u0 u0) (list 'k64-v1 v1) (list 'k64-v0 v0))
+      (list 'clmul-32x32-let 'k64-l0 'k64-l1 'k64-u0 'k64-v0
+        (list 'clmul-32x32-let 'k64-h0 'k64-h1 'k64-u1 'k64-v1
+          (list 'clmul-32x32-let 'k64-m0 'k64-m1 '(fxxor k64-u0 k64-u1) '(fxxor k64-v0 k64-v1)
+            (list 'let*
+              (list (list w0 'k64-l0)
+                    (list w1 '(fxxor k64-l1 (fxxor k64-m0 (fxxor k64-l0 k64-h0))))
+                    (list w2 '(fxxor k64-h0 (fxxor k64-m1 (fxxor k64-l1 k64-h1))))
+                    (list w3 'k64-h1))
+              body))))))
+
+  ;; Word i (0..3, low to high) of the 128-bit carry-less product of u1:u0 and v1:v0; a Lean extraction root.
+  (def- clmul-64x64-word ((i i64) (u1 i64) (u0 i64) (v1 i64) (v0 i64)) -> i64
+    (clmul-64x64-let w0 w1 w2 w3 u1 u0 v1 v0 (cond ((fx= i 0) w0) ((fx= i 1) w1) ((fx= i 2) w2) (t w3))))
 
   ;; Right shift of one 32-bit word within a 128-bit value by s bits.
   (def- shr128-word ((hi i64) (lo i64) (s i64)) -> i64
@@ -416,29 +438,48 @@
   (def- ghash-shr-mix ((hi i64) (lo i64)) -> i64
     (fxxor (fxxor lo (shr128-word hi lo 1)) (fxxor (shr128-word hi lo 2) (shr128-word hi lo 7))))
 
+  ;; Bind z0..z3 (most significant word first) to the bit-reflected GCM reduction modulo x^128 + x^7 + x^2 + x + 1
+  ;; of the 256-bit carry-less product whose words pl0 pl1 p2 p3 p4 p5 ph2 ph3 (low to high) are in scope.
+  (defmacro ghash-reduce-body (body)
+    (list 'let*
+      '((d0 (fxand (fxshl pl0 1) 4294967295))
+        (d1 (fxand (fxor (fxshl pl1 1) (fxshr pl0 31)) 4294967295))
+        (d2 (fxand (fxor (fxshl p2 1) (fxshr pl1 31)) 4294967295))
+        (d3 (fxand (fxor (fxshl p3 1) (fxshr p2 31)) 4294967295))
+        (e3 (fxand (fxxor (fxxor (fxshl d0 31) (fxshl d0 30)) (fxshl d0 25)) 4294967295))
+        (f0 (fxxor (fxxor e3 (fxshr e3 1)) (fxxor (fxshr e3 2) (fxshr e3 7))))
+        (z0 (fxxor (fxxor (fxand (fxor (fxshl ph3 1) (fxshr ph2 31)) 4294967295) f0)
+                   (fxxor (fxxor d3 (fxshr d3 1)) (fxxor (fxshr d3 2) (fxshr d3 7)))))
+        (z1 (fxxor (fxand (fxor (fxshl ph2 1) (fxshr p5 31)) 4294967295) (ghash-shr-mix d3 d2)))
+        (z2 (fxxor (fxand (fxor (fxshl p5 1) (fxshr p4 31)) 4294967295) (ghash-shr-mix d2 d1)))
+        (z3 (fxxor (fxand (fxor (fxshl p4 1) (fxshr p3 31)) 4294967295) (ghash-shr-mix d1 d0))))
+      body))
+
+  ;; Word i (0..3, most significant first) of the GHASH reduction of a 256-bit product; a Lean extraction root.
+  (def- ghash-reduce-word ((i i64) (pl0 i64) (pl1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (ph2 i64) (ph3 i64))
+    -> i64
+    (ghash-reduce-body (cond ((fx= i 0) z0) ((fx= i 1) z1) ((fx= i 2) z2) (t z3))))
+
+  ;; Bind z0..z3 to the GF(2^128) product of a0..a3 and subkey h0..h3 in scope (big-endian words): a 128-bit
+  ;; Karatsuba carry-less product over three clmul-64x64-let products, then ghash-reduce-body.
+  (defmacro ghash-mul-body (body)
+    (list 'clmul-64x64-let 'pl0 'pl1 'pl2 'pl3 'a2 'a3 'h2 'h3
+      (list 'clmul-64x64-let 'ph0 'ph1 'ph2 'ph3 'a0 'a1 'h0 'h1
+        (list 'clmul-64x64-let 'pm0 'pm1 'pm2 'pm3 '(fxxor a0 a2) '(fxxor a1 a3) '(fxxor h0 h2) '(fxxor h1 h3)
+          (list 'let*
+            '((p2 (fxxor pl2 (fxxor pm0 (fxxor pl0 ph0))))
+              (p3 (fxxor pl3 (fxxor pm1 (fxxor pl1 ph1))))
+              (p4 (fxxor ph0 (fxxor pm2 (fxxor pl2 ph2))))
+              (p5 (fxxor ph1 (fxxor pm3 (fxxor pl3 ph3)))))
+            (list 'ghash-reduce-body body))))))
+
   ;; Multiply 128-bit GF(2^128) element a0..a3 by subkey h0..h3 and return reduced 4-word vector.
   (def- ghash-mul ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)) -> i64-vec
-    (let* ((pl (clmul-64x64 a2 a3 h2 h3))
-           (ph (clmul-64x64 a0 a1 h0 h1))
-           (pm (clmul-64x64 (fxxor a0 a2) (fxxor a1 a3) (fxxor h0 h2) (fxxor h1 h3)))
-           (pl0 (at pl 0)) (pl1 (at pl 1)) (pl2 (at pl 2)) (pl3 (at pl 3))
-           (ph0 (at ph 0)) (ph1 (at ph 1)) (ph2 (at ph 2)) (ph3 (at ph 3))
-           (p2 (fxxor pl2 (fxxor (at pm 0) (fxxor pl0 ph0))))
-           (p3 (fxxor pl3 (fxxor (at pm 1) (fxxor pl1 ph1))))
-           (p4 (fxxor ph0 (fxxor (at pm 2) (fxxor pl2 ph2))))
-           (p5 (fxxor ph1 (fxxor (at pm 3) (fxxor pl3 ph3))))
-           (d0 (fxand (fxshl pl0 1) 4294967295))
-           (d1 (fxand (fxor (fxshl pl1 1) (fxshr pl0 31)) 4294967295))
-           (d2 (fxand (fxor (fxshl p2 1) (fxshr pl1 31)) 4294967295))
-           (d3 (fxand (fxor (fxshl p3 1) (fxshr p2 31)) 4294967295))
-           (e3 (fxand (fxxor (fxxor (fxshl d0 31) (fxshl d0 30)) (fxshl d0 25)) 4294967295))
-           (f0 (fxxor (fxxor e3 (fxshr e3 1)) (fxxor (fxshr e3 2) (fxshr e3 7))))
-           (z0 (fxxor (fxxor (fxand (fxor (fxshl ph3 1) (fxshr ph2 31)) 4294967295) f0)
-                      (fxxor (fxxor d3 (fxshr d3 1)) (fxxor (fxshr d3 2) (fxshr d3 7)))))
-           (z1 (fxxor (fxand (fxor (fxshl ph2 1) (fxshr p5 31)) 4294967295) (ghash-shr-mix d3 d2)))
-           (z2 (fxxor (fxand (fxor (fxshl p5 1) (fxshr p4 31)) 4294967295) (ghash-shr-mix d2 d1)))
-           (z3 (fxxor (fxand (fxor (fxshl p4 1) (fxshr p3 31)) 4294967295) (ghash-shr-mix d1 d0))))
-      (i64-vec-from-list (list z0 z1 z2 z3))))
+    (ghash-mul-body (i64-vec-from-list (list z0 z1 z2 z3))))
+
+  ;; Word i (0..3, most significant first) of ghash-mul; the Lean extraction root pinning ghash-mul-body.
+  (def- ghash-mul-word ((i i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)) -> i64
+    (ghash-mul-body (cond ((fx= i 0) z0) ((fx= i 1) z1) ((fx= i 2) z2) (t z3))))
 
   ;; Absorb data[off..end) and remaining (str . end) segments into GHASH state y0..y3.
   (def- ghash-loop ((data str) (off i64) (end i64) (segs (list (pair str i64)))
@@ -519,6 +560,39 @@
              (res/Ok (aes-gcm-ctr ks (bytes-u32-at nonce 0) (bytes-u32-at nonce 4) (bytes-u32-at nonce 8)
                                   ct-tag 0 ct-len 2 nil))
              (res/Err "aes128-gcm: authentication failed")))))))
+
+  ;; Compute the 16-byte AES-256-GCM tag over ct[0..ct-len) with the bitsliced exp.crypto_aes_ct key schedule ks.
+  (def- aes256-gcm-tag ((ks i64-vec) (nonce str) (aad str) (ct str) (ct-len i64)) -> str
+    (xor-bytes (ghash (aesct/aes-ct-encrypt-block ks (zero-bytes 16)) aad ct ct-len)
+               (aesct/aes-ct-encrypt-block ks (cat nonce (u32-be 1)))))
+
+  ;; Pure AES-256-GCM Seal (table-free bitsliced AES-256): Ok (ct || 16-byte tag) or Err on invalid inputs.
+  (def aes256-gcm-seal ((key str) (nonce str) (aad str) (pt str)) -> (res/Result str str)
+    (cond
+      ((not (and (fx= (len key) 32) (fx= (len nonce) 12)))
+       (res/Err "aes256-gcm: requires 32-byte key and 12-byte nonce"))
+      ((fx> (len pt) (aes-gcm-max-pt-len))
+       (res/Err "aes256-gcm: plaintext exceeds SP 800-38D limit"))
+      (t
+       (let* ((ks (aesct/aes-ct-key-schedule key))
+              (ct (aesct/aes-ct-gcm-ctr ks nonce 2 pt 0 (len pt))))
+         (res/Ok (cat ct (aes256-gcm-tag ks nonce aad ct (len ct))))))))
+
+  ;; Pure AES-256-GCM Open: verifies the full tag in constant time before decrypting.
+  (def aes256-gcm-open ((key str) (nonce str) (aad str) (ct-tag str)) -> (res/Result str str)
+    (let ((total (len ct-tag)))
+      (cond
+        ((not (and (fx= (len key) 32) (fx= (len nonce) 12)))
+         (res/Err "aes256-gcm: requires 32-byte key and 12-byte nonce"))
+        ((fx< total 16) (res/Err "aes256-gcm: ciphertext too short"))
+        ((fx> (fx- total 16) (aes-gcm-max-pt-len))
+         (res/Err "aes256-gcm: ciphertext exceeds SP 800-38D limit"))
+        (t
+         (let* ((ct-len (fx- total 16))
+                (ks (aesct/aes-ct-key-schedule key)))
+           (if (c/ct-eq (sub ct-tag ct-len total) (aes256-gcm-tag ks nonce aad ct-tag ct-len))
+             (res/Ok (aesct/aes-ct-gcm-ctr ks nonce 2 ct-tag 0 ct-len))
+             (res/Err "aes256-gcm: authentication failed")))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. RFC 9180 LabeledExtract / LabeledExpand & KEMs
@@ -729,6 +803,7 @@
       (cond
         ((not (and (or (fx= kem 32) (fx= kem 25722)) (fx= kdf 1))) -1)
         ((fx= aead 1) 16)
+        ((fx= aead 2) 32)
         ((fx= aead 3) 32)
         ((fx= aead 65535) 0)
         (t -1))))
@@ -777,17 +852,19 @@
            (seq12 (cat (zero-bytes 4) (u32-be hi) (u32-be lo))))
       (xor-bytes base-nonce seq12)))
 
-  ;; Dispatch AEAD Seal for aead-id (AES-128-GCM or ChaCha20Poly1305).
+  ;; Dispatch AEAD Seal for aead-id (AES-128-GCM, AES-256-GCM or ChaCha20Poly1305).
   (def- aead-seal ((aead-id i64) (key str) (nonce str) (aad str) (pt str)) -> (res/Result str str)
     (cond
       ((fx= aead-id 1) (aes128-gcm-seal key nonce aad pt))
+      ((fx= aead-id 2) (aes256-gcm-seal key nonce aad pt))
       ((fx= aead-id 3) (c/chacha20-poly1305-seal key nonce aad pt))
       (t (res/Err "hpke: unsupported AEAD identifier"))))
 
-  ;; Dispatch AEAD Open for aead-id (AES-128-GCM or ChaCha20Poly1305).
+  ;; Dispatch AEAD Open for aead-id (AES-128-GCM, AES-256-GCM or ChaCha20Poly1305).
   (def- aead-open ((aead-id i64) (key str) (nonce str) (aad str) (ct str)) -> (res/Result str str)
     (cond
       ((fx= aead-id 1) (aes128-gcm-open key nonce aad ct))
+      ((fx= aead-id 2) (aes256-gcm-open key nonce aad ct))
       ((fx= aead-id 3) (c/chacha20-poly1305-open key nonce aad ct))
       (t (res/Err "hpke: unsupported AEAD identifier"))))
 

@@ -1317,7 +1317,7 @@
                  (bnote (if has-bounds (xar-bounds-note-in tvars bounds env0 stbl kw lang nil) ""))
                  (stbl-tp0 (xar-stbl-with-evset (xar-stbl-with-tpset stbl-in tpset) evset))
                  (stbl-tp1 (if has-all-bounds (xar-stbl-with-bounds-in stbl-tp0 env0 all-tps all-bounds tpset) stbl-tp0))
-                 (stbl-tp2 (if (and (equal lang "rust") has-all-bounds) (xar-stbl-with-param-tys stbl-tp1 params) stbl-tp1))
+                 (stbl-tp2 (xar-t18-rust-fn-types lang rest has-all-bounds stbl-tp1 params))
                  (tgen-py0 (xar-py-tgen tvars bounds env0 stbl kw nil))
                  (tgen-ts0 (xar-br-tgen tvars bounds env0 stbl kw "ts" nil))
                  (tgen-rs (xar-br-tgen tvars bounds env0 stbl kw "rust" nil))

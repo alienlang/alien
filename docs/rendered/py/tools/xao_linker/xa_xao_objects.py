@@ -8,6 +8,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -1568,7 +1570,9 @@ def xal_build_obj_full(obj_id: str, init_sym, is_rt: bool, text_b: str, text_def
         None,
         (True if al_truthy(is_a64) else None),
         ("" if (btbl is None) else xal_pack_btbl_loop(btbl, cmap, clen, None)),
-        user_text_end
+        user_text_end,
+        "",
+        ""
     ])
 
 # Assemble a 25-slot packed XaoObject vector with no BTBL or user-text-end metadata.
@@ -1632,10 +1636,17 @@ def xal_encode_xao2(obj: list[Any]) -> str:
     )
     ute = (al_at(obj, 24) if (al_len(obj) > 24) else None)
     ute_u32 = (4294967295 if (ute is None) else ute)
+    be = xal_t18c_obj_bexp(obj)
+    bc = xal_t18c_obj_bchk(obj)
+    is8 = (al_bool((al_len(be) > 0)) or al_bool((al_len(bc) > 0)))
+    secs8 = (xal_rev_append(reverse(secs), [be, bc]) if al_truthy(is8) else secs)
     return bytes_concat(
         cons(
-            "XAO7",
-            cons(bytes_u32(flags), xal_rev_append(xal_u32_lens_rev(secs, None), cons(bytes_u32(ute_u32), secs)))
+            ("XAO8" if al_truthy(is8) else "XAO7"),
+            cons(
+                bytes_u32(flags),
+                xal_rev_append(xal_u32_lens_rev(secs8, None), cons(bytes_u32(ute_u32), secs8))
+            )
         )
     )
 
@@ -1743,21 +1754,26 @@ def xal_xao7_slices(raw: str, pv: list[Any], i: int, end: int, tail_2) -> list[A
     else:
         return xal_xao7_slices(raw, pv, i, al_wrap((end - 1)), cons(xal_slice_opt(raw, al_at(pv, al_wrap((end - 1))), al_at(pv, end)), tail_2))
 
-# Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject.
+# Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
+# XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
+# 26); an `XAO7` object decodes with both empty.
 def xal_decode_xao2(raw: str):
     n = al_len(raw)
-    if ((n < 92) or (not al_truthy(string_eq_at(raw, 0, "XAO7")))):
+    is8 = xal_t18c_xao8_p(raw)
+    hdr = (100 if al_truthy(is8) else 92)
+    last = (22 if al_truthy(is8) else 20)
+    if ((n < hdr) or (not (al_truthy(is8) or al_truthy(string_eq_at(raw, 0, "XAO7"))))):
         raise RuntimeError("Invalid XAO7 magic or truncated header")
     else:
         flags = bytes_u32_at(raw, 4)
         is_a64 = al_bool((not al_num_eq((flags & 16), 0)))
-        pv = xal_xao7_bounds(raw, xal_xao7_sec_names(), 8, 92, None)
+        pv = xal_xao7_bounds(raw, (xal_t18c_xao8_sec_names() if al_truthy(is8) else xal_xao7_sec_names()), 8, hdr, None)
         l_id = al_wrap((al_at(pv, 1) - al_at(pv, 0)))
         l_tb = al_wrap((al_at(pv, 3) - al_at(pv, 2)))
         l_cb = al_wrap((al_at(pv, 6) - al_at(pv, 5)))
         l_tr = al_wrap((al_at(pv, 11) - al_at(pv, 10)))
         l_cr = al_wrap((al_at(pv, 12) - al_at(pv, 11)))
-        ute_raw = bytes_u32_at(raw, 88)
+        ute_raw = bytes_u32_at(raw, al_wrap((hdr - 4)))
         ute = (None if al_num_eq(ute_raw, 4294967295) else ute_raw)
         if (not al_num_eq((flags & -32), 0)):
             raise RuntimeError("Malformed XAO7 flags")
@@ -1767,7 +1783,7 @@ def xal_decode_xao2(raw: str):
             raise RuntimeError("Malformed XAO7 AArch64 .text length (not a multiple of 4)")
         elif ((not al_num_eq((l_tr & 7), 0)) or (not al_num_eq((l_cr & 7), 0))):
             raise RuntimeError("Malformed XAO7 relocation table length")
-        elif (not al_num_eq(al_at(pv, 20), n)):
+        elif (not al_num_eq(al_at(pv, last), n)):
             raise RuntimeError("Corrupted XAO7 payload length mismatch")
         elif ((not (ute is None)) and
             ((ute < 0) or (ute > l_tb) or (al_truthy(is_a64) and (not al_num_eq((ute & 3), 0))))):
@@ -1776,6 +1792,8 @@ def xal_decode_xao2(raw: str):
             raise RuntimeError("Malformed XAO7 cchk section")
         elif (not al_truthy(xal_validate_btbl_bin(raw, al_at(pv, 19), al_at(pv, 20), l_cb))):
             raise RuntimeError("Malformed XAO7 btbl section")
+        elif (al_truthy(is8) and (not al_truthy(xal_t18c_bor_secs_ok(raw, pv)))):
+            raise RuntimeError("Malformed XAO8 borrow-mask section")
         else:
             return (vec(*(cons(
                 xal_slice_opt(raw, al_at(pv, 0), al_at(pv, 1)),
@@ -1788,7 +1806,9 @@ def xal_decode_xao2(raw: str):
                             al_bool((not al_num_eq((flags & 8), 0))),
                             is_a64,
                             xal_slice_opt(raw, al_at(pv, 19), al_at(pv, 20)),
-                            ute
+                            ute,
+                            (xal_slice_opt(raw, al_at(pv, 20), al_at(pv, 21)) if al_truthy(is8) else ""),
+                            (xal_slice_opt(raw, al_at(pv, 21), al_at(pv, 22)) if al_truthy(is8) else "")
                         ])
                     )
                 )
@@ -2043,7 +2063,9 @@ def xal_serialize_xao1(obj: list[Any]) -> str:
     a14b = xal_ser_btbl_loop(bt, 0, al_len(bt), a14)
     a14t = (a14b if (ute is None) else cons(("USER_TEXT_END " + str(ute) + "\n"), a14b))
     a14u = xal_ser_uniq_lines_loop("UNIQ_EXPORT", ue, 0, al_len(ue), a14t)
-    a14c = xal_ser_uniq_lines_loop("UNIQ_CHECKED", uc, 0, al_len(uc), a14u)
+    a14c0 = xal_ser_uniq_lines_loop("UNIQ_CHECKED", uc, 0, al_len(uc), a14u)
+    a14bx = xal_ser_uniq_lines_loop("UNIQ_BORROW", xal_t18c_obj_bexp(obj), 0, al_len(xal_t18c_obj_bexp(obj)), a14c0)
+    a14c = xal_ser_uniq_lines_loop("UNIQ_BORROW_CHECKED", xal_t18c_obj_bchk(obj), 0, al_len(xal_t18c_obj_bchk(obj)), a14bx)
     a14ce = xal_ser_uniq_lines_loop("CAP_EXPORT", ce, 0, al_len(ce), a14c)
     a14cc = xal_ser_uniq_lines_loop("CAP_CHECKED", cc, 0, al_len(cc), a14ce)
     a14ee = (cons("EFF_ESCAPE 1\n", a14cc) if al_truthy(ee) else a14cc)
@@ -2318,7 +2340,7 @@ def xal_xao1_finish(st: list[Any], saw_end: bool):
     else:
         obj0 = xal_build_obj_full(obj_id, init_sym, None, tb, tdefs, trels, gb, gdefs, mb, mdefs, cb, cdefs, crels, exps, is_a64, btbl, ute)
         obj1 = map_put(map_put(map_put(map_put(map_put(map_put(obj0, 16, xal_pack_u64_map(al_at(st, 17))), 17, xal_pack_u64_map(al_at(st, 18))), 18, xal_pack_u64_map(al_at(st, 19))), 19, xal_pack_u64_map(al_at(st, 20))), 20, al_at(st, 21)), 21, al_at(st, 22))
-        return (obj1, None)
+        return (map_put(map_put(obj1, 25, xal_pack_u64_map(al_at(st, 30))), 26, xal_pack_u64_map(al_at(st, 31))), None)
 
 # Check that a parsed XAO1 *_LEN value succeeded and lies within [0, 256 MiB].
 def xal_xao1_sec_len_ok(v: int, ok: bool) -> bool:
@@ -2482,6 +2504,10 @@ def xal_xao1_line(text: str, l0: int, l1: int, lineno: int, st: list[Any]):
         return xal_xao1_mask_line(text, r0, l1, lineno, st, 17, tag, True, None)
     elif al_equal(tag, "UNIQ_CHECKED"):
         return xal_xao1_mask_line(text, r0, l1, lineno, st, 18, tag, None, None)
+    elif al_equal(tag, "UNIQ_BORROW"):
+        return xal_xao1_mask_line(text, r0, l1, lineno, st, 30, tag, True, None)
+    elif al_equal(tag, "UNIQ_BORROW_CHECKED"):
+        return xal_xao1_mask_line(text, r0, l1, lineno, st, 31, tag, None, None)
     elif al_equal(tag, "CAP_EXPORT"):
         return xal_xao1_mask_line(text, r0, l1, lineno, st, 19, tag, True, None)
     elif al_equal(tag, "CAP_CHECKED"):
@@ -2577,7 +2603,9 @@ def xal_parse_xao1(text: str):
             None,
             None,
             None,
-            None
+            None,
+            {},
+            {}
         ])))
     return (al_at(r, 0), al_at(r, 1))
 

@@ -550,7 +550,8 @@ pub fn xal_compile_one_xao_nt(cmd: XalStrlist, out_xao2: String, label: String, 
             concat("Compiler produced empty .xao for ", label)
         } else {
             let raw = read_file(tmp_xao1);
-            if ((raw.len() >= 92) && al_truthy(&(string_eq_at(raw, 0, "XAO7")))) {
+            if (((raw.len() >= 92) && al_truthy(&(string_eq_at(raw, 0, "XAO7")))) ||
+                al_truthy(&(xal_t18c_xao8_p(raw)))) {
                 xal_decode_xao2(raw);
                 if (al_truthy(&(sys_rename(tmp_xao1, out_xao2))) &&
                     al_truthy(&(xal_atomic_write_ts(
@@ -1385,11 +1386,13 @@ pub fn xal_merge_top_ord_bin(tbin: String, pos: i64, n: i64, gmap: XalIntmap, um
     } else {
         let (nm, p1) = xal_read_str_at(tbin, pos);
         let ar = xal_u32_to_i32(xal_read_u32_at(tbin, p1));
-        xal_merge_top_ord_bin(tbin, al_wrap((p1 + 4)), n, map_put(gmap, nm, ar), (if umap.contains_key(nm) { map_del(umap, nm) } else { umap }), (if cmap.contains_key(nm) { map_del(cmap, nm) } else { cmap }))
+        xal_merge_top_ord_bin(tbin, al_wrap((p1 + 4)), n, map_put(gmap, nm, ar), (if umap.contains_key(nm) { map_del(umap, nm) } else { umap }), xal_t18c_del_bor((if cmap.contains_key(nm) { map_del(cmap, nm) } else { cmap }), nm))
     }
 }
 
-/// Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps.
+/// Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps. A
+/// unit's Wave-T18 borrow masks ride in the capability map under the reserved `" ?b <name>"` keys (no symbol starts
+/// with a space), so the extern channel needs no fourth map.
 pub fn xal_merge_all_sigs_loop(sums: XalVeclist, gmap: XalIntmap, umap: XalIntmap, cmap: XalIntmap) -> Val {
     if sums.is_none() {
         (gmap, umap, cmap)
@@ -1400,8 +1403,9 @@ pub fn xal_merge_all_sigs_loop(sums: XalVeclist, gmap: XalIntmap, umap: XalIntma
         let cpbin = al_at(sum_2, 9);
         let (gm1, um1, cm1) = xal_merge_top_ord_bin(tbin, 0, tbin.len(), gmap, umap, cmap);
         let um2 = (if (ubin.len() == 0) { um1 } else { xal_unpack_u64_map_loop(ubin, 0, ubin.len(), um1) });
-        let cm2 = (if (cpbin.len() == 0) { cm1 } else { xal_unpack_u64_map_loop(cpbin, 0, cpbin.len(), cm1) });
-        xal_merge_all_sigs_loop(tail(sums), gm1, um2, cm2)
+        let __th_1 = (if (cpbin.len() == 0) { cm1 } else { xal_unpack_u64_map_loop(cpbin, 0, cpbin.len(), cm1) });
+        let __th_2 = xal_t18c_merge_bor(xal_t18c_sum_bor(sum_2), __th_1);
+        xal_merge_all_sigs_loop(tail(sums), gm1, um2, __th_2)
     }
 }
 
@@ -1410,7 +1414,8 @@ pub fn xal_merge_all_sigs(sums: XalVeclist, gmap: XalIntmap, umap: XalIntmap, cm
     xal_merge_all_sigs_loop(sums, gmap, umap, cmap)
 }
 
-/// Encode an extern signature entry as arity, (arity . umask), or (arity umask . cmask) depending on nonzero masks.
+/// Encode an extern signature entry as arity, (arity . umask), (arity umask . cmask) or, with a Wave-T18 borrow mask,
+/// (arity umask cmask . bmask) depending on nonzero masks.
 pub fn xal_ext_sig_val(sym_2: String, ar: i64, umap: XalIntmap, cmap: XalIntmap) -> Val {
     let um = {
         let u = al_map_get_or(umap, sym_2, 0);
@@ -1428,7 +1433,10 @@ pub fn xal_ext_sig_val(sym_2: String, ar: i64, umap: XalIntmap, cmap: XalIntmap)
             0
         }
     };
-    if (cm > 0) {
+    let bm = xal_t18c_bor_of(cmap, sym_2);
+    if (bm > 0) {
+        cons(ar, cons(um, cons(cm, bm)))
+    } else if (cm > 0) {
         cons(ar, cons(um, cm))
     } else if (um > 0) {
         cons(ar, um)

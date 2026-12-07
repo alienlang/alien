@@ -928,23 +928,8 @@ func xaBeA64PeepBwdFuse2G2(ins any, ins1 any, dDead1 any, rest any, flagM any, f
 	__xar_case_k := op
 	switch __xar_case_k {
 	case alSym("neg-r"):
-		s := nth(2, ins)
-		if (alEq(op1, alSym("csel")) &&
-			(!(alEqual(d, s))) &&
-			(s < 31) &&
-			(xaBeA64CcCode(nth(4, ins1)) < 14) &&
-			(alTruthy(dDead1) || alEqual(nth(1, ins1), d))) {
-			dst := nth(1, ins1)
-			a := nth(2, ins1)
-			b := nth(3, ins1)
-			cc := nth(4, ins1)
-			if (alEqual(a, d) && alEqual(b, s)) {
-				return []any{alSym("csneg"), dst, s, s, xaBeA64InvertCc(cc)}
-			} else if (alEqual(a, s) && alEqual(b, d)) {
-				return []any{alSym("csneg"), dst, s, s, cc}
-			} else {
-				return nil
-			}
+		if (alEq(op1, alSym("csel")) && (alTruthy(dDead1) || alEqual(nth(1, ins1), d))) {
+			return xaBeA64PeepFoldCselOp(ins, ins1)
 		} else {
 			return nil
 		}
@@ -961,45 +946,23 @@ func xaBeA64PeepBwdFuse2G2(ins any, ins1 any, dDead1 any, rest any, flagM any, f
 			} else {
 				return nil
 			}
-		} else if (alEq(op1, alSym("csel")) &&
-			(!(alEqual(d, s))) &&
-			(s < 31) &&
-			(xaBeA64CcCode(nth(4, ins1)) < 14) &&
-			(alTruthy(dDead1) || alEqual(nth(1, ins1), d))) {
-			dst := nth(1, ins1)
-			a := nth(2, ins1)
-			b := nth(3, ins1)
-			cc := nth(4, ins1)
-			if (alEqual(a, d) && alEqual(b, s)) {
-				return []any{alSym("csinv"), dst, s, s, xaBeA64InvertCc(cc)}
-			} else if (alEqual(a, s) && alEqual(b, d)) {
-				return []any{alSym("csinv"), dst, s, s, cc}
-			} else {
-				return nil
-			}
+		} else if (alEq(op1, alSym("csel")) && (alTruthy(dDead1) || alEqual(nth(1, ins1), d))) {
+			return xaBeA64PeepFoldCselOp(ins, ins1)
 		} else {
 			return nil
 		}
 	case alSym("add-i"), alSym("sub-i"):
-		if (alEq(op, alSym("add-i")) &&
-			alEqual(nth(3, ins), 1) &&
-			alEq(op1, alSym("csel")) &&
-			(!(alEqual(d, nth(2, ins)))) &&
-			(nth(2, ins) < 31) &&
-			(xaBeA64CcCode(nth(4, ins1)) < 14) &&
-			(alTruthy(dDead1) || alEqual(nth(1, ins1), d))) {
-			dst := nth(1, ins1)
-			s := nth(2, ins)
-			a := nth(2, ins1)
-			b := nth(3, ins1)
-			cc := nth(4, ins1)
-			if (alEqual(a, d) && alEqual(b, s)) {
-				return []any{alSym("csinc"), dst, s, s, xaBeA64InvertCc(cc)}
-			} else if (alEqual(a, s) && alEqual(b, d)) {
-				return []any{alSym("csinc"), dst, s, s, cc}
+		cf := func() any {
+			if (alEq(op, alSym("add-i")) &&
+				alEq(op1, alSym("csel")) &&
+				(alTruthy(dDead1) || alEqual(nth(1, ins1), d))) {
+				return xaBeA64PeepFoldCselOp(ins, ins1)
 			} else {
-				return xaBeA64PeepBwdFoldAddMem(ins, ins1, dDead1)
+				return nil
 			}
+		}()
+		if (!(cf == nil)) {
+			return cf
 		} else {
 			return xaBeA64PeepBwdFoldAddMem(ins, ins1, dDead1)
 		}
@@ -1096,7 +1059,7 @@ func xaBeA64PeepBwdFuse2G2(ins any, ins1 any, dDead1 any, rest any, flagM any, f
 		rn := nth(2, ins)
 		if ((sk == nil) || (!(rn < 31))) {
 			return nil
-		} else if (alEq(alHead(sk), alSym("lsr")) &&
+		} else if ((alEq(alHead(sk), alSym("lsr")) || alEq(alHead(sk), alSym("asr"))) &&
 			alEq(op1, alSym("and-bm")) &&
 			alEqual(nth(2, ins1), d) &&
 			alEqual(nth(3, ins1), 0) &&

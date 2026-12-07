@@ -432,6 +432,10 @@
            (xaf-t15-emit-record src nd hd-s args trail col))
           ((eq (vec-get-or nd 6 nil) 't15-where-hdr)
            (xaf-t15-emit-where-hdr src nd col))
+          ((eq (vec-get-or nd 6 nil) 't18-ty-pat)
+           (xaf-t18-emit-ty-pat src nd hd-s args trail col))
+          ((eq (vec-get-or nd 6 nil) 't18-bind-form)
+           (xaf-t18-emit-bind-form src nd hd-s hn args trail col))
           (t (xaf-emit-list-default src nd hd-s args trail col)))))))
 
 ;; Pretty-print a CST node: verbatim-reindent unmodified spans and lay out rewritten forms cleanly.

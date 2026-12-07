@@ -1612,6 +1612,13 @@ pub fn xae_mod_rw_expr(expr: Val, lex: Val, env: Val) -> Val {
                 )
             } else if ((hn == "recv-match") && al_truthy(&(xae_mod_all_proper_pairs_p(args)))) {
                 cons(hd, xae_mod_rw_match_cls(args, true, lex, env, None))
+            } else if (((hn == "if-some") || (hn == "when-some")) && pairp(args) && pairp(tail(args))) {
+                xae_t18_mod_rw_some(hd, hn, args, lex, env)
+            } else if (((hn == "if-match") || (hn == "when-match")) &&
+                pairp(args) &&
+                pairp(tail(args)) &&
+                pairp(tail(tail(args)))) {
+                xae_t18_mod_rw_ifmatch(hd, hn, args, lex, env)
             } else if ((hn == "if") ||
                 (hn == "and") ||
                 (hn == "or") ||
@@ -1631,7 +1638,11 @@ pub fn xae_mod_rw_expr(expr: Val, lex: Val, env: Val) -> Val {
                 (hn == "case") ||
                 (hn == "cond") ||
                 (hn == "match") ||
-                (hn == "recv-match")) {
+                (hn == "recv-match") ||
+                (hn == "if-some") ||
+                (hn == "when-some") ||
+                (hn == "if-match") ||
+                (hn == "when-match")) {
                 cons(hd, xae_mod_rw_exprs(args, lex, env))
             } else if ((hn == "setq") || (hn == "defvar") || (hn == "while")) {
                 xae_raise(concat("Pure error: Alien is strictly pure; ", hn, " is not supported"))

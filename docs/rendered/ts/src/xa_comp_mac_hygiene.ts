@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 153 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1166,7 +1166,9 @@ export function xaModRwType(texpr: unknown, tpset: unknown, env: unknown): unkno
  * pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
  */
 export function xaModPatEval(pat: unknown, headp: unknown, env: unknown, pvars: unknown, kstk: unknown): unknown {
-  if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
+  if (((headp === null) && pairp(pat) && al_truthy(xaMpatRichP(pat)))) {
+    return xaModPatRich(pat, env, pvars, kstk);
+  } else if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return xaModPatCont(pat, pvars, env, kstk);
   } else if (symbolp(pat)) {
     const sn = stringDowncase(al_str(pat));
@@ -1207,6 +1209,105 @@ export function xaModPatEval(pat: unknown, headp: unknown, env: unknown, pvars: 
         return xaModPatList(tail(pat), env, pvars, cons([0n, [nhd]], kstk));
       }
     }
+  }
+}
+
+/**
+ * Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
+ * as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
+ */
+export function xaModPatRich(pat: unknown, env: unknown, pvars: unknown, kstk: unknown): unknown {
+  const r = xaModPatRichSlots(xaMpatPslotsFull(pat), env, pvars, pvars, null);
+  return xaModPatCont(xaMpatPfillFull(pat, head(r)), tail(r), env, kstk);
+}
+
+/** Rewrites the full slots of a rich pattern; returns `(values . pvars)`. */
+export function xaModPatRichSlots(slots: unknown, env: unknown, lex: unknown, pvars: unknown, acc: unknown): unknown {
+  if ((slots === null)) {
+    return cons(reverse(acc), pvars);
+  } else {
+    const s = head(slots);
+    const k = head(s);
+    const v = nth(1n, s);
+    if (al_equal(k, "P")) {
+      const r = xaModPatEval(v, null, env, pvars, null);
+      return xaModPatRichSlots(tail(slots), env, lex, tail(r), cons(head(r), acc));
+    } else if (al_equal(k, "B")) {
+      return xaModPatRichSlots(tail(slots), env, lex, xaAvlPut(stringDowncase(al_str(v)), true, pvars), cons(v, acc));
+    } else if (al_equal(k, "T")) {
+      return xaModPatRichSlots(tail(slots), env, lex, pvars, cons(xaModRwType(v, xaNthSafe(11n, env), env), acc));
+    } else {
+      return xaModPatRichSlots(tail(slots), env, lex, pvars, cons(xaModRwExpr(v, lex, env), acc));
+    }
+  }
+}
+
+/**
+ * Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
+ * initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
+ */
+export function xaModRwBform(hd: unknown, hn: unknown, args: unknown, lex: unknown, env: unknown): unknown {
+  if (al_truthy(xaStrIn(hn, "if-match", "when-match"))) {
+    if ((pairp(args) && pairp(tail(args)))) {
+      const pr = xaModPatEval(head(args), null, env, lex, null);
+      const ne = xaModRwExpr(nth(1n, args), lex, env);
+      const nthen = xaModRwExprs((al_equal(hn, "if-match") ? xaListHeadN(tail(tail(args)), 1n) : tail(tail(args))), tail(pr), env);
+      const nelse = (al_equal(hn, "if-match") ? xaModRwExprs(xaListTailSafe(args, 3n), lex, env) : null);
+      return cons(hd, cons(head(pr), cons(ne, xaAppendFast(nthen, nelse))));
+    } else {
+      return cons(hd, args);
+    }
+  } else if (pairp(args)) {
+    const sr = xaModRwSomeSpec(head(args), lex, env);
+    const nthen = xaModRwExprs((al_equal(hn, "if-some") ? xaListHeadN(tail(args), 1n) : tail(args)), tail(sr), env);
+    const nelse = (al_equal(hn, "if-some") ? xaModRwExprs(xaListTailSafe(args, 2n), lex, env) : null);
+    return cons(hd, cons(head(sr), xaAppendFast(nthen, nelse)));
+  } else {
+    return cons(hd, args);
+  }
+}
+
+/** First `n` elements of a list. */
+export function xaListHeadN(xs: unknown, n: unknown): unknown {
+  return xaListHeadNAcc(xs, n, null);
+}
+
+/** Worker of `xa-list-head-n`. */
+export function xaListHeadNAcc(xs: unknown, n: unknown, acc: unknown): unknown {
+  if (((n <= 0n) || (pairp(xs) === null))) {
+    return reverse(acc);
+  } else {
+    return xaListHeadNAcc(tail(xs), (n - 1n), cons(head(xs), acc));
+  }
+}
+
+/** Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`. */
+export function xaModRwSomeSpec(spec: unknown, lex: unknown, env: unknown): unknown {
+  if ((pairp(spec) && symbolp(head(spec)) && (!(head(spec) === null)))) {
+    return cons(
+      cons(head(spec), xaModRwExprs(tail(spec), lex, env)),
+      xaAvlPut(stringDowncase(al_str(head(spec))), true, lex)
+    );
+  } else {
+    return xaModRwSomeEnts(spec, lex, env, null);
+  }
+}
+
+/** Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders. */
+export function xaModRwSomeEnts(bs: unknown, lex: unknown, env: unknown, acc: unknown): unknown {
+  if ((pairp(bs) === null)) {
+    return cons(reverse(acc), lex);
+  } else {
+    const b = head(bs);
+    const lhs = (pairp(b) ? head(b) : null);
+    const x = (pairp(lhs) ? head(lhs) : lhs);
+    const nlhs = (
+      (pairp(lhs) && pairp(tail(lhs)))
+        ? [head(lhs), xaModRwType(nth(1n, lhs), xaNthSafe(11n, env), env)]
+        : lhs
+    );
+    const nb = (pairp(b) ? cons(nlhs, xaModRwExprs(tail(b), lex, env)) : b);
+    return xaModRwSomeEnts(tail(bs), ((symbolp(x) && (!(x === null))) ? xaAvlPut(stringDowncase(al_str(x)), true, lex) : lex), env, cons(nb, acc));
   }
 }
 
@@ -2822,7 +2923,9 @@ export function xaModRwExprEval(expr: unknown, lex: unknown, env: unknown, kstk:
       return xaModRwExprList(expr, lex, env, kstk);
     } else {
       const hn = stringDowncase(al_str(hd));
-      if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+      if (al_truthy(xaStrIn(hn, "if-some", "when-some", "if-match", "when-match"))) {
+        return xaModRwExprCont(xaModRwBform(hd, hn, args, lex, env), lex, env, kstk);
+      } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaModRwExprCont((
           (al_equal(hn, "quote") &&
             (!(nth(7n, env) === null)) &&

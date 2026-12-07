@@ -306,7 +306,8 @@
 ;; Return an updated `stbl` carrying `let`/`par-let`/`let*` binding types when Rust trait bounds or
 ;; trait declarations are active, leaving `stbl` untouched otherwise.
 (def xar-stbl-let-tys (stbl bnds (is-star bool) (lang str))
-  (if (and (equal lang "rust") (not (null stbl)) (or (has stbl "__cur_bounds") (has stbl "__has_traits")))
+  (if (and (equal lang "rust") (not (null stbl))
+           (or (has stbl "__cur_bounds") (has stbl "__has_traits") (has stbl "__xar_t18_rust_scope")))
     (if is-star
       (xar-stbl-letstar-tys-loop bnds stbl)
       (let ((vt (map-get-or stbl "__cur_var_tys" (map))))

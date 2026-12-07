@@ -135,10 +135,10 @@ enter_probe:
     push %r14
     push %r15
     mov %rsp, probe_resume_sp(%rip)
-    pushq $0x23              /* User SS */
+    pushq $0x2b              /* User SS */
     pushq $0x40001000        /* Probe uses no stack memory. */
     pushq $2                 /* Interrupts off; no IOPL. */
-    pushq $0x2b              /* User CS */
+    pushq $0x33              /* User CS */
     pushq $0x40000000
     xor %eax, %eax
     xor %ebx, %ebx
@@ -165,6 +165,31 @@ kernel_stack_fault:
     ud2
 
 .global isr_ud, isr_gp, isr_pf, isr_df, isr_bad
+/* Normalize the architectural error word for synchronous traps and fatal IST events. */
+.macro user_isr vector, has_error=0
+.global isr_\vector
+isr_\vector:
+.if !\has_error
+    pushq $0
+.endif
+    pushq $\vector
+    jmp trap
+.endm
+user_isr 0
+user_isr 1
+user_isr 2                 /* NMI uses IST4 even when SYSCALL has a user RSP. */
+user_isr 3
+user_isr 4
+user_isr 5
+user_isr 7
+user_isr 10, 1
+user_isr 11, 1
+user_isr 12, 1
+user_isr 16
+user_isr 17, 1
+user_isr 18                /* #MC terminates from IST5, without touching GS. */
+user_isr 19
+user_isr 21, 1
 isr_df:
     pushq $8                 /* Runs on IST2; the CPU pushed a zero error word. */
     jmp trap
@@ -188,12 +213,7 @@ isr_bad:
     xor %edx, %edx
     xor %ecx, %ecx
     xor %r8d, %r8d
-    cld
-    and $-16, %rsp
-    call kernel_fault
-1:  cli
-    hlt
-    jmp 1b
+    jmp trap_dispatch
 trap:
     mov $0x10, %ax
     mov %ax, %ds
@@ -204,9 +224,18 @@ trap:
     mov 24(%rsp), %rdx       /* saved CS (RPL indicates origin) */
     mov %cr2, %rcx
     mov 16(%rsp), %r8        /* saved RIP */
+trap_dispatch:
+    pushfq                   /* Clear access override without requiring CPUID.SMAP/STAC. */
+    andq $~(1 << 18), (%rsp)
+    popfq
     cld
     and $-16, %rsp
     call kernel_fault
+    test %eax, %eax
+    jnz os_leave_user
+    xor %eax, %eax
+    mov %ax, %fs
+    mov %ax, %gs
     mov probe_resume_sp(%rip), %rsp
     pop %r15
     pop %r14
@@ -235,11 +264,15 @@ gdt:
     .quad 0x00cf9a000000ffff /* 08: bootstrap 32-bit code */
     .quad 0x00cf92000000ffff /* 10: Ring 0 data */
     .quad 0x00af9a000000ffff /* 18: Ring 0 long code */
-    .quad 0x00cff2000000ffff /* 20: Ring 3 data */
-    .quad 0x00affa000000ffff /* 28: Ring 3 long code */
+    .quad 0x00cf92000000ffff /* 20: Ring 0 data, SYSCALL CS+8 */
+    .quad 0x00cff2000000ffff /* 28: Ring 3 data, SYSRET STAR+8 */
+    .quad 0x00affa000000ffff /* 30: Ring 3 long code, SYSRET STAR+16 */
 .global tss_descriptor
 tss_descriptor:
-    .quad 0, 0              /* 30: 64-bit TSS, filled once by kernel_main. */
+    .if (tss_descriptor - gdt) != 0x38
+    .error "TSS selector must match LTR"
+    .endif
+    .quad 0, 0              /* 38: 64-bit TSS, filled once by kernel_main. */
 gdt_end:
 gdt_ptr:
     .word gdt_end - gdt - 1
@@ -251,6 +284,7 @@ boot_reject_msg: .asciz "AlienOS: bad boot info\n"
 
 .section .bss,"aw",@nobits
 .balign 4096
+.global pml4, pd_low, pd_mmio
 pml4:       .skip 4096
 pdpt:       .skip 4096
 pd_low:     .skip 4096
@@ -269,5 +303,14 @@ pf_ist_top:
 df_ist_stack: .skip 4096      /* IST2: #DF never shares a stack with the fault it reports. */
 .global df_ist_top
 df_ist_top:
+db_ist_stack: .skip 4096      /* IST3: #DB can arrive before SYSCALL switches off user RSP. */
+.global db_ist_top
+db_ist_top:
+nmi_ist_stack: .skip 4096
+.global nmi_ist_top
+nmi_ist_top:
+mc_ist_stack: .skip 4096
+.global mc_ist_top
+mc_ist_top:
 probe_resume_sp: .skip 8
 .section .note.GNU-stack,"",@progbits

@@ -391,7 +391,7 @@ def xar_erl_cap_atom(s, max_len):
 # Render an Alien symbol as a bare Erlang atom when valid, or a single-quoted Erlang atom otherwise,
 # capping BEAM UTF-8 atom length safely below BEAM's 255-byte limit.
 def xar_erl_atom_lit(raw, kw):
-    r = xar_erl_cap_atom(raw, 240)
+    r = xar_erl_cap_atom(xar_t18_erl_symbol_spelling(raw), 240)
     if al_truthy(xar_erl_bare_atom_p(r, kw)):
         return r
     else:
@@ -1600,7 +1600,9 @@ def xar_erl_cond(expr, env, stbl):
     local = al_bool((not (xar_erl_env_rmap(env).get(hn) is None)))
     args = (tail(expr) if pairp(expr) else None)
     n = xar_proper_list_len(args)
-    if ((not al_truthy(local)) and al_equal(hn, "not") and al_num_eq(n, 1)):
+    if al_truthy(xar_t18_predicate_p(expr)):
+        return xar_erl_expr(expr, env, stbl, None, 0)
+    elif ((not al_truthy(local)) and al_equal(hn, "not") and al_num_eq(n, 1)):
         s, u1 = xar_erl_cond(head(args), env, stbl)
         return (("(not " + s + ")"), u1)
     elif ((not al_truthy(local)) and al_truthy(xar_str_eq2(hn, "and", "or")) and (n >= 2)):
@@ -2328,7 +2330,9 @@ def xar_erl_render_spawn(args, env, stbl):
 def xar_erl_expr(expr, env, stbl, in_seq, lvl):
     kw = xar_erl_env_kw(env)
     u = xar_erl_env_used(env)
-    if (expr is None):
+    if al_truthy(xar_t18_marker_p(expr)):
+        return (xar_t18_expr(expr, env, stbl, "erl"), u)
+    elif (expr is None):
         return ("nil", u)
     elif (al_eq(expr, True) and (xar_erl_env_rmap(env).get("t") is None)):
         return ("true", u)

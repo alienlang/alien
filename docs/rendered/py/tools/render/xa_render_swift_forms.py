@@ -1634,7 +1634,7 @@ def xar_render_swift_program_full(forms0, annotate, cases, docs):
                                                                     (
                                                                         lambda out:
                                                                             [out, al_at(stats, 0), al_at(stats, 1), al_at(stats, 2), xar_count_lines(out)]
-                                                                    )(xar_go_fix_utf8((banner + body)))
+                                                                    )(xar_go_fix_utf8((banner + xar_t18_swift_prelude(body) + body)))
                                                             )(xar_sw_render_top_loop(forms, stbl, annotate, env0, docs, "t:", 0, None, 0, None))
                                                     )(xar_sw_render_banner(stats))
                                             )(xar_sw_env_seed_top_defs(forms, xar_sw_env_empty(stbl), stbl))

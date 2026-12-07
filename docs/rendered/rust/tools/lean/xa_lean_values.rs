@@ -137,7 +137,9 @@ pub fn xal_aval_or_conds(alts: Val, sv: Val, vmap: Val, smap: Val, acc: Val) -> 
 
 /// Compiles an Alien `match` pattern into Lean `Option Bool` predicates over the scrutinee (`none` means opaque/unmodelled).
 pub fn xal_aval_pat_conds(pat: Val, sv: Val, vmap: Val, smap: Val, acc: Val) -> Val {
-    if pat.is_none() {
+    if al_truthy(&(xal_t18a_pat_p(pat))) {
+        xal_t18a_pat_conds(pat, sv, vmap, smap, acc)
+    } else if pat.is_none() {
         cons(concat("(some (decide (", sv, " = AVal.nil)))"), acc)
     } else if al_eq(pat, true) {
         cons(concat("(some (decide (", sv, " = aTrue)))"), acc)
@@ -229,7 +231,9 @@ pub fn xal_aval_pat_vec_binds(pats: Val, sv: Val, idx: Val, vmap: Val, smap: Val
 /// Extracts Lean `(var . scrutinee-projection)` bindings introduced by a `match` pattern (an `else` left after
 /// `xal-mnorm-pat` binds like any variable).
 pub fn xal_aval_pat_binds(pat: Val, sv: Val, vmap: Val, smap: Val, bnds: Val, bvs: Val) -> Val {
-    if (pat.is_none() || al_eq(pat, true) || numberp(pat) || stringp(pat)) {
+    if al_truthy(&(xal_t18a_pat_p(pat))) {
+        xal_t18a_pat_binds(pat, sv, vmap, smap, bnds, bvs)
+    } else if (pat.is_none() || al_eq(pat, true) || numberp(pat) || stringp(pat)) {
         cons(bnds, bvs)
     } else if symbolp(pat) {
         if (al_eq(pat, sym("_")) ||
@@ -516,6 +520,8 @@ pub fn xal_emit_match_clauses(clauses: Val, nf: Val, int_vars: Val, tenv: Val, b
         let sr = xal_split_match_clause(cl);
         if (al_at(sr, 0)).is_none() {
             xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt)
+        } else if al_truthy(&(xal_t18a_clause_p(sr))) {
+            xal_t18a_emit_clause(sr, tail(clauses), nf, int_vars, tenv, bvars, is_adt)
         } else {
             let pat = al_at(sr, 1);
             let hasg = al_at(sr, 2);

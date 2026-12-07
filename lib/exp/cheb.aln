@@ -203,7 +203,7 @@
             (match (dct v s)
               ((res/Err msg) (res/Err msg))
               ((res/Ok c)
-               (let* ((fft-floor (f64* 2.220446049250313e-16 (f64+ 2.0 (f64* 0.25 (mp/log2 (f64 n))))))
+               (let* ((fft-floor (f64* 2.220446049250313e-16 (f64+ 2.0 (f64* 0.25 (mp/log2 (f64 (if (fx< n 1) 1 n)))))))
                       (last (chop c n s (fmax-m fft-floor (f64* 0.5 tol))))
                       (end (fx+ last (if (fx> last 64) (fxshr last 3) 8)))
                       (fine-floor (if (f64< tol 8.881784197001252e-16) (f64* 0.25 fft-floor) 5.551115123125783e-17))
@@ -218,13 +218,14 @@
                           ((fx<= next max-n) (adaptive f a b h ah tol next max-n v))
                           (t (adaptive f a b h ah tol max-n max-n (f64-vec-make 0 0.0)))))))))))))))
 
-  ;; Doubles the Lobatto order starting at 16 and chops the machine-zero tail on convergence.
+  ;; Doubles the Lobatto order starting at 16 (or at the whole budget below 16) and chops the machine-zero tail.
   (def cheb-from-fn ((f (fn (f64) f64)) (a f64) (b f64) (tol f64) (limits ChebLimits)) -> (res/Result ChebFun str)
     (if (not (and (cheb-limits-valid-p limits) (cheb-interval-valid-p a b)
                (fge-m tol 2.220446049250313e-16) (f64< tol 1.0)))
       (res/Err "cheb: invalid interval, tolerance or limits")
-      (let ((h (half-width-raw a b)))
-        (adaptive f a b h (f64+ a h) tol 16 (degree-budget limits) (f64-vec-make 0 0.0)))))
+      (let ((h (half-width-raw a b))
+            (max-n (degree-budget limits)))
+        (adaptive f a b h (f64+ a h) tol (if (fx< max-n 16) max-n 16) max-n (f64-vec-make 0 0.0)))))
 
   ;; Backward derivative recurrence with two unscaled accumulators.
   (def- derivative ((c f64-vec) (d !f64-vec) (k i64) (next f64) (later f64) (h f64)) -> f64-vec

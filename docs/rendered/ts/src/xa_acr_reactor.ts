@@ -1357,7 +1357,7 @@ function xaAcrReactorCoreSigs(): unknown {
     ["rt_acr_reactor_fdsh_ptr", ["i64"], ["i64"]],
     ["rt_acr_reactor_lock_home", ["i64"], ["i64"]],
     ["rt_acr_reactor_claim_fallback", ["i64"], ["i64"]],
-    ["rt_acr_reactor_rehome", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_reactor_rehome", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
     ["rt_acr_reactor_lock_route", ["i64", "i64"], ["i64"]],
     ["rt_acr_reactor_pack_ev", ["i64", "i64", "i64"], null],
     ["rt_acr_reactor_fdwt_ptr", ["i64"], ["i64"]],

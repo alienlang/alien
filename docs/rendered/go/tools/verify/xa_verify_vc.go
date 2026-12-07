@@ -3803,6 +3803,8 @@ func xanVcFindBoundCtor(sv any, st any) any {
 func xanPatWildLikeP(pat any, vmap any) any {
 	if (alEq(pat, alSym("_")) || alEq(pat, alSym("else")) || alEq(pat, true)) {
 		return true
+	} else if alEq(pat, alSym("__xt18a_end")) {
+		return nil
 	} else if (symbolp(pat) && (!(pat == nil))) {
 		return (!(alHas(vmap, pat) && (alAt(alGet(vmap, pat), 2) == nil)))
 	} else if (pairp(pat) && alEq(alHead(pat), alSym("or"))) {
@@ -3829,7 +3831,9 @@ func xanPatsAnyWildLikeP(ps any, vmap any) any {
 func xanVcMatchPat(pat any, sv any, sk0 any, env any, st any, genv any, fromOr any, isTop any, trustInv any) any {
 	u := xanUtdP(sk0)
 	sk := xanStripUtd(sk0)
-	if (alTruthy(u) &&
+	if alTruthy(xanT18aPatP(pat)) {
+		return xanT18aVcMatchPat(pat, sv, sk0, env, st, genv, trustInv)
+	} else if (alTruthy(u) &&
 		alTruthy(isTop) &&
 		pairp(sk) &&
 		(alEq(alHead(sk), alSym("data")) || alEq(alHead(sk), alSym("struct"))) &&
@@ -4511,7 +4515,7 @@ func xanVcEvalMatchClausesLoop(cls any, sv any, sk any, env any, sts any, covAdt
 					mEsts := alAt(mr, 0)
 					fSts := alAt(mr, 1)
 					return xanLetOk(
-						(gr(func() any { if alTruthy(hasg) { return xanVcEvalGuardEsts(guard, mEsts, genv, nil, nil) }; return alCons(true, alCons(mEsts, nil)) }()))(),
+						(gr(xanT18aGuardEsts(hasg, guard, mEsts, env, genv)))(),
 						func() any {
 							runEsts := alHead(gr)
 							gfailSts := alTail(gr)

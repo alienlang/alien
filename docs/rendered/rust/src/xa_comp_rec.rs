@@ -15,12 +15,12 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
+/// Lowercased head name of a record type form (`"record"`, `"!record"` or the Wave-T18 borrow `"&record"`), else nil, so callers can test a raw
 /// annotation without parsing it.
 pub fn xa_rec_head_name(typ: Val) -> Val {
     if (pairp(typ) && symbolp(head(typ)) && (!head(typ).is_none())) {
         let s = string_downcase(head(typ).to_string());
-        if ((s == "record") || (s == "!record")) {
+        if ((s == "record") || (s == "!record") || (s == "&record")) {
             s
         } else {
             None
@@ -30,7 +30,7 @@ pub fn xa_rec_head_name(typ: Val) -> Val {
     }
 }
 
-/// True when a raw type annotation is a `(record ...)` or `(!record ...)` form.
+/// True when a raw type annotation is a `(record ...)`, `(!record ...)` or `(&record ...)` form.
 pub fn xa_rec_type_p(typ: Val) -> Val {
     (!xa_rec_head_name(typ).is_none())
 }

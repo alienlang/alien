@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 178 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3559,4 +3559,135 @@ def xal_expand_modules(forms):
                     xal_mod_rw_top_list(forms, env0, None, None)
             )([None, al_at(col, 2), al_at(col, 3), al_at(col, 4), {}, {}, al_at(col, 0), None, al_at(col, 3)])
         )
+
+# True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+def xal_t18c_lean_bor_head_p(s) -> bool:
+    return (
+        stringp(s) and
+        (
+            al_equal(s, "&vec") or
+            (
+                al_equal(s, "&map") or
+                (
+                    al_equal(s, "&record") or
+                    (
+                        al_equal(s, "&strbuf") or
+                        (
+                            al_equal(s, "&i64-vec") or
+                            (
+                                al_equal(s, "&f64-vec") or
+                                (al_equal(s, "&f32-vec") or (al_equal(s, "&i32-vec") or al_equal(s, "&u8-vec")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+def xal_t18c_lean_erase_type(ty):
+    if (symbolp(ty) and
+        (not (ty is None)) and
+        al_truthy(xal_t18c_lean_bor_head_p(string_downcase(str(ty))))):
+        return string_to_symbol(al_sub(str(ty), 1, al_len(str(ty))))
+    elif (pairp(ty) and
+        symbolp(head(ty)) and
+        (not (head(ty) is None)) and
+        al_truthy(xal_t18c_lean_bor_head_p(string_downcase(str(head(ty)))))):
+        return cons(string_to_symbol(al_sub(str(head(ty)), 1, al_len(str(head(ty))))), tail(ty))
+    else:
+        return ty
+
+# Reverses `acc` in front of an (improper) tail.
+def xal_t18c_lean_rev_tail(acc, tail_2):
+    if (acc is None):
+        return tail_2
+    else:
+        return xal_t18c_lean_rev_tail(tail(acc), cons(head(acc), tail_2))
+
+# A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+def xal_t18c_lean_erase_params(ps, acc):
+    if (not pairp(ps)):
+        return xal_t18c_lean_rev_tail(acc, ps)
+    else:
+        p = head(ps)
+        return xal_t18c_lean_erase_params(tail(ps), cons(
+            (
+                cons(head(p), cons(xal_t18c_lean_erase_type(head(tail(p))), tail(tail(p))))
+                if (pairp(p) and pairp(tail(p)))
+                else p
+            ),
+            acc
+        ))
+
+# One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies).
+def xal_t18c_lean_erase_form(f):
+    if (not (pairp(f) and symbolp(head(f)) and (not (head(f) is None)) and pairp(tail(f)))):
+        return f
+    else:
+        h = string_downcase(str(head(f)))
+        if ((al_equal(h, "def") or
+                al_equal(h, "def-") or
+                al_equal(h, "defun") or
+                al_equal(h, "defun-local")) and
+            pairp(tail(tail(f)))):
+            return cons(
+                head(f),
+                cons(
+                    head(tail(f)),
+                    cons(xal_t18c_lean_erase_params(head(tail(tail(f))), None), tail(tail(tail(f))))
+                )
+            )
+        elif al_equal(h, "module"):
+            return cons(head(f), cons(head(tail(f)), xal_t18c_lean_erase_forms(tail(tail(f)), None)))
+        else:
+            return f
+
+# Every top-level form with borrow parameter types erased.
+def xal_t18c_lean_erase_forms(forms, acc):
+    if (not pairp(forms)):
+        return xal_t18c_lean_rev_tail(acc, forms)
+    else:
+        return xal_t18c_lean_erase_forms(tail(forms), cons(xal_t18c_lean_erase_form(head(forms)), acc))
+
+# Self-test source using `&` borrow parameters (`bor` t) or the same program with plain base types (`bor` nil).
+def xal_t18c_lean_st_src(bor: bool) -> str:
+    return ("(def rd ((v " + ("(&vec i64)" if al_truthy(bor) else "(vec i64)") + ") (m " + ("(&map str i64)" if al_truthy(bor) else "(map str i64)") + ")) -> i64\n" + "  (+ (len v) (map-get-or m \"k\" 0)))\n" + "(def- tot ((v " + ("(&vec i64)" if al_truthy(bor) else "(vec i64)") + ") (i i64) (acc i64)) -> i64\n" + "  (if (>= i (len v)) acc (tot v (+ i 1) (+ acc 1))))\n")
+
+# Wave-T18 self-check: extracting a program with `&` borrow parameters gives byte-identical Lean to the same program
+# with plain base types (the erasure is exact), and a borrow type outside a parameter fails closed.
+# !caps: !io
+def xal_st_t18c_lean_erasure() -> bool:
+    pb = xal_parse_lisp_guarded(xal_t18c_lean_st_src(True))
+    pp = xal_parse_lisp_guarded(xal_t18c_lean_st_src(None))
+    pf = xal_parse_lisp_guarded("(struct S (a (&vec i64)))\n(def f ((s S)) -> i64 1)\n")
+    ok = (
+        (
+            (
+                (
+                    lambda ok1, r1, _d1, _l1:
+                        (
+                            lambda ok2, r2, _d2, _l2:
+                                (
+                                    lambda ok3, _r3, _d3, _l3:
+                                        (
+                                            ((al_equal(r1, r2) and al_bool((ok3 is None))) if al_truthy(ok2) else None)
+                                            if al_truthy(ok1)
+                                            else None
+                                        )
+                                )(*(xal_translate_program_roots(xal_t18c_lean_erase_forms(tail(pf), None), "T18c", None, None)))
+                        )(*(xal_translate_program_roots(tail(pp), "T18c", None, None)))
+                )(*(xal_translate_program_roots(xal_t18c_lean_erase_forms(tail(pb), None), "T18c", None, None)))
+                if al_truthy(head(pf))
+                else None
+            )
+            if al_truthy(head(pp))
+            else None
+        )
+        if al_truthy(head(pb))
+        else None
+    )
+    print((("[PASS] " if al_truthy(ok) else "[FAIL] ") + "Wave-T18 & borrow erasure: borrow program extracts byte-identically to its base-type twin; a borrow field fails closed"))
+    return ok
 

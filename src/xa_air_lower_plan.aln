@@ -1860,7 +1860,7 @@
           acc)))))
 
 ;; Explicit-stack walk behind xa-air-l-uniq-expr-base over `(expr . shadow)` items; `shadow` maps each name a walked
-;; `let`/`let*` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
+;; `let`/`let*`/`mv-let` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
 ;; with no unique kind, or a second kind, fails the walk with nil, and a diverging leaf (`error`) adds no kind.
 (def xa-air-l-uniq-walk (stk acc env st)
   (if (null stk)
@@ -1889,9 +1889,10 @@
       (let ((k (xa-sb-get-val nm sh))) (if (equal k "") nil k))
       (xa-air-l-uniq-sym-base e env st))))
 
-;; Step for a call form `(hn . args)`: a join yields its value arms, `__xa_uniq` its initializer (a contract `cc-borrow`
-;; read is shared), `return-val` diverges, a local head yields no kind and a module function head its `!T` return kind,
-;; else the builtin step.
+;; Step for a call form `(hn . args)`: a join yields its value arms (a two-armed `if`, which falls through to a shared
+;; nil, yields none), `__xa_uniq` its initializer (a contract `cc-borrow` read, or the nil-based marker of a typed match,
+;; whose third slot is not `cc-borrow`, is entered or refused accordingly), `return-val` diverges, a local head yields no
+;; kind and a module function head its `!T` return kind, else the builtin step.
 (def xa-air-l-uniq-form-step (hn args sh env st)
   (let ((argc (xa-list-len args)))
     (cond
@@ -1900,6 +1901,7 @@
       ((equal hn "case") (if (fx>= argc 2) (xa-air-l-uniq-case-arms (cdr args) sh nil) nil))
       ((equal hn "progn") (if (fx>= argc 1) (list (cons (xa-air-l-uniq-last args) sh)) nil))
       ((or (equal hn "let") (equal hn "let*")) (xa-air-l-uniq-let-arm args sh st))
+      ((equal hn "mv-let") (xa-air-l-uniq-mvlet-arm args sh))
       ((equal hn "__xa_uniq")
        (if (and (fx>= argc 2) (not (and (fx>= argc 3) (eq (nth 2 args) 'cc-borrow)))) (list (cons (nth 1 args) sh)) nil))
       ((equal hn "return-val") 'div)
@@ -1907,7 +1909,8 @@
       ((and (not (xa-bi-alias-p hn)) (xa-sb-has-p hn (xa-air-l-st-fnsigs st))) (xa-air-l-uniq-call-base hn st))
       (t (xa-air-l-uniq-bi-step (xa-bi-name hn) args argc sh env st)))))
 
-;; Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error`, or nil.
+;; Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error` (also its
+;; `__xa_b_error` alias, the `match` fallthrough), or nil.
 (def xa-air-l-uniq-bi-step (bn args argc sh env st)
   (let* ((fp (xa-air-l-uniq-fresh-base bn argc))
          (ui (if (null fp) (xa-air-l-uniq-upd-idx bn argc) -1)))
@@ -1949,6 +1952,21 @@
     (let ((sh2 (xa-air-l-uniq-let-shadow (car args) sh (xa-air-l-st-setqnames st))))
       (if (eq sh2 'bad) nil (list (cons (xa-air-l-uniq-last (cdr args)) sh2))))
     nil))
+
+;; Last body form of a walked `mv-let` as one arm whose shadow adds its binders as plain names (the uniqueness checker
+;; binds them shared), else nil for a malformed form or an empty body.
+(def xa-air-l-uniq-mvlet-arm (args sh)
+  (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-air-proper-list-p (car args)))
+    (let ((sh2 (xa-air-l-uniq-plain-shadow (car args) sh)))
+      (if (eq sh2 'bad) nil (list (cons (xa-air-l-uniq-last (cdr (cdr args))) sh2))))
+    nil))
+
+;; Shadow map extended with symbol binders that own nothing (""), or `'bad` for a non-symbol binder.
+(def xa-air-l-uniq-plain-shadow (vars sh)
+  (cond
+    ((null vars) sh)
+    ((or (not (symbolp (car vars))) (null (car vars))) 'bad)
+    (t (xa-air-l-uniq-plain-shadow (cdr vars) (xa-sb-put (symbol-to-string (car vars)) "" sh)))))
 
 ;; Shadow map extended with a binding list in order: a binder whose initializer is a `(__xa_uniq "kind" ...)` cast (a
 ;; `!T` binding the uniqueness checker verified) owns that kind; any other binder, or a name `__xa_setq` mutates, owns

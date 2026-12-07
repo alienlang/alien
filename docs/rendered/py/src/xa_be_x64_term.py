@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -115,7 +117,7 @@ def xa_be_x64_bref_edge_movs(bref, air_fn, ctx):
                 else:
                     return [[sym("mov"), d, s]]
             else:
-                movs = xa_air_ra_resolve_parcopy(pairs, "r11")
+                movs = xa_be_x64_resolve_parcopy_fr(pairs, fr)
                 if (pairp(movs) and al_eq(head(movs), sym("err"))):
                     raise RuntimeError(("Edge parcopy error: " + nth(1, movs)))
                 else:

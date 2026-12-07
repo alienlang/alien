@@ -2550,7 +2550,7 @@ xa_acr_rt_core_spawn_args() ->
                 [
                     'let*',
                     [
-                        [true_w, i64, ['val->i64', [true]]],
+                        [true_w, i64, ['val->i64', ['$alien:sym:true']]],
                         [a0, i64, [load, i64, ['i64->ptr', ['-', aw, 1]], 8]],
                         [tl1, i64, [load, i64, ['i64->ptr', ['-', aw, 1]], 16]],
                         [w0, i64, 0],

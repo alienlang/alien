@@ -97,7 +97,7 @@
           stk
           (xa-mod-uses-push (xa-list-tail-safe c 1)
             (if patp (xa-mod-uses-pat-names (xa-mod-pat-vars (car c)) bnd) bnd)
-            stk))))))
+            (if patp (xa-mod-uses-push (xa-mpat-dflt-exprs (car c)) bnd stk) stk)))))))
 
 ;; The variable positions of a match pattern: every element but a constructor head, which names a data variant.
 (def xa-mod-pat-vars (p)

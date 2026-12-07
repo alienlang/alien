@@ -358,6 +358,10 @@ func xaePvShapeSpecialP(hn any) any {
 			"defvar",
 			"match",
 			"recv-match",
+			"if-some",
+			"when-some",
+			"if-match",
+			"when-match",
 			"def",
 			"defun",
 			"def-",
@@ -519,6 +523,12 @@ func xaePvShapeFormB(hn any, args any, n any) any {
 		} else {
 			return xaePvShapeMatchCls(args)
 		}
+	} else if (alEqual(hn, "if-some") || alEqual(hn, "when-some")) {
+		xaeT18ParseSome(hn, args)
+		return true
+	} else if (alEqual(hn, "if-match") || alEqual(hn, "when-match")) {
+		xaeT18ParseIfmatch(hn, args)
+		return true
 	} else if (alEqual(hn, "def") ||
 		alEqual(hn, "defun") ||
 		alEqual(hn, "def-") ||
@@ -1243,15 +1253,38 @@ func xaePvForm(hd any, hn any, args any, istop any) any {
 		}
 	} else if alEqual(hn, "cond") {
 		return xaePvClausesAll(args)
-	} else if (alEqual(hn, "case") || alEqual(hn, "match")) {
+	} else if alEqual(hn, "case") {
 		if pairp(args) {
 			_a := xaePvExpr(alHead(args), nil)
 			return xaePvClausesBodies(alTail(args))
 		} else {
 			return xaePvExprs(args, nil)
 		}
+	} else if alEqual(hn, "match") {
+		if pairp(args) {
+			_a := xaePvExpr(alHead(args), nil)
+			_d := xaeT18WalkClsDflts(
+				alTail(args),
+				func(e any) any {
+					return xaePvExpr(e, nil)
+				},
+			)
+			return xaePvClausesBodies(alTail(args))
+		} else {
+			return xaePvExprs(args, nil)
+		}
 	} else if alEqual(hn, "recv-match") {
+		xaeT18WalkClsDflts(
+			args,
+			func(e any) any {
+				return xaePvExpr(e, nil)
+			},
+		)
 		return xaePvRecvClauses(args)
+	} else if (alEqual(hn, "if-some") || alEqual(hn, "when-some")) {
+		return xaeT18PvSome(hn, args)
+	} else if (alEqual(hn, "if-match") || alEqual(hn, "when-match")) {
+		return xaeT18PvIfmatch(hn, args)
 	} else {
 		return xaePvFormB(hn, args, istop)
 	}
@@ -1627,6 +1660,10 @@ func xaeMacReservedP(hn any) any {
 		alEqual(hn, "case") ||
 		alEqual(hn, "match") ||
 		alEqual(hn, "recv-match") ||
+		alEqual(hn, "if-some") ||
+		alEqual(hn, "when-some") ||
+		alEqual(hn, "if-match") ||
+		alEqual(hn, "when-match") ||
 		alEqual(hn, "let") ||
 		alEqual(hn, "let*") ||
 		alEqual(hn, "par-let") ||
@@ -2242,7 +2279,8 @@ func xaeMacUsesMatchCls(cls any, isrecv any, lex any, stk any) any {
 				)
 			} else {
 				nlex := xaeMacClausePatLex(pat, lex)
-				return xaeMacUsesMatchCls(alTail(cls), isrecv, lex, xaeMacPushLex(crem, nlex, stk))
+				s0 := xaeT18MacUsesPatDflts(pat, lex, stk)
+				return xaeMacUsesMatchCls(alTail(cls), isrecv, lex, xaeMacPushLex(crem, nlex, s0))
 			}
 		}
 	}
@@ -2311,6 +2349,13 @@ func xaeMacUsesCode(stk any, mset any) any {
 				)
 			} else if alEqual(hn, "recv-match") {
 				return xaeMacUsesCode(xaeMacUsesMatchCls(tl, true, lex, rem), mset)
+			} else if ((alEqual(hn, "if-some") || alEqual(hn, "when-some")) && pairp(tl)) {
+				return xaeMacUsesCode(xaeT18MacUsesSome(hn, tl, lex, rem), mset)
+			} else if ((alEqual(hn, "if-match") || alEqual(hn, "when-match")) &&
+				pairp(tl) &&
+				pairp(alTail(tl)) &&
+				pairp(alTail(alTail(tl)))) {
+				return xaeMacUsesCode(xaeT18MacUsesIfmatch(hn, tl, lex, rem), mset)
 			} else {
 				return xaeMacUsesCode(alCons(alCons(hd, lex), xaeMacPushLex(tl, lex, rem)), mset)
 			}
@@ -2615,6 +2660,14 @@ func xaeMacPatLex(stk any, lex any) any {
 			if (symbolp(alHead(p)) &&
 				(alEq(alHead(p), alSym("quote")) || alEq(alHead(p), alSym("__xa_vec_lit")))) {
 				return xaeMacPatLex(rem, lex)
+			} else if alTruthy(xaeT18TyPatP(p)) {
+				return xaeMacPatLex(
+					func() any { if pairp(alTail(p)) { return alCons(alHead(alTail(p)), rem) }; return rem }(),
+					lex,
+				)
+			} else if alTruthy(xaeT18RecPatP(p)) {
+				it := xaeT18RecExtractItems(alTail(p), nil, nil)
+				return xaeMacPatLex(xaeMacPushAny(alTail(it), rem), xaeT18AddBindersSet(alHead(it), lex))
 			} else {
 				return xaeMacPatLex(xaeMacPushAny(alTail(p), rem), lex)
 			}
@@ -2663,12 +2716,13 @@ func xaeMacExpMatch(cls any, isrecv any, mmap any, lex any, mid any, tot any, me
 					alCons(alCons([]any{alHead(pat), nt}, nb), acc),
 				)
 			} else {
-				nlex := xaeMacClausePatLex(pat, lex)
+				npat, m0, t0 := xaeT18MacExpPat(pat, mmap, lex, mid, tot, menv)
+				nlex := xaeMacClausePatLex(npat, lex)
 				if (symbolp(alHead(crem)) &&
 					alEqual(stringDowncase(alStr(alHead(crem))), ":when") &&
 					pairp(alTail(crem)) &&
 					pairp(alTail(alTail(crem)))) {
-					ng, m1, t1 := xaeMacExpExpr(alHead(alTail(crem)), mmap, nlex, 0, mid, tot, menv)
+					ng, m1, t1 := xaeMacExpExpr(alHead(alTail(crem)), mmap, nlex, 0, m0, t0, menv)
 					nb, m2, t2 := xaeMacExpList(alTail(alTail(crem)), mmap, nlex, m1, t1, menv, nil)
 					return xaeMacExpMatch(
 						alTail(cls),
@@ -2678,11 +2732,11 @@ func xaeMacExpMatch(cls any, isrecv any, mmap any, lex any, mid any, tot any, me
 						m2,
 						t2,
 						menv,
-						alCons(alCons(pat, alCons(alHead(crem), alCons(ng, nb))), acc),
+						alCons(alCons(npat, alCons(alHead(crem), alCons(ng, nb))), acc),
 					)
 				} else {
-					nb, m1, t1 := xaeMacExpList(crem, mmap, nlex, mid, tot, menv, nil)
-					return xaeMacExpMatch(alTail(cls), isrecv, mmap, lex, m1, t1, menv, alCons(alCons(pat, nb), acc))
+					nb, m1, t1 := xaeMacExpList(crem, mmap, nlex, m0, t0, menv, nil)
+					return xaeMacExpMatch(alTail(cls), isrecv, mmap, lex, m1, t1, menv, alCons(alCons(npat, nb), acc))
 				}
 			}
 		}
@@ -2773,6 +2827,13 @@ func xaeMacExpExpr(expr any, mmap any, lex any, step any, mid any, tot any, menv
 			} else if alEqual(hn, "recv-match") {
 				ncls, m1, t1 := xaeMacExpMatch(args, true, mmap, lex, mid, tot, menv, nil)
 				return alValues(alCons(hd, ncls), m1, t1)
+			} else if ((alEqual(hn, "if-some") || alEqual(hn, "when-some")) && pairp(args)) {
+				return xaeT18MacExpSome(hd, hn, args, mmap, lex, mid, tot, menv)
+			} else if ((alEqual(hn, "if-match") || alEqual(hn, "when-match")) &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				pairp(alTail(alTail(args)))) {
+				return xaeT18MacExpIfmatch(hd, hn, args, mmap, lex, mid, tot, menv)
 			} else if (alEqual(hn, "->>") && pairp(args)) {
 				nf, m1, t1 := xaeMacExpExpr(alHead(args), mmap, lex, 0, mid, tot, menv)
 				nsts, m2, t2 := xaeMacExpTsteps(alTail(args), mmap, lex, m1, t1, menv, nil)

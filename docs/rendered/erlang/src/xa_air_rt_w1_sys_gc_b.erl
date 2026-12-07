@@ -1479,7 +1479,7 @@ xa_air_rt_w1s_rt_w1s_parse_lisp_core_atom_body() ->
             [
                 'if',
                 ['and', ['==', alen, 1], ['==', ['or', c0, 32], 116]],
-                [progn, ['set!', item, [true]], ['set!', have_item, 1]]
+                [progn, ['set!', item, ['$alien:sym:true']], ['set!', have_item, 1]]
             ],
             [
                 'if',

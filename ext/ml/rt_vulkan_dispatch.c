@@ -12,6 +12,11 @@ static RtVulkanStatus run(RtVulkanCtx *ctx, const RtVulkanJob *j, const uint64_t
         case RT_VK_GEMM: return rt_vulkan_gemm_f32(ctx, h[0], h[1], dst, j->m, j->n, j->k, j->ta, j->tb);
         case RT_VK_GEMV: return rt_vulkan_gemv_f32(ctx, h[0], h[1], dst, j->n, j->k, j->tb);
         case RT_VK_Q8_GEMV: return rt_vulkan_q8_0_gemv(ctx, h[0], h[1], h[2], dst, j->n, j->k);
+        case RT_VK_EMBED: return rt_vulkan_embed_f32(ctx, h[0], h[1], dst, j->m, j->n, j->k, (RtVulkanIdKind)j->g);
+        case RT_VK_Q4_GEMV: return rt_vulkan_q4_g32_gemv(ctx, h[0], h[1], h[2], dst, j->n, j->k, j->g);
+        case RT_VK_SDPA:
+            return rt_vulkan_sdpa_f32(ctx, h[0], h[1], h[2], dst, j->b, j->h, j->h_kv, j->m, j->n, j->kv_cap, j->k,
+                                      j->scale, j->tb);
     }
     return RT_VULKAN_ERR_INVALID_ARG;
 }

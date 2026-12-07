@@ -207,7 +207,9 @@
   (def- op-snapshot ((svc (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
     (let* ((kst (get svc "kst")) (e (r/ref-principal-err kst p)))
       (if (not (equal e "")) (vec svc nil e (vec))
-        (let ((g (if (r/ref-arity-p args 3) (r/ref-kind-gate kst p (r/ref-arg-str args 0) 1 "sysinfo") (vec nil (y/os-err "ERR_ARG" "snapshot slot table after")))))
+        (let ((g (if (and (r/ref-arity-p args 3) (stringp (at args 0)) (stringp (at args 1)) (stringp (at args 2)))
+                   (r/ref-kind-gate kst p (at args 0) 1 "sysinfo")
+                   (vec nil (y/os-err "ERR_ARG" "snapshot slot table after")))))
           (if (not (at g 0)) (vec svc nil (at g 1) (vec))
             (let ((rows (table-rows kst (r/ref-arg-str args 1) p)))
               (if (and (null rows) (not (member (r/ref-arg-str args 1) '("domains" "objects" "caps" "frames" "vfs" "audit"))))
@@ -267,9 +269,10 @@
   ;; Broker model (normative obligations of section 10.2)
   ;; ---------------------------------------------------------------------------
 
-  ;; Wrap a booted service with an endpoint table and a global request counter.
+  ;; Wrap a booted service and resume its request sequence; -1 marks exhaustion.
   (def os-broker-new ((svc (map str any))) -> (map str any)
-    (map "svc" svc "eps" (map) "next" 1))
+    (let ((last (get-or svc "last_req_id" -1)))
+      (map "svc" svc "eps" (map) "next" (if (fx< last 1) 1 (y/os-ctr-next last)))))
 
   ;; The wrapped service.
   (def os-broker-svc ((b (map str any))) -> (map str any)
@@ -284,14 +287,14 @@
     (let ((kst (os-service-kst (get b "svc"))))
       (if (and (mapp kst) (mapp (r/ref-dom kst dom))) (put b "eps" (put (get b "eps") endpoint (l/ref-principal-map kst dom))) b)))
 
-  ;; Submit `op args` for an endpoint: the broker supplies req_id and principal: `#(broker status req_id)`.
+  ;; Supply req_id and principal; return `#(broker -1 -1)` if unbound or out of IDs.
   (def os-broker-submit ((b (map str any)) (endpoint str) (op str) (args (vec any))) -> (vec any)
     (let ((pm (os-broker-principal b endpoint)) (id (get b "next")))
-      (if (null pm) (vec b -1 -1)
+      (if (or (null pm) (fx< id 0)) (vec b -1 -1)
         (let* ((args1 (if (equal op "reboot") (vec (fx+ (get (os-service-kst (get b "svc")) "boot_id") 1)) args))
                (text (json/stringify (map "req_id" id "principal" pm "op" op "args" (os-service-to-json args1))))
                (r (os-service-exec (get b "svc") endpoint text))
-               (b1 (put (put b "svc" (at r 0)) "next" (fx+ id 1))))
+               (b1 (put (put b "svc" (at r 0)) "next" (y/os-ctr-next id))))
           (vec (refresh b1 endpoint op args1 (at r 1)) (at r 1) id)))))
 
   ;; True when the stored response of a committed request reports success.

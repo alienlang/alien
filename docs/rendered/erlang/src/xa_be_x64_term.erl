@@ -111,7 +111,7 @@ xa_be_x64_bref_edge_movs(Bref, AirFn, Ctx) ->
                                 false -> [[mov, D, S]]
                             end;
                         false ->
-                            Movs = xa_air_ra_resolve_parcopy(Pairs, "r11"),
+                            Movs = xa_be_x64_resolve_parcopy_fr(Pairs, Fr),
                             case ((is_list(Movs) andalso Movs =/= []) andalso (al_car(Movs) =:= err)) of
                                 true -> error(("Edge parcopy error: " ++ al_nth(1, Movs)));
                                 false -> Movs

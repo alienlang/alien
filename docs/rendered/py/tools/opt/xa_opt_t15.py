@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 76 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 78 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -874,18 +874,28 @@ def xao_t15_let_binders(bs, shadow):
         s = xao_bind_var_sym(head(bs))
         return xao_t15_let_binders(tail(bs), (map_put(shadow, s, True) if al_truthy(xao_non_nil_sym_p(s)) else shadow))
 
-# Every symbol of a `match` pattern, entered as `'type`: it shadows a builtin of that name but is never trusted as
-# a bound, already-evaluated variable (a pattern also holds constructor names and literals).
+# Every symbol bound by a `match` pattern (including record puns and default binders), entered as `'type`:
+# it shadows a builtin of that name without trusting it as a value.
 # local
 def xao_t15_pat_syms(p, shadow):
-    if (pairp(p) and al_eq(head(p), sym("quote"))):
+    return xao_t15_add_type_syms(xao_collect_match_pat_vars(p, None), shadow)
+
+# Marks a list of bound symbols as `'type` in `shadow` for the literal-get pass.
+# local
+def xao_t15_add_type_syms(vs, shadow):
+    if (vs is None):
         return shadow
-    elif pairp(p):
-        return xao_t15_pat_syms(tail(p), xao_t15_pat_syms(head(p), shadow))
-    elif (al_truthy(xao_non_nil_sym_p(p)) and (not al_eq(p, True))):
-        return map_put(shadow, p, sym("type"))
     else:
+        return xao_t15_add_type_syms(tail(vs), map_put(shadow, head(vs), sym("type")))
+
+# Marks bound pattern symbols across all clauses of a `match` as `'type` in `shadow`.
+# local
+def xao_t15_cls_pat_syms(cls, shadow):
+    if (not pairp(cls)):
         return shadow
+    else:
+        cl = head(cls)
+        return xao_t15_cls_pat_syms(tail(cls), (xao_t15_pat_syms(head(cl), shadow) if pairp(cl) else shadow))
 
 # Names a binding form introduces for its body (let binders, lambda / bind / mv-let parameters, match pattern
 # symbols), or nil for any other form.
@@ -897,7 +907,7 @@ def xao_t15_binder_names(e):
     elif al_truthy(member(head(e), [sym("lambda"), sym("bind"), sym("mv-let")])):
         return xao_t15_param_names(head(tail(e)), None)
     elif al_eq(head(e), sym("match")):
-        return map_keys(xao_t15_pat_syms(tail(tail(e)), {}))
+        return map_keys(xao_t15_cls_pat_syms(tail(tail(e)), {}))
     else:
         return None
 
@@ -1051,7 +1061,7 @@ def xao_t15_form_shadow(e, shadow):
         else:
             return shadow
     elif al_eq(head(e), sym("match")):
-        return xao_t15_pat_syms(tail(tail(e)), shadow)
+        return xao_t15_cls_pat_syms(tail(tail(e)), shadow)
     else:
         return shadow
 
@@ -1071,7 +1081,11 @@ def xao_t15_lg_opaque_head_p(h) -> bool:
                 sym("import"),
                 sym("defvar"),
                 sym("defmacro"),
-                sym("recv-match")
+                sym("recv-match"),
+                sym("if-some"),
+                sym("when-some"),
+                sym("if-match"),
+                sym("when-match")
             ]
         ) is None)))
     )

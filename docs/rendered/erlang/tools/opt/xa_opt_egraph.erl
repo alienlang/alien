@@ -320,6 +320,10 @@ xao_special_opaque_head_p(Sym) ->
         bind -> true;
         match -> true;
         'recv-match' -> true;
+        'if-some' -> true;
+        'when-some' -> true;
+        'if-match' -> true;
+        'when-match' -> true;
         'with-arena' -> true;
         module -> true;
         import -> true;

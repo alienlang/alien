@@ -9,16 +9,18 @@
 ;;;      `Field25519Extracted.lean`, `bench/verify/crypto/check-mldsa-extraction.aln`,
 ;;;      `bench/verify/crypto/check-crypto-extraction.aln --check`, and
 ;;;      `bench/verify/crypto/check-aes-poly-extraction.aln --check`. Fails closed without `lean`.
-;;;   2. `tests/run_exp_pkg_test.aln crypto`: 14 zero-capability module compiles, exp.crypto, codec memory/scale
-;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, Wycheproof/ACVP, SHA-256 HW parity and
-;;;      linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
+;;;   2. `tests/run_exp_pkg_test.aln crypto`: 15 zero-capability module compiles, exp.crypto, codec memory/scale
+;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, P-256, Wycheproof/ACVP, the
+;;;      Wycheproof-derived classical corpus, the ACVP-style PQC KAT suite, SHA-256 HW parity and linked dudect
+;;;      smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
 ;;;   3. Remaining tests/crypto/*_test.aln suites (`aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln`
 ;;;      with automatic `--qemu` discovery, `hw_aead_v2_test.aln` through `hw_aead_v2_driver.aln` (hardware dispatch,
 ;;;      `ALIEN_NO_HW_AEAD=1`, -O1/-O2/GC64K and `qemu-aarch64` against live OpenSSL), `pqc_x509_ssh_test.aln` at
 ;;;      -O1/-O2 with live OpenSSL / ssh-keygen interop, plus any newly added tests/crypto/*_test.aln).
 ;;;   4. The dudect timing harness positive control (DUDECT_SANITY_OK); CT rows are printed, not gated.
-;;;   5. All 5 OpenSSL 3.5+ differential fuzzers (`diff_openssl_fuzz.py`, `diff_pqc_openssl.py`,
-;;;      `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py`, `diff_webauth_jwks_openssl.py`) under python3; fails
+;;;   5. All 6 OpenSSL 3.5+ differential drivers (`diff_openssl_fuzz.py`, `diff_pqc_openssl.py`,
+;;;      `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py`, `diff_webauth_jwks_openssl.py`, and the RFC 9180 HPKE /
+;;;      X-Wing reference oracle `diff_hpke_xwing.py`) under python3; fails
 ;;;      closed if any required driver is missing, [SKIP] without python3.
 ;;;   6. Two-level constant-time taint verification (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`,
 ;;;      fail-closed).
@@ -58,15 +60,16 @@
         "bench/verify/crypto/Scalar25519ExtractedProof.lean"
         "bench/verify/crypto/TlsAndAsn1Proofs.lean"))
 
-;; All 5 required OpenSSL differential fuzzers under tests/crypto/.
+;; All 6 required OpenSSL differential drivers under tests/crypto/.
 (def- required-fuzzers () -> (list str)
-  (list "diff_mldsa_openssl.py" "diff_openssl_fuzz.py" "diff_pqc_openssl.py" "diff_slhdsa_openssl.py"
-        "diff_webauth_jwks_openssl.py"))
+  (list "diff_hpke_xwing.py" "diff_mldsa_openssl.py" "diff_openssl_fuzz.py" "diff_pqc_openssl.py"
+        "diff_slhdsa_openssl.py" "diff_webauth_jwks_openssl.py"))
 
 ;; Suites already run by `tests/run_exp_pkg_test.aln crypto` or step 6, excluded from the step 3 sweep.
 (def- covered-suites () -> (list str)
   (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
-        "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "sha256_hw_parity_test.aln" "ct_taint_test.aln"))
+        "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "acvp_pqc_kat_test.aln"
+        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "ct_taint_test.aln" "p256_fast_test.aln"))
 
 ;; Adds a skip line to the gate unless already recorded.
 (def- add-skip ((g Gate) (ln str)) -> Gate
@@ -280,6 +283,7 @@
     ((equal name "diff_mldsa_openssl.py") "ML-DSA-87: 63 OpenSSL")
     ((equal name "diff_slhdsa_openssl.py") "Summary: 50/50 passed, 0 failed")
     ((equal name "diff_webauth_jwks_openssl.py") "ALL_WEBAUTH_JWKS_OPENSSL_DIFF_OK")
+    ((equal name "diff_hpke_xwing.py") "ALL_HPKE_XWING_DIFF_OK")
     (t "")))
 
 ;; Python interpreter for the OpenSSL oracles: $PYTHON3 when set, else /usr/bin/python3, else nil.
@@ -307,7 +311,7 @@
 ;; Step 5: OpenSSL differential fuzzers; fails closed when any required driver is missing, [SKIP] without python3.
 (def- step-fuzz ((g Gate)) -> Gate (!io !fs-ro !exec)
   (let* ((py (find-python))
-         (names (dir-files "tests/crypto" ".py" "openssl"))
+         (names (dir-files "tests/crypto" ".py" "diff_"))
          (miss (missing-from (required-fuzzers) names)))
     (cond
       ((not (null miss)) (verdict g nil (cat "OpenSSL differential fuzzers: required driver missing: " miss)))

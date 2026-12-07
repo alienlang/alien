@@ -2292,6 +2292,58 @@ function xaBeA64InstWordG3(op, a1, a2, a3, a4) {
     {
       return xaBeA64VCopyWord(1308630016n, 32n, a1, a2, a3);
     }
+    case sym("v-sha512h"):
+    {
+      return xaBeA64Dproc2Word(3462430720n, a1, a2, a3);
+    }
+    case sym("v-sha512h2"):
+    {
+      return xaBeA64Dproc2Word(3462431744n, a1, a2, a3);
+    }
+    case sym("v-sha512su1"):
+    {
+      return xaBeA64Dproc2Word(3462432768n, a1, a2, a3);
+    }
+    case sym("v-sha512su0"):
+    {
+      return xaBeA64Dproc2Word(3468722176n, a1, a2, 0n);
+    }
+    case sym("v-rev64"):
+    {
+      return xaBeA64Dproc2Word(1310722048n, a1, a2, 0n);
+    }
+    case sym("v-rev32-h"):
+    {
+      return xaBeA64Dproc2Word(1851787264n, a1, a2, 0n);
+    }
+    case sym("v-shl-s4"):
+    {
+      return xaBeA64Dproc2Word((1325421568n | al_wrap(((32n + xaBeA64ChkU(a3, 31n, "shl imm")) << 16n))), a1, a2, 0n);
+    }
+    case sym("v-sri-s4"):
+    {
+      return xaBeA64Dproc2Word((1862288384n | al_wrap(((64n - xaBeA64ChkU(a3, 32n, "sri imm")) << 16n))), a1, a2, 0n);
+    }
+    case sym("v-zip1-s4"):
+    {
+      return xaBeA64Dproc2Word(1317025792n, a1, a2, a3);
+    }
+    case sym("v-zip2-s4"):
+    {
+      return xaBeA64Dproc2Word(1317042176n, a1, a2, a3);
+    }
+    case sym("v-zip2-d"):
+    {
+      return xaBeA64Dproc2Word(1321236480n, a1, a2, a3);
+    }
+    case sym("adcs"):
+    {
+      return xaBeA64Dproc2Word(3120562176n, a1, a2, a3);
+    }
+    case sym("adc"):
+    {
+      return xaBeA64Dproc2Word(2583691264n, a1, a2, a3);
+    }
     default:
     {
       throw new Error(("Unknown AArch64 opcode: " + al_str(op)));

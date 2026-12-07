@@ -79,7 +79,9 @@
            (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
         ((equal (car t0) "h")
          (let ((lits (xa-nth-safe 2 t0)))
-           (xa-gtyp-eff-claim-pol-p (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem) subst (+ n 1))))
+           (xa-gtyp-eff-claim-pol-p
+             (xa-gtyp-claim-push-pol (xa-gtyp-het-obl t0) pos (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem))
+             subst (+ n 1))))
         ((or (equal (car t0) "or") (equal (car t0) "values"))
          (xa-gtyp-eff-claim-pol-p (xa-gtyp-claim-push-pol (nth 1 t0) pos rem) subst (+ n 1)))
         ((equal (car t0) "?") (xa-gtyp-eff-claim-pol-p (cons (cons (nth 1 t0) pos) rem) subst (+ n 1)))
@@ -889,10 +891,10 @@
            (xa-gtyp-strip-vec-tp-ev (car lits) (cons (list 7 (car t0) (nth 1 t0) nil nil (cdr lits)) kstk))
            (xa-gtyp-strip-vec-tp-cont t0 kstk))
          (xa-gtyp-strip-vec-tp-ev (car as) (cons (list 0 (car t0) (nth 1 t0) nil (cdr as) lits) kstk)))))
-    ((and (equal (car t0) "h") (equal (nth 1 t0) "list")) (xa-gtyp-strip-vec-tp-cont (list "h" "list") kstk))
+    ((and (equal (car t0) "h") (equal (nth 1 t0) "list")) (xa-gtyp-strip-vec-tp-cont (xa-gtyp-strip-het-list t0) kstk))
     ((and (equal (car t0) "h") (pairp (xa-nth-safe 2 t0)))
      (let ((lits (nth 2 t0)))
-       (xa-gtyp-strip-vec-tp-ev (car lits) (cons (list 8 (nth 1 t0) nil (cdr lits)) kstk))))
+       (xa-gtyp-strip-vec-tp-ev (car lits) (cons (list 8 (nth 1 t0) nil (cdr lits) (xa-gtyp-het-obl t0)) kstk))))
     ((and (equal (car t0) "values") (pairp (nth 1 t0)))
      (let ((ts (nth 1 t0))
            (expl (xa-nth-safe 2 t0)))
@@ -976,20 +978,25 @@
          (let ((ndone (cons val (nth 2 fr)))
                (rest (nth 3 fr)))
            (if (null rest)
-             (xa-gtyp-strip-vec-tp-cont (list "h" (nth 1 fr) (reverse ndone)) rem)
-             (xa-gtyp-strip-vec-tp-ev (car rest) (cons (list 8 (nth 1 fr) ndone (cdr rest)) rem)))))))))
+             (xa-gtyp-strip-vec-tp-cont (xa-gtyp-mk-h (nth 1 fr) (reverse ndone) (nth 4 fr)) rem)
+             (xa-gtyp-strip-vec-tp-ev (car rest) (cons (list 8 (nth 1 fr) ndone (cdr rest) (nth 4 fr)) rem)))))))))
 
 ;; Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers,
 ;; together with the element types a heterogeneous list literal records: a type variable or container slot
-;; may later hold other lists, which those element types would not cover.
+;; may later hold other lists, which those element types would not cover. The obligations stay (slot 3).
 (def xa-gtyp-strip-vec-tp (tp)
   (cond
     ((not (pairp tp)) tp)
     ((and (equal (car tp) "h") (equal (nth 1 tp) "list"))
-     (if (null (cdr (cdr tp))) tp (list "h" "list")))
+     (if (null (cdr (cdr tp))) tp (xa-gtyp-strip-het-list tp)))
     ((xa-gtyp-vec-tp-p tp) (list "tp" (nth 1 tp)))
     ((xa-gtyp-has-vec-tp-p (list tp)) (xa-gtyp-strip-vec-tp-ev tp nil))
     (t tp)))
+
+;; Element-less form of a heterogeneous list type `h` for a type-variable or container slot: its recorded element
+;; types go, but the obligations it owes stay as slot 3 (`xa-gtyp-het-own-obl`).
+(def xa-gtyp-strip-het-list (h)
+  (xa-gtyp-mk-h "list" nil (xa-gtyp-het-own-obl h nil)))
 
 ;; Explicit-stack HM + gradual + subtyping unifier (`car` = actual, `cdr` = expected) supporting `any`, `"nil"`,
 ;; nullable `"?"`, `"values"`, `"tuple"`, `"future"`, `"fn"` sub-effecting, `"uv"`, `"tp"`, structs, and `"h"`.
@@ -1200,7 +1207,8 @@
     (t (xa-gtyp-unify-loop-n rem subst n))))
 
 ;; `unify-loop-n` `h` / `g` arm: vec-literal into tuple pushes per-slot pairs, a monomorphic element covers an
-;; `(or A B ...)` destination, and the compatible path checks each literal slot.
+;; `(or A B ...)` destination, and the compatible path checks each literal slot. A literal owing a negative effect
+;; obligation never meets an `any` element slot (`(list any)`, `(pair any any)`, `(vec any)`), which would erase it.
 (def- xa-gtyp-unify-h-g (t1 t2 rem subst n)
   (cond
     ((and (equal (nth 1 t1) "vec") (equal (nth 1 t2) "tuple"))
@@ -1212,9 +1220,10 @@
     ((xa-gtyp-het-or-elem-p t1 t2 subst)
      (xa-gtyp-unify-loop-n (xa-gtyp-push-all-to-one (nth 2 t1) (car (nth 2 t2)) rem) subst n))
     ((xa-gtyp-het-compat-g-p t1 t2 subst)
-     (if (pairp (xa-nth-safe 3 t2))
-       (xa-gtyp-unify-lit-slots (xa-nth-safe 2 t1) (nth 3 t2) t2 rem subst n)
-       (xa-gtyp-unify-loop-n rem subst n)))
+     (cond
+       ((pairp (xa-nth-safe 3 t2)) (xa-gtyp-unify-lit-slots (xa-nth-safe 2 t1) (nth 3 t2) t2 rem subst n))
+       ((xa-gtyp-eff-claim-neg-p t1 subst) (cons nil subst))
+       (t (xa-gtyp-unify-loop-n rem subst n))))
     (t (cons nil subst))))
 
 ;; `unify-loop-n` `g` / `h` arm: fills slot-typed vectors when the generic shape is compatible.
@@ -2093,9 +2102,9 @@
              (as (xa-gtyp-bot-fill-hlits de da)))
          (cond
            ((pairp as)
-            (xa-gtyp-bot-fill-ev (car as) (car ls) subst (cons (list 5 (nth 1 de) nil (cdr as) (cdr ls)) kstk) n1 cm))
+            (xa-gtyp-bot-fill-ev (car as) (car ls) subst (cons (list 5 (nth 1 de) nil (cdr as) (cdr ls) (xa-gtyp-het-obl de)) kstk) n1 cm))
            ((and cm (not (null da))) (xa-gtyp-bot-fill-cont da subst kstk n1 cm))
-           (t (xa-gtyp-bot-fill-cont (if cm de (list "h" (nth 1 de))) subst kstk n1 cm)))))
+           (t (xa-gtyp-bot-fill-cont (if cm de (xa-gtyp-mk-h (nth 1 de) nil (xa-gtyp-het-own-obl de subst))) subst kstk n1 cm)))))
       ;; A narrowing that cannot line its constraint up (a union, another shape) adopts the constraint whole.
       ((and cm (not (null da))) (xa-gtyp-bot-fill-cont da subst kstk n1 cm))
       (t (xa-gtyp-bot-fill-cont (if cm de nil) subst kstk n1 cm)))))
@@ -2144,8 +2153,8 @@
                (as (nth 3 fr))
                (es (nth 4 fr)))
            (if (pairp es)
-             (xa-gtyp-bot-fill-ev (car as) (car es) subst (cons (list 5 (nth 1 fr) ndone (cdr as) (cdr es)) rem) n cm)
-             (xa-gtyp-bot-fill-cont (list "h" (nth 1 fr) (reverse ndone)) subst rem n cm))))
+             (xa-gtyp-bot-fill-ev (car as) (car es) subst (cons (list 5 (nth 1 fr) ndone (cdr as) (cdr es) (nth 5 fr)) rem) n cm)
+             (xa-gtyp-bot-fill-cont (xa-gtyp-mk-h (nth 1 fr) (reverse ndone) (nth 5 fr)) subst rem n cm))))
         (t
          (let ((ndone (cons val (nth 4 fr)))
                (as (nth 5 fr))

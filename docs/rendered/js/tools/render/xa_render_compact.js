@@ -2360,7 +2360,11 @@ function xarPyNeedsFutureAnnP(body, stbl) {
  * `al_*` prelude, and UTF-8 byte escaping.
  */
 function xarRenderProgramWithCases(forms0, lang, annotate, cases, docmap) {
-  const forms = (al_equal(lang, "compact") ? forms0 : xarMnormForms(xarFfiCbNormForms(forms0), lang));
+  const forms = (
+    al_equal(lang, "compact")
+      ? forms0
+      : xarMnormForms(xarFfiCbNormForms(xarT18Forms(forms0, lang)), lang)
+  );
   return xarRenderProgramDispatch(forms, lang, annotate, cases, docmap);
 }
 

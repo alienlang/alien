@@ -535,6 +535,7 @@
      (let ((sr (xan-t15-rw-expr (cadr e) wenv nil)))
        (cond
          ((null (at sr 0)) sr)
+         ((and (eq (car e) 'match) (stringp (at sr 2)) (xan-t18a-t15-arms-p (cddr e))) (xan-t18a-t15-match e sr wenv want))
          ((xan-t15-reck-p (at sr 2)) (xan-t15-bad "Unmodelled record operation: record value as a match or case scrutinee"))
          (t (let ((r (xan-t15-rw-arms (cddr e) wenv want (eq (car e) 'match) nil nil)))
               (if (null (at r 0)) r (xan-t15-ok (cons (car e) (cons (at sr 1) (at r 1))) (xan-t15-join-kinds (at r 2)))))))))))

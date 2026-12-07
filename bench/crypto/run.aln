@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/crypto/run.aln -- Pinned, interleaved, SHA-256-verified classical + PQC crypto benchmark:
-;;; Alien -O2 vs OpenSSL 3.5+ EVP (C -O3 -march=native) vs Go stdlib crypto/*, 14 workloads covering
-;;; AES-128-GCM, ChaCha20-Poly1305, SHA-256, SHA3-256, X25519, Ed25519, ECDSA P-256, ML-KEM-768, ML-DSA-65.
+;;; Alien -O2 vs OpenSSL 3.5+ EVP (C -O3 -march=native) vs Go stdlib crypto/*, 16 workloads covering
+;;; AES-128/256-GCM, ChaCha20-Poly1305, SHA-256, SHA-512, SHA3-256, X25519, Ed25519, ECDSA P-256, ML-KEM-768, ML-DSA-65.
 ;;; Usage: ./bench/crypto/run.aln <scratch-dir> <cpu-pin> [rounds]
 
 (import exp.sh :as sh)
@@ -182,8 +182,9 @@
 ;; Payload bytes per iteration for throughput workloads, or 0 for ops/s workloads.
 (def- bytes-per-op ((w str)) -> i64
   (cond
-    ((or (equal w "aes128gcm_16k") (equal w "chacha20poly1305_16k") (equal w "sha3_256_16k")) 16384)
-    ((equal w "sha256_64k") 65536)
+    ((or (equal w "aes128gcm_16k") (equal w "aes256gcm_16k") (equal w "chacha20poly1305_16k") (equal w "sha3_256_16k"))
+     16384)
+    ((or (equal w "sha256_64k") (equal w "sha512_64k")) 65536)
     (t 0)))
 
 ;; Throughput (MB/s with MB = 10^6 bytes, or ops/s) for a median timing.

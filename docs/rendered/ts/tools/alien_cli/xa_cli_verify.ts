@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 180 fns, 0 structs | 25 effectful]
+// [Alien pure view (ts) | 182 fns, 0 structs | 25 effectful]
 // effects: sys-exec=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2657,30 +2657,156 @@ export function xacPreludeThmP(tname: string): boolean {
                   : null
               ),
               () => (
-                al_equal(tname, "aMapGetList_remove_ne") ||
+                al_equal(tname, "aMapGetList_remove_ne")
+                  ? true
+                  : (
+                    al_equal(tname, "aMapGetOrList_remove_ne")
+                      ? true
+                      : (
+                        al_equal(tname, "aMapAnyDataTagCmp_sym")
+                          ? true
+                          : (
+                            al_equal(tname, "aMapAnyDataTagCmp_str")
+                              ? true
+                              : (
+                                al_equal(tname, "aMapAnyDataTagCmp_nil")
+                                  ? true
+                                  : (
+                                    al_equal(tname, "aMapHasList_put_eq")
+                                      ? true
+                                      : (
+                                        al_equal(tname, "aMapHasList_put_ne")
+                                          ? true
+                                          : (
+                                            al_equal(tname, "aMapHasList_remove_eq")
+                                              ? true
+                                              : (
+                                                al_equal(tname, "aMapHasList_remove_ne")
+                                                  ? true
+                                                  : (
+                                                    al_equal(tname, "aI64VecLenTyped_set")
+                                                      ? true
+                                                      : (
+                                                        al_equal(tname, "aI32VecLenTyped_set")
+                                                          ? true
+                                                          : (
+                                                            al_equal(tname, "aU8VecLenTyped_set")
+                                                              ? true
+                                                              : (
+                                                                al_equal(tname, "aF32VecLenTyped_set")
+                                                                  ? true
+                                                                  : (
+                                                                    al_equal(tname, "aF32VecLenTyped_scale")
+                                                                      ? true
+                                                                      : al_or(
+                                                                        xacStrStartsWithP(tname, "__xal_inv_"),
+                                                                        () => al_or(xacPreludeT18AP(tname), () => xacPreludeT18BP(tname))
+                                                                      )
+                                                                  )
+                                                              )
+                                                          )
+                                                      )
+                                                  )
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+            )
+          )
+      )
+  );
+}
+
+/** Identify Wave-T18D Lean 4 prelude helper theorems (first half) excluded from user theorem counts. */
+// local
+function xacPreludeT18AP(tname: string): boolean {
+  return (
+    al_equal(tname, "aAllElems_getElemOpt") ||
+    (
+      al_equal(tname, "aAllElems_mono") ||
+      (
+        al_equal(tname, "aAllElems_set") ||
+        (
+          al_equal(tname, "aAllList_append") ||
+          (
+            al_equal(tname, "aAllList_car") ||
+            (
+              al_equal(tname, "aAllList_cdr") ||
+              (
+                al_equal(tname, "aAllList_cons") ||
                 (
-                  al_equal(tname, "aMapGetOrList_remove_ne") ||
+                  al_equal(tname, "aAllList_headOr") ||
                   (
-                    al_equal(tname, "aMapAnyDataTagCmp_sym") ||
+                    al_equal(tname, "aAllList_mono") ||
                     (
-                      al_equal(tname, "aMapAnyDataTagCmp_str") ||
+                      al_equal(tname, "aAllList_nth") ||
                       (
-                        al_equal(tname, "aMapAnyDataTagCmp_nil") ||
+                        al_equal(tname, "aAllList_nthNat") ||
                         (
-                          al_equal(tname, "aMapHasList_put_eq") ||
+                          al_equal(tname, "aAllList_revAcc") ||
                           (
-                            al_equal(tname, "aMapHasList_put_ne") ||
+                            al_equal(tname, "aAllList_reverse") ||
                             (
-                              al_equal(tname, "aMapHasList_remove_eq") ||
+                              al_equal(tname, "aAllMapPairs_getList") ||
                               (
-                                al_equal(tname, "aMapHasList_remove_ne") ||
+                                al_equal(tname, "aAllMapPairs_getOrList") ||
                                 (
-                                  al_equal(tname, "aI64VecLenTyped_set") ||
+                                  al_equal(tname, "aAllMapPairs_mono") ||
                                   (
-                                    al_equal(tname, "aI32VecLenTyped_set") ||
+                                    al_equal(tname, "aAllMapPairs_remove") ||
                                     (
-                                      al_equal(tname, "aU8VecLenTyped_set") ||
-                                      (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale"))
+                                      al_equal(tname, "aAllMapVals_del_isSym") ||
+                                      (
+                                        al_equal(tname, "aAllMapVals_del_str") ||
+                                        (
+                                          al_equal(tname, "aAllMapVals_del_sym") ||
+                                          (
+                                            al_equal(tname, "aAllMapVals_getOr_isSym") ||
+                                            (
+                                              al_equal(tname, "aAllMapVals_getOr_str") ||
+                                              (
+                                                al_equal(tname, "aAllMapVals_getOr_sym") ||
+                                                (
+                                                  al_equal(tname, "aAllMapVals_get_isSym") ||
+                                                  (
+                                                    al_equal(tname, "aAllMapVals_get_str") ||
+                                                    (
+                                                      al_equal(tname, "aAllMapVals_get_sym") ||
+                                                      (
+                                                        al_equal(tname, "aAllMapVals_mono") ||
+                                                        (
+                                                          al_equal(tname, "aAllMapVals_put_isSym") ||
+                                                          (
+                                                            al_equal(tname, "aAllMapVals_put_str") ||
+                                                            (
+                                                              al_equal(tname, "aAllMapVals_put_sym") ||
+                                                              (
+                                                                al_equal(tname, "aAllVec_getOr") ||
+                                                                (
+                                                                  al_equal(tname, "aAllVec_mono") ||
+                                                                  (
+                                                                    al_equal(tname, "aAllVec_ref") ||
+                                                                    (al_equal(tname, "aAllVec_set") || al_equal(tname, "aFix61Pred_in61"))
+                                                                  )
+                                                                )
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
                                     )
                                   )
                                 )
@@ -2695,7 +2821,117 @@ export function xacPreludeThmP(tname: string): boolean {
               )
             )
           )
+        )
       )
+    )
+  );
+}
+
+/** Identify Wave-T18D Lean 4 prelude helper theorems (second half) excluded from user theorem counts. */
+// local
+function xacPreludeT18BP(tname: string): boolean {
+  return (
+    al_equal(tname, "aFix61Pred_noErr") ||
+    (
+      al_equal(tname, "aFix61Pred_unbox") ||
+      (
+        al_equal(tname, "aIntPred_noErr") ||
+        (
+          al_equal(tname, "aIntPred_unbox") ||
+          (
+            al_equal(tname, "aIsMap_del_sym") ||
+            (
+              al_equal(tname, "aIsMap_put_sym") ||
+              (
+                al_equal(tname, "aKeyEq_sym_disjoint") ||
+                (
+                  al_equal(tname, "aKeyEq_sym_iff") ||
+                  (
+                    al_equal(tname, "aLenAcc_shift") ||
+                    (
+                      al_equal(tname, "aMapGetOrList_of_has") ||
+                      (
+                        al_equal(tname, "aMapGetOrList_of_not_has") ||
+                        (
+                          al_equal(tname, "aMapGetOr_sym_of_has") ||
+                          (
+                            al_equal(tname, "aMapGetOr_sym_of_not_has") ||
+                            (
+                              al_equal(tname, "aMapGet_del_sym_ne") ||
+                              (
+                                al_equal(tname, "aMapGet_put_sym_ne") ||
+                                (
+                                  al_equal(tname, "aMapGet_put_sym_same") ||
+                                  (
+                                    al_equal(tname, "aMapHasB_del_sym_ne") ||
+                                    (
+                                      al_equal(tname, "aMapHasB_del_sym_same") ||
+                                      (
+                                        al_equal(tname, "aMapHasB_put_sym_ne") ||
+                                        (
+                                          al_equal(tname, "aMapHasB_put_sym_same") ||
+                                          (
+                                            al_equal(tname, "aMapHasList_remove_imp") ||
+                                            (
+                                              al_equal(tname, "aMapHasList_remove_sym_self") ||
+                                              (
+                                                al_equal(tname, "aMapLenN_del_sym") ||
+                                                (
+                                                  al_equal(tname, "aMapLenN_put_sym") ||
+                                                  (
+                                                    al_equal(tname, "aMapNoDupList_remove") ||
+                                                    (
+                                                      al_equal(tname, "aMapNoDup_del_sym") ||
+                                                      (
+                                                        al_equal(tname, "aMapNoDup_put_sym") ||
+                                                        (
+                                                          al_equal(tname, "aMapPutChecked_eq") ||
+                                                          (
+                                                            al_equal(tname, "aMapRemoveList_len_not_has") ||
+                                                            (
+                                                              al_equal(tname, "aMapRemoveList_len_sym_has") ||
+                                                              (
+                                                                al_equal(tname, "aStrPred_noErr") ||
+                                                                (
+                                                                  al_equal(tname, "aStrPred_unbox") ||
+                                                                  (
+                                                                    al_equal(tname, "aSymPred_noErr") ||
+                                                                    (
+                                                                      al_equal(tname, "aSymPred_val") ||
+                                                                      (al_equal(tname, "aVecLen_set_vec") || al_equal(tname, "aVecSetChecked_eq"))
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
   );
 }
 

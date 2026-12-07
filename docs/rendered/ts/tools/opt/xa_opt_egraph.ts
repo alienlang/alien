@@ -382,6 +382,22 @@ export function xaoSpecialOpaqueHeadP(sym_2: unknown): unknown {
     {
       return true;
     }
+    case sym("if-some"):
+    {
+      return true;
+    }
+    case sym("when-some"):
+    {
+      return true;
+    }
+    case sym("if-match"):
+    {
+      return true;
+    }
+    case sym("when-match"):
+    {
+      return true;
+    }
     case sym("with-arena"):
     {
       return true;

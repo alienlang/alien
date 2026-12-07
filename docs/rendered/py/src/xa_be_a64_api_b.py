@@ -2612,6 +2612,13 @@ def xa_be_a64_post_peep_loop(xs, lbl_m, lin_m, call_use_m, single_ret_p, acc):
             k = nth(2, ins)
             br = head(r1)
             return xa_be_a64_post_peep_loop(tail(tail(r1)), lbl_m, lin_m, call_use_m, single_ret_p, cons(br, cons([sym("subs-i"), r, r, k], acc)))
+        elif ((al_eq(op, sym("add-i")) or al_eq(op, sym("neg-r")) or al_eq(op, sym("mvn-r"))) and
+            pairp(r1) and
+            al_eq(head(head(r1)), sym("csel")) and
+            (not (xa_be_a64_peep_fold_csel_op(ins, head(r1)) is None)) and
+            (al_equal(nth(1, head(r1)), nth(1, ins)) or
+                al_truthy(xa_be_a64_pp_dead_after_p(nth(1, ins), tail(r1), lbl_m, lin_m, call_use_m, single_ret_p, 12)))):
+            return xa_be_a64_post_peep_loop(tail(r1), lbl_m, lin_m, call_use_m, single_ret_p, cons(xa_be_a64_peep_fold_csel_op(ins, head(r1)), acc))
         else:
             return xa_be_a64_post_peep_loop(r1, lbl_m, lin_m, call_use_m, single_ret_p, cons(ins, acc))
 
@@ -2884,11 +2891,16 @@ def xa_be_a64_compact_strip_loop(xs, pro_seen, acc):
         else:
             return xa_be_a64_compact_strip_loop(r1, pro_seen, cons(ins, acc))
 
-# Compact empty 16-byte frames in spill-free GC-free `no-tc` + `noguard` leaves down to bare `stp/mov x29,sp ... ldp/ret`.
+# Compact empty 16-byte frames in spill-free GC-free `no-tc` + `noguard` leaves: elide the entire `x29`/`x30`
+# frame for pure zero-call leaves, or strip the empty 16B slot down to bare `stp/mov x29,sp ... ldp/ret`.
 # local
-def xa_be_a64_compact_raw_frame(ir, no_tc_p, noguard_p, has_fp, ipra_lbl_m):
-    if (al_truthy(no_tc_p) and
+def xa_be_a64_compact_raw_frame(ir, no_tc_p, noguard_p, counted_p, has_fp, ipra_lbl_m):
+    ir0 = xa_be_a64_elide_pure_leaf_frame(ir, no_tc_p, noguard_p, counted_p, has_fp)
+    if (not al_eq(ir0, ir)):
+        return ir0
+    elif (al_truthy(no_tc_p) and
         al_truthy(noguard_p) and
+        (not al_truthy(counted_p)) and
         (not al_truthy(has_fp)) and
         al_truthy(xa_be_a64_compact_scan(ir, ipra_lbl_m, 0))):
         return xa_be_a64_compact_strip_loop(ir, None, None)
@@ -3127,7 +3139,7 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         new_cmod = tail(sw_res)
         n_gc_slots = xa_be_a64_fr_n_tot(fr)
         tot_bytes = xa_be_a64_fr_tot_below(fr)
-        ir_list = xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, has_fp, ipra_lbl_m)
+        ir_list = xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, xa_be_a64_fr_counted_p(fr), has_fp, ipra_lbl_m)
         min_guard = (0 if al_truthy(xa_be_a64_fr_frameless_p(fr)) else al_wrap((tot_bytes + 16)))
         chk = (
             xa_be_a64_check_ir_full(ir_list, xa_be_a64_fr_counted_p(fr), n_gc_slots, noguard_p, min_guard)

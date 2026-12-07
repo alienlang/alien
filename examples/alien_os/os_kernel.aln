@@ -8,7 +8,7 @@
           os-cap-revoke-obj os-cap-revoke-slot os-frame-alloc os-ipc-send-move
           os-frame-read os-crash-domain os-fs-read os-fs-write os-tick
           os-domain-has-cap-p os-vec-take-last os-as-i64 os-as-str
-          os-object-specs os-root-cap-specs os-cap-validities)
+          os-domain-specs os-object-specs os-root-cap-specs os-cap-validities)
 
   (import exp.json :as json)
 
@@ -86,17 +86,19 @@
     (map "id" fid "owner" owner "prev_owner" "" "tombstones" #() "state" "owned"
          "moves" 0 "label" label "data" data))
 
-  ;; Construct initial seeded hardware domains table.
-  (def- seed-domains () -> (map str any)
-    (let* ((d (map))
-           (d (put d "kernel" (mk-dom 0 "kernel" "microkernel" "none" 128)))
-           (d (put d "init" (mk-dom 1 "init" "supervisor" "kernel" 64)))
-           (d (put d "uart" (mk-dom 2 "uart" "driver" "init" 32)))
-           (d (put d "ramfs" (mk-dom 3 "ramfs" "service" "init" 256)))
-           (d (put d "nic" (mk-dom 4 "nic" "driver" "init" 96)))
-           (d (put d "shell" (mk-dom 5 "shell" "service" "init" 64)))
-           (d (put d "sandbox" (mk-dom 6 "sandbox" "untrusted" "init" 32))))
-      d))
+  ;; Share immutable domain metadata with the wire validator: name, role, supervisor, and heap_kb.
+  (def os-domain-specs () -> (vec any)
+    #(#("kernel" "microkernel" "none" 128) #("init" "supervisor" "kernel" 64)
+      #("uart" "driver" "init" 32) #("ramfs" "service" "init" 256)
+      #("nic" "driver" "init" 96) #("shell" "service" "init" 64)
+      #("sandbox" "untrusted" "init" 32)))
+
+  ;; Seed the domains table from the immutable boot domain rows.
+  (def- seed-domains-loop ((specs (vec any)) (i i64) (doms (map str any))) -> (map str any)
+    (if (fx= i (len specs)) doms
+      (let* ((spec (at specs i)) (nm (at spec 0))
+             (dom (mk-dom i nm (at spec 1) (at spec 2) (at spec 3))))
+        (seed-domains-loop specs (fx+ i 1) (put doms nm dom)))))
 
   ;; Share immutable object metadata with the wire validator: ID, kind, name, and owner.
   (def os-object-specs () -> (vec any)
@@ -146,7 +148,7 @@
   ;; Boot a fresh AlienOS microkernel state with seeded domains, objects, caps, frames, and RamFS.
   (def os-boot () -> (map str any)
     (map "tick" 1 "next_obj" 5 "next_cap" 8 "next_frame" 8 "next_ipc" 1
-         "domains" (seed-domains) "objects" (seed-objects (os-object-specs) 0 (map))
+         "domains" (seed-domains-loop (os-domain-specs) 0 (map)) "objects" (seed-objects (os-object-specs) 0 (map))
          "caps" (seed-caps-loop (os-root-cap-specs) 0 (map))
          "frames" (seed-frames) "fs" (seed-fs) "ipc" #()
          "audit" (vec "[t=1] BOOT: Layer-0 Alien-S microkernel initialized (MMU+IOMMU+ObjectTable)"
@@ -477,11 +479,11 @@
              (msg (cat "RAMFS WRITE OK (" dom "): " path " (" (str (len text)) " bytes)")))
         (vec (os-audit-push st1 msg) msg))))
 
-  ;; Advance the kernel tick counter by bounded `n` ticks (`1 <= n <= 1000000`, saturating safely).
+  ;; Advance the kernel tick counter by bounded `n` ticks (`1 <= n <= 1000000`, saturating monotonically at 10^12).
   (def os-tick ((st (map str any)) (n i64)) -> (vec any)
     (let* ((d (cond ((fx< n 1) 1) ((fx> n 1000000) 1000000) (t n)))
            (cur (os-as-i64 (get-or st "tick" 1) 1))
-           (nt (if (fx> cur 999999000000) 999999999999 (fx+ cur d)))
+           (nt (if (fx>= cur (fx- 1000000000000 d)) 1000000000000 (fx+ cur d)))
            (st1 (put st "tick" nt)))
-      (vec (os-audit-push st1 (cat "TIMER: advanced +" (str d) " ticks -> t=" (str nt)))
+      (vec (os-audit-push st1 (cat "TIMER: advanced +" (str (fx- nt cur)) " ticks -> t=" (str nt)))
            (cat "tick=" (str nt))))))

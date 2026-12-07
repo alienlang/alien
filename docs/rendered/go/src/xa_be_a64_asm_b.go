@@ -2411,7 +2411,7 @@ func xaBeA64PeepRunR6G4(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 				edgeM,
 				acc,
 			)
-		} else if (alEq(op, alSym("ubfm")) &&
+		} else if ((alEq(op, alSym("ubfm")) || alEq(op, alSym("sbfm"))) &&
 			(imms == 63) &&
 			(d < 31) &&
 			(rn < 31) &&

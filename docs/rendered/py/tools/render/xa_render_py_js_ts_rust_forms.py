@@ -1445,11 +1445,7 @@ def xar_render_defun_env_ex(form, is_local, is_macro, env0, stbl, lang):
         if al_truthy(has_all_bounds)
         else stbl_tp0
     )
-    stbl_tp2 = (
-        xar_stbl_with_param_tys(stbl_tp1, params)
-        if (al_equal(lang, "rust") and al_truthy(has_all_bounds))
-        else stbl_tp1
-    )
+    stbl_tp2 = xar_t18_rust_fn_types(lang, rest, has_all_bounds, stbl_tp1, params)
     tgen_py0 = xar_py_tgen(tvars, bounds, env0, stbl, kw, None)
     tgen_ts0 = xar_br_tgen(tvars, bounds, env0, stbl, kw, "ts", None)
     tgen_rs = xar_br_tgen(tvars, bounds, env0, stbl, kw, "rust", None)

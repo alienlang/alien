@@ -153,7 +153,10 @@ xa_mod_uses_clauses(Cs, Bnd, Patp, Stk) ->
                                     true -> xa_mod_uses_pat_names(xa_mod_pat_vars(al_car(C)), Bnd);
                                     false -> Bnd
                                 end,
-                                Stk
+                                case al_truthy(Patp) of
+                                    true -> xa_mod_uses_push(xa_mpat_dflt_exprs(al_car(C)), Bnd, Stk);
+                                    false -> Stk
+                                end
                             )
                     end
                 end

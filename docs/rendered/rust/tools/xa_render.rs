@@ -155,7 +155,7 @@ pub fn xar_run_render_file(opts: HashMap<Val, Val>) -> i64 {
                     let (out, df, st, ef, lines) = if (lang == "compact") {
                     xar_render_compact_src(src, tail(pres), opts)
                 } else {
-                    xar_render_program_src(src, tail(pres), lang, want_ann)
+                    xar_render_program_src(src, xar_t18c_erase_forms(tail(pres), None), lang, want_ann)
                 };
                     vec![out, df, st, ef, lines]
                 })
@@ -215,8 +215,8 @@ pub fn xa_cli_main() -> Val {
             xar_err(concat("invalid --st-case index: ", sidx))
         } else {
             let idx = (sidx as i64);
-            if ((idx < 1) || (idx > 51)) {
-                xar_err(concat("invalid --st-case index (expected 1..51): ", sidx))
+            if ((idx < 1) || (idx > 52)) {
+                xar_err(concat("invalid --st-case index (expected 1..52): ", sidx))
             } else if al_truthy(&(xar_st_run_one(idx, nth(2, args)))) {
                 0
             } else {

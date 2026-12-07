@@ -1490,7 +1490,7 @@ function xaBeA64PeepRunR6G4(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
         al_equal(nth(3n, head(r1)), 0n) &&
         (al_wrap((immr + nth(4n, head(r1)))) <= 63n))) {
         return xaBeA64PeepRunR6(cons([sym("sbfm"), d, rn, immr, al_wrap((immr + nth(4n, head(r1))))], tail(r1)), cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt, cmpSig, mvclrP, edgeM, acc);
-      } else if ((al_eq(op, sym("ubfm")) &&
+      } else if (((al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))) &&
         (imms === 63n) &&
         (d < 31n) &&
         (rn < 31n) &&

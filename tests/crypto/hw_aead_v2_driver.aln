@@ -5,7 +5,8 @@
 ;;; Compiles the strict-typed test with build/alien and runs its entry points:
 ;;; - `--call main`: NIST KATs, pinned vectors, tamper and length checks, pinned quick-sweep aggregate and MB/s.
 ;;; - `--call digests` / `--call digests-quick`: one `n sha256(seal256) sha256(seal128)` line per swept length.
-;;; Runs: x86-64 -O2 with automatic dispatch and with ALIEN_NO_HW_AEAD=1, -O1, GC64K, and AArch64 under
+;;; Runs: x86-64 -O2 with automatic dispatch (VAES + VPCLMULQDQ when present), ALIEN_NO_HW_AEAD=2 (4-block AES-NI) and
+;;; ALIEN_NO_HW_AEAD=1, -O1, GC64K, and AArch64 under
 ;;; `qemu-aarch64 -cpu max` (both dispatch settings, with QEMU op-log evidence that AESE/PMULL ran only when enabled).
 ;;; Every digest set must equal the live OpenSSL libcrypto oracle (python3 ctypes). Missing tools report [SKIP].
 
@@ -111,6 +112,21 @@
 (def- run ((argv StrList) (sw bool)) -> any !exec
   (if sw (sh/exec-env (list (cons "ALIEN_NO_HW_AEAD" "1")) argv "") (sh/exec-cmd argv "")))
 
+;; Run `argv` with ALIEN_NO_HW_AEAD=2 (x86-64: the 4-block AES-NI + PCLMULQDQ loop instead of VAES) and return the
+;; exec result.
+(def- run-narrow ((argv StrList)) -> any !exec
+  (sh/exec-env (list (cons "ALIEN_NO_HW_AEAD" "2")) argv ""))
+
+;; Narrow-HW digest sweep: every line of the 4-block AES-NI run must be in the oracle set `want-m`.
+(def- narrow-digest-run ((name str) (bin str) (want-m (map str bool)) (sc Score)) -> Score (!io !exec)
+  (let* ((r (run-narrow (list bin "--call" "digests")))
+         (got (keep-digests (s/split-lines (at r 1)) nil))
+         (expect (len (sweep-loop nil 16384 nil))))
+    (chk (cat name ": " (str expect) " swept lengths in 0..16384 match the OpenSSL oracle")
+      (and (fx= (at r 0) 0) (not (s/contains (at r 1) "FAIL")) (fx= (len got) expect) (fx= (count-in got want-m 0) expect))
+      (both r)
+      sc)))
+
 ;; Compile the strict-typed test with `flags` into `out`; returns the exec result.
 (def- build ((alien str) (flags StrList) (out str)) -> any !exec
   (sh/exec-cmd (append (list alien "--strict-types" "--lib-dir" "lib") flags
@@ -173,6 +189,7 @@
         (->> sc2
           (digest-run "x86-64 -O2 auto digests" nil o2 nil nil nil want-m)
           (digest-run "x86-64 -O2 ALIEN_NO_HW_AEAD=1 digests" nil o2 nil t nil want-m)
+          (narrow-digest-run "x86-64 -O2 ALIEN_NO_HW_AEAD=2 (4-block AES-NI) digests" o2 want-m)
           (digest-run "x86-64 -O1 GC64K digests" nil o1 (list "--gc-size" "65536") nil nil want-m))))))
 
 ;; QEMU op-log evidence: the automatic run calls the AESE, AESMC and PMULL helpers; the forced portable run calls none.
@@ -212,6 +229,49 @@
             (digest-run "AArch64 auto digests" pre bin nil nil nil want-m)
             (digest-run "AArch64 ALIEN_NO_HW_AEAD=1 quick digests" pre bin nil t t want-m)
             (a64-attest qemu bin wd)))))))
+
+;; Program touching every hand-written leaf family: SHA-512/384, ChaCha20-Poly1305 and AES-256-GCM.
+(def- abi-probe-src () -> str
+  (cat "(def main () -> i64 !io\n"
+       "  (let* ((k (bytes-sha512 \"key\")) (c (bytes-chacha20-poly1305-seal (sub k 0 32) (sub k 0 12) \"\" \"x\"))\n"
+       "         (g (bytes-aes256-gcm-seal (sub k 0 32) (sub k 0 12) \"\" \"x\")) (h (bytes-sha384 c)))\n"
+       "    (print (cat (sha256 g) h)) (len h)))\n"))
+
+;; Count of 4-byte aligned little-endian words w of `b` with (w & mask) == val (AArch64 encoding scan).
+(def- a64-count ((b str) (mask i64) (val i64) (i i64) (n i64)) -> i64
+  (if (fx> (fx+ i 4) (len b))
+    n
+    (a64-count b mask val (fx+ i 4) (if (fx= (fxand (bytes-u32-at b i) mask) val) (fx+ n 1) n))))
+
+;; Occurrences of the byte string `pat` in `b` from position i.
+(def- byte-count ((b str) (pat str) (i i64) (n i64)) -> i64
+  (let ((hit (string-find b pat i)))
+    (if (fx< hit 0) n (byte-count b pat (fx+ hit 1) (fx+ n 1)))))
+
+;; Windows x64 and Apple ABI audit: Windows x64 objects link the portable leaf stubs (Win64 keeps xmm6..xmm15
+;; callee-saved and the hand-written leaves carry no SEH unwind records), and Apple arm64 objects never walk the
+;; Linux-only auxv for AT_HWCAP, so neither may contain the VEX/BMI2 x86-64 leaves or the AESE/SHA512H/NEON SRI
+;; AArch64 leaves; aarch64-linux-android is the positive control that does contain them.
+(def- abi-audit ((alien str) (wd str) (sc Score)) -> Score (!io !fs !exec !try)
+  (let* ((src (cat wd "/abi_probe.aln"))
+         (_w (bytes-write-file (abi-probe-src) src 420))
+         (obj (lambda ((t str)) -> str (cat wd "/abi_" t ".o")))
+         (bw (sh/exec-cmd (list alien "-O2" "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj" (obj "win")) ""))
+         (bm (sh/exec-cmd (list alien "-O2" "--target" "aarch64-apple-darwin" "--file" src "--out-obj" (obj "mac")) ""))
+         (ba (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux-android" "--file" src "--out-obj" (obj "and")) ""))
+         (win (sh/read-file-or (obj "win") ""))
+         (mac (sh/read-file-or (obj "mac") ""))
+         (and64 (sh/read-file-or (obj "and") ""))
+         (vz (byte-count win (cat (bytes-byte 197) (bytes-byte 252) (bytes-byte 119)) 0 0))
+         (rx (byte-count win (cat (bytes-byte 251) (bytes-byte 240)) 0 0))
+         (mac-hits (fx+ (a64-count mac 4292934656 3462430720 0 0) (a64-count mac 4294966272 1311262720 0 0)))
+         (and-hits (fx+ (a64-count and64 4292934656 3462430720 0 0) (a64-count and64 4294966272 1311262720 0 0))))
+    (chk (cat "Windows x64 / Apple arm64 link portable leaf stubs (win vzeroall=" (str vz) " rorx-prefix=" (str rx)
+              ", mac AESE+SHA512H=" (str mac-hits) ", android control=" (str and-hits) ")")
+      (and (fx= (at bw 0) 0) (fx= (at bm 0) 0) (fx= (at ba 0) 0) (fx> (len win) 0) (fx> (len mac) 0)
+           (fx= vz 0) (fx= mac-hits 0) (fx> and-hits 0))
+      (cat (both bw) (both bm) (both ba))
+      sc)))
 
 ;; Python interpreter for the OpenSSL oracle: $PYTHON3 when set, else /usr/bin/python3, else nil.
 (def- find-python () -> any (!fs-ro !exec)
@@ -273,6 +333,8 @@
              (sc1 (x64-section alien wd want-m (at ref 1)))
              (_a (print "== AArch64 (qemu-aarch64 -cpu max)"))
              (sc2 (a64-section alien wd qemu want-m sc1))
+             (_b (print "== Windows x64 / Apple arm64 ABI audit"))
+             (sc2 (abi-audit alien wd sc2))
              (_c (sh/rm-rf wd))
              (summary (cat "pass=" (str (at sc2 0)) " fail=" (str (at sc2 1)) " skip=" (str (at sc2 2)))))
         (if (fx= (at sc2 1) 0)

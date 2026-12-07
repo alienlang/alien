@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 65 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -157,7 +157,7 @@ pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val
         let ub = vec!["uv", (gid + 1)];
         let fexp = vec!["fn", vec![ua], ub];
         let cexp = vec!["g", ctor, vec![ua]];
-        let dyn1 = cons(head(dyn_), (gid + 2));
+        let dyn1 = xa_gtyp_ho_het_chk(hn, nth(1, arg_vals), state, cons(head(dyn_), (gid + 2)));
         let dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, vec![fexp, cexp], state, dyn1);
         let _sl = xa_gtyp_chk_strict_lam_args(args_orig, vec![fexp, cexp], state, dyn2);
         let dyn3 = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, vec![fexp, cexp], env, state, dyn2);
@@ -176,7 +176,7 @@ pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val
         let uret = vec!["uv", (gid + 3)];
         let fexp = vec!["fn", vec![ua], ub];
         let cexp = vec!["fn", vec![uacc, ub], uret];
-        let dyn0 = cons(head(dyn_), (gid + 4));
+        let dyn0 = xa_gtyp_ho_het_chk(hn, nth(3, arg_vals), state, cons(head(dyn_), (gid + 4)));
         let txs = xa_gtyp_vn_unindex(xa_gtyp_deref(nth(3, arg_vals), head(dyn0)));
         let dyn1 = (if ((txs == "i64-vec") || (txs == "i32-vec") || (txs == "u8-vec")) { xa_gtyp_chk_arg_pairs(hn, vec!["i64"], vec![ua], state, dyn0) } else { (if ((txs == "f64-vec") || (txs == "f32-vec")) { xa_gtyp_chk_arg_pairs(hn, vec!["f64"], vec![ua], state, dyn0) } else { (if (txs.is_none() || (pairp(txs) && (head(txs) == "uv"))) { cons(xa_gtyp_absorb_unk_deep(ua, head(dyn0)), tail(dyn0)) } else { dyn0 }) }) });
         let xexp = (if ((txs == "vec") ||
@@ -239,6 +239,17 @@ pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val
         }
     } else {
         None
+    }
+}
+
+/// Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3) as the collection of a
+/// higher-order builtin, whose callback would receive its elements as `any` (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
+pub fn xa_gtyp_ho_het_chk(hn: Val, tc: Val, state: Val, dyn_: Val) -> Val {
+    let d = xa_gtyp_deref(tc, head(dyn_));
+    if (pairp(d) && (head(d) == "h") && xa_gtyp_het_elems(d).is_none()) {
+        tail(xa_gtyp_vecref_neg_chk(hn, d, None, state, cons(None, dyn_)))
+    } else {
+        dyn_
     }
 }
 
@@ -1708,9 +1719,10 @@ pub fn xa_gtyp_eval_discard_args(args: Val, env: Val, kstk: Val, state: Val, dyn
 }
 
 /// `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
-/// emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form.
+/// emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
 pub fn xa_gtyp_mfld_spec(args: Val) -> Val {
     if (pairp(args) &&
+        xa_mty_marker_spec(args).is_none() &&
         head(args).is_none() &&
         pairp(tail(args)) &&
         pairp(tail(tail(args))) &&
@@ -1763,7 +1775,9 @@ pub fn xa_gtyp_eval_mfld(rhs: Val, spec: Val, env: Val, kstk: Val, state: Val, d
 /// Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),
 /// preserving parameter static types across contract snapshot wrappers.
 pub fn xa_gtyp_eval_uniq(args: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Val {
-    if al_truthy(&(xa_gtyp_mfld_spec(args))) {
+    if al_truthy(&(xa_mty_marker_spec(args))) {
+        xa_mty_eval(xa_mty_marker_spec(args), args, env, kstk, state, dyn_)
+    } else if al_truthy(&(xa_gtyp_mfld_spec(args))) {
         xa_gtyp_eval_mfld(nth(1, args), xa_gtyp_mfld_spec(args), env, kstk, state, dyn_)
     } else if (pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(&(xa_cc_copy_tag_p(nth(2, args))))) {
         xa_gtyp_eval(nth(1, nth(2, args)), env, kstk, state, dyn_)

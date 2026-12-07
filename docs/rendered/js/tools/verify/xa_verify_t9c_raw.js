@@ -1090,7 +1090,8 @@ function xanT9cCheckRetMatch(cls, stags, rkind, tvenv, cenv, locs, gtvs, gt, ctx
     return cons(true, null);
   } else {
     const c = head(cls);
-    if ((!(pairp(c) && al_truthy(xanProperListP(c)) && pairp(tail(c))))) {
+    if (((!(pairp(c) && al_truthy(xanProperListP(c)) && pairp(tail(c)))) ||
+      al_eq(head(c), sym("__xt18a_end")))) {
       return xanT9cCheckRetMatch(tail(cls), stags, rkind, tvenv, cenv, locs, gtvs, gt, ctx);
     } else {
       const r = xanT9cCheckRetTv(xanT9cLastExpr(tail(c)), rkind, xanT9cTagPat(head(c), stags, tvenv), xanT9cDropPatEnv(head(c), cenv), xanT9cAddPatLocals(head(c), locs), gtvs, gt, ctx);

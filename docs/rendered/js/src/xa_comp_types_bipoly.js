@@ -3327,8 +3327,9 @@ function xaGtypChkClaimArg(ta, tk, state, dyn) {
  * `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
  * fills: `nil` fills nothing, a literal `(list e1 ... en)` fills them in order (each element typed on its own), a
  * `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
- * recorded element types may put any of them anywhere, a union or `(? L)` may be any of its lists, and any other list
- * holds elements of unknown type.
+ * recorded element types may put any of them anywhere, an element-less one owing obligations (slot 3) may put any of
+ * them or an unknown value anywhere, a union or `(? L)` may be any of its lists, and any other list holds elements of
+ * unknown type.
  */
 function xaGtypChkApplyRestClaims(lt, lo, ps, env, state, dyn) {
   if (((ps === null) || al_equal(lt, "nil"))) {
@@ -3359,6 +3360,8 @@ function xaGtypChkApplyRestClaims(lt, lo, ps, env, state, dyn) {
     al_equal(nth(1n, lt), "list") &&
     pairp(xaNthSafe(2n, lt)))) {
     return xaGtypChkApplySameClaims(nth(2n, lt), ps, state, dyn);
+  } else if ((pairp(lt) && al_equal(head(lt), "h") && pairp(xaGtypHetObl(lt)))) {
+    return xaGtypChkApplySameClaims(cons(null, xaGtypHetObl(lt)), ps, state, dyn);
   } else {
     return xaGtypChkApplySameClaims([null], ps, state, dyn);
   }

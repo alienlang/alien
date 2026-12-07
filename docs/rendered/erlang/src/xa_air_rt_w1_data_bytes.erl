@@ -1942,7 +1942,10 @@ xa_air_rt_w1d_bytes_part_07() ->
                 'let',
                 [[w, i64, ['val->i64', sb]]],
                 ['if', ['!=', ['and', w, 7], 5], [ret, [nil]]],
-                [ret, ['if', ['==', ['and', [load, i64, ['i64->ptr', w], -5], 248], 208], [true], [nil]]]
+                [
+                    ret,
+                    ['if', ['==', ['and', [load, i64, ['i64->ptr', w], -5], 248], 208], ['$alien:sym:true'], [nil]]
+                ]
             ]
         ],
         [
@@ -3419,7 +3422,7 @@ xa_air_rt_w1d_bytes_part_13() ->
                                     ['sys-void', fchmod, fd, m],
                                     [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0],
                                     ['sys-void', close, fd],
-                                    [ret, [true]]
+                                    [ret, ['$alien:sym:true']]
                                 ]
                             ]
                         ]

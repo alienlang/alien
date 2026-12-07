@@ -1126,6 +1126,10 @@ def xae_match_pat(pat, val, lenv, genv):
                 return None
         elif al_eq(hd, sym("or")):
             return xae_match_or_pats(pargs, val, lenv, genv)
+        elif al_truthy(xae_t18_rec_pat_p(pat)):
+            return xae_t18_match_record(pat, val, lenv, genv)
+        elif al_truthy(xae_t18_ty_pat_p(pat)):
+            return xae_t18_match_type(pat, val, lenv, genv)
         else:
             return xae_match_constructor(hd, pargs, val, lenv, genv)
 
@@ -1177,6 +1181,10 @@ def xae_pat_check_dups(pat, genv, seen):
                 return xae_raise("match: invalid pattern list")
         elif al_eq(hd, sym("or")):
             return xae_pat_check_dups_or(pargs, genv, seen, seen)
+        elif al_truthy(xae_t18_rec_pat_p(pat)):
+            return xae_t18_pat_dups_rec(pat, genv, seen)
+        elif al_truthy(xae_t18_ty_pat_p(pat)):
+            return xae_pat_check_dups(head(xae_t18_parse_ty_pat(pat)), genv, seen)
         else:
             return xae_pat_check_dups_list(pargs, genv, seen)
 
@@ -1198,6 +1206,13 @@ def xae_pat_or_vars(pat, genv, acc):
         return acc
     elif (al_eq(head(pat), sym("quote")) or al_eq(head(pat), sym("__xa_vec_lit"))):
         return acc
+    elif al_truthy(xae_t18_rec_pat_p(pat)):
+        return xae_t18_pat_or_vars_rec(pat, genv, acc)
+    elif al_truthy(xae_t18_ty_pat_p(pat)):
+        if pairp(tail(pat)):
+            return xae_pat_or_vars(head(tail(pat)), genv, acc)
+        else:
+            return acc
     elif al_eq(head(pat), sym("or")):
         if pairp(tail(pat)):
             return xae_pat_or_vars(head(tail(pat)), genv, acc)
@@ -1240,6 +1255,13 @@ def xae_pat_check_ors(pat, genv):
         return True
     elif (al_eq(head(pat), sym("quote")) or al_eq(head(pat), sym("__xa_vec_lit"))):
         return True
+    elif al_truthy(xae_t18_ty_pat_p(pat)):
+        if pairp(tail(pat)):
+            return xae_pat_check_ors(head(tail(pat)), genv)
+        else:
+            return True
+    elif al_truthy(xae_t18_rec_pat_p(pat)):
+        return xae_pat_check_ors_list(tail(xae_t18_rec_extract_items(tail(pat), None, None)), genv)
     else:
         if al_eq(head(pat), sym("or")):
             if ((tail(pat) is None) or (xae_proper_list_len_loop(tail(pat), 0) < 0)):
@@ -1275,8 +1297,8 @@ def xae_split_match_clause(cl):
         else:
             return [pat, None, True, crest]
 
-# Validates all match arms up front for syntax, duplicate binders, and unreachable arms after ADT wildcards.
-def xae_validate_match_clauses(cls, genv, is_adt):
+# Validates all match arms up front for syntax, duplicate binders, T18 patterns, and unreachable arms after ADT wildcards.
+def xae_validate_match_clauses(cls, genv, is_adt, tpset):
     if (cls is None):
         return True
     elif (not pairp(cls)):
@@ -1284,16 +1306,17 @@ def xae_validate_match_clauses(cls, genv, is_adt):
     else:
         sc = xae_split_match_clause(head(cls))
         pat = al_at(sc, 0)
-        npat = xae_norm_top_pat(pat, is_adt)
+        npat = xae_norm_top_pat(pat, al_eq(is_adt, True))
         xae_pat_check_dups(npat, genv, {})
         xae_pat_check_ors(npat, genv)
-        if (al_truthy(is_adt) and
+        xae_t18_validate_pat_rt(npat, xae_genv_structs(genv), tpset, None)
+        if (al_eq(is_adt, True) and
             (not al_truthy(al_at(sc, 1))) and
             al_eq(npat, sym("_")) and
             pairp(tail(cls))):
             return xae_raise("Match error: unreachable arm after wildcard")
         else:
-            return xae_validate_match_clauses(tail(cls), genv, is_adt)
+            return xae_validate_match_clauses(tail(cls), genv, is_adt, tpset)
 
 # Evaluates match arms in order with explicit unboxed depth `d`, preserving tail-call optimization for arm bodies.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -1311,27 +1334,28 @@ def xae_eval_match_clauses_d(scrut, cls, lenv, genv, is_adt, d: int):
         hasg = al_at(sc, 1)
         guard = al_at(sc, 2)
         body = al_at(sc, 3)
-        res = xae_match_pat(xae_norm_top_pat(pat, is_adt), scrut, lenv, genv)
+        res = xae_match_pat(xae_norm_top_pat(pat, al_eq(is_adt, True)), scrut, lenv, genv)
         if (res is None):
             return xae_eval_match_clauses_d(scrut, tail(cls), lenv, genv, is_adt, d)
         else:
+            alenv, ng0 = xae_t18_finish_arm_d(tail(res), lenv, genv, d)
             mg = (
-                map_put(genv, 16, 1)
-                if (al_num_eq(xae_genv_hot_redef(genv), 0) and al_truthy(xae_lenv_has_hot_bi_p(tail(res), lenv)))
-                else genv
+                map_put(ng0, 16, 1)
+                if (al_num_eq(xae_genv_hot_redef(ng0), 0) and al_truthy(xae_lenv_has_hot_bi_p(alenv, lenv)))
+                else ng0
             )
             if (not al_truthy(hasg)):
                 if (body is None):
                     return (None, mg)
                 else:
-                    return xae_eval_seq_d(body, tail(res), mg, d)
+                    return xae_eval_seq_d(body, alenv, mg, d)
             else:
-                gv, ng = xae_eval_nt_d(guard, tail(res), mg, d)
+                gv, ng = xae_eval_nt_d(guard, alenv, mg, d)
                 if al_truthy(gv):
                     if (body is None):
                         return (None, ng)
                     else:
-                        return xae_eval_seq_d(body, tail(res), ng, d)
+                        return xae_eval_seq_d(body, alenv, ng, d)
                 else:
                     return xae_eval_match_clauses_d(scrut, tail(cls), lenv, ng, is_adt, d)
 

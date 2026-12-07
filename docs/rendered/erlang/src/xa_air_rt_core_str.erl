@@ -1522,7 +1522,7 @@ xa_air_rt_core_str_part_8() ->
                 [[w, i64, ['val->i64', sym]]],
                 ['if', ['==', ['and', ['-', w, 3], 7], 0], [ret, [load, val, ['i64->ptr', w], 5]]],
                 ['if', ['==', w, 7], [ret, [data, "rt_d_nil"]]],
-                ['if', ['==', w, ['val->i64', [true]]], [ret, [data, "rt_d_t"]]],
+                ['if', ['==', w, ['val->i64', ['$alien:sym:true']]], [ret, [data, "rt_d_t"]]],
                 [tailcall, "rt_err_type_val"]
             ]
         ],
@@ -1548,7 +1548,11 @@ xa_air_rt_core_str_part_8() ->
                             [
                                 'if',
                                 ['or', ['==', c0, 116], ['==', c0, 84]],
-                                ['let', [[tv, i64, ['val->i64', [true]]]], ['if', ['!=', tv, 7], [ret, ['i64->val', tv]]]]
+                                [
+                                    'let',
+                                    [[tv, i64, ['val->i64', ['$alien:sym:true']]]],
+                                    ['if', ['!=', tv, 7], [ret, ['i64->val', tv]]]
+                                ]
                             ]
                         ]
                     ],
@@ -2394,7 +2398,7 @@ xa_air_rt_core_vec_io_part_3() ->
                 'let*',
                 [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
                 ['if', ['==', w, 7], [ret, [data, "rt_d_nil"]]],
-                ['if', ['==', w, ['val->i64', [true]]], [ret, [data, "rt_d_t"]]],
+                ['if', ['==', w, ['val->i64', ['$alien:sym:true']]], [ret, [data, "rt_d_t"]]],
                 ['if', ['==', tg, 0], [tailcall, "rt_b_number_to_string", x]],
                 ['if', ['==', tg, 2], [tailcall, "rt_quote_str", x]],
                 ['if', ['==', tg, 3], [tailcall, "rt_b_symbol_to_string", x]],

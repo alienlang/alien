@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 C3 review: append of a bare list and a pair holding an obligated literal keeps the obligation
+;; (xa-gtyp-append-keep-neg).
+;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+(def io-cb ((x i64)) -> i64 !io (print "ESCAPED!") (+ x 1))
+
+;; Reads pure-g out of the appended list.
+(def f ((xs list)) -> i64 (!io !dyn) (funcall (car (cdr (cdr (append xs (cons 1 (list 1 pure-g)))))) io-cb))
+
+;; Appends onto the empty list.
+(def main () -> i64 (!io !dyn) (f nil))

@@ -227,16 +227,21 @@
             (vec nil (y/os-err "ERR_ARG" "invalid manifest topology"))
             (boot-vfs boot-id flags man doms objs (y/os-vec-list crows)))))))
 
+  ;; Recognize native and JSON booleans without coercing invalid manifest settings.
+  (def- manifest-bool-p ((x any)) -> bool
+    (or (eq x t) (null x) (json/json-bool-p x)))
+
   ;; Second boot stage: VFS, quotas and default caps.
   (def- boot-vfs ((boot-id i64) (flags i64) (man (map str any)) (doms (map str any)) (objs (map str any)) (crows (list any))) -> (vec any)
     (let* ((qf (man-int man "quota_file" 65536 65536)) (qt (man-int man "quota_total" 1048576 4194304))
            (mf (man-int man "max_files" 256 256)) (rb (man-int man "restart_budget" 8 1000000))
            (imm (get-or man "immutable_prefixes" (vec))) (init (get-or man "initial_vfs" (map)))
+           (framed-ro (get-or man "framed_ro" nil))
            (fs (if (and (vecp imm) (fx<= (len imm) 16) (mapp init) (fx>= qf 0) (fx>= qt 0) (fx>= mf 0))
                  (v/os-vfs-new init (y/os-vec-list imm) qf qt mf) nil)))
-      (if (or (null fs) (fx< rb 0))
-        (vec nil (y/os-err "ERR_ARG" "invalid manifest VFS or quotas"))
-        (let* ((ro (or (not (fx= (fxand flags 1) 0)) (ref-truthy-p (get-or man "framed_ro" nil))))
+      (cond ((not (manifest-bool-p framed-ro)) (vec nil (y/os-err "ERR_ARG" "manifest framed_ro must be boolean")))
+            ((or (null fs) (fx< rb 0)) (vec nil (y/os-err "ERR_ARG" "invalid manifest VFS or quotas")))
+            (t (let* ((ro (or (not (fx= (fxand flags 1) 0)) (ref-truthy-p framed-ro)))
                (st0 (map "boot_id" boot-id "tick" 1 "ro" ro "next_cap" 1 "next_frame" 1 "next_ipc" 1 "next_eff" 1 "evq" (list 0)
                          "doms" doms "objs" objs "caps" (map) "frames" (map) "queues" (map) "xfers" (map) "irqs" (map)
                          "vfs" fs "effects" (vec) "audit" (vec) "dcaps" crows "op_revoked_slots" (map)
@@ -244,7 +249,7 @@
                          "limits" (map "caps" 512 "frames" 256 "queue" 64)))
                (st1 (ref-mint-defaults (ci/start st0) crows 0 "")))
           (if (null st1) (vec nil (y/os-err "ERR_LIMIT" "default caps exceed the slot table"))
-            (vec t (ref-audit st1 (cat "BOOT: boot_id=" (str boot-id) (if ro " framed_ro" "")))))))))
+            (vec t (ref-audit st1 (cat "BOOT: boot_id=" (str boot-id) (if ro " framed_ro" ""))))))))))
 
   ;; Mint the manifest default caps (all domains when `only` is "", else just that domain); nil on table overflow.
   (def ref-mint-defaults ((st (map str any)) (rows (list any)) (i i64) (only str)) -> (? (map str any))

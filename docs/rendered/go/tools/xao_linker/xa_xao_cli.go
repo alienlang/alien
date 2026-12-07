@@ -1662,7 +1662,7 @@ func xalStA64Xao6AndParse() any {
 			return alCat("a64 XAO7 decode failed: ", e2)
 		} else if ((xalReadU32At(enc, 4) & 16) == 0) {
 			return "a64 XAO7 flags bit 4 (16) not set"
-		} else if (!((alLen(o2) == 25) && alTruthy(alAt(o2, 22)))) {
+		} else if (!((alLen(o2) == 27) && alTruthy(alAt(o2, 22)))) {
 			return "a64 XAO7 decode did not set slot 22 = t"
 		} else {
 			ser := xalSerializeXao1(o2)
@@ -2446,9 +2446,9 @@ func xalStBtblAndXao7() any {
 							return alCat("btbl XAO7 decode failed: ", alOr(edx1, func() any { return eda1 }))
 						} else if ((!(alTruthy(stringEqAt(ex1, 0, "XAO7")))) || (!(alTruthy(stringEqAt(ea1, 0, "XAO7"))))) {
 							return "XAO7 magic missing from encoded object"
-						} else if ((!(alLen(dx1) == 25)) || (!(alAt(dx1, 24) == 12)) || (alLen(alAt(dx1, 23)) == 0)) {
+						} else if ((!(alLen(dx1) == 27)) || (!(alAt(dx1, 24) == 12)) || (alLen(alAt(dx1, 23)) == 0)) {
 							return "x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch"
-						} else if ((!(alLen(da1) == 25)) || (!(alAt(da1, 24) == 12)) || (alLen(alAt(da1, 23)) == 0)) {
+						} else if ((!(alLen(da1) == 27)) || (!(alAt(da1, 24) == 12)) || (alLen(alAt(da1, 23)) == 0)) {
 							return "a64 XAO7 BTBL/USER_TEXT_END decode mismatch"
 						} else {
 							sx1 := xalSerializeXao1(dx1)
@@ -3570,7 +3570,12 @@ func xalRunSelfTestAll(comp string) (any, any) {
 							return print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
 						}
 					}()
-					r16err := alOr(xalStR16XaoChecks(c, qemu), func() any { return xalStXifT14CrossUnit(c, qemu) })
+					r16err := alOr(
+						xalStR16XaoChecks(c, qemu),
+						func() any {
+							return alOr(xalStXifT14CrossUnit(c, qemu), func() any { return xalStT18cXif(c) })
+						},
+					)
 					if alTruthy(r16err) {
 						return r16err
 					} else if alEqual(qemu, "") {

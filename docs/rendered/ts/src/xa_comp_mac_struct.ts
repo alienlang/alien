@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 102 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -294,6 +294,8 @@ export function xaMacHasMatchLoop(stk: unknown): unknown {
       const args = tail(expr);
       if ((symbolp(hd) === null)) {
         return xaMacHasMatchLoop(xaRevPrependSafe(expr, rem));
+      } else if (al_truthy(xaStrIn(al_str(hd), "if-some", "when-some", "if-match", "when-match"))) {
+        return true;
       } else {
         switch (hd) {
           case sym("match"):
@@ -1027,7 +1029,7 @@ export function xaCcMutMarkCall(pvals: unknown, pu: unknown, mut: unknown): unkn
   if (((pvals === null) || (pu === null))) {
     return mut;
   } else {
-    const mut1 = (al_truthy(head(pu)) ? xaCcMutMark(head(pvals), mut) : mut);
+    const mut1 = (stringp(head(pu)) ? xaCcMutMark(head(pvals), mut) : mut);
     return xaCcMutMarkCall(tail(pvals), tail(pu), mut1);
   }
 }
@@ -1378,7 +1380,16 @@ export function xaCcCopyBindsLoop(params: unknown, pu: unknown, dead: unknown, v
  * Reuse the affine checker (including lexical shadowing and callee ownership) to detect moves and
  * potential in-place mutations in the body.
  */
-export function xaCcCopyBinds(fname: unknown, params: unknown, pu: unknown, enss: unknown, body: unknown, results: unknown, state: unknown): unknown {
+export function xaCcCopyBinds(fname: unknown, params: unknown, pu0: unknown, enss: unknown, body: unknown, results: unknown, state: unknown): unknown {
+  const pu = xaBorUniqOnly(pu0);
+  return xaCcCopyBindsU(fname, params, pu, enss, body, results, state);
+}
+
+/**
+ * Worker of `xa-cc-copy-binds` over the owned (`!T`) slots only: a `&` borrow parameter is never mutated by its
+ * callee, so a postcondition reading it needs no pre-state copy.
+ */
+export function xaCcCopyBindsU(fname: unknown, params: unknown, pu: unknown, enss: unknown, body: unknown, results: unknown, state: unknown): unknown {
   if ((pu === null)) {
     return null;
   } else {
@@ -1706,6 +1717,7 @@ export function xaMacValidateFields(fields: unknown, pfx: unknown, ctx: unknown,
       throw new Error((pfx + (": invalid field specification in " + ctx)));
     } else {
       const fnm = stringDowncase(al_str((pairp(sp) ? head(sp) : sp)));
+      const _b = (pairp(sp) ? xaBorChkNotHere(nth(1n, sp)) : true);
       if ((!(xaSbHasP(fnm, seen) === null))) {
         throw new Error((pfx + (": duplicate field name " + (fnm + (" in " + ctx)))));
       } else {
@@ -1729,7 +1741,7 @@ export function xaMacDataBuildVmetaIn(tname: unknown, vars: unknown, base: unkno
       throw new Error(("Data error: invalid variant spec in " + tname));
     } else {
       const vname = (symbolp(v) ? stringDowncase(al_str(v)) : stringDowncase(al_str(head(v))));
-      if ((al_equal(vname, "nil") || al_equal(vname, "t") || al_equal(vname, "_"))) {
+      if (al_truthy(xaStrIn(vname, "nil", "t", "_", "record", ":"))) {
         throw new Error(("Data error: reserved variant name " + vname));
       } else {
         const fspecs = (pairp(v) ? tail(v) : null);
@@ -1772,6 +1784,7 @@ export function xaChkUserTypeName(nm: unknown, pfx: unknown): unknown {
   if ((al_equal(al_len(nm), 0n) || al_equal(al_at(nm, 0n), 33n) || al_truthy(xaBuiltinTypeNameP(nm)))) {
     throw new Error((pfx + (": cannot redefine builtin type " + nm)));
   } else {
+    const _b = xaBorChkTypeName(nm);
     return xaRecChkDeclName(nm);
   }
 }

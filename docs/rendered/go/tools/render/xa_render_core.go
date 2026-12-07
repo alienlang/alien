@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -194,6 +194,7 @@ func alApply(fn any, args any) any { _ = args; return fn }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
+func alValues(xs ...any) []any { return xs }
 func alNarrow[T any](x any) T {
 	var zero T
 	if x == nil { return zero }
@@ -2845,11 +2846,27 @@ func xarFixPascalCollisions(stbl any) any {
 
 // Strip a leading `!` uniqueness sigil from a type-name string, returning `(values had-bang
 // base-name)`.
-func xarStripBang(s any) (any, any) {
+func xarStripBang(s any) any {
 	if ((alLen(s) > 1) && (alAt(s, 0) == 33)) {
-		return true, alSub(s, 1, alLen(s))
+		return alValues(true, alSub(s, 1, alLen(s)))
+	} else if alTruthy(xarT18cBorHeadP(s)) {
+		return alValues(nil, alSub(s, 1, alLen(s)))
 	} else {
-		return nil, s
+		return alValues(nil, s)
 	}
+}
+
+// True for an exact Wave-T18 borrow head name (`&vec`, `&strbuf` ...), never a prefix (`&rest` is not a borrow).
+func xarT18cBorHeadP(s any) bool {
+	return (stringp(s) &&
+		(alEqual(s, "&vec") ||
+			alEqual(s, "&map") ||
+			alEqual(s, "&record") ||
+			alEqual(s, "&strbuf") ||
+			alEqual(s, "&i64-vec") ||
+			alEqual(s, "&f64-vec") ||
+			alEqual(s, "&f32-vec") ||
+			alEqual(s, "&i32-vec") ||
+			alEqual(s, "&u8-vec")))
 }
 

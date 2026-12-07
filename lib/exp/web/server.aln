@@ -405,8 +405,7 @@
         ((and (fx<= n 256) (slice-tchar-loop buf off sp1)) (sub buf off sp1))
         (t ""))))
 
-  ;; Shared immutable header-list tail for the canonical keep-alive field (a static constant, so the minimal-head fast
-  ;; path conses only the Host pair per request).
+  ;; Shared immutable header-list tail for the canonical keep-alive field. The minimal-head path conses only Host.
   (def- keep-alive-hdr-tail () -> (list (pair str str))
     '(("connection" . "keep-alive")))
 
@@ -584,8 +583,7 @@
       (_ nil)))
 
   ;; Per-connection cache of the last validated response head prefix, keyed by status and header list identity,
-  ;; with the check flags it passed under. join-max is the connection's fixed largest body joined with its head into
-  ;; one write (see web-join-max).
+  ;; with the check flags it passed under. Request memoization is keyed separately by the complete request bytes.
   (struct HdrCache
     (hs (list (pair str str)))
     (status i64)
@@ -594,7 +592,8 @@
     (allow-html bool)
     (need-ct bool)
     (bodyless bool)
-    (req-hdrs (list (pair str str))))
+    (req-hdrs (list (pair str str)))
+    (req-memo (? (pair str wt/WebReq))))
 
   ;; Return the validated head prefix for resp as a (possibly reused) cache entry. check-resp-hdrs is monotone in its
   ;; flags (disallowing HTML or requiring a Content-Type only adds failures), so an identical (eq) immutable list with
@@ -605,7 +604,7 @@
     (match resp
       ((wt/WebResp st hs _ body raw-html)
        (match hc
-         ((HdrCache chs cst _ jmax c-html c-ct _ rq)
+         ((HdrCache chs cst _ jmax c-html c-ct _ rq memo)
           (if (and (pairp hs) (eq hs chs) (fx= st cst)
                    (or (not c-html) (body-allows-html-p body raw-html)) (or c-ct (not (body-needs-ct-p body))))
             hc
@@ -614,7 +613,7 @@
               (cond
                 ((not (wt/resp-status-final-p st)) nil)
                 ((not (null (check-resp-hdrs hs a n 0))) nil)
-                (t (make-hdrcache hs st (resp-head-prefix st hs) jmax a n (wt/resp-status-bodyless-p st) rq))))))))))
+                (t (make-hdrcache hs st (resp-head-prefix st hs) jmax a n (wt/resp-status-bodyless-p st) rq memo))))))))))
 
   ;; Append a validated head prefix and the authoritative Content-Length / Connection framing to the batch
   ;; (no Content-Length for a bodyless status).
@@ -692,26 +691,42 @@
       (flush-http fd (cat head body) tmo)
       (and (flush-http fd head tmo) (flush-http fd body tmo))))
 
-  ;; Append a complete small response, using a separate path for medium/large bodies and sendfile assets.
-  ;; hc is the connection's validated head-prefix cache; the dispatch time is handed on to the next head read.
-  (def- (respond-http !e) ((fd i64) (raw str) (next i64) (hd H1Head) (handled i64) (wall-off-s i64)
+  ;; Reuse only a small, complete, unframed GET/HEAD with Host and optionally canonical Connection.
+  (def- reusable-head-p ((hd H1Head) (off i64) (raw-len i64)) -> bool
+    (match hd
+      ((H1Head method _ _ version _ hdrs _ has-cl _ ka expect end)
+       (and (fx= off 0) (fx= end raw-len) (fx<= end 256) ka (not has-cl) (not expect)
+            (equal version "HTTP/1.1") (or (equal method "GET") (equal method "HEAD"))
+            (pairp hdrs) (equal (car (car hdrs)) "host")
+            (or (null (cdr hdrs)) (eq (cdr hdrs) (keep-alive-hdr-tail)))))))
+
+  ;; Construct the immutable application request after strict parsing and any required body read.
+  (def- (respond-http !e) ((fd i64) (raw str) (off i64) (next i64) (hd H1Head) (handled i64) (wall-off-s i64)
                            (opts WebServerOpts) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf)
                            (rb !strbuf) (hc HdrCache))
     -> bool (!io !fs-ro !e)
     (match hd
-      ((H1Head method path raw-q _ authority hdrs cl _ _ keep-alive _ body-start)
-       (let* ((ka (and keep-alive (fx< (fx+ handled 1) (match opts ((WebServerOpts _ mk _ _ _ _ _ _) mk) (_ 0)))))
-              (req (wt/make-webreq (wt/ProtoH1) method path raw-q authority
+      ((H1Head method path raw-q _ authority hdrs cl _ _ ka _ body-start)
+       (let* ((req (wt/make-webreq (wt/ProtoH1) method path raw-q authority
                      hdrs #() (if (fx= cl 0) (wt/ReqEmpty) (wt/ReqBytes (sub raw body-start next)))
                      "" "" 0 ""))
-              (mono-ms (fx/ (net/acr-monotonic-ns) 1000000))
-              (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0))
-              (head (and (fx= (len method) 4) (equal method "HEAD")))
-              (resp (funcall handler req (wt/make-reqenv now-u mono-ms "" nil "" ""))))
-         (match resp
-           ((wt/WebResp _ _ _ (wt/RespAssetId aid) _)
-            (respond-asset fd raw next resp aid head ka handled wall-off-s opts handler sb rb hc mono-ms))
-           (_ (emit-http fd raw next resp head ka handled wall-off-s opts handler sb rb hc mono-ms)))))))
+              (hc1 (if (reusable-head-p hd off (len raw)) (hdrcache-with-req-memo hc (cons raw req)) hc)))
+         (dispatch-http fd raw next req ka handled wall-off-s opts handler sb rb hc1)))))
+
+  ;; Invoke the handler afresh even when the request was reused, with new timestamps and keep-alive accounting.
+  (def- (dispatch-http !e) ((fd i64) (raw str) (next i64) (req wt/WebReq) (keep-alive bool) (handled i64) (wall-off-s i64)
+                            (opts WebServerOpts) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf)
+                            (rb !strbuf) (hc HdrCache))
+    -> bool (!io !fs-ro !e)
+    (let* ((ka (and keep-alive (fx< (fx+ handled 1) (webserveropts-max-ka-reqs opts))))
+           (mono-ms (fx/ (net/acr-monotonic-ns) 1000000))
+           (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0))
+           (head (equal (wt/webreq-method req) "HEAD"))
+           (resp (funcall handler req (wt/make-reqenv now-u mono-ms "" nil "" ""))))
+      (match resp
+        ((wt/WebResp _ _ _ (wt/RespAssetId aid) _)
+         (respond-asset fd raw next resp aid head ka handled wall-off-s opts handler sb rb hc mono-ms))
+        (_ (emit-http fd raw next resp head ka handled wall-off-s opts handler sb rb hc mono-ms)))))
 
   ;; Serve a manifest asset response after flushing earlier replies; unknown ids get 404 and close.
   (def- (respond-asset !e) ((fd i64) (raw str) (next i64) (resp wt/WebResp) (aid str) (head bool) (ka bool)
@@ -747,7 +762,7 @@
            handler))
         (t
          (match hc1
-           ((HdrCache _ _ prefix jmax _ _ bodyless _)
+           ((HdrCache _ _ prefix jmax _ _ bodyless _ _)
             (let* ((bv (response-bytes resp))
                    (blen (len bv))
                    (omit (or head bodyless))
@@ -844,13 +859,24 @@
   ;; Remember a minimal Host + keep-alive header list (the only shape minimal-h1-head reuses) for the next request.
   (def- hc-note-req ((hc HdrCache) (hdrs (list (pair str str)))) -> HdrCache
     (match hc
-      ((HdrCache hs st prefix jmax a n bl rq)
+      ((HdrCache hs st prefix jmax a n bl rq memo)
        (if (or (eq hdrs rq) (not (pairp hdrs)) (not (eq (cdr hdrs) (keep-alive-hdr-tail))))
          hc
-         (make-hdrcache hs st prefix jmax a n bl hdrs)))))
+         (make-hdrcache hs st prefix jmax a n bl hdrs memo)))))
+
+  ;; The exact-head reuse path never matches a prefix, partial head, body or pipelined buffer.
+  (def- (handle-http-head !e) ((fd i64) (raw str) (off i64) (hend i64) (handled i64) (wall-off-s i64)
+                               (opts WebServerOpts) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf)
+                               (rb !strbuf) (hc HdrCache))
+    -> bool (!io !fs-ro !e)
+    (let ((memo (hdrcache-req-memo hc)))
+      (if (and (not (null memo)) (fx= off 0) (fx= (fx+ hend 4) (len raw))
+               (fx= (strbuf-len sb) 0) (equal raw (car memo)))
+        (dispatch-http fd raw (len raw) (cdr memo) t handled wall-off-s opts handler sb rb hc)
+        (parse-http-head fd raw off hend handled wall-off-s opts handler sb rb hc))))
 
   ;; Flush earlier replies before any blocking body read or handler invocation, which may raise an error.
-  (def- (handle-http-head !e) ((fd i64) (raw str) (off i64) (hend i64) (handled i64) (wall-off-s i64)
+  (def- (parse-http-head !e) ((fd i64) (raw str) (off i64) (hend i64) (handled i64) (wall-off-s i64)
                                (opts WebServerOpts) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf)
                                (rb !strbuf) (hc HdrCache))
     -> bool (!io !fs-ro !e)
@@ -867,12 +893,12 @@
                 (chunked (fail-http fd sb tmo 411))
                 ((fx> cl max-body) (fail-http fd sb tmo 413))
                 ((and (fx> (strbuf-len sb) 0) (not (flush-http fd (strbuf-to-str sb) tmo))) nil)
-                ((fx<= next (len raw)) (respond-http fd raw next hd handled wall-off-s opts handler (reset-http! sb) rb hc))
+                ((fx<= next (len raw)) (respond-http fd raw off next hd handled wall-off-s opts handler (reset-http! sb) rb hc))
                 ((and exp100 (not (write-all-loop fd "HTTP/1.1 100 Continue\r\n\r\n" 0 25 5000))) nil)
                 (t
                  (match (read-exact-body fd raw next (fx+ (net/acr-monotonic-ns) (fx* tmo 1000000)))
                    ((res/Err st) (write-err-close fd st (wt/http-status-reason st)) nil)
-                   ((res/Ok full) (respond-http fd full next hd handled wall-off-s opts handler (reset-http! sb) rb hc)))))))))))))
+                   ((res/Ok full) (respond-http fd full off next hd handled wall-off-s opts handler (reset-http! sb) rb hc)))))))))))))
 
   ;; Drain complete heads by cursor; compact carry only when more input is needed. since-ms is the previous
   ;; dispatch time (0 before the first request) and anchors the next head-read deadline.
@@ -960,7 +986,7 @@
                 (let (((p (pid sym))
                        (spawn (lambda ()
                                 (conn-loop cfd "" 0 0 wall-off-s opts handler (strbuf-new 512) (strbuf-new 512)
-                                  (make-hdrcache nil 0 "" join-max t nil nil nil) 0))
+                                  (make-hdrcache nil 0 "" join-max t nil nil nil nil) 0))
                               nil)))
                   (monitor p)
                   (acceptor-loop lfd (put am2 p cfd) cap wall-off-s join-max opts handler)))))))))

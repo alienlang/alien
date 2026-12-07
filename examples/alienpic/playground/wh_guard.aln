@@ -1,26 +1,26 @@
-;;; examples/alienpic/playground/wh_guard.aln -- Pre-Optimization AST Join Policy & Pre-Execution DwPlan Guards
+;;; examples/alienpic/playground/wh_guard.aln -- Pre-Optimization AQL Join Policy & Pre-Execution DwPlan Guards
 ;;; 100% pure (--caps none --strict-types). Implements every Warehouse resource and safety guard in
 ;;; docs/ALIENPIC-PLAYGROUND-DESIGN.md Section 4 Tab 3:
-;;;   1. Pre-optimization SQL AST join policy (<=1 fact table, <=1 join, right=users_dim, sole user_id key)
+;;;   1. Pre-optimization AlienQL S-expr join policy (<=1 fact table, <=1 join, right=users_dim, sole user_id key)
 ;;;   2. Pre-execution DwPlan cardinality, projection width (<=24), aggregate count (<=16),
 ;;;      bottom-up per-slot string max-byte bounds, GROUP BY key+agg <= 16 MiB, PlanSort/PlanTopN <= 16 MiB.
 
 (module wh_guard
   (export
-    WH-MAX-SQL-BYTES WH-MAX-SCAN-ROWS WH-MAX-PROJ-COLS WH-MAX-AGGS WH-MAX-MEM-BUDGET
+    WH-MAX-AQL-BYTES WH-MAX-SCAN-ROWS WH-MAX-PROJ-COLS WH-MAX-AGGS WH-MAX-MEM-BUDGET
     PlanSummary make-plansummary plansummary-rows plansummary-slot-str-max plansummary-slot-is-str
     plansummary-join-count
-    guard-sql-ast guard-dw-plan)
+    guard-aql-sexp guard-dw-plan)
 
   (import result :as res)
   (import exp.dw.schema :as dws)
   (import exp.dw.column :as dwc)
   (import exp.dw.plan :as dwp)
-  (import exp.dw.sql_parser :as sp)
+  (import exp.dw.aql :as aql)
   (import wh_schema :as whs)
 
-  ;; Hard SQL text length cap (16 KiB).
-  (def WH-MAX-SQL-BYTES () -> i64 16384)
+  ;; Hard AlienQL text length cap (16 KiB).
+  (def WH-MAX-AQL-BYTES () -> i64 16384)
 
   ;; Maximum rows permitted in any single scanned table (65,536 base stripe + 1,000 live delta).
   (def WH-MAX-SCAN-ROWS () -> i64 66536)
@@ -45,43 +45,90 @@
   (def- fact-table-p ((nm str)) -> bool
     (or (equal nm "account_events") (equal nm "engagement_events")))
 
-  ;; Extract bare column name from an AST column reference (unqualified or qualified).
-  (def- ast-col-name ((e sp/SqlExpr)) -> str
-    (match e
-      ((sp/SExprCol c) (string-downcase c))
-      ((sp/SExprQualCol _ c) (string-downcase c))
+  ;; Extract bare atom text (lowercase) from an SAtom only (strictly excludes string literals for keywords).
+  (def- sx-atom-lc ((x aql/AqlSexp)) -> str
+    (match x
+      ((aql/SAtom s) (string-downcase s))
       (_ "")))
 
-  ;; True iff ON expression is solely a single equality comparing user_id = user_id.
-  (def- ast-sole-userid-on-p ((on-e sp/SqlExpr)) -> bool
-    (match on-e
-      ((sp/SExprCmp op lhs rhs)
-       (and (equal op "=")
-            (equal (ast-col-name lhs) "user_id")
-            (equal (ast-col-name rhs) "user_id")))
+  ;; Strip optional "table." qualifier from a column reference.
+  (def- bare-col-name ((raw str)) -> str
+    (let ((dot (string-find raw "." 0)))
+      (if (fx< dot 0) raw (sub raw (fx+ dot 1) (len raw)))))
+
+  ;; Walk all keyword-value pairs in a (query ...) clause list, rejecting any duplicate clause keyword fail-closed.
+  (def- scan-clauses-unique ((xs (list aql/AqlSexp)) (seen (map str bool))
+                             (from-t str) (join-sx (? aql/AqlSexp)))
+      -> (res/Result (pair str (? aql/AqlSexp)) str)
+    (cond
+      ((null xs) (res/Ok (cons from-t join-sx)))
+      ((null (cdr xs)) (res/Err "wh_guard: missing value after AlienQL keyword clause"))
+      (t
+       (let ((kw (sx-atom-lc (car xs)))
+             (val (car (cdr xs)))
+             (rest (cdr (cdr xs))))
+         (cond
+           ((fx= (len kw) 0)
+            (res/Err "wh_guard: expected keyword clause in (query ...)"))
+           ((has seen kw)
+            (res/Err (cat "wh_guard: duplicate AlienQL clause " kw " is forbidden")))
+           ((equal kw ":from")
+            (scan-clauses-unique rest (put seen kw t) (sx-atom-lc val) join-sx))
+           ((equal kw ":join")
+            (scan-clauses-unique rest (put seen kw t) from-t val))
+           (t
+            (scan-clauses-unique rest (put seen kw t) from-t join-sx)))))))
+
+  ;; True iff :on S-expression is solely (= <...user_id> <...user_id>).
+  (def- aql-sole-userid-on-p ((on-sx aql/AqlSexp)) -> bool
+    (match on-sx
+      ((aql/SList ox)
+       (and (fx= (len ox) 3)
+            (equal (sx-atom-lc (car ox)) "=")
+            (equal (bare-col-name (sx-atom-lc (car (cdr ox)))) "user_id")
+            (equal (bare-col-name (sx-atom-lc (car (cdr (cdr ox))))) "user_id")))
       (_ nil)))
 
-  ;; Validate pre-optimization SQL AST join policy before dw-sql-bind-plan can fold WHERE FALSE -> PlanEmpty.
-  (def guard-sql-ast ((sel sp/SqlSelect)) -> (res/Result bool str)
-    (let* ((from-t (string-downcase (sp/sqlselect-from sel)))
-           (joins (sp/sqlselect-joins sel))
-           (nj (pvec-len joins)))
-      (cond
-        ((fx= nj 0) (res/Ok t))
-        ((fx> nj 1)
-         (res/Err "wh_guard: at most 1 JOIN is allowed per query (use single-fact star join against users_dim)"))
-        (t
-         (let* ((j (pvec-ref joins 0))
-                (rt (string-downcase (sp/sqljoin-table j)))
-                (on-e (sp/sqljoin-on j)))
-           (cond
-             ((and (fact-table-p from-t) (fact-table-p rt))
-              (res/Err "wh_guard: fact-to-fact JOIN is forbidden; join a single fact table with users_dim"))
-             ((not (equal rt "users_dim"))
-              (res/Err "wh_guard: right-hand JOIN table must be users_dim (write FROM <fact> JOIN users_dim ON ...)"))
-             ((not (ast-sole-userid-on-p on-e))
-              (res/Err "wh_guard: JOIN ON clause must be solely user_id = users_dim.user_id"))
-             (t (res/Ok t))))))))
+  ;; Validate pre-optimization AlienQL S-expr join policy before dw-aql-bind-sexp can fold :where false -> PlanEmpty.
+  (def guard-aql-sexp ((sx aql/AqlSexp)) -> (res/Result bool str)
+    (match sx
+      ((aql/SList xs)
+       (if (or (null xs) (not (equal (sx-atom-lc (car xs)) "query")))
+         (res/Err "wh_guard: expected AlienQL (query :from ...) form")
+         (match (scan-clauses-unique (cdr xs) (map) "" nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (let ((from-t (car pr))
+                  (join-sx (cdr pr)))
+              (if (null join-sx)
+                (res/Ok t)
+                (match join-sx
+                  ((aql/SList js)
+                   (cond
+                     ((fx= (len js) 0) (res/Ok t))
+                     ((fx> (len js) 1)
+                      (res/Err "wh_guard: at most 1 JOIN is allowed per query (use single-fact star join against users_dim)"))
+                     (t
+                      (match (car js)
+                        ((aql/SList jxs)
+                         (if (not (fx= (len jxs) 4))
+                           (res/Err "wh_guard: join expects (inner|left|semi|anti users_dim :on (= lcol rcol))")
+                           (let ((rt (sx-atom-lc (car (cdr jxs))))
+                                 (on-kw (sx-atom-lc (car (cdr (cdr jxs)))))
+                                 (on-sx (car (cdr (cdr (cdr jxs))))))
+                             (cond
+                               ((not (equal on-kw ":on"))
+                                (res/Err "wh_guard: join clause expects :on (= user_id users_dim.user_id)"))
+                               ((and (fact-table-p from-t) (fact-table-p rt))
+                                (res/Err "wh_guard: fact-to-fact JOIN is forbidden; join a single fact table with users_dim"))
+                               ((not (equal rt "users_dim"))
+                                (res/Err "wh_guard: right-hand JOIN table must be users_dim (write :from <fact> :join ((inner users_dim :on ...)))"))
+                               ((not (aql-sole-userid-on-p on-sx))
+                                (res/Err "wh_guard: JOIN :on clause must be solely (= user_id users_dim.user_id)"))
+                               (t (res/Ok t))))))
+                        (_ (res/Err "wh_guard: join item must be a list"))))))
+                  (_ (res/Err "wh_guard: :join expects a list of join specs")))))))))
+      (_ (res/Err "wh_guard: AlienQL query must be a parenthesized list"))))
 
   ;; ---------------------------------------------------------------------------
   ;; Bottom-Up Per-Slot String Bound & Row-Count Analysis Over DwPlan
@@ -114,7 +161,56 @@
   (def- (pvec-fill a) ((n i64) (val a) (acc (pvec a))) -> (pvec a)
     (if (fx<= n 0) acc (pvec-fill (fx- n 1) val (pvec-push acc val))))
 
-  ;; Derive conservative (is-str, max-bytes) bound for a DwExpr against input slot bounds (fail closed on unknown).
+  ;; Validate all sub-expressions in a DwExpr argument vector recursively.
+  (def- check-expr-args ((args (pvec dwp/DwExpr)) (i i64) (n i64) (in-max (pvec i64)) (in-str (pvec bool)))
+      -> (res/Result bool str)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (expr-str-bound (pvec-ref args i) in-max in-str)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (check-expr-args args (fx+ i 1) n in-max in-str)))))
+
+  ;; Validate every DwExpr nested inside a DwPred recursively (blocks nested concat in WHERE/CASE!).
+  (def- check-pred-exprs ((pr dwp/DwPred) (in-max (pvec i64)) (in-str (pvec bool))) -> (res/Result bool str)
+    (match pr
+      ((dwp/PredTrue) (res/Ok t))
+      ((dwp/PredFalse) (res/Ok t))
+      ((dwp/PredCmp _ l r)
+       (match (expr-str-bound l in-max in-str)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (match (expr-str-bound r in-max in-str)
+            ((res/Err e) (res/Err e))
+            ((res/Ok _) (res/Ok t))))))
+      ((dwp/PredBetween e lo hi)
+       (match (expr-str-bound e in-max in-str)
+         ((res/Err e1) (res/Err e1))
+         ((res/Ok _)
+          (match (expr-str-bound lo in-max in-str)
+            ((res/Err e2) (res/Err e2))
+            ((res/Ok _)
+             (match (expr-str-bound hi in-max in-str)
+               ((res/Err e3) (res/Err e3))
+               ((res/Ok _) (res/Ok t))))))))
+      ((dwp/PredIsNull e)
+       (match (expr-str-bound e in-max in-str) ((res/Err err) (res/Err err)) ((res/Ok _) (res/Ok t))))
+      ((dwp/PredIsNotNull e)
+       (match (expr-str-bound e in-max in-str) ((res/Err err) (res/Err err)) ((res/Ok _) (res/Ok t))))
+      ((dwp/PredPrefix _ _) (res/Ok t))
+      ((dwp/PredLike _ _ _) (res/Ok t))
+      ((dwp/PredIn e _ _)
+       (match (expr-str-bound e in-max in-str) ((res/Err err) (res/Err err)) ((res/Ok _) (res/Ok t))))
+      ((dwp/PredAnd a b)
+       (match (check-pred-exprs a in-max in-str)
+         ((res/Err err) (res/Err err))
+         ((res/Ok _) (check-pred-exprs b in-max in-str))))
+      ((dwp/PredOr a b)
+       (match (check-pred-exprs a in-max in-str)
+         ((res/Err err) (res/Err err))
+         ((res/Ok _) (check-pred-exprs b in-max in-str))))
+      ((dwp/PredNot a) (check-pred-exprs a in-max in-str))))
+
+  ;; Derive conservative (is-str, max-bytes) bound for a DwExpr against input slot bounds (recursing all children!).
   (def- expr-str-bound ((e dwp/DwExpr) (in-max (pvec i64)) (in-str (pvec bool)))
     -> (res/Result (pair bool i64) str)
     (match e
@@ -127,19 +223,43 @@
          ((dws/DwValStr s) (res/Ok (cons t (len s))))
          ((dws/DwValBytes b) (res/Ok (cons t (len b))))
          (_ (res/Ok (cons nil 0)))))
-      ((dwp/ExprBin _ _ _) (res/Ok (cons nil 0)))
-      ((dwp/ExprNeg _) (res/Ok (cons nil 0)))
-      ((dwp/ExprCastF64 _) (res/Ok (cons nil 0)))
-      ((dwp/ExprCase _ te ee)
-       (match (expr-str-bound te in-max in-str)
+      ((dwp/ExprBin _ l r)
+       (match (expr-str-bound l in-max in-str)
          ((res/Err err) (res/Err err))
-         ((res/Ok tb)
-          (match (expr-str-bound ee in-max in-str)
+         ((res/Ok _)
+          (match (expr-str-bound r in-max in-str)
             ((res/Err err) (res/Err err))
-            ((res/Ok eb)
-             (let ((is-s (or (car tb) (car eb)))
-                   (hi (if (fx> (cdr tb) (cdr eb)) (cdr tb) (cdr eb))))
-               (res/Ok (cons is-s (if is-s hi 0)))))))))))
+            ((res/Ok _) (res/Ok (cons nil 0)))))))
+      ((dwp/ExprNeg inner)
+       (match (expr-str-bound inner in-max in-str)
+         ((res/Err err) (res/Err err))
+         ((res/Ok _) (res/Ok (cons nil 0)))))
+      ((dwp/ExprCastF64 inner)
+       (match (expr-str-bound inner in-max in-str)
+         ((res/Err err) (res/Err err))
+         ((res/Ok _) (res/Ok (cons nil 0)))))
+      ((dwp/ExprCase cp te ee)
+       (match (check-pred-exprs cp in-max in-str)
+         ((res/Err err) (res/Err err))
+         ((res/Ok _)
+          (match (expr-str-bound te in-max in-str)
+            ((res/Err err) (res/Err err))
+            ((res/Ok tb)
+             (match (expr-str-bound ee in-max in-str)
+               ((res/Err err) (res/Err err))
+               ((res/Ok eb)
+                (let ((is-s (or (car tb) (car eb)))
+                      (hi (if (fx> (cdr tb) (cdr eb)) (cdr tb) (cdr eb))))
+                  (res/Ok (cons is-s (if is-s hi 0)))))))))))
+      ((dwp/ExprFunc nm args)
+       (let ((lo (string-downcase nm)))
+         (if (not (or (equal lo "ilike") (equal lo "like") (equal lo "length") (equal lo "abs")
+                      (equal lo "round") (equal lo "floor") (equal lo "ceil")
+                      (equal lo "year") (equal lo "month") (equal lo "day") (equal lo "hour")))
+           (res/Err (cat "wh_guard: scalar function " nm " has unbounded output byte width"))
+           (match (check-expr-args args 0 (pvec-len args) in-max in-str)
+             ((res/Err err) (res/Err err))
+             ((res/Ok _) (res/Ok (cons nil 0)))))))))
 
   ;; Compute projection slot bounds for all expressions in PlanProject.
   (def- proj-bounds-loop ((exprs (pvec dwp/DwExpr)) (i i64) (n i64) (in-max (pvec i64))
@@ -164,7 +284,7 @@
           (let ((b (if (pvec-ref in-str c) (fx+ 16 (pvec-ref in-max c)) 32)))
             (group-key-bytes-loop gcols (fx+ i 1) n in-max in-str (fx+ acc b)))))))
 
-  ;; Derive output slot bounds for all aggregate specs in PlanHashAgg.
+  ;; Derive output slot bounds for all aggregate specs in PlanHashAgg, validating EVERY attached expr fail-closed!
   (def- agg-out-bounds-loop ((aggs (pvec dwp/DwAggSpec)) (i i64) (n i64) (in-max (pvec i64))
                              (in-str (pvec bool)) (acc-m (pvec i64)) (acc-s (pvec bool)))
     -> (res/Result (pair (pvec i64) (pvec bool)) str)
@@ -174,19 +294,23 @@
              (op (dwp/dwaggspec-op a))
              (col (dwp/dwaggspec-col a))
              (ex (dwp/dwaggspec-expr a))
-             (is-mm (match op (dwp/AggMin t) (dwp/AggMax t) (_ nil))))
-        (if (not is-mm)
-          (agg-out-bounds-loop aggs (fx+ i 1) n in-max in-str (pvec-push acc-m 0) (pvec-push acc-s nil))
-          (let ((b-res
-                  (cond
-                    ((fx>= col 0) (expr-str-bound (dwp/ExprCol col) in-max in-str))
-                    ((not (null ex)) (expr-str-bound ex in-max in-str))
-                    (t (res/Err "wh_guard: MIN/MAX aggregate has unknown string bound")))))
-            (match b-res
-              ((res/Err e) (res/Err e))
-              ((res/Ok pr)
-               (agg-out-bounds-loop aggs (fx+ i 1) n in-max in-str
-                 (pvec-push acc-m (cdr pr)) (pvec-push acc-s (car pr))))))))))
+             (is-mm (match op (dwp/AggMin t) (dwp/AggMax t) (_ nil)))
+             (ex-check (if (null ex) (res/Ok (cons nil 0)) (expr-str-bound ex in-max in-str))))
+        (match ex-check
+          ((res/Err e) (res/Err e))
+          ((res/Ok expr-b)
+           (if (not is-mm)
+             (agg-out-bounds-loop aggs (fx+ i 1) n in-max in-str (pvec-push acc-m 0) (pvec-push acc-s nil))
+             (let ((b-res
+                     (cond
+                       ((fx>= col 0) (expr-str-bound (dwp/ExprCol col) in-max in-str))
+                       ((not (null ex)) (res/Ok expr-b))
+                       (t (res/Err "wh_guard: MIN/MAX aggregate has unknown string bound")))))
+               (match b-res
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pr)
+                  (agg-out-bounds-loop aggs (fx+ i 1) n in-max in-str
+                    (pvec-push acc-m (cdr pr)) (pvec-push acc-s (car pr))))))))))))
 
   ;; Sum conservative string max-bytes across all string sort keys in PlanSort / PlanTopN.
   (def- sort-str-bytes-loop ((keys (pvec dwp/DwSortKey)) (i i64) (n i64) (in-max (pvec i64))
@@ -207,12 +331,29 @@
       ((dwp/PlanProject sub _ _) (plan-is-users-dim-p sub))
       (_ nil)))
 
-  ;; Walk and validate every operator in DwPlan, enforcing all join, projection, sort, and aggregate bounds.
+  ;; Resolve whether right-hand join slot rk maps strictly to users_dim column 0 (user_id).
+  (def- right-key-is-users-pk-p ((rp dwp/DwPlan) (rk i64)) -> bool
+    (match rp
+      ((dwp/PlanScan tn proj _)
+       (and (equal tn "users_dim")
+            (if (fx= (pvec-len proj) 0)
+              (fx= rk 0)
+              (and (fx>= rk 0) (fx< rk (pvec-len proj)) (fx= (pvec-ref proj rk) 0)))))
+      ((dwp/PlanFilter sub _) (right-key-is-users-pk-p sub rk))
+      ((dwp/PlanProject sub exprs _)
+       (if (or (fx< rk 0) (fx>= rk (pvec-len exprs)))
+         nil
+         (match (pvec-ref exprs rk)
+           ((dwp/ExprCol src-i) (right-key-is-users-pk-p sub src-i))
+           (_ nil))))
+      (_ nil)))
+
+  ;; Walk and validate every operator in DwPlan, enforcing all join, projection, sort, predicate, and aggregate bounds.
   (def guard-dw-plan ((tables (map str dwc/DwTable)) (pl dwp/DwPlan)) -> (res/Result PlanSummary str)
     (match pl
       ((dwp/PlanEmpty ncols)
        (res/Ok (make-plansummary 0 (pvec-fill ncols 0 (pvec-empty)) (pvec-fill ncols nil (pvec-empty)) 0)))
-      ((dwp/PlanScan tn proj _)
+      ((dwp/PlanScan tn proj pp)
        (if (not (has tables tn))
          (res/Err (cat "wh_guard: unknown table " tn))
          (let* ((tbl (get tables tn))
@@ -225,13 +366,21 @@
                     (all-max (whs/table-col-max-str-lens tbl))
                     (all-str (schema-is-str-loop cols 0 nc (pvec-empty)))
                     (nproj (pvec-len proj)))
-               (if (fx= nproj 0)
-                 (res/Ok (make-plansummary nrows all-max all-str 0))
-                 (res/Ok (make-plansummary nrows
-                           (pvec-select all-max proj 0 nproj (pvec-empty))
-                           (pvec-select all-str proj 0 nproj (pvec-empty)) 0))))))))
-      ((dwp/PlanFilter inp _)
-       (guard-dw-plan tables inp))
+               (match (if (null pp) (res/Ok t) (check-pred-exprs pp all-max all-str))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok _)
+                  (if (fx= nproj 0)
+                    (res/Ok (make-plansummary nrows all-max all-str 0))
+                    (res/Ok (make-plansummary nrows
+                              (pvec-select all-max proj 0 nproj (pvec-empty))
+                              (pvec-select all-str proj 0 nproj (pvec-empty)) 0))))))))))
+      ((dwp/PlanFilter inp pr)
+       (match (guard-dw-plan tables inp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok s0)
+          (match (check-pred-exprs pr (plansummary-slot-str-max s0) (plansummary-slot-is-str s0))
+            ((res/Err e) (res/Err e))
+            ((res/Ok _) (res/Ok s0))))))
       ((dwp/PlanProject inp exprs _)
        (let ((ne (pvec-len exprs)))
          (if (fx> ne (WH-MAX-PROJ-COLS))
@@ -244,7 +393,7 @@
                 ((res/Err e) (res/Err e))
                 ((res/Ok pr)
                  (res/Ok (make-plansummary (plansummary-rows s0) (car pr) (cdr pr) (plansummary-join-count s0))))))))))
-      ((dwp/PlanHashJoin kind lp rp lks rks _ _)
+      ((dwp/PlanHashJoin kind lp rp lks rks resid _)
        (match (guard-dw-plan tables lp)
          ((res/Err e) (res/Err e))
          ((res/Ok ls)
@@ -259,15 +408,20 @@
                   (res/Err "wh_guard: right-hand PlanHashJoin input must be users_dim"))
                  ((not (and (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1)))
                   (res/Err "wh_guard: JOIN must use solely 1 hash-key pair (user_id = users_dim.user_id)"))
+                 ((not (right-key-is-users-pk-p rp (pvec-ref rks 0)))
+                  (res/Err "wh_guard: right-hand JOIN key must resolve strictly to users_dim.user_id"))
                  (t
-                  (let* ((left-only (match kind (dwp/JoinSemi t) (dwp/JoinAnti t) (dwp/JoinNullAwareAnti t) (_ nil)))
-                         (om (if left-only (plansummary-slot-str-max ls)
-                               (pvec-concat (plansummary-slot-str-max ls) (plansummary-slot-str-max rs)
-                                 0 (pvec-len (plansummary-slot-str-max rs)))))
-                         (os (if left-only (plansummary-slot-is-str ls)
-                               (pvec-concat (plansummary-slot-is-str ls) (plansummary-slot-is-str rs)
-                                 0 (pvec-len (plansummary-slot-is-str rs))))))
-                    (res/Ok (make-plansummary (plansummary-rows ls) om os jc)))))))))))
+                  (let* ((full-om (pvec-concat (plansummary-slot-str-max ls) (plansummary-slot-str-max rs)
+                                    0 (pvec-len (plansummary-slot-str-max rs))))
+                         (full-os (pvec-concat (plansummary-slot-is-str ls) (plansummary-slot-is-str rs)
+                                    0 (pvec-len (plansummary-slot-is-str rs)))))
+                    (match (if (null resid) (res/Ok t) (check-pred-exprs resid full-om full-os))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok _)
+                       (let* ((left-only (match kind (dwp/JoinSemi t) (dwp/JoinAnti t) (dwp/JoinNullAwareAnti t) (_ nil)))
+                              (om (if left-only (plansummary-slot-str-max ls) full-om))
+                              (os (if left-only (plansummary-slot-is-str ls) full-os)))
+                         (res/Ok (make-plansummary (plansummary-rows ls) om os jc))))))))))))))
       ((dwp/PlanAsofJoin _ _ _ _ _ _ _ _ _ _ _ _)
        (res/Err "wh_guard: ASOF JOIN is not enabled in the browser playground"))
       ((dwp/PlanHashAgg inp gcols aggs)

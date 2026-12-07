@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 63 fns, 0 structs | 17 effectful]
+% [Alien pure view (erlang) | 70 fns, 0 structs | 18 effectful]
 -module(alien_mod).
--export([xan_strip_fx_poly_list/2, xan_strip_fx_poly/1, xan_vc_bind_alpha_params/4, xan_vc_prove_val_eq_list/10, xan_vc_prove_val_eq/11, xan_vc_check_equiv_brs2/13, xan_vc_check_equiv_brs1/13, xan_vc_prove_equiv_on_sts/12, xan_vc_equiv_trap_pass/9, xan_vc_equiv_trap_from/9, xan_vc_equiv_trap_brs/9, xan_vc_equiv_trap_rets/6, xan_vc_prove_defun_equiv/12, xan_equiv_err_in/2, xan_vc_prove_pure_eff_poly_equiv/4, xan_defun_sig_equal_p/2, xan_verify_opt_equiv_defuns/7, xan_verify_prepared_prog/1, xan_verify_opt_equiv/2, xan_st_report/3, xan_st_all_rejected/2, xan_st_kernel_forgeries/0, xan_st_contracts/0, xan_st_rec_adt/0, xan_st_call_graph/0, xan_st_modules_laws_parity/0, xan_st_int_gaps/0, xan_st_hardening/0, xan_st_opt_equiv/0, xan_st_reader_agree/1, xan_st_reader/0, xan_st_all_agree/2, xan_st_all_rejected_not/2, xan_st_r5_or_hygiene/0, xan_st_w2_aliases_poly_containers/0, xan_st_types_audit_soundness/0, xan_st_else_or_patterns/0, xan_st_t7_types/0]).
+-export([xan_strip_fx_poly_list/2, xan_strip_fx_poly/1, xan_vc_bind_alpha_params/4, xan_vc_prove_val_eq_list/10, xan_vc_prove_val_eq/11, xan_vc_check_equiv_brs2/13, xan_vc_check_equiv_brs1/13, xan_vc_prove_equiv_on_sts/12, xan_vc_equiv_trap_pass/9, xan_vc_equiv_trap_from/9, xan_vc_equiv_trap_brs/9, xan_vc_equiv_trap_rets/6, xan_vc_prove_defun_equiv/12, xan_equiv_err_in/2, xan_vc_prove_pure_eff_poly_equiv/4, xan_defun_sig_equal_p/2, xan_verify_opt_equiv_defuns/7, xan_verify_prepared_prog/1, xan_verify_opt_equiv/2, xan_st_report/3, xan_st_all_rejected/2, xan_st_kernel_forgeries/0, xan_st_contracts/0, xan_st_rec_adt/0, xan_st_call_graph/0, xan_st_modules_laws_parity/0, xan_st_int_gaps/0, xan_st_hardening/0, xan_st_opt_equiv/0, xan_st_reader_agree/1, xan_st_reader/0, xan_st_all_agree/2, xan_st_all_rejected_not/2, xan_st_r5_or_hygiene/0, xan_st_w2_aliases_poly_containers/0, xan_st_types_audit_soundness/0, xan_st_else_or_patterns/0, xan_st_t7_types/0, xan_t18c_bor_head_p/1, xan_t18c_erase_type/1, xan_t18c_rev_tail/2, xan_t18c_erase_params/2, xan_t18c_erase_form/1, xan_t18c_erase_forms/2, xan_st_t18c_borrows/0]).
 
 %% Kernel-Certified Optimizer Equivalence Verification (--equiv-orig <orig.aln> --file <opt.aln>)
 %% Recursively normalize a list of subexpressions from fx ops to exact integer ring ops for equiv polynomial checking.
@@ -739,7 +739,7 @@ xan_verify_prepared_prog(P) ->
 % -spec xan_verify_opt_equiv(string(), string()) -> xan_respair().
 xan_verify_opt_equiv(OrigSrc, OptSrc) ->
     xan_let_ok(
-        (pr1(xan_parse_lisp(OrigSrc)))(pr2(xan_parse_lisp(OptSrc)), p1r(xan_prepare_forms(pr1)), p2r(xan_prepare_forms(pr2))),
+        (pr1(xan_parse_lisp(OrigSrc)))(pr2(xan_parse_lisp(OptSrc)), p1r(xan_prepare_forms(xan_t18c_erase_forms(pr1, nil))), p2r(xan_prepare_forms(xan_t18c_erase_forms(pr2, nil)))),
         begin
             P1 = p1r,
             P2 = p2r,
@@ -2226,6 +2226,139 @@ xan_st_t7_types() ->
         end
     ).
 
+%% True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+% -spec xan_t18c_bor_head_p(any()) -> boolean().
+xan_t18c_bor_head_p(S) ->
+    (is_list(S) andalso
+        ((S =:= "&vec") orelse
+            (S =:= "&map") orelse
+            (S =:= "&record") orelse
+            (S =:= "&strbuf") orelse
+            (S =:= "&i64-vec") orelse
+            (S =:= "&f64-vec") orelse
+            (S =:= "&f32-vec") orelse
+            (S =:= "&i32-vec") orelse
+            (S =:= "&u8-vec"))).
+
+%% The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+xan_t18c_erase_type(Ty) ->
+    case (is_atom(Ty) andalso
+        (not (Ty =:= nil orelse Ty =:= [])) andalso
+        al_truthy(xan_t18c_bor_head_p(string:lowercase(al_str(Ty))))) of
+        true -> al_sym(al_sub(al_str(Ty), 1, al_len(al_str(Ty))));
+        false -> case ((is_list(Ty) andalso Ty =/= []) andalso
+            is_atom(al_car(Ty)) andalso
+            (not al_null(al_car(Ty))) andalso
+            al_truthy(xan_t18c_bor_head_p(string:lowercase(al_str(al_car(Ty)))))) of
+            true -> al_cons(al_sym(al_sub(al_str(al_car(Ty)), 1, al_len(al_str(al_car(Ty))))), al_cdr(Ty));
+            false -> Ty
+        end
+    end.
+
+%% Reverses `acc` in front of an (improper) tail.
+xan_t18c_rev_tail(Acc, Tail) ->
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> Tail;
+        false -> xan_t18c_rev_tail(al_cdr(Acc), al_cons(al_car(Acc), Tail))
+    end.
+
+%% A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+xan_t18c_erase_params(Ps, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> xan_t18c_rev_tail(Acc, Ps);
+        false ->
+            P = al_car(Ps),
+            xan_t18c_erase_params(
+                al_cdr(Ps),
+                al_cons(case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                    true -> [al_car(P) | al_cons(xan_t18c_erase_type(al_car(al_cdr(P))), al_cdr(al_cdr(P)))];
+                    false -> P
+                end, Acc)
+            )
+    end.
+
+%% One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies).
+xan_t18c_erase_form(F) ->
+    case (not ((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        (not al_null(al_car(F))) andalso
+        al_pairp(al_cdr(F)))) of
+        true -> F;
+        false ->
+            H = string:lowercase(al_str(al_car(F))),
+            case (((H =:= "def") orelse (H =:= "def-") orelse (H =:= "defun") orelse (H =:= "defun-local")) andalso
+                al_pairp(al_cdr(al_cdr(F)))) of
+                true -> [al_car(F) | [al_car(al_cdr(F)) | al_cons(xan_t18c_erase_params(al_car(al_cdr(al_cdr(F))), nil), al_cdr(al_cdr(al_cdr(F))))]];
+                false -> case (H =:= "module") of
+                    true -> [al_car(F) | al_cons(al_car(al_cdr(F)), xan_t18c_erase_forms(al_cdr(al_cdr(F)), nil))];
+                    false -> F
+                end
+            end
+    end.
+
+%% Every top-level form with borrow parameter types erased.
+xan_t18c_erase_forms(Forms, Acc) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> xan_t18c_rev_tail(Acc, Forms);
+        false -> xan_t18c_erase_forms(al_cdr(Forms), al_cons(xan_t18c_erase_form(al_car(Forms)), Acc))
+    end.
+
+%% Wave-T18 suite: a contract over `&` borrow parameters verifies with the same VC and certificate counts as its
+%% base-type twin, the two are certified equivalent, and a borrow type outside a parameter fails closed.
+% !caps: (!io !try)
+xan_st_t18c_borrows() ->
+    Sb = "(def f ((v (&vec i64)) (m (&map str i64))) -> i64 (ensures (>= result 0)) (len v))",
+    Sp = "(def f ((v (vec i64)) (m (map str i64))) -> i64 (ensures (>= result 0)) (len v))",
+    Rb = xan_verify_source(Sb),
+    Rp = xan_verify_source(Sp),
+    Eq = xan_verify_opt_equiv(Sb, Sp),
+    Rf = xan_verify_source("(struct S (a (&vec i64)))\n(def g ((s S)) -> i64 1)"),
+    Rl = xan_verify_source("(def h ((v (list (&vec i64)))) -> i64 1)"),
+    Ok = case al_truthy(al_car(Rb)) of
+        true ->
+            case al_truthy(al_car(Rp)) of
+                true ->
+                    case (al_at(al_cdr(Rb), 3) =:= al_at(al_cdr(Rp), 3)) of
+                        true ->
+                            case (al_at(al_cdr(Rb), 4) =:= al_at(al_cdr(Rp), 4)) of
+                                true ->
+                                    case al_truthy(al_car(Eq)) of
+                                        true ->
+                                            (al_null(al_car(Rf)) andalso al_null(al_car(Rl)));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    xan_st_report(
+        "t18c-borrows",
+        Ok,
+        case (not al_truthy(al_car(Rb))) of
+            true -> ("borrow positive failed: " ++ al_str(al_cdr(Rb)));
+            false -> case (not al_truthy(al_car(Rp))) of
+                true -> ("base twin failed: " ++ al_str(al_cdr(Rp)));
+                false -> case (not al_truthy(al_car(Eq))) of
+                    true -> ("borrow erasure not certified equivalent: " ++ al_str(al_cdr(Eq)));
+                    false -> case al_truthy(al_car(Rf)) of
+                        true -> "a borrow struct field was accepted";
+                        false -> case al_truthy(al_car(Rl)) of
+                            true -> "a nested borrow type was accepted";
+                            false -> case (not al_truthy(Ok)) of
+                                true -> "VC or certificate counts differ from the base-type twin";
+                                false -> ("vcs=" ++ al_str(al_at(al_cdr(Rb), 3)) ++ " kernel_certs=" ++ al_str(al_at(al_cdr(Rb), 4)) ++ " equiv=1/1 rejected=2/2")
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    ).
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -2294,10 +2427,16 @@ al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
+
 al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}
     catch _:Reason -> {al_vec, [err, Reason]}
     end.
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 
 al_null(nil) -> true;
 al_null([]) -> true;

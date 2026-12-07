@@ -568,6 +568,45 @@
                    (st2 (erl/memo-put (cdr (cdr ro)) key ref)))
               (cons 'ok (cons ref st2))))))))
 
+  ;; Returns the last dimension of a non-empty shape list.
+  (def- topk-last-dim ((sh (list i64))) -> i64
+    (if (null (cdr sh)) (car sh) (topk-last-dim (cdr sh))))
+
+  ;; Lowers 'topk-values or 'topk-indices into one ALLOC + TOPK_F32 pair, memoizing both outputs so
+  ;; a DAG using both values and indices emits TOPK_F32 exactly once.
+  (def- lower-topk-node! ((sess rt/RtSession) (tn ten/Tensor) (op sym) (inputs (list ten/Tensor))
+                          (attrs any) (st erl/LowerState)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((scores (car inputs))
+           (sh (ten/tensor-shape scores))
+           (k (car attrs)))
+      (cond
+        ((not (eq (ten/tensor-dtype scores) 'f32))
+         (cons 'err (cons "ml-run!: op-topk requires f32 scores" st)))
+        ((null sh)
+         (cons 'err (cons "ml-run!: op-topk requires rank >= 1 scores" st)))
+        (t
+         (let* ((n (topk-last-dim sh))
+                (b (if (fx= n 0) 0 (fx/ (ten/tensor-numel scores) n))))
+           (if (or (fx< k 0) (fx> k n) (fx> n 2147483647))
+             (cons 'err (cons "ml-run!: op-topk requires 0 <= k <= last_dim < 2^31" st))
+             (let ((rs (lower-node! sess scores st)))
+               (if (eq (car rs) 'err)
+                 rs
+                 (let* ((sref (car (cdr rs)))
+                        (st1 (cdr (cdr rs)))
+                        (em-idx (erl/emit-op st1 (cat "ALLOC i64 " (str (fx* b k)))))
+                        (idx-ref (car em-idx))
+                        (em-val (erl/emit-op (cdr em-idx)
+                                             (cat "TOPK_F32 " sref " " (str b) " " (str n) " " (str k) " " idx-ref)))
+                        (val-ref (car em-val))
+                        (st2 (cdr em-val))
+                        (out-sh (ten/tensor-shape tn))
+                        (val-t (if (eq op 'topk-values) tn (ten/make-op-tensor 'topk-values 'f32 out-sh inputs attrs)))
+                        (idx-t (if (eq op 'topk-indices) tn (ten/make-op-tensor 'topk-indices 'i64 out-sh inputs attrs)))
+                        (st3 (erl/memo-put (erl/memo-put st2 (ten/tensor-id val-t) val-ref)
+                                           (ten/tensor-id idx-t) idx-ref)))
+                   (cons 'ok (cons (if (eq op 'topk-values) val-ref idx-ref) st3)))))))))))
+
   ;; Lowers an 'op DAG node, applying fusion, expand-fill, cuBLAS transpose, HSTU, and dW-GEMM folds.
   (def- lower-op-node-dispatch! ((sess rt/RtSession) (tn ten/Tensor) (node any) (st erl/LowerState)
                                  (key (pair i64 i64))) -> (pair sym any) (!io !fs !net !try)
@@ -604,6 +643,8 @@
                        (try-decompose-cuda-hstu-fwd tn inputs attrs)
                        nil)))
       (cond
+        ((or (eq op 'topk-values) (eq op 'topk-indices))
+         (lower-topk-node! sess tn op inputs attrs st))
         ((not (null fz-fold))
          (let ((r (lower-node! sess fz-fold st)))
            (if (eq (car r) 'err) r (cons 'ok (cons (car (cdr r)) (erl/memo-put (cdr (cdr r)) key (car (cdr r))))))))
@@ -746,15 +787,40 @@
   ;; Transport-generic CPU execution API (daemon RtSession or in-process RtFfiSession)
   ;; ---------------------------------------------------------------------------
 
-  ;; Generic per-op CPU lowering behind exp.ml.cpu_lower's specialized-op fallback (RecSys, HSTU, ...):
+  ;; Generic per-op CPU lowering behind exp.ml.cpu_lower's specialized-op fallback (RecSys, HSTU, TopK, ...):
   ;; runs lower-op-node on a temporary LowerState and returns #(ref ops nr) or (err . msg).
   (def- cpu-fallback-lower ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str))
                             (attrs any) (ops (list str)) (nr i64)) -> any
-    (let ((r (erl/lower-op-node tn op ins in-refs attrs
-                            (erl/make-lowerstate ops nr (map) nil nil nil nil 'sm_80 (map) (map) nil nil nil))))
-      (if (eq (car r) 'err)
-        (cons 'err (cadr r))
-        (vec (cadr r) (erl/lowerstate-ops (cddr r)) (erl/lowerstate-next-reg (cddr r))))))
+    (if (or (eq op 'topk-values) (eq op 'topk-indices))
+      (let* ((scores (car ins))
+             (sh (ten/tensor-shape scores))
+             (k (car attrs)))
+        (cond
+          ((not (eq (ten/tensor-dtype scores) 'f32)) (cons 'err "ml-run!: op-topk requires f32 scores"))
+          ((null sh) (cons 'err "ml-run!: op-topk requires rank >= 1 scores"))
+          (t
+           (let* ((n (topk-last-dim sh))
+                  (b (if (fx= n 0) 0 (fx/ (ten/tensor-numel scores) n))))
+             (if (or (fx< k 0) (fx> k n) (fx> n 2147483647))
+               (cons 'err "ml-run!: op-topk requires 0 <= k <= last_dim < 2^31")
+               (let* ((idx-ref (cat "r:" (str nr)))
+                      (val-ref (cat "r:" (str (fx+ nr 1))))
+                      (op1 (cat "ALLOC i64 " (str (fx* b k))))
+                      (op2 (cat "TOPK_F32 " (car in-refs) " " (str b) " " (str n) " " (str k) " " idx-ref))
+                      (out-sh (ten/tensor-shape tn))
+                      (is-val (eq op 'topk-values))
+                      (sib-t (if is-val
+                               (ten/make-op-tensor 'topk-indices 'i64 out-sh ins attrs)
+                               (ten/make-op-tensor 'topk-values 'f32 out-sh ins attrs)))
+                      (ref-res (cons 'memo-extra
+                                     (cons (if is-val val-ref idx-ref)
+                                           (list (cons sib-t (if is-val idx-ref val-ref)))))))
+                 (vec ref-res (cons op2 (cons op1 ops)) (fx+ nr 2))))))))
+      (let ((r (erl/lower-op-node tn op ins in-refs attrs
+                              (erl/make-lowerstate ops nr (map) nil nil nil nil 'sm_80 (map) (map) nil nil nil))))
+        (if (eq (car r) 'err)
+          (cons 'err (cadr r))
+          (vec (cadr r) (erl/lowerstate-ops (cddr r)) (erl/lowerstate-next-reg (cddr r)))))))
 
   ;; Uploads a pure Tensor through effect-polymorphic upload callbacks (shared by daemon and FFI transports).
   (def (ml-upload-via! !e) ((tn ten/Tensor)

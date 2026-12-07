@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 132 fns, 0 structs | 61 effectful]
+// [Alien pure view (rust) | 138 fns, 0 structs | 61 effectful]
 // effects: sys-exec=14
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1240,7 +1240,7 @@ pub fn xac_build_host_link_argv(opts: XacOpts, tool: String, obj_path: String, o
     } else if al_truthy(&(xac_windows_target_p(opts))) {
         xac_build_win_link_argv(opts, tool, obj_path, out_path)
     } else if (!opts.get("link-shared").is_none()) {
-        let head_2 = (if al_truthy(&(apple)) { append(vec![tool, "-dynamiclib"], xac_darwin_link_arch_args(opts), vec![obj_path]) } else { (if al_truthy(&(android)) { vec![tool, "-shared", obj_path] } else { vec![tool, "-shared", obj_path, "-pthread"] }) });
+        let head_2 = (if al_truthy(&(apple)) { append(vec![tool, "-dynamiclib"], xac_darwin_link_arch_args(opts), vec![obj_path]) } else { (if al_truthy(&(android)) { append(vec![tool, "-shared", obj_path], xac_android_shared_args(opts)) } else { append(vec![tool, "-shared", obj_path, "-pthread"], xac_soname_args(opts)) }) });
         append(
             head_2,
             dir_args,
@@ -1257,6 +1257,94 @@ pub fn xac_build_host_link_argv(opts: XacOpts, tool: String, obj_path: String, o
             (if al_truthy(&(xac_darwin_target_p(opts))) { vec!["-lpthread", "-lm"] } else { None })
         )
     }
+}
+
+/// Return the final path component of a POSIX path (the whole path when it has no slash).
+// local
+fn xac_path_basename(path: String) -> String {
+    (&path[al_wrap((xac_last_slash(path, al_wrap((path.len() - 1))) + 1))..path.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+}
+
+/// Return t when every byte from i on is in the portable DT_SONAME set [A-Za-z0-9._+-] (no '/', ',', blanks or controls).
+// local
+fn xac_soname_chars_ok_p(s: String, i: i64) -> bool {
+    if (i >= s.len()) {
+        true
+    } else {
+        let c = al_at(s, i);
+        if (((c >= 48) && (c <= 57)) ||
+            ((c >= 65) && (c <= 90)) ||
+            ((c >= 97) && (c <= 122)) ||
+            (c == 46) ||
+            (c == 95) ||
+            (c == 43) ||
+            (c == 45)) {
+            xac_soname_chars_ok_p(s, al_wrap((i + 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// DT_SONAME of an ELF --link-shared output: --soname when given, else the --link-shared basename on Android
+/// (Bionic's loader and Gradle jniLibs resolve libraries by soname); nil when the link sets no soname.
+pub fn xac_link_soname(opts: XacOpts) -> Val {
+    let explicit = opts.get("soname");
+    let dest = opts.get("link-shared");
+    if (!explicit.is_none()) {
+        explicit
+    } else if ((!dest.is_none()) && al_truthy(&(xac_android_target_p(opts)))) {
+        xac_path_basename(dest)
+    } else {
+        None
+    }
+}
+
+/// Diagnostic for an unusable --soname (or derived Android soname), or nil: it needs an ELF --link-shared output
+/// and 1..255 portable bytes other than "." and "..".
+pub fn xac_soname_err(opts: XacOpts) -> Val {
+    let so = xac_link_soname(opts);
+    let explicit = (!opts.get("soname").is_none());
+    if (al_truthy(&(explicit)) && opts.get("link-shared").is_none()) {
+        "--soname requires --link-shared"
+    } else if (al_truthy(&(explicit)) &&
+        (al_truthy(&(xac_apple_target_p(opts))) ||
+            al_truthy(&(xac_windows_target_p(opts))) ||
+            al_truthy(&(xac_wasm_target_p(opts))))) {
+        "--soname applies only to ELF (Linux / Android) --link-shared outputs"
+    } else if so.is_none() {
+        None
+    } else if ((so.len() == 0) ||
+        (so.len() > 255) ||
+        (so == ".") ||
+        (so == "..") ||
+        (!(al_truthy(&(xac_soname_chars_ok_p(so, 0)))))) {
+        concat("invalid ", if al_truthy(&(explicit)) {
+            "--soname"
+        } else {
+            "Android soname derived from the --link-shared file name"
+        }, " value: '", so, "' (expected 1..255 bytes of [A-Za-z0-9._+-]", (if al_truthy(&(explicit)) { ")" } else { "; pass --soname <name>)" }))
+    } else {
+        None
+    }
+}
+
+/// `-Xlinker -soname -Xlinker <name>` (the -Wl, form would split a name on commas), or nil without a soname.
+// local
+fn xac_soname_args(opts: XacOpts) -> XacStrlist {
+    let so = xac_link_soname(opts);
+    if so.is_none() {
+        None
+    } else {
+        vec!["-Xlinker", "-soname", "-Xlinker", so]
+    }
+}
+
+/// Android .so hardening flags: DT_SONAME, a non-executable PT_GNU_STACK and a hard link error on any text
+/// relocation (DF_TEXTREL), which Android 6.0+ refuses to load for 64-bit libraries.
+// local
+fn xac_android_shared_args(opts: XacOpts) -> XacStrlist {
+    append(xac_soname_args(opts), vec!["-Wl,-z,noexecstack", "-Wl,-z,text"])
 }
 
 /// clang driver flags pinning a macOS link to arm64 and to the object's LC_BUILD_VERSION minos (--minos, else 14.0), so
@@ -2525,6 +2613,8 @@ pub fn xac_validate_obj_outputs(opts: XacOpts, compiler: String) -> Val {
     };
     if (!e6.is_none()) {
         e6
+    } else if (!xac_soname_err(opts).is_none()) {
+        xac_soname_err(opts)
     } else if ((!hdr.is_none()) &&
         (!primary.is_none()) &&
         ((hdr == primary) || al_truthy(&(xac_output_alias_p(hdr, primary))))) {

@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 C1 rejection: a borrowed parameter cannot be bound to a unique binder.
+(def- f ((v (&vec i64))) -> i64 (let (((w (!vec i64)) v)) (len w)))
+(def main () (f (vec 1 2)))

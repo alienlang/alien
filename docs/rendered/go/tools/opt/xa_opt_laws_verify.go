@@ -2377,6 +2377,10 @@ func xaoPatWalk(pat any, expTy any, expAl any, isTop bool, scrutK any, ctors any
 		args := alTail(pat)
 		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 			return acc
+		} else if alEqual(hn, ":") {
+			return xaoT18PatWalkTy(args, ctors, aliases, acc)
+		} else if alEqual(hn, "record") {
+			return xaoT18PatWalkRec(args, ctors, aliases, acc)
 		} else if alEqual(hn, "or") {
 			return xaoPatWalkOr(args, expTy, expAl, isTop, scrutK, ctors, aliases, acc)
 		} else if alEqual(hn, "cons") {
@@ -2483,7 +2487,8 @@ func xaoTaintPushMatchClauses(clauses any, scrut any, scrutK any, recv bool, sha
 			pat, hasG, guard, body, _ := xaoSplitMatchClause(cl)
 			civ := xaoMatchClauseIv(pat, scrut, scrutK, shadow, iv0, tctx)
 			civ1 := func() any { if alTruthy(hasG) { return xaoIntvarsDelMutSyms(xaoCollectSetqVars(guard, nil), civ) }; return civ }()
-			s1 := xaoTaintPushList(body, civ1, stk)
+			s0 := xaoT18TaintPushPatDflts(pat, iv0, stk)
+			s1 := xaoTaintPushList(body, civ1, s0)
 			s2 := func() any { if alTruthy(hasG) { return alCons(alCons(guard, civ), s1) }; return s1 }()
 			return xaoTaintPushMatchClauses(alTail(clauses), scrut, scrutK, recv, shadow, iv0, tctx, s2)
 		}
@@ -2540,6 +2545,10 @@ func xaoExprHasKindCtxLoop(stk []any, shadow any, tctx any, numOnly bool) bool {
 					tctx,
 					numOnly,
 				)
+			} else if (alEq(hd, alSym("if-some")) || alEq(hd, alSym("when-some"))) {
+				return xaoExprHasKindCtxLoop(xaoT18TaintPushSome(e, shadow, iv, tctx, rem), shadow, tctx, numOnly)
+			} else if (alEq(hd, alSym("if-match")) || alEq(hd, alSym("when-match"))) {
+				return xaoExprHasKindCtxLoop(xaoT18TaintPushIfmatch(e, shadow, iv, tctx, rem), shadow, tctx, numOnly)
 			} else if ((alEq(hd, alSym("let")) || alEq(hd, alSym("par-let"))) &&
 				(xaoProperListLen(e) >= 3) &&
 				alTruthy(xaoProperListP(alHead(alTail(e)))) &&
@@ -2982,6 +2991,20 @@ func xaoExprMayBeNonIntLoopCtx(stk any, tctx any) bool {
 				scrutK := xaoScrutineePvarKindCtx(scrut, xaoExprMayBeNonIntCtxP(scrut, sh, iv, tctx), sh, iv, tctx)
 				iv0 := xaoIntvarsDelMutSyms(xaoCollectSetqVars(scrut, nil), iv)
 				r := xaoPushNiMatch(alTail(args), scrut, sh, iv0, scrutK, tctx, rem)
+				if alTruthy(alHead(r)) {
+					return xaoExprMayBeNonIntLoopCtx(alTail(r), tctx)
+				} else {
+					return true
+				}
+			} else if (alEq(hd, alSym("if-some")) || alEq(hd, alSym("when-some"))) {
+				r := xaoT18NiPushSome(e, sh, iv, tctx, rem)
+				if alTruthy(alHead(r)) {
+					return xaoExprMayBeNonIntLoopCtx(alTail(r), tctx)
+				} else {
+					return true
+				}
+			} else if (alEq(hd, alSym("if-match")) || alEq(hd, alSym("when-match"))) {
+				r := xaoT18NiPushIfmatch(e, sh, iv, tctx, rem)
 				if alTruthy(alHead(r)) {
 					return xaoExprMayBeNonIntLoopCtx(alTail(r), tctx)
 				} else {
@@ -3759,7 +3782,15 @@ func xaoVstepMatch(hd any, from any, to_2 any, ruleName any, dir any, lawMap any
 					return nil
 				}
 			} else if (!(alEqual(alHead(c1), alHead(c2)))) {
-				return nil
+				return alAnd(
+					alEqual(alTail(c1), alTail(c2)),
+					func() any {
+						return func() any {
+							iv0 := func() any { if alTruthy(isM) { return xaoIntvarsDelMutSyms(xaoCollectSetqVars(s1, nil), intVars) }; return intVars }()
+							return xaoT18VstepPat(alHead(c1), alHead(c2), ruleName, dir, lawMap, impureFns, shadow, iv0, tctx)
+						}()
+					},
+				)
 			} else {
 				pvars := xaoCollectMatchPatVars(alHead(c1), nil)
 				csh := xaoShadowAddSyms(pvars, shadow)
@@ -3906,6 +3937,10 @@ func xaoVerifyOneStepCtxEff(from any, to_2 any, ruleName any, dir any, lawMap an
 			(xaoProperListLen(from) >= func() any { if alEq(hd, alSym("match")) { return 2 }; return 1 }()) &&
 			alTruthy(xaoListLenEq(from, xaoProperListLen(to_2)))) {
 			return xaoVstepMatch(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
+		} else if (alEq(hd, alSym("if-some")) || alEq(hd, alSym("when-some"))) {
+			return xaoT18VstepSome(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
+		} else if (alEq(hd, alSym("if-match")) || alEq(hd, alSym("when-match"))) {
+			return xaoT18VstepIfmatch(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
 		} else if (alEq(hd, alSym("cond")) && alTruthy(xaoListLenEq(from, xaoProperListLen(to_2)))) {
 			return xaoVstepCond(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx)
 		} else if alEq(hd, alSym("while")) {
