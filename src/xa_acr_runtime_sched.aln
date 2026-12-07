@@ -314,14 +314,23 @@
           (progn
             (store-rel i64 (i64->ptr mlk) 0 0)
             (ret 0)))
-        ,(xa-acr-rt-sched-delivery-mailbox)
+        ;; Native main (its own copy of the mailbox append, so green receivers pay no lane check): lane words sent
+        ;; earlier go ahead of this message.
         (if (< (load i64 (i64->ptr act) 8) 0)
           (progn
+            (if (or (!= (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)
+                    (!= (load i64 (i64->ptr (sym-addr "acr_mlane_ovf")) 0) 0))
+              (if (< (call "rt_acr_mlane_spill_locked" act) 0)
+                (progn
+                  (store-rel i64 (i64->ptr mlk) 0 0)
+                  (ret -2))))
+            ,(xa-acr-rt-sched-delivery-mailbox)
             (if (!= notify 0) (xadd i64 (i64->ptr act) 152 1))
             (call-void "rt_spin_unlock" mlk)
             (if (and (!= notify 0) (!= (load-acq i64 (i64->ptr act) 120) 0))
               (sys-void futex (+ act 152) 129 1 0 0 0))
             (ret 1)))
+        ,(xa-acr-rt-sched-delivery-mailbox)
         ;; Only the park commit can enter state 4, while holding this mailbox lock.
         ;; A timer can move the actor out first, so recheck under the worker lock.
         (if (!= (load-acq i64 (i64->ptr act) 16) 4)
@@ -2168,6 +2177,551 @@
           (memset (i64->ptr hb) (trunc i8 0) hlen)
           (ret 1))))))
 
+;; Emit the lock-free fan-in lane of native main's mailbox: green senders on workers push single immediate words onto
+;; a Treiber stack instead of contending for main's mailbox lock. Every locked delivery to main first spills the lane
+;; into the queue (so a sender's lane words stay ahead of its later locked messages), and main takes the lane under
+;; its lock only once the queue is empty, so the lane always holds the youngest messages. The head word packs the
+;; newest node with the lane depth in bits 48..63; nodes are 16 bytes (+0 next, +8 word) from worker magazines
+;; (sched TC+127696) refilled from the shared free stack acr_mlane_free.
+(def- xa-acr-rt-sched-mlane ()
+  '(
+    ;; Pop a lane node from this worker's magazine, refilling it with the whole shared free stack or a fresh 64 KiB
+    ;; chunk of 4,096 linked nodes (never unmapped). Returns 0 off a worker or when no chunk can be mapped.
+    (routine "rt_acr_mlane_node" () -> (i64)
+      (attrs noguard)
+      (let ((slot i64 (call "rt_acr_mag_slot" 127696)))
+        (if (== slot 0) (ret 0))
+        (let ((h i64 (load i64 (i64->ptr slot) 0)))
+          (if (== h 0)
+            (progn
+              (set! h (xchg i64 (i64->ptr (sym-addr "acr_mlane_free")) 0 0))
+              (if (== h 0)
+                (let ((m i64 (sys mmap 0 65536 3 34 -1 0))
+                      (i i64 1))
+                  (if (or (<= m 0) (u> m -4096)) (ret 0))
+                  (while (< i 4096)
+                    (store i64 (i64->ptr (+ m (shl i 4))) 0 (if (< i 4095) (+ m (shl (+ i 1) 4)) 0))
+                    (set! i (+ i 1)))
+                  (store i64 (i64->ptr m) 0 (+ m 16))
+                  (set! h m)))))
+          (store i64 (i64->ptr slot) 0 (load i64 (i64->ptr h) 0))
+          (ret h))))
+
+    ;; Push the node chain [first .. last] onto the shared free stack (push-only CAS; consumers take it whole).
+    (routine "rt_acr_mlane_free_chain" ((first i64) (last i64)) -> ()
+      (attrs noguard)
+      (let ((fp i64 (sym-addr "acr_mlane_free"))
+            (done i64 0))
+        (while (== done 0)
+          (let ((old i64 (load-acq i64 (i64->ptr fp) 0)))
+            (store i64 (i64->ptr last) 0 old)
+            (let-mv ((_seen i64) (ok b1)) (cas i64 (i64->ptr fp) 0 old first)
+              (if ok (set! done 1)))))))
+
+    ;; Push immediate word onto main's lane. Declines (0, take the locked path) in --lib builds, under the seeded
+    ;; simulator, below a 65,536-message mailbox cap, off a worker, within 8,192 messages of the cap (counting the
+    ;; queue, main's private batch at +224 and the lane), or at 4,096 lane words; from 64 words a pusher that wins main's mailbox lock without waiting spills the lane first. A push
+    ;; onto an empty lane wakes main when it published its sleep flag (+120; the CAS is a full barrier, matching
+    ;; main's xchg before its last lane check). Returns 1.
+    (routine "rt_acr_mlane_push" ((act i64) (word i64)) -> (i64)
+      (attrs noguard)
+      (impl (acr-lib (ret 0)))
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0) (ret 0))
+      (let* ((mcap i64 (load-acq i64 (i64->ptr (sym-addr "acr_max_mbox")) 0))
+             (hp i64 (sym-addr "acr_mlane_head"))
+             (h i64 (load-acq i64 (i64->ptr hp) 0)))
+        (if (or (< mcap 65536)
+                (>= (+ (+ (+ (shr h 48) (load-acq i64 (i64->ptr act) 168)) (load-acq i64 (i64->ptr act) 224)) 8192)
+                    mcap))
+          (ret 0))
+        (if (>= (shr h 48) 64)
+          (let ((mlk i64 (+ act 64)))
+            (if (== (xchg i64 (i64->ptr mlk) 0 1) 0)
+              (let ((sr i64 (call "rt_acr_mlane_spill_locked" act)))
+                (store-rel i64 (i64->ptr mlk) 0 0)
+                (if (< sr 0) (ret 0))
+                (set! h (load-acq i64 (i64->ptr hp) 0))))))
+        (if (>= (shr h 48) 4096) (ret 0))
+        (let ((n i64 (call "rt_acr_mlane_node"))
+              (done i64 0))
+          (if (== n 0) (ret 0))
+          (store i64 (i64->ptr n) 8 word)
+          (while (== done 0)
+            (store i64 (i64->ptr n) 0 (and h 281474976710655))
+            (let-mv ((seen i64) (ok b1)) (cas i64 (i64->ptr hp) 0 h (or n (shl (+ (shr h 48) 1) 48)))
+              (if ok
+                (set! done 1)
+                (progn
+                  (set! h seen)
+                  (if (>= (shr h 48) 4096)
+                    (let ((slot i64 (call "rt_acr_mag_slot" 127696)))
+                      (store i64 (i64->ptr n) 0 (load i64 (i64->ptr slot) 0))
+                      (store i64 (i64->ptr slot) 0 n)
+                      (ret 0)))))))
+          (if (and (== h 0) (!= (load-acq i64 (i64->ptr act) 120) 0))
+            (progn
+              (xadd i64 (i64->ptr act) 152 1)
+              (sys-void futex (+ act 152) 129 1 0 0 0)))
+          (if (!= (load i64 (i64->ptr (sym-addr "acr_wake_stats")) 0) 1) (call-void "rt_acr_wake_stat_k" 6))
+          (ret 1))))))
+
+;; Emit the locked spill of native main's fan-in lane into its queue and main's own lane batch.
+(def- xa-acr-rt-sched-mlane-drain ()
+  '(
+    ;; Append immediate word w to act's locked queue (the tail page of up to 256 words, else a new page).
+    ;; Returns 1, or 0 when no page can be allocated.
+    (routine "rt_acr_mbox_append_imm_locked" ((act i64) (w i64)) -> (i64)
+      (attrs noguard)
+      (let* ((tl i64 (load i64 (i64->ptr act) 80))
+             (wi i64 (if (and (!= tl 0) (!= (and (load i64 (i64->ptr tl) 16) (shl 1 59)) 0))
+                       (load i64 (i64->ptr tl) 32) 256)))
+        (if (< wi 256)
+          (progn
+            (storex i64 (i64->ptr tl) wi 8 40 w)
+            (store i64 (i64->ptr tl) 32 (+ wi 1))
+            (ret 1)))
+        (let ((msg i64 (call "rt_acr_msg_alloc")))
+          (if (== msg 0) (ret 0))
+          (store i64 (i64->ptr msg) 0 0)
+          (store i64 (i64->ptr msg) 16 (shl 1 59))
+          (store i64 (i64->ptr msg) 24 0)
+          (store i64 (i64->ptr msg) 32 1)
+          (store i64 (i64->ptr msg) 40 w)
+          (if (== tl 0)
+            (store i64 (i64->ptr act) 72 msg)
+            (store i64 (i64->ptr tl) 0 msg))
+          (store i64 (i64->ptr act) 80 msg)
+          (ret 1))))
+
+    ;; Append the words of the FIFO node chain from first to act's locked queue (counting them in +168) and free the
+    ;; appended nodes. Returns the first node left over when a page allocation failed, else 0.
+    (routine "rt_acr_mlane_append_chain" ((act i64) (first i64)) -> (i64)
+      (attrs noguard)
+      (let ((p i64 first)
+            (last i64 0)
+            (k i64 0))
+        (while (!= p 0)
+          (if (== (call "rt_acr_mbox_append_imm_locked" act (load i64 (i64->ptr p) 8)) 0) (break))
+          (set! k (+ k 1))
+          (set! last p)
+          (set! p (load i64 (i64->ptr p) 0)))
+        (store i64 (i64->ptr act) 168 (+ (load i64 (i64->ptr act) 168) k))
+        (if (!= last 0) (call-void "rt_acr_mlane_free_chain" first last))
+        (ret p)))
+
+    ;; Reverse the LIFO lane chain taken as head word c (depth bits masked off) in place; returns its oldest node.
+    (routine "rt_acr_mlane_reverse" ((c i64)) -> (i64)
+      (attrs noguard)
+      (let ((prev i64 0)
+            (p i64 (and c 281474976710655)))
+        (while (!= p 0)
+          (let ((nx i64 (load i64 (i64->ptr p) 0)))
+            (store i64 (i64->ptr p) 0 prev)
+            (set! prev p)
+            (set! p nx)))
+        (ret prev)))
+
+    ;; Under main's mailbox lock: move the overflow chain (acr_mlane_ovf, older) and then the lane into the queue
+    ;; before a locked delivery, bumping main's wake sequence (and waking a sleeping main) when the queue was empty,
+    ;; also when a failed page allocation left the drained lane words only on the (release-published) overflow chain.
+    ;; Returns 0, or -2 when a page allocation failed (the rest stays on the overflow chain, still ahead of the lane).
+    (routine "rt_acr_mlane_spill_locked" ((act i64)) -> (i64)
+      (attrs noguard)
+      (let* ((ovp i64 (sym-addr "acr_mlane_ovf"))
+             (mlen0 i64 (load i64 (i64->ptr act) 168))
+             (r i64 (call "rt_acr_mlane_append_chain" act (load i64 (i64->ptr ovp) 0))))
+        (store-rel i64 (i64->ptr ovp) 0 r)
+        (if (== r 0)
+          (let ((c i64 (xchg i64 (i64->ptr (sym-addr "acr_mlane_head")) 0 0)))
+            (if (!= c 0)
+              (let ((r2 i64 (call "rt_acr_mlane_append_chain" act (call "rt_acr_mlane_reverse" c))))
+                (store-rel i64 (i64->ptr ovp) 0 r2)))))
+        (if (and (== mlen0 0)
+                 (or (!= (load i64 (i64->ptr act) 168) 0) (!= (load-acq i64 (i64->ptr ovp) 0) 0)))
+          (progn
+            (xadd i64 (i64->ptr act) 152 1)
+            (if (!= (load-acq i64 (i64->ptr act) 120) 0)
+              (sys-void futex (+ act 152) 129 1 0 0 0))))
+        (ret (if (!= (load i64 (i64->ptr ovp) 0) 0) -2 0))))
+
+    ;; Under main's mailbox lock with an empty queue: make the overflow chain, else the reversed lane, main's private
+    ;; batch (acr_mlane_pfirst / acr_mlane_pcur, popped without the lock), publishing its word count at +224 (free:
+    ;; main's +232 batch is empty whenever its lane batch is not) so ALIEN_ACR_MAX_MBOX stays exact. Returns 1 when
+    ;; it took anything.
+    (routine "rt_acr_mlane_take_locked" ((act i64)) -> (i64)
+      (attrs noguard)
+      (let* ((ovp i64 (sym-addr "acr_mlane_ovf"))
+             (f i64 (load i64 (i64->ptr ovp) 0))
+             (cnt i64 0))
+        (if (== f 0)
+          (let ((hp i64 (sym-addr "acr_mlane_head")))
+            ;; Plain load first: an empty lane (every receive of a program that never fans in) costs no locked RMW.
+            (if (== (load-acq i64 (i64->ptr hp) 0) 0) (ret 0))
+            (let ((c i64 (xchg i64 (i64->ptr hp) 0 0)))
+              (set! cnt (shr c 48))
+              (set! f (call "rt_acr_mlane_reverse" c))))
+          (let ((p i64 f))
+            (store-rel i64 (i64->ptr ovp) 0 0)
+            (while (!= p 0)
+              (set! cnt (+ cnt 1))
+              (set! p (load i64 (i64->ptr p) 0)))))
+        (store-rel i64 (i64->ptr act) 224 cnt)
+        (store i64 (i64->ptr (sym-addr "acr_mlane_pfirst")) 0 f)
+        (store i64 (i64->ptr (sym-addr "acr_mlane_pcur")) 0 f)
+        (ret 1)))
+
+    ;; Pop main's private lane batch: returns (word, 1), or (0, 0) when it is empty, counting the word off +224; the
+    ;; drained chain goes back to the free stack after its last word.
+    (routine "rt_acr_mlane_pop" ((act i64)) -> (i64 i64)
+      (attrs noguard)
+      (let* ((cp i64 (sym-addr "acr_mlane_pcur"))
+             (c i64 (load i64 (i64->ptr cp) 0)))
+        (if (== c 0) (ret 0 0))
+        (let ((w i64 (load i64 (i64->ptr c) 8))
+              (nx i64 (load i64 (i64->ptr c) 0)))
+          (store i64 (i64->ptr cp) 0 nx)
+          (if (== nx 0)
+            (let ((fp i64 (sym-addr "acr_mlane_pfirst")))
+              (store-rel i64 (i64->ptr act) 224 0)
+              (call-void "rt_acr_mlane_free_chain" (load i64 (i64->ptr fp) 0) c)
+              (store i64 (i64->ptr fp) 0 0))
+            (store-rel i64 (i64->ptr act) 224 (- (load i64 (i64->ptr act) 224) 1)))
+          (ret w 1))))))
+
+;; Emit the template-delta codec of stack-detached parked images: actors parked at one code point share almost every
+;; TC and stack word, so a block keeps only the words that differ from a per-worker template of the same shape.
+(def- xa-acr-rt-sched-dimg ()
+  '(
+    ;; Bump-carve sz bytes of zeroed, never-freed template memory from 64 KiB arena chunks under acr_stpl_lock. The
+    ;; arena stops growing at 4 MiB in total (templates are immutable once published and blocks name them), so a long
+    ;; run that keeps meeting new image shapes falls back to the sparse block format instead of growing. Returns 0 then.
+    (routine "rt_acr_stpl_alloc" ((sz i64)) -> (i64)
+      (attrs noguard)
+      (let ((lk i64 (sym-addr "acr_stpl_lock"))
+            (r i64 0))
+        (call-void "rt_spin_lock" lk)
+        (let ((p i64 (load i64 (i64->ptr (sym-addr "acr_stpl_ptr")) 0))
+              (e i64 (load i64 (i64->ptr (sym-addr "acr_stpl_end")) 0)))
+          (if (or (== p 0) (u> (+ p sz) e))
+            (if (< (load i64 (i64->ptr (sym-addr "acr_stpl_bytes")) 0) 4194304)
+              (let ((m i64 (sys mmap 0 65536 3 34 -1 0)))
+                (if (and (> m 0) (u<= m -4096))
+                  (progn
+                    (impl (acr-lib (call-void "rt_acr_lib_track" m 65536)))
+                    (store i64 (i64->ptr (sym-addr "acr_stpl_bytes")) 0
+                      (+ (load i64 (i64->ptr (sym-addr "acr_stpl_bytes")) 0) 65536))
+                    (set! p m)
+                    (store i64 (i64->ptr (sym-addr "acr_stpl_end")) 0 (+ m 65536)))
+                  (set! p 0)))
+              (set! p 0)))
+          (if (!= p 0)
+            (progn
+              (store i64 (i64->ptr (sym-addr "acr_stpl_ptr")) 0 (+ p sz))
+              (set! r p))))
+        (call-void "rt_spin_unlock" lk)
+        (ret r)))
+
+    ;; Record the n image words at p (indices bit0..) in template t: a word within 1 MiB of otop becomes top-relative
+    ;; (bitmap t+32), a word inside the 256-byte descriptor act actor-relative (bitmap t+80), any other word absolute
+    ;; (nonzero ones in bitmap t+128); values start at t+176.
+    (routine "rt_acr_stpl_fill" ((t i64) (p i64) (n i64) (bit0 i64) (otop i64) (act i64)) -> ()
+      (attrs noguard)
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((idx i64 (+ bit0 i))
+                 (wo i64 (+ t (shl (shr idx 6) 3)))
+                 (bit i64 (shl 1 (and idx 63)))
+                 (v i64 (loadx i64 (i64->ptr p) i 8 0))
+                 (dt i64 (- v otop)))
+            (if (u< (+ dt 1048576) 2097152)
+              (progn
+                (store i64 (i64->ptr wo) 32 (or (load i64 (i64->ptr wo) 32) bit))
+                (storex i64 (i64->ptr t) idx 8 176 dt))
+              (if (u< (- v act) 256)
+                (progn
+                  (store i64 (i64->ptr wo) 80 (or (load i64 (i64->ptr wo) 80) bit))
+                  (storex i64 (i64->ptr t) idx 8 176 (- v act)))
+                (progn
+                  (if (!= v 0) (store i64 (i64->ptr wo) 128 (or (load i64 (i64->ptr wo) 128) bit)))
+                  (storex i64 (i64->ptr t) idx 8 176 v)))))
+          (set! i (+ i 1)))))
+
+    ;; Build the template of a detaching image (the five rt_acr_snap_sparse TC ranges, then used stack bytes at srsp):
+    ;; +0 stack bytes, +8 word count, +32/+80 the relative-word bitmaps, +128 the nonzero absolute-word bitmap, +176 the
+    ;; values. Returns 0 on arena exhaustion.
+    (routine "rt_acr_stpl_new" ((tc i64) (srsp i64) (used i64) (otop i64) (act i64)) -> (i64)
+      (attrs noguard)
+      (let* ((nw i64 (+ 110 (shr used 3)))
+             (t i64 (call "rt_acr_stpl_alloc" (+ 176 (shl nw 3)))))
+        (if (== t 0) (ret 0))
+        (store i64 (i64->ptr t) 0 used)
+        (store i64 (i64->ptr t) 8 nw)
+        (call-void "rt_acr_stpl_fill" t (+ tc 122880) 14 0 otop act)
+        (call-void "rt_acr_stpl_fill" t (+ tc 8) 63 14 otop act)
+        (call-void "rt_acr_stpl_fill" t (+ tc 63392) 4 77 otop act)
+        (call-void "rt_acr_stpl_fill" t (+ tc 65472) 8 81 otop act)
+        (call-void "rt_acr_stpl_fill" t (+ tc 69632) 21 89 otop act)
+        (call-void "rt_acr_stpl_fill" t srsp (shr used 3) 110 otop act)
+        (ret t)))))
+
+;; Emit the per-word delta pack and unpack of a parked image against a template.
+(def- xa-acr-rt-sched-dimg-codec ()
+  '(
+    ;; Delta-pack the n words at p (image indices bit0..) against template t: a word equal to the template's expectation
+    ;; (absolute, or its offset from otop / act) costs nothing; any other word sets its bit in bitmap bm and is appended
+    ;; raw at d. Per 64-word chunk, one tight pass compares every word with the stored value, then only the few relative
+    ;; words are rechecked against their base. Returns the advanced stream pointer, or 0 once a value would cross lim
+    ;; (or d is 0).
+    (routine "rt_acr_dimg_pack" ((p i64) (n i64) (bm i64) (bit0 i64) (d i64) (lim i64) (t i64) (otop i64) (act i64))
+      -> (i64)
+      (attrs noguard)
+      (if (== d 0) (ret 0))
+      (let ((i i64 0)
+            (q i64 d))
+        (while (< i n)
+          (let* ((idx i64 (+ bit0 i))
+                 (sh i64 (and idx 63))
+                 (room i64 (- 64 sh))
+                 (take i64 (if (< (- n i) room) (- n i) room))
+                 (msk i64 (if (< take 64) (- (shl 1 take) 1) -1))
+                 (wo i64 (+ t (shl (shr idx 6) 3)))
+                 (rtw i64 (and (shr (load i64 (i64->ptr wo) 32) sh) msk))
+                 (raw i64 (and (shr (load i64 (i64->ptr wo) 80) sh) msk))
+                 (mm i64 0)
+                 (k i64 0))
+            (while (< k take)
+              (if (!= (loadx i64 (i64->ptr p) (+ i k) 8 0) (loadx i64 (i64->ptr t) (+ idx k) 8 176))
+                (set! mm (or mm (shl 1 k))))
+              (set! k (+ k 1)))
+            (set! mm (call "rt_acr_dimg_relchk" mm rtw p i t idx otop))
+            (set! mm (call "rt_acr_dimg_relchk" mm raw p i t idx act))
+            (if (!= mm 0)
+              (store i64 (i64->ptr (+ bm (shl (shr idx 6) 3))) 0
+                (or (load i64 (i64->ptr (+ bm (shl (shr idx 6) 3))) 0) (shl mm sh))))
+            (while (!= mm 0)
+              (if (u> (+ q 8) lim) (ret 0))
+              (store i64 (i64->ptr q) 0 (loadx i64 (i64->ptr p) (+ i (ctz mm)) 8 0))
+              (set! q (+ q 8))
+              (set! mm (and mm (- mm 1))))
+            (set! i (+ i take))))
+        (ret q)))
+
+    ;; Recheck the relative words rw of one chunk: bit k of the mismatch mask mm becomes set exactly when word p[i+k]
+    ;; differs from template value t[idx+k] plus base. Returns the corrected mask.
+    (routine "rt_acr_dimg_relchk" ((mm i64) (rw i64) (p i64) (i i64) (t i64) (idx i64) (base i64)) -> (i64)
+      (attrs noguard)
+      (let ((m i64 mm)
+            (r i64 rw))
+        (while (!= r 0)
+          (let* ((k i64 (ctz r))
+                 (b i64 (shl 1 k)))
+            (if (== (loadx i64 (i64->ptr p) (+ i k) 8 0) (+ (loadx i64 (i64->ptr t) (+ idx k) 8 176) base))
+              (set! m (and m (xor b -1)))
+              (set! m (or m b)))
+            (set! r (and r (- r 1)))))
+        (ret m)))
+
+    ;; Inverse of rt_acr_dimg_pack: rebuild the n words at p from template t, then overwrite the set bitmap bits in
+    ;; index order with the raw words streamed from q0. Without skipz the template values are copied whole and only the
+    ;; relative words are adjusted, so p needs no prior clear; with skipz (p is a demand-zero TC) only the template's
+    ;; nonzero and relative words are stored, so untouched pages stay unfaulted. Returns the advanced stream pointer.
+    (routine "rt_acr_dimg_unpack" ((p i64) (n i64) (bm i64) (bit0 i64) (q0 i64) (t i64) (otop i64) (act i64)
+                                   (skipz i64)) -> (i64)
+      (attrs noguard)
+      (let ((i i64 0)
+            (q i64 q0))
+        (if (== skipz 0) (memcpy (i64->ptr p) (i64->ptr (+ (+ t 176) (shl bit0 3))) (shl n 3)))
+        (while (< i n)
+          (let* ((idx i64 (+ bit0 i))
+                 (sh i64 (and idx 63))
+                 (room i64 (- 64 sh))
+                 (take i64 (if (< (- n i) room) (- n i) room))
+                 (msk i64 (if (< take 64) (- (shl 1 take) 1) -1))
+                 (wo i64 (+ t (shl (shr idx 6) 3)))
+                 (rtw i64 (and (shr (load i64 (i64->ptr wo) 32) sh) msk))
+                 (raw i64 (and (shr (load i64 (i64->ptr wo) 80) sh) msk))
+                 (bw i64 (and (shr (load i64 (i64->ptr (+ bm (shl (shr idx 6) 3))) 0) sh) msk)))
+            (if (!= skipz 0)
+              (let ((nzw i64 (and (shr (load i64 (i64->ptr wo) 128) sh) msk)))
+                (while (!= nzw 0)
+                  (let ((k i64 (ctz nzw)))
+                    (storex i64 (i64->ptr p) (+ i k) 8 0 (loadx i64 (i64->ptr t) (+ idx k) 8 176))
+                    (set! nzw (and nzw (- nzw 1)))))
+                (let ((rw i64 (or rtw raw)))
+                  (while (!= rw 0)
+                    (let ((k i64 (ctz rw)))
+                      (storex i64 (i64->ptr p) (+ i k) 8 0 (loadx i64 (i64->ptr t) (+ idx k) 8 176))
+                      (set! rw (and rw (- rw 1))))))))
+            (while (!= rtw 0)
+              (let ((k i64 (ctz rtw)))
+                (storex i64 (i64->ptr p) (+ i k) 8 0 (+ (loadx i64 (i64->ptr p) (+ i k) 8 0) otop))
+                (set! rtw (and rtw (- rtw 1)))))
+            (while (!= raw 0)
+              (let ((k i64 (ctz raw)))
+                (storex i64 (i64->ptr p) (+ i k) 8 0 (+ (loadx i64 (i64->ptr p) (+ i k) 8 0) act))
+                (set! raw (and raw (- raw 1)))))
+            (while (!= bw 0)
+              (storex i64 (i64->ptr p) (+ i (ctz bw)) 8 0 (load i64 (i64->ptr q) 0))
+              (set! q (+ q 8))
+              (set! bw (and bw (- bw 1))))
+            (set! i (+ i take))))
+        (ret q)))
+
+    ;; Clear the nbw-word bitmap at bm and delta-pack the whole image of tc and the stack at srsp against template t
+    ;; into the stream after it. Returns the stream end, or 0 when it would cross lim.
+    (routine "rt_acr_dimg_try" ((t i64) (tc i64) (srsp i64) (used i64) (bm i64) (nbw i64) (lim i64) (otop i64)
+                                (act i64)) -> (i64)
+      (attrs noguard)
+      (memset (i64->ptr bm) (trunc i8 0) (shl nbw 3))
+      (let* ((q0 i64 (call "rt_acr_dimg_pack" (+ tc 122880) 14 bm 0 (+ bm (shl nbw 3)) lim t otop act))
+             (q1 i64 (call "rt_acr_dimg_pack" (+ tc 8) 63 bm 14 q0 lim t otop act))
+             (q2 i64 (call "rt_acr_dimg_pack" (+ tc 63392) 4 bm 77 q1 lim t otop act))
+             (q3 i64 (call "rt_acr_dimg_pack" (+ tc 65472) 8 bm 81 q2 lim t otop act))
+             (q4 i64 (call "rt_acr_dimg_pack" (+ tc 69632) 21 bm 89 q3 lim t otop act)))
+        (ret (call "rt_acr_dimg_pack" srsp (shr used 3) bm 110 q4 lim t otop act))))))
+
+;; Emit the per-worker template choice of a detaching image and the shared block-class hints.
+(def- xa-acr-rt-sched-dimg-store ()
+  '(
+    ;; Delta-store the detaching image into blk at off against this worker's 8 image templates (sched TC+127616, the
+    ;; owner thread's alone; +127680 is the replacement cursor, +127688 the most recently matched slot and +127728
+    ;; each slot's baseline: 1 + the differing words of its first match). The MRU template, then any other of the same
+    ;; shape, wins while at most max(baseline + 16, nw/8) words differ (nw/4 before a baseline exists); otherwise
+    ;; a template of this very image (so only its bitmap is stored) replaces a free or the next slot, and once the
+    ;; arena is spent the closest old one is used within lim. Returns the stream end with blk+8 naming the template,
+    ;; or 0 with blk+8 = 0 to keep the sparse format.
+    (routine "rt_acr_dimg_store" ((act i64) (tc i64) (blk i64) (off i64) (srsp i64) (used i64) (otop i64) (lim i64))
+      -> (i64)
+      (attrs noguard)
+      (store i64 (i64->ptr blk) 8 0)
+      (let* ((nw i64 (+ 110 (shr used 3)))
+             (nbw i64 (shr (+ nw 63) 6))
+             (bm i64 (+ blk off))
+             (slots i64 (call "rt_acr_mag_slot" 127616)))
+        (if (or (== slots 0) (> nw 384) (u> (+ bm (shl nbw 3)) lim)) (ret 0))
+        (let ((q i64 (call "rt_acr_dimg_scan" slots tc srsp used bm nbw lim otop act 1)))
+          ;; Only a matched image teaches rt_acr_dimg_hint its class: a fresh template stores no differing words.
+          (if (!= q 0)
+            (call-void "rt_acr_dimg_learn" (and (load i64 (i64->ptr blk) 56) 1099511627775) (shr (+ (- q blk) 31) 6)))
+          (if (== q 0)
+            (let ((nt i64 (call "rt_acr_stpl_new" tc srsp used otop act)))
+              (if (!= nt 0)
+                (let ((k i64 (call "rt_acr_dimg_free_slot" slots)))
+                  (store i64 (i64->ptr (+ slots (shl k 3))) 0 nt)
+                  (store i64 (i64->ptr (+ slots (shl k 3))) 112 0)
+                  (store i64 (i64->ptr slots) 72 k)
+                  (set! q (call "rt_acr_dimg_try" nt tc srsp used bm nbw lim otop act)))
+                (set! q (call "rt_acr_dimg_scan" slots tc srsp used bm nbw lim otop act 0)))))
+          (if (!= q 0)
+            (progn
+              (store i64 (i64->ptr blk) 8 (load i64 (i64->ptr (+ slots (shl (load i64 (i64->ptr slots) 72) 3))) 0))
+              (if (!= (load i64 (i64->ptr (sym-addr "acr_wake_stats")) 0) 1) (call-void "rt_acr_wake_stat_k" 4))))
+          (ret q))))
+
+    ;; Try this worker's templates of the image's shape, MRU first, within lim (and, with strict set, within each
+    ;; slot's baseline allowance); the first fit becomes the MRU (slots+72), sets a missing baseline, and its stream
+    ;; end is returned, else 0.
+    (routine "rt_acr_dimg_scan" ((slots i64) (tc i64) (srsp i64) (used i64) (bm i64) (nbw i64) (lim i64) (otop i64)
+                                 (act i64) (strict i64)) -> (i64)
+      (attrs noguard)
+      (let ((mru i64 (and (load i64 (i64->ptr slots) 72) 7))
+            (q0 i64 (+ bm (shl nbw 3)))
+            (s i64 0))
+        (while (< s 8)
+          (let* ((k i64 (and (+ mru s) 7))
+                 (sp i64 (+ slots (shl k 3)))
+                 (t i64 (load i64 (i64->ptr sp) 0)))
+            (if (and (!= t 0) (== (load i64 (i64->ptr t) 0) used))
+              (let* ((base i64 (load i64 (i64->ptr sp) 112))
+                     (nw8 i64 (shr (+ 110 (shr used 3)) 3))
+                     (allow i64 (if (and (!= base 0) (> (+ base 15) nw8)) (+ base 15) (shl nw8 (if (== base 0) 1 0))))
+                     (cap i64 (+ q0 (shl allow 3)))
+                     (q i64 (call "rt_acr_dimg_try" t tc srsp used bm nbw
+                              (if (or (== strict 0) (u< lim cap)) lim cap) otop act)))
+                (if (!= q 0)
+                  (progn
+                    (if (== base 0) (store i64 (i64->ptr sp) 112 (+ 1 (shr (- q q0) 3))))
+                    (store i64 (i64->ptr slots) 72 k)
+                    (ret q))))))
+          (set! s (+ s 1)))
+        (ret 0)))
+
+    ;; Block class for a parking actor whose evacuated shape key (stack estimate << 16 | heap bytes) has a learned
+    ;; delta-coded class in the shared 64-entry hint table acr_dimg_hints (one word per entry, picked by the top six
+    ;; bits of a Fibonacci hash of the key: key << 8 | class + 1,
+    ;; 0 = sparse): that class when smaller than the sparse-format estimate cls. One table for all workers keeps every
+    ;; park of a shape on one class, so blocks freed by any worker serve the next parks instead of stranding.
+    (routine "rt_acr_dimg_hint" ((key i64) (cls i64)) -> (i64)
+      (attrs noguard)
+      (let* ((ep i64 (+ (sym-addr "acr_dimg_hints") (shl (shr (* key -7046029254386353131) 58) 3)))
+             (e i64 (load-acq i64 (i64->ptr ep) 0))
+             (hc i64 (- (and e 255) 1)))
+        (if (and (== (shr e 8) key) (>= hc 0) (< hc cls)) (ret hc))
+        (ret cls)))
+
+    ;; Record the outcome of a detach for the shape key: the delta-coded class (only ever raised while the key keeps
+    ;; its entry), or -1 to send the next park back to the sparse estimate. Racy single-word updates only.
+    (routine "rt_acr_dimg_learn" ((key i64) (cls i64)) -> ()
+      (attrs noguard)
+      (let* ((ep i64 (+ (sym-addr "acr_dimg_hints") (shl (shr (* key -7046029254386353131) 58) 3)))
+             (e i64 (load-acq i64 (i64->ptr ep) 0))
+             (old i64 (- (and e 255) 1))
+             (nc i64 (if (and (== (shr e 8) key) (>= cls 0) (> old cls)) old cls)))
+        (if (!= e (or (shl key 8) (+ nc 1)))
+          (store-rel i64 (i64->ptr ep) 0 (or (shl key 8) (+ nc 1))))))))
+
+;; Emit template slot replacement and the restore and word lookup of a delta-coded parked image.
+(def- xa-acr-rt-sched-dimg-restore ()
+  '(
+    ;; Index of the first empty template slot, else the round-robin victim (the cursor at slots+64 advances).
+    (routine "rt_acr_dimg_free_slot" ((slots i64)) -> (i64)
+      (attrs noguard)
+      (let ((s i64 0))
+        (while (< s 8)
+          (if (== (load i64 (i64->ptr (+ slots (shl s 3))) 0) 0) (ret s))
+          (set! s (+ s 1)))
+        (let ((c i64 (load i64 (i64->ptr slots) 64)))
+          (store i64 (i64->ptr slots) 64 (+ c 1))
+          (ret (and c 7)))))
+
+    ;; Restore a delta-coded image (template blk+8, bitmap at blk+48, old top blk+40) into the TC ranges of tc (left
+    ;; untouched where zero when fresh) and the stack ending at top.
+    (routine "rt_acr_dimg_restore" ((act i64) (blk i64) (tc i64) (top i64) (fresh i64)) -> ()
+      (attrs noguard)
+      (let* ((t i64 (load i64 (i64->ptr blk) 8))
+             (used i64 (load i64 (i64->ptr blk) 32))
+             (otop i64 (load i64 (i64->ptr blk) 40))
+             (bm i64 (+ blk (load i64 (i64->ptr blk) 48)))
+             (nbw i64 (shr (+ (+ 110 (shr used 3)) 63) 6))
+             (q0 i64 (call "rt_acr_dimg_unpack" (+ tc 122880) 14 bm 0 (+ bm (shl nbw 3)) t otop act fresh))
+             (q1 i64 (call "rt_acr_dimg_unpack" (+ tc 8) 63 bm 14 q0 t otop act fresh))
+             (q2 i64 (call "rt_acr_dimg_unpack" (+ tc 63392) 4 bm 77 q1 t otop act fresh))
+             (q3 i64 (call "rt_acr_dimg_unpack" (+ tc 65472) 8 bm 81 q2 t otop act fresh))
+             (q4 i64 (call "rt_acr_dimg_unpack" (+ tc 69632) 21 bm 89 q3 t otop act fresh)))
+        (call "rt_acr_dimg_unpack" (- top used) (shr used 3) bm 110 q4 t otop act 0)
+        (store i64 (i64->ptr tc) 0 tc)
+        (if (!= (load i64 (i64->ptr (sym-addr "acr_wake_stats")) 0) 1) (call-void "rt_acr_wake_stat_k" 5))))
+
+    ;; Image word idx of a parked block in either format (rt_acr_snap_word for sparse blocks, blk+8 = 0).
+    (routine "rt_acr_dimg_word" ((act i64) (blk i64) (idx i64)) -> (i64)
+      (attrs noguard)
+      (let ((t i64 (load i64 (i64->ptr blk) 8))
+            (bm i64 (+ blk (load i64 (i64->ptr blk) 48))))
+        (if (== t 0) (ret (call "rt_acr_snap_word" bm idx)))
+        (let ((q i64 (+ bm (shl (shr (+ (load i64 (i64->ptr t) 8) 63) 6) 3)))
+              (i i64 0))
+          (while (< i idx)
+            (if (!= (and (load i64 (i64->ptr (+ bm (shl (shr i 6) 3))) 0) (shl 1 (and i 63))) 0)
+              (set! q (+ q 8)))
+            (set! i (+ i 1)))
+          (let* ((wo i64 (shl (shr idx 6) 3))
+                 (bit i64 (shl 1 (and idx 63)))
+                 (tv i64 (loadx i64 (i64->ptr t) idx 8 176)))
+            (if (!= (and (load i64 (i64->ptr (+ bm wo)) 0) bit) 0) (ret (load i64 (i64->ptr q) 0)))
+            (if (!= (and (load i64 (i64->ptr (+ t wo)) 32) bit) 0) (ret (+ tv (load i64 (i64->ptr blk) 40))))
+            (if (!= (and (load i64 (i64->ptr (+ t wo)) 80) bit) 0) (ret (+ tv act)))
+            (ret tv)))))))
+
 ;; Emit the opt-in ALIEN_ACR_WAKE_STATS wake-restore counters: a one-shot env probe and a counter bump that reports
 ;; each counter's first event on stderr, so tests can prove which restore path ran; all counting runs only when on.
 (def- xa-acr-rt-sched-wake-stats ()
@@ -2180,13 +2734,21 @@
         (store-rel i64 (i64->ptr (sym-addr "acr_wake_stats")) 0 st)
         (ret st)))
 
-    ;; Atomically bump wake counter k (0 direct_ok, 1 direct_pair, 2 direct_root, 3 fallback_gc) and, on its first
+    ;; Atomically bump wake counter k (0 direct_ok, 1 direct_pair, 2 direct_root, 3 fallback_gc, 4 delta_img,
+    ;; 5 delta_wake, 6 lane_push) and, on its first
     ;; event, write the 26-byte "ACR-WAKE-STAT <name>" line to stderr.
     (routine "rt_acr_wake_stat" ((k i64)) -> ()
       (attrs noguard)
       (let ((old i64 (xadd i64 (i64->ptr (sym-addr "acr_wake_stats")) (+ 8 (shl k 3)) 1)))
         (if (== old 0)
           (sys-void write 2 (+ (val->i64 (data "acr_d_wake_stat_names")) (* k 26)) 26))))
+
+    ;; Probe the setting on first use, then count event k (4 delta_img, 5 delta_wake, 6 lane_push) when on.
+    (routine "rt_acr_wake_stat_k" ((k i64)) -> ()
+      (attrs noguard)
+      (let ((st i64 (load i64 (i64->ptr (sym-addr "acr_wake_stats")) 0)))
+        (if (== st 0) (set! st (call "rt_acr_wake_stats_probe")))
+        (if (== st 2) (call-void "rt_acr_wake_stat" k))))
 
     ;; Probe the setting on first use, then count fallback_gc (a nonempty mixed image left to the minor GC) when on.
     (routine "rt_acr_wake_stat_fb" () -> ()
@@ -2233,4 +2795,10 @@
     ,@(xa-acr-rt-sched-actor-start)
     ,@(xa-acr-rt-sched-actor-exit)
     ,@(xa-acr-rt-sched-park-direct)
+    ,@(xa-acr-rt-sched-dimg)
+    ,@(xa-acr-rt-sched-dimg-codec)
+    ,@(xa-acr-rt-sched-dimg-store)
+    ,@(xa-acr-rt-sched-dimg-restore)
+    ,@(xa-acr-rt-sched-mlane)
+    ,@(xa-acr-rt-sched-mlane-drain)
     ,@(xa-acr-rt-sched-wake-stats)))
