@@ -109,19 +109,19 @@
 
   ;; Sums squares of the lanes [j, end).
   (def- sq-span ((a &f64-vec) (j i64) (end i64) (s f64)) -> f64
-    (if (fx= j end) s (let ((x (f64-vec-ref a j))) (sq-span a (fx+ j 1) end (f64+ s (f64* x x))))))
+    (if (fx>= j end) s (let ((x (f64-vec-ref a j))) (sq-span a (fx+ j 1) end (f64+ s (f64* x x))))))
 
-  ;; Divides the lanes [j, end) by v in place.
+  ;; Divides the lanes [j, end) by v in place (triggers #608 v.div / divpd).
   (def- div-span ((v f64) (j i64) (end i64) (a !f64-vec)) -> !f64-vec
-    (if (fx= j end) a (let ((x (f64/ (f64-vec-ref a j) v))) (div-span v (fx+ j 1) end (f64-vec-set a j x)))))
+    (if (fx>= j end) a (let ((x (f64/ (f64-vec-ref a j) v))) (div-span v (fx+ j 1) end (f64-vec-set a j x)))))
 
   ;; Finds the largest magnitude among the lanes [j, end).
   (def- span-max ((a &f64-vec) (j i64) (end i64) (m f64)) -> f64
-    (if (fx= j end) m (let ((x (mag (f64-vec-ref a j)))) (span-max a (fx+ j 1) end (if (f64> x m) x m)))))
+    (if (fx>= j end) m (let ((x (mag (f64-vec-ref a j)))) (span-max a (fx+ j 1) end (if (f64> x m) x m)))))
 
   ;; Sums the squares of the lanes [j, end) after dividing them by s.
   (def- scaled-sq ((a &f64-vec) (s f64) (j i64) (end i64) (acc f64)) -> f64
-    (if (fx= j end) acc (let ((x (f64/ (f64-vec-ref a j) s))) (scaled-sq a s (fx+ j 1) end (f64+ acc (f64* x x))))))
+    (if (fx>= j end) acc (let ((x (f64/ (f64-vec-ref a j) s))) (scaled-sq a s (fx+ j 1) end (f64+ acc (f64* x x))))))
 
   ;; Euclidean norm of the lanes [j, end), scaled by their largest magnitude so no square underflows or overflows.
   (def- span-norm ((a &f64-vec) (j i64) (end i64)) -> f64
@@ -132,76 +132,93 @@
     (let* ((ax (mag x)) (m (if (f64> ax y) ax y)) (u (f64/ ax m)) (v (f64/ y m)))
       (f64* m (f64sqrt (f64+ (f64* u u) (f64* v v))))))
 
-  ;; Dots lanes [i + j0, i + n) with the reflector lanes [rk + j0, rk + n) of the same columns.
-  (def- span-dot ((a &f64-vec) (ri i64) (rk i64) (j i64) (n i64) (s f64)) -> f64
-    (if (fx= j n) s
-       (span-dot a ri rk (fx+ j 1) n (f64+ s (f64* (f64-vec-ref a (fx+ ri j)) (f64-vec-ref a (fx+ rk j)))))))
+  ;; Copies reflector row rk[j..n) into separate scratch vbuf[j..n) so house-row has disjoint dst != src for SIMD.
+  (def- copy-reflector ((a &f64-vec) (rk i64) (j i64) (n i64) (vbuf !f64-vec)) -> !f64-vec
+    (if (fx>= j n) vbuf (copy-reflector a rk (fx+ j 1) n (f64-vec-set vbuf j (f64-vec-ref a (fx+ rk j))))))
 
-  ;; Forms p = beta * B v for the trailing block of rows/columns k + 1 .. n - 1 (v is stored in row k).
-  (def- house-p ((a &f64-vec) (n i64) (k i64) (beta f64) (i i64) (w !f64-vec)) -> !f64-vec
-    (if (fx= i n) w
-      (house-p a n k beta (fx+ i 1) (f64-vec-set w i (f64* beta (span-dot a (fx* i n) (fx* k n) (fx+ k 1) n 0.0))))))
+  ;; Dots row ri[j..n) of a with the copied reflector vbuf[j..n).
+  (def- span-dot ((a &f64-vec) (vbuf &f64-vec) (ri i64) (j i64) (n i64) (s f64)) -> f64
+    (if (fx>= j n) s
+      (span-dot a vbuf ri (fx+ j 1) n (f64+ s (f64* (f64-vec-ref a (fx+ ri j)) (f64-vec-ref vbuf j))))))
 
-  ;; Turns p into w = p - (beta * p.v / 2) v over the trailing lanes.
-  (def- house-w ((a &f64-vec) (rk i64) (h f64) (i i64) (n i64) (w !f64-vec)) -> !f64-vec
-    (if (fx= i n) w
-      (let ((x (f64- (f64-vec-ref w i) (f64* h (f64-vec-ref a (fx+ rk i))))))
-         (house-w a rk h (fx+ i 1) n (f64-vec-set w i x)))))
+  ;; Forms p = beta * B v for the trailing block of rows/columns k + 1 .. n - 1 (v is copied into vbuf).
+  (def- house-p ((a &f64-vec) (vbuf &f64-vec) (n i64) (k i64) (beta f64) (i i64) (w !f64-vec)) -> !f64-vec
+    (if (fx>= i n) w
+      (house-p a vbuf n k beta (fx+ i 1) (f64-vec-set w i (f64* beta (span-dot a vbuf (fx* i n) (fx+ k 1) n 0.0))))))
 
-  ;; Dots w with v over the trailing lanes.
-  (def- house-pv ((a &f64-vec) (w &f64-vec) (rk i64) (i i64) (n i64) (s f64)) -> f64
-    (if (fx= i n) s (house-pv a w rk (fx+ i 1) n (f64+ s (f64* (f64-vec-ref w i) (f64-vec-ref a (fx+ rk i)))))))
+  ;; Turns p into w = p - (beta * p.v / 2) v over the trailing lanes (vectorizable 2-wide).
+  (def- house-w ((vbuf &f64-vec) (h f64) (i i64) (n i64) (w !f64-vec)) -> !f64-vec
+    (if (fx>= i n) w
+      (let ((x (f64- (f64-vec-ref w i) (f64* h (f64-vec-ref vbuf i)))))
+        (house-w vbuf h (fx+ i 1) n (f64-vec-set w i x)))))
 
-  ;; Applies the symmetric rank-2 update B -= v w^T + w v^T to one row of the trailing block.
-  (def- house-row ((w &f64-vec) (rk i64) (ri i64) (vi f64) (wi f64) (j i64) (n i64) (a !f64-vec)) -> !f64-vec
-    (if (fx= j n) a
+  ;; Dots w with vbuf over the trailing lanes.
+  (def- house-pv ((vbuf &f64-vec) (w &f64-vec) (i i64) (n i64) (s f64)) -> f64
+    (if (fx>= i n) s (house-pv vbuf w (fx+ i 1) n (f64+ s (f64* (f64-vec-ref w i) (f64-vec-ref vbuf i))))))
+
+  ;; Applies the symmetric rank-2 update B -= v w^T + w v^T to one row using disjoint vbuf and w (triggers 2-wide SIMD).
+  (def- house-row ((w &f64-vec) (vbuf &f64-vec) (ri i64) (vi f64) (wi f64) (j i64) (n i64) (a !f64-vec)) -> !f64-vec
+    (if (fx>= j n) a
       (let ((x (f64- (f64-vec-ref a (fx+ ri j))
-                      (f64+ (f64* vi (f64-vec-ref w j)) (f64* wi (f64-vec-ref a (fx+ rk j)))))))
-        (house-row w rk ri vi wi (fx+ j 1) n (f64-vec-set a (fx+ ri j) x)))))
+                     (f64+ (f64* vi (f64-vec-ref w j)) (f64* wi (f64-vec-ref vbuf j))))))
+        (house-row w vbuf ri vi wi (fx+ j 1) n (f64-vec-set a (fx+ ri j) x)))))
 
   ;; Updates every row of the trailing block.
-  (def- house-rows ((w &f64-vec) (k i64) (i i64) (n i64) (a !f64-vec)) -> !f64-vec
-    (if (fx= i n) a
-      (let ((vi (f64-vec-ref a (fx+ (fx* k n) i))) (wi (f64-vec-ref w i)))
-        (house-rows w k (fx+ i 1) n (house-row w (fx* k n) (fx* i n) vi wi (fx+ k 1) n a)))))
+  (def- house-rows ((w &f64-vec) (vbuf &f64-vec) (k i64) (i i64) (n i64) (a !f64-vec)) -> !f64-vec
+    (if (fx>= i n) a
+      (let ((vi (f64-vec-ref vbuf i)) (wi (f64-vec-ref w i)))
+        (house-rows w vbuf k (fx+ i 1) n (house-row w vbuf (fx* i n) vi wi (fx+ k 1) n a)))))
 
   ;; Householder tridiagonalization in place with LAPACK DLARFG reflectors (scaled tail norm, sign chosen against
   ;; cancellation, tail divided by x1 - e_k so its entries stay within 1, nothing squared unscaled): d_i stays on the
   ;; diagonal, e_k moves to a[(k+1)n + k], tau_k in [1, 2] to a[(k+2)n + k], and reflector k (leading 1) occupies
   ;; row k from column k + 1.
-  (def- tridiag ((k i64) (n i64) (a !f64-vec) (w !f64-vec)) -> !f64-vec
+  (def- tridiag ((k i64) (n i64) (a !f64-vec) (w !f64-vec) (vbuf !f64-vec)) -> !f64-vec
     (if (fx> (fx+ k 3) n) a
       (let* ((rk (fx* k n)) (x1 (f64-vec-ref a (fx+ rk (fx+ k 1)))) (xn (span-norm a (fx+ rk (fx+ k 2)) (fx+ rk n))))
         (if (f64= xn 0.0)
           (tridiag (fx+ k 1) n
             (f64-vec-set (f64-vec-set (f64-vec-set a (fx+ rk (fx+ k 1)) 1.0) (fx+ (fx* (fx+ k 1) n) k) x1)
-              (fx+ (fx* (fx+ k 2) n) k) 0.0) w)
+              (fx+ (fx* (fx+ k 2) n) k) 0.0) w vbuf)
           (let* ((h (hypot-pos x1 xn)) (e (if (f64< x1 0.0) h (f64- 0.0 h))) (tau (f64/ (f64- e x1) e))
                  ((a1 !f64-vec) (div-span (f64- x1 e) (fx+ rk (fx+ k 2)) (fx+ rk n) a))
                  ((a2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set a1 (fx+ rk (fx+ k 1)) 1.0)
                                                (fx+ (fx* (fx+ k 1) n) k) e)
                                   (fx+ (fx* (fx+ k 2) n) k) tau))
-                 ((p !f64-vec) (house-p a2 n k tau (fx+ k 1) w))
-                 (hh (f64* (f64* 0.5 tau) (house-pv a2 p rk (fx+ k 1) n 0.0)))
-                 ((w2 !f64-vec) (house-w a2 rk hh (fx+ k 1) n p)))
-            (tridiag (fx+ k 1) n (house-rows w2 k (fx+ k 1) n a2) w2))))))
+                 ((vb !f64-vec) (copy-reflector a2 rk (fx+ k 1) n vbuf))
+                 ((p !f64-vec) (house-p a2 vb n k tau (fx+ k 1) w))
+                 (hh (f64* (f64* 0.5 tau) (house-pv vb p (fx+ k 1) n 0.0)))
+                 ((w2 !f64-vec) (house-w vb hh (fx+ k 1) n p)))
+            (tridiag (fx+ k 1) n (house-rows w2 vb k (fx+ k 1) n a2) w2 vb))))))
 
-  ;; Counts eigenvalues of the tridiagonal matrix below x with a Sturm sequence; zero pivots become -tiny.
-  (def- sturm ((a &f64-vec) (n i64) (x f64) (tiny f64) (i i64) (q f64) (c i64)) -> i64
-    (if (fx= i n) c
-      (let* ((e (if (fx= i 0) 0.0 (f64-vec-ref a (fx+ (fx* i n) (fx- i 1)))))
-             (q0 (f64- (f64- (f64-vec-ref a (fx* i (fx+ n 1))) x) (if (fx= i 0) 0.0 (f64/ (f64* e e) q))))
+  ;; Extracts diagonal d[i] and squared subdiagonal e[i]^2 into contiguous n-lane slabs for L1-resident Sturm scans.
+  (def- extract-tri ((a &f64-vec) (n i64) (i i64) (dd !f64-vec) (ee2 !f64-vec)) -> (values f64-vec f64-vec)
+    (if (fx>= i n) (values dd ee2)
+      (let* ((d (f64-vec-ref a (fx* i (fx+ n 1))))
+             (e (if (fx= i 0) 0.0 (f64-vec-ref a (fx+ (fx* i n) (fx- i 1))))))
+        (extract-tri a n (fx+ i 1) (f64-vec-set dd i d) (f64-vec-set ee2 i (f64* e e))))))
+
+  ;; Counts eigenvalues of the tridiagonal matrix below x using contiguous diagonal dd and squared subdiagonal ee2.
+  (def- sturm-fast ((dd f64-vec) (ee2 f64-vec) (n i64) (x f64) (tiny f64) (i i64) (q f64) (c i64)) -> i64
+    (if (fx>= i n) c
+      (let* ((q0 (f64- (f64- (f64-vec-ref dd i) x) (f64/ (f64-vec-ref ee2 i) q)))
              (q1 (if (f64< (mag q0) tiny) (f64- 0.0 tiny) q0)))
-        (sturm a n x tiny (fx+ i 1) q1 (if (f64< q1 0.0) (fx+ c 1) c)))))
+        (sturm-fast dd ee2 n x tiny (fx+ i 1) q1 (if (f64< q1 0.0) (fx+ c 1) c)))))
+
+  ;; Evaluates the Sturm sign-change count at x starting from row 0 (identical to sturm, zero stride-n matrix loads).
+  (def- sturm-count ((dd f64-vec) (ee2 f64-vec) (n i64) (x f64) (tiny f64)) -> i64
+    (let* ((q0 (f64- (f64-vec-ref dd 0) x))
+           (q1 (if (f64< (mag q0) tiny) (f64- 0.0 tiny) q0)))
+      (sturm-fast dd ee2 n x tiny 1 q1 (if (f64< q1 0.0) 1 0))))
 
   ;; Bisects [lo, hi] down to the j-th smallest eigenvalue (count(lo) <= j < count(hi)).
-  (def- bisect ((a &f64-vec) (n i64) (j i64) (tiny f64) (lo f64) (hi f64) (left i64)) -> f64
+  (def- bisect ((dd f64-vec) (ee2 f64-vec) (n i64) (j i64) (tiny f64) (lo f64) (hi f64) (left i64)) -> f64
     (let ((mid (f64* 0.5 (f64+ lo hi))))
       (cond
         ((or (fx= left 0) (not (f64< lo mid)) (not (f64< mid hi))) mid)
-        ((fx> (sturm a n mid tiny 0 1.0 0) j)
-         (bisect a n j tiny lo mid (fx- left 1)))
-        (t (bisect a n j tiny mid hi (fx- left 1))))))
+        ((fx> (sturm-count dd ee2 n mid tiny) j)
+         (bisect dd ee2 n j tiny lo mid (fx- left 1)))
+        (t (bisect dd ee2 n j tiny mid hi (fx- left 1))))))
 
   ;; Bounds the spectrum by Gershgorin discs: (values lo hi).
   (def- gershgorin ((a &f64-vec) (n i64) (i i64) (lo f64) (hi f64)) -> (values f64 f64)
@@ -300,16 +317,15 @@
 
   ;; Computes tridiagonal eigenvectors 0..k-1 by bisection and inverse iteration; vectors of a cluster (gaps up to
   ;; 1e-3 of the matrix norm) are reorthogonalized and nearly equal shifts are separated by a few ULPs of the norm.
-  (def- tri-vectors ((a &f64-vec) (n i64) (k i64) (lo f64) (hi f64) (norm f64) (j i64) (jc i64) (prev f64)
-                      (z !f64-vec) (ws !f64-vec))
-    -> !f64-vec
-    (if (fx= j k) z
-      (let* ((tiny (f64* 2.220446049250313e-16 norm)) (raw (bisect a n j (f64* tiny 1e-30) lo hi 200))
+  (def- tri-vectors ((a &f64-vec) (dd f64-vec) (ee2 f64-vec) (n i64) (k i64) (lo f64) (hi f64) (norm f64)
+                      (j i64) (jc i64) (prev f64) (z !f64-vec) (ws !f64-vec)) -> !f64-vec
+    (if (fx>= j k) z
+      (let* ((tiny (f64* 2.220446049250313e-16 norm)) (raw (bisect dd ee2 n j (f64* tiny 1e-30) lo hi 200))
              (near (and (fx> j 0) (f64< (f64- raw prev) (f64* 1e-3 norm))))
              (lam (if (and (fx> j 0) (f64< (f64- raw prev) (f64* 10.0 tiny))) (f64+ prev (f64* 10.0 tiny)) raw))
              (c (if near jc j))
              ((w1 !f64-vec) (inverse-rounds a z n lam tiny c j 3 (seed-iterate n j 0 (fx+ 7 (fx* 104729 j)) ws))))
-        (tri-vectors a n k lo hi norm (fx+ j 1) c lam (store-iterate w1 n (fx* j n) 0 z) w1))))
+        (tri-vectors a dd ee2 n k lo hi norm (fx+ j 1) c lam (store-iterate w1 n (fx* j n) 0 z) w1))))
 
   ;; Applies reflector k of the tridiagonalization to stored vector zb (rows k + 1 .. n - 1).
   (def- reflect ((a &f64-vec) (n i64) (k i64) (zb i64) (z !f64-vec)) -> !f64-vec
@@ -320,12 +336,12 @@
 
   ;; Dots reflector row rk with stored vector zb.
   (def- span-dot-z ((a &f64-vec) (z &f64-vec) (rk i64) (zb i64) (i i64) (n i64) (s f64)) -> f64
-    (if (fx= i n) s
+    (if (fx>= i n) s
        (span-dot-z a z rk zb (fx+ i 1) n (f64+ s (f64* (f64-vec-ref a (fx+ rk i)) (f64-vec-ref z (fx+ zb i)))))))
 
-  ;; Subtracts s times reflector row rk from stored vector zb.
+  ;; Subtracts s times reflector row rk from stored vector zb (vectorizable 2-wide).
   (def- reflect-axpy ((a &f64-vec) (rk i64) (zb i64) (s f64) (i i64) (n i64) (z !f64-vec)) -> !f64-vec
-    (if (fx= i n) z
+    (if (fx>= i n) z
       (let ((x (f64- (f64-vec-ref z (fx+ zb i)) (f64* s (f64-vec-ref a (fx+ rk i))))))
         (reflect-axpy a rk zb s (fx+ i 1) n (f64-vec-set z (fx+ zb i) x)))))
 
@@ -335,37 +351,37 @@
 
   ;; Back-transforms every stored eigenvector.
   (def- back-all ((a &f64-vec) (n i64) (j i64) (k i64) (z !f64-vec)) -> !f64-vec
-    (if (fx= j k) z (back-all a n (fx+ j 1) k (back-transform a n (fx- n 3) (fx* j n) z))))
+    (if (fx>= j k) z (back-all a n (fx+ j 1) k (back-transform a n (fx- n 3) (fx* j n) z))))
 
   ;; Writes stored eigenvector columns into row-major n x k output.
   (def- z-columns ((z &f64-vec) (n i64) (k i64) (p i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= p (len out)) out
+    (if (fx>= p (len out)) out
       (z-columns z n k (fx+ p 1) (f64-vec-set out p (f64-vec-ref z (fx+ (fx* (fxmod p k) n) (fx/ p k)))))))
 
   ;; Checks that consecutive eigenvalues j - 1, j differ by more than tol for every j in [j, k).
-  (def- gaps-ok? ((a &f64-vec) (n i64) (piv f64) (lo f64) (hi f64) (tol f64) (j i64) (k i64) (prev f64)) -> bool
+  (def- gaps-ok? ((dd f64-vec) (ee2 f64-vec) (n i64) (piv f64) (lo f64) (hi f64) (tol f64) (j i64) (k i64) (prev f64)) -> bool
     (if (fx>= j k) t
-      (let ((v (bisect a n j piv lo hi 200)))
-        (if (f64> (f64- v prev) tol) (gaps-ok? a n piv lo hi tol (fx+ j 1) k v) nil))))
+      (let ((v (bisect dd ee2 n j piv lo hi 200)))
+        (if (f64> (f64- v prev) tol) (gaps-ok? dd ee2 n piv lo hi tol (fx+ j 1) k v) nil))))
 
   ;; Accepts the partial solver only when its k-column embedding is fixed up to column signs or is the null space:
   ;; eigenvalues k - 1 and k must differ by more than 1e-6 of the spectral bound, and so must every consecutive pair
   ;; below them unless all k are numerically zero (k separated components, embedded as k points). Otherwise the
   ;; basis, and k-means ties on it, would be arbitrary, so the caller keeps the full solver's choice.
-  (def- partial-ok? ((a &f64-vec) (n i64) (k i64)) -> bool
+  (def- partial-ok? ((a &f64-vec) (dd f64-vec) (ee2 f64-vec) (n i64) (k i64)) -> bool
     (bind ((lo f64) (hi f64)) (gershgorin a n 0 1e300 -1e300)
       (let* ((norm (num/max-f (mag lo) (mag hi))) (sc (if (f64= norm 0.0) 1.0 norm))
-             (piv (f64* (f64* 2.220446049250313e-16 sc) 1e-30)) (top (bisect a n (fx- k 1) piv lo hi 200)))
-        (and (f64> (f64- (bisect a n k piv lo hi 200) top) (f64* 1e-6 sc))
+             (piv (f64* (f64* 2.220446049250313e-16 sc) 1e-30)) (top (bisect dd ee2 n (fx- k 1) piv lo hi 200)))
+        (and (f64> (f64- (bisect dd ee2 n k piv lo hi 200) top) (f64* 1e-6 sc))
              (or (not (f64> top (f64* 1e-9 sc)))
-                 (gaps-ok? a n piv lo hi (f64* 1e-6 sc) 1 k (bisect a n 0 piv lo hi 200)))))))
+                 (gaps-ok? dd ee2 n piv lo hi (f64* 1e-6 sc) 1 k (bisect dd ee2 n 0 piv lo hi 200)))))))
 
   ;; Returns the k lowest eigenvectors of a tridiagonalized symmetric matrix (n >= 6, so every scratch buffer stays
   ;; within n^2) by Sturm bisection, inverse iteration and back-transformation, instead of a full eigendecomposition.
-  (def- lowest ((a !f64-vec) (n i64) (k i64)) -> (r/Result f64-vec str)
+  (def- lowest ((a !f64-vec) (dd f64-vec) (ee2 f64-vec) (n i64) (k i64)) -> (r/Result f64-vec str)
     (bind ((lo f64) (hi f64)) (gershgorin a n 0 1e300 -1e300)
       (let* ((norm (num/max-f (mag lo) (mag hi)))
-             ((z !f64-vec) (tri-vectors a n k lo hi (if (f64= norm 0.0) 1.0 norm) 0 0 0.0 (f64-vec-make (fx* n k) 0.0)
+             ((z !f64-vec) (tri-vectors a dd ee2 n k lo hi (if (f64= norm 0.0) 1.0 norm) 0 0 0.0 (f64-vec-make (fx* n k) 0.0)
                              (f64-vec-make (fx* 6 n) 0.0)))
              ((zt !f64-vec) (back-all a n 0 k z))
              (x (z-columns zt n k 0 (f64-vec-make (fx* n k) 0.0))))
@@ -424,12 +440,13 @@
             ((r/Ok inv)
              (let (((lap !f64-vec) (laplacian w inv s n 0 1 (identity n 0 (f64-vec-make (fx* n n) 0.0)))))
                (if (not (and partial (fx>= n 6))) (bottom lap n skip d)
-                 (let* (((a !f64-vec) (tridiag 0 n lap (f64-vec-make n 0.0)))
+                 (let* (((a !f64-vec) (tridiag 0 n lap (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
                         ((l2 !f64-vec) (laplacian w inv s n 0 1 (identity n 0 (f64-vec-make (fx* n n) 0.0)))))
-                   (if (not (partial-ok? a n d)) (bottom l2 n skip d)
-                     (match (lowest a n d)
-                       ((r/Ok x) (if (verified? l2 x n d 0 (f64-vec-make n 0.0)) (r/Ok x) (bottom l2 n skip d)))
-                       ((r/Err _) (bottom l2 n skip d)))))))))))))
+                   (bind ((dd f64-vec) (ee2 f64-vec)) (extract-tri a n 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+                     (if (not (partial-ok? a dd ee2 n d)) (bottom l2 n skip d)
+                       (match (lowest a dd ee2 n d)
+                         ((r/Ok x) (if (verified? l2 x n d 0 (f64-vec-make n 0.0)) (r/Ok x) (bottom l2 n skip d)))
+                         ((r/Err _) (bottom l2 n skip d))))))))))))))
 
   ;; Returns the requested eigenmap after removing the first (trivial) direction.
   (def (manifold-laplacian-eigenmaps a) ((w f64-vec) (n int) (d int) (lim a)) -> (r/Result f64-vec str)
