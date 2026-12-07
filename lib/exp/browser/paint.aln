@@ -688,10 +688,17 @@
              (fill-vline-opaque! b3 (fxshl (fx+ (fx* vy0 w) (fx- x1 1)) 2) stride vh rr gg bb)
              b3)))
         (t
-         (let* (((b1 !u8-vec) (fill-rect-buf-span! buf w h clip "" x0 y0 x1 (fx+ y0 t0) rgba))
-                ((b2 !u8-vec) (fill-rect-buf-span! b1 w h clip "" x0 (fx- y1 t0) x1 y1 rgba))
-                ((b3 !u8-vec) (fill-rect-buf-span! b2 w h clip "" x0 (fx+ y0 t0) (fx+ x0 t0) (fx- y1 t0) rgba)))
-           (fill-rect-buf-span! b3 w h clip "" (fx- x1 t0) (fx+ y0 t0) x1 (fx- y1 t0) rgba))))))
+         ;; Bands are clamped to the rect: a border wider than half the box fills it but never paints outside it
+         ;; (TileGrid bins and tile hashes cover only the rect, so dirty tiles must match a full repaint) and
+         ;; never blends one pixel twice.
+         (let* ((ty1 (if (fx< (fx+ y0 t0) y1) (fx+ y0 t0) y1))
+                (by0 (let ((v (fx- y1 t0))) (if (fx> v ty1) v ty1)))
+                (lx1 (if (fx< (fx+ x0 t0) x1) (fx+ x0 t0) x1))
+                (rx0 (let ((v (fx- x1 t0))) (if (fx> v lx1) v lx1)))
+                ((b1 !u8-vec) (fill-rect-buf-span! buf w h clip "" x0 y0 x1 ty1 rgba))
+                ((b2 !u8-vec) (fill-rect-buf-span! b1 w h clip "" x0 by0 x1 y1 rgba))
+                ((b3 !u8-vec) (fill-rect-buf-span! b2 w h clip "" x0 ty1 lx1 by0 rgba)))
+           (fill-rect-buf-span! b3 w h clip "" rx0 ty1 x1 by0 rgba))))))
 
   ;; Integer floor square root for fast exact rounded-rectangle corner insets (zero Bezier overhead).
   (def- isqrt-loop ((n i64) (x i64)) -> i64
