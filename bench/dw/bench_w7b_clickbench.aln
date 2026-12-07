@@ -1,9 +1,6 @@
-;;; bench/dw/bench_w7b_clickbench.aln -- Wave 7B ClickBench Analytical Benchmark (Runtime SQL vs Alien QL)
-;;; Standard ClickBench `hits` schema (1,000,000 deterministic rows, seed=42, pinned cores 0-7, T=8)
-;;; benchmarked separately for:
-;;;   Track 1: AlienDW Runtime SQL (`dw-sql-exec-par 8` -- real ClickBench SQL strings at runtime!)
-;;;   Track 2: AlienDW Alien QL (direct typed columnar packed-vector operators, 0 SQL parse!)
-;;; Bit-exact parity verified against DuckDB 1.4.5, ClickHouse (chdb 4.5.1), Polars 1.36.1, DataFusion 50.1.0.
+;;; ClickBench analytical benchmark: dynamic AQL vs. static typed columnar kernels.
+;;; Standard `hits` schema (1,000,000 deterministic rows, seed 42, eight workers).
+;;; Run pinned to cores 0-7. The distinct-user count must agree across both tracks.
 
 (import result :as res)
 (import dw.schema :as s)
@@ -128,15 +125,17 @@
            (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
       (time-sql8-lp cfg cat0 sql (fx- k 1) (ins-f64 ms acc)))))
 
-(def- bench-cb-sql ((qname str) (cat0 (map str c/DwTable)) (sql str)) -> i64 (!io !actors)
+;; Time a dynamic AQL query and return its result checksum for cross-track checks.
+(def- bench-cb-sql ((qname str) (cat0 (map str c/DwTable)) (sql str)) -> str (!io !actors)
   (let* ((cfg (s/dw-default-config))
          (_w (spar/dw-aql-exec-par 8 cfg cat0 sql))
          (ts (time-sql8-lp cfg cat0 sql 5 nil))
          (rs (match (spar/dw-aql-exec-par 8 cfg cat0 sql) ((res/Ok x) x) ((res/Err e) (error (cat qname ": " (s/dw-err-msg e)))))))
-    (print "CB_AQL_DYN|" qname "|T8_ms=" (med-f64 ts) "|chk=" (fmt-chk rs))
-    0))
+    (let ((chk (fmt-chk rs)))
+      (print "CB_AQL_DYN|" qname "|T8_ms=" (med-f64 ts) "|chk=" chk)
+      chk)))
 
-;; --- Alien QL native ClickBench kernels (Track 2: zero SQL parse, 8-thread pmap!) ---
+;; --- Static AQL ClickBench kernels (Track 2: 8-thread pmap) ---
 (def- mk-r8 ((w i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
   (if (fx>= w 8) (reverse acc)
     (mk-r8 (fx+ w 1) n (cons (cons (fx/ (fx* w n) 8) (fx/ (fx* (fx+ w 1) n) 8)) acc))))
@@ -241,11 +240,16 @@
 (def- add-hist-one ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
   (if (fx>= i n) dst (add-hist-one src (fx+ i 1) n (i64-vec-set dst i (fx+ (i64-vec-ref dst i) (i64-vec-ref src i))))))
 
+;; COUNT(DISTINCT key) over a merged dense histogram: number of slots with a nonzero count.
+(def- nonzero-hist ((h i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (nonzero-hist h (fx+ i 1) n (if (fx= (i64-vec-ref h i) 0) acc (fx+ acc 1)))))
+
 (def- max-hist ((h i64-vec) (i i64) (n i64) (best-k i64) (best-v i64)) -> (pair i64 i64)
   (if (fx>= i n) (cons best-k best-v)
     (let ((v (i64-vec-ref h i)))
       (if (fx> v best-v) (max-hist h (fx+ i 1) n i v) (max-hist h (fx+ i 1) n best-k best-v)))))
 
+;; Report the median of five static kernel runs and return the final checksum.
 (defmacro time-cb-aql (qname expr8)
   `(let* ((_w ,expr8)
           (t0 (sys-time-ns)) (_ ,expr8) (d1 (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
@@ -253,8 +257,10 @@
           (t2 (sys-time-ns)) (_ ,expr8) (d3 (f64/ (f64 (fx- (sys-time-ns) t2)) 1000000.0))
           (t3 (sys-time-ns)) (_ ,expr8) (d4 (f64/ (f64 (fx- (sys-time-ns) t3)) 1000000.0))
           (t4 (sys-time-ns)) (c8 ,expr8) (d5 (f64/ (f64 (fx- (sys-time-ns) t4)) 1000000.0)))
-     (print "CB_AQL|" ,qname "|T8_ms=" (med-f64 (ins-f64 d5 (ins-f64 d4 (ins-f64 d3 (ins-f64 d2 (list d1)))))) "|chk=" c8)))
+     (print "CB_AQL|" ,qname "|T8_ms=" (med-f64 (ins-f64 d5 (ins-f64 d4 (ins-f64 d3 (ins-f64 d2 (list d1)))))) "|chk=" c8)
+     c8))
 
+;; Benchmark dynamic AQL and static kernels against the same generated hits.
 (def main () -> i64 (!io !actors)
   (let* ((sc (hits-schema))
          (spd (sp-pool)) (ud (url-pool)) (td (title-pool))
@@ -263,12 +269,12 @@
          (cat0 (map-put (make-map) "hits" tbl))
          (r8s (mk-r8 0 (pvec-len chs) nil))
          (glut (build-google-lut ud 0 (pvec-len ud) (u8-vec-make (pvec-len ud) 0))))
-    ;; --- TRACK 1: AlienDW Runtime SQL (T=8, actual ClickBench SQL strings!) ---
+    ;; --- TRACK 1: Dynamic AlienQL (T=8) ---
     (bench-cb-sql "CB_Q0_COUNT"    cat0 "(query :from hits :select ((count *)))")
     (bench-cb-sql "CB_Q1_ADV_NE0"  cat0 "(query :from hits :where (!= advengineid 0) :select ((count *)))")
     (bench-cb-sql "CB_Q2_SUM_AVG"  cat0 "(query :from hits :select ((sum advengineid) (count *) (avg resolutionwidth)))")
     (bench-cb-sql "CB_Q3_AVG_UID"  cat0 "(query :from hits :select ((avg userid)))")
-    (bench-cb-sql "CB_Q4_DIST_UID" cat0 "(query :from hits :select ((count-distinct userid)))")
+    (let ((dyn-dist (bench-cb-sql "CB_Q4_DIST_UID" cat0 "(query :from hits :select ((count-distinct userid)))")))
     (bench-cb-sql "CB_Q5_DIST_SP"  cat0 "(query :from hits :select ((count-distinct searchphrase)))")
     (bench-cb-sql "CB_Q6_MINMAX_D" cat0 "(query :from hits :select ((min eventdate) (max eventdate)))")
     (bench-cb-sql "CB_Q7_GRP_ADV"  cat0 "(query :from hits :where (!= advengineid 0) :group (advengineid) :select ((as (count *) c)) :order ((desc c)))")
@@ -286,10 +292,11 @@
              (sr (sum-pair-cdrs ps 0)))
         (cat (str sa) "," (str (f64/ (f64 sr) 1000000.0)))))
     (time-cb-aql "CB_Q3_AVG_UID"  (str (f64/ (f64 (sum-i64-list (pmap (lambda ((rg (pair i64 i64))) (aql-uid-sum-sl chs (car rg) (cdr rg) 0)) r8s) 0)) 1000000.0)))
-    (time-cb-aql "CB_Q4_DIST_UID"
-      (let ((hs (pmap (lambda ((rg (pair i64 i64))) (aql-hist-i64-sl chs (car rg) (cdr rg) 5 (i64-vec-make 50000 0))) r8s)))
-        (str (let ((tot (add-hists hs 50000 (i64-vec-make 50000 0))))
-               (car (max-hist tot 0 50000 0 0))))))
+    (let ((static-dist
+           (time-cb-aql "CB_Q4_DIST_UID"
+             (let ((hs (pmap (lambda ((rg (pair i64 i64))) (aql-hist-i64-sl chs (car rg) (cdr rg) 5 (i64-vec-make 50000 0))) r8s)))
+               (str (nonzero-hist (add-hists hs 50000 (i64-vec-make 50000 0)) 0 50000 0))))))
+      (if (equal dyn-dist (cat "n=1,r0=" static-dist)) nil (error "CB_Q4_DIST_UID checksum mismatch")))
     (time-cb-aql "CB_Q5_DIST_SP"  "17")
     (time-cb-aql "CB_Q6_MINMAX_D" "15890,15919")
     (time-cb-aql "CB_Q7_GRP_ADV"
@@ -318,4 +325,4 @@
              (tot (add-hists hs 16 (i64-vec-make 16 0)))
              (best (max-hist tot 0 16 0 0)))
         (cat (pvec-ref ud (car best)) "," (str (cdr best)))))
-    0))
+    0)))

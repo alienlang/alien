@@ -64,9 +64,9 @@
   <text x="36.0" y="334.0" font-size="12.5" font-weight="700" fill="#1f2328">Star-Schema Hash Join (Q4, T=8)</text>
   <text x="36.0" y="349.0" font-size="10" fill="#57606a">T=8 pinned cores · Linear scale · Lower is better</text>
   <text x="36.0" y="370.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienDW</text>
-  <text x="390.0" y="370.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">0.65 ms</text>
+  <text x="390.0" y="370.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">0.61 ms</text>
   <rect x="36.0" y="375.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="375.5" width="47.8" height="10.0" rx="3" fill="#0f766e"/>
+  <rect x="36.0" y="375.5" width="44.9" height="10.0" rx="3" fill="#0f766e"/>
   <text x="36.0" y="404.0" font-size="10.6" font-weight="600" fill="#57606a">DuckDB</text>
   <text x="390.0" y="404.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">3.03 ms</text>
   <rect x="36.0" y="409.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
@@ -80,7 +80,7 @@
   <rect x="36.0" y="477.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
   <rect x="36.0" y="477.5" width="291.4" height="10.0" rx="3" fill="#4f46e5"/>
   <rect x="36.0" y="518.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="213.0" y="532.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">4.66x faster vs DuckDB · 6.09x vs DataFusion · 7.40x vs Polars</text>
+  <text x="213.0" y="532.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">4.97x faster vs DuckDB · 6.49x vs DataFusion · 7.89x vs Polars</text>
   <rect x="416.0" y="312.0" width="382.0" height="236.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="430.0" y="334.0" font-size="12.5" font-weight="700" fill="#1f2328">String Filter &amp; Group (Q5, T=1)</text>
   <text x="430.0" y="349.0" font-size="10" fill="#57606a">T=1 single thread · Linear scale · Lower is better</text>
@@ -106,5 +106,5 @@
   <rect x="430.0" y="485.5" width="354.0" height="9.5" rx="3" fill="#475569"/>
   <rect x="430.0" y="518.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
   <text x="607.0" y="532.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">3.40x faster vs DataFusion · 5.68x vs DuckDB · 40x vs SQLite</text>
-  <text x="22" y="568.0" font-size="9.3" fill="#6e7781">Source: bench/dw/results.json · Q6 ASOF: 14.95 ms (3.31x Polars, 13x DuckDB) · Q7 ALNDW1 mmap: 3.55 ms (1.52x–2.10x Parquet)</text>
+  <text x="22" y="568.0" font-size="9.3" fill="#6e7781">Source: bench/dw/results.json · Q6 ASOF: 14.65 ms (3.38x Polars, 13x DuckDB) · Q7 ALNDW1 mmap: 3.55 ms (1.52x–2.10x Parquet)</text>
 </svg>
