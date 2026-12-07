@@ -39,13 +39,21 @@
         cache hits, misses/swaps, self-sends, TC detach, and actor reap/transfer,
         each target actor's refcount equals the exact count of active cache pins
         (0 leaks, 0 double-releases / UAF).
-   4. `ReactorUring` (multishot `io_uring` 44-bit per-ring generation tokens,
+   4. `ReactorUring` (multishot `io_uring` 43-bit per-ring generation tokens,
       owner check, closing bit `131072`, and live `io_uring -> epoll` migration,
-      `src/xa_acr_reactor.aln:763-795, 828-915, 2029-2066, 3870-3880`):
-      - `mkToken_bounded_inj` & `reachable_tokens_bounded`: explicit 64-bit bounds
-        (`gen < 2^44`, `fd < 2^17 - 1`, covering `fd < 65536 < 2^18`), proving
-        `mkToken gen fd < 2^63 < 2^64`, injectivity on bounded pairs, and that
-        every reachable `watchToken` stays strictly below `2^64`.
+      `rt_acr_uring_watch_locked` (`src/xa_acr_reactor_uring.aln:690-701`),
+      `rt_acr_uring_migrate_locked` (`:756`), `rt_acr_uring_harvest_locked`
+      (`:798`), `rt_acr_reactor_del_fd` (`src/xa_acr_reactor_core.aln:656`),
+      `rt_acr_tcp_read` (`src/xa_acr_reactor_net.aln:965`)):
+      - `mkToken_bounded_inj` & `reachable_tokens_bounded`: explicit bounds
+        (`gen < 2^43`, the Wave 11C cap shared by `rt_acr_uring_watch_locked`
+        at `src/xa_acr_reactor_uring.aln:701` and `rt_acr_upb_token_locked` at
+        `src/xa_acr_uring_pbuf.aln:1264`; `fd < 2^17 - 1`, covering
+        `fd < 65536 < 2^18`), proving `mkToken gen fd < 2^60 < 2^61 < 2^64`
+        (`mkToken_lt_2pow60`: bits 60..62 stay clear for the four completion
+        kind tags `4..7` and bit 63 for the `~id` cancel tokens), injectivity on
+        bounded pairs, and that every reachable `watchToken` stays strictly below
+        `2^60` (`reachable_tokens_below_kind_tags`).
       - `stale_cqe_rejected_on_rehome_or_reuse`: `delFd` preserves the slot's
         generation and clears `owner`/`watchToken` while generation advances only
         per-ring in `rt_acr_uring_watch_locked`; CQE dispatch checks both
@@ -1226,7 +1234,7 @@ theorem dest_cache_pinned_pos {nA nW : Nat} {s : CacheState nA nW}
 end KillAndDestCache
 
 /-! =========================================================================
-    Pillar 4: Multishot `io_uring` 44-Bit Per-Ring Generation, Owner Check,
+    Pillar 4: Multishot `io_uring` 43-Bit Per-Ring Generation, Owner Check,
               Closing Bit & Live `io_uring -> epoll` Migration
     ========================================================================= -/
 namespace ReactorUring
@@ -1234,11 +1242,17 @@ namespace ReactorUring
 /-- Reactor ring / shard identifier (`sb+64` owner id). -/
 abbrev RingId := Nat
 
-/-- 44-bit generation ceiling (`2^44 = 17592186044416`): `rt_acr_uring_watch_locked` rejects
-    `gen >= 2^44` (`src/xa_acr_reactor_uring.aln`), so every stored generation stays `< 2^44`. -/
-def MAX_GEN : Nat := 17592186044416
+/-- 43-bit generation ceiling (`2^43 = 8796093022208`, Wave 11C): `rt_acr_uring_watch_locked`
+    rejects `gen >= 8796093022208` (`src/xa_acr_reactor_uring.aln:701`), exactly like the op
+    token allocator `rt_acr_upb_token_locked` (`src/xa_acr_uring_pbuf.aln:1264`) that shares the
+    ring `+128` counter, so every stored generation stays `< 2^43` and `gen << 17 < 2^60`:
+    bits 60..62 of a readiness token stay clear for the completion kind tags `4..7`. -/
+def MAX_GEN : Nat := 8796093022208
 
-/-- Numeric FD table bound (`65536 < 2^17 - 1 < 2^18`, `src/xa_acr_reactor.aln:894`). -/
+theorem MAX_GEN_eq : MAX_GEN = 2 ^ 43 := by decide
+
+/-- Numeric FD table bound (`65536 < 2^17 - 1 < 2^18`; the harvest decode
+    `(u< fd 65536)` at `src/xa_acr_reactor_uring.aln:833`). -/
 def MAX_FD : Nat := 65536
 
 /-- Closing bit in the packed TCP handle word (`1 << 17 = 131072`, `src/xa_acr_reactor.aln:3870`). -/
@@ -1247,11 +1261,18 @@ def CLOSING_BIT : Nat := 131072
 /-- 64-bit unsigned ceiling (`2^64`). Positive signed `i64` tokens stay `< 2^63 < 2^64`. -/
 def U64_LIMIT : Nat := 18446744073709551616
 
+/-- Floor of the completion kind-tag namespace (`4 << 60 = 2^62` is the smallest tag; every
+    readiness token must stay below `2^60` so bits 60..62 are clear, `src/xa_acr_uring_pbuf.aln:1266`). -/
+def KIND_TAG_FLOOR : Nat := 1152921504606846976
+
+theorem KIND_TAG_FLOOR_eq : KIND_TAG_FLOOR = 2 ^ 60 := by decide
+
 /-- Pack `(gen, fd)` into the 64-bit `io_uring` `user_data` token:
-    `(gen << 17) | (fd + 1)` (`src/xa_acr_reactor.aln:772`).
-    With `gen < 2^44` and `fd + 1 < 2^17` (covering all `fd < 65536 < 2^18`),
-    the packed token is strictly below `2^63 < 2^64` (never colliding with
-    negative `ASYNC_CANCEL` tokens) and injective on `(gen, fd)`. -/
+    `(gen << 17) | (fd + 1)` (`src/xa_acr_reactor_uring.aln:699`).
+    With `gen < 2^43` and `fd + 1 < 2^17` (covering all `fd < 65536 < 2^18`),
+    the packed token is strictly below `2^60` (never colliding with the kind-tagged
+    op tokens `(4 + kind) << 60` nor with negative `ASYNC_CANCEL` tokens `~id`)
+    and injective on `(gen, fd)`. -/
 def mkToken (gen fd : Nat) : Nat :=
   gen * 131072 + (fd + 1)
 
@@ -1266,6 +1287,27 @@ theorem mkToken_bounded_inj {g1 g2 fd1 fd2 : Nat}
   constructor
   · omega
   · intro heq; omega
+
+/-- Wave 11C bit 60..62 headroom: for every `gen < 2^43` and `fd < 2^17 - 1` the readiness token
+    stays strictly below `2^60` (hence below `2^61` and `2^64`), so `rt_acr_uring_harvest_locked`'s
+    `(and id 4611686018427387904)` test (`src/xa_acr_reactor_uring.aln:829`) never routes it to
+    the op-completion path, and the sign bit 63 stays clear for `~id` cancel tokens. -/
+theorem mkToken_lt_2pow60 {gen fd : Nat} (hg : gen < MAX_GEN) (hfd : fd < 131071) :
+    mkToken gen fd < 2 ^ 60 ∧ mkToken gen fd < 2 ^ 61 ∧ mkToken gen fd < 2 ^ 64 := by
+  unfold MAX_GEN at hg
+  unfold mkToken
+  have h60 : (2 : Nat) ^ 60 = 1152921504606846976 := by decide
+  have h61 : (2 : Nat) ^ 61 = 2305843009213693952 := by decide
+  have h64 : (2 : Nat) ^ 64 = 18446744073709551616 := by decide
+  rw [h60, h61, h64]
+  omega
+
+/-- The bound is tight: the largest accepted generation `2^43 - 1` with `fd = 2^17 - 2` lands
+    exactly at `2^60 - 1`, while the first rejected generation `2^43` would already set bit 60
+    (the UDP RECVMSG kind bit), which is why `rt_acr_uring_watch_locked` poisons the ring instead. -/
+theorem mkToken_cap_tight :
+    mkToken (MAX_GEN - 1) 131070 = 2 ^ 60 - 1 ∧ mkToken MAX_GEN 0 = 2 ^ 60 + 1 := by
+  decide
 
 /-- Outcome of `rt_acr_tcp_read` (`src/xa_acr_reactor.aln:3870-3880`). -/
 inductive ReadOutcome where
@@ -1978,6 +2020,18 @@ theorem reachable_tokens_bounded {s : ReactorState} (hr : ReactorReachable s)
   rw [htokEq]
   exact (mkToken_bounded_inj hg hg hfd' hfd').1
 
+/-- Wave 11C (review finding L1): every reachable `watchToken` stays strictly below `2^60`, so it
+    never carries a completion kind tag in bits 60..62 nor the bit-63 cancel sign. -/
+theorem reachable_tokens_below_kind_tags {s : ReactorState} (hr : ReactorReachable s)
+    {fd tok : Nat} (htok : (s.slots fd).watchToken = some tok) :
+    tok < KIND_TAG_FLOOR := by
+  have hi := reactor_reachable_inv hr
+  obtain ⟨hfd, r, _, htokEq, hle⟩ := hi.tokenMatchesSlot fd tok htok
+  have hg : (s.slots fd).gen < MAX_GEN := Nat.lt_of_le_of_lt hle (hi.ringGenBound r)
+  have hfd' : fd < 131071 := by unfold MAX_FD at hfd; omega
+  rw [htokEq, KIND_TAG_FLOOR_eq]
+  exact (mkToken_lt_2pow60 hg hfd').1
+
 /-- Pillar 4 Theorem (M2): a stale CQE from an old ring (rehomed or unowned FD)
     OR from an old generation on the same ring (`oldGen < slot.gen`) can NEVER
     match `cqeMatches` and can NEVER wake a waiter on a rehomed or reused FD. -/
@@ -2120,6 +2174,11 @@ end ReactorUring
 #print axioms KillAndDestCache.dest_cache_refcount_conservation
 #print axioms KillAndDestCache.dest_cache_pinned_pos
 #print axioms ReactorUring.mkToken_bounded_inj
+#print axioms ReactorUring.MAX_GEN_eq
+#print axioms ReactorUring.KIND_TAG_FLOOR_eq
+#print axioms ReactorUring.mkToken_lt_2pow60
+#print axioms ReactorUring.mkToken_cap_tight
+#print axioms ReactorUring.reachable_tokens_below_kind_tags
 #print axioms ReactorUring.migration_clears_uring_waiters
 #print axioms ReactorUring.migration_heap_synced
 #print axioms ReactorUring.migration_deadline_preservation
