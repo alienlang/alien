@@ -4673,6 +4673,6 @@ func xanVerifyForms(rawForms any) any {
 
 // Parse an Alien source string with pure try-parse-lisp (failing closed on floats) and run full verification.
 func xanVerifySource(src string) XanRespair {
-	return xanLetOk(forms(xanParseLisp(src))(), xanVerifyForms(forms))
+	return xanLetOk(forms(xanParseLisp(src))(), xanVerifyForms(xanT18cEraseForms(forms, nil)))
 }
 

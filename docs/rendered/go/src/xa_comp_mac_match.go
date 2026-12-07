@@ -2757,6 +2757,7 @@ func xaMacRwBndTypeIn(b any, stbl any) any {
 				}
 			}()
 			_chk := xaNormTypeValIn(rawt, stbl, nil, fntp, true)
+			_bchk := xaBorChkNotHere(rawt)
 			utyp := func() any { if alTruthy(xaTypeIsUniqueP(rawt)) { return xaTypeUniqueBase(rawt) }; return nil }()
 			return alCons(utyp, rawt)
 		}

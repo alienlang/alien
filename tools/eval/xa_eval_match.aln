@@ -1569,7 +1569,7 @@
 ;; Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 ;; compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 (def xae-eval-program (forms0 genv) (!io !fs !net !exec !actors !jit !try)
-  (let* ((forms (xae-norm-f64-lits forms0))
+  (let* ((forms (xae-t18c-erase-forms (xae-norm-f64-lits forms0) nil))
          (_pgdm (xae-mac-chk-progn-defmacro (xae-mac-tag-forms forms nil nil)))
          (_nxam (if (xae-has-defmacro-p forms) (xae-mac-chk-no-xam forms) t))
          (hasmac (xae-has-defmacro-p forms))

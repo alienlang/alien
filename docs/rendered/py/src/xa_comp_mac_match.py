@@ -2154,6 +2154,7 @@ def xa_mac_rw_bnd_type_in(b, stbl):
                 else (lambda h: (None if (h is None) else tail(h)))(xa_avl_get("__fn_tparams", stbl))
             )
             _chk = xa_norm_type_val_in(rawt, stbl, None, fntp, True)
+            _bchk = xa_bor_chk_not_here(rawt)
             utyp = (xa_type_unique_base(rawt) if al_truthy(xa_type_is_unique_p(rawt)) else None)
             return cons(utyp, rawt)
     else:

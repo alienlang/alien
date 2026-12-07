@@ -2516,6 +2516,7 @@ pub fn xa_mac_rw_bnd_type_in(b: Val, stbl: Val) -> Val {
                 }
             };
             let _chk = xa_norm_type_val_in(rawt, stbl, None, fntp, true);
+            let _bchk = xa_bor_chk_not_here(rawt);
             let utyp = (if al_truthy(&(xa_type_is_unique_p(rawt))) { xa_type_unique_base(rawt) } else { None });
             cons(utyp, rawt)
         }

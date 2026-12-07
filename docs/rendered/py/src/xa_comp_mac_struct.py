@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 101 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 102 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -832,7 +832,7 @@ def xa_cc_mut_mark_call(pvals, pu, mut):
     if ((pvals is None) or (pu is None)):
         return mut
     else:
-        mut1 = (xa_cc_mut_mark(head(pvals), mut) if al_truthy(head(pu)) else mut)
+        mut1 = (xa_cc_mut_mark(head(pvals), mut) if stringp(head(pu)) else mut)
         return xa_cc_mut_mark_call(tail(pvals), tail(pu), mut1)
 
 # Evaluates a sequence of forms in the contract mutation-provenance scan, forwarding only the final provenance.
@@ -1126,7 +1126,13 @@ def xa_cc_copy_binds_loop(params, pu, dead, val, free, mut, uid, acc):
 
 # Reuse the affine checker (including lexical shadowing and callee ownership) to detect moves and
 # potential in-place mutations in the body.
-def xa_cc_copy_binds(fname, params, pu, enss, body, results, state):
+def xa_cc_copy_binds(fname, params, pu0, enss, body, results, state):
+    pu = xa_bor_uniq_only(pu0)
+    return xa_cc_copy_binds_u(fname, params, pu, enss, body, results, state)
+
+# Worker of `xa-cc-copy-binds` over the owned (`!T`) slots only: a `&` borrow parameter is never mutated by its
+# callee, so a postcondition reading it needs no pre-state copy.
+def xa_cc_copy_binds_u(fname, params, pu, enss, body, results, state):
     if (pu is None):
         return None
     else:
@@ -1418,6 +1424,7 @@ def xa_mac_validate_fields(fields, pfx, ctx, seen):
             raise RuntimeError((pfx + (": invalid field specification in " + ctx)))
         else:
             fnm = string_downcase(str((head(sp) if pairp(sp) else sp)))
+            _b = (xa_bor_chk_not_here(nth(1, sp)) if pairp(sp) else True)
             if (not (xa_sb_has_p(fnm, seen) is None)):
                 raise RuntimeError((pfx + (": duplicate field name " + (fnm + (" in " + ctx)))))
             else:
@@ -1471,6 +1478,7 @@ def xa_chk_user_type_name(nm, pfx):
     if (al_equal(al_len(nm), 0) or al_equal(al_at(nm, 0), 33) or al_truthy(xa_builtin_type_name_p(nm))):
         raise RuntimeError((pfx + (": cannot redefine builtin type " + nm)))
     else:
+        _b = xa_bor_chk_type_name(nm)
         return xa_rec_chk_decl_name(nm)
 
 # Recognizes builtin names used in compiler-generated struct/ADT helpers that must switch to `__xa_b_*` if shadowed.

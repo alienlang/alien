@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 65 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -189,7 +189,7 @@ export function xaGtypEvalHoBiCore(hn: unknown, argc: unknown, args_orig: unknow
     const ub = ["uv", (gid + 1n)];
     const fexp = ["fn", [ua], ub];
     const cexp = ["g", ctor, [ua]];
-    const dyn1 = cons(head(dyn), (gid + 2n));
+    const dyn1 = xaGtypHoHetChk(hn, nth(1n, arg_vals), state, cons(head(dyn), (gid + 2n)));
     const dyn2 = xaGtypChkArgPairs(hn, arg_vals, [fexp, cexp], state, dyn1);
     const _sl = xaGtypChkStrictLamArgs(args_orig, [fexp, cexp], state, dyn2);
     const dyn3 = xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, [fexp, cexp], env, state, dyn2);
@@ -208,7 +208,7 @@ export function xaGtypEvalHoBiCore(hn: unknown, argc: unknown, args_orig: unknow
     const uret = ["uv", (gid + 3n)];
     const fexp = ["fn", [ua], ub];
     const cexp = ["fn", [uacc, ub], uret];
-    const dyn0 = cons(head(dyn), (gid + 4n));
+    const dyn0 = xaGtypHoHetChk(hn, nth(3n, arg_vals), state, cons(head(dyn), (gid + 4n)));
     const txs = xaGtypVnUnindex(xaGtypDeref(nth(3n, arg_vals), head(dyn0)));
     const dyn1 = ((al_equal(txs, "i64-vec") || al_equal(txs, "i32-vec") || al_equal(txs, "u8-vec")) ? xaGtypChkArgPairs(hn, ["i64"], [ua], state, dyn0) : ((al_equal(txs, "f64-vec") || al_equal(txs, "f32-vec")) ? xaGtypChkArgPairs(hn, ["f64"], [ua], state, dyn0) : (((txs === null) || (pairp(txs) && al_equal(head(txs), "uv"))) ? cons(xaGtypAbsorbUnkDeep(ua, head(dyn0)), tail(dyn0)) : dyn0)));
     const xexp = ((al_equal(txs, "vec") ||
@@ -275,6 +275,19 @@ export function xaGtypEvalHoBiCore(hn: unknown, argc: unknown, args_orig: unknow
     }
   } else {
     return null;
+  }
+}
+
+/**
+ * Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3) as the collection of a
+ * higher-order builtin, whose callback would receive its elements as `any` (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
+ */
+export function xaGtypHoHetChk(hn: unknown, tc: unknown, state: unknown, dyn: unknown): unknown {
+  const d = xaGtypDeref(tc, head(dyn));
+  if ((pairp(d) && al_equal(head(d), "h") && (xaGtypHetElems(d) === null))) {
+    return tail(xaGtypVecrefNegChk(hn, d, null, state, cons(null, dyn)));
+  } else {
+    return dyn;
   }
 }
 

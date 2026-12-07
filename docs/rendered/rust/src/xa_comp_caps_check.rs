@@ -700,9 +700,13 @@ pub fn xa_uq_consume_to_uniq(val: Val, want: Val, msg: Val, env: Val, dead: Val)
 }
 
 /// Joins uniqueness ownership results across control-flow branches: preserves `'ufresh` only when both
-/// reachable branches yield the same `!T`.
+/// reachable branches yield the same `!T`; a borrowed (`ubor`) arm makes the whole join borrowed.
 pub fn xa_uq_join_vals(v1: Val, v2: Val) -> Val {
-    if al_eq(v1, sym("err")) {
+    if al_truthy(&(xa_bor_val_p(v1))) {
+        v1
+    } else if al_truthy(&(xa_bor_val_p(v2))) {
+        v2
+    } else if al_eq(v1, sym("err")) {
         v2
     } else if al_eq(v2, sym("err")) {
         v1
@@ -881,7 +885,7 @@ pub fn xa_uq_eval_ro_upd(hn: Val, args: Val, tidx: Val, env: Val, dead: Val, uid
     let targ = nth(tidx, args);
     let bs = xa_uq_collect_ro_borrows(ro, env, None);
     let k3 = (if bs.is_none() { kstk } else { cons(vec![sym("chk-borrows"), bs], kstk) });
-    let k2 = cons(vec![sym("ro-upd-done"), env, xa_air_l_ro_upd_base(hn)], k3);
+    let k2 = cons(vec![sym("ro-upd-done"), env, xa_air_l_ro_upd_base(hn), hn], k3);
     xa_uq_eval_ro_args_loop(ro, env, dead, uid, cons(vec![sym("ro-upd-target"), targ, env], k2), state)
 }
 
@@ -941,8 +945,12 @@ pub fn xa_uq_sym_readable_ent(nm: Val, borrow_p: Val, env: Val, dead: Val) -> Va
     } else {
         let ent = tail(hit);
         let ubase = nth(0, ent);
-        if ubase.is_none() {
-            sym("shared")
+        if (ubase.is_none() || al_truthy(&(xa_bor_slot_p(ubase)))) {
+            if ubase.is_none() {
+                sym("shared")
+            } else {
+                xa_bor_read(nm, ubase, nth(3, ent), borrow_p, env)
+            }
         } else {
             let vbld = nth(1, ent);
             let vbad = nth(2, ent);
@@ -964,11 +972,12 @@ pub fn xa_uq_sym_readable_ent(nm: Val, borrow_p: Val, env: Val, dead: Val) -> Va
     }
 }
 
-/// Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter.
+/// Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter (a base string; a
+/// `(bor . base)` borrow slot never counts, so a borrowing function stays first-class and host-callable).
 pub fn xa_uq_any_nonnull_p(xs: Val) -> Val {
     if xs.is_none() {
         None
-    } else if head(xs).is_none().is_none() {
+    } else if stringp(head(xs)) {
         true
     } else {
         xa_uq_any_nonnull_p(tail(xs))
@@ -1186,9 +1195,9 @@ pub fn xa_uq_eval_form(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
         xa_uq_cont(sym("shared"), dead, uid, kstk, state)
     } else if ((hn == "catch-return") || (hn == "return-val") || (hn == "values")) {
         if (hn == "return-val") {
-            xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons(vec![sym("ret-err")], kstk), state)
+            xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons(vec![sym("ret-err")], kstk), state)
         } else {
-            xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons(vec![sym("drop-shared"), env], kstk), state)
+            xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons(vec![sym("drop-shared"), env], kstk), state)
         }
     } else {
         xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state)
@@ -1316,29 +1325,32 @@ pub fn xa_uq_eval_setq(args: Val, env: Val, dead: Val, uid: Val, kstk: Val, stat
             let hit = xa_avl_get(vn, xa_uq_env_vars(env));
             if ((xa_uq_env_adepth(env) > 0) && (hit.is_none() || (nth(2, tail(hit)) < xa_uq_env_adepth(env)))) {
                 panic!("{}", "with-arena forbids mutating outer/global state");
+            } else if ((!hit.is_none()) && al_truthy(&(xa_bor_slot_p(nth(0, tail(hit)))))) {
+                xa_bor_err_slot(vn, nth(0, tail(hit)), "be assigned")
             } else if ((!hit.is_none()) && (!(nth(0, tail(hit))).is_none())) {
                 panic!("{}", concat("Uniqueness error: cannot assign to unique variable ", vn));
             } else if pairp(tail(args)) {
-                xa_uq_eval(nth(1, args), None, env, dead, uid, cons(vec![sym("drop-shared"), env], kstk), state)
+                xa_uq_eval(nth(1, args), None, env, dead, uid, cons(vec![sym("drop-shared"), env, sym("setq")], kstk), state)
             } else {
                 xa_uq_cont(sym("shared"), dead, uid, kstk, state)
             }
         } else if pairp(tail(args)) {
-            xa_uq_eval(nth(1, args), None, env, dead, uid, cons(vec![sym("drop-shared"), env], kstk), state)
+            xa_uq_eval(nth(1, args), None, env, dead, uid, cons(vec![sym("drop-shared"), env, sym("setq")], kstk), state)
         } else {
             xa_uq_cont(sym("shared"), dead, uid, kstk, state)
         }
     }
 }
 
-/// Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`.
+/// Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`;
+/// a bare symbol lent to a `&` borrow slot is read in borrow mode, so a lent `!T` variable stays owned.
 pub fn xa_uq_eval_fn_args(args: Val, idx: Val, pu: Val, fname: Val, env: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
     if args.is_none() {
         xa_uq_cont(sym("shared"), dead, uid, kstk, state)
     } else {
         let pt = (if pu.is_none() { None } else { head(pu) });
         let rpu = (if pu.is_none() { None } else { tail(pu) });
-        xa_uq_eval(head(args), None, env, dead, uid, cons(vec![sym("call-arg"), pt, tail(args), (idx + 1), rpu, fname, env], kstk), state)
+        xa_uq_eval(head(args), (if al_truthy(&(xa_bor_slot_p(pt))) { symbolp(head(args)) } else { None }), env, dead, uid, cons(vec![sym("call-arg"), pt, tail(args), (idx + 1), rpu, fname, env], kstk), state)
     }
 }
 
@@ -1396,15 +1408,15 @@ pub fn xa_uq_eval_ro_args(args: Val, env: Val, dead: Val, uid: Val, kstk: Val, s
 /// read-only borrows, updaters, and fresh constructors.
 pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
     if (hn == "__xa_par_vec") {
-        xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons(vec![sym("ret-fresh"), "vec"], kstk), state)
+        xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons(vec![sym("ret-fresh"), "vec"], kstk), state)
     } else if (hn == "__xa_par_ref") {
         if (xa_list_len(args) == 2) {
             xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)
         } else {
-            xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons(vec![sym("ret-shared")], kstk), state)
+            xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons(vec![sym("ret-shared")], kstk), state)
         }
     } else if ((hn == "__xa_par_run") || (hn == "__xa_future")) {
-        xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons(vec![sym("ret-shared")], kstk), state)
+        xa_uq_eval_fn_args(args, 0, None, hn, env, dead, uid, cons(vec![sym("ret-shared")], kstk), state)
     } else {
         let is_bi = xa_bi_alias_p(hn);
         let bhn = (if al_truthy(&(is_bi)) { xa_bi_name(hn) } else { hn });
@@ -1412,7 +1424,7 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
         let funs = nth(0, state);
         if (is_bi.is_none() && (!(xa_sb_has_p(hn, vars)).is_none())) {
             let _chk = xa_uq_sym_readable_ent(hn, None, env, dead);
-            xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons(vec![sym("ret-shared")], kstk), state)
+            xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons(vec![sym("ret-shared")], kstk), state)
         } else {
             let stypes = xa_nth_safe(4, state);
             if (((bhn == "map-get-or") || (bhn == "get-or") || (bhn == "vec-get-or")) &&
@@ -1443,15 +1455,17 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                     let uhit = xa_uq_utbl_get(hn, utbl);
                     let pu = (if (uhit.is_none() || tail(uhit).is_none()) { None } else { head(tail(uhit)) });
                     let ru = (if (uhit.is_none() || tail(uhit).is_none()) { None } else { tail(tail(uhit)) });
-                    xa_uq_eval_fn_args(args, 0, pu, hn, env, dead, uid, cons(vec![sym("ret-fn"), ru], kstk), state)
+                    let bs = xa_bor_collect_lent(args, pu, env, None);
+                    let k1 = cons(vec![sym("ret-fn"), ru], kstk);
+                    xa_uq_eval_fn_args(args, 0, pu, hn, env, dead, uid, (if bs.is_none() { k1 } else { cons(vec![sym("chk-borrows"), bs], k1) }), state)
                 } else {
                     let argc = xa_list_len(args);
                     if ((bhn == "error") || (bhn == "__xa_contract_fail")) {
-                        xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons(vec![sym("ret-err")], kstk), state)
+                        xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons(vec![sym("ret-err")], kstk), state)
                     } else if ((argc == 2) && (bhn == "vec-make")) {
-                        xa_uq_eval_fn_args(vec![head(args)], 0, None, None, env, dead, uid, cons(vec![sym("vmk-init"), nth(1, args), env], kstk), state)
+                        xa_uq_eval_fn_args(vec![head(args)], 0, None, bhn, env, dead, uid, cons(vec![sym("vmk-init"), nth(1, args), env], kstk), state)
                     } else if al_truthy(&(xa_uq_apply_vec_p(bhn, args, env, state))) {
-                        xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons(vec![sym("ret-fresh"), "vec"], kstk), state)
+                        xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons(vec![sym("ret-fresh"), "vec"], kstk), state)
                     } else if (((argc == 1) && al_truthy(&(xa_uq_ro_1arg_p(bhn)))) ||
                         ((argc == 2) && al_truthy(&(xa_uq_ro_2arg_p(bhn)))) ||
                         ((argc == 3) &&
@@ -1472,7 +1486,7 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                                 if al_truthy(&(xa_uq_fresh_ro_p(bhn, argc))) {
                                     xa_uq_eval_ro_args(args, env, dead, uid, cons(vec![sym("ret-fresh"), fprod], kstk), state)
                                 } else {
-                                    xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons(vec![sym("ret-fresh"), fprod], kstk), state)
+                                    xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons(vec![sym("ret-fresh"), fprod], kstk), state)
                                 }
                             } else {
                                 let _qchk = if (((bhn == "funcall") || (bhn == "apply")) && pairp(args)) {
@@ -1480,7 +1494,7 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                                 } else {
                                     true
                                 };
-                                xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons(vec![sym("ret-shared")], kstk), state)
+                                xa_uq_eval_fn_args(args, 0, None, bhn, env, dead, uid, cons(vec![sym("ret-shared")], kstk), state)
                             }
                         }
                     }
@@ -1576,6 +1590,8 @@ pub fn xa_uq_cont_vmk(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Va
         let c = xa_uq_consume_any(val, nth(2, fr), dead, nth(3, state));
         let plain = xa_uq_plain_fresh_call_p(nth(1, fr), nth(2, fr), state);
         xa_uq_eval(nth(1, fr), None, nth(2, fr), tail(c), uid, cons(vec![sym("vmk-chk"), nth(2, fr), plain], rem), state)
+    } else if al_truthy(&(xa_bor_val_p(val))) {
+        xa_bor_err(val, "be stored in vec-make")
     } else if (pairp(val) &&
         (al_eq(head(val), sym("uvar")) || (al_eq(head(val), sym("ufresh")) && (nth(2, fr)).is_none()))) {
         panic!("{}", concat("Uniqueness error: vec-make cannot replicate unique value !", concat((nth(1, val)).to_string(), " into every slot")));
@@ -1592,10 +1608,15 @@ pub fn xa_uq_eval_upd(hn: Val, args: Val, argc: Val, tidx: Val, env: Val, dead: 
     if symbolp(targ) {
         let _fchk = xa_uq_chk_fn_val(targ, env, state);
         let _alive = xa_uq_sym_readable_ent(targ.to_string(), None, env, dead);
+        let _bchk = if al_truthy(&(xa_bor_val_p(_alive))) {
+            xa_bor_err(_alive, concat("be updated by ", hn))
+        } else {
+            true
+        };
         if (hn == "f64-vec-axpy") {
             xa_uq_eval(nth(0, args), None, env, dead, uid, cons(vec![sym("upd-sym-axpy"), targ, nth(1, args), env], kstk), state)
         } else {
-            xa_uq_eval_fn_args(tail(args), 0, None, None, env, dead, uid, cons(vec![sym("upd-sym-finish"), hn, targ, env], kstk), state)
+            xa_uq_eval_fn_args(tail(args), 0, None, hn, env, dead, uid, cons(vec![sym("upd-sym-finish"), hn, targ, env], kstk), state)
         }
     } else if (hn == "f64-vec-axpy") {
         xa_uq_eval(nth(0, args), None, env, dead, uid, cons(vec![sym("upd-cmpd-axpy"), nth(1, args), nth(2, args), env], kstk), state)
@@ -1619,6 +1640,11 @@ pub fn xa_uq_cont(val: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
         } else if al_eq(kind, sym("uniq-cast")) {
             let ubase = nth(1, fr);
             let msg = concat("Uniqueness error: non-unique value bound to !", ubase);
+            let _bchk = if al_truthy(&(xa_bor_val_p(val))) {
+                xa_bor_err(val, concat("be bound to the unique binder ", xa_bor_cast_binder(rem)))
+            } else {
+                true
+            };
             let c = xa_uq_consume_to_uniq(val, ubase, msg, nth(2, fr), dead);
             xa_uq_cont(head(c), tail(c), uid, rem, state)
         } else if al_eq(kind, sym("let-bnd")) {
@@ -1632,7 +1658,7 @@ pub fn xa_uq_cont(val: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
             let rhs = nth(1, b0);
             let isuniq = (pairp(rhs) && (symbolp(head(rhs)) && (head(rhs).to_string() == "__xa_uniq")));
             let ubase = (if al_truthy(&(isuniq)) { head(tail(rhs)) } else { None });
-            let ndone = cons(vec![vn, ubase], done);
+            let ndone = cons(vec![vn, (if al_truthy(&(xa_bor_val_p(val))) { xa_bor_alias_slot(val) } else { ubase })], done);
             if btodo.is_none() {
                 let pr = xa_uq_bind_let_list(reverse(ndone), xa_uq_env_vars(env), xa_uq_env_ldepth(env), xa_uq_env_adepth(env), uid);
                 xa_uq_eval_seq(body, xa_uq_env_set_vars(env, head(pr)), tail(c), tail(pr), rem, state)
@@ -1653,14 +1679,30 @@ pub fn xa_uq_cont(val: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
             } else {
                 None
             };
-            let ent = vec![ubase, xa_uq_env_ldepth(env), xa_uq_env_adepth(env), uid];
+            let ent = vec![
+                (if al_truthy(&(xa_bor_val_p(val))) { xa_bor_alias_slot(val) } else { ubase }),
+                xa_uq_env_ldepth(env),
+                xa_uq_env_adepth(env),
+                uid
+            ];
             let nenv = xa_uq_env_set_vars(env, xa_avl_put(vn, ent, xa_uq_env_vars(env)));
             xa_uq_eval_letstar(btodo, body, nenv, tail(c), (uid + 1), rem, state)
         } else if al_eq(kind, sym("mvlet")) {
             let env = nth(3, fr);
             let c = xa_uq_consume_any(val, env, dead, nth(3, state));
             let pnames = xa_pure_param_names(nth(1, fr), None);
-            let pr = xa_uq_bind_shared_list(pnames, xa_uq_env_vars(env), xa_uq_env_ldepth(env), xa_uq_env_adepth(env), uid);
+            let pr = if al_truthy(&(xa_bor_val_p(val))) {
+                xa_bor_bind_alias_list(
+                    pnames,
+                    xa_uq_env_vars(env),
+                    xa_uq_env_ldepth(env),
+                    xa_uq_env_adepth(env),
+                    uid,
+                    xa_bor_alias_slot(val)
+                )
+            } else {
+                xa_uq_bind_shared_list(pnames, xa_uq_env_vars(env), xa_uq_env_ldepth(env), xa_uq_env_adepth(env), uid)
+            };
             xa_uq_eval_seq(nth(2, fr), xa_uq_env_set_vars(env, head(pr)), tail(c), tail(pr), rem, state)
         } else if al_eq(kind, sym("lambda-done")) {
             xa_uq_cont(sym("shared"), dead, uid, rem, state)
@@ -1670,7 +1712,7 @@ pub fn xa_uq_cont(val: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
             xa_uq_eval_seq(nth(1, fr), wenv, tail(c), uid, cons(vec![sym("drop-shared"), wenv], rem), state)
         } else if al_eq(kind, sym("drop-shared")) {
             let c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state));
-            xa_uq_cont(sym("shared"), tail(c), uid, rem, state)
+            xa_uq_cont(xa_bor_drop(val, xa_nth_safe(2, fr)), tail(c), uid, rem, state)
         } else {
             xa_uq_cont2(kind, fr, val, dead, uid, rem, state)
         }
@@ -1719,7 +1761,7 @@ pub fn xa_uq_cont2(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, 
             xa_uq_eval_seq(tail(cl), env, ntdead, uid, cons(vec![sym("cond-arm"), rest, isdef, ntdead, rootuids, accdead, accval, env], rem), state)
         } else {
             let naccdead = (if accdead.is_none() { ntdead } else { xa_uq_dead_join(tail(ntdead), rootuids, accdead) });
-            let naccval = (if accdead.is_none() { sym("shared") } else { xa_uq_join_vals(accval, sym("shared")) });
+            let naccval = (if accdead.is_none() { xa_bor_tv(val) } else { xa_uq_join_vals(accval, xa_bor_tv(val)) });
             xa_uq_eval_cond(rest, env, ntdead, rootuids, naccdead, naccval, uid, rem, state)
         }
     } else if al_eq(kind, sym("cond-arm")) {
@@ -1774,10 +1816,19 @@ pub fn xa_uq_cont3(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, 
         } else {
             xa_uq_consume_any(val, env, dead, nth(3, state))
         };
-        if tail(rest).is_none() {
-            xa_uq_eval(head(rest), borrow_p, env, tail(c), uid, (if al_truthy(&(borrow_p)) { rem } else { cons(vec![sym("drop-shared"), env], rem) }), state)
+        let rem2 = if (isand.is_none() && al_truthy(&(xa_bor_val_p(val)))) {
+            cons(vec![sym("bor-join"), val], rem)
         } else {
-            xa_uq_eval_andor(isand, rest, borrow_p, env, tail(c), uid, rem, state)
+            rem
+        };
+        if tail(rest).is_none() {
+            xa_uq_eval(head(rest), borrow_p, env, tail(c), uid, if al_truthy(&(borrow_p)) {
+                rem2
+            } else {
+                cons(vec![sym("drop-shared"), env, sym("andor")], rem2)
+            }, state)
+        } else {
+            xa_uq_eval_andor(isand, rest, borrow_p, env, tail(c), uid, rem2, state)
         }
     } else if al_eq(kind, sym("call-arg")) {
         let pt = nth(1, fr);
@@ -1786,7 +1837,8 @@ pub fn xa_uq_cont3(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, 
         let rpu = nth(4, fr);
         let fname = nth(5, fr);
         let env = nth(6, fr);
-        let c = if pt.is_none() {
+        let _bchk = (if al_truthy(&(xa_bor_val_p(val))) { xa_bor_call_arg(val, pt, idx, fname) } else { true });
+        let c = if (pt.is_none() || al_truthy(&(xa_bor_slot_p(pt)))) {
             xa_uq_consume_any(val, env, dead, nth(3, state))
         } else {
             {
@@ -1810,11 +1862,18 @@ pub fn xa_uq_cont3(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, 
     } else if al_eq(kind, sym("ro-upd-target")) {
         xa_uq_eval(nth(1, fr), None, nth(2, fr), dead, uid, rem, state)
     } else if al_eq(kind, sym("ro-upd-done")) {
+        let _bchk = if al_truthy(&(xa_bor_val_p(val))) {
+            xa_bor_err(val, concat("be updated by ", nth(3, fr)))
+        } else {
+            true
+        };
         let c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state));
         let wasu = (pairp(head(c)) && al_eq(head(head(c)), sym("ufresh")));
         xa_uq_cont((if al_truthy(&(wasu)) { vec![sym("ufresh"), nth(2, fr)] } else { sym("shared") }), tail(c), uid, rem, state)
     } else if al_eq(kind, sym("ret-shared")) {
         xa_uq_cont(sym("shared"), dead, uid, rem, state)
+    } else if al_eq(kind, sym("bor-join")) {
+        xa_uq_cont(xa_uq_join_vals(nth(1, fr), val), dead, uid, rem, state)
     } else if al_eq(kind, sym("ret-err")) {
         xa_uq_cont(sym("err"), dead, uid, rem, state)
     } else if al_eq(kind, sym("ret-fresh")) {
@@ -1871,11 +1930,21 @@ pub fn xa_uq_cont4(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, 
         xa_uq_eval(nth(1, fr), None, env, tail(c), uid, (if bs.is_none() { k3 } else { cons(vec![sym("chk-borrows"), bs], k3) }), state)
     } else if al_eq(kind, sym("upd-cmpd-axpy3")) {
         let c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state));
+        let _bchk = if al_truthy(&(xa_bor_val_p(val))) {
+            xa_bor_err(val, "be updated by f64-vec-axpy")
+        } else {
+            true
+        };
         xa_uq_cont(vec![sym("ufresh"), "f64-vec"], tail(c), uid, rem, state)
     } else if al_eq(kind, sym("upd-cmpd-target")) {
         let hn = nth(1, fr);
         let rest = nth(2, fr);
         let env = nth(3, fr);
+        let _bchk = if al_truthy(&(xa_bor_val_p(val))) {
+            xa_bor_err(val, concat("be updated by ", hn))
+        } else {
+            true
+        };
         let c = xa_uq_consume_any(val, env, dead, nth(3, state));
         let v0 = head(c);
         let resbase = if (pairp(v0) && al_eq(head(v0), sym("ufresh"))) {
@@ -1883,7 +1952,7 @@ pub fn xa_uq_cont4(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, 
         } else {
             None
         };
-        xa_uq_eval_fn_args(rest, 0, None, None, env, tail(c), uid, cons(vec![sym("upd-cmpd-done"), resbase], rem), state)
+        xa_uq_eval_fn_args(rest, 0, None, hn, env, tail(c), uid, cons(vec![sym("upd-cmpd-done"), resbase], rem), state)
     } else if (al_eq(kind, sym("vmk-init")) || al_eq(kind, sym("vmk-chk"))) {
         xa_uq_cont_vmk(kind, fr, val, dead, uid, rem, state)
     } else {
@@ -2074,9 +2143,14 @@ pub fn xa_uq_check_funs_fast(names: Val, funs: Val, utbl: Val, globs: Val, stype
             if need.is_none() {
                 xa_uq_check_funs_fast(tail(names), funs, utbl, globs, stypes, saw_hasu, hasu_map, upset)
             } else {
-                let bp = xa_uq_bind_params(params, pu, None, 1);
+                let bp = xa_uq_bind_params(params, xa_bor_env_pu(pu, fn_, None), None, 1);
                 let env0 = vec![head(bp), 0, 0, 0];
                 let res = xa_uq_eval_seq(body, env0, cons(None, None), tail(bp), None, vec![funs, utbl, globs, fn_, stypes]);
+                let _bret = if al_truthy(&(xa_bor_val_p(nth(0, res)))) {
+                    xa_bor_err(nth(0, res), "be returned")
+                } else {
+                    true
+                };
                 let _rchk = if ru.is_none() {
                     true
                 } else {
@@ -2194,7 +2268,8 @@ pub fn xa_uq_build_tbl(funs: Val, utbl: Val, globs: Val) -> Val {
     if (globs.is_none() || al_truthy(&(xa_sb_has_p(" ?no_xu", utbl)))) {
         utbl
     } else {
-        xa_uq_build_tbl_loop(map_keys(globs), globs, funs, utbl)
+        let ks = map_keys(globs);
+        xa_bor_build_ext(ks, globs, funs, utbl, xa_uq_build_tbl_loop(ks, globs, funs, utbl))
     }
 }
 

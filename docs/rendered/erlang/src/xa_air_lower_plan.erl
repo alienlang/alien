@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 154 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 156 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_return/5, xa_air_l_jump_result/5, xa_air_l_open_join_return/5, xa_air_l_res_to_vars/3, xa_air_l_pure_clo_ok_p/1, xa_air_l_clo_call_attrs/1, xa_air_l_is_case_default_p/1, xa_air_l_is_cond_default_p/3, xa_air_l_unwind_arenas_loop/3, xa_air_l_eval_seq/6, xa_air_l_cond_fixnum_and_sym/1, xa_air_l_cond_ref_sym/3, xa_air_l_known_opt_kind/3, xa_air_l_eval_cond/8, xa_air_l_eval_cond_at/8, xa_air_l_eval_cond_body/9, xa_air_l_cond_let_ok_p/3, xa_air_l_cond_let_binds_ok_p/2, xa_air_l_eval_cond_let/9, xa_air_l_eval_case_keys/7, xa_air_l_step_case_clause/9, xa_air_l_step_cond_clause/8, xa_air_l_ffi_inline_p/1, xa_air_l_emit_ffi_addr_ptr/1, xa_air_l_emit_ffi_addr_guard/5, xa_air_l_emit_ffi_val_guard/4, xa_air_l_emit_ffi_cold_join/5, xa_air_l_emit_ffi_scalar/3, xa_air_l_retguard_fact/1, xa_air_l_emit_call1/4, xa_air_l_sacc_key/1, xa_air_l_sacc_note/3, xa_air_l_sacc_proven_p/4, xa_air_l_sacc_refine_field/3, xa_air_l_sacc_load/3, xa_air_l_emit_sacc_proven/4, xa_air_l_emit_sacc_checked/7, xa_air_l_emit_sacc_inline/4, xa_air_l_finish_args/6, xa_air_l_eval_args_last/7, xa_air_l_eval_args/6, xa_air_l_direct_callee_sym_p/3, xa_air_l_direct_callee_p/3, xa_air_l_arity_err/4, xa_air_l_plan_builtin_opts/8, xa_air_l_plan_builtin/7, xa_air_l_plan_call_opts/8, xa_air_l_plan_call/7, xa_air_l_eval_thread_step/7, xa_air_l_push_list_items/4, xa_air_l_push_cond_scan/2, xa_air_l_push_case_scan/2, xa_air_l_scan_setq_loop/2, xa_air_l_scan_setq_names/1, xa_air_l_push_bound_all/3, xa_air_l_push_let_bnd/4, xa_air_l_push_cond_bnd/3, xa_air_l_push_case_bnd/3, xa_air_l_collect_mkeys_loop/4, xa_air_l_union_mkeys_loop/3, xa_air_l_collect_setq_mkeys/3, xa_air_l_push_thread_bnd/3, xa_air_l_free_vars_loop/5, xa_air_l_seed_param_env_mut/5, xa_air_l_bind_body_params_mut/5, xa_air_l_emit_lam_caps_loop/5, xa_air_l_fresh_lam_name/3, xa_air_l_cap_vars_loop/2, xa_air_l_extract_lam_ret/1, xa_air_l_lower_lambda/4, xa_air_l_unbox_f64_loop/3, xa_air_l_store_raw_fields/5, xa_air_l_unwrap_tag_sym/1, xa_air_l_emit_raw_f64_struct/3, xa_air_l_unbox_i64_loop/3, xa_air_l_emit_raw_i64_struct/3, xa_air_l_emit_raw_known_f64_ref/3, xa_air_l_emit_raw_known_i64_ref/3, xa_air_l_known_raw_struct_nf/4, xa_air_l_known_struct_map/3, xa_air_l_uniq_param_map/3, xa_air_l_uniq_walk/4, xa_air_l_uniq_step/4, xa_air_l_uniq_sym_sh/4, xa_air_l_uniq_form_step/5, xa_air_l_uniq_bi_step/6, xa_air_l_uniq_cond_arms/5, xa_air_l_uniq_catch_all_p/4, xa_air_l_uniq_case_arms/3, xa_air_l_uniq_let_arm/3, xa_air_l_uniq_let_shadow/3, xa_air_l_uniq_init_kind/1, xa_air_l_uniq_last/1, xa_air_l_emit_raw_checked_ref/4, xa_air_l_symcase_ascii_p/3, xa_air_l_symcase_byte_at/2, xa_air_l_symcase_key/3, xa_air_l_symcase_key3/4, xa_air_l_symcase_cands_loop/3, xa_air_l_symcase_clamp_cands_loop/3, xa_air_l_symcase_take/3, xa_air_l_symcase_pair_keys/5, xa_air_l_symcase_pair_keys3/6, xa_air_l_symcase_find_sels2/4, xa_air_l_symcase_find_sels1/3, xa_air_l_symcase_find_sels3/4, xa_air_l_symcase_find_sels/3, xa_air_l_symcase_next_pow2/2, xa_air_l_symcase_try_slots/5, xa_air_l_symcase_try_shifts/4, xa_air_l_symcase_try_mults/4, xa_air_l_symcase_try_ms/4, xa_air_l_symcase_solve/4, xa_air_l_symcase_prefix_slots/3, xa_air_l_symcase_prefix/2, xa_air_l_case_scan_keys/4, xa_air_l_case_scan_clauses/4, xa_air_l_case_filter_rem/4, xa_air_l_case_plan/1, xa_air_l_case_alloc_arms/4, xa_air_l_symcase_emit_byte/5, xa_air_l_symcase_emit_key/7, xa_air_l_symcase_build_slots/9, xa_air_l_symcase_emit_slot_blks/4, xa_air_l_symcase_emit_nonphf/5, xa_air_l_symcase_prefix_arms/8, xa_air_l_symcase_prefix_checks/5, xa_air_l_symcase_emit_prefix/7, xa_air_l_symcase_emit/6, xa_air_l_symcase_emit_phf/7, xa_air_l_case_fx_runs/2, xa_air_l_case_fx_merge/3, xa_air_l_case_fx_merge_pass/2, xa_air_l_case_fx_sort_loop/1, xa_air_l_case_fx_mk_arms/4, xa_air_l_case_fx_emit_bst/6, xa_air_l_case_fx_emit/7, xa_air_l_case_emit_rem_test/3, xa_air_l_case_emit_rem_chain/5, xa_air_l_step_sw_arm/10, xa_air_l_emit_case_plan/7, xa_air_l_emit_sb2_test/1, xa_air_l_emit_ffi_sb_gate/1, xa_air_l_emit_sb2_br/2]).
+-export([xa_air_l_return/5, xa_air_l_jump_result/5, xa_air_l_open_join_return/5, xa_air_l_res_to_vars/3, xa_air_l_pure_clo_ok_p/1, xa_air_l_clo_call_attrs/1, xa_air_l_is_case_default_p/1, xa_air_l_is_cond_default_p/3, xa_air_l_unwind_arenas_loop/3, xa_air_l_eval_seq/6, xa_air_l_cond_fixnum_and_sym/1, xa_air_l_cond_ref_sym/3, xa_air_l_known_opt_kind/3, xa_air_l_eval_cond/8, xa_air_l_eval_cond_at/8, xa_air_l_eval_cond_body/9, xa_air_l_cond_let_ok_p/3, xa_air_l_cond_let_binds_ok_p/2, xa_air_l_eval_cond_let/9, xa_air_l_eval_case_keys/7, xa_air_l_step_case_clause/9, xa_air_l_step_cond_clause/8, xa_air_l_ffi_inline_p/1, xa_air_l_emit_ffi_addr_ptr/1, xa_air_l_emit_ffi_addr_guard/5, xa_air_l_emit_ffi_val_guard/4, xa_air_l_emit_ffi_cold_join/5, xa_air_l_emit_ffi_scalar/3, xa_air_l_retguard_fact/1, xa_air_l_emit_call1/4, xa_air_l_sacc_key/1, xa_air_l_sacc_note/3, xa_air_l_sacc_proven_p/4, xa_air_l_sacc_refine_field/3, xa_air_l_sacc_load/3, xa_air_l_emit_sacc_proven/4, xa_air_l_emit_sacc_checked/7, xa_air_l_emit_sacc_inline/4, xa_air_l_finish_args/6, xa_air_l_eval_args_last/7, xa_air_l_eval_args/6, xa_air_l_direct_callee_sym_p/3, xa_air_l_direct_callee_p/3, xa_air_l_arity_err/4, xa_air_l_plan_builtin_opts/8, xa_air_l_plan_builtin/7, xa_air_l_plan_call_opts/8, xa_air_l_plan_call/7, xa_air_l_eval_thread_step/7, xa_air_l_push_list_items/4, xa_air_l_push_cond_scan/2, xa_air_l_push_case_scan/2, xa_air_l_scan_setq_loop/2, xa_air_l_scan_setq_names/1, xa_air_l_push_bound_all/3, xa_air_l_push_let_bnd/4, xa_air_l_push_cond_bnd/3, xa_air_l_push_case_bnd/3, xa_air_l_collect_mkeys_loop/4, xa_air_l_union_mkeys_loop/3, xa_air_l_collect_setq_mkeys/3, xa_air_l_push_thread_bnd/3, xa_air_l_free_vars_loop/5, xa_air_l_seed_param_env_mut/5, xa_air_l_bind_body_params_mut/5, xa_air_l_emit_lam_caps_loop/5, xa_air_l_fresh_lam_name/3, xa_air_l_cap_vars_loop/2, xa_air_l_extract_lam_ret/1, xa_air_l_lower_lambda/4, xa_air_l_unbox_f64_loop/3, xa_air_l_store_raw_fields/5, xa_air_l_unwrap_tag_sym/1, xa_air_l_emit_raw_f64_struct/3, xa_air_l_unbox_i64_loop/3, xa_air_l_emit_raw_i64_struct/3, xa_air_l_emit_raw_known_f64_ref/3, xa_air_l_emit_raw_known_i64_ref/3, xa_air_l_known_raw_struct_nf/4, xa_air_l_known_struct_map/3, xa_air_l_uniq_param_map/3, xa_air_l_uniq_walk/4, xa_air_l_uniq_step/4, xa_air_l_uniq_sym_sh/4, xa_air_l_uniq_form_step/5, xa_air_l_uniq_bi_step/6, xa_air_l_uniq_cond_arms/5, xa_air_l_uniq_catch_all_p/4, xa_air_l_uniq_case_arms/3, xa_air_l_uniq_let_arm/3, xa_air_l_uniq_mvlet_arm/2, xa_air_l_uniq_plain_shadow/2, xa_air_l_uniq_let_shadow/3, xa_air_l_uniq_init_kind/1, xa_air_l_uniq_last/1, xa_air_l_emit_raw_checked_ref/4, xa_air_l_symcase_ascii_p/3, xa_air_l_symcase_byte_at/2, xa_air_l_symcase_key/3, xa_air_l_symcase_key3/4, xa_air_l_symcase_cands_loop/3, xa_air_l_symcase_clamp_cands_loop/3, xa_air_l_symcase_take/3, xa_air_l_symcase_pair_keys/5, xa_air_l_symcase_pair_keys3/6, xa_air_l_symcase_find_sels2/4, xa_air_l_symcase_find_sels1/3, xa_air_l_symcase_find_sels3/4, xa_air_l_symcase_find_sels/3, xa_air_l_symcase_next_pow2/2, xa_air_l_symcase_try_slots/5, xa_air_l_symcase_try_shifts/4, xa_air_l_symcase_try_mults/4, xa_air_l_symcase_try_ms/4, xa_air_l_symcase_solve/4, xa_air_l_symcase_prefix_slots/3, xa_air_l_symcase_prefix/2, xa_air_l_case_scan_keys/4, xa_air_l_case_scan_clauses/4, xa_air_l_case_filter_rem/4, xa_air_l_case_plan/1, xa_air_l_case_alloc_arms/4, xa_air_l_symcase_emit_byte/5, xa_air_l_symcase_emit_key/7, xa_air_l_symcase_build_slots/9, xa_air_l_symcase_emit_slot_blks/4, xa_air_l_symcase_emit_nonphf/5, xa_air_l_symcase_prefix_arms/8, xa_air_l_symcase_prefix_checks/5, xa_air_l_symcase_emit_prefix/7, xa_air_l_symcase_emit/6, xa_air_l_symcase_emit_phf/7, xa_air_l_case_fx_runs/2, xa_air_l_case_fx_merge/3, xa_air_l_case_fx_merge_pass/2, xa_air_l_case_fx_sort_loop/1, xa_air_l_case_fx_mk_arms/4, xa_air_l_case_fx_emit_bst/6, xa_air_l_case_fx_emit/7, xa_air_l_case_emit_rem_test/3, xa_air_l_case_emit_rem_chain/5, xa_air_l_step_sw_arm/10, xa_air_l_emit_case_plan/7, xa_air_l_emit_sb2_test/1, xa_air_l_emit_ffi_sb_gate/1, xa_air_l_emit_sb2_br/2]).
 
 %% Finalize a lowered expression value for the current tail/multi-value context and invoke the
 %% continuation machine.
@@ -3069,7 +3069,7 @@ xa_air_l_uniq_param_map(Kst, Env, Acc) ->
     end.
 
 %% Explicit-stack walk behind xa-air-l-uniq-expr-base over `(expr . shadow)` items; `shadow` maps each name a walked
-%% `let`/`let*` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
+%% `let`/`let*`/`mv-let` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
 %% with no unique kind, or a second kind, fails the walk with nil, and a diverging leaf (`error`) adds no kind.
 xa_air_l_uniq_walk(Stk, Acc, Env, St) ->
     case (Stk =:= nil orelse Stk =:= []) of
@@ -3122,9 +3122,10 @@ xa_air_l_uniq_sym_sh(E, Sh, Env, St) ->
         false -> xa_air_l_uniq_sym_base(E, Env, St)
     end.
 
-%% Step for a call form `(hn . args)`: a join yields its value arms, `__xa_uniq` its initializer (a contract `cc-borrow`
-%% read is shared), `return-val` diverges, a local head yields no kind and a module function head its `!T` return kind,
-%% else the builtin step.
+%% Step for a call form `(hn . args)`: a join yields its value arms (a two-armed `if`, which falls through to a shared
+%% nil, yields none), `__xa_uniq` its initializer (a contract `cc-borrow` read, or the nil-based marker of a typed match,
+%% whose third slot is not `cc-borrow`, is entered or refused accordingly), `return-val` diverges, a local head yields no
+%% kind and a module function head its `!T` return kind, else the builtin step.
 xa_air_l_uniq_form_step(Hn, Args, Sh, Env, St) ->
     Argc = xa_list_len(Args),
     case (Hn =:= "if") of
@@ -3146,19 +3147,22 @@ xa_air_l_uniq_form_step(Hn, Args, Sh, Env, St) ->
                     end;
                     false -> case ((Hn =:= "let") orelse (Hn =:= "let*")) of
                         true -> xa_air_l_uniq_let_arm(Args, Sh, St);
-                        false -> case (Hn =:= "__xa_uniq") of
-                            true -> case ((Argc >= 2) andalso (not ((Argc >= 3) andalso (al_nth(2, Args) =:= 'cc-borrow')))) of
-                                true -> [al_cons(al_nth(1, Args), Sh)];
-                                false -> nil
-                            end;
-                            false -> case (Hn =:= "return-val") of
-                                true -> 'div';
-                                false -> case ((not al_truthy(xa_bi_alias_p(Hn))) andalso
-                                    (al_truthy(xa_sb_has_p(Hn, Sh)) orelse al_truthy(xa_sb_has_p(Hn, Env)))) of
-                                    true -> nil;
-                                    false -> case ((not al_truthy(xa_bi_alias_p(Hn))) andalso al_truthy(xa_sb_has_p(Hn, xa_air_l_st_fnsigs(St)))) of
-                                        true -> xa_air_l_uniq_call_base(Hn, St);
-                                        false -> xa_air_l_uniq_bi_step(xa_bi_name(Hn), Args, Argc, Sh, Env, St)
+                        false -> case (Hn =:= "mv-let") of
+                            true -> xa_air_l_uniq_mvlet_arm(Args, Sh);
+                            false -> case (Hn =:= "__xa_uniq") of
+                                true -> case ((Argc >= 2) andalso (not ((Argc >= 3) andalso (al_nth(2, Args) =:= 'cc-borrow')))) of
+                                    true -> [al_cons(al_nth(1, Args), Sh)];
+                                    false -> nil
+                                end;
+                                false -> case (Hn =:= "return-val") of
+                                    true -> 'div';
+                                    false -> case ((not al_truthy(xa_bi_alias_p(Hn))) andalso
+                                        (al_truthy(xa_sb_has_p(Hn, Sh)) orelse al_truthy(xa_sb_has_p(Hn, Env)))) of
+                                        true -> nil;
+                                        false -> case ((not al_truthy(xa_bi_alias_p(Hn))) andalso al_truthy(xa_sb_has_p(Hn, xa_air_l_st_fnsigs(St)))) of
+                                            true -> xa_air_l_uniq_call_base(Hn, St);
+                                            false -> xa_air_l_uniq_bi_step(xa_bi_name(Hn), Args, Argc, Sh, Env, St)
+                                        end
                                     end
                                 end
                             end
@@ -3169,7 +3173,8 @@ xa_air_l_uniq_form_step(Hn, Args, Sh, Env, St) ->
         end
     end.
 
-%% Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error`, or nil.
+%% Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error` (also its
+%% `__xa_b_error` alias, the `match` fallthrough), or nil.
 xa_air_l_uniq_bi_step(Bn, Args, Argc, Sh, Env, St) ->
     Fp = xa_air_l_uniq_fresh_base(Bn, Argc),
     Ui = case (Fp =:= nil orelse Fp =:= []) of
@@ -3263,6 +3268,32 @@ xa_air_l_uniq_let_arm(Args, Sh, St) ->
                 false -> [al_cons(xa_air_l_uniq_last(al_cdr(Args)), Sh2)]
             end;
         false -> nil
+    end.
+
+%% Last body form of a walked `mv-let` as one arm whose shadow adds its binders as plain names (the uniqueness checker
+%% binds them shared), else nil for a malformed form or an empty body.
+xa_air_l_uniq_mvlet_arm(Args, Sh) ->
+    case ((is_list(Args) andalso Args =/= []) andalso
+        al_pairp(al_cdr(Args)) andalso
+        al_pairp(al_cdr(al_cdr(Args))) andalso
+        al_truthy(xa_air_proper_list_p(al_car(Args)))) of
+        true ->
+            Sh2 = xa_air_l_uniq_plain_shadow(al_car(Args), Sh),
+            case (Sh2 =:= bad) of
+                true -> nil;
+                false -> [al_cons(xa_air_l_uniq_last(al_cdr(al_cdr(Args))), Sh2)]
+            end;
+        false -> nil
+    end.
+
+%% Shadow map extended with symbol binders that own nothing (""), or `'bad` for a non-symbol binder.
+xa_air_l_uniq_plain_shadow(Vars, Sh) ->
+    case (Vars =:= nil orelse Vars =:= []) of
+        true -> Sh;
+        false -> case ((not is_atom(al_car(Vars))) orelse al_null(al_car(Vars))) of
+            true -> bad;
+            false -> xa_air_l_uniq_plain_shadow(al_cdr(Vars), xa_sb_put(al_str(al_car(Vars)), "", Sh))
+        end
     end.
 
 %% Shadow map extended with a binding list in order: a binder whose initializer is a `(__xa_uniq "kind" ...)` cast (a

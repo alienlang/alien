@@ -3629,5 +3629,5 @@ def xan_verify_forms(raw_forms):
 
 # Parse an Alien source string with pure try-parse-lisp (failing closed on floats) and run full verification.
 def xan_verify_source(src: str) -> XanRespair:
-    return xan_let_ok(forms(xan_parse_lisp(src))(), xan_verify_forms(forms))
+    return xan_let_ok(forms(xan_parse_lisp(src))(), xan_verify_forms(xan_t18c_erase_forms(forms, None)))
 

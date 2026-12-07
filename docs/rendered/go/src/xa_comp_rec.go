@@ -162,12 +162,12 @@ func alDel(m any, k any) map[any]any {
 	return out
 }
 
-// Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
+// Lowercased head name of a record type form (`"record"`, `"!record"` or the Wave-T18 borrow `"&record"`), else nil, so callers can test a raw
 // annotation without parsing it.
 func xaRecHeadName(typ any) any {
 	if (pairp(typ) && symbolp(alHead(typ)) && (!(alHead(typ) == nil))) {
 		s := stringDowncase(alStr(alHead(typ)))
-		if (alEqual(s, "record") || alEqual(s, "!record")) {
+		if (alEqual(s, "record") || alEqual(s, "!record") || alEqual(s, "&record")) {
 			return s
 		} else {
 			return nil
@@ -177,7 +177,7 @@ func xaRecHeadName(typ any) any {
 	}
 }
 
-// True when a raw type annotation is a `(record ...)` or `(!record ...)` form.
+// True when a raw type annotation is a `(record ...)`, `(!record ...)` or `(&record ...)` form.
 func xaRecTypeP(typ any) any {
 	return (!(xaRecHeadName(typ) == nil))
 }

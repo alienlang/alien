@@ -109,37 +109,41 @@ xa_ref_preds_shape_p(Ps) ->
     end.
 
 %% Names a type head that takes type arguments or structure, so it can never be the base of a refinement spec;
-%% `(map k (vec k))` and `(fn (a) bool)` stay type applications.
+%% `(map k (vec k))` and `(fn (a) bool)` stay type applications; Wave-T18 borrow heads (`&vec`, `&strbuf` ...) too.
 xa_ref_param_head_p(S) ->
-    xa_str_in(
-        S,
-        "fn",
-        "function",
-        "values",
-        "struct",
-        "data",
-        "type",
-        "module",
-        "import",
-        "?",
-        "tuple",
-        "or",
-        "opt",
-        "map",
-        "vec",
-        "vector",
-        "pvec",
-        "list",
-        "pair",
-        "future",
-        "pid",
-        "t",
-        "nil",
-        "_",
-        "any",
-        "record",
-        "!record"
-    ).
+    case xa_bor_head_p(S) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_str_in(
+                S,
+                "fn",
+                "function",
+                "values",
+                "struct",
+                "data",
+                "type",
+                "module",
+                "import",
+                "?",
+                "tuple",
+                "or",
+                "opt",
+                "map",
+                "vec",
+                "vector",
+                "pvec",
+                "list",
+                "pair",
+                "future",
+                "pid",
+                "t",
+                "nil",
+                "_",
+                "any",
+                "record",
+                "!record"
+            )
+    end.
 
 %% True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
 %% or another refinement alias, per the locked Wave-T12 refinement grammar (never a compound type expression).

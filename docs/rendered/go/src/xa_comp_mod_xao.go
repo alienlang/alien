@@ -473,12 +473,13 @@ func xaXaoFmtUserTextEnd(ute any, acc any) any {
 	}
 }
 
-// Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata.
+// Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata. Only
+// `!` slots (base strings) count: a `(bor . base)` borrow slot is published by `xa-bor-mask` instead.
 func xaXaoPuMask(pu any, idx any, acc any) any {
 	if (pu == nil) {
 		return acc
 	} else {
-		nacc := func() any { if ((idx < 60) && (!(alHead(pu) == nil))) { return (acc | alWrap(alShl(1, idx))) }; return acc }()
+		nacc := func() any { if ((idx < 60) && stringp(alHead(pu))) { return (acc | alWrap(alShl(1, idx))) }; return acc }()
 		return xaXaoPuMask(alTail(pu), (idx + 1), nacc)
 	}
 }
@@ -714,15 +715,18 @@ func xaXaoFormat(objid any, initsym any, tres any, gres any, mres any, cres any,
 	__th_1 := a13d
 	__th_2 := xaXaoFmtUniqExports(pubs, xaCmodUtbl(mod), __th_1)
 	__th_3 := xaXaoFmtUniqChecked(mod, __th_2)
-	__th_4 := xaTrmpFmtCapGid(pubs, mod, objid, __th_3)
-	__th_5 := xaXaoFmtCapChecked(mod, __th_4)
-	__th_6 := xaXaoFmtGlobFlag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_5)
-	__th_7 := xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_6)
-	__th_8 := alCons("END\n", __th_7)
-	return xaJoinRev(__th_8)
+	__th_4 := xaBorFmtXao(pubs, mod, __th_3)
+	__th_5 := xaTrmpFmtCapGid(pubs, mod, objid, __th_4)
+	__th_6 := xaXaoFmtCapChecked(mod, __th_5)
+	__th_7 := xaXaoFmtGlobFlag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_6)
+	__th_8 := xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_7)
+	__th_9 := alCons("END\n", __th_8)
+	return xaJoinRev(__th_9)
 }
 
 // Pre-populate the module's function and metadata tables with external sibling-module symbols, arities, uniqueness, and cap masks.
+// An extern value is `ar`, `(ar . umask)`, `(ar umask . cmask)` or (Wave-T18) `(ar umask cmask . bmask)`, whose borrow
+// mask is recorded under ` ?xb <name>` (cmask may then be 0).
 func xaXaoSeedExterns(extlist any, mod any) any {
 	if (extlist == nil) {
 		return mod
@@ -733,8 +737,11 @@ func xaXaoSeedExterns(extlist any, mod any) any {
 		ar := func() any { if pairp(raw) { return alHead(raw) }; return raw }()
 		rest := func() any { if pairp(raw) { return alTail(raw) }; return 0 }()
 		umask := func() any { if pairp(rest) { return alHead(rest) }; return rest }()
-		cmask0 := func() any { if pairp(rest) { return alTail(rest) }; return 0 }()
+		crest := func() any { if pairp(rest) { return alTail(rest) }; return 0 }()
+		cmask0 := func() any { if pairp(crest) { return alHead(crest) }; return crest }()
 		cmask := func() any { if numberp(cmask0) { return cmask0 }; return 0 }()
+		bmask0 := func() any { if pairp(crest) { return alTail(crest) }; return 0 }()
+		bmask := func() any { if numberp(bmask0) { return bmask0 }; return 0 }()
 		nm := xaXaoExtName(sym)
 		if alEqual(ar, -2) {
 			panic(alCat("Pure error: extern mutable globals are not supported: ", nm))
@@ -742,7 +749,8 @@ func xaXaoSeedExterns(extlist any, mod any) any {
 			rec := []any{0, ar, nil, nil}
 			nfuns := xaSbPut(nm, rec, xaCmodXcmfuns(mod))
 			nglobs0 := func() any { if ((ar > 0) && numberp(umask) && (umask > 0)) { return xaSbPut(alCat(" ?xu ", nm), umask, xaCmodXcmglobs(mod)) }; return xaCmodXcmglobs(mod) }()
-			nglobs := xaSbPut(alCat(" ?xc ", nm), cmask, nglobs0)
+			nglobs1 := xaSbPut(alCat(" ?xc ", nm), cmask, nglobs0)
+			nglobs := func() any { if ((ar > 0) && (bmask > 0)) { return xaSbPut(alCat(" ?xb ", nm), bmask, nglobs1) }; return nglobs1 }()
 			mod2 := xaCmodUpd(mod, _funs, nfuns, _globs, nglobs)
 			return xaXaoSeedExterns(alTail(extlist), mod2)
 		}
@@ -1489,13 +1497,16 @@ func xaXao7Format(objid any, initsym any, isRt any, tres any, gres any, mres any
 	ucBin := xaXao6PackU64Map(xaXao6CollectUchk(mod))
 	ceBin := xaXao6PackU64Map(xaTrmpCexpGid(pubs, mod, objid))
 	ccBin := xaXao6PackU64Map(xaXao6CollectCchk(mod))
+	beBin := xaXao6PackU64Map(xaXao6PairsToMap(xaBorCollectBexp(pubs, xaCmodUtbl(mod), nil), map[any]any{}))
+	bcBin := xaXao6PackU64Map(xaXao6PairsToMap(xaBorModBchk(mod), map[any]any{}))
+	is8 := ((alLen(beBin) > 0) || (alLen(bcBin) > 0))
 	effEsc := xaXao6GlobFlagP(mod, " ?xe ")
 	pureInd := xaXao6GlobFlagP(mod, " ?xi ")
 	initS := func() any { if alTruthy(initsym) { return initsym }; return "" }()
 	flags := (func() any { if alTruthy(rt) { return 1 }; return 0 }() | (func() any { if alTruthy(initsym) { return 2 }; return 0 }() | (func() any { if alTruthy(effEsc) { return 4 }; return 0 }() | (func() any { if alTruthy(pureInd) { return 8 }; return 0 }() | func() any { if alTruthy(isA64) { return 16 }; return 0 }()))))
 	return bytesConcat(
 		[]any{
-			"XAO7",
+			func() any { if alTruthy(is8) { return "XAO8" }; return "XAO7" }(),
 			bytesU32(flags),
 			bytesU32(alLen(objid)),
 			bytesU32(alLen(initS)),
@@ -1517,6 +1528,7 @@ func xaXao7Format(objid any, initsym any, isRt any, tres any, gres any, mres any
 			bytesU32(alLen(ceBin)),
 			bytesU32(alLen(ccBin)),
 			bytesU32(alLen(btBin)),
+			func() any { if alTruthy(is8) { return bytesConcat([]any{bytesU32(alLen(beBin)), bytesU32(alLen(bcBin))}) }; return "" }(),
 			bytesU32(uteU32),
 			objid,
 			initS,
@@ -1538,6 +1550,8 @@ func xaXao7Format(objid any, initsym any, isRt any, tres any, gres any, mres any
 			ceBin,
 			ccBin,
 			btBin,
+			beBin,
+			bcBin,
 		},
 	)
 }
@@ -2213,7 +2227,13 @@ func xaXaoChkExtalist(xs any) any {
 					return true
 				} else if (pairp(v) && numberp(alHead(v))) {
 					r := alTail(v)
-					return (numberp(r) || (pairp(r) && numberp(alHead(r)) && numberp(alTail(r))))
+					return (numberp(r) ||
+						(pairp(r) && numberp(alHead(r)) && numberp(alTail(r))) ||
+						(pairp(r) &&
+							numberp(alHead(r)) &&
+							pairp(alTail(r)) &&
+							numberp(alHead(alTail(r))) &&
+							numberp(alTail(alTail(r)))))
 				} else {
 					return nil
 				}
@@ -2462,12 +2482,13 @@ func xaXaoFormatA64(objid any, initsym any, tres any, gres any, mres any, cres a
 	__th_1 := a13d
 	__th_2 := xaXaoFmtUniqExports(pubs, xaCmodUtbl(mod), __th_1)
 	__th_3 := xaXaoFmtUniqChecked(mod, __th_2)
-	__th_4 := xaTrmpFmtCapGid(pubs, mod, objid, __th_3)
-	__th_5 := xaXaoFmtCapChecked(mod, __th_4)
-	__th_6 := xaXaoFmtGlobFlag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_5)
-	__th_7 := xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_6)
-	__th_8 := alCons("END\n", __th_7)
-	return xaJoinRev(__th_8)
+	__th_4 := xaBorFmtXao(pubs, mod, __th_3)
+	__th_5 := xaTrmpFmtCapGid(pubs, mod, objid, __th_4)
+	__th_6 := xaXaoFmtCapChecked(mod, __th_5)
+	__th_7 := xaXaoFmtGlobFlag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_6)
+	__th_8 := xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_7)
+	__th_9 := alCons("END\n", __th_8)
+	return xaJoinRev(__th_9)
 }
 
 // Extract the declared return counts (including single-value `-> T`) from sibling `xif-sig` interface stubs (expanding

@@ -140,7 +140,7 @@
                           (bind (out df st ef lines)
                               (if (equal lang "compact")
                                 (xar-render-compact-src src (cdr pres) opts)
-                                (xar-render-program-src src (cdr pres) lang want-ann))
+                                (xar-render-program-src src (xar-t18c-erase-forms (cdr pres) nil) lang want-ann))
                             (vec out df st ef lines))))))
              (if (not (and (vecp tr) (eq (at tr 0) 'ok)))
                (xar-err (cat "render error in " in-path ": " (str (if (vecp tr) (at tr 1) tr))))

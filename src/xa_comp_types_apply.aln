@@ -97,7 +97,7 @@
             (ub (list "uv" (+ gid 1)))
             (fexp (list "fn" (list ua) ub))
             (cexp (list "g" ctor (list ua)))
-            (dyn1 (cons (car dyn) (+ gid 2)))
+            (dyn1 (xa-gtyp-ho-het-chk hn (nth 1 arg_vals) state (cons (car dyn) (+ gid 2))))
             (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals (list fexp cexp) state dyn1))
             (_sl (xa-gtyp-chk-strict-lam-args args_orig (list fexp cexp) state dyn2))
             (dyn3 (xa-gtyp-refine-lambda-args hn args_orig arg_vals (list fexp cexp) env state dyn2))
@@ -114,7 +114,7 @@
             (uret (list "uv" (+ gid 3)))
             (fexp (list "fn" (list ua) ub))
             (cexp (list "fn" (list uacc ub) uret))
-            (dyn0 (cons (car dyn) (+ gid 4)))
+            (dyn0 (xa-gtyp-ho-het-chk hn (nth 3 arg_vals) state (cons (car dyn) (+ gid 4))))
             (txs (xa-gtyp-vn-unindex (xa-gtyp-deref (nth 3 arg_vals) (car dyn0))))
             (dyn1
               (cond
@@ -184,6 +184,14 @@
                     (cons (xa-gtyp-bot-keep tret tinit (car dyn5)) dyn5))
                   (cons (list "u" tinit tret) dyn4)))))))))
     (t nil)))
+
+;; Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3) as the collection of a
+;; higher-order builtin, whose callback would receive its elements as `any` (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
+(def xa-gtyp-ho-het-chk (hn tc state dyn)
+  (let ((d (xa-gtyp-deref tc (car dyn))))
+    (if (and (pairp d) (equal (car d) "h") (null (xa-gtyp-het-elems d)))
+      (cdr (xa-gtyp-vecref-neg-chk hn d nil state (cons nil dyn)))
+      dyn)))
 
 ;; Evaluates a call site in the generic typechecker and forwards its result to the same charged continuation.
 (def xa-gtyp-apply-call (hn args_orig arg_vals env kstk state dyn)

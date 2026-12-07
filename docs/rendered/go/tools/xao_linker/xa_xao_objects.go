@@ -2167,6 +2167,8 @@ func xalBuildObjFull(objId string, initSym any, isRt bool, textB string, textDef
 			func() any { if alTruthy(isA64) { return true }; return nil }(),
 			func() any { if (btbl == nil) { return "" }; return xalPackBtblLoop(btbl, cmap, clen, nil) }(),
 			userTextEnd,
+			"",
+			"",
 		},
 	)
 }
@@ -2272,7 +2274,11 @@ func xalEncodeXao2(obj []any) string {
 	secs := alCons(alAt(obj, 0), alCons(alOr(initSym, func() any { return "" }), xalVecSlots(obj, 3, 20, []any{xalObjBtbl(obj)})))
 	ute := func() any { if (alLen(obj) > 24) { return alAt(obj, 24) }; return nil }()
 	uteU32 := func() any { if (ute == nil) { return 4294967295 }; return ute }()
-	return bytesConcat(alCons("XAO7", alCons(bytesU32(flags), xalRevAppend(xalU32LensRev(secs, nil), alCons(bytesU32(uteU32), secs)))))
+	be := xalT18cObjBexp(obj)
+	bc := xalT18cObjBchk(obj)
+	is8 := ((alLen(be) > 0) || (alLen(bc) > 0))
+	secs8 := func() any { if alTruthy(is8) { return xalRevAppend(reverse(secs), []any{be, bc}) }; return secs }()
+	return bytesConcat(alCons(func() any { if alTruthy(is8) { return "XAO8" }; return "XAO7" }(), alCons(bytesU32(flags), xalRevAppend(xalU32LensRev(secs8, nil), alCons(bytesU32(uteU32), secs8)))))
 }
 
 // Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data.
@@ -2392,21 +2398,32 @@ func xalXao7Slices(raw string, pv []any, i int64, end int64, tail any) []any {
 	}
 }
 
-// Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject.
+// Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
+// XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
+// 26); an `XAO7` object decodes with both empty.
 func xalDecodeXao2(raw string) any {
 	n := alLen(raw)
-	if ((n < 92) || (!(alTruthy(stringEqAt(raw, 0, "XAO7"))))) {
+	is8 := xalT18cXao8P(raw)
+	hdr := func() any { if alTruthy(is8) { return 100 }; return 92 }()
+	last := func() any { if alTruthy(is8) { return 22 }; return 20 }()
+	if ((n < hdr) || (!(alTruthy(is8) || alTruthy(stringEqAt(raw, 0, "XAO7"))))) {
 		panic("Invalid XAO7 magic or truncated header")
 	} else {
 		flags := bytesU32At(raw, 4)
 		isA64 := (!((flags & 16) == 0))
-		pv := xalXao7Bounds(raw, xalXao7SecNames(), 8, 92, nil)
+		pv := xalXao7Bounds(
+			raw,
+			func() any { if alTruthy(is8) { return xalT18cXao8SecNames() }; return xalXao7SecNames() }(),
+			8,
+			hdr,
+			nil,
+		)
 		lId := alWrap((alAt(pv, 1) - alAt(pv, 0)))
 		lTb := alWrap((alAt(pv, 3) - alAt(pv, 2)))
 		lCb := alWrap((alAt(pv, 6) - alAt(pv, 5)))
 		lTr := alWrap((alAt(pv, 11) - alAt(pv, 10)))
 		lCr := alWrap((alAt(pv, 12) - alAt(pv, 11)))
-		uteRaw := bytesU32At(raw, 88)
+		uteRaw := bytesU32At(raw, alWrap((hdr - 4)))
 		ute := func() any { if (uteRaw == 4294967295) { return nil }; return uteRaw }()
 		if (!((flags & -32) == 0)) {
 			panic("Malformed XAO7 flags")
@@ -2416,7 +2433,7 @@ func xalDecodeXao2(raw string) any {
 			panic("Malformed XAO7 AArch64 .text length (not a multiple of 4)")
 		} else if ((!((lTr & 7) == 0)) || (!((lCr & 7) == 0))) {
 			panic("Malformed XAO7 relocation table length")
-		} else if (!(alAt(pv, 20) == n)) {
+		} else if (!(alAt(pv, last) == n)) {
 			panic("Corrupted XAO7 payload length mismatch")
 		} else if ((!(ute == nil)) && ((ute < 0) || (ute > lTb) || (alTruthy(isA64) && (!((ute & 3) == 0))))) {
 			panic("Malformed XAO7 user_text_end")
@@ -2424,6 +2441,8 @@ func xalDecodeXao2(raw string) any {
 			panic("Malformed XAO7 cchk section")
 		} else if (!(alTruthy(xalValidateBtblBin(raw, alAt(pv, 19), alAt(pv, 20), lCb)))) {
 			panic("Malformed XAO7 btbl section")
+		} else if (alTruthy(is8) && (!(alTruthy(xalT18cBorSecsOk(raw, pv))))) {
+			panic("Malformed XAO8 borrow-mask section")
 		} else {
 			return alValues(alApply(vec, alCons(xalSliceOpt(raw, alAt(pv, 0), alAt(pv, 1)), alCons(func() any { if ((flags & 2) == 0) { return nil }; return xalSliceOpt(raw, alAt(pv, 1), alAt(pv, 2)) }(), alCons((!((flags & 1) == 0)), xalXao7Slices(
 				raw,
@@ -2436,6 +2455,8 @@ func xalDecodeXao2(raw string) any {
 					isA64,
 					xalSliceOpt(raw, alAt(pv, 19), alAt(pv, 20)),
 					ute,
+					func() any { if alTruthy(is8) { return xalSliceOpt(raw, alAt(pv, 20), alAt(pv, 21)) }; return "" }(),
+					func() any { if alTruthy(is8) { return xalSliceOpt(raw, alAt(pv, 21), alAt(pv, 22)) }; return "" }(),
 				},
 			))))), nil)
 		}
@@ -2743,7 +2764,15 @@ func xalSerializeXao1(obj []any) string {
 	a14b := xalSerBtblLoop(bt, 0, alLen(bt), a14)
 	a14t := func() any { if (ute == nil) { return a14b }; return alCons(alCat("USER_TEXT_END ", alStr(ute), "\n"), a14b) }()
 	a14u := xalSerUniqLinesLoop("UNIQ_EXPORT", ue, 0, alLen(ue), a14t)
-	a14c := xalSerUniqLinesLoop("UNIQ_CHECKED", uc, 0, alLen(uc), a14u)
+	a14c0 := xalSerUniqLinesLoop("UNIQ_CHECKED", uc, 0, alLen(uc), a14u)
+	a14bx := xalSerUniqLinesLoop("UNIQ_BORROW", xalT18cObjBexp(obj), 0, alLen(xalT18cObjBexp(obj)), a14c0)
+	a14c := xalSerUniqLinesLoop(
+		"UNIQ_BORROW_CHECKED",
+		xalT18cObjBchk(obj),
+		0,
+		alLen(xalT18cObjBchk(obj)),
+		a14bx,
+	)
 	a14ce := xalSerUniqLinesLoop("CAP_EXPORT", ce, 0, alLen(ce), a14c)
 	a14cc := xalSerUniqLinesLoop("CAP_CHECKED", cc, 0, alLen(cc), a14ce)
 	a14ee := func() any { if alTruthy(ee) { return alCons("EFF_ESCAPE 1\n", a14cc) }; return a14cc }()
@@ -3154,7 +3183,7 @@ func xalXao1Finish(st []any, sawEnd bool) any {
 			ute,
 		)
 		obj1 := alPut(alPut(alPut(alPut(alPut(alPut(obj0, 16, xalPackU64Map(alAt(st, 17))), 17, xalPackU64Map(alAt(st, 18))), 18, xalPackU64Map(alAt(st, 19))), 19, xalPackU64Map(alAt(st, 20))), 20, alAt(st, 21)), 21, alAt(st, 22))
-		return alValues(obj1, nil)
+		return alValues(alPut(alPut(obj1, 25, xalPackU64Map(alAt(st, 30))), 26, xalPackU64Map(alAt(st, 31))), nil)
 	}
 }
 
@@ -3343,6 +3372,10 @@ func xalXao1Line(text string, l0 int64, l1 int64, lineno int64, st []any) any {
 		return xalXao1MaskLine(text, r0, l1, lineno, st, 17, tag, true, nil)
 	} else if alEqual(tag, "UNIQ_CHECKED") {
 		return xalXao1MaskLine(text, r0, l1, lineno, st, 18, tag, nil, nil)
+	} else if alEqual(tag, "UNIQ_BORROW") {
+		return xalXao1MaskLine(text, r0, l1, lineno, st, 30, tag, true, nil)
+	} else if alEqual(tag, "UNIQ_BORROW_CHECKED") {
+		return xalXao1MaskLine(text, r0, l1, lineno, st, 31, tag, nil, nil)
 	} else if alEqual(tag, "CAP_EXPORT") {
 		return xalXao1MaskLine(text, r0, l1, lineno, st, 19, tag, true, nil)
 	} else if alEqual(tag, "CAP_CHECKED") {
@@ -3450,6 +3483,8 @@ func xalParseXao1(text string) (any, any) {
 			nil,
 			nil,
 			nil,
+			map[any]any{},
+			map[any]any{},
 		},
 	)
 		return []any{obj, err}

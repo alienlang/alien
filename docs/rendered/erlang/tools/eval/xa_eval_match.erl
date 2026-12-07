@@ -2758,7 +2758,7 @@ xae_sym_set_loop(Stk, Acc) ->
 %% compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_eval_program(Forms0, Genv) ->
-    Forms = xae_norm_f64_lits(Forms0),
+    Forms = xae_t18c_erase_forms(xae_norm_f64_lits(Forms0), nil),
     _Pgdm = xae_mac_chk_progn_defmacro(xae_mac_tag_forms(Forms, nil, nil)),
     _Nxam = case al_truthy(xae_has_defmacro_p(Forms)) of
         true -> xae_mac_chk_no_xam(Forms);

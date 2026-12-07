@@ -25979,7 +25979,7 @@
           acc)))))
 
 ;; Explicit-stack walk behind xa-air-l-uniq-expr-base over `(expr . shadow)` items; `shadow` maps each name a walked
-;; `let`/`let*` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
+;; `let`/`let*`/`mv-let` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
 ;; with no unique kind, or a second kind, fails the walk with nil, and a diverging leaf (`error`) adds no kind.
 (def xa-air-l-uniq-walk (stk acc env st)
   (if (null stk)
@@ -26008,9 +26008,10 @@
       (let ((k (xa-sb-get-val nm sh))) (if (equal k "") nil k))
       (xa-air-l-uniq-sym-base e env st))))
 
-;; Step for a call form `(hn . args)`: a join yields its value arms, `__xa_uniq` its initializer (a contract `cc-borrow`
-;; read is shared), `return-val` diverges, a local head yields no kind and a module function head its `!T` return kind,
-;; else the builtin step.
+;; Step for a call form `(hn . args)`: a join yields its value arms (a two-armed `if`, which falls through to a shared
+;; nil, yields none), `__xa_uniq` its initializer (a contract `cc-borrow` read, or the nil-based marker of a typed match,
+;; whose third slot is not `cc-borrow`, is entered or refused accordingly), `return-val` diverges, a local head yields no
+;; kind and a module function head its `!T` return kind, else the builtin step.
 (def xa-air-l-uniq-form-step (hn args sh env st)
   (let ((argc (xa-list-len args)))
     (cond
@@ -26019,6 +26020,7 @@
       ((equal hn "case") (if (fx>= argc 2) (xa-air-l-uniq-case-arms (cdr args) sh nil) nil))
       ((equal hn "progn") (if (fx>= argc 1) (list (cons (xa-air-l-uniq-last args) sh)) nil))
       ((or (equal hn "let") (equal hn "let*")) (xa-air-l-uniq-let-arm args sh st))
+      ((equal hn "mv-let") (xa-air-l-uniq-mvlet-arm args sh))
       ((equal hn "__xa_uniq")
        (if (and (fx>= argc 2) (not (and (fx>= argc 3) (eq (nth 2 args) 'cc-borrow)))) (list (cons (nth 1 args) sh)) nil))
       ((equal hn "return-val") 'div)
@@ -26026,7 +26028,8 @@
       ((and (not (xa-bi-alias-p hn)) (xa-sb-has-p hn (xa-air-l-st-fnsigs st))) (xa-air-l-uniq-call-base hn st))
       (t (xa-air-l-uniq-bi-step (xa-bi-name hn) args argc sh env st)))))
 
-;; Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error`, or nil.
+;; Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error` (also its
+;; `__xa_b_error` alias, the `match` fallthrough), or nil.
 (def xa-air-l-uniq-bi-step (bn args argc sh env st)
   (let* ((fp (xa-air-l-uniq-fresh-base bn argc))
          (ui (if (null fp) (xa-air-l-uniq-upd-idx bn argc) -1)))
@@ -26068,6 +26071,21 @@
     (let ((sh2 (xa-air-l-uniq-let-shadow (car args) sh (xa-air-l-st-setqnames st))))
       (if (eq sh2 'bad) nil (list (cons (xa-air-l-uniq-last (cdr args)) sh2))))
     nil))
+
+;; Last body form of a walked `mv-let` as one arm whose shadow adds its binders as plain names (the uniqueness checker
+;; binds them shared), else nil for a malformed form or an empty body.
+(def xa-air-l-uniq-mvlet-arm (args sh)
+  (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-air-proper-list-p (car args)))
+    (let ((sh2 (xa-air-l-uniq-plain-shadow (car args) sh)))
+      (if (eq sh2 'bad) nil (list (cons (xa-air-l-uniq-last (cdr (cdr args))) sh2))))
+    nil))
+
+;; Shadow map extended with symbol binders that own nothing (""), or `'bad` for a non-symbol binder.
+(def xa-air-l-uniq-plain-shadow (vars sh)
+  (cond
+    ((null vars) sh)
+    ((or (not (symbolp (car vars))) (null (car vars))) 'bad)
+    (t (xa-air-l-uniq-plain-shadow (cdr vars) (xa-sb-put (symbol-to-string (car vars)) "" sh)))))
 
 ;; Shadow map extended with a binding list in order: a binder whose initializer is a `(__xa_uniq "kind" ...)` cast (a
 ;; `!T` binding the uniqueness checker verified) owns that kind; any other binder, or a name `__xa_setq` mutates, owns
@@ -27528,12 +27546,13 @@
              (ent (if (stringp vh) (xa-sb-get-val (xa-air-l-uniq-key nm vh) um) nil)))
         (if (and (pairp ent) (equal (cdr ent) (xa-air-l-st-adepth st))) (car ent) nil)))))
 
-;; Builtins always allocating a fresh container, mapped to its kind, else nil.
+;; Builtins always allocating a fresh container (any even-arity `map` literal, as xa-uq-fresh-prod-type), mapped to its
+;; kind, else nil.
 (def xa-air-l-uniq-fresh-base (bn argc)
   (cond
     ((and (fx= argc 1) (equal bn "strbuf-new")) "strbuf")
     ((or (equal bn "vec") (and (fx= argc 2) (equal bn "vec-make"))) "vec")
-    ((and (or (equal bn "make-map") (equal bn "map")) (fx= argc 0)) "map")
+    ((or (and (equal bn "make-map") (fx= argc 0)) (and (equal bn "map") (fx= (fxmod argc 2) 0))) "map")
     ((or (and (fx= argc 2) (or (equal bn "i64-vec-make") (equal bn "ffi-read-i64-vec")))
          (and (fx= argc 1) (equal bn "i64-vec-from-list")))
      "i64-vec")
@@ -27592,8 +27611,8 @@
 
 ;; Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
 ;; fresh-container builtin, a direct call of a `!T`-returning module function, an update chain on one, or an
-;; `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every value arm yields that kind (the uniqueness checker's
-;; `ufresh` join, where each arm consumes its owner, so no live binding can observe the joined value); else nil.
+;; `if`/`cond`/`case`/`progn`/`let`/`let*`/`mv-let` join (an ADT `match` expansion included) whose every value arm
+;; yields that kind (the uniqueness checker's `ufresh` join, where each arm consumes its owner); else nil.
 (def xa-air-l-uniq-expr-base (e env st)
   (xa-air-l-uniq-walk (list (cons e nil)) nil env st))
 
@@ -204062,6 +204081,8 @@ pF U2 ^ !pF0 xA8w
            (intarg (cdr (car stk)))
            (rem (cdr stk)))
       (cond
+        ((and (null intarg) (xa-bor-type-p expr))
+         (xa-is-type-expr-loop (cons (cons (xa-bor-erase expr) nil) rem) stbl isstypes tpset allow_alltp strict))
         ((symbolp expr)
          (let ((s (string-downcase (str expr))))
            (cond
@@ -204192,6 +204213,9 @@ pF U2 ^ !pF0 xA8w
         ((symbolp expr)
          (let ((s (string-downcase (str expr))))
            (cond
+             ((xa-bor-head-p s)
+              (let ((_bb (if intarg (error (xa-bor-pos-msg)) (xa-bor-base expr))))
+                (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))
              ((and (> (len s) 0) (equal (at s 0) 33))
               (cond
                 ((not (null (xa-eff-token-name expr)))
@@ -204251,6 +204275,9 @@ pF U2 ^ !pF0 xA8w
          (td (xa-lookup-tdecl-info hs stbl isstypes))
          (got (xa-list-len args)))
     (cond
+      ((xa-bor-type-p expr)
+       (let ((_bb (if intarg (error (xa-bor-pos-msg)) (xa-bor-base expr))))
+         (xa-norm-type-validate-core (cons (cons (xa-bor-erase expr) nil) rem) stbl isstypes tpset allow_alltp partial pending)))
       ((xa-rec-type-p expr)
        (xa-norm-type-validate-rec expr intarg rem stbl isstypes tpset allow_alltp partial pending))
       ((xa-sym-type-quote-p expr)
@@ -204444,6 +204471,7 @@ pF U2 ^ !pF0 xA8w
     (cond
       ((or (null resolved) (null typ)) 0)
       ((or (equal typ 0) (equal typ 1)) typ)
+      ((xa-bor-type-p typ) (xa-norm-type-in (xa-bor-erase typ) stbl isstypes tpset allow_alltp))
       ((not (null (xa-vecn-parse typ)))
        (let ((pr (xa-vecn-parse typ)))
          (xa-vecn-desc (nth 0 pr) (xa-vecn-norm-len pr typ stbl isstypes tpset allow_alltp))))
@@ -205402,7 +205430,7 @@ pF U2 ^ !pF0 xA8w
 (def xa-cc-mut-mark-call (pvals pu mut)
   (if (or (null pvals) (null pu))
     mut
-    (let ((mut1 (if (car pu) (xa-cc-mut-mark (car pvals) mut) mut)))
+    (let ((mut1 (if (stringp (car pu)) (xa-cc-mut-mark (car pvals) mut) mut)))
       (xa-cc-mut-mark-call (cdr pvals) (cdr pu) mut1))))
 
 ;; Evaluates a sequence of forms in the contract mutation-provenance scan, forwarding only the final provenance.
@@ -205651,7 +205679,13 @@ pF U2 ^ !pF0 xA8w
 
 ;; Reuse the affine checker (including lexical shadowing and callee ownership) to detect moves and
 ;; potential in-place mutations in the body.
-(def xa-cc-copy-binds (fname params pu enss body results state)
+(def xa-cc-copy-binds (fname params pu0 enss body results state)
+  (let ((pu (xa-bor-uniq-only pu0)))
+    (xa-cc-copy-binds-u fname params pu enss body results state)))
+
+;; Worker of `xa-cc-copy-binds` over the owned (`!T`) slots only: a `&` borrow parameter is never mutated by its
+;; callee, so a postcondition reading it needs no pre-state copy.
+(def xa-cc-copy-binds-u (fname params pu enss body results state)
   (if (null pu)
     nil
     (let* ((pset (xa-o2-uniq-param-names params pu nil))
@@ -205866,7 +205900,8 @@ pF U2 ^ !pF0 xA8w
                          (pairp (cdr sp))
                          (xa-ref-field-tail-ok-p (cdr (cdr sp))))))
          (error (cat pfx (cat ": invalid field specification in " ctx)))
-         (let ((fnm (string-downcase (str (if (pairp sp) (car sp) sp)))))
+         (let ((fnm (string-downcase (str (if (pairp sp) (car sp) sp))))
+               (_b (if (pairp sp) (xa-bor-chk-not-here (nth 1 sp)) t)))
            (if (not (null (xa-sb-has-p fnm seen)))
              (error (cat pfx (cat ": duplicate field name " (cat fnm (cat " in " ctx)))))
              (xa-mac-validate-fields (cdr fields) pfx ctx (xa-sb-put fnm t seen)))))))))
@@ -205915,7 +205950,7 @@ pF U2 ^ !pF0 xA8w
   (cond
     ((or (equal (len nm) 0) (equal (at nm 0) 33) (xa-builtin-type-name-p nm))
      (error (cat pfx (cat ": cannot redefine builtin type " nm))))
-    (t (xa-rec-chk-decl-name nm))))
+    (t (let ((_b (xa-bor-chk-type-name nm))) (xa-rec-chk-decl-name nm)))))
 
 ;; Recognizes builtin names used in compiler-generated struct/ADT helpers that must switch to `__xa_b_*` if shadowed.
 (def xa-mac-shad-bi-p (nm)
@@ -207999,6 +208034,7 @@ pF U2 ^ !pF0 xA8w
                (_vchk (xa-chk-not-values-type rawt))
                (fntp (if (null stbl) nil (let ((h (xa-avl-get "__fn_tparams" stbl))) (if (null h) nil (cdr h)))))
                (_chk (xa-norm-type-val-in rawt stbl nil fntp t))
+               (_bchk (xa-bor-chk-not-here rawt))
                (utyp (if (xa-type-is-unique-p rawt) (xa-type-unique-base rawt) nil)))
           (cons utyp rawt))))
     nil))
@@ -210904,6 +210940,7 @@ pF U2 ^ !pF0 xA8w
 (def xa-chk-rest-type (rawt)
   (cond
     ((xa-type-is-unique-p rawt) (error "Type error: &rest parameter cannot be unique"))
+    ((xa-bor-type-p rawt) (error (xa-bor-pos-msg)))
     ((xa-rest-list-type-p rawt) t)
     (t (error "Type error: &rest parameter annotation must be a list type"))))
 
@@ -211102,7 +211139,8 @@ pF U2 ^ !pF0 xA8w
             (null (null (car p))))
           (if (xa-type-is-unique-p (nth 1 p))
             (error "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
-            (xa-chk-shape-lam-bind-params (cdr ps))))
+            (let ((_b (xa-bor-chk-lambda-param (nth 1 p))))
+              (xa-chk-shape-lam-bind-params (cdr ps)))))
          (t (error "Malformed argument list")))))))
 
 ;; Validates `case` clause syntax, rejecting improper datum lists and duplicate `else`/`t` default arms.
@@ -212216,7 +212254,8 @@ pF U2 ^ !pF0 xA8w
             (null (cdr (cdr p))))
           (if (xa-type-is-unique-p (nth 1 p))
             (error "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
-            (xa-pure-id-chk-loop (cdr ps))))
+            (let ((_b (xa-bor-chk-lambda-param (nth 1 p))))
+              (xa-pure-id-chk-loop (cdr ps)))))
          (t (error "Malformed lambda/bind parameter specification")))))))
 
 ;; Validates `lambda`/`bind`/`mv-let` binder lists, allowing optional 2-elem `(var Type)` annotations while rejecting `!` unique types and malformed binders.
@@ -212231,6 +212270,7 @@ pF U2 ^ !pF0 xA8w
     ((null (pairp ps)) t)
     ((and (pairp (car ps)) (pairp (cdr (car ps))) (xa-type-is-unique-p (nth 1 (car ps))))
      (error "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)"))
+    ((and (pairp (car ps)) (pairp (cdr (car ps)))) (let ((_b (xa-bor-chk-lambda-param (nth 1 (car ps))))) (xa-chk-binder-uniq-loop (cdr ps))))
     (t (xa-chk-binder-uniq-loop (cdr ps)))))
 
 ;; Post-alias-expansion check rejecting `(values ...)` annotations on `lambda`/`bind`/`mv-let` binders even under
@@ -212249,9 +212289,11 @@ pF U2 ^ !pF0 xA8w
   (let* ((ps (nth 0 lh))
          (_uq (xa-chk-binder-uniq-loop ps))
          (_nv (xa-chk-binder-not-values-loop ps)))
-    (if (and (nth 2 lh) (xa-lam-ret-has-uniq-p (nth 3 lh)))
-      (error "Type error: uniqueness annotation ! is not supported in lambda/bind")
-      t)))
+    (cond
+      ((and (nth 2 lh) (xa-lam-ret-has-uniq-p (nth 3 lh)))
+       (error "Type error: uniqueness annotation ! is not supported in lambda/bind"))
+      ((nth 2 lh) (xa-bor-chk-not-here (nth 3 lh)))
+      (t t))))
 
 ;; Entry point verifying that all user forms obey Alien's pure-functional syntax subset (`--pure`).
 (def xa-check-pure-syntax (forms)
@@ -217433,6 +217475,7 @@ pF U2 ^ !pF0 xA8w
          (ctrs (if has (cdr tail) tail))
          (_eok (xa-tr-chk-contracts ctrs mdisp tdisp))
          (effs (xa-tr-norm-effs has (if has (car tail) nil)))
+         (_bor (xa-bor-chk-trait-sig ps ret mdisp tdisp))
          (_bang (if (or (xa-tr-has-bang-p ps) (xa-tr-has-bang-p ret))
                   (error (cat "Trait error: uniqueness annotation ! is not supported in the signature of method "
                            (cat mdisp (cat " of trait " tdisp))))
@@ -217513,6 +217556,7 @@ pF U2 ^ !pF0 xA8w
                    (xa-tr-parse-dmethod (car ms) tdisp tp)
                    (xa-tr-parse-method (car ms) tdisp tp)))
             (mlow (nth 0 rec))
+            (_bal (xa-bor-chk-trait-rec rec tdisp ctx))
             (_dup (if (xa-sb-has-p mlow seen)
                     (error (cat "Trait error: duplicate method " (cat (nth 1 rec) (cat " in trait " tdisp))))
                     t))
@@ -222864,16 +222908,16 @@ pF U2 ^ !pF0 xA8w
         (list ft)
         (xa-cmod-set-typtbl mod)))))
 
-;; Extracts per-parameter `!T` uniqueness base types from a `defun` parameter list for affine ownership checking.
+;; Extracts per-parameter uniqueness slots from a `defun` parameter list for affine ownership checking: a base string
+;; for `!T`, `(bor . base)` for a `&T` borrow (Wave-T18), else nil.
 (def xa-parse-param-uniques (ps uacc hasu)
   (if (null ps)
     (cons (reverse uacc) hasu)
     (let ((p (car ps)))
       (if (and (pairp p) (pairp (cdr p)))
-        (let ((rawt (nth 1 p)))
-          (if (xa-type-is-unique-p rawt)
-            (xa-parse-param-uniques (cdr ps) (cons (xa-type-unique-base rawt) uacc) t)
-            (xa-parse-param-uniques (cdr ps) (cons nil uacc) hasu)))
+        (let* ((rawt (nth 1 p))
+               (slot (xa-bor-param-slot rawt)))
+          (xa-parse-param-uniques (cdr ps) (cons slot uacc) (or hasu (not (null slot)))))
         (xa-parse-param-uniques (cdr ps) (cons nil uacc) hasu)))))
 
 ;; Records a function's uniqueness signature in `utbl` (marking `?has_uniq` when used) and its capability
@@ -223134,6 +223178,7 @@ pF U2 ^ !pF0 xA8w
                    (xa-validate-fn-type-effs (if (car sig) (cons rawret rawptypes) rawptypes) fneffset)
                    t))
          (runiq (if (and (car sig) (xa-type-is-unique-p rawret)) (xa-type-unique-base rawret) nil))
+         (_bret (if (car sig) (xa-bor-chk-not-here rawret) t))
          (cres (if (nth 2 sig) (xa-parse-fn-cap-spec-in (nth 3 sig) fneffset) nil))
          (cspec (if (null cres) nil (nth 0 cres)))
          (fneffdecl (if (null cres) nil (nth 1 cres)))
@@ -230492,6 +230537,7 @@ pF U2 ^ !pF0 xA8w
        (if (equal vk "vec")
          (xa-gtyp-raw-eval (nth 1 pr) tmap st0 (cons (list 10 vk vn) kstk))
          (xa-gtyp-raw-cont (xa-gtyp-mk-vn vk (xa-vecn-packed-elem vk) vn) tmap st0 kstk))))
+    ((xa-bor-type-p rawt) (xa-gtyp-raw-eval (xa-bor-erase rawt) tmap st0 kstk))
     ((xa-rec-type-p rawt) (xa-gtrec-raw-start rawt tmap st0 kstk))
     ((xa-type-is-unique-p rawt)
      (let ((ubase (xa-type-unique-base rawt)))
@@ -230768,7 +230814,7 @@ pF U2 ^ !pF0 xA8w
          (xa-gtyp-resolve-ev (car args) subst (cons (list 0 (car d) (nth 1 d) nil (cdr args) lits) kstk) (+ n 1))))
       ((and (pairp d) (equal (car d) "h") (pairp (xa-nth-safe 2 d)))
        (let ((lits (nth 2 d)))
-         (xa-gtyp-resolve-ev (car lits) subst (cons (list 8 (nth 1 d) nil (cdr lits)) kstk) (+ n 1))))
+         (xa-gtyp-resolve-ev (car lits) subst (cons (list 8 (nth 1 d) nil (cdr lits) (xa-gtyp-het-obl d)) kstk) (+ n 1))))
       ((and (pairp d) (equal (car d) "values") (pairp (nth 1 d)))
        (let ((ts (nth 1 d))
              (expl (xa-nth-safe 2 d)))
@@ -230852,8 +230898,8 @@ pF U2 ^ !pF0 xA8w
          (let ((ndone (cons val (nth 2 fr)))
                (todo (nth 3 fr)))
            (if (null todo)
-             (xa-gtyp-resolve-cont (list "h" (nth 1 fr) (reverse ndone)) subst rem n)
-             (xa-gtyp-resolve-ev (car todo) subst (cons (list 8 (nth 1 fr) ndone (cdr todo)) rem) n))))))))
+             (xa-gtyp-resolve-cont (xa-gtyp-mk-h (nth 1 fr) (reverse ndone) (nth 4 fr)) subst rem n)
+             (xa-gtyp-resolve-ev (car todo) subst (cons (list 8 (nth 1 fr) ndone (cdr todo) (nth 4 fr)) rem) n))))))))
 
 ;; Deeply resolves every type term in a list under `subst`.
 (def xa-gtyp-resolve-list (xs subst acc)
@@ -231033,13 +231079,45 @@ pF U2 ^ !pF0 xA8w
       (t nil))))
 
 ;; Type of a heterogeneous `(list ...)` literal: `("h" "list" ds)` records its distinct element types `ds` so
-;; the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays the
-;; element-less `("h" "list")` past `xa-gtyp-or-lim` distinct types or when an element type is not closed
+;; the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays
+;; element-less past `xa-gtyp-or-lim` distinct types or when an element type is not closed
 ;; (`xa-gtyp-het-closed-p`), so `ds` never holds a variable, skolem or function type that the instantiation,
-;; generalization, erasure and effect-binding walkers would have to rewrite.
+;; generalization, erasure and effect-binding walkers would have to rewrite. An element-less literal still records
+;; the resolved element types owing a negative effect claim as `("h" "list" nil obl)`, so the list owes them too.
 (def xa-gtyp-mk-het-list (ts subst)
   (let ((ds (xa-gtyp-het-distinct ts subst nil 0)))
-    (if (null ds) (list "h" "list") (list "h" "list" ds))))
+    (if (null ds) (xa-gtyp-mk-h "list" nil (xa-gtyp-het-obl-collect ts subst nil)) (list "h" "list" ds))))
+
+;; Heterogeneous container type `("h" ctor ds obl)` with recorded element types `ds` and obligated element types
+;; `obl` (`xa-gtyp-mk-het-list`), dropping empty trailing slots so a list owing nothing keeps its old shape.
+(def xa-gtyp-mk-h (ctor ds obl)
+  (cond
+    ((pairp obl) (list "h" ctor (if (pairp ds) ds nil) obl))
+    ((pairp ds) (list "h" ctor ds))
+    (t (list "h" ctor))))
+
+;; Obligation slot (slot 3) of a heterogeneous type: the element types owing a negative effect claim, else nil.
+(def xa-gtyp-het-obl (h)
+  (let ((o (xa-nth-safe 3 h)))
+    (if (pairp o) o nil)))
+
+;; Distinct resolved element types of `ts` that owe a negative effect claim at any depth (`xa-gtyp-eff-claim-neg-p`,
+;; which reads a nested obligated list through its slot 3), appended to `acc`.
+(def xa-gtyp-het-obl-collect (ts subst acc)
+  (if (null ts)
+    (reverse acc)
+    (let ((d (xa-gtyp-deref (car ts) subst)))
+      (if (xa-gtyp-eff-claim-neg-p d subst)
+        (let ((r (xa-gtyp-resolve-eval d subst nil)))
+          (xa-gtyp-het-obl-collect (cdr ts) subst (if (xa-gtyp-or-member-p r acc) acc (cons r acc))))
+        (xa-gtyp-het-obl-collect (cdr ts) subst acc)))))
+
+;; Union of two obligation slots (`xa-gtyp-het-obl`), keeping the order of `a` then the new members of `b`.
+(def xa-gtyp-het-obl-union (a b)
+  (cond
+    ((null b) a)
+    ((xa-gtyp-or-member-p (car b) a) (xa-gtyp-het-obl-union a (cdr b)))
+    (t (xa-gtyp-het-obl-union (xa-append-fast a (list (car b))) (cdr b)))))
 
 ;; Collects the distinct (`equal`) dereferenced element types of a heterogeneous list literal, or `nil` once
 ;; more than `xa-gtyp-or-lim` of them turn up or one of them is not closed.
@@ -231070,6 +231148,7 @@ pF U2 ^ !pF0 xA8w
          (let* ((s1 (xa-rev-prepend (nth 2 t0) rem))
                 (lits (xa-nth-safe 3 t0)))
            (xa-gtyp-het-closed-p (if (pairp lits) (xa-rev-prepend lits s1) s1) subst (+ n 1))))
+        ((and (equal (car t0) "h") (pairp (xa-gtyp-het-obl t0))) nil)
         ((equal (car t0) "h")
          (let ((lits (xa-nth-safe 2 t0)))
            (xa-gtyp-het-closed-p (if (pairp lits) (xa-rev-prepend lits rem) rem) subst (+ n 1))))
@@ -231099,11 +231178,16 @@ pF U2 ^ !pF0 xA8w
     (xa-gtyp-or-elem-type-p (xa-gtyp-deref (car (nth 2 g)) subst) subst)))
 
 ;; Branch join of two heterogeneous list types: the result records the element types of both sides, or none
-;; when either side records none.
+;; when either side records none; then it owes the obligations of both sides (slot 3, or a side's own recorded
+;; obligated element types).
 (def xa-gtyp-het-list-join (h1 h2 subst)
   (if (and (xa-gtyp-het-list-elems-p h1) (xa-gtyp-het-list-elems-p h2))
     (xa-gtyp-mk-het-list (xa-append-fast (nth 2 h1) (nth 2 h2)) subst)
-    (list "h" "list")))
+    (xa-gtyp-mk-h "list" nil (xa-gtyp-het-obl-union (xa-gtyp-het-own-obl h1 subst) (xa-gtyp-het-own-obl h2 subst)))))
+
+;; Obligations a heterogeneous type owes: its slot 3, or the obligated members of its recorded element types.
+(def xa-gtyp-het-own-obl (h subst)
+  (xa-gtyp-het-obl-union (xa-gtyp-het-obl h) (xa-gtyp-het-obl-collect (xa-gtyp-het-elems h) subst nil)))
 
 ;; Element types a heterogeneous literal type `("h" ctor elems)` carries (one per literal slot or distinct closed
 ;; set from `xa-gtyp-mk-het-list`), or `nil` when it carries none (an `append` result or non-closed element).
@@ -231208,7 +231292,9 @@ pF U2 ^ !pF0 xA8w
            (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
         ((equal (car t0) "h")
          (let ((lits (xa-nth-safe 2 t0)))
-           (xa-gtyp-eff-claim-pol-p (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem) subst (+ n 1))))
+           (xa-gtyp-eff-claim-pol-p
+             (xa-gtyp-claim-push-pol (xa-gtyp-het-obl t0) pos (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem))
+             subst (+ n 1))))
         ((or (equal (car t0) "or") (equal (car t0) "values"))
          (xa-gtyp-eff-claim-pol-p (xa-gtyp-claim-push-pol (nth 1 t0) pos rem) subst (+ n 1)))
         ((equal (car t0) "?") (xa-gtyp-eff-claim-pol-p (cons (cons (nth 1 t0) pos) rem) subst (+ n 1)))
@@ -232018,10 +232104,10 @@ pF U2 ^ !pF0 xA8w
            (xa-gtyp-strip-vec-tp-ev (car lits) (cons (list 7 (car t0) (nth 1 t0) nil nil (cdr lits)) kstk))
            (xa-gtyp-strip-vec-tp-cont t0 kstk))
          (xa-gtyp-strip-vec-tp-ev (car as) (cons (list 0 (car t0) (nth 1 t0) nil (cdr as) lits) kstk)))))
-    ((and (equal (car t0) "h") (equal (nth 1 t0) "list")) (xa-gtyp-strip-vec-tp-cont (list "h" "list") kstk))
+    ((and (equal (car t0) "h") (equal (nth 1 t0) "list")) (xa-gtyp-strip-vec-tp-cont (xa-gtyp-strip-het-list t0) kstk))
     ((and (equal (car t0) "h") (pairp (xa-nth-safe 2 t0)))
      (let ((lits (nth 2 t0)))
-       (xa-gtyp-strip-vec-tp-ev (car lits) (cons (list 8 (nth 1 t0) nil (cdr lits)) kstk))))
+       (xa-gtyp-strip-vec-tp-ev (car lits) (cons (list 8 (nth 1 t0) nil (cdr lits) (xa-gtyp-het-obl t0)) kstk))))
     ((and (equal (car t0) "values") (pairp (nth 1 t0)))
      (let ((ts (nth 1 t0))
            (expl (xa-nth-safe 2 t0)))
@@ -232105,20 +232191,25 @@ pF U2 ^ !pF0 xA8w
          (let ((ndone (cons val (nth 2 fr)))
                (rest (nth 3 fr)))
            (if (null rest)
-             (xa-gtyp-strip-vec-tp-cont (list "h" (nth 1 fr) (reverse ndone)) rem)
-             (xa-gtyp-strip-vec-tp-ev (car rest) (cons (list 8 (nth 1 fr) ndone (cdr rest)) rem)))))))))
+             (xa-gtyp-strip-vec-tp-cont (xa-gtyp-mk-h (nth 1 fr) (reverse ndone) (nth 4 fr)) rem)
+             (xa-gtyp-strip-vec-tp-ev (car rest) (cons (list 8 (nth 1 fr) ndone (cdr rest) (nth 4 fr)) rem)))))))))
 
 ;; Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers,
 ;; together with the element types a heterogeneous list literal records: a type variable or container slot
-;; may later hold other lists, which those element types would not cover.
+;; may later hold other lists, which those element types would not cover. The obligations stay (slot 3).
 (def xa-gtyp-strip-vec-tp (tp)
   (cond
     ((not (pairp tp)) tp)
     ((and (equal (car tp) "h") (equal (nth 1 tp) "list"))
-     (if (null (cdr (cdr tp))) tp (list "h" "list")))
+     (if (null (cdr (cdr tp))) tp (xa-gtyp-strip-het-list tp)))
     ((xa-gtyp-vec-tp-p tp) (list "tp" (nth 1 tp)))
     ((xa-gtyp-has-vec-tp-p (list tp)) (xa-gtyp-strip-vec-tp-ev tp nil))
     (t tp)))
+
+;; Element-less form of a heterogeneous list type `h` for a type-variable or container slot: its recorded element
+;; types go, but the obligations it owes stay as slot 3 (`xa-gtyp-het-own-obl`).
+(def xa-gtyp-strip-het-list (h)
+  (xa-gtyp-mk-h "list" nil (xa-gtyp-het-own-obl h nil)))
 
 ;; Explicit-stack HM + gradual + subtyping unifier (`car` = actual, `cdr` = expected) supporting `any`, `"nil"`,
 ;; nullable `"?"`, `"values"`, `"tuple"`, `"future"`, `"fn"` sub-effecting, `"uv"`, `"tp"`, structs, and `"h"`.
@@ -232329,7 +232420,8 @@ pF U2 ^ !pF0 xA8w
     (t (xa-gtyp-unify-loop-n rem subst n))))
 
 ;; `unify-loop-n` `h` / `g` arm: vec-literal into tuple pushes per-slot pairs, a monomorphic element covers an
-;; `(or A B ...)` destination, and the compatible path checks each literal slot.
+;; `(or A B ...)` destination, and the compatible path checks each literal slot. A literal owing a negative effect
+;; obligation never meets an `any` element slot (`(list any)`, `(pair any any)`, `(vec any)`), which would erase it.
 (def- xa-gtyp-unify-h-g (t1 t2 rem subst n)
   (cond
     ((and (equal (nth 1 t1) "vec") (equal (nth 1 t2) "tuple"))
@@ -232341,9 +232433,10 @@ pF U2 ^ !pF0 xA8w
     ((xa-gtyp-het-or-elem-p t1 t2 subst)
      (xa-gtyp-unify-loop-n (xa-gtyp-push-all-to-one (nth 2 t1) (car (nth 2 t2)) rem) subst n))
     ((xa-gtyp-het-compat-g-p t1 t2 subst)
-     (if (pairp (xa-nth-safe 3 t2))
-       (xa-gtyp-unify-lit-slots (xa-nth-safe 2 t1) (nth 3 t2) t2 rem subst n)
-       (xa-gtyp-unify-loop-n rem subst n)))
+     (cond
+       ((pairp (xa-nth-safe 3 t2)) (xa-gtyp-unify-lit-slots (xa-nth-safe 2 t1) (nth 3 t2) t2 rem subst n))
+       ((xa-gtyp-eff-claim-neg-p t1 subst) (cons nil subst))
+       (t (xa-gtyp-unify-loop-n rem subst n))))
     (t (cons nil subst))))
 
 ;; `unify-loop-n` `g` / `h` arm: fills slot-typed vectors when the generic shape is compatible.
@@ -233222,9 +233315,9 @@ pF U2 ^ !pF0 xA8w
              (as (xa-gtyp-bot-fill-hlits de da)))
          (cond
            ((pairp as)
-            (xa-gtyp-bot-fill-ev (car as) (car ls) subst (cons (list 5 (nth 1 de) nil (cdr as) (cdr ls)) kstk) n1 cm))
+            (xa-gtyp-bot-fill-ev (car as) (car ls) subst (cons (list 5 (nth 1 de) nil (cdr as) (cdr ls) (xa-gtyp-het-obl de)) kstk) n1 cm))
            ((and cm (not (null da))) (xa-gtyp-bot-fill-cont da subst kstk n1 cm))
-           (t (xa-gtyp-bot-fill-cont (if cm de (list "h" (nth 1 de))) subst kstk n1 cm)))))
+           (t (xa-gtyp-bot-fill-cont (if cm de (xa-gtyp-mk-h (nth 1 de) nil (xa-gtyp-het-own-obl de subst))) subst kstk n1 cm)))))
       ;; A narrowing that cannot line its constraint up (a union, another shape) adopts the constraint whole.
       ((and cm (not (null da))) (xa-gtyp-bot-fill-cont da subst kstk n1 cm))
       (t (xa-gtyp-bot-fill-cont (if cm de nil) subst kstk n1 cm)))))
@@ -233273,8 +233366,8 @@ pF U2 ^ !pF0 xA8w
                (as (nth 3 fr))
                (es (nth 4 fr)))
            (if (pairp es)
-             (xa-gtyp-bot-fill-ev (car as) (car es) subst (cons (list 5 (nth 1 fr) ndone (cdr as) (cdr es)) rem) n cm)
-             (xa-gtyp-bot-fill-cont (list "h" (nth 1 fr) (reverse ndone)) subst rem n cm))))
+             (xa-gtyp-bot-fill-ev (car as) (car es) subst (cons (list 5 (nth 1 fr) ndone (cdr as) (cdr es) (nth 5 fr)) rem) n cm)
+             (xa-gtyp-bot-fill-cont (xa-gtyp-mk-h (nth 1 fr) (reverse ndone) (nth 5 fr)) subst rem n cm))))
         (t
          (let ((ndone (cons val (nth 4 fr)))
                (as (nth 5 fr))
@@ -233670,17 +233763,17 @@ pF U2 ^ !pF0 xA8w
            (t (xa-gtyp-norm-base d1)))
          kstk dyn n1 strict-p))
       ((and (stringp d2) (pairp d1) (equal (car d1) "h") (xa-gtyp-het-compat-str-p d1 d2))
-       (xa-gtyp-join-cont (xa-gtyp-norm-base d2) kstk dyn n1 strict-p))
+       (xa-gtyp-join-cont (xa-gtyp-join-het-keep d1 (xa-gtyp-norm-base d2) subst) kstk dyn n1 strict-p))
       ((and (stringp d1) (pairp d2) (equal (car d2) "h") (xa-gtyp-het-compat-str-p d2 d1))
-       (xa-gtyp-join-cont (xa-gtyp-norm-base d1) kstk dyn n1 strict-p))
+       (xa-gtyp-join-cont (xa-gtyp-join-het-keep d2 (xa-gtyp-norm-base d1) subst) kstk dyn n1 strict-p))
       ((and (pairp d1) (pairp d2) (equal (car d1) "h")
             (or (equal (car d2) "g") (equal (car d2) "m"))
             (xa-gtyp-het-compat-g-p d1 d2 (car dyn)))
-       (xa-gtyp-join-cont d2 kstk dyn n1 strict-p))
+       (xa-gtyp-join-cont (xa-gtyp-join-het-keep d1 d2 subst) kstk dyn n1 strict-p))
       ((and (pairp d1) (pairp d2) (equal (car d2) "h")
             (or (equal (car d1) "g") (equal (car d1) "m"))
             (xa-gtyp-het-compat-g-p d2 d1 (car dyn)))
-       (xa-gtyp-join-cont d1 kstk dyn n1 strict-p))
+       (xa-gtyp-join-cont (xa-gtyp-join-het-keep d2 d1 subst) kstk dyn n1 strict-p))
       ((and (pairp d1) (pairp d2) (equal (car d1) "h") (equal (car d2) "h")
             (equal (nth 1 d1) "list") (equal (nth 1 d2) "list"))
        (xa-gtyp-join-cont (xa-gtyp-het-list-join d1 d2 subst) kstk dyn n1 strict-p))
@@ -233726,6 +233819,15 @@ pF U2 ^ !pF0 xA8w
         (if (car ur2)
           (cons (xa-gtyp-bot-keep d2 d1 (car (cdr ur2))) (cdr ur2))
           (cons nil dyn))))))
+
+;; Branch join `r` of a heterogeneous type `h` with a bare or `any`-element container, kept when `h` owes a negative
+;; effect obligation that `r` no longer does: a list joins as an element-less list owing both sides' obligations, any
+;; other container as the closed union of both sides, so the obligation survives the join.
+(def xa-gtyp-join-het-keep (h r subst)
+  (cond
+    ((or (null (xa-gtyp-eff-claim-neg-p h subst)) (xa-gtyp-eff-claim-neg-p r subst)) r)
+    ((equal (nth 1 h) "list") (xa-gtyp-mk-h "list" nil (xa-gtyp-het-own-obl h subst)))
+    (t (xa-gtyp-mk-or (list h r)))))
 
 ;; Continuation step of `xa-gtyp-join-eval` rebuilding joined `"g"`, `"fn"`, `"values"`, heterogeneous vector and `"?"` type
 ;; terms while threading node count `n`.
@@ -234577,8 +234679,16 @@ pF U2 ^ !pF0 xA8w
 (def xa-gtyp-lit-elems-fit (es u dyn)
   (if (null es)
     (cons t dyn)
-    (let ((ur (xa-gtyp-compat-one (car es) u dyn)))
+    (let ((ur (xa-gtyp-lit-elem-fit (car es) u dyn)))
       (if (car ur) (xa-gtyp-lit-elems-fit (cdr es) u (cdr ur)) (cons nil dyn)))))
+
+;; One literal element type `te` against the expected element type `u` (`(ok . dyn)`): an element owing a negative
+;; effect obligation fits only an element type that owes one too (never `any`, a bare container or a bare `fn`, which
+;; would erase it); any other element meets `u` as usual (`xa-gtyp-compat-one`).
+(def xa-gtyp-lit-elem-fit (te u dyn)
+  (if (and (xa-gtyp-eff-claim-neg-p te (car dyn)) (null (xa-gtyp-eff-claim-neg-p u (car dyn))))
+    (cons nil dyn)
+    (xa-gtyp-compat-one te u dyn)))
 
 ;; Accepts the list/vector literal `e`, whose inferred heterogeneous type is `ta`, as the expected `(list U)` /
 ;; `(vec U)` type `tk` of the same constructor when every element fits `U`, so `(list 1 "a")` is a
@@ -234597,7 +234707,26 @@ pF U2 ^ !pF0 xA8w
           (equal (xa-list-len (nth 2 dk)) 1)
           (xa-gtyp-lit-ctor-expr-p e env state))
       (xa-gtyp-lit-elems-fit (xa-gtyp-het-elems da) (car (nth 2 dk)) dyn)
-      (cons nil dyn))))
+      (xa-gtyp-lit-fit-obl-list e da dk env state dyn))))
+
+;; `xa-gtyp-lit-fit` for a `(list ...)` literal `e` whose inferred type `da` is an element-less heterogeneous list
+;; owing obligations (slot 3) against an expected `(list U)` `dk` (xa-gtyp-lit-fit-obl), else `(nil . dyn)`.
+(def xa-gtyp-lit-fit-obl-list (e da dk env state dyn)
+  (if (and (pairp da) (equal (car da) "h") (equal (nth 1 da) "list") (pairp (xa-gtyp-het-obl da))
+           (pairp dk) (equal (car dk) "g") (equal (nth 1 dk) "list") (equal (xa-list-len (nth 2 dk)) 1)
+           (xa-gtyp-lit-ctor-expr-p e env state) (equal (xa-bi-name (string-downcase (str (car e)))) "list"))
+    (xa-gtyp-lit-fit-obl (cdr e) (car (nth 2 dk)) env state dyn)
+    (cons nil dyn)))
+
+;; `xa-gtyp-lit-fit` for an element-less `(list e1 ... en)` literal owing obligations (`("h" "list" nil obl)`): the
+;; element forms `es` are typed again one by one and each must fit `u`, so a declared `(list (or i64 (fn ...)))`
+;; binder keeps the claim of every element. Returns `(ok . dyn)`.
+(def xa-gtyp-lit-fit-obl (es u env state dyn)
+  (if (null es)
+    (cons t dyn)
+    (let* ((er (xa-gtyp-eval (car es) env nil state dyn))
+           (ur (xa-gtyp-lit-elem-fit (car er) u (cdr er))))
+      (if (car ur) (xa-gtyp-lit-fit-obl (cdr es) u env state (cdr ur)) (cons nil dyn)))))
 
 ;; Replaces the type of every list/vector literal argument that `xa-gtyp-lit-fit` accepts with its expected type,
 ;; so the ordinary argument check that follows sees a fitting container, and gives an inline `lambda` argument a
@@ -234733,7 +234862,18 @@ pF U2 ^ !pF0 xA8w
     (cons nil dyn)
     (let* ((d0 (xa-sym-widen-deep (xa-gtyp-strip-vec-tp (xa-gtyp-deref (car xs) (car dyn)))))
            (hasany (null d0)))
-      (xa-gtyp-join-list-loop (cdr xs) d0 hasany dyn))))
+      (xa-gtyp-join-list-keep-neg xs (xa-gtyp-join-list-loop (cdr xs) d0 hasany dyn)))))
+
+;; Join answer `jr` of the element types `xs`, made `"__het__"` when an element owes a negative effect obligation the
+;; joined type no longer owes (an `any` sibling, or two list-like or vec-like elements widened to a bare container),
+;; so the literal keeps each element's type (`xa-gtyp-mk-het-list` collects the obligation, a vector its slots).
+(def xa-gtyp-join-list-keep-neg (xs jr)
+  (let ((r (car jr))
+        (subst (car (cdr jr))))
+    (if (or (equal r "__het__") (equal r "__err__") (xa-gtyp-eff-claim-neg-p r subst)
+            (null (xa-gtyp-any-neg-p xs subst)))
+      jr
+      (cons "__het__" (cdr jr)))))
 
 ;; Infers the container type of an untagged `(vec ...)` call from its element types (`("g" "vec" (T) arg_vals)`
 ;; or `("h" "vec" arg_vals)`), preserving per-slot literal types for fixed-arity `(tuple ...)` checking.
@@ -235724,7 +235864,8 @@ pF U2 ^ !pF0 xA8w
             (cons nil dyn)))))))
 
 ;; Infers the result type of `(append ...)`, returning `("g" "list" (T))` when homogeneous, `"list"` if
-;; unconstrained, or `("h" "list")` when operand element types conflict.
+;; unconstrained, or an element-less `("h" "list")` when operand element types conflict, which owes the union of the
+;; operands' obligations (`xa-gtyp-append-obl`).
 (def xa-gtyp-eval-append (arg_vals dyn)
   (if (null arg_vals)
     (cons nil dyn)
@@ -235733,12 +235874,34 @@ pF U2 ^ !pF0 xA8w
            (dyn1 (cons (car dyn) (+ gid 1)))
            (res (xa-gtyp-eval-append-loop arg_vals uv dyn1)))
       (if (null (car res))
-        (cons (list "h" "list") dyn)
+        (cons (xa-gtyp-mk-h "list" nil (xa-gtyp-append-obl arg_vals (car dyn) nil)) dyn)
         (let* ((dyn2 (cdr res))
                (rt (xa-gtyp-resolve-eval uv (car dyn2) nil)))
-          (if (or (null rt) (null (xa-gtyp-own-uv-or-nil rt gid)))
-            (cons "list" dyn2)
-            (cons (list "g" "list" (list rt)) dyn2)))))))
+          (cons (xa-gtyp-append-keep-neg
+                  (if (or (null rt) (null (xa-gtyp-own-uv-or-nil rt gid))) "list" (list "g" "list" (list rt))) arg_vals (car dyn2))
+                dyn2))))))
+
+;; `append` result `r` kept as an element-less list owing the operands' obligations (`xa-gtyp-append-obl`) when an
+;; operand owes one that `r` no longer does (an `any` element slot or a bare `list` absorbed it).
+(def xa-gtyp-append-keep-neg (r ts subst)
+  (if (xa-gtyp-eff-claim-neg-p r subst)
+    r
+    (let ((obl (xa-gtyp-append-obl ts subst nil)))
+      (if (null obl) r (xa-gtyp-mk-h "list" nil obl)))))
+
+;; Union of the obligations the `append` operands `ts` owe: a heterogeneous operand's own (`xa-gtyp-het-own-obl`), the
+;; element type of an obligated `(list E)`, or any other obligated operand type itself.
+(def xa-gtyp-append-obl (ts subst acc)
+  (if (null ts)
+    acc
+    (let ((d (xa-gtyp-deref (car ts) subst)))
+      (xa-gtyp-append-obl (cdr ts) subst
+        (cond
+          ((and (pairp d) (equal (car d) "h")) (xa-gtyp-het-obl-union acc (xa-gtyp-het-own-obl d subst)))
+          ((null (xa-gtyp-eff-claim-neg-p d subst)) acc)
+          ((and (pairp d) (equal (car d) "g") (equal (nth 1 d) "list") (equal (xa-list-len (nth 2 d)) 1))
+           (xa-gtyp-het-obl-union acc (list (xa-gtyp-resolve-eval (car (nth 2 d)) subst nil))))
+          (t (xa-gtyp-het-obl-union acc (list (xa-gtyp-resolve-eval d subst nil)))))))))
 
 ;; Tail-recursive explicit-stack helper testing whether every branch of a union/type term is known non-pair/non-list
 ;; (`"nil"` is the empty list, and `(? T)` is non-pair only when `T` is, mirroring `xa-typ-non-pair-p`'s `opt:` unwrap).
@@ -238505,8 +238668,9 @@ pF U2 ^ !pF0 xA8w
 ;; `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
 ;; fills: `nil` fills nothing, a literal `(list e1 ... en)` fills them in order (each element typed on its own), a
 ;; `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
-;; recorded element types may put any of them anywhere, a union or `(? L)` may be any of its lists, and any other list
-;; holds elements of unknown type.
+;; recorded element types may put any of them anywhere, an element-less one owing obligations (slot 3) may put any of
+;; them or an unknown value anywhere, a union or `(? L)` may be any of its lists, and any other list holds elements of
+;; unknown type.
 (def xa-gtyp-chk-apply-rest-claims (lt lo ps env state dyn)
   (cond
     ((or (null ps) (equal lt "nil")) dyn)
@@ -238523,6 +238687,8 @@ pF U2 ^ !pF0 xA8w
      (xa-gtyp-chk-apply-same-claims (list (car (nth 2 lt))) ps state dyn))
     ((and (pairp lt) (equal (car lt) "h") (equal (nth 1 lt) "list") (pairp (xa-nth-safe 2 lt)))
      (xa-gtyp-chk-apply-same-claims (nth 2 lt) ps state dyn))
+    ((and (pairp lt) (equal (car lt) "h") (pairp (xa-gtyp-het-obl lt)))
+     (xa-gtyp-chk-apply-same-claims (cons nil (xa-gtyp-het-obl lt)) ps state dyn))
     (t (xa-gtyp-chk-apply-same-claims (list nil) ps state dyn))))
 
 ;; `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `apply` may spread.
@@ -238695,7 +238861,7 @@ pF U2 ^ !pF0 xA8w
             (ub (list "uv" (+ gid 1)))
             (fexp (list "fn" (list ua) ub))
             (cexp (list "g" ctor (list ua)))
-            (dyn1 (cons (car dyn) (+ gid 2)))
+            (dyn1 (xa-gtyp-ho-het-chk hn (nth 1 arg_vals) state (cons (car dyn) (+ gid 2))))
             (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals (list fexp cexp) state dyn1))
             (_sl (xa-gtyp-chk-strict-lam-args args_orig (list fexp cexp) state dyn2))
             (dyn3 (xa-gtyp-refine-lambda-args hn args_orig arg_vals (list fexp cexp) env state dyn2))
@@ -238712,7 +238878,7 @@ pF U2 ^ !pF0 xA8w
             (uret (list "uv" (+ gid 3)))
             (fexp (list "fn" (list ua) ub))
             (cexp (list "fn" (list uacc ub) uret))
-            (dyn0 (cons (car dyn) (+ gid 4)))
+            (dyn0 (xa-gtyp-ho-het-chk hn (nth 3 arg_vals) state (cons (car dyn) (+ gid 4))))
             (txs (xa-gtyp-vn-unindex (xa-gtyp-deref (nth 3 arg_vals) (car dyn0))))
             (dyn1
               (cond
@@ -238782,6 +238948,14 @@ pF U2 ^ !pF0 xA8w
                     (cons (xa-gtyp-bot-keep tret tinit (car dyn5)) dyn5))
                   (cons (list "u" tinit tret) dyn4)))))))))
     (t nil)))
+
+;; Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3) as the collection of a
+;; higher-order builtin, whose callback would receive its elements as `any` (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
+(def xa-gtyp-ho-het-chk (hn tc state dyn)
+  (let ((d (xa-gtyp-deref tc (car dyn))))
+    (if (and (pairp d) (equal (car d) "h") (null (xa-gtyp-het-elems d)))
+      (cdr (xa-gtyp-vecref-neg-chk hn d nil state (cons nil dyn)))
+      dyn)))
 
 ;; Evaluates a call site in the generic typechecker and forwards its result to the same charged continuation.
 (def xa-gtyp-apply-call (hn args_orig arg_vals env kstk state dyn)
@@ -241713,6 +241887,7 @@ pF U2 ^ !pF0 xA8w
           (rem (cdr stk)))
       (cond
         ((null t0) (xa-strict-check-raw-type-loop rem st0 ctx what))
+        ((xa-bor-type-p t0) (xa-strict-check-raw-type-loop (cons (xa-bor-erase t0) rem) st0 ctx what))
         ((not (null (xa-eff-token-name t0))) (xa-strict-check-raw-type-loop rem st0 ctx what))
         ((symbolp t0)
          (let* ((raws (string-downcase (str t0)))
@@ -247658,22 +247833,107 @@ pF U2 ^ !pF0 xA8w
          (cons t (cons (list (nth 1 args) nil active shad nil) rem)))
         (t nil)))))
 
-;; Recognizes pass-through (`0`) or in-place updatable (`1`: `map-put`/`put`) self-TCO arguments for HAMT map FBIP.
-(def xa-o2-mlin-self-arg-k (ak active shad funs)
+;; Explicit-stack walk of a self-call argument of an `-O2` linear candidate `active` over `(expr . shad)` items:
+;; accepts the parameter itself, an update chain on it (`mode` `'m`: `put`/`map-put` target slot 0; `'r`: the `cons`
+;; tail) and joins of those (`if`, catch-all `cond`/`case`, `let`/`let*`, `progn`, diverging arms). Returns
+;; `(kind . checks)`, kind 1 when some arm updates and 0 when every arm passes the parameter through, `checks` every
+;; other subexpression (tests, keys, values, binder right-hand sides, diverging arms) the caller's linearity scan
+;; proves never mentions `active`; nil when the argument has any other shape.
+(def xa-o2-join-arg-walk (stk mode active funs upd checks)
+  (if (null stk)
+    (cons (if upd 1 0) checks)
+    (let* ((e (car (car stk)))
+           (sh (cdr (car stk))))
+      (cond
+        ((symbolp e) (if (xa-o2-is-var-p e active) (xa-o2-join-arg-walk (cdr stk) mode active funs upd checks) nil))
+        ((not (and (pairp e) (symbolp (car e)) (not (null (car e))) (xa-proper-list-p e)))
+         nil)
+        (t
+         (let ((r (xa-o2-join-form-step (str (car e)) (cdr e) sh mode active funs)))
+           (if (null r)
+             nil
+             (xa-o2-join-arg-walk (xa-append-fast (car r) (cdr stk)) mode active funs (or upd (nth 1 r))
+               (xa-append-fast (nth 2 r) checks)))))))))
+
+;; One xa-o2-join-arg-walk step for the form `(hn . args)`: `(arms upd-p checks)`, or nil for a shape it rejects (a
+;; two-armed `if` or a `cond`/`case` without a catch-all falls through to nil, which is no linear value). `funs` is the
+;; module function table, or `'none` when unknown, in which case a shadowable `error` never counts as diverging.
+(def xa-o2-join-form-step (hn args sh mode active funs)
+  (let ((argc (xa-list-len args)))
+    (cond
+      ((equal hn "if")
+       (if (equal argc 3) (list (list (cons (nth 1 args) sh) (cons (nth 2 args) sh)) nil (list (car args))) nil))
+      ((equal hn "progn")
+       (if (> argc 0) (list (list (cons (xa-o2-join-last args) sh)) nil (xa-o2-join-butlast args nil)) nil))
+      ((equal hn "cond") (xa-o2-join-cond args sh funs nil nil))
+      ((equal hn "case") (if (> argc 1) (xa-o2-join-case (cdr args) sh nil (list (car args))) nil))
+      ((or (equal hn "let") (equal hn "let*")) (xa-o2-join-let args sh active))
+      ((or (equal hn "return-val") (equal hn "__xa_b_error")) (list nil nil args))
+      ((or (xa-sb-has-p hn sh) (eq funs 'none) (not (null (xa-sb-get hn funs))))
+       (if (and (eq mode 'r) (equal hn "cons") (equal argc 2) (null (xa-sb-has-p hn sh)))
+         (list (list (cons (nth 1 args) sh)) t (list (car args)))
+         nil))
+      ((or (equal hn "error") (equal hn "__xa_contract_fail")) (list nil nil args))
+      ((and (eq mode 'm) (equal argc 3) (or (equal hn "put") (equal hn "map-put")))
+       (list (list (cons (car args) sh)) t (cdr args)))
+      ((and (eq mode 'r) (equal argc 2) (equal hn "cons")) (list (list (cons (nth 1 args) sh)) t (list (car args))))
+      (t nil))))
+
+;; `cond` step: every clause needs a body and the last test must be a catch-all, else nil. Returns the last body forms
+;; as arms and the tests plus the other body forms as checks.
+(def xa-o2-join-cond (cls sh funs arms checks)
   (cond
-    ((xa-o2-is-var-p ak active) (cons 0 nil))
-    ((or (null (pairp ak)) (null (symbolp (car ak)))) nil)
-    (t
-     (let* ((op (str (car ak)))
-            (args (cdr ak)))
-       (cond
-         ((or (not (null (xa-sb-has-p op shad))) (not (null (xa-sb-get op funs))))
-          nil)
-         ((not (equal (xa-list-len args) 3)) nil)
-         ((and (or (equal op "map-put") (equal op "put"))
-            (xa-o2-is-var-p (car args) active))
-          (cons 1 (list (nth 1 args) (nth 2 args))))
-         (t nil))))))
+    ((not (and (pairp cls) (pairp (car cls)) (xa-proper-list-p (car cls)) (pairp (cdr (car cls))))) nil)
+    ((pairp (cdr cls))
+     (xa-o2-join-cond (cdr cls) sh funs (cons (cons (xa-o2-join-last (cdr (car cls))) sh) arms)
+       (cons (car (car cls)) (xa-o2-join-butlast (cdr (car cls)) checks))))
+    ((xa-typ-cond-catch-all-p (car (car cls)) sh (if (eq funs 'none) nil funs))
+     (list (cons (cons (xa-o2-join-last (cdr (car cls))) sh) arms) nil (xa-o2-join-butlast (cdr (car cls)) checks)))
+    (t nil)))
+
+;; `case` step: every clause needs a body and the last head must be a `t`/`else` default, else nil. Clause keys are
+;; data, so only the key expression (already in `checks`) and the non-final body forms are checks.
+(def xa-o2-join-case (cls sh arms checks)
+  (cond
+    ((not (and (pairp cls) (pairp (car cls)) (xa-proper-list-p (car cls)) (pairp (cdr (car cls))))) nil)
+    ((pairp (cdr cls))
+     (xa-o2-join-case (cdr cls) sh (cons (cons (xa-o2-join-last (cdr (car cls))) sh) arms)
+       (xa-o2-join-butlast (cdr (car cls)) checks)))
+    ((xa-case-is-def-head-p (car (car cls)))
+     (list (cons (cons (xa-o2-join-last (cdr (car cls))) sh) arms) nil (xa-o2-join-butlast (cdr (car cls)) checks)))
+    (t nil)))
+
+;; `let`/`let*` step: the body's last form is the arm (its binders shadow operator names), the right-hand sides and
+;; the other body forms are checks; nil for a malformed binding or one that rebinds `active`.
+(def xa-o2-join-let (args sh active)
+  (if (and (pairp args) (pairp (cdr args)) (xa-proper-list-p (car args)) (xa-o2-join-bnds-ok-p (car args) active))
+    (let ((nsh (xa-sym-set-add-list (xa-o2-let-bnd-names (car args) nil) sh)))
+      (list (list (cons (xa-o2-join-last (cdr args)) nsh)) nil
+        (xa-o2-collect-rhss (car args) (xa-o2-join-butlast (cdr args) nil))))
+    nil))
+
+;; True when every binding of a walked `let` is `(name rhs)` with a symbol name other than `active`.
+(def xa-o2-join-bnds-ok-p (bnds active)
+  (cond
+    ((null bnds) t)
+    ((and (pairp (car bnds)) (symbolp (car (car bnds))) (not (null (car (car bnds)))) (pairp (cdr (car bnds)))
+          (null (cdr (cdr (car bnds)))) (not (xa-o2-is-var-p (car (car bnds)) active)))
+     (xa-o2-join-bnds-ok-p (cdr bnds) active))
+    (t nil)))
+
+;; Last element of a non-empty proper list.
+(def xa-o2-join-last (xs)
+  (if (pairp (cdr xs)) (xa-o2-join-last (cdr xs)) (car xs)))
+
+;; Every element but the last of a non-empty proper list, prepended in reverse onto `acc`.
+(def xa-o2-join-butlast (xs acc)
+  (if (pairp (cdr xs)) (xa-o2-join-butlast (cdr xs) (cons (car xs) acc)) acc))
+
+;; Recognizes a pass-through (`0`) or in-place updating (`1`: a `map-put`/`put` chain) self-TCO argument for HAMT map
+;; FBIP, also through joins (xa-o2-join-arg-walk): `(kind . checks)`, `checks` being the expressions that may not
+;; mention the map, or nil.
+(def xa-o2-mlin-self-arg-k (ak active shad funs)
+  (xa-o2-join-arg-walk (list (cons ak shad)) 'm active funs nil nil))
 
 ;; Explicit-stack FBIP HAMT map linearity checker proving a map parameter never aliases and has an in-place
 ;; `map-put` self-TCO.
@@ -247794,7 +248054,7 @@ pF U2 ^ !pF0 xA8w
                              (let* ((kind (car akres))
                                     (nreuse (if (equal kind 1) t has-reuse))
                                     (s1 (xa-o2-mlin-push-other-args args 0 k active shad rem))
-                                    (s2 (if (equal kind 0) s1 (xa-o2-mlin-push-nontail (cdr akres) active shad nil s1))))
+                                    (s2 (xa-o2-mlin-push-nontail (cdr akres) active shad nil s1)))
                                (xa-o2-mlin-loop s2 fname arity k funs nreuse))))))
                       (t
                        (xa-o2-mlin-loop (xa-o2-mlin-push-nontail args active shad canread rem) fname arity k funs has-reuse))))))))))))))
@@ -248019,15 +248279,6 @@ pF U2 ^ !pF0 xA8w
                (nshad (xa-avl-put v0 t shad)))
           (xa-o2-rlin-letstar-step (cdr bnds) lbody tail nact nshad (cons (list (nth 1 b0) nil active shad) rem)))))))
 
-;; Recognizes `(cons elem active)` accumulator extension in a self-TCO call.
-(def xa-o2-rlin-cons-of-p (expr active shad)
-  (and (pairp expr)
-    (symbolp (car expr))
-    (equal (str (car expr)) "cons")
-    (null (xa-sb-has-p "cons" shad))
-    (equal (xa-list-len (cdr expr)) 2)
-    (xa-o2-is-var-p (nth 2 expr) active)))
-
 ;; Recognizes `(reverse active)` in tail position for in-place destructive list reversal.
 (def xa-o2-rlin-rev-of-p (expr active shad)
   (and (pairp expr)
@@ -248166,19 +248417,8 @@ pF U2 ^ !pF0 xA8w
                  ((and (equal hn fname) (null (xa-sb-has-p hn shad)))
                   (if (or (null tail) (not (equal (xa-list-len args) arity)))
                     nil
-                    (let* ((ak (nth k args))
-                           (others (xa-o2-rlin-other-args args 0 k nil)))
-                      (cond
-                        ((xa-o2-is-var-p ak active)
-                         (if (xa-exprs-use-var-p others active)
-                           nil
-                           (xa-o2-rlin-loop (xa-o2-rlin-push-nontail others active shad rem) fname arity k has-rev)))
-                        ((xa-o2-rlin-cons-of-p ak active shad)
-                         (let ((e (nth 1 ak)))
-                           (if (or (xa-exprs-use-var-p (list e) active) (xa-exprs-use-var-p others active))
-                             nil
-                             (xa-o2-rlin-loop (xa-o2-rlin-push-nontail (cons e others) active shad rem) fname arity k has-rev))))
-                        (t nil)))))
+                    (let ((chk (xa-o2-rlin-self-checks (nth k args) (xa-o2-rlin-other-args args 0 k nil) active shad)))
+                      (if (eq chk 'bad) nil (xa-o2-rlin-loop (xa-o2-rlin-push-nontail chk active shad rem) fname arity k has-rev)))))
                  (t
                   (xa-o2-rlin-loop (xa-o2-rlin-push-nontail args active shad rem) fname arity k has-rev)))))))))))
 
@@ -248255,9 +248495,19 @@ pF U2 ^ !pF0 xA8w
                (vn (str (xa-mac-bnd-var b))))
           (xa-o2-rlin-scan-letstar (cdr bnds) (xa-avl-put vn t shad) (xa-avl-put vn t lshad) s1))))))
 
-;; Tests whether a self-call passes accumulator `pn` directly or via `(cons _ pn)`.
+;; Tests whether a self-call passes accumulator `pn` directly, via `(cons _ pn)` or through a join of those
+;; (xa-o2-join-arg-walk).
 (def xa-o2-rlin-self-pass-p (arg pn shad)
-  (or (xa-o2-is-var-p arg pn) (xa-o2-rlin-cons-of-p arg pn shad)))
+  (not (null (xa-o2-join-arg-walk (list (cons arg shad)) 'r pn 'none nil nil))))
+
+;; Expressions of an `rlin` self-call that may not mention the accumulator `active` (the other arguments and the
+;; accumulator argument's join checks), or `'bad` when the accumulator argument has another shape or one mentions it.
+(def xa-o2-rlin-self-checks (ak others active shad)
+  (let ((jr (xa-o2-join-arg-walk (list (cons ak shad)) 'r active 'none nil nil)))
+    (if (null jr)
+      'bad
+      (let ((chk (xa-append-fast (cdr jr) others)))
+        (if (xa-exprs-use-var-p chk active) 'bad chk)))))
 
 ;; Intersects self-call arguments against `rlin` flags, accepting fresh spines or unshadowed `pn`/`(cons _
 ;; pn)` pass-through.
@@ -250147,12 +250397,13 @@ pF U2 ^ !pF0 xA8w
                              (let ((fres (xa-o2-vlin-init-flags fn arity params 0 params body mset cset nil funs nil)))
                                (if (null fres) v0 (xa-sb-put fn (list 0 0 (cdr fres)) v0)))
                              v0))
+                       (bmset (if (or need-m need-r) (xa-o2-borrow-mset fn params mod mset) mset))
                        (nm (if need-m
-                             (let ((fres (xa-o2-mlin-init-flags fn arity params 0 params body mset cset nil funs nil)))
+                             (let ((fres (xa-o2-mlin-init-flags fn arity params 0 params body bmset cset nil funs nil)))
                                (if (null fres) m0 (xa-sb-put fn (list 0 0 (cdr fres)) m0)))
                              m0))
                        (nr (if need-r
-                             (let ((fres (xa-o2-rlin-init-flags fn arity params 0 params body mset cset nil nil)))
+                             (let ((fres (xa-o2-rlin-init-flags fn arity params 0 params body bmset cset nil nil)))
                                (if (null fres) r0 (xa-sb-put fn (list 0 0 (cdr fres)) r0)))
                              r0)))
                   (xa-o2-fbip-seed-all (cdr names) mod funs hasexps expset fseed do-c do-r mres-tbl nc nv nm nr))))))))))
@@ -250598,21 +250849,68 @@ pF U2 ^ !pF0 xA8w
     ((equal s (car xs)) t)
     (t (xa-o2-str-in-list-p s (cdr xs)))))
 
-;; Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl`.
+;; Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl` (never a `&`
+;; borrow parameter, whose caller still owns the map).
 (def xa-o2-param-mlin-p (fname pname mod)
   (let ((mtbl (xa-lintbl-map (xa-cmod-lintbl mod))))
     (if (null mtbl)
       nil
       (let ((hit (xa-sb-get-val fname mtbl)))
-        (if (null hit) nil (xa-o2-str-in-list-p pname hit))))))
+        (and (not (null hit)) (xa-o2-str-in-list-p pname hit) (null (xa-o2-param-borrow-p fname pname mod)))))))
 
-;; Queries whether a function parameter is certified for FBIP in-place destructive `reverse` in `lintbl`.
+;; Queries whether a function parameter is certified for FBIP in-place destructive `reverse` in `lintbl` (never a `&`
+;; borrow parameter).
 (def xa-o2-param-rlin-p (fname pname mod)
   (let ((rtbl (xa-lintbl-rev (xa-cmod-lintbl mod))))
     (if (null rtbl)
       nil
       (let ((hit (xa-sb-get-val fname rtbl)))
-        (if (null hit) nil (xa-o2-str-in-list-p pname hit))))))
+        (and (not (null hit)) (xa-o2-str-in-list-p pname hit) (null (xa-o2-param-borrow-p fname pname mod)))))))
+
+;; True when a declared raw parameter type is a `&` borrow (Wave-T18): a symbol named exactly one of the borrow
+;; container types, or a list headed by one. Whole names only, so `&rest`, `&open` and other markers never match.
+(def xa-o2-borrow-rawt-p (rawt)
+  (let ((h (if (pairp rawt) (car rawt) rawt)))
+    (and (symbolp h) (not (null h))
+         (xa-str-in (string-downcase (str h)) "&vec" "&map" "&record" "&strbuf" "&i64-vec" "&f64-vec" "&f32-vec"
+           "&i32-vec" "&u8-vec"))))
+
+;; Element `i` of a list, or nil past its end (or for a non-list).
+(def xa-o2-nth-or-nil (xs i)
+  (cond
+    ((null (pairp xs)) nil)
+    ((<= i 0) (car xs))
+    (t (xa-o2-nth-or-nil (cdr xs) (- i 1)))))
+
+;; Index of the parameter named `pname` in `params` from `i`, or -1.
+(def xa-o2-param-index (params pname i)
+  (cond
+    ((null (pairp params)) -1)
+    ((equal (str (car params)) pname) i)
+    (t (xa-o2-param-index (cdr params) pname (+ i 1)))))
+
+;; True when parameter `pname` of module function `fname` is a `&` borrow: its uniqueness slot is `(bor . base)`, or
+;; its raw type (kept under `" ?gfn:<name>"` in generic modules) is a borrow type (xa-o2-borrow-rawt-p).
+(def xa-o2-param-borrow-p (fname pname mod)
+  (let* ((frec (xa-sb-get-val fname (xa-cmod-xcmfuns mod)))
+         (idx (if (pairp frec) (xa-o2-param-index (nth 2 frec) pname 0) -1))
+         (uh (xa-uq-utbl-get fname (xa-cmod-utbl mod)))
+         (slot (if (and (pairp uh) (pairp (cdr uh))) (xa-o2-nth-or-nil (car (cdr uh)) idx) nil))
+         (tt (xa-cmod-typtbl mod))
+         (st (if (pairp tt) (car (cdr tt)) nil))
+         (gf (if (null st) nil (xa-sb-get-val (cat " ?gfn:" fname) st))))
+    (and (>= idx 0)
+         (or (and (pairp slot) (eq (car slot) 'bor))
+             (and (pairp gf) (xa-o2-borrow-rawt-p (xa-o2-nth-or-nil (car gf) idx)))))))
+
+;; `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
+;; linear-ownership seeds (xa-o2-mlin-init-flags, xa-o2-rlin-init-flags) never take a borrowed parameter as a candidate.
+(def xa-o2-borrow-mset (fname params mod mset)
+  (cond
+    ((null (pairp params)) mset)
+    ((xa-o2-param-borrow-p fname (str (car params)) mod)
+     (xa-o2-borrow-mset fname (cdr params) mod (xa-avl-put (str (car params)) t mset)))
+    (t (xa-o2-borrow-mset fname (cdr params) mod mset))))
 
 ;; --- Fast O(AST) Single-Pass Validation Matching -O1 Rejections (xa-o2-precheck-mod-with) ---
 
@@ -253969,9 +254267,11 @@ pF U2 ^ !pF0 xA8w
     (t (error msg))))
 
 ;; Joins uniqueness ownership results across control-flow branches: preserves `'ufresh` only when both
-;; reachable branches yield the same `!T`.
+;; reachable branches yield the same `!T`; a borrowed (`ubor`) arm makes the whole join borrowed.
 (def xa-uq-join-vals (v1 v2)
   (cond
+    ((xa-bor-val-p v1) v1)
+    ((xa-bor-val-p v2) v2)
     ((eq v1 'err) v2)
     ((eq v2 'err) v1)
     ((and (pairp v1)
@@ -254064,7 +254364,7 @@ pF U2 ^ !pF0 xA8w
          (targ (nth tidx args))
          (bs (xa-uq-collect-ro-borrows ro env nil))
          (k3 (if (null bs) kstk (cons (list 'chk-borrows bs) kstk)))
-         (k2 (cons (list 'ro-upd-done env (xa-air-l-ro-upd-base hn)) k3)))
+         (k2 (cons (list 'ro-upd-done env (xa-air-l-ro-upd-base hn) hn) k3)))
     (xa-uq-eval-ro-args-loop ro env dead uid (cons (list 'ro-upd-target targ env) k2) state)))
 
 ;; Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
@@ -254110,8 +254410,8 @@ pF U2 ^ !pF0 xA8w
       'shared
       (let* ((ent (cdr hit))
              (ubase (nth 0 ent)))
-        (if (null ubase)
-          'shared
+        (if (or (null ubase) (xa-bor-slot-p ubase))
+          (if (null ubase) 'shared (xa-bor-read nm ubase (nth 3 ent) borrow-p env))
           (let* ((vbld (nth 1 ent))
                  (vbad (nth 2 ent))
                  (vuid (nth 3 ent)))
@@ -254128,11 +254428,12 @@ pF U2 ^ !pF0 xA8w
               (borrow-p 'shared)
               (t (list 'uvar ubase vuid nm vbld vbad)))))))))
 
-;; Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter.
+;; Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter (a base string; a
+;; `(bor . base)` borrow slot never counts, so a borrowing function stays first-class and host-callable).
 (def xa-uq-any-nonnull-p (xs)
   (cond
     ((null xs) nil)
-    ((null (null (car xs))) t)
+    ((stringp (car xs)) t)
     (t (xa-uq-any-nonnull-p (cdr xs)))))
 
 ;; Looks up a function's uniqueness signature in `utbl` (trying exact name then lowercased name).
@@ -254282,8 +254583,8 @@ pF U2 ^ !pF0 xA8w
        (xa-uq-cont 'shared dead uid kstk state)))
     ((or (equal hn "catch-return") (equal hn "return-val") (equal hn "values"))
      (if (equal hn "return-val")
-       (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-err) kstk) state)
-       (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'drop-shared env) kstk) state)))
+       (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-err) kstk) state)
+       (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'drop-shared env) kstk) state)))
     (t (xa-uq-eval-call hn args borrow-p env dead uid kstk state))))
 
 ;; Initiates parallel `let` uniqueness checking by evaluating initializers sequentially under outer `env`
@@ -254387,22 +254688,25 @@ pF U2 ^ !pF0 xA8w
              ((and (> (xa-uq-env-adepth env) 0)
                    (or (null hit) (< (nth 2 (cdr hit)) (xa-uq-env-adepth env))))
               (error "with-arena forbids mutating outer/global state"))
+             ((and (not (null hit)) (xa-bor-slot-p (nth 0 (cdr hit))))
+              (xa-bor-err-slot vn (nth 0 (cdr hit)) "be assigned"))
              ((and (not (null hit)) (not (null (nth 0 (cdr hit)))))
               (error (cat "Uniqueness error: cannot assign to unique variable " vn)))
              ((pairp (cdr args))
-              (xa-uq-eval (nth 1 args) nil env dead uid (cons (list 'drop-shared env) kstk) state))
+              (xa-uq-eval (nth 1 args) nil env dead uid (cons (list 'drop-shared env 'setq) kstk) state))
              (t (xa-uq-cont 'shared dead uid kstk state)))))
         ((pairp (cdr args))
-         (xa-uq-eval (nth 1 args) nil env dead uid (cons (list 'drop-shared env) kstk) state))
+         (xa-uq-eval (nth 1 args) nil env dead uid (cons (list 'drop-shared env 'setq) kstk) state))
         (t (xa-uq-cont 'shared dead uid kstk state))))))
 
-;; Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`.
+;; Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`;
+;; a bare symbol lent to a `&` borrow slot is read in borrow mode, so a lent `!T` variable stays owned.
 (def xa-uq-eval-fn-args (args idx pu fname env dead uid kstk state)
   (if (null args)
     (xa-uq-cont 'shared dead uid kstk state)
     (let* ((pt (if (null pu) nil (car pu)))
            (rpu (if (null pu) nil (cdr pu))))
-      (xa-uq-eval (car args) nil env dead uid
+      (xa-uq-eval (car args) (and (xa-bor-slot-p pt) (symbolp (car args))) env dead uid
         (cons (list 'call-arg pt (cdr args) (+ idx 1) rpu fname env) kstk)
         state))))
 
@@ -254447,13 +254751,13 @@ pF U2 ^ !pF0 xA8w
 (def xa-uq-eval-call (hn args borrow-p env dead uid kstk state)
   (cond
     ((equal hn "__xa_par_vec")
-     (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-fresh "vec") kstk) state))
+     (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-fresh "vec") kstk) state))
     ((equal hn "__xa_par_ref")
      (if (equal (xa-list-len args) 2)
        (xa-uq-eval-ro-args args env dead uid kstk state)
-       (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-shared) kstk) state)))
+       (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-shared) kstk) state)))
     ((or (equal hn "__xa_par_run") (equal hn "__xa_future"))
-     (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-shared) kstk) state))
+     (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-shared) kstk) state))
     (t
      (let* ((is-bi (xa-bi-alias-p hn))
             (bhn (if is-bi (xa-bi-name hn) hn))
@@ -254461,7 +254765,7 @@ pF U2 ^ !pF0 xA8w
             (funs (nth 0 state)))
        (if (and (null is-bi) (not (null (xa-sb-has-p hn vars))))
          (let ((_chk (xa-uq-sym-readable-ent hn nil env dead)))
-           (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-shared) kstk) state))
+           (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-shared) kstk) state))
          (let ((stypes (xa-nth-safe 4 state)))
            (if (and (or (equal bhn "map-get-or") (equal bhn "get-or") (equal bhn "vec-get-or"))
                  (equal (xa-list-len args) 3)
@@ -254479,17 +254783,19 @@ pF U2 ^ !pF0 xA8w
                  (let* ((utbl (nth 1 state))
                         (uhit (xa-uq-utbl-get hn utbl))
                         (pu (if (or (null uhit) (null (cdr uhit))) nil (car (cdr uhit))))
-                        (ru (if (or (null uhit) (null (cdr uhit))) nil (cdr (cdr uhit)))))
-                   (xa-uq-eval-fn-args args 0 pu hn env dead uid (cons (list 'ret-fn ru) kstk) state))
+                        (ru (if (or (null uhit) (null (cdr uhit))) nil (cdr (cdr uhit))))
+                        (bs (xa-bor-collect-lent args pu env nil))
+                        (k1 (cons (list 'ret-fn ru) kstk)))
+                   (xa-uq-eval-fn-args args 0 pu hn env dead uid (if (null bs) k1 (cons (list 'chk-borrows bs) k1)) state))
                  (let ((argc (xa-list-len args)))
                    (cond
                      ((or (equal bhn "error") (equal bhn "__xa_contract_fail"))
-                      (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-err) kstk) state))
+                      (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-err) kstk) state))
                      ((and (equal argc 2) (equal bhn "vec-make"))
-                      (xa-uq-eval-fn-args (list (car args)) 0 nil nil env dead uid
+                      (xa-uq-eval-fn-args (list (car args)) 0 nil bhn env dead uid
                         (cons (list 'vmk-init (nth 1 args) env) kstk) state))
                      ((xa-uq-apply-vec-p bhn args env state)
-                      (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-fresh "vec") kstk) state))
+                      (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-fresh "vec") kstk) state))
                      ((or (and (equal argc 1) (xa-uq-ro-1arg-p bhn))
                         (and (equal argc 2) (xa-uq-ro-2arg-p bhn))
                         (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
@@ -254506,11 +254812,11 @@ pF U2 ^ !pF0 xA8w
                             (if (not (null fprod))
                               (if (xa-uq-fresh-ro-p bhn argc)
                                 (xa-uq-eval-ro-args args env dead uid (cons (list 'ret-fresh fprod) kstk) state)
-                                (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-fresh fprod) kstk) state))
+                                (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-fresh fprod) kstk) state))
                               (let ((_qchk (if (and (or (equal bhn "funcall") (equal bhn "apply")) (pairp args))
                                              (xa-uq-chk-quote-fn (car args) env state)
                                              t)))
-                                (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-shared) kstk) state))))))))))))))))))
+                                (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-shared) kstk) state))))))))))))))))))
 
 ;; `(apply vec ...)` whose callee is the builtin `vec` (the `__xa_b_vec` alias, or a bare `vec` no local, user
 ;; function or global shadows): rt_b_apply always returns a freshly allocated vector, an empty one included, and the
@@ -254548,6 +254854,7 @@ pF U2 ^ !pF0 xA8w
      (let ((c (xa-uq-consume-any val (nth 2 fr) dead (nth 3 state)))
            (plain (xa-uq-plain-fresh-call-p (nth 1 fr) (nth 2 fr) state)))
        (xa-uq-eval (nth 1 fr) nil (nth 2 fr) (cdr c) uid (cons (list 'vmk-chk (nth 2 fr) plain) rem) state)))
+    ((xa-bor-val-p val) (xa-bor-err val "be stored in vec-make"))
     ((and (pairp val) (or (eq (car val) 'uvar) (and (eq (car val) 'ufresh) (null (nth 2 fr)))))
      (error (cat "Uniqueness error: vec-make cannot replicate unique value !" (cat (str (nth 1 val)) " into every slot"))))
     (t
@@ -254561,10 +254868,11 @@ pF U2 ^ !pF0 xA8w
     (cond
       ((symbolp targ)
        (let* ((_fchk (xa-uq-chk-fn-val targ env state))
-              (_alive (xa-uq-sym-readable-ent (str targ) nil env dead)))
+              (_alive (xa-uq-sym-readable-ent (str targ) nil env dead))
+              (_bchk (if (xa-bor-val-p _alive) (xa-bor-err _alive (cat "be updated by " hn)) t)))
          (if (equal hn "f64-vec-axpy")
            (xa-uq-eval (nth 0 args) nil env dead uid (cons (list 'upd-sym-axpy targ (nth 1 args) env) kstk) state)
-           (xa-uq-eval-fn-args (cdr args) 0 nil nil env dead uid (cons (list 'upd-sym-finish hn targ env) kstk) state))))
+           (xa-uq-eval-fn-args (cdr args) 0 nil hn env dead uid (cons (list 'upd-sym-finish hn targ env) kstk) state))))
       ((equal hn "f64-vec-axpy")
        (xa-uq-eval (nth 0 args) nil env dead uid (cons (list 'upd-cmpd-axpy (nth 1 args) (nth 2 args) env) kstk) state))
       (t
@@ -254585,6 +254893,7 @@ pF U2 ^ !pF0 xA8w
         ((eq kind 'uniq-cast)
          (let* ((ubase (nth 1 fr))
                 (msg (cat "Uniqueness error: non-unique value bound to !" ubase))
+                (_bchk (if (xa-bor-val-p val) (xa-bor-err val (cat "be bound to the unique binder " (xa-bor-cast-binder rem))) t))
                 (c (xa-uq-consume-to-uniq val ubase msg (nth 2 fr) dead)))
            (xa-uq-cont (car c) (cdr c) uid rem state)))
         ((eq kind 'let-bnd)
@@ -254601,7 +254910,7 @@ pF U2 ^ !pF0 xA8w
                     (symbolp (car rhs))
                     (equal (str (car rhs)) "__xa_uniq")))
                 (ubase (if isuniq (car (cdr rhs)) nil))
-                (ndone (cons (list vn ubase) done)))
+                (ndone (cons (list vn (if (xa-bor-val-p val) (xa-bor-alias-slot val) ubase)) done)))
            (if (null btodo)
              (let ((pr (xa-uq-bind-let-list (reverse ndone) (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid)))
                (xa-uq-eval-seq body (xa-uq-env-set-vars env (car pr)) (cdr c) (cdr pr) rem state))
@@ -254621,14 +254930,16 @@ pF U2 ^ !pF0 xA8w
                         (equal (str (car rhs)) "__xa_uniq"))
                     (car (cdr rhs))
                     nil))
-                (ent (list ubase (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid))
+                (ent (list (if (xa-bor-val-p val) (xa-bor-alias-slot val) ubase) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid))
                 (nenv (xa-uq-env-set-vars env (xa-avl-put vn ent (xa-uq-env-vars env)))))
            (xa-uq-eval-letstar btodo body nenv (cdr c) (+ uid 1) rem state)))
         ((eq kind 'mvlet)
          (let* ((env (nth 3 fr))
                 (c (xa-uq-consume-any val env dead (nth 3 state)))
                 (pnames (xa-pure-param-names (nth 1 fr) nil))
-                (pr (xa-uq-bind-shared-list pnames (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid)))
+                (pr (if (xa-bor-val-p val)
+                      (xa-bor-bind-alias-list pnames (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid (xa-bor-alias-slot val))
+                      (xa-uq-bind-shared-list pnames (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid))))
            (xa-uq-eval-seq (nth 2 fr) (xa-uq-env-set-vars env (car pr)) (cdr c) (cdr pr) rem state)))
         ((eq kind 'lambda-done) (xa-uq-cont 'shared dead uid rem state))
         ((eq kind 'while-body)
@@ -254637,7 +254948,7 @@ pF U2 ^ !pF0 xA8w
            (xa-uq-eval-seq (nth 1 fr) wenv (cdr c) uid (cons (list 'drop-shared wenv) rem) state)))
         ((eq kind 'drop-shared)
          (let ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state))))
-           (xa-uq-cont 'shared (cdr c) uid rem state)))
+           (xa-uq-cont (xa-bor-drop val (xa-nth-safe 2 fr)) (cdr c) uid rem state)))
         (t (xa-uq-cont2 kind fr val dead uid rem state))))))
 
 ;; Branch continuation handler for `xa-uq-eval` joining consumed uid sets and ownership tokens across `if`,
@@ -254678,7 +254989,7 @@ pF U2 ^ !pF0 xA8w
            (cons (list 'cond-arm rest isdef ntdead rootuids accdead accval env) rem)
            state)
          (let* ((naccdead (if (null accdead) ntdead (xa-uq-dead-join (cdr ntdead) rootuids accdead)))
-                (naccval (if (null accdead) 'shared (xa-uq-join-vals accval 'shared))))
+                (naccval (if (null accdead) (xa-bor-tv val) (xa-uq-join-vals accval (xa-bor-tv val)))))
            (xa-uq-eval-cond rest env ntdead rootuids naccdead naccval uid rem state)))))
     ((eq kind 'cond-arm)
      (let* ((rest (nth 1 fr))
@@ -254719,10 +255030,11 @@ pF U2 ^ !pF0 xA8w
             (rest (nth 2 fr))
             (borrow-p (nth 3 fr))
             (env (nth 4 fr))
-            (c (if isand (cons val dead) (xa-uq-consume-any val env dead (nth 3 state)))))
+            (c (if isand (cons val dead) (xa-uq-consume-any val env dead (nth 3 state))))
+            (rem2 (if (and (null isand) (xa-bor-val-p val)) (cons (list 'bor-join val) rem) rem)))
        (if (null (cdr rest))
-         (xa-uq-eval (car rest) borrow-p env (cdr c) uid (if borrow-p rem (cons (list 'drop-shared env) rem)) state)
-         (xa-uq-eval-andor isand rest borrow-p env (cdr c) uid rem state))))
+         (xa-uq-eval (car rest) borrow-p env (cdr c) uid (if borrow-p rem2 (cons (list 'drop-shared env 'andor) rem2)) state)
+         (xa-uq-eval-andor isand rest borrow-p env (cdr c) uid rem2 state))))
     ((eq kind 'call-arg)
      (let* ((pt (nth 1 fr))
             (rest (nth 2 fr))
@@ -254730,7 +255042,8 @@ pF U2 ^ !pF0 xA8w
             (rpu (nth 4 fr))
             (fname (nth 5 fr))
             (env (nth 6 fr))
-            (c (if (null pt)
+            (_bchk (if (xa-bor-val-p val) (xa-bor-call-arg val pt idx fname) t))
+            (c (if (or (null pt) (xa-bor-slot-p pt))
                  (xa-uq-consume-any val env dead (nth 3 state))
                  (let ((emsg (if (equal pt "!any")
                                (cat "Uniqueness error: non-unique value passed to !T param of " fname)
@@ -254748,10 +255061,12 @@ pF U2 ^ !pF0 xA8w
     ((eq kind 'ro-upd-target)
      (xa-uq-eval (nth 1 fr) nil (nth 2 fr) dead uid rem state))
     ((eq kind 'ro-upd-done)
-     (let* ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state)))
+     (let* ((_bchk (if (xa-bor-val-p val) (xa-bor-err val (cat "be updated by " (nth 3 fr))) t))
+            (c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state)))
             (wasu (and (pairp (car c)) (eq (car (car c)) 'ufresh))))
        (xa-uq-cont (if wasu (list 'ufresh (nth 2 fr)) 'shared) (cdr c) uid rem state)))
     ((eq kind 'ret-shared) (xa-uq-cont 'shared dead uid rem state))
+    ((eq kind 'bor-join) (xa-uq-cont (xa-uq-join-vals (nth 1 fr) val) dead uid rem state))
     ((eq kind 'ret-err) (xa-uq-cont 'err dead uid rem state))
     ((eq kind 'ret-fresh)
      (xa-uq-cont (list 'ufresh (nth 1 fr)) dead uid rem state))
@@ -254798,16 +255113,18 @@ pF U2 ^ !pF0 xA8w
             (k3 (cons (list 'upd-cmpd-axpy3 env) rem)))
        (xa-uq-eval (nth 1 fr) nil env (cdr c) uid (if (null bs) k3 (cons (list 'chk-borrows bs) k3)) state)))
     ((eq kind 'upd-cmpd-axpy3)
-     (let ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state))))
+     (let ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state)))
+           (_bchk (if (xa-bor-val-p val) (xa-bor-err val "be updated by f64-vec-axpy") t)))
        (xa-uq-cont (list 'ufresh "f64-vec") (cdr c) uid rem state)))
     ((eq kind 'upd-cmpd-target)
      (let* ((hn (nth 1 fr))
             (rest (nth 2 fr))
             (env (nth 3 fr))
+            (_bchk (if (xa-bor-val-p val) (xa-bor-err val (cat "be updated by " hn)) t))
             (c (xa-uq-consume-any val env dead (nth 3 state)))
             (v0 (car c))
             (resbase (if (and (pairp v0) (eq (car v0) 'ufresh)) (xa-uq-upd-result-base hn (nth 1 v0)) nil)))
-       (xa-uq-eval-fn-args rest 0 nil nil env (cdr c) uid (cons (list 'upd-cmpd-done resbase) rem) state)))
+       (xa-uq-eval-fn-args rest 0 nil hn env (cdr c) uid (cons (list 'upd-cmpd-done resbase) rem) state)))
     ((or (eq kind 'vmk-init) (eq kind 'vmk-chk)) (xa-uq-cont-vmk kind fr val dead uid rem state))
     (t
      (let ((resbase (nth 1 fr)))
@@ -254924,9 +255241,10 @@ pF U2 ^ !pF0 xA8w
                          (and (not (null upset)) (xa-uq-mentions-loop body (car upset) (cdr upset))))))
           (if (null need)
             (xa-uq-check-funs-fast (cdr names) funs utbl globs stypes saw-hasu hasu-map upset)
-            (let* ((bp (xa-uq-bind-params params pu nil 1))
+            (let* ((bp (xa-uq-bind-params params (xa-bor-env-pu pu fn nil) nil 1))
                    (env0 (list (car bp) 0 0 0))
                    (res (xa-uq-eval-seq body env0 (cons nil nil) (cdr bp) nil (list funs utbl globs fn stypes)))
+                   (_bret (if (xa-bor-val-p (nth 0 res)) (xa-bor-err (nth 0 res) "be returned") t))
                    (_rchk (if (null ru)
                             t
                             (xa-uq-consume-to-uniq (nth 0 res) ru
@@ -255012,7 +255330,8 @@ pF U2 ^ !pF0 xA8w
 (def xa-uq-build-tbl (funs utbl globs)
   (if (or (null globs) (xa-sb-has-p " ?no_xu" utbl))
     utbl
-    (xa-uq-build-tbl-loop (map-keys globs) globs funs utbl)))
+    (let ((ks (map-keys globs)))
+      (xa-bor-build-ext ks globs funs utbl (xa-uq-build-tbl-loop ks globs funs utbl)))))
 
 ;; Fallback scan checking whether any entry in `utbl` holds a non-nil uniqueness signature.
 (def xa-uq-utbl-any-nonnil-p (ks utbl)
@@ -255714,7 +256033,6 @@ pF U2 ^ !pF0 xA8w
           ((null st0) cmod)
           (t (xa-cmod-set-typtbl cmod (list ft (xa-sb-put " ?rest_none" t st0)))))))))
 
-
 ;; Splits a `(trait ...)` form's arguments for `xa-check-internal-loop`: validates the header, `:super` clauses
 ;; and body-less method headers with `xa-chk-decl-loop`, while pushing default `(def ...)` / `(defun ...)`
 ;; members onto `rem` as top-level forms so quoted literals (`'ok`) and expressions in their bodies are checked
@@ -255807,6 +256125,373 @@ pF U2 ^ !pF0 xA8w
        (xa-tr-valid-supers-p (car cs)))
      (xa-tr-valid-impl-cons-p (cdr cs)))
     (t nil)))
+
+;;; xa_comp_borrow.aln -- Wave-T18 Pillar C1: lexical read-only borrows `(&T)`
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
+;;; ============================================================================
+;;; Read-Only Borrow Types
+;;;
+;;; A `def` / `def-` parameter may be typed `(&vec T)`, `(&map K V)`, `(&record ...)`, `&strbuf`, a packed `&*-vec`
+;;; or `(&f64-vec N)`: exactly the spellings `!` accepts, with `&` in place of `!`. The qualifier is static: types
+;;; erase it to the base type before lowering, so a borrow costs nothing at run time and adds no tag. The affine
+;;; checker (`src/xa_comp_caps_check.aln`) gives such a parameter the uniqueness slot `(bor . base)` and checks the
+;;; callee rules (no return, store, capture, assignment, update or non-borrowing pass) and the caller rules (a lent
+;;; `!T` variable stays owned, and no sibling argument may consume or update it) through the helpers below.
+;;; ============================================================================
+
+;; True for the exact borrow head names (lowercased). Matching is by whole name, never by prefix, so `&rest`,
+;; `&open` and other `&` markers are never mistaken for a borrow type.
+(def xa-bor-head-p (s)
+  (xa-str-in s "&vec" "&map" "&record" "&strbuf" "&i64-vec" "&f64-vec" "&f32-vec" "&i32-vec" "&u8-vec"))
+
+;; True when a raw type expression is a borrow type: a bare borrow symbol (`&strbuf`) or an application headed by
+;; one (`(&vec i64)`).
+(def xa-bor-type-p (typ)
+  (cond
+    ((and (symbolp typ) (not (null typ))) (xa-bor-head-p (string-downcase (str typ))))
+    ((and (pairp typ) (symbolp (car typ)) (not (null (car typ))))
+     (xa-bor-head-p (string-downcase (str (car typ)))))
+    (t nil)))
+
+;; Name of a borrow head with its leading `&` removed (`&vec` -> `vec`).
+(def xa-bor-tail (s)
+  (let ((n (str s)))
+    (sub n 1 (len n))))
+
+;; The base type a borrow type erases to: `(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`, `(&record ...)` ->
+;; `(record ...)`. Any other type is returned unchanged.
+(def xa-bor-erase (typ)
+  (cond
+    ((null (xa-bor-type-p typ)) typ)
+    ((pairp typ) (cons (sym (xa-bor-tail (car typ))) (cdr typ)))
+    (t (sym (xa-bor-tail typ)))))
+
+;; The `!` spelling of a borrow type, whose shape rules `xa-type-unique-base` already enforces.
+(def xa-bor-to-bang (typ)
+  (if (pairp typ)
+    (cons (sym (cat "!" (xa-bor-tail (car typ)))) (cdr typ))
+    (sym (cat "!" (xa-bor-tail typ)))))
+
+;; True when the `!` spelling of a borrow type is a well-formed unique type (the same arities `!` accepts), so
+;; `xa-type-unique-base` on it cannot fail.
+(def xa-bor-valid-bang-p (bang)
+  (if (pairp bang)
+    (and (xa-proper-list-p bang)
+      (let* ((s (string-downcase (str (car bang))))
+             (base (sub s 1 (len s)))
+             (argc (xa-list-len (cdr bang))))
+        (cond
+          ((equal base "record") t)
+          ((equal base "vec") (or (equal argc 1) (and (equal argc 2) (not (null (xa-vecn-parse bang))))))
+          ((equal base "map") (equal argc 2))
+          ((xa-vecn-packed-kind-p base) (and (equal argc 1) (not (null (xa-vecn-parse bang)))))
+          (t nil))))
+    (let ((s (string-downcase (str bang))))
+      (xa-type-fbip-base-p (sub s 1 (len s))))))
+
+;; Container base code of a borrow type (`"vec"`, `"map"`, `"strbuf"`, a packed kind), raising
+;; `Type error: invalid borrow type <t>` for a malformed one.
+(def xa-bor-base (typ)
+  (let ((bang (xa-bor-to-bang typ)))
+    (if (xa-bor-valid-bang-p bang)
+      (xa-type-unique-base bang)
+      (error (cat "Type error: invalid borrow type " (str typ))))))
+
+;; Message for a borrow type outside the top level of a `def` parameter.
+(def xa-bor-pos-msg ()
+  "Type error: borrow annotation & is only allowed at the top level of a def parameter")
+
+;; Rejects a borrow type in a non-parameter position (a return, binder, field or `&rest` type): returns `t`
+;; when `typ` is not a borrow type.
+(def xa-bor-chk-not-here (typ)
+  (if (xa-bor-type-p typ) (error (xa-bor-pos-msg)) t))
+
+;; Rejects a borrow type on a lambda or `bind` parameter.
+(def xa-bor-chk-lambda-param (typ)
+  (if (xa-bor-type-p typ) (error "Type error: borrow annotation & is not supported in lambda/bind") t))
+
+;;; ============================================================================
+;;; Uniqueness-Table Slots and XAO Borrow Masks
+;;;
+;;; `xa-parse-param-uniques` stores a base string for a `!` parameter, `(bor . base)` for a `&` parameter and nil
+;;; otherwise. Every consumer that asks whether a slot is unique tests `stringp`, so a borrow slot is never taken
+;;; for a unique one (it never reaches `UNIQ_EXPORT`, host-call rejection or first-class rejection).
+;;; ============================================================================
+
+;; True for a borrow slot: `(bor . base)` in a uniqueness table or `(bor base fname)` in a checker environment.
+(def xa-bor-slot-p (x)
+  (and (pairp x) (eq (car x) 'bor)))
+
+;; Uniqueness-table slot for a borrow parameter of container base `base`.
+(def xa-bor-mk-slot (base)
+  (cons 'bor base))
+
+;; Uniqueness-table slot of one parameter's raw type: a base string for `!`, `(bor . base)` for `&`, else nil.
+(def xa-bor-param-slot (rawt)
+  (cond
+    ((xa-type-is-unique-p rawt) (xa-type-unique-base rawt))
+    ((xa-bor-type-p rawt) (xa-bor-mk-slot (xa-bor-base rawt)))
+    (t nil)))
+
+;; True when a uniqueness list holds at least one borrow slot.
+(def xa-bor-any-p (pu)
+  (cond
+    ((null pu) nil)
+    ((xa-bor-slot-p (car pu)) t)
+    (t (xa-bor-any-p (cdr pu)))))
+
+;; 60-bit borrow mask of a uniqueness list: bit `i` set for a borrow slot at parameter index `i < 60`. A borrow at
+;; index 60 or above is checked inside its unit but never published (a cross-unit caller then consumes, which is
+;; sound).
+(def xa-bor-mask (pu idx acc)
+  (cond
+    ((or (null pu) (>= idx 60)) acc)
+    ((xa-bor-slot-p (car pu)) (xa-bor-mask (cdr pu) (+ idx 1) (fxor acc (fxshl 1 idx))))
+    (t (xa-bor-mask (cdr pu) (+ idx 1) acc))))
+
+;; Decodes a cross-unit borrow mask into a uniqueness list of arity `ar`, keeping every slot `pu0` already gives
+;; and turning a set bit over a nil slot into `(bor . "!any")`.
+(def xa-bor-mask-merge (bmask pu0 idx ar acc)
+  (if (>= idx ar)
+    (reverse acc)
+    (let* ((s0 (if (pairp pu0) (car pu0) nil))
+           (bit (and (< idx 60) (not (equal (fxand bmask (fxshl 1 idx)) 0))))
+           (s1 (if (and bit (null s0)) (xa-bor-mk-slot "!any") s0)))
+      (xa-bor-mask-merge bmask (if (pairp pu0) (cdr pu0) nil) (+ idx 1) ar (cons s1 acc)))))
+
+;;; ============================================================================
+;;; Checker Environment and the `ubor` Value Kind
+;;;
+;;; In a checked body a borrowed parameter's environment entry carries slot 0 `(bor base fname)`. Read in a borrow
+;;; position it is `'shared`; read anywhere else it evaluates to `(ubor base uid name fname)`, which every sink of
+;;; the affine checker either accepts (a borrow position, a discarded statement, a `let` binder that becomes a
+;;; borrowed alias, a join) or rejects with `Borrow error: borrowed parameter <b> of <fn> cannot <verb>`.
+;;; ============================================================================
+
+;; Checker-environment form of a function's uniqueness list: every borrow slot `(bor . base)` becomes
+;; `(bor base fname)` so later diagnostics can name the borrowing function.
+(def xa-bor-env-pu (pu fname acc)
+  (if (null pu)
+    (reverse acc)
+    (let ((s (car pu)))
+      (xa-bor-env-pu (cdr pu) fname
+        (cons (if (xa-bor-slot-p s) (list 'bor (cdr s) fname) s) acc)))))
+
+;; True for a `ubor` checker value (a borrowed container read outside a borrow position).
+(def xa-bor-val-p (v)
+  (and (pairp v) (eq (car v) 'ubor)))
+
+;; Raises the borrow-escape diagnostic for value `v` with `verb` (`be returned`, `be stored in vec` ...).
+(def xa-bor-err (v verb)
+  (error (cat "Borrow error: borrowed parameter " (cat (nth 3 v) (cat " of " (cat (nth 4 v) (cat " cannot " verb)))))))
+
+;; Raises the borrow-escape diagnostic for a borrowed environment entry slot `(bor base fname)` read as `nm`.
+(def xa-bor-err-slot (nm slot verb)
+  (xa-bor-err (list 'ubor (nth 1 slot) 0 nm (nth 2 slot)) verb))
+
+;; Reads a borrowed variable: a read inside a closure body is a capture (checked first, so even a borrow position
+;; inside a `lambda` is rejected); a borrow position yields `'shared`; anything else yields a `ubor` value.
+(def xa-bor-read (nm slot vuid borrow-p env)
+  (cond
+    ((< vuid (xa-uq-env-lamfloor env)) (xa-bor-err-slot nm slot "be captured by a closure"))
+    (borrow-p 'shared)
+    (t (list 'ubor (nth 1 slot) vuid nm (nth 2 slot)))))
+
+;; Environment slot 0 of a borrowed alias bound from `ubor` value `v`: the alias obeys the same rules.
+(def xa-bor-alias-slot (v)
+  (list 'bor (nth 1 v) (nth 4 v)))
+
+;; Binds every name of `pnames` as a borrowed alias with slot `slot` (an `mv-let` destructuring a borrowed value).
+(def xa-bor-bind-alias-list (pnames vars ld ad uid slot)
+  (if (null pnames)
+    (cons vars uid)
+    (xa-bor-bind-alias-list (cdr pnames) (xa-avl-put (str (car pnames)) (list slot ld ad uid) vars) ld ad (+ uid 1) slot)))
+
+;; Builtins that store an argument inside the container they build or update.
+(def xa-bor-store-ctor-p (fname)
+  (and (stringp fname)
+    (xa-str-in fname "cons" "list" "list*" "vec" "map" "make-map" "pvec" "pvec-conj" "pvec-set" "append" "put"
+      "map-put" "vec-set" "vec-set!" "vec-push" "vec-make" "__xa_par_vec" "make-vec" "hash-set" "send" "spawn"
+      "atom" "reset!" "box" "set-box!")))
+
+;; Decides a `ubor` value reaching a call argument of `fname` at 1-based index `i` with uniqueness slot `pt`:
+;; a borrow slot re-lends (accepted, `t`); a result-position form (`return-val`, `values`, `catch-return`)
+;; returns it; a constructor stores it; any other slot passes it to a non-borrowing parameter.
+(def xa-bor-call-arg (v pt i fname)
+  (cond
+    ((xa-bor-slot-p pt) t)
+    ((xa-str-in (if (stringp fname) fname "") "return-val" "values" "catch-return") (xa-bor-err v "be returned"))
+    ((and (null pt) (xa-bor-store-ctor-p fname)) (xa-bor-err v (cat "be stored in " fname)))
+    (t (xa-bor-err v (cat "be passed to non-borrowing parameter "
+                       (cat (str i) (cat " of " (if (stringp fname) fname "funcall"))))))))
+
+;; Collects `(vuid . name)` for every bare-symbol `!T` variable an argument list lends to a borrow slot of `pu`,
+;; so the call's `chk-borrows` frame rejects a sibling argument that consumes or updates it.
+(def xa-bor-collect-lent (args pu env acc)
+  (if (or (null args) (null pu))
+    acc
+    (let ((a0 (car args)))
+      (if (and (xa-bor-slot-p (car pu)) (symbolp a0) (not (null a0)))
+        (let ((hit (xa-avl-get (str a0) (xa-uq-env-vars env))))
+          (if (and (not (null hit)) (stringp (nth 0 (cdr hit))))
+            (xa-bor-collect-lent (cdr args) (cdr pu) env (cons (cons (nth 3 (cdr hit)) (str a0)) acc))
+            (xa-bor-collect-lent (cdr args) (cdr pu) env acc)))
+        (xa-bor-collect-lent (cdr args) (cdr pu) env acc)))))
+
+;; Binder name of the `let` / `let*` frame directly under a `uniq-cast` frame, for the unique-binder diagnostic.
+(def xa-bor-cast-binder (rem)
+  (if (null rem)
+    "?"
+    (let ((fr (car rem)))
+      (cond
+        ((or (eq (car fr) 'let-bnd) (eq (car fr) 'letstar-bnd)) (str (xa-mac-bnd-var (nth 1 fr))))
+        (t "?")))))
+
+;; Uniqueness-table update for the cross-unit borrow masks ` ?xb <name>` the linker seeded into `globs`: a callee
+;; without a local entry in `utbl0` (no XIF1 stub) gets `(bor . "!any")` slots, merged with any ` ?xu` slots
+;; `utbl` already holds for it, so a caller lends rather than consumes.
+(def xa-bor-build-ext (ks globs funs utbl0 utbl)
+  (if (null ks)
+    utbl
+    (let ((k (car ks)))
+      (if (and (stringp k) (>= (len k) 6) (equal (sub k 0 5) " ?xb "))
+        (let* ((nm (sub k 5 (len k)))
+               (vhit (xa-sb-get k globs))
+               (bmask (if (null vhit) 0 (cdr vhit)))
+               (fhit (xa-sb-get nm funs)))
+          (if (and (numberp bmask) (> bmask 0) (not (null fhit)) (null (xa-sb-has-p nm utbl0))
+                   (> (nth 1 (cdr fhit)) 0))
+            (let* ((old (xa-sb-get-val nm utbl))
+                   (pu0 (if (pairp old) (car old) nil))
+                   (pu (xa-bor-mask-merge bmask pu0 0 (nth 1 (cdr fhit)) nil))
+                   (ut1 (xa-sb-put " ?has_uniq" t (xa-sb-put nm (cons pu (if (pairp old) (cdr old) nil)) utbl))))
+              (xa-bor-build-ext (cdr ks) globs funs utbl0 ut1))
+            (xa-bor-build-ext (cdr ks) globs funs utbl0 utbl)))
+        (xa-bor-build-ext (cdr ks) globs funs utbl0 utbl)))))
+
+;; Value of a `drop-shared` frame tagged `tag`: a `ubor` value assigned by `__xa_setq` escapes (`be stored by
+;; assignment`), one that is the value arm of `and` / `or` stays borrowed for the enclosing join, and every other
+;; dropped value is `'shared`.
+(def xa-bor-drop (val tag)
+  (cond
+    ((null (xa-bor-val-p val)) 'shared)
+    ((eq tag 'setq) (xa-bor-err val "be stored by assignment"))
+    ((eq tag 'andor) val)
+    (t 'shared)))
+
+;; Value a body-less `cond` clause contributes: its test value when that is borrowed (the clause returns it), else
+;; `'shared`.
+(def xa-bor-tv (val)
+  (if (xa-bor-val-p val) val 'shared))
+
+;; Explicit-stack scan: true when any symbol inside a type tree is a borrow head, for positions such as trait method
+;; signatures where a borrow may appear at no depth.
+(def xa-bor-tree-has-loop (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk)))
+      (cond
+        ((and (symbolp x) (not (null x))) (if (xa-bor-head-p (string-downcase (str x))) t (xa-bor-tree-has-loop (cdr stk))))
+        ((pairp x) (xa-bor-tree-has-loop (cons (car x) (cons (cdr x) (cdr stk)))))
+        (t (xa-bor-tree-has-loop (cdr stk)))))))
+
+;; Rejects a borrow type anywhere in a trait method's parameter or return types.
+(def xa-bor-chk-trait-sig (ps ret mdisp tdisp)
+  (if (xa-bor-tree-has-loop (list ps ret))
+    (error (cat "Trait error: borrow annotation & is not supported in the signature of method "
+             (cat mdisp (cat " of trait " tdisp))))
+    t))
+
+;; Rejects a user type name beginning with `&` (borrow heads are reserved spellings).
+(def xa-bor-chk-type-name (nm)
+  (if (and (stringp nm) (> (len nm) 0) (equal (at nm 0) 38))
+    (error "Struct error: type names may not begin with &")
+    t))
+
+;; The `!T` part of a uniqueness list: borrow slots become nil, and a list with no `!T` slot left becomes nil, for
+;; consumers (contract pre-state copies) that only track owned parameters.
+(def xa-bor-uniq-only (pu)
+  (if (null (xa-uq-any-nonnull-p pu)) nil (xa-bor-uniq-only-loop pu nil)))
+
+;; Worker of `xa-bor-uniq-only`.
+(def xa-bor-uniq-only-loop (pu acc)
+  (if (null pu)
+    (reverse acc)
+    (xa-bor-uniq-only-loop (cdr pu) (cons (if (stringp (car pu)) (car pu) nil) acc))))
+
+;;; ============================================================================
+;;; XAO Borrow Metadata (UNIQ_BORROW / UNIQ_BORROW_CHECKED, XAO8 sections)
+;;; ============================================================================
+
+;; `(name . bmask)` pairs of every public function `names` whose uniqueness slots carry a borrow (`UNIQ_BORROW`).
+(def xa-bor-collect-bexp (names utbl acc)
+  (if (or (null names) (null utbl))
+    acc
+    (let* ((fname (car names))
+           (uhit (let ((h1 (xa-sb-get fname utbl))) (if (null h1) (xa-sb-get (string-downcase fname) utbl) h1)))
+           (bm (if (or (null uhit) (null (cdr uhit))) 0 (xa-bor-mask (car (cdr uhit)) 0 0))))
+      (xa-bor-collect-bexp (cdr names) utbl (if (> bm 0) (cons (cons (string-downcase fname) bm) acc) acc)))))
+
+;; `(name . bmask)` pairs of the ` ?xb <name>` extern borrow masks this unit's callers were checked against
+;; (`UNIQ_BORROW_CHECKED`).
+(def xa-bor-collect-bchk (ks globs acc)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (if (and (stringp k) (>= (len k) 6) (equal (sub k 0 5) " ?xb "))
+        (let* ((vhit (xa-sb-get k globs))
+               (bm (if (null vhit) 0 (cdr vhit))))
+          (xa-bor-collect-bchk (cdr ks) globs (if (and (numberp bm) (> bm 0)) (cons (cons (sub k 5 (len k)) bm) acc) acc)))
+        (xa-bor-collect-bchk (cdr ks) globs acc)))))
+
+;; Checked borrow pairs of a module (empty without globals).
+(def xa-bor-mod-bchk (mod)
+  (let ((globs (xa-cmod-xcmglobs mod)))
+    (if (null globs) nil (xa-bor-collect-bchk (map-keys globs) globs nil))))
+
+;; Prepends one `<tag> <name> <mask>` XAO1 line per pair (sorted by name) onto `acc`.
+(def xa-bor-emit-lines (tag pairs acc)
+  (if (null pairs)
+    acc
+    (let ((p (car pairs)))
+      (xa-bor-emit-lines tag (cdr pairs) (cons (xa-cat5 tag (xa-xao-esc (car p)) " " (str (cdr p)) "\n") acc)))))
+
+;; XAO1 borrow lines of a unit: `UNIQ_BORROW` for public borrowing functions, `UNIQ_BORROW_CHECKED` for checked
+;; externs, each only for a non-zero mask (a borrow-free unit's XAO1 text is unchanged).
+(def xa-bor-fmt-xao (pubs mod acc)
+  (->> acc
+    (xa-bor-emit-lines "UNIQ_BORROW " (xa-xao-sort-pairs (xa-bor-collect-bexp pubs (xa-cmod-utbl mod) nil) nil))
+    (xa-bor-emit-lines "UNIQ_BORROW_CHECKED " (xa-xao-sort-pairs (xa-bor-mod-bchk mod) nil))))
+
+;; Records an imported sibling's published borrow mask under ` ?xb <name>` (from its XIF1 stub), so this unit's
+;; `UNIQ_BORROW_CHECKED` names every borrow its callers relied on. A `&` at index 60 or above has no bit: the stub's
+;; slot is dropped to an ordinary parameter by `xa-bor-cap60`.
+(def xa-bor-record-xb (name pu mod)
+  (let ((bm (xa-bor-mask pu 0 0)))
+    (if (> bm 0)
+      (xa-cmod-upd mod :globs (xa-sb-put (cat " ?xb " (string-downcase name)) bm (xa-cmod-xcmglobs mod)))
+      mod)))
+
+;; A cross-unit uniqueness list with every borrow slot at index 60 or above turned into an ordinary parameter: such a
+;; borrow is never published, so a caller in another unit must consume rather than lend (sound, only less precise).
+(def xa-bor-cap60 (pu idx acc)
+  (if (null pu)
+    (reverse acc)
+    (xa-bor-cap60 (cdr pu) (+ idx 1) (cons (if (and (>= idx 60) (xa-bor-slot-p (car pu))) nil (car pu)) acc))))
+
+;; Alias-expanded twin of `xa-bor-chk-trait-sig` over a parsed trait method record `(mlow mdisp params ret ...)`
+;; (`params` as `(name . type)` pairs): Pass A runs before alias expansion, so a `(type BV (&vec i64))` alias in a
+;; method signature is expanded through the trait context's alias table before the borrow ban is applied.
+(def xa-bor-chk-trait-rec (rec tdisp ctx)
+  (xa-bor-chk-trait-sig (xa-bor-exp-param-tys (nth 2 rec) ctx nil) (xa-tr-exp-ty (nth 3 rec) nil ctx) (nth 1 rec) tdisp))
+
+;; Alias-expanded types of `(name . type)` parameter pairs.
+(def xa-bor-exp-param-tys (ps ctx acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (let ((p (car ps)))
+      (xa-bor-exp-param-tys (cdr ps) ctx (if (pairp p) (cons (xa-tr-exp-ty (cdr p) nil ctx) acc) acc)))))
 
 ;;; xa_comp_effclaim.aln -- Effect-claim polarity predicates of the gradual-cast guards
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
@@ -257629,11 +258314,12 @@ pF U2 ^ !pF0 xA8w
     (t nil)))
 
 ;; Names a type head that takes type arguments or structure, so it can never be the base of a refinement spec;
-;; `(map k (vec k))` and `(fn (a) bool)` stay type applications.
+;; `(map k (vec k))` and `(fn (a) bool)` stay type applications; Wave-T18 borrow heads (`&vec`, `&strbuf` ...) too.
 (def xa-ref-param-head-p (s)
-  (xa-str-in s
-    "fn" "function" "values" "struct" "data" "type" "module" "import" "?" "tuple" "or" "opt"
-    "map" "vec" "vector" "pvec" "list" "pair" "future" "pid" "t" "nil" "_" "any" "record" "!record"))
+  (or (xa-bor-head-p s)
+    (xa-str-in s
+      "fn" "function" "values" "struct" "data" "type" "module" "import" "?" "tuple" "or" "opt"
+      "map" "vec" "vector" "pvec" "list" "pair" "future" "pid" "t" "nil" "_" "any" "record" "!record")))
 
 ;; True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
 ;; or another refinement alias, per the locked Wave-T12 refinement grammar (never a compound type expression).
@@ -259570,15 +260256,15 @@ pF U2 ^ !pF0 xA8w
 ;;; Section 1: surface parsing and validation
 ;;; ---------------------------------------------------------------------------
 
-;; Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
+;; Lowercased head name of a record type form (`"record"`, `"!record"` or the Wave-T18 borrow `"&record"`), else nil, so callers can test a raw
 ;; annotation without parsing it.
 (def xa-rec-head-name (typ)
   (if (and (pairp typ) (symbolp (car typ)) (not (null (car typ))))
     (let ((s (string-downcase (str (car typ)))))
-      (if (or (equal s "record") (equal s "!record")) s nil))
+      (if (or (equal s "record") (equal s "!record") (equal s "&record")) s nil))
     nil))
 
-;; True when a raw type annotation is a `(record ...)` or `(!record ...)` form.
+;; True when a raw type annotation is a `(record ...)`, `(!record ...)` or `(&record ...)` form.
 (def xa-rec-type-p (typ)
   (not (null (xa-rec-head-name typ))))
 
@@ -265072,11 +265758,12 @@ pF U2 ^ !pF0 xA8w
     acc
     (cons (xa-cat3 "USER_TEXT_END " (str ute) "\n") acc)))
 
-;; Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata.
+;; Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata. Only
+;; `!` slots (base strings) count: a `(bor . base)` borrow slot is published by `xa-bor-mask` instead.
 (def xa-xao-pu-mask (pu idx acc)
   (if (null pu)
     acc
-    (let ((nacc (if (and (< idx 60) (not (null (car pu))))
+    (let ((nacc (if (and (< idx 60) (stringp (car pu)))
                   (fxor acc (fxshl 1 idx))
                   acc)))
       (xa-xao-pu-mask (cdr pu) (+ idx 1) nacc))))
@@ -265248,6 +265935,7 @@ pF U2 ^ !pF0 xA8w
     (->> a13d
       (xa-xao-fmt-uniq-exports pubs (xa-cmod-utbl mod))
       (xa-xao-fmt-uniq-checked mod)
+      (xa-bor-fmt-xao pubs mod)
       (xa-trmp-fmt-cap-gid pubs mod objid)
       (xa-xao-fmt-cap-checked mod)
       (xa-xao-fmt-glob-flag mod " ?xe " "EFF_ESCAPE 1\n")
@@ -265256,6 +265944,8 @@ pF U2 ^ !pF0 xA8w
       xa-join-rev)))
 
 ;; Pre-populate the module's function and metadata tables with external sibling-module symbols, arities, uniqueness, and cap masks.
+;; An extern value is `ar`, `(ar . umask)`, `(ar umask . cmask)` or (Wave-T18) `(ar umask cmask . bmask)`, whose borrow
+;; mask is recorded under ` ?xb <name>` (cmask may then be 0).
 (def xa-xao-seed-externs (extlist mod)
   (if (null extlist)
     mod
@@ -265265,8 +265955,11 @@ pF U2 ^ !pF0 xA8w
            (ar (if (pairp raw) (car raw) raw))
            (rest (if (pairp raw) (cdr raw) 0))
            (umask (if (pairp rest) (car rest) rest))
-           (cmask0 (if (pairp rest) (cdr rest) 0))
+           (crest (if (pairp rest) (cdr rest) 0))
+           (cmask0 (if (pairp crest) (car crest) crest))
            (cmask (if (numberp cmask0) cmask0 0))
+           (bmask0 (if (pairp crest) (cdr crest) 0))
+           (bmask (if (numberp bmask0) bmask0 0))
            (nm (xa-xao-ext-name sym)))
       (if (equal ar -2)
         (error (cat "Pure error: extern mutable globals are not supported: " nm))
@@ -265276,7 +265969,8 @@ pF U2 ^ !pF0 xA8w
                  (if (and (> ar 0) (numberp umask) (> umask 0))
                    (xa-sb-put (cat " ?xu " nm) umask (xa-cmod-xcmglobs mod))
                    (xa-cmod-xcmglobs mod)))
-               (nglobs (xa-sb-put (cat " ?xc " nm) cmask nglobs0))
+               (nglobs1 (xa-sb-put (cat " ?xc " nm) cmask nglobs0))
+               (nglobs (if (and (> ar 0) (> bmask 0)) (xa-sb-put (cat " ?xb " nm) bmask nglobs1) nglobs1))
                (mod2 (xa-cmod-upd mod :funs nfuns :globs nglobs)))
           (xa-xao-seed-externs (cdr extlist) mod2))))))
 
@@ -265766,6 +266460,10 @@ pF U2 ^ !pF0 xA8w
          (uc-bin (xa-xao6-pack-u64-map (xa-xao6-collect-uchk mod)))
          (ce-bin (xa-xao6-pack-u64-map (xa-trmp-cexp-gid pubs mod objid)))
          (cc-bin (xa-xao6-pack-u64-map (xa-xao6-collect-cchk mod)))
+         (be-bin (xa-xao6-pack-u64-map (xa-xao6-pairs-to-map (xa-bor-collect-bexp pubs (xa-cmod-utbl mod) nil) (map))))
+         (bc-bin (xa-xao6-pack-u64-map (xa-xao6-pairs-to-map (xa-bor-mod-bchk mod) (map))))
+         ;; Wave-T18: XAO8 (two borrow-mask sections) only when one is non-empty, else byte-identical XAO7.
+         (is8 (or (> (len be-bin) 0) (> (len bc-bin) 0)))
          (eff-esc (xa-xao6-glob-flag-p mod " ?xe "))
          (pure-ind (xa-xao6-glob-flag-p mod " ?xi "))
          (init-s (if initsym initsym ""))
@@ -265776,7 +266474,7 @@ pF U2 ^ !pF0 xA8w
                                         (if is-a64 16 0)))))))
     (bytes-concat
       (list
-        "XAO7"
+        (if is8 "XAO8" "XAO7")
         (bytes-u32 flags)
         (bytes-u32 (len objid))
         (bytes-u32 (len init-s))
@@ -265798,8 +266496,10 @@ pF U2 ^ !pF0 xA8w
         (bytes-u32 (len ce-bin))
         (bytes-u32 (len cc-bin))
         (bytes-u32 (len bt-bin))
+        (if is8 (bytes-concat (list (bytes-u32 (len be-bin)) (bytes-u32 (len bc-bin)))) "")
         (bytes-u32 ute-u32)
-        objid init-s tb gb mb cb td-bin gd-bin md-bin cd-bin tr-bin cr-bin rs-bin ex-bin xc-bin ue-bin uc-bin ce-bin cc-bin bt-bin))))
+        objid init-s tb gb mb cb td-bin gd-bin md-bin cd-bin tr-bin cr-bin rs-bin ex-bin xc-bin ue-bin uc-bin ce-bin cc-bin bt-bin
+        be-bin bc-bin))))
 
 ;; Extracts variable symbols from a `mv-let`/`bind` binder list (supporting bare `x` and typed `(x T)` binders).
 (def xa-xao-mv-bnd-names (bnds acc)
@@ -266170,7 +266870,9 @@ pF U2 ^ !pF0 xA8w
                        ((and (pairp v) (numberp (car v)))
                         (let ((r (cdr v)))
                           (or (numberp r)
-                              (and (pairp r) (numberp (car r)) (numberp (cdr r))))))
+                              (and (pairp r) (numberp (car r)) (numberp (cdr r)))
+                              (and (pairp r) (numberp (car r)) (pairp (cdr r))
+                                   (numberp (car (cdr r))) (numberp (cdr (cdr r)))))))
                        (t nil))))
            (if (and kok vok)
              (xa-xao-chk-extalist (cdr xs))
@@ -266284,6 +266986,7 @@ pF U2 ^ !pF0 xA8w
     (->> a13d
       (xa-xao-fmt-uniq-exports pubs (xa-cmod-utbl mod))
       (xa-xao-fmt-uniq-checked mod)
+      (xa-bor-fmt-xao pubs mod)
       (xa-trmp-fmt-cap-gid pubs mod objid)
       (xa-xao-fmt-cap-checked mod)
       (xa-xao-fmt-glob-flag mod " ?xe " "EFF_ESCAPE 1\n")
@@ -267622,13 +268325,15 @@ pF U2 ^ !pF0 xA8w
 ;; Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
 ;; A Wave-T9B length-indexed vector (`(f64-vec 16)` .. `(u8-vec 16)`, and their `!`-unique spellings) counts:
 ;; its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
-;; `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head.
+;; `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head. A Wave-T18 `&` borrow type counts
+;; too, so an importer learns the borrow slot from the raw signature.
 (def xa-xif-raw-has-param-p (stk stypes)
   (if (null stk)
     nil
     (let ((x (car stk))
           (rem (cdr stk)))
       (cond
+        ((xa-bor-type-p x) t)
         ((and (pairp x) (symbolp (car x)) (pairp (cdr x)))
          (let ((hs (string-downcase (str (car x)))))
            (cond
@@ -267711,7 +268416,8 @@ pF U2 ^ !pF0 xA8w
          (fntpset (if (null fntps) nil (xa-str-list-to-avl fntps nil)))
          (effset (if (null fneff) nil (xa-str-list-to-avl fneff nil)))
          (rawparams (nth 2 stub))
-         (pu (xa-parse-param-uniques rawparams nil nil))
+         (pu0 (xa-parse-param-uniques rawparams nil nil))
+         (pu (cons (xa-bor-cap60 (car pu0) 0 nil) (cdr pu0)))
          (params (xa-xif-sanitize-params rawparams stypes fntpset name nil))
          (pr (xa-parse-typed-params-tp params stypes fntpset nil nil nil nil nil))
          (sig (xa-split-defun-sig (cdr (cdr (cdr stub)))))
@@ -267729,7 +268435,8 @@ pF U2 ^ !pF0 xA8w
          (cres (if (nth 2 sig) (xa-parse-fn-cap-spec-in (nth 3 sig) effset) nil))
          (fneffdecl (if (null cres) nil (nth 1 cres)))
          (need-gen (or isgenfn (not (null fneff)) (not (null fneffdecl)) (xa-xif-raw-has-param-p (if ret-ok (cons rawret rawptypes) rawptypes) stypes)))
-         (mod1 (xa-xif-record-xu name (car pu) (xa-scan-record-fnmeta sname (cons (cdr pu) (car pu)) runiq nil mod)))
+         (mod1 (xa-bor-record-xb name (car pu)
+                 (xa-xif-record-xu name (car pu) (xa-scan-record-fnmeta sname (cons (cdr pu) (car pu)) runiq nil mod))))
          (mod2 (xa-xif-put-extft name (nth 1 pr) rtype (nth 2 pr) mod1))
          (mod3 (if (equal sname name) mod2 (xa-xif-put-extft sname (nth 1 pr) rtype (nth 2 pr) mod2)))
          (mod4 (xa-xif-record-gfn name rawptypes rawret ret-ok fntps need-gen mod3))

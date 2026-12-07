@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 79 fns, 0 structs | 39 effectful]
+// [Alien pure view (rust) | 86 fns, 0 structs | 40 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1956,5 +1956,112 @@ pub fn xae_eval(expr: Val, genv: Val) -> Val {
         }
         xae_eval_nt(expr, None, genv)
     }
+}
+
+/// True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+pub fn xae_t18c_bor_head_p(s: String) -> bool {
+    (
+        (s == "&vec") ||
+        (
+            (s == "&map") ||
+            (
+                (s == "&record") ||
+                (
+                    (s == "&strbuf") ||
+                    (
+                        (s == "&i64-vec") ||
+                        ((s == "&f64-vec") || ((s == "&f32-vec") || ((s == "&i32-vec") || (s == "&u8-vec"))))
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+pub fn xae_t18c_erase_type(ty: Val) -> Val {
+    if (symbolp(ty) &&
+        (!ty.is_none()) &&
+        al_truthy(&(xae_t18c_bor_head_p(string_downcase(ty.to_string()))))) {
+        string_to_symbol((&ty.to_string()[1..ty.to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (pairp(ty) &&
+        symbolp(head(ty)) &&
+        (!head(ty).is_none()) &&
+        al_truthy(&(xae_t18c_bor_head_p(string_downcase(head(ty).to_string()))))) {
+        cons(
+            string_to_symbol((&head(ty).to_string()[1..head(ty).to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+            tail(ty)
+        )
+    } else {
+        ty
+    }
+}
+
+/// A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+pub fn xae_t18c_erase_params(ps: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        xae_rev_append_tail(acc, ps)
+    } else {
+        let p = head(ps);
+        xae_t18c_erase_params(tail(ps), cons(
+            if (pairp(p) && pairp(tail(p))) {
+                cons(head(p), cons(xae_t18c_erase_type(head(tail(p))), tail(tail(p))))
+            } else {
+                p
+            },
+            acc
+        ))
+    }
+}
+
+/// Reverses `acc` in front of an (improper) tail.
+pub fn xae_rev_append_tail(acc: Val, tail_2: Val) -> Val {
+    if acc.is_none() {
+        tail_2
+    } else {
+        xae_rev_append_tail(tail(acc), cons(head(acc), tail_2))
+    }
+}
+
+/// One top-level form with borrow parameter types erased: a `def` / `def-` (or long-form alias) has its parameter list
+/// rewritten, a `(module ...)` has its body rewritten, anything else is unchanged.
+pub fn xae_t18c_erase_form(f: Val) -> Val {
+    if (!(pairp(f) && symbolp(head(f)) && (!head(f).is_none()) && pairp(tail(f)))) {
+        f
+    } else {
+        let h = string_downcase(head(f).to_string());
+        if (((h == "def") || (h == "def-") || (h == "defun") || (h == "defun-local")) &&
+            pairp(tail(tail(f)))) {
+            cons(
+                head(f),
+                cons(head(tail(f)), cons(xae_t18c_erase_params(head(tail(tail(f))), None), tail(tail(tail(f)))))
+            )
+        } else if (h == "module") {
+            cons(head(f), cons(head(tail(f)), xae_t18c_erase_forms(tail(tail(f)), None)))
+        } else {
+            f
+        }
+    }
+}
+
+/// Every top-level form with borrow parameter types erased (`xae-eval-program` runs it first).
+pub fn xae_t18c_erase_forms(forms: Val, acc: Val) -> Val {
+    if (!pairp(forms)) {
+        xae_rev_append_tail(acc, forms)
+    } else {
+        xae_t18c_erase_forms(tail(forms), cons(xae_t18c_erase_form(head(forms)), acc))
+    }
+}
+
+/// Wave-T18 evaluator suite ("t18c"): `&` borrow parameters (top level, `def-`, inside a module, `&record`) are
+/// validated, erased and evaluated with value semantics, including a lent value read after an update of its owner.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+pub fn xae_test_t18c() -> Val {
+    xae_assert_run(
+        "t18c-borrow-params",
+        "(def rd ((v (&vec i64)) (s &strbuf) (m (&map str i64)) (p &i64-vec)) -> i64\n         (+ (len v) (+ (strbuf-len s) (+ (map-get-or m \"k\" 0) (i64-vec-ref p 0)))))\n       (def- two ((a (&vec i64)) (b (&vec i64))) -> i64 (+ (len a) (len b)))\n       (module mb (export run) (def run ((r (&record (:a i64)))) -> i64 (get r ':a)))\n       (import mb :as m)\n       (let* ((v (vec 1 2 3)) (n (rd v (strbuf-push-str! (strbuf-new 4) \"ab\") (map \"k\" 5) (i64-vec-make 2 7)))\n              (w (vec-set v 0 9)))\n         (list n (two v w) (at v 0) (at w 0) (m/run (map ':a 4))))",
+        vec![17, 6, 1, 9, 4],
+        xae_make_env()
+    )
 }
 

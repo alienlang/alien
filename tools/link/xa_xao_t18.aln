@@ -1,0 +1,276 @@
+;;; xa_xao_t18.aln -- Wave-T18 linker support
+
+;;; ---- Pillar C: borrow masks
+;;;
+;;; A unit with `&` borrow parameters publishes `UNIQ_BORROW <fn> <mask>` (bit i: parameter i < 60 is a read-only
+;;; borrow) and records `UNIQ_BORROW_CHECKED <fn> <mask>` for every extern whose borrow slots its callers relied on.
+;;; Binary objects carry both as two extra sections in the `XAO8` wire format (slots 25 and 26 of the decoded
+;;; XaoObject); an object without borrows stays byte-identical `XAO7`. The source signature scanner publishes the same
+;;; masks (summary slot 11), the extern channel hands them to the compiler as `(arity umask cmask . bmask)`, and
+;;; `xal-verify-borrow-links` refuses a link where a caller relied on a borrow its callee no longer publishes.
+
+;; True when a binary object payload is a Wave-T18 `XAO8` object (magic plus the 100-byte header).
+(def xal-t18c-xao8-p ((raw str)) -> bool
+  (and (fx>= (len raw) 100) (string-eq-at raw 0 "XAO8")))
+
+;; XAO8 wire section names in header order: the 20 XAO7 sections, then the borrow-mask sections.
+(def xal-t18c-xao8-sec-names () -> (list str)
+  '("obj_id" "init_sym" "text" "gdata" "mdata" "cdata" "text_defs" "gdata_defs" "mdata_defs" "cdata_defs"
+    "text_rel32" "cdata_rel64" "rel_syms" "exports" "xclo_defs" "uexp" "uchk" "cexp" "cchk" "btbl" "bexp" "bchk"))
+
+;; Packed `UNIQ_BORROW` map of a decoded object (slot 25), empty for an XAO7 object or an older vector.
+(def xal-t18c-obj-bexp ((obj vec)) -> str
+  (if (fx> (len obj) 25) (at obj 25) ""))
+
+;; Packed `UNIQ_BORROW_CHECKED` map of a decoded object (slot 26), empty for an XAO7 object or an older vector.
+(def xal-t18c-obj-bchk ((obj vec)) -> str
+  (if (fx> (len obj) 26) (at obj 26) ""))
+
+;; True when `[pos, end)` is a well-framed `[u32 slen, name, u64 mask]*` borrow table whose every mask fits 60 bits.
+(def xal-t18c-bor-bin-ok-p ((bin str) (pos i64) (end i64)) -> bool
+  (cond
+    ((fx>= pos end) (fx= pos end))
+    ((fx> (fx+ pos 4) end) nil)
+    (t
+     (let ((slen (bytes-u32-at bin pos)))
+       (if (or (fx> slen 268435456) (fx> slen (fx- end (fx+ pos 4))))
+         nil
+         (let* ((vpos (fx+ (fx+ pos 4) slen))
+                (npos (fx+ vpos 8)))
+           (and (fx<= npos end)
+                (fx< (bytes-u32-at bin (fx+ vpos 4)) 268435456)
+                (xal-t18c-bor-bin-ok-p bin npos end))))))))
+
+;; Validates both XAO8 borrow sections given the section start offsets `pv` of the decoder.
+(def xal-t18c-bor-secs-ok ((raw str) (pv vec)) -> bool
+  (and (xal-t18c-bor-bin-ok-p raw (at pv 20) (at pv 21))
+       (xal-t18c-bor-bin-ok-p raw (at pv 21) (at pv 22))))
+
+;; Packed exported borrow masks of a cached signature summary (slot 11), empty for an older summary.
+(def xal-t18c-sum-bor ((sum vec)) -> str
+  (if (fx> (len sum) 11) (at sum 11) ""))
+
+;; Reserved capability-map key carrying function `nm`'s borrow mask on the extern channel (no symbol starts with a
+;; space, so the key never collides with a capability entry).
+(def xal-t18c-bor-key ((nm str)) -> str
+  (cat " ?b " nm))
+
+;; Folds one unit's packed borrow masks into the capability map under the reserved borrow keys.
+(def xal-t18c-merge-bor-loop ((bin str) (pos i64) (n i64) (cmap xal-IntMap)) -> xal-IntMap
+  (if (fx>= pos n)
+    cmap
+    (bind (nm p1) (xal-read-str-at bin pos)
+      (xal-t18c-merge-bor-loop bin (fx+ p1 8) n (put cmap (xal-t18c-bor-key nm) (xal-read-u64-at bin p1))))))
+
+;; Folds a unit's packed borrow masks into the extern channel's capability map.
+(def xal-t18c-merge-bor ((bin str) (cmap xal-IntMap)) -> xal-IntMap
+  (if (fx= (len bin) 0) cmap (xal-t18c-merge-bor-loop bin 0 (len bin) cmap)))
+
+;; Drops a stale borrow mask when a later unit redefines `nm` (mirrors the umap / cmap deletion).
+(def xal-t18c-del-bor ((cmap xal-IntMap) (nm str)) -> xal-IntMap
+  (let ((k (xal-t18c-bor-key nm)))
+    (if (has cmap k) (del cmap k) cmap)))
+
+;; Borrow mask the extern channel publishes for `sym`, or 0.
+(def xal-t18c-bor-of ((cmap xal-IntMap) (sym str)) -> i64
+  (let ((b (map-get-or cmap (xal-t18c-bor-key sym) 0)))
+    (if (fx> b 0) b 0)))
+
+;; True for an exact borrow head token (`&vec`, `&strbuf` ...), never `&rest` or another `&` marker.
+(def xal-t18c-bor-tok-p ((tok str)) -> bool
+  (or (equal tok "&vec") (equal tok "&map") (equal tok "&record") (equal tok "&strbuf") (equal tok "&i64-vec")
+      (equal tok "&f64-vec") (equal tok "&f32-vec") (equal tok "&i32-vec") (equal tok "&u8-vec")))
+
+;; Signature-scanner step for the current parameter list: sets bit `pc - 1` of the definition's borrow mask (scanner
+;; state slot 14) for a bare borrow type `(x &strbuf)` (relative depth 3, second token) or a borrow application head
+;; `(x (&vec T))` (relative depth 4), mirroring the `!` detection; returns the new slot-14 mask.
+(def xal-t18c-scan-bor-bit ((mst vec) (rdepth i64) (pc i64) (is-sym bool) (tok str)) -> i64
+  (let* ((bm0 (at mst 14))
+         (k (fx- pc 1))
+         (ptok (at mst 8))
+         (hit (and is-sym (fx>= k 0) (fx< k 60) (xal-t18c-bor-tok-p tok)
+                   (or (and (fx= rdepth 3) (fx= ptok 1)) (and (fx= rdepth 4) (fx= ptok 2))))))
+    (if (and hit (fx= (fxand bm0 (fxshl 1 k)) 0)) (fxor bm0 (fxshl 1 k)) bm0)))
+
+;; Adds the borrow masks of a closing `(module ...)` block's exported definitions (qualified `<mod>/<name>`) to the
+;; unit's exported borrow map; `mdefs` holds `(vec kind name arity umask cmask bmask)` entries.
+(def xal-t18c-mod-bor ((cur-mod str) (mexp xal-StrSet) (mdefs list) (bmap xal-IntMap)) -> xal-IntMap
+  (if (null mdefs)
+    bmap
+    (let* ((ent (car mdefs))
+           (raw (at ent 1))
+           (bm (if (fx> (len ent) 5) (at ent 5) 0))
+           (is-exp (or (has mexp raw) (has mexp "*") (has mexp ":all"))))
+      (xal-t18c-mod-bor cur-mod mexp (cdr mdefs)
+        (if (and (fx= (at ent 0) 1) is-exp (fx> bm 0)) (put bmap (cat cur-mod "/" raw) bm) bmap)))))
+
+;; Two definers of one COMDAT symbol must publish the same borrow mask for its function `fn`.
+(def xal-t18c-comdat-bor-agree-p ((fn str) (a vec) (b vec)) -> bool
+  (equal (get (xal-unpack-u64-map (xal-t18c-obj-bexp a)) fn) (get (xal-unpack-u64-map (xal-t18c-obj-bexp b)) fn)))
+
+;; Union of every object's exported borrow masks (name -> mask; COMDAT definers agree by `xal-check-dup-syms`).
+(def xal-t18c-all-bexp ((iobjs (list xal-IdxObjPair)) (mp xal-IntMap)) -> xal-IntMap
+  (if (null iobjs)
+    mp
+    (let ((be (xal-t18c-obj-bexp (cdr (car iobjs)))))
+      (xal-t18c-all-bexp (cdr iobjs) (if (fx= (len be) 0) mp (xal-unpack-u64-map-loop be 0 (len be) mp))))))
+
+;; Checks one caller's checked borrow masks for the functions it calls directly (`refs`): every bit must be published by
+;; the callee, else the caller lent a `!T` value to a parameter that may now consume or retain it. A checked name the
+;; caller never calls (a constrained generic its own Pass B instantiated, an interface stub it only imported) owns no
+;; cross-unit call to protect, exactly as `xal-check-obj-uniq-rels` only checks relocated callees.
+(def xal-t18c-chk-bchk ((ks (list str)) (bchk xal-IntMap) (all-bexp xal-IntMap) (refs xal-IntMap)) -> any
+  (if (null ks)
+    nil
+    (let* ((fn (car ks))
+           (want (get bchk fn))
+           (have (map-get-or all-bexp fn 0)))
+      (if (and (fx> want 0) (has refs fn) (not (fx= (fxand want have) want)))
+        (cat "Link error: cross-unit &borrow contract mismatch for " fn)
+        (xal-t18c-chk-bchk (cdr ks) bchk all-bexp refs)))))
+
+;; Set of function names an object's external relocations call (`xfn:` / `xa_fn_` symbols, with and without a `$u`
+;; unchecked-entry suffix), read from its packed rel-syms table.
+(def xal-t18c-rel-fns ((rbin str) (pos i64) (n i64) (acc xal-IntMap)) -> xal-IntMap
+  (if (fx>= pos n)
+    acc
+    (bind (sym npos) (xal-read-str-at rbin pos)
+      (let ((pr (xal-parse-rel-sym sym)))
+        (xal-t18c-rel-fns rbin npos n
+          (if (and pr (eq (at pr 0) 'fn))
+            (let ((a1 (put acc (at pr 1) 1))) (if (at pr 2) (put a1 (at pr 2) 1) a1))
+            acc))))))
+
+;; Verifies every object's `UNIQ_BORROW_CHECKED` map against the published borrow masks.
+(def xal-t18c-verify-bor-loop ((iobjs (list xal-IdxObjPair)) (all-bexp xal-IntMap)) -> any
+  (if (null iobjs)
+    nil
+    (let* ((obj (cdr (car iobjs)))
+           (bchk (xal-unpack-u64-map (xal-t18c-obj-bchk obj)))
+           (err (if (fx= (len bchk) 0)
+                  nil
+                  (xal-t18c-chk-bchk (map-keys bchk) bchk all-bexp
+                    (xal-t18c-rel-fns (at obj 13) 0 (len (at obj 13)) (map))))))
+      (if err err (xal-t18c-verify-bor-loop (cdr iobjs) all-bexp)))))
+
+;; Link-time borrow contract check, run next to `xal-verify-uniq-links`: iterates every caller's checked borrow map
+;; unconditionally (also when no unit publishes any borrow mask). Returns an error string or nil.
+(def xal-verify-borrow-links ((iobjs (list xal-IdxObjPair))) -> any
+  (xal-t18c-verify-bor-loop iobjs (xal-t18c-all-bexp iobjs (map))))
+
+;; XAO1 text of a one-function self-test object `id` defining `fn` (and calling `callee` when non-empty), with extra
+;; metadata `meta` lines before END.
+(def xal-t18c-st-obj ((id str) (fn str) (callee str) (meta str)) -> str
+  (bytes-concat
+    (list "XAO1 " id "\nINIT NONE\n"
+          (if (fx= (len callee) 0) "TEXT_LEN 1\nTEXT_HEX c3\n" "TEXT_LEN 5\nTEXT_HEX e800000000\n")
+          "TEXT_DEF xfn:" fn " 0\n"
+          (if (fx= (len callee) 0) "" (cat "TEXT_REL32 1 xfn:" callee "\n"))
+          "GDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \n" meta "END\n")))
+
+;; Parses and re-encodes a self-test object through the binary wire format: (vec obj wire-bytes) or an error string.
+(def xal-t18c-st-wire ((text str)) -> any
+  (bind (o e) (xal-parse-xao1 text)
+    (if e
+      (cat "Self-test failed: t18c XAO1 parse: " e)
+      (let ((w (xal-encode-xao2 o)))
+        (bind (o2 e2) (xal-decode-xao2 w)
+          (if e2 (cat "Self-test failed: t18c XAO decode: " e2) (vec o2 w)))))))
+
+;; Wave-T18 borrow-mask linker checks over objects: XAO8 only with borrows, XAO7 decoding with empty borrow slots,
+;; XAO1 round trip, the unconditional checked-map verification and the COMDAT borrow comparison. nil or an error.
+(def xal-st-t18c-obj-checks () -> any
+  (let* ((rc (xal-t18c-st-wire (xal-t18c-st-obj "o_b1_" "rd" "" "UNIQ_BORROW rd 1\n")))
+         (rn (xal-t18c-st-wire (xal-t18c-st-obj "o_b2_" "rd" "" "")))
+         (rk (xal-t18c-st-wire (xal-t18c-st-obj "o_b3_" "main" "rd" "UNIQ_BORROW_CHECKED rd 1\n")))
+         (rd1 (xal-t18c-st-wire (xal-t18c-st-obj "o_d1_" "__xat_f" "" "UNIQ_BORROW __xat_f 1\nCAP_EXPORT __xat_gid:__xat_f 7\n")))
+         (rd2 (xal-t18c-st-wire (xal-t18c-st-obj "o_d2_" "__xat_f" "" "CAP_EXPORT __xat_gid:__xat_f 7\n"))))
+    (cond
+      ((stringp rc) rc) ((stringp rn) rn) ((stringp rk) rk) ((stringp rd1) rd1) ((stringp rd2) rd2)
+      ((not (string-eq-at (at rc 1) 0 "XAO8")) "Self-test failed: t18c borrowing object not encoded as XAO8")
+      ((not (string-eq-at (at rn 1) 0 "XAO7")) "Self-test failed: t18c borrow-free object not encoded as XAO7")
+      ((not (and (equal (xal-t18c-obj-bexp (at rn 0)) "") (equal (xal-t18c-obj-bchk (at rn 0)) "")))
+       "Self-test failed: t18c XAO7 object did not decode with empty borrow slots")
+      ((not (equal (get (xal-unpack-u64-map (xal-t18c-obj-bexp (at rc 0))) "rd") 1))
+       "Self-test failed: t18c XAO8 bexp slot lost")
+      ((fx< (string-find (xal-serialize-xao1 (at rk 0)) "UNIQ_BORROW_CHECKED rd 1\n" 0) 0)
+       "Self-test failed: t18c UNIQ_BORROW_CHECKED missing from XAO1 serialization")
+      ((xal-verify-borrow-links (xal-idx-list (list (at rc 0) (at rk 0)) 0 nil))
+       "Self-test failed: t18c valid borrow link rejected")
+      ((not (equal (xal-verify-borrow-links (xal-idx-list (list (at rn 0) (at rk 0)) 0 nil))
+                   "Link error: cross-unit &borrow contract mismatch for rd"))
+       "Self-test failed: t18c stale callee borrow mask not rejected (no unit exports any mask)")
+      ((null (xal-check-dup-syms (xal-idx-list (list (at rd1 0) (at rd2 0)) 0 nil)))
+       "Self-test failed: t18c COMDAT duplicates with different borrow masks were folded")
+      ((xal-check-dup-syms (xal-idx-list (list (at rd1 0) (at rd1 0)) 0 nil))
+       "Self-test failed: t18c identical COMDAT borrow masks rejected")
+      (t nil))))
+
+;; Source with a 61-parameter function whose only borrow is parameter 60 (never published).
+(def xal-t18c-st-p60-src ((i i64) (acc str)) -> str
+  (if (fx>= i 60)
+    (cat "(def wide (" acc " (z &strbuf)) -> i64 0)\n")
+    (xal-t18c-st-p60-src (fx+ i 1) (cat acc " (p" (str i) " i64)"))))
+
+;; Wave-T18 signature-scan and extern-channel checks: the scanner publishes borrow masks (summary slot 11, also in a
+;; module), never one for a parameter at index 60, the warm XSG8 cache keeps slot 11, and the extern value carries
+;; `(arity umask cmask . bmask)`.
+(def xal-st-t18c-sig-checks () -> any
+  (let* ((h "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (src "(def rd ((a i64) (v (&vec i64)) (s &strbuf) (w !vec)) -> i64 (len v))\n(def plain ((xs &rest)) 0)\n")
+         (sum (xal-scan-summary src (len src) 1 h))
+         (bm (xal-unpack-u64-map (xal-t18c-sum-bor sum)))
+         (um (xal-unpack-u64-map (at sum 8)))
+         (msrc "(module mb (export rd) (def rd ((v (&map str i64))) -> i64 0) (def hid ((v &u8-vec)) -> i64 0))\n")
+         (mbm (xal-unpack-u64-map (xal-t18c-sum-bor (xal-scan-summary msrc (len msrc) 1 h))))
+         (wsrc (xal-t18c-st-p60-src 0 ""))
+         (wbm (xal-unpack-u64-map (xal-t18c-sum-bor (xal-scan-summary wsrc (len wsrc) 1 h))))
+         (blob (xal-enc-sig-entries (list "u.aln") (put (map) "u.aln" sum) (list (bytes-u32 1) "XSG8")))
+         (warm (get (xal-dec-sig-entries blob 8 (len blob) 1 (map)) "u.aln"))
+         (cm (xal-t18c-merge-bor (xal-t18c-sum-bor sum) (map)))
+         (ev (xal-ext-sig-val "rd" 4 um cm)))
+    (cond
+      ((not (equal (get bm "rd") 6)) (cat "Self-test failed: t18c scanner borrow mask for rd: " (str (get bm "rd"))))
+      ((has bm "plain") "Self-test failed: t18c scanner took &rest for a borrow")
+      ((not (equal (get um "rd") 8)) "Self-test failed: t18c scanner unique mask changed by borrows")
+      ((not (and (equal (get mbm "mb/rd") 1) (not (has mbm "mb/hid")))) "Self-test failed: t18c module borrow masks")
+      ((has wbm "wide") "Self-test failed: t18c borrow at parameter index 60 was published")
+      ((not (equal (xal-t18c-sum-bor warm) (xal-t18c-sum-bor sum))) "Self-test failed: t18c warm sig cache lost bor-bin")
+      ((not (equal ev (cons 4 (cons 8 (cons 0 6))))) (cat "Self-test failed: t18c extern value " (str ev)))
+      ((not (equal (xal-format-externs (list (cons "rd" ev))) "((\"rd\" 4 8 0 . 6))\n"))
+       (cat "Self-test failed: t18c extern format " (xal-format-externs (list (cons "rd" ev)))))
+      (t nil))))
+
+;; Every Wave-T18 borrow-mask linker self-test.
+(def xal-st-t18c-borrow-checks () -> any
+  (or (xal-st-t18c-obj-checks) (xal-st-t18c-sig-checks)))
+
+;; Real two-unit XIF1 / XAO builds with borrows (x86-64): a `&` helper exported from one unit is lent a `!vec` and a
+;; `!strbuf` from another, which updates both in place afterwards; a constrained generic with a `&` parameter, which
+;; the caller instantiates itself, links; a borrow escape and a sibling update of a lent variable are rejected.
+(def xal-st-t18c-xif ((comp str)) (!io !fs !exec !actors !try)
+  (or
+    (xal-st-xif-build comp "cross-unit &borrow lend"
+      (list "(def rd ((v (&vec i64))) -> i64 (len v)) (def rd2 ((a i64) (s &strbuf)) -> i64 (fx+ a (strbuf-len s)))"
+        "(def main () -> i64
+           (let* (((v (!vec i64)) (vec 1 2 3)) (n (rd v)) ((w (!vec i64)) (vec-set v 0 40))
+                  ((s !strbuf) (strbuf-push-str! (strbuf-new 4) \"ab\")) (m (rd2 1 s))
+                  ((s2 !strbuf) (strbuf-push-str! s \"c\")))
+             (fx+ (fx+ n (at w 0)) (fx+ m (strbuf-len s2)))))")
+      "49" nil)
+    (xal-st-xif-build comp "cross-unit &borrow sibling update"
+      (list "(def rd2 ((v (&vec i64)) (w (vec i64))) -> i64 (fx+ (len v) (len w)))"
+        "(def main () -> i64 (let (((v (!vec i64)) (vec 1 2))) (rd2 v (vec-set v 0 9))))")
+      "cannot consume borrowed unique variable v in sibling argument" t)
+    (xal-st-xif-build comp "cross-unit &borrow constrained generic"
+      (list "(trait (Tag a) (tag ((x a)) -> i64)) (impl (Tag i64) (def tag ((x i64)) -> i64 x))
+             (def (rd (a Tag)) ((x a) (v (&vec i64))) -> i64 (+ (tag x) (len v)))
+             (def u1-call () -> i64
+               (let* (((v (!vec i64)) (vec 1 2)) (n (rd 5 v)) ((v2 (!vec i64)) (vec-set v 0 10))) (+ n (at v2 0))))"
+        "(def main () -> i64
+           (let* (((v (!vec i64)) (vec 1 2 3)) (n (rd 7 v)) ((v2 (!vec i64)) (vec-set v 0 20)))
+             (+ (u1-call) (+ n (at v2 0)))))")
+      "47" nil)
+    (xal-st-xif-build comp "cross-unit &borrow escape"
+      (list "(def keep ((v (&vec i64))) -> (vec i64) v)" "(def main () -> i64 (len (keep (vec 1))))")
+      "Borrow error: borrowed parameter v of keep cannot be returned" t)))

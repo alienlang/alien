@@ -1200,6 +1200,8 @@ function xaRestListTypeP(rawt) {
 function xaChkRestType(rawt) {
   if (al_truthy(xaTypeIsUniqueP(rawt))) {
     throw new Error("Type error: &rest parameter cannot be unique");
+  } else if (al_truthy(xaBorTypeP(rawt))) {
+    throw new Error(xaBorPosMsg());
   } else if (al_truthy(xaRestListTypeP(rawt))) {
     return true;
   } else {
@@ -1517,6 +1519,7 @@ function xaChkShapeLamBindParams(ps) {
       if (al_truthy(xaTypeIsUniqueP(nth(1n, p)))) {
         throw new Error("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)");
       } else {
+        const _b = xaBorChkLambdaParam(nth(1n, p));
         return xaChkShapeLamBindParams(tail(ps));
       }
     } else {
@@ -3120,6 +3123,7 @@ function xaPureIdChkLoop(ps) {
       if (al_truthy(xaTypeIsUniqueP(nth(1n, p)))) {
         throw new Error("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)");
       } else {
+        const _b = xaBorChkLambdaParam(nth(1n, p));
         return xaPureIdChkLoop(tail(ps));
       }
     } else {
@@ -3143,6 +3147,9 @@ function xaChkBinderUniqLoop(ps) {
     return true;
   } else if ((pairp(head(ps)) && pairp(tail(head(ps))) && al_truthy(xaTypeIsUniqueP(nth(1n, head(ps)))))) {
     throw new Error("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)");
+  } else if ((pairp(head(ps)) && pairp(tail(head(ps))))) {
+    const _b = xaBorChkLambdaParam(nth(1n, head(ps)));
+    return xaChkBinderUniqLoop(tail(ps));
   } else {
     return xaChkBinderUniqLoop(tail(ps));
   }
@@ -3173,6 +3180,8 @@ function xaChkLamHdrTypes(lh) {
   const _nv = xaChkBinderNotValuesLoop(ps);
   if ((al_truthy(nth(2n, lh)) && al_truthy(xaLamRetHasUniqP(nth(3n, lh))))) {
     throw new Error("Type error: uniqueness annotation ! is not supported in lambda/bind");
+  } else if (al_truthy(nth(2n, lh))) {
+    return xaBorChkNotHere(nth(3n, lh));
   } else {
     return true;
   }

@@ -330,8 +330,8 @@
 (def xan-verify-opt-equiv ((orig-src str) (opt-src str)) -> xan-ResPair
   (xan-let-ok ((pr1 (xan-parse-lisp orig-src))
                (pr2 (xan-parse-lisp opt-src))
-               (p1r (xan-prepare-forms pr1))
-               (p2r (xan-prepare-forms pr2)))
+               (p1r (xan-prepare-forms (xan-t18c-erase-forms pr1 nil)))
+               (p2r (xan-prepare-forms (xan-t18c-erase-forms pr2 nil))))
     (let* ((p1 p1r)
            (p2 p2r)
            (ds1 (at p1 3))
@@ -2047,3 +2047,75 @@
         ((null (car ok-r)) (cat "positive suite failed: " (cdr ok-r)))
         ((null (car eq-m1)) (cat "M1 equiv failed: " (cdr eq-m1)))
         (t (cdr bad-r))))))
+
+;;; ---- Wave-T18 Pillar C: `&` borrow parameter types
+;;; A read-only borrow `(&vec T)` / `&strbuf` ... is a static qualifier the compiler checks and erases; for this tool it
+;;; is exactly its base type (value semantics are unchanged), so every top-level and module `def` / `def-` parameter
+;;; type is erased before the tool runs. A borrow type anywhere else stays and is rejected as an unknown type.
+
+;; True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+(def xan-t18c-bor-head-p (s) -> bool
+  (and (stringp s)
+       (or (equal s "&vec") (equal s "&map") (equal s "&record") (equal s "&strbuf") (equal s "&i64-vec")
+           (equal s "&f64-vec") (equal s "&f32-vec") (equal s "&i32-vec") (equal s "&u8-vec"))))
+
+;; The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+(def xan-t18c-erase-type (ty)
+  (cond
+    ((and (symbolp ty) (not (null ty)) (xan-t18c-bor-head-p (string-downcase (str ty))))
+     (sym (sub (str ty) 1 (len (str ty)))))
+    ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))) (xan-t18c-bor-head-p (string-downcase (str (car ty)))))
+     (cons (sym (sub (str (car ty)) 1 (len (str (car ty))))) (cdr ty)))
+    (t ty)))
+
+;; Reverses `acc` in front of an (improper) tail.
+(def xan-t18c-rev-tail (acc tail)
+  (if (null acc) tail (xan-t18c-rev-tail (cdr acc) (cons (car acc) tail))))
+
+;; A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+(def xan-t18c-erase-params (ps acc)
+  (if (not (pairp ps))
+    (xan-t18c-rev-tail acc ps)
+    (let ((p (car ps)))
+      (xan-t18c-erase-params (cdr ps)
+        (cons (if (and (pairp p) (pairp (cdr p))) (cons (car p) (cons (xan-t18c-erase-type (car (cdr p))) (cdr (cdr p)))) p)
+              acc)))))
+
+;; One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies).
+(def xan-t18c-erase-form (f)
+  (if (not (and (pairp f) (symbolp (car f)) (not (null (car f))) (pairp (cdr f))))
+    f
+    (let ((h (string-downcase (str (car f)))))
+      (cond
+        ((and (or (equal h "def") (equal h "def-") (equal h "defun") (equal h "defun-local")) (pairp (cdr (cdr f))))
+         (cons (car f) (cons (car (cdr f)) (cons (xan-t18c-erase-params (car (cdr (cdr f))) nil) (cdr (cdr (cdr f)))))))
+        ((equal h "module") (cons (car f) (cons (car (cdr f)) (xan-t18c-erase-forms (cdr (cdr f)) nil))))
+        (t f)))))
+
+;; Every top-level form with borrow parameter types erased.
+(def xan-t18c-erase-forms (forms acc)
+  (if (not (pairp forms))
+    (xan-t18c-rev-tail acc forms)
+    (xan-t18c-erase-forms (cdr forms) (cons (xan-t18c-erase-form (car forms)) acc))))
+
+;; Wave-T18 suite: a contract over `&` borrow parameters verifies with the same VC and certificate counts as its
+;; base-type twin, the two are certified equivalent, and a borrow type outside a parameter fails closed.
+(def xan-st-t18c-borrows () (!io !try)
+  (let* ((sb "(def f ((v (&vec i64)) (m (&map str i64))) -> i64 (ensures (>= result 0)) (len v))")
+         (sp "(def f ((v (vec i64)) (m (map str i64))) -> i64 (ensures (>= result 0)) (len v))")
+         (rb (xan-verify-source sb))
+         (rp (xan-verify-source sp))
+         (eq (xan-verify-opt-equiv sb sp))
+         (rf (xan-verify-source "(struct S (a (&vec i64)))\n(def g ((s S)) -> i64 1)"))
+         (rl (xan-verify-source "(def h ((v (list (&vec i64)))) -> i64 1)"))
+         (ok (and (car rb) (car rp) (equal (at (cdr rb) 3) (at (cdr rp) 3)) (equal (at (cdr rb) 4) (at (cdr rp) 4))
+                  (car eq) (null (car rf)) (null (car rl)))))
+    (xan-st-report "t18c-borrows" ok
+      (cond
+        ((not (car rb)) (cat "borrow positive failed: " (str (cdr rb))))
+        ((not (car rp)) (cat "base twin failed: " (str (cdr rp))))
+        ((not (car eq)) (cat "borrow erasure not certified equivalent: " (str (cdr eq))))
+        ((car rf) "a borrow struct field was accepted")
+        ((car rl) "a nested borrow type was accepted")
+        ((not ok) "VC or certificate counts differ from the base-type twin")
+        (t (cat "vcs=" (str (at (cdr rb) 3)) " kernel_certs=" (str (at (cdr rb) 4)) " equiv=1/1 rejected=2/2"))))))

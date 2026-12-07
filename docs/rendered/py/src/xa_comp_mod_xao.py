@@ -292,12 +292,13 @@ def xa_xao_fmt_user_text_end(ute, acc):
     else:
         return cons(xa_cat3("USER_TEXT_END ", str(ute), "\n"), acc)
 
-# Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata.
+# Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata. Only
+# `!` slots (base strings) count: a `(bor . base)` borrow slot is published by `xa-bor-mask` instead.
 def xa_xao_pu_mask(pu, idx, acc):
     if (pu is None):
         return acc
     else:
-        nacc = ((acc | al_wrap((1 << (idx & 63)))) if ((idx < 60) and (not (head(pu) is None))) else acc)
+        nacc = ((acc | al_wrap((1 << (idx & 63)))) if ((idx < 60) and stringp(head(pu))) else acc)
         return xa_xao_pu_mask(tail(pu), (idx + 1), nacc)
 
 # Emit `UNIQ_EXPORT` XAO1 lines advertising exported functions that require unique (`!`) parameters.
@@ -492,14 +493,17 @@ def xa_xao_format(objid, initsym, tres, gres, mres, cres, expnames, mod, user_te
     __th_1 = a13d
     __th_2 = xa_xao_fmt_uniq_exports(pubs, xa_cmod_utbl(mod), __th_1)
     __th_3 = xa_xao_fmt_uniq_checked(mod, __th_2)
-    __th_4 = xa_trmp_fmt_cap_gid(pubs, mod, objid, __th_3)
-    __th_5 = xa_xao_fmt_cap_checked(mod, __th_4)
-    __th_6 = xa_xao_fmt_glob_flag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_5)
-    __th_7 = xa_xao_fmt_glob_flag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_6)
-    __th_8 = cons("END\n", __th_7)
-    return xa_join_rev(__th_8)
+    __th_4 = xa_bor_fmt_xao(pubs, mod, __th_3)
+    __th_5 = xa_trmp_fmt_cap_gid(pubs, mod, objid, __th_4)
+    __th_6 = xa_xao_fmt_cap_checked(mod, __th_5)
+    __th_7 = xa_xao_fmt_glob_flag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_6)
+    __th_8 = xa_xao_fmt_glob_flag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_7)
+    __th_9 = cons("END\n", __th_8)
+    return xa_join_rev(__th_9)
 
 # Pre-populate the module's function and metadata tables with external sibling-module symbols, arities, uniqueness, and cap masks.
+# An extern value is `ar`, `(ar . umask)`, `(ar umask . cmask)` or (Wave-T18) `(ar umask cmask . bmask)`, whose borrow
+# mask is recorded under ` ?xb <name>` (cmask may then be 0).
 def xa_xao_seed_externs(extlist, mod):
     if (extlist is None):
         return mod
@@ -510,8 +514,11 @@ def xa_xao_seed_externs(extlist, mod):
         ar = (head(raw) if pairp(raw) else raw)
         rest = (tail(raw) if pairp(raw) else 0)
         umask = (head(rest) if pairp(rest) else rest)
-        cmask0 = (tail(rest) if pairp(rest) else 0)
+        crest = (tail(rest) if pairp(rest) else 0)
+        cmask0 = (head(crest) if pairp(crest) else crest)
         cmask = (cmask0 if numberp(cmask0) else 0)
+        bmask0 = (tail(crest) if pairp(crest) else 0)
+        bmask = (bmask0 if numberp(bmask0) else 0)
         nm = xa_xao_ext_name(sym_2)
         if al_equal(ar, -2):
             raise RuntimeError(("Pure error: extern mutable globals are not supported: " + nm))
@@ -523,7 +530,8 @@ def xa_xao_seed_externs(extlist, mod):
                 if ((ar > 0) and numberp(umask) and (umask > 0))
                 else xa_cmod_xcmglobs(mod)
             )
-            nglobs = xa_sb_put((" ?xc " + nm), cmask, nglobs0)
+            nglobs1 = xa_sb_put((" ?xc " + nm), cmask, nglobs0)
+            nglobs = (xa_sb_put((" ?xb " + nm), bmask, nglobs1) if ((ar > 0) and (bmask > 0)) else nglobs1)
             mod2 = xa_cmod_upd(mod, _funs, nfuns, _globs, nglobs)
             return xa_xao_seed_externs(tail(extlist), mod2)
 
@@ -1088,13 +1096,16 @@ def xa_xao7_format(objid, initsym, is_rt, tres, gres, mres, cres, expnames, mod,
     uc_bin = xa_xao6_pack_u64_map(xa_xao6_collect_uchk(mod))
     ce_bin = xa_xao6_pack_u64_map(xa_trmp_cexp_gid(pubs, mod, objid))
     cc_bin = xa_xao6_pack_u64_map(xa_xao6_collect_cchk(mod))
+    be_bin = xa_xao6_pack_u64_map(xa_xao6_pairs_to_map(xa_bor_collect_bexp(pubs, xa_cmod_utbl(mod), None), {}))
+    bc_bin = xa_xao6_pack_u64_map(xa_xao6_pairs_to_map(xa_bor_mod_bchk(mod), {}))
+    is8 = (al_bool((al_len(be_bin) > 0)) or al_bool((al_len(bc_bin) > 0)))
     eff_esc = xa_xao6_glob_flag_p(mod, " ?xe ")
     pure_ind = xa_xao6_glob_flag_p(mod, " ?xi ")
     init_s = (initsym if al_truthy(initsym) else "")
     flags = ((1 if al_truthy(rt) else 0) | ((2 if al_truthy(initsym) else 0) | ((4 if al_truthy(eff_esc) else 0) | ((8 if al_truthy(pure_ind) else 0) | (16 if al_truthy(is_a64) else 0)))))
     return bytes_concat(
         [
-            "XAO7",
+            ("XAO8" if al_truthy(is8) else "XAO7"),
             bytes_u32(flags),
             bytes_u32(al_len(objid)),
             bytes_u32(al_len(init_s)),
@@ -1116,6 +1127,7 @@ def xa_xao7_format(objid, initsym, is_rt, tres, gres, mres, cres, expnames, mod,
             bytes_u32(al_len(ce_bin)),
             bytes_u32(al_len(cc_bin)),
             bytes_u32(al_len(bt_bin)),
+            (bytes_concat([bytes_u32(al_len(be_bin)), bytes_u32(al_len(bc_bin))]) if al_truthy(is8) else ""),
             bytes_u32(ute_u32),
             objid,
             init_s,
@@ -1136,7 +1148,9 @@ def xa_xao7_format(objid, initsym, is_rt, tres, gres, mres, cres, expnames, mod,
             uc_bin,
             ce_bin,
             cc_bin,
-            bt_bin
+            bt_bin,
+            be_bin,
+            bc_bin
         ]
     )
 
@@ -1582,7 +1596,19 @@ def xa_xao_chk_extalist(xs):
             k = head(e)
             v = tail(e)
             kok = ((symbolp(k) and al_bool((not (k is None)))) or stringp(k))
-            vok = (True if numberp(v) else ((lambda r: (numberp(r) or (pairp(r) and (numberp(head(r)) and numberp(tail(r))))))(tail(v)) if (pairp(v) and numberp(head(v))) else None))
+            vok = (True if numberp(v) else ((
+                lambda r:
+                    (
+                        numberp(r) or
+                        (
+                            (pairp(r) and (numberp(head(r)) and numberp(tail(r)))) or
+                            (
+                                pairp(r) and
+                                (numberp(head(r)) and (pairp(tail(r)) and (numberp(head(tail(r))) and numberp(tail(tail(r))))))
+                            )
+                        )
+                    )
+            )(tail(v)) if (pairp(v) and numberp(head(v))) else None))
             if (al_truthy(kok) and al_truthy(vok)):
                 return xa_xao_chk_extalist(tail(xs))
             else:
@@ -1782,12 +1808,13 @@ def xa_xao_format_a64(objid, initsym, tres, gres, mres, cres, expnames, mod, use
     __th_1 = a13d
     __th_2 = xa_xao_fmt_uniq_exports(pubs, xa_cmod_utbl(mod), __th_1)
     __th_3 = xa_xao_fmt_uniq_checked(mod, __th_2)
-    __th_4 = xa_trmp_fmt_cap_gid(pubs, mod, objid, __th_3)
-    __th_5 = xa_xao_fmt_cap_checked(mod, __th_4)
-    __th_6 = xa_xao_fmt_glob_flag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_5)
-    __th_7 = xa_xao_fmt_glob_flag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_6)
-    __th_8 = cons("END\n", __th_7)
-    return xa_join_rev(__th_8)
+    __th_4 = xa_bor_fmt_xao(pubs, mod, __th_3)
+    __th_5 = xa_trmp_fmt_cap_gid(pubs, mod, objid, __th_4)
+    __th_6 = xa_xao_fmt_cap_checked(mod, __th_5)
+    __th_7 = xa_xao_fmt_glob_flag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_6)
+    __th_8 = xa_xao_fmt_glob_flag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_7)
+    __th_9 = cons("END\n", __th_8)
+    return xa_join_rev(__th_9)
 
 # Extract the declared return counts (including single-value `-> T`) from sibling `xif-sig` interface stubs (expanding
 # `alias-metas` first) so AIR lowering knows extern arities; a stub without `->` records nothing (its count stays unknown).

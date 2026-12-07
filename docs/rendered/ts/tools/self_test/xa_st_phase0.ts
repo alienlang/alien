@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 117 fns, 0 structs | 13 effectful]
+// [Alien pure view (ts) | 121 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2146,7 +2146,10 @@ export function xatRunPhase0(cfg: unknown): unknown {
         const issues = xatStaticAudit(forms, arities);
         const badTr = xatAuditTailRec(forms);
         const badNs = xatAppendList(xatCheckNsLoop(names, null), xatCheckTypeNsLoop(tnames, null));
-        if ((!(dupDefs === null))) {
+        const borG = al_or(xatPhase0T18cGuardSelfcheck(), () => xatPhase0T18cBorrowGuard(rawForms));
+        if ((!(borG === null))) {
+          return ("Phase 0 Wave-T18 borrow source guard: " + borG);
+        } else if ((!(dupDefs === null))) {
           return ("Phase 0 duplicate def: " + head(dupDefs));
         } else if ((!(dupTypes === null))) {
           return ("Phase 0 duplicate type alias: " + head(dupTypes));
@@ -2483,5 +2486,64 @@ export function xatIrTestArgsStr(): unknown {
       256n
     ]
   );
+}
+
+/** True for an exact Wave-T18 borrow head name (lowercased): never a prefix match, so `&rest` and `&open` are not. */
+export function xatT18cBorHeadP(s: string): boolean {
+  return (
+    al_equal(s, "&vec") ||
+    (
+      al_equal(s, "&map") ||
+      (
+        al_equal(s, "&record") ||
+        (
+          al_equal(s, "&strbuf") ||
+          (
+            al_equal(s, "&i64-vec") ||
+            (
+              al_equal(s, "&f64-vec") ||
+              (al_equal(s, "&f32-vec") || (al_equal(s, "&i32-vec") || al_equal(s, "&u8-vec")))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Wave-T18 Stage-0 source guard (docs/WAVE-T18-DESIGN.md Section 11.5, borrow part): no compiler module may use a
+ * `&` borrow type, so the cold bootstrap never needs to understand one. String literals naming the heads (the
+ * compiler's own tables) are not symbols and pass. Returns an error string or nil.
+ */
+export function xatPhase0T18cBorrowGuard(forms: unknown): unknown {
+  return xatT18cGuardLoop([forms]);
+}
+
+/** Explicit-stack worker of `xat-phase0-t18c-borrow-guard`: a message naming the offending symbol, or nil. */
+export function xatT18cGuardLoop(stk: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    if (pairp(x)) {
+      return xatT18cGuardLoop(cons(head(x), cons(tail(x), tail(stk))));
+    } else if ((symbolp(x) && (!(x === null)) && al_truthy(xatT18cBorHeadP(stringDowncase(al_str(x)))))) {
+      return ("borrow type " + (al_str(x) + " used in a compiler module"));
+    } else {
+      return xatT18cGuardLoop(tail(stk));
+    }
+  }
+}
+
+/** Self-check of the borrow guard: a `(&vec i64)` parameter is caught, while `&rest`, `&open` and a string are not. */
+export function xatPhase0T18cGuardSelfcheck(): unknown {
+  if ((xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-f ((v (&vec i64))) 0)")) === null)) {
+    return "auditor self-check: a (&vec i64) parameter was not caught";
+  } else if (al_truthy(xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))")))) {
+    return "auditor self-check: &rest, &open or a string literal was taken for a borrow type";
+  } else {
+    return null;
+  }
 }
 

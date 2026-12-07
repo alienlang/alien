@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 65 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -287,7 +287,7 @@ func xaGtypEvalHoBiCore(hn any, argc any, args_orig any, arg_vals any, env any, 
 		ub := []any{"uv", (gid + 1)}
 		fexp := []any{"fn", []any{ua}, ub}
 		cexp := []any{"g", ctor, []any{ua}}
-		dyn1 := alCons(alHead(dyn), (gid + 2))
+		dyn1 := xaGtypHoHetChk(hn, nth(1, arg_vals), state, alCons(alHead(dyn), (gid + 2)))
 		dyn2 := xaGtypChkArgPairs(hn, arg_vals, []any{fexp, cexp}, state, dyn1)
 		_sl := xaGtypChkStrictLamArgs(args_orig, []any{fexp, cexp}, state, dyn2)
 		dyn3 := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, []any{fexp, cexp}, env, state, dyn2)
@@ -306,7 +306,7 @@ func xaGtypEvalHoBiCore(hn any, argc any, args_orig any, arg_vals any, env any, 
 		uret := []any{"uv", (gid + 3)}
 		fexp := []any{"fn", []any{ua}, ub}
 		cexp := []any{"fn", []any{uacc, ub}, uret}
-		dyn0 := alCons(alHead(dyn), (gid + 4))
+		dyn0 := xaGtypHoHetChk(hn, nth(3, arg_vals), state, alCons(alHead(dyn), (gid + 4)))
 		txs := xaGtypVnUnindex(xaGtypDeref(nth(3, arg_vals), alHead(dyn0)))
 		dyn1 := func() any {
 			if (alEqual(txs, "i64-vec") || alEqual(txs, "i32-vec") || alEqual(txs, "u8-vec")) {
@@ -393,6 +393,17 @@ func xaGtypEvalHoBiCore(hn any, argc any, args_orig any, arg_vals any, env any, 
 		}
 	} else {
 		return nil
+	}
+}
+
+// Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3) as the collection of a
+// higher-order builtin, whose callback would receive its elements as `any` (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
+func xaGtypHoHetChk(hn any, tc any, state any, dyn any) any {
+	d := xaGtypDeref(tc, alHead(dyn))
+	if (pairp(d) && alEqual(alHead(d), "h") && (xaGtypHetElems(d) == nil)) {
+		return alTail(xaGtypVecrefNegChk(hn, d, nil, state, alCons(nil, dyn)))
+	} else {
+		return dyn
 	}
 }
 
