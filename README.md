@@ -724,7 +724,7 @@ It integrates natively with direct-on-disk `io_uring` Parquet pushdown, Arrow/Ic
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-arch-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-arch.svg">
-    <img src="docs/assets/alien-os-arch.svg" alt="AlienOS three-layer capability microkernel architecture" width="680">
+    <img src="docs/assets/alien-os-arch.svg" alt="AlienOS three-layer capability microkernel architecture" width="460">
   </picture>
 </p>
 
