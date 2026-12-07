@@ -145,18 +145,23 @@
                (map))))
     (if (null srv) (error "t_w13a_http_fast: legacy server start failed") srv)))
 
-;; A legacy table of three routes: a constant response, a response with an extra key and one without headers.
+;; A legacy table of four routes: constant, extra key, headerless, and a BigInt status (falls back to 200 without crashing).
 (def- start-legacy-many ((ok http/HttpResp)) -> http/HttpServerHandle (!io !actors !dyn)
   (let* ((extra (map ':status 200 ':headers (map "content-type" "application/json; charset=utf-8") ':body "[1]"
                      ':extra 1))
          (bare (map ':status 200 ':body "[1]"))
+         (big-status (map ':status 1000000000000000000000000
+                          ':headers (map "content-type" "application/json; charset=utf-8") ':body "[1]"))
          (srv (http/acr-http-start 0
                 (http/acr-http-router
                   (list (list "GET" "/ok" (lambda ((rq http/HttpReq)) -> http/HttpResp ok))
                         (list "GET" "/extra"
                           (lambda ((rq http/HttpReq))
                             -> (record (:status i64) (:headers (map str str)) (:body str) (:extra i64)) extra))
-                        (list "GET" "/bare" (lambda ((rq http/HttpReq)) -> (record (:status i64) (:body str)) bare))))
+                        (list "GET" "/bare" (lambda ((rq http/HttpReq)) -> (record (:status i64) (:body str)) bare))
+                        (list "GET" "/big"
+                          (lambda ((rq http/HttpReq))
+                            -> (record (:status int) (:headers (map str str)) (:body str)) big-status))))
                 (map))))
     (if (null srv) (error "t_w13a_http_fast: legacy table start failed") srv)))
 
@@ -168,6 +173,50 @@
       (write-all fd (req m target (cat "X-Request-Id: " (str (fx* i 977)) "\r\n")))
       (expect fd (cat m " " target " #" (str i)) wire 0)
       (repeat-expect fd m target wire (fx+ i 1) n))))
+
+;; Direct raw handler returning BigInt :status values to exercise serve-fresh-keep-alive, serve-keep-alive, and serve-response.
+(def- direct-bigint-handler ((rq http/HttpReq))
+  -> (record (:status int) (:headers (map str str)) (:body str))
+  (let* ((p (get rq ':path))
+         (st (cond
+               ((equal p "/big") 1000000000000000000000000)
+               ((equal p "/negbig") -1000000000000000000000000)
+               ((equal p "/b60") 1152921504606846976)
+               (t 200))))
+    (map ':status st ':headers (map "content-type" "text/plain; charset=utf-8") ':body "ok")))
+
+;; Checks direct-handler BigInt :status fallback to 200 on both persistent keep-alive and closing connections.
+(def- check-direct-bigint-status () -> bool (!io !actors)
+  (let* ((srv (http/acr-http-start 0 direct-bigint-handler (map)))
+         (srv-ok (if (null srv) (error "t_w13a_http_fast: direct bigint server start failed") srv))
+         (port (http/acr-http-port srv-ok))
+         (w-ka (resp-wire "200 OK" "text/plain" "ok" "keep-alive" nil))
+         (w-cl (resp-wire "200 OK" "text/plain" "ok" "close" nil))
+         (fd (connect port)))
+    (write-all fd (req "GET" "/big" ""))
+    (expect fd "direct bigint KA /big #1" w-ka 0)
+    (write-all fd (req "GET" "/big" ""))
+    (expect fd "direct bigint KA /big #2" w-ka 0)
+    (write-all fd (req "GET" "/negbig" ""))
+    (expect fd "direct bigint KA /negbig" w-ka 0)
+    (write-all fd (req "GET" "/b60" ""))
+    (expect fd "direct bigint KA /b60" w-ka 0)
+    (write-all fd (req "GET" "/big" "Connection: close\r\n"))
+    (let ((wire1 (read-to-close fd nil)))
+      (net/acr-tcp-close fd)
+      (check "direct bigint close /big" (equal wire1 w-cl)))
+    (let ((fd2 (connect port)))
+      (write-all fd2 (req "GET" "/negbig" "Connection: close\r\n"))
+      (let ((wire2 (read-to-close fd2 nil)))
+        (net/acr-tcp-close fd2)
+        (check "direct bigint close /negbig" (equal wire2 w-cl))))
+    (let ((fd3 (connect port)))
+      (write-all fd3 (req "GET" "/b60" "Connection: close\r\n"))
+      (let ((wire3 (read-to-close fd3 nil)))
+        (net/acr-tcp-close fd3)
+        (check "direct bigint close /b60" (equal wire3 w-cl))))
+    (http/acr-http-stop srv-ok)
+    t))
 
 ;; Legacy responses keep their exact framing through the adapter, including HEAD and normalization.
 (def- check-legacy () -> bool (!io !actors !dyn)
@@ -184,11 +233,13 @@
     (repeat-expect fd2 "GET" "/ok" w 0 3)
     (repeat-expect fd2 "GET" "/extra" w 0 3)
     (repeat-expect fd2 "GET" "/bare" (resp-wire "200 OK" "" "[1]" "keep-alive" nil) 0 3)
+    (repeat-expect fd2 "GET" "/big" w 0 3)
     (repeat-expect fd2 "GET" "/ok" w 0 2)
     (net/acr-tcp-close fd1)
     (net/acr-tcp-close fd2)
     (http/acr-http-stop one)
-    (http/acr-http-stop many)))
+    (http/acr-http-stop many)
+    (check-direct-bigint-status)))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Varied heads, case-insensitive framing, split writes and pipelining
