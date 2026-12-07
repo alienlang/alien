@@ -3308,6 +3308,14 @@ function xaAirH2lLowerRtAccess(ins: unknown, dsts: unknown, origArgs: unknown, a
     return xaAirH2lLowerRtPushByte(origArgs, args, valtbl, blocks, st0, kmap, dst, ak1, ak2);
   } else if (al_truthy(xaAirH2lWordF2bP(cname, args, valtbl, dst))) {
     return xaAirH2lWordEmitF2b(nth(1n, args), xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "f64"), dst, st0);
+  } else if (al_truthy(xaAirH2lWordBitopP(cname, args, valtbl, dst))) {
+    return xaAirH2lWordEmitBitop(
+      cname,
+      nth(1n, args),
+      xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks),
+      dst,
+      st0
+    );
   } else if (al_truthy(xaAirH2lWordB2fP(cname, args, valtbl))) {
     return xaAirH2lWordEmitB2f(
       nth(1n, args),

@@ -4694,6 +4694,14 @@ func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any,
 			dst,
 			st0,
 		)
+	} else if alTruthy(xaAirH2lWordBitopP(cname, args, valtbl, dst)) {
+		return xaAirH2lWordEmitBitop(
+			cname,
+			nth(1, args),
+			xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks),
+			dst,
+			st0,
+		)
 	} else if alTruthy(xaAirH2lWordB2fP(cname, args, valtbl)) {
 		return xaAirH2lWordEmitB2f(
 			nth(1, args),

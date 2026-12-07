@@ -66,6 +66,12 @@ xae_def_b(xae_b_f64_to_bits, "f64->bits", f64_to_bits, f64)
 
 xae_def_b(xae_b_bits_to_f64, "bits->f64", bits_to_f64, any)
 
+xae_def_b(xae_b_i64_popcnt, "i64-popcnt", i64_popcnt, any)
+
+xae_def_b(xae_b_i64_ctz, "i64-ctz", i64_ctz, any)
+
+xae_def_b(xae_b_i64_clz, "i64-clz", i64_clz, any)
+
 # XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
 # builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
 # compiled-code errors ("Expected string", "Expected integer", "Index out of bounds") in the compiled order.
@@ -109,7 +115,10 @@ def xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap:
             sym("strbuf-push-f64!"),
             sym("strbuf-push-f32!"),
             sym("f64->bits"),
-            sym("bits->f64")
+            sym("bits->f64"),
+            sym("i64-popcnt"),
+            sym("i64-ctz"),
+            sym("i64-clz")
         ]
     )
 
@@ -162,6 +171,12 @@ def xae_dispatch_word(bname, arg_vals, genv):
         return xae_b_f64_to_bits(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("bits->f64")):
         return xae_b_bits_to_f64(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("i64-popcnt")):
+        return xae_b_i64_popcnt(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("i64-ctz")):
+        return xae_b_i64_ctz(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("i64-clz")):
+        return xae_b_i64_clz(arg_vals, genv)
     else:
         return xae_raise(("Unknown builtin: " + str(bname)))
 

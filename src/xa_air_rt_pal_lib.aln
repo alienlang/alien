@@ -1052,6 +1052,11 @@
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
           (ret 0))
         (portable (ret 0))))
+
+    ;; Compact no-par thread teardown (aliased to rt_lib_stop_threads when a --lib object never spawns actors, nodes, or pool workers).
+    (routine "rt_lib_stop_threads_nopar" () -> (i64)
+      (attrs noguard no-tc)
+      (ret 0))
    ))
 
 ;; Finish library shutdown and retrieve the current error string.

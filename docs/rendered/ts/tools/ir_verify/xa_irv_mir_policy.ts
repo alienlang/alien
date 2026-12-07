@@ -1437,6 +1437,10 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
       if ((al_equal(nm, "rt_b_int") ||
         al_equal(nm, "rt_b_i64_vecp") ||
         al_equal(nm, "rt_b_i32_vecp") ||
+        al_equal(nm, "rt_b_i64_bit_raw") ||
+        al_equal(nm, "rt_b_i64_popcnt") ||
+        al_equal(nm, "rt_b_i64_ctz") ||
+        al_equal(nm, "rt_b_i64_clz") ||
         al_equal(nm, "rt_b_i64_vec_from_list") ||
         al_equal(nm, "rt_b_i64_vec_len") ||
         al_equal(nm, "rt_b_i64_vec_sum") ||
@@ -1720,16 +1724,11 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
     }
     case 118n:
     {
-      if ((al_equal(nm, "rt_b_vec_ref") ||
-        al_equal(nm, "rt_b_vec_make") ||
-        al_equal(nm, "rt_b_vecx_append") ||
-        al_equal(nm, "rt_b_vecx_push") ||
-        al_equal(nm, "rt_b_vecx_take") ||
-        al_equal(nm, "rt_b_vecx_drop"))) {
+      if ((al_equal(nm, "rt_b_vec_ref") || al_equal(nm, "rt_b_vec_make"))) {
         return 2n;
-      } else if ((al_equal(nm, "rt_b_vec_set") || al_equal(nm, "rt_b_vecx_sub"))) {
+      } else if (al_equal(nm, "rt_b_vec_set")) {
         return 3n;
-      } else if ((al_equal(nm, "rt_b_vecp") || al_equal(nm, "rt_b_vec_len") || al_equal(nm, "rt_b_vecx_tail"))) {
+      } else if ((al_equal(nm, "rt_b_vecp") || al_equal(nm, "rt_b_vec_len"))) {
         return 1n;
       } else {
         return -1n;

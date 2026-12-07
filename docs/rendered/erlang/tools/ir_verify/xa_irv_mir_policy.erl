@@ -1147,6 +1147,10 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
         105 -> case ((Nm =:= "rt_b_int") orelse
             (Nm =:= "rt_b_i64_vecp") orelse
             (Nm =:= "rt_b_i32_vecp") orelse
+            (Nm =:= "rt_b_i64_bit_raw") orelse
+            (Nm =:= "rt_b_i64_popcnt") orelse
+            (Nm =:= "rt_b_i64_ctz") orelse
+            (Nm =:= "rt_b_i64_clz") orelse
             (Nm =:= "rt_b_i64_vec_from_list") orelse
             (Nm =:= "rt_b_i64_vec_len") orelse
             (Nm =:= "rt_b_i64_vec_sum") orelse
@@ -1423,16 +1427,11 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                 end
             end
         end;
-        118 -> case ((Nm =:= "rt_b_vec_ref") orelse
-            (Nm =:= "rt_b_vec_make") orelse
-            (Nm =:= "rt_b_vecx_append") orelse
-            (Nm =:= "rt_b_vecx_push") orelse
-            (Nm =:= "rt_b_vecx_take") orelse
-            (Nm =:= "rt_b_vecx_drop")) of
+        118 -> case ((Nm =:= "rt_b_vec_ref") orelse (Nm =:= "rt_b_vec_make")) of
             true -> 2;
-            false -> case ((Nm =:= "rt_b_vec_set") orelse (Nm =:= "rt_b_vecx_sub")) of
+            false -> case (Nm =:= "rt_b_vec_set") of
                 true -> 3;
-                false -> case ((Nm =:= "rt_b_vecp") orelse (Nm =:= "rt_b_vec_len") orelse (Nm =:= "rt_b_vecx_tail")) of
+                false -> case ((Nm =:= "rt_b_vecp") orelse (Nm =:= "rt_b_vec_len")) of
                     true -> 1;
                     false -> -1
                 end

@@ -605,6 +605,7 @@
     (104 (if (or (equal nm "rt_b_hmac_sha256") (equal nm "rt_b_has")) 2 -1))
     (105 (cond
            ((or (equal nm "rt_b_int") (equal nm "rt_b_i64_vecp") (equal nm "rt_b_i32_vecp")
+                (equal nm "rt_b_i64_bit_raw") (equal nm "rt_b_i64_popcnt") (equal nm "rt_b_i64_ctz") (equal nm "rt_b_i64_clz")
                 (equal nm "rt_b_i64_vec_from_list") (equal nm "rt_b_i64_vec_len") (equal nm "rt_b_i64_vec_sum")
                 (equal nm "rt_b_i32_vec_from_list") (equal nm "rt_b_i32_vec_len") (equal nm "rt_b_i32_vec_sum")) 1)
            ((or (equal nm "rt_b_i64_vec_set") (equal nm "rt_b_i32_vec_set")) 3)

@@ -280,18 +280,19 @@ def xa_air_h2l_tvec_ref_finish(ek, rtn, x_op, i_op, er, sblk, jblk, src, dst, fa
 # Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
 # `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
 def xa_air_h2l_emit_tvec_ref_chk(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st):
-    if al_truthy(xa_air_h2l_tvec_trap_p(ek, rtn, known)):
+    if al_truthy(xa_air_h2l_tvec_trap_p(ek, rtn, known, attrs)):
         return xa_air_h2l_emit_tvec_ref_trap(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st)
     else:
         return xa_air_h2l_emit_tvec_ref_join(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st)
 
 # True when every failing check of a typed element read raises (an explicit `rt_b_*_vec_ref`, or `at` on a proven
-# receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn`.
+# receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn` unless
+# `fxuse` proves the immediately following instruction is an `h.fx.*` op that traps `int` on any non-fixnum.
 # local
-def xa_air_h2l_tvec_trap_p(ek, rtn, known):
+def xa_air_h2l_tvec_trap_p(ek, rtn, known, attrs):
     return (
         (known if al_truthy(known) else al_bool((not al_equal(rtn, "rt_b_at"))))
-        if (not al_eq(ek, sym("i64")))
+        if ((not al_eq(ek, sym("i64"))) or (not (xa_air_v_get_attr(attrs, "fxuse") is None)))
         else None
     )
 
@@ -451,8 +452,8 @@ def xa_air_h2l_close_trap_call(rtn, x_op, i_op, src, st):
     cr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), rtn], x_op, i_op], st)
     return xa_air_h2l_close_blk(xa_air_mk_term("unreachable", None, src, None), tail(cr))
 
-# Finish a trap-form read in its load block: floats join the unboxed-f64 map and i32/u8 lanes become `tag0`
-# fixnums directly in `dst`.
+# Finish a trap-form read in its load block: floats join the unboxed-f64 map, i32/u8 lanes become `tag0`
+# fixnums directly in `dst`, and fixnum-consumed i64 lanes check 61-bit range with `l.mul.ovf` and trap `int`.
 # local
 def xa_air_h2l_tvec_ref_finish_tr(ek, er, dst, facts, attrs, st):
     if al_eq(ek, sym("f64")):
@@ -460,6 +461,25 @@ def xa_air_h2l_tvec_ref_finish_tr(ek, er, dst, facts, attrs, st):
     elif al_eq(ek, sym("f32")):
         wr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", [[sym("var"), head(er)]], st)
         return tail(xa_air_h2l_box_f64_to(head(wr), dst, facts, attrs, tail(wr)))
+    elif al_eq(ek, sym("i64")):
+        src = xa_air_h2l_st_src(st)
+        brt = xa_air_h2l_ensure_type_trap_blk("int", src, st)
+        itblk = head(brt)
+        sxv = xa_air_h2l_fresh_val(tail(brt))
+        ovv = xa_air_h2l_fresh_val(tail(sxv))
+        s1 = xa_air_h2l_emit(
+            [[head(sxv), "i64"], [head(ovv), "b1"]],
+            "l.mul.ovf",
+            [[sym("var"), head(er)], [sym("imm-i"), 8]],
+            None,
+            tail(ovv)
+        )
+        bro = xa_air_h2l_fresh_blk(s1)
+        s2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ovv), itblk, None, head(bro), None, src), tail(bro))
+        s3 = xa_air_h2l_finish_local_trap_blk("int", itblk, src, s2)
+        s4 = xa_air_h2l_open_blk(head(bro), None, None, s3)
+        s5 = xa_air_h2l_emit_dst(dst, "val", "l.fix.word", [[sym("var"), head(sxv)]], [["tag0", True]], s4)
+        return xa_air_h2l_st_set_kinds(s5, xa_sb_put(dst, "fix", xa_air_h2l_st_kmap(s5)), xa_air_h2l_st_dkmap(s5))
     else:
         xr = xa_air_h2l_emit_fresh(
             "i64",
@@ -544,11 +564,13 @@ def xa_air_h2l_emit_tvec_ref_join(ek, rtn, x_op, i_op, known, const_k, known_fix
     er = xa_air_h2l_tvec_load_raw(ek, x_op, ui_op, const_k, st3)
     return xa_air_h2l_tvec_ref_finish(ek, rtn, x_op, i_op, er, sblk, jblk, src, dst, facts, attrs, tail(er))
 
-# Unbox/validate lane value `x` for packed setter of kind `ek` and emit `l.storex`.
+# Unbox/validate lane value `x` for packed setter of kind `ek` and emit `l.storex`. For 8-byte lanes (`f64`/`i64`),
+# `i-var` holds the tagged fixnum bits (byte offset, scale 1) matching `xa-air-h2l-tvec-load-raw`.
 # local
 def xa_air_h2l_emit_packed_set_store(ek, v, i_var, x, known_x, fail, src, st):
     ty = xa_air_h2l_tvec_ety(ek)
-    sc = xa_air_h2l_tvec_scale(ek)
+    sc0 = xa_air_h2l_tvec_scale(ek)
+    sc = (1 if al_num_eq(sc0, 8) else sc0)
     if al_truthy(xa_air_h2l_tvec_float_p(ek)):
         fr = xa_air_h2l_unbox_f64_chk(x, known_x, fail, src, st)
         lane = (
@@ -611,14 +633,16 @@ def xa_air_h2l_emit_packed_set_store(ek, v, i_var, x, known_x, fail, src, st):
 # Checks sandbox != 2, subtag (skipped if `known-v`), in-place ownership via `rt_w1d_vec_writable` (the nursery or
 # current arena, or old space outside arenas: the exact test the FBIP routines apply, so large vectors stay inline;
 # expanded inline on x86-64, zero privileged TC slot reads in user AIR!), non-negative in-bounds fixnum index, and raw
-# lane value (consuming `f64-unbox-map` directly for f64/f32 so box allocation is elided). Cold slow path
-# re-boxes elided f64 if needed and delegates to the full FBIP routine for frozen/sandboxed/negative-index/
-# fixnum-to-f64/error cases.
+# lane value (consuming `f64-unbox-map` directly for f64/f32 so box allocation is elided). For 8-byte lanes (`i64`/`f64`),
+# checks the tagged fixnum bits directly against `len << 3` and stores with scale 1, sharing the exact bounds expression
+# and byte offset with `i64-vec-ref`/`f64-vec-ref`. Cold slow path re-boxes elided f64 if needed and delegates to the
+# full FBIP routine for frozen/sandboxed/negative-index/fixnum-to-f64/error cases.
 def xa_air_h2l_emit_packed_set(ek, args, known_v, known_i, known_x, dst, st):
     v = nth(1, args)
     idx = nth(2, args)
     x = nth(3, args)
     uv_x = (xa_air_h2l_lookup_unboxed_f64(x, st) if al_truthy(xa_air_h2l_tvec_float_p(ek)) else None)
+    bits_p = xa_air_h2l_tvec_bits_idx_p(ek)
     src = xa_air_h2l_st_src(st)
     slow = xa_air_h2l_fresh_blk(st)
     fail = head(slow)
@@ -646,8 +670,17 @@ def xa_air_h2l_emit_packed_set(ek, args, known_v, known_i, known_x, dst, st):
     s3 = xa_air_h2l_guard("l.ne", [[sym("var"), head(owner)], [sym("imm-i"), 0]], fail, src, tail(owner))
     s4 = (s3 if al_truthy(known_i) else xa_air_h2l_emit_fix_guard(idx, fail, src, s3))
     iw = xa_air_h2l_emit_fresh("i64", "l.val.bits", [idx], s4)
-    i = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(iw)], [sym("imm-i"), 3]], tail(iw))
-    lenr = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], v, [sym("imm-i"), 3]], tail(i))
+    i = (
+        iw
+        if al_truthy(bits_p)
+        else xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(iw)], [sym("imm-i"), 3]], tail(iw))
+    )
+    lenr0 = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], v, [sym("imm-i"), 3]], tail(i))
+    lenr = (
+        xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(lenr0)], [sym("imm-i"), 3]], tail(lenr0))
+        if al_truthy(bits_p)
+        else lenr0
+    )
     s5 = xa_air_h2l_guard("l.ult", [[sym("var"), head(i)], [sym("var"), head(lenr)]], fail, src, tail(lenr))
     s7 = xa_air_h2l_emit_packed_set_store(ek, v, head(i), x, (known_x if al_truthy(known_x) else al_bool((not (uv_x is None)))), fail, src, s5)
     s8 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [xa_air_v_op_arg1(v)], src), s7)

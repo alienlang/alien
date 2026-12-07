@@ -907,16 +907,17 @@ pub fn xa_air_opt_lv_chk61_branch(targs: Val, lp: Val, iv: Val, fx: Val) -> Val 
     }
 }
 
-/// Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (`lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5`):
-/// returns `#(src rop acc-idx t t)` or nil.
+/// Recognizes a user-level `i64-vec-ref` reduction with the 61-bit fixnum check (either the 6-block returning-call
+/// form `lb_3`/`lb_0`/`lb_1`/`lb_4`/`lb_5` or the 3-block direct-trap form): returns `#(src rop acc-idx t t)` or nil.
 pub fn xa_air_opt_lv_match_red_chk61(lp: Val, iv: Val, fx: Val) -> Val {
     let blocks = fx[0];
     let blkidx = fx[1];
+    let nb = xa_list_len(lp[2]);
     let tbid = blkidx.get(nth(1, iv[6]));
     let tblk = (if numberp(tbid) { al_vec_ref(blocks, tbid) } else { None });
     let tterm = (if tblk.is_none() { None } else { xa_air_blk_term(tblk) });
     let targs = (if tterm.is_none() { None } else { xa_air_term_args(tterm) });
-    let br61 = if ((xa_list_len(lp[2]) == 6) &&
+    let br61 = if (((nb == 6) || (nb == 3)) &&
             (!tblk.is_none()) &&
             al_truthy(&(xa_air_opt_lv_noncold_pure_p(lp[2], blocks))) &&
             (xa_air_opt_lv_mem_counts(xa_air_blk_insts(tblk), 0, xa_air_blk_insts(tblk).len(), 0, 0) == cons(1, 0)) &&
@@ -939,6 +940,10 @@ pub fn xa_air_opt_lv_match_red_chk61(lp: Val, iv: Val, fx: Val) -> Val {
             numberp(okb) &&
             numberp(slb) &&
             al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, slb)), "cold"))))) {
+            None
+        } else if ((nb == 3) && (okb == lbid) && al_truthy(&(xa_air_opt_lv_trap_blk_p(slb, blocks)))) {
+            xa_air_opt_lv_find_red_param(xa_air_blk_params(al_vec_ref(blocks, lp[0])), 0, lp, iv, fx, vec![src, sh_op])
+        } else if (!(nb == 6)) {
             None
         } else {
             let okt = xa_air_blk_term(al_vec_ref(blocks, okb));
@@ -1278,14 +1283,9 @@ pub fn xa_air_opt_lv_i64_red_exit(ve_nm: Val, lp: Val, hvars: Val, evars: Val, d
     }
 }
 
-/// Maps scalar elementwise op to SIMD op for element type `ety`, or nil. `f64` lanes also map `l.fdiv` / `l.fsqrt` to
-/// `v.div` / `v.sqrt` (`divpd`/`sqrtpd`, `fdiv`/`fsqrt` .2d, `f64x2.div`/`.sqrt`), each lane exactly the scalar op.
+/// Maps scalar elementwise op to SIMD op for element type `ety`, or nil.
 pub fn xa_air_opt_lv_map_vop(op: Val, ety: Val) -> Val {
-    if ((ety == "f64") && (op == "l.fdiv")) {
-        "v.div"
-    } else if ((ety == "f64") && (op == "l.fsqrt")) {
-        "v.sqrt"
-    } else if ((ety == "f64") || (ety == "f32")) {
+    if ((ety == "f64") || (ety == "f32")) {
         if (op == "l.fadd") {
             "v.add"
         } else if (op == "l.fsub") {
@@ -2874,7 +2874,7 @@ pub fn xa_air_opt_lv_match_int_mm(lp: Val, iv: Val, fx: Val) -> Val {
                 None
             }
         }
-    } else if ((nb == 7) &&
+    } else if (((nb == 7) || (nb == 4)) &&
         (!tblk.is_none()) &&
         al_truthy(&(xa_air_opt_lv_noncold_pure_p(bids, blocks))) &&
         (xa_air_opt_lv_mem_counts(xa_air_blk_insts(tblk), 0, xa_air_blk_insts(tblk).len(), 0, 0) == cons(1, 0))) {
@@ -2884,10 +2884,11 @@ pub fn xa_air_opt_lv_match_int_mm(lp: Val, iv: Val, fx: Val) -> Val {
     }
 }
 
-/// Recognizes the 7-block user-level `i64-vec-ref` `min`/`max` reduction with 61-bit fixnum range check.
+/// Recognizes the 7-block (or 4-block direct-trap) user-level `i64-vec-ref` `min`/`max` reduction with 61-bit fixnum check.
 pub fn xa_air_opt_lv_match_i64_mm_chk61(tblk: Val, lp: Val, iv: Val, fx: Val) -> Val {
     let blocks = fx[0];
     let blkidx = fx[1];
+    let nb = xa_list_len(lp[2]);
     let tterm = xa_air_blk_term(tblk);
     let br61 = if ((!tterm.is_none()) && (xa_air_opt_licm_opstr(xa_air_term_op(tterm)) == "br")) {
         xa_air_opt_lv_chk61_branch(xa_air_term_args(tterm), lp, iv, fx)
@@ -2905,6 +2906,36 @@ pub fn xa_air_opt_lv_match_i64_mm_chk61(tblk: Val, lp: Val, iv: Val, fx: Val) ->
             numberp(okb) &&
             numberp(slb) &&
             al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, slb)), "cold"))))) {
+            None
+        } else if ((nb == 4) && al_truthy(&(xa_air_opt_lv_trap_blk_p(slb, blocks)))) {
+            let b = xa_air_opt_lv_int_mm_br(al_vec_ref(blocks, okb), lp, iv, fx);
+            if (b.is_none() ||
+                (!(al_truthy(&(nth(6, b))))) ||
+                (!((xa_air_opt_loop_def_op(nth(3, b), fx) == "l.fix.word") &&
+                    (xa_air_opt_loop_def_args(nth(3, b), fx) == vec![sh_op])))) {
+                None
+            } else {
+                let a_cmp = if al_truthy(&(xa_air_opt_loop_x_p(nth(1, b), nth(7, b), true, fx))) {
+                    nth(1, b)
+                } else {
+                    if al_truthy(&(xa_air_opt_loop_x_p(nth(2, b), nth(7, b), true, fx))) {
+                        nth(2, b)
+                    } else {
+                        None
+                    }
+                };
+                let dir = if a_cmp.is_none() {
+                    None
+                } else {
+                    xa_air_opt_lv_mm_dir(nth(0, b), nth(1, b), nth(2, b), sh_op, a_cmp, nth(4, b))
+                };
+                if dir.is_none() {
+                    None
+                } else {
+                    vec!["i64", head(dir), src, nth(5, b), true, true]
+                }
+            }
+        } else if (!(nb == 7)) {
             None
         } else {
             let okt = xa_air_blk_term(al_vec_ref(blocks, okb));

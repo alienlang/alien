@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 25 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3097,11 +3097,171 @@ function xaAirRtCoreNumPart3(): unknown {
   ];
 }
 
-/** Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, comparisons, eq, and type predicate routines. */
+/** Core 64-bit bit-manipulation routines (`i64-popcnt`, `i64-ctz`, `i64-clz`, plus `rt_b_i64_bit_raw`). */
+// local
+function xaAirRtCoreBitopRoutines(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_b_i64_bit_raw",
+      [[sym("x"), sym("val")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("w"), sym("i64"), [sym("val->i64"), sym("x")]],
+          [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]
+        ],
+        [sym("if"), [sym("=="), sym("tg"), 0n], [sym("ret"), [sym("sar"), sym("w"), 3n]]],
+        [
+          sym("if"),
+          [sym("!="), sym("tg"), 6n],
+          [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), 0n]]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("obj"), sym("i64"), [sym("-"), sym("w"), 6n]],
+            [sym("sign"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 8n]],
+            [sym("nl"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 16n]],
+            [sym("lp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("obj"), 24n]]]
+          ],
+          [
+            sym("while"),
+            [sym(">"), sym("nl"), 0n],
+            [
+              sym("if"),
+              [
+                sym("!="),
+                [
+                  sym("zext"),
+                  sym("i64"),
+                  [sym("load"), sym("i32"), sym("lp"), [sym("*"), [sym("-"), sym("nl"), 1n], 4n]]
+                ],
+                0n
+              ],
+              [sym("break")],
+              [sym("set!"), sym("nl"), [sym("-"), sym("nl"), 1n]]
+            ]
+          ],
+          [
+            sym("if"),
+            [sym(">"), sym("nl"), 2n],
+            [sym("progn"), [sym("call-void"), "rt_err_i64raw_ovf"], [sym("ret"), 0n]]
+          ],
+          [
+            sym("let*"),
+            [
+              [
+                sym("lo"),
+                sym("i64"),
+                [
+                  sym("if"),
+                  [sym(">="), sym("nl"), 1n],
+                  [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("lp"), 0n]],
+                  0n
+                ]
+              ],
+              [
+                sym("hi"),
+                sym("i64"),
+                [
+                  sym("if"),
+                  [sym(">="), sym("nl"), 2n],
+                  [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("lp"), 4n]],
+                  0n
+                ]
+              ],
+              [sym("u"), sym("i64"), [sym("or"), sym("lo"), [sym("shl"), sym("hi"), 32n]]]
+            ],
+            [sym("if"), [sym(">="), sym("sign"), 0n], [sym("ret"), sym("u")]],
+            [
+              sym("if"),
+              [sym("u>"), sym("u"), -9223372036854775808n],
+              [sym("progn"), [sym("call-void"), "rt_err_i64raw_ovf"], [sym("ret"), 0n]]
+            ],
+            [sym("ret"), [sym("-"), 0n, sym("u")]]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_b_i64_popcnt",
+      [[sym("x"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]]],
+        [
+          sym("if"),
+          [sym("=="), [sym("and"), sym("w"), 7n], 0n],
+          [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("popcnt"), [sym("sar"), sym("w"), 3n]], 3n]]]
+        ],
+        [
+          sym("let"),
+          [[sym("u"), sym("i64"), [sym("call"), "rt_b_i64_bit_raw", sym("x")]]],
+          [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("popcnt"), sym("u")], 3n]]]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_b_i64_ctz",
+      [[sym("x"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]]],
+        [
+          sym("if"),
+          [sym("=="), [sym("and"), sym("w"), 7n], 0n],
+          [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("ctz"), [sym("sar"), sym("w"), 3n]], 3n]]]
+        ],
+        [
+          sym("let"),
+          [[sym("u"), sym("i64"), [sym("call"), "rt_b_i64_bit_raw", sym("x")]]],
+          [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("ctz"), sym("u")], 3n]]]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_b_i64_clz",
+      [[sym("x"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]]],
+        [
+          sym("if"),
+          [sym("=="), [sym("and"), sym("w"), 7n], 0n],
+          [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("clz"), [sym("sar"), sym("w"), 3n]], 3n]]]
+        ],
+        [
+          sym("let"),
+          [[sym("u"), sym("i64"), [sym("call"), "rt_b_i64_bit_raw", sym("x")]]],
+          [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("clz"), sym("u")], 3n]]]
+        ]
+      ]
+    ]
+  ];
+}
+
+/** Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, 64-bit bitops, comparisons, eq, and type predicates. */
 export function xaAirRtCoreNumRoutines(): unknown {
-  const __th_1 = xaAirRtCoreNumPart3();
-  const __th_2 = xaAppendFast(xaAirRtCoreNumPart2(), __th_1);
-  return xaAppendFast(xaAirRtCoreNumPart1(), __th_2);
+  const __th_1 = xaAirRtCoreBitopRoutines();
+  const __th_2 = xaAppendFast(xaAirRtCoreNumPart3(), __th_1);
+  const __th_3 = xaAppendFast(xaAirRtCoreNumPart2(), __th_2);
+  return xaAppendFast(xaAirRtCoreNumPart1(), __th_3);
 }
 
 /** Core pair and list routines rt_cons_slow through rt_b_elt (part 1 of 6 of xa-air-rt-core-list-routines). */

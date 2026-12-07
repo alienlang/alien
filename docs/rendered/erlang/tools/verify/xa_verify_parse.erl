@@ -1092,12 +1092,6 @@ xan_pure_builtin_p(Op) ->
         'vec-set' -> true;
         'vec-len' -> true;
         'vec-get-or' -> true;
-        'vec-append' -> true;
-        'vec-push' -> true;
-        'vec-sub' -> true;
-        'vec-take' -> true;
-        'vec-drop' -> true;
-        'vec-tail' -> true;
         'pvec-empty' -> true;
         'pvec-len' -> true;
         'pvec-ref' -> true;
@@ -1185,7 +1179,7 @@ xan_reserved_op_p(Sym) ->
                                         AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                         _ ->
                                             case Sym of
-                                                AlCase_1 when AlCase_1 =:= 'bytes-u16-at'; AlCase_1 =:= 'bytes-u56-at'; AlCase_1 =:= 'bytes-u16be-at'; AlCase_1 =:= 'bytes-u32be-at'; AlCase_1 =:= fxmulhi; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!'; AlCase_1 =:= 'bytes-f64-at'; AlCase_1 =:= 'bytes-f32-at'; AlCase_1 =:= 'bytes-f64be-at'; AlCase_1 =:= 'bytes-ascii-upcase'; AlCase_1 =:= 'bytes-ascii-downcase'; AlCase_1 =:= 'bytes-xxh32'; AlCase_1 =:= 'bytes-xxh64'; AlCase_1 =:= 'bytes-xxh64-low'; AlCase_1 =:= 'strbuf-push-f64!'; AlCase_1 =:= 'strbuf-push-f32!'; AlCase_1 =:= 'vec-make'; AlCase_1 =:= 'f64->bits'; AlCase_1 =:= 'bits->f64' -> true;
+                                                AlCase_1 when AlCase_1 =:= 'bytes-u16-at'; AlCase_1 =:= 'bytes-u56-at'; AlCase_1 =:= 'bytes-u16be-at'; AlCase_1 =:= 'bytes-u32be-at'; AlCase_1 =:= fxmulhi; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!'; AlCase_1 =:= 'bytes-f64-at'; AlCase_1 =:= 'bytes-f32-at'; AlCase_1 =:= 'bytes-f64be-at'; AlCase_1 =:= 'bytes-ascii-upcase'; AlCase_1 =:= 'bytes-ascii-downcase'; AlCase_1 =:= 'bytes-xxh32'; AlCase_1 =:= 'bytes-xxh64'; AlCase_1 =:= 'bytes-xxh64-low'; AlCase_1 =:= 'strbuf-push-f64!'; AlCase_1 =:= 'strbuf-push-f32!'; AlCase_1 =:= 'vec-make'; AlCase_1 =:= 'f64->bits'; AlCase_1 =:= 'bits->f64'; AlCase_1 =:= 'i64-popcnt'; AlCase_1 =:= 'i64-ctz'; AlCase_1 =:= 'i64-clz' -> true;
                                                 _ -> nil
                                             end
                                     end

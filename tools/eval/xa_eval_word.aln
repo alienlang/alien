@@ -55,6 +55,12 @@
 (xae-def-b xae-b-f64-to-bits "f64->bits" f64->bits f64)
 ;; Inverse bit cast: the f64 whose pattern is an exact integer in [0, 2^64 - 1].
 (xae-def-b xae-b-bits-to-f64 "bits->f64" bits->f64 any)
+;; 64-bit population count over fixnums and 64-bit BigInts in [-2^63, 2^64 - 1].
+(xae-def-b xae-b-i64-popcnt "i64-popcnt" i64-popcnt any)
+;; 64-bit trailing zero bit count (64 for 0).
+(xae-def-b xae-b-i64-ctz "i64-ctz" i64-ctz any)
+;; 64-bit leading zero bit count (64 for 0).
+(xae-def-b xae-b-i64-clz "i64-clz" i64-clz any)
 
 ;; XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
 ;; builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
@@ -73,7 +79,8 @@
     '(bytes-u16-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi
       strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
       bytes-f64-at bytes-f32-at bytes-f64be-at f64-vec-make vec-make bytes-ascii-upcase bytes-ascii-downcase
-      bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! f64->bits bits->f64)))
+      bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! f64->bits bits->f64
+      i64-popcnt i64-ctz i64-clz)))
 
 ;; Last pure dispatch stage: the word builtins, else the unknown-builtin error.
 (def xae-dispatch-word (bname arg-vals genv)
@@ -101,4 +108,7 @@
     (strbuf-push-f32! (xae-b-strbuf-push-f32 arg-vals genv))
     (f64->bits (xae-b-f64-to-bits arg-vals genv))
     (bits->f64 (xae-b-bits-to-f64 arg-vals genv))
+    (i64-popcnt (xae-b-i64-popcnt arg-vals genv))
+    (i64-ctz (xae-b-i64-ctz arg-vals genv))
+    (i64-clz (xae-b-i64-clz arg-vals genv))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))

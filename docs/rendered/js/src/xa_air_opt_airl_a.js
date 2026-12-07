@@ -3029,10 +3029,16 @@ function xaAirOptLSbposSafeOpP(op) {
       return (
         al_equal(op, "l.copy") ||
         (
-          al_equal(op, "l.cvt.f64.f32") ||
+          al_equal(op, "l.clz") ||
           (
-            al_equal(op, "l.cvt.f32.f64") ||
-            (al_equal(op, "l.cvt.f64.i64") || al_equal(op, "l.cvt.i64.f64"))
+            al_equal(op, "l.ctz") ||
+            (
+              al_equal(op, "l.cvt.f64.f32") ||
+              (
+                al_equal(op, "l.cvt.f32.f64") ||
+                (al_equal(op, "l.cvt.f64.i64") || al_equal(op, "l.cvt.i64.f64"))
+              )
+            )
           )
         )
       );
@@ -3110,7 +3116,7 @@ function xaAirOptLSbposSafeOpP(op) {
     } else if ((c2 === 111n)) {
       return al_equal(op, "l.or");
     } else if ((c2 === 112n)) {
-      return al_equal(op, "l.ptr.to.i64");
+      return (al_equal(op, "l.ptr.to.i64") || al_equal(op, "l.popcnt"));
     } else if ((c2 === 115n)) {
       return (
         al_equal(op, "l.sub") ||

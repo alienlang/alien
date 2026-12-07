@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 60 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 64 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -107,6 +107,12 @@ def xa_word_builtin_info(name):
         return [1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"]
     elif al_equal(name, "bits->f64"):
         return [1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"]
+    elif al_equal(name, "i64-popcnt"):
+        return [1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"]
+    elif al_equal(name, "i64-ctz"):
+        return [1, "rt_b_i64_ctz", "rt_clo_i64_ctz"]
+    elif al_equal(name, "i64-clz"):
+        return [1, "rt_b_i64_clz", "rt_clo_i64_clz"]
     else:
         return None
 
@@ -267,6 +273,21 @@ def xa_word_arg_type(hn, argc, idx):
 def xa_word_rt_f64_p(rtn):
     return xa_str_in(rtn, "rt_b_bytes_f64_at", "rt_b_bytes_f32_at", "rt_b_bytes_f64be_at")
 
+# Runtime labels of the 64-bit bit-manipulation builtins (`i64-popcnt`, `i64-ctz`, `i64-clz`).
+def xa_word_rt_bitop_p(rtn):
+    return xa_str_in(rtn, "rt_b_i64_popcnt", "rt_b_i64_ctz", "rt_b_i64_clz")
+
+# AIR-L opcode for a 64-bit bit-manipulation runtime label, or nil.
+def xa_word_bitop_lop(rtn):
+    if al_equal(rtn, "rt_b_i64_popcnt"):
+        return "l.popcnt"
+    elif al_equal(rtn, "rt_b_i64_ctz"):
+        return "l.ctz"
+    elif al_equal(rtn, "rt_b_i64_clz"):
+        return "l.clz"
+    else:
+        return None
+
 # Runtime labels of the IEEE-754 bit casts: `rt_b_f64_to_bits` (an exact integer) and `rt_b_bits_to_f64` (an f64).
 def xa_word_rt_bits_p(rtn):
     return xa_str_in(rtn, "rt_b_f64_to_bits", "rt_b_bits_to_f64")
@@ -300,7 +321,8 @@ def xa_word_rt_kind(rtn):
         "rt_b_bytes_keccak_xof4x"
     )):
         return "string"
-    elif al_truthy(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")):
+    elif (al_truthy(xa_word_rt_bitop_p(rtn)) or
+        al_truthy(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))):
         return "fix"
     elif al_truthy(xa_word_strbuf_rt_p(rtn)):
         return "strbuf"
@@ -349,18 +371,25 @@ def xa_word_rt_fixres_p(rtn):
     return al_or(xa_word_rt_fix_p(rtn), lambda: al_equal(xa_word_rt_kind(rtn), "fix"))
 
 # Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins, the
-# in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
+# 64-bit bitops, the in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
 def xa_word_rt_nogc_p(rtn):
     return al_or(
         xa_word_rt_fix_p(rtn),
-        lambda: xa_str_in(
-            rtn,
-            "rt_w1d_strbuf_writable",
-            "rt_aead_hw_probe",
-            "rt_aead_aes128_ecb_hw",
-            "rt_aead_aes128_gcm_hw",
-            "rt_aead_aes256_gcm_hw",
-            "rt_aead_chacha20_avx2"
+        lambda: al_or(
+            xa_word_rt_bitop_p(rtn),
+            lambda: (
+                True
+                if al_equal(rtn, "rt_b_i64_bit_raw")
+                else xa_str_in(
+                    rtn,
+                    "rt_w1d_strbuf_writable",
+                    "rt_aead_hw_probe",
+                    "rt_aead_aes128_ecb_hw",
+                    "rt_aead_aes128_gcm_hw",
+                    "rt_aead_aes256_gcm_hw",
+                    "rt_aead_chacha20_avx2"
+                )
+            )
         )
     )
 
@@ -387,30 +416,37 @@ def xa_word_rt_arity2_p(rtn):
     )
 
 # Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
-# casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
-# `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
+# casts, the 64-bit bitops, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery`
+# and `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
 def xa_word_rt_arity1_p(rtn):
     return al_or(
         xa_word_rt_bits_p(rtn),
-        lambda: xa_str_in(
-            rtn,
-            "rt_b_bytes_ascii_upcase",
-            "rt_b_bytes_ascii_downcase",
-            "rt_b_list_to_vec",
-            "rt_w1d_strbuf_writable",
-            "rt_w1d_vec_writable",
-            "rt_w1d_in_nursery",
-            "rt_aead_hw_probe",
-            "rt_aead_aes128_ecb_hw",
-            "rt_aead_aes128_gcm_hw",
-            "rt_aead_aes256_gcm_hw",
-            "rt_aead_chacha20_avx2",
-            "rt_b_bytes_keccak_f1600",
-            "rt_b_bytes_sha512",
-            "rt_b_bytes_sha384",
-            "rt_sha512_hw_probe",
-            "rt_b_bytes_keccak_f1600_4x",
-            "rt_pqc_hw_probe"
+        lambda: al_or(
+            xa_word_rt_bitop_p(rtn),
+            lambda: (
+                True
+                if al_equal(rtn, "rt_b_i64_bit_raw")
+                else xa_str_in(
+                    rtn,
+                    "rt_b_bytes_ascii_upcase",
+                    "rt_b_bytes_ascii_downcase",
+                    "rt_b_list_to_vec",
+                    "rt_w1d_strbuf_writable",
+                    "rt_w1d_vec_writable",
+                    "rt_w1d_in_nursery",
+                    "rt_aead_hw_probe",
+                    "rt_aead_aes128_ecb_hw",
+                    "rt_aead_aes128_gcm_hw",
+                    "rt_aead_aes256_gcm_hw",
+                    "rt_aead_chacha20_avx2",
+                    "rt_b_bytes_keccak_f1600",
+                    "rt_b_bytes_sha512",
+                    "rt_b_bytes_sha384",
+                    "rt_sha512_hw_probe",
+                    "rt_b_bytes_keccak_f1600_4x",
+                    "rt_pqc_hw_probe"
+                )
+            )
         )
     )
 
@@ -469,7 +505,11 @@ def xa_word_abi_selftest():
         al_truthy(xa_word_abi_arity_ok_p("rt_b_strbuf_push_f64", 2)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_fbip_strbuf_push_f32", 2)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_f64_to_bits", 1)) and
-        al_truthy(xa_word_abi_arity_ok_p("rt_b_bits_to_f64", 1))):
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bits_to_f64", 1)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_popcnt", 1)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_ctz", 1)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_clz", 1)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_bit_raw", 1))):
         return True
     else:
         raise RuntimeError("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")
@@ -1280,4 +1320,50 @@ def xa_air_h2l_word_emit_b2f(x_op, kf, dst, facts, attrs, st):
     fvr = xa_air_h2l_fresh_val(st5)
     st6 = xa_air_h2l_open_blk(jblk, [[head(fvr), "f64", None]], None, tail(fvr))
     return tail(xa_air_h2l_box_f64_to(head(fvr), dst, facts, attrs, st6))
+
+# Selects the `rt_b_i64_{popcnt,ctz,clz}` sites lowered inline (one tagged argument and a destination).
+def xa_air_h2l_word_bitop_p(cname, args, valtbl, dst):
+    return (
+        (
+            al_bool(al_num_eq(xa_list_len(args), 2)) and
+            (al_bool((not (dst is None))) and al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val"))
+        )
+        if al_truthy(xa_word_rt_bitop_p(cname))
+        else None
+    )
+
+# Lowers `(i64-popcnt x)` / `(i64-ctz x)` / `(i64-clz x)` inline to native `l.popcnt`/`l.ctz`/`l.clz`.
+# Proven fixnums emit zero branches and zero calls; unproven values guard tag 0 and delegate BigInt/errors cold.
+def xa_air_h2l_word_emit_bitop(cname, x_op, kf, dst, st):
+    lop = xa_word_bitop_lop(cname)
+    if al_truthy(kf):
+        wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [x_op], st)
+        ur = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wr)], [sym("imm-i"), 3]], tail(wr))
+        br = xa_air_h2l_emit_fresh("i64", lop, [[sym("var"), head(ur)]], tail(ur))
+        sr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(br)], [sym("imm-i"), 3]], tail(br))
+        return xa_air_h2l_emit_dst(dst, "val", "l.fix.word", [[sym("var"), head(sr)]], [["tag0", True]], tail(sr))
+    else:
+        src = xa_air_h2l_st_src(st)
+        brs = xa_air_h2l_fresh_blk(st)
+        sblk = head(brs)
+        brj = xa_air_h2l_fresh_blk(tail(brs))
+        jblk = head(brj)
+        wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [x_op], tail(brj))
+        tg = xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7]], tail(wr))
+        st1 = xa_air_h2l_word_guard("l.eq", [[sym("var"), head(tg)], [sym("imm-i"), 0]], sblk, src, tail(tg))
+        ur = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wr)], [sym("imm-i"), 3]], st1)
+        br = xa_air_h2l_emit_fresh("i64", lop, [[sym("var"), head(ur)]], tail(ur))
+        sr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(br)], [sym("imm-i"), 3]], tail(br))
+        fwr = xa_air_h2l_emit_fresh_attrs(
+            "val",
+            "l.fix.word",
+            [[sym("var"), head(sr)]],
+            [["tag0", True]],
+            tail(sr)
+        )
+        st2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(fwr)], src), tail(fwr))
+        st3 = xa_air_h2l_open_blk(sblk, None, ["cold"], st2)
+        cr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), cname], x_op], st3)
+        st4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(cr)], src), tail(cr))
+        return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st4)
 

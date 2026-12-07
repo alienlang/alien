@@ -3120,6 +3120,15 @@ fn xa_air_rt_pal_lib_stop_threads() -> Val {
                 ],
                 vec![sym("portable"), vec![sym("ret"), 0]]
             ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_lib_stop_threads_nopar",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![sym("ret"), 0]
         ]
     ]
 }

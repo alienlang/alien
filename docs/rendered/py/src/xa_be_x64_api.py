@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 244 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 245 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1485,10 +1485,36 @@ def xa_be_x64_nzc_var_imm(args, valtbl):
     else:
         return None
 
-# True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)` or
-# `~v` for k = -1, so it is nonzero wherever v != k is known.
+# True when `v` is `(l.val.bits p)` of a proven fixnum `p` (low 3 bits zero, so `v != 0` iff `(v >> 3) != 0`).
 # local
-def xa_be_x64_nzc_diff_p(ins, v, k):
+def xa_be_x64_nzc_fix_bits_p(v, defs, valtbl):
+    vd = defs.get(v)
+    vargs = (
+        xa_air_inst_args(vd)
+        if ((not (vd is None)) and al_equal(str(xa_air_inst_op(vd)), "l.val.bits"))
+        else None
+    )
+    p = (
+        xa_air_v_op_arg1(head(vargs))
+        if (pairp(vargs) and al_eq(xa_air_v_op_tag(head(vargs)), sym("var")))
+        else None
+    )
+    vt = (None if (p is None) else valtbl.get(p))
+    fs = (nth(2, vt) if pairp(vt) else None)
+    pd = (None if (p is None) else defs.get(p))
+    return (
+        al_or(
+            xa_air_v_has_fact_p(fs, "fix"),
+            lambda: (al_bool((not (pd is None))) and al_equal(str(xa_air_inst_op(pd)), "l.fix.word"))
+        )
+        if (not (p is None))
+        else None
+    )
+
+# True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)`,
+# `~v` for k = -1, or `(l.sar v 3)` when `v-fix-p` proves low 3 bits of `v` zero (`k = 0`).
+# local
+def xa_be_x64_nzc_diff_p(ins, v, k, v_fix_p):
     op = str(xa_air_inst_op(ins))
     args = xa_air_inst_args(ins)
     a = nth(0, args)
@@ -1518,13 +1544,23 @@ def xa_be_x64_nzc_diff_p(ins, v, k):
         )
     elif al_equal(op, "l.not"):
         return (al_bool(al_num_eq(k, -1)) if al_truthy(a_v) else None)
+    elif al_equal(op, "l.sar"):
+        return (
+            (
+                (al_eq(xa_air_v_op_tag(b), sym("imm-i")) and al_bool(al_num_eq(xa_air_v_op_arg1(b), 3)))
+                if al_truthy(a_v)
+                else None
+            )
+            if al_truthy(v_fix_p)
+            else None
+        )
     else:
         return None
 
 # Scans the instructions of a single-entry block in which v != k holds, adding to res the destination of each i64
 # `l.ctz` whose operand is v (k = 0) or an earlier value of the block that is zero only when v = k.
 # local
-def xa_be_x64_nzc_scan(insts, i, n, v, k, nzs, res):
+def xa_be_x64_nzc_scan(insts, i, n, v, k, v_fix_p, nzs, res):
     if (i >= n):
         return res
     else:
@@ -1534,16 +1570,16 @@ def xa_be_x64_nzc_scan(insts, i, n, v, k, nzs, res):
         args = xa_air_inst_args(ins)
         a = (head(args) if pairp(args) else None)
         if (d is None):
-            return xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, nzs, res)
+            return xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, v_fix_p, nzs, res)
         elif (al_equal(str(xa_air_inst_op(ins)), "l.ctz") and
             al_eq(xa_air_v_op_tag(a), sym("var")) and
             al_equal(str(xa_air_v_dst_type(d)), "i64") and
             (xa_air_v_op_arg1(a) in nzs)):
-            return xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, nzs, map_put(res, xa_air_v_dst_name(d), True))
-        elif al_truthy(xa_be_x64_nzc_diff_p(ins, v, k)):
-            return xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, map_put(nzs, xa_air_v_dst_name(d), True), res)
+            return xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, v_fix_p, nzs, map_put(res, xa_air_v_dst_name(d), True))
+        elif al_truthy(xa_be_x64_nzc_diff_p(ins, v, k, v_fix_p)):
+            return xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, v_fix_p, map_put(nzs, xa_air_v_dst_name(d), True), res)
         else:
-            return xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, nzs, res)
+            return xa_be_x64_nzc_scan(insts, al_wrap((i + 1)), n, v, k, v_fix_p, nzs, res)
 
 # For block i ending in `br c T F` with c = `v != k` (or `v == k`), scans the arm where v != k when that arm is not
 # the entry block, is not the other arm too, and has exactly one incoming reference (this branch).
@@ -1578,18 +1614,18 @@ def xa_be_x64_nzc_blk(blks, i, defs, refs, valtbl, entry, res):
         (not al_num_eq(refs.get(sn), 1))):
         return res
     else:
-        return xa_be_x64_nzc_target(blks, 0, xa_air_v_nblks(blks), sn, head(vk), tail(vk), res)
+        return xa_be_x64_nzc_target(blks, 0, xa_air_v_nblks(blks), sn, head(vk), tail(vk), (xa_be_x64_nzc_fix_bits_p(head(vk), defs, valtbl) if al_num_eq(tail(vk), 0) else None), res)
 
 # Finds block sn and scans it with v != k known (an initial nonzero set {v} when k = 0).
 # local
-def xa_be_x64_nzc_target(blks, j, n, sn, v, k, res):
+def xa_be_x64_nzc_target(blks, j, n, sn, v, k, v_fix_p, res):
     if (j >= n):
         return res
     elif al_equal(xa_air_blk_name(xa_air_v_blk_at(blks, j)), sn):
         insts = xa_air_blk_insts(xa_air_v_blk_at(blks, j))
-        return xa_be_x64_nzc_scan(insts, 0, xa_air_v_ninsts(insts), v, k, (map_put({}, v, True) if al_num_eq(k, 0) else {}), res)
+        return xa_be_x64_nzc_scan(insts, 0, xa_air_v_ninsts(insts), v, k, v_fix_p, (map_put({}, v, True) if al_num_eq(k, 0) else {}), res)
     else:
-        return xa_be_x64_nzc_target(blks, al_wrap((j + 1)), n, sn, v, k, res)
+        return xa_be_x64_nzc_target(blks, al_wrap((j + 1)), n, sn, v, k, v_fix_p, res)
 
 # Applies xa-be-x64-nzc-blk to blocks i..n-1.
 # local

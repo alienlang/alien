@@ -1865,7 +1865,6 @@ xa_scan_defun(F, Isloc, Rem, Mod) ->
         true -> xa_norm_type_val_in(Rawret, Stypes, true, Fntpset, true);
         false -> 0
     end,
-    _Lin = xa_vlin_check_signature(Params, Ptypes, Rtype, Rawptypes, Rawret),
     _Effok = case (al_truthy(Hastyp) orelse
         al_truthy(al_car(Sig)) orelse
         al_truthy(xa_list_has_nonnil_p(Rawptypes))) of
@@ -3393,6 +3392,9 @@ xa_static_fix_expr_p(Expr, Pfix, Funs) ->
                                         "f64-vec-len",
                                         "i64-vec-len",
                                         "f32-vec-len",
+                                        "i64-popcnt",
+                                        "i64-ctz",
+                                        "i64-clz",
                                         "i32-vec-len",
                                         "i32-vec-ref",
                                         "u8-vec-len",

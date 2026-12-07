@@ -1828,6 +1828,9 @@
     ;; The IEEE-754 bit casts (exact unsigned 64-bit pattern and its inverse).
     ("rt_b_f64_to_bits" (cons 1 f64->bits))
     ("rt_b_bits_to_f64" (cons 1 bits->f64))
+    ("rt_b_i64_popcnt" (cons 1 i64-popcnt))
+    ("rt_b_i64_ctz" (cons 1 i64-ctz))
+    ("rt_b_i64_clz" (cons 1 i64-clz))
     (else nil)))
 
 ;; Check arena liveness before reifying a tag-1 heap cell or boxed lane from AIR-L memory.

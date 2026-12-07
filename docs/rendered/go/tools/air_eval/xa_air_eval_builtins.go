@@ -637,6 +637,12 @@ func xaireBuiltinRtAlias(bname string) *string {
 		return "rt_b_f64_to_bits"
 	case "bits->f64":
 		return "rt_b_bits_to_f64"
+	case "i64-popcnt":
+		return "rt_b_i64_popcnt"
+	case "i64-ctz":
+		return "rt_b_i64_ctz"
+	case "i64-clz":
+		return "rt_b_i64_clz"
 	case "strbuf-clear!":
 		return "rt_b_strbuf_clear"
 	case "vec-len":
@@ -647,18 +653,6 @@ func xaireBuiltinRtAlias(bname string) *string {
 		return "rt_b_vec_ref"
 	case "vec-set":
 		return "rt_b_vec_set"
-	case "vec-append":
-		return "rt_b_vecx_append"
-	case "vec-push":
-		return "rt_b_vecx_push"
-	case "vec-sub":
-		return "rt_b_vecx_sub"
-	case "vec-take":
-		return "rt_b_vecx_take"
-	case "vec-drop":
-		return "rt_b_vecx_drop"
-	case "vec-tail":
-		return "rt_b_vecx_tail"
 	case "string-eq-at", "bytes-span-eq":
 		return "rt_b_string_eq_at"
 	case "string-join":
@@ -3812,7 +3806,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 		return xaireExecLRt(inst, st)
 	case alSym("l.alloc"), alSym("l.alloc.fill"), alSym("l.tag"), alSym("l.addr"), alSym("l.load"), alSym("l.load.imm"), alSym("l.load.vol"), alSym("l.store"), alSym("l.store.vol"), alSym("l.loadx"), alSym("l.storex"), alSym("l.store.wb"), alSym("l.memcpy"), alSym("l.memset"), alSym("l.tc.load"), alSym("l.tc.store"), alSym("l.load.acq"), alSym("l.load.sc"), alSym("l.store.rel"), alSym("l.store.sc"), alSym("l.cas"), alSym("l.xchg"), alSym("l.xadd"):
 		return xaireEvalLMem(inst, st)
-	case alSym("v.load"), alSym("v.store"), alSym("v.add"), alSym("v.sub"), alSym("v.mul"), alSym("v.div"), alSym("v.sqrt"), alSym("v.min"), alSym("v.max"), alSym("v.fma"), alSym("v.broadcast"), alSym("v.cmpeq"), alSym("v.cmpgt"), alSym("v.movemask"), alSym("v.reduce"), alSym("v.or"), alSym("v.and"), alSym("v.xor"), alSym("v.widen"), alSym("v.extract"), alSym("v.zeroupper"):
+	case alSym("v.load"), alSym("v.store"), alSym("v.add"), alSym("v.mul"), alSym("v.fma"), alSym("v.broadcast"), alSym("v.cmpeq"), alSym("v.cmpgt"), alSym("v.movemask"), alSym("v.reduce"), alSym("v.or"), alSym("v.widen"), alSym("v.extract"), alSym("v.zeroupper"):
 		return xaireEvalSimd(inst, st)
 	default:
 		return alValues(nil, []any{alSym("trap"), "user", alCat("unsupported instruction: ", nth(2, inst))})

@@ -1150,9 +1150,60 @@
         (progn (call-void "rt_err_expects" (data "rt_d_ef_f64") (val->i64 b)) (ret (nil))))
       (tailcall "rt_mul2" a b))))
 
-;; Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, comparisons, eq, and type predicate routines.
+;; Core 64-bit bit-manipulation routines (`i64-popcnt`, `i64-ctz`, `i64-clz`, plus `rt_b_i64_bit_raw`).
+(def- xa-air-rt-core-bitop-routines ()
+  '(
+    ;; Extract exact 64-bit two's-complement word from a fixnum or BigInt in [-2^63, 2^64 - 1] (nogc).
+    (routine "rt_b_i64_bit_raw" ((x val)) -> (i64)
+      (attrs noguard)
+      (let* ((w i64 (val->i64 x))
+             (tg i64 (and w 7)))
+        (if (== tg 0) (ret (sar w 3)))
+        (if (!= tg 6) (progn (call-void "rt_err_not_num") (ret 0)))
+        (let* ((obj i64 (- w 6))
+               (sign i64 (load i64 (i64->ptr obj) 8))
+               (nl i64 (load i64 (i64->ptr obj) 16))
+               (lp ptr (i64->ptr (+ obj 24))))
+          (while (> nl 0)
+            (if (!= (zext i64 (load i32 lp (* (- nl 1) 4))) 0)
+              (break)
+              (set! nl (- nl 1))))
+          (if (> nl 2) (progn (call-void "rt_err_i64raw_ovf") (ret 0)))
+          (let* ((lo i64 (if (>= nl 1) (zext i64 (load i32 lp 0)) 0))
+                 (hi i64 (if (>= nl 2) (zext i64 (load i32 lp 4)) 0))
+                 (u i64 (or lo (shl hi 32))))
+            (if (>= sign 0) (ret u))
+            (if (u> u -9223372036854775808) (progn (call-void "rt_err_i64raw_ovf") (ret 0)))
+            (ret (- 0 u))))))
+
+    ;; 64-bit population count over fixnums and 64-bit BigInts in [-2^63, 2^64 - 1] (nogc).
+    (routine "rt_b_i64_popcnt" ((x val)) -> (val)
+      (attrs noguard)
+      (let ((w i64 (val->i64 x)))
+        (if (== (and w 7) 0) (ret (fix-word (shl (popcnt (sar w 3)) 3))))
+        (let ((u i64 (call "rt_b_i64_bit_raw" x)))
+          (ret (fix-word (shl (popcnt u) 3))))))
+
+    ;; 64-bit count trailing zeros (64 for 0) over fixnums and 64-bit BigInts in [-2^63, 2^64 - 1] (nogc).
+    (routine "rt_b_i64_ctz" ((x val)) -> (val)
+      (attrs noguard)
+      (let ((w i64 (val->i64 x)))
+        (if (== (and w 7) 0) (ret (fix-word (shl (ctz (sar w 3)) 3))))
+        (let ((u i64 (call "rt_b_i64_bit_raw" x)))
+          (ret (fix-word (shl (ctz u) 3))))))
+
+    ;; 64-bit count leading zeros (64 for 0) over fixnums and 64-bit BigInts in [-2^63, 2^64 - 1] (nogc).
+    (routine "rt_b_i64_clz" ((x val)) -> (val)
+      (attrs noguard)
+      (let ((w i64 (val->i64 x)))
+        (if (== (and w 7) 0) (ret (fix-word (shl (clz (sar w 3)) 3))))
+        (let ((u i64 (call "rt_b_i64_bit_raw" x)))
+          (ret (fix-word (shl (clz u) 3))))))))
+
+;; Returns M4a core fixnum/variadic arithmetic, bitwise fx* ops, 64-bit bitops, comparisons, eq, and type predicates.
 (def xa-air-rt-core-num-routines ()
-  (->> (xa-air-rt-core-num-part-3)
+  (->> (xa-air-rt-core-bitop-routines)
+    (xa-append-fast (xa-air-rt-core-num-part-3))
     (xa-append-fast (xa-air-rt-core-num-part-2))
     (xa-append-fast (xa-air-rt-core-num-part-1))))
 

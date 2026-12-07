@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 244 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 245 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xa_be_x64_sh_mov_info/1, xa_be_x64_sh_stub/5, xa_be_x64_sh_overlap_p/3, xa_be_x64_sh_slot_touch/3, xa_be_x64_sh_pause_exit_p/2, xa_be_x64_sh_exit_ok_p/3, xa_be_x64_sh_path_body/3, xa_be_x64_sh_moves_dead_p/7, xa_be_x64_sh_gc_lo/2, xa_be_x64_sh_find_push/3, xa_be_x64_sh_hdr_written_p/3, xa_be_x64_sh_flag_src_mask/1, xa_be_x64_sh_hot_arm_p/2, xa_be_x64_sh_cc_class/1, xa_be_x64_sh_moves_wmask/2, xa_be_x64_sh_locs/2, xa_be_x64_sh_any_key_p/2, xa_be_x64_sh_put_keys/2, xa_be_x64_sh_has_sete_p/3, xa_be_x64_sh_moves_reg_store_p/1, xa_be_x64_sh_moves_read_reg_p/1, xa_be_x64_sh_reg_killed_p/4, xa_be_x64_sh_srcs_killed_p/4, xa_be_x64_sh_guard_hazard_p/4, xa_be_x64_sh_first_lbl/3, xa_be_x64_sh_collect/10, xa_be_x64_sh_apply/6, xa_be_x64_sh_maps/3, xa_be_x64_sh_moves_safe_p/2, xa_be_x64_sh_stub_list_p/2, xa_be_x64_stub_hoist/4, xa_be_x64_stub_hoist_run/3, xa_be_x64_jrf_fact/3, xa_be_x64_jrf_all_p/2, xa_be_x64_jrf_rw/5, xa_be_x64_jrf_run_lbls/3, xa_be_x64_jrf_term_p/1, xa_be_x64_jrf_label_facts/3, xa_be_x64_jrf_any_bad_p/1, xa_be_x64_join_reload_fwd/1, xa_be_x64_rtc_ins3_p/4, xa_be_x64_rtc_mv_clear_p/1, xa_be_x64_rtc_epi/3, xa_be_x64_steady_prescan/5, xa_be_x64_sh_rbp_escape_p/1, xa_be_x64_steady_peep/6, xa_be_x64_rt_tailcall_any_p/1, xa_be_x64_rt_tailcall/2, xa_be_x64_gs_grow_p/1, xa_be_x64_gs_pushes/4, xa_be_x64_gs_clobber_ok_p/4, xa_be_x64_gs_local_clobber/6, xa_be_x64_gs_rebuild/5, xa_be_x64_gs_precheck/1, xa_be_x64_gs_has_push_p/1, xa_be_x64_gs_push_rbp_p/1, xa_be_x64_gs_fast_guard_p/3, xa_be_x64_gs_skip_lbls/3, xa_be_x64_guard_sink/2, xa_be_x64_gs_traps_only_p/1, xa_be_x64_fgs_trap_frame_p/1, xa_be_x64_gs_sink_list/3, xa_be_x64_guard_sink_cfg/1, xa_be_x64_nz_ctz_map/1, xa_be_x64_nz_ctz_p/2, xa_be_x64_rmw_map/2, xa_be_x64_rmw_alu_p/1, xa_be_x64_rmw_entry/2, xa_be_x64_rmw_near_p/5, xa_be_x64_emit_rmw/3, xa_be_x64_pred_sets/5, xa_be_x64_pred_add/3, xa_be_x64_ft_align_m/4, xa_be_x64_ft_align_loop/4, xa_be_x64_emit_fn_body_sv_td/20, xa_be_x64_emit_fn_body_sv/19, xa_be_x64_emit_fn_body_ex/18, xa_be_x64_gcd_split/6, xa_be_x64_gcd_skip_nils/3, xa_be_x64_gcd_noreturn_lbl_p/1, xa_be_x64_gcd_mark_traps/3, xa_be_x64_gcd_has_hot_plan_p/2, xa_be_x64_gcd_hot_blks/11, xa_be_x64_gcd_has_back_p/3, xa_be_x64_gcd_seed_back/5, xa_be_x64_gcd_succ_in_loop_p/3, xa_be_x64_gcd_loop_sweep/6, xa_be_x64_gcd_loop_fix/5, xa_be_x64_gcd_max_loop_plan/5, xa_be_x64_gcd_safe_floor/5, xa_be_x64_gcd_filter_plan/4, xa_be_x64_gcd/5, xa_be_x64_gcd_cold_idx/3, xa_be_x64_gcd_set_count/4, xa_be_x64_emit_fn_body/17, xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_deps_ok_p/2, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_arg_mask/1, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat/5, xa_be_x64_ra_remat_ipra/6, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_nogc_fixture_cli/0, xa_be_x64_emit_air_raw_elf/1, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4]).
 
@@ -1803,10 +1803,44 @@ xa_be_x64_nzc_var_imm(Args, Valtbl) ->
         end
     end.
 
-%% True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)` or
-%% `~v` for k = -1, so it is nonzero wherever v != k is known.
+%% True when `v` is `(l.val.bits p)` of a proven fixnum `p` (low 3 bits zero, so `v != 0` iff `(v >> 3) != 0`).
 % local
-xa_be_x64_nzc_diff_p(Ins, V, K) ->
+xa_be_x64_nzc_fix_bits_p(V, Defs, Valtbl) ->
+    Vd = maps:get(V, Defs, nil),
+    Vargs = case ((not (Vd =:= nil orelse Vd =:= [])) andalso (al_str(xa_air_inst_op(Vd)) =:= "l.val.bits")) of
+        true -> xa_air_inst_args(Vd);
+        false -> nil
+    end,
+    P = case ((is_list(Vargs) andalso Vargs =/= []) andalso (xa_air_v_op_tag(al_car(Vargs)) =:= var)) of
+        true -> xa_air_v_op_arg1(al_car(Vargs));
+        false -> nil
+    end,
+    Vt = case (P =:= nil orelse P =:= []) of
+        true -> nil;
+        false -> maps:get(P, Valtbl, nil)
+    end,
+    Fs = case (is_list(Vt) andalso Vt =/= []) of
+        true -> al_nth(2, Vt);
+        false -> nil
+    end,
+    Pd = case (P =:= nil orelse P =:= []) of
+        true -> nil;
+        false -> maps:get(P, Defs, nil)
+    end,
+    case (not (P =:= nil orelse P =:= [])) of
+        true ->
+            case xa_air_v_has_fact_p(Fs, "fix") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    ((not (Pd =:= nil orelse Pd =:= [])) andalso (al_str(xa_air_inst_op(Pd)) =:= "l.fix.word"))
+            end;
+        false -> nil
+    end.
+
+%% True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)`,
+%% `~v` for k = -1, or `(l.sar v 3)` when `v-fix-p` proves low 3 bits of `v` zero (`k = 0`).
+% local
+xa_be_x64_nzc_diff_p(Ins, V, K, VFixP) ->
     Op = al_str(xa_air_inst_op(Ins)),
     Args = xa_air_inst_args(Ins),
     A = al_nth(0, Args),
@@ -1841,7 +1875,18 @@ xa_be_x64_nzc_diff_p(Ins, V, K) ->
                     end;
                     false -> case (Op =:= "l.not") of
                         true -> case al_truthy(AV) of true -> (K == -1); false -> nil end;
-                        false -> nil
+                        false -> case (Op =:= "l.sar") of
+                            true -> case al_truthy(VFixP) of
+                                true ->
+                                    case al_truthy(AV) of
+                                        true ->
+                                            ((xa_air_v_op_tag(B) =:= 'imm-i') andalso (xa_air_v_op_arg1(B) == 3));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                            false -> nil
+                        end
                     end
                 end
             end
@@ -1851,7 +1896,7 @@ xa_be_x64_nzc_diff_p(Ins, V, K) ->
 %% Scans the instructions of a single-entry block in which v != k holds, adding to res the destination of each i64
 %% `l.ctz` whose operand is v (k = 0) or an earlier value of the block that is zero only when v = k.
 % local
-xa_be_x64_nzc_scan(Insts, I, N, V, K, Nzs, Res) ->
+xa_be_x64_nzc_scan(Insts, I, N, V, K, VFixP, Nzs, Res) ->
     case (I >= N) of
         true -> Res;
         false ->
@@ -1867,15 +1912,33 @@ xa_be_x64_nzc_scan(Insts, I, N, V, K, Nzs, Res) ->
                 false -> nil
             end,
             case (D =:= nil orelse D =:= []) of
-                true -> xa_be_x64_nzc_scan(Insts, al_wrap((I + 1)), N, V, K, Nzs, Res);
+                true -> xa_be_x64_nzc_scan(Insts, al_wrap((I + 1)), N, V, K, VFixP, Nzs, Res);
                 false -> case ((al_str(xa_air_inst_op(Ins)) =:= "l.ctz") andalso
                     (xa_air_v_op_tag(A) =:= var) andalso
                     (al_str(xa_air_v_dst_type(D)) =:= "i64") andalso
                     maps:is_key(xa_air_v_op_arg1(A), Nzs)) of
-                    true -> xa_be_x64_nzc_scan(Insts, al_wrap((I + 1)), N, V, K, Nzs, al_put(Res, xa_air_v_dst_name(D), true));
-                    false -> case al_truthy(xa_be_x64_nzc_diff_p(Ins, V, K)) of
-                        true -> xa_be_x64_nzc_scan(Insts, al_wrap((I + 1)), N, V, K, al_put(Nzs, xa_air_v_dst_name(D), true), Res);
-                        false -> xa_be_x64_nzc_scan(Insts, al_wrap((I + 1)), N, V, K, Nzs, Res)
+                    true -> xa_be_x64_nzc_scan(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        V,
+                        K,
+                        VFixP,
+                        Nzs,
+                        al_put(Res, xa_air_v_dst_name(D), true)
+                    );
+                    false -> case al_truthy(xa_be_x64_nzc_diff_p(Ins, V, K, VFixP)) of
+                        true -> xa_be_x64_nzc_scan(
+                            Insts,
+                            al_wrap((I + 1)),
+                            N,
+                            V,
+                            K,
+                            VFixP,
+                            al_put(Nzs, xa_air_v_dst_name(D), true),
+                            Res
+                        );
+                        false -> xa_be_x64_nzc_scan(Insts, al_wrap((I + 1)), N, V, K, VFixP, Nzs, Res)
                     end
                 end
             end
@@ -1929,12 +1992,26 @@ xa_be_x64_nzc_blk(Blks, I, Defs, Refs, Valtbl, Entry, Res) ->
         (not maps:is_key(Sn, Refs)) orelse
         (not (maps:get(Sn, Refs, nil) =:= 1))) of
         true -> Res;
-        false -> xa_be_x64_nzc_target(Blks, 0, xa_air_v_nblks(Blks), Sn, al_car(Vk), al_cdr(Vk), Res)
+        false ->
+            xa_be_x64_nzc_target(
+                Blks,
+                0,
+                xa_air_v_nblks(Blks),
+                Sn,
+                al_car(Vk),
+                al_cdr(Vk),
+                case (al_cdr(Vk) == 0) of
+                    true ->
+                        xa_be_x64_nzc_fix_bits_p(al_car(Vk), Defs, Valtbl);
+                    false -> nil
+                end,
+                Res
+            )
     end.
 
 %% Finds block sn and scans it with v != k known (an initial nonzero set {v} when k = 0).
 % local
-xa_be_x64_nzc_target(Blks, J, N, Sn, V, K, Res) ->
+xa_be_x64_nzc_target(Blks, J, N, Sn, V, K, VFixP, Res) ->
     case (J >= N) of
         true -> Res;
         false -> case (xa_air_blk_name(xa_air_v_blk_at(Blks, J)) =:= Sn) of
@@ -1945,13 +2022,14 @@ xa_be_x64_nzc_target(Blks, J, N, Sn, V, K, Res) ->
                 xa_air_v_ninsts(Insts),
                 V,
                 K,
+                VFixP,
                 case (K == 0) of
                     true -> al_put(#{}, V, true);
                     false -> #{}
                 end,
                 Res
             );
-            false -> xa_be_x64_nzc_target(Blks, al_wrap((J + 1)), N, Sn, V, K, Res)
+            false -> xa_be_x64_nzc_target(Blks, al_wrap((J + 1)), N, Sn, V, K, VFixP, Res)
         end
     end.
 
