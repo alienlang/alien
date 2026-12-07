@@ -2740,6 +2740,8 @@ xrt_fmt_check_bench_files() ->
         "bench/pgm/run.aln",
         "bench/interp_rbf/alien_arm.aln",
         "bench/interp_rbf/run.aln",
+        "bench/tsa/alien_arm.aln",
+        "bench/tsa/run.aln",
         "bench/ssm/alien_arm.aln",
         "bench/ssm/run.aln",
         "bench/ecc/alien_arm.aln",
@@ -2911,6 +2913,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_interp_rbf_test.aln",
         "tests/exp_interp_rbf_edge_test.aln",
         "tests/exp_interp_rbf_scale_test.aln",
+        "tests/exp_tsa_arima_garch_test.aln",
+        "tests/exp_tsa_arima_garch_edge_test.aln",
+        "tests/exp_tsa_scaling_test.aln",
         "tests/exp_ssm_kalman_test.aln",
         "tests/exp_ssm_kalman_edge_test.aln",
         "tests/exp_ssm_kalman_review_test.aln",
@@ -3957,6 +3962,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-interp-rbf-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["interp_rbf"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-tsa-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["tsa"]),
             EnvS,
             Wd,
             nil
