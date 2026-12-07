@@ -1888,8 +1888,8 @@ xao_type_expr_sym_step(Expr, Intarg, Subst, Visiting, Depth, CurAl, Rem, Tpset, 
         end;
         false -> case ((al_len(S) >= 1) andalso (al_at(S, 0) =:= 33)) of
             true -> case ((Intarg =:= nil orelse Intarg =:= []) andalso
-                (al_len(S) > 1) andalso
-                al_truthy(xao_type_fbip_base_p(al_sub(S, 1, al_len(S))))) of
+                (((al_len(S) > 1) andalso al_truthy(xao_type_fbip_base_p(al_sub(S, 1, al_len(S))))) orelse
+                    al_truthy(xao_t21a_bang_newtype_p(S, CurAl)))) of
                 true -> xao_type_expr_loop_eff_ctx(Rem, Tpset, Epset, AllowUser, Aliases);
                 false -> case ((Intarg =:= uarg) andalso al_truthy(xao_valid_fn_eff_spec_ctx_p(Expr, Epset, Subst, Depth))) of
                     true -> xao_type_expr_loop_eff_ctx(Rem, Tpset, Epset, AllowUser, Aliases);
@@ -2562,30 +2562,45 @@ xao_collect_type_decls_loop(Forms, Aliases, Decls, Seen) ->
                                             )
                                     end
                             end;
-                            false -> case (Hd =:= data) of
-                                true -> case (not (al_truthy(xao_proper_list_p(F)) andalso
-                                    (xao_proper_list_len(F) >= 2) andalso
-                                    al_truthy(xao_type_hdr_valid_p(al_car(al_cdr(F)))))) of
+                            false -> case (Hd =:= newtype) of
+                                true -> Nr = xao_t21a_collect_entry(F, Seen),
+                                case al_null(al_at(Nr, 0)) of
                                     true -> al_vec([nil, Aliases, nil, Seen]);
                                     false ->
-                                        Hdr_2 = al_car(al_cdr(F)),
-                                        Name_2 = string:lowercase(al_str(xao_type_hdr_name(Hdr_2))),
-                                        Aps_2 = xao_lower_syms_loop(xao_type_hdr_params(Hdr_2), nil),
-                                        Ent_2 = al_vec([nominal, Aps_2, al_cdr(al_cdr(F)), data]),
-                                        case (al_truthy(xao_reserved_type_alias_name_p(Name_2)) orelse
-                                            al_truthy(xao_str_has_slash(Name_2)) orelse
-                                            maps:is_key(Name_2, Seen)) of
-                                            true -> al_vec([nil, Aliases, nil, Seen]);
-                                            false ->
-                                                xao_collect_type_decls_loop(
-                                                    al_cdr(Forms),
-                                                    al_put(Aliases, Name_2, Ent_2),
-                                                    al_cons(al_cons(Name_2, Ent_2), Decls),
-                                                    al_put(Seen, Name_2, true)
-                                                )
-                                        end
+                                        Nm = al_at(Nr, 1),
+                                        Ent_2 = al_at(Nr, 2),
+                                        xao_collect_type_decls_loop(
+                                            al_cdr(Forms),
+                                            al_put(Aliases, Nm, Ent_2),
+                                            al_cons(al_cons(Nm, Ent_2), Decls),
+                                            al_put(Seen, Nm, true)
+                                        )
                                 end;
-                                false -> xao_collect_type_decls_loop(al_cdr(Forms), Aliases, Decls, Seen)
+                                false -> case (Hd =:= data) of
+                                    true -> case (not (al_truthy(xao_proper_list_p(F)) andalso
+                                        (xao_proper_list_len(F) >= 2) andalso
+                                        al_truthy(xao_type_hdr_valid_p(al_car(al_cdr(F)))))) of
+                                        true -> al_vec([nil, Aliases, nil, Seen]);
+                                        false ->
+                                            Hdr_2 = al_car(al_cdr(F)),
+                                            Name_2 = string:lowercase(al_str(xao_type_hdr_name(Hdr_2))),
+                                            Aps_2 = xao_lower_syms_loop(xao_type_hdr_params(Hdr_2), nil),
+                                            Ent_3 = al_vec([nominal, Aps_2, al_cdr(al_cdr(F)), data]),
+                                            case (al_truthy(xao_reserved_type_alias_name_p(Name_2)) orelse
+                                                al_truthy(xao_str_has_slash(Name_2)) orelse
+                                                maps:is_key(Name_2, Seen)) of
+                                                true -> al_vec([nil, Aliases, nil, Seen]);
+                                                false ->
+                                                    xao_collect_type_decls_loop(
+                                                        al_cdr(Forms),
+                                                        al_put(Aliases, Name_2, Ent_3),
+                                                        al_cons(al_cons(Name_2, Ent_3), Decls),
+                                                        al_put(Seen, Name_2, true)
+                                                    )
+                                            end
+                                    end;
+                                    false -> xao_collect_type_decls_loop(al_cdr(Forms), Aliases, Decls, Seen)
+                                end
                             end
                         end
                     end;
@@ -2629,16 +2644,22 @@ xao_validate_type_decls_loop(Decls, Aliases, SeenVars) ->
                     true -> xao_validate_type_decls_loop(al_cdr(Decls), Aliases, SeenVars);
                     false -> nil
                 end;
-                false -> case (al_at(Entry, 3) =:= struct) of
-                    true -> Fields = xao_extract_struct_fields_with_aliases(al_at(Entry, 2), Tpset, Aliases),
-                    case al_truthy(xao_validate_field_specs_loop(Fields, Tpset, Epset, Aliases, #{})) of
+                false -> case (al_at(Entry, 3) =:= newtype) of
+                    true -> case al_truthy(xao_t21a_validate_base(al_at(Entry, 2), Tpset, Epset, Aliases)) of
                         true -> xao_validate_type_decls_loop(al_cdr(Decls), Aliases, SeenVars);
                         false -> nil
                     end;
-                    false -> Vr = xao_validate_data_variants_loop(al_at(Entry, 2), Tpset, Epset, Aliases, SeenVars, 0),
-                    case al_truthy(al_car(Vr)) of
-                        true -> xao_validate_type_decls_loop(al_cdr(Decls), Aliases, al_cdr(Vr));
-                        false -> nil
+                    false -> case (al_at(Entry, 3) =:= struct) of
+                        true -> Fields = xao_extract_struct_fields_with_aliases(al_at(Entry, 2), Tpset, Aliases),
+                        case al_truthy(xao_validate_field_specs_loop(Fields, Tpset, Epset, Aliases, #{})) of
+                            true -> xao_validate_type_decls_loop(al_cdr(Decls), Aliases, SeenVars);
+                            false -> nil
+                        end;
+                        false -> Vr = xao_validate_data_variants_loop(al_at(Entry, 2), Tpset, Epset, Aliases, SeenVars, 0),
+                        case al_truthy(al_car(Vr)) of
+                            true -> xao_validate_type_decls_loop(al_cdr(Decls), Aliases, al_cdr(Vr));
+                            false -> nil
+                        end
                     end
                 end
             end
@@ -4244,13 +4265,15 @@ xao_ctors_add_entry(K, Ent, Aliases, Ctors) ->
                 true -> al_at(Ent, 4);
                 false -> Aliases
             end,
-            case (Kind =:= struct) of
-                true ->
-                    Psets = xao_split_param_sets_loop(Tparams, #{}, #{}),
+            case (Kind =:= newtype) of
+                true -> Ctors;
+                false -> case (Kind =:= struct) of
+                    true -> Psets = xao_split_param_sets_loop(Tparams, #{}, #{}),
                     Fields = xao_extract_struct_fields_with_aliases(Raw, al_car(Psets), DefAl),
                     Ftys = xao_extract_field_types(Fields, nil),
                     xao_ctors_put(Ctors, K, al_vec([K, Tparams, Ftys, DefAl, true]));
-                false -> xao_ctors_add_variants(Raw, xao_key_mod_prefix(K), K, Tparams, DefAl, Ctors)
+                    false -> xao_ctors_add_variants(Raw, xao_key_mod_prefix(K), K, Tparams, DefAl, Ctors)
+                end
             end
     end.
 

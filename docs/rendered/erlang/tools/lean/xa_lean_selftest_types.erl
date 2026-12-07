@@ -2571,6 +2571,7 @@ xal_run_self_test_serial(LeanBin, TmpDir) ->
             K34 = xal_st_finish_t18b(LeanBin, TmpDir, xal_st_prep_t18b(LeanBin, TmpDir, UsePre), nil, UsePre),
             K35 = xal_st_finish_t21(LeanBin, TmpDir, xal_st_prep_t21(LeanBin, TmpDir, UsePre), nil, UsePre),
             K36 = xal_st_finish_t21c(LeanBin, TmpDir, xal_st_prep_t21c(LeanBin, TmpDir, UsePre), nil, UsePre),
+            K37 = xal_st_finish_t21a(LeanBin, TmpDir, xal_st_prep_t21a(LeanBin, TmpDir, UsePre), nil, UsePre),
             case al_truthy(xal_st_callgraph_cycles()) of
                 true ->
                     case al_truthy(K1) of
@@ -2641,7 +2642,11 @@ xal_run_self_test_serial(LeanBin, TmpDir) ->
                                                                                                                                                                                                                                                                                         true ->
                                                                                                                                                                                                                                                                                             case al_truthy(K34) of
                                                                                                                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                                                                                                                    case al_truthy(K35) of true -> K36; false -> nil end;
+                                                                                                                                                                                                                                                                                                    case al_truthy(K35) of
+                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                            case al_truthy(K36) of true -> K37; false -> nil end;
+                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                    end;
                                                                                                                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                                                                                                                             end;
                                                                                                                                                                                                                                                                                         false -> nil
@@ -2770,6 +2775,7 @@ xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
             P34 = xal_st_prep_t18b(LeanBin, TmpDir, true),
             P35 = xal_st_prep_t21(LeanBin, TmpDir, true),
             P36 = xal_st_prep_t21c(LeanBin, TmpDir, true),
+            P37 = xal_st_prep_t21a(LeanBin, TmpDir, true),
             Jobs = xal_st_collect_jobs(
                 [
                     P9,
@@ -2790,6 +2796,7 @@ xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
                     P34,
                     P35,
                     P36,
+                    P37,
                     P15,
                     P4,
                     P7,
@@ -2842,6 +2849,7 @@ xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
             K34 = xal_st_finish_t18b(LeanBin, TmpDir, P34, ResMap, true),
             K35 = xal_st_finish_t21(LeanBin, TmpDir, P35, ResMap, true),
             K36 = xal_st_finish_t21c(LeanBin, TmpDir, P36, ResMap, true),
+            K37 = xal_st_finish_t21a(LeanBin, TmpDir, P37, ResMap, true),
             case al_truthy(xal_st_callgraph_cycles()) of
                 true ->
                     case al_truthy(K1) of
@@ -2912,7 +2920,11 @@ xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
                                                                                                                                                                                                                                                                                         true ->
                                                                                                                                                                                                                                                                                             case al_truthy(K34) of
                                                                                                                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                                                                                                                    case al_truthy(K35) of true -> K36; false -> nil end;
+                                                                                                                                                                                                                                                                                                    case al_truthy(K35) of
+                                                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                                                            case al_truthy(K36) of true -> K37; false -> nil end;
+                                                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                                                    end;
                                                                                                                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                                                                                                                             end;
                                                                                                                                                                                                                                                                                         false -> nil

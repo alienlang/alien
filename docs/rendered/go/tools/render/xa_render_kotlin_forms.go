@@ -1916,6 +1916,8 @@ func xarKtRenderTopForm(f any, lvl int64, env any, stbl any, annotate any, docma
 			(flen >= 3) &&
 			(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 			return xarKtRenderTypeAliasEnv(f, lvl, env, stbl)
+		} else if alTruthy(xarT21aNewtypeFormP(f)) {
+			return xarT21aRenderKtDecl(f, lvl, env, stbl)
 		} else if (alEqual(hn, "defvar") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
 			vnm := xarKtSanitizeIdent(alStr(alHead(alTail(f))), xarEnvKw(env))
 			vval := func() any { if (flen >= 3) { return xarKtRenderExpr(alHead(alTail(alTail(f))), env, stbl) }; return "null" }()

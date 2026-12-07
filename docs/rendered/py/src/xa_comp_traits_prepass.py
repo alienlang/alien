@@ -454,6 +454,13 @@ def xa_scan_pre_metas_loop(forms, mod, instd, genleft, strict_p):
             )
             nf = (nth(2, f) if (pairp(tail(tail(f))) and numberp(nth(2, f))) else 0)
             return xa_scan_pre_metas_loop(tail(forms), m2, instd, ((2 + (2 * nf)) if al_truthy(strict_p) else 0), strict_p)
+        elif (pairp(f) and al_equal(head(f), sym("__xa_newtype_meta"))):
+            m2 = (
+                xa_scan_pre_st_cons(" ?user_types", nth(1, f), mod)
+                if (al_truthy(strict_p) and (instd is None))
+                else mod
+            )
+            return xa_scan_pre_metas_loop(tail(forms), m2, instd, (xa_nt_genfn_count(f, mod) if al_truthy(strict_p) else 0), strict_p)
         elif (pairp(f) and al_equal(head(f), sym("__xa_data_meta"))):
             m1 = xa_scan_pre_data_meta(f, mod)
             m2 = (
@@ -536,7 +543,7 @@ def xa_scan_pre_metas(forms, mod00):
     )
     strict_p = xa_cmod_strict_types_p(mod)
     mod0 = (xa_scan_pre_mark_gen(mod) if al_truthy(strict_p) else mod)
-    return xa_scan_pre_metas_loop(forms, mod0, None, 0, strict_p)
+    return xa_scan_pre_metas_loop(forms, xa_nt_scan_seed(forms, mod0), None, 0, strict_p)
 
 # Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
 def xa_cflags_drop_strict(cf):
@@ -622,7 +629,8 @@ def xa_scan_top_raw(forms, mod):
                     al_equal(head(f), sym("__xa_type_meta")) or
                     al_equal(head(f), sym("__xa_mod_priv_meta")) or
                     al_equal(head(f), sym("__xa_std_begin")) or
-                    al_equal(head(f), sym("__xa_std_end")))):
+                    al_equal(head(f), sym("__xa_std_end")) or
+                    al_equal(head(f), sym("__xa_newtype_meta")))):
                 return xa_scan_top_raw(rem, mod)
             elif (pairp(f) and al_equal(head(f), sym("__xa_data_meta"))):
                 return xa_scan_top_raw(rem, mod)
@@ -711,6 +719,7 @@ def xa_scan_cb_rewrite_top(f):
         al_eq(head(f), sym("__xa_struct_meta")) or
         al_eq(head(f), sym("__xa_type_meta")) or
         al_eq(head(f), sym("__xa_data_meta")) or
+        al_eq(head(f), sym("__xa_newtype_meta")) or
         al_eq(head(f), sym("__xa_mod_priv_meta")) or
         al_eq(head(f), sym("__xa_std_begin")) or
         al_eq(head(f), sym("__xa_std_end"))):

@@ -386,7 +386,7 @@
 
 ;; A declaration head whose name is space-led (struct, data, type, defstruct).
 (def- xao-t15-space-decl-p (f) -> bool
-  (and (pairp f) (member (car f) '(struct defstruct data type)) (pairp (cdr f))
+  (and (pairp f) (member (car f) '(struct defstruct data type newtype)) (pairp (cdr f))
        (let ((h (if (pairp (cadr f)) (car (cadr f)) (cadr f))))
          (and (xao-non-nil-sym-p h) (xao-t15-space-name-p (str h))))))
 

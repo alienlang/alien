@@ -2537,6 +2537,7 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
         let k34 = xal_st_finish_t18b(lean_bin, tmp_dir, xal_st_prep_t18b(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k35 = xal_st_finish_t21(lean_bin, tmp_dir, xal_st_prep_t21(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k36 = xal_st_finish_t21c(lean_bin, tmp_dir, xal_st_prep_t21c(lean_bin, tmp_dir, use_pre), None, use_pre);
+        let k37 = xal_st_finish_t21a(lean_bin, tmp_dir, xal_st_prep_t21a(lean_bin, tmp_dir, use_pre), None, use_pre);
         if al_truthy(&(xal_st_callgraph_cycles())) {
             if al_truthy(&(k1)) {
                 if al_truthy(&(k2)) {
@@ -2571,7 +2572,11 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
                                                                                                                                     if al_truthy(&(k31)) {
                                                                                                                                         if al_truthy(&(k32)) {
                                                                                                                                             if al_truthy(&(k33)) {
-                                                                                                                                                (if al_truthy(&(k34)) { (if al_truthy(&(k35)) { k36 } else { None }) } else { None })
+                                                                                                                                                if al_truthy(&(k34)) {
+                                                                                                                                                    (if al_truthy(&(k35)) { (if al_truthy(&(k36)) { k37 } else { None }) } else { None })
+                                                                                                                                                } else {
+                                                                                                                                                    None
+                                                                                                                                                }
                                                                                                                                             } else {
                                                                                                                                                 None
                                                                                                                                             }
@@ -2731,6 +2736,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let p34 = xal_st_prep_t18b(lean_bin, tmp_dir, true);
         let p35 = xal_st_prep_t21(lean_bin, tmp_dir, true);
         let p36 = xal_st_prep_t21c(lean_bin, tmp_dir, true);
+        let p37 = xal_st_prep_t21a(lean_bin, tmp_dir, true);
         let jobs = xal_st_collect_jobs(
             vec![
                 p9,
@@ -2751,6 +2757,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
                 p34,
                 p35,
                 p36,
+                p37,
                 p15,
                 p4,
                 p7,
@@ -2803,6 +2810,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let k34 = xal_st_finish_t18b(lean_bin, tmp_dir, p34, res_map, true);
         let k35 = xal_st_finish_t21(lean_bin, tmp_dir, p35, res_map, true);
         let k36 = xal_st_finish_t21c(lean_bin, tmp_dir, p36, res_map, true);
+        let k37 = xal_st_finish_t21a(lean_bin, tmp_dir, p37, res_map, true);
         if al_truthy(&(xal_st_callgraph_cycles())) {
             if al_truthy(&(k1)) {
                 if al_truthy(&(k2)) {
@@ -2837,7 +2845,11 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
                                                                                                                                     if al_truthy(&(k31)) {
                                                                                                                                         if al_truthy(&(k32)) {
                                                                                                                                             if al_truthy(&(k33)) {
-                                                                                                                                                (if al_truthy(&(k34)) { (if al_truthy(&(k35)) { k36 } else { None }) } else { None })
+                                                                                                                                                if al_truthy(&(k34)) {
+                                                                                                                                                    (if al_truthy(&(k35)) { (if al_truthy(&(k36)) { k37 } else { None }) } else { None })
+                                                                                                                                                } else {
+                                                                                                                                                    None
+                                                                                                                                                }
                                                                                                                                             } else {
                                                                                                                                                 None
                                                                                                                                             }

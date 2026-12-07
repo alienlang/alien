@@ -883,38 +883,41 @@ function xafThreadBadHeadP(hn) {
                                                                 (
                                                                   al_equal(hn, "data") ||
                                                                   (
-                                                                    al_equal(hn, "module") ||
+                                                                    al_equal(hn, "newtype") ||
                                                                     (
-                                                                      al_equal(hn, "trait") ||
+                                                                      al_equal(hn, "module") ||
                                                                       (
-                                                                        al_equal(hn, "impl") ||
+                                                                        al_equal(hn, "trait") ||
                                                                         (
-                                                                          al_equal(hn, "import") ||
+                                                                          al_equal(hn, "impl") ||
                                                                           (
-                                                                            al_equal(hn, "export") ||
+                                                                            al_equal(hn, "import") ||
                                                                             (
-                                                                              al_equal(hn, "extern-c") ||
+                                                                              al_equal(hn, "export") ||
                                                                               (
-                                                                                al_equal(hn, "export-c") ||
+                                                                                al_equal(hn, "extern-c") ||
                                                                                 (
-                                                                                  al_equal(hn, "ffi-callback") ||
+                                                                                  al_equal(hn, "export-c") ||
                                                                                   (
-                                                                                    al_equal(hn, "c-fn") ||
+                                                                                    al_equal(hn, "ffi-callback") ||
                                                                                     (
-                                                                                      al_equal(hn, "setq") ||
+                                                                                      al_equal(hn, "c-fn") ||
                                                                                       (
-                                                                                        al_equal(hn, "defvar") ||
+                                                                                        al_equal(hn, "setq") ||
                                                                                         (
-                                                                                          al_equal(hn, "while") ||
+                                                                                          al_equal(hn, "defvar") ||
                                                                                           (
-                                                                                            al_equal(hn, "with-arena") ||
+                                                                                            al_equal(hn, "while") ||
                                                                                             (
-                                                                                              al_equal(hn, "catch-return") ||
+                                                                                              al_equal(hn, "with-arena") ||
                                                                                               (
-                                                                                                al_equal(hn, "return-val") ||
+                                                                                                al_equal(hn, "catch-return") ||
                                                                                                 (
-                                                                                                  al_equal(hn, "values") ||
-                                                                                                  (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                                                  al_equal(hn, "return-val") ||
+                                                                                                  (
+                                                                                                    al_equal(hn, "values") ||
+                                                                                                    (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                                                  )
                                                                                                 )
                                                                                               )
                                                                                             )
@@ -1360,7 +1363,10 @@ function xafCollectScopeTypes(items, owner, acc) {
             ? acc
             : mapPut(acc, tname, [xafTypeHdrTparams(hdrNd), xafItemNode(nth(2n, xs)), owner, tname])
         ));
-      } else if (((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data")) &&
+      } else if (((al_equal(hn, "struct") ||
+          al_equal(hn, "defstruct") ||
+          al_equal(hn, "data") ||
+          al_equal(hn, "newtype")) &&
         pairp(tail(xs)))) {
         const hdrNd = xafItemNode(head(tail(xs)));
         const sname = xafTypeHdrName(hdrNd);
@@ -1542,6 +1548,7 @@ function xafCollectEvarsItems(items, acc) {
           al_equal(hn, "struct") ||
           al_equal(hn, "defstruct") ||
           al_equal(hn, "data") ||
+          al_equal(hn, "newtype") ||
           al_equal(hn, "def") ||
           al_equal(hn, "def-") ||
           al_equal(hn, "defun") ||

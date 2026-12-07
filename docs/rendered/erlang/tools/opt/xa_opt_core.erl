@@ -1369,6 +1369,7 @@ xao_thread_bad_head_p(Hn) ->
         (Hn =:= "struct") orelse
         (Hn =:= "defstruct") orelse
         (Hn =:= "data") orelse
+        (Hn =:= "newtype") orelse
         (Hn =:= "module") orelse
         (Hn =:= "import") orelse
         (Hn =:= "export") orelse
@@ -1806,6 +1807,7 @@ xao_check_thread_top(Forms, Macros) ->
                 case ((Hn =:= "struct") orelse
                     (Hn =:= "defstruct") orelse
                     (Hn =:= "data") orelse
+                    (Hn =:= "newtype") orelse
                     (Hn =:= "type") orelse
                     (Hn =:= "import") orelse
                     (Hn =:= "export")) of
@@ -1914,6 +1916,7 @@ xao_macro_reserved_p(S) ->
         (Hn =:= "struct") orelse
         (Hn =:= "defstruct") orelse
         (Hn =:= "data") orelse
+        (Hn =:= "newtype") orelse
         (Hn =:= "module") orelse
         (Hn =:= "import") orelse
         (Hn =:= "export") orelse

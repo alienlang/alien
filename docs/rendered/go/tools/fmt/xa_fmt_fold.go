@@ -1095,6 +1095,10 @@ func xafCollectScopeDefs(items any, topdefs any, mcnts any) (any, any) {
 				sn := xafTypeHdrName(hdrNd)
 				t2 := func() any { if (sn == nil) { return topdefs }; return xafAddStructFormDefs(sn, hdrNd, alTail(alTail(xs)), topdefs) }()
 				return xafCollectScopeDefs(alTail(items), t2, mcnts)
+			} else if (alEqual(hn, "newtype") && pairp(alTail(xs))) {
+				sn := xafTypeHdrName(xafItemNode(alHead(alTail(xs))))
+				t2 := func() any { if (sn == nil) { return topdefs }; return xafT21aAddNewtypeDefs(sn, alTail(alTail(xs)), topdefs) }()
+				return xafCollectScopeDefs(alTail(items), t2, mcnts)
 			} else if (alEqual(hn, "data") && pairp(alTail(xs))) {
 				dn := xafTypeHdrName(xafItemNode(alHead(alTail(xs))))
 				t1 := func() any { if (dn == nil) { return topdefs }; return alPut(alPut(topdefs, dn, true), alCat(dn, "-p"), true) }()
@@ -1142,7 +1146,6 @@ func xafMacrosExportsList() XafStrlist {
 		"and-let*",
 		"let-result",
 		"let-some",
-		"newtype",
 		"do-with",
 	}
 }
@@ -4594,6 +4597,16 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 								return alValues(nil, nd)
 							} else {
 								return xafXformDataForm(nd, items, bound, flags)
+							}
+						} else {
+							return xafXformCallDefault(nd, items, bound, flags)
+						}
+					case 110:
+						if alEqual(hn, "newtype") {
+							if alTruthy(xafDeclShadowedP(hn, bound)) {
+								return alValues(nil, nd)
+							} else {
+								return xafT21aXformNewtype(nd, items, bound, flags)
 							}
 						} else {
 							return xafXformCallDefault(nd, items, bound, flags)

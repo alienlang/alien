@@ -3288,7 +3288,8 @@ export function xaMacThreadBadHeadP(hn: unknown): unknown {
     "when-some",
     "if-match",
     "when-match",
-    "pack-dyn"
+    "pack-dyn",
+    "newtype"
   );
 }
 

@@ -2167,44 +2167,47 @@ xao_collect_taint_decls_al(Forms, Acc, Aliases) ->
                                         Aliases
                                     )
                             end;
-                            false -> case (Hd =:= data) of
-                                true -> case al_truthy(xao_proper_list_p(al_cdr(al_cdr(F)))) of
-                                    true ->
+                            false -> case (Hd =:= newtype) of
+                                true -> xao_collect_taint_decls_al(al_cdr(Forms), xao_t21a_taint_newtype(F, Acc, Aliases), Aliases);
+                                false -> case (Hd =:= data) of
+                                    true -> case al_truthy(xao_proper_list_p(al_cdr(al_cdr(F)))) of
+                                        true ->
+                                            xao_collect_taint_decls_al(
+                                                al_cdr(Forms),
+                                                xao_taints_data_variants(al_cdr(al_cdr(F)), Acc, Aliases, xao_hdr_tparam_names(al_car(al_cdr(F)))),
+                                                Aliases
+                                            );
+                                        false -> xao_collect_taint_decls_al(al_cdr(Forms), Acc, Aliases)
+                                    end;
+                                    false -> case ((Hd =:= module) andalso is_atom(al_car(al_cdr(F)))) of
+                                        true -> Mpfx = string:lowercase(al_str(al_car(al_cdr(F)))),
+                                        Mal = xao_taint_module_aliases(al_cdr(al_cdr(F)), Aliases),
+                                        Sub = xao_collect_taint_decls_al(al_cdr(al_cdr(F)), #{}, Mal),
                                         xao_collect_taint_decls_al(
                                             al_cdr(Forms),
-                                            xao_taints_data_variants(al_cdr(al_cdr(F)), Acc, Aliases, xao_hdr_tparam_names(al_car(al_cdr(F)))),
+                                            xao_taints_prefix_all(maps:keys(Sub), Sub, Mpfx, Acc),
                                             Aliases
                                         );
-                                    false -> xao_collect_taint_decls_al(al_cdr(Forms), Acc, Aliases)
-                                end;
-                                false -> case ((Hd =:= module) andalso is_atom(al_car(al_cdr(F)))) of
-                                    true -> Mpfx = string:lowercase(al_str(al_car(al_cdr(F)))),
-                                    Mal = xao_taint_module_aliases(al_cdr(al_cdr(F)), Aliases),
-                                    Sub = xao_collect_taint_decls_al(al_cdr(al_cdr(F)), #{}, Mal),
-                                    xao_collect_taint_decls_al(
-                                        al_cdr(Forms),
-                                        xao_taints_prefix_all(maps:keys(Sub), Sub, Mpfx, Acc),
-                                        Aliases
-                                    );
-                                    false -> case al_truthy(xao_opt_trait_form_p(F)) of
-                                        true -> xao_collect_taint_decls_al(
-                                            al_cdr(Forms),
-                                            xao_taints_members(al_cdr(al_cdr(F)), Acc, Aliases),
-                                            Aliases
-                                        );
-                                        false -> case al_truthy(xao_opt_impl_form_p(F)) of
+                                        false -> case al_truthy(xao_opt_trait_form_p(F)) of
                                             true -> xao_collect_taint_decls_al(
                                                 al_cdr(Forms),
                                                 xao_taints_members(al_cdr(al_cdr(F)), Acc, Aliases),
                                                 Aliases
                                             );
-                                            false -> case al_truthy(xao_opt_param_impl_form_p(F)) of
+                                            false -> case al_truthy(xao_opt_impl_form_p(F)) of
                                                 true -> xao_collect_taint_decls_al(
                                                     al_cdr(Forms),
-                                                    xao_taints_members(al_cdr(al_cdr(al_cdr(F))), Acc, Aliases),
+                                                    xao_taints_members(al_cdr(al_cdr(F)), Acc, Aliases),
                                                     Aliases
                                                 );
-                                                false -> xao_collect_taint_decls_al(al_cdr(Forms), Acc, Aliases)
+                                                false -> case al_truthy(xao_opt_param_impl_form_p(F)) of
+                                                    true -> xao_collect_taint_decls_al(
+                                                        al_cdr(Forms),
+                                                        xao_taints_members(al_cdr(al_cdr(al_cdr(F))), Acc, Aliases),
+                                                        Aliases
+                                                    );
+                                                    false -> xao_collect_taint_decls_al(al_cdr(Forms), Acc, Aliases)
+                                                end
                                             end
                                         end
                                     end
@@ -2332,38 +2335,41 @@ xao_collect_top_shadow(Forms, Acc) ->
                                                 end,
                                                 xao_collect_top_shadow(al_cdr(Forms), M4)
                                         end;
-                                        false -> case (Hd =:= data) of
-                                            true -> TnSym = xao_type_hdr_name(al_car(al_cdr(F))),
-                                            case (TnSym =:= nil orelse TnSym =:= []) of
-                                                true -> xao_collect_top_shadow(al_cdr(Forms), Acc);
-                                                false ->
-                                                    Tn = al_str(TnSym),
-                                                    M1_1 = xao_put_sym_type(Acc, TnSym),
-                                                    M2_1 = xao_put_sym_both(M1_1, al_sym((Tn ++ "-p"))),
-                                                    M3_1 = case al_truthy(xao_proper_list_p(al_cdr(al_cdr(F)))) of
-                                                        true -> xao_shadow_data_variants(al_cdr(al_cdr(F)), M2_1);
-                                                        false -> M2_1
-                                                    end,
-                                                    xao_collect_top_shadow(al_cdr(Forms), M3_1)
-                                            end;
-                                            false -> case ((Hd =:= module) andalso is_atom(al_car(al_cdr(F)))) of
-                                                true -> Mpfx = string:lowercase(al_str(al_car(al_cdr(F)))),
-                                                Sub = xao_collect_top_shadow(al_cdr(al_cdr(F)), #{}),
-                                                Acc1 = xao_shadow_prefix_all(maps:keys(Sub), Sub, Mpfx, Acc),
-                                                xao_collect_top_shadow(al_cdr(Forms), Acc1);
-                                                false -> case al_truthy(xao_opt_trait_form_p(F)) of
-                                                    true -> xao_collect_top_shadow(
-                                                        al_cdr(Forms),
-                                                        xao_shadow_trait_members(
-                                                            al_cdr(al_cdr(F)),
-                                                            xao_put_sym_type(xao_t18b_shadow_trait(F, Acc), al_car(al_car(al_cdr(F))))
-                                                        )
-                                                    );
-                                                    false -> case al_truthy(xao_opt_impl_form_p(F)) of
-                                                        true -> xao_collect_top_shadow(al_cdr(Forms), xao_collect_top_shadow(al_cdr(al_cdr(F)), Acc));
-                                                        false -> case al_truthy(xao_opt_param_impl_form_p(F)) of
-                                                            true -> xao_collect_top_shadow(al_cdr(Forms), xao_collect_top_shadow(al_cdr(al_cdr(al_cdr(F))), Acc));
-                                                            false -> xao_collect_top_shadow(al_cdr(Forms), Acc)
+                                        false -> case (Hd =:= newtype) of
+                                            true -> xao_collect_top_shadow(al_cdr(Forms), xao_t21a_shadow_newtype(F, Acc));
+                                            false -> case (Hd =:= data) of
+                                                true -> TnSym = xao_type_hdr_name(al_car(al_cdr(F))),
+                                                case (TnSym =:= nil orelse TnSym =:= []) of
+                                                    true -> xao_collect_top_shadow(al_cdr(Forms), Acc);
+                                                    false ->
+                                                        Tn = al_str(TnSym),
+                                                        M1_1 = xao_put_sym_type(Acc, TnSym),
+                                                        M2_1 = xao_put_sym_both(M1_1, al_sym((Tn ++ "-p"))),
+                                                        M3_1 = case al_truthy(xao_proper_list_p(al_cdr(al_cdr(F)))) of
+                                                            true -> xao_shadow_data_variants(al_cdr(al_cdr(F)), M2_1);
+                                                            false -> M2_1
+                                                        end,
+                                                        xao_collect_top_shadow(al_cdr(Forms), M3_1)
+                                                end;
+                                                false -> case ((Hd =:= module) andalso is_atom(al_car(al_cdr(F)))) of
+                                                    true -> Mpfx = string:lowercase(al_str(al_car(al_cdr(F)))),
+                                                    Sub = xao_collect_top_shadow(al_cdr(al_cdr(F)), #{}),
+                                                    Acc1 = xao_shadow_prefix_all(maps:keys(Sub), Sub, Mpfx, Acc),
+                                                    xao_collect_top_shadow(al_cdr(Forms), Acc1);
+                                                    false -> case al_truthy(xao_opt_trait_form_p(F)) of
+                                                        true -> xao_collect_top_shadow(
+                                                            al_cdr(Forms),
+                                                            xao_shadow_trait_members(
+                                                                al_cdr(al_cdr(F)),
+                                                                xao_put_sym_type(xao_t18b_shadow_trait(F, Acc), al_car(al_car(al_cdr(F))))
+                                                            )
+                                                        );
+                                                        false -> case al_truthy(xao_opt_impl_form_p(F)) of
+                                                            true -> xao_collect_top_shadow(al_cdr(Forms), xao_collect_top_shadow(al_cdr(al_cdr(F)), Acc));
+                                                            false -> case al_truthy(xao_opt_param_impl_form_p(F)) of
+                                                                true -> xao_collect_top_shadow(al_cdr(Forms), xao_collect_top_shadow(al_cdr(al_cdr(al_cdr(F))), Acc));
+                                                                false -> xao_collect_top_shadow(al_cdr(Forms), Acc)
+                                                            end
                                                         end
                                                     end
                                                 end

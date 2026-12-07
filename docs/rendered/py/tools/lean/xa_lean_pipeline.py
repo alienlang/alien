@@ -97,40 +97,43 @@ def xal_thread_bad_head_p(hn):
                                                                                         (
                                                                                             al_equal(hn, "defstruct") or
                                                                                             (
-                                                                                                al_equal(hn, "data") or
+                                                                                                al_equal(hn, "newtype") or
                                                                                                 (
-                                                                                                    al_equal(hn, "module") or
+                                                                                                    al_equal(hn, "data") or
                                                                                                     (
-                                                                                                        al_equal(hn, "import") or
+                                                                                                        al_equal(hn, "module") or
                                                                                                         (
-                                                                                                            al_equal(hn, "export") or
+                                                                                                            al_equal(hn, "import") or
                                                                                                             (
-                                                                                                                al_equal(hn, "setq") or
+                                                                                                                al_equal(hn, "export") or
                                                                                                                 (
-                                                                                                                    al_equal(hn, "defvar") or
+                                                                                                                    al_equal(hn, "setq") or
                                                                                                                     (
-                                                                                                                        al_equal(hn, "while") or
+                                                                                                                        al_equal(hn, "defvar") or
                                                                                                                         (
-                                                                                                                            al_equal(hn, "with-arena") or
+                                                                                                                            al_equal(hn, "while") or
                                                                                                                             (
-                                                                                                                                al_equal(hn, "catch-return") or
+                                                                                                                                al_equal(hn, "with-arena") or
                                                                                                                                 (
-                                                                                                                                    al_equal(hn, "return-val") or
+                                                                                                                                    al_equal(hn, "catch-return") or
                                                                                                                                     (
-                                                                                                                                        al_equal(hn, "values") or
+                                                                                                                                        al_equal(hn, "return-val") or
                                                                                                                                         (
-                                                                                                                                            al_equal(hn, "future") or
+                                                                                                                                            al_equal(hn, "values") or
                                                                                                                                             (
-                                                                                                                                                al_equal(hn, "map") or
+                                                                                                                                                al_equal(hn, "future") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(hn, "->>") or
+                                                                                                                                                    al_equal(hn, "map") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(hn, "quasiquote") or
+                                                                                                                                                        al_equal(hn, "->>") or
                                                                                                                                                         (
-                                                                                                                                                            al_equal(hn, "unquote") or
+                                                                                                                                                            al_equal(hn, "quasiquote") or
                                                                                                                                                             (
-                                                                                                                                                                al_equal(hn, "unquote-splicing") or
-                                                                                                                                                                (al_equal(hn, "defmacro") or (al_equal(hn, "nil") or al_equal(hn, "t")))
+                                                                                                                                                                al_equal(hn, "unquote") or
+                                                                                                                                                                (
+                                                                                                                                                                    al_equal(hn, "unquote-splicing") or
+                                                                                                                                                                    (al_equal(hn, "defmacro") or (al_equal(hn, "nil") or al_equal(hn, "t")))
+                                                                                                                                                                )
                                                                                                                                                             )
                                                                                                                                                         )
                                                                                                                                                     )
@@ -1102,7 +1105,8 @@ def xal_translate_program_roots(forms0, mod_name, use_pre, roots):
     return xal_let_ok_or(
         xal_fail_mv4,
         (_internal((cons(None, "Type error: reserved ADT field marker") if al_truthy(xal_has_sym_loop([forms0], sym("__xat_match_field"))) else (cons(None, "Reserved extractor name is not allowed in source: __xal_t18_") if (not (xal_t15_find_sym([forms0], "__xal_t18_") is None)) else cons(True, None)))))(
-            rf0(xal_t21_refine_desugar(forms0)),
+            t21af(xal_t21a_desugar(forms0)),
+            rf0(xal_t21_refine_desugar(t21af)),
             t18f(xal_t18a_desugar(xal_mv_box_forms(rf0))),
             nforms((xal_mnorm_eval(t18f, None) if al_truthy(xal_mnorm_needed_p(t18f, None)) else cons(True, t18f))),
             _pc(xal_t9c_precheck_raw(nforms)),
@@ -1118,28 +1122,31 @@ def xal_translate_program_roots(forms0, mod_name, use_pre, roots):
         (
             lambda parsed:
                 (
-                    lambda defuns, tdecls, laws, def_map, tenv0, top_other:
+                    lambda defuns, tdecls0, laws, def_map, tenv00, top_other:
                         (
-                            lambda tenv:
+                            lambda tdecls, tenv0:
                                 (
-                                    lambda vres:
+                                    lambda tenv:
                                         (
-                                            (None, tail(vres), 0, 0)
-                                            if (head(vres) is None)
-                                            else (
-                                                lambda t14:
-                                                    (
-                                                        (None, tail(t14), 0, 0)
-                                                        if (head(t14) is None)
-                                                        else (
-                                                            lambda r:
-                                                                (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
-                                                        )(xal_translate_emit_opts(mod_name, defuns, tail(vres), laws, def_map, tenv, use_pre, al_at(t15, 1)))
-                                                    )
-                                            )(xal_t14_check_unextracted(parsed, top_other, defuns, tenv, xal_t12_ctor_ref_names(forms)))
-                                        )
-                                )(xal_translate_validate(tdecls, defuns, laws, top_other, tenv))
-                        )(xal_tenv_with_rmap(tenv0, al_at(t15, 2)))
+                                            lambda vres:
+                                                (
+                                                    (None, tail(vres), 0, 0)
+                                                    if (head(vres) is None)
+                                                    else (
+                                                        lambda t14:
+                                                            (
+                                                                (None, tail(t14), 0, 0)
+                                                                if (head(t14) is None)
+                                                                else (
+                                                                    lambda r:
+                                                                        (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+                                                                )(xal_translate_emit_opts(mod_name, defuns, tail(vres), laws, def_map, tenv, use_pre, al_at(t15, 1)))
+                                                            )
+                                                    )(xal_t14_check_unextracted(parsed, top_other, defuns, tenv, xal_t12_ctor_ref_names(forms)))
+                                                )
+                                        )(xal_translate_validate(tdecls, defuns, laws, top_other, tenv))
+                                )(xal_tenv_with_rmap(tenv0, al_at(t15, 2)))
+                        )(*(xal_t21a_resolve_tenv(tdecls0, tenv00)))
                 )(*(xal_collect_parsed_loop(parsed, None, None, None, None, {}, {}, {}, {}, {})))
         )(tail(pinfo))
     )
@@ -3160,7 +3167,7 @@ def xal_t9c_mts_sfields(fs: Any, acc: list[Any]) -> tuple[bool, Any]:
         (not (head(head(fs)) is None)))):
         return cons(None, None)
     else:
-        return xal_t9c_mts_sfields(tail(fs), cons(nth(1, head(fs)), acc))
+        return xal_t9c_mts_sfields(tail(fs), cons(xal_t21a_strip_ntbase(nth(1, head(fs))), acc))
 
 # Flattens a grouped field list into the flat `(name type ...)` specs the operation tables index.
 # local
@@ -3170,7 +3177,7 @@ def xal_t9c_flat_fields(fs: Any, acc: list[Any]) -> list[Any]:
     elif (pairp(head(fs)) and pairp(head(head(fs)))):
         return xal_t9c_flat_fields(tail(fs), xal_rev_append(xal_t9c_flat_fields(head(fs), None), acc))
     else:
-        return xal_t9c_flat_fields(tail(fs), cons(head(fs), acc))
+        return xal_t9c_flat_fields(tail(fs), cons(xal_t21a_flat_field(head(fs)), acc))
 
 # Field types of every variant of one data declaration, with the same readability flag.
 # local

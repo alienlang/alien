@@ -1297,137 +1297,137 @@ xa_be_x64_simd_int_cmpgt(Ety, St) ->
     _Th4_1 = xa_be_x64_emit([4, 11, -1], _Th3_1),
     xa_be_x64_emit([76, "g", 0, 11], _Th4_1).
 
-%% Emit scalar emulation for one SIMD lane (f32 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2.
+%% Emit scalar emulation for one SIMD lane (f32, f64 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2; an op
+%% the lane type has no emulation for fails closed instead of falling into another op's sequence.
 xa_be_x64_simd_lane_step(Opstr, Ety, Off, Tmp0, Tmp1, Tmp2, Tx, T2, St) ->
     DA = al_wrap((Tmp0 + Off)),
     DB = al_wrap((Tmp1 + Off)),
     DC = al_wrap((Tmp2 + Off)),
-    case (Ety =:= "f64") of
-        true -> St;
-        false -> case (Ety =:= "f32") of
-            true -> case (Opstr =:= "v.add") of
-                true -> _Th1 = St,
-                _Th2 = xa_be_x64_emit([114, Tx, 5, DA], _Th1),
-                _Th3 = xa_be_x64_emit([114, T2, 5, DB], _Th2),
-                _Th4 = xa_be_x64_emit([118, Tx, T2], _Th3),
-                xa_be_x64_emit([115, 5, DA, Tx], _Th4);
-                false -> case (Opstr =:= "v.mul") of
-                    true -> _Th1_1 = St,
-                    _Th2_1 = xa_be_x64_emit([114, Tx, 5, DA], _Th1_1),
-                    _Th3_1 = xa_be_x64_emit([114, T2, 5, DB], _Th2_1),
-                    _Th4_1 = xa_be_x64_emit([119, Tx, T2], _Th3_1),
-                    xa_be_x64_emit([115, 5, DA, Tx], _Th4_1);
-                    false -> case (Opstr =:= "v.fma") of
-                        true -> _Th1_2 = St,
-                        _Th2_2 = xa_be_x64_emit([114, Tx, 5, DA], _Th1_2),
-                        _Th3_2 = xa_be_x64_emit([114, T2, 5, DB], _Th2_2),
-                        _Th4_2 = xa_be_x64_emit([116, Tx, Tx], _Th3_2),
-                        _Th5 = xa_be_x64_emit([116, T2, T2], _Th4_2),
-                        _Th6 = xa_be_x64_emit([88, Tx, T2], _Th5),
-                        _Th7 = xa_be_x64_emit([114, T2, 5, DC], _Th6),
-                        _Th8 = xa_be_x64_emit([116, T2, T2], _Th7),
-                        _Th9 = xa_be_x64_emit([86, Tx, T2], _Th8),
-                        _Th10 = xa_be_x64_emit([117, Tx, Tx], _Th9),
-                        xa_be_x64_emit([115, 5, DA, Tx], _Th10);
-                        false -> LfR = xa_be_x64_new_lbl(".Lvf32cf_", St),
+    Fopc = xa_be_x64_simd_flt_lane_opc(Opstr, Ety),
+    case (not (Fopc =:= nil orelse Fopc =:= [])) of
+        true -> xa_be_x64_simd_flt_lane_binop(Fopc, Ety, DA, DB, Tx, T2, St);
+        false -> case (Ety =:= "f64") of
+            true -> error(("x64 SIMD: no f64 lane emulation for " ++ Opstr));
+            false -> case (Ety =:= "f32") of
+                true -> case (Opstr =:= "v.fma") of
+                    true -> _Th1 = St,
+                    _Th2 = xa_be_x64_emit([114, Tx, 5, DA], _Th1),
+                    _Th3 = xa_be_x64_emit([114, T2, 5, DB], _Th2),
+                    _Th4 = xa_be_x64_emit([116, Tx, Tx], _Th3),
+                    _Th5 = xa_be_x64_emit([116, T2, T2], _Th4),
+                    _Th6 = xa_be_x64_emit([88, Tx, T2], _Th5),
+                    _Th7 = xa_be_x64_emit([114, T2, 5, DC], _Th6),
+                    _Th8 = xa_be_x64_emit([116, T2, T2], _Th7),
+                    _Th9 = xa_be_x64_emit([86, Tx, T2], _Th8),
+                    _Th10 = xa_be_x64_emit([117, Tx, Tx], _Th9),
+                    xa_be_x64_emit([115, 5, DA, Tx], _Th10);
+                    false -> case ((Opstr =:= "v.cmpeq") orelse (Opstr =:= "v.cmpgt")) of
+                        true -> LfR = xa_be_x64_new_lbl(".Lvf32cf_", St),
                         Lf = al_car(LfR),
                         LdnR = xa_be_x64_new_lbl(".Lvf32cd_", al_cdr(LfR)),
                         Ldn = al_car(LdnR),
                         S0 = begin
-                            _Th1_3 = al_cdr(LdnR),
-                            _Th2_3 = xa_be_x64_emit([114, Tx, 5, DA], _Th1_3),
-                            _Th3_3 = xa_be_x64_emit([114, T2, 5, DB], _Th2_3),
-                            _Th4_3 = xa_be_x64_emit([116, Tx, Tx], _Th3_3),
-                            _Th5_1 = xa_be_x64_emit([116, T2, T2], _Th4_3),
+                            _Th1_1 = al_cdr(LdnR),
+                            _Th2_1 = xa_be_x64_emit([114, Tx, 5, DA], _Th1_1),
+                            _Th3_1 = xa_be_x64_emit([114, T2, 5, DB], _Th2_1),
+                            _Th4_1 = xa_be_x64_emit([116, Tx, Tx], _Th3_1),
+                            _Th5_1 = xa_be_x64_emit([116, T2, T2], _Th4_1),
                             xa_be_x64_emit([91, Tx, T2], _Th5_1)
                         end,
                         S1 = case (Opstr =:= "v.cmpgt") of
                             true -> xa_be_x64_emit([5, "be", Lf], S0);
                             false ->
-                                _Th1_4 = S0,
-                                _Th2_4 = xa_be_x64_emit([5, "b", Lf], _Th1_4),
-                                xa_be_x64_emit([5, "ne", Lf], _Th2_4)
+                                _Th1_2 = S0,
+                                _Th2_2 = xa_be_x64_emit([5, "b", Lf], _Th1_2),
+                                xa_be_x64_emit([5, "ne", Lf], _Th2_2)
                         end,
-                        _Th1_5 = S1,
-                        _Th2_5 = xa_be_x64_emit([4, 11, -1], _Th1_5),
-                        _Th3_4 = xa_be_x64_emit([7, Ldn], _Th2_5),
-                        _Th4_4 = xa_be_x64_emit([0, Lf], _Th3_4),
-                        _Th5_2 = xa_be_x64_emit([4, 11, 0], _Th4_4),
+                        _Th1_3 = S1,
+                        _Th2_3 = xa_be_x64_emit([4, 11, -1], _Th1_3),
+                        _Th3_2 = xa_be_x64_emit([7, Ldn], _Th2_3),
+                        _Th4_2 = xa_be_x64_emit([0, Lf], _Th3_2),
+                        _Th5_2 = xa_be_x64_emit([4, 11, 0], _Th4_2),
                         _Th6_1 = xa_be_x64_emit([0, Ldn], _Th5_2),
-                        xa_be_x64_emit([136, 5, DA, 11], _Th6_1)
+                        xa_be_x64_emit([136, 5, DA, 11], _Th6_1);
+                        false -> error(("x64 SIMD: no f32 lane emulation for " ++ Opstr))
                     end
-                end
-            end;
-            false -> LdIns = case (Ety =:= "i8") of
-                true -> 38;
-                false -> case (Ety =:= "i32") of
-                    true -> 135;
-                    false -> 2
-                end
-            end,
-            S1_1 = case (Ety =:= "i16") of
-                true ->
-                    _Th1_6 = St,
-                    _Th2_6 = xa_be_x64_emit([38, 0, 5, DA], _Th1_6),
-                    _Th3_5 = xa_be_x64_emit([38, 11, 5, al_wrap((DA + 1))], _Th2_6),
-                    _Th4_5 = xa_be_x64_emit([34, 11, 8], _Th3_5),
-                    xa_be_x64_emit([25, 0, 11], _Th4_5);
-                false -> xa_be_x64_emit([LdIns, 0, 5, DA], St)
-            end,
-            S2 = case (Ety =:= "i16") of
-                true ->
-                    _Th1_7 = S1_1,
-                    _Th2_7 = xa_be_x64_emit([38, 11, 5, DB], _Th1_7),
-                    _Th3_6 = xa_be_x64_emit([18, 0], _Th2_7),
-                    _Th4_6 = xa_be_x64_emit([38, 0, 5, al_wrap((DB + 1))], _Th3_6),
-                    _Th5_3 = xa_be_x64_emit([34, 0, 8], _Th4_6),
-                    _Th6_2 = xa_be_x64_emit([25, 11, 0], _Th5_3),
-                    xa_be_x64_emit([19, 0], _Th6_2);
-                false -> xa_be_x64_emit([LdIns, 11, 5, DB], S1_1)
-            end,
-            S3 = case (Opstr =:= "v.add") of
-                true -> xa_be_x64_emit([23, 0, 11], S2);
-                false -> case (Opstr =:= "v.mul") of
-                    true -> xa_be_x64_emit([37, 0, 11], S2);
-                    false -> case (Opstr =:= "v.fma") of
-                        true -> S3a = xa_be_x64_emit([37, 0, 11], S2),
-                        case (Ety =:= "i16") of
-                            true ->
-                                _Th1_8 = S3a,
-                                _Th2_8 = xa_be_x64_emit([38, 11, 5, DC], _Th1_8),
-                                _Th3_7 = xa_be_x64_emit([23, 0, 11], _Th2_8),
-                                _Th4_7 = xa_be_x64_emit([38, 11, 5, al_wrap((DC + 1))], _Th3_7),
-                                _Th5_4 = xa_be_x64_emit([34, 11, 8], _Th4_7),
-                                xa_be_x64_emit([23, 0, 11], _Th5_4);
-                            false ->
-                                _Th1_9 = S3a,
-                                _Th2_9 = xa_be_x64_emit([LdIns, 11, 5, DC], _Th1_9),
-                                xa_be_x64_emit([23, 0, 11], _Th2_9)
-                        end;
-                        false -> case (Opstr =:= "v.cmpgt") of
-                            true -> xa_be_x64_simd_int_cmpgt(Ety, S2);
-                            false -> case ((Opstr =:= "v.min") orelse (Opstr =:= "v.max")) of
-                                true -> xa_be_x64_simd_int_minmax(Opstr, Ety, S2);
-                                false -> _Th1_10 = S2,
-                                _Th2_10 = xa_be_x64_emit([22, 0, 11], _Th1_10),
-                                _Th3_8 = xa_be_x64_emit([4, 0, 0], _Th2_10),
-                                _Th4_8 = xa_be_x64_emit([4, 11, -1], _Th3_8),
-                                xa_be_x64_emit([76, "e", 0, 11], _Th4_8)
+                end;
+                false -> LdIns = case (Ety =:= "i8") of
+                    true -> 38;
+                    false -> case (Ety =:= "i32") of
+                        true -> 135;
+                        false -> 2
+                    end
+                end,
+                S1_1 = case (Ety =:= "i16") of
+                    true ->
+                        _Th1_4 = St,
+                        _Th2_4 = xa_be_x64_emit([38, 0, 5, DA], _Th1_4),
+                        _Th3_3 = xa_be_x64_emit([38, 11, 5, al_wrap((DA + 1))], _Th2_4),
+                        _Th4_3 = xa_be_x64_emit([34, 11, 8], _Th3_3),
+                        xa_be_x64_emit([25, 0, 11], _Th4_3);
+                    false -> xa_be_x64_emit([LdIns, 0, 5, DA], St)
+                end,
+                S2 = case (Ety =:= "i16") of
+                    true ->
+                        _Th1_5 = S1_1,
+                        _Th2_5 = xa_be_x64_emit([38, 11, 5, DB], _Th1_5),
+                        _Th3_4 = xa_be_x64_emit([18, 0], _Th2_5),
+                        _Th4_4 = xa_be_x64_emit([38, 0, 5, al_wrap((DB + 1))], _Th3_4),
+                        _Th5_3 = xa_be_x64_emit([34, 0, 8], _Th4_4),
+                        _Th6_2 = xa_be_x64_emit([25, 11, 0], _Th5_3),
+                        xa_be_x64_emit([19, 0], _Th6_2);
+                    false -> xa_be_x64_emit([LdIns, 11, 5, DB], S1_1)
+                end,
+                S3 = case (Opstr =:= "v.add") of
+                    true -> xa_be_x64_emit([23, 0, 11], S2);
+                    false -> case (Opstr =:= "v.sub") of
+                        true -> xa_be_x64_emit([24, 0, 11], S2);
+                        false -> case (Opstr =:= "v.mul") of
+                            true -> xa_be_x64_emit([37, 0, 11], S2);
+                            false -> case (Opstr =:= "v.fma") of
+                                true -> S3a = xa_be_x64_emit([37, 0, 11], S2),
+                                case (Ety =:= "i16") of
+                                    true ->
+                                        _Th1_6 = S3a,
+                                        _Th2_6 = xa_be_x64_emit([38, 11, 5, DC], _Th1_6),
+                                        _Th3_5 = xa_be_x64_emit([23, 0, 11], _Th2_6),
+                                        _Th4_5 = xa_be_x64_emit([38, 11, 5, al_wrap((DC + 1))], _Th3_5),
+                                        _Th5_4 = xa_be_x64_emit([34, 11, 8], _Th4_5),
+                                        xa_be_x64_emit([23, 0, 11], _Th5_4);
+                                    false ->
+                                        _Th1_7 = S3a,
+                                        _Th2_7 = xa_be_x64_emit([LdIns, 11, 5, DC], _Th1_7),
+                                        xa_be_x64_emit([23, 0, 11], _Th2_7)
+                                end;
+                                false -> case (Opstr =:= "v.cmpgt") of
+                                    true -> xa_be_x64_simd_int_cmpgt(Ety, S2);
+                                    false -> case ((Opstr =:= "v.min") orelse (Opstr =:= "v.max")) of
+                                        true -> xa_be_x64_simd_int_minmax(Opstr, Ety, S2);
+                                        false -> case (Opstr =:= "v.cmpeq") of
+                                            true -> _Th1_8 = S2,
+                                            _Th2_8 = xa_be_x64_emit([22, 0, 11], _Th1_8),
+                                            _Th3_6 = xa_be_x64_emit([4, 0, 0], _Th2_8),
+                                            _Th4_6 = xa_be_x64_emit([4, 11, -1], _Th3_6),
+                                            xa_be_x64_emit([76, "e", 0, 11], _Th4_6);
+                                            false -> error(("x64 SIMD: no integer lane emulation for " ++ Opstr))
+                                        end
+                                    end
+                                end
                             end
                         end
                     end
-                end
-            end,
-            case (Ety =:= "i8") of
-                true -> xa_be_x64_emit([39, 5, DA, 0], S3);
-                false -> case (Ety =:= "i16") of
-                    true -> _Th1_11 = S3,
-                    _Th2_11 = xa_be_x64_emit([39, 5, DA, 0], _Th1_11),
-                    _Th3_9 = xa_be_x64_emit([35, 0, 8], _Th2_11),
-                    xa_be_x64_emit([39, 5, al_wrap((DA + 1)), 0], _Th3_9);
-                    false -> case (Ety =:= "i32") of
-                        true -> xa_be_x64_emit([136, 5, DA, 0], S3);
-                        false -> xa_be_x64_emit([3, 5, DA, 0], S3)
+                end,
+                case (Ety =:= "i8") of
+                    true -> xa_be_x64_emit([39, 5, DA, 0], S3);
+                    false -> case (Ety =:= "i16") of
+                        true -> _Th1_9 = S3,
+                        _Th2_9 = xa_be_x64_emit([39, 5, DA, 0], _Th1_9),
+                        _Th3_7 = xa_be_x64_emit([35, 0, 8], _Th2_9),
+                        xa_be_x64_emit([39, 5, al_wrap((DA + 1)), 0], _Th3_7);
+                        false -> case (Ety =:= "i32") of
+                            true -> xa_be_x64_emit([136, 5, DA, 0], S3);
+                            false -> xa_be_x64_emit([3, 5, DA, 0], S3)
+                        end
                     end
                 end
             end

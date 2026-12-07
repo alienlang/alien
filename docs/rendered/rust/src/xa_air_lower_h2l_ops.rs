@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 107 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 112 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4111,11 +4111,95 @@ pub fn xa_air_h2l_emit_f64v_red(cname: Val, args: Val, dst: Val, facts: Val, att
     tail(xa_air_h2l_box_f64_to(head(ur), dst, facts, attrs, tail(ur)))
 }
 
+/// `(kind . entry)` for an `f64-vec-axpy` (allocating or in-place) or `f64-vec-scale` runtime call with a destination
+/// and val operands: kind 'f64-sc1 (the scalar is operand 1, axpy) or 'f64-sc2 (operand 2, scale) and the raw-scalar
+/// runtime entry `xa-air-h2l-emit-f64v-sc` lowers it through, else nil. The box-elision scans treat the scalar
+/// operand as an unboxed f64 consumer and the vector operands as boxed uses.
+pub fn xa_air_h2l_f64v_sc_site(cname: Val, args: Val, dst: Val, valtbl: Val) -> Val {
+    let n = xa_list_len(args);
+    if (dst.is_none() ||
+        (n < 3) ||
+        (n > 4) ||
+        (!(al_truthy(&(xa_air_h2l_all_val_ops_p(tail(args), valtbl)))))) {
+        None
+    } else if ((n == 4) && (cname == "rt_b_f64_vec_axpy")) {
+        cons(sym("f64-sc1"), "rt_b_f64_vec_axpy_u")
+    } else if ((n == 4) && (cname == "rt_fbip_f64_vec_axpy")) {
+        cons(sym("f64-sc1"), "rt_fbip_f64_vec_axpy_u")
+    } else if ((n == 3) && (cname == "rt_b_f64_vec_scale")) {
+        cons(sym("f64-sc2"), "rt_b_f64_vec_scale_u")
+    } else {
+        None
+    }
+}
+
+/// True when every operand in `ops` has type `val`.
+pub fn xa_air_h2l_all_val_ops_p(ops: Val, valtbl: Val) -> Val {
+    if ops.is_none() {
+        true
+    } else if (!(xa_air_v_op_type(head(ops), valtbl) == "val")) {
+        None
+    } else {
+        xa_air_h2l_all_val_ops_p(tail(ops), valtbl)
+    }
+}
+
+/// Operand index of the f64 scalar of an `xa-air-h2l-f64v-sc-site` kind.
+pub fn xa_air_h2l_f64v_sc_idx(kind: Val) -> Val {
+    if al_eq(kind, sym("f64-sc1")) {
+        1
+    } else {
+        2
+    }
+}
+
+/// The vector operands (all but the callee symbol and the scalar) of an `xa-air-h2l-f64v-sc-site` call.
+pub fn xa_air_h2l_f64v_sc_rest(kind: Val, args: Val) -> Val {
+    if al_eq(kind, sym("f64-sc1")) {
+        vec![nth(2, args), nth(3, args)]
+    } else {
+        vec![nth(1, args)]
+    }
+}
+
+/// Lower an `xa-air-h2l-f64v-sc-site` call through its raw-scalar entry when the scalar is unboxed in `f64-unbox-map`
+/// (its box may be elided) or proven `f64` (its payload is read directly), so neither the caller nor the runtime boxes
+/// or re-checks it; any other scalar keeps the boxed call, whose scalar check raises "expected an f64 value".
+pub fn xa_air_h2l_emit_f64v_sc(site: Val, ins: Val, dsts: Val, orig_args: Val, args: Val, facts: Val, src: Val, attrs: Val, kmap: Val, st: Val) -> Val {
+    let si = xa_air_h2l_f64v_sc_idx(head(site));
+    let sc_op = nth(si, args);
+    let uv = xa_air_h2l_lookup_unboxed_f64(sc_op, st);
+    if (uv.is_none() &&
+        (!(al_truthy(&(xa_air_h2l_arg_kind_p(si, None, orig_args, args, kmap, "f64")))))) {
+        xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st)
+    } else {
+        let fr = if uv.is_none() {
+            xa_air_h2l_emit_fresh(
+                "f64",
+                "l.load",
+                vec![vec![sym("imm-type"), "f64"], sc_op, vec![sym("imm-i"), 3]],
+                st
+            )
+        } else {
+            cons(uv, st)
+        };
+        let rv = vec![sym("var"), head(fr)];
+        let uargs = if (si == 1) {
+            vec![vec![sym("imm-sym"), tail(site)], rv, nth(2, args), nth(3, args)]
+        } else {
+            vec![vec![sym("imm-sym"), tail(site)], nth(1, args), rv]
+        };
+        xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, "call.rt", uargs, facts, src, attrs), tail(fr))
+    }
+}
+
 /// Specialize runtime container and byte operations before trying the numeric paths.
 // local
 fn xa_air_h2l_lower_rt_access(ins: Val, dsts: Val, orig_args: Val, args: Val, facts: Val, src: Val, attrs: Val, valtbl: Val, blocks: Val, st0: Val, kmap: Val, dst: Val, ak1: Val, ak2: Val, cname: Val, tvk: Val, tvk0: Val, blop: Val, cpred: Val) -> Val {
     if al_truthy(&(xa_air_h2l_f64v_red_p(cname, args, dst, valtbl))) {
         xa_air_h2l_emit_f64v_red(cname, args, dst, facts, attrs, st0)
+    } else if (!(xa_air_h2l_f64v_sc_site(cname, args, dst, valtbl)).is_none()) {
+        xa_air_h2l_emit_f64v_sc(xa_air_h2l_f64v_sc_site(cname, args, dst, valtbl), ins, dsts, orig_args, args, facts, src, attrs, kmap, st0)
     } else if ((cname == "rt_b_map_has") &&
         (xa_list_len(args) == 3) &&
         (!dst.is_none()) &&

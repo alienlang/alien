@@ -48,10 +48,11 @@
       (wt/webreq-params req) (wt/webreq-body req) (wt/webreq-peer-addr req) (wt/webreq-tls-peer-cert req)
       (wt/webreq-deadline-ns req) (wt/webreq-req-id req)))
 
-  ;; Detect HEAD metadata whose GET representation is not supplied by the handler.
+  ;; Detect HEAD metadata whose GET representation is not supplied by the handler (an empty body or a Wave 7.5
+  ;; RespHeadLen declaration, whose length alone never certifies the GET bytes).
   (def bodyless-head-p ((req wt/WebReq) (resp wt/WebResp)) -> bool
     (and (equal (wt/webreq-method req) "HEAD")
-         (match (wt/webresp-body resp) ((wt/RespEmpty) t) ((wt/RespBytes s) (fx= (len s) 0)) (_ nil))))
+         (match (wt/webresp-body resp) ((wt/RespEmpty) t) ((wt/RespHeadLen _) t) ((wt/RespBytes s) (fx= (len s) 0)) (_ nil))))
 
   ;; Use a caller's single valid tag; duplicates or invalid syntax are not a trusted validator.
   (def response-etag ((resp wt/WebResp)) -> (? str)

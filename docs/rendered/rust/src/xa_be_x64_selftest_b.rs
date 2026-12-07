@@ -2035,7 +2035,12 @@ pub fn xa_be_x64_nhr_harden_selftest() -> Val {
     let fn_map = xa_be_x64_st_nhr_fn("nhr_map", vec![xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_b_map_get")]);
     let fn_ar = xa_be_x64_st_nhr_fn("nhr_ar", vec![xa_be_x64_st_nhr_ins(sym("l.arena.enter"), None)]);
     let fn_badcall = xa_be_x64_st_nhr_fn("nhr_badcall", vec![xa_be_x64_st_nhr_ins(sym("call"), "nhr_eq")]);
-    let m = xa_be_x64_compute_nhr_fns(vec![fn_pure, fn_okcall, fn_sbuf, fn_eq, fn_map, fn_ar, fn_badcall]);
+    let fn_dot = xa_be_x64_st_nhr_fn("nhr_dot", vec![
+        xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_b_f64_vec_dot_u"),
+        xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_b_f64_vec_sum_u")
+    ]);
+    let fn_axpy = xa_be_x64_st_nhr_fn("nhr_axpy", vec![xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_fbip_f64_vec_axpy_u")]);
+    let m = xa_be_x64_compute_nhr_fns(vec![fn_pure, fn_okcall, fn_sbuf, fn_eq, fn_map, fn_ar, fn_badcall, fn_dot, fn_axpy]);
     if (al_truthy(&(m)) &&
         m.contains_key("nhr_pure") &&
         m.contains_key("nhr_okcall") &&
@@ -2043,7 +2048,9 @@ pub fn xa_be_x64_nhr_harden_selftest() -> Val {
         (!m.contains_key("nhr_eq")) &&
         (!m.contains_key("nhr_map")) &&
         (!m.contains_key("nhr_ar")) &&
-        (!m.contains_key("nhr_badcall"))) {
+        (!m.contains_key("nhr_badcall")) &&
+        m.contains_key("nhr_dot") &&
+        (!m.contains_key("nhr_axpy"))) {
         true
     } else {
         panic!("{}", "x64 selftest: no-heap-regs hardening regression");

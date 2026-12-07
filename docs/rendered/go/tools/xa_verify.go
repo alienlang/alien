@@ -170,6 +170,7 @@ func xanRunSelfTest() any {
 	p30 := xanStT18aPatterns()
 	pt18c := xanStT18cBorrows()
 	pt21 := xanStT21DynRefines()
+	pt21a := xanStT21aNewtypes()
 	ok := alAnd(
 		p1,
 		func() any {
@@ -257,7 +258,12 @@ func xanRunSelfTest() any {
 																																																									return alAnd(
 																																																										p29,
 																																																										func() any {
-																																																											return alAnd(p30, func() any { return alAnd(pt18c, func() any { return pt21 }) })
+																																																											return alAnd(
+																																																												p30,
+																																																												func() any {
+																																																													return alAnd(pt18c, func() any { return alAnd(pt21, func() any { return pt21a }) })
+																																																												},
+																																																											)
 																																																										},
 																																																									)
 																																																								},

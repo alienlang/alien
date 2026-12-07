@@ -2683,6 +2683,7 @@ func xarScanDeclCasesLoop(src string, idx int64, n int64, depth int64, kind int6
 					} else if (alEqual(low, "struct") ||
 						alEqual(low, "defstruct") ||
 						alEqual(low, "type") ||
+						alEqual(low, "newtype") ||
 						alEqual(low, "trait")) {
 						return 3
 					} else if ((depth == 1) && alEqual(low, "module")) {
@@ -3750,6 +3751,8 @@ func xarPrescanTypeHdrsLoop(forms any, stbl any, cases any, modPfx any) any {
 				st1 := func() any { if (tps == nil) { return st0 }; return alPut(st0, alCat("__type_tparams_", key), tps) }()
 				st2 := xarModPutDef(st1, modPfx, tlow)
 				return xarPrescanTypeHdrsLoop(rem, st2, cases, modPfx)
+			} else if alTruthy(xarT21aNewtypeFormP(f)) {
+				return xarPrescanTypeHdrsLoop(rem, xarT21aPrescanNewtype(f, stbl, cases, modPfx), cases, modPfx)
 			} else if (alTruthy(xarStrEq2(hn, "defstruct", "struct")) &&
 				pairp(alTail(f)) &&
 				alTruthy(xarCoreMTypeHdrP(alHead(alTail(f))))) {
@@ -4504,6 +4507,7 @@ func xarRenderBanner(stats any, lang any) any {
 	}()
 	pyLit := func() any { if (alEqual(lang, "py") && (!(stbl == nil)) && alHas(stbl, "__has_sym_lit")) { return alCat(func() any { if ((st > 0) || alTruthy(hasGen) || (alLen(pyAnn) > 0)) { return "" }; return "from __future__ import annotations\n" }(), "from typing import Literal\n") }; return "" }()
 	pyTr := func() any { if (alEqual(lang, "py") && (!(stbl == nil)) && alHas(stbl, "__has_trait_decl")) { return alCat(func() any { if ((st > 0) || alTruthy(hasGen) || (alLen(pyAnn) > 0) || (alLen(pyLit) > 0)) { return "" }; return "from __future__ import annotations\n" }(), "from typing import Protocol\n") }; return "" }()
-	return alCat(head, effLine, intLine, pyDc, pyGen, pyAnn, pyLit, pyTr)
+	pyNt := func() any { if (alEqual(lang, "py") && (!(stbl == nil)) && alHas(stbl, "__has_newtype")) { return alCat(func() any { if ((st > 0) || alTruthy(hasGen) || (alLen(pyAnn) > 0) || (alLen(pyLit) > 0) || (alLen(pyTr) > 0)) { return "" }; return "from __future__ import annotations\n" }(), "from typing import Any, NewType\n") }; return "" }()
+	return alCat(head, effLine, intLine, pyDc, pyGen, pyAnn, pyLit, pyTr, pyNt)
 }
 

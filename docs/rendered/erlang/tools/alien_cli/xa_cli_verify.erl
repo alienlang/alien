@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 183 fns, 0 structs | 25 effectful]
+% [Alien pure view (erlang) | 184 fns, 0 structs | 25 effectful]
 % effects: sys-exec=9
 -module(alien_mod).
 -export([xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_union_member_list_p/2, xac_or_type_expr_p/2, xac_fn_eff_sym_p/2, xac_fn_eff_list_p/1, xac_fn_eff_syntax_p/1, xac_vec_len_max/0, xac_vec_len_ok_p/1, xac_typed_vec_head_p/1, xac_targ_list_p/2, xac_type_expr_p/2, xac_ret_mentions_result_loop/1, xac_ret_pred_head_p/1, xac_ret_has_refinement_p/3, xac_hdr_result_tparam_p/1, xac_sym_list_has_result_p/1, xac_def_header_p/1, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_is_impl_form_p/1, xac_impl_constrained_p/1, xac_impl_clauses/1, xac_def_clause_p/1, xac_super_kw_p/1, xac_is_trait_form_p/1, xac_trait_defs_loop/2, xac_trait_clauses/1, xac_count_contracts_loop/8, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_sym_base_name/1, xac_push_vec_elems/3, xac_prune_scan_syms/2, xac_prune_def_name/1, xac_prune_maybe_contract_p/1, xac_prune_candidate_p/1, xac_prune_all_defs/2, xac_prune_tdecl_p/1, xac_prune_put_name/2, xac_prune_variant_names/2, xac_prune_tdecl_add/3, xac_prune_tdecls/2, xac_prune_head_arity/1, xac_prune_plain_type_p/2, xac_prune_plain_types_p/2, xac_prune_pa_pass/5, xac_prune_pa_fix/3, xac_prune_obl_tnames/3, xac_prune_params_plain_p/2, xac_prune_sig_plain_p/2, xac_prune_strip_suffix/2, xac_prune_tname_ends/5, xac_prune_tname_starts/4, xac_prune_any_tname_p/2, xac_prune_any_in_p/2, xac_prune_binds_plain_p/2, xac_prune_lambda_obl_p/2, xac_prune_def_obl_p/2, xac_prune_node_obl_p/3, xac_prune_has_quoted_sym_p/1, xac_prune_walk_obl_p/3, xac_prune_def_infos/4, xac_prune_obl_pass/3, xac_prune_obl_fix/2, xac_prune_obligated_names/1, xac_refined_alias_body_p/2, xac_ra_pass/5, xac_ra_fix/3, xac_refined_alias_names/1, xac_params_alias_p/2, xac_def_alias_refined_p/3, xac_prune_lib_mod_p/2, xac_prune_cand_in_p/4, xac_prune_split_loop/6, xac_prune_split_body/6, xac_prune_pass/5, xac_prune_fix/3, xac_prune_cand_names/2, xac_prune_export_syms/3, xac_prune_body/7, xac_prune_forms_loop/7, xac_prune_dropped/3, xac_prune_verify_forms/2, xac_prune_lib_filter/4, xac_prune_str_set/2, xac_prune_entry_part/1, xac_prune_lib_mods_text/2, xac_prune_lib_mods/2, xac_verify_lib_mods/2, xac_prune_verify_file/4, xac_verify_runtime_source/2, xac_count_native_loop/9, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_list_count_p/3, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_spec_suffix_p/1, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_count_spec_or_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/11, xac_verify_file/12, xac_verify_snapshot/10, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/13, xac_verify_native_snapshot/9, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/5, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2]).
@@ -2861,7 +2861,11 @@ xac_prelude_thm_p(Tname) ->
                                                                                                                                                             case xac_prelude_t18_a_p(Tname) of
                                                                                                                                                                 AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
                                                                                                                                                                 _ ->
-                                                                                                                                                                    xac_prelude_t18_b_p(Tname)
+                                                                                                                                                                    case xac_prelude_t18_b_p(Tname) of
+                                                                                                                                                                        AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                                                                                                                                                                        _ ->
+                                                                                                                                                                            xac_prelude_t21c_p(Tname)
+                                                                                                                                                                    end
                                                                                                                                                             end
                                                                                                                                                     end
                                                                                                                                             end
@@ -2882,6 +2886,29 @@ xac_prelude_thm_p(Tname) ->
                     end
             end
     end.
+
+%% Identify the Wave-T21C Lean 4 prelude length lemmas of the vector append/push/sub/take/drop/tail builtins,
+%% emitted into every extraction and so excluded from user theorem counts.
+% local
+% -spec xac_prelude_t21c_p(string()) -> boolean().
+xac_prelude_t21c_p(Tname) ->
+    ((Tname =:= "aVecAppend_vec_len") orelse
+        (Tname =:= "aVecAppend_i64_len") orelse
+        (Tname =:= "aVecAppend_i32_len") orelse
+        (Tname =:= "aVecAppend_u8_len") orelse
+        (Tname =:= "aVecPush_vec_len") orelse
+        (Tname =:= "aVecPush_i64_len") orelse
+        (Tname =:= "aVecPush_i32_len") orelse
+        (Tname =:= "aVecPush_u8_len") orelse
+        (Tname =:= "aVecSub_vec_len") orelse
+        (Tname =:= "aVecSub_i64_len") orelse
+        (Tname =:= "aVecAppendChecked_length") orelse
+        (Tname =:= "aVecPushChecked_length") orelse
+        (Tname =:= "aVecPushIntChecked_length") orelse
+        (Tname =:= "aVecSubChecked_length") orelse
+        (Tname =:= "aVecTakeChecked_length") orelse
+        (Tname =:= "aVecDropChecked_length") orelse
+        (Tname =:= "aVecTailChecked_length")).
 
 %% Identify Wave-T18D Lean 4 prelude helper theorems (first half) excluded from user theorem counts.
 % local

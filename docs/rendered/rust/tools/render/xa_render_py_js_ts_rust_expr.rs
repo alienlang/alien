@@ -1557,43 +1557,47 @@ pub fn xar_thread_bad_head_p(hn: Val) -> Val {
                                                                                             if (hn == "data") {
                                                                                                 true
                                                                                             } else {
-                                                                                                if (hn == "module") {
+                                                                                                if (hn == "newtype") {
                                                                                                     true
                                                                                                 } else {
-                                                                                                    if (hn == "import") {
+                                                                                                    if (hn == "module") {
                                                                                                         true
                                                                                                     } else {
-                                                                                                        if (hn == "export") {
+                                                                                                        if (hn == "import") {
                                                                                                             true
                                                                                                         } else {
-                                                                                                            if (hn == "setq") {
+                                                                                                            if (hn == "export") {
                                                                                                                 true
                                                                                                             } else {
-                                                                                                                if (hn == "defvar") {
+                                                                                                                if (hn == "setq") {
                                                                                                                     true
                                                                                                                 } else {
-                                                                                                                    if (hn == "while") {
+                                                                                                                    if (hn == "defvar") {
                                                                                                                         true
                                                                                                                     } else {
-                                                                                                                        if (hn == "with-arena") {
+                                                                                                                        if (hn == "while") {
                                                                                                                             true
                                                                                                                         } else {
-                                                                                                                            if (hn == "catch-return") {
+                                                                                                                            if (hn == "with-arena") {
                                                                                                                                 true
                                                                                                                             } else {
-                                                                                                                                if (hn == "return-val") {
+                                                                                                                                if (hn == "catch-return") {
                                                                                                                                     true
                                                                                                                                 } else {
-                                                                                                                                    if (hn == "values") {
+                                                                                                                                    if (hn == "return-val") {
                                                                                                                                         true
                                                                                                                                     } else {
-                                                                                                                                        if (hn == "future") {
+                                                                                                                                        if (hn == "values") {
                                                                                                                                             true
                                                                                                                                         } else {
-                                                                                                                                            if (hn == "map") {
+                                                                                                                                            if (hn == "future") {
                                                                                                                                                 true
                                                                                                                                             } else {
-                                                                                                                                                (if (hn == "->>") { true } else { xar_t18_binding_p(string_to_symbol(hn)) })
+                                                                                                                                                if (hn == "map") {
+                                                                                                                                                    true
+                                                                                                                                                } else {
+                                                                                                                                                    (if (hn == "->>") { true } else { xar_t18_binding_p(string_to_symbol(hn)) })
+                                                                                                                                                }
                                                                                                                                             }
                                                                                                                                         }
                                                                                                                                     }
@@ -1930,6 +1934,8 @@ fn xar_render_compound_call(expr: Val, hd: Val, hn: String, args: Val, n: i64, e
         xar_render_compound_expr(expr, env, stbl, lang)
     } else if al_truthy(&(xar_pjtr_m_str_in(hn, "mmap-file", "f64-vec-axpy", "f64-vec-set", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "u8-vec-set", "u8-vec-find", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-write", "unix-close"))) {
         xar_pjtr_m_call_list(xar_env_lookup_str(hn, env, lang), args, env, stbl, lang)
+    } else if al_truthy(&(xar_t21a_call_p(hn, env, stbl))) {
+        xar_t21a_pjtr_call(hn, args, env, stbl, lang)
     } else if al_truthy(&(xar_adt_ctor_head_p(hn, env, stbl))) {
         let (adt_key, base_key, vmem, tmod) = xar_resolve_adt_var(hn, env, stbl);
         let kw = xar_env_kw(env);

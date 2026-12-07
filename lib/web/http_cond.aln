@@ -12,7 +12,11 @@
     BodyRewrite BodyKeep BodyIdentity BodyReplace BodyReject EtagGen EtagGenStrong EtagGenWeakFast
     CacheDirective CcPublic CcPrivate CcNoCache CcNoStore CcNoTransform CcMustRevalidate CcImmutable
     CcMaxAge CcSMaxAge CcStaleWhileRevalidate CcStaleIfError cache-control-build
-    resp-not-modified resp-precondition-failed header-values headers-drop comma-tokens)
+    resp-not-modified resp-precondition-failed header-values headers-drop comma-tokens
+    RangeSpec RangeFromTo RangeFrom RangeSuffix range-spec-parse range-spec-render
+    RangeOutcome RangeOk RangeNotSatisfiable RangeNone range-resolve range-select
+    if-range-permits-p content-range-value content-range-unsatisfied content-range-parse range-field
+    content-range-unsatisfied-parse)
   (import result :as res)
   (import web.types :as wt)
 
@@ -381,4 +385,101 @@
       (cons (cons "content-type" "text/plain; charset=utf-8")
         (filter-fields (wt/webresp-headers resp) (append (list "cache-control" "set-cookie") (security-fields)) t nil))
       (filter-fields (wt/webresp-trailers resp) (list "cache-control" "set-cookie") t nil)
-      (wt/RespBytes "Precondition Failed") nil)))
+      (wt/RespBytes "Precondition Failed") nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RFC 9110 14.1.2 single byte ranges and 13.1.5 If-Range, shared by static bundles and blob storage
+  ;; ---------------------------------------------------------------------------
+
+  ;; One syntactically valid byte-range-spec, independent of the representation length.
+  (data RangeSpec (RangeFromTo (first i64) (last i64)) (RangeFrom (first i64)) (RangeSuffix (n i64)))
+
+  ;; A range resolved against a representation of known length: satisfiable [start, end], unsatisfiable (416), or
+  ;; ignored (a full 200).
+  (data RangeOutcome (RangeOk (start i64) (end i64)) (RangeNotSatisfiable) (RangeNone))
+
+  ;; Parse the digits of one range bound; any sign, space or overflow is nil.
+  (def- range-num ((s str)) -> (? i64)
+    (wt/parse-nonneg-i64-strict s))
+
+  ;; Parse a Range field holding exactly one "bytes=" range-spec; multi-range, other units, reversed or malformed
+  ;; specs are nil, so the field is ignored and the full representation is served.
+  (def range-spec-parse ((hdr str)) -> (? RangeSpec)
+    (let* ((t0 (wt/trim-ows hdr)) (n (len t0)))
+      (if (or (fx< n 7) (not (equal (wt/ascii-lower (sub t0 0 6)) "bytes=")))
+        nil
+        (let* ((spec (wt/trim-ows (sub t0 6 n))) (dash (bytes-find-byte spec 0 45)))
+          (if (or (fx= (len spec) 0) (fx>= (bytes-find-byte spec 0 44) 0) (fx< dash 0)
+                  (fx>= (bytes-find-byte spec (fx+ dash 1) 45) 0))
+            nil
+            (let ((a (sub spec 0 dash)) (b (sub spec (fx+ dash 1) (len spec))))
+              (cond
+                ((and (fx= (len a) 0) (fx= (len b) 0)) nil)
+                ((fx= (len a) 0) (let ((k (range-num b))) (if (null k) nil (RangeSuffix k))))
+                ((fx= (len b) 0) (let ((st (range-num a))) (if (null st) nil (RangeFrom st))))
+                (t (let ((st (range-num a)) (en (range-num b)))
+                     (if (or (null st) (null en) (fx> st en)) nil (RangeFromTo st en)))))))))))
+
+  ;; Canonical Range field value of a parsed spec (for forwarding to an origin).
+  (def range-spec-render ((r RangeSpec)) -> str
+    (match r
+      ((RangeFromTo a b) (cat "bytes=" (str a) "-" (str b)))
+      ((RangeFrom a) (cat "bytes=" (str a) "-"))
+      ((RangeSuffix k) (cat "bytes=-" (str k)))))
+
+  ;; Resolve a spec against total bytes: the end is clamped to total - 1, a start at or past the end or a zero
+  ;; suffix is unsatisfiable, and a non-zero suffix of an empty representation is ignored (no 206 can express it).
+  (def range-resolve ((r RangeSpec) (total i64)) -> RangeOutcome
+    (match r
+      ((RangeSuffix k)
+       (cond ((fx<= k 0) (RangeNotSatisfiable))
+             ((fx<= total 0) (RangeNone))
+             (t (RangeOk (if (fx>= k total) 0 (fx- total k)) (fx- total 1)))))
+      ((RangeFrom st)
+       (if (or (fx<= total 0) (fx>= st total)) (RangeNotSatisfiable) (RangeOk st (fx- total 1))))
+      ((RangeFromTo st en)
+       (if (or (fx<= total 0) (fx>= st total)) (RangeNotSatisfiable) (RangeOk st (if (fx>= en total) (fx- total 1) en))))))
+
+  ;; The one Range field line of a request, or nil when absent or repeated: RFC 9110 5.3 joins repeated lines into one
+  ;; comma list, which is a multi-range (or malformed) field and is ignored.
+  (def range-field ((lines (list str))) -> (? str)
+    (if (or (null lines) (not (null (cdr lines)))) nil (car lines)))
+
+  ;; True iff s starts with the range unit prefix p (lowercase), matching the unit case-insensitively (RFC 9110 14.1).
+  (def- unit-prefix-p ((s str) (p str)) -> bool
+    (and (fx>= (len s) (len p)) (equal (wt/ascii-lower (sub s 0 (len p))) p)))
+
+  ;; Parse and resolve one Range field value against total bytes.
+  (def range-select ((hdr str) (total i64)) -> RangeOutcome
+    (let ((r (range-spec-parse hdr))) (if (null r) (RangeNone) (range-resolve r total))))
+
+  ;; True iff If-Range permits a partial response: the field is absent, or it is exactly one strong entity-tag that
+  ;; strongly matches etag. A weak, malformed, date-valued or repeated If-Range means the full 200 is sent.
+  (def if-range-permits-p ((lines (list str)) (etag str)) -> bool
+    (or (null lines)
+        (and (null (cdr lines))
+             (let ((want (etag-parse (car lines))) (current (etag-parse etag)))
+               (and (not (null want)) (not (null current)) (etag-strong-eq want current))))))
+
+  ;; Content-Range value of a satisfied range.
+  (def content-range-value ((start i64) (end i64) (total i64)) -> str
+    (cat "bytes " (str start) "-" (str end) "/" (str total)))
+
+  ;; Content-Range value of a 416 response.
+  (def content-range-unsatisfied ((total i64)) -> str
+    (cat "bytes */" (str total)))
+
+  ;; Parse a satisfied Content-Range value "bytes S-E/T" (unit matched case-insensitively) into #(S E T) with
+  ;; S <= E < T, or nil.
+  (def content-range-parse ((v str)) -> (? (tuple i64 i64 i64))
+    (let* ((s (wt/trim-ows v)) (dash (bytes-find-byte s 0 45)) (slash (bytes-find-byte s 0 47)))
+      (if (or (not (unit-prefix-p s "bytes ")) (fx< dash 7) (fx< slash (fx+ dash 2)))
+        nil
+        (let ((a (range-num (sub s 6 dash))) (b (range-num (sub s (fx+ dash 1) slash)))
+              (c (range-num (sub s (fx+ slash 1) (len s)))))
+          (if (or (null a) (null b) (null c) (fx> a b) (fx>= b c)) nil (vec a b c))))))
+
+  ;; Parse an unsatisfied Content-Range value "bytes */T" (unit matched case-insensitively) into T, or nil.
+  (def content-range-unsatisfied-parse ((v str)) -> (? i64)
+    (let ((s (wt/trim-ows v)))
+      (if (unit-prefix-p s "bytes */") (range-num (sub s 8 (len s))) nil))))

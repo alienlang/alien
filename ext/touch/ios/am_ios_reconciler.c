@@ -114,6 +114,8 @@ struct AmIosHost {
   uint32_t dl_head;
   uint32_t dl_count;
   uint64_t next_bind_incarnation;
+  AmBpOp *decoded_ops;
+  uint32_t decoded_ops_cap;
   PendingScroll *pending_scrolls;
   uint32_t pending_scroll_count, pending_scroll_cap;
   bool apply_in_progress, bulk_update_in_progress, deferred_destroy, needs_full_reset;
@@ -677,11 +679,89 @@ static int validate_final(const AmIosHost *host, ShadowTree *t) {
 
 typedef struct {
   uint16_t flags;
-  uint32_t epoch, seq, count;
+  uint32_t epoch, seq, count, frame_run;
   uint64_t next_bind;
+  bool may_have_lazy;
 } PatchHeader;
 
-static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
+static void write_shadow_frame(ShadowNode *n, const AmBpOp *op,
+                               uint32_t number) {
+  n->last_frame = number;
+  n->x = op->x;
+  n->y = op->y;
+  n->w = op->w;
+  n->h = op->h;
+  n->has_frame = true;
+}
+
+/* An ordinary frame on an unstaged, retained node need not copy the whole
+ * node. Journal the live slot while we have only frames and no lazy lists.
+ * Before any non-frame op, fold the run into the overlay so later edits
+ * still see earlier geometry (including if they introduce a lazy list). */
+static int stage_frame(ShadowTree *cand, AmBpOp *op, PatchHeader *h, uint32_t i) {
+  ShadowNode *n;
+  if (cand->base && !h->may_have_lazy) {
+    n = node_local(cand, op->node_id);
+    if (!n) {
+      uint32_t slot = index_get(&cand->base->ids, op->node_id);
+      if (!slot)
+        return AM_ERR_INVALID;
+      if (cand->base->nodes[slot - 1U].kind != AM_VIEW_SCROLL_VIEW) {
+        op->a = slot;
+        if (h->frame_run == h->count)
+          h->frame_run = i;
+        return AM_OK;
+      }
+      n = node_stage(cand, op->node_id);
+    }
+  } else {
+    n = node_stage(cand, op->node_id);
+  }
+  if (!n || n->kind == IOS_NODE_EMPTY)
+    return AM_ERR_INVALID;
+  write_shadow_frame(n, op, i + 1U);
+  if (h->may_have_lazy) {
+    const ShadowNode *parent = node_find_c(cand, n->parent_id);
+    /* Row-only frame updates can invalidate otherwise untouched lists. */
+    if (parent && parent->kind == AM_VIEW_LAZY_LIST)
+      (void)node_stage(cand, parent->node_id);
+  }
+  return AM_OK;
+}
+
+static int flush_frame_run(ShadowTree *cand, const AmBpOp *ops,
+                           uint32_t first, uint32_t end) {
+  for (uint32_t j = first; j < end; ++j) {
+    if (ops[j].a) {
+      ShadowNode *n = node_stage(cand, ops[j].node_id);
+      if (!n)
+        return AM_ERR_OOM;
+      write_shadow_frame(n, &ops[j], j + 1U);
+    }
+  }
+  return AM_OK;
+}
+
+/* The parsed header bounds count before we reserve reusable replay storage. */
+static bool reserve_decoded_ops(AmIosHost *host, uint32_t count) {
+  if (count <= host->decoded_ops_cap)
+    return true;
+  uint32_t cap = host->decoded_ops_cap ? host->decoded_ops_cap : 16U;
+  while (cap < count)
+    cap *= 2U;
+  if ((uint64_t)cap * sizeof(*host->decoded_ops) > SIZE_MAX)
+    return false;
+  AmBpOp *p = ios_realloc(host->decoded_ops, (size_t)cap * sizeof(*p));
+  if (!p)
+    return false;
+  host->decoded_ops = p;
+  host->decoded_ops_cap = cap;
+  return true;
+}
+
+/* For text pairs, reuse the property's otherwise empty `a` field for the
+ * 1-based stage slot. Slots survive growth and same-frame destroy/recreate. */
+static int pass1(AmIosHost *host, const uint8_t *buf, size_t len,
                  PatchHeader *h, ShadowTree *cand) {
   int rc =
       am_ambp_parse_header(buf, len, &h->flags, &h->epoch, &h->seq, &h->count);
@@ -695,6 +775,8 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
   } else if (host->needs_full_reset || h->epoch != host->committed_view_epoch ||
              h->seq != host->committed_frame_seq + 1U)
     return AM_ERR_INVALID;
+  if (!reserve_decoded_ops(host, h->count))
+    return AM_ERR_OOM;
   if (!reset) {
     cand->base = &host->live;
     cand->root_id = host->live.root_id;
@@ -702,16 +784,26 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
     am_memcpy(cand->present, host->live.present,
               (size_t)cand->present_count * sizeof(*cand->present));
   }
+  h->frame_run = h->count;
+  h->may_have_lazy = cand->base && cand->base->lists.count;
   uint64_t next_bind = host->next_bind_incarnation;
   size_t pos = AM_AMBP_HDR_SIZE;
   for (uint32_t i = 0; i < h->count && rc == AM_OK; ++i) {
-    AmBpOp op;
-    rc = am_ambp_next_op_profile(host->profile, buf, len, &pos, &op);
+    AmBpOp *decoded = &host->decoded_ops[i];
+    rc = am_ambp_next_op_profile(host->profile, buf, len, &pos, decoded);
     if (rc != AM_OK)
       break;
+    const AmBpOp op = *decoded;
+    if (op.op != AM_BP_SET_FRAME && h->frame_run != h->count) {
+      rc = flush_frame_run(cand, host->decoded_ops, h->frame_run, i);
+      if (rc != AM_OK)
+        break;
+      h->frame_run = h->count;
+    }
     ShadowNode *n;
     switch (op.op) {
     case AM_BP_CREATE:
+      h->may_have_lazy |= op.a == AM_VIEW_LAZY_LIST;
       rc = tree_create(cand, op.node_id, (uint8_t)op.a, i + 1U);
       break;
     case AM_BP_SET_ROOT:
@@ -729,7 +821,7 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
       break;
     case AM_BP_PRESENT_STACK:
       rc = op.a && !host->ops.present_stack ? AM_IOS_ERR_UNSUPPORTED
-                                           : parse_present(cand, &op);
+                                           : parse_present(cand, decoded);
       break;
     case AM_BP_REMOVE_CHILD:
       rc = remove_child(cand, op.a, op.b);
@@ -745,8 +837,7 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
       break;
     case AM_BP_SET_PROP_I32: {
       const ShadowNode *view = node_find_c(cand, op.node_id);
-      if (!view || !am_profile_prop_i32_admitted(host->profile, op.prop_id) ||
-          !am_prop_i32_valid(op.prop_id, op.i32)) {
+      if (!view) {
         rc = AM_ERR_INVALID;
         break;
       }
@@ -762,6 +853,7 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
           else
             n->field_id = field_id;
         } else {
+          decoded->a = (uint32_t)(n - cand->nodes) + 1U;
           n->saw_text_rev = true;
           n->committed_text_rev = (uint32_t)op.i32;
         }
@@ -784,6 +876,7 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
       if (op.prop_id == AM_PROP_TEXT && view->kind == AM_VIEW_TEXT_FIELD) {
         n = node_stage(cand, op.node_id);
         if (n) {
+          decoded->a = (uint32_t)(n - cand->nodes) + 1U;
           n->saw_text = true;
           n->text = op.str;
           n->text_len = (uint16_t)op.str_len;
@@ -809,8 +902,6 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
     case AM_BP_UNSET_PROP: {
       const ShadowNode *view = node_find_c(cand, op.node_id);
       if (!view ||
-          (!am_profile_prop_i32_admitted(host->profile, op.prop_id) &&
-           !am_profile_prop_str_admitted(host->profile, op.prop_id)) ||
           (view->kind == AM_VIEW_NATIVE && op.prop_id == AM_PROP_NATIVE_KIND) ||
           (view->kind == AM_VIEW_TEXT_FIELD &&
            (op.prop_id == AM_PROP_TEXT || op.prop_id == AM_PROP_TEXT_REV ||
@@ -845,26 +936,9 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
         n->last_scroll_sample_seq = 0;
       }
       break;
-    case AM_BP_SET_FRAME: {
-      n = node_stage(cand, op.node_id);
-      if (!n || op.x < AM_Q4_COORD_MIN || op.x > AM_Q4_COORD_MAX ||
-          op.y < AM_Q4_COORD_MIN || op.y > AM_Q4_COORD_MAX ||
-          op.w > AM_Q4_COORD_MAX || op.h > AM_Q4_COORD_MAX) {
-        rc = AM_ERR_INVALID;
-        break;
-      }
-      n->last_frame = i + 1U;
-      n->x = op.x;
-      n->y = op.y;
-      n->w = op.w;
-      n->h = op.h;
-      n->has_frame = true;
-      const ShadowNode *parent = node_find_c(cand, n->parent_id);
-      /* Row-only frame updates can invalidate otherwise untouched lists. */
-      if (parent && parent->kind == AM_VIEW_LAZY_LIST)
-        (void)node_stage(cand, parent->node_id);
+    case AM_BP_SET_FRAME:
+      rc = stage_frame(cand, decoded, h, i);
       break;
-    }
     case AM_BP_LIST_WINDOW: {
       n = node_stage(cand, op.node_id);
       if (!n || n->kind != AM_VIEW_LAZY_LIST || host->ops.list_window == NULL) {
@@ -875,19 +949,8 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
         rc = AM_ERR_INVALID;
         break;
       }
-      /* Range-check every geometry field BEFORE deriving the logical base:
-       * the raw wire origin/content_h are arbitrary int64 values, and
-       * validate_final() only runs after this op has been folded in. These
-       * are the same exact-equality and bound rules validate_final()
-       * enforces on the final shadow (R15 H-2). */
-      if (op.total > AM_MAX_LAZY_TOTAL || op.item_h < AM_LAZY_ITEM_H_MIN ||
-          op.item_h > AM_LAZY_ITEM_H_MAX || op.first > op.end ||
-          op.end > op.total || op.end - op.first > AM_MAX_LAZY_ROWS ||
-          op.content_h != (int64_t)op.total * op.item_h ||
-          op.origin != (int64_t)op.first * op.item_h) {
-        rc = AM_ERR_INVALID;
-        break;
-      }
+      /* The decoder already checked the geometry and exact origin/content
+       * height before we use them to derive the logical base (R15 H-2). */
       bool provenance_reset =
           reset || n->list.list_id == 0U || n->list.scroll_gen != op.scroll_gen ||
           n->list.jump_seq != op.jump_seq;
@@ -968,7 +1031,8 @@ static int project_frame(AmIosHost *host, const ShadowNode *n,
 
 /* Project only surviving incarnations. A window always precedes the scroll
  * it supplies the physical base for, even when the wire ops were reordered. */
-static int pass2_deferred(AmIosHost *host, const ShadowTree *cand) {
+static int pass2_deferred(AmIosHost *host, const ShadowTree *cand,
+                          bool may_have_lazy) {
   int rc = AM_OK;
   for (uint32_t i = 0; i < cand->count && rc == AM_OK; ++i) {
     const ShadowNode *n = &cand->nodes[i];
@@ -995,7 +1059,8 @@ static int pass2_deferred(AmIosHost *host, const ShadowTree *cand) {
       rc = callback_result(host, host->ops.scroll_to(
           host->ops_ctx, n->node_id, n->scroll_target_y_q4, n->scroll_jump_seq,
           n->list.bind_incarnation, n->scroll_restore));
-    if (rc != AM_OK || !n->has_frame || (!n->last_frame && !n->reparented))
+    if (rc != AM_OK || !may_have_lazy || !n->has_frame ||
+        (!n->last_frame && !n->reparented))
       continue;
     const ShadowNode *parent = node_find_c(cand, n->parent_id);
     if (parent && parent->kind == AM_VIEW_LAZY_LIST) {
@@ -1012,21 +1077,17 @@ static int pass2_deferred(AmIosHost *host, const ShadowTree *cand) {
   return rc;
 }
 
-static int pass2(AmIosHost *host, const PatchHeader *h, const ShadowTree *cand,
-                 const uint8_t *buf, size_t len) {
+/* Replay only after Pass 1 validated the full buffer. String slices borrow
+ * the caller's patch bytes until this synchronous replay completes. */
+static int pass2(AmIosHost *host, const PatchHeader *h, const ShadowTree *cand) {
   int rc = AM_OK;
   if ((h->flags & AMBP_FLAG_FULL_RESET) != 0U) {
     rc = callback_result(host, host->ops.reset_all(host->ops_ctx));
     if (rc != AM_OK)
       return rc;
   }
-  size_t pos = AM_AMBP_HDR_SIZE;
   for (uint32_t i = 0; i < h->count && rc == AM_OK; ++i) {
-    AmBpOp op;
-    if (am_ambp_next_op_profile(host->profile, buf, len, &pos, &op) != AM_OK) {
-      rc = AM_IOS_ERR_HOST_APPLY;
-      break;
-    }
+    const AmBpOp op = host->decoded_ops[i];
     switch (op.op) {
     case AM_BP_CREATE:
       rc = host->ops.create_view(host->ops_ctx, op.node_id, (AmViewKind)op.a);
@@ -1052,10 +1113,10 @@ static int pass2(AmIosHost *host, const PatchHeader *h, const ShadowTree *cand,
       break;
     case AM_BP_SET_PROP_I32:
     case AM_BP_SET_PROP_STR: {
-      if (op.prop_id == AM_PROP_TEXT || op.prop_id == AM_PROP_TEXT_REV) {
-        const ShadowNode *n = node_find_c(cand, op.node_id);
-        if (n && n->kind == AM_VIEW_TEXT_FIELD && i + 1U > n->last_create)
-          break; /* Send the surviving text and revision together. */
+      if (op.a) {
+        const ShadowNode *n = &cand->nodes[op.a - 1U];
+        if (n->kind == AM_VIEW_TEXT_FIELD && i + 1U > n->last_create)
+          break; /* Defer only the surviving incarnation's text pair. */
       }
       rc = op.op == AM_BP_SET_PROP_I32
                ? host->ops.set_prop_i32(host->ops_ctx, op.node_id, op.prop_id, op.i32)
@@ -1096,9 +1157,9 @@ static int pass2(AmIosHost *host, const PatchHeader *h, const ShadowTree *cand,
     }
     rc = callback_result(host, rc);
   }
-  if (rc == AM_OK && pos == len)
-    rc = pass2_deferred(host, cand);
-  if (rc == AM_OK && pos == len && cand->owns_present) {
+  if (rc == AM_OK)
+    rc = pass2_deferred(host, cand, h->may_have_lazy);
+  if (rc == AM_OK && cand->owns_present) {
     AmIosPresentation entries[AM_IOS_MAX_PRESENT_DEPTH];
     for (uint32_t i = 0; i < cand->present_count; ++i) {
       entries[i].screen_id = cand->present[i].screen_id;
@@ -1113,7 +1174,7 @@ static int pass2(AmIosHost *host, const PatchHeader *h, const ShadowTree *cand,
              : (cand->present_count == 0U ? AM_OK : AM_IOS_ERR_UNSUPPORTED);
     rc = callback_result(host, rc);
   }
-  return (rc == AM_OK && pos == len) ? AM_OK : AM_IOS_ERR_HOST_APPLY;
+  return rc == AM_OK ? AM_OK : AM_IOS_ERR_HOST_APPLY;
 }
 
 static int measure_once(AmIosHost *host, const AmMeasureEnvelope *m,
@@ -1184,6 +1245,7 @@ static void destroy_now(AmIosHost *h) {
   tree_clear(&h->stage);
   tree_clear(&h->live);
   ios_free(h->pending_scrolls);
+  ios_free(h->decoded_ops);
   if (h->app)
     am_app_destroy(h->app);
   ios_free(h);
@@ -1361,7 +1423,7 @@ static int apply_patch_locked(AmIosHost *h, const AmPatchEnvelope *e,
   /* A failed native attempt may already have exposed these incarnations to
    * callbacks. Never hand them out again, even on a reset retry. */
   h->next_bind_incarnation = ph.next_bind;
-  rc = pass2(h, &ph, cand, e->patch_bytes, e->patch_len);
+  rc = pass2(h, &ph, cand);
   if (rc == AM_OK && e->measure_env_gen != 0U &&
       e->measure_env_gen != h->measure_env_gen)
     rc = AM_ERR_STALE;
@@ -1387,6 +1449,13 @@ static int apply_patch_locked(AmIosHost *h, const AmPatchEnvelope *e,
       if (slot != UINT32_MAX &&
           (explicit_jump || n->list.jump_seq > h->pending_scrolls[slot].sent_jump_seq))
         pending_remove(h, slot);
+    }
+    /* The final journal run has no later edits that could stage or erase
+     * these slots. Commit geometry before stage_publish can compact them. */
+    for (uint32_t i = ph.frame_run; i < ph.count; ++i) {
+      const AmBpOp *op = &h->decoded_ops[i];
+      if (op->a)
+        write_shadow_frame(&h->live.nodes[op->a - 1U], op, i + 1U);
     }
     stage_publish(&h->live, cand);
     h->committed_view_epoch = ph.epoch;

@@ -2198,6 +2198,8 @@
          (equal hn "with-arena") (equal hn "cond") (equal hn "case")
          (equal hn "match") (equal hn "recv-match") (equal hn "setq") (equal hn "while"))
      (xar-cpp-render-iife expr env stbl))
+    ((xar-t21a-call-p hn env stbl)
+     (xar-t21a-cpp-call hn args env stbl))
     ((xar-adt-ctor-head-p hn env stbl)
      (xar-cpp-render-adt-lit hn args env stbl))
     (t

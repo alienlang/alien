@@ -2036,7 +2036,9 @@ func xaoTypeExprSymStep(expr any, intarg any, subst any, visiting any, depth any
 			}
 		}
 	} else if ((alLen(s) >= 1) && (alAt(s, 0) == 33)) {
-		if ((intarg == nil) && (alLen(s) > 1) && alTruthy(xaoTypeFbipBaseP(alSub(s, 1, alLen(s))))) {
+		if ((intarg == nil) &&
+			(((alLen(s) > 1) && alTruthy(xaoTypeFbipBaseP(alSub(s, 1, alLen(s))))) ||
+				alTruthy(xaoT21aBangNewtypeP(s, curAl)))) {
 			return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
 		} else if (alEq(intarg, alSym("uarg")) && alTruthy(xaoValidFnEffSpecCtxP(expr, epset, subst, depth))) {
 			return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases)
@@ -2659,6 +2661,20 @@ func xaoCollectTypeDeclsLoop(forms any, aliases any, decls any, seen any) any {
 						)
 					}
 				}
+			} else if alEq(hd, alSym("newtype")) {
+				nr := xaoT21aCollectEntry(f, seen)
+				if (alAt(nr, 0) == nil) {
+					return []any{nil, aliases, nil, seen}
+				} else {
+					nm := alAt(nr, 1)
+					ent := alAt(nr, 2)
+					return xaoCollectTypeDeclsLoop(
+						alTail(forms),
+						alPut(aliases, nm, ent),
+						alCons(alCons(nm, ent), decls),
+						alPut(seen, nm, true),
+					)
+				}
 			} else if alEq(hd, alSym("data")) {
 				if (!(alTruthy(xaoProperListP(f)) &&
 					(xaoProperListLen(f) >= 2) &&
@@ -2726,6 +2742,12 @@ func xaoValidateTypeDeclsLoop(decls any, aliases any, seenVars any) bool {
 				true,
 				aliases,
 			)) {
+				return xaoValidateTypeDeclsLoop(alTail(decls), aliases, seenVars)
+			} else {
+				panic("non-exhaustive")
+			}
+		} else if alEq(alAt(entry, 3), alSym("newtype")) {
+			if alTruthy(xaoT21aValidateBase(alAt(entry, 2), tpset, epset, aliases)) {
 				return xaoValidateTypeDeclsLoop(alTail(decls), aliases, seenVars)
 			} else {
 				panic("non-exhaustive")
@@ -4276,7 +4298,9 @@ func xaoCtorsAddEntry(k string, ent any, aliases any, ctors any) any {
 		raw := alAt(ent, 2)
 		kind := alAt(ent, 3)
 		defAl := func() any { if ((alLen(ent) > 4) && (!(alAt(ent, 4) == nil))) { return alAt(ent, 4) }; return aliases }()
-		if alEq(kind, alSym("struct")) {
+		if alEq(kind, alSym("newtype")) {
+			return ctors
+		} else if alEq(kind, alSym("struct")) {
 			psets := xaoSplitParamSetsLoop(tparams, map[any]any{}, map[any]any{})
 			fields := xaoExtractStructFieldsWithAliases(raw, alHead(psets), defAl)
 			ftys := xaoExtractFieldTypes(fields, nil)

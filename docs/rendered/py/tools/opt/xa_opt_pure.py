@@ -1663,8 +1663,8 @@ def xao_type_expr_sym_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
                 ), tpset, epset, allow_user, aliases)
     elif ((al_len(s) >= 1) and al_num_eq(al_at(s, 0), 33)):
         if ((intarg is None) and
-            (al_len(s) > 1) and
-            al_truthy(xao_type_fbip_base_p(al_sub(s, 1, al_len(s))))):
+            (((al_len(s) > 1) and al_truthy(xao_type_fbip_base_p(al_sub(s, 1, al_len(s))))) or
+                al_truthy(xao_t21a_bang_newtype_p(s, cur_al)))):
             return xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
         elif (al_eq(intarg, sym("uarg")) and
             al_truthy(xao_valid_fn_eff_spec_ctx_p(expr, epset, subst, depth))):
@@ -2051,6 +2051,14 @@ def xao_collect_type_decls_loop(forms, aliases, decls, seen):
                         return [None, aliases, None, seen]
                     else:
                         return xao_collect_type_decls_loop(tail(forms), map_put(aliases, name, ent), cons(cons(name, ent), decls), map_put(seen, name, True))
+            elif al_eq(hd, sym("newtype")):
+                nr = xao_t21a_collect_entry(f, seen)
+                if (al_at(nr, 0) is None):
+                    return [None, aliases, None, seen]
+                else:
+                    nm = al_at(nr, 1)
+                    ent = al_at(nr, 2)
+                    return xao_collect_type_decls_loop(tail(forms), map_put(aliases, nm, ent), cons(cons(nm, ent), decls), map_put(seen, nm, True))
             elif al_eq(hd, sym("data")):
                 if (not (al_truthy(xao_proper_list_p(f)) and
                     (xao_proper_list_len(f) >= 2) and
@@ -2098,6 +2106,11 @@ def xao_validate_type_decls_loop(decls, aliases, seen_vars) -> bool:
         epset = tail(psets)
         if al_eq(al_at(entry, 0), sym("alias")):
             if al_truthy(xao_type_expr_loop_eff_ctx([[al_at(entry, 2), None, None, map_put({}, k, True), 0, None]], tpset, epset, True, aliases)):
+                return xao_validate_type_decls_loop(tail(decls), aliases, seen_vars)
+            else:
+                return None
+        elif al_eq(al_at(entry, 3), sym("newtype")):
+            if al_truthy(xao_t21a_validate_base(al_at(entry, 2), tpset, epset, aliases)):
                 return xao_validate_type_decls_loop(tail(decls), aliases, seen_vars)
             else:
                 return None
@@ -3486,7 +3499,9 @@ def xao_ctors_add_entry(k: str, ent, aliases, ctors):
         raw = al_at(ent, 2)
         kind = al_at(ent, 3)
         def_al = (al_at(ent, 4) if ((al_len(ent) > 4) and (not (al_at(ent, 4) is None))) else aliases)
-        if al_eq(kind, sym("struct")):
+        if al_eq(kind, sym("newtype")):
+            return ctors
+        elif al_eq(kind, sym("struct")):
             psets = xao_split_param_sets_loop(tparams, {}, {})
             fields = xao_extract_struct_fields_with_aliases(raw, head(psets), def_al)
             ftys = xao_extract_field_types(fields, None)

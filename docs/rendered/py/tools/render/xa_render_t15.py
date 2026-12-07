@@ -1594,6 +1594,7 @@ def xar_t15_walk_form(f, st):
         return xar_t15_walk_type_decl(f)
     elif (al_truthy(xar_trait_form_p(f)) or
         al_equal(h, "export") or
+        al_equal(h, "newtype") or
         al_equal(h, "defmacro") or
         al_truthy(xar_str_eq2(h, "defextern", "defvar"))):
         return f

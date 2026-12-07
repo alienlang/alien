@@ -1559,6 +1559,14 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
         'pack-dyn' -> xae_t18b_eval_pack_dyn_d(Args, Lenv, Genv, D);
         '__xae_b_tcon_chk' -> xae_eval_trait_check_form(Args, Lenv, Genv);
         '__xae_b_ref_all' -> xae_t12e_eval_ref_all_d(Args, Lenv, Genv, D);
+        '__xae_b_nt_ok_p' -> xae_t21a_eval_nt_ok_p(Args, Lenv, Genv, D);
+        newtype -> case (al_truthy(xae_lenv_find(Hd, Lenv)) orelse maps:is_key(Hd, xae_genv_bindings(Genv))) of
+            true -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D);
+            false -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                true -> xae_raise("newtype: a newtype declaration is only allowed at top level or directly inside a module");
+                false -> xae_eval_nontop_decl_d(Hd, Args, Lenv, Genv, D)
+            end
+        end;
         match -> xae_eval_match_d(Args, Lenv, Genv, D);
         'recv-match' -> xae_eval_recv_match_d(Args, Lenv, Genv, D);
         AlCase_6 when AlCase_6 =:= 'if-some'; AlCase_6 =:= 'when-some' -> xae_t18_eval_some_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
@@ -1841,6 +1849,7 @@ xae_thread_bad_head_p(Hn) ->
         (Hn =:= "struct") orelse
         (Hn =:= "defstruct") orelse
         (Hn =:= "data") orelse
+        (Hn =:= "newtype") orelse
         (Hn =:= "module") orelse
         (Hn =:= "trait") orelse
         (Hn =:= "impl") orelse

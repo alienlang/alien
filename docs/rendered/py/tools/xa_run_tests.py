@@ -1508,6 +1508,7 @@ def xrt_compiler_modules():
         "src/xa_be_wasm_isel.aln",
         "src/xa_comp_mac.aln",
         "src/xa_comp_mac_struct.aln",
+        "src/xa_comp_newtype.aln",
         "src/xa_comp_mac_match.aln",
         "src/xa_comp_mpat.aln",
         "src/xa_comp_mac_expand.aln",
@@ -1528,6 +1529,7 @@ def xrt_compiler_modules():
         "src/xa_comp_types_apply.aln",
         "src/xa_comp_types_chk.aln",
         "src/xa_comp_types_strict.aln",
+        "src/xa_comp_nt_erase.aln",
         "src/xa_comp_o2.aln",
         "src/xa_comp_o2_rewrite.aln",
         "src/xa_comp_o2_fbip.aln",
@@ -2459,7 +2461,66 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             "p13sds",
             xrt_aln_script(repo, "tests/compiler/p13_slp_divsqrt_test.aln", None),
             env_s
-        ])
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "r16-f64vec-raw-entries", "", [
+            repo,
+            need_cd,
+            "r16fre",
+            xrt_aln_script(repo, "tests/compiler/r16_f64vec_raw_entries_airl_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p13-simd-lane-emul", "", [
+            repo,
+            need_cd,
+            "p13sle",
+            xrt_aln_script(repo, "tests/compiler/p13_simd_lane_emul_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "mt6-licm-remat", "", [
+            repo,
+            need_cd,
+            "mt6lr",
+            xrt_aln_script(repo, "tests/compiler/mt6_licm_remat_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p8-struct-inline", "", [
+            repo,
+            need_cd,
+            "p8si",
+            xrt_aln_script(repo, "tests/compiler/p8_struct_inline_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p9-sroa-inline", "", [repo, need_cd, "p9si", xrt_aln_script(repo, "tests/compiler/p9_sroa_inline_test.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "r16-fbip-if-join-airl", "", [
+            repo,
+            need_cd,
+            "r16fbip",
+            xrt_aln_script(repo, "tests/compiler/r16_fbip_if_join_airl_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "t14-vecn-bce-airl", "", [
+            repo,
+            need_cd,
+            "t14bce",
+            xrt_aln_script(repo, "tests/compiler/t14_vecn_bce_airl_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "t18c-fbip-join-airl", "", [
+            repo,
+            need_cd,
+            "t18cfb",
+            xrt_aln_script(repo, "tests/compiler/t18c_fbip_join_airl_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "t21c-bce-airl", "", [
+            repo,
+            need_cd,
+            "t21cbce",
+            xrt_aln_script(repo, "tests/compiler/t21c_bce_airl_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p8-loop-opt", "", [repo, need_cd, "p8lo", xrt_aln_script(repo, "tests/compiler/p8_loop_opt_test.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "p9-loop-v2", "", [repo, need_cd, "p9lv2", xrt_aln_script(repo, "tests/compiler/p9_loop_v2_test.aln", None), env_s])
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.

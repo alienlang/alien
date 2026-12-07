@@ -297,8 +297,8 @@ export function xatCheckP17b(cliBin: unknown, comp: unknown, td: unknown): unkno
             cliBin("--verify", "--file", lpVok, "--json"),
             "\"ok\":true"(
               "\"stage\":\"verify\"",
-              "\"contracts\":1",
-              "\"theorems\":1",
+              "\"contracts\":1,",
+              "\"theorems\":1,",
               "\"sorry\":0",
               "\"lean_exit\":0"
             ),
@@ -3910,6 +3910,7 @@ export function xatRunPhase21Body(dm: unknown, cfg: unknown, td: unknown): unkno
         xatP21ThreadRun(dm, comp, evalBin, td),
         xatP21FmtCliRun((cfg.get("cli") ?? null), td),
         xatP21DefmacroRun(dm, cfg, td),
+        xatT21aRun(cfg, td),
         xatP21SeedCheck(bp1)
       ]
     )

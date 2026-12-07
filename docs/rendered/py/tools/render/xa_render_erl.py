@@ -2816,6 +2816,7 @@ def xar_erl_render_collection_call(hn: str, args, n: int, env, stbl, lvl: int, k
             "u8-vec-make"
         ),
         "al_vec_sum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"),
+        (xar_t21a_erl_call_p(hn, env, stbl))(xar_t21a_erl_call(hn, args, env, stbl)),
         (xar_adt_ctor_head_p(hn, env, stbl))(
             (
                 lambda _ak, _bk, vmem, _tm:

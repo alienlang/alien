@@ -776,8 +776,8 @@ func xaAirH2lPropMultiPred(blocks any, nb any, sc any, kindMap any) any {
 }
 
 // Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
-// `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that
-// can read `f64-unbox-map` directly.
+// `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append), `'bin` or the
+// `f64-vec-axpy` / `f64-vec-scale` scalar kinds of `xa-air-h2l-f64v-sc-site`) that can read `f64-unbox-map` directly.
 func xaAirH2lIsF64ConsumerOpP(op any, args any, dsts any, attrs any, valtbl any) any {
 	if (alEqual(op, "h.f64.unbox") &&
 		(xaListLen(args) == 1) &&
@@ -807,6 +807,8 @@ func xaAirH2lIsF64ConsumerOpP(op any, args any, dsts any, attrs any, valtbl any)
 			return alSym("f64-set")
 		} else if (!(ca == nil)) {
 			return nil
+		} else if (!(xaAirH2lF64vScSite(cname, args, nth(0, alHead(dsts)), valtbl) == nil)) {
+			return alHead(xaAirH2lF64vScSite(cname, args, nth(0, alHead(dsts)), valtbl))
 		} else if (alEqual(cname, "rt_b_f64_sqrt") &&
 			(xaListLen(args) == 2) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
@@ -1091,6 +1093,20 @@ func xaAirH2lScanF64UsesInsts(insts any, i any, n any, b any, valtbl any, subst 
 			} else if alEq(ckind, alSym("f64-push")) {
 				mb1 := xaAirH2lMarkVarsStk([]any{nth(1, origArgs)}, subst, mustBox)
 				return xaAirH2lMarkF64Arg(nth(2, args), nth(2, origArgs), b, nil, nil, nil, defBlk, kmap, pbox, mb1)
+			} else if (alEq(ckind, alSym("f64-sc1")) || alEq(ckind, alSym("f64-sc2"))) {
+				si := xaAirH2lF64vScIdx(ckind)
+				return xaAirH2lMarkF64Arg(
+					nth(si, args),
+					nth(si, origArgs),
+					b,
+					nil,
+					nil,
+					nil,
+					defBlk,
+					kmap,
+					pbox,
+					xaAirH2lMarkVarsStk(xaAirH2lF64vScRest(ckind, origArgs), subst, mustBox),
+				)
 			} else if alEq(ckind, alSym("bin")) {
 				mb1 := xaAirH2lMarkF64Arg(
 					nth(1, args),
@@ -1546,6 +1562,8 @@ func xaAirH2lFpScanInsts(insts any, i any, n any, subst any, valtbl any, cands a
 				return bad
 			} else if alEq(ck, alSym("f64-set")) {
 				return xaAirH2lFpBadOps([]any{nth(1, args), nth(2, args)}, cands, bad)
+			} else if (alEq(ck, alSym("f64-sc1")) || alEq(ck, alSym("f64-sc2"))) {
+				return xaAirH2lFpBadOps(xaAirH2lF64vScRest(ck, args), cands, bad)
 			} else if alEq(ck, alSym("bin")) {
 				return xaAirH2lFpBinOpnd(
 					nth(2, args),

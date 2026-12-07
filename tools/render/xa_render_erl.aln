@@ -2097,6 +2097,8 @@
     ("al_vec" 1 "i64-vec-from-list" "f64-vec-from-list" "f32-vec-from-list" "i32-vec-from-list" "u8-vec-from-list")
     (("al_vec(lists:duplicate(" "))") 2 "vec-make" "i64-vec-make" "f64-vec-make" "f32-vec-make" "i32-vec-make" "u8-vec-make")
     ("al_vec_sum" 1 "i64-vec-sum" "f64-vec-sum" "f32-vec-sum" "i32-vec-sum" "u8-vec-sum")
+    ((xar-t21a-erl-call-p hn env stbl)
+     (xar-t21a-erl-call hn args env stbl))
     ;; ADT constructors -> tagged tuples {none}, {some, Val}
     ((xar-adt-ctor-head-p hn env stbl)
      (bind (_ak _bk vmem _tm) (xar-resolve-adt-var hn env stbl)

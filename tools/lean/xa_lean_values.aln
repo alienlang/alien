@@ -1831,7 +1831,9 @@
                         "  | _ => AVal.nil\n"))))
          (gpred (xal-struct-guard-pred sn srec))
          (fdefs (xal-struct-acc-fns sn gpred fields ftypes allow-big tenv-s 1 nil)))
-    (cat sdef mk-def p-def fdefs "\n")))
+    (if (xal-t21a-nt-srec-p srec)
+      (cat sdef (xal-t21a-emit-nt-aval srec smap dmap))
+      (cat sdef mk-def p-def fdefs "\n"))))
 
 ;; Formats an ADT variant's fields as Lean `(field : Type)` ctor params, renaming a binder that spells a type
 ;; parameter (it would capture it in the result type, e.g. `(Err (err err))`; fields are positional).

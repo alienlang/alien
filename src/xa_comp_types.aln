@@ -609,6 +609,7 @@
      (xa-typ-cont 0 kstk state))
     ((equal hn0 "__xa_future")
      (xa-typ-cont "future" kstk state))
+    ((xa-nt-cast-head-p hn0) (xa-typ-cont (xa-nt-cast-code args (nth 2 state)) kstk state))
     ((not (null (xa-sb-has-p hn0 env))) (xa-typ-cont 0 kstk state))
     ((xa-sb-has-p hn0 (nth 5 state))
      (let* ((fhit (xa-sb-get-val hn0 (nth 1 state)))
@@ -1482,7 +1483,8 @@
 ;; Bidirectional call-site checker validating return compatibility, callee/builtin argument types, and
 ;; recursively checking arguments.
 (def xa-typ-chk-call (hn args expr env exp rem state)
-  (let* ((ok1 (if (equal exp 0) t (xa-typ-chk-ret expr env exp state)))
+  (let* ((_nt (xa-nt-chk-mono-call hn args expr env exp state))
+         (ok1 (if (equal exp 0) t (xa-typ-chk-ret expr env exp state)))
          (ok2
            (if (null (xa-sb-has-p hn env))
              (let ((fhit (xa-sb-get-val hn (nth 1 state))))
@@ -1552,7 +1554,7 @@
            (env (nth 1 item))
            (exp (nth 2 item)))
       (if (null (pairp expr))
-        (if (or (equal exp 0) (xa-typ-chk-ret expr env exp state))
+        (if (and (xa-nt-chk-sym-val expr env (nth 2 state)) (or (equal exp 0) (xa-typ-chk-ret expr env exp state)))
           (xa-typ-chk-loop rem state)
           nil)
         (let* ((hd (car expr))
@@ -1614,7 +1616,7 @@
                              (cond
                                ((pairp (cdr args))
                                 (xa-typ-chk-case-cls (cdr args)
-                                  (xa-sym-case-exh-mono (car args) (cdr args) env state) env exp s1))
+                                  (xa-nt-chk-case-mono (car args) (cdr args) env state (xa-sym-case-exh-mono (car args) (cdr args) env state)) env exp s1))
                                ((equal exp 0) s1)
                                (t (cons (list nil env exp) s1)))))
                       (xa-typ-chk-loop s2 state)))
@@ -1974,9 +1976,10 @@
 ;; Primitive or declared type a bare type symbol names in the generic pass. A `num` or `number` the program
 ;; declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
 (def xa-gtyp-sym-type (low st0)
-  (if (and (xa-num-prim-name-p low) (xa-tdecl-any-p low st0))
-    (cat "struct:" low)
-    (xa-norm-sym-type low)))
+  (cond
+    ((not (null (xa-nt-code-of-raw (sym low) st0))) (xa-nt-norm-code (sym low) st0))
+    ((and (xa-num-prim-name-p low) (xa-tdecl-any-p low st0)) (cat "struct:" low))
+    (t (xa-norm-sym-type low))))
 
 ;; Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
 ;; `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string).
@@ -1996,6 +1999,7 @@
        (if (equal vk "vec")
          (xa-gtyp-raw-eval (nth 1 pr) tmap st0 (cons (list 10 vk vn) kstk))
          (xa-gtyp-raw-cont (xa-gtyp-mk-vn vk (xa-vecn-packed-elem vk) vn) tmap st0 kstk))))
+    ((or (xa-nt-ntu-p rawt) (xa-nt-ntb-p rawt)) (xa-gtyp-raw-eval (nth 1 rawt) tmap st0 kstk))
     ((xa-bor-type-p rawt) (xa-gtyp-raw-eval (xa-bor-erase rawt) tmap st0 kstk))
     ((xa-rec-type-p rawt) (xa-gtrec-raw-start rawt tmap st0 kstk))
     ((xa-type-is-unique-p rawt)
@@ -2384,6 +2388,7 @@
         ((null d) (xa-gtyp-fmt-cont-n "any" subst kstk n1))
         ((equal d "__het__") (xa-gtyp-fmt-cont-n "mixed" subst kstk n1))
         ((equal d "__err__") (xa-gtyp-fmt-cont-n "?" subst kstk n1))
+        ((xa-nt-code-p d) (xa-gtyp-fmt-cont-n (xa-nt-code-name d) subst kstk n1))
         ((stringp d) (xa-gtyp-fmt-cont-n (if (xa-sym-lit-p d) (xa-sym-disp d) d) subst kstk n1))
         ((and (pairp d) (equal (car d) "uv")) (xa-gtyp-fmt-cont-n "?" subst kstk n1))
         ((and (pairp d) (equal (car d) "tp"))

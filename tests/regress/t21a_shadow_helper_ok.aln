@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; A local binding named like a helper is a call of that binding, never rewritten.
+(newtype UserId i64)
+(def main () (let ((userid-val (lambda (x) (* x 10)))) (funcall userid-val 4)))

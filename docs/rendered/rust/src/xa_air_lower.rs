@@ -3705,7 +3705,9 @@ pub fn xa_air_l_sacc_copy(v: Val, nv: Val, st: Val) -> Val {
 }
 
 /// Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable
-/// (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact).
+/// (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact). The refinement is the same
+/// object, so it inherits the variable's ownership and known-struct facts (`xa-air-l-s1-km-copy`): a raw f64/i64 struct
+/// parameter its own body-wrapping guard refines keeps its unchecked, unboxed field reads.
 pub fn xa_air_l_apply_refine(bname: Val, ref_info: Val, env: Val, st: Val) -> Val {
     if ((!ref_info.is_none()) && (bname == nth(0, ref_info))) {
         let sym_2 = nth(1, ref_info);
@@ -3717,7 +3719,7 @@ pub fn xa_air_l_apply_refine(bname: Val, ref_info: Val, env: Val, st: Val) -> Va
         ], st);
         cons(
             xa_sb_put(sym_2, head(rr), env),
-            xa_air_l_refine_own_copy(sym_2, orig_v, head(rr), xa_air_l_sacc_copy(orig_v, head(rr), tail(rr)))
+            xa_air_l_refine_own_copy(sym_2, orig_v, head(rr), xa_air_l_s1_km_copy(orig_v, head(rr), tail(rr)))
         )
     } else {
         cons(env, st)

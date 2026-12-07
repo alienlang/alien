@@ -1129,8 +1129,8 @@ function xaModRwTypeList(xs, tpset, env, kstk) {
 function xaModRwTypeEval(texpr, tpset, env, kstk) {
   if (symbolp(texpr)) {
     const s = al_str(texpr);
-    if (((al_len(s) > 0n) && al_equal(al_at(s, 0n), 33n))) {
-      return xaModRwTypeCont(texpr, tpset, env, kstk);
+    if (((al_len(s) > 1n) && (al_equal(al_at(s, 0n), 33n) || al_equal(al_at(s, 0n), 38n)))) {
+      return xaModRwTypeCont(xaNtModRwPrefixed(texpr, tpset, env), tpset, env, kstk);
     } else {
       return xaModRwTypeCont(xaModRwSym(texpr, tpset, true, env), tpset, env, kstk);
     }

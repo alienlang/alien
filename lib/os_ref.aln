@@ -70,27 +70,11 @@
   (def ref-limit ((st (map str any)) (key str)) -> i64
     (get (get st "limits") key))
 
-  ;; Append a bounded audit line (64 entries, 256 bytes each), copying a full ring only once.
+  ;; Append a bounded audit line (64 entries, 256 bytes each). A full ring (or an oversized legacy one) drops its
+  ;; oldest line; the builtin `vec-tail` / `vec-push` block copies beat a 64-element vector literal (5x on Wasm32).
   (def ref-audit ((st (map str any)) (line str)) -> (map str any)
-    (let* ((a (get st "audit")) (n (len a)) (l (cat "[t=" (str (get st "tick")) "] " (s/trunc line 230 "..."))))
-      (put st "audit" (cond ((fx< n 64) (y/os-vec-push a l))
-                            ((fx= n 64) (ring-shift-64 a l))
-                            (t (copy-shifted a 0 (fx- n 1) (vec-make n l)))))))
-
-  ;; Expand to `(vec (at a 1) ... (at a 63) l)`: a full 64-line ring shifted by one with `l` appended, built
-  ;; as one vector literal (about 2.6x faster than the element-wise affine copy on the steady-state path).
-  (defmacro ring-shift-64 (a l)
-    `(vec ,@(ring-refs a 1 nil) ,l))
-
-  ;; Macro helper: the `(at a i)` forms for `i` in `[i, 64)`, in order.
-  (def- ring-refs ((a any) (i i64) (acc (list any))) -> (list any)
-    (if (fx>= i 64) (reverse acc) (ring-refs a (fx+ i 1) (cons (list 'at a i) acc))))
-
-  ;; Copy the shifted suffix into a fresh affine destination, leaving any final fill value alone.
-  (def- copy-shifted ((src (vec any)) (i i64) (n i64) (dst (!vec any))) -> (!vec any)
-    (if (fx>= i n) dst
-      (let (((next (!vec any)) (put dst i (at src (fx+ i 1)))))
-        (copy-shifted src (fx+ i 1) n next))))
+    (let ((a (get st "audit")) (l (cat "[t=" (str (get st "tick")) "] " (s/trunc line 230 "..."))))
+      (put st "audit" (if (fx< (len a) 64) (vec-push a l) (vec-push (vec-tail a) l)))))
 
   ;; Copy a vector without its first element.
   (def ref-vec-drop-first ((xs (vec any))) -> (vec any)
@@ -285,14 +269,17 @@
           (ref-mint-defaults st (cdr rows) (fx+ i 1) only)
           (let* ((obj (ref-obj st (get r "obj")))
                  (skip (or (and (not (equal only ""))
-                                (or (eq (get obj "op_revoked") t)
-                                    (has (get st "op_revoked_slots") (cat owner "#" (str i)))))
+                                (or (eq (get obj "op_revoked") t) (revoked-row-p (get st "op_revoked_slots") owner i)))
                            (not (eq (get obj "active") t)))))
             (if skip (ref-mint-defaults st (cdr rows) (fx+ i 1) only)
               (let* ((prefix (if (and (equal (get obj "kind") "vfs") (equal (get-or r "prefix" "") ""))
                                "/" (get-or r "prefix" "")))
                      (ns (ref-new-slot st (get r "obj") owner (get r "rights") 0 "" prefix "" 0 i)))
                 (if (null ns) nil (ref-mint-defaults (at ns 0) (cdr rows) (fx+ i 1) only)))))))))
+
+  ;; True when an operator revoked manifest default-cap row `i` of `owner`; no mark key is built while none exist.
+  (def- revoked-row-p ((marks (map str any)) (owner str) (i i64)) -> bool
+    (and (fx> (map-len marks) 0) (has marks (cat owner "#" (str i)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Principals and slot validity
