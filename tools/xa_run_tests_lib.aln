@@ -141,6 +141,7 @@
       "bench/stoch/alien_arm.aln" "bench/stoch/run.aln"
       "bench/quantum/alien_arm.aln" "bench/quantum/run.aln"
       "bench/netflow/alien_arm.aln" "bench/netflow/run.aln"
+      "bench/queue_rely/alien_arm.aln" "bench/queue_rely/run.aln"
       "bench/textidx/alien_arm.aln" "bench/textidx/run.aln"))
 
   ;; Test sources and existing check descriptors formatter manifest, part 1.
@@ -388,6 +389,7 @@
       "tests/ecc_coding_test.aln" "tests/ecc_coding_edge_test.aln"
       "tests/nurbs_test.aln" "tests/nurbs_edge_test.aln" "tests/nurbs_review_test.aln"
       "tests/netflow_test.aln" "tests/netflow_edge_test.aln"
+      "tests/queue_rely_test.aln" "tests/queue_rely_edge_test.aln"
       "tests/textidx_test.aln" "tests/textidx_edge_test.aln"))
 
   ;; Formatter manifest for test sources and existing check descriptors, in the runner's original order.
@@ -585,6 +587,7 @@
       (pkg-job "lib-stoch-test" (list "stoch"))
       (pkg-job "lib-quantum-test" (list "quantum"))
       (pkg-job "lib-netflow-test" (list "netflow"))
+      (pkg-job "lib-queue-rely-test" (list "queue_rely"))
       (pkg-job "lib-textidx-test" (list "textidx"))))
 
   ;; Preserve the order of the library package, scripting, and library jobs in Wave 1.
