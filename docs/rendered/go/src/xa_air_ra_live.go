@@ -3036,7 +3036,8 @@ func xaAirRaIvWalkInstFull(minsts []any, i int64, n int64, blkStart int64, bid i
 }
 
 // Fused single-dispatch hint classification for a single-def instruction: 4 for pure re-typing copies (when 1 use),
-// 1 for x86-64 unary in-place ops, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
+// 1 for `l.fix.word` (a move or an in-place tag mask on both targets) and x86-64 unary in-place ops, the AArch64
+// preferences of xa-air-ra-a64-hint-kind, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
 func xaAirRaOpHintKind(op any, x64P any, oneUseP any) any {
 	n := alLen(op)
 	if ((n < 4) || (!(alAt(op, 0) == 108)) || (!(alAt(op, 1) == 46))) {
@@ -3049,8 +3050,10 @@ func xaAirRaOpHintKind(op any, x64P any, oneUseP any) any {
 				((c == 105) && alEqual(op, "l.i64.to.ptr")) ||
 				((c == 112) && alEqual(op, "l.ptr.to.i64")))) {
 			return 4
+		} else if (alTruthy(oneUseP) && (c == 102) && alEqual(op, "l.fix.word")) {
+			return 1
 		} else if (!alTruthy(x64P)) {
-			return 0
+			return xaAirRaA64HintKind(op, c)
 		} else if (c == 97) {
 			if (alEqual(op, "l.add") || alEqual(op, "l.and")) {
 				return 2

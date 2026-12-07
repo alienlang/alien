@@ -3760,6 +3760,8 @@ def xa_air_ra_bench_suite():
     fast_ae_chk_a64 = nth(2, fae)
     ce_ar_ok = xa_air_ra_bs_catch_arena_snap(tx64, ta64)
     remat_ok = xa_air_ra_bs_remat(tx64, ta64)
+    remat_f64_ok = xa_air_ra_bs_remat_f64(tx64, ta64)
+    loop_co_ok = xa_air_ra_bs_loop_coalesce(tx64, ta64)
     return [
         (
             (
@@ -3792,23 +3794,31 @@ def xa_air_ra_bench_suite():
                                                                                                                         (
                                                                                                                             (
                                                                                                                                 (
-                                                                                                                                    (nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None)
-                                                                                                                                    if al_truthy(nth(1, b_stress_x64))
+                                                                                                                                    (
+                                                                                                                                        (
+                                                                                                                                            (nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None)
+                                                                                                                                            if al_truthy(nth(1, b_stress_x64))
+                                                                                                                                            else None
+                                                                                                                                        )
+                                                                                                                                        if al_truthy(nth(0, b_stress_x64))
+                                                                                                                                        else None
+                                                                                                                                    )
+                                                                                                                                    if (nth(0, neg_chk) is None)
                                                                                                                                     else None
                                                                                                                                 )
-                                                                                                                                if al_truthy(nth(0, b_stress_x64))
+                                                                                                                                if al_truthy(xa_air_ra_compact_crossing_test(ta64))
                                                                                                                                 else None
                                                                                                                             )
-                                                                                                                            if (nth(0, neg_chk) is None)
+                                                                                                                            if al_truthy(xa_air_ra_compact_crossing_test(tx64))
                                                                                                                             else None
                                                                                                                         )
-                                                                                                                        if al_truthy(xa_air_ra_compact_crossing_test(ta64))
+                                                                                                                        if al_truthy(xa_air_ra_spill_homes_test())
                                                                                                                         else None
                                                                                                                     )
-                                                                                                                    if al_truthy(xa_air_ra_compact_crossing_test(tx64))
+                                                                                                                    if al_truthy(loop_co_ok)
                                                                                                                     else None
                                                                                                                 )
-                                                                                                                if al_truthy(xa_air_ra_spill_homes_test())
+                                                                                                                if al_truthy(remat_f64_ok)
                                                                                                                 else None
                                                                                                             )
                                                                                                             if al_truthy(remat_ok)
@@ -3903,6 +3913,8 @@ def xa_air_ra_bench_suite():
         [sym("fast-ae"), fast_ae_ok, fast_ae_chk_x64, fast_ae_chk_a64],
         [sym("catch-arena-snap"), ce_ar_ok],
         [sym("remat"), remat_ok],
+        [sym("remat-f64"), remat_f64_ok],
+        [sym("loop-coalesce"), loop_co_ok],
         [sym("neg-caught"), al_bool((nth(0, neg_chk) is None))],
         [sym("stress-x64"), b_stress_x64],
         [sym("stress-a64"), b_stress_a64]

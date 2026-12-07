@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 271 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -148,6 +148,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 
 // List of physical register names for target register descriptors and ABI pools.
 type XaAirRaRegList = []string
@@ -3764,5 +3771,1087 @@ func xaAirRaXcMarkExitCalls(airFn any, target any) any {
 			)
 		}
 	}
+}
+
+// Copy-coalescing register hint (index) for `iv`: among the registers of its edge-copy partners (the sources copied
+// into this block parameter, then the parameters it is copied into) that `iv` fits in, the one held by the most
+// partners (each partner sharing it turns one edge copy into a self-move; a source live only up to its block's end-1
+// never meets the parameter's ranges); -1 when none qualifies.
+func xaAirRaLxPartner(iv any, cmask any, active any, rs any, s any, cm any, locMap any, idxM any) any {
+	ein := xaAirRaIvEin(iv)
+	eout := xaAirRaIvEout(iv)
+	if ((ein == nil) && (eout == nil)) {
+		return -1
+	} else {
+		locs := func() any {
+			if (eout == nil) {
+				return xaAirRaLxPartnerIdxs(ein, locMap, idxM, nil)
+			} else {
+				return xaAirRaLxPartnerIdxs(
+					eout,
+					locMap,
+					idxM,
+					func() any { if (ein == nil) { return nil }; return xaAirRaLxPartnerIdxs(ein, locMap, idxM, nil) }(),
+				)
+			}
+		}()
+		if (locs == nil) {
+			return -1
+		} else {
+			eligible := xaAirRaBmAndnot(cmask, cm)
+			if (eligible == 0) {
+				return -1
+			} else if (alTail(locs) == nil) {
+				i := alHead(locs)
+				if ((!((eligible & alWrap(alShl(1, i))) == 0)) &&
+					alTruthy(xaAirRaLxFitsP(alVecRef(active, i), rs, s))) {
+					return i
+				} else {
+					return -1
+				}
+			} else {
+				counts := func() any {
+					if (nth(8, locs) == nil) {
+						return locs
+					} else {
+						var a []int64 = i64VecMake(alLen(active), 0) // !unique
+						return xaAirRaLxPartnerHist(locs, a)
+					}
+				}()
+				return xaAirRaLxPartnerBest(reverse(locs), counts, eligible, active, rs, s, -1, 0)
+			}
+		}
+	}
+}
+
+// Prepends the register indices of the partners `ps` held in registers to `acc`.
+func xaAirRaLxPartnerIdxs(ps any, locMap any, idxM any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		l := alGet(locMap, alHead(ps))
+		i := func() any { if stringp(l) { return alGet(idxM, l) }; return nil }()
+		return xaAirRaLxPartnerIdxs(
+			alTail(ps),
+			locMap,
+			idxM,
+			func() any { if (i == nil) { return acc }; return alCons(i, acc) }(),
+		)
+	}
+}
+
+// Number of occurrences of register index `x` in a short partner list.
+func xaAirRaLxCountEq(x any, xs any, k any) any {
+	if (xs == nil) {
+		return k
+	} else if (x == alHead(xs)) {
+		return xaAirRaLxCountEq(x, alTail(xs), alWrap((k + 1)))
+	} else {
+		return xaAirRaLxCountEq(x, alTail(xs), k)
+	}
+}
+
+// Count a large fan-in once in a dense register-indexed histogram. The vector is unique while building it.
+// local
+// !unique: counts: !i64-vec, -> !i64-vec
+func xaAirRaLxPartnerHist(ps any, counts []int64) []int64 {
+	if (ps == nil) {
+		return counts
+	} else {
+		i := alHead(ps)
+		n := alVecRef(counts, i)
+		return xaAirRaLxPartnerHist(alTail(ps), i64VecSet(counts, i, alWrap((n + 1))))
+	}
+}
+
+// Visit only the first occurrence of each eligible register. A strict count comparison preserves
+// the original edge order as the tie breaker, including when some candidate registers do not fit.
+func xaAirRaLxPartnerBest(ps any, all any, eligible any, active any, rs any, s any, best any, bestK any) any {
+	if ((ps == nil) || (eligible == 0)) {
+		return best
+	} else {
+		i := alHead(ps)
+		bit := alWrap(alShl(1, i))
+		if ((eligible & bit) == 0) {
+			return xaAirRaLxPartnerBest(alTail(ps), all, eligible, active, rs, s, best, bestK)
+		} else {
+			k := func() any { if pairp(all) { return xaAirRaLxCountEq(i, all, 0) }; return alVecRef(all, i) }()
+			restMask := alWrap((eligible - bit))
+			if ((k > bestK) && alTruthy(xaAirRaLxFitsP(alVecRef(active, i), rs, s))) {
+				return xaAirRaLxPartnerBest(alTail(ps), all, restMask, active, rs, s, i, k)
+			} else {
+				return xaAirRaLxPartnerBest(alTail(ps), all, restMask, active, rs, s, best, bestK)
+			}
+		}
+	}
+}
+
+// Key of the edge copy `dst <- src` in the edge-copy weight map (both vreg IDs below 2^24).
+func xaAirRaEcwKey(d any, s any) any {
+	return (alWrap(alShl(d, 24)) | s)
+}
+
+// Adds weight `w` to every `(dst . src)` pair of `pairs` in the edge-copy weight map `m`.
+func xaAirRaEcwPairs(pairs any, w any, m any) any {
+	if (pairs == nil) {
+		return m
+	} else {
+		k := xaAirRaEcwKey(alHead(alHead(pairs)), alTail(alHead(pairs)))
+		c := alGet(m, k)
+		return xaAirRaEcwPairs(
+			alTail(pairs),
+			w,
+			alPut(m, k, func() any { if (c == nil) { return w }; return alWrap((c + w)) }()),
+		)
+	}
+}
+
+// Adds the edge copies `ecs` (`(succ pairs)` entries of one block) at weight `w`.
+func xaAirRaEcwEcs(ecs any, w any, m any) any {
+	if (ecs == nil) {
+		return m
+	} else {
+		return xaAirRaEcwEcs(alTail(ecs), w, xaAirRaEcwPairs(nth(1, alHead(ecs)), w, m))
+	}
+}
+
+// Edge-copy weight map over the blocks of `ord` (loop depths `dv`): each copy weighs its source block's spill weight.
+func xaAirRaEcwBlks(ord any, blks any, dv any, m any) any {
+	if (ord == nil) {
+		return m
+	} else {
+		blk := alVecRef(blks, alHead(ord))
+		return xaAirRaEcwBlks(
+			alTail(ord),
+			blks,
+			dv,
+			func() any { if (alVecRef(blk, 6) == nil) { return m }; return xaAirRaEcwEcs(alVecRef(blk, 6), xaAirRaWBlkBw(blk, alHead(ord), dv), m) }(),
+		)
+	}
+}
+
+// The linear-scan context `cx` (xa-air-ra-lx-context) extended for a multi-block function with slot 14, the edge-copy
+// weight map of `blks` laid out in `ord` (nil without edge copies or with vreg IDs past 2^24), and slot 15, true when
+// an edge-copy partner outranks a soft copy hint (AArch64: three-address ops, so a tie saves no move of its own), and
+// slots 16 and 17, the tie-children and edge-copy maps of `ivs` (xa-air-ra-chain-maps) for xa-air-ra-lx-chain-partner.
+func xaAirRaLxLoopCx(cx any, target any, ord any, blks any, nv any, ivs any) any {
+	if ((nv >= 16777216) || (!(alTruthy(xaAirRaHasAnyEcsP(ord, blks))))) {
+		return cx
+	} else {
+		ch := xaAirRaChainMaps(ivs, map[any]any{}, map[any]any{})
+		return []any{
+			alVecRef(cx, 0),
+			alVecRef(cx, 1),
+			alVecRef(cx, 2),
+			alVecRef(cx, 3),
+			alVecRef(cx, 4),
+			alVecRef(cx, 5),
+			alVecRef(cx, 6),
+			alVecRef(cx, 7),
+			alVecRef(cx, 8),
+			alVecRef(cx, 9),
+			alVecRef(cx, 10),
+			alVecRef(cx, 11),
+			alVecRef(cx, 12),
+			alVecRef(cx, 13),
+			xaAirRaEcwBlks(ord, blks, xaAirRaLoopDepths(ord, blks), map[any]any{}),
+			(!(alEqual(xaAirRaTgtName(target), "x86-64"))),
+			alHead(ch),
+			alTail(ch),
+		}
+	}
+}
+
+// `(children . eouts)` of the intervals `ivs`: vreg -> the vregs whose tie or copy hint names it, and vreg -> the block
+// parameters it is edge-copied into (only for vregs with some).
+func xaAirRaChainMaps(ivs any, ch any, eo any) any {
+	if (ivs == nil) {
+		return alCons(ch, eo)
+	} else {
+		iv := alHead(ivs)
+		t0 := alVecRef(iv, 7)
+		out := xaAirRaIvEout(iv)
+		return xaAirRaChainMaps(
+			alTail(ivs),
+			func() any { if numberp(t0) { return alPut(ch, t0, alCons(alVecRef(iv, 0), alGet(ch, t0))) }; return ch }(),
+			func() any { if (out == nil) { return eo }; return alPut(eo, alVecRef(iv, 0), out) }(),
+		)
+	}
+}
+
+// Lookahead coalescing hint for `iv` (whose own hints failed): the register of the first allocated block parameter that
+// a value tied to `iv` (transitively, breadth first, up to 12 values) is edge-copied into, when `iv` fits in it and it is
+// eligible; that value can then take `iv`'s register through its tie and the edge copy becomes a self-move. -1 if none.
+func xaAirRaLxChainPartner(iv any, cmask any, active any, rs any, s any, cm any, locMap any, idxM any, cx any) any {
+	if (alLen(cx) < 18) {
+		return -1
+	} else {
+		eligible := xaAirRaBmAndnot(cmask, cm)
+		ch := alVecRef(cx, 16)
+		if ((eligible == 0) || (alGet(ch, alVecRef(iv, 0)) == nil)) {
+			return -1
+		} else {
+			return xaAirRaChainWalk(
+				alGet(ch, alVecRef(iv, 0)),
+				nil,
+				12,
+				ch,
+				alVecRef(cx, 17),
+				eligible,
+				active,
+				rs,
+				s,
+				locMap,
+				idxM,
+			)
+		}
+	}
+}
+
+// Breadth-first walk of xa-air-ra-lx-chain-partner over the queue `q` (then `nq`, reversed) with `k` visits left.
+func xaAirRaChainWalk(q any, nq any, k any, ch any, eo any, eligible any, active any, rs any, s any, locMap any, idxM any) any {
+	if (k <= 0) {
+		return -1
+	} else if (q == nil) {
+		if (nq == nil) {
+			return -1
+		} else {
+			return xaAirRaChainWalk(reverse(nq), nil, k, ch, eo, eligible, active, rs, s, locMap, idxM)
+		}
+	} else {
+		v := alHead(q)
+		r := xaAirRaChainFit(alGet(eo, v), eligible, active, rs, s, locMap, idxM)
+		if (r >= 0) {
+			return r
+		} else {
+			return xaAirRaChainWalk(
+				alTail(q),
+				xaRevPrepend(alGet(ch, v), nq),
+				alWrap((k - 1)),
+				ch,
+				eo,
+				eligible,
+				active,
+				rs,
+				s,
+				locMap,
+				idxM,
+			)
+		}
+	}
+}
+
+// First eligible register held by a parameter of `ps` that ranges `rs` fit in, or -1.
+func xaAirRaChainFit(ps any, eligible any, active any, rs any, s any, locMap any, idxM any) any {
+	if (ps == nil) {
+		return -1
+	} else {
+		l := alGet(locMap, alHead(ps))
+		i := func() any { if stringp(l) { return alGet(idxM, l) }; return nil }()
+		if ((!(i == nil)) &&
+			(!((eligible & alWrap(alShl(1, i))) == 0)) &&
+			alTruthy(xaAirRaLxFitsP(alVecRef(active, i), rs, s))) {
+			return i
+		} else {
+			return xaAirRaChainFit(alTail(ps), eligible, active, rs, s, locMap, idxM)
+		}
+	}
+}
+
+// True when the context ranks edge-copy partners above soft copy hints (xa-air-ra-lx-loop-cx slot 15).
+func xaAirRaLxPartnerFirstP(cx any) any {
+	return alAnd((alLen(cx) > 15), func() any { return alVecRef(cx, 15) })
+}
+
+// Edge-copy partner register (xa-air-ra-lx-partner-w) taken ahead of the tie hints, or -1: on AArch64 any partner
+// (xa-air-ra-lx-partner-first-p), elsewhere only a callee-saved one for an interval live across a call or cold
+// safepoint, which a caller-saved tie register would make the save plan store and reload around every such call.
+func xaAirRaLxPartnerPre(iv any, cmask any, active any, rs any, s any, cm any, locMap any, idxM any, cx any) any {
+	if alTruthy(xaAirRaLxPartnerFirstP(cx)) {
+		return xaAirRaLxPartnerW(iv, cmask, active, rs, s, cm, locMap, idxM, cx)
+	} else if ((alLen(cx) < 15) || (!alTruthy(xaAirRaIvCrossesAnyP(iv)))) {
+		return -1
+	} else {
+		p := xaAirRaLxPartnerW(iv, cmask, active, rs, s, cm, locMap, idxM, cx)
+		if ((p >= 0) && ((alVecRef(cx, 10) & alWrap(alShl(1, p))) == 0)) {
+			return p
+		} else {
+			return -1
+		}
+	}
+}
+
+// Adds weight `w` to register index `i` in the first-seen ordered `(idx . weight)` list `acc` (`out`: the entries
+// already passed, reversed), appending a new entry for an unseen index.
+func xaAirRaPwBump(acc any, i any, w any, out any) any {
+	if (acc == nil) {
+		return xaRevPrepend(out, []any{alCons(i, w)})
+	} else if (alHead(alHead(acc)) == i) {
+		return xaRevPrepend(out, alCons(alCons(i, alWrap((alTail(alHead(acc)) + w))), alTail(acc)))
+	} else {
+		return xaAirRaPwBump(alTail(acc), i, w, alCons(alHead(acc), out))
+	}
+}
+
+// Accumulates the eligible registers of the partners `ps` of `vid` with their edge weights (`in-p`: `ps` are the
+// sources copied into `vid`, else the parameters `vid` is copied into); a copy missing from `ecw` weighs 1.
+func xaAirRaPwAdd(ps any, vid any, inP any, locMap any, idxM any, ecw any, eligible any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		q := alHead(ps)
+		l := alGet(locMap, q)
+		i := func() any { if stringp(l) { return alGet(idxM, l) }; return nil }()
+		return xaAirRaPwAdd(
+			alTail(ps),
+			vid,
+			inP,
+			locMap,
+			idxM,
+			ecw,
+			eligible,
+			func() any {
+				if ((i == nil) || ((eligible & alWrap(alShl(1, i))) == 0)) {
+					return acc
+				} else {
+					w := alGet(ecw, func() any { if alTruthy(inP) { return xaAirRaEcwKey(vid, q) }; return xaAirRaEcwKey(q, vid) }())
+					return xaAirRaPwBump(acc, i, func() any { if (w == nil) { return 1 }; return w }(), nil)
+				}
+			}(),
+		)
+	}
+}
+
+// Heaviest register of the first-seen ordered `(idx . weight)` list `ws` that `rs` fits in (the earliest on ties),
+// or -1.
+func xaAirRaPwBest(ws any, active any, rs any, s any, best any, bestW any) any {
+	if (ws == nil) {
+		return best
+	} else if ((alTail(alHead(ws)) > bestW) &&
+		alTruthy(xaAirRaLxFitsP(alVecRef(active, alHead(alHead(ws))), rs, s))) {
+		return xaAirRaPwBest(alTail(ws), active, rs, s, alHead(alHead(ws)), alTail(alHead(ws)))
+	} else {
+		return xaAirRaPwBest(alTail(ws), active, rs, s, best, bestW)
+	}
+}
+
+// Edge-weighted copy-coalescing hint (register index) for `iv`: among the eligible registers of its allocated edge-copy
+// partners that it fits in, the one whose partners' copies carry the largest total edge weight (ties keep the
+// xa-air-ra-lx-partner order); xa-air-ra-lx-partner itself without a weight map; -1 when none qualifies.
+func xaAirRaLxPartnerW(iv any, cmask any, active any, rs any, s any, cm any, locMap any, idxM any, cx any) any {
+	ecw := func() any { if (alLen(cx) > 14) { return alVecRef(cx, 14) }; return nil }()
+	ein := xaAirRaIvEin(iv)
+	eout := xaAirRaIvEout(iv)
+	if ((ein == nil) && (eout == nil)) {
+		return -1
+	} else if (ecw == nil) {
+		return xaAirRaLxPartner(iv, cmask, active, rs, s, cm, locMap, idxM)
+	} else {
+		eligible := xaAirRaBmAndnot(cmask, cm)
+		vid := alVecRef(iv, 0)
+		if (eligible == 0) {
+			return -1
+		} else {
+			ws := xaAirRaPwAdd(
+				eout,
+				vid,
+				nil,
+				locMap,
+				idxM,
+				ecw,
+				eligible,
+				xaAirRaPwAdd(ein, vid, true, locMap, idxM, ecw, eligible, nil),
+			)
+			return xaAirRaPwBest(ws, active, rs, s, -1, 0)
+		}
+	}
+}
+
+// Free candidate (xa-air-ra-lx-pick-free) that avoids a fresh callee-saved register: when the first free candidate
+// is callee-saved (outside the caller mask, context slot 10) and not yet used (state slot 4), a free callee-saved
+// register already used by another interval (its prologue save is paid anyway) is taken instead. Interval candidates
+// are tried in their pool order, so caller-saved registers still come first and call-free leaf functions gain no
+// saves; -1 when no candidate is free.
+func xaAirRaLxPickFreeCs(cands any, active any, rs any, s any, cm any, cx any, st any, vid any) any {
+	r := xaAirRaLxPickFree(cands, active, rs, s, cm, alVecRef(cx, 11), vid)
+	used := alVecRef(st, 4)
+	bit := func() any { if (r < 0) { return 0 }; return alWrap(alShl(1, r)) }()
+	if ((bit == 0) || (!((alVecRef(cx, 10) & bit) == 0)) || (!((used & bit) == 0))) {
+		return r
+	} else {
+		r2 := xaAirRaLxFreePass(
+			cands,
+			active,
+			rs,
+			s,
+			(cm | alWrap((-1 - xaAirRaBmAndnot(used, alVecRef(cx, 10))))),
+			nil,
+			vid,
+		)
+		if (r2 >= 0) {
+			return r2
+		} else {
+			return r
+		}
+	}
+}
+
+// True when the AIR-L instruction `op dsts args` is an `f64` constant (`(l.bitcast (type f64) (i bits))`) that one
+// register instruction rebuilds on `tname`, cheaper than a stack reload: `+0.0` (all bits clear, never `-0.0`) on both
+// targets (x86-64 `pxor`, AArch64 `movi`) and on AArch64 every `fmov` 8-bit immediate (0.5, 1.0, -1.25, ...).
+func xaAirRaRematF64P(op any, dsts any, args any, tname any) any {
+	return alAnd(
+		alEqual(op, "l.bitcast"),
+		func() any {
+			return alAnd(
+				pairp(dsts),
+				func() any {
+					return alAnd(
+						(alTail(dsts) == nil),
+						func() any {
+							return alAnd(
+								alEqual(alStr(nth(1, alHead(dsts))), "f64"),
+								func() any {
+									return alAnd(
+										pairp(args),
+										func() any {
+											return alAnd(
+												pairp(alTail(args)),
+												func() any {
+													return alAnd(
+														(alTail(alTail(args)) == nil),
+														func() any {
+															return alAnd(
+																pairp(alHead(args)),
+																func() any {
+																	return alAnd(
+																		alEq(alHead(alHead(args)), alSym("imm-type")),
+																		func() any {
+																			return func() any {
+																				b := nth(1, args)
+																				return alAnd(
+																					pairp(b),
+																					func() any {
+																						return alAnd(
+																							alEq(alHead(b), alSym("imm-i")),
+																							func() any {
+																								return alAnd(
+																									pairp(alTail(b)),
+																									func() any {
+																										return func() any {
+																											bits := nth(1, b)
+																											return (alEqual(bits, 0) ||
+																												(alEqual(tname, "aarch64") &&
+																													numberp(bits) &&
+																													(!f64p(bits)) &&
+																													(bits >= 0) &&
+																													(xaBeA64FmovImm8(bits) >= 0)))
+																										}()
+																									},
+																								)
+																							},
+																						)
+																					},
+																				)
+																			}()
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// The pre-allocation split set `split` (name -> t) without its `f64` constants (`defs`: name -> defining instruction)
+// unless `target` is x86-64: there an `f64` live across a call or safepoint always takes a stack slot, while AArch64
+// keeps it in a callee-saved FP register whose one save beats a rebuild at every use (a spill still triggers the
+// spill-driven retry, xa-air-ra-remat-fn).
+func xaAirRaRematPresplitKeep(split any, defs any, target any) any {
+	if alEqual(xaAirRaTgtName(target), "x86-64") {
+		return split
+	} else {
+		return xaAirRaRematKeepVal(mapKeys(split), defs, split)
+	}
+}
+
+// `split` without the names of `ks` whose definition in `defs` is not an `h.const`.
+func xaAirRaRematKeepVal(ks any, defs any, split any) any {
+	if (ks == nil) {
+		return split
+	} else if alEqual(alStr(xaAirInstOp(alGet(defs, alHead(ks)))), "h.const") {
+		return xaAirRaRematKeepVal(alTail(ks), defs, split)
+	} else {
+		return xaAirRaRematKeepVal(alTail(ks), defs, alDel(split, alHead(ks)))
+	}
+}
+
+// AArch64 coalescing preference kind of a single-def AIR-L op (first character after `l.` is `c`), in the encoding of
+// xa-air-ra-op-hint-kind: 3 (prefer the first operand's register, then the second's) for the three-address integer and
+// float ALU ops and 1 for the unary ones, so a value updated in a loop keeps its register when its old value dies at the
+// update and the backedge copy becomes a self-move; else 0. Only a preference: the operands need no tie.
+func xaAirRaA64HintKind(op any, c any) any {
+	if (c == 97) {
+		if (alEqual(op, "l.add") || alEqual(op, "l.and")) {
+			return 3
+		} else {
+			return 0
+		}
+	} else if (c == 115) {
+		if (alEqual(op, "l.sub") || alEqual(op, "l.shl") || alEqual(op, "l.shr") || alEqual(op, "l.sar")) {
+			return 3
+		} else {
+			return 0
+		}
+	} else if (c == 111) {
+		if alEqual(op, "l.or") {
+			return 3
+		} else {
+			return 0
+		}
+	} else if (c == 120) {
+		if alEqual(op, "l.xor") {
+			return 3
+		} else {
+			return 0
+		}
+	} else if (c == 109) {
+		if alEqual(op, "l.mul") {
+			return 3
+		} else {
+			return 0
+		}
+	} else if (c == 110) {
+		if (alEqual(op, "l.not") || alEqual(op, "l.neg")) {
+			return 1
+		} else {
+			return 0
+		}
+	} else if (c == 102) {
+		if (alEqual(op, "l.fadd") ||
+			alEqual(op, "l.fsub") ||
+			alEqual(op, "l.fmul") ||
+			alEqual(op, "l.fdiv") ||
+			alEqual(op, "l.fmin") ||
+			alEqual(op, "l.fmax")) {
+			return 3
+		} else {
+			return 0
+		}
+	} else {
+		return 0
+	}
+}
+
+// AIR-L remat fixture: `+0.0` and `fmov`-immediate `f64` constants (k of them past the first two) live across two calls.
+func xaAirRaBsRematF64Src(k any) any {
+	return alCat("(func rm_f64 ((x val) (w f64)) -> (f64) (attrs (effects read write alloc move hp trap div)) ", "(block entry ((x val) (w f64)) (= (z0 f64) (l.bitcast (type f64) (i 0))) ", "(= (z1 f64) (l.bitcast (type f64) (i 4607182418800017408))) ", xaAirRaBsRf64Defs(0, k, ""), "(= (r1 val) (call g x)) (= (a0 f64) (l.fadd w z0)) (= (r2 val) (call g r1)) (= (b0 f64) (l.fmul a0 z1)) ", xaAirRaBsRf64Uses(0, k, ""), "(= (c f64) (l.fadd b", alStr(k), " z0)) (ret c)))")
+}
+
+// Definitions `q<i> = 0.5 * (i + 2)` (exact `fmov` immediates for i < 14) for i in [i, k).
+func xaAirRaBsRf64Defs(i any, k any, acc any) any {
+	if (i >= k) {
+		return acc
+	} else {
+		return xaAirRaBsRf64Defs(
+			alWrap((i + 1)),
+			k,
+			alCat(acc, "(= (q", alStr(i), " f64) (l.bitcast (type f64) (i ", alStr(xaAirRaBsRf64Bits(i)), "))) "),
+		)
+	}
+}
+
+// IEEE-754 bits of `0.5 * (i + 2)` for 0 <= i < 14 (1.0 through 7.5).
+func xaAirRaBsRf64Bits(i any) any {
+	return nth(
+		i,
+		[]any{
+			4607182418800017408,
+			4609434218613702656,
+			4611686018427387904,
+			4612811918334230528,
+			4613937818241073152,
+			4615063718147915776,
+			4616189618054758400,
+			4617315517961601024,
+			4617878467915022336,
+			4618441417868443648,
+			4619004367821864960,
+			4619567317775286272,
+			4620130267728707584,
+			4620693217682128896,
+		},
+	)
+}
+
+// Uses `b<i+1> = b<i> + q<i>` after the calls for i in [i, k).
+func xaAirRaBsRf64Uses(i any, k any, acc any) any {
+	if (i >= k) {
+		return acc
+	} else {
+		return xaAirRaBsRf64Uses(
+			alWrap((i + 1)),
+			k,
+			alCat(acc, "(= (b", alStr(alWrap((i + 1))), " f64) (l.fadd b", alStr(i), " q", alStr(i), ")) "),
+		)
+	}
+}
+
+// True when no rematerializable `f64` constant of the final function `fn1` (allocation `ra1` of `mfn1`) lives in a
+// stack slot.
+func xaAirRaBsRf64NoneLeftP(fn1 any, mfn1 any, ra1 any, target any) any {
+	sc := xaAirRaRematScanBlks(
+		xaAirFnBlocks(fn1),
+		0,
+		alLen(xaAirFnBlocks(fn1)),
+		xaAirRaTgtName(target),
+		map[any]any{},
+		map[any]any{},
+	)
+	return (alLen(xaAirRaRematSpilled(
+		alVecRef(mfn1, 2),
+		0,
+		alLen(alVecRef(mfn1, 2)),
+		xaAirRaResLocMap(ra1),
+		nth(0, sc),
+		map[any]any{},
+		map[any]any{},
+	)) == 0)
+}
+
+// One target's `f64` remat check through the backend allocation `rm` (xa-be-x64-ra-remat / xa-be-a64-ra-remat):
+// the function was split, the frame is strictly smaller than the unsplit allocation's, the post-RA checker accepts it
+// and no cheap `f64` constant is left in a stack slot.
+func xaAirRaBsRf64OkP(airFn any, mir0 any, rm any, target any) any {
+	ra0 := xaAirRaAllocate(nth(0, mir0), target)
+	mfn1 := nth(0, nth(1, rm))
+	ra1 := nth(2, rm)
+	return alAnd(
+		(!(alEq(nth(0, rm), airFn))),
+		func() any {
+			return alAnd(
+				(xaAirRaResTotalFrameBytes(ra1) < xaAirRaResTotalFrameBytes(ra0)),
+				func() any {
+					return alAnd(
+						(!(alHead(xaAirRaCheckResult(mfn1, target, ra1)) == nil)),
+						func() any {
+							return xaAirRaBsRf64NoneLeftP(nth(0, rm), mfn1, ra1, target)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Bench-suite group: x86-64 splits `+0.0` across calls before allocation (no callee-saved FP register), AArch64 keeps
+// the two-constant fixture in callee-saved FP registers (unsplit) and rematerializes the spilled `fmov` immediates of
+// the 12-constant fixture by the spill-driven retry, both with a clean post-RA check and a smaller frame.
+func xaAirRaBsRematF64(tx64 any, ta64 any) any {
+	f0 := alTail(xaAirParseFunc(alHead(xaStdParseLisp(xaAirRaBsRematF64Src(0)))))
+	f12 := alTail(xaAirParseFunc(alHead(xaStdParseLisp(xaAirRaBsRematF64Src(12)))))
+	return alAnd(
+		xaAirRaBsRf64OkP(f0, xaBeX64BuildMir(f0, tx64), xaBeX64RaRemat(f0, nil, true, tx64, nil), tx64),
+		func() any {
+			return alAnd(
+				alEq(xaAirRaRematPresplit(f0, ta64), f0),
+				func() any {
+					return xaAirRaBsRf64OkP(
+						f12,
+						xaBeA64BuildMirWithScan(f12, ta64, nil),
+						xaBeA64RaRemat(f12, nil, true, ta64, nil),
+						ta64,
+					)
+				},
+			)
+		},
+	)
+}
+
+// AIR-L loop-coalescing fixture 1: four `val` accumulators updated through raw arithmetic and re-tagged with
+// `l.fix.word`, so every update can stay in its loop parameter's register.
+func xaAirRaBsLcSrc1() any {
+	return alCat("(func lc ((n val) (i val) (a val) (b val) (c val)) -> (val) (attrs (effects div)) ", "(block entry ((n val) (i val) (a val) (b val) (c val)) (jump hd i a b c)) ", "(block hd ((i1 val) (a1 val) (b1 val) (c1 val)) (attrs loop-header) ", "(= (li i64) (l.val.bits i1)) (= (ln i64) (l.val.bits n)) (= (k b1) (l.lt li ln)) (br k body ex)) ", "(block body () (= (la i64) (l.val.bits a1)) (= (lb i64) (l.val.bits b1)) (= (lc i64) (l.val.bits c1)) ", "(= (ni i64) (l.add li (i 8))) (= (na i64) (l.add la li)) (= (nb i64) (l.xor lb (i 16))) ", "(= (nc i64) (l.sub lc (i 24))) (= (vc val) (l.fix.word nc) (attr tag0 t)) ", "(= (vb val) (l.fix.word nb) (attr tag0 t)) (= (va val) (l.fix.word na) (attr tag0 t)) ", "(= (vi val) (l.fix.word ni) (attr tag0 t)) (jump hd vi va vb vc)) ", "(block ex () (= (r1 i64) (l.val.bits a1)) (= (r2 i64) (l.val.bits b1)) (= (r3 i64) (l.add r1 r2)) ", "(= (r val) (l.fix.word r3)) (ret r)))")
+}
+
+// AIR-L loop-coalescing fixture 2: a loop join whose parameter is fed by a hot fast path and two cold runtime calls (both
+// results in the return register), so the edge weights, not the partner count, steer the parameter to the hot value.
+func xaAirRaBsLcSrc2() any {
+	return alCat("(func lj ((n val) (i val) (a val)) -> (val) (attrs (effects read write alloc move hp trap div)) ", "(block entry ((n val) (i val) (a val)) (jump hd i a)) ", "(block hd ((i1 val) (a1 val)) (attrs loop-header) ", "(= (li i64) (l.val.bits i1)) (= (ln i64) (l.val.bits n)) (= (k b1) (l.lt li ln)) (br k body ex)) ", "(block body () (= (la i64) (l.val.bits a1)) (= (sh i64) (l.shl la (i 1))) (= (ov b1) (l.lt sh la)) ", "(br ov cold1 chk)) ", "(block chk () (= (z b1) (l.eq sh (i 0))) (br z cold2 hot)) ", "(block hot () (= (vf val) (l.fix.word sh) (attr tag0 t)) (jump join vf)) ", "(block cold1 () (attrs cold) (= (vb val) (call.rt (sym rt_i64_to_val) sh)) (jump join vb)) ", "(block cold2 () (attrs cold) (= (vc val) (call.rt (sym rt_i64_to_val) la)) (jump join vc)) ", "(block join ((p val)) (= (lp i64) (l.val.bits p)) (= (na i64) (l.and lp (i 65528))) ", "(= (ni i64) (l.add li (i 8))) (= (va val) (l.fix.word na) (attr tag0 t)) ", "(= (vi val) (l.fix.word ni) (attr tag0 t)) (jump hd vi va)) ", "(block ex () (ret a1)))")
+}
+
+// True when the vregs named `a` and `b` share one register in the backend allocation `rm` (`(air-fn mir-res ra-res)`).
+func xaAirRaBsLcSameP(rm any, a any, b any) any {
+	vmap := nth(1, nth(1, rm))
+	lm := xaAirRaResLocMap(nth(2, rm))
+	la := alGet(lm, xaAirRaVmapGet(vmap, a))
+	return (stringp(la) && alEqual(la, alGet(lm, xaAirRaVmapGet(vmap, b))))
+}
+
+// One target's loop-coalescing check of the backend allocation `rm` of a fixture: the post-RA checker accepts it,
+// the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
+func xaAirRaBsLcOkP(rm any, target any, maxMovs any, a any, b any) any {
+	mfn := nth(0, nth(1, rm))
+	res := nth(2, rm)
+	return alAnd(
+		(!(alHead(xaAirRaCheckResult(mfn, target, res)) == nil)),
+		func() any {
+			return alAnd(
+				(nth(1, xaAirRaLoopStatsRes(mfn, res, xaAirRaLsFw(rm, target))) <= maxMovs),
+				func() any {
+					return alOr((a == nil), func() any { return xaAirRaBsLcSameP(rm, a, b) })
+				},
+			)
+		},
+	)
+}
+
+// Bench-suite group: the loop accumulators of fixture 1 keep their registers across the backedge (x86-64: only the
+// induction update, whose old value is still read, moves; AArch64: one move), and the join parameter of fixture 2
+// shares the hot path's register (the moves go to the cold call edges) on both targets.
+func xaAirRaBsLoopCoalesce(tx64 any, ta64 any) any {
+	f1 := alTail(xaAirParseFunc(alHead(xaStdParseLisp(xaAirRaBsLcSrc1()))))
+	f2 := alTail(xaAirParseFunc(alHead(xaStdParseLisp(xaAirRaBsLcSrc2()))))
+	return alAnd(
+		xaAirRaBsLcOkP(xaBeX64RaRemat(f1, nil, true, tx64, nil), tx64, 2, nil, nil),
+		func() any {
+			return alAnd(
+				xaAirRaBsLcOkP(xaBeA64RaRemat(f1, nil, true, ta64, nil), ta64, 1, nil, nil),
+				func() any {
+					return alAnd(
+						xaAirRaBsLcOkP(xaBeX64RaRemat(f2, nil, true, tx64, nil), tx64, 2, "p", "sh"),
+						func() any {
+							return xaAirRaBsLcOkP(xaBeA64RaRemat(f2, nil, true, ta64, nil), ta64, 4, "p", "sh")
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Loop depth of block `b` under the depth vector `dv` (nil: no loop), 0 for a cold block.
+func xaAirRaLsDepth(blks any, dv any, b any) any {
+	if ((dv == nil) || alTruthy(alVecRef(alVecRef(blks, b), 2))) {
+		return 0
+	} else {
+		return alVecRef(dv, b)
+	}
+}
+
+// `(total . in-loop)` edge-copy moves of the resolved parallel copies `pcs` (`(bid succ movs)` entries).
+func xaAirRaLsEdgeMovs(pcs any, blks any, dv any, tot any, lp any) any {
+	if (pcs == nil) {
+		return alCons(tot, lp)
+	} else {
+		pc := alHead(pcs)
+		k := xaListLen(nth(2, pc))
+		inP := ((xaAirRaLsDepth(blks, dv, nth(0, pc)) > 0) && (xaAirRaLsDepth(blks, dv, nth(1, pc)) > 0))
+		return xaAirRaLsEdgeMovs(
+			alTail(pcs),
+			blks,
+			dv,
+			alWrap((tot + k)),
+			func() any { if alTruthy(inP) { return alWrap((lp + k)) }; return lp }(),
+		)
+	}
+}
+
+// Operands of `opnds` whose vreg lives in a stack slot of `loc-map`, added to `acc`.
+func xaAirRaLsSlotOpnds(opnds any, locMap any, acc any) any {
+	if (opnds == nil) {
+		return acc
+	} else {
+		return xaAirRaLsSlotOpnds(
+			alTail(opnds),
+			locMap,
+			func() any { if alTruthy(xaAirRaAnySlotP(alGet(locMap, alVecRef(alHead(opnds), 1)))) { return alWrap((acc + 1)) }; return acc }(),
+		)
+	}
+}
+
+// Register moves operand constraints of `opnds` (uses, or defs with uses `uses`) need under `loc-map`: a fixed
+// register other than the location, or a tied def away from its source.
+func xaAirRaLsConMovs(opnds any, uses any, locMap any, acc any) any {
+	if (opnds == nil) {
+		return acc
+	} else {
+		o := alHead(opnds)
+		con := alVecRef(o, 2)
+		loc := alGet(locMap, alVecRef(o, 1))
+		k := func() any {
+			if (!pairp(con)) {
+				return 0
+			} else if alEq(alHead(con), alSym("fixed")) {
+				if alEqual(loc, nth(1, con)) {
+					return 0
+				} else {
+					return 1
+				}
+			} else if (alEq(alHead(con), alSym("tied")) && numberp(nth(1, con)) && (nth(1, con) < xaListLen(uses))) {
+				if alEqual(loc, alGet(locMap, alVecRef(nth(nth(1, con), uses), 1))) {
+					return 0
+				} else {
+					return 1
+				}
+			} else {
+				return 0
+			}
+		}()
+		return xaAirRaLsConMovs(alTail(opnds), uses, locMap, alWrap((acc + k)))
+	}
+}
+
+// 1 when the single-def re-typing instruction `mi` (lowered to a register move) moves between two different
+// locations under `lx` = `#(loc-map fw)`, else 0. An `l.fix.word` counts when `fw` is t (x86-64: two-address, so a
+// different destination costs a move) or holds its def (AArch64: a proven tag makes it a plain move, else one `and`).
+func xaAirRaLsCopyMov(mi any, lx any) any {
+	op := alVecRef(mi, 0)
+	uses := alVecRef(mi, 1)
+	defs := alVecRef(mi, 2)
+	lm := alVecRef(lx, 0)
+	fw := alVecRef(lx, 1)
+	if (pairp(uses) &&
+		(alTail(uses) == nil) &&
+		pairp(defs) &&
+		(alTail(defs) == nil) &&
+		(alTruthy(xaAirRaCopyOpP(op)) ||
+			(alEqual(op, "l.fix.word") &&
+				(alEq(fw, true) || ((!(fw == nil)) && alHas(fw, alVecRef(alHead(defs), 1)))))) &&
+		(!(alEqual(alGet(lm, alVecRef(alHead(uses), 1)), alGet(lm, alVecRef(alHead(defs), 1)))))) {
+		return 1
+	} else {
+		return 0
+	}
+}
+
+// `(moves . slot-refs)` of the instructions `minsts[i..n)` added to `acc`: constraint and copy moves, and stack-slot
+// operand references (`lx` as in xa-air-ra-ls-copy-mov).
+func xaAirRaLsSlotInsts(minsts any, i any, n any, lx any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		mi := alVecRef(minsts, i)
+		uses := alVecRef(mi, 1)
+		defs := alVecRef(mi, 2)
+		lm := alVecRef(lx, 0)
+		mv := alWrap((xaAirRaLsCopyMov(mi, lx) + xaAirRaLsConMovs(defs, uses, lm, xaAirRaLsConMovs(uses, uses, lm, 0))))
+		return xaAirRaLsSlotInsts(
+			minsts,
+			alWrap((i + 1)),
+			n,
+			lx,
+			alCons(alWrap((alHead(acc) + mv)), xaAirRaLsSlotOpnds(defs, lm, xaAirRaLsSlotOpnds(uses, lm, alTail(acc)))),
+		)
+	}
+}
+
+// `(moves . slot-refs)` (xa-air-ra-ls-slot-insts) inside the hot loop blocks of `ord`.
+func xaAirRaLsSlotRefs(ord any, blks any, dv any, lx any, acc any) any {
+	if (ord == nil) {
+		return acc
+	} else {
+		b := alHead(ord)
+		return xaAirRaLsSlotRefs(
+			alTail(ord),
+			blks,
+			dv,
+			lx,
+			func() any {
+				if (xaAirRaLsDepth(blks, dv, b) > 0) {
+					mis := alVecRef(alVecRef(blks, b), 4)
+					return xaAirRaLsSlotInsts(mis, 0, alLen(mis), lx, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Execution-weighted move cost of an allocation: every edge-copy move, constraint or copy move and stack-slot operand
+// reference of `ord`'s blocks times its block's spill weight (xa-air-ra-w-blk-bw), with edge copies `pcs`.
+func xaAirRaLsWcost(ord any, blks any, dv any, lx any, pcs any, acc any) any {
+	if pairp(pcs) {
+		pc := alHead(pcs)
+		return xaAirRaLsWcost(
+			ord,
+			blks,
+			dv,
+			lx,
+			alTail(pcs),
+			alWrap((acc + alWrap((xaListLen(nth(2, pc)) * xaAirRaWBlkBw(alVecRef(blks, nth(0, pc)), nth(0, pc), dv))))),
+		)
+	} else if (ord == nil) {
+		return acc
+	} else {
+		b := alHead(ord)
+		blk := alVecRef(blks, b)
+		mis := alVecRef(blk, 4)
+		r := xaAirRaLsSlotInsts(mis, 0, alLen(mis), lx, alCons(0, 0))
+		return xaAirRaLsWcost(
+			alTail(ord),
+			blks,
+			dv,
+			lx,
+			nil,
+			alWrap((acc + alWrap((alWrap((alHead(r) + alTail(r))) * xaAirRaWBlkBw(blk, b, dv))))),
+		)
+	}
+}
+
+// Vreg IDs (under the MIR name map `vmap`) of the `l.fix.word` definitions of `insts[i..n)` with a proven tag
+// (`tag0`), added to `m`.
+func xaAirRaLsTag0Insts(insts any, i any, n any, vmap any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		ins := alVecRef(insts, i)
+		dsts := xaAirInstDsts(ins)
+		vid := func() any {
+			if (alEqual(alStr(xaAirInstOp(ins)), "l.fix.word") &&
+				pairp(dsts) &&
+				alTruthy(xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0"))) {
+				return xaAirRaVmapGet(vmap, nth(0, alHead(dsts)))
+			} else {
+				return nil
+			}
+		}()
+		return xaAirRaLsTag0Insts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			vmap,
+			func() any { if numberp(vid) { return alPut(m, vid, true) }; return m }(),
+		)
+	}
+}
+
+// xa-air-ra-ls-tag0-insts over every block of `blocks` from `b`.
+func xaAirRaLsTag0(blocks any, b any, vmap any, m any) any {
+	if (b >= alLen(blocks)) {
+		return m
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirRaLsTag0(
+			blocks,
+			alWrap((b + 1)),
+			vmap,
+			xaAirRaLsTag0Insts(insts, 0, alLen(insts), vmap, m),
+		)
+	}
+}
+
+// Number of vregs `vregs[i..n)` placed in a stack slot.
+func xaAirRaLsNSlots(vregs any, i any, n any, locMap any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirRaLsNSlots(
+			vregs,
+			alWrap((i + 1)),
+			n,
+			locMap,
+			func() any { if alTruthy(xaAirRaAnySlotP(alGet(locMap, alVecRef(alVecRef(vregs, i), 0)))) { return alWrap((acc + 1)) }; return acc }(),
+		)
+	}
+}
+
+// Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`:
+// all edge-copy moves; the register moves inside hot loop blocks (their outgoing edge copies, unmet fixed and tied
+// constraints and re-typing copies between two registers); the stack-slot operand references there (reloads and spill
+// stores); the stack-slot vregs; the callee-saved registers saved; the frame size; the weighted cost xa-air-ra-ls-wcost
+// (`fw`: the `l.fix.word` move rule of xa-air-ra-ls-copy-mov).
+func xaAirRaLoopStatsRes(mfn any, res any, fw any) any {
+	blks := alVecRef(mfn, 3)
+	vregs := alVecRef(mfn, 2)
+	ord := xaAirRaResOrder(res)
+	dv := xaAirRaLoopDepths(ord, blks)
+	lm := xaAirRaResLocMap(res)
+	lx := []any{lm, fw}
+	em := xaAirRaLsEdgeMovs(xaAirRaResParcopies(res), blks, dv, 0, 0)
+	sr := xaAirRaLsSlotRefs(ord, blks, dv, lx, alCons(0, 0))
+	return []any{
+		alHead(em),
+		alWrap((alTail(em) + alHead(sr))),
+		alTail(sr),
+		xaAirRaLsNSlots(vregs, 0, alLen(vregs), lm, 0),
+		alWrap((xaListLen(xaAirRaResSavedRoots(res)) + alWrap((xaListLen(xaAirRaResSavedRawsave(res)) + xaListLen(xaAirRaResSavedFpsave(res)))))),
+		xaAirRaResTotalFrameBytes(res),
+		xaAirRaLsWcost(ord, blks, dv, lx, xaAirRaResParcopies(res), 0),
+	}
+}
+
+// Per-target statistics of AIR-L function `fn` through the backend rematerializing allocations.
+func xaAirRaLoopStatsFn(fn any, tx any, ta any) any {
+	rx := xaBeX64RaRemat(fn, nil, nil, tx, nil)
+	ra := xaBeA64RaRemat(fn, nil, nil, ta, nil)
+	return []any{
+		xaAirFnName(fn),
+		alCons(alSym("x64"), xaAirRaLoopStatsRes(nth(0, nth(1, rx)), nth(2, rx), xaAirRaLsFw(rx, tx))),
+		alCons(alSym("a64"), xaAirRaLoopStatsRes(nth(0, nth(1, ra)), nth(2, ra), xaAirRaLsFw(ra, ta))),
+	}
+}
+
+// The `l.fix.word` move rule (xa-air-ra-ls-copy-mov) of the backend allocation `rm` (`(air-fn mir-res ra-res)`) on
+// `target`: t on x86-64, else the proven-tag definitions of its final function.
+func xaAirRaLsFw(rm any, target any) any {
+	if alEqual(xaAirRaTgtName(target), "x86-64") {
+		return true
+	} else {
+		return xaAirRaLsTag0(xaAirFnBlocks(nth(0, rm)), 0, nth(1, nth(1, rm)), map[any]any{})
+	}
+}
+
+// Statistics of the `func` forms of `forms` whose names do not start with `xa-` (the embedded standard library).
+func xaAirRaLoopStatsForms(forms any, tx any, ta any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(forms)) &&
+		alEqual(xaAirIdentStr(alHead(alHead(forms))), "func") &&
+		(!(alTruthy(xaAirRaParcopyStartsWithP(xaAirIdentStr(nth(1, alHead(forms))), "xa-"))))) {
+		pr := xaAirParseFunc(alHead(forms))
+		return xaAirRaLoopStatsForms(
+			alTail(forms),
+			tx,
+			ta,
+			func() any { if alTruthy(alHead(pr)) { return alCons(xaAirRaLoopStatsFn(alTail(pr), tx, ta), acc) }; return acc }(),
+		)
+	} else {
+		return xaAirRaLoopStatsForms(alTail(forms), tx, ta, acc)
+	}
+}
+
+// `--call xa-air-ra-loop-stats --aln-file-arg <air-l>`: per-function loop allocation statistics of an AIR-L module
+// dump (`alien --emit-air-l`), one `(name (x64 ...) (a64 ...))` entry each (fields as xa-air-ra-loop-stats-res).
+func xaAirRaLoopStats(forms any) any {
+	mod := func() any {
+		if (pairp(forms) &&
+			pairp(alHead(forms)) &&
+			alEqual(xaAirIdentStr(alHead(alHead(forms))), "air-module")) {
+			return alHead(forms)
+		} else if pairp(forms) {
+			return forms
+		} else {
+			return nil
+		}
+	}()
+	return xaAirRaLoopStatsForms(
+		func() any { if (mod == nil) { return nil }; return alTail(mod) }(),
+		xaAirRaTargetX64(),
+		xaAirRaTargetA64(),
+		nil,
+	)
 }
 
