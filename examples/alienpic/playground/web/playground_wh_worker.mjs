@@ -1,5 +1,5 @@
 // examples/alienpic/playground/web/playground_wh_worker.mjs
-// Dedicated ES-module Web Worker hosting alienpic_warehouse.wasm (AlienDW ALNDW1 + SQL-99).
+// Dedicated ES-module Web Worker hosting alienpic_warehouse.wasm (AlienDW ALNDW1 + Wave 7 AlienQL).
 // Echoes (workerGen, resetEpoch, catalogRev) on every response for host 3-tuple admission checks,
 // and supports AlienOS 2-phase staged linear ArrayBuffer transfers (STAGE_TRANSFER -> IPC_RELEASE/IPC_DISCARD).
 
@@ -163,9 +163,9 @@ async function handleMsg(msg) {
     return { id, type, workerGen, resetEpoch, catalogRev, ok: !!res.ok, data: res, error: res.error || "", ms: performance.now() - t0 };
   }
 
-  if (type === "QUERY_SQL") {
-    const req = { ...catalog, sql: String(msg.sql || "") };
-    const res = callWasm("wh_query_sql", TE.encode(JSON.stringify(req)), 524288);
+  if (type === "QUERY_AQL") {
+    const req = { ...catalog, aql: String(msg.aql || "") };
+    const res = callWasm("wh_query_aql", TE.encode(JSON.stringify(req)), 524288);
     return { id, type, workerGen, resetEpoch, catalogRev, ok: !!res.ok, data: res, error: res.error || "", ms: performance.now() - t0 };
   }
 

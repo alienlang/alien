@@ -293,16 +293,21 @@ assert(ssr.body.includes("&lt;script&gt;alert(1)&lt;/script&gt;"), "SafeHtml SSR
 assert(!ssr.body.includes("<script>"), "SafeHtml SSR must never emit raw <script>");
 console.log(`[PASS] 6. Bit-exact binary RFC 7578 multipart upload (post #${newPostId}) + XSS-safe SafeHtml SSR`);
 
-// 7. Test interactive SQL Console (SHOW TABLES, INSERT, UPDATE, SELECT, DELETE) + reload WAL replay!
-const showT = JSON.parse((await engine.request({ method: "POST", path: "/api/sql", body: JSON.stringify({ sql: "SHOW TABLES" }) })).body);
+// 7. Test interactive AlienDB AlienQL (AQL) Console ((tables), (insert), (update), (query), (render-sql), (delete)) + reload WAL replay!
+const showT = JSON.parse((await engine.request({ method: "POST", path: "/api/aql", body: JSON.stringify({ aql: "(tables)" }) })).body);
 assert.equal(showT.ok, true);
 assert(showT.rows.length >= 4);
 
-const ins = JSON.parse((await engine.request({ method: "POST", path: "/api/sql", body: JSON.stringify({ sql: presets.sql_boost.sql }) })).body);
+// Raw SQL execution must be rejected fail-closed (AlienDB executes AlienQL only!)
+const rawSqlReject = await engine.request({ method: "POST", path: "/api/aql", body: JSON.stringify({ aql: "SELECT * FROM posts" }) });
+assert.equal(rawSqlReject.status, 400, "Raw SQL must be rejected by AlienDB AQL-only engine");
+assert(/AlienQL/i.test(JSON.parse(rawSqlReject.body).error), "Rejection must explain AlienQL-only policy");
+
+const ins = JSON.parse((await engine.request({ method: "POST", path: "/api/aql", body: JSON.stringify({ aql: presets.aql_boost.aql }) })).body);
 assert.equal(ins.ok, true);
 assert.equal(ins.affected, 1);
 
-const upd = JSON.parse((await engine.request({ method: "POST", path: "/api/sql", body: JSON.stringify({ sql: "UPDATE posts SET likes = 7777 WHERE id = 99" }) })).body);
+const upd = JSON.parse((await engine.request({ method: "POST", path: "/api/aql", body: JSON.stringify({ aql: "(update posts :set ((likes 7777)) :where (= id 99))" }) })).body);
 assert.equal(upd.ok, true);
 assert.equal(upd.affected, 1);
 
@@ -315,18 +320,42 @@ const engine2 = await createPlaygroundEngine({
 await engine2.init(backendSrc);
 const selAfterReload = JSON.parse((await engine2.request({
   method: "POST",
-  path: "/api/sql",
-  body: JSON.stringify({ sql: "SELECT id, world, likes FROM posts WHERE id = 99" }),
+  path: "/api/aql",
+  body: JSON.stringify({ aql: "(query :from posts :select (id world likes) :where (= id 99))" }),
 })).body);
 assert.equal(selAfterReload.ok, true);
 assert.equal(selAfterReload.rows.length, 1);
 assert.equal(selAfterReload.rows[0][1], "Europa");
 assert.equal(selAfterReload.rows[0][2], "7777", "ADBM+ADBC+ADBW WAL replay must survive simulated browser reload");
+assert(selAfterReload.rendered_sql && selAfterReload.rendered_sql.includes("SELECT"), "AlienDB AQL must attach export-only rendered_sql via exp.db.sql_render");
+
+// Verify grouped AlienQL aggregation + explicit (render-sql :postgres ...) + (render-ddl :sqlite ...)
+const grpRes = JSON.parse((await engine2.request({
+  method: "POST",
+  path: "/api/aql",
+  body: JSON.stringify({ aql: "(query :from posts :group (world) :select ((as (count *) posts) (as (sum likes) total_likes)) :order ((desc total_likes)))" }),
+})).body);
+assert.equal(grpRes.ok, true);
+assert.equal(grpRes.rows.length, 6, "Grouped AlienDB AQL query must aggregate all 6 worlds");
+const rendRes = JSON.parse((await engine2.request({
+  method: "POST",
+  path: "/api/aql",
+  body: JSON.stringify({ aql: "(render-sql :postgres (query :from posts :select (id world) :where (= world \"Europa\") :limit 5))" }),
+})).body);
+assert.equal(rendRes.ok, true);
+assert(rendRes.rendered_sql.includes("$1"), "exp.db.sql_render must emit parameterized PostgreSQL SQL");
+const ddlRes = JSON.parse((await engine2.request({
+  method: "POST",
+  path: "/api/aql",
+  body: JSON.stringify({ aql: "(render-ddl :sqlite posts)" }),
+})).body);
+assert.equal(ddlRes.ok, true);
+assert(ddlRes.rendered_sql.includes("CREATE TABLE"), "render-ddl must render CREATE TABLE DDL via exp.db.sql_render");
 
 const delRes = JSON.parse((await engine2.request({
   method: "POST",
-  path: "/api/sql",
-  body: JSON.stringify({ sql: "DELETE FROM posts WHERE id = 99" }),
+  path: "/api/aql",
+  body: JSON.stringify({ aql: "(delete posts :where (= id 99))" }),
 })).body);
 assert.equal(delRes.ok, true);
 assert.equal(delRes.affected, 1);
@@ -363,9 +392,9 @@ await engine3.init(backendSrc);
 const postCheck = JSON.parse((await engine3.request({ method: "GET", path: `/api/posts/${newPostId}` })).body);
 assert.equal(postCheck.post.id, newPostId, "Compacted ADBC checkpoint must retain uploaded post");
 engine3.close();
-console.log("[PASS] 7. Interactive AlienDB SQL console + ADBM/ADBC/ADBW WAL replay + compaction verified");
+console.log("[PASS] 7. Interactive AlienDB AlienQL (AQL) + render-only SQL export + ADBM/ADBC/ADBW WAL replay & compaction verified");
 
-// 8. Adversarial red-team regressions (large >1MB response resize, concurrent WAL mutex, SQL guards, auth on SQL DML, OOM cap, 404/429).
+// 8. Adversarial red-team regressions (large >1MB response resize, concurrent WAL mutex, AQL guards, auth on AQL DML, OOM cap, 404/429).
 // 8a. Large >760 KiB binary upload -> response > 1,000,000 B resizes cleanly (no -1000000 sentinel collision!)
 const bigJpeg = new Uint8Array(780 * 1024);
 bigJpeg[0] = 0xff; bigJpeg[1] = 0xd8; bigJpeg[bigJpeg.length - 2] = 0xff; bigJpeg[bigJpeg.length - 1] = 0xd9;
@@ -388,24 +417,27 @@ assert(conc.every((r) => r.status === 200));
 const pAfter = JSON.parse((await engine2.request({ method: "GET", path: `/api/posts/${bigId}` })).body).post.likes;
 assert.equal(pAfter, pBefore + 4, "4 concurrent likes must serialize with zero lost updates");
 
-// 8c. Auth enforcement on SQL DML & custom POST routes under :require-auth t
+// 8c. Auth enforcement on AlienQL DML & custom POST routes under :require-auth t
 const strictAuthBe = backendSrc.replace("(config :require-auth nil)", "(config :require-auth t)") +
   '\n(route "POST" "/api/custom-write" (json-obj "user" (current-user)))\n';
 assert.equal(engine2.setBackendSrc(strictAuthBe).ok, true);
-assert.equal((await engine2.request({ method: "POST", path: "/api/sql", body: '{"sql":"DELETE FROM posts WHERE id = 1"}', useAuth: false })).status, 401);
+assert.equal((await engine2.request({ method: "POST", path: "/api/aql", body: '{"aql":"(delete posts :where (= id 1))"}', useAuth: false })).status, 401);
 assert.equal((await engine2.request({ method: "POST", path: "/api/custom-write", useAuth: false })).status, 401);
 const authedCustom = await engine2.request({ method: "POST", path: "/api/custom-write", useAuth: true });
 assert.equal(authedCustom.status, 200);
 assert.equal(JSON.parse(authedCustom.body).user, "@nova");
 
-// 8d. Fail-closed SQL trailing tokens, PK update, type validation, unknown WHERE col, and LIKE anchoring
-assert.equal((await engine2.request({ method: "POST", path: "/api/sql", body: '{"sql":"DELETE FROM posts WHER id = 1"}' })).status, 400);
-assert.equal((await engine2.request({ method: "POST", path: "/api/sql", body: '{"sql":"UPDATE posts SET id = 999 WHERE id = 1"}' })).status, 400);
-assert.equal((await engine2.request({ method: "POST", path: "/api/sql", body: '{"sql":"UPDATE posts SET likes = \'oops\' WHERE id = 1"}' })).status, 400);
-assert.equal((await engine2.request({ method: "POST", path: "/api/sql", body: '{"sql":"SELECT id FROM posts WHERE nope = 1"}' })).status, 400);
-const likePrefix = JSON.parse((await engine2.request({ method: "POST", path: "/api/sql", body: '{"sql":"SELECT world FROM posts WHERE world LIKE \'Euro%\' LIMIT 3"}' })).body);
+// 8d. Fail-closed AlienQL trailing forms, PK update, type validation, empty (or), 61-bit int overflow, invalid grouped :select, unknown WHERE col, and LIKE anchoring
+assert.equal((await engine2.request({ method: "POST", path: "/api/aql", body: '{"aql":"(delete posts :wher (= id 1))"}' })).status, 400);
+assert.equal((await engine2.request({ method: "POST", path: "/api/aql", body: '{"aql":"(delete posts :where (or))"}' })).status, 400, "Empty (or) must fail closed");
+assert.equal((await engine2.request({ method: "POST", path: "/api/aql", body: '{"aql":"(query :from posts :group (world) :select (nope (count *)))"}' })).status, 400, "Unknown non-agg column in grouped :select must fail closed");
+assert.equal((await engine2.request({ method: "POST", path: "/api/aql", body: '{"aql":"(query :from posts :where (= id 1152921504606846976))"}' })).status, 400, "2^60 integer literal must fail closed");
+assert.equal((await engine2.request({ method: "POST", path: "/api/aql", body: '{"aql":"(update posts :set ((id 999)) :where (= id 1))"}' })).status, 400);
+assert.equal((await engine2.request({ method: "POST", path: "/api/aql", body: '{"aql":"(update posts :set ((likes \\"oops\\")) :where (= id 1))"}' })).status, 400);
+assert.equal((await engine2.request({ method: "POST", path: "/api/aql", body: '{"aql":"(query :from posts :select (id) :where (= nope 1))"}' })).status, 400);
+const likePrefix = JSON.parse((await engine2.request({ method: "POST", path: "/api/aql", body: '{"aql":"(query :from posts :select (world) :where (like world \\"Euro%\\") :limit 3)"}' })).body);
 assert(likePrefix.rows.length > 0 && likePrefix.rows.every((r) => r[0] === "Europa"));
-const likeNoMatch = JSON.parse((await engine2.request({ method: "POST", path: "/api/sql", body: '{"sql":"SELECT world FROM posts WHERE world LIKE \'ropa%\' LIMIT 3"}' })).body);
+const likeNoMatch = JSON.parse((await engine2.request({ method: "POST", path: "/api/aql", body: '{"aql":"(query :from posts :select (world) :where (like world \\"ropa%\\") :limit 3)"}' })).body);
 assert.equal(likeNoMatch.rows.length, 0);
 
 // 8e. Evaluator 64 KiB string blowup cap, improper list guard, structural equality, 404 orphan checks, 429 rate-limit
@@ -431,17 +463,17 @@ const packed = packFeedItemEvent({ id: 3000000, world_idx: -1, likes: 5, photo: 
 assert(packed.a0 >= 2000000 && packed.a0 < 3000000);
 assert(packed.a1 >= 0 && packed.a1 < 2147483648);
 assert(!packed.str.includes('"'));
-console.log("[PASS] 8. Adversarial red-team regressions (1MB upload, mutex, SQL/auth/OOM/rate-limit/packing) passed");
+console.log("[PASS] 8. Adversarial red-team regressions (1MB upload, mutex, AQL/auth/OOM/rate-limit/packing) passed");
 
-// 9. Verify syntax highlighter produces safe DOM spans for both Alien and SQL.
+// 9. Verify syntax highlighter produces safe DOM spans for Alien & AlienQL (AQL).
 const codeEl = doc.createElement("code");
 highlightInto(doc, codeEl, '(config :like-step 10) ;; live\n(def hi () "ok")', "aln");
 const alnClasses = new Set(codeEl.children.map((c) => c.className).filter(Boolean));
 assert(alnClasses.has("tok-kw") && alnClasses.has("tok-key") && alnClasses.has("tok-num") && alnClasses.has("tok-cmt") && alnClasses.has("tok-str"));
-highlightInto(doc, codeEl, "SELECT id FROM posts WHERE world = 'Europa'; -- q", "sql");
-const sqlClasses = new Set(codeEl.children.map((c) => c.className).filter(Boolean));
-assert(sqlClasses.has("tok-kw") && sqlClasses.has("tok-str") && sqlClasses.has("tok-cmt"));
-console.log("[PASS] 9. Zero-innerHTML Alien & SQL syntax highlighter verified");
+highlightInto(doc, codeEl, '(query :from posts :where (= world "Europa") :limit 10) ;; aql', "aln");
+const aqlClasses = new Set(codeEl.children.map((c) => c.className).filter(Boolean));
+assert(aqlClasses.has("tok-kw") && aqlClasses.has("tok-key") && aqlClasses.has("tok-str") && aqlClasses.has("tok-cmt"));
+console.log("[PASS] 9. Zero-innerHTML Alien & AlienQL syntax highlighter verified");
 
 // ===========================================================================
 // Playground v2 E2E Groups 10 - 13 (AlienDW, Alien-ML, Mini-GPT, Brand & CSP)
@@ -512,32 +544,74 @@ assert.equal(sum50k.account_rows, 10000);
 assert.equal(sum50k.engagement_rows, 40000);
 assert.equal(sum50k.funnel.length, 6);
 
-// Legal SQL-99 queries (funnel + star-schema join)
-const qFunnel = whCall("wh_query_sql", TE2.encode(JSON.stringify({
+// Legal Wave 7 AlienQL queries (funnel + star-schema join + render-sql export)
+const qFunnel = whCall("wh_query_aql", TE2.encode(JSON.stringify({
   users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
-  sql: "SELECT creator_world, COUNT(*) AS exposures, SUM(engaged) AS eng FROM engagement_events GROUP BY creator_world ORDER BY exposures DESC LIMIT 6",
+  aql: "(query :from engagement_events :group (creator_world) :select ((as (count *) exposures) (as (sum engaged) eng)) :order ((desc exposures)) :limit 6)",
 })));
 assert.equal(qFunnel.ok, true);
 assert.equal(qFunnel.rows.length, 6);
+assert(qFunnel.rendered_sql && qFunnel.rendered_sql.includes("SELECT"), "AlienDW AQL must return export-only rendered_sql via exp.dw.sql_render");
 
-const qJoin = whCall("wh_query_sql", TE2.encode(JSON.stringify({
+const qJoin = whCall("wh_query_aql", TE2.encode(JSON.stringify({
   users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
-  sql: "SELECT u.home_world, COUNT(*) AS n, SUM(e.engaged) AS eng FROM engagement_events e JOIN users_dim u ON e.user_id = u.user_id GROUP BY u.home_world LIMIT 6",
+  aql: "(query :from engagement_events :join ((inner users_dim :on (= engagement_events.user_id users_dim.user_id))) :group (home_world) :select ((as (count *) n) (as (sum engaged) eng)) :limit 6)",
 })));
 assert.equal(qJoin.ok, true);
 assert.equal(qJoin.rows.length, 6);
 
-// Adversarial pre-execution AST join policy guards (must reject even under WHERE 1 = 0!)
-const qFactFact = whCall("wh_query_sql", TE2.encode(JSON.stringify({
+// Explicit raw SQL rejection in AlienDW (AlienDW executes AlienQL only!)
+const qRawSql = whCall("wh_query_aql", TE2.encode(JSON.stringify({
   users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
-  sql: "SELECT e.creator_world FROM engagement_events e JOIN account_events a ON e.user_id = a.user_id WHERE 1 = 0",
+  aql: "SELECT creator_world, COUNT(*) FROM engagement_events GROUP BY creator_world",
 })));
-assert.equal(qFactFact.ok, false, "Fact-to-fact JOIN must be blocked even under WHERE 1 = 0");
-const qWrongSide = whCall("wh_query_sql", TE2.encode(JSON.stringify({
+assert.equal(qRawSql.ok, false, "AlienDW must reject raw SQL strings fail-closed");
+
+// Explicit render-only SQL export via (render-sql :postgres (query ...))
+const qRenderSql = whCall("wh_query_aql", TE2.encode(JSON.stringify({
   users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
-  sql: "SELECT u.home_world FROM users_dim u JOIN engagement_events e ON u.user_id = e.user_id",
+  aql: "(render-sql :postgres (query :from engagement_events :where (= creator_world \"Europa\") :select (event_id post_id) :limit 5))",
+})));
+assert.equal(qRenderSql.ok, true);
+assert(qRenderSql.rendered_sql.includes("$1"), "exp.dw.sql_render must render parameterized PostgreSQL export SQL");
+
+// Adversarial pre-execution AQL join policy guards (must reject even under :where false!)
+const qFactFact = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(query :from engagement_events :join ((inner account_events :on (= engagement_events.user_id account_events.user_id))) :where false :select (creator_world))",
+})));
+assert.equal(qFactFact.ok, false, "Fact-to-fact JOIN must be blocked even under :where false");
+const qWrongSide = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(query :from users_dim :join ((inner engagement_events :on (= users_dim.user_id engagement_events.user_id))) :select (home_world))",
 })));
 assert.equal(qWrongSide.ok, false, "Inverted join with fact table on right must be rejected");
+// Duplicate :join / :from smuggling + nested unbounded concat inside allowlisted length() must fail closed!
+const qDupJoin = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(query :from engagement_events :join () :join ((inner users_dim :on (= engagement_events.creator_world users_dim.home_world))) :select (creator_world))",
+})));
+assert.equal(qDupJoin.ok, false, "Duplicate :join clause smuggling non-PK join must be rejected fail-closed");
+const qDupFrom = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(query :from users_dim :from engagement_events :select (creator_world))",
+})));
+assert.equal(qDupFrom.ok, false, "Duplicate :from clause must be rejected fail-closed");
+const qNestedConcat = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(query :from engagement_events :select ((as (length (concat creator_world creator_world)) n)) :limit 5)",
+})));
+assert.equal(qNestedConcat.ok, false, "Nested unbounded concat inside length() must be rejected fail-closed");
+const qWhereConcat = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(query :from engagement_events :where (> (length (concat creator_world creator_world)) 0) :select (creator_world) :limit 5)",
+})));
+assert.equal(qWhereConcat.ok, false, "Nested unbounded concat inside :where predicate must be rejected fail-closed");
+const qAggConcat = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(query :from engagement_events :select ((as (sum (length (concat creator_world creator_world))) x)))",
+})));
+assert.equal(qAggConcat.ok, false, "Nested unbounded concat inside SUM/AVG aggregate expression must be rejected fail-closed");
 
 // Corrupted ALNDW1 import rejection under TrustUntrusted
 const badDw = packBytes.users_dim_200.slice();
@@ -614,14 +688,14 @@ const whClient = createWarehouseClient({
           } else if (msg.type === "ENCODE_DELTA") {
             const r = whCall("wh_encode_delta", TE2.encode(JSON.stringify({ table: msg.table, rows: msg.rows })));
             w.onmessage?.({ data: { id: msg.id, type: "ENCODE_DELTA", workerGen: gen, resetEpoch: wEpoch, catalogRev: wRev, ok: r.ok, data: r, ms: 1 } });
-          } else if (msg.type === "QUERY_SQL") {
+          } else if (msg.type === "QUERY_AQL") {
             if (hangFirstQuery) { hangFirstQuery = false; return; }
             if (injectStaleReply) {
               injectStaleReply = false;
-              w.onmessage?.({ data: { id: msg.id, type: "QUERY_SQL", workerGen: gen - 1, resetEpoch: wEpoch, catalogRev: wRev, ok: true, data: { ok: true, cols: ["poison"], rows: [["stale"]] }, ms: 1 } });
+              w.onmessage?.({ data: { id: msg.id, type: "QUERY_AQL", workerGen: gen - 1, resetEpoch: wEpoch, catalogRev: wRev, ok: true, data: { ok: true, cols: ["poison"], rows: [["stale"]] }, ms: 1 } });
             }
-            const r = whCall("wh_query_sql", TE2.encode(JSON.stringify({ ...wCatalog, sql: msg.sql })));
-            w.onmessage?.({ data: { id: msg.id, type: "QUERY_SQL", workerGen: gen, resetEpoch: wEpoch, catalogRev: wRev, ok: r.ok, data: r, ms: 1 } });
+            const r = whCall("wh_query_aql", TE2.encode(JSON.stringify({ ...wCatalog, aql: msg.aql })));
+            w.onmessage?.({ data: { id: msg.id, type: "QUERY_AQL", workerGen: gen, resetEpoch: wEpoch, catalogRev: wRev, ok: r.ok, data: r, ms: 1 } });
           }
         }, 5);
       },
@@ -639,14 +713,14 @@ await whClient.appendDeltaEvent("engagement_events", {
 assert.equal(whClient.getState().deltaCount, 1);
 
 // (1) Timeout terminates hung worker, respawns, re-hydrates catalog+deltas, and returns updated row count (1501)!
-const qAfterRespawn = await whClient.querySql("SELECT COUNT(*) AS n FROM engagement_events");
+const qAfterRespawn = await whClient.queryAql("(query :from engagement_events :select ((as (count *) n)))");
 assert.equal(qAfterRespawn.ok, true);
 assert.equal(qAfterRespawn.rows[0][0], 1501, "Respawned worker must preserve live OLTP delta rows");
 assert.equal(whSpawnCount, 2, "Watchdog must have terminated hung worker #1 and respawned #2");
 
 // (2) Stale workerGen reply must be discarded by 3-tuple admission check
 injectStaleReply = true;
-const qClean = await whClient.querySql("SELECT COUNT(*) AS n FROM users_dim");
+const qClean = await whClient.queryAql("(query :from users_dim :select ((as (count *) n)))");
 assert.equal(qClean.ok, true);
 assert.equal(qClean.cols[0], "n", "Stale workerGen poison reply must be discarded");
 
@@ -655,14 +729,14 @@ failNextResetHydration = true;
 await whClient.resetDeltas();
 assert.equal(whClient.getState().resetEpoch, 2);
 assert.equal(whClient.getState().deltaCount, 0);
-const qAfterReset = await whClient.querySql("SELECT COUNT(*) AS n FROM engagement_events");
+const qAfterReset = await whClient.queryAql("(query :from engagement_events :select ((as (count *) n)))");
 assert.equal(qAfterReset.rows[0][0], 1500, "Failed reset hydration + respawn recovery must NEVER resurrect cleared deltas");
 
 // (3b) Sibling-tab durable stateRev bump reconciles BOTH tables automatically on next query!
 await mockDeltaStore.appendAtomic("account_events", {
   user_id: 1, event_type: "login", device: "mobile", session_sec: 45, ts_sec: 1796550200,
 }, whClient.getState().resetEpoch);
-const qSibling = await whClient.querySql("SELECT COUNT(*) AS n FROM account_events");
+const qSibling = await whClient.queryAql("(query :from account_events :select ((as (count *) n)))");
 assert.equal(qSibling.rows[0][0], 501, "Sibling-tab durable delta must reconcile via stateRev");
 
 // (3c) Late-deadline reset aborts BEFORE mutating durable state!
@@ -681,11 +755,11 @@ const whFailClient = createWarehouseClient({
     return { onmessage: null, onerror: null, terminate() {}, postMessage() {} };
   },
 });
-await assert.rejects(() => whFailClient.querySql("SELECT 1"), /timed out|deadline/i);
+await assert.rejects(() => whFailClient.queryAql("(tables)"), /timed out|deadline/i);
 assert(alwaysHangSpawns <= 3, `recoverySpawns cap violated: spawns=${alwaysHangSpawns}`);
 whClient.close();
 whFailClient.close();
-console.log("[PASS] 10. AlienDW 50K scan, SQL-99 AST/DwPlan guards, delta capture, watchdog respawn & resetEpoch fencing");
+console.log("[PASS] 10. AlienDW 50K scan, Wave 7 AlienQL/DwPlan guards, render-only SQL export, delta capture, watchdog respawn & resetEpoch fencing");
 
 // 11. Alien-ML RecSys Wasm (DCNv2 + Virality MLP), Sealed Test AUC, Live Browser Training & Feature Parity.
 const mlCall = await makeWasmJsonCaller(path.join(DIST, "alienpic_ml.wasm"));
@@ -853,11 +927,11 @@ const framedEngine = await createPlaygroundEngine({
 await framedEngine.init(backendSrc);
 assert.equal(framedWrites, 0, "Framed read-only cold boot must perform ZERO persistent storage writes");
 assert.equal((await framedEngine.request({ method: "GET", path: "/api/feed" })).status, 200);
-assert.equal((await framedEngine.request({ method: "POST", path: "/api/sql", body: JSON.stringify({ sql: "SELECT id FROM posts LIMIT 2" }) })).status, 200);
+assert.equal((await framedEngine.request({ method: "POST", path: "/api/aql", body: JSON.stringify({ aql: "(query :from posts :select (id) :limit 2)" }) })).status, 200);
 assert.equal((await framedEngine.request({ method: "POST", path: "/api/posts/24/like" })).status, 403, "Framed POST /like must be blocked");
-assert.equal((await framedEngine.request({ method: "POST", path: "/api/sql", body: JSON.stringify({ sql: "INSERT INTO posts VALUES (99,'Europa','@x','hi','photo_0',1,1)" }) })).status, 403, "Framed mutating SQL must be blocked");
-assert.equal((await framedEngine.request({ method: "POST", path: "/api/sql", body: JSON.stringify({ sql: "-- bypass comment\nINSERT INTO posts VALUES (99,'Europa','@x','hi','photo_0',1,1)" }) })).status, 403, "Comment-prefixed SQL mutation must be blocked in framed mode");
-assert.equal((await framedEngine.request({ method: "POST", path: "/api/sql", bodyBytes: TE2.encode(JSON.stringify({ sql: "INSERT INTO posts VALUES (99,'Europa','@x','hi','photo_0',1,1)" })) })).status, 403, "bodyBytes SQL mutation must be blocked in framed mode");
+assert.equal((await framedEngine.request({ method: "POST", path: "/api/aql", body: JSON.stringify({ aql: '(insert posts (99 "Europa" "@x" "hi" "photo_0" 1 1))' }) })).status, 403, "Framed mutating AlienQL must be blocked");
+assert.equal((await framedEngine.request({ method: "POST", path: "/api/aql", body: JSON.stringify({ aql: ';; bypass comment\n(insert posts (99 "Europa" "@x" "hi" "photo_0" 1 1))' }) })).status, 403, "Comment-prefixed AlienQL mutation must be blocked in framed mode");
+assert.equal((await framedEngine.request({ method: "POST", path: "/api/aql", bodyBytes: TE2.encode(JSON.stringify({ aql: '(insert posts (99 "Europa" "@x" "hi" "photo_0" 1 1))' })) })).status, 403, "bodyBytes AlienQL mutation must be blocked in framed mode");
 assert.equal((await framedEngine.request({ method: "POST", path: "/api/auth/session", allowFramedSession: true })).status, 403, "Caller-supplied allowFramedSession must NOT bypass framed lockout");
 assert.equal(framedEngine.setBackendSrc(backendSrc).ok, false, "Framed setBackendSrc must be blocked");
 await assert.rejects(() => framedEngine.resetDb(), /read-only/i);
@@ -999,14 +1073,16 @@ assert.equal(slotRestored.ok, true);
 assert.equal(osHost.getBootId(), 2, "Single-slot restoreDefaults must re-derive without rebooting");
 assert(osHost.findSlot("workbench", "o_vfs", OS_W).length > 0, "workbench o_vfs W slot must be restored");
 
-// Cancel token + SQL read-only lexer edge cases
+// Cancel token + AlienQL read-only lexer edge cases
 const cancelTok = osEngine.createPendingConfirmToken({
   action: "like_post", normalizedArgs: { post_id: 24 }, llmGenId: 50, aiGen: osHost.getDomainGen("alienai"),
 });
 assert.equal(osEngine.cancelConfirmToken(cancelTok.nonce), true);
 assert.equal((await osEngine.executeConfirmedLike(cancelTok.nonce, { postId: 24, llmGenId: 50, liveAiGen: osHost.getDomainGen("alienai"), liveLlmGenId: 50 })).ok, false);
-assert.equal(osEngine.isReadOnlySql("SELECT 'a;b' FROM posts"), true, "Semicolon inside SQL string literal must be allowed");
-assert.equal(osEngine.isReadOnlySql("SELECT1 FROM posts"), false, "SELECT1 identifier must NOT match SELECT");
+assert.equal(osEngine.isReadOnlyAql('(query :from posts :where (= caption "a)b;c"))'), true, "Parens and semicolons inside AQL string literal must be allowed");
+assert.equal(osEngine.isReadOnlyAql("(tables) (delete posts)"), false, "Multi-form AlienQL must be rejected fail-closed");
+assert.equal(osEngine.isReadOnlyAql("(query1 :from posts)"), false, "query1 identifier must NOT match query");
+assert.equal(osEngine.isReadOnlyAql("SELECT * FROM posts"), false, "Raw SQL must NOT be classified as read-only AlienQL");
 
 // Framed Read-Only double-latch inside AlienOS: sticky across reboot + shell mutating commands blocked!
 const framedOsHost = await createAlienOsHost({ osWasmBytes, framedReadOnly: true });
@@ -1118,7 +1194,7 @@ const osWhClient = createWarehouseClient({
 });
 const wbDwSlot = osHost.findSlot("workbench", "o_dw", OS_R);
 assert.equal(osHost.revokeSlot(wbDwSlot).ok, true);
-await assert.rejects(() => osWhClient.querySql("SELECT 1"), /ERR_REVOKED|CAP_DENIED/i, "Revoking o_dw must block Warehouse querySql");
+await assert.rejects(() => osWhClient.queryAql("(tables)"), /ERR_REVOKED|CAP_DENIED/i, "Revoking o_dw must block Warehouse queryAql");
 osWhClient.close();
 assert.equal(osHost.restoreDefaults().ok, true);
 
