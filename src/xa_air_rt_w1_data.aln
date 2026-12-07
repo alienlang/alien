@@ -722,7 +722,7 @@
    ))
 
 ;; Part 3 of the Group A helper routine bundle assembled by xa-air-rt-w1d-helper-routines:
-;; `rt_w1d_val_to_u8` .. `rt_w1d_f64_box` (5 routines), verbatim in template order.
+;; `rt_w1d_val_to_u8` .. `rt_w1d_f64_box` (4 routines), verbatim in template order.
 (def- xa-air-rt-w1d-helper-part-03 ()
   '(
     ;; u8 lane value of x: a BigInt is out of range, any other non-fixnum is "Expected integer" (as in alien-eval).
@@ -803,16 +803,6 @@
             (if (== (and hdr 248) 216)
               (ret (load f64 (i64->ptr (- w 5)) 8)))))
         (if (== tg 6) (tailcall "rt_w1d_big_to_f64" x))
-        (call-void "rt_err_not_f64" w)
-        (ret (f 0.0))))
-
-    ;; Strict f64 scalar (f64-vec-scale / f64-vec-axpy): integers are rejected
-    (routine "rt_w1d_scalar_f64" ((x val)) -> (f64)
-      (attrs noguard)
-      (let ((w i64 (val->i64 x)))
-        (if (== (and w 7) 5)
-          (if (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 216)
-            (ret (load f64 (i64->ptr (- w 5)) 8))))
         (call-void "rt_err_not_f64" w)
         (ret (f 0.0))))
 
@@ -1406,9 +1396,9 @@
             (ret res)))
         (portable (ret (f 0.0)))))
 
-    ;; AVX2+FMA f64 axpy d = sc*x + y: nf 4-lane blocks fused (vfmadd231pd with the y block as addend)
-    ;;, then nu unfused scalar lanes (x*sc)+y. Each block loads x and y before storing d (d may alias y).
-    (routine "rt_w1x_f64_axpy_avx" ((dp i64) (px i64) (py i64) (nf i64) (nu i64) (sc f64)) -> ()
+    ;; AVX2+FMA f64 axpy d = sc*x + y: nf 4-lane blocks fused (vfmadd231pd with the y block as addend), then nu
+    ;; unfused scalar lanes (x*sc)+y, returning res. Each block loads x and y before storing d (d may alias y).
+    (routine "rt_w1x_f64_axpy_avx" ((dp i64) (px i64) (py i64) (nf i64) (nu i64) (sc f64) (res val)) -> (val)
       (attrs noguard)
       (impl
         (x86-64
@@ -1441,7 +1431,7 @@
               (set! x (ptr+ x 8))
               (set! y (ptr+ y 8))
               (set! k (- k 1)))
-            (ret)))
+            (ret res)))
         ;; AArch64 (NEON): each 4-lane block as two fused 2-lane FMLA steps (sc*x + y, x and y loaded before d is
         ;; stored; y is loaded first and both products precede the stores so linear scan gives each FMLA its y
         ;; register as the accumulator), then nu unfused scalar lanes.
@@ -1471,11 +1461,11 @@
               (set! x (ptr+ x 8))
               (set! y (ptr+ y 8))
               (set! k (- k 1)))
-            (ret)))
-        (portable (ret))))
+            (ret res)))
+        (portable (ret res))))
 
-    ;; SSE2 f64 axpy d = (x*sc)+y unfused over nu lanes (two-lane mulpd/addpd, then one scalar lane).
-    (routine "rt_w1x_f64_axpy_sse" ((dp i64) (px i64) (py i64) (nu i64) (sc f64)) -> ()
+    ;; SSE2 f64 axpy d = (x*sc)+y unfused over nu lanes (two-lane mulpd/addpd, then one scalar lane), returning res.
+    (routine "rt_w1x_f64_axpy_sse" ((dp i64) (px i64) (py i64) (nu i64) (sc f64) (res val)) -> (val)
       (attrs noguard)
       (impl
         (x86-64
@@ -1492,8 +1482,8 @@
               (set! k (- k 1)))
             (if (!= (and nu 1) 0)
               (store f64 d 0 (fadd (fmul (load f64 x 0) sc) (load f64 y 0))))
-            (ret)))
-        (portable (ret))))
+            (ret res)))
+        (portable (ret res))))
    ))
 
 ;; Part 5 of the register-resident SIMD kernel bundle assembled by xa-air-rt-w1d-x64-simd-routines:
