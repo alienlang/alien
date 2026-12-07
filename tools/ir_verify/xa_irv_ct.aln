@@ -223,9 +223,12 @@
       ((not (null so)) (values c1 (xct-top)))
       (t
        (let ((orel (xct-orel-w (xct-objrel base disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w)))
-         (bind (s fx) (xct-rg-read-loop c1 (xct-base-ids base) orel nil t)
-           (let ((v (xcb-loaded-av s fx w signed-p (xcb-raw-regions-p c1 base))))
-             (values c1 (if (and (fx< ix 0) (xct-meta-load-p c1 base orel)) (xct-meta-av v orel) v)))))))))
+         (bind (s fx) (xct-rg-read-word c1 (xct-base-ids base) orel (if (fx< ix 0) w 0))
+           (let ((v (xcb-loaded-av s fx w signed-p (xcb-raw-regions-p c1 base)))
+                 (fv (if (fx< ix 0) (xct-fld-load c1 (xct-base-ids base) orel w) nil)))
+             (values c1 (cond ((not (null fv)) fv)
+                              ((and (fx< ix 0) (xct-meta-load-p c1 base orel)) (xct-meta-av v orel))
+                              (t v))))))))))
 
 ;; The 8-byte aligned stack slot offsets overlapping [off, off + w), in increasing order.
 (def xcb-span ((off i64) (w i64)) -> list
@@ -271,8 +274,8 @@
       (t
        (let* ((ids (xct-base-ids base))
               (unk (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) ids))
-              (c2 (xct-rg-write-loop c1 ids (xct-orel-w (xct-objrel base disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w)
-                                     (xct-store-taint c1 v) (and (fx= w 8) (xct-fx v)))))
+              (c2 (xct-heap-store c1 ids (xct-orel-w (xct-objrel base disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w) (if (fx< ix 0) w 0)
+                                  v (xct-store-taint c1 v) (and (fx= w 8) (xct-fx v)))))
          (if unk (xcb-unk-store c2 st v) (values c2 st)))))))
 
 ;; A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
@@ -423,6 +426,8 @@
 (def xcb-step-mov ((c xai-cfg-map) st ins (idx i64))
   (let ((op (nth 0 ins)))
     (cond
+      ((and (fx= op 1) (fx= (nth 2 ins) 12) (xct-hp-reg-p (xcb-reg st 12)))
+       (bind (c2 av) (xct-hp-copy c idx) (values c2 (xcb-set-vn st (nth 1 ins) av (xcb-fresh idx)) 0 nil)))
       ((fx= op 1) (values c (xcb-set-vn st (nth 1 ins) (xcb-reg st (nth 2 ins)) (xcb-vn st (nth 2 ins))) 0 nil))
       ((fx= op 4) (values c (xcb-set-vn st (nth 1 ins) (xct-const (nth 2 ins)) (xcb-fresh idx)) 0 nil))
       ((fx= op 56) (values c (xcb-set st (nth 1 ins) (xct-zext (xcb-reg st (nth 2 ins)) 32)) 0 nil))
@@ -1039,7 +1044,7 @@
          (c1 (put (put (put (put (put (put c "viol" nil) "vseen" (map)) "rdone" (map)) "mchg" nil) "inprog" (map)) "nctx" (map))))
     (bind (c2 ex) (xcb-call-fn c1 lbl st)
       (cond
-        ((and (not (get c2 "mchg")) (fx= sv (get-or c2 "sver" 0)) (equal gs0 (xcb-ser-map (get c2 "gs")))) c2)
+        ((and (not (get c2 "mchg")) (fx= sv (get-or c2 "sver" 0)) (equal gs0 (xcb-ser-map (get c2 "gs")))) (xct-noret-check c2 (cat "[B] " lbl) ex))
         ((fx> n 40) (put c2 "viol" (cons (cat "[B] " lbl ": interprocedural taint rounds did not converge (fail closed)") (get c2 "viol"))))
         (t (xcb-rounds c2 lbl st (fx+ n 1)))))))
 
