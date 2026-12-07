@@ -2322,6 +2322,8 @@ def xrt_tool_shard_files(repo_root):
 # local
 def xrt_fmt_check_bench_files():
     return [
+        "bench/power_grid/alien_arm.aln",
+        "bench/power_grid/run.aln",
         "bench/astro_ephem/alien_arm.aln",
         "bench/astro_ephem/run.aln",
         "bench/rf_network/alien_arm.aln",
@@ -2551,6 +2553,9 @@ def xrt_fmt_check_bench_files():
 # local
 def xrt_fmt_check_test_files():
     return [
+        "tests/exp_power_grid_test.aln",
+        "tests/exp_power_grid_edge_test.aln",
+        "tests/exp_power_grid_review_test.aln",
         "tests/exp_astro_ephem_test.aln",
         "tests/exp_astro_ephem_edge_test.aln",
         "tests/exp_rf_network_test.aln",
@@ -3177,6 +3182,7 @@ def xrt_wave1_exp_jobs_b(repo, env_s, wd):
         xrt_cmd_job("exp-color-cie-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["color_cie"]), env_s, wd, None),
         xrt_cmd_job("exp-astro-ephem-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["astro_ephem"]), env_s, wd, None),
         xrt_cmd_job("exp-rf-network-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["rf_network"]), env_s, wd, None),
+        xrt_cmd_job("exp-power-grid-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["power_grid"]), env_s, wd, None),
         xrt_cmd_job("exp-sharm-optics-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sharm_optics"]), env_s, wd, None),
         xrt_cmd_job("exp-mvg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["mvg"]), env_s, wd, None),
         xrt_cmd_job("exp-mplan-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["mplan"]), env_s, wd, None),
