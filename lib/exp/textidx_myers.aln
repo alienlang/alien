@@ -38,51 +38,108 @@
     (if (fx= i (len state)) state (init-state (put state i (word-mask)) (fx+ i 2))))
 
   ;; Propagate the D0 addition carry and the two horizontal shift carries independently.
-  ;; Carry bits are (addition, HP, HN) from least significant to most significant.
-  (defmacro step-word (eqbits vp vn carry top)
-    `(let* ((e# ,eqbits) (p# ,vp) (n# ,vn) (c# ,carry) (top# ,top) (mask# (word-mask))
+  ;; Carry bits are (addition, HP, HN) from least significant to most significant; the score delta reads
+  ;; HP and HN at bit s of the block without a branch.
+  (defmacro step-word (eqbits vp vn carry s)
+    `(let* ((e# ,eqbits) (p# ,vp) (n# ,vn) (c# ,carry) (mask# (word-mask))
             (x# (fxor e# n#)) (sum# (fx+ (fx+ (fxand e# p#) p#) (fxand c# 1)))
             (d0# (fxor (fxxor (fxand sum# mask#) p#) e#))
             (hp# (fxor n# (fxxor mask# (fxor d0# p#)))) (hn# (fxand d0# p#))
             (carry-out# (fxor (fxshr sum# 56) (fxor (fxand (fxshr hp# 54) 2) (fxand (fxshr hn# 53) 4))))
             (ph# (fxor (fxand (fxshl hp# 1) mask#) (fxand (fxshr c# 1) 1)))
             (mh# (fxor (fxand (fxshl hn# 1) mask#) (fxshr c# 2)))
-            (delta# (fx- (if (fx= (fxand hp# top#) 0) 0 1) (if (fx= (fxand hn# top#) 0) 0 1))))
+            (delta# (fx- (fxand (fxshr hp# ,s) 1) (fxand (fxshr hn# ,s) 1))))
        (values (fxor mh# (fxxor mask# (fxor x# ph#))) (fxand ph# x#) carry-out# delta#)))
 
-  ;; A scan with an empty output buffer computes only the final global distance.
-  (def- scan-one ((text u8-vec) (masks i64-vec) (seed i64) (top i64) (i i64) (vp i64) (vn i64)
-                  (score i64) (out !i32-vec)) -> (pair i64 i32-vec)
+  ;; Record the score after one more text byte; a generic global-distance scan passes an empty buffer.
+  (defmacro record (out next d)
+    `(if (fx= (len ,out) 0) ,out (put ,out ,next ,d)))
+
+  ;; Semiglobal one-block scan (zero carry-in): VP, VN and the score stay in registers.
+  (def- search-one ((text u8-vec) (masks i64-vec) (s i64) (i i64) (vp i64) (vn i64) (score i64)
+                    (out !i32-vec)) -> (pair i64 i32-vec)
     (if (fx= i (len text)) (cons score out)
-      (bind (p n carry delta) (step-word (wide masks (u8-vec-ref text i)) vp vn seed top)
-        (let* ((next (fx+ i 1)) (d (fx+ score delta))
-               ((out !i32-vec) (if (fx= (len out) 0) out (put out next d))))
-          (scan-one text masks seed top next p n d out)))))
+      (bind (p n carry delta) (step-word (wide masks (u8-vec-ref text i)) vp vn 0 s)
+        (let ((next (fx+ i 1)) (d (fx+ score delta)))
+          (search-one text masks s next p n d (put out next d))))))
+
+  ;; Semiglobal two-block scan for patterns of 57 to 112 bytes.
+  (def- search-two ((text u8-vec) (masks i64-vec) (s i64) (i i64) (p0 i64) (n0 i64) (p1 i64) (n1 i64)
+                    (score i64) (out !i32-vec)) -> (pair i64 i32-vec)
+    (if (fx= i (len text)) (cons score out)
+      (let ((b (fxshl (u8-vec-ref text i) 1)))
+        (bind (q0 m0 c0 e0) (step-word (wide masks b) p0 n0 0 s)
+          (bind (q1 m1 c1 delta) (step-word (wide masks (fx+ b 1)) p1 n1 c0 s)
+            (let ((next (fx+ i 1)) (d (fx+ score delta)))
+              (search-two text masks s next q0 m0 q1 m1 d (put out next d))))))))
+
+  ;; Semiglobal three-block scan for patterns of 113 to 168 bytes.
+  (def- search-three ((text u8-vec) (masks i64-vec) (s i64) (i i64) (p0 i64) (n0 i64) (p1 i64) (n1 i64)
+                      (p2 i64) (n2 i64) (score i64) (out !i32-vec)) -> (pair i64 i32-vec)
+    (if (fx= i (len text)) (cons score out)
+      (let ((b (fx* (u8-vec-ref text i) 3)))
+        (bind (q0 m0 c0 e0) (step-word (wide masks b) p0 n0 0 s)
+          (bind (q1 m1 c1 e1) (step-word (wide masks (fx+ b 1)) p1 n1 c0 s)
+            (bind (q2 m2 c2 delta) (step-word (wide masks (fx+ b 2)) p2 n2 c1 s)
+              (let ((next (fx+ i 1)) (d (fx+ score delta)))
+                (search-three text masks s next q0 m0 q1 m1 q2 m2 d (put out next d)))))))))
+
+  ;; Global one-block distance (HP carry-in one) without a score buffer.
+  (def- distance-one ((text u8-vec) (masks i64-vec) (s i64) (i i64) (vp i64) (vn i64) (score i64)) -> i64
+    (if (fx= i (len text)) score
+      (bind (p n carry delta) (step-word (wide masks (u8-vec-ref text i)) vp vn 2 s)
+        (distance-one text masks s (fx+ i 1) p n (fx+ score delta)))))
+
+  ;; Global two-block distance for patterns of 57 to 112 bytes.
+  (def- distance-two ((text u8-vec) (masks i64-vec) (s i64) (i i64) (p0 i64) (n0 i64) (p1 i64) (n1 i64)
+                      (score i64)) -> i64
+    (if (fx= i (len text)) score
+      (let ((b (fxshl (u8-vec-ref text i) 1)))
+        (bind (q0 m0 c0 e0) (step-word (wide masks b) p0 n0 2 s)
+          (bind (q1 m1 c1 delta) (step-word (wide masks (fx+ b 1)) p1 n1 c0 s)
+            (distance-two text masks s (fx+ i 1) q0 m0 q1 m1 (fx+ score delta)))))))
+
+  ;; Global three-block distance for patterns of 113 to 168 bytes.
+  (def- distance-three ((text u8-vec) (masks i64-vec) (s i64) (i i64) (p0 i64) (n0 i64) (p1 i64) (n1 i64)
+                        (p2 i64) (n2 i64) (score i64)) -> i64
+    (if (fx= i (len text)) score
+      (let ((b (fx* (u8-vec-ref text i) 3)))
+        (bind (q0 m0 c0 e0) (step-word (wide masks b) p0 n0 2 s)
+          (bind (q1 m1 c1 e1) (step-word (wide masks (fx+ b 1)) p1 n1 c0 s)
+            (bind (q2 m2 c2 delta) (step-word (wide masks (fx+ b 2)) p2 n2 c1 s)
+              (distance-three text masks s (fx+ i 1) q0 m0 q1 m1 q2 m2 (fx+ score delta))))))))
 
   ;; Thread one private block state across text columns without allocating per word or per byte.
-  (def- scan-blocks ((text u8-vec) (masks i64-vec) (words i64) (seed i64) (top i64) (i i64)
+  (def- scan-blocks ((text u8-vec) (masks i64-vec) (words i64) (seed i64) (s i64) (i i64)
                      (base i64) (w i64) (carry i64) (score i64) (state !i64-vec) (out !i32-vec))
     -> (pair i64 i32-vec)
     (let* ((j (fxshl w 1)) (vp (wide state j)) (vn (wide state (fx+ j 1))))
-      (bind (p n next-carry delta) (step-word (wide masks (fx+ base w)) vp vn carry top)
+      (bind (p n next-carry delta) (step-word (wide masks (fx+ base w)) vp vn carry s)
         (let* (((state !i64-vec) (put (put state j p) (fx+ j 1) n)) (word-next (fx+ w 1)))
           (if (fx< word-next words)
-            (scan-blocks text masks words seed top i base word-next next-carry score state out)
-            (let* ((next (fx+ i 1)) (d (fx+ score delta))
-                   ((out !i32-vec) (if (fx= (len out) 0) out (put out next d))))
+            (scan-blocks text masks words seed s i base word-next next-carry score state out)
+            (let* ((next (fx+ i 1)) (d (fx+ score delta)) ((out !i32-vec) (record out next d)))
               (if (fx= next (len text)) (cons d out)
-                (scan-blocks text masks words seed top next (fx* (u8-vec-ref text next) words) 0 seed d state out))))))))
+                (scan-blocks text masks words seed s next (fx* (u8-vec-ref text next) words) 0 seed d state out))))))))
 
   ;; Global scoring injects one into HP; semiglobal scoring injects zero (free leading text).
+  ;; Patterns of up to three blocks use register-carried scans; longer ones thread a block vector.
   (def- scan ((text u8-vec) (pat u8-vec) (words i64) (global bool) (out !i32-vec)) -> (pair i64 i32-vec)
     (let ((m (len pat)) (n (len text)))
       (cond ((fx= m 0) (cons (if global n 0) out))
             ((fx= n 0) (cons m out))
-            (t (let* ((seed (if global 2 0)) (top (fxshl 1 (fxmod (fx- m 1) 56)))
+            (t (let* ((s (fxmod (fx- m 1) 56)) (ones (word-mask))
                       (masks (peq pat words 0 0 0 (i64-vec-make (fx* words 256) 0))))
-                 (if (fx= words 1) (scan-one text masks seed top 0 (word-mask) 0 m out)
-                   (scan-blocks text masks words seed top 0 (fx* (u8-vec-ref text 0) words) 0 seed m
-                                (init-state (i64-vec-make (fx* words 2) 0) 0) out)))))))
+                 (cond ((fx> words 3)
+                        (scan-blocks text masks words (if global 2 0) s 0 (fx* (u8-vec-ref text 0) words) 0
+                                     (if global 2 0) m (init-state (i64-vec-make (fx* words 2) 0) 0) out))
+                       (global (cons (cond ((fx= words 1) (distance-one text masks s 0 ones 0 m))
+                                           ((fx= words 2) (distance-two text masks s 0 ones 0 ones 0 m))
+                                           (t (distance-three text masks s 0 ones 0 ones 0 ones 0 m)))
+                                     out))
+                       ((fx= words 1) (search-one text masks s 0 ones 0 m out))
+                       ((fx= words 2) (search-two text masks s 0 ones 0 ones 0 m out))
+                       (t (search-three text masks s 0 ones 0 ones 0 ones 0 m out))))))))
 
   ;; Round up to whole words only after lengths fit the host's byte containers.
   (def- block-count ((m i64)) -> i64 (fx/ (fx+ m 55) 56))
