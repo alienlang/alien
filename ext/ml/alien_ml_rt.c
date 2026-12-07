@@ -34,6 +34,7 @@
 #include "rt_cuda_vit_fused.h"
 #include "rt_cuda_recsys_v2.h"
 #include "rt_cuda_optim.h"
+#include "rt_cuda_optim_guard.h" /* CR11-W3 */
 #include "rt_cuda_quant.h"
 #include "rt_cuda_paged_attn.h"
 #include "rt_cuda_kv_quant.h"
@@ -1034,6 +1035,7 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
         st->cu.sampling_teardown = rt_serving_teardown;
     }
     rt_sk_chain_teardown(st);
+    rt_og_chain_teardown(st); /* CR11-W3 */
     rt_kvx_cleanup(st);
     rt_mig_cleanup(st);
     rt_q3ep_cleanup(st);
@@ -3572,8 +3574,34 @@ static bool rt_tok_is_mmap_handle(RtState *st, const char *tok) {
     return parse_opt_handle(tok, &h) && rt_handle_is_mmap(st, h);
 }
 
+/* True when any of toks[from, to) is an mmap handle; opt_from.. positions count only as "h:" refs (they may
+ * also hold numeric literals such as a static step or a literal inverse scale). */
+static bool rt_toks_any_mmap(RtState *st, char **toks, int from, int to, int opt_from) {
+    for (int i = from; i < to; ++i) {
+        if (i >= opt_from && !(toks[i][0] == 'h' && toks[i][1] == ':')) continue;
+        if (rt_tok_is_mmap_handle(st, toks[i])) return true;
+    }
+    return false;
+}
+
+/* CR11-W3 optimizer-guard verbs: every tensor operand position (the guard ops also reject mmap and
+ * KV-pool slots themselves; this keeps the refusal uniform with the other extension verbs). */
+static bool rt_og_verb_uses_mmap(RtState *st, const char *verb, char **toks, int ntoks) {
+    if (strcmp(verb, "GRAD_FINITE_INIT") == 0 || strcmp(verb, "GRAD_FINITE_POLL_ASYNC") == 0 ||
+        strcmp(verb, "GRAD_GUARD_SCALE_SET") == 0)
+        return ntoks >= 4 && rt_toks_any_mmap(st, toks, 3, 4, 4);
+    if (strcmp(verb, "GRAD_FINITE_CHECK") == 0 || strcmp(verb, "GRAD_GUARD_STEP_ADVANCE") == 0)
+        return ntoks >= 5 && rt_toks_any_mmap(st, toks, 3, 5, 5);
+    if (strcmp(verb, "ADAMW_STEP_GUARDED") == 0)
+        return ntoks >= 8 && rt_toks_any_mmap(st, toks, 3, ntoks < 15 ? ntoks : 15, 8);
+    if (strcmp(verb, "ROWWISE_ADAGRAD_GUARDED") == 0)
+        return ntoks >= 7 && rt_toks_any_mmap(st, toks, 3, ntoks < 13 ? ntoks : 13, 7);
+    return false;
+}
+
 static bool rt_ext_verb_uses_mmap(RtState *st, const char *verb, char **toks, int ntoks) {
     if (st->active_mmap_handles <= 0) return false;
+    if (rt_og_verb_uses_mmap(st, verb, toks, ntoks)) return true;
     if ((strcmp(verb, "SAFETENSORS_LOAD_INTO") == 0 && ntoks == 7) ||
         (strcmp(verb, "SAFETENSORS_SAVE_ADD") == 0 && ntoks == 6)) {
         return rt_tok_is_mmap_handle(st, toks[5]);
@@ -3772,6 +3800,10 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
     if (dr == 0) dr = rt_cuda_4d_parallel_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_async_ckpt_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_etbe_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) { /* CR11-W3 */
+        dr = rt_og_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+        if (dr < 0 && st->cu.is_capturing) rt_cgraph_mark_failed(st);
+    }
     return dr;
 }
 
